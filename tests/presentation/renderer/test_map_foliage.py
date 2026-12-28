@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/assets/fixtures"))
@@ -120,7 +121,15 @@ class MapFoliageStructure(unittest.TestCase):
         self.assertIn(b"Tree.fx\0", tree)
         self.assertIn(b"Grass.fx\0", grass)
         self.assertIn(b"BendScale\0", tree)
+        self.assertIn(b"alD3dVertGrass\0", grass)
+        self.assertNotIn(b"alD3dVertGrass\0", tree)
         self.assertIn(struct.pack("<f", 0.75), tree)
+
+    def test_the_map_takes_the_bend_of_the_uploaded_grass(self):
+        """G-10: the effect may declare a BendScale that the mesh leaves out, so the land map does not work out one of its own."""
+        source = (ROOT / "apps/viewer/src/map_mode_placements.cpp").read_text(encoding="utf-8")
+        self.assertIn("wind_push(renderer->clump_bend(upload.renderer_asset), wind_speed, card_tip)", source)
+        self.assertEqual(source.count("clump_turn::wind_push("), 1)
 
     def test_wind_is_presentation_only(self):
         # The wind rule lives in the engine-free presentation module and the
@@ -172,6 +181,54 @@ class MapFoliageGraphical(unittest.TestCase):
                                      "without an environment wind nothing moves")
                     self.assertNotEqual(captures["windy-0"], captures["still-0"],
                                         "the wind bends the foliage at every time")
+
+    def test_grass_faces_the_camera_whatever_its_own_turn(self):
+        """G-03: the clump turns about its stored centre to the view direction, so the object's own yaw does not show."""
+        from PIL import Image
+
+        (tree, grass) = fixture.PLACEMENTS
+        view = ("--eawr-map-view", "tactical", "--eawr-map-zoom", "1", "--eawr-map-idle-offset", "0",
+                "--eawr-map-target", f"{grass[1][0]:g},{grass[1][1]:g}")
+        with tempfile.TemporaryDirectory(prefix="eawr-map-grass-turn-") as temporary:
+            path = pathlib.Path(temporary)
+            for renderer in RENDERERS:
+                images = {}
+                for yaw in (0.0, 70.0):
+                    with unittest.mock.patch.object(fixture, "PLACEMENTS", [tree, (*grass[:2], (0.0, 0.0, yaw))]):
+                        root = fixture.write_fixture_root(path / f"game-{yaw:g}")
+                    write_live_camera(root, path)
+                    capture = path / f"{renderer}-{yaw:g}.png"
+                    code, report, output = run_viewer(renderer, root, path / f"{renderer}-{yaw:g}.json", capture, *view)
+                    self.assertEqual(code, 0, report.get("failure") or output)
+                    self.assertEqual(report["populate"]["wind"]["grass_surfaces"], 1)
+                    images[yaw] = Image.open(capture).convert("RGB")
+                red, _, blue = images[0.0].split()
+                blades = sum(r > 1.5 * b + 20 for r, b in zip(red.tobytes(), blue.tobytes()))
+                self.assertGreater(blades, 500, "the grass box is in the picture")
+                self.assertLess(changed_pixels(images[0.0], images[70.0]), blades // 50)
+
+    def test_a_card_that_turns_into_the_picture_is_drawn(self):
+        """G-03: the box is stored far to the right of its clump's middle. Seen from the north it turns to the other side, and only that
+        place is in the picture."""
+        from PIL import Image
+
+        (tree, grass) = fixture.PLACEMENTS
+        with tempfile.TemporaryDirectory(prefix="eawr-map-grass-edge-") as temporary:
+            path = pathlib.Path(temporary)
+            with (unittest.mock.patch.object(fixture, "PLACEMENTS", [tree, (grass[0], (480.0, 240.0, 0.0), grass[2])]),
+                  unittest.mock.patch.object(fixture, "GRASS_OFFSET", 150.0)):
+                root = fixture.write_fixture_root(path / "game")
+            write_live_camera(root, path)
+            view = ("--eawr-map-view", "tactical", "--eawr-map-zoom", "1", "--eawr-map-idle-offset", "0",
+                    "--eawr-map-yaw", "180", "--eawr-map-target", "330,240")
+            for renderer in RENDERERS:
+                for label, extra in (("still", ()), ("windy", WINDY)):
+                    capture = path / f"{renderer}-{label}.png"
+                    code, report, output = run_viewer(renderer, root, path / f"{renderer}-{label}.json", capture, *view, *extra)
+                    self.assertEqual(code, 0, report.get("failure") or output)
+                    red, _, blue = Image.open(capture).convert("RGB").split()
+                    blades = sum(r > 1.5 * b + 20 for r, b in zip(red.tobytes(), blue.tobytes()))
+                    self.assertGreater(blades, 500, f"{label}: the turned grass box is in the picture")
 
     def test_live_view_foliage_keeps_moving(self):
         from PIL import Image

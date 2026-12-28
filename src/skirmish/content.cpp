@@ -1,4 +1,5 @@
 #include "eawr/units/content_selection.hpp"
+#include "eawr/units/note_source.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
@@ -18,8 +19,8 @@ namespace eawr::skirmish {
 namespace {
 void drop_skipped_launch_content(SessionContent& content, const units::UnitTables& tables,
     std::vector<core::Diagnostic>& skipped, core::LoadNoteBuffer& notes);
-void note_ability_losses(std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
-void note_dropped_parts(std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
+void note_ability_losses(const units::UnitTables& tables, std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
+void note_dropped_parts(const units::UnitTables& tables, std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes);
 }
 
 core::Result<SessionContent> session_content(
@@ -74,11 +75,11 @@ core::Result<SessionContent> session_content(
     content.abilities = std::move(abilities).value();
     // A campaign ledger names every unit that lost an ability row or a spawn, not only the first refusal.
     if (spawn_policy.mode != units::SpawnPolicy::Mode::skirmish) {
-        note_ability_losses(std::span<const core::Diagnostic>(*diagnostics).subspan(before_abilities), load_notes);
+        note_ability_losses(tables, std::span<const core::Diagnostic>(*diagnostics).subspan(before_abilities), load_notes);
         // The ability rows above are noted already; note the other warnings.
-        note_dropped_parts(std::span<const core::Diagnostic>(*diagnostics).first(before_abilities), load_notes);
+        note_dropped_parts(tables, std::span<const core::Diagnostic>(*diagnostics).first(before_abilities), load_notes);
     } else {
-        note_dropped_parts(*diagnostics, load_notes);
+        note_dropped_parts(tables, *diagnostics, load_notes);
     }
     phase.emplace(gc_profile::Phase::sc_drop);
     drop_skipped_launch_content(content, tables, *diagnostics, load_notes);
@@ -104,9 +105,14 @@ std::string skipped_name(const core::Diagnostic& diagnostic) {
     return end == std::string_view::npos ? std::string{} : std::string(rest.substr(0, end));
 }
 
+// #5297: a note about a unit type names the file, layer and line of its definition.
+void stamp_type_note(core::LoadNote& note, const units::UnitTables& tables, const std::string_view type) {
+    if (const auto* unit = tables.find(type)) units::stamp_note(note, unit->source);
+}
+
 // The ability binder's per-unit warnings ("unit 'ID' ..." and "unit type 'ID' ..."), one note per unit type with all
 // its reasons. A skipped type ("skipped unit type ...") has its own note from drop_skipped_launch_content.
-void note_ability_losses(const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
+void note_ability_losses(const units::UnitTables& tables, const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
     std::map<std::string, core::LoadNote> units;
     for (const auto& warning : warnings) {
         const std::string_view message = warning.message;
@@ -125,6 +131,7 @@ void note_ability_losses(const std::span<const core::Diagnostic> warnings, core:
         note.tag = "Unit_Ability";
         note.action = core::LoadAction::runtime_degraded;
         note.effective_value = "ability row or spawn left out";
+        stamp_type_note(note, tables, note.object);
         note.diagnostic_code = warning.code;
         note.message = warning.message;
     }
@@ -134,7 +141,7 @@ void note_ability_losses(const std::span<const core::Diagnostic> warnings, core:
 // A warning that keeps a type but drops a part of it travels with the skipped types, which only load notes leave for
 // the degradation summary. Every loader binds its content here, so this is the one adapter. A skipped type is an error
 // and has its own note.
-void note_dropped_parts(const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
+void note_dropped_parts(const units::UnitTables& tables, const std::span<const core::Diagnostic> warnings, core::LoadNoteBuffer& notes) {
     for (const auto& warning : warnings) {
         if (warning.severity != core::Severity::warning
             || (warning.code != units::diagnostic_codes::combat && warning.code != units::diagnostic_codes::abilities)) continue;
@@ -146,6 +153,7 @@ void note_dropped_parts(const std::span<const core::Diagnostic> warnings, core::
         note.object = end == std::string::npos ? warning.message : warning.message.substr(begin + 1, end - begin - 1);
         note.action = core::LoadAction::runtime_degraded;
         note.effective_value = "part left out or bounded";
+        stamp_type_note(note, tables, note.object);
         note.diagnostic_code = warning.code;
         note.message = warning.message;
         notes.append(std::move(note));
@@ -212,6 +220,7 @@ void drop_skipped_launch_content(SessionContent& content, const units::UnitTable
         note.action = core::LoadAction::skipped_object;
         note.diagnostic_code = diagnostic.code;
         note.message = diagnostic.message;
+        stamp_type_note(note, tables, note.object);
         notes.append(std::move(note));
     }
     const auto filter = [&](auto& spawner) {

@@ -16,11 +16,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
 namespace space = eawr::presentation::space;
 namespace assets = eawr::assets;
+namespace lighting = eawr::presentation::lighting;
 namespace scene = eawr::scene;
 
 eawr::testing::Checker local_checker;
@@ -126,6 +128,36 @@ void test_transforms() {
     return model;
 }
 
+void test_merged_decoration() {
+    // BML-01, BML-04: roll 90 after the quarter turn, scale 2; the mesh hangs on a bone 100 along model X.
+    const space::Affine placement = space::object_transform({10.0F, 20.0F, 30.0F}, {90.0F, 0.0F, 0.0F}, 2.0F);
+    for (const std::uint32_t mode : {0U, 6U}) {
+        const std::string name = "billboard mode " + std::to_string(mode) + ": ";
+        const assets::Model authored = quad_model("MeshAdditive.fx", mode);
+        const assets::Model merged = space::merged_decoration(authored, placement);
+        expect(merged.bones.empty() && merged.meshes.size() == 1 && merged.meshes[0].bone == -1, name + "a merged decoration has no bone");
+        const auto before = space::scene_surfaces(authored);
+        const auto after = space::scene_surfaces(merged);
+        expect(before.size() == 1 && before[0].billboard == mode && !before[0].one_sided, name + "the authored surface");
+        expect(after.size() == 1 && after[0].billboard == 0 && after[0].problem.empty() && after[0].route == before[0].route,
+               name + "the merged surface is still and takes the same route");
+        if (after.size() != 1) return;
+        const auto& vertices = after[0].model.meshes[0].submeshes[0].vertices;
+        const auto& source = authored.meshes[0].submeshes[0].vertices;
+        // A plain bone moves its mesh; one that would turn to the camera or the light gives it nothing.
+        const float shift = mode == 0U ? 100.0F : 0.0F;
+        for (std::size_t index = 0; index < source.size(); ++index) {
+            const assets::Vec3f local{source[index].position.x + shift, source[index].position.y, source[index].position.z};
+            const assets::Vec3f world = space::transform_point(placement, local);
+            expect(near(vertices[index].position, {world.x - 10.0F, world.y - 20.0F, world.z - 30.0F}, 1.0e-3F),
+                   name + "turn and scale move the vertex; the translation stays with the placement");
+            expect(near(vertices[index].normal, source[index].normal), name + "the normal stays as the file stores it");
+        }
+        expect(near(space::transform_direction(placement, source[0].normal), {2.0F, 0.0F, 0.0F}, 1.0e-3F),
+               name + "an object that is not merged would turn that normal");
+    }
+}
+
 void test_surfaces_and_billboards() {
     auto invented = quad_model("InventedArithmetic.fx", 0);
     const auto off = space::scene_surfaces(invented);
@@ -168,7 +200,26 @@ void test_surfaces_and_billboards() {
         parameters.pop_back();
         expect(!space::scene_surfaces(sky)[0].problem.empty(), "compiled sky still requires Specular: " + shader);
     }
-    for (const std::string shader : {"MeshGloss.fxoo", "MeshGlossForStarfields.fx", "MeshAdditive2x.fxo.extra"}) {
+    // CEM-05: each environment program routes the same way in both spellings.
+    const std::vector<std::pair<std::string, space::SceneRoute>> environment_stems{
+        {"MeshGloss", space::SceneRoute::meshgloss}, {"MeshGlossForStarfields", space::SceneRoute::meshgloss},
+        {"MeshAdditive", space::SceneRoute::meshadditive}, {"MeshAdditive2x", space::SceneRoute::meshadditive2x},
+        {"MeshAdditiveVColor", space::SceneRoute::meshadditive_vcolor}, {"Skydome", space::SceneRoute::skydome},
+        {"Planet", space::SceneRoute::planet}, {"Nebula", space::SceneRoute::nebula},
+        {"MeshAlpha", space::SceneRoute::legacy_mesh}, {"Planet_Deathstar", space::SceneRoute::legacy_mesh},
+        {"stargate3", space::SceneRoute::legacy_mesh}};
+    for (const auto& [stem, expected] : environment_stems) {
+        for (const std::string suffix : {".fx", ".fxo"}) {
+            expect(space::scene_surfaces(quad_model(stem + suffix, 0))[0].route == expected,
+                   "both spellings take one environment route: " + stem + suffix);
+        }
+    }
+    expect(near(space::scene_surfaces(quad_model("stargate3.fx", 0))[0].bone_origin, {100.0F, 0.0F, 0.0F}),
+           "a baked surface keeps the origin of its own bone chain (CEM-31 measures its lamp from there)");
+    expect(space::environment_family(quad_model("Planet.fxo", 0)) == space::EnvironmentFamily::planet
+               && space::environment_family(quad_model("Nebula.fxo", 0)) == space::EnvironmentFamily::nebula,
+           "the compiled planet and nebula names are the same backdrop families");
+    for (const std::string shader : {"MeshGloss.fxoo", "MeshGlossForStarfields", "MeshAdditive2x.fxo.extra"}) {
         expect(space::scene_surfaces(quad_model(shader, 0))[0].route == space::SceneRoute::unsupported,
                "unqualified near-name stays unsupported: " + shader);
     }
@@ -213,6 +264,27 @@ void test_surfaces_and_billboards() {
         scene::AssetAccess same;
         same.sha256 = [](const std::string_view) { return std::string("aa"); };
         expect(scene::compiled_effect_alias(same, "MeshAlpha.fx").empty(), "only the Planet.fx program is aliased");
+        // A mod may ship the family's code only under the Planet name: the effect's own declarations then say what it is.
+        std::string asked;
+        std::size_t inputs = 0;
+        scene::AssetAccess declares;
+        declares.effect_declares = [&](const std::string_view path, const std::span<const std::string_view> names) {
+            asked = path;
+            inputs = names.size();
+            return true;
+        };
+        expect(scene::compiled_effect_alias(declares, "Planet.fx") == "Planet_Deathstar.fx" && inputs == 7
+                   && asked == "data/art/shaders/planet.fxo",
+               "a Planet effect that declares the family's seven shading inputs is that family, with no second effect file");
+        expect(scene::compiled_effect_alias(declares, "MeshAlpha.fx").empty(), "declared inputs alias no other program");
+        expect(scene::compiled_effect_alias(declares, "meshbumpcolorize.FXO") == "MeshBumpLobesColorize.fx" && inputs == 12
+                   && asked == "data/art/shaders/meshbumpcolorize.fxo",
+               "a hull effect that declares the twelve light lobe strengths is the lobe hull (CEM-32)");
+        expect(scene::compiled_effect_alias(declares, "RSkinBumpColorize.fx").empty(), "the skinned hull effect is never aliased");
+        declares.effect_declares = [](const std::string_view, const std::span<const std::string_view>) { return false; };
+        expect(scene::compiled_effect_alias(declares, "Planet.fx").empty(), "a Planet effect without them keeps its own route");
+        expect(scene::compiled_effect_alias(declares, "MeshBumpColorize.fx").empty() && scene::compiled_effect_alias(same, "MeshBumpColorize.fx").empty(),
+               "a stock or other MeshBumpColorize keeps the stock hull");
     }
     expect(space::scene_surfaces(quad_model("MeshShadowVolume.fx", 0))[0].route == space::SceneRoute::unsupported,
              "an unrouted shader is listed as unsupported");
@@ -270,17 +342,70 @@ void test_skydome_surface() {
     expect(surfaces.size() == 1 && surfaces[0].problem.empty() && surfaces[0].route == space::SceneRoute::skydome,
            "a Skydome.fx surface with a BaseTexture is drawable");
     expect(surfaces[0].base_texture == "glow.tga", "the skydome surface keeps its BaseTexture");
-    expect(surfaces[0].skipped.empty(), "a skydome without cloud parameters skips nothing");
+    expect(!surfaces[0].skydome, "a skydome without a CloudTexture keeps the plain base program");
     auto clouded = quad_model("Skydome.fx", 0);
     clouded.meshes[0].submeshes[0].parameters.push_back({"CloudTexture", assets::ParameterKind::texture, std::string("cloud.tga")});
+    // SKD-01: an unauthored value takes the effect's own default.
+    const auto defaults = space::scene_surfaces(clouded);
+    expect(defaults[0].problem.empty() && defaults[0].skydome && defaults[0].skydome->cloud_texture == "cloud.tga"
+               && defaults[0].skydome->cloud_scale == 0.0025F && defaults[0].skydome->cloud_scroll_rate == 0.0025F
+               && defaults[0].skydome->emissive.x == 0.0F && defaults[0].skydome->scrolls(),
+           "a skydome that names a CloudTexture carries its cloud layer with the effect's defaults");
+    auto& authored = clouded.meshes[0].submeshes[0].parameters;
+    authored.push_back({"Emissive", assets::ParameterKind::vector3, assets::Vec4f{0.5F, 0.25F, 0.125F, 0.0F}});
+    authored.push_back({"CloudScale", assets::ParameterKind::scalar, 5.0F});
+    authored.push_back({"CloudScrollRate", assets::ParameterKind::scalar, 0.0F});
     const auto cloud_surfaces = space::scene_surfaces(clouded);
-    expect(cloud_surfaces[0].problem.empty() && !cloud_surfaces[0].skipped.empty(),
-           "a skydome cloud layer stays drawable but is reported as skipped");
+    expect(cloud_surfaces[0].skydome && cloud_surfaces[0].skydome->cloud_scale == 5.0F && !cloud_surfaces[0].skydome->scrolls()
+               && cloud_surfaces[0].skydome->emissive.x == 0.5F && cloud_surfaces[0].skydome->emissive.z == 0.125F,
+           "authored values are kept, and a zero scroll rate needs no clock");
+
+    // SKD-02..05: the light doubles an orange texel into yellow; the cloud weight is cloud alpha times vertex alpha.
+    space::SkydomeMaterial sky{.cloud_texture = "cloud.tga", .emissive = {0.25F, 0.25F, 0.25F}, .cloud_scale = 2.0F, .cloud_scroll_rate = 0.5F};
+    const auto bright = space::skydome_vertex(sky, {1.0F, 1.0F, 1.0F}, {1.0F, 1.0F, 1.0F, 0.0F}, {0.25F, 0.5F}, 1.0F);
+    expect(bright.tint.x == 1.0F && bright.cloud_weight == 0.0F && bright.cloud_uv[0] == 1.5F && bright.cloud_uv[1] == 1.0F,
+           "the tint is clamped, and the scroll moves the first coordinate before the scale");
+    const auto yellow = space::skydome_fragment(bright, {0.84F, 0.5F, 0.25F}, {0.0F, 0.0F, 1.0F, 1.0F});
+    expect(yellow.x == 1.0F && yellow.y == 1.0F && yellow.z == 0.5F, "vertex alpha zero shows only the doubled, clamped base layer");
+    const auto dark = space::skydome_vertex(sky, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F, 0.5F}, {0.0F, 0.0F}, 0.0F);
+    const auto mixed = space::skydome_fragment(dark, {1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F, 0.5F});
+    expect(dark.tint.y == 0.25F && mixed.x == 0.375F && mixed.y == 0.125F && mixed.z == 0.0F,
+           "a black vertex colour leaves Emissive, and half vertex alpha times half cloud alpha is a quarter of cloud");
     auto bare = quad_model("Skydome.fx", 0);
     bare.meshes[0].submeshes[0].parameters.clear();
     expect(!space::scene_surfaces(bare)[0].problem.empty(), "a Skydome.fx surface without a BaseTexture is refused");
     expect(space::scene_surfaces(quad_model("Skydome.fxx", 0))[0].route == space::SceneRoute::unsupported,
            "a near-name stays unsupported");
+}
+
+// SKD-02: the light of stock Bespin at the bright band of its sky, where the original shows Emissive almost alone.
+void test_skydome_light() {
+    lighting::Environment bespin;
+    bespin.lights[0] = {lighting::retail_light_direction(5.3756F, 0.7854F), {1.0F, 1.0F, 1.0F, 0.5F}};
+    bespin.lights[1] = {lighting::retail_light_direction(2.0944F, -0.1745F), {0.2471F, 0.2471F, 0.498F, 0.5F}};
+    bespin.lights[2] = {lighting::retail_light_direction(3.6652F, -0.1745F), {0.25F, 0.25F, 0.5F, 0.5F}};
+    bespin.ambient = {0.0F, 0.0F, 0.0F, 1.0F};
+    const assets::Vec3f band{-0.4517F, 0.6926F, -0.5621F};
+    const auto sky_light = [](const lighting::Environment& source, const assets::Vec3f& outward) {
+        return space::skydome_irradiance(lighting::sph_light_all(source), lighting::sph_light_fill(source),
+            {source.ambient.r, source.ambient.g, source.ambient.b}, outward);
+    };
+    const auto light = sky_light(bespin, band);
+    expect(near(light, {-0.018F, -0.018F, -0.018F}, 0.003F), "the band is turned away from the sun and takes no fill light");
+    const auto full = lighting::sph_light_all(bespin);
+    const lighting::Vec3 normal{band.x, band.y, band.z};
+    expect(lighting::evaluate(full.rgb[0], normal) > 0.10F && lighting::evaluate(full.rgb[2], normal) > 0.23F,
+           "at this point the two fill lights would make a clear, blue difference");
+    const space::SkydomeMaterial sky{.cloud_texture = "cloud.tga", .emissive = {0.4196F, 0.4196F, 0.4196F}};
+    const auto tint = space::skydome_vertex(sky, light, {1.0F, 1.0F, 1.0F, 0.0F}, {0.0F, 0.0F}, 0.0F).tint;
+    expect(near(tint, {0.402F, 0.402F, 0.402F}, 0.003F), "the band's tint is grey and close to Emissive");
+
+    // The ambient colour stays, once, and a point that faces the sun takes the sun's full share.
+    bespin.ambient = {0.1F, 0.09F, 0.0F, 1.0F};
+    expect(near(sky_light(bespin, band), {0.082F, 0.072F, -0.018F}, 0.003F), "the ambient colour is added once");
+    const auto travel = bespin.lights[0].direction;
+    expect(near(sky_light(bespin, {-travel.x, -travel.y, -travel.z}), {0.63125F, 0.62125F, 0.53125F}, 0.001F),
+           "the sky is brightest toward the sun");
 }
 
 void test_missing_effect_surface() {
@@ -395,10 +520,48 @@ void test_sky_reach() {
     expect(secondary && *secondary == space::sky_reach_factor(28000.0F), "the first visible sky sets the shared reach factor");
     const auto reaching = space::latch_sky_reach(std::nullopt, space::environment_sky_reach);
     expect(reaching && *space::latch_sky_reach(reaching, 28000.0F) == 1.0F, "a later sky shares the factor already set");
+
+    // The report says what is wrong with a transform that cannot be placed.
+    space::Affine placed{};
+    placed[0] = placed[5] = placed[10] = 1'048'576.0F;
+    expect(!space::placed_matrix_problem(placed), "a transform at the limit can be placed");
+    placed[5] = -1'137'754.0F;
+    const auto large = space::placed_matrix_problem(placed);
+    expect(large && large->find("1137754") != std::string::npos && large->find("1048576") != std::string::npos
+               && large->find("finite") == std::string::npos, "a transform over the limit names its value and the limit");
+    placed[5] = std::numeric_limits<float>::quiet_NaN();
+    const auto broken = space::placed_matrix_problem(placed);
+    expect(broken && broken->find("not finite") != std::string::npos, "a transform that is not finite says so");
 }
 
-void test_camera_relative_sky() {
-    eawr::presentation::FixedCamera camera;
+void test_far_placement() {
+    // Legacy #12654: a planet of the Remake chain, 67,784 out on one axis.
+    space::Affine planet{};
+    planet[0] = planet[5] = planet[10] = 5.0F;
+    planet[3] = 6'670.0F;
+    planet[7] = 67'784.0F;
+    planet[11] = -25'000.0F;
+    expect(!space::placed_matrix_problem(planet), "a planet far outside the map can be placed");
+    space::Affine nearer = planet;
+    nearer[7] = -space::far_placement_distance;
+    expect(space::far_placement(planet) && !space::far_placement(nearer), "an object that could always be placed is not a far one");
+    // BP-75: the world scene ends with the camera.
+    expect(space::far_draw_end(6.0e8F, 120'000.0F) == 120'000.0F && space::far_draw_end(7'000.0F, 120'000.0F) == 7'000.0F
+               && space::far_draw_end(7'000.0F, 0.0F) == 7'000.0F,
+           "a world object ends at the nearer of the camera's object fade end and far clip");
+
+    // The end is a depth along the view axis, not a distance from the eye.
+    space::Affine moon{};
+    moon[7] = 106'282.0F;
+    const assets::Vec3f eye{};
+    expect(space::beyond_draw_end(moon, eye, {0.0F, 10.0F, 0.0F}, 100'000.0F), "straight ahead it lies beyond the range");
+    expect(!space::beyond_draw_end(moon, eye, {10.0F, 10.0F, 0.0F}, 100'000.0F), "near the edge of the view its depth is smaller");
+    expect(!space::beyond_draw_end(moon, eye, {0.0F, -10.0F, 0.0F}, 100'000.0F), "behind the eye nothing is beyond the range");
+    expect(!space::beyond_draw_end(moon, {0.0F, 7'000.0F, 0.0F}, {0.0F, 7'010.0F, 0.0F}, 100'000.0F), "it follows the eye");
+    expect(!space::beyond_draw_end(moon, eye, eye, 0.0F), "a view without a direction leaves the object as it is");
+}
+
+void test_camera_relative_sky() {    eawr::presentation::FixedCamera camera;
     camera.far_plane = 7000.0F;
     camera.near_plane = 10.0F;
     const auto environment = space::environment_view_camera(camera);
@@ -454,7 +617,9 @@ void test_config_free_laser_camera() {
 int main() {
     test_environment_light();
     test_transforms();
+    test_merged_decoration();
     test_surfaces_and_billboards();
+    test_skydome_light();
     test_missing_effect_surface();
     test_skydome_surface();
     test_sunlight_glow_offset();
@@ -462,6 +627,7 @@ int main() {
     test_authored_sky_scale();
     test_camera_relative_sky();
     test_sky_reach();
+    test_far_placement();
     test_config_free_laser_camera();
     if (failures != 0) {
         std::cerr << failures << " environment scene contract failure(s)\n";

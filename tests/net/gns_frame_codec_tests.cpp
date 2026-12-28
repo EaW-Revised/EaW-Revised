@@ -305,6 +305,21 @@ static void log_redaction() {
     expect(redact_log_text("from 10.1.2.3 and 172.16.0.9:80.") == "from <addr> and <addr>.", "Private IPv4, with and without a port");
     expect(redact_log_text("peer [2001:db8::1]:3478 gone") == "peer <addr> gone", "A bracketed IPv6 with a port");
     expect(redact_log_text("peer [fe80::1] gone") == "peer <addr> gone", "A bracketed IPv6");
+    // #6480: IPv6 without brackets.
+    expect(redact_log_text("peer 2001:db8::1 gone, then fe80::1%eth0.") == "peer <addr> gone, then <addr>.", "A bare IPv6, with and without a zone");
+    expect(redact_log_text("from=2001:DB8:0:1:2:3:4:5, ::1") == "from=<addr>, <addr>", "A bare IPv6 written in full, and loopback");
+    expect(redact_log_text("peer:2001:db8::1: added:2001:db8::2") == "peer:<addr>: added:<addr>", "A bare IPv6 behind a word and a colon");
+    expect(redact_log_text("mapped ::ffff:203.0.113.7:3478 net fe80::") == "mapped <addr> net <addr>", "A bare IPv6 with an IPv4 tail, and one that ends in ::");
+    // A port behind a bare IPv6, also one of five digits or behind an address with every group written.
+    expect(redact_log_text("peer 2001:db8::1:27015 x") == "peer <addr> x", "A bare short IPv6 with a five digit port");
+    expect(redact_log_text("::1:65535, then") == "<addr>, then", "Loopback with the highest port");
+    expect(redact_log_text("2001:db8:0:1:2:3:4:5:3478") == "<addr>", "A full IPv6 with a four digit port");
+    expect(redact_log_text("to 2001:db8:0:1:2:3:4:5:27015: gone") == "to <addr>: gone", "A full IPv6 with a five digit port");
+    expect(redact_log_text("1::2:3:4:5:6:7:3478 1::2:3:4:5:6:7:27015") == "<addr> <addr>", "Seven groups around a gap, with a port");
+    expect(redact_log_text("3:10.1.2.3") == "3:<addr>", "A number before an IPv4 is not part of an IPv6");
+    for (const std::string plain : {"utc=2026-11-09T12:34:56.789Z", "at 12:34:56, 1:2:3:4:5:6:7", "id 0123456789abcdef:12", "std::add Foo::bar ::x", "a :: b", "mac 02:00:5e:10:00:ff",
+            "at 12:34:56:12345", "1:2:3:4:5:6:7:27015", "id a::12345", "id 1::2:99999", "id 1::2:1234a"})
+        expect(redact_log_text(plain) == plain, "Times, ids and names with colons stay");
     expect(redact_log_text("tick 18603 of 1.2 s, version 1.2.3") == "tick 18603 of 1.2 s, version 1.2.3", "Numbers that are not addresses stay");
     expect(redact_log_text("got 'a\001b'") == "got 'a?b'", "Control characters are replaced");
 }

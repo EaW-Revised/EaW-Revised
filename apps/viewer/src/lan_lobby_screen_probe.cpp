@@ -155,14 +155,45 @@ std::string EawrLanLobby::pointer_json() const {
     if (const auto* panel = EAWR_CONTROL(Control, "EAWR_GC_CHECKPOINT"); panel != nullptr && panel->is_visible() && panel->get_child_count() > 0) {
         if (const auto* summary = Object::cast_to<ItemList>(panel->get_child(0)); summary != nullptr && summary->get_item_count() > 0)
             out << ", \"summary_first\": " << json_text(utf8(summary->get_item_text(0)));
+        // The panel's own size, and below each button's drawn rectangle in it (scale included).
+        out << ", \"panel_size\": [" << panel->get_size().x << ", " << panel->get_size().y << "]";
         for (int i = 0; i < panel->get_child_count(); ++i)
             if (const auto* button = Object::cast_to<EawrUiButton>(panel->get_child(i))) {
                 // #7881: the second button (Load without old battle history) reports under its own key.
                 const bool recover = utf8(button->get_text()) == "Load without old battle history";
                 out << (recover ? ", \"recover_button\": " : ", \"panel_button\": ") << json_text(utf8(button->get_text()))
                     << (recover ? ", \"recover_button_disabled\": " : ", \"panel_button_disabled\": ") << yes_no(button->is_disabled());
+                const Rect2 drawn(button->get_position(), button->get_size() * button->get_scale());
+                out << (recover ? ", \"recover_button_rect\": [" : ", \"panel_button_rect\": [") << drawn.position.x << ", " << drawn.position.y
+                    << ", " << drawn.size.x << ", " << drawn.size.y << "]";
             }
+        // #11367: the host's saved-seat rows: the text each closed box shows, its width, the room for it, and the whole line.
+        out << ", \"seat_rows\": [";
+        const auto combos = panel->find_children("*", "OptionButton", true, false);
+        bool first_row = true;
+        for (int64_t i = 0; i < combos.size(); ++i) {
+            Object* child = combos[i];
+            const auto* combo = Object::cast_to<OptionButton>(child);
+            if (combo == nullptr) continue;
+            const Ref<Font> font = combo->get_theme_font("font");
+            const Ref<StyleBox> box = combo->get_theme_stylebox("normal");
+            if (font.is_null() || box.is_null()) continue;
+            out << (first_row ? "" : ", ") << "{\"text\": " << json_text(utf8(combo->get_text())) << ", \"tooltip\": " << json_text(utf8(combo->get_tooltip_text()))
+                << ", \"width\": " << font->get_string_size(combo->get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1.0F, combo->get_theme_font_size("font_size")).x
+                << ", \"room\": " << combo->get_size().x - box->get_margin(SIDE_LEFT) - box->get_margin(SIDE_RIGHT) << "}";
+            first_row = false;
+        }
+        out << "]";
     }
+    // The campaign tabs on screen; the saved-game panel covers their strip, so none is while it is up.
+    out << ", \"campaign_tabs\": [";
+    bool first_tab = true;
+    for (const char* id : {"EAWR_GC_TAB_MP", "EAWR_GC_TAB_COOP"})
+        if (const auto* tab = EAWR_CONTROL(EawrUiButton, id); tab != nullptr && tab->is_visible_in_tree()) {
+            out << (first_tab ? "" : ", ") << json_text(id);
+            first_tab = false;
+        }
+    out << "]";
     const auto* load_game = EAWR_CONTROL(EawrUiButton, "EAWR_GC_LOAD_GAME");
     out << ", \"load_game_disabled\": " << (load_game != nullptr ? yes_no(load_game->is_disabled()) : "null");
     const auto* header = EAWR_CONTROL(EawrUiLabel, "IDC_INTERNET_DIALOG_HEADER");

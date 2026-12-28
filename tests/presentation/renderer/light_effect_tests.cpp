@@ -1,4 +1,5 @@
-// Light effect contracts (WSD-02, WSD-08): the self-destruct pulse and its cancel flash, from frame counts only.
+// Light effect contracts (WSD-02, WSD-08, ABG-02): the self-destruct pulse, its cancel flash and the start on a
+// free object only, from frame counts only.
 
 #include "../../support/check.hpp"
 #include "eawr/presentation/effects/light_effect.hpp"
@@ -73,6 +74,36 @@ void test_two_way_pulse() {
     }
 }
 
+void test_occupied_light() {
+    // ABG-02: a second request during a running light is dropped; the light plays on from its own start.
+    const le::State first{le::Kind::linear_pulse, {4.0F, 0.0F, 0.0F}, 100.0, 60.0, 1U};
+    const le::State second{le::Kind::color_flash, {0.0F, 4.0F, 0.0F}, 130.0, 60.0, 1U};
+    le::State light;
+    expect(!le::active(light, 100.0), "ABG-02: an object without a light is free");
+    le::start_if_free(light, first);
+    expect(light == first, "ABG-02: a light starts on a free object");
+    le::start_if_free(light, second);
+    expect(light == first, "ABG-02: a running light is neither restarted nor replaced");
+    auto same_frame = second;
+    same_frame.start_frame = 100.0;
+    le::start_if_free(light, same_frame);
+    expect(light == first, "ABG-02: the first of two requests in one frame wins");
+    auto last_frame = second;
+    last_frame.start_frame = 159.0;
+    le::start_if_free(light, last_frame);
+    expect(light == first, "ABG-02: the light holds its object through its last frame");
+    auto after = second;
+    after.start_frame = 160.0;
+    le::start_if_free(light, after);
+    expect(light == after, "ABG-02: an ended light counts as free");
+    // A light without a duration never runs, so it holds nothing.
+    le::State empty{le::Kind::color_flash, {4.0F, 0.0F, 0.0F}, 200.0, 0.0, 1U};
+    auto next = second;
+    next.start_frame = 200.0;
+    le::start_if_free(empty, next);
+    expect(empty == next, "ABG-02: a zero-duration light does not occupy its object");
+}
+
 } // namespace
 
 int main() {
@@ -80,5 +111,6 @@ int main() {
     test_late_sight();
     test_cancel_flash();
     test_two_way_pulse();
+    test_occupied_light();
     return failures == 0 ? 0 : 1;
 }

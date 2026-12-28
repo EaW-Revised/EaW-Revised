@@ -63,6 +63,21 @@ inline bool metadata_valid(const OnlineRoomMetadata& value) {
         if (field->size() > limit || clean_text(*field, limit) != *field) return false;
     return true;
 }
+// The listing reply: the open rows from `it` on, `limit` at most (`row_of` names an entry's row). A row that `room_page` below would
+// refuse is left out, because one such row makes a client drop the whole page.
+template <class It, class RowOf>
+Bytes room_page_reply(It it, It end, std::size_t limit, RowOf row_of) {
+    std::vector<const OnlineRoomRow*> rows; std::string next;
+    for (; it != end; ++it) {
+        const OnlineRoomRow& row = row_of(*it);
+        if (row.metadata.starting || row.metadata.closed || !metadata_valid(row.metadata)) continue;
+        if (rows.size() == limit) { next = rows.back()->room; break; }
+        rows.push_back(&row);
+    }
+    auto reply = message(Kind::directory_page); string(reply, next); u32(reply, static_cast<std::uint32_t>(rows.size()));
+    for (const auto* row : rows) { string(reply, row->room); metadata(reply, row->metadata); u32(reply, row->passworded ? 1 : 0); }
+    return reply;
+}
 inline core::Result<OnlineRoomPage> room_page(const Bytes& bytes) {
     const auto malformed = [] { return core::Result<OnlineRoomPage>::failure(error(1540, "Malformed room list")); };
     if (bytes.size() < 2 || bytes[0] != 2 || bytes[1] != static_cast<std::uint8_t>(Kind::directory_page)) return malformed();

@@ -88,9 +88,25 @@ The Remake chain authors it in space: the command relay (`*_Uplink_Command`) car
 `Is_Valid_Target` No, `Victory_Relevant` No) therefore fire only while an allied relay lives. They never keep their
 side in the battle (WBF-35).
 
-**Project choices.** Space only: an object that requires base power and whose player has none holds fire with every
-weapon; the state is derived each frame from the living bearers, so it is neither saved nor hashed. The energy pool,
-base shield and ability-enabled gates of the original are not wired in space (no loaded space object needs them), a
-cannon without power keeps its pose (the original plays its power-down animation), and land still counts every base
-as powered (LR-POWER).
+On land the stock ground turbolaser tower and Magnepulse cannon require it. The power generators give it
+(`Ground_Automatic`), and so does the Underworld palace in a skirmish (`Skirmish_Automatic`). With pre-built bases a
+skirmish side starts with a generator standing on its pad (LC-95), and a stock map can offer a pad for a tower, as Naboo
+does. The tower falls silent when the side's last generator is destroyed. The original (debug build, Naboo, 2026-12-24)
+showed both: with the base's generator standing, an Empire tower destroyed an AT-AT at 300; after the generator was removed
+it did not hit the next one in 17 seconds, while that one shot at it. In a second capture the same day a tower without the
+generator, ordered by a script onto an AT-AT at 300, reported no target in any of four samples over 19 seconds.
+
+Without power the turret service drops the target on every service and leaves before the turret turns (debug build), so
+the gun stays where it points. Ours does the same in space and on land. A turret on land takes no attack orders. A space
+object without a locomotor, as the orbital cannons are, has no formation that still names an ordered target
+([space-weapon-fire](space-weapon-fire.md) T-08), so its order is forgotten: with the power back it has no target until a
+new order or its own scan. A ship that can move would lock the target its standing order names again
+([space-orders](space-orders.md) OR-12); that is unverified for base power, as no space type in the mods checked both needs it and moves.
+
+**Project choices.** An object that requires base power and whose player has none holds fire with every weapon, in space
+and on land; the state is derived each frame from the living bearers, so it is neither saved nor hashed. On land its
+energy pool is emptied on its next recharge frame (EN-02). The base shield and ability-enabled gates are not wired, nor
+the energy pool in space (no loaded space object needs it). A turret object plays its power-down clip and, when the power is
+back, its power-up clip (UA-05). The original's turret waits for the power-up clip to end before it works again (FC-61); ours
+aims and fires as soon as the power is back. The reinforcement prevention radius still counts every land base as powered (LR-POWER).
 

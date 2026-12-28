@@ -31,8 +31,8 @@ inline constexpr std::int64_t max_damage_multiplier = 256;
 // WAB-66: the largest hit amount the pipeline carries before the curve and armor products: the Q24 budget divided by
 // the two multiplier bounds (just under 2^21 whole units, 2^21 - 1 by integer division). Every ability, mode and
 // difficulty factor applied to an amount saturates here instead of failing the step; below it the product is exact,
-// so no ordinary result moves. A hit this large already exceeds the health of every unit the remake supports in
-// practice (max_durability_health aside).
+// so no ordinary result moves. The cap is below the largest hulls (max_hull_health, 2^32), so a scaled hit does not
+// kill those at once; the console kill therefore bypasses the target's factor.
 inline constexpr std::int64_t max_hit_amount_whole =
     (std::numeric_limits<std::int64_t>::max() / math::Fixed::scale / 4) / (max_damage_multiplier * max_damage_multiplier);
 [[nodiscard]] inline math::Fixed scale_hit_amount(const math::Fixed amount, const math::Fixed factor) noexcept {
@@ -66,7 +66,7 @@ void normalize_damage(DurabilityTable& table, core::LoadNoteBuffer& notes);
 [[nodiscard]] core::Result<math::Fixed> diminishing_factor(const DamageRules& rules, std::uint64_t frames);
 
 // What arrives at a unit: a projectile's hit (DG-01) or scripted damage (DG-20).
-enum class HitKind : std::uint8_t { ordinary, asteroid, delayed };
+enum class HitKind : std::uint8_t { ordinary, asteroid, delayed, crush };
 // WHZ-12: coordinator-reserved keyed service stream, sequential within a unit/frame.
 inline constexpr std::uint32_t asteroid_service_slot = 0xfffe0004U;
 struct Hit {
@@ -92,6 +92,8 @@ struct Hit {
     math::Fixed take_damage_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed cause_damage_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     bool bypass_take_damage_mode{}; // explicit internal delivery bypass, not a damage category
+    // AB-73, WLAB-82: the target's active ability armor type; replaces both of its profile's armor types.
+    std::optional<std::uint32_t> ability_armor{};
     // TL-03: the target's per-unit Lua Make_Invulnerable flag; blocks combat and environment damage like DG-40.
     bool target_script_invulnerable{};
     // DG-40: an ability's own damage is not a projectile but is combat damage all the same; invulnerability blocks it.
@@ -99,6 +101,7 @@ struct Hit {
     // SCK-01: the target's per-unit Lua Set_Cannot_Be_Killed flag; a hit that would destroy the unit leaves its hull at what
     // it was before the hit (at least 1).
     bool target_cannot_be_killed{};
+    DamageKind damage_kind{DamageKind::unspecified}; // UA-07: names the death clone when this hit kills; no other effect
 };
 
 struct HitOutcome {
@@ -163,6 +166,11 @@ class CombatRandom;
 // WLS-02: direct shield-only damage, without armor, damage modes, energy drain or hull overflow.
 void drain_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
     math::Fixed amount, std::uint64_t frame) noexcept;
+
+// WLAB-11: a unit spends its whole shield. It starts the depletion effect as a shield emptied by damage does (DG-08);
+// an effect that already runs keeps its start.
+void empty_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
+    std::uint64_t frame) noexcept;
 
 // One shield recharge (DG-13 to DG-16, EN-04); the session calls it on the unit's recharge
 // frames. A unit with an energy pool pays for what the shield gains, or gains nothing.
@@ -229,7 +237,16 @@ struct BlastProfile {
 };
 
 // WAD-04 / RFL-01..08: authored flight endpoints, independent of weapon range.
-enum class FlightKind : std::uint8_t { ordinary, rocket, default_projectile };
+// RFL-17: a land rocket's path follows the terrain; land_rocket_to_ground ends on it (Projectile_Target_Point_On_Terrain).
+// WPJ-43: a land grenade falls along a ballistic arc from its launch velocity.
+// WPJ-19: a land bomb keeps its launch facing and speed while it falls faster and faster.
+enum class FlightKind : std::uint8_t { ordinary, rocket, default_projectile, land_rocket, land_rocket_to_ground, grenade, falling_bomb };
+[[nodiscard]] constexpr bool is_land_rocket(const FlightKind kind) noexcept {
+    return kind == FlightKind::land_rocket || kind == FlightKind::land_rocket_to_ground;
+}
+[[nodiscard]] constexpr bool is_rocket(const FlightKind kind) noexcept {
+    return kind == FlightKind::rocket || is_land_rocket(kind);
+}
 struct FlightProfile {
     FlightKind kind{FlightKind::ordinary};
     bool target_radius{};
@@ -238,6 +255,14 @@ struct FlightProfile {
     math::Fixed curve_distance{};
     math::Fixed curve_offset{};
     math::Fixed straight_distance{};
+    // WPJ-43, WPJ-19: a grenade and a bomb have no rocket path. They keep their gravity (units per frame squared) in
+    // curve_distance; a grenade's curve_offset above 0 lets it be thrown slower than Max_Speed.
+    [[nodiscard]] constexpr math::Fixed gravity() const noexcept {
+        return kind == FlightKind::grenade || kind == FlightKind::falling_bomb ? curve_distance : math::Fixed{};
+    }
+    [[nodiscard]] constexpr bool lobs_slower() const noexcept { return kind == FlightKind::grenade && curve_offset.raw() > 0; }
+    // WPJ-44: and a straight_distance above 0 makes it stick to what it hits (Projectile_Grenade_Sticks_On_Collision).
+    [[nodiscard]] constexpr bool sticks() const noexcept { return kind == FlightKind::grenade && straight_distance.raw() > 0; }
     friend bool operator==(const FlightProfile&, const FlightProfile&) = default;
 };
 // Empty for a supported profile; otherwise names the authored input and its failed domain.
@@ -280,7 +305,7 @@ struct Projectile {
     std::uint32_t target_hardpoint{};     // the hardpoint the shot aimed at, or no_hardpoint
     math::Vec3 position{};
     math::Vec3 step{};                    // displacement per frame
-    math::Fixed speed{};                  // |step|
+    math::Fixed speed{};                  // |step|; changes in flight only under an acceleration (WPJ-08)
     math::Fixed travelled{};
     math::Fixed max_travel{};
     math::Fixed damage{};
@@ -312,6 +337,7 @@ struct Projectile {
     std::uint64_t muzzle_delay_until{}; // positive only: PROJ bit11, appended expiry frame
     math::Fixed damage_delay{};
     bool damages_random_hardpoints{}; // WAD-27, captured at launch; hashed only when true
+    math::Fixed acceleration{}; // WPJ-08, captured at launch; hashed only when nonzero
     std::optional<ProjectileProfileKey> profile_key{}; // captured at launch, survives every deflection
     bool reflected{}; // detached from the original shooter; overrides also encode their profile key
     friend bool operator==(const Projectile&, const Projectile&) = default;

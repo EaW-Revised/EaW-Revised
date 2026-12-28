@@ -4,12 +4,12 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 19 |
+| applied | 20 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 1 |
-| partial | 118 |
-| todo | 527 |
-| &nbsp;&nbsp;todo: checked and missing | 25 |
-| &nbsp;&nbsp;todo: not checked yet | 502 |
+| partial | 126 |
+| todo | 518 |
+| &nbsp;&nbsp;todo: checked and missing | 22 |
+| &nbsp;&nbsp;todo: not checked yet | 496 |
 | presentation-later | 2 |
 | foc-ignores | 18 |
 | deferred | 4 |
@@ -154,7 +154,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Map_Load_Spawn_Table | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 6215 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 
 ## Faction
 
@@ -191,10 +191,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Bombing_Run_Reduction_Per_Squadron_Percent | land-or-galactic | application not recorded | — | — | — | LC-59: only the campaign land bombing-run cooldown reads it (attacker reduction per three bombers); no space skirmish consumer. 0 in the shipped data.; TCFA-01; basis: reviewed |
-| Indigenous_Spawn_Destruction_Reward | todo | application not recorded | — | 2044 | — | The indigenous-spawn destruction credit reward story event is not wired.; basis: reviewed |
+| Indigenous_Spawn_Destruction_Reward | todo | application not recorded | — | 6215 | — | The indigenous-spawn destruction credit reward story event is not wired.; basis: reviewed |
 | Max_Bombing_Run_Interval_Seconds | land-or-galactic | application not recorded | — | — | — | Land bombing-run cooldown (LC-59), outside the M2 space skirmish.; TCFA-01; basis: reviewed |
 | Min_Bombing_Run_Interval_Seconds | land-or-galactic | application not recorded | — | — | — | Land bombing-run cooldown (LC-59), outside the M2 space skirmish.; TCFA-01; basis: reviewed |
-| Squadron_Refill_Threshold | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Squadron_Refill_Threshold | applied | campaign space battle return (src/campaign/tactical_return_live.cpp) | FL-23 | 10618 | src/campaign/tactical_return_live.cpp | basis: reviewed |
 | Transport_Refill_Threshold | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## GameObjectType
@@ -498,7 +498,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Enemy_Spawn_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Friendly_Spawn_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Map_Load_Spawn_Table | todo | application not recorded | — | 3776 | — | No reader on main and no retail rule cited; basis: reviewed |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 3776 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 | Reserve_Spawned_Units_Tech_0 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Reserve_Spawned_Units_Tech_1 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Reserve_Spawned_Units_Tech_2 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -514,13 +514,13 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Map_Load_Spawn_Table | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 6215 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 
 ## MarkerMode
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Map_Load_Spawn_Table | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 6215 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 | Reinforcement_Prevention_Radius | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## MarkerReinforcement
@@ -534,7 +534,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Map_Load_Spawn_Table | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 6215 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 
 ## MenuObject
 
@@ -603,9 +603,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Projectile_Cause_Invulnerability_Spawn_Effect | todo | application not recorded | — | 3776 | — | No code on the land path reads it (grep of src/apps finds no reader).; basis: reviewed |
+| Projectile_Cause_Invulnerability_Spawn_Effect | partial | TARGETED_INVULNERABILITY spawned projectiles (apps/viewer/src/battle_effects_projectiles.cpp); missing: projectiles fired by a weapon; the status-particle bone list (WPCM-04) | AB-71 | 3776 | apps/viewer/src/battle_effects_projectiles.cpp | The particle is drawn at the recipient while the delivery's status entry lasts; scripts find it as an object.; basis: reviewed |
 | Projectile_Convert_Enemy_Spawn_Effect | todo | application not recorded | — | 3776 | — | No code on the land path reads it (grep of src/apps finds no reader).; basis: reviewed |
-| Projectile_Instant_Heal_Spawn_Effect | todo | application not recorded | — | 3776 | — | No code on the land path reads it (grep of src/apps finds no reader).; basis: reviewed |
+| Projectile_Instant_Heal_Spawn_Effect | partial | AREA_EFFECT_HEAL spawned projectiles (apps/viewer/src/battle_effects_projectiles.cpp); missing: projectiles fired by a weapon; the status-particle bone list (WPCM-04) | AB-71 | 3776 | apps/viewer/src/battle_effects_projectiles.cpp | The particle is drawn at the recipient while the delivery's status entry lasts; scripts find it as an object.; basis: reviewed |
 | Projectile_Stun_Spawn_Effect | todo | application not recorded | — | 651 | — | family: vfx-models; no loader or consumer.; basis: reviewed |
 | Projectile_Weaken_Enemy_Spawn_Effect | partial | HARMONIC_BOMB and WEAKEN_ENEMY space abilities (apps/viewer/src/battle_effects_projectiles.cpp); missing: Other spawned abilities; U-10 exact placement/cancellation/autofire policy | WHE-28, WHE-29, WHE-61, WHE-62 | 4532 | apps/viewer/src/battle_effects_projectiles.cpp | G8 binds spawned projectile types, countdowns, timed category-0 modifiers and attached status particles. Nonzero placement Z offsets remain unsupported.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
 
@@ -746,12 +746,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Enemy_Spawn_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Map_Load_Spawn_Table | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Map_Load_Spawn_Table | partial | campaign space map placements (src/skirmish/start.cpp); missing: land, demo and standalone skirmish map placements | WGT-121 | 6215 | src/skirmish/start.cpp | Campaign space map objects are consumed on hits and misses. Resolved targets are created as live actors after map admission.; basis: reviewed |
 | Reserve_Spawned_Units_Tech_1 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Spawned_Squadron_Delay_Seconds | applied | whole class (src/units/unit_motion.cpp) | FL-05 | — | src/units/unit_motion.cpp | The spawner profile is read from any SPAWN_SQUADRON body regardless of class.; basis: reviewed |
 | Spawned_Squadron_Location_Bones | todo | application not recorded | — | 651 | — | family: fighters-spawn; no loader or consumer.; basis: reviewed |
 | Spawned_Squadron_Location_Flyout_Distances | todo | application not recorded | — | 651 | — | family: fighters-spawn; no loader or consumer.; basis: reviewed |
-| Starting_Spawned_Units_Tech_0 | applied | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); GC space scene (src/units/unit_motion.cpp) | WAR-23; WGT-58, WGT-59 | — | src/campaign/auto_resolve_strength.cpp; src/units/unit_motion.cpp | the loader reads it for other classes; the M2 scene's objects of this class never have it read Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer. GC space scene consumer: docs/behaviour/galactic-space-entry.md.; basis: reviewed |
+| Starting_Spawned_Units_Tech_0 | applied | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); SecondaryStructure land capture points (src/sim/tactical/session_land_combat.cpp); GC space scene (src/units/unit_motion.cpp) | WAR-23; SOS-47, WLEN-57; WGT-58, WGT-59 | — | src/campaign/auto_resolve_strength.cpp; src/sim/tactical/session_land_combat.cpp; src/units/unit_motion.cpp | Re-enabling a scripted land spawner releases its bound starting companies after transport groups (SOS-47). Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer. GC space scene consumer: docs/behaviour/galactic-space-entry.md.; basis: reviewed |
 | Starting_Spawned_Units_Tech_1 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SecondaryStructure, SpaceUnit, SpecialStructure, UniqueUnit
@@ -873,7 +873,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Is_Escort | deferred | application not recorded | — | 651 | — | WMV-55: auto-resolve primary/escort lineup selection reads the representation-specific flag through confirmed virtual dispatch. This classification remains unimplemented; physical tactical escort orders are separate and other mode/representation consumers remain unqualified.; WMV-55; basis: reviewed |
+| Is_Escort | deferred | application not recorded | — | 651 | — | The only reader found is the auto-resolve lineup update that fills the current and escort slots. Nothing executable calls it in the inspected build, so both slots stay empty (WAR-112, WAR-113). Deferred until an indirect call at run time is ruled out (WAR-AR-U01). The escort order of a launched squadron is a separate rule.; WMV-55; WAR-113; WAR-AR-U01; basis: reviewed |
 | Unit_Abilities_Data/Unit_Ability/Spawned_Object_Type | partial | FOW_REVEAL_PING owner projectile (src/sim/tactical/session_cmd_abilities.cpp); missing: FOW_REVEAL_PING fog-regrowth appearance (WFP-U1) | WFP-01, WFP-02, WFP-03 | 4532 | src/sim/tactical/session_cmd_abilities.cpp | Creates the owner reveal projectile; absent lifetime ends the stock zero-distance ping on its first flight step (WFP-03), followed by ordinary fog regrowth. WFP-U1 regrowth appearance remains capture-needed.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice. WHE-61: an unresolved reference retains the ability, recharge and sound in both load modes; creation alone is skipped. SELF_DESTRUCT still counts down and kills its owner.; basis: reviewed |
 
 ## SpawnBuilding

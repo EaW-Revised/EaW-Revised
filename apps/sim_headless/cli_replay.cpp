@@ -44,6 +44,7 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
     tactical::VictoryRules victory;
     tactical::EconomyRules economy;
     if (!options.game_root.empty()) {
+        std::optional<eawr::skirmish::DataIdentity> data_identity; // read once for this replay
         auto loaded = load_tables(options);
         if (!loaded) {
             std::cerr << eawr::core::format_diagnostic(loaded.error()) << '\n';
@@ -75,8 +76,7 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
                 if (!selected_tables) return fail(selected_tables.error());
                 tables = std::move(selected_tables).value();
             }
-            eawr::skirmish::FixtureOptions selected;
-            selected.map = metadata.map;
+            const auto selected = eawr::skirmish::recorded_fixture_options(setup, metadata.map, catalog);
             auto fixture = [&] {
                 if (setup.first_free_entity_id) {
                     // A selected-force child may use a campaign map without lobby capacity or
@@ -89,11 +89,11 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
                 return eawr::skirmish::fixture_from_options(selected, filesystem, catalog);
             }();
             if (!fixture) return fail(fixture.error());
-            auto inputs = eawr::skirmish::read_start_inputs(fixture.value(), filesystem, catalog, tables);
+            auto inputs = eawr::skirmish::read_start_inputs(fixture.value(), filesystem, catalog, tables, data_identity);
             if (!inputs) return fail(inputs.error());
             fixture = eawr::skirmish::replay_fixture(fixture.value(), inputs.value(), setup, false);
             if (!fixture) return fail(fixture.error());
-            inputs = eawr::skirmish::read_start_inputs(fixture.value(), filesystem, catalog, tables);
+            inputs = eawr::skirmish::read_start_inputs(fixture.value(), filesystem, catalog, tables, data_identity);
             if (!inputs) return fail(inputs.error());
             // Mirror the live selected-faction closure; the recording's identity still guards every load.
             std::set<std::string> missing;
@@ -231,7 +231,7 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
             content = std::move(tables).value();
             // #495: an M2 replay runs on the M2 map's fog grid, as the live session does.
             auto inputs = eawr::skirmish::read_start_inputs(eawr::skirmish::m2_fixture(), *loaded.value()->filesystem,
-                loaded.value()->catalog->catalog, *loaded.value()->tables);
+                loaded.value()->catalog->catalog, *loaded.value()->tables, data_identity);
             if (!inputs) {
                 std::cerr << eawr::core::format_diagnostic(inputs.error()) << '\n';
                 return 3;
@@ -259,7 +259,7 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
                 if (!recorded) { std::cerr << eawr::core::format_diagnostic(recorded.error()) << '\n'; return 3; }
                 fixture = std::move(recorded).value();
                 inputs = eawr::skirmish::read_start_inputs(fixture, *loaded.value()->filesystem,
-                    loaded.value()->catalog->catalog, *loaded.value()->tables);
+                    loaded.value()->catalog->catalog, *loaded.value()->tables, data_identity);
                 if (!inputs) { std::cerr << eawr::core::format_diagnostic(inputs.error()) << '\n'; return 3; }
             }
             // MTID is authoritative even without SKSU. That legacy replay mode

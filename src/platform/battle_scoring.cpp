@@ -93,6 +93,7 @@ struct BattleScoring::Impl final : ScoringLookups {
     std::string module, map;
     std::string mode{"Space"}; // Get_Game_Mode: the mode this scoring host runs for
     std::optional<bool> gate_write;
+    std::uint64_t seed{}; // the battle's seed
 
     Void event(const std::uint64_t tick, std::string name, lua::ValueList args,
         const lua::ScriptEvent::Kind kind = lua::ScriptEvent::Kind::call) {
@@ -227,17 +228,6 @@ struct BattleScoring::Impl final : ScoringLookups {
 BattleScoring::BattleScoring(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 BattleScoring::~BattleScoring() = default;
 
-bool is_scoring_creation_fault(const std::string_view code) noexcept { return lua::codes::is_script_content_fault(code); }
-
-// Every report of the scoring script's own run (a warning, a script error, an API the host lacks, a quota) ends at most
-// that script's thread or handler call: the debug build stops the thread on an error of its own and the battle goes on.
-// Allow-list (FH-17, as the tactical AI host): any other code is the host's failure and fails the visit.
-bool is_scoring_script_report(const std::string_view code) noexcept {
-    namespace codes = lua::codes;
-    return lua::codes::is_script_content_fault(code) || code == codes::invalid_request || code == codes::missing_api
-        || code == codes::unsupported_api || code == codes::script_warning;
-}
-
 std::optional<Fixed> scoring_decimal(const std::string_view raw) {
     const auto parsed = data::retail::float_value(raw); // LSL-P1: never a refusal
     if (!parsed) return std::nullopt;
@@ -247,7 +237,8 @@ std::optional<Fixed> scoring_decimal(const std::string_view raw) {
 core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vfs& files,
     const data::Catalog& catalog, const units::UnitTables& tables,
     std::map<sim::tactical::PlayerId, std::string> factions, std::string map,
-    std::optional<sim::tactical::PlayerId> local_player, std::set<sim::tactical::PlayerId> human_players) {
+    std::optional<sim::tactical::PlayerId> local_player, std::set<sim::tactical::PlayerId> human_players,
+    const std::uint64_t seed) {
     using Result = core::Result<std::unique_ptr<BattleScoring>>;
     auto constants = data::load_document(files, "data/xml/gameconstants.xml");
     if (!constants) return Result::failure(constants.error());
@@ -284,6 +275,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
     state->factions = std::move(factions);
     state->humans = std::move(human_players);
     state->local_player = local_player;
+    state->seed = seed;
     state->mode = tables.domain == sim::tactical::BattleDomain::land ? "Land" : "Space"; // Get_Game_Mode: the battle's domain
     // Find_Object_Type answers from every declared game object, as the scoring phase of the original does.
     for (const auto& definition : catalog.definitions()) {
@@ -388,6 +380,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::fresh(const bool kee
     state->categories = impl_->categories;
     state->properties = impl_->properties;
     state->mode = impl_->mode;
+    state->seed = impl_->seed;
     // The local seat is a per-peer value, never a sim input: a copy that feeds the hashed AI host (script_state_hash)
     // sees no local player on any peer. Only the presentation (results) copy keeps it.
     if (keep_local_player) state->local_player = impl_->local_player;
@@ -396,7 +389,8 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::fresh(const bool kee
 
 core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::unique_ptr<Impl> state) {
     using Result = core::Result<std::unique_ptr<BattleScoring>>;
-    auto created = lua::ScriptScheduler::create({.script_directories = lua::scoring_script_directories()}, state->manifest);
+    auto created = lua::ScriptScheduler::create(
+        {.seed = scoring_stream_seed(state->seed), .script_directories = lua::scoring_script_directories()}, state->manifest);
     if (!created) return Result::failure(created.error());
     state->scheduler.emplace(std::move(created).value());
     Impl* host = state.get();
@@ -421,12 +415,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
     handles.lookups = host;
     if (host->local_player && host->factions.contains(*host->local_player)) handles.local_player = *host->local_player;
     if (auto bound = host->environment.bind(scheduler, std::move(handles)); !bound) return Result::failure(bound.error());
-    if (auto bound = bind("StringCompare", [](lua::BindingContext&, const lua::ValueList& args) {
-        if (args.size() != 2) return Values::failure(error("StringCompare expects two strings"));
-        const auto* left = std::get_if<std::string>(&args[0].data);
-        const auto* right = std::get_if<std::string>(&args[1].data);
-        return one(lua::Value{left && right && *left == *right});
-    }); !bound) return Result::failure(bound.error());
+    if (auto bound = lua::register_string_compare(scheduler); !bound) return Result::failure(bound.error()); // L-58
     const auto method = [&](const std::uint32_t kind, std::string_view name, lua::Binding binding) {
         return scheduler.register_method(kind, name, std::move(binding));
     };
@@ -690,7 +679,7 @@ Void BattleScoring::load(const std::string_view bytes) {
     return Void::success();
 }
 
-std::vector<lua::ScriptCommand> BattleScoring::share_globals(lua::GlobalValueReader reader) {
+core::Result<std::vector<lua::ScriptCommand>> BattleScoring::share_globals(lua::GlobalValueReader reader) {
     return impl_->environment.share(std::move(reader));
 }
 std::vector<lua::ScriptCommand> BattleScoring::take_global_writes() { return impl_->environment.take_writes(); }

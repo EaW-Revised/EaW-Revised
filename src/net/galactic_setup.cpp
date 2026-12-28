@@ -81,7 +81,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
         if (payload.extra_seats[i].player == 0 || (i > 0 && payload.extra_seats[i].peer <= payload.extra_seats[i - 1].peer))
             return refuse<Bytes>(SetupReason::options, "extra seats are one per peer, ascending, on a listed faction");
     Bytes bytes(magic.begin(), magic.end());
-    word(bytes, 9, 4); // v9: WST-D1 story-event flag after the retreat-rule flag (v8 added the retreat rule, DEV-43)
+    word(bytes, 10, 4); // v10: AB-45 autofire preference per player (v9 added the WST-D1 story-event flag, v8 the DEV-43 retreat rule)
     text(bytes, roster.campaign); text(bytes, roster.difficulty);
     word(bytes, roster.custom ? 1U : 0U, 1);
     word(bytes, static_cast<std::uint64_t>(roster.credits), 8);
@@ -101,6 +101,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
         text(bytes, player.display_name);
         word(bytes, player.active ? 1U : 0U, 1); word(bytes, static_cast<std::uint8_t>(player.dropout), 1);
         blob(bytes, player.ai_configuration);
+        word(bytes, player.manual_abilities ? 1U : 0U, 1);
     }
     word(bytes, roster.seats.size(), 4);
     for (const auto& seat : roster.seats) {
@@ -132,7 +133,7 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
     GalacticSetupPayload payload;
     auto& roster = payload.roster;
     std::uint64_t version{}, credits{}, start{}, maximum{}, quota_commands{}, quota_bytes{}, count{}, vote_timeout{};
-    if (!reader.word(version, 4) || version != 9 || !reader.text(roster.campaign, gc::mp_roster_max_text)
+    if (!reader.word(version, 4) || version != 10 || !reader.text(roster.campaign, gc::mp_roster_max_text)
         || !reader.text(roster.difficulty, gc::mp_roster_max_text) || !reader.flag(roster.custom)
         || !reader.word(credits, 8) || !reader.word(start, 8) || !reader.word(maximum, 8)
         || !reader.flag(roster.allow_heroes) || !reader.word(vote_timeout, 4)
@@ -153,7 +154,8 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
         std::uint64_t id{}, faction_id{}, flags{}, dropout{};
         if (!reader.word(id, 4) || !reader.word(faction_id, 4) || !reader.word(flags, 4)
             || !reader.text(player.faction, gc::mp_roster_max_text) || !reader.text(player.display_name, input.size()) || !reader.flag(player.active)
-            || !reader.word(dropout, 1) || !reader.blob(player.ai_configuration, gc::mp_roster_max_ai_configuration))
+            || !reader.word(dropout, 1) || !reader.blob(player.ai_configuration, gc::mp_roster_max_ai_configuration)
+            || !reader.flag(player.manual_abilities))
             return malformed();
         player.player = static_cast<gc::PlayerId>(id); player.faction_id = static_cast<gc::FactionId>(faction_id);
         player.flags = static_cast<std::uint32_t>(flags);
@@ -339,6 +341,8 @@ public:
     std::vector<bool> restored, floored;
     // Stage 2: one adaptive pacer per receiving link, created only when the transport can control its send rate.
     std::vector<std::unique_ptr<TransferPacer>> pacers;
+    // Instead of it for a recovery transfer: that one runs while the others play over the same uplink.
+    std::vector<std::unique_ptr<MatchTransferPacer>> match_pacers;
     std::vector<std::uint64_t> last_pace_log;
     std::vector<std::uint32_t> released_rate;
     MessageTransport* pinned_via{};   // the transport that holds a pinned link; set while any link is pinned
@@ -372,11 +376,14 @@ public:
         if (selected) for (const auto peer : selected->peers) if (peer != 0) ++receivers;
         return save_receiver_rate_floor(receivers);
     }
+    std::uint32_t start_rate() const { return recovery_only ? std::min(receiver_floor(), match_send_rate_start) : receiver_floor(); }
     // Puts the transport's own bounds back on a link whose transfer ended or was abandoned (the rate stays where the
-    // pacer left it; a later transfer re-seeds at its start). Safe to call twice.
+    // pacer left it; a later transfer re-seeds at its start). Safe to call twice. The match pacer goes with it: it does not
+    // depend on the transfer's data, and would pin the link again while the returner restores.
     void release_floor(MessageTransport& transport, PeerIndex peer) {
         if (peer >= floored.size() || !floored[peer]) return;
         floored[peer] = false;
+        if (peer < match_pacers.size()) match_pacers[peer].reset();
         const auto rate = transport.set_send_rate_limits(peer, save_send_rate_base, save_send_rate_release_max);
         if (peer < released_rate.size()) released_rate[peer] = rate.before;
         emit("floor-released", at(last_now) + " peer=" + std::to_string(peer) + " rate_before=" + std::to_string(rate.before)
@@ -399,6 +406,31 @@ public:
             + " srtt_ms=" + std::to_string(pacer.srtt_ms()) + " min_rtt_ms=" + std::to_string(pacer.min_rtt_ms())
             + " action=" + TransferPacer::name(pacer.last_action()) + " link_ping_ms=" + std::to_string(link_ping_ms(transport, peer)));
     }
+    // One reading of the network's counters per service of a transfer into a running match.
+    void pace_match(MessageTransport& transport, PeerIndex peer, std::uint64_t now) {
+        if (!match_pacers[peer]) return;
+        const auto stats = transport.link_stats(peer);
+        if (!stats || !stats->network || !stats->queued_bytes) return;
+        auto& pacer = *match_pacers[peer]; const auto& network = *stats->network;
+        if (!pacer.observe({network.delivered_bytes, *stats->queued_bytes, network.unacked_bytes, network.ping_ms}, now)) return;
+        transport.set_send_rate_limits(peer, pacer.rate(), pacer.rate());
+        if (now < last_pace_log[peer] + 2000) return;
+        last_pace_log[peer] = now;
+        emit("pace", at(now) + " peer=" + std::to_string(peer) + " rate=" + std::to_string(pacer.rate()) + " goodput=" + std::to_string(pacer.goodput())
+            + " ping_ms=" + std::to_string(network.ping_ms) + " min_ping_ms=" + std::to_string(pacer.min_ping_ms())
+            + " queued=" + std::to_string(*stats->queued_bytes) + " action=" + TransferPacer::name(pacer.last_action()));
+    }
+    // Whether the next chunk may be queued for a peer.
+    bool window_open(PeerIndex peer, std::uint64_t held) const {
+        const auto unacknowledged = sent[peer] - acked[peer];
+        if (match_pacers[peer]) return unacknowledged < match_window_bytes && held < match_pacers[peer]->queue_target();
+        return unacknowledged < window_bytes_for(peer);
+    }
+    // Tells the pacer which chunks the transport has not sent yet, so its round trips start when a chunk really leaves.
+    void note_queue(MessageTransport& transport, PeerIndex peer, std::uint64_t now) {
+        if (!pacers[peer]) return;
+        if (const auto stats = transport.link_stats(peer); stats && stats->queued_bytes) pacers[peer]->on_queue(*stats->queued_bytes, now);
+    }
     std::uint64_t window_bytes_for(PeerIndex peer) const {
         return peer < pacers.size() && pacers[peer] ? pacers[peer]->window_bytes() : save_window_chunks * save_chunk_bytes;
     }
@@ -418,14 +450,21 @@ public:
     // Fills one peer's window. Called from pump and, on the host, when an acknowledgement frees space,
     // so the next chunks leave in the same frame the acknowledgement arrived in.
     core::Result<void> send_window(MessageTransport& transport, PeerIndex peer, std::uint64_t now) {
-        while (sent[peer] < view.total && sent[peer] - acked[peer] < window_bytes_for(peer)) {
+        const auto sent_before = sent[peer];
+        std::uint64_t held = 0;
+        if (recovery_only) {   // the recovery package shares the link
+            const auto stats = transport.link_stats(peer);
+            if (stats && stats->queued_bytes) held = *stats->queued_bytes;
+        }
+        while (sent[peer] < view.total && window_open(peer, held)) {
             SendRateReport rate;
             if (peer < floored.size() && !floored[peer]) {
                 // Every transfer re-seeds each link at its own start (the stage-1 share), never inheriting a leftover rate.
-                floored[peer] = true; rate = transport.set_send_rate_limits(peer, receiver_floor(), receiver_floor());
+                floored[peer] = true; rate = transport.set_send_rate_limits(peer, start_rate(), start_rate());
                 if (rate.controlled) {
                     pinned_via = &transport;
-                    pacers[peer] = std::make_unique<TransferPacer>(receiver_floor());
+                    if (recovery_only) match_pacers[peer] = std::make_unique<MatchTransferPacer>(start_rate());
+                    else pacers[peer] = std::make_unique<TransferPacer>(start_rate());
                     last_pace_log[peer] = now;
                 }
             }
@@ -444,12 +483,13 @@ public:
             if (!view.timed_chunks) {
                 view.timed_chunks = true; view.first_chunk_ms = now;
                 emit("first-chunk", at(now) + " peer=" + std::to_string(peer) + " window_chunks=" + std::to_string(save_window_chunks)
-                    + " floor=" + std::to_string(receiver_floor()) + " rate_before=" + std::to_string(rate.before) + " rate_after=" + std::to_string(rate.after)
+                    + " floor=" + std::to_string(start_rate()) + " rate_before=" + std::to_string(rate.before) + " rate_after=" + std::to_string(rate.after)
                     + " ping_ms=" + std::to_string(rate.ping_ms) + " controlled=" + (rate.controlled ? "yes" : "no"));
             }
-            sent[peer] += length;
+            sent[peer] += length; held += length;
             if (pacers[peer]) pacers[peer]->on_send(sent[peer], now);
         }
+        if (sent[peer] != sent_before) note_queue(transport, peer, now);
         return core::Result<void>::success();
     }
 
@@ -528,7 +568,7 @@ core::Result<void> GalacticCheckpointTransfer::select(MessageTransport& transpor
     state->started = now; state->last_now = now; state->local_progress = now;
     state->sent.resize(transport.peer_count()); state->acked.resize(transport.peer_count());
     state->progress.assign(transport.peer_count(), now); state->restored.resize(transport.peer_count()); state->floored.assign(transport.peer_count(), false);
-    state->pacers.resize(transport.peer_count()); state->last_pace_log.assign(transport.peer_count(), 0); state->released_rate.assign(transport.peer_count(), 0);
+    state->pacers.resize(transport.peer_count()); state->match_pacers.resize(transport.peer_count()); state->last_pace_log.assign(transport.peer_count(), 0); state->released_rate.assign(transport.peer_count(), 0);
     state->step_done.assign(transport.peer_count(), 0); state->step_total.assign(transport.peer_count(), 0);
     state->restored[0] = !host_pending; state->selected = std::move(manifest); state->outgoing = std::move(bytes);
     impl_->release_floors(transport);
@@ -697,6 +737,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
             || offset > state.sent[received.from] || (offset != state.view.total && offset % save_chunk_bytes != 0))
             return state.refuse(transport, "invalid_progress");
         state.acked[received.from] = offset; state.progress[received.from] = now;
+        state.note_queue(transport, received.from, now);
         if (state.pacers[received.from]) state.apply_pace(transport, received.from, now, state.pacers[received.from]->on_ack(offset, now));
         if (++state.acks_seen % 10 == 1 || offset == state.view.total)
             state.emit("chunk-ack", state.at(now) + " peer=" + std::to_string(received.from) + " acked=" + std::to_string(offset)
@@ -706,6 +747,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
             state.view.last_chunk_ms = std::max(state.view.last_chunk_ms, now);
             state.release_floor(transport, received.from);
         }
+        state.pace_match(transport, received.from, now);
         // The acknowledgement freed window space: refill it now instead of waiting for the next pump.
         if (!state.restored[received.from]) return state.send_window(transport, received.from, now);
         return core::Result<void>::success();
@@ -844,6 +886,7 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
         // A guest that holds the file keeps saying so every couple of seconds while it restores; silence means it is gone or stuck.
         if (restoring && state.step_total[peer] && now - state.progress[peer] >= heartbeat_silence_ms)
             return state.refuse(transport, "restore_heartbeat_lost");
+        state.note_queue(transport, peer, now); state.pace_match(transport, peer, now);
         if (state.pacers[peer]) state.apply_pace(transport, peer, now, state.pacers[peer]->on_tick(now));
         // One bounded window per peer; no checkpoint copy enters send queues in full.
         if (auto window = state.send_window(transport, peer, now); !window) return window;

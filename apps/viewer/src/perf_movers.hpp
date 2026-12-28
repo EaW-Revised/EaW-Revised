@@ -50,6 +50,37 @@ template <typename Id, typename Eligible>
     return kept < (want + 1U) / 2U || (kept < want && frame % 15U == 0U);
 }
 
+// Which frames get movers rows. The caller forgets its followed set and caches when `new_session` is set.
+class RowGate final {
+public:
+    struct Answer final {
+        bool new_session{};
+        bool write{};
+    };
+    // `serial` names the live session, `number` the last frame that filled its battle frame (it stands still when a step
+    // fails), `ended` that a frame reached the battle's end tick. Several frames may show the same latest tick: the rows
+    // measure the interpolation between ticks. Once the battle ended only a frame that still moves the presented tick counts.
+    [[nodiscard]] constexpr Answer step(const std::uint64_t serial, const std::uint64_t number, const double presented_tick,
+        const bool ended) noexcept {
+        Answer answer{.new_session = !last_ || last_->serial != serial, .write = false};
+        if (answer.new_session) last_.reset();
+        if (number == 0U || (last_ && (last_->number == number || (ended && presented_tick <= last_->presented_tick)))) {
+            if (!last_) last_ = Last{serial, number, presented_tick};
+            return answer;
+        }
+        last_ = Last{serial, number, presented_tick};
+        answer.write = true;
+        return answer;
+    }
+
+private:
+    struct Last final {
+        std::uint64_t serial{}, number{};
+        double presented_tick{};
+    };
+    std::optional<Last> last_;
+};
+
 // --eawr-perf-screenshot-frames a,b,c (report path only): trace frame numbers (the `frame` column) whose rendered picture is
 // written to <trace>.frame-<N>.png. At most max_screenshot_frames; a bad list is refused whole so a typo cannot silently
 // capture nothing.

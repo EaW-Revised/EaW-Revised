@@ -1,8 +1,8 @@
 #include "planet_effect_defaults.hpp"
 
 #include "eawr/assets/effect.hpp"
+#include "eawr/assets/effect_file.hpp"
 #include "eawr/core/text.hpp"
-#include "eawr/scene/scene.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,15 +30,24 @@ bool samples_anisotropically(const assets::EffectView& effect) {
     return false;
 }
 
+bool mounted_effect_samples_anisotropically(const vfs::Vfs& filesystem, const std::string_view effect) {
+    std::string_view stem = effect.substr(effect.find_last_of("/\\") + 1); // npos + 1 is 0: no folder
+    stem = stem.substr(0, stem.find('.'));
+    if (stem.empty()) return false;
+    const auto file = assets::find_compiled_effect(filesystem, stem);
+    if (!file) return false;
+    const auto bytes = filesystem.open(*file);
+    if (!bytes) return false;
+    const auto compiled = assets::read_compiled_effect(bytes.value());
+    return compiled && samples_anisotropically(compiled.value());
+}
+
 PlanetEffectDefaults mounted_planet_defaults(const vfs::Vfs& filesystem) {
     PlanetEffectDefaults result;
-    if (const auto glow = filesystem.open("data/art/shaders/meshadditive.fxo")) {
-        const auto additive = assets::read_compiled_effect(glow.value());
-        result.glow_anisotropic = additive && samples_anisotropically(additive.value());
-    }
-    scene::VfsAssetCache cache(filesystem);
-    result.planet_aliased = !scene::compiled_effect_alias(cache.access(), "Planet.fx").empty();
-    const auto bytes = filesystem.open("data/art/shaders/planet.fxo");
+    result.glow_anisotropic = mounted_effect_samples_anisotropically(filesystem, "MeshAdditive.fx");
+    const auto file = assets::find_compiled_effect(filesystem, "Planet.fx");
+    if (!file) return result;
+    const auto bytes = filesystem.open(*file);
     if (!bytes) return result;
     const auto effect = assets::read_compiled_effect(bytes.value());
     if (!effect) return result;

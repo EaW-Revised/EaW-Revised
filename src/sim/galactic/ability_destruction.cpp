@@ -1,5 +1,6 @@
 #include "session_impl.hpp"
 #include "encoding.hpp"
+#include "landed_types.hpp"
 #include "eawr/sim/galactic/ability_host.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 
@@ -84,17 +85,11 @@ void GalacticSession::Impl::prepare_destruction(const GameCommand& command, cons
 }
 
 std::vector<TypeId> GalacticSession::Impl::landed_current_types(const std::size_t index) const {
-    std::vector<TypeId> landed;
-    if (!control || index >= control->planets.size()) return landed;
-    for (const auto& force : control->planets[index].landed) {
-        const auto* contents = movement_inputs ? find(movement_inputs->contents, force.id, [](const auto& r) { return r.container; }) : nullptr;
-        if (!contents) continue;
-        for (const auto& child : contents->children) {
-            const auto row = actor_records.find(child.id);
-            landed.push_back(row == actor_records.end() ? child.type : row->second.current_type);
-        }
-    }
-    return landed;
+    if (!control || index >= control->planets.size()) return {};
+    return detail::landed_types(control->planets[index], movement_inputs.get(), [&](const FleetMember& child) {
+        const auto row = actor_records.find(child.id);
+        return row == actor_records.end() ? child.type : row->second.current_type;
+    });
 }
 void GalacticSession::Impl::execute_destruction(const GameCommand& command, const CensusObject& supplied,
     const PreparedAbility& prepared, std::uint64_t tick, std::vector<GalacticEvent>& events) {

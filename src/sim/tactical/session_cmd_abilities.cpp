@@ -33,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -226,7 +227,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_replenis
         const SquadronTable& squadron_table, std::map<EntityId, PadState>& pads,
         std::map<EntityId, ConstructionState>& construction) const {
     LiveUnit* source = &staged.at(unit_id);
-    const auto group_for = [unit_id](const std::vector<Squadron>& groups) -> const Squadron* {
+    const auto group_for = [unit_id](const std::span<const Squadron> groups) -> const Squadron* {
         const auto group = std::find_if(groups.begin(), groups.end(),
             [unit_id](const Squadron& entry) { return entry.container == unit_id; });
         return group == groups.end() ? nullptr : &*group;
@@ -408,7 +409,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_beam_abi
     }
     const auto previous = state.target;
     if (payload.action == AbilityAction::deactivate) {
-        phase.impl_->release_beam(source, payload.ability, command_tick);
+        phase.impl_->release_beam(source, payload.ability, command_tick, AbilityEndCause::switched_off);
         if (payload.ability == AbilityKind::tractor_beam) phase.impl_->register_tractor(source, nullptr);
     } else {
         // Prevent_All_Fire: a held unit cannot start a beam weapon (the beams that damage: energy weapon, super laser).
@@ -424,7 +425,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_beam_abi
             return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
         // WHE-60: retarget unlocks the old recipient before installing the new source entry.
         if (state.active) {
-            phase.impl_->release_beam(source, payload.ability, command_tick);
+            phase.impl_->release_beam(source, payload.ability, command_tick, AbilityEndCause::new_order);
             state.ready_tick = command_tick;
         }
         static_cast<void>(phase.impl_->lock_beam(source, payload.target, payload.ability, command_tick));
@@ -504,7 +505,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_concentr
     }
     if (payload.action == AbilityAction::deactivate) {
         const auto previous_target = state.target;
-        static_cast<void>(deactivate_ability(ability, state, command_tick));
+        static_cast<void>(deactivate_ability(ability, state, command_tick, AbilityEndCause::switched_off));
         state.target = invalid_entity_id;
         state.target_hardpoint = no_hardpoint;
         source.abilities->concentrate_recruits.clear();
@@ -526,8 +527,8 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_concentr
         return core::Result<RejectReason>::success(RejectReason::target_not_hostile);
     }
     const auto* target_profile = phase.impl_->combat.find(target->second.state.type_id);
-    if (target_profile == nullptr || !special_type_matches(nested->filter, target->second.state.type_id,
-        target_profile->category_bits)) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
+    if (target_profile == nullptr || !special_target_admitted(*nested,
+        phase.impl_->special_target_state(target->second, *target_profile))) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
     if (payload.target_hardpoint != no_hardpoint && !phase.impl_->target_hardpoint_standing(target->second, payload.target_hardpoint)) {
         return core::Result<RejectReason>::success(RejectReason::hardpoint_invalid);
     }
@@ -749,7 +750,10 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_ion_cann
         break;
     }
     case AbilityAction::deactivate:
-        if (team->active) phase.impl_->finish_ion_shot(*team, craft, container.state.type_id, command_tick);
+        if (team->active) {
+            phase.impl_->finish_ion_shot(*team, craft, container.state.type_id, command_tick, AbilityEndCause::switched_off);
+            phase.impacts_->events->push_back(ion_finished_event(container.state, command_tick));
+        }
         break;
     case AbilityAction::autofire_on:
     case AbilityAction::autofire_off:
@@ -820,7 +824,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::switch_ordinar
     case AbilityAction::deactivate:
         for (auto* live : holders) {
             auto& slot = slot_of(*live);
-            const auto switched = deactivate_ability(profile_of(*live), slot, command_tick);
+            const auto switched = deactivate_ability(profile_of(*live), slot, command_tick, AbilityEndCause::switched_off);
             if (switched.changed && payload.ability == AbilityKind::sensor_jamming) phase.register_jammer(live->state.entity_id, false);
             if (switched.changed && payload.ability == AbilityKind::stealth) Impl::clear_stealth(*live); // WST-05
             if (switched.speed) changed_speed.push_back(live->state.entity_id);

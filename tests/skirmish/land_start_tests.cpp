@@ -4,11 +4,13 @@
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_flag.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
+#include "eawr/core/host_probe.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/live_session.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/tactical/session.hpp"
@@ -26,6 +28,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -37,6 +41,7 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -291,6 +296,8 @@ void lazy_land_list_contract() {
         for (const char c : name) { root.push_back(c); root.push_back(0); }
         root.push_back(0); root.push_back(0);
         integer(file_bytes, 0); integer(file_bytes, static_cast<std::uint32_t>(root.size())); file_bytes += root;
+        integer(file_bytes, 3); integer(file_bytes, 28); integer(file_bytes, 3); // three team starts behind the header
+        for (std::uint32_t value = 0; value < 6; ++value) integer(file_bytes, std::bit_cast<std::uint32_t>(static_cast<float>(value)));
         integer(file_bytes, 99); integer(file_bytes, body_bytes); file_bytes.append(body_bytes, '\0');
         std::ofstream file(directory / "art/maps" / ("_mp_land_many_" + std::to_string(index) + ".ted"), std::ios::binary);
         file.write(file_bytes.data(), static_cast<std::streamsize>(file_bytes.size()));
@@ -312,7 +319,8 @@ void lazy_land_list_contract() {
     expect(listed.size() == map_count, "every land map of the fixture is listed");
     expect(std::all_of(listed.begin(), listed.end(), [](const auto& map) {
         return map.pending && map.domain == BattleDomain::land && map.teams.empty() && map.unavailable.empty()
-            && map.metadata.capacity == 4U && map.name.starts_with("M");
+            && map.metadata.capacity == 4U && map.name.starts_with("M")
+            && map.metadata.start_positions && map.metadata.start_positions->size() == 3 && map.metadata.start_positions->at(2).y == 5.0F;
     }), "a listed land map carries its header's name and metadata and is pending");
     expect(counted(listing, lp::Counter::map_decodes) == 0, "listing the land maps decodes no map");
     expect(counted(listing, lp::Counter::map_list_read_bytes) <= map_count * 64U * 1024U,
@@ -339,8 +347,8 @@ void lazy_land_list_contract() {
     // The fixture has no XML, so the read ends in the map's own reason; the entry says so instead of staying pending.
     expect(!chosen.unavailable.empty() && chosen.unavailable == again.unavailable && !again.pending,
         "a map that cannot start says why, the same way the second time");
-    // One map's read opens that map's file more than once (entry, land inputs, shared start inputs); the other 63 stay unread.
-    expect(first_read >= 1 && first_read <= 4, "choosing decodes only the chosen map");
+    // The entry, the land inputs and the shared start inputs take one decode; the other 63 maps stay unread.
+    expect(first_read == 1, "choosing decodes only the chosen map, once");
     expect(counted(selecting, lp::Counter::map_decodes) == first_read, "choosing it again decodes nothing");
     expect(store->puts["land-entry"] == 1, "only the chosen map's entry is stored");
     const auto relisted = take(skirmish::land_setup_map_headers(*filesystem, *catalog, {}, 1, store.get()));
@@ -374,6 +382,20 @@ void setup_domain_contract() {
     expect(land.domain == BattleDomain::land && land.slots->at(0).human && land.slots->at(1).human
             && land.slots->at(1).difficulty == AiLevel{},
         "a land map yields the land domain with no AI rows");
+    {
+        // An entry that is not read yet shows one team per start of its header, open to every playable faction, and never starts.
+        auto unread = map;
+        unread.pending = true;
+        unread.teams.clear();
+        const std::vector<skirmish::SetupFaction> factions{{"Rebel", {}, {}, false}, {"Empire", {}, {}, false}};
+        skirmish::provisional_land_teams(unread, factions);
+        expect(unread.teams.size() == 3 && unread.teams[2].team == 2
+                && unread.teams[2].factions == std::vector<std::string>{"Rebel", "Empire"},
+            "an unread land map offers its header's starts to every playable faction");
+        expect(!skirmish::setup_options(selection, std::vector<skirmish::SetupMap>{unread}), "an unread land map cannot start");
+        unread.pending = false;
+        expect(skirmish::setup_options(selection, std::vector<skirmish::SetupMap>{unread}).has_value(), "once read it can");
+    }
     skirmish::FixtureOptions untouched;
     expect(untouched.domain == BattleDomain::space, "options default to the space domain");
     expect(skirmish::land_skirmish_enabled == (EAWR_LAND_SKIRMISH != 0), "the flag header follows the build option");
@@ -384,6 +406,52 @@ void setup_domain_contract() {
 
 // LR4-15..17, WBP-25/26/44..46. The parent is absent from the pad closure.
 // The sibling processor and the other domain's extractor are both loaded.
+// WLEN-21: the Weatherproof card is for sale only in a battle whose own environment record has a weather.
+void weatherproof_card(skirmish::Fixture fixture, skirmish::LandStartInputs inputs, const skirmish::LandContentInputs& gates) {
+    using skirmish::type_id;
+    auto& tables = inputs.pad_tables;
+    tables.domain = BattleDomain::land;
+    units::UnitType producer, card;
+    producer.id = "Weather_Centre";
+    producer.production.buildable = {{"Mod_Dawn", {"Weather_Card"}}};
+    card.id = "Weather_Card";
+    card.production.upgrade_object = card.production.weatherproof = true;
+    card.production.production_queue = "Tactical_Upgrades";
+    card.production.build_cost_multiplayer = whole(50); card.production.build_time_seconds = whole(1);
+    card.inactive_abilities = {"Weatherproof_Ability Cover"};
+    tables.units = {producer, card};
+
+    assets::RawField scenario{0x29, 0, {}};
+    for (const auto letter : std::string_view("RAIN")) scenario.bytes.push_back(static_cast<std::byte>(letter));
+    scenario.bytes.push_back(std::byte{});
+    assets::EnvironmentDescriptor clear_day, rain;
+    clear_day.name = "Noon_Clear"; rain.name = "Noon_Rain"; rain.fields = {scenario};
+    inputs.map.kind = assets::MapKind::land;
+    inputs.map.environments = {clear_day, rain};
+    LandWeatherPattern pattern;
+    pattern.type = LandWeatherType::rain; pattern.intensity = whole(1); pattern.duration = whole(10);
+    inputs.weather = {{"Rain", "", {pattern}}};
+    inputs.weather_tables.accuracy[static_cast<std::size_t>(LandWeatherType::rain)]["DEFAULT"] = Fixed::from_ratio(1, 2).value();
+
+    const auto offered = [&](const std::uint64_t seed, const bool sold, const char* message) {
+        fixture.seed = seed;
+        const auto built = take(skirmish::build_land_start(fixture, inputs, gates));
+        const auto* menu = built.content.economy.menu(type_id(producer.id), skirmish::faction_id("Mod_Dawn"));
+        const auto* option = menu ? menu->find(type_id(card.id)) : nullptr;
+        expect(option && option->available == sold && (option->disabled_reason == "This battle has no weather.") == !sold, message);
+    };
+    std::array<std::optional<std::uint64_t>, 2> seeds;
+    for (std::uint64_t seed = 0; seed < 64; ++seed) seeds.at(land_start_light(seed, skirmish::land_lights(inputs.map))) = seed;
+    expect(seeds[0] && seeds[1], "the seeds reach both records");
+    if (!seeds[0] || !seeds[1]) return;
+    offered(*seeds[0], false, "WLEN-21: a clear battle on a map that also has rain does not sell the card");
+    offered(*seeds[1], true, "WLEN-21: the rainy battle on the same map sells the card");
+    inputs.weather_tables = {};
+    offered(*seeds[1], false, "WLEN-21: weather that changes nothing does not sell the card");
+    inputs.map.environments = {clear_day};
+    offered(*seeds[1], false, "WLEN-21: a map without weather does not sell the card");
+}
+
 void income_research(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
     const skirmish::LandContentInputs& gates) {
     using skirmish::type_id;
@@ -885,15 +953,15 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
         const auto short_exit = take(skirmish::build_land_start(fixture, inputs, deployable));
         policy.clocks->undeploy = policy.clocks->deploy;
         deployable.abilities.profiles.front().abilities.front().expiration_frames = 10;
-        const auto timed = take(skirmish::build_land_start(fixture, inputs, deployable));
-        for (const auto* start : {&short_exit, &timed}) {
+        const auto long_exit = take(skirmish::build_land_start(fixture, inputs, deployable));
+        for (const auto* start : {&short_exit, &long_exit}) {
             const auto& fire = start->content.land.fire_deployments.at(body);
             expect(!fire.clocks && fire.body.mobile && !fire.body.deployed,
                 "LC-31: unsupported clocks leave the mobile permissions in the start");
         }
         policy.clocks.reset();
         expect(take(skirmish::build_land_start(fixture, inputs, deployable)).start.setup.content_identity
-                == timed.start.setup.content_identity,
+                == long_exit.start.setup.content_identity,
             "LC-31: a discarded phase clock does not affect the start digest");
     }
     for (auto& row : armed.land.companies.front().members) row.locomotion.maximum_speed = {};
@@ -1255,6 +1323,7 @@ void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs 
     inputs.pad_prevention_radii.emplace(tower, whole(100));
     inputs.reinforcement_constants.use_points = false;
     inputs.reinforcement_constants.delay_frames = 10;
+    inputs.reinforcement_constants.allow_fraction = Fixed::from_raw(Fixed::scale / 4);
     units::LandStaticObject other;
     other.id = "Mod_Other"; other.reinforcement_prevention_radius = whole(1);
     inputs.static_tables.land_static_objects.push_back(other);
@@ -1275,6 +1344,9 @@ void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs 
         && rules.preventions[0].type < rules.preventions[1].type && rules.prevention(type_id(other.id))
         && !rules.prevention(type_id(site.id)) && !rules.prevention(type_id(factory.id)),
         "LC-45: only the completed type supplements the ordered static rules");
+    expect(rules.allow_fraction == Fixed::from_raw(Fixed::scale / 4)
+        && built.content.economy.population_allow_fraction == rules.allow_fraction,
+        "LC-48/WR-04: the shown land population rounds with the call-in check's allowance");
     inputs.pad_prevention_radii.at(tower) = whole(101);
     const auto changed = build();
     const auto mismatch = sim::describe_mismatch(built.start.identity, changed.start.identity);
@@ -1556,6 +1628,23 @@ void contracts() {
         expect(skirmish::build_land_start(allied, legacy, bindings).has_value(),
             "legacy land teammates may keep different factions when a later row supplies the opponent");
     }
+    {   // PL-02, PL-05: the console's box is the model's, whatever the authored hard extents say; it blocks at its scale.
+        auto boxed = tables;
+        for (auto& row : boxed.land_companies) for (auto& body : row.locomotion) {
+            body.scale_factor = Fixed::from_ratio(7, 4).value();
+            body.hard_x = body.hard_y = whole(28);
+            body.collision_x = whole(20); body.collision_y = whole(32);
+            body.collision_centre_y = whole(-8);
+        }
+        const std::array<std::string, 1> selected{company.id};
+        const auto bound = take(skirmish::build_land_bindings(boxed, selected, authored_inputs));
+        const auto& body = bound.land.companies.front().members.front();
+        expect(body.model_half == sim::math::Vec2{whole(20), whole(32)} && body.world_half == sim::math::Vec2{whole(35), whole(56)},
+            "a member carries its model box unscaled and scaled");
+        expect(body.model_centre == sim::math::Vec2{{}, whole(-8)} && body.world_centre == sim::math::Vec2{{}, whole(-14)},
+            "with its centre where the model has it");
+        expect(body.hard_x == whole(49) && body.hard_y == whole(49), "its hard extents stay the authored ones times the scale");
+    }
     scripted_placements(fixture, inputs, authored_inputs);
     domination_start(fixture, inputs);
     // Menu start (no bindings file) uses this default: Clear is bit 1, the build is deterministic, all 8 seats have capacity.
@@ -1582,6 +1671,21 @@ void contracts() {
     }
     const auto authored_start = take(skirmish::build_land_start(fixture, inputs, authored_inputs));
     income_research(fixture, inputs, authored_inputs);
+    weatherproof_card(fixture, inputs, authored_inputs);
+    {
+        auto mod_tables = tables;
+        auto& admitted = mod_tables.land_movement_classes.front().passabilities;
+        admitted = {"cLeAr", "wAtEr", "None"};
+        auto mod_inputs = inputs;
+        mod_inputs.common.tables = &mod_tables;
+        const auto built = take(skirmish::build_land_start(fixture, mod_inputs, adapter_inputs(mod_tables)));
+        const auto masks = built.content.land_terrain->movement_masks();
+        expect(masks.size() == 1 && masks.front().bits == 33, "mod movement class admits clear and water at their TED bits");
+        admitted.push_back("UnknownSurface");
+        const auto refused = skirmish::build_land_start(fixture, mod_inputs, adapter_inputs(mod_tables));
+        expect(!refused && refused.error().message.find("UnknownSurface") != std::string::npos,
+            "an unknown terrain name refuses the entire mod movement-class mask");
+    }
     {
         auto different_ground = inputs;
         different_ground.map.terrain->samples.front().height_sample = 1;
@@ -1680,7 +1784,7 @@ void contracts() {
     prop.fine_tune = false; prop.scale_factor = whole(1);
     static_inputs.static_tables.land_static_objects.push_back(prop);
     auto static_gates = authored_inputs;
-    static_gates.unverified_passability_bits.push_back({"ModObstacle", 2});
+    static_gates.unverified_passability_bits = {{"Clear", 1}, {"ModObstacle", 2}};
     skirmish::LandStaticGate prop_gate; prop_gate.type = prop.id; prop_gate.primary_passability = 2;
     static_gates.unverified_static_objects.push_back(prop_gate);
     const auto static_start = take(skirmish::build_land_start(fixture, static_inputs, static_gates));
@@ -1875,6 +1979,24 @@ void contracts() {
         "a team-forming first survivor refuses an explicit binding without converted team speed");
     compare(fixture, inputs, bindings);
     auto built = take(skirmish::build_land_start(fixture, inputs, bindings));
+    {
+        // AB-45: the old record is internally valid. Only the mounted adapter identity changed.
+        auto changed = bindings;
+        changed.identity[0] ^= 1;
+        const auto mounted = take(skirmish::build_land_start(fixture, inputs, changed));
+        TacticalReplay record; record.setup = built.start.setup; record.final_tick_count = 1;
+        const auto parsed = take(parse_replay(take(write_replay(record))));
+        expect(take(platform::headless_tick_hashes(parsed, built.content)).size() == 1,
+            "direct land playback accepts the matching mounted content");
+        const auto refused = platform::headless_tick_hashes(parsed, mounted.content);
+        expect(!refused && refused.error().code == sim::match_identity_mismatch_code
+            && refused.error().message.find("land-content") != std::string::npos,
+            "direct land playback refuses a different adapter before tick one and names the mismatch");
+        const auto live = platform::LiveSession::start(parsed, mounted.content, {});
+        expect(!live && live.error().code == sim::match_identity_mismatch_code
+            && live.error().message.find("land-content") != std::string::npos,
+            "live playback reports the same land identity refusal");
+    }
     auto chosen_inputs = inputs;
     chosen_inputs.common.land_victory_condition = VictoryCondition::enemy_hq_destroyed;
     const auto chosen = take(skirmish::build_land_start(fixture, chosen_inputs, bindings));
@@ -2008,6 +2130,21 @@ void contracts() {
             };
             const auto normal = take(skirmish::build_land_start(ai_fixture(AiLevel::normal), ai_inputs, bindings));
             const auto humans = take(skirmish::build_land_start(fixture, ai_inputs, bindings));
+            {   // AB-45: humans are armed by default; only the slot that turned the preference off gets the player flag.
+                auto choices = fixture; choices.slots[1].abilities_autofire = false;
+                const auto mixed = take(skirmish::build_land_start(choices, ai_inputs, bindings));
+                const auto flag = [](const auto& start, const std::size_t index) {
+                    return (start.start.setup.players[index].flags & player_flag_manual_abilities) != 0U;
+                };
+                expect(mixed.content.abilities.humans == std::vector<PlayerId>{1, 2}
+                    && mixed.content.abilities.autofire_defaults == std::vector<PlayerId>{1, 2}
+                    && !flag(mixed, 0) && flag(mixed, 1) && !flag(humans, 0) && !flag(humans, 1),
+                    "AB-45: a land start carries each human's own autofire preference");
+                auto unattended = ai_fixture(AiLevel::normal); unattended.slots[1].abilities_autofire = false;
+                const auto ai_start = take(skirmish::build_land_start(unattended, ai_inputs, bindings));
+                expect(ai_start.content.abilities.humans == std::vector<PlayerId>{1} && !flag(ai_start, 1),
+                    "AB-45: an AI land player takes no autofire preference");
+            }
             for (const auto* start : {&normal, &humans}) {
                 const bool menu = start == &humans;
                 const PlayerId local = menu ? 2U : 1U;
@@ -2015,6 +2152,7 @@ void contracts() {
                 expect(victory.humans == (menu ? std::vector<PlayerId>{1, 2} : std::vector<PlayerId>{1})
                     && victory.controlled_players == std::vector<PlayerId>{1, 2},
                     "land start preserves human and unattended lobby rows for quit without SKSU");
+                expect(start->content.abilities.humans == victory.humans, "AB-40: the land start names the players a person commands");
                 auto game = take(TacticalSession::create(start->start.setup, start->content));
                 if (!menu) expect(!game.submit({{0, 2, 0}, {}, QuitPayload{}}), "an AI cannot quit a land start");
                 expect(game.submit({{0, local, 0}, {}, QuitPayload{}}).has_value(), "a human can quit the built land start");
@@ -2382,16 +2520,29 @@ void domain_lists(const vfs::Vfs& filesystem, const data::Catalog& catalog, cons
         const auto resolve = skirmish::land_setup_resolver(
             std::shared_ptr<const vfs::Vfs>(std::shared_ptr<const vfs::Vfs>(), &filesystem),
             std::shared_ptr<const data::Catalog>(std::shared_ptr<const data::Catalog>(), &catalog), nullptr);
+        std::size_t with_starts = 0;
         for (std::size_t index = 0; index < land.size(); ++index) {
             auto map = on[space.size() + index];
             expect(map.pending && map.path == land[index].path && map.name == land[index].name
                     && map.context_name == land[index].context_name,
                 "a setup list land entry is pending and named from its header");
+            auto shown = map;
+            skirmish::provisional_land_teams(shown, skirmish::setup_factions(catalog));
             resolve->resolve(map);
+            // What the lobby shows before the read is what the read gives, so nothing jumps on a stock map. A map whose header
+            // gives no starts gets its start icons with the read.
+            expect(!map.unavailable.empty() || (std::equal(map.teams.begin(), map.teams.end(), shown.teams.begin(), shown.teams.end(),
+                    [](const auto& a, const auto& b) { return a.team == b.team && a.factions == b.factions; })
+                    && (!shown.metadata.start_positions || (map.metadata.start_positions
+                        && map.metadata.start_positions->size() == shown.metadata.start_positions->size()))),
+                ("a stock land map's teams are the ones shown before it is read: " + map.path).c_str());
+            with_starts += shown.metadata.start_positions ? 1U : 0U;
             expect(!map.pending && land_row(map) == land_row(land[index])
                     && map.metadata.start_positions.has_value() == land[index].metadata.start_positions.has_value(),
                 "a chosen land map's entry is the whole list's entry");
         }
+        // Two installed maps (Honoghr, Utapau) put an embedded picture before their starts.
+        expect(with_starts + 2 >= land.size(), "the headers of the stock land maps give their team starts");
     }
     {
         // The frozen pre-change list: every land entry (teams, factions, spawn capacity, unavailable, names, context) of the
@@ -2535,6 +2686,17 @@ void domain_lists(const vfs::Vfs& filesystem, const data::Catalog& catalog, cons
                 && alone.value().common.map_sha256 == cached.value().common.map_sha256
                 && alone.value().static_tables.land_static_objects.size() == cached.value().static_tables.land_static_objects.size(),
                 "a shared-cache read gives the per-map read's placements, factions and static types");
+            // The setup list lends its own decode of the map: the same inputs without another one.
+            const auto decoded = take(assets::load_map(filesystem, fixture.map, types));
+            shared.decoded_map = &decoded;
+            const auto lent = skirmish::read_start_inputs(fixture, filesystem, catalog, none, identity, shared);
+            shared.decoded_map = nullptr;
+            expect(static_cast<bool>(lent) && lent.value().placements.size() == alone.value().common.placements.size()
+                && lent.value().map_sha256 == alone.value().common.map_sha256
+                && lent.value().map_extents == alone.value().common.map_extents
+                && lent.value().map_bounds.map_box == alone.value().common.map_bounds.map_box
+                && lent.value().map_bounds.camera_box == alone.value().common.map_bounds.camera_box,
+                "a read with a lent map gives the per-map read's inputs");
         }
     }
     expect(std::equal(space.begin(), space.end(), on.begin(), [](const auto& a, const auto& b) { return a.path == b.path; }),
@@ -3368,6 +3530,83 @@ void stock_company_fit(units::LoadInput load) {
     }
 }
 
+// The Remake's land skirmish maps (its own custom ones; the stock names hold one-player placeholders): each must be listed with
+// at least two players, usable, and must start for a human on each side as the viewer starts it.
+int remake_land_maps(const std::filesystem::path& game, const std::filesystem::path& mod) {
+    auto roots = vfs::mod_chain_roots(mod);
+    for (const auto& [name, root] : roots) if (!std::filesystem::is_directory(root)) {
+        std::cout << "SKIPPED: Remake chain layer is not installed: " << name << '\n';
+        return 77;
+    }
+    roots.emplace_back("expansion", game / "corruption" / "Data");
+    roots.emplace_back("base", game / "GameData" / "Data");
+    auto chain = take(vfs::resolve_manifest_chain(roots));
+    std::vector<vfs::MountSpec> specs;
+    for (auto& layer : chain) specs.push_back(std::move(layer.mount));
+    const auto filesystem = take(vfs::Vfs::mount(specs));
+    const auto loaded = take(data::load_catalog(filesystem, data::Profile::remake));
+    scene::VfsAssetCache cache(filesystem);
+    skirmish::SetupMapQuery query;
+    query.custom.reset();
+    const auto maps = take(skirmish::land_setup_maps(filesystem, loaded.catalog, query));
+    std::size_t started{};
+    for (const auto& map : maps) {
+        std::cout << "remake land map " << map.path << " | " << map.name << " | players=" << map.metadata.capacity.value_or(0)
+            << " custom=" << map.metadata.custom.value_or(false) << " teams=" << map.teams.size() << " | "
+            << (map.unavailable.empty() ? "usable" : map.unavailable) << std::endl;
+        for (const bool vehicles : {false, true}) {
+            const auto refused = [&](const std::string& step, const core::Diagnostic& why) {
+                std::cout << "remake land start " << map.path << " vehicles=" << vehicles << " refused at " << step << ": "
+                    << core::format_diagnostic(why) << std::endl;
+            };
+            skirmish::Fixture fixture;
+            fixture.map = map.path;
+            fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, true, {}}};
+            const units::UnitTables empty;
+            auto discovered = skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, empty);
+            if (!discovered) { refused("the map read", discovered.error()); continue; }
+            fixture.map_sha256 = discovered.value().common.map_sha256;
+            skirmish::set_land_vehicles_only(discovered.value(), vehicles);
+            std::set<std::string> requested;
+            for (const auto& side : discovered.value().factions) {
+                if (side.faction != "Empire" && side.faction != "Rebel") continue;
+                requested.insert(side.forces.begin(), side.forces.end());
+                requested.insert(side.vehicle_forces.begin(), side.vehicle_forces.end());
+            }
+            std::cout << "remake land companies vehicles=" << vehicles << " count=" << requested.size() << std::endl;
+            units::LoadInput load;
+            load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem;
+            load.model = cache.access().model;
+            load.types.assign(requested.begin(), requested.end());
+            auto tables = units::load_unit_tables(load);
+            if (!tables) { refused("the first unit load", tables.error()); continue; }
+            for (const auto& company : tables.value().land_companies)
+                for (const auto& member : company.members) requested.insert(member.type);
+            load.types.assign(requested.begin(), requested.end());
+            tables = units::load_unit_tables(load);
+            if (!tables) { refused("the second unit load", tables.error()); continue; }
+            auto inputs = skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, tables.value());
+            if (!inputs) { refused("the start read", inputs.error()); continue; }
+            skirmish::set_land_vehicles_only(inputs.value(), vehicles);
+            const auto content = skirmish::authored_land_content_inputs(tables.value());
+            if (!content) { refused("the content", content.error()); continue; }
+            const auto built = skirmish::build_land_start(fixture, inputs.value(), content.value());
+            if (!built) { refused("the start", built.error()); continue; }
+            auto session = TacticalSession::create(built.value().start.setup, built.value().content);
+            if (!session) { refused("the session", session.error()); continue; }
+            std::cout << "remake land start " << map.path << " vehicles=" << vehicles << " starts, units="
+                << built.value().start.units.size() << std::endl;
+            ++started;
+            break;
+        }
+    }
+    expect(maps.size() >= 5, "the Remake's five two-or-more-player land maps are listed");
+    expect(std::all_of(maps.begin(), maps.end(), [](const auto& map) {
+        return map.unavailable.empty() && map.metadata.capacity.value_or(0) >= 2; }), "each listed Remake land map is usable");
+    expect(started == maps.size(), "each listed Remake land map starts");
+    return checks.finish();
+}
+
 void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalog, scene::VfsAssetCache& cache) {
     skirmish::Fixture fixture;
     fixture.map = "data/art/maps/_mp_land_naboo.ted";
@@ -3425,7 +3664,7 @@ void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalo
         })) continue;
         std::cout << "Land spawn candidate " << binding.company.id << " members=" << binding.members.size() << '\n';
         if (binding.company.id == "Rebel_Light_Tank_Brigade" && binding.members.size() == 5
-            && binding.company.population_value == 1 && std::all_of(binding.members.begin(), binding.members.end(),
+            && binding.company.population_value == 1U && std::all_of(binding.members.begin(), binding.members.end(),
                 [](const auto& member) { return member.type == skirmish::type_id("T2B_Tank"); }))
             offered = true;
     }
@@ -3445,9 +3684,67 @@ void stock_vehicle_start(const vfs::Vfs& filesystem, const data::Catalog& catalo
     stock_company_fit(load);
 }
 
+// The lobby's read-ahead over the stock land maps: what the process adds at its peak, what stays when it is done, and the
+// time per map. It reads as the viewer does (one resolver, the same bytes of kept models); the entries are the list's.
+void setup_read_memory(const vfs::Vfs& mounted, const data::Catalog& loaded) {
+    namespace lp = eawr::core::load_profile;
+    const std::shared_ptr<const vfs::Vfs> filesystem(std::shared_ptr<void>{}, &mounted);
+    const std::shared_ptr<const data::Catalog> catalog(std::shared_ptr<void>{}, &loaded);
+    const auto mib = [](const std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
+    const auto listed = take(skirmish::land_setup_map_headers(mounted, loaded, {}, 1, nullptr));
+    std::vector<skirmish::SetupMap> kept_entries, plain_entries;
+    for (const std::uint64_t budget : {64ULL << 20, 0ULL}) {
+        const auto before = core::host::process_memory_bytes().private_bytes;
+        std::atomic<std::uint64_t> peak{before};
+        std::atomic<bool> stop{};
+        std::thread sampler([&] {
+            while (!stop.load()) {
+                peak = std::max(peak.load(), core::host::process_memory_bytes().private_bytes);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        lp::Recording recording;
+        lp::active = &recording;
+        auto& entries = budget ? kept_entries : plain_entries;
+        const auto begun = core::host::monotonic_ns();
+        {
+            const auto resolver = skirmish::land_setup_resolver(filesystem, catalog, nullptr, budget);
+            for (auto map : listed) {
+                const auto start = core::host::monotonic_ns();
+                resolver->resolve(map);
+                std::cout << "land setup read: " << map.path << " ms=" << (core::host::monotonic_ns() - start) / 1000000
+                          << " private_mib=" << mib(core::host::process_memory_bytes().private_bytes) << '\n';
+                entries.push_back(std::move(map));
+            }
+        }
+        const auto total_ms = (core::host::monotonic_ns() - begun) / 1000000;
+        lp::active = nullptr;
+        stop = true;
+        sampler.join();
+        const auto after = core::host::process_memory_bytes().private_bytes;
+        const auto cost = [&](const lp::Phase phase) { return recording.costs[static_cast<std::size_t>(phase)].inclusive_ms; };
+        std::cout << "land setup read-ahead: kept_model_mib=" << mib(budget) << " maps=" << entries.size() << " ms=" << total_ms
+                  << " base_mib=" << mib(before) << " peak_added_mib=" << mib(peak.load() - before)
+                  << " held_mib=" << (after > before ? mib(after - before) : 0.0) << " map_ms=" << cost(lp::Phase::map)
+                  << " model_ms=" << cost(lp::Phase::model) << " unit_tables_ms=" << cost(lp::Phase::unit_tables)
+                  << " resolve_ms=" << cost(lp::Phase::catalog_resolve) << std::endl;
+        if (budget && before) // 0: the host cannot say
+            expect(peak.load() - before <= 200ULL << 20, "reading the land maps ahead adds at most 200 MiB");
+    }
+    expect(kept_entries.size() == listed.size() && std::equal(kept_entries.begin(), kept_entries.end(), plain_entries.begin(),
+        [](const skirmish::SetupMap& a, const skirmish::SetupMap& b) {
+            return a.path == b.path && !a.pending && !b.pending && a.unavailable == b.unavailable && a.teams.size() == b.teams.size();
+        }), "keeping models between maps changes no entry");
+}
+
 int installed(const std::filesystem::path& fixtures, std::string_view scenario = {}) {
     const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
     if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
+    if (scenario == "--remake-maps") {
+        const auto mod = testing::environment("EAWR_REMAKE_MOD_CHAIN");
+        if (!mod || mod->empty()) { std::cout << "SKIPPED: no Remake mod chain\n"; return 77; }
+        return remake_land_maps(*root, *mod);
+    }
     std::vector<vfs::MountSpec> mounts;
     for (const auto* folder : {"corruption", "GameData"})
         mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
@@ -3456,6 +3753,10 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
     scene::VfsAssetCache cache(filesystem); const auto access = cache.access();
     if (scenario == "--vehicles-only") {
         stock_vehicle_start(filesystem, loaded.catalog, cache);
+        return checks.finish();
+    }
+    if (scenario == "--setup-memory") {
+        setup_read_memory(filesystem, loaded.catalog);
         return checks.finish();
     }
     if (scenario == "--endor") {
@@ -3559,8 +3860,12 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         std::cout << "stock static map=" << fixture.map << " bound=" << bound_static << " gated=" << gated_static
             << " census-only=" << census_static << " refused=" << refused_static
             << " bound-authored-offsets=" << bound_authored_offsets << " bound-model-fallback-offsets=" << bound_test_offsets
-            << " scale-only-refused=" << scale_only_refused << " raw-passability-bits=explicit-unverified-input\n";
+            << " scale-only-refused=" << scale_only_refused << " raw-passability-bits=engine\n";
         const auto authored = take(skirmish::build_land_start(fixture, inputs, gates));
+        const auto masks = authored.content.land_terrain->movement_masks();
+        expect(std::any_of(masks.begin(), masks.end(), [](const auto& mask) {
+            return mask.name == "Hover" && mask.bits == (1U | 32U | 64U);
+        }), "stock Hover admits the clear, water and shield bits in a TED cell");
         // #6144 census: the map objects the start removes (an owner that is a playable faction, or no player). The viewer's land
         // static composition draws none of them; a stock map that authors some is the real case.
         std::cout << "stock removed map=" << fixture.map << " players=" << players << " removed=" << authored.start.removed.size() << '\n';
@@ -3607,9 +3912,9 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
             std::vector<std::string> unpickable_rows;
             for (const auto& unit : authored.start.units) {
                 if (unit.role != battle::UnitRole::station) continue;
-                const auto admitted = std::any_of(authored.start.setup.units.begin(), authored.start.setup.units.end(),
+                const auto in_setup = std::any_of(authored.start.setup.units.begin(), authored.start.setup.units.end(),
                     [&](const auto& state) { return state.entity_id == unit.state.entity_id; });
-                if (!admitted) continue;
+                if (!in_setup) continue;
                 const auto* row = bound_tables.find(unit.type);
                 if (row == nullptr || !row->mouse_sensitive) {
                     ++unpickable;
@@ -3733,7 +4038,7 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
                 "missing mounted faction forces tag produces an explicit start note");
         }
         compare(fixture, inputs, bindings);
-        std::cout << "installed land start players=" << players << " map=" << fixture.map << " authored locomotion; explicit unverified raw-bit/collision-order test gates\n";
+        std::cout << "installed land start players=" << players << " map=" << fixture.map << " authored locomotion; engine terrain bits and explicit collision-order test gates\n";
     }
     naboo_turning_move(filesystem, loaded.catalog, cache);
     domain_lists(filesystem, loaded.catalog, fixtures);
@@ -3910,7 +4215,8 @@ void live_stock_move(const vfs::Vfs& filesystem, const data::Catalog& catalog, s
 }
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && (std::string_view(argv[1]) == "--endor" || std::string_view(argv[1]) == "--vehicles-only"))
+        if (argc == 2 && (std::string_view(argv[1]) == "--endor" || std::string_view(argv[1]) == "--vehicles-only"
+                || std::string_view(argv[1]) == "--setup-memory" || std::string_view(argv[1]) == "--remake-maps"))
             return installed({}, argv[1]);
         if (argc >= 2 && std::string_view(argv[1]) == "--installed") return installed(argc >= 3 ? std::filesystem::path(argv[2]) : std::filesystem::path());
         contracts(); lazy_land_list_contract(); return checks.finish();

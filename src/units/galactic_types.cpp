@@ -13,10 +13,13 @@
 #include <limits>
 #include <optional>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace eawr::units {
 namespace {
@@ -64,6 +67,20 @@ std::vector<std::string> composition(data::retail::Layers layers, const std::str
     return result;
 }
 
+// WGEP-21: the prerequisite list is a name-reference list too, so its occurrences add up as in composition(). The text keeps the
+// '|' links: a '|' that starts an occurrence links to the name before it (RGC-09), one that ends an occurrence links nothing.
+std::string prerequisite_text(data::retail::Layers layers) {
+    std::string result;
+    for (const auto* node : data::retail::list(layers, "Required_Special_Structures", data::retail::ListRule::replace_by_variant_all)) {
+        if (!result.empty()) {
+            while (!result.empty() && (space(result.back()) || result.back() == ',' || result.back() == '|')) result.pop_back();
+            if (!result.empty()) result += ", ";
+        }
+        result += trim(node->raw_text);
+    }
+    return result;
+}
+
 std::vector<const data::XmlNode*> ability_blocks(data::retail::Layers layers) {
     std::vector<const data::XmlNode*> result;
     for (auto remaining = layers.size(); remaining > 0; --remaining) {
@@ -84,6 +101,7 @@ constexpr Field<std::optional<Fixed>> numbers[] = {
     {"Hyperspace_Speed", &GalacticType::hyperspace_speed}, {"Population_Value", &GalacticType::population_value},
     {"Political_Control", &GalacticType::political_control}, {"Cheap_Bribe_Cost", &GalacticType::cheap_bribe_cost},
     {"Expensive_Bribe_Cost", &GalacticType::expensive_bribe_cost}, {"Build_Cost_Credits", &GalacticType::build_cost_credits},
+    {"Score_Cost_Credits", &GalacticType::score_cost_credits},
     {"Piracy_Value_Credits", &GalacticType::piracy_value_credits},
     {"Build_Time_Seconds", &GalacticType::build_time_seconds}, {"Maintenance_Cost", &GalacticType::maintenance_cost},
     {"AI_Combat_Power", &GalacticType::ai_combat_power}};
@@ -114,8 +132,10 @@ constexpr Field<std::string> texts[] = {
     {"Required_Special_Structures", &GalacticType::required_special_structures},
     {"Unique_Space_Unit", &GalacticType::unique_space_unit}, {"Unique_Ground_Unit", &GalacticType::unique_ground_unit},
     {"Land_Bomber_Type", &GalacticType::land_bomber_type}};
+// The original's name-reference lists: every occurrence counts (WGEP-21/23, merged as WAR-84). Encoded before `lists`.
+constexpr Field<std::vector<std::string>> reference_lists[] = {
+    {"Required_Orbiting_Units", &GalacticType::required_orbiting_units}, {"Required_Planets", &GalacticType::required_planets}};
 constexpr Field<std::vector<std::string>> lists[] = {
-    {"Required_Orbiting_Units", &GalacticType::required_orbiting_units}, {"Required_Planets", &GalacticType::required_planets},
     {"Affiliation", &GalacticType::affiliation},
     {"CategoryMask", &GalacticType::category_mask}, {"SpaceBehavior", &GalacticType::space_behavior},
     {"LandBehavior", &GalacticType::land_behavior}, {"Behavior", &GalacticType::behavior}};
@@ -133,6 +153,17 @@ std::optional<Fixed> number(GalacticTypeTable& table, const GalacticType& type, 
         return std::nullopt;
     }
     if (!value->exact) issue(table, type, node, IssueKind::trailing_text, "read as its leading number (AU-82)");
+    return value->value;
+}
+
+// An integer-typed tag (LSA-P1): the leading digits, a fraction dropped, text 0, saturated at 32 bits.
+std::optional<std::int64_t> whole_number(GalacticTypeTable& table, const GalacticType& type, const data::XmlNode& node) {
+    const auto value = data::retail::integer_value(node.raw_text);
+    if (!value) {
+        issue(table, type, node, IssueKind::bad_value, "expected an integer");
+        return std::nullopt;
+    }
+    if (!value->exact) issue(table, type, node, IssueKind::trailing_text, "read as its leading integer (LSA-P1)");
     return value->value;
 }
 
@@ -282,7 +313,221 @@ core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable
     return core::Result<GalacticType>::success(std::move(type));
 }
 
-GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool include_planets,
+namespace {
+
+// What one object definition gives every table: a function of the catalog alone. Which rows a table takes, and everything
+// that looks at other rows (references, container strength), is decided per table in assemble_type_table.
+struct TypeRow {
+    GalacticType type;
+    std::vector<data::galactic::Issue> issues;       // found while reading: listed even when the row is left out
+    std::vector<data::galactic::Issue> unknown_tags; // listed only with the row
+    bool resolved{};
+    bool relevant{}; // carries a galactic tag the table tracks
+};
+
+TypeRow read_type_row(const data::Catalog& catalog, const data::Definition& definition) {
+    TypeRow row;
+    GalacticTypeTable table; // collects this row's issues only
+    GalacticType& type = row.type;
+    type.name = definition.id;
+    type.object_class = definition.type_name;
+    type.file = definition.root.source.logical_path;
+    type.line = definition.root.source.line;
+    const auto members = catalog.member_flags(definition.id);
+    if (members) {
+        type.ground_company_member = members.value().ground_company_member;
+        type.squadron_member = members.value().squadron_member;
+    } else {
+        table.issues.push_back({IssueKind::bad_value, type.file, type.line,
+            type.name, "member-parse-timeline", {}, members.error().message});
+    }
+    std::vector<const data::Definition*> layers;
+    const auto resolved = catalog.resolve_shared(definition.id, data::Category::game_object);
+    if (resolved) {
+        for (const auto& name : resolved.value()->chain) {
+            if (const auto* layer = catalog.find(name, data::Category::game_object)) layers.push_back(layer);
+        }
+    } else {
+        table.issues.push_back({IssueKind::dangling_reference, definition.root.source.logical_path,
+            definition.root.source.line, type.name, "Variant_Of_Existing_Type", {}, resolved.error().message});
+        // CGS-13: the debug build overlays nothing when the base is absent, so the object holds only its own
+        // tags; the catalog cannot resolve such a chain, so the type stays out of the table (reported above).
+        row.issues = std::move(table.issues);
+        return row;
+    }
+    if (layers.empty()) layers.push_back(&definition);
+    bool relevant = type.ground_company_member == true || type.squadron_member == true;
+    const auto node = [&](const std::string_view tag) {
+        const auto* found = data::retail::single(layers, tag);
+        relevant = relevant || found != nullptr;
+        return found;
+    };
+    for (const auto& field : numbers) if (const auto* at = node(field.tag)) {
+        // LSA-15/16: these fields use integer parsing, despite their fixed-point consumers.
+        if (field.tag == "Build_Cost_Credits" || field.tag == "Build_Time_Seconds") {
+            const auto parsed = data::retail::integer_value(at->raw_text);
+            if (parsed) {
+                const auto value = field.tag == "Build_Time_Seconds"
+                    ? static_cast<std::int64_t>(static_cast<std::uint32_t>(parsed->value))
+                    : static_cast<std::int64_t>(parsed->value);
+                type.*field.member = Fixed::from_integer(value).value();
+            }
+        } else type.*field.member = number(table, type, *at);
+    }
+    if (const auto* at = node("Space_Override_Population_Value"))
+        type.space_override_population_value = number(table, type, *at);
+    for (const auto& field : counts) {
+        const auto* at = node(field.tag);
+        if (!at) continue;
+        const auto parsed = data::retail::integer_value(at->raw_text);
+        if (!parsed) continue;
+        if (!parsed->exact) issue(table, type, *at, IssueKind::trailing_text, "read as a saturated leading integer (LSA-P1)");
+        // LSA-P2: these two fields retain the unsigned interpretation of the atoi bits.
+        type.*field.member = field.tag == "Squadron_Capacity" || field.tag == "Build_Advances_Tech_Level"
+            ? static_cast<std::int64_t>(static_cast<std::uint32_t>(parsed->value)) : parsed->value;
+    }
+    for (const auto& field : flags) if (const auto* at = node(field.tag)) type.*field.member = data::retail::boolean(at->raw_text);
+    for (const auto& field : texts) if (const auto* at = node(field.tag)) type.*field.member = trim(at->raw_text);
+    if (node("Required_Special_Structures")) type.required_special_structures = prerequisite_text(layers);
+    for (const auto& field : reference_lists) if (node(field.tag)) type.*field.member = composition(layers, field.tag);
+    for (const auto& field : lists) if (const auto* at = node(field.tag))
+        type.*field.member = names(at->raw_text, field.tag == "CategoryMask");
+    // WST-34: not through node(), so that neither tag alone adds a type to the table.
+    if (const auto* at = data::retail::single(layers, "Is_Generic_Hero")) type.generic_hero = data::retail::boolean(at->raw_text);
+    if (const auto* at = data::retail::single(layers, "GalacticBehavior")) type.galactic_behavior = names(at->raw_text);
+    // WAR-84: the first nonempty variant occurrence clears inherited members.
+    for (const auto& [tag, destination] : {std::pair{"Squadron_Units", &type.squadron_units},
+             std::pair{"Company_Units", &type.company_units}}) {
+        *destination = composition(layers, tag);
+        relevant = relevant || !destination->empty();
+    }
+    for (std::size_t tech = 0; tech < type.starting_spawned_units.size(); ++tech) {
+        const auto tag = "Starting_Spawned_Units_Tech_" + std::to_string(tech);
+        for (const auto* at : data::retail::list(layers, tag, data::retail::ListRule::append)) {
+            relevant = true;
+            const auto row = names(at->raw_text);
+            if (row.size() < 2) {
+                issue(table, type, *at, IssueKind::bad_value, "expected spawned type and count");
+                continue;
+            }
+            // LSA-05: placeholders skip a whole key, not the numeric token of a pair.
+            const auto parsed_count = data::retail::integer_value(row[1]);
+            if (row.size() > 2 || !parsed_count || !parsed_count->exact)
+                issue(table, type, *at, IssueKind::trailing_text, "read the first type/count pair (AU-82)");
+            type.starting_spawned_units[tech].push_back({row[0], data::retail::integer_constant(row[1])});
+        }
+    }
+    for (const auto* abilities : ability_blocks(layers)) {
+        for (const auto& ability : abilities->children) {
+            if (equal(ability.name, "Political_Control_Protection_Ability")
+                || equal(ability.name, "Political_Transition_Bonus_Ability")) {
+                relevant = true;
+                GalacticControlAbility initial;
+                initial.protection = equal(ability.name, "Political_Control_Protection_Ability");
+                data::tag_trace::used_attribute(ability, "Name");
+                for (const auto& attribute : ability.attributes)
+                    if (equal(attribute.name, "Name")) initial.name = attribute.value;
+                for (const auto& child : ability.children) {
+                    if (data::retail::is_placeholder(child.raw_text)) continue;
+                    if (equal(child.name, "Initially_Enabled")) {
+                        data::tag_trace::used(child);
+                        initial.initially_enabled = data::retail::boolean(child.raw_text);
+                        if (!initial.initially_enabled) table.issues.push_back({IssueKind::bad_value, child.source.logical_path,
+                            child.source.line, type.name, "Abilities/" + ability.name + "/Initially_Enabled",
+                            trim(child.raw_text), "invalid automatic control enabled flag"});
+                    } else if (equal(child.name, "Activation_Style")) {
+                        data::tag_trace::used(child); initial.activation_style = trim(child.raw_text);
+                    } else if (!initial.protection && equal(child.name, "Time_Reduction_Percentage")) {
+                        data::tag_trace::used(child); initial.multiplier = number(table, type, child);
+                    } else if (!initial.protection && equal(child.name, "Stacking_Category")) {
+                        data::tag_trace::used(child);
+                        initial.category = whole_number(table, type, child); // LSA-22
+                    }
+                }
+                type.control_abilities.push_back(std::move(initial));
+            }
+            if (equal(ability.name, "Galactic_Stealth_Ability")) {
+                relevant = true; GalacticInitialStealth initial;
+                for (const auto& child : ability.children) {
+                    if (data::retail::is_placeholder(child.raw_text)) continue;
+                    if (equal(child.name, "Initially_Enabled")) {
+                        data::tag_trace::used(child); initial.initially_enabled = data::retail::boolean(child.raw_text);
+                        if (!initial.initially_enabled) table.issues.push_back({IssueKind::bad_value, child.source.logical_path,
+                            child.source.line, type.name, "Abilities/Galactic_Stealth_Ability/Initially_Enabled",
+                            trim(child.raw_text), "invalid initial stealth enabled flag"});
+                    } else if (equal(child.name, "Activation_Style")) {
+                        data::tag_trace::used(child); initial.activation_style = trim(child.raw_text);
+                    } else if (equal(child.name, "Evade_Detection_Chance")) {
+                        data::tag_trace::used(child); initial.evade_chance = number(table, type, child);
+                    }
+                }
+                type.initial_stealth.push_back(std::move(initial));
+            }
+            if (!equal(ability.name, "Combat_Bonus_Ability") && !equal(ability.name, "Enhance_Defense_Ability")) continue;
+            relevant = true;
+            GalacticStrengthBonus bonus;
+            bonus.defense = equal(ability.name, "Enhance_Defense_Ability");
+            for (const auto& child : ability.children) {
+                if (data::retail::is_placeholder(child.raw_text)) continue;
+                if (equal(child.name, "Unit_Strength_Category") || equal(child.name, "Health_Bonus_Percentage")
+                    || equal(child.name, "Damage_Bonus_Percentage") || equal(child.name, "Enhancement_Percentage"))
+                    data::tag_trace::used(child);
+                if (equal(child.name, "Unit_Strength_Category")) bonus.categories = names(child.raw_text, true);
+                else if (equal(child.name, "Health_Bonus_Percentage")) bonus.health = number(table, type, child);
+                else if (equal(child.name, "Damage_Bonus_Percentage")) bonus.damage = number(table, type, child);
+                else if (equal(child.name, "Enhancement_Percentage")) bonus.enhancement = number(table, type, child);
+            }
+            type.strength_bonuses.push_back(std::move(bonus));
+        }
+    }
+    row.resolved = true;
+    row.relevant = relevant;
+    row.issues = std::move(table.issues);
+    table.issues.clear();
+    for (const auto& child : definition.root.children) {
+        if (child.schema_status == data::SchemaStatus::unknown) issue(table, type, child, IssueKind::unknown_tag, "the tag is not known for this class");
+    }
+    row.unknown_tags = std::move(table.issues);
+    apply_build_level_fixup(type);
+    return row;
+}
+
+// The rows of one catalog, in definition order. A resolved object without a tracked tag and without issues is not stored:
+// only a table that names it needs its row, and reads it then.
+struct KeptTypeRows {
+    static constexpr std::uint32_t not_kept = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t catalog{};
+    std::vector<std::uint32_t> slots; // by definition position
+    std::vector<TypeRow> rows;
+};
+
+// The rows of the last catalog, keyed by Catalog::generation() (new for every load and overlay), never by an address.
+// `read`: read them when they are not there yet; otherwise null.
+std::shared_ptr<const KeptTypeRows> kept_type_rows(const data::Catalog& catalog, const bool read) {
+    static std::mutex mutex;
+    static std::shared_ptr<const KeptTypeRows> last;
+    const auto generation = catalog.generation();
+    if (generation == 0) return nullptr;
+    // Held across the read: a second asker of the same catalog waits for this one instead of reading it again.
+    const std::lock_guard lock(mutex);
+    if (last && last->catalog == generation) return last;
+    if (!read) return nullptr;
+    auto kept = std::make_shared<KeptTypeRows>();
+    kept->catalog = generation;
+    for (const auto& definition : catalog.definitions()) {
+        kept->slots.push_back(KeptTypeRows::not_kept);
+        if (definition.category != data::Category::game_object || !definition.active || !definition.namespace_winner) continue;
+        auto row = read_type_row(catalog, definition);
+        if (row.resolved && !row.relevant && row.issues.empty()) continue;
+        kept->slots.back() = static_cast<std::uint32_t>(kept->rows.size());
+        kept->rows.push_back(std::move(row));
+    }
+    kept->rows.shrink_to_fit();
+    last = std::move(kept);
+    return last;
+}
+
+GalacticTypeTable assemble_type_table(const data::Catalog& catalog, const KeptTypeRows* kept, const bool include_planets,
     const std::span<const std::string> always_include, const bool only_included) {
     GalacticTypeTable table;
     const auto folded = [](const std::string_view text) {
@@ -296,169 +541,28 @@ GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool i
     for (const auto& note : catalog.member_roster_notes())
         table.issues.push_back({IssueKind::dangling_reference, note.logical_path, note.line, note.owner, note.tag, {},
             note.tag + " slot " + std::to_string(note.slot) + " names " + note.name + ", which resolves to no object; the slot is skipped"});
+    std::size_t next = 0;
     for (const auto& definition : catalog.definitions()) {
+        const auto position = next++;
         if (definition.category != data::Category::game_object || !definition.active || !definition.namespace_winner
             || (!include_planets && equal(definition.type_name, "Planet"))) continue;
         if (only_included && !wanted.contains(folded(definition.id))) continue;
-        GalacticType type;
-        type.name = definition.id;
-        type.object_class = definition.type_name;
-        type.file = definition.root.source.logical_path;
-        type.line = definition.root.source.line;
-        const auto members = catalog.member_flags(definition.id);
-        if (members) {
-            type.ground_company_member = members.value().ground_company_member;
-            type.squadron_member = members.value().squadron_member;
-        } else {
-            table.issues.push_back({IssueKind::bad_value, type.file, type.line,
-                type.name, "member-parse-timeline", {}, members.error().message});
-        }
-        std::vector<const data::Definition*> layers;
-        const auto resolved = catalog.resolve(definition.id, data::Category::game_object);
-        if (resolved) {
-            for (const auto& name : resolved.value().chain) {
-                if (const auto* layer = catalog.find(name, data::Category::game_object)) layers.push_back(layer);
-            }
-        } else {
-            table.issues.push_back({IssueKind::dangling_reference, definition.root.source.logical_path,
-                definition.root.source.line, type.name, "Variant_Of_Existing_Type", {}, resolved.error().message});
-            // CGS-13: the debug build overlays nothing when the base is absent, so the object holds only its own
-            // tags; the catalog cannot resolve such a chain, so the type stays out of the table (reported above).
-            continue;
-        }
-        if (layers.empty()) layers.push_back(&definition);
-        bool relevant = type.ground_company_member == true || type.squadron_member == true;
-        const auto node = [&](const std::string_view tag) {
-            const auto* found = data::retail::single(layers, tag);
-            relevant = relevant || found != nullptr;
-            return found;
+        const auto named = [&] {
+            return std::any_of(always_include.begin(), always_include.end(),
+                [&](const std::string& name) { return equal(name, definition.id); });
         };
-        for (const auto& field : numbers) if (const auto* at = node(field.tag)) {
-            // LSA-15/16: these fields use integer parsing, despite their fixed-point consumers.
-            if (field.tag == "Build_Cost_Credits" || field.tag == "Build_Time_Seconds") {
-                const auto parsed = data::retail::integer_value(at->raw_text);
-                if (parsed) {
-                    const auto value = field.tag == "Build_Time_Seconds"
-                        ? static_cast<std::int64_t>(static_cast<std::uint32_t>(parsed->value))
-                        : static_cast<std::int64_t>(parsed->value);
-                    type.*field.member = Fixed::from_integer(value).value();
-                }
-            } else type.*field.member = number(table, type, *at);
+        const auto slot = kept ? kept->slots[position] : KeptTypeRows::not_kept;
+        std::optional<TypeRow> own;
+        if (slot == KeptTypeRows::not_kept) {
+            if (kept && !named()) continue; // no tracked tag, no issue
+            own = read_type_row(catalog, definition);
         }
-        if (const auto* at = node("Space_Override_Population_Value"))
-            type.space_override_population_value = number(table, type, *at);
-        for (const auto& field : counts) {
-            const auto* at = node(field.tag);
-            if (!at) continue;
-            const auto parsed = data::retail::integer_value(at->raw_text);
-            if (!parsed) continue;
-            if (!parsed->exact) issue(table, type, *at, IssueKind::trailing_text, "read as a saturated leading integer (LSA-P1)");
-            // LSA-P2: these two fields retain the unsigned interpretation of the atoi bits.
-            type.*field.member = field.tag == "Squadron_Capacity" || field.tag == "Build_Advances_Tech_Level"
-                ? static_cast<std::int64_t>(static_cast<std::uint32_t>(parsed->value)) : parsed->value;
-        }
-        for (const auto& field : flags) if (const auto* at = node(field.tag)) type.*field.member = data::retail::boolean(at->raw_text);
-        for (const auto& field : texts) if (const auto* at = node(field.tag)) type.*field.member = trim(at->raw_text);
-        for (const auto& field : lists) if (const auto* at = node(field.tag))
-            type.*field.member = names(at->raw_text, field.tag == "CategoryMask");
-        // WST-34: not through node(), so that neither tag alone adds a type to the table.
-        if (const auto* at = data::retail::single(layers, "Is_Generic_Hero")) type.generic_hero = data::retail::boolean(at->raw_text);
-        if (const auto* at = data::retail::single(layers, "GalacticBehavior")) type.galactic_behavior = names(at->raw_text);
-        // WAR-84: the first nonempty variant occurrence clears inherited members.
-        for (const auto& [tag, destination] : {std::pair{"Squadron_Units", &type.squadron_units},
-                 std::pair{"Company_Units", &type.company_units}}) {
-            *destination = composition(layers, tag);
-            relevant = relevant || !destination->empty();
-        }
-        for (std::size_t tech = 0; tech < type.starting_spawned_units.size(); ++tech) {
-            const auto tag = "Starting_Spawned_Units_Tech_" + std::to_string(tech);
-            for (const auto* at : data::retail::list(layers, tag, data::retail::ListRule::append)) {
-                relevant = true;
-                const auto row = names(at->raw_text);
-                if (row.size() < 2) {
-                    issue(table, type, *at, IssueKind::bad_value, "expected spawned type and count");
-                    continue;
-                }
-                // LSA-05: placeholders skip a whole key, not the numeric token of a pair.
-                const auto parsed_count = data::retail::integer_value(row[1]);
-                if (row.size() > 2 || !parsed_count || !parsed_count->exact)
-                    issue(table, type, *at, IssueKind::trailing_text, "read the first type/count pair (AU-82)");
-                type.starting_spawned_units[tech].push_back({row[0], data::retail::integer_constant(row[1])});
-            }
-        }
-        for (const auto* abilities : ability_blocks(layers)) {
-            for (const auto& ability : abilities->children) {
-                if (equal(ability.name, "Political_Control_Protection_Ability")
-                    || equal(ability.name, "Political_Transition_Bonus_Ability")) {
-                    relevant = true;
-                    GalacticControlAbility initial;
-                    initial.protection = equal(ability.name, "Political_Control_Protection_Ability");
-                    data::tag_trace::used_attribute(ability, "Name");
-                    for (const auto& attribute : ability.attributes)
-                        if (equal(attribute.name, "Name")) initial.name = attribute.value;
-                    for (const auto& child : ability.children) {
-                        if (data::retail::is_placeholder(child.raw_text)) continue;
-                        if (equal(child.name, "Initially_Enabled")) {
-                            data::tag_trace::used(child);
-                            initial.initially_enabled = data::retail::boolean(child.raw_text);
-                            if (!initial.initially_enabled) table.issues.push_back({IssueKind::bad_value, child.source.logical_path,
-                                child.source.line, type.name, "Abilities/" + ability.name + "/Initially_Enabled",
-                                trim(child.raw_text), "invalid automatic control enabled flag"});
-                        } else if (equal(child.name, "Activation_Style")) {
-                            data::tag_trace::used(child); initial.activation_style = trim(child.raw_text);
-                        } else if (!initial.protection && equal(child.name, "Time_Reduction_Percentage")) {
-                            data::tag_trace::used(child); initial.multiplier = number(table, type, child);
-                        } else if (!initial.protection && equal(child.name, "Stacking_Category")) {
-                            data::tag_trace::used(child);
-                            const auto value = number(table, type, child);
-                            initial.category.reset();
-                            if (value && value->raw() % Fixed::scale == 0) initial.category = value->trunc_to_integer();
-                            else issue(table, type, child, IssueKind::bad_value, "expected whole control stacking category");
-                        }
-                    }
-                    type.control_abilities.push_back(std::move(initial));
-                }
-                if (equal(ability.name, "Galactic_Stealth_Ability")) {
-                    relevant = true; GalacticInitialStealth initial;
-                    for (const auto& child : ability.children) {
-                        if (data::retail::is_placeholder(child.raw_text)) continue;
-                        if (equal(child.name, "Initially_Enabled")) {
-                            data::tag_trace::used(child); initial.initially_enabled = data::retail::boolean(child.raw_text);
-                            if (!initial.initially_enabled) table.issues.push_back({IssueKind::bad_value, child.source.logical_path,
-                                child.source.line, type.name, "Abilities/Galactic_Stealth_Ability/Initially_Enabled",
-                                trim(child.raw_text), "invalid initial stealth enabled flag"});
-                        } else if (equal(child.name, "Activation_Style")) {
-                            data::tag_trace::used(child); initial.activation_style = trim(child.raw_text);
-                        } else if (equal(child.name, "Evade_Detection_Chance")) {
-                            data::tag_trace::used(child); initial.evade_chance = number(table, type, child);
-                        }
-                    }
-                    type.initial_stealth.push_back(std::move(initial));
-                }
-                if (!equal(ability.name, "Combat_Bonus_Ability") && !equal(ability.name, "Enhance_Defense_Ability")) continue;
-                relevant = true;
-                GalacticStrengthBonus bonus;
-                bonus.defense = equal(ability.name, "Enhance_Defense_Ability");
-                for (const auto& child : ability.children) {
-                    if (data::retail::is_placeholder(child.raw_text)) continue;
-                    if (equal(child.name, "Unit_Strength_Category") || equal(child.name, "Health_Bonus_Percentage")
-                        || equal(child.name, "Damage_Bonus_Percentage") || equal(child.name, "Enhancement_Percentage"))
-                        data::tag_trace::used(child);
-                    if (equal(child.name, "Unit_Strength_Category")) bonus.categories = names(child.raw_text, true);
-                    else if (equal(child.name, "Health_Bonus_Percentage")) bonus.health = number(table, type, child);
-                    else if (equal(child.name, "Damage_Bonus_Percentage")) bonus.damage = number(table, type, child);
-                    else if (equal(child.name, "Enhancement_Percentage")) bonus.enhancement = number(table, type, child);
-                }
-                type.strength_bonuses.push_back(std::move(bonus));
-            }
-        }
-        if (!relevant && std::none_of(always_include.begin(), always_include.end(),
-                [&](const std::string& name) { return equal(name, definition.id); })) continue;
-        for (const auto& child : definition.root.children) {
-            if (child.schema_status == data::SchemaStatus::unknown) issue(table, type, child, IssueKind::unknown_tag, "the tag is not known for this class");
-        }
-        apply_build_level_fixup(type);
-        table.types.push_back(std::move(type));
+        const TypeRow& row = own ? *own : kept->rows[slot];
+        table.issues.insert(table.issues.end(), row.issues.begin(), row.issues.end());
+        if (!row.resolved || (!row.relevant && !named())) continue;
+        table.issues.insert(table.issues.end(), row.unknown_tags.begin(), row.unknown_tags.end());
+        if (own) table.types.push_back(std::move(own->type));
+        else table.types.push_back(row.type);
     }
     table.rebuild_name_index();
     // Validate references without constructing any tactical types or hard-coding faction names.
@@ -531,6 +635,20 @@ GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool i
     return table;
 }
 
+} // namespace
+
+GalacticTypeTable galactic_type_table(const data::Catalog& catalog, const bool include_planets,
+    const std::span<const std::string> always_include, const bool only_included) {
+    // A recording tag trace needs the reads themselves. A table of a few names never reads the whole catalog for them.
+    const auto kept = data::tag_trace::enabled() ? nullptr : kept_type_rows(catalog, !only_included);
+    return assemble_type_table(catalog, kept.get(), include_planets, always_include, only_included);
+}
+
+GalacticTypeTable read_galactic_type_table(const data::Catalog& catalog, const bool include_planets,
+    const std::span<const std::string> always_include, const bool only_included) {
+    return assemble_type_table(catalog, nullptr, include_planets, always_include, only_included);
+}
+
 std::array<std::uint8_t, 32> galactic_content_identity(const GalacticTypeTable& table) {
     Encoder out;
     out.text("eawr-galactic-types-v6");
@@ -542,6 +660,7 @@ std::array<std::uint8_t, 32> galactic_content_identity(const GalacticTypeTable& 
         out.fields(type, counts);
         out.fields(type, flags);
         out.fields(type, texts);
+        out.fields(type, reference_lists);
         out.fields(type, lists);
         out.encode(type.squadron_units);
         out.encode(type.company_units);
@@ -586,8 +705,8 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
     for (const auto& definition : catalog.definitions()) {
         if (definition.category != data::Category::game_object || !definition.active || !definition.namespace_winner) continue;
         std::vector<const data::Definition*> layers;
-        const auto resolved = catalog.resolve(definition.id, data::Category::game_object);
-        if (resolved) for (const auto& name : resolved.value().chain)
+        const auto resolved = catalog.resolve_shared(definition.id, data::Category::game_object);
+        if (resolved) for (const auto& name : resolved.value()->chain)
             if (const auto* at = catalog.find(name, data::Category::game_object)) layers.push_back(at);
         if (layers.empty()) layers.push_back(&definition);
         GalacticEconomicType type; type.name = definition.id; type.object_class = definition.type_name;
@@ -695,9 +814,9 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
                         || list("Applicable_Unit_Types", reduction.included_types)
                         || list("Excluded_Unit_Types", reduction.excluded_types)) continue;
                     if (equal(child.name, "Stacking_Category")) {
-                        data::tag_trace::used(child); const auto n = number(diagnostics, context, child);
-                        if (n && n->raw() % Fixed::scale == 0) reduction.category = n->trunc_to_integer();
-                        else issue(diagnostics, context, child, IssueKind::bad_value, "expected whole stacking category");
+                        data::tag_trace::used(child);
+                        // LSA-24; an empty or TBD value changes nothing (AU-80).
+                        if (!data::retail::is_placeholder(child.raw_text)) reduction.category = whole_number(diagnostics, context, child);
                     } else if (equal(child.name, "Galaxy_Wide")) {
                         data::tag_trace::used(child); reduction.galaxy_wide = data::retail::boolean(child.raw_text);
                         if (!reduction.galaxy_wide) issue(diagnostics, context, child, IssueKind::bad_value, "expected reduction galaxy-wide flag");
@@ -712,6 +831,15 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
                 else type.mining_blocks.push_back(std::move(mining_block));
             }
             if (price || time) type.reductions.push_back(std::move(reduction));
+            // LSA-27 (debug build, ability data validation): a halt of zero or less is reported and becomes ten seconds.
+            // An omitted duration stays open for the setup.
+            if (sabotage && type.credit_halt.value_or(false) && type.credit_halt_seconds && type.credit_halt_seconds->raw() <= 0) {
+                for (const auto& child : ability.children) if (equal(child.name, "Duration_Of_Credit_Halt")) {
+                    issue(diagnostics, context, child, IssueKind::bad_value, "a credit halt lasts longer than 0; 10 seconds used as FoC does");
+                    break;
+                }
+                type.credit_halt_seconds = Fixed::from_raw(10 * Fixed::scale);
+            }
             if (gamble) {
                 // WGEP-11 (debug build, ability data validation): an out-of-range value is reported
                 // and reset to 0 (Min_Income_Modifier outside [-1, 0], a negative maximum or

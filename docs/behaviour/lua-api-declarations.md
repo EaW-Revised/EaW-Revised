@@ -52,6 +52,40 @@ To regenerate the FoC index, run [FocLuaRegistrationDump.java](../../tools/ghidr
 
 `DECL-SCAN-01` is the private, reproducible literal-registration extraction performed against the pinned revision. The extractor and any inspection fragments remain under ignored `out/research`; only metadata is distributed.
 
+## Calls the data makes that we do not serve
+
+Sweep of 2026-12-24 on main 57a51bd06 over stock FoC, the Remake 4.0 chain, Thrawn's Revenge (TR), Awakening of the
+Rebellion (AotR), Republic at War (RaW), Alliance at War (AaW) and Battlefront Commander (BFC). "Missing" means the host that
+runs the script does not bind the name, so the call is a script error. "No effect" means the call is checked, noted
+(`EAWR-SCRIPT-0216`) and ignored. Numbers are call sites in the scripts each data set runs, mod files over stock files. Found by
+reading scripts and code; none of these effects has been reproduced in a run.
+
+| Functions | Script host | Status | Stock | Remake | TR | AotR | RaW | AaW | BFC | Ticket |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `Spawn_From_Reinforcement_Pool` | battle story | missing | 10 | 10 | 10 | 14 | 10 | 10 | 10 | (legacy EAWR-11902) |
+| `Is_Under_Effects_Of_Ability` | battle story, battle object | missing | 6 | 6 | 6 | 8 | 6 | 6 | 9 | (legacy EAWR-11903) |
+| `Enable_Behavior` | battle object, land story | served for 24 (`REVEAL`); 78 (`HOLSTER_WEAPON`) no effect | 3 | 3 | 3 | 5 | 3 | 3 | 3 | (legacy EAWR-11904, EAWR-11895); foc-tactical-ai TL-29. The 3 stock calls are in the land missions `story_empire_actiii_m09_land.lua` (78) and `story_underworld_actiii_m11_land.lua` (24) |
+| `Cinematic_Zoom`, `Create_Cinematic_Transport`, `Play_Cinematic_Engine_Flyby`, `In_End_Cinematic`, `Do_End_Cinematic_Cleanup`, `Promote_To_Space_Cinematic_Layer`, `Start_Cinematic_Space_Retreat`, `Zoom_Camera`, `Rotate_Camera_By` | battle story | missing | 109 | 109 | 111 | 110 | 109 | 109 | 109 | (legacy EAWR-11907) |
+| `Enable_As_Actor` | battle object, battle story | no effect | 3 | 14 | 4 | 28 | 3 | 3 | 3 | (legacy EAWR-11908) |
+| `Add_Objective` | battle object, battle story | no effect | 1 | 1 | 1 | 13 | 1 | 1 | 1 | (legacy EAWR-11909) |
+| `FogOfWar.Temporary_Reveal` | battle object, battle story | missing | 4 | 5 | 4 | 5 | 4 | 4 | 4 | (legacy EAWR-11910) |
+| `Assemble_Fleet`, `Add_Force` | galactic AI plan | missing | - | - | 1 | 3 | - | - | - | (legacy EAWR-11911) |
+| `Set_In_Limbo`, `Lock_Build_Pad_Contents`, `Disable_Orbital_Bombardment`, `Remove_Orbital_Bombardment`, `Disable_Bombing_Run`, `Force_Weather`, `Enable_Distance_Fog`, `Play_Lightning_Effect`, `Retreat`, `Enable_Dynamic_LOD`, `Is_In_Garrison` | land story, land object | missing | 57 | 58 | 77 | 72 | 62 | 57 | 57 | (legacy EAWR-11913); the counts include `Get_Hint`, bound since (BHR-11) |
+| `Fire_Orbital_Bombardment`, `Bombing_Run`, `Release_Credits_For_Tactical`, `Sell`, `Set_Single_Ability_Autofire`, `Get_Bribe_Cost`, `Has_Garrison`, `Eject_Garrison`, `Can_Garrison_Fire`, `Are_On_Opposite_Sides_Of_Shield` | land AI plan | missing | 13 | 21 | 15 | 19 | 12 | 13 | 22 | (legacy EAWR-11914) |
+| `Enable_Advisor_Hints` | galactic story | no effect | 4 | 4 | 4 | 4 | 55 | 4 | 4 | (legacy EAWR-11915) |
+| `Should_Switch_Weapons` | battle AI | no effect | 1 | - | 1 | 1 | 1 | 1 | - | (legacy EAWR-11917) |
+| `Give_Random_Sliceable_Tech` | battle | missing | 1 | 1 | 1 | 1 | 1 | 1 | 1 | (legacy EAWR-8641) |
+| `EvaluateTypeList` | battle | partial | 1 | 1 | 1 | 1 | 1 | 1 | 1 | (legacy EAWR-8641) |
+| `Set_Black_Market_Tutorial`, `Set_Sabotage_Tutorial` | galactic story | partial | 6 | 6 | 6 | 6 | 6 | 6 | 6 | (legacy EAWR-8134) |
+| `Reinforce_Unit` | battle | partial | 5 | 5 | 11 | 6 | 5 | 5 | 11 | (legacy EAWR-8692) |
+| `Camera_To_Follow` | battle | missing | - | - | - | - | - | - | 1 | (legacy EAWR-5350) |
+| `Select_Object` | battle | partial | 60 | 60 | 60 | 60 | 58 | 60 | 65 | (legacy EAWR-9647) |
+| `Check_Story_Flag` | battle | partial | 7 | 156 | 7 | 53 | 7 | 7 | 112 | (legacy EAWR-8016) |
+
+Registered in the original, called by stock data, and not bound here, but not reachable: `Contains_Hero`,
+`Contains_Object_Type` and `Destroy_Contained_Objects` belong to the fleet accident code of the human free store script,
+which no AI player in the stock, TR or AotR data attaches.
+
 ## Original expected-outcome cases
 
 ### C-01: exact lookup

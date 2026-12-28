@@ -516,7 +516,7 @@ void encode_production_pooled(std::vector<std::uint8_t>& bytes, const Production
     encode_production_impl(bytes, production, nullptr, nullptr, &pool);
 }
 std::vector<std::uint8_t> encode_offer_pool(const std::vector<ProductionOffer>& offers,
-    const std::vector<std::vector<std::uint32_t>>& tables) {
+    const std::vector<std::vector<std::uint32_t>>& tables, const std::vector<SharedRows<IncomeSetup::OfferBasis>>& income) {
     std::vector<std::uint8_t> bytes;
     put_u32(bytes, static_cast<std::uint32_t>(offers.size()));
     for (const auto& offer : offers) encode_row(bytes, offer);
@@ -525,10 +525,17 @@ std::vector<std::uint8_t> encode_offer_pool(const std::vector<ProductionOffer>& 
         put_u32(bytes, static_cast<std::uint32_t>(table.size()));
         for (const auto index : table) put_u32(bytes, index);
     }
+    put_u32(bytes, static_cast<std::uint32_t>(income.size()));
+    for (const auto& table : income) {
+        put_u32(bytes, static_cast<std::uint32_t>(table.size()));
+        for (const auto& row : table) {
+            put_u64(bytes, row.planet); put_u64(bytes, row.type); put_i64(bytes, row.price.raw()); put_i64(bytes, row.seconds.raw());
+        }
+    }
     return bytes;
 }
 bool decode_offer_pool(std::span<const std::uint8_t> bytes, std::vector<ProductionOffer>& offers,
-    std::vector<std::vector<std::uint32_t>>& tables) {
+    std::vector<std::vector<std::uint32_t>>& tables, std::vector<SharedRows<IncomeSetup::OfferBasis>>& income) {
     // The smallest encoded offer row is 123 bytes (every fixed field and two empty lists); 100 keeps the bound loose.
     constexpr std::size_t min_row_bytes = 100;
     Reader in(bytes); std::uint32_t count{};
@@ -551,6 +558,15 @@ bool decode_offer_pool(std::span<const std::uint8_t> bytes, std::vector<Producti
         std::vector<std::uint32_t> table(length);
         for (auto& index : table) if (!in.read_u32(index) || index >= offers.size()) return false;
         tables.push_back(std::move(table));
+    }
+    if (!in.read_u32(table_count) || table_count > in.remaining() / 4) return false;
+    for (std::uint32_t t = 0; t < table_count; ++t) {
+        std::uint32_t length{};
+        if (!in.read_u32(length) || length > galactic_max_objects || length > in.remaining() / 32) return false;
+        std::vector<IncomeSetup::OfferBasis> table(length);
+        for (auto& row : table)
+            if (!in.read_u64(row.planet) || !in.read_u64(row.type) || !decode_row(in, row.price) || !decode_row(in, row.seconds)) return false;
+        income.emplace_back(std::move(table));
     }
     return in.remaining() == 0;
 }
@@ -703,11 +719,23 @@ const SharedRows<ProductionOffer>* OfferPool::table(const std::uint32_t index) c
     return index < tables_.size() ? &tables_[index] : nullptr;
 }
 
-std::vector<std::uint8_t> OfferPool::encode() const { return detail::encode_offer_pool(rows_, table_indices_); }
+std::vector<std::uint8_t> OfferPool::encode() const { return detail::encode_offer_pool(rows_, table_indices_, income_tables_); }
+
+std::uint32_t OfferPool::intern(const SharedRows<IncomeSetup::OfferBasis>& table) {
+    // Tables that share storage compare equal without a walk, which is the usual case: the live state copies the setup's.
+    const auto at = std::find(income_tables_.begin(), income_tables_.end(), table);
+    const auto index = static_cast<std::uint32_t>(at - income_tables_.begin());
+    if (at == income_tables_.end()) income_tables_.push_back(table);
+    return index;
+}
+
+const SharedRows<IncomeSetup::OfferBasis>* OfferPool::income_table(const std::uint32_t index) const noexcept {
+    return index < income_tables_.size() ? &income_tables_[index] : nullptr;
+}
 
 std::optional<OfferPool> OfferPool::decode(const std::span<const std::uint8_t> bytes) {
     OfferPool pool;
-    if (!detail::decode_offer_pool(bytes, pool.rows_, pool.table_indices_)) return std::nullopt;
+    if (!detail::decode_offer_pool(bytes, pool.rows_, pool.table_indices_, pool.income_tables_)) return std::nullopt;
     pool.tables_.reserve(pool.table_indices_.size());
     for (const auto& indices : pool.table_indices_) {
         std::vector<ProductionOffer> rows;

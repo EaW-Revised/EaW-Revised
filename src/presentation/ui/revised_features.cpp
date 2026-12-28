@@ -181,7 +181,7 @@ RevisedFeaturePolicy load_revised_features(const vfs::Vfs& filesystem) {
                 }
                 const auto spec = std::find_if(specs.begin(), specs.end(), [&](const auto& value) { return value.id == id; });
                 if (node.name != "Feature" || spec == specs.end()) {
-                    policy.warnings.push_back(where + ": unknown entry \"" + (id.empty() ? node.name : id) + "\" ignored");
+                    policy.warnings.push_back(where + ": unknown entry \"" + (id.empty() ? node.name.str() : id) + "\" ignored");
                     continue;
                 }
                 const auto index = static_cast<std::size_t>(spec - specs.begin());

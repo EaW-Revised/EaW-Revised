@@ -39,7 +39,7 @@ struct LandSearch::State {
     const std::uint32_t* grid{};
     std::uint32_t columns{}, rows{};
     math::Fixed spacing;
-    LandFootprint footprint;
+    LandFootprint footprint, clearance;
     std::uint32_t need{1};  // WLPA-16: cells a corridor line needs to count as wide enough
     std::uint32_t start_cell{}, goal_cell{};
     Phase phase{search};
@@ -57,6 +57,7 @@ struct LandSearch::State {
     std::unique_ptr<LandPathArena::Scratch> scratch;
 
     void prepare();
+    [[nodiscard]] bool dynamic_open(std::uint32_t cell) const noexcept;
     [[nodiscard]] bool point_open(std::int64_t x, std::int64_t y) const noexcept;
     [[nodiscard]] bool footprint_open(std::int64_t x, std::int64_t y);
     [[nodiscard]] bool wide_enough(std::int64_t x, std::int64_t y);

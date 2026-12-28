@@ -1,4 +1,5 @@
 #include "eawr/assets/asset_name_resolver.hpp"
+#include "eawr/assets/assets.hpp"
 #include "eawr/assets/model_listing.hpp"
 
 #include "eawr/core/degradation_ledger.hpp"
@@ -121,10 +122,21 @@ std::string probe_texture(const vfs::Vfs& filesystem, const std::string_view nam
         [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); });
 }
 
+std::string probe_model(const vfs::Vfs& filesystem, const std::string_view name, const std::string_view root) {
+    return resolve_model_name(effective_root(root, name), name,
+        [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); });
+}
+
 std::string resolve_model(const vfs::Vfs& filesystem, const std::string_view name, const std::string_view site,
                           const std::string_view root) {
     return resolve_model_reporting(root, name, site,
         [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); });
+}
+
+core::Result<Model> load_named_model(const vfs::Vfs& filesystem, const std::string_view name, const std::string_view site) {
+    std::string path = resolve_model(filesystem, name, site);
+    if (path.empty()) path = std::string(effective_root(model_root, name)) + normalized_asset_name(name);
+    return load_model(filesystem, path);
 }
 
 } // namespace eawr::assets

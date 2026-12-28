@@ -1,11 +1,16 @@
 #pragma once
 
 #include "galactic_ai_world.hpp"
+#include "eawr/core/flat_id_map.hpp"
 #include "eawr/sim/world.hpp"
 
 #include <array>
+#include <cstddef>
 #include <functional>
+#include <optional>
 #include <set>
+#include <span>
+#include <vector>
 
 namespace eawr::script::foc::galactic_ai {
 
@@ -62,6 +67,18 @@ struct ExecutionRouteInput {
     std::vector<gc::Route> trade_routes;
     Number maximum_distance{};
 };
+// The first row of each identity in one pass over `rows`, so a join over the planets reads every row once instead of
+// searching the list for each planet. A repeated identity keeps its first row, as that search did. The index points into
+// `rows` and never leaves the call that built it.
+template <class Row, class Identity>
+[[nodiscard]] core::FlatIdMap<const Row*> first_rows(std::span<const Row> rows, Identity identity) {
+    core::FlatIdMap<const Row*> index;
+    for (const auto& row : rows) if (auto& first = index[identity(row)]; !first) first = &row;
+    return index;
+}
+// The input's planets in the finder's retained node order; nothing when a retained node has no planet in the input.
+[[nodiscard]] std::optional<std::vector<ExecutionPlanet>> retained_execution_order(
+    std::span<const ExecutionPlanet> planets, std::span<const gc::PlanetId> node_order);
 struct ExecutionRouteBuild {
     std::vector<ai::GalacticExecutionRoute> rows;
     std::shared_ptr<const ExecutionPathMatrix> paths;
@@ -172,8 +189,10 @@ inline constexpr std::string_view freestore_move_reader_seam =
     std::shared_ptr<const FreestoreInput>, bool unqualified_fixture = false);
 // WGA-438: Get_Is_Planet_AI_Usable answers through the native owner's immediate query.
 [[nodiscard]] core::Result<void> register_planet_usability_method(authoritative::ScriptScheduler&);
-// WGA-450 (#7188): Is_Corrupted on a planet object, through the native owner's immediate query.
+// WGA-451 (#7188): Is_Corrupted on a planet object, through the native owner's immediate query.
 [[nodiscard]] core::Result<void> register_planet_corruption_method(authoritative::ScriptScheduler&);
+// RGC-176..178: Spawn_Unit(type, planet, player) in the AI's scripts, through the native owner's immediate creation.
+[[nodiscard]] core::Result<void> register_spawn_unit_binding(authoritative::ScriptScheduler&);
 // Unqualified presence is an explicitly opted-in contract fixture only.
 [[nodiscard]] core::Result<void> register_freestore_bindings(authoritative::ScriptScheduler&,
     std::shared_ptr<const FreestoreInput>, bool unqualified_fixture = false);

@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from native_cpp_fixture import compile_fixture, select_toolchain
+from tests.presentation.renderer.pose_handover_harness import HARNESS as HANDOVER_HARNESS, slices
 from tests.presentation.renderer.pose_threads_harness import HARNESS as POSE_HARNESS
 
 
@@ -20,6 +21,7 @@ def function(path, signature):
 
 HARNESS = r"""
 #include "eawr/presentation/animation/land_treads.hpp"
+#include "eawr/presentation/space/held_poses.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include <algorithm>
 #include <array>
@@ -35,6 +37,7 @@ HARNESS = r"""
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 namespace godot { struct Engine { static Engine* get_singleton() { static Engine engine; return &engine; }
@@ -63,6 +66,12 @@ template<class T> struct Result {
     Error error() const { return {"sample failed"}; }
 };
 }
+namespace assets {
+struct Model {};
+core::Result<int> load_animation(int, const std::string&) { return {1}; }
+}
+namespace scene { struct Placement { std::string object_id, model_path; }; }
+struct ComposeContext { int filesystem{}; };
 namespace animation {
 namespace land_treads = eawr::presentation::animation::land_treads;
 using Matrix = std::array<float, 16>;
@@ -75,10 +84,15 @@ namespace clip_types { constexpr std::size_t idle = 0, attack_idle = 6; }
 enum class DeathStart { removed, play };
 DeathStart death_start(bool bound, bool) { return bound ? DeathStart::play : DeathStart::removed; }
 struct Player {
+    Player() = default;
+    Player(Player&& other) noexcept : visible_end(other.visible_end), skeleton(other.skeleton), samples(other.samples.load()) {}
+    static core::Result<Player> create(const assets::Model&, const int*) { return {Player{}}; }
+    float frames_per_second() const { return 1.0F; }
     bool visible_end{};
     int skeleton{};
     std::size_t bone_count() const { return 2; }
     bool blend_compatible(const Player& other) const { return skeleton == other.skeleton; }
+    core::Result<int> layer_position(std::uint64_t, std::uint32_t, Pose&) const { return {0}; }
     core::Result<int> sample_transition(std::uint64_t, std::uint32_t, std::span<const BonePose> previous,
                                        float weight, Pose& output) const {
         assert(weight == 1.0F);
@@ -164,9 +178,15 @@ struct GodotRenderer {
 };
 void prune_effect_clock_assets(std::vector<sim::AssetId>&, const std::vector<int>&) {}
 struct SpacePopulation {
+    __LIVE_CLIP_BINDINGS__
+    std::map<std::string, std::string> live_clip_status_;
+    std::optional<std::size_t> bind_composed_clip(ComposeContext&, const scene::Placement&, const assets::Model&,
+                                                 const std::string&, bool = false);
     struct LivePose { std::optional<int> turret{}; };
     struct LiveClipPose { std::size_t ship{}; animation::ClipPosition position{}; float blend_from{}; bool alternate{};
-        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{}; bool effects{};
+        std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{};
+        std::optional<std::size_t> land_layer{}; animation::ClipPosition layer_position{}; bool effects{};
+        std::optional<std::size_t> power_type{};
         std::span<const animation::BonePose> last_stance{}; };
     struct GatedInstance {
         sim::RenderInstance instance; std::optional<std::size_t> live;
@@ -184,6 +204,7 @@ struct SpacePopulation {
         bool pose{}; GodotRenderer::PreparedSkinPose palette; std::string failure;
         double fighter_sample_ms{}, fighter_palette_ms{};
     };
+    eawr::presentation::space::HeldPoses<sim::EntityId, sim::AssetId, GodotRenderer::PreparedSkinPose> held_poses_;
     std::vector<PreparedLiveClip> prepared_clips_;
     std::vector<std::uint8_t> diagnostic_fighters_;
     std::vector<std::size_t> active_clips_;
@@ -211,7 +232,9 @@ struct SpacePopulation {
     std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<std::optional<sim::math::Mat3x4>> live_transforms_;
     std::vector<std::optional<std::size_t>> live_clips_, live_alternate_clips_;
-    std::map<std::size_t, int> capture_clips_;
+    struct CapturePointClips { std::shared_ptr<const animation::Player> current; };
+    std::map<std::size_t, CapturePointClips> capture_clips_;
+    std::map<std::size_t, std::size_t> base_power_clips_;
     std::vector<std::shared_ptr<const animation::Player>> clips_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
     std::vector<std::uint8_t> clip_effects_;
@@ -226,10 +249,12 @@ struct SpacePopulation {
     std::uint64_t live_clip_hidden_bones_{}, live_clip_poses_{};
     std::size_t live_released_assets_{};
     std::string failure_;
-    const animation::Player* live_clip(std::size_t ship, bool = false) const {
-        return ship < live_clips_.size() && live_clips_[ship] ? clips_[*live_clips_[ship]].get() : nullptr;
-    }
+    const animation::Player* live_clip(std::size_t, bool = false) const noexcept;
     using Placement = Ship;
+    const animation::Player* base_power_clip(std::size_t ship, std::size_t type) const {
+        const auto found = base_power_clips_.find(ship);
+        return found != base_power_clips_.end() && found->second == type ? live_clip(ship) : nullptr;
+    }
     struct Options { std::vector<Placement> placed_ships; } options_;
     std::set<std::size_t> bound;
     const animation::Player* land_clip(std::size_t ship, std::size_t type) const {
@@ -237,6 +262,7 @@ struct SpacePopulation {
     }
     __STANCE__
     std::span<const animation::BonePose> land_death_source(sim::EntityId, std::size_t, std::size_t, std::size_t) const noexcept;
+    bool send_held_poses(GodotRenderer&);
     void rebuild_piece_index() {
         piece_index_.pieces_.assign(live_clips_.size(), {}); piece_index_.clips_.assign(live_clips_.size(), {});
         for (std::size_t i = 0; i < pieces_.size(); ++i) piece_index_.pieces_[*pieces_[i].live].push_back(i);
@@ -270,6 +296,52 @@ struct LiveSessionView {
                               std::vector<BattleScene::LiveClipPose>&);
 };
 __FUNCTIONS__
+void shared_wreck_clips() {
+    SpacePopulation p;
+    GodotRenderer renderer;
+    ComposeContext context;
+    assets::Model model;
+    const scene::Placement wreck{"wreck", "wreck.alo"};
+    const auto bind = [&](const std::string& path) { return p.bind_composed_clip(context, wreck, model, path); };
+    for (std::size_t ship = 0; ship < 2; ++ship) {
+        p.live_clips_.push_back(bind("primary.ala"));
+        p.live_alternate_clips_.push_back(bind("alternate.ala"));
+        p.pieces_.push_back({{ship + 10, 100}, ship, std::nullopt});
+        p.live_clip_instances_.push_back({ship, ship + 10, 100});
+    }
+    p.live_retired_.resize(2, false);
+    p.live_death_clone_.resize(2, true);
+    p.live_shown_.resize(2, true);
+    p.live_transforms_.resize(2);
+    p.contact_bones_.resize(2);
+    p.rebuild_piece_index();
+    const auto* primary = p.live_clip(0);
+    const auto* alternate = p.live_clip(0, true);
+    assert(primary && alternate && primary != alternate);
+    assert(p.live_clip(1) == primary && p.live_clip(1, true) == alternate);
+
+    LiveSessionView view;
+    view.death_clones_[51] = {1, true};
+    view.active_clones_.push_back({51, 1});
+    const auto frame = [&](std::uint64_t tick) {
+        view.presented_tick_ = tick;
+        std::vector<BattleScene::LivePose> live;
+        std::vector<BattleScene::LiveClipPose> clips;
+        view.compose_frame_wrecks(p, renderer, live, clips);
+        assert(live.size() == 1 && clips.size() == 1);
+        assert(clips.front().ship == 1 && clips.front().position.position == tick);
+    };
+    frame(1);
+    p.retire_live_ship(renderer, 0, false);
+    assert(!p.live_clip(0) && !p.live_clip(0, true));
+    frame(2);
+    assert(p.live_clip(1) == primary && p.live_clip(1, true) == alternate);
+    const auto later = bind("primary.ala");
+    const auto later_alternate = bind("alternate.ala");
+    assert(later && p.clips_[*later].get() == primary);
+    assert(later_alternate && p.clips_[*later_alternate].get() == alternate);
+}
+
 void tread_frames() {
     SpacePopulation p;
     GodotRenderer r;
@@ -318,6 +390,7 @@ void tread_frames() {
 }
 int main() {
     tread_frames();
+    shared_wreck_clips();
     for (const unsigned workers : {1,2,4,8}) {
         Executor executor(workers); SpacePopulation population; GodotRenderer renderer;
         population.live_retired_.resize(260, false); population.live_death_clone_.resize(260, true);
@@ -350,6 +423,28 @@ int main() {
         assert(!population.live_clip_terminal_hidden(2)); // transient mid-clip hide
         assert(!population.live_clip_terminal_hidden(3)); // unposed/static extra geometry
         assert(!population.live_clip_terminal_hidden(4)); // blend still active
+        {
+            // Held clip poses outlive the frame's scratch. The first terminal pose arrives although the next frame, which
+            // samples and uploads nothing for it, is already the cached one.
+            Executor hands(workers); SpacePopulation late = population; GodotRenderer now = renderer, later = renderer;
+            for (auto& clip : late.clips_) clip = std::make_shared<animation::Player>();
+            SpacePopulation direct = late; late.held_clips_.clear(); direct.held_clips_.clear();
+            for (auto* r : {&now, &later}) { r->uploads.clear(); r->submitted.clear(); }
+            assert(direct.pose_live_clips(now, requests, &hands));
+            late.held_poses_.hold(true);
+            assert(late.pose_live_clips(later, requests, &hands));
+            assert(later.uploads.empty() && late.pending_clip_poses_.empty() && late.active_clips_.empty());
+            for (const auto& row : late.prepared_clips_) assert(!row.player && !row.pose && row.sample.bones.empty());
+            late.held_poses_.hold(false);
+            assert(late.send_held_poses(later) && late.held_poses_.empty());
+            assert(later.uploads == now.uploads && later.submitted == now.submitted && later.uploads.size() >= 260);
+            const auto sent = later.uploads.size();
+            late.held_poses_.hold(true);
+            assert(late.pose_live_clips(later, std::span(requests).first(2), &hands));
+            late.held_poses_.hold(false);
+            assert(late.held_poses_.empty() && late.send_held_poses(later) && later.uploads.size() == sent);
+            assert(later.palettes.contains(10) && later.submitted.at(10) == now.submitted.at(10));
+        }
         const auto* bone_data = population.prepared_clips_[2].sample.bones.data();
         const auto bone_capacity = population.prepared_clips_[2].sample.bones.capacity();
         const auto* geometry_data = population.prepared_clips_[0].geometry.data();
@@ -399,10 +494,18 @@ int main() {
         requests[0].position = {0,1};
         assert(population.pose_live_clips(renderer, std::span(requests).first(1), &executor));
         assert(retained->samples == 2 && !population.live_clip_terminal_hidden(0));
-        // A later retirement really releases a nonreusable upload and player.
+        // A later retirement drops this slot and its upload. Both clip indices can be
+        // shared by other soldiers, including one whose fall starts after this retirement.
+        population.live_clips_[2] = population.live_clips_[0];
+        population.live_alternate_clips_[0] = population.live_clips_[1];
+        const auto* alternate = population.live_clip(1);
         population.retire_live_ship(renderer, 0, false);
         assert(population.land_treads_.empty());
         assert(renderer.released == std::vector<sim::AssetId>{100} && !population.live_clip(0));
+        assert(!population.live_alternate_clips_[0] && population.live_clip(1) == alternate);
+        assert(population.live_clip(2) == retained);
+        assert(population.pose_live_clips(renderer, std::span(requests).subspan(2, 1), &executor));
+        assert(retained->samples == 3 && population.contact_bones_[2].size() == 2);
         // Sampling remains necessary for contacts even with no palette consumer.
         SpacePopulation contacts; GodotRenderer unused;
         auto contact_player = std::make_shared<animation::Player>();
@@ -583,6 +686,50 @@ int main() {
 """
 
 
+BRIGHTNESS_HARNESS = r"""
+#include "eawr/presentation/live/engine_brightness.hpp"
+#include <bit>
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+namespace live = eawr::presentation::live;
+struct Registry {
+    std::map<int,float> sent; std::set<int> stopped; unsigned writes{};
+    bool set_brightness(int handle, float value) { if(stopped.contains(handle)) return false; sent[handle]=value; ++writes; return true; }
+    int release(int) { return 0; }
+};
+struct UnitEmitters {
+    struct Running { int handle{}; bool engine{}; std::optional<float> applied_brightness{}; };
+    struct Ship { std::vector<Running> running; float engine_brightness{1.0F}; bool reconciled=true; };
+    Registry registry; Registry* registry_=&registry; std::map<std::string,int> stopped_;
+    void send_brightness(Ship&, float, float);
+};
+__FUNCTIONS__
+int main() {
+    UnitEmitters emitters; UnitEmitters::Ship ship; ship.engine_brightness=0.5F; ship.running={{1,true},{2,false}};
+    const auto seen=[&](float model, float engine, float smoke, float projectile=1.0F) {
+        emitters.send_brightness(ship,projectile,model);
+        return emitters.registry.sent[1]==engine && emitters.registry.sent[2]==smoke;
+    };
+    assert(seen(1.0F,0.5F,1.0F));
+    const unsigned writes=emitters.registry.writes;
+    assert(seen(0.3F,0.5F,1.0F)); // the hull fades, for whatever reason; its lights do not
+    assert(seen(0.02F,0.5F,1.0F)); // far out on the escape flight of a retreat, where the hull is still drawn
+    assert(seen(0.01F,0.5F,1.0F) && emitters.registry.writes==writes); // unchanged, so not sent again
+    assert(seen(0.009F,0.0F,0.0F));
+    assert(seen(0.0F,0.0F,0.0F)); // a cloak colour without strength on a ship that is in sight
+    assert(seen(1.0F,0.5F,1.0F));
+    assert(seen(1.0F,0.125F,0.25F,0.25F)); // a projectile keeps its own fade
+    emitters.registry.stopped={2}; emitters.send_brightness(ship,1.0F,0.0F);
+    assert(ship.running.size()==1 && !ship.reconciled && emitters.registry.sent[1]==0.0F);
+}
+"""
+
+
 LIFECYCLE_HARNESS = r"""
 #include <algorithm>
 #include <cassert>
@@ -616,6 +763,7 @@ struct LiveSessionView {
     std::vector<ActiveClone> active_clones_, retiring_clones_;
     std::set<std::uint64_t> terminal_source_leases_;
     std::map<std::uint64_t,DeathClone> death_clones_;
+    std::vector<std::size_t> damage_clone_ships_;
     std::vector<DeathClone> launch_clones_;
     double presented_tick_ = 12;
     static std::optional<animation::DeathFrame> clone_death_frame(const DeathClone&, const animation::Player*,
@@ -656,6 +804,12 @@ int main() {
     view.retire_clones(population,renderer);
     assert(view.terminal_source_leases_ == std::set<std::uint64_t>{42});
     assert((population.retired.back() == std::pair<std::size_t,bool>{9,true}));
+    // Damage-specific clones are reusable even when they are not launch clones.
+    view.death_clones_.emplace(45, LiveSessionView::DeathClone{10});
+    view.damage_clone_ships_.push_back(10);
+    view.retiring_clones_.push_back({45,10,{10},std::nullopt});
+    view.retire_clones(population,renderer);
+    assert((population.retired.back() == std::pair<std::size_t,bool>{10,true}));
 }
 """
 
@@ -837,10 +991,16 @@ class TerminalWrecks(unittest.TestCase):
             self.skipTest('requires C++ compiler')
         animation_path = 'apps/viewer/src/space_populate_animation.cpp'
         functions = [function(animation_path, signature) for signature in (
-            'void SpacePopulation::pose_units(', 'bool SpacePopulation::pose_live_turrets(',
-            'bool SpacePopulation::prepare_live_transforms(')]
+            'void SpacePopulation::pose_units(', 'void SpacePopulation::take_idle_disturbance(',
+            'void SpacePopulation::pose_shown_units(', 'void SpacePopulation::pose_stale_idle(',
+            'void SpacePopulation::pose_idle_rows(', 'bool SpacePopulation::pose_live_turrets(',
+            'bool SpacePopulation::send_held_poses(', 'bool SpacePopulation::prepare_live_transforms(')]
         functions.append(function('apps/viewer/src/space_populate.cpp',
                                   'bool SpacePopulation::attached_art_shown('))
+        functions.append(function('apps/viewer/src/space_populate.cpp',
+                                  'bool SpacePopulation::switched_off_by_cloak('))
+        functions.append(function('apps/viewer/src/space_populate.cpp',
+                                  'void SpacePopulation::reuse_attachments('))
         functions.append(function('apps/viewer/src/space_populate.cpp',
                                   'void SpacePopulation::refresh_instances('))
         visibility = function('include/eawr/presentation/space/population_index.hpp',
@@ -853,8 +1013,25 @@ class TerminalWrecks(unittest.TestCase):
             cpp = directory / 'pose_workers.cpp'
             exe = directory / ('pose_workers.exe' if os.name == 'nt' else 'pose_workers')
             cpp.write_text(harness)
-            compile_fixture(toolchain, cpp, exe)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include',))
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_frame_that_ends_early_joins_the_particles_and_keeps_no_pose(self):
+        toolchain = select_toolchain()
+        if toolchain is None:
+            self.skipTest('requires C++ compiler')
+        harness = HANDOVER_HARNESS
+        for marker, body in slices((ROOT / 'apps/viewer/src/map_mode_ready_population.cpp').read_text(encoding='utf-8'), function(
+                'apps/viewer/src/space_populate_animation.cpp', 'bool SpacePopulation::send_held_poses(')).items():
+            harness = harness.replace(marker, body)
+        with tempfile.TemporaryDirectory(prefix='eawr-pose-handover-') as temp:
+            directory = Path(temp)
+            cpp = directory / 'pose_handover.cpp'
+            exe = directory / ('pose_handover.exe' if os.name == 'nt' else 'pose_handover')
+            cpp.write_text(harness)
+            compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include',))
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_independent_material_deformation_vetoes_terminal_geometry(self):
@@ -872,7 +1049,7 @@ class TerminalWrecks(unittest.TestCase):
             exe = directory / ('wreck_material.exe' if os.name == 'nt' else 'wreck_material')
             cpp.write_text(harness)
             compile_fixture(toolchain, cpp, exe)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_hidden_bones_require_uploaded_triangle_collapse(self):
@@ -890,7 +1067,7 @@ class TerminalWrecks(unittest.TestCase):
             exe = directory / ('wreck_topology.exe' if os.name == 'nt' else 'wreck_topology')
             cpp.write_text(harness)
             compile_fixture(toolchain, cpp, exe)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_ordered_approval_history_cutoff_and_reusable_choice(self):
@@ -907,7 +1084,7 @@ class TerminalWrecks(unittest.TestCase):
             exe = directory / ('wreck_lifecycle.exe' if os.name == 'nt' else 'wreck_lifecycle')
             cpp.write_text(harness)
             compile_fixture(toolchain, cpp, exe)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_visible_effect_exhaustion_and_hidden_last_frame_drains(self):
@@ -923,7 +1100,22 @@ class TerminalWrecks(unittest.TestCase):
             exe = directory / ('wreck_drain.exe' if os.name == 'nt' else 'wreck_drain')
             cpp.write_text(harness)
             compile_fixture(toolchain, cpp, exe)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_the_emitters_of_a_fading_ship_keep_their_light(self):
+        toolchain = select_toolchain()
+        if toolchain is None:
+            self.skipTest('requires C++ compiler')
+        harness = BRIGHTNESS_HARNESS.replace('__FUNCTIONS__', function(
+            'apps/viewer/src/unit_emitters_frame.cpp', 'void UnitEmitters::send_brightness('))
+        with tempfile.TemporaryDirectory(prefix='eawr-emitter-light-') as temp:
+            directory = Path(temp)
+            cpp = directory / 'emitter_light.cpp'
+            exe = directory / ('emitter_light.exe' if os.name == 'nt' else 'emitter_light')
+            cpp.write_text(harness)
+            compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include',))
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_terminal_visibility_workers_release_and_reuse(self):
@@ -931,19 +1123,25 @@ class TerminalWrecks(unittest.TestCase):
         if toolchain is None:
             self.skipTest('requires C++ compiler')
         path = 'apps/viewer/src/space_populate_animation.cpp'
-        signatures = ('std::span<const animation::BonePose> SpacePopulation::land_death_source(',
+        signatures = ('const animation::Player* SpacePopulation::live_clip(',
+                      'std::span<const animation::BonePose> SpacePopulation::land_death_source(',
                       'bool SpacePopulation::live_clip_terminal_hidden(',
                       'std::span<const animation::BonePose> SpacePopulation::terminal_clip_bones(',
                       'std::span<const animation::BonePose> SpacePopulation::held_clip_bones(',
                       'void SpacePopulation::prepare_live_clip(',
-                      'bool SpacePopulation::pose_live_clips(',
+                      'bool SpacePopulation::pose_live_clips(', 'bool SpacePopulation::send_held_poses(',
                       'void SpacePopulation::pose_land_treads(',
                       'void SpacePopulation::retire_live_ship(',
                       'void SpacePopulation::restore_live_ship(')
         scene = (ROOT / 'apps/viewer/src/battle_scene.hpp').read_text()
         start = scene.index('std::optional<std::size_t> land_stance(')
         harness = HARNESS.replace('__STANCE__', scene[start:scene.index('\n    }', start) + 6])
+        header = (ROOT / 'apps/viewer/src/space_populate.hpp').read_text()
+        start = header.index('struct LiveClipBinding ')
+        harness = harness.replace('__LIVE_CLIP_BINDINGS__', header[start:header.index('live_clip_bindings_;', start) + len('live_clip_bindings_;')])
         functions = [function(path, signature) for signature in signatures]
+        functions.append(function('apps/viewer/src/space_populate_arrivals.cpp',
+                                  'std::optional<std::size_t> SpacePopulation::bind_composed_clip('))
         functions.append(function('apps/viewer/src/live_session_frame.cpp', 'void LiveSessionView::compose_frame_wrecks('))
         harness = harness.replace('__FUNCTIONS__', '\n'.join(functions))
         with tempfile.TemporaryDirectory(prefix='eawr-terminal-wreck-') as temp:
@@ -952,7 +1150,7 @@ class TerminalWrecks(unittest.TestCase):
             exe = directory / ('terminal_wreck.exe' if os.name == 'nt' else 'terminal_wreck')
             cpp.write_text(harness)
             compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include',))
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 

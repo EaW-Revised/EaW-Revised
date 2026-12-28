@@ -26,6 +26,15 @@ namespace eawr::presentation::ui {
     if (name == "CAPTURE_VEHICLE") return Kind::capture_vehicle;
     if (name == "EJECT_VEHICLE_THIEF") return Kind::eject_vehicle_thief;
     if (name == "HUNT") return Kind::hunt;
+    if (name == "SELF_DESTRUCT") return Kind::self_destruct;
+    if (name == "UNTARGETED_STICKY_BOMB") return Kind::untargeted_sticky_bomb;
+    if (name == "STICKY_BOMB") return Kind::sticky_bomb;
+    if (name == "PROXIMITY_MINES") return Kind::proximity_mines;
+    if (name == "PLACE_REMOTE_BOMB") return Kind::place_remote_bomb;
+    if (name == "DETONATE_REMOTE_BOMB") return Kind::detonate_remote_bomb;
+    if (name == "RADIOACTIVE_CONTAMINATE") return Kind::radioactive_contaminate;
+    if (name == "SUMMON") return Kind::summon;
+    if (name == "DEPLOY_TROOPERS") return Kind::deploy_troopers;
     if (name == "FOW_REVEAL_PING") return Kind::fow_reveal_ping;
     if (name == "TARGETED_INVULNERABILITY") return Kind::targeted_invulnerability;
     if (name == "FORCE_SIGHT") return Kind::force_sight;
@@ -35,6 +44,12 @@ namespace eawr::presentation::ui {
     if (name == "MAXIMUM_FIREPOWER") return Kind::maximum_firepower;
     if (name == "MISSILE_SHIELD") return Kind::missile_shield;
     if (name == "LASER_DEFENSE") return Kind::laser_defense;
+    if (name == "FLAME_THROWER") return Kind::flame_thrower;
+    if (name == "BERSERKER") return Kind::berserker;
+    if (name == "AREA_EFFECT_STUN") return Kind::area_effect_stun;
+    if (name == "LURE") return Kind::lure;
+    if (name == "INFECTION") return Kind::infection;
+    if (name == "SABER_THROW") return Kind::saber_throw;
     if (name == "FORCE_LIGHTNING") return Kind::force_lightning;
     if (name == "DRAIN_LIFE") return Kind::drain_life;
     if (name == "STUN") return Kind::stun;
@@ -164,7 +179,7 @@ struct LandAbilityCards {
         const auto* company = lookup(id);
         const auto roster = members.find(id);
         if (!company || !controlled(*company) || roster == members.end()) return disabled;
-        bool holder = false, live_card = card == id;
+        bool holder = false, live_card = card == id, active = false;
         std::optional<double> progress;
         for (const auto member : roster->second) {
             const auto* body = lookup(member);
@@ -175,16 +190,21 @@ struct LandAbilityCards {
             if (root(member) != id || !controlled(*body) || body->owner != company->owner
                 || body->script_hidden || body->script_unselectable || body->arrival_hidden()
                 || (body->durability && body->durability->hull.raw() <= 0)
-                || !land.attack(body->type_id, kind) || *index >= body->abilities.size()) return disabled;
+                || *index >= body->abilities.size()) return disabled;
+            // WLU-01: a LURE that lists no type still switches on.
+            if (kind != sim::tactical::AbilityKind::lure && !land.attack(body->type_id, kind)) return disabled;
             const auto& slot = body->abilities[*index];
-            if (slot.kind != kind || slot.active) return disabled;
+            if (slot.kind != kind || (slot.active && kind != sim::tactical::AbilityKind::lure)
+                || (holder && slot.active != active)) return disabled;
+            active = slot.active;
             holder = true;
             live_card = live_card || member == card;
-            if (slot.ready) continue;
+            if (active || slot.ready) continue;
             if (!slot.remaining_frames || !slot.total_frames) return disabled;
             progress = std::min(progress.value_or(1.0), 1.0 - static_cast<double>(slot.remaining_frames) / slot.total_frames);
         }
         if (!holder || !live_card) return disabled;
+        if (active) return {AbilityStatus::active, 1.0};
         if (progress) return {AbilityStatus::recharging, std::clamp(*progress, 0.0, 1.0)};
         return {};
     }
@@ -259,7 +279,8 @@ struct LandAbilityCards {
 
     // WLAB-12: both company cards and individual member cards switch the whole company.
     [[nodiscard]] UnitAbilityState state(sim::EntityId card, const auto& lookup, const auto& allowed,
-                                         const sim::tactical::AbilityTable& abilities) const {
+                                         const sim::tactical::AbilityTable& abilities,
+                                         sim::tactical::AbilityKind kind = sim::tactical::AbilityKind::spread_out) const {
         const UnitAbilityState disabled{AbilityStatus::disabled};
         const auto id = root(card);
         const auto roster = members.find(id);
@@ -278,7 +299,11 @@ struct LandAbilityCards {
         const auto visit = [&](const sim::tactical::TacticalInstance& holder) {
             for (std::size_t index = 0; index < holder.abilities.size(); ++index) {
                 const auto& slot = holder.abilities[index];
-                if (slot.kind != sim::tactical::AbilityKind::spread_out) continue;
+                if (slot.kind != kind) continue;
+                if (kind != sim::tactical::AbilityKind::spread_out && kind != sim::tactical::AbilityKind::detonate_remote_bomb) {
+                    const auto* profile = abilities.find(holder.type_id);
+                    if (!profile || index >= profile->abilities.size() || !profile->abilities[index].land_payload) continue;
+                }
                 if (slot.active) {
                     any_active = true;
                     remaining = std::max(remaining, slot.total_frames == 0 ? 1.0
@@ -302,7 +327,7 @@ struct LandAbilityCards {
                 break;
             }
         };
-        visit(*company);
+        if (kind == sim::tactical::AbilityKind::spread_out) visit(*company);
         bool live_card = card == id;
         for (const auto member : roster->second) {
             const auto* instance = lookup(member);
@@ -323,8 +348,12 @@ struct LandAbilityCards {
         const auto kind = land_toggle_kind(request.ability);
         using Kind = sim::tactical::AbilityKind;
         const bool on = request.kind == AbilityRequest::Kind::activate;
-        const bool point = on && (kind == Kind::fow_reveal_ping || kind == Kind::jet_pack || kind == Kind::barrage);
+        const bool payload_point = kind == Kind::proximity_mines || kind == Kind::radioactive_contaminate;
+        const bool point = payload_point || (on && (kind == Kind::fow_reveal_ping || kind == Kind::jet_pack || kind == Kind::barrage));
         const bool aimed = kind == Kind::force_telekinesis || kind == Kind::force_lightning
+            || kind == Kind::sticky_bomb || kind == Kind::place_remote_bomb || kind == Kind::summon
+            || kind == Kind::flame_thrower || kind == Kind::berserker
+            || kind == Kind::infection || kind == Kind::saber_throw
             || (on && (kind == Kind::capture_vehicle || kind == Kind::cable_attack
                 || kind == Kind::tactical_bribe || kind == Kind::targeted_hack));
         const bool object = aimed || (on && (kind == Kind::targeted_invulnerability
@@ -337,9 +366,9 @@ struct LandAbilityCards {
         result.unit_ability = kind;
         if (request.position) result.destination = *request.position;
         result.ability_action = on ? sim::tactical::AbilityAction::activate : sim::tactical::AbilityAction::deactivate;
-        result.origin = aimed ? CommandOrigin::world_click : CommandOrigin::hud_button;
+        result.origin = aimed || payload_point ? CommandOrigin::world_click : CommandOrigin::hud_button;
         result.target = request.target;
-        // AB-09 chooses the direction for the group. Recheck each company before sending it.
+        // CBA-09 chooses the direction for the group. Recheck each company before sending it.
         for (const auto card : request.units) {
             const auto current = states.state(card, request.ability);
             if (on && (!current || current->status != AbilityStatus::ready)) continue;

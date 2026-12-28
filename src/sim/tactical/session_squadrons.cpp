@@ -146,7 +146,8 @@ void TacticalSession::Impl::bind_squadrons(const std::vector<LiveUnit>& live) {
             return found != live.end() && found->state.entity_id == id ? &*found : nullptr;
         };
         std::set<EntityId> grouped;
-        for (const auto& squadron : squadrons) {
+        auto rows = squadrons.copy();
+        for (const auto& squadron : rows) {
             grouped.insert(squadron.container);
             grouped.insert(squadron.members.begin(), squadron.members.end());
         }
@@ -156,11 +157,12 @@ void TacticalSession::Impl::bind_squadrons(const std::vector<LiveUnit>& live) {
             if (grouped.contains(unit.state.entity_id) || table.find_craft(unit.state.type_id) == nullptr) continue;
             const auto* solo = table.find_squadron(unit.state.type_id);
             if (solo != nullptr && solo->members.size() == 1 && solo->members.front() == unit.state.type_id)
-                squadrons.push_back({unit.state.entity_id, {unit.state.entity_id}});
+                rows.push_back({unit.state.entity_id, {unit.state.entity_id}});
         }
-        std::sort(squadrons.begin(), squadrons.end(), [](const Squadron& a, const Squadron& b) {
+        std::sort(rows.begin(), rows.end(), [](const Squadron& a, const Squadron& b) {
             return a.container < b.container;
         });
+        squadrons = std::move(rows);
         for (const auto& squadron : squadrons) {
             const auto* container = unit_at(squadron.container);
             if (container == nullptr || table.find_squadron(container->state.type_id) == nullptr) continue;

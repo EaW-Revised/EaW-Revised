@@ -124,7 +124,9 @@ public:
     bool count_progress{};
     std::shared_ptr<net::LanReconnectCredentials> credentials;
     std::function<bool(const net::Received&)> credential_filter;
+    // A refusal of this setup, set only by the host's own delivery and only before the match runs.
     std::optional<core::Diagnostic> credential_error;
+    bool match_running{};
     std::shared_ptr<LanDiagnostics> diagnostics;
     void observe_links() {
         if (diagnostics && tcp) diagnostics->links(*tcp, [this](net::PeerIndex peer) {
@@ -151,6 +153,28 @@ public:
         return poll_impl(true);
     }
     std::optional<net::Received> poll_socket() { return poll_impl(false); }
+    // Credentials are delivered and acknowledged before the first tick. From here on every credential message is a stray one
+    // and is dropped, and a refusal left over from the lobby does not reach the match.
+    void start_match() { match_running = true; credential_error.reset(); }
+    // Takes one credential message out of the stream. False: the host's delivery cannot be used, so this setup is refused.
+    // Only the host (peer 0) delivers and only a guest acknowledges, to the host. Any other message is dropped, and so is an
+    // unusable acknowledgement: that seat then stays unacknowledged, and nobody else's match depends on what it sent.
+    bool take_credentials(net::Received& received) {
+        const bool host = self() == 0;
+        const bool delivery = received.frame.front() == net::lan_credentials_kind;
+        if (match_running || delivery == host || (received.from == 0) == host || (credential_filter && !credential_filter(received))) {
+            net::erase_reconnect_secret(received.frame);
+            return true;
+        }
+        if (!credentials) {
+            net::erase_reconnect_secret(received.frame);
+            if (delivery) credential_error = diagnostic("EAWR-NET-1025", "Reconnect credential provider is unavailable.");
+            return !delivery;
+        }
+        const auto consumed = credentials->receive(received, *this);
+        if (!consumed && delivery) credential_error = consumed.error();
+        return consumed || !delivery;
+    }
     std::optional<net::Received> poll_impl(bool queued) {
         for (unsigned attempt = 0; attempt < 256; ++attempt) {
             std::optional<net::Received> next;
@@ -159,21 +183,13 @@ public:
             observe_links();
             if (next) observe_departure("departure-received", next->from, next->frame);
             if (next && !next->frame.empty() && (next->frame[0] == net::lan_credentials_kind || next->frame[0] == net::lan_credentials_ack_kind)) {
-                if (credential_filter && !credential_filter(*next)) { net::erase_reconnect_secret(next->frame); continue; }
-                if (!credentials) {
-                    net::erase_reconnect_secret(next->frame);
-                    credential_error = diagnostic("EAWR-NET-1025", "Reconnect credential provider is unavailable.");
-                    return {};
-                }
-                auto consumed = credentials->receive(*next, *this);
-                if (!consumed) { credential_error = consumed.error(); return {}; }
+                if (!take_credentials(*next)) return {};
                 continue;
             }
             if (queued && next && count_progress) { ++received; if (!next->frame.empty() && next->frame.front() == net::sealed_batch_kind) ++batches_received; }
             return next;
         }
-        credential_error = diagnostic("EAWR-NET-1026", "Reconnect credential receive frame limit exceeded.");
-        return {};
+        return {}; // A long run of credential messages ends this poll, not the match. The next poll goes on behind it.
     }
     net::LinkState link(net::PeerIndex peer) const override {
         const auto state = tcp->link(peer);
@@ -187,6 +203,9 @@ public:
     net::PeerIndex self() const override { return tcp->self(); }
     std::uint32_t peer_count() const override { return tcp->peer_count(); }
     std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override { return tcp->link_stats(peer); }
+    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        return tcp ? tcp->set_send_rate_limits(peer, min_bps, max_bps) : net::SendRateReport{};
+    }
     std::size_t queued_received(net::PeerIndex peer) const override {
         return tcp->queued_received(peer) + static_cast<std::size_t>(std::count_if(pending.begin(), pending.end(),
             [peer](const auto& frame) { return frame.from == peer; }));
@@ -202,23 +221,40 @@ public:
     explicit LoadTransportPump(BufferedTransport& transport) : transport_(transport) {
         if (transport_.tcp) transport_.tcp->stop_checkpoint();
         worker_ = core::jthread([this](core::stop_token stop) {
-        // A steady mesh peer sends one 63-byte report per second to the host.
-        // Eight peers over 30 minutes use 907,200 payload bytes; allow 64 MiB
-        // for incident bursts, queued setup and per-frame allocation overhead.
-        constexpr std::size_t byte_limit = 64U * 1024U * 1024U;
-        std::size_t budget_used{};
-        for (const auto& queued : transport_.pending) budget_used += sizeof(net::Received) + queued.frame.capacity();
+        // Split 64 MiB across all possible remote seats. At one mesh report per
+        // second, 30 minutes costs about 118 KiB of payload per seat, leaving
+        // room for bursts, setup traffic and per-frame allocation overhead.
+        constexpr std::size_t peer_limit = 64U * 1024U * 1024U / (net::max_match_seats - 1);
+        std::map<net::PeerIndex, std::size_t> used;
+        const auto reject = [&](net::PeerIndex peer) {
+            transport_.fail_repair(peer, 205); // EAWR-NET-0205, receive queue capacity exceeded
+            // BufferedTransport masks a close while this sender has pending frames.
+            std::erase_if(transport_.pending, [&](const net::Received& queued) {
+                if (queued.from != peer) return false;
+                transport_.pending_bytes -= queued.frame.size();
+                return true;
+            });
+        };
+        // Early setup frames can arrive without a pending_bytes charge.
+        transport_.pending_bytes = 0;
+        for (const auto& queued : transport_.pending) {
+            transport_.pending_bytes += queued.frame.size();
+            used[queued.from] += sizeof(net::Received) + queued.frame.capacity();
+        }
+        for (const auto& [peer, bytes] : used)
+            if (bytes > peer_limit) reject(peer);
         while (!stop.stop_requested()) {
             auto frame = transport_.tcp->poll();
             if (frame) {
-                transport_.pending_bytes += frame->frame.size();
-                budget_used += sizeof(net::Received) + frame->frame.capacity();
-                transport_.pending.push_back(std::move(*frame));
-                // Keep the frame that crossed the limit, then fail the handoff.
-                if (budget_used > byte_limit) {
-                    failure_ = diagnostic("EAWR-NET-0600", "Too much network data arrived while the battle was loading.");
-                    return;
+                auto& bytes = used[frame->from];
+                if (bytes > peer_limit) continue; // Already rejected, including any late queued frames.
+                bytes += sizeof(net::Received) + frame->frame.capacity();
+                if (bytes > peer_limit) {
+                    reject(frame->from);
+                    continue;
                 }
+                transport_.pending_bytes += frame->frame.size();
+                transport_.pending.push_back(std::move(*frame));
                 continue;
             }
             // A closed edge belongs to the next protocol owner: galactic
@@ -377,6 +413,10 @@ public:
     bool needs_encoding(std::uint64_t tick, bool end = false) const override { return monitor->needs_encoding(tick, end); }
     core::Result<void> record(std::uint64_t tick, std::string_view hash, std::span<const std::uint8_t> state,
         std::span<const std::uint8_t> input, bool end = false) override { return monitor->record(tick, hash, state, input, end); }
+    core::Result<void> record_owned(std::uint64_t tick, std::string_view hash, std::vector<std::uint8_t> state,
+        std::span<const std::uint8_t> input, bool end = false) override {
+        return monitor->record_owned(tick, hash, std::move(state), input, end);
+    }
     core::Result<void> receive(const net::Received& frame) override { return monitor->receive(frame); }
     // An adaptive session reports every agreed delay change. Before the concrete monitor is bound the change is not
     // kept here: the session re-reports its current delay on every later advance, so the monitor learns it then.
@@ -396,6 +436,7 @@ public:
     bool may_step() const override { return advance_allowed && monitor->may_step(); }
     bool frozen() const noexcept override { return monitor->frozen(); }
     std::vector<net::PeerIndex> waiting_for_peers() const override { return monitor->waiting_for_peers(); }
+    std::vector<net::PeerIndex> false_match_ends() const override { return monitor->false_match_ends(); }
 private:
     std::optional<net::PeerIndex> pending_peer_;
     std::function<bool(net::PeerIndex)> pending_ownership_;
@@ -410,6 +451,9 @@ public:
     bool debug_permitted_{}; // DC-4 #8372: the agreed setup's debug permission; a debug input is refused without it
     // The console commands the last step refused and dropped (the same on every peer), with the seat that typed each.
     std::vector<std::pair<sim::SeatId, std::string>> console_refused;
+    // #12483: how many orders of each seat were dropped because the seat was over its own share. A report, not state.
+    std::map<sim::SeatId, std::uint64_t> orders_dropped;
+    std::set<sim::SeatId> drops_logged; // the seats whose first drop is in the normal log
     platform::LiveStepContext* context{};
     std::shared_ptr<platform::LiveStepContext> staging;
     std::function<core::Result<void>(LiveAdapter&)> activate_if_current;
@@ -456,7 +500,9 @@ public:
     std::string state_hash() const override { return combined_hash(context->state_hash()); }
     Bytes canonical_state() const override {
         auto bytes = context->canonical_state();
-        const auto control = control_state(); bytes.insert(bytes.end(), control.begin(), control.end());
+        const auto control = control_state();
+        bytes.reserve(bytes.size() + control.size()); // exact: the desync check keeps this buffer
+        bytes.insert(bytes.end(), control.begin(), control.end());
         return bytes;
     }
     const tactical::SeatBinding* binding(sim::SeatId seat) const {
@@ -509,9 +555,18 @@ public:
             if (!decoded) return core::Result<void>::failure(decoded.error());
             // The network retires the voter immediately. Its world departure waits
             // with other world inputs until an actual tactical frame is admitted.
-            if (std::holds_alternative<tactical::QuitPayload>(decoded.value().payload)) departed_.insert(bound->seat);
-            if (pending_bytes_ > net::max_batch_bytes - input.bytes.size()) return fail<void>("Paused order queue exceeded its byte budget.");
-            pending_bytes_ += input.bytes.size(); pending_.push_back(input);
+            const bool quits = std::holds_alternative<tactical::QuitPayload>(decoded.value().payload);
+            if (quits) departed_.insert(bound->seat);
+            // #12483: each seat has its own share of the battle's orders and its own byte budget for the orders that wait here
+            // while the match is paused. Past either one only that seat's order is dropped, on every peer alike; the match goes
+            // on. A quit always counts.
+            auto& queued = pending_bytes_[input.key.seat];
+            if (!quits && (input.key.sequence >= sim::seat_order_share(tactical::max_commands, bindings_.size())
+                    || queued + input.bytes.size() > net::max_batch_bytes)) {
+                ++orders_dropped[input.key.seat];
+                continue;
+            }
+            queued += input.bytes.size(); pending_.push_back(input);
         }
         // Once no humans remain the obsolete human hold cannot block AI fallback.
         if (clock.paused && std::none_of(bindings_.begin(), bindings_.end(), [&](const auto& seat) {
@@ -570,10 +625,11 @@ public:
                         installed = core::Result<void>::failure(shaped.error());
                 if (installed) installed = context->install(std::span<const tactical::PlayerCommand>(&command, 1));
                 if (installed) continue;
+                if (installed.error().code == tactical::diagnostic_codes::resource_limit) { ++orders_dropped[seat]; continue; } // #12483
                 if (!command.debug) return core::Result<net::CompletedTick>::failure(installed.error());
                 console_refused.emplace_back(seat, installed.error().message);
             }
-            pending_.clear(); pending_bytes_ = 0;
+            pending_.clear(); pending_bytes_.clear();
             auto result = context->step();
             if (!result) return core::Result<net::CompletedTick>::failure(result.error());
             advanced = !staging;
@@ -631,7 +687,8 @@ private:
     std::vector<std::uint64_t> world_boundaries_;
     bool pause_before_{};
     std::vector<net::SeatInput> pending_, tick_inputs_;
-    std::size_t pending_bytes_{}, recording_bytes_{};
+    std::map<sim::SeatId, std::size_t> pending_bytes_; // of pending_, by seat
+    std::size_t recording_bytes_{};
     std::vector<tactical::SeatBinding> bindings_;
     std::set<sim::SeatId> departed_;
     std::map<tactical::PlayerId, std::uint64_t> sequences_;
@@ -696,6 +753,7 @@ public:
     void configure_map_resolver(std::shared_ptr<skirmish::SetupMapResolver> resolver) override { map_resolver_ = std::move(resolver); }
     void configure_skirmish_content(std::function<core::Result<core::PreparedContentIdentity>()>) override;
     bool lobby_select(net::LobbySelection selection) override;
+    void set_lobby_autofire(bool autofire) override;
     bool lobby_assign(net::PeerIndex peer, net::LobbySelection selection) override;
     bool lobby_game(const skirmish::FixtureOptions& options) override;
     bool lobby_ready(bool ready) override;
@@ -704,6 +762,7 @@ public:
     void lobby_leave() override;
     std::optional<LanLobbyState> lobby_state() const override;
     void accept_mod_review() override;
+    void report_mod_prompt(bool open) override;
     bool refresh_host_mod_description(std::vector<std::uint8_t> description) override;
     void expect_host_mod_refresh(bool expected) override;
     void set_host_mod_refresh_status(std::string status) override;
@@ -717,6 +776,7 @@ public:
     std::shared_ptr<GalacticLaunch> take_galactic_launch() override;
 private:
     bool lobby_mutable() const;
+    bool identity_pending(const net::LobbySelection& choice) const;
     void flush_lobby_closes();
     bool lobby_feedback(core::Result<void> result);
     core::Result<void> validate_lobby(const net::LobbySnapshot& state, bool starting) const;
@@ -733,8 +793,12 @@ private:
     net::LobbyGame prepared_game_, preparing_game_;
     std::optional<net::LobbyGame> prepare_failed_game_;
     std::string prepare_failure_;
+    // The running prepare belongs to a room this player left (#7527). It still ends before the next one starts (the builder is
+    // never run twice at once), but its failure is no news for the next room.
+    bool prepare_abandoned_{};
     std::string lobby_name_;
     std::uint32_t lobby_colour_{};
+    bool lobby_autofire_{true};                  // AB-45
     net::PeerIndex lobby_self_{};
     mutable std::vector<skirmish::SetupMap> lobby_maps_; // pending entries are decoded on first use (lobby_map)
     std::shared_ptr<skirmish::SetupMapResolver> map_resolver_;
@@ -761,12 +825,17 @@ private:
     std::optional<tactical::TacticalSetup> prepared_setup_;
     std::future<core::Result<tactical::TacticalSetup>> preparing_;
     std::uint64_t lobby_clock_{};
+    std::optional<std::uint64_t> skirmish_load_started_;
+    bool skirmish_loaded_{};
     std::chrono::milliseconds link_timeout_{180'000}, setup_timeout_{180'000};
     bool lobby_setup_accepted_{}, lobby_room_committed_{};
     std::uint64_t identity_retry_at_ms_{};
     std::set<net::PeerIndex> removed_peers_, closing_peers_;
     std::map<net::PeerIndex, std::uint64_t> known_edges_;
     std::map<net::PeerIndex, std::uint64_t> mod_review_edges_;
+    // Host: guests whose mod prompt is open, by room edge (a new link starts without one). Guest: what this review last reported.
+    std::map<net::PeerIndex, std::uint64_t> mod_prompt_edges_;
+    bool mod_prompt_reported_{};
     // Host: the last mod-check report each guest was sent (its room edge and the frame): a changed report or a new link sends again.
     std::map<net::PeerIndex, std::pair<std::uint64_t, std::vector<std::uint8_t>>> mod_review_state_sent_;
     void send_mod_review_state(net::MessageTransport&, const net::LobbySnapshot&);
@@ -970,6 +1039,9 @@ private:
     std::shared_ptr<LanTrace> trace_;
     std::shared_ptr<LanDiagnostics> diagnostics_{std::make_shared<LanDiagnostics>()};
     std::string last_logged_failure_, last_lease_error_;
+    // #7533: the last lobby refusal of each source (this player's own action, the room's notice) that went to the log.
+    std::string logged_refusal_, logged_notice_;
+    void log_lobby_refusal(const core::Diagnostic& diagnostic, std::uint64_t revision, std::string& logged);
     std::uint64_t last_renewal_failure_{};
 };
 } // namespace eawr::presentation::godot_backend::lan_detail

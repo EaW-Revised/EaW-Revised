@@ -250,28 +250,38 @@ void GalacticMode::State::update_hero_action_hud() {
         for (std::size_t index=0; index<surface.choices.size(); ++index) {
             const auto& [name,button] = surface.choices[index];
             position(button,name); button->set_hit_rect({{},button->get_size()});
-            button->set_visible(index<count); button->set_disabled(true); button->set_icon_texture({}); button->set_tooltip_text({});
-            if (index>=count) continue;
+            if (index>=count) {
+                button->hide(); button->set_disabled(true); button->set_icon_texture({}); button->set_tooltip_text({});
+                static_cast<void>(hero_menu.slots.show(index,{}));
+                continue;
+            }
+            std::size_t prepared{};
             sim::galactic::TypeId type{}; sim::math::Fixed price;
             bool admitted{};
             if (hero_menu.theft) {
-                const auto& choice=facts->theft->at(index);
+                const auto& choice=facts->theft->at(index); prepared=choice.prepared_index;
                 type=choice.live_prepared ? choice.live_prepared->theft.technology : choice.prepared.technology;
                 price=choice.live_prepared ? choice.live_prepared->price : choice.prepared.price; admitted=choice.affordable;
             } else if (hero_menu.sabotage) {
-                const auto& choice=facts->sabotage->at(index);
+                const auto& choice=facts->sabotage->at(index); prepared=choice.prepared_index;
                 type=choice.structure_type; price=choice.price; admitted=choice.affordable;
             } else {
-                const auto& choice=facts->neutralization->at(index);
+                const auto& choice=facts->neutralization->at(index); prepared=choice.prepared_index;
                 type=choice.prepared.siphon ? choice.source_type : choice.current_type;
                 price=choice.prepared.price; admitted=choice.affordable && choice.prepared.valid;
             }
+            // A button that still sells this offer keeps its state, so a press in progress releases into its action (as #7357).
+            if (!hero_menu.slots.show(index,galactic_view::MenuOffer{facts->preparation,prepared,type,price.raw()})) button->set_disabled(true);
+            button->show();
             std::string title;
+            Ref<Texture2D> icon;
+            String tooltip;
             if (const auto lookup=production_names.find(type); lookup!=production_names.end())
                 if (const auto art=production_art.find(lookup->second); art!=production_art.end()) {
-                    title=art->second.text; button->set_icon_texture(command_texture(art->second.icon));
-                    button->set_tooltip_text(String::utf8(art->second.encyclopedia.c_str()));
+                    title=art->second.text; icon=command_texture(art->second.icon);
+                    tooltip=String::utf8(art->second.encyclopedia.c_str());
                 }
+            button->set_icon_texture(icon); button->set_tooltip_text(tooltip);
             // Prices are facts. Unknown type display data stays blank. WGCH-188: a row that cannot be bought is grey.
             const auto name_label = "h_name_"+two(index), price_label = "h_price_"+two(index);
             text(name_label,title); text(price_label,"$ "+galactic_view::credit_balance(price));

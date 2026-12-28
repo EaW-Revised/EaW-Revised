@@ -19,6 +19,8 @@
 #include "land_reflect_research.hpp"
 #include "setup_workers.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
+#include "eawr/assets/memory.hpp"
+#include "eawr/assets/model_facts.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -445,6 +447,13 @@ static void merge_land_types(units::UnitTables& tables, const units::UnitTables&
             for (auto* entries : {&spawner.campaign_starting[tier], &spawner.campaign_reserves[tier]})
                 for (auto& entry : *entries) translate(entry.squadron_index, unit_remap);
     }
+    // A pair can arrive through a production menu or the local console.
+    // Its clips refer to the two types by name, so no index translation is needed.
+    for (const auto& duel : pads.land_duels) {
+        if (!tables.find(duel.heroes[0]) || !tables.find(duel.heroes[1])) continue;
+        if (std::find(tables.land_duels.begin(), tables.land_duels.end(), duel) == tables.land_duels.end())
+            tables.land_duels.push_back(duel);
+    }
     // LC-51: target-only inputs have no projectile or priority-set references to translate.
     for (const auto& target : pads.land_landing_targets)
         if (std::none_of(tables.land_landing_targets.begin(), tables.land_landing_targets.end(),
@@ -553,10 +562,21 @@ void bind_land_research(LandStart& result, const std::set<sim::tactical::TypeId>
         });
     }
     detail::bind_land_reflectors(result);
+    // WLEN-02: only the record this battle's seed picks gives it a weather.
+    const auto& land = result.content.land;
+    const bool weather = !land.environments.empty() && !land.weather_effects.none()
+        && land_weather_scenario(land.weather, land.environments[land_start_light(result.start.setup.seed, land.lights)]) != nullptr;
     for (auto& menu : rules.menus) for (auto& option : menu.options) {
         if (option.kind != BuildKind::upgrade || !option.available) continue;
         const auto* profile = rules.upgrade(option.type);
         if (rules.deploy_upgrade(option.type)) continue; // LR5-10: every land player can call companies down
+        if (profile && profile->weatherproof) { // WLEN-21: never sold where no weather can change anything
+            if (!weather) {
+                option.available = false;
+                option.disabled_reason = "This battle has no weather.";
+            }
+            continue;
+        }
         if (profile && !profile->bounties.empty()) continue; // WGCH-164: any enemy of the authored factions pays
         if (const auto* capture = rules.capture_upgrade(option.type)) {
             // Only admitted roots count. A lone neutral seller must be owned
@@ -615,9 +635,29 @@ void bind_land_research(LandStart& result, const std::set<sim::tactical::TypeId>
 
 // The one reader. `identity` null: the start's own read, exactly as before (the data identity is read inside the start
 // inputs, after the map, and every index is built for this map alone). Non-null: the setup list's many-map read.
+// `list`: a setup-list read (below), which wants the inputs without the decoded map.
+struct LandListRead;
 core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const units::UnitTables& tables, const DataIdentity* identity,
-    CampaignStartInputsCache& cache);
+    CampaignStartInputsCache& cache, LandListRead* list = nullptr);
+
+// The models a setup-list reader keeps between its maps, reduced to what the unit tables read. Dropped after a map that
+// leaves more than `budget` bytes of them; no pointer to one outlives the map's read.
+struct LandListModels final {
+    std::uint64_t budget{};
+    std::uint64_t bytes{};
+    std::map<std::string, assets::Model> kept;
+    void trim() {
+        if (bytes <= budget) return;
+        kept.clear();
+        bytes = 0;
+    }
+};
+// One map of the setup list: its only decode, dropped once its placements are read, and the reader's models.
+struct LandListRead final {
+    std::optional<assets::Map> map;
+    LandListModels& models;
+};
 } // namespace
 
 core::Result<LandStartInputs> read_land_start_inputs(const Fixture& fixture, const vfs::Vfs& filesystem,
@@ -665,19 +705,32 @@ void read_pad_preventions(LandStartInputs& inputs, const data::Catalog& catalog)
 
 core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const units::UnitTables& tables, const DataIdentity* identity,
-    CampaignStartInputsCache& cache) {
+    CampaignStartInputsCache& cache, LandListRead* const list) {
     using Result = core::Result<LandStartInputs>;
     LandStartInputs result;
-    // The object-type index resolves every game object of the catalog: build it once per caller, not once per map.
-    const auto own_types = cache.object_types ? assets::ObjectTypeCatalog{} : assets::object_type_catalog(catalog);
-    auto map = assets::load_map(filesystem, fixture.map, cache.object_types ? *cache.object_types : own_types);
-    if (!map) return Result::failure(map.error());
-    if (map.value().kind != assets::MapKind::land) return Result::failure(invalid("land start requires a land map"));
-    result.map = std::move(map).value();
+    // The shared reader below takes a list's decode instead of making its own.
+    const struct Lent final {
+        CampaignStartInputsCache& cache;
+        ~Lent() { cache.decoded_map = nullptr; }
+    } lent{cache};
+    if (list) {
+        cache.decoded_map = &*list->map;
+    } else {
+        // The object-type index resolves every game object of the catalog: build it once per caller, not once per map.
+        const auto own_types = cache.object_types ? assets::ObjectTypeCatalog{} : assets::object_type_catalog(catalog);
+        auto map = assets::load_map(filesystem, fixture.map, cache.object_types ? *cache.object_types : own_types);
+        if (!map) return Result::failure(map.error());
+        result.map = std::move(map).value();
+    }
+    if ((list ? list->map->kind : result.map.kind) != assets::MapKind::land) return Result::failure(invalid("land start requires a land map"));
     auto common = identity ? read_start_inputs(fixture, filesystem, catalog, tables, *identity, cache)
                            : read_start_inputs(fixture, filesystem, catalog, tables);
     if (!common) return Result::failure(common.error());
     result.common = std::move(common).value();
+    if (list) {
+        cache.decoded_map = nullptr;
+        list->map.reset(); // nothing below reads the map
+    }
     {
         auto constants = data::load_document(filesystem, "data/xml/gameconstants.xml");
         if (!constants) return Result::failure(constants.error());
@@ -690,6 +743,16 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
         std::vector<std::string> ignored;
         if (auto read = read_reinforcement_constants(constants.value().root, result.reinforcement_constants, ignored); !read)
             return Result::failure(read.error());
+    }
+    if (const auto environments = land_environments(result.map); std::any_of(environments.begin(), environments.end(),
+            [](const auto& row) { return !row.weather_scenario.empty(); })) {
+        if (auto scenarios = data::load_document(filesystem, "data/xml/weatherscenarios.xml"))
+            result.weather = read_land_weather(scenarios.value().root, environments, result.weather_notes);
+        else result.weather_notes.push_back("weatherscenarios.xml is not readable; the battle has no weather");
+        if (result.weather.empty()) {
+        } else if (auto modifiers = data::load_document(filesystem, "data/xml/weathermodifiers.xml"))
+            result.weather_tables = read_land_weather_modifiers(modifiers.value().root, result.weather_notes);
+        else result.weather_notes.push_back("weathermodifiers.xml is not readable; the weather changes no sight and no accuracy");
     }
     std::set<std::string> seen;
     std::vector<std::string> static_types;
@@ -713,13 +776,17 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
         for (const auto& row : candidates.land_static_objects) if (row.domination_relevant) add(row.id);
     }
     // Reuse the ALO decoder; the sidecar owns fixed geometry after this cache is released.
-    std::map<std::string, assets::Model> models;
+    std::map<std::string, assets::Model> own_models;
+    auto& models = list ? list->models.kept : own_models;
     const auto model = [&](std::string_view path) -> const assets::Model* {
         const auto key = std::string(path);
         if (const auto found = models.find(key); found != models.end()) return &found->second;
         auto loaded = assets::load_model(filesystem, path);
         if (!loaded) return nullptr;
-        return &models.emplace(key, std::move(loaded).value()).first->second;
+        if (!list) return &models.emplace(key, std::move(loaded).value()).first->second;
+        const auto& kept = models.emplace(key, assets::simulation_projection(loaded.value())).first->second;
+        list->models.bytes += assets::payload_capacity(kept).total_bytes();
+        return &kept;
     };
     result.static_tables = units::load_land_static_tables(catalog, static_types, model);
     // LE-LOADER: the build pads among them (TACTICAL_BUILD_OBJECTS in the behaviour lists) are decoded as land types, so the pad,
@@ -856,14 +923,16 @@ SetupMap named_land_entry(const std::string& path, const assets::Map& header,
 
 // The finished entry of one decoded land map: its teams from the authored spawn markers, or why it cannot be played.
 SetupMap build_land_entry(const vfs::Vfs& filesystem, const data::Catalog& catalog, const std::string& path,
-    const assets::Map& map, const core::Result<DataIdentity>& identity, const core::Result<data::ui::TextDatabase>& texts,
-    CampaignStartInputsCache& cache) {
+    assets::Map map, const core::Result<DataIdentity>& identity, const core::Result<data::ui::TextDatabase>& texts,
+    CampaignStartInputsCache& cache, LandListModels& models) {
     const units::UnitTables empty;
     Fixture fixture; fixture.map = path;
-    auto inputs = identity ? read_land_start_inputs(fixture, filesystem, catalog, empty, identity.value(), cache)
-                           : core::Result<LandStartInputs>::failure(identity.error());
     auto entry = named_land_entry(path, map, texts);
     take_embedded_preview(entry, map);
+    LandListRead list{std::move(map), models};
+    auto inputs = identity ? read_land_start_inputs_impl(fixture, filesystem, catalog, empty, &identity.value(), cache, &list)
+                           : core::Result<LandStartInputs>::failure(identity.error());
+    models.trim();
     if (!inputs) entry.unavailable = inputs.error().message;
     else {
         std::map<std::uint32_t, std::uint32_t> spawns;
@@ -908,11 +977,12 @@ core::Result<std::vector<SetupMap>> list_land_maps(const vfs::Vfs& filesystem, c
     constexpr std::uint64_t header_prefix_bytes = 64U * 1024U;
     // Each worker thread owns one start-facts cache (the map-independent facts are read once per thread, not per map).
     std::mutex caches_mutex;
-    std::map<std::thread::id, CampaignStartInputsCache> caches;
-    const auto cache_of_this_thread = [&]() -> CampaignStartInputsCache& {
+    struct Worker final { CampaignStartInputsCache cache; LandListModels models; };
+    std::map<std::thread::id, Worker> workers;
+    const auto this_worker = [&]() -> Worker& {
         const std::lock_guard lock(caches_mutex);
-        auto [slot, inserted] = caches.try_emplace(std::this_thread::get_id());
-        if (inserted) slot->second.object_types = &*shared_types;
+        auto [slot, inserted] = workers.try_emplace(std::this_thread::get_id());
+        if (inserted) slot->second.cache.object_types = &*shared_types;
         return slot->second;
     };
     // The decode runs on workers: each record owns its output slot and the entries are merged in record order, so the
@@ -995,9 +1065,11 @@ core::Result<std::vector<SetupMap>> list_land_maps(const vfs::Vfs& filesystem, c
             if (!*bytes) return;
         }
         auto map = assets::load_map(bytes->value(), assets::source_from(record), types);
+        bytes.reset();
         if (!map || !setup_map_eligible(map.value(), query)) return;
-        auto entry = build_land_entry(filesystem, catalog, record.canonical_path, map.value(), identity, texts,
-            cache_of_this_thread());
+        auto& worker = this_worker();
+        auto entry = build_land_entry(filesystem, catalog, record.canonical_path, std::move(map).value(), identity, texts,
+            worker.cache, worker.models);
         if (stamp && !facts_context.empty())
             facts->put(setup_facts_land_kind, facts_context, record.canonical_path, *stamp, encode_setup_entry(entry));
         candidates[index] = std::move(entry);
@@ -1045,6 +1117,7 @@ struct LandResolver final : SetupMapResolver {
     std::optional<core::Result<data::ui::TextDatabase>> texts;
     std::optional<std::string> context;
     CampaignStartInputsCache cache;
+    LandListModels models;
     std::map<std::string, SetupMap> done;
 
     SetupMap read(const SetupMap& listed) {
@@ -1071,11 +1144,13 @@ struct LandResolver final : SetupMapResolver {
             texts.emplace(data::ui::load_language_text_database(*filesystem, "ENGLISH"));
             cache.object_types = &*types;
         }
-        auto bytes = filesystem->open(listed.path);
-        if (!bytes) return refused(bytes.error().message);
-        auto map = assets::load_map(bytes.value(), assets::source_from(record.value()), *types);
+        auto map = [&] { // the file's bytes go once it is decoded
+            const auto bytes = filesystem->open(listed.path);
+            if (!bytes) return core::Result<assets::Map>::failure(bytes.error());
+            return assets::load_map(bytes.value(), assets::source_from(record.value()), *types);
+        }();
         if (!map) return refused(map.error().message);
-        auto entry = build_land_entry(*filesystem, *catalog, listed.path, map.value(), *identity, *texts, cache);
+        auto entry = build_land_entry(*filesystem, *catalog, listed.path, std::move(map).value(), *identity, *texts, cache, models);
         if (stored_kind) {
             facts->put(setup_facts_land_kind, *context, listed.path, *stamp, encode_setup_entry(entry));
             facts->flush();
@@ -1104,8 +1179,9 @@ struct LandResolver final : SetupMapResolver {
 } // namespace
 
 std::shared_ptr<SetupMapResolver> land_setup_resolver(std::shared_ptr<const vfs::Vfs> filesystem,
-    std::shared_ptr<const data::Catalog> catalog, std::shared_ptr<SetupMapFactsStore> facts) {
+    std::shared_ptr<const data::Catalog> catalog, std::shared_ptr<SetupMapFactsStore> facts, const std::uint64_t model_bytes) {
     auto state = std::make_shared<LandResolver>();
+    state->models.budget = model_bytes;
     state->filesystem = std::move(filesystem);
     state->catalog = std::move(catalog);
     state->facts = std::move(facts);
@@ -1124,6 +1200,22 @@ core::Result<std::vector<SetupMap>> setup_domain_maps(const vfs::Vfs& filesystem
     auto result = std::move(maps).value();
     result.insert(result.end(), std::make_move_iterator(lands.value().begin()), std::make_move_iterator(lands.value().end()));
     return core::Result<std::vector<SetupMap>>::success(std::move(result));
+}
+
+std::vector<sim::tactical::LandLight> land_lights(const assets::Map& map) {
+    std::vector<sim::tactical::LandLight> result;
+    result.reserve(map.environments.size());
+    for (const auto& record : map.environments) {
+        auto& light = result.emplace_back();
+        light.cinematic = record.name == "Cinematic";
+        for (const auto& field : record.fields) { // R-DEC-02/03/09: the last complete mini wins, never below 0
+            if (field.id != 0x13 || field.bytes.size() < 4) continue;
+            std::uint32_t raw = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) raw |= std::to_integer<std::uint32_t>(field.bytes[byte]) << (8U * byte);
+            light.weather = std::max(static_cast<std::int32_t>(raw), 0);
+        }
+    }
+    return result;
 }
 
 namespace {
@@ -1289,15 +1381,23 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
     start.victory_condition = condition;
     result.content.domain = BattleDomain::land;
     result.content.land = bindings.land;
+    result.content.land.environments = land_environments(inputs.map); // WLEN-01
+    result.content.land.weather = inputs.weather;
+    result.content.land.lights = land_lights(inputs.map);
     if (condition == VictoryCondition::control_point_domination) {
         if (!inputs.domination_seconds)
             return Result::failure(invalid("land Domination requires Control_Point_Domination_Victory_Time_In_Secs"));
         result.content.land.domination_services = domination_services(*inputs.domination_seconds);
     }
     result.content.land.reinforcement = inputs.reinforcement_constants; // LC-44..52; the per-type rows are bound below
+    result.content.economy.population_allow_fraction = inputs.reinforcement_constants.allow_fraction; // LC-48: the shown count
     result.content.durability = bindings.durability;
     result.content.combat = bindings.combat;
     result.content.abilities = bindings.abilities; // WLAB-01 (#3238)
+    // AB-45: as in space, a human's new units start on autofire unless its slot turned the preference off.
+    result.content.abilities.humans = human_slots(fixture);
+    std::sort(result.content.abilities.humans.begin(), result.content.abilities.humans.end());
+    result.content.abilities.autofire_defaults = result.content.abilities.humans;
     std::set<TypeId> console_only;
     if (extra) for (const auto& company : extra->land_companies) console_only.insert(type_id(company.id));
     auto terrain = bind_land_terrain(result.content, start.setup, inputs.map, bindings.movement_masks, bindings.bounds);
@@ -1353,6 +1453,7 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             [&](const auto& row) { return row.type == type; });
     };
     result.notes = bindings.static_notes;
+    result.notes.insert(result.notes.end(), inputs.weather_notes.begin(), inputs.weather_notes.end());
     for (const auto& faction : inputs.factions) if (faction.company_cap_duplicate_x)
         result.notes.push_back("Faction " + faction.faction + " Land_Skirmish_Unit_Cap_By_Player_Count: duplicate x accepted; stable authored-order ties are a project fallback (WGEP-63/U-03).");
     std::vector<sim::EntityId> marker_pads;
@@ -1466,13 +1567,15 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
                 return Result::failure(invalid("missing land company binding for " + name));
             const auto profile = std::find_if(inputs.common.tables->land_companies.begin(), inputs.common.tables->land_companies.end(),
                 [&](const auto& company) { return detail::iequals(company.id, name); });
-            // The binding derives each member's clearance from the loaded value (LR6-15, LR13-12), so compare without it.
+            // Compare authored fields before the binding's clearance and speed conversions.
             const auto agrees = [&] {
                 auto bound = binding->company;
                 for (std::size_t i = 0; i < bound.locomotion.size() && i < profile->locomotion.size(); ++i) {
                     bound.locomotion[i].overall_length = profile->locomotion[i].overall_length;
                     bound.locomotion[i].overall_width = profile->locomotion[i].overall_width;
                     bound.locomotion[i].clearance = profile->locomotion[i].clearance;
+                    bound.locomotion[i].flight_lift = profile->locomotion[i].flight_lift;
+                    bound.locomotion[i].loiter_speed = profile->locomotion[i].loiter_speed;
                     bound.locomotion[i].clearance_from_water = profile->locomotion[i].clearance_from_water;
                 }
                 return bound == *profile;
@@ -1682,6 +1785,13 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
                     [&](const auto& seen) { return seen.type_id == row.type_id; })) result.content.sensors.push_back(row);
         std::sort(result.content.sensors.begin(), result.content.sensors.end(),
             [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+        if (!inputs.weather.empty()) {
+            // WLEN-15: a revealing type outside the unit tables (a static object) authors no category we read: Default.
+            std::map<sim::tactical::TypeId, std::string> categories;
+            for (const auto* table : {inputs.common.tables, &inputs.pad_tables, &inputs.static_tables})
+                for (const auto& unit : table->units) categories.try_emplace(type_id(unit.id), unit.weather_category);
+            result.content.land.weather_effects = land_weather_effects(inputs.weather_tables, result.content.sensors, categories);
+        }
         std::sort(land_rules.caps.begin(), land_rules.caps.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
         land_rules.enabled = true; land_rules.multiplayer = true; land_rules.base_capacity = 0;
         land_rules.unload_frames = retail_unload_step_frames;
@@ -1786,6 +1896,26 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
     }
     // WLAB-17: extend only the land start digest, including its checkpoint identity.
     // Keep the shared unit encoding and starts without bound builders unchanged.
+    if (!result.content.land.duels.empty()) {
+        word(result.content.land.duels.size());
+        for (const auto& rule : result.content.land.duels) {
+            for (auto type : rule.types) word(type);
+            for (auto value : {rule.range, rule.spacing, rule.amount, rule.percentage,
+                    rule.multipliers[0], rule.multipliers[1]}) word(static_cast<std::uint64_t>(value.raw()));
+            for (std::size_t i = 0; i < rule.weights.size(); ++i) {
+                word(static_cast<std::uint64_t>(rule.weights[i].raw()));
+                for (const auto& name : rule.names[i]) {
+                    word(name.size());
+                    static_identity.insert(static_identity.end(), name.begin(), name.end());
+                }
+                word(rule.exchanges[i].size());
+                for (const auto& clock : rule.exchanges[i]) {
+                    word(clock.frames);
+                    word(static_cast<std::uint64_t>(clock.fps.raw()));
+                }
+            }
+        }
+    }
     if (!result.content.land.builders.empty()) {
         word(result.content.land.builders.size());
         for (const auto& [type, builder] : result.content.land.builders) {
@@ -1948,6 +2078,7 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
         for (const auto type : domination) word(type);
     }
     start.setup.content_identity = core::sha256(static_identity);
+    result.content.land_content_identity = start.setup.content_identity;
     for (auto& domain : start.identity.domains)
         if (domain.name == "units" || domain.name == "land-content") domain.digest = start.setup.content_identity;
     // Bind applied start rules as well as the caller's effective physical profiles.
@@ -1994,6 +2125,24 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             + ":" + std::to_string(grid.map_top.raw()) + ":" + std::to_string(grid.service_period)
             + ":" + std::to_string(grid.ramp_down_step) + ";";
     }
+    // WLEN-01: a record's name decides the pick, its category and scenario the weather. Lengths keep the names apart.
+    for (const auto& row : result.content.land.environments)
+        rules_identity += "e" + std::to_string(row.name.size()) + ":" + row.name + ":" + std::to_string(row.weather_category)
+            + ":" + std::to_string(row.weather_scenario.size()) + ":" + row.weather_scenario + ";";
+    for (const auto& scenario : result.content.land.weather) {
+        rules_identity += "w" + std::to_string(scenario.name.size()) + ":" + scenario.name;
+        for (const auto& row : scenario.patterns)
+            rules_identity += ":" + std::to_string(static_cast<unsigned>(row.type)) + "," + std::to_string(row.intensity.raw())
+                + "," + std::to_string(row.duration.raw()) + "," + std::to_string(row.ease_out.raw());
+        rules_identity += ";";
+    }
+    if (const auto& effects = result.content.land.weather_effects; !effects.none()) {
+        const auto factors = [&](const auto& row) { for (const auto value : row) rules_identity += "," + std::to_string(value.raw()); };
+        for (const auto& row : effects.sight) { rules_identity += "s" + std::to_string(row.type); factors(row.factors); }
+        rules_identity += "a";
+        for (const auto& row : effects.accuracy) factors(row);
+        rules_identity += ";";
+    }
     start.identity.domains.push_back(sim::identity_domain("land-start-rules", rules_identity));
     start.match.start_tech = 1; // WLEN-54; the maximum stays authored.
     result.content.victory = victory_rules(start, *inputs.common.tables);
@@ -2025,6 +2174,27 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
 core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStartInputs& inputs,
     const LandStartBindings& bindings) {
     return build_bound_land_start(fixture, inputs, bindings, false, nullptr);
+}
+
+std::vector<sim::tactical::LandEnvironment> land_environments(const assets::Map& map) {
+    std::vector<sim::tactical::LandEnvironment> result;
+    if (map.kind != assets::MapKind::land) return result;
+    result.reserve(map.environments.size());
+    for (const auto& record : map.environments) {
+        auto& row = result.emplace_back();
+        row.name = record.name.value_or("");
+        for (const auto& field : record.fields) {
+            const auto byte = [&](std::size_t i) { return std::to_integer<std::uint32_t>(field.bytes[i]); };
+            if (field.id == 0x13 && field.bytes.size() >= 4) { // R-DEC-03: a longer mini is read as its prefix
+                const auto category = byte(0) | byte(1) << 8U | byte(2) << 16U | byte(3) << 24U;
+                row.weather_category = category > 0x7fffffffU ? 0 : category; // R-DEC-09
+            } else if (field.id == 0x29 && !field.bytes.empty()
+                && std::find(field.bytes.begin(), field.bytes.end(), std::byte{}) == field.bytes.end() - 1) {
+                row.weather_scenario.assign(reinterpret_cast<const char*>(field.bytes.data()), field.bytes.size() - 1);
+            }
+        }
+    }
+    return result;
 }
 
 std::vector<std::string> land_offered_companies(const LandStartInputs& inputs, const std::span<const std::string> selected) {
@@ -2132,8 +2302,8 @@ core::Result<LandStart> build_authored_land_start(const Fixture& fixture, const 
     tables.unresolved.insert(tables.unresolved.end(), inputs.static_tables.unresolved.begin(), inputs.static_tables.unresolved.end());
     merge_land_pad_types(tables, inputs.pad_tables); // LE-LOADER: durability, combat and sensor rows of pads and their children
     // LC-16: all three loads share one catalog. The mounted profiles already belong to the faction load.
-    for (const auto* extra : {&inputs.static_tables, &inputs.pad_tables})
-        tables.land_surface_selectors.insert(extra->land_surface_selectors.begin(), extra->land_surface_selectors.end());
+    for (const auto* mounted_tables : {&inputs.static_tables, &inputs.pad_tables})
+        tables.land_surface_selectors.insert(mounted_tables->land_surface_selectors.begin(), mounted_tables->land_surface_selectors.end());
     // #6993, WLEN-57: menu companies and scripted releases bind after the selected ones.
     auto offered = land_offered_companies(inputs, companies);
     auto gates = content;
@@ -2265,21 +2435,21 @@ core::Result<LandStart> build_land_console_start(const Fixture& fixture, const L
         if (!definition.active || !definition.namespace_winner || definition.category != data::Category::game_object
             || definition.id.empty()) continue;
         const data::tag_trace::Unrecorded index_resolve;
-        const auto object = load.catalog->resolve(definition.id, data::Category::game_object);
+        const auto object = load.catalog->resolve_shared(definition.id, data::Category::game_object);
         if (!object) continue;
         // #10887: the original's console takes any type with a land model. Companies, loose mobile bodies and
         // structures each need their own binding.
-        const auto kind = core::to_lower(object.value().type_name);
+        const auto kind = core::to_lower(object.value()->type_name);
         if (kind.ends_with("company")) {
-            if (!known.contains(type_id(definition.id)) && object.value().single("Company_Units"))
-                load.types.push_back(object.value().object_id);
+            if (!known.contains(type_id(definition.id)) && object.value()->single("Company_Units"))
+                load.types.push_back(object.value()->object_id);
             continue;
         }
-        if (kind == "upgradeobject" || !object.value().single("Land_Model_Name")) continue;
-        load.types.push_back(object.value().object_id);
+        if (kind == "upgradeobject" || !object.value()->single("Land_Model_Name")) continue;
+        load.types.push_back(object.value()->object_id);
         if (kind == "groundstructure" || kind == "groundbase" || kind == "groundbuildable" || kind == "specialstructure"
-            || kind == "secondarystructure" || kind == "techbuilding") structures.push_back(object.value().object_id);
-        else load.placement_bodies.push_back(object.value().object_id);
+            || kind == "secondarystructure" || kind == "techbuilding") structures.push_back(object.value()->object_id);
+        else load.placement_bodies.push_back(object.value()->object_id);
     }
     // An empty LoadInput::types requests the pinned fleet, never an empty extension.
     extra = {};

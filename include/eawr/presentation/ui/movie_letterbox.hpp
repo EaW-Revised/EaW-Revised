@@ -49,6 +49,13 @@ public:
         if (before != wanted()) slide_seconds_ = seconds;
         if (seconds == 0.0) progress_ = wanted() ? 1.0F : 0.0F; // at once
     }
+    // The end of a cinematic by End_Cinematic_Mode, or by a Start_Cinematic_Mode that ends one (TSC-16): neither owner asks any more.
+    // The bands leave over `seconds` (0 = at once); bands already on their way out keep their slide.
+    void release(const double seconds) noexcept {
+        if (wanted()) slide_seconds_ = seconds;
+        movie_ = script_ = false;
+        if (seconds == 0.0) progress_ = 0.0F;
+    }
     // One frame: the slide toward the wanted state.
     void advance(const double delta) noexcept { progress_ = advance_movie_letterbox(progress_, wanted(), delta, slide_seconds_); }
 

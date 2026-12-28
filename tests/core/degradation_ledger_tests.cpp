@@ -411,7 +411,7 @@ void session_copy_failures_are_reported(const std::filesystem::path& user) {
           "the session copy is published although the main file failed");
 }
 
-// A long user-data root (the publish staging folder adds to the target's path, and Windows limits a directory path to 248
+// A long user-data root (the temporary file's name adds to the folder's path, and Windows limits a directory path to 248
 // characters): the call never throws and never loses a copy silently.
 void long_roots_never_lose_a_copy_silently(const std::filesystem::path& root) {
     const std::vector<LoadNote> notes{note("EAWR-LOAD-0010", LoadCategory::unknown_degrade, LoadAction::clamped, "modA", "x")};
@@ -442,12 +442,63 @@ void prune_needs_a_complete_listing(const std::filesystem::path& root) {
         for (const auto& entry : std::filesystem::directory_iterator(folder)) { (void)entry; ++files; }
         return files;
     };
-    eawr::platform::prune_load_note_sessions(folder, folder / (name(19) + ".json"), &fail_on_tenth);
+    std::error_code error;
+    const auto held = eawr::core::VerifiedFolder::enter(folder, {}, eawr::core::VerifiedFolder::Missing::fail, error);
+    check(held.has_value(), "the session folder opens");
+    if (!held) return;
+    eawr::platform::prune_load_note_sessions(*held, name(19) + ".json", &fail_on_tenth);
     check(count() == 20, "a status error mid-listing skips the prune and deletes nothing");
-    eawr::platform::prune_load_note_sessions(folder, folder / (name(19) + ".json"));
+    eawr::platform::prune_load_note_sessions(*held, name(19) + ".json");
     check(count() == eawr::platform::kept_load_note_sessions, "a complete listing is pruned to the newest sessions");
     check(std::filesystem::exists(folder / (name(19) + ".json")) && !std::filesystem::exists(folder / (name(0) + ".json")),
           "the newest file stays and the oldest goes");
+}
+
+// #9455: a folder is swapped for a link to a folder outside user data when a write, the listing or the first removal
+// starts, after the folder was checked. Nothing outside may change. (Windows refuses to rename the held folder.)
+struct NoteSwap {
+    std::string operation;
+    int skip{};
+    std::filesystem::path outside;
+    bool reached{};
+} note_swap;
+void swap_note_folder(const std::string_view operation, const std::filesystem::path& folder) {
+    if (operation != note_swap.operation || note_swap.reached || note_swap.skip-- > 0) return;
+    note_swap.reached = true;
+    std::error_code error;
+    auto held = folder;
+    held += "-held";
+    std::filesystem::rename(folder, held, error);
+    if (!error) std::filesystem::create_directory_symlink(note_swap.outside, folder, error);
+}
+void swapped_folders_redirect_nothing(const std::filesystem::path& root) {
+    const std::vector<LoadNote> notes{note("EAWR-LOAD-0010", LoadCategory::unknown_degrade, LoadAction::clamped, "modA", "x")};
+    int round = 0;
+    for (const auto& [operation, skip] : {std::pair{"replace", 0}, std::pair{"replace", 1}, std::pair{"list", 0}, std::pair{"erase", 0}}) {
+        const auto base = root / ("swap-" + std::to_string(round++));
+        const auto label = std::string(operation) + " " + std::to_string(skip) + ": ";
+        auto header = load_header("20261116T000099Z-swap");
+        const auto sessions = eawr::platform::load_notes_session_path(base / "user", header).parent_path();
+        const auto name = [](const int i) { return "20261116T0000" + std::to_string(10 + i) + "Z-old.json"; };
+        for (const auto& folder : {sessions, base / "outside"}) {
+            std::filesystem::create_directories(folder);
+            for (int i = 0; i < 20; ++i) { std::ofstream file(folder / name(i), std::ios::binary); file << "old"; }
+        }
+        { std::ofstream file(base / "outside/load-notes.json", std::ios::binary); file << "old"; }
+        note_swap = {operation, skip, base / "outside"};
+        eawr::core::VerifiedFolder::set_test_hook(&swap_note_folder);
+        const auto written = eawr::platform::write_load_notes(base / "user", header, notes);
+        eawr::core::VerifiedFolder::set_test_hook(nullptr);
+        check(note_swap.reached, label + "the swap ran");
+        check(!written.failure && written.leftovers.empty(), label + "the notes are written to the folder that was checked");
+        std::size_t files = 0;
+        bool unchanged = true;
+        for (const auto& entry : std::filesystem::directory_iterator(base / "outside")) {
+            ++files;
+            unchanged = unchanged && read_all(entry.path()) == "old";
+        }
+        check(files == 21 && unchanged, label + "no file outside user data is written, replaced or removed");
+    }
 }
 
 // The ledger is observation only: a world stepped while records arrive from many threads (and between the ticks) must hash
@@ -693,6 +744,7 @@ int main(const int argc, char** argv) {
     session_copy_failures_are_reported(root / "user-failures");
     long_roots_never_lose_a_copy_silently(root / "long");
     prune_needs_a_complete_listing(root / "prune");
+    swapped_folders_redirect_nothing(root / "swap");
     no_effect_on_the_simulation();
     return checker.finish();
 }

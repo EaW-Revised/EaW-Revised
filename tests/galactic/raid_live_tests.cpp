@@ -5,6 +5,8 @@
 // from its own surface into a new fleet and orders a raid (WGM-37) on a defended enemy planet. The raid lands without
 // an orbital fight (WGM-34/39), its land conflict is admitted as a raid (WAR-14) and is auto-resolved like any invasion.
 // The AI raid case waits on the raid Lua bindings (#7271).
+// EAWR_RAID_MOD_ID + EAWR_RAID_CAMPAIGN run the same raid over an installed mod as the campaign's own player (#11335, CGS-25: a
+// mod that lists several names in Raid_Force_Required_Faction has no required faction, so its player may raid).
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -13,6 +15,8 @@
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/graph.hpp"
+#include "eawr/sim/galactic/raid.hpp"
+#include "workshop_mod_folder.hpp"
 #include <algorithm>
 #include <deque>
 #include <filesystem>
@@ -50,6 +54,13 @@ std::size_t cargo(const gc::GalacticSnapshot& snapshot, eawr::sim::EntityId cont
     if (!snapshot.movement()) return 0;
     for (const auto& row : snapshot.movement()->contents) if (row.container == container) return row.children.size();
     return 0;
+}
+// The authored masks, caps and payload rules admit this transport alone as a raid force; the faction gate is left to the order.
+bool raid_payload(const gc::GalacticSnapshot& snapshot, eawr::sim::EntityId transport, gc::TypeId type, gc::PlayerId raider) {
+    if (!snapshot.movement() || !snapshot.movement()->raid) return false;
+    auto movement = *snapshot.movement(); movement.raid->rules.required_faction = 0;
+    gc::Fleet probe; probe.owner = raider; probe.members = {{transport, type}};
+    return gc::fleet_raid_capable(probe, movement, 1, {}, true);
 }
 std::vector<gc::PlanetId> shortest_path(const gc::GalacticSnapshot& snapshot, gc::PlanetId from, gc::PlanetId to) {
     if (!snapshot.maximum_movement_distance()) throw std::runtime_error("raid route requires sourced movement range");
@@ -90,7 +101,8 @@ std::optional<Pick> choose(const gc::GalacticSnapshot& snapshot, gc::PlayerId ra
         const auto* surface = control_row(snapshot, planet.id);
         if (!surface) continue;
         for (const auto& force : surface->landed) {
-            if (force.owner != raider || cargo(snapshot, force.id) == 0) continue;
+            if (force.owner != raider || cargo(snapshot, force.id) == 0
+                || !raid_payload(snapshot, force.id, force.type, raider)) continue;
             for (const auto target : targets) {
                 auto path = shortest_path(snapshot, planet.id, target);
                 if (path.size() >= 2 && (!best || path.size() < best->path.size()))
@@ -108,7 +120,7 @@ struct Trace {
     std::string state_hash, log;
 };
 
-Trace run(cp::CampaignRoot& root, const Pick& pick, gc::PlayerId raider, std::size_t workers) {
+Trace run(cp::CampaignRoot& root, const Pick& pick, gc::PlayerId raider, std::size_t workers, unsigned limit) {
     Trace trace; std::ostringstream log;
     const eawr::platform::ThreadWorkerAdapter executor(workers);
     auto& game = *root.game();
@@ -123,7 +135,7 @@ Trace run(cp::CampaignRoot& root, const Pick& pick, gc::PlayerId raider, std::si
     trace.launched = send(gc::LaunchFromSurface{{pick.transport}, 0, 0});
     gc::FleetId raid{};
     std::optional<eawr::sim::EntityId> voted;
-    for (unsigned tick = 0; tick < 3000; ++tick) {
+    for (unsigned tick = 0; tick < limit; ++tick) {
         auto stepped = game.step(executor);
         if (!stepped) { log << "  step failed: " << stepped.error().message << '\n'; break; }
         const auto& galaxy = *stepped.value().galaxy;
@@ -166,11 +178,20 @@ Trace run(cp::CampaignRoot& root, const Pick& pick, gc::PlayerId raider, std::si
 void installed() {
     const auto root_dir = eawr::testing::game_root();
     if (!root_dir) { eawr::testing::skip_installed("SKIPPED: stock raid needs EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
+    const std::filesystem::path game(*root_dir);
+    const auto mod = eawr::testing::environment("EAWR_RAID_MOD_ID"), mod_campaign = eawr::testing::environment("EAWR_RAID_CAMPAIGN");
+    std::vector<eawr::vfs::LayerRoot> layers;
+    if (mod) {
+        const auto folder = galactic_test::workshop_mod_folder(*mod, game);
+        if (folder.empty()) { std::cout << "SKIPPED: workshop mod " << *mod << " is not installed on this host\n"; return; }
+        layers = eawr::vfs::mod_chain_roots(folder);
+    }
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
     std::vector<eawr::vfs::MountSpec> mounts;
-    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
-        mounts.push_back(take(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root_dir) / folder / "Data")).mount);
+    for (auto& layer : take(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
     auto filesystem = take(eawr::vfs::Vfs::mount(mounts));
-    auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
+    auto catalog = take(eawr::data::load_catalog(filesystem, mod ? eawr::data::Profile::remake : eawr::data::Profile::foc));
     auto data = take(eawr::data::galactic::load_galactic_data(filesystem, catalog.catalog));
     auto types = eawr::units::galactic_type_table(catalog.catalog);
     // The stock raid policy names the raiding faction (Raid_Force_Required_Faction); the test follows the data.
@@ -180,7 +201,13 @@ void installed() {
     std::string raider_name(required->text);
     raider_name.erase(0, raider_name.find_first_not_of(" \t\r\n"));
     raider_name.erase(raider_name.find_last_not_of(" \t\r\n") + 1);
-    const std::string name = "Sandbox_Equal_Footing_Underworld";
+    const std::string name = mod_campaign.value_or("Sandbox_Equal_Footing_Underworld");
+    if (mod) {
+        expect(!raider_name.empty() && !data.faction(raider_name), "the mod's raid faction text names no single faction");
+        const auto* campaign = data.campaign(name);
+        if (!campaign) throw std::runtime_error("missing campaign " + name);
+        raider_name = campaign->starting_active_player;
+    }
     cp::CampaignSetupOptions options; options.seed = 42;
     gc::PlayerId raider{};
     for (const auto& faction : data.factions) {
@@ -191,7 +218,7 @@ void installed() {
         if (!faction.is_neutral.value_or(false)) options.seats.push_back({gc::SeatId{id}, id,
             local ? gc::SeatKind::human : gc::SeatKind::ai, id - 1, true, local ? id : 0});
     }
-    expect(raider != 0, "the raid faction is a player of the stock campaign");
+    expect(raider != 0, "the raiding faction is a player of the campaign");
     std::vector<std::string> originals;
     for (const auto& type : types.types) originals.push_back(type.name);
     std::sort(originals.begin(), originals.end());
@@ -217,7 +244,7 @@ void installed() {
     std::optional<std::string> hash;
     for (const std::size_t workers : {1U, 4U}) {
         auto root = build();
-        const auto trace = run(root, *pick, raider, workers);
+        const auto trace = run(root, *pick, raider, workers, mod ? 20000 : 3000);
         std::cout << "workers=" << workers << '\n' << trace.log;
         expect(trace.launched && trace.ordered, "the raid force launches and its raid order is accepted");
         expect(trace.raid_retained, "WGM-37: the moving fleet retains its raid destination");

@@ -95,7 +95,7 @@ struct EmitterRenderPlan final {
     bool legacy_kite_motion{};
     bool legacy_slot_order{};
     bool inherit_emitter_motion{};
-    float kite_speed_limit{};
+    float kite_speed_limit{}; // MD-10: speed at which a kite that does not inherit motion has its full tail
     bool drawable{};
     std::string cause;
     // The backend refused the emitter because the device or engine would not give a resource (a
@@ -270,6 +270,10 @@ public:
     // True when the most recent refusal was a resource the platform would not give, not a data
     // problem of the emitter (missing or invalid texture, unsupported plan).
     [[nodiscard]] virtual bool failure_is_resource() const { return false; }
+    // The camera of the frame's builds, on the caller thread before any of them, whenever it or the culling frame changed.
+    // A present keeps an instance's streams when nothing in them depends on what changed, so a backend that draws
+    // instanced rows takes its billboard axes from here, not only from the streams it is handed.
+    virtual void observe_camera(const CameraFrame&) {}
     // Snapshotted on the caller thread, then read without backend calls by workers.
     [[nodiscard]] virtual CullingFrame culling_frame() const { return {}; }
     virtual void set_emitter_visible(std::uint64_t, bool) {}
@@ -390,12 +394,15 @@ struct RegistryWorkCounts final {
     std::uint64_t uploads{};        // streams handed to the backend
     std::uint64_t presents_clean{}; // presents answered by the streams already built (nothing changed)
     std::uint64_t presents_unmoved{}; // presents of a moved emitter frame that moved no particle (streams kept)
+    std::uint64_t presents_camera{}; // presents where only the camera or culling frame changed and no stream uses it (streams kept)
+    std::uint64_t presents_unseen{}; // presents that moved particles of an effect outside the view, which stayed outside (streams kept)
     std::uint64_t batches{};        // advance_all / present_all calls that ran their tasks on the executor
     std::uint64_t pipelined_batches{}; // of those, batches whose commit overlapped the builds
     std::uint64_t tasks{};          // executor tasks those batches ran
     std::uint64_t groups_visible{};
     std::uint64_t groups_prepared{};
     std::uint64_t updates_deferred{};
+    std::uint64_t updates_kept{};   // of those, updates that kept the streams of the last build: no particle moved, or none came into view
     std::uint64_t particle_bucket_visits{}; // one system scan when multiple drawable emitters share it
     std::uint64_t stream_particle_visits{}; // candidates consumed by stream builders, before sorting
 };
@@ -550,9 +557,10 @@ public:
     // finish_advance_all, which joins the executor and then commits the streams to the backend in handle order on
     // the calling thread; the results, uploads and counters equal advance_all's. Between the two calls the caller
     // must not use this registry (spawn, release, advance, present, set_*) nor the backend's engine side, and must
-    // pass handles/deltas it may drop (they are copied); finish_advance_all is also run by the destructor.
+    // pass handles/deltas/masks it may drop (they are copied); finish_advance_all is also run by the destructor.
     [[nodiscard]] core::Result<bool> begin_advance_all(std::span<const EffectHandle> handles,
-        std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats);
+        std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats,
+        std::span<const std::uint8_t> lifecycle_only = {});
     [[nodiscard]] core::Result<void> finish_advance_all();
     [[nodiscard]] bool advance_pending() const noexcept { return async_.active; }
     // present() on every handle of `handles`, batched as advance_all.
@@ -565,6 +573,14 @@ public:
     // hashes are zero and every other statistic is unchanged (#638: the live battle's registries
     // leave them off, as nothing there reads them).
     void set_stream_hashes(bool on) noexcept;
+    // The storage of the effects spawn() makes from now on (full by default). spawn_authored always takes the full
+    // reserve, which its memory budget is counted from.
+    void set_storage(ParticleStorage storage) noexcept;
+    // Off by default. Effects that leave the view (or start outside it) together save up their time together and would
+    // all step in the same 30 Hz sample, one in three. On, the first step of each out of view comes one, two or three
+    // samples in, by its handle, so each sample steps a third of them. Ours, not the original's: every later step waits
+    // for PS-38's 0.1 s, none waits longer, and an effect coming into view still steps with all its saved time.
+    void set_spread_hidden_steps(bool on) noexcept;
     void begin_measurement(bool on) noexcept;
     [[nodiscard]] const RegistryTimings& timings() const noexcept { return timings_; }
     // PS-34..PS-37: applies to existing and future effects; caller-thread only.
@@ -611,6 +627,21 @@ private:
     [[nodiscard]] bool is_clean(const Instance& instance) const noexcept;
     // Only the emitter frame changed: a follow that moves no particle leaves the streams as built.
     [[nodiscard]] bool follow_only(const Instance& instance) const noexcept;
+    // At most the camera or the culling frame changed since the last build: true when a build now would write the same
+    // streams and the same visibility, so the instance can keep both. Updates its visible flag.
+    [[nodiscard]] bool keeps_streams(Instance& instance, const CameraFrame& camera) const noexcept;
+    // Follows the emitter frame. For an effect the last build found outside the view, instance.bounds grows to hold the
+    // moved particles, so that keeps_streams can still tell that none of them came into view.
+    static std::size_t follow(Instance& instance);
+    enum class Kept : std::uint8_t { no, unmoved, camera, unseen, update };
+    // A present's worker half before any build: the instance follows its emitter frame, and the answer says whether the
+    // streams of the last build still stand. finish_kept is the caller's half for an instance that kept them.
+    [[nodiscard]] Kept keep_present(Instance& instance, const CameraFrame& camera) const;
+    void finish_kept(Instance& instance, Kept kept);
+    // The caller's half of one stepped instance: its streams go to the backend unless the update kept them.
+    void commit_step(Instance& instance);
+    // PS-38: a prepared instance that submits geometry admits its next CPU update.
+    static void admit_render(Instance& instance) noexcept;
     std::size_t upload_scopes_{};
     bool measure_{};
     RegistryTimings timings_;
@@ -633,6 +664,8 @@ private:
     void materialize_pending(Instance& instance);
     void count_pending_geometry(Instance& instance);
     void step(Instance& instance, float delta_seconds, EffectFrameStats& stats) const;
+    // The saved time that makes an effect out of view step.
+    [[nodiscard]] float hidden_step_seconds(const Instance& instance) const noexcept;
     // Hands the instance's built streams to the backend (the calling thread only) and counts the work.
     void upload(Instance& instance, bool stepped, bool hashed);
     void commit_upload(Instance& instance);
@@ -664,6 +697,7 @@ private:
         bool active{};
         std::vector<Instance*> batch;
         std::vector<float> deltas;
+        std::vector<std::uint8_t> lifecycle_only;  // empty, or one entry per effect
         CameraFrame camera{};
         std::vector<EffectFrameStats>* stats{};
         std::size_t tasks{};
@@ -678,7 +712,10 @@ private:
     CameraFrame environment_camera_{};
     CullingFrame environment_culling_{};
     std::uint64_t incomplete_updates_{};
+    std::uint64_t resubmits_{};  // times the backend asked for every stream again (incomplete_updates)
     bool stream_hashes_{true};
+    ParticleStorage storage_{ParticleStorage::full};
+    bool spread_hidden_steps_{};
     RegistryWorkCounts work_;
     ParticleDetail detail_;
     CullingFrame culling_;

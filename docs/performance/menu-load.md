@@ -13,11 +13,14 @@ time. Without it every call returns before it reads a clock, the process or the 
 Marks, in order: `timeline_begin`, `host_ready_options`, `host_ready_profile`, `fonts_provisioned`, `setup_construct`,
 `setup_load_begin`, `manifest_chain_resolved`, `vfs_mounted`, `catalog_loaded`, `lobby_defaults_read`, `maps_listed`,
 `dialog_catalog_loaded`, `text_database_loaded`, `ui_atlas_loaded`, `setup_loaded`, `setup_built`, `setup_ready`,
-`fe_text_database`, `fe_built`, `fe_campaign_screen`, `fe_audio`, `front_end_ready`, `attract_start_begin`,
+`fe_text_database`, `fe_built`, `fe_campaign_screen`, `fe_tutorial_screen`, `fe_story_screen`, `fe_audio`,
+`front_end_ready`, `attract_start_begin`,
 `battle_stage0..4` (the attract battle's own load stages), `attract_start_end`.
 
 Per layer (`menu_costs.layers`): `loose_ms`/`loose_files` (the loose-tree walk of the mount), `meg_ms`/`meg_entries`
-(MEG header parse), `xml_registry_ms`/`xml_registry_files` (registry-listed XML: parse and definitions),
+(MEG header parse), `xml_registry_ms`/`xml_registry_files` (registry-listed XML: hash, parse and definitions; the hash and
+parse run on up to 8 threads ahead of the ordered merge, so the sum can exceed the wall time of `catalog_registry`, and the
+loading thread's wait for a file is in `include_expand`),
 `xml_inventory_ms`/`xml_inventory_files` (the second parse of every other effective XML, which the viewer's catalog loads no longer do; the tools still do) and `xml_bytes`.
 `catalog_registry`, `catalog_inventory`, `catalog_index`, `vfs_loose_walk` and `vfs_meg_parse` are the matching phases.
 Phase times are exclusive of their nested phases; the reads that the layer timers do not cover (opening a registry

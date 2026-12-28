@@ -1,5 +1,7 @@
 #include "eawr/presentation/ui/build_tray_body.hpp"
 
+#include "eawr/presentation/ui/build_tray_queue.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -11,17 +13,29 @@ namespace {
 constexpr float kBandWideShare = 0.6F;
 // The part of a band, from its top, searched for the art's ends: below it the bar body's own rim runs on.
 constexpr float kArtEndRows = 0.3F;
+// GBT-29: a plate that moves whole is followed to its end in all of the band's rows (a bevelled end reaches furthest in
+// the lower ones), over this many band heights past the controls and the tray.
+constexpr float kWholePlateReach = 3.0F;
 
 // How far past `edge` (towards `step`) the picture goes on without a gap in the band's upper part; the edge itself when
 // it goes on for as long as the band is tall (a continuous plate, not an end).
-float art_end(const BarPicture& art, const Box& band, const float edge, const float step) {
-    const float limit = band.height, bottom = band.y + band.height * kArtEndRows;
+float art_end(const BarPicture& art, const Box& band, const float edge, const float step, const bool whole = false) {
+    const float limit = band.height * (whole ? kWholePlateReach : 1.0F);
+    const float bottom = band.y + band.height * (whole ? 1.0F : kArtEndRows);
     for (float out = 0.0F; out < limit; out += 1.0F) {
         bool any = false;
         for (float y = band.y; y <= bottom && !any; y += 1.0F) any = art.solid(edge + step * (out + 0.5F), y);
         if (!any) return edge + step * out;
     }
     return edge;
+}
+
+// `box` with `margin` around it and, with a picture, out to the ends of the art it stands on.
+Box art_around(const Box& box, const float margin, const BarPicture* art) {
+    const Box band{box.x - margin, box.y - margin, box.width + 2.0F * margin, box.height + 2.0F * margin};
+    if (!art) return band;
+    const float from = art_end(*art, band, band.x, -1.0F), to = art_end(*art, band, band.right(), 1.0F);
+    return {from, band.y, to - from, band.height};
 }
 
 std::size_t choice_count(const std::vector<Group>& groups) noexcept {
@@ -264,7 +278,7 @@ std::optional<Box> slot_grid(const std::span<const Box> slots, const float width
 }
 
 RidingPlan plan_riding(const std::span<const Box> candidates, const Box& grid, const Box& covered, const float margin,
-    const float view_top, const BarPicture* art) {
+    const float view_top, const BarPicture* art, const float beside_reach) {
     RidingPlan plan;
     std::vector<bool> eligible(candidates.size(), false), member(candidates.size(), false);
     for (std::size_t index = 0; index < candidates.size(); ++index) {
@@ -274,6 +288,8 @@ RidingPlan plan_riding(const std::span<const Box> candidates, const Box& grid, c
             && centre_x >= covered.x && centre_x <= covered.right();
         member[index] = eligible[index] && meets(box, covered);
     }
+    // GBT-29: a row that moves whole takes every control of it inside the tray's width, also one too short to be in the way.
+    if (beside_reach > 0.0F && std::find(member.begin(), member.end(), true) != member.end()) member = eligible;
     // Rigid group: every member moves by the same amount, so its lowest member sits on the tray; a control the moved
     // group would then run into joins it (and can only move the group further).
     for (bool grew = true; grew;) {
@@ -301,6 +317,22 @@ RidingPlan plan_riding(const std::span<const Box> candidates, const Box& grid, c
             }
         }
     }
+    // GBT-29: the rest of the row beside the tray, one neighbour after the other. It moves by the same amount.
+    for (bool grew = beside_reach > 0.0F; grew;) {
+        grew = false;
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            const auto& box = candidates[index];
+            const float centre_y = box.y + box.height * 0.5F;
+            if (member[index] || eligible[index] || !(box.width > 0.0F) || !(box.height > 0.0F) || centre_y >= grid.y) continue;
+            for (std::size_t other = 0; other < candidates.size(); ++other) {
+                const auto& next = candidates[other];
+                if (!member[other] || centre_y < next.y || centre_y > next.bottom()) continue;
+                if (std::max(box.x - next.right(), next.x - box.right()) > beside_reach) continue;
+                member[index] = grew = true;
+                break;
+            }
+        }
+    }
     std::vector<Box> bands;
     for (std::size_t index = 0; index < candidates.size(); ++index) {
         if (!member[index]) continue;
@@ -313,15 +345,64 @@ RidingPlan plan_riding(const std::span<const Box> candidates, const Box& grid, c
         else plan.art.push_back(box);
     }
     for (auto& band : plan.art) {
-        const bool wide = band.width >= covered.width * kBandWideShare;
-        const float left = wide ? std::min(band.x, covered.x) : band.x - margin;
-        const float right = wide ? std::max(band.right(), covered.right()) : band.right() + margin;
+        if (band.width < covered.width * kBandWideShare) {
+            band = art_around(band, margin, art);
+            continue;
+        }
+        const float left = std::min(band.x, covered.x), right = std::max(band.right(), covered.right());
         band = {left, band.y - margin, right - left, band.height + 2.0F * margin};
-        if (wide || !art) continue;
-        const float from = art_end(*art, band, band.x, -1.0F), to = art_end(*art, band, band.right(), 1.0F);
-        band = {from, band.y, to - from, band.height};
+        if (!art || !(beside_reach > 0.0F)) continue;
+        const float from = art_end(*art, band, band.x, -1.0F, true);
+        const float to = art_end(*art, band, band.right(), 1.0F, true);
+        band.x = from;
+        band.width = to - from;
     }
     return plan;
+}
+
+std::optional<Box> row_under_queues(const std::span<const Box> candidates, const Box& tray, const std::span<const Box> queues) {
+    if (queues.empty()) return std::nullopt;
+    float queue_bottom = queues.front().bottom();
+    for (const auto& queue : queues) queue_bottom = std::max(queue_bottom, queue.bottom());
+    std::optional<Box> row;
+    for (const auto& box : candidates) {
+        const float centre_x = box.x + box.width * 0.5F, centre_y = box.y + box.height * 0.5F;
+        if (!(box.width > 0.0F) || !(box.height > 0.0F) || centre_y >= tray.y || centre_x < tray.x || centre_x > tray.right()) continue;
+        if (box.y < queue_bottom) return std::nullopt;
+        row = row ? unite(*row, box) : box;
+    }
+    return row;
+}
+
+float row_rise(const Box& row, const float panel_top, const float handle_top, const float margin) noexcept {
+    if (row.bottom() <= std::min(panel_top, handle_top + margin)) return 0.0F;
+    return std::min(0.0F, std::min(panel_top, handle_top) - row.bottom());
+}
+
+std::optional<RowBetweenQueues> row_between_queues(const std::span<const Box> candidates, const Box& tray,
+    const std::span<const Box> space, const std::span<const Box> ground, const float margin, const float least_pitch,
+    const BarPicture* art) {
+    if (space.empty() || ground.empty()) return std::nullopt;
+    const auto around = [](const std::span<const Box> boxes) {
+        Box all = boxes.front();
+        for (const auto& box : boxes.subspan(1)) all = unite(all, box);
+        return all;
+    };
+    const Box left = around(space), right = around(ground);
+    const float queue_top = std::min(left.y, right.y);
+    std::optional<Box> row;
+    for (const auto& box : candidates) {
+        const float centre_x = box.x + box.width * 0.5F, centre_y = box.y + box.height * 0.5F;
+        if (!(box.width > 0.0F) || !(box.height > 0.0F) || centre_y >= tray.y || box.bottom() <= queue_top
+            || centre_x < tray.x || centre_x > tray.right()) continue;
+        row = row ? unite(*row, box) : box;
+    }
+    if (!row || row->x < left.right() || row->right() > right.x) return std::nullopt;
+    const float middle = tray.x + tray.width * 0.5F;
+    const Box plate = art_around(*row, margin, art);
+    const float gap = 2.0F * std::max(middle - plate.x, plate.right() - middle);
+    if (!((tray.width - gap) / static_cast<float>(2U * queue_strip_slots) >= least_pitch)) return std::nullopt;
+    return RowBetweenQueues{*row, gap};
 }
 
 float lift_clear(const Box& control, const std::span<const Box> obstacles, const float gap, const float view_top) {

@@ -450,6 +450,7 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
         production.queue_tint = model::production_queue_tint(filesystem);
         if (!production.queue_tint) state.warn("EAWR-UI-0322", "Right_Queue_Tint is missing/invalid; queue icons are untinted");
         production.queue = state.shell.queue_slots;
+        model::apply_production_fonts(production.queue, catalog, state.message_looks);
         production.credits = state.shell.credits;
         production.population = state.shell.population;
         production.tactical_tech = state.shell.tactical_tech;
@@ -464,6 +465,7 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
             for (const auto& diagnostic : pane_anchors.value().diagnostics) state.diagnostics.push_back(diagnostic);
             auto pane = model::reinforce_pane(pane_anchors.value().shell, catalog, text_database ? &*text_database : nullptr);
             for (const auto& diagnostic : pane.diagnostics) state.diagnostics.push_back(diagnostic);
+            model::apply_production_fonts(pane, catalog, state.message_looks);
             production.pane = std::move(pane);
         } else {
             state.diagnostics.push_back(pane_anchors.error());
@@ -474,8 +476,15 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
         };
         production.icon = [&state](const std::string& type) { return state.card_type(type).first; };
         if (!state.fonts) state.fonts = std::make_shared<FontProvider>(std::move(state.options.font_cache));
-        const model::ResolvedFont face = state.fonts->resolve({"EmpireAtWar-Medium", 6}, state.options.language);
-        production.font = state.fonts->font(face);
+        // HCB-65/78: the panel's own texts draw in their components' fonts.
+        const auto text_font = [&state](const std::string& face, const std::int32_t points) {
+            const model::ResolvedFont resolved = state.fonts->resolve({face, points}, state.options.language);
+            return EawrProductionPanel::TextFont{state.fonts->font(resolved), [fonts = state.fonts, resolved](const std::int32_t height) {
+                return model::gdi_text_cell(fonts->cache(), resolved, height);
+            }};
+        };
+        for (const model::HudQueueSlot& slot : production.queue)
+            production.queue_fonts.push_back(slot.text ? text_font(slot.face, slot.point_size) : EawrProductionPanel::TextFont{});
         if (production.credits) {
             const auto& label = production.credits->text;
             const auto credits_face = state.fonts->resolve({label.face, label.point_size}, state.options.language);
@@ -500,17 +509,12 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
                 return model::gdi_text_cell(fonts->cache(), tech_face, height);
             };
         }
-        if (production.pane && production.pane->close_text) {
-            const auto& label = production.pane->close_text->text;
-            const auto close_face = state.fonts->resolve({label.face, label.point_size}, state.options.language);
-            production.close_font = state.fonts->font(close_face);
-            production.close_cell = [fonts = state.fonts, close_face](const std::int32_t height) {
-                return model::gdi_text_cell(fonts->cache(), close_face, height);
-            };
+        if (production.pane) {
+            const model::HudReinforcePane& pane = *production.pane;
+            production.pool_font = text_font(pane.slot_face, pane.slot_point_size);
+            if (pane.population) production.pane_population_font = text_font(pane.population->text.face, pane.population->text.point_size);
+            if (pane.close_text) production.close_font = text_font(pane.close_text->text.face, pane.close_text->text.point_size);
         }
-        production.cell = [fonts = state.fonts, face](const std::int32_t height) {
-            return model::gdi_text_cell(fonts->cache(), face, height);
-        };
         production.placement = [hud] { return hud->placement(); };
         production.space = [hud] { return hud->space(); };
         state.production = memnew(EawrProductionPanel);
@@ -605,20 +609,22 @@ void build_story_text_look(HudState& state, const data::ui::CommandBarCatalog& c
     state.story_text_look = std::move(look);
 }
 
+} // namespace
+
 // WGP-209..212: the objective list draws from the objective back, header text, text and icon components. The divider is
 // the encyclopedia border texture (its own size); the backing's colour carries its alpha.
-template <typename HudState>
-void build_objective_panel_look(HudState& state, const data::ui::CommandBarCatalog& catalog) {
+std::optional<TacticalHud::ObjectivePanelLook> objective_panel_look(const data::ui::CommandBarCatalog& catalog,
+    FontProvider& fonts, const std::string_view language, const ObjectiveTextureLookup& texture) {
     const auto* back = catalog.find("objective_back");
     const auto* header = catalog.find("objective_header_text");
     const auto* text = catalog.find("objective_text");
     const auto* icon = catalog.find("objective_icon");
-    if (!back || !header || !text || !icon || !state.fonts) return;
+    if (!back || !header || !text || !icon) return std::nullopt;
     const auto back_size = back->vec2(data::ui::Field::size);
     const auto header_size = header->vec2(data::ui::Field::size);
     const auto text_size = text->vec2(data::ui::Field::size);
     const auto icon_size = icon->vec2(data::ui::Field::size);
-    if (!back_size || !header_size || !text_size || !icon_size || text_size->x < 1.0) return;
+    if (!back_size || !header_size || !text_size || !icon_size || text_size->x < 1.0) return std::nullopt;
     TacticalHud::ObjectivePanelLook look;
     const auto anchor = back->vec2(data::ui::Field::default_offset).value_or(data::ui::Vec2{});
     look.anchor_x = anchor.x; look.anchor_y = anchor.y;
@@ -629,11 +635,12 @@ void build_objective_panel_look(HudState& state, const data::ui::CommandBarCatal
     look.row = text_size->y; look.wrap = static_cast<std::size_t>(text_size->x);
     look.icon = icon_size->x;
     const auto face = [&](const data::ui::CommandBarComponent& component) {
-        return state.fonts->resolve({std::string(component.text(data::ui::Field::font_name)),
-            component.integer(data::ui::Field::font_point_size).value_or(0)}, state.options.language);
+        return fonts.resolve({std::string(component.text(data::ui::Field::font_name)),
+            component.integer(data::ui::Field::font_point_size).value_or(0)}, language);
     };
-    look.header_face = face(*header); look.header_font = state.fonts->font(look.header_face);
-    look.text_face = face(*text); look.text_font = state.fonts->font(look.text_face);
+    // Command-bar text asks for the bold weight (debug build).
+    look.header_face = face(*header); look.header_font = fonts.font(look.header_face, true);
+    look.text_face = face(*text); look.text_font = fonts.font(look.text_face, true);
     look.header_outline = header->flag(data::ui::Field::text_outline);
     look.text_outline = text->flag(data::ui::Field::text_outline);
     const auto colour = [](const data::ui::CommandBarComponent& component, data::ui::Field field, Color fallback) {
@@ -652,13 +659,22 @@ void build_objective_panel_look(HudState& state, const data::ui::CommandBarCatal
         return std::string(names.substr(begin, end == std::string_view::npos ? std::string_view::npos : end - begin));
     };
     if (const auto name = first_word(back->text(data::ui::Field::blank_texture_name)); !name.empty())
-        look.back = state.command_texture(name, "objective backing", true);
+        look.back = texture(name, "objective backing");
     if (const auto name = first_word(icon->text(data::ui::Field::icon_texture_name)); !name.empty())
-        look.complete_icon = state.command_texture(name, "objective check box", true);
+        look.complete_icon = texture(name, "objective check box");
     if (const auto name = first_word(icon->text(data::ui::Field::icon_alternate_texture_name)); !name.empty())
-        look.failed_icon = state.command_texture(name, "objective failed box", true);
-    look.divider = state.command_texture(std::string(model::objective_divider_texture), "objective divider", true);
-    state.objective_panel_look = std::move(look);
+        look.failed_icon = texture(name, "objective failed box");
+    look.divider = texture(std::string(model::objective_divider_texture), "objective divider");
+    return look;
+}
+
+namespace {
+
+template <typename HudState>
+void build_objective_panel_look(HudState& state, const data::ui::CommandBarCatalog& catalog) {
+    if (!state.fonts) return;
+    state.objective_panel_look = objective_panel_look(catalog, *state.fonts, state.options.language,
+        [&](const std::string& name, const char* use) { return state.command_texture(name, use, true); });
 }
 
 // What the battle overlay's first half hands to its second: the style so far and the dialog skin the notices' theme is built
@@ -699,10 +715,8 @@ template <typename HudState>
 std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud, const std::optional<data::ui::TextDatabase>& text_database,
                                                          std::future<DialogAhead>* dialog_job = nullptr) {
     // #453, #459: the battle overlay above the HUD. Texts from the text DB, looks from
-    // GameConstants.xml (BE-03, TM-09) and the pause banner's component fonts.
+    // GameConstants.xml (BE-03, TM-09; `message_looks`) and the pause banner's component fonts.
     static_cast<void>(hud);
-    state.message_looks = model::battle_message_looks(filesystem);
-    for (const auto& diagnostic : state.message_looks.diagnostics) state.diagnostics.push_back(diagnostic);
     if (!state.fonts) state.fonts = std::make_shared<FontProvider>(std::move(state.options.font_cache));
     const auto overlay_font = [&](const std::string& face, const std::int32_t points, const std::string& use) {
         const model::ResolvedFont resolved = state.fonts->resolve({face, points}, state.options.language);
@@ -748,6 +762,8 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
     overlay.lose = colour(state.message_looks.lose);
     const auto [banner_face, banner_points] = component_font("text_attack");
     overlay.banner = bold_font(banner_face, banner_points, "pause banner");
+    const auto countdown = model::countdown_font(state.message_looks, {banner_face, banner_points});
+    overlay.countdown = bold_font(countdown.face, countdown.point_size, "countdown lines");
     overlay.paused = colour(state.message_looks.pending);
     // BEP-03/TP-07: the fallback and extra project captions keep their 12-point face.
     // The native Resume caption below uses the component's authored point size.
@@ -768,7 +784,8 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
             }
         }
         for (const auto& mesh : pause.value().meshes) {
-            overlay.pause_meshes.push_back({mesh.blend, state.command_texture(mesh.texture, "pause shell"), mesh.triangles});
+            overlay.pause_meshes.push_back({mesh.blend, state.command_texture(mesh.texture, "pause shell"), mesh.triangles,
+                mesh.uv_scroll_rate});
         }
         // TM-14: state art is a token list; absent hover art adds no quad.
         if (resume_component) {
@@ -1197,7 +1214,7 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
         const Vector2 size = texture.is_valid() ? texture->get_size() : Vector2(button.rect.width, button.rect.height);
         return model::button_quad(button, size.x, size.y);
     };
-    // AB-07, TM-14, PU-70, HCB-12g: a Button draws its blank, its icon, then the hover, selected and
+    // CBA-07, TM-14, PU-70, HCB-12g: a Button draws its blank, its icon, then the hover, selected and
     // disabled art over the icon; the selected art is added when Selected_Alpha is off. Godot's state
     // textures replace the face, so the icon is a child control and the state art an overlay child
     // above it; the blank is the normal texture in every state.
@@ -1287,6 +1304,8 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
     co_yield BuildTask::Yield{false, __LINE__};
     build_hero_tray(state, filesystem, catalog, hud);
     co_yield BuildTask::Yield{false, __LINE__};
+    state.message_looks = model::battle_message_looks(filesystem);
+    for (const auto& diagnostic : state.message_looks.diagnostics) state.diagnostics.push_back(diagnostic);
     build_production_panel(state, filesystem, catalog, hud, text_database);
     co_yield BuildTask::Yield{false, __LINE__};
     build_objective_panel(state, catalog, hud);
@@ -1299,7 +1318,10 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
         const std::shared_ptr<OverlayBuild> overlay_build = build_battle_overlay_begin(state, filesystem, catalog, hud, text_database, &dialog_job);
         co_yield BuildTask::Yield{false, __LINE__};
         if (overlay_build->textures) {
-            const model::ThemeModel notice_theme = overlay_build->theme_for(Vector2(1280, 720));
+            model::ThemeModel notice_theme = overlay_build->theme_for(Vector2(1280, 720));
+            // Only plain kit parts (labels, frames and buttons of the default style) draw from this theme. Every dialog sets
+            // its own theme at the real size, so the dialogs' own pictures would be made here for nobody.
+            for (model::ThemeStyle& style : notice_theme.variations) style.textures.clear();
             co_yield BuildTask::Yield{false, __LINE__};
             ThemeBuildTask theme_task(notice_theme, *overlay_build->textures, *state.fonts);
             while (!theme_task.step()) co_yield BuildTask::Yield{false, __LINE__};

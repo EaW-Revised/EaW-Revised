@@ -3,6 +3,7 @@
 #include "eawr/core/text.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 
 #include "ui_internal.hpp"
@@ -77,9 +78,16 @@ namespace {
 struct Declaration {
     std::string file, alpha, offset;
     bool cannot_skip{}, has_credits{};
+    std::string text_crawl;
+    std::int32_t text_crawl_start{}, text_crawl_end{-1};
+
+    [[nodiscard]] MovieDefinition definition(const std::string_view name) && {
+        return {.name = std::string(name), .file = std::move(file), .cannot_skip = cannot_skip, .has_credits = has_credits,
+            .text_crawl = std::move(text_crawl), .text_crawl_start = text_crawl_start, .text_crawl_end = text_crawl_end};
+    }
 };
 bool authored_true(const std::string& value) {
-    return detail::iequals(value, "true") || detail::iequals(value, "yes") || value == "1";
+    return retail::boolean(value).value_or(false); // ML-25
 }
 core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::string_view name, bool allow_empty = false) {
     const std::string registry(movies_xml_path);
@@ -116,6 +124,10 @@ core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::str
     found.offset = child_text(selected, "Commandbar_Offset");
     found.cannot_skip = authored_true(child_text(selected, "Cannot_Skip"));
     found.has_credits = authored_true(child_text(selected, "Has_Credits"));
+    found.text_crawl = child_text(selected, "Text_Crawl_Name");
+    if (retail::is_placeholder(found.text_crawl)) found.text_crawl.clear();
+    if (const auto frame = retail::integer_value(child_text(selected, "Text_Crawl_Start_Frame"))) found.text_crawl_start = frame->value;
+    if (const auto frame = retail::integer_value(child_text(selected, "Text_Crawl_End_Frame"))) found.text_crawl_end = frame->value;
     return core::Result<Declaration>::success(std::move(found));
 }
 } // namespace
@@ -123,15 +135,13 @@ core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::str
 core::Result<MovieDefinition> resolve_movie_definition(const vfs::Vfs& filesystem, const std::string_view name) {
     auto found = declaration(filesystem, name);
     if (!found) return core::Result<MovieDefinition>::failure(found.error());
-    return core::Result<MovieDefinition>::success(MovieDefinition{
-        std::string(name), std::move(found.value().file), found.value().cannot_skip, found.value().has_credits});
+    return core::Result<MovieDefinition>::success(std::move(found.value()).definition(name));
 }
 
 core::Result<MovieDefinition> resolve_startup_movie(const vfs::Vfs& filesystem, const std::string_view name) {
     auto found = declaration(filesystem, name, true);
     if (!found) return core::Result<MovieDefinition>::failure(found.error());
-    return core::Result<MovieDefinition>::success(MovieDefinition{
-        std::string(name), std::move(found.value().file), found.value().cannot_skip, found.value().has_credits});
+    return core::Result<MovieDefinition>::success(std::move(found.value()).definition(name));
 }
 
 core::Result<HudMovie> resolve_hud_movie(const vfs::Vfs& filesystem, const std::string_view name) {

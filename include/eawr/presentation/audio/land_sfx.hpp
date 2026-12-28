@@ -68,15 +68,24 @@ template<class Cues>
     return shooter;
 }
 
+// WRB-12, WABS-07: a redirected hit's sound, in space and on land. A block plays the defender's block cue; an absorb
+// plays its own cue when the health rose and nothing at full health.
+[[nodiscard]] inline const SfxEvent* deflection_sound(const sim::tactical::CombatEvent& event, const SfxEvent* block,
+                                                      const SfxEvent* absorb) noexcept {
+    if (event.absorbed_full) return nullptr;
+    return (event.outcome & sim::tactical::hit_outcome_absorbed) != 0U ? absorb : block;
+}
+
 // BA-14/15. Preparation has already resolved each hardpoint's own fire cue
 // and its parent fallback. An unknown slot must never borrow another gun.
 template<class Sounds>
 [[nodiscard]] const SfxEvent* land_weapon_sound(const Sounds& sounds, const sim::tactical::CombatEvent& event,
-                                               const bool target_visible, const SfxEvent* block = nullptr) {
+                                               const bool target_visible, const SfxEvent* block = nullptr,
+                                               const SfxEvent* absorb = nullptr) {
     using namespace sim::tactical;
     if (event.kind == CombatEventKind::weapon_fired) return land_slot_sound(sounds.fire, event.weapon);
     if (event.kind != CombatEventKind::projectile_hit || !target_visible) return nullptr;
-    if (event.outcome & hit_outcome_redirected) return block;
+    if (event.outcome & hit_outcome_redirected) return deflection_sound(event, block, absorb);
     if (event.outcome & hit_outcome_armor_reduced) {
         if (const auto* armor = land_slot_sound(sounds.detonate_armor, event.weapon)) return armor;
     }

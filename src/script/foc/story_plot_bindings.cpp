@@ -3,8 +3,8 @@
 #include "host.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <cstdlib>
+#include <cstdint>
+#include <string>
 
 namespace eawr::script::foc {
 
@@ -30,6 +30,7 @@ using Op = sim::galactic::story::PlotCommand::Op;
 
 constexpr std::string_view op_names[] = {"activate", "suspend", "reset", "event_param", "reward_param", "reward_type",
     "dialog", "add_dialog_text", "clear_dialog_text"};
+constexpr std::string_view clear_flag_name = "clear_flag"; // no plot request: the event slot holds the flag, the index the player
 
 // A Lua number is safe to narrow to 32 bits only when it is finite and inside the range; NaN, infinities and huge
 // values would be undefined behaviour in the cast, so they become script errors.
@@ -38,18 +39,10 @@ bool fits_int32(LuaNumber value) {
     return value > LuaNumber(-2147483000) && value < LuaNumber(2147483000);
 }
 
-// Lua numbers reach the XML token lists as the text the parser would read: integers plainly, anything else as a
-// decimal of at most six places.
-std::string number_text(LuaNumber value) {
-    const auto whole = static_cast<std::int32_t>(value);
-    const LuaNumber rest = value - LuaNumber(whole);
-    if (rest == LuaNumber(0)) return std::to_string(whole);
-    const auto scaled = static_cast<std::int32_t>(rest * LuaNumber(1000000));
-    std::string digits = std::to_string(std::abs(scaled));
-    digits.insert(0, 6 - std::min<std::size_t>(6, digits.size()), '0');
-    while (!digits.empty() && digits.back() == '0') digits.pop_back();
-    const bool negative = whole < 0 || (whole == 0 && scaled < 0);
-    return std::string(negative ? "-" : "") + std::to_string(std::abs(whole)) + (digits.empty() ? "" : "." + digits);
+// WST-56: how a script's number becomes a parameter index, a parameter token or a dialog argument: half is added and the
+// fraction is cut off (1.15 is 1, 1.54 is 2, -1.7 is -1). No fraction ever reaches an event. The caller checks the range.
+std::int32_t whole_number(LuaNumber value) {
+    return static_cast<std::int32_t>(value + LuaNumber(1) / LuaNumber(2));
 }
 
 // A parameter value: a string as written, a number, or (WST-56, stock interventions and story scripts hand these over) an
@@ -58,7 +51,7 @@ const char* token_of(const Value& value, std::string& out, const StoryTokenNames
     if (const auto* text = as_text(value)) { out = *text; return nullptr; }
     if (const auto* number = std::get_if<LuaNumber>(&value.data)) {
         if (!fits_int32(*number)) return "expects a finite number within the 32-bit range";
-        out = number_text(*number); return nullptr;
+        out = std::to_string(whole_number(*number)); return nullptr;
     }
     if (names)
         if (const auto* handle = std::get_if<authoritative::Handle>(&value.data))
@@ -67,13 +60,19 @@ const char* token_of(const Value& value, std::string& out, const StoryTokenNames
     return names ? "expects a string, a number, an object type or a planet" : "expects a string or a number";
 }
 
-// Dialog arguments keep their kind for the presentation that resolves them (WST-56: object, type, text id, integer).
-const char* dialog_argument(const Value& value, std::string& out) {
+// Dialog arguments keep their kind for the presentation that resolves them (WST-56: object, type, text id, integer). An
+// object or type whose name this host knows is kept as `name:<type name>`: the text then outlives the object, as the
+// original's does, which formats the display name at the call.
+const char* dialog_argument(const Value& value, std::string& out, const StoryTokenNames& names) {
     if (const auto* text = as_text(value)) { out = "text:" + *text; return nullptr; }
     if (const auto* number = std::get_if<LuaNumber>(&value.data)) {
         if (!fits_int32(*number)) return "accepts a game object, an object type, a string or a finite number within the 32-bit range";
-        out = "int:" + std::to_string(static_cast<std::int32_t>(*number)); return nullptr;
+        out = "int:" + std::to_string(whole_number(*number)); return nullptr;
     }
+    if (names)
+        if (const auto* handle = std::get_if<authoritative::Handle>(&value.data))
+            if (handle->kind == handle_type || handle->kind == handle_game_object)
+                if (auto name = names(*handle)) { out = "name:" + *name; return nullptr; }
     if (const auto* object = as_handle(value, handle_game_object)) { out = "object:" + std::to_string(object->id); return nullptr; }
     if (const auto* type = as_handle(value, handle_type)) { out = "type:" + std::to_string(type->id); return nullptr; }
     return "accepts a game object, an object type, a string or a number";
@@ -155,10 +154,7 @@ void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host
             if (!position || arguments.size() < 3) return fail(label + " expects a parameter index and its value");
             if (!fits_int32(*position)) return fail(label + ": parameter index is not a finite 32-bit number");
             // WST-56: the index is rounded to the nearest integer and counts from 0.
-            auto rounded = static_cast<std::int32_t>(*position);
-            const LuaNumber rest = *position - LuaNumber(rounded);
-            if (rest * LuaNumber(2) >= LuaNumber(1)) ++rounded;
-            else if (rest * LuaNumber(2) <= LuaNumber(-1)) --rounded;
+            const auto rounded = whole_number(*position);
             if (rounded < 0 || static_cast<std::size_t>(rounded) >= slots) return fail(label + ": parameter index outside the event's slots");
             std::vector<std::string> tokens;
             for (std::size_t at = 2; at < arguments.size(); ++at) {
@@ -191,20 +187,28 @@ void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host
         stage_plot(context, Op::clear_dialog_text, plot->name, event, 0, {});
         return none();
     }));
-    add(scripts.register_method(handle_story_event, "Add_Dialog_Text", [event_of](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    add(scripts.register_method(handle_story_event, "Add_Dialog_Text", [event_of, names](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const StoryPlotLink::Plot* plot{}; std::string event;
         if (!event_of(arguments, plot, event)) return fail("Add_Dialog_Text requires a valid event");
         // WST-56: the text id, then up to two formatting arguments.
         if (arguments.size() < 2 || arguments.size() > 4 || !as_text(arguments[1])) return fail("Add_Dialog_Text expects a text id and up to two arguments");
-        std::vector<std::string> tokens{"text:" + *as_text(arguments[1])};
+        std::vector<std::string> tokens{"line:" + *as_text(arguments[1])}; // starts a line; the arguments follow it
         for (std::size_t at = 2; at < arguments.size(); ++at) {
             std::string token;
-            if (const auto* problem = dialog_argument(arguments[at], token)) return fail(std::string("Add_Dialog_Text argument ") + problem);
+            if (const auto* problem = dialog_argument(arguments[at], token, names)) return fail(std::string("Add_Dialog_Text argument ") + problem);
             tokens.push_back(std::move(token));
         }
         stage_plot(context, Op::add_dialog_text, plot->name, event, 0, std::move(tokens));
         return none();
     }));
+}
+
+bool check_story_flag(BindingContext& context, const StoryPlotLink& link, const sim::galactic::story::Player player,
+    const std::string& name, const bool reset) {
+    if (!link.flag || !link.flag(player, name)) return false;
+    if (reset) context.issue_command(std::string(verb_story_plot), {Value::text(std::string(clear_flag_name)), Value::text({}),
+        Value::text(name), Value::number(LuaNumber(player))});
+    return true;
 }
 
 std::string commit_story_plot(const Host& host, const authoritative::ScriptCommand& command) {
@@ -216,6 +220,11 @@ std::string commit_story_plot(const StoryPlotLink* link, const authoritative::Sc
     const auto& arguments = command.arguments;
     if (arguments.size() < 4 || !as_text(arguments[0]) || !as_text(arguments[1]) || !as_text(arguments[2])
         || !std::holds_alternative<LuaNumber>(arguments[3].data)) return "malformed plot request";
+    if (*as_text(arguments[0]) == clear_flag_name) {
+        if (!link->clear_flag) return "no story flags are kept";
+        link->clear_flag(static_cast<sim::galactic::story::Player>(std::get<LuaNumber>(arguments[3].data)), *as_text(arguments[2]));
+        return {};
+    }
     sim::galactic::story::PlotCommand plot;
     const auto found = std::find(std::begin(op_names), std::end(op_names), *as_text(arguments[0]));
     if (found == std::end(op_names)) return "unknown plot operation";

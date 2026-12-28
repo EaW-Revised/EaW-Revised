@@ -291,6 +291,102 @@ void strongest_and_capacity() {
     expect(project(snapshot(k), 1, display, 0).cards[1].groups.empty(), "zero capacity has no groups");
     expect(projected.fleets_examined == 4 && projected.observation_rows == 2 && projected.members_examined == 7, "one observation scan and bounded member pass, no fleets x planets work");
 }
+// WGUI-73 / GHUD-S104: the strongest ship is picked once per planet, and every other type the observer may
+// only count keeps an anonymous number that is equal for equal types.
+void unknown_units() {
+    gc::PlanetKnowledge k; k.fleet_presence = k.fleet_count = k.strongest_ship = true;
+    const auto fleets = [] {
+        return std::vector<gc::Fleet>{
+            {1, 1, 10, {{11, 100}}},
+            {2, 2, 10, {{21, 100}, {22, 300}, {23, 300}}},
+            {3, 2, 10, {{31, 300}, {32, 100}}},
+            {4, 2, 10, {{41, 200}}},
+            {5, 2, 10, {{51, 200}, {52, 100}}}};
+    };
+    auto observed = observer(); // type 200 is an ordinary ship here, so fleet 4 is no all-stealth fleet
+    observed.types[1].stealth_hero = false; observed.types[2].stealth_object = false;
+    auto rows = std::make_shared<std::vector<gc::ObservedPlanet>>();
+    gc::ObservedPlanet row; row.player = 1; row.planet = 10; row.discovered = true; row.knowledge = k; rows->push_back(row);
+    const auto make = [&] {
+        return gc::GalacticSnapshot(0, {}, {{1,1,0}, {2,2,0}, {3,3,0}}, {{10,{},2}}, {}, fleets(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            observed, {}, {}, {}, rows);
+    };
+    const std::array<gc::FleetDisplayVisibility, 1> sight{{{10, true}}};
+    std::vector<gc::TypeId> asked;
+    const gc::UnknownUnitLookup look = [&](const gc::TypeId type) {
+        asked.push_back(type);
+        gc::UnknownUnitLook result; result.wide = type == 300; result.population = type == 300 ? 3 : 1;
+        return result;
+    };
+    const auto s = make();
+    const auto bytes = s.canonical_bytes();
+    const auto view = gc::observed_fleets(s, 1, traits(), 8, sight, {}, {}, {}, {}, look);
+    expect(view.cards.size() == 5, "one card per foreign fleet");
+    if (view.cards.size() != 5) return;
+    // Type 200 has the greatest damage: named in both fleets that hold it and nowhere else.
+    for (std::size_t card = 1; card < 5; ++card) for (const auto& group : view.cards[card].groups) {
+        expect(!group.type || *group.type == 200, "only the one strongest type is named at the planet");
+        expect(group.type.has_value() == group.strongest && group.type.has_value() != group.unknown.has_value(),
+            "a group is either the strongest or an unknown unit");
+        if (group.unknown) expect(!group.representative && !group.fleet && !group.stealth && !group.transport && !group.gui_index,
+            "an unknown unit carries no identity");
+    }
+    expect(view.cards[3].groups[0].type == 200 && view.cards[4].groups[0].type == 200, "each fleet with the strongest type shows it");
+    const auto& first = view.cards[1].groups; const auto& second = view.cards[2].groups; const auto& last = view.cards[4].groups;
+    expect(first[0].unknown == 0U && first[1].unknown == 1U && first[1].count == 2, "unknown types are numbered in the order they are met");
+    expect(second[0].unknown == 1U && second[1].unknown == 0U && last[1].unknown == 0U, "equal types share a number across fleets");
+    expect(first[1].look.wide && !first[0].look.wide && second[0].look.population == 3, "each unknown unit carries its type's look");
+    expect(std::find(asked.begin(), asked.end(), gc::TypeId{200}) == asked.end(), "a named type is never asked for an unknown look");
+    expect(!view.cards[0].groups[0].unknown, "a local group is never unknown");
+    expect(s.canonical_bytes() == bytes, "the projection changes no canonical bytes");
+    // A type that ranks as zero (no authored Damage) loses and does not hide the strongest ship of the other fleets.
+    auto unranked = traits(); unranked[0].damage = damage(0);
+    const auto zero = gc::observed_fleets(s, 1, unranked, 8, sight);
+    expect(zero.cards[3].groups[0].type == 200 && !zero.cards[1].groups[0].type, "a zero rank never blocks the strongest ship");
+    // Without the strongest permission nothing is named; with contents knowledge nothing is unknown.
+    rows->front().knowledge.strongest_ship = false;
+    const auto counted = gc::observed_fleets(make(), 1, traits(), 8, sight);
+    expect(counted.cards[3].groups[0].unknown == 2U && !counted.cards[3].groups[0].type, "count-only knowledge names no type");
+    expect(counted.cards[3].groups[0].look == gc::UnknownUnitLook{}, "no supplied look: an ordinary one-cell unit");
+    rows->front().knowledge.fleet_contents = true;
+    for (const auto& card : gc::observed_fleets(make(), 1, traits(), 8, sight).cards) for (const auto& group : card.groups)
+        expect(group.type && !group.unknown, "known contents leave no unknown unit");
+}
+// WGUI-73 / GHUD-S104: two foreign owners at one planet share one strongest ship; each planet has its own.
+void strongest_ship_per_planet() {
+    auto observed = observer(); // every type is an ordinary ship and owner 3 is no ally here
+    observed.types[1].stealth_hero = false; observed.types[2].stealth_object = false;
+    observed.types[3].superweapon = false; // a superweapon is always named
+    for (auto& player : observed.players) player.allies.clear();
+    observed.planets.push_back(observed.planets.front()); observed.planets.back().planet = 20;
+    gc::PlanetKnowledge k; k.fleet_presence = k.fleet_count = k.strongest_ship = true;
+    const auto named = [&](std::vector<gc::Fleet> fleets, const std::vector<gc::FleetDisplayType>& display) {
+        auto rows = std::make_shared<std::vector<gc::ObservedPlanet>>();
+        for (const gc::PlanetId planet : {10U, 20U}) {
+            gc::ObservedPlanet row; row.player = 1; row.planet = planet; row.discovered = true; row.knowledge = k;
+            rows->push_back(row);
+        }
+        const gc::GalacticSnapshot s(0, {}, {{1,1,0}, {2,2,0}, {3,3,0}}, {{10,{},2}, {20,{},2}}, {}, std::move(fleets),
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, observed, {}, {}, {}, rows);
+        const std::array<gc::FleetDisplayVisibility, 2> sight{{{10, true}, {20, true}}};
+        std::vector<std::vector<gc::TypeId>> cards;
+        for (const auto& card : gc::observed_fleets(s, 1, display, 8, sight).cards) {
+            cards.emplace_back();
+            for (const auto& group : card.groups) if (group.type) cards.back().push_back(*group.type);
+        }
+        return cards;
+    };
+    using Named = std::vector<std::vector<gc::TypeId>>;
+    // Owner 3 has the greater ship at planet 10, so owner 2's own best (300) stays unknown there. At planet 20 it is named.
+    expect(named({{2,2,10,{{21,300},{22,400}}}, {3,3,10,{{31,200},{32,400}}}, {4,2,20,{{41,300},{42,400}}}}, traits())
+        == Named{{}, {200}, {300}}, "one strongest ship per planet, whoever owns it");
+    expect(named({{2,2,10,{{21,200}}}, {3,3,10,{{31,400},{32,200}}}}, traits()) == Named{{200}, {200}},
+        "both owners show the strongest type when both hold it: the original counts them in one cell");
+    // A strictly greater value is needed to take over, so the first listed fleet keeps a tie, not the lowest owner.
+    expect(named({{2,3,10,{{21,300}}}, {3,2,10,{{31,100}}}}, traits()) == Named{{300}, {}}, "a tie between owners keeps the first");
+    auto unranked = traits(); for (auto& type : unranked) type.damage = damage(0);
+    expect(named({{2,2,10,{{21,100}}}, {3,3,10,{{31,300}}}}, unranked) == Named{{100}, {}}, "all-zero ranks still name one");
+}
 // WGEP-40/WGEP-66, GQP-11: orbit units become fleets of their own at slot 0, so
 // one local slot holds several fleets; the panel shows them as one card.
 void slot_merge() {
@@ -566,7 +662,7 @@ void transit_card() {
     expect(s.canonical_bytes() == bytes, "the card does not mutate the snapshot");
 }
 int case_galactic_fleet_intelligence_tests() {
-    try { masking(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); transit_card(); }
+    try { masking(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); unknown_units(); strongest_ship_per_planet(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); transit_card(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

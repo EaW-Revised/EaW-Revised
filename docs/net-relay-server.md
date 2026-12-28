@@ -9,11 +9,12 @@ See the [pinned GNS ICE source](https://github.com/ValveSoftware/GameNetworkingS
 and [coturn authentication documentation](https://github.com/coturn/coturn/blob/master/README.turnserver).
 No Valve SDR access is assumed.
 
-Windows statically builds the official Mbed TLS 3.6.7 release, with archive
-SHA-256 `a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6`.
-This portable backend avoids a Windows OpenSSL installation and keeps the
-client and standalone server on the same TLS interface. The Linux backend
-uses its installed OpenSSL library. Relay support defaults OFF.
+Windows and macOS statically build the official Mbed TLS 3.6.7 release, with archive
+SHA-256 `a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6`
+(`cmake/EawrMbedTls.cmake`). This portable backend avoids an OpenSSL installation
+on both (macOS ships no OpenSSL headers, and the Mac app may link only system
+libraries) and keeps the client and standalone server on the same TLS interface.
+The Linux backend uses its installed OpenSSL library. Relay support defaults OFF.
 
 The default pinned Mbed TLS configuration has no PSA threading backend.
 Native Mbed TLS calls therefore share a process-wide mutex, including TLS 1.3
@@ -31,7 +32,7 @@ diagnostics, separate from game messages and simulation rule IDs.
 ## Wire protocol v2
 
 TCP is protected by TLS 1.2 or later: OpenSSL on Linux and pinned static
-Mbed TLS 3.6.7 on Windows. Clients verify a certificate name against an explicit CA file, or the system CA
+Mbed TLS 3.6.7 on Windows and macOS. Clients verify a certificate name against an explicit CA file, or the system CA
 store when `certificate_name` is set to a DNS name and both `ca_file` and
 `certificate_sha256` are empty. System mode rejects IPv4/IPv6 literal names
 with curated configuration diagnostic `EAWR-NET-1519`; explicit CA-file and pin
@@ -40,8 +41,11 @@ intermediates once per connection context on the calling I/O worker, with bounde
 counts and bytes; only ROOT certificates are trust anchors. User-installed and
 enterprise/policy roots in those stores are trusted too. Lobby operational calls
 block the caller, which must be a background I/O worker; `OnlineLobbyGameSource`
-provides that worker. They must never run on a frame/UI thread. POSIX uses OpenSSL's
-default verify paths. No certificate or revocation URLs are fetched.
+provides that worker. They must never run on a frame/UI thread. macOS reads the
+system trust anchors from the Security framework once per connection context on the
+calling I/O worker, with the same bounds; it has no cached-intermediate store, so the
+server must send its complete chain, and roots a user added to their own keychain are
+not used. Linux uses OpenSSL's default verify paths. No certificate or revocation URLs are fetched.
 Windows outbound HTTPS uses ROOT only and requires the server to send its
 complete intermediate chain; the relay client can also use cached CA intermediates.
 An explicitly configured DER SHA-256 certificate fingerprint takes precedence
@@ -137,7 +141,8 @@ allocation's credentials. A renewal over the admitted TLS connection issues fres
 per-user/total allocation quotas, relay bandwidth limits and destination address
 restrictions. The introduction service cannot measure or limit UDP relay bytes.
 Neither a server address nor a secret is compiled into a client. Configuration
-and generated credentials must never be logged.
+and generated credentials must never be logged. The activity log (`RelayServerOptions::activity`,
+[relay deployment](deploy/relay-server.md#activity-in-the-log)) names sessions and rooms only by a number of its own.
 
 ## Session lease and renewal (ticket E)
 
@@ -291,13 +296,16 @@ occupancy from the seat table alone: every join, directory leave and heartbeat
 restates the listed row from it, clamped between the host and the capacity, so a
 refused or departed guest cannot make the listing row invalid (zero, or past the
 capacity before the next heartbeat). A room without a scope counts its guests up
-and down, never below the host. Reservations are committed
+and down, never below the host. As a last guard the listing leaves out any row a client would refuse, because one
+such row makes the client drop the whole page. Reservations are committed
 on the server owner thread before any success reply; the last seat has one winner.
 This is directory admission, not game transport/setup authority.
 
 Private rooms store only a random 128-bit salt and PBKDF2-HMAC-SHA256 result
-(120,000 iterations, 256-bit output). Password input is capped at 128 bytes and
-is neither echoed nor logged. These are short-lived, low-value room secrets;
+(120,000 iterations, 256-bit output), computed with BCrypt on Windows, Mbed TLS
+on macOS and OpenSSL on Linux; a known-answer check in
+`tests/net/relay_server_tests.cpp` keeps them equal. Password input is capped at
+128 bytes and is neither echoed nor logged. These are short-lived, low-value room secrets;
 the fixed 120,000 iterations are a deliberate service bound. Verification is
 bounded by four hashes per prefix per minute (including successful publication
 and admission), 30 checks per room per minute, and 128 hashes globally per minute.
@@ -369,7 +377,7 @@ Diagnostics 1772..1777 belong to the room scope (see "N-peer rooms"). Diagnostic
 query throttle, existing room/membership, unavailable room, full room, wrong
 password, guess/hash cooldown, removed/nonmember chat, capacity, hash/random
 failure, chat throttle, client response timeout and duplicate guest name respectively. IDs 1555..1559
-remain reserved; 1554 refuses a password change while publishing/published.
+remain reserved; 1560 is a daily statistics file the service cannot write or read (it keeps serving); 1554 refuses a password change while publishing/published.
 The client resets its stream after transport failure/timeout and resumes its
 principal on the next call. Only malformed service protocol is latched, except a room listing page that does not decode: that
 fails the one refresh (EAWR-NET-1540), drops the connection and the next refresh reconnects and retries. The
@@ -414,6 +422,7 @@ in-match lockstep wire) is untouched.
   menu_poll carries the lines after the given sequence, and the roster only when its version differs from the caller's.
   The reply to menu_chat is a page without lines or roster; the line itself reaches everybody, the sender included,
   through a poll (visible, focused browsers poll every 1.1 seconds and background windows every two seconds; a post-send poll shares the same 1.1-second minimum spacing).
+  The game client shows no line of the menu_open reply, on the first opening and on every later one: a player sees only what is said while connected.
 - A menu member is a connection in the menu. **Leaving is closing the connection**: a client that hosts or joins a room
   closes its menu connection first, so it stops receiving menu chat and leaves the list; on leaving the room it opens the
   channel again. The list shows the players who are in the menu now, not the players in rooms (a room shows its own roster).

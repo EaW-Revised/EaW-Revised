@@ -100,7 +100,7 @@ void test_orders_approach() {
         const auto position = at(-2000, 0, -290);
         std::uint32_t candidates{};
         const auto search = [&] {
-            return tactical::detail::open_approach_slot(slot, centre, position, avoidance,
+            return tactical::detail::open_approach_slot(slot, centre, centre, position, units(120), avoidance,
                 footprint, world, 1, 1, false, &candidates);
         };
         const auto displaced = search();
@@ -111,7 +111,25 @@ void test_orders_approach() {
                     && displaced.value()->z == slot.z,
                 "blocked approach preserves the target ring and height");
         }
-        expect(candidates <= 37, "blocked approach candidate work stays within its fixed budget");
+        // Both signs of 24 degrees clear this hull. The positive turn from -X wins the tie.
+        expect(displaced && displaced.value() && displaced.value()->y < units(0) && candidates == 12,
+            "OR-28: the first clear pair is tried in signed arc order");
+        // Exercise both grids across the Y cell boundary. Block just the winning point, then
+        // move that blocker in place between searches without changing the address of the layer.
+        const auto blocker = layer.windows.front().front();
+        layer.windows.front().resize(8, blocker);
+        std::vector<tactical::TrackedLeaf> statics(8, blocker);
+        for (auto& leaf : statics) leaf.start = leaf.end = {units(-822), units(-366)};
+        world.statics = &statics;
+        const auto opposite = search();
+        expect(opposite && opposite.value() && opposite.value()->y > units(0) && candidates == 13,
+            "OR-28: a static blocker on the first clear side leaves the opposite point open");
+        for (auto& leaf : statics) leaf.start.y = leaf.end.y = units(366);
+        const auto restored = search();
+        expect(restored && displaced && restored.value() == displaced.value() && candidates == 12,
+            "OR-28: a new search sees moved blockers and restores the original first choice");
+        world.statics = nullptr;
+        layer.windows.front().resize(1);
         world.layers = {nullptr, &layer, nullptr, nullptr};
         const auto other_layer = search();
         expect(other_layer && other_layer.value() && *other_layer.value() == slot,
@@ -124,8 +142,8 @@ void test_orders_approach() {
         layer.windows.front().front() = {2, {}, {}, {units(1), {}}, units(5000), units(5000),
             units(5000), tactical::collision_static};
         const auto closed = search();
-        expect(closed && !closed.value() && candidates <= 37,
-            "a fully occupied arc returns no slot within bounded work");
+        expect(closed && !closed.value() && candidates <= 4 * 80,
+            "fully occupied rings return no slot within bounded work");
 
         // An open angular point beyond the motion domain must not become a path
         // destination. Equal obstacle extents give a constant reach (AV-04), so
@@ -137,9 +155,9 @@ void test_orders_approach() {
         const auto edge_slot = at(edge - 5, 900);
         const auto edge_centre = at(edge - 10, 0);
         const auto edge_position = at(edge - 5, 2000);
-        const auto edge_result = tactical::detail::open_approach_slot(edge_slot, edge_centre, edge_position,
-            avoidance, footprint, world, 1, 1, false, &candidates);
-        expect(edge_result && !edge_result.value() && candidates <= 37,
+        const auto edge_result = tactical::detail::open_approach_slot(edge_slot, edge_centre, edge_centre, edge_position,
+            units(120), avoidance, footprint, world, 1, 1, false, &candidates);
+        expect(edge_result && !edge_result.value() && candidates <= 4 * 80,
             edge_result ? "an open point outside the motion domain is rejected by slot placement"
                         : edge_result.error().message);
         avoidance.destination_search_increment = units(50);
@@ -155,19 +173,86 @@ void test_orders_approach() {
         world.statics = nullptr;
         world.map_bounds = tactical::MoveBounds{units(-1000), units(-1000), units(1000), units(1000)};
         const auto east_slot = at(1000, 0, -290);
-        const auto moved = tactical::detail::open_approach_slot(east_slot, centre, position, avoidance, footprint, world, 1, 1,
+        const auto moved = tactical::detail::open_approach_slot(east_slot, centre, centre, position, units(120), avoidance, footprint, world, 1, 1,
             false, &candidates);
         expect(moved && moved.value() && !(*moved.value() == east_slot)
                 && tactical::on_map(moved.value()->x, moved.value()->y, world.map_bounds) && candidates == 2,
             "OR-28: a slot on the east edge moves to the next candidate round the ring, on the map");
         world.map_bounds.reset();
-        const auto kept = tactical::detail::open_approach_slot(east_slot, centre, position, avoidance, footprint, world, 1, 1,
+        const auto kept = tactical::detail::open_approach_slot(east_slot, centre, centre, position, units(120), avoidance, footprint, world, 1, 1,
             false, &candidates);
         expect(kept && kept.value() && *kept.value() == east_slot, "OR-28: without bounds the clear slot is kept");
     }
 
-    // OR-28: no point on a short guard ring can clear these large hulls. Preserve
-    // the existing destination fallback instead of leaving the far guard idle.
+    // OR-28: a ring without room gives way to one nearer the target by the occupation radius plus 200 and that radius
+    // again, then to the far side; the occupation radius decides both the room a slot needs and the spacing.
+    {
+        tactical::Footprint footprint;
+        footprint.type_id = shooter_type;
+        footprint.layer = tactical::SpaceLayer::capital;
+        footprint.radius = footprint.x_extent = footprint.y_extent = units(10);
+        tactical::AvoidanceRules avoidance;
+        avoidance.occupation_radius = Fixed::from_decimal("1.2").value();
+        const auto slot = at(-900, 0);
+        const auto centre = at(0, 0);
+        const auto position = at(-3000, 0);
+        std::uint32_t candidates{};
+        // Small blockers every 5 degrees on the unit's side, `radius` from the target.
+        const auto fence = [](const double radius) {
+            tactical::TrackingLayerView layer;
+            layer.start_frame = 1;
+            layer.windows.emplace_back();
+            for (int degrees = 80; degrees <= 280; degrees += 5) {
+                const auto angle = degrees * 3.14159265358979 / 180.0;
+                const math::Vec2 point{units(static_cast<std::int64_t>(std::lround(radius * std::cos(angle)))),
+                    units(static_cast<std::int64_t>(std::lround(radius * std::sin(angle))))};
+                layer.windows.front().push_back({static_cast<eawr::sim::EntityId>(100 + degrees), point, point,
+                    {units(1), {}}, units(30), units(30), units(30), tactical::collision_static});
+            }
+            return layer;
+        };
+        const auto search = [&](const tactical::TrackingLayerView& layer, const std::int64_t occupation) {
+            const tactical::CollisionWorld world{90, {&layer, nullptr, nullptr, nullptr}, nullptr};
+            return tactical::detail::open_approach_slot(slot, centre, centre, position, units(occupation), avoidance,
+                footprint, world, 1, 1, false, &candidates);
+        };
+        const auto outer = fence(1000);
+        const auto roomy = search(outer, 20);
+        expect(roomy && roomy.value() && *roomy.value() == slot, "OR-28: a small occupation radius fits the nominal slot");
+        const auto nearer = search(outer, 120);
+        expect(nearer && nearer.value() && planar(*nearer.value(), at(-460, 0)) < 1e-3,
+            "OR-28: a blocked ring shrinks by twice the occupation radius plus 200, on the direct line");
+        const auto near_side = fence(900);
+        const auto beyond = search(near_side, 400);
+        expect(beyond && beyond.value() && planar(*beyond.value(), at(400, 0)) < 1e-3,
+            "OR-28: with no room on the unit's side the slot lies one occupation radius beyond the target");
+        // Half the ring's circumference is shorter than the radius: nothing is tried, though all of space is empty.
+        const auto oversized = search(tactical::TrackingLayerView{}, 2900);
+        expect(oversized && !oversized.value() && candidates == 0, "OR-28: a hull too large for the ring gets no slot");
+        // One blocked ring already ends the search when the radius exceeds the ring's own.
+        const auto single = search(near_side, 1000);
+        expect(single && !single.value() && candidates > 0 && candidates <= 80,
+            "OR-28: a large occupation radius leaves only the first ring");
+
+        // The hazard filter reads where the target and the unit are, not the tried point: a slot in an asteroid
+        // field is refused, unless the target itself stands in that field.
+        footprint.asteroid_damage = true;
+        tactical::TrackingLayerView field;
+        field.start_frame = 1;
+        field.windows = {{{200, {units(-900), {}}, {units(-900), {}}, {units(1), {}},
+            units(100), units(100), units(100), tactical::collision_field}}};
+        tactical::CollisionWorld world{90, {}, &field.windows.front()};
+        const auto avoided = tactical::detail::open_approach_slot(slot, centre, centre, position, units(120), avoidance,
+            footprint, world, 1, 1, false, &candidates);
+        expect(avoided && avoided.value() && !(*avoided.value() == slot), "OR-28: a slot in an asteroid field is not taken");
+        const auto shared = tactical::detail::open_approach_slot(slot, centre, slot, position, units(120), avoidance,
+            footprint, world, 1, 1, false, &candidates);
+        expect(shared && shared.value() && *shared.value() == slot,
+            "OR-28: a target inside the field makes the field no obstacle to the slot");
+    }
+
+    // OR-28: no point on a short guard ring can clear these large hulls. The unit then plans to its ward itself, and the
+    // open position search (AV-19) ends the path at the first ring point that clears both hulls, 1350 short of it.
     for (const std::uint64_t budget : {1000U, 1U}) {
         const auto decimal = [](const char* text) { return Fixed::from_decimal(text).value(); };
         auto motion = turning_motion_all();
@@ -191,6 +276,10 @@ void test_orders_approach() {
         static_cast<void>(run(value, 60));
         expect(state_of(value, 1).position.x > units(0),
             "a fully occupied guard ring retains immediate and sliced approach movement");
+        const auto heading = value.motion_state(1);
+        expect(heading && heading->kind == tactical::MotionKind::path
+                && std::abs(coordinate(heading->target.x) - 1650.0) < 1.0 && std::abs(coordinate(heading->target.y)) < 1.0,
+            "OR-28: without a slot the unit heads for the unit its order names, not for the blocked slot");
     }
 
     // OR-07 / OR-25: a static station's last attachment lies beyond its centre.
@@ -458,6 +547,16 @@ void test_orders_approach() {
         "C-02: in range, the unit holds");
     static_cast<void>(before);
 
+    // OR-04: the edge of the range is in range, and one raw unit further out is not.
+    for (const std::int64_t past : {0, 1}) {
+        const math::Vec3 place{Fixed::from_raw(units(600).raw() + past), Fixed{}, Fixed{}};
+        auto edge = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, place, true)}), 600);
+        expect(static_cast<bool>(edge.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "attack order is queued");
+        static_cast<void>(run(edge, 1));
+        expect((edge.motion_state(1)->kind == tactical::MotionKind::none) == (past == 0),
+            "OR-04: a unit exactly its attack distance away holds, one raw unit further it approaches");
+    }
+
     // C-03 (OR-06, OR-07): the stopped unit's target flies away along +X; within ten frames of
     // it leaving the attack distance the unit plans a new approach, and it stops in range again.
     auto chase = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(3000, 0), true)}));
@@ -672,6 +771,110 @@ void test_orders_attack_detour() {
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "OR-29: every tick matches on 1/2/4/8 workers");
     }
+}
+
+// SAE-10 (legacy #11456): a reinforcement search that finds no place is no command, but the commands of its tick plan against
+// what it prepared, so the recording names the tick and its layers and a replay of it equals the battle on every tick. In the
+// first case the tick has no other reason to track ships, and the detour avoids them only because of the search; in the second
+// a ship despawned after the search still stands in the view of the move ordered after it. The same battle without the search
+// goes another way in both, so the search keeps its effect on the live battle.
+void test_failed_search_replays() {
+    const auto decimal = [](const char* text) { return Fixed::from_decimal(text).value(); };
+    auto motion = turning_motion_all();
+    motion.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"),
+        units(15), decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"),
+        decimal("0.5"), 3500, 6, 90, 45, units(50)};
+    motion.footprints = {
+        {shooter_type, tactical::SpaceLayer::capital, units(100), units(100), units(100), false},
+        {bomber_type, tactical::SpaceLayer::capital, units(100), units(100), units(100), false},
+        {gunship_type, tactical::SpaceLayer::capital, units(200), units(200), units(200), false},
+    };
+    auto combat = table();
+    combat.profiles[0].max_attack_distance = units(1000);
+    const auto create = [&] {
+        auto made = tactical::TacticalSession::create(setup({unit(1, shooter_type, 1, at(0, 0)),
+            unit(2, bomber_type, 2, at(0, 4000), true), unit(3, gunship_type, 1, at(1200, 0))}),
+            sensors(8000), {}, motion, std::nullopt, combat);
+        expect(static_cast<bool>(made), "SAE-10: the failed-search fixture is created");
+        return std::move(made).value();
+    };
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const eawr::platform::ThreadWorkerAdapter threaded(workers);
+        for (const bool despawn : {false, true}) {
+            // The approach is mapped again on some ticks, which track ships anyway: a range of ticks holds others.
+            for (std::uint64_t tick = 1; tick <= 12; ++tick) {
+                auto live = create();
+                auto unsearched = create();
+                expect(live.submit({{0, 1, 0}, {1}, tactical::AttackMovePayload{at(0, 0), 2}}).has_value(), "SAE-10: the attack-move is queued");
+                expect(live.submit_reinforcement_search({{tick, 1, 1}, {}, tactical::ReinforcePayload{gunship_type, at(0, -2000)}}, {1, 0}).has_value(),
+                    "SAE-10: the search is queued");
+                if (despawn) {
+                    expect(live.submit({{tick, 1, 2}, {3}, tactical::ScriptDespawnPayload{}}).has_value(), "SAE-10: the despawn is queued");
+                    expect(live.submit({{tick, 1, 3}, {1}, tactical::MovePayload{at(2400, 0)}}).has_value(), "SAE-10: the move is queued");
+                } else {
+                    expect(live.submit({{tick, 1, 2}, {1}, tactical::AttackDetourPayload{at(2400, 0)}}).has_value(), "SAE-10: the detour is queued");
+                }
+                std::vector<std::string> hashes;
+                for (std::uint64_t step = 0; step < tick + 40; ++step) {
+                    const auto stepped = live.step(threaded);
+                    expect(static_cast<bool>(stepped), "SAE-10: the live battle steps");
+                    if (!stepped) return;
+                    hashes.push_back(stepped.value().state_sha256);
+                }
+                const auto found = live.reinforcement_search_result(1, 1);
+                expect(found && !found->valid, "SAE-10: a player without an account finds no place");
+                const auto plan = live.motion_state(1);
+                expect(plan && plan->kind == tactical::MotionKind::path && planar(plan->target, at(2400, 0)) < 1.0,
+                    "SAE-10: the ship is on its way to the ordered point");
+                const auto recording = live.record();
+                const auto capital = *tactical::dynamic_layer_index(tactical::SpaceLayer::capital);
+                expect(recording.commands.size() == (despawn ? 3U : 2U), "SAE-10: the failed search is no command");
+                expect(recording.searched_ticks == std::vector<tactical::SearchedTick>{{tick, 1U << capital}},
+                    "SAE-10: the recording names the searched tick and its layer");
+                expect(live.record_last_tick().searched_ticks.empty(), "SAE-10: the input for other peers leaves the searches out");
+                const auto written = tactical::write_replay(recording);
+                expect(static_cast<bool>(written), "SAE-10: the recording is written");
+                if (!written) return;
+                const auto parsed = tactical::parse_replay(written.value());
+                expect(parsed && parsed.value() == recording, "SAE-10: the searched ticks round-trip through the replay writer and parser");
+                if (!parsed) return;
+                auto loaded = tactical::TacticalSession::from_replay(parsed.value(), sensors(8000), {}, motion, std::nullopt, combat);
+                expect(static_cast<bool>(loaded), "SAE-10: the recording loads");
+                if (!loaded) return;
+                auto& replay = loaded.value();
+                expect(replay.record().searched_ticks.empty(), "SAE-10: a replay records a searched tick once it has run");
+                bool effect = false;
+                for (const auto& command : recording.commands) expect(unsearched.submit(command).has_value(), "SAE-10: the commands are queued without the search");
+                for (const auto& hash : hashes) {
+                    const auto stepped = unsearched.step(threaded);
+                    expect(static_cast<bool>(stepped), "SAE-10: the battle without the search steps");
+                    if (!stepped) return;
+                    effect = effect || stepped.value().state_sha256 != hash;
+                }
+                expect(effect, "SAE-10: the failed search has its effect on the live battle");
+                std::size_t first = 0;
+                for (std::size_t step = 0; step < hashes.size() && first == 0; ++step) {
+                    const auto stepped = replay.step(threaded);
+                    expect(static_cast<bool>(stepped), "SAE-10: the replay steps");
+                    if (!stepped) return;
+                    if (stepped.value().state_sha256 != hashes[step]) first = step + 1;
+                }
+                expect(first == 0, std::string("SAE-10: a battle with a failed search equals its recording (")
+                    + (despawn ? "despawn, move" : "detour") + " in tick " + std::to_string(tick) + ", first difference at tick " + std::to_string(first) + ")");
+                expect(replay.record() == recording, "SAE-10: the replay records the same battle");
+            }
+        }
+    }
+    auto recording = create().record();
+    recording.final_tick_count = 5;
+    const auto accepted = [&](const std::vector<tactical::SearchedTick>& ticks) {
+        recording.searched_ticks = ticks;
+        return tactical::validate_replay(recording).has_value();
+    };
+    expect(accepted({{1, 0}, {4, 15}}), "SAE-10: ordered searched ticks are valid");
+    expect(!accepted({{1, 16}}), "SAE-10: an unknown layer is refused");
+    expect(!accepted({{5, 1}}), "SAE-10: a searched tick past the recording is refused");
+    expect(!accepted({{2, 1}, {2, 1}}), "SAE-10: a repeated searched tick is refused");
 }
 
 // C-04 (OR-14): a guard within the leash (min(attack distance 1000, guard range)) of the guarded

@@ -483,17 +483,22 @@ matter only to formations of several members (land, squadron escorts, WMV-12).
 
 ### Formation priority consumer boundary
 
-- **WMV-55** (debug build, E7649-02) Auto-resolve sorts its queued combatants by
-  decreasing formation priority. Its ordinary object representation reduces
+- **WMV-55** (debug build, E7649-02) The auto-resolve queue sorter orders
+  combatants by decreasing formation priority. Its ordinary object representation reduces
   authored `Formation_Priority` to zero or one; company and squadron representations
-  preserve the signed integer. The same auto-resolve lineup reads `Is_Escort` to
+  preserve the signed integer. The matching lineup update reads `Is_Escort` to
   distinguish primary and escort combatants. The virtual dispatch for both reads
-  is matched independently to the corresponding type accessors. This is an
-  auto-resolve consumer, separate from physical tactical slot assignment and a
+  is matched independently to the corresponding type accessors. These are the only
+  readers found, and they are not known to run: the later auto-resolve read found no
+  executable caller of the sorter or of the helper that fills the two slots, so the queue keeps its
+  gather order (WAR-112) and the current and escort slots stay empty (WAR-113). An
+  indirect call at run time is not ruled out (WAR-AR-U01). Do not build a priority
+  sort or an escort choice into auto-resolve before that is settled. Both are
+  separate from physical tactical slot assignment and a
   launched squadron's escort order. The inspected space formation paths for member
   admission, composition changes, destination mapping, initialization and movement
-  properties still establish no numeric priority rule. Coverage stays deferred for
-  auto-resolve implementation and remaining mode/representation qualification;
+  properties still establish no numeric priority rule. Coverage stays deferred on
+  WAR-AR-U01 and on the remaining mode/representation qualification;
   this bounded caller review does not claim universal absence elsewhere.
 
 ### Land formation order boundary

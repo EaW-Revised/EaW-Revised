@@ -7,8 +7,10 @@ COPY include/eawr/net include/eawr/net
 # transport.hpp (via gns_room.hpp) takes max_match_seats from this one constants header.
 COPY include/eawr/sim/seat.hpp include/eawr/sim/seat.hpp
 COPY include/eawr/platform/relay_credentials.hpp include/eawr/platform/relay_credentials.hpp
+COPY include/eawr/platform/relay_stat_files.hpp include/eawr/platform/relay_stat_files.hpp
 COPY include/eawr/presentation/ui/lan_lobby.hpp include/eawr/presentation/ui/lan_lobby.hpp
 COPY src/platform/relay_credentials.cpp src/platform/relay_credentials.cpp
+COPY src/platform/relay_stat_files.cpp src/platform/relay_stat_files.cpp
 COPY src/net src/net
 COPY cmake cmake
 COPY apps/relay_server apps/relay_server

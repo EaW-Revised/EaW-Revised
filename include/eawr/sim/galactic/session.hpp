@@ -20,10 +20,12 @@
 #include <array>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -195,7 +197,8 @@ public:
     [[nodiscard]] AbilityWork ability_work() const noexcept;
     using AbilityConsumptionHandler = std::function<core::Result<void>(const HeroDefeat&)>;
     void set_ability_consumption_handler(AbilityConsumptionHandler);
-    using GroundAbilityStoryHandler = std::function<core::Result<void>(PlayerId, PlanetId, const std::string&, bool)>;
+    // The acting player, the planet and the name of the type that landed.
+    using GroundAbilityStoryHandler = std::function<core::Result<void>(PlayerId, PlanetId, const std::string&)>;
     void set_ground_ability_story_handler(GroundAbilityStoryHandler);
     using CorruptionMissionHandler = std::function<core::Result<bool>(const LiveCorruptionMission&, const CorruptionChoice&)>;
     using CorruptionCompletionHandler = std::function<core::Result<void>(PlanetId, corruption_fixture::Type, corruption_fixture::Type, CorruptionCompletionPhase,
@@ -292,8 +295,15 @@ public:
     // A destroyed identity with no entry is credited to the missing-id sentinel.
     [[nodiscard]] core::Result<void> apply_battle_losses(std::span<const EntityId> destroyed,
         std::span<const BattleKiller> killers);
+    // WGM-56 / WGP-104: the losses of a played battle's return. The same commit, and a transport whose last occupant is among
+    // them goes too: its company is one scoring death, told as the company, and no loss of the story's. `despawned` (ascending) are
+    // the identities the same battle's scripts removed: they count as still aboard here, because their own commit follows, and a
+    // company that lost one of them is no scoring death (#12362).
+    [[nodiscard]] core::Result<void> apply_battle_return_losses(std::span<const EntityId> destroyed,
+        std::span<const BattleKiller> killers, std::span<const EntityId> despawned = {});
     // #8670: a battle return removes identities a battle script despawned (ascending): the same cleanup as
-    // apply_battle_losses, but no scoring death and no loss story notice.
+    // apply_battle_losses, but no scoring death and no loss story notice. A transport they leave empty goes with them, as silently
+    // (WGM-56, #12362).
     [[nodiscard]] core::Result<void> apply_battle_despawns(std::span<const EntityId> despawned);
     // Scripted removal uses the same world cleanup without recording a battle death.
     [[nodiscard]] core::Result<void> despawn_script_object(EntityId, bool emptied_transports = true);
@@ -361,9 +371,12 @@ public:
     [[nodiscard]] core::Result<NativeTransportLandingGate> native_transport_landing_available(PlayerId, PlanetId,
         std::optional<std::uint32_t> live_landed = {}) const;
     [[nodiscard]] core::Result<void> recheck_native_orbit(PlayerId, FleetId);
-    // The same journaled recheck, for a campaign command that runs BEFORE the step (the debug console's spawn): the conflict
-    // event it raises is carried into that step's events, where the conflict tail reads it like an arrival's.
-    [[nodiscard]] core::Result<void> recheck_native_orbit_before_step(PlayerId, FleetId);
+    // The same journaled recheck, for a caller outside the step's own services (the debug console's spawn before it, a story
+    // reward after its conflict tail): the conflict it raises is carried into the next step's events, where the conflict
+    // tail reads it like an arrival's. `invader` starts the battle; the rechecked fleet may be anybody's (WST-40). The access
+    // rows are brought up to date first: the caller has just placed a unit there. The conflict waits while another battle is
+    // pending, and a save keeps it.
+    [[nodiscard]] core::Result<void> recheck_native_orbit_for_next_step(PlayerId invader, FleetId, const PartitionExecutor& executor);
     // Ordered movement notifications retain native listener flags independently
     // of how often an authored block polls. Runtime dependency, rebound on load.
     using NativeMovementListener = std::function<void(const GalacticEvent&)>;
@@ -371,12 +384,17 @@ public:
     // WGA-513: each committed change of a planet's owner (the planet_owner_changed event), for the AI's evaluators.
     // Runtime dependency, rebound on load.
     void set_native_owner_listener(NativeMovementListener);
-    // WST-31 / WGM-31/32: a fleet that linked to a planet's orbit at the end of a hyperspace jump (`arrived`), or was
-    // bounced off an inaccessible final destination (`bounced`). Delivered once per movement service, after the serial
-    // commit, sorted by (fleet id, kind), so the order never depends on the worker count. `types` are the sorted, unique
-    // original types of every member and of everything inside the members (heroes in transports); `direct_members` is the
-    // unflattened member count; `stealth` is the fleet-wide combat-skip predicate (WGM-38). Orbit links outside a jump
-    // (production, launch, orbit rechecks) are not announced: unverified (WST-U17).
+    // WGA-517/518, GGL-02: the campaign's battles as they begin and end. The galaxy keeps their frames beside those of its own
+    // owner changes (CampaignEventFrames), and every publication carries them for the scripts' perception (GOL-17).
+    void note_conflict_began(PlayerId defender, PlayerId invader, bool ground, std::uint64_t tick);
+    void note_conflict_ended(PlanetId, bool ground, std::uint64_t tick);
+    // WST-31 / WGM-31/32: a fleet that linked to a planet's orbit (`arrived`: every link, not only the end of a
+    // jump), or was bounced off an inaccessible final destination (`bounced`). Collected in the order of the serial commits,
+    // so the order never depends on the worker count, and delivered at the end of the movement service, before a construction
+    // notice and by deliver_orbit_links(). `types` are the sorted, unique original types of every member and of everything
+    // inside the members (heroes in transports); `direct_members` is the unflattened member count; `stealth` is the
+    // fleet-wide combat-skip predicate (WGM-38). A fleet that links before its members join it has no types, no members and
+    // no stealth.
     struct FleetStoryNotice {
         enum class Kind : std::uint8_t { arrived, bounced };
         Kind kind{};
@@ -390,6 +408,25 @@ public:
     };
     using FleetStoryHandler = std::function<core::Result<void>(const FleetStoryNotice&)>;
     void set_fleet_story_handler(FleetStoryHandler);
+    // Hands the collected orbit links to the story handler. Nothing is collected without a handler.
+    [[nodiscard]] core::Result<void> deliver_orbit_links();
+    // WST-31/33: the links a story reward raises belong to that reward, and so do the constructions of its units. While a hold
+    // lives, no construction notice delivers the collected links; it waits with them in the same list, so each unit's link
+    // comes before its construction and an additional creation's link after it. keep_reward_links then sets the last `count` of them apart under the reward's sequence
+    // number (the reward journals that call, so a replay, which repeats the reward's world effects before the story runs, keeps
+    // the same ones), and take_reward_links hands them over when the story reaches that reward.
+    class OrbitLinkHold {
+    public:
+        explicit OrbitLinkHold(GalacticSession& world);
+        ~OrbitLinkHold();
+        OrbitLinkHold(const OrbitLinkHold&) = delete;
+        OrbitLinkHold& operator=(const OrbitLinkHold&) = delete;
+    private:
+        GalacticSession& world_;
+        bool previous_;
+    };
+    [[nodiscard]] std::size_t waiting_orbit_links() const noexcept;
+    [[nodiscard]] core::Result<void> keep_reward_links(std::uint64_t sequence, std::size_t count);
     // WST-118: a landing order (LandFleet, and the units LandUnits names) asks the story before anything lands. `transports`
     // are the landing transports in fleet order, each with the type it represents (a transport the company it carries,
     // WST-117) and the original types of what it carries; `fleet_types` and `direct_members` describe the landing fleet as an
@@ -413,13 +450,16 @@ public:
     // WST-43 (INVADE_PLANET) and WST-57 (a story script's Invade): an invasion ordered by `player` with the named transports
     // of one fleet orbiting the planet. The plots hear those transports land first, whoever owns the fleet (WST-118). Only
     // the owner's own order then invades: the transports join the native invasion queue and stay in their fleet until the
-    // next step serves it (WGA-233/236). False when nothing was queued. Not inside a native action phase.
-    [[nodiscard]] core::Result<bool> queue_story_invasion(PlayerId player, PlanetId, std::span<const EntityId> transports);
-    // WST-33 / WGEP-41 / RGC-91: a completed production entry other than a technology, or an object a script's Spawn_Unit
-    // created: `built` for the object, and `base_level` beside it for a starbase (level = its base level). `owner` is the
-    // planet's owner. Completions are collected during the production service's ordered commit and delivered after it,
-    // sorted by (planet, build, kind); scripted creations are delivered as the ordered commit applies each one (no build
-    // id). Neither order depends on the worker count.
+    // next step serves it (WGA-233/236). False when nothing was queued. Not inside a native action phase. `taken_over`, when
+    // given, receives whether a plot took the landing over or refused it; an answer it already holds is a recording's and decides.
+    [[nodiscard]] core::Result<bool> queue_story_invasion(PlayerId player, PlanetId, std::span<const EntityId> transports,
+        std::optional<bool>* taken_over = nullptr);
+    // WST-33 / WGEP-41 / RGC-91: a completed production entry other than a technology, or an object that a script's Spawn_Unit,
+    // a story reward or the campaign's start created: `built` for the object, and `base_level` beside it for a starbase (level =
+    // its base level). `owner` is the planet's owner, 0 while the start leaves the planet neutral. Completions are collected
+    // during the production service's ordered commit and delivered after it, sorted by (planet, build, kind); scripted creations
+    // are delivered as the ordered commit applies each one (no build id), a reward's when the story reaches that reward and the
+    // start's before the first story service. No order depends on the worker count.
     struct ConstructStoryNotice {
         enum class Kind : std::uint8_t { built, base_level };
         Kind kind{};
@@ -432,6 +472,16 @@ public:
     };
     using ConstructStoryHandler = std::function<core::Result<void>(const ConstructStoryNotice&)>;
     void set_construct_story_handler(ConstructStoryHandler);
+    // What a creation tells the story: its fleet's link, then the construction.
+    using StoryCreationNotice = std::variant<FleetStoryNotice, ConstructStoryNotice>;
+    [[nodiscard]] std::vector<StoryCreationNotice> take_reward_links(std::uint64_t sequence);
+    // The objects that creations put at a planet, in creation order (placement allocates identities in order): an outer fleet with
+    // its single member's original type, or an object on the planet itself (a landed company, a structure). `link` is what the
+    // fleet told the story when it was made (WST-31), when the story hears links. Meant for the campaign's start, whose forces are
+    // placed before the session exists. A star base has no identity, and what a later creation removed is gone.
+    struct StoryCreation { EntityId id{}; PlanetId planet{}; TypeId type{}; std::optional<FleetStoryNotice> link{}; };
+    [[nodiscard]] std::vector<StoryCreation> story_creations() const;
+    [[nodiscard]] bool story_hears_constructions() const noexcept;
     // WST-34 / WGM-56: an object lost in a battle result (tactical return or auto-resolve), delivered at the end of the
     // loss commit in ascending object id. `type` is the current type and `original_type` the type it was created as.
     struct LossStoryNotice {
@@ -447,9 +497,14 @@ public:
     // sabotage menu opened (a successful preparation), a human player's purchase (`subject` = the item's 1-based registration
     // ordinal), and a structure sabotaged by any player (`subject` = its type), told after the removal and before the payment.
     // WST-116: a human's land corruption mission (`plot` its mission plot) that takes the timed route is played as won.
+    // WGCH-134: any player's successful hero neutralization, told after the victim's removal and the payment and before the
+    // hunter's own removal, all in one step: a script that reads the flag this raises also finds the hunter gone. `subject`
+    // is the hunter's current type.
+    // WGCH-128/134: a hero action that landed without a notice of its own: corruption planted on the direct route by any player,
+    // or a computer player's sabotage or hack. `subject` is the hero's current type.
     struct AbilityStoryNotice {
         enum class Kind : std::uint8_t { black_market_opened, black_market_bought, sabotage_opened, structure_sabotaged,
-            land_mission_skipped };
+            land_mission_skipped, hero_neutralized, hero_landed };
         Kind kind{};
         PlayerId player{};
         PlanetId planet{};
@@ -458,6 +513,11 @@ public:
     };
     using AbilityStoryHandler = std::function<core::Result<void>(const AbilityStoryNotice&)>;
     void set_ability_story_handler(AbilityStoryHandler);
+    // WST-33 / WGEP-16/126: what happened to the accounts since the last call, in ascending player id. `credited` took an admitted
+    // credit change, also one that the credit cap swallowed whole. `cap_cuts` is what a credit-cap refresh took, which is no
+    // admitted change. A transient of the current step: never saved or hashed.
+    struct CreditChanges { std::set<PlayerId> credited; std::map<PlayerId, math::Fixed> cap_cuts; };
+    [[nodiscard]] CreditChanges take_credit_changes();
     // Reconstruction applies recorded effects without invoking AI decisions.
     // Typed owners retain validation and consume world-service notices in place.
     [[nodiscard]] core::Result<void> append_native_effect(NativeEffectKind, std::vector<std::uint8_t>,
@@ -476,6 +536,20 @@ public:
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> consume_native_effect(NativeEffectKind);
     [[nodiscard]] core::Result<void> finish_native_replay();
     [[nodiscard]] bool replaying_native_effects() const noexcept;
+    // Whether the running step repeats a recording. The replay itself ends inside the recording's last step, before the scripts and
+    // the story of that step run, so the session that owns the step marks the whole of it. Never saved.
+    void mark_repeated_step(bool repeated) noexcept;
+    [[nodiscard]] bool repeats_recording() const noexcept;
+    // WST-57: how far the scripts of a replay have repeated the journaled landings: the frontier their step began at (a resident
+    // script still runs there) and the journal sequence of the last landing a script ordered again. Never saved.
+    [[nodiscard]] std::uint64_t repeated_frontier() const noexcept;
+    [[nodiscard]] std::uint64_t repeated_order() const noexcept;
+    void pass_repeated_order(std::uint64_t sequence) noexcept;
+    // The journaled effect that a replay is repeating at a barrier now, with those that follow it; empty otherwise.
+    [[nodiscard]] std::span<const NativeEffect> repeated_native_effects() const noexcept;
+    // WST-20: how many notices the session's owner has told its story, so a reward can see whether it raised one. Never saved.
+    void note_story_notice() noexcept;
+    [[nodiscard]] std::uint64_t noted_story_notices() const noexcept;
     [[nodiscard]] std::span<const NativeEffect> native_effects() const noexcept;
     // WGM-74..77 / WGEP-60: production-stop, victory/story, refresh_credit_caps,
     // capture credit and corruption/visibility owners consume ordered effects before fiscal.
@@ -493,6 +567,7 @@ public:
         Kind kind{};
         PlayerId player{};
         std::int64_t tech{};
+        std::int64_t previous{}; // the level before the assignment
     };
     // WGEP-130/147: assigned reaches story before unlocks; new_options is a
     // local request only, whose handler still resolves the faction SFX event.
@@ -558,6 +633,24 @@ public:
     // WGCH-94: a successful hero neutralization tells the scoring script the victim's type and the neutralizer's owner.
     using NeutralizationHandler = std::function<core::Result<void>(TypeId victim, PlayerId neutralizer, TypeId neutralizer_type)>;
     void set_neutralization_handler(NeutralizationHandler handler);
+    // WGEP-132, WGP-104: what the campaign's live scoring script hears of the galaxy. Told at the commit, in commit order, on
+    // the committing thread; the receiver only queues it. Runtime delivery: never saved or hashed here. The script runs later,
+    // so a notice also names what the script may ask of its objects and the galaxy may no longer hold by then.
+    struct ScoringNotice {
+        enum class Kind : std::uint8_t {
+            production_begin, production_cancelled, production_finished, starbase_changed, object_destroyed, planet_changed };
+        Kind kind{};
+        PlanetId planet{};                 // zero for object_destroyed
+        PlayerId planet_owner{};           // the planet's owner at the notice
+        TypeId type{};                     // the requested type, the new star base (zero: none), or the object's type
+        TypeId old_type{};                 // starbase_changed: the star base until now (zero: none)
+        EntityId object{};                 // production_finished: the created object (zero: none was created); the destroyed object
+        PlayerId object_owner{};
+        PlayerId killer{};                 // object_destroyed and starbase_changed; no final blow is the neutral player
+        PlayerId old_owner{}, new_owner{}; // planet_changed; no owner is the neutral player
+    };
+    using ScoringNoticeHandler = std::function<void(const ScoringNotice&)>;
+    void set_scoring_notice_handler(ScoringNoticeHandler handler);
     // #6378: a world script's credit write committed through an immediate batch reaches the AI's funding like any other windfall.
     [[nodiscard]] core::Result<void> notify_credit(const CreditNotification&);
     struct TechnologyPriceWrite {
@@ -581,7 +674,7 @@ public:
     // Explicit source removal (source terminated). Returns whether a live row existed.
     [[nodiscard]] core::Result<bool> remove_income_blocker(PlanetId planet, EntityId source);
     // WGA-64/100: the caller supplies the selected positive AI multiplier (one
-    // without AI). Negative additions bypass it. Refunds/returns use their own
+    // without AI); credit_factor() says whether it applies now. Negative additions bypass it. Refunds/returns use their own
     // owners and must not invoke this explicit windfall path.
     [[nodiscard]] core::Result<math::Fixed> add_credits(PlayerId player,
         math::Fixed delta, math::Fixed positive_multiplier);
@@ -668,9 +761,16 @@ public:
         const session_detail::NativeProductionAdmission& prepared);
     [[nodiscard]] core::Result<void> debug_complete_production(PlayerId);
     [[nodiscard]] core::Result<bool> debug_story_victory(PlayerId, const PartitionExecutor&);
-    [[nodiscard]] core::Result<void> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
-    // RGC-91: one object type a creation reports to the story; base_level is non-zero for a star base.
-    struct NativeConstructedType { TypeId type{}; std::uint32_t base_level{}; };
+    // Whether it cancelled the build. A salvaged task, a build that is gone and one whose planet's owner pays at the order stay as they are.
+    [[nodiscard]] core::Result<bool> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
+    // RGC-91: one object type a creation reports to the story; base_level is non-zero for a star base. WGEP-84: an additional
+    // creation follows its primary's construction, so each one says how many of the placement's fleets were made up to and
+    // including it: those link before it is reported, the others after (by default all link before).
+    struct NativeConstructedType {
+        TypeId type{};
+        std::uint32_t base_level{};
+        std::size_t fleets{std::numeric_limits<std::size_t>::max()};
+    };
     struct NativeForcePlacement {
         EntityId next_id{};
         std::vector<Fleet> fleets;
@@ -684,7 +784,7 @@ public:
         EntityId primary{}; // direct-production result, separate from recursive additional objects
         bool clear_space_structures{}; // CGS-10: a base below level two removes the planet's space special structures
         std::vector<NativeConstructedType> constructed{}; // the types this creation made, in creation order
-        bool announce_construction{}; // RGC-91: a script's Spawn_Unit reports `constructed` to the story
+        bool announce_construction{}; // RGC-91: a script's Spawn_Unit or a story reward reports `constructed` to the story
     };
     using NativeForceBuilder = std::function<core::Result<NativeForcePlacement>(const GalacticSnapshot&, EntityId)>;
     struct NativeForceView {
@@ -754,6 +854,8 @@ public:
             std::uint64_t copied_fleet_rows{}, copied_actor_rows{}; // mutable frontier, not read-publication columns
         };
         [[nodiscard]] core::Result<math::Fixed> add_credits(PlayerId, math::Fixed, math::Fixed);
+        // GalacticSession::credit_factor on the world this shadow was opened on.
+        [[nodiscard]] math::Fixed credit_factor(PlayerId, math::Fixed) const noexcept;
         [[nodiscard]] core::Result<std::vector<EntityId>> create_force(
             const NativeProductionRequest&, const NativeShadowForceBuilder&, const PartitionExecutor&);
         [[nodiscard]] std::optional<math::Fixed> credits(PlayerId) const;
@@ -856,6 +958,12 @@ public:
     // owner, the bound, the sequence range and the phase order. A publication that checks this first cannot fail on
     // the journal after it has begun changing the world.
     [[nodiscard]] bool native_journal_can_take(std::size_t entries) const noexcept;
+    // Keeps one entry of the room for an order that a script batch published and the ordered commit after it writes (a script's
+    // Invade, WST-57). The writer takes it back right before its entry; the commit drops what no order took. A technology or
+    // production-lock write that finds only reserved room is refused and changes nothing. Never saved.
+    void reserve_journal_entry() noexcept;
+    void take_reserved_journal_entry() noexcept;
+    void drop_reserved_journal_entries() noexcept;
     // Lowers the journal's bound below galactic_max_commands (never raises it) for hosts with a smaller budget and
     // for tests that need the bound reached without writing millions of entries. Not saved.
     void set_command_journal_bound(std::uint64_t bound) noexcept;
@@ -892,7 +1000,7 @@ public:
     [[nodiscard]] core::Result<NativeProductionReceipt> readmit_native_production(const NativeActionShadow::IntentRecord&,
         const PartitionExecutor&, const NativeProductionPreflight& = {}, const NativeCreationJournal& = {});
     // Missing provisional objects are retained refusals. The caller journals
-    // a finish only when it named an actual canonical queue entry.
+    // a finish only when it cancelled an actual canonical queue entry (true).
     [[nodiscard]] core::Result<bool> readmit_native_finish(const NativeActionShadow::IntentRecord&);
     [[nodiscard]] core::Result<bool> readmit_native_orbit_recheck(const NativeActionShadow::IntentRecord&);
 
@@ -1032,9 +1140,10 @@ public:
         std::vector<CensusObject> objects;
     };
     // WGM-132..135: direct ordinary placement, no purchase; commits the complete tree
-    // even for secondary-only results and reports only the primary as success.
+    // even for secondary-only results and reports only the primary as success. `refused` (optional) tells the two kinds of
+    // failure apart: true when the builder or its validation refused this placement and the galaxy did not change.
     [[nodiscard]] core::Result<DueHeroPlacement> place_due_hero(const NativeProductionRequest&,
-        const NativeForceBuilder&, const PartitionExecutor&);
+        const NativeForceBuilder&, const PartitionExecutor&, bool* refused = nullptr);
     [[nodiscard]] core::Result<HeroStructureState> due_hero_structure_state(
         const HeroReturnRecord&, const PartitionExecutor&);
     // Runtime conflict-service dependency, like the control-effects consumer. Without it,
@@ -1102,6 +1211,14 @@ public:
     [[nodiscard]] const GalacticSetup& setup() const noexcept;
     [[nodiscard]] std::span<const Seat> seats() const noexcept;
     [[nodiscard]] const std::optional<SeatControlState>& seat_control() const noexcept;
+    // WGS-P10: whether a human controls a faction that began without one.
+    [[nodiscard]] bool human_took_over(PlayerId player) const;
+    // WGEP-16/46: the factor of a positive addition to this player's account now: the setup's difficulty factor, or one while a human
+    // plays a faction the AI began with.
+    [[nodiscard]] math::Fixed credit_multiplier(PlayerId player) const;
+    // WGA-100: the same for a factor the caller selected by the player's AI type: that factor, or one while a human plays the faction.
+    // Judged when the money is booked, so what an AI decided before a seat change follows who plays the faction at the booking.
+    [[nodiscard]] math::Fixed credit_factor(PlayerId player, math::Fixed ai_factor) const;
     // Trusted conflict-service boundary, not a player action (owner rules D11-D13, legacy #8082). Opens the join choice
     // of the conflict for every active human seat whose faction is neither fighter (no record when there is none).
     // Each seat joins a side with a JoinBattleSide command; `deadline_tick` is the agreed session tick at which every
@@ -1192,7 +1309,8 @@ private:
     [[nodiscard]] std::vector<std::uint8_t> canonical_bytes_with(OfferPool* pool) const;
     class Impl;
     [[nodiscard]] std::vector<EntityId> script_removal_family(EntityId, bool emptied_transports) const;
-    [[nodiscard]] core::Result<void> remove_actors(std::span<const EntityId>, std::span<const BattleKiller>, bool score, bool deliver = true);
+    [[nodiscard]] core::Result<void> remove_actors(std::span<const EntityId>, std::span<const BattleKiller>, bool score, bool deliver = true,
+        bool with_emptied_transports = false, std::span<const EntityId> still_aboard = {});
     [[nodiscard]] core::Result<NativeTransportLandingReceipt> readmit_native_movement(const NativeActionShadow::IntentRecord&);
     // Async AI: an allocating intent whose identities lie in the lane range below the world counter is readmitted with
     // the counter rewound to its first identity (journaled identity reservations, replay-exact) and restored afterwards.
@@ -1232,7 +1350,7 @@ private:
     [[nodiscard]] const NativeInvasion* native_shadow_pending_invasion(const NativeActionShadow&) const noexcept;
     [[nodiscard]] core::Result<NativeInvasionReceipt> stage_native_invasion(NativeActionShadow&, PlayerId, FleetId,
         std::span<const EntityId>, bool);
-    [[nodiscard]] core::Result<void> stage_native_production_finish(NativeActionShadow&, EntityId, bool, math::Fixed);
+    [[nodiscard]] core::Result<bool> stage_native_production_finish(NativeActionShadow&, EntityId, bool, math::Fixed);
     [[nodiscard]] core::Result<void> stage_native_retire_invasion(NativeActionShadow&, std::uint64_t);
     [[nodiscard]] core::Result<NativeTransportLandingGate> native_shadow_landing_available(const NativeActionShadow&,
         PlayerId, PlanetId, std::optional<std::uint32_t>) const;

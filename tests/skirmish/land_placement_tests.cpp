@@ -2,6 +2,8 @@
 #include "land_test_support.hpp"
 #include "../support/check.hpp"
 
+#include <array>
+#include <cmath>
 #include <iostream>
 
 namespace {
@@ -39,6 +41,21 @@ void zones() {
         "WLPA-13: a class that crosses water joins the shores");
     auto diagonal = make_field({".#", "#."});
     expect(LandZones::build(diagonal.occupancy, walker).zone_count() == 2, "a diagonal join needs both orthogonal neighbours");
+
+    auto neck = make_field({"...#...", "...#...", ".......", "...#...", "...#..."});
+    LandZoneCache widths;
+    const std::array classes{walker};
+    widths.prepare(neck.occupancy, classes);
+    widths.prepare(neck.occupancy, classes, 3);
+    const auto& wide = *widths.find(walker, 3);
+    expect(widths.find(walker)->connected(15, 19) && !wide.connected(15, 19)
+        && wide.zone_of(19) != 0, "a narrow neck splits only the wide mover's zones");
+    expect(land_nearest_zone_position(neck.occupancy, wide, centre(1, 2), centre(5, 2)) == centre(1, 2),
+        "a legal but isolated footprint snaps to the reachable side");
+
+    const auto even = LandZones::build(neck.occupancy, walker, 2);
+    expect(even.zone_of(0) && !even.zone_of(2) && !even.zone_of(6),
+        "even squares extend toward the positive edge and cannot cross the boundary");
 
     // The cache rebuilds a class only when the occupancy revision moved.
     auto open = make_field({"....", "....", "...."});
@@ -127,6 +144,36 @@ void placement() {
     filtered.filter = &near_filter;
     const auto away = land_find_open_position(field.occupancy, filtered);
     expect(away.status == LandPlacementStatus::adjusted && !near_filter.rejects(away.position), "the filter pushes the position out");
+
+    // PL-03, SSU-13: a new object's search. Rings 1.2 times the larger side apart, from the facing less 45 degrees.
+    {
+        auto open = make_field(std::vector<std::string>(40, std::string(40, '.')));
+        RejectNear taken(centre(20, 20));
+        LandPlacementQuery create;
+        create.mask = walker;
+        create.from = create.desired = centre(20, 20);
+        create.radius = whole(10);
+        create.filter = &taken;
+        create.creation = land_creation_rings(whole(20), whole(10), {});
+        expect(create.creation->step.raw() / Fixed::scale == 47 || create.creation->step == whole(48), "a side of 40 gives rings 48 apart");
+        const auto first = land_find_open_position(open.occupancy, create);
+        const auto along_x = first.position.x.raw() - create.desired.x.raw(), along_y = create.desired.y.raw() - first.position.y.raw();
+        expect(first.status == LandPlacementStatus::adjusted && first.tries == 2 && along_x > 33 * Fixed::scale
+            && along_x < 35 * Fixed::scale && along_y > 33 * Fixed::scale && along_y < 35 * Fixed::scale,
+            "the first candidate lies 45 degrees clockwise of the facing");
+        expect(land_creation_rings(whole(10), whole(20), {}).step == create.creation->step, "the larger side sets the step");
+
+        // A patch wider than a move destination's search still has free ground within the creation's reach.
+        auto picture = std::vector<std::string>(40, std::string(40, '.'));
+        for (std::size_t line = 8; line < 32; ++line) picture[line].replace(8, 24, std::string(24, '#'));
+        const auto walled = make_field(picture);
+        create.filter = nullptr;
+        expect(land_find_open_position(walled.occupancy, create).status == LandPlacementStatus::adjusted, "the creation search reaches past the patch");
+        create.creation.reset();
+        expect(land_find_open_position(walled.occupancy, create).status == LandPlacementStatus::none, "a move destination's search does not");
+        create.creation = land_creation_rings({}, {}, {});
+        expect(land_find_open_position(walled.occupancy, create).status == LandPlacementStatus::none, "an object without a size has only the point");
+    }
 
     // The mover's zone gates candidates (WLPA-25): a pocket the mover cannot reach is refused.
     auto pocket = make_field({
@@ -222,7 +269,63 @@ void ground_zone_destination() {
 }
 } // namespace
 
+// LC-31, WLPA-25: the walk out of a minimum range. The numbers are a stock AT-AT's: minimum 90, attack distance 400, so at
+// least 152 from the target. From 60 away the rings start at 30 and reach 94.8, the first that is wide enough.
+void standoff() {
+    const auto apart = [](const sim::math::Vec2 a, const sim::math::Vec2 b) {
+        return std::hypot(static_cast<double>(a.x.raw() - b.x.raw()), static_cast<double>(a.y.raw() - b.y.raw())) / Fixed::scale;
+    };
+    auto open = make_field(std::vector<std::string>(40, std::string(40, '.')));
+    LandZoneCache cache;
+    const std::vector<std::uint32_t> wanted{walker};
+    cache.prepare(open.occupancy, wanted);
+    LandStandoffQuery query;
+    query.target = centre(20, 20);
+    query.from = {Fixed::from_raw(query.target.x.raw() - 60 * Fixed::scale), query.target.y};
+    query.minimum = Fixed::from_integer(90).value(); query.distance = Fixed::from_integer(152).value();
+    query.radius = Fixed::from_integer(12).value(); query.zones = cache.find(walker);
+    const auto straight = land_find_standoff_position(open.occupancy, query);
+    expect(straight && std::abs(apart(*straight, query.target) - 154.8) < 0.01 && std::abs(apart(*straight, query.from) - 94.8) < 0.01,
+        "in the open the walk goes straight away from the target, to the first ring that is far enough");
+    // From any distance inside the minimum the rings end at the same distance.
+    query.from.x = Fixed::from_raw(query.target.x.raw() - 20 * Fixed::scale);
+    const auto nearer = land_find_standoff_position(open.occupancy, query);
+    expect(nearer && std::abs(apart(*nearer, query.target) - 154.8) < 0.01, "a closer start ends at the same distance");
+    query.from = query.target;
+    expect(land_find_standoff_position(open.occupancy, query).has_value(), "a mover on top of its target still finds a way out");
+
+    // The rings widen by at most 1.5 radii, 20 times: a tiny body with a long gun runs out of them, a larger one does not.
+    auto small = query;
+    small.from = {Fixed::from_raw(query.target.x.raw() - 80 * Fixed::scale), query.target.y};
+    small.minimum = Fixed::from_integer(140).value(); small.distance = Fixed::from_integer(172).value();
+    small.radius = Fixed::from_integer(1).value();
+    expect(!land_find_standoff_position(open.occupancy, small), "a body of radius 1 finds no end 92 away");
+    small.radius = Fixed::from_integer(4).value();
+    const auto wider = land_find_standoff_position(open.occupancy, small);
+    expect(wider && std::abs(apart(*wider, small.target) - 175.8) < 0.01, "a body of radius 4 does");
+
+    // Ground in another zone straight behind it: the next sample counter-clockwise that is far enough.
+    std::vector<std::string> rows(40, std::string(40, '.'));
+    for (std::size_t row = 18; row < 24; ++row) for (std::size_t column = 6; column < 16; ++column) rows[row][column] = '#';
+    auto walled = make_field(rows);
+    LandZoneCache walls;
+    walls.prepare(walled.occupancy, wanted);
+    query.zones = walls.find(walker);
+    query.from = {Fixed::from_raw(query.target.x.raw() - 60 * Fixed::scale), query.target.y};
+    const auto aside = land_find_standoff_position(walled.occupancy, query);
+    expect(aside && apart(*aside, query.target) >= 152 && apart(*aside, query.from) > 94.8 && aside->y != query.from.y,
+        "blocked ground behind it sends the walk to the side");
+    std::vector<std::string> pit(40, std::string(40, '#'));
+    pit[20][17] = pit[20][18] = '.';
+    auto closed = make_field(pit);
+    LandZoneCache pits;
+    pits.prepare(closed.occupancy, wanted);
+    query.zones = pits.find(walker);
+    query.from = centre(17, 20);
+    expect(!land_find_standoff_position(closed.occupancy, query), "a mover without room gets no position");
+}
+
 int main() {
-    common_class(); zones(); padding_and_width(); placement(); ground_zone_destination();
+    common_class(); zones(); padding_and_width(); placement(); standoff(); ground_zone_destination();
     return checks.finish();
 }

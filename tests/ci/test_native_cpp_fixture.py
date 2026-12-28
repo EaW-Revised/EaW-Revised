@@ -182,6 +182,32 @@ class NativeFixtureTests(unittest.TestCase):
         self.assertIn("clang version 19.1.5", str(caught.exception))
         self.assertIn("STL1000", str(caught.exception))
 
+    def test_a_locked_program_never_fails_the_cleanup_and_other_errors_still_do(self):
+        # #8859: rmtree met WinError 5 on a fixture program that had already exited.
+        real = fixture.shutil.rmtree
+        for locked in (0, 2, 100):
+            calls = []
+
+            def rmtree(path, ignore_errors=False):
+                calls.append(ignore_errors)
+                if len(calls) <= locked:
+                    if ignore_errors:
+                        return
+                    raise PermissionError(13, "Access is denied")
+                real(path)
+            with self.subTest(locked=locked), patch.object(fixture.shutil, "rmtree", side_effect=rmtree), \
+                    patch.object(fixture.time, "sleep") as sleep:
+                with fixture.fixture_directory("eawr-fixture-cleanup-") as directory:
+                    (directory / "fixture.exe").write_bytes(b"MZ")
+                tries = len(fixture.REMOVE_DELAYS)
+                self.assertEqual(calls, [False] * min(locked + 1, tries) + [True] * (locked > tries))
+                self.assertEqual(sleep.call_count, min(locked, tries))
+                self.assertEqual(directory.exists(), locked > tries)
+            real(directory, ignore_errors=True)
+        with self.assertRaisesRegex(AssertionError, "the body"), fixture.fixture_directory("eawr-fixture-cleanup-") as directory:
+            raise AssertionError("the body")
+        self.assertFalse(directory.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,7 +50,8 @@ def load_lock(path: Path = LOCK) -> dict:
 
 
 def pe_imports(path: Path) -> list[str]:
-    """Read PE32+ import names independently of dumpbin/objdump output formatting."""
+    """Read PE32+ import names independently of dumpbin/objdump output formatting. Every record and name has to lie in the part of
+    a section that the file really holds, so a file that was cut short is refused and never looks as if it needed less."""
     data = path.read_bytes()
     def u16(offset):
         return struct.unpack_from("<H", data, offset)[0]
@@ -59,40 +60,42 @@ def pe_imports(path: Path) -> list[str]:
     try:
         pe = u32(0x3c)
         if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0" or u16(pe + 4) != 0x8664:
-            raise ValueError("shader DLL is not Windows x64 PE")
+            raise ValueError("it is not a Windows x64 program or library")
         optional = pe + 24
-        if u16(optional) != 0x20b:
-            raise ValueError("shader DLL is not PE32+")
+        # The header has to reach past the entry for late loaded imports, the last one read here.
+        if u16(optional) != 0x20b or u16(pe + 20) < 112 + 14 * 8 or u32(optional + 108) < 14:
+            raise ValueError("its header is not a complete PE32+ header")
         sections = optional + u16(pe + 20)
-        def offset(rva):
+        def place(rva, size):
             for index in range(u16(pe + 6)):
                 section = sections + index * 40
-                start, size = u32(section + 12), u32(section + 16)
-                if start <= rva < start + size:
+                start, held = u32(section + 12), u32(section + 16)
+                if start <= rva and rva + size <= start + held:
                     result = u32(section + 20) + rva - start
-                    if result >= len(data):
-                        break
-                    return result
-            raise ValueError("shader DLL RVA outside file")
-        # Delay-loaded imports would need their own closure audit. These recipes
+                    if result + size <= len(data):
+                        return result
+            raise ValueError("its import table points outside the file")
+        # Late loaded imports would need their own closure audit. These recipes
         # do not produce any; reject rather than silently ignore a future change.
-        if u32(optional + 108) <= 13 or u32(optional + 112 + 13 * 8):
-            raise ValueError("shader DLL has unsupported delay imports")
-        rva = u32(optional + 120)
+        if u32(optional + 112 + 13 * 8):
+            raise ValueError("it has late loaded imports, which are not supported here")
+        table, size = u32(optional + 120), u32(optional + 124)
+        if not table and not size:
+            return []
         imports = []
-        if rva:
-            descriptor = offset(rva)
-            for _ in range(256):
-                if not any(data[descriptor:descriptor + 20]):
-                    return sorted(set(imports))
-                name = offset(u32(descriptor + 12))
-                end = data.index(b"\0", name, min(name + 256, len(data)))
-                imports.append(data[name:end].decode("ascii").lower())
-                descriptor += 20
-            raise ValueError("shader DLL import bound exceeded")
-        return []
+        for index in range(min(size // 20, 256)):
+            record = place(table + index * 20, 20)
+            if not any(data[record:record + 20]):
+                return sorted(set(imports))
+            name = place(u32(record + 12), 1)
+            end = data.find(b"\0", name, name + 256)
+            if end <= name:
+                raise ValueError("a name in its import table has no end")
+            place(u32(record + 12), end + 1 - name)  # the section holds all of it, with the zero at its end
+            imports.append(data[name:end].decode("ascii").lower())
+        raise ValueError("its import table has no end")
     except (IndexError, struct.error, UnicodeError) as error:
-        raise ValueError("malformed shader DLL import table") from error
+        raise ValueError("it is cut short or malformed") from error
 
 
 def verify(folder: Path, lock_path: Path = LOCK) -> dict:

@@ -2,6 +2,7 @@
 
 #include "eawr/campaign/load_notes.hpp"
 #include "eawr/sim/galactic/types.hpp"
+#include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -13,12 +14,12 @@ namespace eawr::campaign {
 // Only the owned authoring copy passes here; saves and replay input stay strict.
 inline void setup_load_note(core::LoadNoteBuffer& notes, std::string_view code,
     std::string_view object, std::string_view tag, std::string authored, std::string effective,
-    core::LoadAction action = core::LoadAction::clamped) {
+    core::LoadAction action = core::LoadAction::clamped, std::string message = {}) {
     core::LoadNote note;
     note.code = code; note.object = object; note.tag = tag;
     note.classification = core::LoadCategory::unknown_degrade;
     note.authored_value = std::move(authored); note.effective_value = std::move(effective);
-    note.action = action; notes.append(std::move(note));
+    note.action = action; note.message = std::move(message); notes.append(std::move(note));
 }
 
 inline void normalize_campaign_fiscal(sim::galactic::FiscalSetup& fiscal, std::size_t planets,
@@ -38,8 +39,14 @@ inline void normalize_campaign_fiscal(sim::galactic::FiscalSetup& fiscal, std::s
     }
     const auto count = static_cast<std::int64_t>(std::max(std::size_t{1}, planets));
     const auto cap = std::clamp(fiscal.credit_cap_per_planet.raw(), std::int64_t{0}, maximum / count);
-    if (cap != fiscal.credit_cap_per_planet.raw()) setup_load_note(notes, "EAWR-LOAD-1021", campaign,
-        "Credit_Cap_Per_Planet", std::to_string(fiscal.credit_cap_per_planet.raw()), std::to_string(cap));
+    if (cap != fiscal.credit_cap_per_planet.raw()) {
+        // Written in credits, as the tag is authored, so a mod author knows what to change and to what (#12702).
+        const auto authored = units::fixed_decimal(fiscal.credit_cap_per_planet);
+        setup_load_note(notes, "EAWR-LOAD-1021", campaign, "Credit_Cap_Per_Planet", authored,
+            units::fixed_decimal(Fixed::from_raw(cap)), core::LoadAction::clamped,
+            "Credit_Cap_Per_Planet " + authored + (cap == 0 ? " is below 0" : " is too high") + "; the highest value allowed for "
+                + std::to_string(count) + " planets is " + std::to_string(maximum / count / Fixed::scale));
+    }
     fiscal.credit_cap_per_planet = Fixed::from_raw(cap);
     for (auto& player : fiscal.players) {
         const auto authored = player.positive_credit_multiplier.raw();

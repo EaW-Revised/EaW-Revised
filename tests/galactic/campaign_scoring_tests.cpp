@@ -9,11 +9,19 @@
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "workshop_mod_folder.hpp"
 
+#include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/mp_lobby_catalog.hpp"
+#include "eawr/campaign/setup.hpp"
+#include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/campaign_end_provider.hpp"
 #include "eawr/platform/campaign_scoring.hpp"
+#include "eawr/platform/campaign_service_configuration.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/units/galactic_types.hpp"
@@ -37,6 +45,8 @@
 namespace {
 using namespace galactic_test;
 namespace platform = eawr::platform;
+namespace cpn = eawr::campaign;
+namespace auth = eawr::script::authoritative;
 namespace fs = std::filesystem;
 using eawr::sim::math::Fixed;
 
@@ -68,7 +78,6 @@ function Base_Definitions()
     Sacked = {}
     Lost = {}
     Quit = {}
-    Wrapped = false
     PlanetTypeName = ""
 end
 function main() end
@@ -78,7 +87,6 @@ function Galactic_Production_End_Event(planet, object)
     local owner = planet.Get_Owner().Get_ID()
     Builds[owner] = (Builds[owner] or 0) + 1
     PlanetTypeName = planet.Get_Type().Get_Name()
-    if object.Get_Type ~= nil then Wrapped = true end
 end
 function Galactic_Unit_Destroyed_Event(object, killer)
     local owner = object.Get_Owner().Get_ID()
@@ -113,9 +121,8 @@ function Get_Game_Stat_For_Control_ID(player, control, for_tactical)
         if s == 0 then return 0 end
         if l == 0 then return s end
         return s / l
-    elseif control == "IDC_TITLE_STATIC" then
+    elseif StringCompare(control, "idc_title_static") and not StringCompare(control) then
         if Quit[pid] then return "TEXT_TITLE_QUIT" end
-        if Wrapped then return "TEXT_TITLE_WRAPPED" end
         return "TEXT_TITLE_" .. player.Get_Faction_Name() .. "_" .. PlanetTypeName
     end
     return nil
@@ -357,6 +364,113 @@ void mounted_module() {
 }
 
 
+// WGEP-132, WGP-104: a finished build passes the created object, or the type when it made none. The module answers with what
+// its handler saw: objects as the military value, types as the conquest value; the title names the object's type and owner.
+constexpr std::string_view build_argument_module = R"LUA(
+function Base_Definitions() Objects = 0 Types = 0 Seen = "none" end
+function main() end
+function Game_Mode_Starting_Event(mode, map) end
+function Galactic_Production_End_Event(planet, object)
+    if object.Get_Type == nil then
+        Types = Types + 1
+        Seen = Seen .. "|type " .. object.Get_Name()
+    else
+        Objects = Objects + 1
+        Seen = Seen .. "|object " .. object.Get_Type().Get_Name() .. " " .. object.Get_Game_Scoring_Type().Get_Name()
+            .. " " .. object.Get_Owner().Get_ID() .. " " .. tostring(object.Is_Valid())
+    end
+end
+function Get_Game_Stat_For_Control_ID(player, control, for_tactical)
+    if control == "IDC_MILITARY_EFFICIENCY_STATIC" then return Objects end
+    if control == "IDC_CONQUEST_EFFICIENCY_STATIC" then return Types end
+    if control == "IDC_KILL_EFFICIENCY_STATIC" then return 0 end
+    return Seen
+end
+)LUA";
+void builds_pass_their_object() {
+    const auto m = mount(build_argument_module, constants_xml);
+    galactic::CampaignScoreLedger ledger;
+    ledger.builds[{1, 5, 1000}] = 1;
+    ledger.builds[{1, 6, 1001}] = 1;
+    const std::vector<platform::CampaignScoringPlayer> players{{1, "Empire"}, {2, "Rebel"}};
+    const auto outcome = take(platform::evaluate_campaign_scoring(m->source, ledger, players, 1, 0, {1001}));
+    expect(outcome.has_value(), "the build argument module answers");
+    if (!outcome) return;
+    expect(outcome->efficiencies[0] == 1.0 && outcome->efficiencies[1] == 1.0,
+        "a build that made an object passes the object, one that made none passes its type");
+    expect(outcome->title_key == "none|object Test_Frigate Test_Frigate 1 true|type Test_Cruiser",
+        "the object answers its type, scoring type, owner and validity: " + outcome->title_key);
+    expect(outcome->report_count == 0 && outcome->first_report.empty(), "nothing is reported: " + outcome->first_report);
+}
+
+// The production provider tells the two apart by what the campaign's own production made: a unit, and a star base level.
+void provider_builds() {
+    const auto m = mount(build_argument_module, constants_xml);
+    const auto provider = platform::campaign_end_inputs_provider(m->catalog, std::make_shared<platform::CampaignScoringSource>(m->source));
+    auto config = production_setup();
+    for (auto& planet : config.production->planets) {
+        auto offers = std::vector<galactic::ProductionOffer>(planet.offers.begin(), planet.offers.end());
+        auto base = offers.front();
+        base.type = 1001; base.domain = galactic::ProductionDomain::space; base.kind = galactic::ProductionKind::starbase;
+        base.base_level = 2; base.population = f(0);
+        offers.push_back(base);
+        planet.offers = std::move(offers);
+    }
+    const auto home = first_planet_of(config, 1);
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto game = take(eawr::campaign::GameSession::create(config));
+        take(game.submit({{0, {1}, 1}, galactic::ProductionCommand{home, 1000, galactic::ProductionAction::buy,
+            galactic::ProductionDomain::ground, 0, {}}}));
+        take(game.submit({{0, {1}, 2}, galactic::ProductionCommand{home, 1001, galactic::ProductionAction::buy,
+            galactic::ProductionDomain::space, 0, {}}}));
+        for (int tick = 0; tick < 12; ++tick) (void)take(game.step(pool));
+        expect(game.galaxy().score_ledger().builds.size() == 2, "both builds finished");
+        galactic::CampaignResult result; result.condition.player = 1;
+        const auto inputs = take(provider(game, result, 1));
+        expect(inputs.scoring_seam.empty(), "the build events report nothing: " + inputs.scoring_seam);
+        expect(inputs.title_key == "none|object Test_Frigate Test_Frigate 1 true|type Test_Cruiser",
+            "the unit arrives as an object and the star base level as a type: " + inputs.title_key);
+    }
+}
+
+// L-60: a report of the script ends the failing call only. The other events still count, the results are answered, a results
+// call that fails has no value (never the previous control's), and the report is kept for the owner.
+void script_reports_do_not_end_the_scores() {
+    const auto m = mount(R"LUA(
+function Base_Definitions() Good = 0 end
+function main() end
+function Game_Mode_Starting_Event(mode, map) end
+function Galactic_Production_End_Event(planet, object)
+    if object.Get_Type().Get_Name() == "Test_Cruiser" then object.No_Such_Call() end
+    Good = Good + 1
+end
+function Get_Game_Stat_For_Control_ID(player, control, for_tactical)
+    if control == "IDC_CONQUEST_EFFICIENCY_STATIC" then player.No_Such_Call() end
+    if control == "IDC_TITLE_STATIC" then return "TEXT_TITLE_GOOD" end
+    return Good
+end
+)LUA", constants_xml);
+    galactic::CampaignScoreLedger ledger;
+    ledger.builds[{1, 5, 1000}] = 40; // more than one service slice
+    ledger.builds[{1, 5, 1001}] = 3;
+    const std::vector<platform::CampaignScoringPlayer> players{{1, "Empire"}, {2, "Rebel"}};
+    const auto result = platform::evaluate_campaign_scoring(m->source, ledger, players, 1);
+    expect(static_cast<bool>(result), "script reports do not end the evaluation: " + (result ? std::string() : result.error().message));
+    if (!result || !result.value()) return;
+    const auto& outcome = *result.value();
+    expect(outcome.efficiencies[0] == 40.0 && outcome.efficiencies[2] == 40.0, "every build whose handler ran to its end is counted");
+    expect(!outcome.efficiencies[1], "a results call that fails has no value, not the previous control's");
+    expect(outcome.title_key == "TEXT_TITLE_GOOD", "the title is answered after a failed control");
+    expect(outcome.report_count == 4 && outcome.first_report.find("EAWR-SCRIPT-0211") != std::string::npos,
+        "three builds and one control are reported: " + std::to_string(outcome.report_count) + " " + outcome.first_report);
+    // The script's own end (its budget is spent) leaves nothing to answer: a failure that names the reason.
+    const auto runaway = mount("function Base_Definitions() while true do end end\nfunction main() end\n", constants_xml);
+    const auto ended = platform::evaluate_campaign_scoring(runaway->source, ledger, players, 1);
+    expect(!ended && ended.error().message.find("EAWR-SCRIPT-0205") != std::string::npos,
+        "a script that ended is a failure with its reason: " + (ended ? std::string("answered") : ended.error().message));
+}
+
 // ML-31/ML-38: the manifest pins every module of the directories the scheduler searches, so the scoring module can
 // require a sibling from Miscellaneous (a mod's GalacticConquestEndings is one), whatever its file name's case.
 void sibling_admission() {
@@ -447,6 +561,231 @@ void production_provider() {
         && !absent.scoring_seam.empty(), "an unavailable module leaves the half absent with its reason");
 }
 
+// L-54, RGC-195..198: a mod's campaign results functions may answer with GameRandom draws. They reach the end screen, stay
+// in bounds and are a function of the campaign, so evaluating the same end twice gives the same numbers.
+void random_results() {
+    const auto m = mount(R"LUA(
+function Base_Definitions() end
+function main() end
+function Game_Mode_Starting_Event(mode, map) end
+function Get_Game_Stat_For_Control_ID(player, control, for_tactical)
+    if control == "IDC_TITLE_STATIC" then return "TEXT_TITLE_" .. GameRandom(4, 4) end
+    if control == "IDC_KILL_EFFICIENCY_STATIC" then return GameRandom(10, 20) end
+    return GameRandom.Get_Float()
+end
+)LUA", constants_xml);
+    const std::vector<platform::CampaignScoringPlayer> players{{1, "Rebel"}, {2, "Empire"}};
+    const auto first = platform::evaluate_campaign_scoring(m->source, {}, players, 1);
+    expect(first && first.value(), "a scoring module with random results answers at the campaign end");
+    if (!first) { std::cerr << first.error().message << '\n'; return; }
+    if (!first.value()) return;
+    const auto& values = first.value()->efficiencies;
+    expect(values[0] && *values[0] >= 0.0 && *values[0] <= 1.0 && values[1] && *values[1] >= 0.0 && *values[1] <= 1.0
+        && values[2] && *values[2] >= 10.0 && *values[2] <= 20.0, "random campaign efficiencies stay in their bounds");
+    expect(first.value()->title_key == "TEXT_TITLE_4", "equal bounds return the bound");
+    const auto again = take(platform::evaluate_campaign_scoring(m->source, {}, players, 1));
+    expect(again && again->efficiencies == values, "the same campaign end gives the same draws");
+    const auto seeded = take(platform::evaluate_campaign_scoring(m->source, {}, players, 1, 5));
+    const auto seeded_again = take(platform::evaluate_campaign_scoring(m->source, {}, players, 1, 5));
+    expect(seeded && seeded_again && seeded->efficiencies == seeded_again->efficiencies && seeded->efficiencies != values,
+        "the campaign's seed decides the draws");
+}
+
+// ---------------------------------------------------------------------------------------------
+// WGP-178: the end screen asks the campaign's resident scoring script. Its title is built from a GlobalValue another script of the
+// campaign set and from a live object, which only that script can see.
+constexpr std::string_view resident_module = R"LUA(
+function Base_Definitions() ServiceRate = 0 Asked = 0 Changes = 0 end
+function main() while true do coroutine.yield(true) end end
+function Galactic_Planet_Faction_Change(planet, new, old) Changes = Changes + 1 end
+function Player_Quit_Event(player) Quitter = player.Get_Faction_Name() end
+function Get_Game_Stat_For_Control_ID(player, control, for_tactical)
+    Asked = Asked + 1
+    GlobalValue.Set("ASKED", Asked)
+    if control == "IDC_MILITARY_EFFICIENCY_STATIC" then return Asked end
+    if control == "IDC_CONQUEST_EFFICIENCY_STATIC" then return Changes end
+    if control == "IDC_KILL_EFFICIENCY_STATIC" then return player.No_Such_Call() end
+    if Quitter then return "Quit " .. Quitter end
+    return "Line " .. GlobalValue.Get("STORYLINE") .. ", " .. Find_First_Object("Probe_World").Get_Owner().Get_Faction_Name()
+        .. ", " .. player.Get_Faction_Name() .. " " .. tostring(for_tactical)
+end
+)LUA";
+constexpr std::string_view plot_script = R"LUA(
+function Base_Definitions() ServiceRate = 0 end
+function main() GlobalValue.Set("STORYLINE", "SHADOW") while true do coroutine.yield(true) end end
+)LUA";
+
+struct ResidentCampaign {
+    std::shared_ptr<std::map<std::string, auth::Value>> registry = std::make_shared<std::map<std::string, auth::Value>>();
+    std::shared_ptr<cpn::GameSession*> live = std::make_shared<cpn::GameSession*>(nullptr);
+    std::unique_ptr<cpn::GameSession> game;
+
+    ResidentCampaign(const Mounted& mounted, const galactic::GalacticSetup& setup) {
+        galactic::story::SubPlotDef plot; plot.name = "Plot.xml"; plot.script = "Teller"; plot.owner = 1;
+        const std::vector<galactic::story::SubPlotDef> plots{plot};
+        const auto content = take(cpn::GalacticStoryScripts::load(*mounted.files, plots));
+        galactic::story::Config config;
+        config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+        cpn::GalacticStoryPlayers players;
+        players.factions = {"Alpha", "Beta"};
+        players.players = {{1, "Alpha"}, {2, "Beta"}};
+        players.planets = {{"Probe_World", first_planet_of(setup, 2)}};
+        players.campaign_name = "Test_Campaign";
+        auth::SessionConfig clock;
+        clock.seed = setup.seed; clock.galactic_clock = true; clock.tick_duration = {1, 30};
+        const auto link = std::make_shared<cpn::GalacticStoryLink>();
+        auto story = take(cpn::create_galactic_story_scheduler(*content, clock, false, players,
+            [live = live]() -> std::shared_ptr<const galactic::GalacticSnapshot> { return *live ? (*live)->galaxy().snapshot() : nullptr; },
+            [registry = registry](const std::string& name) -> std::optional<auth::Value> {
+                const auto found = registry->find(name);
+                return found == registry->end() ? std::nullopt : std::optional<auth::Value>(found->second);
+            }, link));
+        std::vector<std::string> notes;
+        take(cpn::start_galactic_story_scripts(story, *content, notes, players.campaign_name));
+        expect(notes.empty(), "the resident scoring script and the plot script start" + (notes.empty() ? std::string() : ": " + notes.front()));
+        game = std::make_unique<cpn::GameSession>(take(cpn::GameSession::create(setup)));
+        *live = game.get();
+        take(game->install_story(config, {{1, "plot.xml"}}, plots));
+        take(game->install_galactic_scripts(take(auth::ScriptScheduler::create(clock, {})), std::move(story)));
+        game->galactic_scripts()->set_story_resident_instances({content->scoring_instance()});
+        game->galactic_scripts()->set_global_value_committer([registry = registry](auth::ServiceReport& report) {
+            std::erase_if(report.commands, [&](const auth::ScriptCommand& command) {
+                if (command.verb != auth::global_value_command) return false;
+                registry->insert_or_assign(std::get<std::string>(command.arguments.at(0).data), command.arguments.at(1));
+                return true;
+            });
+        });
+        game->bind_story_scripts(content);
+        take(game->connect_story_link(link));
+    }
+    [[nodiscard]] std::string script_bytes() const { return take(game->galactic_scripts()->story_scheduler().save()); }
+};
+
+void resident_script_answers() {
+    const auto m = mount(resident_module, constants_xml, {{"Story/Teller.lua", std::string(plot_script)}});
+    const auto provider = platform::campaign_end_inputs_provider(m->catalog, std::make_shared<platform::CampaignScoringSource>(m->source));
+    const auto config = production_setup();
+    const auto foreign = first_planet_of(config, 2);
+    galactic::CampaignResult result; result.condition.player = 1;
+
+    // What the end screen did before: a fresh script told the ledger has neither the value nor the object, so it has no title.
+    const std::vector<platform::CampaignScoringPlayer> players{{1, "Alpha"}, {2, "Beta"}};
+    const auto fresh = take(platform::evaluate_campaign_scoring(m->source, {}, players, 1));
+    expect(fresh && fresh->title_key.empty() && fresh->report_count != 0, "a fresh script cannot build this title");
+
+    std::optional<std::string> title;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        ResidentCampaign asked(*m, config), quiet(*m, config);
+        const auto both = [&](const int ticks) {
+            for (int tick = 0; tick < ticks; ++tick) for (auto* campaign : {&asked, &quiet}) (void)take(campaign->game->step(pool));
+        };
+        both(5);
+        for (auto* campaign : {&asked, &quiet})
+            take(campaign->game->submit({{campaign->game->completed_tick(), {1}, 1}, galactic::DebugSetPlanetOwner{foreign, 1}}));
+        both(1); // the capture waits for the script's next service
+        // The planet was player 2's until the last step: the live galaxy answers, not the campaign's start.
+        const std::string expected = "Line SHADOW, ALPHA, ALPHA false";
+
+        for (int round = 0; round < 2; ++round) {
+            const auto inputs = take(provider(*asked.game, result, 1));
+            expect(inputs.title_key == expected, "the title has the campaign's value and its live object: " + inputs.title_key
+                + " | " + inputs.scoring_seam);
+            expect(inputs.efficiencies[0] == 1.0, "every question of one end screen starts from the campaign's own script state");
+            expect(inputs.efficiencies[1] == 1.0, "a capture the script has not heard yet is counted, once");
+            expect(!inputs.efficiencies[2], "a results call that fails has no value");
+            expect(inputs.scoring_seam.starts_with("the scoring script reported 1 time(s), first: EAWR-SCRIPT-0211"),
+                "the failed call is named: " + inputs.scoring_seam);
+            if (!title) title = inputs.title_key;
+            expect(inputs.title_key == *title, "the title is equal on 1/2/4/8 workers");
+        }
+        const auto equal = [&](const std::string_view when) {
+            expect(asked.game->state_sha256() == quiet.game->state_sha256() && asked.script_bytes() == quiet.script_bytes()
+                && !asked.registry->contains("ASKED"), "a campaign that was asked equals one that was not, " + std::string(when));
+        };
+        equal("at the end screen");
+        both(3);
+        equal("and after three more ticks");
+
+        // WGP-180: a recorded quit reaches the script with the question.
+        take(asked.game->galactic_scripts()->parent_world().record_player_quit(1));
+        expect(take(provider(*asked.game, result, 1)).title_key == "Quit ALPHA", "the recorded quit is told before the title is asked");
+    }
+
+    // A resident script that answers nothing: the ledger host is asked as before, and the reason is kept.
+    const auto silent = mount("function Base_Definitions() ServiceRate = 0 end\nfunction main() while true do coroutine.yield(true) end end\n",
+        constants_xml, {{"Story/Teller.lua", std::string(plot_script)}});
+    const eawr::platform::ThreadWorkerAdapter pool(1);
+    ResidentCampaign campaign(*silent, config);
+    for (int tick = 0; tick < 3; ++tick) (void)take(campaign.game->step(pool));
+    const auto none = take(platform::campaign_end_inputs_provider(silent->catalog,
+        std::make_shared<platform::CampaignScoringSource>(silent->source))(*campaign.game, result, 1));
+    expect(none.title_key.empty() && !none.efficiencies[0] && none.scoring_seam.starts_with("the campaign's scoring script did not answer (")
+        && none.scoring_seam.find("scoring module failed") != std::string::npos, "a script without the results function: " + none.scoring_seam);
+}
+
+// WGP-178: a resident script that ends while it is asked gives no score and the reason, also when it had answered some or all of the
+// controls before. The ledger is not told to a fresh script then: here that one would answer every control.
+void resident_script_ends() {
+    struct Case { std::string_view name, control, ending, reason; bool while_heard; };
+    const std::string exited = "scoring module failed: the scoring script has ended";
+    const std::string faulted = exited + ": EAWR-SCRIPT-0205";
+    const std::vector<Case> cases{
+        {"its own exit at the second control", "IDC_CONQUEST_EFFICIENCY_STATIC", "_ScriptExit()", exited, false},
+        {"its own exit at the last control", "IDC_TITLE_STATIC", "_ScriptExit()", exited, false},
+        {"its own exit at an event it had not heard", "", "_ScriptExit()", exited, true},
+        {"a spent budget at the second control", "IDC_CONQUEST_EFFICIENCY_STATIC", "while true do end", faulted, false},
+        {"a spent budget at the last control", "IDC_TITLE_STATIC", "while true do end", faulted, false}};
+    const auto config = production_setup();
+    const auto foreign = first_planet_of(config, 2);
+    galactic::CampaignResult result; result.condition.player = 1;
+    const eawr::platform::ThreadWorkerAdapter pool(4);
+    for (const auto& row : cases) {
+        // STORYLINE is set in the campaign only, so a fresh script would live and answer.
+        const std::string ending = "if GlobalValue.Get(\"STORYLINE\") then " + std::string(row.ending) + " end";
+        const std::string module = "function Base_Definitions() ServiceRate = 0 end\n"
+            "function main() while true do coroutine.yield(true) end end\n"
+            "function Galactic_Planet_Faction_Change(planet, new, old) " + (row.while_heard ? ending : std::string()) + " end\n"
+            "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+            "    if control == \"" + std::string(row.control) + "\" then " + ending + " end\n"
+            "    if control == \"IDC_TITLE_STATIC\" then return \"AFTER_THE_END\" end\n"
+            "    return 1\nend\n";
+        const auto m = mount(module, constants_xml, {{"Story/Teller.lua", std::string(plot_script)}});
+        const auto fresh = take(platform::evaluate_campaign_scoring(m->source, {}, std::vector<platform::CampaignScoringPlayer>{{1, "Alpha"}, {2, "Beta"}}, 1));
+        expect(fresh && fresh->title_key == "AFTER_THE_END" && fresh->efficiencies[0] == 1.0, "a fresh script would answer");
+        ResidentCampaign campaign(*m, config);
+        for (int tick = 0; tick < 3; ++tick) (void)take(campaign.game->step(pool));
+        take(campaign.game->submit({{campaign.game->completed_tick(), {1}, 1}, galactic::DebugSetPlanetOwner{foreign, 1}}));
+        (void)take(campaign.game->step(pool)); // the capture waits for the script's next service
+        const auto hash = campaign.game->state_sha256();
+        const auto script = campaign.script_bytes();
+        const auto inputs = take(platform::campaign_end_inputs_provider(m->catalog,
+            std::make_shared<platform::CampaignScoringSource>(m->source))(*campaign.game, result, 1));
+        const std::string name(row.name);
+        expect(!inputs.efficiencies[0] && !inputs.efficiencies[1] && !inputs.efficiencies[2] && inputs.title_key.empty(),
+            "a script that ended gives no score: " + name + ": '" + inputs.title_key + "'");
+        expect(inputs.scoring_seam.starts_with(row.reason), "the reason is named: " + name + ": " + inputs.scoring_seam);
+        expect(campaign.game->state_sha256() == hash && campaign.script_bytes() == script,
+            "the campaign, its script included, is as before the question: " + name);
+    }
+
+    // L-61, WST-90: an engine call that reports a script error and marks the script for exit is no such end. The call runs on, and
+    // every answer stands beside the report (a real mod's title looks up a faction that is not there).
+    const auto lookup = mount("function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+        "    if control == \"IDC_CONQUEST_EFFICIENCY_STATIC\" then Find_Player(\"NOT_A_FACTION\") return 2 end\n"
+        "    if control == \"IDC_TITLE_STATIC\" then return \"Title of \" .. GlobalValue.Get(\"STORYLINE\") end\n"
+        "    return 1\nend\n", constants_xml, {{"Story/Teller.lua", std::string(plot_script)}});
+    ResidentCampaign campaign(*lookup, config);
+    for (int tick = 0; tick < 3; ++tick) (void)take(campaign.game->step(pool));
+    const auto inputs = take(platform::campaign_end_inputs_provider(lookup->catalog,
+        std::make_shared<platform::CampaignScoringSource>(lookup->source))(*campaign.game, result, 1));
+    expect(inputs.title_key == "Title of SHADOW" && inputs.efficiencies[0] == 1.0 && inputs.efficiencies[1] == 2.0 && inputs.efficiencies[2] == 1.0
+        && inputs.scoring_seam.starts_with("the scoring script reported 1 time(s), first: EAWR-SCRIPT-0210"),
+        "a lookup of an unknown faction ends neither the call nor the script: '" + inputs.title_key + "' " + inputs.scoring_seam);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The installed module (--installed, game-data label): the authored equations (WGP-100..103) are
 // computed by the real GameScoring module and cross-checked against the documented formula.
@@ -521,18 +860,149 @@ void installed_module() {
     expect(empty && empty->title_key == "TEXT_REBEL_TITLE0" && empty->efficiencies[0] == 0.0,
         "an empty ledger gives the lowest rank and present zero efficiencies");
 }
+
+// An installed mod's own scoring script (--installed-mod <workshop id> [military value]) at the end of a campaign with builds,
+// losses and planet changes. The military value is the one the mod's own formula gives for four builds and one loss of the same
+// type; without it only the presence of every score is checked (a mod may answer with random numbers). A mod that counts may
+// also build its title from the campaign's GlobalValues and live objects, which this host does not have: there the title is
+// printed, not checked (installed_live checks it).
+int installed_mod(const std::string& id, const std::optional<double> military) {
+    const auto root = game_root();
+    if (!root) return eawr::testing::skip_installed("SKIPPED: set EAWR_EAW_GAME_ROOT\n", 77, std::cout);
+    const auto folder = workshop_mod_folder(id, *root);
+    auto layers = folder.empty() ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(folder);
+    if (layers.empty())
+        return eawr::testing::skip_installed("SKIPPED: workshop mod " + id + " is not installed on this host\n", 77, std::cout);
+    layers.emplace_back("expansion", *root / "corruption" / "Data");
+    layers.emplace_back("base", *root / "GameData" / "Data");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& layer : take(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    platform::CampaignScoringSource source;
+    source.files = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts)));
+    auto loaded = take(eawr::data::load_catalog(*source.files, eawr::data::Profile::remake));
+    source.catalog = std::make_shared<const eawr::data::Catalog>(std::move(loaded).catalog);
+    source.types = std::make_shared<const eawr::units::GalacticTypeTable>(eawr::units::galactic_type_table(*source.catalog));
+    source.campaign_name = "Installed_Mod_Scoring";
+    source.planet_types = {{11, "Test_World"}};
+    const auto priced = std::find_if(source.types->types.begin(), source.types->types.end(), [](const auto& type) {
+        return type.build_cost_credits && type.build_cost_credits->raw() > 0 && type.ai_combat_power && type.ai_combat_power->raw() > 0; });
+    expect(priced != source.types->types.end(), "the mod prices a type with combat power");
+    if (priced == source.types->types.end()) return 1;
+    // Every other priced type is built once by a third player, so the mod's own per-type build rules all run.
+    const galactic::TypeId scored = 7000;
+    source.type_names.emplace(scored, priced->name);
+    galactic::CampaignScoreLedger ledger;
+    galactic::TypeId next = scored;
+    for (const auto& type : source.types->types) {
+        if (&type == &*priced || !type.build_cost_credits || type.build_cost_credits->raw() <= 0) continue;
+        source.type_names.emplace(++next, type.name);
+        ledger.builds[{3, 11, next}] = 1;
+    }
+    ledger.builds[{1, 11, scored}] = 4;
+    ledger.deaths[{1, 2, scored}] = 1;
+    ledger.changes[{11, 2, 1}] = 1;
+    const std::vector<platform::CampaignScoringPlayer> players{{1, "Rebel"}, {2, "Empire"}, {3, "Underworld"}};
+    const auto outcome = platform::evaluate_campaign_scoring(source, ledger, players, 1);
+    expect(static_cast<bool>(outcome), "the mod's scoring script answers after " + std::to_string(ledger.builds.size())
+        + " built types: " + (outcome ? std::string() : outcome.error().message));
+    if (!outcome) return 1;
+    expect(outcome.value().has_value(), "the mod names a scoring script");
+    if (!outcome.value()) return 1;
+    const auto& scores = *outcome.value();
+    std::cout << "scores";
+    for (const auto& efficiency : scores.efficiencies) std::cout << ' ' << (efficiency ? std::to_string(*efficiency) : "absent");
+    std::cout << " title '" << scores.title_key << "' reports " << scores.report_count << " first '" << scores.first_report << "'\n";
+    for (const auto& efficiency : scores.efficiencies) expect(efficiency.has_value(), "every campaign efficiency is present");
+    if (!military) expect(!scores.title_key.empty(), "the campaign title is present");
+    if (military) expect(scores.efficiencies[0] && std::abs(*scores.efficiencies[0] - *military) < 1e-9,
+        "the mod's own military value counts the builds");
+    return 0;
+}
+
+// The end screen of a real campaign (--installed-live <workshop id, or stock> <campaign> [title start]): prepared as the viewer
+// prepares it, run for some ticks, then asked. `title_start` is what the script's own title begins with.
+int installed_live(const std::string& id, const std::string& campaign, const std::string& title_start) {
+    const auto root = game_root();
+    if (!root) return eawr::testing::skip_installed("SKIPPED: set EAWR_EAW_GAME_ROOT\n", 77, std::cout);
+    const bool stock = id == "stock";
+    const auto folder = stock ? fs::path{} : workshop_mod_folder(id, *root);
+    auto layers = folder.empty() ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(folder);
+    if (layers.empty() && !stock)
+        return eawr::testing::skip_installed("SKIPPED: workshop mod " + id + " is not installed on this host\n", 77, std::cout);
+    layers.emplace_back("expansion", *root / "corruption" / "Data");
+    layers.emplace_back("base", *root / "GameData" / "Data");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& layer : take(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts)));
+    const auto loaded = take(eawr::data::load_catalog(*files, stock ? eawr::data::Profile::foc : eawr::data::Profile::remake));
+    const auto data = take(eawr::data::galactic::load_galactic_data(*files, loaded.catalog));
+    const auto types = eawr::units::galactic_type_table(loaded.catalog);
+    const auto* source = data.campaign(campaign);
+    if (!source) throw std::runtime_error("the installed data has no campaign " + campaign);
+    const auto human_faction = cpn::local_start_faction(data, *source);
+    cpn::CampaignSetupOptions options;
+    options.seed = 42;
+    options.rules_flavour = cpn::campaign_rules_flavour(*source);
+    galactic::PlayerId human{};
+    for (const auto& faction : data.factions) {
+        const auto player = static_cast<galactic::PlayerId>(options.players.size() + 1);
+        options.players.push_back({{player, player, 0}, faction.name, true});
+        const bool local = !human_faction.empty() && faction.name == human_faction;
+        if (local) options.solo_reference_human = human = player;
+        if (!faction.is_neutral.value_or(false)) options.seats.push_back({galactic::SeatId{player}, player,
+            local ? galactic::SeatKind::human : galactic::SeatKind::ai, player - 1, true, local ? player : 0});
+    }
+    std::vector<std::string> names;
+    for (const auto& type : types.types) names.push_back(type.name);
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) options.types.push_back({options.types.size() + 1, name});
+    const auto prepared = take(platform::PreparedLiveCampaign::create(files, loaded.catalog, data, types, campaign, options,
+        "Normal_Default", true));
+    auto& game = platform::AgreedCampaignAccess::session(*prepared);
+    const eawr::platform::ThreadWorkerAdapter pool(4);
+    for (int tick = 0; tick < 150; ++tick) (void)take(game.step(pool));
+    const auto before = game.state_sha256();
+    galactic::CampaignResult result; result.condition.player = human;
+    const auto start = std::chrono::steady_clock::now();
+    const auto inputs = take(prepared->services()->campaign_end_inputs(game, result, human));
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    std::cout << campaign << " as " << human_faction << ": title '" << inputs.title_key << "' scores";
+    for (const auto& efficiency : inputs.efficiencies) std::cout << ' ' << (efficiency ? std::to_string(*efficiency) : "absent");
+    std::cout << " note '" << inputs.scoring_seam << "' in " << spent << " ms\n";
+    expect(!inputs.title_key.empty() && inputs.title_key.starts_with(title_start), "the script's own title is there: " + inputs.title_key);
+    for (const auto& efficiency : inputs.efficiencies) expect(efficiency.has_value(), "every campaign efficiency is present");
+    // A mod's own calls may report (a faction name it made up, before any planet changed hands); the stock script has none.
+    if (stock) expect(inputs.scoring_seam.empty(), "the resident script answers without a report: " + inputs.scoring_seam);
+    expect(game.state_sha256() == before, "the question leaves the campaign unchanged");
+    const auto again = take(prepared->services()->campaign_end_inputs(game, result, human));
+    expect(again.title_key == inputs.title_key && again.efficiencies == inputs.efficiencies, "asked again, the script answers the same");
+    (void)take(game.step(pool));
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc > 1 && std::string_view(argv[1]) == "--installed") {
             installed_module();
+        } else if (argc > 2 && std::string_view(argv[1]) == "--installed-mod") {
+            const auto code = installed_mod(argv[2], argc > 3 ? std::optional<double>(std::stod(argv[3])) : std::nullopt);
+            if (code == 77) return code;
+        } else if (argc > 3 && std::string_view(argv[1]) == "--installed-live") {
+            const auto code = installed_live(argv[2], argv[3], argc > 4 ? argv[4] : "");
+            if (code == 77) return code;
         } else {
             ledger_encoding();
             session_producers();
             mounted_module();
+            builds_pass_their_object();
+            provider_builds();
+            script_reports_do_not_end_the_scores();
             sibling_admission();
             production_provider();
+            random_results();
+            resident_script_answers();
+            resident_script_ends();
         }
     } catch (const std::exception& error) {
         std::cerr << "campaign scoring checks threw: " << error.what() << '\n';

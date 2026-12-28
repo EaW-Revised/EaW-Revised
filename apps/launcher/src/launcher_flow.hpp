@@ -35,6 +35,8 @@ inline constexpr const char* kGodotExecutableName = "godot.linuxbsd.editor.x86_6
 // --eawr-engine-unverified and shows the warning (or fails a test/gate run).
 inline constexpr const char* kEngineUnpatchedCode = "EAWR-ENGINE-UNPATCHED";
 
+struct ErrorReport;   // error_report.hpp
+
 struct Options {
     std::optional<fs::path> game_root;     // --game-root, else EAWR_EAW_GAME_ROOT
     std::optional<fs::path> godot;         // --godot, else EAWR_GODOT_EXECUTABLE
@@ -44,7 +46,7 @@ struct Options {
     fs::path launcher_dir;                 // the folder holding the launcher exe
     bool allow_unknown_build = false;      // --allow-unknown-build: passed to the viewer as --eawr-allow-unknown-build
     bool no_fog = false;                   // --no-fog: passed to the viewer as --eawr-no-fog (a profile's launch.no_fog does the same)
-    std::optional<bool> safe_render_thread;       // Explicit CLI mode: --render-thread safe|separate; --safe-render-thread aliases Safe
+    bool render_thread_ignored = false;    // --safe-render-thread or --render-thread, from an old shortcut: read and ignored (#5255)
     std::optional<fs::path> steam_patches; // --steam-patches: the Steam install whose patch another edition may use; remembered
     std::string game_data;                 // --game-data installed|shared|steam-patch, for a start without a profile's own choice
     bool choose_game = false;              // --choose-game (or Shift held): ask even if a choice is saved
@@ -55,7 +57,9 @@ struct Options {
     bool instance_auto = false;            // --instance auto: win_main claims the lowest free id >= 2 and sets `instance`
     std::optional<std::string> profile;    // --profile <id>: start this mod profile directly, no manager
     std::optional<int> quit_after;         // --godot-quit-after N
+    std::vector<std::wstring> steam_mods;  // with --mods: the STEAMMOD= / MODPATH= arguments, in order, for the manager
     std::vector<std::wstring> extra;       // everything else, and anything after "--", goes to the viewer
+    fs::path report_folder;                // EAWR_REPORT_FOLDER: where an error dialog's report zip goes; empty = the desktop
     std::string error;                     // a malformed command line (readable)
 };
 
@@ -91,10 +95,15 @@ class Ui {
 public:
     virtual ~Ui() = default;
     virtual void show_error(const std::string& title, const std::string& message_utf8) = 0;
+    // The error with its logs. Default: show_error with the whole text, the log paths in it.
+    virtual void show_report(const ErrorReport& report);
     struct Pick {
         enum class Kind { install, browse, cancel } kind = Kind::cancel;
         std::size_t index = 0;
     };
+    // A question with two buttons; nullopt when it cannot be asked (no window), so the caller shows its error instead.
+    virtual std::optional<bool> ask(const std::string& title, const std::string& message_utf8, const std::string& yes,
+                                    const std::string& no);
     // `installs` may be empty (nothing found); the player may Browse or cancel. `heading` explains why.
     virtual Pick pick_install(const std::vector<Install>& installs, const std::string& heading_utf8) = 0;
     // A folder picker; nullopt when cancelled.

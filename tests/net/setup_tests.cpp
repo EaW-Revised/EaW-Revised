@@ -1,5 +1,6 @@
 #include "setup_test_support.hpp"
 #include "fake_transport.hpp"
+#include "eawr/net/match_ping.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/units/unit_tables.hpp"
 
@@ -71,7 +72,12 @@ struct Pair {
     void refused() {
         for (unsigned i = 0; i < 100; ++i) {
             round(false);
-            if (host.refusal() && client.refusal()) return;
+            if (host.refusal() && client.refusal()) {
+                // The room ends the attempt and tells both players over these streams.
+                expect(host_transport.link(1) == net::LinkState::open && client_transport.link(0) == net::LinkState::open,
+                    "a setup refusal keeps both players connected");
+                return;
+            }
         }
         throw std::runtime_error("refusal did not reach both peers");
     }
@@ -640,6 +646,17 @@ void buffered_offer(const std::filesystem::path& directory) {
     expect(!non_offer.client.receive_offer({0, {net::setup_start_kind}}) && non_offer.builds == 0,
         "non-offer buffered frame reports an error without building");
 }
+// Chat and pings (#9382) of a peer that already started reach a setup that is still running: dropped, no error.
+void early_match_messages(const std::filesystem::path& directory) {
+    Pair pair(directory);
+    const std::vector<std::uint8_t> chat{net::match_chat_request_kind, 0, 2, 0, 'g', 'g'};
+    const auto ping = net::match_ping_request({net::MatchPingTarget::planet, 1, {}});
+    pair.network.deliver(1, 0, chat);
+    pair.network.deliver(1, 0, ping);
+    pair.ready();
+    auto host = require(pair.host.take_result()), client = require(pair.client.take_result());
+    expect(host.adapter().state_hash() == client.adapter().state_hash(), "early chat and pings leave the setup alone");
+}
 void bad_frames(const std::filesystem::path& directory) {
     for (unsigned fault = 0; fault < 3; ++fault) {
         Pair pair(directory / std::to_string(fault));
@@ -684,7 +701,7 @@ int main(int argc, char** argv) {
         encoding(); battle_domains(); recovery_policy_encoding(); disabled_recovery_presets(directory / "disabled-recovery"); text_contracts(); runtime_maximum_lead(); runtime_departure(directory / "departure"); agreement(directory / "agreement"); identity_refusals(directory / "identity");
         sandbox_policy_refusal(directory / "sandbox-policy"); divergence(directory / "divergence"); preview_start(directory / "preview"); credential_start_gate(directory / "credential-gate");
         session_policy(directory / "policy"); provider_failure(directory / "provider");
-        buffered_offer(directory / "buffer"); bad_frames(directory / "bad");
+        buffered_offer(directory / "buffer"); early_match_messages(directory / "early"); bad_frames(directory / "bad");
         std::cout << "setup contracts passed: canonical SKSU, eight domains/build, refusal, preview/start, tick zero and battle\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

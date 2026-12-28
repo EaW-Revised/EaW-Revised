@@ -21,6 +21,14 @@ void put_ability_lock(std::vector<AbilityTypeLock>& locks, AbilityTypeLock row) 
     if (at != locks.end() && key(*at) == key(row)) at->locked = row.locked;
     else locks.insert(at, std::move(row));
 }
+// WST-43: one row per player, ascending. A row for every player (0) replaces all the others.
+void put_reinforcement_block(std::vector<ReinforcementBlock>& blocks, const ReinforcementBlock row) {
+    if (row.player == 0) blocks.clear();
+    const auto at = std::lower_bound(blocks.begin(), blocks.end(), row.player,
+        [](const auto& left, const Player player) { return left.player < player; });
+    if (at != blocks.end() && at->player == row.player) at->blocked = row.blocked;
+    else blocks.insert(at, row);
+}
 using math::Fixed;
 
 core::Result<void> ok() { return core::Result<void>::success(); }
@@ -89,7 +97,7 @@ constexpr std::string_view known_rewards[] = {
 
 enum class Kind : std::uint8_t { trigger, elapsed, flag, tech, click, open_corruption, ai_notification, speech_done, generic, black_market,
     sabotage, corruption_changed, corruption_complete, corruption_failed, victory, mission_lost, win, lose, conquer, conquer_count, destroy, destroy_base, defeat_hero,
-    enter, move_hero, land_on, deploy, fleet_bounced, invasion_bounced, construct, construct_level, tactical_destroy, check_destroyed, select_planet, movie_done, space_tactical, tactical, pending };
+    enter, move_hero, land_on, deploy, fleet_bounced, invasion_bounced, planet_destroyed, construct, construct_level, tactical_destroy, check_destroyed, select_planet, movie_done, space_tactical, accumulate, tactical, pending };
 
 Kind kind_of(std::string_view type) noexcept {
     if (type == "STORY_TRIGGER") return Kind::trigger;
@@ -119,10 +127,12 @@ Kind kind_of(std::string_view type) noexcept {
     if (type == "STORY_DEFEAT_HERO") return Kind::defeat_hero; // WST-35
     if (type == "STORY_CONSTRUCT") return Kind::construct; // WST-33
     if (type == "STORY_CONSTRUCT_LEVEL") return Kind::construct_level;
+    if (type == "STORY_ACCUMULATE") return Kind::accumulate; // WST-33
     if (type == "STORY_ENTER") return Kind::enter; // WST-31
     if (type == "STORY_MOVE") return Kind::move_hero;
     if (type == "STORY_FLEET_BOUNCED") return Kind::fleet_bounced;
     if (type == "STORY_INVASION_BOUNCED") return Kind::invasion_bounced;
+    if (type == "STORY_PLANET_DESTROYED") return Kind::planet_destroyed;
     if (type == "STORY_LAND_ON") return Kind::land_on; // WST-31, WST-118
     if (type == "STORY_DEPLOY") return Kind::deploy;
     if (type == "STORY_SELECT_PLANET") return Kind::select_planet; // WST-38
@@ -262,6 +272,7 @@ bool tactical_event_type(std::string_view type) noexcept {
 }
 // LINK_TACTICAL belongs to the session (WST-44, WST-116); SET_TACTICAL_MAP waits for land battles.
 bool tactical_reward_type(std::string_view reward) noexcept { return reward == "SET_TACTICAL_MAP"; }
+bool reward_tells_at_once(std::string_view reward) noexcept { return reward != "INVADE_PLANET"; }
 
 struct Engine::Impl {
     Config config;
@@ -277,9 +288,19 @@ struct Engine::Impl {
     std::vector<ScriptCall> script_calls;
     std::vector<Refusal> unavailable, diagnostics;
     int reset_depth{};
+    // WST-20: the place in the original's order of each queued reward record and of each event that came alive or stopped being
+    // alive, and the places of the rewards that run now, the innermost last. The original runs a reward at its trigger, so the place
+    // of what happens inside a reward is that reward's place and a number of its own. A record keeps its place however late it runs here.
+    using Place = std::vector<std::uint64_t>;
+    std::uint64_t order{};
+    std::map<std::uint64_t, Place> record_order;                            // trigger sequence -> place
+    struct Turn { Place place; bool woke{}; };
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<Turn>> turns; // event -> its turns
+    std::vector<Place> running_rewards;
     std::map<std::pair<std::size_t, std::size_t>, EventDef> originals; // WST-56: an edited event as loaded
     mutable std::string digest_cache;
     mutable bool digest_dirty{true};
+    std::uint64_t extra_text_revision{}; // bumped when a Lua edit changes an event's extra dialog lines
     std::uint64_t listener_revision{}; // bumped when an Event_Param edit can change which components the click events name
 
     void diagnose(std::size_t s, std::size_t e, std::string what, std::string reason) {
@@ -291,12 +312,39 @@ struct Engine::Impl {
         return at->second;
     }
     [[nodiscard]] bool eligible(std::size_t s, std::size_t e) const {
-        const auto& sub = state.subplots[s];
-        const auto& es = sub.events[e];
-        return sub.active && es.active && !es.triggered && !es.disabled
-            && (config.solo || config.untagged_events_fire || defs[s].events[e].multiplayer); // WST-14, WST-D1
+        return alive(s, e)
+            && (config.solo || config.untagged_events_fire || defs[s].events[e].multiplayer) // WST-14, WST-D1
+            && !woke_after_running_reward(s, e); // WST-20
     }
     void touch() noexcept { digest_dirty = true; }
+    [[nodiscard]] bool alive(std::size_t s, std::size_t e) const {
+        const auto& es = state.subplots[s].events[e];
+        return state.subplots[s].active && es.active && !es.triggered && !es.disabled;
+    }
+    [[nodiscard]] Place next_place() {
+        auto place = running_rewards.empty() ? Place{} : running_rewards.back();
+        place.push_back(++order);
+        return place;
+    }
+    // Whether the place comes after the whole of a reward, not before it or inside it.
+    [[nodiscard]] static bool follows(const Place& place, const Place& reward) {
+        const auto [at, own] = std::mismatch(place.begin(), place.end(), reward.begin(), reward.end());
+        return own != reward.end() && at != place.end() && *at > *own;
+    }
+    // A turn while no reward waits is no news to any later one.
+    void turn(std::size_t s, std::size_t e, const bool lives) { if (!record_order.empty()) turns[{s, e}].push_back({next_place(), lives}); }
+    void woke(std::size_t s, std::size_t e) { turn(s, e, true); }
+    // Whether the event was not alive yet when a reward that runs now was given: its first turn after that reward is a waking. One
+    // that was alive then hears the reward, also when it has fired and armed itself again before the reward ran.
+    [[nodiscard]] bool woke_after_running_reward(std::size_t s, std::size_t e) const {
+        if (running_rewards.empty()) return false;
+        const auto at = turns.find({s, e});
+        return at != turns.end() && std::any_of(running_rewards.begin(), running_rewards.end(), [&](const Place& reward) {
+            const Turn* next = nullptr;
+            for (const auto& row : at->second) if (follows(row.place, reward) && (!next || row.place < next->place)) next = &row;
+            return next && next->woke;
+        });
+    }
     // WST-32/34/35 counters (State::counters): sparse rows, sorted by (sub-plot, event).
     [[nodiscard]] std::vector<EventCounter>::iterator counter_at(std::size_t s, std::size_t e) {
         const std::pair<std::string_view, std::string_view> key{defs[s].name, defs[s].events[e].name};
@@ -342,17 +390,25 @@ struct Engine::Impl {
         reset_counters(es);
         drop_counter(s, e);
         if (index[s][e].kind == Kind::trigger) es.active = false; // fires again per activation by its prerequisites
-        else { es.active = true; es.start = state.now; }
+        else { es.active = true; es.start = state.now; woke(s, e); }
     }
     // WST-26: a reset event is active again only when it has no prerequisites.
     void reset_event(std::size_t s, std::size_t e) {
         touch();
         auto& es = state.subplots[s].events[e];
+        const bool was_alive = alive(s, e);
         es.triggered = false;
         reset_counters(es);
         drop_counter(s, e);
         es.active = !index[s][e].declared_prereqs;
         es.start = state.now;
+        if (alive(s, e) != was_alive) turn(s, e, !was_alive);
+    }
+    void switch_event(std::size_t s, std::size_t e, bool disabled) {
+        auto& es = state.subplots[s].events[e];
+        const bool was_alive = alive(s, e);
+        es.disabled = disabled;
+        if (alive(s, e) != was_alive) turn(s, e, !was_alive);
     }
 
     // Sub-plot switch shared by STORY_ELEMENT and Lua Activate (WST-26): clocks of waiting elapsed events start now.
@@ -360,6 +416,7 @@ struct Engine::Impl {
         auto& sub = state.subplots[target];
         if (sub.active) return;
         sub.active = true; touch();
+        for (std::size_t j = 0; j < sub.events.size(); ++j) woke(target, j);
         for (std::size_t j = 0; j < sub.events.size(); ++j)
             if (index[target][j].kind == Kind::elapsed && sub.events[j].active && !sub.events[j].triggered)
                 reset_counters(sub.events[j]);
@@ -375,6 +432,8 @@ struct Engine::Impl {
         return state.edits.back();
     }
     core::Result<void> apply_edit(const EventEdit& row);
+    // Refuses saved waiting rewards that this engine, whose last trigger was `triggered`, cannot have left.
+    [[nodiscard]] core::Result<void> check_waiting(const Waiting& waiting, std::uint64_t triggered) const;
     void revert_edits() {
         for (const auto& [key, original] : originals) defs[key.first].events[key.second] = original;
         originals.clear();
@@ -418,6 +477,7 @@ core::Result<void> Engine::Impl::activate(std::size_t s, std::size_t e, int dept
                 return state.subplots[s].events[p].triggered; })) continue;
         touch();
         es.active = true; es.start = state.now;
+        woke(s, e);
         if (index[s][e].kind == Kind::trigger) return trigger(s, e, false, depth); // recursive, same frame
         reset_counters(es); // elapsed clocks start on activation
         return ok();
@@ -445,6 +505,7 @@ core::Result<void> Engine::Impl::trigger(std::size_t s, std::size_t e, bool forc
     // (3) The sub-plot Lua callback runs before the reward (WST-20, WST-55); the host takes the request.
     if (!defs[s].script.empty())
         script_calls.push_back({s, def.authored_name.empty() ? def.name : def.authored_name});
+    if (alive(s, e)) turn(s, e, false);
     es.triggered = true; touch(); // (4)
     drop_counter(s, e); // a fired event counts no more (a perpetual one starts again from zero, WST-22)
     if (index[s][e].kind == Kind::space_tactical && !first(def.params[0]).empty()) // WST-35: the plot the starting battle loads
@@ -469,6 +530,7 @@ core::Result<void> Engine::Impl::reward(std::size_t s, std::size_t e, int depth)
     if (!rewarded && def.dialog.empty()) return ok();
     Triggered record;
     record.sequence = ++state.sequence;
+    record_order[record.sequence] = next_place();
     record.owner = defs[s].owner; record.subplot = defs[s].name; record.event = def.name;
     record.dialog = def.dialog; record.tag = def.tag; record.variable = def.variable;
     for (const auto& row : state.edits)
@@ -525,7 +587,7 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         bool found{};
         for (const auto other : subplot_walk) {
             if (other != s && !everywhere) continue;
-            if (const auto at = find_event(other, first(p[0]))) { state.subplots[other].events[*at].disabled = disable; found = true; }
+            if (const auto at = find_event(other, first(p[0]))) { switch_event(other, *at, disable); found = true; }
         }
         if (!found) diagnose(s, e, type, "unknown event " + first(p[0]));
         return ok();
@@ -542,7 +604,7 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
             if (defs[s].events[j].branch == branch) members.push_back(j);
         if (type == "DISABLE_BRANCH") {
             const bool disable = leading_integer(p[1]) != 0;
-            for (const auto j : members) state.subplots[s].events[j].disabled = disable;
+            for (const auto j : members) switch_event(s, j, disable);
             return ok();
         }
         if (reset_depth >= max_branch_reset_depth) { // WST-24
@@ -611,7 +673,7 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         return ok();
     }
     // WST-43: (1 faction, 2 on/off) from a galactic plot: the original keeps the faction on a list its retreat coordinators
-    // read in every battle until the reward runs again with 0. A battle's own plot changes its battle instead.
+    // read, and empties that list when a battle loads (clear_retreat_blocks). A battle's own plot changes its battle instead.
     if (type == "DISABLE_RETREAT" && !config.tactical_plot) {
         if (p[0].empty() || p[1].empty()) { diagnose(s, e, type, "needs a faction and a flag: nothing happens"); return ok(); }
         const auto at = config.factions.find(upper(first(p[0])));
@@ -621,6 +683,24 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         const bool present = row != blocked.end() && *row == at->second;
         if (leading_integer(p[1]) != 0) { if (!present) blocked.insert(row, at->second); }
         else if (present) blocked.erase(row);
+        return ok();
+    }
+    // WST-43: (1 flag, 2 optional faction, none = every player). The original keeps the flag on the player until the reward runs
+    // again, whichever mode ran it. A battle's own plot also changes its running battle (StoryBattleRuntime).
+    if (type == "DISABLE_REINFORCEMENTS") {
+        if (first(p[0]).empty()) { diagnose(s, e, type, "needs a flag: nothing happens"); return ok(); }
+        ReinforcementBlock row{0, leading_integer(p[0]) != 0};
+        if (const auto faction = upper(first(p[1])); !faction.empty()) {
+            const auto at = config.factions.find(faction);
+            if (at == config.factions.end()) { diagnose(s, e, type, "no player of faction " + first(p[1])); return ok(); }
+            row.player = at->second;
+        }
+        put_reinforcement_block(state.reinforcement_blocks, row);
+        return ok();
+    }
+    // WST-42: (1 flag, empty or 0 = off) one switch that stays until the reward runs again or a land battle loads.
+    if (type == "ENABLE_FOW") {
+        state.fog_off = leading_integer(p[0]) == 0;
         return ok();
     }
     handled = false; // everything else belongs to the owning service (part 2)
@@ -889,8 +969,14 @@ bool Engine::Impl::count_down_type(std::size_t s, std::size_t e, const std::vect
 // (Event_Param3, relative to the sub-plot's owner, applied to the planet's owner). A starbase also sends its base
 // level (STORY_CONSTRUCT_LEVEL): the planet list (empty = any), a level at or above Event_Param2 (default 1) and a base
 // kind that matches Event_Param3 (absent = either). Both notices reach every plot (RGC-91); ground base levels are not
-// announced.
+// announced. A credit change (STORY_ACCUMULATE) carries the owning player's whole balance: it is compared with Event_Param1
+// under the flag comparisons (Event_Param2, WST-27) and keeps no count.
 core::Result<void> Engine::Impl::dispatch_economy(std::optional<Player> player, const EconomyNotice& notice) {
+    if (notice.kind == Economy::credits)
+        return dispatch_counting(player, Kind::accumulate, [&](std::size_t s, std::size_t e) {
+            const auto& p = defs[s].events[e].params;
+            return compare(notice.value, integer(p[0], 0), first(p[1]));
+        });
     if (notice.kind == Economy::construct_level)
         return dispatch_counting(player, Kind::construct_level, [&](std::size_t s, std::size_t e) {
             const auto& p = defs[s].events[e].params;
@@ -904,21 +990,20 @@ core::Result<void> Engine::Impl::dispatch_economy(std::optional<Player> player, 
 }
 
 // WST-31: a fleet linking to a planet's orbit (STORY_ENTER), bounced off a planet (STORY_FLEET_BOUNCED) or a refused
-// invasion (STORY_INVASION_BOUNCED) share one test: the planet list (empty = any), the owner filter (Event_Param2,
+// invasion (STORY_INVASION_BOUNCED) share one test. Without a planet list only stealth is read: the event fires unless the fleet
+// is a stealth fleet and Event_Param5 does not allow stealth. With one: the planet must be named, the owner filter (Event_Param2,
 // relative to the sub-plot's owner, applied to the fleet's owner), every required type (Event_Param3) inside the fleet,
 // exclusive (Event_Param6: the unflattened member count equals the number of required types), and, with no required
 // types, a stealth fleet passes only when Event_Param5 allows stealth. The orbit-type list (Event_Param4) and the raid
 // flag (Event_Param7) need data the session does not supply: an event that uses them is refused with one diagnostic
 // and never matches.
 // WST-31: STORY_MOVE is sent once per hero (named or generic) in an arriving fleet or in its transports, STORY_DEPLOY once
-// per hero that lands (WST-118): the hero list (Event_Param1) and the planet list (Event_Param2) both match, an empty list
-// matching anything. There is no owner filter. A notice with no hero name matches only events with an empty hero list.
+// per hero that lands (WST-118): the hero list (Event_Param1) and the planet list (Event_Param2) both match, so an event that
+// leaves either list empty never fires. There is no owner filter.
 core::Result<void> Engine::Impl::dispatch_move(std::optional<Player> player, const TravelNotice& notice, const Kind kind) {
     return dispatch_counting(player, kind, [&](std::size_t s, std::size_t e) {
         const auto& p = defs[s].events[e].params;
-        if (!planet_listed(p[1], notice.planet)) return false;
-        if (p[0].empty()) return true;
-        if (!notice.hero) return false;
+        if (!notice.hero || p[1].empty() || !planet_listed(p[1], notice.planet)) return false;
         const auto hero = upper(*notice.hero);
         return std::any_of(p[0].begin(), p[0].end(), [&](const auto& name) { return upper(name) == hero; });
     });
@@ -933,15 +1018,23 @@ core::Result<void> Engine::Impl::dispatch_travel(std::optional<Player> player, c
     case Travel::land: kind = Kind::land_on; break; // WST-118: the landing transport's fleet as the fleet
     case Travel::fleet_bounced: kind = Kind::fleet_bounced; break;
     case Travel::invasion_bounced: kind = Kind::invasion_bounced; break;
-    default: return ok(); // planet-destroyed waits for a later batch
+    case Travel::planet_destroyed: // WST-31: only the planet is tested; no fleet is involved, so the fleet parameters are not read
+        return dispatch_counting(player, Kind::planet_destroyed, [&](std::size_t s, std::size_t e) {
+            return planet_listed(defs[s].events[e].params[0], notice.planet);
+        });
+    default: return ok();
     }
     return dispatch_counting(player, kind, [&](std::size_t s, std::size_t e) {
         const auto& p = defs[s].events[e].params;
-        if (!planet_listed(p[0], notice.planet) || !filter_passes(p[1], relation(defs[s].owner, notice.fleet.owner))) return false;
-        if (!p[3].empty() || integer(p[6], 0) != 0) {
+        const bool fleet = !notice.fleet.absent; // WGCH-134: with no fleet only the planet and the orbit list are read
+        const bool seen = !fleet || !notice.fleet.stealth || integer(p[4], 0) != 0;
+        if (p[0].empty()) return seen; // no planet list: nothing else is read
+        if (!planet_listed(p[0], notice.planet) || (fleet && !filter_passes(p[1], relation(defs[s].owner, notice.fleet.owner)))) return false;
+        if (!p[3].empty() || (fleet && integer(p[6], 0) != 0)) {
             diagnose_once(s, e, defs[s].events[e].type, "the orbit-type list or the raid flag needs data the session does not supply yet: the event never matches");
             return false;
         }
+        if (!fleet) return true;
         std::vector<std::string> have;
         for (const auto& type : notice.fleet.types) have.push_back(upper(type));
         for (const auto& wanted : p[2])
@@ -950,7 +1043,7 @@ core::Result<void> Engine::Impl::dispatch_travel(std::optional<Player> player, c
             const auto direct = notice.fleet.direct_members ? notice.fleet.direct_members : notice.fleet.types.size();
             if (direct != p[2].size()) return false;
         }
-        return !p[2].empty() || !notice.fleet.stealth || integer(p[4], 0) != 0;
+        return !p[2].empty() || seen;
     });
 }
 
@@ -1053,10 +1146,10 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
                 never_fires(std::string(land_battle_refusal));
             else if (index.kind == Kind::construct_level && !def.params[2].empty() && domain_of(def.params[2]) == Domain::ground)
                 never_fires("evaluated, but only starbase completions send a base level: a ground base level is not announced yet and the event cannot fire");
-            else if (index.kind == Kind::destroy_base)
-                never_fires("evaluated, but the session emits no starbase-loss notice yet: the event cannot fire");
+            else if (index.kind == Kind::destroy_base && !def.params[1].empty() && domain_of(def.params[1]) == Domain::ground)
+                never_fires("evaluated, but only a lost starbase is announced: a ground base is not and the event cannot fire");
             else if (index.kind == Kind::pending)
-                never_fires("no evaluator yet (the story engine evaluates STORY_TRIGGER, STORY_ELAPSED, STORY_FLAG, STORY_TECH_LEVEL, STORY_CLICK_GUI, STORY_OPEN_CORRUPTION, STORY_AI_NOTIFICATION, STORY_SPEECH_DONE, STORY_GENERIC, STORY_BUY_BLACK_MARKET, STORY_GALACTIC_SABOTAGE, STORY_CORRUPTION_CHANGED, STORY_CORRUPTION_TACTICAL_COMPLETE, STORY_CORRUPTION_TACTICAL_FAILED, STORY_VICTORY, STORY_MISSION_LOST, STORY_WIN_BATTLES, STORY_LOSE_BATTLES, STORY_CONQUER, STORY_CONQUER_COUNT, STORY_DESTROY, STORY_TACTICAL_DESTROY, STORY_DESTROY_BASE, STORY_DEFEAT_HERO, STORY_ENTER, STORY_MOVE, STORY_FLEET_BOUNCED, STORY_INVASION_BOUNCED, STORY_MOVIE_DONE, STORY_SPACE_TACTICAL, STORY_CONSTRUCT and STORY_CONSTRUCT_LEVEL)");
+                never_fires("no evaluator yet (the story engine evaluates STORY_TRIGGER, STORY_ELAPSED, STORY_FLAG, STORY_TECH_LEVEL, STORY_CLICK_GUI, STORY_OPEN_CORRUPTION, STORY_AI_NOTIFICATION, STORY_SPEECH_DONE, STORY_GENERIC, STORY_BUY_BLACK_MARKET, STORY_GALACTIC_SABOTAGE, STORY_CORRUPTION_CHANGED, STORY_CORRUPTION_TACTICAL_COMPLETE, STORY_CORRUPTION_TACTICAL_FAILED, STORY_VICTORY, STORY_MISSION_LOST, STORY_WIN_BATTLES, STORY_LOSE_BATTLES, STORY_CONQUER, STORY_CONQUER_COUNT, STORY_DESTROY, STORY_TACTICAL_DESTROY, STORY_DESTROY_BASE, STORY_DEFEAT_HERO, STORY_ENTER, STORY_MOVE, STORY_FLEET_BOUNCED, STORY_INVASION_BOUNCED, STORY_PLANET_DESTROYED, STORY_MOVIE_DONE, STORY_SPACE_TACTICAL, STORY_CONSTRUCT, STORY_CONSTRUCT_LEVEL and STORY_ACCUMULATE)");
             if (tactical_reward_type(def.reward_type))
                 impl->unavailable.push_back({defs[s].owner, defs[s].name, def.name, def.reward_type, std::string(land_battle_refusal), false});
             else if (!def.reward_type.empty() && std::find(std::begin(known_rewards), std::end(known_rewards), def.reward_type) == std::end(known_rewards))
@@ -1084,7 +1177,7 @@ core::Result<void> Engine::notify(std::optional<Player> player, const Payload& p
     if (const auto* economy = std::get_if<EconomyNotice>(&payload); economy && economy->kind == Economy::tech_level) // WST-33
         return impl_->dispatch_tech(player, economy->value);
     if (const auto* economy = std::get_if<EconomyNotice>(&payload);
-        economy && (economy->kind == Economy::construct || economy->kind == Economy::construct_level)) // WST-33
+        economy && (economy->kind == Economy::construct || economy->kind == Economy::construct_level || economy->kind == Economy::credits)) // WST-33
         return impl_->dispatch_economy(player, *economy);
     if (const auto* text = std::get_if<TextNotice>(&payload); text && text->kind == Text::open_corruption)
         return impl_->dispatch_click(player, text->text, Kind::open_corruption);
@@ -1122,7 +1215,7 @@ core::Result<void> Engine::notify(std::optional<Player> player, const Payload& p
             return std::all_of(wanted.begin(), wanted.end(), [](const auto& name) { return name.empty(); }) || std::any_of(wanted.begin(), wanted.end(), [&](const auto& name) { return upper(name) == planet; });
         });
     }
-    return ok(); // WST-31, 33 (except tech), 36..39 evaluators arrive with the next batches; the walk names each seam
+    return ok(); // WST-31, 36..39 evaluators arrive with the next batches; the walk names each seam
 }
 
 core::Result<void> Engine::service(Fixed time, bool paused) {
@@ -1149,6 +1242,13 @@ core::Result<void> Engine::service_destroyed(const ForceQuery& battle) {
 }
 
 std::uint64_t Engine::click_listener_revision() const noexcept { return impl_->listener_revision; }
+std::vector<ExtraText> Engine::extra_texts() const {
+    std::vector<ExtraText> result;
+    for (const auto& row : impl_->state.edits)
+        if (!row.dialog_text.empty()) result.push_back({row.subplot, row.event, row.dialog_text});
+    return result;
+}
+std::uint64_t Engine::extra_text_revision() const noexcept { return impl_->extra_text_revision; }
 // #5857: every component name a STORY_CLICK_GUI event of any sub-plot, owner or state lists. Definition-wide on purpose:
 // a plot that switches on later must hear the click that comes after it, and the set then changes only by an edit.
 std::vector<std::string> Engine::click_listeners() const {
@@ -1189,6 +1289,17 @@ std::optional<SpeechLine> Engine::finish_speech(const std::uint64_t line) {
     return finished;
 }
 const SpeechQueue& Engine::speech() const noexcept { return impl_->state.speech; }
+void Engine::start_movie(const std::uint64_t sequence) {
+    impl_->state.movie = sequence;
+    impl_->touch();
+}
+bool Engine::finish_movie(const std::uint64_t movie) {
+    if (movie == 0 || impl_->state.movie != movie) return false;
+    impl_->state.movie = 0;
+    impl_->touch();
+    return true;
+}
+std::uint64_t Engine::movie() const noexcept { return impl_->state.movie; }
 // WST-46: the trigger TRIGGER_EVENT makes, for one event of one sub-plot: refused only when the event is disabled.
 core::Result<bool> Engine::force_trigger(const std::string_view subplot, const std::string_view event) {
     const auto s = impl_->find_subplot(subplot);
@@ -1208,14 +1319,59 @@ void Engine::clear_battle_plots() {
     impl_->state.battle_plots.clear();
     impl_->touch();
 }
+void Engine::clear_retreat_blocks() {
+    if (impl_->state.retreat_blocked.empty()) return;
+    impl_->state.retreat_blocked.clear();
+    impl_->touch();
+}
 void Engine::set_ability_lock(AbilityTypeLock row) {
     put_ability_lock(impl_->state.ability_locks, std::move(row));
     impl_->touch();
 }
-std::vector<Triggered> Engine::take_triggered() { return std::exchange(impl_->queue, {}); }
+bool Engine::reinforcement_blocked(const Player player) const noexcept {
+    bool blocked = false;
+    for (const auto& row : impl_->state.reinforcement_blocks) // ascending: the row for every player comes first
+        if (row.player == 0 || row.player == player) blocked = row.blocked;
+    return blocked;
+}
+void Engine::take_battle_switches(const State& battle) {
+    if (battle.reinforcement_blocks.empty() && !battle.fog_off) return;
+    for (const auto& row : battle.reinforcement_blocks) put_reinforcement_block(impl_->state.reinforcement_blocks, row);
+    if (battle.fog_off) impl_->state.fog_off = battle.fog_off;
+    impl_->touch();
+}
+void Engine::turn_fog_on() {
+    if (!impl_->state.fog_off.value_or(false)) return;
+    impl_->state.fog_off = false;
+    impl_->touch();
+}
+std::vector<Triggered> Engine::take_triggered() {
+    auto& impl = *impl_;
+    if (impl.queue.empty() && impl.running_rewards.empty()) { // every reward has run: the order starts afresh
+        impl.record_order.clear(); impl.turns.clear(); impl.order = 0;
+    }
+    return std::exchange(impl.queue, {});
+}
+void Engine::begin_reward(const std::uint64_t sequence) {
+    const auto at = impl_->record_order.find(sequence);
+    // A trigger of another engine instance (none in play) would hold nothing back.
+    impl_->running_rewards.push_back(at == impl_->record_order.end() ? impl_->next_place() : at->second);
+}
+void Engine::end_reward() {
+    if (!impl_->running_rewards.empty()) impl_->running_rewards.pop_back();
+}
 std::uint64_t Engine::triggered_sequence() const noexcept { return impl_->state.sequence; }
 std::vector<ScriptCall> Engine::take_script_calls() { return std::exchange(impl_->script_calls, {}); }
 const State& Engine::state() const noexcept { return impl_->state; }
+Waiting Engine::waiting() const {
+    const auto& impl = *impl_;
+    Waiting out;
+    out.rewards = impl.queue; out.calls = impl.script_calls; out.order = impl.order;
+    for (const auto& [sequence, place] : impl.record_order) out.places.push_back({sequence, place});
+    for (const auto& [event, rows] : impl.turns)
+        for (const auto& row : rows) out.turns.push_back({event.first, event.second, row.place, row.woke});
+    return out;
+}
 bool Engine::started() const noexcept { return impl_->state.started; }
 void Engine::mark_started() noexcept { impl_->state.started = true; impl_->touch(); }
 std::span<const PlotRecord> Engine::plots() const noexcept { return impl_->plots; }
@@ -1270,8 +1426,11 @@ core::Result<void> Engine::apply(const PlotCommand& command) {
     case Op::reward_param: row.reward_params[command.index] = command.values; def.reward_params[command.index] = command.values; break;
     case Op::reward_type: row.reward_type = text; def.reward_type = text; break;
     case Op::dialog: row.dialog = text; def.dialog = text; break;
-    case Op::add_dialog_text: row.dialog_text.insert(row.dialog_text.end(), command.values.begin(), command.values.end()); break;
-    case Op::clear_dialog_text: row.dialog_text.clear(); break;
+    case Op::add_dialog_text:
+        row.dialog_text.insert(row.dialog_text.end(), command.values.begin(), command.values.end());
+        ++impl.extra_text_revision;
+        break;
+    case Op::clear_dialog_text: row.dialog_text.clear(); ++impl.extra_text_revision; break;
     default: break;
     }
     impl.touch();
@@ -1308,7 +1467,38 @@ bool Engine::has_event(std::string_view subplot, std::string_view event) const {
     return s && impl_->find_event(*s, event);
 }
 
-core::Result<void> Engine::restore(State saved) {
+core::Result<void> Engine::Impl::check_waiting(const Waiting& waiting, const std::uint64_t triggered) const {
+    const auto known = [&](const std::uint64_t s, const std::uint64_t e) { return s < defs.size() && e < defs[s].events.size(); };
+    const auto placed = [&](const Place& place) {
+        return !place.empty() && std::all_of(place.begin(), place.end(), [&](const auto at) { return at && at <= waiting.order; });
+    };
+    std::uint64_t before = 0;
+    for (const auto& row : waiting.places) {
+        if (row.sequence <= before || row.sequence > triggered || !placed(row.place)) return invalid("saved reward places are not in trigger order");
+        before = row.sequence;
+    }
+    before = 0;
+    for (const auto& record : waiting.rewards) {
+        if (record.sequence <= before) return invalid("saved waiting rewards are not in trigger order");
+        before = record.sequence;
+        if (!std::any_of(waiting.places.begin(), waiting.places.end(), [&](const auto& row) { return row.sequence == record.sequence; }))
+            return invalid("a saved waiting reward has no place");
+        const auto s = find_subplot(record.subplot);
+        if (!s || !find_event(*s, record.event)) return invalid("a saved waiting reward names an event that is not loaded: " + record.subplot + " " + record.event);
+    }
+    for (std::size_t i = 0; i < waiting.turns.size(); ++i) {
+        const auto& row = waiting.turns[i];
+        if (!known(row.subplot, row.event) || !placed(row.place)) return invalid("a saved event turn is out of range");
+        if (!i) continue;
+        const auto& last = waiting.turns[i - 1];
+        if (std::tuple{last.subplot, last.event, last.place.back()} >= std::tuple{row.subplot, row.event, row.place.back()})
+            return invalid("saved event turns are not sorted and unique");
+    }
+    for (const auto& call : waiting.calls) if (call.subplot >= defs.size()) return invalid("a saved script call names a sub-plot that is not loaded");
+    return ok();
+}
+
+core::Result<void> Engine::restore(State saved, Waiting waiting) {
     auto& impl = *impl_;
     if (saved.subplots.size() != impl.defs.size()) return invalid("saved sub-plot list differs from the loaded plots");
     for (std::size_t s = 0; s < saved.subplots.size(); ++s) {
@@ -1333,6 +1523,9 @@ core::Result<void> Engine::restore(State saved) {
     if (!std::is_sorted(saved.retreat_blocked.begin(), saved.retreat_blocked.end())
         || std::adjacent_find(saved.retreat_blocked.begin(), saved.retreat_blocked.end()) != saved.retreat_blocked.end())
         return invalid("saved retreat blocks are not sorted and unique");
+    for (std::size_t i = 1; i < saved.reinforcement_blocks.size(); ++i)
+        if (saved.reinforcement_blocks[i].player <= saved.reinforcement_blocks[i - 1].player)
+            return invalid("saved reinforcement blocks are not sorted and unique");
     for (std::size_t i = 0; i < saved.counters.size(); ++i) {
         const auto& row = saved.counters[i];
         // Sorted and unique on the key (sub-plot, event): a second row for one event would come back as stale state
@@ -1345,6 +1538,8 @@ core::Result<void> Engine::restore(State saved) {
         if (!e || !counting(impl.index[*s][*e].kind)) return invalid("saved event counter names an event that does not count: " + row.subplot + " " + row.event);
         if (row.values.empty() || row.values.size() > token_slots_event * 64) return invalid("saved event counter has no values");
     }
+    if (auto checked = impl.check_waiting(waiting, saved.sequence); !checked) return checked;
+    if (saved.movie > saved.sequence) return invalid("saved story movie was never asked for");
     std::uint64_t previous_line = 0;
     for (const auto& line : saved.speech.lines) {
         if (line.line <= previous_line || line.line > saved.speech.issued || line.name.empty())
@@ -1370,7 +1565,11 @@ core::Result<void> Engine::restore(State saved) {
     }
     impl.state = std::move(saved);
     impl.state.edits = std::move(edits);
-    impl.queue.clear(); impl.script_calls.clear(); impl.reset_depth = 0; impl.touch();
+    impl.record_order.clear(); impl.turns.clear(); impl.running_rewards.clear();
+    impl.queue = std::move(waiting.rewards); impl.script_calls = std::move(waiting.calls); impl.order = waiting.order;
+    for (auto& row : waiting.places) impl.record_order.emplace(row.sequence, std::move(row.place));
+    for (auto& row : waiting.turns) impl.turns[{static_cast<std::size_t>(row.subplot), static_cast<std::size_t>(row.event)}].push_back({std::move(row.place), row.woke});
+    impl.reset_depth = 0; impl.touch();
     return ok();
 }
 

@@ -79,7 +79,8 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
         if (partitioned) { append_parts(out.bytes, parts); return; }
         for (const auto& row : all) out(row);
     };
-    out(section_id, section_version, state.occupancy.terrain().identity(), state.content.clear_bit, state.domination);
+    out(section_id, section_version, state.occupancy.terrain().identity(), state.content.clear_bit, state.domination,
+        state.light);
     records(rows, state.occupation_parts);
     const auto changed = state.occupancy.changed_cells();
     out(static_cast<std::uint64_t>(changed.size()));
@@ -91,7 +92,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     records(moving.contacts, state.contact_parts);
     out(moving.contact_complexity, moving.last_contact_frame, moving.contacts_serviced, state.requests,
         state.combat_state, state.dynamic_children, state.formations, state.landings, state.landed, state.next_landing,
-        state.walking_formations, state.garrison_entries, state.ongoing_effects);
+        state.walking_formations, state.garrison_entries, state.ongoing_effects, state.duels);
     // Section 28 follows the complete section 27 effect list. The earlier rosters
     // determine the counts and order, including occupants detached from movement.
     if (partitioned) append_parts(out.bytes, state.walker_parts);
@@ -101,6 +102,12 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     out(state.force_disable_stamps, state.ability_motion);
     out(static_cast<std::uint64_t>(state.searches.size()));
     for (const auto& [id, search] : state.searches) out(id, LandPathService::checkpoint(search));
+    // Only a map with environment records has this tail; the content identity keeps the two layouts apart.
+    if (!state.content.environments.empty()) {
+        const auto& weather = state.environment.weather;
+        out(state.environment.stream, weather.loaded, weather.pattern, weather.easing,
+            weather.timer, weather.elapsed, weather.type, weather.intensity, weather.changes);
+    }
     state.canonical_size_hint = out.bytes.size();
     return std::move(out.bytes);
 }
@@ -122,6 +129,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         std::array<std::uint8_t, 32> terrain_identity{};
         std::uint32_t clear_bit{};
         std::optional<session_detail::LandDominationHold> domination;
+        std::uint32_t light{};
         LandOccupancy::Checkpoint occupancy;
         LandMovement::Checkpoint moving;
         std::map<EntityId, LandPathRequest> requests;
@@ -133,6 +141,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         std::uint64_t next_landing{};
         std::map<EntityId, session_detail::LandWalkingFormation> walking_formations;
         std::map<EntityId, session_detail::LandGarrisonEntry> garrison_entries;
+        std::vector<session_detail::LandDuel> duels;
         std::vector<session_detail::LandOngoingEffect> ongoing_effects;
         std::map<EntityId, std::uint64_t> force_disable_stamps;
         std::map<EntityId, session_detail::LandAbilityMotion> ability_motion;
@@ -140,13 +149,14 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         if (id != section_id || version != section_version || terrain_identity != land->occupancy.terrain().identity()
             || clear_bit != land->content.clear_bit)
             throw Invalid("land section terrain or version disagrees with session");
-        in(domination, occupancy, moving, requests, combat_state, dynamic_children, formations,
-            landings, landed, next_landing, walking_formations, garrison_entries, ongoing_effects);
+        in(domination, light, occupancy, moving, requests, combat_state, dynamic_children, formations,
+            landings, landed, next_landing, walking_formations, garrison_entries, ongoing_effects, duels);
         for (auto& member : moving.members) MemberFields::stride(in, member);
         for (auto& [object, entry] : garrison_entries)
             if (entry.detached) for (auto& member : entry.detached->members) MemberFields::stride(in, member);
         in(force_disable_stamps, ability_motion);
         if (moving.tick != completed_tick) throw Invalid("land section tick disagrees with session");
+        if (light != 0 && light >= land->content.lights.size()) throw Invalid("land section light disagrees with the map");
         // A transfer can nominate a contender with no installed test. Ownership is rechecked only on expiry.
         if (domination && (victory.condition != VictoryCondition::control_point_domination
             || !land->content.domination_services || domination->remaining > *land->content.domination_services
@@ -335,6 +345,47 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             if (const auto it = stolen.find(unit.entity_id); it != stolen.end()) return it->second;
             return unit.type_id;
         };
+        // WLPA-06: captured and converted types need not appear in the
+        // purchased company. Use the original root and member types for
+        // both live and garrisoned units before restoring path requests.
+        const auto member_widths = session_detail::land_member_widths(land->content);
+        if (!member_widths) throw Invalid("ambiguous land member occupation grid within one company");
+        std::map<TypeId, std::uint32_t> team_widths;
+        for (const auto& binding : land->content.companies)
+            team_widths.emplace(binding.type, binding.company.container_occupation_width);
+        const auto rebind = [&](const auto& roster, auto& squad, auto& member, LandPathRequest& request) {
+            const auto type_of = [&](EntityId object) {
+                const auto* unit = session_detail::land_live_unit(roster, object);
+                if (!unit) throw Invalid("missing land grid owner");
+                return company_type(unit->state);
+            };
+            const auto company = type_of(squad.object);
+            const auto profile = member_widths->find({company, type_of(member.object), member.source.type});
+            if (profile == member_widths->end()) throw Invalid("missing land member grid");
+            member.profile.occupation_width = profile->second;
+            if (squad.has_formation) {
+                const auto team = team_widths.find(company);
+                if (team == team_widths.end()) throw Invalid("missing land team grid");
+                squad.occupation_width = team->second;
+            } else squad.occupation_width = profile->second;
+            request.occupation_width = squad.occupation_width;
+        };
+        for (auto& member : moving.members) {
+            if (member.squad >= moving.squads.size()) throw Invalid("missing land grid squad");
+            auto& squad = moving.squads[member.squad];
+            const auto request = requests.find(squad.object);
+            if (request == requests.end()) throw Invalid("missing land grid request");
+            rebind(live, squad, member, request->second);
+        }
+        for (auto& [lead, order] : formations)
+            if (const auto request = requests.find(lead); request != requests.end())
+                order.request.occupation_width = request->second.occupation_width;
+        for (auto& pair : garrison_entries) {
+            auto& entry = pair.second;
+            if (entry.detached)
+                for (auto& member : entry.detached->members)
+                    rebind(entry.hidden, entry.detached->squad, member, entry.request);
+        }
         // A squad and all its surviving members travel together, even inside a garrison host (G-05).
         const auto bind_pending = [&](const LandMovingMember& member, EntityId squad, const auto& roster) {
             if (pending_objects.empty()) return;
@@ -403,6 +454,46 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         };
         std::uint64_t live_riders = 0;
         EntityId last_member{};
+        // Only the first live member binds the squad cap, as in LandMovement::set_speed_bonus.
+        std::vector<bool> bound_cap(moving.squads.size());
+        std::vector<std::uint32_t> lone(moving.squads.size()); // LR11-41: living members per squad
+        for (const auto& saved : moving.members) if (saved.squad < lone.size()) ++lone[saved.squad];
+        std::set<EntityId> engaged;
+        for (const auto& pair : duels) {
+            if (pair.rule >= land->content.duels.size() || pair.outcome > 3 || pair.elapsed > completed_tick)
+                throw Invalid("invalid duel rule or clock");
+            const auto& rule = land->content.duels[pair.rule];
+            if (pair.advanced > pair.travel || pair.advanced > completed_tick || pair.settled > duel_settle_ticks
+                || (pair.correcting && pair.travel != duel_correction_steps)
+                || (pair.settled && pair.advanced != pair.travel)
+                || (pair.outcome < 3 && (!pair.travel || pair.settled != duel_settle_ticks)))
+                throw Invalid("invalid duel approach");
+            if (pair.outcome == 3 ? pair.variant || pair.elapsed || pair.hit
+                                  : pair.variant >= rule.exchanges[pair.outcome].size())
+                throw Invalid("invalid duel exchange");
+            if (pair.outcome < 3) {
+                const auto& clip = rule.exchanges[pair.outcome][pair.variant];
+                math::Fixed played, duration, scaled, threshold;
+                const auto whole_frames = [](std::uint32_t frames) {
+                    return math::Fixed::from_raw(static_cast<std::int64_t>(frames) * math::Fixed::scale);
+                };
+                if (!math::try_multiply(whole_frames(pair.elapsed), clip.fps, played)
+                    || !math::try_multiply(whole_frames(clip.frames), whole_frames(logical_frames_per_second), duration)
+                    || played >= duration || !math::try_multiply(played, whole_frames(5), scaled)
+                    || !math::try_multiply(duration, whole_frames(4), threshold)
+                    || pair.hit != (pair.outcome < 2 && scaled >= threshold))
+                    throw Invalid("duel damage latch disagrees with clip");
+            }
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto* body = session_detail::land_live_unit(live, pair.bodies[i]);
+                const auto member = std::find_if(moving.members.begin(), moving.members.end(),
+                    [&](const auto& row) { return row.object == pair.bodies[i]; });
+                if (!body || !body->durability || body->state.type_id != rule.types[i] || pair.health[i] <= math::Fixed{}
+                    || member == moving.members.end() || member->squad >= moving.squads.size()
+                    || lone[member->squad] != 1 || moving.squads[member->squad].object != pair.roots[i] || !engaged.insert(pair.roots[i]).second)
+                    throw Invalid("invalid duel participant");
+            }
+        }
         for (auto& saved : moving.members) {
             // LC-14: recover the derived limits from the same live rows as the economy commit. Keep the content
             // checks below against the unchanged base, and let movement reject any over-limit saved velocity.
@@ -410,8 +501,12 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             auto& squad = moving.squads[saved.squad];
             const auto* member = session_detail::land_live_unit(live, saved.object);
             const auto* team = session_detail::land_live_unit(live, squad.object);
-            if (!member || !team || !saved.bind_speed_bonus(land_speed_bonus(*member), &squad, land_speed_bonus(*team)))
+            if (!member || !team || !saved.bind_speed_bonus(land_speed_bonus(*member, member, ongoing_effects),
+                    bound_cap[saved.squad] ? nullptr : &squad, land_speed_bonus(*team, lone[saved.squad] == 1 ? member : nullptr,
+                        ongoing_effects),
+                    land->rush_speed(saved.object, member->state.type_id, ongoing_effects)))
                 throw Invalid("land research speed disagrees with live roster");
+            bound_cap[saved.squad] = true;
             const bool mounted = check_rider(member->state, saved.source);
             if (mounted) ++live_riders;
             if (landed_object(saved.object)) {
@@ -628,9 +723,41 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 }
             }
         }
-        for (const auto& effect : ongoing_effects)
+        // Acceptance consumes a token scoped to its owner. Departure retains it and a refund issues a fresh one.
+        std::set<std::pair<PlayerId, std::uint64_t>> landing_tokens;
+        for (const auto& landing : landings) {
+            if (!landing.pool_token) continue;
+            const auto* account = ledger_of(ledgers, landing.owner);
+            if (!account || landing.pool_token >= account->next_pool_token
+                || !landing_tokens.emplace(landing.owner, landing.pool_token).second)
+                throw Invalid("land landing has an unissued or duplicate pool token");
+        }
+        if (!landing_tokens.empty()) {
+            for (const auto& account : ledgers)
+                for (const auto token : account.pool_tokens)
+                    if (landing_tokens.contains({account.player, token}))
+                        throw Invalid("land landing token is still in the owner's pool");
+        }
+        std::set<EntityId> dropping;
+        for (const auto& effect : ongoing_effects) {
             if (!std::visit([&](const auto& payload) { return payload.valid(moving.tick); }, effect))
                 throw Invalid("invalid ongoing land ability effect");
+            const auto* drop = std::get_if<LandTroopDrop>(&effect);
+            if (!drop) continue;
+            const auto* carrier = session_detail::land_live_unit(live, drop->carrier);
+            const auto* profile = carrier ? abilities.find(carrier->state.type_id) : nullptr;
+            const auto index = profile ? ability_slot(*profile, AbilityKind::deploy_troopers) : std::nullopt;
+            if (!index || !dropping.insert(drop->carrier).second) throw Invalid("invalid troop drop carrier");
+            const auto& data = profile->abilities[*index].land_payload;
+            if (!data || data->object != drop->company || !data->ropes)
+                throw Invalid("troop drop disagrees with carrier ability");
+            const auto* team = session_detail::land_live_unit(live, drop->squad);
+            if (team && (team->state.type_id != drop->company || std::none_of(ongoing_effects.begin(), ongoing_effects.end(),
+                [&](const auto& item) {
+                    const auto* link = std::get_if<session_detail::LandDeployment>(&item);
+                    return link && link->carrier == drop->carrier && link->squad == drop->squad;
+                }))) throw Invalid("troop drop squad is not bound to the carrier");
+        }
         // Version 18 (WLAB-08): a stamp is no later than the tick the section was saved at (the map is ascending by
         // construction). A unit killed after the scan keeps its stamp until the next scan drops it, so the roster is not
         // compared. A content without carriers keeps no stamp.
@@ -667,9 +794,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         if (!field) throw Invalid(field.error().message);
         auto restored = std::make_unique<session_detail::LandSession>(land->content, std::move(field).value());
         restored->domination = domination;
+        restored->light = light;
+        LandMovement::bind_fleeing(moving, land->content.fleeing_speed);
         auto movement = LandMovement::from_checkpoint(std::move(moving));
         if (!movement) throw Invalid("invalid retained land movement or contacts");
-        restored->movement = std::move(*movement); restored->requests = std::move(requests);
+        restored->movement = std::move(*movement); restored->movement.set_fleeing_speed(land->content.fleeing_speed); restored->requests = std::move(requests);
         restored->combat_state = std::move(combat_state);
         restored->formations = std::move(formations);
         restored->walking_formations = std::move(walking_formations);
@@ -762,6 +891,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             binding->second.second = team->second.second = host->state.owner;
         }
         restored->garrison_entries = std::move(garrison_entries);
+        restored->duels = std::move(duels);
         restored->ongoing_effects = std::move(ongoing_effects);
         restored->force_disable_stamps = std::move(force_disable_stamps);
         restored->ability_motion = std::move(ability_motion);
@@ -778,13 +908,24 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             const auto request = restored->requests.find(object);
             // A formation lead's search is the formation's centre request (LMF-07), not the squad's own request.
             const auto formation = restored->formations.find(object);
-            if (object <= previous || request == restored->requests.end()
-                || search.request != (formation != restored->formations.end() ? formation->second.request : request->second))
+            if (object <= previous || request == restored->requests.end())
+                throw Invalid("land search has no matching squad request");
+            const auto& expected = formation != restored->formations.end() ? formation->second.request : request->second;
+            search.request.occupation_width = expected.occupation_width;
+            if (search.request != expected)
                 throw Invalid("land search has no matching squad request");
             previous = object;
             auto result = LandPathService::restore(restored->occupancy, restored->arena, search);
             if (!result) throw Invalid(result.error().message);
             restored->searches.emplace(object, std::move(result).value());
+        }
+        if (!restored->content.environments.empty()) {
+            auto& weather = restored->environment.weather;
+            in(restored->environment.stream, weather.loaded, weather.pattern, weather.easing,
+                weather.timer, weather.elapsed, weather.type, weather.intensity, weather.changes);
+            const auto* scenario = restored->weather_scenario();
+            if (!valid_land_weather(weather, scenario) || (scenario && completed_tick && !weather.loaded))
+                throw Invalid("land weather disagrees with its scenario");
         }
         if (in.remaining()) throw Invalid("trailing land section bytes");
         for (const auto& [lead, order] : restored->formations)
@@ -874,7 +1015,8 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             }
             const auto& order = body->state.order;
             const auto* wrapper = session_detail::land_live_unit(live, squad.object);
-            // Only a combat holder can replace the entry stop with a later attack or stop.
+            // Combat holders can accept a new attack or stop after deployment starts.
+            // Only artillery can keep an earlier attack that triggered deployment on arrival.
             const bool targeting = fire && on;
             // LC-31: an accepted ground move can own the exit timestamp. The
             // original request stays dormant until that exact clip releases it.
@@ -892,7 +1034,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             if (!clock || !slot || slot->expires_tick || !wrapper || wrapper->state.order != order
                 || (order.kind != OrderKind::stop && !(targeting && order.kind == OrderKind::attack) && !packing)
                 || order.issued_tick >= completed_tick
-                || (on && (targeting ? slot->started_tick > order.issued_tick : slot->started_tick != order.issued_tick))
+                || (on && slot->started_tick >= completed_tick)
+                || (on && !targeting && slot->started_tick != order.issued_tick)
+                || (targeting && slot->started_tick > order.issued_tick
+                    && !(order.kind == OrderKind::attack
+                        && restored->order_artillery(squad, body->state.type_id, combat, abilities)))
                 || (record != restored->ability_motion.end() && record->second.jump_phase)
                 || !restored->movement.builder_locked(member.squad) || restored->searches.contains(squad.object)
                 || squad.order != LandMoveOrder::dropped || squad.formation || squad.turning || squad.temporary_first

@@ -8,6 +8,8 @@
 #include "eawr/presentation/audio/gift_notifications.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
 #include "eawr/presentation/ui/land_garrison_click.hpp"
+#include "eawr/presentation/ui/land_garrison_sounds.hpp"
+#include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/presentation/ui/special_weapon.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "ui_test_support.hpp"
@@ -187,6 +189,77 @@ Script noisy_hud_script() {
     return script;
 }
 
+// MP-11, MP-12, MP-14 (G2, legacy #1434): every command carries the units selected when it was issued, so
+// reselecting inside one frame, another player's orders on the same tick or a selection made before the
+// command executes cannot change who obeys it.
+void selection_scope_contracts() {
+    const auto order = [](ui::OrderInput& input, const ui::WorldPick& pick, const ui::OrderModifiers modifiers = {}) {
+        const auto issued = input.world_command(pick, ui::CommandOrigin::world_click, modifiers);
+        expect(issued && issued.value(), "MP-11: the order is issued");
+    };
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        ui::CommandScheduler first(local_player);
+        ui::CommandScheduler second(2);
+        ui::OrderInput one(first);
+        ui::OrderInput two(second);
+        // One frame: select A, move, select B, move, and the other player's own pair in between.
+        one.set_selection({2, 1});
+        order(one, at(point(50, 60)));
+        two.set_selection({11});
+        order(two, at(point(-70, 5)));
+        one.set_selection({3});
+        order(one, at(point(-20, 40)));
+        two.set_selection({10});
+        auto hardpoint = at(point(10, 0), 1, true);
+        hardpoint.hardpoint = 4;
+        order(two, hardpoint);
+        one.set_selection({1});
+        order(one, at(point(90, 90)), ui::OrderModifiers{false, true, false}); // Alt queues it
+        one.set_selection({2, 3}); // selected afterwards: no command takes it
+
+        auto commands = first.take(0);
+        const auto theirs = second.take(0);
+        commands.insert(commands.end(), theirs.begin(), theirs.end());
+        expect(commands.size() == 5, "MP-11: every order of the frame is its own command");
+        if (commands.size() != 5) return;
+        using Units = std::vector<sim::EntityId>;
+        const auto move = [&](const std::size_t index) { return std::get_if<tactical::MovePayload>(&commands[index].payload); };
+        expect(commands[0].units == Units{1, 2} && move(0) && move(0)->destination == point(50, 60) && !move(0)->append,
+            "MP-12: the first move keeps the first selection");
+        expect(commands[1].units == Units{3} && move(1) && move(1)->destination == point(-20, 40),
+            "MP-12: the second move keeps the second");
+        expect(commands[2].units == Units{1} && move(2) && move(2)->append, "MP-12: a queued move keeps its own");
+        expect(commands[3].units == Units{11} && move(3) && move(3)->destination == point(-70, 5),
+            "MP-11: the other player's move keeps that player's selection");
+        const auto* attack = std::get_if<tactical::AttackPayload>(&commands[4].payload);
+        expect(commands[4].units == Units{10} && attack && attack->target == 1 && attack->hardpoint == 4,
+            "MP-14: an attack carries its attackers, its target and the hardpoint");
+        for (std::size_t index = 0; index < commands.size(); ++index) {
+            expect(commands[index].key.player_id == (index < 3 ? 1U : 2U) && commands[index].key.sequence == (index < 3 ? index : index - 3),
+                "MP-11: a player's commands keep the order they were given in");
+        }
+
+        auto created = tactical::TacticalSession::create(setup());
+        expect(static_cast<bool>(created), "MP-11: the session is created");
+        if (!created) return;
+        auto session = std::move(created).value();
+        for (const auto& command : commands) {
+            expect(static_cast<bool>(session.submit(command)), "MP-11: the frame's commands are accepted");
+        }
+        const platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (int tick = 0; tick < 4; ++tick) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "MP-11: the frame executes");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "MP-11: the frame hashes alike on 1/2/4/8 workers");
+    }
+}
+
 void command_sink_contracts() {
     ui::CommandScheduler scheduler(local_player, 40);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> issued;
@@ -255,8 +328,8 @@ void command_sink_contracts() {
         click.unit_ability = tactical::ability_kind(ui::ability_name(index));
         ui::CommandScheduler sink(local_player);
         expect(static_cast<bool>(sink.issue(click)), "the aimed invulnerability click is issued");
-        const auto issued = sink.take(0);
-        const auto* sent = issued.size() == 1 ? std::get_if<tactical::AbilityPayload>(&issued[0].payload) : nullptr;
+        const auto taken = sink.take(0);
+        const auto* sent = taken.size() == 1 ? std::get_if<tactical::AbilityPayload>(&taken[0].payload) : nullptr;
         expect(sent && sent->ability == tactical::AbilityKind::targeted_invulnerability
                 && sent->action == tactical::AbilityAction::activate && sent->target == 12,
             "the clicked unit is the invulnerability command's target");
@@ -631,10 +704,58 @@ void land_garrison_click_contracts() {
     expect(ui::land_garrison_click(friendly, ui::RightRelease::click, ui::OrderMode::none, {}, selected, content, true)
         && !click(friendly, selected), "LR8-18: an ally's community body takes the order without being controlled");
     expect(!sink.issue(intent(ui::TacticalVerb::land_unload, {8, 9}))
-        && !sink.issue(intent(ui::TacticalVerb::land_unload, {8}, {}, 3))
+        && !sink.issue(intent(ui::TacticalVerb::land_unload, {8}, {}, 8))
         && !sink.issue(intent(ui::TacticalVerb::land_garrison, {1}))
         && !sink.issue(intent(ui::TacticalVerb::land_garrison, {1}, {}, 1))
         && sink.take(1).empty(), "invalid garrison intents leave the scheduler empty");
+
+    // LC-98: each occupant has a card after the host's own; a click on it releases that one.
+    std::vector<ui::CardUnit> display(1);
+    display.front().id = 9; display.front().type = "bunker";
+    auto layout = ui::layout_unit_cards(display, 24);
+    std::vector<ui::CardUnit> passengers(2);
+    passengers[0].id = 31; passengers[0].type = "trooper"; passengers[0].health = 0.5;
+    passengers[1].id = 32; passengers[1].type = "trooper";
+    ui::add_passenger_cards(layout, display, passengers, 24);
+    expect(layout.cards.size() == 3 && layout.cards[1].slot == 2 && layout.cards[2].slot == 3 && display.size() == 3
+        && layout.cards[1].passenger && layout.cards[1].health_level < layout.cards[2].health_level,
+        "LC-98: occupants stack two to a column after the host's card");
+    expect(!ui::passenger_click(layout, display, 0) && ui::passenger_click(layout, display, 2) == sim::EntityId{31}
+        && ui::passenger_click(layout, display, 3) == sim::EntityId{32} && !ui::passenger_click(layout, display, 4),
+        "LC-98: only an occupant's card names an occupant");
+    std::vector<ui::CardUnit> five_display(1);
+    five_display.front().id = 9; five_display.front().type = "bunker";
+    auto five = ui::layout_unit_cards(five_display, 24);
+    std::vector<ui::CardUnit> squads(5);
+    for (std::size_t i = 0; i < squads.size(); ++i) { squads[i].id = 41 + i; squads[i].type = "trooper"; }
+    ui::add_passenger_cards(five, five_display, squads, 24);
+    expect(five.borders.size() == 4 && five.borders[1].piece == ui::BorderPiece::left
+        && five.borders[2].piece == ui::BorderPiece::centre && five.borders[3].piece == ui::BorderPiece::right
+        && ui::passenger_click(five, five_display, 6) == sim::EntityId{45},
+        "LC-98: five occupants fill three columns framed as one group");
+    ui::CommandScheduler cards(local_player);
+    cards.present_snapshot(0);
+    expect(cards.issue(intent(ui::TacticalVerb::land_unload, {9}, {}, 31))
+        && cards.issue(intent(ui::TacticalVerb::land_unload, {9}, {}, 32))
+        && !cards.issue(intent(ui::TacticalVerb::land_unload, {9}, {}, 31)),
+        "two occupants may be released in one tick, each once");
+    const auto released = cards.take(0);
+    const auto* card_release = released.size() == 2 ? std::get_if<tactical::LandUnloadPayload>(&released[0].payload) : nullptr;
+    expect(card_release && !card_release->all && card_release->occupant == 31 && released[0].units == std::vector<sim::EntityId>{9},
+        "LC-98: the card's command names the host and that occupant only");
+
+    // LC-109: the garrison and vacated sounds follow the published occupants.
+    ui::GarrisonInside inside;
+    std::vector<tactical::LandPassengerView> occupants(2);
+    occupants[0].host = 9; occupants[0].entrant = 31; occupants[0].owner = 1;
+    occupants[1].host = 9; occupants[1].entrant = 32; occupants[1].owner = 2;
+    const auto entered = ui::garrison_changes(inside, occupants);
+    expect(entered.size() == 2 && entered[0].entered && entered[0].entrant == 31 && entered[0].host == 9 && entered[1].entered
+        && ui::garrison_changes(inside, occupants).empty(), "LC-109: one entry per squad, once");
+    occupants.erase(occupants.begin());
+    const auto left = ui::garrison_changes(inside, occupants);
+    expect(left.size() == 1 && !left[0].entered && left[0].entrant == 31 && left[0].host == 9 && left[0].owner == 1
+        && inside.size() == 1, "LC-109: the released squad is the one that leaves, still its owner's");
 }
 
 void paused_reservation_contracts() {
@@ -991,6 +1112,7 @@ int main() {
         expect(std::holds_alternative<tactical::GuardPayload>(scheduler.take(3)[0].payload),
             "HCB-57: guard suppresses append movement");
     }
+    selection_scope_contracts();
     command_sink_contracts();
     {
         auto barrage = intent(ui::TacticalVerb::ability, {91});

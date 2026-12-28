@@ -618,7 +618,7 @@ bool SpaceEnvironment::ready(Node3D& host, const assets::Map& map, const vfs::Vf
     state.renderer = std::make_unique<GodotRenderer>(host, state.options.shaders);
     install_mod_shaders(*state.renderer, state.options.shader_generation, state.options.shader_filesystem, true);
     state.renderer->set_texture_loader([&filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
-        auto loaded = load_environment_texture(filesystem, source.logical_path);
+        auto loaded = reload_space_texture(filesystem, source);
         if (!loaded) return std::nullopt;
         return std::move(loaded.value());
     });

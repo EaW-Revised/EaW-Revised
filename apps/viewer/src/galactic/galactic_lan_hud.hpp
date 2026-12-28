@@ -1,5 +1,6 @@
 #pragma once
 
+#include "clock_input.hpp"
 #include "galactic_lan_match.hpp"
 #include "notice_text.hpp"
 #include "eawr/presentation/ui/match_chat_window.hpp"
@@ -11,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::viewer::galactic {
@@ -51,12 +53,13 @@ void update_battle_chat_colours(std::vector<presentation::ui::match_chat::SeatCo
 }
 
 // A refused recovery names its reason in plain words (#6040). The codes come from net::galactic_recovery_reason.
+// A standing code says that no recovery can happen, also when nobody asked for one (#6174).
 [[nodiscard]] inline std::string lan_recovery_refusal_line(const std::string& code) {
     if (code.empty()) return {};
-    struct Row { const char* code; const char* text; };
+    struct Row { const char* code; const char* text; bool standing{}; };
     static constexpr Row rows[]{
         {"checkpoint_unavailable", "no saved checkpoint is available"},
-        {"divergent_epoch", "the campaigns have already split"},
+        {"divergent_epoch", "the campaigns have already split", true},
         {"anchor_hash_mismatch", "the saved checkpoint does not match this campaign"},
         {"log_too_old", "too much play has passed since the checkpoint"},
         {"authenticated_seat_mismatch", "the returning player does not match the saved seat"},
@@ -71,7 +74,7 @@ void update_battle_chat_colours(std::vector<presentation::ui::match_chat::SeatCo
         {"recovery_source_lost", "the player helping with the return was lost; the attempt was dropped and can be tried again"},
     };
     for (const auto& row : rows)
-        if (code == row.code) return std::string("Recovery refused: ") + row.text + ".";
+        if (code == row.code) return std::string(row.standing ? "No recovery possible: " : "Recovery refused: ") + row.text + ".";
     return "Recovery refused (" + code + ").";
 }
 
@@ -115,7 +118,7 @@ private:
 
 // Hot join PR A: why a lost connection offers no Rejoin, in plain words. Empty when the player may rejoin or lost nothing.
 [[nodiscard]] inline std::string lan_rejoin_unavailable_line(const std::string& code) {
-    if (code == "two_player") return "Rejoin needs at least three players: a two-player match cannot be rejoined.";
+    if (code == "two_player") return "Rejoin is not possible: this two-player match is over.";
     if (code == "divergent") return "Rejoin is not possible: the players' games already went separate ways.";
     if (code == "quarantined") return "Rejoin was tried and failed; this player cannot return to the match.";
     if (code == "seat_released") return "Rejoin is not possible: the room no longer holds your seat.";
@@ -129,6 +132,7 @@ struct LanRejoinScreen {
     bool shown{};
     bool button{};               // the Rejoin button is offered
     bool quit{};                 // #11147: the dropped player may leave from this screen
+    bool alone{};                // the guest of a two-player match may go on without the host, as a separate campaign
     bool lost{};                 // #11147: the player's own connection is gone; the dialog words name it (TEXT_EAWR_NET_YOU_LOST)
     std::string title, detail, timing;
     std::optional<double> progress; // 0..1 of the current stage, when it has a measure
@@ -149,6 +153,7 @@ struct LanRejoinScreen {
     if (rejoin.stage != Stage::none) {
         screen.shown = true;
         screen.quit = true;
+        screen.alone = rejoin.can_continue_alone;
         screen.title = "Rejoining the match";
         switch (rejoin.stage) {
         case Stage::waiting: screen.detail = "Reconnecting to the other players..."; break;
@@ -175,10 +180,31 @@ struct LanRejoinScreen {
         screen.timing += std::string(screen.timing.empty() ? "" : " ") + "Elapsed: " + seconds(rejoin.elapsed_ms);
         return screen;
     }
+    // Who keeps the campaign when two are left: the host, or the player who took its place when the host left earlier.
+    const auto holder = [&] { return rejoin.holder == 0 ? std::string("The host") : name_of(rejoin.holder); };
+    if (view.phase == GalacticLanPhase::ended && rejoin.can_continue_alone) {
+        // Two players left: the host keeps the campaign. Also shown without a Rejoin (no save to return from, a failed return): the
+        // notice says why, and the choice to go on alone stays.
+        screen.shown = screen.quit = screen.lost = screen.alone = true;
+        screen.button = rejoin.offered;
+        screen.detail = holder() + (rejoin.offered ? " keeps the campaign. Rejoin to return to it, or continue" : " keeps the campaign. Continue")
+            + " alone in a campaign of your own: the two can not be joined again.";
+        return screen;
+    }
     if (view.phase == GalacticLanPhase::ended && rejoin.offered
         && (view.reason == GalacticLanReason::link_lost || view.reason == GalacticLanReason::stalled)) {
         screen.shown = screen.button = screen.quit = screen.lost = true;
         screen.detail = "The other players keep playing. Rejoin to return to the match, or quit.";
+        return screen;
+    }
+    if (view.phase != GalacticLanPhase::ended && rejoin.can_continue_alone) {
+        // Two players left online (#11358, #11439): the guest's match still waits, and for the first minute the host's does too.
+        screen.shown = screen.quit = screen.lost = screen.alone = true;
+        screen.button = rejoin.offered;
+        screen.detail = holder() + (rejoin.host_waits ? " waits up to 60 s for you. " : " keeps the campaign. ");
+        screen.detail += !rejoin.offered ? "Continue" : rejoin.retrying ? "Your network is not back yet: keep waiting, or continue"
+            : "Rejoin to reconnect now, wait for the connection to return, or continue";
+        screen.detail += " alone in a campaign of your own.";
         return screen;
     }
     if (view.phase != GalacticLanPhase::ended && rejoin.offered) {
@@ -215,6 +241,14 @@ struct LanRemovalWords {
     if (view.phase == GalacticLanPhase::ended) {
         // The removed player reads why, and no more: there is no way back.
         if (view.reason == GalacticLanReason::removed) return words.you_removed;
+        // A player who may still come back has lost a connection, not the match: the screen under this line says what can be done.
+        const bool returnable = view.rejoin.offered || view.rejoin.can_continue_alone || view.rejoin.stage != GalacticLanRejoinStage::none;
+        if (returnable && (view.reason == GalacticLanReason::link_lost || view.reason == GalacticLanReason::stalled)) {
+            std::string text = "Connection lost.";
+            if (view.recovery_ended && !view.recovery_refusal.empty()) text += "\n" + lan_recovery_refusal_line(view.recovery_refusal);
+            if (const auto line = lan_rejoin_unavailable_line(view.rejoin.unavailable); !line.empty()) text += "\n" + line;
+            return text;
+        }
         std::string reason;
         switch (view.reason) {
         case GalacticLanReason::completed: reason = "Galactic match completed."; break;
@@ -268,13 +302,13 @@ struct LanRemovalWords {
         text += seat_name(seat) + (listed(view.departed_quit) ? " left the game" : listed(view.departed_lost) ? " lost connection" : " left");
         const auto at = std::find_if(players.begin(), players.end(), [&](const auto& p) { return p.seat == seat; });
         if (at != players.end() && !at->departure_control.empty()) text += "; " + at->departure_control;
-        else text += "; configured faction control takes over";
+        else text += "; the computer plays the faction";
     }
     if (!view.departed.empty() && (!departure_lines || !departure_lines->empty())) {
-        if (players.size() == 2)
-            text += "\nA two-player link split continues as separate campaigns. You can continue or quit.";
-        // A player who lost the connection of a match of three or more can come back; a deliberate leave is final.
-        if (players.size() >= 3 && std::any_of(view.departed_lost.begin(), view.departed_lost.end(),
+        if (view.split)
+            text += "\nYou continue alone: the two games are separate campaigns now.";
+        // A player who lost the connection can come back; a deliberate leave is final.
+        else if (std::any_of(view.departed_lost.begin(), view.departed_lost.end(),
                 [&](const auto seat) { return !removed(seat); })) text += "\nA player who lost the connection can rejoin.";
     }
     return text;
@@ -365,6 +399,28 @@ private:
     return "Galactic speed " + requested + " requested, running at " + running + ": the slowest player's computer sets the pace";
 }
 
+// A new refusal of the local seat ends that seat's request of the same kind: a refused pause leaves a speed request in
+// flight alone, and the reverse (#7992). The refusal carries no request number, so one that arrives after a newer press
+// also ends the newer press's latch. That is harmless: LAN pause, resume and speed commands are absolute, so the newer
+// command still lands as sent, and a repeated one changes nothing. Presentation only.
+class LanClockRefusalRelease final {
+public:
+    void release(const presentation::godot_backend::GalacticLanView& view, sim::SeatId local,
+        PauseToggleGuard& pause, SpeedToggleGuard& speed) {
+        using Request = presentation::godot_backend::GalacticLanClockRequest;
+        for (const auto& refusal : view.clock_refusals) {
+            if (refusal.seat != local) continue;
+            auto& seen = refusal.request == Request::pause ? pause_seen_ : speed_seen_;
+            if (refusal.completed_tick <= seen) continue;
+            seen = refusal.completed_tick;
+            if (refusal.request == Request::pause) pause.reset();
+            else speed.reset();
+        }
+    }
+private:
+    std::uint64_t pause_seen_{}, speed_seen_{};
+};
+
 // Clock messages expire on the presentation clock even when the agreed frontier is stopped.
 // Persistent driver receipts remain available to release pending input hints independently.
 class LanNoticeModel final {
@@ -411,13 +467,15 @@ public:
         };
         std::erase_if(refusals_, [&](const auto& row) {
             return std::none_of(view.clock_refusals.begin(), view.clock_refusals.end(),
-                [&](const auto& refusal) { return refusal.seat == row.first; });
+                [&](const auto& refusal) { return RefusalKey{refusal.seat, refusal.request} == row.first; });
         });
         for (const auto& refusal : view.clock_refusals) {
-            auto [at, inserted] = refusals_.try_emplace(refusal.seat, Stamp{refusal.completed_tick, now_ms});
+            auto [at, inserted] = refusals_.try_emplace(RefusalKey{refusal.seat, refusal.request},
+                Stamp{refusal.completed_tick, now_ms});
             if (!inserted && at->second.tick != refusal.completed_tick) at->second = {refusal.completed_tick, now_ms};
-            if (refusal.completed_tick >= view.clock_change_tick && visible(at->second.since, now_ms))
-                append(name(refusal.seat) + " speed change refused: " + std::to_string(net::ClockThrottle::speed_changes_per_window)
+            if (refusal.completed_tick < view.clock_change_tick || !visible(at->second.since, now_ms)) continue;
+            if (refusal.request == ClockRequest::pause) append(name(refusal.seat) + " pause refused: repeated too quickly");
+            else append(name(refusal.seat) + " speed change refused: " + std::to_string(net::ClockThrottle::speed_changes_per_window)
                     + " per " + std::to_string(net::ClockThrottle::window_seconds) + " session seconds");
         }
         if (!action_ || action_->tick != view.clock_change_tick || action_->seat != view.clock_actor
@@ -434,6 +492,8 @@ public:
         return text;
     }
 private:
+    using ClockRequest = presentation::godot_backend::GalacticLanClockRequest;
+    using RefusalKey = std::pair<sim::SeatId, ClockRequest>;
     struct Stamp { std::uint64_t tick{}, since{}; };
     struct Action { std::uint64_t tick{}, since{}; sim::SeatId seat{}; std::string text; bool cleared{}; };
     [[nodiscard]] static bool visible(std::uint64_t since, std::uint64_t now) {
@@ -442,7 +502,7 @@ private:
     std::optional<Action> action_;
     std::optional<std::string> refusal_seen_;
     std::optional<std::uint64_t> refusal_since_;
-    std::map<sim::SeatId, Stamp> refusals_;
+    std::map<RefusalKey, Stamp> refusals_;
     std::map<sim::SeatId, std::uint64_t> departed_since_, removed_since_;
 };
 

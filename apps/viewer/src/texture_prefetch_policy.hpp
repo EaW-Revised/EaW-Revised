@@ -39,6 +39,18 @@ struct TexturePrefetchChoice final {
     return choice;
 }
 
+// Whether the initial compose of a live session reads its ship models and their attached models ahead on reader threads
+// (scene::ModelPrefetch) while the ships before them are composed. On the Separate render thread; not for the menu's demo
+// battle, which has a plan of its own. `--eawr-ship-models-ahead off|on` overrides it for an A/B run.
+[[nodiscard]] inline bool choose_ship_models_ahead(const bool separate_render_thread, const bool attract,
+                                                   const std::span<const std::string> user_args) {
+    bool enabled = separate_render_thread;
+    for (std::size_t i = 0; i + 1 < user_args.size(); ++i) {
+        if (user_args[i] == "--eawr-ship-models-ahead") enabled = separate_render_thread && user_args[i + 1] != "off";
+    }
+    return enabled && !attract;
+}
+
 // The space population runs the read-ahead for a live session only; a static --eawr-populate map keeps its plain textures.
 [[nodiscard]] constexpr bool population_uses_texture_prefetch(const bool live_session, const bool enabled) noexcept {
     return live_session && enabled;

@@ -112,6 +112,47 @@ void expect_runs(const std::string& script, const std::string& label, std::vecto
     }
 }
 
+// #6498: a binding call that would write a table inside a sort comparator (a list result, a proximity handler) fails as a
+// Lua error the script can catch, and leaves nothing open: the session still saves and hashes.
+void expect_comparator_binding_error_keeps_saves() {
+    constexpr std::uint32_t kind = 9;
+    const auto run = [](const std::string& comparator, const std::string& label, const std::string& expected) {
+        Session session = script_session(
+            "Object = Test_Handle(9, 5)\nfunction Handler() end\nObject.Event_Object_In_Range(Handler, 1)\n"
+            "local seen = 'none'\nlocal t = {3, 1, 2}\n"
+            "table.sort(t, function(a, b) local ok, text = pcall(" + comparator + ")\n"
+            "if not ok then seen = text end return a < b end)\nTest_Report(t[1], t[2], t[3], seen)");
+        const auto bound = [&](eawr::core::Result<void> result) { expect(result.has_value(), label + ": binding"); };
+        bound(session.scheduler->register_binding("Test_List", [](auth::BindingContext&, const auth::ValueList& arguments) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{arguments}});
+        }));
+        bound(session.scheduler->register_method(kind, "Event_Object_In_Range",
+            [](auth::BindingContext& context, const auth::ValueList& arguments) {
+                auto done = context.register_proximity({std::get<auth::Handle>(arguments.at(0).data), integer(1), {}, {}});
+                if (!done) return eawr::core::Result<auth::ValueList>::failure(done.error());
+                return eawr::core::Result<auth::ValueList>::success({});
+            }));
+        bound(session.scheduler->register_method(kind, "Cancel_Event_Object_In_Range",
+            [](auth::BindingContext& context, const auth::ValueList& arguments) {
+                auto done = context.cancel_proximity(std::get<auth::Handle>(arguments.at(0).data));
+                if (!done) return eawr::core::Result<auth::ValueList>::failure(done.error());
+                return eawr::core::Result<auth::ValueList>::success({});
+            }));
+        const std::string error = run_script(session);
+        expect(error.empty(), label + ": unexpected error '" + error + "'");
+        expect(session.commands.size() == 1 && contains(session.commands.front(), "1#0 report 1 2 3 " + expected),
+               label + ": commands\n" + joined(session.commands));
+        const auto saved = session.scheduler->save();
+        expect(saved.has_value(), label + ": save" + (saved ? std::string() : ": " + saved.error().message));
+        const auto hash = session.scheduler->state_hash();
+        expect(hash.has_value(), label + ": hash" + (hash ? std::string() : ": " + hash.error().message));
+    };
+    run("Test_List, 1, 2", "list result", "EAWR-SCRIPT-0206: table write inside a table.sort comparator");
+    run("Test_List", "empty list result", "none");
+    run("Object.Event_Object_In_Range, Handler, 1", "proximity registration", "EAWR-SCRIPT-0206");
+    run("Object.Cancel_Event_Object_In_Range, Handler", "proximity cancellation", "EAWR-SCRIPT-0206");
+}
+
 // getn charges each element as it counts a table without a stored size: with
 // the budget spent, a count over a long table faults at its first charge
 // instead of walking the table first. Qualified calls: see sflua.hpp.
@@ -186,6 +227,7 @@ void run_sandbox() {
                         auth::codes::impure_comparator, "comparator mutates the sorted table");
     expect_create_error("Hits = 0; table.sort({3, 1, 2}, function(a, b) Hits = Hits + 1; return a < b end)",
                         auth::codes::impure_comparator, "comparator writes a global");
+    expect_comparator_binding_error_keeps_saves();
     expect_create_error("while true do end", auth::codes::instruction_budget, "budget stops the chunk");
     expect_create_error("while true do pcall(function() while true do end end) end", auth::codes::instruction_budget,
                         "pcall cannot absorb a budget fault");

@@ -1,14 +1,6 @@
 #include "land_overlay_view.hpp"
 #include "live_session_view.hpp"
 
-#include <godot_cpp/classes/mesh.hpp>
-#include <godot_cpp/classes/rendering_server.hpp>
-#include <godot_cpp/classes/world3d.hpp>
-#include <godot_cpp/variant/array.hpp>
-#include <godot_cpp/variant/packed_color_array.hpp>
-#include <godot_cpp/variant/packed_vector3_array.hpp>
-#include <godot_cpp/variant/string.hpp>
-
 #include <array>
 #include <vector>
 
@@ -16,19 +8,9 @@ namespace eawr::presentation::godot_backend {
 namespace {
 
 using godot::Color;
-using godot::RenderingServer;
 using godot::Vector3;
 using sim::tactical::LandOverlayPoint;
 using sim::tactical::LandOverlaySquadState;
-
-// Unshaded vertex colour that ignores depth, so the lines read through terrain and models.
-constexpr const char* overlay_shader = R"GODOT(
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_test_disabled;
-void fragment() {
-    ALBEDO = COLOR.rgb;
-}
-)GODOT";
 
 constexpr float lift = 1.5F; // above the ground, world units
 
@@ -73,21 +55,17 @@ Color colour_of(LandOverlaySquadState state) {
 
 } // namespace
 
-LandOverlayView::LandOverlayView(godot::Node3D& host) {
-    if (host.get_world_3d().is_valid()) scenario_ = host.get_world_3d()->get_scenario();
-}
-
-LandOverlayView::~LandOverlayView() { release(); }
+LandOverlayView::LandOverlayView(godot::Node3D& host) : mesh_(host, DebugDrawMesh::Kind::lines) {}
 
 void LandOverlayView::set_shown(bool shown) {
     shown_ = shown;
     drawn_tick_ = ~std::uint64_t{0};
-    if (!shown_) release();
+    if (!shown_) mesh_.release();
 }
 
 void LandOverlayView::frame(const sim::tactical::LandOverlayData* data, const sim::tactical::LandTerrain& terrain,
                             const LiveSessionView& live) {
-    if (!shown_ || data == nullptr || data->tick == drawn_tick_ || !scenario_.is_valid()) return;
+    if (!shown_ || data == nullptr || data->tick == drawn_tick_ || !mesh_.ready()) return;
     drawn_tick_ = data->tick;
     Lines lines;
     lines.terrain = &terrain;
@@ -117,42 +95,7 @@ void LandOverlayView::frame(const sim::tactical::LandOverlayData* data, const si
             lines.segment(member.position, member.slot_target, Color(colour.r * 0.6F, colour.g * 0.6F, colour.b * 0.6F));
         }
     }
-    auto* rendering = RenderingServer::get_singleton();
-    if (rendering == nullptr) return;
-    if (!shader_.is_valid()) {
-        shader_ = rendering->shader_create();
-        rendering->shader_set_code(shader_, godot::String(overlay_shader));
-        material_ = rendering->material_create();
-        rendering->material_set_shader(material_, shader_);
-    }
-    if (instance_.is_valid()) { rendering->free_rid(instance_); instance_ = godot::RID(); }
-    if (mesh_.is_valid()) { rendering->free_rid(mesh_); mesh_ = godot::RID(); }
-    if (lines.positions.empty()) return;
-    godot::PackedVector3Array positions;
-    godot::PackedColorArray colours;
-    positions.resize(static_cast<int64_t>(lines.positions.size()));
-    colours.resize(static_cast<int64_t>(lines.colours.size()));
-    for (std::size_t i = 0; i < lines.positions.size(); ++i) {
-        positions.set(static_cast<int64_t>(i), lines.positions[i]);
-        colours.set(static_cast<int64_t>(i), lines.colours[i]);
-    }
-    godot::Array arrays;
-    arrays.resize(godot::Mesh::ARRAY_MAX);
-    arrays[godot::Mesh::ARRAY_VERTEX] = positions;
-    arrays[godot::Mesh::ARRAY_COLOR] = colours;
-    mesh_ = rendering->mesh_create();
-    rendering->mesh_add_surface_from_arrays(mesh_, RenderingServer::PRIMITIVE_LINES, arrays);
-    rendering->mesh_surface_set_material(mesh_, 0, material_);
-    instance_ = rendering->instance_create2(mesh_, scenario_);
-}
-
-void LandOverlayView::release() {
-    auto* rendering = RenderingServer::get_singleton();
-    if (rendering == nullptr) return;
-    for (godot::RID* rid : {&instance_, &mesh_, &material_, &shader_}) {
-        if (rid->is_valid()) rendering->free_rid(*rid);
-        *rid = godot::RID();
-    }
+    mesh_.upload(lines.positions, lines.colours);
 }
 
 } // namespace eawr::presentation::godot_backend

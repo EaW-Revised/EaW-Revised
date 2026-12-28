@@ -7,6 +7,12 @@ eawr_target_project_warnings(vfs_tests)
 
 add_test(NAME vfs_contracts COMMAND vfs_tests)
 
+add_executable(vfs_patch_tests patch_tests.cpp)
+target_link_libraries(vfs_patch_tests PRIVATE eawr::vfs)
+target_compile_features(vfs_patch_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(vfs_patch_tests)
+add_test(NAME vfs_submod_patches COMMAND vfs_patch_tests)
+
 # A 2007 installation with Steam's patch archives; skips unless EAWR_EAW_GAME_ROOT and EAWR_2007_GAME_ROOT are both set.
 add_executable(edition_data_tests edition_data_tests.cpp)
 target_link_libraries(edition_data_tests PRIVATE eawr::vfs)

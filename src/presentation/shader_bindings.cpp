@@ -83,7 +83,7 @@ constexpr auto semantics = std::to_array<Semantic>({
     {"FOW_TEX_V", EngineInput::fog_v, UpdateDomain::scene, 1U, 4U, 1U},
     {"CLOUD_TEX_U", EngineInput::cloud_u, UpdateDomain::scene, 1U, 4U, 1U},
     {"CLOUD_TEX_V", EngineInput::cloud_v, UpdateDomain::scene, 1U, 4U, 1U},
-    {"WIND_BEND_VECTOR", EngineInput::wind_bend, UpdateDomain::scene, 1U, 4U, 1U},
+    {"WIND_BEND_VECTOR", EngineInput::wind_bend, UpdateDomain::instance, 1U, 4U, 1U},
     {"WIND_GRASS_PARAMS", EngineInput::wind_grass, UpdateDomain::scene, 1U, 4U, 1U},
 });
 } // namespace
@@ -124,8 +124,9 @@ bool retail_bound_semantic(std::string_view semantic) {
 bool engine_bound_semantic(std::string_view semantic) {
     return !semantic.empty() && !material_semantic(semantic) && retail_bound_semantic(semantic);
 }
-// Texture and sampler parameters follow the same rule. The original also binds the REFLECTION and REFRACTION texture semantics
-// (through the effect class, not the table); this renderer has no provider for them, so they refuse like any bound name.
+// Texture and sampler parameters follow the same rule. REFLECTION and REFRACTION are not in the table: the original only notes
+// which texture carries them, and its water and ice draws set that texture (TerrainWater note, R-19). This renderer has no
+// provider for them, so they refuse like a bound name.
 bool bound_resource_semantic(std::string_view semantic) {
     return retail_bound_semantic(semantic) || core::iequals(semantic, "REFLECTION") || core::iequals(semantic, "REFRACTION");
 }

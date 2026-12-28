@@ -8,6 +8,7 @@
 // no file write or flush ever runs on the simulation thread or under the session mutex.
 
 #include "eawr/core/gc_ai_stats.hpp"
+#include "eawr/core/gc_equation_profile.hpp"
 #include "eawr/core/gc_profile.hpp"
 
 #include <atomic>
@@ -95,7 +96,7 @@ public:
             const std::lock_guard lock(mutex_);
             if (closing_) return;
             const auto now = std::chrono::steady_clock::now();
-            if (!started_) { started_ = true; origin_ = now; previous_ = snapshot(); previous_roles_ = role_snapshot(); previous_copy_ = copy_snapshot(); }
+            if (!started_) { started_ = true; origin_ = now; previous_ = snapshot(); previous_roles_ = role_snapshot(); previous_copy_ = copy_snapshot(); previous_eq_ = equation_snapshot(); previous_qk_ = query_snapshot(); }
             const Snapshot current = snapshot();
             const Snapshot delta = difference(previous_, current);
             previous_ = current;
@@ -171,6 +172,10 @@ public:
             }
             if (!copy_first) line += '}';
             previous_copy_ = copies_now;
+            // #8542: the desire equations and the perception query kinds, by interned id: {"id":[calls,inclusive_ms,exclusive_ms]}, ids that
+            // ran this tick only. The id -> name tables ("eq_names", "qk_names") list a name once, in the row where its id first appears.
+            append_named(line, "eq", previous_eq_, equation_snapshot(), equation_names, eq_written_, "eq_names");
+            append_named(line, "qk", previous_qk_, query_snapshot(), query_names, qk_written_, "qk_names");
             line += "}\n"; // the row
             if (queue_.size() < max_queued_rows) queue_.push_back(std::move(line));
         }
@@ -178,6 +183,44 @@ public:
     }
 
 private:
+    static void append_json_name(std::string& line, const std::string& name) {
+        line += '"';
+        for (const char c : name) {
+            if (c == '"' || c == '\\') { line += '\\'; line += c; }
+            else if (static_cast<unsigned char>(c) >= 0x20) line += c;
+        }
+        line += '"';
+    }
+    static void append_named(std::string& line, const char* group, NamedSnapshot& previous, const NamedSnapshot& now,
+        const NameTable& table, std::size_t& written, const char* names_group) {
+        bool first = true;
+        for (std::size_t i = 0; i < name_slots; ++i) {
+            if (now[i].calls == previous[i].calls) continue;
+            char item[128];
+            std::snprintf(item, sizeof(item), "%s\"%zu\":[%llu,%.3f,%.3f]", first ? "" : ",", i,
+                static_cast<unsigned long long>(now[i].calls - previous[i].calls),
+                static_cast<double>(now[i].inclusive_ns - previous[i].inclusive_ns) / 1.0e6,
+                static_cast<double>(now[i].exclusive_ns - previous[i].exclusive_ns) / 1.0e6);
+            if (first) { line += ",\""; line += group; line += "\":{"; }
+            line += item;
+            first = false;
+        }
+        if (!first) line += '}';
+        previous = now;
+        if (written == 0) written = 1; // id 0 is the fixed overflow row, never re-listed
+        const auto fresh = table.since(written);
+        if (fresh.empty()) return;
+        line += ",\""; line += names_group; line += "\":{";
+        bool name_first = true;
+        for (const auto& [id, name] : fresh) {
+            line += name_first ? "\"" : ",\"";
+            line += std::to_string(id); line += "\":";
+            append_json_name(line, name);
+            name_first = false;
+        }
+        line += '}';
+        written = fresh.back().first + 1;
+    }
     static constexpr std::size_t max_queued_rows = 1U << 20;
 
     TickTrace() {
@@ -210,6 +253,8 @@ private:
             queue_.clear();
             closing_ = false;
             started_ = false;
+            eq_written_ = 0;
+            qk_written_ = 0;
             writer_running_ = true;
             active_.store(true, std::memory_order_relaxed);
         }
@@ -256,6 +301,8 @@ private:
     Snapshot previous_{};
     RoleSnapshot previous_roles_{};
     CopySnapshot previous_copy_{};
+    NamedSnapshot previous_eq_{}, previous_qk_{};
+    std::size_t eq_written_{}, qk_written_{};
 };
 
 } // namespace eawr::gc_profile

@@ -341,6 +341,45 @@ void pattern_needs_enough_hitches() {
     check(!hub.view().sim_pattern.empty(), "enough hitches: the pattern line appears");
 }
 
+void pattern_starts_at_the_fifth_hitch() {
+    DiagHub hub;
+    SimFeed feed;
+    hub.request(Consumer::overlay, true);
+    hub.attach_sim(feed, "tactical");
+    std::uint64_t wall = 1'000'000;
+    for (std::uint64_t tick = 1; tick <= 310; ++tick) {
+        wall += tick_us;
+        Tick t;
+        if (tick >= 60 && tick % 60 == 0) { t.ms = 40.0F; t.phase_ms = 36.0F; } // 60, 120, 180, 240, 300
+        push_tick(feed, tick, wall, t);
+        if (tick % 10 == 0) hub.pump(wall);
+        if (tick == 299) {
+            hub.pump(wall + 1'100'000);
+            check(hub.view().tick_hitches == 4 && hub.view().sim_pattern.empty(), "four hitches: no pattern line yet");
+        }
+    }
+    hub.pump(wall + 2'000'000);
+    check(hub.view().tick_hitches == 5 && !hub.view().sim_pattern.empty(), "the fifth hitch brings the pattern line");
+}
+
+// A frame can be slow while none of its measured parts is above its own median: the hitch then names no part.
+void frame_hitch_without_a_slow_part_names_none() {
+    DiagHub hub;
+    hub.request(Consumer::overlay, true);
+    std::uint64_t wall = 1'000'000;
+    for (std::uint64_t frame = 1; frame <= 100; ++frame) {
+        const float ms = frame == 80 ? 45.0F : 16.7F;
+        wall += static_cast<std::uint64_t>(ms * 1000.0F);
+        push_frame(hub, frame, wall, ms, 8.0F, 3.0F); // main, render thread and GPU are the same in every frame
+    }
+    hub.pump(wall + 1000);
+    check(hub.view().frame_hitches == 1 && hub.view().hitches.size() == 1, "the slow frame is one hitch");
+    if (hub.view().hitches.empty()) return;
+    const HubHitchLine& line = hub.view().hitches.front();
+    check(line.phase.empty() && line.phase_excess_ms == 0.0F, "no part grew: no part is named");
+    check(line.text.find("+0.0") == std::string::npos, "the line shows no part with +0.0 ms");
+}
+
 void frame_pattern_has_no_tick_wording() {
     DiagHub hub;
     SimFeed feed;
@@ -447,6 +486,8 @@ int main() {
     producer_cost_by_readers();
     two_owners_do_not_fight_over_the_hub();
     pattern_needs_enough_hitches();
+    pattern_starts_at_the_fifth_hitch();
+    frame_hitch_without_a_slow_part_names_none();
     frame_pattern_has_no_tick_wording();
     main_thread_rule_says_engine_not_measured();
     ended_session_is_forgotten();

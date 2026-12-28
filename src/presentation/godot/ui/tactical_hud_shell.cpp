@@ -2,8 +2,6 @@
 
 #include "legacy/mesh_alpha_scroll.hpp"
 
-#include <cmath>
-
 namespace eawr::presentation::godot_backend {
 using tactical_hud_detail::text;
 using tactical_hud_detail::rect2;
@@ -27,8 +25,14 @@ godot::Ref<godot::Shader> scroll_shader() {
     return shader;
 }
 
-// Retail TIME wraps at 28800 s (the environment effect clock rule); a float uniform keeps its precision that way.
-constexpr double effect_clock_wrap_seconds = 28800.0;
+// HCB-09a: the shell's own items lie below every child node (a node's draw index is its child index, from 0): the meshes in
+// their order, then the panel art, then the planet name. The engine sorts siblings by draw index alone and, above 16 of
+// them, leaves equal ones in any order, so each item needs an index of its own.
+constexpr int planet_draw_index = -1;
+constexpr int panel_draw_index = -2;
+int mesh_draw_index(const std::size_t mesh, const std::size_t meshes) {
+    return panel_draw_index - static_cast<int>(meshes - mesh);
+}
 
 } // namespace
 
@@ -59,6 +63,7 @@ void EawrTacticalHud::setup(Setup setup, TextureButton* options) {
         }
         const RID item = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(item, get_canvas_item());
+        rendering->canvas_item_set_draw_index(item, mesh_draw_index(items_.size(), setup_.meshes.size()));
         // Faceplate UVs repeat (UI-L2); the shell is scaled, so sample linearly.
         rendering->canvas_item_set_default_texture_repeat(item, RenderingServer::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
         rendering->canvas_item_set_default_texture_filter(item, RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_LINEAR);
@@ -80,6 +85,8 @@ void EawrTacticalHud::setup(Setup setup, TextureButton* options) {
     }
     panel_item_ = rendering->canvas_item_create();
     rendering->canvas_item_set_parent(panel_item_, get_canvas_item());
+    rendering->canvas_item_set_draw_index(panel_item_, panel_draw_index);
+    planet_.set_draw_index(planet_draw_index);
     rendering->canvas_item_set_default_texture_filter(panel_item_, RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_LINEAR);
     update_processing();
     options_ = options;
@@ -110,7 +117,7 @@ void EawrTacticalHud::update_processing() {
 // AotCW, #9689), so it is not the galaxy's held animation clock.
 void EawrTacticalHud::advance_effect_time(const double delta) {
     if (scroll_materials_.empty()) return;
-    effect_time_ = std::fmod(effect_time_ + std::max(0.0, delta), effect_clock_wrap_seconds);
+    effect_time_ = model::advance_shell_effect_time(effect_time_, delta);
     for (const auto& material : scroll_materials_) {
         material->set_shader_parameter("eawr_effect_time", static_cast<float>(effect_time_));
     }

@@ -63,6 +63,23 @@ int main() {
     const auto upload = one.note_upload_rejection("unit 7 (UNSC_HALCYON) shader Foo.fx: Godot rejected mesh");
     expect(upload && contains(*upload, "UNSC_HALCYON") && contains(*upload, "Godot rejected mesh"), "the line carries the asset name");
 
+    // Parts left out because nothing draws their shader: one line per (shader, model), however many ships use it.
+    UndrawnLiveLog shaders;
+    const auto part = shaders.note_unknown_shader("ModHull.fx", "Mod_Cruiser", "data/art/models/mod_cruiser.alo", 5);
+    expect(part && contains(*part, "shader=ModHull.fx") && contains(*part, "surfaces=5") && contains(*part, "type=Mod_Cruiser")
+               && contains(*part, "model=data/art/models/mod_cruiser.alo"),
+           "the line names the shader, the parts left out, the type and the model");
+    expect(!shaders.note_unknown_shader("ModHull.fx", "Mod_Cruiser", "data/art/models/mod_cruiser.alo", 5).has_value()
+               && !shaders.note_unknown_shader("MODHULL.FX", "Mod_Cruiser_Two", "data/art/models/mod_cruiser.alo", 5).has_value(),
+           "another ship of the same model prints nothing, whatever the spelling of the shader");
+    expect(shaders.note_unknown_shader("ModHull.fx", "Mod_Frigate", "data/art/models/mod_frigate.alo", 1).has_value()
+               && shaders.note_unknown_shader("ModGlass.fx", "Mod_Cruiser", "data/art/models/mod_cruiser.alo", 1).has_value(),
+           "another model and another shader announce");
+    std::size_t shader_lines = 3;
+    for (std::size_t index = 0; index < 100; ++index)
+        if (shaders.note_unknown_shader("ModHull.fx", "T", "model " + std::to_string(index), 1).has_value()) ++shader_lines;
+    expect(shader_lines == UndrawnLiveLog::shader_line_limit + 1, "limit shader lines plus one notice");
+
     if (failures != 0) std::cerr << failures << " check(s) failed\n";
     return failures == 0 ? 0 : 1;
 }

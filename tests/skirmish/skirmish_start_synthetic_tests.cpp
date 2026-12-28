@@ -1171,9 +1171,9 @@ void synthetic_start() {
         auto live = tactical::TacticalSession::create(setup, live_content);
         expect(static_cast<bool>(live), "skirmish with a skipped placement starts with its live fog policy");
         if (live) {
-            const auto encoded = tactical::write_replay(live.value().record());
-            const auto replay = encoded ? tactical::parse_replay(encoded.value())
-                : eawr::core::Result<tactical::TacticalReplay>::failure(encoded.error());
+            const auto live_replay = tactical::write_replay(live.value().record());
+            const auto replay = live_replay ? tactical::parse_replay(live_replay.value())
+                : eawr::core::Result<tactical::TacticalReplay>::failure(live_replay.error());
             expect(static_cast<bool>(replay), "skipped skirmish live recording round-trips");
             if (replay) {
                 const auto context = skirmish::replay_fog_context(replay.value().setup);

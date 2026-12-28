@@ -224,6 +224,8 @@ bool EffectMode::State::write_report() const {
         << ", \"registry_resources_after_release\": " << registry_resources_after_release
         << ", \"empty_suspensions\": " << (backend ? backend->suspensions() : 0)
         << ", \"lazy_recreations\": " << (backend ? backend->recreations() : 0)
+        << ", \"draw_creations\": " << (backend ? backend->draw_creations() : 0)
+        << ", \"material_fills\": " << (backend ? backend->material_fills() : 0)
         << ", \"restore_asset_acquisitions\": " << (backend ? backend->restore_asset_acquisitions() : 0)
         << ", \"asset_acquisitions\": " << (backend ? backend->asset_acquisitions() : 0)
         << ", \"released_by\": " << json(released_by) << "},\n"

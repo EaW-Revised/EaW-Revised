@@ -11,6 +11,7 @@
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "ui_test_support.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
@@ -148,6 +149,21 @@ void test_battle_messages() {
                && looks.pending == data::ui::Rgba8{255, 32, 32, 240} && looks.font == "EmpireAtWar-Bold",
            "BE-03 and TM-09 looks");
     expect(looks.countdown_x == 0.005 && looks.countdown_y == 0.25, "RP-06: the tactical countdown line position comes from GameConstants");
+    const ui::ComponentFont banner{"Banner Face", 7};
+    const ui::ComponentFont stock_countdown = ui::countdown_font(looks, banner);
+    expect(stock_countdown.face == "Banner Face" && stock_countdown.point_size == 7,
+           "RP-06: without the countdown font tags the countdown lines keep the banner's font");
+    data::XmlNode countdown;
+    countdown.children = {tag("Game_Play_UI_Countdown_Font_Name", " Mod Countdown "), tag("Game_Play_UI_Countdown_Font_Size", "14")};
+    const ui::ComponentFont modded_countdown = ui::countdown_font(ui::battle_message_looks(countdown), banner);
+    expect(modded_countdown.face == "Mod Countdown" && modded_countdown.point_size == 14,
+           "#9082: Game_Play_UI_Countdown_Font_Name and _Size set the countdown lines' font");
+    countdown.children = {tag("Game_Play_UI_Countdown_Font_Size", "big")};
+    const ui::BattleMessageLooks bad_countdown = ui::battle_message_looks(countdown);
+    expect(ui::countdown_font(bad_countdown, banner).point_size == 7
+               && std::any_of(bad_countdown.diagnostics.begin(), bad_countdown.diagnostics.end(), [](const auto& row) {
+                      return row.message.starts_with("Game_Play_UI_Countdown_Font_Size"); }),
+           "a malformed countdown font size warns and keeps the banner's size");
     expect(looks.strategic_countdown_x == 0.01 && looks.strategic_countdown_y == 0.03 && looks.strategic_countdown_spacing == 0.06,
            "WGEP-173: the strategic production countdown position and line spacing come from GameConstants");
     expect(ui::parse_countdown_colour(" 64, 128, 255, 255 ") == data::ui::Rgba8{64, 128, 255, 255} && !ui::parse_countdown_colour("64, 128, 255"),

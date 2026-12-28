@@ -167,21 +167,27 @@ inline constexpr std::size_t max_hardpoints_per_type = 65535;
 // Sums of hardpoint health saturate here so the int64 Q24 totals cannot wrap (2^37 whole units).
 // The old 255 x 2^28 whole-unit bound was below it, so every previously loadable type sums exactly as before.
 inline constexpr std::int64_t max_hardpoint_health_total_raw = std::int64_t{1} << 61;
-// Health bound in whole source units. FoC keeps health in floats with no cap (SKI-64); mods
-// author up to 9,999,999 before the Object_Max_Health_Multiplier_* scale (Stargate's build pad;
-// AaW's Arc_Hammer 960000 x 1.5). 2^28 keeps a hull times the
-// x256 difficulty scale below 2^61, and the service rules' exact products below 2^165 of 192 bits.
+// Bound of a hardpoint's health, a shield, an energy pool, a speed and a repair amount, in whole source units.
 inline constexpr std::int64_t max_durability_health = std::int64_t{1} << 28;
-// The int64 budget the comment above states: a hull times the largest difficulty health scale
-// (256), in Q24. Hardpoint sums are saturated at max_hardpoint_health_total_raw instead.
+// A shield times the largest difficulty scale (256), in Q24. Hardpoint sums are saturated at
+// max_hardpoint_health_total_raw instead.
 static_assert(max_durability_health * 256 * math::Fixed::scale < (std::int64_t{1} << 61),
-    "a difficulty-scaled hull must stay in int64 Q24");
+    "a difficulty-scaled shield must stay in int64 Q24");
+// Hull bound in whole source units. FoC keeps health in floats with no cap (SKI-64); mod hulls reach
+// 3,000,000,000 after the health multiplier (#9971). scale_profile saturates a difficulty-scaled hull here, and command bonuses saturate a raised
+// hull or shield at max_raised_health_raw. With hull M <= 2^61, hardpoint totals S, T <= 2^61 and the constraint
+// C <= 2^52 (all raw), the largest exact products of the service rules are C x M x T <= 2^174 (HS-02, HS-03) and
+// (T x M + S x M) x H <= 2^184 (HR-04) of 192 bits; HS-04 divides in two steps when its product is larger.
+inline constexpr std::int64_t max_hull_health = std::int64_t{1} << 32;
+// The sum of a hull and a shield (decay, damage tracking, time to death) must fit int64.
+inline constexpr std::int64_t max_raised_health_raw = std::int64_t{1} << 61;
+static_assert(max_hull_health * math::Fixed::scale <= max_raised_health_raw, "a hull must stay in the sums' int64 budget");
 // Bound of one projectile's or blast's authored damage: the damage pipeline's products stay in
 // Q24 (damage.hpp), independently of the larger health bound.
 inline constexpr std::int64_t max_hit_damage = std::int64_t{1} << 20;
 
 // Fails with EAWR-SIM-0305 unless type IDs strictly increase, every hull is in
-// (0, max_durability_health], a type has at most max_hardpoints_per_type (65535) hardpoints, a destroyable hardpoint's
+// (0, max_hull_health], a type has at most max_hardpoints_per_type (65535) hardpoints, a destroyable hardpoint's
 // health is in (0, max_durability_health] and any other hardpoint's is zero, repair values,
 // speeds and the three rules are >= 0 and bounded by max_durability_health, and the speed
 // modifier and the damaged fraction are at most 1.

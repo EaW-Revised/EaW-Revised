@@ -50,6 +50,10 @@ class ConsoleZeroCostContracts(unittest.TestCase):
             if source.name != "viewer_host_console.cpp":
                 self.assertNotIn("open_console(", text, source.name)
                 self.assertNotIn("memnew(EawrConsoleOverlay)", text, source.name)
+        # DC-11: the launcher's off switch and the Tweaks switch decide together, in the one place that caches the answer.
+        self.assertEqual(console.count("console_enabled_ ="), 1)
+        self.assertIn("console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments, "
+                      "settings.gameplay.developer_console);", console)
         toggle = console.split("bool ViewerHost::console_toggle_pressed(", 1)[1].split("\n}\n", 1)[0]
         # A closed console: a non-key event returns first, then one compare against the cached code, before any lookup.
         self.assertLess(toggle.index("key == nullptr"), toggle.index("code != console_key_code_"))

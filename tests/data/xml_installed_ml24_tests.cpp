@@ -89,6 +89,19 @@ int main() {
         const auto* own = object.value().value(row.tag);
         expect(own != nullptr && own->value.raw_text != row.expected, label + ": the variant itself authors a placeholder");
     }
+    // ML-27 (#12303): the stock base types that repeat a behaviour list tag hold every occurrence, in document order.
+    const std::vector<Row> repeated{
+        {"N_Small_Ground_Base_Shield_Build_Pad", "Behavior",
+            "TACTICAL_BUILD_OBJECTS, REVEAL, HIDE_WHEN_FOGGED, CAPTURE_POINT, BASE_SHIELD, TACTICAL_BUILD_OBJECTS, REVEAL"},
+        {"Prop_Good_Ground_Area", "LandBehavior", "DUMMY_TOOLTIP, UNIT_AI"},
+        {"Prop_MoistureCollector", "LandBehavior", "LAND_OBSTACLE, LAND_OBSTACLE"},
+        // Its faction variant authors the tag once, which replaces the inherited list.
+        {"E_Small_Ground_Base_Shield_Build_Pad", "Behavior", "TACTICAL_BUILD_OBJECTS,REVEAL, BASE_SHIELD, HIDE_WHEN_FOGGED"}};
+    for (const auto& row : repeated) {
+        const auto object = loaded.value().catalog.resolve(row.object);
+        expect(object && object.value().single_text(row.tag) == row.expected,
+            std::string(row.object) + " " + std::string(row.tag) + ": reads " + std::string(row.expected));
+    }
     if (failures != 0) {
         std::cerr << failures << " stock ML-24 contract(s) failed\n";
         return 1;

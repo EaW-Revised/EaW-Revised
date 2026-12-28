@@ -7,6 +7,7 @@
 #include "eawr/core/text.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/land_card_team.hpp"
 #include "eawr/presentation/ui/land_spread.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/scene/scene.hpp"
@@ -265,7 +266,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             if (squadron_type != nullptr) {
                 team_name = squadron_type->id;
                 homogeneous = squadron_type->homogeneous;
-                // WHE-63 / AB-01: the authored team container supplies the bar's
+                // WHE-63 / CBA-01: the authored team container supplies the bar's
                 // ability pair; the purchase squadron's default is not its display type.
                 if (!squadron_type->team_abilities.empty()) {
                     team_ability = ui::ability_index(squadron_type->team_abilities.front().type);
@@ -278,12 +279,9 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
                 const auto company = std::find_if(tables->land_companies.begin(), tables->land_companies.end(),
                     [&](const units::LandCompany& row) { return battle::type_id(row.id) == container_instance->type_id; });
                 if (company != tables->land_companies.end()) {
-                    if (company->team_type_authored && !company->team_type.empty())
-                        team_name = company->team_type;
-                    else if (company->direct_object && !company->members.empty())
-                        team_name = company->members.front().type;
-                    else
-                        team_name = company->id;
+                    // L-2: without a team the wrapper stands for this one member, which keeps its own identity.
+                    if (const auto team = ui::land_card_team(*company)) team_name = *team;
+                    else unit.entity = container;
                 }
             }
             if (team_ability == ui::ability_none) {
@@ -452,7 +450,7 @@ void BattleInput::refresh_abilities(const LiveSessionView& live) {
     ability_bar_ = card_slots_ == 0 ? ui::AbilityBar{} : ui::ability_bar(card_layout_, card_units_, state, ability_icon_);
     // RG-03: unsupported authored abilities retain their disabled button and a reason.
     for (auto& button : ability_bar_.buttons) {
-        // AB-09: active plus blocked has neither a ready unit nor an all-active group.
+        // CBA-09: active plus blocked has neither a ready unit nor an all-active group.
         if (live.options().land && ui::land_toggle_kind(button.ability) != sim::tactical::AbilityKind::none
             && (!ability_state_ || !ability_commands_ || !ui::ability_click(button, false, state))) button.disabled = true;
         for (const auto& unit : card_units_) {
@@ -519,7 +517,7 @@ bool BattleInput::ability_click(const std::size_t index, const bool right, const
     beacon_gate_.cancel();
     ++ability_requests_;
     note_commands_.owner = this;
-    // #561 (AB-11): a targeted activation first takes its target from the next world click.
+    // #561 (CBA-11): a targeted activation first takes its target from the next world click.
     if (request->targeted && request->kind == ui::AbilityRequest::Kind::activate && ability_commands_ != nullptr) {
         ability_target_ = *request;
         note("ability " + std::string(ui::ability_name(request->ability)) + ": pick a target");
@@ -537,7 +535,7 @@ void BattleInput::cancel_ability_target(const char* why) {
 }
 
 bool BattleInput::press_ability(const std::uint32_t ability, const LiveSessionView& live) {
-    // AB-10: the key presses every shown button of the ability.
+    // CBA-10: the key presses every shown button of the ability.
     refresh_cards(live);
     bool pressed = false;
     for (std::size_t index = 0; index < ability_bar_.buttons.size(); ++index) {
@@ -545,6 +543,16 @@ bool BattleInput::press_ability(const std::uint32_t ability, const LiveSessionVi
         pressed = ability_click(index, false, live) || pressed;
     }
     return pressed;
+}
+
+bool BattleInput::release_occupant(const sim::EntityId host, const sim::EntityId occupant, LiveSessionView& live) {
+    ui::TacticalIntent intent;
+    intent.verb = ui::TacticalVerb::land_unload;
+    intent.units = {host};
+    intent.target = occupant;
+    const bool issued = !live.view_only() && live.command_sink() && live.command_sink()->issue(intent);
+    note("card unload " + std::to_string(host) + " occupant " + std::to_string(occupant) + (issued ? "" : " refused"));
+    return issued;
 }
 
 bool BattleInput::card_click(const std::size_t slot, const bool shift, const LiveSessionView& live) {

@@ -43,6 +43,8 @@ from tools.inventory.census_review import (
 )
 from tools.inventory.census_mechanics import (
     tag_family,
+    committed_display_ids,
+    stable_display_ids,
 )
 from tools.inventory.census_report import (
     encode,
@@ -52,34 +54,21 @@ from tools.inventory.census_report import (
     proposed_issues,
 )
 
-tokens.__module__ = __name__
-text.__module__ = __name__
-fields.__module__ = __name__
-Catalog.__module__ = __name__
-value.__module__ = __name__
-menu.__module__ = __name__
-abilities.__module__ = __name__
-dependencies.__module__ = __name__
-selected_fields.__module__ = __name__
-weapon.__module__ = __name__
-rule_index.__module__ = __name__
-tag_family.__module__ = __name__
-region_digest.__module__ = __name__
-changed_fingerprints.__module__ = __name__
-encode.__module__ = __name__
-write_text.__module__ = __name__
-doc_tables.__module__ = __name__
-refresh_doc.__module__ = __name__
-proposed_issues.__module__ = __name__
+
+def moved_message(names):
+    return ("Reviewed fingerprints moved: " + ", ".join(names) +
+            ". Re-review these consumers and update data/census/mechanic-review.json; "
+            "then regenerate with EAWR_EAW_GAME_ROOT set: " + REGENERATE)
 
 
-def census(game_root):
+def census(game_root, moved=None):
+    """The census. A moved reviewed region stops it, unless the caller passes a list to collect the moved ones."""
     review = json.loads((ROOT / "data/census/mechanic-review.json").read_text(encoding="utf-8"))
     review_changes = changed_fingerprints(review)
-    if review_changes:
-        raise ValueError("Reviewed fingerprints moved: " + ", ".join(review_changes) +
-                         ". Re-review these consumers and update data/census/mechanic-review.json; "
-                         "then regenerate with EAWR_EAW_GAME_ROOT set: " + REGENERATE)
+    if moved is not None:
+        moved.extend(review_changes)
+    elif review_changes:
+        raise ValueError(moved_message(review_changes))
     catalog = Catalog(game_root)
     registry = load_registry(ROOT / "docs/tag-coverage/statuses.json")
     pairs = {(cls.lower(), row["tag"].lower()): row for row in registry["rows"] for cls in row["classes"]}
@@ -280,8 +269,9 @@ def census(game_root):
         m["affected_obtainable_roots"] = sorted(set(m["affected_units"]) & set(roots))
         m["units_blocked"] = len(m["affected_units"]) if m["status"] in ("missing", "partial") else 0
         m["registry_evidence"].sort(key=lambda e: (e["class"], e["tag"]))
-    for index, key in enumerate(sorted(mechanics), 1):
-        mechanics[key]["display_id"] = f"M{index:03}"
+    display_ids, retired = stable_display_ids(mechanics, committed_display_ids(ROOT / "data/census/space-units.json"))
+    for key, display_id in display_ids.items():
+        mechanics[key]["display_id"] = display_id
     ordered = sorted(mechanics.values(), key=lambda m: (-m["units_blocked"], m["title"], m["id"]))
     weapon_defs = {"hardpoints": {}, "projectiles": {}}
     for row in roster.values():
@@ -291,12 +281,13 @@ def census(game_root):
                 weapon_defs[category][record["id"]] = record
             row["weapons"][category] = [r["id"] for r in records]
     return {"schema_version": 1, "profile": "foc", "scope_rules": ["UC-01", "UC-02", "UC-03", "UC-04", "UC-05", "UC-06"],
-            "mechanic_review": {"changed_code": review_changes, "source": "data/census/mechanic-review.json"},
+            "mechanic_review": {"changed_code": [], "source": "data/census/mechanic-review.json"},
             "catalog_namespace_collisions": sorted(catalog.defs[k]["id"] for k in catalog.nested if k in catalog.defs),
             "inputs": [{"logical_path": p, "sha256": h} for p, h in sorted(catalog.hashes.items())],
             "stations": stations, "obtainable_roots": sorted(set(roots)),
             "weapon_definitions": {k: dict(sorted(v.items())) for k, v in weapon_defs.items()},
-            "units": sorted(roster.values(), key=lambda r: r["id"].lower()), "mechanics": ordered}
+            "units": sorted(roster.values(), key=lambda r: r["id"].lower()), "mechanics": ordered,
+            **({"retired_mechanics": retired} if retired else {})}
 
 
 def handler_needs(row, mechanic, need):
@@ -626,15 +617,18 @@ def main():
             print("SKIPPED: EAWR_EAW_GAME_ROOT is not set")
             return 77
         parser.error("--game-root or EAWR_EAW_GAME_ROOT is required")
+    moved = [] if args.check else None  # a check compares first: a moved region does not hide drift (#10173)
+    failed = False
     try:
-        data = census(args.game_root)
+        data = census(args.game_root, moved)
         encoded = encode(data)
         if args.check:
             if not args.output.is_file() or args.output.read_text(encoding="utf-8") != encoded:
                 print("Census data/evidence is stale; re-review changed registry/walk evidence, then "
                       "regenerate with EAWR_EAW_GAME_ROOT set: " + REGENERATE, file=sys.stderr)
-                return 1
-            print(f"Census in sync: {len(data['units'])} objects, {len(data['mechanics'])} mechanics")
+                failed = True
+            else:
+                print(f"Census in sync: {len(data['units'])} objects, {len(data['mechanics'])} mechanics")
         else:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             write_text(args.output, encoded)
@@ -642,14 +636,17 @@ def main():
         if args.docs and not refresh_doc(args.docs, data, args.check):
             print("Census Markdown tables are stale; regenerate with EAWR_EAW_GAME_ROOT set: " +
                   REGENERATE, file=sys.stderr)
-            return 1
+            failed = True
         if args.issues_out and not args.check:
             args.issues_out.parent.mkdir(parents=True, exist_ok=True)
             write_text(args.issues_out, proposed_issues(data))
-        return 0
     except (CorpusError, ValueError, ET.ParseError, OSError) as exc:
         print("Census failed: " + str(exc), file=sys.stderr)
-        return 1
+        failed = True
+    if moved:
+        print("Census failed: " + moved_message(moved), file=sys.stderr)
+        failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

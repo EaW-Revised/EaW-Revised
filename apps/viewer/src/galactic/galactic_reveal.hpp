@@ -59,12 +59,8 @@ namespace eawr::viewer::galactic {
         sim::galactic::observed_planets(observer, truth->fleets(), {truth->view_player()}, truth->movement(), truth->actor_records()));
     changes.observer = std::move(observer);
     // Owner decision B (11-25): fog off shows an enemy planet's ACTUAL income (and its breakdown): the reveal view
-    // publishes the unfiltered rows. Fog on keeps the observer filter.
-    if (const auto* forecast = truth->economy_forecast(); forecast && truth->unfiltered_income_rows()) {
-        auto revealed = *forecast;
-        revealed.planets = *truth->unfiltered_income_rows();
-        changes.economy_forecast = std::move(revealed);
-    }
+    // shares the publication's unfiltered forecast, no copy. Fog on keeps the observer filter.
+    if (truth->economy_forecast()) changes.economy_forecast = truth->unfiltered_economy_forecast();
     return sim::galactic::GalacticSnapshot::native_view(std::move(truth), std::move(changes));
 }
 

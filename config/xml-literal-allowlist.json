@@ -92,7 +92,7 @@
   },
   {
    "file": "apps/viewer/src/live_session_death.cpp",
-   "text": "seconds_tag(clone.value(), \"Death_Fade_Time\", 0.25), tactical::logical_frames_per_second).value_or(0U);",
+   "text": "seconds_tag(*clone.value(), \"Death_Fade_Time\", 0.25), tactical::logical_frames_per_second).value_or(0U);",
    "ticket": 1861,
    "reason": "Per-object optional; sourced FoC default; absent tag stays silent by rule (#2540)."
   },

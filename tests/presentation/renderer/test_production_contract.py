@@ -137,9 +137,30 @@ class ProductionRendererContract(unittest.TestCase):
             text = text.replace(": source_color, ", ": ")
             return re.sub(r"OUTPUT_IS_SRGB\n\s*\? (.*?) : [^;]*;", r"\1;", text)
 
+        def stored_product(text: str) -> str:
+            # MGL-01 (legacy #8269): production multiplies the stored texel; the frozen
+            # prototype decodes it, multiplies in linear colour and encodes the result.
+            text, helpers = re.subn(r"\nvec3 eawr_(?:linear_to_srgb|srgb_to_linear)\(.*?\n}\n", "", text, flags=re.S)
+            self.assertEqual(helpers, 2)
+            text, decodes = re.subn(r"\n    vec3 base_linear_rgb = [^;]*;", "", text)
+            text, products = re.subn(r"vec3 eawr_linear_rgb = ([^;]*);\n    ALBEDO = eawr_linear_to_srgb\(eawr_linear_rgb\);",
+                                     r"ALBEDO = clamp(\1, 0.0, 1.0);", text)
+            # MGL-02: the vertex stage hands on light and highlight as colours, which hold 0..1.
+            text, lights = re.subn(r"eawr_vertex_diffuse = (vec4\(.*?\));", r"eawr_vertex_diffuse = clamp(\1, 0.0, 1.0);",
+                                   text, flags=re.S)
+            text, highlights = re.subn(r"eawr_vertex_specular = ([^;]*);", r"eawr_vertex_specular = clamp(\1, 0.0, 1.0);", text)
+            self.assertEqual((decodes, products, lights, highlights), (1, 1, 1, 1))
+            # MGL-08 (legacy #12569): the highlight is seen from the drawing camera; the prototype has one fixed place.
+            text, places = re.subn(r"\nuniform vec3 eawr_eye_position = [^;]*;", "", text)
+            self.assertEqual((places, text.count("eawr_eye_position")), (1, 1))
+            text = text.replace("eawr_eye_position", "CAMERA_POSITION_WORLD")
+            return re.sub(r"\n{2,}", "\n", text.replace("base_linear_rgb", "base_sample.rgb"))
+
         for name in ("meshgloss_shader_opaque", "meshgloss_shader_alpha"):
             pattern = rf"{name} = R\"GODOT\((.*?)\)GODOT\";"
-            expected = stored_values(code(re.search(pattern, prototype, re.S).group(1)))
+            expected = stored_product(stored_values(code(re.search(pattern, prototype, re.S).group(1))))
+            # FW-19: a solid surface also writes depth while the engine blends it for a fade.
+            expected = expected.replace("depth_draw_opaque", "depth_draw_always")
             if name == "meshgloss_shader_alpha":
                 # FW-19 adds the live unit's opacity to this explicit-alpha
                 # shader. Keep the frozen prototype and compare every other
@@ -150,7 +171,7 @@ class ProductionRendererContract(unittest.TestCase):
                     "ALPHA = eawr_vertex_diffuse.a;\n    ALPHA *= eawr_unit_opacity;")
             self.assertEqual(
                 expected,
-                code(re.search(pattern, production, re.S).group(1)),
+                re.sub(r"\n{2,}", "\n", code(re.search(pattern, production, re.S).group(1))),
             )
 
     def test_simulation_does_not_include_presentation(self):

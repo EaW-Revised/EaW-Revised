@@ -70,8 +70,13 @@ struct GalacticStoryPlayers {
     // session. Derived from the agreed roster, so it is the same on every peer; a multiplayer scheduler exposes
     // `Find_Player("local")` as this player only, never a per-peer local one.
     std::optional<sim::galactic::PlayerId> shared_local_player{};
+    // The session is a multiplayer one: the object-script host then has no per-peer `Find_Player("local")` and its Free_Random
+    // uses the synchronised stream (RGC-196). The story host takes the same mode as an argument.
+    bool multiplayer{};
     // Authored galactic prices, keyed by the same original-type identities as `types`.
     std::map<sim::galactic::TypeId, sim::math::Fixed> type_build_costs{};
+    // WBF-45: Type.Get_Score_Cost_Credits, the authored Score_Cost_Credits of the same identities; absent = 0.
+    std::map<sim::galactic::TypeId, sim::math::Fixed> type_score_costs{};
     // GA-20: Type.Get_Tech_Level, the authored Tech_Level of the same identities (placed and unplaced); absent = 0.
     std::map<sim::galactic::TypeId, std::int64_t> type_tech_levels{};
     // GA-12: Type.Get_Combat_Rating, the type's combat power metric (the AI's force estimate reads the same value).
@@ -143,13 +148,18 @@ struct GalacticObjectFilter {
 // Give every active game-object type of the catalog that `players.types` does not name an identity above the placed ones
 // (sorted by upper-case name, so every peer derives the same table) and store it in `players.unplaced_types`.
 // `id_floor` is the highest type identity any source (plan bindings, planet types, selection content) has handed out; the
-// unplaced identities start above both it and every type in `players.types`.
-void assign_unplaced_object_types(std::span<const std::string> names, sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
-void assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
+// new identities start above both it and every type in `players.types`. A name that `bindings` (the plan's own) already
+// identifies keeps that identity. Returns how many names got none because the identities ran out; the caller reports it.
+[[nodiscard]] std::size_t assign_unplaced_object_types(std::span<const std::string> names, sim::galactic::TypeId id_floor,
+    GalacticStoryPlayers& players, std::span<const FleetTypeBinding> bindings);
+[[nodiscard]] std::size_t assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::TypeId id_floor,
+    GalacticStoryPlayers& players, std::span<const FleetTypeBinding> bindings);
+// The highest identity the plan's bindings and one identity per planet location can take; fails when they run out.
+[[nodiscard]] core::Result<sim::galactic::TypeId> object_type_identity_floor(std::span<const FleetTypeBinding> bindings, std::size_t planets);
 // Fills `players.planet_types` from the planets' authored original type names (`players.planets`): a name that already has a
 // placed or unplaced identity keeps it; any other distinct name gets the next identity above `id_floor` and every identity in use,
-// in sorted name order. Run after assign_unplaced_object_types, with the same floor.
-void assign_planet_object_types(sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
+// in sorted name order. Run after assign_unplaced_object_types, with the same floor. Returns how many names got none, as above.
+[[nodiscard]] std::size_t assign_planet_object_types(sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
 // RGC-112: parse in authored argument order; the world owner applies this
 // immutable filter to its current actor view, including staged births.
 [[nodiscard]] core::Result<GalacticObjectFilter> parse_galactic_object_filter(
@@ -186,13 +196,18 @@ inline constexpr std::uint32_t handle_story_ai_target = 23;
 // WGCH-94: the neutralizer a scoring script's Galactic_Neutralized_Event receives (id: its owner's player id, aux: its
 // type). The hero is gone by the time the script runs, so the handle keeps what scripts ask of it, Get_Owner and Get_Type.
 inline constexpr std::uint32_t handle_story_neutralizer = 24;
+// WGEP-131/132, WGP-104: what a scoring call says about one of its objects (a planet, a created or a destroyed object) at the moment
+// the engine raised it. The call runs in the next story service, when the object may be gone or owned by another player. While it
+// runs, the object methods Is_Valid, Get_Owner, Get_Type, Get_Game_Scoring_Type and Get_Final_Blow_Player answer these facts.
+struct ScoringCallFact {
+    sim::EntityId object{};
+    sim::galactic::PlayerId owner{}, killer{}; // killer zero: not said
+    sim::galactic::TypeId type{};              // zero: not said
+};
 // WST-57: the story scripts' galactic fleet Move_To, its movement block's polls and Invade, over the story batch.
 // `conflict_pending` is true while a space or land battle is pending or running anywhere: a block then holds its fleet.
-// `invade` runs at the batch's publication: the local player's invasion order for the fleet's transports, journaled.
-using GalacticStoryInvasion = std::function<core::Result<bool>(sim::galactic::GalacticSession&, sim::galactic::PlanetId,
-    std::span<const sim::EntityId>)>;
-void add_galactic_fleet_move_rules(GalacticWorldImmediateRules&, std::function<bool()> conflict_pending,
-    GalacticStoryInvasion invade = {});
+// Invade answers the planet and the fleet's transports (or a warning); the order itself is a story command (verb_story_invade).
+void add_galactic_fleet_move_rules(GalacticWorldImmediateRules&, std::function<bool()> conflict_pending);
 
 // Mounted GameObject modules and their authored type bindings. This inventory
 // is independent of story plots and of the galactic AI scheduler.
@@ -366,6 +381,13 @@ public:
     [[nodiscard]] virtual bool flag(sim::galactic::story::Player, std::uint64_t planet, std::string_view name) const = 0;
 };
 
+// WST-55/57: the verb of a story script's Invade (arguments: the planet, the table of transports). Not a seat order: the link's
+// commit lands it at the call's place among the script's Story_Events and plot edits, so an event before it can arm the mission
+// that takes the landing over, and one after it cannot.
+inline constexpr std::string_view verb_story_invade = "galactic.story_invade_order";
+// Who lands it: the local player's invasion order for the transports, journaled. True when an invasion was queued.
+using GalacticStoryInvasion = std::function<core::Result<bool>(sim::galactic::PlanetId, std::span<const sim::EntityId>)>;
+
 // legacy #6634: the verb a story script's Letter_Box_In / Letter_Box_Out stages (arguments: "in" or "out", then the seconds as
 // text). Not a plot-engine verb: the session turns it into a local presentation request for the plot owner's seat, in the
 // ordered commit of the story service (see GameSession::connect_story_link).
@@ -401,6 +423,10 @@ public:
     GalacticStoryLink& operator=(const GalacticStoryLink&) = delete;
     // Before the first step only: the scripts read the link from the service threads without a lock.
     void bind(std::span<const sim::galactic::story::SubPlotDef> definitions, std::unique_ptr<GalacticStorySink> sink);
+    void set_invasion(GalacticStoryInvasion);
+    // Asked before the owner above: a replay has landed the order from its journal already, so it only tells the plots of the
+    // landing at the order's place among the script's events. True when the order needs no landing of its own.
+    void set_repeated_invasion(GalacticStoryInvasion);
     // The ordered commit of the commands the scripts staged in one service (see ScriptedGalacticSession::
     // set_story_command_committer). Consumes the story verbs it commits, in command order.
     [[nodiscard]] core::Result<void> commit(script::authoritative::ServiceReport&) const;
@@ -432,7 +458,7 @@ private:
 // commands through that service's normal commit. No module, no resident instance (a save from before it) or no such handler:
 // nothing happens. `sequence` is the caller's strictly increasing event counter.
 [[nodiscard]] core::Result<void> submit_galactic_scoring_call(script::authoritative::ScriptScheduler&, const GalacticStoryScripts&,
-    std::string event, script::authoritative::ValueList arguments, std::uint64_t& sequence);
+    std::string event, script::authoritative::ValueList arguments, std::uint64_t& sequence, std::span<const ScoringCallFact> facts = {});
 
 // WST-20 (3)/55: deliver the plot engine's callbacks. `definitions` is the engine's sub-plot table the calls index.
 // A call for a sub-plot whose script is not running (never started, finished or detached) is dropped.

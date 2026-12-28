@@ -72,6 +72,7 @@ int main(int argc, char* argv[]) {
     test_peacebringer_blast_session();
     test_deployment_abilities();
     test_lure();
+    test_ability_armor();
     test_self_destruct_projectile_order();
     test_self_destruct();
     test_gui_name_is_no_handler_selector();
@@ -93,11 +94,14 @@ int main(int argc, char* argv[]) {
     test_laser_defence();
     test_projectile_defence_producers();
     test_skirmish_automatic_jammer_by_mode();
+    test_nebula_exit_ready_once();
+    test_sensor_jamming_time();
     test_projectile_defence_transaction();
     test_impact_shooter_bonus();
     test_fire_range_bonus();
     test_targeting_range_bonus();
     test_script_invulnerable();
+    test_script_invulnerable_delivery();
     test_script_cannot_be_killed();
     test_script_despawn();
     test_script_despawn_whole();
@@ -118,6 +122,7 @@ int main(int argc, char* argv[]) {
     test_script_teleport();
     test_script_teleport_marker_facing();
     test_script_teleport_layer_height();
+    test_script_teleport_squadron_hold();
     test_hero_environment_damage_routing();
     test_hero_damage_after_escorts_die();
     test_hero_wingmen();
@@ -150,11 +155,16 @@ int main(int argc, char* argv[]) {
     test_damage_ability_limits();
     test_turbo_session();
     test_expiry_snapshot_keeps_timed_duration();
+    test_end_causes();
+    test_plan_signals();
     test_defend_stand_in();
+    test_defend_ends_without_shield();
+    test_engine_loss_ends_speed_modes();
     test_autofire_rules();
     test_rejections();
     test_launched_squadron_sfoils();
     test_created_squadron_autofire();
+    test_player_autofire_preference();
     test_barrage_proxy_and_override();
     test_cluster_bomb_and_reveal_ping();
     test_squadron_reveal_ping();

@@ -79,10 +79,32 @@ class CampaignEntryContracts(unittest.TestCase):
         atlas = texture.split("if (slot.origin == model::TextureOrigin::atlas) {", 1)[1].split("} else if (slot.origin", 1)[0]
         self.assertLess(atlas.index("cache_.find(sized_key("), atlas.index("reload_page()"))
         standalone = texture.split("slot.origin == model::TextureOrigin::standalone) {", 1)[1]
-        self.assertLess(standalone.index("standalone_size_.find("), standalone.index("assets::load_texture(filesystem_"))
+        self.assertLess(standalone.index("standalone_size_.find("), standalone.index("assets::load_texture("))
         self.assertIn("standalone_size_[slot.logical_path]", standalone)
         release = textures.split("std::uint64_t UiTextures::release_images() {", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("standalone_size_", release, "the kept sizes are what answer a cached slot after the release")
+
+    def test_a_finished_theme_keeps_no_picture_pixels(self):
+        # The pixels of a standalone picture are needed until its texture exists. Another size takes them back from the card.
+        textures = (ROOT / "src/presentation/godot/ui/theme_builder.cpp").read_text(encoding="utf-8")
+        step = textures.split("bool ThemeBuildTask::step() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("textures_.release_pictures();", step)
+        texture = textures.split("Ref<Texture2D> UiTextures::texture(", 1)[1].split("\nThemeBuildTask::", 1)[0]
+        self.assertLess(texture.index("picture_index().find("), texture.index("assets::load_texture("))
+        self.assertLess(texture.index("->get_image()"), texture.index("assets::load_texture("))
+        self.assertIn("picture_index().add(", texture)
+
+    def test_no_dialog_skin_is_drawn_from_the_battle_notice_theme(self):
+        # The HUD's own theme leaves out the dialogs' pictures (theme variations). A control that names a variation must
+        # therefore have a theme of its own: the ones under the HUD are made by the dialog builder or by the results dialog.
+        ui = ROOT / "src/presentation/godot/ui"
+        build = (ui / "tactical_hud_build.cpp").read_text(encoding="utf-8")
+        self.assertIn("for (model::ThemeStyle& style : notice_theme.variations) style.textures.clear();", build)
+        for source in [*ui.glob("tactical_hud*.cpp"), *SRC.glob("map_mode*.cpp")]:
+            self.assertNotIn("set_theme_type_variation(", source.read_text(encoding="utf-8"), source.name)
+        overlay = (ui / "battle_overlay.cpp").read_text(encoding="utf-8")
+        self.assertEqual(overlay.count("set_theme_type_variation("), 1)
+        self.assertIn("result_dialog_->frame->add_child(bar);", overlay, "the results scroll bar uses the results dialog's theme")
 
     def test_lan_lobby_and_host_started_campaign_release_before_the_build(self):
         setup = (SRC / "skirmish_setup_mode.cpp").read_text(encoding="utf-8")
@@ -108,6 +130,13 @@ class CampaignEntryContracts(unittest.TestCase):
             self.assertIn("GalacticMode::from_command_line()", body)
             self.assertIn("start_galactic(std::move(campaign_options))", body)
 
+    def test_a_chosen_save_is_read_alone(self):
+        # #6490: loading one save must not read and check every other one again.
+        host = (SRC / "viewer_host_ready.cpp").read_text(encoding="utf-8")
+        restore = host.split("front_options.saved_game_launcher =", 1)[1].split("\n        };", 1)[0]
+        self.assertIn("platform::read_save_slot(", restore)
+        self.assertNotIn("list_saved_games(", restore)
+
     def test_restore_shares_the_menu_content_behind_the_chain_guard(self):
         # #8577: a second Vfs + catalogue copy for a restore stayed resident beside the menu's (~2.2 GB).
         host = (SRC / "viewer_host_ready.cpp").read_text(encoding="utf-8")
@@ -117,8 +146,14 @@ class CampaignEntryContracts(unittest.TestCase):
         scene = (SRC / "galactic/galactic_scene.cpp").read_text(encoding="utf-8")
         mount = scene.split("bool GalacticMode::State::mount()", 1)[1].split("\nbool ", 1)[0]
         self.assertNotIn("restore_save", mount, "the chain-match guard decides, not the start kind")
-        self.assertEqual(mount.count("options.setup_content && !options.lan_start"), 2)
+        self.assertNotIn("lan_start", mount, "a lobby launch takes the content too")
         self.assertIn("setup.matches_chain(", mount)
+
+    def test_lobby_launch_takes_the_lobby_content(self):
+        host = (SRC / "viewer_host_process.cpp").read_text(encoding="utf-8")
+        launch = host.split("lan->take_galactic_launch()", 1)[1].split("std::make_unique<GalacticMode>", 1)[0]
+        self.assertIn("campaign_options.setup_content = skirmish_setup_->content();", launch)
+        self.assertIn('has("--eawr-gc-fresh-content")', launch)
 
     def test_content_chain_mismatch_falls_through_to_fresh_mount(self):
         scene = (SRC / "galactic/galactic_scene.cpp").read_text(encoding="utf-8")
@@ -131,14 +166,24 @@ class CampaignEntryContracts(unittest.TestCase):
 
     def test_lists_come_from_the_data(self):
         screen = (SRC / "campaign_setup_screen.cpp").read_text(encoding="utf-8")
-        self.assertIn("load_galactic_data(", screen)
+        self.assertTrue("load_galactic_data(" in screen or "shared_galactic_data(" in screen)  # #11185 shares the load
         self.assertIn("tables_->campaigns", screen)
         self.assertIn("tables_->factions", screen)
+        # #8614: the staging screen and the tutorial picker keep the one shared load, not a deep copy each.
+        header = (SRC / "campaign_setup_screen.hpp").read_text(encoding="utf-8")
+        self.assertIn("std::shared_ptr<const data::galactic::GalacticData> tables_;", header)
+        self.assertNotIn("*loaded.value()", screen)
         model = (ROOT / "src/presentation/ui/campaign_setup.cpp").read_text(encoding="utf-8")
         # No campaign, set or faction name is spelt in the model or the screen.
         for name in ("Sandbox", "Underworld", "Rebel", "Empire", "Consortium", "Zann"):
             self.assertNotIn(name, model)
             self.assertNotIn(name, screen)
+
+    def test_each_campaign_dialog_build_has_its_own_timeline_mark(self):
+        shell = (SRC / "front_end_mode.cpp").read_text(encoding="utf-8")
+        for name in ("campaign", "tutorial", "story"):  # #8614
+            build = shell.split(f"state.build_{name}_screen();\n", 1)[1]
+            self.assertTrue(build.lstrip().startswith(f'MenuTimeline::mark("fe_{name}_screen");'), name)
 
     def test_screen_follows_the_staging_dialog(self):
         screen = (SRC / "campaign_setup_screen.cpp").read_text(encoding="utf-8")

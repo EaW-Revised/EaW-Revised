@@ -63,12 +63,19 @@ mutators return a distinct wrapper of the post-mutation value. ASCII conversion
 is implemented. Non-ASCII narrow conversion and the native-width numeric
 not-found sentinel remain explicit unsupported boundaries.
 
+`ThreadValue` has `Set` and `Reset` here; `Get`, which the original also registers and one stock land mission calls, is missing
+(legacy EAWR-11916). The other calls the data makes that no host serves are listed in
+[Lua-visible declarations](behaviour/lua-api-declarations.md#calls-the-data-makes-that-we-do-not-serve).
+
 ## Logical loading and PGLua
 
 All script and module bytes are obtained from the supplied `Vfs`. Module cache
 keys and `?` substitutions preserve the request spelling exactly. Search begins
 with `./?.lua;./?.lc`, then each configured directory's `.lua` and `.lc`
-patterns in insertion order. Nil/no module results become boolean true; false
+patterns in insertion order; a directory without a slash at its end gets one, and a
+repeat of a listed directory is dropped (L-03, the same for the authoritative host).
+While a module runs, `_REQUIREDNAME` holds the request; the caller's value comes back
+when it succeeds, and a module that fails leaves its own name there, as in Lua 5.0.2 (L-03a). Nil/no module results become boolean true; false
 and failures do not become truthy cache hits. `loadfile` and `dofile` use the
 same VFS callback and cannot fall back to a native path.
 
@@ -77,7 +84,8 @@ retail scalar widths, tags 0/3/4, the documented prototype order and positive
 depth-first persistence IDs. It validates counts, strings, nesting, operands,
 indices, jump targets, trailing bytes, and project quotas before calling Lua.
 It then emits a standard Lua 5.0.2 chunk with target-native string lengths and
-omits only the persistence ID. Opcode IDs 28 and 32, unknown opcodes, whole-state
+omits only the persistence ID. Opcode IDs 28 and 32 run with the upstream semantics
+(PG-G02). Unknown opcodes, whole-state
 persistence, suspended-state restoration, and saved-function fixups are not
 executed and report `EAWR-SCRIPT-0006`.
 

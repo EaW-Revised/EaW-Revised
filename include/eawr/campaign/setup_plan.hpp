@@ -4,6 +4,7 @@
 #include "eawr/campaign/galaxy.hpp"
 #include "eawr/core/load_note.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -12,6 +13,9 @@
 #include <vector>
 
 namespace eawr::campaign {
+
+// The most planets one campaign plan keeps (the planet graph's bound); later ones are left out with a load note.
+inline constexpr std::size_t campaign_max_planets = 4096;
 
 struct CampaignPlayerBinding {
     sim::galactic::GalacticPlayer player;
@@ -30,6 +34,9 @@ struct CampaignCustomOptions {
     std::int64_t starting_tech{};
     std::int64_t maximum_tech{};
     bool allow_heroes{true};
+    // WGP-71, WAR-01: 0 always, 2 ask. Only a single-player campaign admits another value than ask.
+    std::uint8_t auto_resolve{auto_resolve_ask};
+    static constexpr std::uint8_t auto_resolve_always = 0, auto_resolve_ask = 2;
     friend bool operator==(const CampaignCustomOptions&, const CampaignCustomOptions&) = default;
 };
 struct CampaignSetupOptions {
@@ -153,6 +160,8 @@ public:
     // of the graph (CGS-06) has no entry here.
     [[nodiscard]] std::span<const std::string> route_names() const noexcept { return route_names_; }
     [[nodiscard]] sim::EntityId first_free_entity_id() const noexcept { return first_free_; }
+    // WGP-71: the auto-resolve option conflicts are arbitrated with (WAR-03/06).
+    [[nodiscard]] std::uint8_t auto_resolve() const noexcept { return auto_resolve_; }
 private:
     CampaignSetupPlan() = default;
     friend core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::GalacticData&,
@@ -164,6 +173,7 @@ private:
     CampaignSetupMode mode_{CampaignSetupMode::single_player};
     CampaignRulesFlavour rules_flavour_{CampaignRulesFlavour::single_player};
     std::optional<std::uint32_t> vote_timeout_seconds_;
+    std::uint8_t auto_resolve_{CampaignCustomOptions::auto_resolve_ask};
     bool debug_spawn_types_{};
     std::vector<CampaignPlayerBinding> player_bindings_;
     std::optional<sim::galactic::PlayerId> solo_reference_human_;

@@ -7,21 +7,29 @@
 #include "foc_ai_contract_fixtures.hpp"
 #include "ai_script_evaluators.hpp"
 #include "tactical_ai_internal.hpp"
+#include "../../galactic/workshop_mod_folder.hpp"
+#include "../../support/env.hpp"
 #include "../../support/result.hpp"
+#include "eawr/core/text.hpp"
+#include "eawr/script/script_text.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/script/numeric/binary64.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace foc_contract {
@@ -63,6 +71,10 @@ std::map<std::string, std::string> corpus() {
             "    if player then\n      local team = player.Get_Team()\n"
             "      if not seen[team] then\n        seen[team] = true\n        count = count + 1\n        table.insert(teams, team)\n      end\n    end\n  end\n"
             "  GlobalValue.Set('Teams', teams)\n  return count\nend\n"},
+        // Asks for a faction no content defines when told to (WST-92: a script error that ends the script).
+        {"Data/Scripts/Evaluators/Lost.lua", base +
+            "calls = 0\nfunction Evaluate(tag)\n  calls = calls + 1\n"
+            "  if string.lower(tag) == 'lost' then Find_Player('NO_SUCH_FACTION') end\n  return calls\nend\n"},
         // A scalar write is still a command an evaluator may not issue.
         {"Data/Scripts/Evaluators/ScalarWrite.lua", base +
             "function Evaluate()\n  GlobalValue.Set('Count', 5)\n  return 7\nend\n"},
@@ -90,6 +102,10 @@ constexpr char equations_xml[] =
     "<TableCacheEq>Script_TableCache.Evaluate</TableCacheEq>"
     "<ScalarWriteEq>Script_ScalarWrite.Evaluate</ScalarWriteEq>"
     "<TeamCountEq>Script_TeamCount.Evaluate</TeamCountEq>"
+    "<LostEq>Script_Lost.Evaluate{Parameter_Script_String = \"lost\"}</LostEq>"
+    "<LostA>Script_Lost.Evaluate{Parameter_Script_String = \"a\"}</LostA>"
+    "<LostB>Script_Lost.Evaluate{Parameter_Script_String = \"b\"}</LostB>"
+    "<LostC>Script_Lost.Evaluate{Parameter_Script_String = \"c\"}</LostC>"
     "<MissingEq>Script_Nope.Evaluate</MissingEq>"
     "<DeepEq>Script_Deep.Evaluate</DeepEq>"
     "</Root>";
@@ -150,7 +166,7 @@ void numeric_and_failures() {
     EvaluatorRig rig;
     if (!rig.evaluators) return;
     const auto names = rig.evaluators->names();
-    expect(names == std::vector<std::string>({"BOOM", "BOUND", "BROKEN", "COUNTER", "ECHO", "REACH", "SCALARWRITE", "SUM", "TABLECACHE", "TEAMCOUNT", "WORDS", "ZERO"}),
+    expect(names == std::vector<std::string>({"BOOM", "BOUND", "BROKEN", "COUNTER", "ECHO", "LOST", "REACH", "SCALARWRITE", "SUM", "TABLECACHE", "TEAMCOUNT", "WORDS", "ZERO"}),
         "WGA-453: the catalogue is the Lua modules directly under the evaluator directory");
     expect(rig.evaluators->known("SUM") && rig.evaluators->known("BROKEN") && !rig.evaluators->known("DEEP")
         && !rig.evaluators->known("NOTES"), "WGA-453: nested files and non-Lua files are not evaluators");
@@ -185,15 +201,30 @@ void retained_state_and_cleanup() {
         "WGA-453: the cleanup also runs after a failed Evaluate (Evaluate ran for a, b, c; Evaluator_Clean_Up ran after a, b and the failed call: 3*100+3)");
 }
 
+void script_error_fails_one_lookup() {
+    // PE-29, WST-92: a host call's script error ends the evaluator's script, but only that lookup fails. The next lookup loads
+    // the module again, with fresh globals, for the same and for another player.
+    EvaluatorRig rig;
+    if (!rig.evaluators) return;
+    rig.world.host->setup.faction_names = {"REBEL", "EMPIRE"};
+    expect(rig.eval("LostA") == ai::real(1) && rig.eval("LostB") == ai::real(2), "PE-29: the evaluator keeps its state while nothing fails");
+    expect(!rig.eval("LostEq").has_value(), "PE-29: a lookup that asks for an unknown faction fails");
+    expect(rig.eval("LostC") == ai::real(1), "PE-29: the next lookup of the module answers, from a fresh load");
+    expect(rig.eval("LostC", 1) == ai::real(2), "PE-29: so does another player's");
+    expect(rig.eval("SumEq") == ai::real(5), "PE-29: the other modules are untouched");
+}
+
 void evaluator_phase_rollback() {
     using eawr::testing::must;
     for (const unsigned workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(workers);
         EvaluatorRig rig, oracle;
+        for (auto* owner : {&rig, &oracle}) owner->world.host->setup.faction_names = {"REBEL", "EMPIRE"};
         expect(rig.eval("CountA") == ai::real(100) && oracle.eval("CountA") == ai::real(100), "evaluator phase begins with actual retained Lua globals");
         const auto original_view = rig.world.view; const auto before = rig.evaluators->stats();
         const auto work = [](EvaluatorRig& owner) {
-            std::vector<std::optional<Real>> values{owner.eval("CountB"), owner.eval("BoundEq"), owner.eval("BrokenEq")};
+            std::vector<std::optional<Real>> values{owner.eval("CountB"), owner.eval("BoundEq"), owner.eval("BrokenEq"),
+                owner.eval("LostA"), owner.eval("LostEq"), owner.eval("LostB")};
             auto next = std::make_shared<ai::WorldView>(*owner.world.view); ++next->tick;
             owner.world.view = next; owner.world.host->view = next;
             values.push_back(owner.eval("CountC"));
@@ -435,6 +466,264 @@ void plan_thread_script_perception() {
         }
     }
 }
+
+// #11904 (WBP-42, TL-29): a build pad's own script asks what stands on the pad and switches that object's fire and reveal, in
+// its object turn. The pad is empty first (nil, one credit per question), then holds the structure that player 1 builds.
+void object_turn_pad_contents() {
+    namespace m = eawr::sim::math;
+    const auto whole = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    constexpr tactical::TypeId pad_type = 20, building = 30, satellite = 40;
+    struct Outcome { std::vector<std::string> hashes; std::vector<tactical::PlayerCommand> commands; std::size_t diagnostics{}; std::int64_t paid{}; eawr::sim::EntityId child{}; };
+    const auto run = [&](const std::size_t workers) -> std::optional<Outcome> {
+        tactical::TacticalSetup setup;
+        setup.seed = 11904;
+        setup.players = {{1, 1, 100, tactical::player_flag_commandable}, {3, 3, 300, 0}};
+        setup.units = {{1, pad_type, 1}};
+        tactical::TacticalContent content;
+        auto& rules = content.economy;
+        rules.players = {{1, whole(1000), 20, false}, {3, whole(1000), 20}};
+        rules.menus = {{pad_type, 100, {{building, tactical::BuildKind::structure, tactical::BuildQueue::units, whole(100), 30, 30, 0, true}}, 0, false}};
+        rules.pads.neutral = 3;
+        rules.pads.capture = {{pad_type, whole(100), whole(1), {100}, false, true, true}};
+        rules.pads.construction = {{building, satellite, whole(100), 1, 1}};
+        rules.pads.influence = {{pad_type, false}, {building, false}, {satellite, false}};
+        for (const auto type : {pad_type, building, satellite}) {
+            tactical::DurabilityProfile profile;
+            profile.type_id = type;
+            profile.max_hull = whole(300);
+            content.durability.profiles.push_back(profile);
+            content.sensors.push_back({type, whole(500)});
+        }
+        foc::AiSetup ai_setup;
+        ai_setup.seed = setup.seed;
+        ai_setup.players = {{1, "EMPIRE", false, false, ""}, {3, "NEUTRAL", true, false, ""}};
+        for (const auto& [id, name, script] : std::vector<std::tuple<tactical::TypeId, const char*, const char*>>{
+                 {pad_type, "PAD", "OBJ_PAD"}, {building, "UC", ""}, {satellite, "SATELLITE", ""}}) {
+            foc::AiType type;
+            type.type_id = id;
+            type.name = name;
+            type.lua_script = script;
+            ai_setup.content.types.push_back(type);
+        }
+        std::map<std::string, std::string> modules = corpus();
+        for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+            modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+        modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+        modules["Data/Scripts/GameObject/OBJ_PAD.lua"] =
+            "function Base_Definitions() ServiceRate=0; LastService=0; done=false end\n"
+            "function main()\n  while true do\n    if not done then\n"
+            "      local child = Object.Get_Build_Pad_Contents()\n      local owner = Object.Get_Owner()\n"
+            "      if child == nil then\n        owner.Give_Money(-1)\n      else\n        done = true\n"
+            "        child.Prevent_All_Fire(true)\n        child.Enable_Behavior(24, false)\n        owner.Give_Money(-500)\n      end\n"
+            "    end\n    coroutine.yield(true)\n  end\nend\n";
+        auto world = tactical::TacticalSession::create(setup, content);
+        expect(world.has_value(), "WBP-42: the pad world creates");
+        if (!world) return std::nullopt;
+        auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+        expect(session.has_value(), "WBP-42: the pad script session creates");
+        if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        Outcome out;
+        for (unsigned frame = 0; frame < 20; ++frame) {
+            const std::array build{tactical::PlayerCommand{{frame, 1, 1}, {1}, tactical::PadBuildPayload{building}}};
+            auto tick = frame == 5 ? session.value().step(executor, build) : session.value().step(executor);
+            expect(tick.has_value(), "WBP-42: the pad's turn completes");
+            if (!tick) { std::cerr << tick.error().message << '\n'; return std::nullopt; }
+            out.hashes.push_back(tick.value().state_sha256);
+            for (const auto& diagnostic : tick.value().scripts.diagnostics) {
+                ++out.diagnostics;
+                std::cerr << "WBP-42: unexpected diagnostic: " << diagnostic.code << ' ' << diagnostic.message << '\n';
+            }
+        }
+        const auto& last = session.value().world();
+        out.commands = last.record().commands;
+        out.paid = 1000 - last.ledgers().front().credits.raw() / whole(1).raw();
+        if (const auto pad = last.pads().find(1); pad != last.pads().end())
+            out.child = pad->second.constructed != 0 ? pad->second.constructed : pad->second.under_construction;
+        return out;
+    };
+    std::optional<Outcome> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto outcome = run(workers);
+        expect(outcome.has_value(), "WBP-42: the run completes");
+        if (!outcome) continue;
+        expect(outcome->diagnostics == 0, "WBP-42: the pad's questions raise no diagnostic");
+        const auto sent = [&](const auto& matches) {
+            return std::count_if(outcome->commands.begin(), outcome->commands.end(), [&](const tactical::PlayerCommand& command) {
+                return command.units == std::vector<eawr::sim::EntityId>{outcome->child} && matches(command.payload);
+            });
+        };
+        expect(outcome->child != 0 && sent([](const auto& payload) { return payload == tactical::CommandPayload{tactical::ScriptHoldFirePayload{true}}; }) == 1
+                && sent([](const auto& payload) {
+                    return payload == tactical::CommandPayload{tactical::ScriptEnableBehaviorPayload{tactical::script_behavior_reveal, false}};
+                }) == 1,
+            "TL-29: the pad's script holds the fire of the object on the pad and switches its reveal off, once each");
+        // 100 for the structure, 500 for the answer and one for every question the empty pad answered nil.
+        expect(outcome->paid > 600 && outcome->paid <= 610, "WBP-42: an empty pad answers nil and an occupied one its child (paid "
+            + std::to_string(outcome->paid) + ")");
+        if (!golden) golden = outcome;
+        else expect(golden->hashes == outcome->hashes && golden->paid == outcome->paid && golden->commands == outcome->commands,
+            "WBP-42: hashes and commands equal on 1/2/4/8 workers");
+    }
+}
+
+} // namespace
+
+// #11904: the pad script of an installed mod (workshop 1397421866), unmodified, on a synthetic campaign battle. It switches the
+// satellite on its pad off, asks who defends and how old the battle is, and then either switches it on again (its owner defends,
+// or the battle is old) or replaces pad and satellite by a neutral pad. The satellite is built during the battle here (the mod
+// expects one from an earlier battle), so the test lets the script wait for the finished one first.
+int installed_mod_pad_script(const std::string& id) {
+    namespace m = eawr::sim::math;
+    const auto root = eawr::testing::game_root();
+    if (!root) return eawr::testing::skip_installed("SKIPPED: set EAWR_EAW_GAME_ROOT\n", 77, std::cout);
+    const std::filesystem::path game(*root);
+    const auto folder = galactic_test::workshop_mod_folder(id, game);
+    auto layers = folder.empty() ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(folder);
+    if (layers.empty()) return eawr::testing::skip_installed("SKIPPED: workshop mod " + id + " is not installed on this host\n", 77, std::cout);
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
+    auto chain = eawr::vfs::resolve_manifest_chain(layers);
+    expect(chain.has_value(), "TL-29: the mod's data layers resolve");
+    if (!chain) return 1;
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& layer : chain.value()) mounts.push_back(std::move(layer.mount));
+    const auto files = eawr::vfs::Vfs::mount(mounts);
+    expect(files.has_value(), "TL-29: the mod's data mounts");
+    if (!files) return 1;
+    std::map<std::string, std::string> installed;
+    const auto load = [&](const std::string& path, const std::string& name) {
+        auto script = eawr::script::read_script(files.value(), path);
+        expect(script.has_value(), "TL-29: the installed Lua opens: " + path);
+        if (script) installed.insert_or_assign(name, script.value().bytes());
+    };
+    const auto libraries = files.value().enumerate("data/scripts/library", ".lua");
+    expect(libraries.has_value(), "TL-29: the installed libraries enumerate");
+    if (!libraries) return 1;
+    for (const auto& library : libraries.value())
+        load(library.canonical_path, "Data/Scripts/Library/" + std::filesystem::path(library.canonical_path).filename().string());
+    const std::string pad_module = "Data/Scripts/GameObject/ObjectScript_DefenseSatellite.lua";
+    load("data/scripts/gameobject/objectscript_defensesatellite.lua", pad_module);
+    if (failures != 0) return 1;
+    installed[pad_module] += "\nlocal authored_init = State_Init\nfunction State_Init(message)\n"
+        "  if message == OnEnter then while Object.Get_Build_Pad_Contents() == nil do Sleep(0.1) end Sleep(1.5) end\n"
+        "  authored_init(message)\nend\n";
+    const auto whole = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    constexpr tactical::TypeId pad_type = 20, neutral_pad = 22, building = 30, satellite = 40, marker = 50, ship = 51;
+    struct Outcome { std::vector<std::string> hashes; std::vector<std::string> orders; std::size_t diagnostics{}, neutral_pads{}, pads{}, satellites{}; bool held{}, switched{}; };
+    const auto run = [&](const std::size_t workers, const tactical::PlayerId defender, const int age) -> std::optional<Outcome> {
+        tactical::TacticalSetup setup;
+        setup.seed = 11904;
+        setup.players = {{1, 1, 100, tactical::player_flag_commandable}, {2, 2, 200, tactical::player_flag_commandable}, {3, 3, 300, 0}};
+        setup.units = {{1, pad_type, 1}, {2, marker, 3, {whole(3000), {}, {}}}, {3, ship, defender, {whole(3100), {}, {}}}};
+        tactical::TacticalContent content;
+        auto& rules = content.economy;
+        rules.players = {{1, whole(1000), 20, true}, {2, whole(1000), 20, true}, {3, whole(1000), 20}};
+        rules.menus = {{pad_type, 100, {{building, tactical::BuildKind::structure, tactical::BuildQueue::units, whole(100), 30, 30, 0, true}}, 0, false}};
+        rules.pads.neutral = 3;
+        rules.pads.capture = {{pad_type, whole(100), whole(1), {100, 200}, false, true, true}, {neutral_pad, whole(100), whole(1), {100, 200}, false, true, true}};
+        rules.pads.construction = {{building, satellite, whole(100), 1, 1}};
+        rules.pads.influence = {{pad_type, false}, {neutral_pad, false}, {building, false}, {satellite, false}};
+        rules.footprints = {{neutral_pad, std::nullopt, {}}};
+        for (const auto type : {pad_type, neutral_pad, building, satellite, ship}) {
+            tactical::DurabilityProfile profile;
+            profile.type_id = type;
+            profile.max_hull = whole(300);
+            content.durability.profiles.push_back(profile);
+            content.sensors.push_back({type, whole(500)});
+        }
+        foc::AiSetup ai_setup;
+        ai_setup.seed = setup.seed;
+        ai_setup.perception.campaign_game = true;
+        ai_setup.players = {{1, "EMPIRE", false, true, "Probe"}, {2, "REBEL", false, true, "Probe"}, {3, "NEUTRAL", true, false, ""}};
+        ai_setup.freestore_module = "Data/Scripts/FreeStore/ObjFree.lua";
+        ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-5000), eawr::script::numeric::LuaNumber(5000),
+            eawr::script::numeric::LuaNumber(5000), eawr::script::numeric::LuaNumber(-5000)};
+        ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root/>"},
+            {"data/xml/ai/players/probe.xml", "<AIPlayerType><Name>Probe</Name></AIPlayerType>"},
+            {"data/xml/ai/perceptualequations/objectprobe.xml", "<Root><Game_Age>" + std::to_string(age) + "</Game_Age></Root>"}};
+        ai_setup.content.categories = {{"SPACEUNIT", 1}, {"SPACESTRUCTURE", 2}};
+        for (const auto& [type_id, name, script, category] : std::vector<std::tuple<tactical::TypeId, const char*, const char*, std::uint64_t>>{
+                 {pad_type, "DEFENSE_SATELLITE_LASER_PAD", "ObjectScript_DefenseSatellite", 2}, {neutral_pad, "SECONDARY_DEFENSE_SATELLITE", "", 2},
+                 {building, "UC_SATELLITE", "", 2}, {satellite, "SATELLITE", "", 2}, {marker, "DEFENDING FORCES POSITION", "", 0}, {ship, "FRIGATE", "", 1},
+                 // The mod asks for these map markers by name too; every installed battle knows the types.
+                 {60, "SPACE STATION POSITION", "", 0}, {61, "ORBITAL SPECIAL STRUCTURE POSITION", "", 0},
+                 {62, "DEFENSIVE ORBITAL STRUCTURE POSITION", "", 0}}) {
+            foc::AiType type;
+            type.type_id = type_id;
+            type.name = name;
+            type.lua_script = script;
+            type.category_bits = category;
+            type.unit_ai = type_id == ship; // the mod looks for the defender with Find_Nearest
+            ai_setup.content.types.push_back(type);
+        }
+        auto modules = installed;
+        modules["Data/Scripts/FreeStore/ObjFree.lua"] =
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\nfunction main() while true do coroutine.yield(true) end end\n";
+        for (auto& [path, text] : modules)
+            if (eawr::core::iequals(path, "Data/Scripts/Library/PGAICommands.lua"))
+                text = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+        auto world = tactical::TacticalSession::create(setup, content);
+        expect(world.has_value(), "TL-29: the campaign pad world creates");
+        if (!world) return std::nullopt;
+        auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+        expect(session.has_value(), "TL-29: the mod's pad script starts");
+        if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        Outcome out;
+        for (unsigned frame = 0; frame < 300; ++frame) {
+            const std::array build{tactical::PlayerCommand{{frame, 1, 1}, {1}, tactical::PadBuildPayload{building}}};
+            // Within the first second: a pad with nobody near it turns neutral after that (WBP-04).
+            auto tick = frame == 5 ? session.value().step(executor, build) : session.value().step(executor);
+            expect(tick.has_value(), "TL-29: the campaign battle steps");
+            if (!tick) { std::cerr << tick.error().message << '\n'; return std::nullopt; }
+            out.hashes.push_back(tick.value().state_sha256);
+            for (const auto& refused : tick.value().refused_input) std::cerr << "TL-29: tick " << frame << ": refused " << refused.message << '\n';
+            for (const auto& note : tick.value().world.diagnostics) std::cerr << "TL-29: tick " << frame << ": " << note.code << ' ' << note.message << '\n';
+            for (const auto& diagnostic : tick.value().scripts.diagnostics) {
+                ++out.diagnostics;
+                std::cerr << "TL-29: tick " << frame << ": " << diagnostic.code << ' ' << diagnostic.message << '\n';
+            }
+        }
+        const auto& last = session.value().world();
+        for (const auto& command : last.record().commands) {
+            if (const auto* hold = std::get_if<tactical::ScriptHoldFirePayload>(&command.payload)) { out.held = hold->enabled; out.orders.push_back(hold->enabled ? "hold" : "free"); }
+            else if (const auto* reveal = std::get_if<tactical::ScriptEnableBehaviorPayload>(&command.payload)) { out.switched = !reveal->enabled; out.orders.push_back(reveal->enabled ? "on" : "off"); }
+        }
+        for (const auto& unit : last.units()) {
+            out.pads += unit.type_id == pad_type;
+            out.neutral_pads += unit.type_id == neutral_pad && unit.owner == 3;
+            out.satellites += unit.type_id == satellite || unit.type_id == building;
+        }
+        return out;
+    };
+    const std::vector<std::string> both{"hold", "off", "free", "on"}, only_off{"hold", "off"};
+    for (const auto& [defender, age, kept] : {std::tuple{tactical::PlayerId{1}, 10, true}, std::tuple{tactical::PlayerId{2}, 100, true},
+             std::tuple{tactical::PlayerId{2}, 10, false}}) {
+        std::optional<Outcome> golden;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const auto outcome = run(workers, defender, age);
+            if (!outcome) return 1;
+            std::string which = " (defender " + std::to_string(defender) + ", age " + std::to_string(age) + ", workers " + std::to_string(workers) + "; pads "
+                + std::to_string(outcome->pads) + ", neutral pads " + std::to_string(outcome->neutral_pads) + ", satellites " + std::to_string(outcome->satellites) + ", orders";
+            for (const auto& order : outcome->orders) which += ' ' + order;
+            which += ')';
+            expect(outcome->diagnostics == 0, "TL-29: the mod's pad script runs without a script error" + which);
+            if (kept) {
+                expect(outcome->orders == both && !outcome->held && !outcome->switched, "TL-29: the satellite is switched off and on again" + which);
+                expect(outcome->pads == 1 && outcome->satellites == 1 && outcome->neutral_pads == 0, "TL-29: the satellite stays" + which);
+            } else {
+                expect(outcome->orders == only_off, "TL-29: the satellite is switched off and not on again" + which);
+                expect(outcome->pads == 0 && outcome->satellites == 0 && outcome->neutral_pads == 1, "TL-29: a neutral pad replaces the attacker's" + which);
+            }
+            if (!golden) golden = outcome;
+            else expect(golden->hashes == outcome->hashes, "TL-29: the mod's pad script gives equal hashes on 1/2/4/8 workers" + which);
+        }
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+namespace {
 
 // #10229 (SOS-48): an object script's EvaluatePerception in its turn evaluates the DEFINED equation for the passed player, as the
 // original does, instead of killing the script at the dynamic-read tripwire. The thread suspends at the call, the turn runs the
@@ -723,6 +1012,7 @@ void goal_pass() {
 void script_evaluator_contracts() {
     numeric_and_failures();
     retained_state_and_cleanup();
+    script_error_fails_one_lookup();
     evaluator_phase_rollback();
     memo_key_is_typed();
     bound_context_and_helpers();
@@ -730,6 +1020,7 @@ void script_evaluator_contracts() {
     freestore_script_perception();
     plan_thread_script_perception();
     object_turn_script_perception();
+    object_turn_pad_contents();
     goal_pass();
     // Equal inputs, equal results: two independent hosts agree call by call.
     const auto first = sequence();

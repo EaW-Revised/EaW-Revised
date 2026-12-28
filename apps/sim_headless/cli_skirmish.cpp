@@ -1,4 +1,5 @@
 #include "cli_internal.hpp"
+#include "replay_check.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/platform/battle_scoring.hpp"
@@ -197,6 +198,18 @@ private:
     std::vector<std::string> events_, samples_, creations_;
 };
 
+// The two sessions of --replay-check-out, made by the battle runner's own factories.
+template <class Replayed, class Repeated> class SessionsOf final : public ReplayCheckSessions {
+public:
+    SessionsOf(const Replayed& replayed, const Repeated& repeated) : replayed_(replayed), repeated_(repeated) {}
+    eawr::core::Result<eawr::sim::tactical::TacticalSession> replay() const override { return replayed_(); }
+    eawr::core::Result<eawr::script::authoritative::ScriptedTacticalSession> live() const override { return repeated_(); }
+
+private:
+    const Replayed& replayed_;
+    const Repeated& repeated_;
+};
+
 // Opt-in diagnostic runner: reuse the production AI/scoring factories and the
 // installed battle test's content setup. Tick-zero/export mode remains separate.
 int run_ai_battle(const Options& options, const LoadedTables& loaded,
@@ -237,24 +250,31 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     std::vector<std::string> dropped;
     sk::drop_skipped_menu_options(economy.value(), skipped_types, &dropped);
     for (const auto& line : dropped) std::cerr << line << '\n';
-    std::map<tactical::PlayerId, std::string> factions;
-    std::set<tactical::PlayerId> human_seats;
-    for (const auto& player : start.players) {
-        factions.emplace(player.player.player_id, player.faction);
-        if (player.human) human_seats.insert(player.player.player_id);
-    }
-    auto scoring = eawr::platform::BattleScoring::create(*loaded.filesystem, loaded.catalog->catalog,
-        tables, std::move(factions), fixture.map, inputs.local_player, std::move(human_seats));
-    if (!scoring) return fail(scoring.error());
     const bool tracing = !options.ai_trace_path.empty();
+    const auto make_ai = [&](std::shared_ptr<eawr::script::foc::AiJournal> journal, const bool trace) {
+        std::map<tactical::PlayerId, std::string> factions;
+        std::set<tactical::PlayerId> human_seats;
+        for (const auto& player : start.players) {
+            factions.emplace(player.player.player_id, player.faction);
+            if (player.human) human_seats.insert(player.player.player_id);
+        }
+        auto scoring = eawr::platform::BattleScoring::create(*loaded.filesystem, loaded.catalog->catalog,
+            tables, std::move(factions), fixture.map, inputs.local_player, std::move(human_seats), start.setup.seed);
+        if (!scoring) return eawr::core::Result<eawr::platform::LiveAi>::failure(scoring.error());
+        return eawr::platform::live_ai(start, inputs, tables, *loaded.filesystem,
+            std::shared_ptr<const eawr::platform::BattleScoring>(std::move(scoring).value()), std::move(journal), trace);
+    };
     auto journal = std::make_shared<eawr::script::foc::AiJournal>();
-    auto ai = eawr::platform::live_ai(start, inputs, tables, *loaded.filesystem,
-        std::shared_ptr<const eawr::platform::BattleScoring>(std::move(scoring).value()), journal, tracing);
+    auto ai = make_ai(journal, tracing);
     if (!ai) return fail(ai.error());
     for (const auto& note : ai.value().load_notes) std::cerr << eawr::core::format_diagnostic(note) << '\n';
-    auto world = tactical::TacticalSession::create(sk::recording_setup(fixture, start), content.value().sensors,
-        content.value().durability, content.value().motion, content.value().fog, content.value().combat,
-        sk::victory_rules(start, tables), content.value().abilities, economy.value(), content.value().map_box);
+    const auto victory = sk::victory_rules(start, tables);
+    const auto make_world = [&] {
+        return tactical::TacticalSession::create(sk::recording_setup(fixture, start), content.value().sensors,
+            content.value().durability, content.value().motion, content.value().fog, content.value().combat,
+            victory, content.value().abilities, economy.value(), content.value().map_box);
+    };
+    auto world = make_world();
     if (!world) return fail(world.error());
     auto session = ai.value().scripts->wrap(std::move(world).value());
     if (!session) return fail(session.error());
@@ -277,6 +297,7 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     AiTrace trace(std::move(trace_players), std::move(trace_types));
     std::uint64_t shots{}, hits{}, accepted{}, rejected{}, routed{};
     std::string final_hash;
+    std::vector<std::string> world_hashes; // --replay-check-out
     std::ostringstream hashes;
     hashes << "tick,state-hash,world-state-hash\n";
     std::ostringstream command_log;
@@ -324,6 +345,7 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         }
         hashes << result.value().world.completed_tick << ',' << final_hash << ','
             << result.value().world.state_sha256 << '\n';
+        if (!options.replay_check_path.empty()) world_hashes.push_back(result.value().world.state_sha256);
         script_faults.record(result.value().scripts.tick, result.value().scripts.diagnostics);
         for (const auto& diagnostic : result.value().scripts.diagnostics) {
             auto& row = diagnostics[{diagnostic.code, diagnostic.message, diagnostic.instance, diagnostic.thread}];
@@ -416,7 +438,30 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         if (!bytes) return fail(bytes.error());
         outputs.push_back({"replay output", options.replay_out_path, std::string(bytes.value().begin(), bytes.value().end())});
     }
-    return publish(outputs);
+    if (options.replay_check_path.empty()) return publish(outputs);
+    const auto recording = session.value().record();
+    std::map<tactical::TypeId, std::string> type_names;
+    for (const auto& type : tables.units) type_names.emplace(eawr::assets::object_type_crc(type.id), type.id);
+    const auto replayed = [&] {
+        return tactical::TacticalSession::from_replay(recording, content.value().sensors, content.value().durability,
+            content.value().motion, content.value().fog, content.value().combat, victory, content.value().abilities,
+            economy.value(), content.value().map_box);
+    };
+    using Scripted = eawr::core::Result<eawr::script::authoritative::ScriptedTacticalSession>;
+    const auto repeated = [&]() -> Scripted {
+        auto again = make_ai({}, false);
+        if (!again) return Scripted::failure(again.error());
+        auto fresh = make_world();
+        if (!fresh) return Scripted::failure(fresh.error());
+        return again.value().scripts->wrap(std::move(fresh).value());
+    };
+    const SessionsOf sessions(replayed, repeated);
+    auto check = check_replay({world_hashes, recording, sessions, executor, type_names});
+    if (!check) return fail(check.error());
+    std::cerr << "replay check: " << (check.value().equal ? "equal" : "DIFFERENT") << ' ' << check.value().json;
+    outputs.push_back({"replay check", options.replay_check_path, check.value().json});
+    const auto published = publish(outputs);
+    return published != 0 || check.value().equal ? published : 5;
 }
 
 } // namespace
@@ -551,7 +596,7 @@ int run_skirmish(const Options& options) {
     }
     // #4589: a mod start may name its own space map; the map's actual SHA-256 is bound as the viewer's lobby does.
     skirmish::Fixture selected = skirmish::m2_fixture();
-    if (!options.map_path.empty() || !options.seat1_faction.empty() || !options.slots.empty() || options.seed) {
+    if (!options.map_path.empty() || !options.seat1_faction.empty() || !options.slots.empty() || options.seed || options.credits) {
         skirmish::FixtureOptions fixture_options;
         if (!options.map_path.empty()) fixture_options.map = options.map_path;
         if (options.seed) fixture_options.seed = options.seed;
@@ -564,6 +609,17 @@ int run_skirmish(const Options& options) {
         auto bound = skirmish::fixture_from_options(fixture_options, filesystem, catalog);
         if (!bound) return fail(bound.error());
         selected = std::move(bound).value();
+        if (options.credits) {
+            // The lobby's credits choice; every other match option keeps its default (the viewer's --eawr-skirmish-credits).
+            auto match = skirmish::read_match_defaults(filesystem);
+            if (!match) return fail(match.error());
+            const auto credits = eawr::sim::math::Fixed::from_integer(*options.credits);
+            if (!credits) return fail(credits.error());
+            match.value().credits = credits.value();
+            match.value().pre_built_base = selected.pre_built_base;
+            match.value().free_starting_units = selected.free_starting_units;
+            selected.match = std::move(match).value();
+        }
     }
     const auto& fixture = selected;
     // #9787: a start that selects a map (--map) loads that map's unit tables the way the viewer start does
@@ -587,7 +643,8 @@ int run_skirmish(const Options& options) {
     auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables);
     if (!inputs) return fail(inputs.error());
     // SSU-02: an AI-only diagnostic still selects a local view explicitly; this is not a human seat.
-    if (options.both_ai && !fixture.slots.empty()) inputs.value().local_player = fixture.slots.front().slot;
+    if (!fixture.slots.empty() && std::ranges::none_of(fixture.slots, [](const auto& slot) { return slot.human; }))
+        inputs.value().local_player = fixture.slots.front().slot;
     // SC-01 / #5304: the selected start can require types outside the M2 roots.
     // Share the viewer's collector and retain the start's own table bytes when none are missing.
     auto missing = skirmish::missing_start_types(fixture, inputs.value(), tables);

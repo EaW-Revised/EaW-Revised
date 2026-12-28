@@ -1,5 +1,6 @@
 #include "eawr/scene/idle_tags.hpp"
 
+#include "eawr/data/retail_values.hpp"
 #include "scene_internal.hpp"
 
 #include <algorithm>
@@ -10,10 +11,7 @@ namespace eawr::scene {
 namespace {
 
 [[nodiscard]] bool flag(const data::EffectiveObject& object, const std::string_view tag) {
-    const data::EffectiveValue* value = object.value(tag);
-    if (value == nullptr) return false;
-    const std::string text = trimmed(value->value.raw_text);
-    return ieq(text, "yes") || ieq(text, "true") || text == "1";
+    return data::retail::boolean(object.single_text(tag)).value_or(false); // ML-24, ML-25
 }
 
 // Whether a comma or whitespace separated behaviour list names `behaviour`.

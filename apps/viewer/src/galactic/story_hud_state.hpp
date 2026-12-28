@@ -17,6 +17,18 @@
 
 namespace eawr::viewer::galactic {
 
+// HCB-69: LOCK_CONTROLS drops the mouse presses of the galaxy map: the command bar, the map and the radar. Keys are not gated.
+// What the original does with the wheel is unread, so wheel turns pass. An open window (a menu, the battle prompt, a network dialog) keeps its
+// mouse: a lock must never leave a prompt that nobody can answer. The battle under the map has its own lock.
+struct StoryLockGate final {
+    bool locked{}, map_showing{}, window_open{};
+    [[nodiscard]] constexpr bool active() const noexcept { return locked && map_showing && !window_open; }
+    [[nodiscard]] constexpr bool drops_button(const bool pressed, const bool wheel) const noexcept {
+        // A release passes: its press was dropped, or came before the lock and must not leave a control held down.
+        return active() && pressed && !wheel;
+    }
+};
+
 // The local HUD state a story plot drives (#236, G9/G10; WST-49, WST-75): which components flash, whether the human's
 // controls are locked and whether map scrolling is locked. It only receives the presentation requests the session
 // published for this seat (FLASH_GUI, LOCK_CONTROLS, SCROLL_LOCK) and never reaches the simulation: nothing here is
@@ -24,8 +36,8 @@ namespace eawr::viewer::galactic {
 // HUD resolves the names it is given against the controls the loaded data authored.
 class StoryHudState final {
 public:
-    // WST-75: a FLASH_GUI reward requests a component flash with arguments enabled, 0.5 and 3. The meaning of the two
-    // numbers is unread in the debug build (WST-U09); the least visible reading is used: a 0.5 s pulse, three times.
+    // WST-75/144: a FLASH_GUI reward flashes its component for three pulses of 0.5 s; a quiet mission flashes the story
+    // button in the same pulses until the player presses it.
     static constexpr double flash_period_seconds = 0.5;
     static constexpr int flash_pulses = 3;
     // A safety cap, not a rule of the original: a plot cannot grow the list without bound.
@@ -34,6 +46,7 @@ public:
     struct Flash {
         std::string component;
         double elapsed{};
+        bool until_pressed{};
     };
 
     // Applies one request published for this seat. Returns false for a request that is not a story HUD one.
@@ -41,9 +54,9 @@ public:
         using sim::galactic::story::Consumer;
         if (request.consumer == Consumer::gui && request.reward_name == "FLASH_GUI" && !request.parameters.empty()) {
             const auto& component = request.parameters.front();
-            const auto same = std::find_if(flashes_.begin(), flashes_.end(), [&](const Flash& flash) { return equal(flash.component, component); });
-            if (same != flashes_.end()) same->elapsed = 0.0; // a new request restarts the pulse
-            else if (flashes_.size() < max_flashes) flashes_.push_back({component, 0.0});
+            const auto same = find_flash(component);
+            if (same != flashes_.end()) { same->elapsed = 0.0; same->until_pressed = false; } // a new request restarts the pulse
+            else if (flashes_.size() < max_flashes) flashes_.push_back({component, 0.0, false});
             return true;
         }
         // legacy #6634: Letter_Box_In(seconds) / Letter_Box_Out(seconds) from a story script: the bands slide in or out over
@@ -62,10 +75,36 @@ public:
         }
         if (request.consumer == Consumer::control && !request.parameters.empty()) {
             const bool on = request.parameters.front() != "0";
-            if (request.reward_name == "LOCK_CONTROLS") { controls_locked_ = on; return true; }
+            if (request.reward_name == "LOCK_CONTROLS") {
+                lock_started_ = on && (lock_started_ || !controls_locked_);
+                controls_locked_ = on;
+                return true;
+            }
             if (request.reward_name == "SCROLL_LOCK") { scroll_locked_ = on; return true; }
         }
         return false;
+    }
+
+    // WST-144: flashes the component without an end of its own; a flash already running keeps its phase.
+    void flash_until_pressed(const std::string_view component) {
+        const auto same = find_flash(component);
+        if (same != flashes_.end()) same->until_pressed = true;
+        else flashes_.push_back({std::string(component), 0.0, true});
+    }
+    void stop_flash(const std::string_view component) {
+        const auto same = find_flash(component);
+        if (same == flashes_.end()) return;
+        finished_.push_back(std::move(same->component));
+        flashes_.erase(same);
+    }
+
+    // A new or loaded session: nothing is locked or flashing. The flashes that were running count as finished, so the HUD
+    // puts their controls back.
+    void reset() {
+        auto finished = std::move(finished_);
+        for (auto& flash : flashes_) finished.push_back(std::move(flash.component));
+        *this = {};
+        finished_ = std::move(finished);
     }
 
     // Moves every pulse on. A finished flash leaves the list and its component name goes to take_finished, so the HUD can
@@ -75,21 +114,22 @@ public:
         const double length = flash_period_seconds * flash_pulses;
         for (auto& flash : flashes_) flash.elapsed += std::max(0.0, seconds);
         for (auto it = flashes_.begin(); it != flashes_.end();) {
-            if (it->elapsed >= length) { finished_.push_back(std::move(it->component)); it = flashes_.erase(it); }
+            if (!it->until_pressed && it->elapsed >= length) { finished_.push_back(std::move(it->component)); it = flashes_.erase(it); }
             else ++it;
         }
     }
 
-    // 0 at rest, 1 at the peak of a pulse; the HUD maps it onto the control's brightness.
+    // How bright the flash art is now: full at the start of each pulse, fading to dark at its end (WST-144).
     [[nodiscard]] double intensity(const Flash& flash) const noexcept {
-        constexpr double two_pi = 6.283185307179586;
-        return 0.5 - 0.5 * std::cos(two_pi * flash.elapsed / flash_period_seconds);
+        return 1.0 - std::fmod(flash.elapsed, flash_period_seconds) / flash_period_seconds;
     }
     [[nodiscard]] const std::vector<Flash>& flashes() const noexcept { return flashes_; }
     [[nodiscard]] std::vector<std::string> take_finished() { return std::exchange(finished_, {}); }
 
     [[nodiscard]] bool controls_locked() const noexcept { return controls_locked_; }
     [[nodiscard]] bool scroll_locked() const noexcept { return scroll_locked_; }
+    // True once after the controls became locked: the drag in progress is dropped then (HCB-69).
+    [[nodiscard]] bool take_lock_started() noexcept { return std::exchange(lock_started_, false); }
     // The letterbox a story script asked for: whether it is on (the target) and how far the bands have slid (0..1).
     // While it is on the game GUI is hidden (HCB-11c); the HUD owns the drawing and the authored band height.
     [[nodiscard]] bool letterbox_on() const noexcept { return letterbox_on_ || tour_on_; }
@@ -111,9 +151,13 @@ private:
             return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
     }
 
+    [[nodiscard]] std::vector<Flash>::iterator find_flash(const std::string_view component) {
+        return std::find_if(flashes_.begin(), flashes_.end(), [&](const Flash& flash) { return equal(flash.component, component); });
+    }
+
     std::vector<Flash> flashes_;
     std::vector<std::string> finished_;
-    bool controls_locked_{}, scroll_locked_{};
+    bool controls_locked_{}, scroll_locked_{}, lock_started_{};
     bool letterbox_on_{};
     bool tour_on_{};
     double letterbox_seconds_{};

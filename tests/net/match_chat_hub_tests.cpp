@@ -226,6 +226,7 @@ void announcement_helper_skips_refused_commands_and_a_replay_hub_is_local_only()
     hub.attach_local();
     expect(hub.snapshot()->attached, "a replay watcher's window is shown");
     expect(!hub.submit("hello", net::ChatChannel::all), "a replay watcher cannot post");
+    expect(hub.snapshot()->local_only && !hub.submit_ping({net::MatchPingTarget::battle_spectator, 0, {}}), "a replay watcher cannot ping");
     // Each record carries the simulation's own result (accepted), taken when its tick committed: the refused spawn (second) is
     // never announced, and nothing about when the caller asks changes that (no snapshot or event of its tick is needed).
     const std::array<tactical::DebugUseRecord, 3> records{{{0, 4, 7, 1, "money", true}, {1, 4, 8, 2, "spawn", false}, {2, 9, 7, 3, "reveal", true}}};
@@ -354,6 +355,22 @@ void chat_never_changes_the_simulation_or_its_timing() {
     expect(quiet.progress == loud.progress, "identical per-round tick progress with UI chat traffic");
     expect(quiet.hashes[0] == quiet.hashes[1] && quiet.hashes[1] == quiet.hashes[2], "all peers agree");
 }
+
+void ping_uses_the_hub_without_changing_text_chat() {
+    auto hubs = make_hubs(4);
+    const std::vector<net::MatchPingService::Seat> roster{{1, false}, {2, false}, {3, false}, {4, false}};
+    for (auto& hub : hubs) hub->set_ping_roster(roster);
+    Match match(4, raw(hubs));
+    const net::MatchPingPayload ping{net::MatchPingTarget::planet, 19, {1.0F, 2.0F, 3.0F}};
+    expect(hubs[1]->submit_ping(ping), "ping is queued");
+    expect(hubs[1]->submit("hello", net::ChatChannel::all), "chat is queued independently");
+    match.run(raw(hubs), 40);
+    expect(hubs[0]->ping_snapshot().size() == 1 && hubs[1]->ping_snapshot().size() == 1,
+           "host and ally receive the ordered ping");
+    expect(hubs[2]->ping_snapshot().empty() && hubs[3]->ping_snapshot().empty(), "enemies receive no ping");
+    expect(hubs[2]->snapshot()->lines.size() == 1 && hubs[2]->snapshot()->lines[0].text == "hello",
+           "ordinary text chat remains unchanged");
+}
 } // namespace
 
 // #10655: the host leaves a match that goes on. The next seat orders the chat, also when the others saw one line more than it
@@ -473,6 +490,48 @@ void chat_goes_on_while_the_host_is_away() {
     say(0, "from the host", {0, 1, 2});
 }
 
+// #9382 with #10655: the pings go on through the same peer that orders the chat while the host's game is gone, and the host is
+// back in charge when it returns, although it numbers behind what the others have seen.
+void pings_follow_the_peer_that_orders_the_chat() {
+    FakeNetwork network(3);
+    std::vector<std::unique_ptr<FakeTransport>> transports;
+    auto hubs = make_hubs(3);
+    net::ChatAllianceTable all(3);
+    for (net::PeerIndex a = 0; a < 3; ++a) for (net::PeerIndex b = 0; b < 3; ++b) all.set(a, b, true);
+    for (std::uint32_t peer = 0; peer < 3; ++peer) {
+        transports.push_back(std::make_unique<FakeTransport>(network, peer));
+        hubs[peer]->set_alliance(all);
+        hubs[peer]->set_ping_roster({{1, false}, {2, false}, {3, false}});
+        hubs[peer]->attach(*transports[peer], 0);
+    }
+    std::uint64_t now = 0;
+    const auto ping = [&](std::uint32_t sender, std::uint64_t planet, std::vector<std::uint32_t> shown) {
+        expect(hubs[sender]->submit_ping({net::MatchPingTarget::planet, planet, {}}), "ping is queued");
+        for (const auto end = now + 20; now < end; ++now) {
+            network.round = now;
+            for (std::uint32_t peer = 0; peer < 3; ++peer) {
+                if (!network.open[peer]) continue;
+                while (auto received = transports[peer]->poll()) hubs[peer]->receive_frame(std::move(*received));
+                hubs[peer]->pump(now);
+            }
+        }
+        for (const auto peer : shown) {
+            const auto pings = hubs[peer]->ping_snapshot();
+            expect(std::any_of(pings.begin(), pings.end(), [&](const auto& entry) {
+                return entry.message.seat == sender && entry.message.payload.object == planet; }),
+                "ping " + std::to_string(planet) + " is shown to peer " + std::to_string(peer));
+        }
+    };
+    ping(2, 11, {0, 1, 2});
+    network.open[0] = false;
+    ping(2, 12, {1, 2});
+    ping(1, 13, {1, 2});
+    ping(2, 14, {1, 2});
+    network.open[0] = true;
+    ping(2, 15, {0, 1, 2});
+    ping(0, 16, {0, 1, 2});
+}
+
 int main() {
     try {
         chat_chains_in_front_and_keeps_the_existing_handler();
@@ -481,12 +540,14 @@ int main() {
         departed_seat_is_refused();
         chat_goes_on_while_the_host_is_away();
         chat_goes_on_after_the_host_left();
+        pings_follow_the_peer_that_orders_the_chat();
         cheat_announcement_is_local_deduplicated_and_never_networked();
         announcement_helper_skips_refused_commands_and_a_replay_hub_is_local_only();
         handoff_keeps_order_and_drops_chat_on_the_old_session();
         quiet_room_catch_up_retry_and_monotonic_clock();
         harness_seam_feeds_a_host_without_a_session();
         chat_never_changes_the_simulation_or_its_timing();
+        ping_uses_the_hub_without_changing_text_chat();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

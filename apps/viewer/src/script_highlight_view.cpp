@@ -84,14 +84,10 @@ void ScriptHighlightView::prepare_effect(const vfs::Vfs& filesystem, const data:
         if (auto animation = assets::load_animation(filesystem, clip_path)) clip = std::move(animation).value();
         else unresolved_.push_back(effect.name + " idle clip: " + core::format_diagnostic(animation.error()));
     }
-    const scene::AssetAccess effect_access{
-        .exists = [&filesystem](const std::string_view file) { return static_cast<bool>(filesystem.stat(file)); },
-        .model = {}, .sha256 = {}, .particle_system = {}};
     for (const auto& mesh : model.meshes) for (const auto& submesh : mesh.submeshes) {
         if (!mesh.visible || scene::is_shadow_volume_shader(submesh.shader)) continue;
         if (effect.surfaces.size() == surfaces_per_marker) { unresolved_.push_back(effect.name + ": too many surfaces"); break; }
-        const bool effect_missing = scene::missing_material_effect(effect_access, submesh.shader);
-        const auto* selector = scene::material_selector(submesh.shader, effect_missing);
+        const auto [selector, effect_missing] = scene::mounted_selector(filesystem, submesh.shader);
         if (!selector) { unresolved_.push_back(effect.name + " shader: " + submesh.shader); continue; }
         MaterialDescription material;
         material.program = std::string(selector->program);

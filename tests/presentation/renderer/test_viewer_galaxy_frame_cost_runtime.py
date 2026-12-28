@@ -13,6 +13,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[3]
 CAMPAIGNS = ("Sandbox_Heart_Of_The_Maw_Underworld", "Sandbox_Gateways_Underworld",
              "Sandbox_Equal_Footing_Underworld")
+# The command-bar texts styled once at startup: runs recorded 24 to 26 style updates over 3 to 5 command updates.
+COMMAND_BAR_TEXTS = 24
 RUNTIME = os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST")
 
 
@@ -74,6 +76,8 @@ func _process(_delta):
     if frame in [10, 11]:
         var event = InputEventKey.new()
         event.keycode = KEY_HOME
+        # Ctrl+Home resets the view. Plain Home goes to the home planet (WGUI-138), which differs per campaign.
+        event.ctrl_pressed = true
         event.pressed = frame == 10
         Input.parse_input_event(event)
     var now = Time.get_ticks_usec()
@@ -166,10 +170,14 @@ func _process(_delta):
         self.assertLess(work["offer_rows_visited"], work["max_offer_rows"] * work["fact_rebuilds"],
                         "a publication must not scan the whole offer column")
         self.assertGreater(work["label_content_updates"], 0)
-        self.assertLess(work["label_content_updates"], work["label_updates"],
+        # Both count single planet names. A placed name is rewritten at most once, so rewriting every one makes them equal.
+        self.assertLess(work["label_content_updates"], work["label_placed"],
                         "unchanged publications must retain native label content and theme overrides")
         self.assertGreater(work["text_style_updates"], 0)
-        self.assertLess(work["text_style_updates"], work["command_updates"],
+        # Style updates count single texts, command updates count refreshes of the whole bar. Every text is styled once;
+        # restyling them all on each refresh would reach twice their number at the second one.
+        self.assertGreater(work["command_updates"], 1)
+        self.assertLess(work["text_style_updates"], 2 * COMMAND_BAR_TEXTS,
                         "clock-only publications must retain prepared readout, price and percentage styles")
 
     @unittest.skipUnless(os.environ.get("EAWR_JOB_BASE_ZIP"), "requires verified BASE artifact")

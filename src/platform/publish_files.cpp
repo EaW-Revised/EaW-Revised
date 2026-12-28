@@ -6,6 +6,20 @@
 #include <random>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace eawr::platform {
 namespace {
 
@@ -33,6 +47,7 @@ struct TargetFile {
     fs::path target;
     std::string path;
     std::string text;
+    bool flush = false;
 };
 
 struct PublishContext {
@@ -92,6 +107,52 @@ struct PublishContext {
     output.write(text.data(), static_cast<std::streamsize>(text.size()));
     output.close();
     return static_cast<bool>(output);
+}
+
+// Asks the operating system to put a closed file's contents on the disk. A file system that
+// has no such request is no failure.
+#ifdef _WIN32
+[[nodiscard]] std::error_code flush_file(const fs::path& path) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD error = ERROR_SUCCESS;
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+    } else {
+        if (!FlushFileBuffers(file)) {
+            error = GetLastError();
+        }
+        CloseHandle(file);
+    }
+    if (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED) {
+        error = ERROR_SUCCESS;
+    }
+    return {static_cast<int>(error), std::system_category()};
+}
+#else
+[[nodiscard]] std::error_code flush_descriptor(const fs::path& path, const int flags) {
+    const int file = ::open(path.c_str(), flags | O_CLOEXEC);
+    if (file < 0) {
+        return {errno, std::generic_category()};
+    }
+    int result = 0;
+    do {
+        result = ::fsync(file);
+    } while (result != 0 && errno == EINTR);
+    const int error = result == 0 || errno == EINVAL || errno == ENOTSUP || errno == ENOSYS ? 0 : errno;
+    ::close(file);
+    return {error, std::generic_category()};
+}
+
+[[nodiscard]] std::error_code flush_file(const fs::path& path) { return flush_descriptor(path, O_WRONLY); }
+#endif
+
+// Puts a rename in `directory` on the disk. Best effort: without it a power loss can bring the
+// previous file back, which is still a whole file. Windows has no such request.
+void flush_directory([[maybe_unused]] const fs::path& directory) {
+#ifndef _WIN32
+    static_cast<void>(flush_descriptor(directory.empty() ? fs::path(".") : directory, O_RDONLY | O_DIRECTORY));
+#endif
 }
 
 // Keeps an existing target's contents in the staging directory. A directory in the way is
@@ -217,6 +278,17 @@ PublishReport publish_targets(const std::vector<TargetFile>& files, const Publis
             report.failure = PublishIssue{file.path, "could not write complete " + file.kind};
             break;
         }
+        if (file.flush) {
+            auto error = context.inject("flush", entry.staged);
+            if (!error) {
+                error = flush_file(entry.staged);
+            }
+            if (error) {
+                report.failure = PublishIssue{
+                    file.path, "could not flush " + file.kind + " to disk: " + error.message()};
+                break;
+            }
+        }
         if (const auto error = back_up(file.target, context, entry)) {
             report.failure = PublishIssue{
                 file.path, "could not keep the previous " + file.kind + ": " + error.message()};
@@ -238,6 +310,9 @@ PublishReport publish_targets(const std::vector<TargetFile>& files, const Publis
         }
         entry.staged.clear();
         entry.published = true;
+        if (file.flush) {
+            flush_directory(target.parent_path());
+        }
     }
     if (report.failure) {
         roll_back(files, entries, context, report);
@@ -252,7 +327,7 @@ PublishReport publish_files(const std::vector<PublishedFile>& files, const Publi
     std::vector<TargetFile> targets;
     targets.reserve(files.size());
     for (const auto& file : files) {
-        targets.push_back({file.kind, fs::path(file.path), file.path, file.text});
+        targets.push_back({file.kind, fs::path(file.path), file.path, file.text, false});
     }
     return publish_targets(targets, PublishContext{fault, false});
 }
@@ -261,7 +336,7 @@ PublishReport publish_path_files(const std::vector<PublishedPathFile>& files, co
     std::vector<TargetFile> targets;
     targets.reserve(files.size());
     for (const auto& file : files) {
-        targets.push_back({file.kind, file.path, utf8(file.path), file.text});
+        targets.push_back({file.kind, file.path, utf8(file.path), file.text, file.flush});
     }
     return publish_targets(targets, PublishContext{fault, true});
 }

@@ -18,6 +18,9 @@ struct Goal {
     std::int64_t chapter{};
     bool completed{}, hidden{};
     bool remove_after_viewed{}; // WST-58: set exactly when the event authored no Story_Tag
+    // WST-68/69: the goal's link to its event's extra text. The lines stay with the event (Engine::extra_texts), so a script
+    // that edits them after the event fired changes what the goal shows.
+    std::string subplot{}, event{};
     bool operator==(const Goal&) const = default;
 };
 struct GoalsState { // WST-47/58/60: authoritative fixture copy, excluding local UI state.
@@ -51,6 +54,7 @@ struct Dialog {
     std::int64_t chapter{};
     bool popup{}, sound{};
     std::optional<bool> remove_after_viewed{}; // authored Story_Tag presence before Story_Incoming replaces the tag
+    std::string subplot{}, event{}; // the event that triggered it (WST-68: the extra-text link)
 };
 struct LocalPresentation {
     bool summary_open{};
@@ -84,6 +88,9 @@ inline constexpr std::string_view tray_selected_request = "EawrTray.Set_Selected
 // WGUI-115: a script's Game_Message, a text request (its parameter is the text key) every player's HUD shows as urgent advisor
 // text. Local presentation only.
 inline constexpr std::string_view game_message_request = "GAME_MESSAGE";
+// WST-73: START_MOVIE's full-screen movie, a movie request: 1 the name in the movie table, 2 the movie's number (StoryMovieDone
+// reports its end), 3 whether the galaxy stands still while it plays ("1") or runs on behind it ("0").
+inline constexpr std::string_view full_movie_request = "START_MOVIE";
 class PresentationSink {
 public:
     virtual ~PresentationSink() = default;

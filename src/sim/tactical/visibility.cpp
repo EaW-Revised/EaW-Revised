@@ -54,6 +54,11 @@ namespace {
     return true;
 }
 
+[[nodiscard]] core::Diagnostic too_many_players() {
+    return detail::diagnostic(diagnostic_codes::resource_limit,
+        "sensor field: more than " + std::to_string(max_players) + " players");
+}
+
 } // namespace
 
 core::Result<void> validate_sensors(const std::span<const SensorProfile> sensors,
@@ -94,21 +99,55 @@ core::Result<SensorField> SensorField::build(
     const std::span<const SensorProfile> sensors,
     const std::span<const EntityId> disabled,
     const std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers,
-    const std::span<const Squadron> squadrons) {
+    const std::span<const Squadron> squadrons,
+    WeatherSight weather) {
+    // The order of the checks is part of the contract: the first broken rule names the failure.
     if (players.size() > max_players) {
-        return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
-            "sensor field: more than " + std::to_string(max_players) + " players"));
+        return core::Result<SensorField>::failure(too_many_players());
     }
     const auto valid = validate_sensors(sensors,player_multipliers);
     if (!valid) {
         return core::Result<SensorField>::failure(valid.error());
     }
     SensorField field;
-    if (player_multipliers.size()>max_players) return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::resource_limit,"too many player reveal modifiers"));
+    field.weather_ = std::move(weather);
+    field.sensors_.assign(sensors.begin(), sensors.end());
+    if (auto filled = field.fill(players, units, disabled, player_multipliers, squadrons, true); !filled)
+        return core::Result<SensorField>::failure(filled.error());
+    return core::Result<SensorField>::success(std::move(field));
+}
+
+core::Result<SensorField> SensorField::build_for_tick(
+    const std::span<const Player> players,
+    const std::span<const UnitState> units,
+    const std::span<const SensorProfile> sensors,
+    const std::span<const EntityId> disabled,
+    const std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers,
+    const std::span<const Squadron> squadrons,
+    const bool fogged,
+    WeatherSight weather) {
+    SensorField field;
+    field.weather_ = std::move(weather);
+    field.borrowed_ = sensors;
+    if (auto filled = field.fill(players, units, disabled, player_multipliers, squadrons, !fogged); !filled)
+        return core::Result<SensorField>::failure(filled.error());
+    return core::Result<SensorField>::success(std::move(field));
+}
+
+core::Result<void> SensorField::fill(
+    const std::span<const Player> players,
+    const std::span<const UnitState> units,
+    const std::span<const EntityId> disabled,
+    const std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers,
+    const std::span<const Squadron> squadrons,
+    const bool observers_read) {
+    auto& field = *this;
+    if (players.size() > max_players) return core::Result<void>::failure(too_many_players());
+    if (player_multipliers.size()>max_players) return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,"too many player reveal modifiers"));
     PlayerId previous{};
     for (const auto& [player,multiplier] : player_multipliers) {
         if (player<=previous || std::none_of(players.begin(),players.end(),[player](const auto& value){return value.player_id==player;}))
-            return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,"invalid player reveal modifier"));
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,"invalid player reveal modifier"));
         previous=player;
     }
     field.player_multiplier_count_=player_multipliers.size();
@@ -116,7 +155,7 @@ core::Result<SensorField> SensorField::build(
     std::map<TeamId, std::uint64_t> teams;
     for (std::size_t index = 0; index < players.size(); ++index) {
         if (index != 0 && !(players[index - 1].player_id < players[index].player_id)) {
-            return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::order,
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::order,
                 "sensor field: player IDs are not strictly increasing"));
         }
         teams[players[index].team_id] |= std::uint64_t{1} << index;
@@ -124,7 +163,6 @@ core::Result<SensorField> SensorField::build(
     for (const auto& player : players) {
         field.team_masks_.emplace_back(player.player_id, teams.at(player.team_id));
     }
-    field.sensors_.assign(sensors.begin(), sensors.end());
     for (const auto& squadron : squadrons) {
         if (squadron.members.size() == 1 && squadron.members.front() == squadron.container)
             field.teams_of_one_.push_back(squadron.container);
@@ -134,10 +172,11 @@ core::Result<SensorField> SensorField::build(
     std::vector<std::pair<EntityId, math::Fixed>> ranges;
     for (const auto& unit : units) {
         if (field.team_mask(unit.owner) == 0U) {
-            return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
                 "sensor field: unit " + std::to_string(unit.entity_id) + " owner "
                     + std::to_string(unit.owner) + " is not a declared player"));
         }
+        if (!observers_read) continue;
         if (const auto range = field.reveal_range(unit.type_id, unit.owner, unit.entity_id);
             range && !std::binary_search(disabled.begin(), disabled.end(), unit.entity_id)) {
             observers.push_back(SpaceBody{unit.entity_id, unit.owner, unit.position});
@@ -145,9 +184,10 @@ core::Result<SensorField> SensorField::build(
             field.max_range_ = std::max(field.max_range_, *range);
         }
     }
+    if (!observers_read) return core::Result<void>::success();
     auto index = SpaceIndex::build(observers);
     if (!index) {
-        return core::Result<SensorField>::failure(index.error());
+        return core::Result<void>::failure(index.error());
     }
     field.observers_ = std::move(index).value();
     std::sort(ranges.begin(), ranges.end(),
@@ -157,7 +197,7 @@ core::Result<SensorField> SensorField::build(
         static_cast<void>(id);
         field.observer_ranges_.push_back(range);
     }
-    return core::Result<SensorField>::success(std::move(field));
+    return core::Result<void>::success();
 }
 
 std::uint64_t SensorField::team_mask(const PlayerId player) const noexcept {
@@ -183,7 +223,14 @@ std::optional<math::Fixed> SensorField::reveal_range(const TypeId type_id, const
     if (!found) return std::nullopt;
     const bool team = team_of_one_circle(*found, entity);
     if (!found->reveals && !team) return std::nullopt;
-    const auto authored = team ? found->team_of_one_range : found->reveal_range;
+    auto authored = team ? found->team_of_one_range : found->reveal_range;
+    if (!weather_.rows.empty()) { // WLEN-18: the type's range first, then its owner's modifiers (LC-86)
+        const auto row = std::lower_bound(weather_.rows.begin(), weather_.rows.end(), type_id,
+            [](const LandWeatherSight& entry, const TypeId id) { return entry.type < id; });
+        if (row != weather_.rows.end() && row->type == type_id
+            && std::find(weather_.immune.begin(), weather_.immune.end(), owner) == weather_.immune.end()
+            && !math::try_multiply(authored, row->factors[static_cast<std::size_t>(weather_.weather)], authored)) return std::nullopt;
+    }
     const auto end=player_multipliers_.begin()+static_cast<std::ptrdiff_t>(player_multiplier_count_);
     const auto multiplier = std::lower_bound(player_multipliers_.begin(), end, owner,
         [](const auto& p, PlayerId id) { return p.first < id; });
@@ -197,9 +244,10 @@ std::optional<math::Fixed> SensorField::reveal_range(const TypeId type_id, const
 }
 
 const SensorProfile* SensorField::profile(const TypeId type_id) const noexcept {
-    const auto found = std::lower_bound(sensors_.begin(), sensors_.end(), type_id,
+    const auto table = borrowed_ ? *borrowed_ : std::span<const SensorProfile>(sensors_);
+    const auto found = std::lower_bound(table.begin(), table.end(), type_id,
         [](const SensorProfile& sensor, const TypeId id) { return sensor.type_id < id; });
-    if (found == sensors_.end() || found->type_id != type_id) {
+    if (found == table.end() || found->type_id != type_id) {
         return nullptr;
     }
     return &*found;

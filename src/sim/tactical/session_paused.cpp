@@ -82,23 +82,6 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
         publish_paused_frame(live, {}, std::move(snapshot_events));
         return Result::success(true);
     }
-    // The births' bonuses, as a tick's bonus phase gives its births (a campaign birth refreshes every unit).
-    const EntityId first_new = economy.campaign ? EntityId{0} : next_id;
-    std::optional<CommandLedger> new_ledger;
-    if (!economy.command_bonuses.empty()) {
-        auto changed = update_command_ledger(live, first_new, InlineExecutor{});
-        if (!changed) return Result::failure(changed.error());
-        new_ledger.emplace(std::move(changed).value());
-        const auto applied = apply_command_bonuses(live, *new_ledger, accounts, first_new, InlineExecutor{});
-        if (!applied) return Result::failure(applied.error());
-    } else if (!economy.upgrades.empty()) {
-        for (const auto id : created) {
-            const auto holder = std::lower_bound(live.begin(), live.end(), id,
-                [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
-            const auto applied = apply_bonuses(*holder, bonuses_for(*holder, true));
-            if (!applied) return Result::failure(applied.error());
-        }
-    }
     // The lifecycle gates a birth writes (a named hardpoint's lock, the radar roster, the special weapon gate).
     auto locks = named_ability_locks;
     auto roster = radar_roster;
@@ -125,6 +108,23 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
             roster.insert_or_assign(id, std::move(slots));
         }
     }
+    // The births' bonuses, as a tick's bonus phase gives its births (a campaign birth refreshes every unit).
+    const EntityId first_new = economy.campaign ? EntityId{0} : next_id;
+    std::optional<CommandLedger> new_ledger;
+    if (!economy.command_bonuses.empty()) {
+        auto changed = update_command_ledger(live, first_new, InlineExecutor{}, &accounts, {}, &locks);
+        if (!changed) return Result::failure(changed.error());
+        new_ledger.emplace(std::move(changed).value());
+        const auto applied = apply_command_bonuses(live, *new_ledger, accounts, first_new, InlineExecutor{});
+        if (!applied) return Result::failure(applied.error());
+    } else if (!economy.upgrades.empty()) {
+        for (const auto id : created) {
+            const auto holder = std::lower_bound(live.begin(), live.end(), id,
+                [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
+            const auto applied = apply_bonuses(*holder, bonuses_for(*holder, true));
+            if (!applied) return Result::failure(applied.error());
+        }
+    }
     if (roster != radar_roster || locks != named_ability_locks) {
         auto radar = publish_named_abilities(live, locks, roster, InlineExecutor{});
         if (!radar) return Result::failure(radar.error());
@@ -137,23 +137,24 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
     std::vector<EntityId> disabled_revealers;
     std::optional<std::array<math::Fixed, max_players>> next_multipliers;
     if (fog) {
-        std::vector<HeldReveal> held;
-        for (const auto& [id, arrival] : arrival_rows) {
-            if (arrival.frame >= arrival_reveal_frame) continue;
-            disabled_revealers.push_back(id);
-            held.push_back({id, arrival.exit});
-        }
         std::vector<UnitState> positions;
         positions.reserve(live.size());
-        for (const auto& unit : live) positions.push_back(unit.state);
+        DisabledReveals disabled;
+        for (const auto& unit : live) {
+            positions.push_back(unit.state);
+            disabled.add(unit);
+        }
+        disabled.close(arrival_rows);
+        disabled_revealers = std::move(disabled.ids);
         const auto& multipliers = new_ledger ? new_ledger->reveal_multipliers : command_ledger.reveal_multipliers;
-        auto groups = squadrons;
+        auto groups = squadrons.copy();
         for (const auto& group : born_groups) {
             const auto at = std::lower_bound(groups.begin(), groups.end(), group.container,
                 [](const Squadron& old, const EntityId id) { return old.container < id; });
             groups.insert(at, group);
         }
-        auto sensing = SensorField::build(setup.players, positions, sensors, disabled_revealers, multipliers, groups);
+        auto sensing = SensorField::build(setup.players, positions, sensors, disabled_revealers, multipliers, groups,
+            weather_sight(live));
         if (!sensing) return Result::failure(sensing.error());
         // A changed player reveal range refreshes the stationary revealers of the players it touches (WGT-50), as the tick does.
         std::array<PlayerId, max_players> forced{};
@@ -165,7 +166,7 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
             next_multipliers = current;
         }
         next_fog.emplace(*fog);
-        const auto advanced = next_fog->advance(tick, false, revealers(sensing.value(), positions, held), InlineExecutor{}, {},
+        const auto advanced = next_fog->advance(tick, false, revealers(sensing.value(), positions, disabled.held), InlineExecutor{}, {},
             std::span<const PlayerId>(forced.data(), forced_count));
         if (!advanced) return Result::failure(advanced.error());
     }
@@ -185,10 +186,14 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
     crafts = std::move(flights);
     minds = std::move(orders);
     earners = std::move(earner_rows);
-    for (auto& group : born_groups) {
-        const auto at = std::lower_bound(squadrons.begin(), squadrons.end(), group.container,
-            [](const Squadron& old, const EntityId id) { return old.container < id; });
-        squadrons.insert(at, std::move(group));
+    if (!born_groups.empty()) {
+        auto groups = squadrons.copy();
+        for (auto& group : born_groups) {
+            const auto at = std::lower_bound(groups.begin(), groups.end(), group.container,
+                [](const Squadron& old, const EntityId id) { return old.container < id; });
+            groups.insert(at, std::move(group));
+        }
+        squadrons = std::move(groups);
     }
     for (const auto id : born_spawners) spawners.emplace(id, initial_spawner(setup.seed, tick + 1, id));
     for (const auto id : created) {
@@ -215,7 +220,8 @@ void TacticalSession::Impl::publish_paused_frame(const std::vector<LiveUnit>& li
     std::vector<UnitState> states;
     states.reserve(live.size());
     for (const auto& unit : live) states.push_back(unit.state);
-    const auto field = SensorField::build(setup.players, states, sensors, disabled_revealers, command_ledger.reveal_multipliers, squadrons).value();
+    const auto field = SensorField::build(setup.players, states, sensors, disabled_revealers, command_ledger.reveal_multipliers, squadrons,
+        weather_sight(live)).value();
     std::vector<TacticalInstance> instances{previous->instances().begin(), previous->instances().end()};
     for (const auto id : born) {
         const auto found = std::lower_bound(live.begin(), live.end(), id,
@@ -282,7 +288,7 @@ void TacticalSession::Impl::publish_paused_frame(const std::vector<LiveUnit>& li
         economy_views(ledgers, shares), pad_views(), quits, losses, productions, manual_clock_views(), economy_cues,
         ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows),
         std::vector<SnapshotPredictedPath>{previous->predicted_paths().begin(), previous->predicted_paths().end()},
-        scan_debug_use(), land_passenger_views());
+        scan_debug_use(), land_passenger_views(), land_beam_views());
 }
 
 core::Result<bool> TacticalSession::reinforce_in_paused_frame(const PlayerCommand& command) {
@@ -291,7 +297,7 @@ core::Result<bool> TacticalSession::reinforce_in_paused_frame(const PlayerComman
         || command.key.tick != impl_->completed_tick || impl_->outcome
         || impl_->reinforcement_searches.contains(command.key)
         || impl_->paused_frame_ran.size() + impl_->paused_frame_due.size() >= max_paused_frame_commands
-        || impl_->executed.size() + impl_->pending.size() >= max_commands)
+        || !impl_->order_room(command))
         return Result::success(false);
     // The ordinary admission, except the issuer's sequence order: a call-in that skips an earlier queued order of the same
     // player only runs first, and the order after it still follows that player's last accepted command.

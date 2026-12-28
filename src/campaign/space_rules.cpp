@@ -2,10 +2,10 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/campaign/space_briefing.hpp"
 #include "eawr/campaign/space_entry.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <string_view>
 #include <tuple>
 
@@ -64,6 +64,7 @@ core::Result<void> bind_space_rules(const tactical::TacticalSetup& setup,
                 ? Fixed::from_raw(price.value().trunc_to_integer() * Fixed::scale) : price.value();
             // WBP-11: the effective price must remain positive after the campaign-to-MP fallback.
             option.available = option.available && option.price.raw() > 0;
+            if (option.price.raw() <= 0 && option.disabled_reason.empty()) option.disabled_reason = "This item has no valid purchase price.";
         }
     }
     // WBP-31: shared profiles retain the generic sale basis, before the faction pair or debit truncation.
@@ -166,8 +167,7 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
     for (const auto& placement : content.placements) {
         constexpr std::string_view name = "Attacker Entry Position";
         if (!placement.marker || !placement.position || !placement.orientation_degrees
-            || !std::equal(placement.type.begin(), placement.type.end(), name.begin(), name.end(),
-                [](const char a, const char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }))
+            || !core::iequals(placement.type, name))
             continue;
         Fixed turned;
         if (sim::math::try_add(placement.orientation_degrees->z, Fixed::from_raw(180 * Fixed::scale), turned))
@@ -343,6 +343,13 @@ core::Result<SpaceRuleReturn> space_rule_return(const tactical::TacticalSetup& s
         return std::tuple{a.owner, a.holder, a.type} < std::tuple{b.owner, b.holder, b.type};
     });
     return core::Result<SpaceRuleReturn>::success(std::move(result));
+}
+std::vector<ReturnedCredits> collected_salvage(const std::span<const tactical::PlayerEconomy> ledgers) {
+    std::vector<ReturnedCredits> rows;
+    rows.reserve(ledgers.size());
+    for (const auto& ledger : ledgers) rows.push_back({ledger.player, ledger.collected_bounty});
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+    return rows;
 }
 void configure_space_ai(script::foc::AiSetup& ai, const ConflictRecord& conflict) {
     ai.perception.campaign_game = true;

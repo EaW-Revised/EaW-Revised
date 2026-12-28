@@ -2,6 +2,8 @@
 #include "galactic/station_hover.hpp"
 
 #include <array>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace view = eawr::viewer::galactic;
@@ -20,6 +22,23 @@ void card_names() {
     expect(view::station_card_type("Empire", sides, 0).empty()
         && view::station_card_type("", sides, 1).empty(), "no station, no owner: no card");
     expect(view::station_card_type("Empire", sides, 7) == "Empire_Star_Base_7", "a mod chain longer than five names its level (#10319)");
+}
+
+// Which type's card the drawn station opens. Type 9 is the drawn station in every case.
+void card_choice() {
+    const ui::SideNames sides{"Rebel", "Empire", "Underworld"};
+    using Types = std::map<eawr::sim::galactic::TypeId, std::string>;
+    const auto card = [&](const Types& types, const char* owner, const std::int64_t level) {
+        return view::station_card(types, view::station_card_type(owner, sides, level), 9);
+    };
+    const Types stock{{3, "EMPIRE_Star_Base_3"}, {5, "Pirate_Asteroid_Base"}, {9, "Republic_Star_Base_3"}};
+    expect(card(stock, "Empire", 3) == 3, "GHUD-S101: the named type wins over the drawn one");
+    expect(card(stock, "Republic", 3) == 5, "GHUD-S101: another owner keeps the pirate base's card where that type is loaded");
+    const Types mod{{3, "Empire_Star_Base_3"}, {9, "Republic_Star_Base_3"}};
+    expect(card(mod, "Republic", 3) == 9, "DEV-57: without a pirate base type the card describes the drawn station");
+    expect(card(mod, "Empire", 2) == 9, "DEV-57: a level the mod gives no type of that name does too");
+    expect(card({{3, "Empire_Star_Base_3"}}, "Republic", 3) == 0 && view::station_card(mod, {}, 0) == 0,
+        "no loaded type, no drawn station: no card");
 }
 
 // A unit square in the model's XZ plane (facing -Y), on one bone that lifts it by 2 along Z.
@@ -64,6 +83,7 @@ void picking() {
 
 int main() {
     card_names();
+    card_choice();
     picking();
     return galactic_test::failures ? 1 : 0;
 }

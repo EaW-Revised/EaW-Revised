@@ -3,12 +3,14 @@
 #include "fake_transport.hpp"
 #include "eawr/net/lockstep_session.hpp"
 #include "eawr/net/desync_monitor.hpp"
+#include "eawr/net/galactic_recovery.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/net/session_monitor.hpp"
 #include "eawr/net/transport.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +19,12 @@
 #include <iostream>
 #include <memory>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -83,6 +87,67 @@ public:
         return recognize_departures && input.bytes.size() == 1 && input.bytes.front() == 0;
     }
 };
+
+void damaged_message_in_pair() {
+    using Policy = net::UnconfirmedDeparture;
+    for (const auto policy : {Policy::connection_loss, Policy::host_continues, Policy::continue_alone}) {
+        for (const net::PeerIndex self : {0U, 1U}) {
+            const auto other = 1U - self;
+            FakeNetwork network(2);
+            FakeTransport transport(network, self);
+            OpaqueAdapter adapter;
+            adapter.recognize_departures = true;
+            net::SessionOptions options;
+            options.final_tick_count = 10;
+            options.unconfirmed_departure = policy;
+            auto session = require(net::LockstepSession::create(adapter, transport, {{{1}, true}, {{2}, true}}, options));
+            session.enable_departures([](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); });
+            network.inbox[self].push_back({0, {other, {net::session_abort_kind}}});
+            // Already queued on the rejected link. This valid input must never take effect.
+            network.inbox[self].push_back({0, {other, require(net::encode_batch({other, 0, 0, {}}))}});
+            const auto first = session.pump(0);
+            expect(transport.link(other) == net::LinkState::closed && session.received_through(other) == 0
+                && !session.abort_from() && network.inbox[other].empty(), "damaged abort closes its stream and discards buffered input");
+            if (policy == Policy::connection_loss) {
+                expect(!first && first.error().code == net::session_errors::stalled && session.connection_lost_peer() == other,
+                    "an unconfirmed two-seat loss identifies the sender");
+                continue;
+            }
+            if (policy == Policy::host_continues && self != 0) {
+                expect(!first && session.can_continue_alone(), "a guest retains the choice to continue");
+                require(session.continue_alone());
+            } else expect(static_cast<bool>(first), "a continuing seat survives the damaged message");
+            for (unsigned round = 1; round <= 10; ++round) require(session.pump(round));
+            expect(adapter.tick == 10 && adapter.executed.size() == 1 && adapter.executed.front().key.seat == sim::SeatId{other + 1},
+                "the sender alone departs at the accepted frontier");
+        }
+    }
+}
+
+// A seat whose stream was closed for a damaged message can come back in a campaign: the messages of its return reach the recovery
+// over the new stream. Nothing else of that stream does, and nothing of the old one.
+void rejected_seat_returns_by_recovery() {
+    FakeNetwork network(3);
+    FakeTransport transport(network, 0);
+    OpaqueAdapter adapter;
+    adapter.recognize_departures = true;
+    net::SessionOptions options;
+    options.final_tick_count = 100;
+    auto session = require(net::LockstepSession::create(adapter, transport, {{{1}, true}, {{2}, true}, {{3}, true}}, options));
+    session.enable_departures([](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); });
+    std::vector<net::Received> recovered;
+    session.set_galactic_recovery_handler([&](net::Received frame) { recovered.push_back(std::move(frame)); });
+    transport.reopen(1); // the first connection
+    const auto say = [&](std::vector<std::uint8_t> bytes) { network.inbox[0].push_back({0, {1, std::move(bytes)}}); };
+    say({net::session_abort_kind}); say({net::gc_recovery_request_kind, 1});
+    require(session.pump(0));
+    expect(transport.link(1) == net::LinkState::closed && recovered.empty(), "what is left of the closed stream stays unread");
+    transport.reopen(1);
+    say({net::gc_recovery_request_kind, 2}); say({net::session_abort_kind});
+    require(session.pump(1));
+    expect(recovered.size() == 1 && recovered[0].frame.back() == 2 && !session.failure(),
+        "the new stream brings the recovery's message and nothing for the session");
+}
 
 void checkpoint_barrier_contracts() {
     for (const unsigned failure_mode : {0U, 1U, 2U}) {
@@ -391,6 +456,239 @@ void checkpoint_release_contracts() {
     }
 }
 
+// #8954: a capture takes as long as the save is big, and it blocks its peer's pump. Simulated time: a capture moves the clock on by
+// its cost, sends the busy notices the notifier thread would send, and lets the other peer pump unless that one captures too.
+struct SlowCapture {
+    const char* name{};
+    std::array<std::uint64_t, 2> cost{}; // milliseconds per peer; the completeness timeout is 500
+    std::uint64_t cutoff_delay{};        // the guest hears the cutoff this late, so it starts its capture this late
+    bool lose_proof{};                   // the guest's proof never arrives
+    bool chatter{};                      // and the guest keeps sending busy notices all the same
+    bool agreed{true};
+    std::uint64_t cap{300'000};
+};
+void checkpoint_slow_capture(const SlowCapture& plan) {
+    const std::string label = std::string("slow capture, ") + plan.name + ": ";
+    FakeNetwork network(2);
+    std::array<OpaqueAdapter, 2> adapters;
+    std::array<unsigned, 2> commits{}, refusals{};
+    std::array<bool, 2> capturing{};
+    std::uint64_t now{}, cutoff_sent{}, capture_started{}, capture_ended{}, refused_at{};
+    std::vector<std::unique_ptr<FakeTransport>> transports;
+    std::vector<net::LockstepSession> sessions;
+    const std::vector<net::PeerSeat> seats{{{1}, true}, {{2}, true}};
+    network.fault = [&](auto from, auto, std::span<const std::uint8_t> bytes) {
+        FakeDelivery value;
+        // The leader has run to its own drain and waits when the guest's drain arrives: it knows the cutoff and could capture at once.
+        if (from == 1 && bytes.front() == net::checkpoint_drain_kind) value.ordered_delay = 20;
+        if (from == 0 && bytes.front() == net::checkpoint_cutoff_kind) { cutoff_sent = now; value.ordered_delay = plan.cutoff_delay; }
+        if (from == 1 && bytes.front() == net::checkpoint_proof_kind) value.drop = plan.lose_proof;
+        return value;
+    };
+    const auto notice = [&](const net::PeerIndex from) {
+        std::vector<std::uint8_t> frame(9, 0); frame.front() = net::busy_notice_kind;
+        network.deliver(from, 1U - from, frame);
+    };
+    for (unsigned peer = 0; peer < 2; ++peer) {
+        adapters[peer].checkpoint_at = 5;
+        net::SessionOptions options; options.final_tick_count = 25; options.completeness_timeout_ms = 500;
+        options.busy_notice_ms = 0; options.busy_wait_cap_ms = plan.cap; // the notices come from this test
+        transports.push_back(std::make_unique<FakeTransport>(network, peer));
+        sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), seats, options)));
+        net::CheckpointCallbacks callbacks;
+        callbacks.capture = [&, peer](const auto&) {
+            const auto began = now;
+            if (peer == 0) capture_started = now;
+            capturing[peer] = true;
+            while (now - began < plan.cost[peer]) {
+                now += 10; network.round = now;
+                if (now % 100 < 10) for (net::PeerIndex busy = 0; busy < 2; ++busy) if (capturing[busy]) notice(busy);
+                if (!capturing[1U - peer]) require(sessions[1U - peer].pump(now));
+            }
+            capturing[peer] = false;
+            if (peer == 0) capture_ended = now;
+            const auto digest = eawr::core::sha256(adapters[peer].canonical_state());
+            return eawr::core::Result<net::CheckpointProof>::success({digest, digest, digest});
+        };
+        callbacks.commit = [&, peer] { ++commits[peer]; return eawr::core::Result<void>::success(); };
+        callbacks.refused = [&, peer](auto) { ++refusals[peer]; if (peer == 0) refused_at = now; };
+        sessions.back().enable_checkpoint_barrier(std::move(callbacks));
+    }
+    for (unsigned round = 0; round < 10'000 && !(adapters[0].tick == 25 && adapters[1].tick == 25); ++round) {
+        ++now;
+        if (plan.chatter && now % 100 == 0 && sessions[0].checkpoint_pending()) notice(1);
+        for (unsigned peer = 0; peer < 2; ++peer) { network.round = now; require(sessions[peer].pump(now)); }
+    }
+    expect(adapters[0].tick == 25 && adapters[1].tick == 25 && adapters[0].state_hash() == adapters[1].state_hash(),
+        label + "the match goes on after the barrier with equal states");
+    expect(cutoff_sent != 0 && cutoff_sent < capture_started,
+        label + "the leader lets the cutoff out before it captures, so the captures overlap");
+    expect(commits[0] == (plan.agreed ? 1U : 0U) && commits[1] == commits[0] && refusals[0] == (plan.agreed ? 0U : 1U)
+        && refusals[1] == refusals[0], label + (plan.agreed ? "both peers save" : "both peers refuse the save"));
+    if (plan.agreed) return;
+    const auto waited = refused_at - capture_ended;
+    const auto limit = plan.chatter ? plan.cap : 500U;
+    expect(waited >= limit && waited < limit + 100, label + "the leader gives up at the limit, counted from the end of its own capture: "
+        + std::to_string(waited));
+}
+void checkpoint_slow_captures() {
+    checkpoint_slow_capture({.name = "both longer than the timeout", .cost = {800, 800}});
+    checkpoint_slow_capture({.name = "the guest starts late and takes ten timeouts", .cost = {800, 5000}, .cutoff_delay = 900});
+    checkpoint_slow_capture({.name = "the leader takes longer than the guest's decision limit", .cost = {130'000, 800}});
+    checkpoint_slow_capture({.name = "the guest takes longer than its own decision limit", .cost = {800, 130'000}, .cutoff_delay = 900});
+    checkpoint_slow_capture({.name = "a silent guest", .cost = {800, 800}, .lose_proof = true, .agreed = false});
+    checkpoint_slow_capture({.name = "a guest busy for ever", .cost = {800, 800}, .lose_proof = true, .chatter = true, .agreed = false, .cap = 3000});
+}
+// The shipped limits (30 s, 120 s, 300 s) and three players: the slow last one keeps the leader waiting. Neither it nor the other
+// one, who is done long before, ends its own match, whatever the leader decides.
+struct SlowThird {
+    const char* name{};
+    std::array<std::uint64_t, 3> cost{}; // milliseconds of capture per peer
+    std::map<std::uint64_t, std::uint64_t> steps{}; // the slow player's completed tick -> how long its next step takes (the trigger is 5)
+    std::uint64_t cutoff_delay{};
+    unsigned players{3};
+    bool slow_leader{}; // the steps are the leader's, not the last player's
+    bool agreed{true};
+};
+void checkpoint_slow_third(const SlowThird& plan) {
+    const std::string label = std::to_string(plan.players) + " players, " + plan.name + ": ";
+    const unsigned slow = plan.slow_leader ? 0U : plan.players - 1;
+    FakeNetwork network(plan.players);
+    std::vector<OpaqueAdapter> adapters(plan.players);
+    std::array<unsigned, 3> commits{}, refusals{};
+    std::array<bool, 3> capturing{};
+    std::array<std::uint64_t, 3> capture_started{}, capture_ended{};
+    std::array<std::string, 3> ended;
+    std::uint64_t now{}, refused_at{};
+    auto steps = plan.steps;
+    bool stepping{}, waited_for_step{};
+    std::vector<std::unique_ptr<FakeTransport>> transports;
+    std::vector<net::LockstepSession> sessions;
+    std::vector<net::PeerSeat> seats{{{1}, true}, {{2}, true}, {{3}, true}};
+    seats.resize(plan.players);
+    network.fault = [&](auto from, auto, std::span<const std::uint8_t> bytes) {
+        FakeDelivery value;
+        if (from == 0 && bytes.front() == net::checkpoint_cutoff_kind) value.ordered_delay = plan.cutoff_delay;
+        return value;
+    };
+    const auto pump = [&](const unsigned peer) {
+        if (!ended[peer].empty()) return;
+        if (const auto pumped = sessions[peer].pump(now); !pumped)
+            ended[peer] = "ended at " + std::to_string(now) + " ms: " + pumped.error().message;
+    };
+    const auto advance = [&] { // a stretch in which at least one peer is busy and says so once a second
+        now += 50; network.round = now;
+        if (now % 1000 >= 50) return;
+        std::vector<std::uint8_t> frame(9, 0); frame.front() = net::busy_notice_kind;
+        for (net::PeerIndex busy = 0; busy < plan.players; ++busy)
+            if (capturing[busy] || (busy == slow && stepping))
+                for (net::PeerIndex to = 0; to < plan.players; ++to) if (to != busy) network.deliver(busy, to, frame);
+    };
+    for (unsigned peer = 0; peer < plan.players; ++peer) {
+        adapters[peer].checkpoint_at = 5;
+        net::SessionOptions options; options.final_tick_count = 25;
+        options.busy_notice_ms = 0; // the notices come from this test
+        transports.push_back(std::make_unique<FakeTransport>(network, peer));
+        sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), seats, options)));
+        net::CheckpointCallbacks callbacks;
+        callbacks.capture = [&, peer](const auto&) {
+            const auto began = now;
+            capturing[peer] = true; capture_started[peer] = now;
+            while (now - began < plan.cost[peer]) {
+                advance();
+                for (unsigned other = 0; other < plan.players; ++other) if (!capturing[other]) pump(other);
+            }
+            capturing[peer] = false; capture_ended[peer] = now;
+            const auto digest = eawr::core::sha256(adapters[peer].canonical_state());
+            return eawr::core::Result<net::CheckpointProof>::success({digest, digest, digest});
+        };
+        callbacks.commit = [&, peer] { ++commits[peer]; return eawr::core::Result<void>::success(); };
+        callbacks.refused = [&, peer](auto) { ++refusals[peer]; if (peer == 0) refused_at = now; };
+        sessions.back().enable_checkpoint_barrier(std::move(callbacks));
+    }
+    const auto done = [&] { return std::all_of(adapters.begin(), adapters.end(), [](const auto& row) { return row.tick == 25; }); };
+    for (unsigned round = 0; round < 20'000 && !done(); ++round) {
+        if (const auto step = steps.find(adapters[slow].tick); step != steps.end()) {
+            stepping = true;
+            const auto until = now + step->second;
+            while (now < until) {
+                advance();
+                for (unsigned other = 0; other < plan.players; ++other) if (other != slow) pump(other);
+                waited_for_step = waited_for_step || sessions[plan.slow_leader ? 1 : 0].checkpoint_pending();
+            }
+            stepping = false; steps.erase(step);
+        }
+        ++now; network.round = now;
+        // The slow player first: it starts its capture before the leader, so the leader can finish its own meanwhile.
+        for (unsigned peer = plan.players; peer-- > 0;) pump(peer);
+    }
+    for (unsigned peer = 0; peer < plan.players; ++peer) {
+        const auto who = label + "player " + std::to_string(peer);
+        expect(ended[peer].empty(), who + " stays in the match; " + ended[peer]);
+        expect(adapters[peer].tick == 25 && adapters[peer].state_hash() == adapters[0].state_hash(), who + " plays on with the same state");
+        expect(commits[peer] == (plan.agreed ? 1U : 0U) && refusals[peer] == (plan.agreed ? 0U : 1U), who + " has the agreed outcome");
+    }
+    expect(plan.steps.empty() || waited_for_step, label + "another player waits in the barrier during the slow player's step");
+    for (unsigned peer = 1; plan.slow_leader && peer < plan.players; ++peer)
+        expect(capture_ended[peer] != 0 && capture_ended[peer] < capture_started[0], label + "the leader captures after all the others are done");
+    if (plan.agreed) return;
+    expect(capture_ended[0] != 0 && capture_ended[0] < refused_at && refused_at < capture_ended[2], label + "the leader gives up while the third captures");
+    const auto waited = refused_at - capture_ended[0];
+    expect(waited >= 300'000 && waited < 301'000, label + "at the cap, counted from the end of its own capture: " + std::to_string(waited));
+}
+void checkpoint_slow_thirds() {
+    checkpoint_slow_third({.name = "a capture of 130 s", .cost = {0, 0, 130'000}});
+    checkpoint_slow_third({.name = "a step of 130 s before the trigger", .steps = {{4, 130'000}}, .cutoff_delay = 200});
+    // The slow player knows the cutoff and still has ticks to run up to it: its own work must not count against the leader.
+    checkpoint_slow_third({.name = "a step of 130 s before the cutoff", .steps = {{5, 2'000}, {6, 130'000}}});
+    checkpoint_slow_third({.name = "three steps of 65 s before the cutoff", .steps = {{5, 65'000}, {6, 65'000}, {7, 65'000}}});
+    checkpoint_slow_third({.name = "a step of 130 s before the cutoff", .steps = {{5, 2'000}, {6, 130'000}}, .players = 2});
+    // The leader captures last and then has every answer: its own capture must not count in its wait for the next input.
+    for (const unsigned players : {2U, 3U})
+        checkpoint_slow_third({.name = "a leader that captures last, for 40 s", .cost = {40'000, 0, 0},
+            .steps = {{5, 2'000}, {6, 20'000}}, .players = players, .slow_leader = true});
+    checkpoint_slow_third({.name = "a capture beyond the cap after a long one of the leader", .cost = {100'000, 0, 500'000}, .agreed = false});
+}
+// The notices of the tests above for real: the session's own helper sends them while the capture holds the pump thread.
+void checkpoint_capture_sends_busy_notices() {
+    FakeNetwork network(2);
+    std::array<OpaqueAdapter, 2> adapters;
+    std::array<unsigned, 2> commits{};
+    std::atomic<bool> capturing{};
+    std::atomic<unsigned> notices{};
+    std::vector<std::unique_ptr<FakeTransport>> transports;
+    std::vector<net::LockstepSession> sessions;
+    network.before_send = [&](auto from, auto, std::span<const std::uint8_t> bytes) {
+        if (from == 1 && capturing && bytes.front() == net::busy_notice_kind) ++notices;
+    };
+    const std::vector<net::PeerSeat> seats{{{1}, true}, {{2}, true}};
+    for (unsigned peer = 0; peer < 2; ++peer) {
+        adapters[peer].checkpoint_at = 5;
+        net::SessionOptions options; options.final_tick_count = 25; options.busy_notice_ms = 5;
+        transports.push_back(std::make_unique<FakeTransport>(network, peer));
+        sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), seats, options)));
+        net::CheckpointCallbacks callbacks;
+        callbacks.capture = [&, peer](const auto&) {
+            if (peer == 1) {
+                capturing = true;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (notices == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                capturing = false;
+            }
+            const auto digest = eawr::core::sha256(adapters[peer].canonical_state());
+            return eawr::core::Result<net::CheckpointProof>::success({digest, digest, digest});
+        };
+        callbacks.commit = [&, peer] { ++commits[peer]; return eawr::core::Result<void>::success(); };
+        sessions.back().enable_checkpoint_barrier(std::move(callbacks));
+    }
+    for (std::uint64_t round = 0; round < 400 && !(adapters[0].tick == 25 && adapters[1].tick == 25); ++round) {
+        network.round = round;
+        for (auto& session : sessions) require(session.pump(round));
+    }
+    expect(notices > 0, "a peer inside its save capture tells the others that it is busy");
+    expect(commits[0] == 1 && commits[1] == 1 && adapters[0].tick == 25 && adapters[1].tick == 25, "and the save is agreed");
+}
+
 void chained_departures() {
     FakeNetwork network(4);
     std::array<OpaqueAdapter, 4> adapters;
@@ -553,7 +851,7 @@ void deferred_departure_refusals() {
             expect(!expired && expired.error().code == net::departure_errors::timeout,
                 "a voter lost without its first acknowledgement causes bounded agreement refusal");
         } else {
-            expect(!result && result.error().code == (fault == 0 ? net::departure_errors::agreement : net::session_errors::resource_limit),
+            expect(result && transports[3]->link(2) == net::LinkState::closed && transports[3]->link(1) == net::LinkState::open,
                 "deferred controls enforce sender proof, horizon frame budget and byte budget");
         }
         expect(adapters[3].tick == 0 && adapters[3].state_hash() == original, "deferred refusal preserves the simulation prefix");
@@ -755,6 +1053,63 @@ void input_wait_and_receipt_diagnostics() {
         "each accepted sealed batch retains its local receive-to-consume age outside canonical state");
 }
 
+// #4263: a seat that stood still itself (a suspended process) must not name a healthy peer on its first pump. The frames that
+// are on their way get one full deadline; a peer that stays silent is still lost, however often this seat stands still.
+void own_standstill_is_not_a_peers_silence() {
+    enum class Case { late, silent, silent_and_suspended_again };
+    for (const auto mode : {Case::late, Case::silent, Case::silent_and_suspended_again}) {
+        FakeNetwork network(3);
+        std::array<OpaqueAdapter, 3> adapters;
+        std::vector<std::unique_ptr<FakeTransport>> transports;
+        std::vector<net::LockstepSession> sessions;
+        const std::vector<net::PeerSeat> seats{{{1}, true}, {{2}, true}, {{3}, true}};
+        bool held{};
+        network.fault = [&](auto from, auto to, std::span<const std::uint8_t>) {
+            FakeDelivery delivery;
+            if (held && from == 1 && to == 2) {
+                delivery.ordered_delay = 45'100;
+                delivery.drop = mode != Case::late;
+            }
+            return delivery;
+        };
+        for (unsigned peer = 0; peer < 3; ++peer) {
+            net::SessionOptions options; options.final_tick_count = 60;
+            if (peer != 2) options.completeness_timeout_ms = 100'000'000; // only the suspended seat's own deadline is under test
+            transports.push_back(std::make_unique<FakeTransport>(network, peer));
+            sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), seats, options)));
+        }
+        std::uint64_t now{};
+        const auto round = [&] {
+            network.round = ++now;
+            for (auto& session : sessions) require(session.pump(now));
+        };
+        while (adapters[2].tick < 10) round();
+        held = true;
+        for (unsigned i = 0; i < 50; ++i) round();
+        const auto stuck = adapters[2].tick;
+        expect(stuck < 60 && sessions[2].wait_kind(true, false) == net::SessionWaitKind::batch, "the seat waits for a late batch when it is suspended");
+        now += 45'000; network.round = now;
+        const auto resumed = now;
+        expect(sessions[2].pump(now).has_value() && adapters[2].tick == stuck, "the first pump after the standstill blames nobody");
+        if (mode == Case::late) {
+            held = false;
+            for (unsigned i = 0; i < 1'000 && adapters[2].tick < 60; ++i) round();
+            expect(adapters[0].tick == 60 && adapters[1].tick == 60 && adapters[2].tick == 60
+                && adapters[2].state_hash() == adapters[0].state_hash() && adapters[2].state_hash() == adapters[1].state_hash(),
+                "the late batch arrives and every seat finishes with the same state");
+            continue;
+        }
+        if (mode == Case::silent) {
+            while (now < resumed + 29'999) { now += 1'000; now = std::min(now, resumed + 29'999); network.round = now; require(sessions[2].pump(now)); }
+            ++now;
+        } else now += 45'000;
+        network.round = now;
+        const auto lost = sessions[2].pump(now);
+        expect(!lost && lost.error().code == net::session_errors::stalled && sessions[2].connection_lost_peer() == 1U,
+            mode == Case::silent ? "a silent peer is lost one deadline after the standstill" : "a second standstill on the same tick grants no further deadline");
+    }
+}
+
 void responsive_campaign_timing() {
     std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> retained;
     AdaptiveOpaque match(1000, false, [&](auto tick, auto bytes) {
@@ -855,8 +1210,8 @@ void adaptive_wire_and_gate() {
         network.deliver(0, 1, timing_frame(net::timing_proposal_kind, 40, 8));
         network.round = 1;
         const auto result = session.pump(1);
-        expect(!result && result.error().code == net::timing_errors::agreement
-            && adapter.tick == 0 && session.input_delay() == 4, "timing proposal during open three-peer departure fails closed");
+        expect(result && transport.link(0) == net::LinkState::closed
+            && adapter.tick == 0 && session.input_delay() == 4, "timing proposal before departure ack closes the sender");
     }
     for (const auto kind : {net::timing_proposal_kind, net::timing_ready_kind}) {
         AdaptiveOpaque match;
@@ -1389,6 +1744,9 @@ int main() {
         restored_boundary_contract();
         script_hash_only_on_exchange_ticks();
         object_turn_only_command_log();
+        damaged_message_in_pair();
+        rejected_seat_returns_by_recovery();
+        command_coordinates_are_exact();
         checkpoint_barrier_contracts();
         checkpoint_early_queue_keeps_later_barriers();
         checkpoint_early_queue_keeps_later_barriers(true);
@@ -1397,6 +1755,9 @@ int main() {
         checkpoint_early_queue_at_the_bound(false, 70, false);
         checkpoint_early_queue_at_the_bound(true, 80, true);
         checkpoint_release_contracts();
+        checkpoint_slow_captures();
+        checkpoint_slow_thirds();
+        checkpoint_capture_sends_busy_notices();
         chained_departures();
         target_timing_controls();
         final_tick_departure_ack();
@@ -1455,6 +1816,7 @@ int main() {
         adaptive_policy_and_refusals();
         responsive_campaign_timing();
         input_wait_and_receipt_diagnostics();
+        own_standstill_is_not_a_peers_silence();
         adaptive_wire_and_gate();
         adaptive_hold_on_expiry();
         adaptive_leave_before_the_vote();
@@ -1513,6 +1875,7 @@ int main() {
         agreed_departures();
         missing_and_faults();
         strict_codec_and_admission();
+        batch_digest_window();
         monitor_quit_and_options();
         mode_neutral_eight_peer_observer();
     } catch (const std::exception& error) { expect(false, error.what()); }

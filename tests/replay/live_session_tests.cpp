@@ -1071,6 +1071,20 @@ void test_victory_outcome() {
     expect(headless && headless.value() == session.tick_hashes(), "the live victory run matches its headless replay");
 }
 
+// #7556: a driver's desync check gets the completed tick's encoding without a second encode on the simulation thread.
+void expect_exchange_reuses_encoding(const eawr::platform::LiveStepContext& context, const std::string& label) {
+    namespace profile = eawr::core::tick_profile;
+    profile::Recording recording;
+    recording.costs.reserve(256);
+    const auto bytes = [&] {
+        const profile::Capture capture(recording);
+        return context.canonical_state();
+    }();
+    expect(eawr::sim::sha256_hex(bytes) == context.world_hash(), label + ": the exchanged state is the hashed one");
+    expect(std::none_of(recording.costs.begin(), recording.costs.end(), [](const auto& cost) {
+        return cost.name == "serial.tactical.finish.encoding"; }), label + ": the exchange encoded the state again");
+}
+
 void test_unit_loss_delivery_after_restart_and_catch_up() {
     tactical::TacticalSetup setup;
     setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}};
@@ -1112,6 +1126,7 @@ void test_unit_loss_delivery_after_restart_and_catch_up() {
             }
             auto installed = context.install(due); if (!installed) return Result::failure(installed.error());
             auto stepped = context.step();
+            if (stepped) expect_exchange_reuses_encoding(context, replaced ? "after a rebuilt world took over" : "before the rebuild");
             return stepped ? Result::success(true) : Result::failure(stepped.error());
         };
         auto live = LiveSession::start(setup, {}, durability, {}, {}, options);
@@ -1552,6 +1567,7 @@ void test_driver_digest_reuses_completed_world() {
             if (!stepped) return eawr::core::Result<bool>::failure(stepped.error());
             const auto digest = context.state_hash();
             expect(digest == context.state_hash(), "repeated LAN reads resolve the same completed tick");
+            expect_exchange_reuses_encoding(context, std::to_string(workers) + " workers");
             actual.push_back(digest);
             return eawr::core::Result<bool>::success(true);
         };
@@ -1562,6 +1578,65 @@ void test_driver_digest_reuses_completed_world() {
         expect(live.value()->wait_for(64, std::chrono::seconds(10)), "LAN digest ticks complete");
         live.value()->stop();
         expect(actual == expected, "initial and every completed LAN digest retain exact framing on 1/2/4/8");
+    }
+}
+
+// #6497: the script part of a driver's digest is encoded on the step's workers and stays the same for every worker count.
+void test_driver_digest_encodes_scripts_on_the_workers() {
+    namespace auth = eawr::script::authoritative;
+    using Scripted = eawr::core::Result<auth::ScriptedTacticalSession>;
+    constexpr std::uint64_t ticks = 6;
+    const auto wrap = [](tactical::TacticalSession world) -> Scripted {
+        auth::ModuleManifest manifest;
+        if (auto added = manifest.add("Count.lua", "seen = {} function Main() local n = 0 while true do n = n + 1 "
+                "seen[n] = n * 3 coroutine.yield(true) end end Create_Thread('Main')"); !added) return Scripted::failure(added.error());
+        auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
+        if (!scheduler) return Scripted::failure(scheduler.error());
+        for (std::uint64_t id = 1; id <= 8; ++id)
+            if (auto made = scheduler.value().create_instance(id, "Count.lua"); !made) return Scripted::failure(made.error());
+        return auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
+    };
+    tactical::TacticalSetup setup; setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+
+    auto world = tactical::TacticalSession::create(setup);
+    auto reference = world ? wrap(std::move(world).value()) : Scripted::failure(world.error());
+    expect(bool(reference), "scripted digest reference starts"); if (!reference) return;
+    const auto digest = [&] {
+        const auto bytes = reference.value().world().state_sha256() + reference.value().script_state_hash().value();
+        return eawr::sim::sha256_hex({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+    };
+    const eawr::sim::InlineExecutor executor;
+    std::vector<std::string> expected{digest()};
+    for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+        expect(bool(reference.value().step(executor)), "scripted digest reference advances");
+        expected.push_back(digest());
+    }
+
+    auto scripts = std::make_shared<eawr::platform::LiveScripts>();
+    scripts->wrap = wrap;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        std::vector<std::string> actual;
+        LiveSession::Options options;
+        options.workers = workers; options.pacing = LiveSession::Pacing::driven; options.scripts = scripts;
+        options.measure_phases = true;
+        options.step_driver = [&](eawr::platform::LiveStepContext& context, std::span<const tactical::PlayerCommand>, std::uint64_t) {
+            using Result = eawr::core::Result<bool>;
+            if (context.completed_tick() == 0) actual.push_back(context.state_hash());
+            if (auto stepped = context.step(); !stepped) return Result::failure(stepped.error());
+            actual.push_back(context.state_hash());
+            return Result::success(true);
+        };
+        auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+        expect(bool(live), "scripted digest session starts"); if (!live) continue;
+        live.value()->advance_to(ticks);
+        expect(live.value()->wait_for(ticks, std::chrono::seconds(30)), "scripted digest ticks complete");
+        live.value()->stop();
+        expect(actual == expected, "the scripted digest equals the inline one on 1/2/4/8");
+        const auto costs = live.value()->tick_costs_after(0);
+        const bool on_workers = costs.size() == ticks && std::all_of(costs.begin(), costs.end(), [](const auto& cost) {
+            return std::any_of(cost.phases.begin(), cost.phases.end(), [](const auto& phase) { return phase.name == "worker.script-save"; });
+        });
+        expect(on_workers == (workers > 1), "a digest encodes the scripts in a worker phase when there are workers");
     }
 }
 
@@ -1986,7 +2061,8 @@ void test_point_camera_keeps_story_camera_order() {
         auth::ModuleManifest manifest;
         const std::string source = "function Main() Call('Stop_All_Music') Story('start', '1') Call('Play_Music', 'Theme') Story('tactical', '5') Call('Point_Camera_At', '" + one
             + "', '0', '0', '-') coroutine.yield(true) Call('Point_Camera_At', '" + two + "', '0', '0', '-') Story('end') "
-              "Call('Other') coroutine.yield(true) end Create_Thread('Main')";
+              "Band('in', '1.5') Story('mode', 'start') Band('in', '0') Story('mode', 'end') Band('in', '2') Band('out', '-1') Call('Other') "
+              "coroutine.yield(true) end Create_Thread('Main')";
         if (auto added = manifest.add("Camera.lua", source); !added) return Result::failure(added.error());
         auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
         if (!scheduler) return Result::failure(scheduler.error());
@@ -1998,10 +2074,14 @@ void test_point_camera_keeps_story_camera_order() {
             context.issue_presentation(std::string(eawr::script::foc::verb_presentation_call), words); // as stage_call does
             return eawr::core::Result<auth::ValueList>::success({});
         }); !bound) return Result::failure(bound.error());
+        if (auto bound = scheduler.value().register_binding("Band", [](auth::BindingContext& context, const auth::ValueList& words) {
+            context.issue_command(std::string(auth::verb_tactical_letter_box), words); // as the letterbox binding stages it
+            return eawr::core::Result<auth::ValueList>::success({});
+        }); !bound) return Result::failure(bound.error());
         if (auto made = scheduler.value().create_instance(1, "Camera.lua"); !made) return Result::failure(made.error());
         auto battle = auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
         if (!battle) return battle;
-        for (const auto verb : {auth::verb_story_camera, eawr::script::foc::verb_presentation_call})
+        for (const auto verb : {auth::verb_story_camera, auth::verb_tactical_letter_box, eawr::script::foc::verb_presentation_call})
             if (auto registered = battle.value().register_presentation_verb(verb); !registered) return Result::failure(registered.error());
         return battle;
     };
@@ -2021,9 +2101,13 @@ void test_point_camera_keeps_story_camera_order() {
         "OPC-23: Start_Cinematic_Camera restarts the mode's music between the script's own music calls");
     std::vector<Kind> kinds;
     for (const auto& item : requests) kinds.push_back(item.request.kind);
-    expect(kinds == std::vector<Kind>{Kind::camera_start, Kind::to_tactical, Kind::point_camera, Kind::point_camera, Kind::camera_end},
-        "Point_Camera_At keeps its place among the story camera calls, within a tick and across ticks");
-    expect(requests.size() == 5 && requests[2].request.position[0] == 1.0 && requests[3].request.position[0] == 2.0
+    expect(kinds == std::vector<Kind>{Kind::camera_start, Kind::to_tactical, Kind::point_camera, Kind::point_camera, Kind::camera_end,
+            Kind::letter_box, Kind::cinematic_mode_start, Kind::letter_box, Kind::cinematic_mode_end, Kind::letter_box},
+        "Point_Camera_At and the letterbox keep their place among the story camera calls, within a tick and across ticks");
+    expect(requests.size() == 10 && requests[5].request.flag && requests[5].request.seconds == 1.5 && requests[7].request.seconds == 0.0
+            && requests[9].request.flag && requests[9].request.seconds == 2.0,
+        "TSC-16, HCB-75: each letterbox request carries its side and seconds; one with negative seconds is dropped");
+    expect(requests.size() == 10 && requests[2].request.position[0] == 1.0 && requests[3].request.position[0] == 2.0
             && requests[2].tick < requests[3].tick,
         "each Point_Camera_At request carries its point and the tick that made it");
     expect(calls.size() == 1 && calls.front().name == "Other", "Point_Camera_At is no longer an object-presentation call");
@@ -2207,8 +2291,9 @@ void test_script_presentation_requests() {
         command(eawr::script::foc::verb_presentation_call, {text("Play_Music"), text("Underworld_Theme")}),
         command(eawr::script::foc::verb_presentation_call, {text("Broken"), auth::Value{true}}),
     };
-    const auto letterbox = sp::letterbox(calls, 7);
-    expect(letterbox.size() == 1 && letterbox[0].in && letterbox[0].seconds == 1.5 && letterbox[0].tick == 7,
+    const auto letterbox = sp::story(calls, 7);
+    expect(letterbox.size() == 1 && letterbox[0].request.kind == auth::StoryRequestKind::letter_box && letterbox[0].request.flag
+            && letterbox[0].request.seconds == 1.5 && letterbox[0].tick == 7,
         "a letterbox call reads back; one with negative seconds is dropped");
     const auto locks = sp::lock_controls(calls, 7);
     expect(locks.size() == 1 && locks[0].locked && locks[0].kind == eawr::platform::LiveStoryPresentationRequest::Kind::lock_controls,
@@ -2313,6 +2398,7 @@ int main(const int argc, const char* const argv[]) {
     test_script_hide_request_coalescing();
     test_start_rejects_worker_counts();
     test_driver_digest_reuses_completed_world();
+    test_driver_digest_encodes_scripts_on_the_workers();
     test_realtime_driver_services_between_ticks();
     test_on_demand_state_hash_policy(argv[1]);
     test_sound_queue_preserves_other_calls();

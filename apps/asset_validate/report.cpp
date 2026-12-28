@@ -155,8 +155,8 @@ void write_source_bounds_ledger(std::ostream& output, const eawr::assets::Map& m
 
 // Shape-only diagnostics of the unconfirmed TED candidate lighting mapping for
 // every decoded environment record, in record order. The rows come from the
-// lighting module's own reader, so the first occurrence of a repeated mini is
-// the one judged; this ledger neither selects an environment nor claims that
+// lighting module's own reader, so the last readable occurrence of a repeated
+// mini is the one judged (R-DEC-02 to R-DEC-04); this ledger neither selects an environment nor claims that
 // any candidate field drives effective lighting.
 void write_environment_candidate_ledger(std::ostream& output, const eawr::assets::Map& map) {
     namespace lighting = eawr::presentation::lighting;

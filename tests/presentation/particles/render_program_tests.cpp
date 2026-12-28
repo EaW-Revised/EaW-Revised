@@ -76,6 +76,11 @@ void test_particle_program_cache() {
     const auto* pill = cache.get(beam, false, create);
     expect(ordinary && pill && pill != ordinary && pill->program.find("round(textureQueryLod") != std::string::npos
         && ordinary->program.find("textureQueryLod") == std::string::npos, "beam sampling has its own additive program");
+    particles::EmitterRenderPlan bump;
+    bump.blend = particles::Blend::bump_alpha;
+    const auto bump_source = particle_program_source(bump, false, 0.01F);
+    expect(count(bump_source, "uintBitsToFloat(0x1e3ce508u)") == 1 && count(bump_source, "1e-20)") == 0,
+        "the bump program's guard against a zero tangent is bits, because a decimal this small reaches the card as zero");
 }
 
 void test_collapsed_opaque_quad() {

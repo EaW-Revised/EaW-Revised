@@ -2,6 +2,8 @@
 #include "ui_test_support.hpp"
 
 #include <bit>
+#include <cstdint>
+#include <vector>
 #include <string_view>
 
 #include <algorithm>
@@ -139,6 +141,42 @@ int main() {
         registry.observe(2, key(9), 4);
         expect(registry.state_of(2, 5) == State::blocked && registry.state_of(2, 3 + 90) == State::alone,
             "a piece that left by pose stays blocked for the sticky window, then is alone or joins");
+    }
+    {
+        // What a flush sends, against a stand-in of the engine's group: a buffer that keeps its rows, and a drawn count.
+        // After every flush the engine must draw exactly the members in view with their current transforms.
+        expect(flush_of(0, 0, true) == Flush::nothing && flush_of(0, 0, false) == Flush::nothing, "a group that stays out of view sends nothing");
+        expect(flush_of(3, 0, false) == Flush::hide && flush_of(3, 0, true) == Flush::hide, "a group that leaves the view is only told to draw nothing");
+        expect(flush_of(3, 3, true) == Flush::nothing, "a group whose drawn rows did not change sends nothing");
+        expect(flush_of(3, 3, false) == Flush::upload && flush_of(3, 2, false) == Flush::upload && flush_of(3, 2, true) == Flush::upload
+                && flush_of(0, 3, true) == Flush::upload && flush_of(0, 3, false) == Flush::upload,
+            "a moved member, another drawn set and a return into view are uploaded");
+        struct Engine final { std::vector<float> rows; std::uint32_t drawn{}; } engine;
+        std::vector<float> uploaded;
+        std::uint32_t before = 0, uploads = 0, hides = 0, silent = 0;
+        const auto flush = [&](const std::vector<float>& members, const std::vector<bool>& in_view) {
+            std::vector<float> rows;
+            for (std::size_t i = 0; i < members.size(); ++i) if (in_view[i]) rows.push_back(members[i]);
+            const auto now = static_cast<std::uint32_t>(rows.size());
+            const Flush step = flush_of(before, now, rows == uploaded);
+            before = now;
+            if (step == Flush::upload) { engine.rows = rows; uploaded = rows; ++uploads; }
+            if (step == Flush::nothing) ++silent; else engine.drawn = now;
+            if (step == Flush::hide) ++hides;
+            return engine.drawn == now && std::equal(rows.begin(), rows.end(), engine.rows.begin());
+        };
+        const std::vector<bool> all{true, true, true}, none{false, false, false}, first{true, false, false}, last{false, false, true};
+        std::vector<float> members{1.0F, 2.0F, 3.0F};
+        bool right = flush(members, none) && flush(members, all) && flush(members, all);
+        for (int frame = 0; frame < 6; ++frame) { members[1] += 0.5F; right = right && flush(members, all); }  // an animated member
+        for (int frame = 0; frame < 6; ++frame) right = right && flush(members, frame % 2 == 0 ? first : last);  // one drawn, another each frame
+        for (int frame = 0; frame < 6; ++frame) right = right && flush(members, frame % 2 == 0 ? none : all);  // in and out of view
+        members[0] = 9.0F;
+        right = right && flush(members, last) && flush(members, none);
+        members[2] = 8.0F;  // moved while out of view
+        right = right && flush(members, none) && flush(members, last);
+        expect(right, "the engine draws the members in view with their current transforms after every flush");
+        expect(uploads == 18 && hides == 4 && silent == 3, "only frames that change the drawn rows upload");
     }
     return eawr::test::ui::failures() == 0 ? 0 : 1;
 }

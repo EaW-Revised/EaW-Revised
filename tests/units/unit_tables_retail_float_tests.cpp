@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -180,6 +181,41 @@ void absent_required_is_still_a_row() {
     const auto loaded = load(tree.root, models(-40.0F));
     expect(loaded.tables && has_row(loaded.tables->unresolved, "HP_Test_Laser", "Fire_Cone_Width"),
         "a required tag that no layer authors is still reported");
+}
+
+// #8773: a targeting weight inside the pair list is a float token too: text and `TBD` read 0, a suffix is ignored, and the
+// category stays in the list (it used to be dropped with an unresolved row).
+void priority_weights() {
+    TempTree tree;
+    write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+    std::size_t replaced = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tree.root)) {
+        if (!entry.is_regular_file()) continue;
+        std::string xml;
+        {
+            std::ifstream stream(entry.path());
+            xml.assign(std::istreambuf_iterator<char>(stream), {});
+        }
+        const std::string_view old = "Transport, 1.0, Bomber, 2.0, Corvette, 3.0, test_fighter, 0.5,";
+        const auto at = xml.find(old);
+        if (at == std::string::npos) continue;
+        xml.replace(at, old.size(), "Transport, 1.5.0, Bomber, TBD, Corvette, abc, test_fighter, 0.5f,");
+        write(entry.path(), xml);
+        ++replaced;
+    }
+    expect(replaced == 1, "fixture has one priority set with the four weights");
+    const auto loaded = load(tree.root, models(-40.0F));
+    expect(loaded.tables.has_value(), "a coerced weight never refuses the table load");
+    if (!loaded.tables) return;
+    const auto found = std::find_if(loaded.tables->priority_sets.begin(), loaded.tables->priority_sets.end(),
+        [](const auto& set) { return set.attack_priorities.size() == 5; });
+    expect(found != loaded.tables->priority_sets.end(), "every weight keeps its entry");
+    if (found == loaded.tables->priority_sets.end()) return;
+    const std::int64_t expected[] = {Fixed::scale + Fixed::scale / 2, 0, 0, Fixed::scale / 2, 4 * Fixed::scale};
+    for (std::size_t index = 0; index < 5; ++index)
+        expect(found->attack_priorities[index].weight.raw() == expected[index], "the weight is the retail float parse");
+    expect(!has_row(loaded.tables->unresolved, found->id, "Attack_Priorities"), "a coerced weight is never an unresolved row");
+    expect(has_row(loaded.tables->notes, found->id, "Attack_Priorities"), "a coerced weight leaves a note");
 }
 
 // xml_value_leniency_corpus: one synthetic value of each pattern the corpus pass found (docs/research/xml-value-
@@ -621,6 +657,55 @@ void corrupt_systems_ability_table() {
     }
 }
 
+// WAB-70: FoC's Validate_Data resets negative buzz-droid values to 0 and swaps the radii when the damage radius is the larger.
+void buzz_droids_ability_table() {
+    struct Row { std::string_view min_range, max_range, chase, damage, seconds; std::int64_t min, max, chase_units, damage_units;
+        std::uint32_t frames; std::string_view noted; };
+    const Row rows[] = {
+        {"5", "400", "300", "175", "1", 5, 400, 300, 175, 30, ""}, // the stock values stay
+        {"-5", "400", "300", "175", "1", 0, 400, 300, 175, 30, "Activation_Min_Range"},
+        {"5", "-400", "300", "175", "1", 5, 0, 300, 175, 30, "Activation_Max_Range"},
+        {"5", "400", "300", "175", "-1", 5, 400, 300, 175, 0, "Activation_Time_In_Seconds"},
+        {"5", "400", "300", "-175", "1", 5, 400, 300, 0, 30, "Damage_Radius"},
+        {"5", "400", "-300", "175", "1", 5, 400, 175, 0, 30, "Chase_Radius"}, // reset to 0, then the smaller of the two
+        {"5", "400", "100", "250", "1", 5, 400, 250, 100, 30, "Damage_Radius"},
+        {"5", "400", "175", "175", "1", 5, 400, 175, 175, 30, ""},
+    };
+    for (const auto& row : rows) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        add_frigate_ability(xml,
+            "<Unit_Ability><Type>BUZZ_DROIDS</Type><Recharge_Seconds>60</Recharge_Seconds>"
+            "<GUI_Activated_Ability_Name>Test_Buzz</GUI_Activated_Ability_Name></Unit_Ability>",
+            "<Buzz_Droids_Ability Name=\"Test_Buzz\"><Activation_Style>User_Input</Activation_Style><Object_Type>Test_Frigate</Object_Type>"
+            + tag_xml("Activation_Min_Range", row.min_range) + tag_xml("Activation_Max_Range", row.max_range)
+            + tag_xml("Chase_Radius", row.chase) + tag_xml("Damage_Radius", row.damage)
+            + tag_xml("Activation_Time_In_Seconds", row.seconds) + tag_xml("Enemy_Damage_Per_Second", "23")
+            + tag_xml("Own_Damage_Per_Second", "3") + "</Buzz_Droids_Ability>");
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        const std::string label = "buzz droids range [" + std::string(row.min_range) + ", " + std::string(row.max_range) + "] radii ["
+            + std::string(row.chase) + ", " + std::string(row.damage) + "] time [" + std::string(row.seconds) + "]: ";
+        expect(loaded.tables.has_value(), label + "the unit tables load");
+        if (!loaded.tables) continue;
+        const auto abilities = eawr::units::ability_table(*loaded.tables);
+        expect(static_cast<bool>(abilities), label + "the ability table binds");
+        if (!abilities) continue;
+        const auto* profile = ability_profile(abilities.value());
+        const auto slot = profile ? eawr::sim::tactical::ability_slot(*profile, eawr::sim::tactical::AbilityKind::buzz_droids) : std::nullopt;
+        expect(slot.has_value() && profile->abilities[*slot].buzz, label + "the buzz droids stay in the ability table");
+        if (!slot || !profile->abilities[*slot].buzz) continue;
+        const auto& buzz = *profile->abilities[*slot].buzz;
+        expect(buzz.min_range.raw() == row.min * Fixed::scale && buzz.max_range.raw() == row.max * Fixed::scale
+                && buzz.chase_radius.raw() == row.chase_units * Fixed::scale && buzz.damage_radius.raw() == row.damage_units * Fixed::scale
+                && buzz.activation_frames == row.frames, label + "the values are FoC's");
+        for (const std::string_view tag : {"Activation_Min_Range", "Activation_Max_Range", "Activation_Time_In_Seconds", "Chase_Radius", "Damage_Radius"}) {
+            if (row.chase == "-300" && tag == "Damage_Radius") continue; // the swap after the reset is noted too
+            expect(has_row(loaded.tables->notes, "Test_Frigate", std::string(tag)) == (tag == row.noted), label + "only the changed value leaves a note");
+        }
+    }
+}
+
 // The integer tags (Number_Of_Bombs, Stacking_Category, Weapon_Index) take the C integer parse: `2.5` reads 2, text reads 0.
 void integer_ability_tags() {
     for (const auto& [text, expected] : {std::pair<std::string_view, std::uint32_t>{"12", 12}, {"2.5", 2}, {"7abc", 7}}) {
@@ -874,6 +959,7 @@ int main(const int argc, const char* const* argv) {
         jamming_boundary();
         laser_defence_ability_table();
         corrupt_systems_ability_table();
+        buzz_droids_ability_table();
         integer_ability_tags();
         return unit_tables_test_support::failures == 0 ? 0 : 1;
     }
@@ -890,5 +976,6 @@ int main(const int argc, const char* const* argv) {
     for (const auto& test : cases) boundary(test);
     absent_required_is_still_a_row();
     large_valid_range_is_kept();
+    priority_weights();
     return unit_tables_test_support::failures == 0 ? 0 : 1;
 }

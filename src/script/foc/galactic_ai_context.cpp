@@ -10,19 +10,52 @@ Context GalacticWorld::goal_context(const PlayerAi& who, const Target* target) c
     }
     return out;
 }
+namespace {
+// The frame a planet's age token reads, or nothing for any other token.
+std::optional<std::uint64_t> galactic::PlanetEventFrames::* planet_event(std::string_view token) {
+    if (token == "TIMESINCESPACECONFLICT") return &galactic::PlanetEventFrames::space_conflict_end;
+    if (token == "TIMESINCEGROUNDCONFLICT") return &galactic::PlanetEventFrames::ground_conflict_end;
+    if (token == "TIMESINCECONVERSION") return &galactic::PlanetEventFrames::owner_change;
+    return nullptr;
+}
+std::optional<std::uint64_t> galactic::PlayerConflictFrames::* player_event(std::string_view token) {
+    if (token == "TIMESINCESPACEDEFENDER") return &galactic::PlayerConflictFrames::space_defender;
+    if (token == "TIMESINCESPACEATTACKER") return &galactic::PlayerConflictFrames::space_attacker;
+    if (token == "TIMESINCEGROUNDDEFENDER") return &galactic::PlayerConflictFrames::ground_defender;
+    if (token == "TIMESINCEGROUNDATTACKER") return &galactic::PlayerConflictFrames::ground_attacker;
+    return nullptr;
+}
+}
+// GOL-17: a store bound only for scripts collects no stamps, so the ages come from the frames the galaxy itself keeps. They are
+// the same for every player, a human one too.
+std::optional<Real> GalacticWorld::script_event_age(const Context& context, std::optional<galactic::PlanetId> at, const Lookup& wanted) const {
+    const auto* frames = bound().snapshot_->event_frames();
+    if (!frames || wanted.tokens.size() != 2) return {};
+    const auto& root = wanted.tokens[0];
+    const auto now = bound().synchronized_frame_;
+    if (const auto event = planet_event(wanted.tokens[1])) {
+        if (root != "VARIABLE_TARGET" || !at || !planet(*at)) return {};
+        const auto row = std::find_if(frames->planets.begin(), frames->planets.end(), [&](const auto& value) { return value.planet == *at; });
+        return planet_event_age(row == frames->planets.end() ? std::nullopt : (*row).*event, now, setup_.logical_fps);
+    }
+    const auto event = player_event(wanted.tokens[1]);
+    const auto who = root == "VARIABLE_SELF" ? std::optional{context.player} : root == "VARIABLE_ENEMY" ? context.enemy
+        : root == "VARIABLE_HUMAN" ? context.human : std::nullopt;
+    if (!event || !who || !player(*who)) return {};
+    const auto row = std::find_if(frames->players.begin(), frames->players.end(), [&](const auto& value) { return value.player == *who; });
+    return player_event_age(row == frames->players.end() ? std::nullopt : (*row).*event, now, setup_.logical_fps);
+}
 std::optional<Real> GalacticWorld::script_lookup(tactical::PlayerId owner, std::optional<galactic::PlanetId> at,
     const Lookup& wanted, const std::vector<Binding>& bindings) const {
     const auto reads = sequential_reads();
     if (wanted.tokens.size() < 2 || !bound().snapshot_ || !player(owner) || !refresh_economy_runtime()) return {};
-    // Owner-change and conflict stamps, story flags and markup values are written into a campaign's own store as it plays.
-    // A store bound only for scripts holds none of them, so these stay unavailable rather than reading as "never happened".
+    // Story flags and markup values are written into a campaign's own store as it plays. A store bound only for scripts holds
+    // none of them, so these stay unavailable rather than reading as "never happened".
     const auto& head = wanted.tokens[1];
-    if (head == "TIMESINCESPACECONFLICT" || head == "TIMESINCEGROUNDCONFLICT" || head == "TIMESINCECONVERSION"
-        || head == "TIMESINCESPACEDEFENDER" || head == "TIMESINCESPACEATTACKER" || head == "TIMESINCEGROUNDDEFENDER"
-        || head == "TIMESINCEGROUNDATTACKER" || head == "STORYTRIGGER"
-        || head == "MARKUP") return {}; // Hints are authored markup (WGA-428) and every store of the campaign holds them.
+    if (head == "STORYTRIGGER" || head == "MARKUP") return {}; // Hints are authored markup (WGA-428): every store holds them.
     PlayerAi selected; selected.player = owner;
     const auto context = goal_context(selected, nullptr);
+    if (planet_event(head) || player_event(head)) return script_event_age(context, at, wanted);
     auto& mine = shard(owner);
     const auto token = intern_token(mine, wanted.tokens, wanted.compiled);
     return read(GalacticQueryKey{context.player, context.enemy, context.human, at.value_or(0), token_of(mine, token).tokens,
@@ -81,6 +114,7 @@ core::Result<Real> GalacticQueries::equation(std::string_view name, const galact
     auto context = world_.goal_context(selected, target);
     if (query.enemy) context.enemy = query.enemy;
     if (query.human) context.human = query.human;
+    const Engine::DecidingPlayer deciding(manager_, query.self); // WGA-525
     const auto value = world_.evaluate(manager_, name, context);
     if (value) return core::Result<Real>::success(*value);
     return core::Result<Real>::failure(detail::make_error(authoritative::codes::missing_api, "galactic equation needs an unavailable token or context capability: " + std::string(name)));

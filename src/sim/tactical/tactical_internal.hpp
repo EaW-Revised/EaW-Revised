@@ -30,6 +30,7 @@ inline constexpr std::size_t snapshot_player_record_size = 8;
 
 // An attack on one hardpoint of its target (#531). Opcodes 9 to 11 belong to #556/#574 (see the
 // replay opcode registry).
+inline constexpr std::uint8_t opcode_damage = 4; // scripted damage (#72), OrderKind::damage
 inline constexpr std::uint8_t opcode_attack_hardpoint = 12;
 // Event hardpoint byte: indices below this are one byte; this value is followed by the u32 index.
 inline constexpr std::uint32_t event_hardpoint_escape = 0xFF;
@@ -81,7 +82,7 @@ inline constexpr std::uint8_t opcode_debug = 55; // DC-4 #8372: allow-listed eng
 inline constexpr std::uint8_t opcode_script_garrison_spawn = 56; // Lua Set_Garrison_Spawn: flag and zero reserved word (51-54 are Lua batch A)
 static_assert(opcode_debug == command_opcode_debug, "the campaign layer reads the debug opcode from types.hpp");
 inline constexpr std::uint8_t opcode_battle_cheat = 57; // debug console battle verbs: kind, value and type (debug wrapper only)
-inline constexpr std::uint8_t opcode_script_story = 58; // WST-45: action | flag << 8, then the player
+inline constexpr std::uint8_t opcode_script_story = 58; // WST-45: action | flag << 8 | placed << 9, then the player and what the action adds
 inline constexpr std::uint8_t opcode_script_recharge = 59; // TL-23: ability | authored << 8, then the frames
 inline constexpr std::uint8_t opcode_script_stance = 60; // TL-24: the player, then the other player | ally << 31
 inline constexpr std::uint8_t opcode_script_face_immediate = 61; // Lua Face_Immediate: target point
@@ -92,7 +93,9 @@ inline constexpr std::uint8_t opcode_script_fog_reveal = 67; // V-25 Lua FogOfWa
 inline constexpr std::uint8_t opcode_script_teleport_facing = 68; // Lua Teleport_And_Face onto a map marker: world point, facing
 inline constexpr std::uint8_t opcode_script_poll_creations = 69; // TL-20: a script's poll of its waiting creations: the rounds, then a zero word
 inline constexpr std::uint8_t opcode_script_debit = 70; // WGA-100 (#10169): a script's debit: Q24 credits
-inline constexpr std::uint8_t max_command_opcode = opcode_script_debit;
+inline constexpr std::uint8_t opcode_script_force_weather = 71; // WLEN-13 Lua Force_Weather: two zero reserved words
+inline constexpr std::uint8_t opcode_script_enable_behavior = 72; // TL-29 Lua Enable_Behavior: behaviour number | state << 8, zero reserved word
+inline constexpr std::uint8_t max_command_opcode = opcode_script_enable_behavior;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,
@@ -108,9 +111,10 @@ inline constexpr std::uint8_t max_command_opcode = opcode_script_debit;
 [[nodiscard]] std::uint8_t payload_opcode(const PlayerCommand& command) noexcept;
 // The opcodes a debug command may wrap (see debug_allowed_payload).
 [[nodiscard]] constexpr bool debug_inner_opcode(const std::uint8_t opcode) noexcept {
-    return opcode == 4 || opcode == opcode_credit_grant || opcode == opcode_reveal_all || opcode == opcode_script_invulnerable
+    return opcode == opcode_damage || opcode == opcode_credit_grant || opcode == opcode_reveal_all || opcode == opcode_script_invulnerable
         || opcode == opcode_script_create_object || opcode == opcode_script_despawn || opcode == opcode_script_teleport
-        || opcode == opcode_script_change_owner || opcode == opcode_script_teleport_position || opcode == opcode_battle_cheat;
+        || opcode == opcode_script_change_owner || opcode == opcode_script_teleport_position || opcode == opcode_script_teleport_facing
+        || opcode == opcode_script_face_immediate || opcode == opcode_battle_cheat;
 }
 [[nodiscard]] std::size_t command_body_size(const PlayerCommand& command) noexcept;
 
@@ -123,18 +127,16 @@ void append_order(std::vector<std::uint8_t>& bytes, const Order& order);
 void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& command);
 void append_event(std::vector<std::uint8_t>& bytes, const Event& event);
 
-// Checks that do not depend on session state: issuer declared and commandable, unit list
+// Checks that do not depend on session state: issuer declared and allowed this order, unit list
 // size and order, attack target nonzero. `land_domain` is whether the battle is a land battle: the land-only ability kinds
-// (the vocabulary appended after the 32 space kinds) are refused everywhere else. `story_battle` is whether the setup
-// carries a story: there a background player (declared, not commandable) issues its script and AI orders too (TL-27),
-// though never a seat or debug command.
+// (the vocabulary appended after the 32 space kinds) are refused everywhere else. A background player (declared, not
+// commandable) issues its script and AI orders (TL-27), though never a seat or debug command.
 [[nodiscard]] core::Result<void> validate_command_shape(
     const PlayerCommand& command,
     const std::vector<Player>& players,
     std::string_view context,
     std::string_view logical_path,
     bool land_domain = false,
-    bool story_battle = false,
     bool shared_sides = false);
 
 } // namespace eawr::sim::tactical::detail

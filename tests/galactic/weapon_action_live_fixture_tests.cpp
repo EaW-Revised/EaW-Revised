@@ -102,12 +102,32 @@ void live_destruction(const eawr::sim::PartitionExecutor& pool) {
         expect(surface != control->planets.end() && surface->destroyed == !contested, "only successful execution ruins target");
     }
 }
+// #5245: a hero dropped on its target opens the menu only when the profile lists the ability as ground-activated, as the stock
+// loader does. The GPU suite drops the hero this way; the cases above open the menu by its own command instead.
+void drop_opens_menu(const eawr::sim::PartitionExecutor& pool) {
+    for (const auto& [fixture, kind] : {std::pair{"sabotage-live", gc::AbilityKind::structure_sabotage},
+             std::pair{"neutralization-live", gc::AbilityKind::hero_neutralization}}) {
+        eawr::sim::SeatId seat{};
+        auto game = take(eawr::campaign::GameSession::create(make_setup(seat, fixture)));
+        take(game.step(pool));
+        order(game, seat, 1, gc::DeployGroundAbility{view::live_hack_actor, view::live_hack_planet});
+        take(game.step(pool));
+        const auto* state = game.galaxy().ability_state();
+        expect(state && state->preparations.size() == 1 && state->preparations.front().actor == view::live_hack_actor
+            && state->preparations.front().planet == view::live_hack_planet && state->preparations.front().kind == kind,
+            std::string(fixture) + ": the drop prepares the hero's ability");
+        const auto* menus = game.galaxy().snapshot()->hero_action_menus();
+        expect(menus && menus->player == local && (kind == gc::AbilityKind::structure_sabotage ? bool(menus->sabotage) : bool(menus->neutralization)),
+            std::string(fixture) + ": the local player's menu is published");
+    }
+}
 } // namespace
 
 int main() {
     try {
         const eawr::platform::ThreadWorkerAdapter pool(1);
         live_destruction(pool);
+        drop_opens_menu(pool);
         eawr::sim::SeatId seat{};
         {   // Choose: the typed capability executes the hack through the shared host.
             const auto setup = make_setup(seat);

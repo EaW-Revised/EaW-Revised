@@ -58,7 +58,9 @@ struct TeamDockRow {
     bool starbase{};
     std::uint32_t percent{100};
     std::uint64_t display_order{}; // retained first-observed order, outside simulation state
-    std::uint64_t completion_order{}; // first observed completion, for the completed group
+    // WPR-75: the completed upgrade object's stable ID, for the completed group. The session hands it out at
+    // completion across all players and saves it, so a loaded battle lists the same order.
+    sim::EntityId completion_order{};
     friend bool operator==(const TeamDockRow&, const TeamDockRow&) = default;
 };
 

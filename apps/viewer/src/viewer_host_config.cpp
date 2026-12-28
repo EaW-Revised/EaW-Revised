@@ -2,7 +2,9 @@
 #include "audio_output.hpp"
 #include "startup_trace.hpp"
 #include "eawr/mods/game_layout.hpp"
+#include "eawr/script/program_identity.hpp"
 #include "eawr/sim/tactical/replay.hpp"
+#include "eawr/vfs/patches.hpp"
 #include <charconv>
 #include <godot_cpp/classes/rendering_server.hpp>
 
@@ -30,6 +32,8 @@ namespace {
 void ViewerHost::read_host_options(const PackedStringArray& arguments) {
     ViewerPath live_replay;
     std::string live_mode;
+    std::vector<std::string> skipped_patches;
+    vfs::refuse_unfit_patches(script::compile_problem);
     for (int64_t index = 0; index < arguments.size(); ++index) {
         const std::string argument = utf8(arguments[index]);
         const auto take_path = [&](std::filesystem::path& target) {
@@ -54,6 +58,14 @@ void ViewerHost::read_host_options(const PackedStringArray& arguments) {
             const auto folders = mods::game_folders(steam);
             const auto set = vfs::use_steam_patches(folders.expansion / "Data", folders.base / "Data");
             if (!set) options_->profile_error = "--eawr-steam-patches: " + core::format_diagnostic(set.error());
+        } else if (argument == "--eawr-skip-patch") {
+            // A submod feature to leave out; may be given more than once (docs/submod-patches.md).
+            if (index + 1 >= arguments.size()) {
+                options_->profile_error = "missing value for --eawr-skip-patch (the name of a submod feature)";
+                break;
+            }
+            skipped_patches.push_back(utf8(arguments[++index]));
+            vfs::skip_patch_features(skipped_patches);
         } else if (argument == "--eawr-shared-files") {
             if (const auto set = vfs::use_shared_files(true); !set)
                 options_->profile_error = "--eawr-shared-files: " + core::format_diagnostic(set.error());

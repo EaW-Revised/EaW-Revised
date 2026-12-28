@@ -22,6 +22,12 @@ struct NativeProductionFinish {
 };
 [[nodiscard]] core::Result<NativeProductionFinish> prepare_native_production_finish(
     const ProductionSetup&, std::span<const Planet>, EntityId build, bool salvage);
+// Whether a human pays while the work goes on (Pay_As_You_Go) rather than at the order: one campaign constant, read from the humans the
+// campaign began with. Without any, the original's own value: at the order.
+inline bool human_pays_as_you_go(const ProductionSetup& authored) {
+    const auto human = std::find_if(authored.players.begin(), authored.players.end(), [](const auto& row) { return row.human; });
+    return human != authored.players.end() && human->pay_as_you_go;
+}
 inline math::Fixed native_production_paid(const ProductionEntry& entry) {
     if (!entry.pay_as_you_go) return entry.price;
     if (entry.full_seconds.raw() == 0) return math::Fixed{};

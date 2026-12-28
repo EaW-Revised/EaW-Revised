@@ -48,12 +48,10 @@ std::string usage() {
         "  --project <folder>      use this game project folder instead of the bundled one\n"
         "  --user-data <folder>    keep the launcher's files here instead of ") + kDefaultUserData + "\n"
         "  --allow-unknown-build   let the game start on a Forces of Corruption build EAWR has not verified\n"
-        "  --render-thread MODE    safe or separate; overrides the saved Performance setting\n"
         "  --no-fog                single player only: draw every unit and the whole galaxy (not retail; a mod profile's launch option does the same)\n"
         "  --mods                  open Revised Launcher\n"
         "  --instance <n|auto>     run as game instance n (1-8); auto takes the lowest free one from 2. Instance 1 is the normal layout\n"
         "  --profile <id>          start this mod profile directly (no manager)\n"
-        "  --safe-render-thread    start the game with the Safe render thread instead of the default Separate one\n"
         "  --no-dialogs            never open a window; errors go to stderr and the log\n"
         "  --godot-quit-after <n>  close the game after n frames (smoke tests)\n"
         "  -- <args>               passed on to the game\n";
@@ -70,6 +68,7 @@ int main(int argc, char** argv) {
     if (options.user_data.empty()) options.user_data = default_user_data_dir();
     if (!options.game_root) options.game_root = environment_path("EAWR_EAW_GAME_ROOT");
     if (!options.godot) options.godot = environment_path("EAWR_GODOT_EXECUTABLE");
+    options.report_folder = environment_path("EAWR_REPORT_FOLDER").value_or(fs::path());
 #ifndef __APPLE__
     // Still single threaded: every child (the game, Revised Launcher, the self-check) inherits it.
     const bool commit_timing_off = wants_mesa_commit_timing_off(std::getenv("WAYLAND_DISPLAY"), std::getenv(kMesaWsiDebugVariable))

@@ -18,11 +18,18 @@ HARNESS = importlib.util.module_from_spec(HARNESS_SPEC)
 HARNESS_SPEC.loader.exec_module(HARNESS)
 
 
+# The project draws on the separate render thread, its only mode, and the engine
+# says at every start that this is experimental. Its first line, exactly; the
+# lines after it carry no diagnostic prefix.
+SEPARATE_RENDER_THREAD_WARNING = (
+    "WARNING: The separate rendering thread feature is experimental. Feel free to try it since it will"
+    " eventually become a stable feature.")
+
 # Exact host-specific WARNING: lines to waive (for example WSLg V-Sync), one
 # per line, mirroring the package harness's --allow-engine-warning.
-ALLOWED_WARNINGS = tuple(
+ALLOWED_WARNINGS = (SEPARATE_RENDER_THREAD_WARNING, *(
     line.strip() for line in os.environ.get("EAWR_ALLOW_ENGINE_WARNINGS", "").splitlines()
-    if line.strip())
+    if line.strip()))
 
 
 LEGACY_SELECTOR_MARKER = (
@@ -58,8 +65,9 @@ class RuntimeRendererExercise(unittest.TestCase):
             missing, unexpected = HARNESS.scan_engine_output(output, ALLOWED_WARNINGS)
             self.assertEqual(missing, [], output)
             self.assertEqual(unexpected, [], output)
-            # The editor binary is the official build on every host.
-            self.assertIsNotNone(HARNESS.engine_banner(completed.stdout, HARNESS.PINNED_GODOT_IDENTITY))
+            # The graphics hosts run the pinned build of our engine fork; the official build is accepted beside it.
+            self.assertTrue(any(HARNESS.engine_banner(completed.stdout, identity) is not None
+                                for identity in HARNESS.export_package.ACCEPTED_GODOT_IDENTITIES), output)
             # Proves the live unknown route/pass rejections ran.
             self.assertEqual(HARNESS.missing_runtime_markers(completed.stdout), [], output)
             # Source-project only (not a package marker): live legacy family/
@@ -72,6 +80,8 @@ class RuntimeRendererExercise(unittest.TestCase):
             # entry, programs outlive the renderer that introduced them and the cache's creator.
             self.assertIn("EAWR runtime: shared shader cache programs outlive renderers and owners",
                           completed.stdout)
+            # #8286: a battle's helper renderers do not clear the map's distance fog.
+            self.assertIn("EAWR runtime: distance fog stays with the scene that set it", completed.stdout)
             self.assertEqual(output.count("SHADER ERROR"), 1, output)
             result = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(HARNESS.verify_runtime_report(result), [])

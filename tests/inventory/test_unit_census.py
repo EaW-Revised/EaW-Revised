@@ -1,6 +1,8 @@
 """Census contracts: repeated lists, variant winners and unsupported handlers."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -9,7 +11,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 from tools.inventory import unit_census as census
 
 
@@ -217,6 +220,25 @@ class UnitCensusTests(unittest.TestCase):
         self.assertEqual(ability["scope"], "land-or-galactic")
         self.assertNotIn("special-handler:Income_Stream_Mod_Ability", outcomes)
 
+    def test_land_and_galactic_walks_are_not_space_evidence(self):
+        from tools.inventory import census_review
+        line = "| {0}-1 | `Shared_Tag` row citing WCC-25 (legacy #900). |\n| G-1 | gap (legacy #901) |\n"
+        with tempfile.TemporaryDirectory() as directory:
+            walks = Path(directory) / "docs/behaviour/walks"
+            walks.mkdir(parents=True)
+            (walks / "capital-combat.md").write_text(line.format("WCC"), encoding="utf-8")
+            (walks / "land-combat.md").write_text(line.format("LC").replace("Shared_Tag", "Land_Tag"),
+                                                  encoding="utf-8")
+            (walks / "gc-tactical.md").write_text(line.format("WGT").replace("Shared_Tag", "Gc_Tag"),
+                                                  encoding="utf-8")
+            with mock.patch.object(census_review, "ROOT", Path(directory)):
+                rules, tickets, gaps, tag_rules = census_review.rule_index()
+        self.assertEqual(tag_rules["shared_tag"], {"WCC-1", "WCC-25"})
+        self.assertNotIn("land_tag", tag_rules)
+        self.assertNotIn("gc_tag", tag_rules)
+        self.assertEqual([gap["source"] for gap in gaps[901]], ["docs/behaviour/walks/capital-combat.md"])
+        self.assertIn("WGT-1", rules)
+
     def test_region_fingerprint_ignores_unrelated_edits_but_detects_handler_edits(self):
         region = {"start": "void reviewed() {", "end": "void unrelated() {"}
         source = 'void reviewed() { const char* brace = "}"; }\nvoid unrelated() {}\n'
@@ -228,6 +250,29 @@ class UnitCensusTests(unittest.TestCase):
                         'void unrelated() {}\nvoid reviewed() {}\n'):
             with self.assertRaises(ValueError):
                 census.region_digest(invalid, region)
+
+    def test_check_reports_drift_and_moved_regions_together(self):
+        names = [f"Skirmish_{faction}_Star_Base_{level}" for faction in census.FACTIONS for level in range(1, 6)]
+        fixture = catalog(*(f'<SpaceUnit Name="{name}"/>' for name in [*names, *census.PADS, *census.FACTIONS]))
+        fixture.nested, fixture.hashes = {}, {}
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(census, "Catalog", return_value=fixture):
+            with mock.patch.object(census, "changed_fingerprints", return_value=[]):
+                snapshot = census.encode(census.census("unused"))
+            output = Path(directory) / "snapshot.json"
+            def check(content, moved):
+                output.write_text(content, encoding="utf-8")
+                with mock.patch.object(census, "changed_fingerprints", return_value=moved), \
+                     mock.patch.object(sys, "argv", ["unit_census.py", "--game-root", "unused", "--check",
+                                                     "--output", str(output)]), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+                    code = census.main()
+                self.assertEqual(output.read_text(encoding="utf-8"), content)
+                return code, "data/evidence is stale" in error.getvalue(), "source.cpp#moved" in error.getvalue()
+            self.assertEqual(check(snapshot, []), (0, False, False))
+            self.assertEqual(check("{}", []), (1, True, False))
+            self.assertEqual(check(snapshot, ["source.cpp#moved"]), (1, False, True))
+            self.assertEqual(check("{}", ["source.cpp#moved"]), (1, True, True))
 
     def test_stale_review_names_regions_and_refuses_to_overwrite_snapshot(self):
         moved = ["src/units/unit_tables.cpp#load_abilities", "src/sim/tactical/session_step_commands.cpp#apply_ability"]
@@ -245,6 +290,63 @@ class UnitCensusTests(unittest.TestCase):
                 self.assertIn(census.REGENERATE, message)
                 assets.assert_not_called()
             self.assertEqual(output.read_text(encoding="utf-8"), "reviewed snapshot")
+
+    def test_display_ids_stay_with_their_mechanic(self):
+        committed = census.committed_display_ids(ROOT / "data/census/space-units.json")
+        kept, retired = census.stable_display_ids(committed, committed)
+        self.assertEqual((kept, retired), (committed, {}))
+        # A mechanic that sorts first is appended; no other number moves.
+        last = max(int(display_id[1:]) for display_id in committed.values())
+        grown, _ = census.stable_display_ids({*committed, "a-new-mechanic"}, committed)
+        self.assertEqual(grown, {**committed, "a-new-mechanic": f"M{last + 1:03}"})
+
+    def test_retired_display_ids_are_not_reused(self):
+        committed = {"a": "M001", "b": "M002", "c": "M003"}
+        current, retired = census.stable_display_ids({"a", "b"}, committed)
+        self.assertEqual((current, retired), ({"a": "M001", "b": "M002"}, {"c": "M003"}))
+        self.assertEqual(census.stable_display_ids({"a", "b", "d"}, {**current, **retired}),
+                         ({"a": "M001", "b": "M002", "d": "M004"}, {"c": "M003"}))
+        self.assertEqual(census.stable_display_ids({"a", "b", "c"}, {**current, **retired}), (committed, {}))
+
+    def test_merged_duplicate_display_id_is_resolved(self):
+        committed = {"a": "M001", "y": "M002", "x": "M002", "gone": "M002"}
+        current, retired = census.stable_display_ids({"a", "x", "y"}, committed)
+        self.assertEqual((current, retired), ({"a": "M001", "x": "M002", "y": "M003"}, {}))
+        self.assertEqual(census.stable_display_ids({"a", "x", "y"}, current), (current, {}))
+
+    def test_census_takes_display_ids_from_the_checked_in_snapshot(self):
+        roots = [f"Skirmish_{faction}_Star_Base_{level}" for faction in census.FACTIONS for level in range(1, 6)]
+        names = [*roots, *census.PADS, *census.FACTIONS]
+        def refresh(directory, *tags):
+            body = "".join(f"<{tag}>1</{tag}>" for tag in tags)
+            fixture = catalog(*(f'<SpaceUnit Name="{name}">{body if name == roots[0] else ""}</SpaceUnit>' for name in names))
+            fixture.nested, fixture.hashes = {}, {}
+            with mock.patch.object(census, "ROOT", Path(directory)), \
+                 mock.patch.object(census, "changed_fingerprints", return_value=[]), \
+                 mock.patch.object(census, "load_registry", return_value={"rows": []}), \
+                 mock.patch.object(census, "rule_index", return_value=({}, {}, {}, {})), \
+                 mock.patch.object(census, "Catalog", return_value=fixture):
+                data = census.census("unused")
+            snapshot.write_text(census.encode(data), encoding="utf-8")
+            return {m["id"].rsplit("/")[-1]: m["display_id"] for m in data["mechanics"]
+                    if m["id"].startswith("unregistered:")}, data
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "data/census/space-units.json"
+            snapshot.parent.mkdir(parents=True)
+            (snapshot.parent / "mechanic-review.json").write_text("{}", encoding="utf-8")
+            # The fixture stations always need two dispatch mechanics, which take M001 and M002.
+            ids, data = refresh(directory, "Max_Speed", "Weapon_Delay")
+            self.assertEqual(ids, {"max_speed": "M003", "weapon_delay": "M004"})
+            self.assertNotIn("retired_mechanics", data)
+            ids, _ = refresh(directory, "Damage", "Max_Speed", "Weapon_Delay")
+            self.assertEqual(ids, {"damage": "M005", "max_speed": "M003", "weapon_delay": "M004"})
+            ids, data = refresh(directory, "Max_Speed", "Weapon_Delay")
+            self.assertEqual(list(data["retired_mechanics"].values()), ["M005"])
+            ids, _ = refresh(directory, "Energy_Capacity", "Max_Speed", "Weapon_Delay")
+            self.assertEqual(ids["energy_capacity"], "M006")
+            snapshot.write_text("<<<<<<< ours\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "take either side"):
+                refresh(directory, "Max_Speed")
 
     def test_record_encoding_is_valid_and_deterministic(self):
         data = {"units": [{"id": "a", "nested": {"b": [1, 2]}}],

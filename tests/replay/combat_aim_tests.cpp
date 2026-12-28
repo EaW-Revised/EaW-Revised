@@ -320,6 +320,59 @@ void test_launcher_cone() {
     }
 }
 
+// WDF-14 (#712): a turreted gun reaches for the held squadron's container too, and points at a craft of it.
+void test_object_turret_squadron_reach() {
+    tactical::detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners;
+    world.relationships = relationships;
+    tactical::CombatProfile source, victim;
+    source.max_attack_distance = units(100);
+    auto weapon = ion();
+    weapon.hardpoint = tactical::object_weapon;
+    weapon.pulse_count = 1;
+    weapon.cone_width = weapon.cone_height = units(360);
+    weapon.object_turret_required = true;
+    auto& turret = weapon.object_turret.emplace();
+    turret.axes = {at(1, 0), at(0, 1), at(0, 0, 1)};
+    turret.speed = units(10);
+    turret.yaw_extent = units(360);
+    turret.pitch_extent = units(90);
+    weapon.muzzles = {at(0, 0)};
+    source.weapons = {weapon};
+    const auto fires = [&](const std::int64_t squadron, const std::int64_t craft) {
+        auto state = tactical::initial_combat(source, 1, 0, 1);
+        state.attack_target = 20; state.direct = true;
+        state.weapons[0].countdown = 0;
+        state.weapons[0].pulses_left = 1;
+        tactical::detail::CombatUnit self, container, member;
+        self.id = 1; self.owner = self.team = 1; self.profile = &source; self.combat = &state;
+        self.transform = math::identity_matrix();
+        container.id = 20; container.owner = container.team = 2; container.visible_to = 1;
+        container.position = container.previous_position = at(squadron, 0);
+        container.transform = math::to_matrix(math::identity_quat(), container.position).value();
+        member = container; member.id = 21; member.profile = &victim;
+        member.position = member.previous_position = at(craft, 0);
+        member.transform = math::to_matrix(math::identity_quat(), member.position).value();
+        world.units = {self, container, member};
+        world.teams = {{20, {21}}};
+        ++world.frame;
+        const auto step = tactical::detail::step_combat(world, world.units.front());
+        expect(static_cast<bool>(step), "WDF-14: turret step against a squadron succeeds");
+        if (!step) return false;
+        const auto& events = step.value().events;
+        expect(events.empty() || events.front().target == 21, "WWP-49: the turreted gun fires at a craft of the squadron");
+        expect(events.empty() != step.value().state.weapons[0].turret->ready, "UA-05: readiness admits the shot");
+        return !events.empty();
+    };
+    expect(fires(100, 130), "WDF-14: a turret is ready while the squadron is in reach although its nearest craft is not");
+    expect(!fires(130, 90), "WDF-14: a turret holds while the squadron is out of reach although a craft of it is in range");
+    source.min_attack_distance = units(50);
+    expect(!fires(49, 90) && fires(50, 40), "WDF-14: a turret's minimum attack distance runs to the squadron too");
+}
+
 void test_object_turret() {
     tactical::detail::CombatWorld world;
     const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
@@ -1174,7 +1227,17 @@ void test_fires_forward() {
     const auto aimed_reference = shoot();
     expect(aimed_reference && aimed_reference->target_hardpoint == 7 && aimed_reference->aim == event->aim,
         "OW-04: an ordered live hardpoint reference survives without changing the facing-only aim");
-    state.attack_hardpoint = tactical::no_hardpoint;
+    // The same live, targetable hardpoint without an order (a target the shooter took itself): the facing-only path picks no best
+    // hardpoint, so the shot records none. This pins the remake; the original's reference for this case is unread (OW-04).
+    state.direct = false; state.attack_hardpoint = tactical::no_hardpoint; state.weapons[0].pulses_left = 2;
+    {
+        const auto result = detail::step_combat(world, world.units.front());
+        const auto* shot = result ? &result.value().events.back() : nullptr;
+        expect(shot && shot->kind == tactical::CombatEventKind::weapon_fired && shot->facing_only
+            && shot->target_hardpoint == tactical::no_hardpoint && shot->aim == event->aim,
+            "OW-04: a facing-only shot at an unordered target records no hardpoint");
+    }
+    state.direct = true;
     victim.hardpoints.clear();
     auto homing = *weapon.shot; homing.homing = true; homing.turn_rate = units(1);
     projectile = detail::launch_projectile(*event, homing, 1, true, 2, {});
@@ -1188,6 +1251,18 @@ void test_fires_forward() {
     source.weapons[0].shot->flight = flight;
     const auto rocket = shoot();
     expect(rocket && rocket->launch == at(0, -1), "OW-04/RFL-15: rocket muzzle-axis override remains independent of forward fire");
+    {
+        auto bomber = source;
+        auto carrier = world.units.front();
+        bomber.weapons[0].fires_forward = false;
+        bomber.weapons[0].shot->flight = tactical::FlightProfile{};
+        bomber.weapons[0].shot->flight->kind = tactical::FlightKind::falling_bomb;
+        bomber.weapons[0].shot->flight->curve_distance = units(1);
+        carrier.profile = &bomber;
+        const auto dropped = detail::step_combat(world, carrier);
+        expect(dropped && dropped.value().events.size() == 1 && dropped.value().events.front().launch == at(0, 1)
+            && !dropped.value().events.front().facing_only, "WPJ-19: a bomb leaves along its carrier's facing, not toward the target");
+    }
     if (rocket) {
         projectile = detail::launch_projectile(*rocket, *source.weapons[0].shot, 1, true, 3, {});
         expect(projectile && projectile.value().step == at(0, -10) && projectile.value().flight
@@ -1714,6 +1789,46 @@ void test_unit_weapon_targeting_and_muzzles() {
         expect(event && event->target == nearest[shot],
             "WWP-49: the team container resolves to the craft nearest the muzzle in turn");
     }
+    // WWP-43, WDF-14/16: the squadron's own position admits the shot, measured from the craft, not from its muzzle; the
+    // weapon tests no range to the craft it hits.
+    shooter_profile.weapons[0].range = units(100);
+    std::uint64_t frame = 700;
+    const auto place = [&](const std::int64_t squadron, const std::int64_t craft) {
+        world.units[1].position = world.units[1].previous_position = at(squadron, 0);
+        world.units[1].transform = math::to_matrix(math::identity_quat(), at(squadron, 0)).value();
+        for (std::size_t index = 2; index < 4; ++index) {
+            world.units[index].position = world.units[index].previous_position = at(craft, index == 2 ? 10 : -10);
+            world.units[index].transform = math::to_matrix(math::identity_quat(), world.units[index].position).value();
+        }
+        return shoot(frame++).has_value();
+    };
+    expect(place(100, 160), "WDF-14: a squadron in reach is fired at although its nearest craft is beyond the weapon's range");
+    expect(!place(101, 90), "WDF-14: a squadron out of reach is not fired at although a craft of it is in range");
+    shooter_profile.min_attack_distance = units(50);
+    expect(!place(49, 90), "WDF-14: inside the minimum attack distance the craft may not fire");
+    expect(place(50, 90), "WDF-14: at the minimum attack distance it may");
+    shooter_profile.min_attack_distance = {};
+    // A single object extends the reach by its hard extent along the sight line: X toward its bow, Y at its beam.
+    tactical::MotionTable extents;
+    tactical::Footprint box;
+    box.type_id = 77; box.x_extent = units(30); box.y_extent = units(10);
+    extents.footprints = {box};
+    world.motion = &extents;
+    world.units.resize(2);
+    world.teams.clear();
+    world.units[1] = craft_a;
+    world.units[1].id = 20;
+    world.units[1].type_id = 77;
+    const auto alone = [&](const std::int64_t x, const bool beam) {
+        world.units[1].position = world.units[1].previous_position = at(x, 0);
+        const auto half = Fixed::from_raw(11863283); // cos 45 = sin 45, Q24
+        const auto turn = beam ? math::normalize(math::Quat{{}, {}, half, half}).value() : math::identity_quat();
+        world.units[1].transform = math::to_matrix(turn, at(x, 0)).value();
+        return shoot(frame++).has_value();
+    };
+    expect(alone(130, false) && !alone(131, false), "WDF-14: the X extent counts along the target's facing");
+    expect(alone(110, true) && !alone(111, true), "WDF-14: the Y extent counts across it");
+    world.motion = nullptr;
 }
 
 // RFL-15 (#4986): a ROCKET shot carries its firing bone's x axis, turned into the world by the unit's

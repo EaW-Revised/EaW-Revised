@@ -1,18 +1,24 @@
 #pragma once
 
+#include "al_default.hpp"
 #include "bump_colorize.hpp"
 #include "dx8_mesh.hpp"
 #include "family.hpp"
+#include "fsa_mesh_glow.hpp"
 #include "grass.hpp"
 #include "galactic_closeup.hpp"
 #include "mesh_additive.hpp"
 #include "mesh_additive_2x.hpp"
 #include "mesh_additive_anisotropic.hpp"
+#include "mesh_bump_alpha_colorize.hpp"
+#include "mesh_bump_spec_colorize.hpp"
 #include "mesh_bump_spec_glow_colorize.hpp"
 #include "mesh_additive_offset.hpp"
+#include "mesh_additive_reflection.hpp"
 #include "mesh_additive_vcolor.hpp"
 #include "mesh_alpha_scroll.hpp"
 #include "mesh_bump_light.hpp"
+#include "mesh_bump_lobes_colorize.hpp"
 #include "mesh_bump_reflect_colorize.hpp"
 #include "mesh_glow.hpp"
 #include "mesh_heat.hpp"
@@ -21,7 +27,10 @@
 #include "rskin.hpp" // include-guard: keep
 #include "planet_deathstar.hpp"
 #include "mesh_shield.hpp"
+#include "nebula.hpp"
 #include "missing_effect.hpp"
+#include "terrain_mesh.hpp"
+#include "stargate3.hpp"
 #include "tree.hpp"
 
 #include <iterator>
@@ -55,6 +64,7 @@ inline constexpr Family families[]{
     missing_effect::family,
     mesh_additive_2x::family,
     mesh_bump_spec_glow_colorize::family,
+    mesh_bump_spec_colorize::family,
     rskin::additive_family,
     rskin::alpha_family,
     mesh_shield::family,
@@ -64,6 +74,7 @@ inline constexpr Family families[]{
     galactic_closeup::lights_family,
     mesh_alpha_scroll::family,
     rskin::alpha_gloss_family,
+    rskin::gloss_colorize_family,
     mesh_glow::family,
     mesh_bump_light::family,
     mesh_bump_reflect_colorize::mesh_family,
@@ -71,6 +82,17 @@ inline constexpr Family families[]{
     mesh_bump_reflect_colorize::untinted_mesh_family,
     mesh_heat::family,
     mesh_additive_anisotropic::family,
+    terrain_mesh::bump_family,
+    terrain_mesh::gloss_family,
+    mesh_bump_alpha_colorize::family,
+    fsa_mesh_glow::family,
+    mesh_additive_reflection::family,
+    al_default::family,
+    stargate3::family,
+    nebula::family,
+    mesh_bump_lobes_colorize::family,
+    mesh_alpha_scroll::lit_family,
+    mesh_glow::brightness_family,
 };
 
 [[nodiscard]] inline std::span<const Family> registry() noexcept {
@@ -108,11 +130,19 @@ inline constexpr Family families[]{
     return source.empty() ? std::nullopt : std::optional<std::string_view>{source};
 }
 
-// False only for a legacy/ family whose pass reads no engine light; every
-// other legacy selector keeps the renderer's shadow-receiving variant rule.
+// False for a legacy/ family whose pass reads no engine light or which the original draws after its shadows (FOW-04). The original
+// selectors have no row: of those only the see-through ones are drawn that late, MeshGloss.fx is not, also when it blends.
 [[nodiscard]] inline bool receives_shadows(const MaterialDescription& material) noexcept {
     const Family* family = find_family(material);
-    return family == nullptr || family->receives_shadows;
+    if (family != nullptr) return family->receives_shadows;
+    return material.program != "MeshAlpha.fx" && material.program != "MeshAlphaGloss.fx" && material.program != "BatchMeshAlpha.fx";
+}
+
+// Whether the surface ignores the strength of a fading object (FW-31).
+[[nodiscard]] inline bool keeps_strength(const MaterialDescription& material) noexcept {
+    if (material.keeps_strength) return true;
+    const Family* family = find_family(material);
+    return family != nullptr && family->keeps_strength;
 }
 
 // True only for a legacy/ family whose vertex stage reads the scene wind.
@@ -125,6 +155,25 @@ inline constexpr Family families[]{
 [[nodiscard]] inline bool reads_sky_cube(const MaterialDescription& material) noexcept {
     const Family* family = find_family(material);
     return family != nullptr && family->reads_sky_cube;
+}
+
+// True only for a legacy/ family whose pixel stage reads the light lobes (CEM-32).
+[[nodiscard]] inline bool reads_light_lobes(const MaterialDescription& material) noexcept {
+    const Family* family = find_family(material);
+    return family != nullptr && family->reads_light_lobes;
+}
+
+// Whether the material's effect has a BaseTexture parameter (every selector outside legacy/ has one).
+[[nodiscard]] inline bool samples_base_texture(const MaterialDescription& material) noexcept {
+    const Family* family = find_family(material);
+    return family == nullptr || family->samples_base_texture;
+}
+
+// Whether the effect measures from the origin of the mesh's own bone (CEM-31): a route that bakes the bone chain into the
+// vertices passes that origin, in source axes, as eawr_mesh_origin.
+[[nodiscard]] inline bool measures_from_mesh_origin(const MaterialDescription& material) noexcept {
+    const Family* family = find_family(material);
+    return family != nullptr && family->program == stargate3::family.program;
 }
 
 // A-12/AVC-05: these programmable additive passes read the scene's TIME.
@@ -142,7 +191,10 @@ inline constexpr Family families[]{
         return false;
     }
     if (family->program == mesh_shield::family.program) return mesh_shield::reads_effect_time(material);
-    if (family->program == mesh_alpha_scroll::family.program || family->program == mesh_heat::family.program) {
+    if (family->program == stargate3::family.program) return stargate3::reads_effect_time(material);
+    if (family->program == nebula::family.program) return nebula::reads_effect_time(material);
+    if (family->program == mesh_alpha_scroll::family.program || family->program == mesh_alpha_scroll::lit_family.program
+        || family->program == mesh_heat::family.program) {
         const auto scroll = bindings::vector_or(material, "UVScrollRate", {0.0F, 0.0F, 0.0F, 0.0F});
         return scroll[0] != 0.0F || scroll[1] != 0.0F;
     }
@@ -181,15 +233,36 @@ inline constexpr Family families[]{
     return family != nullptr && family->authored_binormals;
 }
 
-// Whether the material's legacy/ family reads the normal in the mesh's authored space.
-[[nodiscard]] inline bool bone_space_normals(const MaterialDescription& material) noexcept {
+// What the material's legacy/ family, or a program that declares it, reads of the normal in the mesh's authored space.
+[[nodiscard]] inline AuthoredNormal authored_normal(const MaterialDescription& material) noexcept {
     const Family* family = find_family(material);
-    return family != nullptr && family->bone_space_normals;
+    if (family == nullptr) return material.authored_normals ? AuthoredNormal::channel : AuthoredNormal::unread;
+    return family->bone_space_normals ? AuthoredNormal::channel_and_normal
+        : !family->stored_light_normals ? AuthoredNormal::unread
+        : material.merged_object ? AuthoredNormal::channel : AuthoredNormal::empty_channel;
+}
+
+// Whether the material's legacy/ family lights a merged object with the normal of its file (BML-01).
+[[nodiscard]] inline bool stored_light_normals(const MaterialDescription& material) noexcept {
+    const Family* family = find_family(material);
+    return family != nullptr && family->stored_light_normals;
+}
+
+// Whether the material's meshes upload the middle of each clump in UV2 (G-03).
+[[nodiscard]] inline bool clump_centres(const MaterialDescription& material) noexcept {
+    if (material.clump_centres) return true;
+    const Family* family = find_family(material);
+    return family != nullptr && family->clump_centres;
+}
+
+// How strongly the wind bends the cards of such a material.
+[[nodiscard]] inline float clump_bend(const MaterialDescription& material) {
+    return material.clump_centres ? material.clump_bend : bindings::scalar_or(material, "BendScale", grass::default_bend_scale);
 }
 
 // Whether the material's meshes upload a CUSTOM0 channel (authored binormal or authored normal).
 [[nodiscard]] inline bool carries_custom0(const MaterialDescription& material) noexcept {
-    return carries_custom0(authored_binormals(material), bone_space_normals(material));
+    return carries_custom0(authored_binormals(material), authored_normal(material));
 }
 
 } // namespace eawr::presentation::godot_backend::legacy

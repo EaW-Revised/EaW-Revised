@@ -1,4 +1,5 @@
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
@@ -53,6 +54,11 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     std::size_t publish_journal{};
     void on_publish(std::function<core::Result<void>(gc::GalacticSession&)> write, std::size_t journal) override {
         publish_writes.push_back(std::move(write)); publish_journal += journal;
+    }
+    std::size_t repeated_orders{}; // this batch's landing orders in a replay: publication writes no entry for them
+    void keep_order_entry() override {
+        if (shared->world->repeats_recording()) ++repeated_orders;
+        else on_publish([](gc::GalacticSession& world) { world.reserve_journal_entry(); return core::Result<void>::success(); }, 1);
     }
     void note_query_work(std::uint64_t records) const noexcept override { scanned += records; }
     std::uint64_t take_query_work() noexcept override { return std::exchange(scanned, 0); }
@@ -154,12 +160,14 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (multiplier == table.end()) return refused<auth::ValueList>("cash requires the player's selected multiplier");
         auto amount = script::numeric::to_fixed(*number);
         if (!amount) return Values::failure(amount.error());
-        auto actual = batch.add_credits(player, amount.value(), multiplier->second);
+        // WGA-100: the difficulty's factor is a computer player's only, so not while a human plays its faction.
+        const auto factor = batch.credit_factor(player, multiplier->second);
+        auto actual = batch.add_credits(player, amount.value(), factor);
         if (!actual) return Values::failure(actual.error());
         const auto balance = batch.credits(player);
         if (!balance) return refused<auth::ValueList>("cash names a player without an account");
         credits.push_back({gc::GalacticSession::CreditNotification::Kind::windfall, player, *balance, actual.value(), {}});
-        auto payload = ga::economic_replay::cash(player, amount.value(), multiplier->second, actual.value());
+        auto payload = ga::economic_replay::cash(player, amount.value(), factor, actual.value());
         batch.stage_script_journal(gc::NativeEffectKind::cash, payload);
         effects.emplace_back(gc::NativeEffectKind::cash, std::move(payload));
         return Values::success({});
@@ -201,9 +209,11 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     // journal_entries() >= room, asked before every action. A removal only takes AI-usage writes off the count, so while
     // the count with all of them fits, none has to be looked up (IB3: a step that spawns thousands asks this each time).
     bool journal_full() const {
-        const auto room = shared->world->native_journal_room();
-        if (batch.script_journal_entries() + publish_journal + batch.script_usage_entries() < room) return false;
-        return journal_entries() >= room;
+        const auto& world = *shared->world;
+        const auto room = world.native_journal_room();
+        if (batch.script_journal_entries() + publish_journal + batch.script_usage_entries() + repeated_orders < room) return false;
+        // A replay has this step's recorded entries in the journal already, so its room is never more than the live game had here.
+        return journal_entries() + repeated_orders >= (world.repeats_recording() ? repeated_journal_room(world) : room);
     }
 
     Values apply(std::string_view action, const auth::ValueList& args) override {
@@ -217,7 +227,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     }
     core::Result<void> restore_admitted() {
         batch = captured;
-        effects.clear(); credits.clear(); publish_writes.clear(); publish_journal = 0; stances.clear(); index.reset();
+        effects.clear(); credits.clear(); publish_writes.clear(); publish_journal = 0; repeated_orders = 0; stances.clear(); index.reset();
         for (const auto& [action, args] : admitted)
             if (auto again = act(action, args); !again) return core::Result<void>::failure(again.error());
         return core::Result<void>::success();

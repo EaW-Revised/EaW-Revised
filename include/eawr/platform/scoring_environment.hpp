@@ -17,6 +17,12 @@ namespace eawr::platform {
 // The command FogOfWar.Reveal_All(player) stages for the scoring host's owner: one argument, the player handle.
 inline constexpr std::string_view scoring_reveal_all_command = "scoring-reveal-all";
 
+// The seed of a scoring host's scheduler: the game's seed on a stream of its own, so the scoring script's draws differ from
+// game to game, repeat in a replay, and never repeat the words another host draws for the same tick and instance id.
+[[nodiscard]] constexpr std::uint64_t scoring_stream_seed(const std::uint64_t game_seed) noexcept {
+    return game_seed ^ 0x73636f72696e6721ULL;
+}
+
 // The names every scoring host (the battle one and the campaign one) answers for the mounted scoring module.
 // The original runs the scoring script in its normal game Lua environment, so a mod's Base_Definitions may
 // find a declared object type by a variable name, keep GlobalValues and look a player up before any battle or
@@ -25,7 +31,8 @@ inline constexpr std::string_view scoring_reveal_all_command = "scoring-reveal-a
 // registry (share(), L-55: one store for every script in the game) the environment reads that one and stages its
 // writes for the owner to commit.
 //
-// Bound: Find_Object_Type, Find_Player, Get_Game_Mode, GlobalValue.Get, GlobalValue.Set; and, for a host that has a live
+// Bound: Find_Object_Type, Find_Player, Get_Game_Mode, GlobalValue.Get, GlobalValue.Set, GameRandom, GameRandom.Get_Float,
+// GameRandom.Free_Random; and, for a host that has a live
 // battle (hosts_live_objects), Find_All_Objects_Of_Type and FogOfWar.Reveal_All.
 // Inert (nil, never an error; presentation only): GUI_Component_Enable, GUI_Component_Visibility.
 // Refused with a message that names the call (they return data the scoring phase has no host for): Find_First_Object,
@@ -92,7 +99,7 @@ public:
 
     // L-55: from now on GlobalValue.Get reads `reader` (after this environment's own staged writes) and apply() stages
     // instead of storing. The answer is the registry kept so far as writes in key order; the local registry empties.
-    [[nodiscard]] std::vector<script::authoritative::ScriptCommand> share(script::authoritative::GlobalValueReader reader);
+    [[nodiscard]] core::Result<std::vector<script::authoritative::ScriptCommand>> share(script::authoritative::GlobalValueReader reader);
     [[nodiscard]] bool shared() const noexcept { return static_cast<bool>(shared_); }
     // The writes staged since the last take, in apply() order; the owner commits them.
     [[nodiscard]] std::vector<script::authoritative::ScriptCommand> take_writes();
@@ -112,5 +119,15 @@ private:
 };
 
 [[nodiscard]] std::string scoring_upper(std::string text);
+
+// What a scoring host (battle or campaign end) does with a code the scheduler reports. A script's own faults never fail a
+// battle start, a visit or the campaign end (L-60, FH-17); every other code, the host's own refusals included, keeps failing
+// it. Allow-lists, so a code added later refuses until it is named here.
+// Creating the scoring instance: the codes a script's own content raises (the module is absent or does not parse, its top
+// level fails, a budget or quota is spent): reported, the battle runs without the scoring script.
+[[nodiscard]] bool is_scoring_creation_fault(std::string_view code) noexcept;
+// A diagnostic of a running service: the creation codes plus the script's own misuse of a host call (EAWR-SCRIPT-0210),
+// a known engine API the host lacks (0215), a documented stand-in answer (0216) and a script warning (0217).
+[[nodiscard]] bool is_scoring_script_report(std::string_view code) noexcept;
 
 } // namespace eawr::platform

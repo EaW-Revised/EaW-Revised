@@ -3,8 +3,11 @@
 
 set(EAWR_ASSETS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/shader_source.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/effect_file.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/effect_reader.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/effect_program.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/effect_version.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/loose_icons.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/animation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/asset_degrade.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/asset_name_resolver.cpp"

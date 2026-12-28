@@ -19,9 +19,10 @@
 // GlossTexture sample at the same UV. Declared states match MeshGloss
 // (ZWriteEnable TRUE, ZFunc LESSEQUAL, blend only when LIGHT_SCALE.a < 1);
 // the opaque pass binds LIGHT_SCALE.a = 1, and no transparent LIGHT_SCALE
-// source exists, so the transparent pass is not admitted. The colour
-// arithmetic follows the MeshGloss adapter's linear policy; its ps_1_1 input
-// saturation is not reproduced, exactly as for MeshGloss.
+// source exists, so the transparent pass is not admitted. The arithmetic runs
+// on stored texel and colour values, and D, S and the result hold 0..1 (MGL-02,
+// MGL-04 of docs/behaviour/meshgloss-programmable.md). RSkinGlossColorize.fx has
+// the same pixel stage and draws with this adapter (rskin.hpp).
 //
 // GlossTexture reaches the upload as its own per-binding texture (gate
 // MULTITEX-01, as MeshAlphaGloss's does since #200), so a distinct gloss map
@@ -31,7 +32,7 @@ namespace eawr::presentation::godot_backend::legacy::mesh_gloss_colorize {
 
 inline constexpr std::string_view shader_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D GlossTexture : filter_linear_mipmap, repeat_enable;
@@ -46,25 +47,10 @@ uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
 // WR-14/37: per-object preview tint and arrival fade share the light-scale input.
 instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
-uniform vec3 eawr_eye_position = vec3(0.0, 420.0, 1050.0);
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 varying vec4 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
-
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
 
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -74,13 +60,13 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    vec3 eye_direction = normalize(eawr_eye_position - position_world);
+    vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_light_direction);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), 16.0);
-    eawr_vertex_diffuse = vec4(
+    eawr_vertex_diffuse = clamp(vec4(
         eawr_diffuse * irradiance * eawr_light_scale.rgb * eawr_unit_light_scale + eawr_emissive,
-        eawr_light_scale.a);
-    eawr_vertex_specular = eawr_specular * (specular_factor * eawr_light_specular);
+        eawr_light_scale.a), 0.0, 1.0);
+    eawr_vertex_specular = clamp(eawr_specular * (specular_factor * eawr_light_specular), 0.0, 1.0);
 }
 
 void fragment() {
@@ -88,12 +74,9 @@ void fragment() {
     // The gloss mask is data: its red channel is read as stored, like the
     // MeshGloss adapter's texture alpha.
     float gloss = texture(GlossTexture, UV).r;
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 colorization = eawr_unit_colorization.a < 0.0 ? eawr_colorization
-        : eawr_srgb_to_linear(eawr_unit_colorization.rgb);
-    vec3 surface = mix(base_linear_rgb, colorization * base_linear_rgb, base_sample.a);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * surface + eawr_vertex_specular * gloss;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 colorization = eawr_unit_colorization.a < 0.0 ? eawr_colorization : eawr_unit_colorization.rgb;
+    vec3 surface = mix(base_sample.rgb, colorization * base_sample.rgb, base_sample.a);
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb * surface + eawr_vertex_specular * gloss, 0.0, 1.0);
 }
 )GODOT";
 
@@ -133,15 +116,15 @@ inline constexpr TextureBinding sampled_textures[]{{"GlossTexture", TexturePlace
     };
 }
 
-// Engine-free reference for the pixel stage in linear light, given the
+// Engine-free reference for the pixel stage on stored values, given the
 // interpolated diffuse and specular and the two texture samples.
 [[nodiscard]] constexpr std::array<float, 3> reference_pixel(
-    const std::array<float, 4>& base_linear, const float gloss_red, const std::array<float, 3>& colorization,
+    const std::array<float, 4>& base_texel, const float gloss_red, const std::array<float, 3>& colorization,
     const std::array<float, 3>& diffuse, const std::array<float, 3>& specular) noexcept {
     std::array<float, 3> result{};
     for (std::size_t channel = 0; channel < 3; ++channel) {
-        const float base = base_linear[channel];
-        const float surface = base + (colorization[channel] * base - base) * base_linear[3];
+        const float base = base_texel[channel];
+        const float surface = base + (colorization[channel] * base - base) * base_texel[3];
         result[channel] = 2.0F * diffuse[channel] * surface + specular[channel] * gloss_red;
     }
     return result;

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <set>
 #include <stdexcept>
 
@@ -35,6 +36,12 @@ bool flag(const data::EffectiveObject& object, std::string_view name, bool omitt
     const auto parsed = data::retail::boolean(value);
     if (!parsed) throw std::runtime_error("invalid selection flag " + std::string(name));
     return *parsed;
+}
+bool hero_type_script(const data::EffectiveObject& unit) {
+    // HA-03 / WGA-489: a type has a script of its own only when it authors Execute_Script_On_Type beside the name (SOS-34);
+    // the unit that supplies it must itself be the hero.
+    return !text(unit, "Lua_Script").empty() && flag(unit, "Execute_Script_On_Type")
+        && (flag(unit, "Is_Named_Hero") || flag(unit, "Is_Generic_Hero"));
 }
 }
 FreestoreMemberQualifier freestore_member_qualifier(std::shared_ptr<const ai::GalacticSelectionContent> content) {
@@ -154,6 +161,10 @@ core::Result<std::shared_ptr<const SharedUnitTables>> prepare_shared_unit_tables
     }
 }
 
+sim::math::Fixed terrain_effectiveness(const std::string_view cell) {
+    const auto value = data::retail::float_value(cell);
+    return value && value->value.raw() > 0 ? value->value : sim::math::Fixed{};
+}
 core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> prepare_ai_selection_content(
     const vfs::Vfs& filesystem, const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::shared_ptr<const SharedUnitTables> shared) {
@@ -234,18 +245,19 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         };
         // PL-13: a type with member units takes the union of its members' categories and properties in place of its own tags.
         std::set<std::string> mask_stack;
-        // `known`: the caller's resolved object of `type`, when it has one (a resolve copies the whole merged definition).
+        // `known`: the caller's resolved object of `type`, when it has one.
         std::function<std::uint64_t(const units::GalacticType&, std::string_view, const std::map<std::string, std::uint64_t, std::less<>>&,
             const data::EffectiveObject*)> type_mask;
         type_mask = [&](const units::GalacticType& type, std::string_view tag, const std::map<std::string, std::uint64_t, std::less<>>& names,
                         const data::EffectiveObject* known) {
             const auto name = ai::upper_case(type.name);
             if (!mask_stack.insert(name).second) return std::uint64_t{};
-            std::optional<data::EffectiveObject> own;
+            std::shared_ptr<const data::EffectiveObject> own;
             if (!known) {
-                auto resolved = catalog.resolve(type.name, data::Category::game_object);
+                auto resolved = catalog.resolve_shared(type.name, data::Category::game_object);
                 if (!resolved && stock_name_skippable(resolved.error())) { mask_stack.erase(name); return std::uint64_t{}; }
-                known = &own.emplace(required(std::move(resolved)));
+                own = required(std::move(resolved));
+                known = own.get();
             }
             auto result = field_bits(*known, tag, 0, names);
             for (const auto* members : {&type.company_units, &type.squadron_units}) {
@@ -260,9 +272,10 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         for (const auto& binding : bindings) {
             if (skips.contains(binding.original_type)) continue;
             const auto source = required(units::resolve_initial_galactic_type(all_types, binding.original_type));
-            auto resolved = catalog.resolve(source.name, data::Category::game_object);
+            auto resolved = catalog.resolve_shared(source.name, data::Category::game_object);
             if (!resolved && stock_name_skippable(resolved.error())) continue;
-            const auto object = required(std::move(resolved));
+            const auto held = required(std::move(resolved));
+            const auto& object = *held;
             ai::GalacticSelectionContentType row; row.name = ai::upper_case(source.name);
             row.company = !source.company_units.empty(); row.transport = behaves(source, "TRANSPORT");
             row.ground_base = behaves(source, "DUMMY_GROUND_BASE"); row.starbase = behaves(source, "DUMMY_STAR_BASE");
@@ -293,24 +306,21 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
                     // Never stricter than retail: a first member that loads yet is not in the galactic type table (the table
                     // leaves out types that cannot matter) is simply not a learning/movement source; only a name that cannot
                     // be loaded at all is reported, as a null reference.
-                    if (!loadable(source.company_units.front())) {
+                    const auto first = required(resolve_stock_name(catalog, source.company_units.front(),
+                        data::Category::game_object, "selection type", skips));
+                    if (!first) {
                         out->unresolved_names.push_back(source.name + " Company_Units: " + source.company_units.front());
                         out->null_references.push_back(source.company_units.front());
-                    }
+                    } else row.type_script = hero_type_script(*first);
                 } else {
-                    auto resolved_member = catalog.resolve(member->name, data::Category::game_object);
+                    auto resolved_member = catalog.resolve_shared(member->name, data::Category::game_object);
                     if (!resolved_member && !stock_name_skippable(resolved_member.error())) required(std::move(resolved_member));
                     if (resolved_member) {
-                        const auto& original = resolved_member.value();
+                        const auto& original = *resolved_member.value();
                         row.movement_class = text(original, "MovementClass");
+                        row.type_script = hero_type_script(original);
                         if (!flag(original, "Create_Team")) row.survival_type = ai::upper_case(member->name);
                     }
-                }
-                for (const auto& unit : source.company_units) { // WGA-489: any member unit's authored object script
-                    const auto* found = types.find(unit); if (!found) continue;
-                    auto resolved_unit = catalog.resolve(found->name, data::Category::game_object);
-                    if (!resolved_unit && stock_name_skippable(resolved_unit.error())) continue;
-                    if (!text(required(std::move(resolved_unit)), "Lua_Script").empty()) row.member_script = true;
                 }
                 if (!source.company_transport.empty()) {
                     if (!types.find(source.company_transport)) {
@@ -321,7 +331,11 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
                     } else
                         row.hyperspace_speed = script::numeric::from_fixed(required(units::resolve_initial_galactic_type(types, source.company_transport)).hyperspace_speed.value());
                 }
-            }
+            } else if (row.value.hero && !source.squadron_units.empty()) {
+                auto craft = catalog.resolve(source.squadron_units.front(), data::Category::game_object);
+                if (!craft && !stock_name_skippable(craft.error())) required(std::move(craft));
+                if (craft) row.type_script = hero_type_script(craft.value());
+            } else if (row.value.hero) row.type_script = hero_type_script(object);
             // WGEP-92/69, WGS-91 and WGA-289: only genuine constructor
             // omissions become zero. Malformed effective authoring refuses.
             const auto numeric = [&](const auto& value, std::string_view tag) {
@@ -348,6 +362,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             type.property_bits = type_mask(source, "Property_Flags", out->ai.properties, &object);
             type.combat_power = ai::to_single(script::numeric::from_fixed(source.ai_combat_power.value_or(sim::math::Fixed{})));
             type.tech_level = row.value.tech; type.base_level = static_cast<std::uint32_t>(std::max<std::int64_t>(source.base_level.value_or(0), 0));
+            // RGC-125: Lua's Get_Build_Cost, the type's own integer Build_Cost_Credits; a type without the tag costs 0 (WGEP-92).
+            type.build_cost = static_cast<std::int32_t>(source.build_cost_credits.value_or(sim::math::Fixed{}).trunc_to_integer());
             type.star_base = row.starbase; type.craft = row.craft; type.squadron = !source.squadron_units.empty(); type.space_special_weapon = row.special_weapon;
             out->ai.types.push_back(std::move(type)); out->types.emplace(binding.id, std::move(row));
         }
@@ -359,17 +375,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         if (out->registered_types.size() != out->types.size())
             throw std::runtime_error("registered selection type order is incomplete");
         // WGA-510: the carrier lists, from every non-craft type's Starting_Spawned_Units_Tech_N lists, in load order.
-        for (const auto id : out->registered_types) {
-            const auto& row = out->types.at(id);
-            if (row.craft) continue;
-            for (std::size_t tech = 0; tech < row.original->starting_spawned_units.size(); ++tech)
-                for (const auto& spawn : row.original->starting_spawned_units[tech]) {
-                    const auto spawned = identities.find(ai::upper_case(spawn.type));
-                    if (spawned == identities.end()) continue;
-                    auto& list = out->carriers[spawned->second][tech];
-                    if (std::find(list.begin(), list.end(), id) == list.end()) list.push_back(id);
-                }
-        }
+        out->carriers = ai::galactic_carrier_lists(*out, identities);
         // PL-20: ai.types is the type table in load order (registry file, then place in the file); a
         // category team enumerates it in that order, not in binding-id order. Duplicate names
         // take the first registered definition's position; separate duplicate entries remain legacy #3741.
@@ -386,9 +392,10 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         for (const auto& location : plan.locations()) if (location.planet) {
             // CGS-22: a planet type with no loadable base is skipped (space-entry preparation owns the one load note) and gets
             // no selection row; any other resolve failure still refuses.
-            auto resolved_planet = catalog.resolve(location.original_type, data::Category::game_object);
+            auto resolved_planet = catalog.resolve_shared(location.original_type, data::Category::game_object);
             if (!resolved_planet && stock_name_skippable(resolved_planet.error())) continue;
-            const auto object = required(std::move(resolved_planet));
+            const auto held = required(std::move(resolved_planet));
+            const auto& object = *held;
             ai::GalacticSelectionContentPlanet row; row.terrain = text(object, "Terrain");
             row.restricted_categories = field_bits(object, "Planet_Restricted_Unit_Categories", 0, out->ai.categories);
             for (const auto& name : ai::split_names(text(object, "Planet_Restricted_Unit_Types"), ", |\t\r\n"))
@@ -450,8 +457,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         }
         const auto terrain = required(data::load_document(filesystem, "Data/XML/AITerrainEffectiveness.xml"));
         for (const auto& row : terrain.root.children) for (const auto& cell : row.children) {
-            data::tag_trace::used(cell); const auto value = required(data::fixed_value(cell));
-            out->terrain[ai::upper_case(row.name)][ai::upper_case(cell.name)] = script::numeric::from_fixed(value);
+            data::tag_trace::used(cell);
+            out->terrain[ai::upper_case(row.name)][ai::upper_case(cell.name)] = script::numeric::from_fixed(terrain_effectiveness(cell.raw_text));
         }
         // The ignored similarly named XML tag is deliberately not read. These
         // two constructor-owned constants are qualified by WGA-250.

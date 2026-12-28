@@ -65,7 +65,8 @@ std::optional<std::size_t> retained_source_bytes(const shader_runtime::Preproces
 }
 core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identity,
     std::span<const LayerPolicy> layers, std::span<const std::string> reachable,
-    const Adapter& adapter, const FreezeSource& freeze_source, const Cancellation& cancellation, SnapshotLimits limits, const Identity& identity) {
+    const Adapter& adapter, const FreezeSource& freeze_source, const Cancellation& cancellation, SnapshotLimits limits, const Identity& identity,
+    const std::vector<std::string>* only, const Guard& guard) {
     const auto fail = [](std::string message) { return core::Result<Snapshot>::failure(problem(std::move(message))); };
     if (cancellation.cancelled()) return fail("activation snapshot cancelled");
     if (layers.size() > limits.inventory_entries || reachable.size() > limits.inventory_entries ||
@@ -88,6 +89,7 @@ core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identi
         if (layer == policy.end()) return fail("activation winner has no captured contributor policy");
         if (layer->second.mod) selected.emplace(record.canonical_path.substr(0, record.canonical_path.size() - 3), std::move(record));
     }
+    if (only) std::erase_if(selected, [only](const auto& entry) { return !std::binary_search(only->begin(), only->end(), entry.first); });
     std::set<std::string> reachable_set;
     for (const auto& stem : reachable) {
         if (stem.size() > limits.job.identifier_bytes) return fail("activation reachable identity budget exceeded");
@@ -114,7 +116,9 @@ core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identi
         if (input.adapter.size() > limits.job.identifier_bytes) return fail("activation adapter identity budget exceeded");
         if (input.policy == Policy::allowed) {
             const auto available = limits.job.input_bytes - snapshot.input_bytes;
-            if (record.size > available) failure(input, {report::FailureStage::stage_input, report::Reason::budget_exceeded, report::Severity::error});
+            if (input.form == report::SelectedForm::source && !freeze_source)
+                failure(input, {report::FailureStage::selection, report::Reason::source_effect, report::Severity::warning});
+            else if (record.size > available) failure(input, {report::FailureStage::stage_input, report::Reason::budget_exceeded, report::Severity::error});
             else {
                 // Prefix acquisition caps the read even if a loose file grows
                 // after mount. Compare sizes to refuse a changed mounted entry.
@@ -124,33 +128,34 @@ core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identi
                 else {
                     input.bytes = std::move(bytes).value(); input.sha256 = hash(input.bytes);
                     snapshot.input_bytes += input.bytes.size();
-                    if (input.form == report::SelectedForm::source) {
-                        if (!freeze_source) failure(input, {report::FailureStage::package_load, report::Reason::dependency_unavailable, report::Severity::error});
-                        else {
-                            auto frozen = freeze_source(record, cancellation);
-                            snapshot.source_opens += frozen.opened;
-                            if (cancellation.cancelled() || (frozen.diagnostic && frozen.diagnostic->reason == shader_runtime::SourceFailure::cancelled))
-                                return fail("activation snapshot cancelled");
-                            if (!frozen.source) {
-                                failure(input, frozen.diagnostic ? source_diagnostic(*frozen.diagnostic) :
-                                    Diagnostic{report::FailureStage::preprocess, report::Reason::compile_failure, report::Severity::error});
-                            } else {
-                                auto& source = *frozen.source;
-                                const auto& dependencies = source.dependencies;
-                                const auto retained = retained_source_bytes(source, limits.source_bytes - source_bytes);
-                                const bool root_matches = !dependencies.empty() && dependencies.front().source.logical_path == input.logical &&
-                                    dependencies.front().source.layer_id == input.layer && dependencies.front().source.source_id == input.mount &&
-                                    dependencies.front().source.origin == record.origin &&
-                                    // Digest hex is an encoding, not another SHA operation.
-                                    hex(dependencies.front().sha256) == input.sha256;
-                                if (!root_matches || hex(source.expanded_sha256) != hash(source.expanded))
-                                    failure(input, {report::FailureStage::preprocess, report::Reason::malformed_effect, report::Severity::error});
-                                else if (!retained)
-                                    failure(input, {report::FailureStage::preprocess, report::Reason::budget_exceeded, report::Severity::error});
-                                else {
-                                    source_bytes += *retained;
-                                    auto owned = std::make_shared<SourceSnapshot>(); owned->source = std::move(source); input.context = std::move(owned);
-                                }
+                    if (guard.failed_before && guard.failed_before(input))
+                        failure(input, {report::FailureStage::selection, report::Reason::failed_before, report::Severity::error});
+                    else if (input.form == report::SelectedForm::source) {
+                        auto running = guard.running ? guard.running(input) : nullptr;
+                        auto frozen = freeze_source(record, cancellation);
+                        running.reset();
+                        snapshot.source_opens += frozen.opened;
+                        if (cancellation.cancelled() || (frozen.diagnostic && frozen.diagnostic->reason == shader_runtime::SourceFailure::cancelled))
+                            return fail("activation snapshot cancelled");
+                        if (!frozen.source) {
+                            failure(input, frozen.diagnostic ? source_diagnostic(*frozen.diagnostic) :
+                                Diagnostic{report::FailureStage::preprocess, report::Reason::compile_failure, report::Severity::error});
+                        } else {
+                            auto& source = *frozen.source;
+                            const auto& dependencies = source.dependencies;
+                            const auto retained = retained_source_bytes(source, limits.source_bytes - source_bytes);
+                            const bool root_matches = !dependencies.empty() && dependencies.front().source.logical_path == input.logical &&
+                                dependencies.front().source.layer_id == input.layer && dependencies.front().source.source_id == input.mount &&
+                                dependencies.front().source.origin == record.origin &&
+                                // Digest hex is an encoding, not another SHA operation.
+                                hex(dependencies.front().sha256) == input.sha256;
+                            if (!root_matches || hex(source.expanded_sha256) != hash(source.expanded))
+                                failure(input, {report::FailureStage::preprocess, report::Reason::malformed_effect, report::Severity::error});
+                            else if (!retained)
+                                failure(input, {report::FailureStage::preprocess, report::Reason::budget_exceeded, report::Severity::error});
+                            else {
+                                source_bytes += *retained;
+                                auto owned = std::make_shared<SourceSnapshot>(); owned->source = std::move(source); input.context = std::move(owned);
                             }
                         }
                     }
@@ -177,6 +182,53 @@ core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identi
     if (cancellation.cancelled()) return fail("activation snapshot cancelled");
     return core::Result<Snapshot>::success(std::move(snapshot));
 }
+std::vector<std::string> capture_notes(const Snapshot& snapshot) {
+    constexpr std::size_t named = 8U;
+    std::vector<std::string> lines;
+    std::string sources;
+    std::size_t count{};
+    for (const auto& input : snapshot.inputs) {
+        if (!input.snapshot_failure) continue;
+        if (input.snapshot_failure->reason == report::Reason::failed_before)
+            lines.push_back(report::refusal_line(input.effect, "an earlier start did not finish it; it is tried again when the effect or the translator changes"));
+        else if (input.snapshot_failure->reason == report::Reason::source_effect && ++count <= named)
+            sources += (sources.empty() ? "" : ", ") + report::escaped(input.effect);
+    }
+    if (count > named) sources += " and " + std::to_string(count - named) + " more";
+    if (count != 0U) lines.push_back(std::to_string(count) + " effect(s) exist only as source text and are not translated: " + sources);
+    return lines;
+}
+std::vector<std::string> technique_notes(const Generation& generation) {
+    constexpr std::size_t named = 4U;
+    std::vector<std::string> lines;
+    for (const auto& effect : generation.effects) {
+        const auto choice = technique_choice(effect);
+        if (!choice.taken || choice.refused.empty()) continue;
+        auto line = report::escaped(effect.input.effect) + ": the best technique that passed is " + technique_label(*choice.taken) + "; refused above it: ";
+        for (std::size_t i = 0U; i < std::min(choice.refused.size(), named); ++i) {
+            const auto& refused = choice.refused[i];
+            line += (i == 0U ? "" : ", ") + technique_label(*refused.technique) + " (" + std::string(report::to_string(refused.diagnostic.reason))
+                + (refused.technique->detail.empty() ? "" : ": " + report::escaped(refused.technique->detail)) + ")";
+        }
+        if (choice.refused.size() > named) line += " and " + std::to_string(choice.refused.size() - named) + " more";
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+Operations guarded_operations(Operations operations, const Guard& guard) {
+    if (!guard.running) return operations;
+    Operations result;
+    if (operations.prepare) result.prepare = [running = guard.running, inner = std::move(operations.prepare)](const Input& input, const Cancellation& cancellation) {
+        const auto marker = running(input);
+        return inner(input, cancellation);
+    };
+    if (operations.admit) result.admit = [running = guard.running, inner = std::move(operations.admit)](const Input& input,
+        const Prepared& prepared, const Variant variant, const Cancellation& cancellation) {
+        const auto marker = running(input);
+        return inner(input, prepared, variant, cancellation);
+    };
+    return result;
+}
 std::optional<shader_cache::Key> activation_key(const Input& input, shader_cache::Identity identity, Diagnostic* refusal) {
     if (input.policy != Policy::allowed || input.snapshot_failure || input.sha256.empty()) return {};
     identity.logical = input.logical; identity.root_sha256 = input.sha256;
@@ -194,7 +246,7 @@ std::optional<shader_cache::Key> activation_key(const Input& input, shader_cache
                 refusal->stage = report::FailureStage::effect_parse;
                 refusal->reason = parsed.diagnostic->reason == shader_source::Failure::budget ? report::Reason::budget_exceeded :
                     parsed.diagnostic->reason == shader_source::Failure::unsupported ? report::Reason::unsupported_option : report::Reason::malformed_effect;
-                refusal->logical = parsed.diagnostic->location.logical;
+                refusal->logical = std::string(parsed.diagnostic->location.logical());
                 if (parsed.diagnostic->location.line) refusal->position = report::Position{*parsed.diagnostic->location.line, parsed.diagnostic->location.column};
             }
             return {};
@@ -238,19 +290,6 @@ Operations cached_operations(Operations uncached, std::shared_ptr<const shader_c
     };
     return result;
 }
-FreezeSource source_freezer(shader_runtime::CompilerSession& session, const vfs::Vfs& mounted,
-    std::string logical_root, std::vector<shader_runtime::SourceMacro> macros, shader_runtime::SourceLimits limits) {
-    return [&session, &mounted, root = std::move(logical_root), macros = std::move(macros), limits]
-        (const vfs::AssetRecord& record, const Cancellation& cancellation) {
-        if (cancellation.cancelled()) {
-            shader_runtime::SourcePreparation result;
-            result.diagnostic = shader_runtime::SourceDiagnostic{shader_runtime::SourcePhase::preprocess, shader_runtime::SourceFailure::cancelled, {}};
-            return result;
-        }
-        assets::ShaderSourceProvider provider(mounted, root);
-        return shader_runtime::preprocess_source(session, provider, record.canonical_path, macros, limits);
-    };
-}
 std::optional<Completion> complete(Publisher& publisher, const Job& job, report::Limits limits) {
     const auto generation = job.result();
     if (!generation) return std::nullopt;
@@ -266,6 +305,7 @@ std::optional<Completion> complete(Publisher& publisher, const Job& job, report:
             projected.push_back(view);
         };
         for (const auto& item : effect.diagnostics) diagnostic(item, {}, {});
+        const auto choice = technique_choice(effect);
         auto selected_route = effect.variants.empty() ? effect.fallback : report::Route::translated;
         for (const auto& variant : effect.variants) {
             names.push_back("technique-id:" + std::to_string(variant.variant.technique));
@@ -275,12 +315,19 @@ std::optional<Completion> complete(Publisher& publisher, const Job& job, report:
             for (const auto& item : variant.diagnostics) diagnostic(item, technique, state);
             // One report count per effect. A partially admitted effect needs
             // the fallback note; exact routes remain on every VariantResult.
-            if (variant.route != report::Route::translated) selected_route = effect.fallback;
+            // A refused technique above or below the one taken does not make it partial (SAC-37).
+            if (variant.route != report::Route::translated && (!choice.taken || variant.variant.technique == choice.taken->index))
+                selected_route = effect.fallback;
+        }
+        // SAC-37: an effect nothing was admitted of lists its refusals above already.
+        if (choice.taken) for (const auto& refused : choice.refused) {
+            auto item = refused.diagnostic; item.severity = report::Severity::warning;
+            diagnostic(item, refused.technique->name, {});
         }
         const auto& input = effect.input;
         const auto sha = input.sha256.empty() ? std::optional<std::string_view>{} : std::optional<std::string_view>(input.sha256);
         views.push_back({input.effect, sha, {input.layer, input.mount, input.logical, input.form},
-            selected_route, input.adapter, {}, projected});
+            selected_route, input.adapter, choice.taken ? std::string_view(choice.taken->name) : std::string_view{}, projected});
     };
     for (const auto& effect : generation->effects) project(effect);
     auto result = report::build(views, limits);

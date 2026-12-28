@@ -29,6 +29,8 @@ using J = mods::steam::JsonValue;
 using core::json_quote;
 // Includes response id, cursor, status and the current chain fingerprint.
 constexpr std::size_t kReportEnvelopeBytes = 256;
+// A cached index is trusted by its file time only once that time is this far in the past when the file is read.
+constexpr auto kStampSettle = std::chrono::milliseconds(100);
 std::string encode(const J& v) {
     switch (v.kind) {
     case J::Kind::null: return "null";
@@ -231,6 +233,7 @@ struct LoadCheck::State {
     std::string cached_key;
     fs::file_time_type cached_stamp{};
     std::uintmax_t cached_size{};
+    bool cached_settled{};
     std::shared_ptr<const mods::FileIndex> cached_index;
     // Request thread only.
     std::string reuse_profile;
@@ -449,13 +452,17 @@ LoadCheck::IndexedFiles LoadCheck::indexed_files(const J& params, const bool reu
         // libc++ counts file time in __int128, which std::to_string has no overload for.
         const auto stamp_ticks = static_cast<long long>(stamp.time_since_epoch().count());
         result.revision = std::to_string(stamp_ticks) + ':' + std::to_string(size);
-        if (state_->cached_key != result.key || state_->cached_stamp != stamp || state_->cached_size != size) {
+        if (!state_->cached_settled || state_->cached_key != result.key || state_->cached_stamp != stamp || state_->cached_size != size) {
+            // Taken before the read: file times only advance with the system clock tick (up to about 16 ms on
+            // Windows), so a same-size rewrite this soon after the stamp could keep it. Read such a file again next time.
+            const bool settled = fs::file_time_type::clock::now() - stamp > kStampSettle;
             std::ifstream bytes(cache, std::ios::binary);
             auto index = mods::read_file_index(bytes, result.key);
             state_->cached_index = index ? std::make_shared<mods::FileIndex>(std::move(*index)) : nullptr;
             state_->cached_key = result.key;
             state_->cached_stamp = stamp;
             state_->cached_size = size;
+            state_->cached_settled = settled;
         }
         result.index = state_->cached_index;
         if (result.index && wanted) {

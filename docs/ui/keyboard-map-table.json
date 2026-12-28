@@ -11,7 +11,7 @@
  "evidence_tags": {
   "registry": "Default (vk, modifier) stored in an untouched FoC profile at this index (KM-T1).",
   "rc": "Keyboard page row of the effective RC in page order (KM-T2).",
-  "ab10": "The AB-10 ability key table (debug build) lists this ability at this position.",
+  "ab10": "The CBA-10 ability key table (debug build) lists this ability at this position.",
   "st-k": "Default already sourced in ST-K1/ST-K3 (debug-build default map).",
   "g-1": "G-1 group keys (debug build).",
   "dbg": "Debug-build confirm (2026-12-01): default, editor row and in-game action read from the debug build; debug_query names the query ids, retail states the behaviour."
@@ -250,7 +250,7 @@
     "chord": "F"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "WGUI-146 next planet",
    "evidence": [
     "registry",
     "rc",
@@ -274,7 +274,7 @@
     "chord": "D"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "WGUI-146 previous planet",
    "evidence": [
     "registry",
     "rc",
@@ -496,7 +496,7 @@
     "chord": "Ctrl+D"
    },
    "ab10": "DEPLOY",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -514,7 +514,7 @@
     "chord": "Ctrl+Z"
    },
    "ab10": "SPREAD_OUT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -532,7 +532,7 @@
     "chord": "Ctrl+J"
    },
    "ab10": "JET_PACK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -550,7 +550,7 @@
     "chord": "K"
    },
    "ab10": "STICKY_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -568,7 +568,7 @@
     "chord": "Ctrl+K"
    },
    "ab10": "UNTARGETED_STICKY_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -586,7 +586,7 @@
     "chord": "Ctrl+G"
    },
    "ab10": "ROCKET_ATTACK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -604,7 +604,7 @@
     "chord": "Ctrl+F"
    },
    "ab10": "CABLE_ATTACK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -622,7 +622,7 @@
     "chord": "Ctrl+O"
    },
    "ab10": "FOW_REVEAL_PING",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -640,7 +640,7 @@
     "chord": "Ctrl+B"
    },
    "ab10": "POWER_TO_WEAPONS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -658,7 +658,7 @@
     "chord": "Ctrl+X"
    },
    "ab10": "SELF_DESTRUCT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -676,7 +676,7 @@
     "chord": "Ctrl+H"
    },
    "ab10": "DEPLOY_TROOPERS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -694,7 +694,7 @@
     "chord": "Ctrl+M"
    },
    "ab10": "MAXIMUM_FIREPOWER",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -712,7 +712,7 @@
     "chord": "Ctrl+N"
    },
    "ab10": "SPRINT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -730,7 +730,7 @@
     "chord": "Ctrl+C"
    },
    "ab10": "LURE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -755,7 +755,7 @@
     "chord": "Ctrl+E"
    },
    "ab10": "PLACE_REMOTE_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -773,7 +773,7 @@
     "chord": "Ctrl+R"
    },
    "ab10": "DETONATE_REMOTE_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -802,7 +802,7 @@
     "GQ-9031-B",
     "GQ-9031-C"
    ],
-   "retail": "Presses the lobbed super-weapon ability button (no AB-10 row)."
+   "retail": "Presses the lobbed super-weapon ability button (no CBA-10 row)."
   },
   {
    "index": 41,
@@ -815,7 +815,7 @@
     "chord": "Ctrl+L"
    },
    "ab10": "LASER_DEFENSE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -833,7 +833,7 @@
     "chord": "Ctrl+S"
    },
    "ab10": "STIM_PACK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -851,7 +851,7 @@
     "chord": "Ctrl+I"
    },
    "ab10": "SWAP_WEAPONS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -869,7 +869,7 @@
     "chord": "Ctrl+T"
    },
    "ab10": "DRAIN_LIFE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -887,7 +887,7 @@
     "chord": "Ctrl+P"
    },
    "ab10": "PROXIMITY_MINES",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -905,7 +905,7 @@
     "chord": "Shift+O"
    },
    "ab10": "DEFEND",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -923,7 +923,7 @@
     "chord": "Shift+T"
    },
    "ab10": "TRACTOR_BEAM",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -941,7 +941,7 @@
     "chord": "Shift+G"
    },
    "ab10": "INTERDICT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -959,7 +959,7 @@
     "chord": "Shift+B"
    },
    "ab10": "BARRAGE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -977,7 +977,7 @@
     "chord": "Shift+H"
    },
    "ab10": "HUNT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -995,7 +995,7 @@
     "chord": "Shift+E"
    },
    "ab10": "TURBO",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1013,7 +1013,7 @@
     "chord": "Shift+L"
    },
    "ab10": "LURE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1031,7 +1031,7 @@
     "chord": "Shift+M"
    },
    "ab10": "MISSILE_SHIELD",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1049,7 +1049,7 @@
     "chord": "Shift+W"
    },
    "ab10": "SPOILER_LOCK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1067,7 +1067,7 @@
     "chord": "Shift+I"
    },
    "ab10": "ION_CANNON_SHOT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1109,7 +1109,7 @@
     "chord": "Shift+J"
    },
    "ab10": "SENSOR_JAMMING",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1127,7 +1127,7 @@
     "chord": "Shift+C"
    },
    "ab10": "STEALTH",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1145,7 +1145,7 @@
     "chord": "Shift+N"
    },
    "ab10": "LEECH_SHIELDS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1163,7 +1163,7 @@
     "chord": "Shift+Z"
    },
    "ab10": "BUZZ_DROIDS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1181,7 +1181,7 @@
     "chord": "Shift+A"
    },
    "ab10": "SUPER_LASER",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1199,7 +1199,7 @@
     "chord": "Shift+K"
    },
    "ab10": "CLUSTER_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1217,7 +1217,7 @@
     "chord": "Shift+P"
    },
    "ab10": "LASER_DEFENSE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1235,7 +1235,7 @@
     "chord": "Shift+S"
    },
    "ab10": "SELF_DESTRUCT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1253,7 +1253,7 @@
     "chord": "Shift+F"
    },
    "ab10": "FULL_SALVO",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1271,7 +1271,7 @@
     "chord": "Shift+Q"
    },
    "ab10": "DEPLOY_SQUAD",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1835,7 +1835,7 @@
     "chord": "Alt+K"
    },
    "ab10": "LUCKY_SHOT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1853,7 +1853,7 @@
     "chord": "Alt+W"
    },
    "ab10": "REPLENISH_WINGMEN",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1871,7 +1871,7 @@
     "chord": "Alt+H"
    },
    "ab10": "FORCE_TELEKINESIS",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1889,7 +1889,7 @@
     "chord": "Alt+P"
    },
    "ab10": "FORCE_WHIRLWIND",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1907,7 +1907,7 @@
     "chord": "Alt+L"
    },
    "ab10": "FORCE_LIGHTNING",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1925,7 +1925,7 @@
     "chord": "Alt+O"
    },
    "ab10": "AREA_EFFECT_CONVERT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1954,7 +1954,7 @@
     "GQ-9031-B",
     "GQ-9031-C"
    ],
-   "retail": "Presses the targeted invulnerability ability button (no AB-10 row)."
+   "retail": "Presses the targeted invulnerability ability button (no CBA-10 row)."
   },
   {
    "index": 97,
@@ -1967,7 +1967,7 @@
     "chord": "Alt+V"
    },
    "ab10": "CAPTURE_VEHICLE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -1985,7 +1985,7 @@
     "chord": "Alt+Y"
    },
    "ab10": "EJECT_VEHICLE_THIEF",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2003,7 +2003,7 @@
     "chord": "Alt+X"
    },
    "ab10": "ENERGY_WEAPON",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2021,7 +2021,7 @@
     "chord": "Alt+M"
    },
    "ab10": "HARMONIC_BOMB",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2039,7 +2039,7 @@
     "chord": "Alt+["
    },
    "ab10": "WEAKEN_ENEMY",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2057,7 +2057,7 @@
     "chord": "Alt+]"
    },
    "ab10": "INVULNERABILITY",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2075,7 +2075,7 @@
     "chord": "Alt+/"
    },
    "ab10": "AREA_EFFECT_STUN",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2093,7 +2093,7 @@
     "chord": "Alt+,"
    },
    "ab10": "TARGETED_HACK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2111,7 +2111,7 @@
     "chord": "Alt+."
    },
    "ab10": "TARGETED_REPAIR",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2129,7 +2129,7 @@
     "chord": "Alt+J"
    },
    "ab10": "FLAME_THROWER",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2147,7 +2147,7 @@
     "chord": "Alt+;"
    },
    "ab10": "CONCENTRATE_FIRE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2165,7 +2165,7 @@
     "chord": "Alt+T"
    },
    "ab10": "SABER_THROW",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2183,7 +2183,7 @@
     "chord": "Alt+C"
    },
    "ab10": "FORCE_CLOAK",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2201,7 +2201,7 @@
     "chord": "Alt+U"
    },
    "ab10": "FORCE_CONFUSE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2219,7 +2219,7 @@
     "chord": "Alt+S"
    },
    "ab10": "FORCE_SIGHT",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2237,7 +2237,7 @@
     "chord": "Alt+E"
    },
    "ab10": "BERSERKER",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2266,7 +2266,7 @@
     "GQ-9031-B",
     "GQ-9031-C"
    ],
-   "retail": "Presses the radioactive contaminate ability button (no AB-10 row)."
+   "retail": "Presses the radioactive contaminate ability button (no CBA-10 row)."
   },
   {
    "index": 114,
@@ -2279,7 +2279,7 @@
     "chord": "Alt+I"
    },
    "ab10": "INFECTION",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2297,7 +2297,7 @@
     "chord": "Alt+D"
    },
    "ab10": "DRAIN_LIFE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2315,7 +2315,7 @@
     "chord": "Alt+R"
    },
    "ab10": "SUMMON",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2333,7 +2333,7 @@
     "chord": "Alt+G"
    },
    "ab10": "BLAST",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2351,7 +2351,7 @@
     "chord": "Alt+F"
    },
    "ab10": "SHIELD_FLARE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2369,7 +2369,7 @@
     "chord": "Alt+N"
    },
    "ab10": "STUN",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2387,7 +2387,7 @@
     "chord": "Alt+B"
    },
    "ab10": "TACTICAL_BRIBE",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2405,7 +2405,7 @@
     "chord": "Alt+A"
    },
    "ab10": "FULL_SALVO",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",
@@ -2423,7 +2423,7 @@
     "chord": "Alt+Q"
    },
    "ab10": "SENSOR_JAMMING",
-   "consumer": "AB-10",
+   "consumer": "CBA-10",
    "evidence": [
     "registry",
     "rc",

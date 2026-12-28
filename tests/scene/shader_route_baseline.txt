@@ -3,13 +3,4 @@
 # the shader name. Fix a family and delete its line; a new line needs the owner's decision. Regenerate: shader_route_corpus_tests
 # <this file> --print on a mod host.
 # 1770851727 = Remake 4.0, 2794270450 = Clone Wars Holdouts, 3229239424 = French Fried Taters.
-1770851727	TerrainMeshBump.fx
-expansion	MeshAdditiveReflection.fx
-expansion	MeshCollision.fx
-expansion	TerrainMeshBump.fx
-expansion	TerrainMeshGloss.fx
-base	MeshCollision.fx
-base	MeshLightVisualize.fx
-base	MeshSolidColor.fx
-base	TerrainMeshBump.fx
-base	TerrainMeshGloss.fx
+1770851727	Terrainwater.fxo

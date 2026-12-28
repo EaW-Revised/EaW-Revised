@@ -100,10 +100,13 @@ int main() {
     registry_contracts();
     derived_fog_contracts();
     source_contracts();
+    shield_strength_contracts();
     depth_range_contracts();
+    fade_order_contracts();
     selector_contracts();
     binding_contracts();
     gloss_colorize_contracts();
+    highlight_eye_contracts();
     vegetation_contracts();
     reference_contracts();
     bump_colorize_contracts();

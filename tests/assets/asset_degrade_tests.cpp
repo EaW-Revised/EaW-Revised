@@ -8,6 +8,7 @@
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/presentation/animation/degraded_clips.hpp"
 #include "galactic/galactic_surface_note.hpp"
+#include "missing_texture.hpp"
 
 #include <array>
 #include <bit>
@@ -153,6 +154,24 @@ void refusals_become_one_note() {
                    && part.message.find("without a part") != std::string::npos,
                "a surface that loses only a part is its own note under the same layer");
     }
+    // legacy #12095: a planet that loses every surface says why, surface by surface; one that keeps a surface says nothing.
+    {
+        struct Surface { std::string mesh, shader, status{"skipped"}, cause; };
+        std::vector<Surface> surfaces{{"Sphere01", "ModPlanet.fx", "skipped", "no legacy selector for ModPlanet.fx"},
+            {"Atmosphere", "MeshAdditive.fx", "skipped", "BaseTexture w_glow.tga does not resolve"}};
+        const auto path = std::string(dir) + "w_empty.alo";
+        const auto notes = eawr::viewer::galactic::undrawn_planet_notes(filesystem, path, surfaces);
+        expect(notes.size() == 2 && notes[0].message.find("no legacy selector for ModPlanet.fx") != std::string::npos
+                   && notes[1].message.find("w_glow.tga does not resolve") != std::string::npos,
+               "an undrawn planet names the cause of every surface");
+        expect(notes[0].layer.mod_id == "mod" && notes[0].effective_value.find("plain sphere") != std::string::npos,
+               "the note names the mod and what stands in for the planet");
+        expect(eawr::viewer::galactic::undrawn_planet_notes(filesystem, path, std::vector<Surface>{}).size() == 1,
+               "a planet model without any visible surface is one note");
+        surfaces[1].status = "drawn";
+        expect(eawr::viewer::galactic::undrawn_planet_notes(filesystem, path, surfaces).empty(),
+               "a planet that keeps a surface is no loss worth a note");
+    }
     const auto missing = assets::load_animation_or_note(filesystem, std::string(dir) + "w_missing_idle_00.ala");
     expect(!missing.clip && missing.note && missing.note->layer.mod_id == "stock",
            "a clip the file system does not hold is a note under the stock layer, not an error");
@@ -199,9 +218,34 @@ void refusals_become_one_note() {
     }
     eawr::core::degradation::reset_for_tests();
 }
+// #2614: a base texture that is missing must be easy to see, and must not look like a grey ship.
+void missing_textures_are_easy_to_see() {
+    using namespace eawr::presentation::godot_backend;
+    const assets::Texture shown = missing_texture();
+    expect(shown.width == 64 && shown.height == 64 && shown.mips.size() == 7, "the missing texture has its full mip chain");
+    std::uint32_t side = 64;
+    for (const assets::MipLevel& mip : shown.mips) {
+        expect(mip.width == side && mip.height == side && mip.row_pitch == side * 4
+                   && mip.bytes.size() == static_cast<std::size_t>(side) * side * 4, "each level holds its own texels");
+        for (std::size_t texel = 0; texel < mip.bytes.size(); texel += 4) {
+            const auto channel = [&](const std::size_t c) { return std::to_integer<int>(mip.bytes[texel + c]); };
+            if (channel(0) < channel(1) + 60 || channel(2) < channel(1) + 60 || channel(3) != 255)
+                return expect(false, "every texel at every level is opaque purple");
+        }
+        side /= 2;
+    }
+    const auto texel = [&](const std::size_t x, const std::size_t y) { return shown.mips[0].bytes[(y * 64 + x) * 4]; };
+    expect(texel(0, 0) != texel(8, 0) && texel(0, 0) != texel(0, 8) && texel(0, 0) == texel(8, 8), "neighbouring squares differ");
+    const assets::Texture plain = untextured_texel();
+    expect(plain.mips.size() == 1 && plain.mips[0].bytes[0] == plain.mips[0].bytes[1] && plain.mips[0].bytes[1] == plain.mips[0].bytes[2],
+        "a surface that names no texture stays neutral grey");
+    expect(first_missing_texture("W_Missing.tga") && !first_missing_texture("w_missing.TGA") && first_missing_texture("w_other.tga"),
+        "each missing name is reported once");
+}
 } // namespace
 
 int main() {
+    missing_textures_are_easy_to_see();
     refusals_become_one_note();
     return eawr::test::ui::failures() == 0 ? 0 : 1;
 }

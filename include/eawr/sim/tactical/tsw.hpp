@@ -58,11 +58,13 @@ struct TswTargetSetup {
 };
 
 // The conflict facts the gate needs (TSW-04). Absent = no parent conflict (a skirmish): the gate is shut.
-// TODO(#6952): the campaign builder fills these from the conflict record once the galactic side supplies them.
+// The campaign entry fills them from the conflict record and the paused galaxy (WGT-100, WGT-102).
 struct TswConflictSetup {
     PlayerId defender{}; // the player that holds the planet; its object starts in range (TSW-03), zero: none
     bool planet_destroyable{};
     bool planet_destroyed{};
+    // TSW-17: the owner whose super weapon kills the planet's leader when it destroys the planet; zero: no leader dies.
+    PlayerId leader_kill_winner{};
     friend constexpr bool operator==(const TswConflictSetup&, const TswConflictSetup&) noexcept = default;
 };
 
@@ -102,7 +104,8 @@ struct TswState {
 // `victory_hold` counts the objects that are between the power-up entry and the end of the sequence; while it is above
 // zero the battle's victory tests are recorded in `deferred` instead of being applied. `destroyed_targets` lists the
 // 1-based target indices already destroyed, ascending; `planet_destroyed` is the fact the galactic side commits.
-enum class TswDeferredKind : std::uint8_t { unit = 1, leader = 2, station = 3 };
+// An `obliteration` entry (TSW-17) names the winner as `owner` and the super weapon as `unit`; the others name the loser.
+enum class TswDeferredKind : std::uint8_t { unit = 1, leader = 2, station = 3, obliteration = 4 };
 struct TswDeferredVictory {
     TswDeferredKind kind{TswDeferredKind::unit};
     PlayerId owner{};

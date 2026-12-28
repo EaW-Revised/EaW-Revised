@@ -306,6 +306,15 @@ std::optional<ProgramOutput> run_program(const std::vector<std::string>& command
     return output;
 }
 
+bool copy_through(const std::vector<std::string>& shell_commands, const std::string& text) {
+    for (const auto& command : shell_commands) {
+        // A clipboard program stays behind to serve the text: it must not hold our pipe open.
+        const auto done = run_program({"/bin/sh", "-c", "printf %s \"$1\" | " + command + " >/dev/null 2>&1", "sh", text});
+        if (done && done->code == 0) return true;
+    }
+    return false;
+}
+
 std::unique_ptr<Ui> make_posix_ui() {
     auto dialogs = make_dialog_ui();
     return dialogs ? std::move(dialogs) : make_headless_ui();

@@ -80,7 +80,9 @@ core::Result<void> detail::prepare_projectile_defences(CombatWorld& world,
         for (auto slot = range.begin; slot < range.end; ++slot) {
             auto& unit = world.units[slot];
             const auto& ability = abilities[slot];
-            unit.sensor_jammed = false; // WHE-32: a stamp belongs only to this frame.
+            // FC-78: this frame's stamp (WHE-32) and an earlier one that has not aged out read the same.
+            unit.sensor_stamped = false;
+            unit.sensor_jammed = unit.sensor_stamp_held;
             if (!live(unit)) continue;
             // Death clones and deleted objects are absent from the live-unit copy;
             // projectiles have their own storage. Combat data and a locomotor are required.
@@ -93,7 +95,8 @@ core::Result<void> detail::prepare_projectile_defences(CombatWorld& world,
                         emitter.profile->passive_missile_shield_radius);
                     if (!world.hostile(emitter.owner, unit.owner)
                         && within_range(emitter.position, unit.position, radius, RangeMetric::spatial)) {
-                        unit.sensor_jammed = true;
+                        unit.sensor_stamped = true;
+                        unit.sensor_jammed = world.sensor_jam_frames != 0;
                         break;
                     }
                 }
@@ -139,7 +142,7 @@ core::Result<void> detail::prepare_projectile_defences(CombatWorld& world,
 
 core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vector<LiveUnit>& units,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
-    const PartitionExecutor& executor, const bool cease_fire) const {
+    const PartitionExecutor& executor, const bool cease_fire, detail::CombatWorld* const replaced) const {
         detail::CombatWorld world;
         world.players = setup.players;
         world.relationships = snapshot_players;
@@ -149,6 +152,8 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         world.damage = durability.damage ? &*durability.damage : nullptr;
         world.seed = setup.seed;
         world.frame = frame;
+        world.sensor_jam_frames = abilities.sensor_jam_frames;
+        if (land) world.land_terrain = &land->occupancy.terrain();
         if (combat.profiles.empty()) {
             return core::Result<detail::CombatWorld>::success(std::move(world)); // no unit fights
         }
@@ -160,14 +165,15 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         // BP-01: which players have base power. Only content with a type that needs it pays for the gather;
         // the workers fill one owner mask each and the masks are combined in order.
         std::uint64_t powered_players{}; // bit k: players[k]
-        if (setup.domain == BattleDomain::space && std::any_of(durability.profiles.begin(), durability.profiles.end(),
+        if (std::any_of(durability.profiles.begin(), durability.profiles.end(),
                 [](const DurabilityProfile& profile) { return profile.requires_base_power; })) {
             std::array<std::uint64_t, tick_partition_count> bearers{};
             const auto gathered = executor.execute_phase("base-power", tick_partition_count, [&](const std::size_t partition) {
                 const auto range = partition_range(partition, units.size());
                 for (auto slot = range.begin; slot < range.end; ++slot) {
                     const auto* health = health_profile(units[slot]);
-                    if (health == nullptr || !health->provides_base_power) continue;
+                    if (health == nullptr || !health->provides_base_power
+                        || (units[slot].durability && units[slot].durability->hull.raw() <= 0)) continue;
                     const auto owner = std::lower_bound(setup.players.begin(), setup.players.end(), units[slot].state.owner,
                         [](const Player& candidate, const PlayerId id) { return candidate.player_id < id; });
                     bearers[partition] |= std::uint64_t{1} << static_cast<std::size_t>(owner - setup.players.begin());
@@ -207,6 +213,10 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.team = player->team_id;
                 entry.player_index = static_cast<std::size_t>(player - setup.players.begin());
                 entry.position = state.position;
+                if (!sensor_jams.empty()) {
+                    const auto stamp = sensor_jams.find(state.entity_id);
+                    entry.sensor_stamp_held = stamp != sensor_jams.end() && frame - stamp->second < abilities.sensor_jam_frames;
+                }
                 // W-10: where the unit stood before this frame's movement (a unit new this frame: here).
                 while (start != starts.end() && start->first < state.entity_id) ++start;
                 entry.previous_position = start != starts.end() && start->first == state.entity_id ? start->second : state.position;
@@ -274,9 +284,11 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                         entry.facing_destination = destination->state.position;
                 }
                 // OR-12: a ship's attack or attack-move on a unit names its formation's attack target; a squadron's
-                // craft read their team's instead (WSQ-41).
+                // craft read their team's instead (WSQ-41). BP-01: an object that needs base power and has no locomotor has no
+                // formation (T-08), so nothing names the target again once the power loss dropped it.
+                const bool needs_power = entry.durability_profile != nullptr && entry.durability_profile->requires_base_power;
                 if ((state.order.kind == OrderKind::attack || state.order.kind == OrderKind::attack_move)
-                    && state.order.target != invalid_entity_id
+                    && state.order.target != invalid_entity_id && !(entry.immobile && needs_power)
                     && motion.find(state.type_id) != nullptr && !motion.squadrons.find_craft(state.type_id)) {
                     entry.order_target = state.order.target;
                     entry.order_hardpoint = state.order.hardpoint;
@@ -284,11 +296,11 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.weapon_delay = ability_factor(unit, AbilityModifier::weapon_delay);
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
                 entry.hold_fire = unit.hold_fire || cease_fire;
-                // BP-01: an object that needs base power does not fire while its player has none.
-                if (setup.domain == BattleDomain::space && entry.durability_profile != nullptr
-                    && entry.durability_profile->requires_base_power
-                    && (powered_players & (std::uint64_t{1} << entry.player_index)) == 0)
-                    entry.hold_fire = true;
+                // BP-01: an object that needs base power has no target and does not fire while its player has none.
+                entry.unpowered = needs_power
+                    && (powered_players & (std::uint64_t{1} << entry.player_index)) == 0;
+                if (entry.unpowered) entry.hold_fire = true;
+                unit.unpowered = entry.unpowered; // published for the power-down and power-up clips (UA-05)
                 entry.opportunity_fire_prevented = unit.script_view && unit.script_view->opportunity_fire_prevented;
                 // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
                 if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
@@ -356,14 +368,22 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         }
         auto defences = detail::prepare_projectile_defences(world, defence_inputs, executor, projectile_defence_order);
         if (!defences) return core::Result<detail::CombatWorld>::failure(defences.error());
-        auto index = SpaceIndex::build(bodies);
-        if (!index) {
-            return core::Result<detail::CombatWorld>::failure(index.error());
+        // The index is a function of the bodies, and the team rosters of the same units and of the squadrons, which change only
+        // in a tick's commit. With equal bodies the replaced view's are the ones a build would give.
+        if (replaced != nullptr && std::equal(bodies.begin(), bodies.end(), replaced->index.bodies().begin(), replaced->index.bodies().end())) {
+            world.index = std::move(replaced->index);
+            world.teams = std::move(replaced->teams);
+            world.unit_team_slots = std::move(replaced->unit_team_slots);
+        } else {
+            auto index = SpaceIndex::build(bodies);
+            if (!index) {
+                return core::Result<detail::CombatWorld>::failure(index.error());
+            }
+            world.index = std::move(index).value();
+            // #424: a player's attack on a squadron targets its team container, which its attackers
+            // resolve to one of its live craft (FO-04).
+            world.rebuild_teams(squadrons, setup.domain);
         }
-        world.index = std::move(index).value();
-        // #424: a player's attack on a squadron targets its team container, which its attackers
-        // resolve to one of its live craft (FO-04).
-        world.rebuild_teams(squadrons, setup.domain);
         // WST-11: suitability tests the held team object before resolving a firing member.
         // Derive its cloak from the same nonempty/all-live-members rule as attack admission.
         std::vector<std::uint8_t> team_stealth(world.teams.size());

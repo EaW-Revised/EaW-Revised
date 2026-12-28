@@ -1,17 +1,21 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/assets/texture_digest.hpp"
 #include "eawr/presentation/model_upload.hpp"
 #include "upload_identity.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <map>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace eawr::presentation::godot_backend::detail {
@@ -22,42 +26,53 @@ using ModelLoader = std::function<std::optional<assets::Model>(const assets::Sou
 
 // Digest of every model field admission or the mesh upload can read (bones,
 // all meshes including hidden ones that a surface may force visible, all geometry).
+// A submesh's own shader and parameters are not in it: a re-admission takes the material from the recipe, never from the
+// file. Not cryptographic, like the texture recipe's: it notices a changed file, it does not resist a forged one, and nothing
+// outside this process reads it. A SHA-256 here kept the upload pool busy for about 5 s of a big battle load.
 [[nodiscard]] inline UploadIdentity model_identity(const assets::Model& model) {
-    UploadIdentityWriter out;
-    out.size(model.bones.size());
+    assets::ContentDigest first;
+    assets::ContentDigest second(1);
+    const auto raw = [&](const void* data, const std::size_t size) {
+        assets::ContentDigest::bytes_both(first, second, data, size);
+    };
+    const auto scalar = [&](const auto value) {
+        static_assert(std::is_arithmetic_v<decltype(value)>);
+        raw(&value, sizeof(value));
+    };
+    const auto size = [&](const std::size_t value) { scalar(static_cast<std::uint64_t>(value)); };
+    // Vertices are hashed as they lie in memory: every byte must belong to a field.
+    static_assert(std::is_trivially_copyable_v<assets::Vertex> && sizeof(assets::Vertex) == 32 * sizeof(float));
+    static_assert(sizeof(assets::Vec3f) == 3 * sizeof(float));
+    size(model.bones.size());
     for (const assets::Bone& bone : model.bones) {
-        out.text(bone.name);
-        out.scalar(bone.parent);
-        out.scalar(bone.visible);
-        out.scalar(bone.billboard);
-        for (const float value : bone.relative_transform) out.scalar(value);
+        size(bone.name.size());
+        raw(bone.name.data(), bone.name.size());
+        scalar(bone.parent);
+        scalar(bone.visible);
+        scalar(bone.billboard);
+        raw(bone.relative_transform.data(), sizeof(bone.relative_transform));
     }
-    out.size(model.meshes.size());
+    size(model.meshes.size());
     for (const assets::Mesh& mesh : model.meshes) {
-        out.scalar(mesh.visible);
-        out.scalar(mesh.bone);
-        out.vec(mesh.bounds_min);
-        out.vec(mesh.bounds_max);
-        out.size(mesh.submeshes.size());
+        scalar(mesh.visible);
+        scalar(mesh.bone);
+        raw(&mesh.bounds_min, sizeof(mesh.bounds_min));
+        raw(&mesh.bounds_max, sizeof(mesh.bounds_max));
+        size(mesh.submeshes.size());
         for (const assets::Submesh& submesh : mesh.submeshes) {
-            out.size(submesh.skin_bones.size());
-            for (const std::uint32_t bone : submesh.skin_bones) out.scalar(bone);
-            out.size(submesh.vertices.size());
-            for (const assets::Vertex& vertex : submesh.vertices) {
-                out.vec(vertex.position);
-                out.vec(vertex.normal);
-                out.vec(vertex.tangent);
-                out.vec(vertex.binormal);
-                for (const assets::Vec2f& uv : vertex.texcoord) out.vec(uv);
-                out.vec(vertex.color);
-                for (const std::uint32_t index : vertex.bone_indices) out.scalar(index);
-                for (const float weight : vertex.bone_weights) out.scalar(weight);
-            }
-            out.size(submesh.indices.size());
-            for (const std::uint16_t index : submesh.indices) out.scalar(index);
+            size(submesh.skin_bones.size());
+            raw(submesh.skin_bones.data(), submesh.skin_bones.size() * sizeof(std::uint32_t));
+            size(submesh.vertices.size());
+            raw(submesh.vertices.data(), submesh.vertices.size() * sizeof(assets::Vertex));
+            size(submesh.indices.size());
+            raw(submesh.indices.data(), submesh.indices.size() * sizeof(std::uint16_t));
         }
     }
-    return out.digest();
+    const std::array<std::uint64_t, 4> words{first.value(), second.value(), model.bones.size(), model.meshes.size()};
+    UploadIdentity result{};
+    static_assert(sizeof(words) == sizeof(result));
+    std::memcpy(result.data(), words.data(), sizeof(words));
+    return result;
 }
 
 // Cumulative per-renderer counts (never decremented when a recipe is destroyed):

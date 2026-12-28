@@ -1,7 +1,6 @@
 {
   "schema": "eawr-shader-runtime/1",
   "platform": "windows-x64",
-  "activation": "disabled",
   "sources": [
     {
       "name": "vkd3d",
@@ -9,7 +8,9 @@
       "url": "https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz",
       "sha256": "7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a",
       "license": "LGPL-2.1-or-later",
-      "modified": false
+      "modified": true,
+      "patch": "sources/vkd3d-2.1.patch",
+      "patch_sha256": "30cda8d569962a91b18871635cac27741fb471cff1fe78392674f6f8e9e6dd15"
     },
     {
       "name": "SPIRV-Cross",
@@ -50,7 +51,80 @@
   "builds": {
     "vkd3d": {
       "compiler": "x86_64-w64-mingw32-gcc 9.3-win32 20200320; x64 SEH",
-      "origin": "retained unmodified gate build; source archive/extracted-file content comparison passed",
+      "compiler_sha256": "9f4f31690d0c0bd6b34f597ff0690b2710a5184b79bef12056621a81900c80a1",
+      "compiler_program_sha256": "bfbf1b11276bfd4f2ba02848cf3dab2529d61bfd9a06f30c0a1287da2dcc9559",
+      "linker_sha256": "305613b6161c895ebeacddf7bc20b66deeaa7db7cec3fcdeda43a5897c7fa9fd",
+      "recipe": "tools/shader_runtime_package/build_vkd3d.sh",
+      "recipe_sha256": "4f8e85f181a09add8e7e07006dbe4f26f0358c189167a7779bb4790ae9fae236",
+      "source_date_epoch": 0,
+      "toolchain_packages": [
+        {
+          "sha256": "b7898a7130a1f2f0ef85a43e5b81d977ceb3d9bf5af434eaac5d186b4d87b3f8",
+          "path": "pool/main/b/bison/bison_3.5.1+dfsg-1_amd64.deb",
+          "name": "bison",
+          "version": "2:3.5.1+dfsg-1"
+        },
+        {
+          "sha256": "67e2b65dcfdcb6f50b2a78bbf41c9a7fe5f9659017fb33b81bfb824fbdd23111",
+          "path": "pool/main/f/flex/flex_2.6.4-6.2_amd64.deb",
+          "name": "flex",
+          "version": "2.6.4-6.2"
+        },
+        {
+          "sha256": "67cadab06a50a29cde11c1c1d02847afbae6f0465686481c9106577777b88a44",
+          "path": "pool/main/i/isl/libisl22_0.22.1-1_amd64.deb",
+          "name": "libisl22",
+          "version": "0.22.1-1"
+        },
+        {
+          "sha256": "1ffa955ebb58829f3ab0debf7ad57b150887f6a44769edbaef68b8da9d95f306",
+          "path": "pool/main/m/m4/m4_1.4.18-4_amd64.deb",
+          "name": "m4",
+          "version": "1.4.18-4"
+        },
+        {
+          "sha256": "0cbc1590f9239ad7dea400de3c2e9911ba33007e8fb55194411e41912ff72af4",
+          "path": "pool/universe/b/binutils-mingw-w64/binutils-mingw-w64-x86-64_2.34-5ubuntu1+8.8_amd64.deb",
+          "name": "binutils-mingw-w64-x86-64",
+          "version": "2.34-5ubuntu1+8.8"
+        },
+        {
+          "sha256": "1b6015f0130286d2d76db295f52bd30b7e3b525e74798080fcc583c49b38923f",
+          "path": "pool/universe/g/gcc-mingw-w64/gcc-mingw-w64-base_9.3.0-7ubuntu1+22~exp1ubuntu4_amd64.deb",
+          "name": "gcc-mingw-w64-base",
+          "version": "9.3.0-7ubuntu1+22~exp1ubuntu4"
+        },
+        {
+          "sha256": "2ead4dc0732b85bcdc7fe90f75b4a25a00803f9c733af936cdaa88b8f2687d19",
+          "path": "pool/universe/g/gcc-mingw-w64/gcc-mingw-w64-x86-64_9.3.0-7ubuntu1+22~exp1ubuntu4_amd64.deb",
+          "name": "gcc-mingw-w64-x86-64",
+          "version": "9.3.0-7ubuntu1+22~exp1ubuntu4"
+        },
+        {
+          "sha256": "d6572bd0e517d2582c5cb3384262c03eac2521d35a08f08bffe8da0511aec300",
+          "path": "pool/universe/m/mingw-w64/mingw-w64-common_7.0.0-2_all.deb",
+          "name": "mingw-w64-common",
+          "version": "7.0.0-2"
+        },
+        {
+          "sha256": "8f528f71789b392bfdc44ef5b0ad5978f060ef7ba69fcd52d196de32b3d64048",
+          "path": "pool/universe/m/mingw-w64/mingw-w64-x86-64-dev_7.0.0-2_all.deb",
+          "name": "mingw-w64-x86-64-dev",
+          "version": "7.0.0-2"
+        },
+        {
+          "sha256": "11b8e29dc27585e789a9038618a21d6414935f2bb3511972b7582d5af8ba3a01",
+          "path": "pool/main/libj/libjson-perl/libjson-perl_4.02000-2_all.deb",
+          "name": "libjson-perl",
+          "version": "4.02000-2"
+        },
+        {
+          "sha256": "58279e0a8af9cc299d7195f4b5dc1922f4b0779c1166d3715b335944102f9f7e",
+          "path": "pool/main/libs/libsigsegv/libsigsegv2_2.12-2_amd64.deb",
+          "name": "libsigsegv2",
+          "version": "2.12-2"
+        }
+      ],
       "configure": [
         "--host=x86_64-w64-mingw32",
         "--disable-doxygen-doc",
@@ -59,9 +133,17 @@
         "--without-xcb",
         "--without-ncurses"
       ],
-      "CPPFLAGS": "-I<Vulkan-Headers>/include -I<SPIRV-Headers>/include",
-      "CFLAGS": "configure default -g -O2",
-      "LDFLAGS": "",
+      "SONAME_LIBVULKAN": "vulkan-1.dll",
+      "CPPFLAGS": "-I<Vulkan-Headers>/include -I<SPIRV-Headers>/include -DDXGI_ERROR_ALREADY_EXISTS=0x887a0036",
+      "CFLAGS": "-g -O2 -ffile-prefix-map=<output>=.",
+      "shared_linker_flags": [
+        "-static-libgcc",
+        "-Wl,--dynamicbase",
+        "-Wl,--nxcompat",
+        "-Wl,--high-entropy-va",
+        "-Wl,--image-base,0x180000000",
+        "-Wl,--no-insert-timestamp"
+      ],
       "target": "make -j2 libvkd3d-shader.la"
     },
     "spirv_cross": {
@@ -96,7 +178,7 @@
       "recipe_sha256": "02c32a8360d1501fb9f62e7898d0ea67620a9394bfe1229c11d02d6c339d353f"
     },
     "gcc_runtime": {
-      "separate": "GCC 9.3-win32 20200320 libgcc_s_seh-1.dll",
+      "embedded_in_vkd3d": "GCC 9.3-win32 20200320 libgcc",
       "embedded_in_cross": "GCC 13.2 libstdc++ and libgcc",
       "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
       "source_urls": [
@@ -111,23 +193,12 @@
   ],
   "files": [
     {
-      "path": "libgcc_s_seh-1.dll",
-      "sha256": "c82f84171b9246d1cac261100b2199789c96c37b03b375f33b2c72afab060b05",
-      "size": 1269387,
-      "role": "dll",
-      "imports": [
-        "kernel32.dll",
-        "msvcrt.dll"
-      ]
-    },
-    {
       "path": "libvkd3d-shader-1.dll",
-      "sha256": "72deb87ff34c29e7332bccf56042cc76e87bc48e382718307a37f3f80c650099",
-      "size": 8016955,
+      "sha256": "b62ab5538b1da406c69f1742371fbe3f7fd0353489da6527a066feb6c7cd2e88",
+      "size": 8010549,
       "role": "dll",
       "imports": [
         "kernel32.dll",
-        "libgcc_s_seh-1.dll",
         "msvcrt.dll"
       ]
     },
@@ -143,14 +214,14 @@
     },
     {
       "path": "ATTRIBUTION.md",
-      "sha256": "24a4ae023a3e3fba9b07689a263e10ccfbe2127fdd62516cac87131572a32af3",
-      "size": 999,
+      "sha256": "162cbd7fc203050d9d152ca103084e81276d7705107659e600873334e2807f7a",
+      "size": 1065,
       "role": "notice"
     },
     {
       "path": "SOURCE-OFFER.md",
-      "sha256": "c7612b88df95322cae3b993d886699fcc461595d82ee0e2e9d2426863b2d6c4b",
-      "size": 2704,
+      "sha256": "fe0259c778fff3716e8bc41aef86e50a3efc93344fa51fe66061db43930a8f93",
+      "size": 2986,
       "role": "notice"
     },
     {
@@ -241,6 +312,12 @@
       "path": "sources/vkd3d-2.1.tar.xz",
       "sha256": "7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a",
       "size": 1486656,
+      "role": "source"
+    },
+    {
+      "path": "sources/vkd3d-2.1.patch",
+      "sha256": "30cda8d569962a91b18871635cac27741fb471cff1fe78392674f6f8e9e6dd15",
+      "size": 28320,
       "role": "source"
     }
   ]

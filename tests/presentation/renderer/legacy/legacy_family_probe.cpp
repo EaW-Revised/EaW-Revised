@@ -244,11 +244,11 @@ void EawrLegacyFamilyProbe::fresh(const bool with_lighting, const bool shadows) 
     renderer_ = std::make_unique<GodotRenderer>(*host_);
     renderer_->set_camera(camera_);
     if (!with_lighting) return;
-    // A synthetic light chosen so the half vector of the renderer's fixed
-    // legacy eye position and the light is the +Y render normal of the quads:
-    // specular is then at its maximum where the gloss mask is 1.
+    // A synthetic light straight above the quads, where the camera is too, so the
+    // highlight is at its maximum where the gloss mask is 1. Seen from any other
+    // place, such as the one the shaders once had built in, it would be dark.
     GodotRenderer::LightingState lighting;
-    const std::array<float, 3> toward{0.0F, 0.37268F, -0.92796F};
+    const std::array<float, 3> toward{0.0F, 1.0F, 0.0F};
     const auto channel = [&toward](const float ambient, const float directional) {
         const auto matrix = eawr::presentation::godot_backend::meshgloss_hemisphere_matrix(ambient, directional, toward);
         std::array<float, 16> flat{};
@@ -257,7 +257,7 @@ void EawrLegacyFamilyProbe::fresh(const bool with_lighting, const bool shadows) 
         }
         return flat;
     };
-    lighting.sph = {channel(0.1F, 0.5F), channel(0.1F, 0.5F), channel(0.1F, 0.5F)};
+    lighting.sph = {channel(0.1F, 0.343F), channel(0.1F, 0.343F), channel(0.1F, 0.343F)};
     lighting.toward_light = toward;
     lighting.specular = {2.0F, 1.88F, 1.72F};
     lighting.shadows = shadows;
@@ -348,7 +348,7 @@ void EawrLegacyFamilyProbe::fail_closed() {
                 {"GlossTexture", std::string("a_gloss.tga")}})},
         {"colorize_fixed_function", legacy("MeshGlossColorize.fx", "sph_t1", "sph_t1_p0",
             presentation::RenderPass::opaque)},
-        {"aldefault", legacy("alDefault.fx", "t0", "t0_p0", presentation::RenderPass::opaque)},
+        {"unknown_family", legacy("default.fx", "t0", "t0_p0", presentation::RenderPass::opaque)},
     };
     sim::AssetId asset = 200;
     for (const auto& [label, material] : cases) {
@@ -445,6 +445,28 @@ void EawrLegacyFamilyProbe::_ready() {
         fresh(); backdrop();
         upload(1, vertex_model(0.0F), quadrants, vertex_material, "vertex additive clock");
         check(renderer_->set_material_scalar(1, "eawr_effect_time", 0.5F).has_value(), "set vertex additive clock");
+        submit({100, 1});
+    });
+    // NBE-01, 04 to 06: seen from straight ahead the factor is 2.1, so this vertex colour gives the additive case's
+    // colour. The quad is wound away from the camera: the effect draws both sides.
+    const auto nebula_model = [] {
+        auto result = quad(-5.0F, 5.0F, -5.0F, 5.0F, 1.0F, true);
+        for (auto& vertex : result.meshes.front().submeshes.front().vertices) {
+            vertex.color = {0.5F / 2.1F, 0.75F / 2.1F, 1.0F / 2.1F, 0.0F};
+        }
+        return result;
+    };
+    const auto nebula_material = legacy("Nebula.fx", "t0", "t0_p0", presentation::RenderPass::transparent, {
+        {"UVScrollRate", assets::Vec4f{1.0F, 0.0F, 7.0F, 9.0F}}, {"DistortionScale", 0.0F}, {"eawr_effect_time", 0.0F}});
+    scene("nebula", [this, quadrants, nebula_model, nebula_material] {
+        fresh(); backdrop();
+        upload(1, nebula_model(), quadrants, nebula_material, "nebula on an object");
+        submit({100, 1});
+    });
+    scene("nebula_scrolled", [this, quadrants, nebula_model, nebula_material] {
+        fresh(); backdrop();
+        upload(1, nebula_model(), quadrants, nebula_material, "nebula clock");
+        check(renderer_->set_material_scalar(1, "eawr_effect_time", 0.5F / 3.0F).has_value(), "set nebula clock");
         submit({100, 1});
     });
     scene("additive_culled", [this, quadrants, authored] {

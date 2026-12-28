@@ -7,6 +7,8 @@
 #include "eawr/presentation/ui/land_spread.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
+#include "eawr/net/match_chat_hub.hpp"
+#include "beacon_attribution.hpp"
 
 #include "shutdown_trace.hpp"
 #include "frame_timer.hpp"
@@ -280,6 +282,55 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::participant_colour(
     return owner_ui_colour(owner);
 }
 
+std::optional<sim::SeatId> LiveSessionView::beacon_sender(const tactical::BeaconState& beacon) const {
+    if (options_.fixture == "replay" || beacon.expires_tick <= beacon.placed_tick) return std::nullopt;
+    const auto hub = net::ActiveMatchChat::current();
+    if (!hub) return std::nullopt;
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto lifetime_ms = static_cast<double>(beacon.expires_tick - beacon.placed_tick) * 1000.0
+        / static_cast<double>(tactical::logical_frames_per_second);
+    for (const auto& entry : hub->ping_snapshot()) {
+        if (viewer::beacon_message_matches(entry, beacon)
+            && entry.received_ms <= now && static_cast<double>(now - entry.received_ms) < lifetime_ms)
+            return sim::SeatId{entry.seat_id};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<std::uint8_t, 3>> LiveSessionView::beacon_colour(const tactical::BeaconState& beacon) const {
+    const auto seat = beacon_sender(beacon);
+    return seat ? participant_colour(*seat, beacon.player) : owner_ui_colour(beacon.player);
+}
+
+std::vector<LiveSessionView::SpectatorPing> LiveSessionView::spectator_pings() const {
+    std::vector<SpectatorPing> result;
+    if (!view_only() || !setup_ || setup_->beacon_rules.empty()) return result;
+    const auto hub = net::ActiveMatchChat::current();
+    const auto chat = hub ? hub->snapshot() : nullptr;
+    if (!chat || !chat->attached || chat->self_role != net::ChatRole::bystander) return result;
+    auto rule = std::find_if(setup_->beacon_rules.begin(), setup_->beacon_rules.end(),
+        [this](const auto& entry) { return entry.player == player_; });
+    if (rule == setup_->beacon_rules.end()) rule = setup_->beacon_rules.begin();
+    const auto type = beacon_type(rule->type);
+    const double lifetime = static_cast<double>(rule->lifetime_frames) / tactical::logical_frames_per_second;
+    if (type.empty() || lifetime <= 0.0) return result;
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (const auto& entry : hub->ping_snapshot()) {
+        if (!entry.spectator || entry.message.payload.target != net::MatchPingTarget::battle_spectator
+            || entry.received_ms > now || entry.message.seat >= chat->seats.size()) continue;
+        const double age = static_cast<double>(now - entry.received_ms) / 1000.0;
+        if (age >= lifetime) continue;
+        const auto& sender = chat->seats[entry.message.seat];
+        const auto colour = ping_palette_.empty() ? std::array<std::uint8_t, 3>{255, 255, 255}
+            : ping_palette_[std::min<std::size_t>(sender.colour_index, ping_palette_.size() - 1)];
+        result.push_back({entry.message.seat, entry.message.sequence, entry.message.payload.point,
+                          colour, "[Spec] " + sender.name, type, age});
+    }
+    return result;
+}
+
 std::optional<std::array<std::uint8_t, 3>> LiveSessionView::instance_model_colour(
         const tactical::TacticalInstance& instance, const std::string& object_id) const {
     const auto faction = model_colour(instance.owner, object_id);
@@ -338,7 +389,8 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::model_colour(const t
                                                                          const std::string& object_id) const {
     if (model_uses_player_colour(player)) return player_colour(player);
     if (const auto type = type_no_colorization_.find(object_id); type != type_no_colorization_.end()) return type->second;
-    const auto faction = ui::faction_colour(faction_colours_, player_faction(player), true);
+    // Land keeps its palette with the silhouettes (see drag_box_colour).
+    const auto faction = ui::faction_colour(land_content_ ? silhouette_settings_ : faction_colours_, player_faction(player), true);
     if (!faction) return std::nullopt;
     return std::array<std::uint8_t, 3>{faction->r, faction->g, faction->b};
 }
@@ -466,8 +518,12 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::land_state(const
         pending.units = {company.entity_id};
         return !view_.command_pending(pending);
     };
-    if (kind == tactical::AbilityKind::spread_out)
-        return cards.state(unit, lookup, commandable, view_.land_content_->abilities);
+    using Kind = tactical::AbilityKind;
+    if (kind == Kind::spread_out || kind == Kind::self_destruct || kind == Kind::untargeted_sticky_bomb
+        || kind == Kind::sticky_bomb || kind == Kind::proximity_mines || kind == Kind::place_remote_bomb
+        || kind == Kind::detonate_remote_bomb || kind == Kind::radioactive_contaminate
+        || kind == Kind::summon || kind == Kind::deploy_troopers)
+        return cards.state(unit, lookup, commandable, view_.land_content_->abilities, kind);
 
     const auto* feed = dynamic_cast<const platform::StandaloneTacticalFeed*>(view_.session_.get());
     if (!feed || view_.outcome_ || view_.view_only() || !view_.battle_participant(view_.player_)
@@ -485,6 +541,11 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::land_state(const
         || kind == tactical::AbilityKind::area_effect_convert)
         return cards.control_state(unit, kind, lookup, controlled, land);
     if (kind == tactical::AbilityKind::force_lightning
+        || kind == tactical::AbilityKind::saber_throw
+        || kind == tactical::AbilityKind::infection
+        || kind == tactical::AbilityKind::area_effect_stun
+        || kind == tactical::AbilityKind::lure || kind == tactical::AbilityKind::berserker
+        || kind == tactical::AbilityKind::flame_thrower
         || kind == tactical::AbilityKind::drain_life || kind == tactical::AbilityKind::stun
         || kind == tactical::AbilityKind::force_telekinesis || kind == tactical::AbilityKind::force_whirlwind)
         return cards.attack_state(unit, kind, lookup, controlled, land, view_.land_content_->abilities);
@@ -533,7 +594,7 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim:
     bool blocked = false;
     std::optional<double> recharge;
     bool running_countdown = false; // WLD-10
-    std::optional<double> active_dial; // AB-05: the largest share of a timed duration left among the units that are on
+    std::optional<double> active_dial; // CBA-05: the largest share of a timed duration left among the units that are on
     // WU-46: the cards and world overlays share this lookup. Visit only this unit's holders;
     // sorted snapshot lookup neither allocates nor scans unrelated units on each drawn frame.
     for (const sim::EntityId holder : holders) {
@@ -1081,10 +1142,7 @@ std::string LiveSessionView::player_faction(const tactical::PlayerId player) con
     // Replays retain faction IDs rather than lobby names; all owners need arrival audio.
     if (!setup_) return {};
     for (const auto& candidate : setup_->players) {
-        if (candidate.player_id != player) continue;
-        for (const std::string_view name : {"Empire", "Rebel", "Underworld"}) {
-            if (battle::faction_id(name) == candidate.faction_id) return std::string(name);
-        }
+        if (candidate.player_id == player) return battle::faction_name(faction_names_, candidate.faction_id);
     }
     return {};
 }

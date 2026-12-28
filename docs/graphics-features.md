@@ -86,7 +86,7 @@ are in data:
 | Particle detail | every particle | 1.0 | none |
 | Mesh detail | Mounted `Default_0`–`Default_3` preset `MeshDetail`, selected by the saved graphics level; project fallback: no hardware-profile match. Missing or malformed data selects 1.0 and emits a load note. Sampled at scene load; runtime changes require a reload. | `Default_3` when no saved level | `--eawr-unit-lod` picks another in unit preview |
 | Environment detail | every decoration | 1.0 | none |
-| Texture detail | full-resolution mips | 0 | none |
+| Texture detail | Mounted `Default_0`–`Default_3` preset `TextureMipLevel`, selected by the saved graphics level or the advanced texture value (ST-V4). Missing or malformed data leaves no mips out. Read at scene load. | 0 at the default level | No hardware-profile match; both sliders are still disabled |
 | Water detail | approximate plane and ribbons, no `TerrainWater` technique | below 0 | No reflection, refraction or bump (fidelity list) |
 | Shader detail | per program, next table | mixed | See below |
 | Shadow detail / soft shadows | Godot directional shadow maps (FP-2 retunes), `--eawr-shadows on/off` | ≈3, different technique | No stencil volumes, screen blur or blob shadows |
@@ -105,8 +105,8 @@ techniques do not count):
 | MeshBumpColorize, RSkinBumpColorize | `sph_t2` DX9: normal map and specular | same (hull bump and specular rendering, [rendering.md](rendering.md#hull-bump-and-specular)) | — |
 | BatchMeshGloss, MeshAlphaGloss, BatchMeshAlpha | `sph_t0` DX8, SPH vertex lighting | same (legacy gloss and alpha shader paths, [rendering.md](rendering.md#dx8-mesh-programs)) | — |
 | Planet | `sph_t3` DX9 | reduced | Atmosphere, city lights and normal map (fidelity list) |
-| TerrainRenderBump | `bump` DX8ATI | no normal or specular | fidelity list |
-| RSkinAdditive(VColor), RSkinAlpha(Gloss), MeshAdditiveVColor, MeshAlphaScroll, MeshAdditiveReflection, TerrainMeshBump/Gloss, MeshShield, Mesh/RSkinOccludedUnit, TerrainClouds, TerrainLava/Ice, BlobStencilMasked, FrameEffect* | various | fail closed with a diagnostic | Not implemented |
+| TerrainRenderBump | `bump` DX8ATI | same with `--eawr-ground-relief on`, else the colour texture under the vertex light ([land-ground-relief.md](behaviour/land-ground-relief.md)) | off by default until its cost is measured |
+| RSkinAdditive(VColor), RSkinAlpha(Gloss), MeshAdditiveVColor, MeshAlphaScroll, MeshShield, Mesh/RSkinOccludedUnit, TerrainClouds, TerrainLava/Ice, BlobStencilMasked, FrameEffect* | various | fail closed with a diagnostic | Not implemented |
 
 ## 3. Forward+ extras
 
@@ -143,10 +143,10 @@ rig capture (C) 1.25/1.45.
 | Record the rig's applied detail settings with each original capture | — | missing | now | A comparison has to know whether bloom, heat and AA were on | 1 IR | 1.14–2.15 | 0.07 | XS |
 | Mesh heat (`MeshHeat`/`RSkinHeat` via the `PrimHeat` adapter) | yes, Default_2+ | partial: `MeshHeat` draws, `RSkinHeat` missing | later (live battle presentation) | Engine heat on moving ships | 1–2 F | 1.35–3.86 | 0.11 | S |
 | Planet `sph_t3` | yes | reduced | later (before battle sign-off) | Space backdrop in M2 | 1–2 F | 1.35–3.86 | 0.11 | S |
-| Unit programs that fail closed (reflect, RSkin additive/alpha, VColor, scroll, FoC `MeshAdditiveReflection`, terrain meshes) | yes | fail closed | later (space-unit data/live battle presentation unit sets) | Count usage per unit set first | 1 R + 3–5 F | 4.79–11.03 | 0.33 | M |
+| Unit programs that fail closed (reflect, RSkin additive/alpha, VColor, scroll) | yes | fail closed | later (space-unit data/live battle presentation unit sets) | Count usage per unit set first | 1 R + 3–5 F | 4.79–11.03 | 0.33 | M |
 | Blob shadows, reinforcement and bombing-run blobs | yes | missing | later (M3) | Land gameplay decals | 1–2 F + 1 R | 2.09–5.24 | 0.15 | S |
 | Water t0 reflection/refraction/bump; lava and ice | yes | approximate | later (M3) | Land maps; on the fidelity list | 2–4 F + 1 C | 3.95–9.17 | 0.27 | S |
-| Terrain bump/spec, `TerrainClouds` shadows, distance fog | yes | missing | later (M3) | On the fidelity list | 2–3 F + 1 C | 3.95–7.24 | 0.23 | S |
+| Terrain bump/spec, `TerrainClouds` shadows (distance fog: drawn, R-FOG-09) | yes | relief and highlight behind a switch; no `TerrainClouds` overlay | measure, then default | On the fidelity list | 2–3 F + 1 C | 3.95–7.24 | 0.23 | S |
 | Occluded-unit silhouettes | yes | done | now | Gameplay readability behind buildings; docs/behaviour/occlusion-silhouettes.md | 1–2 N | 1.98–9.08 | 0.23 | S |
 
 ### (b) Retail options to expose as settings

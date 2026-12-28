@@ -123,6 +123,11 @@ using EnumerateDeviceExtensions = std::int32_t (*)(void* device, const char* lay
         }
         return total;
     };
+    const auto every_heap = [](const MemoryProperties& properties, const std::uint64_t* per_heap) {
+        std::uint64_t total = 0;
+        for (std::uint32_t heap = 0; heap < properties.heap_count && heap < 16; ++heap) total += per_heap[heap];
+        return total;
+    };
     if (auto get2 = reinterpret_cast<GetMemoryProperties2>(get(instance, "vkGetPhysicalDeviceMemoryProperties2"))) {
         MemoryBudget budget{};
         budget.type = memory_budget_type;
@@ -135,7 +140,9 @@ using EnumerateDeviceExtensions = std::int32_t (*)(void* device, const char* lay
             std::uint64_t sizes[16]{};
             for (std::uint32_t heap = 0; heap < properties.properties.heap_count && heap < 16; ++heap)
                 sizes[heap] = properties.properties.heaps[heap].size;
-            if (bytes != 0) return {bytes, "vulkan memory budget", device_local(properties.properties, sizes)};
+            const std::uint64_t taken = device_local(properties.properties, budget.usage);
+            if (bytes != 0) return {bytes, "vulkan memory budget", device_local(properties.properties, sizes), taken,
+                every_heap(properties.properties, budget.usage) - taken};
         }
     }
     if (auto get1 = reinterpret_cast<GetMemoryProperties>(get(instance, "vkGetPhysicalDeviceMemoryProperties"))) {
@@ -146,7 +153,7 @@ using EnumerateDeviceExtensions = std::int32_t (*)(void* device, const char* lay
             sizes[heap] = properties.heaps[heap].size;
         }
         const std::uint64_t bytes = device_local(properties, sizes);
-        if (bytes != 0) return {bytes, "vulkan device-local heaps", bytes};
+        if (bytes != 0) return {bytes, "vulkan device-local heaps", bytes, 0, 0};
     }
     return {0, "vulkan memory properties unavailable"};
 }

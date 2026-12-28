@@ -1,4 +1,5 @@
 #pragma once
+#include "eawr/net/lobby_session.hpp"
 #include "eawr/skirmish/setup.hpp"
 #include "eawr/presentation/ui/lan_lobby.hpp"
 #include "eawr/units/unit_tables.hpp"
@@ -20,6 +21,11 @@ using LanSeatKind = presentation::ui::RowKind;
 [[nodiscard]] core::Result<void> select_lan_seat_kind(skirmish::SetupSelection&, const skirmish::SetupMap&,
     std::uint32_t slot, std::size_t palette_size, LanSeatKind kind,
     sim::tactical::AiLevel level = sim::tactical::AiLevel::normal);
+// The seats a room's list row counts (#4576): the ones that are not open (humans, AI and closed) and all of them.
+struct LanSeatCounts { std::uint32_t filled{}, total{}; };
+// `seats` is what the room offers: the map's rows, or what a campaign room admits. A campaign room fills with its humans only: a faction
+// nobody holds is an AI only from Start on, until then a joiner can take a seat.
+[[nodiscard]] LanSeatCounts lan_seat_counts(const net::LobbySnapshot&, std::uint32_t seats);
 // Changing maps cannot relocate an occupied human/AI row. Open vacancies may disappear.
 [[nodiscard]] bool lan_map_supports_rows(const skirmish::SetupMap&, std::span<const skirmish::LobbySlot>);
 // Local faction rows use the authored dialog bound, independently of command seats.
@@ -46,7 +52,10 @@ struct PreparedSkirmish {
     const std::set<std::string>& additional_types = {},
     scene::ModelPrefetch* prefetch = nullptr, // decode-ahead for unit models
     const std::atomic<bool>* cancel = nullptr, // worker stop flag (the load fails as cancelled)
-    scene::VfsAssetCache::StoreHandle store = {}); // the decoded-model store; null: the mount's (a prepare ahead of Start: its own)
+    scene::VfsAssetCache::StoreHandle store = {}, // the decoded-model store; null: the mount's (a prepare ahead of Start: its own)
+    // SSU-09: the type names the mounted scripts look up, for a caller that may load twice: empty = this load scans and
+    // leaves the result here, filled = this load uses it. Null: the loader scans for itself.
+    std::optional<units::ScriptTypeNames>* script_names = nullptr);
 using skirmish::missing_start_types;
 // The data identity is read beside the default table load (independent inputs; the same bytes as one after the other).
 [[nodiscard]] core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture&, const vfs::Vfs&, const data::Catalog&,

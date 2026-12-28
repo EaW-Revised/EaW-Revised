@@ -34,6 +34,7 @@ import mmap
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,15 +83,16 @@ PLAYER_SUMS = "SHA256SUMS"
 REVISED_LAYER_RELPATH = Path("Revised")
 REVISED_LAYER_MANIFEST = ROOT / "tools/release/revised-layer-manifest.json"
 REVISED_LAYER_README = "The Revised voice and hotkey layer is included and enabled by default."
-# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork 25ce7fc62, MSVC lto=full;
+# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork b6a872469, MSVC lto=full;
 # third_party/godot/README.md), not only report its version. The maintainer-only remote-run tooling keeps pinning the
 # stock official exe for its probes, so the two pins differ on purpose.
-PINNED_GODOT_SHA256 = "9761d8145ef4fba1ef403251927aa803e1ca046b4a5a5dd753293e345d54efcf"
+PINNED_GODOT_SHA256 = "c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d"
 # The Linux x64 player engine, still built from fork commit 5b733a90f (tools/engine_pins.json eawr-5b733a90f-linux-x64, glibc 2.38 floor).
 PINNED_GODOT_SHA256_LINUX = "3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50"
 DEBUG_GUIDE = ROOT / "docs" / "debug-build.md"
 PLAYER_GUIDE = ROOT / "docs" / "player-guide.md"
 IMPORT_TIMEOUT_SECONDS = 180
+IMPORT_OUTPUT_CHARACTERS = 4000  # the end of the import's output in the error message: a Godot error with its stack
 # What a pre-imported project must contain so starting it never writes beside the project.
 PREIMPORT_FILES = (".godot/extension_list.cfg", ".godot/global_script_class_cache.cfg", ".godot/uid_cache.bin")
 # Nothing the game owns may ride along in the player folder.
@@ -213,10 +215,17 @@ def godot_import(godot: Path, project: Path) -> Optional[str]:
 
     The exit code proves nothing (the viewer's host node may stop the run itself); preimport_project checks
     the files. Returns the tail of the output for its error message.
+
+    The output goes to a file: a process that Godot leaves behind keeps a pipe open, and on Windows subprocess.run then
+    waits for it without end, even after its timeout (#9457).
     """
-    result = subprocess.run(export_package.godot_command(godot, "--headless", "--path", str(project), "--import"), capture_output=True,
-                            text=True, timeout=IMPORT_TIMEOUT_SECONDS, check=False)
-    return f"exit {result.returncode}: {(result.stdout + result.stderr)[-400:]}"
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(export_package.godot_command(godot, "--headless", "--path", str(project), "--import"),
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                timeout=IMPORT_TIMEOUT_SECONDS, check=False)
+        output.seek(0)
+        text = output.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return f"exit {result.returncode}: {text[-IMPORT_OUTPUT_CHARACTERS:]}"
 
 
 def is_linux_player(spec: dict) -> bool:
@@ -241,8 +250,7 @@ def validate_linux_viewer(source: Path, expect_commit: Optional[str], floor_file
     GLIBCXX needs (read from the file, not trusted from the manifest) must be within config/linux-player-floor.json.
     """
     import json as _json
-    # Imported here: the public tree has no tools/offload, and the macOS release job packages from it.
-    sys.path.insert(0, str(ROOT / "tools" / "offload"))
+    # Imported here: only the Linux player package needs it.
     import linux_glibc_floor
     manifest_path = source.parent / "manifest.json"
     try:
@@ -549,11 +557,49 @@ MACOS_GODOT_FORK_COMMIT = "5b733a90f"
 
 
 def require_code_signatures(libraries: list[Path]) -> None:
-    """Apple Silicon loads no library without a valid signature; the linker's ad hoc one suffices for this unsigned app."""
+    """Apple Silicon loads no library without a valid signature; the linker's ad hoc one suffices for this app."""
     for library in libraries:
         check = subprocess.run(["codesign", "--verify", str(library)], capture_output=True, text=True, check=False)
         if check.returncode != 0:
             raise ValueError(f"{library.name} has no valid code signature: {(check.stdout + check.stderr).strip()}")
+
+
+FAT_MAGIC = 0xCAFEBABE
+CPU_TYPE_ARM64 = 0x0100000C
+
+
+def write_arm64_engine(universal: Path, target: Path) -> None:
+    """Write the arm64 part of the pinned universal engine: the bytes an Apple Silicon Mac runs, with the linker's signature.
+
+    The Intel part has no signature at all, and macOS checks every part of a program inside an app, so one with it cannot
+    verify. The app is for Apple Silicon only.
+    """
+    with universal.open("rb") as stream:
+        magic, count = struct.unpack(">II", stream.read(8).ljust(8, b"\0"))
+        if magic != FAT_MAGIC:
+            raise ValueError(f"{universal.name} is not a universal program")
+        parts = [struct.unpack(">5I", stream.read(20)) for _ in range(count)]
+        arm64 = [(offset, size) for cpu, _, offset, size, _ in parts if cpu == CPU_TYPE_ARM64]
+        if len(arm64) != 1:
+            raise ValueError(f"{universal.name} has {len(arm64)} arm64 parts, not one")
+        stream.seek(arm64[0][0])
+        data = stream.read(arm64[0][1])
+    if len(data) != arm64[0][1]:
+        raise ValueError(f"{universal.name} is cut off")
+    target.write_bytes(data)
+
+
+def seal_macos_app(app: Path) -> None:
+    """Give the finished app a bundle signature: ad hoc (no Apple identity, no cost), so macOS can name and check it as one app.
+
+    Without --deep, which would sign the engine again: runtime.json records the engine's SHA-256. The seal covers every
+    file of the app, so nothing may change in it afterwards.
+    """
+    for command in (["codesign", "--force", "--sign", "-", str(app)],
+                    ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)]):
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"{' '.join(command[:-1])} failed on {app.name}: {(result.stdout + result.stderr).strip()}")
 
 
 # A player's Mac has only these libraries: a Homebrew libc++, as the root test build links (docs/build.md), is not there.
@@ -561,6 +607,7 @@ MACOS_SYSTEM_LIBRARY_PREFIXES = ("/usr/lib/", "/System/Library/")
 # LSMinimumSystemVersion of the app, and the deployment target its programs are built with.
 MACOS_MINIMUM_VERSION = "14.0"
 MACOS_PLAYER_README = ROOT / "tools/release/readme-macos-app.md"
+MACOS_LOCAL_NETWORK_USAGE = "EAWR finds and connects to the other players' computers on your local network for LAN games."
 
 
 def require_portable_macos_binaries(binaries: list[Path]) -> None:
@@ -599,7 +646,7 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
                       with_mods_manager: bool = False, movie_decoder: Optional[Path] = None,
                       revised_layer: Optional[Path] = None, allow_missing_revised_layer: bool = False,
                       public: bool = False) -> Path:
-    """Build an unsigned Apple Silicon app around the pinned editor and the project.
+    """Build an Apple Silicon app, signed ad hoc only (no Apple Developer ID), around the pinned editor and the project.
 
     With launcher (the native macOS launcher, apps/launcher) the app starts through it: it finds or asks for the game, as on
     the other systems. Its kit folder is Contents/Resources: the project, runtime.json and, with_mods_manager, Revised
@@ -656,7 +703,7 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
         engine = macos / "godot"
-        shutil.copyfile(godot, engine)
+        write_arm64_engine(godot, engine)
         engine.chmod(0o755)
         launch = macos / "EAWR"
         programs = {launch, engine}
@@ -665,8 +712,10 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
             shutil.copyfile(launcher, launch)
             runtime = {"schema": "eawr-player-runtime/1", "variant": "player", "platform": "macos-arm64",
                        "godot_identity": pinned_runtime_identity(engine, MACOS_GODOT_FORK_COMMIT)[0],
-                       "godot_sha256": MACOS_GODOT_SHA256,
-                       "launcher_sha256": sha256_file(launcher), "extension_sha256": sha256_file(extension)}
+                       "godot_sha256": sha256_file(engine),
+                       # As the app's entry the launcher is signed with the app, whose seal covers this file: no hash can hold.
+                       "launcher_sha256": sha256_file(launcher) if with_mods_manager else None,
+                       "extension_sha256": sha256_file(extension)}
             if movie_decoder is not None:
                 runtime["movie_decoder_manifest_sha256"] = sha256_file(movie_decoder / movie_decoder_package.MANIFEST)
             (resources / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -703,7 +752,10 @@ exec "$here/EAWR" --mods "$@"
                             "CFBundleName": "EAWR", "CFBundlePackageType": "APPL",
                             "CFBundleShortVersionString": version.removeprefix("v"), "LSMinimumSystemVersion": MACOS_MINIMUM_VERSION,
                             # The entry may be a shell script, which names no architecture: without this macOS can ask for Rosetta.
-                            "LSArchitecturePriority": ["arm64"]}, stream)
+                            "LSArchitecturePriority": ["arm64"],
+                            # macOS 15 and newer ask before an app connects or broadcasts on the local network (LAN play);
+                            # the question shows this text.
+                            "NSLocalNetworkUsageDescription": MACOS_LOCAL_NETWORK_USAGE}, stream)
         for name in DOCS:
             shutil.copyfile(ROOT / name, resources / name)
         # The app ships the patched engine, so it carries the same pinned licences/ set as every other player.
@@ -731,6 +783,7 @@ exec "$here/EAWR" --mods "$@"
                      and p not in own_images]
         if forbidden:
             raise ValueError(f"macOS app contains forbidden payload: {forbidden[0].name}")
+        seal_macos_app(app)
         stem = archive_stem(version, "macos-arm64")
         archive_path = out / (f"{stem}.zip" if public else f"{stem}-preview.zip")
         top = f"{stem}/" if public else ""
@@ -936,7 +989,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--launcher-artifact", type=Path, help="local pinned manager zip; otherwise GitHub release")
     parser.add_argument("--launcher-pin", type=Path, default=launcher_artifact.DEFAULT_PIN)
     parser.add_argument("--with-mods-manager", action="store_true", help="include the pinned manager and mods service")
-    parser.add_argument("--shader-runtime", type=Path, help="offline verified optional shader DLL package; activation stays off")
+    parser.add_argument("--shader-runtime", type=Path, help="offline verified shader DLL package")
     parser.add_argument("--movie-decoder", type=Path,
                         help="the movie decoder package of this platform (tools/ffmpeg_package/package.py --build) for the player folder "
                              "or the macOS app (with --launcher)")
@@ -1023,8 +1076,13 @@ def main(argv: list[str]) -> int:
                     if player is not None:
                         # The updater's manifest (docs/releasing.md): per-file and archive hashes of the zip just written.
                         print(update_manifest.write(player, args.out, args.version, args.expect_identity, args.channel, manifest_notes))
-                manifest_file = args.out / update_manifest.MANIFEST_NAME
-                sums = write_sums(files + ([manifest_file] if manifest_file.is_file() else []), args.out)
+                    mac_app = next((f for f in files if f.name.endswith("-macos-arm64.zip")), None)
+                    if mac_app is not None:
+                        # Without notes the Mac launcher shows the release body.
+                        print(update_manifest.write_macos(mac_app, args.out, args.version, args.expect_identity, args.channel))
+                # The signing tool carries every listed file into the final folder.
+                manifests = [args.out / name for name in (update_manifest.MANIFEST_NAME, update_manifest.MACOS_MANIFEST_NAME)]
+                sums = write_sums(files + [path for path in manifests if path.is_file()], args.out)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"package_release: {error}", file=sys.stderr)
         return 2

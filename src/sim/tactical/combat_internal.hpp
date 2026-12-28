@@ -19,6 +19,10 @@
 #include <utility>
 #include <vector>
 
+namespace eawr::sim::tactical {
+class LandTerrain;
+}
+
 namespace eawr::sim::tactical::detail {
 
 [[nodiscard]] std::optional<math::Vec3> lead_history(math::Vec3 now, math::Vec3 previous,
@@ -76,6 +80,7 @@ struct CombatUnit {
     const DurabilityState* durability{};
     const CombatState* combat{};
     bool hold_fire{};             // Lua Prevent_All_Fire: none of its weapons fire
+    bool unpowered{};             // BP-01: needs base power and its player has none
     // WTA-21: Lua Set_Targeting_Priorities replaced the type's priority set with this index in CombatTable::priority_sets.
     std::optional<std::uint32_t> priority_override{};
     [[nodiscard]] std::optional<std::uint32_t> priority_set() const noexcept {
@@ -128,6 +133,7 @@ struct CombatUnit {
     bool ion_armed{};
     EntityId ion_target{};
     std::uint32_t ion_target_hardpoint{no_hardpoint};
+    bool in_duel{}; // LR7-07: target exclusion without projectile immunity
     bool in_limbo{}; // WAD-11: hidden hyperspace arrivals are absent from blast admission
     bool fires_from_garrison{}; // LG-MUZZLE: a contained land member uses the host origin.
     // T-08: a space object with no locomotor state: no space locomotor, no tactical super weapon behaviour, not a
@@ -139,6 +145,8 @@ struct CombatUnit {
     bool ship_formation{};
     bool in_nebula{};
     const CombatUnit* barrage_point{}; // WLAB-35, transient marker owned by the land combat step
+    bool barrage_turning{}; // the marker can drive the turret before the body is planted
+    bool barrage_pivot{}; // stationary articulated turn, eligible for turret tracking fire
     std::optional<bool> allow_target_diminishing_firepower{};
     bool alternate_projectile{}; // WLAB-19/71, object weapon only
     EntityId barrage_target{};
@@ -152,6 +160,8 @@ struct CombatUnit {
     bool squadron_formation{};
     std::uint32_t formation_hardpoint{no_hardpoint};
     bool sensor_jammed{}; // WPJ-10: supplied by the recipient-stamping owner
+    bool sensor_stamped{}; // WHE-32: a jammer reached it this frame
+    bool sensor_stamp_held{}; // FC-78: an earlier frame's stamp still counts
     bool stealth_on{};        // WST-10: its own cloak is on: no target scans (R-05)
     // POF-02: Lua Prevent_Opportunity_Fire marks it: it scans for no target of its own and no scan picks it.
     bool opportunity_fire_prevented{};
@@ -165,6 +175,9 @@ struct CombatUnit {
     // WWP-21: only a specialized formation-team locomotor supplies ideal
     // geometry. Ordinary space team movement leaves this absent (A-07).
     std::optional<TargetFootprint> formation_footprint{};
+    // LC-29: the squad position of a land soldier whose squad moves in formation. Its squad attacks and is attacked
+    // from there: reach is one answer for the whole squad (land_in_reach).
+    std::optional<math::Vec3> squad_position{};
 
     // LC-31. Snapshot the physical form, never the requested modal slot.
     enum class FireForm { mobile, changing, deployed };
@@ -212,12 +225,23 @@ struct CombatWorld {
     // One player's units whose boxes touch the box of `half` about `centre`, in collection order
     // (CO-03); without trees, the index's ascending-ID order.
     [[nodiscard]] std::vector<EntityId> candidates(const math::Vec3& centre, math::Fixed half, PlayerId owner) const;
+    // The same into `out`, whose memory a caller can keep.
+    void candidates(const math::Vec3& centre, math::Fixed half, PlayerId owner, std::vector<EntityId>& out) const;
     const MotionTable* motion{}; // WSQ-45 / AV-05: canonical hard extents, including custom overrides
     const std::map<EntityId, EntityId>* craft_containers{}; // immutable existing membership index for this tick
+    const LandTerrain* land_terrain{}; // RFL-17: what a land rocket's path follows; null in space
     ProjectileDefenceRegistry projectile_defences;
+    std::uint32_t sensor_jam_frames{1}; // FC-78: AbilityTable's; 0 never jams
     std::vector<EntityId> static_projectile_defences; // creation registrations, including inactive declared shields
     // Frozen space rosters only. Indexed by units slot, with teams.size() for nonmembers.
     std::vector<std::size_t> unit_team_slots{};
+    // LC-29: a land world. Object weapons fire on the squad's reach (land_in_reach), without a range test per soldier.
+    bool squad_reach{};
+    // WLEN-19: what a shot's scatter is multiplied by, by ShotCategory; empty: no weather is in force. The immune
+    // owners (WLEN-17) shoot as in clear weather.
+    std::optional<std::array<math::Fixed, shot_category_count>> weather_scatter{};
+    std::vector<PlayerId> weather_immune{};
+    math::Fixed squad_spread{}; // no soldier stands farther from its squad position, for the scan's broad phase
 };
 
 // R-09 / LC-28: a scanner's priority for `target` through its resolved set (lower wins); a scanner without a
@@ -308,6 +332,15 @@ struct FormationAttackContext {
 // HardPoints order on a tie), else null.
 [[nodiscard]] const TargetHardpoint* nearest_hardpoint(const CombatUnit& target, const math::Vec3& reference);
 
+// UA-05/WWP-17: where an object turret of a body at `transform` has to point for `target`, in degrees from its bind pose,
+// and whether its authored extents admit that.
+struct ObjectTurretPose {
+    math::Fixed yaw{}, pitch{};
+    bool yaw_admitted{}, pitch_admitted{};
+};
+[[nodiscard]] core::Result<ObjectTurretPose> object_turret_pose(const ManualTurretProfile& turret,
+    const math::Mat3x4& transform, const CombatUnit& target);
+
 // WCC-18: the best hardpoint of `target` for an attacker of type `attacker` at `from`, else null.
 // With a priority set: the standing destroyable hardpoints (targetable or not) not excluded by the
 // set, lowest rank first, then strictly nearer, then first in HardPoints order. Without a set (or
@@ -348,7 +381,33 @@ struct FormationAttackContext {
     const CombatUnit& shooter, const CombatUnit* target);
 [[nodiscard]] core::Result<math::Fixed> target_attack_distance(const MotionTable* motion, const CombatUnit& target,
     math::Vec3 from, math::Fixed distance, bool hardpoint_aim);
+// LC-31 (debug build): how near a centre aim is too close on land: `minimum` plus the target's front half size (X). The side
+// one (Y) counts only while `from` is within 0.7071 units of exactly side on: unlike the attack distance above, this test
+// compares the offset along the target's facing, not its share of the distance.
+struct TargetMinimumReach {
+    math::Fixed closest{}; // from where the attacker stands
+    math::Fixed widest{};  // with the larger half size, whatever the side
+};
+[[nodiscard]] core::Result<TargetMinimumReach> target_minimum_reach(const MotionTable* motion, const CombatUnit& target,
+    math::Vec3 from, math::Fixed minimum);
 [[nodiscard]] bool has_aim_hardpoint(const CombatUnit& target) noexcept;
+// LC-29 (debug build): the one reach test of land targeting, planar. A target whose squad moves in formation is measured
+// to its squad position, `distance` plus 10; one with a hardpoint to aim at (the ordered one while it stands, else the
+// attacker's best) to that hardpoint, plus the soft radius; any other to its position, plus the hard extent facing `from`.
+// A body gun that throws grenades has no use for `distance`: an arc from `from` itself, not from its muzzle, has to reach
+// the point aimed at (WPJ-43). `gun` is the gun that asks; without one the attacker's first body gun answers.
+inline constexpr math::Fixed land_squad_reach_margin = math::Fixed::from_raw(10 * math::Fixed::scale);
+[[nodiscard]] core::Result<bool> land_in_reach(const CombatTable* table, const MotionTable* motion,
+    const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from, math::Fixed distance,
+    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override = std::nullopt,
+    const WeaponProfile* gun = nullptr);
+// Whether that body gun throws grenades.
+[[nodiscard]] bool land_throws_grenades(const CombatProfile* attacker) noexcept;
+// How far from the target a walk into that reach may be planned: `distance`, cut back until a grenade gun has an arc and
+// then two tenths more to brake in.
+[[nodiscard]] core::Result<math::Fixed> land_approach_distance(const CombatTable* table, const MotionTable* motion,
+    const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from, math::Fixed distance,
+    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override = std::nullopt);
 
 // One projectile's flight for one frame (docs/behaviour/space-damage.md DG-30 to DG-34): the
 // segment it flies this frame, the first eligible hostile unit in collection order,
@@ -367,6 +426,10 @@ struct ProjectileStep {
     ProjectileExpiryReason expiry_reason{ProjectileExpiryReason::none};
     std::optional<core::Diagnostic> path_diagnostic; // RFL-09, ordered and noncanonical
 };
+// WPJ-44: a sticking grenade's frame after its flight's contact: it stays where it touched, on the unit it hit or the ground.
+[[nodiscard]] core::Result<ProjectileStep> stick_projectile(const CombatWorld& world, ProjectileStep flight);
+// WPJ-44: the frame of a stuck one: it moves with its host. A host that is gone leaves it where it was.
+[[nodiscard]] core::Result<ProjectileStep> hold_stuck_projectile(const CombatWorld& world, const Projectile& projectile);
 // #636: a worker's candidate buffers, reused from one projectile to the next.
 struct ProjectileScratch {
     std::uint64_t defence_inspected{}, defence_candidates{};
@@ -374,6 +437,10 @@ struct ProjectileScratch {
     std::vector<std::uint32_t> near;       // immutable unit positions in hostile-player/ray order
     std::uint64_t candidate_count{};       // the work done so far (TacticalTick's counters)
     std::uint64_t exact_count{};
+    // What this partition's flights leave for the ordered commit, reset by each projectile phase.
+    bool detonation_due{};                 // a shot with a blast or a combat modifier ended
+    bool path_diagnostic{};                // RFL-09: a flight carries a message
+    std::optional<std::pair<std::size_t, core::Diagnostic>> error{}; // the first flight that failed, by its position
 };
 [[nodiscard]] core::Result<ProjectileStep> step_projectile(
     const CombatWorld& world, const Projectile& projectile, ProjectileScratch& scratch,

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "eawr/core/heap_optional.hpp"
+#include "eawr/core/interned_string.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/load_note.hpp"
 #include "eawr/sim/math/fixed.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,30 +26,33 @@ enum class SchemaStatus : std::uint8_t { known, deprecated, unknown };
 enum class MergeMode : std::uint8_t { replace, merge, ignored };
 enum class ValueProvenance : std::uint8_t { own, inherited, added, overridden, merged };
 
+// The three strings repeat on every node and attribute of a file, so they are shared handles (one pool entry per
+// distinct value); they read as const std::string.
 struct SourceLocation {
-    std::string logical_path;
-    std::string source_id;
-    std::string layer_id;
+    core::InternedString logical_path;
+    core::InternedString source_id;
+    core::InternedString layer_id;
     std::uint64_t line{1};
     std::uint64_t column{1};
 };
 
+// `schema_ref` points into the built-in schema table (static text), empty when the schema does not name the tag.
 struct XmlAttribute {
-    std::string name;
+    core::InternedString name;
     std::string value;
     SourceLocation source;
     SchemaStatus schema_status{SchemaStatus::unknown};
-    std::optional<std::string> schema_ref;
+    std::string_view schema_ref;
 };
 
 struct XmlNode {
-    std::string name;
+    core::InternedString name;
     std::string raw_text;
     std::vector<XmlAttribute> attributes;
     std::vector<XmlNode> children;
     SourceLocation source;
     SchemaStatus schema_status{SchemaStatus::unknown};
-    std::optional<std::string> schema_ref;
+    std::string_view schema_ref;
     MergeMode merge_mode{MergeMode::replace};
     bool multiple_allowed{false};
 };
@@ -63,6 +68,15 @@ struct Definition {
     bool active{true};
     bool winner{false};
     bool namespace_winner{false}; // strongest definition within category
+
+    // ML-27: only repeated base lists need a derived value. The root keeps every
+    // authored occurrence for inspection, source diagnostics and later edits.
+    struct JoinedBehaviorList {
+        std::size_t last_child;
+        XmlNode value;
+    };
+    std::vector<JoinedBehaviorList> joined_behavior_lists{};
+    [[nodiscard]] const JoinedBehaviorList* joined_behavior_list(std::string_view tag) const noexcept;
 };
 
 // ML-24: the real value a blank or `TBD` occurrence leaves in place.
@@ -76,7 +90,7 @@ struct EffectiveValue {
     ValueProvenance provenance{ValueProvenance::own};
     std::string source_object_id;
     // HeapOptional, not std::optional: most values displace nothing and inherit no placeholder value, and an inline
-    // optional reserved a whole XmlNode (280 B) and an InheritedValue (320 B) in every record of every resolved object.
+    // optional reserved a whole XmlNode and a whole InheritedValue in every record of every resolved object.
     core::HeapOptional<XmlNode> displaced_value;
     // Set when `value` is a placeholder over an earlier real occurrence in the chain.
     core::HeapOptional<InheritedValue> inherited_real;
@@ -167,6 +181,11 @@ struct LoadOptions {
     // start does not (#5197). Off: those records keep parsed=false and say so in their outcome; registry files, the
     // definitions and every load health count are unchanged.
     bool parse_unregistered_xml{true};
+    // Threads that read, hash and parse the registry includes, the calling one included; 0 = by processor count, 1 = no
+    // helper threads. The result does not depend on it: definitions are merged on the calling thread in registry order.
+    unsigned xml_threads{0};
+    // Also read several files at the same time. Only for game data on a solid-state disk; a spinning disk loses with it.
+    bool parallel_reads{false};
 };
 
 // One changed value for with_overrides (the tag perturbation check, docs/tag-applied-check.md).
@@ -178,6 +197,12 @@ struct ValueOverride {
     std::string object_id;
     std::string tag;
     std::vector<std::string> values;
+};
+
+// One object the catalog held resolved, as it was asked for: without a category, by name alone.
+struct ResolvedId {
+    std::string object_id;
+    std::optional<Category> category;
 };
 
 class Catalog final {
@@ -203,9 +228,23 @@ public:
     // a deep copy of every object with resolve(). The object stays valid after release_resolved_objects().
     [[nodiscard]] core::Result<std::shared_ptr<const EffectiveObject>> resolve_shared(
         std::string_view object_id, Category category) const;
+    // For each of `tags` the raw text that value(tag) of the resolved object holds, nullopt where the object lacks the tag,
+    // read along the variant chain without making and keeping the object: for passes over the whole catalog that look at a
+    // few tags. False when the object does not resolve. Records nothing for the tag trace.
+    [[nodiscard]] bool read_texts(std::string_view object_id, Category category, std::span<const std::string_view> tags,
+        std::span<std::optional<std::string>> texts) const;
     // Drop memoized resolve() results shared by this catalog's copies. Neither
     // definitions nor already returned values depend on this storage.
-    void release_resolved_objects() const;
+    // `dropped` receives what was held, for remake_resolved_objects().
+    void release_resolved_objects(std::vector<ResolvedId>* dropped = nullptr) const;
+    // How often the memoized results were dropped: what a rebuild is valid for.
+    [[nodiscard]] std::uint64_t resolved_trims() const;
+    // Resolves and keeps these objects again, on the caller's thread. For a worker that runs before the next load asks for
+    // them; records nothing for the tag trace. Ends early once `stop` is set, without memory, and at the next drop: `trims`
+    // is resolved_trims() of the moment the rebuild was decided on, and nothing is kept after a later one. `before_keep` is
+    // for tests: it runs between making an object and keeping it.
+    void remake_resolved_objects(std::span<const ResolvedId> objects, std::uint64_t trims, const std::atomic<bool>& stop,
+        void (*before_keep)() = nullptr) const;
     [[nodiscard]] core::Result<TypeMemberFlags> member_flags(std::string_view object_id) const;
     // Roster slots the member-marking pass skipped because their name resolves to no object, in discovery order.
     [[nodiscard]] const std::vector<MemberRosterNote>& member_roster_notes() const noexcept;
@@ -220,8 +259,16 @@ private:
     struct Overlay;
     explicit Catalog(std::shared_ptr<Impl> impl);
     [[nodiscard]] const Definition& definition_at(std::size_t index) const noexcept;
+    // The definitions an object is made of and their names, derived to root base: what resolve_in() merges and read_texts()
+    // reads. The error when the object does not resolve.
+    [[nodiscard]] std::optional<core::Diagnostic> object_chain(std::string_view object_id, std::optional<Category> category,
+        std::vector<const Definition*>& chain, std::vector<std::string>& chain_names) const;
+    struct Rebuild {
+        std::uint64_t trims;
+        void (*before_keep)();
+    };
     [[nodiscard]] core::Result<std::shared_ptr<const EffectiveObject>> resolve_in(std::string_view object_id,
-        std::optional<Category> category) const;
+        std::optional<Category> category, const Rebuild* rebuild = nullptr) const;
     std::shared_ptr<Impl> impl_;
     std::shared_ptr<const Overlay> overlay_; // with_overrides: replaced definitions over a shared load
     friend struct LoadResult;

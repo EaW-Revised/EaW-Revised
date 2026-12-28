@@ -82,7 +82,7 @@ inline core::Result<void> land_hunt_service(const auto& session, LandSession& la
         const auto range = partition_range(partition, squads.size());
         for (auto i = range.begin; i < range.end; ++i) {
             const auto* leader = leaders[i];
-            if (!leader || leader->gates.animation_prevents_movement) continue;
+            if (!leader || land.duel(leader->object) || leader->gates.animation_prevents_movement) continue;
             // LC-83: the final stop signal can be absent even after braking.
             const bool at_rest = leader->profile.walk_transition && leader->state == LandWalkState::stopping
                 && leader->speed == Fixed{} && !leader->gates.stop_point && !leader->gates.stop_almost_finished;

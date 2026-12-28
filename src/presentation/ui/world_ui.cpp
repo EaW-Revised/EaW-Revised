@@ -135,6 +135,10 @@ std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, co
     return std::nullopt;
 }
 
+std::string_view stock_space_ring_texture(const std::string_view material) noexcept {
+    return core::iequals(material, "Selection_Empire_Space") ? "i_selection_empire" : "i_selection_rebel";
+}
+
 std::optional<float> selection_circle_side(const float select_box_scale, const float scale_factor) noexcept {
     // WU-02: no blob unless Select_Box_Scale is positive.
     if (!(select_box_scale > 0.0F) || !std::isfinite(select_box_scale) || !std::isfinite(scale_factor)) return std::nullopt;
@@ -259,6 +263,24 @@ std::vector<LandBarGroup> land_bar_groups(const std::span<const BattleUnit> visi
         groups[found->second].slots.push_back(slot);
     }
     return groups;
+}
+
+std::vector<BarCandidate> bar_candidates(const std::span<const BattleUnit> visible, const Selection& selection,
+                                         const std::optional<std::size_t> hovered) {
+    std::vector<BarCandidate> candidates;
+    const auto add = [&](const std::size_t slot) {
+        const BattleUnit& unit = visible[slot];
+        const sim::EntityId entity = unit.part != sim::invalid_entity_id ? unit.part : unit.entity;
+        if (std::none_of(candidates.begin(), candidates.end(), [entity](const BarCandidate& c) { return c.entity == entity; }))
+            candidates.push_back({slot, entity});
+    };
+    if (hovered && *hovered < visible.size()) add(*hovered);
+    for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+        const BattleUnit& unit = visible[slot];
+        const bool selected = unit.part == sim::invalid_entity_id && selection.contains(unit.entity);
+        if (bar_candidate(false, selected)) add(slot);
+    }
+    return candidates;
 }
 
 float bar_anchor_lift(const std::array<float, 3>& half_extent, const std::array<float, 3>& camera_up,

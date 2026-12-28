@@ -67,6 +67,12 @@ inline constexpr bool renormalize_normal_chains = false;
 // average (floor halving, as the level sizes themselves do).
 bool extend_mip_chain(Texture& texture, ChainKind kind);
 
+// For a caller that cannot wait for extend_mip_chain (tens of milliseconds for a large texture): notes in the source which
+// chain the texture is to get, for a worker to make later, and gives the texture an identity of its own. The levels stay as
+// they are. False, with nothing noted, when extend_mip_chain would add no level, and for power_of_two_colour, which changes
+// the top level itself.
+bool want_mip_chain(Texture& texture, ChainKind kind) noexcept;
+
 // Bytes extend_mip_chain would add (0 when it does not apply).
 [[nodiscard]] std::uint64_t mip_chain_added_bytes(const Texture& texture) noexcept;
 

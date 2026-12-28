@@ -10,10 +10,16 @@ namespace eawr::presentation::shader_source {
 inline constexpr std::uint32_t schema_version = 1;
 struct Limits {
     std::size_t bytes{16U * 1024U * 1024U}, tokens{262144}, nesting{64}, nodes{65536};
+    // SFX-08. Beside each: the largest value in the stock game and the 17 mods checked on 2026-12-25. `nodes` also counts the
+    // sampler states that references copy (160).
+    std::size_t stages{256}; // 6; checked before the first stage is compiled
+    std::size_t name{256};   // 36 characters, of any identifier
 };
 struct Location {
-    std::string logical;
+    // One shared text per input file: every token and graph node of that file points at it.
+    std::shared_ptr<const std::string> path;
     std::optional<std::uint32_t> line, column;
+    [[nodiscard]] std::string_view logical() const noexcept { return path ? std::string_view(*path) : std::string_view{}; }
 };
 enum class Failure { syntax, unsupported, budget, stage_compile, descriptor, selection, opted_out };
 struct Diagnostic {

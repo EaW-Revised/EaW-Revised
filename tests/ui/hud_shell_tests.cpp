@@ -6,6 +6,7 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/retail_values.hpp"
+#include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/hud_flytext.hpp"
@@ -424,6 +425,9 @@ void shell_parts() {
     expect(ui::shell_blend("MeshAlphaGloss.fx") == ui::ShellBlend::alpha && ui::shell_blend("meshalpha.fx") == ui::ShellBlend::alpha
                && ui::shell_blend("MeshAdditive.fx") == ui::ShellBlend::additive && !ui::shell_blend("other.fx"),
            "a mod shell's MeshAlphaGloss panels blend by alpha like MeshAlpha; unknown shaders draw nothing");
+    expect(ui::shell_blend("MeshAlpha.fxo") == ui::ShellBlend::alpha && ui::shell_blend("MeshAdditive.fxo") == ui::ShellBlend::additive
+               && !ui::shell_blend("other.fxo"),
+           "a shell mesh's compiled effect name blends like its source name");
     expect(ui::shell_blend("MeshGloss.fx") == ui::ShellBlend::opaque && ui::shell_blend("meshgloss.fx") == ui::ShellBlend::opaque,
            "a MeshGloss mesh (the advanced-map backdrop) draws opaque: its alpha is a gloss mask, not transparency");
     expect(rebel.meshes[1].texture == "face_rebel.tga" && rebel.meshes[1].triangles.size() == 2U,
@@ -535,6 +539,16 @@ void shell_parts() {
     expect(still_mesh && still_mesh->uv_scroll_rate[0] == 0.0F && still_mesh->uv_scroll_rate[1] == 0.0F,
            "a MeshAlphaScroll mesh without an authored rate keeps the effect initializer (0, 0)");
     expect(ui::shell_uv_scroll(scroll_anchor) == (std::array<float, 2>{0.0F, 0.25F}), "shell_uv_scroll reads the anchor");
+    expect(scroll_mesh && scroll_mesh->scrolls() && flat_mesh && !flat_mesh->scrolls(), "only a mesh with a rate scrolls");
+    // #9883: art drawn without the scroll material moves its first UV itself; a repeating texture needs only the fraction.
+    const auto moved = ui::scrolled_shell_uv({0.125F, 0.5F}, {0.0F, 0.25F}, 7.0);
+    expect(moved.x == 0.125F && moved.y == 1.25F, "HCB-M1: V moves by time x rate, less whole turns, and U stays");
+    expect(ui::scrolled_shell_uv({0.125F, 0.5F}, {-0.5F, 0.0F}, 1.0).x == -0.375F, "HCB-M1: a negative rate moves back");
+    const auto still_uv = ui::scrolled_shell_uv({0.125F, 0.5F}, {0.0F, 0.0F}, 12345.678);
+    expect(still_uv.x == 0.125F && still_uv.y == 0.5F, "HCB-M1: a mesh without a rate keeps its authored UV exactly");
+    expect(ui::advance_shell_effect_time(1.0, 0.5) == 1.5 && ui::advance_shell_effect_time(1.0, -0.5) == 1.0
+               && std::abs(ui::advance_shell_effect_time(28799.0, 3.0) - 2.0) < 1.0e-6,
+           "HCB-M5: the HUD effect clock runs forward and wraps at 28800 s");
 
     for (const auto* text : {"empire", "Rebel", "UNDERWORLD"}) expect(ui::hud_faction_from(text).has_value(), "factions parse");
     expect(!ui::hud_faction_from("pirate"), "an unknown faction is refused");
@@ -557,6 +571,13 @@ void allegiance_emblem_indices() {
     expect(ui::allegiance_emblem_index("Rebel", mod) == 4, "a retail name that is no longer a side is entry 4");
     expect(ui::allegiance_emblem_index("Mandalore", mod) == 4, "an extra faction is entry 4");
     // A missing side name matches no faction, not the empty string.
+    // #9163: the technology readout follows the configured corrupt side, not the retail name.
+    expect(ui::hides_technology("Underworld", retail) && !ui::hides_technology("Rebel", retail) && !ui::hides_technology("Hutts", retail),
+        "WGUI-35: only the Consortium hides technology in stock data");
+    expect(ui::hides_technology("CARTEL", mod) && !ui::hides_technology("Underworld", mod) && !ui::hides_technology("Mandalore", mod),
+        "WGUI-35: a renamed corrupt side hides technology, a mod's own extra faction shows it");
+    expect(ui::hides_technology("underworld", ui::SideNames{}) && !ui::hides_technology("", ui::SideNames{}),
+        "WGUI-35: data without a corrupt side name keeps the retail name");
     expect(ui::allegiance_emblem_index("", ui::SideNames{}) == 4, "empty names match nothing");
     expect(ui::allegiance_emblem_index("Rebel", ui::SideNames{"", "Empire", ""}) == 4, "an unset good side is not Rebel");
 }
@@ -785,11 +806,11 @@ void planet_names() {
     const auto authored = bar_for(true);
     expect(authored.buttons.size() == 1 && authored.buttons[0].icon == "overridden-ability.tga"
         && authored.marks.size() == 1 && authored.marks[0].icon == "overridden-ability.tga",
-        "AB-04: authored icon reaches both the button and mark");
+        "CBA-04: authored icon reaches both the button and mark");
     const auto missing = bar_for(false);
     expect(missing.buttons.size() == 1 && missing.buttons[0].icon == ui::ability_icon(kind)
         && missing.marks.size() == 1 && missing.marks[0].icon == ui::ability_icon(kind),
-        "AB-04: missing authored art falls back for button and mark");
+        "CBA-04: missing authored art falls back for button and mark");
     const auto cycle = ui::ability_card_looks("CycleA", ui::ability_index("POWER_TO_WEAPONS"), objects, &text.value());
     expect(cycle.name.empty() && cycle.description.empty() && cycle.icon.empty(),
         "cyclic squadron ability roster terminates without an encyclopedia");
@@ -844,7 +865,9 @@ void reinforcement_panes() {
     for (std::size_t rows = 0; rows < 5; ++rows)
         shell.add(anchor("pool_ALT" + std::to_string(rows), {0, -100, 194, 100},
                          "MeshAlpha.fx", "panel.tga", true));
-    shell.add(anchor("frame", {0, -100, 5, 100}, "MeshAlpha.fx", "frame.tga", true));
+    auto frame = anchor("frame", {0, -100, 5, 100}, "MeshAlphaScroll.fx", "frame.tga", true);
+    frame.uv_scroll_rate = {0.0F, 0.25F};
+    shell.add(frame);
     shell.add(anchor("r_close", {50, -280, 100, 20}));
     const std::string xml = R"(<CommandBarComponents><CommandBarComponent Name="r_close">
 <Type>TextButton</Type><Icon_Texture_Name>normal.tga</Icon_Texture_Name>
@@ -870,6 +893,8 @@ void reinforcement_panes() {
                    && pane.meshes[rows][0].name == "pool_ALT" + std::to_string(rows)
                    && pane.meshes[rows][1].name == "frame",
                "PU-67: each row count chooses only its own background and shared frame");
+        expect(!pane.meshes[rows][0].scrolls() && pane.meshes[rows][1].uv_scroll_rate == (std::array<float, 2>{0.0F, 0.25F}),
+               "HCB-M1: the pane keeps a MeshAlphaScroll mesh's rate");
     }
     expect(pane.close_label == "Fermer" && pane.close_text_key == "TEXT_BUTTON_CLOSE",
            "PU-72: the close label is resolved from the supplied database, not an English literal");
@@ -885,6 +910,40 @@ void reinforcement_panes() {
     const auto missing = ui::reinforce_pane(shell, catalog);
     expect(missing.close_label.empty() && missing.diagnostics.size() == pane.diagnostics.size() + 1,
            "a missing database diagnoses the absent label without substituting hardcoded text");
+}
+
+// HCB-65/78 (#9082): the production panel's texts draw in their components' fonts, faceless ones in the GameConstants defaults.
+void production_fonts() {
+    const std::string xml = R"(<CommandBarComponents>
+<CommandBarComponent Name="tqueue00"><Type>TextButton</Type><Font_Name>Queue Face</Font_Name><Font_Point_Size>11</Font_Point_Size></CommandBarComponent>
+<CommandBarComponent Name="tqueue05"><Type>TextButton</Type></CommandBarComponent>
+<CommandBarComponent Name="r_0000"><Type>TextButton</Type><Font_Name>Pool Face</Font_Name><Font_Point_Size>8</Font_Point_Size></CommandBarComponent>
+<CommandBarComponent Name="population"><Type>Text</Type></CommandBarComponent>
+<CommandBarComponent Name="r_close"><Type>TextButton</Type><Font_Name>Close Face</Font_Name><Font_Point_Size>9</Font_Point_Size></CommandBarComponent>
+</CommandBarComponents>)";
+    data::ui::CommandBarCatalog catalog;
+    std::vector<core::Diagnostic> diagnostics;
+    vfs::AssetRecord record;
+    record.canonical_path = "data/xml/commandbarcomponents.xml";
+    expect(data::ui::parse_command_bar_components(std::as_bytes(std::span(xml.data(), xml.size())), record, catalog, diagnostics)
+               .has_value(), "production font fixture parses");
+    ui::BattleMessageLooks looks;
+    looks.command_bar_font = "Bar Face"; looks.command_bar_font_size = 5;
+    looks.text_button_font = "Button Face"; looks.text_button_font_size = 12;
+    std::vector<ui::HudQueueSlot> queue(2);
+    queue[0].button.name = "tqueue00"; queue[1].button.name = "tqueue05";
+    ui::apply_production_fonts(queue, catalog, looks);
+    expect(queue[0].face == "Queue Face" && queue[0].point_size == 11, "a queue slot's percentage takes its component's font");
+    expect(queue[1].face == "Button Face" && queue[1].point_size == 12, "a faceless queue slot takes the text button default");
+    ui::HudReinforcePane pane;
+    pane.slots.emplace_back().name = "r_0000";
+    pane.population.emplace().text.name = "population";
+    pane.close_text.emplace().text.name = "r_close";
+    ui::apply_production_fonts(pane, catalog, looks);
+    expect(pane.slot_face == "Pool Face" && pane.slot_point_size == 8, "the pool counts take the pool slot's font");
+    expect(pane.population->text.face == "Bar Face" && pane.population->text.point_size == 5,
+           "a faceless population text takes the command bar default");
+    expect(pane.close_text->text.face == "Close Face" && pane.close_text->text.point_size == 9, "the close label keeps its font");
 }
 
 // GHUD-S52: the retail focused organize shell holds one land_art panel per stock terrain index.
@@ -1373,6 +1432,34 @@ void hud_shell_contracts() {
         expect(!both.wanted() && both.visible() && both.slide_seconds() == 0.5, "overlap: the script's Out then lowers over the script's seconds");
         run(both, 0.6);
         expect(both.progress() == 0.0F, "overlap: and the bands are gone when it ends");
+
+        // TSC-16: a script that ends a cinematic takes the bands off whoever asked for them, over half a second.
+        for (const bool camera_too : {false, true}) {
+            ui::CinematicBands ended;
+            ended.request_script(true, 0.0);
+            if (camera_too) ended.set_movie(true);
+            ended.set_movie(false); // the camera goes first, as the viewer ends it
+            ended.release(ui::movie_letterbox_slide_seconds);
+            expect(!ended.wanted() && !ended.script() && ended.progress() == 1.0F, "TSC-16: the GUI is back at once and the bands still stand");
+            run(ended, 0.25);
+            expect(near(ended.progress(), 0.5, 0.02), "TSC-16: the bands are half out after a quarter second");
+            run(ended, 0.27);
+            expect(ended.progress() == 0.0F && !ended.visible(), "TSC-16: and gone after half a second");
+        }
+        ui::CinematicBands paused;
+        paused.request_script(true, 0.0);
+        paused.release(0.0);
+        expect(!paused.visible(), "TSC-16: a release at once leaves no band");
+        ui::CinematicBands leaving;
+        leaving.request_script(true, 0.0);
+        leaving.request_script(false, 2.0);
+        leaving.release(0.5);
+        expect(leaving.slide_seconds() == 2.0 && leaving.progress() == 1.0F, "TSC-16: bands already on their way out keep their slide");
+        ui::CinematicBands again;
+        again.request_script(true, 0.0);
+        again.release(0.5);
+        again.request_script(true, 0.0);
+        expect(again.wanted() && again.progress() == 1.0F, "TSC-16: a Letter_Box_In after the end puts the bands back");
     }
     {
         // TSC-11: a tactical script's screen fade. Fade_Screen_Out(t) goes clear to opaque over t seconds, Fade_Screen_In(t) opaque
@@ -1432,13 +1519,13 @@ void hud_shell_contracts() {
         && tech_shell.tactical_tech->text.point_size == 8 && tech_shell.tactical_tech->left_justified
         && tech_shell.tactical_tech->origin.x == 64 && tech_shell.tactical_tech->text_offset.y == -2,
         "HCB-61: tactical tech uses authored font, origin, offset and left justification");
-    expect(ui::tactical_tech_text("Technologie", {4, ui::HudFaction::rebel, false, true}) == "Technologie 4",
+    expect(ui::tactical_tech_text("Technologie", {4, false, false, true}) == "Technologie 4",
         "HCB-61: campaign tech uses the supplied localized label and displayed level");
-    expect(ui::tactical_tech_text("Tech", {3, ui::HudFaction::empire, true, true}).empty(),
+    expect(ui::tactical_tech_text("Tech", {3, false, true, true}).empty(),
         "HCB-61: multiplayer space hides tech");
-    expect(ui::tactical_tech_text("Tech", {3, ui::HudFaction::underworld, false, true}).empty(),
+    expect(ui::tactical_tech_text("Tech", {3, true, false, true}).empty(),
         "HCB-61: Consortium campaign hides tech");
-    expect(ui::tactical_tech_text("Tech", {3, ui::HudFaction::underworld, true, false}) == "Tech 3",
+    expect(ui::tactical_tech_text("Tech", {3, true, true, false}) == "Tech 3",
         "HCB-61: multiplayer land retains tech for Consortium");
     expect(tech_shell.reinforcement_counter && tech_shell.garrison_respawn_counter
         && tech_shell.reinforcement_counter->button.normal == "reinforce.tga"
@@ -1452,6 +1539,14 @@ void hud_shell_contracts() {
     expect(!ui::hud_timer_style(synthetic_catalog(), "unknown")
         && !ui::hud_timer_style(synthetic_catalog(), "s_select_00"),
         "HCB-62: missing components and shell-bound cards are not timer styles");
+    // WSL-29 (#1756): one ready cue for each countdown that reaches its deadline.
+    ui::GarrisonReadyCue ready;
+    expect(!ready.service(99, std::nullopt), "no countdown gives no cue: a partial loss never starts one");
+    expect(!ready.service(100, 700) && !ready.service(699, 700), "a running countdown is silent");
+    expect(ready.service(700, std::nullopt), "the countdown that ran out gives the cue");
+    expect(!ready.service(701, std::nullopt) && !ready.service(900, std::nullopt), "once only");
+    expect(!ready.service(1000, 1600) && ready.service(1700, 2300), "a frame that skips past a deadline still gives its cue");
+    expect(!ready.service(1800, std::nullopt), "a countdown dropped before its deadline gives none");
     expect(ui::hud_timer_progress(100, 700, 600) == 0.0
         && ui::hud_timer_progress(400, 700, 600) == 0.5
         && !ui::hud_timer_progress(700, 700, 600)
@@ -1540,6 +1635,7 @@ void hud_shell_contracts() {
     planet_names();
     squadron_icon_resolution();
     reinforcement_panes();
+    production_fonts();
     corpus();
     organize_corpus();
 }

@@ -511,11 +511,21 @@ float GalacticQueueStrip::draw_art(GalacticMode::State& state, const tray::TrayL
         Lights lights{alternate, {}, {}};
         if (const auto* card = state.command_anchors.find(layout.entry_template)) {
             const float card_top = anchor_point(*card).y + card_half;
+            // The bar's other buttons: art under one of them is its plate, which the bar still shows (GBT-23).
+            std::vector<presentation::ui::ShellRect> controls;
+            for (const auto& [name, button] : state.command_buttons) {
+                const auto* component = state.command_catalog.find(name);
+                const auto* anchor = state.command_anchors.find(name);
+                if (!component || !anchor || name == "b_scroll_left" || name == "b_scroll_right"
+                    || viewer::galactic::is_production_component(*component, state.choice_buttons.size())) continue;
+                controls.push_back({anchor->rect.x, anchor->rect.y, anchor->rect.right(), anchor->rect.top()});
+            }
             std::map<std::uint64_t, Ref<Image>> read;
             for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
                 const auto places = places_of(lane);
                 if (paint_over(meshes, alternate, around_places(places), 0.5F, 5, read).share >= panel_share) continue;
                 const auto authored = tray::queue_authored_light_cells(places, card_top);
+                if (tray::light_cells_hold_controls(authored, controls)) continue;
                 // Each authored cell against its own mirror image: the middle ones can be flipped to hide the joins (#10332).
                 std::vector<tray::QueueLightFit> fits(authored.size());
                 for (std::size_t index = 0; authored.size() == 5 && index < authored.size(); ++index) {

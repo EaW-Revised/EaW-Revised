@@ -10,16 +10,27 @@ namespace {
 void political_note(core::LoadNoteBuffer* notes, std::string_view code, std::string_view object,
     std::string_view file, std::string_view tag, std::string authored, std::string effective,
     std::string message, core::LoadCategory category = core::LoadCategory::unknown_degrade,
-    core::LoadAction action = core::LoadAction::default_used) {
+    core::LoadAction action = core::LoadAction::default_used,
+    std::string retail = "LSA-19: signed integer sum, then planet clamp -1..1") {
     if (!notes) return;
     core::LoadNote note; note.code = code; note.object = object; note.file = file; note.tag = tag;
     note.authored_value = std::move(authored); note.effective_value = std::move(effective);
     note.classification = category; note.action = action;
     note.diagnostic_code = sim::galactic::diagnostic_codes::invalid_setup; note.message = std::move(message);
-    if (category == core::LoadCategory::retail_accepts) note.retail = "LSA-19: signed integer sum, then planet clamp -1..1";
+    if (category == core::LoadCategory::retail_accepts) note.retail = std::move(retail);
     notes->append(std::move(note));
 }
+bool control_ability_automatic(const units::GalacticControlAbility& ability) {
+    return ability.initially_enabled && core::iequals(ability.activation_style, "Galactic_Automatic");
+}
+bool control_ability_quantified(const units::GalacticControlAbility& ability) {
+    return ability.protection || (ability.multiplier && ability.category
+        && *ability.category >= std::numeric_limits<std::int32_t>::min() && *ability.category <= std::numeric_limits<std::int32_t>::max());
+}
 } // namespace
+bool control_ability_admitted(const units::GalacticControlAbility& ability) {
+    return control_ability_automatic(ability) && control_ability_quantified(ability);
+}
 core::Result<sim::math::Fixed> prepare_control_alignment_multiplier(
     sim::math::Fixed strength, bool like, sim::math::Fixed maximum) {
     const auto one = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
@@ -151,24 +162,29 @@ core::Result<sim::galactic::PoliticalControlSetup> bind_control_data(
         presence.types.push_back(control_type);
         sim::galactic::ControlAbilityType abilities; abilities.type = binding.id;
         for (const auto& ability : type->control_abilities) {
-            if (!ability.initially_enabled || !core::iequals(ability.activation_style, "Galactic_Automatic")) {
+            if (!control_ability_automatic(ability)) {
                 political_note(notes, "EAWR-LOAD-1103", type->name, type->file, "Political_Ability", "unqualified activation", "skip ability",
                     binding.original_type + ": automatic_control_activation_unqualified", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
                 continue;
             }
             sim::galactic::ControlAbility row;
             row.protection = ability.protection; row.enabled = *ability.initially_enabled;
+            if (!control_ability_quantified(ability)) {
+                political_note(notes, "EAWR-LOAD-1103", type->name, type->file, "Political_Ability", "invalid quantity", "skip ability",
+                    binding.original_type + ": missing or invalid political transition ability quantity", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
+                continue;
+            }
             if (!row.protection) {
-                if (!ability.multiplier || !ability.category || *ability.category < std::numeric_limits<std::int32_t>::min()
-                    || *ability.category > std::numeric_limits<std::int32_t>::max())
-                {
-                    political_note(notes, "EAWR-LOAD-1103", type->name, type->file, "Political_Ability", "invalid quantity", "skip ability",
-                        binding.original_type + ": missing or invalid political transition ability quantity", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
-                    continue;
+                // WGM-197: this tag is a direct time multiplier; the original warns about a value outside [0, 1) and uses zero.
+                row.multiplier = *ability.multiplier;
+                if (row.multiplier < sim::math::Fixed{} || row.multiplier >= one) {
+                    row.multiplier = {};
+                    political_note(notes, "EAWR-LOAD-1103", type->name, type->file, "Time_Reduction_Percentage",
+                        std::to_string(ability.multiplier->raw()), "0",
+                        binding.original_type + ": political transition time multiplier outside 0 up to but not including 1",
+                        core::LoadCategory::retail_accepts, core::LoadAction::default_used,
+                        "WGM-197: warns in a popup, then uses 0");
                 }
-                // WGM-197: this tag is a direct time multiplier; invalid ranges become zero.
-                row.multiplier = *ability.multiplier >= sim::math::Fixed{} && *ability.multiplier < sim::math::Fixed::from_raw(sim::math::Fixed::scale)
-                    ? *ability.multiplier : sim::math::Fixed{};
                 row.category = static_cast<std::uint32_t>(*ability.category);
             }
             abilities.abilities.push_back(row);

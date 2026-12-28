@@ -55,3 +55,7 @@ map and fixture columns stay as captured.
 - 2026-12-05, map placements no longer carry `Layer_Z_Adjust` (space-movement LZ-05): the StartInputs encoding drops the
   field, so only the complete StartInputs column moves for the populated synthetic team and all 24 installed maps; every
   list, map and Fixture column is unchanged. The new values are the test's own `SETUP_MAP_ACTUAL` output.
+- 2026-12-24, the map list no longer probes with the stock Rebel and Empire slots (legacy EAWR-1705): in the empty-catalog
+  row only the message of the unavailable map changes, from the first stock faction to "no faction is marked playable",
+  so its list and map columns move. The populated synthetic team row is unchanged. The 24 installed rows need a run with
+  the game; their authored factions are stock, so no change is expected.

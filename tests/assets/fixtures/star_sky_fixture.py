@@ -77,11 +77,16 @@ def _vector4(name: str, value) -> bytes:
     return base._chunk(0x10106, base._mini(1, base._cstring(name)) + base._mini(2, struct.pack("<4f", *value)))
 
 
-def alo_bytes(additive: bool = False) -> bytes:
+def alo_bytes(additive: bool = False, one_side: bool = False) -> bytes:
+    """``one_side`` keeps only the box's wall on the model's +X side, so a picture shows which way the dome is turned."""
     bone_data = struct.pack("<iI", -1, 1) + struct.pack("<12f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0)
     bone = base._chunk(0x202, base._chunk(0x203, base._cstring("Root")) + base._chunk(0x205, bone_data), True)
     skeleton = base._chunk(0x200, base._chunk(0x201, struct.pack("<I", 1)) + bone, True)
     vertices, indices = base._box(HALF_EXTENT, HALF_EXTENT, HALF_EXTENT)
+    if one_side:
+        wall = [index for index, (_, normal, _) in enumerate(vertices) if normal == (1, 0, 0)]
+        indices = [wall.index(index) for index in indices if index in wall]
+        vertices = [vertices[index] for index in wall]
     texture = base._chunk(0x10105, base._mini(1, base._cstring("BaseTexture"))
                           + base._mini(2, base._cstring("eawr_star_sky_tile.tga")))
     if additive:
@@ -117,11 +122,11 @@ def objects_xml() -> str:
                       "  </GroundBuildable>", "</GroundStructures>"]) + "\n"
 
 
-def write_fixture_root(root: pathlib.Path, additive: bool = False) -> pathlib.Path:
+def write_fixture_root(root: pathlib.Path, additive: bool = False, one_side: bool = False) -> pathlib.Path:
     base.write_fixture_root(root)
     data = root / "GameData" / "Data"
     (data / "Art" / "Maps" / "EAWR_SCENE_SYNTHETIC.TED").write_bytes(ted_bytes())
-    (data / "Art" / "Models" / SKY_MODEL).write_bytes(alo_bytes(additive))
+    (data / "Art" / "Models" / SKY_MODEL).write_bytes(alo_bytes(additive, one_side))
     (data / "Art" / "Textures" / SKY_TEXTURE).write_bytes(sky_dds_bytes())
     base.write_effect_presence(data, (ADDITIVE_SHADER if additive else SKY_SHADER,))
     (data / "XML" / "eawr_scene_objects.xml").write_text(objects_xml(), encoding="utf-8")

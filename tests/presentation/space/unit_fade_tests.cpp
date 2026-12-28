@@ -165,6 +165,25 @@ void test_paused_battle_holds() {
     const auto before_pause = fade.opacity(1);
     fade.advance({{1}}, {{1}}, 0.0);
     expect(fade.opacity(1) == before_pause, "no logical frames elapsed leaves the ease exactly where it was");
+
+    // WSU-65: input still enters and leaves a unit while visibility is paused.
+    live::HoverHighlight hover;
+    hover.advance({{1}}, {{1}}, 0.0);
+    for (int frame = 0; frame < 36; ++frame) {
+        fade.advance({{1}}, {{1}}, 0.0);
+        hover.advance({}, {{1}}, 1.0 / 60.0);
+    }
+    expect(hover.active() == 0 && fade.opacity(1) == before_pause,
+           "WSU-65: pointer exit settles during pause while the fog fade stays put");
+
+    // At double speed the same three display frames advance six battle frames.
+    hover.advance({{1}}, {{1}}, 0.0);
+    for (int frame = 0; frame < 3; ++frame) {
+        fade.advance({{1}}, {{1}}, 2.0);
+        hover.advance({}, {{1}}, 1.0 / 30.0);
+    }
+    expect(fade.opacity(1) > before_pause && hover.multiplier(1, 1.5F) > 1.1F,
+           "WSU-65: fast forward advances fog without accelerating pointer exit");
 }
 
 void test_catch_up_matches_small_steps() {
@@ -459,7 +478,49 @@ int main() {
     expect(nebula.value() > 0.9F && nebula.value() < 1.0F, "WHZ-71: exit uses the independent 0.15-second ease");
     for (int frame = 0; frame < 30; ++frame) nebula.service(false);
     expect(nebula.value() < 0.01F, "WHZ-71: exit converges below the material threshold");
+    // WSU-65 (#769): at one while hovered, then a damped return to the ordinary light.
+    live::HoverHighlight hover;
+    expect(hover.multiplier(7, 1.5F) == 1.0F, "WSU-65: a unit starts without a highlight");
+    const std::vector<eawr::sim::EntityId> on_seven{7};
+    const std::array<EntityId, 2> alive{7, 8};
+    hover.advance(on_seven, alive, 0.0);
+    expect(hover.multiplier(7, 1.5F) == 1.5F && hover.multiplier(8, 1.5F) == 1.0F,
+           "WSU-65: the hovered unit is at the full scale at once, no other is");
+    hover.advance(on_seven, alive, 2.0);
+    expect(hover.multiplier(7, 1.5F) == 1.5F, "WSU-65: a stationary pointer holds the full light");
+    hover.advance({}, alive, 0.0);
+    expect(hover.multiplier(7, 1.5F) == 1.5F, "WSU-65: leaving takes no step until time elapses");
+    auto split = hover;
+    float last = 1.5F;
+    for (int frame = 0; frame < 3; ++frame) {
+        hover.advance({}, alive, 1.0 / 30.0);
+        const float now = hover.multiplier(7, 1.5F);
+        expect(now < last && now > 1.0F, "WSU-65: the highlight falls without a jump or an overshoot");
+        last = now;
+    }
+    split.advance({}, alive, 0.1);
+    expect(std::abs(split.multiplier(7, 1.5F) - last) < 1e-5F, "WSU-65: one long frame equals its logical steps");
+    expect(last > 1.1F && last < 1.4F, "WSU-65: 0.1 seconds is past the 0.075-second damping time, not settled");
+    hover.advance(on_seven, alive, 1.0 / 30.0);
+    expect(hover.multiplier(7, 1.5F) == 1.5F, "WSU-65: pointing at it again restores it at once");
+    hover.advance({}, alive, 0.6);
+    expect(hover.active() == 0 && hover.multiplier(7, 1.5F) == 1.0F, "WSU-65: it settles at the ordinary light");
+    hover.advance(alive, alive, 0.0);
+    hover.advance(alive, {{8}}, 0.0);
+    expect(hover.active() == 1 && hover.multiplier(7, 1.5F) == 1.0F && hover.multiplier(8, 1.5F) == 1.5F,
+           "WSU-65: a stale pick cannot relight a dead member or clear its surviving teammate");
+    hover.advance({}, {}, 0.0);
+    expect(hover.active() == 0, "WSU-65: removing a lit unit does not wait for a clock tick");
     eawr::presentation::live::StealthBlend cloak;
+    auto stunned = cloak;
+    auto reference = cloak;
+    stunned.service(true, 0.0);
+    reference.service(true, 0.0);
+    for (int frame = 0; frame < 9; ++frame) {
+        stunned.service(false, 2.0, frame == 0);
+        reference.service(false, 0.3);
+    }
+    expect(stunned.value() == reference.value(), "LR11-11: a stun reveal keeps the 0.3 second fade");
     cloak.service(true, 0.5);
     expect(cloak.value() > 0 && cloak.value() < 0.02F, "WST-12: cloak starts a damped fade toward colour");
     for (int frame = 1; frame < 15; ++frame) cloak.service(true, 0.5);

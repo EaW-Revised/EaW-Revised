@@ -1,11 +1,14 @@
 // The table of docs/behaviour/asset-name-resolution.md (cases ANR-C1..C11) and the model rule ANR-02 against the shared
 // resolvers over a synthetic set of existing files, plus the once-per-name miss report and the VFS wrappers.
 #include "eawr/assets/asset_name_resolver.hpp"
+#include "eawr/assets/assets.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include "../ui/ui_test_support.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <set>
 #include <string>
@@ -66,6 +69,19 @@ void texture_cases() {
            "ANR-C10 (texture): nothing present, empty and blank names resolve to nothing");
     expect(texture("sky.bmp", {"sky.tga"}).empty(), "other source extensions do not invent a .tga retry");
     expect(texture("sky.png", {"sky.png"}) == under(texture_root, "sky.png"), "an existing literal other-extension file is used");
+}
+
+// #1482: extensionless art asks for its .dds first, as the original does; an authored extension is left alone.
+void dds_first_cases() {
+    const auto art = [](const std::string& name, const std::initializer_list<std::string_view> present) {
+        return texture(assets::dds_first_name(name), present);
+    };
+    expect(art("reticle", {"reticle.dds", "reticle.tga"}) == under(texture_root, "reticle.dds"), "ANR-01: an extensionless name takes .dds");
+    expect(art("reticle", {"reticle.tga"}) == under(texture_root, "reticle.tga"), "a lone .tga is still found");
+    expect(art("Ring.TGA", {"ring.dds", "ring.tga"}) == under(texture_root, "ring.tga"), "ANR-C5: the authored extension comes first");
+    expect(art("Ring.TGA", {"ring.dds"}) == under(texture_root, "ring.dds"), "ANR-C2: and its .dds is the retry");
+    expect(assets::dds_first_name("").empty() && assets::dds_first_name("a.b/ship") == "a.b/ship.dds",
+           "a blank name stays blank and a dot in a directory is no extension");
 }
 
 void model_cases() {
@@ -141,6 +157,43 @@ void miss_reporting() {
     assets::set_name_miss_emitter(nullptr);
 }
 
+// The smallest model the ALO reader accepts: an empty skeleton and no meshes.
+std::vector<std::byte> smallest_model() {
+    std::vector<std::byte> bytes;
+    for (const std::uint32_t word : {0x200U, 0x8000000cU, 0x201U, 4U, 0U, 0x600U, 0x80000014U, 0x601U, 12U, 0x00000401U, 0x04040000U})
+        for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::byte>((word >> shift) & 0xffU));
+    bytes.insert(bytes.end(), 4, std::byte{});
+    return bytes;
+}
+
+void named_model_load() {
+    eawr::test::ui::TempTree tree("named-model");
+    eawr::test::ui::write_bytes(tree.root / "art/models/planet.alo", smallest_model());
+    eawr::test::ui::write_text(tree.root / "art/models/broken.alo", "x");
+    const std::array mounts{eawr::vfs::MountSpec{"mod", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(bool(mounted), "named model fixture VFS mounts");
+    if (!mounted) return;
+    emitted.clear();
+    assets::reset_name_misses();
+    assets::set_name_miss_emitter(&capture);
+    const auto& vfs = mounted.value();
+    for (const std::string_view name : {"Planet.ALO", "planet", "Planet.max", "Data\\Art\\Models\\Planet.max"}) {
+        const auto loaded = assets::load_named_model(vfs, name, "vfs-test");
+        expect(loaded && loaded.value().source.logical_path == "data/art/models/planet.alo",
+               "ANR-02: every spelling loads the shipped .alo");
+    }
+    expect(!assets::load_named_model(vfs, "Broken.max", "vfs-test") && emitted.empty(),
+           "a file that is found but does not decode fails without a missing-name line");
+    const auto missing = assets::load_named_model(vfs, "Gone.max", "vfs-test");
+    const auto direct = assets::load_model(vfs, "data/art/models/gone.max");
+    expect(!missing && !direct && missing.error().code == direct.error().code && missing.error().message == direct.error().message
+               && emitted.size() == 1,
+           "a missing model keeps the read error of its authored name and logs one line");
+    assets::set_name_miss_emitter(nullptr);
+    assets::reset_name_misses();
+}
+
 void vfs_wrappers() {
     eawr::test::ui::TempTree tree("name-resolution");
     eawr::test::ui::write_text(tree.root / "art/textures/w_skydome_sunset.dds", "x");
@@ -173,9 +226,11 @@ void vfs_wrappers() {
 
 int main() {
     texture_cases();
+    dds_first_cases();
     model_cases();
     candidate_order();
     miss_reporting();
     vfs_wrappers();
+    named_model_load();
     return eawr::test::ui::failures() == 0 ? 0 : 1;
 }

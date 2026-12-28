@@ -398,6 +398,8 @@ void authored_load_guards() {
     write("Objects.xml", R"xml(<Types><Planet Name="Place"><Behavior>PLANET</Behavior><Galactic_Position>0,0,0</Galactic_Position>
         <Corruption_1_Type>CORRUPTION_PIRACY</Corruption_1_Type><Corruption_1_Required_Unit_Type>Missing</Corruption_1_Required_Unit_Type>
         <Corruption_2_Type>CORRUPTION_BLACK_MARKET</Corruption_2_Type><Corruption_2_Tactical_Game_Mode>Unknown</Corruption_2_Tactical_Game_Mode>
+        <Corruption_3_Type>CORRUPTION_RACKETEERING</Corruption_3_Type>
+        <Corruption_3_Success_Planet_Specific_Tactical_Upgrade> Reward_Upgrade </Corruption_3_Success_Planet_Specific_Tactical_Upgrade>
         </Planet><UniqueUnit Name="Buyer"><Abilities><Black_Market_Ability><Min_Respawn_Times>1 2</Min_Respawn_Times>
         <Max_Respawn_Times>2 3 4 5 6</Max_Respawn_Times></Black_Market_Ability></Abilities></UniqueUnit></Types>)xml");
     write("Factions.xml", R"xml(<Factions><Faction Name="Side"><Is_Playable>No</Is_Playable></Faction></Factions>)xml");
@@ -432,12 +434,55 @@ void authored_load_guards() {
     expect(economy.items[1].tech == 1 && economy.items[1].base_cost == Fixed{} && economy.items[1].uncommon_multiplier == Fixed{}, "B WGEP-105 defaults are 1/0/0");
     const auto buyer = take(cp::prepare_black_market_buyer(loaded.catalog, "Buyer", 10000, 2, true, &buffer));
     expect(buyer.absence_min.empty() && buyer.absence_max.empty(), "B WGEP-107 clears both malformed respawn lists");
+    // LSA-28: the slicer's lists follow the same rule; an entry is a float field (text after the number is ignored).
+    struct Lists { const char* low; const char* high; std::size_t kept; const char* code; };
+    for (const auto& row : {Lists{"10s, 20 30.5 40 50", "10 20 30.5 40 60", 5, "EAWR-LOAD-1208"}, Lists{"0 0 0 0 0", "0 0 0 0 0", 5, nullptr},
+             Lists{"10 20 30 40", "10 20 30 40", 0, "EAWR-LOAD-1230"}, Lists{"0 20 30 40 50", "10 20 30 40 50", 0, "EAWR-LOAD-1230"},
+             Lists{"10 20 x 40 50", "10 20 30 40 50", 0, "EAWR-LOAD-1230"}, Lists{"-1 20 30 40 50", "10 20 30 40 50", 0, "EAWR-LOAD-1230"},
+             Lists{"11 20 30 40 50", "10 20 30 40 50", 0, "EAWR-LOAD-1230"}, Lists{"99999999 1 1 1 1", "99999999 1 1 1 1", 5, nullptr},
+             Lists{"1 1 1 1 1", "1 1 1 1 1e30", 5, "EAWR-LOAD-1209"}, Lists{"1e30 1 1 1 1", "1e30 1 1 1 1", 5, "EAWR-LOAD-1209"}}) {
+        eawr::core::LoadNoteBuffer list_notes;
+        auto slicer = xml("Slicer", "");
+        slicer.children = {xml("Min_Respawn_Time_Per_Tech_Level", row.low), xml("Max_Respawn_Time_Per_Tech_Level", row.high)};
+        const auto lists = cp::read_slicer_respawn_lists(slicer, "Droid", &list_notes);
+        eawr::core::LoadNoteCollector collected; collected.merge(list_notes);
+        const auto seen = collected.snapshot();
+        expect(lists.low.size() == row.kept && lists.high.size() == row.kept, std::string("LSA-28: respawn lists ") + row.low + " / " + row.high);
+        expect(row.code ? std::any_of(seen.begin(), seen.end(), [&](const auto& note) { return note.code == row.code; }) : seen.empty(),
+            std::string("LSA-28: exactly a coerced or cleared list is noted: ") + row.low);
+        if (row.code && std::string_view(row.code) == "EAWR-LOAD-1208") expect(lists.low[0] == f(10), "LSA-28: `10s` reads 10");
+        if (std::string_view(row.low).starts_with("99999999")) expect(lists.low[0] == f(99999999) && lists.high[0] == f(99999999),
+            "LSA-28: a very long absence is kept, it never turns into the default respawn time");
+        if (std::string_view(row.high).ends_with("1e30")) expect(lists.high[4] == cp::slicer_longest_absence, "LSA-28: a time past the range is held at its end");
+        for (const auto& note : seen) if (note.code == "EAWR-LOAD-1230")
+            expect(note.classification == eawr::core::LoadCategory::unknown_degrade, "the slicer note keeps its class, as the hero guard test reads it");
+    }
+    expect(cp::read_slicer_respawn_lists(xml("Slicer", ""), "Droid").low.empty(), "WGCH-36: a slicer without lists has no times of its own");
+    { // LSA-27: only the named type's ten second halt becomes a note.
+        eawr::units::GalacticEconomicTable table;
+        table.issues = {{dg::IssueKind::bad_value, "data/xml/heroes.xml", 12, "Saboteur", "Duration_Of_Credit_Halt", "-1", "10 seconds used"},
+            {dg::IssueKind::trailing_text, "data/xml/heroes.xml", 12, "Saboteur", "Duration_Of_Credit_Halt", "-1", "leading number"},
+            {dg::IssueKind::bad_value, "data/xml/heroes.xml", 20, "Other", "Duration_Of_Credit_Halt", "0", "10 seconds used"}};
+        eawr::core::LoadNoteBuffer halt_notes; cp::note_credit_halt(table, "SABOTEUR", &halt_notes);
+        eawr::core::LoadNoteCollector collected; collected.merge(halt_notes);
+        const auto seen = collected.snapshot();
+        expect(seen.size() == 1 && seen[0].code == "EAWR-LOAD-1211" && seen[0].file == "data/xml/heroes.xml" && seen[0].line == 12U
+            && seen[0].authored_value == "-1" && seen[0].effective_value == "10 seconds"
+            && seen[0].classification == eawr::core::LoadCategory::retail_accepts, "LSA-27: the ten second halt is a load note with its source");
+    }
     config.control.emplace(); config.census.emplace(); config.economy_corruption = economy;
     gc::ControlPlanet political; political.planet = config.planets[0].id; political.type = 1; config.control->planets.push_back(political);
     gc::GalacticAbilitySetup host;
     take(cp::prepare_corruption_host(loaded.catalog, plan, config, host, [](std::string_view) { return gc::TypeId{}; }, &buffer));
     expect(host.corruption_planets.size() == 1 && host.corruption_planets[0].slots[0].type == cf::Type::none
         && host.corruption_planets[0].slots[1].type == cf::Type::none, "C unresolved slot and unknown mode become empty slots");
+    expect(host.corruption_planets.size() == 1 && host.corruption_planets[0].slots[2].type == cf::Type::none,
+        "C unresolved tactical reward upgrade empties its slot");
+    gc::GalacticAbilitySetup rewarded;
+    take(cp::prepare_corruption_host(loaded.catalog, plan, config, rewarded,
+        [](std::string_view name) { return name == "Reward_Upgrade" ? gc::TypeId{77} : gc::TypeId{}; }, nullptr));
+    expect(rewarded.corruption_planets.size() == 1 && rewarded.corruption_planets[0].slots[2].type == cf::Type::racketeering
+        && rewarded.corruption_planets[0].slots[2].tactical_upgrade == 77, "WGCH-15: the slot carries its authored tactical reward upgrade");
     eawr::core::LoadNoteCollector notes; notes.merge(buffer); const auto snapshot = notes.snapshot();
     const auto has = [&](std::string_view code, eawr::core::LoadCategory category, std::string_view tag) {
         return std::any_of(snapshot.begin(), snapshot.end(), [&](const auto& note) { return note.code == code && note.classification == category && note.tag == tag; });
@@ -445,7 +490,8 @@ void authored_load_guards() {
     expect(has("EAWR-LOAD-1200", eawr::core::LoadCategory::retail_accepts, "Tech_Level")
         && has("EAWR-LOAD-1207", eawr::core::LoadCategory::retail_accepts, "Min_Respawn_Times/Max_Respawn_Times")
         && has("EAWR-LOAD-1205", eawr::core::LoadCategory::unknown_degrade, "Faction")
-        && has("EAWR-LOAD-1221", eawr::core::LoadCategory::unknown_degrade, "Corruption_2_Tactical_Game_Mode"), "family contracts retain B/C classifications and tags");
+        && has("EAWR-LOAD-1221", eawr::core::LoadCategory::unknown_degrade, "Corruption_2_Tactical_Game_Mode")
+        && has("EAWR-LOAD-1221", eawr::core::LoadCategory::unknown_degrade, "Corruption_3_Success_Planet_Specific_Tactical_Upgrade"), "family contracts retain B/C classifications and tags");
     {
         // WGEP-104 / DEV-51: the original leaves an omitted tutorial value unset. The item stays listed and takes its ordinary
         // value for each omitted one.

@@ -34,6 +34,7 @@ std::string_view to_string(const Removal reason) noexcept {
     case Removal::playable_faction: return "playable_faction";
     case Removal::no_player: return "no_player";
     case Removal::roster_gated: return "roster_gated";
+    case Removal::map_load_spawn: return "map_load_spawn";
     case Removal::campaign_branch: return "campaign_branch";
     case Removal::destroyed_planet: return "destroyed_planet";
     }

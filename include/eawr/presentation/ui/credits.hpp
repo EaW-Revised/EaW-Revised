@@ -93,6 +93,8 @@ public:
 
     void advance(double seconds) noexcept { elapsed_ += seconds; }
     void restart() noexcept { elapsed_ = 0.0; }
+    // The window changed size: the roll stays where it is and the pixel snapping follows the new height.
+    void resize(const std::array<float, credits_logo_count>& logo_heights, float screen_height) noexcept;
     [[nodiscard]] double elapsed() const noexcept { return elapsed_; }
 
     [[nodiscard]] std::size_t line_count() const noexcept { return line_count_; }

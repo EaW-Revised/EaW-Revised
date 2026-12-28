@@ -1277,6 +1277,13 @@ void Engine::finish_plan(PlayerAi& player, std::uint64_t plan_id, authoritative:
             player.assigned.erase(unit);
         }
         for (const auto& purchase : tf->second.pooled) {
+            // WLAI-24: abandonment can precede the next landing service. A
+            // stale task force must not release another goal's purchase.
+            if (!player.galactic && host_->world && host_->world->domain() == tactical::BattleDomain::land
+                && !host_->ai_world->economy().campaign) {
+                const auto held = player.reserved_pool_tokens.find(purchase.token);
+                if (held == player.reserved_pool_tokens.end() || held->second != plan.goal) continue;
+            }
             auto& count = player.reserved_pool[purchase.type];
             if (count != 0) --count;
             player.reserved_pool_tokens.erase(purchase.token);

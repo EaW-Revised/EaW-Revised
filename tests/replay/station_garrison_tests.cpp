@@ -414,6 +414,8 @@ void test_hangar_replacement() {
 // A station switched off before its first service launches nothing; switching it on again lets it launch; a dead or
 // unknown unit is skipped; the flag is hashed, survives a checkpoint and a replay round trip, and agrees at 1/2/4/8 workers.
 void test_script_garrison_spawn() {
+    // #9085: a default-made command holds "off", as every other script payload with an `enabled` flag does.
+    expect(!t::ScriptGarrisonSpawnPayload{}.enabled, "TL-07: a default garrison payload is off, like the other enabled flags");
     const auto command = [](const std::uint64_t tick, const std::uint32_t sequence, const eawr::sim::EntityId unit, const bool enabled) {
         return t::PlayerCommand{{tick, 1, sequence}, {unit}, t::ScriptGarrisonSpawnPayload{enabled}};
     };
@@ -446,6 +448,8 @@ void test_script_garrison_spawn() {
         const auto station = std::find_if(units.begin(), units.end(), [](const auto& unit) { return unit.entity_id == 1; });
         return station != units.end() && station->garrison_enabled;
     };
+    // #9085: the unknown id 9999 above never lived; this station was destroyed before the command for it runs.
+    const t::PlayerCommand destroy{{10, 1, 0}, {1}, t::DamagePayload{whole(10000)}};
     const std::vector<t::PlayerCommand> resume_commands{command(0, 0, 1, false), command(60, 1, 1, true)};
     std::vector<std::string> reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -494,6 +498,21 @@ void test_script_garrison_spawn() {
                 if (const auto* payload = std::get_if<t::ScriptGarrisonSpawnPayload>(&recorded.payload)) (payload->enabled ? on_seen : off_seen) = true;
             expect(off_seen && on_seen, "TL-07: opcode 56 round-trips through the replay writer and parser");
         }
+        auto destroyed = build({destroy});
+        auto switched_dead = build({destroy, command(60, 1, 1, false)});
+        if (!destroyed || !switched_dead) return;
+        for (unsigned frame = 0; frame < 120; ++frame) {
+            const auto a = destroyed->step(executor);
+            const auto b = switched_dead->step(executor);
+            expect(a && b, "TL-07: a garrison command for a dead station does not stop the battle"); if (!a || !b) return;
+            hashes.push_back(b.value().state_sha256);
+            expect(a.value().state_sha256 == b.value().state_sha256, "TL-07: a dead unit is skipped: the state equals a battle without the command");
+            if (frame == 59) {
+                const auto units = switched_dead->units();
+                expect(std::ranges::none_of(units, [](const auto& unit) { return unit.entity_id == 1; }), "TL-07: the station is gone before the command runs");
+            }
+        }
+        expect(switched_dead->record().commands.size() == 2U, "TL-07: the command for the dead station was admitted, not refused");
         if (reference.empty()) reference = hashes;
         else expect(reference == hashes, "TL-07: garrison switch hashes agree at 1/2/4/8 workers");
     }
@@ -735,7 +754,7 @@ void test_free_garrison_replenishment() {
     }
 }
 void test_garrison_upgrade_replenishment() {
-    // WSL-38: players 1 to 3 are one team, so an all-allies addition reaches the buyer three times.
+    // WSL-49: players 1 to 3 are one team, so an all-allies addition reaches the buyer three times.
     for (const bool all_allies : {false, true}) {
         std::vector<std::string> hashes;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -749,20 +768,20 @@ void test_garrison_upgrade_replenishment() {
             rules.upgrades.push_back(garrison);
             auto made = t::TacticalSession::create(initial, {}, free_garrison_health(), free_garrison_motion(),
                 std::nullopt, {}, {}, {}, rules);
-            expect(static_cast<bool>(made), "WSL-38: garrison upgrade fixture creates"); if (!made) return;
+            expect(static_cast<bool>(made), "WSL-49: garrison upgrade fixture creates"); if (!made) return;
             auto world = std::move(made).value();
-            expect(static_cast<bool>(world.submit({{100, 1, 0}, {7, 9}, t::DamagePayload{whole(10000)}})), "WSL-38: loss submits");
-            expect(static_cast<bool>(world.submit(buy(200, 1, 1, 2, 95))), "WSL-38: upgrade bought while waiting");
+            expect(static_cast<bool>(world.submit({{100, 1, 0}, {7, 9}, t::DamagePayload{whole(10000)}})), "WSL-49: loss submits");
+            expect(static_cast<bool>(world.submit(buy(200, 1, 1, 2, 95))), "WSL-49: upgrade bought while waiting");
             eawr::platform::ThreadWorkerAdapter executor(workers);
             while (world.completed_tick() < 1100) {
                 const auto tick = world.completed_tick();
                 if (workers != 1) world.scramble_storage_for_testing();
                 const auto step = world.step(executor);
-                expect(static_cast<bool>(step), "WSL-38: refill steps"); if (!step) return;
+                expect(static_cast<bool>(step), "WSL-49: refill steps"); if (!step) return;
                 const auto hash = world.state_sha256();
                 if (workers == 1) hashes.push_back(hash);
-                else expect(hash == hashes[tick], "WSL-38: every tick agrees on 1/2/4/8 and shuffled storage");
-                if (tick == 690) expect(world.squadrons().empty(), "WSL-38: completion spawns nothing by itself");
+                else expect(hash == hashes[tick], "WSL-49: every tick agrees on 1/2/4/8 and shuffled storage");
+                if (tick == 690) expect(world.squadrons().empty(), "WSL-49: completion spawns nothing by itself");
             }
             std::size_t base{}, added{};
             const auto units = world.units();
@@ -773,7 +792,7 @@ void test_garrison_upgrade_replenishment() {
                 if (container->type_id == 30) ++base;
                 if (container->type_id == 31) ++added;
             }
-            expect(base == 2 && added == (all_allies ? 3U : 1U), "WSL-38: the refill appends the held upgrade's squadrons");
+            expect(base == 2 && added == (all_allies ? 3U : 1U), "WSL-49: the refill appends the held upgrade's squadrons");
         }
     }
 }

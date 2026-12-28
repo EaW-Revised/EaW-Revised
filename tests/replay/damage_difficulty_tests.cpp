@@ -137,7 +137,7 @@ void test_difficulty_validation() {
     expect(!tactical::validate_durability(table), "a scale above the bound is rejected");
     table.difficulty = {scale(1, "16", "1", "1")};
     expect(static_cast<bool>(tactical::validate_durability(table)), "a scale that keeps every hull inside the health limit is valid");
-    table.profiles[0].max_hull = units(tactical::max_durability_health / 16 + 1);
+    table.profiles[0].max_hull = units(tactical::max_hull_health / 16 + 1);
     expect(static_cast<bool>(tactical::validate_durability(table)), "a scale that pushes a hull past the health limit saturates");
     eawr::core::LoadNoteBuffer buffer;
     tactical::normalize_durability(table, buffer);
@@ -150,7 +150,7 @@ void test_difficulty_validation() {
     expect(scaled_shield && scaled_shield.value().max_shields == units(1LL << 29),
         "valid scaled shields remain above the ordinary health bound");
     const auto scaled = tactical::scale_profile(table.profiles[0], table.difficulty[0]);
-    expect(scaled && scaled.value().max_hull == units(tactical::max_durability_health),
+    expect(scaled && scaled.value().max_hull == units(tactical::max_hull_health),
         "scaled hull saturates at the supported maximum");
     expect(std::any_of(notes.begin(), notes.end(), [](const auto& note) { return note.code == "EAWR-LOAD-0103"; }),
         "scaled hull saturation records a note");

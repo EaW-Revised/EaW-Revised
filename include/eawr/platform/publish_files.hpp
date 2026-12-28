@@ -22,6 +22,9 @@ struct PublishedPathFile {
     std::string kind;
     std::filesystem::path path;
     std::string text;
+    // Put the new contents on the disk before they replace the target, so a power loss leaves
+    // the previous file or the whole new one. For files that must not be lost, such as saves.
+    bool flush = false;
 };
 
 struct PublishIssue {
@@ -38,8 +41,8 @@ struct PublishReport {
     std::vector<PublishIssue> leftovers;
 };
 
-// Test seam: called before each file-system step ("stage", "write", "backup", "publish",
-// "restore", "remove") with the path it acts on. A nonzero result fails that step.
+// Test seam: called before each file-system step ("stage", "write", "flush", "backup",
+// "publish", "restore", "remove") with the path it acts on. A nonzero result fails that step.
 using PublishFault = std::function<std::error_code(std::string_view step, const std::string& path)>;
 
 // Publishes every file or none. Each file is staged in a new directory beside its target

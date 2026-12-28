@@ -31,6 +31,15 @@ inline bool cull{true};
 inline constexpr const char* no_sweep_argument{"--eawr-batch-cull-no-sweep"};
 inline bool cull_sweep{true};
 
+// What the flush of one group sends. `before`: the members the engine draws now (the last flush); `now`: the members in view;
+// `same_rows`: their transforms are bit for bit the ones uploaded last, in the same order. A group out of view is only told
+// to draw nothing, once; the rows it last uploaded stay in the engine but are never trusted again after that.
+enum class Flush : std::uint8_t { nothing, hide, upload };
+[[nodiscard]] constexpr Flush flush_of(const std::uint32_t before, const std::uint32_t now, const bool same_rows) noexcept {
+    if (now == 0) return before == 0 ? Flush::nothing : Flush::hide;
+    return before == now && same_rows ? Flush::nothing : Flush::upload;
+}
+
 // Everything that makes two pieces draw identically except their world transform.
 // The light and colour values are compared by bit pattern; the rest-pose test of the skin palette is approximate
 // (is_equal_approx), so a palette within float epsilon of the identity counts as rest.

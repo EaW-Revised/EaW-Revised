@@ -6,12 +6,16 @@
 #include "eawr/presentation/camera/retreat_camera.hpp"
 #include "eawr/presentation/camera/story_cinematic.hpp"
 #include "eawr/presentation/camera/tsw_camera.hpp"
+#include "eawr/presentation/lighting/light_change.hpp"
 #include "eawr/presentation/camera/retreat_flight.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
+#include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/sim/tactical/retreat.hpp"
+#include "eawr/presentation/console/battle.hpp"
 #include "attract_camera.hpp"
 #include "battle_story_text.hpp"
+#include "collision_overlay_view.hpp"
 #include "battlecam_auto_fov.hpp"
 #include "battlecam_chase.hpp"
 #include "battlecam_lag.hpp"
@@ -30,9 +34,11 @@
 #include "map_mode_assets.hpp"
 #include "minimap_squadrons.hpp"
 #include "options_screen.hpp"
+#include "script_radar_blips.hpp"
 #include "load_job.hpp"
 #include "diag_hub_host.hpp"
 #include <chrono>
+#include <future>
 #include <map>
 #include <set>
 #include <string>
@@ -87,6 +93,20 @@ struct MapMode::State final {
     std::optional<LandFogGrid> land_fog;
     // Land movement debug overlay (F4; default off): order targets, paths, slot targets by squad state.
     std::unique_ptr<LandOverlayView> land_overlay;
+    // #12420: the console's `collision` and `navmesh` overlays of this battle; off until typed, never saved.
+    presentation::console::CollisionDraw collision_draw;
+    std::unique_ptr<CollisionOverlayView> collision_overlay;
+    presentation::console::NavmeshDraw nav_draw;
+    std::optional<sim::tactical::LandNavLayer> nav_layer; // what `navmesh` draws; none while it waits for a first selected unit
+    std::unique_ptr<LandNavOverlayView> nav_overlay;
+    // The last selected unit's layer, kept in every land battle: it outlives the selection, and the command may come later.
+    std::optional<sim::tactical::LandNavLayer> nav_last_selected;
+    std::vector<sim::EntityId> nav_selection; // the selection it was read from
+    void follow_nav_selection(bool wait);
+    [[nodiscard]] bool set_collision_draw(const presentation::console::CollisionDraw& draw);
+    [[nodiscard]] std::optional<std::string> set_navmesh_draw(const presentation::console::NavmeshDraw& draw);
+    void sync_debug_draw();
+    [[nodiscard]] std::string debug_draw_json() const;
     std::unique_ptr<LandDeployZoneView> land_deploy_zones; // #7190: the legal ground while a company is dragged
     std::vector<sim::RenderInstance> land_static_instances;
     std::vector<std::string> land_pose_trace;
@@ -149,9 +169,7 @@ struct MapMode::State final {
     std::optional<double> advisor_character_seconds; // WGUI-68, read once; negative: no advisor popup
     std::optional<float> story_text_reveal_rate; // WGP-197, read with the colours
     // BHR-06: the battle scripts' radar blips by name, each at its point or on its object, pulsing from when it was added.
-    struct ScriptBlip final { double x{}, y{}; sim::EntityId object{}; double added{}; };
-    std::map<std::string, ScriptBlip> script_blips;
-    double script_blip_clock{};
+    viewer::ScriptRadarBlips script_blips;
     // #80: the live battle's shots, hits and explosions; released with the population, declared
     // after the session it reads.
     std::unique_ptr<BattleEffects> battle_effects;
@@ -183,6 +201,14 @@ struct MapMode::State final {
     double debris_frame_ms{};
     double hud_ms{};
     double minimap_prepare_ms{}, minimap_sync_ms{};
+    hud_trace::Laps hud_laps{};
+    [[nodiscard]] double* hud_lap_slots() noexcept { return perf_trace ? hud_laps.data() : nullptr; }
+    // Hand-offs to the command shell's panels; those made while the shell was hidden, in all and in this frame.
+    std::uint64_t panel_syncs{}, panel_syncs_hidden{};
+    std::size_t hidden_panel_syncs{};
+    void note_panel_sync();
+    // What the production panel last took of the events it must not miss while a camera shot hides it.
+    presentation::ui::ReinforcementPaneEvents pane_events;
     double audio_ms{};
     double fog_ms{};
     std::uint64_t perf_trace_tick{};  // the newest tick whose cost the perf trace wrote
@@ -251,6 +277,8 @@ struct MapMode::State final {
     std::optional<std::uint64_t> model_cache_load_budget_override;
     bool fog_paint_requested{};
     bool fog_inject_input{};
+    bool fog_conflict_test{};
+    std::shared_ptr<const sim::RenderSnapshot> fog_conflict_snapshot;
     std::uint32_t fog_ignored_inputs{};
     std::filesystem::path fog_paint_evidence;
     std::map<std::string, std::string> fog_paint_hashes;
@@ -271,6 +299,7 @@ struct MapMode::State final {
     std::array<float, 3> attract_last_eye{};
     std::size_t attract_camera_updates{};
     double attract_movie_wait{}; // #8105: seconds until the next try to start the attract's movie mode
+    DemoCameraTries attract_tries; // TSC-16: whose request the attract's movie mode is
     // attract_status(): each unit's first-sampled position (raw Q24 x, y, z) and hull.
     struct AttractSample final {
         std::array<std::int64_t, 3> position{};
@@ -319,6 +348,7 @@ struct MapMode::State final {
     std::filesystem::path save_directory;
     [[nodiscard]] std::filesystem::path player_save_directory() const;
     [[nodiscard]] bool save_battle(const std::string& name, bool overwrite);
+    [[nodiscard]] eawr::viewer::BattleSaveView save_view() const;
     [[nodiscard]] std::optional<std::array<float, 2>> game_menu_point(const std::string& name) const;
     godot::Control* lan_overlay{};
     godot::Control* lan_incident{};
@@ -372,6 +402,8 @@ struct MapMode::State final {
     // #425, #454, #530: the command bar's card slots (the selection's unit cards, or the station's
     // build buttons while it is the production object, PU-60) and the ability bar.
     void sync_cards();
+    void sync_command_cards();
+    [[nodiscard]] bool command_panels_update() const;
     std::optional<std::string> hud_shortcut_keys; // the order shortcuts the command bar shows (#9031: the effective keys)
     // The unit tables' type names by session type ID (filled once).
     void fill_type_names();
@@ -383,6 +415,12 @@ struct MapMode::State final {
     EawrProductionPanel::View production_view;
     presentation::ui::PoolLayoutCache production_pool_cache;
     presentation::ui::BuildMenuCache production_menu_cache;
+    // LC-98: the occupant cards shown after the selected host's card, and each occupant's host.
+    struct PassengerCards {
+        presentation::ui::CardLayout layout;
+        std::vector<presentation::ui::CardUnit> display;
+        std::map<sim::EntityId, sim::EntityId> hosts;
+    } passenger_cards;
     // #944: the hero roster revision the HUD's tray last showed (none yet).
     std::optional<std::uint64_t> hero_tray_revision;
     std::optional<std::pair<sim::EntityId, sim::tactical::TypeId>> encyclopedia_world_hover;
@@ -452,6 +490,7 @@ struct MapMode::State final {
         std::optional<presentation::camera::Constants> unlocked;
         bool unlocked_tried{};
         bool active{};
+        bool ended_by_script{}; // TSC-16: the shot is over but the escape goes on: its flight stays drawn, no camera returns
         std::optional<std::array<float, 3>> station; // the station point, kept after the station is destroyed (FS-R09 cache)
         std::uint32_t frame{};
         std::uint64_t tick{}; // the battle tick that published `frame`
@@ -466,6 +505,7 @@ struct MapMode::State final {
     [[nodiscard]] bool retreat_cinematic_ready();
     void update_retreat_cinematic(const sim::tactical::RetreatState& state, std::uint64_t tick);
     void end_retreat_cinematic();
+    void end_retreat_shot(bool immediate); // the camera, UI and pacing part
     bool apply_retreat_pose();
     // SK-ARR-01..SK-ARR-14: the campaign arrival cinematic at the start of a space battle. Presentation only: the camera
     // is a function of the presented battle tick; the simulation neither reads nor hears of it.
@@ -478,7 +518,7 @@ struct MapMode::State final {
     } arrival_cinematic;
     [[nodiscard]] bool arrival_cinematic_ready();
     void update_arrival_cinematic(const MapMode::ArrivalRequest& request, std::uint64_t tick);
-    void end_arrival_cinematic();
+    void end_arrival_cinematic(bool immediate = true);
     bool apply_arrival_pose();
     // TSW-16: the tactical super weapon's power-up cinematic. Started by the sequence's `tsw_power_up_started` event, a function
     // of the presented battle tick from the event's tick; it needs the object drawn (its model box) and ends by itself.
@@ -505,21 +545,23 @@ struct MapMode::State final {
     struct StoryCinematicState final {
         presentation::camera::StoryCinematic camera;
         std::uint64_t requests{};              // calls handled in this battle (the report)
-        std::uint64_t environment_requests{};  // Set_New_Environment / Set_Cinematic_Environment calls (TSC-12: kept, not drawn)
+        std::uint64_t environment_requests{};  // Set_New_Environment / Set_Cinematic_Environment calls (TSC-12: drawn on land, kept in space)
         std::optional<std::int64_t> environment_index;
         bool environment_cinematic{};
     } story_cinematic;
     void apply_story_requests();
+    void apply_cinematic_mode(bool start); // TSC-16
     presentation::camera::ScriptScroll script_scroll; // OPC-20: the script scroll of the tactical camera
     bool step_script_scroll();
     bool apply_story_pose();
-    void end_story_cinematic();
+    void end_story_cinematic(bool immediate = true);
+    void end_cinematic_by_script(); // TSC-16: whatever runs, the letterbox included
     void update_tsw_cinematic();
     void resolve_tsw_dish_bones();
     [[nodiscard]] static std::optional<TswDishBone> read_tsw_dish_bone(const LiveSessionView& live,
         sim::tactical::TypeId type, const vfs::Vfs& filesystem);
     bool apply_tsw_pose();
-    void end_tsw_cinematic();
+    void end_tsw_cinematic(bool immediate = true);
     // A campaign or super weapon cinematic owns the camera, the battle UI and the world input.
     [[nodiscard]] bool cinematic_owns_camera() const noexcept {
         return retreat_cinematic.active || arrival_cinematic.active || tsw_cinematic.active || story_cinematic.camera.active();
@@ -543,6 +585,7 @@ struct MapMode::State final {
     std::optional<bool> in_game_cinematics;
     std::string overview_level;
     presentation::ui::OverviewUi overview_ui;
+    bool distance_fog_shown{true};
     std::unique_ptr<OverviewFadeView> overview_fade;
     // The report's "overview_ui" object.
     [[nodiscard]] std::string overview_report_json() const;
@@ -583,6 +626,7 @@ struct MapMode::State final {
     bool skydome_drawn{};
     std::size_t skydome_dome_surfaces{};
     std::size_t skydome_sun_surfaces{};
+    std::size_t skydome_scrolling_surfaces{};
     // Surfaces of the sky model the land sky path did not draw, each with its cause.
     std::vector<std::string> skydome_skipped;
     // The sky dome and sun instances (#8643), rendered once into the scene's sky cube after the first submit.
@@ -602,7 +646,16 @@ struct MapMode::State final {
     // P1-06 #27 land look: blend layers, sky surfaces, approximate water and
     // the default framing (land_look.hpp).
     land_look::TerrainBlendReport terrain_blend;
+    bool ground_relief{}; // the choice; a scene without lights draws none, nor does a map whose relief textures were refused
+    // A developer's check: this one of the relief's two textures counts as refused.
+    GodotRenderer::PairRefusal ground_relief_refusal{GodotRenderer::PairRefusal::none};
+    bool ground_relief_unpacked{}; // the same: they are not compressed
+    [[nodiscard]] GodotRenderer::TextureArrayStorage relief_storage() const {
+        return ground_relief_unpacked ? GodotRenderer::TextureArrayStorage::unpacked : GodotRenderer::TextureArrayStorage::blocks;
+    }
+    [[nodiscard]] bool draws_ground_relief() const { return ground_relief && policy != lighting::Policy::off; }
     land_look::WaterComposition water;
+    land_look::WaterLook water_look{land_look::WaterLook::standard};
     std::string requested_view;
     std::optional<float> requested_zoom;
     std::optional<float> requested_yaw;
@@ -637,6 +690,9 @@ struct MapMode::State final {
     std::map<std::uint64_t, AttachedClip> attached_clips;
     MapOwnerInput attached_owners;
     std::size_t attached_budget{};
+    bool attached_budget_reported{}; // the load notes for points without a budget are out
+    // The mount layer that supplies the map (the source of its load notes); empty when the file system has no record.
+    [[nodiscard]] std::string map_layer_id() const;
     std::size_t attached_drain_headroom{};
     std::string attached_animation_failure;
     [[nodiscard]] bool effect_animation_idle() const {
@@ -724,6 +780,7 @@ struct MapMode::State final {
     std::size_t particle_placements_empty{};
     std::size_t particle_placements_outside_view{};
     std::size_t particle_placements_subpixel_heat{};
+    std::size_t particle_placements_hidden{}; // behind scenery, while the same effect shows at another point
     bool particle_evidence_verified{};
     std::size_t particle_rids_after_release{};
     std::size_t particle_resources_after_release{};
@@ -793,6 +850,10 @@ struct MapMode::State final {
                                    const assets::ObjectTypeCatalog& catalog, const std::string& catalog_failure,
                                    const EnqueueLoadStep& enqueue = {});
     [[nodiscard]] bool finish_ready_space(bool ready);
+    // At the end of a battle's load: gives back the objects the load merged in the catalog's cache.
+    void release_resolved_xml();
+    std::vector<data::ResolvedId> resolved_xml_dropped; // what it gave back, written by the worker
+    std::future<void> resolved_xml_release; // its end waits for the worker
     void install_land_move_trace_log();
     [[nodiscard]] bool ready_land_population(const assets::Map& map, std::vector<sim::RenderInstance>& instances,
                                              sim::AssetId& next_asset, sim::EntityId& next_entity,
@@ -816,6 +877,7 @@ struct MapMode::State final {
     struct Bounds final {
         std::array<float, 3> minimum{};
         std::array<float, 3> maximum{};
+        bool casts_shadow{true};
     };
     std::vector<Bounds> unit_bounds;
     std::shared_ptr<const sim::RenderSnapshot> terrain_snapshot;
@@ -850,24 +912,48 @@ struct MapMode::State final {
     // battle at random (R-SEL-03); an eye check picks the one a retail capture
     // drew. It selects the skydome and, with --eawr-environment map, the
     // lighting, shadow colour and wind. Default 0; a space map takes only 0.
+    // `battle` instead of a number, and a land battle started from the menus: the record the battle itself drew.
     std::optional<std::uint32_t> environment_record_argument;
+    bool battle_light{};
+    // The map's records, kept for a change of light in a land battle (R-SEL-06..08), and which one is drawn.
+    std::vector<assets::EnvironmentDescriptor> land_lights;
+    lighting::LightChange light_change;
+    std::uint64_t light_changes{};
+    std::uint32_t drawn_light{}; // the battle's draw, before a record that cannot be read is passed over
+    land_look::TextureLookup cloud_texture_lookup;
+    // --eawr-environment-change <tick>:<record>: a test's script call, made once at that battle tick.
+    std::optional<std::pair<std::uint64_t, std::uint32_t>> light_change_test;
+    // Reads the record's lights and fog and, `with_sky_motion`, its wind and clouds. False and nothing changed for a record
+    // whose lights cannot be read.
+    [[nodiscard]] bool read_light(const assets::EnvironmentDescriptor& record, bool with_sky_motion);
+    void choose_start_light(const assets::Map& map);
+    void change_light(std::uint32_t record, bool with_sky_motion);
     std::uint32_t environment_record{};
     std::string environment_record_name;
     lighting::Environment environment{lighting::alo_viewer_default_environment()};
     // #147 foliage wind: the environment record's wind with
     // --eawr-environment map (R-WX-01), none otherwise (the scene default).
-    // Tree.fx and Grass.fx surfaces bend under it on the scene clock: in a
-    // capture the idle clock's held sample (plus --eawr-map-idle-offset) in
-    // seconds, in the live view real frame time from the idle offset on.
+    // Tree.fx and Grass.fx surfaces bend under it on the effect clock that
+    // pose_units hands every other moving surface (W-09).
     std::optional<lighting::wind::EnvironmentWind> wind;
     float wind_clock_seconds{};
     std::uint64_t wind_tree_surfaces{};
     std::uint64_t wind_grass_surfaces{};
     std::uint64_t wind_widened_placements{};
-    void advance_wind(double delta);
+    // The map's cloud shadows (docs/behaviour/map-cloud-layer.md): the same record's layer and the mounted effects that read
+    // it. Both empty without --eawr-environment map or without a usable texture; then nothing is darkened.
+    std::optional<lighting::CloudLayer> cloud_layer;
+    std::optional<lighting::EffectCloudReaders> cloud_readers;
+    float cloud_clock_seconds{};
+    std::uint64_t cloud_clock_frames{}; // the admitted battle frames already in it
+    void set_up_cloud_layer(const land_look::TextureLookup& lookup);
+    void change_cloud_layer(lighting::CloudLayer next);
+    void advance_clouds();
+    void advance_wind(std::uint32_t sample);
     GodotRenderer::LightingState configured_lighting;
     GodotRenderer::LightingState other_lighting;
     bool skydome_casts_shadows{true};
+    std::vector<std::string> models_without_shadow_mesh;  // placed scenery models that cast no shadow
     struct Phase final {
         std::string name;
         std::function<void(State&)> apply;
@@ -910,6 +996,9 @@ struct MapMode::State final {
     double timed_seconds{};
     void record_frame_trace(double delta, const core::tick_profile::Recording& ui_recording);
     void update_attract_camera(double delta, const std::optional<int>& finished);
+    // The tether (TT-7) and a script's camera scroll (OPC-20: one step per call). Only finalize_camera calls it, so that each runs
+    // once per frame (#9892).
+    bool step_player_camera();
     bool update_follow_camera(const std::optional<int>& finished);
     [[nodiscard]] bool advance_map_camera(double delta);
     [[nodiscard]] std::optional<int> process_comparison_capture();

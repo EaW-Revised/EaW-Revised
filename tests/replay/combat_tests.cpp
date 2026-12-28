@@ -1901,6 +1901,88 @@ void test_base_power() {
     expect(hashes.size() == 2 && hashes[0] == hashes[1], "BP-01: equal on 1 and 4 workers");
 }
 
+// BP-01, T-08, OR-12: an attack order's target is dropped while base power is off. An object without a locomotor has no
+// formation to name it again, so with the power back it holds nothing until a new order or its own scan, also when its
+// type has a speed and a turn rate. A ship that can move locks the target its standing order names again.
+void test_base_power_forgets_order() {
+    enum class Case { marked, scans, mobile };
+    constexpr std::uint64_t off = 60, on = 120, again = 200, end = 240;
+    const auto fight = [&](const Case kind, const std::size_t workers) {
+        tactical::DurabilityTable health;
+        for (const auto type : {fighter_type, transport_type, gunship_type}) {
+            tactical::DurabilityProfile profile;
+            profile.type_id = type;
+            profile.max_hull = units(100);
+            profile.requires_base_power = type == gunship_type;
+            profile.provides_base_power = type == transport_type;
+            health.profiles.push_back(profile);
+        }
+        auto motion = turning_motion();
+        auto own = motion.profiles.front();
+        own.type_id = gunship_type;
+        motion.profiles.push_back(own);
+        if (kind == Case::mobile) motion.hyperspace_cancel_types = {gunship_type};
+        const auto create = [&] {
+            auto created = tactical::TacticalSession::create(setup({unit(1, gunship_type, 1, at(0, 0)),
+                unit(2, fighter_type, 2, at(500, 0), true), unit(3, fighter_type, 2, at(300, 0), true),
+                unit(4, transport_type, 1, at(-500, 0))}), sensors(2000), health, motion, std::nullopt, table());
+            expect(static_cast<bool>(created), "BP-01: the ordered session is created");
+            return std::move(created).value();
+        };
+        auto value = create();
+        const auto submit = [&](const std::uint64_t tick, const tactical::PlayerId player, const std::uint32_t sequence,
+            const eawr::sim::EntityId id, const tactical::CommandPayload& payload) {
+            expect(static_cast<bool>(value.submit({{tick, player, sequence}, {id}, payload})), "BP-01: a command is submitted");
+        };
+        submit(0, 1, 0, 1, tactical::AttackPayload{2});
+        // The mark stops only the object's own scan (POF-02), so nothing but the order can give it a target.
+        if (kind == Case::marked) submit(0, 1, 1, 1, tactical::ScriptPreventOpportunityFirePayload{true});
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (std::uint64_t tick = 0; tick < end; ++tick) {
+            // The relay goes to the enemy and comes back.
+            if (tick == off) submit(tick, 1, 2, 4, tactical::ScriptChangeOwnerPayload{2});
+            if (tick == on) submit(tick, 2, 0, 4, tactical::ScriptChangeOwnerPayload{1});
+            if (tick == again) submit(tick, 1, 3, 1, tactical::AttackPayload{2});
+            const auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "BP-01: the ordered session steps");
+            if (!stepped) break;
+            hashes.push_back(stepped.value().state_sha256);
+            const auto held = std::pair{value.combat_state(1)->attack_target, value.combat_state(1)->direct};
+            const std::pair<eawr::sim::EntityId, bool> none{eawr::sim::invalid_entity_id, false}, ordered{2, true};
+            const auto where = ", case " + std::to_string(static_cast<int>(kind)) + " tick " + std::to_string(tick);
+            if (tick < off || tick > again) {
+                expect(held == ordered, "BP-01: with power an attack order holds its target" + where);
+            } else if (tick > off && tick < on) {
+                expect(held == none, "BP-01: without power the ordered target is dropped" + where);
+            } else if (tick > on && tick < again && kind == Case::marked) {
+                expect(held == none, "BP-01: with the power back the order is forgotten" + where);
+            } else if (tick > on && tick < again && kind == Case::scans) {
+                expect(held == none || held == std::pair<eawr::sim::EntityId, bool>{3, false},
+                    "BP-01: with the power back only its own scan gives it a target" + where);
+                if (tick + 1 == again) expect(held.first == 3, "BP-01: its scan takes the nearest target");
+            } else if (tick > on && tick < again) {
+                expect(held == ordered, "OR-12: a ship's standing order locks its target again" + where);
+            }
+            if (tick == 30 || tick == 90 || tick == 150) {
+                const auto saved = value.save_checkpoint_state();
+                expect(static_cast<bool>(saved), "BP-01: a checkpoint saves");
+                if (!saved) break;
+                auto fresh = create();
+                expect(fresh.load_checkpoint_state(saved.value()).has_value()
+                    && fresh.canonical_state_bytes() == value.canonical_state_bytes(), "BP-01: the checkpoint restores the battle");
+                value = std::move(fresh);
+            }
+        }
+        return hashes;
+    };
+    for (const auto kind : {Case::marked, Case::scans, Case::mobile}) {
+        const auto reference = fight(kind, 1);
+        for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
+            expect(fight(kind, workers) == reference, "BP-01: a forgotten order is equal on 1/2/4/8 workers");
+    }
+}
+
 // WSD-13, legacy #10534: a mod's death leftover (default-on SELF_DESTRUCT, no commands) counts for its side until its
 // countdown ends it, and the battle is then decided. Left running it would hold the battle open for good.
 void test_default_self_destruct() {
@@ -1989,6 +2071,7 @@ int main(int argc, char** argv) {
     test_retention_and_replacement();
     test_fire_cycle();
     test_attack_order();
+    test_scan_stops_at_first_choice();
     test_neutral_relationships();
     test_ship_level_choice();
     test_ship_level_suitability();
@@ -1999,9 +2082,19 @@ int main(int argc, char** argv) {
     test_targeting_set_override();
     test_targeting_set_session();
     test_restrictions_and_fog();
+    test_scan_across_players();
+    test_fogged_ship_target_drop();
+    test_ordered_restricted_target();
+    test_opportunity_flags();
+    test_destroyed_hardpoint_recharge();
+    test_initial_countdown();
+    test_hardpoint_scatter();
     test_noncollidable_opportunity_target();
+    test_search_aim_matches_every_point_test();
+    test_search_aim_keeps_a_touching_target();
     test_special_weapon_service();
     test_base_power();
+    test_base_power_forgets_order();
     test_default_self_destruct();
     test_charged_blast_budget();
     test_ai_opportunity_cutoff();
@@ -2011,6 +2104,7 @@ int main(int argc, char** argv) {
     test_hardpoint_min_range();
     test_launcher_cone();
     test_object_turret();
+    test_object_turret_squadron_reach();
     test_hardpoint_turret();
     test_fire_bone_pole();
     test_object_weapon_cone();
@@ -2031,6 +2125,7 @@ int main(int argc, char** argv) {
     test_orders_approach();
     test_orders_attack_move();
     test_orders_attack_detour();
+    test_failed_search_replays();
     test_orders_guard();
     test_orders_workers_and_replay();
     test_orders_phase();

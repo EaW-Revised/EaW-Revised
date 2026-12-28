@@ -1,0 +1,744 @@
+--- a/libs/vkd3d-common/debug.c
++++ b/libs/vkd3d-common/debug.c
+@@ -288,8 +288,8 @@
+ const char *debugstr_an(const char *str, size_t n)
+ {
+     char *buffer, *ptr;
++    unsigned char c;
+     int escape_char;
+-    char c;
+ 
+     if (!str)
+         return "(null)";
+--- a/libs/vkd3d-shader/d3dbc.c
++++ b/libs/vkd3d-shader/d3dbc.c
+@@ -328,9 +328,14 @@
+ 
+     uint16_t texture_descriptors;
+ 
++    /* The blocks that are open, the innermost last. */
++    enum vkd3d_shader_opcode blocks[32];
++    unsigned int block_count;
++
+     struct
+     {
+ #define MAX_CONSTANT_COUNT 8192
++#define MAX_SAMPLER_COUNT 16
+         uint32_t def_mask[VKD3D_BITMAP_SIZE(MAX_CONSTANT_COUNT)];
+         uint32_t count;
+     } constants[3];
+@@ -1145,6 +1150,22 @@
+     *ptr += (opcode_info->dst_count + opcode_info->src_count);
+ }
+ 
++static void d3dbc_validate_indirect_address(struct vkd3d_shader_sm1_parser *parser,
++        struct d3dbc_src_operand *rel_addr)
++{
++    if (rel_addr->o.has_rel_addr)
++    {
++        vkd3d_shader_parser_error(&parser->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_INDIRECT_ADDRESS,
++                "An indirect address cannot itself have an indirect address.\n");
++        rel_addr->o.has_rel_addr = false;
++    }
++
++    /* Only a0 and aL are address registers. No other register is counted as used here. */
++    if ((rel_addr->o.type != D3DBC_REGISTER_ADDR && rel_addr->o.type != D3DBC_REGISTER_LOOP) || rel_addr->o.index)
++        vkd3d_shader_parser_error(&parser->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_INDIRECT_ADDRESS,
++                "Register type %#x, index %u is not an address register.", rel_addr->o.type, rel_addr->o.index);
++}
++
+ static void d3dbc_read_src_operand(struct vkd3d_shader_sm1_parser *parser,
+         const uint32_t **ptr, struct d3dbc_src_operand *src, struct d3dbc_src_operand *rel_addr)
+ {
+@@ -1154,12 +1175,7 @@
+     if (has_relative_address(token))
+     {
+         d3dbc_parse_src_operand(parser, rel_addr, addr_token);
+-        if (rel_addr->o.has_rel_addr)
+-        {
+-            vkd3d_shader_parser_error(&parser->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_INDIRECT_ADDRESS,
+-                    "An indirect address cannot itself have an indirect address.\n");
+-            rel_addr->o.has_rel_addr = false;
+-        }
++        d3dbc_validate_indirect_address(parser, rel_addr);
+     }
+     d3dbc_parse_src_operand(parser, src, token);
+ }
+@@ -1173,12 +1189,7 @@
+     if (has_relative_address(token))
+     {
+         d3dbc_parse_src_operand(parser, rel_addr, addr_token);
+-        if (rel_addr->o.has_rel_addr)
+-        {
+-            vkd3d_shader_parser_error(&parser->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_INDIRECT_ADDRESS,
+-                    "An indirect address cannot itself have an indirect address.\n");
+-            rel_addr->o.has_rel_addr = false;
+-        }
++        d3dbc_validate_indirect_address(parser, rel_addr);
+     }
+     d3dbc_parse_dst_operand(parser, dst, token);
+ }
+@@ -1302,6 +1313,12 @@
+         case VSIR_OP_TEXREG2GB:
+         case VSIR_OP_TEXREG2RGB:
+             sampler_idx = ins->dst[0].reg.idx[0].offset;
++            if (sampler_idx >= MAX_SAMPLER_COUNT)
++            {
++                vkd3d_shader_parser_error(&d3dbc->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_INDEX,
++                        "Invalid texture register index %u.", sampler_idx);
++                break;
++            }
+             if ((d3dbc->texture_descriptors & (1u << sampler_idx)))
+                 break;
+ 
+@@ -1317,8 +1334,175 @@
+     }
+ }
+ 
++/* Every block ends with its own end, and a break stands in a loop. The later passes build the program's blocks from that. */
++static void d3dbc_validate_block(struct vkd3d_shader_sm1_parser *sm1, enum vkd3d_shader_opcode opcode)
++{
++    enum vkd3d_shader_opcode begin = VSIR_OP_INVALID;
++    unsigned int i;
++
++    switch (opcode)
++    {
++        case VSIR_OP_IF:
++        case VSIR_OP_IFC:
++        case VSIR_OP_LOOP:
++        case VSIR_OP_REP:
++            if (sm1->block_count >= ARRAY_SIZE(sm1->blocks))
++                break;
++            sm1->blocks[sm1->block_count++] = opcode == VSIR_OP_IFC ? VSIR_OP_IF : opcode;
++            return;
++
++        case VSIR_OP_BREAK:
++        case VSIR_OP_BREAKC:
++        case VSIR_OP_BREAKP:
++            for (i = 0; i < sm1->block_count; ++i)
++            {
++                if (sm1->blocks[i] == VSIR_OP_LOOP || sm1->blocks[i] == VSIR_OP_REP)
++                    return;
++            }
++            break;
++
++        case VSIR_OP_ELSE:
++            if (sm1->block_count && sm1->blocks[sm1->block_count - 1] == VSIR_OP_IF)
++            {
++                sm1->blocks[sm1->block_count - 1] = VSIR_OP_ELSE;
++                return;
++            }
++            break;
++
++        case VSIR_OP_ENDIF:
++            begin = VSIR_OP_IF;
++            break;
++
++        case VSIR_OP_ENDLOOP:
++            begin = VSIR_OP_LOOP;
++            break;
++
++        case VSIR_OP_ENDREP:
++            begin = VSIR_OP_REP;
++            break;
++
++        default:
++            return;
++    }
++
++    if (sm1->block_count && begin != VSIR_OP_INVALID && (sm1->blocks[sm1->block_count - 1] == begin
++            || (begin == VSIR_OP_IF && sm1->blocks[sm1->block_count - 1] == VSIR_OP_ELSE)))
++    {
++        --sm1->block_count;
++        return;
++    }
++
++    vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_OPCODE,
++            "Instruction %#x does not match the open blocks.", opcode);
++}
++
+ static void shader_sm1_validate_instruction(struct vkd3d_shader_sm1_parser *sm1, struct vkd3d_shader_instruction *ins)
+ {
++    const struct vkd3d_shader_version *version = &sm1->program->shader_version;
++    unsigned int texture_count = version->major > 1 ? 8 : version->minor > 3 ? 6 : 4;
++    unsigned int row_count = 0, i;
++
++    d3dbc_validate_block(sm1, ins->opcode);
++
++    /* Version 1 turns these registers into temporaries, for which the later passes hold one table. */
++    for (i = 0; i < ins->dst_count + ins->src_count; ++i)
++    {
++        const struct vsir_operand *reg = i < ins->dst_count ? &ins->dst[i].reg : &ins->src[i - ins->dst_count].reg;
++
++        if (reg->type == VSIR_REGISTER_TEXTURE && reg->idx[0].offset >= texture_count)
++            vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_INDEX,
++                    "Invalid texture register index %u.", reg->idx[0].offset);
++        if (reg->type == VSIR_REGISTER_TEMP && reg->idx[0].offset >= 32)
++            vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_INDEX,
++                    "Invalid temporary register index %u.", reg->idx[0].offset);
++    }
++
++    if (ins->opcode == VSIR_OP_M3x2)
++        row_count = 2;
++    else if (ins->opcode == VSIR_OP_M3x3 || ins->opcode == VSIR_OP_M4x3)
++        row_count = 3;
++    else if (ins->opcode == VSIR_OP_M3x4 || ins->opcode == VSIR_OP_M4x4)
++        row_count = 4;
++    if (row_count && ins->dst[0].write_mask != (1u << row_count) - 1)
++        vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_WRITEMASK,
++                "Invalid write mask %#x for a matrix of %u rows.", ins->dst[0].write_mask, row_count);
++    /* The rows are registers in a row. Others, such as the loop counter, have no neighbours. */
++    if (row_count && ins->src[1].reg.type != VSIR_REGISTER_CONST && ins->src[1].reg.type != VSIR_REGISTER_TEMP
++            && ins->src[1].reg.type != VSIR_REGISTER_INPUT)
++        vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_TYPE,
++                "Register type %#x cannot hold a matrix.", ins->src[1].reg.type);
++
++    if ((ins->opcode == VSIR_OP_TEXLD || ins->opcode == VSIR_OP_TEXLDD || ins->opcode == VSIR_OP_TEXLDL)
++            && ins->src_count >= 2)
++    {
++        const struct vsir_operand *reg = &ins->src[1].reg;
++
++        if (reg->type != VSIR_REGISTER_COMBINED_SAMPLER || reg->idx[0].rel_addr || ins->src[1].modifiers)
++            vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_TYPE,
++                    "Register type %#x is not a plain sampler.", reg->type);
++        else if (reg->idx[0].offset >= MAX_SAMPLER_COUNT || !(sm1->texture_descriptors & (1u << reg->idx[0].offset)))
++            vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_INDEX,
++                    "Sampler %u is not declared.", reg->idx[0].offset);
++    }
++
++    /* The later passes read the number of this register as a texture register, whatever its type is. */
++    switch (ins->opcode)
++    {
++        case VSIR_OP_TEXBEM:
++        case VSIR_OP_TEXBEML:
++        case VSIR_OP_TEXDP3:
++        case VSIR_OP_TEXDP3TEX:
++        case VSIR_OP_TEXM3x2DEPTH:
++        case VSIR_OP_TEXM3x2PAD:
++        case VSIR_OP_TEXM3x2TEX:
++        case VSIR_OP_TEXM3x3:
++        case VSIR_OP_TEXM3x3PAD:
++        case VSIR_OP_TEXM3x3SPEC:
++        case VSIR_OP_TEXM3x3TEX:
++        case VSIR_OP_TEXM3x3VSPEC:
++        case VSIR_OP_TEXREG2AR:
++        case VSIR_OP_TEXREG2GB:
++        case VSIR_OP_TEXREG2RGB:
++            if (ins->dst[0].reg.type != VSIR_REGISTER_TEXTURE || ins->src[0].reg.type != VSIR_REGISTER_TEXTURE)
++                vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_TYPE,
++                        "A texture instruction needs texture registers.");
++            break;
++
++        default:
++            break;
++    }
++
++    /* The later passes rewrite these modifiers first, which replaces the register whose number is the texture stage. */
++    if (sm1->program->shader_version.major == 1 && ins->dst_count)
++    {
++        switch (ins->opcode)
++        {
++            case VSIR_OP_TEXREG2AR:
++            case VSIR_OP_TEXREG2GB:
++            case VSIR_OP_TEXREG2RGB:
++                if (ins->src[0].modifiers)
++                    vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_OPCODE,
++                            "Source modifier %#x on a texture instruction.", ins->src[0].modifiers);
++                /* fall through */
++            case VSIR_OP_BEM:
++            case VSIR_OP_TEX:
++            case VSIR_OP_TEXBEM:
++            case VSIR_OP_TEXBEML:
++            case VSIR_OP_TEXCOORD:
++            case VSIR_OP_TEXCRD:
++            case VSIR_OP_TEXDEPTH:
++            case VSIR_OP_TEXKILL:
++            case VSIR_OP_TEXLD:
++                if (ins->dst[0].shift)
++                    vkd3d_shader_parser_error(&sm1->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_OPCODE,
++                            "Result scale %#x on a texture instruction.", ins->dst[0].shift);
++                break;
++
++            default:
++                break;
++        }
++    }
++
+     if ((ins->opcode == VSIR_OP_BREAKP || ins->opcode == VSIR_OP_IF) && ins->flags)
+     {
+         vkd3d_shader_parser_warning(&sm1->p, VKD3D_SHADER_WARNING_D3DBC_IGNORED_INSTRUCTION_FLAGS,
+@@ -1559,7 +1743,14 @@
+             semantic->resource.range.first = semantic->resource.range.last = resource_idx;
+ 
+             add_signature_element_from_semantic(parser, semantic);
+-            if (semantic->resource_type)
++            if (semantic->resource_type && (resource_idx >= MAX_SAMPLER_COUNT
++                    || semantic->resource.reg.reg.type != VSIR_REGISTER_COMBINED_SAMPLER))
++            {
++                vkd3d_shader_parser_error(&parser->p, VKD3D_SHADER_ERROR_D3DBC_INVALID_REGISTER_INDEX,
++                        "Register type %#x, index %u cannot be declared as a sampler.",
++                        semantic->resource.reg.reg.type, resource_idx);
++            }
++            else if (semantic->resource_type)
+             {
+                 d3dbc_add_combined_sampler_descriptor(parser, resource_idx, semantic->resource_type);
+                 parser->texture_descriptors |= (1u << resource_idx);
+@@ -1807,6 +1998,10 @@
+             return ret;
+         }
+     }
++
++    if (sm1.block_count)
++        vkd3d_shader_parser_error(&sm1.p, VKD3D_SHADER_ERROR_D3DBC_UNEXPECTED_EOF,
++                "%u block(s) are not closed.", sm1.block_count);
+ 
+     for (i = 0; i < 3; ++i)
+     {
+--- a/libs/vkd3d-shader/hlsl.c
++++ b/libs/vkd3d-shader/hlsl.c
+@@ -1296,11 +1296,12 @@
+         case HLSL_CLASS_NULL:
+             return 1;
+ 
++        /* Not valid for a variable, which is an error of its own. */
+         case HLSL_CLASS_EFFECT_GROUP:
+         case HLSL_CLASS_PASS:
+         case HLSL_CLASS_TECHNIQUE:
+         case HLSL_CLASS_VOID:
+-            break;
++            return 0;
+     }
+ 
+     vkd3d_unreachable();
+--- a/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d-shader/hlsl.y
+@@ -1111,6 +1111,11 @@
+         bool unbounded_res_array = false;
+         unsigned int k;
+ 
++        if (type->class == HLSL_CLASS_VOID)
++        {
++            hlsl_error(ctx, &v->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE, "A struct field cannot be of type void.");
++            type = ctx->builtin_types.error;
++        }
+         field->type = type;
+ 
+         if (hlsl_version_ge(ctx, 5, 1) && hlsl_type_is_resource(type))
+@@ -1344,7 +1349,7 @@
+                     "Expected %u components in initializer, but got %u.", component_count, size);
+         }
+ 
+-        for (i = 0; i < param->initializer.args_count; ++i)
++        for (i = 0; i < param->initializer.args_count && component_count == size; ++i)
+         {
+             initialize_var_components(ctx, param->initializer.instrs, var,
+                     &store_index, param->initializer.args[i], true);
+@@ -1697,13 +1702,25 @@
+     hlsl_release_string_buffer(ctx, string);
+ }
+ 
++static bool check_operand(struct hlsl_ctx *ctx, struct hlsl_block *block,
++        const struct hlsl_ir_node *arg, const struct vkd3d_shader_location *loc)
++{
++    if (hlsl_is_numeric_type(arg->data_type))
++        return true;
++
++    if (arg->data_type->class != HLSL_CLASS_ERROR)
++        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE, "The operand is not numeric.");
++    block->value = ctx->error_instr;
++    return false;
++}
++
+ static struct hlsl_ir_node *add_unary_arithmetic_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
+         enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg, const struct vkd3d_shader_location *loc)
+ {
+     struct hlsl_ir_node *args[HLSL_MAX_OPERANDS] = {arg};
+ 
+-    if (arg->data_type->class == HLSL_CLASS_ERROR)
+-        return arg;
++    if (!check_operand(ctx, block, arg, loc))
++        return block->value;
+ 
+     return add_expr(ctx, block, op, args, arg->data_type, loc);
+ }
+@@ -1711,8 +1728,8 @@
+ static struct hlsl_ir_node *add_unary_bitwise_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
+         enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg, const struct vkd3d_shader_location *loc)
+ {
+-    if (arg->data_type->class == HLSL_CLASS_ERROR)
+-        return arg;
++    if (!check_operand(ctx, block, arg, loc))
++        return block->value;
+ 
+     check_integer_type(ctx, arg);
+ 
+@@ -1725,8 +1742,8 @@
+     struct hlsl_ir_node *args[HLSL_MAX_OPERANDS] = {0};
+     struct hlsl_type *bool_type;
+ 
+-    if (arg->data_type->class == HLSL_CLASS_ERROR)
+-        return arg;
++    if (!check_operand(ctx, block, arg, loc))
++        return block->value;
+ 
+     bool_type = hlsl_change_base_type(ctx, arg->data_type, HLSL_TYPE_BOOL);
+     args[0] = add_implicit_conversion(ctx, block, arg, bool_type, loc);
+@@ -1768,6 +1785,9 @@
+         enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg1, struct hlsl_ir_node *arg2,
+         const struct vkd3d_shader_location *loc)
+ {
++    if (!check_operand(ctx, block, arg1, loc) || !check_operand(ctx, block, arg2, loc))
++        return block->value;
++
+     check_integer_type(ctx, arg1);
+     check_integer_type(ctx, arg2);
+ 
+@@ -1824,6 +1844,9 @@
+     struct hlsl_type *return_type, *integer_type;
+     enum hlsl_type_class type;
+     unsigned int dimx, dimy;
++
++    if (!check_operand(ctx, block, arg1, loc) || !check_operand(ctx, block, arg2, loc))
++        return block->value;
+ 
+     check_integer_type(ctx, arg1);
+     check_integer_type(ctx, arg2);
+@@ -1934,14 +1957,15 @@
+     hlsl_block_add_block(block1, block2);
+     destroy_block(block2);
+ 
+-    if (arg1->data_type->class == HLSL_CLASS_ERROR || arg2->data_type->class == HLSL_CLASS_ERROR)
++    if (!arg1 || !arg2
++            || arg1->data_type->class == HLSL_CLASS_ERROR || arg2->data_type->class == HLSL_CLASS_ERROR)
+     {
+         block1->value = ctx->error_instr;
+         return block1;
+     }
+ 
+     if (add_binary_expr(ctx, block1, op, arg1, arg2, loc) == NULL)
+-        return NULL;
++        block1->value = ctx->error_instr;
+ 
+     return block1;
+ }
+@@ -2495,6 +2519,12 @@
+ 
+     if (basic_type->class == HLSL_CLASS_MATRIX)
+         VKD3D_ASSERT(basic_type->modifiers & HLSL_MODIFIERS_MAJORITY_MASK);
++
++    if (basic_type->class == HLSL_CLASS_VOID)
++    {
++        hlsl_error(ctx, &v->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE, "A variable cannot be of type void.");
++        basic_type = ctx->builtin_types.error;
++    }
+ 
+     type = basic_type;
+ 
+@@ -5117,7 +5147,8 @@
+ 
+     if (arg_type->class == HLSL_CLASS_SCALAR)
+     {
+-        hlsl_block_add_instr(params->instrs, arg);
++        /* The argument is in the block already. */
++        params->instrs->value = arg;
+         return true;
+     }
+ 
+@@ -6964,7 +6995,6 @@
+     if (selector->data_type->class == HLSL_CLASS_ERROR)
+     {
+         destroy_switch_cases(cases);
+-        destroy_block(block);
+         cleanup_parse_attribute_list(attributes);
+         return true;
+     }
+--- a/libs/vkd3d-shader/ir.c
++++ b/libs/vkd3d-shader/ir.c
+@@ -1836,6 +1836,10 @@
+     VKD3D_ASSERT(dst[0].write_mask == ((1u << reg_count) - 1));
+     VKD3D_ASSERT(src[1].reg.idx_count == 1);
+ 
++    /* A modifier on the matrix has already been lowered to a single value, which has no further rows. */
++    if (src[1].reg.type == VSIR_REGISTER_SSA)
++        return VKD3D_ERROR_INVALID_SHADER;
++
+     if (!(ins = vsir_program_iterator_insert_before(mnxn, &it, reg_count - 1)))
+         return VKD3D_ERROR_OUT_OF_MEMORY;
+ 
+@@ -2735,6 +2739,12 @@
+     vsir_src_operand_init_sampler(&srcs[2], idx, idx);
+ 
+     sampler = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER, idx);
++    if (!sampler)
++    {
++        vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_VSIR_INVALID_RESOURCE_TYPE,
++                "Texture %u is not declared.", idx);
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
+     if (sampler->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_SAMPLER_COMPARISON_MODE)
+     {
+         enum vkd3d_shader_swizzle_component ref = vsir_swizzle_get_component(srcs[0].swizzle, 2);
+@@ -2828,6 +2838,12 @@
+     vsir_src_operand_init_sampler(&srcs[2], idx, idx);
+ 
+     sampler = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER, idx);
++    if (!sampler)
++    {
++        vkd3d_shader_error(message_context, &tex->location, VKD3D_SHADER_ERROR_VSIR_INVALID_RESOURCE_TYPE,
++                "Texture %u is not declared.", idx);
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
+     if (sampler->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_SAMPLER_COMPARISON_MODE)
+     {
+         enum vkd3d_shader_swizzle_component ref = vsir_swizzle_get_component(srcs[0].swizzle, 2);
+@@ -3035,6 +3051,12 @@
+     vsir_src_operand_init_sampler(&srcs[2], idxN, idxN);
+ 
+     sampler = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER, idxN);
++    if (!sampler)
++    {
++        vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_VSIR_INVALID_RESOURCE_TYPE,
++                "Texture %u is not declared.", idxN);
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
+     if (ins->opcode == VSIR_OP_TEX && sampler->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_SAMPLER_COMPARISON_MODE)
+     {
+         ins->opcode = VSIR_OP_SAMPLE_C;
+@@ -3391,6 +3413,12 @@
+      * Note that the t# destination will subsequently be turned into a temp. */
+ 
+     descriptor = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER, idx);
++    if (!descriptor)
++    {
++        vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_VSIR_INVALID_RESOURCE_TYPE,
++                "Texture %u is not declared.", idx);
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
+     if (descriptor->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_SAMPLER_COMPARISON_MODE)
+     {
+         vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
+@@ -3399,6 +3427,12 @@
+     }
+ 
+     descriptor = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, idx);
++    if (!descriptor)
++    {
++        vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_VSIR_INVALID_RESOURCE_TYPE,
++                "Texture %u is not declared.", idx);
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
+     if (descriptor->resource_type != VKD3D_SHADER_RESOURCE_TEXTURE_2D)
+     {
+         vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
+@@ -4413,8 +4447,9 @@
+     if (!program->has_point_size)
+         return VKD3D_OK;
+ 
+-    e = vsir_signature_find_element_by_name(&program->output_signature, "PSIZE", 0);
+-    VKD3D_ASSERT(e);
++    /* The point size may be an input only. */
++    if (!(e = vsir_signature_find_element_by_name(&program->output_signature, "PSIZE", 0)))
++        return VKD3D_OK;
+ 
+     for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+     {
+@@ -5256,6 +5291,9 @@
+ static unsigned int range_map_get_register_count(struct io_normaliser_register_data range_map[],
+         unsigned int register_idx, uint32_t write_mask)
+ {
++    /* Registers that no index range can hold are never relative-addressed. */
++    if (register_idx >= MAX_REG_OUTPUT)
++        return 0;
+     return range_map[register_idx].component[vsir_write_mask_get_component_idx(write_mask)].register_count;
+ }
+ 
+@@ -5765,15 +5803,22 @@
+ 
+         case VSIR_REGISTER_MISCTYPE:
+             if (reg->idx[0].offset == 0)
++                reg_idx = normaliser->vpos_ssa;
++            else if (reg->idx[0].offset == 1)
++                reg_idx = normaliser->vface_ssa;
++            else
++                return;
++            /* Only version 3 pixel shaders have these registers. */
++            if (reg_idx == ~0u)
+             {
+-                reg->type = VSIR_REGISTER_SSA;
+-                reg->idx[0].offset = normaliser->vpos_ssa;
++                vkd3d_shader_error(normaliser->message_context, &ins->location,
++                        VKD3D_SHADER_ERROR_VSIR_INVALID_REGISTER_TYPE,
++                        "Miscellaneous input register %u is not available.", reg->idx[0].offset);
++                normaliser->result = VKD3D_ERROR_INVALID_SHADER;
++                return;
+             }
+-            else if (reg->idx[0].offset == 1)
+-            {
+-                reg->type = VSIR_REGISTER_SSA;
+-                reg->idx[0].offset = normaliser->vface_ssa;
+-            }
++            reg->type = VSIR_REGISTER_SSA;
++            reg->idx[0].offset = reg_idx;
+             return;
+ 
+         default:
+--- a/libs/vkd3d-shader/preproc.h
++++ b/libs/vkd3d-shader/preproc.h
+@@ -76,6 +76,8 @@
+     size_t arg_count;
+ 
+     struct preproc_text body;
++
++    struct preproc_macro *next_retired;
+ };
+ 
+ struct preproc_ctx
+@@ -93,6 +95,9 @@
+     size_t expansion_count, expansion_stack_size;
+ 
+     struct rb_tree macros;
++    /* Macros that were redefined or undefined. An invocation that is being
++     * parsed, or an expansion, may still refer to them. */
++    struct preproc_macro *retired_macros;
+ 
+     /* It's possible to parse as many as two function-like macros at once: one
+      * in the main text, and another inside of #if directives. E.g.
+@@ -120,6 +125,9 @@
+         unsigned int paren_depth;
+         struct preproc_text *arg_values;
+     } text_func, directive_func;
++
++    /* What all expansions of this file have put in front of the scanner. */
++    size_t expanded_size;
+ 
+     int current_directive;
+ 
+--- a/libs/vkd3d-shader/preproc.l
++++ b/libs/vkd3d-shader/preproc.l
+@@ -375,6 +375,8 @@
+     vkd3d_string_buffer_printf(&text->text, "%s", string);
+ }
+ 
++#define PREPROC_MAX_EXPANDED_SIZE (16u * 1024 * 1024)
++
+ static bool preproc_push_expansion(struct preproc_ctx *ctx,
+         const struct preproc_text *text, const struct preproc_macro *macro, struct preproc_text *arg_values)
+ {
+@@ -390,6 +392,7 @@
+     exp->buffer.eof = false;
+     exp->macro = macro;
+     exp->arg_values = arg_values;
++    ctx->expanded_size += text->text.content_size + 16;
+     TRACE("Expansion stack size is now %zu.\n", ctx->expansion_count);
+     return true;
+ }
+@@ -440,6 +443,15 @@
+         struct preproc_func_state *func_state;
+         const char *text;
+         int token;
++
++        /* Macros that use each other never end. */
++        if (ctx->expanded_size > PREPROC_MAX_EXPANDED_SIZE)
++        {
++            if (!ctx->error)
++                vkd3d_shader_error(ctx->message_context, lloc, VKD3D_SHADER_ERROR_PP_INVALID_SYNTAX, "Macros expand to too much text.");
++            ctx->error = true;
++            return 0;
++        }
+ 
+         if (ctx->lookahead_token)
+         {
+@@ -773,6 +785,8 @@
+                                 }
+ 
+                                 vkd3d_string_buffer_printf(&ctx->buffer, "%s ", macro->name);
++                                /* The clean-up below frees the arguments. */
++                                current_arg = NULL;
+                             }
+                             preproc_func_state_cleanup(func_state);
+                         }
+@@ -849,6 +863,17 @@
+     preproc_free_macro(RB_ENTRY_VALUE(entry, struct preproc_macro, entry));
+ }
+ 
++static void preproc_free_retired_macros(struct preproc_ctx *ctx)
++{
++    struct preproc_macro *macro;
++
++    while ((macro = ctx->retired_macros))
++    {
++        ctx->retired_macros = macro->next_retired;
++        preproc_free_macro(macro);
++    }
++}
++
+ int preproc_lexer_parse(const struct vkd3d_shader_compile_info *compile_info,
+         struct vkd3d_shader_code *out, struct vkd3d_shader_message_context *message_context)
+ {
+@@ -931,6 +956,7 @@
+     yylex_destroy(ctx.scanner);
+ 
+     rb_destroy(&ctx.macros, preproc_macro_rb_free, NULL);
++    preproc_free_retired_macros(&ctx);
+     vkd3d_free(ctx.file_stack);
+     vkd3d_free(ctx.expansion_stack);
+ 
+@@ -948,6 +974,7 @@
+ 
+ fail:
+     rb_destroy(&ctx.macros, preproc_macro_rb_free, NULL);
++    preproc_free_retired_macros(&ctx);
+     vkd3d_free(source_name);
+     vkd3d_string_buffer_cleanup(&ctx.buffer);
+     return VKD3D_ERROR_OUT_OF_MEMORY;
+--- a/libs/vkd3d-shader/preproc.y
++++ b/libs/vkd3d-shader/preproc.y
+@@ -85,6 +85,13 @@
+     return NULL;
+ }
+ 
++static void preproc_retire_macro(struct preproc_ctx *ctx, struct preproc_macro *macro)
++{
++    rb_remove(&ctx->macros, &macro->entry);
++    macro->next_retired = ctx->retired_macros;
++    ctx->retired_macros = macro;
++}
++
+ bool preproc_add_macro(struct preproc_ctx *ctx, const struct vkd3d_shader_location *loc, char *name, char **arg_names,
+         size_t arg_count, const struct vkd3d_shader_location *body_loc, struct vkd3d_string_buffer *body)
+ {
+@@ -94,8 +101,7 @@
+     if ((macro = preproc_find_macro(ctx, name)))
+     {
+         preproc_warning(ctx, loc, VKD3D_SHADER_WARNING_PP_ALREADY_DEFINED, "Redefinition of %s.", name);
+-        rb_remove(&ctx->macros, &macro->entry);
+-        preproc_free_macro(macro);
++        preproc_retire_macro(ctx, macro);
+     }
+ 
+     TRACE("Defining new macro %s with %zu arguments.\n", debugstr_a(name), arg_count);
+@@ -462,8 +468,7 @@
+             if ((macro = preproc_find_macro(ctx, $2)))
+             {
+                 TRACE("Removing macro definition %s.\n", debugstr_a($2));
+-                rb_remove(&ctx->macros, &macro->entry);
+-                preproc_free_macro(macro);
++                preproc_retire_macro(ctx, macro);
+             }
+             vkd3d_free($2);
+         }
+@@ -556,6 +561,14 @@
+             char *filename;
+             int result;
+ 
++            /* An embedded null character can hide the closing quote. */
++            if (strlen($2) < 2)
++            {
++                preproc_error(ctx, &@$, VKD3D_SHADER_ERROR_PP_INCLUDE_FAILED, "Invalid file name.");
++                vkd3d_free($2);
++                YYABORT;
++            }
++
+             if (!(filename = vkd3d_malloc(strlen($2) - 1)))
+                 YYABORT;
+ 

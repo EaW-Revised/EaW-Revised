@@ -6,7 +6,10 @@
 
 Effect lookup removes the filename extension while retaining directory
 components, then checks source (`.fx`) and compiled (`.fxo`) forms at the supplied
-path and in the effect search directory. A present effect outside our supported
+path and in the effect search directories: `Data/Art/Shaders` and its `Terrain` folder
+(ML-13, RGC-120). A model that names a ground or water effect therefore finds that file and
+does not turn green. The debug build shows both folders registered for each mod root; that the
+game's own `Terrain` folder is registered the same way is assumed, not read. A present effect outside our supported
 adapters remains unsupported; file presence does not qualify its rendering.
 
 The debug build creates an embedded placeholder when lookup fails. Initial
@@ -56,6 +59,7 @@ Coruscant environment pinned to `Environment 1`:
   captures are committed.
 
 The covering GPU case checks stock surface routing, a large-hull green control,
-and the modded Coruscant view. It also preserves the existing omission control
-by mounting an invented present-but-unsupported effect file. These checks do
-not claim pixel equivalence for the project's complete lighting or shadow system.
+and the modded Coruscant view. It also compares the stock units with a control
+that mounts an invented `alDefault` effect file, where the name takes its own
+adapter (CEM-30). These checks do not claim pixel equivalence for the project's
+complete lighting or shadow system.

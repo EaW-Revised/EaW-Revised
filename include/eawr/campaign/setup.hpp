@@ -5,8 +5,11 @@
 #include "eawr/core/load_note.hpp"
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <set>
+#include <vector>
 
 namespace eawr::diagnostics { class GcMemory; }
 
@@ -33,9 +36,13 @@ struct EconomicTypeBinding { std::string name; sim::galactic::TypeId type{}; };
 class EconomicTargetContext {
 public:
     EconomicTargetContext(const units::GalacticTypeTable&, std::span<const EconomicTypeBinding>);
+    // The same over rows that live elsewhere (a campaign plan's original types), so the caller copies none of them.
+    EconomicTargetContext(std::vector<const units::GalacticType*>, std::span<const EconomicTypeBinding>);
     ~EconomicTargetContext();
     EconomicTargetContext(const EconomicTargetContext&) = delete;
     EconomicTargetContext& operator=(const EconomicTargetContext&) = delete;
+    // The first target type of this name (ASCII case-insensitive), or null.
+    [[nodiscard]] const units::GalacticType* target(std::string_view name) const;
 private:
     friend core::Result<sim::galactic::EconomicType> prepare_economic_type(const units::GalacticEconomicType&,
         sim::galactic::TypeId, std::string_view, EconomicTargetContext&, std::optional<sim::galactic::PlayerId>);
@@ -56,6 +63,8 @@ struct ProductionPreparation {
     std::optional<std::int64_t> factory_count;
     bool tutorial{};
 };
+// The build time of one offer; nothing when the factory count cannot divide it.
+[[nodiscard]] std::optional<sim::math::Fixed> production_seconds(const units::GalacticType&, const ProductionPreparation&);
 [[nodiscard]] core::Result<sim::galactic::ProductionOffer> prepare_production_offer(
     const units::GalacticType&, sim::galactic::ProductionOffer admission, const ProductionPreparation&, core::LoadNoteBuffer* notes = nullptr);
 // WGEP-69: effective inherited original-type values precede the shared zero defaults.
@@ -74,6 +83,17 @@ using CensusIdentities = std::map<std::string, sim::galactic::TypeId>;
     std::optional<sim::math::Fixed> combat_power = {}, core::LoadNoteBuffer* notes = nullptr);
 [[nodiscard]] sim::galactic::CensusPlayer prepare_census_player(
     const data::galactic::Faction&, sim::galactic::PlayerId, std::vector<sim::galactic::PlanetId> unusable_planets);
+
+// A save stores these abilities as a number, not a name: a control ability by its position among the type's admitted ones
+// (WGM-197), an income block by its authored position (WGEP-168), a spy by its authored position plus one (WGUI-19).
+enum class NumberedAbilityKind : std::uint8_t { control = 1, income = 2, spy = 3 };
+struct NumberedAbility {
+    std::string type;
+    NumberedAbilityKind kind{NumberedAbilityKind::control};
+    std::uint64_t number{};
+    std::string name; // empty when the data gives the ability no name
+    friend bool operator==(const NumberedAbility&, const NumberedAbility&) = default;
+};
 
 struct StartingForcePlacement {
     // A provider can expand a company/squadron into several live objects. Every returned ID
@@ -129,6 +149,8 @@ struct CampaignCreditCap {
 // Tech side effects, scene production and hero creation use their owning services. Influence,
 // plots/AI and object linking remain follow-up work (#1149).
 struct CampaignSetupServices {
+    // Every ability a save stores as a number, by type name, kind and number. Load data only: never part of setup identity.
+    std::vector<NumberedAbility> numbered_abilities;
     // A load owner may choose a smaller resource budget; it cannot enlarge the
     // representation's hard bound. Whole placement requests are admitted in order.
     std::size_t object_budget{sim::galactic::galactic_max_objects};

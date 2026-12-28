@@ -47,7 +47,7 @@ target_link_libraries(
 target_compile_features(lua_bridge_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(lua_bridge_tests)
 
-foreach(_eawr_mode IN ITEMS routing workers)
+foreach(_eawr_mode IN ITEMS routing workers long)
     add_test(NAME lua_bridge_${_eawr_mode} COMMAND lua_bridge_tests ${_eawr_mode})
 endforeach()
 

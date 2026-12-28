@@ -29,6 +29,14 @@ public:
         return result;
     }
 };
+// WPR-57: the holder at `index` becomes the only station type that lists `upgrade`, so losing it loses the upgrade.
+t::TacticalSetup setup_without_rehoming(t::EconomyRules& rules, const std::size_t index, const t::TypeId upgrade) {
+    auto start = setup();
+    start.units[index].type_id = 41;
+    for (auto& menu : rules.menus) if (menu.station != 41)
+        std::erase_if(menu.options, [&](const auto& item) { return item.type == upgrade; });
+    return start;
+}
 void test_staged_source_removal() {
     for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool scramble : {false, true}) {
         auto world = create(); if (!world) return;
@@ -54,7 +62,10 @@ void test_staged_source_removal() {
     }
     auto rules = economy();
     for (auto& menu : rules.menus) for (auto& item : menu.options) item.requirements.current_allies.reset();
-    auto world = create(rules); if (!world) return;
+    const auto start = setup_without_rehoming(rules, 1, 92);
+    auto made = t::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, {}, {}, rules);
+    expect(static_cast<bool>(made), "staged removal session creates"); if (!made) return;
+    auto world = std::optional<t::TacticalSession>{std::move(made).value()};
     expect(static_cast<bool>(world->submit(buy(0, 1, 0, 1, 90))), "weak retained source submits");
     expect(static_cast<bool>(world->submit(buy(0, 2, 0, 2, 92))), "strong removable source submits");
     through(*world, 3);
@@ -93,6 +104,70 @@ void test_upgrade_holder_loss() {
             "WPR-57: no home destroys held source but preserves historical build count");
         expect(world->durability_state(3)->hull == whole(100) && world->durability_state(3)->shields == whole(100),
             "WPR-51/57: no home clamps existing durability maxima");
+    }
+}
+// WPR-57 (#1016): in a skirmish whose side has several stations, a held upgrade moves to a live allied holder that lists it for
+// the upgrade owner's faction, whatever that ally's own faction. Its bonus continues; without such a holder it is lost.
+void test_skirmish_upgrade_rehoming() {
+    enum class Case { ally, entity_order, unlisted, enemy_only, unplayable };
+    for (const auto scenario : {Case::ally, Case::entity_order, Case::unlisted, Case::enemy_only, Case::unplayable}) for (const bool staged : {false, true}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto start = setup();
+            auto rules = economy();
+            // 2: an ally of another faction; 6: a second station of that ally; 7: a second station of the owner.
+            if (scenario == Case::unlisted) {
+                start.units[1].type_id = 41;
+                for (auto& menu : rules.menus) if (menu.station == 41 && menu.faction == 100)
+                    std::erase_if(menu.options, [](const auto& item) { return item.type == 90; });
+            }
+            if (scenario == Case::enemy_only) start.units[1].owner = 4;
+            // The ally stays allied but has no economy row, like a side nobody plays.
+            if (scenario == Case::unplayable) std::erase_if(rules.players, [](const auto& row) { return row.player == 2; });
+            if (scenario == Case::entity_order) {
+                start.units[1].type_id = 10;
+                start.units.push_back({6, 40, 2, {}, m::identity_quat(), {}});
+                start.units.push_back({7, 40, 1, {}, m::identity_quat(), {}});
+            }
+            auto made = t::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, {}, {}, rules);
+            expect(static_cast<bool>(made), "WPR-57: several-station skirmish creates");
+            if (!made) { std::cerr << made.error().message << '\n'; return; }
+            auto world = std::move(made).value();
+            expect(static_cast<bool>(world.submit(buy(0, 1, 0, 1, 90))), "WPR-57: rehoming upgrade submits");
+            expect(static_cast<bool>(world.submit(buy(0, 1, 1, 1, 91))), "WPR-57: level-up submits");
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            const auto advance = [&](const std::uint64_t tick) {
+                while (world.completed_tick() < tick) {
+                    const auto stepped = world.step(executor);
+                    expect(static_cast<bool>(stepped), "WPR-57: rehoming battle steps");
+                    if (!stepped) return false;
+                    hashes.push_back(stepped.value().state_sha256 + stepped.value().snapshot->sha256());
+                }
+                return true;
+            };
+            if (!advance(3)) return;
+            expect(account(world, 1).completed.size() == 1 && account(world, 1).completed.front().station == 1
+                && world.durability_state(3)->hull == whole(125), "WPR-57: the first station holds the upgrade");
+            const auto object = account(world, 1).completed.empty() ? 0 : account(world, 1).completed.front().object;
+            if (staged) expect(static_cast<bool>(world.stage_remove(1)), "WPR-57: holder stages removal");
+            else expect(static_cast<bool>(world.submit({{3, 1, 2}, {1}, t::DamagePayload{whole(100000)}})), "WPR-57: holder dies");
+            if (!staged && !advance(4)) return;
+            const auto& held = account(world, 1).completed;
+            if (scenario != Case::ally && scenario != Case::entity_order) {
+                expect(held.empty() && world.durability_state(3)->hull == whole(100),
+                    "WPR-57: without a listing ally the upgrade and its bonus are lost");
+            } else {
+                const eawr::sim::EntityId home = scenario == Case::ally ? 2 : 6;
+                expect(held.size() == 1 && held.front().type == 90 && held.front().station == home && held.front().object == object,
+                    "WPR-57: the same upgrade object moves to the first listing allied station in entity order, the owner's own not preferred");
+                expect(world.durability_state(3)->hull == whole(125), "WPR-57: its bonus continues without a gap");
+            }
+            expect(account(world, 1).lifetime.at(90) == 1, "WPR-57: moving is not another purchase");
+            if (!advance(8)) return;
+            if (workers == 1) reference = hashes;
+            else expect(hashes == reference, "WPR-57: rehoming agrees on 1/2/4/8 workers");
+        }
     }
 }
 void test_respawn_inherits_upgrade() {
@@ -405,7 +480,8 @@ void test_signed_command_reduction() {
             content.upgrades.front().bonuses = {{3, {10}, {decimal("-0.25"), {}, {}, {}, {}, {}}}};
             if (shared) content.command_bonuses = {{40, 0, {4, {10}, {decimal("0.25"), {}, {}, {}, {}, {}}}, 0, false, false, {}, {}}};
             auto health = durability(); health.profiles.front().max_shields = {};
-            auto made = t::TacticalSession::create(setup(), {}, health, {}, std::nullopt, {}, {}, {}, content);
+            const auto start = setup_without_rehoming(content, 0, 90);
+            auto made = t::TacticalSession::create(start, {}, health, {}, std::nullopt, {}, {}, {}, content);
             expect(static_cast<bool>(made), "signed health lifecycle session creates");
             if (!made) return;
             auto session = std::move(made).value();
@@ -443,7 +519,8 @@ void test_signed_command_reduction() {
             content.upgrades[2].bonuses = {{5, {10}, {Fixed{}, decimal("0.1"), {}, {}, {}, {}}}};
             if (shared) content.command_bonuses = {{40, 0, {4, {10}, {decimal("0.25"), {}, {}, {}, {}, {}}}, 0, false, false, {}, {}}};
             auto health = durability(); health.profiles.front().max_shields = {};
-            auto made = t::TacticalSession::create(setup(), {}, health, {}, std::nullopt, {}, {}, {}, content);
+            const auto start = setup_without_rehoming(content, 0, 90);
+            auto made = t::TacticalSession::create(start, {}, health, {}, std::nullopt, {}, {}, {}, content);
             expect(static_cast<bool>(made), "mixed gain/loss health session creates");
             if (!made) return;
             auto session = std::move(made).value();

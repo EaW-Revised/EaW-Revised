@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -167,6 +169,31 @@ void shell_anchor_synthetic() {
     const auto with_component = std::count_if(bound.begin(), bound.end(),
         [](const data::ui::BoundAnchor& entry) { return entry.component != nullptr; });
     expect(bound.size() == 7U && with_component == 3, "anchors bind to components by name, case-insensitively");
+}
+
+// The smallest model the ALO reader accepts: an empty skeleton and no meshes.
+std::vector<std::byte> smallest_model() {
+    std::vector<std::byte> bytes;
+    for (const std::uint32_t word : {0x200U, 0x8000000cU, 0x201U, 4U, 0U, 0x600U, 0x80000014U, 0x601U, 12U, 0x00000401U, 0x04040000U})
+        for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::byte>((word >> shift) & 0xffU));
+    bytes.insert(bytes.end(), 4, std::byte{});
+    return bytes;
+}
+
+// ANR-02: the command-bar data may name a shell by its source-art extension.
+void shell_anchor_name() {
+    test::ui::TempTree tree("shell-anchor-name");
+    test::ui::write_bytes(tree.root / "art/models/i_shell.alo", smallest_model());
+    const std::array mounts{vfs::MountSpec{"mod", tree.root, "data", {}}};
+    auto mounted = vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "shell name fixture mounts");
+    if (!mounted) return;
+    for (const std::string_view name : {"I_Shell.alo", "i_shell", "I_Shell.max"}) {
+        const auto loaded = data::ui::load_shell_anchors(mounted.value(), name);
+        expect(loaded && loaded.value().shell.model_path() == "data/art/models/i_shell.alo",
+               "the shell loads from its shipped .alo: " + std::string(name));
+    }
+    expect(!data::ui::load_shell_anchors(mounted.value(), "i_gone.alo"), "a missing shell model is an error");
 }
 
 void shell_anchor_corpus() {
@@ -354,6 +381,7 @@ void shell_anchor_uv_scroll() {
 void shell_anchor_contracts() {
     shell_anchor_uv_scroll();
     shell_anchor_synthetic();
+    shell_anchor_name();
     shell_anchor_corpus();
     mod_shell_corpus();
 }

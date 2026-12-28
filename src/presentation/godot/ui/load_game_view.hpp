@@ -47,6 +47,8 @@ struct LoadGameContext final {
     std::shared_ptr<presentation::ui::SavedGameStore> saves;
     // Null keeps Load on a saved game off, with its stated reason.
     SavedGameLauncher launcher;
+    // FES-05: a saved game to load at once, as if the player had selected it and pressed Load; empty: none.
+    std::string resume;
     // Optional co-op save details, shown for the selected row.
     std::function<std::string(std::string_view)> save_details;
     std::function<bool()> review_ready;
@@ -105,6 +107,7 @@ private:
     void on_cancel();
     void on_delete_answer(int64_t result);
     void finish_launch();
+    void service_resume();
     void begin_launch(presentation::ui::SavedGameRequest);
     void on_mod_answer(int64_t result);
     void on_review_cancelled(int64_t result);

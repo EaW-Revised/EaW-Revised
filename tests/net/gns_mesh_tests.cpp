@@ -94,16 +94,16 @@ std::uint64_t take_u64(std::span<const std::uint8_t>& bytes) {
 
 // IPC tags. child -> broker: attach, signal, room operation, barrier arrival, done. broker -> child: attach result,
 // roster, forwarded signal, barrier release.
-enum Tag : std::uint8_t { tag_attach = 0, tag_signal = 1, tag_operation = 2, tag_arrive = 3, tag_done = 4,
+enum Tag : std::uint8_t { tag_attach = 0, tag_signal = 1, tag_operation = 2, tag_arrive = 3, tag_done = 4, tag_approve = 5,
     tag_attached = 10, tag_roster = 11, tag_forwarded = 12, tag_released = 13, tag_repaired = 14 };
-enum Operation : std::uint8_t { op_leave = 0, op_release = 1, op_kick = 2, op_lock = 3, op_repair = 4, op_first_failure = 5, op_stale_probe = 6, op_probe_release = 7 };
+enum Operation : std::uint8_t { op_leave = 0, op_release = 1, op_kick = 2, op_lock = 3, op_repair = 4, op_first_failure = 5, op_stale_probe = 6, op_probe_release = 7, op_drop = 8 };
 
 void broker(std::size_t participants, std::size_t children, const std::string& drop_from, const std::string& drop_to, bool first_attempt_only) {
     Udp udp;
     InProcessGnsRoom room(static_cast<std::uint32_t>(participants));
     std::array<std::shared_ptr<GnsRoomEndpoint>, max_match_seats> endpoints;
     std::array<std::uint16_t, max_match_seats> ports{};
-    std::array<std::string, max_match_seats> identities;
+    std::array<std::string, max_match_seats> identities, approved;
     std::map<unsigned, std::set<PeerIndex>> arrivals;
     std::set<unsigned> released_stages;
     std::size_t finished = 0, forwarded_blobs = 0, dropped_blobs = 0;
@@ -144,11 +144,19 @@ void broker(std::size_t participants, std::size_t children, const std::string& d
             std::span<const std::uint8_t> rest = std::span<const std::uint8_t>(*packet).subspan(2);
             if (tag == tag_attach) {
                 const auto identity = take_text(rest); const auto port = take_u16(rest);
-                auto result = room.attach(slot, identity);
-                Bytes reply{tag_attached, static_cast<std::uint8_t>(result ? 1 : 0)};
+                // A joiner (not named peer*) waits for the host's yes: without it, it would take a seat that is empty before Start.
+                const bool joiner = !identity.starts_with("peer");
+                auto result = !joiner ? room.attach(slot, identity) : approved[slot] == identity ? room.hand_over(slot, identity)
+                    : decltype(room.attach(slot, identity))::failure({});
+                // A newcomer that repeats its request before the first answer arrived already has the seat.
+                const bool repeated = !result && approved[slot] == identity && identities[slot] == identity && ports[slot] == port;
+                Bytes reply{tag_attached, static_cast<std::uint8_t>(result || repeated ? 1 : 0)};
                 if (result) { endpoints[slot] = std::move(result).value(); ports[slot] = port; identities[slot] = identity; }
                 udp.send(port, reply);
                 push_roster();
+            } else if (tag == tag_approve) { // the host's yes to a claim: the seat goes to this identity once it attaches
+                expect(slot == 0 && !rest.empty() && rest[0] < max_match_seats, "IPC approval");
+                const PeerIndex target = rest[0]; rest = rest.subspan(1); approved[target] = take_text(rest);
             } else if (tag == tag_signal) {
                 expect(rest.size() >= 2, "IPC signal");
                 const PeerIndex to = rest[0]; rest = rest.subspan(1);
@@ -171,8 +179,10 @@ void broker(std::size_t participants, std::size_t children, const std::string& d
                 const auto op = rest[0]; const PeerIndex arg = rest[1];
                 if (op == op_release) static_cast<void>(endpoints[slot]->release(arg));
                 else if (op == op_kick) static_cast<void>(endpoints[slot]->kick(arg));
+                else if (op == op_lock && arg != 0) static_cast<void>(endpoints[slot]->lock_roster(arg, endpoints[slot]->roster().revision));
                 else if (op == op_lock) static_cast<void>(endpoints[slot]->lock());
                 else if (op == op_leave) static_cast<void>(endpoints[slot]->leave());
+                else if (op == op_drop) static_cast<void>(room.disconnect(slot));
                 else if (op == op_first_failure) {
                     expect(first_attempt_only && filtered(slot, arg), "Only the blackholed pair reports its first failure");
                     first_failures.insert(slot);
@@ -227,9 +237,9 @@ void broker(std::size_t participants, std::size_t children, const std::string& d
 // is ever made while holding it.
 class ProxyRoom final : public GnsRoomEndpoint {
 public:
-    ProxyRoom(PeerIndex slot, std::string identity, std::uint16_t broker_port)
+    ProxyRoom(PeerIndex slot, std::string identity, std::uint16_t broker_port, std::chrono::seconds patience = 20s)
         : slot_(slot), identity_(std::move(identity)), broker_(broker_port) {
-        const auto deadline = Clock::now() + 20s;
+        const auto deadline = Clock::now() + patience;
         while (true) {
             Bytes wire{tag_attach, static_cast<std::uint8_t>(slot_)}; put_text(wire, identity_); put_u16(wire, udp_.binding.port);
             expect(udp_.send(broker_, wire), "IPC attach");
@@ -255,6 +265,7 @@ public:
     void change_roster_identity(bool changed) { std::lock_guard guard(mutex_); changed_roster_identity_ = changed; }
     eawr::core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> blob) override {
         std::lock_guard guard(mutex_);
+        if (outage_) return failure("EAWR-NET-1528", "Room connection is down");
         Bytes wire{tag_signal, static_cast<std::uint8_t>(slot_), static_cast<std::uint8_t>(to)};
         wire.insert(wire.end(), blob.begin(), blob.end());
         if (wire.size() > 60000 || !udp_.send(broker_, wire)) return failure("EAWR-NET-1761", "IPC signal send failed");
@@ -294,6 +305,19 @@ public:
     eawr::core::Result<void> release(PeerIndex slot) override { return operate(op_release, slot); }
     eawr::core::Result<void> kick(PeerIndex slot) override { return operate(op_kick, slot); }
     eawr::core::Result<void> lock() override { return operate(op_lock, 0); }
+    eawr::core::Result<bool> lock_roster(std::uint32_t active, std::uint64_t) override {
+        if (roster().state == GnsRoomState::locked) return eawr::core::Result<bool>::success(true);
+        require(operate(op_lock, active)); return eawr::core::Result<bool>::success(false);
+    }
+    // Host: accept a claim. The service moves the seat when that identity attaches.
+    void approve(PeerIndex seat, const std::string& identity) {
+        std::lock_guard guard(mutex_);
+        Bytes wire{tag_approve, static_cast<std::uint8_t>(slot_), static_cast<std::uint8_t>(seat)}; put_text(wire, identity);
+        expect(udp_.send(broker_, wire), "IPC approval");
+    }
+    void drop() { require(operate(op_drop, 0)); } // the service loses this member and holds its seat
+    // This member's connection to the service is gone: no signals, no rosters, no reattachment.
+    void outage(bool down) { std::lock_guard guard(mutex_); outage_ = down; }
     void first_failure(PeerIndex peer) { require(operate(op_first_failure, peer)); }
     void stale_probe() { require(operate(op_stale_probe, 2)); }
     void release_probe() { require(operate(op_probe_release, 2)); }
@@ -305,6 +329,7 @@ public:
     bool repair_requested() const { std::lock_guard guard(mutex_); return requested_epoch_ != 0; }
     eawr::core::Result<bool> repair_attachment(std::uint64_t epoch) override {
         std::lock_guard guard(mutex_); drain();
+        if (outage_) return eawr::core::Result<bool>::success(false);
         if (refuse_repair) {
             eawr::core::Diagnostic diagnostic; diagnostic.code = refuse_code;
             diagnostic.message = "Alias Reattach refused by deployed server";
@@ -343,6 +368,7 @@ private:
             std::span<const std::uint8_t> rest(*packet);
             expect(!rest.empty(), "IPC empty");
             const auto tag = rest.front(); rest = rest.subspan(1);
+            if (outage_ && (tag == tag_roster || tag == tag_forwarded)) continue;
             if (tag == tag_repaired) { if (rest.size() == 2 && rest[1]) repaired_epoch_ = rest[0]; }
             else if (tag == tag_attached) { attach_result_ = rest.front() != 0; }
             else if (tag == tag_released) released_.insert(rest.front());
@@ -368,7 +394,7 @@ private:
     mutable Udp udp_;
     mutable unsigned credential_reads_{};
     mutable GnsRoomRoster roster_;
-    bool changed_roster_identity_{};
+    bool changed_roster_identity_{}, outage_{};
     mutable std::deque<GnsRoomSignal> inbox_;
     std::map<PeerIndex, Bytes> last_signals_, first_signals_;
     mutable std::optional<bool> attach_result_;
@@ -399,16 +425,25 @@ struct Options {
     int want_refused_seat{-1}, want_refused_other{-1};
     int want_vacated{-1};
     bool pair_timeout_short{};
+    unsigned grace{}; // seconds; 0 keeps the default repair and entry limit
 };
 
 class Member {
 public:
     explicit Member(Options options) : options_(std::move(options)) {
-        room_ = std::make_shared<ProxyRoom>(options_.slot, options_.identity, options_.broker);
-        GnsOptions config;
+        const bool joining = options_.scenario.starts_with("handover") && !options_.identity.starts_with("peer");
+        room_ = std::make_shared<ProxyRoom>(options_.slot, options_.identity, options_.broker, joining ? 120s : 20s);
+        GnsOptions& config = config_;
         config.build_identity = options_.build; config.peers = options_.seats;
         config.keepalive = 100ms; config.timeout = 8s;
         config.pair_timeout = options_.pair_timeout_short ? 5s : options_.scenario == "repair_lower" ? 20s : 25s;
+        if (options_.grace) config.repair_grace = std::chrono::seconds(options_.grace);
+        if (options_.scenario.starts_with("handover"))
+            log_generation_ = GnsTransport::set_log_sink([slot = options_.slot](std::string_view line) {
+                if (line.find("event=gns-stats") == std::string_view::npos && line.find("event=gns-quality") == std::string_view::npos)
+                    std::cout << "TRACE slot=" << slot << ' ' << line << std::endl;
+            });
+        if (joining) return; // enter() makes the transport
         if (options_.scenario == "lobby_retry" && options_.slot == 1) {
             log_generation_ = GnsTransport::set_log_sink([this](std::string_view line) {
                 if (line.find("ignored superseded room signal") == std::string_view::npos) return;
@@ -425,8 +460,24 @@ public:
         expect(transport_->mesh() && transport_->self() == options_.slot && transport_->peer_count() == options_.seats, "Mesh shape");
     }
     ~Member() { GnsTransport::clear_log_sink(log_generation_); }
+    // The newcomer's transport, made once the service has moved the seat. Called again it is a restarted client: a new attempt.
+    void enter() {
+        transport_.reset(); events_.clear();
+        const auto deadline = Clock::now() + 20s;
+        while (room_->roster().state != GnsRoomState::locked || room_->roster().slots[options_.slot].identity != options_.identity) {
+            expect(Clock::now() < deadline, "The newcomer sees its seat"); std::this_thread::sleep_for(1ms);
+        }
+        const auto joined = GnsTransport::join_room(room_, config_);
+        expect(!joined && joined.error().code == "EAWR-NET-1760", "A locked room is not joined like an open one");
+        transport_ = require(GnsTransport::enter_room(room_, config_));
+    }
+    Bytes next_from(PeerIndex peer, const char* what) {
+        until([&] { return !received_[peer].empty(); }, 60s, what);
+        auto frame = std::move(received_[peer].front()); received_[peer].erase(received_[peer].begin()); return frame;
+    }
     // Pump the mesh once; returns whether anything useful happened. Frames are filed by sender.
     void pump() {
+        if (!transport_) { std::this_thread::sleep_for(1ms); return; }
         while (auto frame = transport_->poll()) received_[frame->from].push_back(std::move(frame->frame));
         while (auto event = transport_->take_event()) {
             events_.push_back(*event);
@@ -585,6 +636,7 @@ public:
     const std::vector<GnsMeshEvent>& events() const { return events_; }
 private:
     Options options_;
+    GnsOptions config_;
     std::shared_ptr<ProxyRoom> room_;
     std::unique_ptr<GnsTransport> transport_;
     std::map<PeerIndex, std::vector<Bytes>> received_;
@@ -600,6 +652,16 @@ private:
     bool locked_{};
 };
 
+// The same agreed row on every seat: K(self, p) is K(p, self).
+TcpRejoinAuth pair_credentials(unsigned seats, PeerIndex self) {
+    TcpRejoinAuth auth; auth.epoch = 1; auth.match_identity.fill(17);
+    for (PeerIndex p = 0; p < seats; ++p) {
+        RejoinNonce key{};
+        if (p != self) key.fill(static_cast<std::uint8_t>(1 + std::min(p, self) * 9 + std::max(p, self)));
+        auth.seat_tokens.push_back(key);
+    }
+    return auth;
+}
 // Real simulation outside the GNS I/O code. Four child processes use different
 // worker counts; the launcher compares final hashes as well as each result.
 void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, bool returning = false) {
@@ -619,12 +681,7 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
         tactical::UnitState unit; unit.entity_id = id; unit.type_id = 1; unit.owner = id;
         unit.rotation = eawr::sim::math::identity_quat(); initial.units.push_back(unit);
     }
-    TcpRejoinAuth auth; auth.epoch = 1; auth.match_identity.fill(17);
-    for (PeerIndex p = 0; p < config.seats; ++p) {
-        RejoinNonce key{};
-        if (p != config.slot) key.fill(static_cast<std::uint8_t>(1 + std::min(p, config.slot) * 9 + std::max(p, config.slot)));
-        auth.seat_tokens.push_back(key);
-    }
+    auto auth = pair_credentials(config.seats, config.slot);
     if (wrong_key && config.slot == 1) auth.seat_tokens[0][0] ^= 1;
     const bool late_arm = config.scenario == "repair_late_arm";
     const bool lower_first = config.scenario == "repair_lower";
@@ -803,8 +860,447 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
     member.barrier(9, config.participants);
 }
 
+// ---- hot join C1: a new person takes a seat of the started match ----
+// The test frames stand in for the match's own messages (PR C3): 0xC1 carries the host's handover to a member, 0xC2 the keys to
+// the newcomer. Neither is part of the transport.
+struct Joiner { std::string identity; std::uint64_t epoch; std::uint8_t salt; };
+Bytes handover_frame(const GnsSeatHandover& handover) {
+    Bytes frame{0xC1, static_cast<std::uint8_t>(handover.seat)}; put_u64(frame, handover.epoch);
+    frame.insert(frame.end(), handover.pair_key.begin(), handover.pair_key.end()); put_text(frame, handover.identity);
+    return frame;
+}
+GnsSeatHandover read_handover(const Bytes& frame) {
+    expect(frame.size() > 42 && frame[0] == 0xC1, "Handover frame");
+    GnsSeatHandover value; value.seat = frame[1];
+    std::span<const std::uint8_t> rest = std::span<const std::uint8_t>(frame).subspan(2);
+    value.epoch = take_u64(rest); std::copy_n(rest.begin(), 32, value.pair_key.begin()); rest = rest.subspan(32);
+    value.identity = take_text(rest); return value;
+}
+// The host makes the newcomer's keys: one per pair.
+RejoinNonce joiner_key(const Joiner& joiner, PeerIndex peer) {
+    RejoinNonce key{}; key.fill(static_cast<std::uint8_t>(joiner.salt + peer)); return key;
+}
+// What the host tells the newcomer: the match's epoch, the epoch of its pairs, the match, a key per pair, and who the host has on
+// each seat (empty: nobody).
+Bytes entry_frame(const TcpRejoinAuth& match, const Joiner& joiner, PeerIndex seat, const std::vector<std::string>& names) {
+    Bytes frame{0xC2}; put_u64(frame, match.epoch); put_u64(frame, joiner.epoch);
+    frame.insert(frame.end(), match.match_identity.begin(), match.match_identity.end());
+    for (PeerIndex p = 0; p < names.size(); ++p) {
+        const auto key = p == seat ? RejoinNonce{} : joiner_key(joiner, p); frame.insert(frame.end(), key.begin(), key.end());
+        put_text(frame, names[p]);
+    }
+    return frame;
+}
+struct Entry { TcpRejoinAuth keys; std::uint64_t pair_epoch{}; std::vector<std::string> names; };
+Entry read_entry(const Bytes& frame) {
+    expect(frame.size() > 49 && frame[0] == 0xC2, "Key frame");
+    std::span<const std::uint8_t> rest = std::span<const std::uint8_t>(frame).subspan(1);
+    Entry entry; entry.keys.epoch = take_u64(rest); entry.pair_epoch = take_u64(rest);
+    std::copy_n(rest.begin(), 32, entry.keys.match_identity.begin()); rest = rest.subspan(32);
+    while (!rest.empty()) {
+        expect(rest.size() > 32, "Key frame seat");
+        RejoinNonce key{}; std::copy_n(rest.begin(), 32, key.begin()); rest = rest.subspan(32);
+        entry.keys.seat_tokens.push_back(key); entry.names.push_back(take_text(rest));
+    }
+    return entry;
+}
+void handover_battle(Member& member) {
+    const auto& config = member.options();
+    const auto& scenario = config.scenario;
+    const PeerIndex self = config.slot;
+    const auto is = [&](const char* name) { return scenario == std::string("handover_") + name; };
+    const bool vacant = is("vacant");               // the seat was empty at Start
+    const PeerIndex seat = vacant ? 3U : 2U;
+    const bool newcomer = config.identity.starts_with("new") || config.identity == "mallory";
+    const bool stranger = is("other_identity"), silent = is("silent"), late = is("late"), twice = is("keyless_twice");
+    const bool host_gone = is("host_gone"); // the relay loses the host just after the newcomer came in
+    const bool no_entry = stranger || silent || late || host_gone;
+    const bool relay_first = is("relay_first") || silent;
+    const Joiner first{"new-a", 7, 100}, second{"new-b", 9, 150};
+    std::vector<PeerIndex> originals, everyone;
+    for (PeerIndex p = 0; p < config.seats; ++p) { everyone.push_back(p); if (p != seat) originals.push_back(p); }
+
+    if (newcomer) {
+        const Joiner& me = config.identity == second.identity ? second : first;
+        if (late) member.barrier(45, 2); // dial only after the host's acceptance ran out: the transport is made on first use
+        member.enter();
+        auto& entered = member.transport();
+        expect(entered.room_locked() && entered.self() == seat, "The newcomer enters a locked room");
+        if (host_gone) { // not one poll before the relay shows the host as away
+            member.room().arrive_at(45, 2);
+            const auto deadline = Clock::now() + 30s;
+            while (member.room().roster().slots[0].state == GnsRoomSlotState::attached) {
+                expect(Clock::now() < deadline, "The relay loses the host"); std::this_thread::sleep_for(1ms);
+            }
+        }
+        if (no_entry) {
+            member.until([&] { return member.seen(GnsMeshEventKind::pair_failed, 0); }, 40s, "refused entry ends");
+            expect(member.seen(GnsMeshEventKind::pair_failed, 0, -1, 1793), "An entry the host did not announce ends at the time limit");
+            for (const auto p : originals) expect(entered.link(p) != LinkState::open && entered.edge_identity(p) == 0, "Nobody lets the newcomer in");
+            member.barrier(44, 4); return;
+        }
+        member.until([&] { return entered.link(0) == LinkState::open; }, 30s, "the newcomer's host link");
+        for (const auto p : originals) if (p != 0) expect(entered.link(p) != LinkState::open, "Without keys only the host link opens");
+        if (twice) {
+            member.barrier(46, 2);
+            member.enter(); // the same person, a new keyless attempt
+            auto& again = member.transport();
+            member.until([&] { return again.link(0) == LinkState::open || member.seen(GnsMeshEventKind::pair_failed, 0); }, 40s, "second keyless attempt");
+            member.until([&] { return again.link(0) != LinkState::open; }, 40s, "second keyless attempt ends");
+            member.barrier(44, 4); return;
+        }
+        auto [keys, pair_epoch, names] = read_entry(member.next_from(0, "keys from the host"));
+        if (is("bad_key")) keys.seat_tokens[1][0] ^= 1;
+        expect(!entered.repair_closed_links(keys), "A newcomer arms its keys through enter_match only");
+        expect(!entered.enter_match(keys, keys.epoch, names), "The newcomer's pairs need an epoch of their own");
+        auto wrong = names; wrong.pop_back();
+        expect(!entered.enter_match(keys, pair_epoch, wrong), "The host names every seat");
+        wrong = names; wrong[0] = "another-host";
+        expect(!entered.enter_match(keys, pair_epoch, wrong), "The host's list names the host this link leads to");
+        wrong = names; wrong[seat] = "somebody-else";
+        expect(!entered.enter_match(keys, pair_epoch, wrong), "The host's list names this newcomer on its own seat");
+        wrong = names; wrong[1] = names[seat];
+        expect(!entered.enter_match(keys, pair_epoch, wrong), "Nobody has two seats");
+        require(entered.enter_match(keys, pair_epoch, names)); require(entered.enter_match(keys, pair_epoch, names));
+        expect(!entered.enter_match(keys, pair_epoch + 1, names), "A newcomer enters once");
+        wrong = names; wrong[1] = "somebody-else";
+        expect(!entered.enter_match(keys, pair_epoch, wrong), "The host's list does not change afterwards");
+        expect(entered.link(0) == LinkState::open && entered.edge_identity(0) == 1, "Arming the keys keeps the host link");
+        if (is("bad_key")) {
+            member.until([&] { return member.seen(GnsMeshEventKind::pair_failed, 1) && entered.link(3) == LinkState::open; }, 50s, "only the pair with the wrong key fails");
+            member.barrier(43, 4);
+            member.exchange({0, 2, 3}, 1);
+            expect(entered.edge_identity(1) == 0, "A wrong key never opens a pair");
+            member.barrier(44, 4); return;
+        }
+        member.until([&] { return std::all_of(originals.begin(), originals.end(), [&](PeerIndex p) { return entered.link(p) == LinkState::open; }); },
+            60s, "the newcomer reaches everybody");
+        member.barrier(43 + (me.epoch == second.epoch ? 20 : 0), 4);
+        member.exchange(everyone, 1);
+        if (is("again") && me.epoch == first.epoch) { // this person leaves again
+            member.barrier(47, 4); entered.cancel(); require(member.room().leave()); return;
+        }
+        // The next epoch of the match and a lost pair afterwards: both ends go on with the new key.
+        keys.epoch = 2; require(entered.repair_closed_links(keys));
+        member.barrier(48, 4);
+        require(entered.interrupt_peer(0));
+        member.until([&] { return entered.edge_identity(0) == 2; }, 40s, "the newcomer's host link is repaired with its key");
+        member.barrier(49, 4);
+        member.exchange(everyone, 2);
+        member.barrier(44, 4);
+        return;
+    }
+
+    // ---- the players of the original roster ----
+    auto& transport = member.transport();
+    const auto others_untouched = [&](std::uint64_t repaired_pair = 1) {
+        expect(!transport.diagnostic(), "A seat handover never ends the match for a member");
+        for (const auto p : originals) if (p != self) {
+            const bool repaired = repaired_pair != 1 && self != 0 && p != 0;
+            expect(transport.link(p) == LinkState::open && transport.edge_identity(p) == (repaired ? repaired_pair : 1U),
+                "Every other pair keeps its link through a handover");
+        }
+    };
+    const auto close_link = [&](PeerIndex p) { member.until([&] { return transport.link(p) != LinkState::open; }, 30s, "link closes"); };
+    auto auth = pair_credentials(config.seats, self);
+    const unsigned starters = vacant ? 3 : 4;
+    if (vacant) {
+        constexpr std::uint32_t active = 0b0111;
+        bool locked = false;
+        member.until([&] {
+            if (self == 0 && !locked && transport.mesh_complete(active)) locked = require(transport.lock_roster(active));
+            return transport.room_locked() && (transport.connected_seats() & active) == active;
+        }, 90s, "partial roster locks");
+    } else { member.form(90s); member.until([&] { return transport.room_locked(); }, 20s, "room lock"); }
+    member.barrier(40, starters);
+    if (!vacant && self == seat) { // drops out (the service holds the seat) or leaves for good
+        transport.cancel();
+        if (relay_first) member.room().drop(); else require(member.room().leave());
+        return;
+    }
+    if (!vacant) close_link(seat);
+    require(transport.repair_closed_links(auth));
+    require(transport.close_peer(seat)); // the agreed departure
+    member.barrier(41, 3);
+
+    const auto admit = [&](const Joiner& joiner) {
+        const bool cut_off = is("away") && self == 3;
+        if (is("away")) {
+            // Seat 3 loses everything, relay included, just before the handover and comes back after it.
+            if (cut_off) { member.room().outage(true); for (const auto p : originals) if (p != self) require(transport.interrupt_peer(p)); }
+            else close_link(3);
+        }
+        if (is("pair_down") && self == 3) require(transport.interrupt_peer(1));
+        const std::string moved = stranger ? "mallory" : joiner.identity;
+        const auto shown = [&] { return member.room().roster().slots[seat].identity == moved; };
+        if (relay_first) {
+            if (self == 0) member.room().approve(seat, moved);
+            member.until(shown, 40s, "the relay moves the seat first");
+            const auto wait = Clock::now() + 1500ms;
+            member.until([&] {
+                expect(!transport.diagnostic(), "An unannounced identity on one seat never ends the match (main: EAWR-NET-1790)");
+                expect(transport.link(seat) != LinkState::open && !transport.seat_attached(seat), "An unannounced player gets no link");
+                expect(transport.seat_kept(seat) && !transport.seat_released(seat), "A set-aside seat still reads as held: the relay alone changes no roster");
+                return Clock::now() >= wait;
+            }, 10s, "unannounced seat");
+        }
+        if (silent) return;
+        GnsSeatHandover handover;
+        if (self == 0) {
+            for (const auto p : originals) {
+                if (p == 0 || (is("away") && p == 3)) continue;
+                member.queue_to(p, handover_frame({seat, joiner.identity, joiner_key(joiner, p), joiner.epoch}));
+            }
+            handover = {seat, joiner.identity, joiner_key(joiner, 0), joiner.epoch};
+        } else if (!cut_off) handover = read_handover(member.next_from(0, "handover from the host"));
+        if (!cut_off) {
+            auto stale = handover; stale.epoch = 1;
+            expect(!transport.hand_over_seat(stale), "A handover needs a newer epoch");
+            auto open_seat = handover; open_seat.seat = self == 0 ? 1U : 0U;
+            expect(!transport.hand_over_seat(open_seat), "Neither a seat in use nor the host's seat is handed over");
+            auto known = handover; known.identity = "peer" + std::to_string(self);
+            expect(!transport.hand_over_seat(known), "Somebody in the room cannot take a second seat");
+            auto old_key = handover; old_key.pair_key = auth.seat_tokens[seat];
+            expect(!transport.hand_over_seat(old_key), "The former player's key is not reused");
+            require(transport.hand_over_seat(handover)); require(transport.hand_over_seat(handover));
+            auto changed = handover; changed.identity = "somebody-else";
+            expect(!transport.hand_over_seat(changed), "A handover does not change within its epoch");
+            expect(transport.link(seat) != LinkState::open, "A handover alone opens nothing");
+            expect(!transport.repair_closed_links([&] { auto row = auth; row.epoch = 2; return row; }()), "The former player's key is dead in later epochs");
+            auth.seat_tokens[seat] = handover.pair_key;
+        }
+        if (!relay_first) {
+            if (!is("away")) member.barrier(joiner.epoch == second.epoch ? 62 : 42, 3);
+            if (self == 0) member.room().approve(seat, moved);
+        }
+        if (late) {
+            if (self == 0) {
+                member.until([&] { return member.seen(GnsMeshEventKind::pair_failed, static_cast<int>(seat), -1, 1793); }, 30s, "the host's acceptance runs out");
+                member.barrier(45, 2);
+            }
+            return;
+        }
+        if (stranger) return;
+        if (host_gone) {
+            if (self == 0) { member.barrier(45, 2); member.room().drop(); } // the relay loses the host; its links to the players stay
+            return;
+        }
+        if (self == 0) {
+            member.until([&] { return transport.link(seat) == LinkState::open; }, 45s, "the newcomer's first link");
+            if (twice) return;
+            std::vector<std::string> names;
+            for (PeerIndex p = 0; p < config.seats; ++p) names.push_back(p == seat ? joiner.identity : "peer" + std::to_string(p));
+            member.queue_to(seat, entry_frame(auth, joiner, seat, names));
+        }
+        if (is("away")) {
+            if (self == 1) member.until([&] { return transport.link(seat) == LinkState::open; }, 45s, "the newcomer joins while seat 3 is away");
+            if (cut_off) {
+                const auto back = Clock::now() + 6s;
+                member.until([&] { return Clock::now() >= back; }, 10s, "outage");
+                member.room().outage(false);
+                member.until(shown, 20s, "the returner sees the new player");
+                expect(!transport.diagnostic(), "A returner meets a seat that changed hands and stays in the match");
+                handover = read_handover(member.next_from(0, "handover after the return"));
+                require(transport.hand_over_seat(handover)); auth.seat_tokens[seat] = handover.pair_key;
+            } else {
+                member.until([&] { return transport.link(3) == LinkState::open; }, 45s, "seat 3 returns");
+                if (self == 0) member.queue_to(3, handover_frame({seat, joiner.identity, joiner_key(joiner, 3), joiner.epoch}));
+            }
+        }
+        if (!twice && !(is("bad_key") && self == 1))
+            member.until([&] { return transport.link(seat) == LinkState::open; }, 60s, "the new player's pair");
+    };
+    admit(first);
+
+    if (no_entry || twice) {
+        if (twice && self == 0) {
+            const auto edge = transport.edge_identity(seat);
+            member.barrier(46, 2);
+            member.until([&] { return transport.link(seat) != LinkState::open; }, 30s, "the first keyless link ends");
+            expect(edge == 2, "The first keyless link was one edge");
+        }
+        member.room().arrive_at(44, 4);
+        member.until([&] {
+            expect(transport.link(seat) != LinkState::open, twice ? "A second keyless attempt never opens" : "A refused newcomer never gets a link");
+            expect(!silent || !transport.seat_released(seat), "A set-aside seat is never reported released");
+            return member.room().barrier_released(44);
+        }, 90s, "the refused newcomer gives up");
+        others_untouched();
+        if (silent) expect(!transport.seat_kept(seat), "A set-aside seat ends as unknown after the time limit");
+        if (stranger && self == 0)
+            member.until([&] { return member.seen(GnsMeshEventKind::pair_failed, static_cast<int>(seat), -1, 1793); }, 30s, "the acceptance runs out");
+        member.exchange(originals, 1);
+        member.barrier(50, 3);
+        return;
+    }
+    member.until([&] { return std::all_of(originals.begin(), originals.end(), [&](PeerIndex p) { return p == self || transport.link(p) == LinkState::open; }); },
+        45s, "the other pairs are open");
+    if (is("bad_key")) {
+        if (self == 1) member.until([&] { return member.seen(GnsMeshEventKind::pair_failed, static_cast<int>(seat)); }, 50s, "the pair with the wrong key fails");
+        member.barrier(43, 4);
+        member.exchange(self == 1 ? originals : everyone, 1);
+        others_untouched();
+        if (self == 1) expect(transport.link(seat) == LinkState::closed, "The failed pair is closed, nobody else is affected");
+        member.barrier(44, 4); return;
+    }
+    member.barrier(43, 4);
+    member.exchange(everyone, 1);
+    if (is("again")) {
+        member.barrier(47, 4); close_link(seat);
+        require(transport.close_peer(seat)); member.barrier(61, 3);
+        admit(second);
+        member.barrier(63, 4); member.exchange(everyone, 1);
+    }
+    const std::uint64_t joined_edge = (vacant ? 1U : 2U) + (is("again") ? 1U : 0U);
+    expect(transport.edge_identity(seat) == joined_edge, "The new player's link is a new edge");
+    if (is("away")) {
+        for (const auto p : originals) if (p != self)
+            expect(transport.edge_identity(p) == (p == 3 || self == 3 ? 2U : 1U), "Only the returner's pairs were replaced");
+    } else others_untouched(is("pair_down") ? 2 : 1);
+    auth.epoch = 2; require(transport.repair_closed_links(auth));
+    member.barrier(48, 4);
+    if (self == 0) member.until([&] { return transport.edge_identity(seat) == joined_edge + 1; }, 40s, "the newcomer's link is repaired with the new key");
+    member.barrier(49, 4);
+    member.exchange(everyone, 2);
+    expect(!transport.diagnostic(), "The match goes on");
+    member.barrier(44, 4);
+}
+
+// Only the host's word puts a person on a seat. The relay shows a stranger on seat `other`, which the host never announced:
+// after the newcomer came in (empty_*) or before it (early_*). In early_taken that seat still belongs to a player who dropped
+// out. Nobody dials the stranger, nobody reads the seat as occupied by it, and it costs nobody a failed pair.
+void unannounced_seat(Member& member) {
+    const auto& config = member.options();
+    const auto& scenario = config.scenario;
+    const PeerIndex self = config.slot;
+    const bool early = scenario.starts_with("handover_early"), taken = scenario == "handover_early_taken";
+    const bool low = !scenario.ends_with("_high"); // the stranger sits below the newcomer: the newcomer is the dialler
+    const PeerIndex seat = low ? 3U : 2U, other = low ? 2U : 3U;
+    const Joiner first{"new-a", 7, 100}, second{"stranger", 9, 150};
+    std::vector<std::string> names{"peer0", "peer1", "", ""};
+    names[seat] = first.identity;
+    if (taken) names[other] = "peer2";
+    const auto come_in = [&](const std::vector<PeerIndex>& reach) {
+        member.enter();
+        auto& entered = member.transport();
+        member.until([&] { return entered.link(0) == LinkState::open; }, 30s, "the newcomer's host link");
+        const auto entry = read_entry(member.next_from(0, "keys from the host"));
+        require(entered.enter_match(entry.keys, entry.pair_epoch, entry.names));
+        member.until([&] { return std::all_of(reach.begin(), reach.end(), [&](PeerIndex p) { return entered.link(p) == LinkState::open; }); },
+            60s, "the newcomer reaches everybody the host named");
+    };
+    const auto together = [&] { member.barrier(46, 4); member.exchange({0, 1, 2, 3}, 1); member.barrier(47, 4); };
+
+    if (config.identity == second.identity) {
+        member.room().arrive_at(44, 4);
+        std::map<PeerIndex, unsigned> signals; unsigned total = 0;
+        const auto deadline = Clock::now() + 130s;
+        while (!member.room().barrier_released(44)) {
+            expect(Clock::now() < deadline, "The stranger waits for the others");
+            const auto next = member.room().poll();
+            if (next && next.value()) { ++signals[next.value()->from_slot]; ++total; } else std::this_thread::sleep_for(1ms);
+        }
+        for (const auto& [from, count] : signals) std::cout << "STRANGER got " << count << " signals from seat " << from << std::endl;
+        expect(total == 0, "An unannounced player receives no signal, so nobody's network address");
+        if (early) return;
+        member.barrier(45, 4); // now the host announces it
+        come_in({0, 1, seat}); together(); return;
+    }
+    const auto watch = [&] {
+        auto& transport = member.transport();
+        member.until([&] { return member.room().roster().slots[other].identity == second.identity; }, 40s, "the relay shows the stranger");
+        const bool kept_first = transport.seat_kept(other);
+        bool attached = false, released = false, kept = false;
+        const auto end = Clock::now() + 15s; // longer than the pair limit: a false failure would show
+        member.until([&] {
+            attached = attached || transport.seat_attached(other); released = released || transport.seat_released(other);
+            kept = transport.seat_kept(other);
+            return Clock::now() >= end;
+        }, 25s, "watch the unannounced seat");
+        const auto sent = transport.signal_counts(other).sent_blobs;
+        const bool reported = member.seen(GnsMeshEventKind::pair_failed, static_cast<int>(other));
+        std::cout << "UNANNOUNCED slot=" << self << " sent_blobs=" << sent << " pair_failed=" << reported << " attached=" << attached
+            << " released=" << released << " kept=" << kept_first << kept << std::endl;
+        for (PeerIndex p = 0; p < config.seats; ++p) if (p != self && p != other)
+            expect(transport.link(p) == LinkState::open, "The other pairs stay open");
+        expect(transport.link(other) != LinkState::open && !transport.diagnostic(), "The stranger gets no link and ends no match");
+        member.barrier(44, 4);
+        // The original players had a link to the player who dropped out; their signals and lost pair are his.
+        if (!taken || self == seat) {
+            expect(sent == 0, "An unannounced player is not dialled");
+            expect(!reported, "An unannounced player is no failed pair");
+        }
+        expect(!attached && !released, "The relay alone neither fills nor releases a seat");
+        expect(kept_first == taken && !kept, "An empty seat stays empty; a dropped player's seat reads as held, then as unknown");
+    };
+    if (config.identity == first.identity) {
+        come_in({0, 1});
+        member.barrier(43, 3); watch();
+        if (early) return;
+        require(member.transport().hand_over_seat(read_handover(member.next_from(0, "handover from the host"))));
+        member.barrier(45, 4);
+        member.until([&] { return member.transport().link(other) == LinkState::open; }, 60s, "two newcomers reach each other");
+        together(); return;
+    }
+
+    auto& transport = member.transport();
+    const std::uint32_t active = taken ? 0b0111 : 0b0011;
+    bool locked = false;
+    member.until([&] {
+        if (self == 0 && !locked && transport.mesh_complete(active)) locked = require(transport.lock_roster(active));
+        return transport.room_locked() && (transport.connected_seats() & active) == active;
+    }, 90s, "partial roster locks");
+    if (taken) {
+        member.barrier(40, 3);
+        if (self == other) { transport.cancel(); member.room().drop(); return; }
+        member.until([&] { return transport.link(other) != LinkState::open
+            && member.room().roster().slots[other].state != GnsRoomSlotState::attached; }, 30s, "a player drops out");
+    }
+    const auto auth = pair_credentials(config.seats, self);
+    require(transport.repair_closed_links(auth));
+    member.barrier(41, 2);
+    const auto show = [&] { // the relay moves the seat; no handover message goes out
+        if (self == 0) member.room().approve(other, second.identity);
+        member.until([&] { return member.room().roster().slots[other].identity == second.identity; }, 40s, "the relay shows the stranger");
+    };
+    const auto announce = [&](const Joiner& joiner, PeerIndex to, const std::vector<PeerIndex>& members) {
+        if (self != 0) { require(transport.hand_over_seat(read_handover(member.next_from(0, "handover from the host")))); return; }
+        for (const auto p : members) member.queue_to(p, handover_frame({to, joiner.identity, joiner_key(joiner, p), joiner.epoch}));
+        require(transport.hand_over_seat({to, joiner.identity, joiner_key(joiner, 0), joiner.epoch}));
+    };
+    const auto let_in = [&](const Joiner& joiner, PeerIndex to) {
+        member.until([&] { return transport.link(to) == LinkState::open; }, 60s, "the new player's pair");
+        if (self == 0) member.queue_to(to, entry_frame(auth, joiner, to, names));
+    };
+    if (early) show();
+    announce(first, seat, {1});
+    member.barrier(42, 2);
+    if (self == 0) member.room().approve(seat, first.identity);
+    let_in(first, seat);
+    member.barrier(43, 3);
+    if (!early) show();
+    watch();
+    if (early) return;
+    // The host's word may come later than the relay's: the seat that was set aside is then an ordinary handover.
+    names[other] = second.identity;
+    announce(second, other, {1, seat});
+    member.barrier(45, 4);
+    let_in(second, other);
+    together();
+}
+
 int run_member(Options options) {
     Member member(options);
+    if (options.scenario.starts_with("handover_empty") || options.scenario.starts_with("handover_early")) {
+        unannounced_seat(member); member.room().finish();
+        std::cout << "slot " << options.slot << ' ' << options.identity << " unannounced seat passed\n";
+        return 0;
+    }
+    if (options.scenario.starts_with("handover")) {
+        handover_battle(member); member.room().finish();
+        std::cout << "slot " << options.slot << ' ' << options.identity << " handover passed\n";
+        return 0;
+    }
     const auto everyone = [&] {
         std::vector<PeerIndex> all;
         for (PeerIndex p = 0; p < options.seats; ++p) all.push_back(p);
@@ -950,6 +1446,7 @@ Options parse(int argc, char** argv) {
         else if (key == "refused_seat") options.want_refused_seat = std::stoi(value);
         else if (key == "refused_other") options.want_refused_other = std::stoi(value);
         else if (key == "vacated") options.want_vacated = std::stoi(value);
+        else if (key == "grace") options.grace = static_cast<unsigned>(std::stoul(value));
         else if (key == "short") options.pair_timeout_short = value == "1";
         else expect(false, "member option " + key);
     }

@@ -1,4 +1,5 @@
 #include "restore_validation_internal.hpp"
+#include "native_production_admission.hpp"
 
 #include "eawr/sim/galactic/economy_corruption.hpp"
 #include "eawr/sim/galactic/observer.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <span>
 #include <tuple>
 #include <utility>
 
@@ -43,7 +45,7 @@ constexpr std::int64_t player_scalar_bound = std::int64_t{1} << 48;
 
 } // namespace
 
-Problem production_problem(const GalacticSetup& setup, const ProductionSetup& state) {
+Problem production_problem(const GalacticSetup& setup, const std::span<const Seat> seats, const ProductionSetup& state) {
     const auto& authored = *setup.production;
     // Authored registries never change after setup (only the stance writes above exist), so the restored copy must match the setup's.
     if (state.maximum_human_queue != authored.maximum_human_queue) return "restored production queue limit differs from setup";
@@ -56,8 +58,12 @@ Problem production_problem(const GalacticSetup& setup, const ProductionSetup& st
         return "restored fleet blocker declarations are unordered or exceed the object bound";
     for (std::size_t i = 0; i < state.players.size(); ++i) {
         const auto& row = state.players[i];
-        // Seat kind and payment policy are authored at setup; the population-cap flag is derived from them every tick.
-        if (row.human != authored.players[i].human || row.pay_as_you_go != authored.players[i].pay_as_you_go
+        // Seat kind and payment policy are authored at setup; the population-cap flag is derived from them every tick. A faction that
+        // began under the AI is a human's while a human who came later controls it (follow_faction_control).
+        const bool taken_over = row.human && !authored.players[i].human && std::any_of(seats.begin(), seats.end(),
+            [&](const Seat& seat) { return seat.kind == SeatKind::human && seat.player == row.player; });
+        if ((row.human != authored.players[i].human && !taken_over)
+            || row.pay_as_you_go != (taken_over ? session_detail::human_pays_as_you_go(authored) : authored.players[i].pay_as_you_go)
             || (row.human && !row.uses_population_cap) || (!row.human && !row.pay_as_you_go))
             return "restored player payment or population policy differs from setup";
         if (row.population_used.raw() < 0 || row.population_used.raw() > player_scalar_bound
@@ -161,6 +167,61 @@ Problem corruption_problem(const GalacticSetup& setup, const EconomyCorruptionSt
         || state.factor_max != authored.factor_max || state.items != authored.items)
         return "restored corruption economy inputs differ from setup";
     if (const auto valid = validate_economy_corruption_tables(setup, state); !valid) return valid.error().message;
+    return std::nullopt;
+}
+
+Problem battle_roles_problem(const GalacticSetup& setup, const std::span<const Seat> seats, const BattleRoleChoice& state) {
+    if (state.conflict == 0 || state.first_player == state.second_player || !listed(setup, state.first_player)
+        || !listed(setup, state.second_player))
+        return "restored battle roles name an invalid conflict or side";
+    if (state.deadline_tick < state.started_tick || (!state.ready_resolved && state.ready_deadline_tick < state.started_tick))
+        return "restored battle roles end before they started";
+    const auto by_seat = [](const auto& row) { return row.seat; };
+    if (!strictly_ascending(state.joins, by_seat) || !strictly_ascending(state.ready, by_seat))
+        return "restored battle role rows are unordered";
+    const auto human = [&](const SeatId id) {
+        return std::any_of(seats.begin(), seats.end(), [&](const Seat& seat) { return seat.seat_id == id && seat.kind == SeatKind::human; });
+    };
+    for (const auto& row : state.joins)
+        if (!human(row.seat) || static_cast<unsigned>(row.side) > static_cast<unsigned>(BattleJoinSide::spectate))
+            return "restored battle join row is invalid";
+    for (const auto& row : state.ready) if (!human(row.seat)) return "restored battle readiness row is invalid";
+    return {};
+}
+
+Problem control_problem(const GalacticSetup& setup, const PoliticalControlSetup& control) {
+    const auto& authored = *setup.control;
+    if (control.routes != authored.routes) return "restored control routes differ from setup";
+    // A stance change may edit an alliance between distinct players, but never the relation keys.
+    if (!std::equal(control.relations.begin(), control.relations.end(), authored.relations.begin(), authored.relations.end(),
+        [](const auto& row, const auto& start) {
+            return row.player == start.player && row.other == start.other && (row.player != row.other || row.allied);
+        }))
+        return "restored control relations differ from setup";
+    for (const auto& row : control.state)
+        if (!listed(setup, row.current_player) || !listed_or_none(setup, row.target_player)
+            || !listed_or_none(setup, row.controller) || !listed_or_none(setup, row.orbital_player))
+            return "unknown control player in political state";
+    for (const auto& p : control.planets) {
+        if ((p.leaning.raw() > 0 && !listed(setup, p.leaning_player))
+            || (p.ground_base.level && !listed(setup, p.ground_base.owner))
+            || (p.starbase.level && !listed(setup, p.starbase.owner)))
+            return "unknown control player on planet";
+        for (const auto id : p.production_owner)
+            if (!listed_or_none(setup, id)) return "unknown control player in production";
+        for (const auto& cap : p.caps)
+            if (!listed(setup, cap.player)) return "unknown control player in cap";
+        for (const auto& force : p.landed)
+            if (!listed(setup, force.owner)) return "unknown control player in landed force";
+        for (const auto& building : p.built_structures)
+            if (!listed(setup, building.owner)) return "unknown control player in built structure";
+    }
+    for (const auto& row : control.captured_types)
+        if (!listed(setup, row.player)) return "unknown control player in capture history";
+    for (const auto& row : control.alignment_modifiers)
+        if (!listed(setup, row.player)) return "unknown control player in alignment modifier";
+    for (const auto& row : control.ability_sources)
+        if (!listed(setup, row.owner)) return "unknown control player in ability source";
     return std::nullopt;
 }
 

@@ -37,6 +37,21 @@ class GalacticMusicMixerContract(unittest.TestCase):
         self.assertIn("db(muted_ ? 0 : track.volume * track.fade.level)", playback)
         self.assertLess(playback.index("music_starts_.push_back"), playback.index("next.player->play()"))
 
+    def test_campaign_end_forgets_queued_speech(self):
+        # WGP-107, #7356: the end-of-campaign stop and a story's kill clear the queue the same way; stopping only the player
+        # would let the next queued line start under the credits.
+        root = pathlib.Path(__file__).resolve().parents[3]
+        source = (root / "apps/viewer/src/galactic/galactic_audio.cpp").read_text(encoding="utf-8")
+
+        def body(name):
+            return source.split(f"void GalacticAudio::{name}(", 1)[1].split("\n}\n", 1)[0]
+
+        for name in ("campaign_end_stop", "story_speech"):
+            self.assertIn("silence_speech();", body(name))
+        for step in ("speech_queue_.clear();", "speech_player_->stop();", "speech_stream_.finished(false);",
+                     "speech_started_ = false;"):
+            self.assertIn(step, body("silence_speech"))
+
 
 class GalacticAdvisorDurationContract(unittest.TestCase):
     def test_missing_or_invalid_duration_disables_only_text(self):
@@ -316,6 +331,9 @@ func _process(delta):
         for tag, event in played.items():
             self.assertGreaterEqual(audio["sounds"].get(event, 0), 1, (tag, event, audio["sounds"]))
             self.assertFalse([key for key in audio["playback_failures"] if key.startswith(event)], audio)
+        # The fixture also delivers another player's sabotage: the saboteur's faction names the cue, not the seat's.
+        own = 1 if authored.get("SFXEvent_Sabotage_Success") == "Unit_Sabotage_Death_SFX" else 0
+        self.assertEqual(audio["sounds"].get("Unit_Sabotage_Death_SFX", 0), own + 1, audio["sounds"])
 
     def test_gc_options_preview_cancel_accept_reach_existing_category_routes(self):
         base = dict(master=40, sfx=60, speech=30, music=20)

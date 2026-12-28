@@ -15,24 +15,24 @@
 
 // MeshBumpLight.fx sph_t2/sph_t2_p0 (#8037; CEM-20). A mod-authored effect, not a retail one: following the owner's
 // decision (#3834) its compiled form was read locally on a mod host (tools/shaders/d3d9_bytecode.py) to learn what it does,
-// and the behaviour is described here in our own words; nothing is copied. Observed in the compiled programs: the pass is the bump colorize lighting with two differences: the surface is
-// base.rgb x (1 + 5 base.a) instead of the Colorization mix, and the specular term is per vertex. Spec variant: vs_1_1 with Specular and the eye position, ps_1_1):
+// and the behaviour is described here in our own words; nothing is copied. Observed in the compiled programs (vs_1_1, ps_2_0):
+// the pass is the bump colorize lighting with one difference: the surface is base.rgb x (1 + 5 base.a) instead of the
+// Colorization mix.
 //
 // Vertex stage. D = Diffuse x SPH_LIGHT_FILL irradiance(world normal) x LIGHT_SCALE.rgb + Emissive, alpha
 // LIGHT_SCALE.a, a saturated colour output. The sun's toward-light vector is projected on the authored tangent
-// frame (v.T, v.B, v.N), normalized and interpolated (no half vector). S = Specular x light-0 specular x
-// max(N.H, 0)^16 per vertex, H = normalize(normalize(eye - P) + L), saturated. Both texture coordinates are
-// UV + UVOffset.xy.
+// frame (v.T, v.B, v.N), normalized and interpolated, and so is the half vector H = normalize(normalize(eye - P) + L).
+// Both texture coordinates are UV + UVOffset.xy.
 //
-// Pixel stage (ps_1_1). n = 2 (normal.rgb - 0.5) and the interpolated light vector are not renormalized;
+// Pixel stage. n = 2 (normal.rgb - 0.5) and the two interpolated vectors are not renormalized;
 // RGB = 2 (saturate(n.L) Diffuse x light-0 diffuse x LIGHT_SCALE.rgb + D.rgb) x base.rgb x (1 + 5 base.a)
-// + normal.a x S, alpha D.a. Declared states: ZWriteEnable TRUE, ZFunc LESSEQUAL, AlphaBlendEnable FALSE, so
+// + normal.a x saturate(n.H)^16 x Specular x light-0 specular, alpha D.a. Declared states: ZWriteEnable TRUE, ZFunc LESSEQUAL, AlphaBlendEnable FALSE, so
 // the pass is opaque. Colorization is declared and unread. Output is the stored value.
 namespace eawr::presentation::godot_backend::legacy::mesh_bump_light {
 
 inline constexpr std::string_view shader_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D NormalTexture : filter_linear_mipmap, repeat_enable;
@@ -50,8 +50,8 @@ uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_diffuse = vec3(2.0, 1.88, 1.72);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 varying vec3 eawr_vertex_diffuse;
-varying vec3 eawr_vertex_specular;
 varying vec3 eawr_tangent_light;
+varying vec3 eawr_tangent_half;
 
 vec3 eawr_stored_albedo(vec3 stored_rgb) {
     return stored_rgb;
@@ -72,7 +72,8 @@ void vertex() {
     eawr_tangent_light = normalize(vec3(dot(toward_light, frame_tangent),
         dot(toward_light, frame_binormal), dot(toward_light, frame_normal)));
     vec3 half_vector = normalize(normalize(CAMERA_POSITION_WORLD - position_world) + toward_light);
-    float highlight = pow(max(dot(normal_world, half_vector), 0.0), 16.0);
+    eawr_tangent_half = normalize(vec3(dot(half_vector, frame_tangent),
+        dot(half_vector, frame_binormal), dot(half_vector, frame_normal)));
     vec4 normal_h = vec4(normal_world, 1.0);
     vec3 fill = vec3(
         dot(normal_h, eawr_sph_fill_r * normal_h),
@@ -80,7 +81,6 @@ void vertex() {
         dot(normal_h, eawr_sph_fill_b * normal_h));
     eawr_vertex_diffuse = clamp(eawr_diffuse * fill * eawr_light_scale.rgb * eawr_unit_light_scale + eawr_emissive,
         0.0, 1.0);
-    eawr_vertex_specular = clamp(eawr_specular * eawr_light_specular * highlight, 0.0, 1.0);
     UV += eawr_uv_offset;
 }
 
@@ -92,7 +92,8 @@ void fragment() {
     float n_dot_l = clamp(dot(normal_vector, eawr_tangent_light), 0.0, 1.0);
     vec3 lit = n_dot_l * eawr_diffuse * eawr_light_diffuse * eawr_light_scale.rgb * eawr_unit_light_scale
         + eawr_vertex_diffuse;
-    vec3 stored_rgb = 2.0 * lit * surface + normal_texel.a * eawr_vertex_specular;
+    float n_dot_h = clamp(dot(normal_vector, eawr_tangent_half), 0.0, 1.0);
+    vec3 stored_rgb = 2.0 * lit * surface + normal_texel.a * pow(n_dot_h, 16.0) * eawr_specular * eawr_light_specular;
     ALBEDO = eawr_stored_albedo(stored_rgb);
 }
 )GODOT";
@@ -106,9 +107,9 @@ inline constexpr std::array<float, 4> default_uv_offset{0.0F, 0.0F, 0.0F, 0.0F};
     return pass == RenderPass::opaque ? shader_source : std::string_view{};
 }
 
-// An unset NormalTexture reads (1, 1, 1, 1) in the ps_1_1 stage (UnboundSampler).
+// An unset NormalTexture reads (0, 0, 0, 1) in the ps_2_0 stage (UnboundSampler).
 inline constexpr TextureBinding sampled_textures[]{
-    {"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::white}};
+    {"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::black_opaque}};
 
 [[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
     for (const std::string_view name : {std::string_view("Emissive"), std::string_view("Diffuse"),
@@ -143,20 +144,25 @@ struct PixelInputs final {
     std::array<float, 3> light_diffuse{};
     std::array<float, 3> light_scale{1.0F, 1.0F, 1.0F};
     std::array<float, 3> vertex_diffuse{};
-    std::array<float, 3> vertex_specular{};
+    std::array<float, 3> specular{}; // Specular x light-0 specular
     std::array<float, 3> tangent_light{};
+    std::array<float, 3> tangent_half{};
 };
 
 [[nodiscard]] inline std::array<float, 3> reference_pixel(const PixelInputs& in) noexcept {
-    float n_dot_l = 0.0F;
-    for (std::size_t axis = 0; axis < 3; ++axis) n_dot_l += 2.0F * (in.normal[axis] - 0.5F) * in.tangent_light[axis];
-    n_dot_l = bindings::saturate(n_dot_l);
+    const auto towards = [&in](const std::array<float, 3>& vector) {
+        float result = 0.0F;
+        for (std::size_t axis = 0; axis < 3; ++axis) result += 2.0F * (in.normal[axis] - 0.5F) * vector[axis];
+        return bindings::saturate(result);
+    };
+    const float n_dot_l = towards(in.tangent_light);
+    const float highlight = std::pow(towards(in.tangent_half), 16.0F);
     std::array<float, 3> result{};
     for (std::size_t channel = 0; channel < 3; ++channel) {
         const float surface = in.base[channel] * (1.0F + 5.0F * in.base[3]);
         const float lit = n_dot_l * in.diffuse[channel] * in.light_diffuse[channel] * in.light_scale[channel]
             + in.vertex_diffuse[channel];
-        result[channel] = 2.0F * lit * surface + in.normal[3] * in.vertex_specular[channel];
+        result[channel] = 2.0F * lit * surface + in.normal[3] * highlight * in.specular[channel];
     }
     return result;
 }

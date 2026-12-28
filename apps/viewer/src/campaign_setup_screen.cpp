@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cctype>
 #include <string_view>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 using namespace godot;
@@ -52,6 +53,10 @@ std::string CampaignSetupScreen::caption(const std::string_view key) const {
     return resources_.text != nullptr ? data::ui::to_utf8(resources_.text->text(key)) : std::string(key);
 }
 
+std::string CampaignSetupScreen::auto_resolve_caption(const std::string_view key, const std::string_view fallback) const {
+    return resources_.text != nullptr && resources_.text->contains(key) ? caption(key) : std::string(fallback);
+}
+
 bool CampaignSetupScreen::build(Control& root, const Resources& resources, const model::CampaignHostSupport support,
                                 const model::CampaignListKind kind) {
     resources_ = resources;
@@ -61,12 +66,12 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
         failure_ = "the campaign staging screen needs the front end's data load";
         return false;
     }
-    auto loaded = data::galactic::load_galactic_data(*resources_.filesystem, *resources_.catalog);
+    auto loaded = data::galactic::shared_galactic_data(*resources_.filesystem, *resources_.catalog);
     if (!loaded) {
         failure_ = core::format_diagnostic(loaded.error());
         return false;
     }
-    tables_.emplace(std::move(loaded).value());
+    tables_ = std::move(loaded).value();
 
     // WGP-65/66/40: the facts of every authored entry and playable faction; titles are localized
     // here so the model's sort sees the display names.
@@ -97,6 +102,8 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
         facts.maximum_tech = authored(campaign.max_tech_levels, 5);
         facts.minimum_custom_tech = campaign.minimum_custom_tech.value_or(1);
         facts.maximum_custom_tech = campaign.maximum_custom_tech.value_or(5);
+        facts.minimum_custom_credits = campaign.minimum_custom_credits.value_or(facts.minimum_custom_credits);
+        facts.maximum_custom_credits = campaign.maximum_custom_credits.value_or(facts.maximum_custom_credits);
         campaigns.push_back(std::move(facts));
     }
     std::vector<model::FactionFacts> factions;
@@ -145,16 +152,10 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
             if (item.id == "IDC_ALLOW_RANDOM_EVENTS" && item.control) item.control->hide();
             if (item.id == "IDC_ALLOW_AUTORESOLVE_COMBO") {
                 if (auto* combo = Object::cast_to<OptionButton>(item.control)) {
-                    combo->add_item(text(caption("TEXT_ALLOW_AUTORESOLVE_ASK")));
-                    combo->set_disabled(true);
-                    combo->set_tooltip_text("This campaign uses the authored auto-resolve policy.");
+                    combo->clear();
+                    combo->add_item(text(auto_resolve_caption("TEXT_ALLOW_AUTORESOLVE_ALWAYS", "Always")));
+                    combo->add_item(text(auto_resolve_caption("TEXT_ALLOW_AUTORESOLVE_ASK", "Ask")));
                 }
-            }
-            if (item.id == "IDC_SKIRMISH_CREDITS_SLIDER" && item.control) {
-                item.control->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-                item.control->set_tooltip_text("Starting credits use this faction's campaign default.");
-                if (auto* slider = Object::cast_to<EawrUiSlider>(item.control))
-                    slider->set_forced_states(KitState::disabled, KitState::disabled);
             }
         }
         root.add_child(advanced_->frame);
@@ -217,7 +218,7 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
         preview_.build(root,
             Rect2(static_cast<float>(item.rect.x), static_cast<float>(item.rect.y),
                   static_cast<float>(item.rect.width), static_cast<float>(item.rect.height)),
-            GalaxyPreview::Resources{resources_.filesystem, resources_.catalog, &*tables_});
+            GalaxyPreview::Resources{resources_.filesystem, resources_.catalog, tables_.get()});
         break;
     }
 
@@ -252,11 +253,12 @@ void CampaignSetupScreen::rebuild_model_rows() {
     shown_faction_ = -2;
 }
 
-void CampaignSetupScreen::open() {
+void CampaignSetupScreen::open(const std::string_view last_campaign) {
     if (!model_) return;
-    // WGP-40/66: nothing selected, normal difficulty; the first faction (DEV-52).
-    model_->reset();
+    // WGP-40/66: the last campaign or nothing selected, normal difficulty; the first faction (DEV-52).
+    model_->reset(last_campaign);
     pending_.reset();
+    chosen_campaign_.reset();
     preview_.show_campaign({});
     rebuild_model_rows();
     opened_ = true;
@@ -346,6 +348,15 @@ CampaignSetupScreen::Action CampaignSetupScreen::poll() {
         if (maximum && (maximum->edit_revision() != shown_maximum_revision_ || maximum->get_value() != shown_maximum_tech_)) {
             changed = model_->select_maximum_tech(static_cast<std::int64_t>(std::llround(maximum->get_value()))) || changed;
         }
+        auto* credits = Object::cast_to<EawrUiSlider>(gadget("IDC_SKIRMISH_CREDITS_SLIDER"));
+        if (credits && (credits->edit_revision() != shown_credits_revision_ || credits->get_value() != shown_credits_)) {
+            changed = model_->select_credits(credits->get_value()) || changed;
+        }
+        // WGP-71: Always, then Ask.
+        if (const auto* combo = Object::cast_to<OptionButton>(gadget("IDC_ALLOW_AUTORESOLVE_COMBO"));
+            combo && combo->get_selected() >= 0 && (combo->get_selected() == 0) != model_->tech_options().always_auto_resolve) {
+            changed = model_->select_always_auto_resolve(combo->get_selected() == 0) || changed;
+        }
         const auto pressed = [&](const char* id) {
             auto* button = Object::cast_to<BaseButton>(gadget(id));
             if (!button || !button->is_pressed()) return false;
@@ -365,6 +376,7 @@ CampaignSetupScreen::Action CampaignSetupScreen::poll() {
     const int row = selected.is_empty() ? -1 : static_cast<int>(selected[0]);
     if (row != shown_row_) {
         model_->select_row(row >= 0 ? std::optional<std::size_t>(static_cast<std::size_t>(row)) : std::nullopt);
+        if (model_->selected_row()) chosen_campaign_ = std::string(model_->selected_name());
         changed = true;
     }
     const int faction = combo != nullptr ? static_cast<int>(combo->get_selected()) : -1;
@@ -418,6 +430,8 @@ std::optional<model::CampaignStartRequest> CampaignSetupScreen::take_start() {
     return request;
 }
 
+std::optional<std::string> CampaignSetupScreen::take_chosen_campaign() { return std::exchange(chosen_campaign_, std::nullopt); }
+
 std::optional<model::CampaignStartRequest> CampaignSetupScreen::selected_request() const {
     if (!model_ || !visible() || !model_->can_start()) return std::nullopt;
     return model_->start_request();
@@ -460,7 +474,19 @@ void CampaignSetupScreen::refresh_options() {
     };
     label("IDC_SKIRMISH_STARTING_TECH_LEVEL_VALUE", static_cast<std::int64_t>(shown_starting_tech_));
     label("IDC_SKIRMISH_MAX_TECH_LEVEL_VALUE", static_cast<std::int64_t>(shown_maximum_tech_));
-    if (const auto* variant = model_->variant()) label("IDC_SKIRMISH_CREDITS_VALUE", variant->starting_credits);
+    // WGP-68/70: the thumb stays inside the slider's limits; the caption is what Start would use.
+    if (auto* slider = Object::cast_to<EawrUiSlider>(gadget("IDC_SKIRMISH_CREDITS_SLIDER"))) {
+        slider->set_min(static_cast<double>(model_->minimum_credits()));
+        slider->set_max(static_cast<double>(model_->maximum_credits()));
+        slider->set_step(0.0);
+        slider->set_button_step(model_->credits_button_step());
+        slider->set_value_no_signal(static_cast<double>(model_->shown_credits()));
+        shown_credits_ = slider->get_value();
+        shown_credits_revision_ = slider->edit_revision();
+    }
+    label("IDC_SKIRMISH_CREDITS_VALUE", values.credits);
+    if (auto* combo = Object::cast_to<OptionButton>(gadget("IDC_ALLOW_AUTORESOLVE_COMBO")))
+        combo->select(values.always_auto_resolve ? 0 : 1);
 }
 void CampaignSetupScreen::finish_options(const bool accept) {
     model_->close_options(accept);

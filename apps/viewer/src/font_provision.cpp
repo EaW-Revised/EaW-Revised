@@ -58,10 +58,11 @@ std::string provision_fonts(const std::filesystem::path& game_root, const bool a
             UtilityFunctions::printerr(String("EAWR fonts: ") + String::utf8(warning.c_str()));
         }
         if (result.status != ui::FontExtractStatus::failed) {
+            // Players attach this log to public issues: name the folder, not its path, which holds the account name.
             UtilityFunctions::print(String(result.status == ui::FontExtractStatus::cached
                                                ? "EAWR fonts: valid fonts already in "
                                                : "EAWR fonts: extracted from your Forces of Corruption to ")
-                                    + String::utf8(ViewerPath::utf8(cache).c_str()));
+                                    + String(fill_named ? "the --eawr-font-cache folder" : "the user data folder (fonts)"));
             use_cache();
             return {};
         }

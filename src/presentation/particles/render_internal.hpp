@@ -27,6 +27,11 @@ inline bool finite(const Vec4 value) {
 [[nodiscard]] bool guarantees_geometry(const EmitterRenderPlan& plan, const Particle& particle,
                                        const CameraFrame& camera, bool rows) noexcept;
 
+// What of the camera a plan's stream depends on, as build_stream and build_rows use it. Rows and world-plane quads hold
+// no camera data, billboard quads its axes, a depth sort its position, and a kite both.
+struct CameraUse final { bool position{}, axes{}; };
+[[nodiscard]] CameraUse camera_use(const EmitterRenderPlan& plan, bool rows) noexcept;
+
 // Render basis (Y up) back to the ALO basis (Z up): inverse of (x,y,z)->(x,z,-y).
 inline Vec3 render_to_particle(const float x, const float y, const float z) { return {x, -z, y}; }
 

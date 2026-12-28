@@ -245,17 +245,6 @@ void ScriptHost::Impl::end_operation(lua_State* state) {
             error.source_id = record.value().source_id;
             return core::Result<void>::failure(std::move(error));
         }
-        if (!conversion.value().unsupported_execution.empty()) {
-            const auto& location = conversion.value().unsupported_execution.front();
-            auto error = make_core_diagnostic(
-                diagnostic_codes::unsupported_feature,
-                "PGLua opcode outside the proven execution subset at prototype " +
-                    std::to_string(location.prototype_id) + "/PC " + std::to_string(location.pc),
-                record.value().canonical_path
-            );
-            error.source_id = record.value().source_id;
-            return core::Result<void>::failure(std::move(error));
-        }
         converted = std::move(conversion).value().bytes;
     }
     const auto& load_bytes = converted.empty() ? bytes : converted;

@@ -29,7 +29,7 @@ constexpr std::array<Row, 25> rows{{
     {S::main_menu, "IDC_LOAD_GAME_MAIN",
         {GadgetKind::open, S::load_game, {}}},
     {S::main_menu, "IDC_MAIN_MENU_RESUME_GAME",
-        {GadgetKind::disabled, S::main_menu, "Resume from the main menu is not available yet."}},
+        {GadgetKind::disabled, S::main_menu, "There is no autosave to resume."}},
     {S::main_menu, "IDC_MAIN_MENU_PLAY_DEMO", {GadgetKind::hidden, S::main_menu, {}}},
     // FES-06, single-player menu.
     {S::single_player, "IDC_SKIRMISH_GAMES_BUTTON", {GadgetKind::open, S::skirmish_setup, {}}},
@@ -103,6 +103,9 @@ GadgetRule gadget_rule(const FrontEndScreen screen, const std::string_view contr
     // FES-06, MNU-23: debug builds expose the load-map list, which is not built yet.
     if (screen == S::single_player && control == "IDC_DEBUG_LOAD_SKIRMISH_MAP_BUTTON" && build.debug)
         return {GadgetKind::disabled, screen, "The debug skirmish map list is not built yet."};
+    // FES-05: an autosave in the list is the only condition.
+    if (screen == S::main_menu && control == "IDC_MAIN_MENU_RESUME_GAME" && facts.autosave_listed)
+        return {GadgetKind::open, S::load_game, {}, true};
     for (const Row& row : rows) {
         if (row.screen == screen && row.control == control) return row.rule;
     }

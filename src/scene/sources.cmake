@@ -2,7 +2,10 @@
 # Paths are absolute so both projects can include this list directly.
 
 set(EAWR_SCENE_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/changed_effects.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/checked_effects.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/idle_tags.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/merge_order.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/model_prefetch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ordered_model_ahead.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene.cpp"

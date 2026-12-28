@@ -1,4 +1,7 @@
 #include "land_test_support.hpp"
+#include "eawr/assets/assets.hpp"
+#include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/live/land_deployment.hpp"
 #include "../../src/skirmish/land_reflect_research.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/checkpoint/tactical.hpp"
@@ -10,8 +13,11 @@
 #include "../../apps/viewer/src/land_fog_grid.hpp"
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_fog.hpp"
+#include "eawr/skirmish/land_start.hpp"
 #include "eawr/skirmish/land_surface_binding.hpp"
+#include "eawr/skirmish/land_terrain.hpp"
 #include "eawr/sim/tactical/damage.hpp"
+#include "eawr/sim/tactical/space.hpp"
 #include "eawr/scene/scene.hpp"
 #include "../support/env.hpp"
 #include "../support/reverse_partition_executor.hpp"
@@ -247,7 +253,171 @@ TacticalSession restore(const TacticalSession& session, const TacticalContent& c
         checkpoint::tactical_identities(session.record().setup.content_identity),
         [&content](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, content); }, executor));
     expect(loaded.work.resimulated_ticks == 0 && save(loaded.session) == bytes, "combat checkpoint restores directly and re-encodes identically");
+    expect(loaded.session.land_movement()->checkpoint() == session.land_movement()->checkpoint(),
+        "surviving members and wrappers retain their grids after roster compaction");
     return std::move(loaded.session);
+}
+
+// LR7-09/13/15/16. One possible opening, then a mandatory draw.
+void melee_clash() {
+    auto input = scenario(true, 1);
+    LandDuelRule rule;
+    rule.types = {22, 12};
+    rule.range = whole(100);
+    rule.spacing = whole(18);
+    rule.percentage = Fixed::from_raw(Fixed::scale / 4);
+    rule.names[0] = {"WIN", "LOSE"};
+    rule.names[2] = {"DRAW", "DRAW"};
+    rule.multipliers = {whole(1), whole(1)};
+    rule.weights = {Fixed::from_raw(Fixed::scale - 1), Fixed{}, Fixed::from_raw(1)};
+    for (auto& pair : rule.exchanges) pair.push_back({10, whole(30)});
+    input.content.land.duels.push_back(rule);
+    const auto run = [&](const sim::PartitionExecutor& executor, bool resume) {
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto victim = session.land_movement()->members().back().object;
+        int first = -1;
+        for (int tick = 0; tick < 180; ++tick) {
+            if (tick == 1) must(session.submit({{1, 1, 1}, {1}, StopPayload{}}));
+            const auto frame = take(session.step(executor));
+            if (resume && tick == 2) session = restore(session, input.content, executor);
+            expect(frame.snapshot->projectiles().empty(), "a duel suspends ordinary weapons");
+            const auto pose = session.land_duel_pose(victim);
+            if (pose && first < 0) first = tick;
+            if (first < 0) continue;
+            const auto elapsed = tick - first;
+            if (elapsed == 0) {
+                const auto bodies = session.land_movement()->members();
+                expect(bodies[0].position.x == whole(136) && bodies[1].position.x == whole(154),
+                    "duelists face one another across the midpoint");
+            }
+            if (resume && (elapsed == 7 || elapsed == 8)) session = restore(session, input.content, executor);
+            const auto hp = session.durability_state(victim);
+            expect(hp && hp->hull == whole(elapsed < 8 ? 12 : 9), "one hit at 80 percent");
+            if (elapsed == 10) expect(pose && pose->name == "DRAW", "the previous winner is excluded");
+            if (elapsed == 19) break;
+        }
+        expect(first >= 0 && first + 19 < 180, "an eligible pair reaches fighting");
+        return save(session);
+    };
+    sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(run(serial, false) == run(reverse, true), "duel resumes across the hit latch");
+    input.content.land.duels.front().percentage = whole(1);
+    auto lethal = take(TacticalSession::create(input.setup, input.content));
+    const auto winner = lethal.land_movement()->members().front().object;
+    const auto loser = lethal.land_movement()->members().back().object;
+    for (std::uint64_t tick = 0; tick < 180; ++tick) {
+        const auto frame = take(lethal.step(serial));
+        if (lethal.unit_state(loser)) continue;
+        expect(!lethal.land_duel_pose(winner) && frame.snapshot->projectiles().empty(),
+            "the survivor is released on the kill frame");
+        const auto before = lethal.land_movement()->members().front().position;
+        must(lethal.submit({{tick + 1, 1, 1}, {1}, MovePayload{{whole(260), whole(100), {}}}}));
+        take(lethal.step(serial));
+        take(lethal.step(serial));
+        expect(lethal.land_movement()->members().front().position != before,
+            "the surviving member can walk two frames after a kill");
+        return;
+    }
+    expect(false, "lethal exchange removes the loser");
+}
+
+// LR7-30..32. Replay the measured approach geometries on a clear field.
+// A 1000-point synthetic hull makes both percentages integral before difficulty.
+void captured_duel() {
+    const auto decimal = [](const char* text) { return take(Fixed::from_decimal(text)); };
+    const auto run = [&](int gap, const sim::PartitionExecutor& executor, bool resume) {
+        const bool close = gap < 18;
+        const bool easy = close;
+        auto input = scenario(true, 1);
+        auto& units = input.setup.units;
+        units[0].position = {whole(120), whole(120), {}};
+        // Relative offsets at pairing in the oblique and crowded captures.
+        units[1].position = close ? sim::math::Vec3{decimal("118.91"), decimal("113.46"), {}}
+            : gap != 31 ? sim::math::Vec3{whole(120 - gap), whole(120), {}}
+            : sim::math::Vec3{decimal("101.43"), decimal("94.78"), {}};
+        for (auto& company : input.content.land.companies) {
+            auto& profile = company.members.front().locomotion;
+            profile.maximum_speed = decimal("46.8");
+            profile.acceleration = decimal("140.4");
+            profile.deceleration = company.type == 21 ? decimal("140.4") : whole(351);
+            company.effective_team_max_speed = profile.maximum_speed;
+        }
+        for (auto& health : input.content.durability.profiles) health.max_hull = whole(1000);
+        if (easy) input.content.durability.difficulty.push_back({2, whole(1), whole(1), decimal("0.6")});
+        LandDuelRule rule;
+        rule.types = {22, 12};
+        rule.range = whole(100);
+        rule.spacing = decimal("17.65");
+        rule.percentage = decimal("0.15");
+        rule.multipliers = {decimal("2.5"), whole(1)};
+        rule.weights[easy ? 1 : 0] = Fixed::from_raw(Fixed::scale - 1);
+        rule.weights[2] = Fixed::from_raw(1);
+        rule.names[0] = {"WIN", "LOSE"};
+        rule.names[1] = {"LOSE", "WIN"};
+        rule.names[2] = {"DRAW", "DRAW"};
+        for (auto& pair : rule.exchanges) pair.push_back({100, whole(30)});
+        input.content.land.duels.push_back(rule);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto bodies = session.land_movement()->members();
+        const auto first = bodies[0].object, second = bodies[1].object;
+        const auto victim = easy ? first : second;
+        const auto initial = bodies[0].position;
+        auto stopped = initial;
+        int moved = -1, arrived = -1, hit = -1, draw = -1, again = -1;
+        bool still = true;
+        for (int tick = 0; tick < 330; ++tick) {
+            if (tick > 0) must(session.submit({{static_cast<std::uint64_t>(tick), 1, static_cast<std::uint32_t>(tick)},
+                {1}, MovePayload{{whole(250), whole(120), {}}}}));
+            take(session.step(executor));
+            const auto pose = session.land_duel_pose(first);
+            const auto other = session.land_duel_pose(second);
+            const auto members = session.land_movement()->members();
+            if (members.size() != 2) break;
+            if (moved < 0 && members[0].position != initial) moved = tick;
+            if (close) {
+                if (tick == 16) {
+                    stopped = members[0].position;
+                    expect(stopped.x > whole(126) && members[0].speed > Fixed{}, "close duel walks before correction");
+                }
+                if (tick == 17 || tick == 18)
+                    expect(members[0].position == stopped && members[0].speed == Fixed{}, "both walk and slide wait for the stop");
+                if (tick == 19)
+                    expect(members[0].position != stopped && members[0].speed == Fixed{}, "slide begins without a walking pose");
+            }
+            const auto dx = members[0].position.x.raw() - members[1].position.x.raw();
+            const auto aligned = std::abs(dx - rule.spacing.raw()) <= 1 && members[0].position.y == members[1].position.y;
+            if (arrived < 0 && aligned) arrived = tick;
+            if (arrived >= 0) still &= aligned;
+            if (pose && pose->name == "DRAW" && draw < 0) draw = tick;
+            if (pose && pose->name != "DRAW" && draw >= 0 && again < 0) again = tick;
+            if (pose && (!other || other->elapsed != pose->elapsed || other->variant != pose->variant)) still = false;
+            const auto hp = session.durability_state(victim);
+            if (hp && hp->hull < whole(1000) && hit < 0) {
+                hit = tick;
+                expect(std::abs(hp->hull.raw() - whole(easy ? 910 : 625).raw()) < Fixed::scale / 1000,
+                    "exchange applies admission health, winner multiplier and difficulty");
+            }
+            if (resume && (tick == 6 || tick == 18 || tick == 29 || tick == arrived + 82 || tick == hit)) session = restore(session, input.content, executor);
+            if (again >= 0) break;
+        }
+        std::cout << "duel gap=" << gap << " moved=" << moved << " aligned=" << arrived
+                  << " hit=" << hit << " draw=" << draw << " repeat=" << again << '\n';
+        expect(moved == 2 && (close ? arrived >= 46 && arrived <= 47 : arrived - moved == 14),
+            "LR7-30 approach and correction durations");
+        expect(hit >= 0 && hit - arrived == 83 && again - draw >= 100 && again - draw <= 101,
+            "LR7-31 first damage and recurrence");
+        expect(still && draw >= 0, "LR7-32 repeated moves cannot separate the pair");
+        return save(session);
+    };
+    sim::InlineExecutor serial;
+    for (int gap : {31, 80, 100, 7}) {
+        const auto expected = run(gap, serial, false);
+        for (std::size_t count : {1U, 2U, 4U, 8U}) {
+            test_support::ReverseOrderExecutor reverse(count);
+            expect(run(gap, reverse, true) == expected, "captured duel restores in reversed partition order");
+        }
+    }
 }
 
 struct Fight { std::vector<std::string> hashes; Bytes final; std::size_t fired{}, hits{}, deaths{}; bool midflight{}; };
@@ -264,6 +434,7 @@ Fight fight(const Scenario& input, const sim::PartitionExecutor& executor, bool 
             result.fired += event.kind == CombatEventKind::weapon_fired;
             result.hits += event.kind == CombatEventKind::projectile_hit;
         }
+        const auto previous_deaths = result.deaths;
         for (const auto& event : output.snapshot->events()) if (event.kind == EventKind::unit_destroyed) {
             ++result.deaths;
             expect(!session.unit_state(event.unit), "destroyed land object leaves the live state immediately");
@@ -279,7 +450,7 @@ Fight fight(const Scenario& input, const sim::PartitionExecutor& executor, bool 
             result.midflight = true;
             if (resumes) session = restore(session, input.content, executor);
         }
-        if (resumes && tick == 120) session = restore(session, input.content, executor);
+        if (resumes && (tick == 120 || (!previous_deaths && result.deaths))) session = restore(session, input.content, executor);
     }
     result.final = save(session);
     expect(session.land_movement()->squads().size() < 2, "an empty squad root is removed after its last member dies");
@@ -295,7 +466,11 @@ Fight fight(const Scenario& input, const sim::PartitionExecutor& executor, bool 
 void deterministic() {
     sim::InlineExecutor serial;
     for (const bool tank : {false, true}) {
-        const auto input = scenario(tank);
+        auto input = scenario(tank);
+        for (auto& company : input.content.land.companies) {
+            company.company.container_occupation_width = 1;
+            for (auto& member : company.members) member.locomotion.occupation_width = 2;
+        }
         const auto baseline = fight(input, serial, false);
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
             platform::ThreadWorkerAdapter executor(workers);
@@ -307,6 +482,128 @@ void deterministic() {
             }
         }
     }
+}
+
+// WLEN-12, WLEN-16..19, WLEN-21: snow shortens the sight and widens the scatter of everyone but the owner of a held
+// Weatherproof card.
+void weather_effects() {
+    auto input = scenario(false, 1);
+    auto& content = input.content;
+    for (auto& health : content.durability.profiles) health.max_hull = whole(100000);
+    auto& shot = *content.combat.profiles.front().weapons.front().shot;
+    shot.category = ShotCategory::rocket;
+    shot.inaccuracy = {{1, whole(1)}};
+    SensorProfile sensor;
+    sensor.type_id = 12; sensor.reveal_range = whole(100);
+    content.sensors = {sensor};
+    content.fog = take(skirmish::land_fog_rules(content.land_terrain->width(), content.land_terrain->height(),
+        content.land_terrain->spacing(), whole(16), whole(6)));
+    UnitState producer;
+    producer.entity_id = 3; producer.owner = 1; producer.type_id = 31;
+    producer.position = {whole(400), whole(300), {}};
+    input.setup.units.push_back(producer);
+    content.land.point_objects = {producer.type_id};
+    content.economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    StationMenu menu;
+    menu.station = producer.type_id; menu.faction = 1;
+    BuildOption option;
+    option.type = 41; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(100); option.available = true; option.build_frames = option.ai_build_frames = 1;
+    menu.options.push_back(option);
+    content.economy.menus.push_back(menu);
+    UpgradeProfile card;
+    card.type = option.type; card.weatherproof = true;
+    content.economy.upgrades.push_back(card);
+
+    const auto tenths = [](std::int64_t value) { return Fixed::from_ratio(value, 10).value(); };
+    LandWeatherPattern calm, snow;
+    calm.type = LandWeatherType::snow; calm.intensity = tenths(5); // the gate is closed at one half
+    calm.duration = whole(1); calm.ease_out = {};
+    snow = calm; snow.intensity = whole(1); snow.duration = whole(500);
+    content.land.environments = {{"Snow", 2, "SNOW"}};
+    content.land.weather = {{"Snow", "", {snow}}};
+    LandWeatherSight sight{12};
+    sight.factors[static_cast<std::size_t>(LandWeatherType::snow)] = tenths(4);
+    content.land.weather_effects.sight = {sight};
+    content.land.weather_effects.accuracy[static_cast<std::size_t>(ShotCategory::rocket)]
+        [static_cast<std::size_t>(LandWeatherType::snow)] = whole(-6);
+
+    struct Result { std::vector<std::string> hashes; std::array<std::vector<sim::math::Vec3>, 2> steps; std::array<Fixed, 2> range; };
+    const auto run = [&](const Scenario& scene, const bool buys, const sim::PartitionExecutor& executor, const bool resumes) {
+        Result result;
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        if (buys) must(session.submit({{0, 1, 2}, {3}, BuyPayload{41}}));
+        std::set<std::uint64_t> known;
+        for (std::uint32_t tick = 0; tick < 160; ++tick) {
+            if (tick == 20) {
+                must(session.submit({{20, 1, 3}, {1}, AttackPayload{2}}));
+                must(session.submit({{20, 2, 1}, {2}, AttackPayload{1}}));
+            }
+            const auto frame = take(session.step(executor));
+            expect(frame.diagnostics.empty(), "the weather battle has no diagnostics");
+            result.hashes.push_back(frame.state_sha256);
+            for (const auto& bolt : frame.snapshot->projectiles())
+                if (known.insert(bolt.id).second) result.steps[bolt.owner - 1].push_back(bolt.step);
+            if (tick == 10) for (const auto& unit : frame.snapshot->instances()) if (unit.type_id == 12) {
+                result.range[unit.owner - 1] = unit.reveal_range.value_or(Fixed{});
+            }
+            if (resumes && tick == 60) session = restore(session, scene.content, executor);
+        }
+        return result;
+    };
+    sim::InlineExecutor serial;
+    auto clear_input = input;
+    clear_input.content.land.weather.front().patterns = {calm};
+    const auto calm_run = run(clear_input, false, serial, false);
+    const auto snowed = run(input, false, serial, false);
+    const auto proofed = run(input, true, serial, false);
+    // The shorter sight delays the first shot, and every shot draws its own miss: compare misses with the sight left alone.
+    auto aim_input = input;
+    aim_input.content.land.weather_effects.sight.clear();
+    const auto aimed = run(aim_input, false, serial, false);
+    expect(!aimed.steps[0].empty() && aimed.steps != calm_run.steps, "snow changes where shots with an authored spread go");
+    // |2 - (-6)|: a fixed radius of one in snow is a radius of eight in calm weather.
+    const auto fixed_radius = [&](Scenario scene, const std::int64_t radius) {
+        scene.content.combat.profiles.front().fire_inaccuracy_fixed_radius = whole(radius);
+        return run(scene, false, serial, false);
+    };
+    const auto narrow = fixed_radius(aim_input, 1), eightfold = fixed_radius(clear_input, 8);
+    expect(narrow.steps[0].size() >= 4 && narrow.steps[1].size() >= 4 && narrow.steps == eightfold.steps,
+        "a modifier of -6 misses by eight times as much");
+    expect(calm_run.range[0] == whole(100) && calm_run.range[1] == whole(100), "a strength of one half changes nothing");
+    const auto close_to = [](Fixed value, std::int64_t units) { return std::abs(value.raw() - units * Fixed::scale) <= 256; };
+    expect(close_to(snowed.range[0], 40) && close_to(snowed.range[1], 40), "snow scales the reveal range");
+    expect(proofed.range[0] == whole(100) && close_to(proofed.range[1], 40), "the card protects its owner alone");
+    for (const std::size_t side : {0U, 1U}) {
+        const auto& like = (side == 0 ? calm_run : snowed).steps[side];
+        const auto count = std::min({like.size(), proofed.steps[side].size(), std::size_t{4}});
+        expect(count == 4 && std::equal(like.begin(), like.begin() + 4, proofed.steps[side].begin()),
+            "the owner of the card shoots as in calm weather, the enemy as in snow");
+    }
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool reverse : {false, true}) {
+        platform::ThreadWorkerAdapter forward(workers);
+        test_support::ReverseOrderExecutor backward(workers);
+        const auto& executor = reverse ? static_cast<const sim::PartitionExecutor&>(backward) : forward;
+        expect(run(input, true, executor, true).hashes == proofed.hashes, "1/2/4/8 workers, reverse order and a restore agree in snow");
+    }
+
+    // WLEN-12: a standing unit marks its smaller circle on the notification, not only once it moves.
+    auto turning = input;
+    turning.content.land.weather.front().patterns = {calm, snow};
+    auto session = take(TacticalSession::create(turning.setup, turning.content));
+    const auto held = [&] {
+        std::size_t cells = 0;
+        for (const auto& row : session.fog_cells()->value_rows(0)) cells += static_cast<std::size_t>(std::count(row->begin(), row->end(), std::uint8_t{255}));
+        return cells;
+    };
+    take(session.step(serial));
+    const auto wide = held();
+    for (int tick = 0; tick < 60; ++tick) take(session.step(serial));
+    expect(held() > 0 && held() * 3 < wide, "the circle shrinks when the snow begins");
+
+    auto broken = input;
+    broken.content.land.weather_effects.sight.push_back(sight);
+    expect(!TacticalSession::create(broken.setup, broken.content), "sight rows must be ascending");
 }
 
 // WPR-51 / WHE-55 / EUS-16: measure actual impacts on either side of
@@ -1200,7 +1497,76 @@ void land_flare_discharge() {
     }
 }
 
-void land_targeted_fire(bool area) {
+// WLAB-11 with DG-08, DG-13, DG-15: a flare empties the shield as damage does. The shield is held at the depletion cap
+// until the disable time has passed, then recharges at its own rate. A flare during the effect does not restart it.
+void land_flare_depletion() {
+    sim::InlineExecutor serial;
+    platform::ThreadWorkerAdapter four(4);
+    const auto cap = Fixed::from_ratio(1, 4).value();
+    constexpr int discharge = 3, turn = 30, delay = 150, second = 60;
+    for (const bool again : {false, true}) {
+        auto field = scenario(true, 1);
+        auto& content = field.content;
+        auto& rules = *content.durability.damage;
+        rules.shield_recharge_frames = turn;
+        rules.depleted_disable_seconds = whole(5); rules.depleted_regen_cap = cap;
+        auto& body = content.durability.profiles.front();
+        body.max_shields = whole(40); body.shield_refresh = whole(2);
+        for (auto& gun : content.combat.profiles) gun.weapons.clear();
+        content.land.ability_effects = make_land_ability_effects();
+        auto& actor = content.abilities.profiles.emplace_back();
+        actor.type_id = 12;
+        auto& row = actor.abilities.emplace_back();
+        row.kind = AbilityKind::shield_flare;
+        row.gui_activated_ability_name = "pulse";
+        row.shield_flare = ShieldFlareProfile{whole(40), whole(9), {}};
+        row.expiration_frames = discharge;
+        row.recharge_at_activation = true;
+        row.recharge_frames = 20;
+        struct Run { std::vector<std::pair<int, Fixed>> gains; int emptied{}; Bytes saved; };
+        const auto run = [&](const sim::PartitionExecutor& workers, const int resume) {
+            auto duel = take(TacticalSession::create(field.setup, content));
+            const auto shooter = duel.land_movement()->members().back().object;
+            must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{AbilityKind::shield_flare}}));
+            Run result;
+            Fixed before = whole(40);
+            for (int tick = 0; tick < 300; ++tick) {
+                if (tick == second && again) must(duel.submit({{second, 2, 2}, {2}, AbilityPayload{AbilityKind::shield_flare}}));
+                if (tick == resume) duel = restore(duel, content, workers);
+                take(duel.step(workers));
+                const auto state = duel.durability_state(shooter);
+                if (state->shields > before) result.gains.emplace_back(tick, Fixed::from_raw(state->shields.raw() - before.raw()));
+                if (state->shields < before) {
+                    ++result.emptied;
+                    expect(state->shields == Fixed{} && state->depleted_frame == std::optional<std::uint64_t>(discharge),
+                        "DG-08: the first flare starts the depletion effect and a second one keeps its start");
+                }
+                before = state->shields;
+            }
+            result.saved = save(duel);
+            return result;
+        };
+        const auto flared = run(serial, -1);
+        expect(flared.emptied == (again ? 2 : 1), "each flare empties the shield once");
+        std::vector<int> held, full;
+        for (const auto& [tick, gain] : flared.gains) {
+            const bool waiting = tick < discharge + delay;
+            expect(gain == (waiting ? cap : whole(2)),
+                waiting ? "DG-15: a flared shield comes back only to the depletion cap while the effect runs"
+                        : "DG-13: after the depletion delay it gains its authored refresh");
+            (waiting ? held : full).push_back(tick);
+        }
+        expect(held.size() == (again ? 2U : 1U), "the cap is reached once after each flare");
+        expect(full.size() >= 4 && full.front() < discharge + delay + turn, "the first full gain is the first turn after the delay");
+        for (std::size_t i = 1; i < full.size(); ++i)
+            expect(full[i] - full[i - 1] == turn, "and later gains keep the unit's own schedule");
+        expect(run(serial, 100).saved == flared.saved, "a save during the depletion effect keeps its end");
+        expect(run(four, -1).saved == flared.saved, "a flared shield recharges the same on four workers");
+    }
+}
+
+// `squad`: the mode names a handler with a target filter, and the order names the victim's squad.
+void land_targeted_fire(const bool area, const bool squad = false) {
     sim::InlineExecutor serial;
     auto field = scenario(true, 1);
     auto& content = field.content;
@@ -1222,6 +1588,14 @@ void land_targeted_fire(bool area) {
     focus.modifiers.weapon_delay = {};
     focus.modifiers.allow_target_diminishing_firepower = false;
     if (!area) content.durability.profiles.front().allow_diminishing_firepower = true;
+    if (squad) {
+        focus.gui_activated_ability_name = "Focus";
+        SpecialAbilityProfile handler;
+        handler.name = "Focus";
+        handler.kind = SpecialAbilityKind::maximum_firepower;
+        handler.filter.applicable_categories = ~0ULL;
+        actor.special.push_back(handler);
+    }
     actor.abilities[1].kind = AbilityKind::barrage;
     actor.abilities[1].barrage_target_type = 33;
     for (auto& mode : actor.abilities) {
@@ -1235,7 +1609,7 @@ void land_targeted_fire(bool area) {
     const auto shooter = duel.land_movement()->members().back().object;
     const auto point = duel.unit_state(victim)->position;
     if (area) must(duel.submit({{0, 2, 1}, {2}, AreaAbilityPayload{row.kind, point}}));
-    else must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{row.kind, AbilityAction::activate, victim}}));
+    else must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{row.kind, AbilityAction::activate, squad ? EntityId{1} : victim}}));
     const auto check_shots = [&] {
         bool found = false;
         for (const auto& shot : duel.projectiles()) {
@@ -1254,7 +1628,7 @@ void land_targeted_fire(bool area) {
         if (tick < 10 && check_shots() && !restored) {
             duel = restore(duel, content, serial);
             const auto held = duel.ability_state(shooter)->slots[active];
-            expect(held.active && (area ? held.position == point : held.target == victim), "active aim survives a checkpoint");
+            expect(held.active && (area ? held.position == point : held.target == (squad ? EntityId{1} : victim)), "active aim survives a checkpoint");
             expect(check_shots(), "the active mode's shot survives a checkpoint");
             restored = true;
         }
@@ -1264,6 +1638,399 @@ void land_targeted_fire(bool area) {
     expect(state && !state->slots[active].active && state->slots[active].ready_tick == 30
         && state->slots[active].target == invalid_entity_id && !state->slots[active].position,
         area ? "barrage releases its point and recharges" : "maximum firepower releases its target and recharges");
+}
+
+// WLAB-37: the mode keeps the squad the order names, so it goes on to the next member when one dies.
+void maximum_firepower_follows_squad() {
+    sim::InlineExecutor serial;
+    auto field = scenario(false, 2);
+    auto& content = field.content;
+    auto& gun = content.combat.profiles.front().weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
+    gun.maximum_firepower_shot = gun.shot;
+    gun.maximum_firepower_shot->damage = whole(7);
+    gun.shot->damage = Fixed::from_ratio(1, 100).value(); // the victims' return fire kills nobody
+    field.setup.units.back().position.y = whole(150);      // both shooters are nearest to the same victim
+    content.land.ability_effects = make_land_ability_effects();
+    auto& actor = content.abilities.profiles.emplace_back();
+    actor.type_id = 12;
+    auto& focus = actor.abilities.emplace_back();
+    focus.kind = AbilityKind::maximum_firepower;
+    focus.expiration_frames = 300;
+    focus.recharge_frames = 20;
+    focus.gui_activated_ability_name = "Focus";
+    SpecialAbilityProfile handler;
+    handler.name = "Focus";
+    handler.kind = SpecialAbilityKind::maximum_firepower;
+    handler.filter.applicable_categories = ~0ULL;
+    actor.special.push_back(handler);
+    auto duel = take(TacticalSession::create(field.setup, content));
+    must(duel.submit({{0, 2, 1}, {2}, AbilityPayload{focus.kind, AbilityAction::activate, 1}}));
+    std::map<sim::EntityId, std::set<sim::EntityId>> aimed; // by shooter
+    bool followed = false;
+    for (unsigned tick = 0; tick < 300 && !followed; ++tick) {
+        take(duel.step(serial));
+        for (const auto& shot : duel.projectiles())
+            if (shot.profile_key && shot.profile_key->kind == ProjectileProfileKind::maximum_firepower
+                && duel.unit_state(shot.shooter) && duel.unit_state(shot.shooter)->owner == 2) {
+                auto& targets = aimed[shot.shooter];
+                targets.insert(shot.target);
+                followed |= targets.size() == 2;
+            }
+        if (tick == 0) expect(duel.ability_state(duel.land_movement()->members().back().object)->slots.front().target == 1,
+            "WLAB-37: the slot keeps the squad the order names");
+    }
+    expect(followed, "WLAB-37: one shooter's special shots go on to the second member after the first dies");
+}
+
+enum class BarrageSpread { ability, unit, projectile, absent };
+
+void land_barrage_pulses(BarrageSpread spread, bool partly_spent) {
+    sim::InlineExecutor serial;
+    auto field = scenario(true, 1);
+    auto& content = field.content;
+    auto& tank = content.combat.profiles.back();
+    auto& gun = tank.weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 200;
+    gun.pulse_count = 4;
+    gun.pulse_delay_frames = 6;
+    gun.barrage_shot = gun.shot;
+    content.combat.profiles.front().weapons.clear();
+    content.land.ability_effects = make_land_ability_effects();
+    auto& actor = content.abilities.profiles.emplace_back();
+    actor.type_id = 22;
+    auto& mode = actor.abilities.emplace_back();
+    mode.kind = AbilityKind::barrage;
+    mode.barrage_target_type = 12;
+    mode.modifiers.fire_rate = Fixed::from_ratio(5, 2).value();
+    mode.expiration_frames = 300;
+    mode.recharge_frames = 20;
+    if (spread == BarrageSpread::ability) mode.fixed_inaccuracy = whole(75);
+    if (spread == BarrageSpread::unit) tank.fire_inaccuracy_fixed_radius = whole(12);
+    if (spread == BarrageSpread::projectile) gun.barrage_shot->inaccuracy.push_back({1, whole(12)});
+    const auto point = sim::math::Vec3{whole(250), whole(100), {}};
+    auto duel = take(TacticalSession::create(field.setup, content));
+    const auto shooter = duel.land_movement()->members().front().object;
+    unsigned tick = 0;
+    if (partly_spent) {
+        must(duel.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        while (tick < 70 && duel.combat_state(shooter)->weapons.front().pulses_left == 4) {
+            take(duel.step(serial));
+            ++tick;
+        }
+        expect(duel.combat_state(shooter)->weapons.front().pulses_left == 3, "one ordinary pulse spent");
+    }
+    must(duel.submit({{tick, 1, 2}, {1}, AreaAbilityPayload{mode.kind, point}}));
+    std::vector<unsigned> launches;
+    bool scattered = false;
+    const auto opening = partly_spent ? 3U : 4U;
+    for (; tick < 160 && launches.size() < opening + 10; ++tick) {
+        const auto step = take(duel.step(serial));
+        for (const auto& event : step.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter
+                || !(event.outcome & fired_barrage_shot)) continue;
+            launches.push_back(tick);
+            const auto dx = std::abs(event.aim.x.raw() - point.x.raw());
+            const auto dy = std::abs(event.aim.y.raw() - point.y.raw());
+            const auto bound = whole(spread == BarrageSpread::ability ? 75 : spread == BarrageSpread::absent ? 0 : 12);
+            expect(event.aim.z == point.z && dx <= bound.raw() && dy <= bound.raw(),
+                "land barrage samples one planar radius, including unit and projectile fallbacks");
+            expect(dy <= event.aim.x.raw() - whole(100).raw(), "150-unit barrage heading stays within 45 degrees");
+            scattered |= dx != 0 || dy != 0;
+            const auto weapon = duel.combat_state(shooter)->weapons.front();
+            if (launches.size() == opening)
+                expect(weapon.pulses_left == 10 && weapon.countdown >= 24 && weapon.countdown <= 28,
+                    "the last opening pulse schedules a scaled recharge and ten pulses");
+            else if (launches.size() < opening)
+                expect(weapon.countdown == 2, "the opening pulse uses the barrage rate immediately");
+        }
+        if (launches.empty()) expect(!duel.ability_state(shooter)->slots.front().active, "no countdown before launch");
+    }
+    expect(scattered == (spread != BarrageSpread::absent), "a matching row scatters, absent radii leave exact aim");
+    expect(launches.size() == opening + 10, "opening and one full sustained barrage group");
+    for (std::size_t i = 1; i < launches.size(); ++i) {
+        const auto gap = launches[i] - launches[i - 1];
+        expect(i == opening ? gap >= 24 && gap <= 28 : gap == 2, "barrage launch spacing from first pulse");
+    }
+}
+
+Scenario barrage_walker() {
+    auto field = scenario(true, 1);
+    auto& content = field.content;
+    auto& gun = content.combat.profiles.back().weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 50;
+    gun.barrage_shot = gun.shot;
+    content.combat.profiles.front().weapons.clear();
+    content.land.ability_effects = make_land_ability_effects();
+    auto& actor = content.abilities.profiles.emplace_back();
+    actor.type_id = 22;
+    auto& mode = actor.abilities.emplace_back();
+    mode.kind = AbilityKind::barrage;
+    mode.barrage_target_type = 33;
+    mode.fixed_inaccuracy = whole(12);
+    mode.expiration_frames = 60;
+    mode.recharge_frames = 20;
+    gun.pulse_count = 4;
+    gun.pulse_delay_frames = 6;
+    mode.modifiers.fire_rate = Fixed::from_ratio(5, 2).value();
+    auto& company = content.land.companies.back();
+    company.company.members.front().create_team = false;
+    company.company.members.front().locomotor = "WALK_LOCOMOTOR";
+    auto& motion = company.members.front().walker;
+    motion.pivot_rate = Fixed::from_ratio(5, 8).value();
+    motion.pivot_ticks = {5, 18, 9, 9, 5, 5, 18, 9, 9, 5};
+    gun.object_turret_required = true;
+    auto& turret = gun.object_turret.emplace();
+    turret.speed = whole(3);
+    turret.yaw_extent = whole(90);
+    turret.pitch_extent = whole(40);
+    turret.pivot.z = whole(10);
+    turret.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}}, sim::math::Vec3{{}, {}, whole(1)}};
+    gun.muzzles = {{whole(8), {}, whole(10)}};
+    return field;
+}
+
+enum class BarrageStart { engaged, first_step, full_speed, out_of_range };
+
+void land_barrage_redirect(BarrageStart start_mode) {
+    sim::InlineExecutor serial;
+    auto field = barrage_walker();
+    const bool walking = start_mode != BarrageStart::engaged;
+    // Use the ten-second AT-ST window. A crossing shot may spend the
+    // remaining pulses out of alignment before the next burst recharges.
+    auto& mode = field.content.abilities.profiles.back().abilities.front();
+    mode.expiration_frames = 300;
+    auto& walker = field.content.land.companies.back().members.front();
+    // LR13-17: ramp the single body's squad with it. Otherwise the squad
+    // runs ahead and lag correction can keep the walker below its limit
+    // until the rearward point has left weapon range.
+    if (start_mode == BarrageStart::full_speed)
+        walker.locomotion.walk_transition = walker.locomotion.start_clock = true;
+    auto& motion = walker.walker;
+    motion.frames = {30, 30, 30, 30, 0};
+    motion.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+    // Keep the opposing squad alive through an ordinary burst and the redirect.
+    field.content.durability.profiles.front().max_hull = whole(500);
+    auto duel = take(TacticalSession::create(field.setup, field.content));
+    const auto body = [&] { return duel.land_movement()->members().front(); };
+    const auto shooter = body().object;
+    const auto enemy = duel.land_movement()->members().back().object;
+    const auto start = body().position;
+    if (walking) must(duel.submit({{0, 1, 1}, {1}, MovePayload{{whole(300), whole(100), {}}}}));
+    else must(duel.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+
+    unsigned tick = 0;
+    bool engaged = false;
+    const auto ready = [&] {
+        if (!walking) return engaged;
+        if (start_mode == BarrageStart::out_of_range) return tick == 60;
+        return body().position != start && body().speed > Fixed{}
+            && (start_mode != BarrageStart::full_speed || body().speed == body().speed_limit());
+    };
+    while (tick < 60 && !ready()) {
+        const auto step = take(duel.step(serial));
+        ++tick;
+        for (const auto& event : step.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && event.shooter == shooter && event.target == enemy)
+                engaged = true;
+    }
+    testing::require(ready(),
+        "issue the point order during translation or after firing at the visible enemy");
+    const sim::math::Vec3 point{whole(10), whole(94), {}};
+    const auto at_order = body().position;
+    must(duel.submit({{tick, 1, 2}, {1}, AreaAbilityPayload{AbilityKind::barrage, point}}));
+    if (start_mode == BarrageStart::out_of_range) {
+        const auto reach = field.content.combat.profiles.back().max_attack_distance.value();
+        const auto in_range = [&] { return within_range({body().position.x, body().position.y, {}}, point, reach, RangeMetric::planar); };
+        testing::require(!in_range(), "the late point starts outside the scout's reach");
+        for (unsigned elapsed = 0; elapsed < 300; ++elapsed, ++tick) {
+            const auto step = take(duel.step(serial));
+            const auto slot = duel.ability_state(shooter)->slots.front();
+            expect(step.diagnostics.empty() && slot.position == point, "the late order keeps its original mark");
+            if (slot.active) {
+                expect(slot.started_tick == tick && in_range() && body().position.x < at_order.x && body().speed == Fixed{},
+                    "the scout reverses and plants within range before the first launch");
+                return;
+            }
+            if (!elapsed) {
+                duel = restore(duel, field.content, serial);
+                auto cancelled = restore(duel, field.content, serial);
+                must(cancelled.submit({{tick + 1, 1, 3}, {1}, StopPayload{}}));
+                take(cancelled.step(serial));
+                expect(!cancelled.ability_state(shooter)->slots.front().position,
+                    "Stop while walking to the mark cancels the approach");
+            }
+        }
+        expect(false, "the late point must fire after the approach");
+        return;
+    }
+    unsigned shots = 0;
+    bool pivoted = false;
+    std::uint64_t expiry = 0;
+    for (unsigned elapsed = 0; elapsed < 150 + mode.expiration_frames; ++elapsed, ++tick) {
+        const auto step = take(duel.step(serial));
+        const auto member = body();
+        const auto slot = duel.ability_state(shooter)->slots.front();
+        if (expiry && tick == expiry) {
+            expect(!slot.active && !slot.position && slot.ready_tick > tick, "expiry releases the point and starts recharge");
+            break;
+        }
+        expect(slot.position == point, "the rearward point survives braking, pivot and enemy acquisition");
+        expect(duel.land_movement()->squads()[member.squad].position == member.position,
+            "the old move leaves no forward slot to steer toward after the pivot");
+        if (!elapsed) expect(step.diagnostics.empty(), "the in-range barrage order is accepted");
+        if (start_mode == BarrageStart::full_speed && !elapsed) expect(member.position.x > at_order.x && !member.walker.variant,
+            "a point order between footfalls keeps translating on the outgoing stride");
+        const bool planted = member.speed == Fixed{} && !member.walker.variant;
+        if (member.walker.pivot.clip) {
+            expect(planted, "the walker plants before starting the point pivot");
+            pivoted = true;
+        }
+        for (const auto& event : step.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            expect(planted && pivoted && (event.outcome & fired_barrage_shot) && event.target == invalid_entity_id
+                && std::abs(event.aim.x.raw() - point.x.raw()) <= whole(12).raw()
+                && std::abs(event.aim.y.raw() - point.y.raw()) <= whole(12).raw(),
+                "only planted barrage shots at the ordered point can follow the redirect");
+            if (++shots == 1) {
+                expiry = tick + mode.expiration_frames;
+                expect(slot.started_tick == tick && slot.expires_tick == expiry, "the first redirected shot starts the timer");
+            }
+        }
+        expect(slot.active == (shots != 0), "the pending order spends no duration before firing");
+        if (!elapsed) duel = restore(duel, field.content, serial);
+    }
+    expect(expiry && tick == expiry && shots >= 4, walking
+        ? "a walking order sustains point fire through expiry"
+        : "an engaged walker sustains point fire through expiry");
+}
+
+void land_barrage_turret_crossing() {
+    sim::InlineExecutor serial;
+    auto field = barrage_walker();
+    auto& content = field.content;
+    auto duel = take(TacticalSession::create(field.setup, content));
+    const auto body = [&] { return duel.land_movement()->members().front(); };
+    const auto initial = body();
+    const auto shooter = initial.object;
+    const sim::math::Vec3 point{whole(10), whole(94), {}};
+    must(duel.submit({{0, 1, 1}, {1}, AreaAbilityPayload{AbilityKind::barrage, point}}));
+    unsigned launches = 0;
+    unsigned first = 0;
+    for (unsigned tick = 0; tick < 36; ++tick) {
+        const auto step = take(duel.step(serial));
+        const auto weapon = duel.combat_state(shooter)->weapons.front();
+        expect(body().position == initial.position, "a rearward point never translates the walker");
+        if (tick < 2) expect(!body().walker.pivot.clip, "a new point admits the planted walker before its opening");
+        if (tick == 2) expect(body().walker.pivot.clip != 0, "turn admission releases the opening");
+        for (const auto& event : step.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            if (++launches == 1) first = tick;
+            expect(weapon.turret && weapon.turret->ready && body().walker.pivot.clip,
+                "a traversing turret fires on alignment before its legs finish");
+            expect(weapon.pulses_left == 3 && weapon.countdown == 2,
+                "a crossing shot starts a real burst instead of skipping its untried pulses");
+        }
+        if (!launches) {
+            expect(!weapon.turret || !weapon.turret->ready || weapon.countdown != 0,
+                "a loaded gun does not wait past its first lock");
+            expect(!duel.ability_state(shooter)->slots.front().active, "pivot time does not consume the barrage");
+        } else if (tick == first + 2) {
+            expect(weapon.pulses_left == 2 && weapon.turret && !weapon.turret->ready,
+                "the next pulse is spent while the turret has lost alignment");
+            duel = restore(duel, content, serial);
+        }
+    }
+    expect(launches == 1, "one isolated shot while crossing the rear bearing");
+    // Command zero is processed by the first step. Count completed samples,
+    // just as the capture counts them from the click to the projectile.
+    expect(first + 1 == 28 || first + 1 == 29, "a rearward turret opens in 28 to 29 samples");
+}
+
+void land_barrage_pivot(bool walker = false, bool aligned = false) {
+    sim::InlineExecutor serial;
+    auto field = scenario(true, 1);
+    auto& content = field.content;
+    auto& gun = content.combat.profiles.back().weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = walker && !aligned ? 70 : 0;
+    gun.barrage_shot = gun.shot;
+    content.combat.profiles.front().weapons.clear();
+    content.land.ability_effects = make_land_ability_effects();
+    auto& actor = content.abilities.profiles.emplace_back();
+    actor.type_id = 22;
+    auto& mode = actor.abilities.emplace_back();
+    mode.kind = AbilityKind::barrage;
+    mode.barrage_target_type = 33;
+    mode.fixed_inaccuracy = whole(12);
+    mode.expiration_frames = 60;
+    mode.recharge_frames = 20;
+    if (walker) {
+        gun.pulse_count = 4;
+        gun.pulse_delay_frames = 6;
+        mode.modifiers.fire_rate = Fixed::from_ratio(5, 2).value();
+        auto& company = content.land.companies.back();
+        company.company.members.front().create_team = false;
+        company.company.members.front().locomotor = "WALK_LOCOMOTOR";
+        auto& motion = company.members.front().walker;
+        motion.pivot_rate = Fixed::from_ratio(1, 2).value();
+        motion.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+    }
+    auto duel = take(TacticalSession::create(field.setup, content));
+    const auto body = [&] { return duel.land_movement()->members().front(); };
+    const auto initial = body();
+    const auto shooter = initial.object;
+    const auto recharge = duel.combat_state(shooter)->weapons.front().countdown;
+    const auto point = aligned ? sim::math::Vec3{whole(200), whole(101), {}}
+        : walker ? sim::math::Vec3{whole(100), whole(200), {}} : sim::math::Vec3{whole(40), whole(160), {}};
+    must(duel.submit({{0, 1, 1}, {1}, AreaAbilityPayload{mode.kind, point}}));
+    bool fired = false;
+    for (unsigned tick = 0; tick < 25; ++tick) {
+        const auto step = take(duel.step(serial));
+        if (walker && aligned && tick == 0)
+            expect(!body().walker.pivot.clip, "a bearing inside one turn increment needs no opening or exit clip");
+        if (walker && !aligned && tick < 23) {
+            const auto remaining = recharge > tick ? recharge - tick - 1 : 0;
+            expect(duel.combat_state(shooter)->weapons.front().countdown == remaining,
+                "recharge advances while the walker aims");
+            const auto part = tick < 3 ? 1 : tick < 19 ? 2 : 5;
+            expect(body().walker.pivot.clip == part && body().position == initial.position,
+                "the stationary barrage uses the walker's opening, step and exit");
+            expect(!duel.ability_state(shooter)->slots.front().active, "no barrage timer during the leg exit");
+        }
+        if (tick == 0 && !aligned) {
+            if (!walker) expect(body().facing > initial.facing && body().position == initial.position,
+                "barrage takes the short left pivot");
+            expect(!duel.ability_state(shooter)->slots.front().active, "pivot precedes barrage countdown");
+            bool marked = false;
+            for (const auto& unit : step.snapshot->instances()) if (unit.entity_id == shooter)
+                for (const auto& status : unit.abilities)
+                    if (status.kind == AbilityKind::barrage) marked = status.active && status.total_frames == 0;
+            expect(marked, "a pending barrage is marked and cancellable without a countdown");
+        }
+        for (const auto& event : step.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            if (!walker) expect(body().facing == Fixed::from_ratio(3, 8).value(), "no shot until facing the point");
+            else expect(!body().walker.pivot.clip && (aligned ? fired || tick <= 1 : tick >= 23),
+                "a walker releases fire only after the authored exit, with no delay on an aligned order");
+            if (walker && !fired) {
+                const auto weapon = duel.combat_state(shooter)->weapons.front();
+                if (aligned) expect(weapon.pulses_left == 3 && weapon.countdown == 2,
+                    "an aligned walker fires the ordinary opening train");
+                else expect(weapon.pulses_left == 3 && weapon.countdown == 2,
+                    "a fixed gun that waited for the exit still has its other opening pulses");
+            }
+            if (!fired) expect(duel.ability_state(shooter)->slots.front().started_tick == tick,
+                "the first successful shot starts the countdown");
+            expect(event.aim.z == point.z, "land barrage spread stays on the target plane");
+            fired = true;
+        }
+        if (tick == 1 || (walker && !aligned && tick == 20)) duel = restore(duel, content, serial);
+    }
+    expect(fired && body().position == initial.position, "barrage fires after pivot without walking");
+    must(duel.submit({{25, 1, 2}, {1}, MovePayload{{whole(300), whole(100), {}}}}));
+    take(duel.step(serial));
+    const auto ended = duel.ability_state(shooter)->slots.front();
+    expect(!ended.active && !ended.position && ended.ready_tick > 25 && ended.ready_tick < 45, "accepted move immediately cancels barrage");
 }
 
 void land_muzzle_origins() {
@@ -1834,7 +2601,11 @@ void mixed_weapon_targets() {
                 if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
                 near_shot |= event.target == close && event.weapon == 1;
                 far_shot |= event.target == distant && event.weapon == object_weapon;
-                expect((event.target == close && event.weapon == 1) || (event.target == distant && event.weapon == object_weapon),
+                // An ordered tank walks out of the gap: from the minimum on its turret may fire at the close target too.
+                const auto from = session.unit_state(shooter)->position, at = session.unit_state(close)->position;
+                const bool outside = ordered && std::hypot(static_cast<double>(from.x.raw() - at.x.raw()),
+                    static_cast<double>(from.y.raw() - at.y.raw())) >= static_cast<double>(whole(100).raw());
+                expect((event.target == close && (event.weapon == 1 || outside)) || (event.target == distant && event.weapon == object_weapon),
                     "the turret never fires below minimum and the mount never reaches the distant target");
             }
         }
@@ -1862,6 +2633,24 @@ void mixed_weapon_targets() {
     expect(fired, "LC-32: a body arc refusal does not suppress the escort gun");
 }
 
+void attack_chase(Scenario input);
+void deep_target();
+void squad_fire();
+void mounted_guns();
+void building_walk();
+EntityId member_of(const TacticalSession& session, const EntityId root);
+void crush_contact();
+void crusher_scatter_session();
+void limited_arc();
+void vehicle_turns_after_move();
+void attack_order_outlives_target();
+void walker_returns_after_barrage();
+void walker_turn_orders();
+void walled_walk_out();
+void large_target();
+void energy_refill();
+void base_power();
+void shield_recharge();
 void range_policy() {
     mixed_weapon_targets();
     deployment_permissions();
@@ -1891,14 +2680,1011 @@ void range_policy() {
     for (int i = 0; i < 60; ++i) for (const auto& event : take(elevated.step(executor)).snapshot->combat_events())
         planar |= event.kind == CombatEventKind::weapon_fired;
     expect(planar, "idle acquisition uses planar range even when terrain height exceeds the weapon range");
+    attack_chase(input);
+    attack_chase(scenario(true, 1));
+    deep_target();
+    squad_fire();
+    mounted_guns();
+    building_walk();
+    crush_contact();
+    crusher_scatter_session();
+    limited_arc();
+    vehicle_turns_after_move();
+    attack_order_outlives_target();
+    walker_returns_after_barrage();
+    walker_turn_orders();
+    walled_walk_out();
+    large_target();
+    energy_refill();
+    base_power();
+    shield_recharge();
+}
+
+// LC-29: an attack order on a target beyond the weapons' reach walks the squad into reach, where it holds and fires;
+// a target already in reach is fired on from where the squad stands.
+void attack_chase(Scenario input) {
+    sim::InlineExecutor executor;
+    const auto squad_position = [](const TacticalSession& session) -> std::optional<sim::math::Vec2> {
+        for (const auto& squad : session.land_movement()->squads()) if (squad.object == 1) return squad.position;
+        return std::nullopt;
+    };
+    // Hulls that outlast the exchange: a squad that dies has no position to compare.
+    for (auto& health : input.content.durability.profiles) health.max_hull = whole(100000);
     input.setup.units[1].position.x = whole(600);
     auto distant = take(TacticalSession::create(input.setup, input.content));
-    const auto position = distant.land_movement()->squads()[0].position;
+    const auto start = *squad_position(distant);
     must(distant.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
-    const auto output = take(distant.step(executor));
-    expect(output.diagnostics.size() == 1 && distant.unit_state(1)->order.kind == OrderKind::attack
-        && distant.land_movement()->squads()[0].position == position,
-        "out-of-range attack retains its target and visibly diagnoses the unqualified no-chase fallback");
+    std::optional<sim::math::Vec2> at_fire;
+    std::size_t first_fire = 0, silent = 0;
+    for (std::size_t tick = 0; tick < 1200 && !at_fire; ++tick) {
+        const auto output = take(distant.step(executor));
+        silent += output.diagnostics.size();
+        for (const auto& event : output.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && !at_fire) { at_fire = squad_position(distant); first_fire = tick; }
+    }
+    expect(silent == 0, "an attack order out of reach is walked, not diagnosed as retained");
+    expect(at_fire && at_fire->x.raw() > start.x.raw() + whole(300).raw(),
+        "an attack order on a target beyond the weapons' reach moves the squad towards it before it fires");
+    expect(at_fire && whole(600).raw() - at_fire->x.raw() <= whole(150 + 10).raw(),
+        "the squad fires from inside the weapon's reach (150 plus the 10 for a target squad)");
+    expect(distant.unit_state(1)->order.kind == OrderKind::attack && distant.unit_state(1)->order.target == 2,
+        "the order stays an attack on the same target while the squad walks");
+    // The walk ends at the plain attack distance, where the squad holds.
+    for (int i = 0; i < 60; ++i) static_cast<void>(take(distant.step(executor)));
+    const auto held = squad_position(distant);
+    for (int i = 0; i < 30; ++i) static_cast<void>(take(distant.step(executor)));
+    expect(first_fire > 0 && held && squad_position(distant) == held, "the squad holds still while it is in reach");
+    expect(held && whole(600).raw() - held->x.raw() <= whole(150).raw() && whole(600).raw() - held->x.raw() > whole(140).raw(),
+        "the walk ends at the attack distance, without the margin");
+
+    // In reach already (151 from a 150-range weapon, inside the target's radius): no walking.
+    input.setup.units[1].position.x = whole(251);
+    auto close_by = take(TacticalSession::create(input.setup, input.content));
+    const auto near_start = *squad_position(close_by);
+    must(close_by.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    bool shot = false;
+    for (int i = 0; i < 90; ++i) for (const auto& event : take(close_by.step(executor)).snapshot->combat_events())
+        shot |= event.kind == CombatEventKind::weapon_fired && close_by.unit_state(event.shooter)->owner == 1;
+    const auto stood = squad_position(close_by);
+    expect(shot && stood, "a target already in reach is fired on by a squad that survives the exchange");
+    expect(stood && stood->x == near_start.x && stood->y == near_start.y, "a target already in reach is fired on without a step");
+}
+
+// LC-29: a target squad that moves in formation is in reach within the range plus 10 of the squad's own position, however
+// near its closest member stands.
+void deep_target() {
+    sim::InlineExecutor executor;
+    auto input = scenario(true, 9); // one tank against nine infantry, whose rear rows face it
+    for (auto& health : input.content.durability.profiles) health.max_hull = whole(100000);
+    input.content.land.companies.front().formation_spacing = whole(2);
+    const auto units = [](const sim::math::Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+    const auto at = [&](const TacticalSession& session, const sim::EntityId id) {
+        for (const auto& squad : session.land_movement()->squads())
+            if (squad.object == id) return std::pair{units(squad.position.x), units(squad.position.y)};
+        throw std::runtime_error("missing squad");
+    };
+    const auto gap = [](const std::pair<double, double> a, const std::pair<double, double> b) {
+        return std::hypot(a.first - b.first, a.second - b.second);
+    };
+    const auto nearest = [&](const TacticalSession& session, const std::pair<double, double> from, const bool farthest) {
+        std::pair<double, double> best = at(session, 2);
+        for (const auto& member : session.land_movement()->members()) {
+            if (session.land_movement()->squads()[member.squad].object != 2) continue;
+            const std::pair body{units(member.position.x), units(member.position.y)};
+            if ((gap(from, body) < gap(from, best)) != farthest) best = body;
+        }
+        return best;
+    };
+    // The squad's position is that of one member; the tank stands on the side of the member farthest from it.
+    input.setup.units[0].position = {whole(600), whole(400), {}};
+    input.setup.units[1].position = {whole(250), whole(250), {}};
+    const auto probe = take(TacticalSession::create(input.setup, input.content));
+    const auto middle = at(probe, 2);
+    const auto deepest = nearest(probe, middle, true);
+    const auto depth = gap(middle, deepest);
+    testing::require(depth > 30.0, "the target squad is deeper than the margin");
+    for (const int distance : {155, 172}) {
+        const auto place = [&](const double tank, const double deep, const double squad) {
+            return whole(std::lround(tank - (deep - squad) / depth * distance - (squad - 250.0)));
+        };
+        input.setup.units[1].position = {place(600.0, deepest.first, middle.first), place(400.0, deepest.second, middle.second), {}};
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto start = at(session, 1);
+        const auto target = at(session, 2);
+        const auto closest = gap(start, nearest(session, start, false));
+        const auto before = gap(start, target);
+        testing::require(closest < 149.0 && (distance == 155 ? before > 150.5 && before < 160.0 : before > 162.0),
+            "the squad's own position and its nearest member lie on the wanted sides of the range: " + std::to_string(before)
+                + ", " + std::to_string(closest));
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        double travel = 0;
+        for (int i = 0; i < 300; ++i) {
+            static_cast<void>(take(session.step(executor)));
+            for (const auto& shot : session.projectiles()) if (shot.owner == 1) travel = std::max(travel, units(shot.max_travel));
+        }
+        const auto after = gap(at(session, 1), at(session, 2));
+        // WWP-27: 500 authored, 2 for the soldier and at least half the depth for its squad's box.
+        if (distance == 155) expect(travel >= 502.0 + depth / 2, "a shot flies on by the target squad's radius");
+        if (distance == 155) expect(at(session, 1) == start, "a squad within the range plus 10 of the target squad's position holds");
+        else expect(after <= 150.0 && after > 140.0, "a squad farther out walks until it is within the plain range, and no closer");
+    }
+}
+
+// LC-29: reach is one answer for the whole squad, from the squad's position. Its soldiers fire on it wherever they
+// stand: also when the front row died on the way in, and also from the rear rows of a widely spaced squad.
+void squad_fire() {
+    sim::InlineExecutor executor;
+    const auto units = [](const Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+    struct Case { bool front_dies; int fifths; };
+    for (const auto [front_dies, fifths] : {Case{true, 1}, Case{true, 5}, Case{true, 10}, Case{false, 5}, Case{false, 10}}) {
+        const auto name = std::string(front_dies ? "front row dies" : "nobody dies") + ", spacing " + std::to_string(fifths) + "/5";
+        auto input = scenario(false, 9);
+        input.setup.units[0].position = {whole(100), whole(400), {}};
+        input.setup.units[1].type_id = 21; // a tank that outranges the infantry
+        input.setup.units[1].position = {whole(700), whole(400), {}};
+        input.content.land.companies.front().formation_spacing = Fixed::from_ratio(fifths, 5).value();
+        for (auto& health : input.content.durability.profiles)
+            health.max_hull = whole(front_dies && health.type_id == 12 ? 4 : 100000);
+        auto& tank = input.content.combat.profiles[1];
+        tank.max_attack_distance = whole(650);
+        auto& gun = tank.weapons.front();
+        gun.range = whole(650); gun.pulse_count = 1; gun.min_recharge_hundredths = gun.max_recharge_hundredths = 300;
+        gun.shot->speed = whole(60); gun.shot->max_travel = whole(1500); gun.shot->damage = whole(100);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto victim = [&] {
+            const auto movement = session.land_movement();
+            for (const auto& member : movement->members()) if (movement->squads()[member.squad].object == 2) return member.object;
+            throw std::runtime_error("missing target");
+        }();
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        std::set<sim::EntityId> shooters;
+        double nearest_at_fire = 0;
+        for (int tick = 0; tick < 1500; ++tick) {
+            const auto output = take(session.step(executor));
+            std::map<sim::EntityId, double> alive;
+            for (const auto& member : session.land_movement()->members())
+                if (session.land_movement()->squads()[member.squad].object == 1)
+                    alive[member.object] = std::hypot(700.0 - units(member.position.x), 400.0 - units(member.position.y));
+            if (alive.empty()) break;
+            for (const auto& event : output.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || !alive.contains(event.shooter)) continue;
+                if (shooters.empty()) for (const auto& [id, distance] : alive)
+                    nearest_at_fire = nearest_at_fire == 0 ? distance : std::min(nearest_at_fire, distance);
+                shooters.insert(event.shooter);
+            }
+        }
+        if (front_dies) {
+            expect(!shooters.empty(), (name + ": the survivors fire once the squad has reached its range").c_str());
+            expect(shooters.empty() || nearest_at_fire > 152.0,
+                (name + ": every survivor stands beyond its own range at the first shot: " + std::to_string(nearest_at_fire)).c_str());
+        } else {
+            expect(shooters.size() == 9, (name + ": all nine soldiers fire, not " + std::to_string(shooters.size())).c_str());
+        }
+        if (fifths == 1) expect(session.durability_state(victim)->hull < whole(100000), (name + ": the survivors hit").c_str());
+    }
+}
+
+// LC-29: a hardpoint gun tests its own range at the shot. With a range equal to the attack distance it fires only if the
+// walk goes on to that distance instead of stopping at the outer edge of the squad's reach.
+void mounted_guns() {
+    sim::InlineExecutor executor;
+    const auto units = [](const Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+    for (const bool tank : {true, false}) {
+        const auto name = std::string(tank ? "a tank" : "an infantry squad") + " with hardpoint guns only";
+        auto input = scenario(tank, 9);
+        input.setup.units[0].position = {whole(100), whole(400), {}};
+        input.setup.units[1].position = {whole(500), whole(400), {}};
+        for (auto& health : input.content.durability.profiles) health.max_hull = whole(1000000);
+        for (auto& profile : input.content.combat.profiles) {
+            auto& gun = profile.weapons.front();
+            gun.hardpoint = 1; gun.range = whole(150); gun.cone_width = whole(360); gun.cone_height = whole(180);
+        }
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        std::size_t shots = 0;
+        for (int tick = 0; tick < 700; ++tick)
+            for (const auto& event : take(session.step(executor)).snapshot->combat_events())
+                shots += event.kind == CombatEventKind::weapon_fired && session.unit_state(event.shooter)->owner == 1;
+        double gap = 0;
+        for (const auto& squad : session.land_movement()->squads())
+            gap += (squad.object == 1 ? -1 : 1) * units(squad.position.x);
+        expect(shots > 0, (name + " fires after its walk").c_str());
+        expect(gap <= 150.0 && gap > 140.0, (name + " walks to its attack distance, not to " + std::to_string(gap)).c_str());
+    }
+}
+
+// LC-29: a building is reached at its wall. A walk ends 10 inside that edge, neither at the edge (where a hardpoint gun of
+// the same range stays silent) nor at the attack distance from the building's centre.
+void building_walk() {
+    sim::InlineExecutor executor;
+    constexpr TypeId type = 32;
+    constexpr int extent = 100;
+    for (const bool tank : {true, false}) for (const bool mounted : {false, true}) {
+        const auto name = std::string(tank ? "a tank" : "an infantry squad") + (mounted ? " with hardpoint guns only" : "");
+        auto input = scenario(tank, 9);
+        auto building = input.content.combat.profiles.front();
+        building.type_id = type; building.weapons.clear();
+        input.content.combat.profiles.push_back(building);
+        input.content.combat.footprints.push_back({type, whole(extent), whole(extent), whole(extent)});
+        auto health = input.content.durability.profiles.front();
+        health.type_id = type;
+        input.content.durability.profiles.push_back(health);
+        for (auto& row : input.content.durability.profiles) row.max_hull = whole(1000000);
+        if (mounted) for (auto& profile : input.content.combat.profiles) for (auto& gun : profile.weapons) {
+            gun.hardpoint = 1; gun.cone_width = whole(360); gun.cone_height = whole(180);
+        }
+        input.setup.units[0].position = {whole(100), whole(400), {}};
+        input.setup.units[1].position = {whole(600), whole(400), {}};
+        input.setup.units[1].type_id = type;
+        input.content.land.static_objects.push_back(type);
+        LandOccupation occupation;
+        occupation.object = 2;
+        input.content.land.occupations.push_back(occupation);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        std::size_t shots = 0;
+        for (int tick = 0; tick < 600; ++tick)
+            for (const auto& event : take(session.step(executor)).snapshot->combat_events())
+                shots += event.kind == CombatEventKind::weapon_fired && session.unit_state(event.shooter)->owner == 1;
+        double gap = 0;
+        for (const auto& squad : session.land_movement()->squads())
+            if (squad.object == 1) gap = 600.0 - static_cast<double>(squad.position.x.raw()) / Fixed::scale;
+        expect(shots > 0, (name + " fires at a building after its walk").c_str());
+        expect(gap <= 150.0 + extent - 10 && gap > 150.0 + extent - 20,
+            (name + " stops 10 inside the reach of the building's wall, not at " + std::to_string(gap)).c_str());
+    }
+}
+
+// LC-31: a tank whose gun turns 55 degrees either way, against a harmless target that outlasts the test.
+Scenario limited_arc_scenario() {
+    auto input = scenario(true, 1);
+    input.content.combat.profiles.front().weapons.clear();
+    for (auto& health : input.content.durability.profiles) health.max_hull = whole(100000);
+    auto& gun = input.content.combat.profiles.back().weapons.front();
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
+    gun.object_turret_required = true;
+    auto& pivot = gun.object_turret.emplace();
+    pivot.speed = whole(3); pivot.yaw_extent = whole(55); pivot.pitch_extent = whole(60);
+    pivot.pivot.z = whole(10);
+    pivot.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}}, sim::math::Vec3{{}, {}, whole(1)}};
+    gun.muzzles = {{whole(8), {}, whole(10)}};
+    auto& tank = input.content.land.companies.back();
+    tank.company.members.front().create_team = false; // a stock vehicle is its own body, without a squad container
+    tank.members.front().locomotion.turn_rate = Fixed::from_ratio(1, 4).value();
+    return input;
+}
+
+struct ArcRun { int first{-1}; std::size_t shots{}; LandMovingMember body; LandMoveOrder order{}; Bytes saved; };
+ArcRun arc_run(const Scenario& input, const sim::PartitionExecutor& executor, const bool ordered, const int ticks, const bool resume = false) {
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    ArcRun result;
+    for (int tick = 0; tick < ticks; ++tick) {
+        if (resume && tick == 15) session = restore(session, input.content, executor);
+        for (const auto& event : take(session.step(executor)).snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired) continue;
+            if (result.first < 0) result.first = tick;
+            ++result.shots;
+        }
+    }
+    for (const auto& member : session.land_movement()->members()) {
+        const auto& squad = session.land_movement()->squads()[member.squad];
+        if (squad.object == 1) { result.body = member; result.order = squad.order; }
+    }
+    result.saved = save(session);
+    return result;
+}
+
+// LC-31: a body turns on the spot until its limited turret can point at the target it was ordered onto, and walks out of
+// its own minimum range. Neither happens to a body that never moved for a target it only found itself.
+void limited_arc() {
+    sim::InlineExecutor executor;
+    auto input = limited_arc_scenario();
+    input.setup.units[1].position.x = whole(10); // straight behind the tank, 90 of 150 away
+    const auto start = input.setup.units[0].position;
+    const auto turned = arc_run(input, executor, true, 300);
+    expect(turned.first > 15 && turned.shots > 3, "an ordered target behind a limited turret is fired on once the body has turned");
+    expect(turned.body.position.x == start.x && turned.body.position.y == start.y, "the body turns on the spot");
+    expect(std::llabs(turned.body.facing.raw()) >= Fixed::scale / 2 - Fixed::scale / 360, "the turn ends facing the target");
+    expect(turned.body.state == LandWalkState::stopped && turned.order != LandMoveOrder::following, "the turn ends at rest");
+    expect(arc_run(input, executor, true, 300, true).saved == turned.saved, "a save taken in the middle of the turn continues it");
+    platform::ThreadWorkerAdapter workers(4);
+    expect(arc_run(input, workers, true, 300).saved == turned.saved, "the turn is the same on four workers");
+    const auto found = arc_run(input, executor, false, 300);
+    expect(found.shots == 0 && found.body.facing == Fixed{}, "a target nobody ordered does not turn a body that never moved");
+    auto stubborn = input;
+    stubborn.content.combat.profiles.front().turns_limited_turrets = false;
+    const auto ignored = arc_run(stubborn, executor, true, 300);
+    expect(ignored.shots == 0 && ignored.body.facing == Fixed{}, "a target type with Should_Cause_Limited_Turrets_To_Turn off does not either");
+
+    input.content.combat.profiles.back().min_attack_distance = whole(60);
+    input.setup.units[1].position.x = whole(130); // 30 away: walks until it is more than 62 away (60 and the target's 2), then turns
+    const auto backed = arc_run(input, executor, true, 600);
+    const auto gap = whole(130).raw() - backed.body.position.x.raw();
+    expect(gap > whole(62).raw() && gap <= whole(85).raw(), "a squad ordered onto a target inside its minimum range walks out");
+    expect(backed.shots > 3 && backed.body.state == LandWalkState::stopped, "and fires from there");
+    const auto idle = arc_run(input, executor, false, 600);
+    expect(idle.shots == 0 && idle.body.position.x == start.x, "without an order it stays where it is");
+}
+
+// LC-31, the original's AT-ST and AT-AT (debug build, 2026-12-26): a vehicle walks past an enemy without turning back, and
+// turns to it on the spot once it stands. A walker's last step may leave it up to ten degrees short.
+// One that has not moved since it was created only turns when it holds an attack order, even one whose target is gone.
+struct PassedRun {
+    std::uint64_t held{}, stopped{}, shot{};
+    bool strayed{};
+    double off{};
+    EntityId target{};
+    LandMovingMember body;
+    Bytes saved;
+};
+PassedRun passed_run(const Scenario& field, const sim::PartitionExecutor& executor, const bool resume = false) {
+    constexpr double degrees = 360.0 / Fixed::scale;
+    auto session = take(TacticalSession::create(field.setup, field.content));
+    const auto body = [&] { return session.land_movement()->members().front(); };
+    const auto shooter = body().object;
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(260), whole(100), {}}}}));
+    PassedRun result;
+    bool moved = false;
+    auto last = body();
+    for (std::uint64_t tick = 1; tick <= 420; ++tick) {
+        const auto step = take(session.step(executor));
+        const auto now = body();
+        if (now.position != last.position) { moved = true; result.stopped = 0; }
+        else if (moved && !result.stopped) result.stopped = tick;
+        if (!result.stopped && std::llabs(now.facing.raw()) * degrees > 15) result.strayed = true;
+        const auto target = session.combat_state(shooter)->attack_target;
+        if (result.stopped && !result.held && target != invalid_entity_id) { result.held = tick; result.target = target; }
+        for (const auto& event : step.snapshot->combat_events())
+            if (result.stopped && !result.shot && event.kind == CombatEventKind::weapon_fired && event.shooter == shooter) result.shot = tick;
+        if (resume && result.held && tick == result.held + 12) session = restore(session, field.content, executor);
+        last = now;
+    }
+    result.body = last;
+    const auto& enemy = field.setup.units[1].position;
+    const auto bearing = std::atan2(static_cast<double>(enemy.y.raw() - last.position.y.raw()),
+        static_cast<double>(enemy.x.raw() - last.position.x.raw())) * 180.0 / 3.14159265358979323846;
+    result.off = std::remainder(bearing - static_cast<double>(last.facing.raw()) * degrees, 360.0);
+    result.saved = save(session);
+    return result;
+}
+
+Scenario passing_walker() {
+    auto field = barrage_walker();
+    for (auto& health : field.content.durability.profiles) health.max_hull = whole(100000);
+    auto& motion = field.content.land.companies.back().members.front().walker;
+    motion.frames = {30, 30, 30, 30, 0};
+    motion.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+    return field;
+}
+
+void vehicle_turns_after_move() {
+    sim::InlineExecutor serial;
+    for (const bool walker : {true, false}) {
+        auto field = walker ? passing_walker() : limited_arc_scenario();
+        field.setup.units[1].position = {whole(160), whole(150), {}};
+        const auto name = std::string(walker ? "a walker" : "a tank with a limited turret");
+        const auto first = passed_run(field, serial);
+        std::cout << name << " past an enemy: stops " << first.stopped << ", holds it " << first.held << ", fires " << first.shot
+                  << ", ends " << first.off << " degrees off\n";
+        expect(first.stopped > 60 && first.body.position.x > whole(230), (name + " finishes its move past the enemy").c_str());
+        expect(!first.strayed, (name + " does not turn back while it walks").c_str());
+        expect(first.held >= first.stopped && first.held <= first.stopped + 46,
+            (name + " takes the enemy behind it on its first scan at rest").c_str());
+        expect(first.shot >= first.held + 10 && first.shot <= first.held + 120, (name + " fires once its turret bears").c_str());
+        expect(std::abs(first.off) <= (walker ? 10.01 : 1.0), (name + " ends facing the enemy").c_str());
+        expect(first.body.state == LandWalkState::stopped && !first.body.walker.pivot.clip, (name + " stands still afterwards").c_str());
+        expect(passed_run(field, serial, true).saved == first.saved, (name + " continues its turn from a save").c_str());
+        for (const unsigned count : {2U, 4U, 8U}) {
+            platform::ThreadWorkerAdapter pool(count);
+            expect(passed_run(field, pool).saved == first.saved, (name + " turns the same on 2, 4 and 8 workers").c_str());
+        }
+        auto stubborn = field;
+        stubborn.content.combat.profiles.front().turns_limited_turrets = false;
+        const auto ignored = passed_run(stubborn, serial);
+        expect(!ignored.shot && std::abs(ignored.off) > 90,
+            (name + " does not turn to a type with Should_Cause_Limited_Turrets_To_Turn off").c_str());
+        // LC-29: at equal priority the enemy the turret already points at wins from a nearer one behind.
+        auto pair = field;
+        auto ahead = pair.setup.units[1];
+        ahead.entity_id = 3; ahead.position = {whole(390), whole(100), {}};
+        pair.setup.units.push_back(ahead);
+        const auto chosen = passed_run(pair, serial);
+        expect(chosen.shot && std::abs(chosen.off) > 90, (name + " prefers an enemy its turret points at to a nearer one behind it").c_str());
+    }
+}
+
+void attack_order_outlives_target() {
+    sim::InlineExecutor serial;
+    for (const bool ordered : {true, false}) {
+        auto field = passing_walker();
+        auto behind = field.setup.units[1];
+        behind.entity_id = 3; behind.position = {whole(10), whole(100), {}};
+        field.setup.units.push_back(behind);
+        // The scan prefers the enemy ahead, which dies: a single soldier with a few points of health.
+        for (auto& health : field.content.durability.profiles) if (health.type_id == 12) health.max_hull = whole(12);
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        const auto body = [&] { return session.land_movement()->members().front(); };
+        const auto start = body().position;
+        if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        bool ahead = true, turned = false;
+        for (int tick = 0; tick < 600; ++tick) {
+            take(session.step(serial));
+            const auto squads = session.land_movement()->squads();
+            ahead = std::ranges::find(squads, EntityId{2}, &LandMovingSquad::object) != squads.end();
+            if (body().walker.pivot.clip) { expect(!ahead, "the walker keeps to the enemy ahead while it lives"); turned = true; }
+        }
+        expect(!ahead && body().position == start, "the enemy ahead dies and the walker stays where it is");
+        expect(turned == ordered, ordered ? "a walker whose ordered target is gone turns to the enemy behind it"
+            : "a walker that neither moved nor held an order does not turn to the enemy behind it");
+    }
+}
+
+// LC-31/WLAB-35: when a Barrage behind it expires, the walker turns back to the enemy it can see. The original starts that
+// turn 5 to 7 ticks after the expiry and fires 30 to 39 after it.
+void walker_returns_after_barrage() {
+    sim::InlineExecutor serial;
+    auto field = passing_walker();
+    auto session = take(TacticalSession::create(field.setup, field.content));
+    const auto body = [&] { return session.land_movement()->members().front(); };
+    const auto shooter = body().object;
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(130), whole(100), {}}}}));
+    std::uint64_t tick = 0;
+    for (; tick < 150; ++tick) take(session.step(serial));
+    expect(body().position.x > whole(110) && body().state == LandWalkState::stopped, "the walker has moved and stands");
+    const sim::math::Vec3 point{whole(30), whole(100), {}};
+    must(session.submit({{tick, 1, 2}, {1}, AreaAbilityPayload{AbilityKind::barrage, point}}));
+    std::uint64_t expiry = 0, turned = 0, shot = 0;
+    for (const auto end = tick + 400; tick < end && !shot; ++tick) {
+        const auto step = take(session.step(serial));
+        const auto slot = session.ability_state(shooter)->slots.front();
+        if (!expiry) { if (!slot.active && !slot.position) expiry = tick; continue; }
+        if (!turned && body().walker.pivot.clip) turned = tick;
+        for (const auto& event : step.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && event.shooter == shooter && event.target != invalid_entity_id) shot = tick;
+    }
+    std::cout << "a walker after a barrage: expires " << expiry << ", turns " << turned << ", fires " << shot << '\n';
+    expect(expiry && turned >= expiry && turned <= expiry + 3, "the end of a Barrage turns the walker back at once");
+    expect(shot >= expiry + 15 && shot <= expiry + 90, "it fires at the visible enemy again");
+}
+
+// LC-31: bring a new enemy into range behind the planted walker only after the first order is over.
+// The two Barrage cases start without any movement. Only the rear point requires an initial pivot.
+void walker_turn_orders() {
+    sim::InlineExecutor serial;
+    enum class Start { move, attack, rear, forward };
+    for (const auto start : {Start::move, Start::attack, Start::rear, Start::forward}) {
+        const bool reversed = start == Start::attack || start == Start::rear;
+        auto field = passing_walker();
+        field.setup.units[0].position.x = whole(300);
+        field.setup.units[1].position.x = whole(reversed ? 560 : 40);
+        if (start == Start::attack) {
+            auto victim = field.setup.units[1];
+            victim.entity_id = 3;
+            victim.position.x = whole(210);
+            field.setup.units.push_back(victim);
+        }
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        const auto shooter = member_of(session, 1);
+        const auto target = member_of(session, 2);
+        if (start == Start::move) must(session.submit({{5, 1, 1}, {1}, MovePayload{{whole(350), whole(100), {}}}}));
+        else if (start == Start::attack) must(session.submit({{5, 1, 1}, {1}, AttackPayload{3}}));
+        else {
+            const sim::math::Vec3 mark{whole(reversed ? 210 : 390), whole(100), {}};
+            must(session.submit({{5, 1, 1}, {1}, AreaAbilityPayload{AbilityKind::barrage, mark}}));
+        }
+        for (int tick = 0; tick < 200; ++tick) take(session.step(serial));
+        const auto planted = session.land_movement()->members().front();
+        expect(start == Start::move ? planted.position.x > whole(320) : planted.position.x == whole(300),
+            "only the move trial translated the walker");
+        expect((std::llabs(planted.facing.raw()) > Fixed::scale / 4) == reversed, "the walker finished its first turn");
+        if (start == Start::rear || start == Start::forward) {
+            const auto slot = session.ability_state(shooter)->slots.front();
+            expect(slot.started_tick && !slot.active && !slot.position, "the stationary Barrage fired and expired");
+        }
+        for (const bool stop : {false, true}) {
+            auto trial = restore(session, field.content, serial);
+            if (stop) must(trial.submit({{200, 1, 2}, {1}, StopPayload{}}));
+            if (start == Start::attack)
+                must(trial.submit({{205, 2, 1}, {member_of(trial, 3)}, DamagePayload{whole(1000000)}}));
+            must(trial.submit({{210, 2, 2}, {2}, MovePayload{{whole(reversed ? 390 : 230), whole(100), {}}}}));
+            bool pivot = false, shot = false;
+            for (int tick = 200; tick < 570; ++tick) {
+                const auto step = take(trial.step(serial));
+                const auto& body = trial.land_movement()->members().front();
+                pivot |= body.walker.pivot.clip != 0;
+                for (const auto& event : step.snapshot->combat_events())
+                    if (event.kind == CombatEventKind::weapon_fired && event.shooter == shooter && event.target == target)
+                        shot = true;
+            }
+            expect(trial.land_movement()->members().front().position == planted.position, "the walker stays planted");
+            const auto name = start == Start::move ? "Move" : start == Start::attack ? "Attack"
+                : start == Start::rear ? "rear Barrage" : "forward Barrage";
+            expect(pivot == !stop && shot == !stop, (std::string(name) + (stop ? " then Stop holds the bearing"
+                : " allows turning and firing at the new enemy")).c_str());
+        }
+    }
+}
+
+// LC-31: a wall right behind the squad does not keep it inside its minimum range; it walks around it.
+void walled_walk_out() {
+    auto input = scenario(true, 1);
+    auto& content = input.content;
+    content.combat.profiles.front().weapons.clear();
+    for (auto& health : content.durability.profiles) health.max_hull = whole(100000);
+    auto& tank = content.land.companies.back();
+    tank.company.members.front().create_team = false;
+    tank.members.front().hard_x = tank.members.front().hard_y = whole(9);
+    auto& gun = content.combat.profiles.back();
+    gun.min_attack_distance = whole(60); gun.max_attack_distance = gun.weapons.front().range = whole(400);
+    input.setup.units[0].position = {whole(500), whole(400), {}};
+    input.setup.units[1].position = {whole(530), whole(400), {}}; // 30 away, on the side without the wall
+    sim::InlineExecutor executor;
+    platform::ThreadWorkerAdapter workers(4);
+    // Blocks of ground 20 to 80 behind it: 100 wide, and 260 wide.
+    for (const std::size_t reach : {2U, 6U}) {
+        std::vector<std::string> rows(40, std::string(64, '.'));
+        for (auto row = 20 - reach; row <= 20 + reach; ++row) for (std::size_t column = 21; column <= 23; ++column) rows[row][column] = '#';
+        content.land_terrain = make_field(rows).terrain;
+        const auto out = arc_run(input, executor, true, 1200);
+        const auto gap = std::hypot(static_cast<double>(whole(530).raw() - out.body.position.x.raw()),
+            static_cast<double>(whole(400).raw() - out.body.position.y.raw())) / Fixed::scale;
+        std::cout << "walk-out around a wall " << reach << ": ends " << gap << " away, " << out.shots << " shots\n";
+        expect(gap > 62 && gap < 90 && out.body.state == LandWalkState::stopped, "a squad with a wall behind it walks out around the wall");
+        expect(out.shots > 3, "and fires from there");
+        expect(arc_run(input, executor, true, 1200, true).saved == out.saved, "a save taken on the way continues it");
+        expect(arc_run(input, workers, true, 1200).saved == out.saved, "the way around is the same on four workers");
+    }
+}
+
+// LC-31: a target larger than the fifth between the minimum and the attack distance. A building blocks the ground and counts
+// from its centre, without its size; a body that does not block it counts with its half size, and the walk goes beyond that.
+void large_target() {
+    platform::ThreadWorkerAdapter workers(4);
+    sim::InlineExecutor executor;
+    constexpr TypeId type = 32;
+    // The front half size of a vehicle counts from any place that is not exactly side on (the original's test).
+    enum class Target { vehicle, starting, raised }; // a building raised during the battle has no ground row
+    struct Case { const char* name; Target kind; int front, side, start, aside; double nearest, farthest; };
+    for (const auto& run : {Case{"beyond the minimum from a building's centre", Target::starting, 100, 100, 90, 0, 89.9, 90.1},
+             Case{"within the minimum from a building's centre", Target::starting, 100, 100, 30, 0, 60, 80},
+             Case{"beyond the minimum from the centre of a building raised in the battle", Target::raised, 100, 100, 90, 0, 89.9, 90.1},
+             Case{"within the minimum from the centre of a building raised in the battle", Target::raised, 100, 100, 30, 0, 60, 80},
+             Case{"beside a vehicle with half sizes of 60", Target::vehicle, 60, 60, 90, 0, 120, 140},
+             Case{"exactly side on to a long vehicle", Target::vehicle, 40, 10, 50, 0, 70, 80},
+             Case{"a little off the side of a long vehicle", Target::vehicle, 40, 10, 50, 5, 100, 112}}) {
+        auto input = limited_arc_scenario();
+        auto& content = input.content;
+        for (auto& row : content.combat.profiles) if (!row.weapons.empty()) row.min_attack_distance = whole(60);
+        // Straight behind the tank, out of its gun's arc: it can only fire once it has turned.
+        input.setup.units[0].position = {whole(500), whole(400), {}};
+        input.setup.units[1].position = {whole(500 - run.start), whole(400 + run.aside), {}};
+        const auto target = input.setup.units[1].position;
+        if (run.kind != Target::vehicle) {
+            auto large = content.combat.profiles.front();
+            large.type_id = type; large.weapons.clear();
+            content.combat.profiles.push_back(large);
+            content.combat.footprints.push_back({type, whole(run.front), whole(run.front), whole(run.side)});
+            auto health = content.durability.profiles.front();
+            health.type_id = type;
+            content.durability.profiles.push_back(health);
+            content.land.obstacle_types = {type};
+            if (run.kind == Target::starting) {
+                content.land.static_objects.push_back(type);
+                LandOccupation occupation;
+                occupation.object = 2;
+                content.land.occupations.push_back(occupation);
+            } else {
+                content.land.point_objects.push_back(type);
+            }
+            input.setup.units[1].type_id = type;
+        } else {
+            const auto body = content.combat.profiles.front().type_id;
+            const auto row = std::ranges::find(content.combat.footprints, body, &TargetFootprint::type_id);
+            testing::require(row != content.combat.footprints.end(), "the target vehicle has a footprint");
+            row->x_extent = whole(run.front); row->y_extent = whole(run.side);
+            const auto half = Fixed::from_ratio(7071068, 10000000).value();
+            input.setup.units[1].rotation = {{}, {}, half, half};
+        }
+        const auto out = arc_run(input, executor, true, 1500);
+        const auto gap = std::hypot(static_cast<double>(out.body.position.x.raw() - target.x.raw()),
+            static_cast<double>(out.body.position.y.raw() - target.y.raw())) / Fixed::scale;
+        std::cout << "large target, " << run.name << ": from " << run.start << " to " << gap << ", " << out.shots << " shots\n";
+        expect(gap >= run.nearest && gap <= run.farthest, (std::string("the squad ends where it may fire, ") + run.name).c_str());
+        expect(out.shots > 3 && out.body.state == LandWalkState::stopped, (std::string("it stands and fires, ") + run.name).c_str());
+        expect(arc_run(input, executor, true, 1500, true).saved == out.saved, "a save taken on the way continues it");
+        expect(arc_run(input, workers, true, 1500).saved == out.saved, "the same on four workers");
+    }
+}
+
+// LC-23..25. Duplicate local boxes still yield one typed hit. A miss in height must stay a miss even
+// when the bodies share an XY position. Stop on the first hit so repeat damage on later frames is independent.
+void crush_contact() {
+    auto field = limited_arc_scenario();
+    field.setup.units[1].position.x = whole(130);
+    auto& crusher = field.content.combat.profiles.back();
+    auto& target = field.content.combat.profiles.front();
+    crusher.min_attack_distance = whole(60);
+    crusher.squash_damage_type = 1;
+    target.squashable = true;
+    const CollisionBox foot{{whole(-4), whole(-4), whole(-2)}, {whole(6), whole(4), whole(2)}};
+    crusher.crusher_boxes = {foot, foot};
+    field.content.durability.damage->armor_mods[2] = Fixed::from_ratio(1, 16).value();
+    sim::InlineExecutor serial;
+    DamageKind death_kind{};
+    const auto run = [&](const sim::PartitionExecutor& executor, bool resume = false, bool mode = false,
+        bool walks = false) {
+        death_kind = DamageKind::unspecified;
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        const auto victim = member_of(session, 2);
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        if (mode) must(session.submit({{0, 2, 1}, {2}, AbilityPayload{AbilityKind::missile_shield, AbilityAction::activate}}));
+        if (walks) must(session.submit({{0, 2, 1}, {2}, MovePayload{{whole(300), whole(100), {}}}}));
+        for (int tick = 0; tick < 100; ++tick) {
+            if (resume && tick == 10) session = restore(session, field.content, executor);
+            const auto step = take(session.step(executor));
+            for (const auto& event : step.snapshot->events())
+                if (event.kind == EventKind::unit_destroyed && event.unit == victim) death_kind = event.damage_kind;
+            const auto health = session.durability_state(victim);
+            if (!health) return Fixed{};
+            if (health->hull != whole(100000)) return health->hull;
+        }
+        return whole(100000);
+    };
+    expect(run(serial) == whole(37500), "one million crush damage through 1/16 armor once per victim");
+    platform::ThreadWorkerAdapter parallel(4);
+    expect(run(parallel, true) == whole(37500), "crush resumes through a checkpoint on four workers");
+    field.content.durability.damage->armor_mods[2] = whole(1);
+    crusher.squash_damage_kind = DamageKind::crush;
+    expect(run(serial) == Fixed{} && death_kind == DamageKind::crush, "a lethal crush selects the crush death");
+    crusher.squash_damage_kind = DamageKind::fire;
+    expect(run(parallel) == Fixed{} && death_kind == DamageKind::fire, "a crusher can author another death kind");
+    field.content.durability.damage->armor_mods[2] = Fixed::from_ratio(1, 16).value();
+    crusher.squash_damage_kind = DamageKind::crush;
+    // A slower victim that walks on is run down: the crusher follows it instead of stopping whenever it has moved.
+    auto& prey = field.content.land.companies.front();
+    const auto pace = prey;
+    prey.company.team_max_speed = prey.effective_team_max_speed = whole(10);
+    prey.company.members.front().max_speed = prey.members.front().locomotion.maximum_speed = whole(10);
+    expect(run(serial, false, false, true) == whole(37500), "a crusher follows a victim that walks on");
+    prey = pace;
+    crusher.crusher_boxes = {{{whole(-4), whole(-4), whole(20)}, {whole(6), whole(4), whole(24)}}};
+    expect(run(serial) == whole(100000), "a high crusher volume misses infantry");
+    crusher.crusher_boxes = {foot};
+    target.squashable = false;
+    target.squashable_by_supercrusher = true;
+    expect(!crusher.can_crush(target), "ordinary crusher cannot squash a supercrusher-only target");
+    crusher.supercrusher = true;
+    expect(run(serial) == whole(37500), "supercrusher admits the second target category");
+    field.content.durability.profiles.front().scenario_invulnerable = true;
+    expect(run(serial) == whole(100000), "crush honors invulnerability");
+    field.content.durability.profiles.front().scenario_invulnerable = false;
+    target.squashable = true;
+    field.content.land.ability_effects = make_land_ability_effects();
+    auto& actor = field.content.abilities.profiles.emplace_back();
+    actor.type_id = 12;
+    auto& row = actor.abilities.emplace_back();
+    row.kind = AbilityKind::missile_shield;
+    row.team = ability_kind_flags(row.kind).team;
+    row.expiration_frames = 120;
+    row.recharge_frames = 180;
+    row.effective_radius = whole(140);
+    row.modifiers.can_be_squashed = false;
+    crusher.supercrusher = false;
+    expect(run(serial, false, true) == whole(100000), "active mode vetoes normal crushing");
+    crusher.supercrusher = true;
+    expect(run(serial, false, true) == whole(37500), "supercrusher bypasses mode veto");
+}
+
+// LC-110..112 through a session: the owner's faction decides, and a save in the middle of the run continues it.
+struct ScatterEnd { Bytes saved; bool alive{}; Fixed beside{}; Fixed ahead{}; };
+ScatterEnd scatter_session(const Scenario& field, const sim::PartitionExecutor& executor, const std::int64_t end, const int ticks,
+    const bool resume = false) {
+    auto session = take(TacticalSession::create(field.setup, field.content));
+    const auto victim = member_of(session, 2);
+    const auto from = session.unit_state(victim)->position;
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(end), field.setup.units[0].position.y, {}}}}));
+    for (int tick = 0; tick < ticks; ++tick) {
+        if (resume && tick % 15 == 10) session = restore(session, field.content, executor);
+        take(session.step(executor));
+    }
+    ScatterEnd result;
+    result.saved = save(session);
+    const auto unit = session.unit_state(victim);
+    result.alive = unit && session.durability_state(victim);
+    if (unit) {
+        result.beside = Fixed::from_raw(unit->position.y.raw() - from.y.raw());
+        result.ahead = Fixed::from_raw(unit->position.x.raw() - from.x.raw());
+    }
+    return result;
+}
+
+// A build that does not know a contact state refuses the save with an ordinary error. The state after the newest known one
+// stands for what a build from before LC-110 finds in a save made while infantry runs: the check and its error are the same.
+void unknown_contact_state(const Scenario& field) {
+    sim::InlineExecutor serial;
+    auto session = take(TacticalSession::create(field.setup, field.content));
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(400), whole(100), {}}}}));
+    const LandContact* row = nullptr;
+    for (int tick = 0; tick < 300 && row == nullptr; ++tick) {
+        take(session.step(serial));
+        for (const auto& contact : session.land_movement()->contacts())
+            if (contact.state == LandContactState::fleeing) row = &contact;
+    }
+    testing::require(row != nullptr, "the infantry runs at some tick");
+    checkpoint_detail::Writer head;
+    head(row->first, row->second, row->primary, row->route_actor, row->recorded_member, row->kind, row->state);
+    const auto good = take(session.save_land_checkpoint_state());
+    const auto found = std::search(good.begin(), good.end(), head.bytes.begin(), head.bytes.end());
+    testing::require(found != good.end(), "the saved land state holds the contact row");
+    auto newer = good;
+    auto& state = newer[static_cast<std::size_t>(found - good.begin()) + head.bytes.size() - 1U];
+    state = static_cast<std::uint8_t>(state + 1U);
+    auto loaded = restore(session, field.content, serial);
+    expect(static_cast<bool>(loaded.load_land_checkpoint_state(good)), "a save made during the run loads");
+    const auto before = save(loaded);
+    const auto refused = loaded.load_land_checkpoint_state(newer);
+    expect(!refused && refused.error().message.find("contacts") != std::string::npos,
+        "an unknown contact state is refused with an error that names the contacts");
+    expect(save(loaded) == before, "the refused load changes nothing");
+}
+
+// The same for formation squads: every soldier of player 2, and the squad that carries the setup's own id.
+struct SquadScatter {
+    Bytes saved;
+    std::size_t soldiers{}, alive{}, running_saves{}; // running_saves: restores made while the squad ran
+    double beside{}, room{}, nearest{1e9};            // the squad's end and its room by LC-111; the living soldier next to the line
+};
+SquadScatter squad_scatter(const Scenario& field, const sim::PartitionExecutor& executor, const Fixed half_width, const std::int64_t end,
+    const int ticks, const bool resume = false) {
+    const auto units = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    auto session = take(TacticalSession::create(field.setup, field.content));
+    const auto line = field.setup.units[0].position.y;
+    std::vector<EntityId> soldiers;
+    double low_x = 1e9, high_x = -1e9, low_y = 1e9, high_y = -1e9;
+    for (const auto& member : session.land_movement()->members()) {
+        const auto unit = session.unit_state(member.object);
+        if (!unit || unit->owner != 2) continue;
+        soldiers.push_back(member.object);
+        if (session.land_movement()->squads()[member.squad].object != 2) continue;
+        // WLPA-95: the box of a container spans its soldiers' slots and their hard extents.
+        low_x = std::min(low_x, units(member.slot.x) - units(member.hard_x)); high_x = std::max(high_x, units(member.slot.x) + units(member.hard_x));
+        low_y = std::min(low_y, units(member.slot.y) - units(member.hard_y)); high_y = std::max(high_y, units(member.slot.y) + units(member.hard_y));
+    }
+    SquadScatter result;
+    result.soldiers = soldiers.size();
+    result.room = units(half_width) + std::hypot((high_x - low_x) / 2, (high_y - low_y) / 2) + 4;
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(end), line, {}}}}));
+    for (int tick = 0; tick < ticks; ++tick) {
+        if (resume && tick % 15 == 10) {
+            const auto rows = session.land_movement()->contacts();
+            result.running_saves += std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.state == LandContactState::fleeing; });
+            session = restore(session, field.content, executor);
+        }
+        take(session.step(executor));
+    }
+    result.saved = save(session);
+    for (const auto& squad : session.land_movement()->squads())
+        if (squad.object == 2) result.beside = units(squad.position.y) - units(line);
+    for (const auto id : soldiers) {
+        const auto unit = session.unit_state(id);
+        if (!unit || !session.durability_state(id)) continue;
+        ++result.alive;
+        result.nearest = std::min(result.nearest, std::abs(units(unit->position.y) - units(line)));
+    }
+    return result;
+}
+void show_squad(const std::string& name, const SquadScatter& run, const SquadScatter& stoic) {
+    std::cout << name << ": alive " << run.alive << " of " << run.soldiers << ", squad ends " << run.beside << " beside (room " << run.room
+              << "), nearest soldier " << run.nearest << "; without scatter alive " << stoic.alive << '\n';
+}
+
+Scenario scatter_field(const std::size_t count) {
+    auto field = scenario(true, count);
+    field.setup.units[1].position.x = whole(250);
+    for (auto& profile : field.content.combat.profiles) profile.weapons.clear();
+    auto& crusher = field.content.combat.profiles.back();
+    crusher.squash_damage_type = 1;
+    crusher.crusher_boxes = {CollisionBox{{whole(-4), whole(-4), whole(-2)}, {whole(6), whole(4), whole(2)}}};
+    field.content.combat.profiles.front().squashable = true;
+    auto& company = field.content.land.companies.back();
+    company.company.members.front().create_team = false;
+    company.members.front().locomotion.collision_class = units::LandCollisionGroup::vehicle;
+    company.members.front().hard_x = company.members.front().hard_y = whole(9);
+    field.content.land.crusher_prediction_distance = whole(60);
+    field.content.land.fleeing_speed = whole(2);
+    return field;
+}
+
+// A squad of five is one body: it needs room for its whole box, and its soldiers follow it at the raised limit.
+void crusher_scatter_squad() {
+    auto field = scatter_field(5);
+    for (auto& unit : field.setup.units) unit.position.y = whole(400);
+    auto& squad = field.content.land.companies.front();
+    squad.company.team_type_authored = true;
+    squad.company.team_locomotor = "LAND_TEAM_CONTAINER_LOCOMOTOR";
+    for (auto& body : squad.members) body.hard_x = body.hard_y = whole(1);
+    sim::InlineExecutor serial;
+    const auto stoic = squad_scatter(field, serial, whole(9), 400, 400);
+    field.content.combat.land_scattering_factions = {2};
+    const auto runs = squad_scatter(field, serial, whole(9), 400, 400);
+    show_squad("session squad scatter", runs, stoic);
+    expect(stoic.soldiers == 5 && stoic.alive < 5, "LC-110: a squad that does not scatter loses soldiers");
+    expect(runs.alive == 5, "LC-110: a squad of a scattering faction loses nobody");
+    // The rings of a body this large lie up to 10 apart, so the 45 degree ray passes the room by at most 7.1.
+    expect(runs.beside < 0 && -runs.beside > runs.room - 0.5 && -runs.beside < runs.room + 7.6, "LC-111: it makes room for its whole box, to the right");
+    expect(runs.nearest > 9, "LC-111: no soldier is left in the crusher's lane");
+    const auto resumed = squad_scatter(field, serial, whole(9), 400, 400, true);
+    expect(resumed.running_saves > 0 && resumed.saved == runs.saved, "LC-112: a save while the squad runs continues it");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        expect(squad_scatter(field, executor, whole(9), 400, 400, true).saved == runs.saved, "the squad scatter equals at 1/2/4/8 workers");
+    }
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(squad_scatter(field, reverse, whole(9), 400, 400).saved == runs.saved, "the squad scatter equals with reverse partitions");
+}
+
+void crusher_scatter_session() {
+    auto field = scatter_field(1);
+    sim::InlineExecutor serial;
+    const auto stoic = scatter_session(field, serial, 400, 400);
+    expect(!stoic.alive, "LC-110: infantry whose owner's faction does not scatter is run down");
+    field.content.combat.land_scattering_factions = {1};
+    expect(!scatter_session(field, serial, 400, 400).alive, "LC-110: the crusher's own faction does not count");
+    field.content.combat.land_scattering_factions = {2};
+    const auto runs = scatter_session(field, serial, 400, 400);
+    // The room is half the crusher's width 9, the soldier's own 1.41 and 4: 14.41. The rings of a soldier this small lie 2.12
+    // apart, so the 45 degree ray passes the room at most 1.5 further out.
+    const auto units = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    std::cout << "session scatter: alive " << runs.alive << ", ends " << units(runs.ahead) << " ahead and " << units(runs.beside) << " beside\n";
+    expect(runs.alive && units(runs.beside) < -14.41 && units(runs.beside) > -16, "LC-110/111: infantry of a scattering faction runs clear, to the right");
+    expect(scatter_session(field, serial, 400, 400, true).saved == runs.saved, "a scatter resumes through checkpoints");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        expect(scatter_session(field, executor, 400, 400, true).saved == runs.saved, "the scatter session equals at 1/2/4/8 workers");
+    }
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(scatter_session(field, reverse, 400, 400).saved == runs.saved, "the scatter session equals with reverse partitions");
+    unknown_contact_state(field);
+    crusher_scatter_squad();
+}
+
+// EN-02: the pool a land object gun pays from refills, so the gun does not fall silent for good after its first pool.
+void energy_refill() {
+    auto input = limited_arc_scenario();
+    input.content.durability.damage->energy_recharge_frames = 30;
+    input.content.durability.damage->energy_to_shield = whole(5);
+    auto& health = input.content.durability.profiles.back();
+    health.powered = true; health.max_energy = whole(20); health.energy_refresh = whole(20);
+    input.content.combat.profiles.back().weapons.front().shot->energy_per_shot = whole(10);
+    sim::InlineExecutor executor;
+    const auto fed = arc_run(input, executor, true, 600);
+    health.energy_refresh = {};
+    const auto starved = arc_run(input, executor, true, 600);
+    expect(starved.shots == 2, "a pool of 20 without a refill pays for two shots of 10");
+    expect(fed.shots > 10, "a refilled pool keeps the land object gun firing");
+}
+
+// BP-01, EN-02: a land object that needs base power neither fires nor keeps its pool without a living allied bearer.
+void base_power() {
+    auto input = limited_arc_scenario();
+    input.content.durability.damage->energy_recharge_frames = 30;
+    input.content.durability.damage->energy_to_shield = whole(5);
+    auto& tower = input.content.durability.profiles.back();
+    tower.powered = true; tower.max_energy = whole(20); tower.energy_refresh = whole(20); tower.requires_base_power = true;
+    input.content.combat.profiles.back().weapons.front().shot->energy_per_shot = whole(10);
+    input.content.durability.profiles.front().provides_base_power = true; // the target's own type: an enemy bearer
+    const auto pool = [](const Scenario& field, const std::uint64_t ticks) {
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        sim::InlineExecutor executor;
+        for (std::uint64_t tick = 0; tick < ticks; ++tick) take(session.step(executor));
+        return session.durability_state(member_of(session, 1))->energy;
+    };
+    sim::InlineExecutor executor;
+    expect(arc_run(input, executor, true, 200).shots == 0, "a tower without base power does not fire, whatever power the enemy has");
+    expect(pool(input, 60) == Fixed{}, "and loses its pool on its next recharge");
+    // Beside the body, so that the gun has to turn to it.
+    const auto aimed = [](Scenario field, const bool ordered) {
+        field.setup.units[1].position = {whole(170), whole(130), {}};
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        sim::InlineExecutor executor;
+        if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        for (int tick = 0; tick < 60; ++tick) take(session.step(executor));
+        const auto state = session.combat_state(member_of(session, 1));
+        return std::pair{state->attack_target, state->weapons.front().turret->yaw};
+    };
+    const std::pair idle{invalid_entity_id, Fixed{}};
+    expect(aimed(input, true) == idle && aimed(input, false) == idle, "it has no target, ordered or found, and its gun does not turn");
+    auto friendly = input.setup.units[1];
+    friendly.entity_id = 3; friendly.owner = 1; friendly.position = {whole(100), whole(300), {}};
+    input.setup.units.push_back(friendly);
+    const auto powered = arc_run(input, executor, true, 200);
+    expect(powered.shots > 4, "a living allied bearer powers it");
+    const auto tracking = aimed(input, true);
+    expect(tracking.first != invalid_entity_id && tracking.second > Fixed{}, "with power it aims at the same target");
+    platform::ThreadWorkerAdapter workers(4);
+    expect(arc_run(input, workers, true, 200).saved == powered.saved, "base power is the same on four workers");
+    // UA-05: the snapshot says when the power goes, for the tower's power-down clip. A script kills the bearer.
+    {
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto off = [&] {
+            const auto snapshot = session.snapshot();
+            const auto found = std::ranges::find(snapshot->instances(), member_of(session, 1), &TacticalInstance::entity_id);
+            expect(found != snapshot->instances().end() && found->object_turret, "the tower stands with its turret");
+            return found != snapshot->instances().end() && found->unpowered;
+        };
+        for (int tick = 0; tick < 5; ++tick) take(session.step(executor));
+        expect(!off(), "a powered tower is published as powered");
+        const auto generator = member_of(session, 3);
+        must(session.submit({{5, 1, 1}, {generator}, DamagePayload{whole(1000000)}}));
+        for (int tick = 0; tick < 5; ++tick) take(session.step(executor));
+        expect(!session.durability_state(generator) && off(), "without its last bearer it is published as unpowered");
+    }
+    tower.requires_base_power = false;
+    input.setup.units.pop_back();
+    expect(arc_run(input, executor, true, 200).shots == powered.shots, "a type that does not need it fires the same without");
+}
+
+// DG-13, DG-15, EN-04, AB-22 on land: a shield gains its refresh on the unit's own frames, pays for it from the pool, stays
+// under the cap while the depletion effect runs, and an active mode scales it.
+void shield_recharge() {
+    sim::InlineExecutor executor;
+    auto input = scenario(true, 1);
+    for (auto& gun : input.content.combat.profiles) gun.weapons.clear();
+    auto& rules = *input.content.durability.damage;
+    rules.shield_recharge_frames = 90; rules.energy_recharge_frames = 150; rules.energy_to_shield = whole(5);
+    rules.depleted_disable_seconds = whole(5); rules.depleted_regen_cap = Fixed::from_ratio(1, 4).value();
+    auto& tank = input.content.durability.profiles.back();
+    tank.max_shields = whole(150); tank.shield_refresh = whole(8);
+    tank.powered = true; tank.max_energy = whole(999); tank.energy_refresh = whole(999);
+    const auto tank_of = [](const TacticalSession& session) {
+        for (const auto& member : session.land_movement()->members())
+            if (session.land_movement()->squads()[member.squad].object == 1) return member.object;
+        return EntityId{};
+    };
+    struct Run { std::vector<std::pair<int, Fixed>> gains; Fixed last{}; Bytes saved; };
+    const auto run = [&](const Scenario& world, const Fixed damage, const int ticks, const sim::PartitionExecutor& workers, const int resume = -1) {
+        auto session = take(TacticalSession::create(world.setup, world.content));
+        const auto id = tank_of(session);
+        must(session.submit({{0, 1, 1}, {id}, DamagePayload{damage}}));
+        Run result;
+        std::optional<Fixed> before;
+        for (int tick = 0; tick < ticks; ++tick) {
+            if (tick == resume) session = restore(session, world.content, workers);
+            take(session.step(workers));
+            const auto now = session.durability_state(id)->shields;
+            if (before && now != *before) result.gains.emplace_back(tick, Fixed::from_raw(now.raw() - before->raw()));
+            before = now;
+        }
+        result.last = *before; result.saved = save(session);
+        return result;
+    };
+    const auto hurt = run(input, whole(30), 500, executor);
+    expect(hurt.gains.size() == 4 && hurt.last == whole(150), "a damaged land shield recharges to its maximum and stops there");
+    for (std::size_t i = 0; i < hurt.gains.size(); ++i) {
+        expect(hurt.gains[i].second == whole(i < 3 ? 8 : 6), "each land recharge adds Shield_Refresh_Rate up to the maximum");
+        expect(i == 0 ? hurt.gains[i].first <= 90 : hurt.gains[i].first - hurt.gains[i - 1].first == 90,
+            "a land shield recharges every ShieldRechargeIntervalInSecs on the unit's own phase");
+    }
+    expect(run(input, whole(30), 500, executor, 200).saved == hurt.saved, "a save between two land recharges keeps the phase");
+    platform::ThreadWorkerAdapter four(4);
+    expect(run(input, whole(30), 500, four).saved == hurt.saved, "land recharges are the same on four workers");
+
+    const auto emptied = run(input, whole(160), 500, executor);
+    expect(!emptied.gains.empty() && emptied.gains.front().second == Fixed::from_ratio(1, 4).value(),
+        "an emptied land shield comes back only to the depletion cap while the effect runs");
+    expect(emptied.last > whole(16), "and recharges at the full rate after it");
+
+    auto poor = input;
+    poor.content.durability.profiles.back().max_energy = whole(80); // two recharges of 8 at 5 a point
+    poor.content.durability.profiles.back().energy_refresh = {};
+    const auto unpaid = run(poor, whole(30), 500, executor);
+    expect(unpaid.gains.size() == 2 && unpaid.last == whole(136), "a land shield stops recharging when the pool cannot pay");
+
+    auto unpowered = input; // BP-01, EN-02: without base power the pool is empty from its first turn on
+    unpowered.content.durability.profiles.back().requires_base_power = true;
+    unpowered.content.durability.damage->energy_recharge_frames = 1;
+    expect(run(unpowered, whole(30), 500, executor).gains.empty(), "and gains nothing without base power, which empties the pool");
 }
 
 void ground_blast_once() {
@@ -2506,10 +4292,10 @@ void stock_land_fog(const skirmish::LandStart& built) {
             if (!unit || !observer.instance(root)) continue;
             const auto& transform = unit->fixed_transform.rows;
             const sim::math::Vec3 at{transform[0][3], transform[1][3], transform[2][3]};
-            const bool clear = fog_point_revealed(fog->rules, fog->values, at);
+            const bool revealed = fog_point_revealed(fog->rules, fog->values, at);
             const bool seen = std::binary_search(observer.visible().begin(), observer.visible().end(), member);
-            if (unit->owner == player && clear && seen) own = true;
-            if (unit->owner == other && !clear && !seen && !observer.point_visible(other, at, fog.get())) hidden = true;
+            if (unit->owner == player && revealed && seen) own = true;
+            if (unit->owner == other && !revealed && !seen && !observer.point_visible(other, at, fog.get())) hidden = true;
         }
         expect(own && hidden, "each Naboo human sees its own starting members and has an unseen hostile across the map");
         if (player == 1) hashes = live->tick_hashes();
@@ -2654,7 +4440,7 @@ int stress() {
     return checks.finish();
 }
 
-enum class StockStart { ordinary, contact, vehicles };
+enum class StockStart { ordinary, contact, assault, vehicles, shielded };
 
 // Inspect the ordinary roster before the combat witness removes its structures.
 void stock_outfitter(const skirmish::LandStartInputs& inputs, const skirmish::LandStart& built) {
@@ -2774,13 +4560,21 @@ skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mo
     fixture.map = "data/art/maps/_mp_land_naboo.ted";
     if (mode == StockStart::vehicles)
         fixture.slots = {{1, "Empire", 0, true, {}}, {2, "Rebel", 1, true, {}}};
+    else if (mode == StockStart::shielded)
+        fixture.slots = {{1, "Underworld", 0, true, {}}, {2, "Rebel", 1, true, {}}};
     else fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, true, {}}};
+    const bool vehicles = mode == StockStart::vehicles || mode == StockStart::shielded;
     // Same stock deployment as installed_walker, including the member model/clip reads.
-    const auto select_forces = [mode](skirmish::LandStartInputs& inputs) {
-        if (mode == StockStart::vehicles) skirmish::set_land_vehicles_only(inputs, true);
-        if (mode != StockStart::contact) return;
+    const auto select_forces = [mode, vehicles](skirmish::LandStartInputs& inputs) {
+        if (vehicles) skirmish::set_land_vehicles_only(inputs, true);
+        if (mode != StockStart::contact && mode != StockStart::assault) return;
         for (auto& faction : inputs.factions) if (faction.faction == "Empire") {
-            faction.forces = {"Imperial_Heavy_Scout_Squad"};
+            faction.forces = {mode == StockStart::assault ? "Imperial_Heavy_Assault_Company" : "Imperial_Heavy_Scout_Squad"};
+            if (mode == StockStart::assault)
+                faction.forces.insert(faction.forces.end(), {"Imperial_Artillery_Corp", "HAV_Juggernaut_Company"});
+            faction.forces_authored = true;
+        } else if (faction.faction == "Rebel" && mode == StockStart::assault) {
+            faction.forces = {"Rebel_Artillery_Brigade"};
             faction.forces_authored = true;
         }
     };
@@ -2791,9 +4585,9 @@ skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mo
     load.domain = BattleDomain::land; load.catalog = &catalog; load.filesystem = &filesystem; load.model = cache.access().model;
     std::set<std::string> requested;
     for (const auto& faction : discovered.factions) {
-        if (mode == StockStart::vehicles && faction.faction != "Empire" && faction.faction != "Rebel") continue;
+        if (vehicles && faction.faction != "Rebel" && faction.faction != (mode == StockStart::vehicles ? "Empire" : "Underworld")) continue;
         requested.insert(faction.forces.begin(), faction.forces.end());
-        if (mode == StockStart::vehicles)
+        if (vehicles)
             requested.insert(faction.vehicle_forces.begin(), faction.vehicle_forces.end());
     }
     load.types.assign(requested.begin(), requested.end());
@@ -2802,8 +4596,37 @@ skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mo
     load.types.assign(requested.begin(), requested.end()); tables = take(units::load_unit_tables(load));
     auto inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, catalog, tables));
     select_forces(inputs);
-    auto built = take(skirmish::build_land_start(fixture, inputs, take(skirmish::authored_land_content_inputs(tables))));
-    if (check_outfitter) stock_outfitter(inputs, built);
+    const auto gates = take(skirmish::authored_land_content_inputs(tables));
+    // A launcher deploys only with the clips of its mounted model, as in a real match.
+    skirmish::LandDeployedSellers sellers;
+    auto built = take(mode == StockStart::assault ? skirmish::build_land_start(fixture, inputs, gates, load, sellers)
+        : skirmish::build_land_start(fixture, inputs, gates));
+    if (check_outfitter) {
+        stock_outfitter(inputs, built);
+        auto pair_load = load;
+        pair_load.types = {"Darth_Vader", "Obi_Wan_Kenobi"};
+        const auto heroes = take(units::load_unit_tables(pair_load));
+        const auto paired = take(skirmish::build_land_bindings(heroes, {}, take(skirmish::authored_land_content_inputs(heroes))));
+        testing::require(!paired.land.duels.empty(), "mounted melee data binds the stock pair");
+        // A two-type load alone missed a lost rule when the full viewer start
+        // merged its production and console bodies into the starting forces.
+        auto local = fixture;
+        local.slots.back().human = false;
+        units::UnitTables extra;
+        skirmish::LandDeployedSellers local_sellers;
+        const auto expanded = take(skirmish::build_land_console_start(local, inputs,
+            gates, load, extra, local_sellers));
+        const auto& rules = expanded.content.land.duels;
+        const auto found = std::find(rules.begin(), rules.end(), paired.land.duels.front());
+        testing::require(found != rules.end() && std::count(rules.begin(), rules.end(), *found) == 1,
+            "the full stock console start binds the melee pair once");
+        const auto& duel = *found;
+        expect(duel.range == whole(100) && duel.spacing == take(Fixed::from_decimal("17.65")),
+            "the inclusive radius and authored separation match LR7-17");
+        for (const auto& clips : duel.exchanges)
+            expect(clips.size() == 1 && clips.front().frames == 100 && clips.front().fps == whole(30),
+                "mounted stock melee clips each have 100 playable frames at 30 fps");
+    }
     return built;
 }
 
@@ -2913,8 +4736,26 @@ int installed() {
     return checks.finish();
 }
 
+// BP-01: both stock sides start a skirmish with a power generator standing on its pad, so the turbolaser towers they can
+// build on the map's pads have base power until it is destroyed.
+void stock_base_power(const skirmish::LandStart& built) {
+    const auto& health = built.content.durability;
+    const auto gives = [&](const UnitState& unit) {
+        const auto* row = health.find(unit.type_id);
+        return row != nullptr && row->provides_base_power;
+    };
+    for (const auto owner : {1U, 2U})
+        expect(std::any_of(built.start.setup.units.begin(), built.start.setup.units.end(),
+            [&](const UnitState& unit) { return unit.owner == owner && gives(unit); }), "a stock side starts with base power");
+    for (const auto* tower : {"E_Ground_Turbolaser_Tower", "R_Ground_Turbolaser_Tower"}) {
+        const auto* row = health.find(skirmish::type_id(tower));
+        expect(row != nullptr && row->requires_base_power && row->powered, "a stock turbolaser tower needs base power");
+    }
+}
+
 void installed_combat(const std::filesystem::path& root) {
     const auto built = stock_start(root, StockStart::ordinary, true);
+    stock_base_power(built);
     auto initial = built.start.setup;
     auto pair = armed_pair(built, false);
     // Keep the full-map order test alongside the staged two-seat and single-session battles.
@@ -2996,9 +4837,93 @@ void installed_combat(const std::filesystem::path& root) {
 }
 }
 
+// LC-110..112 with the stock tags: an AT-AT and a T4B drive over the place where one Rebel trooper stands. In the original (debug
+// build, Naboo) a trooper of a Rebel player ran clear and one of an Empire player stood and died. The runs, their directions and
+// first stops, admit a room beside the line of 25.4 to 25.8 for the AT-AT and 26 to 27.4 for the T4B.
+void installed_scatter(units::LoadInput load) {
+    const std::vector<std::string> companies{"Imperial_Heavy_Assault_Company", "Rebel_Heavy_Tank_Brigade", "Rebel_Infantry_Squad"};
+    load.types = companies;
+    auto tables = take(units::load_unit_tables(load));
+    std::set<std::string> requested(companies.begin(), companies.end());
+    for (const auto& company : tables.land_companies) for (const auto& member : company.members) requested.insert(member.type);
+    load.types.assign(requested.begin(), requested.end());
+    tables = take(units::load_unit_tables(load));
+    const auto bindings = take(skirmish::build_land_bindings(tables, companies, take(skirmish::authored_land_content_inputs(tables))));
+    const auto runs = [&](const char* faction) {
+        const auto& all = bindings.combat.land_scattering_factions;
+        return std::binary_search(all.begin(), all.end(), skirmish::faction_id(faction));
+    };
+    expect(runs("Rebel") && runs("Underworld") && !runs("Empire"), "LC-110: stock Rebel and Underworld infantry scatters, Empire infantry does not");
+    expect(bindings.land.fleeing_speed == whole(2), "LC-112: the stock fleeing factor is 2");
+    expect(bindings.land.crusher_prediction_distance == whole(60), "LC-110: the stock look-ahead is 60");
+    const auto body = [&](const char* id) -> const LandMemberBinding& {
+        for (const auto& company : bindings.land.companies) for (const auto& member : company.members)
+            if (member.type == skirmish::type_id(id)) return member;
+        throw std::runtime_error(std::string("stock company member is missing: ") + id);
+    };
+    const auto units = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    platform::ThreadWorkerAdapter workers(4);
+    sim::InlineExecutor serial;
+    // The first ring at 45 degrees that is far enough lies 25.8 beside the AT-AT's line and 30.3 beside the T4B's.
+    struct Measured { const char* crusher; double least, most, beside; };
+    for (const auto& row : {Measured{"AT_AT_Walker", 25.4, 25.8, 25.8}, Measured{"T4B_Tank", 26, 27.4, 30.3}}) {
+        auto field = scenario(true, 1);
+        field.content.combat = bindings.combat;
+        field.content.durability = bindings.durability;
+        for (auto& profile : field.content.combat.profiles) profile.weapons.clear(); // the walk alone
+        field.content.land.fleeing_speed = bindings.land.fleeing_speed;
+        field.content.land.crusher_prediction_distance = bindings.land.crusher_prediction_distance;
+        const auto& heavy = body(row.crusher); const auto& soldier = body("Squad_Rebel_Trooper");
+        const auto put = [](LandCompanyBinding& company, const LandMemberBinding& member) {
+            company.members.front() = member;
+            company.company.members.front().create_team = false; // one object without a squad, as in the captures
+            company.company.members.front().max_speed = member.locomotion.maximum_speed;
+            company.company.team_max_speed = company.effective_team_max_speed = member.locomotion.maximum_speed;
+        };
+        put(field.content.land.companies.front(), soldier); put(field.content.land.companies.back(), heavy);
+        for (auto& unit : field.setup.units) unit.position.y = whole(400);
+        field.setup.units[1].position.x = whole(260);
+        const auto* type = field.content.combat.find(skirmish::type_id(row.crusher));
+        testing::require(type != nullptr, "the stock crusher has a combat profile");
+        const auto room = units(heavy.hard_y) + std::hypot(units(soldier.hard_x), units(soldier.hard_y)) + 4;
+        field.setup.players[1].faction_id = skirmish::faction_id("Empire");
+        const auto stands = scatter_session(field, serial, 460, 900);
+        field.setup.players[1].faction_id = skirmish::faction_id("Rebel");
+        const auto flees = scatter_session(field, serial, 460, 900);
+        std::cout << "stock scatter from " << row.crusher << ": room " << room << " (original " << row.least << " to " << row.most << "), ends " << units(flees.ahead)
+                  << " ahead and " << units(flees.beside) << " beside, alive " << flees.alive << "; Empire-owned alive " << stands.alive << '\n';
+        expect(room > row.least && room < row.most, "LC-111: the stock boxes give the room measured in the original");
+        expect(!stands.alive, "LC-110: an Empire-owned Rebel trooper stands and is crushed");
+        expect(flees.alive && std::abs(-units(flees.beside) - row.beside) < 0.5,
+            "LC-110/111: a Rebel-owned trooper runs clear, on the first ring that is far enough to the right");
+        expect(scatter_session(field, workers, 460, 900, true).saved == flees.saved, "the stock scatter equals on four workers and through saves");
+
+        // The real company: 15 soldiers in three squads of five, side by side. The first one stands on the crusher's line.
+        const auto stock = std::find_if(bindings.land.companies.begin(), bindings.land.companies.end(),
+            [](const auto& company) { return company.type == skirmish::type_id("Rebel_Infantry_Squad"); });
+        testing::require(stock != bindings.land.companies.end(), "the stock squad has a company binding");
+        auto& company = field.content.land.companies.front();
+        const auto bound_type = company.type;
+        company = *stock;
+        company.type = bound_type;
+        for (auto& member : company.company.members) member.movement_class = "walker"; // the synthetic field's only ground class
+        const auto squads = squad_scatter(field, serial, heavy.hard_y, 460, 900);
+        field.setup.players[1].faction_id = skirmish::faction_id("Empire");
+        const auto stoic = squad_scatter(field, serial, heavy.hard_y, 460, 900);
+        field.setup.players[1].faction_id = skirmish::faction_id("Rebel");
+        show_squad(std::string("stock squad scatter from ") + row.crusher, squads, stoic);
+        expect(squads.soldiers == 15 && squads.alive == 15, "LC-110: a Rebel-owned Rebel_Infantry_Squad loses nobody to the crusher");
+        expect(stoic.alive < stoic.soldiers, "LC-110: an Empire-owned one stands and loses soldiers");
+        expect(std::abs(squads.beside) > squads.room - 0.5 && std::abs(squads.beside) < squads.room + 7.6, "LC-111: the squad in the lane makes room for its whole box");
+        expect(squads.nearest > units(heavy.hard_y), "LC-111: no soldier is left in the crusher's lane");
+        const auto resumed = squad_scatter(field, workers, heavy.hard_y, 460, 900, true);
+        expect(resumed.running_saves > 0 && resumed.saved == squads.saved, "LC-112: a save while the stock squad runs continues it, on four workers");
+    }
+}
+
 void installed_turret_contact(units::LoadInput load) {
     load.types = {"T2B_Tank", "T4B_Tank", "AT_ST_Walker", "Empire_Anti_Vehicle_Turret", "M1_Repulsor_Tank",
-        "AT_AA_Walker", "Empire_Grenade_Mortar"};
+        "AT_AA_Walker", "Empire_Grenade_Mortar", "AT_AT_Walker", "Rebel_Trooper"};
     const auto tables = take(units::load_unit_tables(load));
     const auto bindings = take(skirmish::build_land_bindings(tables, {}, take(skirmish::authored_land_content_inputs(tables))));
     for (const auto* id : {"AT_AA_Walker", "Empire_Grenade_Mortar"}) {
@@ -3030,16 +4955,613 @@ void installed_turret_contact(units::LoadInput load) {
         turret_contact(input, building, false);
         if (tank) turret_contact(input, false, true);
     };
+    // LC-23..25. Keep the two physical types and their authored attack limits, isolate the walk on flat ground.
+    auto crush = scenario(true, 1);
+    crush.content.combat = bindings.combat;
+    crush.content.durability = bindings.durability;
+    crush.content.land.companies.front().members.front().type = skirmish::type_id("Rebel_Trooper");
+    crush.content.land.companies.back().members.front().type = skirmish::type_id("AT_AT_Walker");
+    crush.content.land.companies.back().company.members.front().create_team = false;
+    crush.setup.units[1].position.x = whole(160);
+    sim::InlineExecutor inline_executor;
+    const auto* walker_type = bindings.combat.find(skirmish::type_id("AT_AT_Walker"));
+    const auto* trooper_type = bindings.combat.find(skirmish::type_id("Rebel_Trooper"));
+    testing::require(walker_type && trooper_type && walker_type->can_crush(*trooper_type)
+        && !walker_type->crusher_boxes.empty(), "stock AT-AT has a crusher box and can squash a Rebel trooper");
+    auto session = take(TacticalSession::create(crush.setup, crush.content));
+    const auto walker = member_of(session, 1), trooper = member_of(session, 2);
+    must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    int frames = 0;
+    auto prey = session.unit_state(trooper)->position;
+    for (; frames < 180 && session.durability_state(trooper); ++frames) {
+        prey = session.unit_state(trooper)->position;
+        take(session.step(inline_executor));
+    }
+    const auto end = session.unit_state(walker);
+    const auto units = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    for (const auto& box : walker_type->crusher_boxes)
+        std::cout << "AT-AT crusher box x " << units(box.min.x) << ".." << units(box.max.x) << " y " << units(box.min.y)
+                  << ".." << units(box.max.y) << " z " << units(box.min.z) << ".." << units(box.max.z) << '\n';
+    if (end) std::cout << "AT-AT x " << units(end->position.x) << " trooper x " << units(prey.x) << " at the kill\n";
+    std::cout << "AT-AT ordered onto trooper from 60, frames " << frames << " alive "
+              << session.durability_state(trooper).has_value() << '\n';
+    expect(end && end->position.x > whole(100), "a lone AT-AT drives onto infantry within minimum range");
+    expect(!session.durability_state(trooper), "the stock crusher volume kills the trooper");
+    // As captured in the original: the kill does not cut the walk short, it ends where the victim stood.
+    for (int frame = 0; frame < 300; ++frame) take(session.step(inline_executor));
+    const auto rest = session.unit_state(walker);
+    if (rest) std::cout << "AT-AT rests at x " << units(rest->position.x) << " y " << units(rest->position.y) << '\n';
+    const auto beside = [](Fixed a, Fixed b) { return std::abs(a.raw() - b.raw()) < whole(10).raw(); };
+    expect(rest && beside(rest->position.x, prey.x) && beside(rest->position.y, prey.y),
+        "after the kill the AT-AT finishes its walk on the victim's position");
+    // The AT-ST is a supercrusher's victim too; it has no minimum range itself, so it shoots infantry at its feet.
+    const auto* scout = bindings.combat.find(skirmish::type_id("AT_ST_Walker"));
+    expect(scout && walker_type->can_crush(*scout) && scout->can_crush(*trooper_type)
+        && scout->min_attack_distance == Fixed{}, "stock AT-ST crushes infantry in passing and is crushed by an AT-AT");
     check("T2B_Tank", 4, true, false);
     check("T4B_Tank", 2, true, false);
     check("AT_ST_Walker", 2, false, false);
     check("Empire_Anti_Vehicle_Turret", 1, false, true);
 }
 
+// The duel's two stock AT-ATs, on its flat ground: a walk through a save, and a planted turn to a target behind.
+void installed_walker_steps(TacticalSetup setup, const TacticalContent& content, const sim::PartitionExecutor& executor) {
+    // A checkpoint retains the braking displacement of a moving walker.
+    auto march_setup = setup;
+    march_setup.units[1].position.x = whole(2200);
+    auto march = take(TacticalSession::create(march_setup, content));
+    must(march.submit({{0, 1, 1}, {1}, MovePayload{{whole(600), whole(950), {}}}}));
+    for (int tick = 0; tick < 100; ++tick) take(march.step(executor));
+    march = restore(march, content, executor);
+    expect(march.land_movement()->members().front().walker.prior_step != sim::math::Vec2{},
+        "a moving walker retains its actual prior step");
+
+    // The target is due east. Start the attacker facing west and let the
+    // session release its chase heading after the planted turn.
+    setup.units[0].rotation = setup.units[1].rotation;
+    auto rear = take(TacticalSession::create(setup, content));
+    const auto attacker = member_of(rear, 1);
+    const auto& initial = rear.land_movement()->members().front();
+    expect(initial.object == attacker, "the first company owns the attacking walker");
+    const auto planted = initial.position;
+    must(rear.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    bool pivoted = false, fired = false, released = false, held = true;
+    for (int tick = 0; tick < 600; ++tick) {
+        const auto frame = take(rear.step(executor));
+        const auto& member = rear.land_movement()->members().front();
+        held = held && member.object == attacker && member.position == planted;
+        pivoted = pivoted || member.walker.pivot.clip != 0;
+        for (const auto& event : frame.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && event.shooter == attacker && pivoted) fired = true;
+        released = pivoted && !member.walker.pivot.clip && !member.walker.turn_only;
+        if (fired && released) break;
+    }
+    expect(held && fired && released,
+        "an AT-AT ordered onto a target behind it pivots, fires and releases the turn without a travel step");
+}
+
 // #6145 (LR13-17): a stock walker (AT-ST, Walk_Transition) ordered from a standstill must leave its place. Nothing published
 // the start-clip gate in a live session, so such a unit stood for ever after its first order. The Empire side is given the
 // stock "Imperial_Heavy_Scout_Squad" (four AT-ST walkers, one object per squad); the Rebel side only supplies the witness
 // the walker is sent towards.
+// The owner's case: two stock AT-ATs, 300 apart, one ordered onto the other from side on. It turns, both hit the body they
+// aim at (WWP-50), and both go on past the 99 shots one full pool pays for (EN-02).
+void installed_duel(const std::filesystem::path& root) {
+    const auto built = stock_start(root, StockStart::assault);
+    auto content = built.content;
+    content.land.static_objects.clear(); content.land.occupations.clear(); content.land.initial_pad_children.clear();
+    content.fog.reset();
+    LandTerrainInput flat;
+    flat.width = 128; flat.height = 64; flat.spacing = whole(20);
+    flat.heights.resize(128 * 64); flat.surfaces.resize(128 * 64); flat.passability.assign(128 * 64, content.land.clear_bit);
+    const auto masks = built.content.land_terrain->movement_masks();
+    flat.movement_masks.assign(masks.begin(), masks.end());
+    content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(flat))));
+    for (auto& health : content.durability.profiles) if (health.type_id == skirmish::type_id("AT_AT_Walker")) health.max_hull = whole(100000);
+    auto setup = built.start.setup;
+    setup.free_garrisons.clear();
+    const auto half = Fixed::from_ratio(7071068, 10000000).value();
+    UnitState shooter;
+    shooter.entity_id = 1; shooter.type_id = skirmish::type_id("Imperial_Heavy_Assault_Company"); shooter.owner = 1;
+    shooter.position = {whole(600), whole(640), {}}; shooter.rotation = {{}, {}, half, half};
+    auto target = shooter;
+    target.entity_id = 2; target.owner = 2; target.position.x = whole(900); target.rotation = {{}, {}, whole(1), {}};
+    setup.units = {shooter, target};
+    // #11920. Two Naboo trials, sampled once per logical tick. The first
+    // click during deployment is lost, the one during pack-up survives.
+    for (const int move : {100, 360}) {
+        auto drop_setup = setup;
+        drop_setup.units[1].position.x = whole(2200);
+        auto drop = take(TacticalSession::create(drop_setup, content));
+        const auto carrier = member_of(drop, 1);
+        const auto start = drop.unit_state(carrier)->position;
+        auto facing = drop.unit_state(carrier)->rotation;
+        std::map<EntityId, sim::math::Vec3> attached, landed;
+        std::set<EntityId> first_group;
+        bool first_group_moved = false;
+        platform::ThreadWorkerAdapter worker(1);
+        for (int tick = 0; tick <= 440; ++tick) {
+            if (tick == 60) must(drop.submit({{60, 1, 1}, {1},
+                AbilityPayload{AbilityKind::deploy_troopers, AbilityAction::activate}}));
+            if (tick == move) must(drop.submit({{drop.completed_tick(), 1, 2}, {1},
+                MovePayload{{whole(600), whole(890), {}}}}));
+            const auto frame = take(drop.step(worker));
+            const auto troops = std::ranges::count_if(frame.snapshot->instances(), [](const auto& body) {
+                return body.owner == 1 && body.type_id == skirmish::type_id("Squad_Stormtrooper");
+            });
+            if (tick < 181) expect(troops == 0, "no soldiers before the ropes descend");
+            if (tick >= 184 && tick < 212) expect(troops == 3, "first three descend together");
+            if (tick >= 216 && tick < 243) expect(troops == 6, "second three join the first");
+            if (tick >= 248) expect(troops == 9, "one full squad after the third drop");
+            if (tick >= 182 && tick <= 265) for (const auto& unit : frame.snapshot->instances()) {
+                if (unit.owner != 1 || unit.type_id != skirmish::type_id("Squad_Stormtrooper")) continue;
+                const auto point = drop.unit_state(unit.entity_id)->position;
+                const auto [start_it, inserted] = attached.try_emplace(unit.entity_id, point);
+                if (tick < 213) first_group.insert(unit.entity_id);
+                if (inserted || tick <= 218) expect(std::abs(point.x.raw() - start.x.raw()) < whole(12).raw()
+                    && std::abs(point.y.raw() - start.y.raw()) < whole(12).raw(),
+                    "a new trooper starts under its rope");
+                if (const auto ground = landed.find(unit.entity_id); ground != landed.end()) {
+                    if (tick < 245 && first_group.contains(unit.entity_id) && point != ground->second) first_group_moved = true;
+                    continue;
+                }
+                const int age = tick - (tick < 213 ? 182 : tick < 245 ? 213 : 245);
+                if (age < 14) expect(point == start_it->second, "attached rider holds the projected socket");
+                if (age == 14) {
+                    const auto dx = point.x.raw() - start_it->second.x.raw();
+                    const auto dy = point.y.raw() - start_it->second.y.raw();
+                    const auto shift = std::hypot(static_cast<double>(dx), static_cast<double>(dy)) / Fixed::scale;
+                    expect(std::abs(shift - (tick == 196 ? 0.042 : 0.017)) < 0.002,
+                        "release follows frame 13 from the initial or previous held pose");
+                    expect(point.z > whole(21) && point.z < whole(22), "release at frame 13 height");
+                }
+                if (age == 19) expect(point.z > whole(1) && point.z < whole(3), "free descent survives restore");
+                if (age == 20) {
+                    expect(point.z == Fixed{}, "riders touch down on the flat test map");
+                    landed.emplace(unit.entity_id, point);
+                }
+            }
+            if (tick == 265) expect(landed.size() == 9 && first_group_moved,
+                "all three groups land and the first leaves its ropes before the third descent");
+            if (tick >= 265 && landed.size() == 9) {
+                double width = 0, gap = std::numeric_limits<double>::max();
+                for (const auto& a : landed) for (const auto& b : landed) {
+                    if (a.first >= b.first) continue;
+                    const auto p = drop.unit_state(a.first)->position;
+                    const auto q = drop.unit_state(b.first)->position;
+                    const auto distance = std::hypot(static_cast<double>(p.x.raw() - q.x.raw()),
+                        static_cast<double>(p.y.raw() - q.y.raw())) / Fixed::scale;
+                    width = std::max(width, distance);
+                    gap = std::min(gap, distance);
+                }
+                // Both Naboo trials share the ropes during descent. Once
+                // clear they gather into three ranks on the same flank.
+                expect(width <= 61, "#11999: the waves stay together during recovery");
+                if (tick >= 330) expect(width >= 30 && width <= 37 && gap >= 7,
+                    "#11999: the nine soldiers form up by 330 and stay separated through 440");
+            }
+            if (tick == 59) facing = drop.unit_state(carrier)->rotation;
+            if (tick >= 60 && (tick < 395 || move == 100))
+                expect(drop.unit_state(carrier)->position == start && drop.unit_state(carrier)->rotation == facing,
+                    "walker neither turns nor translates during the drop");
+            if (tick == 200 || tick == 370) drop = restore(drop, content, worker);
+        }
+        if (move == 360) expect(drop.unit_state(carrier)->position != start, "pack-up preserves a late move");
+    }
+    auto session = take(TacticalSession::create(setup, content));
+    must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    const auto first = member_of(session, 1), second = member_of(session, 2);
+    platform::ThreadWorkerAdapter executor(4);
+    std::array<int, 2> shots{}, hits{};
+    int opening = -1;
+    for (int tick = 0; tick < 2700; ++tick) {
+        const auto frame = take(session.step(executor));
+        for (const auto& event : frame.snapshot->combat_events()) {
+            const auto side = event.shooter == first ? 0U : event.shooter == second ? 1U : 2U;
+            if (side == 2U) continue;
+            if (event.kind == CombatEventKind::weapon_fired) { ++shots[side]; if (side == 0U && opening < 0) opening = tick; }
+            if (event.kind == CombatEventKind::projectile_hit) ++hits[side];
+        }
+    }
+    const auto lost = [&](const EntityId id) { return whole(100000).raw() - session.durability_state(id)->hull.raw(); };
+    installed_walker_steps(setup, content, executor); // before the walk-outs below put other units in this setup
+    // The original (debug build, Naboo) walked these straight back to these distances: the minimum, the target's half size on
+    // that side (an AT-AT side on, a Juggernaut end on) and the MPTL's braking. The order also deploys both launchers
+    // once they are out (LC-31).
+    struct WalkOut { const char* company; const char* target; std::int64_t start; double original; bool deploys; };
+    for (auto& health : content.durability.profiles) health.max_hull = whole(100000);
+    for (auto& row : content.land.companies) {
+        // The launcher alone, without its battery and spotters. AT-ATs are created at least two soft radii apart, farther
+        // than this order needs, so theirs is smaller here; the search reads the hard radius.
+        const auto armed = std::ranges::find_if(row.members, [&](const auto& member) {
+            const auto* gun = content.combat.find(member.type);
+            return (gun != nullptr && gun->min_attack_distance > Fixed{}) || member.type == skirmish::type_id("HAV_Juggernaut");
+        });
+        if (armed == row.members.end()) continue;
+        const auto kept = armed - row.members.begin();
+        row.members = {row.members[static_cast<std::size_t>(kept)]};
+        row.company.members = {row.company.members[static_cast<std::size_t>(kept)]};
+        if (row.members.front().type == skirmish::type_id("AT_AT_Walker")) row.members.front().locomotion.radius = whole(20);
+    }
+    const char* const walker = "Imperial_Heavy_Assault_Company";
+    const char* const juggernaut = "HAV_Juggernaut_Company";
+    for (const auto& run : {WalkOut{walker, walker, 80, 107.5, false}, WalkOut{"Imperial_Artillery_Corp", walker, 120, 237.5, true},
+             WalkOut{"Rebel_Artillery_Brigade", walker, 100, 220.6, true},
+             WalkOut{"Imperial_Artillery_Corp", juggernaut, 150, 250.4, true},
+             WalkOut{"Rebel_Artillery_Brigade", juggernaut, 150, 232.6, true}}) {
+        const bool end_on = run.target == juggernaut;
+        setup.units[0].type_id = skirmish::type_id(run.company); setup.units[0].rotation = {{}, {}, {}, whole(1)};
+        setup.units[1].type_id = skirmish::type_id(run.target); setup.units[1].position = {whole(600 + run.start), whole(640), {}};
+        setup.units[1].rotation = end_on ? sim::math::Quat{{}, {}, {}, whole(1)} : sim::math::Quat{{}, {}, half, half};
+        auto battle_out = take(TacticalSession::create(setup, content));
+        const auto mover = member_of(battle_out, 1), standing = member_of(battle_out, 2);
+        const auto body = [&] {
+            const auto members = battle_out.land_movement()->members();
+            return *std::ranges::find(members, mover, &LandMovingMember::object);
+        };
+        const auto away = [&] {
+            const auto a = battle_out.unit_state(mover)->position, b = battle_out.unit_state(standing)->position;
+            return std::pair{static_cast<double>(b.x.raw() - a.x.raw()) / Fixed::scale,
+                static_cast<double>(b.y.raw() - a.y.raw()) / Fixed::scale};
+        };
+        const auto from = away();
+        const auto real = [](const Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+        const auto* wall = content.combat.footprint(skirmish::type_id(end_on ? "HAV_Juggernaut" : "AT_AT_Walker"));
+        testing::require(wall != nullptr, "the stock target has a footprint");
+        must(battle_out.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        int ticks = 0;
+        for (; ticks < 2400 && body().state != LandWalkState::deployed; ++ticks) take(battle_out.step(executor));
+        const auto to = away();
+        std::cout << "stock " << run.company << " walk-out from " << run.target << ": from " << from.first << " to " << to.first
+                  << ", aside " << to.second
+                  << ", original " << run.original << ", state " << static_cast<int>(body().state) << " after " << ticks
+                  << "; half sizes " << real(body().hard_x) << 'x' << real(body().hard_y) << ", target " << real(wall->x_extent) << 'x'
+                  << real(wall->y_extent) << '\n';
+        expect(std::abs(from.first - static_cast<double>(run.start)) < 3, "the stock walk-out starts as close as the original's");
+        expect(std::abs(to.first - run.original) < 4 && std::abs(to.second) < 3,
+            "a stock unit walks straight back out of its minimum range, as far as the original");
+        expect(!run.deploys || body().state == LandWalkState::deployed, "a stock launcher deploys once it is out");
+    }
+    // The original (debug build, Naboo, 2026-12-25) with an Empire barracks 110 behind the launcher: it goes around the
+    // barracks, and stops by the AT-AT's front half size (49) although it stands more to its side.
+    struct Walled { const char* company; int start; double original; };
+    for (const auto& run : {Walled{"Imperial_Artillery_Corp", 120, 270.3}, Walled{"Rebel_Artillery_Brigade", 100, 251.6}}) {
+        const auto* barracks = content.combat.footprint(skirmish::type_id("E_Ground_Barracks"));
+        testing::require(barracks != nullptr, "the stock barracks has a footprint");
+        LandTerrainInput yard;
+        yard.width = 128; yard.height = 64; yard.spacing = whole(20);
+        yard.heights.resize(128 * 64); yard.surfaces.resize(128 * 64); yard.passability.assign(128 * 64, content.land.clear_bit);
+        yard.movement_masks.assign(masks.begin(), masks.end());
+        const auto building = std::ranges::find_if(built.content.land.occupations,
+            [](const auto& row) { return !row.primary_cells.empty() && row.primary_passability != 0; });
+        testing::require(building != built.content.land.occupations.end(), "the stock buildings block the ground");
+        const auto closed = building->primary_passability;
+        for (int row = 0; row < 64; ++row) for (int column = 0; column < 128; ++column)
+            if (std::abs(whole(column * 20 + 10 - 490).raw()) < barracks->x_extent.raw()
+                && std::abs(whole(row * 20 + 10 - 640).raw()) < barracks->y_extent.raw())
+                yard.passability[static_cast<std::size_t>(row * 128 + column)] = closed;
+        auto field = content;
+        field.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(yard))));
+        setup.units[0].type_id = skirmish::type_id(run.company); setup.units[0].rotation = {{}, {}, {}, whole(1)};
+        setup.units[1].type_id = skirmish::type_id(walker); setup.units[1].rotation = {{}, {}, half, half};
+        setup.units[1].position = {whole(600 + run.start), whole(640), {}};
+        auto around = take(TacticalSession::create(setup, field));
+        const auto mover = member_of(around, 1), standing = member_of(around, 2);
+        must(around.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        const auto offset = [&] {
+            const auto a = around.unit_state(mover)->position, b = around.unit_state(standing)->position;
+            return std::pair{static_cast<double>(a.x.raw() - b.x.raw()) / Fixed::scale, static_cast<double>(a.y.raw() - b.y.raw()) / Fixed::scale};
+        };
+        const auto from = offset();
+        for (int ticks = 0; ticks < 1500; ++ticks) take(around.step(executor));
+        const auto to = offset();
+        std::cout << "stock " << run.company << " around a barracks: from " << from.first << ',' << from.second << " to " << to.first << ','
+                  << to.second << ", away " << std::hypot(to.first, to.second) << ", original " << run.original << '\n';
+        expect(std::abs(std::hypot(to.first, to.second) - run.original) < 4,
+            "a stock launcher walks around a barracks behind it as far as the original");
+    }
+    // A heavy vehicle factory blocks the ground: an MPTL (minimum 200) counts from its centre, although its half sizes are more
+    // than 100. From inside the minimum it walks out first; beyond it, it deploys where it stands. One that a player raised
+    // during the battle has no ground row, and counts the same.
+    for (const bool raised : {false, true})
+    for (const char* const factory : {"R_Ground_Heavy_Vehicle_Factory", "E_Ground_Heavy_Vehicle_Factory"}) for (const int start : {166, 250}) {
+        const auto type = skirmish::type_id(factory);
+        auto yard = content;
+        if (raised) yard.land.point_objects = {type};
+        else {
+            yard.land.static_objects = {type};
+            LandOccupation occupation;
+            occupation.object = 2;
+            yard.land.occupations = {occupation};
+        }
+        setup.units[0].type_id = skirmish::type_id("Rebel_Artillery_Brigade"); setup.units[0].rotation = {{}, {}, {}, whole(1)};
+        setup.units[1].type_id = type; setup.units[1].position = {whole(600 + start), whole(640), {}};
+        setup.units[1].rotation = {{}, {}, {}, whole(1)};
+        auto siege = take(TacticalSession::create(setup, yard));
+        const auto mover = member_of(siege, 1);
+        const auto target = setup.units[1].position;
+        const auto away = [&] {
+            const auto at = siege.unit_state(mover)->position;
+            return std::hypot(static_cast<double>(target.x.raw() - at.x.raw()), static_cast<double>(target.y.raw() - at.y.raw())) / Fixed::scale;
+        };
+        const auto from = away();
+        must(siege.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        int fired = 0;
+        for (int tick = 0; tick < 1500; ++tick)
+            for (const auto& event : take(siege.step(executor)).snapshot->combat_events())
+                fired += event.kind == CombatEventKind::weapon_fired && event.shooter == mover;
+        const auto members = siege.land_movement()->members();
+        const auto state = std::ranges::find(members, mover, &LandMovingMember::object)->state;
+        std::cout << "stock MPTL at " << (raised ? "a raised " : "a starting ") << factory << ": from " << from << " to " << away() << ", state " << static_cast<int>(state)
+                  << ", " << fired << " shots\n";
+        expect(start == 250 ? std::abs(away() - from) < 0.1 : away() > 200 && away() < 206,
+            "a stock launcher counts its minimum from a building's centre");
+        expect(state == LandWalkState::deployed && fired > 0, "it deploys there and fires at the building");
+    }
+    // LC-31: the original (debug build, Naboo, 2026-12-26) walked an AT-AT 300 past an enemy 103 to its side. It took the enemy
+    // on a scan at rest, turned 153.6 degrees on the spot and fired 153 frames after it took it.
+    {
+        setup.units[0].type_id = setup.units[1].type_id = skirmish::type_id(walker);
+        setup.units[0].rotation = setup.units[1].rotation = {{}, {}, {}, whole(1)};
+        setup.units[1].position = {whole(700), whole(743), {}};
+        auto passing = take(TacticalSession::create(setup, content));
+        const auto mover = member_of(passing, 1), enemy = member_of(passing, 2);
+        const auto body = [&] {
+            const auto members = passing.land_movement()->members();
+            return *std::ranges::find(members, mover, &LandMovingMember::object);
+        };
+        must(passing.submit({{0, 1, 1}, {1}, MovePayload{{whole(900), whole(640), {}}}}));
+        int stopped = -1, held = -1, shot = -1;
+        for (int tick = 0; tick < 1200; ++tick) {
+            const auto before = body().position;
+            const auto frame = take(passing.step(executor));
+            if (body().position != before) stopped = -1;
+            else if (tick > 60 && stopped < 0) stopped = tick;
+            if (stopped >= 0 && held < 0 && passing.combat_state(mover)->attack_target == enemy) held = tick;
+            for (const auto& event : frame.snapshot->combat_events())
+                if (held >= 0 && shot < 0 && event.kind == CombatEventKind::weapon_fired && event.shooter == mover) shot = tick;
+        }
+        const auto at = passing.unit_state(mover)->position, to = passing.unit_state(enemy)->position;
+        const auto bearing = std::atan2(static_cast<double>(to.y.raw() - at.y.raw()), static_cast<double>(to.x.raw() - at.x.raw()))
+            * 180.0 / 3.14159265358979323846;
+        const auto off = std::remainder(bearing - static_cast<double>(body().facing.raw()) * 360.0 / Fixed::scale, 360.0);
+        std::cout << "stock AT-AT past an enemy: stops " << stopped << ", holds it " << held << ", fires " << shot << " (original +153), bearing "
+                  << bearing << " (original 153.6), ends " << off << " degrees off\n";
+        expect(held >= stopped && held <= stopped + 46, "a stock AT-AT takes the enemy it passed on its first scan at rest");
+        expect(std::abs(shot - held - 153) <= 15, "a stock AT-AT turns back and fires as soon as the original");
+        expect(std::abs(off) <= 10.01, "a stock AT-AT ends its turn facing the enemy");
+    }
+    std::cout << "stock AT-AT duel: shots " << shots[0] << '/' << shots[1] << " hits " << hits[0] << '/' << hits[1]
+              << " first shot " << opening << " damage " << lost(second) / Fixed::scale << '/' << lost(first) / Fixed::scale << '\n';
+    expect(opening > 0 && opening < 600, "a stock AT-AT ordered onto a target beside it turns and fires");
+    expect(hits[0] > shots[0] / 2 && hits[1] > shots[1] / 2 && lost(first) > 0 && lost(second) > 0, "stock AT-ATs hit each other");
+    expect(shots[0] > 110 && shots[1] > 110, "stock AT-ATs go on firing after their first energy pool");
+}
+
+void installed_drop_stance(const vfs::Vfs& filesystem) {
+    namespace anim = presentation::animation;
+    namespace clips = anim::clip_types;
+    const std::string base = "data/art/models/ev_at-at";
+    const auto model = take(assets::load_model(filesystem, base + ".alo"));
+    std::map<std::size_t, anim::Player> players;
+    for (const auto type : {clips::idle, clips::deploy, clips::rope_drop, clips::troopdrop, clips::rope_lift, clips::undeploy}) {
+        const auto clip = take(assets::load_animation(filesystem, base + "_" + std::string(anim::clip_type_names[type]) + "_00.ala"));
+        players.emplace(type, take(anim::Player::create(model, &clip)));
+    }
+    const auto stance = [&](std::size_t type, std::uint64_t frame) {
+        const auto& player = players.at(type);
+        const auto pose = take(player.sample_position(std::min<std::uint64_t>(frame, player.playable_frames() - 1), 1));
+        std::array<std::array<float, 3>, 8> result{};
+        std::size_t index = 0;
+        for (const auto* bone : {"B_Foot_L01", "B_Foot_R01", "B_Foot_L02", "B_Foot_R02",
+                                 "B_Leg_L01", "B_Leg_R01", "B_Leg_L02", "B_Leg_R02"}) {
+            const auto m = take(player.attachment(pose, bone, anim::AttachmentSpace::model)).column_major;
+            result[index++] = {m[12], -m[14], m[13]};
+        }
+        return result;
+    };
+    const auto idle = stance(clips::idle, 0), wide = stance(clips::rope_drop, 0);
+    expect(wide[1][1] < idle[1][1] - 12 && wide[3][1] > idle[3][1] + 13, "right feet open at both ends");
+    for (std::uint64_t tick = 0; tick < 335; ++tick) {
+        const auto [type, frame] = presentation::live::land_drop_pose(tick);
+        const auto actual = stance(type, frame);
+        const auto expected = tick < 91 ? stance(clips::deploy, tick) : tick < 245 ? wide
+            : stance(clips::undeploy, tick - 245);
+        for (std::size_t bone = 0; bone < actual.size(); ++bone)
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                expect(std::abs(actual[bone][axis] - expected[bone][axis]) < 0.02F,
+                    "all four legs and feet open, hold through the waves, then return to idle");
+    }
+    // Original samples 396-402, height above the planted body's origin.
+    const std::array heights{9.678F, 9.667F, 9.657F, 9.646F, 9.636F, 9.625F, 9.615F};
+    const auto& standing = players.at(clips::idle);
+    for (std::size_t tick = 0; tick < heights.size(); ++tick) {
+        const auto weight = anim::land_outgoing_weight(tick, presentation::live::land_drop_idle_blend_ticks, 0);
+        const auto pose = take(standing.sample_blend(tick, players.at(clips::undeploy), 89, 1, weight));
+        const auto foot = take(standing.attachment(pose, "B_Foot_R01", anim::AttachmentSpace::model));
+        expect(std::abs(foot.column_major[13] * 1.75F - heights[tick]) < 0.003F,
+            "right front foot settles over six ticks after pack-up");
+    }
+}
+
+// DG-13 on the stock data: every shielded unit and building of a real Underworld and Rebel start loses part of its shield and
+// gains its authored Shield_Refresh_Rate every ShieldRechargeIntervalInSecs (3 s, 90 frames).
+void installed_recharge(const std::filesystem::path& root) {
+    const auto built = stock_start(root, StockStart::shielded);
+    auto content = built.content;
+    for (auto& gun : content.combat.profiles) gun.weapons.clear();
+    auto session = take(TacticalSession::create(built.start.setup, content));
+    platform::ThreadWorkerAdapter executor(4);
+    struct Watched { const DurabilityProfile* health; Fixed before; std::vector<int> ticks; bool exact{true}; };
+    std::map<EntityId, Watched> watched;
+    std::uint32_t sequence = 1;
+    const auto first = take(session.step(executor));
+    for (const auto& body : first.snapshot->instances()) {
+        const auto state = session.durability_state(body.entity_id);
+        const auto* health = content.durability.find(body.type_id);
+        if (!state || !health || health->max_shields <= Fixed{}) continue;
+        watched.emplace(body.entity_id, Watched{health, {}, {}, true});
+        must(session.submit({{session.completed_tick(), 1, sequence++}, {body.entity_id},
+            DamagePayload{Fixed::from_raw(health->max_shields.raw() / 2)}}));
+    }
+    take(session.step(executor));
+    for (auto& [id, row] : watched) row.before = session.durability_state(id)->shields;
+    for (int tick = 0; tick < 460; ++tick) {
+        take(session.step(executor));
+        for (auto& [id, row] : watched) {
+            const auto now = session.durability_state(id)->shields;
+            if (now == row.before) continue;
+            const auto due = std::min(Fixed::from_raw(row.before.raw() + row.health->shield_refresh.raw()), row.health->max_shields);
+            row.exact = row.exact && now == due && (row.ticks.empty() || tick - row.ticks.back() == 90);
+            row.ticks.push_back(tick);
+            row.before = now;
+        }
+    }
+    std::map<TypeId, std::pair<int, const Watched*>> types;
+    bool all = true;
+    for (const auto& [id, row] : watched) {
+        auto& entry = types[row.health->type_id];
+        ++entry.first; entry.second = &row;
+        all = all && row.exact && row.ticks.size() >= 2 && row.ticks.front() < 90;
+    }
+    for (const auto& [type, entry] : types) std::cout << "stock shield recharge: type " << type << " x" << entry.first << " max "
+        << entry.second->health->max_shields.raw() / Fixed::scale << " gain " << entry.second->health->shield_refresh.raw() / Fixed::scale
+        << " recharges " << entry.second->ticks.size() << " in 460 ticks\n";
+    for (const auto* name : {"T2B_Tank", "MZ8_Pulse_Cannon_Tank", "MAL_Rocket_Vehicle"})
+        expect(types.contains(skirmish::type_id(name)), ("the stock start brings the shielded " + std::string(name)).c_str());
+    expect(all, "every stock land shield gains its Shield_Refresh_Rate every 90 frames");
+}
+
+// WLAB-35. In the Naboo recordings the point click is followed
+// by one ordinary movement sample before the new order takes effect.
+void installed_walking_barrage(TacticalSetup setup, TacticalContent content, const UnitState& scout) {
+    for (auto& row : content.land.companies) if (row.type == scout.type_id) {
+        row.members.resize(1);
+        row.company.members.resize(1);
+    }
+    for (auto& unit : setup.units) if (unit.entity_id == scout.entity_id) {
+        unit.position = {whole(1660), whole(3457), {}};
+        unit.rotation = sim::math::identity_quat();
+    }
+    const auto point = [&](int x) {
+        const auto y = whole(3457);
+        return sim::math::Vec3{whole(x), y, content.land_terrain->height_at(whole(x), y).value()};
+    };
+    sim::InlineExecutor serial;
+    struct Trial { unsigned click, plant; double coast; };
+    for (const auto& trial : {Trial{2, 2, 0.174}, Trial{8, 2, 0.696}, Trial{16, 2, 1.393}, Trial{21, 2, 1.828},
+            Trial{22, 28, 32.72}, Trial{23, 27, 30.94}, Trial{24, 26, 29.15},
+            Trial{30, 27, 30.94}, Trial{45, 26, 29.15}, Trial{60, 25, 27.37}}) {
+        auto session = take(TacticalSession::create(setup, content));
+        const auto shooter = member_of(session, scout.entity_id);
+        const auto members = session.land_movement()->members();
+        const auto found = std::ranges::find(members, shooter, &LandMovingMember::object);
+        testing::require(found != members.end(), "the Naboo scout has a walker");
+        const auto index = static_cast<std::size_t>(found - members.begin());
+        const auto body = [&]() -> const LandMovingMember& { return session.land_movement()->members()[index]; };
+        must(session.submit({{0, scout.owner, 1}, {scout.entity_id}, MovePayload{point(1820)}}));
+        for (unsigned tick = 0; tick < trial.click; ++tick) take(session.step(serial));
+        const auto origin = body().position;
+        must(session.submit({{trial.click + 1, scout.owner, 2}, {scout.entity_id},
+            AreaAbilityPayload{AbilityKind::barrage, point(1580)}}));
+        unsigned planted = 0, pivot = 0, first = 0, shots = 0;
+        auto previous = origin;
+        for (unsigned elapsed = 1; elapsed <= 360; ++elapsed) {
+            const auto frame = take(session.step(serial));
+            const auto& member = body();
+            if (!planted && member.position == previous) planted = elapsed;
+            if (!pivot && member.walker.pivot.clip) pivot = elapsed;
+            if (trial.plant == 2 && elapsed == 2)
+                expect(member.speed == Fixed{} && !member.walker.variant && member.transition_frame == Fixed{},
+                    "interrupting the start leaves no speed or clip to finish on the spot");
+            if (planted) expect(member.position == previous, "the scout stays planted through the rearward barrage");
+            else expect(member.position.x > previous.x && !member.walker.pivot.clip,
+                "every coast sample advances before the pivot");
+            previous = member.position;
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter
+                    || !(event.outcome & fired_barrage_shot)) continue;
+                expect(planted && !member.walker.variant && member.speed == Fixed{}, "no barrage shot on a moving foot");
+                if (!shots++) first = elapsed;
+            }
+            if (trial.click == 16 && (elapsed == 2 || elapsed == first))
+                session = restore(session, content, serial);
+        }
+        const auto coast = std::hypot(static_cast<double>(previous.x.raw() - origin.x.raw()),
+            static_cast<double>(previous.y.raw() - origin.y.raw())) / Fixed::scale;
+        std::cout << "AT-ST walking Barrage +" << trial.click << " coast=" << coast << " planted=+" << planted
+                  << " pivot=+" << pivot << " first=+" << first << " shots=" << shots << '\n';
+        if (trial.plant == 2) expect(pivot && pivot <= 8,
+            "a start interruption enters the pivot by the last observed first turn");
+        expect(planted == trial.plant && std::abs(coast - trial.coast) < 0.01,
+            "the scout reaches the recorded foot plant on the measured sample and within one hundredth of a unit");
+        expect(first && shots > 1, "the stock scout fires a sustained barrage after planting");
+    }
+    // WLAB-35, LC-29. A visible Naboo click 274 units ahead left 239.69
+    // units to the original mark at the first launch. Sample the body,
+    // independent of the path anchor and the scatter of individual shots.
+    const auto mark = point(1934);
+    {
+        // The same click as a Move runs straight through the Barrage braking region.
+        auto move = take(TacticalSession::create(setup, content));
+        const auto walker = member_of(move, scout.entity_id);
+        must(move.submit({{0, scout.owner, 1}, {scout.entity_id}, MovePayload{mark}}));
+        Fixed prior;
+        for (unsigned tick = 0; tick < 53; ++tick) {
+            take(move.step(serial));
+            const auto members = move.land_movement()->members();
+            const auto member = std::ranges::find(members, walker, &LandMovingMember::object);
+            testing::require(member != members.end(), "the moving scout is live");
+            expect(member->speed >= prior, "ordinary Move does not restart its acceleration at attack range");
+            prior = member->speed;
+        }
+        expect(prior > Fixed{}, "the ordinary Move control left its start");
+    }
+    auto approach = take(TacticalSession::create(setup, content));
+    const auto shooter = member_of(approach, scout.entity_id);
+    auto previous_x = whole(1660);
+    std::vector<double> steps;
+    must(approach.submit({{0, scout.owner, 1}, {scout.entity_id}, AreaAbilityPayload{AbilityKind::barrage, mark}}));
+    for (unsigned elapsed = 0; elapsed < 180; ++elapsed) {
+        const auto frame = take(approach.step(serial));
+        if (!elapsed) expect(frame.diagnostics.empty(), "the stock scout accepts a distant mark");
+        const auto members = approach.land_movement()->members();
+        const auto member = std::ranges::find(members, shooter, &LandMovingMember::object);
+        testing::require(member != members.end(), "the approaching scout is live");
+        const auto step = static_cast<double>(member->position.x.raw() - previous_x.raw()) / Fixed::scale;
+        if (step > 0 && steps.empty()) expect(elapsed == 2, "the scout starts two samples after the mark");
+        if (step > 0 || !steps.empty()) steps.push_back(step);
+        previous_x = member->position.x;
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter
+                || !(event.outcome & fired_barrage_shot)) continue;
+            const auto gap = std::hypot(static_cast<double>(mark.x.raw() - member->position.x.raw()),
+                static_cast<double>(mark.y.raw() - member->position.y.raw())) / Fixed::scale;
+            const auto state = approach.ability_state(shooter);
+            expect(state && std::any_of(state->slots.begin(), state->slots.end(),
+                [&](const auto& slot) { return slot.active && slot.position == mark; }),
+                "the walk preserves all three coordinates of the original barrage point");
+            std::cout << "AT-ST distant Barrage gap=" << gap << " first=+" << elapsed << " steps";
+            for (const auto travel : steps) std::cout << ' ' << travel;
+            std::cout << '\n';
+            testing::require(steps.size() >= 50, "the scout completes all four approaches");
+            std::size_t sample = 0;
+            for (const auto& [count, brake] : {std::pair{19, 1.583}, {14, 1.168}, {9, 0.733}, {5, 0.0}}) {
+                for (int n = 1; n <= count; ++n)
+                    expect(std::abs(steps[sample++] - n * 0.08704) < 0.002, "the start clip builds speed from rest");
+                if (brake > 0)
+                    expect(std::abs(steps[sample++] - brake) < 0.002, "one stop sample precedes each fresh approach");
+            }
+            expect(member->speed == Fixed{} && std::abs(gap - 239.62) < 0.01,
+                "the scout plants after 34.38 units on the axial mark");
+            expect(elapsed == 53, "the scout fires on the recorded sample");
+            return;
+        }
+        if (steps.size() == 20) approach = restore(approach, content, serial);
+    }
+    expect(false, "the stock scout walks into reach and fires");
+}
+
 int installed_walker() {
     const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
     if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
@@ -3059,6 +5581,10 @@ int installed_walker() {
     units::LoadInput load;
     load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem; load.model = cache.access().model;
     installed_turret_contact(load);
+    installed_scatter(load);
+    installed_duel(*root);
+    installed_drop_stance(filesystem);
+    installed_recharge(*root);
     std::set<std::string> requested;
     for (const auto& faction : discovered.factions) requested.insert(faction.forces.begin(), faction.forces.end());
     load.types.assign(requested.begin(), requested.end());
@@ -3098,6 +5624,7 @@ int installed_walker() {
     initial.free_garrisons.clear(); // two companies only: the start's free garrison names companies that are gone
     // The session wants the units in ascending entity ID order.
     std::sort(initial.units.begin(), initial.units.end(), [](const auto& a, const auto& b) { return a.entity_id < b.entity_id; });
+    installed_walking_barrage(initial, content, walker_unit);
     const sim::math::Vec3 target{Fixed::from_raw(walker_unit.position.x.raw() / 2 + witness_unit.position.x.raw() / 2),
         Fixed::from_raw(walker_unit.position.y.raw() / 2 + witness_unit.position.y.raw() / 2), {}};
     auto session = take(TacticalSession::create(initial, content));
@@ -3135,7 +5662,7 @@ int installed_walker() {
             const auto saved = lead.walker;
             auto peer = restore(session, content, executor);
             expect(peer.land_movement()->members()[lead_index].walker == saved,
-                "the stock walker retains its active stride through a section 28 save");
+                "the stock walker retains its active stride through a section 29 save");
             restored_stride = true;
         }
     }
@@ -3159,21 +5686,512 @@ int installed_walker() {
     return checks.finish();
 }
 
+// LC-29, WPJ-43: a grenade squad ordered onto a target 300 away. Its authored range is 240, but its arc reaches only 145 to a
+// target aimed at 30 above the ground: sqrt(1 - 2 * 30 / 178.6) of the 178.6 that 10 squared over 0.56 gives.
+void grenade_squad_walks_into_its_arc() {
+    auto input = scenario(false, 4);
+    for (auto& health : input.content.durability.profiles) health.max_hull = whole(100000);
+    for (auto& profile : input.content.combat.profiles) {
+        profile.max_attack_distance = whole(240);
+        profile.ranged_target_z_adjust = whole(30);
+        auto& weapon = profile.weapons.front();
+        weapon.range = whole(240);
+        weapon.fire_a = weapon.fire_b = {{}, {}, whole(14)}; // a hand above the ground, or the throw ends where it starts
+        weapon.shot->speed = whole(10);
+        FlightProfile grenade;
+        grenade.kind = FlightKind::grenade;
+        grenade.curve_distance = take(Fixed::from_ratio(56, 100));
+        weapon.shot->flight = grenade;
+    }
+    input.setup.units[1].position.x = whole(400);
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    const sim::InlineExecutor serial;
+    std::optional<double> thrown;
+    for (int tick = 0; tick < 900 && !thrown; ++tick) {
+        const auto output = take(session.step(serial));
+        const auto squads = session.land_movement()->squads();
+        const auto own = std::find_if(squads.begin(), squads.end(), [](const auto& row) { return row.object == 1; });
+        const auto other = std::find_if(squads.begin(), squads.end(), [](const auto& row) { return row.object == 2; });
+        testing::require(own != squads.end() && other != squads.end(), "both squads stand");
+        for (const auto& event : output.snapshot->combat_events())
+            if (event.kind == CombatEventKind::weapon_fired && session.unit_state(event.shooter)->owner == 1)
+                thrown = static_cast<double>(other->position.x.raw() - own->position.x.raw()) / static_cast<double>(Fixed::scale);
+    }
+    expect(thrown.has_value(), "LC-29: a grenade squad ordered onto a far target walks on until an arc reaches it, then throws");
+    if (thrown) std::cout << "grenade squad throws from " << *thrown << '\n';
+    expect(!thrown || (*thrown > 100 && *thrown < 146), "LC-29: it throws from where the arc reaches, inside its authored range");
+}
+
+// RFL-17, WDP-07: a stock MPTL fires at a Juggernaut on the ground of stock Naboo, placed and faced as in a recording of the
+// original (rig, 2026-12-23). The recording gives the torpedoes' muzzle points, their launch angle and how high they climb.
+// One stock launcher firing at one target on the Naboo map's ground, or on `ridge`'s own.
+struct TorpedoScene {
+    std::string_view name;
+    std::int64_t distance{330};
+    const char* shooter{"MPTL"};
+    std::size_t shots{9};
+    const char* target{"HAV_Juggernaut"};
+    bool deploy_first{true}, ridge{};
+    bool deploys{true}; // a stock launcher; infantry and turrets fire as they stand
+    bool holds_fire{};  // out of reach
+    // The recorded MPTL stood with its body turned away; only its turret faced the target.
+    std::int64_t hull_tenths{-1394}, stands_at{3400};
+    bool immobile{};       // a turret
+    double target_z{};     // where the original's target stood, when recorded
+    double speed{}, deceleration{}; // per second; else the scenario's
+    bool squad{};                   // the shooter walks as a squad
+    std::array<double, 2> from{}, to{}; // instead of stands_at and distance
+};
+struct Torpedo {
+    std::array<double, 3> origin{};
+    double pitch{}, top{};
+    std::array<double, 3> last{};
+    double stands_from_target{}; // at the end
+};
+
+int installed_artillery(const bool grenades) {
+    const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
+    if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
+    std::vector<vfs::MountSpec> mounts;
+    for (const auto* folder : {"corruption", "GameData"})
+        mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    const auto filesystem = take(vfs::Vfs::mount(mounts));
+    const auto loaded = take(data::load_catalog(filesystem, data::Profile::foc));
+    scene::VfsAssetCache cache(filesystem);
+    units::LoadInput load;
+    load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem; load.model = cache.access().model;
+    load.types = {"MPTL", "SPMAT_Walker", "Underworld_Merc", "Empire_Grenade_Mortar", "Hutt_Grenade_Mortar", "HAV_Juggernaut",
+        "E_Ground_Barracks"};
+    const auto tables = take(units::load_unit_tables(load));
+    const auto bindings = take(skirmish::build_land_bindings(tables, {}, take(skirmish::authored_land_content_inputs(tables))));
+
+    skirmish::Fixture fixture;
+    fixture.map = "data/art/maps/_mp_land_naboo.ted";
+    fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, true, {}}};
+    const auto start = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, {}));
+    // Only the ground matters here, so every movement class may stand anywhere.
+    constexpr auto anywhere = std::numeric_limits<std::uint32_t>::max();
+    const auto naboo = std::make_shared<const LandTerrain>(take(skirmish::load_land_terrain(start.map,
+        {{"walker", anywhere}, {"hover", anywhere}, {"infantry", anywhere}})));
+    // Flat ground with a bank 70 high from 90 to 150 in front of the launcher.
+    const auto bank = [&] {
+        LandTerrainInput input;
+        input.width = naboo->width(); input.height = naboo->height(); input.spacing = naboo->spacing();
+        input.movement_masks = {{"walker", anywhere}, {"hover", anywhere}, {"infantry", anywhere}};
+        for (std::uint32_t row = 0; row < input.height; ++row)
+            for (std::uint32_t column = 0; column < input.width; ++column) {
+                const auto x = input.spacing.raw() * column / Fixed::scale;
+                input.heights.push_back(whole(x >= 3490 && x <= 3550 ? 70 : 0));
+                input.surfaces.push_back(0);
+                input.passability.push_back(0);
+            }
+        return std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(input))));
+    }();
+
+    const auto fire = [&](const TorpedoScene& staged) {
+        const auto launcher = skirmish::type_id(staged.shooter);
+        const auto deployment = units::load_land_fire_deployment(load, *tables.find(staged.shooter));
+        testing::require(!staged.deploys || (deployment && deployment->clocks), "the stock launcher deploys");
+        auto input = scenario(true, 1);
+        auto& content = input.content;
+        const auto target = skirmish::type_id(staged.target);
+        content.land_terrain = staged.ridge ? bank : naboo;
+        content.combat = bindings.combat;
+        content.durability = bindings.durability;
+        for (auto& profile : content.combat.profiles) if (profile.type_id == target) profile.weapons.clear();
+        for (auto& profile : content.durability.profiles) if (profile.type_id == target) profile.max_hull = whole(100000);
+        content.land.companies.front().members.front().type = target;
+        content.land.companies.back().members.front().type = launcher;
+        // A stock launcher stands alone. Only an independent body deploys (WLAB-17).
+        content.land.companies.back().company.members.front().create_team = staged.squad;
+        const auto real = [](const double value) { return take(Fixed::from_ratio(std::llround(value * 100), 100)); };
+        if (staged.speed > 0) {
+            auto& walker = content.land.companies.back();
+            auto& steps = walker.members.front().locomotion;
+            steps.maximum_speed = real(staged.speed);
+            steps.acceleration = steps.deceleration = real(staged.deceleration);
+            walker.company.team_max_speed = walker.effective_team_max_speed = steps.maximum_speed;
+            walker.company.members.front().max_speed = steps.maximum_speed;
+        }
+        if (grenades && std::string_view(staged.target) == "HAV_Juggernaut") {
+            // LR13-13: its authored length and width lift it on a slope, so it stands where the original's did.
+            auto& body = content.land.companies.front().company;
+            body.members.front().locomotor = "WALK_LOCOMOTOR";
+            body.locomotion.resize(body.members.size());
+            body.locomotion.front().overall_length = whole(166);
+            body.locomotion.front().overall_width = whole(56);
+        }
+        if (staged.immobile) {
+            auto& gun = content.land.companies.back();
+            gun.company.team_max_speed = gun.effective_team_max_speed = Fixed{};
+            gun.company.members.front().max_speed = Fixed{};
+            gun.members.front().locomotion.maximum_speed = Fixed{};
+        }
+        if (staged.deploys) content.land.fire_deployments.insert_or_assign(launcher, *deployment);
+        content.land.ability_effects = make_land_ability_effects();
+        auto& actor = content.abilities.profiles.emplace_back();
+        actor.type_id = launcher;
+        auto& slot = actor.abilities.emplace_back();
+        slot.kind = AbilityKind::deploy;
+        slot.team = ability_kind_flags(slot.kind).team;
+        const auto place = [&](UnitState& unit, const std::int64_t x, const std::int64_t y) {
+            unit.position = {whole(x), whole(y), content.land_terrain->height_at(whole(x), whole(y)).value()};
+        };
+        place(input.setup.units[0], staged.stands_at, 2900);
+        place(input.setup.units[1], 3400 + staged.distance, 2900);
+        if (staged.from[0] > 0) for (const auto& [unit, at] : {std::pair{0U, staged.from}, std::pair{1U, staged.to}}) {
+            const auto x = real(at[0]), y = real(at[1]);
+            input.setup.units[unit].position = {x, y, content.land_terrain->height_at(x, y).value()};
+        }
+        input.setup.units[0].rotation = take(yaw_rotation(take(Fixed::from_ratio(staged.hull_tenths, 10))));
+
+        auto session = take(TacticalSession::create(input.setup, content));
+        const auto shooter = session.land_movement()->members().front().object;
+        if (staged.deploy_first) must(session.submit({{0, 1, 1}, {1}, AbilityPayload{AbilityKind::deploy, AbilityAction::activate}}));
+        must(session.submit({{1, 1, 2}, {1}, AttackPayload{2}}));
+        const auto number = [](const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+        std::map<std::uint64_t, Torpedo> torpedoes;
+        const sim::InlineExecutor serial;
+        const int limit = staged.holds_fire ? 300 : 1200;
+        if (staged.target_z > 0) {
+            take(session.step(serial));
+            const auto members = session.land_movement()->members();
+            const auto body = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object != shooter; });
+            testing::require(body != members.end(), "the target stands on the field");
+            const auto z = number(session.unit_state(body->object)->position.z);
+            std::cout << staged.name << ' ' << staged.distance << ": target at height " << z << '\n';
+            expect(std::abs(z - staged.target_z) < 1.5, "LR13-13: the target stands as high as the original's");
+        }
+        for (int tick = 0; tick < limit && (staged.holds_fire || torpedoes.size() < staged.shots || !session.projectiles().empty()); ++tick) {
+            take(session.step(serial));
+            for (const auto& shot : session.projectiles()) {
+                if (shot.shooter != shooter || (torpedoes.size() == staged.shots && !torpedoes.contains(shot.id))) continue;
+                const std::array<double, 3> at{number(shot.position.x), number(shot.position.y), number(shot.position.z)};
+                auto [entry, fresh] = torpedoes.try_emplace(shot.id);
+                auto& row = entry->second;
+                if (fresh) {
+                    row.origin = at;
+                    row.pitch = std::atan2(number(shot.step.z), std::hypot(number(shot.step.x), number(shot.step.y))) * 57.29577951308232;
+                }
+                row.top = std::max(row.top, at[2]);
+                row.last = at;
+            }
+        }
+        if (staged.holds_fire) return torpedoes;
+        testing::require(torpedoes.size() == staged.shots, std::string(staged.name) + ": the stock launcher fires its volley, not "
+            + std::to_string(torpedoes.size()));
+        std::cout << staged.name << '\n';
+        {
+            const auto squad = [&](const std::uint64_t object) {
+                const auto squads = session.land_movement()->squads();
+                return *std::find_if(squads.begin(), squads.end(), [&](const auto& row) { return row.object == object; });
+            };
+            // A squad throws while it still brakes, and a near grenade lands before it stands.
+            for (int tick = 0; tick < 60 && squad(1).speed > Fixed{}; ++tick) take(session.step(serial));
+            expect(squad(1).speed == Fixed{}, "the shooter stands before its place is measured");
+            const auto own = squad(1).position, other = squad(2).position;
+            for (auto& [id, row] : torpedoes)
+                row.stands_from_target = std::hypot(number(own.x) - number(other.x), number(own.y) - number(other.y));
+        }
+        for (const auto& [id, row] : torpedoes)
+            std::cout << id << ": (" << row.origin[0] << ' ' << row.origin[1] << ' ' << row.origin[2] << ") pitch " << row.pitch
+                      << " top " << row.top << " end (" << row.last[0] << ' ' << row.last[1] << ' ' << row.last[2] << ")\n";
+        return torpedoes;
+    };
+
+    if (grenades) {
+        // A recording of the original (test laptop, 2026-12-23) traced a mercenary squad 130 before a Juggernaut on this ground. Its
+        // grenades fall 0.56 per frame squared, leave 13.7 above the ground at 62 to 69 degrees and peak 83 to 91 above it.
+        for (const auto& [id, row] : fire({.name = "mercenary", .distance = 130, .shooter = "Underworld_Merc", .shots = 1,
+                 .deploy_first = false, .deploys = false, .hull_tenths = 0})) {
+            const auto height = naboo->height_at(whole(3400), whole(2900)).value();
+            const auto ground = static_cast<double>(height.raw()) / static_cast<double>(Fixed::scale);
+            expect(std::abs(row.origin[2] - ground - 13.7) < 2, "WPJ-43: a mercenary's grenade leaves the original's height");
+            expect(row.pitch > 60 && row.pitch < 71, "WPJ-43: a mercenary's grenade leaves on the original's steep arc");
+            expect(row.top - ground > 80 && row.top - ground < 94, "WPJ-43: a mercenary's grenade climbs to the original's height");
+        }
+        // Recorded the same way (GTX rig and test laptop, 2026-12-23): at 170 the Empire's mortar fires from 52.1 at 63.5 degrees, which
+        // half a frame of gravity makes 62.8, and peaks at 146.6. At 200 the target stands 10 higher and the mortar stays silent.
+        for (const auto& [id, row] : fire({.name = "mortar", .distance = 170, .shooter = "Empire_Grenade_Mortar", .shots = 4,
+                 .deploy_first = false, .deploys = false, .hull_tenths = 0, .immobile = true})) {
+            expect(std::abs(row.origin[0] - 3401.2) < 2 && std::abs(row.origin[2] - 52.1) < 2,
+                "LC-32: the mortar's raised barrel puts its grenade at the original's muzzle point");
+            expect(std::abs(row.pitch - 62.8) < 1.5, "WPJ-43: the mortar's grenade leaves at the original's angle");
+            expect(std::abs(row.top - 146.6) < 4, "WPJ-43: the mortar's grenade climbs to the original's height");
+        }
+        // LC-29: every placement of the two mortars recorded in the original (GTX rig and test laptop, 2026-12-23), east up the slope and
+        // west on level ground. The reach is the arc's from where the mortar stands, not from its raised muzzle.
+        struct Placement { const char* shooter; std::int64_t distance; double target_z; bool fires; };
+        for (const auto& [mortar, distance, target_z, fires] : {
+                 Placement{"Hutt_Grenade_Mortar", 120, 40.0, true}, Placement{"Hutt_Grenade_Mortar", 130, 43.8, true},
+                 Placement{"Hutt_Grenade_Mortar", 140, 47.5, false}, Placement{"Hutt_Grenade_Mortar", 150, 51.1, false},
+                 Placement{"Empire_Grenade_Mortar", 170, 58.0, true}, Placement{"Empire_Grenade_Mortar", 180, 61.1, false},
+                 Placement{"Empire_Grenade_Mortar", 185, 62.9, false}, Placement{"Empire_Grenade_Mortar", 190, 64.6, false},
+                 Placement{"Empire_Grenade_Mortar", 200, 67.9, false}, Placement{"Empire_Grenade_Mortar", -200, 35.0, true},
+                 Placement{"Empire_Grenade_Mortar", -215, 35.0, false}, Placement{"Empire_Grenade_Mortar", -230, 35.0, false}}) {
+            const bool fired = !fire({.name = mortar, .distance = distance, .shooter = mortar, .shots = 1, .deploy_first = false,
+                .deploys = false, .holds_fire = true, .hull_tenths = distance < 0 ? 1800 : 0, .immobile = true, .target_z = target_z}).empty();
+            expect(fired == fires, (std::string("LC-29: ") + mortar + " at " + std::to_string(distance)
+                + (fires ? " fires" : " stays silent") + ", as in the original").c_str());
+        }
+        // WPJ-43, LC-32: a recording of the original (test laptop, 2026-12-23) traced six shells of a stock SPMA-T. Each lies on one
+        // parabola per placement: thrown at 60.7 degrees, at 24 or 19.2 per frame, which half a frame of gravity makes 59.7
+        // and 59.4 over the first step. The near walker had turned round and stepped back 14 units before it fired.
+        struct Recorded { TorpedoScene staged; std::array<double, 3> muzzle{}; double pitch{}, top{}; };
+        for (const auto& [staged, muzzle, pitch, top] : {
+                 Recorded{{.name = "SPMA-T recorded", .shooter = "SPMAT_Walker", .shots = 2, .hull_tenths = 0}, {3417, 2901, 128}, 59.7, 262},
+                 Recorded{{.name = "SPMA-T recorded near", .distance = 240, .shooter = "SPMAT_Walker", .shots = 2, .hull_tenths = 1800,
+                     .stands_at = 3386}, {3435, 2900, 128}, 59.4, 213}}) {
+            for (const auto& [id, row] : fire(staged)) {
+                expect(std::hypot(row.origin[0] - muzzle[0], row.origin[1] - muzzle[1], row.origin[2] - muzzle[2]) < 2.5,
+                    "LC-32: the SPMA-T's raised barrel puts its shell at the original's muzzle point");
+                expect(std::abs(row.pitch - pitch) < 1, "WPJ-43: the shell leaves at the original's angle");
+                expect(std::abs(row.top - top) < 3, "WPJ-43: the shell climbs to the original's height");
+            }
+        }
+        // A capture of the original (GTX rig, 2026-12-24): ordered to attack at this distance and nothing else, the walker deploys
+        // at once and fires about three seconds later, small guns or not.
+        for (const auto& [id, row] : fire({.name = "SPMA-T with an attack order alone", .shooter = "SPMAT_Walker", .shots = 2,
+                 .deploy_first = false, .hull_tenths = 0}))
+            expect(std::abs(row.pitch - 59.7) < 1, "WLAB-17: an attack order in range deploys the SPMA-T, and it fires its shells");
+        // Its two shells rise steeply and fall on the target, at every distance it may fire from.
+        for (const TorpedoScene& staged : {
+                 TorpedoScene{.name = "SPMA-T far", .distance = 450, .shooter = "SPMAT_Walker", .shots = 2, .hull_tenths = 0},
+                 TorpedoScene{.name = "SPMA-T facing away", .shooter = "SPMAT_Walker", .shots = 2},
+                 TorpedoScene{.name = "SPMA-T at a building", .shooter = "SPMAT_Walker", .shots = 2, .target = "E_Ground_Barracks",
+                     .hull_tenths = 0},
+                 TorpedoScene{.name = "SPMA-T behind a bank", .shooter = "SPMAT_Walker", .shots = 2, .ridge = true, .hull_tenths = 0}}) {
+            const auto check = [&](const bool ok, const std::string_view rule) {
+                expect(ok, (std::string(staged.name) + ": " + std::string(rule)).c_str());
+            };
+            for (const auto& [id, row] : fire(staged)) {
+                const auto distance = static_cast<double>(staged.distance);
+                check(row.pitch > 40, "the shell leaves on the steep arc");
+                check(row.top - row.origin[2] > 0.25 * distance, "the shell climbs an arc that fits the distance");
+                check(row.last[2] < row.top - 0.15 * distance, "the shell comes down again");
+                check(std::abs(row.last[0] - 3400 - distance) < 110 && row.last[0] > 3400 + 0.5 * distance,
+                    "the shell ends at its target, not beside the walker");
+            }
+        }
+        // LC-29: two captures of the original (test laptop, 2026-12-24) ordered units onto a Juggernaut out of their arc's reach. Each
+        // walked until the first frame in which its arc reached. An SPMA-T stood at once: it walked from 505.9 to 478.5, its
+        // reach there is 479.5, and its authored one is 500.
+        for (const auto& [id, row] : fire({.name = "SPMA-T beyond its arc", .distance = 480, .shooter = "SPMAT_Walker", .shots = 2,
+                 .deploy_first = false, .hull_tenths = 0, .stands_at = 3374, .target_z = 70.9, .speed = 27.9, .deceleration = 837})) {
+            std::cout << "walked to " << row.stands_from_target << '\n';
+            expect(std::abs(row.stands_from_target - 478.5) < 1.5, "LC-29: a walker stops where its arc first reaches, as in the original");
+        }
+        // A mercenary squad brakes from there, over 11 at its 1.55 per frame. Its authored 240 plays no part. Recorded on level
+        // ground (ten walks, 133.8 to 135.9) and at four places on the slope. A sixth walk, from 600 along y 2900, ended at 81
+        // because an enemy base shield stood between. Land battles here have none yet; that case belongs to #11892.
+        struct Walk { std::array<double, 2> from, to; double target_z, stands; };
+        for (const auto& [from, to, target_z, stands] : {Walk{{3400, 2900}, {3100, 2900}, 35.0, 135.0},
+                 Walk{{3400, 2900}, {3700, 2900}, 75.95, 104.9}, Walk{{3437.52, 2760}, {3700, 2760}, 77.13, 86.3},
+                 Walk{{3400, 3040}, {3700, 3040}, 75.38, 115.9}, Walk{{3475.04, 2760}, {3818.16, 2793.35}, 75.15, 127.8}})
+            for (const auto& [id, row] : fire({.name = "mercenary ordered from afar", .shooter = "Underworld_Merc", .shots = 1,
+                     .deploy_first = false, .deploys = false, .hull_tenths = to[0] < from[0] ? 1800 : 0, .target_z = target_z,
+                     .speed = 46.5, .deceleration = 97.65, .squad = true, .from = from, .to = to})) {
+                std::cout << "walked to " << row.stands_from_target << ", recorded " << stands << '\n';
+                expect(std::abs(row.stands_from_target - stands) < 2,
+                    ("LC-29: a mercenary squad brakes once its arc reaches and stands at the recorded " + std::to_string(stands)).c_str());
+            }
+        return checks.finish();
+    }
+    const auto recorded_shots = fire({.name = "recorded"});
+    // Muzzle points the recording caught on the frame of the shot, to a tenth of a unit.
+    constexpr std::array<std::array<double, 3>, 7> recorded{{{3428.6, 2918.2, 69.6}, {3428.8, 2912.7, 69.9}, {3428.8, 2907.4, 69.9},
+        {3428.0, 2896.4, 69.6}, {3427.8, 2910.6, 71.5}, {3427.6, 2904.0, 71.4}, {3427.2, 2899.0, 71.3}}};
+    for (const auto& point : recorded)
+        expect(std::any_of(recorded_shots.begin(), recorded_shots.end(), [&](const auto& entry) {
+            const auto& at = entry.second.origin;
+            return std::hypot(at[0] - point[0], at[1] - point[1], at[2] - point[2]) < 1.0;
+        }), "WDP-07: a deployed launcher's torpedoes leave the original's muzzle points");
+    for (const auto& [id, row] : recorded_shots) {
+        // Recorded: 27.9 to 30.2 degrees over a tenth of a second, tops 134 to 155.
+        expect(row.pitch > 27.5 && row.pitch < 30.5, "RFL-15: the torpedo leaves along its deployed tube");
+        expect(row.top > 130 && row.top < 162, "RFL-17: the torpedo climbs to the original's height before it falls");
+        expect(row.last[0] > 3640 && row.last[2] < row.top - 10, "RFL-17: the torpedo falls onto its target");
+    }
+    // The arc holds for every placement a player meets: it climbs first, passes what stands before the launcher and comes
+    // down at the target, never beside the launcher.
+    for (const TorpedoScene& staged : {TorpedoScene{.name = "near", .distance = 215}, TorpedoScene{.name = "far", .distance = 480},
+             TorpedoScene{.name = "attack order without a deploy order", .deploy_first = false},
+             TorpedoScene{.name = "building", .target = "E_Ground_Barracks"}, TorpedoScene{.name = "bank before the launcher", .ridge = true}}) {
+        const auto check = [&](const bool ok, const std::string_view rule) {
+            expect(ok, (std::string(staged.name) + ": " + std::string(rule)).c_str());
+        };
+        for (const auto& [id, row] : fire(staged)) {
+            const auto distance = static_cast<double>(staged.distance);
+            check(row.pitch > 15, "the torpedo leaves steeply along its deployed tube");
+            check(row.top - row.origin[2] > 0.15 * distance, "the torpedo climbs an arc that fits the distance");
+            // Its last frame before the hit. A near torpedo meets the tall Juggernaut early in its fall.
+            check(row.last[2] < row.top - 0.03 * distance, "the torpedo comes down again");
+            check(std::abs(row.last[0] - 3400 - distance) < 110 && row.last[0] > 3400 + 0.5 * distance,
+                "the torpedo ends at its target, not beside the launcher");
+        }
+    }
+    return checks.finish();
+}
+
+// WLAB-39 to WLAB-41, WPJ-44: stock sticky and remote bombs are thrown, stick where they land and go off on time.
+int installed_thrown_bombs() {
+    const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
+    if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
+    std::vector<vfs::MountSpec> mounts;
+    for (const auto* folder : {"corruption", "GameData"})
+        mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+    const auto filesystem = take(vfs::Vfs::mount(mounts));
+    const auto loaded = take(data::load_catalog(filesystem, data::Profile::foc));
+    scene::VfsAssetCache cache(filesystem);
+    units::LoadInput load;
+    load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem; load.model = cache.access().model;
+    load.types = {"Rebel_Infiltrator", "Underworld_Saboteur", "HAV_Juggernaut"};
+    const auto tables = take(units::load_unit_tables(load));
+    const auto bindings = take(skirmish::build_land_bindings(tables, {}, take(skirmish::authored_land_content_inputs(tables))));
+    const auto abilities = take(units::land_ability_table(tables));
+    const auto number = [](const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+
+    struct Scene {
+        std::string_view name, thrower;
+        AbilityKind kind;
+        std::int64_t distance;
+        bool host_moves;
+    };
+    // The original threw at a Juggernaut 80 away, 5 past the Infiltrator's maximum range: the range reaches to the target's edge.
+    for (const Scene& staged : {Scene{"sticky", "Rebel_Infiltrator", AbilityKind::sticky_bomb, 80, false},
+             Scene{"sticky on a moving host", "Rebel_Infiltrator", AbilityKind::sticky_bomb, 80, true},
+             Scene{"remote", "Underworld_Saboteur", AbilityKind::place_remote_bomb, 110, false}}) {
+        const auto check = [&](const bool ok, const std::string_view rule) {
+            expect(ok, (std::string(staged.name) + ": " + std::string(rule)).c_str());
+        };
+        const bool remote = staged.kind == AbilityKind::place_remote_bomb;
+        const auto thrower = skirmish::type_id(staged.thrower);
+        const auto host = skirmish::type_id("HAV_Juggernaut");
+        auto input = scenario(true, 1);
+        auto& content = input.content;
+        content.combat = bindings.combat;
+        content.durability = bindings.durability;
+        for (auto& profile : content.combat.profiles) profile.weapons.clear(); // only the bombs fly
+        for (auto& profile : content.durability.profiles) if (profile.type_id == host) profile.max_hull = whole(100000);
+        content.land.companies.front().members.front().type = host;
+        content.land.companies.back().members.front().type = thrower;
+        content.land.companies.back().company.members.front().create_team = false;
+        content.land.ability_effects = make_land_ability_effects();
+        const auto* row = abilities.find(thrower);
+        const auto slot = row ? ability_slot(*row, staged.kind) : std::nullopt;
+        testing::require(slot && row->abilities[*slot].land_payload, "the stock thrower holds its bomb");
+        content.abilities.profiles = {*row};
+        const auto& payload = *row->abilities[*slot].land_payload;
+        input.setup.units[0].position = {whole(100), whole(150), {}};
+        input.setup.units[1].position = {whole(100 + staged.distance), whole(150), {}};
+
+        auto session = take(TacticalSession::create(input.setup, content));
+        EntityId target{};
+        for (const auto& unit : session.snapshot()->instances()) if (unit.type_id == host) target = unit.entity_id;
+        testing::require(target != invalid_entity_id, "the stock host stands");
+        const sim::InlineExecutor serial;
+        AbilityPayload order{staged.kind, AbilityAction::activate};
+        order.target = target;
+        must(session.submit({{0, 1, 1}, {1}, order}));
+        std::optional<std::uint64_t> thrown, still, gone, detonated;
+        sim::math::Vec3 hand{}, last{}, held{}, carried{};
+        double top{};
+        bool stays = true, untouched = true;
+        const auto hull = session.durability_state(target)->hull;
+        for (int step = 0; step < 700 && !gone; ++step) {
+            take(session.step(serial));
+            const auto tick = session.completed_tick();
+            const auto shots = session.projectiles();
+            const auto at = session.unit_state(target)->position;
+            if (shots.empty()) {
+                if (thrown) gone = tick;
+                continue;
+            }
+            const auto& bomb = shots.front();
+            if (!thrown) { thrown = tick; hand = bomb.position; }
+            else if (!still && bomb.step == sim::math::Vec3{}) {
+                still = tick; held = bomb.position; carried = at;
+                if (staged.host_moves) must(session.submit({{tick, 2, 1}, {2}, MovePayload{{whole(400), whole(300), {}}}}));
+            } else if (still && !staged.host_moves) stays = stays && bomb.position == held;
+            top = std::max(top, number(bomb.position.z));
+            last = bomb.position;
+            untouched = untouched && session.durability_state(target)->hull == hull;
+            if (remote && still && !detonated && tick >= *still + 300) {
+                must(session.submit({{tick, 1, 2}, {1}, AbilityPayload{AbilityKind::detonate_remote_bomb, AbilityAction::activate}}));
+                detonated = tick;
+            }
+        }
+        check(thrown.has_value(), "the bomb is thrown");
+        if (!thrown) continue;
+        std::cout << staged.name << ": thrown at " << *thrown << " from (" << number(hand.x) << ' ' << number(hand.y) << ' '
+                  << number(hand.z) << ") top " << top << " still at " << still.value_or(0) << " (" << number(held.x) << ' '
+                  << number(held.y) << ' ' << number(held.z) << ") gone at " << gone.value_or(0) << '\n';
+        check(*thrown >= payload.delay && *thrown <= payload.delay + 3U, "the bomb leaves the hand at the toss clip's spawn frame");
+        check(std::hypot(number(hand.x) - 100, number(hand.y) - 150) < 15 && number(hand.z) > 2, "the bomb leaves the thrower's hand");
+        check(top > number(hand.z) + 5, "the bomb climbs an arc");
+        if (remote) {
+            // Recorded in the original (GTX rig, 2026-12-23), placed the same way: two bombs leave a point 8 to 10 ahead, 2 to the
+            // side and 10 to 12 up, and climb to 81 and 83 above the thrower's ground.
+            check(std::abs(number(hand.x) - 109) < 2 && std::abs(number(hand.y) - 148) < 2 && std::abs(number(hand.z) - 11) < 2,
+                "the bomb leaves the original's point");
+            check(top > 77 && top < 87, "the bomb climbs to the original's height");
+        }
+        check(still.has_value() && gone.has_value(), "the bomb sticks where it lands and then goes off");
+        if (!still || !gone) continue;
+        check(stays && untouched, "a stuck bomb stays put and harmless until it goes off");
+        if (staged.host_moves) {
+            const auto end = session.unit_state(target)->position;
+            check(std::hypot(number(end.x) - number(carried.x), number(end.y) - number(carried.y)) > 20, "the host drives off");
+            check(std::hypot(number(last.x) - number(end.x), number(last.y) - number(end.y))
+                < std::hypot(number(held.x) - number(carried.x), number(held.y) - number(carried.y)) + 5, "the bomb rides on its host");
+        }
+        if (remote) check(detonated && *gone <= *detonated + 2, "a remote bomb waits for its order");
+        else check(payload.fuse > 0 && *gone >= *thrown + payload.fuse && *gone <= *thrown + payload.fuse + 2,
+            "the fuse runs from the throw");
+        take(session.step(serial));
+        check(session.durability_state(target)->hull < hull, "the bomb harms its host");
+    }
+    return checks.finish();
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--installed-bombs") return installed_thrown_bombs();
+        if (argc == 2 && std::string_view(argv[1]) == "--installed-torpedo") return installed_artillery(false);
+        if (argc == 2 && std::string_view(argv[1]) == "--installed-grenade") return installed_artillery(true);
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
         if (argc == 2 && std::string_view(argv[1]) == "--installed-walker") return installed_walker();
         if (argc == 2 && std::string_view(argv[1]) == "--stress") return stress();
+        captured_duel();
+        melee_clash();
         material_cover();
         research_impacts();
+        weather_effects();
         surface_turns();
         battle_switches();
         land_reflect_impacts();
         land_projectile_defences();
         land_permanent_swap_fire();
         land_targeted_fire(false);
+        land_targeted_fire(false, true);
         land_targeted_fire(true);
+        maximum_firepower_follows_squad();
+        land_barrage_turret_crossing();
+        land_barrage_redirect(BarrageStart::first_step);
+        land_barrage_redirect(BarrageStart::full_speed);
+        land_barrage_redirect(BarrageStart::engaged);
+        land_barrage_redirect(BarrageStart::out_of_range);
+        land_barrage_pivot();
+        land_barrage_pivot(true);
+        land_barrage_pivot(true, true);
+        land_barrage_pulses(BarrageSpread::ability, false);
+        land_barrage_pulses(BarrageSpread::unit, false);
+        land_barrage_pulses(BarrageSpread::projectile, false);
+        land_barrage_pulses(BarrageSpread::absent, true);
         land_flare_discharge();
+        land_flare_depletion();
+        grenade_squad_walks_into_its_arc();
         terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

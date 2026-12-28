@@ -40,7 +40,20 @@
 
 namespace eawr::sim::tactical {
 
-LiveUnit TacticalSession::Impl::live_at(const EntityId id, const entt::entity handle) const {
+namespace {
+
+// A copy of a stored component. `kept` lends the memory of its lists; none of its values survive.
+template <typename Value>
+[[nodiscard]] std::optional<Value> copied(const Value* source, std::optional<Value>* const kept) {
+    if (source == nullptr) return std::nullopt;
+    if (kept == nullptr || !*kept) return *source;
+    **kept = *source;
+    return std::move(*kept);
+}
+
+} // namespace
+
+LiveUnit TacticalSession::Impl::live_at(const EntityId id, const entt::entity handle, LiveUnit* const kept) const {
         const auto& identity = registry.get<Identity>(handle);
         const auto& placement = registry.get<Placement>(handle);
         const auto* health = registry.try_get<Health>(handle);
@@ -74,13 +87,13 @@ LiveUnit TacticalSession::Impl::live_at(const EntityId id, const entt::entity ha
                 identity.controller_seat,
                 identity.control,
             },
-            health != nullptr ? std::optional(health->value) : std::nullopt,
-            moving != nullptr ? std::optional(moving->value) : std::nullopt,
+            copied(health != nullptr ? &health->value : nullptr, kept != nullptr ? &kept->durability : nullptr),
+            copied(moving != nullptr ? &moving->value : nullptr, kept != nullptr ? &kept->motion : nullptr),
             moving != nullptr ? moving->speed : math::Fixed{},
             moving != nullptr ? moving->roll : math::Fixed{},
-            fighting != nullptr ? std::optional(fighting->value) : std::nullopt,
+            copied(fighting != nullptr ? &fighting->value : nullptr, kept != nullptr ? &kept->combat : nullptr),
             waiting != nullptr ? std::optional(waiting->value) : std::nullopt,
-            able != nullptr ? std::optional(able->value) : std::nullopt,
+            copied(able != nullptr ? &able->value : nullptr, kept != nullptr ? &kept->abilities : nullptr),
             approaching != nullptr ? std::optional(approaching->value) : std::nullopt,
             stunned != nullptr ? std::optional(stunned->value) : std::nullopt,
             vulnerable != nullptr ? std::optional(vulnerable->until) : std::nullopt,
@@ -98,7 +111,7 @@ LiveUnit TacticalSession::Impl::live_at(const EntityId id, const entt::entity ha
         result.script_invulnerable = registry.all_of<ScriptInvulnerable>(handle);
         result.hold_fire = registry.all_of<HoldFire>(handle);
         result.suspended_locomotor = registry.all_of<SuspendedLocomotor>(handle);
-        if (const auto* route = registry.try_get<Waypoints>(handle)) result.waypoints = route->value;
+        if (const auto* route = registry.try_get<Waypoints>(handle)) result.waypoints = copied(&route->value, kept != nullptr ? &kept->waypoints : nullptr);
         if (const auto* history = registry.try_get<PositionHistoryComponent>(handle)) result.position_history = history->value;
         return result;
     }
@@ -261,7 +274,7 @@ void settle_component(Storage& storage, const entt::entity handle, std::optional
     }
     auto& current = storage.get(handle);
     if (current.value != *value) {
-        current.value = std::move(*value);
+        std::swap(current.value, *value); // the unit keeps the old value's memory for the next gather
         ++writes;
     }
 }
@@ -370,7 +383,10 @@ core::Result<void> TacticalSession::Impl::commit_units(std::vector<LiveUnit>& un
                     mask |= commit_motion;
                 } else if (auto& current = motion_storage.get(handle);
                     current.value != *unit.motion || current.speed != unit.speed || current.roll != unit.roll) {
-                    current = {std::move(*unit.motion), unit.speed, unit.roll}; ++part.writes;
+                    std::swap(current.value, *unit.motion);
+                    current.speed = unit.speed;
+                    current.roll = unit.roll;
+                    ++part.writes;
                 }
                 settle_component(combat_storage, handle, unit.combat, part.writes, mask, commit_combat);
                 settle_component(waiting_storage, handle, unit.formation, part.writes, mask, commit_waiting);

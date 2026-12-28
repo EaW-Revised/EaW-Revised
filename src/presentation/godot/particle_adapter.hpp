@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
@@ -71,6 +72,8 @@ public:
     // empty draw RIDs and active membership. Runtime instances retain ordinary
     // creation order. Oversized/refused plans fall back.
     [[nodiscard]] bool prewarm_emitter(const particles::EmitterRenderPlan& plan);
+    // Use the same admission and material route without allocating an emitter ID or draw instance.
+    [[nodiscard]] bool prewarm_resources(const particles::EmitterRenderPlan& plan);
     // Load-only diagnostic: preserve the warmed shader/texture references and
     // allocation order, but remove every retained warm Emitter record.
     void retain_prewarm_cache_only();
@@ -108,6 +111,8 @@ public:
     [[nodiscard]] std::size_t prewarmed_emitters() const noexcept;
     [[nodiscard]] std::uint64_t prewarmed_texture_bytes() const noexcept;
     void prepare_emitter(std::uint64_t resource, const particles::VertexStream& stream) override;
+    // A transparent non-fog emitter owns no material, mesh or instance until its first nonempty submission.
+    // An opaque one owns the three ids from its spawn (opaque draws may sort by them) and an empty material.
     // Empty submissions retire per-emitter RIDs and packing buffers. The logical
     // handle/plan survive; the next nonempty submission recreates synchronously,
     // once, in caller order, before that same stream is made visible. Shared
@@ -118,8 +123,8 @@ public:
     void update_emitter(std::uint64_t resource, const particles::VertexStream& stream) override;
     void empty_emitter(std::uint64_t resource, bool terminal) override;
     void destroy_emitter(std::uint64_t resource) override;
-    // Battle backends may retain retired transparent non-fog emitters hidden, bounded by
-    // entry and charged GPU-byte caps. Disable to drain before explicit teardown.
+    // Battle backends may retain the draws of retired and empty transparent non-fog emitters hidden, bounded
+    // by entry and charged GPU-byte caps. Disable to drain before explicit teardown.
     // Every new owner still gets a fresh public resource ID and simulation state.
     void set_emitter_reuse(bool enabled);
     struct ReuseWork final {
@@ -130,6 +135,7 @@ public:
         std::size_t live_rids{};
     };
     [[nodiscard]] ReuseWork reuse_work() const noexcept;
+    void write_reuse(std::ostream& output) const; // the same counters as a JSON object
     [[nodiscard]] std::string failure_cause() const override;
     [[nodiscard]] bool failure_is_resource() const override;
     // Test only: every emitter creation refuses as if the engine would not give a resource.
@@ -154,6 +160,7 @@ public:
     [[nodiscard]] std::uint64_t incomplete_updates() const noexcept override;
     [[nodiscard]] std::uint64_t deferred_updates() const noexcept override;
     [[nodiscard]] bool overlapped_commit_safe() const noexcept override;
+    void observe_camera(const particles::CameraFrame& camera) override;
     // The scene light of bump-mapped emitters (PrimParticleBumpAlpha): light
     // 0's toward-light vector in the render (Y-up) world basis, its diffuse
     // and specular colours, and the SPH_LIGHT_FILL irradiance matrices in the
@@ -188,6 +195,10 @@ public:
     [[nodiscard]] std::size_t live_emitters() const noexcept; // resident render instances only
     [[nodiscard]] std::uint64_t suspensions() const noexcept;
     [[nodiscard]] std::uint64_t recreations() const noexcept;
+    // New material, mesh and instance sets of emitters outside the shared groups; reused draws are not counted.
+    [[nodiscard]] std::uint64_t draw_creations() const noexcept;
+    // Of those, the materials that got their shader and parameters: the ones that drew, and every fog consumer.
+    [[nodiscard]] std::uint64_t material_fills() const noexcept;
     [[nodiscard]] std::uint64_t restore_asset_acquisitions() const noexcept;
     [[nodiscard]] std::uint64_t asset_acquisitions() const noexcept;
     [[nodiscard]] std::vector<FogEmitterEvidence> fog_emitter_evidence() const;
@@ -206,6 +217,10 @@ public:
         // PF lane-serial (b) step 1: what retirement_ms paid for. destroys = destroy() calls with a live emitter, of
         // them parked in the reuse cache; suspends = suspend() calls that retired draw state, of them terminal.
         std::uint64_t retire_destroys{}, retire_destroys_reused{}, retire_suspends{}, retire_suspends_terminal{};
+        // Draw resources (one material, mesh and instance each) of emitters outside the shared groups: ids created,
+        // materials filled (each costs the engine a buffer and a resource set), and draws taken from the reuse
+        // cache. Then the draws of the groups.
+        std::uint64_t draws_created{}, draws_filled{}, draws_reused{}, group_draws_created{};
         std::uint64_t groups{}, visible_groups{}, prepared_groups{}, stepped_groups{};
         // Opt-in (set_batch_census): merged-draw sizing, see detail::ParticleBatchCensus.
         detail::ParticleBatchCounts census;
@@ -240,6 +255,10 @@ public:
             retire_destroys_reused += other.retire_destroys_reused;
             retire_suspends += other.retire_suspends;
             retire_suspends_terminal += other.retire_suspends_terminal;
+            draws_created += other.draws_created;
+            draws_filled += other.draws_filled;
+            draws_reused += other.draws_reused;
+            group_draws_created += other.group_draws_created;
             groups += other.groups;
             visible_groups += other.visible_groups;
             prepared_groups += other.prepared_groups;

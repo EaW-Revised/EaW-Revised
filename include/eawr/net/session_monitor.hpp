@@ -3,7 +3,9 @@
 #include "eawr/net/transport.hpp"
 #include <functional>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace eawr::net {
 
@@ -22,6 +24,11 @@ public:
     virtual core::Result<void> record(std::uint64_t completed_tick, std::string_view hash,
         std::span<const std::uint8_t> canonical_state, std::span<const std::uint8_t> canonical_input,
         bool match_end = false) = 0;
+    // The same record with the state handed over: a monitor that retains the encoding moves it instead of copying it.
+    virtual core::Result<void> record_owned(std::uint64_t completed_tick, std::string_view hash,
+        std::vector<std::uint8_t> canonical_state, std::span<const std::uint8_t> canonical_input, bool match_end = false) {
+        return record(completed_tick, hash, canonical_state, canonical_input, match_end);
+    }
     virtual core::Result<void> receive(const Received& received) = 0; // Message kinds 32..39.
     // Agreed active delay plus a bounded transition envelope for immutable old inputs.
     virtual core::Result<void> on_input_delay(std::uint64_t delay, std::uint64_t retained_delay) {
@@ -43,6 +50,8 @@ public:
     // Closed streams remain errors there; a real freeze never runs liveness expiry.
     virtual std::vector<PeerIndex> waiting_for_peers() const { return {}; }
     virtual bool frozen() const { return false; }
+    // Peers whose announced match end this peer's own completed ticks contradict. Their votes are not counted.
+    virtual std::vector<PeerIndex> false_match_ends() const { return {}; }
     virtual bool ready_for_resync() const { return false; }
     // A code-only deferred monitor can receive another peer's recovery vote
     // before executing its last bounded ticks. Other monitors never defer it.

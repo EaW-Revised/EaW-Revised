@@ -1,15 +1,23 @@
 #include "internal.hpp"
+#include "eawr/presentation/shader_source.hpp"
 #include <algorithm>
 #include <cstring>
 
 namespace eawr::presentation::shader_runtime {
 CompilerSession::CompilerSession(Runtime runtime, StageLimits limits)
+    : CompilerSession(std::move(runtime), std::shared_ptr<RemoteTranslator>{}, limits) {}
+CompilerSession::CompilerSession(Runtime runtime,
+                                 std::shared_ptr<RemoteTranslator> remote,
+                                 StageLimits limits)
     : impl_(std::make_unique<Impl>(std::move(runtime), limits)) {
     auto &s = *impl_;
+    s.remote = std::move(remote);
     const auto status = s.runtime.status();
-    if (status != Status::ready || s.runtime.verified_lock_sha256().empty()) {
+    if (status != (s.remote ? Status::verified : Status::ready) ||
+        s.runtime.verified_lock_sha256().empty()) {
         auto reason = DiagnosticReason::dependency_unavailable;
-        if (status == Status::integrity_failure || status == Status::ready)
+        if (status == Status::integrity_failure || status == Status::ready ||
+            status == Status::verified)
             reason = DiagnosticReason::dependency_integrity;
         if (status == Status::missing_export || status == Status::abi_mismatch)
             reason = DiagnosticReason::dependency_abi;
@@ -19,6 +27,7 @@ CompilerSession::CompilerSession(Runtime runtime, StageLimits limits)
         return;
     }
     try {
+        if (!s.remote) {
 #define EAWR_STAGE_BIND_VKD3D(ret, name, args)                                 \
     s.api.name = std::bit_cast<decltype(s.api.name)>(                          \
         s.runtime.public_export(Backend::vkd3d, #name));                       \
@@ -35,6 +44,7 @@ CompilerSession::CompilerSession(Runtime runtime, StageLimits limits)
                     "required reflection C export missing");
         EAWR_STAGE_CROSS_API(EAWR_STAGE_BIND_CROSS)
 #undef EAWR_STAGE_BIND_CROSS
+        }
         auto &id = s.identity;
         // Parse the generated trusted digest, never a manifest read from disk.
         const auto pin = s.runtime.verified_lock_sha256();
@@ -102,6 +112,9 @@ std::optional<CompilerIdentity> compiler_identity(CompilerSession& session) {
     if (state.unavailable) return {};
     return state.identity;
 }
+std::uint32_t stage_checks(CompilerSession& session) {
+    return StageSessionAccess::get(session).check_version;
+}
 
 namespace detail {
 std::string hex(const Digest &value) {
@@ -128,4 +141,20 @@ std::string bounded_text(const char *value, const StageLimits &limits,
     return {value, size};
 }
 } // namespace detail
+std::string_view source_compiler_contract() noexcept {
+    return "eawr-source/1;input=hlsl;target=d3d-bytecode;api=0;strip-debug=0;"
+    "preprocess=1;selection=fxo-first/1;parser=source-b-pending;descriptor=1;"
+    "profiles=vs_1_1,ps_1_1,vs_2_0,ps_2_0,vs_3_0,ps_3_0;"
+    "capability=invented-passthrough-only;installed-ps11-not-qualified;"
+    "public-hlsl-abi/1;windows-x64-cdecl;Macro(ptr64,ptr64);"
+    "Preprocess(i32,ptr64,ptr64,u32,open,close,ptr64)=56;"
+    "Hlsl(i32,ptr64,ptr64,Code,ptr64)=48;Code(ptr64,u64);"
+    "open=int(cstr,bool1,cstr,ptr64,Code*);close=void(const-Code*,ptr64);"
+    "preprocess=int(const-Compile*,Code*,char**);ownership=originating-dll;"
+    "callbacks=owned-until-close;failed-code-not-owned;headers=pinned-lock;"
+    "macros=ordered-once;stage-includes=refused;no-host-filesystem";
+}
+core::Result<assets::EffectProgram> view_source_program(const SourceStage& stage) {
+    return assets::read_shader_program(stage.bytecode, stage.source);
+}
 } // namespace eawr::presentation::shader_runtime

@@ -2,11 +2,15 @@
 // unsupported_api note for the effect a battle has no state for, and a script fault (never missing_api) for a bad call.
 
 #include "foc_ai_contract_fixtures.hpp"
+#include "story_plot_bindings.hpp"
 #include "tactical_ai_internal.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -26,7 +30,7 @@ struct StoryRun {
     bool ended{};
 };
 
-StoryRun story_run(const std::string& body) {
+StoryRun story_run(const std::string& body, std::shared_ptr<const foc::StoryPlotLink> plots = {}) {
     StoryRun out;
     auto host = std::make_shared<foc::detail::Host>();
     auto view = std::make_shared<foc::detail::WorldView>();
@@ -35,6 +39,7 @@ StoryRun story_run(const std::string& body) {
     view->units.push_back(unit);
     view->players = {{1, 1, 0}};
     host->view = view;
+    host->story_plots = std::move(plots);
     auth::ModuleManifest manifest;
     if (!manifest.add("STORY.LUA", "function Run()\n" + body + "\nend\n").has_value()) return out;
     auth::SessionConfig config;
@@ -129,11 +134,30 @@ void battle_story_contracts() {
     bad_call("Story_Event(name, string)", "Story_Event('Foo', 'Bar')");
     bad_call("Story_Event(name, object, extra)", "Story_Event('Foo', Unit(), 1)");
 
-    // TL-S3: exactly four arguments; no battle plot sets a flag, so the answer is false WITH an unsupported_api note.
+    // TL-S3: exactly four arguments; a battle without a plot has no flags, so the answer is false WITH an unsupported_api note.
     for (const char* call : {"Check_Story_Flag(Me(), 'F', nil, true)", "Check_Story_Flag(Me(), 'F', Unit(), false)"}) {
         const auto run = story_run(std::string("Flag(") + call + ") Mark(1)");
         expect(run.loaded && run.marks == std::vector<int>{1} && run.flags == std::vector<bool>{false} && only_code(run, std::string(auth::codes::unsupported_api)) && run.commands == 0,
             std::string("#7977 f5: ") + call + " answers false with a note");
+    }
+    // #8016: in a battle with its own plot the call reads that plot's flags, and only a reset check of a set flag stages its
+    // clear, which the commit applies. The flag belongs to one player, and a check that names an object finds none.
+    {
+        std::set<std::pair<std::uint32_t, std::string>> kept{{1, "SET"}, {2, "OTHER"}};
+        auto link = std::make_shared<foc::StoryPlotLink>();
+        link->apply = [](const eawr::sim::galactic::story::PlotCommand&) { return eawr::core::Result<void>::success(); };
+        link->flag = [&](auto player, std::string_view name) { return kept.contains({player, std::string(name)}); };
+        link->clear_flag = [&](auto player, std::string_view name) { kept.erase({player, std::string(name)}); };
+        const auto read = story_run("Flag(Check_Story_Flag(Me(), 'SET', nil, false)) Flag(Check_Story_Flag(Me(), 'OTHER', nil, true)) "
+            "Flag(Check_Story_Flag(Me(), 'SET', Unit(), true)) Mark(1)", link);
+        expect(read.loaded && read.marks == std::vector<int>{1} && read.flags == std::vector<bool>{true, false, false} && read.codes.empty()
+            && read.commands == 0, "TL-S3: a story battle's flag is read for its player, without a note or a clear");
+        const auto reset = story_run("Flag(Check_Story_Flag(Me(), 'SET', nil, true)) Mark(1)", link);
+        expect(reset.flags == std::vector<bool>{true} && reset.codes.empty() && reset.issued.size() == 1
+            && reset.issued.front().verb == foc::verb_story_plot, "TL-S3: a reset check of a set flag stages its clear");
+        for (const auto& command : reset.issued)
+            expect(foc::detail::commit_story_plot(link.get(), command).empty(), "the clear commits");
+        expect(kept == std::set<std::pair<std::uint32_t, std::string>>{{2, "OTHER"}}, "TL-S3: only the flag that was read is cleared");
     }
     script_error_call("Check_Story_Flag(2 args)", "Check_Story_Flag(Me(), 'F')");
     script_error_call("Check_Story_Flag(3 args)", "Check_Story_Flag(Me(), 'F', Unit())");

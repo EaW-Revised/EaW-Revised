@@ -208,6 +208,7 @@ struct CommandBarComponent {
     std::vector<FieldEntry> fields; // first-occurrence order, one entry per field
     std::vector<UnknownField> unknown_fields;
     std::string logical_path;
+    std::string layer_id; // the layer of the file that defines the component; load notes only (#8880)
     std::uint64_t line{};
 
     [[nodiscard]] const FieldValue* find(Field field) const noexcept;
@@ -215,6 +216,7 @@ struct CommandBarComponent {
     [[nodiscard]] bool flag(Field field, bool fallback = false) const noexcept;
     [[nodiscard]] std::optional<std::int32_t> integer(Field field) const noexcept;
     [[nodiscard]] std::optional<float> number(Field field) const noexcept;
+    // A token or name list gives its first entry: a texture field read as one name is the first texture it lists.
     [[nodiscard]] std::string_view text(Field field) const noexcept;
     [[nodiscard]] std::span<const std::string> list(Field field) const noexcept; // tokens and names
     [[nodiscard]] std::optional<Vec2> vec2(Field field) const noexcept;

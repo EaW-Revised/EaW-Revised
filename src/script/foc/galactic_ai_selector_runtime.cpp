@@ -242,13 +242,15 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             types.push_back(type);
             type_set.insert(type);
             if (input->types.contains(type) && proposed.insert(type).second) proposals.push_back(type);
-            // WGA-510: the ships that carry this type join the same team, once each, in load order.
+            // WGA-510: the ships that carry this type join the same team, in load order. A ship that is proposed already keeps the
+            // team that proposed it first: a later team that would pull it in too gets no binding, and no team choice is drawn for it.
             const auto carriers = input->proposal_carriers.find(authored);
             if (carriers == input->proposal_carriers.end()) continue;
             for (const auto carrier : carriers->second) {
-                if (!type_set.insert(carrier).second) continue;
+                if (!input->types.contains(carrier) || !proposed.insert(carrier).second) continue;
+                type_set.insert(carrier);
                 types.push_back(carrier);
-                if (input->types.contains(carrier) && proposed.insert(carrier).second) proposals.push_back(carrier);
+                proposals.push_back(carrier);
             }
         }
     }
@@ -331,6 +333,7 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         std::size_t next{};
     };
     std::map<gc::TypeId, FreeCursor> free_by_type;
+    std::set<gc::TypeId> scripted_heroes; // WGA-489: the first pool object of the type answers for it
     for (const auto& row : input->freestore) {
         max_path = std::max(max_path, row.path_cost);
         if (!plan.allow_free_store) continue;
@@ -340,7 +343,9 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         const auto held = player.reserved.find(row.object);
         if (!initial && held != player.reserved.end() && held->second != goal.id) continue;
         // WGA-312: proposals match the retained original pool type.
-        free_by_type[row.type].rows.push_back(&row);
+        auto& rows = free_by_type[row.type].rows;
+        if (rows.empty() && row.hero_script) scripted_heroes.insert(row.type);
+        rows.push_back(&row);
     }
     for (auto& [type, cursor] : free_by_type) {
         static_cast<void>(type);
@@ -391,7 +396,8 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             };
             if (erased[i]) { stage(gg::SelectionStage::freestore, gg::rejected_estimate(), true); continue; }
             const auto& facts = input->types.at(proposals[i]);
-            const bool hero_stage = facts.hero && (facts.special_weapon || hero_attachment);
+            const bool hero_stage = (facts.hero && (facts.special_weapon || hero_attachment))
+                || (hero_attachment && scripted_heroes.contains(proposals[i]));
             const auto* info = host_->type(proposals[i]);
             if (!info) { stage(gg::SelectionStage::freestore, gg::rejected_estimate(), true); continue; }
             const GalacticSelectionObject* best{};

@@ -86,6 +86,7 @@ DebrisProps::DebrisProps(godot::Node3D& host, const vfs::Vfs& filesystem, const 
           host, [this](const std::string_view name) { return resolve_texture(name); })),
       registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {
     backend_->set_churn_owner(render_churn::Owner::debris_particle);
+    backend_->set_emitter_reuse(true);
     backend_->set_merge_additive(GodotParticleBackend::merge_additive_default());
     backend_->set_instanced(GodotParticleBackend::instanced_default());
     // #638: nothing here reads the streams' hashes, so the frames do not compute them.
@@ -99,20 +100,7 @@ const assets::Texture* DebrisProps::resolve_texture(const std::string_view autho
     const std::string name = lower(slash == std::string_view::npos ? authored : authored.substr(slash + 1));
     auto found = textures_.find(name);
     if (found == textures_.end()) {
-        std::optional<assets::Texture> decoded;
-        std::string stem = name;
-        for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-            if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
-        }
-        for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
-                                             "data/art/textures/" + stem + ".dds"}) {
-            if (!filesystem_->stat(candidate)) continue;
-            if (auto loaded = load_particle_texture(*filesystem_, candidate)) {
-                decoded = std::move(loaded.value());
-                break;
-            }
-        }
-        found = textures_.emplace(name, std::move(decoded)).first;
+        found = textures_.emplace(name, load_authored_particle_texture(*filesystem_, name, "debris")).first;
     }
     return found->second ? &*found->second : nullptr;
 }
@@ -159,12 +147,13 @@ std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_
         const auto& part = unit_type.hardpoints[hardpoint];
         const std::string& id = part.id;
         if (land_ && (!part.destroyable || !part.health || part.health->raw() <= 0)) continue;
-        auto object = catalog_->resolve(id, data::Category::hardpoint);
-        const std::string prop_type = object ? tag(object.value(), "Death_Breakoff_Prop") : std::string{};
+        // Shared, not copied: this runs for every hardpoint of every ship that joins the battle.
+        const auto object = catalog_->resolve_shared(id, data::Category::hardpoint);
+        const std::string prop_type = object ? tag(*object.value(), "Death_Breakoff_Prop") : std::string{};
         if (prop_type.empty()) continue;
         std::string status = "ready";
         Prop prop{.unit = owner.live_entity, .hardpoint = hardpoint, .ship = 0, .type = prop_type, .fire = {}, .explosion = {}};
-        auto prop_object = catalog_->resolve(prop_type, data::Category::game_object);
+        const auto prop_object = catalog_->resolve_shared(prop_type, data::Category::game_object);
         std::optional<std::array<double, 3>> mount;
         if (land_) {
             mount = space::land_debris_mount(part.destroyable, part.model_to_attach, part.attachment.position,
@@ -178,14 +167,14 @@ std::vector<DebrisProps::Staged> DebrisProps::stage(const units::UnitType& unit_
         if (!prop_object) {
             status = "prop type not in the catalog";
         } else if (const auto* error = space::debris_prop_error(land_,
-                [&](const std::string_view name) { return tag(prop_object.value(), name); })) {
+                [&](const std::string_view name) { return tag(*prop_object.value(), name); })) {
             status = error;
         } else if (!mount) {
             // FoC falls back to Fire_Bone_A without an attachment bone; the M2 roster's
             // breakoff hardpoints all have one (fidelity list).
             status = "hardpoint has no attachment point";
         } else {
-            const data::EffectiveObject& value = prop_object.value();
+            const data::EffectiveObject& value = *prop_object.value();
             const auto vector = [&](const std::string_view name) {
                 const std::string text = tag(value, name);
                 return text.empty() ? std::array<double, 3>{} : space::debris_vector(text).value_or(std::array<double, 3>{});
@@ -799,6 +788,7 @@ bool DebrisProps::effects(const FixedCamera& camera, const double presented_tick
 void DebrisProps::release() {
     if (released_) return;
     released_ = true;
+    backend_->set_emitter_reuse(false);
     for (const Effect& effect : effects_) static_cast<void>(registry_->release(effect.handle));
     effects_.clear();
     registry_->evict_idle();
@@ -839,7 +829,8 @@ void DebrisProps::write_report(std::ostream& output) const {
            << ", \"prewarm_ms\": " << number(prewarm_ms_)
            << ", \"warm_emitters\": " << warm_emitters_
            << ", \"warm_texture_bytes\": " << warm_texture_bytes_
-           << ", \"backend_live_rids\": " << backend_->live_rids();
+           << ", \"backend_live_rids\": " << backend_->live_rids() << ", \"backend_reuse\": ";
+    backend_->write_reuse(output);
     rows("prepared", prepared_rows_);
     rows("tsw_prepared", tsw_prepared_rows_);
     rows("tsw_events", tsw_event_rows_);

@@ -5,10 +5,12 @@
 #include "eawr/presentation/console/battle.hpp"
 #include "eawr/presentation/console/session.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/sim/tactical/durability.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -46,6 +48,10 @@ struct Link final : BattleLink {
     bool second_commandable{true};
     std::vector<std::string> late_refusals; // #9969: what the battle refused after the command was queued
     std::vector<std::uint32_t> speeds;
+    CollisionDraw collision;
+    NavmeshDraw navmesh;
+    bool selected{true};
+    bool ever_selected{true}; // a unit was selected at some moment of this battle
 
     bool facts(BattleFacts& out) override {
         if (!running) return false;
@@ -56,7 +62,10 @@ struct Link final : BattleLink {
         out.players = {{1, "FACTION_A", true}, {2, "FACTION_B", second_commandable}};
         out.types = {{1, "TYPE_A", true}};
         out.units = {{10, "TYPE_A"}, {20, "TYPE_A"}};
-        out.selection = {10};
+        if (selected) out.selection = {10};
+        out.collision = collision;
+        out.navmesh = navmesh.shown;
+        if (!space) out.navmesh_layers = {"LayerA", "LayerB", "Other"};
         out.cursor = eawr::sim::math::Vec3{Fixed::from_raw(100 * Fixed::scale), Fixed::from_raw(200 * Fixed::scale), Fixed{}};
         out.tick = scheduler.open_tick();
         out.permitted = permitted;
@@ -68,6 +77,11 @@ struct Link final : BattleLink {
     bool submit(std::vector<tactical::PlayerCommand> commands) override { return static_cast<bool>(scheduler.issue_debug(std::move(commands))); }
     bool set_speed(const std::uint32_t rate) override { speeds.push_back(rate); return true; }
     bool set_reveal(const bool shown) override { reveals.push_back(shown); return true; }
+    bool set_collision_draw(const CollisionDraw& draw) override { collision = draw; return true; }
+    std::optional<std::string> set_navmesh_draw(const NavmeshDraw& draw) override {
+        navmesh = draw;
+        return !draw.shown || (draw.follow && !ever_selected) ? "" : draw.layer.empty() ? "LayerB / Other" : draw.layer;
+    }
     bool cheats_used() const override { return used; }
     std::vector<std::string> take_refusals() override { return std::exchange(late_refusals, {}); }
 };
@@ -325,7 +339,7 @@ int main() {
         for (const char* line : {"money 0", "money 1000000001", "money 5 p4", "complete p4", "complete p9"})
             check(execute_battle_line(line, land).refused, std::string(line) + " is invalid on land");
         land.permitted = false;
-        for (const char* line : {"money 5", "$ 5 p2", "bal", "credits p2", "complete", "fow", "endbattle p1", "endgame p2", "spawn TYPE"})
+        for (const char* line : {"money 5", "$ 5 p2", "bal", "credits p2", "complete", "fow", "endbattle p1", "endgame p2", "spawn TYPE", "kill 10"})
             check(execute_battle_line(line, land).refused, std::string(line) + " needs land debug permission");
         // The other player-targeting commands accept any slot too (the inventory in docs/console-guide.md).
         for (const char* line : {"spawn TYPE 1 p2", "reveal p2", "victory p3", "endbattle p2"}) {
@@ -390,6 +404,66 @@ int main() {
         check(!host.cheats().permitted && host.mode_commands().empty() && link.scheduler.take(link.scheduler.open_tick()).empty(),
             "loading and results do not take a land decision");
     }
+    // #12420: `collision` and `navmesh` switch what this screen draws. They queue nothing.
+    {
+        Link link;
+        Host host(link);
+        Session session;
+        const auto draws = [&](const char* line, const CollisionDraw& wanted, const std::string& said) {
+            session.execute(line, host);
+            check(link.collision == wanted && last_line(session) == said, std::string(line) + ": " + last_line(session));
+        };
+        check(!link.collision.any(), "a battle starts with no collision shapes drawn");
+        draws("collision", {true, true, true}, "TEXT_EAWR_CONSOLE_COLLISION_ON hull, route, parking");
+        draws("collision parking", {true, true, false}, "TEXT_EAWR_CONSOLE_COLLISION_ON hull, route");
+        draws("collision hull off", {false, true, false}, "TEXT_EAWR_CONSOLE_COLLISION_ON route");
+        draws("collision on parking", {false, true, true}, "TEXT_EAWR_CONSOLE_COLLISION_ON route, parking");
+        draws("collision", {false, false, false}, "TEXT_EAWR_CONSOLE_COLLISION_OFF");
+        draws("collision on", {true, true, true}, "TEXT_EAWR_CONSOLE_COLLISION_ON hull, route, parking");
+        draws("collision off", {false, false, false}, "TEXT_EAWR_CONSOLE_COLLISION_OFF");
+        for (const char* line : {"collision box", "collision hull route", "collision on off", "collision hull on on"})
+            draws(line, {false, false, false}, std::string_view(line) == "collision hull on on" ? "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT"
+                : "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT: hull, route, parking");
+        session.execute("navmesh", host);
+        check(!link.navmesh.shown && last_line(session) == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT", "space has no navmesh: " + last_line(session));
+
+        link.space = false;
+        const auto nav = [&](const char* line, const NavmeshDraw& wanted, const std::string& said) {
+            session.execute(line, host);
+            check(link.navmesh == wanted && last_line(session) == said, std::string(line) + ": " + last_line(session));
+        };
+        const NavmeshDraw follow{.shown = true, .follow = true, .unit = 0, .layer = "", .radius = {}};
+        const auto unit = [](const eawr::sim::EntityId id) { return NavmeshDraw{.shown = true, .follow = false, .unit = id, .layer = "", .radius = {}}; };
+        const auto layer = [](const char* name, const Fixed radius = {}) {
+            return NavmeshDraw{.shown = true, .follow = false, .unit = 0, .layer = name, .radius = radius};
+        };
+        // The plain command is a switch that follows the last selected unit; `on` and `off` are the same switch.
+        nav("navmesh", follow, "TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW LayerB / Other");
+        nav("navmesh", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
+        nav("navmesh on", follow, "TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW LayerB / Other");
+        nav("navmesh off", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
+        // The other forms stay on what they name; the plain command switches them off too.
+        nav("navmesh layerb 12.5", layer("LayerB", Fixed::from_raw(25 * Fixed::scale / 2)), "TEXT_EAWR_CONSOLE_NAVMESH_ON LayerB");
+        nav("navmesh oth", layer("Other"), "TEXT_EAWR_CONSOLE_NAVMESH_ON Other");
+        nav("navmesh", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
+        nav("navmesh sel", unit(10), "TEXT_EAWR_CONSOLE_NAVMESH_ON 10, LayerB / Other");
+        const auto kept = link.navmesh;
+        nav("navmesh layer", kept, "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT: LayerA, LayerB, Other");
+        for (const char* line : {"navmesh other -1", "navmesh other 1001", "navmesh sel 5", "navmesh on 5", "navmesh off 5", "navmesh other 1 2"})
+            nav(line, kept, "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT");
+        link.selected = false;
+        nav("navmesh sel", kept, "TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION");
+        nav("navmesh on", follow, "TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW LayerB / Other");
+        nav("navmesh off", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
+        // Never a class of its own choosing (#12767): with no unit selected yet it says so.
+        link.ever_selected = false;
+        nav("navmesh", follow, "TEXT_EAWR_CONSOLE_NAVMESH_SELECT");
+        nav("navmesh", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
+        check(link.scheduler.pending() == 0, "the debug draws queue nothing for the battle");
+        link.permitted = false;
+        nav("navmesh on", {}, "TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+        draws("collision on", {false, false, false}, "TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    }
     // No battle taking commands (loading, results, a replay): no battle commands, cheats not permitted.
     {
         Link link;
@@ -443,6 +517,19 @@ int main() {
         const auto money = execute_battle_line("money 100 Rebel", facts);
         check(!money.refused && money.commands.size() == 1, "money takes a faction name");
         // Unit types: the id, a unique display prefix (any case) and the id substring work; two names sharing a prefix are refused.
+        // Owner 12-22: the original creates nothing for a type without a model (its variant base is missing, say), so no
+        // invisible unit joins the battle and no order number is spent.
+        auto bare = facts;
+        bare.types[2].creatable = bare.types[2].drawable = false;
+        const auto unmodelled = execute_battle_line("spawn TYPE_C 2", bare);
+        check(unmodelled.refused && unmodelled.commands.empty() && unmodelled.key == "TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL"
+                && unmodelled.text == "TYPE_C",
+            "a type without a model spawns nothing and says why: " + unmodelled.key);
+        check(!execute_battle_line("spawn TYPE_A", bare).refused, "a type with a model still spawns");
+        // RCC-031b: a variant whose base is missing but whose own model is there spawns, undrawn in ours.
+        auto undrawn = facts;
+        undrawn.types[2].drawable = false;
+        check(execute_battle_line("spawn TYPE_C 2", undrawn).commands.size() == 2, "a type that cannot be drawn but has a model still spawns");
         const auto by_name = execute_battle_line("spawn corv", facts);
         check(!by_name.refused && by_name.commands.size() == 1
             && std::get<tactical::ScriptCreateObjectPayload>(by_name.commands.front().payload).type == 3, "spawn takes a unique display-name prefix");
@@ -504,6 +591,10 @@ int main() {
         Session echo_session;
         echo_session.execute("spawn corv 2 rebel", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED spawn 2 Corvette (TYPE_C) Rebel Alliance (p2)", "spawn echoes the unit and the faction by name: " + last_line(echo_session));
+        echo_link.lent.types[2].drawable = false;
+        echo_session.execute("spawn corv 2 rebel", echo_host);
+        check(last_line(echo_session).find("TEXT_EAWR_CONSOLE_SPAWN_NOT_DRAWN TYPE_C") != std::string::npos, "a spawn that cannot be drawn says so: " + last_line(echo_session));
+        echo_link.lent.types[2].drawable = true;
         echo_session.execute("reveal 8", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED reveal Unused slot (p8)", "an unnamed slot echoes the host's label: " + last_line(echo_session));
         echo_session.execute("kill", echo_host);
@@ -571,7 +662,16 @@ int main() {
         check(execute_battle_line("damage", locked).refused && execute_battle_line("ceasefire on", locked).refused
                 && execute_battle_line("ceasefire maybe", land).refused, "land switches need permission and a valid state");
         check(execute_battle_line("spawn corv", land).commands.size() == 1, "land offers a mounted company by display prefix");
-        for (const char* line : {"victory p2", "remove corv", "kill", "kill -silent"}) {
+        // RCC-016 on land: the same one damage order as in space, for the selection or a named unit.
+        for (const char* line : {"kill", "destroy sel", "kill 11"}) {
+            const auto killed = execute_battle_line(line, land);
+            const auto* damage = killed.commands.size() == 1 ? std::get_if<tactical::DamagePayload>(&killed.commands.front().payload) : nullptr;
+            check(!killed.refused && damage && damage->amount == Fixed::from_raw(16 * tactical::max_hull_health * Fixed::scale)
+                    && killed.commands.front().debug && killed.commands.front().key.player_id == land.me
+                    && killed.commands.front().units.size() == (std::string_view(line) == "kill 11" ? 1U : land.selection.size()),
+                std::string(line) + " is one lethal order on land: " + killed.key);
+        }
+        for (const char* line : {"victory p2", "remove corv", "kill -silent", "kill 11 -silent"}) {
             const auto refused = execute_battle_line(line, land);
             check(refused.refused && refused.key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT" && refused.commands.empty(), std::string(line) + " is refused in a land battle");
         }

@@ -54,6 +54,10 @@ void TcpLanMatch::attach_chat(platform::LiveStepContext& context, const std::uin
         options.roles = skirmish_chat_roles(offer.seats.size());
         chat_ = std::make_shared<net::MatchChatHub>(std::move(options));
     }
+    std::vector<net::MatchPingService::Seat> ping_seats(offer.seats.size());
+    for (const auto& seat : offer.seats)
+        if (seat.peer < ping_seats.size()) ping_seats[seat.peer] = {seat.player, false, true, seat.seat.value};
+    chat_->set_ping_roster(std::move(ping_seats));
     std::vector<net::ChatSeatLabel> labels;
     for (net::PeerIndex position = 0; position < offer.seats.size(); ++position) {
         net::ChatSeatLabel label{seat_name(position), position};

@@ -15,7 +15,7 @@ include_guard(GLOBAL)
 #
 # Applied after FetchContent_Populate. Every anchor must match exactly the expected number of times, so a changed pin
 # fails the configure loudly instead of silently running unpatched.
-set(EAWR_GNS_TURN_PERMISSION_PATCH_ID "tpr4")
+set(EAWR_GNS_TURN_PERMISSION_PATCH_ID "tpr7")
 
 function(_eawr_gns_count_occurrences text needle out_var)
     string(LENGTH "${needle}" _needle_length)
@@ -48,20 +48,38 @@ function(eawr_gns_patch_turn_permission_isolation source_dir)
     string(FIND "${_cpp}" "${_marker}" _cpp_marked)
     string(FIND "${_hdr}" "${_marker}" _hdr_marked)
     if(NOT _cpp_marked EQUAL -1 AND NOT _hdr_marked EQUAL -1)
+        # As for the refresh patch below: EawrGns.cmake has already discarded a fetched source of an older revision.
+        string(FIND "${_cpp}" "usecEawrPermissionRetry" _has_timeout_retry)
+        if(_has_timeout_retry EQUAL -1)
+            message(FATAL_ERROR "GNS TURN permission isolation patch: ${source_dir} was patched by an older revision of "
+                "cmake/EawrGnsTurnPermissionRefresh.cmake; use a pristine GameNetworkingSockets source directory")
+        endif()
         return()
     endif()
     if(NOT _cpp_marked EQUAL -1 OR NOT _hdr_marked EQUAL -1)
         message(FATAL_ERROR "GNS TURN permission isolation patch: partly patched source; use pristine sources")
     endif()
 
+    # The refresh patch's single deadline and upstream's list revisions are replaced by the per-IP deadlines: drop them.
+    set(_deadline "SteamNetworkingMicroseconds m_usecPermissionRefreshAfter = 0;\n        ")
+    _eawr_gns_replace_anchor(_hdr "ice_client.h" "${_deadline}" "" 1)
+    set(_revision [=[        // Revision of the session's permitted-IP list that we last sent CreatePermission for.
+        // When less than the session's m_nTURNPermissionRevision[v4/v6] for our family, a
+        // new CreatePermission sweep is needed.
+        int m_nTURNPermissionRevision = 0;
+]=])
+    _eawr_gns_replace_anchor(_hdr "ice_client.h" "${_revision}" "" 1)
     set(_fields [=[SteamNetworkingMicroseconds m_usecPermissionRefreshEvery = 120000000;
         // EAWR-PATCH turn-permission-isolation: append-only session IP list, independent per-allocation deadlines.
         std_vector<SteamNetworkingMicroseconds> m_vecEawrPermissionAfter;]=])
     _eawr_gns_replace_anchor(_hdr "ice_client.h"
         "SteamNetworkingMicroseconds m_usecPermissionRefreshEvery = 120000000;" "${_fields}" 1)
-    set(_request_field [=[int m_nTURNPermissionRevision;
-        int m_nEawrPermissionIndex = -1; // EAWR-PATCH turn-permission-isolation]=])
-    _eawr_gns_replace_anchor(_hdr "ice_client.h" "int m_nTURNPermissionRevision;" "${_request_field}" 1)
+    set(_request_field [=[// EAWR-PATCH turn-permission-isolation: the permitted IP a CreatePermission request is for.
+        int m_nEawrPermissionIndex = -1;]=])
+    set(_request_revision [=[// For TURN CreatePermission requests, the revision number of our permissions list in this request.
+        // Not used for other request types
+        int m_nTURNPermissionRevision;]=])
+    _eawr_gns_replace_anchor(_hdr "ice_client.h" "${_request_revision}" "${_request_field}" 1)
 
     # Replace only the old permission scheduling gate; allocation maintenance retains priority.
     set(_old_gate [=[        int nSessionRevision = bIsIPv4 ? m_nTURNPermissionRevisionIPv4 : m_nTURNPermissionRevisionIPv6;
@@ -76,10 +94,12 @@ function(eawr_gns_patch_turn_permission_isolation source_dir)
             continue;]=])
     set(_new_gate [=[        // EAWR-PATCH turn-permission-isolation: a denied IP must never poison another IP's permission.
         pIntf->m_vecEawrPermissionAfter.resize( vecPermitted.size(), 0 );
+        // Take the longest-waiting IP, so one that keeps timing out cannot hold the only request slot.
         int nPeerIndex = 0;
-        while ( nPeerIndex < len( vecPermitted ) && pIntf->m_vecEawrPermissionAfter[nPeerIndex] > usecNow )
-            ++nPeerIndex;
-        if ( nPeerIndex == len( vecPermitted ) )
+        for ( int i = 1; i < len( vecPermitted ); ++i )
+            if ( pIntf->m_vecEawrPermissionAfter[i] < pIntf->m_vecEawrPermissionAfter[nPeerIndex] )
+                nPeerIndex = i;
+        if ( vecPermitted.empty() || pIntf->m_vecEawrPermissionAfter[nPeerIndex] > usecNow )
             continue;]=])
     _eawr_gns_replace_anchor(_cpp "ice_client.cpp" "${_old_gate}" "${_new_gate}" 1)
     set(_old_loop [=[        for ( const CIPAddress &addr : vecPermitted )
@@ -100,10 +120,12 @@ function(eawr_gns_patch_turn_permission_isolation source_dir)
         "pRequest->m_nEawrPermissionIndex = nPeerIndex;" 1)
     _eawr_gns_replace_anchor(_cpp "ice_client.cpp"
         "pIntf->m_nTURNPermissionRevision = 0;\n    // Leave m_bRelayFailed"
-        "pIntf->m_nTURNPermissionRevision = 0;\n    pIntf->m_vecEawrPermissionAfter.clear();\n    // Leave m_bRelayFailed" 1)
+        "pIntf->m_vecEawrPermissionAfter.clear();\n    // Leave m_bRelayFailed" 1)
 
     # The old callback falsely advanced its success state for a non-auth error such as 403. Replace it as a unit:
-    # each reply belongs to one IP, auth challenges retry immediately, and refusals/timeouts retry after 30 s.
+    # each reply belongs to one IP, auth challenges retry immediately, a refusal retries after 30 s and a timeout after 2 s.
+    # A timeout has already used the whole retransmit chain (about 5.3 s) and says nothing about the address, so waiting
+    # 30 s more outlasted the ICE checks that need the permission when the loss fell on the first request.
     set(_callback_start "void CSteamNetworkingICESession::STUNRequestCallback_CreatePermission( const RecvSTUNPktInfo_t &info )")
     set(_callback_end "void CSteamNetworkingICESession::STUNRequestCallback_ServerReflexiveCandidate(")
     _eawr_gns_count_occurrences("${_cpp}" "${_callback_start}" _starts)
@@ -122,8 +144,10 @@ function(eawr_gns_patch_turn_permission_isolation source_dir)
     const int nPeerIndex = info.m_pRequest->m_nEawrPermissionIndex;
     Assert( nPeerIndex >= 0 && nPeerIndex < len( pIntf->m_vecEawrPermissionAfter ) );
     const int nReply = info.m_pHeader != nullptr ? EawrTURNErrorReply( pIntf, info ) : 2;
+    const bool bTimeout = info.m_pHeader == nullptr;
+    const SteamNetworkingMicroseconds usecEawrPermissionRetry = bTimeout ? 2000000 : 30000000;
     pIntf->m_vecEawrPermissionAfter[nPeerIndex] = info.m_usecNow
-        + ( nReply == 0 ? pIntf->m_usecPermissionRefreshEvery : nReply == 1 ? 0 : 30000000 );
+        + ( nReply == 0 ? pIntf->m_usecPermissionRefreshEvery : nReply == 1 ? 0 : usecEawrPermissionRetry );
     if ( nReply == 2 )
     {
         const bool bActiveRelay = m_pSelectedCandidatePair != nullptr
@@ -131,9 +155,9 @@ function(eawr_gns_patch_turn_permission_isolation source_dir)
             && m_pSelectedCandidatePair->m_localCandidate.m_pInterface == pIntf
             && static_cast<const CIPAddress &>( m_pSelectedCandidatePair->m_remoteCandidate.m_addr )
                 == ( pIntf->m_boundAddr.GetType() == k_EIPTypeV4 ? m_vecTURNPermittedIPv4 : m_vecTURNPermittedIPv6 )[nPeerIndex];
-        SpewWarning( "ICE: TURN CreatePermission failed%s for peer IP %d (%s); retry in 30 s, other permissions continue\n",
+        SpewWarning( "ICE: TURN CreatePermission failed%s for peer IP %d (%s); retry in %d s, other permissions continue\n",
             bActiveRelay ? " for ACTIVE RELAY" : "", nPeerIndex,
-            info.m_pHeader != nullptr ? "server refusal" : "timeout" );
+            bTimeout ? "timeout" : "server refusal", (int)( usecEawrPermissionRetry / 1000000 ) );
     }
 }
 
@@ -175,7 +199,15 @@ function(eawr_gns_discard_outdated_patched_source source_dir stamp_dir)
     string(FIND "${_cpp}" "${_marker}" _cpp_marked)
     string(FIND "${_hdr}" "${_marker}" _hdr_marked)
     string(FIND "${_cpp}" "EawrTURNErrorReply" _has_error_helper)
-    if(_cpp_marked EQUAL -1 OR _hdr_marked EQUAL -1 OR NOT _has_error_helper EQUAL -1)
+    # tpr4 isolated the permissions but gave a timeout the refusal's 30 s retry. A source without isolation (tpr3) is
+    # upgraded in place.
+    string(FIND "${_cpp}" "EAWR-PATCH turn-permission-isolation" _isolated)
+    string(FIND "${_cpp}" "usecEawrPermissionRetry" _has_timeout_retry)
+    set(_current TRUE)
+    if(_has_error_helper EQUAL -1 OR (NOT _isolated EQUAL -1 AND _has_timeout_retry EQUAL -1))
+        set(_current FALSE)
+    endif()
+    if(_cpp_marked EQUAL -1 OR _hdr_marked EQUAL -1 OR _current)
         return()
     endif()
     message(STATUS "GameNetworkingSockets: ${source_dir} was patched by an older revision of the TURN permission "
@@ -375,4 +407,53 @@ function(eawr_gns_patch_turn_diagnostics source_dir)
 
     file(WRITE "${_cpp_path}" "${_cpp}")
     message(STATUS "GameNetworkingSockets: carried TURN diagnostics patch applied")
+endfunction()
+
+# 2026-11-17 (EAWR-NET-1762 on net-3): a relay allocation that fails is silent upstream (its lines are verbose and off by
+# default), so a relay-only link that ends in 1762 cannot say whether the first TURN server refused the Allocate, never
+# answered it, or the allocation worked and the failure was later. This third, log-only patch adds one SpewMsg per Allocate
+# outcome: a relay allocated, an error reply (with its code; GNS then has no relay on that interface), or no answer (GNS then
+# tries the next listed server). The position "n of m" is the order of the TURN list the link started with (the "turn-list"
+# line). No behaviour change. Own marker, so a warm tree that holds tpr4 sources picks it up.
+function(eawr_gns_patch_turn_allocate_diagnostics source_dir)
+    set(_cpp_path "${source_dir}/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp")
+    if(NOT EXISTS "${_cpp_path}")
+        message(FATAL_ERROR "GNS TURN allocate diagnostics patch: ${_cpp_path} is missing from the pinned GameNetworkingSockets")
+    endif()
+    file(READ "${_cpp_path}" _cpp)
+    set(_marker "EAWR-PATCH turn-allocate-diagnostics")
+    string(FIND "${_cpp}" "${_marker}" _marked)
+    if(NOT _marked EQUAL -1)
+        return()
+    endif()
+
+    # Single-line anchors only: a fetched source with CRLF line endings must match them too.
+    string(CONCAT _allocated
+        "// ${_marker}: the relay this interface will use.\n"
+        "                SpewMsg( \"ICE: TURN server %s (%d of %d) allocated a relay\\n\", CUtlNetAdrRender( info.m_pRequest->m_remoteAddr ).String(),\n"
+        "                    index_of( m_vecTURNServers, info.m_pRequest->m_remoteAddr ) + 1, (int)len( m_vecTURNServers ) );\n"
+        "                pIntf->NotifyLocalCandidateDiscovered( ICECandidateKind::Relayed, addrRelayed );")
+    _eawr_gns_replace_anchor(_cpp "ice_client.cpp"
+        "pIntf->NotifyLocalCandidateDiscovered( ICECandidateKind::Relayed, addrRelayed );" "${_allocated}" 1)
+
+    string(CONCAT _refused
+        "// Response received but no usable relay address -- error response.\n"
+        "        // ${_marker}: an error reply ends relay discovery on this interface (no next server).\n"
+        "        SpewMsg( \"ICE: TURN server %s (%d of %d) refused the allocation (error %d); no relay on this interface\\n\",\n"
+        "            CUtlNetAdrRender( info.m_pRequest->m_remoteAddr ).String(), index_of( m_vecTURNServers, info.m_pRequest->m_remoteAddr ) + 1,\n"
+        "            (int)len( m_vecTURNServers ), ( pErrorAttr != nullptr && pErrorAttr->m_nLength >= 4 )\n"
+        "                ? reinterpret_cast<const uint8*>( pErrorAttr->m_pData )[2] * 100 + reinterpret_cast<const uint8*>( pErrorAttr->m_pData )[3] : 0 );")
+    _eawr_gns_replace_anchor(_cpp "ice_client.cpp"
+        "// Response received but no usable relay address -- error response." "${_refused}" 1)
+
+    string(CONCAT _silent
+        "// Timed out -- try the next TURN server if available.\n"
+        "    // ${_marker}: no answer after the retry schedule (about 5 s); the next listed server follows if there is one.\n"
+        "    SpewMsg( \"ICE: TURN server %s (%d of %d) did not answer the allocation\\n\", CUtlNetAdrRender( info.m_pRequest->m_remoteAddr ).String(),\n"
+        "        index_of( m_vecTURNServers, info.m_pRequest->m_remoteAddr ) + 1, (int)len( m_vecTURNServers ) );")
+    _eawr_gns_replace_anchor(_cpp "ice_client.cpp"
+        "// Timed out -- try the next TURN server if available." "${_silent}" 1)
+
+    file(WRITE "${_cpp_path}" "${_cpp}")
+    message(STATUS "GameNetworkingSockets: carried TURN allocate diagnostics patch applied")
 endfunction()

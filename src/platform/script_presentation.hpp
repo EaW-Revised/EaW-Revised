@@ -13,10 +13,9 @@
 // session and a campaign's child battle publish the same requests; a command that does not read back is dropped.
 namespace eawr::platform::script_presentation {
 
-// legacy #6634: Letter_Box_In / Letter_Box_Out, the seconds as finite, non-negative text.
-[[nodiscard]] std::vector<LiveLetterboxRequest> letterbox(std::span<const script::authoritative::ScriptCommand> commands, std::uint64_t tick);
-// The story cinematic, fade and environment calls (the three story verbs) and Point_Camera_At (OPC-13), in script order: one camera
-// queue, so a hand-back and a camera move reach the viewer in the order the script made them.
+// The story cinematic, fade and environment calls (the three story verbs), Letter_Box_In / Letter_Box_Out (legacy #6634, HCB-75; the
+// seconds as finite, non-negative text) and Point_Camera_At (OPC-13), in script order: one camera queue, so a hand-back, a camera
+// move and the letterbox reach the viewer in the order the script made them.
 [[nodiscard]] std::vector<LiveStoryRequest> story(std::span<const script::authoritative::ScriptCommand> commands, std::uint64_t tick);
 // Lock_Controls.
 [[nodiscard]] std::vector<LiveStoryPresentationRequest> lock_controls(std::span<const script::authoritative::ScriptCommand> commands,

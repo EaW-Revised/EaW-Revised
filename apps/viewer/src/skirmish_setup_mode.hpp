@@ -38,11 +38,19 @@ public:
     explicit SkirmishSetupMode(Options options);
     ~SkirmishSetupMode();
     [[nodiscard]] bool prepare_startup(godot::Node3D& host);
+    // Once a frame between prepare_startup() and ready(): true while a start with `gaps` shader translation still prepares its
+    // shaders over the startup picture (shader_first_run_view.hpp). False at once, with nothing touched, for every other start.
+    [[nodiscard]] bool preparing_shaders();
+    void stop_preparing_shaders(); // the host closes: ends the work before the host's children go
     void dismiss_startup();
     void resize_startup();
     [[nodiscard]] bool ready(godot::Node3D& host);
     [[nodiscard]] const std::string& failure() const;
     void process();
+    // The menu's and the lobby's frames: the land maps and their pictures are read ahead on a worker (no-op without the
+    // land build option, whose list holds no land map); a battle or campaign load stops it.
+    void preload_land_maps();
+    void cancel_land_preload();
     void request_start();
     [[nodiscard]] std::optional<skirmish::FixtureOptions> take_start();
     // The options a local single-player Start would take now (the screen shown, a space map, nothing being edited, no Start

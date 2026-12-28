@@ -481,11 +481,17 @@ void beacon_placement_gate() {
     gate.advance(1.0);
     expect(gate.enabled(true), "the presentation clock clears the gate while the sim is paused or sped up");
     const auto authored = sim::math::Fixed::from_raw(sim::math::Fixed::scale * 2);
-    const auto beacon_scale = ui::beacon_display_scale(authored, true);
-    const auto ordinary_scale = ui::beacon_display_scale(authored, false);
-    expect(beacon_scale && beacon_scale->raw() == authored.raw() * ui::beacon_model_scale,
-        "the beacon model applies its documented extension to the authored scale");
-    expect(ordinary_scale && *ordinary_scale == authored, "ordinary models retain the authored scale");
+    using sim::tactical::BattleDomain;
+    const auto space_beacon = ui::beacon_display_scale(authored, true, BattleDomain::space);
+    const auto land_beacon = ui::beacon_display_scale(authored, true, BattleDomain::land);
+    expect(space_beacon && space_beacon->raw() == authored.raw() * 3, "a space beacon model draws at 3 times its authored scale");
+    expect(land_beacon && land_beacon->raw() == ui::beacon_land_model_scale.raw() * 2
+            && ui::beacon_land_model_scale.raw() == sim::math::Fixed::scale * 21 / 10,
+        "a land beacon model draws at 2.1 times its authored scale, 30% smaller than in space");
+    for (const auto domain : {BattleDomain::space, BattleDomain::land}) {
+        const auto ordinary_scale = ui::beacon_display_scale(authored, false, domain);
+        expect(ordinary_scale && *ordinary_scale == authored, "ordinary models retain the authored scale");
+    }
 
     // #9426 / owner rule 12-08: a beacon type the presentation catalog lacks costs its model slot, never the battle.
     struct Rule { int player; int type; };
@@ -607,8 +613,6 @@ void tether_camera() {
         static_cast<void>(tether.toggle(selected, 0));
         const std::array<sim::EntityId, 4> more{7, 8, 9, 10};
         expect(tether.frame(more, true, 0) == 7U && tether.active(), "TT-11: adding behind the first entry keeps it");
-        tether.reset();
-        expect(!tether.active() && tether.last_end() == TetherEnd::none, "a new battle starts untethered");
     }
 }
 
@@ -660,6 +664,41 @@ void interface_visibility() {
     // tests/presentation/renderer/test_hide_interface.py (HideInterfaceRealWindow).
     expect(ui::console_visible(true, false) && !ui::console_visible(true, true) && !ui::console_visible(false, false)
         && !ui::console_visible(false, true), "the console is drawn only while open and the interface is shown");
+}
+
+// BVS-02: the groups of a loaded battle replace the ones of a fresh screen, in their saved order.
+void restored_control_groups() {
+    const auto units = fleet();
+    ui::Selection saved;
+    saved.click(sim::EntityId{2}, {}, units, viewport);
+    saved.click(sim::EntityId{1}, ui::Modifiers{true, false, false}, units, viewport);
+    saved.assign_group(1);
+    saved.click(sim::EntityId{3}, {}, units, viewport);
+    saved.assign_group(0);
+
+    ui::Selection loaded;
+    loaded.click(sim::EntityId{3}, {}, units, viewport);
+    loaded.assign_group(7);
+    loaded.restore_groups(saved.groups());
+    expect(loaded.groups() == saved.groups() && loaded.group(1) == std::vector<sim::EntityId>{2, 1} && loaded.group(7).empty(),
+           "a load restores every group in its saved order and leaves no older group");
+    expect(loaded.group_of(1) == std::size_t{1} && loaded.group_of(2) == std::size_t{1} && loaded.group_of(3) == std::size_t{0},
+           "the restored members show their group number");
+    expect(loaded.units() == std::vector<sim::EntityId>{3}, "restoring groups leaves the selection alone");
+    expect(!loaded.recall_group(1, false, 10.0, units) && loaded.units() == std::vector<sim::EntityId>{2, 1},
+           "the first press after a load selects the group and does not move the camera");
+    expect(loaded.recall_group(1, false, 12.0, units).has_value(), "the second press focuses it");
+
+    const std::vector<sim::EntityId> standing{1, 3};
+    loaded.retain_sorted(standing);
+    expect(loaded.group(1) == std::vector<sim::EntityId>{1} && !loaded.group_of(2), "a member that no longer stands leaves its group");
+
+    ui::Selection::Groups damaged{};
+    damaged[2] = {1, 1, sim::invalid_entity_id};
+    damaged[4] = {1, 2};
+    loaded.restore_groups(damaged);
+    expect(loaded.group(2) == std::vector<sim::EntityId>{1} && loaded.group(4) == std::vector<sim::EntityId>{2},
+           "a unit is in one group at most, also after a damaged save");
 }
 
 void control_groups() {
@@ -2105,6 +2144,7 @@ int main() {
     script_unselectable_deselects();
     select_all();
     control_groups();
+    restored_control_groups();
     {
         const auto free = ui::ping_free_view({0, 0, 2560, 1080}, {{0, 900, 2560, 180}});
         expect(free == ui::PixelRect{0, 0, 2560, 900}, "the command bar is outside the free view");

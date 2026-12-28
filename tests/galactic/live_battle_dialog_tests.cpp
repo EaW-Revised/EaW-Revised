@@ -68,7 +68,9 @@ void retained_results_drain() {
     expect(shown == std::vector<std::uint64_t>{80, 70}, "retained_results_drain: each result presents exactly once");
     expect(view::live_battle_dialog_view(frame, {1}, 1, acknowledged, names).phase == view::BattleDialogPhase::hidden,
         "retained_results_drain: closing both results leaves the presentation queue empty");
-    const view::ViewHints hints{acknowledged, 2, 9, true, {{10, 3}, {20, 5}}};
+    using eawr::sim::galactic::story::Consumer;
+    const view::ViewHints hints{acknowledged, 2, 9, true, {{10, 3}, {20, 5}}, {7, 8},
+        {{{Consumer::gui, "GUI_Component_Visibility", {"Selector", "1"}}, {Consumer::gui, "GUI_Component_Text", {"title", ""}}}, {"Map_01"}}};
     const auto bytes = view::view_hints(hints);
     const auto restored = view::view_hints(bytes);
     expect(restored == hints, "save hints round trip both acknowledgements and the existing UI state");
@@ -79,10 +81,38 @@ void retained_results_drain() {
             "truncated save hints never restore a partial acknowledgement");
     auto invalid = bytes; invalid.push_back(0);
     expect(view::view_hints(invalid) == view::ViewHints{}, "save hints reject trailing bytes");
+    invalid = bytes; std::fill_n(invalid.end() - 14, 4, std::uint8_t{0xff}); // the count of selected buttons
+    expect(view::view_hints(invalid) == view::ViewHints{}, "save hints reject a count beyond the payload");
     invalid = bytes; invalid[7] = 3;
     expect(view::view_hints(invalid) == view::ViewHints{}, "old single-acknowledgement hints use no legacy reader");
     invalid[7] = 4;
     expect(view::view_hints(invalid) == view::ViewHints{}, "previous hints without a summary snapshot use no legacy reader");
+    // BVS-01/03: the battle on screen travels with the campaign save, for the seat and the battle it was saved in.
+    auto with_battle = hints;
+    auto& battle = with_battle.battle.emplace();
+    battle.conflict = 80; battle.seat = {2};
+    battle.view.camera = eawr::viewer::BattleSaveCamera{{120.0F, 0.0F, -45.5F}, 0.25F, 30.0F, 28.0F};
+    battle.view.groups[3] = {41, 17, 23};
+    battle.view.groups[0] = {5};
+    const auto battle_bytes = view::view_hints(with_battle);
+    expect(view::view_hints(battle_bytes) == with_battle, "the battle camera and control groups round trip in a campaign save");
+    for (std::size_t size = 0; size < battle_bytes.size(); ++size)
+        expect(view::view_hints(std::vector<std::uint8_t>(battle_bytes.begin(), battle_bytes.begin() + static_cast<std::ptrdiff_t>(size))) == view::ViewHints{},
+            "truncated battle hints restore no partial UI state");
+    auto no_camera = with_battle; no_camera.battle->view.camera.reset();
+    expect(view::view_hints(view::view_hints(no_camera)) == no_camera, "a battle without a camera keeps its groups");
+    auto plain = hints; plain.story_gui = {};
+    auto earlier = view::view_hints(plain); earlier.resize(earlier.size() - 8); earlier[7] = 6; // two empty counts end version 7
+    expect(view::view_hints(earlier) == plain, "a save from before the story GUI state keeps its other UI state");
+    earlier.pop_back(); earlier[7] = 5;
+    expect(view::view_hints(earlier) == plain, "a save from before the battle view keeps its other UI state");
+    auto held = with_battle.battle;
+    expect(view::take_saved_battle_view(held, 80, {2}) == battle.view && !held, "the restored battle takes its view once");
+    expect(view::take_saved_battle_view(held, 80, {2}) == eawr::viewer::BattleSaveView{}, "showing the battle again starts normally");
+    held = with_battle.battle;
+    expect(view::take_saved_battle_view(held, 80, {1}) == eawr::viewer::BattleSaveView{} && !held, "another seat never takes the saver's screen");
+    held = with_battle.battle;
+    expect(view::take_saved_battle_view(held, 81, {2}) == eawr::viewer::BattleSaveView{} && !held, "a later battle never takes an older battle's screen");
     const auto dismissed = acknowledged;
     expect(!view::acknowledge_battle_summary(acknowledged, frame, 999) && acknowledged == dismissed,
         "stale callbacks cannot replace either acknowledgement");
@@ -183,6 +213,11 @@ void saved_auto_summary_roundtrip() {
     if (!source) throw std::runtime_error("summary save fixture has no automatic outcome");
     view::ViewHints hints;
     hints.automatic_summary = checked(view::encode_auto_summary_hint(*source, "Mod_Planet"));
+    // The hash comparison below also proves that a battle camera and control groups stay outside the state.
+    auto& battle = hints.battle.emplace();
+    battle.conflict = 77; battle.seat = {1};
+    battle.view.camera = eawr::viewer::BattleSaveCamera{{1.0F, 2.0F, 3.0F}, 0.5F, 15.0F, 30.0F};
+    battle.view.groups[1] = {4, 2};
     const auto save = [](auto& owner, const std::string& name, const view::ViewHints& ui) {
         const auto target = owner.completed_tick() + 1;
         platform::LiveSaveRequest request; request.seat = {1}; request.name = name;
@@ -402,7 +437,8 @@ void bounty_mapping() {
     frame.result = result;
     expect(!view::live_campaign_bounty(frame, 70, 2, text), "unknown tally stays absent even for corruption faction");
     expect(!summary(2).bounty, "summary preserves an absent published tally");
-    frame.result->bounty = eawr::sim::math::Fixed::from_raw(42 * eawr::sim::math::Fixed::scale);
+    const auto whole = [](std::int64_t credits) { return eawr::sim::math::Fixed::from_raw(credits * eawr::sim::math::Fixed::scale); };
+    frame.result->bounties = {{1, whole(42)}};
     const auto saved = *frame.result;
     auto bounty = view::live_campaign_bounty(frame, 70, 1, text);
     expect(bounty && bounty->positive && !bounty->benefits_from_corruption
@@ -411,7 +447,14 @@ void bounty_mapping() {
     expect(summary(1).bounty == bounty && *frame.result == saved,
         "production namer binds the returned tally into the native summary without changing the result");
     expect(!view::live_campaign_bounty(frame, 71, 1, text), "another conflict cannot reuse the tally");
-    frame.result->bounty = eawr::sim::math::Fixed{};
+    expect(!view::live_campaign_bounty(frame, 70, 2, text) && !summary(2).bounty, "a player without a row never sees another player's tally");
+    // #4476: two humans of one match read the same result; each summary shows its own player's salvage.
+    frame.result->bounties = {{1, whole(42)}, {2, whole(7)}};
+    const auto shared = *frame.result;
+    expect(summary(1).bounty && summary(1).bounty->caption == "Salvage collected: $ 42"
+        && summary(2).bounty && summary(2).bounty->caption == "Salvage collected: $ 7" && *frame.result == shared,
+        "each player's summary carries that player's own tally");
+    frame.result->bounties = {{1, {}}, {2, {}}};
     expect(!view::campaign_bounty_visible(view::live_campaign_bounty(frame, 70, 1, text)),
         "ordinary zero bounty remains hidden");
     expect(summary(1).bounty && !view::campaign_bounty_visible(summary(1).bounty),
@@ -430,7 +473,7 @@ void bounty_mapping() {
         "auto-resolve reads only its own published tally through the same mapping");
     expect(summary(2).auto_resolved && summary(2).bounty == bounty,
         "production namer binds a published auto-resolve tally into the native summary");
-    outcome->result.bounty.reset();
+    outcome->result.bounties.clear();
     expect(!view::live_campaign_bounty(frame, 70, 2, text), "auto-resolve cannot invent an absent tally");
     expect(!summary(2).bounty, "auto-resolve summary preserves an absent published tally");
 }

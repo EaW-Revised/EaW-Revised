@@ -32,6 +32,9 @@ REVIEWED = {
     # Asks the OS whether a drive letter's volume is a spinning disk (a storage-property query on the volume device, zero
     # bytes read, no file of the game); the model prefetch uses it to size its reader pool.
     "src/core/host_probe.cpp": "volume seek-penalty query for the reader count, no asset read",
+    # Handle-relative files of the player's own user-data folder (saved mod profiles, load notes); no asset read.
+    "src/core/verified_folder.cpp": "profiles and load notes in player user data, no asset read",
+    "include/eawr/core/verified_folder.hpp": "profiles and load notes in player user data, no asset read",
     # An opt-in diagnostic trace file written by the galactic AI barrier; it reads no asset.
     "src/campaign/game_session.cpp": "opt-in oracle trace output, no asset read",
     # Write-only per-tick JSONL of the galactic live session (EAWR_GC_TICK_TRACE, #6933); it reads no file.
@@ -43,6 +46,8 @@ REVIEWED = {
     "src/core/perf_diag_feed_writer.cpp": "opt-in write-only telemetry feed, reads only OS counters, no asset read",
     # The per-script Lua cost report (EAWR_SCRIPT_PROFILE): writes one JSON and one text file; it reads no file.
     "src/core/script_profile.cpp": "opt-in write-only script cost report, no asset read",
+    # The native oracle trace of a campaign session: appends one text line per tick to a file the caller names; it reads no file.
+    "src/core/trace_file.cpp": "opt-in write-only diagnostic trace, no asset read",
     "src/core/perf_diag_threads.cpp": "per-thread CPU counters and CPU model for the telemetry feed, reads only /proc counters, no asset read",
 }
 
@@ -150,7 +155,7 @@ def mods_violations(relative: str, text: str) -> list[str]:
             if kind == '"':
                 if not header.startswith(("eawr/mods/", "eawr/core/")) and not (
                         (profile or windows_profile or digest) and header == "profile_io.hpp") and not (
-                        index_builder and header == "eawr/vfs/vfs.hpp") and not (
+                        index_builder and header in {"eawr/vfs/vfs.hpp", "eawr/vfs/patches.hpp"}) and not (
                         digest and header in {"eawr/platform/native_read.hpp", "../../third_party/xxhash/xxhash.h"}) and not (
                         index_builder and header == "eawr/platform/native_read.hpp") and not (
                         (digest or priority) and header == "thread_priority.hpp"):
@@ -229,6 +234,7 @@ MODS_PATH_MUST_FAIL = [
     ("src/mods/file_index_build.cpp", "#include <windows.h>"),
     ("src/mods/file_index.cpp", "#include <thread>"),
     ("src/mods/file_index.cpp", '#include "eawr/platform/native_read.hpp"'),
+    ("src/mods/file_index.cpp", '#include "eawr/vfs/patches.hpp"'),
     ("src/mods/file_index.cpp", "std::ifstream input(cache);"),
     ("src/mods/file_index.cpp", "std::ofstream output(cache);"),
     ("src/mods/discovery.cpp", '#include "eawr/vfs/vfs.hpp"'),
@@ -283,6 +289,7 @@ MODS_PATH_MUST_FAIL = [
 ]
 MODS_PATH_MUST_PASS = [
     ("src/mods/file_index_build.cpp", '#include "eawr/vfs/vfs.hpp"'),
+    ("src/mods/file_index_build.cpp", '#include "eawr/vfs/patches.hpp"'),
     ("src/mods/file_index_build.cpp", "filesystem.read_chunks(candidate, std::span(buffer.get(), chunk_bytes),"),
     ("src/mods/file_index_build.cpp", "#include <thread>"),
     ("src/mods/file_index_build.cpp", '#include "eawr/platform/native_read.hpp"'),

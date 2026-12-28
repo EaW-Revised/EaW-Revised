@@ -424,6 +424,73 @@ void test_teamless_idle_off_map() {
     }
 }
 
+// FO-07, FO-08 (legacy #742): the edges of the merge box and of the speed test, and the row's width. FoC's share of
+// the distance is unread between 0.33 and a third, so the 371 case pins the remake's 0.33.
+void test_group_merge_box() {
+    tactical::GroupSquadron far;
+    far.position = at(-1000, 0);
+    far.radius = units(30);
+    far.max_speed = units(10);
+    far.min_speed = units(2);
+    far.type = trio_type;
+    far.attack_distance = units(500);
+    const auto joined = [](const tactical::GroupSquadron& first, const tactical::GroupSquadron& second) {
+        const std::array<tactical::GroupSquadron, 2> pair{first, second};
+        const auto slots = tactical::squadron_group_slots(pair, at(0, 0));
+        expect(slots && slots.value()[0].lane && slots.value()[1].lane, "FO-07: the pair maps");
+        return slots && slots.value()[0].lane && slots.value()[1].lane
+            && slots.value()[0].lane->formation == slots.value()[1].lane->formation;
+    };
+    // A third of 1000 units (0.33) plus the other's radius of 40.
+    auto other = far;
+    other.radius = units(40);
+    other.position = at(-900, 369);
+    expect(joined(far, other), "FO-07: a radius that reaches the box joins");
+    other.position = at(-900, 371);
+    expect(!joined(far, other), "FO-07: one that stops short of it flies alone");
+    // Close to the destination the box is the radius doubled: 2 x 60 + 40.
+    auto close = far;
+    close.radius = units(60);
+    close.position = at(-100, 0);
+    other.position = at(59, 0);
+    expect(joined(close, other), "FO-07: near the destination the doubled radius is the box");
+    other.position = at(61, 0);
+    expect(!joined(close, other), "FO-07: and nothing past it joins");
+    // Each one's Min_Speed is at most 0.9 of the other's Max_Speed, tested both ways.
+    other.position = at(-900, 0);
+    for (const bool swap : {false, true}) {
+        auto slow = far;
+        auto fast = other;
+        fast.max_speed = units(20);
+        const auto pair = [&](const std::int64_t minimum) {
+            fast.min_speed = Fixed::from_raw(units(minimum).raw() / 10);
+            auto first = slow;
+            auto second = fast;
+            if (swap) {
+                std::swap(first, second);
+                std::swap(first.position, second.position);
+            }
+            return joined(first, second);
+        };
+        expect(pair(89), "FO-07: a minimum of 0.89 of the other's maximum joins");
+        expect(!pair(91), "FO-07: a minimum of 0.91 of the other's maximum does not");
+    }
+    // FO-08: four squadrons of radius 30 cover 4 x 60 x 60, so a row is 1.1 x 120 = 132 wide: two of 60 with three
+    // gaps of 4, their centres 32 either side of the path, and the rows' centres 30 either side of the point.
+    std::vector<tactical::GroupSquadron> four(4, far);
+    for (std::size_t index = 0; index < four.size(); ++index) {
+        four[index].position = at(-600, -150 + 100 * static_cast<std::int64_t>(index));
+    }
+    const auto slots = tactical::squadron_group_slots(four, at(600, 0));
+    expect(static_cast<bool>(slots), "FO-08: the four map");
+    if (!slots) return;
+    for (const auto& slot : slots.value()) {
+        expect(slot.lane && std::abs(std::abs(as_double(slot.lane->aside)) - 32.0) < 0.001
+                && std::abs(std::abs(as_double(slot.lane->ahead)) - 30.0) < 0.001,
+            "FO-08: a row is 1.1 times the root of the summed areas wide");
+    }
+}
+
 // C-27 (#552, #599, FO-07 to FO-11): four squadrons moved together by one command take four
 // slots around the destination and fly their formation's lanes there; moved one by one they
 // converge on the one point.

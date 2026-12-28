@@ -1,7 +1,10 @@
 #include "eawr/presentation/shader_activation.hpp"
+#include "eawr/presentation/translator_state.hpp"
 #include "eawr/core/sha256.hpp"
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace eawr::presentation::shader_activation;
@@ -129,8 +132,116 @@ void limits_and_failure() {
     REQUIRE(failed.progress().state == State::failed && !failed.result());
     Job empty(1, "empty", {}, {}); REQUIRE(empty.progress().state == State::complete);
 }
+// The effects of one layer are worked on together; the result keeps the order by name.
+void work_by_layer() {
+    std::vector<std::string> worked;
+    std::vector<Input> inputs;
+    for (const auto* name : {"a", "b", "c", "d", "e"}) {
+        inputs.push_back(input(name));
+        inputs.back().layer = name[0] == 'b' || name[0] == 'd' ? "mod" : "base";
+    }
+    Operations plan{[&](const Input& effect, const Cancellation&) { worked.push_back(effect.effect); return Prepared{payload(), {{0, 0}}, {}}; },
+        [](const Input&, const Prepared&, Variant, const Cancellation&) { return Admitted{payload(), {}}; }};
+    Job job(1, "chain", inputs, plan);
+    job.step(100);
+    REQUIRE((worked == std::vector<std::string>{"a", "c", "e", "b", "d"}));
+    const auto generation = job.result();
+    REQUIRE(generation && generation->effects.size() == 5U);
+    for (std::size_t index = 0; index < 5U; ++index) {
+        REQUIRE(generation->effects[index].input.effect == inputs[index].effect && generation->effects[index].variants.size() == 1U);
+        REQUIRE(generation->effects[index].input.bytes.empty());
+    }
+}
+// SAC-41: the translator worked at the start and is lost in the middle of a load, for good after the third failure.
+void translator_lost_in_the_middle() {
+    std::size_t preparations = 0, admissions = 0;
+    auto work = operations(preparations, admissions);
+    work.prepare = [inner = std::move(work.prepare)](const Input& effect, const Cancellation& cancellation) {
+        const auto lost = [](const report::Reason reason) { return Prepared{{}, {}, {{report::FailureStage::stage_compile, reason, report::Severity::error}}}; };
+        if (effect.effect == "b") return lost(report::Reason::translator_stopped);
+        if (effect.effect == "d") return lost(report::Reason::dependency_unavailable);
+        return inner(effect, cancellation);
+    };
+    std::vector<Input> effects;
+    for (const auto* name : {"a", "b", "c", "d"}) { effects.push_back(input(name)); effects.back().adapter = name; }
+    Publisher publisher;
+    Job job(publisher.begin(), "chain", std::move(effects), std::move(work));
+    job.step(100);
+    REQUIRE(job.progress().state == State::complete && publisher.publish(job));
+    const auto generation = publisher.active();
+    for (const std::size_t kept : {0U, 2U}) REQUIRE(route(generation->effects[kept], {0, 0}) == report::Route::translated);
+    for (const std::size_t left : {1U, 3U}) REQUIRE(route(generation->effects[left], {0, 0}) == report::Route::hand_adapter_approximation);
+}
+// SAC-41: one run of the game with several mod setups. A reason is said when it is new, and again after a load that worked.
+void reasons_in_one_run() {
+    TranslatorState state;
+    const auto said = [&](const std::string& problem) { state.off(problem); return state.take_line(); };
+    const std::string missing = "the package is not installed", damaged = "the package cannot be used";
+    const auto first = said(missing);
+    REQUIRE(first.find(missing) != std::string::npos && state.take_line().empty());
+    REQUIRE(said(missing).empty());
+    REQUIRE(said(damaged).find(damaged) != std::string::npos && said(damaged).empty());
+    state.worked();
+    REQUIRE(state.take_line().empty() && said(missing) == first);
+}
+void prepare_beside_the_frames() {
+    const auto main_thread = std::this_thread::get_id();
+    std::atomic<bool> go{};
+    std::atomic<std::size_t> prepared{};
+    std::size_t admitted{};
+    Operations slow{[&](const Input&, const Cancellation& cancellation) {
+        while (!go && !cancellation.cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (std::this_thread::get_id() != main_thread) ++prepared;
+        return Prepared{payload(), {{0, 0}}, {}};
+    }, [&](const Input&, const Prepared&, Variant, const Cancellation&) {
+        if (std::this_thread::get_id() == main_thread) ++admitted;
+        return Admitted{payload(), {}};
+    }};
+    {
+        Job job(1, "chain", {input("a"), input("b")}, background_prepare(slow, std::chrono::milliseconds(1)));
+        for (int step = 0; step < 5; ++step) job.step(100);
+        REQUIRE(job.waiting() && job.progress().state == State::running && job.progress().work == 0U && job.progress().prepared == 0U);
+        REQUIRE(job.finished_effects() == 0U && prepared == 0U);
+        go = true;
+        while (job.progress().state == State::running) job.step(100);
+        REQUIRE(!job.waiting() && job.progress().state == State::complete && job.progress().work == 4U && job.progress().prepared == 2U);
+        REQUIRE(prepared == 2U && admitted == 2U && job.result());
+    }
+    go = false;
+    {
+        Job job(1, "chain", {input()}, background_prepare(slow, std::chrono::milliseconds(1)));
+        job.step(1);
+        REQUIRE(job.waiting());
+        job.cancel(); job.step(1);
+        REQUIRE(job.progress().state == State::cancelled && !job.result());
+    } // the running work ends with the job, it is not left behind
+    REQUIRE(prepared == 3U && admitted == 2U);
+    auto throwing = slow;
+    throwing.prepare = [](const Input&, const Cancellation&) -> Prepared { throw std::runtime_error("owner failure"); };
+    Job failed(1, "chain", {input()}, background_prepare(throwing, std::chrono::seconds(10)));
+    failed.step(100);
+    REQUIRE(failed.progress().state == State::failed && !failed.result());
+    // The error comes after a step that had to wait: the job has ended and must not say that it still waits.
+    go = false;
+    throwing.prepare = [&](const Input&, const Cancellation& cancellation) -> Prepared {
+        while (!go && !cancellation.cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        throw std::runtime_error("owner failure");
+    };
+    Job late(1, "chain", {input()}, background_prepare(throwing, std::chrono::milliseconds(1)));
+    late.step(100);
+    REQUIRE(late.waiting() && late.progress().state == State::running);
+    go = true;
+    while (late.progress().state == State::running) late.step(100);
+    REQUIRE(!late.waiting() && late.progress().state == State::failed && !late.result());
+    go = false;
+    Job stopped(1, "chain", {input()}, background_prepare(slow, std::chrono::milliseconds(1)));
+    stopped.step(1);
+    REQUIRE(stopped.waiting());
+    stopped.cancel(); stopped.step(1);
+    REQUIRE(!stopped.waiting() && stopped.progress().state == State::cancelled);
+}
 }
 int main() {
-    try { deterministic_work_and_routes(); policy_and_missing(); publication_and_cancellation(); limits_and_failure(); }
+    try { work_by_layer(); translator_lost_in_the_middle(); reasons_in_one_run(); prepare_beside_the_frames(); deterministic_work_and_routes(); policy_and_missing(); publication_and_cancellation(); limits_and_failure(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

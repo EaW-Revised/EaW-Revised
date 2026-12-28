@@ -305,8 +305,8 @@ def mutations(data: bytes, players, units, commands) -> list[tuple[str, bytes, s
     result.append(("tick-rate", bytes(rate), "EAWR-SIM-0302", "tick denominator at offset 28 changed from 30 to 60"))
 
     flags = bytearray(data)
-    put(flags, HEADER_SIZE + 16, "<I", 3)
-    result.append(("player-flags", bytes(flags), "EAWR-SIM-0302", "player 1 flags changed from 1 to 3 (unknown bit)"))
+    put(flags, HEADER_SIZE + 16, "<I", 5)
+    result.append(("player-flags", bytes(flags), "EAWR-SIM-0302", "player 1 flags changed from 1 to 5 (unknown bit)"))
 
     owner = bytearray(data)
     put(owner, unit_base + 8 * 80 + 16, "<I", 4)
@@ -321,8 +321,8 @@ def mutations(data: bytes, players, units, commands) -> list[tuple[str, bytes, s
     result.append(("order", order, "EAWR-SIM-0304", "first two command records swapped; (tick, player, sequence) decreases"))
 
     issuer = bytearray(data)
-    put(issuer, offsets[-1] + 4 + 8, "<I", 3)
-    result.append(("issuer", bytes(issuer), "EAWR-SIM-0306", "last command issuer changed from player 2 to non-commandable player 3"))
+    put(issuer, offsets[-1] + 4 + 8, "<I", 4)
+    result.append(("issuer", bytes(issuer), "EAWR-SIM-0306", "last command issuer changed from player 2 to undeclared player 4"))
 
     unit_order = bytearray(data)
     list_start = offsets[2] + 4 + 24 + 8 + 8

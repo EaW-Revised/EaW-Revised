@@ -31,6 +31,7 @@ campaign::SpaceEntryInputs entry_inputs(const units::UnitTables& tables);
 units::UnitTables tables_for_entry();
 void rider_bonus(tt::TacticalContent& content);
 gc::GalacticSetup galaxy_for_entry();
+void installed_map_spawn(const std::string& id);
 void salvage_contracts();
 void script_manifest_contracts();
 void ai_module_refusal_contracts();
@@ -68,6 +69,7 @@ void installed_commanders(const campaign::CampaignSetupPlan& plan, const units::
 void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalog,
     data::galactic::GalacticData authored, const units::GalacticTypeTable& types,
     campaign::CampaignSetupOptions options, bool multiplayer_difficulty = false);
+void installed_many_maps();
 void installed(bool garrison_only = false, bool population_only = false, bool commander_only = false, bool superweapon_only = false,
     bool layers_only = false, bool multiplayer_difficulty = false, bool orphan_only = false, bool facts_only = false,
     int departed_only = 0);

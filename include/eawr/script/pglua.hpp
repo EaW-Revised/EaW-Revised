@@ -17,11 +17,6 @@ struct RetailIdentity {
     std::string archive_sha256;
 };
 
-struct PgluaLocation {
-    std::int32_t prototype_id{0};
-    std::uint32_t pc{0};
-};
-
 struct PgluaPrototypeInfo {
     std::int32_t persistence_id{0};
     std::vector<std::uint32_t> path;
@@ -31,7 +26,6 @@ struct PgluaPrototypeInfo {
 struct ConvertedChunk {
     std::vector<std::byte> bytes;
     std::vector<PgluaPrototypeInfo> prototypes;
-    std::vector<PgluaLocation> unsupported_execution;
 };
 
 // Decode the fixed-width retail representation, validate the bounded proven

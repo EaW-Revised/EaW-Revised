@@ -15,6 +15,8 @@
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/world.hpp"
 
 #include <unordered_map>
@@ -265,8 +267,13 @@ struct Host {
         return found != players.end() && found->second->neutral;
     }
     std::set<tactical::PlayerId> switch_pending; // AiSetup::switch_players the plot has not switched yet (WGS-136)
-    // A seat took the faction over: the AI no longer plays it.
+    // A seat holds the faction: it took it over, or its human has not left the battle yet (MP-37). The AI does not play it.
     [[nodiscard]] bool ai_controller_taken(tactical::PlayerId id) const {
+        if (std::find(setup.departure_players.begin(), setup.departure_players.end(), id) != setup.departure_players.end()) {
+            if (world == nullptr) return true;
+            const auto left = world->basic_ai_players(); // changes only at the world's tick commit, between the turns and the script service
+            if (std::find(left.begin(), left.end(), id) == left.end()) return true;
+        }
         if (snapshot && snapshot->controller_policy()) {
             for (const auto& row : snapshot->controller_policy()->factions)
                 if (row.player == id && row.mode != tactical::FactionController::ai) return true;
@@ -311,7 +318,7 @@ inline const ViewUnit* unit_by_id(const Host& host, const sim::EntityId id) {
 
 // TL-27: a script's engine-only order on an object (its owner, visibility, position, flags) goes out in the owner's name
 // when the owner is commandable, else in the first commandable player's name. These orders do not check who owns the
-// object. (A story battle's background side issues its unit orders itself.)
+// object. (A background side issues its unit orders itself.)
 inline tactical::PlayerId script_issuer(const Host& host, const tactical::PlayerId owner) {
     if (host.world == nullptr) return owner;
     const auto players = host.world->players();
@@ -375,24 +382,9 @@ inline std::optional<math::Vec3> position_of_handle(const Handle& wrapper) {
     return math::Vec3{x.value(), y.value(), z.value()};
 }
 
-// A position argument: a game object (its position), a position wrapper or a
-// position list {x, y, z}.
-inline std::optional<math::Vec3> position_of(const Host& host, const Value& value) {
-    if (const ViewUnit* unit = live_object(host, value)) return unit->position;
-    if (const Handle* wrapper = as_handle(value, handle_position)) return position_of_handle(*wrapper);
-    const auto* list = std::get_if<std::vector<Value>>(&value.data);
-    if (list == nullptr || list->size() != 3) return std::nullopt;
-    math::Vec3 out;
-    math::Fixed* axes[] = {&out.x, &out.y, &out.z};
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const auto* coordinate = std::get_if<LuaNumber>(&(*list)[axis].data);
-        if (coordinate == nullptr) return std::nullopt;
-        auto fixed = numeric::to_fixed(*coordinate);
-        if (!fixed) return std::nullopt;
-        *axes[axis] = fixed.value();
-    }
-    return out;
-}
+// EX-51: every call that takes a position reads it here (plan_bindings.cpp): a game object, an AI target (its object, or a
+// region's centre), a TaskForce (its position), a position wrapper or a position list {x, y, z}.
+std::optional<math::Vec3> position_of(const Host& host, const Value& value);
 
 // SSU-03/FH-40: a caller sees its own creation facts before ordered world commit.
 // No other script instance reads or mutates this transaction's commands.
@@ -574,14 +566,64 @@ inline LuaNumber average_contrast(const Host& host, const AiType& self, std::uin
     return sum / LuaNumber(counted);
 }
 
+// ---- Land garrisons (FH-26, docs/research/land/R8-garrison-edge-cases.md) -----------------
+
+// The physical host the named object stands for, when the unit may enter that kind of host by behaviour and category
+// (LC-37); invalid_entity_id otherwise. No owner or slot question.
+inline sim::EntityId garrison_holder(const Host& host, const ViewUnit& unit, const ViewUnit& target) {
+    if (host.world == nullptr || host.setup.domain != tactical::BattleDomain::land) return sim::invalid_entity_id;
+    const auto* entrant = host.world->land_garrison_rule(unit.type);
+    if (entrant == nullptr || !entrant->entrant) return sim::invalid_entity_id;
+    const auto holder = host.world->land_garrison_host(target.id);
+    const ViewUnit* physical = holder != sim::invalid_entity_id ? host.view->find(holder) : nullptr;
+    const auto* rule = physical != nullptr ? host.world->land_garrison_rule(physical->type) : nullptr;
+    return rule != nullptr && units::land_garrison_compatible(*rule, *entrant) ? holder : sim::invalid_entity_id;
+}
+
+// LR8-18: the unit is not already inside something, the host is ownerless, allied or a neutral faction's, and the free
+// slots minus the pending entrants exceed the unit's value. An exact fit is refused.
+inline bool can_garrison(const Host& host, const ViewUnit& unit, const ViewUnit& target) {
+    if (unit.carrier != 0) return false;
+    if (target.owner != 0 && !host.allied(unit.owner, target.owner) && !host.neutral(target.owner)) return false;
+    const auto holder = garrison_holder(host, unit, target);
+    if (holder == sim::invalid_entity_id) return false;
+    const auto room = host.world->land_garrison_room(holder);
+    return room && *room > static_cast<std::int64_t>(host.world->land_garrison_rule(unit.type)->value);
+}
+
 // ---- Unit abilities (#76, docs/behaviour/space-abilities.md AB-44) ------------------------
 
-// The kind a script's ability name reaches. AB-72: SPREAD_OUT is modelled for scripts in space only; in a land battle
-// the calls answer as for any unmodelled ability.
+// The kind a script's ability name reaches: the space kinds in space, the whole vocabulary on land (WLAB-01, WLAB-80).
+// AB-72: SPREAD_OUT is modelled for scripts in space only; in a land battle the calls answer as for any unmodelled ability.
 inline tactical::AbilityKind script_ability_kind(const Host& host, std::string_view name) {
-    const auto kind = tactical::ability_kind(name);
-    return kind == tactical::AbilityKind::spread_out && host.setup.domain == tactical::BattleDomain::land
-        ? tactical::AbilityKind::none : kind;
+    if (host.setup.domain != tactical::BattleDomain::land) return tactical::ability_kind(name);
+    const auto kind = tactical::land_ability_kind(name);
+    return kind == tactical::AbilityKind::spread_out ? tactical::AbilityKind::none : kind;
+}
+
+// A land squad as a script sees it: the commanded squad object and the soldiers or vehicle it moves (WLAB-03). Nothing
+// outside a land battle. The unit may be the squad or one of its members.
+struct LandSquadView {
+    sim::EntityId root{};
+    std::vector<const ViewUnit*> members;
+};
+inline std::optional<LandSquadView> land_squad_view(const Host& host, const ViewUnit& unit) {
+    const auto* movement = host.world != nullptr ? host.world->land_movement() : nullptr;
+    if (movement == nullptr) return std::nullopt;
+    const auto squads = movement->squads();
+    const auto members = movement->members();
+    auto squad = static_cast<std::size_t>(std::find_if(squads.begin(), squads.end(),
+        [&](const auto& row) { return row.object == unit.id; }) - squads.begin());
+    if (squad == squads.size()) {
+        const auto member = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object == unit.id; });
+        if (member == members.end()) return std::nullopt;
+        squad = member->squad;
+    }
+    LandSquadView result{squads[squad].object, {}};
+    for (const auto& member : members)
+        if (member.squad == squad)
+            if (const ViewUnit* body = host.view->find(member.object)) result.members.push_back(body);
+    return result;
 }
 
 // One modelled ability of a unit as the Lua ability calls read it. A squadron container stands
@@ -611,6 +653,9 @@ inline AbilityView ability_view(const Host& host, const ViewUnit& unit, tactical
         for (const sim::EntityId member : unit.members) {
             if (const ViewUnit* craft = host.view->find(member)) add(*craft);
         }
+    } else if (const auto squad = land_squad_view(host, unit);
+               squad && squad->root == unit.id && !tactical::ability_kind_flags(kind).team) {
+        for (const ViewUnit* member : squad->members) add(*member); // WLAB-03: only a team ability is the squad's own
     } else {
         add(unit);
     }
@@ -658,17 +703,65 @@ inline bool authored_ability(const Host& host, const ViewUnit& unit, const std::
     for (const sim::EntityId member : unit.members) {
         if (const ViewUnit* craft = host.view->find(member); craft != nullptr && has_type(*craft)) return true;
     }
+    if (const auto squad = land_squad_view(host, unit); squad && squad->root == unit.id)
+        return std::any_of(squad->members.begin(), squad->members.end(), [&](const ViewUnit* member) { return has_type(*member); });
+    return false;
+}
+
+// The kind the ability calls act on for this unit. On land an authored ability the battle bound no slot for answers as a
+// cut one (AB-03) instead of as an ability the unit lacks.
+inline tactical::AbilityKind unit_ability_kind(const Host& host, const ViewUnit& unit, const std::string& ability) {
+    const auto kind = script_ability_kind(host, ability);
+    if (kind == tactical::AbilityKind::none || host.setup.domain != tactical::BattleDomain::land
+        || ability_view(host, unit, kind).has || !authored_ability(host, unit, ability)) return kind;
+    return tactical::AbilityKind::none;
+}
+
+// WLAB-77, WLAB-80: Activate_Ability(name, value) in a land battle. True or false switches the ability; an object or a
+// position is the target of a targeted ability, in the form that ability takes. The order goes to the whole squad (WLAB-03).
+// Answers whether a targeted order was issued.
+inline bool request_land_ability(BindingContext& context, const Host& host, const ViewUnit& unit, const std::string& ability,
+    const tactical::AbilityKind kind, const Value* on) {
+    const auto squad = land_squad_view(host, unit);
+    const auto issue = [&](const tactical::AbilityAction action, ValueList target) {
+        ValueList arguments;
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(unit.owner))));
+        arguments.push_back(handle(handle_game_object, squad ? squad->root : unit.id));
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(kind))));
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(action))));
+        for (auto& value : target) arguments.push_back(std::move(value));
+        context.issue_command(std::string(verb_ability), std::move(arguments));
+    };
+    if (const bool* flag = on != nullptr ? std::get_if<bool>(&on->data) : nullptr) {
+        issue(*flag ? tactical::AbilityAction::activate : tactical::AbilityAction::deactivate, {});
+        return false;
+    }
+    const auto rule = host.world != nullptr ? host.world->land_ability_target_rule(kind) : tactical::AbilityTargetRule{false, false};
+    const ViewUnit* object = on != nullptr ? destination_object(host, *on) : nullptr;
+    if (object != nullptr && rule.object) {
+        issue(tactical::AbilityAction::activate, {handle(handle_game_object, object->id)});
+        return true;
+    }
+    const auto point = object != nullptr ? std::optional(object->position) : on != nullptr ? position_of(host, *on) : std::nullopt;
+    if (point && rule.point) {
+        issue(tactical::AbilityAction::activate, {number(numeric::from_fixed(point->x)), number(numeric::from_fixed(point->y)),
+            number(numeric::from_fixed(point->z))});
+        return true;
+    }
+    context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: expects "
+        + (rule.object ? "a target object" : rule.point ? "a target position" : "true or false"));
     return false;
 }
 
 // Activate_Ability(name, on) on one unit (FH-24, AB-13, AB-44): an ability the unit lacks draws
 // only a script warning, a cut one (AB-03) is reported, and a modelled one that is ready is
 // switched on or off by an ability command. The four power modes take no target; BARRAGE takes a target position
-// (BARR-06); the targeted ION_CANNON_SHOT (#561, AB-69) is not switched from Lua: its autofire serves the engine's players.
+// (BARR-06), SUPER_LASER a target object (WSPL-10); the targeted ION_CANNON_SHOT (#561, AB-69) is not switched from Lua:
+// its autofire serves the engine's players.
 // Answers whether a BUZZ_DROIDS activation was issued (WAB-76: the unit call reports it to its script).
 inline bool request_ability(BindingContext& context, const Host& host, const ViewUnit& unit, const std::string& ability,
     const Value* on) {
-    const auto kind = script_ability_kind(host, ability);
+    const auto kind = unit_ability_kind(host, unit, ability);
     if (kind == tactical::AbilityKind::none) {
         if (authored_ability(host, unit, ability)) {
             context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: the ability is cut (#76)");
@@ -682,6 +775,7 @@ inline bool request_ability(BindingContext& context, const Host& host, const Vie
             "Activate_Ability(" + ability + ") is not admitted at the object-turn seam");
         return false;
     }
+    if (host.setup.domain == tactical::BattleDomain::land) return request_land_ability(context, host, unit, ability, kind, on);
     if (kind == tactical::AbilityKind::ion_cannon_shot) {
         context.report(authoritative::codes::unsupported_api,
             "Activate_Ability(" + ability + ") ignored: a targeted ability is not switched from Lua (#561)");
@@ -751,16 +845,20 @@ inline bool request_ability(BindingContext& context, const Host& host, const Vie
         return true;
     }
     const bool* flag = on != nullptr ? std::get_if<bool>(&on->data) : nullptr;
-    if (flag == nullptr) {
-        context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: expects true or false");
+    // WSPL-10: SUPER_LASER from Lua takes the object to fire at, as a click of its button on that ship.
+    const auto* laser_target = kind == tactical::AbilityKind::super_laser && on != nullptr ? destination_object(host, *on) : nullptr;
+    if (flag == nullptr && laser_target == nullptr) {
+        context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: expects "
+            + (kind == tactical::AbilityKind::super_laser ? "a target object" : "true or false"));
         return false;
     }
     ValueList arguments;
     arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(unit.owner))));
     arguments.push_back(handle(handle_game_object, unit.id));
     arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(kind))));
-    const auto action = *flag ? tactical::AbilityAction::activate : tactical::AbilityAction::deactivate;
+    const auto action = laser_target || *flag ? tactical::AbilityAction::activate : tactical::AbilityAction::deactivate;
     arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(action))));
+    if (laser_target) arguments.push_back(handle(handle_game_object, laser_target->id));
     context.issue_command(std::string(verb_ability), std::move(arguments));
     return false;
 }

@@ -13,6 +13,7 @@
 #include "eawr/presentation/ui/revised_features.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 
+#include <array>
 #include <filesystem>
 #include <cstdint>
 #include <optional>
@@ -68,6 +69,13 @@ public:
     [[nodiscard]] static std::uint64_t generation() noexcept;
 };
 
+// AB-45: the local player turned "abilities default to autofire" off. Main thread; only for a battle or campaign that starts new
+// on this machine (a room agrees each player's own value, a save and a replay keep theirs).
+[[nodiscard]] inline bool local_manual_abilities() noexcept {
+    const auto* settings = ActiveSettings::get();
+    return settings != nullptr && !settings->gameplay.abilities_autofire;
+}
+
 // Apply the effective GameConstants delay and the active player setting to all tooltip surfaces.
 void set_authored_tooltip_delay(std::int32_t delay_ms);
 [[nodiscard]] std::uint64_t active_tooltip_delay_ms() noexcept;
@@ -94,6 +102,11 @@ struct ApplyTargets final {
 void apply_audio(const presentation::ui::AudioSettings& audio, ApplyReport& report);
 // Also checks the current engine state: startup and menu commits never repeat a display setter.
 void apply_video(const presentation::ui::VideoSettings& video, const ApplyTargets& targets, ApplyReport& report);
+// The texture detail of the mounted GraphicDetails.xml (#3045). Pinned (the start) keeps the renderer's own value: an
+// evidence run, or --eawr-texture-mip-drop. A load calls apply_texture_detail before it uploads textures, on any thread;
+// without saved settings it does nothing. Textures already resident keep their mips until they are uploaded again.
+void unpin_texture_detail();
+void apply_texture_detail(const std::array<int, 4>& mip_levels);
 // A missing, damaged or foreign-version record uses fresh defaults without replacing launch geometry.
 // `store` names the settings file; the game's own window place (eawr-window.cfg) sits beside it.
 void apply_startup_video(const presentation::ui::SettingsLoad& loaded, const SettingsStore& store, ApplyTargets targets,
@@ -118,6 +131,8 @@ struct VideoApplyCounts final {
 void fit_settled_window();
 // ST-P2: update only when the effective cap changes; menu includes the demo battle.
 void update_frame_pacing(const presentation::ui::VideoSettings& video, bool menu);
+// #4978: diagnostic pacing of this process. It wins in update_frame_pacing and apply_video and is never stored.
+void set_diagnostic_pacing(const presentation::ui::FramePacingOverride& pacing) noexcept;
 
 // The profile a render-profile setting stands for in this run: the setting when explicit, else
 // `fallback` (the run's own default).

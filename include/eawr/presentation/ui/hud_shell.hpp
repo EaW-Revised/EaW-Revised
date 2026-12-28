@@ -63,6 +63,9 @@ struct SideNames {
 };
 inline constexpr std::string_view pirates_faction_name = "Pirates";
 [[nodiscard]] std::size_t allegiance_emblem_index(std::string_view faction, const SideNames& sides) noexcept;
+// WGUI-35, HCB-61: the Consortium's readouts hide the technology level. Project rule (#9163): the Consortium is the side that
+// `Corrupt_Side_Name` names, "Underworld" when the data names none. Every other faction, a mod's own included, shows it.
+[[nodiscard]] bool hides_technology(std::string_view faction, const SideNames& sides) noexcept;
 
 // The tactical HUD's shell component and the model it names. Retail:
 // `i_main_skirmish`, `i_tactical_controls.alo`.
@@ -95,7 +98,13 @@ struct HudShellMesh {
     std::optional<std::uint32_t> alternate;
     // First UV offset per second of the HUD effect clock (shell_uv_scroll); (0, 0) is a static mesh.
     std::array<float, 2> uv_scroll_rate{0.0F, 0.0F};
+    [[nodiscard]] bool scrolls() const noexcept { return uv_scroll_rate[0] != 0.0F || uv_scroll_rate[1] != 0.0F; }
 };
+// The HUD effect clock (HCB-M5) `delta` seconds after `seconds`; it wraps where the environment's effect clock does.
+[[nodiscard]] double advance_shell_effect_time(double seconds, double delta) noexcept;
+// HCB-M1: a mesh's first UV at `seconds` on that clock, for art drawn without the scroll material (one canvas item holding
+// several meshes). The texture repeats, so whole turns are dropped.
+[[nodiscard]] assets::Vec2f scrolled_shell_uv(assets::Vec2f uv, const std::array<float, 2>& rate, double seconds) noexcept;
 
 // TM-09: the mounted pause shell held at the final frame of its first idle clip.
 struct PauseShell final {
@@ -153,7 +162,7 @@ struct HudBar {
 // #425: one unit card slot `s_select_NN` with its `s_health_NN` and `s_shield_NN` bars. The card's
 // portrait (the type's Icon_Name) is its base quad at texture size around the bone; the count text
 // (text 2, "x<n>") sits at the bone plus Text_Offset2 in the card's font.
-// #454: where a card draws its ability marks (docs/behaviour/foc-ability-buttons.md AB-08): the first
+// #454: where a card draws its ability marks (docs/behaviour/foc-ability-buttons.md CBA-08): the first
 // ability's icon, dial and autofire box at Icon_Offset, Build_Dial_Offset and Overlay_Offset, the
 // second's at Upper_Effect_Offset, Build_Dial2_Offset and Overlay2_Offset, all from the bone.
 struct HudCardMarks {
@@ -180,7 +189,7 @@ struct HudCardSlot {
     std::optional<HudBar> shield;
 };
 
-// #454: an ability button `special_button_NN` (AB-05..AB-07): its base, the icon drawn over it, the
+// #454: an ability button `special_button_NN` (CBA-05..CBA-07): its base, the icon drawn over it, the
 // press flash (`pressed`), the disabled art, the recharge dial and the autofire outline frames
 // (`alternates`) it cycles at Anim_FPS.
 struct HudAbilityButton {
@@ -233,7 +242,7 @@ struct HudIconText {
 // level (including any campaign adjustment), independently of this presenter.
 struct TacticalTechView {
     std::int32_t displayed_level{};
-    HudFaction faction{HudFaction::rebel};
+    bool consortium{}; // hides_technology() of the local faction
     bool multiplayer{true};
     bool space{true};
     bool operator==(const TacticalTechView&) const = default;
@@ -258,6 +267,16 @@ struct HudTimerStyle {
     const data::ui::CommandBarCatalog& catalog, std::string_view component);
 [[nodiscard]] std::optional<double> hud_timer_progress(std::uint64_t frame,
     std::optional<std::uint64_t> due_frame, std::uint32_t duration_frames) noexcept;
+// WSL-29: the one moment a player's free-garrison countdown runs out. Feed it the timer published
+// with `frame`; it answers true once for each countdown that reached its deadline, and never for one
+// that was dropped early (the player left the battle).
+class GarrisonReadyCue final {
+public:
+    [[nodiscard]] bool service(std::uint64_t frame, std::optional<std::uint64_t> due_frame) noexcept;
+
+private:
+    std::optional<std::uint64_t> due_;
+};
 
 struct HudShell {
     std::string model;
@@ -335,6 +354,13 @@ struct HudReinforcePane {
 [[nodiscard]] HudReinforcePane reinforce_pane(const data::ui::ShellAnchors& shell, const data::ui::CommandBarCatalog& catalog,
                                               const data::ui::TextDatabase* text = nullptr);
 
+// HCB-65/78 (#9082): the faces and point sizes of the production panel's texts, from their components
+// (command_component_font): the queue slots' percentages, and the pane's pool counts, population and close label.
+struct BattleMessageLooks;
+void apply_production_fonts(std::vector<HudQueueSlot>& queue, const data::ui::CommandBarCatalog& catalog,
+                            const BattleMessageLooks& looks);
+void apply_production_fonts(HudReinforcePane& pane, const data::ui::CommandBarCatalog& catalog, const BattleMessageLooks& looks);
+
 // #944 (WHE-44, HCB-44): a hero tray frame. Each side is its own centred manual shell
 // (`good_hero_frame`/`evil_hero_frame`, Hidden, Manual_Offset: the caller places it); its art has one
 // `_ALT<n>` variant per shown hero count, its bones are the hero slots `hero_slot_<side>NN` and their
@@ -382,9 +408,9 @@ struct HeroStripLayout {
     std::vector<ReferencePoint> centres; // one per hero, in slot order
     std::size_t rows{};
 };
-[[nodiscard]] HeroStripLayout hero_strip_layout(const HudHeroFrame& frame, const ShellPlacement& placement,
-                                                std::size_t heroes, const HeroStripBounds& bounds,
-                                                double fallback_pitch);
+// Writes the layout into `out` and keeps its storage: the galaxy map lays the strip out every frame.
+void hero_strip_layout(const HudHeroFrame& frame, const ShellPlacement& placement, std::size_t heroes,
+                       const HeroStripBounds& bounds, double fallback_pitch, HeroStripLayout& out);
 
 // The time panel's buttons, in draw order.
 inline constexpr std::array<std::string_view, 4> tactical_panel_buttons{

@@ -1,5 +1,6 @@
 #include "eawr/mods/profile.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
+#include "eawr/core/verified_folder.hpp"
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -21,6 +22,63 @@ public:
     std::vector<fs::path> locations;
     std::vector<fs::path> roots() const override { return locations; }
 };
+}
+// #9455: the profile folder is swapped for a link to a folder outside user data at the moment the operation starts, after
+// the folder was checked. On Windows the held folder refuses the rename and the operation goes on as if nothing happened.
+struct Swap {
+    std::string operation;
+    fs::path from, held, outside;
+    bool reached{};
+} swap_plan;
+void swap_folder(const std::string_view operation, const fs::path&) {
+    if (operation != swap_plan.operation || swap_plan.reached) return;
+    swap_plan.reached = true;
+    std::error_code error;
+    fs::rename(swap_plan.from, swap_plan.held, error);
+    if (!error) fs::create_directory_symlink(swap_plan.outside, swap_plan.from, error);
+}
+void profile_swap(const fs::path& scratch) {
+    Profile inside;
+    inside.id = "same"; inside.name = "Inside";
+    auto foreign = inside; foreign.name = "Outside";
+    for (const std::string operation : {"read", "replace"}) {
+        const auto base = scratch / ("swap-" + operation);
+        const auto folder = base / "user/mods/profiles";
+        const auto held = base / "user/mods/held";
+        const auto outside = base / "outside";
+        CHECK(!save_profile(base / "user", inside));
+        const auto foreign_bytes = profile_to_json(foreign) + '\n';
+        write(outside / "same.json", foreign_bytes);
+        swap_plan = {operation, folder, held, outside};
+        eawr::core::VerifiedFolder::set_test_hook(&swap_folder);
+        if (operation == "read") {
+            const auto loaded = load_profile(base / "user", "same");
+            CHECK(loaded.profile && loaded.profile->name == "Inside");
+        } else {
+            auto changed = inside; changed.name = "Changed";
+            CHECK(!save_profile(base / "user", changed));
+            const auto now = load_profile((fs::exists(held) ? held : folder) / "same.json");
+            CHECK(now.profile && now.profile->name == "Changed");
+        }
+        eawr::core::VerifiedFolder::set_test_hook(nullptr);
+        CHECK(swap_plan.reached);
+#ifndef _WIN32
+        CHECK(fs::is_symlink(folder));
+        // The swapped folder is refused from now on.
+        CHECK(code(load_profile(base / "user", "same"), codes::profile_io));
+        CHECK(save_profile(base / "user", inside).has_value());
+#endif
+        CHECK(steam::read_text_file(outside / "same.json") == foreign_bytes);
+        CHECK(std::distance(fs::directory_iterator(outside), fs::directory_iterator{}) == 1);
+    }
+    // A link at the file's own name is not followed either.
+    const auto user = scratch / "swap-file";
+    CHECK(!save_profile(user, inside));
+    std::error_code error;
+    fs::remove(user / "mods/profiles/same.json");
+    write(scratch / "foreign.json", profile_to_json(foreign));
+    fs::create_symlink(scratch / "foreign.json", user / "mods/profiles/same.json", error);
+    if (!error) CHECK(code(load_profile(user, "same"), codes::profile_io));
 }
 int main(int argc, char* argv[]) {
     const auto scratch = fs::temp_directory_path() / ("eawr-profile-tests-"
@@ -51,6 +109,7 @@ int main(int argc, char* argv[]) {
         fs::remove_all(scratch);
         return failures ? 1 : 0;
     }
+    profile_swap(scratch);
     FakeSteamReader steam_reader;
     Profile profile;
     CHECK(profile.launch.render_thread == "separate");

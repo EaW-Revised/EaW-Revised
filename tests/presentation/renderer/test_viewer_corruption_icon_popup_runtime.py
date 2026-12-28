@@ -1,4 +1,4 @@
-"""WGCI-1/2: hovering a planet's per-type corruption icon opens its encyclopedia popup (lit capture)."""
+"""WGCI-1..3: the hover popups of a planet's corruption icons (lit captures)."""
 import json
 import os
 import pathlib
@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.presentation.renderer import test_viewer_galactic_mod_texts_runtime as mods
 from tests.presentation.renderer import test_viewer_planet_hud_runtime as support
 
 DRIVER = '''extends SceneTree
@@ -87,6 +88,8 @@ var elapsed = 0.0
 var hovered = false
 var hovered_at = 0.0
 var panning = false
+var still_at = 0.0
+var last_position = Vector2.ZERO
 func _initialize():
     var instance = load("res://main.tscn").instantiate()
     root.add_child(instance)
@@ -103,23 +106,29 @@ func _process(delta):
         var icon = root.find_child("planet_corruption_icon_101", true, false)
         var rect = icon.get_global_rect() if icon != null else Rect2()
         # The fixture planet sits off the left edge: pan the map with the arrow key until its icon is inside the
-        # viewport, then hover it.
+        # viewport, then hover it once the map stands still: an icon that slides on after the hover loses the pointer.
         if icon != null and icon.is_visible_in_tree() and rect.position.x > 60 and rect.end.x < 1200 and rect.position.y > 60 and rect.end.y < 520:
             if panning:
                 press_left(false)
                 panning = false
-            var motion = InputEventMouseMotion.new()
-            motion.position = rect.get_center()
-            motion.global_position = motion.position
-            Input.parse_input_event(motion)
-            hovered = true
-            hovered_at = elapsed
+            if rect.position != last_position:
+                last_position = rect.position
+                still_at = elapsed
+            elif elapsed - still_at > 0.5:
+                var motion = InputEventMouseMotion.new()
+                motion.position = rect.get_center()
+                motion.global_position = motion.position
+                Input.parse_input_event(motion)
+                hovered = true
+                hovered_at = elapsed
         elif not panning:
             press_left(true)
             panning = true
     if elapsed > 25.0 or (hovered and elapsed - hovered_at > 6.0):
         var card = root.find_child("CorruptionInformationCard", true, false)
-        var data = {"hovered": hovered, "visible": card != null and card.is_visible_in_tree(), "labels": [], "images": []}
+        var under_pointer = root.gui_get_hovered_control()
+        var on_icon = under_pointer != null and under_pointer.name == "planet_corruption_icon_101"
+        var data = {"hovered": hovered and on_icon, "visible": card != null and card.is_visible_in_tree(), "labels": [], "images": []}
         if card != null:
             var rect = card.get_global_rect()
             data["rect"] = [rect.position.x, rect.position.y, rect.size.x, rect.size.y]
@@ -201,6 +210,200 @@ class CorruptionInformationHoverRuntime(unittest.TestCase):
         card = self.capture("corruption-hover-empty")
         self.assertTrue(card["hovered"], card)
         self.assertFalse(card["visible"], card)
+
+
+AFTER_UNIT_CARD_DRIVER = '''extends SceneTree
+# Opens a unit card in the home planet's view, leaves the view, then rests the pointer on an information icon.
+var intro_page = %s
+var elapsed = 0.0
+var stage = "start"
+var stage_at = 0.0
+var tried = []
+var target = null
+var target_at = 0.0
+var facts = {"unit_card": "", "icon": "", "visible": false, "alpha": 0.0, "error": ""}
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func move(point):
+    var motion = InputEventMouseMotion.new()
+    motion.position = point
+    motion.global_position = point
+    Input.parse_input_event(motion)
+# The map point farthest from every planet: a wheel notch on a planet would select it instead of the home planet.
+func open_map_point():
+    var icons = root.find_children("planet_corruption_icon_*", "TextureRect", true, false)
+    var best = Vector2(640, 200)
+    var best_gap = -1.0
+    for x in range(120, 1200, 60):
+        for y in range(120, 480, 40):
+            var gap = 1.0e9
+            for icon in icons:
+                if icon.is_visible_in_tree(): gap = min(gap, icon.get_global_rect().get_center().distance_to(Vector2(x, y)))
+            if gap > best_gap:
+                best_gap = gap
+                best = Vector2(x, y)
+    return best
+func wheel(button):
+    var at = open_map_point()
+    move(at)
+    for down in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.button_index = button
+        event.pressed = down
+        event.position = at
+        event.global_position = at
+        Input.parse_input_event(event)
+func escape():
+    for down in [true, false]:
+        var key = InputEventKey.new()
+        key.keycode = KEY_ESCAPE
+        key.physical_keycode = KEY_ESCAPE
+        key.pressed = down
+        Input.parse_input_event(key)
+func enter(next):
+    stage = next
+    stage_at = elapsed
+    target = null
+    tried = []
+func page_open():
+    var page = root.find_child("galactic_story_summary", true, false)
+    return page != null and page.is_visible_in_tree()
+func unit_cells():
+    var cells = []
+    for pattern in ["Planet_structure_*", "q?_*", "Pad_*"]:
+        for node in root.find_children(pattern, "Control", true, false):
+            if node.is_visible_in_tree(): cells.append(node)
+    return cells
+func information_icons():
+    var icons = []
+    for node in root.find_children("planet_corruption_icon_*", "TextureRect", true, false):
+        var at = node.get_global_rect().get_center()
+        if node.is_visible_in_tree() and node.get_meta("information_only", false) and at.x > 40 and at.x < 1240 and at.y > 90 and at.y < 520:
+            icons.append(node)
+    return icons
+# Rests the pointer on one candidate after the other until `shown` answers true; each gets `seconds`.
+func rest_on(candidates, shown, seconds):
+    if target != null and shown.call(): return true
+    if target == null or elapsed - target_at > seconds:
+        target = null
+        for node in candidates.call():
+            if node.name in tried: continue
+            tried.append(node.name)
+            target = node
+            target_at = elapsed
+            break
+        if target == null: finish("no hovered control opened its card in stage " + stage)
+        else: move(target.get_global_rect().get_center())
+    return false
+func unit_card_open():
+    var popup = root.find_child("GalacticEncyclopedia", true, false)
+    return popup != null and popup.is_visible_in_tree() and popup.modulate.a > 0.95
+func information_card():
+    return root.find_child("CorruptionInformationCard", true, false)
+func information_card_open():
+    var card = information_card()
+    return card != null and card.is_visible_in_tree()
+func finish(error):
+    facts["error"] = error
+    FileAccess.open(%s, FileAccess.WRITE).store_string(JSON.stringify(facts))
+    root.get_texture().get_image().save_png(%s)
+    current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+    quit()
+    stage = "done"
+func _process(delta):
+    elapsed += delta
+    if stage == "done": return false
+    if elapsed > 480.0:
+        finish("timed out in stage " + stage)
+        return false
+    match stage:
+        "start":
+            var clock = root.find_child("b_play_pause", true, false)
+            if page_open(): enter("page")
+            elif not intro_page and clock != null and clock.is_visible_in_tree() and elapsed > 6.0: enter("zoom in")
+        "page":
+            if elapsed - stage_at > 2.0:
+                escape()
+                enter("page closing")
+        "page closing":
+            if not page_open() and elapsed - stage_at > 2.0: enter("zoom in")
+        "zoom in":
+            if page_open(): enter("page")
+            elif not unit_cells().is_empty() and elapsed - stage_at > 2.0: enter("unit card")
+            elif target_at < stage_at or elapsed - target_at > 4.0:
+                wheel(MOUSE_BUTTON_WHEEL_UP)
+                target_at = elapsed
+        "unit card":
+            if rest_on(unit_cells, unit_card_open, 1.5):
+                facts["unit_card"] = str(target.name)
+                enter("zoom out")
+        "zoom out":
+            if unit_cells().is_empty() and elapsed - stage_at > 3.0: enter("information card")
+            elif target_at < stage_at or elapsed - target_at > 4.0:
+                wheel(MOUSE_BUTTON_WHEEL_DOWN)
+                target_at = elapsed
+        "information card":
+            if rest_on(information_icons, information_card_open, 2.5):
+                facts["icon"] = str(target.name)
+                enter("fade")
+        "fade":
+            # The stock fade takes a quarter of a second.
+            if elapsed - stage_at > 2.0:
+                facts["visible"] = information_card_open()
+                facts["alpha"] = information_card().modulate.a
+                finish("")
+    return false
+'''
+
+
+class InformationCardAfterUnitCard:
+    """WGCI-3, #11306: a unit card shown before must not hold the information card at the start of its fade."""
+    CAMPAIGN = "Sandbox_Equal_Footing_Underworld"
+    INTRO_PAGE = False
+    PAUSED = "yes"
+
+    def mod_arguments(self):
+        return []
+
+    def test_information_card_is_opaque_after_a_unit_card(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-corruption-after-unit-"))
+        report, facts_file, capture, driver = [directory / file for file in
+            ("report.json", "facts.json", "capture.png", "driver.gd")]
+        driver.write_text(AFTER_UNIT_CARD_DRIVER % ("true" if self.INTRO_PAGE else "false",
+            json.dumps(facts_file.as_posix()), json.dumps(capture.as_posix())), encoding="utf-8")
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", self.CAMPAIGN, "--eawr-game-root", support.GAME_ROOT, *self.mod_arguments(),
+            "--eawr-galactic-paused", self.PAUSED, "--eawr-lighting", "sh", "--eawr-environment", "map",
+            "--eawr-shadows", "on", "--eawr-report", str(report)], cwd=support.ROOT,
+            capture_output=True, text=True, timeout=600, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(facts_file.is_file(), (result.stdout + result.stderr)[-4000:])
+        facts = json.loads(facts_file.read_text(encoding="utf-8"))
+        print("information card after a unit card:", self.CAMPAIGN, json.dumps(facts))
+        self.assertEqual(facts["error"], "", facts)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+        self.assertTrue(facts["unit_card"] and facts["visible"], facts)
+        self.assertGreater(facts["alpha"], 0.99, facts)
+
+
+@unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
+class StockInformationCardAfterUnitCardRuntime(InformationCardAfterUnitCard, unittest.TestCase):
+    pass
+
+
+@unittest.skipUnless(support.RUNTIME and support.GAME_ROOT and mods.mod_root(mods.AOTR_ID),
+                     "requires GPU viewer, installed FoC and Awakening of the Rebellion")
+class ModInformationCardAfterUnitCardRuntime(InformationCardAfterUnitCard, unittest.TestCase):
+    # The campaign the ticket was reported from; its intro page pauses the game until it is closed.
+    CAMPAIGN = mods.CAMPAIGN
+    INTRO_PAGE = True
+    PAUSED = "no"
+
+    def mod_arguments(self):
+        return ["--eawr-mod-root", mods.mod_root(mods.AOTR_ID)]
 
 
 if __name__ == "__main__":

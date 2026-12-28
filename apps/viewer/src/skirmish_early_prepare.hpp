@@ -13,9 +13,9 @@
 
 namespace eawr::presentation::godot_backend {
 
-// The first three load stages of a skirmish (fixture, unit tables, data identity, start inputs, start, session content), run
-// while the setup screen shows the choice Start would make (single player) or by the lobby's own preparation at Ready
-// (LAN/online, lobby_early_prepare.hpp). Opaque here; built and taken in
+// The first three load stages of a skirmish (fixture, unit tables, data identity, start inputs, start, session content) and,
+// in single player, the scoring and AI scripts and the battle effects' data, run while the setup screen shows the choice Start would make (single player)
+// or by the lobby's own preparation at Ready (LAN/online, lobby_early_prepare.hpp). Opaque here; built and taken in
 // battle_source_local.cpp, by the same functions the Start path runs.
 struct SkirmishHead;
 
@@ -28,9 +28,19 @@ struct SkirmishEarlyRequest final {
     // The strong model-cache budget Start's load applies, for the preparation's own store (battle_model_load_budget,
     // read on the main thread). Fixed for the process, so it is no part of the key.
     std::uint64_t model_load_budget{viewer::model_cache_load_budget_min_bytes};
+    // The battle effects' data reads its unit models on several threads (solid state volumes only). Fixed for the process
+    // (`--eawr-effect-models-ahead off|on`, an A/B switch; on by default), so no part of the key.
+    bool effect_models_ahead{true};
+    // AB-45: the local profile has "abilities default to autofire" off. Single player only; a room's options carry each
+    // player's own preference.
+    bool manual_abilities{};
     bool multiplayer{}; // a LAN/online battle: the model facts store is neither read nor written
+    // Set once Start has taken the preparation (SkirmishPreparation): it then ends without waiting for the effects' data,
+    // which the battle joins where it needs it. No part of the key.
+    std::shared_ptr<std::atomic<bool>> started{};
     [[nodiscard]] bool same(const SkirmishEarlyRequest& other) const noexcept {
-        return content == other.content && options == other.options && multiplayer == other.multiplayer;
+        return content == other.content && options == other.options && multiplayer == other.multiplayer
+            && (multiplayer || manual_abilities == other.manual_abilities);
     }
 };
 
@@ -79,12 +89,20 @@ public:
     SkirmishPreparation() : EarlyPreparation([](const SkirmishEarlyRequest& request, const std::atomic<bool>& cancelled) {
         return prepare_skirmish_head(request, cancelled);
     }) {}
+    void offer(SkirmishEarlyRequest request) {
+        request.started = started_;
+        EarlyPreparation::offer(std::move(request));
+    }
     // At Start: the job for exactly this request, without waiting; nothing (and a stale job dropped) otherwise.
     [[nodiscard]] std::shared_ptr<SkirmishHandoff> hand_over(const SkirmishEarlyRequest& request) {
         auto running = take_running(request);
         if (!running) return {};
+        std::exchange(started_, std::make_shared<std::atomic<bool>>(false))->store(true);
         return std::make_shared<SkirmishHandoff>(request, std::move(running->cancelled), std::move(running->result));
     }
+
+private:
+    std::shared_ptr<std::atomic<bool>> started_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 } // namespace eawr::presentation::godot_backend

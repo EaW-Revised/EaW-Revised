@@ -25,6 +25,9 @@ MANIFEST_NAME = "update-manifest.json"
 # Linux launchers read only this sidecar; the Windows manifest above stays byte-identical for 0.2.0 clients.
 LINUX_MANIFEST_NAME = "update-manifest-linux.json"
 LINUX_PLATFORM = "linux-x64"
+# macOS launchers read only this sidecar. A release without it has no Mac app as far as they know.
+MACOS_MANIFEST_NAME = "update-manifest-macos.json"
+MACOS_PLATFORM = "macos-arm64"
 COMPONENTS = ("game", "launcher", "service", "layers")
 PUBLIC_CHANNELS = ("stable", "preview")
 # The launcher's opt-in private test channel: tag "kit-<version>", never a public release (publish_kit.py).
@@ -238,14 +241,27 @@ def build_linux(appimage: Path, version: str, build_id: str, channel: str | None
     """update-manifest-linux.json for one finished AppImage: the Windows header fields, one image name/size/SHA-256, no file list.
 
     Call it after the AppImage bytes are final (tools/release/linux_appimage.py, after pack()); the hash is of those bytes."""
+    manifest = _one_file_manifest(appimage, LINUX_PLATFORM, version, build_id, channel, notes)
+    validate_linux(manifest)
+    return manifest
+
+
+def build_macos(app_zip: Path, version: str, build_id: str, channel: str | None = None, notes: str = "") -> dict[str, Any]:
+    """update-manifest-macos.json for one finished Mac app zip, in the form of the Linux sidecar. Signing leaves that zip alone."""
+    manifest = _one_file_manifest(app_zip, MACOS_PLATFORM, version, build_id, channel, notes)
+    validate_macos(manifest)
+    return manifest
+
+
+def _one_file_manifest(archive: Path, platform: str, version: str, build_id: str, channel: str | None, notes: str) -> dict[str, Any]:
     tag, plain, channel = _release_identity(version, channel)
     data_hash = hashlib.sha256()
     size = 0
-    with appimage.open("rb") as stream:
+    with archive.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             data_hash.update(block)
             size += len(block)
-    manifest = {
+    return {
         "schema": SCHEMA,
         "project": PROJECT,
         "tag": tag,
@@ -253,20 +269,29 @@ def build_linux(appimage: Path, version: str, build_id: str, channel: str | None
         "channel": channel,
         "build_id": build_id,
         "min_updater": MIN_UPDATER,
-        "platform": LINUX_PLATFORM,
-        "archive": {"name": appimage.name, "size": size, "sha256": data_hash.hexdigest()},
+        "platform": platform,
+        "archive": {"name": archive.name, "size": size, "sha256": data_hash.hexdigest()},
         "signature": "",
         "notes": notes,
     }
-    validate_linux(manifest)
-    return manifest
 
 
 def validate_linux(manifest: dict[str, Any], expected_tag: str = "", expected_channel: str = "") -> None:
     """Raise ValueError unless the Linux launcher would accept this sidecar."""
+    _validate_one_file(manifest, LINUX_PLATFORM, ".AppImage", expected_tag, expected_channel)
+
+
+def validate_macos(manifest: dict[str, Any], expected_tag: str = "", expected_channel: str = "") -> None:
+    """Raise ValueError unless the Mac launcher would accept this sidecar and it names the Mac app of its own tag."""
+    _validate_one_file(manifest, MACOS_PLATFORM, ".zip", expected_tag, expected_channel)
+    if manifest["archive"]["name"] != f"eaw-revised-{manifest['tag']}-macos-arm64.zip":
+        raise ValueError(f"update manifest ({MACOS_PLATFORM}): {manifest['archive']['name']} is not the Mac app of {manifest['tag']}")
+
+
+def _validate_one_file(manifest: dict[str, Any], platform: str, suffix: str, expected_tag: str, expected_channel: str) -> None:
     def need(ok: bool, message: str) -> None:
         if not ok:
-            raise ValueError(f"update manifest (linux): {message}")
+            raise ValueError(f"update manifest ({platform}): {message}")
 
     def integer(value: Any) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
@@ -274,7 +299,7 @@ def validate_linux(manifest: dict[str, Any], expected_tag: str = "", expected_ch
     need(isinstance(manifest, dict), "not an object")
     need(manifest.get("schema") == SCHEMA and integer(manifest.get("schema")), "unsupported schema")
     need(manifest.get("project") == PROJECT, "wrong project")
-    need(manifest.get("platform") == LINUX_PLATFORM, "wrong platform")
+    need(manifest.get("platform") == platform, "wrong platform")
     for key in ("tag", "version", "channel", "build_id", "notes"):
         need(isinstance(manifest.get(key), str), f"field {key} is missing")
     need(manifest["channel"] in CHANNELS, "channel is unknown")
@@ -298,12 +323,12 @@ def validate_linux(manifest: dict[str, Any], expected_tag: str = "", expected_ch
     archive = manifest.get("archive")
     need(isinstance(archive, dict), "archive is missing")
     name = archive.get("name")
-    need(isinstance(name, str) and name.endswith(".AppImage") and _NAME.fullmatch(name) is not None
+    need(isinstance(name, str) and name.endswith(suffix) and _NAME.fullmatch(name) is not None
          and len(name) <= NAME_LENGTH, "image name is not valid")
     need(integer(archive.get("size")) and 0 < archive["size"] <= MAX_EXPANDED, "image size is not valid")
     need(isinstance(archive.get("sha256"), str) and _HEX.fullmatch(archive["sha256"]) is not None,
          "image hash is not valid")
-    need("files" not in manifest, "a Linux manifest lists one image, not files")
+    need("files" not in manifest, "this manifest names one download, not files")
 
 
 def write_linux(appimage: Path, out: Path, version: str, build_id: str, channel: str | None = None, notes: str = "") -> Path:
@@ -313,17 +338,27 @@ def write_linux(appimage: Path, out: Path, version: str, build_id: str, channel:
     return path
 
 
+def write_macos(app_zip: Path, out: Path, version: str, build_id: str, channel: str | None = None, notes: str = "") -> Path:
+    path = out / MACOS_MANIFEST_NAME
+    path.write_text(render(build_macos(app_zip, version, build_id, channel, notes)), encoding="utf-8", newline="\n")
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    parser = argparse.ArgumentParser(description="write update-manifest-linux.json for a finished AppImage")
-    parser.add_argument("--appimage", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="write update-manifest-linux.json for a finished AppImage, or "
+                                                 "update-manifest-macos.json for a finished Mac app zip")
+    download = parser.add_mutually_exclusive_group(required=True)
+    download.add_argument("--appimage", type=Path)
+    download.add_argument("--mac-app", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--build-id", required=True)
     parser.add_argument("--channel", choices=CHANNELS)
     parser.add_argument("--notes", default="")
     arguments = parser.parse_args(argv)
-    print(write_linux(arguments.appimage, arguments.out, arguments.version, arguments.build_id, arguments.channel, arguments.notes))
+    write_one = write_linux if arguments.appimage else write_macos
+    print(write_one(arguments.appimage or arguments.mac_app, arguments.out, arguments.version, arguments.build_id, arguments.channel, arguments.notes))
     return 0
 
 

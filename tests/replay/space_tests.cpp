@@ -326,6 +326,72 @@ void test_team_of_one_reveal() {
     expect(field.visible_to(2, at(5000, 0)) == 0b10, "V-03: the squadron member marks nothing");
 }
 
+// build_for_tick() answers every question exactly as build() does, from a borrowed table; for a fogged session it leaves out
+// only the observer index, whose one reader (visible_to) such a session does not call.
+void test_tick_field_equals_checked_field() {
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    const auto next = [&](const std::uint64_t bound) {
+        state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U;
+        return state % bound;
+    };
+    std::size_t revealed = 0, seen = 0, alone = 0;
+    for (int round = 0; round < 200; ++round) {
+        std::vector<tactical::Player> players;
+        for (std::uint32_t id = 1; id <= 2 + next(6); ++id)
+            players.push_back({id, static_cast<tactical::TeamId>(next(3)), id, 1});
+        std::vector<tactical::SensorProfile> sensors;
+        for (tactical::TypeId type = 1; type <= 12; ++type) {
+            if (next(4) == 0) continue; // a type without a sensor
+            tactical::SensorProfile sensor{type, units(static_cast<std::int64_t>(next(1500)))};
+            sensor.reveals = next(5) != 0;
+            if (next(3) == 0) sensor.team_of_one_range = units(static_cast<std::int64_t>(next(2000)));
+            sensor.dense_multiplier = math::Fixed::from_raw(static_cast<std::int64_t>(next(static_cast<std::uint64_t>(one) + 1)));
+            sensors.push_back(sensor);
+        }
+        std::vector<tactical::UnitState> states;
+        std::vector<tactical::Squadron> squadrons;
+        std::vector<eawr::sim::EntityId> disabled;
+        for (eawr::sim::EntityId id = 1; id <= 40; ++id) {
+            const auto coordinate = [&] { return static_cast<std::int64_t>(next(6000)) - 3000; };
+            states.push_back(unit(id, static_cast<tactical::TypeId>(1 + next(12)), players[next(players.size())].player_id,
+                at(coordinate(), coordinate())));
+            if (next(4) == 0) squadrons.push_back({id, {id}});
+            if (next(8) == 0) disabled.push_back(id);
+        }
+        std::vector<std::pair<tactical::PlayerId, math::Fixed>> modifiers;
+        for (const auto& player : players)
+            if (next(3) == 0) modifiers.emplace_back(player.player_id, math::Fixed::from_raw(static_cast<std::int64_t>(next(3U * static_cast<std::uint64_t>(one)))));
+        const auto checked = tactical::SensorField::build(players, states, sensors, disabled, modifiers, squadrons);
+        const auto open = tactical::SensorField::build_for_tick(players, states, sensors, disabled, modifiers, squadrons, false);
+        const auto fogged = tactical::SensorField::build_for_tick(players, states, sensors, disabled, modifiers, squadrons, true);
+        expect(checked && open && fogged, "tick sensor field: every form builds");
+        if (!checked || !open || !fogged) return;
+        for (const auto& source : states) {
+            const auto range = checked.value().reveal_range(source.type_id, source.owner, source.entity_id);
+            const auto dense = checked.value().dense_multiplier(source.type_id, source.entity_id);
+            const auto* profile = checked.value().profile(source.type_id);
+            for (const auto* field : {&open.value(), &fogged.value()}) {
+                const auto* other = field->profile(source.type_id);
+                expect(field->reveal_range(source.type_id, source.owner, source.entity_id) == range
+                    && field->dense_multiplier(source.type_id, source.entity_id) == dense
+                    && (profile == nullptr ? other == nullptr : other != nullptr && *other == *profile),
+                    "tick sensor field: ranges, dense factors and profiles equal the checked field's");
+            }
+            const auto mask = checked.value().visible_to(source.owner, source.position);
+            expect(open.value().visible_to(source.owner, source.position) == mask, "tick sensor field: visibility equals the checked field's");
+            revealed += range ? 1U : 0U;
+            seen += mask != 0 && (mask & (mask - 1)) != 0 ? 1U : 0U;
+        }
+        alone += squadrons.size();
+    }
+    expect(revealed > 1000 && seen > 100 && alone > 100, "tick sensor field: the cases reveal, are seen and have teams of one");
+    // A unit whose owner is no declared player is refused in every form.
+    const std::vector<tactical::Player> players{{1, 0, 1, 1}};
+    const std::vector<tactical::UnitState> stray{unit(1, 1, 9, at(0, 0))};
+    expect(!tactical::SensorField::build(players, stray, {}) && !tactical::SensorField::build_for_tick(players, stray, {}, {}, {}, {}, true)
+        && !tactical::SensorField::build_for_tick(players, stray, {}, {}, {}, {}, false), "tick sensor field: an undeclared owner is refused");
+}
+
 // --- Oracle fixture ------------------------------------------------------------------------
 
 [[nodiscard]] std::vector<std::uint8_t> read_bytes(const std::string& path) {
@@ -508,6 +574,7 @@ int main(const int argc, char** argv) {
     test_team_sharing_and_sensor_table();
     test_player_reveal_numeric_boundaries();
     test_team_of_one_reveal();
+    test_tick_field_equals_checked_field();
     test_visibility_fixture(argv[1]);
     test_session_visibility_across_workers();
     if (failures != 0) {

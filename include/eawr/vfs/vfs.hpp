@@ -21,6 +21,9 @@ namespace eawr::core { struct ContentInputReceipt; }
 
 namespace eawr::vfs {
 
+struct PatchDraft;   // eawr/vfs/patches.hpp
+struct PatchFeature; // eawr/vfs/patches.hpp
+
 struct ArchiveSpec {
     std::filesystem::path path;
     std::string source_id;
@@ -103,6 +106,8 @@ inline constexpr std::string_view manifest_invalid = "EAWR-VFS-0010";
 inline constexpr std::string_view mount_invalid = "EAWR-VFS-0011";
 inline constexpr std::string_view manifest_absent = "EAWR-VFS-0012";
 inline constexpr std::string_view content_unagreed = "EAWR-VFS-0013";
+inline constexpr std::string_view patch_unfit = "EAWR-VFS-0014";
+inline constexpr std::string_view archive_format = "EAWR-VFS-0015";
 } // namespace diagnostic_codes
 
 [[nodiscard]] core::Result<std::string> canonicalize(std::string_view logical_path);
@@ -132,7 +137,7 @@ inline constexpr std::array<std::string_view, 9> revised_presentation_xml{
 [[nodiscard]] bool insert_revised_layer(std::vector<LayerRoot>& roots, bool enabled,
     const std::filesystem::path& player_folder, const std::filesystem::path& override_root = {});
 
-// A mod may name its containing folder or the data root itself.
+// A mod may name its containing folder or the data root itself. Its Data folder is found in any upper or lower case.
 [[nodiscard]] std::filesystem::path mod_data_root(const std::filesystem::path& root);
 
 // The folders of the quoted leaf;parent;... CLI value, one per ';' segment (an empty segment stays an empty path), without
@@ -222,7 +227,8 @@ public:
     Vfs(const Vfs&) = delete;
     Vfs& operator=(const Vfs&) = delete;
 
-    [[nodiscard]] static core::Result<Vfs> mount(std::span<const MountSpec> ordered_layers);
+    // `merge_patches` false: every file as it is on disk, for views of the files themselves (docs/submod-patches.md).
+    [[nodiscard]] static core::Result<Vfs> mount(std::span<const MountSpec> ordered_layers, bool merge_patches = true);
 
     // Private MP preparation view: shares mount indices/cache ownership, records consumed bytes, then freezes its
     // complete read set. The source remains unrestricted. Sealed reads verify bytes before exposing any to callers;
@@ -261,6 +267,8 @@ public:
     // A positional reader over one exact mounted candidate; nullopt where read_location is (no native bytes to seek in,
     // or the candidate is not in the mounted view). The caller then reads the asset through open().
     [[nodiscard]] std::optional<RangeReader> open_range(const AssetRecord& candidate) const;
+    // The same, keeping the open file of `previous` when the candidate lies in that file (thousands of entries of one archive).
+    [[nodiscard]] std::optional<RangeReader> open_range(const AssetRecord& candidate, std::optional<RangeReader> previous) const;
     // The disk location of one exact mounted candidate; nullopt when it is not in the mounted view.
     [[nodiscard]] std::optional<ReadLocation> read_location(const AssetRecord& candidate) const;
     // The stamp of one exact mounted candidate's source (one stat per container, remembered for the life of the mount);
@@ -285,6 +293,18 @@ public:
     [[nodiscard]] core::Result<std::vector<AssetRecord>> candidates(std::string_view logical_path) const;
     // Mounted layer IDs in descending precedence, including layers with no assets.
     [[nodiscard]] std::span<const std::string> layer_ids() const noexcept;
+    // The submod patches the mount found, in the order it merged them (docs/submod-patches.md). A merged file keeps its
+    // record's path, layer and source with the merged size, and every read gives its merged bytes. It has no read_location,
+    // range reader or source_stamp, because the file on disk holds other bytes.
+    [[nodiscard]] std::span<const PatchFeature> patch_features() const noexcept;
+
+    // The patch file that says what the full copy of `logical_path` in this layer changes against the layers below it, proven
+    // by merging it (docs/submod-patches.md). It writes nothing; the copy has to go before the patch can take its place.
+    [[nodiscard]] PatchDraft draft_patch(std::string_view logical_path, const std::string& layer_id) const;
+
+    // The mount behind a preparation view, else this one. For files that only change what a player sees (text strings and
+    // icons of a submod): read from here they never enter a match's content agreement.
+    [[nodiscard]] const Vfs& display_files() const noexcept { return source_ ? *source_ : *this; }
 
     // Immutable decoded resources belong to this mounted content set. The VFS
     // owns their lifetime without depending on the libraries that decode them.

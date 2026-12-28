@@ -349,6 +349,24 @@ void siphon_arrival(const eawr::sim::PartitionExecutor& pool) {
     expect(take(cp::save_game_checkpoint(loaded.session, ids)) == saved, "save retains the siphon record and the siphon service state");
     expect(economy_row(loaded.session.galaxy(), enemy_planet)->siphon == row->siphon, "a loaded save keeps the sampled fraction and deadline");
 }
+// WGCH-103 / WGCH-134: the landing of a siphoning hero reaches every player's plots, on every worker count.
+void siphon_landing_story() {
+    std::optional<std::string> reference;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        const auto config = siphon_setup(false);
+        auto game = take(Game::create(config));
+        take(ability_fixture::install_landing_story(game, config, enemy_planet, "Text_Mod_Siphon"));
+        submit(game, move(config));
+        std::vector<std::string> fired;
+        for (unsigned tick = 0; tick < 100 && !economy_row(game.galaxy(), enemy_planet)->siphon.active; ++tick)
+            for (const auto& row : take(game.step(pool)).story_triggers) fired.push_back(row.event);
+        expect(economy_row(game.galaxy(), enemy_planet)->siphon.active && ability_fixture::heard_landing(fired),
+            "every player's plots hear a siphoning hero land, then deploy");
+        const auto hash = game.state_sha256();
+        if (!reference) reference = hash; else expect(hash == *reference, "a told siphon landing is equal on 1/2/4/8 workers");
+    }
+}
 void siphon_refusals(const eawr::sim::PartitionExecutor& pool) {
     const auto refused = [&](const gc::GalacticSetup& config, std::vector<gc::PlanetId> path, const char* why, unsigned variant) {
         auto game = take(Game::create(config)); submit(game, move(config, std::move(path)));
@@ -539,7 +557,7 @@ int case_galactic_ability_travel_tests() {
         eawr::platform::ThreadWorkerAdapter pool(1);
         final_and_save(pool); clear_and_stale(pool); paths_launch_merge(pool); destruction_uses_qualified_bearer(pool);
         consumed_spy_arrival();
-        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_advisor(pool); siphon_refusals(pool); siphon_generic_capture(pool);
+        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_landing_story(); siphon_advisor(pool); siphon_refusals(pool); siphon_generic_capture(pool);
         siphon_sibling_refusal(pool); siphon_authored_respawn(pool);
         siphon_workers_and_validation();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/net/batch_digests.hpp"
 #include "eawr/net/session_monitor.hpp"
 #include "eawr/net/mesh_incident.hpp"
 #include "eawr/net/reconnect.hpp"
@@ -231,7 +232,11 @@ inline constexpr std::string_view options = "EAWR-NET-1200", malformed = "EAWR-N
     timeout = "EAWR-NET-1205", overlap = "EAWR-NET-1206", unavailable = "EAWR-NET-1207";
 }
 
-enum class UnconfirmedDeparture : std::uint8_t { connection_loss, continue_alone };
+// What a lost peer means when no other survivor can vote on it. connection_loss ends the session. continue_alone plays on and
+// records a split. host_continues is the campaign policy: in a match of two the host (peer zero) plays on without a split, so the
+// other player can come back, and the other player's session ends as a connection loss until continue_alone() makes it a campaign
+// of its own. A match that began with more seats does the same once two are left; the lowest seat left stands in for a host that is gone.
+enum class UnconfirmedDeparture : std::uint8_t { connection_loss, continue_alone, host_continues };
 
 struct SessionOptions {
     // Agreed completed checkpoint boundary; zero retains ordinary new-game startup.
@@ -250,6 +255,9 @@ struct SessionOptions {
     std::uint64_t busy_notice_ms{1'000};
     // The longest one wait lasts however many notices arrive. A silent peer still times out after completeness_timeout_ms.
     std::uint64_t busy_wait_cap_ms{300'000};
+    // #4263: a gap this long between two pumps is this peer's own standstill (a suspended process, a laptop asleep). Nobody was
+    // listening meanwhile, so open waits count from the first pump after it, once per tick. Zero turns this off.
+    std::uint64_t own_stall_ms{3'000};
     std::size_t max_frames_per_pump{256};
     // Optional transport-specific classification (e.g. keepalive expiry). Empty
     // means disconnect. Voters agree the reason along with the receive frontier.
@@ -272,8 +280,8 @@ struct SessionOptions {
     // the per-pair minimum of the seats' reports.
     std::optional<MeshIncidentOptions> mesh;
     // GCMP-09 / D5 opts into the agreed cutoff when no other survivor can vote. Multiple survivors still
-    // require the existing agreement. A two-peer split may continue as two separate campaigns, each with
-    // the other's configured AI fallback; D8 forbids rejoin/reconciliation. Tactical sessions keep the default.
+    // require the existing agreement. A split continues as separate campaigns, each with the other's configured AI
+    // fallback, and can never be reconciled. Tactical sessions keep the default.
     UnconfirmedDeparture unconfirmed_departure{UnconfirmedDeparture::connection_loss};
 };
 
@@ -323,6 +331,8 @@ public:
     // sealed batch accepted by send(). A successful send is not a peer ACK.
     [[nodiscard]] std::uint64_t received_through(PeerIndex peer) const { return received_through_.at(peer); }
     [[nodiscard]] std::optional<std::uint64_t> last_sent_batch(PeerIndex peer) const { return last_sent_batch_.at(peer); }
+    // Accepted batches of a sender whose digest is still held to verify a repeat.
+    [[nodiscard]] std::size_t retained_batch_digests(PeerIndex peer) const { return accepted_.at(peer).size(); }
     [[nodiscard]] std::uint64_t input_delay() const noexcept { return options_.input_delay; }
     [[nodiscard]] SessionWaitKind wait_kind(bool due, bool stepped) const;
     [[nodiscard]] const InputReceiptStats& input_receipts(PeerIndex peer) const { return input_receipts_.at(peer); }
@@ -344,6 +354,10 @@ public:
     using CommitObserver = std::function<void(std::uint64_t, std::span<const SeatInput>, const CompletedTick&)>;
     void set_commit_observer(CommitObserver observer) { commit_observer_ = std::move(observer); }
     [[nodiscard]] core::Result<RecoverySessionFrontier> recovery_frontier(bool obsolete_owner = false) const;
+    // This seat is out of the running session: it departed, its departure is agreed, or its stream was closed for a damaged message.
+    [[nodiscard]] bool out_of_session(PeerIndex peer) const {
+        return departed_.at(peer) || agreed_departures_.contains(peer) || rejected_[peer].has_value();
+    }
     // Private restored owner at the agreed completed barrier, fresh transport
     // epoch and independently proved state are prerequisites. Rejoin is one
     // exact recorded transition; no ordinary wire command can create it.
@@ -353,6 +367,24 @@ public:
     [[nodiscard]] core::Result<PumpResult> pump(std::uint64_t now_ms);
     [[nodiscard]] const std::optional<WaitingFor>& waiting_for() const noexcept { return waiting_; }
     [[nodiscard]] const std::optional<core::Diagnostic>& failure() const noexcept { return failure_; }
+    // host_continues while two seats are left (a match of two, or a larger one that is down to two): the other seat, and which of the two
+    // this one is. The lowest seat left holds the campaign: the host while it is there. Neither while three or more are left.
+    [[nodiscard]] std::optional<PeerIndex> other_of_two() const noexcept { return pair().other; }
+    [[nodiscard]] bool guest_of_two() const noexcept { const auto two = pair(); return two.other && *two.other < self_; }
+    [[nodiscard]] bool host_of_two() const noexcept { const auto two = pair(); return two.other && self_ < *two.other; }
+    // The pair of two broke and nothing holds the match for it: its departure comes before a new connection.
+    [[nodiscard]] bool lost_pair_departs() const noexcept;
+    // UnconfirmedDeparture::host_continues, the guest of a match of two whose session ended for the loss of the host: go on as a
+    // separate campaign. The session runs again from the tick it stopped at, departs the host and is split for good. A session
+    // that has not failed accepts it too (the replacement core of a return the host took back), so the owner decides when to offer it.
+    [[nodiscard]] bool can_continue_alone() const noexcept;
+    [[nodiscard]] core::Result<void> continue_alone();
+    // host_continues, the host of a match of two: the guest asks to come back, so its own session is over, whatever its link says
+    // here. The guest departs as after a closed link. True while it has not departed yet: its return has to wait for that. False for
+    // any other seat.
+    [[nodiscard]] bool depart_returning_guest(PeerIndex peer) noexcept;
+    // This session went on without a peer that may have gone on too: the two histories can never be joined again.
+    [[nodiscard]] bool split() const noexcept { return recovery_split_; }
     // #9636: tell every other peer that this seat ends the session with `error`, best effort and at most once. A failure
     // that comes out of `pump` announces itself; a fault the owner finds outside the pump (a child battle refusal, a
     // script fault) calls this before it stops. A peer that was told ends with the same code instead of a connection loss.
@@ -389,6 +421,8 @@ public:
     [[nodiscard]] bool mesh_can_eject(const PeerIndex peer) const { return mesh_ && mesh_->can_eject(peer); }
     [[nodiscard]] MeshSeats mesh_ejected() const { return mesh_ ? mesh_->ejected() : MeshSeats{}; }
     // Whether the room mesh gives a missing seat up after a time (MeshIncidentOptions::drop_after).
+    // The pair-loss agreement holds a match of two for its missing player: a lost link may be repaired before anybody departs.
+    [[nodiscard]] bool mesh_holds_pair() const noexcept { return holds_pair(); }
     [[nodiscard]] bool mesh_gives_seats_up() const noexcept { return mesh_ && options_.mesh && options_.mesh->drop_after.has_value(); }
     // The pump time the latest frame of `peer` was read; 0 before the first one. Diagnostics only.
     [[nodiscard]] std::uint64_t last_heard_ms(const PeerIndex peer) const noexcept { return peer < heard_ms_.size() ? heard_ms_[peer] : 0; }
@@ -425,6 +459,9 @@ public:
     void set_galactic_recovery_gate(std::function<bool()> gate) { galactic_recovery_gate_ = std::move(gate); }
     // #10108: a survivor that goes back to this core after an aborted return keeps the frames its replacement received.
     void adopt_galactic_recovery_input(LockstepSession& replaced);
+    // A player who was removed while it was cut off is told so when its links are back. That stays owed when this session replaces
+    // `replaced` for another player's return. Call after restore_recovery_frontier().
+    void keep_removals(const LockstepSession& replaced) { if (mesh_ && replaced.mesh_) mesh_->keep_removals(*replaced.mesh_); }
     // Opt-in for modes supporting replayable synthetic departure inputs. Without it,
     // closed/silent streams retain the fail-closed LAN-1 behavior.
     using EncodeDeparture = std::function<core::Result<std::vector<std::uint8_t>>(sim::SeatCommandKey)>;
@@ -460,6 +497,10 @@ private:
     std::vector<std::uint64_t> busy_heard_; // per peer: the pump time its latest busy notice was read
     std::vector<std::uint64_t> heard_ms_;   // per peer: the pump time its latest frame of any kind was read
     [[nodiscard]] core::Result<void> receive(Received received);
+    [[nodiscard]] core::Result<void> receive_batch(const Received& received, bool recovery);
+    [[nodiscard]] core::Result<void> receive_monitor(const Received& received);
+    [[nodiscard]] core::Result<void> reject_frame(PeerIndex from, core::Diagnostic error);
+    [[nodiscard]] core::Result<void> reject_frame(PeerIndex from, std::string_view code, std::string message);
     [[nodiscard]] core::Result<void> seal();
     [[nodiscard]] core::Result<void> receive_timing(const Received& received);
     [[nodiscard]] core::Result<void> advance_timing();
@@ -469,7 +510,8 @@ private:
     [[nodiscard]] core::Result<void> notify_timing();
     [[nodiscard]] core::Result<void> acknowledge_timing();
     [[nodiscard]] bool timing_voter(PeerIndex peer) const noexcept;
-    // Where a wait for `voters` counts from: its start, or the oldest of their latest busy notices if every one is newer.
+    // Where a wait for `voters` counts from: its start (or the end of this peer's own later standstill), or the oldest of
+    // their latest busy notices if every one is newer.
     [[nodiscard]] std::uint64_t wait_start(std::uint64_t since_ms, std::span<const PeerIndex> voters) const noexcept;
     // The voter heard from least recently: the one a timed-out wait names.
     [[nodiscard]] PeerIndex quietest(std::span<const PeerIndex> voters) const noexcept;
@@ -492,7 +534,34 @@ private:
         std::uint32_t deferrals{}; // expired deadlines of this agreement that were held (AdaptiveTiming::hold_on_expiry)
     };
     [[nodiscard]] core::Result<void> begin_departure(PeerIndex target, DepartureReason reason, bool expired = false);
+    [[nodiscard]] core::Result<void> send_departure_vote(PeerIndex target, DepartureReason reason,
+        std::optional<PeerIndex> recipient = {});
+    // host_continues while at most one other seat stays in the match. `applies`: the rules of two hold; `other`: that seat (none: this one
+    // is the last). A seat whose leave is sealed here does not stay. A seat whose departure is still being agreed counts as gone only
+    // once the other survivor voted for it (or the room's agreement removed it): before that this seat alone may have lost everybody,
+    // and the others play on without it.
+    struct Pair { bool applies{}; std::optional<PeerIndex> other; };
+    [[nodiscard]] Pair pair() const noexcept;
+    // The host of two (the last seat too), and the guest that has not chosen to go on alone.
+    [[nodiscard]] bool keeps_campaign() const noexcept { const auto two = pair(); return two.applies && (!two.other || self_ < *two.other); }
+    [[nodiscard]] bool awaits_host() const noexcept { return guest_of_two() && !alone_; }
+    // Nobody else takes part in a departure agreement any more: the other seat of two is lost, or gone.
+    [[nodiscard]] bool settles_alone() const;
+    // A peer whose stream is open but that stayed silent past a deadline: the host of two departs it, every other session ends.
+    [[nodiscard]] core::Result<void> lose_peer(PeerIndex peer, std::string_view cause);
+    // The pair-loss agreement holds a match of two for its missing player (MeshIncidentOptions::host_decides_pair). It then owns a lost
+    // pair: a replaced connection gets the lost frames again, and the host departs the guest only when the agreement gives it up.
+    [[nodiscard]] bool holds_pair() const noexcept { return mesh_ && options_.mesh && options_.mesh->host_decides_pair && pair().applies; }
+    // The host of two without that hold: a transport may put a new connection in place of one that never read closed here. What was in flight is lost
+    // all the same, so the guest's stream counts as closed once it is no longer the one this session began with.
+    void observe_guest_stream();
+    [[nodiscard]] bool stream_closed(PeerIndex peer) const { return rejected_[peer] || transport_->link(peer) == LinkState::closed || lost_guest_ == peer; }
+    // After a refused send: is the stream gone? The connection can be replaced between two pumps or within one, and a transport
+    // refuses frames while the new one is still opening. That loss is settled by the departure rules, never by the send.
+    [[nodiscard]] bool send_lost(PeerIndex peer) { observe_guest_stream(); return stream_closed(peer); }
+    void abandon_timing();
     [[nodiscard]] core::Result<void> receive_departure(const Received& received, bool deferred = false);
+    [[nodiscard]] core::Result<void> check_departure_prefix(PeerIndex sender);
     [[nodiscard]] core::Result<void> advance_departure();
     [[nodiscard]] core::Result<void> service_departures(bool receive_drained);
     [[nodiscard]] core::Result<void> broadcast_departure(const std::vector<std::uint8_t>& frame);
@@ -526,6 +595,16 @@ private:
     [[nodiscard]] std::string resync_log_hash() const;
     [[nodiscard]] core::Result<void> stage_resync();
     struct ResyncVote { std::string state, log; friend bool operator==(const ResyncVote&, const ResyncVote&) = default; };
+    // Queue limits are charged to the stream that can be rejected for exceeding them.
+    struct FrameBudget {
+        std::size_t frames{}, bytes{};
+        bool reserve(std::size_t size, std::uint64_t frame_limit, std::size_t byte_limit) {
+            if (frames >= frame_limit || size > byte_limit - bytes) return false;
+            ++frames; bytes += size;
+            return true;
+        }
+    };
+    using StreamBudgets = std::array<FrameBudget, max_match_seats>;
     struct ResyncIncident {
         std::uint64_t epoch{}, tick{}, since_ms{};
         std::map<PeerIndex, ResyncVote> votes;
@@ -539,7 +618,8 @@ private:
         std::unique_ptr<SessionAdapter> adapter;
         std::vector<Received> monitor_frames;
         std::vector<Received> deferred;
-        std::size_t deferred_bytes{};
+        StreamBudgets deferred_usage{};
+        std::array<std::size_t, max_match_seats> monitor_counts{};
     };
     struct HeldSeat {
         PeerIndex target{};
@@ -566,7 +646,7 @@ private:
         std::uint64_t reconnect_epoch{};
     };
     [[nodiscard]] core::Diagnostic connection_loss(PeerIndex peer, std::string_view cause);
-    [[nodiscard]] core::Result<PumpResult> fail(core::Diagnostic diagnostic);
+    [[nodiscard]] core::Result<PumpResult> fail(core::Diagnostic diagnostic, bool announce = true);
     struct CheckpointBarrier {
         std::uint64_t epoch{}, since_ms{};
         PeerIndex leader{};
@@ -574,7 +654,14 @@ private:
         std::vector<bool> voters;
         std::map<PeerIndex, CheckpointProof> proofs;
         std::optional<std::uint64_t> cutoff, decision_since_ms;
+        // The first pump that knows the cutoff, and the first one after this peer's own capture. The waits for the others start
+        // again at both: a long step before the trigger or a long capture is not counted against the next answer (#8954).
+        std::optional<std::uint64_t> cutoff_since_ms, captured_since_ms;
+        std::uint64_t own_tick{}, own_tick_ms{}; // the same, for a peer that waits on the leader, at each tick it still runs
+        std::size_t answers{};       // the drains and proofs known here
+        std::uint64_t answered_ms{}; // and when the last of them came
         bool captured{}, release{}, proofs_matched{}, refusal_requested{};
+        std::optional<std::pair<PeerIndex, std::uint64_t>> pair_edge; // holds_pair: the other seat and the connection this barrier began on; its controls are not sent again on another one
         // Observer-only phase marks for the save report; nothing here is read by a decision.
         using Mark = std::chrono::steady_clock::time_point;
         struct Marks {
@@ -596,6 +683,7 @@ private:
     std::optional<CheckpointBarrier> checkpoint_;
     std::deque<Received> early_checkpoint_;
     std::uint64_t completed_checkpoint_{};
+    std::uint64_t refused_checkpoint_{}; // the latest barrier this leader refused
     std::uint32_t checkpoint_attempts_{};
     SessionAdapter* adapter_{};
     std::unique_ptr<SessionAdapter> owned_adapter_;
@@ -625,13 +713,18 @@ private:
         std::vector<DepartureReason> reasons;
     };
     std::map<PeerIndex, SettledMeshVotes> mesh_settled_votes_; // At most the roster's departed seats.
+    // Last stream answered for each (quitter, voter) pair, bounded by the roster.
+    std::map<std::pair<PeerIndex, PeerIndex>, std::uint64_t> quit_reply_edges_;
     std::vector<std::optional<std::uint64_t>> command_cursors_;
     std::map<std::uint64_t, std::vector<SeatInput>> pending_;
     std::map<std::uint64_t, std::map<PeerIndex, SealedBatch>> ready_;
-    std::vector<std::vector<std::array<std::uint8_t, 32>>> accepted_;
+    std::vector<BatchDigests> accepted_; // by sender
     std::optional<WaitingFor> waiting_;
     std::optional<WaitingFor> monitor_wait_;
     std::optional<std::uint64_t> last_now_;
+    // The first pump after this peer's own latest standstill, and the tick it was granted at (SessionOptions::own_stall_ms).
+    std::uint64_t resumed_ms_{};
+    std::optional<std::uint64_t> resumed_tick_;
     std::optional<core::Diagnostic> failure_;
     bool abort_announced_{};
     std::optional<PeerIndex> abort_from_;
@@ -644,12 +737,22 @@ private:
     std::function<core::Result<void>(std::span<const sim::SeatCommandKey>)> departure_handler_;
     SessionMonitor* monitor_{};
     bool recorded_zero_{};
-    bool receiving_recovery_{};
+    // Even buffered frames from a rejected stream must not enter the session.
+    std::array<std::optional<std::uint64_t>, max_match_seats> rejected_{};
     EncodeDeparture encode_departure_;
     std::optional<Agreement> agreement_;
-    // Ordered post-ack controls wait for the current roster decision to settle.
-    std::map<PeerIndex, std::deque<Received>> deferred_departures_;
-    std::size_t deferred_departure_bytes_{}, deferred_departure_frames_{};
+    struct PendingFrontier {
+        std::uint64_t claimed, through, since_ms;
+        std::size_t checked{1}; // The proposal itself is first in its stream.
+    };
+    struct DeferredDeparture {
+        Received message;
+        PeerIndex target;
+        std::optional<PendingFrontier> pending;
+    };
+    // Keep each proposal's input frontier as it was when that vote arrived.
+    std::map<PeerIndex, std::deque<DeferredDeparture>> deferred_departures_;
+    StreamBudgets deferred_departure_usage_{};
     std::vector<bool> departed_;
     std::vector<bool> quit_in_batch_;
     std::vector<bool> quit_seen_; // a received batch of this seat carries a departure command
@@ -697,16 +800,20 @@ private:
     MeshSeats mesh_removed_{};
     std::deque<PeerIndex> mesh_pending_;
     std::deque<Received> mesh_early_;
-    std::set<PeerIndex> mesh_early_senders_;
-    std::size_t mesh_early_bytes_{};
-    std::uint64_t mesh_early_since_ms_{};
+    std::map<PeerIndex, std::uint64_t> mesh_early_since_ms_;
+    StreamBudgets mesh_early_usage_{};
     std::vector<MeshIncidentResult> mesh_results_;
     std::uint64_t resync_epoch_{}, initial_input_delay_{};
     std::optional<std::uint64_t> refused_resync_epoch_;
-    std::map<PeerIndex, Received> deferred_resync_votes_; // at most one fixed-size vote per active peer
-    std::optional<std::uint64_t> deferred_resync_since_;
+    struct DeferredVote { Received message; std::uint64_t tick, since_ms; bool ahead; };
+    std::map<PeerIndex, DeferredVote> deferred_resync_votes_; // at most one fixed-size vote per active peer
     bool resync_staging_{};
     bool recovery_split_{};
+    bool alone_{}; // host_continues: this guest chose to go on without the host
+    // host_continues, the host of two: the guest whose stream it watches, and the one it knows to be lost.
+    std::optional<PeerIndex> watched_guest_, lost_guest_;
+    bool guest_seen_open_{};
+    std::uint64_t guest_edge_{};
     std::optional<SeatInput> recovery_rejoin_;
 };
 

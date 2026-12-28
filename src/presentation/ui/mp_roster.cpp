@@ -157,6 +157,40 @@ Parsed parse_layout(const data::XmlDocument& document) {
     return result;
 }
 
+std::optional<Placement> place_list(const std::span<const Candidate> candidates, const PlacementInputs& inputs,
+    const double width, const double height, const double scale) {
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const auto& candidate = candidates[index];
+        Box anchor{0, 0, inputs.viewport_width, inputs.viewport_height};
+        if (candidate.anchor != "viewport") {
+            if (index >= inputs.anchors.size() || !inputs.anchors[index]) continue;
+            anchor = *inputs.anchors[index];
+        }
+        const double right = anchor.x + anchor.width - width, bottom = anchor.y + anchor.height - height;
+        const auto& side = candidate.side;
+        double x{}, y{};
+        if (side == "left") { x = anchor.x - width; y = anchor.y; }
+        else if (side == "right") { x = anchor.x + anchor.width; y = anchor.y; }
+        else if (side == "above") { x = right; y = anchor.y - height; }
+        else if (side == "below") { x = right; y = anchor.y + anchor.height; }
+        else if (side == "inside_top_left") { x = anchor.x; y = anchor.y; }
+        else if (side == "inside_top_right") { x = right; y = anchor.y; }
+        else if (side == "inside_bottom_left") { x = anchor.x; y = bottom; }
+        else { x = right; y = bottom; }
+        x += candidate.x * scale;
+        y += candidate.y * scale;
+        if (x < 0 || y < 0 || x + width > inputs.viewport_width || y + height > inputs.viewport_height) continue;
+        return Placement{x, y, index};
+    }
+    return std::nullopt;
+}
+
+std::string cut_rows_warning(const std::size_t lines, const std::size_t max_rows) {
+    if (lines <= max_rows) return {};
+    return "The Players list draws " + std::to_string(max_rows) + " of " + std::to_string(lines) + " rows: "
+        + std::to_string(lines - max_rows) + " left out by Galaxy_Max_Rows";
+}
+
 Loaded load_layout(const vfs::Vfs& files) {
     Loaded result;
     auto candidates = files.candidates(layout_path);

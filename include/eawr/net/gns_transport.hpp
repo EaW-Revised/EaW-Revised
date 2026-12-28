@@ -89,6 +89,15 @@ enum class GnsMeshEventKind : std::uint8_t {
     seat_vacated,  // a seat left the room before Start
     left_room      // this transport can no longer take part (code says why); seat = this seat, other = the unreachable seat
 };
+// A new person on a seat of the started match (hot join C1, docs/gns-transport.md "Seat handover"). The match passes this
+// on after the host's own authenticated message; a changed relay roster alone never moves a seat.
+struct GnsSeatHandover {
+    PeerIndex seat{};
+    std::string identity;    // the identity the host accepted
+    RejoinNonce pair_key{};  // this member's key for its pair with the new occupant
+    std::uint64_t epoch{};   // proof epoch of the new occupant's pairs alone. The host's numbers rise over the whole match,
+                             // above the armed epoch and every earlier handover of any seat.
+};
 struct GnsMeshEvent {
     GnsMeshEventKind kind{};
     PeerIndex seat{}, other{};
@@ -133,6 +142,11 @@ public:
     static core::Result<std::unique_ptr<GnsTransport>> host_room(
         std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options = {});
     static core::Result<std::unique_ptr<GnsTransport>> join_room(
+        std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options = {});
+    // The newcomer's side of a handover: joins a room that is already locked, on the seat the relay gave this identity. It
+    // dials the host once, without a pair proof (it has no key yet); every other pair waits for enter_match. Without a host link
+    // after GnsOptions::repair_grace it ends with pair_failed (1793), also when the relay no longer shows the host.
+    static core::Result<std::unique_ptr<GnsTransport>> enter_room(
         std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options = {});
     ~GnsTransport() override;
     core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) override;
@@ -198,6 +212,17 @@ public:
     // The room host's Kick after Start: the service denies that seat's identity and marks it left (I/O owner).
     core::Result<void> kick_seat(PeerIndex peer);
     core::Result<void> restart_links(TcpRejoinAuth auth);
+    // Existing members, on the host's message: the locked seat belongs to a new identity, with a fresh key and epoch for this
+    // one pair. All other pairs keep their link, key and epoch. Refused (1790) while the old occupant's link is open, for the
+    // host's seat, an identity already in the room, a used key or an epoch that is not newer. Repeating the same handover is
+    // harmless. The seat may come before or after the relay's roster shows the new identity. The pair must open within
+    // GnsOptions::repair_grace; otherwise it ends with pair_failed (1793) and nobody else is affected.
+    core::Result<void> hand_over_seat(GnsSeatHandover handover);
+    // The newcomer, with the keys it received over its open host link: arms the pair proofs and connects to the other seats.
+    // `keys.epoch` is the match's armed epoch, `pair_epoch` the epoch of the handover. `identities` is the host's list of who
+    // plays, one entry per seat with this newcomer on its own; empty for a seat without a person (empty, AI, left for good).
+    // Only a seat where the relay shows the same identity is dialled. A later newcomer comes through hand_over_seat.
+    core::Result<void> enter_match(TcpRejoinAuth keys, std::uint64_t pair_epoch, std::vector<std::string> identities);
     // Abort one native stream without retiring the seat (I/O recovery owner and
     // fault-injection tests). The armed repair epoch controls any replacement.
     core::Result<void> interrupt_peer(PeerIndex peer);
@@ -213,7 +238,7 @@ private:
     static core::Result<std::unique_ptr<GnsTransport>> create(bool hosting, std::string address,
         std::uint16_t port, GnsOptions options, std::shared_ptr<GnsSignallingEndpoint> endpoint);
     static core::Result<std::unique_ptr<GnsTransport>> create_room(bool hosting,
-        std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options);
+        std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options, bool entering = false);
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<Mesh> mesh_;
 };

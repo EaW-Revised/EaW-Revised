@@ -2,15 +2,21 @@
 // Shared synthetic galaxy for the galactic ability contract tests (host, theft, corruption).
 // Every layer the session validates is filled: a neutral third player with a full relation
 // table, the galaxy's own routes, and the fresh human queue cap.
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/sim/galactic/synthetic.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace ability_fixture {
 namespace gc = eawr::sim::galactic;
@@ -118,6 +124,41 @@ inline gc::ObserverSetup& add_observer(gc::GalacticSetup& s, gc::PlayerId local,
     }
     for (const gc::PlayerId id : all_players) for (const auto& planet : s.planets) observer.records.push_back({id, planet.id, true, 0, 0, 0, {}});
     return observer;
+}
+
+// WGCH-134 / WST-31: a hero action that lands on `here` tells every plot, whoever acts. Players 1 and 2 (enemies) each own
+// one plot: LANDED needs a friendly fleet with a type nobody has, which a landing without a fleet does not read; SENT names
+// the hero and the planet; the other events never fire. Install before the first step.
+template <class Game> auto install_landing_story(Game& game, const gc::GalacticSetup& config, gc::PlanetId here, const std::string& hero) {
+    namespace st = gc::story;
+    using Names = std::vector<std::string>;
+    const auto event = [](std::string name, const char* type, Names first, Names second = {}, Names third = {}) {
+        st::EventDef e; e.name = std::move(name); e.type = type; e.perpetual = true;
+        e.params[0] = std::move(first); e.params[1] = std::move(second); e.params[2] = std::move(third);
+        e.reward_type = "TRIGGER_AI"; e.reward_params[0] = {"Heard"};
+        return e;
+    };
+    std::vector<st::SubPlotDef> plots;
+    for (const gc::PlayerId owner : {gc::PlayerId{1}, gc::PlayerId{2}}) {
+        const auto tail = "_" + std::to_string(owner);
+        st::SubPlotDef plot; plot.name = "Plot" + tail + ".xml"; plot.owner = owner;
+        plot.events = {event("LANDED" + tail, "STORY_LAND_ON", {"Here"}, {"FILTER_FRIENDLY_ONLY"}, {"Nobody"}),
+            event("SENT" + tail, "STORY_DEPLOY", {hero}, {"Here"}), event("AWAY" + tail, "STORY_LAND_ON", {"There"}),
+            event("STRANGER" + tail, "STORY_DEPLOY", {"Nobody"}, {"Here"}), event("NO_PLANET" + tail, "STORY_DEPLOY", {hero})};
+        plots.push_back(std::move(plot));
+    }
+    std::map<gc::PlanetId, std::string> planets;
+    for (const auto& planet : config.planets) planets.emplace(planet.id, planet.id == here ? "Here" : "There");
+    game.set_story_identities(std::move(planets), {{1, "Alpha"}, {2, "Beta"}}, {{1000, "Bearer"}}, {});
+    st::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}};
+    names.relations[{1, 2}] = names.relations[{2, 1}] = st::Config::Relation::enemy;
+    return game.install_story(names, {{1, "a.xml"}, {2, "b.xml"}}, std::move(plots));
+}
+// Both plots hear the landing first and the hero second; the order of the two plots is the engine's.
+inline bool heard_landing(std::vector<std::string> fired) {
+    if (fired.size() != 4) return false;
+    std::sort(fired.begin(), fired.begin() + 2); std::sort(fired.begin() + 2, fired.end());
+    return fired == std::vector<std::string>{"LANDED_1", "LANDED_2", "SENT_1", "SENT_2"};
 }
 
 } // namespace ability_fixture

@@ -179,6 +179,10 @@ core::Result<void> validate_command_provenance(const PlayerCommand& command, con
     if (setup.domain == BattleDomain::land && std::holds_alternative<ScriptCreateObjectPayload>(command.payload)
         && (!command.debug || !local_land_console_permitted(setup, command.key.player_id)))
         return fail<void>(diagnostic_codes::invalid_command, "land spawn requires a local debug skirmish", {});
+    // RCC-016: the console's `kill` is a debug damage order, under the same rule as its spawn.
+    if (setup.domain == BattleDomain::land && command.debug && std::holds_alternative<DamagePayload>(command.payload)
+        && !local_land_console_permitted(setup, command.key.player_id))
+        return fail<void>(diagnostic_codes::invalid_command, "land kill requires a local debug skirmish", {});
     // The bridge records object rewards with the existing engine tail even without controllers.
     // Shape validation still requires a positive capped grant, a commandable player and no units.
     if (setup.domain == BattleDomain::land && std::holds_alternative<CreditGrantPayload>(command.payload)
@@ -284,6 +288,10 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         if (setup.tsw->targets.size() > tsw_max_targets)
             return fail<void>(diagnostic_codes::invalid_setup, "super weapon targets exceed "
                 + std::to_string(tsw_max_targets), path);
+        if (setup.tsw->conflict && setup.tsw->conflict->leader_kill_winner != 0
+            && std::none_of(setup.players.begin(), setup.players.end(), [&](const Player& player) {
+                return player.player_id == setup.tsw->conflict->leader_kill_winner; }))
+            return fail<void>(diagnostic_codes::invalid_setup, "super weapon leader kill names a player outside the battle", path);
     }
     if (setup.opening_arrival) {
         // OA-01: the arriving objects are setup units, each listed once; a squadron arrives by its container.
@@ -416,7 +424,7 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
                 "player IDs must be nonzero and strictly increasing at index " + std::to_string(index),
                 path);
         }
-        if ((player.flags & ~player_flag_commandable) != 0U) {
+        if ((player.flags & ~(player_flag_commandable | player_flag_manual_abilities)) != 0U) {
             return fail<void>(diagnostic_codes::version,
                 "unsupported player flags at index " + std::to_string(index), path);
         }
@@ -632,7 +640,7 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
         }
         if (auto provenance = validate_command_provenance(command, replay.setup); !provenance) return provenance;
         const auto shape = detail::validate_command_shape(command, replay.setup.players, label, path,
-            replay.setup.domain == BattleDomain::land, replay.setup.story.has_value(), replay.setup.controllers.has_value());
+            replay.setup.domain == BattleDomain::land, replay.setup.controllers.has_value());
         if (!shape) {
             return shape;
         }
@@ -656,6 +664,17 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
         if (replay.setup.domain != BattleDomain::space || named == replay.commands.end() || named->key != key
             || named->debug || !std::holds_alternative<ReinforcePayload>(named->payload))
             return fail<void>(diagnostic_codes::invalid_command, label + " names no reinforcement call-in of a space battle", path);
+    }
+    // SAE-10 (#11456): one record per tick, of a space battle, with at most the four dynamic layers.
+    for (std::size_t index = 0; index < replay.searched_ticks.size(); ++index) {
+        const auto& entry = replay.searched_ticks[index];
+        const auto label = "searched tick " + std::to_string(index);
+        if (entry.tick >= replay.final_tick_count)
+            return fail<void>(diagnostic_codes::malformed, label + " is not less than final tick count", path);
+        if (index != 0 && replay.searched_ticks[index - 1].tick >= entry.tick)
+            return fail<void>(diagnostic_codes::order, label + " does not strictly follow the previous tick", path);
+        if (entry.layers > 15U || replay.setup.domain != BattleDomain::space)
+            return fail<void>(diagnostic_codes::malformed, label + " names an unknown layer or is not in a space battle", path);
     }
     // #3644: object-turn uses are applied by the world at the seam, so a record names a unit and a real ability.
     for (std::size_t index = 0; index < replay.object_turns.size(); ++index) {

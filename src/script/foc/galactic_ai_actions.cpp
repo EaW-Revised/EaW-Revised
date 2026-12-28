@@ -427,10 +427,13 @@ core::Result<void> NativeActions::finish_task(sim::EntityId build, bool salvage)
             for (const auto& planet : this->snapshot()->planets()) if (planet.id == producer.planet) recipient = planet.owner;
     const auto multiplier = multipliers_.find(recipient);
     if (multiplier == multipliers_.end()) return invalid<void>("finished task requires its refund multiplier");
-    auto result = admission_session().finish_native_production_task(build, salvage, multiplier->second);
-    if (!result) return result;
-    if (auto recorded = admission_session().append_native_effect(gc::NativeEffectKind::production_finish,
-        economic_replay::finish(build, salvage, multiplier->second)); !recorded) return recorded;
+    // WGA-100: the session applies the AI's factor only while the AI plays the recipient; the journal holds the one that applied.
+    const auto factor = admission_session().credit_factor(recipient, multiplier->second);
+    const auto cancelled = admission_session().finish_native_production_task(build, salvage, multiplier->second);
+    if (!cancelled) return core::Result<void>::failure(cancelled.error());
+    // Only a cancellation is journaled: a replay that finished this build later, under another player's rules, would cancel it alone.
+    if (cancelled.value()) if (auto recorded = admission_session().append_native_effect(gc::NativeEffectKind::production_finish,
+        economic_replay::finish(build, salvage, factor)); !recorded) return recorded;
     mark_build_state_changed();
     at->second.orphan = true; // task signal itself never clears a mark or refunds
     at->second.task_finished = true; at->second.salvage = salvage;
@@ -580,7 +583,8 @@ core::Result<ActionReceipt> NativeActions::admit(const ActionRequest& request) {
         auto added = admission_session().add_credits(request.player, amount.value(), multiplier->second);
         if (!added) return Result::failure(added.error());
         if (auto recorded = admission_session().append_native_effect(gc::NativeEffectKind::cash,
-            economic_replay::cash(request.player, amount.value(), multiplier->second, added.value())); !recorded) return Result::failure(recorded.error());
+            economic_replay::cash(request.player, amount.value(), admission_session().credit_factor(request.player, multiplier->second),
+                added.value())); !recorded) return Result::failure(recorded.error());
         return Result::success({true, 0});
     }
     const gc::GalacticSession::NativeProductionRequest input{request.player, request.target, request.type, {}};
@@ -591,11 +595,13 @@ core::Result<ActionReceipt> NativeActions::admit(const ActionRequest& request) {
     }
     if (!placement_) return invalid<ActionReceipt>("magic creation requires original placement inputs");
     auto made = admission_session().create_native_force(input, [&](const gc::GalacticSnapshot& snapshot, sim::EntityId frontier) {
-        return placement_(request, snapshot, frontier);
+        auto placed = placement_(request, snapshot, frontier);
+        if (placed) placed.value().announce_construction = true; // WST-33: the story hears a magic plan's force
+        return placed;
     });
     if (!made) return Result::failure(made.error());
     if (auto recorded = admission_session().append_native_effect(gc::NativeEffectKind::magic,
-        economic_replay::magic(request, made.value())); !recorded) return Result::failure(recorded.error());
+        economic_replay::magic(request, made.value(), true)); !recorded) return Result::failure(recorded.error());
     created_ = std::move(made).value();
     return Result::success({!created_.empty(), created_.empty() ? 0 : created_.front()});
 }
@@ -897,9 +903,11 @@ core::Result<ActionReceipt> NativeActions::admit_movement(const ActionRequest& r
         if (!control || !snapshot->movement()) return invalid<ActionReceipt>("Raid requires qualified movement and faction inputs");
         const auto player = std::find_if(control->players.begin(), control->players.end(),
             [&](const auto& row) { return row.player == request.player; });
-        if (player == control->players.end()
-            || !gc::fleet_raid_capable(*at, *snapshot->movement(), player->faction, snapshot->actor_records()))
-            return invalid<ActionReceipt>("Raid requires a raid-capable fleet");
+        if (player == control->players.end()) return invalid<ActionReceipt>("Raid requires its player's faction");
+        // The script checked the capability when it staged the call; an earlier ordered command of the same service can have
+        // changed the fleet since. That is a refusal like the state changes above, not a fault (#7293).
+        if (!gc::fleet_raid_capable(*at, *snapshot->movement(), player->faction, snapshot->actor_records()))
+            return core::Result<ActionReceipt>::success({false, 0});
     }
     Movement movement; movement.player = request.player; movement.actor = request.object;
     movement.raid = request.kind == ActionKind::raid;
@@ -1454,24 +1462,31 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
                 [&](const auto& p) { return p.player == entry.builder; });
             if (player == this->snapshot()->production()->players.end()) return invalid<void>("production queue has an unknown player");
             if (player->human) continue;
+            // WGS-P10: work a human paid for in full, at the order or as the last human left the faction. It sends no bill any more, so
+            // the AI's ledger owes nothing for it. A human's own order has no purchase. Work the AI had ordered before the human came keeps
+            // its purchase, whose bills and progress stopped at the takeover.
+            const auto seats = this->snapshot()->seats();
+            const bool paid_by_human = !entry.pay_as_you_go && std::any_of(seats.begin(), seats.end(),
+                [&](const auto& seat) { return seat.kind == gc::SeatKind::human && seat.player == entry.builder; });
             // The first difference is named with both values: this one check used to say only "disagrees".
             const auto purchase = staged.find(entry.build_id);
+            if (paid_by_human && purchase == staged.end()) continue;
             const auto channel = static_cast<std::size_t>(&queue - planet.queues.data());
             const auto pair = [](auto saved, auto queued) { return " (purchase " + std::to_string(saved) + ", queue " + std::to_string(queued) + ")"; };
             std::string difference;
             if (purchase == staged.end()) difference = "no reconstructed purchase for this queue entry";
             else if (purchase->second.completed) difference = "its purchase is already completed";
-            else if (purchase->second.failed) {
-                // A cancel the AI decided whose slice has not applied: the row is failed already, the world's entry leaves at the apply tick.
-                if (!pending_finish_ || !pending_finish_(entry.build_id)) difference = "its purchase already failed";
-            }
+            // A cancel the AI decided whose slice has not applied: the row is failed already, the world's entry leaves at the apply tick.
+            // Work paid by a human also stays when the AI cancelled it just before the takeover: a human who pays at the order keeps it.
+            else if (purchase->second.failed && !paid_by_human && (!pending_finish_ || !pending_finish_(entry.build_id))) difference = "its purchase already failed";
             else if (purchase->second.player != entry.builder) difference = "builder differs" + pair(purchase->second.player, entry.builder);
-            else if (purchase->second.price != entry.price) difference = "price differs" + pair(purchase->second.price.raw(), entry.price.raw());
+            // A failed row takes no canonical price or build time any more (adopt_purchase_price), so neither is compared for it.
+            else if (!purchase->second.failed && purchase->second.price != entry.price) difference = "price differs" + pair(purchase->second.price.raw(), entry.price.raw());
             else if (purchase->second.producer != planet.planet) difference = "producer differs" + pair(purchase->second.producer, planet.planet);
             else if (purchase->second.requested_type != entry.type) difference = "type differs" + pair(purchase->second.requested_type, entry.type);
             else if (static_cast<std::size_t>(purchase->second.channel) != channel) difference = "channel differs" + pair(static_cast<std::size_t>(purchase->second.channel), channel);
             else if (const auto pending = pending_bill_remaining_ ? pending_bill_remaining_(entry.build_id) : std::nullopt;
-                     pending.value_or(purchase->second.remaining) != entry.last_remaining
+                     !purchase->second.failed && !paid_by_human && pending.value_or(purchase->second.remaining) != entry.last_remaining
                      // An entry no bill has touched (nothing billed, its remaining time is still its whole build time) is the world's own
                      // figure: the row's admission-time remaining came from the AI's shadow view, which can lack a production-time
                      // reduction the world applied when it admitted the build. The first bill sets the row's remaining time to the
@@ -1530,7 +1545,8 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
         return handle && handle->kind == kind && handle->id ? std::optional(handle->id) : std::nullopt;
     }
     core::Result<void> retain_store_step(const QualifiedFreestore::OperationCursor& before) {
-        if (!world.intent_sink()) return core::Result<void>::success();
+        // Steps are kept only for a free store sink (publish); without one the publication replaces the store itself.
+        if (!world.intent_sink() || !(*lifetime)->bound().freestore_->intent_sink()) return core::Result<void>::success();
         auto delta = freestore->operations_since(before);
         if (!delta) return core::Result<void>::failure(delta.error());
         if (!delta.value().empty()) store_steps.push_back({world.intents().size(), std::move(delta).value()});
@@ -1591,11 +1607,28 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
                 ledgers[player] = std::make_shared<const gc::funding::Ledger>(std::move(changed).value());
             }
             world = std::move(pending_world);
-            effects.emplace_back(gc::NativeEffectKind::cash, economic_replay::cash(player, amount.value(), multiplier->second, actual.value()));
+            effects.emplace_back(gc::NativeEffectKind::cash, economic_replay::cash(player, amount.value(),
+                world.credit_factor(player, multiplier->second), actual.value()));
             return Result::success({});
         }
         // #6378: the world scripts' Spawn_Unit and Prevent_AI_Usage use the world-side host (galactic_world_immediate_host.hpp);
         // this host serves the AI's own scripts.
+        if (action == "galactic.spawn_unit") {
+            // RGC-176..178: a plan's Spawn_Unit(player, planet, type), made as the magic plans' forces are; the script receives the
+            // creation's first object, and an empty answer is a null creation. RGC-91: the story hears of what was constructed.
+            const auto player = args.size() == 3 ? id(args[0], handle_player) : std::nullopt;
+            const auto planet = args.size() == 3 ? id(args[1], handle_game_object) : std::nullopt;
+            const auto type = args.size() == 3 ? id(args[2], handle_type) : std::nullopt;
+            if (!player || !planet || !type || *player > std::numeric_limits<gc::PlayerId>::max())
+                return invalid<authoritative::ValueList>("Spawn_Unit requires a player, planet and type");
+            if (!world.planet(*planet)) return invalid<authoritative::ValueList>("Spawn_Unit: parameter 2 is not a planet");
+            if (!placement) return invalid<authoritative::ValueList>("Spawn_Unit requires a qualified local placement provider");
+            auto made = create_force(static_cast<gc::PlayerId>(*player), *planet, *type);
+            if (!made) return Result::failure(made.error());
+            if (made.value().empty()) return Result::success({});
+            if (!made.value().front()) return invalid<authoritative::ValueList>("Spawn_Unit identity exceeds the Lua handle range");
+            return Result::success({authoritative::Value{authoritative::Handle{handle_game_object, made.value().front()}}});
+        }
         if (action != "galactic.magic_force" || (args.size() != 3 && args.size() != 4)
             || !id(args[0], handle_player) || !id(args[1], handle_game_object))
             return invalid<authoritative::ValueList>("magic requires its player, staging planet and requested original types");
@@ -1608,28 +1641,11 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
         if (taskforce && taskforce_units.contains(*taskforce))
             return Result::success({authoritative::Value{taskforce_units.at(*taskforce)}});
         std::vector<authoritative::Value> actors;
-        const sim::InlineExecutor inline_executor;
-        const auto& executor = owner->current_executor() ? *owner->current_executor() : static_cast<const sim::PartitionExecutor&>(inline_executor);
         for (const auto& value : *types) {
             const auto type = id(value, handle_type);
             if (!type) return invalid<authoritative::ValueList>("magic type handle is invalid");
-            ActionRequest request; request.kind = ActionKind::magic; request.player = static_cast<gc::PlayerId>(player_id);
-            request.target = *id(args[1], handle_game_object); request.type = *type;
-            const auto first_birth = world.actor_changes().size();
-            auto made = world.create_force({request.player, request.target, request.type, {}}, [&](const auto& view, auto frontier) {
-                return placement(request, view, frontier);
-            }, executor);
+            auto made = create_force(static_cast<gc::PlayerId>(player_id), *id(args[1], handle_game_object), *type);
             if (!made) return Result::failure(made.error());
-            if (owner->freestore_births_) {
-                if (!freestore) { freestore = owner->bound().freestore_->clone(); original_freestore = owner->bound().freestore_->encode(); }
-                const auto births = world.actor_changes().subspan(first_birth);
-                auto native_callback = freestore->suspend_intents();
-                if (auto prepared = owner->freestore_births_(*freestore, *base, world, births, executor); !prepared)
-                    return Result::failure(prepared.error());
-                prepared_births = world.actor_changes().size();
-            } else if (owner->qualified_freestore_available())
-                return invalid<authoritative::ValueList>("qualified magic requires private actor birth preparation");
-            effects.emplace_back(gc::NativeEffectKind::magic, economic_replay::magic(request, made.value()));
             for (const auto actor : made.value()) {
                 if (!actor)
                     return invalid<authoritative::ValueList>("magic identity exceeds the Lua handle range");
@@ -1638,6 +1654,33 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
         }
         if (taskforce) taskforce_units[*taskforce] = actors;
         return Result::success({authoritative::Value{std::move(actors)}});
+    }
+    // One journalled creation in this batch: the force, its births in the AI's free store and its journal row. RGC-91, WST-33: a
+    // plan's Spawn_Unit and a magic plan's force take the same creation in the original, and the story hears both.
+    core::Result<std::vector<sim::EntityId>> create_force(gc::PlayerId player, sim::EntityId planet, std::uint64_t type) {
+        using Made = core::Result<std::vector<sim::EntityId>>;
+        auto* owner = *lifetime;
+        const sim::InlineExecutor inline_executor;
+        const auto& executor = owner->current_executor() ? *owner->current_executor() : static_cast<const sim::PartitionExecutor&>(inline_executor);
+        ActionRequest request; request.kind = ActionKind::magic; request.player = player; request.target = planet; request.type = type;
+        const auto first_birth = world.actor_changes().size();
+        auto made = world.create_force({request.player, request.target, request.type, {}}, [&](const auto& view, auto frontier) {
+            auto placed = placement(request, view, frontier);
+            if (placed) placed.value().announce_construction = true;
+            return placed;
+        }, executor);
+        if (!made) return Made::failure(made.error());
+        if (owner->freestore_births_) {
+            if (!freestore) { freestore = owner->bound().freestore_->clone(); original_freestore = owner->bound().freestore_->encode(); }
+            const auto births = world.actor_changes().subspan(first_birth);
+            auto native_callback = freestore->suspend_intents();
+            if (auto prepared = owner->freestore_births_(*freestore, *base, world, births, executor); !prepared)
+                return Made::failure(prepared.error());
+            prepared_births = world.actor_changes().size();
+        } else if (owner->qualified_freestore_available())
+            return invalid<std::vector<sim::EntityId>>("qualified magic requires private actor birth preparation");
+        effects.emplace_back(gc::NativeEffectKind::magic, economic_replay::magic(request, made.value(), true));
+        return Made::success(std::move(made).value());
     }
     core::Result<authoritative::ValueList> query(std::string_view name, const authoritative::ValueList& args) const override {
         using Result = core::Result<authoritative::ValueList>;
@@ -1689,7 +1732,7 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
             return Result::success({authoritative::Value{usable.value()}});
         }
         if (name == "galactic.planet_corrupted") {
-            // GA-06/WGA-450: whether the receiving planet is corrupted, from the completed snapshot this shadow was captured from.
+            // GA-06/WGA-451: whether the receiving planet is corrupted, from the completed snapshot this shadow was captured from.
             // A receiver that is not a planet is refused like the usability predicate refuses it (the retail answer for other
             // objects is not confirmed).
             const auto planet = args.size() == 1 ? id(args[0], handle_game_object) : std::nullopt;
@@ -1698,7 +1741,7 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
             const auto* owner = *lifetime;
             if (!owner || !owner->planet_corruption_) {
                 core::Diagnostic error; error.code = std::string(authoritative::codes::missing_api);
-                error.message = "planet corruption reader unbound (WGA-450)"; return Result::failure(std::move(error));
+                error.message = "planet corruption reader unbound (WGA-451)"; return Result::failure(std::move(error));
             }
             const auto corrupted = owner->planet_corruption_(*base, *planet);
             if (!corrupted) return Result::failure(corrupted.error());
@@ -1797,7 +1840,9 @@ struct NativeActions::ImmediateHost final : authoritative::ImmediateEffectHost {
             }
             if (native->freestore) owner->bound().freestore_->replace(*native->freestore);
             owner->bound().immediate_work_ = native->world.work();
-            if (native_sink) {
+            // Without a free store sink the publication above delivered the native intents itself: sent here again, the world
+            // would pay the cash twice and refuse the slice at the second force.
+            if (native_sink && store_sink) {
                 const auto intents = native->world.intents();
                 std::size_t next{};
                 for (const auto& step : native->store_steps) {

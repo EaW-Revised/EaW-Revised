@@ -13,6 +13,7 @@
 #include "../../src/platform/galactic/live_save_transport.hpp"
 #include "../../src/platform/galactic/save_repository.hpp"
 #include "ui_test_support.hpp"
+#include "../support/fsync_probe.hpp"
 
 #include <atomic>
 #include <array>
@@ -279,10 +280,34 @@ void campaign_admission() {
     expect(slot && slot.value().campaign == identity && slot.value().completed_tick == 123,
            "the restore seam reads the authored identity under a Unicode directory");
     expect(eawr::platform::save_detail::list(directory).has_value(), "the session repository lists Unicode paths");
+    // FES-05: Resume Game needs the single-player [AutoSave]; a multiplayer host's has the same name.
+    expect(!eawr::viewer::autosave_listed(root), "no autosave, nothing to resume");
+    const fs::path autosave = root / (std::string(eawr::viewer::autosave_name) + ".eawrsave");
+    write_file(autosave, bytes.value());
+    expect(eawr::viewer::autosave_listed(root), "a single-player autosave can be resumed");
+    write_file(autosave, {'n', 'o', 'p', 'e'});
+    expect(!eawr::viewer::autosave_listed(root), "a damaged autosave is not offered");
     identity.multiplayer = true;
     value.sections[0] = eawr::platform::save_detail::encode_campaign(identity);
     bytes = cp::write_checkpoint(value);
+    if (bytes) write_file(autosave, bytes.value());
+    expect(!eawr::viewer::autosave_listed(root), "a multiplayer autosave is not offered");
+    fs::remove(autosave);
     if (bytes) write_file(root / "Multiplayer.eawrsave", bytes.value());
+    // #8876: a save one player wrote after the match ended carries a mark; an agreed save keeps the version 3 bytes.
+    expect(value.sections[0].version == 3, "an agreed multiplayer save keeps section version 3");
+    auto alone = identity; alone.this_pc_only = true;
+    auto marked = value; marked.sections[0] = eawr::platform::save_detail::encode_campaign(alone);
+    expect(marked.sections[0].version == 5 && marked.sections[0].bytes.size() == value.sections[0].bytes.size() + 1,
+           "the mark is one byte more, in version 5");
+    const auto read_back = eawr::platform::save_detail::decode_campaign(marked);
+    expect(read_back && read_back.value() == alone, "the mark round-trips");
+    auto damaged = marked; damaged.sections[0].bytes.back() = 0;
+    expect(!eawr::platform::save_detail::decode_campaign(damaged), "a version 5 section without the mark is refused");
+    damaged.sections[0].bytes.pop_back();
+    expect(!eawr::platform::save_detail::decode_campaign(damaged), "a version 5 section cut before the mark is refused");
+    const auto marked_bytes = cp::write_checkpoint(marked);
+    if (marked_bytes) write_file(root / "Lost.eawrsave", marked_bytes.value());
     write_file(root / "Synthetic.eawrsave", checkpoint_bytes(90, cp::flag_galaxy));
     auto store = std::make_shared<eawr::viewer::DirectorySavedGameStore>(root, fixed_clock());
     const auto rows = store->list().entries;
@@ -290,11 +315,13 @@ void campaign_admission() {
     write_file(root / "Broken.eawrsave", {'n', 'o', 'p', 'e'});
     eawr::viewer::DirectorySavedGameStore multiplayer(root, fixed_clock(), eawr::viewer::SavedGameFilter::multiplayer);
     const auto mp_rows = multiplayer.list().entries;
-    expect(mp_rows.size() == 3, "multiplayer list excludes single-player saves but retains unknown saves");
+    expect(mp_rows.size() == 4, "multiplayer list excludes single-player saves but retains unknown saves");
     for (const auto& row : mp_rows) {
-        if (row.file_name == "Multiplayer") expect(row.playable, "multiplayer campaign is admitted");
+        expect(row.this_pc_only == (row.file_name == "Lost"), "only the save of one PC carries the mark in the list");
+        if (row.file_name == "Multiplayer" || row.file_name == "Lost") expect(row.playable, "multiplayer campaign is admitted");
         else expect(!row.playable && !row.problem.empty(), "unreadable or unidentified saves retain their reason");
     }
+    fs::remove(root / "Lost.eawrsave");
     auto source = std::make_shared<eawr::viewer::DirectorySavedGameStore>(root, fixed_clock(), eawr::viewer::SavedGameFilter::multiplayer);
     const auto ui_thread = std::this_thread::get_id();
     std::size_t admissions = 0;
@@ -338,8 +365,44 @@ void campaign_admission() {
     fs::remove_all(root);
 }
 
+// #6490: the in-game Save page shows names only, so it must not read the saves.
+void names_only_listing() {
+    const fs::path root = fs::temp_directory_path() / "eawr-names-only-saves";
+    fs::remove_all(root);
+    const auto missing = eawr::platform::list_saved_game_names(root);
+    expect(missing && missing.value().empty(), "a missing directory has no names");
+    expect(!eawr::platform::list_saved_game_names({}), "no directory is a failure, as for the full list");
+    fs::create_directories(root / "Folder.eawrsave"); // cannot be read as a file: only the full list may notice
+    for (const char* name : {"Bravo.eawrsave", "Alpha.eawrsave", "bad.name.eawrsave", "Notes.txt"})
+        std::ofstream(root / name, std::ios::binary) << "not a save";
+    const auto names = eawr::platform::list_saved_game_names(root);
+    expect(names && names.value() == std::vector<std::string>{"Alpha", "Bravo", "Folder"},
+           "the names of every slot, damaged ones included, in stored order");
+    const auto slots = eawr::platform::list_saved_games(root);
+    expect(slots && names && slots.value().size() == names.value().size(), "both lists hold the same slots");
+    for (std::size_t index = 0; slots && names && index < slots.value().size(); ++index)
+        expect(slots.value()[index].name == names.value()[index] && slots.value()[index].diagnostic,
+               "the full list names the same slot and reports its damage");
+    fs::remove_all(root);
+}
+
 // Each round starts the session's disk-write seam and the session-free menu seam
 // together. Assertions run after both threads join; no sleeps or timing thresholds.
+// #6491: a save asks for its contents on the disk before they replace the previous save.
+void save_is_flushed() {
+    if (!eawr::testing::fsync_probe) return;
+    const fs::path root = fs::temp_directory_path() / "eawr-flushed-save";
+    fs::remove_all(root);
+    eawr::testing::fsynced.clear();
+    expect(eawr::platform::save_detail::write(root.string(), "Flushed", checkpoint_bytes(90, cp::flag_galaxy), false).has_value(),
+           "the save is written");
+    const auto& paths = eawr::testing::fsynced;
+    expect(paths.size() == 2 && paths[0].find("/Flushed.eawrsave.eawr-") != std::string::npos
+               && paths[1] == fs::canonical(root).generic_string(),
+           "the staged save and then its folder are put on the disk");
+    fs::remove_all(root);
+}
+
 void concurrent_repository_access() {
     const fs::path root = fs::temp_directory_path() / "eawr-concurrent-saves";
     fs::remove_all(root);
@@ -522,7 +585,9 @@ void checkpoint_screen_models() {
     progress.agreed = true; progress.restored = true;
     guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3,
         progress, "", "", "");
-    expect(guest.can_accept, "restore agreement enables explicit acceptance");
+    expect(!guest.can_accept, "a guest never has to accept a saved game");
+    expect(eawr::viewer::checkpoint_lobby_model(true, true, roster, 90, bindings, peers, 3, progress, "", "", "").can_accept,
+        "restore agreement enables the host's Start");
     eawr::core::Diagnostic refusal{}; refusal.message = "checkpoint: duplicate_saved_seat";
     progress.refusal = refusal;
     guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3,
@@ -1050,6 +1115,24 @@ void saved_mod_details() {
     const auto real = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{saved_with_version}, mounted_with_version);
     expect(real.find("(different version)") != std::string::npos && real.find("Different from mounted mods") != std::string::npos,
         "a real version mismatch stays visible");
+    // #9000: no checksum on either side is no line per mod, only a remark on the result; a checksum on one side keeps its line.
+    auto bare_chain = chain3;
+    for (auto& entry : bare_chain.entries) entry.checksum.reset();
+    expect(eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{bare_chain}, bare_chain)
+        == "Mods:\n- 3229239424 (installed)\n- 2794270450 (installed)\n- 1770851727 (installed)\nMatches mounted mods (content not compared)",
+        "mods without a checksum on either side match without one line each");
+    auto one_checksum = bare_chain; one_checksum.entries[1].checksum = a.checksum;
+    for (const auto& [from, to] : {std::pair{bare_chain, one_checksum}, std::pair{one_checksum, bare_chain}}) {
+        const auto checked = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{from}, to);
+        expect(checked.ends_with("\nNot fully checked:\nCould not compare the content checksum of mod: 2794270450"),
+            "a checksum on one side only is still reported, for that mod alone");
+    }
+    // #9000: a mod that is not installed beside one with a one-sided version: the row names it, and the result is the difference.
+    auto not_installed = chain3; not_installed.entries.pop_back();
+    not_installed.entries[0].version = "2";
+    const auto beside = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{chain3}, not_installed);
+    expect(beside == "Mods:\n- 3229239424 (installed)\n- 2794270450 (installed)\n- Mod not installed: 1770851727 (missing)\nDifferent from mounted mods",
+        "a missing mod stays named beside a mod whose version only one side reports");
     // A very long installed name stays whole on its own row (the dialog wraps it); it never joins the next row.
     const std::string long_name(160, 'L');
     const auto long_rows = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{three}, {true, {x, y}},
@@ -1058,7 +1141,7 @@ void saved_mod_details() {
     const auto stored = eawr::viewer::saved_game_mod_description(bytes.value());
     expect(eawr::viewer::saved_game_mod_details(stored, saved) == same,
         "a previously read description can be compared again when mounted details finish loading");
-    expect(eawr::viewer::saved_game_mod_details(std::span<const std::uint8_t>{}, saved) == "Mods: unavailable", "invalid saves do not invent mod details");
+    expect(eawr::viewer::saved_game_mod_details(std::span<const std::uint8_t>{}, saved) == "Mods: unavailable (the save's mod list could not be read)", "invalid saves do not invent mod details");
 }
 
 // #9023: the singleplayer Load Game screen shows the same mods block as the multiplayer dialog: four states.
@@ -1069,9 +1152,9 @@ void singleplayer_mod_block() {
     mods::DescriptionEntry a{mods::DescriptionKeyKind::workshop, "workshop:1", "Alpha", "1", std::array<std::uint8_t, 32>{}};
     auto b = a; b.key = "workshop:2"; b.name = "Beta";
     const mods::ModDescription saved{true, {a, b}};
-    const auto save_with = [&](const char* name, const std::optional<mods::ModDescription>& chain) {
+    const auto save_with = [&](const char* name, const std::optional<mods::ModDescription>& chain, const std::uint16_t flags = cp::flag_galaxy) {
         cp::Checkpoint value;
-        value.header.flags = cp::flag_galaxy;
+        value.header.flags = flags;
         eawr::platform::LiveSaveCampaign identity{"Campaign", "Set", "Faction", "Hard", 7, false};
         // Sections must ascend: mod_list (12) before the campaign identity (0x8002).
         if (chain) value.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::mod_list), 1, true, *mods::encode_description(*chain)});
@@ -1083,7 +1166,10 @@ void singleplayer_mod_block() {
     save_with("Modded", saved);
     save_with("Plain", mods::ModDescription{true, {}});
     save_with("Unrecorded", std::nullopt);
+    save_with("Skirmish", std::nullopt, 0);
+    write_file(root / "Damaged.eawrsave", std::vector<std::uint8_t>{1, 2, 3});
     eawr::viewer::SavedGameModBlock block(root);
+    expect(block.text("Modded", saved) == "Mods: reading saved games", "the first request says the save is being read");
     const auto await_text = [&](const char* name, const mods::ModDescription& mounted) {
         std::string value;
         for (int wait = 0; wait < 500; ++wait) {
@@ -1120,9 +1206,11 @@ void singleplayer_mod_block() {
         "mod metadata refreshes when the save changes");
     expect(await_text("Plain", mods::ModDescription{true, {}}).find("Matches mounted mods") != std::string::npos,
         "an unmodded save with no mods mounted matches");
-    expect(await_text("Unrecorded", saved).empty(), "a save without a mod list makes no mods claim (skirmish battle saves)");
-    expect(await_text("Nope", saved) == "Mods: unavailable", "an unknown row never invents mods");
-    expect(block.text("../outside", saved) == "Mods: unavailable", "invalid names never reach the metadata worker");
+    expect(await_text("Unrecorded", saved) == "Mods: no mod list recorded", "a campaign save without a mod list says so");
+    expect(await_text("Skirmish", saved).empty(), "a skirmish battle save has no mod list by design and shows no block");
+    expect(await_text("Damaged", saved) == "Mods: unavailable (the save is damaged)", "a damaged save gives its reason");
+    expect(await_text("Nope", saved) == "Mods: unavailable (the save file could not be read)", "an unknown row never invents mods");
+    expect(block.text("../outside", saved) == "Mods: unavailable (the save file could not be read)", "invalid names never reach the metadata worker");
 }
 
 // #10814: each refusal the load dialog can show names its own reason.
@@ -1213,6 +1301,15 @@ void saved_mod_load_review() {
         expect(named && named.value().find("Missing mod: Alpha Name [1]") != std::string::npos,
             "the confirmation shows Name [id] from the installed-mod lookup");
     }
+    {   // #9000: the confirmation lists the difference, not the mods that carry no checksum on either side.
+        auto bare_a = a, bare_b = b; bare_a.checksum.reset(); bare_b.checksum.reset();
+        checkpoint.sections.front().bytes = *mods::encode_description({true, {bare_a, bare_b}});
+        write_file(root / "Bare.eawrsave", cp::write_checkpoint(checkpoint).value());
+        const auto bare = eawr::viewer::saved_game_mod_prompt({root, "Bare"}, {true, {bare_a}});
+        expect(bare && bare.value() == "This save used different mods or mod content.\nMissing mod: Beta\nLoad with your current mods?",
+            "the confirmation has no checksum line when neither side has one");
+        fs::remove(root / "Bare.eawrsave");
+    }
     auto unknown = a; unknown.checksum.reset();
     prompt = eawr::viewer::saved_game_mod_prompt(selected, {true, {unknown, b}});
     expect(prompt && prompt.value().empty(), "unknown checksum stays advisory rather than inventing a difference");
@@ -1267,9 +1364,9 @@ void saved_mod_load_review() {
 
 } // namespace
 
-// #6128: after a save is restored a guest can Accept, though only the host ever sees `agreed`. Waiting for `agreed` on the guest kept
+// #6128: after a save is restored a guest is not blocked, though only the host ever sees `agreed` (it then has nothing to accept). Waiting for `agreed` on the guest kept
 // Accept off for ever ("Waiting for restore agreement"), so no saved co-op game could start.
-void checkpoint_guest_can_accept_when_its_restore_is_done() {
+void checkpoint_guest_is_done_when_its_restore_is_done() {
     namespace net = eawr::net;
     namespace sim = eawr::sim;
     namespace viewer = eawr::viewer;
@@ -1292,8 +1389,8 @@ void checkpoint_guest_can_accept_when_its_restore_is_done() {
     const std::vector<net::SetupSeat> bindings{{0, {1}, 1}};
     const std::vector<net::PeerIndex> peers{0};
     const auto guest = viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 0, guest_done, "", "", "");
-    expect(guest.can_accept && guest.progress == "Save restored; accept when ready",
-        "#6128 the guest's summary says it can accept and no longer 'Waiting for restore agreement'");
+    expect(!guest.can_accept && guest.progress == "Save restored; waiting for the host to start",
+        "the guest's summary asks for nothing and names what it waits for");
     const auto host = viewer::checkpoint_lobby_model(true, true, roster, 90, bindings, peers, 0, host_waiting, "", "", "");
     expect(!host.can_accept && host.progress == "Waiting for every player to restore the save", "#6128 the host still waits for every guest");
 }
@@ -1821,11 +1918,12 @@ int main(int argc, char** argv) {
     fixture_layout();
     directory_store();
     unicode_directory();
+    save_is_flushed();
     campaign_admission();
     checkpoint_screen_models();
     checkpoint_bindings_follow_the_room();
     checkpoint_seating_never_refuses();
-    checkpoint_guest_can_accept_when_its_restore_is_done();
+    checkpoint_guest_is_done_when_its_restore_is_done();
     checkpoint_worker_keeps_frames_responsive();
     checkpoint_restore_orchestration();
     checkpoint_listing_is_bounded_and_abandonable();
@@ -1839,6 +1937,7 @@ int main(int argc, char** argv) {
     singleplayer_mod_block();
     saved_mod_load_review();
     load_refusal_reasons();
+    names_only_listing();
     concurrent_repository_access();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " saved game contract(s) failed\n";

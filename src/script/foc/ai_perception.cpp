@@ -53,7 +53,7 @@ void prepare_rows(const sim::PartitionExecutor& executor, const std::string_view
 // SAE-02: one station's exact damage/predecessor calculation. Both the
 // isolated query and worker preparation use the same authored rules.
 Real station_level(const Host& host, const AiType& type, sim::EntityId id) {
-    const auto state = host.world->durability_state(id);
+    const auto* state = host.world->unit_components(id).durability;
     if (state && state->hull.raw() <= 0) return Real{};
     const auto* profile = host.world->durability().find(type.type_id);
     std::uint64_t total{}, destroyed{};
@@ -247,6 +247,9 @@ void ThreatGrid::observe_queries(const QueryObserver observer) noexcept {
 void ThreatGrid::prepare_contributions() {
     if (!preparation_host_ || !preparation_view_) return;
     clear_queries();
+    // Counted again only when this pass publishes: a failed pass prepared nothing.
+    query_counts_.prepared_keys = 0;
+    query_counts_.capped_keys = 0;
     try {
         const auto& host = *preparation_host_;
         const auto& view = *preparation_view_;
@@ -255,10 +258,14 @@ void ThreatGrid::prepare_contributions() {
         for (const auto& owner : view.players) contribution_owners_.push_back(owner.id);
         std::sort(contribution_owners_.begin(), contribution_owners_.end());
         contribution_owners_.erase(std::unique(contribution_owners_.begin(), contribution_owners_.end()), contribution_owners_.end());
-        if (contribution_storage_.size() < pending_.size()) contribution_storage_.resize(pending_.size());
+        // The first keys in key order are prepared; a later one misses contributions_ and is answered by the cold walk.
+        const std::size_t prepared_keys = std::min(pending_.size(), max_prepared_keys);
+        const std::size_t capped_keys = pending_.size() - prepared_keys;
+        if (contribution_storage_.size() < prepared_keys) contribution_storage_.resize(prepared_keys);
         std::size_t key_index{};
         for (const auto& [key, players] : pending_) {
             static_cast<void>(players);
+            if (key_index == prepared_keys) break;
             auto& prepared = contribution_storage_[key_index];
             contributions_.emplace(key, key_index++);
             prepared.rows.resize(slots_.size());
@@ -279,14 +286,18 @@ void ThreatGrid::prepare_contributions() {
                     prepared.owners[static_cast<std::size_t>(owner - contribution_owners_.begin())].push_back(slot);
             }
             prepared.entries.resize(entries);
+            [[maybe_unused]] std::size_t span_end{};
             for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
                 auto& contribution = prepared.rows[slot];
+                // ADR-009: the spans the partitions write follow each other without overlap and end inside the storage.
+                assert(!contribution.unit || (contribution.offset == span_end
+                    && contribution.count <= prepared.entries.size() - span_end));
+                span_end += contribution.count;
                 // Keep a zero-length span null, including defensively decoded empty entries.
                 if (contribution.unit) contribution_work_.emplace_back(&contribution, slots_[slot].tracked,
                     Real::from_repr(key.second), contribution.count ? prepared.entries.data() + contribution.offset : nullptr);
             }
         }
-        query_counts_.prepared_keys = contributions_.size();
         const auto prepare = [&](const std::size_t index) {
             // ADR-009: each partition owns disjoint row ordinals/spans, hidden until successful publication.
             assert(!contributions_ready_);
@@ -307,6 +318,8 @@ void ThreatGrid::prepare_contributions() {
         contribution_work_.clear();
         pending_.clear();
         contributions_ready_ = true; // Ordered publication through contributions().
+        query_counts_.prepared_keys = prepared_keys;
+        query_counts_.capped_keys = capped_keys;
     } catch (...) {
         clear_queries();
         throw;
@@ -368,7 +381,8 @@ void ThreatGrid::partition(const AiBounds& bounds, std::int32_t x_cells, std::in
 // has none. Each entry's zone is a square of side 2r around it, r the weapon's range (the
 // object's Targeting_Max_Attack_Distance), grown by speed times the look-ahead time, at least
 // half a cell diagonal and at most AI_SpaceThreatRangeCap. The zone spreads the entry's combat
-// power evenly: a cell holds power * cell area / (4 r^2).
+// power evenly: a cell holds power * cell area / (4 r^2). A destroyable hardpoint's zone centres
+// on the hardpoint; every other entry's on the object.
 void ThreatGrid::add(const ViewUnit& unit, const Host& host, Tracked& tracked) {
     slots_dirty_ = true;
     const AiType* type = host.type(unit.type);
@@ -382,12 +396,11 @@ void ThreatGrid::add(const ViewUnit& unit, const Host& host, Tracked& tracked) {
         }
     }
     if (tracked.entries.empty()) tracked.entries.push_back(ThreatEntry{});
-    const Real x = fixed(unit.position.x);
-    const Real y = fixed(unit.position.y);
     for (std::size_t index = 0; index < tracked.entries.size(); ++index) {
         ThreatEntry& entry = tracked.entries[index];
         Real radius{};
         Real power{};
+        math::Vec3 centre = unit.position;
         if (entry.weapon >= 0) {
             const AiWeapon& weapon = type->weapons[static_cast<std::size_t>(entry.weapon)];
             // A destroyed destroyable hardpoint (other than the first) keeps no zone.
@@ -398,6 +411,10 @@ void ThreatGrid::add(const ViewUnit& unit, const Host& host, Tracked& tracked) {
             }
             radius = weapon.range;
             power = weapon.combat_power;
+            if (weapon.destroyable && weapon.offset) {
+                if (const auto frame = math::to_matrix(unit.rotation, unit.position))
+                    if (const auto point = math::transform_point(frame.value(), *weapon.offset)) centre = point.value();
+            }
         } else {
             const AiType* company = company_type(host, unit);
             const AiType* reach = company;
@@ -411,8 +428,8 @@ void ThreatGrid::add(const ViewUnit& unit, const Host& host, Tracked& tracked) {
         radius = std::max(radius, min_radius_);
         radius = std::min(radius, constants_.threat_range_cap);
         entry.radius = radius;
-        entry.x = single(x - left_);
-        entry.y = single(top_ - y);
+        entry.x = single(fixed(centre.x) - left_);
+        entry.y = single(top_ - fixed(centre.y));
         entry.power = single(power * single(single(cell_width_ * cell_height_) / single(radius * real(4) * radius)));
         entry.x0 = static_cast<std::int32_t>(std::max<std::int64_t>(truncate(single((entry.x - radius) / cell_width_)), 0));
         entry.x1 = static_cast<std::int32_t>(std::min<std::int64_t>(truncate(single((entry.x + radius) / cell_width_)), x_cells_ - 1));
@@ -443,7 +460,7 @@ void ThreatGrid::remove(sim::EntityId object, Tracked& tracked) {
 }
 
 // PG-03: an object joins the grid at its first service; from then on, whenever its service frame
-// comes (every 300 frames from the first), its zones are rebuilt if it moved. Dead objects leave.
+// comes (every 300 frames from the first), its zones are rebuilt if it moved or turned. Dead objects leave.
 bool ThreatGrid::excludes_setup_station(const Host& host, const AiType& type, const sim::EntityId object) const noexcept {
     // Nothing is excluded before the first service: the limit is still 0.
     return !host.setup.perception.campaign_game && type.star_base && object < setup_limit_;
@@ -480,13 +497,14 @@ void ThreatGrid::service(const WorldView& view, const Host& host, std::int64_t f
         Tracked& tracked = tracked_it->second;
         if (frame < tracked.next_service) continue;
         if (tracked.entries.empty()) add(unit, host, tracked);
-        if (tracked.has_position && tracked.last_position == unit.position) {
+        if (tracked.has_position && tracked.last_position == unit.position && tracked.last_rotation == unit.rotation) {
             tracked.next_service += 300;
         } else {
             remove(unit.id, tracked);
             add(unit, host, tracked);
             tracked.next_service += 300;
             tracked.last_position = unit.position;
+            tracked.last_rotation = unit.rotation;
             tracked.has_position = true;
         }
     }
@@ -507,23 +525,19 @@ void ThreatGrid::sweep_fog(const Host& host, const std::int64_t frame, const boo
     for (std::size_t player = 0; player < players.size(); ++player) {
         FogWatch& watch = fog_watch_[player];
         if (watch.last_seen.size() != cells_.size()) watch.last_seen.assign(cells_.size(), 0);
-        auto rows = fog->value_rows(player);
-        if (stamp && watch.rows.size() == rows.size()) {
-            for (std::size_t row = 0; row < rows.size(); ++row) {
-                if (rows[row] == watch.rows[row] || !rows[row] || !watch.rows[row]) continue;
-                const auto& now = *rows[row];
-                const auto& before = *watch.rows[row];
-                const std::size_t columns = std::min(now.size(), before.size());
-                for (std::size_t column = 0; column < columns; ++column) {
-                    if (before[column] == 0 || now[column] != 0) continue;
-                    const std::size_t threat_row = row / per;
-                    const std::size_t threat_column = column / per;
-                    if (threat_row >= static_cast<std::size_t>(y_cells_) || threat_column >= static_cast<std::size_t>(x_cells_)) continue;
-                    watch.last_seen[threat_row * static_cast<std::size_t>(x_cells_) + threat_column] = frame;
-                }
+        // Only a replaced row can hold a newly fogged cell; the rows that stayed are neither copied nor read.
+        const auto stamp_row = [&](const std::size_t row, const auto& before, const auto& now) {
+            if (!before || !now) return;
+            const std::size_t columns = std::min(now->size(), before->size());
+            for (std::size_t column = 0; column < columns; ++column) {
+                if ((*before)[column] == 0 || (*now)[column] != 0) continue;
+                const std::size_t threat_row = row / per;
+                const std::size_t threat_column = column / per;
+                if (threat_row >= static_cast<std::size_t>(y_cells_) || threat_column >= static_cast<std::size_t>(x_cells_)) continue;
+                watch.last_seen[threat_row * static_cast<std::size_t>(x_cells_) + threat_column] = frame;
             }
-        }
-        watch.rows = std::move(rows);
+        };
+        if (!stamp || !fog->follow_rows(player, watch.rows, stamp_row)) watch.rows = fog->value_rows(player);
     }
 }
 
@@ -578,6 +592,43 @@ std::vector<sim::EntityId> ThreatGrid::objects() const {
     return out;
 }
 
+// PG-05: one cell's share of a rectangle's force, before the area scale. `prepared` holds the query's contributions
+// inside the barrier's preparation scope, null on the inline path.
+Real ThreatGrid::cell_threat(const Host& host, const WorldView& view, const std::size_t cell_index, const std::uint64_t category,
+    const tactical::PlayerId player, const bool friendly, const Real attenuator, const sim::EntityId excluded,
+    const Contributions* const prepared) const {
+    Real cell{};
+    const auto& objects = cells_[cell_index];
+    for (std::size_t entry = 0; entry < objects.size(); ++entry) {
+        const auto& [object, index] = objects[entry];
+        const Contribution* contribution{};
+        if (prepared) {
+            const auto slot = cell_slots_[cell_index][entry];
+            contribution = &prepared->rows[slot];
+            if (!contribution->unit) continue;
+        }
+        const ViewUnit* unit = contribution ? contribution->unit : view.find(object);
+        if (unit == nullptr || object == excluded) continue;
+        if (fogged_for(host, view, *unit, player, constants_)) continue;
+        if (!prepared) {
+            const AiType* company = company_type(host, *unit);
+            if (company == nullptr || (company->category_bits & category) == 0) continue;
+        }
+        if (unit->owner == 0 || host.neutral(unit->owner)) continue;
+        if (host.allied(unit->owner, player) != friendly) continue;
+        if (contribution) {
+            if (index < contribution->count)
+                cell = single(cell + prepared->entries[contribution->offset + index]);
+        } else {
+            const auto found = tracked_.find(object);
+            if (found == tracked_.end() || index >= found->second.entries.size()) continue;
+            const Real threat = found->second.entries[index].power;
+            cell = single(cell + single(threat * single(real(1) - attenuator * single(real(1) - unit->health))));
+        }
+    }
+    return cell;
+}
+
 // PG-05: sum over the cells the rectangle touches of each covering entry's cell threat times
 // (1 - attenuator * (1 - health)), for visible live objects other than `excluded` whose company
 // type has the category and whose owner is not neutral and is (friendly) or is not allied to
@@ -607,36 +658,8 @@ Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect
     Real total{};
     for (std::int64_t row = y0; row <= y1; ++row) {
         for (std::int64_t column = x0; column <= x1; ++column) {
-            Real cell{};
-            const auto cell_index = static_cast<std::size_t>(row * x_cells_ + column);
-            const auto& objects = cells_[cell_index];
-            for (std::size_t entry = 0; entry < objects.size(); ++entry) {
-                const auto& [object, index] = objects[entry];
-                const Contribution* contribution{};
-                if (prepared) {
-                    const auto slot = cell_slots_[cell_index][entry];
-                    contribution = &prepared->rows[slot];
-                    if (!contribution->unit) continue;
-                }
-                const ViewUnit* unit = contribution ? contribution->unit : view.find(object);
-                if (unit == nullptr || object == excluded) continue;
-                if (fogged_for(host, view, *unit, player, constants_)) continue;
-                if (!prepared) {
-                    const AiType* company = company_type(host, *unit);
-                    if (company == nullptr || (company->category_bits & category) == 0) continue;
-                }
-                if (unit->owner == 0 || host.neutral(unit->owner)) continue;
-                if (host.allied(unit->owner, player) != friendly) continue;
-                if (contribution) {
-                    if (index < contribution->count)
-                        cell = single(cell + prepared->entries[contribution->offset + index]);
-                } else {
-                    const auto found = tracked_.find(object);
-                    if (found == tracked_.end() || index >= found->second.entries.size()) continue;
-                    const Real threat = found->second.entries[index].power;
-                    cell = single(cell + single(threat * single(real(1) - attenuator * single(real(1) - unit->health))));
-                }
-            }
+            const Real cell = cell_threat(host, view, static_cast<std::size_t>(row * x_cells_ + column), category, player,
+                friendly, attenuator, excluded, prepared);
             total = single(total + cell);
         }
     }
@@ -644,6 +667,28 @@ Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect
     if (preparation) force_queries_.emplace(key, result);
     else unscoped_.store(unscoped_.forces, view, host, std::pair{key, flags}, result);
     return result;
+}
+
+// WTA-39: the cells the rectangle touches, rows from the top and columns from the left; no cache, so Lua workers may ask.
+std::optional<ThreatGrid::DefendedCell> ThreatGrid::most_defended(const Host& host, const WorldView& view, const Rect& rect,
+    const tactical::PlayerId player, const std::function<bool()>& replace_equal) const {
+    if (!ready()) return std::nullopt;
+    const auto x0 = std::max<std::int64_t>(truncate(single((rect.x - left_) / cell_width_)), 0);
+    const auto x1 = std::min<std::int64_t>(truncate(single((rect.x - left_ + rect.width) / cell_width_)), x_cells_ - 1);
+    const auto y0 = std::max<std::int64_t>(truncate(single((top_ - (rect.y + rect.height)) / cell_height_)), 0);
+    const auto y1 = std::min<std::int64_t>(truncate(single((top_ - rect.y) / cell_height_)), y_cells_ - 1);
+    std::optional<DefendedCell> best;
+    for (auto row = y0; row <= y1; ++row) {
+        for (auto column = x0; column <= x1; ++column) {
+            const Real force = cell_threat(host, view, static_cast<std::size_t>(row * x_cells_ + column), ~std::uint64_t{0},
+                player, true, Real{}, 0, nullptr);
+            if (best && (force < best->force || (force == best->force && !replace_equal()))) continue;
+            const auto half = real(1) / real(2);
+            best = DefendedCell{single(left_ + single((real(column) + half) * cell_width_)),
+                single(top_ - single((real(row) + half) * cell_height_)), force};
+        }
+    }
+    return best;
 }
 
 // PG-09: unlike spread threat, concentration counts full company power for
@@ -1493,6 +1538,7 @@ void Engine::build_targets(PlayerAi& player) {
         candidate.id = *id;
         player.targets.push_back(candidate.id);
         native_record_changed(0, 20, candidate.id);
+        index_target(candidate);
         targets_.emplace(candidate.id, std::move(candidate));
     }
 }
@@ -1504,11 +1550,17 @@ const Target* Engine::target(std::uint64_t id) const {
     return found == targets_.end() ? nullptr : &found->second;
 }
 
+// FT-05: a script names a unit it created by its creation reference (SSU-12); the targets hold the battle's own IDs (GS-10).
 const Target* Engine::target_of_object(sim::EntityId object) const {
-    for (const auto& [id, target] : targets_) {
-        if (target.object == object) return &target;
-    }
-    return nullptr;
+    if (host_->view) object = host_->view->physical_of(object);
+    const auto found = runtime_index_.targets.find(object);
+    return found == runtime_index_.targets.end() ? nullptr : target(found->second);
+}
+
+core::FlatIdMap<const Target*> Engine::object_targets() const {
+    core::FlatIdMap<const Target*> index;
+    for (const auto& [id, target] : targets_) if (auto& first = index[target.object]; !first) first = &target;
+    return index;
 }
 
 const std::vector<std::uint64_t>* Engine::target_list(tactical::PlayerId player) const {
@@ -1540,6 +1592,7 @@ void Engine::update_targets() {
         target.id = *id;
         fresh.push_back(target.id);
         native_record_changed(0, 20, target.id);
+        index_target(target);
         targets_.emplace(target.id, std::move(target));
     }
     for (PlayerAi& player : players_) {

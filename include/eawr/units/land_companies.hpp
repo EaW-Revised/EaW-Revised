@@ -152,6 +152,7 @@ struct LandLocomotionData final {
     // L2b: raw authored values; the skirmish adapter converts frame units to seconds.
     std::optional<Fixed> acceleration, deceleration, rate_of_turn, stopped_rate_of_turn;
     std::optional<Fixed> scale_factor, soft_radius, hard_x, hard_y, collision_x, collision_y;
+    Fixed collision_centre_x{}, collision_centre_y{}; // PL-02: the model box's centre from the position, unscaled, model axes
     std::optional<Fixed> formation_spacing;
     // WLPA-90/91: Min_Speed_Fraction_For_Turn and Close_Enough_Angle_For_Move_Start (degrees), as authored.
     std::optional<Fixed> min_speed_fraction_for_turn, close_enough_angle;
@@ -173,15 +174,20 @@ struct LandLocomotionData final {
     // LR13-18: MOVE followed by the contiguous MOVE_END variants. Counts exclude the duplicate terminal pose.
     std::array<std::uint32_t, 5> stride_frames{};
     std::array<Fixed, 5> stride_fps{};
+    // LR13-15/16: begin, full, half, quarter and end for each side.
+    std::array<std::uint32_t, 10> pivot_frames{};
+    std::array<Fixed, 10> pivot_fps{};
     // Ordinary land member clearance in world units. Secondary jump and landing transport heights are separate.
     std::optional<Fixed> clearance;
     // LR13-12: authored sampling spans, converted to world units by the land binding.
     std::optional<Fixed> overall_length, overall_width;
     bool clearance_from_water{}; // LR13-12/13: bound walk class admits Water
+    std::uint32_t occupation_width{}; // WLPA-06: authored square in cells, zero when absent
     // #10877: a flying locomotor's Min_Speed in world units per logical frame, its speed while it loiters.
     std::optional<Fixed> loiter_speed;
     // LR6-18: its authored Strafe_Distance, the reach of an attack run.
     std::optional<Fixed> strafe_distance;
+    std::optional<Fixed> prepare_strafe_height, flight_lift;
     bool operator==(const LandLocomotionData&) const = default;
 };
 
@@ -229,6 +235,7 @@ struct LandCompany final {
     // from the container, never from its members; class None means the team has no body.
     LandCollisionGroup team_collision_class{LandCollisionGroup::none};
     std::optional<Fixed> team_max_jiggle;
+    std::uint32_t container_occupation_width{};
     std::optional<Fixed> formation_spacing; // first member spacing for landing; team spacing stays separate
     std::vector<LandLocomotionData> locomotion; // member order; separate from live member identity
     // LC-48/50: Population_Value of the company object (the tactical population its reinforcement charges); absent = 0.

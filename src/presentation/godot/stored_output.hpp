@@ -106,12 +106,14 @@ void main() {
 struct Pipeline final {
     godot::RID shader;
     godot::RID pipeline;
-    bool failed{};
+    BuildGate build;
     // The multisample decode and the sampler its texel fetches need.
     godot::RID multisample_shader;
     godot::RID multisample_pipeline;
     godot::RID sampler;
-    bool multisample_failed{};
+    BuildGate multisample_build;
+    PictureGates gates;
+    PictureGates dark_gates; // the dark picture was refused too: that frame is far too bright
 };
 
 inline Pipeline& pipeline() {
@@ -119,21 +121,11 @@ inline Pipeline& pipeline() {
     return value;
 }
 
-inline void disable(Pipeline& current, const char* reason) {
-    current.failed = true;
-    godot::UtilityFunctions::push_error("eawr stored-value output disabled: ", reason);
-}
-
-// Without the multisample decode, MSAA frames are decoded from Godot's resolve.
-inline void disable_multisample(Pipeline& current, const char* reason) {
-    current.multisample_failed = true;
-    godot::UtilityFunctions::push_error(
-        "eawr stored-value output decodes the resolved MSAA colour instead of its samples: ", reason);
-}
-
-// Compiles one decode program. The reason it failed, or nullptr.
-[[nodiscard]] inline const char* compile(godot::RenderingDevice& device, const std::string_view glsl,
-                                         godot::RID& shader, godot::RID& compute_pipeline) {
+// Builds one decode program unless it exists. A refused one leaves nothing behind and is tried again after a pause.
+[[nodiscard]] inline bool build(godot::RenderingDevice& device, BuildGate& gate, const std::string_view glsl,
+                                godot::RID& shader, godot::RID& compute_pipeline) {
+    if (compute_pipeline.is_valid()) return true;
+    if (!gate.may_try(picture_pass::now_ms())) return false;
     using namespace godot;
     Ref<RDShaderSource> source;
     source.instantiate();
@@ -142,71 +134,54 @@ inline void disable_multisample(Pipeline& current, const char* reason) {
         String::utf8(glsl.data(), static_cast<int64_t>(glsl.size())));
     const Ref<RDShaderSPIRV> spirv = device.shader_compile_spirv_from_source(source);
     if (spirv.is_null() || !spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE).is_empty()) {
-        return "the decode shader did not compile";
+        gate.not_compiled();
+        UtilityFunctions::push_error("eawr stored-value output: a decode shader did not compile");
+        return false;
     }
     shader = device.shader_create_from_spirv(spirv);
     if (shader.is_valid()) compute_pipeline = device.compute_pipeline_create(shader);
-    return compute_pipeline.is_valid() ? nullptr : "the decode pipeline was not created";
-}
-
-[[nodiscard]] inline bool build(godot::RenderingDevice& device, Pipeline& current) {
-    if (const char* problem = compile(device, decode_glsl, current.shader, current.pipeline)) {
-        disable(current, problem);
-        return false;
-    }
-    return true;
+    if (compute_pipeline.is_valid()) return true;
+    gate.refused(picture_pass::now_ms());
+    if (shader.is_valid()) device.free_rid(shader);
+    shader = {};
+    return false;
 }
 
 [[nodiscard]] inline bool build_multisample(godot::RenderingDevice& device, Pipeline& current) {
     using namespace godot;
-    if (const char* problem = compile(
-            device, multisample_decode_glsl, current.multisample_shader, current.multisample_pipeline)) {
-        disable_multisample(current, problem);
-        return false;
-    }
     // texelFetch ignores filtering; the default state is nearest.
-    Ref<RDSamplerState> state;
-    state.instantiate();
-    current.sampler = device.sampler_create(state);
     if (!current.sampler.is_valid()) {
-        disable_multisample(current, "the sampler was not created");
-        return false;
+        if (!current.multisample_build.may_try(picture_pass::now_ms())) return false;
+        Ref<RDSamplerState> state;
+        state.instantiate();
+        current.sampler = device.sampler_create(state);
+        if (!current.sampler.is_valid()) {
+            current.multisample_build.refused(picture_pass::now_ms());
+            return false;
+        }
     }
-    return true;
+    return build(device, current.multisample_build, multisample_decode_glsl, current.multisample_shader,
+                 current.multisample_pipeline);
 }
 
-// The compositor callback, on the render thread after the transparent pass.
-// Forward+ has already resolved MSAA into the internal colour texture (the
-// effect also asks for it), which is the one the tonemapper reads. Without
-// MSAA the pass decodes that texture in place; with MSAA it overwrites it with
-// the clamped samples' average, decoded.
-inline void render(const int32_t, godot::RenderData* data) {
+// Decodes every view in place. False: at least one view still holds stored values.
+[[nodiscard]] inline bool decode(godot::RenderingDevice& device, godot::RenderSceneBuffersRD& buffers, Pipeline& current,
+                                 const godot::Vector2i& size) {
     using namespace godot;
-    RenderingDevice* device = RenderingServer::get_singleton()->get_rendering_device();
-    Pipeline& current = pipeline();
-    if (!device || !data || current.failed) return;
-    if (!current.pipeline.is_valid() && !build(*device, current)) return;
-    const Ref<RenderSceneBuffers> generic = data->get_render_scene_buffers();
-    auto* buffers = Object::cast_to<RenderSceneBuffersRD>(generic.ptr());
-    if (!buffers) return;
-    const Vector2i size = buffers->get_internal_size();
-    if (size.x <= 0 || size.y <= 0) return;
-    const bool multisampled = buffers->get_msaa_3d() != RenderingServer::VIEWPORT_MSAA_DISABLED
-        && !current.multisample_failed
-        && (current.multisample_pipeline.is_valid() || build_multisample(*device, current));
-    const int32_t samples = multisampled ? 1 << static_cast<int32_t>(buffers->get_texture_samples()) : 0;
-    const std::array<int32_t, 4> push{size.x, size.y, samples, 0};
-    PackedByteArray constants;
-    constants.resize(sizeof(push));
-    std::memcpy(constants.ptrw(), push.data(), sizeof(push));
-    for (uint32_t view = 0; view < buffers->get_view_count(); ++view) {
-        const RID color = buffers->get_color_layer(view, false);
-        const Ref<RDTextureFormat> format = device->texture_get_format(color);
-        if (format.is_null() || format->get_format() != RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT
-            || (format->get_usage_bits() & RenderingDevice::TEXTURE_USAGE_STORAGE_BIT) == 0) {
-            disable(current, "the colour buffer is not a storable RGBA16F texture");
-            return;
-        }
+    const bool msaa = buffers.get_msaa_3d() != RenderingServer::VIEWPORT_MSAA_DISABLED;
+    const bool samples_program = msaa && build_multisample(device, current);
+    const bool resolved_program = build(device, current.build, decode_glsl, current.shader, current.pipeline);
+    for (uint32_t view = 0; view < buffers.get_view_count(); ++view) {
+        const RID color = buffers.get_color_layer(view, false);
+        const RID color_samples = samples_program ? buffers.get_color_layer(view, true) : RID();
+        const picture_pass::Image wanted{.format = RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT,
+            .usage = RenderingDevice::TEXTURE_USAGE_STORAGE_BIT};
+        const picture_pass::Image wanted_samples{.format = wanted.format,
+            .usage = RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT, .samples = buffers.get_texture_samples()};
+        const DecodePath path = decode_path(picture_pass::fits(device, color, size, wanted), resolved_program,
+            samples_program && picture_pass::fits(device, color_samples, size, wanted_samples), samples_program);
+        if (path == DecodePath::none) return false;
+        const bool multisampled = path == DecodePath::samples;
         Ref<RDUniform> uniform;
         uniform.instantiate();
         uniform->set_uniform_type(RenderingDevice::UNIFORM_TYPE_IMAGE);
@@ -220,19 +195,64 @@ inline void render(const int32_t, godot::RenderData* data) {
             sampled->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
             sampled->set_binding(1);
             sampled->add_id(current.sampler);
-            sampled->add_id(buffers->get_color_layer(view, true));
+            sampled->add_id(color_samples);
             uniforms.push_back(sampled);
         }
-        const RID shader = multisampled ? current.multisample_shader : current.shader;
-        const RID set = UniformSetCacheRD::get_cache(shader, 0, uniforms);
-        const int64_t list = device->compute_list_begin();
-        device->compute_list_bind_compute_pipeline(list, multisampled ? current.multisample_pipeline : current.pipeline);
-        device->compute_list_bind_uniform_set(list, set, 0);
-        device->compute_list_set_push_constant(list, constants, static_cast<uint32_t>(constants.size()));
-        device->compute_list_dispatch(list, static_cast<uint32_t>((size.x + 7) / 8),
-                                      static_cast<uint32_t>((size.y + 7) / 8), 1);
-        device->compute_list_end();
+        const RID set = picture_pass::uniform_set(device, multisampled ? current.multisample_shader : current.shader, uniforms);
+        if (!set.is_valid()) return false;
+        const int32_t samples = multisampled ? 1 << static_cast<int32_t>(buffers.get_texture_samples()) : 0;
+        const std::array<int32_t, 4> push{size.x, size.y, samples, 0};
+        PackedByteArray constants;
+        constants.resize(sizeof(push));
+        std::memcpy(constants.ptrw(), push.data(), sizeof(push));
+        const int64_t list = device.compute_list_begin();
+        device.compute_list_bind_compute_pipeline(list, multisampled ? current.multisample_pipeline : current.pipeline);
+        device.compute_list_bind_uniform_set(list, set, 0);
+        device.compute_list_set_push_constant(list, constants, static_cast<uint32_t>(constants.size()));
+        device.compute_list_dispatch(list, static_cast<uint32_t>((size.x + 7) / 8),
+                                     static_cast<uint32_t>((size.y + 7) / 8), 1);
+        device.compute_list_end();
     }
+    return true;
+}
+
+// The compositor callback, on the render thread after the transparent pass.
+// Forward+ has already resolved MSAA into the internal colour texture (the
+// effect also asks for it), which is the one the tonemapper reads. Without
+// MSAA the pass decodes that texture in place; with MSAA it overwrites it with
+// the clamped samples' average, decoded.
+inline void render(const int32_t, godot::RenderData* data) {
+    using namespace godot;
+    picture_pass::decoded().begin();
+    RenderingDevice* device = RenderingServer::get_singleton()->get_rendering_device();
+    if (!device || !data) return;
+    const Ref<RenderSceneBuffers> generic = data->get_render_scene_buffers();
+    auto* buffers = Object::cast_to<RenderSceneBuffersRD>(generic.ptr());
+    if (!buffers) return;
+    const Vector2i size = buffers->get_internal_size();
+    if (size.x <= 0 || size.y <= 0) return;
+    Pipeline& current = pipeline();
+    const RID target = buffers->get_render_target();
+    const bool done = decode(*device, *buffers, current, size);
+    // Not to be kept by a view that is drawn once: a frame that may still be decoded later, and one without its sample
+    // buffer, into which the engine has drawn nothing.
+    const bool samples_missing = buffers->get_msaa_3d() != RenderingServer::VIEWPORT_MSAA_DISABLED
+        && !buffers->get_color_layer(0, true).is_valid();
+    lost_pictures().set(picture_pass::id_of(target), samples_missing || !buffers->get_color_layer(0, false).is_valid());
+    undecoded_pictures().set(picture_pass::id_of(target), samples_missing || (!done && !current.build.hopeless()));
+    const std::uint64_t missing_ms = picture_pass::report(current.gates, target, done, "eawr stored-value output");
+    if (done) {
+        picture_pass::decoded().done(picture_pass::id_of(target));
+        return;
+    }
+    if (!keep_dark(missing_ms, current.build.hopeless())) return;
+    bool dark = true;
+    for (uint32_t view = 0; view < buffers->get_view_count(); ++view) {
+        const RID color = buffers->get_color_layer(view, false);
+        // Without a buffer the engine has drawn nothing that could be too bright.
+        if (color.is_valid() && !picture_pass::darken(*device, color)) dark = false;
+    }
+    static_cast<void>(picture_pass::report(current.dark_gates, target, dark, "eawr dark picture"));
 }
 
 // Frees the pipelines on the render thread; a later frame rebuilds them.
@@ -248,6 +268,8 @@ inline void free_pipeline() {
         }
     }
     current = {};
+    undecoded_pictures().clear();
+    lost_pictures().clear();
 }
 
 // Live compositors, main thread only: the last release frees the pipeline.

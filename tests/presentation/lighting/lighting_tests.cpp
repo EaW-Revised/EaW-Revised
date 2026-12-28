@@ -6,6 +6,7 @@
 #include "../../support/check.hpp"
 
 #include "eawr/presentation/lighting/lighting.hpp"
+#include "eawr/presentation/lighting/light_change.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 
@@ -269,6 +270,26 @@ void render_to_source_basis() {
     }
 }
 
+// SKD-02: the background scene has the sun and the ambient colour, and no fill lights.
+void background_light() {
+    const auto lit = lighting::alo_viewer_default_environment();
+    auto alone = lit;
+    alone.lights[1].color = alone.lights[2].color = {0.0F, 0.0F, 0.0F, 0.0F};
+    const auto background = lighting::background_irradiance(lighting::sph_light_all(lit), lighting::sph_light_fill(lit),
+        {lit.ambient.r, lit.ambient.g, lit.ambient.b});
+    const auto all = lighting::sph_light_all(alone), fill = lighting::sph_light_fill(alone);
+    bool same = true;
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        for (const lighting::Vec3 normal : {lighting::Vec3{0, 0, 1}, lighting::Vec3{1, 0, 0}, lighting::Vec3{-0.36F, 0.48F, -0.8F}}) {
+            same = same && near(lighting::evaluate(background.all.rgb[channel], normal), lighting::evaluate(all.rgb[channel], normal), 1e-5)
+                && near(lighting::evaluate(background.fill.rgb[channel], normal), lighting::evaluate(fill.rgb[channel], normal), 1e-5);
+        }
+    }
+    expect(same, "the background is lit as if the environment had no fill lights");
+    expect(!near(lighting::evaluate(lighting::sph_light_fill(lit).rgb[0], lighting::Vec3{0, 0, 1}),
+               lighting::evaluate(fill.rgb[0], lighting::Vec3{0, 0, 1}), 1e-3), "the fill lights of this environment do light its other objects");
+}
+
 // Retail DIR_LIGHT_OBJ_VEC: normalize(light vec4 (w = 0) x model inverse transform), legacy #3824.
 void object_space_light() {
     constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -524,7 +545,7 @@ void candidate_diagnostics_sizes() {
     const Record record;
     for (std::uint32_t id = 0; id < 14; ++id) {
         const std::size_t size = expected_size(id);
-        for (const std::size_t observed : {std::size_t{0}, size - 1, size - 4, size + 1, size + 4}) {
+        for (const std::size_t observed : {std::size_t{0}, size - 1, size - 4}) {
             std::vector<std::byte> wrong(observed, std::byte{0});
             auto fields = record.fields();
             fields[id].bytes = wrong;
@@ -533,21 +554,38 @@ void candidate_diagnostics_sizes() {
             const auto& field = diagnostics.fields[id];
             expect(field.status == Status::wrong_size && field.observed_size == observed
                        && field.expected_size == size && field.selected_ordinal == std::size_t{id},
-                   "short or oversized field is wrong_size with its observed size");
+                   "short field is wrong_size with its observed size");
             expect(!diagnostics.environment && !lighting::candidate_environment(fields),
                    "a wrong-size field rejects the environment");
         }
     }
-    // A float3 where a float is expected, and the reverse.
+    // R-DEC-03: a longer mini is read as its prefix, whatever follows it.
+    const auto exact = lighting::candidate_environment(record.fields());
+    for (std::uint32_t id = 0; id < 14; ++id) {
+        for (const std::size_t extra : {std::size_t{1}, std::size_t{4}, std::size_t{12}}) {
+            std::vector<std::byte> longer = record.storage[id];
+            longer.resize(longer.size() + extra, std::byte{0xff});
+            auto fields = record.fields();
+            fields[id].bytes = longer;
+            const auto diagnostics = lighting::diagnose_candidate_environment(fields);
+            expect_well_formed(diagnostics, "R-DEC-03: well-formed results");
+            expect(diagnostics.fields[id].status == Status::decoded
+                       && diagnostics.fields[id].observed_size == expected_size(id) + extra,
+                   "R-DEC-03: a longer mini decodes and reports its stored size");
+            expect(exact && diagnostics.environment && same_bits(*diagnostics.environment, *exact),
+                   "R-DEC-03: the prefix gives the same environment");
+        }
+    }
+    // A float3 where a float is expected is read as its first float; the reverse is too short.
     auto fields = record.fields();
     const std::vector<std::byte> float3 = bytes({0.1F, 0.2F, 0.3F});
     const std::vector<std::byte> float1 = bytes({0.1F});
     fields[0x05].bytes = float3;
     fields[0x03].bytes = float1;
     const auto swapped = lighting::diagnose_candidate_environment(fields);
-    expect(swapped.fields[0x05].status == Status::wrong_size && swapped.fields[0x05].observed_size == 12
+    expect(swapped.fields[0x05].status == Status::decoded && swapped.fields[0x05].observed_size == 12
                && swapped.fields[0x03].status == Status::wrong_size && swapped.fields[0x03].observed_size == 4,
-           "float3/float confusion is wrong_size both ways");
+           "a float3 serves as a float's prefix, a float is too short for a float3");
 }
 
 void candidate_diagnostics_nonfinite() {
@@ -597,10 +635,10 @@ void candidate_diagnostics_multiple_failures() {
     auto fields = record.fields();
     const std::vector<std::byte> nan = bytes({std::numeric_limits<float>::quiet_NaN()});
     const std::vector<std::byte> inf3 = bytes({0.0F, -std::numeric_limits<float>::infinity(), 0.0F});
-    const std::vector<std::byte> short3(8, std::byte{0});
+    const std::vector<std::byte> short_float(3, std::byte{0});
     fields[0x0b].bytes = nan;
     fields[0x02].bytes = inf3;
-    fields[0x07].bytes = short3;
+    fields[0x07].bytes = short_float;
     fields.erase(fields.begin() + 0x0d);
     fields.erase(fields.begin() + 0x04);
     // Reverse the input and add unknown IDs; results stay in ID order.
@@ -624,7 +662,7 @@ void candidate_diagnostics_multiple_failures() {
                    "the selected ordinal points at the input field of that ID");
         }
     }
-    expect(diagnostics.fields[0x07].observed_size == 8, "multiple failures: short size reported");
+    expect(diagnostics.fields[0x07].observed_size == 3, "multiple failures: short size reported");
     expect(lighting::to_string(Status::decoded) == "decoded" && lighting::to_string(Status::missing) == "missing"
                && lighting::to_string(Status::wrong_size) == "wrong_size"
                && lighting::to_string(Status::nonfinite) == "nonfinite",
@@ -643,61 +681,94 @@ void candidate_diagnostics_duplicates() {
         Status status;
         std::size_t observed;
         bool decodes;
+        std::size_t selected; // index into `occurrences`
     };
     const std::vector<std::byte>& own = record.storage[0x06];
+    std::vector<std::byte> longer = valid_other;
+    longer.resize(9, std::byte{0xff});
     const std::vector<Case> cases{
-        {"valid then valid", {own, valid_other}, Status::decoded, 4, true},
-        {"valid then malformed", {own, nan}, Status::decoded, 4, true},
-        {"valid then short", {own, short1}, Status::decoded, 4, true},
-        {"malformed then valid", {nan, own}, Status::nonfinite, 4, false},
-        {"short then valid", {short1, own}, Status::wrong_size, 2, false},
-        {"short then malformed then valid", {short1, nan, own}, Status::wrong_size, 2, false},
-        {"valid, valid, valid", {valid_other, own, own}, Status::decoded, 4, true},
+        {"valid then valid", {own, valid_other}, Status::decoded, 4, true, 1},
+        {"valid then non-finite", {own, nan}, Status::nonfinite, 4, false, 1},
+        {"valid then short", {own, short1}, Status::decoded, 4, true, 0},
+        {"non-finite then valid", {nan, own}, Status::decoded, 4, true, 1},
+        {"short then valid", {short1, own}, Status::decoded, 4, true, 1},
+        {"short then non-finite then valid", {short1, nan, own}, Status::decoded, 4, true, 2},
+        {"valid, valid, valid", {valid_other, own, own}, Status::decoded, 4, true, 2},
+        {"valid then longer", {own, longer}, Status::decoded, 9, true, 1},
+        {"short then short", {short1, short1}, Status::wrong_size, 2, false, 1},
     };
     for (const Case& test : cases) {
-        // Place the occurrences at the front, the middle and the back.
+        // Place the first occurrence at the front, the middle and the back.
         for (const std::size_t position : {std::size_t{0}, std::size_t{7}, std::size_t{13}}) {
             auto fields = record.fields();
             fields.erase(fields.begin() + 0x06);
             std::vector<lighting::RawField> input;
-            std::size_t first_ordinal = 0;
+            std::vector<std::size_t> ordinals;
             for (std::size_t index = 0; index <= fields.size(); ++index) {
                 if (index == position) {
-                    first_ordinal = input.size();
+                    ordinals.push_back(input.size());
                     input.push_back({0x06U, test.occurrences[0]});
                 }
                 if (index < fields.size()) input.push_back(fields[index]);
             }
             // Later occurrences go after every other field.
             for (std::size_t later = 1; later < test.occurrences.size(); ++later) {
+                ordinals.push_back(input.size());
                 input.push_back({0x06U, test.occurrences[later]});
             }
             const auto diagnostics = lighting::diagnose_candidate_environment(input);
             expect_well_formed(diagnostics, test.name);
             const auto& field = diagnostics.fields[0x06];
             expect(field.status == test.status && field.observed_size == test.observed, test.name);
-            expect(field.selected_ordinal == first_ordinal, "the FIRST occurrence is the one selected");
+            expect(field.selected_ordinal == ordinals[test.selected],
+                   "R-DEC-02: the last occurrence that can be read is the one selected");
             expect(field.occurrence_count == test.occurrences.size(), "every occurrence is counted");
             expect(diagnostics.environment.has_value() == test.decodes, test.name);
             expect(lighting::candidate_environment(input).has_value() == test.decodes,
-                   "the legacy reader applies the same first-occurrence rule");
+                   "the plain reader applies the same rule");
             if (diagnostics.environment) {
-                const float first = std::bit_cast<float>(std::array<std::byte, 4>{
-                    test.occurrences[0][0], test.occurrences[0][1], test.occurrences[0][2], test.occurrences[0][3]});
-                expect(same_bits(diagnostics.environment->lights[1].color.a, first),
-                       "the decoded value comes from the first occurrence");
+                const auto chosen = test.occurrences[test.selected];
+                const float value = std::bit_cast<float>(
+                    std::array<std::byte, 4>{chosen[0], chosen[1], chosen[2], chosen[3]});
+                expect(same_bits(diagnostics.environment->lights[1].color.a, value),
+                       "the decoded value comes from the selected occurrence");
             }
         }
     }
-    // Duplicates of other IDs never disturb a field's own count.
+    // Duplicates of other IDs never disturb a field's own count, and R-DEC-04: a short float3 fails the
+    // record even beside a readable one.
     auto fields = record.fields();
     fields.push_back({0x0dU, record.storage[0x0d]});
+    const auto repeated = lighting::diagnose_candidate_environment(fields);
+    expect(repeated.environment.has_value() && repeated.fields[0x0d].occurrence_count == 2
+               && repeated.fields[0x0d].selected_ordinal == std::size_t{14}
+               && repeated.fields[0x06].occurrence_count == 1,
+           "a repeated scalar leaves the other fields alone");
     fields.push_back({0x00U, short1});
-    const auto diagnostics = lighting::diagnose_candidate_environment(fields);
-    expect(diagnostics.environment.has_value() && diagnostics.fields[0x0d].occurrence_count == 2
-               && diagnostics.fields[0x00].occurrence_count == 2 && diagnostics.fields[0x06].occurrence_count == 1
-               && diagnostics.fields[0x00].selected_ordinal == std::size_t{0},
-           "trailing duplicates are counted without changing the first selection");
+    fields.push_back({0x00U, record.storage[0x00]});
+    const auto short_colour = lighting::diagnose_candidate_environment(fields);
+    expect_well_formed(short_colour, "short float3 duplicate: well-formed results");
+    expect(!short_colour.environment && short_colour.fields[0x00].status == Status::wrong_size
+               && short_colour.fields[0x00].occurrence_count == 3
+               && short_colour.fields[0x00].selected_ordinal == std::size_t{15}
+               && short_colour.fields[0x00].observed_size == 2,
+           "R-DEC-04: a short float3 duplicate fails the record");
+}
+
+// docs/behaviour/p1-effective-environment.md, case C-02.
+void last_occurrence_wins() {
+    const Record record;
+    const std::vector<std::byte> first = bytes({0.2F});
+    const std::vector<std::byte> second = bytes({0.6F});
+    const std::vector<std::byte> two_bytes(2, std::byte{0});
+    auto fields = record.fields();
+    fields[0x05].bytes = first;
+    fields.push_back({0x05U, second});
+    const auto twice = lighting::candidate_environment(fields);
+    expect(twice && same_bits(twice->lights[0].color.a, 0.6F), "C-02: the last of two intensities wins");
+    fields.push_back({0x05U, two_bytes});
+    const auto thrice = lighting::candidate_environment(fields);
+    expect(thrice && same_bits(thrice->lights[0].color.a, 0.6F), "C-02: a short third mini changes nothing");
 }
 
 void candidate_diagnostics_outlive_input() {
@@ -705,7 +776,7 @@ void candidate_diagnostics_outlive_input() {
     {
         auto record = std::make_unique<Record>();
         record->storage[0x09] = bytes({std::numeric_limits<float>::infinity()});
-        record->storage[0x03].resize(13);
+        record->storage[0x03].resize(11);
         const auto fields = record->fields();
         diagnostics = lighting::diagnose_candidate_environment(fields);
         // Scribble over the input before releasing it.
@@ -713,7 +784,7 @@ void candidate_diagnostics_outlive_input() {
     }
     expect_well_formed(diagnostics, "released input: well-formed results");
     expect(diagnostics.fields[0x09].status == Status::nonfinite && diagnostics.fields[0x03].status == Status::wrong_size
-               && diagnostics.fields[0x03].observed_size == 13 && diagnostics.fields[0x00].status == Status::decoded,
+               && diagnostics.fields[0x03].observed_size == 11 && diagnostics.fields[0x00].status == Status::decoded,
            "results survive the input's release unchanged");
 
     std::optional<lighting::Environment> environment;
@@ -755,8 +826,8 @@ void candidate_shadow_color() {
                && same_bits(decoded.environment->lights[0].color, absent.environment->lights[0].color),
            "0x17 changes only the shadow colour");
 
-    // Present but short, oversized or non-finite rejects the record (R-DEC-04).
-    for (const std::size_t observed : {std::size_t{0}, std::size_t{4}, std::size_t{11}, std::size_t{13}}) {
+    // Present but short or non-finite rejects the record (R-DEC-04).
+    for (const std::size_t observed : {std::size_t{0}, std::size_t{4}, std::size_t{11}}) {
         const std::vector<std::byte> wrong(observed, std::byte{0});
         auto sized = base;
         sized.push_back({lighting::shadow_color_field_id, wrong});
@@ -774,14 +845,19 @@ void candidate_shadow_color() {
     expect(rejected.shadow_color.status == Status::nonfinite && !rejected.environment,
            "a non-finite 0x17 channel rejects the environment, not repaired");
 
-    // The reader's first-occurrence rule holds for 0x17 as for the light fields.
+    // R-DEC-02/03 hold for 0x17 as for the light fields.
     const std::vector<std::byte> noon = bytes({0.651F, 0.6431F, 0.7255F});
     auto repeated = fields;
     repeated.push_back({lighting::shadow_color_field_id, noon});
-    const auto first = lighting::diagnose_candidate_environment(repeated);
-    expect(first.shadow_color.occurrence_count == 2 && first.shadow_color.selected_ordinal == std::size_t{14}
-               && first.environment && same_bits(first.environment->shadow, {0.4F, 0.4157F, 0.6F, 1.0F}),
-           "a repeated 0x17: the first occurrence is read, the rest counted");
+    const auto last = lighting::diagnose_candidate_environment(repeated);
+    expect(last.shadow_color.occurrence_count == 2 && last.shadow_color.selected_ordinal == std::size_t{15}
+               && last.environment && same_bits(last.environment->shadow, {0.651F, 0.6431F, 0.7255F, 1.0F}),
+           "a repeated 0x17: the last occurrence is read");
+    std::vector<std::byte> longer = noon;
+    longer.push_back(std::byte{0xff});
+    repeated.back().bytes = longer;
+    const auto prefix = lighting::candidate_environment(repeated);
+    expect(prefix && same_bits(prefix->shadow, {0.651F, 0.6431F, 0.7255F, 1.0F}), "an oversized 0x17 is read as its prefix");
 
     // Missing light fields still reject, whatever 0x17 holds.
     auto incomplete = fields;
@@ -837,6 +913,23 @@ void retail_light_heading() {
 
 } // namespace
 
+// R-SEL-06/07: the light calls of a script.
+void script_light_changes() {
+    using Change = eawr::presentation::lighting::LightChange;
+    Change plain({"Sunrise", "Noon", "Rain"}, 1);
+    expect(plain.select(2) == 2U && plain.select(2) == 2U, "a selection sets its light, also the one that is already there");
+    expect(plain.select(-4) == 0U && plain.select(99) == 2U && plain.current() == 2U, "an index outside the list is held inside it");
+    expect(!plain.cinematic(true) && !plain.cinematic(false) && plain.current() == 2U, "a map without Cinematic does not change");
+    Change none({}, 0);
+    expect(!none.select(1) && !none.cinematic(true) && !none.cinematic(false), "a map without lights has nothing to change");
+    Change kuat({"Day", "Cinematic", "cinematic"}, 0);
+    expect(!kuat.cinematic(false), "turning it off first does nothing");
+    expect(kuat.cinematic(true) == 1U && !kuat.cinematic(true), "on goes to the exact name, once");
+    expect(kuat.cinematic(false) == 0U && !kuat.cinematic(false), "off returns, once");
+    Change twice({"Cinematic", "Day", "Cinematic"}, 1);
+    expect(twice.cinematic(true) == 2U && twice.cinematic(false) == 0U, "with two the last is drawn and the first is remembered");
+}
+
 int main() {
     mod_light_scale();
     retail_sun_specular();
@@ -846,6 +939,7 @@ int main() {
     rotation_invariance();
     pinned_policies();
     render_to_source_basis();
+    background_light();
     object_space_light();
     hemisphere_is_the_frozen_p0_policy();
     candidate_environment();
@@ -855,8 +949,10 @@ int main() {
     candidate_diagnostics_nonfinite();
     candidate_diagnostics_multiple_failures();
     candidate_diagnostics_duplicates();
+    last_occurrence_wins();
     candidate_diagnostics_outlive_input();
     candidate_shadow_color();
+    script_light_changes();
     defaults_and_parsing();
     if (failures != 0) {
         std::cerr << failures << " lighting contract(s) failed\n";

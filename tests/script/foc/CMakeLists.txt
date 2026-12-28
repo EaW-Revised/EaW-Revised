@@ -13,7 +13,8 @@ add_executable(foc_ai_contract_tests
     foc_ai_contract_lookup_helpers_tests.cpp
     foc_ai_contract_presentation_calls_tests.cpp
     foc_ai_contract_evaluator_tests.cpp
-    foc_ai_contract_build_tests.cpp)
+    foc_ai_contract_build_tests.cpp
+    foc_ai_contract_rules_tests.cpp)
 target_link_libraries(foc_ai_contract_tests PRIVATE eawr::script_foc eawr::platform eawr::platform_live_ai eawr::vfs)
 target_include_directories(foc_ai_contract_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/script/foc")
 target_compile_features(foc_ai_contract_tests PRIVATE cxx_std_20)
@@ -37,6 +38,9 @@ set_tests_properties(foc_ai_tsw_plan_stock PROPERTIES SKIP_REGULAR_EXPRESSION "S
 add_test(NAME foc_object_scripts COMMAND foc_ai_contract_tests --object-scripts)
 add_test(NAME foc_object_scripts_stock COMMAND foc_ai_contract_tests --stock-object-scripts)
 set_tests_properties(foc_object_scripts_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+# TL-29: an installed mod's own build pad script (needs EAWR_EAW_GAME_ROOT and the workshop mod).
+eawr_add_game_data_test(NAME foc_object_scripts_mod_pad COMMAND foc_ai_contract_tests --installed-mod-pad-script 1397421866)
+set_tests_properties(foc_object_scripts_mod_pad PROPERTIES LABELS "game-data;mod-data" TIMEOUT 900)
 
 add_executable(foc_ai_equation_scratch_tests ai_equation_scratch_tests.cpp)
 target_link_libraries(foc_ai_equation_scratch_tests PRIVATE eawr::script_foc eawr::platform)

@@ -251,6 +251,7 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
     projectile.combat_mod = profile.combat_mod;
     projectile.damage_delay = profile.damage_delay;
     projectile.damages_random_hardpoints = profile.damages_random_hardpoints;
+    projectile.acceleration = profile.acceleration;
     projectile.damage_type = profile.damage_type;
     projectile.shield_damage = profile.shield_damage;
     projectile.hitpoint_damage = profile.hitpoint_damage;
@@ -271,7 +272,8 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
         projectile.step = math::Vec3{q.take(math::multiply(delta.x, scale)), q.take(math::multiply(delta.y, scale)),
             q.take(math::multiply(delta.z, scale))};
     }
-    // RFL-15 / OW-04: an explicit launch direction supplies creation facing, independently of aim.
+    // RFL-15 / OW-04: an explicit launch direction supplies creation facing, independently of aim. Any nonzero launch does, so
+    // only two producers may set it (both in UnitCombat::attempt): a facing-only object weapon and a ROCKET flight.
     const bool launched = shot.launch != math::Vec3{};
     if (launched) {
         projectile.step = math::Vec3{q.take(math::multiply(shot.launch.x, profile.speed)),
@@ -280,7 +282,7 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
     // DG-23: travel includes the target's soft radius and the origin-to-aim height difference.
     projectile.max_travel = q.take(math::add(q.take(math::add(profile.max_travel, target_radius)), absolute(delta.z)));
     if (profile.flight) {
-        if (!valid_flight(*profile.flight) || (profile.homing && profile.flight->kind == FlightKind::rocket)) {
+        if (!valid_flight(*profile.flight) || (profile.homing && is_rocket(profile.flight->kind))) {
             return core::Result<Projectile>::failure(diagnostic(diagnostic_codes::invalid_setup,
                 "unsupported flight profile or rocket classified as homing (WAD-04)"));
         }
@@ -289,9 +291,28 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
         projectile.flight->origin = shot.origin;
         projectile.flight->aim = shot.facing_only ? math::Vec3{} : shot.aim; // OW-04: untouched creation output.
     }
+    const bool grenade = profile.flight && profile.flight->kind == FlightKind::grenade;
+    if (grenade) {
+        // WPJ-43: the weapon gives the launch velocity over Max_Speed; a thrown object without one is solved for its aim.
+        if (!launched) {
+            if (const auto lob = grenade_lob(*profile.flight, profile.speed, shot.origin, shot.aim)) {
+                const auto planar = q.take(math::length(math::Vec2{delta.x, delta.y}));
+                const auto along = q.take(math::multiply(lob->speed, lob->cosine));
+                const auto part = [&](const math::Fixed side) {
+                    return planar.raw() == 0 ? math::Fixed{} : q.take(math::multiply(q.take(math::divide(side, planar)), along));
+                };
+                projectile.step = math::Vec3{part(delta.x), part(delta.y), q.take(math::multiply(lob->speed, lob->sine))};
+            }
+        }
+        projectile.speed = q.take(math::length(projectile.step));
+        // Position after n frames is v n - g n^2 / 2: the first frame loses half the gravity, every later one all of it.
+        projectile.step.z = q.take(math::subtract(projectile.step.z, math::Fixed::from_raw(profile.flight->gravity().raw() / 2)));
+    }
     if (q.error) return core::Result<Projectile>::failure(*q.error);
     // MS-02: a homing projectile faces the aim point and holds its target.
-    if (profile.homing || profile.turn_rate.raw() > 0) {
+    if (grenade) {
+        projectile.turn_rate = {}; // WPJ-43: it faces along its flight; Max_Rate_Of_Turn is not read
+    } else if (profile.homing || profile.turn_rate.raw() > 0) {
         motion_detail::Calc calc;
         const auto facing = launched ? facing_toward(calc, {}, shot.launch) : facing_toward(calc, shot.origin, shot.aim);
         projectile.homing = profile.homing;
@@ -309,7 +330,6 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
 core::Result<Projectile> redirect_projectile(Projectile& original,
     const ShotProfile& projectile_type, const ProjectileRedirect& request) {
     if (!request.source || request.new_id == 0 || request.new_id == original.id
-        || (request.target && original.speed.raw() <= 0)
         || (request.add_pitch && (request.pitch_draw < whole(-60) || request.pitch_draw > whole(30)))) {
         return core::Result<Projectile>::failure(diagnostic(diagnostic_codes::invalid_setup, "invalid projectile redirect request"));
     }
@@ -321,6 +341,7 @@ core::Result<Projectile> redirect_projectile(Projectile& original,
         const auto& target = *request.target;
         aim = target.position;
         if (target.profile) aim.z = calc.add(aim.z, target.profile->ranged_target_z_adjust);
+        // WPJ-08 can brake a shot to a stop; without a flight time it leads nothing.
         const auto time = original.speed.raw() > 0 ? calc.div(calc.length(math::Vec3{
             calc.sub(aim.x, original.position.x), calc.sub(aim.y, original.position.y), calc.sub(aim.z, original.position.z)}), original.speed) : Fixed{};
         aim = math::Vec3{calc.add(aim.x, calc.mul(calc.sub(target.position.x, target.previous_position.x), time)),
@@ -334,7 +355,7 @@ core::Result<Projectile> redirect_projectile(Projectile& original,
         const auto ahead = scaled(calc, direction(calc, facing.yaw, facing.pitch), whole(1));
         aim = {calc.add(original.position.x, ahead.x), calc.add(original.position.y, ahead.y), calc.add(original.position.z, ahead.z)};
     }
-    const bool rocket = projectile_type.flight && projectile_type.flight->kind == FlightKind::rocket;
+    const bool rocket = projectile_type.flight && is_rocket(projectile_type.flight->kind);
     if (rocket) {
         // WPJ-42: the redirect endpoint is 300 units ahead in XY, independent of pitch.
         aim = {calc.add(original.position.x, calc.mul(whole(300), calc.cos_deg(facing.yaw))),
@@ -414,6 +435,56 @@ core::Result<RedirectReaction> redirect_blaster_reaction(const Projectile& origi
     return Result::success(std::move(reaction));
 }
 
+core::Result<ProjectileStep> stick_projectile(const CombatWorld& world, ProjectileStep flight) {
+    const bool ground = flight.expired && flight.expiry_reason == ProjectileExpiryReason::ground_contact;
+    if (!flight.hit && !ground) return core::Result<ProjectileStep>::success(std::move(flight));
+    auto& bomb = flight.projectile;
+    Arithmetic q;
+    const auto* host = flight.hit ? world.find(*flight.hit) : nullptr;
+    bomb.target = host ? host->id : invalid_entity_id;
+    bomb.target_hardpoint = no_hardpoint;
+    bomb.position = flight.contact;
+    bomb.offset = {};
+    if (host) {
+        const math::Vec3 away{q.take(math::subtract(bomb.position.x, host->position.x)),
+            q.take(math::subtract(bomb.position.y, host->position.y)), q.take(math::subtract(bomb.position.z, host->position.z))};
+        const auto& m = host->transform.rows;
+        const auto axis = [&](const std::size_t column) {
+            return q.take(math::dot(math::Vec3{m[0][column], m[1][column], m[2][column]}, away));
+        };
+        bomb.offset = {axis(0), axis(1), axis(2)};
+    }
+    if (q.error) return core::Result<ProjectileStep>::failure(*q.error);
+    // Its step ends here, so it keeps the facing it landed with.
+    motion_detail::Calc calc;
+    const auto facing = facing_toward(calc, {}, bomb.step);
+    if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("stuck grenade facing"));
+    bomb.yaw = facing.yaw;
+    bomb.pitch = facing.pitch;
+    bomb.locked = true;
+    bomb.step = {};
+    bomb.speed = {};
+    flight.hit.reset();
+    flight.mesh_hardpoint = no_hardpoint;
+    flight.meshed = false;
+    flight.expired = false;
+    flight.expiry_reason = ProjectileExpiryReason::none;
+    return core::Result<ProjectileStep>::success(std::move(flight));
+}
+
+core::Result<ProjectileStep> hold_stuck_projectile(const CombatWorld& world, const Projectile& projectile) {
+    ProjectileStep held;
+    held.projectile = projectile;
+    held.from = projectile.position;
+    if (const auto* host = projectile.target != invalid_entity_id ? world.find(projectile.target) : nullptr) {
+        const auto point = math::transform_point(host->transform, projectile.offset);
+        if (!point) return core::Result<ProjectileStep>::failure(point.error());
+        held.projectile.position = point.value();
+    }
+    held.contact = held.projectile.position;
+    return core::Result<ProjectileStep>::success(std::move(held));
+}
+
 core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Projectile& projectile,
     ProjectileScratch& scratch, MeshCollisionWork* const mesh_work, const RocketPathPolicy* path_policy) {
     Arithmetic q;
@@ -450,28 +521,42 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
     if (projectile.muzzle_delay_until != 0 && world.frame <= projectile.muzzle_delay_until) {
         return core::Result<ProjectileStep>::success(std::move(result));
     }
+    // WPJ-08: one eligible service adds the acceleration before the category's motion; speed never falls below zero. The
+    // upper bound is the segment test's (max_mesh_extent), not a retail value. A rocket still builds its path from the
+    // launch step, so the new speed reaches the projectile only after that.
+    auto speed = projectile.speed;
+    if (projectile.acceleration.raw() != 0) {
+        speed = std::clamp(q.take(math::add(projectile.speed, projectile.acceleration)), Fixed{},
+            std::max(projectile.speed, whole(max_mesh_extent)));
+    }
     std::optional<math::Vec3> path_point;
     if (result.projectile.flight) {
         auto& flight = *result.projectile.flight;
         ++flight.age_frames;
-        if (flight.profile.kind == FlightKind::rocket) {
+        // WPJ-43 / WPJ-19: the first frame keeps the launch step.
+        if (flight.age_frames > 1 && flight.profile.gravity().raw() > 0)
+            result.projectile.step.z = q.take(math::subtract(projectile.step.z, flight.profile.gravity()));
+        if (is_rocket(flight.profile.kind)) {
             if (!flight.path_initialized) {
                 CombatRandom random(world.seed, world.frame, projectile.id, rocket_path_slot);
                 RocketPathWork work;
-                auto prepared = prepare_rocket_path(result.projectile, &random, &work, policy);
+                auto prepared = is_land_rocket(flight.profile.kind)
+                    ? prepare_land_rocket_path(result.projectile, world.land_terrain, &random, &work, policy)
+                    : prepare_rocket_path(result.projectile, &random, &work, policy);
                 if (!prepared) {
                     if (prepared.error().code == diagnostic_codes::resource_limit) return terminal_refusal(prepared.error());
                     return core::Result<ProjectileStep>::failure(prepared.error());
                 }
                 note_estimate(work);
             }
-            flight.path_distance = q.take(math::add(flight.path_distance, projectile.speed));
+            flight.path_distance = q.take(math::add(flight.path_distance, speed));
             auto point = rocket_point(flight, flight.path_distance);
             if (!point) return core::Result<ProjectileStep>::failure(point.error());
             if (!point.value()) {
                 // RFL-06 / WAD-04: exhausted lookup forces terminal advancement at
                 // the current pose without another collision query or snapping to aim.
-                result.projectile.travelled = q.take(math::add(projectile.travelled, projectile.speed));
+                result.projectile.speed = speed;
+                result.projectile.travelled = q.take(math::add(projectile.travelled, speed));
                 result.expired = true;
                 result.expiry_reason = ProjectileExpiryReason::rocket_path_exhausted;
                 if (q.error) return core::Result<ProjectileStep>::failure(*q.error);
@@ -482,6 +567,13 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
                 q.take(math::subtract(path_point->y, projectile.position.y)),
                 q.take(math::subtract(path_point->z, projectile.position.z))};
         }
+    }
+    result.projectile.speed = speed;
+    if (!path_point && speed != projectile.speed && projectile.speed.raw() > 0) {
+        const auto rescaled = [&](const Fixed part) {
+            return q.take(math::divide(q.take(math::multiply(part, speed)), projectile.speed));
+        };
+        result.projectile.step = {rescaled(projectile.step.x), rescaled(projectile.step.y), rescaled(projectile.step.z)};
     }
     // MS-03 to MS-05: a homing projectile that holds its target turns toward it, then flies along
     // its new facing; once the target has left it keeps its last facing and never takes another.
@@ -495,7 +587,7 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
             const auto next = turned(calc, Facing{projectile.yaw, projectile.pitch}, wanted, projectile.turn_rate);
             result.projectile.yaw = next.yaw;
             result.projectile.pitch = next.pitch;
-            result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), projectile.speed);
+            result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), speed);
             if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("missile steering"));
         }
     }
@@ -540,7 +632,7 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
             // WPJ-17: deflection replaces desired guidance before one independent yaw/pitch turn.
             const auto next = turned(calc, current, facing_toward(calc, {}, away), projectile.turn_rate);
             result.projectile.yaw = next.yaw; result.projectile.pitch = next.pitch;
-            result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), projectile.speed);
+            result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), speed);
             if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("projectile defence steering"));
             break;
         }
@@ -650,19 +742,22 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
     }
     // DG-33: it moves on and counts its travel; without a hit it ends at its maximum travel.
     result.projectile.position = to;
-    result.projectile.travelled = q.take(math::add(projectile.travelled, projectile.speed));
+    result.projectile.travelled = q.take(math::add(projectile.travelled, speed));
     bool terminal = result.projectile.travelled >= projectile.max_travel;
     auto reason = terminal ? ProjectileExpiryReason::travel_limit : ProjectileExpiryReason::none;
     if (result.projectile.flight) {
         const auto& flight = *result.projectile.flight;
-        terminal = projectile.max_travel.raw() > 0
+        // WPJ-33: a grenade with a lifetime ends by that alone.
+        const bool by_travel = projectile.max_travel.raw() > 0
+            && !(flight.profile.kind == FlightKind::grenade && flight.profile.lifetime && flight.profile.lifetime->raw() > 0);
+        terminal = by_travel
             ? result.projectile.travelled >= projectile.max_travel
             : flight.profile.lifetime && flight.age_frames
                 > static_cast<std::uint64_t>(flight.profile.lifetime->raw() * 30 / Fixed::scale);
-        reason = terminal ? (projectile.max_travel.raw() > 0 ? ProjectileExpiryReason::travel_limit
+        reason = terminal ? (by_travel ? ProjectileExpiryReason::travel_limit
             : ProjectileExpiryReason::lifetime) : ProjectileExpiryReason::none;
         if (flight.profile.target_radius) {
-            if (flight.profile.kind == FlightKind::rocket) {
+            if (is_rocket(flight.profile.kind)) {
                 const auto allowance = flight.shield_redirected ? flight.shield_allowance : flight.profile.authored_distance;
                 if (!terminal && flight.path_distance >= allowance) {
                     terminal = true;
@@ -718,7 +813,8 @@ void append_projectile(std::vector<std::uint8_t>& bytes, const Projectile& proje
             | (projectile.flight && projectile.flight->shield_redirected ? 32768U : 0U)
             | (retained_profile ? 65536U : 0U) // reserved bit16, WRB-10
             | (projectile.damages_random_hardpoints ? 131072U : 0U) // bit17, WAD-27
-            | (projectile.combat_mod.enabled ? 262144U : 0U)); // bit18: a combat modifier follows the damage delay
+            | (projectile.combat_mod.enabled ? 262144U : 0U) // bit18: a combat modifier follows the damage delay
+            | (projectile.acceleration.raw() != 0 ? 524288U : 0U)); // bit19: WPJ-08, follows the combat modifier
     sim::detail::append_u32(bytes, 0);
     for (const auto& point : {projectile.position, projectile.step}) {
         sim::detail::append_i64(bytes, point.x.raw());
@@ -788,6 +884,7 @@ void append_projectile(std::vector<std::uint8_t>& bytes, const Projectile& proje
         sim::detail::append_u32(bytes, mod.duration_frames); sim::detail::append_u64(bytes, mod.categories);
         sim::detail::append_u32(bytes, mod.key);
     }
+    if (projectile.acceleration.raw() != 0) sim::detail::append_i64(bytes, projectile.acceleration.raw());
     if (!projectile.homing && projectile.turn_rate.raw() != 0) {
         for (const auto value : {projectile.turn_rate, projectile.yaw, projectile.pitch}) sim::detail::append_i64(bytes, value.raw());
     }

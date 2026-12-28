@@ -163,6 +163,78 @@ def lobby_retry_case(executable):
         case.kill_all()
 
 
+def handover_case(executable, kind="", *options):
+    """Hot join C1: seat 2 of four leaves (kind `vacant`: seat 3 was never taken) and a new person takes it."""
+    scenario = "handover_" + kind if kind else "handover"
+    case = Case(executable, scenario)
+    originals = (0, 1, 2) if kind == "vacant" else (0, 1, 2, 3)
+    newcomers = [("mallory" if kind == "other_identity" else "new-a")] + (["new-b"] if kind == "again" else [])
+    seat = 3 if kind == "vacant" else 2
+    try:
+        broker = case.start("broker", "broker", 4, len(originals) + len(newcomers))
+        port = broker_port(case, broker)
+        if port is None:
+            return 77
+        for slot in originals:
+            member(case, port, slot, 4, f"peer{slot}", scenario, 4, *options)
+            time.sleep(0.2)
+        for identity in newcomers:  # each waits until the service gives it the seat
+            member(case, port, seat, 4, identity, scenario, 4, *options)
+        started = time.monotonic()
+        failed = finish(case, 140)
+        print(f"HANDOVER {scenario}: {'FAILED' if failed else 'passed'} in {time.monotonic() - started:.1f} s")
+        return 1 if failed else 0
+    except (ValueError, queue.Empty, subprocess.TimeoutExpired) as error:
+        print(f"Handover case failed: {error}", file=sys.stderr)
+        return 1
+    finally:
+        case.kill_all()
+
+
+def unannounced_case(executable, kind):
+    """The relay shows a stranger on a seat the host never announced; `early`: already when the newcomer comes in."""
+    scenario = "handover_" + kind
+    case = Case(executable, scenario)
+    seat, other = (2, 3) if kind.endswith("_high") else (3, 2)
+    # In early_taken the stranger's seat had a player, who drops out.
+    people = [(0, "peer0"), (1, "peer1")] + ([(2, "peer2")] if kind == "early_taken" else [])
+    people += [(seat, "new-a"), (other, "stranger")]
+    try:
+        broker = case.start("broker", "broker", 4, len(people))
+        port = broker_port(case, broker)
+        if port is None:
+            return 77
+        for slot, identity in people:
+            member(case, port, slot, 4, identity, scenario, 4, "grace=12")
+            time.sleep(0.2)
+        started = time.monotonic()
+        failed = finish(case, 140)
+        print(f"UNANNOUNCED {scenario}: {'FAILED' if failed else 'passed'} in {time.monotonic() - started:.1f} s")
+        return 1 if failed else 0
+    except (ValueError, queue.Empty, subprocess.TimeoutExpired) as error:
+        print(f"Unannounced seat case failed: {error}", file=sys.stderr)
+        return 1
+    finally:
+        case.kill_all()
+
+
+UNANNOUNCED_CASES = {
+    "handover_empty": ("empty_low", "empty_high"),
+    "handover_early": ("early_low", "early_high", "early_taken"),
+}
+
+HANDOVER_CASES = {
+    # The seat changes hands: the host's message first, the relay's roster first, a seat that was empty at Start, twice in a row.
+    "handover": [("",), ("relay_first",), ("vacant",), ("again",)],
+    # The same while another pair is down, and while one player is away and returns afterwards.
+    "handover_faults": [("pair_down",), ("away",), ("bad_key", "grace=15")],
+    # Nobody gets in without the host's word: no message, another identity, too late, a second attempt without a key.
+    "handover_refused": [("silent", "grace=6"), ("other_identity", "grace=6"), ("late", "grace=6"), ("keyless_twice", "short=1")],
+    # The relay loses the host before the newcomer's first poll: its wait ends at the same limit.
+    "handover_host_gone": [("host_gone", "grace=6")],
+}
+
+
 def refused_case(executable, kind):
     """Newcomer `peer2` cannot join (blocked pair to peer1, or a different build); `peer2b` then fills slot 2."""
     case = Case(executable, f"refused newcomer ({kind})")
@@ -253,6 +325,10 @@ if __name__ == "__main__":
         if not cases:
             print("Nine-member mesh skipped: set EAWR_GNS_MESH_NINE=1")
             raise SystemExit(77)
+    if len(sys.argv) > 2 and sys.argv[2] in HANDOVER_CASES:
+        cases = [lambda case=case: handover_case(executable, *case) for case in HANDOVER_CASES[sys.argv[2]]]
+    if len(sys.argv) > 2 and sys.argv[2] in UNANNOUNCED_CASES:
+        cases = [lambda kind=kind: unannounced_case(executable, kind) for kind in UNANNOUNCED_CASES[sys.argv[2]]]
     for run in cases:
         result = run()
         if result != 0:

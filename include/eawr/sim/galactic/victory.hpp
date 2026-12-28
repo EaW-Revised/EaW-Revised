@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace eawr::sim::galactic {
+class GalacticSnapshot;
 inline constexpr std::uint32_t victory_state_encoding_version = 2;
 
 struct VictoryAuthoring {
@@ -35,6 +36,9 @@ void victory_superweapon_return(VictoryState&, const VictorySuperweaponReturn&,
 // WGS-79: the strategic/tactical action owner supplies current-controller landed contents.
 [[nodiscard]] bool victory_leader_planet_destruction(VictoryState&, PlayerId actor, PlayerId controller,
     std::span<const std::string> landed_units, bool tactical, std::uint64_t frame);
+// WGT-102: whether a tactical super weapon of `actor` that destroys `planet` in this published state kills the current
+// controller's leader (condition active, leader among the landed contents, authored leader names). Registers nothing.
+[[nodiscard]] bool tactical_obliteration_kills_leader(const GalacticSnapshot&, PlayerId actor, PlanetId planet);
 // WGS-82: immutable final result projection; dialogs/movies/exit remain presentation.
 enum class CampaignResultRoute { score, multiplayer_quit };
 struct CampaignResult {

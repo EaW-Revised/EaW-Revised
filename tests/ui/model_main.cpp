@@ -10,7 +10,9 @@ void hud_shell_contracts();
 void hud_shell_animation_contracts();
 void theme_contracts();
 void story_summary_contracts();
+void text_crawl_contracts();
 void project_hud_contracts();
+void options_hub_contracts();
 
 int main() try {
     layout_contracts();
@@ -20,7 +22,9 @@ int main() try {
     hud_shell_animation_contracts();
     theme_contracts();
     story_summary_contracts();
+    text_crawl_contracts();
     project_hud_contracts();
+    options_hub_contracts();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " UI model contract(s) failed\n";
         return 1;

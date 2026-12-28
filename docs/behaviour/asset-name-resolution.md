@@ -31,10 +31,10 @@ the mods whose data names a source-art extension (`.jpg`, `.tga`) while shipping
 
 ## Remake rule (project policy)
 
-Target: one shared resolver per asset kind implements ANR-01 and ANR-02 plus the named deviations below. The texture
-resolver exists (`resolve_texture_name`, with the deviations below); the model resolver is the planned addition, today
-only `normalized_model_name` (appends `.alo` to an extensionless leaf) exists. A site that needs a name resolved
-calls it; a new site that opens an authored name directly is a defect (a scan guard in the CI guards is planned to enforce this). The
+One shared resolver per asset kind implements ANR-01 and ANR-02 plus the named deviations below: `resolve_texture_name`
+and `resolve_model_name`, with the VFS wrappers in `include/eawr/assets/asset_name_resolver.hpp`. A site that needs a
+name resolved calls it; a new site that opens an authored name directly is a defect (`tools/ci/asset_name_guard.py`
+enforces this and lists the sites that still have to move). The
 resolver returns the path it found, or nothing, and reports a miss once per (kind, authored name) with one clear line
 that carries the authored name and the site.
 

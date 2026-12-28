@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <array>
 #include <span>
 #include <string>
@@ -58,7 +59,8 @@ struct HudMovie {
 
 // The declaration a full-screen request reads (WGP-107..110), without opening
 // the file: the authored Movie_File, whether a game-hiding playback may be
-// skipped (`Cannot_Skip`), and whether the credits roll over it (`Has_Credits`).
+// skipped (`Cannot_Skip`), whether the credits roll over it (`Has_Credits`), and the
+// text crawl drawn over it (`Text_Crawl_Name`, text_crawl.hpp) with its frames.
 // Same lookup and errors as resolve_hud_movie up to movie_file (an empty
 // Movie_File); the file itself is not checked here.
 struct MovieDefinition {
@@ -66,6 +68,9 @@ struct MovieDefinition {
     std::string file;
     bool cannot_skip{};
     bool has_credits{};
+    std::string text_crawl;            // empty: none
+    std::int32_t text_crawl_start{};   // the movie frame the crawl starts with
+    std::int32_t text_crawl_end{-1};   // the movie frame it stops after; negative: when it is over
 };
 [[nodiscard]] core::Result<MovieDefinition> resolve_movie_definition(const vfs::Vfs& filesystem, std::string_view name);
 // Startup alone treats an empty Movie_File as an intentional slot.

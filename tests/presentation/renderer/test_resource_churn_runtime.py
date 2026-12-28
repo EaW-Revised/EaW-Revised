@@ -161,7 +161,9 @@ class ResourceChurnReport(unittest.TestCase):
         initialize, advance = effects.split("std::optional<int> EnvironmentView::advance_effects", 1)
         advance, bind = advance.split("bool EnvironmentView::bind_idle", 1)
         self.assertIn("if (!initialize_idle()) return false;", load)
-        self.assertIn("if (!bind_idle(placement, *model, filesystem, placed)) return false;", load)
+        # BML-01: only merged decorations stand still. All other placements bind the retained idle pose.
+        self.assertIn("const bool merged = placement.decoration && scene::merged_into_one_mesh(*model)", load)
+        self.assertIn("if (!merged && !bind_idle(placement, *model, filesystem, placed)) return false;", load)
         self.assertIn("if (const auto failed = advance_effects(tick)) return failed;", process)
         load = load + initialize + bind
         process = process + advance

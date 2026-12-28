@@ -12,6 +12,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <utility>
 
 using namespace godot;
 namespace eawr::presentation::godot_backend {
@@ -114,8 +115,8 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
         if (const auto keys = component->list(data::ui::Field::tooltip_text); !keys.empty()) {
             if (!story_gui_texts_loaded) {
                 story_gui_texts_loaded = true;
-                if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
-                    story_gui_texts.emplace(std::move(texts).value());
+                if (auto texts = data::ui::shared_language_text_database(*filesystem, "english"))
+                    story_gui_texts = std::move(texts).value();
             }
             if (const auto* entry = story_gui_texts ? story_gui_texts->find(keys.front()) : nullptr)
                 button->set_tooltip_text(String::utf8(data::ui::to_utf8(entry->value).c_str()));
@@ -128,8 +129,8 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
             if (!key.empty()) {
                 if (!story_gui_texts_loaded) {
                     story_gui_texts_loaded = true;
-                    if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
-                        story_gui_texts.emplace(std::move(texts).value());
+                    if (auto texts = data::ui::shared_language_text_database(*filesystem, "english"))
+                        story_gui_texts = std::move(texts).value();
                 }
                 if (story_gui_texts) {
                     const auto* entry = story_gui_texts->find(key);
@@ -166,10 +167,13 @@ void GalacticMode::State::reset_story_gui() {
     story_dialog_states = galactic_view::ControlStates{};
     hud_text_styles.clear(); // its keys are the freed labels
     story_gui_properties = {};
+    story_gui_restore.reset();
     story_gui_cursor = 0;
     script_particle_cursor = 0;
     script_particle_backlog.clear();
     forced_click_cursor = 0;
+    story_movie_cursor = 0;
+    close_full_movie();
     story_click_gate = {}; // WST-136: another timeline starts with everything allowed
     // EawrTray: the other game's filter goes; the refresh order brings this one's back.
     for (const auto& [name, lit] : tray_script.selected()) {
@@ -222,6 +226,11 @@ void GalacticMode::State::service_tray_refresh() {
     tray_refresh_sent = epoch;
 }
 
+galactic_view::StoryGuiState GalacticMode::State::story_gui_for_save() const {
+    if (story_gui_restore) return *story_gui_restore; // saved again before the loaded state was applied
+    return {story_gui_properties.requests(), story_dialog_states.selected_names()};
+}
+
 void GalacticMode::State::service_story_gui() {
     if (!game || !galaxy) return;
     const auto published = game->story_presentation_after(story_gui_cursor, sim::SeatId{galaxy->local.seat});
@@ -239,8 +248,8 @@ void GalacticMode::State::service_story_gui() {
             if (label == surface.labels.end()) return;
             if (!story_gui_texts_loaded && filesystem) {
                 story_gui_texts_loaded = true;
-                if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
-                    story_gui_texts.emplace(std::move(texts).value());
+                if (auto texts = data::ui::shared_language_text_database(*filesystem, "english"))
+                    story_gui_texts = std::move(texts).value();
             }
             const auto* entry = story_gui_texts ? story_gui_texts->find(value) : nullptr;
             label->second->set_text(String::utf8((entry ? data::ui::to_utf8(entry->value) : value).c_str()));
@@ -274,28 +283,34 @@ void GalacticMode::State::service_story_gui() {
         const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
         if (request && request->consumer == sim::galactic::story::Consumer::tray) apply_tray_request(*request);
     }
-    for (const auto* update : updates) {
-        const auto& row = *update;
-        story_gui_cursor = row.cursor;
-        const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
-        if (!request || request->consumer != sim::galactic::story::Consumer::gui || request->parameters.size() < 2) continue;
-        const auto& name = request->parameters[0];
+    const auto apply = [&](const sim::galactic::story::ConsumerRequest& request) {
+        if (request.consumer != sim::galactic::story::Consumer::gui || request.parameters.size() < 2) return;
+        const auto& name = request.parameters[0];
         const auto* component = command_catalog.find(name);
-        if (!component) continue;
+        if (!component) return;
         if (component->type == data::ui::ComponentType::shell) {
             const bool already_built = find_name(story_dialogs, name) != story_dialogs.end();
-            if (!build_story_dialog(*component)) continue;
+            if (!build_story_dialog(*component)) return;
+            story_gui_properties.record_shell(request);
             auto found = find_name(story_dialogs, name);
             if (!already_built) story_gui_properties.for_each([&](const auto& saved) { apply_control(found->second, saved); });
-            if (const auto visible = galactic_view::story_shell_visibility_effect(*request))
+            if (const auto visible = galactic_view::story_shell_visibility_effect(request))
                 found->second.panel->set_visible(*visible);
-            continue;
+            return;
         }
-        story_gui_properties.record(*request);
+        story_gui_properties.record(request);
         for (auto& [shell_name, surface] : story_dialogs) {
             static_cast<void>(shell_name);
-            apply_control(surface, *request);
+            apply_control(surface, request);
         }
+    };
+    if (const auto restored = std::exchange(story_gui_restore, std::nullopt)) { // SGC-19: before any call of the new timeline
+        for (const auto& request : restored->requests) apply(request);
+        for (const auto& name : restored->selected) story_dialog_states.set_selected(name, true);
+    }
+    for (const auto* update : updates) {
+        story_gui_cursor = update->cursor;
+        if (const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&update->event.payload)) apply(*request);
     }
     story_gui_cursor = std::max(story_gui_cursor, published.through);
     for (auto& [shell_name, surface] : story_dialogs) {
@@ -305,14 +320,19 @@ void GalacticMode::State::service_story_gui() {
             const auto* anchor = surface.anchors.find(name);
             if (!anchor) continue;
             const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
-            control->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+            // WSU-60: a component with Pixel_Align (the default) draws its quads from whole screen pixels.
+            const auto* authored = command_catalog.find(name);
+            const bool align = authored && authored->flag(data::ui::Field::pixel_align, true);
+            const auto quad = align ? presentation::ui::pixel_aligned(rect) : rect;
+            control->set_position(Vector2(static_cast<float>(quad.x), static_cast<float>(quad.y)));
             control->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
             if (auto* button = Object::cast_to<EawrHudButton>(control)) {
                 button->set_hit_rect(surface.pick_shadowed.contains(name) ? Rect2() : Rect2(Vector2(), button->get_size()));
                 // State art keeps its own texture size times the authored Scale, centred on the button (as GHUD-S73): the
                 // selection bars reach well beyond the bone's rectangle. A forced press flips the pressed flag by itself, so
                 // the flag is compared as well as what was last drawn.
-                const auto* authored = command_catalog.find(name);
+                button->set_special_overlay_pixel_align(align ? std::optional<Vector2>(Vector2(
+                    static_cast<float>(rect.x - quad.x), static_cast<float>(rect.y - quad.y))) : std::nullopt);
                 const bool selected = story_dialog_states.holds_selection(name) && story_dialog_states.selected(name);
                 const float art_scale = authored && !authored->flag(data::ui::Field::swap_texture)
                     ? authored->number(data::ui::Field::scale).value_or(1.0F) * static_cast<float>(placement.scale) : 0.0F;

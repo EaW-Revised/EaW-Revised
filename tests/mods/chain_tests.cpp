@@ -469,8 +469,111 @@ void files() {
     rows = {record("workshop:80", R"({"name":"Sub","dependencies":[{"modtype":1,"identifier":"90:Synthetic variant"}]})"), workshop};
     REQUIRE(resolve_chain("workshop:80", rows, {}).launchable);
 }
+// Number of JSON values below one value, itself included: what the kept metadata costs in memory.
+std::size_t value_count(const J& value) {
+    std::size_t count = 1;
+    for (const auto& item : value.array) count += value_count(item);
+    for (const auto& item : value.values) count += value_count(item);
+    return count;
+}
+// A crafted mod: one modinfo.json of about 1 MB and many small variant files (#12519, #12520). Every check of the
+// small case comes first, so a reader that copies the big file into each variant fails before the large case runs.
+void large_modinfo() {
+    Fixture f;
+    f.write("Big/Data/XML/a.xml", "synthetic");
+    std::string big = R"({"name":"Big","version":"1.2","dependencies":[{"modtype":0,"identifier":"Base"}],"custom":{"k":1},"x":[0)";
+    while (big.size() < 1'000'000) big += ",0";
+    f.write("Big/modinfo.json", big + "]}");
+    const auto write_variant = [&](std::size_t i) {
+        f.write("Big/v" + std::to_string(i) + "-modinfo.json", R"({"name":"V)" + std::to_string(i) + "\"}");
+    };
+    const auto count_0011 = [](const ModRecord& r) {
+        return std::count_if(r.warnings.begin(), r.warnings.end(), [](const auto& w) { return w.code == codes::malformed_modinfo; });
+    };
+    const auto check = [&](const Catalog& catalog, std::size_t variants) {
+        REQUIRE(catalog.records.size() == variants + 1);
+        std::size_t values = 0, bytes = 0;
+        for (const auto& r : catalog.records) {
+            values += value_count(r.metadata);
+            bytes += record_to_json(r).size();
+            const auto* info = r.metadata.member("modinfo");
+            REQUIRE(info && !info->member("x") && info->member("custom") && info->member("custom")->member("k"));
+            REQUIRE(info->string_member("version") && *info->string_member("version") == "1.2" && info->member("dependencies"));
+            REQUIRE(count_0011(r) == 1 && r.warnings.back().message.find("shortened") != std::string::npos);
+            REQUIRE(r.warnings.back().message.starts_with("Big: "));
+        }
+        REQUIRE(values < 40 * catalog.records.size() && bytes < 4096 * catalog.records.size());
+    };
+    DiscoveryInput input; input.manual_folders = {f.root / "Big"}; input.walk_trees = false;
+    for (std::size_t i = 0; i < 2; ++i) write_variant(i);
+    auto catalog = discover(input);
+    check(catalog, 2);
+    read_mod_metadata(catalog);   // a second read adds neither records nor warnings
+    check(catalog, 2);
+    auto rows = catalog.records; rows.push_back(record("mods:Base"));
+    REQUIRE(resolve_chain(rows[1].key, rows, {}).layers.back() == "mods:Base");
+    // The largest folder the reader accepts: Data, modinfo.json and variant files only.
+    const std::size_t most = kMaxModTopEntries - 2;
+    for (std::size_t i = 2; i < most; ++i) write_variant(i);
+    check(discover(input), most);
+
+    // Big content in fields the format knows: every record stays inside the per-mod bound, the small fields survive.
+    f.write("Big/modinfo.json", R"({"name":"Big","version":"1.2","summary":")" + std::string(200'000, 's') + R"(","custom":{"t":")"
+            + std::string(700'000, 'c') + "\"}}");
+    const auto known = discover(input);
+    REQUIRE(known.records.size() == most + 1);
+    std::size_t bytes = 0;
+    for (const auto& r : known.records) {
+        bytes += record_to_json(r).size();
+        REQUIRE(r.metadata.member("modinfo")->string_member("version") && count_0011(r) == 1);
+    }
+    REQUIRE(bytes < 2 * kMaxModInfoTotalCost);
+
+    // One problem per variant file: the list of warnings, which every record of the mod carries, stays short.
+    for (std::size_t i = 0; i < most; ++i)
+        f.write("Big/v" + std::to_string(i) + "-modinfo.json", R"({"name":"V","version":1})");
+    const auto noisy = discover(input);
+    REQUIRE(noisy.records.size() == most + 1);
+    for (const auto& r : noisy.records) {
+        REQUIRE(static_cast<std::size_t>(count_0011(r)) == kMaxModInfoWarnings + 2);   // plus "more" and "shortened"
+        REQUIRE(r.warnings.back().message.find("shortened") != std::string::npos);
+    }
+
+    // A row built from a file of almost 1 MiB fits well into one 1 MiB line, whatever fills the file.
+    const std::size_t fill = kMaxModText - 200;
+    std::string keys = R"({"name":"Row","version":"1.2")", controls, parents = R"({"name":"Row","version":"1.2","dependencies":[)";
+    for (std::size_t i = 0; keys.size() < fill; ++i) keys += ",\"k" + std::to_string(i) + "\":0";
+    while (controls.size() + 6 < fill) controls += "\\u0001";
+    while (parents.size() < fill) parents += R"({"modtype":0,"identifier":"B"},)";
+    parents.pop_back();
+    f.write("Row/Data/XML/a.xml", "synthetic");
+    input.manual_folders = {f.root / "Row"};
+    for (const auto& text : {keys + "}", R"({"name":"Row","version":"1.2","summary":")" + controls + "\"}", parents + "]}",
+                             R"({"version":"1.2","steamdata":{"title":"Row","description":")" + std::string(fill, 'd') + "\"}}"}) {
+        REQUIRE(text.size() <= kMaxModText);
+        f.write("Row/modinfo.json", text);
+        const auto row = discover(input);
+        REQUIRE(row.records.size() == 1 && row.records[0].name == "Row" && record_to_json(row.records[0]).size() < kMaxModText / 2);
+        const auto* info = row.records[0].metadata.member("modinfo");
+        REQUIRE(info && info->string_member("version") && *info->string_member("version") == "1.2" && count_0011(row.records[0]) == 1);
+        // The kept part is still a valid modinfo for the resolver.
+        REQUIRE(info->string_member("name") && *info->string_member("name") == "Row");
+    }
+    // A very long name is cut between characters, and the cut name is the one that is kept.
+    std::string longest;
+    while (longest.size() < 900'000) longest += "\xE2\x82\xAC";
+    f.write("Row/modinfo.json", "{\"name\":\"" + longest + "\"}");
+    const auto cut = discover(input).records;
+    REQUIRE(cut.size() == 1 && cut[0].name.size() <= kMaxModName && !cut[0].name.empty() && cut[0].name.size() % 3 == 0);
+    REQUIRE(*cut[0].metadata.member("modinfo")->string_member("name") == cut[0].name && count_0011(cut[0]) == 1);
+    // An ordinary file keeps every field, unknown ones too, without a warning.
+    f.write("Row/modinfo.json", R"({"name":"Row","mine":[1,2],"summary":")" + std::string(20'000, 's') + "\"}");
+    const auto ordinary = discover(input).records;
+    REQUIRE(ordinary[0].warnings.empty() && ordinary[0].metadata.member("modinfo")->member("mine"));
+    REQUIRE(ordinary[0].metadata.member("modinfo")->string_member("summary")->size() == 20'000);
+}
 }
 void test_chains() {
-    try { parsing(); resolution(); spec_resolution(); player_orders(); files(); }
+    try { parsing(); resolution(); spec_resolution(); player_orders(); files(); large_modinfo(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; std::exit(1); }
 }

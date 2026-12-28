@@ -1,12 +1,13 @@
 #include "ai_data.hpp"
 #include "ai_mode.hpp"
 #include "eawr/data/retail_values.hpp"
+#include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <utility>
 #include <unordered_map>
+#include <map>
 
 namespace eawr::script::foc::ai {
 namespace {
@@ -168,14 +169,56 @@ private:
 
 std::optional<Real> number(std::string_view text) { return parse_real(trimmed(text)); }
 
-// A scalar tag of gameconstants.xml, read without parsing the whole file.
-std::optional<std::string> constant_tag(std::string_view text, std::string_view tag) {
-    const std::string open = "<" + std::string(tag) + ">";
-    const std::size_t start = text.find(open);
-    if (start == std::string_view::npos) return std::nullopt;
-    const std::size_t end = text.find('<', start + open.size());
-    if (end == std::string_view::npos) return std::nullopt;
-    return trimmed(text.substr(start + open.size(), end - start - open.size()));
+// The scalars of gameconstants.xml by upper-case tag. A scan over the root's children, not a full parse: most mistakes
+// elsewhere in this large file must not cost the AI its constants (a tag left open still hides the ones after it). As the unit tables read the same file: tag
+// names in any case, comments are not values, an empty or `TBD` value changes nothing and the last occurrence wins (ML-23, ML-24).
+std::map<std::string, std::string, std::less<>> constant_tags(const std::string_view text) {
+    std::map<std::string, std::string, std::less<>> values;
+    std::string name;  // the open child of the root
+    std::string value;
+    int depth = 0;
+    const auto close = [&] {
+        if (depth == 2 && !data::retail::is_placeholder(value)) values.insert_or_assign(name, trimmed(value));
+        --depth;
+    };
+    const auto after = [&](const std::string_view token, const std::size_t from) {
+        const auto end = text.find(token, from);
+        return end == std::string_view::npos ? text.size() : end + token.size();
+    };
+    for (std::size_t at = 0; at < text.size();) {
+        if (text[at] != '<') {
+            if (depth == 2) value.push_back(text[at]);
+            ++at;
+            continue;
+        }
+        const auto rest = text.substr(at);
+        if (rest.starts_with("<!--")) {
+            at = after("-->", at + 4);
+        } else if (rest.starts_with("<![CDATA[")) {
+            const auto end = std::min(text.find("]]>", at), text.size());
+            if (depth == 2) value += text.substr(at + 9, end - at - 9);
+            at = after("]]>", at);
+        } else if (rest.starts_with("<?") || rest.starts_with("<!")) {
+            at = after(">", at);
+        } else if (rest.starts_with("</")) {
+            close();
+            at = after(">", at);
+        } else {
+            std::size_t end = at + 1;
+            for (char quote = '\0'; end < text.size() && (quote != '\0' || text[end] != '>'); ++end) {
+                if (quote != '\0') quote = text[end] == quote ? '\0' : quote;
+                else if (text[end] == '"' || text[end] == '\'') quote = text[end];
+            }
+            const auto tag = text.substr(at + 1, end - at - 1);
+            if (++depth == 2) {
+                name = upper_case(tag.substr(0, tag.find_first_of(" \t\r\n/")));
+                value.clear();
+            }
+            if (tag.ends_with('/')) close();
+            at = std::min(end + 1, text.size());
+        }
+    }
+    return values;
 }
 
 GoalType goal_type(const XmlElement& element) {
@@ -203,6 +246,13 @@ GoalType goal_type(const XmlElement& element) {
         }
     }
     return goal;
+}
+
+// LSA-47: an unchecked float: the leading number counts, a value without one is 0.
+Real leading_number(const std::string_view text) {
+    if (const auto whole = number(text)) return *whole;
+    const auto value = data::retail::float_value(text);
+    return value ? numeric::from_fixed(value->value) : Real{};
 }
 
 std::set<std::string> categories(const XmlElement* section, std::string_view tag) {
@@ -321,11 +371,16 @@ core::Result<AiData> load_ai_data_files(
         }
         if (path.ends_with("gameconstants.xml")) {
             Constants& constants = data.constants;
-            if (const auto value = constant_tag(*text, "AIUsesFogOfWarSpace")) {
+            const auto authored = constant_tags(*text);
+            const auto constant = [&](const std::string_view tag) {
+                const auto found = authored.find(upper_case(tag));
+                return found == authored.end() ? nullptr : &found->second;
+            };
+            if (const auto* value = constant("AIUsesFogOfWarSpace")) {
                 if (const auto flag = data::retail::boolean(*value)) constants.uses_fog_space = *flag;
             }
             const auto set = [&](std::string_view tag, Real& field) {
-                if (const auto value = constant_tag(*text, tag)) {
+                if (const auto* value = constant(tag)) {
                     if (const auto parsed = number(*value)) field = *parsed;
                 }
             };
@@ -351,12 +406,9 @@ core::Result<AiData> load_ai_data_files(
         if (path.find("/players/") != std::string::npos) {
             PlayerType player;
             player.name = root.child_text("Name");
-            const auto extension = root.child_text("GoalSetExtensionSize");
-            if (!extension.empty()) {
-                const auto parsed = std::from_chars(extension.data(), extension.data() + extension.size(), player.goal_set_extension);
-                if (parsed.ec != std::errc{} || parsed.ptr != extension.data() + extension.size())
-                    return DataResult::failure(error(path + ": invalid GoalSetExtensionSize integer"));
-            }
+            // LSA-46: read as LSA-P1 reads an integer; an empty value keeps the engine default.
+            if (const auto extension = data::retail::integer_value(root.child_text("GoalSetExtensionSize")))
+                player.goal_set_extension = extension->value;
             for (const std::string& set : split_names(root.child_text("GoalProposalFunctionSets"), ", \t\r\n")) {
                 player.function_sets.push_back(upper_case(set));
             }
@@ -395,9 +447,7 @@ core::Result<AiData> load_ai_data_files(
                 }
                 if (const XmlElement* allowances = element.child("Tactical_Budget_Allowance")) {
                     for (const XmlElement& child : allowances->children) {
-                        const auto value = number(trimmed(child.text));
-                        if (!value) return DataResult::failure(error(path + ": invalid tactical allowance"));
-                        entry.tactical_allowances.insert_or_assign(upper_case(child.name), *value);
+                        entry.tactical_allowances.insert_or_assign(upper_case(child.name), leading_number(child.text));
                     }
                 }
                 if (const XmlElement* on = element.child("Turn_On")) {

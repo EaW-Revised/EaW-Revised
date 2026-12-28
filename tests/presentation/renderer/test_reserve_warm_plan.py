@@ -178,6 +178,28 @@ int main() {
             "every standing carrier's craft count, less what exists");
         wants = plan_field_hangars(standing, field, held, 20);
         check(wants.size() == 1 && wants[0].slots == 20, "the field cap bounds one craft's slots");
+        // #10110: queued jobs count as slots, and a recipe that is composing has its slot among the existing ones already.
+        struct QueuedJob { sim::tactical::PlayerId owner{}; std::string craft; std::size_t slots{}, have{}, added{}; bool composing{};
+            std::uint64_t ticket{}; bool urgent{}, started{}; };
+        const std::deque<QueuedJob> queue{{1, "fighter", 8, 2, 1, false}, {1, "bomber", 6, 0, 0, true}, {1, "drone", 4, 4, 0, false},
+            {2, "bomber", 3, 0, 0, false}, {1, "fighter", 10, 8, 0, false}};
+        std::map<std::pair<sim::tactical::PlayerId, std::string>, std::size_t> counted{{{1, "fighter"}, 3}, {{1, "bomber"}, 1}, {{1, "drone"}, 4}};
+        add_queued_slots(counted, queue);
+        check(counted.size() == 4 && counted[{1, "fighter"}] == 10 && counted[{1, "bomber"}] == 6 && counted[{1, "drone"}] == 4
+            && counted[{2, "bomber"}] == 3, "slots there and queued add up to what the jobs were planned for");
+        const std::vector<CampaignWarmType> bombers{{1, "carrier", {{"bomber", 7}}}};
+        const std::vector<CampaignWarmSeed> one_carrier{{1, "carrier", 1, 0}};
+        wants = plan_field_hangars(one_carrier, bombers, counted);
+        check(wants.size() == 1 && wants[0].slots == 7 && wants[0].have == 6, "a composing recipe does not hide the slot still missing");
+        // #10110: a job that ends with nothing made leaves the later jobs of its craft without the slots they counted.
+        const QueuedJob failed_job{1, "fighter", 8, 2, 0, false};
+        std::deque<QueuedJob> later{{2, "fighter", 9, 8, 0, false}, {1, "fighter", 10, 8, 0, false}, {1, "bomber", 6, 5, 0, false},
+            {1, "fighter", 14, 10, 0, false, 0, true}, {1, "fighter", 3, 0, 0, false, 7}};
+        auto restarted = restart_after_dropped(later, failed_job);
+        check(restarted && restarted->have == 2 && restarted->slots == 14 && restarted->urgent && later.size() == 3
+            && later[0].owner == 2 && later[1].craft == "bomber" && later[2].ticket == 7,
+            "the later jobs of a failed craft become one that counts only the slots there are");
+        check(!restart_after_dropped(later, QueuedJob{3, "fighter", 8, 0, 0, false}), "no later job, nothing to start over");
         // A planning failure abandons the jobs: their tickets must go back, or the next recipe waits behind them for good.
         struct FakeJob { std::uint64_t ticket{}; };
         struct FakeScene {   // the scene's read-ahead: one ticket reads at a time, the oldest first
@@ -233,6 +255,19 @@ class ReserveWarmPlanner(unittest.TestCase):
         catch = catch[:catch.index('return;')]
         self.assertIn('abandon_hangar_jobs(hangar_warm_jobs_', catch)
         self.assertNotIn('hangar_warm_jobs_.clear()', catch)
+
+    def test_both_hangar_looks_count_queued_jobs_and_skip_failed_craft(self):
+        # The viewer cannot be compiled here: the planning functions the harness exercises must be the ones it calls.
+        source = (ROOT / 'apps/viewer/src/live_session_fighters.cpp').read_text(encoding='utf-8')
+
+        def body(name):
+            start = source.index('void LiveSessionView::' + name + '(')
+            return source[start:source.index('\n}\n', start)]
+        for name, plan in (('plan_hangar_warm_for', 'plan_hangar_warm({'), ('plan_field_hangar_warm', 'plan_field_hangars(')):
+            text = body(name)
+            self.assertLess(text.index('add_queued_slots(existing, hangar_warm_jobs_)'), text.index(plan), name)
+        queue = body('queue_hangar_job')
+        self.assertLess(queue.index('arrival_slots_.failed.contains('), queue.index('arrival_slots_.plan.add('))
 
 
 if __name__ == '__main__':

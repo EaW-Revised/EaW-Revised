@@ -124,6 +124,14 @@ Binding story_camera_end_binding(std::string) {
     };
 }
 
+Binding story_cinematic_mode_binding(const bool start) {
+    // TSC-16: neither call reads an argument, so none is an error.
+    return [start](BindingContext& context, const ValueList&) -> core::Result<ValueList> {
+        context.issue_command(std::string(verb_story_camera), {Value::text("mode"), Value::text(start ? "start" : "end")});
+        return done();
+    };
+}
+
 Binding story_to_tactical_binding(std::string name) {
     return [name = std::move(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.empty()) return problem(name + " -- Expected float parameter 1");

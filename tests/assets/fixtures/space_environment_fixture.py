@@ -274,28 +274,22 @@ MATERIALS = {
     "meshgloss_shininess": [_replace(MESHGLOSS[0], "Shininess", 2.0), _replace(MESHGLOSS[1], "Shininess", 100.0)],
     "meshgloss_nospecular": [_replace(fields, "Specular", (0.0, 0.0, 0.0, 1.0)) for fields in MESHGLOSS],
     "meshgloss_emissive": [MESHGLOSS[0], _replace(MESHGLOSS[1], "Emissive", (0.125, 0.375, 0.25, 1.0))],
+    "meshgloss_overbright": [MESHGLOSS[0], _replace(MESHGLOSS[1], "Emissive", (1.5, 1.25, 2.0, 1.0))],
     "meshgloss_nonfinite": [MESHGLOSS[0], _replace(MESHGLOSS[1], "Emissive", (0.25, float("nan"), 0.375, 1.0))],
     "meshgloss_missing": [MESHGLOSS[0], _without(MESHGLOSS[1], "Diffuse")],
     "meshgloss_fxo": MESHGLOSS,
 }
 
 
-def srgb_to_linear(value: float) -> float:
-    return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
-
-
-def linear_to_srgb(value: float) -> float:
-    value = max(value, 0.0)
-    return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
-
 
 def meshgloss_expected(colour, fields, irradiance=(0.0, 0.0, 0.0)):
     """8-bit expectation of a specular-free MeshGloss texel under a constant
-    irradiance: 2 * (Diffuse * irradiance + Emissive) * linear texel."""
+    irradiance: 2 * D * stored texel (MGL-01), with the vertex light
+    D = Diffuse * irradiance + Emissive held to 0..1 (MGL-02)."""
     values = dict(fields)
     emissive, diffuse = values["Emissive"], values["Diffuse"]
-    return tuple(255.0 * linear_to_srgb(2.0 * (diffuse[i] * irradiance[i] + emissive[i])
-                                        * srgb_to_linear(colour[i] / 255.0)) for i in range(3))
+    light = [min(1.0, max(0.0, diffuse[i] * irradiance[i] + emissive[i])) for i in range(3)]
+    return tuple(min(255.0, 2.0 * light[i] * colour[i]) for i in range(3))
 
 
 VISIBLE_ROOT = (("Root", -1, True),)

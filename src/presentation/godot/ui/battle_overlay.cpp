@@ -144,6 +144,9 @@ void EawrBattleOverlay::setup(Style style, std::function<void()> resume, std::fu
     for (const auto& mesh : style_.pause_meshes) {
         const auto item = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(item, get_canvas_item());
+        // HCB-09a: the pause shell in its mesh order, below the texts (0) and the child nodes.
+        rendering->canvas_item_set_draw_index(item,
+            static_cast<int>(pause_items_.size()) - static_cast<int>(style_.pause_meshes.size()));
         rendering->canvas_item_set_default_texture_repeat(item, RenderingServer::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
         rendering->canvas_item_set_default_texture_filter(item, RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_LINEAR);
         if (mesh.blend == model::ShellBlend::additive) {
@@ -153,6 +156,7 @@ void EawrBattleOverlay::setup(Style style, std::function<void()> resume, std::fu
             }
             rendering->canvas_item_set_material(item, pause_additive_->get_rid());
         }
+        if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) set_process(true);
         pause_items_.push_back(item);
     }
     // After the end the whole view stops the pointer, so the finished battle takes no orders.
@@ -214,8 +218,8 @@ void EawrBattleOverlay::layout_countdown_lines() {
             continue;
         }
         int pixels = 0;
-        const KitTextStyle style = text_style(style_.banner, lines_[index].colour, pixels);
-        const float width = text_width(style_.banner, pixels, lines_[index].text);
+        const KitTextStyle style = text_style(style_.countdown, lines_[index].colour, pixels);
+        const float width = text_width(style_.countdown, pixels, lines_[index].text);
         const float height = style.font.is_valid() ? style.font->get_height(style.size) : 0.0F;
         const Rect2 rect(static_cast<float>(lines_x_) * size.x,
             static_cast<float>(lines_y_ + lines_spacing_ * static_cast<double>(index)) * size.y, width, height);
@@ -230,8 +234,8 @@ void EawrBattleOverlay::layout_countdown() {
         countdown_text_.draw(*this, KitTextStyle{}, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, 1.0F, 1.0F);
         return;
     }
-    const KitTextStyle style = text_style(style_.banner, countdown_colour_, countdown_pixels_);
-    const float width = text_width(style_.banner, countdown_pixels_, countdown_);
+    const KitTextStyle style = text_style(style_.countdown, countdown_colour_, countdown_pixels_);
+    const float width = text_width(style_.countdown, countdown_pixels_, countdown_);
     const float height = style.font.is_valid() ? style.font->get_height(style.size) : 0.0F;
     countdown_rect_ = Rect2(static_cast<float>(countdown_x_) * size.x, static_cast<float>(countdown_y_) * size.y, width, height);
     countdown_text_.draw(*this, style, countdown_, countdown_rect_, HORIZONTAL_ALIGNMENT_LEFT, false, false, size.y / 720.0F, 1.0F);
@@ -436,6 +440,11 @@ void EawrBattleOverlay::_input(const Ref<InputEvent>& event) {
 
 void EawrBattleOverlay::_notification(const int what) {
     if (what == NOTIFICATION_RESIZED || what == NOTIFICATION_READY || what == NOTIFICATION_ENTER_TREE) relayout();
+    // Processed only with a scrolling pause mesh (setup); it moves while the game is paused (HCB-M4).
+    if (what == NOTIFICATION_PROCESS) {
+        pause_effect_time_ = model::advance_shell_effect_time(pause_effect_time_, get_process_delta_time());
+        if (pause_shell_at_) draw_pause_shell();
+    }
     if (what == NOTIFICATION_DRAW && ended_ && !result_dialog_ && panel_rect_.size.x > 0.0F) {
         // BEP-03: a dark box with a hairline in the result's colour.
         const Color edge = *ended_ ? style_.win : style_.lose;
@@ -458,6 +467,35 @@ KitTextStyle EawrBattleOverlay::text_style(const Font& font, const Color& colour
 float EawrBattleOverlay::text_width(const Font& font, const int pixels, const String& text) const {
     if (font.font.is_null() || pixels <= 0) return 0.0F;
     return font.font->get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x;
+}
+
+void EawrBattleOverlay::draw_pause_shell() {
+    auto* rendering = RenderingServer::get_singleton();
+    shell_rect_ = Rect2();
+    bool shell_started = false;
+    for (std::size_t index = 0; index < pause_items_.size(); ++index) {
+        const auto item = pause_items_[index];
+        rendering->canvas_item_set_visible(item, pause_shell_at_.has_value());
+        rendering->canvas_item_clear(item);
+        const auto& mesh = style_.pause_meshes[index];
+        if (!pause_shell_at_ || mesh.texture.is_null()) continue;
+        PackedVector2Array points, uvs;
+        PackedColorArray colours;
+        PackedInt32Array indices;
+        for (const auto& triangle : mesh.triangles) for (const auto& vertex : triangle.vertices) {
+            const auto point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, *pause_shell_at_);
+            indices.push_back(static_cast<int32_t>(points.size()));
+            points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
+            const Vector2 at = points[points.size() - 1];
+            shell_rect_ = shell_started ? shell_rect_.expand(at) : Rect2(at, Vector2());
+            shell_started = true;
+            const auto uv = model::scrolled_shell_uv(vertex.uv, mesh.uv_scroll_rate, pause_effect_time_);
+            uvs.push_back(Vector2(uv.x, uv.y));
+            colours.push_back(Color(1, 1, 1, 1));
+        }
+        rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
+            PackedFloat32Array(), mesh.texture->get_rid());
+    }
 }
 
 void EawrBattleOverlay::relayout() {
@@ -495,31 +533,8 @@ void EawrBattleOverlay::relayout() {
     const bool native_pause = paused_ && !ready_ && !ended_ && style_.pause_text && style_.pause_button;
     const model::ReferenceSpace reference = style_.space ? style_.space() : model::ReferenceSpace{};
     const model::ShellPlacement pause_at{static_cast<double>(size.x) / 2.0, 0.0, reference.scale};
-    auto* rendering = RenderingServer::get_singleton();
-    shell_rect_ = Rect2();
-    bool shell_started = false;
-    for (std::size_t index = 0; index < pause_items_.size(); ++index) {
-        const auto item = pause_items_[index];
-        rendering->canvas_item_set_visible(item, native_pause);
-        rendering->canvas_item_clear(item);
-        const auto& mesh = style_.pause_meshes[index];
-        if (!native_pause || mesh.texture.is_null()) continue;
-        PackedVector2Array points, uvs;
-        PackedColorArray colours;
-        PackedInt32Array indices;
-        for (const auto& triangle : mesh.triangles) for (const auto& vertex : triangle.vertices) {
-            const auto point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, pause_at);
-            indices.push_back(static_cast<int32_t>(points.size()));
-            points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
-            const Vector2 at = points[points.size() - 1];
-            shell_rect_ = shell_started ? shell_rect_.expand(at) : Rect2(at, Vector2());
-            shell_started = true;
-            uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
-            colours.push_back(Color(1, 1, 1, 1));
-        }
-        rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
-            PackedFloat32Array(), mesh.texture->get_rid());
-    }
+    pause_shell_at_ = native_pause ? std::optional(pause_at) : std::nullopt;
+    draw_pause_shell();
     const String& banner_caption = ready_ ? style_.loading_title : (pause_notice_.is_empty() ? style_.paused_text : pause_notice_);
     const String& button_caption = ready_ ? style_.begin_text : resume_caption_.is_empty() ? style_.resume_text : resume_caption_;
     if (banner) {

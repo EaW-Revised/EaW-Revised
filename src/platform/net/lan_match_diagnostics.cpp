@@ -18,6 +18,7 @@ bool TcpLanMatch::save_diagnostic_details()  {
         }
         auto saved = sink(bundle);
         const std::lock_guard lock(mutex_);
+        if (!saved) diagnostics_->emit("desync", "bundle-not-saved", diagnostics_->seat, failure_log_detail(saved.error()));
         if (!diagnostic_bundle_ || diagnostic_bundle_->id != bundle.id) return static_cast<bool>(saved);
         diagnostic_saved_ = static_cast<bool>(saved); view_.diagnostic_saved = diagnostic_saved_; view_.diagnostic_saved_automatically = false;
         if (saved) {
@@ -54,6 +55,12 @@ void TcpLanMatch::discard_recovery_commands() {
     }
 
 void TcpLanMatch::capture_diagnostic(const net::DesyncReport& report) {
+        const auto refused = [&] {
+            if (!report.bundle_error) return;
+            diagnostics_->emit("desync", "bundle-not-saved", diagnostics_->seat, failure_log_detail(*report.bundle_error));
+            view_.diagnostic_save_notice = report.bundle_location.empty() ? "Diagnostic details could not be saved locally."
+                : "The latest diagnostic details could not be saved; the folder holds an earlier report.";
+        };
         if (diagnostic_bundle_ && diagnostic_bundle_->id == report.bundle.id) {
             // The monitor rebuilds the bundle when a peer's evidence arrives; show the newest, complete folder.
             if (report.bundle_location != view_.bundle_path || report.bundle.size_bytes != diagnostic_bundle_->size_bytes) {
@@ -61,7 +68,7 @@ void TcpLanMatch::capture_diagnostic(const net::DesyncReport& report) {
                 diagnostic_saved_ = !report.bundle_location.empty() && !report.bundle_error;
                 view_.bundle_path = report.bundle_location;
                 view_.diagnostic_saved = diagnostic_saved_;
-                if (report.bundle_error) view_.diagnostic_save_notice = "Diagnostic details could not be saved locally.";
+                refused();
             }
             return;
         }
@@ -72,7 +79,7 @@ void TcpLanMatch::capture_diagnostic(const net::DesyncReport& report) {
         diagnostic_bundle_ = report.bundle;
         diagnostic_saved_ = !report.bundle_location.empty() && !report.bundle_error;
         view_.diagnostic_available = !report.bundle.files.empty(); view_.diagnostic_saved = diagnostic_saved_; view_.diagnostic_saved_automatically = diagnostic_saved_;
-        if (report.bundle_error) view_.diagnostic_save_notice = "Diagnostic details could not be saved locally.";
+        refused();
     }
 
 void TcpLanMatch::update_desync() {
@@ -153,13 +160,14 @@ void TcpLanMatch::set_failure(const core::Diagnostic& diagnostic, bool terminal)
         if (lost && (runtime_ || lobby_result_))
             if (const auto peer = core_session().connection_lost_peer()) lost_name = seat_name(*peer);
         LanReason reason = LanReason::refused;
-        if (diagnostic.code == "EAWR-NET-1762"
+        if (diagnostic.code == "EAWR-NET-0306") reason = LanReason::timeout;
+        else if (diagnostic.code == "EAWR-NET-1762" || net::is_lobby_missing_map(diagnostic) // It quotes a map name, which may hold any word below.
             || (diagnostic.code == "EAWR-NET-1609" && diagnostic.message.starts_with("mod content"))) reason = LanReason::refused;
         else if (diagnostic.code == net::lobby_diagnostic(net::LobbyReason::not_ready, "").code) reason = LanReason::cancelled;
         else if (diagnostic.code == "EAWR-NET-0202" || diagnostic.message.find("build") != std::string::npos) reason = LanReason::build;
         else if (diagnostic.code == "EAWR-NET-0201" || diagnostic.message.find("version") != std::string::npos) reason = LanReason::version;
         else if (diagnostic.code == "EAWR-NET-0302" || diagnostic.message.find("identity") != std::string::npos) reason = LanReason::identity;
-        else if (diagnostic.code == "EAWR-NET-0207" || (diagnostic.code == "EAWR-NET-0209" && diagnostic.message.find("deadline") != std::string::npos) || diagnostic.code == "EAWR-NET-0306" || diagnostic.message.find("timeout") != std::string::npos || diagnostic.message.find("expired") != std::string::npos) reason = LanReason::timeout;
+        else if (diagnostic.code == "EAWR-NET-0207" || (diagnostic.code == "EAWR-NET-0209" && diagnostic.message.find("deadline") != std::string::npos) || diagnostic.message.find("timeout") != std::string::npos || diagnostic.message.find("expired") != std::string::npos) reason = LanReason::timeout;
         else if ((diagnostic.code == "EAWR-NET-0206" && view().connected) || diagnostic.code == "EAWR-NET-0305" || diagnostic.message.find("closed") != std::string::npos || diagnostic.message.find("disconnect") != std::string::npos) reason = LanReason::peer_left;
         {
             const std::lock_guard lock(mutex_);
@@ -178,7 +186,11 @@ void TcpLanMatch::set_failure(const core::Diagnostic& diagnostic, bool terminal)
                 view_.recovery = LanRecovery::rejoin_failed;
             else view_.recovery = LanRecovery::none;
             view_.rejoin_enabled = false;
-            if (lost) {
+            if (const auto setup_message = lan_setup_connection_message(diagnostic.code); !setup_message.empty()) {
+                view_.diagnostic_code = diagnostic.code;
+                view_.load_cancelled = diagnostic.code == "EAWR-NET-0306" && lobby_ && !lobby_result_ && !galactic_room();
+                view_.message = (view_.load_cancelled ? diagnostic.message : std::string(setup_message)) + "\n" + diagnostic.code;
+            } else if (lost) {
                 view_.reason = LanReason::timeout; view_.victory.reset(); view_.recovery = LanRecovery::none;
                 view_.diagnostic_code = diagnostic.code; view_.peer_name = lost_name;
                 view_.message = "Connection lost: the match could not continue.\n" + lost_name + "\n" + diagnostic.code;
@@ -206,6 +218,9 @@ void TcpLanMatch::set_failure(const core::Diagnostic& diagnostic, bool terminal)
                     view_.message = "The connection ended after the online service credentials expired.";
                     view_.diagnostic_code = "EAWR-NET-1737";
                 }
+                else if (reason == LanReason::peer_left || diagnostic.code == net::lobby_diagnostic(net::LobbyReason::link_closed, "").code
+                    || diagnostic.code == net::lobby_diagnostic(net::LobbyReason::host_closed, "").code)
+                    view_.message = "The connection to another player was lost.";
                 else view_.message = "Could not connect to this game. Check the online service settings and try again.";
                 view_.message += "\n" + view_.diagnostic_code;
             }

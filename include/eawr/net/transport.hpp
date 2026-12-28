@@ -31,6 +31,14 @@ struct LinkStats {
     std::uint64_t sample_count{};
     // Share of recent packets lost on this link, percent; 0 when the transport cannot tell (#4043).
     double loss_pct{};
+    // Bytes accepted by send that have not left this machine yet (including data queued again after a loss), read at the
+    // call, not at the sampling cadence above. Empty when the transport cannot tell.
+    std::optional<std::uint64_t> queued_bytes{};
+    // The network's own view of the link, read at the call and independent of how often either game services it: all reliable
+    // bytes the other machine has acknowledged so far (compare two readings), those on the way, and the current round trip
+    // without the acknowledgement's own delay. Empty when the transport cannot tell.
+    struct Network { std::uint64_t delivered_bytes{}, unacked_bytes{}; std::uint32_t ping_ms{}; };
+    std::optional<Network> network{};
 };
 
 // What a send-rate floor request found and did on one link (transfer start re-seed).
@@ -69,8 +77,8 @@ public:
     // Changes only when a replacement authenticated stream is published. Zero
     // means the adapter has no stream-generation observation.
     virtual std::uint64_t edge_identity(PeerIndex) const { return 0; }
-    // A replacement cannot recover its bounded input tail. Close this candidate
-    // and expose final pair-failure evidence to the departure policy.
+    // Close a stream that violated the session protocol or cannot recover its
+    // bounded input tail. A room mesh must expose final pair-failure evidence.
     virtual void fail_repair(PeerIndex, unsigned) {}
 };
 

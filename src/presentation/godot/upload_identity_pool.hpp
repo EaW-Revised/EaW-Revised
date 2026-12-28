@@ -89,8 +89,10 @@ public:
     }
 
     // A job that evaluates its own identity; `inputs->cost` (the input bytes it keeps alive) is its admission size.
+    // Throws std::invalid_argument for null inputs: the caller is at fault, and a worker would only crash on them.
     [[nodiscard]] std::shared_future<UploadIdentity> submit(std::shared_ptr<const UploadIdentityInputs> inputs, const bool bounded = true) {
-        const std::size_t cost = inputs ? inputs->cost : 0U;
+        if (!inputs) throw std::invalid_argument("upload identity inputs are missing");
+        const std::size_t cost = inputs->cost;
         return submit_job([held = std::move(inputs)] { return held->evaluate(); }, cost, bounded);
     }
 

@@ -366,7 +366,8 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
             emitter.skip_time=seconds(0x33);emitter.freeze_time=seconds(0x32);
         }
         emitter.inward_speed=read_float(props,0x09);emitter.acceleration=read_vec3(props,0x0a);emitter.gravity=read_float(props,0x0c);emitter.acceleration_local=read_bool(props,0x35);
-        emitter.inward_acceleration=-read_float(props,0x0b);emitter.wind_response=read_bool(props,0x31)?0.5F:0.0F;
+        // PS-24: like the speed (0x09), a positive value points away from the emitter, whatever the property is called.
+        emitter.inward_acceleration=read_float(props,0x0b);emitter.wind_response=read_bool(props,0x31)?0.5F:0.0F;
         emitter.wind_disturbances=read_bool(props,0x44);
         emitter.lifetime=read_float(props,0x0f,1.0F);emitter.lifetime_variation=read_float(props,0x13);
         // PL-01: the loaded scalar sampler uses its default for a point, saved X bounds otherwise.
@@ -412,8 +413,9 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
     }
     for(std::size_t parent=0;parent<dependencies.size();++parent){
         const auto set=[&](const std::uint32_t child,const std::uint32_t id)->bool{
-            if(child==EmitterDefinition::no_parent)return true;
-            if(child>=system.emitters.size())return false;
+            // PS-49: a child number no emitter carries (one past the end after an editor deletion) leaves
+            // the link empty. The rest of the file is unaffected.
+            if(child>=system.emitters.size())return true;
             auto& target=system.emitters[child];
             if(target.parent_emitter!=EmitterDefinition::no_parent)return false;
             target.parent_emitter=static_cast<std::uint32_t>(parent);
@@ -426,7 +428,7 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
             return true;
         };
         if(!set(dependencies[parent].life,39)||!set(dependencies[parent].death,40))
-            return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::structure,"invalid or duplicate parent emitter link",root.offset));
+            return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::structure,"duplicate parent emitter link",root.offset));
     }
     for(std::size_t child=0;child<system.emitters.size();++child){
         std::size_t node=child;

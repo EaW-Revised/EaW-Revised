@@ -31,16 +31,30 @@ NEUTRAL = (100, 100, 100)
 
 
 class GalacticModeStructure(unittest.TestCase):
+    @staticmethod
+    def block(text, opening):
+        """The braces block that starts at the first `{` after `opening`."""
+        at = text.index("{", text.index(opening))
+        depth = 0
+        for end in range(at, len(text)):
+            depth += (text[end] == "{") - (text[end] == "}")
+            if depth == 0:
+                return text[at:end + 1]
+        raise AssertionError(opening)
+
     def test_command_icon_layers_keep_texture_size_and_tactical_default(self):
         hud = (GALACTIC / "galactic_hud.cpp").read_text(encoding="utf-8")
         button = (ROOT / "src/presentation/godot/ui/tactical_hud_internal.hpp").read_text(encoding="utf-8")
         controls = hud[hud.index("void GalacticMode::State::update_command_bar_buttons("):
                        hud.index("void GalacticMode::State::update_command_bar_choices(")]
+        kept = self.block(controls, "if (galactic_view::command_layers_keep_size(*component, choice_buttons.size())) {")
         self.assertIn("command_layer_rect(rect.size.x, rect.size.y,", controls)
         self.assertIn("static_cast<float>(icon->get_width()), static_cast<float>(icon->get_height()), layer_scale", controls)
         self.assertIn("backing.is_null() || icon->get_size() != backing->get_size()", controls)
         self.assertIn("hud_button->set_cell_portrait_box", controls)
-        self.assertIn("hud_button->set_special_overlay_natural_scale(layer_scale)", controls)
+        # The state art keeps its size also where the icon is as large as the blank, or absent (GCF-02).
+        self.assertIn("hud_button->set_special_overlay_natural_scale(layer_scale)", kept)
+        self.assertNotIn("natural_scale", self.block(kept, "if (icon.is_valid() &&"))
         self.assertIn("std::optional<float> special_overlay_scale_;", button)
         self.assertIn("if (special_overlay_scale_)", button)
         self.assertIn("texture->get_size() * *special_overlay_scale_", button)

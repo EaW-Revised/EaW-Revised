@@ -346,7 +346,7 @@ void EawrPerfOverlay::draw_overlay() {
         const model::NetVerdict verdict = model::net_verdict(*network_);
         text(String("Network"), small, text_colour, HORIZONTAL_ALIGNMENT_LEFT);
         text(String(verdict.text.c_str()), small,
-             verdict.blame == model::NetBlame::network ? bad_colour : verdict.blame == model::NetBlame::game ? warn_colour : good_colour,
+             verdict.blame == model::NetBlame::network ? bad_colour : verdict.blame == model::NetBlame::ok ? good_colour : warn_colour,
              HORIZONTAL_ALIGNMENT_RIGHT);
         y += small_row;
         const model::NetStallSnapshot& stall = network_->stall;
@@ -365,7 +365,7 @@ void EawrPerfOverlay::draw_overlay() {
         y += small_row;
         if (network_->input_delay_ticks) {
             text(format("lead %llu ticks  delay %.0f ms", static_cast<unsigned long long>(network_->lead_ticks),
-                        static_cast<double>(network_->input_delay_ticks) * 1000.0 / 30.0), small, dim_colour, HORIZONTAL_ALIGNMENT_LEFT);
+                        model::net_input_delay_ms(*network_)), small, dim_colour, HORIZONTAL_ALIGNMENT_LEFT);
             text(format("seat %u tick %.1f ms", network_->seat, network_->local_tick_ms), small, dim_colour, HORIZONTAL_ALIGNMENT_RIGHT);
             y += small_row;
         }

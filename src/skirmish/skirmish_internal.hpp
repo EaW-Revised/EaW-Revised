@@ -68,7 +68,6 @@ struct SetupContentChecks final {
 };
 [[nodiscard]] SetupContentChecks inspect_setup_content(const vfs::Vfs& filesystem, const data::Catalog& catalog);
 [[nodiscard]] core::Result<std::vector<MapPlacement>> inspect_setup_placements(const assets::Map& map,
-    std::span<const std::byte> bytes, const std::string& path, const data::Catalog& catalog,
-    const SetupContentChecks& checks);
+    const std::string& path, const data::Catalog& catalog, const SetupContentChecks& checks);
 
 } // namespace eawr::skirmish::detail

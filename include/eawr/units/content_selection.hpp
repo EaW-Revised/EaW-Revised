@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/map.hpp"
+#include "eawr/units/note_source.hpp"
 #include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
@@ -38,6 +39,7 @@ public:
             note.action = core::LoadAction::skipped_object;
             note.diagnostic_code = diagnostic_code;
             note.message = "two unit types share type ID " + std::to_string(assets::object_type_crc(unit.id));
+            stamp_note(note, unit.source);
             load_notes->append(std::move(note));
         }
     }

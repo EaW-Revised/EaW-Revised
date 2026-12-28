@@ -1,11 +1,15 @@
 #include "land_look.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
+#include "cloud_layer_source.hpp"
+#include "distance_fog_source.hpp"
 #include "land_fog_shader.hpp"
 #include "land_look_shaders.hpp"
 #include "sky_additive.hpp"
+#include "legacy/sky_cube.hpp"
 
 #include "eawr/presentation/camera/constants_source.hpp"
 #include "eawr/presentation/camera/controller.hpp"
@@ -15,12 +19,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 
@@ -153,7 +161,10 @@ std::optional<assets::Vec3f> land_fog_colour(const vfs::Vfs& filesystem) {
     return std::nullopt;
 }
 
-std::string with_map_fog(std::string shader, const bool live) {
+namespace {
+
+// The fog-of-war declarations and position; the multiply itself follows the ALBEDO statement or is left to the caller.
+[[nodiscard]] std::string with_map_fog_inputs(std::string shader, const bool live) {
     const bool has_vertex = shader.find("void vertex() {") != std::string::npos;
     constexpr std::string_view diagnostic = R"GODOT(
 uniform sampler2D eawr_fog_texture : filter_nearest, repeat_disable;
@@ -181,15 +192,79 @@ vec3 eawr_fog_attenuation() {
         const std::size_t vertex = shader.find("void fragment() {");
         shader.insert(vertex, "void vertex() {\n    eawr_fog_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n}\n");
     }
+    return shader;
+}
+
+} // namespace
+
+std::string with_map_fog(std::string shader, const bool live) {
+    shader = with_map_fog_inputs(std::move(shader), live);
     const std::size_t albedo = shader.find("    ALBEDO = ");
     const std::size_t statement_end = shader.find(';', albedo);
     shader.insert(statement_end, " * eawr_fog_attenuation()");
     return shader;
 }
 
-std::string terrain_shader(const bool lit) {
+std::string ground_with_fogs(const GodotRenderer& renderer, std::string shader, const bool map_fog, const bool live) {
+    auto faded = distance_fog_source::fogged(shader, renderer.fog_curve("TerrainRenderBump.fx"));
+    if (!faded) return map_fog ? with_map_fog(std::move(shader), live) : shader;
+    const auto sight_curve = renderer.fog_curve("TerrainFogOfWar.fx");
+    if (!map_fog) {
+        // A picture without a fog-of-war grid is ground in full sight: the pass multiplies by white there and still fades.
+        auto seen = distance_fog_source::with_fogged_multiply(*faded, "vec3(1.0)", sight_curve);
+        return seen ? std::move(*seen) : std::move(*faded);
+    }
+    auto both = distance_fog_source::with_fogged_multiply(with_map_fog_inputs(*faded, live), "eawr_fog_attenuation()", sight_curve);
+    return both ? std::move(*both) : with_map_fog(std::move(shader), live);
+}
+
+std::string water_with_fogs(const GodotRenderer& renderer, std::string shader, const std::string_view effect,
+    const bool map_fog, const bool live) {
+    // The picture of the ground that the water shows already holds the fog of war.
+    constexpr std::string_view sight = "EAWR_GROUND_SIGHT";
+    if (const std::size_t at = shader.find(sight); at != std::string::npos) {
+        shader.replace(at, sight.size(), map_fog ? "max(eawr_fog_attenuation(), vec3(0.02))" : "vec3(1.0)");
+    }
+    if (map_fog) shader = with_map_fog(std::move(shader), live);
+    if (effect.empty()) return shader;
+    // LWD-26: the plane's own programs are cut at 1 when the finished colour is written: after the clouds and the fog of war,
+    // before the distance fog.
+    if (shader.find("uniform float eawr_water_time") != std::string::npos) {
+        constexpr std::string_view written = "    ALBEDO = ";
+        if (const std::size_t at = shader.find(written); at != std::string::npos) {
+            shader.insert(shader.find(';', at), ", vec3(0.0), vec3(1.0))");
+            shader.insert(at + written.size(), "clamp(");
+        }
+    }
+    auto faded = distance_fog_source::fogged(shader, renderer.fog_curve(effect));
+    return faded ? std::move(*faded) : shader;
+}
+
+std::string terrain_shader(const bool lit, const bool relief) {
     std::string shader;
-    if (lit) {
+    if (lit && relief) {
+        shader = "shader_type spatial;\nrender_mode ambient_light_disabled, cull_disabled;\n";
+        shader += blend_declarations;
+        shader += relief_functions;
+        shader += R"GODOT(uniform vec3 eawr_shadow_floor = vec3(0.5);
+void vertex() {
+    vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+    eawr_source_position = vec3(world_position.x, -world_position.z, world_position.y);
+    vec3 normal = eawr_corner_normal(ivec2(clamp(round(eawr_source_position.xy / eawr_grid.z), vec2(0.0), eawr_grid.xy - 1.0)));
+    vec4 normal_h = vec4(normal.x, normal.z, -normal.y, 1.0);
+    eawr_fill = vec3(
+        dot(normal_h, eawr_sph_fill_r * normal_h),
+        dot(normal_h, eawr_sph_fill_g * normal_h),
+        dot(normal_h, eawr_sph_fill_b * normal_h));
+}
+void fragment() {
+    ALBEDO = eawr_lit_ground(CAMERA_POSITION_WORLD);
+}
+void light() {
+    DIFFUSE_LIGHT += mix(eawr_shadow_floor, vec3(1.0), ATTENUATION);
+}
+)GODOT";
+    } else if (lit) {
         shader = "shader_type spatial;\nrender_mode ambient_light_disabled, cull_disabled;\n";
         shader += blend_declarations;
         shader += R"GODOT(uniform mat4 eawr_sph_r;
@@ -226,29 +301,185 @@ void fragment() {
 }
 )GODOT";
     }
+    // MCL-01/03: the terrain's cloud shadows, off until its material sets the switch.
+    const auto terms = lit && relief ? cloud_layer_source::Terms::own : cloud_layer_source::Terms::lit_colour;
+    return cloud_layer_source::clouded(shader, terms, true).value_or(shader);
+}
+
+std::string track_shader(const bool lit) {
+    std::string shader = "shader_type spatial;\nrender_mode ";
+    shader += lit ? "ambient_light_disabled" : "unshaded";
+    shader += ", cull_disabled, depth_draw_never, blend_mix;\n";
+    shader += track_uniforms;
+    if (!lit) {
+        shader += "void vertex() {\n";
+        shader += track_position;
+        shader += "}\nvoid fragment() {\n";
+        shader += track_texel;
+        shader += "    ALBEDO = texel.rgb;\n    ALPHA = texel.a * COLOR.a;\n}\n";
+        return shader;
+    }
+    // TT-07: both terms are made per vertex and held to 0..1; the texel times the light is doubled, the sun's highlight
+    // added. The highlight strength 0.15 is the effect file's own parameter default, which the engine leaves alone.
+    shader += R"GODOT(uniform mat4 eawr_sph_r;
+uniform mat4 eawr_sph_g;
+uniform mat4 eawr_sph_b;
+uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
+uniform vec3 eawr_light_specular = vec3(0.0);
+uniform vec3 eawr_shadow_floor = vec3(0.5);
+varying vec3 eawr_track_light;
+varying vec3 eawr_track_highlight;
+void vertex() {
+    vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
+    vec4 normal_h = vec4(normal_world, 1.0);
+    eawr_track_light = clamp(vec3(
+        dot(normal_h, eawr_sph_r * normal_h),
+        dot(normal_h, eawr_sph_g * normal_h),
+        dot(normal_h, eawr_sph_b * normal_h)), vec3(0.0), vec3(1.0));
+    vec3 toward_eye = normalize(CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz);
+    float facing = max(dot(normal_world, normalize(toward_eye + eawr_light_direction)), 0.0);
+    eawr_track_highlight = clamp(pow(facing, 16.0) * 0.15 * eawr_light_specular, vec3(0.0), vec3(1.0));
+)GODOT";
+    shader += track_position;
+    shader += "}\nvoid fragment() {\n";
+    shader += track_texel;
+    shader += R"GODOT(    ALBEDO = min(2.0 * texel.rgb * eawr_track_light + eawr_track_highlight, vec3(1.0));
+    ALPHA = texel.a * COLOR.a;
+}
+void light() {
+    DIFFUSE_LIGHT += mix(eawr_shadow_floor, vec3(1.0), ATTENUATION);
+}
+)GODOT";
     return shader;
 }
 
+namespace {
+
+// The files behind `names`, each read once, up to `threads` at a time. Nothing for an empty name or a file that is not there.
+std::vector<std::optional<assets::Texture>> read_textures(const std::vector<std::string>& names, const TextureLookup& lookup, const unsigned threads) {
+    std::vector<std::optional<assets::Texture>> result(names.size());
+    std::vector<std::exception_ptr> failures(names.size());
+    std::atomic<std::size_t> next{0};
+    const auto work = [&]() noexcept {
+        for (std::size_t index = next.fetch_add(1); index < names.size(); index = next.fetch_add(1)) {
+            try {
+                if (!names[index].empty()) result[index] = lookup(names[index]);
+            } catch (...) {
+                failures[index] = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> helpers;
+    for (std::size_t index = 1; index < std::min<std::size_t>(std::max(1U, threads), names.size()); ++index) {
+        try {
+            helpers.emplace_back(work);
+        } catch (const std::exception&) {
+            break; // no thread, or no memory for one: the caller and the helpers that run read the rest
+        }
+    }
+    work();
+    for (std::thread& helper : helpers) helper.join();
+    for (const std::exception_ptr& failure : failures)
+        if (failure) std::rethrow_exception(failure);
+    return result;
+}
+
+// The relief textures the layers name, each file once, and the index each layer uses. A layer without one, or whose file is
+// missing, takes the flat one (GRL-03).
+std::vector<std::uint8_t> prepare_reliefs(PreparedTerrainBlend& prepared, const terrain::BlendMap& blend,
+    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup, const unsigned image_threads,
+    const GodotRenderer::TextureArrayStorage storage) {
+    std::vector<std::string> names; // in the order of their first layer
+    std::vector<std::size_t> named; // the name of each layer
+    constexpr std::size_t none = std::numeric_limits<std::size_t>::max();
+    for (const terrain::BlendLayer& layer : blend.layers) {
+        if (layer.slot >= materials.size() || !terrain::declared(materials[layer.slot].secondary_texture)) {
+            named.push_back(none);
+            continue;
+        }
+        const std::string name = core::to_lower(*materials[layer.slot].secondary_texture);
+        const auto found = std::find(names.begin(), names.end(), name);
+        named.push_back(static_cast<std::size_t>(found - names.begin()));
+        if (found == names.end()) names.push_back(name);
+    }
+    auto files = read_textures(names, lookup, image_threads);
+    std::vector<assets::Texture> textures;
+    std::vector<std::size_t> index_of_name(names.size(), none);
+    for (std::size_t index = 0; index < files.size(); ++index) {
+        if (!files[index]) continue;
+        index_of_name[index] = textures.size();
+        textures.push_back(std::move(*files[index]));
+    }
+    std::vector<std::uint8_t> index_of;
+    std::size_t flat = none;
+    for (const std::size_t name : named) {
+        std::size_t index = name == none ? none : index_of_name[name];
+        if (index == none) {
+            ++prepared.flat_reliefs;
+            if (flat == none) {
+                auto texture = lookup("Generic_Flat_B.tga");
+                flat = textures.size();
+                textures.push_back(texture ? std::move(*texture) : flat_texture(128, 128, 255));
+            }
+            index = flat;
+        }
+        index_of.push_back(static_cast<std::uint8_t>(index));
+    }
+    std::uint32_t largest = 4;
+    for (const assets::Texture& texture : textures) largest = std::max({largest, texture.width, texture.height});
+    prepared.reliefs = textures.size();
+    prepared.relief_edge = std::min(power_of_two_at_least(largest), 1024U);
+    prepared.relief_images = GodotRenderer::prepare_texture_array(std::move(textures), prepared.relief_edge, image_threads, storage);
+    return index_of;
+}
+
+// One texel per grid sample for eawr_corner_normal: x and y of the normal over the sum of its parts, -1..1 as 16 bits each.
+assets::Texture corner_normal_texture(const std::vector<assets::Vec3f>& normals, const std::uint32_t width, const std::uint32_t height) {
+    assets::Texture texture;
+    texture.width = width;
+    texture.height = height;
+    texture.format = assets::PixelFormat::rgba8;
+    assets::MipLevel mip;
+    mip.width = width;
+    mip.height = height;
+    mip.row_pitch = width * 4;
+    mip.bytes.assign(normals.size() * 4, std::byte{0});
+    for (std::size_t index = 0; index < normals.size(); ++index) {
+        const assets::Vec3f& normal = normals[index];
+        const double sum = std::abs(static_cast<double>(normal.x)) + std::abs(static_cast<double>(normal.y)) + normal.z;
+        put_u16(mip.bytes, index * 4, normal.x / sum * 32767.0 + 32768.0);
+        put_u16(mip.bytes, index * 4 + 2, normal.y / sum * 32767.0 + 32768.0);
+    }
+    texture.mips.push_back(std::move(mip));
+    return texture;
+}
+
+} // namespace
+
 core::Result<PreparedTerrainBlend> prepare_terrain_blend(
     const terrain::BlendMap& blend, const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    const unsigned image_threads) {
+    const unsigned image_threads, const std::vector<assets::Vec3f>& corner_normals, const GodotRenderer::TextureArrayStorage relief_storage) {
     using Result = core::Result<PreparedTerrainBlend>;
-    if (blend.layers.empty() || blend.width < 2 || blend.height < 2
-        || blend.sample_layers.size() != static_cast<std::size_t>(blend.width) * blend.height) {
+    const bool relief = !corner_normals.empty();
+    const std::size_t samples = static_cast<std::size_t>(blend.width) * blend.height;
+    if (blend.layers.empty() || blend.width < 2 || blend.height < 2 || blend.sample_layers.size() != samples
+        || (!corner_normals.empty() && corner_normals.size() != samples)) {
         return Result::failure(fail("EAWR-TERRAIN-0004", "terrain blend map is empty or inconsistent").error());
     }
     PreparedTerrainBlend prepared;
-    auto& layers = prepared.layers;
+    std::vector<std::string> names;
+    for (const terrain::BlendLayer& layer : blend.layers) {
+        const bool named = layer.slot < materials.size() && terrain::declared(materials[layer.slot].primary_texture);
+        names.push_back(named ? *materials[layer.slot].primary_texture : std::string{});
+    }
+    std::vector<assets::Texture> layers;
     layers.reserve(blend.layers.size());
     std::uint32_t largest = 64;
-    for (const terrain::BlendLayer& layer : blend.layers) {
-        std::optional<assets::Texture> texture;
-        if (layer.slot < materials.size() && terrain::declared(materials[layer.slot].primary_texture)) {
-            texture = lookup(*materials[layer.slot].primary_texture);
-        }
+    for (std::optional<assets::Texture>& texture : read_textures(names, lookup, image_threads)) {
         if (!texture) {
             ++prepared.unresolved_layers;
             texture = flat_texture(190, 190, 190);
+            texture->mips.front().bytes[3] = std::byte{0}; // the alpha is the highlight's strength
         } else {
             largest = std::max({largest, texture->width, texture->height});
         }
@@ -257,33 +488,52 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
     const std::uint32_t edge = std::min(power_of_two_at_least(largest), 1024U);
     prepared.edge = edge;
     prepared.layer_count = blend.layers.size();
+    // The layer images (decompress, resize, mip chain) are the seconds of a large terrain: made here, off the renderer's thread,
+    // and before the relief files are read, so the files of both are never in memory together.
+    prepared.images = GodotRenderer::prepare_texture_array(std::move(layers), edge, image_threads);
     prepared.grid = assets::Vec4f{static_cast<float>(blend.width), static_cast<float>(blend.height), blend.cell_spacing, 0.0F};
 
-    assets::Texture& index = prepared.index;
-    index.width = blend.width;
-    index.height = blend.height;
-    index.format = assets::PixelFormat::l8;
-    assets::MipLevel index_mip;
-    index_mip.width = blend.width;
-    index_mip.height = blend.height;
-    index_mip.row_pitch = blend.width;
-    index_mip.bytes.resize(blend.sample_layers.size());
-    std::memcpy(index_mip.bytes.data(), blend.sample_layers.data(), blend.sample_layers.size());
-    index.mips.push_back(std::move(index_mip));
+    // One texel per cell: its layers, lowest first; and in a second block below, the corner bits of layers 0 and 1 in
+    // the first byte and of 2 and 3 in the second (eawr_terrain_albedo).
+    const std::uint32_t cells_x = blend.width - 1, cells_y = blend.height - 1;
+    const std::size_t cell_count = static_cast<std::size_t>(cells_x) * cells_y;
+    assets::Texture& cells = prepared.cells;
+    cells.width = cells_x;
+    cells.height = cells_y * 2;
+    cells.format = assets::PixelFormat::rgba8;
+    assets::MipLevel cells_mip;
+    cells_mip.width = cells.width;
+    cells_mip.height = cells.height;
+    cells_mip.row_pitch = cells.width * 4;
+    cells_mip.bytes.assign(cell_count * 2 * 4, std::byte{0});
+    for (std::uint32_t row = 0; row < cells_y; ++row) {
+        for (std::uint32_t column = 0; column < cells_x; ++column) {
+            const terrain::CellLayers cell = terrain::table_layers(blend, column, row);
+            const std::size_t texel = (static_cast<std::size_t>(row) * cells_x + column) * 4;
+            for (std::size_t layer = 0; layer < cell.count; ++layer) {
+                cells_mip.bytes[texel + layer] = std::byte{cell.layer[layer]};
+                cells_mip.bytes[cell_count * 4 + texel + layer / 2] |= std::byte{cell.corners[layer]} << (layer % 2 * 4);
+            }
+        }
+    }
+    cells.mips.push_back(std::move(cells_mip));
 
+    const std::vector<std::uint8_t> relief_of = relief
+        ? prepare_reliefs(prepared, blend, materials, lookup, image_threads, relief_storage) : std::vector<std::uint8_t>{};
+    if (relief) prepared.corner_normals = corner_normal_texture(corner_normals, blend.width, blend.height);
     // Row 0: tile size x16 and rotation as two 16-bit values; row 1: tilt as
     // a 16-bit value; row 2: tint. Both angles are wrapped into [0, 2pi). The
     // adapter decodes them with texelFetch (eawr_u16) and rebuilds
     // terrain::retail_texgen from them.
     assets::Texture& params = prepared.params;
     params.width = static_cast<std::uint32_t>(blend.layers.size());
-    params.height = 3;
+    params.height = relief ? 5 : 3;
     params.format = assets::PixelFormat::rgba8;
     assets::MipLevel params_mip;
     params_mip.width = params.width;
-    params_mip.height = 3;
+    params_mip.height = params.height;
     params_mip.row_pitch = params.width * 4;
-    params_mip.bytes.assign(static_cast<std::size_t>(params.width) * 3 * 4, std::byte{0});
+    params_mip.bytes.assign(static_cast<std::size_t>(params.width) * params.height * 4, std::byte{0});
     constexpr double two_pi = 6.283185307179586;
     const auto wrapped = [](const float angle) {
         const double turn = std::isfinite(angle) ? std::fmod(static_cast<double>(angle), two_pi) : 0.0;
@@ -305,23 +555,30 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
         params_mip.bytes[row2 + 1] = channel(mapping.tint.y);
         params_mip.bytes[row2 + 2] = channel(mapping.tint.z);
         params_mip.bytes[row2 + 3] = std::byte{255};
+        if (!relief) continue;
+        // Row 3: which relief texture, and the side V lies on; row 4: the highlight's colour.
+        const std::size_t row3 = (static_cast<std::size_t>(params.width) * 3 + layer) * 4;
+        const std::size_t row4 = (static_cast<std::size_t>(params.width) * 4 + layer) * 4;
+        params_mip.bytes[row3] = std::byte{relief_of[layer]};
+        params_mip.bytes[row3 + 1] = std::cos(mapping.tilt) < 0.0F ? std::byte{255} : std::byte{0};
+        const assets::Vec3f& highlight = blend.layers[layer].highlight;
+        params_mip.bytes[row4] = channel(highlight.x);
+        params_mip.bytes[row4 + 1] = channel(highlight.y);
+        params_mip.bytes[row4 + 2] = channel(highlight.z);
     }
     params.mips.push_back(std::move(params_mip));
-
-    // The layer images (decompress, resize, mip chain) are the seconds of a large terrain: made here, off the renderer's thread.
-    prepared.images = GodotRenderer::prepare_texture_array(prepared.layers, edge, image_threads);
     return Result::success(std::move(prepared));
 }
 
 core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
-    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report) {
+    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report, const GodotRenderer::PairRefusal refusal) {
     using Result = core::Result<std::vector<MaterialBinding>>;
     report.unresolved_layers += prepared.unresolved_layers;
-    if (auto registered = renderer.register_prepared_texture_array("terrain-layers", prepared.images, prepared.layers, prepared.edge);
-        !registered) {
+    if (auto registered = renderer.register_prepared_texture_array("terrain-layers", prepared.images); !registered) {
         return Result::failure(registered.error());
     }
-    if (auto registered = renderer.register_shared_texture("terrain-layer-index", prepared.index); !registered) {
+    prepared.images.reset(); // the engine has its own copy
+    if (auto registered = renderer.register_shared_texture("terrain-cell-layers", prepared.cells); !registered) {
         return Result::failure(registered.error());
     }
     if (auto registered = renderer.register_shared_texture("terrain-layer-params", prepared.params); !registered) {
@@ -329,21 +586,39 @@ core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
     }
     report.layers = prepared.layer_count;
     report.layer_edge = prepared.edge;
-    return Result::success({
+    std::vector<MaterialBinding> bindings{
         {"eawr_layers", std::string{"shared:terrain-layers"}},
-        {"eawr_layer_index", std::string{"shared:terrain-layer-index"}},
+        {"eawr_cell_layers", std::string{"shared:terrain-cell-layers"}},
         {"eawr_layer_params", std::string{"shared:terrain-layer-params"}},
         {"eawr_grid", prepared.grid},
-    });
+    };
+    if (prepared.reliefs != 0) {
+        const bool blocks = GodotRenderer::texture_array_storage(*prepared.relief_images) == GodotRenderer::TextureArrayStorage::blocks;
+        const auto registered = renderer.register_shared_pair("terrain-reliefs", prepared.relief_images,
+            "terrain-corner-normals", prepared.corner_normals, refusal);
+        prepared.relief_images.reset();
+        if (!registered) {
+            report.relief_refused = registered.error().message;
+            return Result::success(std::move(bindings));
+        }
+        bindings.push_back({"eawr_reliefs", std::string{"shared:terrain-reliefs"}});
+        bindings.push_back({"eawr_corner_normals", std::string{"shared:terrain-corner-normals"}});
+        report.reliefs = prepared.reliefs;
+        report.relief_edge = prepared.relief_edge;
+        report.flat_reliefs = prepared.flat_reliefs;
+        report.relief_blocks = blocks;
+    }
+    return Result::success(std::move(bindings));
 }
 
 core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     GodotRenderer& renderer, const terrain::BlendMap& blend,
-    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    TerrainBlendReport& report) {
-    auto prepared = prepare_terrain_blend(blend, materials, lookup, 1);
+    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup, const unsigned image_threads,
+    TerrainBlendReport& report, const std::vector<assets::Vec3f>& corner_normals,
+    const GodotRenderer::TextureArrayStorage relief_storage, const GodotRenderer::PairRefusal refusal) {
+    auto prepared = prepare_terrain_blend(blend, materials, lookup, image_threads, corner_normals, relief_storage);
     if (!prepared) return core::Result<std::vector<MaterialBinding>>::failure(prepared.error());
-    return register_prepared_terrain_blend(renderer, prepared.value(), report);
+    return register_prepared_terrain_blend(renderer, prepared.value(), report, refusal);
 }
 
 std::optional<assets::Vec3f> toward_sun(const assets::EnvironmentDescriptor& environment) {
@@ -364,6 +639,23 @@ std::optional<assets::Vec3f> toward_sun(const assets::EnvironmentDescriptor& env
     if (!heading || !elevation) return std::nullopt;
     return assets::Vec3f{std::sin(*heading) * std::cos(*elevation),
                          -std::cos(*heading) * std::cos(*elevation), std::sin(*elevation)};
+}
+
+assets::Vec3f sky_background(const assets::EnvironmentDescriptor& environment) {
+    assets::Vec3f result{0.3F, 0.3F, 1.0F};
+    for (const assets::RawField& field : environment.fields) {
+        if (field.id != 0x15 || field.bytes.size() != 12) continue;
+        std::array<float, 3> value{};
+        for (std::size_t part = 0; part < 3; ++part) {
+            std::uint32_t raw{};
+            for (std::size_t index = 0; index < 4; ++index) {
+                raw |= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(field.bytes[part * 4 + index])) << (8U * index);
+            }
+            std::memcpy(&value[part], &raw, sizeof(raw));
+        }
+        if (std::isfinite(value[0]) && std::isfinite(value[1]) && std::isfinite(value[2])) result = {value[0], value[1], value[2]};
+    }
+    return result;
 }
 
 namespace {
@@ -393,6 +685,8 @@ namespace {
                         "    vec4 far_a = INV_PROJECTION_MATRIX * vec4(0.0, 0.0, 1.0, 1.0);\n"
                         "    vec4 far_b = INV_PROJECTION_MATRIX * vec4(0.0, 0.0, 0.0, 1.0);\n"
                         "    float far_distance = max(abs(far_a.z / far_a.w), abs(far_b.z / far_b.w));\n"
+                        // LWD-25, as in dome_shader: the cameras of the sky cube see the dome without the quarter turn.
+                        "    if (CAMERA_VISIBLE_LAYERS == 524288u) VERTEX = vec3(-VERTEX.z, VERTEX.y, VERTEX.x);\n"
                         "    VERTEX = mat3(VIEW_MATRIX) * (normalize(VERTEX) * far_distance * eawr_sky.x);\n")
         && replace_once("void fragment() {\n",
                         "void fragment() {\n"
@@ -471,43 +765,71 @@ core::Result<SkyComposition> compose_sky(
             std::vector<MaterialBinding> bindings{{"eawr_diffuse", std::string{"asset"}}};
             std::string program;
             RenderPass pass = RenderPass::opaque;
-            bool additive_priority = false;
+            std::int32_t priority = sky_dome_priority;
             const space::MeshGlossMaterial* gloss = sun_bone ? nullptr : gloss_material(mesh_index, submesh_index);
             const space::SceneSurface* additive = sun_bone ? nullptr : additive_surface(mesh_index, submesh_index);
-            if ((ieq(submesh.shader, "Skydome.fx") || gloss != nullptr || additive != nullptr) && !sun_bone) {
+            if ((assets::same_effect(submesh.shader, "Skydome.fx") || gloss != nullptr || additive != nullptr) && !sun_bone) {
                 const assets::Vec3f centre = rigid_point(*placed, {0.0F, 0.0F, 0.0F});
+                const bool skydome_effect = assets::same_effect(submesh.shader, "Skydome.fx");
+                // LSD-07: a sky is an ordinary map object, so its model gets the fixed quarter turn of R-ROT-01.
+                const auto turned = [&](const assets::Vec3f vector, const assets::Vec3f origin) {
+                    const assets::Vec3f world = rigid_point(*placed, vector);
+                    return assets::Vec3f{origin.y - world.y, world.x - origin.x, world.z - origin.z};
+                };
+                // The cloud weight (vertex alpha) of the lowest authored vertex.
+                float lowest = std::numeric_limits<float>::max();
+                float lowest_alpha = 1.0F;
                 for (const assets::Vertex& vertex : submesh.vertices) {
                     assets::Vertex baked = vertex;
-                    const assets::Vec3f world = rigid_point(*placed, vertex.position);
-                    const assets::Vec3f direction = normalized({world.x - centre.x, world.y - centre.y,
-                                                                world.z - centre.z});
+                    // LSD-08: the eye stands at the model's origin. The stock domes hang on a raised bone, and that height
+                    // puts their cloud fade above the horizon.
+                    const assets::Vec3f direction = normalized(turned(vertex.position, {0.0F, 0.0F, 0.0F}));
                     baked.position = {direction.x * far_out, direction.y * far_out, direction.z * far_out};
                     baked.normal = {-direction.x, -direction.y, -direction.z};
+                    if (skydome_effect) {
+                        // LSD-03: the light reads the authored normal, turned like the dome.
+                        const assets::Vec3f normal = turned(vertex.normal, centre);
+                        if (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z > 1.0e-6F) {
+                            baked.normal = normalized(normal);
+                        }
+                    }
+                    if (direction.z < lowest) {
+                        lowest = direction.z;
+                        lowest_alpha = vertex.color.w;
+                    }
                     surface.vertices.push_back(baked);
                 }
-                // Authored ground skies are upper domes. An overview eye
+                // Authored ground skies are open below. An overview eye
                 // looks down through their open underside; mirror the mesh so
                 // the terrain's surroundings use the same sky instead of the
                 // viewport clear colour. Keep the source UVs at the join.
+                // LSD-05: the stock domes have a skirt that reaches about 21
+                // degrees below the horizon, so the mirrored fill is drawn
+                // first and the authored surface covers it wherever it exists.
+                // The fill carries the clouds of the dome's lower edge.
                 if (surface.vertices.size() * 2 <= std::numeric_limits<std::uint16_t>::max()) {
                     const auto count = static_cast<std::uint16_t>(surface.vertices.size());
                     for (std::uint16_t index = 0; index < count; ++index) {
                         assets::Vertex lower = surface.vertices[index];
                         lower.position.z = -lower.position.z;
                         lower.normal.z = -lower.normal.z;
+                        if (skydome_effect) lower.color.w *= lowest_alpha;
                         surface.vertices.push_back(lower);
                     }
-                    const auto triangles = surface.indices.size();
-                    for (std::size_t index = 0; index + 2 < triangles; index += 3) {
-                        surface.indices.push_back(static_cast<std::uint16_t>(surface.indices[index] + count));
-                        surface.indices.push_back(static_cast<std::uint16_t>(surface.indices[index + 2] + count));
-                        surface.indices.push_back(static_cast<std::uint16_t>(surface.indices[index + 1] + count));
+                    const std::vector<std::uint16_t> authored = std::move(surface.indices);
+                    surface.indices.clear();
+                    surface.indices.reserve(authored.size() * 2);
+                    for (std::size_t index = 0; index + 2 < authored.size(); index += 3) {
+                        surface.indices.push_back(static_cast<std::uint16_t>(authored[index] + count));
+                        surface.indices.push_back(static_cast<std::uint16_t>(authored[index + 2] + count));
+                        surface.indices.push_back(static_cast<std::uint16_t>(authored[index + 1] + count));
                     }
+                    surface.indices.insert(surface.indices.end(), authored.begin(), authored.end());
                 }
                 if (additive != nullptr) {
                     // The space route's additive policy (sky_additive.hpp): the authored Color and
                     // UVScrollRate with the declared TIME and LIGHT_SCALE inputs, ONE/ONE rgb, no depth
-                    // write. It draws after the opaque domes (render priority above theirs).
+                    // write. It draws after the opaque domes (LSD-09).
                     const auto name = texture_parameter(submesh, "BaseTexture");
                     std::optional<assets::Texture> texture;
                     if (name) texture = lookup(*name);
@@ -525,20 +847,23 @@ core::Result<SkyComposition> compose_sky(
                                                                    space::meshadditive_default_inputs());
                     bindings.push_back({"eawr_sky", assets::Vec4f{inputs.dome_fraction, 1.0F, 0.0F, 0.0F}});
                     pass = RenderPass::transparent;
-                    additive_priority = true;
+                    priority = sky_additive_priority;
                     ++result.dome_surfaces;
                 } else {
                     if (const auto name = texture_parameter(submesh, "BaseTexture")) {
                         if (auto texture = lookup(*name)) own = std::move(*texture);
                     }
-                    float cloud_scale = 1.0F;
-                    if (const auto* scale = parameter(submesh, "CloudScale")) {
-                        if (const auto* value = std::get_if<float>(&scale->value); value && std::isfinite(*value)) {
-                            cloud_scale = *value;
-                        }
-                    }
+                    // Unauthored values take the effect's own defaults (LSD-01).
+                    const auto scalar = [&submesh](const std::string_view name, const float unset) {
+                        const auto* found = parameter(submesh, name);
+                        const auto* value = found == nullptr ? nullptr : std::get_if<float>(&found->value);
+                        return value != nullptr && std::isfinite(*value) ? *value : unset;
+                    };
+                    const float cloud_scale = scalar("CloudScale", 0.0025F);
+                    const float cloud_scroll = scalar("CloudScrollRate", 0.0025F);
                     float has_cloud = 0.0F;
-                    if (const auto name = texture_parameter(submesh, "CloudTexture")) {
+                    const auto cloud_name = texture_parameter(submesh, "CloudTexture");
+                    if (const auto& name = cloud_name) {
                         auto found = cloud_names.find(*name);
                         if (found == cloud_names.end()) {
                             if (auto texture = lookup(*name)) {
@@ -552,6 +877,8 @@ core::Result<SkyComposition> compose_sky(
                         if (found != cloud_names.end()) {
                             bindings.push_back({"eawr_clouds", "shared:" + found->second});
                             has_cloud = 1.0F;
+                        } else {
+                            result.skipped.push_back(label + ": cloud layer " + *name + " did not resolve; base layer only");
                         }
                     }
                     if (has_cloud == 0.0F) {
@@ -569,22 +896,30 @@ core::Result<SkyComposition> compose_sky(
                         }
                         bindings.push_back({"eawr_clouds", std::string{"shared:sky-cloud-none"}});
                     }
-                    bindings.push_back({"eawr_sky", assets::Vec4f{inputs.dome_fraction, cloud_scale, 0.0F, has_cloud}});
-                    // Skydome.fx draws its base texture as stored. A MeshGloss-family
-                    // dome (the star tiles) is tinted by the space route's unlit
-                    // policy, 2 * Emissive.rgb on the linear texel; the w flag turns
-                    // that on.
-                    assets::Vec4f tint{1.0F, 1.0F, 1.0F, 0.0F};
-                    if (gloss != nullptr) {
-                        const assets::Vec3f gain = space::unlit_meshgloss_gain(*gloss);
-                        tint = {gain.x, gain.y, gain.z, 1.0F};
+                    bindings.push_back({"eawr_sky", assets::Vec4f{inputs.dome_fraction, cloud_scale, cloud_scroll, has_cloud}});
+                    // A Skydome.fx surface that names a CloudTexture takes the vertex light;
+                    // one that names none draws its base texture as stored (LSD-06).
+                    assets::Vec4f emissive{0.0F, 0.0F, 0.0F, skydome_effect && cloud_name ? 1.0F : 0.0F};
+                    if (const auto* value = parameter(submesh, "Emissive"); value != nullptr && skydome_effect) {
+                        if (const auto* v4 = std::get_if<assets::Vec4f>(&value->value)) emissive = {v4->x, v4->y, v4->z, emissive.w};
+                        else if (const auto* v3 = std::get_if<assets::Vec3f>(&value->value)) emissive = {v3->x, v3->y, v3->z, emissive.w};
                     }
+                    bindings.push_back({"eawr_sky_emissive", emissive});
+                    bindings.push_back({"eawr_effect_time", 0.0F});
+                    // The clouds move only when both values are set; a still sky needs no clock.
+                    if (has_cloud != 0.0F && cloud_scale != 0.0F && cloud_scroll != 0.0F) {
+                        result.scrolling_assets.push_back(next_asset);
+                    }
+                    // A MeshGloss-family dome (the star tiles) is tinted by the space route's unlit
+                    // policy, 2 * Emissive.rgb on the stored texel (MGL-07).
+                    const assets::Vec3f tint
+                        = gloss != nullptr ? space::unlit_meshgloss_gain(*gloss) : assets::Vec3f{1.0F, 1.0F, 1.0F};
                     bindings.push_back({"eawr_sky_tint", tint});
                     program = std::string(dome_shader);
                     pass = RenderPass::transparent;
                     ++result.dome_surfaces;
                 }
-            } else if (ieq(submesh.shader, "MeshAdditive.fx") && sun_bone) {
+            } else if (assets::same_effect(submesh.shader, "MeshAdditive.fx") && sun_bone) {
                 if (!inputs.toward_sun) {
                     skip("no environment light 0 direction for the sun");
                     continue;
@@ -641,6 +976,7 @@ core::Result<SkyComposition> compose_sky(
                 bindings.push_back({"eawr_sun_limit", inputs.dome_fraction * 0.95F});
                 program = std::string(sun_shader);
                 pass = RenderPass::transparent;
+                priority = sky_additive_priority; // added onto the dome (LSD-09)
                 ++result.sun_surfaces;
             } else {
                 std::string why = sun_bone ? "mode-7 bone without a MeshAdditive surface" : "shader has no sky adapter";
@@ -663,59 +999,177 @@ core::Result<SkyComposition> compose_sky(
                 .technique = {},
                 .pass_name = {},
                 .bindings = std::move(bindings),
+                .own_program_only = true, // the dome's vertices are made for dome_shader: directions, turned and mirrored
             };
             if (auto uploaded = renderer.upload(next_asset, upload, own, material); !uploaded) {
                 return Result::failure(uploaded.error());
             }
             // A dome that encloses the scene must not shadow it.
             renderer.set_casts_shadows(next_asset, false);
-            if (additive_priority) {
-                // Additive layers add onto the sky behind them: after the opaque domes (default priority 0).
-                if (auto ordered = renderer.set_material_priority(next_asset, 1); !ordered) {
-                    return Result::failure(ordered.error());
-                }
-            }
+            if (auto ordered = renderer.set_material_priority(next_asset, priority); !ordered) return Result::failure(ordered.error());
             instances.push_back({next_entity++, next_asset++, identity()});
         }
     }
     return Result::success(std::move(result));
 }
 
+std::optional<WaterLook> parse_water_look(const std::string_view text) noexcept {
+    for (const WaterLook look : {WaterLook::standard, WaterLook::stand_in, WaterLook::none, WaterLook::soft_shore, WaterLook::waves}) {
+        if (text == water_look_name(look)) return look;
+    }
+    return std::nullopt;
+}
+
+std::string_view water_look_name(const WaterLook look) noexcept {
+    switch (look) {
+    case WaterLook::standard: return "standard";
+    case WaterLook::none: return "none";
+    case WaterLook::soft_shore: return "0";
+    case WaterLook::waves: return "1";
+    case WaterLook::stand_in: break;
+    }
+    return "stand-in";
+}
+
+namespace {
+
+struct WaterMaterial final {
+    std::string program;
+    assets::Texture texture;
+    std::vector<MaterialBinding> bindings;
+    std::vector<GodotRenderer::BindingTexture> textures;
+};
+
+[[nodiscard]] assets::Vec4f rows_of(const terrain::ScrollRows& rows) {
+    return {rows.u[0], rows.u[1], rows.v[0], rows.v[1]};
+}
+
+// The material of the plane at its own steps: LWD-20 for water, LWD-21 for ice, LWD-22 for lava.
+[[nodiscard]] WaterMaterial water_material(const terrain::WaterPlane& plane, const TextureLookup& lookup, const float time,
+    const WaterLook look, const assets::Vec3f sky_colour) {
+    // R-18: a texture without a name is white.
+    const auto texture = [&lookup](const std::string& name) {
+        auto found = name.empty() ? std::optional<assets::Texture>{} : lookup(name);
+        return found ? std::move(*found) : flat_texture(255, 255, 255);
+    };
+    const bool lava = plane.family == 2;
+    const bool ice = plane.family == 3;
+    const bool waves = !lava && !ice && look == WaterLook::waves;
+    const terrain::ScrollRows first = terrain::scroll_rows(plane.scrolls[0]);
+    const terrain::ScrollRows second = terrain::scroll_rows(plane.scrolls[1]);
+    WaterMaterial result;
+    result.program = "shader_type spatial;\nrender_mode unshaded, cull_disabled, depth_draw_always, blend_mix;\n";
+    result.program += "uniform sampler2D eawr_diffuse : filter_linear_mipmap, repeat_enable;\nuniform vec4 eawr_water_color = vec4(1.0);";
+    result.program += water_scroll;
+    result.program += source_direction;
+    if (lava || ice) result.program += water_light_uniforms;
+    if (ice || waves) {
+        constexpr std::string_view marker = "@SKY_CUBE_UV@";
+        std::string sky(water_sky);
+        result.program += sky.replace(sky.find(marker), marker.size(), legacy::sky_cube::glsl_lookup);
+    }
+    result.program += lava ? lava_water : ice ? ice_water : waves ? waves_water : soft_shore_water;
+    result.bindings = {{"eawr_water_color", assets::Vec4f{plane.color.x, plane.color.y, plane.color.z, plane.alpha}},
+        {"eawr_scroll_a_rows", rows_of(first)}, {"eawr_scroll_b_rows", rows_of(second)},
+        {"eawr_scroll_speeds", assets::Vec4f{first.per_second[0], first.per_second[1], second.per_second[0], second.per_second[1]}},
+        {"eawr_water_time", time}};
+    if (ice || waves) result.bindings.push_back({"eawr_sky_background", sky_colour});
+    const auto extra = [&result, &texture](const char* name, const std::string& file) {
+        result.bindings.push_back({name, std::string{"asset"}});
+        result.textures.push_back({name, texture(file)});
+    };
+    if (lava) {
+        result.texture = texture(plane.bump_texture);
+        extra("eawr_crust", plane.base_texture);
+        extra("eawr_crust_bump", plane.third_texture);
+    } else if (ice) {
+        result.texture = texture(plane.bump_texture);
+        extra("eawr_ice_bump", plane.base_texture);
+        result.bindings.push_back({"eawr_mirror_distortion", plane.mirror_distortion});
+    } else if (waves) {
+        // LWD-06: the first record twice, its direction turned by an eighth of a circle to either side.
+        constexpr float eighth = 0.785398163F;
+        terrain::TextureScroll scroll = plane.scrolls[0];
+        scroll.direction = plane.scrolls[0].direction + eighth;
+        const terrain::ScrollRows left = terrain::scroll_rows(scroll);
+        scroll.direction = plane.scrolls[0].direction - eighth;
+        const terrain::ScrollRows right = terrain::scroll_rows(scroll);
+        result.texture = texture(plane.bump_texture);
+        result.bindings.push_back({"eawr_wave_speeds",
+            assets::Vec4f{left.per_second[0], left.per_second[1], right.per_second[0], right.per_second[1]}});
+        result.bindings.push_back({"eawr_mirror_share", plane.mirror_share});
+        result.bindings.push_back({"eawr_below_distortion", plane.below_distortion});
+    } else {
+        result.texture = texture(plane.base_texture);
+    }
+    return result;
+}
+
+} // namespace
+
 core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
-    std::vector<sim::RenderInstance>& instances, const float flow_time, const bool flow_animate,
-    const bool diagnostic_fog, const std::optional<assets::Vec3f> live_fog) {
+    std::vector<sim::RenderInstance>& instances, const bool lit, const float flow_time, const bool flow_animate,
+    const bool diagnostic_fog, const std::optional<assets::Vec3f> live_fog, const lighting::EffectCloudReaders* clouds,
+    const WaterLook wanted, const assets::Vec3f sky_colour) {
     using Result = core::Result<WaterComposition>;
     const bool fog = diagnostic_fog || live_fog.has_value();
     WaterComposition result;
     result.plane = terrain::water_plane(map);
-    const auto upload = [&](const assets::Model& model, assets::Texture texture, const assets::Vec4f color,
-                            const float bank_fade, const float flow_rate,
-                            const float texture_alpha, const float water_ribbon) -> core::Result<void> {
+    WaterLook look = wanted != WaterLook::standard ? wanted : WaterLook::soft_shore;
+    // R-FOG-09: `effect` picks the distance fog's curve; empty (a track) keeps the program out of that fog.
+    const auto upload = [&](const assets::Model& model, const assets::Texture& texture, std::string program,
+                            const std::string_view effect, std::vector<MaterialBinding> bindings,
+                            const std::int32_t priority,
+                            const std::span<const GodotRenderer::BindingTexture> textures = {}) -> core::Result<void> {
         MaterialDescription material{
             .schema_version = MaterialDescription::current_schema_version,
             .route = MaterialRoute::modern_spatial,
             .pass = RenderPass::transparent,
-            .program = fog ? with_map_fog(std::string(water_shader), live_fog.has_value()) : std::string(water_shader),
+            .program = water_with_fogs(renderer, std::move(program), effect, fog, live_fog.has_value()),
             .technique = {},
             .pass_name = {},
-            .bindings = {{"eawr_diffuse", std::string{"asset"}}, {"eawr_water_color", color},
-                         {"eawr_bank_fade", bank_fade}, {"eawr_flow_rate", flow_rate},
-                         {"eawr_texture_alpha", texture_alpha}, {"eawr_flow_time", flow_time},
-                         {"eawr_flow_animate", flow_animate ? 1.0F : 0.0F},
-                         {"eawr_water_ribbon", water_ribbon}},
+            .bindings = std::move(bindings),
         };
+        material.bindings.push_back({"eawr_diffuse", std::string{"asset"}});
         if (live_fog) material.bindings.push_back({"eawr_land_fog_rgb", *live_fog});
-        if (auto uploaded = renderer.upload(next_asset, model, texture, material); !uploaded) return uploaded;
+        if (auto uploaded = renderer.upload(next_asset, model, texture, material, textures); !uploaded) return uploaded;
         if (fog) {
             if (auto declared = renderer.declare_fog_consumer(next_asset); !declared) return declared;
         }
+        if (auto ordered = renderer.set_material_priority(next_asset, priority); !ordered) return ordered;
         renderer.set_casts_shadows(next_asset, false);
         instances.push_back({next_entity++, next_asset++, identity()});
         return core::Result<void>::success();
     };
-    if (result.plane) {
+    // R-12: the family picks the effect; the mounted file of that effect decides (MCL-08). The original's own does not read them.
+    const auto shaded_by_clouds = [&](std::string& program) {
+        if (clouds == nullptr || result.plane->family == 2 || !clouds->reads(water_effect(result.plane->family))) return;
+        // MCL-08: before the fog, reflections and tint included.
+        if (auto darkened = cloud_layer_source::clouded(program, cloud_layer_source::Terms::lit_colour)) program = std::move(*darkened);
+    };
+    if (result.plane && look != WaterLook::stand_in && look != WaterLook::none) {
+        // In the blended pass like the stand-in, ice and lava too (opacity 1): the order with silhouettes, tracks and units stays.
+        const assets::Model model = terrain::water_model(*result.plane, map);
+        if (!model.meshes.empty()) {
+            WaterMaterial water = water_material(*result.plane, lookup, flow_time, look, sky_colour);
+            shaded_by_clouds(water.program);
+            const sim::AssetId asset = next_asset;
+            if (auto uploaded = upload(model, water.texture, std::move(water.program), water_effect(result.plane->family),
+                    std::move(water.bindings), water_priority, water.textures); !uploaded) {
+                // A refused program (a mod's texture, cloud or fog step) must not end the load: the even sheet takes its place.
+                result.refused = core::format_diagnostic(uploaded.error());
+                look = WaterLook::stand_in;
+                next_asset = asset + 1;
+            } else {
+                result.clock_asset = asset;
+                result.plane_drawn = true;
+            }
+        }
+    }
+    result.look = look;
+    if (result.plane && look == WaterLook::stand_in) {
         const terrain::WaterPlane& plane = *result.plane;
         // One quad over the terrain extent plus a margin, at the authored
         // height; the base texture repeats every 256 units.
@@ -743,41 +1197,48 @@ core::Result<WaterComposition> compose_water(
         water_mesh.visible = true;
         water_mesh.submeshes.push_back(std::move(surface));
         model.meshes.push_back(std::move(water_mesh));
+        // LWD-24: ground does not hide the sheet where it has holes, so there it lies only where the original's water is seen.
+        if (map.terrain && terrain::has_holes(*map.terrain)) model = terrain::water_model(plane, map, true);
         std::optional<assets::Texture> base;
         if (!plane.base_texture.empty()) base = lookup(plane.base_texture);
         // Lava's authored colour is black; its texture carries the look.
         const bool lava = plane.family == 2;
         const assets::Vec4f color = lava ? assets::Vec4f{1.0F, 1.0F, 1.0F, 1.0F}
             : assets::Vec4f{plane.color.x, plane.color.y, plane.color.z, plane.alpha};
-        if (auto uploaded = upload(model, base ? std::move(*base) : flat_texture(40, 60, 80), color,
-                0.0F, 0.0F, 0.0F, 0.0F);
-            !uploaded) {
-            return Result::failure(uploaded.error());
+        std::string program(water_shader);
+        shaded_by_clouds(program);
+        if (!model.meshes.empty()) {
+            if (auto uploaded = upload(model, base ? std::move(*base) : flat_texture(40, 60, 80), std::move(program),
+                    water_effect(plane.family),
+                    {{"eawr_water_color", color}}, water_priority); !uploaded) {
+                return Result::failure(uploaded.error());
+            }
+            result.plane_drawn = true;
         }
-        result.plane_drawn = true;
     }
     const terrain::Rivers authored = terrain::visible_rivers(map);
-    const auto header = terrain::water_header(map);
+    // TT-06, TT-09: no water tint, no cloud shadows and no distance fog on a track.
+    const std::string track_program = track_shader(lit);
     result.rivers_skipped = authored.skipped;
     for (const terrain::TrackPass pass : {terrain::TrackPass::track, terrain::TrackPass::water_decoration}) {
         for (const terrain::River& river : authored.rivers) {
             if (terrain::track_pass(river) != pass) continue;
-            // A modest offset keeps the sheet in front of rough cliff samples at
-            // steep drops; effect strips retain their established placement.
-            const assets::Model model = terrain::river_model(river, 6, river.mode == 5 ? 4.0F : 1.0F);
+            assets::Model model = terrain::river_model(river, map);
+            if (pass == terrain::TrackPass::track) model = terrain::cover_ground(model, river.strip.size(), map);
             if (model.meshes.empty()) {
                 ++result.rivers_skipped;
                 continue;
             }
             std::optional<assets::Texture> texture;
             if (!river.texture.empty()) texture = lookup(river.texture);
-            const bool water_ribbon = pass == terrain::TrackPass::water_decoration || river.mode == 5;
-            const assets::Vec4f color = water_ribbon && header
-                ? assets::Vec4f{header->color.x, header->color.y, header->color.z, header->alpha}
-                : assets::Vec4f{1.0F, 1.0F, 1.0F, 0.85F};
-            if (auto uploaded = upload(model, texture ? std::move(*texture) : flat_texture(70, 90, 100),
-                    color, 1.0F, water_ribbon ? river.flow : 0.0F,
-                    water_ribbon ? 1.0F : 0.0F, water_ribbon ? 1.0F : 0.0F); !uploaded) {
+            if (auto uploaded = upload(model, texture ? std::move(*texture) : flat_texture(70, 90, 100), track_program, {},
+                    {{"eawr_track_flow", assets::Vec4f{river.flow, river.cross_flow,
+                         river.clamp_along ? 1.0F : 0.0F, river.clamp_across ? 1.0F : 0.0F}},
+                     {"eawr_flow_time", flow_time}, {"eawr_flow_animate", flow_animate ? 1.0F : 0.0F},
+                     // TT-08: only the track pass moves its near plane.
+                     {"eawr_track_near_shift", pass == terrain::TrackPass::track ? 0.3F : 0.0F},
+                     {"eawr_track_cover_scale", terrain::track_cover_scale}},
+                    pass == terrain::TrackPass::track ? ground_track_priority : water_track_priority); !uploaded) {
                 return Result::failure(uploaded.error());
             }
             ++result.rivers_drawn;
@@ -787,8 +1248,11 @@ core::Result<WaterComposition> compose_water(
     }
     if (result.plane_drawn || result.rivers_drawn != 0) {
         result.status = "approximate";
-        result.cause = "no TerrainWater technique is translated: the plane uses the header colour and alpha; "
-                       "water decorations and mode-5 ribbons use the header tint, texture alpha and authored flow scroll";
+        result.cause = (result.refused.empty() ? std::string{} : "the plane's own program was refused (" + result.refused + "); ")
+            + std::string(result.clock_asset
+            ? "the plane draws a cheaper step of the original's rules, without a mirror picture; "
+            : "no TerrainWater technique is translated: the plane uses the header colour and alpha; ")
+            + "terrain tracks use their authored strip, opacity and flow under the map's lights";
     } else {
         result.status = "absent";
         result.cause = result.rivers_skipped != 0

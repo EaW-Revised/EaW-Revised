@@ -25,6 +25,9 @@ ALLOWED = {
     'mesh_get_surface_count': {'renderer_fog.cpp': 1, 'renderer_instances.cpp': 1, 'renderer_materials.cpp': 2},
     'get_shader_parameter_list': {'shader_parameter_list.hpp': 1},
     'global_shader_parameter_get_list': {},
+    'get_video_adapter_name': {'renderer.cpp': 1},
+    'get_video_adapter_vendor': {'renderer.cpp': 1},
+    'get_video_adapter_api_version': {'renderer.cpp': 1},
 }
 
 STAND_INS = {
@@ -63,6 +66,12 @@ namespace godot {
 struct RenderingServer {
     std::map<std::uint64_t, int> uniforms;   // shader RID -> reflected uniforms (0: the compiler refused it)
     int list_reads{}, surface_queries{};
+    int names{}, vendors{}, versions{};
+    static RenderingServer* get_singleton() { static RenderingServer adapter; return &adapter; }
+    const char* get_current_rendering_method() { return "mobile"; }
+    const char* get_video_adapter_vendor() { ++vendors; return "vendor"; }
+    const char* get_video_adapter_name() { ++names; return "card"; }
+    const char* get_video_adapter_api_version() { ++versions; return "api"; }
     std::vector<std::int32_t> material_surfaces;
     TypedArray<Dictionary> get_shader_parameter_list(const RID& shader) {
         ++list_reads;
@@ -83,14 +92,19 @@ HARNESS = r'''
 
 using godot::RID;
 using godot::RenderingServer;
+struct BackendInfo { std::string engine, rendering_method, adapter_vendor, adapter_name, driver_api; };
+std::string utf8(const char* value) { return value; }
 
 struct GodotRenderer {
     struct Impl {
+        static BackendInfo read_backend_info();
+        __DEVICE_MEMBER__
         struct Resource { RID mesh{7}; RID material{8}; std::int32_t surface_count{}; };
         void set_surface_material(RenderingServer& rendering, const Resource& resource, const RID& material) const;
     };
 };
 
+__DEVICE_READER__
 __SET_SURFACE_MATERIAL__
 
 int main() {
@@ -100,6 +114,16 @@ int main() {
     const auto check = [&](bool pass, const char* name) {
         if (!pass) { std::cerr << name << '\n'; ++failed; }
     };
+    auto& adapter = *RenderingServer::get_singleton();
+    for (int owner = 1; owner <= 2; ++owner) {
+        GodotRenderer::Impl renderer;
+        for (int frame = 0; frame < 162; ++frame) {
+            check(renderer.backend_.adapter_name == "card" && renderer.backend_.adapter_vendor == "vendor"
+                && renderer.backend_.driver_api == "api", "renderer retains the adapter identity");
+        }
+        check(adapter.names == owner && adapter.vendors == owner && adapter.versions == owner,
+            "each renderer reads the adapter once");
+    }
     RenderingServer server;
     server.uniforms = {{1, 4}, {2, 2}, {3, 0}};
     for (int pass = 0; pass < 3; ++pass)
@@ -157,10 +181,38 @@ class RenderSyncQueries(unittest.TestCase):
                     found[path.name] = count
             self.assertEqual(found, allowed, f'{call}: a call waits for the render thread; keep the fact instead')
 
+    def test_a_freed_particle_shader_leaves_the_list_cache(self):
+        # Particle shaders are freed and made again all battle long; a kept list per dead shader would only grow (#10110).
+        text = source('particle_adapter.cpp')
+        for opening, closing, shader in (('std::optional<RID> acquire_shader(', '\n    }\n', 'shader'),
+                                         ('void release_shader(', '\n    }\n', 'found->second.rid')):
+            body = block(text, opening, closing)
+            free = f'free_rid(rendering, {shader});'
+            self.assertEqual(body.count(free), 1, opening)
+            self.assertLess(body.index(f'forget_shader_parameter_list({shader});'), body.index(free), opening)
+
+    def test_every_freed_model_shader_leaves_the_list_cache(self):
+        # The model shaders whose parameter lists the renderer reads: the line before each free drops the list (#10110).
+        frees = {'renderer.cpp': ('shader', 1), 'renderer_fog.cpp': ('consumer.shader', 3),
+                 'renderer_materials.cpp': ('resource.shader', 1), 'renderer_upload.cpp': ('resource.shader', 1)}
+        for name, (shader, count) in frees.items():
+            lines = source(name).splitlines()
+            found = [index for index, line in enumerate(lines)
+                     if re.search(r'free_rid\((?:\*rendering, )?' + re.escape(shader) + r'[,)]', line)]
+            self.assertEqual(len(found), count, name)
+            for index in found:
+                self.assertEqual(lines[index - 1].strip(), f'forget_shader_parameter_list({shader});', name)
+
     def test_counts_against_a_stand_in_server(self):
         toolchain = select_toolchain()
         if toolchain is None:
             self.skipTest('requires C++ compiler')
+        renderer = source('renderer.cpp')
+        reader = block(renderer, 'BackendInfo GodotRenderer::Impl::read_backend_info()', '\n}\n')
+        member = block(source('renderer_internal.hpp'), 'const BackendInfo backend_', ';')
+        self.assertEqual(renderer.count('read_backend_info('), 1)
+        self.assertIn('const BackendInfo& info = backend_;', renderer)
+        self.assertIn('GodotRenderer::backend_info() const { return impl_->backend_; }', renderer)
         swap = block(source('renderer_fog.cpp'), 'void GodotRenderer::Impl::set_surface_material(', '\n}\n')
         numbering = block(source('renderer_mesh_upload.cpp'),
                           '            if (!submesh.vertices.empty() && !submesh.indices.empty()) {', '\n            }\n')
@@ -172,6 +224,7 @@ class RenderSyncQueries(unittest.TestCase):
             program = directory / 'render_sync.cpp'
             executable = directory / ('render_sync.exe' if os.name == 'nt' else 'render_sync')
             program.write_text(HARNESS.replace('__CACHE_HEADER__', (ADAPTER / 'shader_parameter_list.hpp').as_posix())
+                               .replace('__DEVICE_READER__', reader).replace('__DEVICE_MEMBER__', member)
                                .replace('__SET_SURFACE_MATERIAL__', swap).replace('__ADD_SURFACE__', numbering),
                                encoding='utf-8')
             compile_fixture(toolchain, program, executable, (directory, ROOT / 'include'))

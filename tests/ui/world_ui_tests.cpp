@@ -460,6 +460,9 @@ void authored_world_ui() {
         "the land ring's cut-out is the first authored texture");
     expect(!ui::selection_blob_texture(override.value(), "Incomplete") && !ui::selection_blob_texture(override.value(), "missing"),
         "missing material or visible texture remains unresolved");
+    expect(ui::stock_space_ring_texture("SELECTION_EMPIRE_SPACE") == "i_selection_empire"
+        && ui::stock_space_ring_texture("Selection_Rebel_Space") == "i_selection_rebel"
+        && ui::stock_space_ring_texture("Custom") == "i_selection_rebel", "WU-01: the stock rings are the fallback only");
     const auto a = ui::world_ui_settings(stock.value()), b = ui::world_ui_settings(override.value());
     expect(a.diagnostics.empty() && b.diagnostics.empty(), "valid world UI constants accepted");
     expect(a.health_bar_scale == 1500 && b.health_bar_scale == 3000 && b.min_health_bar_scale == 3,
@@ -654,12 +657,59 @@ void candidates() {
     dying.health = 0.05F;
     expect(ui::bar_visibility(dying).health, "a candidate below 10 % shows its health bar");
 
+    // WSU-50 (#830): a ship that is hovered and selected is offered once; a craft only under the pointer.
+    std::array<ui::BattleUnit, 4> picks{};
+    for (auto& pick : picks) {
+        pick.own = pick.controlled = pick.selectable = true;
+        pick.screen = std::array{100.0F, 100.0F};
+    }
+    picks[0].entity = 10;
+    picks[1].entity = 20;
+    picks[2].entity = 30;
+    picks[2].part = 31;
+    picks[3].entity = 40;
+    ui::Selection selected;
+    expect(selected.box(ui::drag_rect({50, 50}, {150, 150}), false, picks), "the box selects every pick");
+    const ui::BarCandidate first{0, 10};
+    const ui::BarCandidate second{1, 20};
+    const ui::BarCandidate craft_pick{2, 31};
+    const ui::BarCandidate last{3, 40};
+    expect(ui::bar_candidates(picks, selected, std::nullopt) == std::vector{first, second, last},
+           "the selection's ships are candidates in pick order; its craft are not");
+    expect(ui::bar_candidates(picks, selected, 1) == std::vector{second, first, last},
+           "a hovered, selected ship is one candidate, not two");
+    expect(ui::bar_candidates(picks, selected, 2) == std::vector{craft_pick, first, second, last},
+           "the craft under the pointer is offered by its own ID");
+    selected.clear();
+    expect(ui::bar_candidates(picks, selected, 3) == std::vector{last}, "a hovered ship needs no selection");
+    expect(ui::bar_candidates(picks, selected, picks.size()).empty(), "a stale hover offers nothing");
+
     // #502 (owner): hovering the squadron icon must not draw a bar over every member craft.
     ui::BarUnit craft;
     craft.has_health = true;
     craft.health = 1.0F;
     craft.squadron_member = true;
     expect(!ui::bar_visibility(craft).health, "an unhovered, unselected squadron craft shows no bar");
+}
+
+// WSU-65 (#769): a hover brightens the unit, or every selectable member of its team.
+void hover_highlight() {
+    std::array<ui::BattleUnit, 5> bodies{};
+    for (std::size_t slot = 0; slot < bodies.size(); ++slot) bodies[slot].entity = 50;
+    bodies[0].entity = 40;
+    bodies[1].part = 51;
+    bodies[2].part = 52;
+    bodies[3].part = 53;
+    bodies[3].selectable = false;
+    bodies[4].entity = 60;
+    bodies[4].part = 61;
+    using Ids = std::vector<sim::EntityId>;
+    expect(ui::hover_highlight_targets(bodies, 0) == Ids{40}, "a ship is highlighted alone");
+    expect(ui::hover_highlight_targets(bodies, 2) == Ids{51, 52}, "a craft highlights its squadron's selectable craft only");
+    expect(ui::hover_highlight_targets(bodies, std::nullopt).empty()
+               && ui::hover_highlight_targets(bodies, bodies.size()).empty(), "no hover highlights nothing");
+    bodies[0].selectable = false;
+    expect(ui::hover_highlight_targets(bodies, 0).empty(), "scenery that cannot be selected is not highlighted");
 }
 
 // WU-25 to WU-27: the combat grid and the dogfight icon layout.
@@ -1175,6 +1225,7 @@ int main() {
     bars();
     authored_world_ui();
     candidates();
+    hover_highlight();
     dogfight_grid();
     stable_icon_grid();
     reticles();

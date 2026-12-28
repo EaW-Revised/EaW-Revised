@@ -12,6 +12,8 @@ struct SpaceRuleReturn {
 };
 [[nodiscard]] core::Result<SpaceRuleReturn> space_rule_return(const sim::tactical::TacticalSetup& setup,
     const units::UnitTables& tables, std::span<const sim::tactical::EconomyView> accounts);
+// GHUD-S88: every player's collected salvage as the battle result keeps it, ascending player ID, zero tallies included.
+[[nodiscard]] std::vector<ReturnedCredits> collected_salvage(std::span<const sim::tactical::PlayerEconomy> ledgers);
 // WGT-33/WGA-52: scene/provider supplies the ordinary template/XML; this binds GC context.
 void configure_space_ai(script::foc::AiSetup& ai, const ConflictRecord& conflict);
 

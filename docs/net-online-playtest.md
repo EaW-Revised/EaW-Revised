@@ -80,8 +80,8 @@ of symmetric NAT, UDP-blocked networks, relay renewal or service-outage behaviou
 ## When it goes wrong
 
 Every tester keeps **`user://logs/godot.log`** and the **`lan-desync/`** directory, if one was
-created. `user://` is the viewer's user-data directory for that profile; use the platform's
-Godot application-data location. Preserve the logs immediately after the failure and before
+created. One match writes at most 8 incident folders and 512 MB there. `user://` is the viewer's
+user-data directory for that profile; use the platform's Godot application-data location. Preserve the logs immediately after the failure and before
 another launch rotates them. Absence of a diagnostic bundle is useful information: report it.
 
 Send the organizer one archive per tester through the agreed private playtest channel. Include

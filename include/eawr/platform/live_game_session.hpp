@@ -66,6 +66,7 @@ struct LiveSaveCampaign {
     bool multiplayer{};
     std::optional<campaign::CampaignCustomOptions> custom{};
     std::vector<std::pair<sim::galactic::PlayerId, std::string>> player_names{};
+    bool this_pc_only{};      // #8876: one player's save of a match that ended; the other players did not agree to it
     friend bool operator==(const LiveSaveCampaign&, const LiveSaveCampaign&) = default;
 };
 struct LiveSaveCampaignSource {
@@ -80,9 +81,15 @@ struct LiveSaveSeating {
     sim::galactic::SeatId seat{};
     std::string name;
 };
+// #8828 D: a multiplayer battle prompt requests the reserved pre-battle autosave only when no agreed save of any kind was
+// committed in the last 20 minutes of play, counted in agreed session ticks (never a clock). 0 saves before every prompt.
+inline constexpr std::uint64_t default_prebattle_autosave_gap_ticks = 20ULL * 60ULL * sim::galactic::galactic_frames_per_second;
+
 struct LiveSaveOptions {
     // UTF-8 filesystem directory, decoded by the save repository.
     std::string directory;
+    // The pre-battle autosave window above, in agreed session ticks; one value for the whole room.
+    std::uint64_t prebattle_autosave_gap_ticks{default_prebattle_autosave_gap_ticks};
     // Snapshot of the mounted chain, copied at session creation.
     mods::ModDescription mounted_mods;
     // Optional thread-safe snapshot of the mounted metadata as background discovery
@@ -108,7 +115,7 @@ struct LiveSaveOutcome {
     LiveSavePhase phase{LiveSavePhase::requested};
     std::optional<core::Diagnostic> diagnostic;
     // #8807: written from this peer's last agreed state after the match ended; the other players did not agree to it, and
-    // it loads as a single-player continuation.
+    // the file says so (LiveSaveCampaign::this_pc_only). It resumes through a multiplayer room like any other save of the match.
     bool local_continuation{};
     bool published_off_capture_thread{};
 };
@@ -534,11 +541,18 @@ public:
             campaign::ScriptRequirement script_requirement{campaign::ScriptRequirement::required};
         };
         std::vector<Entry> entries{};
+        // AB-45: solo campaigns only, the players whose autofire preference is off (GameSession::set_manual_ability_players).
+        // Empty keeps the session's own list: a multiplayer session already holds the agreed one.
+        std::vector<sim::galactic::PlayerId> manual_ability_players{};
         // Opaque engine-owned startup services. Presentation cannot access the owning
         // campaign session; configuration refusal starts no simulation thread.
         std::shared_ptr<const CampaignServiceConfiguration> services{};
         LiveSaveOptions saves{};
         bool await_presentation{};
+        // WST-73: the host plays the story's full-screen movies (START_MOVIE) and the story hears of each end when the host
+        // finishes it (the recorded StoryMovieDone). No step runs while one plays, as in the original, unless another movie's
+        // end started it: the galaxy runs on behind that one. Off, a movie holds nothing and ends in the next step.
+        bool story_movies{};
         // Opt-in recorded solo modal policy; headless captures omit it.
         sim::galactic::SeatId interactive_seat{};
         // Real-time pacing: ticks that may be overdue before the pacer drops the missed wall time
@@ -553,6 +567,10 @@ public:
         // composition on every tick. A step_driver (lockstep, co-op) overrides it to always, as do battle ticks inside the
         // session. tick_hashes() then holds an empty entry per skipped tick and the last one filled from the final state.
         sim::StateHashPolicy state_hash_policy{sim::StateHashPolicy::always};
+        // How many of the newest ticks tick_hashes() keeps (0: every tick since the start, which grows with the session; a run
+        // that compares whole histories needs that). Local diagnostics: neither the state, the replay nor the desync check
+        // reads them.
+        std::size_t tick_hash_history{};
     };
     // The newest tick_cost_history parent steps are kept for the performance overlay.
     static constexpr std::size_t tick_cost_history = 4096;
@@ -596,6 +614,8 @@ public:
     // #8807: give up a save that is still waiting for its barrier (a multiplayer peer is not answering). The outcome becomes
     // failed; a barrier that still runs later saves nothing for this token. False when the token is not waiting.
     bool cancel_save(std::uint64_t token, std::string reason);
+    // #8954: the match has a save barrier open (the players capture or compare the save). False without a lockstep driver.
+    [[nodiscard]] bool save_barrier_open() const;
     // #8889: after a SeatLeave order for the local seat, whether it has gone out to the other seats (or the match no longer
     // sends). The viewer waits on this, for a short bound, before it stops a network match, so a deliberate leave is a
     // quit and not a lost connection. Only meaningful after that SeatLeave was submitted (a lockstep match answers false
@@ -610,6 +630,18 @@ public:
     // Driven mode's upper tick target. A paused galaxy still needs a due command to step.
     void advance_to(std::uint64_t tick);
     [[nodiscard]] bool wait_for(std::uint64_t tick, std::chrono::milliseconds timeout) const;
+    // A campaign's scripts place its start fleets from their services, not at tick zero. A story script's first service is
+    // tick 1; the next comes when more than its ServiceRate has passed (WST-54), so a script with a rate up to 0.2 s (the
+    // story library's) has had both by tick 8.
+    static constexpr std::uint64_t opening_ticks = 8;
+    // Fresh solo real-time start with await_presentation: after staging the initial orders,
+    // let the session run up to the opening boundary while the viewer builds the map.
+    // It parks there (or at an earlier host request) until presentation_ready().
+    void begin_opening();
+    // Solo real-time play: waits for that tick, so that the first picture of the galaxy shows the placed fleets. Gives up at
+    // once when the session needs its host first (a story movie, a battle, a campaign switch) or cannot run by itself. True
+    // when the opening is over.
+    [[nodiscard]] bool wait_for_opening(std::chrono::milliseconds limit) const;
     [[nodiscard]] LiveGameFrame frame() const;
     // WAR-115/121: filter roster/type facts at the observer boundary before presentation.
     [[nodiscard]] LiveGameFrame frame(sim::galactic::SeatId observer) const;
@@ -626,12 +658,22 @@ public:
     [[nodiscard]] LiveGalacticEvents galactic_events_after(std::uint64_t cursor, sim::galactic::SeatId) const;
     // WST-58: the seat's holocron goal requests after `cursor` (0 for all retained).
     [[nodiscard]] LiveStoryPresentations story_presentation_after(std::uint64_t cursor, sim::galactic::SeatId) const;
+    // WST-73, with Options::story_movies: the full-screen movie the host has to play now, until story_movie_finished() is
+    // called with its cursor because it ended, was skipped or cannot be played. The next one follows in the story's order.
+    [[nodiscard]] std::optional<LiveStoryMovie> story_movie() const;
+    void story_movie_finished(std::uint64_t cursor);
+    // True from a movie's end until the step that tells the story has run: the next movie of a chain may still follow, so the host
+    // keeps its black screen. Ask before story_movie().
+    [[nodiscard]] bool story_movie_settling() const;
     // GOL-21: the script particle attachments after `cursor` (the newest retained ones), in a bounded feed of their own so
     // that a script which attaches to every planet cannot push story requests out of theirs.
     [[nodiscard]] LiveParticleAttaches particle_attaches_after(std::uint64_t cursor) const;
     // #5857: true when a STORY_CLICK_GUI event of the loaded plots lists the component (case-insensitive). The HUD
     // raises a GuiClick only for such a component, so a campaign whose plots name no control sends no click command.
     [[nodiscard]] bool story_listens_for_click(std::string_view component) const;
+    // WST-56/68: the extra dialog lines a story event holds as of the last published step (the tokens of Add_Dialog_Text), which
+    // the goals of its dialog show. Empty for an event without any.
+    [[nodiscard]] std::vector<std::string> story_extra_text(std::string_view subplot, std::string_view event) const;
     // docs/ui/tray-lua-api.md: 0 unless a loaded story script names EawrTray_On_Refresh; otherwise a number that changes
     // when this owner starts or recovers a game. The HUD submits one TrayRefresh per value, once its seat is active.
     [[nodiscard]] std::uint64_t tray_refresh_epoch() const noexcept;
@@ -649,7 +691,7 @@ public:
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
     [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);
     void battle_ready(sim::EntityId conflict);
-    // Optional live startup barrier for a validated restored first frame/HUD.
+    // Release the startup barrier after a restore or a fresh solo opening.
     void presentation_ready();
     // Reconcile saved dismissal hints while the startup barrier is still held.
     void reconcile_battle_summary(sim::galactic::SeatId, sim::EntityId acknowledged);
@@ -676,6 +718,9 @@ public:
     [[nodiscard]] std::weak_ptr<const void> lifetime() const noexcept;
     // Joins the simulation thread, idempotently. Last published snapshots remain readable.
     void stop();
+    // stop(), then waits for the AI lane: destroying the session afterwards only joins idle threads and frees memory, so the
+    // caller may do it on another thread (the viewer's campaign switch).
+    void stop_for_retirement();
     // WGS-82/176/177: outer presentation owner supplies its current admission
     // gates. Copies end facts, then joins and releases solo AI/scripts before
     // publishing. Ordinary multiplayer only retains this local quit intent.

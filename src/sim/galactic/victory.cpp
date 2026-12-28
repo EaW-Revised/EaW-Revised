@@ -1,6 +1,7 @@
 #include "eawr/sim/galactic/victory.hpp"
 
 #include "encoding.hpp"
+#include "landed_types.hpp"
 #include "session_impl.hpp"
 #include "native_victory_projection.hpp"
 #include "../replay_internal.hpp"
@@ -30,6 +31,17 @@ bool matches(const std::vector<std::string>& names, std::string_view name) {
 }
 bool active(const VictoryState& s, VictoryKind k, PlayerId id) {
     return std::any_of(s.installed.begin(), s.installed.end(), [&](const auto& row) { return row.kind == k && row.player == id; });
+}
+// WGS-79/WGCH-158: strategic admission ignores the tactical name filter; the tactical obliteration route (WGT-102) also
+// requires the condition's authored leader names, case-insensitively (an empty list adds no filter).
+bool kills_leader(const VictoryState& s, PlayerId actor, PlayerId controller, std::span<const TypeId> landed, bool tactical) {
+    const auto* owner = player(s.context, controller);
+    if (!owner || !owner->planet_leader_type
+        || std::find(landed.begin(), landed.end(), owner->planet_leader_type) == landed.end()) return false;
+    const auto condition = std::find_if(s.installed.begin(), s.installed.end(), [&](const auto& row) {
+        return row.kind == VictoryKind::superweapon_kill_leader && row.player == actor;
+    });
+    return condition != s.installed.end() && (!tactical || matches(condition->parameters.leaders, owner->planet_leader_unit));
 }
 core::Result<bool> yes(bool value) { return core::Result<bool>::success(value); }
 core::Result<bool> partitioned_predicate(const GalacticVictoryCondition& row, const VictoryContext& c,
@@ -308,6 +320,21 @@ bool victory_leader_planet_destruction(VictoryState& s, PlayerId actor, PlayerId
     return register_victory(s, VictoryKind::superweapon_kill_leader, actor, 30, frame);
 }
 
+bool tactical_obliteration_kills_leader(const GalacticSnapshot& snapshot, const PlayerId actor, const PlanetId planet) {
+    const auto* control = snapshot.control();
+    if (!control || !snapshot.victory()) return false;
+    const auto at = std::find_if(control->planets.begin(), control->planets.end(), [&](const auto& row) { return row.planet == planet; });
+    const auto index = static_cast<std::size_t>(at - control->planets.begin());
+    if (index >= control->planets.size() || index >= control->state.size()) return false;
+    const auto actors = snapshot.actor_records();
+    const auto landed = detail::landed_types(*at, snapshot.movement(), [&](const FleetMember& child) {
+        const auto row = std::lower_bound(actors.begin(), actors.end(), child.id,
+            [](const CensusObject& object, const EntityId id) { return object.id < id; });
+        return row == actors.end() || row->id != child.id ? child.type : row->current_type;
+    });
+    return kills_leader(*snapshot.victory(), actor, control->state[index].current_player, landed, true);
+}
+
 core::Result<void> validate_victory(const VictoryState& s) {
     const auto bad = [] { return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "invalid victory monitor state")); };
     if (s.installed.size() > galactic_max_objects || s.queued.size() > galactic_max_objects || s.remaining < 0
@@ -529,19 +556,7 @@ core::Result<bool> GalacticSession::Impl::planet_destruction_victory(PlayerId ac
     auto& impl = *this;
     if (impl.failed) return core::Result<bool>::failure(detail::diagnostic(
         diagnostic_codes::invalid_setup, "planet destruction victory has no live owner"));
-    if (!impl.victory) return yes(false);
-    const auto* owner = player(impl.victory->context, controller);
-    if (!owner || !owner->planet_leader_type || !active(*impl.victory, VictoryKind::superweapon_kill_leader, actor)
-        || std::find(landed.begin(), landed.end(), owner->planet_leader_type) == landed.end()) return yes(false);
-    // WGS-79/WGCH-158: strategic admission ignores the tactical name filter; the tactical obliteration route (WGT-102)
-    // also requires the condition's authored leader names, case-insensitively (an empty list adds no filter).
-    if (tactical) {
-        const auto condition = std::find_if(impl.victory->installed.begin(), impl.victory->installed.end(), [&](const auto& r) {
-            return r.kind == VictoryKind::superweapon_kill_leader && r.player == actor;
-        });
-        if (condition == impl.victory->installed.end() || !matches(condition->parameters.leaders, owner->planet_leader_unit))
-            return yes(false);
-    }
+    if (!impl.victory || !kills_leader(*impl.victory, actor, controller, landed, tactical)) return yes(false);
     // Registration itself is direct: waits still postpone the mature reader.
     if (!register_victory(*impl.victory, VictoryKind::superweapon_kill_leader, actor,
         galactic_frames_per_second, impl.clock.galactic_frame)) return yes(false);
@@ -598,6 +613,7 @@ VictoryContext GalacticSession::Impl::victory_context() const {
 }
 core::Result<void> GalacticSession::Impl::test_credit_condition(PlayerId id,
     std::uint64_t tick, std::vector<GalacticEvent>& events) {
+    credit_changes.credited.insert(id); // WGEP-126: the story hears the balance after every admitted change
     if (!victory || (victory->pending && !victory->waits)) return core::Result<void>::success();
     // WGEP-16: scalar account admission, synchronously after its committed write.
     // Credits never enter a partition phase; reuse WGS-18/30 admission unchanged.

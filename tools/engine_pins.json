@@ -1,12 +1,21 @@
 {
   "schema": 1,
   "about": "Owner rule 11-03: never run on the OFFICIAL Godot. Only the engines listed under 'engines' (our patched fork Thom-Ernst/godot eawr/4.7.2-stable) may run measurements, gates, rig suites, previews and packages. tools/common/engine_guard.py and tools/common/EngineGuard.ps1 enforce it; EAWR_ALLOW_UNPATCHED_ENGINE=ab-control (exact) is the only bypass: a labelled control arm of an engine A/B. The viewer checks the same commits at startup (include/eawr/presentation/engine_signature.hpp).",
-  "default": "eawr-25ce7fc62-ltofull",
+  "default": "eawr-b6a872469-ltofull",
   "engines": {
+    "eawr-b6a872469-ltofull": {
+      "commit": "b6a8724697edec8a0a329e9d777962b1b16a02f4",
+      "build": "MSVC 19.44 target=editor production=yes lto=full (2026-12-28; the AMD barrier engine plus the Vulkan window resize fix)",
+      "role": "player: the exe shipped in the Windows player zip (fork release eawr-4.7.2-b6a872469); rig/preview/perf default",
+      "files": {
+        "Godot_v4.7.2-stable_win64.exe": "c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d",
+        "Godot_v4.7.2-stable_win64_console.exe": "06b348766487185e7a59fde468c99321ab59040995dcdbb85fb6abac49e4ba42"
+      }
+    },
     "eawr-25ce7fc62-ltofull": {
       "commit": "25ce7fc62d2b4b3518bf9e21dbb653f7ae2da6b8",
       "build": "MSVC 19.44 target=editor production=yes lto=full (2026-12-09; the B1 engine plus the AMD Vulkan pre-pass barrier)",
-      "role": "player: the exe shipped in the Windows player zip (fork release eawr-4.7.2-25ce7fc62); rig/preview/perf default",
+      "role": "previous Windows player engine (the AMD barrier pin; the rollback target): same exe as fork release eawr-4.7.2-25ce7fc62; accepted for A/B comparisons, no longer the default",
       "files": {
         "Godot_v4.7.2-stable_win64.exe": "9761d8145ef4fba1ef403251927aa803e1ca046b4a5a5dd753293e345d54efcf",
         "Godot_v4.7.2-stable_win64_console.exe": "96f1d5c06f2a6b7dc3aa741fecaea337e7c7ddcd600d072adcebbd08c61d0054"
@@ -15,7 +24,7 @@
     "eawr-5b733a90f-ltofull": {
       "commit": "5b733a90f6516916dc19d530ecdd433fdd0bc4ee",
       "build": "MSVC 19.44 target=editor production=yes lto=full (2026-11-10, re-spirv off: RESPV_ENABLED 0)",
-      "role": "previous Windows player engine (the B1 pin; the rollback target): same exe as fork release eawr-4.7.2-5b733a90f; accepted for A/B comparisons, no longer the default",
+      "role": "older Windows player engine (the B1 pin): same exe as fork release eawr-4.7.2-5b733a90f; accepted for A/B comparisons, no longer the default",
       "files": {
         "Godot_v4.7.2-stable_win64.exe": "96c03783011f197aff146e92c1e33e0000e8975b3a873fbfcc52cd86dff12b7f",
         "Godot_v4.7.2-stable_win64_console.exe": "4dac692f4db14f55eb1090b64939e4f2b7744f2773206194eeaee9b730614e8d"

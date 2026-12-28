@@ -1,5 +1,7 @@
 #include "combat_algorithms.hpp"
+#include "../math/bounds.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
+#include "rocket_internal.hpp"
 
 namespace eawr::sim::tactical {
 using detail::combat_detail::one_raw;
@@ -161,6 +163,41 @@ const TargetHardpoint* surviving_hardpoint(const CombatUnit& target, const std::
     return nullptr;
 }
 
+core::Result<ObjectTurretPose> object_turret_pose(const ManualTurretProfile& turret, const math::Mat3x4& transform,
+    const CombatUnit& target) {
+    using Result = core::Result<ObjectTurretPose>;
+    std::optional<core::Diagnostic> error;
+    const auto get = [&error](const core::Result<math::Fixed>& value) {
+        if (value) return value.value();
+        if (!error) error = value.error();
+        return math::Fixed{};
+    };
+    auto point = target.position;
+    if (target.profile) point.z = get(math::add(point.z, target.profile->ranged_target_z_adjust));
+    const auto origin = math::transform_point(transform, turret.pivot);
+    if (!origin) return Result::failure(origin.error());
+    const math::Vec3 delta{get(math::subtract(point.x, origin.value().x)), get(math::subtract(point.y, origin.value().y)),
+        get(math::subtract(point.z, origin.value().z))};
+    const auto& m = transform.rows;
+    const auto axis = [&](const std::size_t column) {
+        return get(math::dot(math::Vec3{m[0][column], m[1][column], m[2][column]}, delta));
+    };
+    const auto x = axis(0), y = axis(1), z = axis(2);
+    const auto planar = get(math::length(math::Vec2{x, y}));
+    const auto yaw = x.raw() == 0 && y.raw() == 0 ? math::Fixed{} : get(math::atan2_turn(y, x));
+    const auto pitch = planar.raw() == 0 && z.raw() == 0 ? math::Fixed{} : get(math::atan2_turn(z, planar));
+    if (error) return Result::failure(*error);
+    auto turn = yaw.raw() * 360 % (360 * one_raw);
+    if (turn >= 180 * one_raw) turn -= 360 * one_raw;
+    if (turn < -180 * one_raw) turn += 360 * one_raw;
+    ObjectTurretPose pose;
+    pose.yaw = math::Fixed::from_raw(turn);
+    pose.pitch = turret.xy_only ? math::Fixed{} : math::Fixed::from_raw(-pitch.raw() * 360);
+    pose.yaw_admitted = std::llabs(turn) <= turret.yaw_extent.raw();
+    pose.pitch_admitted = turret.xy_only || std::llabs(pose.pitch.raw()) <= turret.pitch_extent.raw();
+    return Result::success(pose);
+}
+
 namespace {
 
 bool destroyed_on(const CombatUnit& target, const TargetHardpoint& hardpoint) {
@@ -241,9 +278,14 @@ math::Vec3 ordered_aim_point(const CombatTable* table, const CombatProfile* atta
 
 namespace combat_detail {
 
+bool UnitCombat::land_turret_bears(const WeaponProfile& weapon, const CombatUnit& target) {
+    if (!world_.squad_reach || !weapon.object_turret || weapon.object_turret->yaw_extent.raw() >= 180 * one_raw) return true;
+    return take(object_turret_pose(*weapon.object_turret, unit_.transform, target)).yaw_admitted;
+}
+
 // LC-27/29/31-33: one active gun must pass all the tests. Preview the aligned pose
 // without consuming a turn, a muzzle, a pulse or any of the scan's random stream.
-bool UnitCombat::land_can_engage(const CombatUnit& target) {
+bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns) {
     if (!target.profile || (profile_.attack_category_restrictions & categories(target)) != 0
         || !in_attack_range(target)) return false;
     // A leader with no gun can still supply its squad's armed members with a target.
@@ -260,20 +302,34 @@ bool UnitCombat::land_can_engage(const CombatUnit& target) {
         if (body) {
             WeaponState::TurretState pose;
             if (weapon.object_turret_required) {
-                if (strictly_within_range(unit_.position, target.position, profile_.min_attack_distance, RangeMetric::planar)
-                    || !point_object_turret(weapon, pose, target)) continue;
+                if (strictly_within_range(unit_.position, target.position, profile_.min_attack_distance, RangeMetric::planar)) continue;
+                if (!point_object_turret(slot, weapon, pose, target)) {
+                    // LC-31: out of the turret's arc only, and the body can turn for it.
+                    if (!body_turns || !target.profile->turns_limited_turrets || !weapon.object_turret) continue;
+                    const auto aim = take(object_turret_pose(*weapon.object_turret, unit_.transform, target));
+                    if (!aim.yaw_admitted && (aim.pitch_admitted || is_grenade(weapon))
+                        && (!world_.squad_reach || in_squad_reach(target, fire_reach(weapon), &weapon))) return true;
+                    continue;
+                }
                 pose.yaw = pose.desired_yaw;
                 pose.pitch = pose.desired_pitch;
             }
             const auto middle = unit_.fires_from_garrison ? unit_.position : world_point(unit_, local_midpoint(weapon));
             auto origin = middle;
-            if (!unit_.fires_from_garrison && !weapon.muzzles.empty()) {
+            const auto* bones = posed_bones(slot);
+            const auto& muzzles = bones ? bones->muzzles : weapon.muzzles;
+            if (!unit_.fires_from_garrison && !muzzles.empty()) {
                 const auto next = slot < state_.weapons.size() ? state_.weapons[slot].next_muzzle : 0U;
-                const auto muzzle = weapon.muzzles[next % weapon.muzzles.size()];
+                const auto muzzle = muzzles[next % muzzles.size()];
                 origin = world_point(unit_, object_turret_muzzle(weapon, pose, muzzle));
             }
+            // WPJ-43: a grenade that no arc carries from its muzzle to the target is not fired.
+            if (is_grenade(weapon) && !grenade_lob(*weapon.shot->flight, weapon.shot->speed, origin, adjusted_target(target))) continue;
+            // LC-29: the squad's reach, not this body's, as at the shot. A grenade needs an arc from there as well.
+            if (world_.squad_reach && !in_squad_reach(target, fire_reach(weapon), &weapon)) continue;
             const auto accepts = [&](const math::Vec3& point) {
-                return within_range(middle, point, reach, RangeMetric::planar) && pointable(weapon, origin, point);
+                return (world_.squad_reach || within_range(middle, point, reach, RangeMetric::planar))
+                    && pointable(weapon, origin, point);
             };
             // WWP-50: use the same selected part as the shot. Without a part, any
             // reachable bone suffices. Actual selection, lead and scatter stay in attempt().
@@ -324,38 +380,41 @@ bool UnitCombat::land_can_engage(const CombatUnit& target) {
     return false;
 }
 
-bool UnitCombat::point_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state,
+bool UnitCombat::is_grenade(const WeaponProfile& weapon) noexcept {
+    return weapon.shot && weapon.shot->flight && weapon.shot->flight->kind == FlightKind::grenade;
+}
+
+math::Vec3 UnitCombat::adjusted_target(const CombatUnit& target) {
+    auto point = target.position;
+    if (target.profile) point.z = take(math::add(point.z, target.profile->ranged_target_z_adjust));
+    return point;
+}
+
+bool UnitCombat::point_object_turret(const std::uint32_t slot, const WeaponProfile& weapon, WeaponState::TurretState& state,
     const CombatUnit& target) {
     state.target = target.id;
     state.ready = false;
     if (!weapon.object_turret) return false;
-    const auto& turret = *weapon.object_turret;
-    auto point = target.position;
-    if (target.profile) point.z = take(math::add(point.z, target.profile->ranged_target_z_adjust));
-    const auto origin = world_point(unit_, turret.pivot);
-    const math::Vec3 delta{take(math::subtract(point.x, origin.x)), take(math::subtract(point.y, origin.y)),
-        take(math::subtract(point.z, origin.z))};
-    const auto& m = unit_.transform.rows;
-    const auto axis = [&](const std::size_t column) {
-        return take(math::dot(math::Vec3{m[0][column], m[1][column], m[2][column]}, delta));
-    };
-    const auto x = axis(0), y = axis(1), z = axis(2);
-    const auto planar = take(math::length(math::Vec2{x, y}));
-    const auto yaw = x.raw() == 0 && y.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(y, x));
-    const auto pitch = planar.raw() == 0 && z.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(z, planar));
-    const auto wrap = [](const std::int64_t angle) {
-        auto value = angle % (360 * one_raw);
-        if (value >= 180 * one_raw) value -= 360 * one_raw;
-        if (value < -180 * one_raw) value += 360 * one_raw;
-        return value;
-    };
-    const auto desired_yaw = wrap(yaw.raw() * 360);
-    const auto desired_pitch = turret.xy_only ? 0 : -pitch.raw() * 360;
+    const auto& turret = object_turret(weapon);
+    auto pose = take(object_turret_pose(turret, unit_.transform, target));
+    if (is_grenade(weapon)) {
+        // LC-32: the barrel rises to the lob's angle from the muzzle that fires next, as it stands now.
+        const auto* bones = posed_bones(slot);
+        const auto& muzzles = bones ? bones->muzzles : weapon.muzzles;
+        const auto next = slot < state_.weapons.size() ? state_.weapons[slot].next_muzzle : 0U;
+        const auto muzzle = muzzles.empty() ? unit_.position
+            : world_point(unit_, object_turret_muzzle(weapon, state, muzzles[next % muzzles.size()]));
+        const auto lob = grenade_lob(*weapon.shot->flight, weapon.shot->speed, muzzle, adjusted_target(target));
+        if (!lob) return false;
+        if (!turret.xy_only) {
+            pose.pitch = math::Fixed::from_raw(-take(math::atan2_turn(lob->sine, lob->cosine)).raw() * 360);
+            pose.pitch_admitted = std::llabs(pose.pitch.raw()) <= turret.pitch_extent.raw();
+        }
+    }
     // UA-05/WWP-17: reject authored extents; one shortest yaw and one pitch step per pointing call.
-    if (std::llabs(desired_yaw) > turret.yaw_extent.raw()
-        || (!turret.xy_only && std::llabs(desired_pitch) > turret.pitch_extent.raw())) return false;
-    state.desired_yaw = math::Fixed::from_raw(desired_yaw);
-    state.desired_pitch = math::Fixed::from_raw(desired_pitch);
+    if (!pose.yaw_admitted || !pose.pitch_admitted) return false;
+    state.desired_yaw = pose.yaw;
+    state.desired_pitch = pose.pitch;
     state.rest_started_frame.reset();
     state.returning_to_rest = false;
     advance_object_turret(turret, state);
@@ -410,10 +469,15 @@ void UnitCombat::idle_object_turret(const WeaponProfile& weapon, WeaponState::Tu
     if (state.yaw == state.desired_yaw && state.pitch == state.desired_pitch) state.returning_to_rest = false;
 }
 
+const ManualTurretProfile& UnitCombat::object_turret(const WeaponProfile& weapon) const noexcept {
+    return unit_.fire_form == CombatUnit::FireForm::deployed && weapon.deployed && weapon.deployed->object_turret
+        ? *weapon.deployed->object_turret : *weapon.object_turret;
+}
+
 math::Vec3 UnitCombat::object_turret_muzzle(const WeaponProfile& weapon, const WeaponState::TurretState& state,
     math::Vec3 muzzle, const bool direction) {
     if (!weapon.object_turret) return muzzle;
-    const auto& turret = *weapon.object_turret;
+    const auto& turret = object_turret(weapon);
     if (!turret.xy_only) {
         muzzle = manual_rotate(muzzle, turret.barrel ? turret.barrel_pivot : turret.pivot,
             turret.barrel ? turret.barrel_axes : turret.axes, state.pitch, true, direction);
@@ -632,20 +696,101 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
         // FoC's facing takes no atan2 without a planar part: a point on the bone's z axis has yaw 0
         // and pitch +-90 degrees, the weapon midpoint itself yaw and pitch 0 (research WA-14).
         const auto yaw = x.raw() == 0 && y.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(y, x));
-        const auto planar = take(math::length(math::Vec2{x, y}));
-        const auto pitch = planar.raw() == 0 && z.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(z, planar));
         // |angle in turns| <= cone degrees / 720 (a turret extent: / 360), compared exactly on raw values.
         const std::int64_t turn_degrees = turret ? 360 : 720;
-        return std::llabs(yaw.raw()) * turn_degrees <= weapon.cone_width.raw()
-            && std::llabs(pitch.raw()) * turn_degrees <= weapon.cone_height.raw();
+        if (std::llabs(yaw.raw()) * turn_degrees > weapon.cone_width.raw()) return false;
+        const auto planar = take(math::length(math::Vec2{x, y}));
+        const auto pitch = planar.raw() == 0 && z.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(z, planar));
+        return std::llabs(pitch.raw()) * turn_degrees <= weapon.cone_height.raw();
     }
 
+UnitCombat::AimScan UnitCombat::aim_scan(const WeaponProfile& weapon, const math::Vec3& midpoint) {
+    AimScan scan{midpoint, this->fire_reach(weapon)};
+    scan.parent_projectile = std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
+        [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
+    if (weapon.hardpoint == object_weapon || (!weapon.requires_manual_target && weapon.manual_turret_required)) return scan;
+    // pointable() admits |yaw| <= cone / 720 turns. Its angle and the sine below are each good to a few raw units of a
+    // turn: eight more keep every admitted point inside the planes.
+    const std::int64_t limit = weapon.cone_width.raw() / 720 + 8;
+    if (limit < 0 || limit >= one_raw / 2) return scan;
+    const auto unit = math::Fixed::from_raw(one_raw);
+    const math::Vec3 ahead = weapon.fire_axes ? (*weapon.fire_axes)[0] : math::Vec3{unit, {}, {}};
+    const math::Vec3 aside = weapon.fire_axes ? (*weapon.fire_axes)[1] : math::Vec3{{}, unit, {}};
+    const auto& m = unit_.transform.rows;
+    // Larger axes than a rotation's would outgrow the products here and in parts_out_of_aim.
+    const auto fits = [](const math::Fixed value) { return std::llabs(value.raw()) <= 2 * one_raw; };
+    for (const auto& axis : {ahead, aside})
+        if (!fits(axis.x) || !fits(axis.y) || !fits(axis.z)) return scan;
+    for (std::size_t row = 0; row < 3; ++row)
+        if (!fits(m[row][0]) || !fits(m[row][1]) || !fits(m[row][2])) return scan;
+    const auto side = math::sin_cos_turn(math::Fixed::from_raw(limit));
+    for (std::size_t row = 0; row < 3; ++row) {
+        // The world direction whose dot product with a point's offset is its local x (y) in pointable().
+        const auto world = [&](const math::Vec3& axis) {
+            return (m[row][0].raw() * axis.x.raw() + m[row][1].raw() * axis.y.raw() + m[row][2].raw() * axis.z.raw()) >> math::Fixed::fractional_bits;
+        };
+        const auto x = side.sine.raw() * world(ahead);
+        const auto y = side.cosine.raw() * world(aside);
+        scan.planes[0][row] = (x - y) >> math::Fixed::fractional_bits;
+        scan.planes[1][row] = (x + y) >> math::Fixed::fractional_bits;
+    }
+    scan.sides = limit <= one_raw / 4 ? AimScan::Sides::both : AimScan::Sides::either;
+    return scan;
+}
+
+bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target, const math::Fixed radius, const RangeMetric metric) {
+    const auto& profile = *target.profile;
+    if (profile.target_bones.empty() && profile.hardpoints.empty()) return false;
+    math::Vec3 low = profile.target_bones.empty() ? profile.hardpoints.front().position : profile.target_bones.front();
+    math::Vec3 high = low;
+    const auto hold = [&](const math::Vec3& point) {
+        low = {std::min(low.x, point.x), std::min(low.y, point.y), std::min(low.z, point.z)};
+        high = {std::max(high.x, point.x), std::max(high.y, point.y), std::max(high.z, point.z)};
+    };
+    for (const auto& bone : profile.target_bones) hold(bone);
+    for (const auto& hardpoint : profile.hardpoints) hold(hardpoint.position); // destroyed ones only make the box larger
+    // Rounded as transform_point rounds, so it holds every world_point of a point in the box exactly.
+    const auto placed = math::transform_bounds(target.transform, low, high);
+    if (!placed) return false;
+    const auto& box = placed.value();
+    // No point of the box is closer on any axis than this one.
+    const math::Vec3 nearest{std::clamp(scan.midpoint.x, box.min.x, box.max.x),
+        std::clamp(scan.midpoint.y, box.min.y, box.max.y), std::clamp(scan.midpoint.z, box.min.z, box.max.z)};
+    const auto reach = scan.parent_projectile ? take(math::add(scan.reach, radius)) : scan.reach;
+    if (!within_range(scan.midpoint, nearest, reach, metric)) return true;
+    if (scan.sides == AimScan::Sides::none) return false;
+    // The box about the midpoint in units of 2^-12, rounded outwards.
+    constexpr unsigned shift = 12;
+    constexpr std::int64_t furthest = std::int64_t{1} << 44;
+    std::array<std::int64_t, 3> from{}, to{};
+    std::int64_t span = 0;
+    const std::array<std::array<math::Fixed, 3>, 3> axes{{{box.min.x, box.max.x, scan.midpoint.x},
+        {box.min.y, box.max.y, scan.midpoint.y}, {box.min.z, box.max.z, scan.midpoint.z}}};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        math::Fixed first, last;
+        if (!math::try_subtract(axes[axis][0], axes[axis][2], first) || !math::try_subtract(axes[axis][1], axes[axis][2], last)
+            || first.raw() <= -furthest || last.raw() >= furthest) return false;
+        from[axis] = first.raw() >> shift;
+        to[axis] = (last.raw() >> shift) + 1;
+        span += std::max(std::llabs(from[axis]), std::llabs(to[axis]));
+    }
+    // The planes' own rounding (under 32 raw units each axis) and that of pointable's two dot products.
+    const std::int64_t slack = 32 * span + (std::int64_t{1} << 16);
+    const auto outside = [&](const std::array<std::int64_t, 3>& plane) {
+        std::int64_t reached = 0;
+        for (std::size_t axis = 0; axis < 3; ++axis) reached += plane[axis] * (plane[axis] > 0 ? to[axis] : from[axis]);
+        return reached < -slack;
+    };
+    return scan.sides == AimScan::Sides::both ? outside(scan.planes[0]) || outside(scan.planes[1])
+                                              : outside(scan.planes[0]) && outside(scan.planes[1]);
+}
+
 [[nodiscard]] std::optional<UnitCombat::Aim> UnitCombat::choose_aim(const WeaponProfile& weapon, const math::Vec3& midpoint,
-        const CombatUnit& target, CombatRandom& random, const RangeMetric metric) {
+        const CombatUnit& target, CombatRandom& random, const RangeMetric metric, const AimScan* const scan) {
         const auto radius = target_soft_radius(world_.motion, target);
         // R-11: bone/hardpoint aim adds radius only for a parent with an object projectile;
         // fallback centre aim always adds it. Keep the weapon's exact cone unchanged.
-        const bool parent_projectile = std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
+        const bool parent_projectile = scan != nullptr ? scan->parent_projectile : std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
             [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
         const auto acceptable = [&](const math::Vec3& point, const bool fallback = false) {
             const auto reach = parent_projectile || fallback ? take(math::add(this->fire_reach(weapon), radius)) : this->fire_reach(weapon);
@@ -657,14 +802,19 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
             return acceptable(point, true) ? std::optional{Aim{point, no_hardpoint}} : std::nullopt;
         }
         if (target.profile != nullptr) {
-            for (const auto& bone : target.profile->target_bones) {
-                const auto point = world_point(target, bone);
-                if (acceptable(point)) return Aim{point, no_hardpoint};
+            // Most targets a search tries lie wholly out of reach or beside the cone: one test of the box around their
+            // points then stands for the test of each. The draw below stays, and so does the fallback's own test.
+            const bool none = scan != nullptr && parts_out_of_aim(*scan, target, radius, metric);
+            if (!none) {
+                for (const auto& bone : target.profile->target_bones) {
+                    const auto point = world_point(target, bone);
+                    if (acceptable(point)) return Aim{point, no_hardpoint};
+                }
             }
             const auto& hardpoints = target.profile->hardpoints;
             if (!hardpoints.empty()) {
                 const auto start = random.uniform(0, static_cast<std::uint32_t>(hardpoints.size() - 1));
-                for (std::size_t step = 0; step < hardpoints.size(); ++step) {
+                for (std::size_t step = 0; !none && step < hardpoints.size(); ++step) {
                     const auto& hardpoint = hardpoints[(start + step) % hardpoints.size()];
                     if (hardpoint_destroyed_on(target, hardpoint.hardpoint)) continue;
                     const auto point = world_point(target, hardpoint.position);
@@ -698,38 +848,34 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
         if (!weapon.shot || range.raw() <= 0) {
             return point;
         }
+        const auto draw = [&](std::int64_t radius) {
+            const auto offset = [&](math::Fixed value) {
+                return take(math::add(value, math::Fixed::from_raw(random.symmetric_raw(radius))));
+            };
+            // A land point stays on its plane regardless of where its radius came from.
+            return math::Vec3{offset(point.x), offset(point.y), unit_.barrage_point ? point.z : offset(point.z)};
+        };
         const auto fixed = unit_.corrupt_inaccuracy ? unit_.corrupt_inaccuracy
             : unit_.barrage_target == target.id ? unit_.fixed_inaccuracy : std::nullopt;
-        if (fixed && (!unit_.corrupt_inaccuracy || fixed->raw() > 0)) {
-            const auto radius = fixed->raw();
-            return math::Vec3{
-                take(math::add(point.x, math::Fixed::from_raw(random.symmetric_raw(radius)))),
-                take(math::add(point.y, math::Fixed::from_raw(random.symmetric_raw(radius)))),
-                take(math::add(point.z, math::Fixed::from_raw(random.symmetric_raw(radius))))};
-        }
+        if (fixed && (!unit_.corrupt_inaccuracy || fixed->raw() > 0)) return draw(fixed->raw());
+        // WLEN-19: the weather widens the type's fixed radius and the rows, not an ability's override (above).
+        const auto weathered = [&](const math::Fixed radius) {
+            if (!world_.weather_scatter || std::find(world_.weather_immune.begin(), world_.weather_immune.end(), unit_.owner)
+                    != world_.weather_immune.end()) return radius;
+            return take(math::multiply(radius, (*world_.weather_scatter)[static_cast<std::size_t>(weapon.shot->category)]));
+        };
         // DG-24: the type's fixed radius replaces the rows for every weapon, doubled in space like them. An ability's
         // override (above) is not doubled, and a corruption entry with no radius leaves the rows.
-        if (!unit_.corrupt_inaccuracy && profile_.fire_inaccuracy_fixed_radius.raw() > 0) {
-            const auto radius = profile_.fire_inaccuracy_fixed_radius.raw() * 2;
-            const auto x = take(math::add(point.x, math::Fixed::from_raw(random.symmetric_raw(radius))));
-            const auto y = take(math::add(point.y, math::Fixed::from_raw(random.symmetric_raw(radius))));
-            const auto z = take(math::add(point.z, math::Fixed::from_raw(random.symmetric_raw(radius))));
-            return math::Vec3{x, y, z};
-        }
+        const auto scale = unit_.barrage_point ? 1 : 2;
+        if (!unit_.corrupt_inaccuracy && profile_.fire_inaccuracy_fixed_radius.raw() > 0)
+            return draw(weathered(math::Fixed::from_raw(profile_.fire_inaccuracy_fixed_radius.raw() * scale)).raw());
         const auto row = std::find_if(weapon.shot->inaccuracy.begin(), weapon.shot->inaccuracy.end(),
             [&](const InaccuracyRow& entry) { return (entry.category_bits & categories(target)) != 0U; });
         if (row == weapon.shot->inaccuracy.end() || row->distance.raw() <= 0) {
             return point;
         }
-        const auto doubled = math::Fixed::from_raw(row->distance.raw() * 2); // validated to 2^18 units, so at most 2^19
-        const auto radius = take(math::divide(take(math::multiply(distance, doubled)), range));
-        const auto offset = [&](const math::Fixed value) {
-            return take(math::add(value, math::Fixed::from_raw(random.symmetric_raw(radius.raw()))));
-        };
-        const auto x = offset(point.x);
-        const auto y = offset(point.y);
-        const auto z = offset(point.z);
-        return math::Vec3{x, y, z};
+        const auto spread = math::Fixed::from_raw(row->distance.raw() * scale);
+        return draw(weathered(take(math::divide(take(math::multiply(distance, spread)), range))).raw());
     }
 
 [[nodiscard]] std::int64_t UnitCombat::firepower_adjust(motion_detail::Calc& calc, const math::Fixed delta) {

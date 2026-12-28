@@ -25,6 +25,7 @@ inline constexpr std::string_view tree_walk_incomplete = "EAWR-MODS-0008";    //
 inline constexpr std::string_view needs_update = "EAWR-MODS-0009";            // Steam has a newer version listed
 inline constexpr std::string_view downloading = "EAWR-MODS-0010";             // listed, but Steam has not finished
 inline constexpr std::string_view content_digest_unavailable = "EAWR-MODS-0020"; // the file-content digest could not be made
+inline constexpr std::string_view installed_list_incomplete = "EAWR-MODS-0021"; // subscribed and on disk, but Steam's installed list lacks it
 } // namespace codes
 
 enum class ModKind { workshop, mods_folder, manual };

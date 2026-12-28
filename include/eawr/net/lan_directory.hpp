@@ -6,7 +6,7 @@
 // the TcpTransport; nothing here enters the lockstep, the replay or a world hash.
 //
 //   - A *presence* datagram says who a player is (name, colour) and where it is: in the lobby,
-//     hosting a game (name, map, game type, the TCP port to join, players, slots, password flag)
+//     hosting a game (name, map, game type, the TCP port to join, humans, filled seats, slots, password flag)
 //     or joining a named game. Players repeat it about once a second; one not heard for a few
 //     seconds is gone.
 //   - A *chat* datagram carries one line, for the lobby or for one game's staging.
@@ -79,6 +79,9 @@ struct LanPresence {
     // hosting only: the seats the host has admitted into its room, itself included (#8853). 0 = not announced: the list then counts
     // the peers that announce "joining" this game, which keeps a stale count for as long as such a peer keeps broadcasting.
     std::uint32_t players{};
+    // hosting only: the seats of max_players that are not open: humans, AI and closed (#4576). 0 = not announced, as players. A datagram
+    // whose counts disagree (more humans than filled seats, more filled seats than seats) is refused.
+    std::uint32_t filled{};
     bool passworded{};
     // True once the host left the staging for the battle: the game is no longer joinable.
     bool locked{};
@@ -128,6 +131,7 @@ struct LanHostedGame {
     std::uint32_t players{1}; // the host plus those joining it, or the host's own announced seat count (announced_players)
     bool announced_players{}; // players is the host's own count: joiners' broadcasts do not add to it (#8853)
     std::uint32_t max_players{2};
+    std::uint32_t filled{}; // the host's own count of seats that are not open (#4576); 0 = not announced
     bool passworded{};
     bool version_matches{true};
     bool locked{};

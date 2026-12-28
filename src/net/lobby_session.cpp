@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace eawr::net {
 namespace {
@@ -26,6 +27,7 @@ constexpr std::size_t name_limit = 64, chat_limit = 512, choice_limit = 256;
 constexpr std::size_t options_limit = 64U * 1024U;
 constexpr std::size_t mod_description_limit = max_lobby_mod_description_bytes;
 constexpr std::size_t content_layer_limit = 256;
+constexpr std::uint8_t mod_description_version = 3; // mods::kDescriptionVersion; eawr::net does not link eawr::mods
 
 template<class T> core::Result<T> failure(LobbyReason reason, std::string message) {
     return core::Result<T>::failure(lobby_diagnostic(reason, std::move(message)));
@@ -122,7 +124,7 @@ struct Writer {
     }
     void selection(const LobbySelection& value) {
         text(value.name, name_limit); text(value.faction, choice_limit);
-        u32(value.colour); u32(value.team); u32(value.slot);
+        u32(value.colour); u32(value.team); u32(value.slot); u8(value.autofire ? 1 : 0);
     }
 };
 struct Reader {
@@ -165,7 +167,7 @@ struct Reader {
     LobbySelection selection(bool repair = false) {
         LobbySelection value;
         value.name = text(name_limit, repair); value.faction = text(choice_limit);
-        value.colour = u32(); value.team = u32(); value.slot = u32(); return value;
+        value.colour = u32(); value.team = u32(); value.slot = u32(); value.autofire = boolean(); return value;
     }
     bool boolean() { const auto n = u8(); if (n > 1) throw std::runtime_error("invalid room boolean"); return n != 0; }
 };
@@ -195,7 +197,7 @@ bool valid_mod_description(std::span<const std::uint8_t> bytes) {
     if (bytes.size() > mod_description_limit) return false;
     try {
         Reader in{bytes};
-        if (in.u8() != 3 || in.u8() > 1) return false; // mod-description format v3
+        if (in.u8() != mod_description_version || in.u8() > 1) return false;
         const auto count = in.u32();
         if (count > 256) return false;
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -207,6 +209,13 @@ bool valid_mod_description(std::span<const std::uint8_t> bytes) {
         }
         return in.at == bytes.size();
     } catch (const std::runtime_error&) { return false; }
+}
+// Names another format's version, so a peer on an older or newer build learns why it is refused.
+void check_mod_description(std::span<const std::uint8_t> bytes) {
+    if (!bytes.empty() && bytes.front() != mod_description_version)
+        throw std::runtime_error("mod list version " + std::to_string(bytes.front()) + ", this build needs version "
+            + std::to_string(mod_description_version));
+    if (!valid_mod_description(bytes)) throw std::runtime_error("invalid mounted mods");
 }
 LobbySelection clean_selection(LobbySelection value) {
     value.name = sanitize_lobby_text(value.name, name_limit);
@@ -313,6 +322,22 @@ core::Diagnostic lobby_diagnostic(LobbyReason reason, std::string message) {
     value.message = sanitize_lobby_text(message, 512);
     return value;
 }
+constexpr std::string_view missing_map_text = "The selected map is unavailable";
+core::Diagnostic lobby_missing_map_diagnostic(std::string_view map) {
+    const auto name = sanitize_lobby_text(map.substr(map.find_last_of("/\\") + 1), 128); // npos + 1 keeps a bare name whole.
+    return lobby_diagnostic(LobbyReason::invalid_choice, std::string(missing_map_text) + (name.empty() ? "" : ": " + name)
+        + ". Install the same map on both computers.");
+}
+bool is_lobby_missing_map(const core::Diagnostic& diagnostic) {
+    return diagnostic.code == lobby_diagnostic(LobbyReason::invalid_choice, "").code && diagnostic.message.starts_with(missing_map_text);
+}
+namespace {
+// The local refusals a guest reports to the host before it leaves. Guest and host share this test.
+bool reported_refusal(const core::Diagnostic& error) {
+    return is_lobby_missing_map(error)
+        || (error.code == lobby_diagnostic(LobbyReason::setup_failed, "").code && error.message.starts_with("mod content"));
+}
+}
 std::string preparation_timeout_message(const std::uint64_t limit_ms, const std::uint64_t elapsed_ms) {
     const auto bound = limit_ms % 60'000 == 0 ? std::to_string(limit_ms / 60'000) + (limit_ms == 60'000 ? " minute" : " minutes")
                                               : std::to_string(limit_ms / 1'000) + " s";
@@ -362,10 +387,7 @@ core::Result<Bytes> encode_lobby_frame(const LobbyFrame& frame) {
                     out.u32(seat.peer); out.u32(seat.seat.value); out.u32(seat.player); out.selection(seat.selection); out.u8(seat.ready ? 1 : 0);
                 }
                 out.digest(value.start_attempt);
-                if (!value.mounted_mods.empty() && value.mounted_mods.front() == 1)
-                    throw std::runtime_error("mod list version 1, this build needs version 2");
-
-                if (!valid_mod_description(value.mounted_mods)) throw std::runtime_error("invalid mounted mods");
+                check_mod_description(value.mounted_mods);
                 out.blob(value.mounted_mods, mod_description_limit);
                 out.u8(value.content ? 1 : 0);
                 if (value.content) {
@@ -387,7 +409,8 @@ core::Result<Bytes> encode_lobby_frame(const LobbyFrame& frame) {
                 if (!value.revision || value.frame.empty()) throw std::runtime_error("invalid setup envelope");
                 out.u64(value.revision); out.blob(value.frame, max_lobby_payload_bytes); out.digest(value.attempt);
             } else if constexpr (std::is_same_v<T, LobbyModsRefresh>) {
-                if (value.mounted_mods.empty() || !valid_mod_description(value.mounted_mods)) throw std::runtime_error("invalid mounted mods");
+                if (value.mounted_mods.empty()) throw std::runtime_error("invalid mounted mods");
+                check_mod_description(value.mounted_mods);
                 out.blob(value.mounted_mods, mod_description_limit);
             } else if constexpr (std::is_same_v<T, LobbyPrepare>) {
                 validate_prepare(value);
@@ -405,7 +428,7 @@ core::Result<Bytes> encode_lobby_frame(const LobbyFrame& frame) {
                 out.layers(value.layers);
                 out.digest(prepared_hash(value));
             } else {
-                if (!value.revision || static_cast<unsigned>(value.reason) > static_cast<unsigned>(LobbyReason::mesh_incomplete))
+                if (!value.revision || static_cast<unsigned>(value.reason) > static_cast<unsigned>(LobbyReason::load_timeout))
                     throw std::runtime_error("invalid room notice");
                 out.u64(value.revision); out.u8(static_cast<std::uint8_t>(value.reason)); out.text(value.message, 512);
             }
@@ -419,7 +442,8 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
         if (bytes.size() > max_lobby_frame_bytes) throw std::runtime_error("oversized room frame");
         Reader in{bytes, 0};
         const auto kind = in.u8();
-        if (in.u32() != lobby_wire_version) throw std::runtime_error("unsupported room protocol version; this build needs version 6 (per-player mod review report)");
+        if (in.u32() != lobby_wire_version) throw std::runtime_error("unsupported room protocol version; this build needs version "
+            + std::to_string(lobby_wire_version) + " (per-player autofire preference)");
         auto room = in.text(64);
         if (!valid_room(room)) throw std::runtime_error("invalid room identifier");
         LobbyFrame result;
@@ -440,8 +464,7 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
             }
             value.start_attempt = in.digest();
             const auto mods = in.blob(mod_description_limit);
-            if (!mods.empty() && mods.front() == 1) throw std::runtime_error("mod list version 1, this build needs version 2");
-            if (!valid_mod_description(mods)) throw std::runtime_error("invalid mounted mods");
+            check_mod_description(mods);
             value.mounted_mods.assign(mods.begin(), mods.end());
             if (in.boolean()) {
                 value.content.emplace(); value.content->digest = in.digest(); value.content->layers = in.layers();
@@ -474,7 +497,8 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
         case lobby_mods_refresh_kind: {
             LobbyModsRefresh value; value.room = room;
             const auto mods = in.blob(mod_description_limit);
-            if (mods.empty() || !valid_mod_description(mods)) throw std::runtime_error("invalid mounted mods");
+            if (mods.empty()) throw std::runtime_error("invalid mounted mods");
+            check_mod_description(mods);
             value.mounted_mods.assign(mods.begin(), mods.end());
             result = std::move(value); break;
         }
@@ -504,7 +528,7 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
         case lobby_cancel_kind: case lobby_closed_kind: case lobby_rejected_kind: {
             LobbyNotice value;
             value.room = room; value.revision = in.u64(); const auto reason = in.u8(); value.message = in.text(512);
-            if (!value.revision || reason > static_cast<unsigned>(LobbyReason::mesh_incomplete)) throw std::runtime_error("invalid room notice");
+            if (!value.revision || reason > static_cast<unsigned>(LobbyReason::load_timeout)) throw std::runtime_error("invalid room notice");
             value.reason = static_cast<LobbyReason>(reason);
             if (kind == lobby_cancel_kind) result = LobbyCancel{std::move(value)};
             else if (kind == lobby_closed_kind) result = LobbyClosed{std::move(value)};
@@ -567,6 +591,9 @@ public:
     std::optional<LinkStats> link_stats(PeerIndex peer) const override {
         return peer < peers.size() ? outer->link_stats(peers[peer]) : std::nullopt;
     }
+    SendRateReport set_send_rate_limits(PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        return peer < peers.size() ? outer->set_send_rate_limits(peers[peer], min_bps, max_bps) : SendRateReport{};
+    }
     std::uint64_t edge_identity(PeerIndex peer) const override {
         return peer < peers.size() ? outer->edge_identity(peers[peer]) : 0;
     }
@@ -590,6 +617,10 @@ struct LobbyRuntime {
     // Oldest room revision a guest's own-seat choice may still be applied against (#7891). Guest self-edits, joins and
     // leaves keep it; every other change (game, host reassignment, Start cancel, application edits) raises it to the new revision.
     std::uint64_t rebase_floor{};
+    // Oldest room revision a guest's Ready may still be applied against, in a room type whose edits keep acceptances (#6609): the last
+    // change that withdrew them all, and per seat the revision it joined in or had a choice refused in.
+    std::uint64_t ready_floor{};
+    std::map<PeerIndex, std::uint64_t> seat_ready_floor;
     std::uint32_t next_seat{2};
     std::map<PeerIndex, std::string> identities;
     std::set<std::string> denied;
@@ -602,6 +633,10 @@ struct LobbyRuntime {
     bool setup_pending{};
     std::uint64_t snapshot_query_time{}, dropped{}, mods_refreshes{};
     std::unique_ptr<SetupStream> stream;
+    // #9071: Start inputs and hashes of other guests that arrived over their own connections before the host's Start did (guests only).
+    struct EarlySetup { PeerIndex from{}; LobbySetupFrame envelope; std::optional<std::chrono::steady_clock::time_point> received_at{}; };
+    std::deque<EarlySetup> early_setup;
+    std::size_t early_setup_bytes{};
     std::optional<LobbySetupContext> context;
     std::optional<SetupSession> setup;
     std::optional<LobbyPrepare> preparation;
@@ -635,11 +670,13 @@ struct LobbyRuntime {
         const bool committing = snapshot && snapshot->phase == LobbyPhase::committed;
         std::vector<PeerIndex> lost;
         std::optional<core::Diagnostic> first_error;
+        bool departures_only = true; // every loss is a stream that was already closed, not a failed send
         const auto recipients = state.seats;
         for (const auto& value : recipients) if (value.peer != transport->self()) {
-            auto sent = transport->link(value.peer) == LinkState::open ? transport->send(value.peer, encoded.value())
+            const bool open = transport->link(value.peer) == LinkState::open;
+            auto sent = open ? transport->send(value.peer, encoded.value())
                 : failure<void>(LobbyReason::link_closed, "room peer stream closed");
-            if (!sent) { if (!first_error) first_error = sent.error(); lost.push_back(value.peer); }
+            if (!sent) { if (!first_error) first_error = sent.error(); lost.push_back(value.peer); departures_only = departures_only && !open; }
         }
         if (!first_error) return core::Result<void>::success();
         for (const auto peer : lost) if (seat(peer)) {
@@ -650,8 +687,11 @@ struct LobbyRuntime {
         } else if (state.phase == LobbyPhase::starting) {
             static_cast<void>(abort(LobbyReason::link_closed, "peer lost during Start announcement"));
         } else if (state.phase == LobbyPhase::staging) {
-            if (auto advanced = advance(); !advanced) return advanced;
-            static_cast<void>(broadcast(state));
+            if (auto advanced = advance(false, true); !advanced) return advanced;
+            auto republished = broadcast(state);
+            // #8944: a player who left between two loss scans is an ordinary vacancy. The seat is free and everyone else has the
+            // new roster, so the action that found the closed stream (an admission, a choice, the scan's own roster) succeeded.
+            if (departures_only) return republished;
         }
         return core::Result<void>::failure(std::move(*first_error));
     }
@@ -662,7 +702,9 @@ struct LobbyRuntime {
         if (!initialized || revision != state.revision) return failure<void>(LobbyReason::stale_revision, "room revision changed");
         if (!allow_starting && state.phase != LobbyPhase::staging) return failure<void>(LobbyReason::frozen, "room is starting");
         if (!allow_starting && start_pending)
-            return failure<void>(LobbyReason::frozen, "The host is preparing the campaign start; the room is locked until it is done or cancelled.");
+            return failure<void>(LobbyReason::frozen, lobby_game_mode(state.game) == LobbyGameMode::galactic
+                ? "The host is preparing the campaign start; the room is locked until it is done or cancelled."
+                : "The host is preparing the match start; the room is locked until it is done or cancelled.");
         return core::Result<void>::success();
     }
     void reset_setup() {
@@ -671,6 +713,37 @@ struct LobbyRuntime {
         preparation.reset(); prepared_offer.reset(); prepared_claims.clear(); preparation_seats.clear();
         manifest_digest = {}; preparation_failed = false; preparation_released = false;
         roster_lock_pending = false; setup_pending = false; setup.reset(); context.reset(); stream.reset();
+    }
+    // Two connections are not ordered against each other: a guest that already set up sends its first inputs while the host's Start
+    // is still on its way to us. They cannot be sent again, so a lost one is a gap in that guest's stream (EAWR-NET-0103).
+    [[nodiscard]] bool early_setup_frame(PeerIndex from, const LobbySetupFrame& envelope) const {
+        if (is_host || !initialized || from == state.host || stream || envelope.revision < state.revision || envelope.frame.empty()) return false;
+        if (state.phase != LobbyPhase::staging && state.phase != LobbyPhase::starting) return false;
+        const auto kind = envelope.frame.front();
+        return kind == sealed_batch_kind || (kind >= 32 && kind <= 39);
+    }
+    core::Result<void> hold_early_setup(Received raw, LobbySetupFrame envelope) {
+        if (early_setup.size() >= 8192 || envelope.frame.size() > limits.queued_setup_bytes - early_setup_bytes)
+            return failure<void>(LobbyReason::resource_limit, "early setup queue exceeded bound");
+        early_setup_bytes += envelope.frame.size();
+        early_setup.push_back({raw.from, std::move(envelope), raw.received_at});
+        return core::Result<void>::success();
+    }
+    // The announced attempt takes its frames in arrival order, ahead of everything that arrives from now on.
+    void adopt_early_setup() {
+        for (auto& [from, envelope, received_at] : std::exchange(early_setup, {})) {
+            const auto found = std::find(stream->peers.begin(), stream->peers.end(), from);
+            if (envelope.revision != stream->revision || envelope.attempt != stream->attempt || found == stream->peers.end()) continue;
+            stream->bytes += envelope.frame.size();
+            stream->inbox.push_back({static_cast<PeerIndex>(found - stream->peers.begin()), std::move(envelope.frame), received_at});
+        }
+        early_setup_bytes = 0;
+    }
+    void drop_early_setup(std::uint64_t before) {
+        std::erase_if(early_setup, [&](const EarlySetup& held) {
+            if (held.envelope.revision >= before) return false;
+            early_setup_bytes -= held.envelope.frame.size(); return true;
+        });
     }
     // Ends a pending Start and tells the room why (chat line from the host's seat plus the host's own notice).
     core::Result<void> cancel_pending(LobbyReason reason, std::string message) {
@@ -697,22 +770,55 @@ struct LobbyRuntime {
         return send(state.host, claim);
     }
     core::Result<void> fail_setup_creation(const core::Diagnostic& error);
-    core::Result<void> advance(bool keeps_floor = false) {
+    core::Result<void> advance(bool keeps_floor = false, bool keeps_ready = false) {
         if (state.revision == std::numeric_limits<std::uint64_t>::max())
             return failure<void>(LobbyReason::resource_limit, "room revision exhausted");
         ++state.revision; if (!keeps_floor) rebase_floor = state.revision;
+        if (!keeps_ready) ready_floor = state.revision;
         return core::Result<void>::success();
     }
-    void clear_ready() { for (auto& value : state.seats) value.ready = false; }
+    [[nodiscard]] static LobbyReadyRules ready_rules(const LobbySnapshot& room) { return lobby_ready_rules(lobby_game_mode(room.game)); }
+    // Whether this seat never needs an acceptance of its own: the host's, in a room type whose Start is the host's acceptance.
+    [[nodiscard]] static bool always_ready(const LobbySnapshot& room, PeerIndex peer) {
+        return peer == room.host && ready_rules(room).host_always_ready;
+    }
+    static void clear_ready(LobbySnapshot& room) { for (auto& value : room.seats) value.ready = always_ready(room, value.peer); }
+    void clear_ready() { clear_ready(state); }
     // Ready rule (docs/net-online-lobby.md, Ready): a seat is unreadied only when its own match-affecting choice
     // (faction/team/colour/slot, owner mapping) changed. Name-only edits, joins, leaves and other seats' edits keep it.
-    static void clear_changed_ready(const std::vector<LobbySeat>& before, std::vector<LobbySeat>& after) {
+    // In a room type whose edits keep acceptances only a newcomer is unready.
+    void clear_changed_ready(const std::vector<LobbySeat>& before, std::vector<LobbySeat>& after) const {
         for (auto& next : after) {
+            if (always_ready(state, next.peer)) continue;
             const auto previous = std::find_if(before.begin(), before.end(), [&](const auto& old) { return old.peer == next.peer; });
             if (previous == before.end()) { next.ready = false; continue; }
+            if (ready_rules(state).edits_keep_ready) continue;
             auto old = previous->selection; old.name = next.selection.name;
             if (old != next.selection || previous->player != next.player) next.ready = false;
         }
+    }
+    // Whether a request made against an older revision may be applied to the current room (docs/net-online-lobby.md). Requests of one
+    // guest arrive in order, so a Ready behind the guest's own choice accepts that choice; refuse_choice covers a refused one.
+    // Withdrawing an acceptance is always safe, and refusing it would leave the guest accepted against its will.
+    bool rebases(PeerIndex peer, const LobbyRequest& value) const {
+        if (value.revision >= state.revision) return false;
+        if (value.action == LobbyAction::select) return value.revision >= rebase_floor;
+        if (!ready_rules(state).edits_keep_ready) return false;
+        if (value.action == LobbyAction::unready) return true;
+        if (value.action != LobbyAction::ready || value.revision < ready_floor) return false;
+        const auto floor = seat_ready_floor.find(peer);
+        return floor == seat_ready_floor.end() || value.revision >= floor->second;
+    }
+    // A guest whose match choice was refused wants something else than its seat holds, so in a room type whose edits keep acceptances
+    // neither its earlier acceptance nor a Ready already on its way counts for the old choice.
+    core::Result<void> refuse_choice(PeerIndex peer, LobbySelection wanted) {
+        auto* local = seat(peer);
+        if (!local || !ready_rules(state).edits_keep_ready || state.phase != LobbyPhase::staging || start_pending) return core::Result<void>::success();
+        wanted = clean_selection(std::move(wanted)); wanted.name = local->selection.name;
+        if (wanted == local->selection) return core::Result<void>::success(); // only a new name was refused
+        seat_ready_floor[peer] = state.revision;
+        if (!local->ready || always_ready(state, peer)) return core::Result<void>::success();
+        local->ready = false; return broadcast(state);
     }
     core::Result<void> terminal(LobbyReason reason, std::string message) {
         start_pending.reset(); reset_setup(); state.phase = LobbyPhase::closed; state.frozen_revision = 0; state.start_attempt = {}; clear_ready();
@@ -768,7 +874,7 @@ struct LobbyRuntime {
             if (i != index && (candidate.seats[i].selection != state.seats[i].selection || candidate.seats[i].player != state.seats[i].player)) own_only = false;
         clear_changed_ready(state.seats, candidate.seats);
         if (auto valid = validate(candidate); !valid) return valid;
-        if (auto advanced = advance(keeps_floor && own_only); !advanced) return advanced;
+        if (auto advanced = advance(keeps_floor && own_only, true); !advanced) return advanced;
         candidate.revision = state.revision; state = std::move(candidate); return broadcast(state);
     }
     core::Result<void> drop(PeerIndex peer, LobbyReason reason, bool deny, std::string notice_text = "seat removed from room") {
@@ -778,7 +884,7 @@ struct LobbyRuntime {
         const auto identity = identities.find(peer);
         if (deny && identity == identities.end()) return failure<void>(LobbyReason::authority, "seat has no admitted identity");
         if (deny) denied.insert(identity->second);
-        identities.erase(peer); chat_times.erase(peer); request_times.erase(peer);
+        identities.erase(peer); chat_times.erase(peer); request_times.erase(peer); seat_ready_floor.erase(peer);
         std::optional<LobbySnapshot> before;
         if (hooks.follow_departure && state.phase != LobbyPhase::committed && state.phase != LobbyPhase::closed) before = state;
         state.seats.erase(std::remove_if(state.seats.begin(), state.seats.end(), [peer](const auto& value) { return value.peer == peer; }), state.seats.end());
@@ -798,7 +904,7 @@ struct LobbyRuntime {
             return terminal(LobbyReason::link_closed, "committed room peer lost before handoff");
         }
         if (state.phase == LobbyPhase::closed) return core::Result<void>::success();
-        if (auto advanced = advance(true); !advanced) return advanced;
+        if (auto advanced = advance(true, true); !advanced) return advanced;
         return broadcast(state);
     }
     bool budget(std::map<PeerIndex, std::deque<std::uint64_t>>& windows, PeerIndex peer) {
@@ -814,8 +920,13 @@ struct LobbyRuntime {
         if (value.action == LobbyAction::snapshot) return peer == transport->self() ? core::Result<void>::success() : send(peer, state);
         // A guest's own-seat choice made against an older revision is applied when only guest self-edits, joins and
         // leaves happened since (#7891): the host validates the result against the current room, so a real conflict still refuses.
-        const bool rebased = value.action == LobbyAction::select && value.revision < state.revision && value.revision >= rebase_floor;
-        if (auto valid = allowed(rebased ? state.revision : value.revision, false, value.action == LobbyAction::unready || value.action == LobbyAction::leave); !valid) return valid;
+        // A campaign guest's Ready likewise, when nothing withdrew the acceptances since (#6609), and its Unready always.
+        if (auto valid = allowed(rebases(peer, value) ? state.revision : value.revision, false, value.action == LobbyAction::unready || value.action == LobbyAction::leave); !valid) {
+            if (value.action == LobbyAction::ready && ready_rules(state).edits_keep_ready
+                && valid.error().code == lobby_diagnostic(LobbyReason::stale_revision, "").code)
+                return failure<void>(LobbyReason::stale_revision, "The room changed before your Accept arrived. Check the settings and accept them again.");
+            return valid;
+        }
         switch (value.action) {
         case LobbyAction::select: return edit(peer, value.selection, local->player, true);
         case LobbyAction::ready:
@@ -825,7 +936,7 @@ struct LobbyRuntime {
         case LobbyAction::unready:
             if (state.phase == LobbyPhase::starting) return abort(LobbyReason::not_ready, "player withdrew readiness during Start");
             if (start_pending) static_cast<void>(cancel_pending(LobbyReason::not_ready, "a player withdrew readiness during Start preparation"));
-            if (!local->ready) return core::Result<void>::success();
+            if (!local->ready || always_ready(state, peer)) return core::Result<void>::success();
             local->ready = false; return broadcast(state);
         case LobbyAction::leave:
             if (peer == state.host) return failure<void>(LobbyReason::authority, "host must close the room");
@@ -859,6 +970,7 @@ struct LobbyRuntime {
             stream = std::make_unique<SetupStream>(); stream->outer = transport; stream->room = state.room; stream->revision = state.frozen_revision;
             stream->attempt = state.start_attempt;
             for (const auto& value : state.seats) stream->peers.push_back(value.peer);
+            adopt_early_setup();
             auto created = hooks.setup(*stream, state);
             if (!created) { reset_setup(); return core::Result<void>::failure(created.error()); }
             context.emplace(std::move(created).value()); context->options.auto_accept = false; context->options.auto_start = false;
@@ -986,6 +1098,7 @@ struct LobbyRuntime {
             return core::Result<void>::success();
         }
         if (auto* envelope = std::get_if<LobbySetupFrame>(&frame)) {
+            if (early_setup_frame(raw.from, *envelope)) return hold_early_setup(std::move(raw), std::move(*envelope));
             if (!initialized || !seat(raw.from)) return failure<void>(LobbyReason::authority, "unadmitted setup sender");
             if (envelope->revision > state.revision) return failure<void>(LobbyReason::stale_revision, "future setup attempt");
             if (envelope->revision < state.revision || state.phase == LobbyPhase::staging) return core::Result<void>::success();
@@ -1012,14 +1125,18 @@ struct LobbyRuntime {
             if (!seat(raw.from)) return failure<void>(LobbyReason::authority, "unadmitted room sender");
             if (const auto* refused = std::get_if<LobbyRejected>(&frame)) {
                 // A guest may refuse its own admission, never another seat or host-owned choices.
-                if (state.phase != LobbyPhase::staging || !state.content || refused->revision > state.revision
-                    || refused->reason != LobbyReason::setup_failed || !refused->message.starts_with("mod content"))
-                    return failure<void>(LobbyReason::authority, "invalid guest content refusal");
+                const auto error = lobby_diagnostic(refused->reason, refused->message);
+                const bool missing_map = is_lobby_missing_map(error);
+                if (state.phase != LobbyPhase::staging || refused->revision > state.revision
+                    || !reported_refusal(error) || (!missing_map && !state.content))
+                    return failure<void>(LobbyReason::authority, "invalid guest admission refusal");
+                const auto reason = refused->reason;
                 const auto message = refused->message;
-                const auto name = seat(raw.from)->selection.name;
-                static_cast<void>(post(state.host, name + ": " + message, true));
-                auto removed = remove(raw.from, LobbyReason::setup_failed, false, message);
-                notice = LobbyNotice{state.room, state.revision, LobbyReason::setup_failed, message};
+                const auto line = seat(raw.from)->selection.name + ": " + message;
+                static_cast<void>(post(state.host, line, true));
+                auto removed = remove(raw.from, reason, false, message);
+                // The host has the map itself, so its own notice must say whose computer lacks it.
+                notice = LobbyNotice{state.room, state.revision, reason, missing_map ? sanitize_lobby_text(line, 512) : message};
                 return removed;
             }
             if (const auto* request = std::get_if<LobbyRequest>(&frame)) {
@@ -1027,10 +1144,11 @@ struct LobbyRuntime {
                 if (!applied) {
                     if (!seat(raw.from)) return core::Result<void>::success();
                     const bool budget_exhausted = applied.error().code == lobby_diagnostic(LobbyReason::resource_limit, "").code;
-                    const bool stale_and_unrebasable = request->revision != state.revision
-                        && !(request->action == LobbyAction::select && request->revision < state.revision && request->revision >= rebase_floor);
+                    const bool stale_and_unrebasable = request->revision != state.revision && !rebases(raw.from, *request);
                     const auto reason = budget_exhausted ? LobbyReason::resource_limit
                         : (stale_and_unrebasable ? LobbyReason::stale_revision : LobbyReason::invalid_choice);
+                    if (request->action == LobbyAction::select)
+                        if (auto refused = refuse_choice(raw.from, request->selection); !refused) return refused;
                     if (auto rejected = reject(raw.from, applied.error(), reason); !rejected) return rejected;
                     if (reason == LobbyReason::stale_revision && seat(raw.from)) return send(raw.from, state);
                     return core::Result<void>::success();
@@ -1061,9 +1179,10 @@ struct LobbyRuntime {
                 if (frozen != *snapshot) return failure<void>(LobbyReason::frozen, "in-flight room choices changed");
             }
             if (auto valid = validate(*snapshot, snapshot->phase != LobbyPhase::staging); !valid) {
-                if (snapshot->phase == LobbyPhase::staging && valid.error().message.starts_with("mod content")) {
+                if (snapshot->phase == LobbyPhase::staging && reported_refusal(valid.error())) {
+                    // An older host answers a missing-map report with its ordinary rejection, which ends the wait below as well.
                     auto sent = send(state.host, LobbyRejected{{state.room, snapshot->revision,
-                        LobbyReason::setup_failed, valid.error().message}});
+                        is_lobby_missing_map(valid.error()) ? LobbyReason::invalid_choice : LobbyReason::setup_failed, valid.error().message}});
                     if (!sent) return valid;
                     admission_refusal = valid.error(); admission_refusal_since = now.value_or(0);
                     return core::Result<void>::success();
@@ -1079,6 +1198,7 @@ struct LobbyRuntime {
                 && ((!setup && (!setup_pending || preparation.has_value())) || state.frozen_revision != snapshot->frozen_revision);
             if (snapshot->phase == LobbyPhase::staging) reset_setup();
             state = *snapshot; chat_sequence = state.chat_sequence; initialized = true; awaiting_snapshot = false;
+            drop_early_setup(state.revision);
             if (new_start) {
                 if (!preparation) reset_setup();
                 else if (!prepared_offer) return refuse_preparation("host announced setup before local campaign was prepared");
@@ -1102,7 +1222,7 @@ struct LobbyRuntime {
         if (const auto* cancel = std::get_if<LobbyCancel>(&frame)) {
             if (state.phase != LobbyPhase::starting || cancel->revision != state.frozen_revision)
                 return failure<void>(LobbyReason::stale_revision, "unexpected Start cancellation");
-            notice = *cancel; reset_setup(); state.phase = LobbyPhase::staging; state.frozen_revision = 0; state.start_attempt = {}; clear_ready();
+            notice = *cancel; reset_setup(); drop_early_setup(cancel->revision + 1); state.phase = LobbyPhase::staging; state.frozen_revision = 0; state.start_attempt = {}; clear_ready();
             return core::Result<void>::success();
         }
         if (const auto* closed = std::get_if<LobbyClosed>(&frame)) {
@@ -1142,6 +1262,7 @@ core::Result<LobbySession> LobbySession::host(MessageTransport& transport, std::
     value->state.mounted_mods = value->hooks.mounted_mods;
     value->state.content = value->hooks.admission_content;
     value->state.seats.push_back({transport.self(), sim::SeatId{1}, player, clean_selection(std::move(selection)), false});
+    LobbyRuntime::clear_ready(value->state); // a campaign host is ready from the start
     if (auto valid = value->validate(value->state); !valid) return core::Result<LobbySession>::failure(valid.error());
     value->initialized = true; return core::Result<LobbySession>::success(LobbySession(std::move(value)));
 }
@@ -1169,7 +1290,8 @@ core::Result<void> LobbySession::admit(PeerIndex peer, std::string identity, Lob
         value.clear_changed_ready(value.state.seats, candidate.seats);
     }
     if (auto valid = value.validate(candidate); !valid) return valid;
-    if (auto advanced = value.advance(true); !advanced) return advanced;
+    if (auto advanced = value.advance(true, true); !advanced) return advanced;
+    value.seat_ready_floor[peer] = value.state.revision;
     candidate.revision = value.state.revision; value.state = std::move(candidate); ++value.next_seat; value.identities.emplace(peer, std::move(identity));
     return value.broadcast(value.state);
 }
@@ -1177,7 +1299,8 @@ core::Result<void> LobbySession::assign(PeerIndex peer, LobbySelection selection
     auto& value = *runtime_; if (auto valid = value.allowed(revision); !valid) return valid;
     return value.edit(peer, std::move(selection), player);
 }
-core::Result<void> LobbySession::configure_game(LobbyGame game, std::vector<LobbySeat> assignments, std::uint64_t revision) {
+core::Result<void> LobbySession::configure_game(LobbyGame game, std::vector<LobbySeat> assignments, std::uint64_t revision,
+    LobbyReadyEffect effect) {
     auto& value = *runtime_; if (auto valid = value.allowed(revision); !valid) return valid;
     if (assignments.size() != value.state.seats.size()) return failure<void>(LobbyReason::authority, "configuration cannot change room membership");
     auto candidate = value.state; candidate.game = std::move(game);
@@ -1188,19 +1311,22 @@ core::Result<void> LobbySession::configure_game(LobbyGame game, std::vector<Lobb
         next.selection = clean_selection(std::move(next.selection)); next.ready = previous.ready;
     }
     candidate.seats = std::move(assignments);
-    if (candidate.game != value.state.game) for (auto& seat : candidate.seats) seat.ready = false;
+    const bool resets = effect == LobbyReadyEffect::reset || lobby_edit_resets_ready(value.state.game, candidate.game);
+    if (resets) LobbyRuntime::clear_ready(candidate);
     else value.clear_changed_ready(value.state.seats, candidate.seats);
     if (auto valid = value.validate(candidate); !valid) return valid;
     if (candidate == value.state) return core::Result<void>::success();
-    if (auto advanced = value.advance(); !advanced) return advanced;
+    if (auto advanced = value.advance(false, !resets); !advanced) return advanced;
     candidate.revision = value.state.revision; value.state = std::move(candidate); return value.broadcast(value.state);
 }
 core::Result<void> LobbySession::set_game(LobbyGame game, std::uint64_t revision) {
     auto& value = *runtime_; if (auto valid = value.allowed(revision); !valid) return valid;
     if (game == value.state.game) return core::Result<void>::success();
-    auto candidate = value.state; candidate.game = std::move(game); for (auto& seat : candidate.seats) seat.ready = false;
+    auto candidate = value.state; candidate.game = std::move(game);
+    const bool resets = lobby_edit_resets_ready(value.state.game, candidate.game);
+    if (resets) LobbyRuntime::clear_ready(candidate);
     if (auto valid = value.validate(candidate); !valid) return valid;
-    if (auto advanced = value.advance(); !advanced) return advanced;
+    if (auto advanced = value.advance(false, !resets); !advanced) return advanced;
     candidate.revision = value.state.revision; value.state = std::move(candidate); return value.broadcast(value.state);
 }
 core::Result<void> LobbySession::request(LobbyAction action, std::uint64_t revision, LobbySelection selection) {
@@ -1264,6 +1390,23 @@ core::Result<void> LobbySession::start(std::uint64_t revision) {
 }
 bool LobbySession::start_pending() const { return runtime_->start_pending.has_value(); }
 bool LobbySession::setup_pending() const { return runtime_->setup_pending; }
+core::Result<void> LobbySession::expire_skirmish_load(bool host_loaded) {
+    auto& value = *runtime_;
+    if (!value.is_host || value.state.phase != LobbyPhase::starting || !value.setup
+        || lobby_game_mode(value.state.game) != LobbyGameMode::skirmish)
+        return failure<void>(LobbyReason::authority, "Only the host can cancel a loading skirmish.");
+    std::string missing;
+    // Setup uses the dense frozen roster, not the native (possibly sparse) transport slots.
+    for (PeerIndex i = 0; i < value.state.seats.size(); ++i) {
+        const auto& seat = value.state.seats[i];
+        if (seat.peer == value.state.host ? host_loaded : value.setup->accepted(i)) continue;
+        if (!missing.empty()) missing += ", ";
+        missing += seat.selection.name.empty() ? "Player " + std::to_string(i + 1) : seat.selection.name;
+    }
+    // A TCP roster already froze before setup. A relay Lock can also be in flight.
+    // Publish the reason on every ordered host edge before draining the room.
+    return value.terminal(LobbyReason::load_timeout, std::move(missing));
+}
 core::Result<void> LobbySession::cancel_start() {
     auto& value = *runtime_;
     if (!value.is_host || !value.start_pending) return failure<void>(LobbyReason::frozen, "no Start is pending");
@@ -1330,7 +1473,7 @@ core::Result<void> LobbyRuntime::begin_start(const std::uint64_t revision) {
             }
             value.state = std::move(frozen); value.preparation = std::move(manifest);
             value.manifest_digest = manifest_hash(encoded_manifest.value()); value.preparation_seats = std::move(roster);
-            // value_or(0) never applies: a seat becomes ready only inside pump (guest requests arrive through receive),
+            // value_or(0) never applies: a guest becomes ready only inside pump (its requests arrive through receive),
             // after pump has set now, and begin_start refuses until every seat is ready.
             value.preparation_since = value.now.value_or(0); value.start_pending = revision;
             if (auto sent = value.broadcast(*value.preparation); !sent) return sent;
@@ -1359,10 +1502,12 @@ core::Result<void> LobbyRuntime::begin_start(const std::uint64_t revision) {
             // without accepting duplicate credentials or closing the host room.
             if (auto advanced = value.advance(); !advanced) return advanced;
             value.clear_ready();
-            error.message = "Connections are not ready. Everyone must accept the setup again before Start.";
+            const std::string again = std::string(ready_rules(value.state).host_always_ready ? "Every other player" : "Everyone")
+                + " must accept the setup again before Start.";
+            error.message = "Connections are not ready. " + again;
             value.notice = LobbyNotice{value.state.room, value.state.revision, LobbyReason::setup_failed, error.message};
             if (auto sent = value.broadcast(value.state); !sent) {
-                auto send_error = sent.error(); send_error.message += " Everyone must accept the setup again before Start.";
+                auto send_error = sent.error(); send_error.message += " " + again;
                 return core::Result<void>::failure(std::move(send_error));
             }
         }
@@ -1505,7 +1650,7 @@ core::Result<void> LobbySession::pump(std::uint64_t now) {
             if (value.state.phase == LobbyPhase::starting) {
                 if (auto aborted = value.abort(LobbyReason::link_closed, "seat removed during Start"); !aborted) return aborted;
             } else {
-                if (auto advanced = value.advance(); !advanced) return advanced;
+                if (auto advanced = value.advance(false, true); !advanced) return advanced; // lost players only
                 if (auto sent = value.broadcast(value.state); !sent) return sent;
             }
         }
@@ -1514,6 +1659,12 @@ core::Result<void> LobbySession::pump(std::uint64_t now) {
         && value.is_host && value.state.phase == LobbyPhase::staging) {
         if (auto advanced = value.advance(); !advanced) return advanced;
         value.clear_ready();
+        if (auto sent = value.broadcast(value.state); !sent) return sent;
+    }
+    if (value.is_host && value.state.phase == LobbyPhase::staging && !value.start_pending && value.hooks.acceptance_settled
+        && std::any_of(value.state.seats.begin(), value.state.seats.end(), [](const auto& seat) { return !seat.ready; })
+        && value.hooks.acceptance_settled(value.state) && value.validate(value.state, true)) {
+        for (auto& seat : value.state.seats) seat.ready = true;
         if (auto sent = value.broadcast(value.state); !sent) return sent;
     }
     // Drain a bounded batch before setup can publish commitment. If the batch

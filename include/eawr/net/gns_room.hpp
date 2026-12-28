@@ -86,6 +86,9 @@ public:
     // Model a lost member connection. Before Lock, losing the host closes the
     // room; after Lock a member is held and can reattach with the same identity.
     core::Result<void> disconnect(PeerIndex slot);
+    // Model the service moving a seat of a locked room to a new identity, on a claim the host accepted (hot join). Never the
+    // host's seat, an attached one, a kicked identity or one already in the room. The former occupant's endpoint is dead.
+    core::Result<std::shared_ptr<GnsRoomEndpoint>> hand_over(PeerIndex slot, std::string identity);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

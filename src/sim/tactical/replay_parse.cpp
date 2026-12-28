@@ -55,6 +55,9 @@ core::Result<TacticalReplay> parse_replay(
     if (auto section = parse_object_turns(reader, logical_path, replay, object_turn_count); !section) {
         return core::Result<TacticalReplay>::failure(section.error());
     }
+    if (auto section = parse_searched_ticks(reader, logical_path, replay); !section) {
+        return core::Result<TacticalReplay>::failure(section.error());
+    }
     if (reader.remaining() != 0) {
         return fail<Parsed>(diagnostic_codes::malformed,
             "trailing bytes after command table at offset " + std::to_string(reader.offset()) + ": "

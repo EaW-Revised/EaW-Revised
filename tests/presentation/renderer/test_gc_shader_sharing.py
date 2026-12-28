@@ -50,7 +50,7 @@ class GalacticShaderSharingContracts(unittest.TestCase):
     def test_fog_variant_shares_and_detach_frees_only_what_it_owns(self):
         source = text("src/presentation/godot/renderer_fog.cpp")
         detach = source.split("void GodotRenderer::Impl::detach_fog_consumer", 1)[1].split("\n}\n", 1)[0]
-        self.assertRegex(detach, r"if \(!consumer\.shared_shader\)\s*render_churn::free_rid\(\*rendering, consumer\.shader")
+        self.assertRegex(detach, r"if \(!consumer\.shared_shader\) \{\s*forget_shader_parameter_list\(consumer\.shader\);\s*render_churn::free_rid\(\*rendering, consumer\.shader")
         self.assertIn("consumer.shared_shader.reset();", detach)
         # Only a variant that passed both admission checks is cached, so a hit can skip them.
         attach = source.split("GodotRenderer::Impl::attach_fog_consumer", 1)[1]

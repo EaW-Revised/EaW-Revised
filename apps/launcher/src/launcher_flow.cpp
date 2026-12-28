@@ -1,10 +1,12 @@
 #include "launcher_flow.hpp"
 
+#include "error_report.hpp"
 #include "launch_plan.hpp"
 #include "instance.hpp"
 #include "launcher_state.hpp"
 #include "text_formats.hpp"
 #include "../../../include/eawr/core/sha256.hpp"
+#include "../../../include/eawr/platform/steam_launch.hpp"
 #include "../../../include/eawr/presentation/ui/render_thread_setting.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,12 +59,18 @@ struct Context {
     Ui& ui;
     Log& log;
 
-    int fail(const std::string& message, const std::string& extra_log = {}) const {
+    int fail(const std::string& message, const fs::path& game_log = {}, std::optional<StoppedProgram> stopped = std::nullopt) const {
         log.line("error: " + message);
-        std::string text = message;
-        if (!log.file().empty()) text += "\n\nDetails are in " + path_to_utf8(log.file());
-        if (!extra_log.empty()) text += "\nGame log: " + extra_log;
-        ui.show_error(kTitle, text);
+        ErrorInputs inputs;
+        inputs.title = kTitle;
+        inputs.problem = message;
+        inputs.launcher_dir = options.launcher_dir;
+        inputs.launcher_log = log.file();
+        inputs.game_log = game_log;
+        inputs.report_folder = options.report_folder;
+        inputs.user = {home_folder(), short_form(home_folder()), user_name()};
+        inputs.stopped = std::move(stopped);
+        ui.show_report(make_error_report(inputs));
         return kExitError;
     }
 };
@@ -361,7 +370,12 @@ bool portable_profile_id(const std::string& id) {
              && lower[3] >= '0' && lower[3] <= '9');
 }
 
-std::string failure_from_report(const fs::path& report) {
+struct FailureReport {
+    std::string failure;                    // the game's own explanation
+    std::vector<std::string> unfit_patches; // submod features that do not fit the installed mods, "<layer id>:<name>"
+};
+
+FailureReport failure_from_report(const fs::path& report) {
     std::ifstream stream(report, std::ios::binary);
     if (!stream) return {};
     const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
@@ -369,10 +383,40 @@ std::string failure_from_report(const fs::path& report) {
     if (!json) return {};
     const std::string* status = json->string_member("status");
     const std::string* failure = json->string_member("failure");
-    return status != nullptr && *status == "failed" && failure != nullptr ? *failure : std::string();
+    if (status == nullptr || *status != "failed" || failure == nullptr) return {};
+    FailureReport result{*failure, {}};
+    if (const auto* names = json->member("unfit_patches"); names && names->kind == JsonValue::Kind::array)
+        for (const auto& name : names->array)
+            if (name.kind == JsonValue::Kind::string && !name.string.empty()) result.unfit_patches.push_back(name.string);
+    return result;
+}
+
+// "mods:Low:tray" in the words of the game's message: "tray" of mods:Low.
+std::string feature_words(const std::string& id) {
+    const auto at = id.rfind(':');
+    return at == std::string::npos ? '"' + id + '"' : '"' + id.substr(at + 1) + "\" of " + id.substr(0, at);
+}
+
+enum class Unfit : std::uint8_t { no_question, start_without, cancelled };
+
+// A quote ends a value, as in the original game. Windows reads the \" of "MODPATH=Mods\x\" as a quote inside the
+// argument, so the options after it arrive in the same argument: there a space or a quote ends each of them.
+std::vector<std::wstring> split_launch_option(const std::wstring& argument) {
+    std::vector<std::wstring> parts;
+    std::size_t end = argument.find(L'"');
+    if (end != 0) parts.push_back(argument.substr(0, end));
+    while (end != std::wstring::npos) {
+        const std::size_t start = argument.find_first_not_of(L" \t\"", end);
+        if (start == std::wstring::npos) break;
+        end = argument.find_first_of(L" \t\"", start);
+        parts.push_back(argument.substr(start, end - start));
+    }
+    return parts;
 }
 
 } // namespace
+
+std::optional<bool> Ui::ask(const std::string&, const std::string&, const std::string&, const std::string&) { return std::nullopt; }
 
 Options parse_command_line(const std::vector<std::wstring>& args) {
     Options options;
@@ -421,13 +465,11 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
         } else if (argument == L"--no-fog") {
             options.no_fog = true;
         } else if (argument == L"--render-thread") {
-            if (index + 1 >= args.size() || (args[index + 1] != L"safe" && args[index + 1] != L"separate")) {
-                options.error = "--render-thread needs safe or separate.";
-            } else {
-                options.safe_render_thread = args[++index] == L"safe";
-            }
+            // Removed (#5255): the game always uses the Separate render thread. An old shortcut must still start it.
+            options.render_thread_ignored = true;
+            if (index + 1 < args.size() && !args[index + 1].starts_with(L"-")) ++index;
         } else if (argument == L"--safe-render-thread") {
-            options.safe_render_thread = true;
+            options.render_thread_ignored = true;
         } else if (argument == L"--instance") {
             if (const std::wstring* text = value("--instance")) {
                 if (*text == L"auto") {
@@ -452,6 +494,21 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
             options.extra.push_back(argument);
         }
         if (!options.error.empty()) break;
+    }
+    if (options.mods) {
+        std::vector<std::wstring> rest;
+        for (std::wstring& argument : options.extra) {
+            std::vector<std::wstring> parts = split_launch_option(argument);
+            if (std::none_of(parts.begin(), parts.end(), platform::steam_launch::is_mod_argument)) {
+                rest.push_back(std::move(argument));
+                continue;
+            }
+            for (std::wstring& part : parts) {
+                auto& target = platform::steam_launch::is_mod_argument(part) ? options.steam_mods : rest;
+                target.push_back(std::move(part));
+            }
+        }
+        options.extra = std::move(rest);
     }
     return options;
 }
@@ -801,6 +858,8 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (!value && !argument.starts_with(L"--eawr-")) unknown += " " + path_to_utf8(path_from_argument(argument));
     }
     if (!unknown.empty()) log.line("arguments EAWR does not know, ignored:" + unknown);
+    if (options.render_thread_ignored)
+        log.line("the render thread option is gone and is ignored: the game always uses the Separate render thread");
     if (resolution.remember) {
         LauncherState state = load_state(options.user_data);
         state.game_root = game_root;
@@ -845,7 +904,6 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     inputs.no_fog = options.no_fog;
     inputs.engine_unverified = engine_unverified;
     inputs.report = state_dir / "front-end-report.json";
-    inputs.safe_render_thread = options.safe_render_thread;
     fs::path settings_file;
     {
         const fs::path viewer_data = multi ? instance_viewer_dir(options.user_data, instance) : primary_viewer;
@@ -859,12 +917,6 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         // Godot starts in the launcher folder; relative overrides must name the
         // same file here even when EAWR.exe was called from another directory.
         if (!settings_file.empty() && settings_file.is_relative()) settings_file = options.launcher_dir / settings_file;
-        std::ifstream stream(settings_file, std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-        if (!inputs.safe_render_thread.has_value()) {
-            if (const auto saved = presentation::ui::stored_render_thread(text))
-                inputs.render_thread = *saved == presentation::ui::RenderThreadSetting::safe ? L"safe" : L"separate";
-        }
     }
     const auto refresh_depth_prepass = [&] {
         const bool explicit_depth = std::any_of(options.extra.begin(), options.extra.end(), [](const std::wstring& arg) {
@@ -883,16 +935,17 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (*it != L"--eawr-mod-names-file") { ++it; continue; }
         it = inputs.extra.erase(it);
         if (it != inputs.extra.end() && !it->starts_with(L"--")) {
-            const fs::path path(*it);
+            const fs::path path = path_from_argument(*it);
             if (path.is_absolute()) inputs.mod_names_file = path;
             it = inputs.extra.erase(it);
         }
     }
     if (multi) {
-        // Saves and the font cache stay shared with the first instance; the host port is this instance's own.
+        // Saves, the font cache and the prepared shaders stay shared with the first instance; the host port is this instance's own.
         inputs.save_dir = primary_viewer / "saves";
         inputs.font_cache = primary_viewer / "fonts";
         inputs.digest_cache = primary_viewer / "mods" / "cache" / "content";
+        inputs.shader_store = primary_viewer;
         inputs.lan_game_port = instance_host_port(instance);
     }
     const fs::path next_action = state_dir / "next-action.json";
@@ -921,11 +974,10 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (!format || *format != "eawr-mod-profile" || !version || version->kind != JsonValue::Kind::number
             || version->number != 1 || !profile_id || *profile_id != *id
             || !launch || launch->kind != JsonValue::Kind::object) return false;
-        const auto* render = launch->string_member("render_thread");
-        if (!render || (*render != "safe" && *render != "separate")) return false;
+        // An old profile's launch.render_thread is not read: Separate is the only mode (#5255).
         inputs.mod_profile = profile;
+        inputs.skip_patches.clear(); // asked again at every start
         launch_profile = *id;
-        inputs.render_thread = widen_ascii(*render);
         const auto* skip = launch->member("skip_intros");
         inputs.skip_intros = skip && skip->kind == JsonValue::Kind::boolean && skip->boolean;
         // launch.no_fog is the profile's own option; the command line's --no-fog stays on for every profile.
@@ -950,7 +1002,32 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
             const auto path = path_from_utf8(*names);
             if (path.is_absolute()) inputs.mod_names_file = path;
         }
+        // The manager's own switch, not the profile's. A request without it keeps what the manager last asked for.
+        if (const auto* console = action.member("debug_console"); console && console->kind == JsonValue::Kind::boolean)
+            inputs.debug_console = console->boolean;
         return true;
+    };
+    // The game refused its start because submod features do not fit the installed mods (docs/submod-patches.md, SMP-11): the
+    // player may start without them. Only this game leaves them out.
+    const auto ask_start_without = [&](const ChildResult& game) {
+        if (!game.started || game.exit_code == 0 || runner.session_closed()) return Unfit::no_question;
+        const auto report = failure_from_report(inputs.report);
+        std::vector<std::string> names;
+        for (const auto& name : report.unfit_patches)
+            if (std::find(inputs.skip_patches.begin(), inputs.skip_patches.end(), name) == inputs.skip_patches.end()) names.push_back(name);
+        if (names.empty()) return Unfit::no_question;
+        const bool one = names.size() == 1;
+        std::string listed;
+        for (const auto& name : names) listed += (listed.empty() ? "" : ", ") + feature_words(name);
+        const auto answer = ui.ask(kTitle, report.failure + "\n\nYou can start without " + listed
+            + ". Everything else stays as it is.\nSaved games made with " + (one ? "it" : "them")
+            + " may not load, and in multiplayer every player has to make the same choice.",
+            one ? "Start without this feature" : "Start without these features", "Cancel");
+        if (!answer) return Unfit::no_question;
+        log.line("submod features that do not fit: " + listed + (*answer ? "; starting without them" : "; the player cancelled the start"));
+        if (!*answer) return Unfit::cancelled;
+        inputs.skip_patches.insert(inputs.skip_patches.end(), names.begin(), names.end());
+        return Unfit::start_without;
     };
     // Instance n >= 2: the game's user:// follows APPDATA, set only for the game child (never the manager).
     const auto game_environment = [&](bool on) {
@@ -977,6 +1054,8 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                                 + path_to_utf8(options.user_data / "mods" / "profiles") + ".");
         }
     }
+    std::wstring steam_mods;   // one argument; '|' cannot be part of a file name
+    for (const std::wstring& argument : options.steam_mods) steam_mods += (steam_mods.empty() ? L"" : L"|") + argument;
     // Bound immediate restart requests, but reset after a real game session.
     unsigned rapid_restarts = 0;
     for (;;) {
@@ -988,16 +1067,6 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         fs::remove(next_action, error);
         if (error) return context.fail("EAWR cannot clear the launch request: " + error.message());
         fs::remove(inputs.report, error);   // never blame a new failure on an old report
-        if (!manager) {
-            if (inputs.safe_render_thread.has_value()) {
-                log.line(std::string("render thread: ") + (*inputs.safe_render_thread ? "safe" : "separate") + " (command line)");
-            } else if (inputs.render_thread) {
-                log.line(std::string("render thread: ") + (*inputs.render_thread == L"safe" ? "safe" : "separate")
-                         + (inputs.mod_profile ? " (mod profile)" : " (saved setting)"));
-            } else {
-                log.line("render thread: project default");
-            }
-        }
         if (!manager && !game_data_problem.empty()) return context.fail(game_data_problem);
         if (!manager) refresh_depth_prepass();
         std::vector<std::wstring> args = manager
@@ -1006,11 +1075,16 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
             args.insert(args.end(), {L"--eawr-watchdog", path_argument(watchdog_dir / "watchdog.json"),
                                     L"--eawr-watchdog-token", widen_ascii(runner.watchdog_token())});
         }
+        // Once: a manager started again by the watchdog keeps what the player chose since.
+        if (manager && !steam_mods.empty()) {
+            log.line("mods from the launch options: " + path_to_utf8(path_from_argument(steam_mods)));
+            args.insert(args.end(), {L"--eawr-steam-mods", std::exchange(steam_mods, {})});
+        }
         log.line("starting " + path_to_utf8(godot));
 
         // The log of a GAME child (the manager is never named here): instance 1 uses the first user:// folder as before,
         // an extra instance has its own because only its games run with the redirected APPDATA.
-        const std::string godot_log = path_to_utf8((multi ? instance_viewer_dir(options.user_data, instance) : options.user_data) / "logs" / "godot.log");
+        const fs::path godot_log = (multi ? instance_viewer_dir(options.user_data, instance) : options.user_data) / "logs" / "godot.log";
         int live_error = 0;
         const auto poll_manager = [&] {
             if (live_error) return;
@@ -1037,28 +1111,33 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
             }
             if (!select_profile(*request)) { result("failed", 0); return; }
             if (!game_data_problem.empty()) { context.fail(game_data_problem); result("failed", 0); return; }
-            fs::remove(inputs.report, io_error);
-            bool published = false;
-            PendingMark pending(launch_pending, id, self.pid);
-            const auto publish = [&](unsigned pid) {
-                published = publish_started(id, pid, pending);
-                return published;
-            };
-            game_environment(true);
             refresh_depth_prepass();
-            const ChildResult game = runner.run_monitored(godot, godot_arguments(inputs), options.launcher_dir, {}, publish);
-            game_environment(false);
-            pending.release();
-            if (published) fs::remove(running_state, io_error);
-            if (runner.session_closed()) return;
-            if (published && io_error) live_error = context.fail("EAWR cannot clear the running game state: " + io_error.message());
+            ChildResult game;
+            Unfit unfit = Unfit::no_question;
+            do {
+                fs::remove(inputs.report, io_error);
+                bool published = false;
+                PendingMark pending(launch_pending, id, self.pid);
+                const auto publish = [&](unsigned pid) {
+                    published = publish_started(id, pid, pending);
+                    return published;
+                };
+                game_environment(true);
+                game = runner.run_monitored(godot, godot_arguments(inputs), options.launcher_dir, {}, publish);
+                game_environment(false);
+                pending.release();
+                if (published) fs::remove(running_state, io_error);
+                if (runner.session_closed()) return;
+                if (published && io_error) live_error = context.fail("EAWR cannot clear the running game state: " + io_error.message());
+                unfit = live_error ? Unfit::no_question : ask_start_without(game);
+            } while (unfit == Unfit::start_without);
             if (!game.started) context.fail("EAWR could not start the game: " + game.error, godot_log);
-            else if (game.exit_code != 0) {
-                std::string reason = game.exit_code == kExitGpuReset ? "The game stopped: GPU reset." : failure_from_report(inputs.report);
+            else if (game.exit_code != 0 && unfit != Unfit::cancelled) {
+                std::string reason = game.exit_code == kExitGpuReset ? "The game stopped: GPU reset." : failure_from_report(inputs.report).failure;
                 if (reason.empty() && game.seconds < kEarlyExitSeconds)
                     reason = "The game stopped right after starting (exit code " + std::to_string(game.exit_code) + ").";
                 if (game.exit_code == kExitGpuReset) log.line(reason); // The still-open manager presents the result.
-                else if (!reason.empty()) context.fail(reason, godot_log);
+                else if (!reason.empty()) context.fail(reason, godot_log, StoppedProgram{"game", game.exit_code, game.seconds});
             }
             // A request from the game must not relaunch the already-open manager.
             fs::remove(next_action, io_error);
@@ -1067,20 +1146,31 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         // An extra instance runs its one game directly: it publishes its own running state and result.
         const bool direct_instance = multi && !manager;
         ChildResult child;
+        Unfit unfit = Unfit::no_question;
+        const auto again_without = [&] {
+            unfit = ask_start_without(child);
+            if (unfit != Unfit::start_without) return false;
+            std::error_code io_error;
+            fs::remove(inputs.report, io_error);
+            args = godot_arguments(inputs);
+            return true;
+        };
         if (direct_instance) {
             const std::string id = options.profile.value_or(std::string());
-            bool published = false;
-            PendingMark pending(launch_pending, id, self.pid);
-            const auto publish = [&](unsigned pid) {
-                published = publish_started(id, pid, pending);
-                return published;
-            };
-            game_environment(true);
-            child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
-            game_environment(false);
-            std::error_code io_error;
-            pending.release();
-            if (published) fs::remove(running_state, io_error);
+            do {
+                bool published = false;
+                PendingMark pending(launch_pending, id, self.pid);
+                const auto publish = [&](unsigned pid) {
+                    published = publish_started(id, pid, pending);
+                    return published;
+                };
+                game_environment(true);
+                child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
+                game_environment(false);
+                std::error_code io_error;
+                pending.release();
+                if (published) fs::remove(running_state, io_error);
+            } while (again_without());
             const bool ok = child.started && child.exit_code == 0;
             const std::string result = "{\"profile\":" + json_quote(id) + ",\"status\":\"" + (ok ? "finished" : "failed")
                 + "\",\"exit_code\":" + std::to_string(child.exit_code) + ",\"instance\":" + std::to_string(instance) + "}\n";
@@ -1092,19 +1182,21 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                 // A game started from this loop's own request (--profile, or a manager launch that ended the manager).
                 // The same running-state hand-over as the other paths: the pending marker goes the moment game-running.json
                 // is written. A failed write never stops this game (it is not a stay-open launch with a result to report).
-                PendingMark pending(launch_pending, launch_profile, self.pid);
-                bool published = false;
-                const auto publish = [&](unsigned pid) {
-                    published = publish_started(launch_profile, pid, pending);
-                    if (!published) log.line("could not publish the running game state");
-                    return true;
-                };
-                child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
-                pending.release();
-                if (published) {
-                    std::error_code io_error;
-                    fs::remove(running_state, io_error);
-                }
+                do {
+                    PendingMark pending(launch_pending, launch_profile, self.pid);
+                    bool published = false;
+                    const auto publish = [&](unsigned pid) {
+                        published = publish_started(launch_profile, pid, pending);
+                        if (!published) log.line("could not publish the running game state");
+                        return true;
+                    };
+                    child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
+                    pending.release();
+                    if (published) {
+                        std::error_code io_error;
+                        fs::remove(running_state, io_error);
+                    }
+                } while (again_without());
             }
         }
         if (runner.session_closed()) return kExitOk;
@@ -1152,18 +1244,19 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                  + std::to_string(child.exit_code) + " after " + std::to_string(child.seconds) + " s");
         if (manager && child.exit_code != 0) {
             if (child.seconds < kEarlyExitSeconds) {
-                context.fail("The mod manager stopped right after starting (exit code " + std::to_string(child.exit_code) + ").");
+                context.fail("The mod manager stopped right after starting (exit code " + std::to_string(child.exit_code) + ").", {},
+                             StoppedProgram{"mod manager", child.exit_code, child.seconds});
             }
             return static_cast<int>(child.exit_code);
         }
-        if (child.exit_code != 0) {
+        if (child.exit_code != 0 && unfit != Unfit::cancelled) {
             // The viewer's report names a startup failure at any time (first-run provisioning can take minutes). Without one, only an
             // exit right after starting is shown; a crash after a long session has nothing to explain and stays in the log.
-            std::string reason = child.exit_code == kExitGpuReset ? "The game stopped: GPU reset." : failure_from_report(inputs.report);
+            std::string reason = child.exit_code == kExitGpuReset ? "The game stopped: GPU reset." : failure_from_report(inputs.report).failure;
             if (reason.empty() && child.seconds < kEarlyExitSeconds) {
                 reason = "The game stopped right after starting (exit code " + std::to_string(child.exit_code) + ").";
             }
-            if (!reason.empty()) context.fail(reason, godot_log);
+            if (!reason.empty()) context.fail(reason, godot_log, StoppedProgram{"game", child.exit_code, child.seconds});
         }
         if (direct_instance) return static_cast<int>(child.exit_code);   // one game per extra instance
         if (child.exit_code != 0 || !action) return static_cast<int>(child.exit_code);

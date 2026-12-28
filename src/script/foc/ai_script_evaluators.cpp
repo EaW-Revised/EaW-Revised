@@ -5,6 +5,7 @@
 
 #include "ai_engine.hpp"
 #include "ai_mode.hpp"
+#include "galactic_ai_world.hpp"
 #include "serial_request.hpp"
 #include "tactical_ai_internal.hpp"
 
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <utility>
 
 namespace eawr::script::foc::tactical_ai_detail {
@@ -63,6 +65,48 @@ std::string key_of(const ai::ParameterValue& value) {
     return "s" + std::to_string(text.size()) + ":" + text + ";";
 }
 
+// The planet reads of the galactic evaluators, from the completed galaxy the AI's perceptions read. A battle's evaluators
+// take the battle's own calls instead (register_battle_object_bindings).
+void register_galactic_planet_reads(authoritative::ScriptScheduler& scripts, const std::shared_ptr<Host>& host,
+    std::vector<core::Diagnostic>& errors) {
+    using authoritative::BindingContext;
+    using authoritative::ValueList;
+    const auto galaxy = [host]() -> std::shared_ptr<const sim::galactic::GalacticSnapshot> {
+        const auto* world = dynamic_cast<const ai::GalacticWorld*>(host->ai_world.get());
+        return world ? world->completed_world() : nullptr;
+    };
+    // GA-08, WGA-470: every planet of the galaxy, destroyed ones included, newest first.
+    if (auto added = scripts.register_binding("FindPlanet.Get_All_Planets", [galaxy](BindingContext&, const ValueList&)
+            -> core::Result<ValueList> {
+        const auto snapshot = galaxy();
+        if (!snapshot) return detail::fail("FindPlanet.Get_All_Planets: the galaxy is not available");
+        std::vector<sim::galactic::PlanetId> ids;
+        ids.reserve(snapshot->planets().size());
+        for (const auto& row : snapshot->planets()) ids.push_back(row.id);
+        std::sort(ids.begin(), ids.end(), std::greater<>{});
+        std::vector<authoritative::Value> planets;
+        planets.reserve(ids.size());
+        for (const auto id : ids) planets.push_back(detail::handle(handle_game_object, id));
+        return detail::one(authoritative::Value{std::move(planets)});
+    }); !added) errors.push_back(added.error());
+    // WGA-451: the planet's committed corruption, the fact Variable_Target.IsCorrupted reads. Any other object is a script
+    // error, as in the AI's plans.
+    if (auto added = scripts.register_method(handle_game_object, "Is_Corrupted", [galaxy](BindingContext&, const ValueList& arguments)
+            -> core::Result<ValueList> {
+        const auto* object = arguments.empty() ? nullptr : detail::as_handle(arguments[0], handle_game_object);
+        const auto snapshot = galaxy();
+        if (!object || !snapshot) return detail::fail("Is_Corrupted requires a planet of the galaxy");
+        const auto is_object = [&](const auto id) { return id == object->id; };
+        if (std::ranges::none_of(snapshot->planets(), [&](const auto& row) { return is_object(row.id); }))
+            return detail::fail("Is_Corrupted -- object is not a planet.");
+        const auto* economy = snapshot->economy_corruption();
+        if (!economy) return detail::fail("Is_Corrupted: planet corruption state is not available");
+        const auto found = std::ranges::find_if(economy->planets, [&](const auto& row) { return is_object(row.planet); });
+        if (found == economy->planets.end()) return detail::fail("Is_Corrupted: planet corruption state is not available");
+        return detail::one(detail::boolean(found->corruption != sim::galactic::corruption_fixture::Type::none));
+    }); !added) errors.push_back(added.error());
+}
+
 } // namespace
 
 struct ScriptEvaluators::Impl {
@@ -80,14 +124,20 @@ struct ScriptEvaluators::Impl {
     std::uint64_t last_time_tick{};
     std::uint64_t sequence{};
     std::atomic<bool> busy{};
-    // One AI turn's calls with equal inputs agree: the engine reads one completed view per tick.
+    // One AI turn's calls with equal inputs agree: the engine reads one completed view per tick. The GlobalValue answers a
+    // galactic call read are inputs too: they differ between callers and change within a turn (WGA-525).
+    struct Answer {
+        Outcome outcome;
+        ai::Engine::GlobalReads reads;
+    };
     std::shared_ptr<const detail::WorldView> memo_view;
-    std::map<std::string, Outcome> memo;
+    std::map<std::string, Answer> memo;
     Stats stats;
     PhaseSavepoint::Saved* phase{};
     bool phase_abandoned{};
     void retain_module(const std::string&, const Module&);
     void retain_memo_clear();
+    void retire_memo(std::map<std::string, Answer>::iterator);
     void ensure_phase_scheduler();
 
     core::Result<void> ensure_instance(Module& module) {
@@ -106,8 +156,14 @@ struct ScriptEvaluators::PhaseSavepoint::Saved {
     const sim::PartitionExecutor* executor{};
     std::unique_ptr<authoritative::ScriptScheduler::PhaseSavepoint> scheduler;
     std::map<std::string, Impl::Module> modules;
-    std::optional<std::map<std::string, Outcome>> memo;
+    std::optional<std::map<std::string, Impl::Answer>> memo;
     std::vector<std::string> inserted_memos;
+    std::map<std::string, Impl::Answer> retired_memos; // answers of before the phase that it dropped
+    void restore_memo(std::map<std::string, Impl::Answer>& rows) {
+        for (const auto& key : inserted_memos) rows.erase(key);
+        rows.merge(retired_memos);
+        inserted_memos.clear(); retired_memos.clear();
+    }
     std::shared_ptr<const detail::WorldView> view;
     Stats stats;
     std::uint64_t last_time{}, sequence{};
@@ -137,8 +193,12 @@ void ScriptEvaluators::Impl::retain_module(const std::string& path, const Module
 void ScriptEvaluators::Impl::retain_memo_clear() {
     if (!phase || phase->memo) return;
     phase->memo.emplace(std::move(memo));
-    for (const auto& key : phase->inserted_memos) phase->memo->erase(key);
-    phase->inserted_memos.clear();
+    phase->restore_memo(*phase->memo);
+}
+void ScriptEvaluators::Impl::retire_memo(const std::map<std::string, Answer>::iterator row) {
+    if (phase && !phase->memo && std::ranges::find(phase->inserted_memos, row->first) == phase->inserted_memos.end())
+        phase->retired_memos.insert(memo.extract(row));
+    else memo.erase(row);
 }
 void ScriptEvaluators::Impl::ensure_phase_scheduler() {
     if (!phase || phase->scheduler || !scheduler) return;
@@ -162,7 +222,7 @@ core::Result<void> ScriptEvaluators::PhaseSavepoint::rollback() {
         if (const auto old = saved_->modules.find(module.path); old != saved_->modules.end()) module = std::move(old->second);
     }
     if (saved_->memo) owner.memo = std::move(*saved_->memo);
-    else for (const auto& key : saved_->inserted_memos) owner.memo.erase(key);
+    else saved_->restore_memo(owner.memo);
     owner.memo_view = std::move(saved_->view); owner.stats = saved_->stats;
     owner.last_time_tick = saved_->last_time; owner.sequence = saved_->sequence;
     owner.phase = nullptr; saved_->settled = true; return core::Result<void>::success();
@@ -216,10 +276,11 @@ core::Result<std::shared_ptr<ScriptEvaluators>> ScriptEvaluators::create(
     auto scheduler = authoritative::ScriptScheduler::create(std::move(config), std::move(manifest));
     if (!scheduler) return Result::failure(scheduler.error());
     std::vector<core::Diagnostic> errors;
-    register_globals(scheduler.value(), host, errors, true, !galactic);
+    register_globals(scheduler.value(), host, errors, true, !galactic, true);
     register_methods(scheduler.value(), host, errors);
     if (galactic_host) {
         if (auto added = distribution::register_discrete_distribution(scheduler.value()); !added) errors.push_back(added.error());
+        register_galactic_planet_reads(scheduler.value(), host, errors);
     }
     register_battle_object_bindings(scheduler.value(), host, errors);
     register_tactical_presentation(scheduler.value(), host, errors);
@@ -284,19 +345,30 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
         else arguments.push_back(authoritative::Value::text(std::get<std::string>(binding.value)));
         signature += key_of(binding.value);
     }
+    // WGA-496: players initialize one after another on one view, and an answer about a waiting one is not the later answer.
+    if (const auto pending = host.engine != nullptr ? host.engine->ai_pending_count() : 0; pending != 0)
+        signature += "|waiting" + std::to_string(pending);
     if (state.memo_view != view) {
         state.retain_memo_clear(); state.memo_view = view;
         state.memo.clear();
     }
+    const ai::Engine* globals = host.ai_world && host.ai_world->goal_mode() == "GALACTIC" ? host.engine : nullptr;
     if (const auto memo = state.memo.find(signature); memo != state.memo.end()) {
-        ++state.stats.memo_hits;
-        return memo->second;
+        const ai::Engine::EvaluatorGlobals visible(globals);
+        if (std::ranges::all_of(memo->second.reads, [&](const auto& read) { return globals->visible_global(read.first) == read.second; })) {
+            ++state.stats.memo_hits;
+            return memo->second.outcome;
+        }
+        state.retire_memo(memo);
     }
 
+    ai::Engine::GlobalReads reads;
+    bool wrote{}; // the original writes on every call, so an answer that came with a kept write is nobody's next answer
     const auto settle = [&](Outcome outcome) {
         if (!outcome.value) ++state.stats.failures;
+        if (wrote) return outcome;
         if (state.phase && !state.phase->memo && !state.memo.contains(signature)) state.phase->inserted_memos.push_back(signature);
-        state.memo.emplace(signature, outcome);
+        state.memo.emplace(signature, Impl::Answer{outcome, std::move(reads)});
         return outcome;
     };
     const auto fault = [&](std::string message) {
@@ -332,6 +404,7 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
     options.time_tick = std::max(state.last_time_tick, view->tick);
     options.host_paced = [](std::uint64_t) { return true; }; // no thread pumping: a call, not a plan
     const sim::InlineExecutor executor;
+    const ai::Engine::EvaluatorGlobals own_writes(globals, &reads);
     auto serviced = state.scheduler->service(executor, options);
     if (!serviced) return fault(serviced.error().message);
     state.last_time_tick = *options.time_tick;
@@ -341,15 +414,26 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
     if (std::find(serviced.value().removed_instances.begin(), serviced.value().removed_instances.end(), module.instance)
         != serviced.value().removed_instances.end()) {
         module.created = false;
+        // PE-29: a script error of a host call (L-61) ends the script but fails this lookup only; the next one loads the
+        // module again. Anything else that removes the instance (a limit, a host fault) switches the module off.
+        const auto& exited = serviced.value().exited_instances;
+        if (std::find(exited.begin(), exited.end(), module.instance) != exited.end())
+            return settle(Outcome{std::nullopt, "evaluator error: " + note});
         return fault(note.empty() ? "the evaluator instance stopped" : note);
     }
-    // An evaluator reads the world; a command it issued is dropped and fails the call. The one exception is a
-    // GlobalValue.Set of a table: an evaluator's table write is dropped (the mounted Remake team helper only caches what it
-    // computes again on the next call).
+    // An evaluator reads the world; a command it issued is dropped and fails the call. Two exceptions: a GlobalValue.Set of a
+    // table is dropped (the mounted Remake team helper only caches what it computes again on the next call), and a
+    // GlobalValue.Set of a plain value in a galactic player's decision turn is kept with that turn's effects (WGA-525).
     for (const auto& command : serviced.value().commands) {
         const bool table_write = command.verb == authoritative::global_value_command && (command.arguments.size() == 1
             || (command.arguments.size() == 2 && std::holds_alternative<authoritative::ValueList>(command.arguments[1].data)));
-        if (!table_write) return settle(Outcome{std::nullopt, "evaluator issued command " + command.verb});
+        if (table_write) continue;
+        if (globals && command.verb == authoritative::global_value_command && globals->stage_evaluator_global(command)) {
+            wrote = true;
+            continue;
+        }
+        // Whether a write is kept depends on the caller, so this refusal is not an answer for the next caller on the same view.
+        return refuse("evaluator issued command " + command.verb);
     }
 
     const auto value = state.scheduler->read_global(module.instance, "EAWR_Value");

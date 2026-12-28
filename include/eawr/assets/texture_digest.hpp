@@ -72,6 +72,8 @@ private:
         item->scalar(texture.width);
         item->scalar(texture.height);
         item->scalar(static_cast<std::uint64_t>(texture.mips.size()));
+        // The same levels with another chain to come, or none, end as another texture.
+        if (texture.source.chain_wanted) item->scalar(texture.source.generated_chain);
     }
     for (const MipLevel& mip : texture.mips) {
         ContentDigest::bytes_both(digest, check, mip.bytes.data(), mip.bytes.size());

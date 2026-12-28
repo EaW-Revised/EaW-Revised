@@ -4,12 +4,6 @@
 #include "eawr/core/build_identity.hpp"
 #include <algorithm>
 #include <ctime>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace eawr::platform {
 namespace {
@@ -27,24 +21,20 @@ std::string file_component(const std::string& session_id) {
 
 // Keeps the newest sessions (the id starts with its UTC start time, so name order is time order). Only a complete listing
 // is pruned: a status error while reading it (or an unreadable folder) skips the prune and deletes nothing.
-void prune_load_note_sessions(const std::filesystem::path& folder, const std::filesystem::path& keep,
+void prune_load_note_sessions(const core::VerifiedFolder& folder, const std::filesystem::path& keep,
                               const SessionStatusFault fault) {
-    std::error_code error;
+    std::vector<core::VerifiedFolder::Entry> entries;
+    if (folder.list(entries)) return;
     std::vector<std::filesystem::path> files;
-    for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        if (it->path().extension() != ".json") continue;
-        std::error_code status = fault != nullptr ? fault(it->path()) : std::error_code{};
-        const bool regular = !status && it->is_regular_file(status);
-        if (status) return;
-        if (regular) files.push_back(it->path());
+    for (const auto& entry : entries) {
+        if (entry.name.extension() != ".json") continue;
+        if (fault != nullptr && fault(folder.path() / entry.name)) return;
+        if (entry.regular) files.push_back(entry.name);
     }
-    if (error) return;
     if (files.size() <= kept_load_note_sessions) return;
-    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.filename().string() < b.filename().string(); });
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.string() < b.string(); });
     for (std::size_t i = 0; i + kept_load_note_sessions < files.size(); ++i) {
-        if (files[i] == keep) continue;
-        std::error_code removed;
-        std::filesystem::remove(files[i], removed);
+        if (files[i] != keep) static_cast<void>(folder.erase(files[i]));
     }
 }
 
@@ -76,63 +66,43 @@ core::LoadNoteHeader stamp_load_note_header(core::LoadNoteHeader header) {
 PublishReport write_load_notes(const std::filesystem::path& user_data,
     const core::LoadNoteHeader& header, std::span<const core::LoadNote> notes) {
     if (user_data.empty()) return {.failure = PublishIssue{"", "empty load-note user-data root"}, .leftovers = {}};
+    using core::VerifiedFolder;
     const auto stamped = stamp_load_note_header(header);
     const auto target = load_notes_path(user_data, stamped);
-    const auto directory = target.parent_path();
-    const auto sessions = directory / "s";
     const auto session_file = load_notes_session_path(user_data, stamped);
-    std::error_code error;
-    // Reject redirected descendants: diagnostics may not follow a user-data symlink into mounted content. The root itself
-    // is the application's root. Returns the reason a path may not be used, empty when it may.
-    const auto refusal = [&error](const std::filesystem::path& candidate) -> std::string {
-        const auto status = std::filesystem::symlink_status(candidate, error);
-        if (error && error != std::errc::no_such_file_or_directory) return "cannot inspect load-note output path: " + error.message();
-        bool redirected = std::filesystem::is_symlink(status);
-#ifdef _WIN32
-        // Junctions are reparse points even when symlink_status reports a directory.
-        const auto attributes = GetFileAttributesW(candidate.c_str());
-        redirected = redirected || (attributes != INVALID_FILE_ATTRIBUTES
-            && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
-#endif
-        error.clear();
-        return redirected ? "load-note output path is a symlink" : std::string{};
+    // Diagnostics may not follow a user-data link into mounted content. The root itself is the application's root; every
+    // level below it is entered without following links and then held, so a later swap cannot redirect a write.
+    const auto refusal = [](const std::error_code& error) {
+        return error == VerifiedFolder::redirected() ? std::string("load-note output path is a symlink")
+                                                     : "cannot create load-note session directory: " + error.message();
     };
-    // The main file's own path decides whether the call can write at all. The session paths are inspected only after the
-    // main file is published, and anything wrong with them (a file where the folder belongs, a name too long for the
-    // platform) is a leftover, never a reason to skip the main file.
-    for (const auto& candidate : {user_data / "mods", user_data / "mods/cache", user_data / "mods/cache/loadcheck", directory, target}) {
-        if (const auto reason = refusal(candidate); !reason.empty()) return {.failure = PublishIssue{"", reason}, .leftovers = {}};
-    }
-    std::filesystem::create_directories(directory, error);
-    if (error) return {.failure = PublishIssue{"", "cannot create load-note session directory: " + error.message()}, .leftovers = {}};
+    std::error_code error;
+    const auto profile_folder = target.parent_path().filename().string();
+    const auto directory = VerifiedFolder::enter(user_data, {"mods", "cache", "loadcheck", profile_folder},
+        VerifiedFolder::Missing::create, error);
+    if (!directory) return {.failure = PublishIssue{"", refusal(error)}, .leftovers = {}};
     const auto text = core::load_notes_json(notes, stamped);
-    // The profile's load-notes.json first: it is what the mods service and the launcher read, and it keeps its old
-    // behaviour. The per-session copy follows on its own (a Windows directory path is limited to 248 characters, and the
-    // staging folder of a publish adds to the target's), so a copy that cannot be written never costs the main file.
-    auto report = publish_path_files({{"load notes", directory / "load-notes.json", text}});
+    const auto utf8 = [](const std::filesystem::path& path) {
+        const auto encoded = path.u8string();
+        return std::string(encoded.begin(), encoded.end());
+    };
+    // The profile's load-notes.json first: it is what the mods service and the launcher read. The per-session copy follows
+    // on its own, whether or not the main file was written; whatever is wrong with it is listed in `leftovers` (nothing is
+    // left behind by it) and is never the call's failure.
+    PublishReport report;
+    if (const auto failed = directory->replace(target.filename(), text))
+        report.failure = PublishIssue{utf8(target), "could not publish load notes: " + failed.message()};
     if (session_file.empty()) return report;
-    // The session copy is attempted whether or not the main file was written. A session copy that fails is listed in
-    // `leftovers` (nothing is left behind by it); it is not the call's failure.
-    for (const auto& candidate : {sessions, session_file}) {
-        if (const auto reason = refusal(candidate); !reason.empty()) {
-            report.leftovers.push_back({"", "load notes (session): " + reason});
-            return report;
-        }
-    }
-    std::filesystem::create_directories(sessions, error);
-    // Some standard libraries report an existing non-directory only through is_directory.
-    if (!error) {
-        const bool is_folder = std::filesystem::is_directory(sessions, error);
-        if (!error && !is_folder) error = std::make_error_code(std::errc::not_a_directory);
-    }
-    if (error) {
-        report.leftovers.push_back({"", "cannot create load-note session directory: " + error.message()});
+    const auto sessions = directory->child("s", VerifiedFolder::Missing::create, error);
+    if (!sessions) {
+        report.leftovers.push_back({"", "load notes (session): " + refusal(error)});
         return report;
     }
-    const auto session_report = publish_path_files({{"load notes (session)", session_file, text}});
-    if (session_report.failure) report.leftovers.push_back(*session_report.failure);
-    report.leftovers.insert(report.leftovers.end(), session_report.leftovers.begin(), session_report.leftovers.end());
-    if (!session_report.failure) prune_load_note_sessions(sessions, session_file);
+    if (const auto failed = sessions->replace(session_file.filename(), text)) {
+        report.leftovers.push_back({utf8(session_file), "could not publish load notes (session): " + failed.message()});
+        return report;
+    }
+    prune_load_note_sessions(*sessions, session_file.filename());
     return report;
 }
 } // namespace eawr::platform

@@ -111,6 +111,34 @@ func _process(delta):
         self.assertEqual(again["live_session"]["pause_depth"], 0, "the button toggles back to play")
         self.assertIsNone(again["pause_banner"]["paused_banner"])
 
+    def assert_log(self, data, *, depth, shown, visible):
+        self.assertEqual(data["story_summary"]["visible"], visible, data["story_summary"])
+        self.assertEqual(data["live_session"]["pause_depth"], depth, data["live_session"])
+        self.assertEqual(self.pause_button(data)["pressed"], shown, "the button shows the player's pause only")
+        self.assertEqual(data["pause_banner"]["paused_banner"] is not None, shown, "the banner shows the player's pause only")
+
+    def test_the_mission_log_holds_the_galaxy_without_the_pause_banner(self):
+        """WST-96, HCB-73: the log stops the galaxy without looking like the player's pause, and closing it gives back the
+        state it found. The intro opens the log by itself."""
+        extra = ("--eawr-galactic-paused", "no")
+        close, log = "IDC_SUMMARY_DIALOG_CLOSE_BUTTON", "b_story_arc_g"
+        opened = self.view([(14.0, close), (17.0, log)], extra=extra)
+        self.assert_log(opened, depth=1, shown=False, visible=True)
+        closed = self.view([(14.0, close), (17.0, log), (20.0, close)], extra=extra)
+        self.assert_log(closed, depth=0, shown=False, visible=False)
+        both = self.view([(14.0, close), (17.0, "b_play_pause"), (20.0, log)], extra=extra)
+        self.assert_log(both, depth=2, shown=True, visible=True)
+        # The key that pauses the map does nothing while the log is up.
+        kept = self.view([(14.0, close), (17.0, "b_play_pause"), (20.0, log), (23.0, "KEY_SPACE"),
+                          (26.0, close)], extra=extra)
+        self.assert_log(kept, depth=1, shown=True, visible=False)
+
+    def test_the_escape_menu_holds_the_galaxy_without_the_pause_banner(self):
+        """HCB-73: the menu's own hold is not the player's pause either."""
+        opened = self.view([(14.0, "KEY_ESCAPE")])
+        self.assertTrue(opened["save_controls"]["visible"], opened["save_controls"])
+        self.assert_log(opened, depth=1, shown=False, visible=False)
+
     def test_quick_save_while_paused_advances_nothing(self):
         """#10150: a paused galaxy keeps stepping with its clock frozen, through F6 (a nested pause), the save, Enter and
         Escape; none of that changes what the player sees."""

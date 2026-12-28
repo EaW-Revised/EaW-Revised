@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/sim/galactic/story_goals.hpp"
+#include "eawr/platform/collision_debug_overlay.hpp"
 #include "eawr/platform/land_debug_overlay.hpp"
 
 #include "eawr/diagnostics/memory_capacity.hpp"
@@ -56,9 +57,8 @@ struct LiveScriptReport {
     std::vector<std::string> diagnostics; // distinct "code message", first seen first, at most 64
 };
 
-// legacy #6634 (HCB-75): a tactical script's Letter_Box_In / Letter_Box_Out as the viewer receives it. `in` raises the cinematic
-// bands (and hides the game GUI) over `seconds` (0 = at once), otherwise lowers them. Local presentation only: it is not part of
-// the world, the replay or a save, and a headless replay makes none.
+// legacy #6634 (HCB-75): one injected Letter_Box_In / Letter_Box_Out (Options::debug_letterbox). `in` raises the cinematic bands (and
+// hides the game GUI) over `seconds` (0 = at once), otherwise lowers them. The viewer receives it as a story request.
 struct LiveLetterboxRequest {
     std::uint64_t tick{}; // the tick whose script service made the call
     bool in{};
@@ -72,7 +72,7 @@ struct LiveSubObjectHideRequest {
     bool sub_object{true};
     };
 
-// A tactical script's story cinematic camera, screen fade or environment call (docs/behaviour/tactical-story-cinematic.md). Local
+// A tactical script's story cinematic camera, letterbox, screen fade or environment call (docs/behaviour/tactical-story-cinematic.md). Local
 // presentation only, like the letterbox: not part of the world, the replay, a save or a hash, and a headless replay makes none.
 struct LiveStoryRequest {
     std::uint64_t tick{}; // the tick whose script service made the call
@@ -149,6 +149,10 @@ struct LiveLandMemberMotion {
     std::uint64_t deployment_ticks{};
     std::uint8_t stop_variant{};
     sim::math::Fixed stop_frame{}, stop_step{};
+    std::uint8_t pivot_clip{};
+    std::uint32_t pivot_elapsed{};
+    std::optional<sim::tactical::LandDuelPose> duel{};
+    bool recovering{}, recovery_started{};
 };
 // LC-51, LR5-05..18. Owner status, never a render instance. Waiting is hidden.
 // The session-wide sequence would disclose other players' arrivals. Leave it and
@@ -172,6 +176,7 @@ struct LiveLandMotion {
     std::uint64_t tick{};
     std::vector<LiveLandMemberMotion> members;
     std::vector<LiveLandLanding> landings;
+    std::vector<sim::tactical::LandTroopDrop> troop_drops;
     // Replace the entire sample. A missed tick or an unresolved model has no substitute.
     void bind_landings(std::uint64_t presented, sim::tactical::PlayerId player,
         const sim::tactical::LandSessionContent& content, std::vector<LiveLandTransport>& output) const;
@@ -191,6 +196,18 @@ struct LiveTickCost {
     double total_ms{};
     std::vector<LivePhaseCost> phases;
 };
+// The row for the next tick of a cost history kept to `limit` rows: once the history is full, its oldest row leaves it and
+// comes back emptied with its phase buffer, so a long session records its costs without a new buffer per tick.
+[[nodiscard]] inline LiveTickCost next_tick_cost(std::deque<LiveTickCost>& history, const std::size_t limit) {
+    LiveTickCost row;
+    if (history.size() < limit || history.empty()) return row;
+    row = std::move(history.front());
+    history.pop_front();
+    row.tick = 0;
+    row.total_ms = 0.0;
+    row.phases.clear();
+    return row;
+}
 
 // #494: one player's fog cells after a completed tick (FogCells::values, row by row), for the fog
 // drawn in the world. Immutable shared rows keep earlier ticks alive without copying cells.
@@ -541,13 +558,18 @@ public:
     [[nodiscard]] std::optional<sim::tactical::LandGarrisonPointer> land_garrison_pointer(sim::tactical::PlayerId player,
         sim::EntityId host, std::span<const sim::EntityId> selected) const;
     [[nodiscard]] std::optional<LiveLandMotion> land_motion() const;
+    // R-SEL-03: the map light the battle started in (TacticalSession::land_light).
+    [[nodiscard]] std::uint32_t land_light() const;
     // LC-48: whole companies still charged before passenger handoff. Only the
     // configured landing owner and the economy snapshot's exact tick qualify.
     [[nodiscard]] std::uint64_t land_reserved_population_at(std::uint64_t tick, sim::tactical::PlayerId player,
         const sim::tactical::LandSessionContent& content) const;
     // Copies retained completed-tick motion in ascending order, strictly after tick.
     [[nodiscard]] std::vector<LiveLandMotion> land_motion_after(std::uint64_t tick) const;
-    std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output) const;
+    // Interpolation can already see the next snapshot. Return the riders first appearing
+    // in that snapshot separately, even on a repeated frame with no new motion to play.
+    std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output,
+        std::vector<sim::EntityId>* next_riders = nullptr) const;
     // WLAB-17: local physical admission for the exact HUD snapshot. The caller
     // also checks visibility, control, content binding and the published slot.
     [[nodiscard]] bool land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const;
@@ -557,6 +579,17 @@ public:
     // Read-only debug copy of the land movement state (squad paths, slot targets, states) for the viewer overlay. Takes the
     // session lock only if free; null when it is busy or the world is not land. Nothing flows back into the simulation.
     [[nodiscard]] std::shared_ptr<const sim::tactical::LandOverlayData> land_overlay() const;
+    // #12420, the same read-only try-lock copies for the collision and navmesh overlays. Null while the session is busy, and
+    // when nothing changed since what the caller drew: the completed tick, or the grid's revision for the same mask and radius.
+    [[nodiscard]] std::shared_ptr<const sim::tactical::CollisionOverlayData> collision_overlay(
+        sim::tactical::CollisionOverlayFilter filter, std::optional<std::uint64_t> drawn_tick) const;
+    [[nodiscard]] std::shared_ptr<const sim::tactical::LandNavOverlayData> land_nav_overlay(
+        sim::tactical::LandNavLayer layer, std::optional<std::uint64_t> drawn_revision) const;
+    // The movement class and radius `object`'s path requests use; waits for the session (one console command, never per frame).
+    [[nodiscard]] std::optional<sim::tactical::LandNavLayer> land_nav_layer(sim::EntityId object) const;
+    // The same for the last unit of a selection (follow_land_nav_layer). A frame does not `wait`: false while the session is busy.
+    [[nodiscard]] bool follow_land_nav_layer(std::span<const sim::EntityId> selection, bool wait,
+        std::optional<sim::tactical::LandNavLayer>& layer) const;
     // A kept snapshot of that completed tick, or null.
     [[nodiscard]] std::shared_ptr<const sim::tactical::TacticalSnapshot> snapshot_at(std::uint64_t tick) const;
     // L1.2: every kept snapshot at one instant (one lock; ticks are unique), for a reader on another thread that must see
@@ -603,10 +636,8 @@ public:
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const;
     // The scripts' load and diagnostics so far; empty without scripts.
     [[nodiscard]] LiveScriptReport script_report() const;
-    // The tactical scripts' letterbox requests made since the last call, in script order. Never blocks on a running step.
-    [[nodiscard]] std::vector<LiveLetterboxRequest> take_letterbox_requests();
     [[nodiscard]] std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests();
-    // The story cinematic, fade and environment requests made since the last call, in script order. Never blocks on a running step.
+    // The story cinematic, letterbox, fade and environment requests made since the last call, in script order. Never blocks on a running step.
     [[nodiscard]] std::vector<LiveStoryRequest> take_story_requests();
     [[nodiscard]] std::vector<LiveStoryPresentationRequest> take_story_presentation_requests();
     // The object-presentation calls (audio, camera, fog, radar blips, particles) made since the last call, in script order.

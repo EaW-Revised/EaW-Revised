@@ -3,6 +3,7 @@
 #include "eawr/net/transport.hpp"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -73,10 +74,16 @@ struct MeshLossDecision {
 struct MeshLossConfirmation {
     MeshLossDecision proposal;
     MeshSeats pledges{}, survivors{};
+    // By pledging seat: the seats it still heard when it pledged last. A seat the proposal keeps is only left out over its missing
+    // pledge when a majority had stopped hearing it (mesh_confirmation_proven, legacy #12368). Zero for a seat that did not pledge.
+    std::array<MeshSeats, max_match_seats> present{};
     bool operator==(const MeshLossConfirmation&) const = default;
 };
 enum class MeshLossState : std::uint8_t { repairing, awaiting_decision, agreeing, restored, settling, settled, leave };
 inline constexpr auto mesh_receiver_tolerance = std::chrono::milliseconds{500};
+// How long after the cutoff the decider still waits until a majority has stopped hearing a seat whose pledge is missing (three seconds
+// of silence, the one-second resend and the way there and back), inside the ten seconds the pledged seats wait for the confirmation.
+inline constexpr auto mesh_absence_wait = std::chrono::milliseconds{6000};
 // An incident uses a fixed agreed active set and incident ID supplied by the
 // session. The caller delivers reports only over their authenticated open pair,
 // never forwards them, and supplies its initial local row, then updates it on
@@ -87,7 +94,8 @@ inline constexpr auto mesh_receiver_tolerance = std::chrono::milliseconds{500};
 // The session supplies the same agreed pledge deadline to every seat, allowing the
 // full repair/announcement window despite different local detection times.
 // Before that cutoff confirmation requires every active pledge. At cutoff a
-// majority of the original active set can confirm, excluding missing pledgers.
+// majority of the original active set can confirm, excluding missing pledgers
+// that a majority no longer hears (mesh_confirmation_proven).
 // Majority intersection and one pledge per seat forbid two effective proposals.
 // Pledged seats wait at most another ten seconds for confirmation delivery.
 // Receivers add the fixed 500 ms tolerance to their give-up timers. The decider
@@ -104,19 +112,37 @@ inline constexpr auto mesh_receiver_tolerance = std::chrono::milliseconds{500};
 // An authenticated, verified exclusion confirmation stops even a non-pledger.
 // restored completes this agreed incident; a later loss starts a
 // new policy instance with the session's next agreed incident ID.
+// Whether `seats` can decide for the active set: more than half of it. `pair_decider`: when exactly two seats are active neither is a
+// majority, and that seat alone decides (a galactic match of two: the host keeps the campaign). Every other set size is unchanged.
+[[nodiscard]] constexpr bool mesh_decides(MeshSeats seats, MeshSeats active, std::optional<PeerIndex> pair_decider) {
+    const auto present = static_cast<MeshSeats>(seats & active);
+    return 2 * std::popcount(present) > std::popcount(active)
+        || (pair_decider && std::popcount(active) == 2 && (present & mesh_seat(*pair_decider)) != 0);
+}
+
+// Whether these pledges carry the confirmation (legacy #12368). `verified`: the pledging seats whose pledge the caller believes. They have to
+// decide for the active set, and for every seat that the proposal keeps but the confirmation leaves out so do those of them that no longer
+// heard it: a seat that is still there is never removed because the decider names no pledge of it.
+[[nodiscard]] bool mesh_confirmation_proven(const MeshLossConfirmation& confirmation, MeshSeats verified, std::optional<PeerIndex> pair_decider);
+
 class MeshLossPolicy final {
 public:
     using Time = std::chrono::milliseconds;
-    MeshLossPolicy(PeerIndex self, MeshSeats active, std::uint64_t incident, Time local_repair_started, Time agreed_deadline);
+    // pair_decider: see mesh_decides; every seat of the match is given the same one.
+    MeshLossPolicy(PeerIndex self, MeshSeats active, std::uint64_t incident, Time local_repair_started, Time agreed_deadline,
+        std::optional<PeerIndex> pair_decider = {});
     bool report(PeerIndex from, const MeshLinkReport& report, Time now);
     std::optional<MeshLossDecision> decide(Time now);
     bool accept(PeerIndex authenticated_sender, const MeshLossDecision& decision, Time now);
     // accept/decide pledge one candidate per incident, without closing links or
     // removing seats. Every active seat echoes that exact topology snapshot to
     // the decider, including prospective victims. RTT is excluded from it.
-    bool acknowledge(PeerIndex authenticated_sender, const MeshLossDecision& decision, Time now);
-    std::optional<MeshLossConfirmation> confirmation(Time now);
-    // Deliver only the decider's authenticated confirmation control here.
+    // `present`: the seats the pledging seat still hears. A repeated pledge replaces the list, also after the cutoff while
+    // nothing is confirmed.
+    bool acknowledge(PeerIndex authenticated_sender, const MeshLossDecision& decision, Time now, MeshSeats present = 0);
+    // `present`: the seats this one still hears.
+    std::optional<MeshLossConfirmation> confirmation(Time now, MeshSeats present = 0);
+    // Deliver only the decider's confirmation here: over its own authenticated pair, or proven by its seal.
     // The decider enforces all pledges before cutoff, majority at cutoff.
     // true means the control was accepted; an excluded receiver still leaves.
     // Continuing requires restored, or completion of the bounded departure
@@ -144,9 +170,11 @@ private:
     PeerIndex self_{};
     MeshSeats active_{}, received_{}, acknowledged_{}, released_{};
     std::uint64_t incident_{};
+    std::optional<PeerIndex> pair_decider_;
     Time started_{}, changed_{}, deadline_{}, last_now_{};
     std::array<MeshLinkReport, max_match_seats> reports_{};
     std::array<Time, max_match_seats> seen_{};
+    std::array<MeshSeats, max_match_seats> present_{}; // of each acknowledged pledge
     MeshLossState state_{MeshLossState::repairing};
     std::optional<MeshLossDecision> decision_;
     std::optional<MeshLossConfirmation> confirmed_;

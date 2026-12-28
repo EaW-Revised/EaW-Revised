@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace eawr::mods {
@@ -35,21 +36,31 @@ struct DiscoveryInput {
 };
 
 // All sources, in order. Records keep their source's order; a key seen twice keeps the first record, except that
-// a Workshop item's first copy without a folder gives way to a later library's copy with one.
+// a Workshop item's first copy without a folder gives way to a later library's copy with one, and a copy Steam does not
+// list as installed gives way to a later usable one it does.
 [[nodiscard]] Catalog discover(const DiscoveryInput& input);
 
 struct WorkshopSnapshot {
     std::string revision;  // opaque metadata digest; empty when incomplete
     bool complete = true;
 };
-// Steam library map, ACF size/mtime and immediate numeric item directories only. No asset bytes or tree walks.
+// Steam library map, ACF size/mtime, immediate numeric item directories and whether Steam is still downloading each of
+// them (download_unfinished) only. No asset bytes or tree walks.
 // Missing Workshop content is normal; an inaccessible/offline library makes the snapshot incomplete.
 [[nodiscard]] WorkshopSnapshot workshop_snapshot(const DiscoveryInput& input);
+
+// Whether Steam has an unfinished download of the item, given a library's steamapps/workshop folder. Steam downloads an
+// item into downloads/<app>/<item>, with its progress in downloads/state_<app>_<app>_<item>.patch, and moves the files to
+// content only when all are there; either one means it is not done.
+[[nodiscard]] bool download_unfinished(const steam::fs::path& workshop, const std::string& id);
 
 // Workshop items of every library (libraries in order, ids in numeric order within a library).
 //  - listed in WorkshopItemsInstalled with a folder: installed, or needs-update when WorkshopItemDetails names a
 //    newer manifest or time (downloading instead while Steam's NeedsDownload is set);
-//  - listed (installed or subscribed) without a folder, or a folder only WorkshopItemDetails lists: downloading;
+//  - a folder only WorkshopItemDetails lists (subscribed; Steam can lose its installed list): installed with
+//    codes::installed_list_incomplete when its Data folder holds a file and Steam's workshop/downloads folder holds
+//    nothing of the item, downloading otherwise;
+//  - listed (installed or subscribed) without a folder: downloading;
 //  - a folder Steam does not list at all: installed with codes::folder_not_listed.
 void discover_workshop(const DiscoveryInput& input, Catalog& catalog);
 // The game's Mods folder: one record per sub-folder (retail's rule, kModsFolderLimit).

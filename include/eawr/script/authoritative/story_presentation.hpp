@@ -36,6 +36,9 @@ enum class StoryRequestKind : std::uint8_t {
     environment_cinematic, // Set_Cinematic_Environment(on)
     point_camera,      // Point_Camera_At (OPC-13): made from its presentation call so it keeps its place among the camera calls
     scroll_camera,     // Scroll_Camera_To (OPC-20): made from its presentation call, for the same reason
+    cinematic_mode_start, // Start_Cinematic_Mode() (TSC-16): the battle camera
+    cinematic_mode_end,   // End_Cinematic_Mode() (TSC-16): ends any cinematic
+    letter_box,           // Letter_Box_In / Letter_Box_Out (HCB-75): made from its own verb, so the bands keep the order of the calls
 };
 
 // What the shared bindings need from the host that registers them: the position of a position or object argument, including
@@ -55,6 +58,7 @@ public:
 [[nodiscard]] Binding story_camera_start_binding(std::string name);
 [[nodiscard]] Binding story_camera_end_binding(std::string name);
 [[nodiscard]] Binding story_to_tactical_binding(std::string name);
+[[nodiscard]] Binding story_cinematic_mode_binding(bool start); // Start_ and End_Cinematic_Mode (TSC-16)
 [[nodiscard]] Binding story_fade_binding(std::string name, StoryRequestKind kind); // the four Fade_ calls
 [[nodiscard]] Binding story_environment_binding(std::string name, StoryRequestKind kind);
 

@@ -9,7 +9,7 @@ namespace eawr::presentation::godot_backend::legacy::missing_effect {
 
 inline constexpr std::string_view shader_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 // Reflection probe only; the missing material has no texture input.
 uniform sampler2D BaseTexture : filter_nearest, repeat_disable;

@@ -34,8 +34,9 @@ void encode_history(std::vector<std::uint8_t>&, const HistoryArchive&);
 void encode_players(std::vector<std::uint8_t>& bytes, std::span<const GalacticPlayer> players);
 void encode_player_economy(std::vector<std::uint8_t>& bytes, const PlayerEconomySetup& economy);
 void encode_fiscal(std::vector<std::uint8_t>& bytes, const FiscalSetup& fiscal);
-void encode_income(std::vector<std::uint8_t>&, const IncomeSetup&);
-void encode_income_state(std::vector<std::uint8_t>&, const IncomeState&);
+// With a pool (the checkpoint form, #9463) the offer basis rows are one u32 index into it; see income_pooled_version.
+void encode_income(std::vector<std::uint8_t>&, const IncomeSetup&, OfferPool* pool = nullptr);
+void encode_income_state(std::vector<std::uint8_t>&, const IncomeState&, OfferPool* pool = nullptr);
 void encode_economy_corruption(std::vector<std::uint8_t>&, const EconomyCorruptionState&);
 void encode_ability_setup(std::vector<std::uint8_t>&, const GalacticAbilitySetup&);
 [[nodiscard]] std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::uint8_t>);
@@ -45,7 +46,10 @@ void encode_prepared_ability(std::vector<std::uint8_t>&, const PreparedAbility&)
 [[nodiscard]] std::optional<EconomyCorruptionState> decode_economy_corruption(std::span<const std::uint8_t>);
 // The income setup encoding version (the first payload byte): 3 added each production reduction's optional source owner.
 inline constexpr std::uint8_t income_encoding_version = 3;
-[[nodiscard]] std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t>);
+// The first byte of the pooled form. The replay file and the state hash keep the inline form.
+inline constexpr std::uint8_t income_pooled_version = 0x80 | income_encoding_version;
+// With a pool only the pooled form reads; without one only the inline form.
+[[nodiscard]] std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t>, const OfferPool* pool = nullptr);
 void encode_census(std::vector<std::uint8_t>&, const PopulationCensus&);
 // The same bytes with the object rows supplied separately, so a caller holding the rows elsewhere does not copy the census.
 void encode_census(std::vector<std::uint8_t>&, const PopulationCensus&, std::span<const CensusObject* const> objects);
@@ -72,9 +76,9 @@ void encode_production_pooled(std::vector<std::uint8_t>& bytes, const Production
 [[nodiscard]] std::optional<ProductionSetup> decode_production(std::span<const std::uint8_t> bytes, const OfferPool* pool = nullptr);
 // The pool section's payload, split from OfferPool so the row layout stays beside the replay's offer rows.
 [[nodiscard]] std::vector<std::uint8_t> encode_offer_pool(const std::vector<ProductionOffer>& offers,
-    const std::vector<std::vector<std::uint32_t>>& tables);
+    const std::vector<std::vector<std::uint32_t>>& tables, const std::vector<SharedRows<IncomeSetup::OfferBasis>>& income);
 [[nodiscard]] bool decode_offer_pool(std::span<const std::uint8_t> bytes, std::vector<ProductionOffer>& offers,
-    std::vector<std::vector<std::uint32_t>>& tables);
+    std::vector<std::vector<std::uint32_t>>& tables, std::vector<SharedRows<IncomeSetup::OfferBasis>>& income);
 [[nodiscard]] std::uint64_t offer_row_hash(const ProductionOffer& offer, std::vector<std::uint8_t>& scratch);
 void encode_observer(std::vector<std::uint8_t>&, const ObserverSetup&);
 void encode_planet_access(std::vector<std::uint8_t>&, const PlanetAccessState&);

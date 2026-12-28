@@ -1,11 +1,16 @@
 #include "eawr/core/load_profile.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "game_data_rules.hpp"
 #include "xml_internal.hpp"
+#include "xml_read_ahead.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,14 +26,60 @@ Catalog& Catalog::operator=(Catalog&&) noexcept = default;
 Catalog::Catalog(const Catalog&) = default;
 Catalog& Catalog::operator=(const Catalog&) = default;
 
-void Catalog::release_resolved_objects() const {
+void Catalog::release_resolved_objects(std::vector<ResolvedId>* const dropped) const {
+    if (dropped) dropped->clear();
     if (!impl_) return;
     // As in resolve_in, an override has a separate cache. Destroy the (often
     // very large) merged XML copies outside the lock. A concurrent resolve
     // can safely retain its value or populate the new cache.
     std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> retired;
+    {
+        const std::scoped_lock lock(overlay_ ? overlay_->cache_mutex : impl_->cache_mutex);
+        retired.swap(overlay_ ? overlay_->resolve_cache : impl_->resolve_cache);
+        ++(overlay_ ? overlay_->cache_trims : impl_->cache_trims);
+    }
+    if (!dropped) return;
+    try {
+        dropped->reserve(retired.size());
+        for (const auto& [key, object] : retired) {
+            const bool by_name = key.starts_with(untyped_cache_prefix);
+            dropped->push_back({object->object_id, by_name ? std::nullopt : std::optional(object->category)});
+        }
+    } catch (const std::bad_alloc&) {
+        dropped->clear(); // the list only serves a rebuild
+    }
+}
+
+std::uint64_t Catalog::resolved_trims() const {
+    if (!impl_) return 0;
     const std::scoped_lock lock(overlay_ ? overlay_->cache_mutex : impl_->cache_mutex);
-    retired.swap(overlay_ ? overlay_->resolve_cache : impl_->resolve_cache);
+    return overlay_ ? overlay_->cache_trims : impl_->cache_trims;
+}
+
+void Catalog::remake_resolved_objects(const std::span<const ResolvedId> objects, const std::uint64_t trims,
+    const std::atomic<bool>& stop, void (*const before_keep)()) const {
+    const tag_trace::Unrecorded unrecorded;
+    const Rebuild rebuild{trims, before_keep};
+    try {
+        for (const auto& [object_id, category] : objects) {
+            if (stop.load(std::memory_order_relaxed) || resolved_trims() != trims) return;
+            static_cast<void>(resolve_in(object_id, category, &rebuild));
+        }
+    } catch (const std::bad_alloc&) {
+        // Only a head start: the next load makes the rest as it asks for them.
+    }
+}
+
+namespace {
+// CRC-32 (reflected, as zlib) over the bytes as given. core::object_type_crc folds case, this does not.
+std::uint32_t name_crc(const std::string_view name) noexcept {
+    std::uint32_t crc = 0xffffffffU;
+    for (const unsigned char byte : name) {
+        crc ^= byte;
+        for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? 0xedb88320U : 0U);
+    }
+    return ~crc;
+}
 }
 
 namespace {
@@ -44,14 +95,12 @@ void census_node(Census& output, const Census::Group group, const XmlNode& node,
     output.string(group, node.name);
     output.string(group, node.raw_text);
     census_source(output, group, node.source);
-    if (node.schema_ref) output.string(group, *node.schema_ref);
     output.vector(group, node.attributes);
     for (const auto& attribute : node.attributes) {
         if (!output.step(group)) break;
         output.string(group, attribute.name);
         output.string(group, attribute.value);
         census_source(output, group, attribute.source);
-        if (attribute.schema_ref) output.string(group, *attribute.schema_ref);
     }
     output.vector(group, node.children);
     for (const auto& child : node.children) {
@@ -380,14 +429,37 @@ core::Result<LoadResult> load_catalog(
             const auto listed = files;
             for (std::size_t place = 0; place < order.size(); ++place) files[place] = listed[order[place]];
         }
+        if (registry.category == Category::hardpoint) {
+            // ML-18: hardpoint files are read by ascending CRC-32 of the authored name (no case or slash folding).
+            // Entries with an equal key are one entry, the later of them.
+            std::map<std::uint32_t, pugi::xml_node> by_name;
+            for (const auto& file : files) by_name.insert_or_assign(name_crc(trim(file.child_value())), file);
+            files.clear();
+            for (const auto& [key, file] : by_name) files.push_back(file);
+        }
+        struct Include {
+            pugi::xml_node node;
+            std::string path;
+            bool skipped{};
+        };
+        std::vector<Include> includes;
+        std::vector<std::string> wanted;
         for (const auto file : files) {
-            const auto path = included_path(registry.path, file.child_value());
+            Include include{file, included_path(registry.path, file.child_value())};
+            if (registry.category == Category::sfx) {
+                const bool already_loaded = !included_sfx_paths.insert(include.path).second;
+                include.skipped = registry.additive && already_loaded;
+            }
+            if (!include.skipped) wanted.push_back(include.path);
+            includes.push_back(std::move(include));
+        }
+        // A content contract records each read as it happens, so those files are read in order on this thread.
+        XmlReadAhead ahead(vfs, std::move(wanted), vfs.has_content_contract() ? 1U : xml_thread_count(options.xml_threads),
+                           options.parallel_reads);
+        for (const auto& [file, path, skipped] : includes) {
             core::load_profile::Scope include_scope(core::load_profile::Phase::include_expand);
             core::load_profile::file_cost(path, [](core::load_profile::FileCost& cost) { ++cost.requests; });
-            if (registry.category == Category::sfx) {
-                const bool already_loaded = !included_sfx_paths.insert(path).second;
-                if (registry.additive && already_loaded) continue;
-            }
+            if (skipped) continue;
             RegistryFile registry_file{
                 .category = registry.category,
                 .registry_path = std::string(registry.path),
@@ -398,11 +470,9 @@ core::Result<LoadResult> load_catalog(
                 .outcome = "missing",
                 .input_sha256 = std::nullopt,
             };
-            std::optional<core::load_profile::Scope> read_scope;
-            read_scope.emplace(core::load_profile::Phase::xml_include_read);
-            auto included_bytes = vfs.open(path);
-            auto included_record = vfs.stat(path);
-            read_scope.reset();
+            auto prepared = ahead.take();
+            const auto& included_bytes = prepared.bytes;
+            const auto& included_record = prepared.record;
             if (included_bytes && included_record)
                 core::load_profile::file_cost(path, [&](core::load_profile::FileCost& cost) {
                     cost.layer = included_record.value().layer_id;
@@ -458,11 +528,8 @@ core::Result<LoadResult> load_catalog(
                 core::load_profile::LayerKind::registry, included_bytes.value().size());
             registry_file.source = SourceLocation{included_record.value().canonical_path,
                 included_record.value().source_id, included_record.value().layer_id, 1, 1};
-            {
-                core::load_profile::Scope hash_scope(core::load_profile::Phase::xml_input_hash);
-                registry_file.input_sha256 = input_hash(included_bytes.value());
-            }
-            auto included = parse_document(included_bytes.value(), included_record.value());
+            registry_file.input_sha256 = std::move(prepared.sha256);
+            const auto& included = *prepared.document;
             if (!included) {
                 registry_file.outcome = "parse_error";
                 parse_outcomes[included_record.value().canonical_path] = {false, included.error().message};
@@ -561,7 +628,8 @@ core::Result<LoadResult> load_catalog(
 
     apply_game_data_rules(impl->definitions, game_sources);
     index_winners(*impl, diagnostics);
-    // A repeated Name keeps every definition; lookups answer the first registered one (PL-20). The data stays as authored.
+    // A repeated Name keeps every definition; lookups answer the first registered one (PL-20), for a hardpoint the last
+    // one (ML-18). The data stays as authored.
     for (const auto& definition : impl->definitions) {
         if (!definition.winner) continue;
         const auto found = impl->by_id.find(ascii_lower(definition.id));
@@ -581,10 +649,37 @@ core::Result<LoadResult> load_catalog(
         note.tag = "Name";
         note.authored_value = std::to_string(same_layer) + " definitions";
         note.action = core::LoadAction::accepted;
-        note.effective_value = "all kept; lookups use the first registered";
-        note.retail = "PL-20: every definition is registered and the first name registration answers lookups";
+        const bool last_wins = definition.category == Category::hardpoint;
+        note.effective_value = last_wins ? "all kept; lookups use the last registered" : "all kept; lookups use the first registered";
+        note.retail = last_wins ? "ML-18: a later hardpoint registration replaces the earlier one"
+                                : "PL-20: every definition is registered and the first name registration answers lookups";
         note.message = "duplicate object Name '" + definition.id + "'";
         notes.append(std::move(note));
+    }
+    // ML-29: names past the debug build's asserted sizes load as authored; its release behaviour is unverified.
+    const auto long_name = [&notes](const Definition& definition, const std::uint64_t line, const std::string_view tag,
+                                    const std::string_view name, const std::size_t limit) {
+        if (name.size() < limit) return;
+        core::LoadNote note;
+        note.code = core::load_note_codes::long_name;
+        note.classification = core::LoadCategory::unknown_degrade;
+        note.layer.mod_id = definition.root.source.layer_id;
+        note.file = definition.root.source.logical_path;
+        note.line = line;
+        note.object = definition.id;
+        note.tag = tag;
+        note.authored_value = std::to_string(name.size()) + " bytes";
+        note.action = core::LoadAction::accepted;
+        note.effective_value = "kept whole";
+        note.retail = "ML-29: the debug build asserts a length below " + std::to_string(limit) + " bytes; release is unverified";
+        note.message = "name of " + std::to_string(name.size()) + " bytes is not below " + std::to_string(limit);
+        notes.append(std::move(note));
+    };
+    for (const auto& definition : impl->definitions) {
+        if (definition.category == Category::game_object) long_name(definition, definition.root.source.line, "Name", definition.id, 128U);
+        else if (definition.category == Category::hardpoint) long_name(definition, definition.root.source.line, "Name", definition.id, 256U);
+        else continue;
+        for (const auto& child : definition.root.children) long_name(definition, child.source.line, "tag", child.name, 256U);
     }
     std::vector<const Definition*> member_definitions;
     member_definitions.reserve(impl->definitions.size());

@@ -8,8 +8,11 @@
 #include "eawr/sim/galactic/raid.hpp"
 #include "../../apps/viewer/src/galactic/raid_input.hpp"
 #include <iostream>
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
+#include <vector>
 #include <utility>
 #include <stdexcept>
 
@@ -93,6 +96,39 @@ void authored_policy() {
             && named.value()->rules.max_heroes == 0 && named.value()->rules.max_limited == 0
             && named.value()->types[0].categories == 0 && named.value()->types[1].categories == 0,
             "a named faction without caps gives its faction, zero caps and no categories");
+    }
+    {
+        // CGS-25: the tag holds one name, compared whole with the faction table. A list or an unknown name matches nothing and
+        // leaves no required faction, so every owner may raid; the load says so. A real faction with no player permits nobody.
+        const auto noted = [](eawr::core::LoadNoteBuffer& buffer) {
+            eawr::core::LoadNoteCollector collector; collector.merge(buffer); return collector.snapshot();
+        };
+        auto named = data;
+        for (const auto name : {"ModSide", "Other", "Absent"}) {
+            eawr::data::galactic::Faction faction; faction.name = name; named.factions.push_back(std::move(faction));
+        }
+        for (const auto text : {"ModSide | Other", "ModSide, Other", "ModSide Other", "Nobody"}) {
+            named.constants[0].text = text;
+            eawr::core::LoadNoteBuffer notes;
+            const auto open = take(campaign::build_raid_inputs(types, named, bindings, factions, &notes));
+            expect(open && open->rules.required_faction == 0 && open->rules.max_heroes == 4 && open->rules.max_limited == 7,
+                "CGS-25 a faction text that is no single faction name leaves no required faction");
+            if (open) for (const gc::FactionId owner : {41U, 44U}) {
+                const std::array<gc::RaidForce, 1> force{{{owner, open->rules.limited_categories, false, true, false}}};
+                expect(gc::raid_capable(force, open->rules), "CGS-25 without a required faction any owner may raid");
+            }
+            const auto rows = noted(notes);
+            expect(rows.size() == 1 && rows.front().code == "EAWR-LOAD-1039" && rows.front().authored_value == text,
+                "the unknown raid faction text is reported once");
+        }
+        named.constants[0].text = "MODSIDE";
+        eawr::core::LoadNoteBuffer notes;
+        const auto matched = take(campaign::build_raid_inputs(types, named, bindings, factions, &notes));
+        expect(matched && matched->rules.required_faction == 44, "CGS-25 the single name matches without regard to case");
+        named.constants[0].text = "absent";
+        const auto closed = take(campaign::build_raid_inputs(types, named, bindings, factions, &notes));
+        expect(closed && closed->rules.required_faction == 45, "CGS-25 a real faction without a player permits nobody");
+        expect(noted(notes).empty(), "a known raid faction needs no note");
     }
     for (const auto& [text, expected] : std::array<std::pair<std::string_view, std::int32_t>, 4>{{
             {"-1.9", -1}, {"2.9", 2}, {"text", 0}, {"9999999999999999999", INT32_MAX}}}) {
@@ -216,6 +252,64 @@ void retained_raid_return_excludes_unrelated_forces() {
         "raid return does not gather unrelated friendly surface transports");
 }
 
+// #7295: a raid fleet that still aims at the planet from elsewhere (in transit, or parked at an intermediate planet after its
+// raid was refused there) does not hold the ordinary orbit fleets of a lost raid back (WAR-57).
+void remote_raid_target_does_not_hold_the_orbit_fleets() {
+    namespace campaign = eawr::campaign;
+    const auto one = eawr::sim::math::Fixed::from_integer(1).value();
+    const eawr::sim::InlineExecutor executor;
+    for (const bool parked : {false, true}) {
+        const std::string name = parked ? "parked raid fleet: " : "raid fleet in transit: ";
+        auto setup = raid_test::setup();
+        setup.fleets.push_back({13, 1, 2, {{23, 3}}});
+        if (parked) {
+            // The raid goes 1 -> 4 -> 2, and planet 4 is the player's own.
+            const auto six = eawr::sim::math::Fixed::from_integer(6).value();
+            setup.planets.push_back({4, {six, six, {}}, 1});
+            setup.routes = {{3, 1, 4, one}, {5, 4, 2, one}};
+            setup.control->routes = {{3, one}, {5, one}};
+            for (const auto& player : setup.players) setup.movement->access.push_back({player.player_id, 4, true, false});
+            std::sort(setup.movement->access.begin(), setup.movement->access.end(),
+                [](const auto& left, const auto& right) { return std::pair(left.player, left.planet) < std::pair(right.player, right.planet); });
+            setup.movement->planets.push_back({4, one, false});
+            auto planet = setup.control->planets.front(); planet.planet = 4; planet.type = 104;
+            setup.control->planets.push_back(planet);
+        }
+        auto world = take(gc::GalacticSession::create(setup));
+        const gc::GameCommand order{{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}, true}};
+        if (parked) expect(take(world.admit_native_fleet(1, gc::MoveFleet{10, {1, 4, 2}, {}, true})).admitted, name + "first hop is accepted");
+        else check(world.submit(order));
+        for (unsigned tick = 0; tick < (parked ? 48U : 1U); ++tick) static_cast<void>(take(world.step(executor)));
+        const auto snapshot = world.snapshot();
+        const auto find = [](const gc::GalacticSnapshot& from, gc::FleetId id) {
+            return *std::find_if(from.fleets().begin(), from.fleets().end(), [&](const auto& fleet) { return fleet.id == id; });
+        };
+        const auto remote = find(*snapshot, 10);
+        expect(remote.raid_destination == 2 && (parked ? remote.orbit == 4 && !remote.motion.transit : remote.motion.transit.has_value()),
+            name + "the fixture's other raid keeps its target away from the planet");
+        // The losing raid's own fleet is already gone, so no fleet in this orbit retains a raid target.
+        campaign::ConflictRecord conflict; conflict.id = 90; conflict.layer = campaign::BattleLayer::land;
+        conflict.planet = 2; conflict.invader = 1; conflict.defender = 2; conflict.raid = true;
+        campaign::BattleResult result; result.conflict = 90; result.winner = 2;
+        const auto plan = take(campaign::plan_tactical_return(conflict, result, *snapshot));
+        expect(plan.retreat_fleets == std::vector<gc::FleetId>{13}, name + "the ordinary orbit fleet retreats");
+        if (!parked) {
+            auto game = take(campaign::GameSession::create(setup));
+            check(game.submit(order)); static_cast<void>(take(game.step(executor)));
+            const auto ids = cp::game_identities(setup);
+            const auto saved = take(cp::save_game_checkpoint(game, ids));
+            const auto restored = take(cp::load_game_checkpoint(saved, ids, {}, executor));
+            const auto again = take(campaign::plan_tactical_return(conflict, result, *restored.session.galaxy().snapshot()));
+            expect(again.retreat_fleets == plan.retreat_fleets, name + "a restored save plans the same retreat");
+        }
+        campaign::TacticalReturnState state;
+        check(campaign::apply_tactical_return(world, conflict, plan, state, executor));
+        const auto after = world.snapshot();
+        expect(find(*after, 13).motion.transit.has_value(), name + "the ordinary orbit fleet leaves");
+        expect(find(*after, 10) == remote, name + "the other raid fleet keeps its place and target");
+    }
+}
+
 void invalidated_arrival_uses_ordinary_conflict() {
     const eawr::sim::InlineExecutor executor;
     auto setup = raid_test::setup();
@@ -286,10 +380,24 @@ void retained_state_and_reconstruction() {
     static_cast<void>(take(refused.step(executor)));
     expect(!refused.snapshot()->fleets().front().raid_destination && !refused.snapshot()->fleets().front().motion.transit,
         "refused raid leaves location and raid state unchanged");
+    const auto told = [&](gc::GalacticEventKind kind) {
+        const auto events = refused.snapshot()->events();
+        return std::count_if(events.begin(), events.end(), [&](const auto& e) {
+            return e.kind == kind && e.subject == 10 && e.producer == eawr::sim::SeatId{1} && e.sequence == 1
+                && e.reason == gc::GalacticRejectReason::movement_blocked;
+        });
+    };
+    expect(told(gc::GalacticEventKind::command_rejected) == 1 && told(gc::GalacticEventKind::movement_canceled) == 1,
+        "a refused raid tells its seat once that the order was rejected and once that the move was cancelled");
+    const auto events = refused.snapshot()->events();
+    expect(std::none_of(events.begin(), events.end(), [](const auto& e) {
+        return e.kind == gc::GalacticEventKind::command_executed || e.kind == gc::GalacticEventKind::movement_begin;
+    }), "a refused raid is never reported as carried out");
 }
 }
 int main() {
-    try { authored_policy(); qualification_and_input(); retained_state_and_reconstruction(); retained_raid_return_excludes_unrelated_forces(); invalidated_arrival_uses_ordinary_conflict(); }
+    try { authored_policy(); qualification_and_input(); retained_state_and_reconstruction(); retained_raid_return_excludes_unrelated_forces();
+        remote_raid_target_does_not_hold_the_orbit_fleets(); invalidated_arrival_uses_ordinary_conflict(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::checker.finish();
 }

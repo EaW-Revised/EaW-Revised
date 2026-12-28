@@ -60,6 +60,7 @@ void check_program(const assets::EffectProgram &program,
     require(program.major >= 1 && program.major <= 3, input,
             DiagnosticReason::unsupported_profile,
             "unsupported bytecode profile");
+    check_registers(program.bytes);
 }
 } // namespace
 Scan scan(Session &s, const assets::EffectProgram &program) {
@@ -101,7 +102,11 @@ Scan scan(Session &s, const assets::EffectProgram &program) {
     } cleanup{s.api, descriptors, pairs, signatures, messages, outputs_owned};
     const auto result = s.api.vkd3d_shader_scan(&info, &messages);
     outputs_owned = result >= 0;
-    require(result == 0, scanning, DiagnosticReason::compiler_failure,
+    // -4 is the public INVALID_SHADER, as in translation; every other status
+    // stays retryable.
+    require(result == 0, scanning,
+            result == -4 ? DiagnosticReason::invalid_shader
+                         : DiagnosticReason::compiler_failure,
             "descriptor scan failed");
     checkpoint(s.limits, scanning);
     const auto bounded = [&](std::size_t count, const void *pointer) {
@@ -155,8 +160,8 @@ Scan scan(Session &s, const assets::EffectProgram &program) {
     copy(signatures.output, out.output);
     return out;
 }
-PreparedStageRequest prepare(Session &s, const assets::EffectProgram &program,
-                             const StageOptions &requested, Scan *scan_result) {
+PreparedStageRequest request(Session &s, const assets::EffectProgram &program,
+                             const StageOptions &requested) {
     check_program(program, s.limits);
     if (s.unavailable)
         refuse(s.unavailable->phase, s.unavailable->reason,
@@ -196,6 +201,19 @@ PreparedStageRequest prepare(Session &s, const assets::EffectProgram &program,
                 o.variants[4] == VariantToken::combine_image_samplers,
             input, DiagnosticReason::unsupported_option,
             "unsupported or conflicting variant");
+    out.canonical_options_manifest = options_manifest(o);
+    out.expected_identity = {s.identity, digest(program.bytes),
+                             digest(out.canonical_options_manifest),
+                             o.variants};
+    return out;
+}
+PreparedStageRequest prepare(Session &s, const assets::EffectProgram &program,
+                             const StageOptions &requested, Scan *scan_result) {
+    require(!s.remote, DiagnosticPhase::package_load,
+            DiagnosticReason::dependency_unavailable,
+            "the shader libraries are not loaded in this process");
+    auto out = request(s, program, requested);
+    auto &o = out.resolved_options;
     auto scanned = scan(s, program);
     std::vector<SourceRegister> registers;
     for (const auto &descriptor : scanned.descriptors)
@@ -286,9 +304,8 @@ PreparedStageRequest prepare(Session &s, const assets::EffectProgram &program,
             scanning, DiagnosticReason::unsupported_option,
             "duplicate target binding");
     out.canonical_options_manifest = options_manifest(o);
-    out.expected_identity = {s.identity, digest(program.bytes),
-                             digest(out.canonical_options_manifest),
-                             o.variants};
+    out.expected_identity.options_manifest_sha256 =
+        digest(out.canonical_options_manifest);
     if (scan_result)
         *scan_result = std::move(scanned);
     return out;
@@ -296,6 +313,22 @@ PreparedStageRequest prepare(Session &s, const assets::EffectProgram &program,
 } // namespace eawr::presentation::shader_runtime::detail
 
 namespace eawr::presentation::shader_runtime {
+StagePreparation request_stage(CompilerSession &session,
+                               const assets::EffectProgram &program,
+                               const StageOptions &options) {
+    try {
+        return {
+            detail::request(StageSessionAccess::get(session), program, options),
+            {}};
+    } catch (const detail::Failure &failure) {
+        return {std::nullopt, {detail::diagnostic(failure)}};
+    } catch (const std::bad_alloc &) {
+        return {std::nullopt,
+                {{DiagnosticPhase::stage_input,
+                  DiagnosticReason::budget_exceeded, Severity::error,
+                  std::nullopt, "shader allocation failed"}}};
+    }
+}
 StagePreparation prepare_stage(CompilerSession &session,
                                const assets::EffectProgram &program,
                                const StageOptions &options) {

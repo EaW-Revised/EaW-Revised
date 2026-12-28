@@ -201,7 +201,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             const auto range = sim::partition_range(partition, squadrons.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& squadron = squadrons[index];
-                if (const auto state = world.squadron_state(squadron.container)) {
+                if (const auto* state = world.find_squadron_state(squadron.container)) {
                     std::optional<tactical::UnitState> leader;
                     for (const auto member : squadron.members) if ((leader = world.unit_state(member))) break;
                     formations[index] = FormationView{state->target, state->mode == tactical::SquadronMode::move,
@@ -254,7 +254,9 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
                 [](const tactical::TacticalInstance& row, sim::EntityId id) { return row.entity_id < id; });
         const auto* published = instance != instances.end() && instance->entity_id == unit.entity_id ? &*instance : nullptr;
         const auto* profile = published ? world.durability().find(unit.type_id) : nullptr;
-        const auto health = profile && profile->damage_tracking ? world.durability_state(unit.entity_id) : std::nullopt;
+        // Read in place: the weapons, hardpoints and path nodes of every unit are not copied for the few fields used here.
+        const auto components = world.unit_components(unit.entity_id);
+        const auto* health = profile && profile->damage_tracking ? components.durability : nullptr;
         auto entry = build_view_row(unit, published, health ? health->damage_rate : math::Fixed{},
             health ? tactical::time_to_death(*profile, *health) : std::nullopt, profile && profile->damage_tracking);
         const auto squadron = std::lower_bound(squadrons.begin(), squadrons.end(), unit.entity_id,
@@ -271,7 +273,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             entry.craft = true;
             entry.squadron = squadrons[member->second].container;
         }
-        if (const auto combat = world.combat_state(unit.entity_id)) entry.attack_target = combat->attack_target;
+        if (components.combat != nullptr) entry.attack_target = components.combat->attack_target;
         if (const auto* combat_profile = world.combat().find(unit.type_id); combat_profile && combat_profile->tactical_super_weapon) {
             TswView row;
             row.gate_open = tsw_gate_open;
@@ -281,14 +283,14 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             }
             entry.tsw = row;
         }
-        if (const auto motion = world.motion_state(unit.entity_id)) entry.moving = motion->kind != tactical::MotionKind::none;
+        if (components.motion != nullptr) entry.moving = components.motion->kind != tactical::MotionKind::none;
         // EX-57: team members cannot join formations independently. Use admitted
         // motion profiles, rather than an XML locomotor declaration on a skipped type.
         entry.can_move = !entry.craft && (world.motion().find(unit.type_id) != nullptr
             || (entry.container && world.motion().squadrons.find_squadron(unit.type_id) != nullptr));
         if (const auto* ability = world.abilities().find(unit.type_id)) {
-            if (const auto state = world.ability_state(unit.entity_id))
-                entry.order_locked = tactical::ability_movement_disabled(*ability, *state);
+            if (components.abilities != nullptr)
+                entry.order_locked = tactical::ability_movement_disabled(*ability, *components.abilities);
             entry.can_move = entry.can_move && !entry.order_locked;
         }
         // FH-23: a squadron (and its craft) reports the formation target before a weapon
@@ -309,6 +311,18 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
       }
     });
     if (!prepared) throw std::runtime_error("AI world view preparation failed: " + prepared.error().message);
+    // LR5-14: exclude locked roots and members from both freestore paths. Visit
+    // only pending IDs, once per publication, before the hidden rows are appended.
+    if (world.domain() == tactical::BattleDomain::land && !world.economy().campaign) {
+        std::size_t transport = 0;
+        while (const auto deployed = world.land_pending_deployment(transport++)) {
+            for (const auto id : *deployed) {
+                const auto row = std::lower_bound(view->units.begin(), view->units.end(), id,
+                    [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
+                if (row != view->units.end() && row->id == id) row->ai_excluded = true;
+            }
+        }
+    }
     // The carried passengers (and a company's members), with their transport's owner and visibility. EX-63: each stays where
     // it was taken in (held_at), or for one the setup already carries, at its transport's setup position; a member where
     // its company is.
@@ -335,6 +349,30 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             }
         };
         add(add, carried[index], sim::EntityId{}, setup_position);
+    }
+    // FH-26: a garrisoned land squad stays a valid object. Its members are its host's carried objects above; the squad
+    // itself gets a row here, and all of them keep their own owner (an ally's host can hold them).
+    if (const auto residents = world.land_garrison_residents(); !residents.empty()) {
+        const auto units_end = view->units.end();
+        for (std::size_t index = 0; index < residents.size(); ++index) {
+            const auto& resident = residents[index];
+            const auto holder = std::lower_bound(view->units.begin(), units_end, resident.host,
+                [](const ViewUnit& unit, const sim::EntityId id) { return unit.id < id; });
+            if (holder == units_end || holder->id != resident.host) continue;
+            const auto* player = view->player(resident.owner);
+            const auto team = player != nullptr ? player->team : holder->team;
+            for (auto& row : view->passengers) {
+                if (std::find(resident.members.begin(), resident.members.end(), row.id) == resident.members.end()) continue;
+                row.owner = resident.owner; row.team = team;
+            }
+            ViewUnit row;
+            row.id = resident.entrant; row.type = resident.type; row.owner = resident.owner; row.team = team;
+            row.position = resident.position; row.rotation = holder->rotation; row.visible_to = holder->visible_to;
+            row.carrier = resident.host;
+            row.garrisoned = true;
+            row.carried_order = static_cast<std::uint32_t>(residents.size() - index); // the last boarded is listed first
+            view->passengers.push_back(std::move(row));
+        }
     }
     std::sort(view->passengers.begin(), view->passengers.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
     // SSU-03: the small hidden-upgrade list supplies Lua references; no extra live-entity pass.

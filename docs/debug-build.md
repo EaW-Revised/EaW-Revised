@@ -24,7 +24,8 @@ settings and logs are written and that the download is not code-signed.
 ## Reporting a crash
 
 1. Reproduce it with this build if you can; say that you used the debug build, and which version.
-2. Attach `logs\godot.log` from the user data folder named in the player guide.
+2. Attach `logs\godot.log` from the user data folder named in the player guide. Issues are public and file paths in
+   the log can contain your Windows account name: replace it in a copy first.
 3. If a debugger caught a failed check or a crash, add the call stack (the top ten frames are enough).
 4. A crash dump (`.dmp`) is welcome too, but only attach one after checking that you are happy to share it:
    a dump can contain parts of your computer's memory, including file paths.

@@ -1,7 +1,10 @@
 #include "eawr/presentation/shader_material_activation.hpp"
+#include "eawr/presentation/shader_material_route.hpp"
+#include "eawr/presentation/shader_bone_palette.hpp"
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace eawr::presentation::shader_material {
 struct MemoryBudget final { std::atomic<std::size_t> bytes{}; };
@@ -91,30 +94,65 @@ activation::Diagnostic stage_issue(const runtime::StageResult& result) {
     case runtime::DiagnosticReason::invalid_cached_result: reason = report::Reason::cache_failure; break;
     case runtime::DiagnosticReason::budget_exceeded: reason = report::Reason::budget_exceeded; break;
     case runtime::DiagnosticReason::cancelled: reason = report::Reason::cancelled; break;
+    case runtime::DiagnosticReason::translator_stopped: reason = report::Reason::translator_stopped; break;
     case runtime::DiagnosticReason::backend_failure: break;
     }
     return issue(where, reason);
 }
-runtime::StageResult invalid_shader_refusal() {
-    return {{}, {{runtime::DiagnosticPhase::stage_compile, runtime::DiagnosticReason::invalid_shader,
-        runtime::Severity::error, {}, "public stage compiler failed"}}};
+// The refusals that depend on nothing but the stage bytes, the options, the package and our own checks: every start would come
+// to the same answer. The version of the checks is in the key, so a build that supports more asks again. Budgets, cancellation,
+// a missing package and an unknown library status are not among them and are tried again.
+// Each has one canonical text, with no compiler text or variable field in it; another reason needs a new schema and key domain.
+constexpr std::array refusal_phases{std::pair{runtime::DiagnosticPhase::descriptor_scan, std::string_view{"descriptor_scan"}},
+    std::pair{runtime::DiagnosticPhase::stage_compile, std::string_view{"stage_compile"}},
+    std::pair{runtime::DiagnosticPhase::backend_translate, std::string_view{"backend_translate"}},
+    std::pair{runtime::DiagnosticPhase::reflection, std::string_view{"reflection"}}};
+constexpr std::array refusal_reasons{std::pair{runtime::DiagnosticReason::invalid_shader, std::string_view{"invalid_shader"}},
+    std::pair{runtime::DiagnosticReason::unsupported_resource, std::string_view{"unsupported_resource"}},
+    std::pair{runtime::DiagnosticReason::unsupported_interface, std::string_view{"unsupported_interface"}},
+    std::pair{runtime::DiagnosticReason::unsupported_option, std::string_view{"unsupported_option"}}};
+std::string refusal_text(std::string_view phase, std::string_view reason) {
+    return "eawr-stage-refusal/2:" + std::string(phase) + ":" + std::string(reason) + ":error";
 }
-bool deterministic_refusal(const runtime::StageResult& result) {
-    if (result.artifact || result.diagnostics.size() != 1U) return false;
+std::optional<std::string> refusal_payload(const runtime::StageResult& result) {
+    if (result.artifact || result.diagnostics.size() != 1U) return {};
     const auto& diagnostic = result.diagnostics.front();
-    return diagnostic.phase == runtime::DiagnosticPhase::stage_compile
-        && diagnostic.reason == runtime::DiagnosticReason::invalid_shader
-        && diagnostic.severity == runtime::Severity::error && !diagnostic.location
-        && diagnostic.detail == "public stage compiler failed";
+    if (diagnostic.severity != runtime::Severity::error || diagnostic.location) return {};
+    for (const auto& [phase, phase_name] : refusal_phases) for (const auto& [reason, reason_name] : refusal_reasons)
+        if (diagnostic.phase == phase && diagnostic.reason == reason) return refusal_text(phase_name, reason_name);
+    return {};
 }
-// A single canonical typed refusal, with no compiler text or variable fields.
-// Schema/domain changes are required before another reason can be persisted.
-constexpr std::string_view refusal_payload = "eawr-stage-refusal/1:stage_compile:invalid_shader:error";
-bool validate_refusal(std::span<const std::uint8_t> bytes) {
-    return bytes.size() == refusal_payload.size()
-        && std::equal(bytes.begin(), bytes.end(), refusal_payload.begin());
+std::optional<runtime::StageDiagnostic> stored_refusal(std::span<const std::uint8_t> bytes) {
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    for (const auto& [phase, phase_name] : refusal_phases) for (const auto& [reason, reason_name] : refusal_reasons)
+        if (text == refusal_text(phase_name, reason_name))
+            return runtime::StageDiagnostic{phase, reason, runtime::Severity::error, {}, "stored refusal of this stage"};
+    return {};
 }
+bool validate_refusal(std::span<const std::uint8_t> bytes) { return stored_refusal(bytes).has_value(); }
 } // namespace
+shader_cache::Identity stored_stage_identity(const runtime::CompilerIdentity& compiler, std::string platform) {
+    shader_cache::Identity result;
+    result.package_sha256 = hex(compiler.package_lock_sha256);
+    result.compiler_abi = hex(compiler.public_c_abi.manifest_sha256);
+    result.capability_manifest = hex(compiler.capability_manifest_sha256);
+    // Outer activation policy; each stage additionally keys its own bytes and the
+    // options asked for in Compiler::stage.
+    constexpr std::string_view options = "desktop330/preserve-depth/preserve-y/blocks/combine/1";
+    result.options_manifest_sha256 = core::sha256_hex({reinterpret_cast<const std::uint8_t*>(options.data()), options.size()});
+    result.result_schema_version = compiler.result_schema_version;
+    result.options_manifest_version = compiler.options_manifest_version;
+    result.resolver_policy = "effective-vfs/1";
+    result.translator = "public-p2b/1";
+    result.binding_policy = "p3/1"; result.state_policy = "opaque-canonical/1";
+    result.admission_policy = "godot-offscreen-two-layout/1";
+    result.shader_abi = "spatial-instance-registers/1"; result.language = "godot-spatial";
+    result.platform = std::move(platform);
+    result.architecture = sizeof(void*) == 8U ? "64" : "32";
+    for (const auto capability : compiler.capabilities) result.capabilities.push_back(static_cast<std::uint16_t>(capability));
+    result.variants = {1U, 10U, 20U, 30U, 41U};
+    return result;
+}
 shader_cache::Key source_stage_cache_key(const shader_cache::Key& input, std::string_view entry,
     std::string_view profile, const runtime::CompilerIdentity& compiler) {
     return key("material-source-stage/5", input.sha256,
@@ -135,41 +173,45 @@ runtime::StageResult Compiler::stage(const activation::Input& input, const asset
     const activation::Cancellation& cancellation) {
     if (cancellation.cancelled()) return {{}, {{runtime::DiagnosticPhase::stage_input,
         runtime::DiagnosticReason::cancelled, runtime::Severity::error, {}, {}}}};
-    const auto prepared = runtime::prepare_stage(session_, program, options());
-    if (!prepared.request) return {{}, prepared.diagnostics};
-    const auto& current = *prepared.request;
+    // Nothing up to the lookup calls the library: a stage with a stored answer is neither scanned nor translated.
+    const auto requested = runtime::request_stage(session_, program, options());
+    if (!requested.request) return {{}, requested.diagnostics};
+    const auto& current = *requested.request;
     const auto& compiler = current.expected_identity.compiler;
     const auto identity = hex(current.expected_identity.input_stage_sha256) + hex(current.expected_identity.options_manifest_sha256)
         + hex(compiler.package_lock_sha256) + hex(compiler.capability_manifest_sha256)
         + hex(compiler.public_c_abi.manifest_sha256) + ":" + std::to_string(compiler.result_schema_version)
         + ":" + std::to_string(compiler.options_manifest_version);
-    const auto cache_key = input.cache_key ? std::optional{key("material-stage/3", input.cache_key->sha256, identity)} : std::nullopt;
-    const auto refusal_key = input.cache_key ? std::optional{key("material-stage-refusal/1", input.cache_key->sha256, identity)} : std::nullopt;
+    const auto cache_key = input.cache_key ? std::optional{key("material-stage/4", input.cache_key->sha256, identity)} : std::nullopt;
+    const auto refusal_key = input.cache_key ? std::optional{key("material-stage-refusal/2", input.cache_key->sha256,
+        identity + ":checks=" + std::to_string(runtime::stage_checks(session_)))} : std::nullopt;
     const auto validate = [&](std::span<const std::uint8_t> bytes) {
-        return runtime::decode_stage_result(std::as_bytes(bytes), current).artifact.has_value();
+        return runtime::reuse_stage_result(std::as_bytes(bytes), current).artifact.has_value();
     };
     if (cache_ && cache_key) {
         const auto cached = cache_->lookup(*cache_key, true, validate);
         if (cached.status == shader_cache::Status::hit) {
-            auto decoded = runtime::decode_stage_result(std::as_bytes(std::span(cached.payload)), current);
+            auto decoded = runtime::reuse_stage_result(std::as_bytes(std::span(cached.payload)), current);
             if (decoded.artifact) { ++work_.cache_hits; return decoded; }
         }
         const auto refused = cache_->lookup(*refusal_key, true, validate_refusal);
         if (refused.status == shader_cache::Status::hit && !cancellation.cancelled()) {
-            ++work_.cache_hits; return invalid_shader_refusal();
+            if (auto diagnostic = stored_refusal(refused.payload)) {
+                ++work_.cache_hits; return {{}, {std::move(*diagnostic)}};
+            }
         }
     }
     if (cancellation.cancelled()) return {{}, {{runtime::DiagnosticPhase::stage_input,
         runtime::DiagnosticReason::cancelled, runtime::Severity::error, {}, {}}}};
     ++work_.translations;
-    auto translated = runtime::translate_stage(session_, program, current.resolved_options);
+    auto translated = runtime::translate_stage(session_, program, current.resolved_options, &cancellation.requested);
     if (translated.artifact && cache_ && cache_key && !cancellation.cancelled()) {
         const auto encoded = runtime::encode_stage_result(*translated.artifact);
         if (encoded.bytes) static_cast<void>(cache_->store(*cache_key, true,
             {reinterpret_cast<const std::uint8_t*>(encoded.bytes->data()), encoded.bytes->size()}, validate));
-    } else if (cache_ && refusal_key && deterministic_refusal(translated) && !cancellation.cancelled()) {
+    } else if (const auto refusal = refusal_payload(translated); refusal && cache_ && refusal_key && !cancellation.cancelled()) {
         static_cast<void>(cache_->store(*refusal_key, true,
-            {reinterpret_cast<const std::uint8_t*>(refusal_payload.data()), refusal_payload.size()}, validate_refusal));
+            {reinterpret_cast<const std::uint8_t*>(refusal->data()), refusal->size()}, validate_refusal));
     }
     return translated;
 }
@@ -192,7 +234,7 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
         compiled_effect = std::move(parsed).value();
     } else if (input.form == report::SelectedForm::source) {
         const auto snapshot = std::dynamic_pointer_cast<const activation::SourceSnapshot>(input.context);
-        if (!snapshot || snapshot->source.dependencies.empty())
+        if (!snapshot || snapshot->source.dependencies.empty() || !snapshot->source.compile_stage)
             return {{}, {}, {issue(report::FailureStage::preprocess, report::Reason::malformed_effect)}};
         std::vector<assets::Source> inputs;
         for (const auto& dependency : snapshot->source.dependencies) inputs.push_back(dependency.source);
@@ -223,7 +265,7 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
                 }
             }
             ++work_.source_compilations;
-            auto compiled = runtime::compile_source_stage(session_, snapshot->source, text, entry, profile);
+            auto compiled = snapshot->source.compile_stage(session_, snapshot->source, text, entry, profile, {});
             if (compiled.stage && cache_ && cache_key && !cancellation.cancelled()) {
                 std::vector<std::uint8_t> payload;
                 for (const auto byte : compiled.stage->manifest_sha256) payload.push_back(std::to_integer<std::uint8_t>(byte));
@@ -240,7 +282,20 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
         }
         source_effect = std::move(produced.effect);
     } else return {{}, {}, {issue(report::FailureStage::selection, report::Reason::missing_effect)}};
-    const auto& effect = source_effect ? source_effect->view() : *compiled_effect;
+    const auto& authored = source_effect ? source_effect->view() : *compiled_effect;
+    if (authored.techniques.size() > 1024U || authored.programs.size() > 4096U)
+        return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::budget_exceeded)}};
+    // SAC-27: a skinned effect's vertex programs are rewritten for vertices that are already posed. The rest of the effect
+    // stays as it is, and the stage cache keys the rewritten bytes.
+    const auto format = shader_bone_palette::declared_format(authored);
+    if (format == shader_bone_palette::VertexFormat::unknown) {
+        if (refusal_log_.size() < 8192U)
+            refusal_log_.push_back({input.effect, "EAWR-SHADER-VERTEX-0001", "unknown, conflicting or malformed vertex format"});
+        return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::unsupported_semantic)}};
+    }
+    const auto bones = shader_bone_palette::pose_effect(authored);
+    const auto posed_effect = shader_bone_palette::posed_view(authored, bones);
+    const auto& effect = posed_effect ? *posed_effect : authored;
     if (refusal_log_.size() < 8192U) {
         // Evidence only (the #3824 probe, preshader facts): stage programs of this effect and how many carry a preshader.
         std::size_t with_preshader{};
@@ -249,43 +304,65 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
             + " techniques=" + std::to_string(effect.techniques.size()) + " programs=" + std::to_string(effect.programs.size())
             + " preshader_programs=" + std::to_string(with_preshader)});
     }
-    if (effect.techniques.size() > 1024U || effect.programs.size() > 4096U)
-        return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::budget_exceeded)}};
     std::vector<std::optional<runtime::StageArtifact>> stages(effect.programs.size());
     std::vector<bool> attempted(effect.programs.size());
     std::vector<std::optional<Program>> programs(effect.techniques.size());
     std::vector<shader_techniques::CandidateValidation> validation(effect.techniques.size());
     std::vector<activation::Diagnostic> diagnostics;
+    // SAC-37: the first refusal of each stage and of each technique.
+    struct Refused final { activation::Diagnostic diagnostic; std::string detail; };
+    std::vector<std::optional<Refused>> refused_stages(effect.programs.size()), refused(effect.techniques.size());
+    const auto unsupported = [](std::string detail) {
+        return Refused{issue(report::FailureStage::technique_admission, report::Reason::unsupported_technique), std::move(detail)};
+    };
     std::size_t retained_stages{}, retained_programs{};
     for (std::size_t t = 0U; t < effect.techniques.size(); ++t) {
         if (cancellation.cancelled()) return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::cancelled)}};
         const auto flow = shader_techniques::make_pass_flow(effect, t, {.depth_attachment = true});
-        if (!flow) continue;
+        if (!flow) { refused[t] = unsupported(flow.error().message.substr(0U, 256U)); continue; }
         const auto& passes = flow.value().passes;
         // One draw pass, or one draw plus the trailing AlamoCleanup boundary. That boundary draws nothing and only restores
         // render state (the effects that blend reset AlphaBlendEnable there); an admitted material carries its own state in
         // its render mode, so there is no device state left to restore. A cleanup that assigns a texture is not understood.
         const bool trailing_cleanup = flow.value().requires_cleanup_qualification && passes.size() == 2U && passes[1].cleanup
             && passes[1].assignments.texture_states.empty();
-        if (passes.size() != 1U && !trailing_cleanup) continue;
-        if (passes.size() == 1U && flow.value().requires_cleanup_qualification) continue;
+        if ((passes.size() != 1U && !trailing_cleanup) || (passes.size() == 1U && flow.value().requires_cleanup_qualification)) {
+            refused[t] = unsupported("its cleanup pass does more than restore render states"); continue;
+        }
         const auto& pass = passes.front();
-        if (!pass.vertex || !pass.pixel || !pass.vertex->descriptor || !pass.pixel->descriptor) continue;
+        if (!pass.vertex || !pass.pixel || !pass.vertex->descriptor || !pass.pixel->descriptor
+            || *pass.vertex->descriptor >= stages.size() || *pass.pixel->descriptor >= stages.size()) {
+            refused[t] = unsupported("its pass names no fixed pair of programs"); continue;
+        }
         const auto v = *pass.vertex->descriptor, f = *pass.pixel->descriptor;
-        if (v >= stages.size() || f >= stages.size()) continue;
         for (const auto index : {v, f}) if (!attempted[index]) {
             attempted[index] = true;
+            if (const auto& refusal = bones.refused[index]) {
+                // Keep the reason on this stage so the chosen technique explains its own failure.
+                refused_stages[index] = Refused{issue(report::FailureStage::stage_compile, report::Reason::unsupported_interface),
+                    refusal->message.substr(0U, 256U)};
+                if (diagnostics.empty() && refusal_log_.size() < 8192U)
+                    refusal_log_.push_back({input.effect, std::string(refusal->code), refusal->message});
+                if (diagnostics.size() < 1024U) diagnostics.push_back(refused_stages[index]->diagnostic);
+                continue;
+            }
             auto result = stage(input, effect.programs[index], cancellation);
             if (result.artifact) {
                 const auto bytes = stage_bytes(*result.artifact);
                 if (bytes > limits_.stages - retained_stages) {
-                    if (diagnostics.size() < 1024U) diagnostics.push_back(issue(report::FailureStage::backend_translate, report::Reason::budget_exceeded));
+                    refused_stages[index] = Refused{issue(report::FailureStage::backend_translate, report::Reason::budget_exceeded), {}};
                 } else { retained_stages += bytes; stages[index] = std::move(result.artifact); }
             }
-            else if (diagnostics.size() < 1024U) diagnostics.push_back(stage_issue(result));
+            // The effect that stops the translator's process is left at once: its other stages would only stop it again.
+            else if (!result.diagnostics.empty() && result.diagnostics.front().reason == runtime::DiagnosticReason::translator_stopped)
+                return {{}, {}, {stage_issue(result)}};
+            else refused_stages[index] = Refused{stage_issue(result), result.diagnostics.empty() ? std::string{} : result.diagnostics.front().detail.substr(0U, 256U)};
+            if (refused_stages[index] && diagnostics.size() < 1024U) diagnostics.push_back(refused_stages[index]->diagnostic);
         }
-        if (!stages[v] || !stages[f]) continue;
-        auto result = assemble(effect, *stages[v], *stages[f], pass);
+        if (!stages[v] || !stages[f]) { refused[t] = stages[v] ? refused_stages[f] : refused_stages[v]; continue; }
+        // What the renderer refuses for every surface is refused here, like any other effect the translator cannot draw (SAC-15).
+        auto result = routing::drawable(assemble(effect, *stages[v], *stages[f], pass, {},
+            shader_bone_palette::packed_uv(format, bones, v)));
         if (!result) {
             wrapper_refusal_ = result.error();
             if (refusal_log_.size() < 8192U) {
@@ -319,15 +396,18 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
                 : code == diagnostic_codes::state ? report::Reason::unsupported_state
                 : code == diagnostic_codes::resource ? report::Reason::unsupported_resource
                 : code == diagnostic_codes::limit ? report::Reason::budget_exceeded : report::Reason::unsupported_interface;
-            if (diagnostics.size() < 1024U) diagnostics.push_back(issue(report::FailureStage::technique_admission, reason));
+            refused[t] = Refused{issue(report::FailureStage::technique_admission, reason), result.error().message.substr(0U, 256U)};
+            if (diagnostics.size() < 1024U) diagnostics.push_back(refused[t]->diagnostic);
             continue;
         }
         programs[t] = std::move(result).value();
+        shader_bone_palette::mark(*programs[t], bones, v);
         // Activation retains the selected technique/pass in its Variant.
         // The assembled modern material must keep legacy selectors empty.
         if (programs[t]->retained_bytes > limits_.programs - retained_programs) {
             programs[t].reset();
-            diagnostics.push_back(issue(report::FailureStage::technique_admission, report::Reason::budget_exceeded)); break;
+            refused[t] = Refused{issue(report::FailureStage::technique_admission, report::Reason::budget_exceeded), {}};
+            diagnostics.push_back(refused[t]->diagnostic); break;
         }
         retained_programs += programs[t]->retained_bytes;
         validation[t].regular = shader_techniques::Validation::compatible;
@@ -349,11 +429,20 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
         variants.push_back(variant); prepared->programs.emplace_back(variant, std::move(*programs[t]));
         validation[t].regular = validation[t].software = shader_techniques::Validation::device;
     }
+    // The techniques these settings allow: with no technique valid, selection turns away each of them at that last question.
+    std::vector<activation::Technique> techniques;
+    const std::vector<shader_techniques::CandidateValidation> none(effect.techniques.size());
+    if (const auto allowed = shader_techniques::select_technique(effect, settings_, none))
+        for (const auto& item : allowed.value().rejected) if (item.reason == shader_techniques::Rejection::validation) {
+            activation::Technique technique{item.technique, std::string(effect.techniques[item.technique].name)};
+            if (auto& why = refused[item.technique]) { technique.refusal = std::move(why->diagnostic); technique.detail = std::move(why->detail); }
+            techniques.push_back(std::move(technique));
+        }
     if (variants.empty()) {
         diagnostics.push_back(issue(report::FailureStage::technique_admission, report::Reason::admission_failure));
-        return {{}, {}, std::move(diagnostics)};
+        return {{}, {}, std::move(diagnostics), std::move(techniques)};
     }
-    return {prepared, std::move(variants), {}};
+    return {prepared, std::move(variants), {}, std::move(techniques)};
 }
 activation::Admitted Compiler::admit(const activation::Input&, const activation::Prepared& prepared,
     activation::Variant variant, const activation::Cancellation& cancellation) {
@@ -380,13 +469,13 @@ activation::Admitted Compiler::admit(const activation::Input&, const activation:
     if (program->second.blend_state) {
         // Both materials of a parameter-set blend switch must be admitted before either can be selected at draw.
         Program blended = program->second;
-        blended.material.pass = blended.blend_on_pass; blended.material.program = blended.blend_on_program;
-        blended.blend_state.reset(); blended.blend_on_program.clear();
+        blended.material.pass = blended.blend_on_pass; blended.material.shared_program = blended.blend_on_program;
+        blended.blend_state.reset(); blended.blend_on_program.reset();
         resident->device_blend_on = prewarm_(blended);
         if (!resident->device_blend_on || cancellation.cancelled()) return {};
         ++work_.prewarms;
     }
-    resident->program = program->second; resident->device = std::move(device); resident->charge = std::move(charge);
+    resident->program = program->second; resident->technique = variant.technique; resident->device = std::move(device); resident->charge = std::move(charge);
     return {std::move(resident), {}};
 }
 activation::Operations Compiler::operations() {
@@ -406,5 +495,9 @@ const Resident* find(const activation::Generation& generation, std::string_view 
             --rank;
         }
     return nullptr;
+}
+bool admits_any(const activation::Generation& generation) noexcept {
+    return std::any_of(generation.effects.begin(), generation.effects.end(),
+        [&](const auto& effect) { return find(generation, effect.input.effect) != nullptr; });
 }
 } // namespace eawr::presentation::shader_material

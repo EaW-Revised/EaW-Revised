@@ -12,18 +12,23 @@ drags (a new size on every frame). The script also reads the engine's texture co
 on every frame. It checks:
   - the sampler is sound: the process handle opened, no sample failed, every phase has samples, the baseline is a loaded
     galaxy (a failed read fails the test, it never counts as 0);
-  - REGRESSION CHECK that fails on main: the first resize, even by a few pixels, raises the sampled private bytes by at
-    most NUDGE_MIB over the resting window. Main re-creates the whole layer set at once and the driver keeps one more
-    block (+257 MiB, size independent, measured twice on a laptop RTX 4060); the fix measures about +6 MiB;
+  - REGRESSION CHECK for the old fault: the galaxy layers take a new size one at a time. In every frame the script counts the
+    layers whose size changed; two in one frame fail. With the fault all four changed in the same frame. This does not
+    depend on the graphics card or its driver;
+  - what the first resize, by a few pixels, needs in pictures: the texture counter rises by at most NEED_MIB (20 measured);
+  - one memory block, once: the engine asks the driver for memory in blocks of 256 MiB, and a healthy game that rests just under
+    the edge of a block takes the next one at any of the resizes (GTX 970 and RTX 4070 laptop, at different steps). So the
+    memory at rest may be BLOCK_MIB over the start, one block and half of another, at every size; a second block fails.
+    The old check allowed half a block for the first resize alone: a healthy game failed it on one card, and a higher number
+    alone would have let the old fault through, which cost one block too;
   - the texture counter is back at its starting value after the window returns to the starting size (no old layer target
     stays allocated);
   - the memory does not creep per drag (the same final size after drag 3 within CREEP_MIB of drag 1) and the run's sampled
     peak stays within PEAK_MIB of the resting window.
-It does NOT assert how many frames the old targets live or that the old and the new set never coexist: the bounds are a
-sampled commit bound, driver dependent, not a direct target-lifetime check (the 3-frame gap is a measured heuristic,
-resize_settle.hpp). The on-screen alignment of the waiting layers is covered by the CPU tests (galactic_viewer_view_tests).
+It does NOT assert how many frames the old targets live: the memory bounds are a sampled commit bound, driver dependent, not a
+direct target-lifetime check (the 3-frame gap is a measured heuristic, resize_settle.hpp). The on-screen alignment of the waiting layers is covered by the CPU tests (galactic_viewer_view_tests).
 Private bytes include what the GPU driver commits for the process, which is where the growth shows. The bounds come from
-rig measurements (a laptop RTX 4060, GTX 970) with a margin for driver differences; they are not retail values.
+rig measurements (a laptop RTX 4060, GTX 970, RTX 4070 laptop) with a margin for driver differences; they are not retail values.
 Opt-in like the other graphical tests: EAWR_GODOT_VIEWER_RUNTIME_TEST, EAWR_GODOT_EXECUTABLE and EAWR_EAW_GAME_ROOT, on
 Windows. The structural half runs everywhere.
 """
@@ -46,10 +51,13 @@ RUNTIME = bool(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"))
 GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 CAMPAIGN = "Sandbox_Equal_Footing_Empire"
 LOW, HIGH = (1280, 720), (1920, 1080)
+STEPS = ("nudge", "back", "up", "down")  # one new size each, before the drags
 DRAGS = 3
 DRAG_SECONDS, REST_SECONDS, BASELINE_SECONDS = 4.0, 5.0, 4.0
 MIB = 1024 * 1024
-NUDGE_MIB = 128      # first resize of a few pixels: main +257, fix about +6 (a laptop RTX 4060)
+LAYERS = 4           # the galaxy's full-size SubViewports
+NEED_MIB = 40        # pictures the first resize of a few pixels needs for a few frames: 20 measured
+BLOCK_MIB = 384      # one block of 256 MiB and half of the next: at most +297 measured at rest, a second block is +512
 CREEP_MIB = 250
 PEAK_MIB = 1400
 MIN_SAMPLES = 8
@@ -66,6 +74,9 @@ var step = 0
 var drag = 0
 var tex_peak = 0
 var tex_frames = []
+var layers = {}
+var layers_changed = 0
+var layers_most = 0
 var low = Vector2i(%(low_x)d, %(low_y)d)
 var high = Vector2i(%(high_x)d, %(high_y)d)
 
@@ -93,6 +104,14 @@ func _begin(name):
                 release = i
                 break
         print("EAWR resize memory: textures ", phase, " peak=", tex_peak, " rest=", rest, " release_frames=", release, " frames=", tex_frames.size())
+    if name == "baseline":
+        for layer in ["background", "midground", "midforeground", "world"]:
+            for view in root.find_children(layer, "SubViewport", true, false):
+                layers[view] = view.size
+    elif not layers.is_empty():
+        print("EAWR resize memory: layers ", phase, " count=", layers.size(), " changed=", layers_changed, " most_in_one_frame=", layers_most)
+    layers_changed = 0
+    layers_most = 0
     tex_peak = 0
     tex_frames = []
     phase = name
@@ -105,7 +124,18 @@ func _track():
     if t > tex_peak:
         tex_peak = t
 
+# How many layers took a new size since the last frame.
+func _count_layers():
+    var new = 0
+    for view in layers:
+        if view.size != layers[view]:
+            layers[view] = view.size
+            new += 1
+    layers_changed += new
+    layers_most = maxi(layers_most, new)
+
 func _process(_delta):
+    _count_layers()
     var now = Time.get_ticks_usec()
     var dt = now - last_us
     last_us = now
@@ -174,6 +204,36 @@ class SampleError(RuntimeError):
     """The process memory could not be read: the run proves nothing and must fail, never count as 0."""
 
 
+def started_at(pid: int) -> int | None:
+    """When the process was started (Windows time), or None when it is gone or cannot be read."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+    if not handle:
+        return None
+    try:
+        times = [ctypes.c_uint64() for _ in range(4)]  # started, ended, kernel, user
+        read = kernel32.GetProcessTimes(ctypes.c_void_p(handle), *(ctypes.byref(value) for value in times))
+        return times[0].value if read else None
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def descendants(root_pid: int, children: dict, started) -> list:
+    """The root and every process below it. Windows keeps the number of a parent that is gone and gives it out again, so a
+    process counts as a child only when it was started after its parent; otherwise a stranger's memory is counted."""
+    found, todo = [root_pid], [root_pid]
+    while todo:
+        parent = todo.pop()
+        parent_start = started(parent)
+        for pid in children.get(parent, []):
+            start = started(pid)
+            if pid not in found and start is not None and parent_start is not None and start >= parent_start:
+                found.append(pid)
+                todo.append(pid)
+    return found
+
+
 def process_tree(root_pid: int) -> list:
     """The root process and every descendant (the rig wraps the engine in a launcher, whose own memory is tiny)."""
     class Entry(ctypes.Structure):
@@ -197,13 +257,7 @@ def process_tree(root_pid: int) -> list:
             more = kernel32.Process32Next(ctypes.c_void_p(snapshot), ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(snapshot))
-    found, todo = [], [root_pid]
-    while todo:
-        pid = todo.pop()
-        if pid not in found:
-            found.append(pid)
-            todo.extend(children.get(pid, []))
-    return found
+    return descendants(root_pid, children, started_at)
 
 
 def private_bytes_of(pid: int) -> int:
@@ -250,6 +304,7 @@ def run_storm(executable: str, directory: pathlib.Path) -> dict:
     report = directory / "galaxy.json"
     process = subprocess.Popen(
         [executable, "--resolution", f"{LOW[0]}x{LOW[1]}", "--max-fps", "60", "--script", str(script),
+         "--log-file", str(directory / "godot.log"),  # the rig reads the name of the graphics card from it
          "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-game-root", GAME_ROOT, "--eawr-galactic", CAMPAIGN,
          "--eawr-galactic-dismiss-story", "yes", "--eawr-render-profile", "medium", "--eawr-report", str(report)],
         cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -279,13 +334,14 @@ def run_storm(executable: str, directory: pathlib.Path) -> dict:
     return samples
 
 
-def texture_lines(stdout: str) -> dict:
-    """The script's per-phase texture counter summaries: {phase: {peak, rest, release_frames, frames}} in bytes/frames."""
+def phase_lines(stdout: str, kind: str = "textures") -> dict:
+    """The script's per-phase summaries: textures {phase: {peak, rest, release_frames, frames}} in bytes/frames, layers
+    {phase: {count, changed, most_in_one_frame}}."""
     found = {}
     for line in stdout.splitlines():
-        if "EAWR resize memory: textures " not in line:
+        if f"EAWR resize memory: {kind} " not in line:
             continue
-        words = line.split("textures ", 1)[1].split()
+        words = line.split(f"{kind} ", 1)[1].split()
         found[words[0]] = {key: int(value) for key, value in (word.split("=") for word in words[1:])}
     return found
 
@@ -303,10 +359,38 @@ def summarize(samples: dict) -> dict:
     baseline = rest("baseline")
     if baseline < MIN_BASELINE_MIB:
         raise SampleError(f"the baseline {baseline:.0f} MiB is no running galaxy (need {MIN_BASELINE_MIB}): wrong process measured")
-    nudge = rest("nudge")
+    steps = {name: rest(name) for name in STEPS}
     rests = {drag: rest(f"rest-{drag}") for drag in range(1, DRAGS + 1)}
     peak = max(max(values) for name, values in samples.items() if name not in ("_stdout", "load"))
-    return {"baseline": baseline, "nudge": nudge, "rests": rests, "peak": peak}
+    return {"baseline": baseline, "steps": steps, "rests": rests, "peak": peak}
+
+
+def layer_problems(layers: dict) -> list:
+    """The old fault of #9053: more than one galaxy layer made new in one frame. A run that saw no layer change proves nothing."""
+    problems = [f"{name}: {row['most_in_one_frame']} layers took a new size in one frame" for name, row in layers.items()
+                if row["most_in_one_frame"] > 1]
+    for name in STEPS:
+        row = layers.get(name)
+        if not row or row["count"] != LAYERS or row["changed"] != LAYERS:
+            problems.append(f"{name}: expected {LAYERS} galaxy layers to take the new size once, saw {row}")
+    return problems
+
+
+def memory_problems(result: dict, textures: dict) -> list:
+    """What the first resize needs, one block allowed once, the creep per drag and the peak."""
+    problems, start = [], result["baseline"]
+    need = (textures["nudge"]["peak"] - textures["baseline"]["rest"]) / MIB
+    if need > NEED_MIB:
+        problems.append(f"the first resize (+16 px) needed {need:.0f} MiB more pictures")
+    for name, value in [*result["steps"].items(), *((f"rest-{drag}", value) for drag, value in result["rests"].items())]:
+        if value - start > BLOCK_MIB:
+            problems.append(f"{name}: {value - start:.0f} MiB over the start, more than one block")
+    creep = result["rests"][3] - result["rests"][1]  # the same final size after drag 3 as after drag 1
+    if creep > CREEP_MIB:
+        problems.append(f"memory crept by {creep:.0f} MiB from drag 1 to drag 3")
+    if result["peak"] - start > PEAK_MIB:
+        problems.append(f"the run peaked {result['peak'] - start:.0f} MiB over the resting window")
+    return problems
 
 
 class ResizeMemoryStructure(unittest.TestCase):
@@ -328,7 +412,44 @@ class ResizeMemoryStructure(unittest.TestCase):
 
     def test_the_bounds_are_ordered(self):
         self.assertLess(CREEP_MIB, PEAK_MIB)
-        self.assertLess(NUDGE_MIB, 257)  # main's first-resize cost must break the bound
+        self.assertTrue(256 < BLOCK_MIB < 512)  # one block passes, a second one does not
+
+    TEXTURES = {"baseline": {"rest": 254 * MIB}, "nudge": {"peak": 274 * MIB}}
+
+    def test_one_block_is_allowed_once_at_any_step(self):
+        def result(*over, peak=300):
+            return {"baseline": 1980, "steps": dict(zip(STEPS, (1980 + value for value in over[:4]))),
+                    "rests": dict(zip((1, 2, 3), (1980 + value for value in over[4:]))), "peak": 1980 + peak}
+        # measured: RTX 4070 laptop (block at the first resize), GTX 970 (block at the larger window)
+        for over in ((258, 259, 253, 268, 261, 274, 274), (3, 4, 264, 264, 276, 57, 284), (6, 6, 6, 6, 6, 6, 6)):
+            self.assertEqual(memory_problems(result(*over), self.TEXTURES), [], over)
+        for over, words in (((258, 259, 514, 268, 261, 274, 274), "up: 514 MiB"), ((3, 4, 264, 520, 276, 57, 284), "down: 520 MiB"),
+                            ((3, 4, 5, 6, 7, 8, 300), "crept by 293 MiB"), ((3, 4, 264, 264, 276, 540, 284), "rest-2: 540 MiB")):
+            problems = memory_problems(result(*over), self.TEXTURES)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(words, problems[0])
+        self.assertIn("peaked", memory_problems(result(*[6] * 7, peak=1500), self.TEXTURES)[0])
+        textures = {"baseline": {"rest": 254 * MIB}, "nudge": {"peak": 330 * MIB}}
+        self.assertIn("76 MiB more pictures", memory_problems(result(*[6] * 7), textures)[0])
+
+    def test_layers_made_new_together_are_the_old_fault(self):
+        def seen(**most):
+            return {name: {"count": 4, "changed": 4, "most_in_one_frame": most.get(name, 1)} for name in STEPS}
+        self.assertEqual(layer_problems(seen()), [])
+        self.assertEqual(layer_problems(seen(nudge=4)), ["nudge: 4 layers took a new size in one frame"])
+        self.assertEqual(layer_problems({**seen(), "drag-2": {"count": 4, "changed": 90, "most_in_one_frame": 2}}),
+                         ["drag-2: 2 layers took a new size in one frame"])
+        self.assertEqual(len(layer_problems({})), len(STEPS))  # nothing seen proves nothing
+        self.assertEqual(len(layer_problems({**seen(), "up": {"count": 4, "changed": 0, "most_in_one_frame": 0}})), 1)
+        text = "EAWR resize memory: layers nudge count=4 changed=4 most_in_one_frame=1\nEAWR resize memory: textures nudge peak=7 rest=5"
+        self.assertEqual(phase_lines(text, "layers"), {"nudge": {"count": 4, "changed": 4, "most_in_one_frame": 1}})
+        self.assertEqual(phase_lines(text), {"nudge": {"peak": 7, "rest": 5}})
+
+    def test_only_processes_started_after_their_parent_are_counted(self):
+        # 10 is the game's starter, 11 the game, 12 its helper. 90 ran before 10 got the number of its long gone parent.
+        children = {10: [11, 90], 11: [12], 90: [91], 12: [13]}
+        started = {10: 500, 11: 510, 12: 510, 90: 100, 91: 600}
+        self.assertEqual(sorted(descendants(10, children, started.get)), [10, 11, 12])
 
     def test_a_failed_sample_fails_the_run(self):
         with self.assertRaises(SampleError):
@@ -349,22 +470,18 @@ class ResizeMemoryRuntime(unittest.TestCase):
         stdout = samples.pop("_stdout")
         self.assertIn("EAWR resize memory: done", stdout, stdout[-2000:])
         result = summarize(samples)
-        textures = texture_lines(stdout)
-        print("EAWR resize memory result:", result, "textures:", textures)
+        textures, layers = phase_lines(stdout), phase_lines(stdout, "layers")
+        print("EAWR resize memory result:", result, "textures:", textures, "layers:", layers)
         self.assertEqual(sorted(result["rests"]), list(range(1, DRAGS + 1)), result)
-        nudge = result["nudge"] - result["baseline"]
-        self.assertLessEqual(nudge, NUDGE_MIB, f"the first resize (+16 px) raised the memory by {nudge:.0f} MiB: {result}")
-        for name in ("back", "up", "down"):
+        for name in ("baseline", *STEPS):
             self.assertIn(name, textures, f"no texture counter for the {name} phase: {stdout[-1500:]}")
+        self.assertEqual(layer_problems(layers), [], layers)
         # After the window is back at the starting size the engine's texture counter is back at its starting value: no old
-        # layer target stays allocated (the counter does not show main's brief old + new overlap, the private bytes do).
+        # layer target stays allocated.
         for name in ("back", "down"):
             drift = abs(textures[name]["rest"] - textures["baseline"]["rest"]) / textures["baseline"]["rest"]
             self.assertLessEqual(drift, 0.02, f"the texture counter did not return to its start after {name}: {textures}")
-        creep = result["rests"][3] - result["rests"][1]  # the same final size after drag 3 as after drag 1
-        self.assertLessEqual(creep, CREEP_MIB, f"memory crept by {creep:.0f} MiB from drag 1 to drag 3: {result}")
-        rise = result["peak"] - result["baseline"]
-        self.assertLessEqual(rise, PEAK_MIB, f"the run peaked {rise:.0f} MiB over the resting window: {result}")
+        self.assertEqual(memory_problems(result, textures), [], result)
 
 
 if __name__ == "__main__":

@@ -53,9 +53,15 @@ struct AutoResolveOutcomeInputs {
     const AutoResolveRoundOutcome& outcome, const AutoResolveOutcomeInputs& inputs);
 
 // WAR-43: a space auto-resolve that destroys the LOSING planet's base also clears that planet's space special structures.
-// The winner's own budget downgrade to zero (WAR-44) is not this case. `presence` is the planet's control row before the
+// The winner's own budget downgrade to zero (WAR-44) is not this case, nor is that of a third party's station which fought
+// on the winner's side (WGM-202). `presence` is the planet's control row before the
 // return; real battle returns never use this (WGM-57: only structures that died in the fight leave).
 [[nodiscard]] bool auto_resolve_clears_space_structures(const AutoResolveOutcomeApplication& application,
+    const sim::galactic::ControlPlanet* presence) noexcept;
+// WGP-98: who destroyed the planet's base in a space auto-resolve; zero when it stands or was only lowered. The loser's base falls
+// to the winner (WAR-43), the winner's own to the loser when the budget cannot keep any level of it (WAR-44):
+// always the other side of the battle.
+[[nodiscard]] sim::galactic::PlayerId auto_resolve_station_killer(const AutoResolveOutcomeApplication& application,
     const sim::galactic::ControlPlanet* presence) noexcept;
 // WAR-43a: the results-screen losses of that clearing: every space special structure among `objects` (the planet's
 // production objects, in their order), by original type name, when WAR-43 clears them. When it clears nothing the objects
@@ -65,6 +71,19 @@ struct AutoResolveOutcomeInputs {
     const AutoResolveOutcomeApplication& application, const sim::galactic::ControlPlanet* presence,
     std::span<const sim::galactic::ProductionObject> objects,
     const std::function<std::optional<std::string>(sim::galactic::TypeId)>& type_name);
+
+// WAR-60/127: whether one auto-resolved death pays the final-blow player. `hostile` is false for the victim's owner and its
+// allies. The killer's faction picks the branch: one that benefits from corruption is paid only in a system with the default
+// corruption, racketeering (WGCH-166/168), and never falls through to the Nal Hutta rule.
+struct StrategicBountyFacts {
+    bool hostile{}, killer_benefits{}, victim_benefits{}, killer_owns_nalhutta{};
+    sim::galactic::corruption_fixture::Type corruption{};
+};
+[[nodiscard]] bool strategic_bounty_pays(const StrategicBountyFacts& facts) noexcept;
+// WAR-127: adds one death's bounty value, rounded to whole credits, to the killer's account. The rounded amount is a positive
+// account addition, so an AI killer's difficulty credit multiplier applies to it (WGEP-16, WGA-168).
+[[nodiscard]] core::Result<void> pay_strategic_bounty(sim::galactic::GalacticSession& galaxy, sim::galactic::PlayerId killer,
+    sim::math::Fixed value);
 
 struct AutoResolveOutcomeServices {
     // WAR-U04LethalEffects: ordinary GC death path owns bounty, hero scheduling,

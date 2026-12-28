@@ -116,7 +116,8 @@ void NativeActions::bind_economic_replay_owners(gc::GalacticSession& world, Plac
     world.set_native_effect_replayer(gc::NativeEffectKind::production_finish, [](auto& parent, const auto& effect, const auto&) {
         return checked([&]() -> core::Result<void> {
             Reader reader(effect.payload); const auto build = reader.word(); const auto salvage = reader.boolean(); const auto multiplier = reader.amount(); reader.end();
-            return parent.finish_native_production_task(build, salvage, multiplier);
+            const auto finished = parent.finish_native_production_task(build, salvage, multiplier);
+            return finished ? core::Result<void>::success() : core::Result<void>::failure(finished.error());
         });
     });
 }

@@ -32,7 +32,7 @@ The FoC loader checks the same fields with three differences: the version byte m
 - Numbers are IEEE-754 binary64 values in the pinned corpus.
 - A string starts with a 32-bit unsigned byte count. Zero means no stored string. A nonzero count includes the required trailing zero byte; the preceding bytes are length-bearing data and are not assumed to be UTF-8.
 - For a nested prototype, a zero source-string count inherits the enclosing prototype's source name.
-- The original format stores no quota. Project policy requires a 64 MiB input limit, 16 MiB string limit, prototype depth 128, and at most 1,000,000 aggregate entries in each instruction, constant, prototype, local-variable, upvalue-name, and line-info category. These are clean-tool rejection limits, not claims about the original loader.
+- The original format stores no quota. Project policy requires a 64 MiB input limit, 16 MiB string limit, prototype depth 128 (the root has depth 0, so 128 nested levels below it are accepted), and at most 1,000,000 aggregate entries in each instruction, constant, prototype, local-variable, upvalue-name, and line-info category. These are clean-tool rejection limits, not claims about the original loader.
 
 ## Prototype record order
 
@@ -166,7 +166,7 @@ Reject before handing bytes to the VM when any of the following is true:
 - bytes remain after the root prototype;
 - a retail-profile load or corpus run lacks a manifest profile/archive hash, or the requested identity does not match it.
 
-Diagnostics report the logical source identifier, byte offset, prototype path, field, and reason. They never echo retail string or code bytes.
+Diagnostics report the logical source identifier, byte offset, prototype path, field, and reason. The converter gives the offset as the diagnostic's column and the rest as text, such as `unknown PGLua opcode at PC 1 (prototype root.1, field instruction)`. They never echo retail string or code bytes.
 
 Retail identity validation does not apply to standalone original synthetic chunks. S-01 through S-11 intentionally carry no retail profile or archive identity and are accepted or rejected solely by their declared synthetic bytes, format rules, and configured safety limits. Supplying a retail profile switches the load into the manifest-verified path; omitting one must not let bytes claim membership in a retail corpus.
 

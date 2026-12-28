@@ -65,7 +65,7 @@ constexpr const char* tray_names[2] = {"friendly", "hostile"};
 
 void draw_hero_frame_art(CanvasItem& item, const model::HudHeroFrame& frame, const std::size_t variant,
                          const model::ShellPlacement& placement,
-                         const std::function<Ref<Texture2D>(const std::string& name)>& texture) {
+                         const std::function<Ref<Texture2D>(const std::string& name)>& texture, const double effect_time) {
     if (!texture || variant >= frame.meshes.size()) return;
     for (const model::HudShellMesh& mesh : frame.meshes[variant]) {
         const Ref<Texture2D> art = texture(mesh.texture);
@@ -77,12 +77,17 @@ void draw_hero_frame_art(CanvasItem& item, const model::HudHeroFrame& frame, con
             for (const auto& vertex : triangle.vertices) {
                 const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
                 points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
-                uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
+                const auto uv = model::scrolled_shell_uv(vertex.uv, mesh.uv_scroll_rate, effect_time);
+                uvs.push_back(Vector2(uv.x, uv.y));
                 colours.push_back(Color(1, 1, 1, 1));
             }
             item.draw_polygon(points, colours, uvs, art);
         }
     }
+}
+
+static bool hero_frame_scrolls(const model::HudHeroFrame& frame, const std::size_t variant) {
+    return variant < frame.meshes.size() && std::ranges::any_of(frame.meshes[variant], &model::HudShellMesh::scrolls);
 }
 
 EawrHeroFrameArt::EawrHeroFrameArt() {
@@ -107,6 +112,14 @@ void EawrHeroFrameArt::show(const model::HudHeroFrame* frame, const std::size_t 
     frame_ = frame;
     variant_ = variant;
     placement_ = placement;
+    set_process(frame_ != nullptr && hero_frame_scrolls(*frame_, variant_));
+    queue_redraw();
+}
+
+void EawrHeroFrameArt::_notification(const int what) {
+    // Processed only while the shown art has a scrolling mesh (show).
+    if (what != NOTIFICATION_PROCESS) return;
+    effect_time_ = model::advance_shell_effect_time(effect_time_, get_process_delta_time());
     queue_redraw();
 }
 
@@ -129,7 +142,7 @@ Rect2 EawrHeroFrameArt::art_rect() const {
 
 void EawrHeroFrameArt::_draw() {
     if (frame_ == nullptr) return;
-    draw_hero_frame_art(*this, *frame_, variant_, placement_, texture_);
+    draw_hero_frame_art(*this, *frame_, variant_, placement_, texture_, effect_time_);
 }
 
 EawrHeroTray::EawrHeroTray() {
@@ -347,6 +360,11 @@ void EawrHeroTray::_notification(const int what) {
         }
     } else if (what == NOTIFICATION_PROCESS) {
         update_glow();
+        effect_time_ = model::advance_shell_effect_time(effect_time_, get_process_delta_time());
+        for (const Tray tray : {Tray::friendly, Tray::hostile}) {
+            const auto shown = icons_[static_cast<std::size_t>(tray)].size();
+            if (shown != 0 && hero_frame_scrolls(frame(tray), variant(tray, shown))) queue_redraw();
+        }
         if (get_size() != laid_out_) {
             laid_out_ = get_size();
             queue_redraw();
@@ -380,7 +398,7 @@ void EawrHeroTray::draw_frame(const Tray tray) {
     const model::HudHeroFrame& art = frame(tray);
     const model::ShellPlacement placement = frame_placement(tray);
     if (setup_.texture && !art.meshes.empty()) {
-        draw_hero_frame_art(*this, art, variant(tray, icons.size()), placement, setup_.texture);
+        draw_hero_frame_art(*this, art, variant(tray, icons.size()), placement, setup_.texture, effect_time_);
     }
     for (std::size_t slot = 0; slot < icons.size() && slot < art.slots.size(); ++slot) {
         const model::HudHeroSlot& look = art.slots[slot];

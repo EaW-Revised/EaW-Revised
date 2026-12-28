@@ -55,20 +55,22 @@ public:
                              presentation::ui::CampaignListKind kind = presentation::ui::CampaignListKind::custom);
     [[nodiscard]] const std::string& failure() const noexcept { return failure_; }
     // The campaign data the screen loaded (the story campaign selection looks its campaign up here); null before build.
-    [[nodiscard]] const data::galactic::GalacticData* galactic_data() const noexcept { return tables_ ? &*tables_ : nullptr; }
+    [[nodiscard]] const data::galactic::GalacticData* galactic_data() const noexcept { return tables_.get(); }
     // The text key of the dialog's own heading (the refusal notice of a failed start carries it as its title); empty when
     // the dialog has none.
     [[nodiscard]] const std::string& title_key() const noexcept { return title_key_; }
     // Rows the list shows; 0 keeps the single-player menu's entry off (data that lists none).
     [[nodiscard]] std::size_t listed_rows() const noexcept;
-    // Opening resets the selection and the working choices (WGP-40, WGP-66).
-    void open();
+    // Opening resets the working choices and selects the profile's last campaign when the list has it (WGP-40, WGP-66).
+    void open(std::string_view last_campaign = {});
     void close();
     [[nodiscard]] bool visible() const noexcept;
     // One frame: reads the controls, updates the model and the dialog, reports a pressed Cancel or
     // Start (the request is then taken with take_start()).
     [[nodiscard]] Action poll();
     [[nodiscard]] std::optional<presentation::ui::CampaignStartRequest> take_start();
+    // WGP-67: the entry of a list row the player chose since the last call, for the profile.
+    [[nodiscard]] std::optional<std::string> take_chosen_campaign();
     // What Start would request now; nothing while Start is off.
     [[nodiscard]] std::optional<presentation::ui::CampaignStartRequest> selected_request() const;
 
@@ -85,11 +87,13 @@ private:
     void refresh_options();
     void finish_options(bool accept);
     [[nodiscard]] std::string caption(std::string_view key) const;
+    // The data's text for a key, or plain English where the data has none.
+    [[nodiscard]] std::string auto_resolve_caption(std::string_view key, std::string_view fallback) const;
 
     Resources resources_;
     std::string failure_;
     std::string title_key_;
-    std::optional<data::galactic::GalacticData> tables_;
+    std::shared_ptr<const data::galactic::GalacticData> tables_; // shared with every other reader of the load, never copied (#8614)
     std::unique_ptr<presentation::ui::CampaignSetupModel> model_;
     std::optional<BuiltDialog> built_;
     std::optional<BuiltDialog> advanced_{};
@@ -97,6 +101,8 @@ private:
     double shown_maximum_tech_{};
     std::uint64_t shown_starting_revision_{};
     std::uint64_t shown_maximum_revision_{};
+    double shown_credits_{};
+    std::uint64_t shown_credits_revision_{};
     godot::Control* list_{};
     godot::Control* faction_combo_{};
     godot::Control* description_{};
@@ -109,6 +115,7 @@ private:
     GalaxyPreview preview_;
     std::string preview_campaign_; // the campaign the preview draws, for the report line
     std::optional<presentation::ui::CampaignStartRequest> pending_;
+    std::optional<std::string> chosen_campaign_;
     // The control states read last frame, to find a change a click made.
     int shown_row_{-2};
     int shown_faction_{-2};

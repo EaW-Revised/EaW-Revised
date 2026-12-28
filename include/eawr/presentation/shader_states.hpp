@@ -30,7 +30,7 @@ enum class Field {
     depth_test, depth_write, depth_compare, cull, alpha_test, alpha_compare, alpha_reference,
     blend_enabled, blend_source, blend_destination, blend_operation, separate_alpha,
     alpha_source, alpha_destination, alpha_operation, color_mask, srgb_write, depth_bias, slope_bias,
-    stencil_enabled, address_u, address_v, address_w, border_color, min_filter, mag_filter,
+    stencil_enabled, fog_enabled, address_u, address_v, address_w, border_color, min_filter, mag_filter,
     mip_filter, lod_bias, max_mip, anisotropy, srgb_texture,
 };
 enum class Domain { boolean, depth, comparison, culling, blend_factor, blend_operation,
@@ -54,7 +54,7 @@ struct Assignment final {
 struct Plan final {
     std::uint32_t version{policy_version};
     std::vector<Assignment> assignments; // explicit file order, duplicates retained
-    std::vector<std::size_t> state_order; // includes numeric, shader and texture assignments
+    std::vector<std::size_t> state_order; // numeric, shader and texture assignments; a state that changes nothing is left out
     std::vector<std::size_t> shader_states, texture_states;
     bool requires_evaluation{};
     bool requires_resource_resolution{};
@@ -77,6 +77,8 @@ struct DefaultState final { Field field; Literal literal; };
 // literal domains, cycles and budgets refuse with source/byte locations.
 [[nodiscard]] core::Result<Plan> normalize_pass(const assets::EffectView& effect,
     const assets::EffectPass& pass, Limits limits = {});
+// A texture filter of S-19, which an older effect may also set for a texture stage in a pass.
+[[nodiscard]] bool is_filter_state(std::uint32_t identifier) noexcept;
 [[nodiscard]] core::Result<Plan> normalize_sampler(const assets::EffectView& effect,
     const assets::EffectSamplerElement& sampler, Limits limits = {});
 // S-19/S-21: apply the same scalar conversion/domain policy after dynamic

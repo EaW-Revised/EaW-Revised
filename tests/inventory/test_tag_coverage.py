@@ -94,6 +94,32 @@ class SceneReportTests(unittest.TestCase):
                 _value, failures = tag_coverage.scene_report(rows, registry({**row, **change}), [])
                 self.assertTrue(any("no loader of the M2 scene reads it" in failure for failure in failures))
 
+    def test_menu_scene_exception_requires_reviewed_application(self) -> None:
+        rows, _ = tag_coverage.build_sets(TRACE, read_file)
+        row = {"tag": "Unread_Tag", "classes": ["SpaceUnit"], "status": "applied",
+               "area": "presentation", "basis": "reviewed", "scene": "menu",
+               "note": "MAT-01: the front end only.",
+               "applied": [{"code": "src/skirmish/attract.cpp#attract_settings", "rules": ["MAT-01"]}]}
+        _value, failures = tag_coverage.scene_report(rows, registry(row), [])
+        self.assertFalse(any("Unread_Tag is applied" in failure for failure in failures))
+        for change in ({"scene": "menus"}, {"basis": "auto"}, {"note": ""},
+                       {"applied": [{**row["applied"][0], "rules": []}]}):
+            with self.subTest(change=change):
+                changed = registry({**row, **change})
+                _value, failures = tag_coverage.scene_report(rows, changed, [])
+                self.assertTrue(any("no loader of the M2 scene reads it" in failure for failure in failures))
+                self.assertTrue(any("scene must be campaign or menu" in problem
+                                    for problem in tag_registry.registry_problems(changed, None, None)))
+
+    def test_menu_constants_are_not_required_of_the_m2_scene(self) -> None:
+        # #3115, #3315: the attract settings and the staging credits bounds, read by the front end only.
+        tags = ("Main_Menu_Demo_Attract_Mode", "Demo_Attract_Maps", "Demo_Attract_Map_Cycle_Delay_Seconds",
+                "Demo_Attract_Start_Timeout_Seconds", "Min_Skirmish_Credits", "Max_Skirmish_Credits")
+        checked_in = tag_registry.load_registry(ROOT / "docs" / "tag-coverage" / "statuses.json")
+        rows = {f"GameConstants/{tag}": tag_coverage.Row(f"GameConstants/{tag}", occurrences=1) for tag in tags}
+        _value, failures = tag_coverage.scene_report(rows, checked_in, [])
+        self.assertEqual(failures, [])
+
     def test_galactic_sim_targets_are_required_only_in_the_galactic_scene(self) -> None:
         rows, _ = tag_coverage.build_sets(TRACE, read_file)
         for code in ("src/sim/galactic/control.cpp#execute_landing",

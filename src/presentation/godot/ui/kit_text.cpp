@@ -70,6 +70,7 @@ void KitText::draw(CanvasItem& owner, const KitTextStyle& style, const String& t
     if (!item_.is_valid()) {
         item_ = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(item_, owner.get_canvas_item());
+        if (draw_index_ != 0) rendering->canvas_item_set_draw_index(item_, draw_index_);
     }
     rendering->canvas_item_clear(item_);
     if (text.is_empty() || style.font.is_null() || style.size <= 0) return;

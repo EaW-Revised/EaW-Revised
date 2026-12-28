@@ -32,7 +32,8 @@ switches and fuller galactic AI diagnostics are planned.
   Options > Controls has a **Console key** row if you want another key. Only these keys can be chosen: the backquote key, F1, F2,
   F7, F8, F10, F11, F12, Pause, Scroll Lock and Print. A letter, a digit or F3 to F6 is refused.
 - **Single player** (skirmish or campaign): cheats are permitted from the start. Nothing to switch on.
-- **Multiplayer**: cheats are permitted only when the host allows cheats for the game when creating it. This cannot change
+- **Multiplayer**: cheats are permitted only when the host allows cheats: in the game room, before Start, the host opens
+  **Advanced** and ticks **Allow cheats** (off in every new room). A loaded game keeps the setting it was saved with. This cannot change
   once the game has started. Without it every command is refused, and the console does not open in a multiplayer battle.
 - In the input line: Enter runs the command, Tab completes a word (Shift+Tab goes back), Up and Down recall your history,
   PageUp and PageDown scroll, Ctrl+L clears. The game keeps running while the console is open.
@@ -87,7 +88,7 @@ slot that does not exist and, in a battle, a slot that takes no orders (a neutra
 | `owner <planet> [faction]` | galaxy | any slot | a slot that does not exist | |
 | `complete <player>` | galaxy | any slot | a slot that does not exist | |
 | `complete [player]` | skirmish, campaign battle | any slot | a slot that does not exist or takes no orders | Includes single-player land skirmishes. The player defaults to you. |
-| `kill [target]` | space battle, galaxy | a unit or fleet by id, whoever owns it | an id you cannot see | Not a player target: units are named by id (`selected` lists yours). |
+| `kill [target]` | space battle, galaxy | a unit or fleet by id, whoever owns it | an id you cannot see | Not a player target: units are named by id (`selected` lists the selected ones). |
 | `damage`, `ceasefire`, `remove` | battle | no player | | Battle-wide switches. |
 | `balance [player]` | skirmish, campaign battle, galaxy | any slot, or all of them | a slot that does not exist | Local: nothing is sent. |
 
@@ -131,15 +132,19 @@ These commands work on the galaxy map of a campaign. Objects and names are limit
 | `spawn <type> [count] [faction] [planet]` | `su` | `type`: A unit or fleet type the campaign can create.<br>`count`: How many, 1 to 50. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`planet`: A planet name, or `here` for the selected planet. Default: `here`. | Creates objects of a type in orbit around a planet. | `spawn Victory_Star_Destroyer 2 p2 Corellia` | One journaled entry per object; replays and saves repeat it exactly. | At most 50 per command. Only types the campaign knows how to create are offered. |
 | `kill [target]` | `destroy` | `target`: A fleet or object id you can see, or `sel` for the selection. Default: `sel`. | Removes fleets or objects at once, without a battle. | `kill sel` | Journaled as a cheat command; replays and saves repeat it exactly. | At most 50 per command. Only objects you can currently see are offered. |
 | `owner <planet> [faction]` | `conquer` | `planet`: A planet name or `here`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Gives a planet to a faction. | `owner Kuat me` | Journaled as a cheat command; replays and saves repeat it exactly. | Known limit: it changes the owner of the planet but does not yet run a full capture. |
-| `tech [level] [faction]` | `techup`, `TechLevel` | `level`: The tech level to set.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Sets a faction's tech level, raising its maximum when needed. With no level it adds one. | `tech 3` | Journaled as a cheat command; replays and saves repeat it exactly. | A negative level is refused. |
+| `tech [level] [faction]` | `techup`, `TechLevel` | `level`: The tech level to set.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Sets a faction's tech level, at most its own maximum in this campaign. With no level it adds one. | `tech 3` | Journaled as a cheat command; replays and saves repeat it exactly. | A negative level, or one past the highest level the game supports, is refused. |
 | `speed <factor>` | `sp` | `factor`: Galactic speed factor above zero. | Sets the galactic game speed through the same order the clock bar sends. | `speed 2` | Recorded like any speed change from the clock bar; it is not a cheat and does not mark the game. | The game applies its own speed limits. |
 | `balance [faction]` | `credits`, `bal` | `faction`: A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player. | Lists every player's credits: slot, name and human or AI. | `balance` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only where cheats are permitted, because it shows the other players' money. |
+| `selected` | none | none | Shows the selected fleet: id, faction, planet and number of units. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | The selected fleet only. A fleet on the move shows no planet, and a count you do not know is left out. |
 | `reveal [shown]` | `fow`, `RevealAll` | `shown`: `on` or `off`. | Shows the whole galaxy on your screen. With no argument it toggles. | `reveal on` | Draw-only and local to your screen: the game, saves and replays never see it. | In multiplayer it needs the host's Allow cheats and changes only your screen. |
 | `complete <player>` | none | `player`: Player or faction name. | Makes each owned planet queue front due for normal production. | `complete p1` | Journaled as a cheat command; replays and saves repeat it. | Normal production limits apply. |
 | `victory <faction>` | none | `faction`: Player or faction name. | Forces victory after removing enemy units. | `victory p1` | Journaled as a cheat command; replays and saves repeat it. | Refused if a winner is pending; does not stop a playing movie. |
 | `debug_ids [shown]` | none | `shown`: `on` or `off`. | Shows the id of a hovered planet or fleet. Off until switched on; with no argument it toggles. | `debug_ids on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted. The galaxy map and a battle each have their own switch. |
 
 <!-- END GENERATED: galactic -->
+
+To find the id of a fleet for `kill`, select the fleet and type `selected`, or type `list fleets` for every fleet you can
+see. Both read `id Faction @ Planet`, for example `4012 Galactic Empire @ Kuat`; a fleet on the move shows no planet.
 
 Example session: `money 5000` adds 5000 credits and `tech` raises your tech level by one. (`owner` does not yet run a full
 capture, so it is left out of this example.)
@@ -155,7 +160,7 @@ console, and a creation the game cannot make is rejected in the battle log and n
 |---|---|---|---|---|---|---|
 | `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits, 1 to 1,000,000,000; negative takes credits away.<br>`faction`: Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI. Default: `me`. | Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away. | `money 5000 p2` | Journaled as a cheat command under your own key, naming the player; replays repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. Includes single-player land skirmishes. |
 | `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: One on land, 1 to 50 in space. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and free, passable, revealed ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons. |
-| `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Only units you can see. The echo names each unit it took. |
+| `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Space battles and single-player land skirmishes. Only units you can see. On land a squad is one target and all its bodies die; the squad inside a building fares as when combat destroys the building. `-silent` is for space battles only. The echo names each unit it took. |
 | `reveal [faction] [shown]` | `fow`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`shown`: `on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back. Default: `on`. | Reveals the whole map to a faction until `reveal off` puts its own fog back. | `reveal p2 off` | Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly. | Space and land battles both take it. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen. |
 | `damage [shown]` | `ObjectsDamaged` | `shown`: `on` (also `true`, `1`) lets objects take damage again; `off` (also `false`, `0`) stops all damage. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given. | `damage off` | Journaled as a cheat command; replays repeat it exactly. The switch is read from executed orders. | In space battles and single-player land skirmishes, impacts use the setting at the start of their tick. A blocked hit is spent. On land the switch also covers ability self-damage. In space it blocks scripted damage and `kill` (`kill -silent` still removes). |
 | `ceasefire [shown]` | none | `shown`: `on` (also `true`, `1`) holds every weapon of every unit, hardpoints included; `off` (also `false`, `0`) releases them. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Stops all weapons firing for the whole battle until switched off again. | `ceasefire on` | Journaled as a cheat command; replays repeat it exactly. | In space battles and single-player land skirmishes, fire stops or resumes on the next tick. Shots already in flight continue. |
@@ -167,6 +172,8 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | `selected` | none | none | Lists the selected units: id, name, faction and health. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only units you can see. |
 | `balance [faction]` | `credits`, `bal` | `faction`: A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player. | Lists every player's credits: slot, name, human or AI, team. | `balance` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only where cheats are permitted, because it shows the other players' money. A slot that takes no orders is listed only when you name it. |
 | `debug_ids [shown]` | none | `shown`: `on` or `off`. | Shows the id of a hovered unit or structure. Off until switched on; with no argument it toggles. | `debug_ids on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted. Every battle starts with it off. |
+| `collision [shape] [shown]` | none | `shape`: `hull` (what a shot hits), `route` (what the movement planner keeps clear of) or `parking` (space: the circle a group slot or an attack position keeps free); all three when left out.<br>`shown`: `on` or `off`; flips when left out. | Draws the collision shapes the simulation uses, each in its own colour: hull green (structures yellow, a hardpoint's own box pink), route blue (structures orange), parking violet. | `collision route on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted, and only for objects you can see. Every battle starts with it off. |
+| `navmesh [layer] [radius]` | none | `layer`: Left out, the drawing is switched on or off (`on` and `off` do the same by name). It then shows the last selected unit's class and radius, changes with every selection and keeps the last unit when the selection is cleared; before the first selection it draws nothing and says so. `sel` keeps the unit selected now. A movement class of the map shows that class. An unknown name lists the classes.<br>`radius`: With a class: the mover's radius, 0 to 1000 world units. Left out, the bare cells show. | Draws where the last selected unit can walk, by the cells the land path search uses: green open, yellow too tight for the unit, orange closed by an object, red closed by the map. It follows your selection, and buildings as they come and go. | `navmesh` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Land battles only, where cheats are permitted. Every battle starts with it off. |
 
 <!-- END GENERATED: battle -->
 
@@ -201,8 +208,8 @@ to buy units. Income sources and mobile builder sites are excluded.
 
 In a stock Rebel vehicle start, try
 `spawn Rebel_Light_Tank_Brigade` over clear ground. The order needs
-room for all five tanks and one company of population. You and the owner must see the cursor point
-and every placement, including the attachment point of a structure.
+room for all five tanks and one company of population. Neither you nor the owner needs to see the point.
+Units stand at the cursor, or at the nearest free spot when something is already there.
 Use `su Rebel_Light_Tank_Brigade 1 p2 cursor` to place one for player 2 under that player's rules.
 The order places the entire company or leaves the roster unchanged. It spends no credits or pool entry.
 Eligible companies include mobile heroes and units you have yet to research. For a hero who rides in a
@@ -210,7 +217,10 @@ vehicle, use the company name. For example, `su General_Veers_Team` places the w
 Spawning one leaves your build limits and research requirements unchanged. Console units cannot capture
 points, enter garrisons or take on passengers. Ordinary troops of the same type keep their usual rules.
 
-Land refuses `kill`, `remove` and `victory`.
+`kill` destroys the selected or named squad, vehicle, walker, hero or building as combat does. Every body of a squad dies.
+With `damage off` nothing dies.
+
+Land refuses `kill -silent`, `remove` and `victory`.
 
 ## Skirmish
 

@@ -48,6 +48,7 @@ void upload_identity_job_failure_contracts();
 void lighting_propagation_contracts();
 void instance_resource_contracts();
 void gpu_memory_ledger_contracts();
+void block_layer_contracts();
 void texture_budget_contracts();
 
 // renderer_submission_tests.cpp

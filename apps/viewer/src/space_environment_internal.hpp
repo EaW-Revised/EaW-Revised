@@ -71,12 +71,12 @@ namespace camera_input = viewer::camera_input;
 inline constexpr std::size_t lifecycle_cycles = 3;
 
 // Q24 render instance matrix of a source-basis transform; empty when a value
-// is not finite or leaves the Q24 range.
+// is not finite or leaves the Q24 range (space::placed_matrix_problem says which).
 [[nodiscard]] inline std::optional<sim::math::Mat3x4> instance_matrix(const space::Affine& source) {
     const space::Affine render = space::render_affine(source);
     sim::math::Mat3x4 result{};
     constexpr double scale = static_cast<double>(sim::math::Fixed::scale);
-    constexpr double limit = 1.0e12;
+    constexpr double limit = space::placed_matrix_limit * scale;
     for (std::size_t row = 0; row < 3; ++row) {
         for (std::size_t column = 0; column < 4; ++column) {
             const double value = static_cast<double>(render[row * 4 + column]) * scale;
@@ -147,20 +147,6 @@ uniform vec4 eawr_sky_light_scale;
 varying vec4 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
@@ -175,18 +161,17 @@ void vertex() {
     vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_sky_light_direction);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), 16.0);
-    eawr_vertex_diffuse = vec4(
+    // Both are colour outputs of the vertex stage, which hold 0..1 (MGL-02).
+    eawr_vertex_diffuse = clamp(vec4(
         Diffuse.rgb * irradiance * eawr_sky_light_scale.rgb + Emissive.rgb,
-        eawr_sky_light_scale.a);
-    eawr_vertex_specular = Specular.rgb * (specular_factor * eawr_sky_light_specular);
+        eawr_sky_light_scale.a), 0.0, 1.0);
+    eawr_vertex_specular = clamp(Specular.rgb * (specular_factor * eawr_sky_light_specular), 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb
-        + eawr_vertex_specular * base_sample.a;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb
+        + eawr_vertex_specular * base_sample.a, 0.0, 1.0); // MGL-01: stored values
 }
 )GODOT";
 
@@ -194,7 +179,7 @@ void fragment() {
 // the land sky: sky_additive.hpp.
 using sky_additive::meshadditive_sky_shader;
 
-// Skydome.fx: skydome_sky_shader lives in sky_dome_shader.hpp, shared with the galaxy view.
+// Skydome.fx: its programs and bindings live in sky_dome_shader.hpp, shared with the galaxy view.
 
 // BP-75: FoC draws its background scene (the backdrop planets) first and then clears depth, so every world surface
 // draws over a planet, wherever it stands. The planet body here is opaque and writes depth like a world model; this
@@ -313,8 +298,10 @@ public:
     [[nodiscard]] std::optional<tactical::TacticalFrame> hand_back_frame();
     // The interactive camera's pivot (render space); empty without one.
     [[nodiscard]] std::optional<std::array<float, 3>> camera_pivot() const;
+    [[nodiscard]] std::optional<eawr::viewer::BattleSaveCamera> camera_save_view() const;
     [[nodiscard]] std::optional<presentation::camera::SourceTargetBounds> camera_bounds() const;
     void overview_key();
+    void show_distance_fog(const bool shown) { if (renderer_) renderer_->show_distance_fog(shown); }
     void movie(bool on, const std::array<float, 3>& target);
     void movie_eye(const std::array<float, 3>& eye) noexcept { movie_eye_ = eye; }
     // #6448 J1: called once per frame after the live step has composed the frame's poses and before the
@@ -357,6 +344,9 @@ public:
                 timing.sweep_ms, timing.batch_ms, timing.fog_ms, timing.index_rebuilt ? 1.0 : 0.0};
     }
     [[nodiscard]] std::array<std::uint64_t, 3> submit_counts() const noexcept { return submit_counts_; }
+    [[nodiscard]] TranslationCounters translation_counts() const {
+        return renderer_ ? renderer_->translation_work().counters() : TranslationCounters{};
+    }
     [[nodiscard]] std::size_t submit_pieces() const noexcept { return snapshot_ ? snapshot_->instances().size() : 0U; }
     [[nodiscard]] std::uint64_t submit_sent() const noexcept { return submit_sent_; }
 
@@ -398,6 +388,9 @@ private:
     };
 
     void compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces);
+    // SKY-12388: the particle points of a sky model. A still cloud is drawn as one more sky layer; any other point is
+    // listed with why it is not drawn.
+    void compose_sky_points(const Placed& placed);
     void upload(Item item, const space::SceneSurface& surface, const assets::Model& geometry,
                 const space::Affine& transform, const assets::Model* planned_from,
                 bool sunlight_glow = false, std::optional<std::size_t> idle = std::nullopt);
@@ -416,6 +409,8 @@ private:
     }
     void release() {
         if (!renderer_) return;
+        // MT-10. The terminal report follows teardown, which releases the population first.
+        if (!filtered_battle_surfaces_) filtered_battle_surfaces_ = renderer_->filtered_battle_surfaces();
         if (!effects_released_ && options_.effects.release) {
             options_.effects.release();
             effects_released_ = true;
@@ -450,9 +445,9 @@ private:
     Node3D* host_{};
     std::string live_error_;
     const vfs::Vfs* filesystem_{};
-    // CEM-12: the program a model's shader really is in the mounted content (scene::compiled_effect_alias), asked once.
-    [[nodiscard]] std::string effect_alias(std::string_view program);
-    std::optional<std::string> planet_alias_;
+    // MT-09: whether the mounted effect a surface names samples anisotropically, asked once per effect.
+    [[nodiscard]] bool samples_anisotropically(const std::string& effect);
+    std::map<std::string, bool> effect_anisotropy_;
     std::unique_ptr<GodotRenderer> renderer_;
     FixedCamera camera_;
     std::unique_ptr<viewer::MapCameraBridge> bridge_;
@@ -509,6 +504,21 @@ private:
     // An instance is dropped from the submitted snapshot, never from instances_ (the sky indices stay valid).
     std::map<std::uint32_t, std::vector<std::size_t>> record_instances_;
     std::set<std::size_t> hidden_instances_;
+    // BP-75: the map has a background object so far out that the original's background range can cut it.
+    bool background_range_{};
+    [[nodiscard]] FixedCamera view_camera(const FixedCamera& camera) const;
+    // World scene records placed so far out that the original stops drawing them at some view depth (space::far_draw_end),
+    // and the instances of the ones beyond it in the drawn view. Empty on nearly every map.
+    struct FarRecord final {
+        std::uint32_t record{};
+        space::Affine transform = space::identity_affine;
+        float end{};
+        bool beyond{};
+    };
+    std::vector<FarRecord> far_records_;
+    std::set<std::size_t> beyond_instances_;
+    // Follows the drawn camera; true when a far record appeared or disappeared.
+    bool refresh_far_records();
     // Planet and Nebula surfaces: their eawr_effect_time follows the effect
     // clock (#185), set when its tick changes.
     std::vector<sim::AssetId> effect_clock_assets_;
@@ -531,6 +541,7 @@ private:
     [[nodiscard]] bool parse_sweep();
     double clock_seconds_{};
     std::optional<SpacePopulateResult> populate_result_;
+    std::optional<std::size_t> filtered_battle_surfaces_;
     bool effects_released_{};
     std::shared_ptr<const sim::RenderSnapshot> snapshot_;
     bool snapshot_stale_{};  // the instances changed since snapshot_ was built; rebuilt once before the next submit

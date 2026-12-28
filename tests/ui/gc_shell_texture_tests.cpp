@@ -8,6 +8,7 @@
 #include "ui_test_support.hpp"
 
 #include <map>
+#include <memory>
 
 namespace {
 using namespace eawr;
@@ -40,6 +41,17 @@ void atlas_names() {
            "unknown stem stays missing");
     expect(ui::resolve_ui_texture("i_button_blank", &atlas, {}).rectangle.x == 1,
            "extensionless atlas lookup follows loose-file TGA then DDS order");
+    // SMP-15: a submod's own icon goes before every other source and brings its size.
+    auto icons = std::make_shared<assets::LooseIcons>();
+    icons->by_name.emplace("i_button_blank", assets::LooseIcon{"data/eawr/icons/i_button_blank.png", "mod", 9, 10, true});
+    atlas.loose = icons;
+    for (const bool standalone_first : {false, true}) {
+        const auto own = ui::resolve_ui_texture("I_BUTTON_BLANK.TGA", &atlas, loose, standalone_first);
+        expect(own.origin == ui::TextureOrigin::standalone && own.logical_path == "data/eawr/icons/i_button_blank.png"
+                   && own.rectangle.x == 0 && own.rectangle.width == 9 && own.rectangle.height == 10 && own.has_alpha,
+               "a submod's own icon wins and keeps its size");
+    }
+    expect(ui::resolve_ui_texture("other.dds", &atlas, loose).logical_path == "loose.dds", "other names resolve as before");
 }
 
 void corpus(const std::string& name, const vfs::Vfs& files) {

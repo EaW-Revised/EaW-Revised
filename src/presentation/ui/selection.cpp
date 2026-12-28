@@ -5,6 +5,7 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace eawr::presentation::ui {
 
@@ -198,6 +199,151 @@ struct ModelRay {
     return std::max(closest, 0.0);
 }
 
+// How far a node's box stands off its triangles, as a share of the mesh's size: far more than a hit's rounding, so a
+// triangle the ray hits always has its node entered, and entered no later than the hit.
+constexpr float node_margin = 1.0e-3F;
+constexpr std::uint32_t node_triangles = 8;
+
+// A triangle whose hit point the arithmetic resolves. Slivers and triangles with a coordinate that is not finite are not
+// trusted to a box.
+[[nodiscard]] bool has_area(const std::array<Vec3f, 3>& triangle) noexcept {
+    std::array<double, 3> a{}, b{};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        a[axis] = static_cast<double>(triangle[1][axis]) - triangle[0][axis];
+        b[axis] = static_cast<double>(triangle[2][axis]) - triangle[0][axis];
+    }
+    const double x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
+    const double sides = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    const double area = x * x + y * y + z * z;
+    return std::isfinite(sides) && std::isfinite(area) && area > 1.0e-10 * sides;
+}
+
+// Adds the node over triangles [first, end), split in the middle. Exporters write a surface as strips, so neighbours in the
+// list are neighbours on the hull: no sorting, one look at each triangle, since every type's mesh is built as a battle starts.
+void add_nodes(PickMesh& mesh, const std::uint32_t first, const std::uint32_t end, const float margin) {
+    const std::size_t at = mesh.nodes.size();
+    mesh.nodes.emplace_back();
+    PickMesh::Node node;
+    if (end - first <= node_triangles) {
+        node.first = first;
+        node.count = end - first;
+        node.low = node.high = mesh.triangles[first][0];
+        for (std::uint32_t index = first; index < end; ++index) {
+            for (const Vec3f& corner : mesh.triangles[index]) {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    node.low[axis] = std::min(node.low[axis], corner[axis]);
+                    node.high[axis] = std::max(node.high[axis], corner[axis]);
+                }
+            }
+        }
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            node.low[axis] -= margin;
+            node.high[axis] += margin;
+        }
+    } else {
+        const std::uint32_t middle = first + (end - first) / 2;
+        add_nodes(mesh, first, middle, margin);
+        const std::size_t second = mesh.nodes.size();
+        add_nodes(mesh, middle, end, margin);
+        const PickMesh::Node& left = mesh.nodes[at + 1];
+        const PickMesh::Node& right = mesh.nodes[second];
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            node.low[axis] = std::min(left.low[axis], right.low[axis]);
+            node.high[axis] = std::max(left.high[axis], right.high[axis]);
+        }
+    }
+    node.next = static_cast<std::uint32_t>(mesh.nodes.size());
+    mesh.nodes[at] = node;
+}
+
+// The nearest hit on the mesh's triangles, or nothing. The smallest ray parameter wins, whatever the order they are tested in.
+[[nodiscard]] std::optional<double> mesh_entry(const ModelRay& ray, const PickMesh& mesh, PickWork& work) noexcept {
+    std::optional<double> hit;
+    const auto test = [&](const std::size_t first, const std::size_t end) {
+        work.triangles += end - first;
+        for (std::size_t index = first; index < end; ++index) {
+            const auto t = triangle_entry(ray, mesh.triangles[index]);
+            if (t && (!hit || *t < *hit)) hit = t;
+        }
+    };
+    if (mesh.nodes.empty()) {
+        test(0, mesh.triangles.size());
+        return hit;
+    }
+    test(0, mesh.loose);
+    for (std::size_t at = 0; at < mesh.nodes.size();) {
+        const PickMesh::Node& node = mesh.nodes[at];
+        const auto entry = box_entry(ray, node.low, node.high);
+        if (!entry || (hit && *entry > *hit)) {
+            at = node.next;
+            continue;
+        }
+        if (node.count != 0) test(node.first, std::size_t{node.first} + node.count);
+        ++at;
+    }
+    return hit;
+}
+
+// The pick ray with what every unit's world box needs of it.
+struct WorldRay {
+    std::array<double, 3> origin{};
+    std::array<double, 3> inverse{};
+    std::array<bool, 3> flat{};
+    double size{}; // how large the origin's coordinates are
+};
+
+[[nodiscard]] WorldRay world_ray(const PickRay& ray) noexcept {
+    WorldRay result;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        result.origin[axis] = ray.origin[axis];
+        result.flat[axis] = std::abs(static_cast<double>(ray.direction[axis])) < 1.0e-12;
+        result.inverse[axis] = result.flat[axis] ? 0.0 : 1.0 / ray.direction[axis];
+        result.size += std::abs(result.origin[axis]);
+    }
+    return result;
+}
+
+// What a unit's mesh or box can give at most, from its upright world box with room for the rounding of the exact test. Only
+// a sure miss is a miss: values that are not numbers leave both answers open.
+struct Reach {
+    bool missed{};
+    double top{};    // no contact is higher
+    double margin{};
+};
+
+[[nodiscard]] Reach reach(const WorldRay& ray, const std::array<float, 12>& m, const Vec3f& low, const Vec3f& high) noexcept {
+    std::array<double, 3> centre{}, half{};
+    double size = ray.size;
+    for (std::size_t row = 0; row < 3; ++row) {
+        centre[row] = m[row * 4 + 3];
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const double turn = m[row * 4 + axis];
+            centre[row] += turn * 0.5 * (static_cast<double>(low[axis]) + high[axis]);
+            half[row] += std::abs(turn) * 0.5 * (static_cast<double>(high[axis]) - low[axis]);
+        }
+        size += std::abs(centre[row]) + half[row];
+    }
+    Reach result;
+    result.margin = 1.0e-4 * size;
+    result.top = centre[2] + half[2] + result.margin;
+    double entry = 0.0;
+    double leave = std::numeric_limits<double>::infinity();
+    for (std::size_t row = 0; row < 3; ++row) {
+        const double room = half[row] + result.margin;
+        const double offset = centre[row] - ray.origin[row];
+        if (ray.flat[row]) {
+            result.missed = result.missed || std::abs(offset) > room;
+            continue;
+        }
+        const double middle = offset * ray.inverse[row];
+        const double wide = room * std::abs(ray.inverse[row]);
+        entry = std::max(entry, middle - wide);
+        leave = std::min(leave, middle + wide);
+    }
+    result.missed = result.missed || entry > leave;
+    return result;
+}
+
 [[nodiscard]] Vec3f along(const PickRay& ray, const double t) noexcept {
     return Vec3f{static_cast<float>(ray.origin[0] + t * ray.direction[0]),
                  static_cast<float>(ray.origin[1] + t * ray.direction[1]),
@@ -223,6 +369,21 @@ PickMesh make_pick_mesh(std::vector<std::array<Vec3f, 3>> triangles) {
     return mesh;
 }
 
+void index_pick_mesh(PickMesh& mesh) {
+    if (mesh.indexed) return;
+    mesh.indexed = true;
+    const auto sound = std::stable_partition(mesh.triangles.begin(), mesh.triangles.end(),
+        [](const auto& triangle) { return !has_area(triangle); });
+    if (mesh.triangles.size() > std::numeric_limits<std::uint32_t>::max() || sound == mesh.triangles.end()) return;
+    mesh.loose = static_cast<std::uint32_t>(sound - mesh.triangles.begin());
+    float size = 0.0F;
+    for (auto triangle = sound; triangle != mesh.triangles.end(); ++triangle) {
+        for (const Vec3f& corner : *triangle) for (const float value : corner) size = std::max(size, std::abs(value));
+    }
+    mesh.nodes.reserve((mesh.triangles.size() - mesh.loose) / 2 + 1); // a split run has more than 8, so its leaves at least 4
+    add_nodes(mesh, mesh.loose, static_cast<std::uint32_t>(mesh.triangles.size()), size * node_margin);
+}
+
 std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noexcept {
     const auto local = model_ray(ray, box.model_to_world);
     if (!local) return std::nullopt;
@@ -231,19 +392,23 @@ std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noe
     return along(ray, *entry);
 }
 
-std::optional<Vec3f> pick_contact(const PickRay& ray, const BattleUnit& unit) noexcept {
+namespace {
+
+[[nodiscard]] bool has_mesh(const BattleUnit& unit) noexcept { return unit.mesh != nullptr && !unit.mesh->triangles.empty(); }
+
+// `missed`: the caller knows that the ray passes the unit's mesh or box.
+[[nodiscard]] std::optional<Vec3f> contact_of(const PickRay& ray, const BattleUnit& unit, const bool missed,
+                                              PickWork& work) noexcept {
     std::optional<double> hit;
-    if (unit.mesh != nullptr && !unit.mesh->triangles.empty()) {
-        // WSU-11: the collidable meshes, triangle by triangle after a bounds check.
+    if (!missed) {
+        ++work.volumes;
         const auto local = model_ray(ray, unit.box.model_to_world);
-        if (local && box_entry(*local, unit.mesh->low, unit.mesh->high)) {
-            for (const auto& triangle : unit.mesh->triangles) {
-                const auto t = triangle_entry(*local, triangle);
-                if (t && (!hit || *t < *hit)) hit = t;
-            }
+        // WSU-11: the collidable meshes, triangle by triangle after a bounds check.
+        if (local && has_mesh(unit)) {
+            if (box_entry(*local, unit.mesh->low, unit.mesh->high)) hit = mesh_entry(*local, *unit.mesh, work);
+        } else if (local) {
+            hit = box_entry(*local, unit.box.low, unit.box.high);
         }
-    } else if (const auto local = model_ray(ray, unit.box.model_to_world)) {
-        hit = box_entry(*local, unit.box.low, unit.box.high);
     }
     // WSU-10, WSU-12: the override sphere only where the collision geometry is missed.
     if (!hit && unit.sphere_radius > 0.0F && finite(ray.origin) && finite(ray.direction) && finite(unit.position)) {
@@ -253,13 +418,33 @@ std::optional<Vec3f> pick_contact(const PickRay& ray, const BattleUnit& unit) no
     return along(ray, *hit);
 }
 
-std::optional<std::size_t> pick_index(const PickRay& ray, const std::span<const BattleUnit> units) noexcept {
+} // namespace
+
+std::optional<Vec3f> pick_contact(const PickRay& ray, const BattleUnit& unit) noexcept {
+    PickWork unread;
+    return contact_of(ray, unit, false, unread);
+}
+
+std::optional<std::size_t> pick_index(const PickRay& ray, const std::span<const BattleUnit> units,
+                                      PickWork* const work) noexcept {
+    PickWork unread;
+    PickWork& done = work != nullptr ? *work : unread;
     std::optional<std::size_t> best;
     float best_z = -std::numeric_limits<float>::infinity();
+    if (!finite(ray.origin) || !finite(ray.direction)) return best;
+    const WorldRay world = world_ray(ray);
     for (std::size_t index = 0; index < units.size(); ++index) {
         const BattleUnit& unit = units[index];
         if (unit.entity == sim::invalid_entity_id || !unit.mouse_sensitive) continue;
-        const auto contact = pick_contact(ray, unit);
+        const bool mesh = has_mesh(unit);
+        const Reach most = reach(world, unit.box.model_to_world, mesh ? unit.mesh->low : unit.box.low,
+                                 mesh ? unit.mesh->high : unit.box.high);
+        const bool sphere = unit.sphere_radius > 0.0F;
+        if (most.missed && !sphere) continue;
+        // Nothing of this unit reaches the best contact so far. A sphere counts too: it answers where the mesh is missed.
+        if (most.top < best_z
+            && (!sphere || static_cast<double>(unit.position[2]) + unit.sphere_radius + most.margin < best_z)) continue;
+        const auto contact = contact_of(ray, unit, most.missed, done);
         if (!contact) continue;
         const bool lower = best && (unit.entity < units[*best].entity
             || (unit.entity == units[*best].entity && unit.part < units[*best].part));
@@ -275,6 +460,20 @@ std::optional<sim::EntityId> pick_unit(const PickRay& ray, const std::span<const
     const auto index = pick_index(ray, units);
     if (!index) return std::nullopt;
     return units[*index].entity;
+}
+
+std::vector<sim::EntityId> hover_highlight_targets(const std::span<const BattleUnit> units,
+                                                   const std::optional<std::size_t> hovered) {
+    std::vector<sim::EntityId> targets;
+    if (!hovered || *hovered >= units.size()) return targets;
+    const BattleUnit& under = units[*hovered];
+    if (under.part == sim::invalid_entity_id) {
+        if (under.selectable) targets.push_back(under.entity);
+        return targets;
+    }
+    for (const BattleUnit& unit : units)
+        if (unit.entity == under.entity && unit.part != sim::invalid_entity_id && unit.selectable) targets.push_back(unit.part);
+    return targets;
 }
 
 std::optional<Vec3f> battle_plane_point(const PickRay& ray) noexcept {
@@ -598,6 +797,17 @@ void Selection::assign_group(const std::size_t group) {
     }
     groups_.at(group) = selected_;
     for (const auto entity : selected_) group_numbers_[entity] = group;
+}
+
+void Selection::restore_groups(Groups saved) {
+    groups_ = std::move(saved);
+    group_numbers_.clear();
+    for (std::size_t group = 0; group < groups_.size(); ++group) {
+        std::erase_if(groups_[group], [this, group](const sim::EntityId entity) {
+            ++membership_operations_;
+            return entity == sim::invalid_entity_id || !group_numbers_.try_emplace(entity, group).second;
+        });
+    }
 }
 
 std::optional<std::size_t> Selection::group_of(const sim::EntityId entity) const noexcept {

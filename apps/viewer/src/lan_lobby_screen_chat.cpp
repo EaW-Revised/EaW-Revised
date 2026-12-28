@@ -149,20 +149,26 @@ void EawrLanLobby::announce() {
             const auto& campaigns = impl_->galactic_backend->campaigns();
             const bool saved = impl_->checkpoint_candidate.has_value() || impl_->galactic_backend->checkpoint_view().has_value();
             if (saved) {
-                presence.max_players = net::galactic_lobby_saved_room_humans(campaigns, impl_->galactic_host_campaign, presence.max_players,
-                    impl_->staging_dialog_rows);
+                presence.max_players = net::galactic_lobby_saved_room_humans(campaigns, impl_->galactic_host_campaign, presence.max_players);
             } else {
                 for (const auto& campaign : campaigns)
                     if (campaign.name == impl_->galactic_campaign)
-                        presence.max_players = net::galactic_lobby_max_humans(campaign, presence.max_players, impl_->staging_dialog_rows);
+                        presence.max_players = net::galactic_lobby_max_humans(campaign, presence.max_players);
             }
         }
         impl_->listed_capacity = presence.max_players;
         // #8853: the room's real seat count, so a joiner that left or never attached cannot leave a stale count in the list.
-        if (const auto room = match_->lobby_state()) presence.players = static_cast<std::uint32_t>(room->snapshot.seats.size());
-        if (!match_->galactic_room() && impl_->join_selection.source() == model::LobbySourceKind::lan) if (const auto room = match_->lobby_state()) {
-            if (const auto choices = decode_lan_lobby_game(room->snapshot); choices)
-                presence.max_players = static_cast<std::uint32_t>(room->snapshot.seats.size() + choices.value().open_slots.size());
+        if (const auto room = match_->lobby_state()) {
+            presence.players = static_cast<std::uint32_t>(room->snapshot.seats.size());
+            // #4576: a LAN room also lists every seat of its map or campaign and how many are not open (AI and closed rows are taken).
+            // The relay counts an online room's members itself.
+            if (impl_->join_selection.source() == model::LobbySourceKind::lan) {
+                const auto seats = !match_->galactic_room() && impl_->map_index >= 0
+                    ? network_row_count(resources_->maps[static_cast<std::size_t>(impl_->map_index)]) : presence.max_players;
+                const auto counts = lan_seat_counts(room->snapshot, seats);
+                presence.filled = counts.filled;
+                presence.max_players = counts.total;
+            }
         }
         presence.passworded = impl_->join_selection.source() == model::LobbySourceKind::online
             && !impl_->host_password.empty();

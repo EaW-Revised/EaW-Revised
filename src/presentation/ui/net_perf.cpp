@@ -17,10 +17,27 @@ namespace {
 [[nodiscard]] const char* blame_name(const NetBlame blame) {
     switch (blame) {
     case NetBlame::network: return "network";
+    case NetBlame::peer: return "peer-slow";
     case NetBlame::game: return "game";
     case NetBlame::ok: break;
     }
     return "ok";
+}
+
+// The waited-for peer when its own pace explains the wait, else null. Its input cadence includes every lockstep stall, so
+// what the match speed, our own tick cost or the link's one-way time over the input delay can cause is ruled out first.
+// A stopped peer has no cadence (0) and stays a network wait.
+[[nodiscard]] const NetPeerLink* slow_peer(const NetPerfReport& report, const std::uint32_t peer) {
+    const auto link = std::find_if(report.peers.begin(), report.peers.end(), [&](const NetPeerLink& row) { return row.peer == peer; });
+    if (link == report.peers.end() || !link->measured || link->input_tick_ms <= 0.0) return nullptr;
+    if (link->route_lossy || link->loss_pct > net_perf_steady_loss_pct || link->jitter_ms > net_perf_steady_jitter_ms) return nullptr;
+    // Our own receive backlog, a hash exchange or a timing vote is not a missing input.
+    const std::uint64_t missing_ms = report.stall.ms_by_kind[static_cast<std::size_t>(NetWaitKind::batch)];
+    if (missing_ms * 2 < report.stall.stalled_ms_last_second) return nullptr;
+    const double link_tick_ms = (link->rtt_ms / 2.0 + link->jitter_ms)
+        / static_cast<double>(std::max<std::uint64_t>(report.input_delay_ticks, 1));
+    const double explained_ms = std::max({report.tick_ms, report.sim_ms, link_tick_ms});
+    return link->input_tick_ms >= explained_ms * net_perf_peer_slow_factor ? &*link : nullptr;
 }
 
 } // namespace
@@ -127,11 +144,16 @@ NetVerdict net_verdict(const NetPerfReport& report) {
     const NetStallSnapshot& stall = report.stall;
     NetVerdict out;
     if ((stall.waiting && stall.wait_ms >= net_perf_blame_ms) || stall.stalled_ms_last_second >= net_perf_blame_ms) {
-        out.blame = NetBlame::network;
         const bool running = stall.waiting && stall.wait_ms >= stall.longest_ms_last_second;
         const std::uint32_t peer = running ? stall.wait_peer : stall.longest_peer_last_second;
         const std::uint64_t ms = running ? stall.wait_ms : stall.longest_ms_last_second;
-        out.text = "network: waiting on peer " + std::to_string(peer) + " " + std::to_string(ms) + " ms";
+        if (const NetPeerLink* slow = slow_peer(report, peer)) {
+            out.blame = NetBlame::peer;
+            out.text = "peer slow: peer " + std::to_string(peer) + " at " + fixed("%.0f", slow->input_tick_ms) + " ms per tick";
+        } else {
+            out.blame = NetBlame::network;
+            out.text = "network: waiting on peer " + std::to_string(peer) + " " + std::to_string(ms) + " ms";
+        }
     } else if (report.frame_ms > net_perf_game_ms || report.sim_ms > net_perf_game_ms) {
         out.blame = NetBlame::game;
         out.text = "game: frame " + fixed("%.0f", report.frame_ms) + " ms, sim " + fixed("%.0f", report.sim_ms) + " ms";
@@ -151,7 +173,7 @@ std::string net_summary_line(const NetPerfReport& report) {
         << " stalled_ms_1s=" << stall.stalled_ms_last_second << " longest_ms_10s=" << stall.longest_ms_10s
         << " frame_ms=" << fixed("%.1f", report.frame_ms) << " sim_ms=" << fixed("%.1f", report.sim_ms);
     if (report.input_delay_ticks) out << " lead_ticks=" << report.lead_ticks << " input_delay_ms="
-        << fixed("%.1f", static_cast<double>(report.input_delay_ticks) * 1000.0 / 30.0)
+        << fixed("%.1f", net_input_delay_ms(report))
         << " local_tick_ms=" << fixed("%.1f", report.local_tick_ms);
     constexpr std::array names{"batch", "queued", "hash", "timing", "other"};
     for (std::size_t index = 0; index < names.size(); ++index)
@@ -185,7 +207,7 @@ std::string net_report_json(const NetPerfReport& report) {
         << ", \"longest_peer_10s\": " << stall.longest_peer_10s << ", \"frame_ms\": " << fixed("%.3f", report.frame_ms)
         << ", \"sim_ms\": " << fixed("%.3f", report.sim_ms)
         << ", \"lead_ticks\": " << report.lead_ticks << ", \"input_delay_ticks\": " << report.input_delay_ticks
-        << ", \"input_delay_ms\": " << fixed("%.3f", static_cast<double>(report.input_delay_ticks) * 1000.0 / 30.0)
+        << ", \"input_delay_ms\": " << fixed("%.3f", net_input_delay_ms(report))
         << ", \"local_tick_ms\": " << fixed("%.3f", report.local_tick_ms)
         << ", \"poll_gap_max_ms\": " << fixed("%.3f", report.max_poll_gap_ms) << ", \"wait_classes\": [";
     for (std::size_t index = 0; index < stall.stalls_by_kind.size(); ++index)

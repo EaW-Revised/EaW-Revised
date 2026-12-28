@@ -12,11 +12,21 @@ how the FoC mount chooses maps, objects, models and XML identity. Given
 --game-root <install> as well, it regenerates both inventories read-only and
 fails on any drift, which is how the committed input hashes are shown to match
 a private corpus.
+
+--installed <profile> runs only that drift check, on the install that
+EAWR_EAW_GAME_ROOT names (CTest scene_inventory_drift_<profile>_game_data). A
+drift prints what moved and the regenerated file itself, packed, between two
+marker lines; --unpack <log> <profile> writes it over the committed one. Commit
+it only after every moved number is explained.
 """
 
 import argparse
+import base64
+import collections
 import hashlib
 import json
+import lzma
+import os
 import pathlib
 import re
 import subprocess
@@ -190,6 +200,9 @@ class SelectorTable(unittest.TestCase):
         passes = [entry.get("render_pass", "opaque")
                   for entry in coverage["routes"]["legacy_effect"]["selectors"]]
         self.assertEqual([("transparent" if row[3] == "true" else "opaque") for row in rows], passes)
+        for profile, path in INVENTORIES.items():
+            stored = json.loads(path.read_text(encoding="utf-8"))["inputs"]["legacy_selectors"]
+            self.assertEqual(stored, len(rows), f"the {profile} inventory is older than the selector table: regenerate it")
         renderer = combined_source(*(f"src/presentation/godot/{name}" for name in (
             "renderer.cpp", "renderer_fog.cpp", "renderer_instances.cpp", "renderer_upload.cpp")))
         contract = (ROOT / "src/presentation/godot/renderer_contract.cpp").read_text(encoding="utf-8")
@@ -224,6 +237,62 @@ class SelectorTable(unittest.TestCase):
             self.assertNotIn("eawr/scene", path.read_text(encoding="utf-8"), path.name)
 
 
+def moved_numbers(before, after):
+    """What differs between two inventories: totals, then placements per cause and detail."""
+    lines = []
+    for field in ("maps_attempted", "maps_built", "placements", "resolved", "drawable", "unresolved"):
+        old, new = before["totals"][field], after["totals"][field]
+        if old != new:
+            lines.append(f"{field}: {old} -> {new}")
+    groups = []
+    for document in (before, after):
+        counts = collections.Counter()
+        for entry in document["maps"]:
+            for group in entry.get("unresolved_groups", ()):
+                counts[group["cause"], group["detail"]] += group["count"]
+        groups.append(counts)
+    for key in sorted(groups[0].keys() | groups[1].keys()):
+        if groups[0][key] != groups[1][key]:
+            lines.append(f"{key[0]} {key[1]}: {groups[0][key]} -> {groups[1][key]}")
+    old_maps = {entry["logical_path"]: entry for entry in before["maps"]}
+    new_maps = {entry["logical_path"]: entry for entry in after["maps"]}
+    lines.append(f"maps added {len(new_maps.keys() - old_maps.keys())}, "
+                 f"removed {len(old_maps.keys() - new_maps.keys())}")
+    for field in ("sha256", "scene_sha256"):
+        changed = sum(old_maps[path].get(field) != new_maps[path].get(field)
+                      for path in old_maps.keys() & new_maps.keys())
+        lines.append(f"maps with another {field}: {changed}")
+    for field in sorted(before["inputs"].keys() | after["inputs"].keys()):
+        if before["inputs"].get(field) != after["inputs"].get(field):
+            lines.append(f"input {field}: {before['inputs'].get(field)} -> {after['inputs'].get(field)}")
+    return lines
+
+
+def packed_lines(profile, data):
+    text = base64.b64encode(lzma.compress(data, preset=9)).decode("ascii")
+    return [f"EAWR-INVENTORY-BEGIN {profile} {sha256(data)}",
+            *(text[start:start + 120] for start in range(0, len(text), 120)),
+            f"EAWR-INVENTORY-END {profile}"]
+
+
+def unpack(log, profile):
+    # CTest prefixes every line with the test number ("12: ").
+    lines = [re.sub(r"^\d+: ", "", line).strip() for line in log.splitlines()]
+    begin = next(index for index, line in enumerate(lines) if line.startswith(f"EAWR-INVENTORY-BEGIN {profile} "))
+    end = lines.index(f"EAWR-INVENTORY-END {profile}", begin)
+    data = lzma.decompress(base64.b64decode("".join(lines[begin + 1:end])))
+    if sha256(data) != lines[begin].split()[-1]:
+        raise SystemExit(f"the packed {profile} inventory in the log is damaged")
+    return data
+
+
+class PackedInventory(unittest.TestCase):
+    def test_a_packed_inventory_survives_a_ctest_log(self):
+        data = b'{"maps": []}\n' * 200
+        log = "\n".join(["7: before", *(f"7: {line}" for line in packed_lines("foc", data)), "7: after"])
+        self.assertEqual(unpack(log, "foc"), data)
+
+
 class InventoryDrift(unittest.TestCase):
     def regenerate(self, profile):
         if not SCANNER or not GAME_ROOT:
@@ -232,8 +301,14 @@ class InventoryDrift(unittest.TestCase):
             report = pathlib.Path(temporary) / "unresolved.json"
             completed = run_scanner("--profile", profile, "--game-root", GAME_ROOT, "--all", "--report", str(report))
             self.assertEqual(completed.returncode, 0, completed.stdout)
-            self.assertEqual(report.read_bytes(), INVENTORIES[profile].read_bytes(),
-                             f"the committed {profile} inventory drifted from the scanner's output")
+            # A checkout may have CRLF line ends; the content is what is pinned.
+            regenerated = report.read_bytes().replace(b"\r\n", b"\n")
+            committed = INVENTORIES[profile].read_bytes().replace(b"\r\n", b"\n")
+            if regenerated != committed:
+                print("\n".join([*moved_numbers(json.loads(committed), json.loads(regenerated)),
+                                 *packed_lines(profile, regenerated)]), flush=True)
+            self.assertTrue(regenerated == committed,
+                            f"the committed {profile} inventory drifted from the scanner's output")
 
     def test_regenerated_eaw_inventory_matches(self):
         self.regenerate("eaw")
@@ -469,7 +544,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--scanner")
     parser.add_argument("--game-root")
+    parser.add_argument("--installed", choices=sorted(INVENTORIES))
+    parser.add_argument("--unpack", nargs=2, metavar=("LOG", "PROFILE"))
     known, rest = parser.parse_known_args()
+    if known.unpack:
+        INVENTORIES[known.unpack[1]].write_bytes(
+            unpack(pathlib.Path(known.unpack[0]).read_text(encoding="utf-8", errors="replace"), known.unpack[1]))
+        sys.exit(0)
     SCANNER = known.scanner
     GAME_ROOT = known.game_root
+    if known.installed:
+        GAME_ROOT = os.environ["EAWR_EAW_GAME_ROOT"]
+        rest = [f"InventoryDrift.test_regenerated_{known.installed}_inventory_matches"]
     unittest.main(argv=[sys.argv[0], *rest])

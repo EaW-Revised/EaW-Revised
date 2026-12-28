@@ -189,6 +189,8 @@ public:
     // #9324: story instances that stay resident without a live thread (the scoring script: the engine calls its handlers by name for
     // the whole campaign). The story service neither pumps nor removes them. A host policy, rebound after a restore; not saved.
     void set_story_resident_instances(std::vector<std::uint64_t> instances);
+    // Whether the next step runs a resident's service before its galactic mode (GFS-02).
+    [[nodiscard]] bool has_story_residents() const noexcept;
     [[nodiscard]] core::Result<ScriptedGalacticTick> step(const sim::PartitionExecutor& executor,
         std::span<const sim::galactic::GameCommand> input = {}, bool local_conflict_pending = false);
 

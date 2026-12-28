@@ -47,8 +47,9 @@ void BattleEffects::release() {
     energy_owner_effects_.clear();
     leech_effects_.clear();
     laser_particle_ticks_.clear();
-    weaken_effects_.clear();
+    status_effects_.clear();
     spawned_projectile_types_.clear();
+    noted_pair_.reset();
     for (auto& look : hero_beams_) {
         if (look.lightning.batch.resource != 0) backend_->destroy_emitter(look.lightning.batch.resource);
         look.lightning.batch.resource = 0;
@@ -59,6 +60,12 @@ void BattleEffects::release() {
         look.sparks.resource = 0;
         look.active_at_release = look.births.size();
         look.births.clear();
+    }
+    for (auto& [name, look] : land_beams_) {
+        static_cast<void>(name);
+        if (look.batch.resource != 0) backend_->destroy_emitter(look.batch.resource);
+        look.batch.resource = 0;
+        look.active_at_release = look.sources.size(); look.sources.clear();
     }
     for (auto& entry : defence_batches_) {
         if (entry.second.resource != 0) backend_->destroy_emitter(entry.second.resource);
@@ -83,19 +90,16 @@ void BattleEffects::release() {
 }
 
 void BattleEffects::write_report(std::ostream& output) const {
-    const auto reuse = backend_->reuse_work();
     output << "  \"battle_effects\": {\"frames\": " << frames_ << ", \"projectiles_drawn\": " << projectiles_drawn_
-           << ", \"projectiles_hidden\": " << projectiles_hidden_ << ", \"max_kites\": " << max_kites_
+           << ", \"projectiles_hidden\": " << projectiles_hidden_ << ", \"late_shots\": {\"placed\": " << late_placed_
+           << ", \"out_of_view\": " << late_out_of_view_ << "}" << ", \"max_kites\": " << max_kites_
            << ", \"kites_head_leading\": " << kites_head_leading_ << ", \"kites_head_trailing\": " << kites_head_trailing_
            << ", \"kite_axis\": {\"samples\": " << kite_axis_samples_ << ", \"max_sine_error\": "
            << kite_axis_max_sine_ << ", \"reversed\": " << kite_axis_reversed_ << "}"
            << ", \"max_beams\": " << max_beams_ << ", \"projectile_models_drawn\": " << models_drawn_ << ", \"live_effects\": " << effects_.size()
            << ", \"max_live_effects\": " << max_live_effects_ << ", \"effects_dropped\": " << effects_dropped_
-           << ", \"backend_reuse\": {\"retained_emitters\": " << reuse.retained_emitters
-           << ", \"retained_bytes\": " << reuse.retained_bytes << ", \"peak_emitters\": " << reuse.peak_emitters
-           << ", \"peak_bytes\": " << reuse.peak_bytes << ", \"hits\": " << reuse.hits
-           << ", \"misses\": " << reuse.misses << ", \"refusals\": " << reuse.refusals
-           << ", \"live_rids\": " << reuse.live_rids << '}';
+           << ", \"backend_reuse\": ";
+    backend_->write_reuse(output);
     const auto warm = backend_->program_prewarm_work();
     output << ", \"prewarm\": {\"programs\":" << warm.programs
            << ",\"program_limit\":" << GodotParticleBackend::prewarm_program_limit()
@@ -106,7 +110,7 @@ void BattleEffects::write_report(std::ostream& output) const {
            << ",\"prepared_shaders\":" << warm.prepared_shaders << ",\"live_shaders\":" << warm.live_shaders
            << ",\"backend_live_rids\":" << backend_->live_rids() << "}";
     output << ", \"healing_pulses\": " << healing_pulses_ << ", \"healing_particles\": " << healing_particles_
-           << ", \"healing_bolt_samples\": " << healing_bolt_samples_;
+           << ", \"healing_bolt_samples\": " << healing_bolt_samples_ << ", \"healing_bolts_peak\": " << healing_bolts_peak_;
     output << ", \"laser_z_scales\": [" << laser_scales_.beam << ',' << laser_scales_.kite << ']'
            << ", \"max_beam_width\": " << max_beam_width_ << ", \"max_kite_width\": " << max_kite_width_;
     output << ", \"laser_depth\": {\"clips\": [" << effect_clips_[0] << ',' << effect_clips_[1] << ']';
@@ -139,6 +143,13 @@ void BattleEffects::write_report(std::ostream& output) const {
             << lightning.last_uv_ends[2] << ',' << lightning.last_uv_ends[3] << ',' << lightning.last_uv_ends[4] << ','
             << lightning.last_uv_ends[5] << "]}";
     };
+    output << ", \"land_beams_drawn\": " << land_beams_drawn_ << ", \"land_beam_looks\": [";
+    for (bool first = true; const auto& [name, look] : land_beams_) {
+        output << (first ? "{\"effect\":" : ",{\"effect\":") << json(name);
+        lightning_report(look); output << '}';
+        first = false;
+    }
+    output << ']';
     output << ", \"hero_beam_looks\": [";
     for (std::size_t index = 0; index < hero_beams_.size(); ++index) {
         const auto& look = hero_beams_[index];
@@ -250,7 +261,9 @@ void BattleEffects::write_report(std::ostream& output) const {
                << ", \"reserved_proxy_bytes\": " << pool->second.reserved_bytes
                << ", \"budget_probe_available\": " << (pool->second.budget_probe_available ? "true" : "false")
                << ", \"last_refusal_bytes\": " << pool->second.last_refusal_bytes
-               << ", \"last_refusal\": " << json(pool->second.last_refusal) << "}";
+               << ", \"last_refusal\": " << json(pool->second.last_refusal) << ", \"plain_surfaces\": ";
+        if (const auto& plain = pool->second.plain) output << "{\"reach\": " << plain->reach << ", \"bare\": " << (plain->bare ? "true" : "false") << "}}";
+        else output << "null}";
     }
     output << "}, \"hit_picks\": {\"by_projectile\": " << hit_picks_by_projectile_ << ", \"by_event\": "
            << hit_picks_by_event_ << "}";

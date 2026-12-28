@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -28,6 +29,7 @@ namespace ga = eawr::script::foc::galactic_ai;
 namespace gc = eawr::sim::galactic;
 using galactic_test::expect;
 using Change = gc::GalacticSession::NativeActorChange;
+static_assert(!std::is_default_constructible_v<cp::GalacticAiStageLosses::Held>, "an empty held test must be asked for by name");
 
 cp::GalacticAiLaneInbox::Entry outcome(gc::PlayerId player, std::uint64_t build, bool completed) {
     return ga::NativeActions::Delivery{gc::GalacticSession::NativeProductionOutcome{player, build, completed ? build + 1000 : 0, completed}};
@@ -104,6 +106,43 @@ void refusal_entries_save() {
     auto truncated = block; truncated.pop_back();
     auto trailing = block; trailing.push_back(0);
     expect(refused_block(truncated) && refused_block(trailing), "a truncated block and trailing bytes are refused");
+}
+
+// #12990: a refusal raised inside a window is saved at once, but the hash and the queue meet it only when the window's body tick ends, so
+// neither depends on when its hook ran.
+void held_refusals_wait_for_the_body_tick() {
+    using Consequence = ga::refusal::Consequence;
+    const auto hashed = [](const cp::GalacticAiLaneInbox& inbox) { std::vector<std::uint8_t> bytes; inbox.encode_hashed(bytes); return bytes; };
+    const auto release = [](cp::GalacticAiLaneInbox& inbox) { for (auto& row : inbox.take_held()) inbox.push(std::move(row)); };
+    const Consequence hop{Consequence::Kind::movement, 2, 77, {5, 9}}, purchase{Consequence::Kind::purchase, 1, 5000000001ULL, {}};
+    cp::GalacticAiLaneInbox alone;
+    alone.hold(hop);
+    expect(hashed(alone).empty() && !saved(alone).empty() && alone.empty(), "a held refusal alone is saved, not hashed and not in the queue");
+
+    // The hook of `early` runs on the refusal's own tick (a body run at its cut, or a save), the hook of `late` at the end of the body tick.
+    cp::GalacticAiLaneInbox early, late, plain;
+    for (auto* inbox : {&early, &late, &plain}) inbox->push(outcome(1, 100, true));
+    early.hold(hop);
+    expect(hashed(early) == hashed(late) && hashed(early) == saved(plain), "the hash does not see a held refusal");
+    for (auto* inbox : {&early, &late}) inbox->push(movement(3, 1, 51));
+    early.hold(purchase);
+    expect(hashed(early) == hashed(late), "deliveries after the refusal hash the same");
+
+    // A save inside the window: the block restores, the refusals go back to waiting, and the restored inbox saves and hashes the same.
+    cp::GalacticAiLaneInbox restored;
+    expect(static_cast<bool>(restored.restore(saved(early))) && restored.entries().size() == 4, "the block holds the queue and the held refusals");
+    restored.hold_restored_refusals();
+    expect(restored.entries().size() == 2 && restored.held() == early.held() && saved(restored) == saved(early) && hashed(restored) == hashed(early),
+        "a restored inbox holds the same refusals");
+
+    late.hold(hop); late.hold(purchase);
+    for (auto* inbox : {&early, &late, &restored}) release(*inbox);
+    expect(early.held().empty() && hashed(early) == saved(early) && early.entries().size() == 4, "released refusals are in the queue and in the hash");
+    expect(saved(early) == saved(late) && saved(restored) == saved(late), "the queue is the same whenever the hooks ran");
+    const auto* last = std::get_if<Consequence>(&early.entries().back());
+    expect(last && *last == purchase, "the released refusals stand behind the window's deliveries, in the order they were raised");
+    restored.hold(hop);
+    expect(static_cast<bool>(restored.restore({})) && restored.held().empty(), "a restore drops what the inbox held");
 }
 
 void inbox_order_and_save() {
@@ -344,7 +383,7 @@ void story_globals_split() {
 void stage_losses_reconcile() {
     using Source = cp::GalacticAiStageLosses::Source;
     using Kind = Change::Kind;
-    const cp::GalacticAiStageLosses::Held no_held; // the freestore holds none of the actors this case reconciles
+    const auto no_held = cp::GalacticAiStageLosses::Held::none(); // the freestore holds none of the actors this case reconciles
     cp::GalacticAiStageLosses losses;
     std::vector<std::uint8_t> nothing; losses.encode(nothing);
     expect(nothing.empty() && losses.empty(), "an empty set adds no bytes (saves and digests without a pending stage loss do not move)");
@@ -476,7 +515,7 @@ void stage_losses_reconcile() {
 void stage_loss_rebirth_after_readmission() {
     using Kind = Change::Kind;
     using Source = cp::GalacticAiStageLosses::Source;
-    const cp::GalacticAiStageLosses::Held no_held;
+    const auto no_held = cp::GalacticAiStageLosses::Held::none();
     const auto facts = [](eawr::sim::EntityId id) {
         ga::FreestoreFacts row; row.object.id = id; row.object.type = 3457; row.object.owner = 15; row.object.planet = 2;
         row.object.kind = ga::FreestoreKind::fleet; row.object.safe = true; row.current_type = 3457; row.parent = 2;
@@ -513,9 +552,8 @@ void stage_loss_rebirth_after_readmission() {
         "a re-held actor keeps its change as an ordinary change and the entry settles");
     expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, kept, reader, executor)) && store.facts(700),
         "the ordinary change applies to the retained actor");
-    // N1 (review): the held actor's delivered facts may differ (another owner and type): the change still applies as an ordinary change
-    // (the owner-change operation moves the pool membership); a mismatch is not hidden, the restore references check and the census
-    // fingerprints compare the freestore with the world, which this change does not touch.
+    // The held actor's delivered facts may differ (another owner and type): the change still applies as an ordinary change, and the
+    // owner-change operation moves the pool membership.
     {
         const auto other_reader = [&](eawr::sim::EntityId actor) {
             auto row = facts(actor); row.object.owner = 16; row.object.type = 3458; row.current_type = 3458;
@@ -524,9 +562,9 @@ void stage_loss_rebirth_after_readmission() {
         cp::GalacticAiStageLosses different; different.record(700, {900, 3});
         const auto moved = different.reconcile(std::vector<Change>{change(Kind::changed, 700)}, applied_slice, held);
         expect(moved.size() == 1 && moved.front().kind == Kind::changed, "a re-held actor with other delivered facts stays an ordinary change");
-        auto before = store.clone();
-        expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(before, moved, other_reader, executor))
-            && before.facts(700) && before.facts(700)->object.owner == 16 && before.facts(700)->current_type == 3458,
+        auto moved_store = store.clone();
+        expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(moved_store, moved, other_reader, executor))
+            && moved_store.facts(700) && moved_store.facts(700)->object.owner == 16 && moved_store.facts(700)->current_type == 3458,
             "the ordinary change moves the owner and the current type of the held actor");
     }
     // An actor the AI really lacks is still born again from the delivery's facts.
@@ -754,6 +792,36 @@ void probe_reads_frozen_view_while_the_lane_writes() {
     expect(all_probes_ok && seen.size() == 200, "all 200 probes during a writing lane body succeeded and ran the births callback");
     expect(frozen, "200 probes during a writing lane body all saw the one frozen state");
 }
+// #8655: two free stores share a player's store until one of them writes. While the lane publishes that player's pool into the shared
+// store, the sim thread's write copies it, the cached pool included. A thread sanitizer build (EAWR_ENABLE_TSAN) reports the copy when
+// that cache is not an atomic pointer; any build checks that both sides end with their own content.
+void shared_store_is_copied_while_the_lane_publishes() {
+    ga::FreestoreFacts row; row.object.id = 300; row.object.type = 3457; row.object.owner = 17; row.object.planet = 2;
+    row.object.safe = true; row.current_type = 3457; row.parent = 2;
+    row.parent_is_planet = true; row.object.directly_parented_to_planet = true; row.ai_usable = true; row.qualified = true;
+    const std::array<eawr::sim::EntityId, 1> members{300};
+    bool published = true, reserved = true, apart = true;
+    for (int round = 0; round < 50; ++round) {
+        ga::QualifiedFreestore live;
+        expect(static_cast<bool>(live.update(row)) && static_cast<bool>(live.initialize(17, members)), "player 17 has an initialized store");
+        auto view = live.clone();
+        std::atomic<bool> go{false};
+        std::shared_ptr<const ga::FreestorePool> pool;
+        std::thread lane([&] {
+            const eawr::sim::InlineExecutor executor;
+            while (!go.load(std::memory_order_relaxed)) {}
+            if (auto done = live.publish(17, executor)) pool = std::move(done).value();
+        });
+        go.store(true, std::memory_order_relaxed);
+        const auto held = view.reserve(17, 300, 77);
+        lane.join();
+        published = published && pool && pool->objects.size() == 1 && pool->reservations.empty();
+        reserved = reserved && held && held.value();
+        apart = apart && live.reservations(17)->empty() && view.reservations(17)->contains(300);
+    }
+    expect(published, "the lane published the untouched store every time");
+    expect(reserved && apart, "the sim thread's write went to its own copy every time");
+}
 // #6842 / CGS-19: while the view is the AI's budget, one AI player's refused fiscal cycle (here a tactical credit switch under a
 // parent fiscal service, and a negative balance) is that player's: it is reported, skipped for that player (its ledger unchanged),
 // the credit still succeeds, a negative income is simply applied, and the logged credit replays and reloads the same.
@@ -862,6 +930,31 @@ void finished_window_save() {
     auto truncated = std::vector<std::uint8_t>(block.begin(), block.end()); truncated.pop_back();
     std::optional<cp::GalacticAiFinishedWindow> refused;
     expect(!cp::restore_finished_window_prefix(truncated, schedule, refused), "a truncated finished window is refused");
+    // WGA-525: an evaluator can end a window with one GlobalValue write. A deletion is the shortest row, and any string is a key.
+    using Scalar = cp::GalacticStoryGlobals::Scalar;
+    const std::string beyond(ga::native_state_max_text_bytes + 1, 'k');
+    const std::vector<cp::GalacticStoryGlobals::Write> writes{{"k", std::nullopt}, {"", std::nullopt}, {beyond, std::nullopt},
+        {"", Scalar{eawr::script::numeric::LuaNumber(3)}}, {"k", Scalar{true}}, {"", Scalar{std::string{}}}};
+    for (const auto& write : writes) {
+        auto ending = publication; ending.global_writes = {write};
+        std::vector<std::uint8_t> stored;
+        expect(static_cast<bool>(cp::encode_finished_window(stored, 46, batch, ending)), "a window that ends with a global write saves");
+        std::optional<cp::GalacticAiFinishedWindow> loaded;
+        const auto read = cp::restore_finished_window_prefix(stored, schedule, loaded);
+        expect(read && read.value() == stored.size() && loaded && loaded->publication && loaded->publication->global_writes == ending.global_writes,
+            "a window that ends with one short global write reloads");
+        stored.pop_back();
+        std::optional<cp::GalacticAiFinishedWindow> cut;
+        expect(!cp::restore_finished_window_prefix(stored, schedule, cut), "a cut global write is refused");
+    }
+    cp::GalacticStoryGlobals store; store.activate({});
+    std::vector<eawr::core::LoadNote> notes;
+    store.merge(std::vector<cp::GalacticStoryGlobals::Write>{{"", Scalar{eawr::script::numeric::LuaNumber(3)}}}, notes);
+    std::vector<std::uint8_t> kept; store.encode(kept);
+    cp::GalacticStoryGlobals reloaded;
+    const auto kept_used = reloaded.restore_prefix(kept);
+    expect(notes.empty() && kept_used && kept_used.value() == kept.size() && reloaded.values() == store.values() && reloaded.values().contains(""),
+        "the story store saves and reloads the empty key");
 }
 // #9790: the AI lane shell is built at install on its own thread from a copy of the live setup. That build must equal the lazy build the
 // first window cut used to do, before and after the same refresh from the live session.
@@ -887,6 +980,7 @@ void lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build() {
 int case_galactic_ai_lane_inbox_tests() {
     try {
         refusal_entries_save();
+        held_refusals_wait_for_the_body_tick();
         inbox_order_and_save();
         type_switch_save();
         billing_view_visibility_and_save();
@@ -898,6 +992,7 @@ int case_galactic_ai_lane_inbox_tests() {
         changed_without_birth_admitted();
         changed_without_birth_unplaced_ignored();
         probe_reads_frozen_view_while_the_lane_writes();
+        shared_store_is_copied_while_the_lane_publishes();
         finished_window_save();
         lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

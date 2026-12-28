@@ -1,5 +1,6 @@
 #include "encoding.hpp"
 #include "../replay_internal.hpp"
+#include "eawr/sim/galactic/offer_pool.hpp"
 
 namespace eawr::sim::galactic::detail {
 namespace {
@@ -10,8 +11,8 @@ bool count(Reader& in, std::uint32_t& n, std::size_t minimum) {
     return in.read_u32(n) && n <= galactic_max_objects && n <= in.remaining() / minimum;
 }
 } // namespace
-void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income) {
-    put_u8(bytes, income_encoding_version); // 3: owner-qualified production reduction targets
+void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income, OfferPool* const pool) {
+    put_u8(bytes, pool ? income_pooled_version : income_encoding_version); // 3: owner-qualified production reduction targets
     put_u32(bytes, static_cast<std::uint32_t>(income.types.size()));
     for (const auto& type : income.types) {
         // 0: no mining block, 1: one block at position 0 (the stock shape), 2: block positions and further blocks follow.
@@ -52,13 +53,14 @@ void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income) 
         put_u64(bytes, row.id); put_u64(bytes, row.type); put_u64(bytes, row.planet); put_u32(bytes, row.owner);
         put_u8(bytes, row.planet_source ? 1 : 0); put_u8(bytes, row.enabled ? 1 : 0);
     }
+    if (pool) { put_u32(bytes, pool->intern(income.offers)); return; }
     put_u32(bytes, static_cast<std::uint32_t>(income.offers.size()));
     for (const auto& row : income.offers) {
         put_u64(bytes, row.planet); put_u64(bytes, row.type); put_i64(bytes, row.price.raw()); put_i64(bytes, row.seconds.raw());
     }
 }
-void encode_income_state(std::vector<std::uint8_t>& bytes, const IncomeState& state) {
-    encode_income(bytes, state.inputs); put_u64(bytes, state.random_draws);
+void encode_income_state(std::vector<std::uint8_t>& bytes, const IncomeState& state, OfferPool* const pool) {
+    encode_income(bytes, state.inputs, pool); put_u64(bytes, state.random_draws);
     put_u32(bytes, static_cast<std::uint32_t>(state.gambling.size()));
     for (const auto& row : state.gambling) {
         put_u64(bytes, row.source); put_u64(bytes, row.planet); put_u64(bytes, row.deadline);
@@ -80,10 +82,10 @@ void encode_income_state(std::vector<std::uint8_t>& bytes, const IncomeState& st
         for (const auto& row : state.withdrawn) { put_u64(bytes, row.planet); put_u64(bytes, row.source); }
     }
 }
-std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes) {
+std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes, const OfferPool* const pool) {
     Reader in(bytes); IncomeSetup result; std::uint32_t n{};
     std::uint8_t version{};
-    if (!in.read_u8(version) || version != income_encoding_version) return std::nullopt;
+    if (!in.read_u8(version) || version != (pool ? income_pooled_version : income_encoding_version)) return std::nullopt;
     if (!count(in, n, 15)) return std::nullopt;
     for (std::uint32_t i = 0; i < n; ++i) {
         EconomicType type; bool has{};
@@ -147,6 +149,12 @@ std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes) {
         if (!in.read_u64(row.id) || !in.read_u64(row.type) || !in.read_u64(row.planet) || !in.read_u32(row.owner)
             || !flag(in, row.planet_source) || !flag(in, row.enabled)) return std::nullopt;
         result.sources.push_back(row);
+    }
+    if (pool) {
+        const auto* table = in.read_u32(n) ? pool->income_table(n) : nullptr;
+        if (!table || in.remaining()) return std::nullopt;
+        result.offers = *table; // the setup, the live state and the owner share the pool's rows
+        return result;
     }
     if (!count(in, n, 32)) return std::nullopt;
     for (std::uint32_t i = 0; i < n; ++i) {

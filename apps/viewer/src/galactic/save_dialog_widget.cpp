@@ -111,10 +111,8 @@ bool GalacticSaveControls::build_widgets() {
     if (!loaded_atlas) { widget_failure_ = "Save dialog skin unavailable."; return false; }
     auto atlas = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_atlas.value().atlas));
     std::shared_ptr<UiTextures> textures = std::move(loaded_atlas.value().textures);
-    lookup_ = [text](std::string_view key) {
-        const auto* value = text->find(key);
-        return value ? data::ui::to_utf8(value->value) : std::string(key);
-    };
+    // The lookup, not the bare table: the project's own lines (TEXT_EAWR_*) are not in the game's text file (#8954).
+    lookup_ = [text](std::string_view key) { return data::ui::to_utf8(data::ui::TextLookup(*text).text(key)); };
     build_ = [this, catalog, text, atlas, textures](std::string_view id) {
         const auto* definition = catalog->script.find(id);
         if (!definition) return BuiltDialog{};

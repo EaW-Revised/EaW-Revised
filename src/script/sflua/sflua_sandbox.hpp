@@ -58,6 +58,14 @@ struct HandleCensus {
     ::std::uint64_t objects{}, edges{}, entries{};
 };
 
+// For the host's logs only: where a Lua error was raised, or where a suspended thread stands. `script` and `line` are the
+// first Lua frame that has a line (empty and 0 without one); `traceback` has one line per frame, innermost first.
+struct ScriptPlace {
+    ::std::string script;
+    ::std::uint32_t line{};
+    ::std::string traceback;
+};
+
 class Sandbox {
 public:
     struct Impl;
@@ -102,6 +110,10 @@ public:
     // Makes the table at index read-only for scripts.
     void freeze_table(int index);
 
+    // True while a table.sort comparator runs: every table write raises EAWR-SCRIPT-0206 then. A host function that
+    // holds C++ objects tests this before it writes a table, because the raise would skip their destructors.
+    [[nodiscard]] bool sorting() const noexcept;
+
     // Records a sticky fault and raises it as a Lua error in `thread`: every
     // later instruction of the state raises again, so pcall cannot absorb it.
     void raise_fault(lua_State* thread, SandboxFault fault);
@@ -129,10 +141,15 @@ public:
     [[nodiscard]] int load_source(::std::string_view bytes, ::std::string_view chunk_name);
     // The same for a module of the session: compiled code from the game's own archives is accepted too.
     // Its memory is charged by the loaded program, so source and compiled code of one script cost the same.
+    // A script is compiled at its first load only; later loads, in any sandbox, take that chunk (CS-07).
     [[nodiscard]] int load_script(const ScriptText& script, ::std::string_view chunk_name);
     // For the host's logs: `text`, the error message on top of `thread`, with the script's line. A module's line numbers
     // are not in the message itself (CS-05).
     [[nodiscard]] ::std::string located_error(lua_State* thread, ::std::string text) const;
+    // The place of that error, for the error message on top of `thread`; null when the message is not the last error's.
+    [[nodiscard]] const ScriptPlace* error_place(lua_State* thread) const noexcept;
+    // The place where `thread` stands now.
+    [[nodiscard]] ScriptPlace place(lua_State* thread) const;
     // For the host's logs: " (at chunk:line)" of the first Lua frame of `thread`; empty when there is no line.
     [[nodiscard]] ::std::string call_site(lua_State* thread) const;
     // SHA-256 of the program a script compiles to, without its debug records; nullopt for one that does not load.

@@ -182,6 +182,54 @@ core::Result<AdmittedSeatCommand> TacticalSession::submit_human(const SeatBindin
     return admitted;
 }
 
+namespace {
+// The seat where the order names one (two seats may share a player), else the player.
+std::uint64_t order_issuer(const PlayerCommand& command) noexcept {
+    return command.issuing_seat.value != 0 ? (std::uint64_t{1} << 32) | command.issuing_seat.value
+                                           : std::uint64_t{command.key.player_id};
+}
+} // namespace
+
+// #12483: half of the limit is reserved in equal parts, one per player and controller seat; the other half is for whoever comes
+// first. An issuer inside its own part is always taken, whatever the others sent. The verdict on a set of orders depends only on
+// the count per issuer, never on their arrival order, so a restore that submits the recorded orders again takes all of them.
+bool TacticalSession::Impl::order_room(const PlayerCommand& command) {
+    const std::uint64_t total = executed.size() + pending.size();
+    if (total >= order_bound) return false;
+    if (total < order_bound / 2) return true;
+    auto& tally = order_tally;
+    if (!tally.counted || tally.tick != completed_tick || tally.executed != executed.size() || tally.pending != pending.size()) {
+        if (tally.settled > executed.size()) tally = {};
+        for (; tally.settled < executed.size() && executed[tally.settled].key.tick < completed_tick; ++tally.settled)
+            ++tally.past[order_issuer(executed[tally.settled])];
+        tally.now = tally.past;
+        for (auto index = tally.settled; index < executed.size(); ++index) ++tally.now[order_issuer(executed[index])];
+        for (const auto& [key, queued] : pending) ++tally.now[order_issuer(queued)];
+        tally.counted = true;
+        tally.tick = completed_tick;
+        tally.executed = executed.size();
+        tally.pending = pending.size();
+    }
+    const std::size_t issuers = std::max<std::size_t>(1, setup.players.size() + (setup.controllers ? setup.controllers->seats.size() : 0));
+    const std::uint64_t reserve = order_bound / (2 * issuers);
+    const auto own = tally.now.find(order_issuer(command));
+    if ((own == tally.now.end() ? 0 : own->second) < reserve) return true;
+    std::uint64_t kept = (issuers - std::min(issuers, tally.now.size())) * reserve;
+    for (const auto& [issuer, count] : tally.now) kept += count < reserve ? reserve - count : 0;
+    return total + kept < order_bound;
+}
+
+void TacticalSession::Impl::queue_order(const PlayerCommand& command) {
+    pending.emplace(command.key, command);
+    auto& tally = order_tally;
+    if (tally.counted && tally.tick == completed_tick && tally.executed == executed.size() && tally.pending + 1 == pending.size()) {
+        ++tally.now[order_issuer(command)];
+        ++tally.pending;
+    }
+}
+
+void TacticalSession::set_order_bound(const std::uint64_t bound) noexcept { impl_->order_bound = std::min(bound, max_commands); }
+
 core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
     if (auto admitted = admit(command); !admitted) return admitted;
     const auto context = command_context(command.key);
@@ -193,11 +241,11 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
                 + std::to_string(previous->second.first) + ", sequence "
                 + std::to_string(previous->second.second) + ")"));
     }
-    if (impl_->executed.size() + impl_->pending.size() >= max_commands) {
+    if (!impl_->order_room(command)) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
             context + ": session command count limit reached"));
     }
-    impl_->pending.emplace(command.key, command);
+    impl_->queue_order(command);
     impl_->last_submitted.insert_or_assign(command.key.player_id, key);
     return core::Result<void>::success();
 }
@@ -208,10 +256,20 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
         || std::holds_alternative<LandUnloadPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land garrison commands need a land session"));
-    if (impl_->land && session_detail::land_object_route(command.payload)
-        && (command.debug || command.origin == CommandOrigin::seat))
+    if (!impl_->land && std::holds_alternative<ScriptForceWeatherPayload>(command.payload))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land object script orders cannot come from a seat or the debug console"));
+            "a weather change needs a land session"));
+    // WAS-25: the plan pays when it reserves, before the prepaid buy. Only the AI engine sends this order.
+    if (impl_->land && std::holds_alternative<AiReservationDebitPayload>(command.payload)) {
+        const auto* account = impl_->economy.player(command.key.player_id);
+        if (command.debug || command.origin == CommandOrigin::seat || !account || !account->ai)
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                "a land reservation debit requires an AI account and a non-debug engine command"));
+    }
+    if (impl_->land && session_detail::land_object_route(command.payload)
+        && (command.origin == CommandOrigin::seat || (command.debug && !std::holds_alternative<DamagePayload>(command.payload))))
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+            "land object script orders cannot come from a seat, and the debug console gives only kill"));
     const bool local_land_quit = impl_->land && std::holds_alternative<QuitPayload>(command.payload)
         && !command.debug && command.origin == CommandOrigin::ordinary && command.issuing_seat.value == 0
         && session_detail::land_quit_enemy(impl_->setup, impl_->victory, impl_->economy, command.key.player_id);
@@ -226,13 +284,14 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
         && !battle_switch(command.payload)
         && !std::holds_alternative<RevealAllPayload>(command.payload)
         && !std::holds_alternative<ScriptFogRevealPayload>(command.payload)
+        && !std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
         && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<LandGarrisonPayload>(command.payload)
         && !std::holds_alternative<LandUnloadPayload>(command.payload)
         && !std::holds_alternative<AbilityPayload>(command.payload)
         && !std::holds_alternative<AreaAbilityPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land sessions accept move, stop, attack, garrison, unload, reveal-all, script fog reveal, beacon, local human quit, ability, buy, cancel, pad, reinforce and debug money, complete, damage, ceasefire, endbattle and spawn only; attack-move and guard are not supported"));
+            "land sessions accept move, stop, attack, garrison, unload, reveal-all, script fog reveal, beacon, local human quit, ability, buy, cancel, pad, reinforce and debug money, complete, damage, ceasefire, endbattle, kill and spawn only; attack-move and guard are not supported"));
     if (impl_->land) if (const auto* move = std::get_if<MovePayload>(&command.payload); move && (move->append || move->through_hazards || move->final_yaw))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land move does not support waypoints, hazard overrides or a final facing"));
@@ -254,7 +313,7 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
     }
     const auto context = command_context(command.key);
     const auto shape = detail::validate_command_shape(command, impl_->setup.players, context, {},
-        impl_->setup.domain == BattleDomain::land, impl_->setup.story.has_value(), impl_->setup.controllers.has_value());
+        impl_->setup.domain == BattleDomain::land, impl_->setup.controllers.has_value());
     if (!shape) {
         return shape;
     }
@@ -283,6 +342,7 @@ void TacticalSession::set_state_hasher(std::shared_ptr<StateHasher> hasher) noex
 void TacticalSession::set_state_hash_policy(const StateHashPolicy policy) noexcept { impl_->hash_policy = policy; }
 
 StateHashPolicy TacticalSession::state_hash_policy() const noexcept { return impl_->hash_policy; }
+void TacticalSession::set_state_bytes_kept(const bool kept) noexcept { impl_->state_bytes_kept = kept; }
 
 core::Result<void> TacticalSession::submit_reinforcement_search(const PlayerCommand& command,
     const ReinforcementSearch search) {
@@ -481,6 +541,18 @@ std::optional<UnitState> TacticalSession::unit_state(const EntityId unit) const 
         identity.barrage_source, identity.garrison_enabled, identity.controller_seat, identity.control};
 }
 
+TacticalSession::UnitComponents TacticalSession::unit_components(const EntityId unit) const noexcept {
+    const auto found = impl_->handles.find(unit);
+    if (found == impl_->handles.end()) return {};
+    const auto& registry = std::as_const(impl_->registry);
+    const auto* health = registry.try_get<Health>(found->second);
+    const auto* fighting = registry.try_get<Combat>(found->second);
+    const auto* moving = registry.try_get<Motion>(found->second);
+    const auto* able = registry.try_get<Abilities>(found->second);
+    return {health != nullptr ? &health->value : nullptr, fighting != nullptr ? &fighting->value : nullptr,
+        moving != nullptr ? &moving->value : nullptr, able != nullptr ? &able->value : nullptr};
+}
+
 std::vector<std::pair<std::uint64_t, EntityId>> TacticalSession::script_references() const {
     std::vector<std::pair<std::uint64_t, EntityId>> result;
     const auto& registry = std::as_const(impl_->registry);
@@ -516,12 +588,15 @@ std::span<const Squadron> TacticalSession::squadrons() const noexcept { return i
 const FogCells* TacticalSession::fog_cells() const noexcept { return impl_->fog ? &*impl_->fog : nullptr; }
 std::span<const Projectile> TacticalSession::projectiles() const noexcept { return impl_->projectiles; }
 
-bool TacticalSession::request_projectile_explosion(const std::uint64_t id) noexcept {
+bool TacticalSession::request_projectile_explosion(const std::uint64_t id) {
     if (impl_->object_turn_running) return false;
     const auto found = std::lower_bound(impl_->projectiles.begin(), impl_->projectiles.end(), id,
         [](const Projectile& projectile, const std::uint64_t value) { return projectile.id < value; });
     if (found == impl_->projectiles.end() || found->id != id) return false;
-    found->explosion_requested = true;
+    if (found->explosion_requested) return true;
+    auto rows = impl_->projectiles.copy(); // the snapshot holds the old list
+    rows[static_cast<std::size_t>(found - impl_->projectiles.begin())].explosion_requested = true;
+    impl_->projectiles = std::move(rows);
     return true;
 }
 
@@ -555,6 +630,7 @@ std::optional<TacticalSession::ScriptedDamagePreview> TacticalSession::preview_s
         if (rules != nullptr) {
             Hit hit{scripted.amount, no_type_index, false, true, true, scripted.target};
             hit.take_damage_multiplier = live.take_damage_mode;
+            hit.ability_armor = live.ability_armor;
             hit.target_cannot_be_killed = cannot_be_killed;
             if (!apply_hit(preview.profile, *rules, preview.state, hit, impl_->completed_tick)) return std::nullopt;
         } else {
@@ -584,6 +660,7 @@ diagnostics::MemoryCapacity TacticalSession::memory_capacity() const {
     result.vector("sim_gather", "starts", impl_->gather_scratch.starts);
     result.vector("sim_gather", "crafts", impl_->gather_scratch.crafts);
     result.vector("sim_gather", "units", impl_->gather_scratch.units);
+    result.vector("sim_projectiles", "flights", impl_->flight_buffer);
     return result;
 }
 
@@ -624,6 +701,11 @@ std::optional<SquadronState> TacticalSession::squadron_state(const EntityId cont
     return found != impl_->minds.end() ? std::optional(found->second) : std::nullopt;
 }
 
+const SquadronState* TacticalSession::find_squadron_state(const EntityId container) const noexcept {
+    const auto found = impl_->minds.find(container);
+    return found != impl_->minds.end() ? &found->second : nullptr;
+}
+
 std::optional<CombatState> TacticalSession::combat_state(const EntityId unit) const {
     const auto found = impl_->handles.find(unit);
     if (found == impl_->handles.end()) {
@@ -662,6 +744,11 @@ std::vector<CommandKey> paused_frame_keys(const std::set<CommandKey>& ran, const
     std::sort(keys.begin(), keys.end());
     return keys;
 }
+// SAE-10 (#11456): the searched ticks that have run; a replay holds those of its later ticks too.
+std::vector<SearchedTick> searched_before(const std::vector<SearchedTick>& ticks, const std::uint64_t end) {
+    return {ticks.begin(), std::lower_bound(ticks.begin(), ticks.end(), end,
+        [](const SearchedTick& entry, const std::uint64_t value) { return entry.tick < value; })};
+}
 } // namespace
 
 TacticalReplay TacticalSession::record() const {
@@ -670,11 +757,13 @@ TacticalReplay TacticalSession::record() const {
     const bool open = !impl_->paused_frame_ran.empty() && impl_->paused_frame_ran.rbegin()->tick >= impl_->completed_tick;
     TacticalReplay replay{initial_setup(), impl_->completed_tick + (open ? 1U : 0U), impl_->executed, impl_->object_turns_executed};
     replay.paused_frame = paused_frame_keys(impl_->paused_frame_ran, impl_->paused_frame_due);
+    replay.searched_ticks = searched_before(impl_->searched_ticks, impl_->completed_tick);
     return replay;
 }
 
 std::span<const PlayerCommand> TacticalSession::executed_commands() const noexcept { return impl_->executed; }
 
+// One tick's input for other peers. They run the AI and its reinforcement searches themselves, so it leaves searched_ticks out.
 TacticalReplay TacticalSession::record_last_tick() const {
     TacticalReplay replay{initial_setup(), impl_->completed_tick, {}, {}};
     if (impl_->completed_tick == 0) return replay;
@@ -704,6 +793,7 @@ TacticalReplay TacticalSession::record_through_next_tick() const {
     std::sort(replay.commands.begin(), replay.commands.end(),
         [](const PlayerCommand& a, const PlayerCommand& b) { return a.key < b.key; });
     replay.paused_frame = paused_frame_keys(impl_->paused_frame_ran, impl_->paused_frame_due);
+    replay.searched_ticks = searched_before(impl_->searched_ticks, impl_->completed_tick);
     // The uses recorded for the next tick's seam; a provider's own uses exist only once that tick has run.
     for (const auto& [key, record] : impl_->object_turn_pending) {
         if (std::get<0>(key) > impl_->completed_tick) break;

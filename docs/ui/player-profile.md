@@ -41,15 +41,16 @@ format, bump the version.
 | PRF-05 | Tutorials played | list of tutorial names, at most 64, and the entry New Campaign adds when it asks about the tutorial (WGP-72) | none (`tutorial_seen()` false) | debug build |
 | PRF-06 | Network name (the name shown in lobbies) | text, at most 32 characters | empty: follows the player name (`effective_network_name`) | project |
 | PRF-07 | Last scenario map | map name | none | debug build |
+| PRF-08 | Last campaign of the custom-campaign list | the listed entry's definition name, at most 128 characters | none | debug build (WGP-66/67) |
 
 Where the project differs from the retail layout:
 
 - Maps, factions and tutorials are stored by the data's own **name**, not by list index or a fixed
   name set, so a mod that changes the lists does not make the profile point at another entry. A
   name the loaded data no longer has is the screen's to ignore (use its own default).
-- Retail stores the campaign's last internet map too and a password, e-mail address and
-  "remember password" flag for the platform account. Those are not kept: the campaign hand-off is
-  GC's, and the account is the platform's (MNU-30).
+- Retail stores the last internet campaign and map too and a password, e-mail address and
+  "remember password" flag for the platform account. Those are not kept: the
+  account is the platform's (MNU-30).
 - Retail has no separate network name in its own profile object beyond the player name; PRF-06 is
   a project field so the lobby name can differ. It is empty by default, so nothing changes.
 - The volumes, subtitle mode, video, scroll and mouse options, and the keyboard map stay in the
@@ -68,6 +69,7 @@ skirmish.game_type=1
 skirmish.credits=-1
 skirmish.timer_minutes=0
 skirmish.game_name=...
+campaign.last=...
 tutorial.played=<name>      (one line per tutorial)
 ```
 
@@ -86,6 +88,8 @@ An unknown key is dropped with a note, so a newer file loses only what this buil
 | `set_player_name`, `set_network_name`, `set_lobby_colour` | Write one field, cleaned. |
 | `record_skirmish_choices(profile, choices)` | Write back what Start used (map, faction, colour, team per kind; game type, credits, timer, name). |
 | `mark_tutorial_played(profile, name)` | Remember a started tutorial. |
+| `set_last_campaign(profile, name)` | Remember the chosen custom campaign. |
+| `keep_front_end_fields(profile, in_file)` | Before saving a record loaded earlier: take the tutorial list and last campaign from the file. |
 
 ## 5. Call sites for the screens
 
@@ -101,7 +105,9 @@ An unknown key is dropped with a note, so a newer file loses only what this buil
 - **New Campaign** (WGP-72): the front end reads the file when New Campaign is pressed; while `tutorial_seen()` is
   false it adds the entry `tutorial_suggested_entry` ("(suggested)") to the tutorial list, saves the record, and then asks
   the question, so it is asked once per profile whatever the answer. The skirmish setup screen, which holds the record it
-  loaded at startup, takes the tutorial list from the file when it saves.
+  loaded at startup, takes the tutorial list and the last campaign from the file when it saves (`keep_front_end_fields`).
+- **Custom campaign** (MNU-34, WGP-66/67): the front end reads the file when the staging screen opens and selects the
+  remembered entry if the list has it, otherwise no row. Choosing a row saves it at once, also when the player then cancels.
 - A screen that writes the profile keeps the record it loaded and saves it whole: a screen must not
   rebuild a profile from its own fields, or it drops the others.
 

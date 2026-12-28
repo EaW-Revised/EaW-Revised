@@ -177,7 +177,7 @@ struct DayResult {
     // overlay_refused, stale, at_once, queued, drained, late, out_of_order, bills_viewed, billing_direct, billing_view_mismatch,
     // marks_outside_window
     std::array<std::uint64_t, 11> tally{};
-    bool opponents{true};
+    bool opponents{true}, conquest_goals{true};
     bool refusal_floor{true}, strategic_floor{true};
     // Async step 3 exit: the session hash after every tick (index = tick - 1), the digest of every sweep save by "trigger/tick", the tick
     // each of the four sweeps started at, and (EAWR_GCAI_TRACE_COMPONENTS) the hash components of every tick.
@@ -659,7 +659,7 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     // The original has Rebel moving first: 10 hostile steps by tick 6000, the first at tick 428, no conflict yet; Empire and Pirates do
     // not issue one before tick 6000 (the Empire's first is at tick 11072, after the Conquer goal at 10554). Per-run values and the
     // earlier floors (Rebel 12 at 571, measured on one of our own builds): out/gc/ai-floors-original-1125/table.md.
-    // Both opponents must still move and fight by tick 12000 below.
+    // Both opponents must still move and fight in the continued day below.
     if (async) {
         struct FloorBase { const char* name; std::uint64_t hostile, first, conflicts; };
         constexpr std::array<FloorBase, 3> floor_base{{{"Rebel", 10, 428, 0}, {"Empire", 0, 0, 0}, {"Pirates", 0, 0, 0}}};
@@ -693,11 +693,25 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     // goals fire at game tick 10299 (Empire) and 10420 (Rebel), the first hostile fleet step of the Empire follows at 11072, and the
     // first conflicts with each AI as invader (both against the idle human seat) start at tick 11517 / 11544, i.e. 384-385 game s;
     // the first AI-vs-AI conflict is at tick 12184. The starting forces stay put (WGA-496), so neither AI has an exposed target
-    // earlier. The check therefore reads the day continued to 12000 ticks (400 game s), the earliest round figure above the
-    // original's latest first conflict, on the 4-worker day only (the worker counts already compared equal at 6000); every other
-    // check above keeps its 6000-tick bound.
+    // earlier. What the original fixes in time is the start of that goal, so each AI's first conquest goal must start within 300 ticks
+    // of the original's. When the first battle follows is a seeded draw between stock plans: the crush plan ends at once on Normal, and
+    // an attack plan that still has to build a unit only produces it (WGA-39). Measured 2026-12-23 (#11356) on the normal schedule, six
+    // seeds, Empire / Rebel, with the budget cycle of WGA-14/15 and with the one before it:
+    //   seed | goal start    first fight   battles by 18000 | before: goal start   first fight   battles
+    //   1    | 10312 / 10387  11016 / 12251  6 / 4          | 10328 / 10356        11034 / 11031  2 / 5
+    //   2    | 10331 / 10439  11558 / 11118  7 / 7          | 10328 / 10364        11543 / 11043  7 / 4
+    //   3    | 10525 / 10403  11723 / 11318  2 / 2          | 10328 / 10346        11543 / 11025  3 / 2
+    //   4    | 10521 / 10363  11736 / 17508  4 / 2          | 10320 / 10370        11016 / 13855  1 / 2
+    //   5    | 10312 / 10343  11528 / 11019  5 / 5          | 10328 / 10379        11031 / 16895  1 / 2
+    //   6    | 10524 / 10357  11226 / 13886  5 / 2          | 10328 / 10385        12066 / 16788  4 / 2
+    // Both had fought by 12000 on three of six seeds either way, and by 17508 on all, so the fight gets until 18000 (600 game s). The day
+    // ends as soon as both have fought, on the 4-worker day only (the worker counts already compared equal at 6000); every other check
+    // above keeps its 6000-tick bound.
     if (workers == 4) {
-        constexpr std::uint64_t opponents_horizon = 12000;
+        constexpr std::uint64_t opponents_horizon = 18000, goal_window = 300;
+        const std::map<std::string, std::uint64_t> original_goal{{"Empire", 10299}, {"Rebel", 10420}};
+        std::map<gc::PlayerId, std::uint64_t> goal_ticks, fight_ticks;
+        std::uint64_t last{};
         for (std::uint64_t tick = 6001; tick <= opponents_horizon; ++tick) {
             // A battle against the idle human seat gets the ordinary unattended answer, as in the campaign gate.
             static_cast<void>(galactic_campaign_gate::unattended_human_input(*root_owner.game()));
@@ -714,15 +728,29 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
                     if (!count.first) count.first = event.tick;
                 }
             }
+            const auto engine = observed->runtimes.front().engine.lock();
+            if (!engine) throw std::runtime_error("day-run native engine owner expired");
+            for (const auto& row : engine->records())
+                if (row.event == "started" && row.goal == "CONQUER_OPPONENT") goal_ticks.try_emplace(row.player, row.tick);
+            for (const auto& [player, progress] : observed->players) if (progress.attacks) fight_ticks.try_emplace(player, tick);
             if (tick % 600 == 0) std::cout << "synchronized-day opponents progress tick=" << state.completed_tick << std::endl;
+            last = tick;
+            if (std::all_of(observed->players.begin(), observed->players.end(), [&](const auto& row) {
+                    return !original_goal.contains(names[row.first]) || (counts[row.first].hostile && fight_ticks.contains(row.first)); })) break;
         }
-        galactic_campaign_gate::check(root_owner.game()->completed_tick() == opponents_horizon, "the opponents day reaches its exact tick limit");
+        galactic_campaign_gate::check(root_owner.game()->completed_tick() == last, "the opponents day stops on the tick it ended");
         for (const auto& [player, progress] : observed->players) {
             const auto& count = counts[player];
-            std::cout << "SYNC_DAY_OPPONENTS player=" << names[player] << " ticks=" << opponents_horizon << " hostile_moves=" << count.hostile
-                << " first_hostile_tick=" << count.first << " conflicts=" << progress.attacks << std::endl;
-            if (names[player] == "Empire" || names[player] == "Rebel")
-                result.opponents = result.opponents && count.hostile && count.first && progress.attacks;
+            std::cout << "SYNC_DAY_OPPONENTS player=" << names[player] << " ticks=" << last << " hostile_moves=" << count.hostile
+                << " first_hostile_tick=" << count.first << " conflicts=" << progress.attacks << " first_conquest_goal="
+                << (goal_ticks.contains(player) ? goal_ticks.at(player) : 0) << " first_conflict="
+                << (fight_ticks.contains(player) ? fight_ticks.at(player) : 0) << std::endl;
+            const auto original = original_goal.find(names[player]);
+            if (original == original_goal.end()) continue;
+            const auto goal = goal_ticks.find(player);
+            result.conquest_goals = result.conquest_goals && goal != goal_ticks.end() && goal->second + goal_window >= original->second
+                && goal->second <= original->second + goal_window;
+            result.opponents = result.opponents && count.hostile && count.first && progress.attacks;
         }
     }
     return result;
@@ -919,7 +947,7 @@ int run() {
     std::optional<DayResult> first;
     const auto schedule = galactic_campaign_gate::test_schedule();
     const bool full_window = schedule.adopt_delay == schedule.batch_ticks;
-    bool opponents = true, refusal_floor = true, strategic_floor = true;
+    bool opponents = true, conquest_goals = true, refusal_floor = true, strategic_floor = true;
 #ifdef _WIN32
     char* trace_value{}; std::size_t trace_size{};
     const bool trace = !_dupenv_s(&trace_value, &trace_size, "EAWR_GCAI_TRACE_COMPONENTS") && trace_value;
@@ -943,6 +971,7 @@ int run() {
                 "the stock day and its delivery tally are equal on 1/2/4/8 workers (workers " + std::to_string(workers) + ")");
         }
         opponents = opponents && day.opponents;
+        conquest_goals = conquest_goals && day.conquest_goals;
         refusal_floor = refusal_floor && day.refusal_floor;
         strategic_floor = strategic_floor && day.strategic_floor;
     }
@@ -967,7 +996,8 @@ int run() {
             << (full_window ? " stock_galaxy_hash_equal=" : " stock_hash_equal=") << hash_equal
             << " stock_tally_equal=" << (first->tally == stock.tally) << std::endl;
     }
-    galactic_campaign_gate::check(opponents, "both stock opponents produce attributed hostile movement and conflicts by tick 12000 (400 game s)");
+    galactic_campaign_gate::check(conquest_goals, "each stock opponent starts its first conquest goal within 300 ticks of the original");
+    galactic_campaign_gate::check(opponents, "both stock opponents produce attributed hostile movement and conflicts by tick 18000 (600 game s)");
     // Keep the stored allowances strict, but print every worker's strategic evidence before a floor failure.
     galactic_campaign_gate::check(refusal_floor, "W1 floors A: no apply-time refusals beyond the stored base");
     galactic_campaign_gate::check(strategic_floor, "W1 floors A: the async stock day stays within the floors of the stored base");

@@ -142,6 +142,7 @@ int main() {
     }
     std::filesystem::remove_all(scratch);
     run_contracts();
+    behavior_list_contracts();
     tag_trace_contracts();
     retail_value_contracts();
     if (failures == 0) std::cout << "data contracts passed\n";

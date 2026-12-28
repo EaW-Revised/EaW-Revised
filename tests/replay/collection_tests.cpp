@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -220,6 +221,8 @@ void test_planned_update_equals_serial() {
     };
     CollectionTrees serial;
     CollectionTrees planned;
+    CollectionTrees committed, spare; // staged and committed as the session does, on the memory of the replaced trees
+    std::size_t reused = 0;
     CollectionTrees unpaired; // handed a change list of the wrong length: it must fall back to the serial update
     std::vector<CollectionTrees::Member> members;
     std::uint64_t counts[3] = {0, 0, 0};
@@ -249,9 +252,27 @@ void test_planned_update_equals_serial() {
         for (const auto change : changes) ++counts[static_cast<std::size_t>(change)];
         planned.update(members, changes, frame);
         unpaired.update(members, std::span<const CollectionTrees::Change>{}, frame);
+        std::vector<std::uint8_t> committed_before, committed_after;
+        committed.append_state(committed_before);
+        if (frame % 7 == 0) { // a tick that fails after its update: the committed trees stay as they were
+            auto failed = committed;
+            failed.update(members, changes, frame, &spare);
+        }
+        auto staged = committed;
+        std::map<tactical::PlayerId, const CollectionTree*> old;
+        for (const auto& [owner, tree] : spare.state_trees()) old[owner] = tree.get();
+        staged.update(members, changes, frame, &spare);
+        for (const auto& [owner, tree] : staged.state_trees()) reused += old.contains(owner) && old[owner] == tree.get();
+        expect(spare.state_trees().empty(), "the spare is used up by one update");
+        committed.append_state(committed_after);
+        expect(committed_after == committed_before, "a staged update leaves the committed trees' bytes at frame " + std::to_string(frame));
+        spare = std::exchange(committed, std::move(staged));
         std::vector<std::uint8_t> serial_bytes, planned_bytes;
         serial.append_state(serial_bytes);
         planned.append_state(planned_bytes);
+        std::vector<std::uint8_t> committed_bytes;
+        committed.append_state(committed_bytes);
+        expect(serial_bytes == committed_bytes, "a copy on a replaced tree's memory leaves the serial trees' bytes at frame " + std::to_string(frame));
         std::vector<std::uint8_t> unpaired_bytes;
         unpaired.append_state(unpaired_bytes);
         expect(serial_bytes == unpaired_bytes, "an unpaired change list falls back to the serial update at frame " + std::to_string(frame));
@@ -259,8 +280,11 @@ void test_planned_update_equals_serial() {
         for (tactical::PlayerId owner = 1; owner <= 3; ++owner) {
             expect(serial.collect(owner, everywhere()) == planned.collect(owner, everywhere()),
                 "planned update keeps the candidate order of owner " + std::to_string(owner) + " at frame " + std::to_string(frame));
+            expect(serial.collect(owner, everywhere()) == committed.collect(owner, everywhere()),
+                "a reused tree keeps the candidate order of owner " + std::to_string(owner) + " at frame " + std::to_string(frame));
         }
     }
+    expect(reused > 90, "a player's changed tree is copied into the tree replaced one tick earlier");
     // The scenario exercises all three outcomes, and unchanged members dominate the classified work.
     expect(counts[0] > 0 && counts[1] > 0 && counts[2] > 0, "the randomized frames hit none, enter and moved");
 }

@@ -126,4 +126,13 @@ struct CardLayout {
 [[nodiscard]] std::optional<std::vector<sim::EntityId>> card_click(const CardLayout& layout,
     std::span<const CardUnit> units, std::size_t slot, bool shift, std::span<const sim::EntityId> selection);
 
+// LC-98: a garrison host's occupants follow the host's card, from the next column on, two to a column
+// (top first), in the order given, while slots last, framed as one group. `display` gains one entry per card drawn.
+void add_passenger_cards(CardLayout& layout, std::vector<CardUnit>& display,
+    std::span<const CardUnit> passengers, std::size_t slots, std::int32_t max_bar_level = 10);
+
+// The occupant whose card is at `slot`, if that card is a passenger card.
+[[nodiscard]] std::optional<sim::EntityId> passenger_click(const CardLayout& layout,
+    std::span<const CardUnit> display, std::size_t slot) noexcept;
+
 } // namespace eawr::presentation::ui

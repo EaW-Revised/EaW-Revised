@@ -121,8 +121,10 @@ void encode_fleet(std::vector<std::uint8_t>& bytes, const Fleet& fleet) {
         put_u64(bytes, member.id);
         put_u64(bytes, member.type); put_u8(bytes, member.pathfinder ? 1 : 0);
     }
-    put_u8(bytes, fleet.raid_destination ? 1 : 0);
+    // Bit 0: a raid destination follows; bit 1: a retreat count follows (absent while zero).
+    put_u8(bytes, static_cast<std::uint8_t>((fleet.raid_destination ? 1 : 0) | (fleet.retreats ? 2 : 0)));
     if (fleet.raid_destination) put_u64(bytes, *fleet.raid_destination);
+    if (fleet.retreats) put_u32(bytes, fleet.retreats);
 }
 
 void encode_fleet_control(std::vector<std::uint8_t>& bytes, const FleetControlSetup& control,

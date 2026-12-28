@@ -61,7 +61,7 @@ destinations inside occupied space.
 - Inputs: the move (opcode 2), face (opcode 5, the Lua `Turn_To_Face`) and stop (opcode 1)
   orders of the unit's owner; attack, attack-move and guard orders plan through
   [space orders](space-orders.md) (attack approach, attack-move and guard). A move naming two or more tracked ships is a group move (FM-01).
-  The Lua host resolves an object or position to its current point when issuing `Turn_To_Face`, then stages the
+  The Lua host resolves an object, AI target, TaskForce or position (EX-51) to its current point when issuing `Turn_To_Face`, then stages the
   existing face command through the ordered replay queue. It returns no value; completion-blocking status is not hosted.
 - Outputs: each unit's position and rotation per completed tick, in the state and the
   snapshot transform.
@@ -77,7 +77,16 @@ destinations inside occupied space.
   `OverrideDeceleration` and `Max_Rate_Of_Turn` are its XML values times
   `Object_Max_Speed_Multiplier_Space` (1.2): the corvette's 3.1, 0.05, 0.05 and 1.25 become
   3.72 units per frame, 0.06 per frame squared and 1.5 degrees per frame (recording: S-10 and
-  S-12 show exactly these). A missing acceleration or deceleration is the maximum speed. The
+  S-12 show exactly these). A missing acceleration or deceleration is the maximum speed. A
+  type with a space locomotor that omits `Max_Speed` or `Max_Rate_Of_Turn` keeps the object
+  type default, 0.25 or 2.3 before the multiplier (debug build object type defaults:
+  [LSL-02](loader-strictness-land.md) for both, WGC-04 for the speed); an authored 0 stays 0.
+  Land and space types are one kind of object type with one set of defaults: the same list
+  ([land content adapter](land-content-adapter.md) LR6-22) has the speed, roll rate, bank angle and
+  strafe distance that WMV-44, BK-01 and FA-01 give for space. No recording of a space unit
+  without a rate of turn exists. Retail
+  has no lowest speed; the remake raises one below 1/128 units per frame to 1/128 with a load
+  note (EAWR-LOAD-0155), a numeric limit only. The
   turn-in-place slowdown is `TurnInPlaceSlowdownCorvette` (2), `-Frigate` (3) or `-Capital`
   (4) by `Space_Layer`. The arc angle is 360 / `MaxRotationsSpace` (15 degrees); the
   expansion distance is `XYExpansionDistanceSpace` (300).
@@ -156,7 +165,9 @@ destinations inside occupied space.
   between the nodes. A constant-speed straight leg is a straight line at that speed; an
   acceleration leg is exact constant acceleration; an arc bends slightly off the circle
   between its nodes (S-12's yaw changes by 1.5061, 1.5020, ... 1.5065 degrees per frame over
-  each arc). The remake evaluates the curve exactly and rounds once.
+  each arc). The remake evaluates the curve exactly and rounds once. To stay in the exact range
+  it cuts a constant-speed straight leg of more than 2^24 frames into equal parts on the same
+  line at the same speed; no stock ship flies a leg that long.
 - **MV-31** (research E70-01; recordings) A following unit faces along the curve's velocity,
   with a level heading (no pitch; the bank roll of BK-01 to BK-05 turns the ship about that
   heading and never changes it), while it moves faster than 0.0001 units per

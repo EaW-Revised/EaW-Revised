@@ -265,7 +265,8 @@ core::Result<bool> menu_affordable(Fixed price, Fixed credits) {
     return core::Result<bool>::success(price <= integer.value());
 }
 core::Result<Outcome> sabotage(Fixture& w, const Sabotage& choice, SabotageRoute route) {
-    if (choice.price < Fixed{}) return core::Result<Outcome>::success(refused(Refusal::cost));
+    // WGCH-77: the direct route's price for a structure without one is -1, and it goes through.
+    if (choice.price < Fixed{} && route != SabotageRoute::direct_ai) return core::Result<Outcome>::success(refused(Refusal::cost));
     auto* p = find(w.planets, choice.planet); if (!p || !p->planetary) return core::Result<Outcome>::success(refused(Refusal::planet));
     const bool free = route == SabotageRoute::free_script;
     auto* actor = free ? nullptr : find(w.objects, choice.actor);
@@ -285,7 +286,7 @@ core::Result<Outcome> sabotage(Fixture& w, const Sabotage& choice, SabotageRoute
     if (s->removal_accepts) s->present = false;
     emit(r, ground ? Effect::reevaluate_ground : Effect::reevaluate_space, p->id, actor ? actor->owner : 0);
     if (!s->removal_accepts) { r.refusal = Refusal::removal; return core::Result<Outcome>::success(r); }
-    emit(r, Effect::sabotage_story, s->id, actor ? actor->owner : 0);
+    if (route != SabotageRoute::direct_ai) emit(r, Effect::sabotage_story, s->id, actor ? actor->owner : 0); // WST-113
     if (route == SabotageRoute::prepared) {
         player->base.player.credits = balance; emit(r, Effect::debit, actor->id, actor->owner, 0, choice.price);
         if (choice.absence >= Fixed{}) schedule(r, *actor, choice.absence, false);
@@ -319,8 +320,8 @@ core::Result<Outcome> sabotage_ai(Fixture& w, Id actor_id, Id planet_id, Fixed f
         return core::Result<Outcome>::success(legacy_sabotage_capture(w, actor_id, planet_id));
     std::vector<Sabotage> options;
     for (const auto* layer : {&p->ground, &p->space}) for (const auto& s : *layer) {
-        if (!s.present || s.deletion_pending || s.cost < one) continue;
-        auto price = sabotage_price(s.cost, factor, p->sabotage_count);
+        if (!s.present || s.deletion_pending) continue;
+        auto price = s.cost < one ? core::Result<Fixed>::success(Fixed::from_raw(-one.raw())) : sabotage_price(s.cost, factor, p->sabotage_count);
         if (!price) return core::Result<Outcome>::failure(price.error());
         if (price.value() <= player->base.player.credits) options.push_back({actor_id, planet_id, s.id, price.value(), {}});
     }

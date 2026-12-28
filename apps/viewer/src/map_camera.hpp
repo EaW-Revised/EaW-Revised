@@ -1,5 +1,6 @@
 #pragma once
 
+#include "battle_view_hints.hpp"
 #include "camera_input.hpp"
 #include "eawr/presentation/camera/constants_source.hpp"
 #include "eawr/presentation/camera/controller.hpp"
@@ -37,8 +38,6 @@ struct MapCameraConfig final {
     float target_height{};
     float zoom{};
     float yaw_degrees{};
-    // CAMIN-FOV-1: a loaded battle's field of view (a saved one, degrees); 0 keeps the camera's Fov_Default.
-    float field_of_view{};
     std::uint32_t version{1};
     presentation::camera::Mode mode{presentation::camera::Mode::land};
     // Optional `<constant_overrides schema="eawr-map-camera-overrides"
@@ -57,6 +56,14 @@ struct MapCameraConfig final {
     // after owner_overview_clicks of Space_Mode's own count. FoC's XML value
     // stays in force for configs without it and for land.
     bool halve_overview_clicks{};
+    // BVS-04: the view a loaded battle was saved with. The camera starts there; its resets still go back to the opening above.
+    struct RestoredView final {
+        std::array<float, 3> target{}; // render basis
+        float zoom{};
+        float yaw_degrees{};
+        float field_of_view{}; // CAMIN-FOV-1, degrees; 0 keeps the camera's Fov_Default
+    };
+    std::optional<RestoredView> restored{};
 };
 
 // Project deviation (owner, #348, not retail): a project ratio, not a copied
@@ -304,6 +311,13 @@ public:
     }
     [[nodiscard]] const presentation::camera::BoundedTacticalController& controller() const noexcept {
         return *controller_;
+    }
+    // BVS-01/04: the pose a battle save keeps: the controller's own, at the zoom and field of view it is easing to, also
+    // while a cinematic or the overview draws over it. Empty while inactive.
+    [[nodiscard]] std::optional<BattleSaveCamera> save_view() const {
+        if (!controller_) return std::nullopt;
+        return BattleSaveCamera{controller_->pivot(), controller_->target_zoom(), controller_->yaw_degrees(),
+                                controller_->target_fov_degrees()};
     }
     [[nodiscard]] const camera_input::Adapter& adapter() const noexcept { return adapter_; }
     [[nodiscard]] bool cinematic_key(const camera_input::RawEvent& event, camera_input::Action action) const noexcept {

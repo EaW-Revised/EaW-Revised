@@ -37,8 +37,8 @@ can increase the scheduling reserve; native requested remains metadata-based.
 Stable draw slots and the PS-35 affine mask use each admitted emitter reserve
 as denominator. Retirement returns that emitter's slot without replacing its
 oldest live particle. Requested/spawned/dropped counters expose exhaustion.
-Particle, free-slot, event and child-instance storage is reserved at construction;
-steady root/trail/death updates do not allocate. Stable sorted particle IDs permit
+Particle, free-slot, event and child-instance storage is reserved at construction
+(for map effects only what can live at once, see below); steady root/trail/death updates do not allocate. Stable sorted particle IDs permit
 parent lookup without rebuilding allocating hash tables each update. The retained
 65536 child-instance limit is a separate project work budget, not a native ceiling.
 
@@ -59,6 +59,71 @@ multiplication, host-budget partitioning, retirement and allocation-free depende
 updates. Caller sizing helpers remain conservative automatic budget recommendations;
 they no longer determine which emitter may consume another emitter's space.
 
+## Effects attached to the objects of a land map
+
+A land map reserves for each attached effect what the effect's data asks for:
+the sum of `requested` over its emitters (rate, lifetime, burst count, parents
+and bound vertices, with the scheduling step above). There is no minimum per
+effect and no fixed total, so a light that keeps one particle alive reserves two.
+The map's own particle placements share `--eawr-map-particle-capacity` (8192) and
+each grows to its own request. Before this, every effect reserved at least 256 of
+a total of 8192, which left at most 32 points of a map; the rest were dropped
+without a message.
+
+PS-18 bounds one emitter and PS-20 found no scene-wide limit in the original
+(U05, unverified), so the two limits that remain are project protection against
+absurd or hostile data, not original behaviour:
+
+| Limit | When it is reached | Load note tag (`EAWR-LOAD-1242`) |
+|---|---|---|
+| 65536 particles for one effect | the effect is drawn with that many, shared between its emitters | `particle-limit`, or `placement-limit` for the map's own particle placements |
+| 1048576 particles for one map | a point that no longer fits is left out; smaller ones after it may still fit | `particle-budget` |
+
+The heaviest land map surveyed (the base game and twelve mods) asks for 778477
+particles, the largest single effect for 29975. An explicit
+`--eawr-map-attached-capacity` or `--eawr-map-particle-capacity` stays a hard
+control, and points it turns away are reported in the same way.
+
+Three more tags of the same note name losses that have nothing to do with a limit:
+`unprepared` (the effect cannot be prepared, or none of its emitters can be drawn),
+`incomplete` (drawn without some of its emitters) and `missing-model` (an object of
+a live battle whose model is not in the data, which may or may not be an effect).
+A point left out as `unprepared` keeps its share of the map's limit.
+
+The limits count the particles of every emitter, parents and children alike. Their
+bookkeeping (events and child records of linked emitters) comes on top in proportion.
+
+The reserve is a limit, not the memory taken. Its formula treats every burst as one
+that repeats for ever, so an emitter with a single burst of four long-lived sparks
+that leave trails reserves over ten thousand particles and can never have more than
+a few hundred. The effects of a map therefore take memory for `stored`: the same
+products with the number of bursts counted where it is limited (project policy).
+Admission, slots and the PS-35 mask use `reserved` as before, so the particles are
+the same. Should more live at once than `stored` says (children that outlive many
+short-lived parents), the storage grows by half, up to the reserve, inside
+the birth that needs it. If there is no memory for that, the births are turned away
+as at the full reserve. The draw buffers grow in the same steps before a frame is
+built; without memory the effect shows its last complete frame and tries again in
+the next one. Effects of units and of the battle take their full reserve,
+because their memory budget is counted from it.
+
+Space maps keep their sizing (at least 256 per effect, 131072 per map): their
+ambient fields were matched with it, and another reserve changes which particles
+are born.
+
+An effect out of view keeps PS-38: it saves its time up below 0.1 seconds and
+builds nothing for the renderer. No distance rule was found in the original
+(PS-41, unverified), so distance alone changes nothing.
+
+The effects of a map all start in the same moment, so out of view they would all
+reach that limit in the same 30 Hz sample, one in three. In a view on the
+real-time clock the registry therefore spreads them (project rule, DEV-62): the
+first step of an effect out of view comes one, two or three samples in, by its
+handle, and every later one after the usual 0.1 seconds. Each sample then steps a
+third of the hidden effects. No effect saves more time than before, and one that
+comes into view still steps with all its saved time. Captures count frames
+instead of time and keep the unspread timing, as do the effects of units and of
+the battle.
 
 ## Effect admission and reusable ownership (legacy EAWR-4722)
 

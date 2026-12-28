@@ -128,7 +128,7 @@ struct OnlineLobbyGameSource::Impl {
             admitted = false; chat_sequence = 0;
             std::lock_guard lock(mutex); active_name.clear(); players.clear(); incoming.clear(); sends.clear(); changed = true;
         };
-        // Applies a menu page: lines newer than the last one shown (a reopened channel replays its recent lines), then the roster.
+        // Applies a menu page: lines newer than the last one seen, then the roster.
         auto menu_apply = [&](const OnlineMenuPage& page) {
             std::lock_guard lock(mutex);
             for (const auto& line : page.lines) {
@@ -243,7 +243,9 @@ struct OnlineLobbyGameSource::Impl {
                     auto result = service->menu_enter(want);
                     if (result) {
                         menu_connected = true; menu_name = want; menu_retry = std::chrono::seconds(5);
-                        if (result.value().through < menu_seen) menu_seen = 0; // the service restarted
+                        // #5358: the reply carries the service's recent lines, said while this player was not connected (a restarted
+                        // service counts from the start again). Only what is said from here on is shown.
+                        menu_seen = result.value().through;
                         menu_apply(result.value());
                         std::lock_guard lock(mutex); menu = OnlineMenuState::active;
                         menu_poll_schedule.received(Clock::now());

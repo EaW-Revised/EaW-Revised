@@ -16,8 +16,11 @@ using eawr::net::TransferPacer;
 using eawr::net::TransferPacerConfig;
 
 int failures = 0;
+// Every link contract runs twice. false: the caller meters its chunks at the pacer's rate. true: as in the real transfer, the
+// caller hands over a whole window and the transport's own queue leaves at the pinned rate (a little under it: packet headers).
+bool queueing_transport = false;
 void expect(bool value, const std::string& message) {
-    if (!value) { ++failures; std::cerr << "FAIL: " << message << '\n'; }
+    if (!value) { ++failures; std::cerr << "FAIL: " << message << (queueing_transport ? " [queueing transport]" : "") << '\n'; }
 }
 
 constexpr std::uint64_t chunk = 64U * 1024U;
@@ -34,6 +37,8 @@ struct Scenario {
     std::uint64_t probe_ms{};          // record the first receiver's rate at this time (0: off)
     std::uint64_t step_at_ms{};        // the one-way delay changes to `one_way_after_ms` at this time (0: never)
     std::uint64_t one_way_after_ms{};
+    bool report_queue{true};           // queueing transport: the pacer hears what is still queued
+    std::uint64_t finish_bytes{};      // record when the first receiver has acknowledged this much (0: off)
 };
 
 struct Outcome {
@@ -44,6 +49,7 @@ struct Outcome {
     std::uint32_t probed_rate{};
     std::uint32_t max_rate_seen{};
     std::uint64_t final_min_rtt{}, final_window{}, late_window{};   // late_window: the largest window in the last 10 s
+    std::uint64_t finished_ms{};
 };
 
 struct Receiver {
@@ -52,6 +58,9 @@ struct Receiver {
     std::uint64_t sent{}, acked{}, measured{};
     double tokens{};
     std::deque<std::pair<std::uint64_t, std::uint64_t>> acks;   // due ms, end offset
+    std::deque<std::uint64_t> waiting;                          // queueing transport: chunks that have not left, end offsets
+    double left{};                                              // queueing transport: bytes that have left
+    void report_queue(std::uint64_t now) { pacer.on_queue(sent - static_cast<std::uint64_t>(left), now); }
 };
 struct Queued { unsigned owner; std::uint64_t end; };
 
@@ -68,6 +77,17 @@ Outcome run(const Scenario& scenario) {
         if (scenario.drop_at_ms && t >= scenario.drop_at_ms) capacity = scenario.drop_to;
         for (unsigned i = 0; i < receivers.size(); ++i) {
             auto& r = receivers[i];
+            if (queueing_transport) {
+                while (r.sent - r.acked < r.pacer.window_bytes()) {
+                    r.sent += chunk; r.pacer.on_send(r.sent, t); r.waiting.push_back(r.sent);
+                }
+                r.left = std::min(r.left + 0.96 * static_cast<double>(r.pacer.rate()) / 1000.0, static_cast<double>(r.sent));
+                while (!r.waiting.empty() && static_cast<double>(r.waiting.front()) <= r.left) {
+                    queue.push_back({i, r.waiting.front()}); queued_bytes += chunk; r.waiting.pop_front();
+                }
+                if (scenario.report_queue && t % 5 == 0) r.report_queue(t);
+                continue;
+            }
             r.tokens = std::min(r.tokens + static_cast<double>(r.pacer.rate()) / 1000.0, 2.0 * static_cast<double>(chunk));
             while (r.tokens >= static_cast<double>(chunk) && r.sent - r.acked + chunk <= r.pacer.window_bytes()) {
                 r.sent += chunk; r.tokens -= static_cast<double>(chunk);
@@ -88,12 +108,14 @@ Outcome run(const Scenario& scenario) {
         for (auto& r : receivers) {
             while (!r.acks.empty() && r.acks.front().first <= t) {
                 r.acked = r.acks.front().second; r.acks.pop_front();
+                if (queueing_transport && scenario.report_queue) r.report_queue(t);
                 r.pacer.on_ack(r.acked, t);
             }
             if (t % 50 == 0) r.pacer.on_tick(t);
             outcome.max_rate_seen = std::max(outcome.max_rate_seen, r.pacer.rate());
         }
         if (t >= measure_from) outcome.late_window = std::max(outcome.late_window, receivers[0].pacer.window_bytes());
+        if (scenario.finish_bytes && !outcome.finished_ms && receivers[0].acked >= scenario.finish_bytes) outcome.finished_ms = t;
         if (scenario.probe_ms && t == scenario.probe_ms) outcome.probed_rate = receivers[0].pacer.rate();
     }
     outcome.final_min_rtt = receivers[0].pacer.min_rtt_ms(); outcome.final_window = receivers[0].pacer.window_bytes();
@@ -105,7 +127,7 @@ Outcome run(const Scenario& scenario) {
     std::cout << scenario.name << ": capacity=" << static_cast<std::uint64_t>(scenario.capacity) << " receivers=" << scenario.receivers
               << " total_goodput=" << static_cast<std::uint64_t>(outcome.total) << " max_queue=" << outcome.max_queue << " rates=";
     for (const auto rate : outcome.rate) std::cout << rate << ' ';
-    std::cout << '\n';
+    std::cout << "min_rtt=" << outcome.final_min_rtt << " finished_ms=" << outcome.finished_ms << (queueing_transport ? " queueing" : " metered") << '\n';
     return outcome;
 }
 
@@ -160,6 +182,18 @@ void shared_uplink() {
     expect(wide.total >= 0.7 * 250'000 && wide.total <= 250'000 * 1.01, "7 receivers on 2 Mbit: no collapse");
     for (const auto g : wide.goodput) expect(g >= 0.25 * (250'000 / 7.0) && g <= 3.0 * (250'000 / 7.0), "7 receivers on 2 Mbit: nobody starved");
     expect(wide.max_queue <= 7 * (TransferPacerConfig{}.min_window_bytes + 2 * chunk), "7 receivers on 2 Mbit: the standing queue is bounded by their windows");
+}
+
+// #11186: a 13 MB save over 20 Mbit / 80 ms through a queueing transport. Without the queue report the round trip holds the
+// sender's own window, the rate never leaves its 512 KiB/s start and the save needs about 26 s.
+void save_time() {
+    Scenario save{"13MB-20Mbit-80ms", 2'500'000, 40};
+    save.finish_bytes = 13'000'000;
+    const auto timed = run(save);
+    expect(timed.finished_ms && timed.finished_ms <= 9000, "a 13 MB save uses the 20 Mbit link");
+    save.name = "13MB-20Mbit-80ms-no-report"; save.report_queue = false;
+    const auto blind = run(save);
+    expect(blind.finished_ms >= 20000, "control: without the queue report the model shows the slow transfer");
 }
 
 // The pair (min, max) is changed in a direction-aware order so min <= max holds after every single write.
@@ -219,6 +253,20 @@ void unit_rules() {
         for (std::uint64_t t = 1700; t < 20000; t += 50) pacer.on_tick(t);
         expect(pacer.rate() == TransferPacerConfig{}.base_rate, "a long silence settles at the base rate");
     }
+    // The round trip starts when a chunk leaves the transport's queue, and a chunk that has left keeps its time when lost data
+    // is queued again behind it.
+    {
+        TransferPacer pacer(512U * 1024U);
+        pacer.on_send(chunk, 0); pacer.on_send(2 * chunk, 0);
+        pacer.on_queue(2 * chunk, 0);
+        pacer.on_queue(chunk, 100);
+        pacer.on_queue(chunk + 5000, 150);
+        pacer.on_ack(chunk, 180);
+        expect(pacer.min_rtt_ms() == 80, "the round trip runs from the departure, not from the hand-over or the resend");
+        pacer.on_queue(0, 230);
+        pacer.on_ack(2 * chunk, 330);
+        expect(pacer.min_rtt_ms() == 80 && pacer.srtt_ms() == (80 * 7 + 100) / 8, "the second chunk is timed from its own departure");
+    }
     // The window follows rate x smoothed round trip, between 2 MiB and the hard cap.
     {
         TransferPacer pacer(8U * 1024U * 1024U);
@@ -228,10 +276,56 @@ void unit_rules() {
             "a fast, long link gets a larger window, never above the cap");
     }
 }
+// #11982: the pacer for a running match reads the network's counters only.
+void match_rules() {
+    using eawr::net::MatchTransferPacer;
+    constexpr std::uint32_t start = 512U * 1024U;
+    // Everything arrives and the ping stays: the rate climbs to the maximum and never passes it.
+    {
+        MatchTransferPacer pacer(start);
+        double delivered = 0;
+        for (std::uint64_t now = 0; now <= 60000; now += 100) {
+            pacer.observe({static_cast<std::uint64_t>(delivered), 1000000, 20000, 20}, now);
+            delivered += static_cast<double>(pacer.rate()) / 10.0;
+        }
+        expect(pacer.rate() == TransferPacerConfig{}.max_rate, "a free link is used up to the maximum");
+        // A pause of the source itself, longer than any stall limit, changes nothing.
+        const auto before = pacer.rate();
+        pacer.observe({static_cast<std::uint64_t>(delivered), 0, 0, 20}, 70000);
+        expect(pacer.rate() == before, "a pause of the sender is not a silent link");
+        pacer.observe({static_cast<std::uint64_t>(delivered), 1000000, 0, 20}, 75000);
+        expect(pacer.rate() == before, "one late service with data waiting is not a silent link either");
+    }
+    // A link that really is silent while the sender services it.
+    {
+        MatchTransferPacer pacer(start);
+        for (std::uint64_t now = 0; now <= 1700; now += 100) pacer.observe({5000, 1000000, 20000, 20}, now);
+        expect(pacer.rate() < start, "a silent link lowers the rate");
+        for (std::uint64_t now = 1800; now <= 30000; now += 100) pacer.observe({5000, 1000000, 20000, 20}, now);
+        expect(pacer.rate() == TransferPacerConfig{}.base_rate, "a long silence settles at the base rate");
+    }
+    // A queue on the path: 80% of what arrives, although the game's replies are not known at all.
+    {
+        MatchTransferPacer pacer(start);
+        double delivered = 0;
+        for (std::uint64_t now = 0; now < 300; now += 50) { pacer.observe({static_cast<std::uint64_t>(delivered), 1000000, 20000, 20}, now); delivered += 20000; }
+        bool cut = false;
+        for (std::uint64_t now = 300; now < 600 && !cut; now += 50) {
+            cut = pacer.observe({static_cast<std::uint64_t>(delivered), 1000000, 20000, 40}, now) && pacer.last_action() == PacerAction::cut;
+            delivered += 20000;
+        }
+        expect(cut && pacer.rate() >= 300000 && pacer.rate() <= 330000, "a queue on the path takes the rate to 80% of the measured rate");
+    }
+}
 } // namespace
 
 int main() {
-    unit_rules(); send_rate_write_order(); single_links(); long_paths(); capacity_drop(); shared_uplink();
+    unit_rules(); match_rules(); send_rate_write_order();
+    for (const bool queueing : {false, true}) {
+        queueing_transport = queueing;
+        single_links(); long_paths(); capacity_drop(); shared_uplink();
+    }
+    save_time();
     if (failures) { std::cerr << failures << " pacer check(s) failed\n"; return 1; }
     std::cout << "transfer pacer contracts passed\n";
     return 0;

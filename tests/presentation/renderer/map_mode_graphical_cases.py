@@ -110,6 +110,67 @@ class MapModeGraphicalCases:
                     self.assertEqual(report["water"]["terrain_tracks_drawn"], count - water_count)
 
 
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT"),
+        "set EAWR_GODOT_VIEWER_RUNTIME_TEST and EAWR_EAW_GAME_ROOT for the ice and lava views")
+    def test_ice_and_lava_have_the_original_colours_by_default(self):
+        """LWD-21, LWD-22: the mean colour of a patch, against the original at the same place and light. A program that is refused
+        falls back to the even sheet, whose colours are far outside (136, 141, 215 for this ice, 144, 28, 2 for this lava)."""
+        views = {
+            # map, camera target, family, patch in the 1280 x 720 picture, the original's mean, tolerance
+            "ice": ("_land_planet_ilum_02", "2600,250", 3, (500, 150, 1200, 400), (183, 205, 212), 12),
+            "lava": ("_land_planet_mustafar_01", "4100,1850", 2, (560, 200, 1120, 340), (184, 39, 1), 20),
+        }
+        with tempfile.TemporaryDirectory(prefix="eawr-map-ice-lava-") as temporary:
+            for name, (map_name, target, family, box, original, tolerance) in views.items():
+                with self.subTest(name):
+                    capture = pathlib.Path(temporary) / f"{name}.png"
+                    report = self._run(pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]), f"data/art/maps/{map_name}.ted",
+                                       pathlib.Path(temporary) / f"{name}.json",
+                                       ("--eawr-map-view", "tactical", "--eawr-map-target", target, "--eawr-map-zoom", "1",
+                                        "--eawr-environment", "map", "--eawr-environment-record", "1", "--eawr-lighting", "sh",
+                                        "--eawr-map-water-time", "10", "--eawr-capture", str(capture)),
+                                       allowed_failure="no drawn placement projects into the capture")
+                    self.assertEqual(report["water"]["plane_family"], family)
+                    self.assertEqual(report["water"]["plane_look"], "0", report["water"]["cause"])
+                    image = Image.open(capture).convert("RGB")
+                    self.assertEqual(image.size, (1280, 720))
+                    patch = image.crop(box).tobytes()
+                    mean = [sum(patch[channel::3]) / (len(patch) // 3) for channel in range(3)]
+                    for channel in range(3):
+                        self.assertAlmostEqual(mean[channel], original[channel], delta=tolerance, msg=f"{name}: {mean}")
+
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT"),
+        "set EAWR_GODOT_VIEWER_RUNTIME_TEST and EAWR_EAW_GAME_ROOT for the holes in the ground")
+    def test_holes_in_the_ground_show_the_sky(self):
+        """LWD-24: the orange sky stands in the holes of the two cloud cities. The water plane of the second lies below them and
+        is never seen: neither today's sheet nor the clear plane of step 1, which writes depth, may hide the sky (LSD-09)."""
+        views = {
+            # map, camera target, water, places in the 1280 x 720 picture
+            "bespin": ("_land_planet_bespin_01", "2600,3200", "standard", ((1100, 560), (1200, 660))),
+            "cloud city": ("um07_cloud_city_conflict", "1110,1140", "standard", ((416, 524), (860, 524))),
+            "cloud city, step 1": ("um07_cloud_city_conflict", "1110,1140", "1", ((416, 524), (860, 524))),
+        }
+        with tempfile.TemporaryDirectory(prefix="eawr-map-holes-") as temporary:
+            for name, (map_name, target, water, places) in views.items():
+                with self.subTest(name):
+                    capture = pathlib.Path(temporary) / f"{name}.png"
+                    # The viewer's own check of the ground's light finds too little ground beside a hole.
+                    self._run(pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]), f"data/art/maps/{map_name}.ted",
+                              pathlib.Path(temporary) / f"{name}.json",
+                              ("--eawr-map-view", "tactical", "--eawr-map-target", target, "--eawr-map-zoom", "1",
+                               "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-map-water", water,
+                               "--eawr-map-water-time", "10", "--eawr-capture", str(capture)),
+                              allowed_failure="sh and hemisphere terrain shading is degenerate or identical")
+                    image = Image.open(capture).convert("RGB")
+                    for x, y in places:
+                        patch = image.crop((x - 6, y - 6, x + 6, y + 6)).tobytes()
+                        red, green, blue = (sum(patch[channel::3]) / 144 for channel in range(3))
+                        self.assertGreater(red, 170, f"{name} at {x},{y}: {red, green, blue}")
+                        self.assertGreater(red - blue, 90, f"{name} at {x},{y}: {red, green, blue}")
+
+
     @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
                          "set EAWR_GODOT_VIEWER_RUNTIME_TEST for graphical MapMode checks")
     def test_water_capture_time_rejects_nonfinite_input(self):
@@ -325,6 +386,30 @@ class MapModeGraphicalCases:
             self.assertNotEqual(captures[0], captures[2])
 
 
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT")
+        and Image, "set the graphical Godot variables and install Pillow")
+    def test_naboo_river_takes_the_map_light(self):
+        # TT-06/TT-07 (#11561): the river texture is grey-blue; the warm morning light turns it olive-brown. The original
+        # shows red well above blue here, an unlit strip about equal amounts.
+        land = pinned_reference("m1_reference", "land")
+        with tempfile.TemporaryDirectory(prefix="eawr-map-river-light-") as temporary:
+            capture = pathlib.Path(temporary) / "river.png"
+            result = self._run(pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]), land["logical_path"],
+                               pathlib.Path(temporary) / "river.json",
+                               ("--eawr-map-view", "tactical", "--eawr-map-target", "2823,3314",
+                                "--eawr-environment", "map", "--eawr-environment-record", "0",
+                                "--eawr-lighting", "sh", "--eawr-capture", str(capture)))
+            self.assertEqual(result["water"]["rivers_drawn"], 4)
+            image = Image.open(capture).convert("RGB")
+            # The middle of the river at the target, in frame fractions.
+            box = [round(value) for value in (0.505 * image.width, 0.47 * image.height, 0.527 * image.width, 0.51 * image.height)]
+            red, green, blue = (sum(channel.tobytes()) / (channel.width * channel.height)
+                                for channel in image.crop(box).split())
+            self.assertGreater(red, blue + 25.0, (red, green, blue))
+            self.assertGreater(green, blue + 15.0, (red, green, blue))
+
+
     @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
                          "set EAWR_GODOT_VIEWER_RUNTIME_TEST to run the populated map mode")
     def test_synthetic_placements_populate_deterministically(self):
@@ -495,6 +580,11 @@ class MapModeGraphicalCases:
         means = {}
         with tempfile.TemporaryDirectory(prefix="eawr-map-lighting-") as temporary:
             root = scene_fixture.write_fixture_root(pathlib.Path(temporary))
+            # Only a model with a shadow mesh casts: the boxes get one of their own shape.
+            models = root / "GameData" / "Data" / "Art" / "Models"
+            for name in ("eawr_scene_tower.alo", "eawr_scene_depot.alo"):
+                box = scene_fixture.MODELS[name]
+                (models / name).write_bytes(scene_fixture.alo_bytes(box + [("MeshShadowVolume.fx", "", *box[0][2:])]))
             for policy in ("sh", "hemisphere"):
                 report = pathlib.Path(temporary) / f"lit-{policy}.json"
                 result = self._run(root, scene_fixture.MAP_LOGICAL_PATH, report,
@@ -507,6 +597,7 @@ class MapModeGraphicalCases:
                     for index in range(9):
                         self.assertAlmostEqual(lighting["sh_light_all_coefficients"][channel][index],
                                                expected_coefficients[channel][index], places=4)
+                self.assertEqual(lighting["shadows"]["models_without_shadow_mesh"], [])
                 evidence = lighting["shadows"]["evidence"]
                 # Box casters: the translated top face must darken, and the
                 # rest of the flat terrain must not change.
@@ -529,6 +620,25 @@ class MapModeGraphicalCases:
         self.assertAlmostEqual(means["sh"][0], means["hemisphere"][0], places=3)
         self.assertAlmostEqual(means["sh"][1], means["hemisphere"][1], places=3)
         self.assertGreater(abs(means["sh"][0] - means["sh"][1]), 0.01)
+
+
+    @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
+                         "set EAWR_GODOT_VIEWER_RUNTIME_TEST to run the lit map mode")
+    def test_a_model_without_a_shadow_mesh_casts_none(self):
+        """The fixture's towers and depot carry no shadow mesh, its beacon does: only the beacon darkens the ground."""
+        with tempfile.TemporaryDirectory(prefix="eawr-map-casters-") as temporary:
+            root = scene_fixture.write_fixture_root(pathlib.Path(temporary))
+            report = pathlib.Path(temporary) / "casters.json"
+            result = self._run(root, scene_fixture.MAP_LOGICAL_PATH, report,
+                               ("--eawr-populate", "--eawr-lighting", "sh", "--eawr-shadows", "on"))
+        shadows = result["lighting"]["shadows"]
+        self.assertEqual(sorted(path.rsplit("/", 1)[-1] for path in shadows["models_without_shadow_mesh"]),
+                         ["eawr_scene_depot.alo", "eawr_scene_tower.alo"])
+        evidence = shadows["evidence"]
+        self.assertEqual(evidence["regions"], 1, "only the beacon is a caster")
+        # Outside the beacon's own shadow nothing darkens: a tower that still cast would show here.
+        self.assertAlmostEqual(evidence["control_luminance_on"], evidence["control_luminance_off"], delta=0.0005)
+        self.assertIn(evidence["status"], ("verified", "not_measurable"))
 
 
     @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),

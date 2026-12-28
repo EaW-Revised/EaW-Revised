@@ -31,8 +31,8 @@ struct GalacticAiBattleNotice {
     const BattleResult* result{};
     bool auto_resolve{};
 };
-// A queued battle notice: the same facts as GalacticAiBattleNotice with owned storage, so the AI side can apply it later than
-// the sim thread produced it (A2.1 inbox). view() hands the borrowed form to the listener.
+// The same facts as GalacticAiBattleNotice with owned storage, for a holder that outlives the notifying call (tests keep one;
+// the session hands its notice over directly). view() hands the borrowed form to the listener.
 struct OwnedGalacticAiBattleNotice {
     GalacticAiBattleKind kind{};
     std::uint64_t synchronization_tick{};

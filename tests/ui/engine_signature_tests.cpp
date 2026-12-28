@@ -36,8 +36,15 @@ void test_b1_engine() {
 void test_prepass_barrier_engine() {
     const auto signature = pres::check_engine_signature("eawr", "25ce7fc62d2b4b3518bf9e21dbb653f7ae2da6b8",
                                                         "4.7.2.stable.eawr.25ce7fc62");
-    expect(signature.checked && signature.patched, "the Windows player build (AMD pre-pass barrier, 25ce7fc62...) is patched");
+    expect(signature.checked && signature.patched, "the previous Windows player build (AMD pre-pass barrier, 25ce7fc62...) is patched");
     expect(signature.display == "eawr 25ce7fc62", "display = 'eawr <9-char hash>'");
+}
+
+void test_window_resize_engine() {
+    const auto signature = pres::check_engine_signature("eawr", "b6a8724697edec8a0a329e9d777962b1b16a02f4",
+                                                        "4.7.2.stable.eawr.b6a872469");
+    expect(signature.checked && signature.patched, "the Windows player build (window resize fix, b6a872469...) is patched");
+    expect(signature.display == "eawr b6a872469", "display = 'eawr <9-char hash>'");
 }
 
 void test_official_engine() {
@@ -138,6 +145,7 @@ int main() {
     test_patched_engine();
     test_b1_engine();
     test_prepass_barrier_engine();
+    test_window_resize_engine();
     test_official_engine();
     test_launcher_unverified_flag();
     test_hash_line_names_found_and_expected();

@@ -177,7 +177,11 @@ private:
     std::vector<std::uint32_t> candidates_;
 };
 
-
+// Reuse the indexes only while the collision world and its tracking views are unchanged.
+[[nodiscard]] core::Result<std::uint8_t> find_dual_collision(Boxes& boxes, const CollisionWorld& world,
+    SpaceLayer layer, const LinearQuery& query, Fixed static_bonus);
+[[nodiscard]] core::Result<std::uint8_t> movement_collision_filter(Boxes& boxes, const CollisionWorld& world,
+    const Footprint& footprint, EntityId entity, std::uint64_t tick, Vec3 position, Vec3 destination, bool through_hazards);
 
 // the query's clipped positions; the leaves move over their window [window_start,
 // window_end] and are placed at the query's full frames. `facing()` is the query's facing and

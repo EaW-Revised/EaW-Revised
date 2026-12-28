@@ -23,6 +23,7 @@ Positions are fractions of the screen: y of the height (0 top, 1 bottom), x of t
 | CRD-09 | Esc or a click ends the credits at once and returns to the menu. | owner statement; not traced in the debug build | Applied. |
 | CRD-10 | Project choice: the movie loops under the roll (its name says so; whether the debug build loops it is not traced), and a movie that no decoder plays and that is not in the converted cache, or is not in the data, leaves the roll over a plain backdrop. With no text to roll, the movie's end closes the credits. | project | Applied. The decoders are tried in the order of HMV-03 ([movie-decoding.md](movie-decoding.md)). |
 | CRD-11 | Project rule: when the movie decoder package is installed, the text ends with FFmpeg's line ("This software uses libraries from the FFmpeg project under the LGPLv2.1") and a licence and source link, before the logos. Without the package the roll is the data's text only. | project (LGPL 2.1 section 6) | Applied. |
+| CRD-12 | Project rule: when the window changes size while the credits run, the movie, the logos and the text are laid out for the new size and the roll goes on from where it was (CRD-04's pixel snapping follows the new height). | project | Applied. |
 
 ## Unknowns
 

@@ -216,7 +216,11 @@ int main() {
     player.owner_census(animation);
     const auto animation_allocations = allocations - animation_before;
     picking_fixture::BattleInput picking;
-    picking.pick_shapes_[0].mesh.triangles.reserve(500);
+    // Two unit types with one shared shape: its triangles count once.
+    const auto pick_mesh = std::make_shared<eawr::presentation::ui::PickMesh>();
+    pick_mesh->triangles.reserve(500);
+    picking.pick_shapes_[0].mesh = pick_mesh;
+    picking.pick_shapes_[1].mesh = pick_mesh;
     Census picking_census(4096, 8);
     const auto picking_before = allocations;
     picking.owner_census(picking_census);
@@ -235,7 +239,7 @@ int main() {
         << ",\"picking_allocations\":" << picking_allocations
         << ",\"picking_deduplicated\":" << (picking_bytes == picking_census.total(Census::picking).bytes ? "true" : "false")
         << ",\"picking_bytes\":" << picking_bytes
-        << ",\"expected_picking\":" << picking.pick_shapes_[0].mesh.triangles.capacity() * sizeof(std::array<eawr::presentation::ui::Vec3f, 3>) + sizeof(picking_fixture::BattleInput::PickShape)
+        << ",\"expected_picking\":" << pick_mesh->triangles.capacity() * sizeof(std::array<eawr::presentation::ui::Vec3f, 3>) + 2 * sizeof(picking_fixture::BattleInput::PickShape)
         << ",\"geometry\":" << surface.vertices.capacity() * sizeof(eawr::assets::Vertex) + surface.indices.capacity() * sizeof(std::uint16_t)
         << ",\"small_geometry\":" << renderer_only.meshes[0].submeshes[0].indices.capacity() * sizeof(std::uint16_t)
         << ",\"expected_range\":" << backing.capacity() * sizeof(int)

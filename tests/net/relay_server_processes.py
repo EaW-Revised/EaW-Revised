@@ -7,6 +7,7 @@ import hmac
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import ssl
 import struct
@@ -87,6 +88,10 @@ def provider_contracts(exe: str, directory: Path, cert: Path, key: Path, mixed_c
     assert api_token not in on_argv.stdout + on_argv.stderr
     id_on_argv = run(["--cloudflare_turn_key_id", key_id], {"EAWR_RELAY_CLOUDFLARE_TURN_API_TOKEN": api_token})
     assert id_on_argv.returncode != 0 and "EAWR-NET-1555" in id_on_argv.stderr and key_id not in id_on_argv.stdout + id_on_argv.stderr
+    for option, name in (("--access-token", "access_token"), ("--turn-secret", "turn_secret"), ("--turn_secret", "turn_secret")):
+        refused = run([option, "s" * 64])
+        assert refused.returncode != 0 and "EAWR-NET-1555" in refused.stderr and name in refused.stderr, f"{option} is refused on the command line"
+        assert "s" * 64 not in refused.stdout + refused.stderr
     mixed = run([], dict(keys, EAWR_RELAY_TURN_PROVIDER="cloudflare"), mixed_config)
     assert mixed.returncode != 0 and "EAWR-NET-1555" in mixed.stderr, "Cloudflare provider plus coturn keys fails startup"
     wrong_side = run([], keys)
@@ -124,6 +129,8 @@ def main() -> None:
         pin = subprocess.check_output([exe, "--generate-certificate", "--certificate-file", str(cert),
                                        "--key-file", str(key)], text=True).strip()
         assert len(pin) == 64 and int(pin, 16) >= 0
+        if os.name == "posix":
+            assert key.stat().st_mode & 0o777 == 0o600, "Only the owner can read the generated key"
         assert subprocess.check_output([exe, "--fingerprint", "--certificate-file", str(cert)], text=True).strip() == pin
         token = "a" * 64
         secret = "b" * 64
@@ -251,6 +258,16 @@ def main() -> None:
             assert (through, count, sequence, seat, name, line) == (1, 1, 1, 2, "Guest", "hello from another process")
             assert members == host_seat == 1 and host_name == "Host" and raw == b""
             assert all(value.encode() not in response for value in (room_password, ownership, principal, token, secret))
+            # The host opens the room's signalling scope: the usage line shows both connections and the room, counts only.
+            room_host = connect()
+            send(room_host, 34, text(room) + text(ownership) + text(principal) + text("host") + struct.pack("!I", 0))
+            assert receive(room_host)[:2] == b"\x02\x23"
+            usage: list[str] = []
+            while "relay usage connections=2 rooms=1" not in usage:
+                usage.append(lines.get(timeout=15).strip())  # sampled every ten seconds
+            # Session and room events share the log (#3738); the usage lines carry counts only.
+            counts = [line for line in usage if line.startswith("relay usage")]
+            assert all(re.fullmatch(r"relay usage connections=\d+ rooms=\d+", line) for line in counts), usage
             send(directory_host, 24, text(room) + text(ownership)); assert receive(directory_host) == b"\x02\x1e"
             directory_host.close()
             expect_healthy([exe, "--health", "--config", str(config), "--port", str(port)],

@@ -1,12 +1,15 @@
 #include "xml_internal.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/data/variant_loop.hpp"
 #include "eawr/data/retail_values.hpp"
 
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <set>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -39,10 +42,16 @@ const std::vector<MemberRosterNote>& Catalog::member_roster_notes() const noexce
 // left out of the timeline and keeps the initial false bits (WGA-363); the caller notes it. Unverified in the debug build.
 void derive_member_flags(const std::span<const Definition* const> definitions,
     std::vector<TypeMemberFlags>& flags, std::vector<std::size_t>& incomplete, std::vector<MemberRosterNote>& notes) {
+    struct Roster {
+        std::vector<std::size_t> members;
+        std::vector<std::pair<std::size_t, std::string_view>> unknown;
+        std::optional<std::size_t> marked_pass;
+    };
     struct State {
         bool complete{};
         std::string base;
-        std::array<std::vector<std::string>, 2> rosters;
+        std::array<Roster, 2> authored;
+        std::array<std::size_t, 2> roster_source{};
     };
     flags.assign(definitions.size(), {});
     incomplete.clear();
@@ -51,25 +60,28 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
     std::vector<std::size_t> order;
     std::unordered_map<std::string, std::size_t> available;
     constexpr std::array<std::string_view, 2> tags{"Company_Units", "Squadron_Units"};
-    const auto authored = [&](const std::size_t index, const bool variant) {
+    // The winner map is complete before parsing. Resolve each authored list once, retaining
+    // unknown spellings as views into the definitions for the duration of this call.
+    const auto read_rosters = [&](const std::size_t index) {
+        states[index].roster_source.fill(index);
         for (std::size_t roster = 0; roster < tags.size(); ++roster) {
-            bool first = true;
+            auto& list = states[index].authored[roster];
+            std::size_t slot = 0;
             for (const auto& node : definitions[index]->root.children) {
                 if (!ascii_iequals(node.name, tags[roster]) || retail::is_placeholder(node.raw_text)) continue;
                 tag_trace::used(node);
-                std::vector<std::string> names;
-                std::string name;
-                for (const char ch : node.raw_text) {
-                    if (xml_space(static_cast<unsigned char>(ch)) || ch == ',' || ch == '\f' || ch == '\v') {
-                        if (!name.empty()) names.push_back(std::exchange(name, {}));
-                    } else name += ch;
+                constexpr std::string_view separators = " \t\r\n,\f\v";
+                const std::string_view text = node.raw_text;
+                auto start = text.find_first_not_of(separators);
+                while (start != text.npos) {
+                    const auto end = text.find_first_of(separators, start);
+                    const auto member = text.substr(start, end - start);
+                    const auto found = available.find(ascii_lower(member));
+                    if (found == available.end()) list.unknown.emplace_back(slot, member);
+                    else list.members.push_back(found->second);
+                    ++slot;
+                    start = text.find_first_not_of(separators, end);
                 }
-                if (!name.empty()) names.push_back(std::move(name));
-                if (names.empty()) continue;
-                if (variant && first) states[index].rosters[roster].clear();
-                first = false;
-                auto& destination = states[index].rosters[roster];
-                destination.insert(destination.end(), names.begin(), names.end());
             }
         }
     };
@@ -100,8 +112,12 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
         const auto base = base_of(index);
         if (!base || !states[*base].complete) return;
         flags[index] = flags[*base];
-        states[index].rosters = states[*base].rosters;
-        authored(index, true);
+        // Snapshot the base's source per tag. Only a nonempty authored list replaces it.
+        for (std::size_t roster = 0; roster < tags.size(); ++roster) {
+            const auto& own = states[index].authored[roster];
+            if (own.members.empty() && own.unknown.empty())
+                states[index].roster_source[roster] = states[*base].roster_source[roster];
+        }
         states[index].complete = true;
     };
     // A variant whose base chain ends at a name no game object carries can never finish: its overlay returns false and the
@@ -110,10 +126,11 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
         for (std::size_t steps = 0; steps <= definitions.size(); ++steps) {
             if (states[index].base.empty()) return false;
             const auto base = base_of(index);
-            if (!base) return true;
+            // A type that names only itself has its base; it just never completes (RGC-74).
+            if (!base) return ascii_lower(states[index].base) != ascii_lower(definitions[index]->id);
             index = *base;
         }
-        return false; // a cycle stays incomplete
+        return false; // a longer cycle stays incomplete too
     };
     // Roster references and base names resolve to the catalog winner of each name: a cross-layer override (the base layer
     // defines X, a stronger layer redefines it in another file) answers with the stronger layer's entry.
@@ -136,10 +153,15 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
             tag_trace::used(*base);
             states[index].base = trim(base->raw_text);
         }
-        authored(index, false);
+        read_rosters(index);
         states[index].complete = states[index].base.empty();
         if (!states[index].complete) overlay(index);
     }
+    // Match all fields of MemberRosterNote even for duplicate definitions on the same line.
+    // The set only tests membership; the traversal below determines output order.
+    using NoteKey = std::tuple<std::size_t, std::size_t, std::string_view, std::string_view,
+        std::string_view, std::uint64_t>;
+    std::set<NoteKey> reported;
     // Pass zero created types in registry/document order. Later passes replay
     // an entire file for each still-incomplete type from that file, including
     // already-complete variants in it. Copying may overwrite earlier marks.
@@ -162,19 +184,22 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
         for (const auto index : order) {
             if (shadowed(index)) continue;
             for (std::size_t roster = 0; roster < tags.size(); ++roster) {
-                std::size_t slot = 0;
-                for (const auto& member : states[index].rosters[roster]) {
-                    const auto position = slot++;
-                    const auto found = available.find(ascii_lower(member));
-                    if (found == available.end()) {
-                        // Recovery policy (RGC-154): skip the slot, keep marking the others, report it once.
-                        MemberRosterNote note{definitions[index]->id, std::string(tags[roster]), position, member,
-                            definitions[index]->root.source.logical_path, definitions[index]->root.source.line};
-                        if (std::find(notes.begin(), notes.end(), note) == notes.end()) notes.push_back(std::move(note));
-                        continue;
+                const auto origin = states[index].roster_source[roster];
+                auto& list = states[origin].authored[roster];
+                // Shared members need marking only once per pass, but notes belong to each owner.
+                if (list.marked_pass != pass) {
+                    for (const auto member : list.members) {
+                        auto& target = flags[member];
+                        (roster == 0 ? target.ground_company_member : target.squadron_member) = true;
                     }
-                    auto& target = flags[found->second];
-                    (roster == 0 ? target.ground_company_member : target.squadron_member) = true;
+                    list.marked_pass = pass;
+                }
+                const auto& owner = *definitions[index];
+                const auto& source = owner.root.source;
+                for (const auto& [slot, name] : list.unknown) {
+                    if (!reported.emplace(slot, roster, owner.id, name, source.logical_path, source.line).second) continue;
+                    notes.push_back({owner.id, std::string(tags[roster]), slot, std::string(name),
+                        source.logical_path, source.line});
                 }
             }
         }
@@ -320,12 +345,62 @@ bool is_foc_object_class(const std::string_view name) {
 
 namespace {
 
+// ML-27: the node a child of `definition` gives the object: itself, or a joined list once, at its last real occurrence (null
+// for the ones before it). Placeholders stay in the raw value stream for ML-24.
+const XmlNode* given_node(const Definition& definition, const XmlNode& authored) {
+    const auto* joined = definition.joined_behavior_list(authored.name);
+    if (joined == nullptr || retail::is_placeholder(authored.raw_text)) return &authored;
+    return &authored == &definition.root.children[joined->last_child] ? &joined->value : nullptr;
+}
+
+// The variant chain of `current`, derived to root base. `loop`: it came back to a definition it already holds (the last name).
+struct VariantChain {
+    std::vector<const Definition*> definitions;
+    std::vector<std::string> names;
+    const Definition* loop{};
+    const XmlNode* missing_base{};
+};
+
+VariantChain variant_chain(const Catalog& catalog, const Definition* current, const std::optional<Category> category) {
+    VariantChain result;
+    std::unordered_set<std::string> visited;
+    while (current != nullptr) {
+        result.names.push_back(current->id);
+        if (!visited.insert(ascii_lower(current->id)).second) {
+            result.loop = current;
+            break;
+        }
+        result.definitions.push_back(current);
+        const auto* parent = child_named(current->root, "Variant_Of_Existing_Type");
+        if (parent == nullptr || trim(parent->raw_text).empty()) break;
+        const auto parent_id = trim(parent->raw_text);
+        current = category ? catalog.find(parent_id, *category) : catalog.find(parent_id);
+        if (current == nullptr) {
+            result.names.push_back(parent_id);
+            result.missing_base = parent;
+        }
+    }
+    return result;
+}
+
+core::Diagnostic loop_diagnostic(const VariantChain& chain) {
+    return diagnostic(diagnostic_codes::variant_cycle, "variant cycle: " + join_chain(chain.names), &chain.loop->root.source);
+}
+
 core::Result<EffectiveObject> copied(const core::Result<std::shared_ptr<const EffectiveObject>>& resolved) {
     if (!resolved) return core::Result<EffectiveObject>::failure(resolved.error());
+    core::load_profile::count(core::load_profile::Counter::resolve_copies);
     return core::Result<EffectiveObject>::success(*resolved.value());
 }
 
 } // namespace
+
+std::optional<core::Diagnostic> variant_loop(const Catalog& catalog, const std::string_view object_id,
+    const std::optional<Category> category) {
+    const auto chain = variant_chain(catalog, category ? catalog.find(object_id, *category) : catalog.find(object_id), category);
+    if (chain.loop == nullptr) return std::nullopt;
+    return loop_diagnostic(chain);
+}
 
 core::Result<EffectiveObject> Catalog::resolve(const std::string_view object_id) const {
     return copied(resolve_in(object_id, std::nullopt));
@@ -340,13 +415,78 @@ core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_shared(
     return resolve_in(object_id, category);
 }
 
+std::optional<core::Diagnostic> Catalog::object_chain(const std::string_view object_id, const std::optional<Category> category,
+    std::vector<const Definition*>& chain, std::vector<std::string>& chain_names) const {
+    const Definition* current = category ? find(object_id, *category) : find(object_id);
+    if (current == nullptr) return diagnostic(
+        diagnostic_codes::object_not_found, "object not found: " + std::string(object_id));
+
+    auto walked = variant_chain(*this, current, category);
+    if (walked.missing_base != nullptr) {
+        return diagnostic(diagnostic_codes::variant_missing_base,
+            "missing variant base: " + join_chain(walked.names), &walked.missing_base->source);
+    }
+    // RGC-74: the loader overlays only a base that is complete. A game object whose chain loops, or that the ten passes leave
+    // incomplete (EAWR-LOAD-0007), never gets one: it stays registered with its own authored tags.
+    bool own_values = false;
+    if (current->category == Category::game_object) {
+        const auto& indexes = impl_->by_id.at(ascii_lower(current->id));
+        const auto index = *std::find_if(indexes.begin(), indexes.end(), [&](const auto at) { return &definition_at(at) == current; });
+        const auto& incomplete = overlay_ ? overlay_->member_incomplete : impl_->member_incomplete;
+        own_values = walked.loop != nullptr || std::find(incomplete.begin(), incomplete.end(), index) != incomplete.end();
+        // ML-20: a type that names itself takes an earlier type of the same name as its base, when there is one. A chain names
+        // its bases and cannot tell the two apart, so that case is still refused.
+        if (walked.loop != nullptr) {
+            const auto& last = *walked.definitions.back();
+            const auto& named = impl_->by_id.at(ascii_lower(last.id));
+            const auto self = ascii_iequals(last.id, walked.loop->id);
+            const auto at = *std::find_if(named.begin(), named.end(), [&](const auto entry) { return &definition_at(entry) == &last; });
+            if (self && std::any_of(named.begin(), named.end(), [&](const auto entry) {
+                    return entry < at && definition_at(entry).category == Category::game_object;
+                })) own_values = false;
+        }
+    }
+    if (walked.loop != nullptr && !own_values) return loop_diagnostic(walked);
+    chain = std::move(walked.definitions);
+    chain_names = std::move(walked.names);
+    if (own_values) {
+        chain.resize(1);
+        chain_names.resize(1);
+    }
+    return std::nullopt;
+}
+
+bool Catalog::read_texts(const std::string_view object_id, const Category category,
+    const std::span<const std::string_view> tags, const std::span<std::optional<std::string>> texts) const {
+    for (auto& text : texts) text.reset();
+    std::vector<const Definition*> chain;
+    std::vector<std::string> chain_names;
+    if (object_chain(object_id, category, chain, chain_names)) return false;
+    // The text of the last occurrence resolve_in() leaves for a tag, layer by layer from the root base.
+    for (auto layer = chain.rbegin(); layer != chain.rend(); ++layer) {
+        for (const auto& authored : (*layer)->root.children) {
+            for (std::size_t index = 0; index < tags.size() && index < texts.size(); ++index) {
+                if (!ascii_iequals(authored.name, tags[index]) || ascii_iequals(authored.name, "Variant_Of_Existing_Type")) continue;
+                const auto* given = given_node(**layer, authored);
+                if (given == nullptr) continue;
+                const auto& node = *given;
+                if (node.merge_mode == MergeMode::ignored && *layer != chain.back()) continue;
+                auto& text = texts[index];
+                if (node.merge_mode == MergeMode::merge && !node.multiple_allowed && text) text = token_merge(*text, node.raw_text);
+                else text = node.raw_text;
+            }
+        }
+    }
+    return true;
+}
+
 core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_in(const std::string_view object_id,
-    const std::optional<Category> category) const {
+    const std::optional<Category> category, const Rebuild* const rebuild) const {
     // One check per call without a recording; with one, the calls, total and slowest call of the load-check report.
     core::load_profile::Scope resolve_scope(core::load_profile::Phase::catalog_resolve);
     if (!impl_) return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
         diagnostic_codes::object_not_found, "catalog is empty"));
-    const auto key = (category ? std::string(to_string(*category)) : std::string("untyped")) + ":" + ascii_lower(object_id);
+    const auto key = (category ? std::string(to_string(*category)) + ":" : std::string(untyped_cache_prefix)) + ascii_lower(object_id);
     // An overlay (with_overrides) caches apart from the load it shares.
     auto& cache_mutex = overlay_ ? overlay_->cache_mutex : impl_->cache_mutex;
     auto& resolve_cache = overlay_ ? overlay_->resolve_cache : impl_->resolve_cache;
@@ -362,36 +502,10 @@ core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_in(const s
     }
     core::load_profile::Scope build_scope(core::load_profile::Phase::catalog_resolve_build);
     core::load_profile::ResolveDepthScope depth_scope;
-    const Definition* current = category ? find(object_id, *category) : find(object_id);
-    if (current == nullptr) return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
-        diagnostic_codes::object_not_found, "object not found: " + std::string(object_id)));
-
     std::vector<const Definition*> chain;
     std::vector<std::string> chain_names;
-    std::unordered_set<std::string> visited;
-    while (current != nullptr) {
-        const auto current_key = ascii_lower(current->id);
-        if (!visited.insert(current_key).second) {
-            chain_names.push_back(current->id);
-            return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
-                diagnostic_codes::variant_cycle,
-                "variant cycle: " + join_chain(chain_names),
-                &current->root.source));
-        }
-        chain.push_back(current);
-        chain_names.push_back(current->id);
-        const auto* parent = child_named(current->root, "Variant_Of_Existing_Type");
-        if (parent == nullptr || trim(parent->raw_text).empty()) break;
-        const auto parent_id = trim(parent->raw_text);
-        current = category ? find(parent_id, *category) : find(parent_id);
-        if (current == nullptr) {
-            chain_names.push_back(parent_id);
-            return core::Result<std::shared_ptr<const EffectiveObject>>::failure(diagnostic(
-                diagnostic_codes::variant_missing_base,
-                "missing variant base: " + join_chain(chain_names),
-                &parent->source));
-        }
-    }
+    if (auto broken = object_chain(object_id, category, chain, chain_names))
+        return core::Result<std::shared_ptr<const EffectiveObject>>::failure(std::move(*broken));
 
     depth_scope.depth(chain.size());
 
@@ -404,7 +518,10 @@ core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_in(const s
     const auto& top = *chain.front();
     for (auto layer = chain.rbegin(); layer != chain.rend(); ++layer) {
         const auto& definition = **layer;
-        for (const auto& tag : definition.root.children) {
+        for (const auto& authored : definition.root.children) {
+            const auto* given = given_node(definition, authored);
+            if (given == nullptr) continue;
+            const auto& tag = *given;
             if (ascii_iequals(tag.name, "Variant_Of_Existing_Type")) continue;
             const auto tag_key = ascii_lower(tag.name);
             auto found = group_index.find(tag_key);
@@ -492,9 +609,12 @@ core::Result<std::shared_ptr<const EffectiveObject>> Catalog::resolve_in(const s
         result.class_origin = "tags:Squadron";
     }
     auto shared = std::make_shared<const EffectiveObject>(std::move(result));
+    if (rebuild && rebuild->before_keep) rebuild->before_keep();
     {
         const std::scoped_lock lock(cache_mutex);
-        resolve_cache.insert_or_assign(key, shared);
+        // A rebuild never refills a cache that was dropped after it was decided on, nor replaces what a reader made.
+        if (!rebuild) resolve_cache.insert_or_assign(key, shared);
+        else if (rebuild->trims == (overlay_ ? overlay_->cache_trims : impl_->cache_trims)) resolve_cache.try_emplace(key, shared);
     }
     trace_chain(*this, *shared, category);
     return core::Result<std::shared_ptr<const EffectiveObject>>::success(std::move(shared));

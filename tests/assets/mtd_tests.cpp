@@ -4,6 +4,7 @@
 #include "../support/check.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/assets/assets.hpp"
+#include "eawr/core/prepared_content.hpp"
 
 #include <array>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -123,6 +125,89 @@ struct TempTree final {
 };
 eawr::assets::Source source(const std::string& path, const std::size_t size) {
     return {path, "synthetic", "test", eawr::vfs::AssetOrigin::loose, size};
+}
+
+// SMP-15 and SMP-16: a submod's own icons go before the sheet.
+void loose_icon_contracts() {
+    using namespace eawr::assets;
+    TempTree tree;
+    const auto strong = tree.root / "strong", weak = tree.root / "weak", mod = tree.root / "mod";
+    write_bytes(mod / "Art" / "Textures" / "Sheet.MTD", fixture()); // I_ALPHA 16x8, I_OPAQUE 12x6
+    write_bytes(mod / "Art" / "Textures" / "Sheet.TGA", tga_fixture(64U, 16U));
+    const auto strong_icons = strong / "EAWR" / "Icons", weak_icons = weak / "EAWR" / "Icons";
+    const std::array broken{std::byte{'n'}, std::byte{'o'}, std::byte{'p'}, std::byte{'e'}};
+    write_bytes(strong_icons / "I_Alpha.tga", tga_fixture(16U, 8U));
+    write_bytes(strong_icons / "I_SAME.tga", broken);
+    write_bytes(weak_icons / "I_SAME.tga", tga_fixture(3U, 5U));
+    write_bytes(strong_icons / "I_NEW.dds", dds_fixture());
+    write_bytes(strong_icons / "I_OPAQUE.png", broken);
+    write_bytes(strong_icons / "I_TWICE.tga", tga_fixture(2U, 2U));
+    write_bytes(strong_icons / "I_TWICE.dds", dds_fixture());
+    write_bytes(strong_icons / "notes.txt", broken);
+    write_bytes(weak_icons / "I_ALPHA.TGA", tga_fixture(4U, 4U));
+    write_bytes(weak_icons / "I_NEW.png", broken);
+    write_bytes(weak_icons / "I_WEAK.tga", tga_fixture(3U, 5U));
+    const std::array mounts{eawr::vfs::MountSpec{"strong", strong, "data", {}}, eawr::vfs::MountSpec{"weak", weak, "data", {}},
+                            eawr::vfs::MountSpec{"mod", mod, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(bool(mounted), "the icon fixture mounts");
+    if (!mounted) return;
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(std::move(mounted.value()));
+    const auto atlas = load_mega_texture_atlas(*files, "data/art/textures/sheet.mtd");
+    expect(bool(atlas), "a sheet with loose icons beside it loads and binds");
+    if (!atlas) return;
+    const auto& sheet = atlas.value().directory;
+    const auto* own = sheet.loose_icon("I_ALPHA.TGA");
+    expect(own && own->path == "data/eawr/icons/i_alpha.tga" && own->layer_id == "strong" && own->width == 16U && own->height == 8U,
+           "the icon of the stronger submod replaces the one of the sheet and of a weaker submod");
+    expect(sheet.loose_icon("i_alpha") == own && sheet.loose_icon("i_alpha.dds") == own, "case and extension do not count");
+    expect(sheet.loose_icon("i_new.tga") && sheet.loose_icon("i_weak.tga"), "new names add icons from every submod");
+    expect(!sheet.loose_icon("i_opaque.tga") && sheet.find("i_opaque.tga"), "an unreadable image leaves the icon of the sheet");
+    const auto* same = sheet.loose_icon("i_same.tga");
+    expect(same && same->layer_id == "weak", "an unreadable icon leaves the weaker submod's icon of the same file name");
+    const auto* twice = sheet.loose_icon("i_twice.tga");
+    expect(twice && twice->path.ends_with(".tga"), "two images with one name: .tga goes before .dds");
+    expect(sheet.entries.size() == 2U, "the sheet itself is unchanged");
+    const auto noted = [&](const std::string_view text) {
+        for (const auto& note : sheet.loose->notes) if (note.find(text) != std::string::npos) return true;
+        return false;
+    };
+    expect(sheet.loose->notes.size() == 6U && noted("i_same.tga: cannot be read"),
+           "the damaged copy is reported once and the selected copy is not reported as unused");
+    expect(noted("i_opaque.png: cannot be read") && noted("notes.txt: not an icon") && noted("i_twice.dds (strong) is not used")
+               && noted("i_alpha.tga (weak) is not used") && noted("i_new.png (weak) is not used"),
+           "every skipped or replaced file is reported");
+    expect(loose_icon_size_notes(sheet).empty(), "an icon of the same size is fine");
+    expect(loose_icons(*files) == sheet.loose, "the icons are read once per mount");
+
+    // A match agrees on the files it reads. Icons are not part of that, before and after it is closed.
+    auto view = eawr::vfs::Vfs::preparation_view(files, {});
+    expect(bool(view), "a preparation view opens");
+    if (view) {
+        const auto before = load_mega_texture(view.value(), "data/art/textures/sheet.mtd");
+        const auto agreed = view.value().seal_content();
+        expect(before && before.value().loose_icon("i_alpha.tga") && agreed && agreed.value().size() == 1U,
+               "only the sheet enters the agreement");
+        const auto after = load_mega_texture(view.value(), "data/art/textures/sheet.mtd");
+        expect(after && after.value().loose_icon("i_alpha.tga")
+                   && load_texture(view.value().display_files(), "data/eawr/icons/i_alpha.tga"),
+               "the closed view still shows the icons");
+        if (same) {
+            const auto image = same->load(view.value());
+            expect(image && image.value().source.layer_id == "weak" && image.value().width == 3U && image.value().height == 5U,
+                   "drawing after seal reads the selected weaker image even when a stronger file has the same path");
+        }
+    }
+
+    write_bytes(weak_icons / "I_OPAQUE.tga", tga_fixture(6U, 6U));
+    auto again = eawr::vfs::Vfs::mount(mounts);
+    const auto sized = again ? load_mega_texture(again.value(), "data/art/textures/sheet.mtd")
+                             : eawr::core::Result<MegaTexture>::failure(again.error());
+    const auto notes = sized ? loose_icon_size_notes(sized.value()) : std::vector<std::string>{};
+    expect(notes.size() == 1U && notes.front().find("is 6x6, the icon it replaces is 12x6") != std::string::npos,
+           "a different size is reported, and a weaker submod's icon stands in for an unreadable one");
+    expect(!load_mega_texture(fixture(), source("data/art/textures/sheet.mtd", fixture().size())).value().loose_icon("i_alpha"),
+           "a directory from bytes has no loose icons");
 }
 } // namespace
 
@@ -373,6 +458,7 @@ int main(const int argc, char** argv) {
         }
     }
 
+    loose_icon_contracts();
     if (failures == 0) std::cout << "MTD tests passed\n";
     return failures == 0 ? 0 : 1;
 }

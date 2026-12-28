@@ -230,7 +230,7 @@ void test_layout() {
 </Revised_Mp_Roster>)");
     expect(full.value && !full.value->enabled_by_default && full.value->entry_template == "b_Create_03" && full.value->max_rows == 6
         && full.value->strip_width == 180 && full.value->strip.size() == 1 && full.value->strip[0].x == 4 && full.value->strip[0].y == 5
-        && full.value->panel.size() == 1, "a full file parses and an omitted Panel keeps its default");
+        && full.value->panel.size() == 2, "a full file parses and an omitted Panel keeps its default");
     expect(!parse("<Other/>").value, "a wrong root is rejected");
     expect(!parse("<Revised_Mp_Roster><Max_Rows>0</Max_Rows></Revised_Mp_Roster>").value, "Max_Rows below one is rejected");
     expect(!parse("<Revised_Mp_Roster><Entry_Scale>fast</Entry_Scale></Revised_Mp_Roster>").value, "a non-number is rejected");
@@ -290,6 +290,52 @@ void test_the_shipped_file() {
     auto expected = roster::Layout{};
     expected.back_component = "skirmish_upgrade"; // the shipped file names the research dock's panel frame as the back art
     expect(result.value && *result.value == expected, "the shipped file states the built-in defaults plus its Back_Component");
+}
+
+// #10006: the full Players panel stands beside the research dock, not over it, and follows it.
+void test_the_panel_stays_off_the_research_dock() {
+    const auto candidates = roster::Layout{}.panel;
+    const roster::Box dock{1500, 80, 90, 400};
+    const double width = 420, height = 160;
+    const auto at = [&](const double viewport_width, std::optional<roster::Box> shown) {
+        roster::PlacementInputs inputs{viewport_width, 900, {}};
+        for (const auto& candidate : candidates)
+            inputs.anchors.push_back(candidate.anchor == "team_dock" ? shown : std::nullopt);
+        return std::pair{inputs, roster::place_list(candidates, inputs, width, height, 1.0)};
+    };
+    const auto overlaps = [&](const roster::Placement& place, const roster::Box& other) {
+        return place.x < other.x + other.width && other.x < place.x + width && place.y < other.y + other.height && other.y < place.y + height;
+    };
+    const auto [with_dock, beside] = at(1600, dock);
+    expect(beside && !overlaps(*beside, dock) && beside->x == 1500 - width - 6 && beside->y == 80, "the panel stands left of a shown dock");
+    const auto [no_dock, corner] = at(1600, std::nullopt);
+    expect(corner && corner->x == 1600 - width - 6 && corner->y == 60, "without the dock the panel takes the top right corner");
+    const roster::Box moved{1400, 120, 90, 400};
+    const auto [with_moved, followed] = at(1600, moved);
+    expect(followed && !overlaps(*followed, moved) && followed->x == 1400 - width - 6 && followed->y == 120, "the panel follows a dock that moved");
+    expect(with_dock != no_dock && with_dock != with_moved && with_dock == at(1600, dock).first,
+        "a dock that appears or moves changes the placement inputs, an unchanged one does not");
+    const auto [narrow, fallback] = at(500, roster::Box{400, 80, 90, 400});
+    expect(fallback && candidates[fallback->candidate].anchor == "viewport" && fallback->x == 500 - width - 6, "no room beside the dock: the corner");
+    expect(!at(300, std::nullopt).second, "a panel wider than the window has no place");
+}
+
+void test_place_sides() {
+    const roster::Box anchor{200, 200, 100, 50};
+    const auto at = [&](const char* side) {
+        const std::array one{roster::Candidate{"team_dock", side, 1, 2}};
+        const auto placed = roster::place_list(one, {1000, 1000, {anchor}}, 40, 20, 2.0);
+        return placed ? std::pair{placed->x - 2, placed->y - 4} : std::pair{-1.0, -1.0};
+    };
+    expect(at("left") == std::pair{160.0, 200.0} && at("right") == std::pair{300.0, 200.0}, "left and right of the anchor");
+    expect(at("above") == std::pair{260.0, 180.0} && at("below") == std::pair{260.0, 250.0}, "above and below, right-aligned");
+    expect(at("inside_top_left") == std::pair{200.0, 200.0} && at("inside_top_right") == std::pair{260.0, 200.0}, "the inner top corners");
+    expect(at("inside_bottom_left") == std::pair{200.0, 230.0} && at("inside_bottom_right") == std::pair{260.0, 230.0}, "the inner bottom corners");
+}
+
+void test_cut_rows_warning() {
+    expect(roster::cut_rows_warning(16, 16).empty() && roster::cut_rows_warning(0, 16).empty(), "a list that fits warns of nothing");
+    expect(roster::cut_rows_warning(19, 16) == "The Players list draws 16 of 19 rows: 3 left out by Galaxy_Max_Rows", "a cut list says how many rows are missing");
 }
 
 void test_compact_widths() {
@@ -364,6 +410,9 @@ int main() {
     test_galaxy_list_layout();
     test_layers();
     test_the_shipped_file();
+    test_the_panel_stays_off_the_research_dock();
+    test_place_sides();
+    test_cut_rows_warning();
     test_compact_widths();
     test_battle_visibility();
     test_start_factions();

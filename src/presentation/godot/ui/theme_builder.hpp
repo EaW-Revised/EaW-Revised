@@ -91,6 +91,9 @@ public:
     // UiTextures that was not made by load_atlas keeps its page. Returns the bytes this call dropped from its own
     // hold (the page counts once, when this was the last holder).
     std::uint64_t release_images();
+    // Drops the pixels of the standalone pictures only; a finished theme does it (ThemeBuildTask). The textures made of
+    // them stay. A slot that later wants another size takes the pixels back from a texture of the same file.
+    std::uint64_t release_pictures();
     // The slot's texture at texel resolution, sized to its texel size times
     // the scale; null for none, missing or unreadable slots (see problems()).
     [[nodiscard]] godot::Ref<godot::Texture2D> texture(const presentation::ui::ThemeTexture& slot, double scale_x,

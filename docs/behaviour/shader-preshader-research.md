@@ -2,7 +2,7 @@
 
 Status: qualified. `shader_preshader` (parser and interpreter) and `shader_evaluation` run every preshader whose words are in
 the table below; any other word refuses, so that effect stays on the hand adapter (`shader-evaluation.md`). The translated
-route is still off by default.
+route follows the translation policy (SAC-12).
 
 A preshader is the part of a stage's arithmetic that depends only on effect parameters (not on vertices or pixels). The
 effect compiler lifts it out of the stage and the effect runtime runs it on the CPU once per draw. Its results are written
@@ -157,3 +157,22 @@ finding, now fixed: the reciprocal square root (word `0x1070`) reads the magnitu
 the first evaluator returned NaN. The stock grass, heat and shadow-volume effects are made of the same 13 words (SH-PRE-06), so the
 table above covers them; they were not run as whole effects. (b) The mod effects, which the mod probe (`preshader_programs` per
 effect) counts and which may carry words outside the table, are still open.
+
+## SH-PRE-09 Zero and negative operands
+
+The runtime works in doubles on the CPU and does not follow the shader model's rules (S-40 in `shader-translation.md`):
+
+| Operation | Operand | Result | What the evaluator does |
+|---|---|---|---|
+| logarithm | 0 | 0 | the same |
+| logarithm | negative | logarithm of the magnitude | the same |
+| power (logarithm, product, exponential) | base 0 | 1 | follows from the row above |
+| reciprocal | 0 | infinity with the sign of the zero | a non-finite result refuses |
+| reciprocal root | 0 | infinity | a non-finite result refuses |
+| product | 0 and an infinity | not a number | a non-finite result refuses |
+
+Measured on 2026-12-25 with the system effect runtime, the way SH-PRE-08 describes: every row above comes out as written. The 30
+cases of the logarithm, the power and the product are in `preshader_oracle_cases.inc` beside the first 155, which already held the
+reciprocal and the reciprocal root. The public conformance tests of the Wine project for this runtime
+(`dlls/d3dx9_36/tests/effect.c`, the "log", "exp", "0 * INF", "1 / op", "rcp" and "rsq" cases) expect the same values.
+Before, the evaluator returned minus infinity and not a number for them, so a power of 0 was 0 and a power of a negative refused.

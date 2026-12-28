@@ -205,6 +205,21 @@ struct SpecialAbilityHandler {
 [[nodiscard]] SpecialActivationStyle special_activation_style(std::string_view name) noexcept;
 [[nodiscard]] std::uint32_t special_service_interval(SpecialAbilityKind kind) noexcept;
 [[nodiscard]] bool special_type_matches(const SpecialAbilityFilter&, TypeId type, std::uint64_t categories) noexcept;
+// CU-09: what a target shows to the gates of an aimed object ability. The order path fills it from the live unit, the
+// pointer from the published instance, so both apply one rule. The defaults refuse nothing but the authored filter.
+struct SpecialTargetState {
+    TypeId type{};
+    std::uint64_t categories{};
+    bool living{true};               // positive hull
+    bool in_nebula{};                // WHZ-25
+    bool shields_up{true};           // a powered shield with strength left
+    bool projectile_collision{true}; // Collidable_By_Projectile_Living
+    bool ship_locomotor{true};       // U-09: the supported space-ship locomotor
+};
+// WHE-14/24/57, WLK-01, AB-70: whether this handler's own target gates admit the target. Hostility, range and the
+// source's readiness are separate tests. `activation` is false while a running beam is serviced.
+[[nodiscard]] bool special_target_admitted(const SpecialAbilityProfile& handler, const SpecialTargetState& target,
+    bool activation = true) noexcept;
 [[nodiscard]] SpecialAbilityState initial_special_abilities(std::span<const SpecialAbilityProfile>, bool default_enabled = false);
 // Return the number of successful applications; despawn_success is set only by a successful Apply.
 [[nodiscard]] std::size_t activate_special_abilities(std::span<const SpecialAbilityProfile>, SpecialAbilityState&,
@@ -291,11 +306,15 @@ struct SpawnedAbilityProfile {
     InvulnerabilityProfile invulnerability; // #10843
     InstantHealProfile heal; // #10843
     // WCB-02 and WFP-01: ordinary projectile flight, and owner-only fog source data.
-    math::Fixed speed{}, max_travel{};
+    math::Fixed speed{}, max_travel{}, acceleration{}; // WPJ-08: acceleration per frame, either sign
     std::optional<math::Fixed> lifetime{};
     std::uint32_t ring_count{};
     std::optional<math::Fixed> reveal_range{};
     math::Fixed dense_reveal_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
+    // WLAB-40/41/66: a thrown bomb's flight, and the point of the thrower's body that lets it go. Without a flight the bomb
+    // is set down at its target.
+    std::optional<FlightProfile> flight{};
+    math::Vec3 hand{};
     friend bool operator==(const SpawnedAbilityProfile&, const SpawnedAbilityProfile&) = default;
 };
 struct WeakenRecipient {
@@ -368,11 +387,14 @@ struct ScriptViewState {
     std::optional<math::Fixed> max_speed_override; // SMS-01: Lua Override_Max_Speed, replaces the type's Max_Speed
     std::uint32_t capture_disable_count{}; // SCP-01: Lua Disable_Capture, above zero stops the point's capture service
     std::optional<std::uint32_t> targeting_set; // WTA-21: Lua Set_Targeting_Priorities, an index in CombatTable::priority_sets that replaces the type's set
+    // TL-29: Lua Enable_Behavior(24, state): off adds one, on takes one off. A hyperspace arrival holds one more of its own
+    // (WR-39); -1 is a script's "on" that already took that one.
+    std::int32_t reveal_disable_count{};
     bool opportunity_fire_prevented{}; // POF-01: Lua Prevent_Opportunity_Fire; a hit ends it (POF-03)
     // The script reference (script_creation_namespace bit set) a direct creation gave this object, or zero. Later script
     // commands that name the reference reach the object through it, in the same tick and after.
     std::uint64_t identity{};
-    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || cannot_be_killed || max_speed_override.has_value() || capture_disable_count != 0 || targeting_set.has_value() || opportunity_fire_prevented || identity != 0; }
+    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || cannot_be_killed || max_speed_override.has_value() || capture_disable_count != 0 || targeting_set.has_value() || opportunity_fire_prevented || reveal_disable_count != 0 || identity != 0; }
     friend constexpr bool operator==(const ScriptViewState&, const ScriptViewState&) noexcept = default;
 };
 
@@ -393,6 +415,23 @@ inline constexpr std::uint32_t mode_entry_count = 2;
 struct ShieldFlareProfile {
     math::Fixed radius{}, max_damage{}, charge_seconds{};
     friend bool operator==(const ShieldFlareProfile&, const ShieldFlareProfile&) = default;
+};
+
+// Resolved land payload. Only the type and activation clocks belong in a checkpoint.
+struct LandPayloadProfile {
+    TypeId object{};
+    std::uint64_t categories{};
+    math::Fixed min_range{}, max_range{}, trigger_radius{}, radius{}, damage{};
+    std::uint32_t count{1}, delay{}, fuse{}, interval{}, limit{};
+    // A later wave starts from the last held pose of the preceding descent.
+    struct Rope {
+        math::Vec2 first{}, held{};
+        math::Vec3 release{};
+        friend bool operator==(const Rope&, const Rope&) = default;
+    };
+    using Ropes = std::array<Rope, 3>;
+    std::optional<Ropes> ropes{};
+    friend bool operator==(const LandPayloadProfile&, const LandPayloadProfile&) = default;
 };
 
 // One Unit_Ability of a type (content, neither replay data nor state).
@@ -437,12 +476,16 @@ struct AbilityProfile {
     std::optional<math::Fixed> targeting_max_attack_distance{}; // WRA-03: positive active override
     // WLAB-15 (land STIM_PACK only): the share of the unit's maximum health a switch-on takes from it; zero deals nothing.
     math::Fixed activation_damage{};
+    // AB-73, WLAB-82: the armor type (DamageRules index) the unit takes damage with while this row is on; empty when the
+    // row authors none or Armor_Default.
+    std::optional<std::uint32_t> armor_type{};
     bool market_purchase_required{}; // WGEP-145
     bool nested_market_purchase_required{};
     std::string nested_market_name{};
     // #7940: this row's position in the type's authored unit-ability list (a type authored twice counts at its
     // first position), counting rows the remake does not model; `unlisted_entry` when the profile was not built from a list.
     std::uint32_t list_entry{unlisted_entry};
+    std::optional<LandPayloadProfile> land_payload{};
     math::Fixed land_recharge_seconds{}; // WAB-11 needs the fractional frame before truncation
     std::optional<ShieldFlareProfile> shield_flare{};
     friend bool operator==(const AbilityProfile&, const AbilityProfile&) = default;
@@ -469,6 +512,8 @@ struct UnitAbilityProfile {
     // FS-52: ordered container declarations dispatch to attached members on creation.
     std::vector<AbilityProfile> default_member_abilities{};
     bool dispatch_defaults_to_members{};
+    // WHD-05/WBR-05: battlefield modifiers one of the type's hardpoints switches. They have no nested handler here.
+    std::vector<std::string> modifier_names{};
     friend bool operator==(const UnitAbilityProfile&, const UnitAbilityProfile&) = default;
 };
 
@@ -513,6 +558,9 @@ struct AbilityTable {
     // type IDs, session content like the profiles.
     std::vector<std::pair<TypeId, math::Fixed>> combat_ratings{};
     std::vector<MarketAuthoredAbility> market_team_members{};
+    // FC-78: how many frames a friendly jammer's stamp on a unit counts, the stamping frame included (Sensor_Jamming_Time);
+    // 0 never jams. One frame when the content authors no time: the original's own default is not known.
+    std::uint32_t sensor_jam_frames{1};
     [[nodiscard]] const UnitAbilityProfile* find(TypeId type_id) const noexcept;
     [[nodiscard]] math::Fixed combat_rating(TypeId type_id) const noexcept;
     [[nodiscard]] bool human(PlayerId player) const noexcept;
@@ -521,8 +569,12 @@ struct AbilityTable {
 };
 
 inline constexpr std::uint32_t max_ability_frames = 30U * 3600U;
+// WLAB-39 to WLAB-41: the bombs a unit throws, which stick where they land.
+[[nodiscard]] constexpr bool thrown_bomb_kind(const AbilityKind kind) noexcept {
+    return kind == AbilityKind::sticky_bomb || kind == AbilityKind::place_remote_bomb;
+}
 // #10843: the two spawned-object kinds a space unit carries beyond the 32 space kinds (the original takes the kind from the
-// type table in both domains). Their command payloads follow the land rule: an object when targeted (AB-09), else none.
+// type table in both domains). Their command payloads follow the land rule: an object when targeted (CBA-09), else none.
 [[nodiscard]] constexpr bool space_spawned_object_kind(const AbilityKind kind) noexcept {
     return kind == AbilityKind::targeted_invulnerability || kind == AbilityKind::area_effect_heal;
 }
@@ -559,6 +611,31 @@ inline constexpr std::int64_t max_damage_factor_raw = max_damage_factor_whole * 
 // The loader checks each type with it so a tolerant load can skip just that type.
 [[nodiscard]] core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile);
 
+// AB-51: why an ability that was on went off. A diagnostic: nothing in the simulation reads it.
+enum class AbilityEndCause : std::uint8_t {
+    none,            // it has not ended since the session started or was restored
+    expired,         // AB-11: its time limit ran out
+    switched_off,    // a deactivation by command or by a script
+    new_order,       // WAB-40, WAB-51, WAB-63: another order, or a new target, replaced it
+    shield_depleted, // AB-17: the shield reached zero (or an ion storm holds it down)
+    stunned,         // IS-04: an ion stun
+    engines_lost,    // AB-16
+    nebula,          // WHZ-26: the unit entered a nebula
+    target_lost,     // its target is gone, out of reach or no longer a valid target
+    spent,           // its one use is done: every shot fired, the hit landed
+    owner_changed,   // the unit changed hands while the ability had a target
+    unavailable,     // its hardpoint, handler or gate no longer allows it
+};
+[[nodiscard]] std::string_view to_string(AbilityEndCause cause) noexcept;
+
+// AB-51: the last switch-off of an ability. It is kept beside the state, never in it: not hashed, not in a replay or
+// checkpoint (a restored session starts without one), so it takes no part in the equality of what carries it.
+struct AbilityEnd {
+    AbilityEndCause cause{AbilityEndCause::none};
+    std::uint64_t tick{};
+    friend constexpr bool operator==(const AbilityEnd&, const AbilityEnd&) noexcept { return true; }
+};
+
 // One ability of a unit. `expires_tick` is the tick its time limit ends it (zero: none), and
 // `ready_tick` the first tick it may be switched on again after a recharge (AB-11, AB-12).
 struct AbilitySlot {
@@ -574,6 +651,7 @@ struct AbilitySlot {
     std::optional<math::Vec3> position{}; // WHE-33: consumed marker position, retained for presentation
     bool lucky_autofire_set{}; // WLK-05: an explicit off overrides the AI default.
     bool lucky_spent{}; // WLK-03/04: first matching impact consumed the lock; service releases it.
+    AbilityEnd ended{}; // AB-51: diagnostic only, outside hash, checkpoint and equality
     friend constexpr bool operator==(const AbilitySlot&, const AbilitySlot&) noexcept = default;
 };
 
@@ -737,9 +815,9 @@ struct AbilitySwitch {
 [[nodiscard]] AbilitySwitch activate_ability(const AbilityProfile& profile, AbilitySlot& slot,
     const AbilityGate& gate, std::uint64_t tick) noexcept;
 // AB-12: switches the ability off at `tick`. A time-limited ability ended early recharges for
-// the share of its duration that ran; one that ran out recharges fully (expire_abilities).
+// the share of its duration that ran; one that ran out recharges fully (expire_abilities). `cause` is AB-51's.
 [[nodiscard]] AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, std::uint64_t tick,
-    std::optional<std::uint32_t> recharge_frames = std::nullopt) noexcept;
+    AbilityEndCause cause, std::optional<std::uint32_t> recharge_frames = std::nullopt) noexcept;
 // AB-11: ends every ability whose time limit is up at `tick` and starts its full recharge.
 [[nodiscard]] AbilitySwitch expire_abilities(
     const UnitAbilityProfile& profile, AbilityState& state, std::uint64_t tick) noexcept;
@@ -758,7 +836,12 @@ enum class AbilityModifier : std::uint8_t {
     fire_rate,
 };
 [[nodiscard]] math::Fixed ability_multiplier(
-    const UnitAbilityProfile& profile, const AbilityState& state, AbilityModifier modifier) noexcept;
+    const UnitAbilityProfile& profile, const AbilityState& state, AbilityModifier modifier,
+    std::optional<std::size_t> opening_barrage = std::nullopt) noexcept;
+// AB-73, WLAB-82: the armor type an active ability puts in place of the unit's own, for the shield and the hull stage
+// alike. Only entries 0 and 1 of the type's unit-ability list count; with both on, entry 0's wins.
+[[nodiscard]] std::optional<std::uint32_t> ability_armor_type(const UnitAbilityProfile& profile,
+    const AbilityState& state) noexcept;
 
 // AB-21: a recharge countdown after a weapon's burst (`full`) or between two shots of one burst.
 // The delay multiplier lengthens only the gap within a burst; the full recharge takes it only

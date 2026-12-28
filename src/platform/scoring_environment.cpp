@@ -1,5 +1,7 @@
 #include "eawr/platform/scoring_environment.hpp"
 
+#include "../script/foc/game_random.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
@@ -75,6 +77,18 @@ Void ScoringEnvironment::bind(lua::ScriptScheduler& scheduler, Handles handles) 
     }); !bound) return bound;
     if (auto bound = bind_one("Get_Game_Mode", [shared](lua::BindingContext&, const lua::ValueList&) {
         return one(lua::Value::text(shared->mode));
+    }); !bound) return bound;
+    // L-54, L-59: the scoring script runs in the game's Lua environment, so it draws random numbers like any other script (a
+    // mod's results functions answer with them). The draws come from the scoring instance's own stream, keyed by the game
+    // seed (scoring_stream_seed): a results query never moves a battle or campaign draw. Free_Random takes the same stream, as
+    // in the tactical AI host (RGC-199).
+    namespace game_random = script::foc::game_random;
+    if (auto bound = bind_one("GameRandom", [](lua::BindingContext& context, const lua::ValueList& args) {
+        return game_random::random_call(context, args, false, "GameRandom");
+    }); !bound) return bound;
+    if (auto bound = bind_one("GameRandom.Get_Float", game_random::random_float); !bound) return bound;
+    if (auto bound = scheduler.register_free_random([](lua::BindingContext& context, const lua::ValueList& args) {
+        return game_random::random_call(context, args, false, "GameRandom.Free_Random");
     }); !bound) return bound;
     // Presentation only: the scoring phase has no GUI, and a mod's Game_Mode_Ending_Event drives its result buttons
     // unconditionally, so these answer nothing (nil) and never fail.
@@ -197,7 +211,10 @@ Void ScoringEnvironment::apply(const lua::ScriptCommand& command) {
     return Void::success();
 }
 
-std::vector<lua::ScriptCommand> ScoringEnvironment::share(lua::GlobalValueReader reader) {
+core::Result<std::vector<lua::ScriptCommand>> ScoringEnvironment::share(lua::GlobalValueReader reader) {
+    using Out = core::Result<std::vector<lua::ScriptCommand>>;
+    // A second battle would get an empty seed and take the reader away from the first one.
+    if (shared_) return Out::failure(error("this scoring host already shares another battle's GlobalValue registry"));
     std::vector<lua::ScriptCommand> seeded;
     seeded.reserve(globals_.size());
     for (auto& [key, value] : globals_) {
@@ -209,7 +226,7 @@ std::vector<lua::ScriptCommand> ScoringEnvironment::share(lua::GlobalValueReader
     }
     globals_.clear();
     shared_ = std::move(reader);
-    return seeded;
+    return Out::success(std::move(seeded));
 }
 
 std::vector<lua::ScriptCommand> ScoringEnvironment::take_writes() {
@@ -265,6 +282,17 @@ core::Result<ScoringEnvironment::Globals> ScoringEnvironment::read(std::istream&
         if (!globals.emplace(std::move(key), std::move(value)).second) return Out::failure(error("duplicate scoring global"));
     }
     return Out::success(std::move(globals));
+}
+
+bool is_scoring_creation_fault(const std::string_view code) noexcept { return lua::codes::is_script_content_fault(code); }
+
+// Every report of the scoring script's own run (a warning, a script error, an API the host lacks, a quota) ends at most
+// that script's thread or handler call: the debug build stops the thread on an error of its own and the battle goes on.
+// Allow-list (FH-17, as the tactical AI host): any other code is the host's failure and fails the visit.
+bool is_scoring_script_report(const std::string_view code) noexcept {
+    namespace codes = lua::codes;
+    return lua::codes::is_script_content_fault(code) || code == codes::invalid_request || code == codes::missing_api
+        || code == codes::unsupported_api || code == codes::script_warning;
 }
 
 } // namespace eawr::platform

@@ -345,60 +345,52 @@ core::Result<Ledger> fiscal(Ledger l, Amount actual_credits, Amount income, Amou
     l.last_interval = seconds;
     l.last_service_income = a.quotient(income, seconds); // WGA-293
     const auto funding = distribute(l, income, a, true);
-    // WGA-24: the cycle rebuilds each category total from what is spendable plus what its goals still hold, so money a
-    // flush took out of the spendable amount leaves the category and is redistributed with the credit residual below.
+    // WGA-15: money set aside for the purchases of removed goals is counted here and never promised to a category again.
+    Amount total = l.dead_budget;
+    std::map<CategoryId, Amount> obligations;
     for (auto& [id, c] : l.categories) {
+        // WGA-14: the category starts again from its available cash. Money a flush or a windfall moved since the last maintenance
+        // therefore leaves (or joins) through the residual below.
         c.cash = c.available_cash;
-        for (const auto& [gid, g] : l.goals) { (void)gid; if (g.category == id) c.cash = a.plus(c.cash, a.plus(g.accumulated, g.capital)); }
-        for (const auto& [gid, g] : l.dead_goals) { (void)gid; if (g.category == id) c.cash = a.plus(c.cash, a.plus(g.accumulated, g.capital)); }
-    }
-    for (auto& [id, c] : l.categories) {
-        Amount reserved{};
-        for (const auto& [gid, g] : l.goals) { (void)gid; if (g.category == id) reserved = a.plus(reserved, g.reserved_income); }
-        if (reserved > zero) for (auto& [gid, g] : l.goals) {
+        for (auto& [gid, g] : l.goals) {
             (void)gid;
             if (g.category != id) continue;
-            auto increment = a.times(funding.at(id), a.quotient(g.reserved_income, reserved));
-            // Retail clamps a goal's per-cycle increment at zero before the minimum step, so a negative income (CGS-19) debits the
-            // category cash but never takes a goal's accumulated income below zero.
-            increment = std::max(increment, zero);
-            if (increment > zero) increment = std::max(increment, a.checked(Amount::from_ratio(1, 10000)));
-            g.accumulated = a.plus(g.accumulated, increment);
+            // A goal's income is its reserved part of the category income it was reserved from, not of all reservations.
+            const auto gross = c.income > zero ? a.times(funding.at(id), a.quotient(g.reserved_income, c.income)) : zero;
+            const auto unallocated = positive(g.unallocated);
+            // While funding time is left the goal banks only what its unallocated budget needs above its income; after that it
+            // banks the income above its unallocated budget. What it does not bank stays in the category.
+            auto banked = positive(g.remaining > zero
+                ? a.minus(a.times(a.quotient(unallocated, g.remaining), seconds), gross) : a.minus(gross, unallocated));
+            if (banked > zero) banked = std::max(banked, a.checked(Amount::from_ratio(1, 10000)));
+            g.accumulated = a.plus(g.accumulated, banked);
             g.cost = std::max(g.cost, g.marked);
+            c.cash = a.plus(c.cash, a.plus(a.minus(gross, banked), a.plus(g.accumulated, g.capital)));
+            g.remaining = positive(a.minus(g.remaining, seconds));
         }
-        c.cash = a.plus(c.cash, funding.at(id));
+        total = a.plus(total, c.cash);
         c.income = a.quotient(funding.at(id), seconds);
+        c.previous_share = c.share;
+        obligations[id] = zero;
     }
-    for (auto& [id, g] : l.goals) {
-        (void)id;
-        g.remaining = positive(a.minus(g.remaining, seconds));
+    // Keyed obligations (WGA-23) stay with their category, outside every redistribution.
+    Amount obliged{};
+    for (const auto& [gid, g] : l.dead_goals) {
+        (void)gid;
+        const auto held = a.plus(g.accumulated, g.capital);
+        obligations.at(g.category) = a.plus(obligations.at(g.category), held);
+        obliged = a.plus(obliged, held);
     }
-    Amount total{}, protected_total{};
-    std::map<CategoryId, Amount> protected_cash;
-    for (const auto& [id, c] : l.categories) { total = a.plus(total, c.cash); protected_cash[id] = zero; }
-    for (const auto& [id, g] : l.goals) { (void)id; protected_cash.at(g.category) = a.plus(protected_cash.at(g.category), g.accumulated); }
-    for (const auto& [id, g] : l.dead_goals) { (void)id; protected_cash.at(g.category) = a.plus(protected_cash.at(g.category), a.plus(g.accumulated, g.capital)); }
-    for (const auto& [id, value] : protected_cash) { (void)id; protected_total = a.plus(protected_total, value); }
-    // WGA-15/83: protected obligations stay local; changed equations distribute
-    // unprotected capital, then reconcile actual-credit residual by current shares.
-    const auto capital = distribute(l, a.minus(total, protected_total), a);
-    const auto residual = distribute(l, a.minus(actual_credits, total), a);
+    // WGA-15: a changed template shares out everything again, goal money included; the difference to the real account, with it
+    // the income no goal took, always follows the current shares.
+    const auto everything = distribute(l, total, a);
+    const auto residual = distribute(l, a.minus(actual_credits, a.plus(total, obliged)), a);
     for (auto& [id, c] : l.categories) {
-        if (l.equations_changed) c.cash = a.plus(protected_cash.at(id), capital.at(id));
-        c.cash = a.plus(c.cash, residual.at(id)); c.previous_share = c.share;
+        if (l.equations_changed) c.cash = everything.at(id);
+        c.cash = a.plus(a.plus(c.cash, residual.at(id)), obligations.at(id));
     }
     l.equations_changed = false;
-    for (auto& [id, c] : l.categories) {
-        c.available_cash = a.minus(c.cash, protected_cash.at(id));
-        c.available_income = c.income;
-    }
-    for (const auto& [id, g] : l.goals) {
-        (void)id;
-        auto& c = l.categories.at(g.category);
-        c.available_cash = a.minus(c.available_cash, g.capital);
-        c.available_income = a.minus(c.available_income, g.reserved_income);
-    }
-    // WGA-12 reservation reassessment is a separate completed-pass consumer.
+    // WGA-14: available cash and income keep their values until the next maintenance (WGA-12) derives them from these totals.
     return a.finish(std::move(l));
 }
 core::Result<Ledger> windfall(Ledger l, Amount delta) {

@@ -130,6 +130,11 @@ public:
     // blend_compatible with its source player. Visibility belongs to the incoming clip.
     [[nodiscard]] core::Result<void> sample_transition(std::uint64_t position, std::uint32_t subdivisions,
         std::span<const BonePose> previous, float weight, Pose& output) const;
+    // UA-15: play this clip as a layer over `pose`, an already sampled (possibly blended) pose of a blend_compatible
+    // player. Bones the clip marks as resting keep the pose below; every other tracked bone takes this clip's local
+    // transform, so a moved parent still carries it. A bone this clip shows or hides differently from the model's own
+    // visibility takes the clip's. An error leaves `pose` as it was.
+    [[nodiscard]] core::Result<void> layer_position(std::uint64_t position, std::uint32_t subdivisions, Pose& pose) const;
     [[nodiscard]] std::uint32_t playable_frames() const noexcept;
     [[nodiscard]] float frames_per_second() const noexcept;
 

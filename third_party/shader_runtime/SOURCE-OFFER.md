@@ -1,18 +1,23 @@
 # Optional shader compiler corresponding source and replacement
 
-The optional Windows x64 package contains separate, unmodified libraries.
-EAWR dynamically resolves their public C interfaces; it does not statically
-link vkd3d. Shader translation activation is disabled in this phase.
+The Windows x64 package contains separate libraries: vkd3d with the changes named
+below and an unmodified SPIRV-Cross. EAWR dynamically resolves their public C
+interfaces; it does not statically link vkd3d.
 
-The exact unmodified vkd3d 2.1 corresponding source is included as
-`sources/vkd3d-2.1.tar.xz`, alongside this notice in the distributed package.
-Its SHA-256 is
+The corresponding source of the vkd3d library is included in the distributed
+package, alongside this notice: the unmodified vkd3d 2.1 archive
+`sources/vkd3d-2.1.tar.xz` and our changes to it, `sources/vkd3d-2.1.patch`.
+The SHA-256 of the archive is
 `7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a`.
 The original source is also available at
 <https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz>.
 `manifest.json` records the build recipe, compiler and header identities.
-There are no project changes to this source; any future implementation changes
-must be distributed as a separate LGPL fork with corresponding source.
+
+The EAWR project changed the library in December 2026. With the changes it accepts
+more forms of effect files and refuses damaged ones. The patch names every changed
+file and is offered under the licence of vkd3d, LGPL-2.1-or-later. To rebuild,
+unpack the archive, run `patch -p1` with the patch in its folder, and follow the
+build recipe.
 
 SPIRV-Cross source for tag `vulkan-sdk-1.3.290.0` is included as
 `sources/spirv-cross.tar.gz`, SHA-256
@@ -20,8 +25,8 @@ SPIRV-Cross source for tag `vulkan-sdk-1.3.290.0` is included as
 It is used under Apache-2.0; the original upstream LICENSE and attribution
 are preserved. Upstream has no top-level NOTICE at this pin.
 
-The vkd3d DLL's separate GCC 9.3 SEH runtime and SPIRV-Cross's embedded GCC
-13.2 runtime are covered by GPL-3.0-or-later with the GCC Runtime Library
+The GCC 9.3 runtime embedded in the vkd3d DLL and the GCC 13.2 runtime
+embedded in the SPIRV-Cross DLL are covered by GPL-3.0-or-later with the GCC Runtime Library
 Exception 3.1; the exception permits the independent program combination.
 The runtime licence and exception are included. GCC release source is available
 at <https://ftp.gnu.org/gnu/gcc/gcc-9.3.0/gcc-9.3.0.tar.xz> and

@@ -36,6 +36,10 @@ struct BattleMessageLooks {
     std::int32_t command_bar_font_size{7};              // xml-fallback: Command_Bar_Default_Font_Size; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
     std::string text_button_font{"EmpireAtWar-Medium"}; // xml-fallback: Text_Button_Default_Font_Name; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
     std::int32_t text_button_font_size{7}; // xml-fallback: Text_Button_Default_Font_Size; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
+    // RP-06, WGEP-173 (#9082): the countdown lines' font where Game_Play_UI_Countdown_Font_Name / _Size are authored; an empty
+    // face or a zero size is not authored, and countdown_font answers for it.
+    std::string countdown_font;
+    std::int32_t countdown_font_size{};
     std::vector<core::Diagnostic> diagnostics;
 };
 
@@ -52,6 +56,8 @@ struct ComponentFont {
 };
 [[nodiscard]] ComponentFont command_component_font(const data::ui::CommandBarComponent* component,
                                                    const BattleMessageLooks& looks);
+// The countdown lines' face and size: the authored ones, and `banner` (the pause banner's font) for what is not authored.
+[[nodiscard]] ComponentFont countdown_font(const BattleMessageLooks& looks, const ComponentFont& banner);
 
 // WGEP-173: one line of the strategic map's production countdown: the type's countdown label, a space, then the front's
 // remaining seconds as MM:SS (minutes and seconds each two digits, whole seconds truncated; a negative value reads 00:00).

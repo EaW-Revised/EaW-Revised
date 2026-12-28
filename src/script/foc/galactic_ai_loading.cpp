@@ -165,6 +165,17 @@ core::Result<ai::EquationSet> load_perception_equations(const std::map<std::stri
     using Result = core::Result<ai::EquationSet>;
     LifecycleSetup setup;
     setup.xml = xml;
+    // An enum file that does not parse is skipped by name too: the equation files that need its names then skip themselves below.
+    for (const auto* path : {"data/xml/enum/aigoalcategorytype.xml", "data/xml/enum/gameobjectcategorytype.xml", "data/xml/enum/gameobjectpropertiestype.xml"}) {
+        const auto at = setup.xml.find(path);
+        if (at == setup.xml.end()) continue;
+        LifecycleSetup alone;
+        alone.xml.insert(*at);
+        if (auto checked = vocabulary(alone); !checked) {
+            skipped.push_back(at->first + ": " + checked.error().message);
+            setup.xml.erase(at);
+        }
+    }
     auto words = vocabulary(setup);
     if (!words) return Result::failure(words.error());
     const auto converter = make_converter(setup, std::move(words).value());

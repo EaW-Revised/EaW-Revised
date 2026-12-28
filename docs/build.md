@@ -57,7 +57,8 @@ cmake --workflow --preset linux-x64-clang
 cmake --workflow --preset linux-arm64-gcc
 ```
 
-Only run a preset on its named OS and architecture. The CI workflow runs all five.
+Only run a preset on its named OS and architecture. The CI workflow runs the Linux ones; it has no native
+Windows compile (owner decision 2026-12-24).
 The equivalent individual commands are:
 
 ```text
@@ -116,17 +117,17 @@ Unicode face and then to the engine's own font.
 
 The root C++ build never touches Godot. Anything that runs the game viewer does, and EAWR is built and tested on **our
 patched Godot**, not on the official download: the fork [Thom-Ernst/godot](https://github.com/Thom-Ernst/godot), branch
-`eawr/4.7.2-stable` (4.7.2-stable plus our patches: Separate-render-thread fixes, a memory fix and an AMD Vulkan driver workaround; patch list and licence notes in
+`eawr/4.7.2-stable` (4.7.2-stable plus our patches: Separate-render-thread fixes, a memory fix, an AMD Vulkan driver workaround and a fix for resizing the window on Vulkan; patch list and licence notes in
 [third_party/godot/README.md](../third_party/godot/README.md)). The Windows x64 exe is on the fork's releases
-(`eawr-4.7.2-25ce7fc62`, with `SHA256SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
-`tools/release/package_release.py` (`fetch_pinned_godot.ps1` pins the SHA-512 of the release zip). The builds for the other platforms are of the previous commit `5b733a90f` (the AMD workaround was not rebuilt for them) and are on the fork release `eawr-4.7.2-5b733a90f`, together with `SHA256SUMS.txt` and `SHA512SUMS.txt` covering every asset. They are
+(`eawr-4.7.2-b6a872469`, with `SHA256SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
+`tools/release/package_release.py` (`fetch_pinned_godot.ps1` pins the SHA-512 of the release zip). The builds for the other platforms are of the older commit `5b733a90f` (the AMD workaround and the resize fix were not rebuilt for them) and are on the fork release `eawr-4.7.2-5b733a90f`, together with `SHA256SUMS.txt` and `SHA512SUMS.txt` covering every asset. They are
 the editor binary (what the player folder ships on Windows), built with `production=yes` and `BUILD_NAME=eawr`.
-`--version` reports `4.7.2.stable.eawr.25ce7fc62` on Windows and `4.7.2.stable.eawr.5b733a90f` elsewhere. To build one yourself, use the fork branch with the same options
+`--version` reports `4.7.2.stable.eawr.b6a872469` on Windows and `4.7.2.stable.eawr.5b733a90f` elsewhere. To build one yourself, use the fork branch with the same options
 (`python tools/offload/godot_linux_build.py` is our Linux builder); the checksums below are for comparing.
 
 | Platform | Built | Checked | SHA-256 |
 |---|---|---|---|
-| Windows x64 | MSVC, `lto=full` (on the fork release) | shipped | `9761d8145ef4fba1ef403251927aa803e1ca046b4a5a5dd753293e345d54efcf` |
+| Windows x64 | MSVC, `lto=full` (on the fork release) | shipped | `c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d` |
 | Linux x64 | GCC 13.3, `lto=full`, glibc 2.38 or newer | started headless, rendered a scene in software | `3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50` |
 | Linux arm64 | GCC 13.3 cross-compiled, `lto=full`, glibc 2.38 or newer | built only, not run | `bca3f78546488af3b62851772f7d12a998054e8d69da0f1413aeeb479d0b87df` |
 | macOS (universal) | Apple clang 17, `lto=thin`, unsigned | started on Apple Silicon (Metal), played a live space battle | `8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208` |
@@ -256,7 +257,9 @@ It rejects floating types after desugaring, `auto` that deduces a floating type,
 floating expressions/literals, render/engine/platform includes, OS I/O includes,
 and direct C/POSIX/Win32 file calls. Include paths are normalized before matching,
 including backslashes and `.`/`..` path segments. Text in comments is not treated
-as code.
+as code. Files below `include/eawr/campaign/` and `src/campaign/` get one of these rules
+only, by name and without Clang: no function that follows the process locale (`std::tolower`,
+`std::isspace`, `std::strtod`); `eawr/core/ascii.hpp` and `eawr/core/text.hpp` hold the ASCII ones.
 
 To run it directly:
 
@@ -286,6 +289,20 @@ python tools/verify_warnings_as_errors.py --root . --preset <preset> --config Re
 
 The command succeeds only when the compiler build fails specifically on
 `EAWR deliberate project warning probe`.
+
+## Data race check
+
+`EAWR_ENABLE_TSAN=ON` (off by default; GCC or clang on Linux) builds everything with ThreadSanitizer, which reports
+two threads touching the same memory with nothing ordering them. Use its own build folder, and build only the tests
+that need it:
+
+```text
+cmake --preset linux-x64-gcc -B out/build/tsan -DEAWR_ENABLE_TSAN=ON
+cmake --build out/build/tsan --target galactic_area_ai_execution galactic_area_ai_movement galactic_area_ai_commit
+ctest --test-dir out/build/tsan -R "^galactic_ai_(lane_inbox|freestore|intent_commit)_contracts$" --output-on-failure
+```
+
+These three cover the background galactic AI. A race fails its test and prints both threads' stacks.
 
 ## Include rules
 

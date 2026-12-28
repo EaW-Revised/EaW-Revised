@@ -3,6 +3,7 @@
 #include "posix_os.hpp"
 #include "posix_platform.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -36,11 +37,61 @@ std::vector<std::string> script(const std::vector<std::string>& lines, const std
     return command;
 }
 
+class MacDesktop final : public Desktop {
+public:
+    bool reveal(const fs::path& file) override { return ran({"/usr/bin/open", "-R", path_to_utf8(file)}); }
+    bool open(const fs::path& file) override { return ran({"/usr/bin/open", path_to_utf8(file)}); }
+    bool copy(const std::string& text) override { return copy_through({"LC_CTYPE=UTF-8 /usr/bin/pbcopy"}, text); }
+    fs::path folder() override {
+        const char* home = std::getenv("HOME");
+        return home == nullptr ? fs::path() : fs::path(home) / "Desktop";
+    }
+
+private:
+    static bool ran(const std::vector<std::string>& command) {
+        const auto done = run_program(command);
+        return done && done->code == 0;
+    }
+};
+
 class ScriptUi final : public Ui {
 public:
+    // An alert has three buttons at most: OK, and one that opens the list of choices.
+    void show_report(const ErrorReport& report) override {
+        const auto choices = error_choices(report);
+        if (choices.empty()) return show_error(report.title, report_text(report, false));
+        const std::string more = "Logs and Report...";
+        const auto answer = run_program(script({"activate",
+            "set answer to display alert (item 1 of argv) message (item 2 of argv) as critical buttons {item 3 of argv, \"OK\"} default button \"OK\"",
+            "return button returned of answer"}, {report.title, report_text(report, true) + "\n\n" + kPrivacyNote, more}));
+        if (!answer || answer->code != 0) return show_error(report.title, report_text(report, false));
+        if (answer->text != more) return;
+        MacDesktop desktop;
+        std::string status = "What do you want to do?";
+        for (;;) {
+            std::vector<std::string> arguments{report.title, status};
+            for (const auto& choice : choices) arguments.push_back(choice.label);
+            const auto picked = run_program(script({"activate", "set rows to items 3 thru -1 of argv",
+                "set picked to choose from list rows with title (item 1 of argv) with prompt (item 2 of argv) default items {item 1 of rows} cancel button name \"Close\"",
+                "if picked is false then return \"\"", "return item 1 of picked"}, arguments));
+            if (!picked || picked->code != 0) return;
+            const auto chosen = std::find_if(choices.begin(), choices.end(), [&](const ErrorChoice& choice) { return choice.label == picked->text; });
+            if (chosen == choices.end()) return;
+            status = run_error_action(chosen->action, report, desktop);
+        }
+    }
+
     void show_error(const std::string& title, const std::string& message) override {
         const auto shown = run_program(script({"activate", "display alert (item 1 of argv) message (item 2 of argv) as critical"}, {title, message}));
         if (!shown || shown->code != 0) headless_->show_error(title, message); // no window server: a remote login
+    }
+
+    std::optional<bool> ask(const std::string& title, const std::string& message, const std::string& yes,
+                            const std::string& no) override {
+        const auto answer = run_program(script({"activate", "return button returned of (display alert (item 1 of argv) message (item 2 of argv)"
+            " as critical buttons {item 4 of argv, item 3 of argv} default button (item 3 of argv))"}, {title, message, yes, no}));
+        if (!answer || answer->code != 0) return std::nullopt;
+        return answer->text == yes;
     }
 
     Pick pick_install(const std::vector<Install>& installs, const std::string& heading) override {

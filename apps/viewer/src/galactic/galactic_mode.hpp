@@ -174,6 +174,10 @@ public:
     // The in-game menu's Quit Game was confirmed; like the score destination, the host decides what
     // leaving means (the main menu when there is one).
     [[nodiscard]] bool leave_requested() const;
+    // WST-73: a story's full-screen movie plays and takes every input.
+    [[nodiscard]] bool story_movie_playing() const;
+    // HCB-69: a story's LOCK_CONTROLS drops this mouse press before the HUD and the map see it.
+    [[nodiscard]] bool story_lock_drops(const godot::Ref<godot::InputEvent>& event) const;
     // LOAD_CAMPAIGN (WST-95): the campaign a plot asked to start, already resolved (campaign entry, the faction its player
     // takes, the level), until the host acts. The mode keeps running; the host stops it and starts the target through the
     // setup screen's start path, or calls decline_campaign_switch() to keep this campaign.
@@ -192,12 +196,20 @@ public:
     [[nodiscard]] std::optional<bool> perf_overlay(std::optional<bool> shown);
     // The window closed: an interactive run writes its report.
     void close();
+    // close() for a campaign switch: a solo game's stopped session comes back instead of being destroyed here (~0.6 s and
+    // ~1.5 GB for a heavy mod). It holds no Godot object, so the caller may destroy it on another thread. Null otherwise.
+    [[nodiscard]] std::shared_ptr<void> close_for_switch();
     // Why ready() or a frame failed; empty while running (e.g. a refused restore_save).
     [[nodiscard]] std::string failure() const;
+    // Where this campaign writes its report; empty when none was asked for.
+    [[nodiscard]] const std::filesystem::path& report_path() const;
+    // failure() for a notice the player sees: on one line with its cause, without a path of the player's machine (#12200).
+    [[nodiscard]] std::string failure_notice() const;
 
     struct State;
 
 private:
+    std::shared_ptr<void> close_session(bool hand_over);
     std::unique_ptr<State> state_;
 };
 

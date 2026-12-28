@@ -7,7 +7,7 @@ on a closed stdin and after shutdown, and the GUI subsystem of the Windows execu
 re-records committed transcripts and compares them byte for byte after normalising build-specific hello
 values, service run time and native-root-dependent chain keys (protocol doc, section 9).
 
-Usage: mods_service_contract.py <eawr_mods_service> [--update-transcripts]
+Usage: mods_service_contract.py <eawr_mods_service> <fake_loadcheck> [--update-transcripts]
   --update-transcripts  rewrite transcripts/*.jsonl from this build instead of comparing
 """
 
@@ -44,6 +44,7 @@ def _service_minor() -> int:
 SERVICE_MINOR = _service_minor()
 
 SERVICE: pathlib.Path | None = None
+FAKE_HELPER: pathlib.Path | None = None
 UPDATE = False
 TRANSCRIPTS = pathlib.Path(__file__).resolve().parent / "transcripts"
 TIMEOUT = 60
@@ -202,18 +203,14 @@ class ServiceContract(unittest.TestCase):
 
     def assert_hello_result(self, result: dict) -> None:
         self.assertEqual(result["protocol"], {"major": 1, "minor": SERVICE_MINOR})
-        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings", "files.page", "game.find", "gamedata.report", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "patch.copy", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
+        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings", "files.page", "game.find", "gamedata.report", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "patch.copy", "patches.draft", "patches.list", "patches.save", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
         self.assertEqual(result["capabilities"], sorted(result["capabilities"]))
         self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+(\.[1-9]\d{0,2})?$")  # a hotfix has a 4th part
         # The one release version (config/release-version.json) is what the service reports.
         self.assertEqual(result["service_version"], json.loads(
             (pathlib.Path(__file__).resolve().parents[2] / "config" / "release-version.json").read_text(encoding="utf-8-sig"))["version"])
-        # game_release is the release's own version: the label of the build identity when it is the project version
-        # with a numbered -rc<N> / -preview.<N> suffix (a release cut), else the project version.
-        label = result["engine_build"].split("+")[0]
-        candidate = re.fullmatch(re.escape(result["service_version"]) + r"-(rc|preview\.)[1-9][0-9]{0,2}", label)
-        release = label if candidate else result["service_version"]
-        self.assertEqual(result["game_release"], release)
+        # The release's own label or the project version; test_game_release_follows_the_release_label pins which.
+        self.assertIn(result["game_release"], (result["service_version"], result["engine_build"].split("+")[0]))
         self.assertRegex(result["engine_build"], r"^[A-Za-z0-9_.+-]+$")
         # The player-facing form of engine_build: "<label> (<short sha>)" plus " dirty" for a modified tree.
         self.assertRegex(result["kit_build"], r"^[A-Za-z0-9_.-]+ \([0-9a-f]{7}\)( dirty)?$|^[A-Za-z0-9_.+-]+$")
@@ -349,6 +346,20 @@ class ServiceContract(unittest.TestCase):
         self.assertEqual(messages[0]["id"], 7)
         self.assertNotIn("error", messages[0])
         self.assert_hello_result(messages[0]["result"])
+
+    def test_game_release_follows_the_release_label(self):
+        messages, _code, _stderr = run(to_bytes([wire(hello())]))
+        version = messages[0]["result"]["service_version"]
+        commit = "+" + "0123456789abcdef" * 2 + "01234567+gcsync3"
+        for label, release in ((version, version), (version + "c", version), (version + "-test", version),
+                               (version + "-preview.2", version + "-preview.2"), (version + "-rc1", version + "-rc1"),
+                               (version + "-preview.0", version), ("v" + version + "-preview.2", version)):
+            with self.subTest(label=label):
+                messages, code, stderr = run(to_bytes([wire(hello())]), "--test-build-identity", label + commit)
+                self.assertEqual(code, 0, stderr)
+                result = messages[0]["result"]
+                self.assertEqual((result["engine_build"], result["game_release"], result["kit_build"]),
+                                 (label + commit, release, label + " (0123456)"))
 
     def test_hello_accepts_unknown_members_and_omitted_params_elsewhere(self):
         greeting = hello()
@@ -603,6 +614,25 @@ class ServiceContract(unittest.TestCase):
                 self.assertTrue(any(d["code"] == "EAWR-MODS-0010" for d in blocked["diagnostics"]))
                 manifest(installed="new-longer", latest="new-longer")
                 self.assertEqual(discover()["state"], "installed")
+                # Steam lost its installed list; the subscription and the files are still there.
+                acf.write_text('"AppWorkshop" { "NeedsDownload" "1" "WorkshopItemsInstalled" { } "WorkshopItemDetails" {'
+                               ' "77" { "manifest" "new-longer" "timeupdated" "1000" } } }', encoding="utf-8")
+                lost = discover()
+                self.assertEqual(lost["state"], "installed")
+                self.assertEqual([w["code"] for w in lost["warnings"]], ["EAWR-MODS-0021"])
+                self.assertTrue(call("chain.check", layers=[{"key": "workshop:77"}])["result"]["launchable"])
+                staging = library / "steamapps/workshop/downloads/32470/77"
+                # An open launcher re-reads the mods only on a change, and Steam need not touch the ACF for a download.
+                revision = call("mods.changes")["result"]["revision"]
+                staging.mkdir(parents=True)
+                started = call("mods.changes", previous=revision)["result"]
+                self.assertTrue(started["complete"] and started["changed"])
+                self.assertEqual(discover()["state"], "downloading")
+                self.assertFalse(call("chain.check", layers=[{"key": "workshop:77"}])["result"]["launchable"])
+                staging.rmdir()
+                self.assertTrue(call("mods.changes", previous=started["revision"])["result"]["changed"])
+                self.assertEqual(discover()["state"], "installed")
+                manifest(installed="new-longer", latest="new-longer")
                 revision = call("mods.changes")["result"]["revision"]
                 (content / "78").mkdir()
                 self.assertTrue(call("mods.changes", previous=revision)["result"]["changed"])
@@ -984,29 +1014,89 @@ class ServiceContract(unittest.TestCase):
     def test_discovery_byte_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = pathlib.Path(temporary).resolve()
-            folders = [base / str(i) for i in range(3)]
+            folders = [base / str(i) for i in range(5)]
             for i, folder in enumerate(folders):
                 folder.mkdir()
-                (folder / "modinfo.json").write_text(wire({"name":str(i), "padding":"x" * 400000}), encoding="utf-8")
+                (folder / "modinfo.json").write_text(wire({"name":str(i), "padding":"x" * 250000}), encoding="utf-8")
             service = Interactive(args=["--user-data", str(base / "user")])
             try:
                 service.send(hello()); service.receive()
                 service.send(request(2, "mods.discover", steam_roots=[], steam_libraries=[], manual_folders=[str(p) for p in folders], walk_trees=False, limit=500))
                 first = service.receive()
                 self.assertLessEqual(len(wire(first).encode("utf-8")), LIMIT)
-                self.assertEqual(len(first["result"]["records"]), 2)
+                self.assertEqual(len(first["result"]["records"]), 4)
                 service.send(request(3, "mods.discover", cursor=first["result"]["next_cursor"], walk_trees=False, limit=500))
                 second = service.receive()
                 self.assertLessEqual(len(wire(second).encode("utf-8")), LIMIT)
                 self.assertEqual(len(second["result"]["records"]), 1)
                 self.assertIsNone(second["result"]["next_cursor"])
-                (folders[0] / "modinfo.json").write_text(wire({"name":"large", "padding":"x" * (LIMIT - 80)}), encoding="utf-8")
+                # One row above the limit; modinfo content is shortened when read, launch-script hints are not.
+                (folders[0] / "start.cmd").write_text("MODPATH=a " * 100000, encoding="utf-8")
                 service.send(request(4, "mods.discover", walk_trees=False, manual_folders=[str(folders[0])]))
                 self.assert_error(service.receive(), 4, "EAWR-MODS-SVC-0011")
                 # The stream remains usable after the oversized-record error.
                 service.send(request(5, "mods.discover", walk_trees=False, manual_folders=[str(folders[1])]))
                 self.assertEqual(len(service.receive()["result"]["records"]), 1)
                 service.send(request(6, "shutdown")); service.receive()
+                self.assertEqual(service.wait(), 0)
+            finally:
+                service.close(); service.kill()
+
+    def test_large_modinfo_does_not_hide_other_mods(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary).resolve()
+            user = base / "user"
+            texts = {"big": '{"name":"big","version":"1.2","x":[' + ",".join(["0"] * 500000) + "]}", "good": '{"name":"fine"}'}
+            for name, text in texts.items():
+                (base / name / "Data").mkdir(parents=True)
+                (base / name / "Data" / "item.txt").write_text("synthetic", encoding="utf-8")
+                (base / name / "modinfo.json").write_text(text, encoding="utf-8")
+            self.assertGreater(len(texts["big"]), 1000000)
+            self.assertLessEqual(len(texts["big"]), LIMIT)
+            both = {"steam_roots": [], "steam_libraries": []}
+
+            def listed(service, number, method, params, **first):
+                records, cursor = [], {}
+                while True:
+                    service.send(request(number, method, **params, **(cursor or first)))
+                    reply = service.receive()
+                    self.assertIn("result", reply, reply.get("error"))
+                    records += reply["result"]["records"]
+                    if reply["result"]["next_cursor"] is None:
+                        return records
+                    cursor = {"cursor": reply["result"]["next_cursor"]}
+                    number += 1
+
+            def check(records, order):
+                self.assertEqual([r["name"] for r in records], [{"big": "big", "good": "fine"}[n] for n in order])
+                rows = dict(zip(order, records))
+                self.assertEqual(rows["good"]["warnings"], [])
+                self.assertEqual([w["code"] for w in rows["big"]["warnings"]], ["EAWR-MODS-0011"])
+                self.assertTrue(rows["big"]["warnings"][0]["message"].startswith("big: "))
+                self.assertIn("shortened", rows["big"]["warnings"][0]["message"])
+                self.assertEqual(rows["big"]["metadata"]["modinfo"], {"name": "big", "version": "1.2"})
+
+            for order in (("big", "good"), ("good", "big")):
+                params = {**both, "manual_folders": [str(base / name) for name in order]}
+                service = Interactive(args=["--user-data", str(user)])
+                try:
+                    service.send(hello()); service.receive()
+                    check(listed(service, 10, "mods.discover", params), order)
+                    check(listed(service, 20, "mods.startup", params, start=True), order)
+                    service.send(request(30, "shutdown")); service.receive()
+                    self.assertEqual(service.wait(), 0)
+                finally:
+                    service.close(); service.kill()
+            # A startup catalog saved before modinfo files were shortened holds a row that no answer can carry.
+            cache, = user.rglob("startup-catalog.json")
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            saved["catalog"]["records"][1]["metadata"]["modinfo"]["x"] = "x" * LIMIT
+            cache.write_text(json.dumps(saved), encoding="utf-8")
+            service = Interactive(args=["--user-data", str(user)])
+            try:
+                service.send(hello()); service.receive()
+                check(listed(service, 10, "mods.startup", params, start=True), order)
+                service.send(request(30, "shutdown")); service.receive()
                 self.assertEqual(service.wait(), 0)
             finally:
                 service.close(); service.kill()
@@ -1422,13 +1512,9 @@ class RecordsContract(unittest.TestCase):
                 (root / "clock.txt").write_text("0")
                 args += ["--records-clock-file", str(root / "clock.txt")]
             if mode == "fake":
-                # Sibling built by the same CMake job; the helper's PID/starts files are observable process seams.
-                candidates = [SERVICE.with_name("fake_loadcheck.exe"),
-                              SERVICE.parents[2] / "tests/mods_service/fake_loadcheck.exe",
-                              SERVICE.parents[3] / "tests/mods_service/Release/fake_loadcheck.exe"]
-                fake = next((p for p in candidates if p.is_file()), None)
-                self.assertIsNotNone(fake, "fake_loadcheck must be built for records contracts")
-                args += ["--records-helper", str(fake)]
+                # The helper's PID/starts files are observable process seams.
+                self.assertTrue(FAKE_HELPER and FAKE_HELPER.is_file(), "fake_loadcheck must be built for records contracts")
+                args += ["--records-helper", str(FAKE_HELPER)]
             if transcript:
                 args += ["--transcript", str(transcript)]
             client = Interactive(args=args)
@@ -1743,15 +1829,16 @@ class RecordsContract(unittest.TestCase):
 
 
 def main() -> int:
-    global SERVICE, UPDATE
+    global SERVICE, FAKE_HELPER, UPDATE
     args = sys.argv[1:]
     if "--update-transcripts" in args:
         UPDATE = True
         args.remove("--update-transcripts")
-    if len(args) != 1:
+    if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
     SERVICE = pathlib.Path(args[0]).resolve()
+    FAKE_HELPER = pathlib.Path(args[1]).resolve()
     if not SERVICE.is_file():
         print(f"mods_service_contract: {SERVICE} does not exist", file=sys.stderr)
         return 2

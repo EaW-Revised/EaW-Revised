@@ -312,13 +312,33 @@ void EawrLanLobby::build_galactic_options_overlay() {
     state.options_panel = panel;
 }
 
+// WGP-68..70: the credits and tech boxes. With custom settings off they show what the campaign authors for the host's faction;
+// switching them on keeps those numbers, held to the campaign's limits.
+sim::galactic::MpLobbyCustomValues EawrLanLobby::galactic_custom_values(const net::GalacticLobbyOptions& options) const {
+    for (const auto& campaign : impl_->galactic_backend->campaigns()) {
+        if (campaign.name != options.campaign) continue;
+        sim::galactic::PlayerId row{};
+        if (const auto room = match_->lobby_state())
+            for (const auto& seat : room->snapshot.seats) if (seat.peer == room->snapshot.host) row = seat.selection.slot;
+        return net::galactic_lobby_custom_values(campaign, options, row);
+    }
+    return {options.credits, options.starting_tech, options.maximum_tech};
+}
+
+void EawrLanLobby::show_galactic_custom_values(const net::GalacticLobbyOptions& options) {
+    auto& state = *state_;
+    state.gc_custom_shown = options.custom;
+    const auto shown = galactic_custom_values(options);
+    state.gc_credits->set_text(text(std::to_string(shown.credits)));
+    state.gc_start_tech->set_text(text(std::to_string(shown.starting_tech)));
+    state.gc_max_tech->set_text(text(std::to_string(shown.maximum_tech)));
+}
+
 void EawrLanLobby::show_galactic_options_values() {
     auto& state = *state_;
     const auto& edit = *state.galactic_editing;
     state.gc_custom->set_pressed_no_signal(edit.custom);
-    state.gc_credits->set_text(text(std::to_string(edit.credits)));
-    state.gc_start_tech->set_text(text(std::to_string(edit.starting_tech)));
-    state.gc_max_tech->set_text(text(std::to_string(edit.maximum_tech)));
+    show_galactic_custom_values(edit);
     state.gc_heroes->set_pressed_no_signal(edit.allow_heroes);
     state.gc_cheats->set_pressed_no_signal(edit.cheats_permitted);
     state.gc_pending_retreat->set_pressed_no_signal(edit.pending_retreat);
@@ -353,16 +373,10 @@ void EawrLanLobby::show_galactic_options_values() {
         + ". Players on one side never vote against a clock."));
     state.gc_error->set_text("");
     const bool supported = campaign != campaigns.end() && campaign->supports_custom_settings;
-    if (supported && !edit.custom) {
-        const auto minimum = campaign->minimum_custom_tech.value_or(0);
-        state.gc_start_tech->set_text(text(std::to_string(minimum)));
-        state.gc_max_tech->set_text(text(std::to_string(campaign->maximum_custom_tech.value_or(minimum))));
-    }
     state.gc_custom->set_disabled(!supported);
-    std::string hint = supported ? "Custom credits and tech must fit the selected campaign." : "This campaign uses its authored settings.";
-    if (supported && campaign->minimum_custom_tech) hint += " Minimum tech: " + std::to_string(*campaign->minimum_custom_tech) + ".";
-    if (supported && campaign->maximum_custom_tech) hint += " Maximum tech: " + std::to_string(*campaign->maximum_custom_tech) + ".";
+    const std::string hint = supported ? "This campaign takes " + net::galactic_custom_limits_text(*campaign) + "." : "This campaign uses its authored settings.";
     state.gc_custom->set_tooltip_text(text(hint));
+    state.gc_credits->set_tooltip_text(text(hint));
     state.gc_start_tech->set_tooltip_text(text(hint));
     state.gc_max_tech->set_tooltip_text(text(hint));
     process_options();
@@ -407,6 +421,13 @@ void EawrLanLobby::close_galactic_options(const bool accept) {
             || !integer(state.gc_start_tech, edited.starting_tech) || !integer(state.gc_max_tech, edited.maximum_tech))) {
             state.gc_error->set_text("Enter whole numbers for credits and tech levels.");
             return;
+        }
+        for (const auto& campaign : impl_->galactic_backend->campaigns()) {
+            if (!edited.custom || campaign.name != edited.campaign) continue;
+            if (const auto limits = net::check_galactic_custom_limits(campaign, edited); !limits) {
+                state.gc_error->set_text(text(limits.error().message));
+                return;
+            }
         }
         std::int64_t timeout{};
         if (!integer(state.gc_vote_timeout, timeout)) {
@@ -503,6 +524,15 @@ void EawrLanLobby::process_options() {
         state_->galactic_editing->cheats_permitted = state_->gc_cheats->is_pressed();
         state_->galactic_editing->pending_retreat = state_->gc_pending_retreat->is_pressed();
         const bool custom = state_->gc_custom->is_pressed();
+        if (custom != state_->gc_custom_shown) {
+            // Off to on starts from the authored numbers, held to the limits; on to off shows the authored numbers again.
+            auto values = *state_->galactic_editing;
+            values.custom = false;
+            const auto authored = galactic_custom_values(values);
+            values.custom = custom;
+            values.credits = authored.credits; values.starting_tech = authored.starting_tech; values.maximum_tech = authored.maximum_tech;
+            show_galactic_custom_values(values);
+        }
         state_->gc_credits->set_editable(custom);
         state_->gc_start_tech->set_editable(custom);
         state_->gc_max_tech->set_editable(custom);

@@ -3,6 +3,7 @@
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/sim/math/geometry.hpp"
+#include "eawr/units/note_source.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,7 @@ namespace eawr::units::unit_tables_detail {
 void Loader::enqueue(const std::string& id, const UnitKind kind) {
         if (!queued_.insert(lower(id)).second) return;
         queue_.emplace_back(id, kind);
+        if (helper_) return; // the load that commits this type queues it again and gives the hint
         if (!input_.model_hint || input_.catalog == nullptr) return;
         // Tell the decode-ahead which model this type will ask for, by the same tag as planned_model_paths. The report is
         // thrown away: the loader reports what is wrong when it loads the unit itself.
@@ -62,7 +64,7 @@ void Loader::release_hint(const std::string& id) {
         hinted_path_.erase(hinted);
         const auto pending = hinted_pending_.find(path);
         if (pending != hinted_pending_.end() && --pending->second != 0) return;
-        if (!models_.contains(path)) input_.model_skipped(path);
+        if (models_->find(path) == nullptr) input_.model_skipped(path);
     }
 
 void Loader::want_projectile(const std::string& id) {
@@ -75,7 +77,7 @@ bool Loader::names_game_object_class(const std::string& id) {
     Report discard;
     const data::tag_trace::Unrecorded quiet;
     const auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "Spawned_Object_Type", discard);
-    return object && !iequals(object->effective.type_name, "Projectile");
+    return object && !iequals(object->effective->type_name, "Projectile");
 }
 
 bool Loader::names_unit_class(const std::string& id) {
@@ -83,7 +85,7 @@ bool Loader::names_unit_class(const std::string& id) {
     Report discard;
     const data::tag_trace::Unrecorded quiet;
     const auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "Spawned_Object_Type", discard);
-    return object && !iequals(object->effective.type_name, "Particle");
+    return object && !iequals(object->effective->type_name, "Particle");
 }
 
 std::uint32_t Loader::particle_lifetime(const std::string& id) {
@@ -98,35 +100,64 @@ std::uint32_t Loader::particle_lifetime(const std::string& id) {
 void Loader::record_layers(const Object& object) {
         for (const auto* layer : object.layers) {
             const auto& source = layer->root.source;
-            const auto digest = xml_digests_.find(source.logical_path);
+            const auto digest = xml_digests_->find(source.logical_path);
             report_.input({source.logical_path, source.source_id, source.layer_id,
-                           digest == xml_digests_.end() ? std::string{} : digest->second});
+                           digest == xml_digests_->end() ? std::string{} : digest->second});
         }
     }
 
-const Frames* Loader::frames(const std::string& path, const std::string& owner) {
+bool Loader::attaches_new_model(const std::string& id) {
+    // A second read of the type: the loader's own object keeps its record of the tags it read.
+    Report discard;
+    auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "HardPoints", discard);
+    if (!object) return false;
+    for (const auto& hardpoint : tokens(object->text("HardPoints"))) {
+        const auto path = models_->attached_path(*input_.catalog, hardpoint);
+        if (!path.empty() && models_->find(path) == nullptr) return true;
+    }
+    return false;
+}
+
+const Frames* Loader::frames(const std::string& path, const std::string& owner, const bool more) {
     if (placement_index_) return nullptr;
     core::load_profile::Scope unit_frames_scope(core::load_profile::Phase::unit_frames);
-        const auto cached = models_.find(path);
-        if (cached != models_.end()) return cached->second.model == nullptr ? nullptr : &cached->second;
-        Frames entry;
-        entry.model = input_.model ? input_.model(path) : nullptr;
-        if (input_.model_taken) input_.model_taken(path);
-        if (entry.model == nullptr) {
-            report_.missing(owner, "model", path, "model is not loadable");
-        } else {
-            const auto& source = entry.model->source;
-            report_.input({path, source.source_id, source.layer_id, input_.digest ? input_.digest(path) : std::string{}});
-            auto built = bind_frames(*entry.model);
-            if (!built) {
-                report_.missing(owner, "model", path, built.error().message);
-                entry.model = nullptr;
-            } else {
-                entry.frames = std::move(built).value();
+        auto* found = models_->find(path);
+        if (found == nullptr) found = desk_ != nullptr ? &desk_->ask(path, more) : &models_->look_up(input_, path);
+        else if (!more) settle();
+        auto& slot = *found;
+        if (slot.refused) std::rethrow_exception(slot.refused);
+        std::call_once(slot.posed, [&slot] {
+            // An exception that left this body would let the next type try again, so the first type in load order would not
+            // be the one that reports it.
+            try {
+                if (slot.model == nullptr) {
+                    slot.failure = "model is not loadable";
+                    return;
+                }
+                slot.source_id = slot.model->source.source_id;
+                slot.layer_id = slot.model->source.layer_id;
+                slot.loaded = true;
+                auto built = bind_frames(*slot.model);
+                if (!built) {
+                    slot.failure = built.error().message;
+                    return;
+                }
+                slot.frames.frames = std::move(built).value();
+                slot.frames.model = slot.model;
+            } catch (...) {
+                slot.pose_error = std::current_exception();
             }
+        });
+        if (slot.pose_error) std::rethrow_exception(slot.pose_error);
+        // The first type to ask, in load order, reports the model file and a model it cannot use.
+        if (asked_models_.insert(path).second) {
+            if (slot.loaded) report_.input({path, slot.source_id, slot.layer_id, input_.digest ? input_.digest(path) : std::string{}});
+            const auto rows = report_.unresolved.size();
+            if (slot.failure) report_.missing(owner, "model", path, *slot.failure);
+            if (helper_) model_requests_.emplace_back(path,
+                report_.unresolved.size() > rows ? std::optional<std::size_t>(rows) : std::nullopt);
         }
-        const auto& stored = models_.insert_or_assign(path, std::move(entry)).first->second;
-        return stored.model == nullptr ? nullptr : &stored;
+        return slot.frames.model == nullptr ? nullptr : &slot.frames;
     }
 
     // A bone of the owner model; failing that, a bone of the hardpoint's
@@ -188,7 +219,7 @@ std::optional<std::uint32_t> Loader::count(Object& object, const std::string_vie
         if (!value) return std::nullopt;
         // WPR-33 is a consumer convention, applied after PR-C4 parsing.
         if (negative_unbounded && *value < 0) return std::nullopt;
-        if (*value < 0) report_.note(object.effective.object_id, std::string(tag), object.text(tag),
+        if (*value < 0) report_.note(object.effective->object_id, std::string(tag), object.text(tag),
             "PR-C4: signed integer retained in the unsigned table field");
         return static_cast<std::uint32_t>(*value);
     }
@@ -197,9 +228,9 @@ std::vector<InaccuracyEntry> Loader::inaccuracy(Object& object, const std::strin
         std::vector<InaccuracyEntry> result;
         for (const auto* node : object.list(tag, report_)) {
             const auto row = tokens(node->raw_text);
-            const auto distance = row.size() == 2 ? real(object.effective.object_id, tag, row[1]) : std::nullopt;
+            const auto distance = row.size() == 2 ? real(object.effective->object_id, tag, row[1]) : std::nullopt;
             if (!distance) {
-                report_.missing(object.effective.object_id, std::string(tag), trim(node->raw_text),
+                report_.missing(object.effective->object_id, std::string(tag), trim(node->raw_text),
                                 "expected category, distance");
                 continue;
             }
@@ -210,7 +241,7 @@ std::vector<InaccuracyEntry> Loader::inaccuracy(Object& object, const std::strin
                     [&](const EnumValue& value) { return iequals(value.name, name); });
             });
             if (!known) {
-                report_.missing(object.effective.object_id, std::string(tag), row[0],
+                report_.missing(object.effective->object_id, std::string(tag), row[0],
                     "unknown category; inaccuracy row ignored (ML-51)");
                 continue;
             }
@@ -222,13 +253,32 @@ std::vector<InaccuracyEntry> Loader::inaccuracy(Object& object, const std::strin
 std::optional<bool> Loader::flag(Object& object, const std::string_view tag, const bool required) {
         const auto* node = object.single(tag);
         if (node == nullptr) {
-            if (required) report_.missing(object.effective.object_id, std::string(tag), {}, "required tag is absent");
+            if (required) report_.missing(object.effective->object_id, std::string(tag), {}, "required tag is absent");
             return std::nullopt;
         }
         const auto value = boolean(node->raw_text);
-        if (!value) report_.missing(object.effective.object_id, std::string(tag), trim(node->raw_text), "not a boolean");
+        if (!value) report_.missing(object.effective->object_id, std::string(tag), trim(node->raw_text), "not a boolean");
         return value;
     }
+
+// FW-25/30: which types stay known in the fog, and the neutral pose of a capture point's copy.
+void Loader::load_fog_memory(Object& object, UnitType& unit) {
+    unit.last_state_visible_under_fow = flag(object, "Last_State_Visible_Under_FOW", false).value_or(false);
+    unit.initial_state_visible_under_fow = flag(object, "Initial_State_Visible_Under_FOW", false).value_or(false);
+    // FW-30: the first matching faction mapping wins; malformed rows are reported.
+    for (const auto* node : object.list("Faction_Anim_Subindex", report_)) {
+        const auto row = tokens(node->raw_text);
+        if (row.size() != 2) {
+            report_.missing(unit.id, "Faction_Anim_Subindex", trim(node->raw_text), "expected faction, index");
+            continue;
+        }
+        const auto index = read_integer(row[1], report_, unit.id, "Faction_Anim_Subindex");
+        if (index && (*index < 0 || *index > 65535))
+            report_.note(unit.id, "Faction_Anim_Subindex", row[1], "PR-C4: index retained without a 16-bit restriction");
+        if (index && iequals(row[0], "Neutral") && !unit.neutral_fog_animation_index)
+            unit.neutral_fog_animation_index = static_cast<std::uint32_t>(*index);
+    }
+}
 
 void Loader::load_unit(const std::string& id, const UnitKind hint) {
         core::load_profile::Scope type_scope(core::load_profile::Phase::unit_type_load);
@@ -248,13 +298,19 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             return;
         }
         record_layers(*object);
-        unit.id = object->effective.object_id;
+        unit.id = object->effective->object_id;
         unit.source = authored_source(*object);
+        {
+            const data::tag_trace::Unrecorded lookup_only; // naming a value's file is not using the value (docs/tag-coverage.md)
+            for (const auto tag : economy_tags)
+                if (const auto value = object->effective->single(tag))
+                    unit.economy_sources.push_back({std::string(tag), authored_source(value->value.source)});
+        }
         if (const auto flags = input_.catalog->member_flags(unit.id)) {
             unit.squadron_member = flags.value().squadron_member;
             unit.ground_company_member = flags.value().ground_company_member;
         }
-        unit.xml_type = object->effective.type_name;
+        unit.xml_type = object->effective->type_name;
         // WGCH-205: bribe inputs belong to ordinary ground units as well as production-capable types.
         // RGC-125 (#10144): read for every type, also the script dummies that author nothing else about production.
         unit.build_cost_credits = object->integer("Build_Cost_Credits", report_, false).value_or(0);
@@ -262,9 +318,9 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.bribe_corrupted_modifier = object->fixed("Bribe_Modifier_On_Corrupted_Planets", report_, false);
         unit.bribe_uncorrupted_modifier = object->fixed("Bribe_Modifier_On_Uncorrupted_Planets", report_, false);
         // SG-CLS-01: an element name that is no FoC class settled its class from the chain or the tags; never silent.
-        if (!object->effective.class_origin.empty())
-            report_.note(unit.id, "class", object->effective.type_name, object->effective.class_origin);
-        unit.variant_chain = object->effective.chain;
+        if (!object->effective->class_origin.empty())
+            report_.note(unit.id, "class", object->effective->type_name, object->effective->class_origin);
+        unit.variant_chain = object->effective->chain;
         unit.movie_object = flag(*object, "Movie_Object", false).value_or(true);
         unit.glory_cinematics = tokens(object->text("Glory_Cinematics"));
         if (input_.domain == sim::tactical::BattleDomain::land && lower(unit.xml_type).ends_with("company")) {
@@ -281,6 +337,8 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             load_land_nested_abilities(*object, unit);
             load_land_reflectors(*object, unit);
             load_land_weapon_swap(*object, unit); // WLAB-71 (#3239): the nested permanent weapon swap
+            load_damage_stages(*object, unit); // WBS-01
+            load_fog_memory(*object, unit);
             // LE-LOADER: a build pad or a construction child also decodes its pad and menu rows.
             if (land_pad_object(*object)) load_land_pad(*object, unit);
             // LR4-01/06 (#6993): a completed structure that authors a production menu (a factory, a barracks) reads its menu rows,
@@ -332,22 +390,9 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         if (unit.kind == UnitKind::ship && has_behavior(*object, "FIGHTER_LOCOMOTOR"))
             unit.kind = UnitKind::craft;
         unit.affiliation = object->text("Affiliation");
-        unit.last_state_visible_under_fow = flag(*object, "Last_State_Visible_Under_FOW", false).value_or(false);
-        unit.initial_state_visible_under_fow = flag(*object, "Initial_State_Visible_Under_FOW", false).value_or(false);
+        load_fog_memory(*object, unit);
+        load_damage_stages(*object, unit); // WBS-01: a defence satellite
         unit.never_fogged = unit.kind != UnitKind::squadron && !has_behavior(*object, "HIDE_WHEN_FOGGED") && !has_behavior(*object, "TEAM");
-        // FW-30: the first matching faction mapping wins; malformed rows are reported.
-        for (const auto* node : object->list("Faction_Anim_Subindex", report_)) {
-            const auto row = tokens(node->raw_text);
-            if (row.size() != 2) {
-                report_.missing(unit.id, "Faction_Anim_Subindex", trim(node->raw_text), "expected faction, index");
-                continue;
-            }
-            const auto index = read_integer(row[1], report_, unit.id, "Faction_Anim_Subindex");
-            if (index && (*index < 0 || *index > 65535))
-                report_.note(unit.id, "Faction_Anim_Subindex", row[1], "PR-C4: index retained without a 16-bit restriction");
-            if (index && iequals(row[0], "Neutral") && !unit.neutral_fog_animation_index)
-                unit.neutral_fog_animation_index = static_cast<std::uint32_t>(*index);
-        }
         // WBF-45/46: scoring uses the original type for squadron and upgrade objects too.
         // These derived result fields do not enter content identity or tactical decisions.
         unit.score_cost_credits = object->fixed("Score_Cost_Credits", report_, false);
@@ -409,9 +454,13 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         const bool carried_hero = (iequals(unit.xml_type, "HeroUnit") || iequals(unit.xml_type, "GenericHeroUnit"))
             && !space_body;
         if (hero_company) load_company(*object, unit);
-        if (iequals(unit.xml_type, "UpgradeObject") || has_behavior(*object, "DUMMY_UPGRADE") || hero_company || carried_hero) mask_flags(*object, unit);
-        else if (unit.kind == UnitKind::squadron) load_squadron(*object, unit);
-        else if (unit.special_weapon && !unit.star_base) load_planetary_weapon(*object, unit);
+        if (iequals(unit.xml_type, "UpgradeObject") || has_behavior(*object, "DUMMY_UPGRADE") || hero_company || carried_hero) {
+            settle();
+            mask_flags(*object, unit);
+        } else if (unit.kind == UnitKind::squadron) {
+            settle();
+            load_squadron(*object, unit);
+        } else if (unit.special_weapon && !unit.star_base) load_planetary_weapon(*object, unit);
         else load_body(*object, unit);
         if (unit.kind == UnitKind::squadron && unit.max_squad_size == 0) return; // FL-06: skip the invalid type only
         if (!hero_company) load_abilities(*object, unit);
@@ -453,7 +502,7 @@ void Loader::load_company(Object& object, UnitType& unit) {
             if (!member) continue;
             record_layers(*member);
             UnitType::CompanyMember entry;
-            entry.type = member->effective.object_id;
+            entry.type = member->effective->object_id;
             entry.named_hero = flag(*member, "Is_Named_Hero", false).value_or(false);
             entry.generic_hero = flag(*member, "Is_Generic_Hero", false).value_or(false);
             entry.attach_to_flagship = flag(*member, "Attach_To_Flagship_During_Space_Battle", false).value_or(false);
@@ -496,6 +545,19 @@ void Loader::load_company(Object& object, UnitType& unit) {
     } else enqueue(unit.deployed_space_type, UnitKind::ship);
 }
 
+    // WHZ-01a: whether one of the type's hardpoints is a weapon that names its projectile.
+bool Loader::authors_weapon_hardpoint(Object& object) {
+        Report discard; // an unresolved hardpoint is reported when the type itself loads
+        for (const auto& id : tokens(object.text("HardPoints"))) {
+            auto mount = resolve(*input_.catalog, id, data::Category::hardpoint, id, "HardPoints", discard);
+            if (!mount || mount->text("Fire_Projectile_Type").empty()) continue;
+            const auto authored = trim(mount->text("Type"));
+            for (const auto& [name, type] : hardpoint_types)
+                if (iequals(name, authored) && is_weapon(type)) return true;
+        }
+        return false;
+    }
+
     // #71: a map object type's footprint alone.
 void Loader::load_obstacle(const std::string& id) {
         if (input_.domain == sim::tactical::BattleDomain::land) {
@@ -512,9 +574,9 @@ void Loader::load_obstacle(const std::string& id) {
         obstacle.table_order = std::numeric_limits<std::uint64_t>::max();
         if (const auto* definition = input_.catalog->find(id, data::Category::game_object))
             obstacle.table_order = (static_cast<std::uint64_t>(definition->registry_order) << 32) | definition->definition_order;
-        obstacle.id = object->effective.object_id;
+        obstacle.id = object->effective->object_id;
         obstacle.source = authored_source(*object);
-        obstacle.xml_type = object->effective.type_name;
+        obstacle.xml_type = object->effective->type_name;
         obstacle.space_layer = trim(object->text(domain_tag(input_.domain, DomainTag::layer)));
         obstacle.scale_factor = object->fixed("Scale_Factor", report_, false);
         obstacle.influences_capture = flag(*object, "Influences_Capture_Point", false).value_or(true);
@@ -555,14 +617,9 @@ void Loader::load_obstacle(const std::string& id) {
 SpaceFootprint Loader::read_footprint(Object& object, const Frames* model) {
         SpaceFootprint footprint;
         footprint.space_obstacle = has_space_obstacle(object);
-        // LSL-P1: a land body reads its footprint tags with the retail float parse (the land adapter's own rules).
-        const bool land = input_.domain == sim::tactical::BattleDomain::land;
-        const auto real = [&](const std::string_view tag) {
-            return land ? object.retail_float(tag, report_) : object.fixed(tag, report_, false);
-        };
-        footprint.custom_hard_x = real("Custom_Hard_XExtent");
-        footprint.custom_hard_y = real("Custom_Hard_YExtent");
-        footprint.custom_soft_radius = real("Custom_Soft_Footprint_Radius");
+        footprint.custom_hard_x = object.fixed("Custom_Hard_XExtent", report_, false);
+        footprint.custom_hard_y = object.fixed("Custom_Hard_YExtent", report_, false);
+        footprint.custom_soft_radius = object.fixed("Custom_Soft_Footprint_Radius", report_, false);
         footprint.obstacle_radius = object.fixed("Space_Obstacle_Radius", report_, false);
         auto& hazard = footprint.hazard;
         hazard.behavior = tokens(object.text("Behavior"));
@@ -573,16 +630,9 @@ SpaceFootprint Loader::read_footprint(Object& object, const Frames* model) {
         hazard.impassable_asteroid = flag(object, "Is_Impassable_Asteroid", false).value_or(false);
         hazard.asteroid_damage = has_behavior(object, "ASTEROID_FIELD_DAMAGE");
         hazard.nebula_service = has_behavior(object, "NEBULA");
-        const auto offset = tokens(object.text("Space_Obstacle_Offset"));
-        if (land && !offset.empty()) {
-            // LSL-12: each part is a retail float parse; a missing part keeps its zero default, extra parts are ignored.
-            const std::array<Fixed*, 3> parts{&hazard.obstacle_offset.x, &hazard.obstacle_offset.y, &hazard.obstacle_offset.z};
-            for (std::size_t index = 0; index < parts.size() && index < offset.size(); ++index)
-                if (const auto value = data::retail::float_value(offset[index])) *parts[index] = value->value;
-        } else if (!offset.empty()) {
-            hazard.obstacle_offset = retail_vec3(report_, object.effective.object_id, "Space_Obstacle_Offset",
-                                                 object.text("Space_Obstacle_Offset"));
-        }
+        // LSL-12: each part is a retail float parse; a missing part keeps its zero default, extra parts are ignored.
+        hazard.obstacle_offset = retail_vec3(report_, object.effective->object_id, "Space_Obstacle_Offset",
+                                             object.text("Space_Obstacle_Offset"));
         if (model != nullptr) {
             if (const auto extents = collision_half_extents(*model->model, model->frames)) {
                 footprint.collision_x = extents->first;
@@ -618,7 +668,7 @@ void Loader::load_projectile(const std::string& id) {
         if (!object) return;
         record_layers(*object);
         Projectile projectile;
-        projectile.id = object->effective.object_id;
+        projectile.id = object->effective->object_id;
         // Which loaded unit rows name this projectile: one case-folded lookup per role instead of a walk over every unit.
         const auto& use = projectile_use();
         const bool death_payload = use.death.contains(projectile.id);
@@ -644,12 +694,24 @@ void Loader::load_projectile(const std::string& id) {
         // RFL-01..08: retain authored endpoints; unsupported rocket constructions
         // remain a combat-conversion error, never silently become straight missiles.
         projectile.max_lifetime = object->fixed("Projectile_Max_Lifetime", report_, false);
+        projectile.acceleration_per_frame = object->fixed("Projectile_Acceleration_Per_Frame", report_, false);
         projectile.explode_at_target_radius = flag(*object, "Explode_When_Reached_Target_Radius", false);
-        if (iequals(projectile.category, "ROCKET")) {
+        const bool land = input_.domain == sim::tactical::BattleDomain::land;
+        if (iequals(projectile.category, "ROCKET") || (land && iequals(projectile.category, "MPTL_ROCKET"))) {
+            // RFL-17: only the land path reads it.
+            if (land) projectile.target_point_on_terrain = flag(*object, "Projectile_Target_Point_On_Terrain", false).value_or(false);
             projectile.rocket_curve_distance = object->fixed("Projectile_Rocket_Curve_Distance", report_, false);
             projectile.rocket_curve_offset = object->fixed("Projectile_Rocket_Curve_Offset", report_, false);
             projectile.rocket_straight_distance = object->fixed("Projectile_Rocket_Straight_Distance", report_, false);
         }
+        if (land && iequals(projectile.category, "GRENADE")) {
+            projectile.grenade_gravity = object->fixed("Projectile_Grenade_Gravity", report_, false);
+            projectile.grenade_gravity_mod = object->fixed("Projectile_Grenade_Gravity_Lob_Mod", report_, false);
+            projectile.grenade_lobs_slower = flag(*object, "Projectile_Grenade_Can_Lob_Slower", false).value_or(false);
+            projectile.grenade_sticks = flag(*object, "Projectile_Grenade_Sticks_On_Collision", false).value_or(false);
+        }
+        if (land && iequals(projectile.category, "BOMB"))
+            projectile.bomb_fall_rate = object->fixed("Projectile_Bomb_Fall_Accel_Rate", report_, false);
         // WNO-30: the created death payload has flight/lifetime but no authored category.
         if (projectile.category.empty() && !spawned_only && !((death_payload || retreat_payload) && !fired))
             report_.missing(projectile.id, "Projectile_Category", {}, "required tag is absent");
@@ -733,7 +795,7 @@ void Loader::load_projectile(const std::string& id) {
                 mod.categories = enum_bits(tables_.categories, mask(object->text("Projectile_Combat_Mod_Category_Mask")),
                     projectile.id, "Projectile_Combat_Mod_Category_Mask", report_);
                 projectile.combat_mod_effect = object->text("Projectile_Combat_Mod_Effect");
-                mod.key = assets::object_type_crc(object->effective.object_id);
+                mod.key = assets::object_type_crc(object->effective->object_id);
             }
         }
         // WAD-01: resolve variants first, then apply the debug-build defaults.
@@ -753,7 +815,7 @@ void Loader::load_projectile(const std::string& id) {
         if (!projectile.blast_immune_faction.empty()) {
             auto faction = resolve(*input_.catalog, projectile.blast_immune_faction, data::Category::faction,
                 projectile.id, "blast immune faction", report_);
-            if (faction) projectile.blast.immune_faction = assets::object_type_crc(faction->effective.object_id);
+            if (faction) projectile.blast.immune_faction = assets::object_type_crc(faction->effective->object_id);
         }
         projectile.ai_combat_power = object->fixed("AI_Combat_Power", report_, false);
         projectile.ion_stun = flag(*object, "Projectile_Ion_Stun_On_Detonation", false).value_or(false);

@@ -61,7 +61,7 @@ class PackageCrossTests(unittest.TestCase):
             argv = ['--sha', sha, '--version', '0.3.3c', '--build-dir', temporary, '--engine-dir', temporary,
                     '--launcher-artifact', 'launcher.zip', '--out', 'unused', '--symbol-store', 'unused-symbols',
                     '--linux-import-godot', 'godot']
-            for extra, expected in (([], False), (['--movie-decoder', 'decoder-windows'], True)):
+            for extra, expected in (([], False), (['--movie-decoder', 'decoder-windows', '--shader-runtime', 'translator'], True)):
                 with self.subTest(extra=extra), patch.object(module.subprocess, 'check_output', return_value=sha), \
                      patch.object(module.launcher_artifact, 'read_pin'), patch.object(module.launcher_artifact, 'verify_local'), \
                      patch.object(module.kit_engine, 'stage_engine'), \
@@ -72,6 +72,8 @@ class PackageCrossTests(unittest.TestCase):
                 self.assertEqual('--movie-decoder' in command, expected)
                 if expected:
                     self.assertEqual(command[command.index('--movie-decoder') + 1], 'decoder-windows')
+                    self.assertEqual(command[command.index('--shader-runtime') + 1], 'translator')
+                self.assertEqual('--shader-runtime' in command, expected)
 
 
 if __name__ == '__main__':

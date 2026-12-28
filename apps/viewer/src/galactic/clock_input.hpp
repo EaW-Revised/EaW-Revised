@@ -9,6 +9,17 @@
 
 namespace eawr::viewer::galactic {
 
+// HCB-73: how the clock panel's pause button is drawn. While the player's pause lasts it is lit (its selected art) and its
+// authored flash art pulses over it, as on the tactical time panel (TM-08, WBF-52). A button that takes no press does not flash.
+struct PauseButtonLook final {
+    bool lit{};
+    bool flashing{};
+    friend bool operator==(const PauseButtonLook&, const PauseButtonLook&) = default;
+};
+[[nodiscard]] constexpr PauseButtonLook pause_button_look(const bool player_paused, const bool enabled) noexcept {
+    return {player_paused, player_paused && enabled};
+}
+
 // A seat's pause/resume request in flight. Pause is nested in a solo session, so a second toggle waits for the first
 // command's published state; in a LAN match the commands are absolute and idempotent, so a press on what the button
 // shows (the request in flight, else the agreed state) may reverse the request. The latch never outlives its answer:
@@ -42,7 +53,7 @@ public:
         }
         expire(tick);
     }
-    // The adapter refused this seat's clock request (the pause debounce, the speed budget): nothing is in flight.
+    // The adapter refused this seat's pause (the debounce): nothing is in flight.
     void reset() noexcept { pending_.reset(); }
     [[nodiscard]] std::optional<bool> target() const noexcept {
         return pending_ ? std::optional{pending_->target} : std::nullopt;
@@ -68,50 +79,67 @@ private:
 
 // #5355: in a LAN match the shared speed budget is small (2 changes per 10 session seconds), and the agreed snapshot
 // shows a request only after the input delay. One strategic speed request is in flight per seat: further presses wait
-// until the published speed equals the request, this seat's speed event or a sim refusal of its SetSpeed is published,
-// the adapter's budget refusal arrives (reset()), or one speed window of session ticks has passed (never stuck).
+// until the published speed equals the request, this seat's speed event for that request or a sim refusal of its
+// SetSpeed is published, the adapter's budget refusal arrives (reset()), or one speed window of session ticks has
+// passed (never stuck).
 // Speeds are Q24 raw factors; ticks are agreed session ticks. A request back to normal (1x) is never held behind a
 // faster one in flight: it replaces it, so the seat that asked for fast forward can always end it with its own button
-// (owner online test 2026-11-17). Presentation only.
+// (owner online test 2026-11-17). The replaced request still lands first, and until it does the published 1x is the old
+// speed, not the answer (#7544); so the 1x is answered only after that request landed, was refused or never came.
+// Presentation only.
 class SpeedToggleGuard final {
 public:
     static constexpr std::uint64_t release_ticks = 300; // one ClockThrottle window
+    static constexpr std::uint64_t replaced_ticks = PauseToggleGuard::release_ticks; // a request lands in a handful of ticks
     static constexpr std::int64_t normal = std::int64_t{1} << 24; // 1x as a Q24 raw factor
 
     [[nodiscard]] bool begin(std::int64_t current, std::int64_t target, std::uint64_t tick) {
         if (pending_) {
-            if (target != normal || pending_->target == target) return false;
+            if (target != normal || pending_->request.target == target) return false;
         } else if (current == target) {
             return false;
         }
-        pending_ = Pending{target, tick};
+        const auto replaced = pending_ ? std::optional{pending_->request} : std::nullopt;
+        pending_ = Pending{{target, tick}, replaced};
         return true;
     }
     // What the button shows and what its next press acts on: the request in flight, else the current speed.
-    [[nodiscard]] std::int64_t shown(std::int64_t current) const noexcept { return pending_ ? pending_->target : current; }
+    [[nodiscard]] std::int64_t shown(std::int64_t current) const noexcept { return pending_ ? pending_->request.target : current; }
     void observe(std::int64_t current, sim::SeatId seat, std::span<const sim::galactic::GalacticEvent> events, std::uint64_t tick) {
         if (!pending_) return;
-        if (current == pending_->target || tick >= pending_->since + release_ticks) { pending_.reset(); return; }
+        const auto [target, since] = pending_->request;
+        if (tick >= since + release_ticks) { pending_.reset(); return; }
+        auto& replaced = pending_->replaced;
+        if (replaced && (current == replaced->target || tick >= replaced->since + replaced_ticks)) replaced.reset();
         for (const auto& event : events) {
             using Kind = sim::galactic::GalacticEventKind;
             using Reason = sim::galactic::GalacticRejectReason;
+            if (event.producer != seat) continue;
+            const bool speed = event.kind == Kind::speed_changed && event.subject == 0U;
+            const bool refused = event.kind == Kind::command_rejected
+                && (event.reason == Reason::not_authorized || event.reason == Reason::inactive_seat);
+            // Requests are answered in order, so a refusal or the replaced speed answers the replaced request first.
+            if (replaced && event.tick >= replaced->since
+                && (refused || (speed && event.value == static_cast<std::uint64_t>(replaced->target)))) {
+                replaced.reset();
+                continue;
+            }
             // Only events executed at or after the press answer it; an older published event belongs to an earlier request.
-            if (event.producer != seat || event.tick < pending_->since) continue;
-            if ((event.kind == Kind::speed_changed && event.subject == 0U)
-                || (event.kind == Kind::command_rejected
-                    && (event.reason == Reason::not_authorized || event.reason == Reason::inactive_seat))) {
+            if (event.tick >= since && (refused || (speed && event.value == static_cast<std::uint64_t>(target)))) {
                 pending_.reset();
                 return;
             }
         }
+        if (!replaced && current == target) pending_.reset();
     }
     void reset() noexcept { pending_.reset(); }
     // The requested factor while a request is in flight; the button shows it until the agreed state answers.
     [[nodiscard]] std::optional<std::int64_t> target() const noexcept {
-        return pending_ ? std::optional{pending_->target} : std::nullopt;
+        return pending_ ? std::optional{pending_->request.target} : std::nullopt;
     }
 private:
-    struct Pending { std::int64_t target{}; std::uint64_t since{}; };
+    struct Request { std::int64_t target{}; std::uint64_t since{}; };
+    struct Pending { Request request; std::optional<Request> replaced; }; // `replaced`: the faster request a 1x overtook, still in flight
     std::optional<Pending> pending_;
 };
 

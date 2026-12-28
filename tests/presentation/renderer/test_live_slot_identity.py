@@ -54,7 +54,7 @@ __IDLE_START__
 __PLACEMENT_START__
 struct GodotRenderer {};
 struct SpacePopulation {
-    struct PlacedShip { sim::EntityId live_entity = 0; bool death_clone = false, projectile_slot = false; std::string object_id; };
+    struct PlacedShip { sim::EntityId live_entity = 0; bool death_clone = false, projectile_slot = false; std::string object_id; bool construction = false; };
     struct { std::vector<PlacedShip> placed_ships; } options_;
     struct Scene { std::vector<scene::Placement> placements; };
     std::optional<Scene> scene_;
@@ -65,11 +65,14 @@ struct SpacePopulation {
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::vector<std::shared_ptr<const Clip>> clips_;
     std::map<std::string, animation::IdlePlayback> projectile_idle_playbacks_;
+    std::vector<int> live_damage_stages_, live_alternate_fell_; // no type here has damage stages
+    std::vector<std::uint32_t> live_alternates_;
     int samples_scheduled = 0;
     void schedule_arrival_sample() noexcept { ++samples_scheduled; }
     struct LiveShipEmitterView { const scene::Placement* placement{}; std::vector<int> hardpoints; bool death_clone{}; bool projectile{};
                                  sim::EntityId entity{}; const scene::Placement* identity{};
-                                 std::optional<animation::IdlePlayback> idle_playback; };
+                                 std::optional<animation::IdlePlayback> idle_playback; std::optional<std::uint32_t> alternate;
+                                 bool alternate_fell{}, construction_child{}; };
     bool live_ship_drawn(std::size_t ship) const noexcept;
     std::optional<LiveShipEmitterView> live_ship_emitter_assets(std::size_t ship) const;
     const scene::Placement* live_placement(std::size_t ship) const noexcept;

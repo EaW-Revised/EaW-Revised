@@ -203,11 +203,16 @@ and the same comparison runs before freeze. Effective XML/Lua bytes and availabl
 profile names, paths, timestamps and whole-folder checksums do not supply agreement data. Content is read on a worker and
 reread before Start. A mismatch uses the existing named layer refusal, with host and local checksum prefixes and a Workshop
 update hint when an item ID is known. Equal bytes remain equal across different install paths and diagnostic labels.
-**Version 6** adds the display-only host report of which players have finished checking the host's mods (frame kind 103: a count, then peer and done byte pairs), sent to guests of a campaign room. A build on another version refuses the frame with a message naming version 6.
+**Version 6** adds the display-only host report of which players have finished checking the host's mods (frame kind 103: a count, then peer and done byte pairs), sent to guests of a campaign room.
+**Version 7** adds the opposite, also display-only: frame kind 107 (the kind, then one byte 0 or 1) from a guest that is still reviewing the host's mods says whether its "Mods differ" prompt is open, so the host's waiting line can tell an unanswered prompt from a running file check. An older host would refuse that frame as malformed, hence the version.
+**Version 8** adds a byte to each seat selection for the player’s ability autofire preference (AB-45). A build on another version refuses the frame with a message naming version 8.
 The introduction server does not parse this format: GNS carries room frames, and the service forwards signalling blobs
 opaquely. No relay-server deployment is required for this room-frame change. Build identity admission precedes room decoding.
 The guest reports a content refusal back to the host before closing; the host keeps the named reason and releases only that
 seat. `EAWR-NET-1609` is the existing setup-failed category, not a fixed player sentence; both views retain the content message.
+A guest that lacks the selected map reports that the same way (`EAWR-NET-1603`, the existing rejection frame, kind 79): the
+host's chat and notice name the player and the map file. The frame version stays 6. A host built before this report answers
+it with its ordinary rejection, which ends the guest's wait at once; a guest built before it only closes its link.
 
 Version 4 introduced kind 102, the host mod refresh: `room:text, description:blob`, where the blob is a valid non-empty mod
 description of at most 64 KiB. That display-only description remains separate from skirmish content admission.
@@ -276,7 +281,7 @@ documented residual; rotating coturn's shared secret would end every live alloca
 | --- | --- | --- |
 | Relay `Kind` 34..49 | 16 (14 used, 48..49 spare) | room open/opened, attach/attached, roster, signal, forwarded, leave, release, kick, lock, reattach, closed, ack. 1..12 base, 13..19 ticket E, 20..33 ticket I are taken. The server's request routing needs an explicit range check for these (ticket I review found a `kind >= 20` predicate). |
 | `TcpMessage` 15..18 | 4 | GNS mesh controls on host streams: pair grant, member vacated, pair report (open/failed/lost), mesh ready. The existing `mesh_pair` (12) is reused for the pair handshake. GNS-only bodies; TCP refuses them. |
-| Lockstep app kinds | 4 | 82 link report (63 bytes: per remote open/lost and smoothed RTT, plus the sender's active set; feeds both the pair-loss decision and adaptive timing), 83 pair-loss proposal, 84 pledge, 85 confirmation (section 3; slice N4 split the sealed decision into proposal, pledge and confirmation). 80..81 are taken by the LAN credential delivery (`lan_credentials_kind`). |
+| Lockstep app kinds | 4 | 82 link report (63 bytes: per remote open/lost and smoothed RTT, plus the sender's active set; feeds both the pair-loss decision and adaptive timing), 83 pair-loss proposal, 84 pledge (the proposal, a u16 present list, a u16 mask of the sealed seats and 32 bytes for each; 387 bytes at nine seats), 85 confirmation (the proposal, the pledging and the staying seats, the present list of every pledging seat, then its seals as in a pledge; at most 2,471 bytes) (section 3; slice N4 split the sealed decision into proposal, pledge and confirmation). 80..81 are taken by the LAN credential delivery (`lan_credentials_kind`). |
 | `EAWR-NET-1778..1789` | 12 | slice N4, pair loss in battle. Emitted: 1778 you left (excluded or isolated), 1780 no majority/decider, 1781 decision without confirmation, 1782 overlapping second loss, 1783 malformed or unexpected mesh control, 1784 invalid mesh options. Declared in `mesh_errors` and not emitted by N4 (the survivors' notice, the flapping hold-down and the timing freeze are not failures): 1779, 1785, 1786. 1787 is the online match's "the service issues no room codes" (a host that can only be joined by code, such as the online test kit, fails at once on a `room_aliases=0` service; the lobby screen joins through the room list and does not require a code). 1788 is "you were removed by the host" (the Kick of a galactic match); 1789 is spare. The staging refusals reuse 1762 (pair unreachable) and 1764 (mesh incomplete) through two new `LobbyReason` values. |
 | EAWR-NET-1760..1779 | 20 | room service: unknown/closed room, capability, slot reserved/expired/full, locked, not a member, kicked, room budget, reattach refused, roster mismatch; client: pair unreachable direct and relay, pair handshake timeout, mesh incomplete at Start, pair lost in battle, repair failed, departure selected for pair loss, invalid room size. `LobbyReason` values for the new staging refusals take numbers from this range. |
 
@@ -409,8 +414,9 @@ everyone else follows its announcement or leaves.
    topology snapshot per incident and echoes it to the decider. RTT samples are
    excluded. Before the agreed pledge cutoff, the decider confirms only after every
    active seat has echoed the same snapshot. At cutoff a majority of the original
-   active set may confirm it, excluding every missing pledger from the survivor set;
-   later pledges cannot change that result. Without a majority the decider leaves.
+   active set may confirm it, excluding every missing pledger that a majority no longer
+   hears from the survivor set (see "Proof of a confirmation"); after the confirmation
+   pledges cannot change that result. Without a majority the decider leaves.
    The final survivor set must contain at least two seats. A fallback clique must
    still be a majority after missing pledgers are excluded; otherwise nobody confirms.
    One pledge per seat and intersecting majorities prevent competing proposals,
@@ -474,6 +480,32 @@ steady play is rejected: sealed batches are not signed per sender, so a forwarde
 alter another seat's commands. (The existing departure recovery already relays a
 departed seat's retained batches among survivors once, inside its bounded protocol.)
 
+**Proof of a confirmation (legacy EAWR-12368).** In an online room (galactic with two seats or more, skirmish with three or more) no
+seat alone can remove another one:
+- **Seals.** A seal is HMAC-SHA256 under the key two seats share (the room's pair keys) over the match, the sealing seat, the seat
+  it is for, the incident and a statement (`mesh_seal`). A pledging seat seals its pledge for every other active seat; the decider
+  seals the whole confirmation for each of them.
+- **Present list.** A pledge names the seats this one still hears: a link report within three report intervals over an open pair.
+  The proposal is repeated once a second and answered each time, so the decider holds fresh lists.
+- **What counts.** A seat, removed or staying, takes a confirmation only with the decider's seal and valid seals for itself from a
+  majority of the active set; its own pledge counts, and in a match of two the deciding seat's seal is enough. A seat that the
+  proposal keeps is left out over its missing pledge only when, in addition, a majority's lists no longer name it. The decider
+  waits up to 6 s after the cutoff for such lists (`mesh_absence_wait`). In a room a restoration counts only with every pledge.
+- **Left-out reports.** A proposal removes every seat whose report it leaves out. A seat pledges such a proposal only if it no longer
+  hears the left-out seat, or if that seat says itself that it lost a seat that stays and no staying seat contradicts it about their
+  pair. A seat the host removes is exempt.
+- **Incident number.** A seat that pledged a removal does not take a higher incident number from a report. That step is for a seat that
+  missed the confirmation of a restoration.
+- **Delivery.** Such a confirmation proves itself, whoever delivers it. A staying seat that takes one passes it on once, so the
+  decider cannot keep it from a single seat. The first one counts; a different one that keeps the same seat is ignored.
+- **Clock.** One seat's report moves the start of an incident back only as far as leaves 5 s before the cutoff of the first window. A second
+  seat that names as early a start moves it further. With two active seats there is nobody else to ask.
+- **Cost.** A seat that is still heard but does not pledge is not removed: the agreement then fails for everybody (1780 or 1781).
+- **What one modified seat can still do.** Really cut its own pair to a higher seat for the whole repair time (the ordinary rule then removes
+  the higher seat). Make the agreement fail for everybody, for example by changing its reports all the time. As the decider, spoil its seal
+  for one seat; that seat has no proof (1781), which ends the match for the others as well. As a decider, use a list of a few
+  seconds ago against a seat that was silent then. Shorten the first window. The host issues the pair keys and could seal for anybody; it stays trusted.
+
 **Host removal (galactic matches).** The host's link report may name seats it removes (`MeshIncident::eject`). Only reports from
 the host's own authenticated pair are believed. Every receiver counts its pair to a named seat as failed and releases that seat's
 reports in the policy, so the ordinary majority selection, pledge and confirmation remove it; the named seat leaves with
@@ -517,7 +549,8 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
   broadcast; a pending reply stays frozen and a refused comparison aborts Start with its named reason. A campaign room
   (always published at eight) (legacy EAWR-8820) freezes the roster of the seats present after the campaign preparation through the same
   roster lock; an online campaign Start with empty seats has no end-to-end test yet (legacy EAWR-8360). See LLB-18 in [the staging rules](ui/lan-lobby.md).
-- **Incident driver (`MeshIncident`).** One per `LockstepSession` with three or more active seats. The incident ID is "incidents
+- **Incident driver (`MeshIncident`).** One per `LockstepSession` with three or more active seats, and in a galactic room
+  also with two (the lowest one decides alone, `host_decides_pair`). The incident ID is "incidents
   completed + 1"; the time base is the earliest start heard, in the sender's elapsed milliseconds, so seats that noticed the loss
   at different moments still share the grace and the pledge cutoff. A pair lost three times within two minutes is held lost for
   the rest of the incident from this end's own history (flapping hold-down). Each end proves its own relay failure: a remote
@@ -582,7 +615,8 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
   Existing `lock_room` remains the full-capacity test path.
 - **Repair before departure.** The adapter attempts an authenticated replacement during the incident grace. A successful
   repair uses the existing restoration agreement; a failed repair waits for the same decision and departure cutoff.
-- **What the minority side sees.** A seat cut off from the decider receives no confirmation. It cannot continue alone: at the
+- **What the minority side sees.** A seat cut off from the decider still learns the confirmation when it reaches a staying seat, which
+  passes it on. A seat that reaches none of them receives no confirmation. It cannot continue alone: at the
   agreed cutoff it ends with 1780 (no majority) or 1781 (a decision but no confirmation), and a seat a confirmation named ends with
   1778. Neither claims a departure for the other side. The majority's survivors see one line per removed seat,
   `<name> left: their connection to <other> failed.` (`LanView::mesh_notice`, bounded to eight lines); a confirmed removed seat sees
@@ -803,6 +837,8 @@ Decided 2026-10-14 (legacy EAWR-3669):
 
 ### Unconfirmed application timeout
 
+The completeness deadline counts only time in which this peer was pumping: after a gap of three seconds or more between two of its own pumps (a suspended process, a laptop asleep) its open waits count again from the first pump, once per tick, so queued frames, link events and a mesh repair are served before anybody is named (`SessionOptions::own_stall_ms`) (legacy EAWR-4263). The save barrier and the reconnect and resync deadlines do not use this rule.
+
 A required input batch or hash voter that is still missing after the 30-second completeness deadline ends the local match as **Connection lost: the match could not continue**, with no winner. Every still-running peer reaches its own bounded loss deadline. The viewer names the missing peer and diagnostic reason, logs the loss, and saves the completed replay prefix with a companion `.connection-loss.json` reason record; the binary replay format is unchanged. A received quit, a confirmed mesh membership decision, or a closed-stream departure backed by received matching votes from multiple survivors retains its normal departure result. A lone survivor cannot confirm the other peer departed just by voting for itself. The retail observations MP-34 and MP-36 allow timeout-triggered quit processing; the deliberate project deviation is to withhold a winner when membership was not confirmed, so two isolated peers cannot each award themselves the match. Application silence on an otherwise open transport is not a mesh pair-loss report: feeding that evidence into recovery is a separate follow-up.
 
 This application-timeout rule also applies to three or more seats; it does not start a mesh membership incident. An already agreed reconnect policy still holds a closed-stream seat for its existing grace, progress and hard-cap deadlines before an unconfirmed lone-survivor loss ends neutrally. Confirmed mesh failures retain their specific agreement-failure messages. Loss recordings publish complete temporary files by rename in the log directory: the companion is published first and the final replay is the pair's commit marker.
@@ -820,6 +856,8 @@ native readiness barrier, including flushing the host Open markers before a
 synchronous scene handover. A lost guest during that barrier fails with
 EAWR-NET-1301 and cannot produce a half-committed match; late joins get
 EAWR-NET-1305. Incompatible lobby bootstrap formats get EAWR-NET-1306.
+Pair secrets come from the OS random generator; when it fails the host ends the room
+with EAWR-NET-1308 and hands out no secret.
 
 A frozen roster keeps its native slot numbers: a vacant seat is a hole in the mask
 (`roster_mask`), never compacted, and the game side works on the lobby's dense

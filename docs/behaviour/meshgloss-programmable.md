@@ -3,11 +3,50 @@
 The `sph_t0/sph_t0_p0` arithmetic applies to the pinned `MeshGloss.fx` (SHA-256 `d44c399eb75bfa27f274a85d80c24727f4ef73c4b08d485c965c14ad88b5abd0`). See [shader translation](shader-translation.md) for pass selection.
 
 The common-scene sRGB convention and lighting policy below describe the frozen
-prototype and its shader-contract test. The production gloss adapter also decodes
-sRGB texels, computes the material equation in linear space, and encodes the
-result; its output participates in the viewer's stored-value rendering policy
-([rendering](../rendering.md), FP-1). The prototype test remains a separate
-contract and would need a code change if that contract is changed.
+prototype and its shader-contract test. The production adapters multiply the
+stored texel instead (MGL-01 below), within the viewer's stored-value rendering
+policy ([rendering](../rendering.md), FP-1). The prototype keeps its own
+contract and its own test.
+
+## MGL-01: light multiplies the stored texel (legacy EAWR-8269)
+
+| Rule | Presentation contract | Evidence |
+|---|---|---|
+| MGL-01 | The material equation below uses the texel as it is stored in the file. Nothing decodes it before the multiply and nothing encodes the result. Units, props and the space sky draw this way. | Measured on the sea of a mod's space map, distance fog off, one flat colour. The model, the texture and the light that the original's debug build bound at that draw were all read, none was fitted: texel (20, 61, 107), light (0.3004, 0.3082, 0.3239), plus the map's bloom. Multiplying stored values gives (17.7, 53.6, 94.6); the original shows (18, 54, 94). Decoding first gives (19.9, 66.6, 115.7); our earlier adapter showed (19, 66, 116). The compiled effect sets no sRGB read on its sampler. |
+
+Limits of that evidence: one surface at one light level, where twice the light is
+0.6 to 0.65. No picture of the original that we have shows a `MeshGloss` surface
+with known light above 1. The bloom factor (0.5 on a flat area) was read from our
+own viewer and is assumed to be the same in the original.
+
+## MGL-02 to MGL-08: the other lit effects
+
+Read from the compiled effect files of the installed game (each effect's selected
+technique, its programs and its states). `D` is the light, `S` the highlight and
+`B` the texel as stored in the file.
+
+| Rule | Effects | Presentation contract |
+|---|---|---|
+| MGL-02 | all below | The colour is 2 × D × B plus the highlight, on stored values. No sampler asks for an sRGB read and no pass for an sRGB write. D and S are colour outputs of the vertex stage, so each holds 0 to 1 before it is multiplied; the written colour holds 0 to 1 before any fog. A team colour arrives as stored, 0..255 divided by 255. |
+| MGL-03 | `RSkinGloss` | The pixel stage of `MeshGloss`: 2 × D × B + S × B.alpha. The exponent of S is 16; `Shininess` is not read. |
+| MGL-04 | `MeshGlossColorize`, `RSkinGlossColorize` | One shared pixel stage. The surface is B mixed toward B × team colour by B.alpha, so the texture's shading stays visible under the team colour. The colour is 2 × D × surface + S × the red channel of `GlossTexture`; B.alpha is the team colour mask only. The exponent of S is 16. |
+| MGL-05 | `MeshAlpha` | Its only technique is fixed-function: 2 × D × B, alpha B.alpha × D.alpha, no highlight. |
+| MGL-06 | `Tree`, `Grass` | T-04 and G-07 of [vegetation effects](vegetation-effects.md), on stored values: `Tree` adds 2 × S × B.alpha, `Grass` has no highlight. |
+| MGL-07 | `MeshGloss` sky domes on land maps | MGL-01 with the unlit factor 2 × `Emissive` on the stored texel. |
+| MGL-08 | `MeshGloss`, `MeshGlossColorize`, `RSkinGloss`, `RSkinGlossColorize`, `Tree` | S is seen from the place of the camera that draws the picture, new for every picture. A built-in place was wrong: with it the team-colour effect of one model differed from its translated program by 3.3 of 255 on average, 137 at most (legacy EAWR-12569). |
+
+Measured for `RSkinGlossColorize` (MGL-02, MGL-04): leg armour of stormtroopers in a
+picture of the original on Naboo, noon environment, 848 pixels, median (130, 113, 92).
+The armour texel is a neutral (214, 215, 214), so the pixel colour shows the light.
+Over every direction a surface can face, and texels from 0.75 to 1.05 of that one,
+stored values come within 2 levels of the median pixel's colour (90% within 6).
+Decoding to linear colour stays 13 levels away (90% within 19): at red 130 it cannot
+give a blue below 105.
+
+Limits: the other effects are read from their programs, not measured. Tree crowns were
+compared on the same map, but in the original they are shaded (see the unknowns of
+[land fog of war: drawing](land-fog-of-war-draw.md)), so they decide nothing. The frozen
+prototype below does not limit D and S; the production adapters do.
 
 ## Observable source-supported rules
 
@@ -38,8 +77,7 @@ contract and would need a code change if that contract is changed.
   controls gloss contribution, not output coverage in this path.
 - Sampling is linear minification/magnification/mip filtering, wrap U/V and
   clamp W. The frozen prototype uses the common scene's explicit sRGB texture
-  convention; the production gloss adapter also decodes sRGB texels for its
-  linear material equation and encodes the result as described above.
+  convention; the production adapters use the stored texel (MGL-01).
   Depth writes and less-or-equal depth comparison remain enabled. Blending is
   enabled exactly when light-scale alpha is below one, using source-alpha and
   inverse-source-alpha. The accepted renderer baseline disables fog; a produced

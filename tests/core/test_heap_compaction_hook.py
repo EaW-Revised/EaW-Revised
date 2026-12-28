@@ -93,6 +93,14 @@ class NoSimulationReach(unittest.TestCase):
         self.assertIn("std::fprintf(stdout", body)
         self.assertNotIn("UtilityFunctions", body)
 
+    def test_the_compaction_covers_both_heaps(self):
+        # With mimalloc our C++ memory is outside the process heap: compacting only that heap would leave it.
+        self.assertIn("HeapCompactionRunner>(battle_return_heap())", HANDOFF)
+        body = function_body(HANDOFF, "class BattleReturnHeap final")
+        compact = body[body.index("bool compact()"):]
+        self.assertIn("platform::game_heap::give_back_free_memory();", compact)
+        self.assertIn("return process_.compact();", compact)
+
     def test_component_includes_nothing_of_the_simulation(self):
         for text in (HEADER, SOURCE):
             for include in re.findall(r'#include\s+[<"]([^>"]+)[>"]', text):

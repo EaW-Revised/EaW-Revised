@@ -15,6 +15,10 @@ Retail MP-20 (`docs/behaviour/walks/multiplayer.md`): chat is a received **non-s
 - **Recovery.** The host keeps a bounded history. A peer that sees a live line past its next expected sequence, or calls `request_catch_up()`, sends `fetch(first_missing)`; the host answers with the retained lines from that sequence, flagged as replay. A replay that starts after the gap means the host history no longer holds it: the peer counts those lines in `lost_lines()` (for a presentation notice) and continues. History is not persisted and is not part of saves.
 - **Wire** (little-endian, kinds 104..106 after the lobby range): `104 request: channel:u8, len:u16, text`; `105 line: sequence:u64, sender:u32, channel:u8 (bit 7 = replay), len:u16, text`; `106 fetch: first_missing:u64`. Text is canonical UTF-8: no control characters, no leading or trailing space. Malformed or unauthorised frames are dropped and counted in `refused_requests()`; they never end the match.
 
+## Pings (legacy EAWR-9382)
+
+`include/eawr/net/match_ping.hpp` sends the galaxy pings, the spectators' battle pings and the sender of a battle beacon over the same transport, next to the chat: `108 request: target:u8, object:u64, point:3 x f32`; `109 notification: sequence:u64, sender:u32`, then the same payload. The peer that orders the chat orders the pings too, also after it changes. It sends a ping only to the sender's allies, or, for a spectator's, to the other spectators. Each sender has the chat's limit of 4 per 2 s, checked again by the peer that orders the pings; what is over it is dropped. A beacon belongs to the sender whose message has the same player and the same x and y. A ping is not repeated: one sent to a peer that no longer answers, or not yet in charge, is lost. Like chat, a ping is outside `SealedBatch`, replays, saves and every state hash, a bad frame is dropped and counted, and a setup that is still running ignores it.
+
 ## Limits (our choices, not retail values)
 
 | Constant | Value | Why |

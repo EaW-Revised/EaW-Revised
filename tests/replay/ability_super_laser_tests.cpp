@@ -277,6 +277,8 @@ struct HoldCase {
     bool profiled{}; // a motion profile without a space locomotor, as the Eclipse's data gives
     bool locomotor{}; // a motion profile and a space locomotor
     bool cloaks{}, autofire{};
+    bool nebula{}; // a nebula of radius 65 around (100, 200), inside the laser's range
+    std::uint32_t continuation{};
     unsigned ticks{60};
     std::optional<unsigned> save_at; // save after this many ticks and go on in a session made from the save
 };
@@ -317,6 +319,17 @@ HoldTrace run_hold(const HoldCase& scenario, const unsigned workers = 1) {
         if (row.type_id == frigate_type) row.max_hull = units(scenario.target_hull);
     }
     auto movement = motion();
+    if (scenario.nebula) {
+        movement.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
+            decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"),
+            3500, 6, 90, 45, units(50)};
+        tactical::Footprint volume;
+        volume.type_id = 999; volume.layer = tactical::SpaceLayer::static_object;
+        volume.radius = volume.x_extent = volume.y_extent = units(65);
+        volume.obstacle = volume.nebula = true;
+        movement.footprints.push_back(volume);
+        initial.units.push_back({4, 999, 2, at(100, 200), math::identity_quat(), {}});
+    }
     if (!scenario.profiled && !scenario.locomotor) std::erase_if(movement.profiles, [](const auto& row) { return row.type_id == corvette_type; });
     if (scenario.locomotor) movement.hyperspace_cancel_types = {corvette_type};
     tactical::AbilityProfile ordinary;
@@ -328,6 +341,7 @@ HoldTrace run_hold(const HoldCase& scenario, const unsigned workers = 1) {
     nested.kind = tactical::SpecialAbilityKind::super_laser;
     nested.service_interval = 1; nested.beam_max_range = units(300); nested.damage_per_frame = units(50);
     nested.fire_delay_frames = scenario.delay; nested.filter.applicable_categories = 2;
+    nested.laser_continuation_frames = scenario.continuation;
     holder.special = {nested};
     tactical::AbilityTable table; table.profiles = {holder}; table.beam_damage_type = 0; table.humans = {1, 2};
     if (scenario.cloaks) {
@@ -488,6 +502,35 @@ void forced_recharge() {
     }
 }
 
+void nebula_ends_the_use() {
+    // WSPL-05/09: a target that enters a nebula ends the use at once, without a continuation. The recharge follows, in full,
+    // only when the beam had fired. The same jump without a nebula there leaves the use alone.
+    HoldCase base; base.commands = {laser_at(0, 0, 2)};
+    base.expiration = 30; base.continuation = 6;
+    const auto enters_at = [&](const std::uint64_t tick, const bool nebula, const unsigned workers = 1) {
+        auto scenario = base; scenario.nebula = nebula;
+        scenario.commands.push_back(command(tick, 2, 0, 2, tactical::ScriptTeleportPositionPayload{at(100, 200)}));
+        return run_hold(scenario, workers);
+    };
+    const auto open = enters_at(5, false);
+    expect(open.released() && *open.released() > 30, "WSPL-05 control: the jump alone keeps the laser's use");
+    const auto charging = enters_at(5, true);
+    expect(charging.active[4] && charging.released() && *charging.released() <= 6, "WSPL-09: a nebula ends the charge at once");
+    expect(charging.hull.back() == units(3600) && charging.released() && charging.ready.back() == *charging.released(),
+        "WSPL-05: a charge a nebula ends costs no recharge");
+    const auto burning = enters_at(20, true);
+    expect(burning.active[19] && burning.hull[19] < units(3600), "WSPL-05 control: the beam burns before the jump");
+    expect(burning.released() && *burning.released() >= 20 && *burning.released() <= 21,
+        "WSPL-09: a nebula ends the burn at once, without the continuation");
+    if (burning.released()) {
+        const auto end = *burning.released();
+        expect(burning.ready.back() == end + 20, "WSPL-05: a burn a nebula ends is followed by the full recharge");
+        expect(burning.hull.back() == burning.hull[end], "WSPL-05: the beam does no more damage once the use ended");
+    }
+    for (const auto count : {2U, 4U, 8U})
+        expect(enters_at(20, true, count).hashes == burning.hashes, "WSPL-05: the nebula's end hashes equal on 1/2/4/8 workers");
+}
+
 void held_target_is_canonical() {
     HoldCase base; base.commands = {laser_at(0, 0, 2), force_at(13)};
     base.expiration = 8;
@@ -515,6 +558,7 @@ void test_super_laser_controls() {
     target_is_held();
     target_is_dropped();
     forced_recharge();
+    nebula_ends_the_use();
     held_target_is_canonical();
 }
 

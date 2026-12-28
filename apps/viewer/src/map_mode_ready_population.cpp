@@ -7,6 +7,7 @@
 #include "battle_content.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
+#include "shader_activation_owner.hpp"
 #include "frame_diag.hpp"
 #include "render_thread_notice.hpp"
 #include "diag_hub_host.hpp"
@@ -24,13 +25,17 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
-#include <filesystem>
-#include <future>
-#include <utility>
-#include <system_error>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <thread>
+#include <utility>
 
 #include "map_mode_ready_internal.hpp"
 #include "particle_lane.hpp"
@@ -52,14 +57,19 @@ void MapMode::State::prepare_battle_audio(Node3D& host, const EnqueueLoadStep& q
     audio_options.land = state.live_options.land;
     if (audio_options.land && land_map) {
         audio_options.land_environment = state.environment_record_name;
-        // R-WX-03. Copy only the selected record's scenario before the async scan.
-        if (state.environment_record < land_map->environments.size()) {
-            for (const auto& field : land_map->environments[state.environment_record].fields) {
+        // R-WX-03. Copy the records' scenarios before the async scan.
+        for (const auto& record : land_map->environments) {
+            auto& light = audio_options.land_lights.emplace_back();
+            light.environment = record.name.value_or("");
+            for (const auto& field : record.fields) {
                 if (field.id != 0x29 || field.bytes.empty() || field.bytes.back() != std::byte{}) continue;
                 if (std::find(field.bytes.begin(), field.bytes.end(), std::byte{}) != field.bytes.end() - 1) continue;
-                audio_options.land_scenario.assign(reinterpret_cast<const char*>(field.bytes.data()), field.bytes.size() - 1);
+                light.scenario.assign(reinterpret_cast<const char*>(field.bytes.data()), field.bytes.size() - 1);
             }
         }
+        audio_options.land_light = state.environment_record;
+        if (state.environment_record < audio_options.land_lights.size())
+            audio_options.land_scenario = audio_options.land_lights[state.environment_record].scenario;
         for (const auto& placement : land_map->placements) {
             if (!placement.position || placement.type_resolution != assets::TypeResolution::unique
                 || placement.type_candidates.size() != 1) continue;
@@ -68,6 +78,8 @@ void MapMode::State::prepare_battle_audio(Node3D& host, const EnqueueLoadStep& q
         }
     }
     audio_options.preload = state.live_options.audio_preload;
+    audio_options.demand = state.live_options.audio_demand;
+    audio_options.seat_factions = state.live_session->seat_factions();
     audio_options.corruption_mission = state.options.corruption_mission;
     if (const auto* saved = ActiveSettings::get()) {
         const presentation::ui::SessionValues values = presentation::ui::session_values(*saved);
@@ -104,27 +116,39 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     // Steps outlive this call: a nested queue is a copy of the caller's, never its address.
     const EnqueueLoadStep queue_copy = queue ? *queue : EnqueueLoadStep{};
     // The battle effects' data job, from its launch (battle effects section) to its join (battle effects join section).
-    const auto effects_job = std::make_shared<std::shared_ptr<std::future<void>>>();
+    // At most one of the two: this load's own job, or the data the preparation ahead of Start made (or still makes).
+    struct EffectsJob final {
+        std::shared_ptr<std::future<void>> own;
+        std::shared_ptr<BattleEffectsAhead> ahead;
+    };
+    const auto effects_job = std::make_shared<EffectsJob>();
     // Queues the join of the battle effects' data job (a poll step of its own): finish_prepare, the projectile slots, and the
     // compose's copy of the placed ships.
     const auto join_battle_effects = [](State& state_ref, const EnqueueLoadStep& enqueue_ref,
-                                        std::shared_ptr<std::future<void>>& job) {
-        if (!job) return;
+                                        EffectsJob& effects) {
+        if (!effects.own && !effects.ahead) return;
         State* const state_ptr = &state_ref;
         struct JoinEffects final {
             State* state;
             EnqueueLoadStep enqueue;
-            std::shared_ptr<std::future<void>> future;
+            EffectsJob job;
             bool operator()() const {
-                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                const auto& ahead = job.ahead;
+                if (ahead ? !ahead->done() : job.own->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
                     enqueue(*this);
                     wait_load_worker();
                     return true;
                 }
-                try { future->get(); }
+                try {
+                    if (!ahead) job.own->get();
+                    else if (auto data = ahead->take()) state->battle_effects->adopt(std::move(**data));
+                    else return state->fail_ready("battle effects preparation was stopped");
+                }
                 catch (const std::exception& error) {
                     return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
                 }
+                godot::UtilityFunctions::print("EAWR battle effects models: ", ahead ? "ahead " : "",
+                    godot::String::utf8(state->battle_effects->model_looks_line().c_str()));
                 state->battle_effects->finish_prepare();
                 state->live_session->attach_projectile_models(*state->battle_effects);
                 // The compose's copy of the placed ships, taken in the battle input section before the projectile slots
@@ -133,7 +157,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
                 return true;
             }
         };
-        enqueue_ref(JoinEffects{state_ptr, enqueue_ref, std::exchange(job, nullptr)});
+        enqueue_ref(JoinEffects{state_ptr, enqueue_ref, std::exchange(effects, EffectsJob{})});
     };
     auto* camera_slot = &space_camera_source;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
@@ -205,17 +229,13 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
         if (!config) return state.fail_ready(core::format_diagnostic(config.error()));
         (*camera_slot) = state.load_map_camera(camera::Mode::space, live_failure, &config.value());
         if (!*camera_slot) return state.fail_ready(live_failure);
-        if (state.options.battle_save_camera) {
-            const auto& camera = *state.options.battle_save_camera;
+        if (state.options.battle_save_view.camera) {
+            const auto& camera = *state.options.battle_save_view.camera;
             auto& source = **camera_slot;
-            if (camera[3] >= 0.0F && camera[3] <= 1.0F && camera[4] >= source.constants.yaw_min
-                && camera[4] <= source.constants.yaw_max) {
-                source.config.target_x = camera[0];
-                source.config.target_height = camera[1];
-                source.config.target_y = -camera[2];
-                source.config.zoom = camera[3];
-                source.config.yaw_degrees = camera[4];
-                source.config.field_of_view = camera[5];
+            if (camera.zoom >= 0.0F && camera.zoom <= 1.0F && camera.yaw_degrees >= source.constants.yaw_min
+                && camera.yaw_degrees <= source.constants.yaw_max) {
+                source.config.restored = eawr::viewer::MapCameraConfig::RestoredView{
+                    camera.target, camera.zoom, camera.yaw_degrees, camera.fov_degrees};
             }
         }
     }
@@ -268,7 +288,8 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
             auto* effects = state.battle_effects.get();
             const auto* tables = state.live_session->tables();
             const auto* combat = state.live_session->combat();
-            *effects_job = std::make_shared<std::future<void>>(std::async(std::launch::async,
+            effects_job->ahead = state.live_session->take_effects_ahead();
+            if (!effects_job->ahead) effects_job->own = std::make_shared<std::future<void>>(std::async(std::launch::async,
                 [effects, tables, combat] { effects->prepare_data(*tables, *combat); }));
             // The join is queued after the battle input, fog and audio sections (below), which run on this thread
             // meanwhile. None of them reads or writes what prepare_data writes (the effects' own tables, looks and
@@ -292,6 +313,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     // MAT-10, WGUI-76: a demo battle takes no selection or orders, so it has no battle input.
     if (!state.options.attract) {
         state.battle = std::make_unique<BattleInput>(host);
+        state.battle->restore_control_groups(state.options.battle_save_view.groups);
         state.battle->prepare(*state.filesystem, *state.catalog, *state.live_session,
                               state.options.shaders, queue_copy ? &queue_copy : nullptr);
     }
@@ -383,6 +405,22 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                              emitters = state.unit_emitters.get(), sound = state.battle_audio.get(),
                              fog = state.live_fog.get()]
             (const SpacePopulateContext& context) -> core::Result<SpacePopulateResult> {
+            // The live units' emitters ask for the assets of every classified ship. Reading and parsing them runs beside the
+            // compose of the ships, which changes none of those inputs (checked before the result is used).
+            // Not in a campaign battle: its reserve slots join the population after the compose.
+            if (context.enqueue && emitters && live_session && map_state->live_options.emitters_ahead
+                && !live_session->economy().campaign) {
+                population->on_classified([population, emitters, map_state] {
+                    try {
+                        emitters->start_prepare(UnitEmitters::asset_inputs(*population), map_state->filesystem);
+                    } catch (const std::exception&) {
+                        // No thread for it: the preparation starts after the ships, as without the head start.
+                    }
+                });
+            }
+            // MT-10. Both space entry paths have finished the backdrop (MT-09). The battle owns the
+            // renderer from here, even when every effect was checked and no translator was started.
+            if (map_state->shader_receipt) context.renderer.set_battle_filters(map_state->shader_receipt->filters);
             if (!population->compose(context.renderer, context.map, *filesystem, context.camera,
                                      context.environment_records, context.first_asset, context.first_entity, context.enqueue)) {
                 const std::string failure = population->failure();
@@ -402,26 +440,31 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                             UnitEmitters* emitters;
                             State* state;
                             EnqueueLoadStep enqueue;
-                            std::shared_ptr<std::future<void>> future;
+                            bool beside_ships;
+                            std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
                             bool operator()() const {
-                                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                                if (!emitters->prepare_done()) {
                                     enqueue(*this);
                                     wait_load_worker();
                                     return true;
                                 }
-                                try { future->get(); }
+                                try { emitters->take_prepare(); }
                                 catch (const std::exception& error) {
                                     return state->fail_ready(std::string("emitter preparation failed: ") + error.what());
                                 }
+                                godot::UtilityFunctions::print("EAWR emitter preparation: ", beside_ships ? "beside" : "after",
+                                    " the ships, wait_ms=", std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - since).count());
                                 emitters->finish_prepare_assets();
                                 state->load_report(presentation::ui::load_stage_scene, 1, 1);
                                 return true;
                             }
                         };
                         try {
-                            auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
-                                [emitters, population] { emitters->prepare_assets_data(*population); }));
-                            enqueue(PollEmitters{emitters, map_state, enqueue, std::move(future)});
+                            auto inputs = UnitEmitters::asset_inputs(*population);
+                            const bool beside_ships = emitters->preparing(inputs);
+                            if (!beside_ships) emitters->start_prepare(std::move(inputs), map_state->filesystem);
+                            enqueue(PollEmitters{emitters, map_state, enqueue, beside_ships});
                         } catch (const std::exception& error) {
                             return map_state->fail_ready(std::string("emitter worker failed: ") + error.what());
                         }
@@ -551,6 +594,12 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     live_session->capture_memory_capacity_post_load(*population);
                     godot::UtilityFunctions::print("EAWR live session started");
                 }
+                if (effects) {
+                    effects->set_late_shots(population);
+                    result.late = [effects](const GodotRenderer& renderer, std::vector<sim::RenderInstance>& instances) {
+                        effects->place_late_shots(renderer, instances);
+                    };
+                }
                 result.live = [population, live_session, effects, debris, emitters, sound, fog,
                                map_state](GodotRenderer& renderer, const double delta,
                                           const FixedCamera& camera) {
@@ -563,7 +612,17 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     if (sound) sound->trace_frames(map_state->perf_trace.has_value());
                     map_state->fog_ms = 0.0;
                     map_state->audio_ms = 0.0;
+                    // The renderer gets this frame's live poses once the particles run (below), so they start sooner.
+                    // A frame that ends before that, by a failure or an exception, keeps none of them.
+                    struct PoseHold final {
+                        SpacePopulation& population;
+                        explicit PoseHold(SpacePopulation& owner) noexcept : population(owner) { population.hold_live_poses(true); }
+                        ~PoseHold() { population.drop_held_poses(); }
+                        PoseHold(const PoseHold&) = delete;
+                        PoseHold& operator=(const PoseHold&) = delete;
+                    } pose_hold{*population};
                     auto update = live_session->frame(*population, renderer, delta);
+                    population->hold_live_poses(false);
                     if (startup_trace.pending()) {
                         const auto costs = live_session->tick_costs_after(0);
                         if (!costs.empty()) {
@@ -601,7 +660,9 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                         // #453, #459: the HUD shows this frame's time panel and outcome.
                         {
                             FrameTimer timer(map_state->perf_trace ? &map_state->hud_ms : nullptr, true);
+                            SumLapTimer lap(map_state->hud_lap_slots());
                             map_state->sync_battle_hud();
+                            lap.mark(hud_trace::battle_state);
                         }
                         if (!split_audio || !effects) return false;
                         // #84: the frame's sounds and the unit responses to the player's gestures (taken in the pre phase).
@@ -624,6 +685,9 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     if (emitters) emitters->measure_preparation(map_state->perf_trace.has_value());
                     if (effects) effects->measure_preparation(map_state->perf_trace.has_value());
                     if (!update || update.value().error || !battle.latest) {
+                        if (!population->send_held_poses(renderer) && update) {
+                            return core::Result<SpaceLiveUpdate>::failure(live_session->frame_failure(population->failure()));
+                        }
                         static_cast<void>(window(false));
                         return update;
                     }
@@ -674,6 +738,7 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     // shared_ptrs by value, so the same call runs inline here and, with the lane, on the lane thread.
                     // Values equal what the owners read for themselves before the input existed.
                     const auto retiring = std::make_shared<const std::vector<std::size_t>>(live_session->retiring_ships());
+                    if (emitters) emitters->set_clone_ships(live_session->clone_ships());
                     const auto emitter_frame = [live_session, population, effects, emitters, frame_input]() -> bool {
                         const auto& in = *frame_input;
                         return emitters->frame(*population, in.reached,
@@ -868,12 +933,37 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                         map_state->particle_ms += out.lane_join_wait_ms;
                         GodotParticleBackend::add_frame_work(out.upload_work);
                     };
+                    // Until the finish below owns the particle work, every way out of here (an exception from the renderer
+                    // included) ends that work first: it reads the latches, which go with this frame's locals.
+                    struct UnfinishedParticles final {
+                        const decltype(settle_lane)& settle;
+                        const decltype(emitters)& owner;
+                        const SpacePopulation& population;
+                        bool lane{}, armed{true};
+                        void end() {
+                            armed = false;
+                            if (lane) settle();
+                            else if (owner && owner->final_pending()) static_cast<void>(owner->finish_frame(population));
+                        }
+                        ~UnfinishedParticles() {
+                            if (!armed) return;
+                            try {
+                                end();
+                            } catch (...) { // the first error is the one that counts
+                            }
+                        }
+                    } unfinished{settle_lane, emitters, *population, on_lane};
                     const bool immediate = on_lane && (update.value().quit || update.value().capture_suffix.has_value());
                     if (immediate) settle_lane();
                     // The emitters' last batch may still run on the particle workers (or the whole particle frame on the
                     // lane): the window work meanwhile, then the rest of the frame (finish below), in the view after its
                     // submit when the work is async.
                     const bool pending = on_lane ? !immediate : emitters && emitters->final_pending();
+                    // The particles read the population's poses, never the renderer's.
+                    if (!population->send_held_poses(renderer)) {
+                        unfinished.end();
+                        return core::Result<SpaceLiveUpdate>::failure(live_session->frame_failure(population->failure()));
+                    }
                     const bool combat_owed = window(true);
                     // The rest owns the merged flush from here, at its end (also on a failure).
                     merged_flush.armed = false;
@@ -891,7 +981,9 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                         if (!lane_frame->settled && retiring->empty() && map_state->battle) {
                             try {
                                 FrameTimer timer(map_state->perf_trace ? &map_state->hud_ms : nullptr, true);
+                                SumLapTimer lap(map_state->hud_lap_slots());
                                 map_state->battle->prepare_space_picks(*live_session, *population);
+                                lap.mark(hud_trace::picks);
                                 // Pose data only. Radar permission and selection follow battle input as usual.
                                 map_state->prepare_minimap_squadrons();
                             } catch (...) {
@@ -974,6 +1066,7 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     if (pending) {
                         if (on_lane) update.value().finish = std::move(finish_lane);
                         else update.value().finish = std::move(finish);
+                        unfinished.armed = false; // the view runs the finish on every exit of its step
                         return update;
                     }
                     if (auto finished = on_lane ? finish_lane() : finish(); !finished) {
@@ -1077,6 +1170,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 .live_clock = state.options.interactive || (state.live_session != nullptr && !state.options.attract),
                 .idle_offset = state.idle_offset.value_or(0U),
                 .team_colour = [](const scene::Placement& placement) { return placement.team_colour; },
+                .player_colours = state.live_session && state.live_session->player_colours(),
                 .reject_upload_for_test = state.space_populate_reject_upload_test,
                 .reject_upload_model_for_test = state.space_populate_reject_upload_model,
                 .debug_ship = state.space_place_object,
@@ -1109,6 +1203,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 .model_prefetch = population_uses_texture_prefetch(live, state.live_options.texture_prefetch),
                 .model_prefetch_solid_state = population_uses_texture_prefetch(live, state.live_options.texture_prefetch)
                     && game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root), ViewerPath::utf8(state.options.mod_root)),
+                .compose_models_ahead = live && state.live_options.ship_models_ahead,
             });
         } else if (state.space_place_object || !state.space_hardpoint_states.empty()) {
             return state.fail_ready("--eawr-space-place-object requires --eawr-populate");
@@ -1202,13 +1297,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                     const std::uint32_t last = state.options.interactive || admitted
                         ? tick : std::min(tick, state.options.particle_frames - 1U);
                     const auto view = particles::camera_frame_from_render(camera.eye, camera.target, camera.up);
-                    for (std::uint32_t due = particles::map_owner_samples_due(state.particles->frames(), last);
-                         due != 0; --due) {
-                        if (!state.particles->advance(particles::map_owner_delta(state.particles->frames()), view)) {
-                            return false;
-                        }
-                    }
-                    return true;
+                    return state.particles->advance_to(last, view);
                 },
                 .follow_lighting = [&state](const GodotRenderer& renderer) {
                     if (state.particles) state.particles->follow_lighting(renderer);
@@ -1259,6 +1348,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 // #5355: the shared battle speed notice as last shown (empty outside multiplayer).
                 output << "  \"speed_notice\": " << json(state.speed_notice_text.text()) << ",\n";
                 output << "  \"perf_overlay\": " << state.perf_report_json() << ",\n";
+                output << "  \"debug_draw\": " << state.debug_draw_json() << ",\n";
                 output << "  \"frame_diag\": " << FrameDiag::instance().report_json() << ",\n";
                 output << "  \"diag_hub\": " << DiagHubHost::instance().report_json() << ",\n";
                 output << "  \"net_perf\": " << state.net_perf_json() << ",\n";
@@ -1330,10 +1420,57 @@ bool MapMode::State::finish_ready_space(const bool ready) {
             MemoryAttribution::load_mark("post_trim", stats.cache_retained_bytes, stats.capacity.total_bytes());
         }
         if (ready) TextureCensusJournal::snapshot("post_trim");
+        if (ready) state.release_resolved_xml();
         startup_trace.ready();
         if (ready && state.options.attract) MenuTimeline::mark("attract_load_complete");
         return ready;
     }
+
+// The load leaves every object it read merged in the catalog's cache. What a battle still looks up is made again from the
+// definitions (0.02 ms an object); when the battle is left the host makes all of them again on a worker, for the next Start
+// (MapMode::resolved_xml_rebuild). The menu's battle keeps them, for the Start that follows.
+void MapMode::State::release_resolved_xml() {
+    if (!catalog || options.attract) return;
+    try {
+        resolved_xml_release = std::async(std::launch::async,
+            [held = catalog, dropped = &resolved_xml_dropped] { held->release_resolved_objects(dropped); });
+    } catch (const std::exception&) {
+        catalog->release_resolved_objects(&resolved_xml_dropped); // no thread or no memory: here, behind the loading screen
+    }
+}
+
+std::function<void(const std::atomic<bool>&)> MapMode::resolved_xml_rebuild() {
+    auto& state = *state_;
+    if (state.resolved_xml_release.valid()) state.resolved_xml_release.wait();
+    // Without shared content the battle loaded a catalog of its own, which no later load reads.
+    if (!state.options.content || !state.catalog || state.resolved_xml_dropped.empty()) return {};
+    return [catalog = state.catalog, trims = state.catalog->resolved_trims(),
+            objects = std::exchange(state.resolved_xml_dropped, {})](const std::atomic<bool>& stop) {
+        catalog->remake_resolved_objects(objects, trims, stop);
+    };
+}
+
+struct XmlRebuild final {
+    std::atomic<bool> stop{};
+    std::thread worker;
+    explicit XmlRebuild(std::function<void(const std::atomic<bool>&)> work)
+        : worker([this, remake = std::move(work)] { remake(stop); }) {}
+    ~XmlRebuild() {
+        stop.store(true);
+        worker.join();
+    }
+    XmlRebuild(const XmlRebuild&) = delete;
+    XmlRebuild& operator=(const XmlRebuild&) = delete;
+};
+
+void start_xml_rebuild(std::shared_ptr<XmlRebuild>& running, MapMode& left) {
+    running.reset();
+    try {
+        if (auto work = left.resolved_xml_rebuild()) running = std::make_shared<XmlRebuild>(std::move(work));
+    } catch (const std::exception&) {
+        // No thread or no memory: the next load makes the objects as it asks for them.
+    }
+}
 
 bool MapMode::State::ready_land_population(const assets::Map& map, std::vector<sim::RenderInstance>& instances,
     sim::AssetId& next_asset, sim::EntityId& next_entity, const std::optional<assets::Vec3f> land_fog_rgb) {

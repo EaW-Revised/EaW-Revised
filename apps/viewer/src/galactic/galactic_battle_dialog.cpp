@@ -42,9 +42,9 @@ bool GalacticMode::State::build_battle_dialog() {
         UtilityFunctions::push_warning(String::utf8(textures->page_failure().c_str()));
         pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(catalog->skin.texture_file));
     }
-    auto loaded_text = data::ui::load_language_text_database(*filesystem, "english");
+    auto loaded_text = data::ui::shared_language_text_database(*filesystem, "english");
     if (!loaded_text) { failure = core::format_diagnostic(loaded_text.error()); return false; }
-    auto database = std::make_shared<data::ui::TextDatabase>(std::move(loaded_text).value());
+    const auto database = std::move(loaded_text).value();
     BattleDialog::Style style;
     style.text = [database](std::string_view key) {
         data::ui::TextLookup lookup(*database);

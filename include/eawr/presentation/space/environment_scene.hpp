@@ -2,6 +2,7 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/presentation/lighting/distance_fog.hpp"
+#include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/camera/camera.hpp"
@@ -92,6 +93,12 @@ enum class EnvironmentFamily : std::uint8_t { none, planet, nebula };
 // composes everything else.
 [[nodiscard]] EnvironmentFamily environment_family(const assets::Model& model) noexcept;
 
+// BML-01: the still mesh the original makes of a decoration when the map has loaded. The placement's turn and scale and
+// the bones move the vertex positions; normal and tangent frame stay as the model file stores them, so the object is lit
+// as if it were not turned. A bone that turns to the camera or the light gives its mesh nothing, not even its own place
+// (BML-04). The result has no bone: nothing on it animates or turns. It is drawn with the translation of `placement` alone.
+[[nodiscard]] assets::Model merged_decoration(const assets::Model& model, const Affine& placement);
+
 // -- surfaces of one environment model ---------------------------------------------
 
 enum class SceneRoute : std::uint8_t {
@@ -99,7 +106,7 @@ enum class SceneRoute : std::uint8_t {
     meshadditive,         // MeshAdditive.fx: the t0 additive route
     meshadditive2x,       // MeshAdditive2x.fxo: doubled, saturated additive colour
     meshadditive_vcolor,  // MeshAdditiveVColor.fx: additive times vertex colour
-    skydome,              // Skydome.fx: the sky's BaseTexture, unlit (no cloud layer)
+    skydome,              // Skydome.fx: base and cloud layer under the scene light (docs/behaviour/skydome-effect.md)
     planet,               // Planet.fx: plan_environment_effect t0
     nebula,               // Nebula.fx: plan_environment_effect t0
     legacy_mesh,          // companion surfaces, using the ordinary scene selector
@@ -109,6 +116,30 @@ enum class SceneRoute : std::uint8_t {
 [[nodiscard]] std::string_view to_string(SceneRoute route) noexcept;
 // Existing hand-adapter qualification, shared with activation reporting.
 [[nodiscard]] bool has_environment_adapter(std::string_view shader) noexcept;
+
+// The authored values of a Skydome.fx surface that names a CloudTexture (SKD-01..06). An unauthored value takes the stock
+// effect's own default.
+struct SkydomeMaterial final {
+    std::string cloud_texture;
+    assets::Vec3f emissive{0.0F, 0.0F, 0.0F};
+    float cloud_scale{0.0025F};
+    float cloud_scroll_rate{0.0025F};
+    // The cloud layer moves only when both values are set; a still sky needs no clock.
+    [[nodiscard]] bool scrolls() const noexcept { return cloud_scale != 0.0F && cloud_scroll_rate != 0.0F; }
+};
+// SKD-02: the light a sky takes on `outward`, its negated normal: sun and ambient, without the two fill lights. `all` and `fill`
+// are the scene's matrices, which both hold the ambient term; vector and matrices share one basis.
+[[nodiscard]] assets::Vec3f skydome_irradiance(const lighting::IrradianceMatrices& all, const lighting::IrradianceMatrices& fill,
+    const assets::Vec3f& ambient, const assets::Vec3f& outward) noexcept;
+// Engine-free reference of the arithmetic, for contracts. `irradiance` is the value of skydome_irradiance.
+struct SkydomeVertex final {
+    assets::Vec3f tint;
+    float cloud_weight{};
+    std::array<float, 2> cloud_uv{};
+};
+[[nodiscard]] SkydomeVertex skydome_vertex(const SkydomeMaterial& material, const assets::Vec3f& irradiance,
+    const assets::Vec4f& vertex_colour, const std::array<float, 2>& uv, float time_seconds) noexcept;
+[[nodiscard]] assets::Vec3f skydome_fragment(const SkydomeVertex& vertex, const assets::Vec3f& base, const assets::Vec4f& cloud) noexcept;
 
 struct SceneSurface final {
     std::size_t mesh_index{};
@@ -124,13 +155,12 @@ struct SceneSurface final {
     // Geometry qualified independently of legacy material requirements.
     // Native activation currently admits plain rigid surfaces only.
     bool native_geometry{};
-    // A drawable surface's authored part that is not drawn (a Skydome.fx cloud
-    // layer); empty when nothing is skipped.
-    std::string skipped;
+    // BML-04: a quad that no longer turns shows its back, which the original does not draw.
+    bool one_sided{};
     // One mesh, one submesh, no bones, in the model's own space. A plain
-    // surface has its rigid bone chain baked in; a billboard keeps its local
-    // geometry, and `bone_origin` is its parent's bind-pose origin in model
-    // space.
+    // surface has its rigid bone chain baked in, and `bone_origin` is that
+    // chain's bind-pose origin in model space; a billboard keeps its local
+    // geometry, and `bone_origin` is its parent's.
     assets::Model model;
     assets::Vec3f bone_origin;
     std::string base_texture;
@@ -138,6 +168,8 @@ struct SceneSurface final {
     // has no Color field and carries (1, 1, 1, 1)).
     std::optional<MeshGlossMaterial> meshgloss;
     std::optional<MeshAdditiveMaterial> meshadditive;
+    // Set when a Skydome.fx surface names a CloudTexture.
+    std::optional<SkydomeMaterial> skydome;
 };
 
 // Every submesh of every visible mesh, in mesh-then-submesh order. Hidden
@@ -210,6 +242,25 @@ inline constexpr float environment_sky_reach = environment_far_plane * 0.95F;
 // The factor the skies share: the first one with a positive, finite world radius sets it. A sky that draws nothing leaves it
 // unset, so it does not fix the factor at 1 for a smaller sky that follows.
 [[nodiscard]] std::optional<float> latch_sky_reach(std::optional<float> latched, float world_radius) noexcept;
+
+// The largest value (scale or position) a placed object's transform takes: a guard against broken data, about ten times the
+// original's background range (BP-75) and far inside what the fixed-point matrix holds. Maps place planets and moons out to
+// 116,912 (legacy #12654). What is drawn of a far object is decided by far_draw_end below, not here.
+inline constexpr double placed_matrix_limit = 1048576.0;
+// Why a transform cannot be placed, for the report; empty when it can.
+[[nodiscard]] std::optional<std::string> placed_matrix_problem(const Affine& transform);
+
+// An object placed farther out than this on any axis is a far one: the former guard, so nearer objects stay as they were.
+inline constexpr float far_placement_distance = 59'604.0F;
+[[nodiscard]] bool far_placement(const Affine& transform) noexcept;
+// BP-75: the original draws its background scene to exactly environment_far_plane, whatever the tactical camera authors. A
+// map with a far background object ends its whole view there, so the planet is cut where the original cuts it. The world
+// scene goes to where the camera stops drawing objects: its Object_Fade_End (0 when not authored) or its Far_Clip,
+// whichever is nearer; a far world object gets that end. Both are depths along the view axis.
+[[nodiscard]] float far_draw_end(float far_clip, float object_fade_end) noexcept;
+// Whether the object's centre lies deeper than `end` in a view from `eye` to `target` (all in source space).
+[[nodiscard]] bool beyond_draw_end(const Affine& transform, const assets::Vec3f& eye, const assets::Vec3f& target,
+                                   float end) noexcept;
 
 // Space_Mode supplies the pose and near plane; the environment needs its own
 // far plane to keep the camera-centred sky and distant backdrop in view.

@@ -11,6 +11,7 @@
 #include <map>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 
 namespace lua_sandbox_test_support {
 
@@ -442,7 +443,8 @@ void host_work_contracts() {
     // A staging loop stops at the per-service cap, long before the instruction budget.
     faults_with("command loop", "while true do Emit(1) end", auth::codes::logical_quota);
     faults_with("post loop", "while true do Test_Signal(1, 0, 'Later') end", auth::codes::logical_quota);
-    faults_with("diagnostic loop", "while true do Warn() end", auth::codes::logical_quota);
+    // A diagnostic is a log line: past its cap it is dropped and the script goes on, but it still costs budget (#9029).
+    faults_with("diagnostic loop", "while true do Warn() end", auth::codes::instruction_budget);
     // Bytes copied across the boundary are charged: a 1 MB name copied in a loop pays 1 MB of budget per call.
     faults_with("large name loop", "local name = string.rep('x', 1048576) while true do Emit(name) end", auth::codes::instruction_budget);
     faults_with("table argument loop", "local t = {} for i = 1, 1000 do t[i] = i end while true do Sink(t) end", auth::codes::instruction_budget);
@@ -453,8 +455,8 @@ void host_work_contracts() {
         expect(run_script(session).empty() && session.removed.empty() && session.commands.size() == 4001,
             "4,000 staged commands fit the per-service cap\n" + joined(session.diagnostics));
     }
-    // The cap boundary is exact: 4,096 staged commands fit, the 4,097th is the logical-quota fault, and so for 1,024 and
-    // 1,025 diagnostics.
+    // The cap boundary is exact: 4,096 staged commands fit, the 4,097th is the logical-quota fault. Of 1,025 diagnostics
+    // the first 1,024 arrive with one line about the rest, and the script keeps its work.
     {
         Session session = script_session(in_thread("for i = 1, 4096 do Emit(i) end"));
         bind_host_bindings(session);
@@ -462,7 +464,14 @@ void host_work_contracts() {
             "exactly 4,096 staged commands fit\n" + joined(session.diagnostics));
     }
     faults_with("4,097 commands", "for i = 1, 4097 do Emit(i) end", auth::codes::logical_quota);
-    faults_with("1,025 diagnostics", "for i = 1, 1025 do Warn() end", auth::codes::logical_quota);
+    for (const int count : {1024, 1025, 5000}) {
+        Session session = script_session(in_thread("for i = 1, " + std::to_string(count) + " do Warn() end Emit('kept')"));
+        bind_host_bindings(session);
+        expect(run_script(session).empty() && session.removed.empty() && session.commands.size() == 1
+            && session.diagnostics.size() == (count == 1024 ? 1024U : 1025U)
+            && any_contains(session.diagnostics, "diagnostics beyond 1024 were dropped this service") == (count != 1024),
+            std::to_string(count) + " diagnostics: the script goes on, got " + std::to_string(session.diagnostics.size()) + " lines");
+    }
     // A rollback after earlier admitted actions rebuilds the working copy by replaying them, and that rebuild is charged: one
     // call adds 5,000 actions, then every failing call adds one more and rolls back to the 5,000, so a stream of failing calls
     // ends at the budget (a few dozen rebuilds of 5,000 replays) before the 1,024-diagnostic cap.
@@ -1366,7 +1375,94 @@ function Run() local n = 0; for k, v in pairs(t) do n = n + v end; Probe_Value(n
     std::filesystem::remove(path.string() + ".txt", ignored);
 }
 
+// ScriptScheduler::ask: the answers of one instance, after the events it has not heard yet, and nothing left behind: the state, the
+// save, the native host and every later service equal those of a session that was never asked.
+void question_contracts() {
+    const std::string source = R"LUA(
+Heard = 0 Asked = 0
+function Hear() Heard = Heard + 1 Test_Report('heard', Heard) end
+function Ask(word) Asked = Asked + 1 Add(5) Test_Report('asked', word) return Heard * 10 + Asked, 'second' end
+function Say() return 'asked ' .. Asked .. ', holds ' .. Read() end
+function List() return {1} end
+function Quiet() end
+function Broken() error('no answer') end
+function Endless() while true do end end
+function Leave() _ScriptExit() return 'gone' end
+function Refused() Refuse() return 'still here' end
+)LUA";
+    const auto make = [&](const std::shared_ptr<WalletHost>& host) {
+        auto config = default_config(); config.galactic_clock = true; config.retire_on_lua_error = false;
+        config.quotas.instructions_per_service = 10000;
+        Session session = make_session({{"Main.lua", source}}, config);
+        expect(session.scheduler->set_immediate_effect_host(host, 4).has_value(), "question native host");
+        expect(session.scheduler->register_binding("Add", [](auth::BindingContext& context, const auth::ValueList& args) {
+            return context.apply_immediate("add", args); }).has_value()
+            && session.scheduler->register_binding("Read", [](auth::BindingContext& context, const auth::ValueList& args) {
+            return context.query_immediate("credits", args); }).has_value()
+            && session.scheduler->register_binding("Refuse", [](auth::BindingContext& context, const auth::ValueList&) {
+            context.report(auth::codes::invalid_request, "refused"); context.request_exit();
+            return eawr::core::Result<auth::ValueList>::success({}); }).has_value(), "question native bindings");
+        for (const std::uint64_t id : {1U, 2U}) expect(session.scheduler->create_instance(id, "Main.lua").has_value(), "question instance");
+        for (const std::uint64_t id : {1U, 2U}) submit_due(session, id, auth::ScriptEvent::Kind::call, 0, "Hear");
+        return session;
+    };
+    const auto asked_host = std::make_shared<WalletHost>(), quiet_host = std::make_shared<WalletHost>();
+    auto asked = make(asked_host), quiet = make(quiet_host);
+    const auto publications = asked_host->publications;
+    const std::vector<auth::ScriptQuestion> questions{{"Ask", {auth::Value::text("one")}}, {"Say", {}}, {"List", {}}, {"Quiet", {}},
+        {"Not_There", {}}, {"Broken", {}}, {"Ask", {auth::Value::text("two")}}, {"Endless", {}}, {"Say", {}}};
+    for (int round = 0; round < 2; ++round) {
+        const auto answers = asked.scheduler->ask(1, questions);
+        expect(answers.has_value(), "the instance answers");
+        if (!answers) return;
+        const auto& values = answers.value().values;
+        const auto number = [&](std::size_t at) {
+            const auto* value = values.at(at) ? std::get_if<LuaNumber>(&values.at(at)->data) : nullptr;
+            return value ? b64::to_int64_truncate(value->repr) : -1; };
+        const auto* said = values.at(1) ? std::get_if<std::string>(&values.at(1)->data) : nullptr;
+        expect(values.size() == questions.size() && number(0) == 11, "the event that waits is heard first, and the first result is the answer");
+        expect(said && *said == "asked 1, holds 5", "a later question sees the earlier one's writes");
+        expect(!values.at(2) && values.at(3) && std::holds_alternative<std::monostate>(values.at(3)->data) && !values.at(4) && !values.at(5),
+            "a table, a missing function and a failed call have no value, no result is nil");
+        expect(number(6) == 12 && !values.at(7) && !values.at(8), "a failed call ends only itself, a fault ends the rest");
+        expect(answers.value().diagnostics.size() == 2, "the failed call and the fault are reported");
+        expect(answers.value().outcome == auth::InstanceOutcome::faulted && answers.value().diagnostics.back().code == auth::codes::instruction_budget,
+            "the answers say that a fault ended the instance, and which");
+        const auto left = asked.scheduler->ask(1, std::vector<auth::ScriptQuestion>{{"Say", {}}, {"Leave", {}}, {"Say", {}}});
+        expect(left && left.value().outcome == auth::InstanceOutcome::exited && left.value().exit_called && left.value().diagnostics.empty()
+            && left.value().values.at(0), "the answers say that the instance ended by its own exit");
+        const auto refused = asked.scheduler->ask(1, std::vector<auth::ScriptQuestion>{{"Refused", {}}, {"Say", {}}});
+        expect(refused && refused.value().outcome == auth::InstanceOutcome::exited && !refused.value().exit_called
+            && refused.value().diagnostics.size() == 1 && refused.value().values.at(0) && refused.value().values.at(1),
+            "an exit that a binding requested is told apart, and the call that met it answers");
+        const auto stays = asked.scheduler->ask(1, std::vector<auth::ScriptQuestion>{{"Broken", {}}, {"Say", {}}});
+        expect(stays && stays.value().outcome == auth::InstanceOutcome::running && !stays.value().values.at(0) && stays.value().values.at(1),
+            "a failed call does not end the instance, nor does an earlier question's end");
+        expect(asked.scheduler->state_hash().value() == quiet.scheduler->state_hash().value()
+            && asked.scheduler->sync_hash().value() == quiet.scheduler->sync_hash().value()
+            && asked.scheduler->save().value() == quiet.scheduler->save().value(), "the questions leave the script state unchanged");
+        expect(asked_host->publications == publications && asked_host->state.balance == 0, "nothing a question does is published");
+    }
+    expect(!asked.scheduler->ask(3, questions), "an instance that is not there has no answer");
+    const eawr::sim::InlineExecutor executor;
+    const auto texts = [](const std::vector<auth::ScriptCommand>& commands) {
+        std::vector<std::string> out;
+        for (const auto& command : commands) out.push_back(text(command));
+        return out;
+    };
+    for (int tick = 0; tick < 2; ++tick) {
+        const auto a = asked.scheduler->service(executor), b = quiet.scheduler->service(executor);
+        expect(a && b && texts(a.value().commands) == texts(b.value().commands) && a.value().commands.size() == (tick ? 0U : 2U),
+            "the event that waited is delivered once");
+        expect(asked.scheduler->state_hash().value() == quiet.scheduler->state_hash().value(), "later services are equal");
+        for (auto* session : {&asked, &quiet}) submit_due(*session, 1, auth::ScriptEvent::Kind::call, 0, "Quiet");
+    }
+    auto other_clock = make_session({{"Main.lua", source}}, default_config());
+    expect(!other_clock.scheduler->ask(1, questions), "only a scheduler on the galactic clock can be asked");
+}
+
 void run_scheduler() {
+    question_contracts();
     script_profile_contracts();
     serial_continuation_contracts();
     // The same Lua invocation with and without a presentation sink preserves authoritative state.
@@ -1537,6 +1633,21 @@ function Read() Test_Report(hidden, shared.value) end
                "L-23 retail pump rule\n" + joined(session.commands));
     }
 
+    // L-03: a search directory without its slash works, repeats go, and the saved session identity is the normalised one's.
+    {
+        const auto saved = [](std::vector<std::string> directories) {
+            auth::SessionConfig config = default_config();
+            config.script_directories = std::move(directories);
+            Session session = make_session({{"Main.lua", "Test_Report(require('Mod'))\n"}, {"Library/Mod.lua", "return 5\n"}}, std::move(config));
+            const std::string created = run_script(session, 1);
+            expect(created.empty() && session.commands == std::vector<std::string>{"1#0 report 5"}, "L-03 module found " + created);
+            auto bytes = session.scheduler->save();
+            expect(bytes.has_value(), "L-03 save");
+            return bytes ? std::move(bytes).value() : std::decay_t<decltype(bytes.value())>{};
+        };
+        expect(saved({"Library", "Library/", "Library"}) == saved({"Library/"}), "L-03 directories are normalised");
+    }
+
     // require sets _REQUIREDNAME while the module runs and restores it.
     {
         Session session = make_session({{"Main.lua", "_REQUIREDNAME = 'outer'\nTest_Report(require('Mod'), _REQUIREDNAME)\n"},
@@ -1544,6 +1655,43 @@ function Read() Test_Report(hidden, shared.value) end
         expect(run_script(session, 1).empty(), "require create");
         expect(session.commands == std::vector<std::string>{"1#0 report Mod", "1#1 report 5 outer"},
                "_REQUIREDNAME\n" + joined(session.commands));
+    }
+
+    // L-16: an uncaught error carries its script, line and traceback, a missing engine API those of the call.
+    {
+        Session session = make_session({{"Main.lua",
+            "require('Deep')\n"
+            "function Broken()\n    Outer()\n    return 1\nend\n"
+            "function Missing()\n    local value = Test_Missing(1)\n    return value\nend\n"
+            "function Caught()\n    pcall(Outer)\n    error({})\nend\n"
+            "Create_Thread('Broken') Create_Thread('Missing') Create_Thread('Caught')\n"},
+            {"Library/Deep.lua",
+            "local function inner()\n    local missing = nil\n    return missing.field\nend\n"
+            "function Middle()\n    local value = inner()\n    return value\nend\n"
+            "function Outer()\n    Middle()\n    return 1\nend\n"}});
+        expect(session.scheduler->register_binding("Test_Missing", [](auth::BindingContext&, const auth::ValueList&) {
+            eawr::core::Diagnostic error;
+            error.code = std::string(auth::codes::missing_api);
+            error.message = "not implemented";
+            return eawr::core::Result<auth::ValueList>::failure(error);
+        }).has_value(), "L-16 binding");
+        expect(session.scheduler->create_instance(1, "Main.lua").has_value(), "L-16 create");
+        const eawr::sim::InlineExecutor inline_executor;
+        const auto report = session.scheduler->service(inline_executor);
+        const auto rows = report ? report.value().diagnostics : std::vector<auth::ScriptDiagnostic>{};
+        expect(rows.size() == 3, "L-16 every thread reports");
+        if (rows.size() == 3) {
+            expect(rows[0].script == "LIBRARY/DEEP.LUA" && rows[0].line == 3 && rows[0].thread == 0 && rows[0].instance == 1,
+                "L-16 script and line of an error in a module: " + rows[0].script + ":" + std::to_string(rows[0].line));
+            expect(rows[0].traceback == "LIBRARY/DEEP.LUA:3\nLIBRARY/DEEP.LUA:6: in global 'Middle'\n"
+                                        "LIBRARY/DEEP.LUA:10: in global 'Outer'\nMAIN.LUA:3: in global 'Broken'",
+                "L-16 traceback\n" + rows[0].traceback);
+            expect(rows[1].code == auth::codes::missing_api && rows[1].script == "MAIN.LUA" && rows[1].line == 7
+                    && rows[1].traceback == "[C]: in global 'Test_Missing'\nMAIN.LUA:7: in global 'Missing'",
+                "L-16 a missing API reports its call site\n" + rows[1].traceback);
+            expect(rows[2].script.empty() && rows[2].line == 0 && rows[2].traceback.empty(),
+                "L-16 an error value that is no text does not take an earlier caught error's place\n" + rows[2].traceback);
+        }
     }
 
     // C-05.
@@ -1568,6 +1716,23 @@ function Read() Test_Report(hidden, shared.value) end
         expect(run_script(session, 2).empty(), "Thread create");
         expect(session.commands == std::vector<std::string>{"1#0 report kill self", "1#1 report A still live"},
                "Thread aliases\n" + joined(session.commands));
+        // A bad call fails, or is ignored, the same way under both names, and the threads that exist go on.
+        Session bad = script_session(
+            "function A() coroutine.yield(true) Test_Report('A still live') end\n"
+            "Create_Thread('A')\n"
+            "local function same(first, second)\n"
+            "    local ok, text = pcall(first) local again, other = pcall(second)\n"
+            "    return ok, ok == again and text == other\n"
+            "end\n"
+            "Test_Report('create number', same(function() return Create_Thread(5) end, function() return Thread.Create(5) end))\n"
+            "Test_Report('create nothing', same(function() return Create_Thread() end, function() return Thread.Create() end))\n"
+            "for _, slot in ipairs({'x', -1, 99}) do\n"
+            "    Test_Report('kill', same(function() return Create_Thread.Kill(slot) end, function() return Thread.Kill(slot) end))\n"
+            "end\n");
+        expect(run_script(bad, 2).empty(), "Thread error create");
+        expect(bad.commands == std::vector<std::string>{"1#0 report create number false true", "1#1 report create nothing false true",
+                   "1#2 report kill true true", "1#3 report kill true true", "1#4 report kill true true", "1#5 report A still live"},
+               "Thread aliases fail like Create_Thread\n" + joined(bad.commands));
     }
 
     // GA-03: Galactic_Time is the galactic frame count times the frame length; a scheduler with no galactic mode (a skirmish) faults.
@@ -1582,6 +1747,23 @@ function Read() Test_Report(hidden, shared.value) end
         expect(run_script(galactic, 1).empty(), "Galactic_Time galactic create");
         expect(galactic.commands == std::vector<std::string>{"1#0 report galactic true"},
                "Galactic_Time reads the galactic frame\n" + joined(galactic.commands));
+        // At a later frame the answer is that frame's time, also for the immediate host's query clock.
+        for (const bool query : {false, true}) {
+            auto later = default_config();
+            (query ? later.query_clock : later.galactic_clock) = true;
+            Session session = make_session({{"Main.lua", "function Read() Test_Report(GetCurrentTime.Galactic_Time(), GetCurrentTime.Frame()) end\n"}}, later);
+            expect(session.scheduler->create_instance(1, "Main.lua").has_value(), "Galactic_Time later create");
+            const eawr::sim::InlineExecutor executor;
+            auth::ServiceOptions options;
+            for (options.time_tick = 1; *options.time_tick < 90; ++*options.time_tick)
+                expect(session.scheduler->service(executor, options).has_value(), "Galactic_Time earlier frame");
+            auth::ScriptEvent event; event.kind = auth::ScriptEvent::Kind::call;
+            event.key = {90, auth::first_simulation_producer, 1, 0}; event.target = 1; event.name = "Read";
+            expect(session.scheduler->submit_event(event).has_value(), "Galactic_Time later event");
+            const auto report = session.scheduler->service(executor, options);
+            expect(report && report.value().commands.size() == 1 && text(report.value().commands.front()) == "1#0 report 3 90",
+                std::string("Galactic_Time reads frame 90 as 3 seconds on the ") + (query ? "query" : "galactic") + " clock");
+        }
     }
 
     // L-58: StringCompare is case-insensitive string equality; fewer than two arguments or a non-string answer false.
@@ -1677,6 +1859,21 @@ function Read() Test_Report(hidden, shared.value) end
         "ThreadValue.Set('x', 1)\n"
         "Test_Report(ThreadValue('x'))\n",
         "time and thread values outside threads", {"1#0 report 0 0", "1#1 report"});
+    // L-28: ThreadValue.Get(key) is the same read as ThreadValue(key): the calling thread's own value or none, none outside a
+    // thread, and a wrong argument is a note that answers nothing.
+    expect_runs(
+        "function A() ThreadValue.Set('x', 5) Test_Report('a', ThreadValue.Get('x'), ThreadValue('x')) end\n"
+        "function B() ThreadValue.Set('y', 7) Test_Report('b', ThreadValue.Get('x') == nil, ThreadValue.Get('y'))\n"
+        "ThreadValue.Reset() Test_Report('reset', ThreadValue.Get('y') == nil) end\n"
+        "Test_Report('outside', ThreadValue.Get('x') == nil)\n"
+        "Create_Thread('A') Create_Thread('B')\n",
+        "ThreadValue.Get", {"1#0 report outside true", "1#1 report a 5 5", "1#2 report b true 7", "1#3 report reset true"});
+    for (const std::string arguments : {"", "1", "'x', 'y'"}) {
+        Session session = script_session("Test_Report(ThreadValue.Get(" + arguments + ") == nil)\n");
+        expect(run_script(session, 1).empty() && session.commands == std::vector<std::string>{"1#0 report true"}
+                && any_contains(session.diagnostics, "ThreadValue expects one string"),
+            "ThreadValue.Get(" + arguments + ") is noted and answers nothing");
+    }
     {
         Session session = script_session(
             "function T() ThreadValue.Set('x', 5) while true do Test_Report(GetCurrentTime.Frame(), ThreadValue('x')) "

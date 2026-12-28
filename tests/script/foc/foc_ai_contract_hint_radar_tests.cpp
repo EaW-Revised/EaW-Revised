@@ -98,6 +98,7 @@ struct HintWorld {
             function UnblipNone() Remove_Radar_Blip() end
             function UnblipTwo() Remove_Radar_Blip('a', 'b') end
             function Land(u, m) u.Teleport_And_Face(m) end
+            function OwnHint(o) answer = 'unset' answer = o.Get_Hint() end
         )LUA");
         expect(added.has_value(), "BHR: script fixture loads");
         auto created = auth::ScriptScheduler::create({}, std::move(manifest));
@@ -107,6 +108,7 @@ struct HintWorld {
         std::vector<eawr::core::Diagnostic> errors;
         foc::tactical_ai_detail::register_globals(*scripts, world.host, errors);
         foc::tactical_ai_detail::register_methods(*scripts, world.host, errors);
+        foc::tactical_ai_detail::register_battle_object_bindings(*scripts, world.host, errors);
         foc::tactical_ai_detail::register_tactical_presentation(*scripts, world.host, errors);
         expect(errors.empty(), "BHR: production bindings register");
         expect(scripts->create_instance(1, "HINT.LUA").has_value(), "BHR: a script instance");
@@ -197,6 +199,31 @@ void find_hint_cases() {
         [](const foc::detail::ViewUnit& row) { return row.id == marker_a; }), units.end());
     report = fixture.call("Hint", {text("MARKER_GENERIC"), text("dest0")});
     expect(report && is_object(fixture.global("found"), marker_c), "BHR: a destroyed object no longer answers");
+}
+
+bool is_text(const std::optional<auth::Value>& value, const std::string& expected) {
+    if (!value) return false;
+    const auto* found = foc::detail::as_text(*value);
+    return found != nullptr && *found == expected;
+}
+
+void get_hint_cases() {
+    HintWorld fixture;
+    if (!fixture.start()) return;
+    auto report = fixture.call("OwnHint", {object_handle(marker_b)});
+    expect(report && report->diagnostics.empty() && is_text(fixture.global("answer"), "Dest1"),
+        "BHR-11: Get_Hint answers the object's hint as the map stores it");
+    fixture.world.host->setup.hint_objects[2].hint.clear();
+    report = fixture.call("OwnHint", {object_handle(marker_c)});
+    expect(report && report->diagnostics.empty() && is_text(fixture.global("answer"), ""),
+        "BHR-11: a hint object without a stored string answers an empty one");
+    fixture.world.host->setup.hint_objects.erase(fixture.world.host->setup.hint_objects.begin() + 3);
+    report = fixture.call("OwnHint", {object_handle(other_marker)});
+    expect(one_fault(report) && report->diagnostics.front().code == auth::codes::unsupported_api
+            && report->removed_instances.empty() && is_nil(fixture.global("answer")),
+        "BHR-11: an object without hint data answers nothing with a note, and the script goes on");
+    report = fixture.call("OwnHint", {object_handle(gone_marker)});
+    expect(report && report->diagnostics.empty() && is_nil(fixture.global("answer")), "BHR-11: a dead object answers nothing");
 }
 
 void find_all_cases() {
@@ -468,6 +495,7 @@ void radar_blip_cases() {
 
 void hint_radar_bindings() {
     find_hint_cases();
+    get_hint_cases();
     find_all_cases();
     map_hint_row_cases();
     radar_blip_cases();

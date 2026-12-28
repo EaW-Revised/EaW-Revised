@@ -3,15 +3,26 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <span>
 #include <stdexcept>
 
 namespace eawr::script::foc::ai {
 
 using namespace engine_internal;
 
+void Engine::reset_producers() {
+    producers_prepared_ = false;
+    for (auto& [key, candidates] : producers_) {
+        static_cast<void>(key);
+        candidates.clear();
+    }
+    producer_entities_ = 0;
+    producer_candidates_.store(0, std::memory_order_relaxed);
+}
+
 // EX-11: every 0.1 s each unfinished build task takes a free store object of its type, the one
 // the plan's potential plan reserved first; a type the free store no longer holds fails.
-void Engine::prepare_producers(const sim::PartitionExecutor* executor) const {
+void Engine::prepare_producers(const sim::PartitionExecutor* executor) {
     if (producers_prepared_ || !host_->ai_world->available() || host_->view == nullptr) return;
     const auto& world = *host_->ai_world;
     using Key = std::pair<tactical::PlayerId, tactical::TypeId>;
@@ -77,7 +88,7 @@ void Engine::prepare_producers(const sim::PartitionExecutor* executor) const {
         }
     }
     const auto census = world.pads().size() + host_->view->units.size();
-    producer_work_.entities += census;
+    producer_entities_ += census;
     input_counts_.producer_entities += census;
     ++input_counts_.producer_prepasses;
     if (player_inputs_active_) ++input_counts_.late_prepasses;
@@ -85,12 +96,14 @@ void Engine::prepare_producers(const sim::PartitionExecutor* executor) const {
 }
 
 sim::EntityId Engine::producer(const tactical::PlayerId player, const tactical::TypeId type, const sim::EntityId preferred) const {
-    prepare_producers();
+    if (!host_->ai_world->available() || host_->view == nullptr) return 0;
+    if (!producers_prepared_) throw std::logic_error("AI producer lookup before the barrier prepared its index");
     const auto found = producers_.find({player, type});
     if (found == producers_.end()) return 0;
     auto* turn = staged();
     for (const auto id : found->second) {
-        if (turn != nullptr) ++turn->producer_candidates; else ++producer_work_.candidates;
+        if (turn != nullptr) ++turn->producer_candidates;
+        else producer_candidates_.fetch_add(1, std::memory_order_relaxed);
         if (host_->ai_world->pads().contains(id)) {
             if (preferred != 0 && preferred != id) continue;
             bool reserved = pad_claim(id) != nullptr;
@@ -347,6 +360,53 @@ std::optional<math::Vec3> reinforcement_candidate(const math::Vec3& requested, c
     return tactical::reinforcement_search_candidate(requested, attempt, yaw, bounds);
 }
 
+namespace {
+// WLAI-24: validate the whole purchase before publishing any assignments. The
+// movement roster distinguishes a direct object's body from its same-type root.
+std::vector<sim::EntityId> landed_force(const Host& host, const PlayerAi& player, const Block& block) {
+    const auto* binding = host.world->land_company_binding(block.reinforcing);
+    const auto* movement = host.world->land_movement();
+    if (!binding || !movement || !block.pool_token) return {};
+    if (binding->company.direct_object && (binding->members.size() != 1 || binding->members.front().type != binding->type))
+        return {};
+    if (binding->company.members.size() != binding->members.size()) return {};
+    const auto members = movement->members();
+    const auto squads = movement->squads();
+    const auto& rows = host.view->units;
+    const auto available = [&](const ViewUnit& unit) {
+        return unit.id > block.entity_floor && unit.owner == player.player && unit.purchase_token == block.pool_token
+            && !unit.craft && !unit.ai_excluded && (!unit.hull || unit.hull->raw() > 0)
+            && !player.assigned.contains(unit.id) && !player.reserved.contains(unit.id);
+    };
+    std::vector<sim::EntityId> result;
+    std::size_t index = 0;
+    // Member IDs follow the binding's creation order, even when wrappers interleave.
+    auto row = std::upper_bound(rows.begin(), rows.end(), block.entity_floor,
+        [](sim::EntityId key, const ViewUnit& unit) { return key < unit.id; });
+    for (; row != rows.end(); ++row) {
+        if (row->owner != player.player || row->purchase_token != block.pool_token) continue;
+        const auto member = std::lower_bound(members.begin(), members.end(), row->id,
+            [](const auto& entry, sim::EntityId key) { return entry.object < key; });
+        if (member == members.end() || member->object != row->id) continue;
+        if (!available(*row) || index >= binding->members.size() || row->type != binding->members[index].type
+            || member->squad >= squads.size()) return {};
+        const auto& squad = squads[member->squad];
+        const auto* root = host.view->find(squad.object);
+        if (!root || root->id != squad.object || !available(*root) || root->type != block.reinforcing) return {};
+        // LR5-11: each entry asks for a team itself. A team joins as its root, a lone entry as its body.
+        if (binding->company.members[index].create_team && !binding->company.direct_object) {
+            if (!result.empty() && result.back() > squad.object) return {};
+            if (result.empty() || result.back() != squad.object) result.push_back(squad.object);
+        } else {
+            result.push_back(row->id);
+        }
+        ++index;
+    }
+    if (index != binding->members.size()) return {};
+    return result;
+}
+} // namespace
+
 void Engine::service_reinforcements(PlayerAi& player) {
     auto taskforces_ = all_taskforces();
     const auto native_record_write = native_record_scope();
@@ -370,6 +430,57 @@ void Engine::service_reinforcements(PlayerAi& player) {
                 work().reinforcement_candidates += result->candidates;
                 work().reinforcement_search_ns += result->nanoseconds;
             }
+        }
+        auto& purchases = tf->second.pooled;
+        const bool land = host_->world && host_->world->domain() == tactical::BattleDomain::land
+            && !host_->ai_world->economy().campaign;
+        if (land && block.reinforcing != 0) {
+            // A stale request must never claim or discard a different queued purchase.
+            if (purchases.empty() || purchases.front().token != block.pool_token || purchases.front().type != block.reinforcing) {
+                block.result = false;
+                block.reinforcing = 0;
+                block.reinforcement_attempt = 0;
+            } else if (host_->world->land_purchase_pending(player.player, block.pool_token)) {
+                continue;
+            }
+        }
+        if (land) {
+            // Check before the first order and every retry. A refund has a new
+            // token and is available only through a new selection.
+            const auto* account = host_->economy(player.player);
+            using Tokens = std::span<const std::uint64_t>;
+            const auto tokens = account ? Tokens{account->pool_tokens} : Tokens{};
+            while (!purchases.empty()) {
+                const auto purchase = purchases.front();
+                const auto held = player.reserved_pool_tokens.find(purchase.token);
+                const bool owns = purchase.token && held != player.reserved_pool_tokens.end() && held->second == plan->goal;
+                const auto token = std::find(tokens.begin(), tokens.end(), purchase.token);
+                const auto index = static_cast<std::size_t>(token - tokens.begin());
+                if (owns && account && token != tokens.end() && index < account->pool.size()
+                    && account->pool[index] == purchase.type) {
+                    if (block.reinforcing && block.issued < static_cast<std::uint64_t>(frame_))
+                        block.reinforcing = 0; // refused before consumption, retry the same reserved token
+                    break;
+                }
+                const auto arrived = owns && account && block.reinforcing && token == tokens.end()
+                    ? landed_force(*host_, player, block) : std::vector<sim::EntityId>{};
+                if (arrived.empty()) block.result = false;
+                for (const auto unit : arrived) {
+                    tf->second.units.push_back(unit);
+                    tf->second.had_units = true;
+                    player.assigned[unit] = tf->second.id;
+                    record(plan, player.player, "reinforced", std::to_string(unit));
+                }
+                if (owns) {
+                    auto& count = player.reserved_pool[purchase.type];
+                    if (count != 0) --count;
+                    player.reserved_pool_tokens.erase(held);
+                }
+                purchases.erase(purchases.begin());
+                block.reinforcing = 0;
+                block.reinforcement_attempt = 0;
+            }
+        } else if (block.reinforcing != 0) {
             const auto& units = host_->view->units;
             const auto* account = host_->economy(player.player);
             const bool consumed = account != nullptr

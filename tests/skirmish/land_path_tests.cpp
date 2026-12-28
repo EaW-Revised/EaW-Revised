@@ -64,6 +64,39 @@ void coordinates() {
     expect(land_footprint(whole(40), whole(20)) == LandFootprint{-2, 2}, "two cells each side");
 }
 
+void occupation_grids() {
+    auto field = make_field({"..........", ".....#....", "..........", ".....#....", ".........."});
+    auto req = request(*field.terrain, 2, 2, 8, 2);
+    req.radius = whole(15);
+    req.occupation_width = 1;
+    const auto direct = plan(field, req);
+    expect(direct.status == LandPathStatus::found && direct.nodes.size() == 2,
+        "an authored one-cell grid crosses a gap beside forbidden terrain");
+    expect(!land_segment_admitted(field.occupancy, req.start, req.end, req.radius, req.mask)
+        && land_segment_admitted(field.occupancy, req.start, req.end, req.radius, req.mask, req.occupation_width),
+        "the radius and authored step predicates diverge at the gap");
+    req.end = centre(5, 2);
+    expect(plan(field, req).status == LandPathStatus::found, "a shore endpoint uses the same grid as the route");
+    req.blocked_cells = {2 * field.columns + 6};
+    expect(plan(field, req).status == LandPathStatus::destination_blocked,
+        "a moving neighbour inside the physical radius still blocks the endpoint");
+    req.collision_cells = req.blocked_cells;
+    req.blocked_cells.clear();
+    expect(plan(field, req).status == LandPathStatus::destination_blocked, "a collision cell still excludes physical area");
+    req.allow_collision_edges = true;
+    expect(plan(field, req).status == LandPathStatus::found, "the relaxed pass only lifts collision exclusions");
+    req.occupation_width = 3;
+    req.radius = whole(1);
+    expect(plan(field, req).status == LandPathStatus::destination_blocked, "a wider mod grid refuses the shore endpoint");
+    req.end = centre(8, 2);
+    expect(plan(field, req).status == LandPathStatus::no_route, "a wide mod grid also refuses the narrow intermediate gap");
+    req.occupation_width = 2;
+    req.end = centre(4, 2);
+    expect(plan(field, req).status == LandPathStatus::destination_blocked, "the second row and column of an even grid count");
+    req.occupation_width = 0;
+    expect(plan(field, req).status == LandPathStatus::found, "missing style retains the soft footprint");
+}
+
 void open_ground() {
     auto field = make_field({"..........", "..........", "..........", "..........", ".........."});
     const auto req = request(*field.terrain, 1, 2, 8, 2);
@@ -848,7 +881,7 @@ int installed() {
 
 int main(const int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
-    coordinates(); terrain_masks(); service_contract(); open_ground(); obstacles_and_classes(); off_centre_start_at_a_closed_corner(); footprints_and_width(); detour_limit();
+    coordinates(); occupation_grids(); terrain_masks(); service_contract(); open_ground(); obstacles_and_classes(); off_centre_start_at_a_closed_corner(); footprints_and_width(); detour_limit();
     slicing_and_checkpoints(); grid_changes_during_a_search(); grid_change_before_a_checkpoint(); waiting_survives_a_checkpoint(); admission_and_scheduling(); allocations();
     return checks.finish();
 }

@@ -41,7 +41,18 @@ public:
 #else
         if (const auto* raw = std::getenv("EAWR_GC_REJOIN_SAVE_TICK")) save_text = raw;
 #endif
-        if (!save_text.empty()) save_tick_ = std::strtoull(save_text.c_str(), nullptr, 10);
+        // One tick, or several in rising order separated by commas.
+        for (std::istringstream list(save_text); std::getline(list, save_text, ',');)
+            if (const auto at = std::strtoull(save_text.c_str(), nullptr, 10)) save_ticks_.push_back(at);
+        // A rig run of a large mod may resolve its battles automatically: two viewers of one host cannot hold two fought battles.
+#ifdef _MSC_VER
+        std::size_t auto_length{};
+        static_cast<void>(getenv_s(&auto_length, nullptr, 0, "EAWR_GC_ACCEPTANCE_AUTO_RESOLVE"));
+        auto_resolve_ = auto_length > 1;
+#else
+        const auto* automatic = std::getenv("EAWR_GC_ACCEPTANCE_AUTO_RESOLVE");
+        auto_resolve_ = automatic && *automatic;
+#endif
         hashes_ << "tick,sha256\n"; costs_ << "tick,sim_ms\n"; walls_ << "tick,steady_us\n";
         trace_ << "event,seat,sequence,kind,tick,frame,epoch_us,steady_us\n";
     }
@@ -75,9 +86,9 @@ public:
         const auto own = std::find_if(roster_.begin(), roster_.end(), [&](const auto& row) { return row.seat_id == seat; });
         if (own == roster_.end()) return;
         const auto offset = std::uint64_t{120} + seat.value * 120;
-        // Hot join PR A: the rejoin run may ask for one agreed save at EAWR_GC_REJOIN_SAVE_TICK (this peer only), so the base a
+        // Hot join PR A: the rejoin run may ask for an agreed save at each tick of EAWR_GC_REJOIN_SAVE_TICK (this peer only), so the base a
         // returner receives is fresher than the tick-zero one. Qualification only; the save is the ordinary agreed save.
-        if (save_tick_ && tick >= *save_tick_ && !save_sent_) { submit(SaveRequest{1, false, false, false}); save_sent_ = true; }
+        if (saves_sent_ < save_ticks_.size() && tick >= save_ticks_[saves_sent_]) { submit(SaveRequest{1, false, false, false}); ++saves_sent_; }
         if (tick >= offset && !paused_) { submit(PauseGalaxy{}); paused_ = true; }
         if (tick >= offset + 30 && !resumed_) { submit(ResumeGalaxy{}); resumed_ = true; }
         // The pause consumes a clock-change slot in the 45-second LAN window.
@@ -90,7 +101,7 @@ public:
         }
         const auto* pending = game.pending_conflict();
         if (pending && (pending->invader == own->player || pending->defender == own->player)
-            && choices_.insert(pending->id).second) submit(BattleChoice{pending->id, true});
+            && choices_.insert(pending->id).second) submit(BattleChoice{pending->id, !auto_resolve_});
         const auto* result_context = game.latest_tactical_context();
         if (const auto* result = game.latest_tactical_result(); result && result_context
             && (result_context->invader == own->player || result_context->defender == own->player)
@@ -241,8 +252,9 @@ private:
     bool stock_{}, native_ai_{}, paused_{}, resumed_{}, baseline_speed_{}, speed_{}, waiting_{};
     sim::SeatId seat_{};
     std::ofstream hashes_, costs_, trace_, walls_;
-    std::optional<std::uint64_t> save_tick_;
-    bool save_sent_{};
+    std::vector<std::uint64_t> save_ticks_;
+    std::size_t saves_sent_{};
+    bool save_sent_{}, auto_resolve_{};
     std::vector<sim::galactic::Seat> roster_;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> last_snapshot_;
     std::map<sim::SeatCommandKey, net::SeatInput> pending_;

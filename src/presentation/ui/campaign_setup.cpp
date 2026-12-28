@@ -1,5 +1,7 @@
 #include "eawr/presentation/ui/campaign_setup.hpp"
 
+#include "eawr/presentation/ui/skirmish_setup.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <utility>
@@ -36,11 +38,12 @@ CampaignSetupModel::CampaignSetupModel(std::vector<CampaignFacts> campaigns, std
                                        const CampaignHostSupport support, const CampaignListKind kind)
     : campaigns_(std::move(campaigns)), support_(support), kind_(kind) {
     // WGP-65: listed, not multiplayer, not a tutorial, and the first entry of each set. FES-15: the tutorial picker
-    // lists the tutorial sets instead.
+    // lists the tutorial sets instead, listed or not.
+    const bool tutorial = kind_ == CampaignListKind::tutorial;
     std::vector<std::string> sets;
     for (std::size_t index = 0; index < campaigns_.size(); ++index) {
         const CampaignFacts& entry = campaigns_[index];
-        if (!entry.listed || entry.multiplayer || entry.tutorial != (kind_ == CampaignListKind::tutorial)) continue;
+        if ((!entry.listed && !tutorial) || entry.multiplayer || entry.tutorial != tutorial) continue;
         // An entry without a set is its own set.
         const std::string& key = entry.campaign_set.empty() ? entry.name : entry.campaign_set;
         if (std::any_of(sets.begin(), sets.end(), [&](const std::string& seen) { return same(seen, key); })) continue;
@@ -48,10 +51,11 @@ CampaignSetupModel::CampaignSetupModel(std::vector<CampaignFacts> campaigns, std
         rows_.push_back({index, entry.title.empty() ? entry.name : entry.title, entry.description});
     }
     // WGP-66: ascending Sort_Order, equal keys by title; a stable sort keeps the data's order beyond that.
+    // FES-15: the tutorial picker sorts by title alone.
     std::stable_sort(rows_.begin(), rows_.end(), [&](const CampaignRow& a, const CampaignRow& b) {
         const std::int64_t left = campaigns_[a.campaign].sort_order;
         const std::int64_t right = campaigns_[b.campaign].sort_order;
-        if (left != right) return left < right;
+        if (!tutorial && left != right) return left < right;
         return before(a.title, b.title);
     });
     // WGP-40a: every playable faction, the named ones first in the faction table's own order (nothing sorts the
@@ -67,15 +71,26 @@ CampaignSetupModel::CampaignSetupModel(std::vector<CampaignFacts> campaigns, std
     all_factions_ = factions_;
     // DEV-52: open on the first offered side (the original opens on the last one, WGP-40).
     if (!factions_.empty()) faction_ = 0;
+    select_opening_row();
 }
 
-void CampaignSetupModel::reset() {
+// FES-15: the tutorial picker opens on its first row; the custom list opens with none (WGP-66).
+void CampaignSetupModel::select_opening_row() {
+    if (kind_ == CampaignListKind::tutorial && !rows_.empty()) select_row(0);
+}
+
+void CampaignSetupModel::reset(const std::string_view last_campaign) {
     accepted_.reset(); editing_.reset();
     row_.reset();
+    // WGP-66: only the listed entry itself matches, not another faction's entry of the same set.
+    for (std::size_t i = 0; i < rows_.size() && !last_campaign.empty(); ++i)
+        if (same(campaigns_[rows_[i].campaign].name, last_campaign)) { row_ = i; break; }
+    faction_.reset();
     refresh_factions();
     faction_ = factions_.empty() ? std::nullopt : std::optional<std::size_t>(0); // DEV-52
     difficulty_ = CampaignDifficulty::normal;
     refresh_options_visible();
+    select_opening_row();
 }
 
 void CampaignSetupModel::refresh_factions() {
@@ -115,6 +130,10 @@ void CampaignSetupModel::select_row(const std::optional<std::size_t> row) {
 }
 
 const CampaignRow* CampaignSetupModel::selected() const noexcept { return row_ ? &rows_[*row_] : nullptr; }
+
+std::string_view CampaignSetupModel::selected_name() const noexcept {
+    return row_ ? std::string_view(campaigns_[rows_[*row_].campaign].name) : std::string_view{};
+}
 
 std::string_view CampaignSetupModel::description() const noexcept {
     return row_ ? std::string_view(rows_[*row_].description) : std::string_view{};
@@ -176,7 +195,7 @@ std::optional<CampaignStartRequest> CampaignSetupModel::start_request() const {
     request.difficulty = std::string(to_string(difficulty_));
     request.custom_options = accepted_ && accepted_->custom;
     if (request.custom_options) request.economy = CampaignStartRequest::Economy{
-        found->starting_credits, accepted_->starting, accepted_->maximum};
+        accepted_->credits, accepted_->starting, accepted_->maximum, accepted_->always_auto_resolve};
     return request;
 }
 
@@ -198,11 +217,37 @@ CampaignSetupModel::TechOptions CampaignSetupModel::tech_options() const noexcep
     const auto* found = variant();
     if (!found || !faction_) return {};
     const auto adjustment = factions_[*faction_].displayed_tech_adjustment;
-    return {found->starting_tech + adjustment, found->maximum_tech + adjustment, false};
+    return {found->starting_tech + adjustment, found->maximum_tech + adjustment, false, found->starting_credits};
+}
+std::int64_t CampaignSetupModel::minimum_credits() const noexcept {
+    return variant() ? variant()->minimum_custom_credits : CampaignFacts{}.minimum_custom_credits;
+}
+std::int64_t CampaignSetupModel::maximum_credits() const noexcept {
+    return variant() ? variant()->maximum_custom_credits : CampaignFacts{}.maximum_custom_credits;
+}
+std::int64_t CampaignSetupModel::shown_credits() const noexcept {
+    return setup_credits_clamp({minimum_credits(), maximum_credits()}, tech_options().credits);
+}
+double CampaignSetupModel::credits_button_step() const noexcept {
+    return setup_credits_button_step({minimum_credits(), maximum_credits()});
+}
+bool CampaignSetupModel::select_credits(const double value) {
+    if (!editing_) return false;
+    editing_->credits = setup_credits_edit({minimum_credits(), maximum_credits()}, value);
+    editing_->custom = true;
+    return true;
+}
+bool CampaignSetupModel::select_always_auto_resolve(const bool always) {
+    if (!editing_) return false;
+    editing_->always_auto_resolve = always;
+    editing_->custom = true;
+    return true;
 }
 bool CampaignSetupModel::open_options() {
     if (!options_available()) return false;
     editing_ = tech_options();
+    // WGP-68/70: opening the page clamps working custom credits; without custom options the authored value stays.
+    if (editing_->custom) editing_->credits = shown_credits();
     return true;
 }
 void CampaignSetupModel::close_options(const bool accept) {
@@ -214,7 +259,7 @@ void CampaignSetupModel::default_options() {
     const auto* found = variant();
     if (!found || !faction_) return;
     const auto adjustment = factions_[*faction_].displayed_tech_adjustment;
-    editing_ = TechOptions{found->starting_tech + adjustment, found->maximum_tech + adjustment, false};
+    editing_ = TechOptions{found->starting_tech + adjustment, found->maximum_tech + adjustment, false, found->starting_credits};
 }
 bool CampaignSetupModel::select_starting_tech(const std::int64_t displayed) {
     if (!editing_) return false;

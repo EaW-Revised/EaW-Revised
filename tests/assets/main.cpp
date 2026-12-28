@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -30,11 +31,78 @@ std::vector<std::byte> integer(std::uint32_t v){std::vector<std::byte> out;u32(o
 
 // Original fixture, manually constructed from the public chunk grammar rather
 // than serialized by production code.
+std::vector<std::byte> bone_chunk(std::int32_t parent, std::int32_t billboard = -1) {
+    std::vector<std::byte> bone, name, data;
+    str(name, "ROOT");
+    add(bone, chunk(0x203, name));
+    u32(data, std::bit_cast<std::uint32_t>(parent));
+    u32(data, 1);
+    if (billboard >= 0) u32(data, static_cast<std::uint32_t>(billboard));
+    for (int i = 0; i < 12; ++i) f32(data, (i == 0 || i == 4 || i == 8) ? 1.0F : 0.0F);
+    add(bone, chunk(billboard >= 0 ? 0x206 : 0x205, data));
+    return chunk(0x202, bone, true);
+}
 std::vector<std::byte> model_fixture(std::int32_t parent=-1, std::int32_t billboard=-1){
-    std::vector<std::byte> count;u32(count,1);std::vector<std::byte> bone;std::vector<std::byte> name;str(name,"ROOT");add(bone,chunk(0x203,name));std::vector<std::byte> data;u32(data,std::bit_cast<std::uint32_t>(parent));u32(data,1);if(billboard>=0)u32(data,static_cast<std::uint32_t>(billboard));for(int i=0;i<12;++i)f32(data,(i==0||i==4||i==8)?1.0F:0.0F);add(bone,chunk(billboard>=0?0x206:0x205,data));std::vector<std::byte> skeleton;add(skeleton,chunk(0x201,count));add(skeleton,chunk(0x202,bone,true));
+    std::vector<std::byte> skeleton;
+    add(skeleton, chunk(0x201, integer(1)));
+    add(skeleton, bone_chunk(parent, billboard));
     std::vector<std::byte> connection_header;mini(connection_header,1,integer(0));mini(connection_header,4,integer(0));std::vector<std::byte> connections;add(connections,chunk(0x601,connection_header));std::vector<std::byte> file;add(file,chunk(0x200,skeleton,true));add(file,chunk(0x600,connections,true));return file;
 }
 std::vector<std::byte> animation_fixture(){std::vector<std::byte> info;mini(info,1,integer(1));std::vector<std::byte> rate;f32(rate,30.0F);mini(info,2,rate);mini(info,3,integer(0));std::vector<std::byte> root;add(root,chunk(0x1001,info));return chunk(0x1000,root,true);}
+// A DXT3 (BC2) file with `declared` levels in its header and `payload` bytes after it.
+std::vector<std::byte> bc2_dds(const std::uint32_t edge, const std::uint32_t declared, const std::size_t payload) {
+    std::vector<std::byte> out;
+    for (const std::uint32_t word : {0x20534444U, 124U, 0xa1007U, edge, edge, edge * edge, 0U, declared}) u32(out, word);
+    for (int i = 0; i < 11; ++i) u32(out, 0);
+    for (const std::uint32_t word : {32U, 4U, 0x33545844U, 0U, 0U, 0U, 0U, 0U, 0x401008U, 0U, 0U, 0U, 0U}) u32(out, word);
+    for (std::size_t i = 0; i < payload; ++i) u8(out, static_cast<std::uint8_t>(i % 251));
+    return out;
+}
+eawr::assets::Source source(std::string path, std::size_t size);
+// Bytes after a DDS mip chain belong to no level (#5235: 32x32 DXT3, six levels in 1392 bytes, one more block).
+void dds_trailer_contracts() {
+    constexpr std::size_t chain = 1392;
+    for (const std::size_t extra : {std::size_t{0}, std::size_t{16}, std::size_t{7}, std::size_t{40}}) {
+        const auto bytes = bc2_dds(32, 6, chain + extra);
+        const auto loaded = load_texture(bytes, source("trailer.dds", bytes.size()));
+        const std::string name = std::to_string(extra) + " bytes after the DDS chain: ";
+        expect(bool(loaded), (name + "the file loads").c_str());
+        if (!loaded) continue;
+        const auto& texture = loaded.value();
+        expect(texture.mips.size() == 6 && texture.mips.back().width == 1 && texture.mips.back().height == 1,
+               (name + "the declared levels only").c_str());
+        expect(texture.notices.size() == (extra == 0 ? 0U : 1U)
+                   && (extra == 0 || (texture.notices[0].byte_offset == 128 + chain && texture.notices[0].byte_size == extra)),
+               (name + "the ignored range is noted").c_str());
+    }
+    // A header that declares fewer levels than the file holds still gives every whole level.
+    const auto under = bc2_dds(32, 1, chain);
+    const auto recovered = load_texture(under, source("under.dds", under.size()));
+    expect(recovered && recovered.value().mips.size() == 6 && recovered.value().notices.empty(), "undeclared DDS levels are kept");
+    // One declared 1024-byte level, then room for a second (256 bytes) and 40 bytes more: no chain, so all of it is ignored.
+    const auto junk = bc2_dds(32, 1, 1024 + 256 + 40);
+    const auto single = load_texture(junk, source("junk.dds", junk.size()));
+    expect(single && single.value().mips.size() == 1 && single.value().notices.size() == 1
+               && single.value().notices[0].byte_offset == 128 + 1024 && single.value().notices[0].byte_size == 296,
+           "trailing bytes that do not complete a chain are not taken for a level");
+    const auto cut = bc2_dds(32, 6, chain - 1);
+    expect(!load_texture(cut, source("cut.dds", cut.size())), "a DDS chain that ends inside a declared level is refused");
+}
+// UA-15: one track per given flag word (none: the clip carries no flag for that bone).
+std::vector<std::byte> flagged_animation_fixture(const bool version_two,const std::vector<std::optional<std::uint32_t>>& flags){
+    std::vector<std::byte> info;mini(info,1,integer(1));std::vector<std::byte> rate;f32(rate,30.0F);mini(info,2,rate);mini(info,3,integer(static_cast<std::uint32_t>(flags.size())));
+    if(version_two)for(const std::uint8_t block:{11,12,13})mini(info,block,integer(0));
+    std::vector<std::byte> root;add(root,chunk(0x1001,info));
+    std::vector<std::byte> none;for(int i=0;i<3;++i)f32(none,0.0F);std::vector<std::byte> unused;u16(unused,0xffffU);std::vector<std::byte> still;for(const std::uint16_t part:{0,0,0,32767})u16(still,part);
+    for(std::uint32_t bone=0;bone<flags.size();++bone){
+        std::vector<std::byte> name;str(name,"bone");std::vector<std::byte> track;mini(track,4,name);mini(track,5,integer(bone+1U));
+        if(flags[bone])mini(track,10,integer(*flags[bone]));
+        for(const std::uint8_t vector:{6,7,8,9})mini(track,vector,none);
+        if(version_two){for(const std::uint8_t index:{14,15,16})mini(track,index,unused);mini(track,17,still);}
+        add(root,chunk(0x1002,chunk(0x1003,track),true));
+    }
+    return chunk(0x1000,root,true);
+}
 std::vector<std::byte> dds_fixture(){std::vector<std::byte> out;u32(out,0x20534444);u32(out,124);u32(out,0x100f);u32(out,1);u32(out,1);u32(out,4);u32(out,0);u32(out,1);for(int i=0;i<11;++i)u32(out,0);u32(out,32);u32(out,0x41);u32(out,0);u32(out,32);u32(out,0x00ff0000);u32(out,0x0000ff00);u32(out,0x000000ff);u32(out,0xff000000);u32(out,0x1000);for(int i=0;i<4;++i)u32(out,0);u8(out,3);u8(out,2);u8(out,1);u8(out,4);return out;}
 std::vector<std::byte> tga_fixture(){std::vector<std::byte> out;u8(out,0);u8(out,0);u8(out,10);for(int i=0;i<5;++i)u8(out,0);for(int i=0;i<4;++i)u8(out,0);u16(out,2);u16(out,1);u8(out,24);u8(out,0x20);u8(out,0x81);u8(out,9);u8(out,8);u8(out,7);return out;}
 eawr::assets::Source source(std::string path,std::size_t size){return {std::move(path),"fixture","test",eawr::vfs::AssetOrigin::loose,size};}
@@ -79,6 +147,24 @@ std::vector<std::byte> connections_chunk(std::uint32_t object_count) {
     std::vector<std::byte> out; add(out, chunk(0x601, header));
     for (std::uint32_t i = 0; i < object_count; ++i) { std::vector<std::byte> fields; mini(fields, 2, integer(i)); mini(fields, 3, integer(0)); add(out, chunk(0x602, fields)); }
     return chunk(0x600, out, true);
+}
+
+void long_bone_chain_tests() {
+    using namespace eawr::assets;
+    constexpr std::int32_t count = 200'000;
+    for (const bool parent_first : {true, false}) {
+        std::vector<std::byte> skeleton;
+        add(skeleton, chunk(0x201, integer(count)));
+        for (std::int32_t i = 0; i < count; ++i) {
+            const auto parent = parent_first ? i - 1 : (i + 1 == count ? -1 : i + 1);
+            add(skeleton, bone_chunk(parent));
+        }
+        auto file = chunk(0x200, skeleton, true);
+        add(file, connections_chunk(0));
+        const auto model = load_model(file, source("chain.alo", file.size()));
+        expect(model && model.value().bones.size() == count,
+               parent_first ? "long chain loads with parents first" : "long chain loads with children first");
+    }
 }
 
 // Retail's model loader dispatches top-level chunks by type and never requires an order (ALO-R1, ALO-R2).
@@ -207,14 +293,58 @@ void image_codec_tests() {
     expect(!load_texture(corrupt, source("corrupt.png", corrupt.size())), "invalid PNG image data is rejected");
     expect(!load_texture(rgba, source("size.png", rgba.size() + 1)), "PNG retains the source-size provenance check");
 }
+
+// A version 1 clip whose tracks carry no per-frame payload: a few hundred bytes for any frame count.
+std::vector<std::byte> static_tracks_fixture(const std::uint32_t frames, const std::uint32_t tracks) {
+    std::vector<std::byte> info, rate, root;
+    f32(rate, 30.0F);
+    mini(info, 1, integer(frames));
+    mini(info, 2, rate);
+    mini(info, 3, integer(tracks));
+    add(root, chunk(0x1001, info));
+    for (std::uint32_t track = 0; track < tracks; ++track) {
+        std::vector<std::byte> name, vec, header;
+        str(name, "BONE");
+        for (int i = 0; i < 3; ++i) f32(vec, 1.0F);
+        mini(header, 4, name);
+        mini(header, 5, integer(track));
+        for (const std::uint8_t type : {std::uint8_t{6}, std::uint8_t{7}, std::uint8_t{8}, std::uint8_t{9}}) mini(header, type, vec);
+        add(root, chunk(0x1002, chunk(0x1003, header), true));
+    }
+    return chunk(0x1000, root, true);
+}
+
+// #6493: the sample budget covers frames times tracks, not each count alone.
+void animation_sample_budget() {
+    using namespace eawr::assets;
+    const auto small = static_tracks_fixture(100, 2);
+    const auto loaded = load_animation(small, source("static.ala", small.size()));
+    expect(loaded && loaded.value().tracks.size() == 2 && loaded.value().tracks[1].samples.size() == 100,
+           "tracks without per-frame payload load at any ordinary length");
+    const auto huge = static_tracks_fixture(8U * 1024U * 1024U + 1U, 2);
+    const auto refused = load_animation(huge, source("huge.ala", huge.size()));
+    expect(!refused && refused.error().code == diagnostic_codes::limit, "a small file cannot ask for more samples than the limit");
+}
 }
 int main(){using namespace eawr::assets;
     image_codec_tests();
+    animation_sample_budget();
     auto mb=model_fixture();auto model=load_model(mb,source("data/art/models/test.alo",mb.size()));expect(bool(model),"valid minimal ALO loads");if(model){expect(model.value().bones.size()==1,"ALO retains bone");expect(model.value().bones[0].relative_transform[4]==1.0F,"ALO retains source float transform");}
     for(const int mode : {0,1,2,3,6,7}){auto encoded=model_fixture(-1,mode);auto decoded=load_model(encoded,source("billboard.alo",encoded.size()));expect(decoded&&decoded.value().bones[0].billboard==static_cast<std::uint32_t>(mode),"0x206 bone retains authored billboard mode");}
     auto cycle=model_fixture(0);auto bad_cycle=load_model(cycle,source("cycle.alo",cycle.size()));expect(!bad_cycle&&bad_cycle.error().code==diagnostic_codes::hierarchy_cycle,"bone self-cycle is rejected");
+    long_bone_chain_tests();
     auto truncated=mb;truncated.pop_back();auto bad_bounds=load_model(truncated,source("short.alo",truncated.size()));expect(!bad_bounds,"truncated chunk is rejected");
+    {
+        const std::vector<std::optional<std::uint32_t>> flags{1U,0U,std::nullopt,2U,3U};
+        for(const bool version_two:{true,false}){
+            const auto bytes=flagged_animation_fixture(version_two,flags);const auto flagged=load_animation(bytes,source("flagged.ala",bytes.size()));
+            expect(bool(flagged)&&flagged.value().tracks.size()==flags.size(),"an ALA with bone flags loads");if(!flagged)continue;
+            for(std::size_t track=0;track<flags.size();++track)
+                expect(flagged.value().tracks[track].rests_in_base_pose==(version_two&&(track==0||track==4)),"only the lowest flag bit of a version 2 clip marks a resting bone");
+        }
+    }
     auto ab=animation_fixture();auto animation=load_animation(ab,source("test.ala",ab.size()));expect(bool(animation),"valid minimal ALA loads");if(animation){expect(animation.value().stored_frame_count==1,"ALA preserves stored terminal frame");expect(animation.value().playable_frame_count==0,"ALA exposes duplicate-terminal convention");expect(animation.value().duration_seconds==0.0F,"ALA exposes deterministic playable duration");}
+    dds_trailer_contracts();
     auto db=dds_fixture();auto dds=load_texture(db,source("test.dds",db.size()));expect(bool(dds),"valid uncompressed DDS loads");if(dds){expect(dds.value().format==PixelFormat::bgra8,"DDS channel masks retained");expect(dds.value().mips[0].bytes.size()==4,"DDS mip payload retained");}
     auto volume=db;volume[24]=std::byte{2};auto volume_result=load_texture(volume,source("volume.dds",volume.size()));expect(!volume_result&&volume_result.error().code==diagnostic_codes::limit&&volume_result.error().message.find("volume")!=std::string::npos,"volume DDS has a specific representation-limit diagnostic");
     auto tb=tga_fixture();auto tga=load_texture(tb,source("test.tga",tb.size()));expect(bool(tga),"valid RLE TGA loads");if(tga){expect(tga.value().format==PixelFormat::rgba8,"TGA decodes to RGBA8");expect(tga.value().mips[0].bytes[0]==std::byte{7}&&tga.value().mips[0].bytes[3]==std::byte{0xff},"TGA BGR conversion and opaque alpha");}

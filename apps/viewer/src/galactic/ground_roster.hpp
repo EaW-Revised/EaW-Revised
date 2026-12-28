@@ -19,6 +19,13 @@ struct GroundCompany {
     PlayerId owner{};
     bool stealth{}; // GHUD-S102: the company skips space combat, so its pad carries the stealth mark
 };
+// GHUD-S104: one landed company the player can count but not name. `kind` numbers its type among the surface's unknown
+// types (first seen first); equal numbers are the same type.
+struct UnknownCompany {
+    std::uint32_t kind{};
+    sim::galactic::UnknownUnitLook look;
+    friend bool operator==(const UnknownCompany&, const UnknownCompany&) = default;
+};
 // GHUD-S68: one built ground special structure of the focused planet, in the planet's
 // creation order (the structure row shows the list front to back).
 struct GroundStructure {
@@ -36,6 +43,7 @@ struct GroundRoster {
     bool destroyed{}, size_known{};
     std::optional<std::size_t> count;
     std::vector<GroundCompany> companies;
+    std::vector<UnknownCompany> unknown; // in landing order; empty when the contents are known
     // GHUD-S68: the planet's current land special-structure capacity, whether the local player
     // may see the built structures (observer `structures` knowledge), and those structures.
     std::size_t structure_capacity{};
@@ -120,7 +128,8 @@ template <class Row>
 // Control supplies a type only for that exact identity/owner. Missing provider
 // rows never become raw control-list contents (#2263/#1156).
 inline GroundRoster ground_roster(const sim::galactic::GalacticSnapshot& snapshot,
-    PlayerId local, ObjectId planet, const GroundRosterIndex* index = nullptr) {
+    PlayerId local, ObjectId planet, const GroundRosterIndex* index = nullptr,
+    const sim::galactic::UnknownUnitLookup& unknown_look = {}) {
     GroundRoster result;
     if (!snapshot.observer() || !snapshot.control()) return result;
     const auto& observer = *snapshot.observer();
@@ -178,7 +187,8 @@ inline GroundRoster ground_roster(const sim::galactic::GalacticSnapshot& snapsho
     if (result.count_known) result.count = static_cast<std::size_t>(std::count_if(
         facts->landed_transports.begin(), facts->landed_transports.end(),
         [](const auto& row) { return row.id && !row.delete_pending; }));
-    if (!result.contents_known) return result;
+    if (!result.contents_known && !result.count_known) return result;
+    std::vector<sim::galactic::TypeId> unknown_types;
     for (const auto& transport : facts->landed_transports) {
         if (!transport.id || transport.delete_pending || !allied(observer.players, facts->allegiance, transport.owner)) continue;
         const auto row = std::find_if(presence->landed.begin(), presence->landed.end(),
@@ -191,6 +201,14 @@ inline GroundRoster ground_roster(const sim::galactic::GalacticSnapshot& snapsho
                 [](const auto& value, auto id) { return value.id < id; });
             const auto display_type = actor != actors.end() && actor->id == row->id && actor->owner == row->owner
                 ? actor->original_type : row->type;
+            if (!result.contents_known) {
+                // GHUD-S104: only the number of its type leaves this loop, never the type or the company's identity.
+                const auto kind = std::find(unknown_types.begin(), unknown_types.end(), display_type) - unknown_types.begin();
+                if (static_cast<std::size_t>(kind) == unknown_types.size()) unknown_types.push_back(display_type);
+                result.unknown.push_back({static_cast<std::uint32_t>(kind),
+                    unknown_look ? unknown_look(display_type) : sim::galactic::UnknownUnitLook{}});
+                continue;
+            }
             const auto skip = snapshot.actor_combat_skip(row->id);
             result.companies.push_back({row->id, display_type, row->owner == local, row->owner, skip && skip.value()});
         }

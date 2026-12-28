@@ -84,6 +84,49 @@ def menus(log):
     return found
 
 
+def expected_screens(states):
+    """The screens the scripted walk (FrontEndMode's test steps) must visit under these logged menus. It opens
+    the campaign staging and goes back exactly when the single-player menu has that entry enabled."""
+    campaign = states.get("single_player", {}).get("IDC_CUSTOM_CAMPAIGN_BUTTON") == "enabled"
+    return ["main_menu", "single_player", "skirmish_setup", "single_player", "main_menu",
+            "multiplayer", "lan_setup", "main_menu", "multiplayer", "main_menu", "options", "main_menu",
+            "load_game", "main_menu", "single_player",
+            *(("campaign_setup", "single_player") if campaign else ()), "main_menu"]
+
+
+class ExpectedWalkContract(unittest.TestCase):
+    """#4456: a mod may keep, disable or drop the custom-campaign entry; the walk is judged by its own menu."""
+    ROUND_TRIP = ["load_game", "main_menu", "single_player", "campaign_setup", "single_player", "main_menu"]
+    NO_TRIP = ["load_game", "main_menu", "single_player", "main_menu"]
+
+    @staticmethod
+    def states(entry):
+        return menus("EAWR front end menu main_menu: IDC_OPTIONS=enabled\n"
+                     "EAWR front end menu single_player: IDC_SKIRMISH_GAMES_BUTTON=enabled" + entry + "\n")
+
+    def test_the_campaign_round_trip_follows_the_logged_entry(self):
+        for entry, tail, other in ((" IDC_CUSTOM_CAMPAIGN_BUTTON=enabled", self.ROUND_TRIP, self.NO_TRIP),
+                                   (" IDC_CUSTOM_CAMPAIGN_BUTTON=disabled", self.NO_TRIP, self.ROUND_TRIP),
+                                   (" IDC_CUSTOM_CAMPAIGN_BUTTON=hidden", self.NO_TRIP, self.ROUND_TRIP),
+                                   ("", self.NO_TRIP, self.ROUND_TRIP)):
+            with self.subTest(entry=entry):
+                expected = expected_screens(self.states(entry))
+                self.assertEqual(expected[-len(tail):], tail)
+                self.assertNotEqual(expected[-len(other):], other)
+
+    def test_the_flow_check_refuses_a_walk_that_does_not_match_the_menu(self):
+        # The real check_flow, up to its screen list: a skipped visit and a visit without an entry both fail,
+        # for a mod as for stock.
+        start = expected_screens(self.states(""))[:-len(self.NO_TRIP)]
+        for entry, walked in ((" IDC_CUSTOM_CAMPAIGN_BUTTON=enabled", self.NO_TRIP),
+                              (" IDC_CUSTOM_CAMPAIGN_BUTTON=disabled", self.ROUND_TRIP), ("", self.ROUND_TRIP)):
+            log = "EAWR front end ready\n" + "".join("EAWR front end screen: " + s + "\n" for s in [*start, *walked])
+            log += "EAWR front end menu single_player:" + entry + "\n"
+            for stock in (True, False):
+                with self.subTest(entry=entry, stock=stock), self.assertRaisesRegex(AssertionError, "Lists differ"):
+                    FrontEndGpu.check_flow(self, subprocess.CompletedProcess([], 0, log), None, stock)
+
+
 class MenuMusicContract(unittest.TestCase):
     def test_menu_updates_preserve_music_and_battle_exit_starts_it(self):
         source = (ROOT / "apps/viewer/src/front_end_mode.cpp").read_text(encoding="utf-8")
@@ -324,19 +367,15 @@ class FrontEndGpu(unittest.TestCase):
                     self.assertIn("EAWR front end report output could not be", result.stdout)
 
     def check_flow(self, result, capture, stock=True):
-        """`stock`: every FoC entry must be there. A mod's dialogs may drop entries (the Remake has
-        no campaign button and its main menu is rejected, so the fallback column stands in): the
-        entries that are there still follow the rules and the core flow still works."""
+        """`stock`: every FoC entry must be there. A mod's dialogs may drop entries: the entries
+        that are there still follow the rules, the core flow still works, and the campaign round trip is
+        expected exactly when the loaded menu offers it (expected_screens)."""
         log = result.stdout
         self.assertEqual(result.returncode, 0, log[-6000:])
         self.assertIn("EAWR front end ready", log)
         screens = SCREEN_LINE.findall(log)
-        self.assertEqual(screens, [
-            "main_menu", "single_player", "skirmish_setup", "single_player", "main_menu",
-            "multiplayer", "lan_setup", "main_menu", "multiplayer", "main_menu", "options", "main_menu",
-            "load_game", "main_menu", "single_player",
-            *(("campaign_setup", "single_player") if stock else ()), "main_menu"], screens)
         states = menus(log)
+        self.assertEqual(screens, expected_screens(states), screens)
 
         def expect(menu, entry, wanted, required):
             if entry in states[menu] or required:

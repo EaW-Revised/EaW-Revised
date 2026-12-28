@@ -8,6 +8,7 @@
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/core/degradation_ledger.hpp"
+#include "../script/foc/ai_data.hpp"
 #include "../script/foc/galactic_ai_actions.hpp"
 #include "../script/foc/galactic_ai_goal_state.hpp"
 #include "../script/foc/galactic_ai_selection_content.hpp"
@@ -71,6 +72,9 @@ using GalacticAiSnapshotActorFactsReader = std::function<core::Result<script::fo
 [[nodiscard]] core::Result<script::foc::galactic_ai::NativeActions::FreestoreMoveInput> read_stock_galactic_ai_freestore_move(
     const GalacticAiUsability&, sim::galactic::PlayerId, const script::foc::galactic_ai::FreestoreFacts&,
     const sim::galactic::GalacticSnapshot&);
+// WGA-451: committed corruption of a planet, the same fact and the same "unavailable" as the ISCORRUPTED perception.
+[[nodiscard]] core::Result<bool> read_stock_galactic_ai_planet_corruption(
+    const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId);
 void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
     GalacticAiSnapshotActorFactsReader, std::function<const sim::PartitionExecutor*()>);
 // Prepare only the actual event frontier in partitioned work, then commit in
@@ -115,6 +119,21 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
 [[nodiscard]] bool story_player_human(const CampaignSetupPlan&, sim::galactic::PlayerId);
 // The galactic AI's stock XML closure (script::foc::galactic_ai::required_xml) restricted to what the mounted view holds (#10403).
 [[nodiscard]] std::vector<std::string> mounted_galactic_ai_required_xml(const vfs::Vfs&);
+// What the galactic AI reads from the mounted files alone: no campaign, seat, difficulty or seed is in it.
+struct GalacticAiDefinitions {
+    std::vector<std::string> xml_paths;                   // LifecycleSetup::xml_paths and xml, mounted extra files included
+    std::map<std::string, std::string, std::less<>> xml;
+    std::vector<std::string> skipped_files;               // one line per mounted file that does not load
+    script::foc::ai::AiData data;
+    script::ScriptModules modules;                        // the frozen module inventory
+    script::foc::ai::galactic_goals::PlanCatalog plans;
+};
+[[nodiscard]] core::Result<GalacticAiDefinitions> load_galactic_ai_definitions(const vfs::Vfs&);
+// load_galactic_ai_definitions, loaded once per catalog and mounted view: the last load is kept, keyed by
+// Catalog::generation() (new for every load) and Vfs::view_identity(), never by an address. A preparation view (no
+// identity) and a recording tag trace load afresh each time. A refusal is not kept.
+[[nodiscard]] core::Result<std::shared_ptr<const GalacticAiDefinitions>> shared_galactic_ai_definitions(const vfs::Vfs&,
+    const data::Catalog&);
 [[nodiscard]] core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galactic_ai_runtime(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&, const units::GalacticTypeTable&,
     const CampaignSetupPlan&, std::vector<script::foc::galactic_ai::PlayerSelection>,

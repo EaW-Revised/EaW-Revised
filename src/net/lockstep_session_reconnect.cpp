@@ -279,7 +279,7 @@ core::Result<void> LockstepSession::install_reconnect_package() {
         departed_[peer] = departed != 0;
         // Ancient batches on a replaced stream are rejected, never accepted as
         // unverified duplicates. Only retained future batches get digest entries.
-        accepted_[peer].resize(static_cast<std::size_t>(frontier - initial_tick_));
+        accepted_[peer].restart(cutoff, frontier);
     }
     if (departed_[self_] || (!resync_staging_ && received_through_[self_] != cutoff))
         return refused<void>(reconnect_errors::log, "rejoining seat is not held at the barrier");
@@ -303,7 +303,7 @@ core::Result<void> LockstepSession::install_reconnect_package() {
                 return refused<void>(reconnect_errors::log, "future batch seat mismatch");
             auto valid = adapter_->validate(input); if (!valid) return valid;
         }
-        accepted_[batch.sender][batch.tick - initial_tick_] = core::sha256(frame);
+        accepted_[batch.sender].set(batch.tick, core::sha256(frame));
         recovery_[batch.sender].emplace(batch.tick, batch);
         ready_[batch.tick].emplace(batch.sender, std::move(batch));
     }
@@ -357,7 +357,7 @@ core::Result<void> LockstepSession::offer_reconnect(PeerIndex peer, std::uint64_
 }
 
 core::Result<void> LockstepSession::receive_reconnect(const Received& received) {
-    if (!options_.reconnect) return refused<void>(reconnect_errors::options, "reconnect was not agreed");
+    if (!options_.reconnect) return reject_frame(received.from, reconnect_errors::options, "reconnect was not agreed");
     if (!options_.reconnect->allow_rejoin) {
         reconnect_notice(reconnect_errors::unavailable, "stream rejoin was not agreed");
         return core::Result<void>::success();
@@ -386,7 +386,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
     }
     auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1);
     std::uint64_t epoch{};
-    if (!read(bytes, epoch, 8)) return refused<void>(reconnect_errors::malformed, "truncated reconnect epoch");
+    if (!read(bytes, epoch, 8)) return reject_frame(received.from, reconnect_errors::malformed, "truncated reconnect epoch");
     // Expiry permanently rejects this epoch. An in-flight returning peer must
     // not be able to stop the survivors' already agreed ordinary departure.
     if (epoch != 0 && (epoch <= completed_reconnect_epoch_
@@ -410,7 +410,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
         if (!read(bytes, phase, 1) || phase > rejoin_link_response || !read(bytes, seat, 4)
             || bytes.size() != (phase % 3 == rejoin_request ? 32U : phase % 3 == rejoin_challenge ? 64U : 96U)
             || !std::equal(bytes.begin(), bytes.begin() + 32, options.match_identity.begin()))
-            return refused<void>(reconnect_errors::identity, "invalid rejoin identity or envelope");
+            return reject_frame(received.from, reconnect_errors::identity, "invalid rejoin identity or envelope");
         bytes = bytes.subspan(32);
         const bool transfer = phase < rejoin_link_request;
         const auto step = phase % 3;
@@ -444,7 +444,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
             return core::Result<void>::success();
         }
         if (options.rejoin_source || seat != seats_[received.from].seat.value)
-            return refused<void>(reconnect_errors::identity, "rejoin seat or survivor role mismatch");
+            return reject_frame(received.from, reconnect_errors::identity, "rejoin seat or survivor role mismatch");
         const auto expected = held_ ? held_->epoch : (agreement_ ? agreement_->reconnect_epoch : reconnect_epoch_ + 1);
         if (departed_[received.from] || agreed_departures_.contains(received.from)
             || epoch != expected || (held_ && held_->target != received.from)
@@ -512,7 +512,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
         if (!options.rejoin_source || !returning_nonces_.contains(received.from) || received.from != *options.rejoin_source || rejoin_offer_received_
             || epoch != options.rejoin_epoch || !read(bytes, tick, 8) || tick >= options_.final_tick_count
             || !read(bytes, total, 8) || total == 0 || total > options.max_log_bytes || bytes.size() != 32)
-            return refused<void>(reconnect_errors::malformed, "invalid rejoin offer or source");
+            return reject_frame(received.from, reconnect_errors::malformed, "invalid rejoin offer or source");
         held_ = HeldSeat{self_, tick, last_now_.value_or(0), epoch,
             std::vector<bool>(seats_.size()), std::vector<bool>(seats_.size()), std::vector<bool>(seats_.size()),
             true, false, false, false, false, {}, 0};
@@ -525,13 +525,13 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
         return core::Result<void>::success();
     }
     if (!held_ || epoch != held_->epoch || departed_[received.from])
-        return refused<void>(reconnect_errors::epoch, "message is not bound to the active reconnect incident");
+        return reject_frame(received.from, reconnect_errors::epoch, "message is not bound to the active reconnect incident");
     if (kind == rejoin_chunk_kind) {
         std::uint64_t offset{};
         if (!options.rejoin_source || received.from != *options.rejoin_source || rejoin_restored_
             || !read(bytes, offset, 8) || offset != incoming_package_.size() || bytes.empty()
             || bytes.size() > 64U * 1024U || bytes.size() > incoming_size_ - incoming_package_.size())
-            return refused<void>(reconnect_errors::log, "reconnect chunk is not contiguous or exceeds bounds");
+            return reject_frame(received.from, reconnect_errors::log, "reconnect chunk is not contiguous or exceeds bounds");
         incoming_package_.insert(incoming_package_.end(), bytes.begin(), bytes.end());
         held_->progress_since_ms = last_now_.value_or(0);
         Bytes progress{rejoin_barrier_kind}; append(progress, epoch, 8); append(progress, 1, 1);
@@ -546,24 +546,24 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
                 || (phase == 0 ? received.from != source || value != 0
                     : received.from != held_->target && received.from != source)
                 || (held_->source && *held_->source != source))
-                return refused<void>(reconnect_errors::malformed, "invalid reconnect progress source");
+                return reject_frame(received.from, reconnect_errors::malformed, "invalid reconnect progress source");
             if (held_->expiry_sent) return core::Result<void>::success();
             if (phase != 0 && !held_->source) {
                 reconnect_notice(reconnect_errors::auth, "ignored progress before survivor authentication announcement");
                 return core::Result<void>::success();
             }
-            held_->source = static_cast<PeerIndex>(source);
             bool progressed = !held_->progress_started;
             if (phase == 1) {
                 if (value > options.max_log_bytes || (source == self_ && value > held_->sent_bytes))
-                    return refused<void>(reconnect_errors::log, "progress exceeds transmitted prefix");
+                    return reject_frame(received.from, reconnect_errors::log, "progress exceeds transmitted prefix");
                 progressed = progressed || value > held_->progress_bytes;
                 held_->progress_bytes = std::max(held_->progress_bytes, value);
             } else if (phase == 2) {
-                if (value > held_->cutoff) return refused<void>(reconnect_errors::log, "progress exceeds replay barrier");
+                if (value > held_->cutoff) return reject_frame(received.from, reconnect_errors::log, "progress exceeds replay barrier");
                 progressed = progressed || !held_->replay_started || value > held_->progress_tick;
                 held_->replay_started = true; held_->progress_tick = std::max(held_->progress_tick, value);
             }
+            held_->source = static_cast<PeerIndex>(source);
             held_->progress_started = true;
             if (progressed) held_->progress_since_ms = last_now_.value_or(0);
             // The source relays verified progress to the old surviving roster.
@@ -574,7 +574,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
         if (replay_in_progress_) return core::Result<void>::success();
         if (!options.rejoin_source || received.from != *options.rejoin_source || rejoin_restored_
             || incoming_package_.size() != incoming_size_ || bytes.size() != 64)
-            return refused<void>(reconnect_errors::log, "incomplete reconnect prefix at barrier");
+            return reject_frame(received.from, reconnect_errors::log, "incomplete reconnect prefix at barrier");
         const std::string hash(bytes.begin(), bytes.end());
         held_->progress_since_ms = last_now_.value_or(0);
         replay_in_progress_ = true;
@@ -587,9 +587,9 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
     if (kind == rejoin_expire_kind) {
         if (options.rejoin_source || received.from == held_->target || bytes.size() != 65
             || adapter_->completed_tick() > held_->cutoff)
-            return refused<void>(reconnect_errors::malformed, "invalid expiry voter");
+            return reject_frame(received.from, reconnect_errors::malformed, "invalid expiry voter");
         const auto unavailable = bytes.back();
-        if (unavailable > 1) return refused<void>(reconnect_errors::malformed, "invalid expiry policy flag");
+        if (unavailable > 1) return reject_frame(received.from, reconnect_errors::malformed, "invalid expiry policy flag");
         if (unavailable) { disable_reconnect("peer history budget exhausted; play continues without reconnect"); held_->unavailable = true; }
         const std::string hash(bytes.begin(), bytes.begin() + 64);
         if (adapter_->completed_tick() < held_->cutoff) {
@@ -606,7 +606,7 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
     if (kind == rejoin_proof_kind) {
         if (bytes.size() != 64 || adapter_->completed_tick() > held_->cutoff
             || (options.rejoin_source && !rejoin_restored_))
-            return refused<void>(reconnect_errors::malformed, "invalid rejoin proof");
+            return reject_frame(received.from, reconnect_errors::malformed, "invalid rejoin proof");
         if (adapter_->completed_tick() < held_->cutoff) {
             const std::string hash(bytes.begin(), bytes.end());
             if (const auto found = pending_rejoin_proofs_.find(received.from);
@@ -630,12 +630,12 @@ core::Result<void> LockstepSession::receive_reconnect(const Received& received) 
         if (kind == rejoin_ready_kind) held_->ready[received.from] = true;
         else {
             if (!held_->sent_ready || !held_->ready[received.from])
-                return refused<void>(reconnect_errors::epoch, "resume arrived before proof/ready agreement");
+                return reject_frame(received.from, reconnect_errors::epoch, "resume arrived before proof/ready agreement");
             held_->resuming = true;
         }
         return core::Result<void>::success();
     }
-    return refused<void>(reconnect_errors::malformed, "unknown reconnect envelope");
+    return reject_frame(received.from, reconnect_errors::malformed, "unknown reconnect envelope");
 }
 
 core::Result<void> LockstepSession::finish_reconnect() {

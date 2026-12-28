@@ -126,6 +126,7 @@ void BattleAudio::release() {
     if (scan_job_.valid()) scan_job_.wait(); // a preparation scan still running writes this object
     // The worker owns its VFS and private resources; join before player/node teardown.
     audio_loader_.reset();
+    audio_prefetcher_.reset();
     async_prepare_.reset(); // an unfinished preload: stops and joins its readers
     pending_audio_.clear();
     pending_music_.reset();

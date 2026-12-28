@@ -321,6 +321,7 @@ void parse_component(const pugi::xml_node node, const Context& context, CommandB
     CommandBarComponent component;
     component.name = trim(node.attribute("Name").value());
     component.logical_path = context.record.canonical_path;
+    component.layer_id = context.record.layer_id;
     component.line = line;
     if (component.name.empty()) {
         context.report(diagnostic_codes::component_invalid, "component has no Name and is skipped", line,
@@ -453,6 +454,8 @@ std::optional<float> CommandBarComponent::number(const Field field) const noexce
 
 std::string_view CommandBarComponent::text(const Field field) const noexcept {
     const FieldValue* value = find(field);
+    if (const auto* names = value ? std::get_if<std::vector<std::string>>(value) : nullptr)
+        return names->empty() ? std::string_view{} : std::string_view(names->front());
     const std::string* result = value ? std::get_if<std::string>(value) : nullptr;
     return result ? std::string_view(*result) : std::string_view{};
 }

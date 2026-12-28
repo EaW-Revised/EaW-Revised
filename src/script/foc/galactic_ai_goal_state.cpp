@@ -17,6 +17,9 @@ namespace eawr::script::foc::ai {
 namespace {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::string_view domain = "eawr-galactic-goals-v4";
+// The battle AI record. Raise it with every change of the fields it saves (tools/ci/save_record_guard.py); v14 adds the
+// pending first goal budget of a side the plot can switch to an AI player (WGS-136).
+constexpr std::string_view tactical_domain = "eawr-tactical-ai-v14";
 constexpr std::uint64_t max_rows = galactic_ai::native_state_max_rows;
 template<class T> inline constexpr bool node_leaf = std::is_arithmetic_v<T> || std::is_enum_v<T>
     || std::is_same_v<T, Real> || std::is_same_v<T, math::Fixed> || std::is_same_v<T, std::string>;
@@ -166,6 +169,7 @@ struct Archive {
     template<class T> void item(galactic_ai::Setting<T>& value) { fields(value.value, value.priority); }
     void item(galactic_ai::TemplatePolicy& value) { fields(value.equations, value.allowances, value.goal_categories, value.goal_types, value.plan_categories, value.plan_types, value.plan_names); }
     void item(math::Vec3& v) { fields(v.x, v.y, v.z); }
+    void item(math::Quat& v) { fields(v.x, v.y, v.z, v.w); }
     void item(Rect& v) { fields(v.x, v.y, v.width, v.height); }
     void item(Target& v) { fields(v.id, v.object, v.cell_x, v.cell_y, v.region, v.x, v.y, v.name); }
     void item(Contrast& v) { fields(v.category, v.force); }
@@ -199,7 +203,7 @@ struct Archive {
         v.threat_range_cap, v.area_threat_scale, v.threat_decay_step, v.low_threat_tolerance,
         v.medium_threat_tolerance, v.high_threat_tolerance, v.health_low_threshold); }
     void item(ThreatEntry& v) { fields(v.weapon, v.power, v.x, v.y, v.radius, v.x0, v.x1, v.y0, v.y1); }
-    void item(AiWeapon& v) { fields(v.hardpoint, v.combat_power, v.range, v.targetable, v.destroyable); }
+    void item(AiWeapon& v) { fields(v.hardpoint, v.combat_power, v.range, v.targetable, v.destroyable, v.offset); }
     void item(AiType& v) { fields(v.type_id, v.name, v.category_bits, v.property_bits, v.abilities,
         v.projectile_types, v.hardpoint_projectiles, v.object_projectile, v.point_defence_script,
         v.corrupt_systems_script, v.locomotor, v.cancels_hyperspace, v.star_base, v.space_special_weapon, v.targeting, v.space_evaluator,
@@ -354,10 +358,12 @@ struct GoalStateCodec {
         if (v.galactic) {
             ar.fields(v.slot, v.next_target_local, v.next_taskforce_local, v.next_plan_local, v.next_instance_local);
         }
-        // Positive admission maps retain the pending first refresh in both the
-        // canonical player bytes and the incremental player-header record.
+        // Positive admission maps and the sides the plot can switch to an AI player (WGS-136)
+        // retain the pending first refresh in both the canonical player bytes and the
+        // incremental player-header record. Every other side keeps its bytes.
         const auto admission = setup.player_ai_start_ticks.find(v.player);
-        if (admission != setup.player_ai_start_ticks.end() && admission->second != 0)
+        if ((admission != setup.player_ai_start_ticks.end() && admission->second != 0)
+            || std::ranges::find(setup.switch_players, v.player) != setup.switch_players.end())
             ar.item(v.admission_pending);
     }
     // Global ascending-ID adapters preserve the existing byte layout without engine-owned rows.
@@ -737,7 +743,7 @@ struct GoalStateCodec {
         destination.staggered_clock_ = staged.staggered_clock_;
         destination.staggered_seeded_ = staged.staggered_seeded_;
         if (!preserve_reports) { destination.records_.clear(); destination.costs_.clear(); }
-        destination.producers_.clear(); destination.producers_prepared_ = false; destination.producer_work_ = {};
+        destination.reset_producers();
         destination.mark_galactic_tasks_changed();
         destination.perception_executor_ = nullptr; destination.scripts_ = nullptr;
     }
@@ -752,12 +758,12 @@ struct GoalStateCodec {
         if (ar.reading) g.constants_.uses_fog_space = configuration.uses_fog_space;
         const auto size = ar.count(g.tracked_.size());
         if (!ar.reading) for (auto& [id, row] : g.tracked_) {
-            auto copied = id; ar.fields(copied, row.entries, row.next_service, row.last_position, row.has_position);
+            auto copied = id; ar.fields(copied, row.entries, row.next_service, row.last_position, row.last_rotation, row.has_position);
         } else {
             g.tracked_.clear(); sim::EntityId previous{};
             for (std::uint64_t i = 0; i < size; ++i) {
                 sim::EntityId id{}; ThreatGrid::Tracked row;
-                ar.fields(id, row.entries, row.next_service, row.last_position, row.has_position);
+                ar.fields(id, row.entries, row.next_service, row.last_position, row.last_rotation, row.has_position);
                 ar.check(id > previous); previous = id; g.tracked_.emplace(id, std::move(row));
             }
         }
@@ -1363,7 +1369,7 @@ core::Result<Bytes> GoalStateContributor::encode(Engine& engine) const {
         Archive ar; ar.galactic_tasks = true;
         // The saved identity is the digest, then (when this load knows them) the digests of the groups it is made of, so a
         // later load that refuses can say which group changed. Only the digest decides; the groups only word the refusal.
-        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{21};
+        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{22};
         ar.fields(tag, version, identity, configuration);
         auto credits = engine.host_->credit_changes;
         GoalStateCodec::runtime(ar, engine, credits);
@@ -1430,7 +1436,7 @@ core::Result<void> GoalStateContributor::restore(const galactic_ai::NativeState&
         std::string tag, identity, configuration; std::uint32_t version{};
         ar.fields(tag, version, identity, configuration);
         // Four separate causes, each named: they used to share one check that reported only an encoding line number.
-        if (tag != domain || version != 21)
+        if (tag != domain || version != 22)
             return fail<void>("the saved AI goal state is a different record (tag or version " + std::to_string(version)
                 + "): it was written by another EAWR version than the one that loads it");
         const auto split = identity.find(' ');
@@ -1470,7 +1476,7 @@ core::Result<Bytes> Engine::save_tactical_native(std::string_view identity,
         if (!host_ || !host_->ai_world || host_->ai_world->goal_mode() == "GALACTIC") return fail<Bytes>("native child requires the tactical provider");
         GoalStateContributor validation({}, std::string(identity));
         if (auto valid = validation.validate(*this); !valid) return core::Result<Bytes>::failure(valid.error());
-        Archive ar; std::string tag = "eawr-tactical-ai-v11", content(identity);
+        Archive ar; std::string tag(tactical_domain), content(identity);
         auto& source = const_cast<Engine&>(*this);
         auto configuration = GoalStateCodec::configuration(source);
         auto barrier = scripts.completed_tick(); ar.fields(tag, content, configuration, barrier);
@@ -1491,9 +1497,18 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
             || host_->ai_world->goal_mode() == "GALACTIC" || !host_->view) return fail<void>("native child needs a rebuilt tactical provider");
         Engine staged(host_, data_, plans_); Archive ar(bytes);
         std::string tag, content, configuration; std::uint64_t barrier{};
-        ar.fields(tag, content, configuration, barrier);
-        ar.check(tag == "eawr-tactical-ai-v11" && content == identity && barrier == scripts.completed_tick()
-            && configuration == GoalStateCodec::configuration(staged));
+        ar.item(tag);
+        // Each cause by name: version, data, settings. Only a damaged record reports an encoding line.
+        if (tag != tactical_domain)
+            return fail<void>("the saved battle AI is a different record (" + (tag.size() <= 64 ? tag : std::string("unreadable tag"))
+                + ", this build reads " + std::string(tactical_domain) + "): it was written by another EAWR version than the one that loads it");
+        ar.fields(content, configuration, barrier);
+        if (content != identity)
+            return fail<void>("the saved battle AI was made with different AI scripts or AI data than are loaded now (game files or mods)");
+        if (configuration != GoalStateCodec::configuration(staged))
+            return fail<void>("the saved battle AI was made with different battle settings (players, factions, difficulty, seed, goals or plans)"
+                " than are loaded now");
+        ar.check(barrier == scripts.completed_tick());
         ar.fields(staged.staggered_clock_.paused_frames, staged.staggered_clock_.held_since, staged.staggered_seeded_);
         ar.check(staged.staggered_clock_.paused_frames <= barrier
             && (!staged.staggered_clock_.held_since || (*staged.staggered_clock_.held_since <= barrier

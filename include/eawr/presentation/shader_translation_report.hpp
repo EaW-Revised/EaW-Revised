@@ -17,7 +17,8 @@ enum class Reason { opted_out, malformed_policy, unsupported_profile, unsupporte
     unsupported_semantic, unsupported_option, unsupported_resource, unsupported_interface,
     malformed_effect, malformed_stage, dependency_unavailable, dependency_integrity,
     dependency_abi, compile_failure, backend_failure, reflection_failure, admission_failure,
-    link_failure, no_fallback, missing_effect, cache_failure, budget_exceeded, cancelled };
+    link_failure, no_fallback, missing_effect, cache_failure, budget_exceeded, cancelled,
+    source_effect, failed_before, translator_stopped, unsupported_technique };
 enum class Severity { warning, error };
 enum class SelectedForm { compiled, source, absent, unknown };
 enum class CoordinateSpace { unknown, source_text, compiled_effect, compiled_stage };
@@ -72,6 +73,12 @@ struct Report {
     std::string details;
     bool counts_partial{}, details_truncated{};
 };
+// The stable one-word name of a reason, as the report prints it.
+[[nodiscard]] std::string_view to_string(Reason reason) noexcept;
+// A name from a mod as printable ASCII on one line: every other byte, the quote and the backslash become \xNN.
+[[nodiscard]] std::string escaped(std::string_view text);
+// "<effect> is not translated: <reason>" for a log, the name escaped.
+[[nodiscard]] std::string refusal_line(std::string_view effect, std::string_view reason);
 // STR-01..07: bounded projection, never an admission decision or outer result.
 // P6 calls on completed activation, retains full records, and delivers once per
 // generation. Processing/retention caps mark counts partial; unseen rows are

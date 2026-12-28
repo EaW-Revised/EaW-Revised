@@ -22,6 +22,7 @@ public:
     bool input(const godot::Ref<godot::InputEvent>&);
     void service();
     [[nodiscard]] bool visible() const noexcept;
+    [[nodiscard]] bool holds_galactic_pause() const noexcept { return galaxy_pause_; } // the open menu's own pause level
     [[nodiscard]] std::string report_json() const;
     void select_slot(std::int64_t index);
     void activate_slot(std::int64_t index);
@@ -87,6 +88,7 @@ private:
     sim::EntityId menu_selection_{};
     std::uint64_t world_leaks_{};
     std::uint64_t modal_admissions_{}, requests_after_fade_{};
+    std::uint64_t save_barrier_frames_{}; // reported only: frames in which a waiting save saw the match's open barrier
     std::optional<std::uint32_t> button_key_;
     std::string widget_failure_;
     GalacticMode::State& state_;
@@ -105,7 +107,7 @@ private:
     std::future<core::Result<std::string>> mod_check_;
     presentation::ui::SavedLoadReview mod_review_;
     std::optional<presentation::ui::SavedGameRequest> approved_load_;
-    std::chrono::steady_clock::time_point token_since_{}; // #8807: when the save in flight was requested
+    viewer::galactic::MultiplayerSaveWait save_wait_; // #8807/#8954: how long the save in flight has made no progress
     std::uint64_t token_{}, completed_saves_{}, completed_loads_{}, restored_tick_{};
     std::string restored_hash_;
     bool started_from_save_{};

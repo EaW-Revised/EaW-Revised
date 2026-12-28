@@ -61,6 +61,7 @@ struct Colour { std::array<std::uint8_t,3> rgb; };
 struct StartPlayer { tactical::Player player; std::optional<Colour> colour; };
 struct StartUnit { tactical::UnitState state; std::string type; };
 struct SkirmishStart { std::vector<StartPlayer> players; std::vector<StartUnit> units; };
+struct SessionContent { int marker=0; };
 }
 namespace battle {
 unsigned type_id(const std::string& name) { return name == "Ship" ? 10U : 20U; }
@@ -102,14 +103,14 @@ struct SpacePopulation { struct Options { struct PlacedShip {
 };
 using BattleScene = SpacePopulation;
 struct LiveSessionView {
- struct PreparedBattle { tactical::TacticalReplay replay; int content=17, victory=19, economy=23;
+ struct PreparedBattle { tactical::TacticalReplay replay; skirmish::SessionContent content{17}; int victory=19, economy=23;
  units::UnitTables tables; std::optional<skirmish::SkirmishStart> start; };
  struct Options { std::shared_ptr<const PreparedBattle> borrowed_battle; std::optional<unsigned> player; std::string fixture="replay"; } options_;
  std::map<unsigned,std::size_t> ship_of_entity_; std::map<unsigned,unsigned> owner_of_entity_,team_of_player_;
  std::vector<SpacePopulation::Options::PlacedShip> placed_ships_;
  unsigned player_=0; std::optional<tactical::TacticalSetup> setup_;
- std::optional<tactical::TacticalReplay> replay_; std::optional<units::UnitTables> tables_;
- int content_=0,victory_=0,economy_=0; std::optional<skirmish::SkirmishStart> start_;
+ std::optional<tactical::TacticalReplay> replay_; std::shared_ptr<const units::UnitTables> tables_;
+ std::shared_ptr<const skirmish::SessionContent> content_; int victory_=0,economy_=0; std::optional<skirmish::SkirmishStart> start_;
  bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);
  bool prepare_native(const PreparedBattle& battle, const data::Catalog& catalog, std::string& failure);
  void select_arrivals() {} // The selection itself is covered by test_live_launch_slot_roster.
@@ -128,7 +129,8 @@ int main() {
  battle->replay.setup={"prepared",{{4,7,11},{9,8,12}},{{100,10,4,{25,30,0}},{101,20,9,{-25,-30,0}}}};
  battle->start=skirmish::SkirmishStart{{{{4,7,11},skirmish::Colour{{1,2,3}}}},{{{101,20,9,{-25,-30,0}},"MapObject"}}};
  LiveSessionView view; view.options_={battle,4}; std::string failure;
- if (!view.prepare_replay(failure) || view.player_!=4 || view.content_!=17 || view.victory_!=19 || view.economy_!=23
+ if (!view.prepare_replay(failure) || view.player_!=4 || !view.content_ || view.content_->marker!=17
+  || !view.tables_ || view.tables_->identity!="prepared" || view.victory_!=19 || view.economy_!=23
   || view.placed_ships_.size()!=2 || view.placed_ships_[0].position[0]!=25
   || view.placed_ships_[0].team_colour!=std::array<std::uint8_t,3>{1,2,3}
   || view.placed_ships_[1].object_id!="MapObject" || view.owner_of_entity_[101]!=9 || view.team_of_player_[4]!=7
@@ -232,7 +234,8 @@ int instance_yaw_degrees''')
  struct ComposeContext { int renderer=0,map=0,filesystem=0,camera=0; std::span<const unsigned> environment_records;
  int cache=0,input=0,resolve=0; };
  std::vector<bool> live_death_clone_;
- bool classify_arrival(ComposeContext&,std::size_t);
+ struct ComposeBatch; // the admission guard only names it; layout reuse is outside this contract
+ bool classify_arrival(ComposeContext&,std::size_t,ComposeBatch* initial=nullptr);
     using PlacedUnit''')
         harness = harness.replace('bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);', r'''
  bool colorization_enabled_=true;

@@ -143,17 +143,20 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             sim::detail::append_i64(tsw_bytes, target.yaw_degrees.raw());
         }
         sim::detail::append_u32(tsw_bytes, tsw.conflict
-            ? 1U | (tsw.conflict->planet_destroyable ? 2U : 0U) | (tsw.conflict->planet_destroyed ? 4U : 0U) : 0U);
+            ? 1U | (tsw.conflict->planet_destroyable ? 2U : 0U) | (tsw.conflict->planet_destroyed ? 4U : 0U)
+                | (tsw.conflict->leader_kill_winner != 0 ? 8U : 0U) : 0U);
         sim::detail::append_u32(tsw_bytes, tsw.conflict ? tsw.conflict->defender : 0U);
+        if (tsw.conflict && tsw.conflict->leader_kill_winner != 0) sim::detail::append_u32(tsw_bytes, tsw.conflict->leader_kill_winner);
     }
     if (replay.setup.campaign) {
         const auto& binding = *replay.setup.campaign;
         // 7 = base, + 1 with the reserve order, + 2 with the retreat heading (WR-90), + 4 with difficulty scales (WGT-128),
         // + 8 with ability locks (WST-41), + 16 with the retreat blocks (WST-43), + 32 with the defender a neutral healer
-        // serves (WSH-01).
+        // serves (WSH-01), + 64 with the reinforcement blocks (WST-43), + 128 with the fog off (WST-42).
         sim::detail::append_u32(campaign, 7U + (binding.reserve_order.empty() ? 0U : 1U) + (binding.retreat_heading ? 2U : 0U)
             + (binding.difficulty.empty() ? 0U : 4U) + (binding.ability_locks.empty() ? 0U : 8U)
-            + (binding.retreat_blocked.empty() ? 0U : 16U) + (binding.defender ? 32U : 0U));
+            + (binding.retreat_blocked.empty() ? 0U : 16U) + (binding.defender ? 32U : 0U)
+            + (binding.reinforcement_blocked.empty() ? 0U : 64U) + (binding.fog_off ? 128U : 0U));
         // The location flags: 1 corrupted (WGCH-204), 2 the planet was destroyed before the battle (WSW-07).
         sim::detail::append_u32(campaign, (binding.corrupted ? 1U : 0U) | (binding.planet_destroyed ? 2U : 0U));
         sim::detail::append_i64(campaign, binding.corruption_price_multiplier.raw());
@@ -221,6 +224,10 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             for (const auto player : binding.retreat_blocked) sim::detail::append_u32(campaign, player);
         }
         if (binding.defender) sim::detail::append_u32(campaign, *binding.defender);
+        if (!binding.reinforcement_blocked.empty()) {
+            sim::detail::append_u32(campaign, static_cast<std::uint32_t>(binding.reinforcement_blocked.size()));
+            for (const auto player : binding.reinforcement_blocked) sim::detail::append_u32(campaign, player);
+        }
         if (binding.market_abilities) {
             sim::detail::append_u32(market_purchases, 1);
             sim::detail::append_u32(market_purchases, static_cast<std::uint32_t>(binding.market_abilities->items.size()));
@@ -285,7 +292,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         || replay.setup.departure_policy.has_value() || !replay.setup.beacon_rules.empty()
         || replay.setup.attract_pool.has_value() || replay.setup.native_scene.has_value()
         || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || replay.setup.debug_permitted || !marked_garrisons.empty() || !story_bytes.empty() || !opening_bytes.empty()
-        || !replay.paused_frame.empty();
+        || !replay.paused_frame.empty() || !replay.searched_ticks.empty();
     const bool wide_header = replay.setup.native_scene.has_value();
     const auto header_size = replay_header_size + (wide_header ? 2U : 0U) + (extensions ? 4U : 0U)
         + (replay.setup.match_policy ? 8U : 0U) + (replay.setup.skirmish ? 4U + metadata.size() : 0U)
@@ -308,7 +315,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         + (marked_garrisons.empty() ? 0U : 8U + 8U * marked_garrisons.size())
         + (story_bytes.empty() ? 0U : 4U + story_bytes.size())
         + (opening_bytes.empty() ? 0U : 4U + opening_bytes.size())
-        + (replay.paused_frame.empty() ? 0U : 12U + 20U * replay.paused_frame.size());
+        + (replay.paused_frame.empty() ? 0U : 12U + 20U * replay.paused_frame.size())
+        + (replay.searched_ticks.empty() ? 0U : 12U);
     if (header_size > (wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max())) {
         return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay header size " + std::to_string(header_size) + " exceeds the "
             + std::to_string(wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max()) + "-byte limit", {});
@@ -327,6 +335,10 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay exceeds the 256 MiB output limit", {});
     }
     size += replay.object_turns.size() * replay_object_turn_record_size;
+    // At most one record per tick, and max_ticks bounds the ticks.
+    size += replay.searched_ticks.size() * replay_searched_tick_record_size;
+    if (size > replay_max_bytes)
+        return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay exceeds the 256 MiB output limit", {});
     for (const auto& command : replay.commands) {
         const auto record = 4 + detail::command_body_size(command);
         if (size > replay_max_bytes - record) {
@@ -370,7 +382,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             + (replay.setup.domain == BattleDomain::space ? 0U : 1U) + (controllers.empty() ? 0U : 1U)
             + (market_purchases.empty() ? 0U : 1U) + (tsw_bytes.empty() ? 0U : 1U)
             + (replay.setup.debug_permitted ? 1U : 0U) + (marked_garrisons.empty() ? 0U : 1U) + (story_bytes.empty() ? 0U : 1U)
-            + (opening_bytes.empty() ? 0U : 1U) + (replay.paused_frame.empty() ? 0U : 1U));
+            + (opening_bytes.empty() ? 0U : 1U) + (replay.paused_frame.empty() ? 0U : 1U)
+            + (replay.searched_ticks.empty() ? 0U : 1U));
     }
     if (replay.setup.match_policy) {
         sim::detail::append_u16(bytes, replay_extension_match_policy);
@@ -526,6 +539,12 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             sim::detail::append_u64(bytes, key.sequence);
         }
     }
+    if (!replay.searched_ticks.empty()) {
+        sim::detail::append_u16(bytes, replay_extension_searched_ticks);
+        sim::detail::append_u16(bytes, 8);
+        sim::detail::append_u32(bytes, 1); // searched-ticks extension version
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(replay.searched_ticks.size()));
+    }
     for (const auto& player : replay.setup.players) {
         detail::append_player(bytes, player);
     }
@@ -545,6 +564,10 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         detail::append_command(bytes, command);
     }
     for (const auto& record : replay.object_turns) append_object_turn(bytes, record);
+    for (const auto& entry : replay.searched_ticks) {
+        sim::detail::append_u64(bytes, entry.tick);
+        sim::detail::append_u32(bytes, entry.layers);
+    }
     return core::Result<Bytes>::success(std::move(bytes));
 }
 

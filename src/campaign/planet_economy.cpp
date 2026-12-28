@@ -236,6 +236,49 @@ core::Result<gc::EconomyCorruptionState> prepare_corruption_economy(const data::
     }
     return core::Result<gc::EconomyCorruptionState>::success(std::move(result));
 }
+namespace {
+// WGEP-107 (buyer) and LSA-28 (slicer): one rule, each with its own code and class.
+RespawnLists read_respawn_lists(const data::XmlNode* low_node, const data::XmlNode* high_node, const data::XmlNode& node,
+    std::string_view type, std::string_view tags, std::string_view invalid_code, std::string retail, core::LoadCategory category,
+    core::LoadNoteBuffer* notes) {
+    auto low = numbers(low_node, 5, notes, type); auto high = numbers(high_node, 5, notes, type);
+    // Absent or invalid respawn lists clear both arrays.
+    bool valid = low && high;
+    if (valid) for (const auto* values : {&low.value(), &high.value()}) {
+        const auto zero = std::count(values->begin(), values->end(), Fixed{});
+        if (zero != 0 && zero != 5) valid = false;
+    }
+    if (valid) for (std::size_t i = 0; i < 5; ++i)
+        if (low.value()[i] < Fixed{} || low.value()[i] > high.value()[i]) valid = false;
+    if (valid) return {std::move(low).value(), std::move(high).value()};
+    campaign_load_note(notes, invalid_code, low_node ? low_node : &node, type, tags, "both arrays empty", std::move(retail), category);
+    return {};
+}
+} // namespace
+RespawnLists read_slicer_respawn_lists(const data::XmlNode& slicer, std::string_view type, core::LoadNoteBuffer* notes) {
+    constexpr std::string_view tags = "Min_Respawn_Time_Per_Tech_Level/Max_Respawn_Time_Per_Tech_Level";
+    const auto* low = child(slicer, "Min_Respawn_Time_Per_Tech_Level");
+    const auto* high = child(slicer, "Max_Respawn_Time_Per_Tech_Level");
+    if (!low && !high) return {};
+    auto lists = read_respawn_lists(low, high, slicer, type, tags, "EAWR-LOAD-1230", "unknown", core::LoadCategory::unknown_degrade, notes);
+    bool held{};
+    for (auto* values : {&lists.low, &lists.high}) for (auto& value : *values)
+        if (value > slicer_longest_absence) { value = slicer_longest_absence; held = true; }
+    if (held) campaign_load_note(notes, "EAWR-LOAD-1209", high, type, tags, std::to_string(slicer_longest_absence.trunc_to_integer()) + " seconds",
+        "project arithmetic bound, not retail", core::LoadCategory::unknown_degrade, core::LoadAction::clamped);
+    return lists;
+}
+void note_credit_halt(const units::GalacticEconomicTable& table, std::string_view type, core::LoadNoteBuffer* notes) {
+    if (!notes) return;
+    for (const auto& issue : table.issues) {
+        if (issue.kind != data::galactic::IssueKind::bad_value || key(issue.owner) != key(type) || key(issue.tag) != "DURATION_OF_CREDIT_HALT") continue;
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-1211"; note.classification = core::LoadCategory::retail_accepts; note.object = type; note.tag = issue.tag;
+        note.file = issue.file; note.line = issue.line; note.authored_value = issue.value; note.effective_value = "10 seconds";
+        note.retail = "LSA-27: reported, 10 seconds used"; note.action = core::LoadAction::default_used;
+        notes->append(std::move(note));
+    }
+}
 core::Result<gc::BlackMarketBuyer> prepare_black_market_buyer(const data::Catalog& catalog,
     std::string_view type, sim::EntityId id, gc::PlayerId owner, bool opposing, core::LoadNoteBuffer* notes) {
     const auto original = layers(catalog, type, data::Category::game_object);
@@ -252,29 +295,21 @@ core::Result<gc::BlackMarketBuyer> prepare_black_market_buyer(const data::Catalo
     auto price = number_or(child(*ability, "Price_Modifier"), gc::corruption_fixture::one, notes, type); // WGEP-106
     const auto* despawn_node = child(*ability, "Causes_Despawn");
     auto despawn = despawn_node ? flag(despawn_node) : core::Result<bool>::success(true);
-    auto low = numbers(child(*ability, "Min_Respawn_Times"), 5, notes, type); auto high = numbers(child(*ability, "Max_Respawn_Times"), 5, notes, type);
     if (!price || price.value() < Fixed{} || price.value().raw() > gc::economy_arithmetic_bound_raw || !despawn) {
         campaign_load_note(notes, "EAWR-LOAD-1206", ability, type, "Black_Market_Ability", "price 1; causes despawn");
         price = core::Result<Fixed>::success(gc::corruption_fixture::one);
     }
     gc::BlackMarketBuyer result; result.buyer = id; result.owner = owner; result.opposing_planet = opposing;
     result.price_modifier = price.value(); result.causes_despawn = true; // WGEP-107 validation forces this route.
-    // WGEP-107: absent or invalid respawn lists clear both arrays.
-    bool valid = low && high;
-    if (valid) for (const auto* values : {&low.value(), &high.value()}) {
-        const auto zero = std::count(values->begin(), values->end(), Fixed{});
-        if (zero != 0 && zero != 5) valid = false;
-    }
-    if (valid) for (std::size_t i = 0; i < 5; ++i)
-        if (low.value()[i] < Fixed{} || low.value()[i] > high.value()[i]) valid = false;
-    if (!valid) campaign_load_note(notes, "EAWR-LOAD-1207", child(*ability, "Min_Respawn_Times") ? child(*ability, "Min_Respawn_Times") : ability, type, "Min_Respawn_Times/Max_Respawn_Times",
-        "both arrays empty", "WGEP-107: invalid respawn arrays clear both", core::LoadCategory::retail_accepts);
-    if (valid && std::any_of(high.value().begin(), high.value().end(), [](Fixed value) { return value.raw() > gc::economy_arithmetic_bound_raw; })) {
+    auto absence = read_respawn_lists(child(*ability, "Min_Respawn_Times"), child(*ability, "Max_Respawn_Times"), *ability, type,
+        "Min_Respawn_Times/Max_Respawn_Times", "EAWR-LOAD-1207", "WGEP-107: invalid respawn arrays clear both",
+        core::LoadCategory::retail_accepts, notes);
+    if (std::any_of(absence.high.begin(), absence.high.end(), [](Fixed value) { return value.raw() > gc::economy_arithmetic_bound_raw; })) {
         campaign_load_note(notes, "EAWR-LOAD-1209", child(*ability, "Max_Respawn_Times"), type,
             "Min_Respawn_Times/Max_Respawn_Times", "both arrays empty", "project arithmetic bound, not retail");
-        valid = false;
+        absence = {};
     }
-    if (valid) { result.absence_min = std::move(low).value(); result.absence_max = std::move(high).value(); }
+    result.absence_min = std::move(absence.low); result.absence_max = std::move(absence.high);
     return core::Result<gc::BlackMarketBuyer>::success(std::move(result));
 }
 } // namespace eawr::campaign

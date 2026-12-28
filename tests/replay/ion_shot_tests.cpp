@@ -140,7 +140,11 @@ constexpr eawr::sim::EntityId escort = 31; // a Rebel frigate: not a valid targe
     team.gui_activated_ability_name = "Ion_Handler";
     tactical::AbilityProfile own;
     own.kind = tactical::AbilityKind::ion_cannon_shot;
-    table.profiles = {{squadron_type, {team}, false}, {craft_type, {own}, false}};
+    tactical::AbilityProfile defend; // the frigate's, for the stun that ends it (IS-04, AB-51); no test's default use
+    defend.kind = tactical::AbilityKind::defend;
+    defend.expiration_frames = 900;
+    defend.recharge_frames = 1800;
+    table.profiles = {{squadron_type, {team}, false}, {craft_type, {own}, false}, {frigate_type, {defend}, false}};
     tactical::SpecialAbilityProfile handler;
     handler.name = "Ion_Handler";
     handler.kind = tactical::special_ability_kind("Ion_Cannon_Shot_Attack_Ability");
@@ -241,11 +245,14 @@ struct Run {
     std::vector<std::string> rows;
     std::vector<tactical::CombatEvent> fired;  // the craft's weapon_fired events
     std::vector<tactical::Event> events;       // order events
+    std::vector<tactical::Event> signals;      // WAB-34: the ready and finished signals
     std::vector<std::uint64_t> active_ticks;   // ticks the container's ion shot showed on
     std::optional<std::uint64_t> recharging_from;
     std::uint32_t recharge_total{};
     std::uint64_t ready_tick{};
     std::size_t stunned{};                      // ticks the frigate showed stunned
+    tactical::AbilityEnd shot_end;              // AB-51: why the container's ion shot last ended
+    tactical::AbilityEnd defend_end;            // and the frigate's DEFEND
     std::optional<tactical::DurabilityState> target;
     std::optional<tactical::SquadronState> squadron;
     std::optional<math::Vec3> position;
@@ -286,12 +293,17 @@ Run run(const std::vector<tactical::PlayerCommand>& commands, const std::vector<
             if (event.kind == tactical::EventKind::order_accepted || event.kind == tactical::EventKind::order_rejected) {
                 result.events.push_back(event);
             }
+            if (event.kind == tactical::EventKind::ability_ready || event.kind == tactical::EventKind::ability_finished) {
+                result.signals.push_back(event);
+            }
         }
         for (const auto& instance : snapshot.instances()) {
             if (instance.entity_id == frigate && instance.ion_stun_frames != 0) ++result.stunned;
+            if (instance.entity_id == frigate && !instance.abilities.empty()) result.defend_end = instance.abilities.front().ended;
             if (instance.entity_id != container) continue;
             for (const auto& status : instance.abilities) {
                 if (status.kind != tactical::AbilityKind::ion_cannon_shot) continue;
+                result.shot_end = status.ended;
                 if (status.active) result.active_ticks.push_back(stepped.value().completed_tick);
                 if (!status.active && status.remaining_frames > 0 && !result.recharging_from) {
                     result.recharging_from = stepped.value().completed_tick;
@@ -342,6 +354,27 @@ void test_player_shot() {
         "the bolts take shield and leave the hull");
     expect(value.recharging_from && value.recharge_total == 600,
         "AB-65: after both bolts the container recharges for 600 frames");
+    expect(value.shot_end.cause == tactical::AbilityEndCause::spent, "AB-51: a shot every craft fired ended because it is spent");
+    expect(value.defend_end.cause == tactical::AbilityEndCause::none, "AB-51: an ability that was never on has no end");
+    expect(value.signals.size() == 1 && value.signals.front().kind == tactical::EventKind::ability_finished
+        && value.signals.front().unit == container && !value.active_ticks.empty()
+        && value.signals.front().tick == value.active_ticks.back(),
+        "WAB-34: the end of the shot signals finished once, for the team container");
+    const auto recharged = run({shot(1, 1, container, frigate)}, {rebel}, inline_executor, value.ready_tick + 1);
+    expect(recharged.signals.size() >= 2 && recharged.signals[1].kind == tactical::EventKind::ability_ready
+        && recharged.signals[1].unit == container && recharged.signals[1].tick == value.ready_tick,
+        "WAB-34: the container signals ready when the shot's recharge ends");
+}
+
+// AB-51: a bolt's stun is the reason the target's DEFEND ends.
+void test_stun_end_cause() {
+    const eawr::sim::InlineExecutor inline_executor;
+    const tactical::PlayerCommand defend{{1, empire, 1}, {frigate},
+        tactical::AbilityPayload{tactical::AbilityKind::defend, tactical::AbilityAction::activate}};
+    const auto value = run({shot(1, 1, container, frigate), defend}, {rebel, empire}, inline_executor);
+    expect(value.stunned > 0 && value.target && value.target->shields.raw() > 0, "the bolts stun the frigate and its shield holds");
+    expect(value.defend_end.cause == tactical::AbilityEndCause::stunned && value.defend_end.tick < 901,
+        "AB-51: DEFEND ended by the stun: " + std::string(tactical::to_string(value.defend_end.cause)));
 }
 
 // AB-62: rejections.
@@ -386,8 +419,13 @@ void test_new_orders() {
         // Command tick 100 publishes completed snapshot 101; snapshot 100 is the last on.
         expect(value.active_ticks.size() == 99 && value.active_ticks.back() == 100,
             "WAB-40: a new order ends the shot at tick 100");
+        expect(value.shot_end.cause == tactical::AbilityEndCause::new_order && value.shot_end.tick == 100,
+            "AB-51: the new order is the recorded reason");
         expect(!value.recharging_from && bolts(value) == 0,
             "AB-65: cancellation before a craft fires costs no recharge");
+        expect(value.signals.size() == 1 && value.signals.front().kind == tactical::EventKind::ability_finished
+            && value.signals.front().unit == container && value.signals.front().tick == 100,
+            "WAB-34: an ion shot that a new order ends signals finished");
         if (const auto* attack = std::get_if<tactical::AttackPayload>(&payload)) {
             expect(value.squadron && value.squadron->target == attack->target,
                 "WAB-40: the requested attack target survives, including the original target");
@@ -732,6 +770,67 @@ void test_skirmish_automatic_by_mode() {
     }
 }
 
+// The AI's per-tick world view reads the committed components in place. Every reference holds what the copying calls
+// return, on every tick of a fight with a squadron, a moving ship, damage and an ability, and so do the view's rows.
+void test_view_reads_components_in_place() {
+    namespace foc = eawr::script::foc;
+    const auto same = [](const auto* reference, const auto& copy) {
+        return copy.has_value() ? reference != nullptr && *reference == *copy : reference == nullptr;
+    };
+    auto movement = motion();
+    movement.rules = {units(15), units(300)};
+    movement.profiles = {{frigate_type, units(3), Fixed::from_raw(one / 10), Fixed::from_raw(one / 10), units(2), units(1)}};
+    auto health = durability();
+    health.profiles.back().damage_tracking = true;
+    for (const std::size_t workers : {1U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = tactical::TacticalSession::create(setup(), sensors(), health, movement, std::nullopt, combat(), {}, abilities({rebel}));
+        expect(static_cast<bool>(made), "component view: the session builds: " + (made ? std::string{} : made.error().message));
+        if (!made) return;
+        auto session = std::move(made).value();
+        expect(session.submit(shot(1, 1, container, frigate)).has_value(), "component view: the ion shot submits");
+        // The escort moves; the target stays, so the squadron comes into range and its hits give the target a damage rate.
+        expect(session.submit({{1, rebel, 2}, {escort}, tactical::MovePayload{at(-600, 360)}}).has_value(), "component view: the move submits");
+        std::size_t targets = 0, moving = 0, damaged = 0, squads = 0;
+        for (std::uint64_t tick = 0; tick < 360; ++tick) {
+            const auto stepped = session.step(executor);
+            if (!stepped) { expect(false, "component view: step failed: " + stepped.error().message); return; }
+            const auto view = foc::detail::build_view(session, *stepped.value().snapshot, &executor);
+            for (const auto& unit : session.units()) {
+                const auto id = unit.entity_id;
+                const auto components = session.unit_components(id);
+                const auto hull = session.durability_state(id);
+                const auto fight = session.combat_state(id);
+                const auto path = session.motion_state(id);
+                const auto able = session.ability_state(id);
+                const auto squad = session.squadron_state(id);
+                expect(same(components.durability, hull) && same(components.combat, fight) && same(components.motion, path)
+                    && same(components.abilities, able) && same(session.find_squadron_state(id), squad),
+                    "component view: the references hold what the copying calls return");
+                const auto* row = view->find(id);
+                expect(row != nullptr, "component view: every live unit has a row");
+                if (row == nullptr) continue;
+                const auto* profile = health.find(unit.type_id);
+                const bool tracked = profile != nullptr && profile->damage_tracking && hull;
+                expect(row->attack_target == (fight ? fight->attack_target : eawr::sim::invalid_entity_id)
+                    && row->moving == (path && path->kind != tactical::MotionKind::none)
+                    && row->damage_rate == (tracked ? hull->damage_rate : Fixed{})
+                    && row->time_till_dead == (tracked ? tactical::time_to_death(*profile, *hull) : std::nullopt),
+                    "component view: the row has the unit's target, movement and damage rate");
+                targets += fight && fight->attack_target != eawr::sim::invalid_entity_id ? 1U : 0U;
+                moving += row->moving ? 1U : 0U;
+                damaged += row->damage_rate.raw() > 0 ? 1U : 0U;
+                squads += squad ? 1U : 0U;
+            }
+            const auto absent = session.unit_components(9999);
+            expect(absent.durability == nullptr && absent.combat == nullptr && absent.motion == nullptr && absent.abilities == nullptr
+                && session.find_squadron_state(9999) == nullptr, "component view: an unknown unit has none");
+        }
+        expect(targets > 0 && moving > 0 && damaged > 0 && squads > 0, "component view: the fight has targets, movement, damage and a squadron ("
+            + std::to_string(targets) + ", " + std::to_string(moving) + ", " + std::to_string(damaged) + ", " + std::to_string(squads) + ")");
+    }
+}
+
 void test_workers() {
     const eawr::sim::InlineExecutor inline_executor;
     const auto reference = run({shot(1, 1, container, frigate)}, {rebel}, inline_executor, 300);
@@ -748,12 +847,14 @@ int main() {
     test_named_handler_admission();
     test_skirmish_automatic_by_mode();
     test_player_shot();
+    test_stun_end_cause();
     test_rejections();
     test_new_orders();
     test_member_orders();
     test_autofire();
     test_replay();
     test_retaliation_skips_ion_shot();
+    test_view_reads_components_in_place();
     test_workers();
     if (failures != 0) {
         std::cerr << failures << " ion shot contract test(s) failed\n";

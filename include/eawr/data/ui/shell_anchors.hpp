@@ -106,7 +106,7 @@ struct ShellAnchorLoad {
 // One validated model-space transform per bone of this exact model.
 [[nodiscard]] ShellAnchorLoad shell_anchors(const assets::Model& model,
     std::span<const ShellTransform> model_transforms);
-// Loads `data/art/models/<model_name>` with the ALO reader.
+// Loads the model of an authored shell name (ANR-02) with the ALO reader.
 [[nodiscard]] core::Result<ShellAnchorLoad> load_shell_anchors(const vfs::Vfs& filesystem, std::string_view model_name);
 
 // Mesh names that the catalogue has no component for (decorative meshes such

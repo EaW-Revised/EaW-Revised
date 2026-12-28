@@ -23,6 +23,37 @@ import struct
 class EffectModeGraphical(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
                          "set EAWR_GODOT_VIEWER_RUNTIME_TEST to run the graphical effect mode")
+    def test_emitter_without_geometry_creates_no_draw(self):
+        # The delayed emitter never emits in this run. A transparent one owns no material, mesh or instance; an
+        # opaque one takes its ids at spawn, because opaque draws may sort by them, but its material stays empty.
+        with tempfile.TemporaryDirectory(prefix="eawr-undrawn-effect-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = install_fixture(directory)
+            for label, blend, creations in (("transparent", 2, 1), ("opaque", 0, 2)):
+                with self.subTest(label=label):
+                    common = dict(texture="p_synthetic_glow.tga", position=_group(0),
+                                  velocity=_group(3, sphere=3), rgb=(0.4, 0.7, 1.0), size=(3, 5))
+                    emitters = (_emitter("drawn", blend=2, **common)
+                                + _emitter("delayed", blend=blend, start_delay=1000.0, **common))
+                    effect = _chunk(0x900, _chunk(0, _text(f"undrawn-{label}"))
+                                    + _chunk(1, struct.pack("<I", 2))
+                                    + _chunk(0x800, emitters, True) + _chunk(2, b"\x01"), True)
+                    name = f"p_undrawn_{label}.alo"
+                    (root / "GameData/Data/Art/Models" / name).write_bytes(effect)
+                    result, completed = _run(root, f"data/art/models/{name}", directory / f"{label}.json")
+                    self.assertEqual(completed.returncode, 0, result.get("failure") or completed.stdout)
+                    self.assertTrue(all(frame["emitter_particles"][1] == 0 for frame in result["frames"]))
+                    self.assertGreater(result["frames"][-1]["quads"], 0)
+                    self.assertEqual(result["lifecycle"]["draw_creations"], creations)
+                    self.assertEqual(result["lifecycle"]["material_fills"], 1, "only the drawn emitter costs a resource set")
+                    self.assertEqual(result["lifecycle"]["lazy_recreations"], 0,
+                                     "the first draw of a deferred emitter is not a recreation")
+                    self.assertEqual(result["lifecycle"]["live_rids_after_release"], 0)
+                    self.assertTrue(result["determinism"]["dry_run_matches"])
+                    self.assertTrue(result["evidence"]["verified"])
+
+    @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
+                         "set EAWR_GODOT_VIEWER_RUNTIME_TEST to run the graphical effect mode")
     def test_opaque_retained_rids_and_empty_terminal_upgrade(self):
         with tempfile.TemporaryDirectory(prefix="eawr-opaque-residency-") as temporary:
             directory = pathlib.Path(temporary)

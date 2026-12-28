@@ -8,6 +8,7 @@
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/platform/campaign_battle_view.hpp"
+#include "eawr/platform/campaign_loading_box.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 
@@ -15,7 +16,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <filesystem>
 #include <stdexcept>
@@ -149,6 +154,18 @@ void retained_campaign_root() {
     expect(locations == 1 && assignments == 2 && !live.value()->failure(), "live ownership never reruns startup providers");
     root = cp::CampaignRoot::create(plan.value(), services); root.value().stop_root();
     expect(!LiveGameSession::start(std::move(root).value(), {}), "stopped root starts no thread");
+
+    // The viewer's campaign switch: stopped and settled on the owner thread, destroyed on another one.
+    root = cp::CampaignRoot::create(plan.value(), services);
+    auto retiring = LiveGameSession::start(std::move(root).value(), {.workers = 2, .pacing = LiveGameSession::Pacing::driven});
+    expect(static_cast<bool>(retiring), "a second root starts a session to retire"); if (!retiring) return;
+    retiring.value()->advance_to(3); expect(retiring.value()->wait_for(3, 5s), "the retiring session advances");
+    retiring.value()->stop_for_retirement();
+    retiring.value()->stop(); // a later stop is a no-op
+    expect(!retiring.value()->failure() && retiring.value()->completed_tick() >= 3, "a retired session stays readable");
+    const auto retired_lifetime = retiring.value()->lifetime();
+    std::thread([owner = std::move(retiring).value()]() mutable { owner.reset(); }).join();
+    expect(retired_lifetime.expired(), "a retired session is released on another thread");
 }
 
 void runtime_note_publication() {
@@ -218,7 +235,8 @@ void step_driver_keeps_hashing_every_tick() {
     class Probe final : public eawr::platform::LiveGameStepDriver {
     public:
         std::atomic<std::uint64_t> ticks{}, hashed{};
-        std::atomic<bool> policy_always{true};
+        std::atomic<bool> policy_always{true}, saving{};
+        bool save_barrier_open() const noexcept override { return saving.load(); }
         eawr::core::Result<std::optional<eawr::campaign::GameTick>> step(
             eawr::platform::LiveGameStepContext& context, std::span<const LiveGameOrder>, std::uint64_t) override {
             using Result = eawr::core::Result<std::optional<eawr::campaign::GameTick>>;
@@ -239,6 +257,9 @@ void step_driver_keeps_hashing_every_tick() {
     if (!started) return;
     started.value()->advance_to(10);
     expect(started.value()->wait_for(10, 10s), "step driver: the run reaches its target");
+    expect(!started.value()->save_barrier_open(), "step driver: no save barrier is open");
+    probe->saving = true;
+    expect(started.value()->save_barrier_open(), "step driver: the session passes the driver's open save barrier on");
     started.value()->stop();
     expect(probe->policy_always.load() && probe->ticks.load() >= 10 && probe->hashed.load() == probe->ticks.load(),
         "a step driver (lockstep, co-op) hashes every tick whatever the solo option says");
@@ -293,6 +314,17 @@ void replay_parity() {
         expect(live.tick_hashes() == headless, "live equals headless replay");
         if (baseline.empty()) baseline = headless;
         expect(headless == baseline, "1/2/4/8 live worker parity");
+        // #3771: with a bounded history the session keeps the newest ticks only and plays the same game.
+        auto bounded = LiveGameSession::start(initial, {.workers = workers, .pacing = LiveGameSession::Pacing::driven,
+            .entries = {}, .tick_hash_history = 8});
+        expect(static_cast<bool>(bounded), "bounded-history session starts");
+        if (!bounded) continue;
+        for (const auto& command : input) bounded.value()->submit(command);
+        bounded.value()->advance_to(50);
+        expect(bounded.value()->wait_for(50, 10s), "bounded-history session reaches its target");
+        bounded.value()->stop();
+        expect(bounded.value()->tick_hashes() == std::vector<std::string>(headless.end() - 8, headless.end()),
+            "a bounded history holds the newest tick hashes");
     }
 }
 
@@ -691,6 +723,77 @@ void paused_real_time_keeps_stepping() {
     expect(!live.failure(), "paused real-time session stops cleanly");
 }
 
+// The viewer's first galaxy frame waits for the opening ticks; a session that cannot reach them by itself answers at once.
+void opening_wait() {
+    const auto seconds = [](const auto& call) {
+        const auto from = std::chrono::steady_clock::now();
+        call();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    auto running = LiveGameSession::start(setup(), {.workers = 2, .pacing = LiveGameSession::Pacing::real_time, .entries = {}});
+    expect(static_cast<bool>(running), "opening session starts");
+    if (!running) return;
+    expect(running.value()->wait_for_opening(30s) && running.value()->completed_tick() >= LiveGameSession::opening_ticks,
+        "WST-54: the wait ends with the opening ticks");
+    running.value()->stop();
+    expect(running.value()->wait_for_opening(30s), "a finished opening needs no running session");
+
+    auto driven = LiveGameSession::start(setup(), {.pacing = LiveGameSession::Pacing::driven, .entries = {}});
+    expect(static_cast<bool>(driven), "driven opening session starts");
+    if (!driven) return;
+    bool over = true;
+    expect(seconds([&] { over = driven.value()->wait_for_opening(30s); }) < 10.0 && !over, "a driven session is not waited for");
+    constexpr auto end = LiveGameSession::opening_ticks;
+    driven.value()->set_galactic_speed_step({1}, 1);
+    driven.value()->advance_to(end);
+    expect(driven.value()->wait_for(end, 10s), "reference opening with saved speed runs");
+    driven.value()->stop();
+
+    LiveGameSession::Options options;
+    options.workers = 2;
+    options.await_presentation = true;
+    auto staged = LiveGameSession::start(setup(), std::move(options));
+    expect(static_cast<bool>(staged), "staged solo opening starts");
+    if (!staged) return;
+    auto& live = *staged.value();
+    live.set_galactic_speed_step({1}, 1);
+    expect(!live.wait_for_opening(0ms) && live.completed_tick() == 0, "the initial order waits for startup");
+    live.begin_opening();
+    expect(live.wait_for_opening(10s) && !live.wait_for(end + 1, 200ms) && live.completed_tick() == end,
+        "a slow upload cannot let the session advance past the opening");
+    expect(live.tick_hashes() == driven.value()->tick_hashes(), "every opening tick matches the same inputs without presentation");
+    live.presentation_ready();
+    expect(live.wait_for(end + 1, 10s), "the first frame releases the live pacer");
+    live.stop();
+
+    auto abandoned = LiveGameSession::start(setup(), {.entries = {}, .await_presentation = true});
+    expect(static_cast<bool>(abandoned), "second staged opening starts");
+    if (!abandoned) return;
+    abandoned.value()->begin_opening();
+    expect(abandoned.value()->wait_for_opening(10s), "opening finishes before upload failure");
+    abandoned.value()->stop();
+    expect(!abandoned.value()->failure(), "a failed upload can stop the parked session");
+
+    // Hold the second step in its input callback until stop() wakes publication waiters.
+    // This solo callback runs outside the state mutex and cannot miss a fast opening.
+    std::promise<void> stepping;
+    LiveGameSession* active{};
+    auto interrupted = LiveGameSession::start(setup(), {.command_source = [&](const std::uint64_t tick) {
+        if (tick == 1) {
+            stepping.set_value();
+            static_cast<void>(active->wait_for(LiveGameSession::opening_ticks, 10s));
+        }
+        return std::vector<galactic::GameCommand>{};
+    }, .entries = {}, .await_presentation = true});
+    expect(static_cast<bool>(interrupted), "interruptible opening starts");
+    if (!interrupted) return;
+    active = interrupted.value().get();
+    active->begin_opening();
+    expect(stepping.get_future().wait_for(5s) == std::future_status::ready, "upload fails during the second step");
+    active->stop();
+    expect(!active->failure() && active->completed_tick() < end, "stopping an upload joins the unfinished opening");
+}
+
 void applied_speed_live() {
     // One human seat: TM-04 refuses the fast-forward factor when several seats are active.
     auto single = galactic::synthetic_galaxy({.seed = 91, .planets = 16, .players = 3, .fleets_per_player = 2, .members_per_fleet = 2});
@@ -725,6 +828,47 @@ void applied_speed_live() {
     // above (applied_speed_schedule), which runs on injected time.
     static_cast<void>(normal);
     static_cast<void>(fast);
+}
+
+// Legacy #4055: a long session records its tick costs into the rows that leave the full history, and the history keeps the
+// newest ticks in order with their two phases.
+void tick_cost_rows() {
+    using eawr::platform::LiveTickCost;
+    std::deque<LiveTickCost> history;
+    for (std::uint64_t tick = 1; tick <= 3; ++tick) {
+        auto row = eawr::platform::next_tick_cost(history, 3);
+        expect(row.phases.empty() && history.size() == tick - 1, "a filling history gives a new row and drops none");
+        row.tick = tick;
+        row.phases.push_back({"command-source", 1.0});
+        row.phases.push_back({"session-step", 2.0});
+        history.push_back(std::move(row));
+    }
+    auto reused = eawr::platform::next_tick_cost(history, 3);
+    expect(history.size() == 2 && history.front().tick == 2, "a full history gives up its oldest row only");
+    expect(reused.tick == 0 && reused.total_ms == 0.0 && reused.phases.empty(), "the reused row carries nothing over");
+    expect(reused.phases.capacity() >= 2, "the reused row records both phases without a new buffer");
+
+    constexpr auto kept = LiveGameSession::tick_cost_history;
+    auto started = LiveGameSession::start(galactic::synthetic_galaxy({.seed = 91, .planets = 2, .players = 2,
+        .fleets_per_player = 1, .members_per_fleet = 1}), {.pacing = LiveGameSession::Pacing::driven, .entries = {}});
+    expect(static_cast<bool>(started), "tick cost session starts");
+    if (!started) return;
+    auto& live = *started.value();
+    live.advance_to(kept + 3);
+    expect(live.wait_for(kept + 3, 60s), "tick cost session passes its history");
+    const auto costs = live.tick_costs_after(0);
+    expect(costs.size() == kept && costs.back().tick == kept + 3, "the history keeps the newest ticks");
+    for (std::size_t index = 0; index < costs.size(); ++index) {
+        const auto& row = costs[index];
+        if (row.tick != costs.front().tick + index || row.phases.size() != 2 || row.phases[0].name != "command-source"
+            || row.phases[1].name != "session-step" || row.phases[0].ms < 0.0 || row.phases[1].ms < 0.0
+            || row.total_ms + 1e-6 < row.phases[0].ms + row.phases[1].ms) {
+            expect(false, "every kept row is one tick with its two phases");
+            break;
+        }
+    }
+    expect(live.tick_costs_after(kept + 2).size() == 1, "a cursor inside the history gives the later rows only");
+    live.stop();
 }
 
 void observer_story_publication() {
@@ -1242,6 +1386,26 @@ void tactical_summary_clock_hold() {
     }
 }
 
+// Gives the entry one unit per side, from each player's first fleet, and returns the content that lets the invader win by
+// destroying the defender's unit.
+eawr::sim::tactical::TacticalContent arm_child_battle(const galactic::GalacticSetup& initial, eawr::campaign::ConflictRecord& entry) {
+    namespace tactical = eawr::sim::tactical;
+    tactical::TacticalContent content;
+    for (const auto owner : {1U, 2U}) {
+        const auto fleet = std::find_if(initial.fleets.begin(), initial.fleets.end(), [owner](const auto& row) { return row.owner == owner; });
+        const auto member = fleet->members.front();
+        entry.forces.push_back({member.id, member.type, owner, fleet->id});
+        tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = owner;
+        entry.tactical.units.push_back(unit);
+    }
+    tactical::DurabilityProfile hull; hull.type_id = entry.forces.front().type; hull.max_hull = Fixed::from_integer(100).value();
+    content.durability.profiles.push_back(hull);
+    content.victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    content.victory.contenders = {1, 2}; content.victory.controlled_players = {1, 2}; content.victory.humans = {1};
+    content.victory.countdown_frames = 2; content.victory.relevant_types = {hull.type_id};
+    return content;
+}
+
 // A queued pending-tactical conflict between seats 1 and 2 whose first two content requests are refused.
 // The service callbacks keep references to the members, so the fixture stays where it is constructed.
 struct PendingChoiceFixture {
@@ -1250,6 +1414,8 @@ struct PendingChoiceFixture {
         std::make_shared<eawr::platform::CampaignServiceConfiguration>();
     eawr::campaign::ConflictRecord entry;
     unsigned content_attempts{};
+    bool armed{}; // set before start: the child gets units and can be won
+    eawr::sim::tactical::TacticalContent content;
     // The first `refused_contents` tactical content requests are refused (the refusal tests); 0 lets a Fight open its child.
     explicit PendingChoiceFixture(const bool capability_refusal, const bool forced_tactical = false, const unsigned refused_contents = 2) {
         namespace cp = eawr::campaign;
@@ -1266,6 +1432,7 @@ struct PendingChoiceFixture {
             entry.tactical.first_free_entity_id = entry.id + 1;
             entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
             entry.seats = {{{1}, 1}, {{2}, 2}};
+            if (armed) content = arm_child_battle(initial, entry);
             game.set_conflict_service([](const auto&, const auto&, eawr::sim::EntityId) {
                 return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({});
             }, [this, refused_contents](const auto&) {
@@ -1274,7 +1441,7 @@ struct PendingChoiceFixture {
                     refusal.message = "tactical content unavailable";
                     return eawr::core::Result<eawr::sim::tactical::TacticalContent>::failure(refusal);
                 }
-                return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({});
+                return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success(content);
             }, {}, eawr::campaign::ScriptRequirement::none);
             return game.queue_conflict(entry, {cp::ConflictRoute::pending_tactical, forced_tactical});
         };
@@ -1419,6 +1586,43 @@ bool reach_ready_choice(LiveGameSession& live) {
     return ready.pending_conflict && ready.pending_conflict->choice_ready;
 }
 
+// WAR-08/10/75: the published prompt of a story campaign's excluded planet or prevention unit offers Begin only, unless the
+// battle cannot be fought or its start was refused. The session's own arbitration is unchanged.
+void pending_choice_exclusion() {
+    using Policy = eawr::platform::CampaignRetreatPolicy;
+    struct Case { const char* name; Policy policy; bool fightable; bool begin_only; };
+    for (const auto& item : {Case{"excluded planet", {0, false, true, false}, true, true},
+        Case{"prevention unit", {0, false, false, true}, true, true},
+        Case{"unknown prevention", {0, false, false, std::nullopt}, true, false},
+        Case{"no exclusion", {0, false, false, false}, true, false},
+        Case{"multiplayer rules", {0, true, true, true}, true, false},
+        Case{"unfightable battle", {0, false, true, true}, false, false}}) {
+        PendingChoiceFixture fixture{!item.fightable, false, 1};
+        if (item.fightable) fixture.services->tactical_capability = [](const auto&) { return eawr::core::Result<void>::success(); };
+        fixture.services->retreat_policy = [policy = item.policy](const auto&) { return std::optional(policy); };
+        auto created = LiveGameSession::start(fixture.initial, fixture.options());
+        expect(bool(created), std::string("exclusion fixture starts: ") + item.name); if (!created) return;
+        auto& live = *created.value();
+        expect(reach_ready_choice(live), std::string("the choice is ready: ") + item.name);
+        const auto id = fixture.entry.id;
+        for (const auto& frame : {live.frame(), live.frame({1})}) {
+            expect(frame.pending_conflict && frame.pending_conflict->arbitration.forced_tactical == item.begin_only,
+                std::string("the prompt is Begin only exactly for an exclusion: ") + item.name);
+            expect(eawr::platform::battle_choice_order(frame, {1}, id, true)
+                && bool(eawr::platform::battle_choice_order(frame, {1}, id, false)) == !item.begin_only,
+                std::string("Begin always dispatches, Auto-Resolve only without an exclusion: ") + item.name);
+        }
+        if (item.begin_only) {
+            live.submit(*eawr::platform::battle_choice_order(live.frame({1}), {1}, id, true));
+            live.advance_to(3); expect(live.wait_for(3, 5s), "the refused start is published");
+            const auto refused = live.frame({1});
+            expect(refused.pending_conflict && !refused.conflict && eawr::platform::battle_choice_order(refused, {1}, id, false),
+                std::string("a refused start gives Auto-Resolve back: ") + item.name);
+        }
+        live.stop(); expect(!live.failure(), std::string("exclusion fixture stops cleanly: ") + item.name);
+    }
+}
+
 // #7003: the headless tool answers with Resolve (fight = false, the default). A conflict that admits Resolve is answered
 // with Resolve; one that refuses it (forced tactical) is answered with Fight instead of stalling and ending the run.
 // #8589: a session that failed ends the unattended wait at once (failure() names why); it used to spin until the timeout.
@@ -1473,15 +1677,69 @@ void unattended_advance_resolves_then_falls_back_to_fight() {
         const auto advanced = eawr::platform::advance_unattended(live, 3, 10s, answered, false, 5s);
         expect(advanced.reached && !advanced.timed_out && !advanced.stalled && advanced.answered == 1 && answered == fixture.entry.id,
             "a refused Resolve falls back to Fight: the tick is reached, one answer, no stall");
-        // Fight was sent: the conflict's tactical child is open. The driver goes on past it (it answers nothing but the choice):
-        // what it reports there is printed, a stall in the child is a separate ticket.
+        // Fight was sent: the conflict's tactical child is open. Its viewer never loads here.
         const auto onward = eawr::platform::advance_unattended(live, 6, 10s, answered, false, 3s);
         const auto fought = live.frame();
         expect(onward.answered == 0 && fought.conflict && fought.conflict->id == fixture.entry.id && fought.battle,
             "Fight was sent: the tactical child of the conflict opened");
-        std::cout << "unattended after the Fight fallback: reached=" << onward.reached << " timed_out=" << onward.timed_out
-                  << " stalled=" << (onward.stalled ? onward.stalled->describe() : std::string("none")) << '\n';
+        expect(!onward.reached && !onward.timed_out && onward.stalled
+            && onward.stalled->kind == eawr::platform::LiveAwaitedInput::Kind::galaxy_paused,
+            "a caller that plays no battles gets a named stall there, not a timeout");
         live.stop(); expect(!live.failure(), "forced-tactical fixture stops cleanly");
+    }
+}
+
+// #7133: past the Fight fallback, a caller that passes UnattendedBattles gets the whole chain: the choice is answered, the
+// child battle runs to its end and the galaxy goes on. With a presentation seat the session also waits for the camera flight
+// (which the driver names, as only a camera can answer it) and holds a result dialog (which the driver closes).
+void unattended_fight_fallback_returns_to_the_galaxy() {
+    using Kind = eawr::platform::LiveAwaitedInput::Kind;
+    for (const bool presented : {false, true}) {
+        const std::string name = presented ? "presentation seat: " : "headless: ";
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            PendingChoiceFixture fixture{false, true, 0};
+            fixture.armed = true;
+            auto options = fixture.options(); options.workers = workers;
+            if (presented) options.interactive_seat = {1};
+            auto created = LiveGameSession::start(fixture.initial, options);
+            expect(bool(created), name + "armed forced-tactical fixture starts"); if (!created) return;
+            auto& live = *created.value();
+            expect(reach_ready_choice(live), name + "the armed forced-tactical choice is ready");
+            eawr::sim::EntityId answered{};
+            eawr::platform::UnattendedBattles battles;
+            std::size_t answers{}, flights{};
+            // The fixture's player pause is ended as the headless tool does: with a resume once the driver names it.
+            const auto drive = [&](const std::uint64_t tick) {
+                for (unsigned tries = 0; tries < 8; ++tries) {
+                    const auto advanced = eawr::platform::advance_unattended(live, tick, 10s, answered, false, 1s, &battles);
+                    answers += advanced.answered;
+                    if (!advanced.stalled) return advanced;
+                    if (advanced.stalled->kind == Kind::galaxy_paused) live.submit(LiveGameOrder{{1}, galactic::ResumeGalaxy{}, {}});
+                    else if (advanced.stalled->kind == Kind::conflict_announcement && live.frame().pending_conflict
+                        && live.frame().pending_conflict->zoom_wait) {
+                        ++flights; live.submit(LiveGameOrder{{1}, galactic::ConflictZoomDone{fixture.entry.id}, {}});
+                    } else return advanced;
+                }
+                return eawr::platform::UnattendedAdvance{};
+            };
+            const auto fought = drive(5);
+            expect(fought.reached && answers == 1 && answered == fixture.entry.id, name + "the refused Resolve is answered with Fight, once");
+            expect(flights == (presented ? 1U : 0U), name + "only a presentation seat waits for the camera flight");
+            expect(battles.rows.size() == 1 && battles.rows[0].conflict == fixture.entry.id && !battles.rows[0].ended_tick,
+                name + "the child battle of the Fight is recorded and runs");
+            auto feed = live.battle_feed(fixture.entry.id, {1});
+            expect(bool(feed), name + "the Fight's child has the seat's feed"); if (!feed) { live.stop(); return; }
+            feed->submit({1, {fixture.entry.forces.back().id}, eawr::sim::tactical::DamagePayload{Fixed::from_integer(1000).value()}, {}});
+            const auto ended = drive(40);
+            const auto after = live.frame();
+            expect(ended.reached && answers == 1, name + "the run goes on past the battle");
+            expect(battles.rows.size() == 1 && battles.rows[0].ended_tick && battles.rows[0].winner == 1,
+                name + "the battle's end and winner are recorded");
+            expect(!after.summary_hold && !after.conflict && !after.battle && !after.pending_conflict && after.latest->clock().pause_depth == 0,
+                name + "nothing holds the galaxy after the battle");
+            live.stop(); feed->stop();
+            expect(!live.failure(), name + "the Fight fallback run stops cleanly");
+        }
     }
 }
 
@@ -1532,20 +1790,8 @@ void unattended_advance_plays_a_child_battle() {
     entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
     entry.tactical.content_identity = initial.content_identity; entry.tactical.first_free_entity_id = entry.id + 1;
     entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
-    tactical::TacticalContent content;
-    for (const auto owner : {1U, 2U}) {
-        const auto fleet = std::find_if(initial.fleets.begin(), initial.fleets.end(), [owner](const auto& row) { return row.owner == owner; });
-        const auto member = fleet->members.front();
-        entry.forces.push_back({member.id, member.type, owner, fleet->id});
-        tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = owner;
-        entry.tactical.units.push_back(unit);
-    }
+    const auto content = arm_child_battle(initial, entry);
     for (const auto& seat : initial.seats) if (seat.player <= 2) entry.seats.push_back({seat.seat_id, seat.player});
-    tactical::DurabilityProfile hull; hull.type_id = entry.forces.front().type; hull.max_hull = Fixed::from_integer(100).value();
-    content.durability.profiles.push_back(hull);
-    content.victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
-    content.victory.contenders = {1, 2}; content.victory.controlled_players = {1, 2}; content.victory.humans = {1};
-    content.victory.countdown_frames = 2; content.victory.relevant_types = {hull.type_id};
     const auto start = [&](const unsigned workers) {
         LiveGameSession::Options options; options.workers = workers; options.pacing = LiveGameSession::Pacing::driven;
         options.interactive_seat = {1}; options.entries.push_back({0, entry, content, cp::ScriptRequirement::none});
@@ -2103,6 +2349,55 @@ void loading_failure_latch() {
     publication.begin(descriptor);
     expect(publication.view()->outcome == platform::CampaignLoadingOutcome::pending
         && !publication.view()->failure && !publication.view()->progress, "restart clears previous preparation facts");
+    const std::string fixed = "Error: Could not find/load map named 'broken.ted' for 7 level base.";
+    expect(platform::campaign_loading_error(descriptor, error.message) == fixed + "\nCause: Controlled failed reader",
+        "WGP-167: the fixed message is followed by what failed (#12133)");
+    expect(platform::campaign_loading_error(descriptor, "") == fixed, "WGP-167: the fixed message stands alone without a cause");
+    // #12202: a failed preparation names the code, the game file and the source, not the message alone.
+    error.logical_path = "data/art/maps/broken.ted"; error.source_id = "big";
+    publication.finish(error);
+    expect(platform::campaign_preparation_error(*publication.view()) == fixed
+        + "\nCause: fixture.failed.map [error] data/art/maps/broken.ted (source big): Controlled failed reader",
+        "a failed preparation names its code, file and source");
+    auto unnamed = *publication.view(); unnamed.failure.reset();
+    expect(platform::campaign_preparation_error(unnamed) == fixed + "\nCause: Preparation failed", "a failure without a diagnostic");
+    descriptor.base_level.reset();
+    expect(platform::campaign_loading_error(descriptor, error.message)
+        == "Cannot prepare map 'broken.ted': Controlled failed reader", "a battle without a known base level names the cause");
+}
+
+// #12133: the box of a failed battle names the file, not where it is on the player's machine.
+void loading_failure_box_has_no_machine_path() {
+    namespace platform = eawr::platform;
+    platform::CampaignLoadingDescriptor descriptor;
+    descriptor.selected_map = "data/art/maps/broken.ted"; descriptor.base_level = 5;
+    const std::vector<std::string> folders{"C:/Users/Jane Doe/Mods/Big", "C:/Users/Jane Doe/Mods/Big/Sub/",
+        "D:\\Games\\FoC\\corruption", ""};
+    const auto box = [&](const std::string& text) { return platform::campaign_loading_box_text(text, folders); };
+    const std::string fixed = "Error: Could not find/load map named 'data/art/maps/broken.ted' for 5 level base.\nCause: ";
+    const std::string advice = "'. Check read permissions for this account and verify or repair the FoC installation.";
+    const std::string head = "EAWR-VFS-NATIVE-IO [error] data/art/models/x.alo (source big): cannot read asset source '";
+    const auto full = platform::campaign_loading_error(descriptor, head + "C:/Users/Jane Doe/Mods/Big/Data/Art/x.alo" + advice);
+    expect(full.find("C:/Users/Jane Doe/Mods/Big/Data/Art/x.alo") != std::string::npos, "the report keeps the full path");
+    expect(box(full) == fixed + head + "Data/Art/x.alo" + advice, "the box names the file below the mod folder");
+    expect(box("cannot read 'c:\\users\\JANE DOE\\mods\\big\\sub\\Data\\a.meg'") == "cannot read 'Data\\a.meg'",
+        "the longest folder counts, in any case and with either separator");
+    expect(box("cannot read 'd:/games/foc/corruption/Data/a.meg'") == "cannot read 'Data/a.meg'", "a folder may use backslashes");
+
+    // Outside the listed folders only the file name stays.
+    expect(box("cannot read 'C:/Users/Jane Doe/Mods/Bigger/Data/a.meg'.") == "cannot read 'a.meg'.", "a longer folder name is another folder");
+    expect(box("cannot read 'C:/Users/Jane O'Brien/x/a.meg'. Check it") == "cannot read 'a.meg'. Check it", "an apostrophe in a name");
+    expect(box("cannot open C:\\Users\\Jane Doe\\a b.meg: denied") == "cannot open a b.meg: denied", "a path without quotes");
+    expect(box("(source C:/Users/Jane/big): 'C:/Users/Jane/a' to \"C:/Users/Jane/b/\"") == "(source big): 'a' to \"b\"", "every path in the text");
+    expect(box("cannot read '\\\\server\\jane\\a.meg'") == "cannot read 'a.meg'", "a network path");
+    expect(box("cannot read '/home/jane/.steam/a.meg'") == "cannot read 'a.meg'", "a Linux path");
+
+    // Text without such a path stays as it is; a long one is cut between two characters.
+    for (const std::string_view text : {"", "Controlled failed reader", "data/xml/a.xml:3: 1 / 2 and/or w/o https://example.org/a"})
+        expect(box(std::string(text)) == text, "text without a machine path is unchanged");
+    std::string letters;
+    for (int i = 0; i < 400; ++i) letters += "\xC3\xA9";
+    expect(box("a" + letters) == "a" + letters.substr(0, 498) + "...", "a long text is cut between two characters");
 }
 
 void repeated_child_lifetimes() {
@@ -2255,6 +2550,7 @@ int case_galactic_live_game_session_tests() {
     intervals();
     applied_speed_schedule();
     applied_speed_live();
+    tick_cost_rows();
     galactic_speed_step_hook();
     galactic_start_speed_decision();
     galactic_options_speed_decision();
@@ -2268,6 +2564,7 @@ int case_galactic_live_game_session_tests() {
     invasion_accept_command();
     summary_startup_reconciliation();
     pending_choice_publication();
+    pending_choice_exclusion();
     replay_parity();
     solo_hash_policy_on_demand();
     step_driver_keeps_hashing_every_tick();
@@ -2276,17 +2573,20 @@ int case_galactic_live_game_session_tests() {
     tick_trace_stop_path();
     pause_and_sequences(LiveGameSession::Pacing::driven);
     paused_real_time_keeps_stepping();
+    opening_wait();
     resume_and_failure();
     awaited_input_names_the_wait();
     unattended_advance_answers_and_names(); unattended_advance_plays_a_child_battle();
     unattended_advance_returns_when_the_session_fails();
     unattended_advance_resolves_then_falls_back_to_fight();
+    unattended_fight_fallback_returns_to_the_galaxy();
     campaign_script_sound();
     child_untimed_input_after_drain();
     child_health_warning_publication();
     child_readiness_and_return();
     repeated_child_lifetimes();
     loading_failure_latch();
+    loading_failure_box_has_no_machine_path();
     if (failures != 0) return 1;
     std::cout << "live game session contracts passed\n";
     return 0;

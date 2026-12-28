@@ -60,14 +60,20 @@ LandFootprint land_footprint(const Fixed radius, const Fixed spacing) noexcept {
     return {static_cast<std::int32_t>(floor_div(half - reach, pitch)), static_cast<std::int32_t>(floor_div(half + reach, pitch))};
 }
 
+LandFootprint land_terrain_footprint(const std::uint32_t width, const Fixed radius, const Fixed spacing) noexcept {
+    if (!width) return land_footprint(radius, spacing);
+    // LP-03: retain the point conversion's positive-side tie for even cell counts.
+    return {-static_cast<std::int32_t>((width - 1) / 2), static_cast<std::int32_t>(width / 2)};
+}
+
 // WLPA-36 / WLPA-99: the one segment test for land terrain. A step from `from` to `to` is admitted when every cell rectangle
-// between consecutive half-pitch samples, widened by the footprint of `radius`, admits `mask` (diagonal corner cells
+// between consecutive half-pitch samples, widened by the terrain footprint, admits `mask` (diagonal corner cells
 // included). The walker's step, the terrain contact's recheck, the contact routes' legs and the finished path's first and
 // last segment all use it, so nobody calls a segment clear that the next step refuses.
 bool land_segment_admitted(const LandOccupancy& grid, const math::Vec2 from, const math::Vec2 to, const Fixed radius,
-    const std::uint32_t mask) {
+    const std::uint32_t mask, const std::uint32_t occupation_width) {
     const auto pitch = grid.terrain().spacing();
-    const auto footprint = land_footprint(radius, pitch);
+    const auto footprint = land_terrain_footprint(occupation_width, radius, pitch);
     auto x = land_cell_of(from.x, pitch, grid.terrain().width());
     auto y = land_cell_of(from.y, pitch, grid.terrain().height());
     const auto ex = land_cell_of(to.x, pitch, grid.terrain().width());
@@ -123,7 +129,8 @@ void LandSearch::State::prepare() {
     columns = terrain.width();
     rows = terrain.height();
     spacing = terrain.spacing();
-    footprint = land_footprint(request.radius, spacing);
+    footprint = land_terrain_footprint(request.occupation_width, request.radius, spacing);
+    clearance = land_footprint(request.radius, spacing);
     need = 1;
     if (request.width.raw() > 0) {
         // WLPA-16: a segment is narrow below the request minus the tolerance; a line of k cells is k pitches wide.
@@ -139,8 +146,11 @@ void LandSearch::State::prepare() {
 bool LandSearch::State::point_open(const std::int64_t x, const std::int64_t y) const noexcept {
     if (x < 0 || y < 0 || x >= columns || y >= rows) return false;
     const auto cell = static_cast<std::uint32_t>(y * columns + x);
-    return (grid[cell] & ~request.mask) == 0
-        && !std::binary_search(request.blocked_cells.begin(), request.blocked_cells.end(), cell)
+    return (grid[cell] & ~request.mask) == 0 && dynamic_open(cell);
+}
+
+bool LandSearch::State::dynamic_open(const std::uint32_t cell) const noexcept {
+    return !std::binary_search(request.blocked_cells.begin(), request.blocked_cells.end(), cell)
         && (request.allow_collision_edges
             || !std::binary_search(request.collision_cells.begin(), request.collision_cells.end(), cell));
 }
@@ -150,11 +160,20 @@ bool LandSearch::State::footprint_open(const std::int64_t x, const std::int64_t 
     const auto low_x = x + footprint.low, high_x = x + footprint.high;
     const auto low_y = y + footprint.low, high_y = y + footprint.high;
     if (low_x < 0 || low_y < 0 || high_x >= columns || high_y >= rows) return false;
-    for (auto row = low_y; row <= high_y; ++row) {
-        for (auto column = low_x; column <= high_x; ++column) {
-            if (!point_open(column, row)) return false;
-        }
-    }
+    for (auto row = low_y; row <= high_y; ++row)
+        for (auto column = low_x; column <= high_x; ++column)
+            if ((grid[row * columns + column] & ~request.mask) != 0) return false;
+
+    // WLPA-70: moving blockers still exclude physical area. Only in-map cells
+    // can carry a blocker. Already-expanded forbidden centres are tested once below.
+    if (request.blocked_cells.empty() && (request.allow_collision_edges || request.collision_cells.empty())) return true;
+    const auto left = std::max<std::int64_t>(0, x + clearance.low);
+    const auto top = std::max<std::int64_t>(0, y + clearance.low);
+    const auto right = std::min<std::int64_t>(columns - 1, x + clearance.high);
+    const auto bottom = std::min<std::int64_t>(rows - 1, y + clearance.high);
+    for (auto row = top; row <= bottom; ++row)
+        for (auto column = left; column <= right; ++column)
+            if (!dynamic_open(static_cast<std::uint32_t>(row * columns + column))) return false;
     return true;
 }
 
@@ -449,11 +468,11 @@ void LandSearch::State::step_finish() {
     // WLPA-99: the route was smoothed between cell centres, but its first and last segment run from the exact start and
     // to the exact end, which lie off the centre. Where the walker's own segment test refuses such a segment, the path
     // goes through the end cell's centre (the segment the smoothing did validate) first or last.
-    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[0], nodes[1], request.radius, request.mask)) {
+    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[0], nodes[1], request.radius, request.mask, request.occupation_width)) {
         const math::Vec2 centre{land_cell_centre(start_cell % columns, spacing), land_cell_centre(start_cell / columns, spacing)};
         if (centre != nodes[0] && centre != nodes[1]) nodes.insert(nodes.begin() + 1, centre);
     }
-    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[nodes.size() - 2], nodes.back(), request.radius, request.mask)) {
+    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[nodes.size() - 2], nodes.back(), request.radius, request.mask, request.occupation_width)) {
         const math::Vec2 centre{land_cell_centre(goal_cell % columns, spacing), land_cell_centre(goal_cell / columns, spacing)};
         if (centre != nodes.back() && centre != nodes[nodes.size() - 2]) nodes.insert(nodes.end() - 1, centre);
     }

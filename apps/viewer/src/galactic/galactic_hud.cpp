@@ -56,6 +56,7 @@
 #include <sstream>
 #include <iomanip>
 #include <charconv>
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 #include <pugixml.hpp>
@@ -253,6 +254,7 @@ void GalacticMode::State::update_hud() {
     service_hero_tooltip();
     service_reference_pages(*this);
     service_story_summary(*this);
+    observe_player_pause();
     service_pause_banner(*this);
     service_story_text(*this);
     service_story_gui();
@@ -980,7 +982,7 @@ Ref<Texture2D> GalacticMode::State::command_texture_lookup(const std::string_vie
     // Missing and undecodable art share the existing unresolved-texture note.
     if (warn_if_missing && texture.is_null()) {
         UtilityFunctions::push_warning(String::utf8(("unresolved mounted UI texture: " + std::string(name)).c_str()));
-        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name));
+        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name, command_catalog));
     }
     command_texture_cache.emplace(std::string(name), texture);
     return texture;
@@ -1005,7 +1007,7 @@ Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, c
     auto texture = command_textures->texture(slot, 1.0, 1.0);
     if (texture.is_null()) {
         UtilityFunctions::push_warning(String::utf8(("unresolved mounted UI texture: " + std::string(name)).c_str()));
-        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name));
+        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name, command_catalog));
         texture = missing_shell_texture();
     }
     shell_texture_cache.emplace(key, texture);
@@ -2037,6 +2039,18 @@ void GalacticMode::State::build_command_bar_controls(const data::ui::TextDatabas
         if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
     for (const auto& name : galactic_view::command_menu_names(command_catalog))
         if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+    // A mod may author a beacon slot on its galactic shell. Use it only when its
+    // hit area does not overlap another authored component; the key remains available otherwise.
+    const auto* ping = command_anchors.find("b_special_weapon2");
+    if (ping && command_catalog.find("b_special_weapon2") && ping->rect.width > 0 && ping->rect.height > 0) {
+        const auto& a = ping->rect;
+        const bool occupied = std::any_of(command_anchors.anchors().begin(), command_anchors.anchors().end(), [&](const auto& other) {
+            if (&other == ping || !command_catalog.find(other.name) || other.rect.width <= 0 || other.rect.height <= 0) return false;
+            const auto& b = other.rect;
+            return a.x < b.right() && b.x < a.right() && a.y < b.top() && b.y < a.top();
+        });
+        if (!occupied) names.push_back("b_special_weapon2");
+    }
     authored_controls = galactic_view::ControlStates{};
     build_command_controls(names, {}, text, true);
     add_story_controls(text);
@@ -2057,8 +2071,8 @@ void GalacticMode::State::add_story_controls(const data::ui::TextDatabase* text)
         names.push_back(component.name);
     }
     if (names.empty()) return;
-    std::optional<data::ui::TextDatabase> loaded;
-    if (!text) if (auto database = data::ui::load_language_text_database(*filesystem, "english")) { loaded.emplace(std::move(database).value()); text = &*loaded; }
+    std::shared_ptr<const data::ui::TextDatabase> loaded;
+    if (!text) if (auto database = data::ui::shared_language_text_database(*filesystem, "english")) { loaded = std::move(database).value(); text = loaded.get(); }
     build_command_controls(names, std::set<std::string>(names.begin(), names.end()), text, false);
     // finish_command_bar_controls already ran for the first build, so the late controls get their sounds here (WGP-182),
     // and the placement key is dropped so the next refresh places them (a new untoggled button leaves it unchanged).
@@ -2152,7 +2166,11 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
         if (filter && command_bar_token(*component, data::ui::Field::icon_texture_name).empty())
             note(*component, "Icon_Texture_Name", {}, "Filter button has no authored icon texture");
         setup_command_art(*button, *component, texture);
-        button->set_flash_texture(texture(data::ui::Field::flash_texture_name));
+        // WST-144: a flash without art of its own draws the selected art, else the icon.
+        auto flash = texture(data::ui::Field::flash_texture_name);
+        for (const auto field : {data::ui::Field::selected_texture_name, data::ui::Field::icon_texture_name})
+            if (flash.is_null()) flash = command_texture(command_bar_token(*component, field));
+        button->set_flash_texture(flash);
         if (menu != galactic_view::CommandMenuAction::none)
             button->set_disabled(galactic_view::command_menu_disabled(menu,
                 component->flag(data::ui::Field::disabled), story_summary && story_summary->has_goals()));
@@ -2203,6 +2221,14 @@ void GalacticMode::State::press_command_control(const std::string& name) {
 
 // What a press of a named control does besides its selection state and the story click.
 void GalacticMode::State::command_control_action(const std::string& name) {
+    if (name == "b_special_weapon2") {
+        if (ping_gate.armed) ping_gate.cancel_by_control();
+        else if (ping_lifetime && interactive && !tactical && !loading && !tour && !camera_modal_open()) {
+            const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            static_cast<void>(ping_gate.arm(now));
+        }
+        return;
+    }
     const auto menu = galactic_view::command_menu_action(name);
     if (menu == galactic_view::CommandMenuAction::options) {
         if (save_controls) save_controls->open_menu();
@@ -2217,7 +2243,7 @@ void GalacticMode::State::command_control_action(const std::string& name) {
         static_cast<void>(start_tour());
         return;
     }
-    if (name == "b_space_tab") { space_tab_choice = true; selected_hud.space_tab = true; authored_controls.domain_changed(); }
+    if (name == "b_space_tab") { production_tabs.press_space(); selected_hud.space_tab = true; authored_controls.domain_changed(); }
     else if (name == "b_filters0") income_layer_visible = !income_layer_visible;
     else if (name == "b_filters1") base_levels_visible = !base_levels_visible;
     else if (name == "b_filters2") bonus_layer_visible = !bonus_layer_visible;
@@ -2226,7 +2252,7 @@ void GalacticMode::State::command_control_action(const std::string& name) {
         fleet_popup_publication.reset();
         fleet_layout_dirty = true;
     }
-    else if (name == "b_planet_tab" && selected_hud.ground_enabled) { space_tab_choice = false; selected_hud.space_tab = false; authored_controls.domain_changed(); }
+    else if (name == "b_planet_tab" && production_tabs.press_ground()) { selected_hud.space_tab = false; authored_controls.domain_changed(); }
     else if (sim::galactic::is_pause_control(name) && clock_controls_enabled) toggle_pause();
     else if (name == "b_fast_forward" && galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()) && game) {
         // A press acts on what the button shows: the speed request in flight, else the current speed (owner 2026-11-17).
@@ -2311,7 +2337,7 @@ void GalacticMode::State::service_forced_clicks() {
 // LOCK_CONTROLS locks the human's command-bar presses (a forced press still runs) and SCROLL_LOCK locks the camera pan
 // (see the map's frame step). Presentation only: nothing here is saved, hashed or replayed. A flash naming a control the
 // loaded data does not have is reported once per name and changes nothing; never an abort. The scope of the lock beyond
-// the command bar and the pan, and the meaning of the flash numbers, are unread in the debug build (WST-U09).
+// the command bar and the pan is unread in the debug build (WST-U09).
 // WST-76: POSITION_CAMERA, SELECT_PLANET and ZOOM_OUT of a story plot, on the galaxy map only. A name that is no drawn
 // planet changes nothing. An empty POSITION_CAMERA object means the point is the event's Reward_Position (parameter 3).
 bool GalacticMode::State::apply_story_camera(const sim::galactic::story::ConsumerRequest& request) {
@@ -2382,18 +2408,28 @@ void GalacticMode::State::service_story_hud() {
         UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(core::load_note_diagnostic(entry)).c_str()));
     }
     story_hud_cursor = std::max(story_hud_cursor, published.through);
+    if (story_hud.take_lock_started()) { // HCB-69: the lock cleans up the drag in progress, the planet view's own drags too
+        drop_pointer_holds();
+        detail_drag.reset(); detail_moving = false;
+        tray_cancel();
+    }
     const auto now = Time::get_singleton()->get_ticks_msec();
     const double seconds = story_hud_ticks ? static_cast<double>(now - story_hud_ticks) / 1000.0 : 0.0;
     story_hud_ticks = now;
     story_hud.advance(seconds);
     for (const auto& flash : story_hud.flashes()) {
         if (auto* button = find_command_button(command_buttons, flash.component)) {
-            const auto level = 1.0F + 0.8F * static_cast<float>(story_hud.intensity(flash));
-            button->set_modulate(Color(level, level, level, 1.0F));
+            // A build card or queue slot carries no flash art here: its own brightness pulses instead.
+            const auto level = static_cast<float>(story_hud.intensity(flash));
+            const float bright = button->set_flash_level(level) ? 1.0F : 1.0F + 0.8F * level;
+            button->set_modulate(Color(bright, bright, bright, 1.0F));
         }
     }
     for (const auto& name : story_hud.take_finished()) {
-        if (auto* button = find_command_button(command_buttons, name)) button->set_modulate(Color(1, 1, 1, 1));
+        if (auto* button = find_command_button(command_buttons, name)) {
+            static_cast<void>(button->set_flash_level(0.0F));
+            button->set_modulate(Color(1, 1, 1, 1));
+        }
     }
     service_story_letterbox();
 }
@@ -2416,7 +2452,7 @@ void GalacticMode::State::service_story_movie() {
             else if (audio) stop ? audio->stop_music() : audio->ambient(true);
             continue;
         }
-        if (!request || request->consumer != story::Consumer::movie) continue;
+        if (!request || request->consumer != story::Consumer::movie || request->reward_name == story::full_movie_request) continue;
         const bool stop = request->reward_name == "STOP_COMMANDBAR_MOVIE";
         if (!stop && request->parameters.empty()) continue;
         const bool loop = request->parameters.size() > 1 && request->parameters[1] == "1";
@@ -2424,16 +2460,23 @@ void GalacticMode::State::service_story_movie() {
             if (stop) tactical->stop_story_movie(); else tactical->play_story_movie(request->parameters.front(), loop);
             continue;
         }
-        if (stop) galactic_movie.stop();
-        else if (galactic_movie_bone && command_bar && filesystem)
-            galactic_movie.play(*filesystem, request->parameters.front(), loop, *galactic_movie_bone, *command_bar,
-                hud_bink_factory(options.game_root), hud_bink_note);
+        if (stop) galactic_movie.stop(); else play_galactic_movie(request->parameters.front(), loop);
     }
     story_movie_cursor = std::max(story_movie_cursor, published.through);
     // A galactic movie waits under a running battle; an external hologram lasts while its speech is queued or playing (SND-69).
     if (tactical || !command_bar || !galactic_movie.active()) return;
     const bool present = galactic_movie.speech().empty() || (audio && audio->contains_speech(galactic_movie.speech()));
-    galactic_movie.service(present, paused, command_bar->placement());
+    galactic_movie.service(present, paused && !(story_summary && story_summary->holds_galactic_pause()), command_bar->placement());
+}
+
+void GalacticMode::State::play_galactic_movie(const std::string& movie, const bool loop) {
+    if (galactic_movie_bone && command_bar && filesystem)
+        galactic_movie.play(*filesystem, movie, loop, *galactic_movie_bone, *command_bar, hud_bink_factory(options.game_root), hud_bink_note);
+}
+
+bool GalacticMode::State::speech_paused() const {
+    if (!paused || !story_summary || !story_summary->holds_galactic_pause()) return paused;
+    return displayed_snapshot && displayed_snapshot->clock().pause_depth > 1; // the player's own pause is still on
 }
 
 void GalacticMode::State::build_command_bar_choices(const pugi::xml_document& document) {
@@ -2613,11 +2656,11 @@ bool GalacticMode::State::build_command_bar() {
         UtilityFunctions::push_warning(String::utf8(command_textures->page_failure().c_str()));
     }
     build_command_bar_tooltip();
-    auto text = data::ui::load_language_text_database(*filesystem, "english");
-    build_command_bar_advisor(text ? &text.value() : nullptr);
+    const auto text = data::ui::shared_language_text_database(*filesystem, "english");
+    build_command_bar_advisor(text ? text.value().get() : nullptr);
     if (!build_command_bar_shell()) return false;
-    build_command_bar_labels(text ? &text.value() : nullptr);
-    build_command_bar_controls(text ? &text.value() : nullptr);
+    build_command_bar_labels(text ? text.value().get() : nullptr);
+    build_command_bar_controls(text ? text.value().get() : nullptr);
     build_command_bar_choices(document);
     build_command_bar_queues();
     finish_command_bar_controls();
@@ -2888,7 +2931,8 @@ void GalacticMode::State::service_encyclopedia() {
     if (!encyclopedia_timing.shown) { encyclopedia_panel->hide(); encyclopedia_type = 0; return; }
     if (encyclopedia_timing.shown & corruption_information_flag) {
         encyclopedia_panel->hide();
-        encyclopedia_ability = false; encyclopedia_type = 0;
+        // WGCI-3: the card owns the shared timer now. A flag left by a planet-view unit card would restart the fade every frame.
+        encyclopedia_ability = false; encyclopedia_existing_object = false; encyclopedia_type = 0;
         show_corruption_hovercard(static_cast<sim::galactic::PlanetId>(encyclopedia_timing.shown & ~corruption_information_flag));
         return;
     }
@@ -3111,7 +3155,7 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
     if (economy_hud_snapshot == displayed_snapshot) return false;
     auto player = galactic_view::published_player_hud_facts(*displayed_snapshot, galaxy->local.player);
     if (fiscal_available) player.fiscal_cycle = clock.fiscal_cycle;
-    player.hide_tech = command_faction == presentation::ui::HudFaction::underworld;
+    player.hide_tech = hides_technology();
     auto view = galactic_view::player_hud_view(player, cycle_label, technology_label);
     auto tooltip = galactic_view::income_forecast_text(displayed_snapshot->economy_forecast());
     std::string account;
@@ -3127,21 +3171,27 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
     return true;
 }
 
+namespace {
+// The text key an income row of this type is listed under. WGEP-168: an object with several income blocks lists each under its
+// own block's key; a gambling row takes the object's own Text_ID (WGEP-178).
+std::string income_source_key(const galactic_view::ProductionArt& art, const std::uint32_t ability) {
+    if (ability == presentation::ui::income_breakdown::own_text) return art.text_id;
+    if (ability < art.income_source_texts.size() && !art.income_source_texts[ability].empty()) return art.income_source_texts[ability];
+    return art.income_source_text_id.empty() ? art.text_id : art.income_source_text_id;
+}
+} // namespace
+
 // #9399: what the hover panel of a readout shows. The income readouts list the published income rows (#6680 GIB-05..07,
 // formatted by the Revised layer's RevisedIncomeBreakdown.xml): the selected planet's on Text_Planetary_Income, the view
 // player's planets added together on Text_Day_Credits. Any other panel readout shows its authored title and the
 // description entry of the local faction (the Tooltip_Text list: title, rebel, empire, underworld).
-std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::TypeId type, const std::uint32_t ability) const {
+std::string GalacticMode::State::hover_panel_source_label(const galactic_view::ProductionArt& art, const std::uint32_t ability) const {
     // The retail panel names an income source by its ability's Specific_Mod_Source_Text and prints its missing-text marker
     // for a key the text database has no entry for (Remake 4.0's Secutor authors TEXT_TOOLTIP_SECUTOR_UPKEEP, which no text
     // file defines: its -500 row reads [MISSING] in the owner's retail picture). If no source key is authored,
     // retail uses the object's own Text_ID.
-    const auto name = production_names.find(type);
-    const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
-    if (art == production_art.end() || !battle_text) return {};
-    // WGEP-168: an object with several income blocks lists each under its own block's key.
-    const auto& own = ability < art->second.income_source_texts.size() ? art->second.income_source_texts[ability] : std::string{};
-    const auto& key = !own.empty() ? own : art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
+    if (!battle_text) return {};
+    const auto key = income_source_key(art, ability);
     if (key.empty()) return {};
     const auto value = battle_text(key);
     return value.empty() || value == key
@@ -3197,7 +3247,18 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
     };
     struct Labels final : breakdown::Labels {
         const State& state;
-        explicit Labels(const State& owner) : state(owner) {}
+        const std::map<sim::galactic::TypeId, sim::galactic::PlanetId> planets; // #11290: rows a planet carries itself
+        Labels(const State& owner, const std::span<const sim::galactic::PlanetIncomeForecast> forecast)
+            : state(owner), planets(breakdown::planet_source_types(forecast)) {}
+        // The type's name; empty when neither the roster nor a planet row knows it.
+        [[nodiscard]] std::string type_name(const sim::galactic::TypeId type) const {
+            if (const auto name = state.production_names.find(type); name != state.production_names.end()) return name->second;
+            const auto planet = planets.find(type);
+            if (planet == planets.end()) return {};
+            const auto row = std::find_if(state.galaxy->planets.begin(), state.galaxy->planets.end(),
+                [&](const auto& value) { return value.id == planet->second; });
+            return row == state.galaxy->planets.end() ? std::string{} : row->name;
+        }
         std::string text(std::string_view key) const override {
             return state.battle_text ? state.battle_text(key) : std::string{};
         }
@@ -3205,20 +3266,18 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
             return object(type, 0);
         }
         std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type, std::uint32_t ability) const override {
-            const auto type_name = state.production_names.find(type);
-            if (type_name == state.production_names.end()) return std::nullopt;
-            return std::pair{type_name->second, state.hover_panel_source_label(type, ability)};
+            auto name = type_name(type);
+            if (name.empty()) return std::nullopt;
+            const auto* art = galactic_view::find_production_art(state.production_art.map(), name);
+            auto label = art ? state.hover_panel_source_label(*art, ability) : std::string{};
+            return std::pair{std::move(name), std::move(label)};
         }
         std::string object_key(sim::galactic::TypeId type) const override { return object_key(type, 0); }
         std::string object_key(sim::galactic::TypeId type, std::uint32_t ability) const override {
-            const auto name = state.production_names.find(type);
-            const auto art = name == state.production_names.end() ? state.production_art.end() : state.production_art.find(name->second);
-            if (art == state.production_art.end()) return {};
-            const auto& own = ability < art->second.income_source_texts.size() ? art->second.income_source_texts[ability] : std::string{};
-            if (!own.empty()) return own;
-            return art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
+            const auto* art = galactic_view::find_production_art(state.production_art.map(), type_name(type));
+            return art ? income_source_key(*art, ability) : std::string{};
         }
-    } labels{*this};
+    } labels{*this, forecast->planets};
     if (!total) {
         // WGUI-192: without the breakdown the panel is its header alone, titled and valued by what the player knows, then
         // the player's own corruption share and the piracy income. It does not depend on the Revised layer's file.
@@ -3295,6 +3354,7 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
         if (selected == hud_facts.end() || row == forecast->planets.end() || row->planet != selected_planet) return looks;
         inputs.planet = &*row;
         inputs.siphon_loss = planet_siphon_loss(*row);
+        // The forecast carries the local player's multiplier only, so another owner's planet gets no multiplier line (DEV-31).
         if (selected->second.observed_owner && *selected->second.observed_owner == galaxy->local.player)
             inputs.credit_multiplier = forecast->credit_multiplier;
     }
@@ -3386,7 +3446,7 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
             label->set_position(Vector2(left_justified ? point_x : right_justified ? point_x - needed
                 : point_x - needed * 0.5F, label->get_position().y));
         }
-        label->set_visible(name != "Text_Tech_Level" || command_faction != presentation::ui::HudFaction::underworld);
+        label->set_visible(name != "Text_Tech_Level" || !hides_technology());
         // The selected planet's owner colour tints both the name and the planet value (debug build).
         if ((name == "Text_Planet" || name == "Text_Planetary_Income") && selected != hud_facts.end()) {
             const auto colour = selected->second.name_colour;
@@ -3461,11 +3521,8 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
         const auto rect = command_bar_screen(placement, geometry.art);
         button->set_position(rect.position); button->set_size(rect.size);
         auto* hud_button = static_cast<EawrHudButton*>(button);
-        if (!component->flag(data::ui::Field::swap_texture)
-            && (galactic_view::is_command_filter(*component)
-                || name == "b_filters0" || name == "b_filters1" || name == "b_filters2" || name == "b_filters3"
-                || galactic_view::command_menu_action(name) != galactic_view::CommandMenuAction::none)) {
-            // GHUD-S73/HCB-12g: retain each layer at its own scaled texture size.
+        if (galactic_view::command_layers_keep_size(*component, choice_buttons.size())) {
+            // GCF-02/GHUD-S73/HCB-12g: retain each layer at its own scaled texture size.
             const auto icon = command_texture_optional(command_bar_token(*component, data::ui::Field::icon_texture_name));
             const float layer_scale = galactic_view::command_bar_component_scale(*component,
                 static_cast<float>(placement.scale));
@@ -3474,8 +3531,12 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
                 const auto box = galactic_view::command_layer_rect(rect.size.x, rect.size.y,
                     static_cast<float>(icon->get_width()), static_cast<float>(icon->get_height()), layer_scale);
                 hud_button->set_cell_portrait_box(Rect2(box.x, box.y, box.width, box.height));
-                hud_button->set_special_overlay_natural_scale(layer_scale);
             }
+            // The state art has its own size also where the icon is as large as the blank, or absent.
+            hud_button->set_special_overlay_natural_scale(layer_scale);
+            // WST-144: a flash without art of its own is the selected art (else the icon), so it has that layer's size.
+            if (command_bar_token(*component, data::ui::Field::flash_texture_name).empty())
+                hud_button->set_flash_natural_scale(layer_scale);
         }
         // Composite tab art overlaps; only the authored shell mesh is active.
         const auto hit = command_bar_screen(placement, geometry.hit);
@@ -3490,11 +3551,11 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
         // Stock tab art is one composite per button that already depicts the other tab as selected, and
         // neither stock tab authors a selected texture: only the unselected tab draws. A tab that authors
         // Selected_Texture_Name (RaW) stays drawn and swaps to that art when selected (#5490).
-        const bool ground_active = !selected_hud.space_tab && selected_hud.ground_enabled;
+        const bool ground_active = !selected_hud.space_tab && production_tabs.ground_enabled();
         // The active tab without a selected art is not drawn but keeps its hit area, so it can still be pressed: a plot's
         // click on the active tab (the capture's "press the active space tab") and a forced press both need it (#5857).
         if (name == "b_planet_tab") {
-            button->set_disabled(!selected_hud.ground_enabled);
+            button->set_disabled(!production_tabs.ground_enabled());
             button->set_pressed_no_signal(ground_active);
             button->set_self_modulate(ground_active && galactic_view::selected_tab_hidden(*component) ? Color(1, 1, 1, 0) : Color(1, 1, 1, 1));
         } else if (name == "b_space_tab") {
@@ -3508,8 +3569,11 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
         else if (authored_controls.holds_selection(name)) button->set_pressed_no_signal(authored_controls.selected(name));
         else if (name == "b_play_pause") {
             button->set_disabled(!clock_controls_enabled);
-            // Retail draws the pause button lit (its selected art) for as long as the game is paused, and dim otherwise.
-            button->set_pressed_no_signal(paused);
+            // Retail draws the pause button lit (its selected art) and flashing for as long as the player's pause lasts, and
+            // dim otherwise; the mission log's and the Escape menu's own hold does neither (HCB-73).
+            const auto look = galactic_view::pause_button_look(player_pause.shown(), clock_controls_enabled);
+            button->set_pressed_no_signal(look.lit);
+            hud_button->set_flashing(look.flashing);
         } else if (name == "b_fast_forward") {
             button->set_disabled(!galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()));
             button->set_pressed_no_signal(fast_forward_shown_pressed(clock));
@@ -3713,6 +3777,7 @@ void GalacticMode::State::update_command_bar() {
     if (update_command_bar_economy(clock, fiscal_available)) ++hud_economy_revision;
     ensure_hud_choices(); // #9774: the selected planet's choices, evaluated when the selection moved to it
     const auto selected = hud_facts.find(selected_planet);
+    production_tabs.show(selected == hud_facts.end() ? nullptr : &selected->second);
     // A render frame with the same publication and input must not copy the selected planet's strings/vectors.
     // Queue-slot capacities are fixed by build_command_bar_queues; a rebuilt bar has no retained command key.
     if (!hud_command_key || hud_view_fact_revision != hud_fact_rebuilds
@@ -3720,7 +3785,7 @@ void GalacticMode::State::update_command_bar() {
         || hud_command_key->economy_revision != hud_economy_revision) {
         ++hud_view_rebuilds;
         if (auto view = galactic_view::planet_hud_view(selected == hud_facts.end() ? nullptr : &selected->second,
-                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()); !(view == selected_hud)) {
+                production_tabs.space(), queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()); !(view == selected_hud)) {
             selected_hud = std::move(view); ++hud_view_revision;
         }
         hud_view_fact_revision = hud_fact_rebuilds;
@@ -3728,7 +3793,7 @@ void GalacticMode::State::update_command_bar() {
     if (options.hud_verify) {
         ++hud_verify_checks;
         if (!(galactic_view::planet_hud_view(selected == hud_facts.end() ? nullptr : &selected->second,
-                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()) == selected_hud)) {
+                production_tabs.space(), queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()) == selected_hud)) {
             ++hud_verify_mismatches;
             if (hud_verify_detail.empty()) hud_verify_detail = "command view";
         }
@@ -3746,7 +3811,7 @@ void GalacticMode::State::update_command_bar() {
     };
     const auto current_key = [&] {
         return HudCommandKey{selected_planet, selected_hud.space_tab,
-            base_levels_visible, income_layer_visible, clock_enabled, fast_forward_enabled, paused, choice_page,
+            base_levels_visible, income_layer_visible, clock_enabled, fast_forward_enabled, paused, player_pause.shown(), choice_page,
             fast_forward_factor, seat_flight().state(), command_bar->placement(), camera.height,
             hud_economy_revision, hud_view_revision, fiscal_pip(clock, fiscal_available),
             fast_forward_shown_pressed(clock),

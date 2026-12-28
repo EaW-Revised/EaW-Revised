@@ -411,6 +411,45 @@ void faulty_attachment() {
         "SOS-46: one diagnostic, a surviving point and an independent working member script");
 }
 
+// WLEN-13: Force_Weather() of a script puts the land weather on its next pattern through a recorded order.
+void force_weather() {
+    auto scripts = modules();
+    scripts.at("Data/Scripts/GameObject/OBJECTSCRIPT_LANDPROBE.lua") = R"lua(
+function Base_Definitions() ServiceRate = 0 pumps = 0 end
+function main()
+    while true do
+        pumps = pumps + 1
+        if pumps == 5 and Object.Get_Owner().Get_Faction_Name() == "ALPHA" then Force_Weather() end
+        coroutine.yield(true)
+    end
+end
+)lua";
+    auto rules = content();
+    LandWeatherPattern rain, snow;
+    rain.type = LandWeatherType::rain; rain.intensity = whole(1); rain.duration = whole(500); rain.ease_out = {};
+    snow = rain; snow.type = LandWeatherType::snow;
+    rules.land.environments = {{"Rain", 1, "RAIN"}};
+    rules.land.weather = {{"Rain", "", {rain, snow}}};
+    auto world = TacticalSession::create(setup(), rules);
+    if (!world) { expect(false, world.error().message); return; }
+    auto session = foc::create_session(std::move(world).value(), ai_setup(true), scripts);
+    if (!session) { expect(false, session.error().message); return; }
+    const platform::ThreadWorkerAdapter serial(1);
+    std::vector<unsigned> orders, snows;
+    for (unsigned frame = 1; frame <= 12; ++frame) {
+        auto tick = session.value().step(serial);
+        if (!tick) { expect(false, tick.error().message); return; }
+        expect(tick.value().scripts.diagnostics.empty() && tick.value().scripts.thread_failures.empty()
+            && tick.value().refused_input.empty(), "WLEN-13: Force_Weather is a known call and its order is taken");
+        for (const auto& event : tick.value().world.snapshot->events())
+            if (event.kind == EventKind::order_accepted && event.order == OrderKind::script_force_weather) orders.push_back(frame);
+        const auto weather = session.value().world().land_weather();
+        if (weather && weather->type == LandWeatherType::snow) snows.push_back(frame);
+    }
+    expect(orders.size() == 1 && !snows.empty() && snows.front() == orders.front() && snows.back() == 12,
+        "WLEN-13: one accepted order turns the rain into the next pattern in the same frame");
+}
+
 void lifecycle() {
     Run golden;
     const platform::ThreadWorkerAdapter serial(1);
@@ -462,13 +501,110 @@ void lifecycle() {
             "9238: a land object script checkpoint at frame " + std::to_string(at) + " continues identically");
     }
 }
+
+// WLAB-01, WLAB-03, WLAB-77, WLAB-80: the ability calls of a land battle script reach the land kinds, through the squad and
+// through its member. An authored ability the battle binds no slot for answers as a cut one. The script raises an error for
+// every wrong answer and destroys its own object once all of them were right.
+void ability_calls() {
+    constexpr TypeId squad = member_type - 1;
+    auto rules = content();
+    auto health = rules.durability.profiles.front();
+    health.type_id = reward_member;
+    rules.durability.profiles.insert(rules.durability.profiles.begin() + 1, health);
+    auto body = rules.combat.profiles.front();
+    body.type_id = reward_member;
+    rules.combat.profiles.push_back(body);
+    rules.combat.footprints.push_back({reward_member, whole(2), whole(2), whole(2)});
+    UnitAbilityProfile held;
+    held.type_id = member_type;
+    for (const auto kind : {AbilityKind::sprint, AbilityKind::force_lightning, AbilityKind::jet_pack}) {
+        AbilityProfile ability;
+        ability.kind = kind;
+        ability.expiration_frames = kind == AbilityKind::sprint ? 200 : 0;
+        ability.recharge_frames = 300;
+        ability.effective_radius = whole(-1);
+        if (kind == AbilityKind::force_lightning) ability.gui_activated_ability_name = "synthetic-lightning";
+        held.abilities.push_back(ability);
+    }
+    rules.abilities.profiles = {held};
+    rules.land.ability_effects = make_land_ability_effects();
+    auto& attack = rules.land.attacks[member_type].emplace_back();
+    attack.name = "synthetic-lightning"; attack.kind = AbilityKind::force_lightning;
+    attack.range.activation_max = whole(1200); attack.filter.applicable_types = {reward_member};
+    attack.chance = whole(1); attack.interval = 2; attack.amount = whole(1); attack.radius = whole(100); attack.travel = 4;
+    auto start = setup();
+    start.units[1].type_id = reward_company;
+    auto ai = ai_setup(false);
+    ai.content.types.front().lua_script = "ObjectScript_AbilityProbe";
+    ai.content.types.front().abilities = {"SPRINT", "FORCE_LIGHTNING", "JET_PACK", "STIM_PACK"};
+    for (const auto& [type, name] : {std::pair{squad, "OWN_SQUAD"}, std::pair{reward_company, "ENEMY_SQUAD"},
+             std::pair{reward_member, "ENEMY_BODY"}}) {
+        foc::AiType row;
+        row.type_id = type; row.name = name;
+        ai.content.types.push_back(row);
+    }
+    auto scripts = modules();
+    scripts["Data/Scripts/GameObject/OBJECTSCRIPT_ABILITYPROBE.lua"] = R"lua(
+function Base_Definitions() ServiceRate = 0 end
+function check(ok, what) if not ok then error("ability probe: " .. what) end end
+function pause() coroutine.yield(true) coroutine.yield(true) end
+function main()
+    squad = Find_First_Object("OWN_SQUAD")
+    enemy = Find_First_Object("ENEMY_SQUAD")
+    check(squad.Has_Ability("SPRINT") and Object.Has_Ability("sprint"), "a squad has what its member has")
+    check(squad.Is_Ability_Ready("SPRINT") and not squad.Is_Ability_Active("SPRINT"), "ready at the start")
+    check(not squad.Has_Ability("BERSERKER"), "an ability nobody holds")
+    check(squad.Has_Ability("STIM_PACK") and not squad.Is_Ability_Ready("STIM_PACK"), "an authored ability without a slot")
+    squad.Activate_Ability("SPRINT", true)
+    pause()
+    check(squad.Is_Ability_Active("SPRINT") and Object.Is_Ability_Active("SPRINT"), "switched on through the squad")
+    Object.Cancel_Ability("SPRINT")
+    pause()
+    check(not squad.Is_Ability_Active("SPRINT"), "cancelled through the member")
+    check(squad.Is_Ability_Ready("FORCE_LIGHTNING"), "an attack is ready")
+    check(squad.Activate_Ability("FORCE_LIGHTNING", enemy) == true, "an object target issues an order")
+    pause()
+    check(not squad.Is_Ability_Ready("FORCE_LIGHTNING"), "the attack was used on the squad's nearest member")
+    check(squad.Is_Ability_Ready("JET_PACK"), "a jump is ready")
+    place = Find_First_Object("SYNTHETIC_POINT")
+    check(squad.Activate_Ability("JET_PACK", place) == true, "an ability that takes a point gets the object's position")
+    pause()
+    check(not squad.Is_Ability_Ready("JET_PACK"), "the jump was used")
+    Object.Take_Damage(10001)
+    while true do coroutine.yield(true) end
+end
+)lua";
+    std::vector<std::string> golden;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        auto world = TacticalSession::create(start, rules);
+        if (!world) { expect(false, "ability world: " + world.error().message); return; }
+        auto session = foc::create_session(std::move(world).value(), ai, scripts);
+        if (!session) { expect(false, "ability host: " + session.error().message); return; }
+        const platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < frames; ++frame) {
+            const auto tick = session.value().step(executor);
+            if (!tick) { expect(false, tick.error().message); return; }
+            hashes.push_back(tick.value().state_sha256);
+            for (const auto& row : tick.value().world.diagnostics) expect(false, "WLAB-80: refused order: " + row.message);
+            for (const auto& row : tick.value().scripts.diagnostics)
+                expect(row.message.find("STIM_PACK") != std::string::npos, "WLAB-80: script diagnostic: " + row.message);
+            expect(tick.value().scripts.thread_failures.empty(), "WLAB-80: the ability probe reads the right answers");
+        }
+        expect(!session.value().world().unit_state(1), "WLAB-80: the ability probe ran to its end");
+        if (golden.empty()) golden = hashes;
+        expect(hashes == golden, "WLAB-80: land ability orders agree on " + std::to_string(workers) + " workers");
+    }
+}
 } // namespace
 
 int main() {
     try {
         lifecycle();
+        ability_calls();
         direct_release_replay();
         faulty_attachment();
+        force_weather();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << "\n"; return 1; }
     return checks.finish();
 }

@@ -104,7 +104,10 @@ inline core::Result<std::vector<SetupMap>> eager_maps(const vfs::Vfs& filesystem
         FixtureOptions options;
         options.map = entry.path;
         auto fixture = fixture_from_options(options, filesystem, catalog);
-        if (!fixture) entry.unavailable = fixture.error().message;
+        // K-02 (#1705): the list no longer asks for the stock Rebel and Empire, so a catalogue without a playable
+        // faction is refused for that and not for the first stock slot.
+        if (playable_factions.empty()) entry.unavailable = "no faction is marked playable (Is_Playable)";
+        else if (!fixture) entry.unavailable = fixture.error().message;
         else {
             if (eager_fixtures) eager_fixtures->push_back(fixture.value());
             auto inputs = read_start_inputs(fixture.value(), filesystem, catalog, tables);

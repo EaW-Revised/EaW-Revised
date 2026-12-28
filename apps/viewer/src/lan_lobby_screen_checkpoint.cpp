@@ -17,6 +17,30 @@ void lobby_line(const std::string& text) {
     const auto line = "EAWR lobby: " + text;
     UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
 }
+// Keeps a panel button inside its rectangle: a caption wider than the column would widen the button past it (its minimum width is
+// the caption plus its margins), so the whole button is scaled down, as the lobby rows are. Call it with the button in the tree.
+void fit_panel_button(EawrUiButton& button, const Rect2& rect) {
+    const Vector2 needed = button.get_combined_minimum_size();
+    float scale = 1.0F;
+    if (needed.x > rect.size.x) scale = rect.size.x / needed.x;
+    if (needed.y * scale > rect.size.y) scale = rect.size.y / needed.y;
+    button.set_scale(Vector2(scale, scale));
+    button.set_position(rect.position);
+    button.set_size(rect.size / scale);
+}
+// #11367: the closed box of a saved-seat row shows its choice with the player's name cut when the line is too long, so the seat and
+// the faction stay readable; the whole line is the tooltip and the drop-down entry. Call it with the combo in the tree.
+void fit_seat_choice(EawrUiCombo& combo, const std::string& name, const std::vector<std::string>& notes) {
+    const Ref<Font> font = combo.get_theme_font("font");
+    const Ref<StyleBox> box = combo.get_theme_stylebox("normal");
+    if (font.is_null() || box.is_null() || notes.empty()) return;
+    const int font_size = combo.get_theme_font_size("font_size");
+    const float room = combo.get_size().x - box->get_margin(SIDE_LEFT) - box->get_margin(SIDE_RIGHT);
+    combo.set_tooltip_text(text(name + notes.front()));
+    combo.set_text(text(model::fit_name_and_note(name, notes, room, [&](const std::string& value) {
+        return font->get_string_size(text(value), HORIZONTAL_ALIGNMENT_LEFT, -1.0F, font_size).x;
+    }).text));
+}
 std::string seconds_text(const std::chrono::steady_clock::duration elapsed) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
     return std::to_string(ms / 1000) + "." + std::to_string((ms % 1000) / 100) + " s";
@@ -628,11 +652,12 @@ void EawrLanLobby::apply_checkpoint_selection() {
     const auto request = ++impl.checkpoint_request;
     lobby_line("saved seats accepted (" + std::to_string(active_mapped) + " saved humans, " + std::to_string(joined.size()) + " joining); the saved game is being restored");
     core::gc_load::trace.begin("mp_restore_host", true); // #8912: finished with the 'restore finished' line below
+    impl.checkpoint_restore_epoch = impl.galactic_backend->selection_epoch() + 1;
     (void)impl.checkpoint_prepare.submit(request, configured->snapshot, std::chrono::steady_clock::now(),
         [backend = impl.galactic_backend, snapshot = configured->snapshot,
         roster, bindings = impl.checkpoint_bindings, bytes = impl.checkpoint_bytes,
         display = GalacticLobbyBackend::DisplayText{impl.checkpoint_description, impl.checkpoint_date},   // #11140: the guests keep the early offer
-        epoch = impl.galactic_backend->selection_epoch() + 1](const std::atomic<bool>& cancel) mutable {
+        epoch = impl.checkpoint_restore_epoch](const std::atomic<bool>& cancel) mutable {
         // #8912: the offer goes out as soon as the saved game's identity is known, so the other players restore while this host does.
         return backend->prepare_checkpoint(snapshot, std::move(roster), std::move(bindings), std::move(bytes), epoch, &cancel,
             [backend](GalacticLobbyBackend::EarlyOffer offer) { backend->stage_early_offer(std::move(offer)); },
@@ -712,6 +737,8 @@ void EawrLanLobby::refresh_checkpoint_staging() {
         // The list's authored rectangle: the tabs take its top strip, a small gap follows, the list gets the rest.
         const Rect2 rect = local_rect(*state_->dialog, *list_area);
         constexpr float tab_height = 28.0F;
+        // The saved-game panel takes the whole list rectangle, tab strip included: no tab shows through it.
+        const bool panel_up = impl.checkpoint_candidate.has_value() || impl.galactic_backend->checkpoint_view().has_value();
         EawrUiButton* tabs[2]{};
         for (int i = 0; i != 2; ++i) {
             const char* id = i == 0 ? "EAWR_GC_TAB_MP" : "EAWR_GC_TAB_COOP";
@@ -726,8 +753,8 @@ void EawrLanLobby::refresh_checkpoint_staging() {
             const char* key = i == 0 ? "TEXT_MULTIPLAYER" : "TEXT_COOP";
             tab->set_text(resources_->text && resources_->text->contains(key)
                 ? resolved(resources_->text, key) : String(i == 0 ? "Multiplayer" : "Co-op"));
-            tab->set_visible(i == 0 ? impl.tab_multiplayer_shown : impl.tab_coop_shown);
-            tab->set_disabled(!staging || impl.checkpoint_candidate.has_value() || impl.galactic_backend->checkpoint_view().has_value());
+            tab->set_visible(!panel_up && (i == 0 ? impl.tab_multiplayer_shown : impl.tab_coop_shown));
+            tab->set_disabled(!staging || panel_up);
             tabs[i] = tab;
         }
         // Each caption gets the width it needs, so a long one ("MULTIPLAYER") is not cut at the tab's edge.
@@ -747,6 +774,17 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     const auto transfer = impl.galactic_backend->checkpoint_progress();
     std::vector<std::pair<std::uint32_t, std::string>> room_names;
     if (const auto room = match_->lobby_state()) for (const auto& seat : room->snapshot.seats) room_names.emplace_back(seat.peer, seat.selection.name);
+    // #8950: a guest refused the save this host is still restoring: the refusal becomes the host's own problem line and the restore
+    // stops at its next phase boundary, as with Cancel restore. Apply saved seats starts a new one.
+    if (impl.host && viewer::checkpoint_refusal_ends_host_restore(impl.checkpoint_prepare.active(), impl.checkpoint_restore_epoch, transfer)) {
+        lobby_line("a player refused the saved game: the host's own restore is stopped");
+        ++impl.checkpoint_request;
+        impl.checkpoint_prepare.cancel();
+        impl.galactic_backend->clear_checkpoint(transfer.refusal->message); impl.checkpoint_applied = false;
+        impl.checkpoint_problem = viewer::checkpoint_transfer_problem(transfer.refusal, room_names);
+        impl.checkpoint_problem_code = transfer.refusal->code; impl.checkpoint_problem_code_for = impl.checkpoint_problem;
+        impl.checkpoint_status.clear(); impl.checkpoint_signature.clear(); impl.rows_signature.clear();
+    }
     std::string problem = impl.host ? impl.checkpoint_problem : viewer::checkpoint_transfer_problem(transfer.refusal, room_names);
     // #9795: the host reads its own restore problem first; a refusal that only the transfer holds (a guest that went silent) is the
     // cause shown when it has none, never an empty one.
@@ -820,22 +858,25 @@ void EawrLanLobby::refresh_checkpoint_staging() {
         for (const auto& seat : room->snapshot.seats) {
             const auto check = std::find_if(room->mod_checks.begin(), room->mod_checks.end(), [&](const auto& row) { return row.peer == seat.peer; });
             players += (players.empty() ? "" : "; ") + seat.selection.name + (seat.ready ? ": ready" : ": not ready")
-                + (!room->mod_checks_known || check == room->mod_checks.end() ? "" : check->done ? ", mods checked" : ", still checking mods");
+                + (!room->mod_checks_known || check == room->mod_checks.end() ? "" : check->done ? ", mods checked"
+                    : check->prompt_open ? ", mod prompt open" : ", still checking mods");
         }
         if (players != impl.logged_room_players) { impl.logged_room_players = players; lobby_line("players: " + players); }
     }
     model::LobbyWaitInput waiting;
     if (impl.host && impl.checkpoint_prepare.active()) waiting.restoring = status;
     else if (!impl.host && restoring_now) waiting.restoring = status;
-    else if (impl.host && (impl.checkpoint_prepare.finishing() || (checkpoint && impl.checkpoint_applied && !transfer.agreed && !transfer.refusal)))
+    else if (impl.host && ((impl.checkpoint_prepare.finishing() && refused_plain.empty()) || (checkpoint && impl.checkpoint_applied && !transfer.agreed && !transfer.refusal)))
         waiting.restoring = status;
     waiting.restore_refused = refused_plain;   // #8952: never an idle "Waiting for every player ..." after a refusal
     if (impl.host) waiting.content_loading = impl.pending_text;
     if (room->mod_checks_known)
-        for (const auto& check : room->mod_checks) if (!check.done) waiting.checking_mods.push_back(player_name(check.peer));
+        for (const auto& check : room->mod_checks) if (!check.done) (check.prompt_open ? waiting.answering_mods : waiting.checking_mods).push_back(player_name(check.peer));
     if (impl.host && checkpoint && impl.checkpoint_applied && !transfer.agreed && !transfer.refusal)
         for (const auto peer : impl.galactic_backend->checkpoint_unrestored_peers()) waiting.loading_saved_game.push_back(player_name(peer));
     if (impl.host && staging) waiting.start_off = room->start_reason;
+    // A guest whose save is restored has a greyed button and nothing to do: its header says what it waits for, too.
+    if (!impl.host && staging && room->saved_game_restored) waiting.start_off = room->ready_reason;
     const auto wait_line = model::lobby_wait_line(waiting);
     if (auto* label = EAWR_CONTROL(EawrUiLabel, "IDC_INTERNET_DIALOG_HEADER")) {
         const auto title = utf8(resolved(resources_->text, impl.host ? "TEXT_INTERNET_HOST_GAME_TITLE" : "TEXT_INTERNET_JOIN_GAME_TITLE"));
@@ -918,37 +959,44 @@ void EawrLanLobby::refresh_checkpoint_staging() {
                     auto* combo = memnew(EawrUiCombo); combo->set_fit_to_longest_item(false); combo->set_clip_text(true);
                     combo->set_position(Vector2(0, row_height * static_cast<float>(i)));
                     combo->set_size(Vector2(rect.size.x, row_height)); seat_rows->add_child(combo);
+                    combo->set_text_overrun_behavior(TextServer::OVERRUN_TRIM_ELLIPSIS);
+                    const std::string& name = room->snapshot.seats[i].selection.name;
+                    std::vector<std::string> chosen; // the selected entry behind the name: the full note, then the short one
+                    const auto add_choice = [&](const std::string& assignment, const std::string& remark, const bool selected) {
+                        combo->add_item(text(name + assignment + remark));
+                        if (!selected) return;
+                        combo->select(combo->get_item_count() - 1);
+                        chosen = {assignment + remark, assignment};
+                    };
                     for (std::size_t j = 0; j < humans.size(); ++j) {
                         const auto& saved = humans[j];
                         const auto player = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& row) { return row.player == saved.player; });
-                        combo->add_item(text(room->snapshot.seats[i].selection.name + " -> seat " + std::to_string(saved.seat_id.value)
-                            + " / " + (player == roster.players.end() ? "unknown" : faction_name(player->faction))
-                            + (j >= active_humans ? " (left, take it back)" : "")));
-                        if (i < bindings.size() && bindings[i].seat == saved.seat_id) combo->select(static_cast<int>(j));
+                        add_choice(" -> seat " + std::to_string(saved.seat_id.value)
+                                + " / " + (player == roster.players.end() ? "unknown" : faction_name(player->faction)),
+                            j >= active_humans ? " (left, take it back)" : "", i < bindings.size() && bindings[i].seat == saved.seat_id);
                     }
                     // #7869: a peer beyond the save's humans joins the save: after the saved seats the combo offers "Join <faction>" for every
                     // faction it may play (a shared seat beside the saved players, or an AI faction it takes over), never a refusal.
                     for (std::size_t j = 0; j < joins.size(); ++j) {
                         const bool held = std::any_of(roster.seats.begin(), roster.seats.end(), [&](const auto& seat) {
                             return seat.kind == sim::SeatKind::human && seat.player == joins[j].player; });
-                        combo->add_item(text(room->snapshot.seats[i].selection.name + " -> Join " + faction_name(joins[j].faction)
-                            + (held ? " (shared)" : " (takes over the AI)")));
-                        if (i < bindings.size() && bindings[i].seat.value == 0 && bindings[i].player == joins[j].player)
-                            combo->select(static_cast<int>(humans.size() + j));
+                        add_choice(" -> Join " + faction_name(joins[j].faction), held ? " (shared)" : " (takes over the AI)",
+                            i < bindings.size() && bindings[i].seat.value == 0 && bindings[i].player == joins[j].player);
                     }
+                    fit_seat_choice(*combo, name, chosen);
                     combo->set_disabled(!model.can_assign || impl.checkpoint_prepare.active() || impl.checkpoint_prepare.finishing() || impl.checkpoint_recover.valid());
                     combo->connect("item_selected", callable_mp(this, &EawrLanLobby::select_checkpoint_seat).bind(static_cast<int64_t>(i)));
                 }
                 auto* apply = memnew(EawrUiButton); apply->set_text(cancel_offered ? "Cancel restore" : "Apply saved seats / Retry"); apply->set_fit_to_rect(true);
-                apply->set_position(Vector2(0, rect.size.y - row_height)); apply->set_size(Vector2(rect.size.x, row_height));
                 apply->set_disabled(!model.can_assign || (!cancel_offered && (!impl.checkpoint_bytes || impl.checkpoint_prepare.active() || impl.checkpoint_prepare.finishing() || impl.checkpoint_recover.valid()))); panel->add_child(apply);
+                fit_panel_button(*apply, Rect2(0, rect.size.y - row_height, rect.size.x, row_height));
                 apply->connect("pressed", callable_mp(this, cancel_offered ? &EawrLanLobby::cancel_checkpoint_restore : &EawrLanLobby::apply_checkpoint_selection));
                 if (recover_offered) {
                     auto* recover = memnew(EawrUiButton); recover->set_text("Load without old battle history"); recover->set_fit_to_rect(true);
                     recover->set_name("LoadWithoutOldBattleHistory");
-                    recover->set_position(Vector2(0, rect.size.y - row_height * 2.0F)); recover->set_size(Vector2(rect.size.x, row_height));
                     recover->set_tooltip_text("Drops the finished-battle records an older build wrote. Planets, fleets, heroes, credits and the AI stay exactly as saved.");
                     panel->add_child(recover);
+                    fit_panel_button(*recover, Rect2(0, rect.size.y - row_height * 2.0F, rect.size.x, row_height));
                     recover->connect("pressed", callable_mp(this, &EawrLanLobby::load_without_old_battle_history));
                 }
             }
@@ -971,10 +1019,9 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     const bool blocked = viewer::checkpoint_start_blocked(impl.host, pending, transfer.refusal.has_value(), checkpoint.has_value(), transfer);
     if (blocked) {
         impl.start_enabled = false;
-        for (const char* id : {"IDC_LOAD_GAME", "IDC_LAN_START_GAME_BUTTON"})
-            if (auto* accept = EAWR_CONTROL(EawrUiButton, id)) {
-                accept->set_disabled(true); accept->set_tooltip_text("Apply the saved seats and wait for every private restore to agree.");
-            }
+        if (auto* accept = EAWR_CONTROL(EawrUiButton, "IDC_LAN_START_GAME_BUTTON")) {
+            accept->set_disabled(true); accept->set_tooltip_text("Apply the saved seats and wait for every private restore to agree.");
+        }
     }
 }
 } // namespace eawr::presentation::godot_backend

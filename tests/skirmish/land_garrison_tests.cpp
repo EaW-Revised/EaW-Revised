@@ -2,6 +2,8 @@
 #include "eawr/core/object_type_crc.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/skirmish/land_fog.hpp"
+#include "../support/reverse_partition_executor.hpp"
 #include "land_test_support.hpp"
 
 #include <algorithm>
@@ -299,6 +301,19 @@ void ally_host_contracts() {
             && session.land_garrison_pointer(1, fx.host, Ids{2}) == LandGarrisonPointer::none,
             "LR8-20: a full bunker shows no enter pointer");
     }
+    {
+        auto fx = fixture(1, 3); // an own bunker with room for both own squads
+        fx.initial.units[1].owner = 1;
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        expect(run_until(session, serial, 700, [&] { return !live(session, 1); }), "LC-98: the first squad boards");
+        must(session.submit({{session.completed_tick(), 1, 2}, {2}, LandGarrisonPayload{fx.host, 0}}));
+        expect(run_until(session, serial, 700, [&] { return !live(session, 2); }), "LC-98: the second squad boards");
+        const auto passengers = session.snapshot()->land_passengers();
+        expect(passengers.size() == 2 && passengers[0].entrant == 2 && passengers[1].entrant == 1
+            && passengers[0].owner == 1 && passengers[1].owner == 1,
+            "LC-98: occupants are published newest first, with their owner");
+    }
 }
 
 // The ordinary squad and the console squad have exactly the same entrant profile.
@@ -388,6 +403,9 @@ void exit_contracts() {
     const sim::InlineExecutor serial;
     {
         auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), false);
+        auto& company = fx.tables.land.companies.front();
+        company.company.container_occupation_width = 3;
+        for (auto& member : company.members) member.locomotion.occupation_width = 2;
         auto session = take(TacticalSession::create(fx.initial, fx.tables));
         must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
         expect(run_until(session, serial, 700, [&] { return !live(session, 1); }), "G-05: the squad walks in and disappears");
@@ -398,6 +416,15 @@ void exit_contracts() {
         expect(out && close(out->position, at(540, 300)), "G-07: the exit spot is the host centre plus the exit distance");
         expect(carried(session, fx.host) == 0 && session.land_movement()->members().size() == 3,
             "G-07: the members leave the host and rejoin movement");
+        const auto members = session.land_movement()->members();
+        expect(out && out->occupation_width == 3 && std::all_of(members.begin(), members.end(),
+            [](const auto& member) { return member.profile.occupation_width == 2; }),
+            "G-07: the detached wrapper and members recover their distinct grids from the hidden roster");
+        // The point itself is open. The restored three-cell request extends off the map.
+        must(session.submit({{session.completed_tick(), 1, 3}, {1}, MovePayload{{whole(0), whole(300), {}}}}));
+        const auto edge = take(session.step(serial));
+        expect(edge.diagnostics.size() == 1 && edge.diagnostics.front().code == diagnostic_codes::command_rejected,
+            "G-07: the first search after unload uses the restored container grid");
     }
     {
         auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), false, true);
@@ -457,11 +484,11 @@ Fixture transport_fixture() {
     tables.land.companies.push_back(vehicle_binding());
     fx.initial.domain = BattleDomain::land; fx.initial.seed = 49; fx.initial.content_identity[0] = 92;
     fx.initial.players = {{1, 1, 1, player_flag_commandable}, {2, 2, 2, player_flag_commandable}};
-    UnitState infantry; infantry.entity_id = 1; infantry.type_id = squad_company; infantry.owner = 1;
-    infantry.position = {whole(100), whole(300), {}};
+    UnitState foot_squad; foot_squad.entity_id = 1; foot_squad.type_id = squad_company; foot_squad.owner = 1;
+    foot_squad.position = {whole(100), whole(300), {}};
     UnitState transport; transport.entity_id = 2; transport.type_id = vehicle_company; transport.owner = 1;
     transport.position = {whole(500), whole(300), {}};
-    fx.initial.units = {infantry, transport};
+    fx.initial.units = {foot_squad, transport};
     // The transport row is keyed by the host's own type, the entrant row by the squad container's.
     add_garrison_rows(tables, {{squad_company, entrant_rule(1)}, {vehicle_member, host_rule(4, 100, 30)}});
     return fx;
@@ -471,6 +498,161 @@ const LandMovingMember& transport_host(const TacticalSession& session) {
     for (const auto& member : session.land_movement()->members())
         if (session.land_movement()->squads()[member.squad].object == 2) return member;
     throw std::runtime_error("missing transport member");
+}
+
+// RCC-016 on land: the console's `kill` is one debug damage order far beyond any hull. It names what the player selected, so a
+// squad's command root stands for its bodies. Each death is the one combat gives: the twin world takes the same loss as
+// ordinary damage to the bodies and has to end the tick in the same state with the same destruction events.
+void console_kill_contracts() {
+    const sim::InlineExecutor serial;
+    using Ids = std::vector<sim::EntityId>;
+    constexpr sim::EntityId enemy_squad = 4, bunker = 5, walker_team = 6;
+    auto fx = bunker_fixture(3, entrant_rule(1), host_rule(5, 100, 40), true);
+    fx.initial.debug_permitted = true;
+    auto& tables = fx.tables;
+    auto walker = vehicle_binding(); // one body as large as a walker, in its own team
+    walker.members.front().locomotion.radius = whole(35);
+    walker.members.front().hard_x = whole(30); walker.members.front().hard_y = whole(14);
+    tables.land.companies.insert(tables.land.companies.begin() + 1, walker);
+    UnitState team; team.entity_id = walker_team; team.type_id = vehicle_company; team.owner = 1;
+    team.position = {whole(900), whole(300), {}};
+    fx.initial.units.push_back(team);
+    auto health = tables.durability.profiles.front();
+    health.type_id = squad_member; health.max_hull = whole(4);
+    tables.durability.profiles.insert(tables.durability.profiles.begin(), health);
+    health.type_id = vehicle_member; health.max_hull = whole(900);
+    tables.durability.profiles.insert(tables.durability.profiles.end() - 1, health);
+    testing::require(fx.host == bunker && fx.enemy == enemy_squad, "the kill fixture keeps its ids");
+
+    const auto kill = [](const TacticalSession& session, const std::uint64_t sequence, Ids units) {
+        PlayerCommand order{{session.completed_tick(), 1, sequence}, std::move(units), DamagePayload{whole(1'000'000'000)}};
+        order.debug = true;
+        return order;
+    };
+    const auto bodies = [](const TacticalSession& session, const sim::EntityId root) {
+        Ids ids;
+        for (const auto& member : session.land_movement()->members())
+            if (session.land_movement()->squads()[member.squad].object == root) ids.push_back(member.object);
+        return ids;
+    };
+    const auto deaths = [](const TacticalTick& tick) {
+        std::vector<std::pair<sim::EntityId, PlayerId>> rows;
+        for (const auto& event : tick.snapshot->events())
+            if (event.kind == EventKind::unit_destroyed) rows.emplace_back(event.unit, event.player);
+        return rows;
+    };
+    // Kills `named` through the console and `struck` through ordinary damage in a twin, and compares the two worlds.
+    const auto dies_as_in_combat = [&](TacticalSession& session, const std::uint64_t sequence, const Ids& named, const Ids& struck,
+                                       const char* message) {
+        auto twin = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+            checkpoint::tactical_identities(fx.initial.content_identity), factory(tables), serial));
+        const auto admitted = session.submit(kill(session, sequence, named));
+        expect(admitted.has_value(), message);
+        if (!admitted) return false;
+        must(twin.session.submit({{session.completed_tick(), 1, sequence}, struck, DamagePayload{whole(1'000'000'000)}}));
+        const auto killed = take(session.step(serial));
+        const auto lost = take(twin.session.step(serial));
+        const auto records = session.debug_use_records(0);
+        expect(!deaths(killed).empty() && deaths(killed) == deaths(lost) && session.units() == twin.session.units()
+            && take(session.save_land_checkpoint_state()) == take(twin.session.save_land_checkpoint_state())
+            && !records.empty() && records.back().verb == "kill" && records.back().accepted && killed.diagnostics.empty(), message);
+        roundtrip(session, fx, serial, message);
+        return true;
+    };
+
+    auto session = take(TacticalSession::create(fx.initial, tables));
+    const auto first = bodies(session, 1), second = bodies(session, 2), walkers = bodies(session, walker_team),
+        enemies = bodies(session, enemy_squad);
+    testing::require(first.size() == 3 && second.size() == 3 && walkers.size() == 1 && enemies.size() == 3,
+        "the kill fixture has its bodies");
+    // A squad: its root has no hull of its own, and leaves with its last body.
+    if (!dies_as_in_combat(session, 1, {1}, first, "RCC-016: a selected squad dies body by body as in combat")) return;
+    expect(!live(session, 1) && std::none_of(first.begin(), first.end(), [&](const auto id) { return live(session, id); })
+        && live(session, 2), "RCC-016: the squad and its bodies are gone, the next squad stands");
+    // One body named by its id, then its squad together with one of its own bodies.
+    dies_as_in_combat(session, 2, {second[0]}, {second[0]}, "RCC-016: a single body dies alone");
+    expect(live(session, 2) && !live(session, second[0]) && live(session, second[1]), "RCC-016: its squad fights on");
+    dies_as_in_combat(session, 3, {2, second[1]}, {second[1], second[2]}, "RCC-016: a body named beside its squad is hit once");
+    expect(!live(session, 2) && !live(session, second[2]), "RCC-016: the rest of the squad is gone");
+    dies_as_in_combat(session, 4, {walker_team}, walkers, "RCC-016: a walker dies as in combat");
+    expect(!live(session, walker_team) && !live(session, walkers.front()), "RCC-016: the walker leaves no team behind");
+    dies_as_in_combat(session, 5, {enemy_squad}, enemies, "RCC-016: another player's squad dies too");
+    // A building with a squad inside: the occupants get what they get when combat destroys their host.
+    must(session.submit({{session.completed_tick(), 1, 6}, {3}, LandGarrisonPayload{bunker, 0}}));
+    testing::require(run_until(session, serial, 900, [&] { return !live(session, 3); }) && carried(session, bunker) == 3,
+        "a squad stands inside the bunker");
+    dies_as_in_combat(session, 7, {bunker}, {bunker}, "RCC-016: a garrisoned building dies as in combat");
+    expect(!live(session, bunker), "RCC-016: the building is gone");
+
+    // The recorded orders replay to the same state on any number of workers.
+    const auto replay = take(parse_replay(take(write_replay(session.record()))));
+    const auto playback = [&](const sim::PartitionExecutor& executor) {
+        auto other = take(TacticalSession::from_replay(replay, tables));
+        for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(other.step(executor));
+        expect(other.canonical_state_bytes() == session.canonical_state_bytes(), "RCC-016: recorded kills replay identically");
+    };
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        playback(threads);
+        playback(reverse);
+    }
+
+    // The order itself asks for no sight, like `spawn`; the console offers only what the player can name.
+    {
+        auto dark = fx;
+        dark.tables.fog = take(skirmish::land_fog_rules(fx.field.terrain->width(), fx.field.terrain->height(),
+            fx.field.terrain->spacing(), fx.field.terrain->spacing(), whole(6)));
+        SensorProfile sensor;
+        sensor.type_id = squad_member; sensor.reveal_range = whole(50);
+        dark.tables.sensors.push_back(sensor);
+        auto game = take(TacticalSession::create(dark.initial, dark.tables));
+        const auto hidden = bodies(game, enemy_squad);
+        const auto admitted = game.submit(kill(game, 1, {enemy_squad}));
+        expect(admitted.has_value(), "RCC-016: an enemy under fog can be killed");
+        take(game.step(serial));
+        expect(!live(game, enemy_squad) && std::none_of(hidden.begin(), hidden.end(), [&](const auto id) { return live(game, id); }),
+            "RCC-016: the fogged enemy squad is gone");
+    }
+    // `damage off` holds a kill back as it holds every other hit; an id that is not there is refused with a reason.
+    {
+        auto game = take(TacticalSession::create(fx.initial, tables));
+        must(game.submit({{0, 1, 1}, {}, BattleCheatPayload{BattleCheatKind::objects_damaged, 0, 0}, {}, CommandOrigin::ordinary, true}));
+        take(game.step(serial));
+        must(game.submit(kill(game, 2, {1})));
+        take(game.step(serial));
+        expect(live(game, 1) && live(game, first.front()), "RCC-016: nothing dies while damage is off");
+        must(game.submit(kill(game, 3, {99999})));
+        const auto missing = take(game.step(serial));
+        const auto records = game.debug_use_records(0);
+        expect(missing.diagnostics.size() == 1 && missing.diagnostics.front().code == diagnostic_codes::command_rejected
+            && missing.diagnostics.front().message.starts_with(land_console_refusal_prefix(1)) && !records.back().accepted,
+            "RCC-016: a kill of an absent unit tells the console why");
+    }
+    // The same gate as `spawn`: a local battle that permits debug orders, and only the console's own order.
+    {
+        auto denied = fx.initial;
+        denied.debug_permitted = false;
+        auto locked = take(TacticalSession::create(denied, tables));
+        expect(!locked.submit(kill(locked, 1, {1})), "RCC-016: a land kill needs the battle's permission");
+        auto game = take(TacticalSession::create(fx.initial, tables));
+        auto forged = kill(game, 1, {1});
+        forged.payload = ScriptChangeOwnerPayload{2};
+        expect(!game.submit(forged), "RCC-016: the console gives no other object order on land");
+        const auto body = encode_command_body(kill(game, 1, {1}), fx.initial);
+        expect(body.has_value(), "RCC-016: a local land kill encodes");
+        auto lobby = fx.initial;
+        lobby.skirmish.emplace();
+        lobby.skirmish->slots.resize(2);
+        lobby.skirmish->slots[0].player = 1; lobby.skirmish->slots[0].human = true;
+        lobby.skirmish->slots[1].player = 2; lobby.skirmish->slots[1].human = true;
+        expect(body && !decode_command_body(body.value(), lobby), "RCC-016: a second human closes the land kill");
+        lobby.skirmish->slots[1].human = false;
+        expect(body && decode_command_body(body.value(), lobby), "RCC-016: one human against an AI may kill");
+        auto campaign = fx.initial;
+        campaign.campaign.emplace();
+        expect(!encode_command_body(kill(game, 1, {1}), campaign), "RCC-016: a campaign's land battle takes no kill");
+    }
 }
 
 // G-05: both entrances are in range. Simultaneous fades commit in entrant ID order.
@@ -616,15 +798,29 @@ void member_clearance_contracts() {
     static_cast<void>(take(session.step(serial)));
     expect(!above(host, whole(13)) && session.unit_state(host)->position.z > initial.z,
         "LR6-21: the first order starts a gradual climb");
-    expect(run_until(session, serial, 300, [&] { return above(host, whole(13)); })
-        && session.unit_state(host)->position.z > initial.z, "movement samples ground at the new position");
-    roundtrip(session, fx, serial, "the airborne pose restores without a second height adjustment");
+    for (int tick = 0; tick < 100; ++tick) static_cast<void>(take(session.step(serial)));
+    const auto airborne = session.unit_state(host)->position;
+    expect(airborne.z > fx.tables.land_terrain->height_at(airborne.x, airborne.y).value(),
+        "LR6-15: the aircraft climbs above the rising ground");
+    roundtrip(session, fx, serial, "the airborne pitch restores without a second height adjustment");
     static_cast<void>(take(session.step(serial)));
-    expect(above(host, whole(13)), "restore rebuilds the member clearance lookup");
+    expect(session.unit_state(host)->position.z > airborne.z, "restore continues the climb");
+
+    // With pitch locked at zero, even a large clearance cannot lift the aircraft.
+    auto locked_fx = fx;
+    locked_fx.tables.land.companies.back().company.locomotion.front().flight_lift = Fixed{};
+    auto locked = take(TacticalSession::create(locked_fx.initial, locked_fx.tables));
+    const auto locked_id = transport_host(locked).object;
+    must(locked.submit({{0, 1, 1}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+    for (int tick = 0; tick < 100; ++tick) static_cast<void>(take(locked.step(serial)));
+    const auto unlifted = locked.unit_state(locked_id)->position;
+    expect(unlifted.z == fx.tables.land_terrain->height_at(unlifted.x, unlifted.y).value(),
+        "LR6-15: explicit zero lift differs from the omitted lift default");
 
     // LR6-21: without an order a flyer stays put; after a move it keeps flying around its end point.
     // As the stock speeder, a single object without a team; a generic team's members do not loiter.
     auto wing_fx = fx;
+    wing_fx.tables.land.flight_expansion = whole(75);
     auto& craft = wing_fx.tables.land.companies.back().company;
     craft.team_locomotor.clear();
     craft.members.front().create_team = false;
@@ -636,19 +832,48 @@ void member_clearance_contracts() {
     expect(wing_session.unit_state(flyer)->position == spawned, "LR6-21: a flyer without an order does not loiter");
     must(wing_session.submit({{wing_session.completed_tick(), 1, 1}, {2}, MovePayload{{whole(500), whole(300), {}}}}));
     for (int tick = 0; tick < 600; ++tick) static_cast<void>(take(wing_session.step(serial)));
+    int recovery_starts = 0;
+    bool correct_cues = true;
     int moved = 0;
     bool near = true;
+    std::vector<double> radii;
     auto last = wing_session.unit_state(flyer)->position;
     for (int tick = 0; tick < 900; ++tick) {
+        const bool needs_leg = transport_host(wing_session).terrain_target == sim::math::Vec2{};
         static_cast<void>(take(wing_session.step(serial)));
+        const auto& member = transport_host(wing_session);
+        const auto& movement = *wing_session.land_movement();
+        const auto index = static_cast<std::size_t>(&member - movement.members().data());
+        const auto& cue = movement.member_motion_inputs()[index];
+        correct_cues = correct_cues && cue.recovering && cue.recovery_started == needs_leg;
+        if (cue.recovery_started) ++recovery_starts;
         const auto now = wing_session.unit_state(flyer)->position;
+        const auto rise = now.z.raw() - last.z.raw();
+        const auto limit = whole(2).raw(); // At most a 30 degree pitch over a two-unit step.
+        expect(rise >= -limit && rise <= limit, "LR6-15: rolling terrain cannot snap the hull to a new clearance");
         const auto base = wing_session.land_movement()->squads()[transport_host(wing_session).squad].position;
         const auto dx = (now.x.raw() - base.x.raw()) / Fixed::scale, dy = (now.y.raw() - base.y.raw()) / Fixed::scale;
         near = near && dx * dx + dy * dy <= 140 * 140;
+        radii.push_back(std::hypot(static_cast<double>(dx), static_cast<double>(dy)));
         if (now.x != last.x || now.y != last.y) ++moved;
         last = now;
     }
+    expect(correct_cues && recovery_starts >= 3, "SND-46: one fly-by at each recovery waypoint request, even before yaw changes");
     expect(moved == 900 && near, "LR6-21: an arrived flyer keeps moving and stays about its end point");
+    std::sort(radii.begin(), radii.end());
+    expect(radii[radii.size() / 2] > 30 && radii.back() >= 80,
+        "LR6-18: the recovery traverses the expansion radius even with a small turn circle");
+    auto wide_fx = wing_fx;
+    wide_fx.tables.land.flight_expansion = whole(100);
+    auto wide = take(TacticalSession::create(wide_fx.initial, wide_fx.tables));
+    const auto slow = transport_host(wide).object;
+    must(wide.submit({{0, 1, 1}, {2}, MovePayload{{whole(500), whole(300), {}}}}));
+    for (int tick = 0; tick < 60; ++tick) static_cast<void>(take(wide.step(serial)));
+    const auto goal = transport_host(wide).terrain_target;
+    expect(std::abs(std::hypot(static_cast<double>(goal.x.raw() - whole(500).raw()),
+                               static_cast<double>(goal.y.raw() - whole(300).raw())) / Fixed::scale - 110) < .01,
+        "LR6-18: an authored expansion changes the recovery destination");
+    expect(wide.unit_state(slow)->position != spawned, "the new leg continues in flight");
     const auto under_way = [&](TacticalSession& game) {
         const auto stepped = take(game.step(serial));
         const auto instances = stepped.snapshot->instances();
@@ -675,7 +900,14 @@ void member_clearance_contracts() {
     // LR6-18: an attack order takes precedence over the loiter. The flyer runs at its target, carries past it and
     // comes back.
     auto strike_fx = wing_fx;
-    strike_fx.tables.land.companies.back().company.locomotion.front().strafe_distance = whole(200);
+    auto& fighter = strike_fx.tables.land.companies.back();
+    fighter.members.front().locomotion.maximum_speed = whole(234);
+    fighter.members.front().locomotion.acceleration = whole(270);
+    fighter.members.front().locomotion.turn_rate = Fixed::from_ratio(4, 5).value();
+    fighter.company.locomotion.front().clearance = whole(50);
+    fighter.company.locomotion.front().flight_lift = whole(2);
+    fighter.company.locomotion.front().strafe_distance = whole(300);
+    strike_fx.tables.land.companies.back().company.locomotion.front().prepare_strafe_height = whole(150);
     UnitState enemy; enemy.entity_id = 3; enemy.type_id = squad_company; enemy.owner = 2;
     enemy.position = {whole(700), whole(300), {}};
     strike_fx.initial.units.push_back(enemy);
@@ -690,16 +922,38 @@ void member_clearance_contracts() {
     body.type_id = squad_member; body.living_projectile_collision = true;
     body.collision = CollisionBox{{whole(-2), whole(-2), whole(-2)}, {whole(2), whole(2), whole(4)}};
     strike_fx.tables.combat.profiles.push_back(body);
+    // The squad anchor remains 200 units away throughout the attack.
+    CombatProfile aircraft;
+    aircraft.type_id = vehicle_member;
+    aircraft.max_attack_distance = whole(100);
+    strike_fx.tables.combat.profiles.push_back(aircraft);
     auto strike = take(TacticalSession::create(strike_fx.initial, strike_fx.tables));
     const auto striker = transport_host(strike).object;
     must(strike.submit({{0, 1, 1}, {2}, AttackPayload{enemy.entity_id, attack_hull}}));
-    for (int tick = 0; tick < 300; ++tick) static_cast<void>(take(strike.step(serial)));
+    last = strike.unit_state(striker)->position;
+    const auto anchored = squad_of(strike, 2)->position;
+    for (int tick = 1; tick <= 300; ++tick) {
+        static_cast<void>(take(strike.step(serial)));
+        expect(squad_of(strike, 2)->position == anchored, "LR6-18, LC-29: the attack order does not walk a strafing squad's anchor");
+        const auto now = strike.unit_state(striker)->position;
+        if (tick <= 27) {
+            const auto travel = std::hypot(static_cast<double>(now.x.raw() - last.x.raw()),
+                static_cast<double>(now.y.raw() - last.y.raw())) / Fixed::scale;
+            // The arc chord is slightly shorter than the commanded stride.
+            const auto stride = std::min(7.8, 0.3 * tick);
+            expect(std::abs(travel - stride) < 0.02, "LR6-18: accelerate from rest to attack speed");
+        }
+        last = now;
+    }
     int passes = 0, aimed = 0;
-    bool inside = false, stayed = true;
+    std::vector<double> clearances;
+    bool inside = false, stayed = true, climbed = false;
     last = strike.unit_state(striker)->position;
     for (int tick = 0; tick < 900; ++tick) {
         static_cast<void>(take(strike.step(serial)));
         const auto now = strike.unit_state(striker)->position;
+        const auto terrain = strike_fx.tables.land_terrain->height_at(now.x, now.y).value();
+        climbed = climbed || now.z.raw() - terrain.raw() > whole(100).raw();
         const double dx = static_cast<double>(enemy.position.x.raw() - now.x.raw()) / Fixed::scale;
         const double dy = static_cast<double>(enemy.position.y.raw() - now.y.raw()) / Fixed::scale;
         const double mx = static_cast<double>(now.x.raw() - last.x.raw()) / Fixed::scale;
@@ -708,10 +962,15 @@ void member_clearance_contracts() {
         if (step > 0 && along >= 0.98 * step * distance) ++aimed;
         if (distance < 50 && !inside) { ++passes; inside = true; }
         else if (distance > 60) inside = false;
-        stayed = stayed && distance <= 160;
+        if (distance < 50) clearances.push_back(static_cast<double>(now.z.raw() - terrain.raw()) / Fixed::scale);
+        stayed = stayed && distance <= 400;
         last = now;
     }
     expect(passes >= 3 && stayed, "LR6-18: an attacking flyer makes repeated runs over its target");
+    expect(climbed, "LR6-18: the outbound leg climbs above ordinary clearance toward the authored preparation height");
+    std::sort(clearances.begin(), clearances.end());
+    expect(clearances.size() > 20 && clearances[clearances.size() / 2] < 90,
+        "LR6-15: repeated passes descend toward hover height within 50 units of the target");
     expect(aimed > 225, "LR6-18: and heads at the target on the way in");
     roundtrip(strike, strike_fx, serial, "LR6-18: a flyer in its attack run restores without new saved fields");
 
@@ -751,8 +1010,16 @@ void member_clearance_contracts() {
         if (std::string_view(locomotor) == "FLYING_LOCOMOTOR") {
             expect(wet.unit_state(id)->position.z == whole(25), "LR6-21: an unordered flyer rests on the terrain");
             must(wet.submit({{wet.completed_tick(), 1, 1}, {2}, StopPayload{}}));
-            expect(run_until(wet, serial, 400, [&] { return wet.unit_state(id)->position.z == expected; }),
-                "an ordered flyer's climb respects the water floor");
+            expect(run_until(wet, serial, 10, [&] { return wet.unit_state(id)->position.z == expected; }),
+                "without forward travel only the water floor raises the flyer");
+            if (clearance == whole(39)) {
+                must(wet.submit({{wet.completed_tick(), 1, 2}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+                expect(run_until(wet, serial, 100, [&] { return wet.unit_state(id)->position.z > expected; }),
+                    "forward travel lets the flyer climb above water toward terrain plus hover");
+                static_cast<void>(take(wet.step(serial)));
+                expect(wet.unit_state(id)->position.z > expected, "publication preserves the climb above water");
+                return;
+            }
         } else {
             expect(wet.unit_state(id)->position.z == expected, "initial clearance respects the member's water rule");
         }
@@ -762,26 +1029,31 @@ void member_clearance_contracts() {
     submerged("WALK_LOCOMOTOR", true, whole(13), whole(73));
     submerged("WALK_LOCOMOTOR", false, whole(13), whole(38));
     submerged("FLYING_LOCOMOTOR", false, whole(13), whole(60));
-    submerged("FLYING_LOCOMOTOR", false, whole(39), whole(64));
+    submerged("FLYING_LOCOMOTOR", false, whole(39), whole(60));
     submerged("WALK_LOCOMOTOR", true, Fixed{}, whole(25));
 
     auto armed = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), true);
     for (auto& unit : armed.initial.units)
-        if (unit.entity_id == armed.enemy) unit.position = {whole(500), whole(400), {}};
+        if (unit.entity_id == armed.enemy) unit.position = {whole(500), whole(520), {}};
     auto& wing = armed.tables.land.companies.back().company;
     wing.locomotion.resize(wing.members.size());
     for (auto& member : wing.members) member.locomotor = "FLYING_LOCOMOTOR";
     for (auto& row : wing.locomotion) row.clearance = whole(17);
     armed.tables.combat.profiles.back().weapons.front().muzzles = {{{}, {}, whole(3)}};
     auto encounter = take(TacticalSession::create(armed.initial, armed.tables));
-    must(encounter.submit({{0, 2, 1}, {armed.enemy}, StopPayload{}}));
+    // Generic teams have no idle speed. Approach from beyond weapon range so
+    // the squad gains height before acquiring the bunker.
+    must(encounter.submit({{0, 2, 1}, {armed.enemy}, MovePayload{{whole(500), whole(400), {}}}}));
     for (int tick = 0; tick < 400; ++tick) {
         const auto frame = take(encounter.step(serial));
         for (const auto& event : frame.snapshot->combat_events()) {
             if (event.kind != CombatEventKind::weapon_fired || event.target != armed.host) continue;
             const auto shooter = encounter.unit_state(event.shooter).value().position.z;
-            if (shooter == Fixed{}) continue; // still on the ground: it climbs after the order below
-            expect(event.origin.z.raw() == shooter.raw() + whole(3).raw() && event.aim.z < event.origin.z,
+            if (shooter == Fixed{}) continue;
+            // The local muzzle rotates with the pitched hull (at most 30 degrees).
+            const auto offset = event.origin.z.raw() - shooter.raw();
+            expect(offset > Fixed::from_ratio(5, 2).value().raw() && offset <= whole(3).raw()
+                && event.aim.z < event.origin.z,
                 "the aircraft fires from its raised muzzle toward the ground host");
             return;
         }
@@ -1036,10 +1308,10 @@ void unique_vehicle_contract(const VehicleExit exit) {
     binding.members.front().type = vehicle_type;
     auto session = take(TacticalSession::create(fx.initial, fx.tables));
     const auto members = session.land_movement()->members();
-    const auto walker = std::find_if(members.begin(), members.end(),
+    const auto hero_vehicle = std::find_if(members.begin(), members.end(),
         [&](const auto& member) { return member.source == hero; });
-    if (walker == members.end()) throw std::runtime_error("missing unique vehicle");
-    const auto vehicle = walker->object;
+    if (hero_vehicle == members.end()) throw std::runtime_error("missing unique vehicle");
+    const auto vehicle = hero_vehicle->object;
     CarriedObject passenger;
     passenger.entity_id = vehicle + 1;
     passenger.parent = vehicle;
@@ -1494,13 +1766,13 @@ void transport_fire_contracts() {
     tables.land.companies.push_back(infantry_binding(enemy_company, enemy_member, "synthetic-enemy", 3));
     fx.initial.domain = BattleDomain::land; fx.initial.seed = 49; fx.initial.content_identity[0] = 93;
     fx.initial.players = {{1, 1, 1, player_flag_commandable}, {2, 2, 2, player_flag_commandable}};
-    UnitState infantry; infantry.entity_id = 1; infantry.type_id = squad_company; infantry.owner = 1;
-    infantry.position = {whole(100), whole(300), {}};
+    UnitState foot_squad; foot_squad.entity_id = 1; foot_squad.type_id = squad_company; foot_squad.owner = 1;
+    foot_squad.position = {whole(100), whole(300), {}};
     UnitState transport; transport.entity_id = 2; transport.type_id = vehicle_company; transport.owner = 1;
     transport.position = {whole(500), whole(300), {}};
     UnitState enemy; enemy.entity_id = 3; enemy.type_id = enemy_company; enemy.owner = 2;
     enemy.position = {whole(500), whole(380), {}};
-    fx.initial.units = {infantry, transport, enemy};
+    fx.initial.units = {foot_squad, transport, enemy};
     add_garrison_rows(tables, {{squad_company, entrant_rule(1)}, {vehicle_member, host_rule(4, 100, 30)}});
     DamageRules damage;
     damage.shield_recharge_frames = 30; damage.damage_types = 1; damage.armor_types = 1;
@@ -1985,6 +2257,7 @@ int main() {
         free_garrison_host_contracts();
         category_contracts();
         console_garrison_contracts();
+        console_kill_contracts();
         exit_contracts();
         fade_contracts();
         resident_host_contracts();

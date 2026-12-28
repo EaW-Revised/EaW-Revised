@@ -11,6 +11,12 @@
   command-bar XML (X), existing consumers in `hud_shell.cpp` and
   `tactical_hud_build.cpp`, and HCB-19/31/64's presentation scope.
 
+- **HCB-09a:** In a battle the shell draws from back to front: the droid, the faceplate, the radar's scan lines, the static panel
+  art (the help button), the planet name, then the controls (options, pause, fast forward, holocron and the rest). The faceplate's
+  ledge covers the droid's body; only the dome shows. Evidence: retail Coruscant space-skirmish captures (R1; 2026-12-20). In the viewer
+  these are raw canvas items beside the HUD's child nodes. The engine sorts siblings by draw index only, and above 16 siblings it
+  does not keep the order of equal indices, so each item has its own negative index. Without one, five more child nodes turned the
+  whole order round: the help button, the options button and the planet name went behind the faceplate and the droid in front of it.
 - **HCB-78 (legacy EAWR-9082):** A command-bar text component without a `Font_Name` draws in the
   command bar's default font: `Command_Bar_Default_Font_Name` at
   `Command_Bar_Default_Font_Size` from `GameConstants.xml` (stock EmpireAtWar-Medium 7).
@@ -21,8 +27,9 @@
   case; other faceless components and missing components take the command bar default
   (`command_component_font`). A
   component with a face but no `Font_Point_Size` takes the default size (unverified:
-  FoC keeps the component's own unset size). Open: the production-queue count text
-  (EmpireAtWar-Medium 6) is not yet tied to its component. Evidence: debug build
+  FoC keeps the component's own unset size). The production panel's texts (the queue slots'
+  percentages, the reinforcement pane's counts, population and close label) follow the same rule
+  (`apply_production_fonts`). Evidence: debug build
   (text component and text button construction, text button display text).
 
 - **HCB-66 (legacy EAWR-6757):** A galactic command-bar button's authored `Scale` resizes
@@ -50,7 +57,11 @@
   Retail capture (stock galactic map, 1280x720, highest preset): the help button lights on hover
   over the button and over the mesh's upper area under the droid, with the same tooltip at both;
   a click in the upper area opens the droid log; the story-arc button lights by itself.
-
+  The galactic radar follows the same rule (legacy EAWR-11433): clicks, wheel, fleet drops and the organize
+  panel ask its mesh, not its rectangle. Stock's radar mesh is the whole square, so nothing changes there. A mod
+  may author a disc with buttons around its rim; the disc's bounding square covered most of each of them, and the
+  radar took their clicks. Where a mesh of the radar and one of a button do overlap, the button built first stays below
+  the radar as before; the original's order there is not read.
 - **HCB-67:** The galactic command bar also builds mod-authored filter buttons: a
   `Button` component in a `Filter_*` group other than `Filter_Tab_*`. The control is placed
   from its shell anchor and takes its textures, tooltip, `Toggle`, `Disabled` and `Hidden`
@@ -100,10 +111,12 @@
   diagnostic. Forced presses are not under that cap: every one runs, as the original runs every reward, up to a runaway
   bound of 4096 a drain. Nothing aborts the match.
   **Forced press of the play/pause control (legacy EAWR-7826):** the session applies it itself at the agreed tick on every peer (paused to resume, running to pause, the same nested-counter rule as a human press) and hands the HUD no press for it. A mod's filter script presses that control twice (a brief unpause so its scripts run, then the re-pause); no seat command carries it, so the seats' human pause debounce neither meets nor restarts on it, and no client can send an exemption.
-  **Deviations (named):** (1) a click reaches only the plots of the seat that made it, where retail's
-  story click dispatches without a player and so reaches every sub-plot (a named departure from WST-14, kept for
-  multiplayer); (2) a forced press goes to the plot owner's seat, where retail presses the local bar whoever owns the
-  plot, and a request from an AI-owned plot is ignored without a diagnostic; (3) a forced press that a seat's click caused in the
+  **Whose plots (legacy EAWR-11433):** with one human seat a click reaches every plot, as the original's story click does (it
+  dispatches without a player, WST-14); a mod keeps its button handling in the plot of a faction nobody plays. A forced
+  press of a plot no human seat owns presses the local bar.
+  **Deviations (named):** (1) with several human seats a click reaches the plots of the seat that made it and the plots no
+  human seat owns, not another human's; (2) a forced press of a human's plot goes to that human's seats only, where retail
+  presses the local bar whoever owns the plot; (3) a forced press that a seat's click caused in the
   same step (the click's events and the triggers that follow from them) goes to that seat only, so a filter click never
   moves a co-op partner's tab (legacy EAWR-10521). A press raised by a script, a timer or a delayed trigger reaches every seat
   of the plot owner, as before. **Gaps:** the press state of the
@@ -118,24 +131,28 @@
   `galactic_planet_hud_contracts`.
 - **HCB-69 (legacy EAWR-236):** Story-driven HUD state for the plot owner's seat (WST-49/75), generic over any component
   name. `FLASH_GUI` (parameter 1 the component name, case-insensitive; optional parameter 2 an auxiliary string that
-  the HUD does not read) pulses the named control: its brightness follows a raised cosine, three pulses of 0.5 s (debug
-  build, story HUD walk 2026-11-11: a finite flash of 0.5 s, three times, not perpetual; medium confidence on period
-  versus duration; the original also places a tutorial arrow beside a non-shell component, not drawn here), then the control returns to its resting look; a new request for the same component
+  the HUD does not read) flashes the named control: its flash art is added over it in three pulses of 0.5 s, each full at
+  its start and fading to dark (WST-144), then the control returns to its resting look; a build card or queue slot, which has
+  no flash art here, pulses its own brightness instead. A new request for the same component
   restarts its pulse and the active list is bounded at 64. `LOCK_CONTROLS` (parameter 1 an integer, nonzero locks, zero
-  unlocks) makes the human's command-bar presses do nothing while locked; a forced press still runs. `SCROLL_LOCK`
+  unlocks) drops the human's mouse presses on the command bar, the map and the radar while locked, and the drag in progress
+  when it starts; a forced press still runs. `SCROLL_LOCK`
   (same parameter) stops the keyboard and edge-scroll pan of the map camera. All three are local presentation: the
   session publishes a presentation request, nothing is saved, hashed or replayed. **A load does not recreate the lock
-  or flash state** (local presentation state, not saved; what the original does on a load is unread). **A lock never gets stuck:** the session remembers which plot set `LOCK_CONTROLS` or `SCROLL_LOCK`
+  or flash state** (local presentation state, not saved; the original also ends the story button's flash on a load, the lock is unread). **A lock never gets stuck:** the session remembers which plot set `LOCK_CONTROLS` or `SCROLL_LOCK`
   and publishes the release (parameter 0) once when that sub-plot stops being active; an explicit unlock from any plot
-  clears the claim; a new or loaded session starts with nothing locked. A battle leaves the galactic lock state as it
+  clears the claim; a new or loaded session starts with nothing locked. A HUD that falls behind the bounded presentation feed still
+  gets the latest `LOCK_CONTROLS`, `SCROLL_LOCK` and letterbox request it missed, so a long burst cannot lose a release. A battle leaves the galactic lock state as it
   is (the galactic HUD is not active in battle); that this matches the original is unverified. A reward without a component or without an integer is
   refused with its reason, a flash naming a control the HUD does not have is warned about once per name, and nothing
-  aborts the match. **Walked scope not yet covered (debug build, story HUD walk 2026-11-11):** the original's
+  aborts the match. **Walked scope (debug build, story HUD walk 2026-11-11):** the original's
   `LOCK_CONTROLS` drops every mouse event on the command bar and on the play field (no clicks, drags, orders or radar
   clicks; a wait pointer; drags in progress are cleaned up), locks while the options dialog is open, and gates the
-  battle-camera hotkey; it hides nothing, and other hotkeys and the keyboard scroll are not gated by it. Here the lock
-  covers only the human's command-bar presses; the rest is a follow-up, as is the lock while the options dialog is open.
-  Unread: wheel zoom and edge scroll under the lock, and whether the original's lock survives a load. The walk also
+  battle-camera hotkey; it hides nothing, and other hotkeys and the keyboard scroll are not gated by it. Here the
+  lock drops the presses before the HUD and the map see them (`StoryLockGate`); a release passes, so nothing stays held down,
+  and keys pass except the battle-camera (tour) key. Project choice: while a window is open (a menu, the battle prompt, a network dialog) its mouse works, so a lock cannot leave a
+  prompt nobody can answer. A battle has its own lock (HCB-77). Not covered: the lock while the options dialog is open.
+  Unread, so left working: wheel zoom and edge scroll under the lock, and whether the original's lock survives a load. The walk also
   describes `DUAL_FLASH`, `HIGHLIGHT_OBJECT`, `HIDE_TUTORIAL_CURSOR`, `HIDE_CURSOR_ON_CLICK`, `SHOW_COMMAND_BAR` and
   `START_CINEMATIC_MODE`/`STOP_CINEMATIC_MODE`; they are not implemented yet and stay declined with a once-per-type note. The state is one Godot-free class, `StoryHudState`. Evidence: synthetic contracts
   `galactic_story_hud_state_contracts` and `galactic_story_engine_contracts`; stock plots use `FLASH_GUI` 16, `LOCK_CONTROLS` 18
@@ -155,8 +172,8 @@
   itself. **Unverified (debug build not read, WST-U10):** the objective counter's start value (1 is used), the display
   text frozen at add time (the HUD resolves the id when it draws, so a language change shows at once), whether a removal
   with several lines of one id removes the first (used) or all, the variable fill of parameter 3, and the look of the
-  teletype, colour and style words, none of which are drawn. **Placeholder chrome:** the objectives sit in the top-right
-  corner and the lines top-centre; the retail placement and font are not sourced. `SET_ADVISOR`, `MULTIMEDIA` and
+  teletype, colour and style words, none of which are drawn. The objectives are the command bar's objective panel on the galaxy
+  map as in a battle (WGP-209..212); the lines follow WGP-207. `SET_ADVISOR`, `MULTIMEDIA` and
   `SET_SANDBOX_OBJECTIVES` stay declined. The pure state is `StoryTextState`. Evidence: synthetic contracts
   `galactic_story_goals_contracts`, `galactic_story_hud_state_contracts` and `galactic_story_engine_contracts`; stock plots
   use `ADD_OBJECTIVE` in 72 and `SCREEN_TEXT` in 90 plot files (count of files naming the reward in the installed data).
@@ -169,10 +186,16 @@
   the Active tab lists goals not yet completed and the Completed tab the others. A goal's name is its chapter's first
   text line (read from the original capture; the file grammar names no title for a goal). Choosing a tab selects its first
   goal, selecting a row shows that goal's chapter. **Recap:** every `TEXT` line of the chapter is a row word-wrapped to the
-  list, in the colour of the last `TEXTCOLOR r g b a` before it (the colour stays until the next one; none before the
-  first means the list's own colour), and `NEWLINE n` adds n blank rows; leading spaces are kept (the victory conditions
-  are indented). Timing (`WAIT`), `SFX`, `MOVIE`, speech and `EXTRA_TEXT` are not read. **Opening:** the popup form opens
-  at the goal's tab and chapter; the quiet form flashes the button instead (WST-70, the flash itself is unwired); the
+  list, in the colour of the last `TEXTCOLOR r g b [a]` before it (the colour stays until the next one; white before the
+  first), and `NEWLINE n` adds n blank rows; leading spaces are kept (the victory conditions are indented). The chapter
+  plays in steps: `WAIT n` holds the rest for n milliseconds of real time, and `EXTRA_TEXT` adds the lines a script gave the
+  goal's event, read when the keyword runs (WST-56/137). The header stays when a chapter has no title. Goal names are drawn in
+  the original's colours (WST-138), by the kit's list in its row-gradient mode. An `SFX` keyword
+  starts its sound event as an ordinary interface sound when the playback reaches it (WST-137). `MOVIE` and `MOVIE_ONCE` play the
+  speaker's hologram in the command bar's movie slot beside the window, `STOPMOVIE` ends it; `DIALOG` starts a speech and
+  `WAIT_SPEECH` holds the page until it has ended. The hologram and the speech go on while the window pauses the galaxy, the end of a
+  speech ends the hologram, and closing the window ends both. `IMAGE`, `CLEARIMAGE` and `MUSIC` are not read. **Opening:** the popup form opens
+  at the goal's tab and chapter; the quiet form flashes the button until it is pressed, and plays the faction's mission sound (WST-70/144); the
   button opens the goal last shown, else the newest. The button is disabled while no non-hidden goal exists (WGUI-36).
   **Wheel:** while the window is open it is modal and the wheel never reaches the map: over a list it scrolls the list, and a list
   already at either end keeps the detent rather than handing it on (a scroll area under the pointer consumes the wheel).
@@ -200,12 +223,12 @@
   becomes a local presentation request for the owner of the calling script's plot (the same channel as `FLASH_GUI` and
   `LOCK_CONTROLS`): unhashed, unsaved, not made in a replay, cleared with a new or loaded session; it changes nothing the
   simulation hashes. A call without exactly one finite, non-negative number is a named fault of that script thread
-  (`EAWR-SCRIPT` diagnostic), never a match abort. **Not reached from the galactic scripts:** the stock galactic story scripts call none of the 267 stock call sites; the tactical ones are HCB-75. `LINK_TACTICAL`'s `Reward_Param11` ("start the scene letterboxed") has no route because the story engine refuses story-launched battles (`land_battle_refusal`). Pure state: `StoryHudState`; drawing: `story_letterbox.cpp`. Evidence:
+  (`EAWR-SCRIPT` diagnostic), never a match abort. **Not reached from the galactic scripts:** the stock galactic story scripts call none of the 267 stock call sites; the tactical ones are HCB-75. `LINK_TACTICAL`'s `Reward_Param11` ("start the scene letterboxed") has no effect yet: a space story battle runs and keeps the value with its queued conflict (WST-50), but nothing reads it when the battle opens, and a land mission runs no battle (WST-116). Pure state: `StoryHudState`; drawing: `story_letterbox.cpp`. Evidence:
   `galactic_story_letterbox_contracts` (script call to presentation request, faults, equal digests at 1/2/4/8 workers),
   `galactic_story_hud_state_contracts` (slide, instant, refusals). Not covered by a test: drawing the bands and hiding the GUI (`story_letterbox.cpp`); an eye check follows. A call that faults releases the plot's control locks, as any other thread failure of a story script does. If the band height cannot be read the bands are not built and the GUI stays shown.
 
 - **HCB-75 (legacy EAWR-6634):** Letter_Box_In / Letter_Box_Out from a tactical script (an object script of a space or land battle; the
-  tactical plot scripts as soon as the story engine runs them there). **Evidence.** The debug build registers the four letterbox
+  tactical plot scripts that a solo story battle or space corruption mission runs, WST-55). **Evidence.** The debug build registers the four letterbox
   commands (`Letter_Box_In`, `Letter_Box_Out`, `Letter_Box_On`, `Letter_Box_Off`) among the engine's global script commands, which
   every script context shares, so a tactical script calls them exactly as a story script does (debug build, string and registration
   sweep). The installed FoC scripts call `Letter_Box_In` 126 times and `Letter_Box_Out` 141 times (none call `_On` or `_Off`): 16 calls in
@@ -231,14 +254,14 @@
   battle camera (unverified in the debug build, least visible reading):** the bands and the hidden GUI are on while the camera OR a script
   asks for them. A script's Out during a camera shot leaves the bands up until the shot ends; the camera's end (also its immediate end
   when the game stops playing) leaves a script's letterbox up; the owner whose request changes whether the bands are wanted sets the slide
-  time (0.5 s for the camera). All scripts of the battle share the one letterbox, as the engine's global command does; whether the
+  time (0.5 s for the camera). A script that ends a cinematic (TSC-16) clears both requests. All scripts of the battle share the one letterbox, as the engine's global command does; whether the
   original keeps one counter or two for the camera and scripts is open, so it is a fidelity-list line, not a claim. **Bands are not saved; after a load they start down (unverified in the debug build).**
   The viewer builds the battle HUD, and with it the one set of bands, again for every battle or restored battle (the bands belong to that
   HUD, so nothing a call did in one battle carries into the next), so a restored script that calls `Letter_Box_Out` later has no bands to lower for the rest of that
   cinematic, and one that is mid-cinematic when saved shows the GUI until its next `Letter_Box_In`. Whether the original keeps the
-  letterbox across a load is not checked. **Not reached:** the
-  campaign's retained child battle (its feed does not carry the requests: the stock tactical plots are not run there either, HCB-72), the
-  tactical plot scripts (the story engine does not run them in a battle), and `Letter_Box_On` / `Letter_Box_Off` (no stock or BFC caller;
+  letterbox across a load is not checked. The campaign's
+  retained child battle carries the requests of its scripts, a story battle's plot scripts included, to the same HUD.
+  **Not reached:** `Letter_Box_On` / `Letter_Box_Off` (no stock or BFC caller;
   the scripts that name them fault as an unknown function). **Evidence of the viewer part:** `test_tactical_script_letterbox` (GPU case: the calls are injected at a tick of the script service with `--eawr-live-letterbox <tick>:<in|out>:<seconds>`, through the same request path a script's call takes after the host; it checks the bands, the GUI hidden and restored, a slow slide, the overlap with the battle camera and an unchanged world hash). Not covered by a GPU case: an installed unit's object script making the call in a running skirmish (the contract test runs the script host directly).
 - **HCB-77:** Tactical Lua `Lock_Controls(number)` owns a local camera-effects input lock, separate from HCB-69's story reward.
   A positive number locks; zero or a negative number unlocks; a non-number is diagnosed and unlocks. While locked, mouse
@@ -249,7 +272,11 @@
 - **HCB-73 (legacy EAWR-6759):** Galactic pause (H102). Source: a rig capture of the original (galactic conquest, 1280 by 720), not the
   debug build. **Button:** the pause button of the clock panel is a toggle (`Toggle` in the command bar data); it is drawn lit,
   with its selected art, for as long as the game is paused and dim while it runs (two captures 33 s apart both lit, one running
-  capture dim: a steady state, not a flash; the tactical time panel flashes instead, TM-08). **Banner:** while paused a
+  capture dim). Over that lit art it pulses for as long as the player's pause shows: a player's side-by-side recordings of the original and the remake
+  report a small animation on the paused button that ours lacked (legacy EAWR-12117). The remake draws it as the same component's
+  flash on the tactical time panel (the authored flash texture added over the button, fading every half second on wall time;
+  TM-08, WBF-52); a disabled button does not flash. **Unverified:** that the galactic pulse has the tactical one's shape and
+  speed (the two still captures cannot show it). **Banner:** while paused a
   yellow-framed panel at the top centre of the screen reads the text-database entry `TEXT_GAME_PAUSED` ("Game Paused") in the
   pending-message red, with a button under it reading `TEXT_BUTTON_RESUME_GAME`; pressing that button plays again, and the
   banner goes. While a battle prompt is up (side choice, fight choice, waiting for the sides, auto-resolve progress, summary)
@@ -260,8 +287,14 @@
   closed clock, it takes no press and is drawn grey: a project choice, the original's look there is unverified) and asks for the same pause change (multiplayer
   gating unchanged). **Not the pause key:** in the original the Space key toggles the cinematic view (HUD hidden, letterbox
   bars), not pause; the remake's earlier Space-pauses binding is replaced by the tour (HCB-74) unless Options > Tweaks > Space pauses the galactic game is enabled (default on, owner decision 2026-11-17, DEV-13), which gives Space back to pausing. **Unverified:** the banner over the
-  planetary view (a pending battle prompt occupied the same slot in the only capture; it is drawn as on the galaxy view) and the
-  banner while a modal window is up. Evidence: `test_viewer_galactic_pause_banner_runtime.py` (button lit, banner text and place,
+  planetary view (a pending battle prompt occupied the same slot in the only capture; it is drawn as on the galaxy view). **Whose pause:** the lit
+  button, its pulse and the banner belong to the player's own pause, which the original keeps apart from the galaxy's pause counter: only the
+  pause button, or loading a game saved in that pause, sets it, and only then do they show. The mission log and the Escape menu stop
+  the galaxy without them, and a pause the player already had stays shown behind the window and after it (debug build, the pause
+  button's two actions and every caller of the counter; a tester's clip of the original shows the banner behind the log over a
+  player's pause). Ours: a view beside the pause state keeps what was shown before the window opened until the window's own level is
+  gone, in a solo game; in a match a menu that pauses it shows the banner to every seat. A plot's `PAUSE_GALACTIC` (WST-49) still
+  shows both in ours, because our play button ends such a pause; the original shows neither. Evidence: `test_viewer_galactic_pause_banner_runtime.py` (button lit, banner text and place,
   Resume Game and the button both play again; Resume Game refused where the button is).
 
 - **HCB-74 (legacy EAWR-6291):** The galaxy map's camera button `b_camera_g` and the Space key start the galactic cinematic tour
@@ -395,7 +428,7 @@ Paths in this table are relative to `src/presentation/ui/`,
 | HCB-29 | `reinforcement_counter`, `garrison_respawn_counter` | implemented / land caller excluded | XML-authored independent top-left timer indicators under HCB-62. The reinforcement timer is a land transport cooldown, with its land caller outside space scope. The garrison respawn counter is created, placed and updated like the other but never drawn (HCB-62); the live space free-garrison deadline is still published | X, debug build; HCB-62, WSL-24/29; owner 11-26: retail shows no garrison timer |
 | HCB-30 | `skirmish_upgrade` | partial | The retained tactical research dock binds the authored frame variants, build dial, scale, font and text styling; inherited sidebar flags gate pending/completed allied upgrade rows. Interdictor/corruption overlays remain deferred | X; production rules; tactical retail capture |
 | HCB-31 | `pause_shell`, `text_attack`, `attack_button` | implemented | `battle_overlay.cpp`, `tactical_hud_build.cpp`: native pause shell and Resume action | X; battle time rules; pause not opened in R1 |
-| HCB-32 | `Movie_tactical` | partial | Shared `movie_player.cpp` and gallery movie slot exist; no live tactical event/button routing through this HUD | X; live playback not observed in R1 |
+| HCB-32 | `Movie_tactical` | implemented | `TacticalHud` plays movies at this slot through `movie_player.cpp`: the faction's hologram with the campaign battle's intro speech (SND-69) and a story plot's command-bar movies (WST-48), looped or once, and `STOP_COMMANDBAR_MOVIE` | X; live playback not observed in R1 |
 | HCB-33 | `tutorial_text_back`, `tutorial_text`, `gui_dialog_tooltip`, `target_type_back` | missing | No generic tactical tutorial/dialog-tooltip/target-type panel consumer; general tooltip applicability must be captured before styling | X; not exercised in R1/R2 |
 
 ## Movie camera and retreat evidence
@@ -437,7 +470,7 @@ from the authored lifetime.
 | HCB-12d | The deletion deadline is the current logical frame plus `Beacon_Lifetime_In_Secs` multiplied by logical frames per second and rounded to the nearest integer. Stock beacon authoring uses 10 seconds; replacements obtain a new lifetime. | debug build, deadline calculation; effective beacon XML |
 | HCB-12e | The stock standalone button enables placement without a selected unit. The world click produces the faction beacon model and a minimap cue. The later capture no longer shows either marker. | R4; no two-human retail observation |
 | HCB-12f | Project integration: the human command carries only a fixed-point position and no unit list. Agreed setup stores each issuer's resolved faction beacon type and rounded lifetime. Ordered command application replaces that issuer's beacon; expiry compares the agreed command tick with its stored deadline. State and metadata are bounded by the player limit, with no entity-service scan. Local activation uses the authored millisecond delay on the presentation clock; right click or Escape cancels placement as a project input policy. World/minimap/audio admission uses allied snapshots even outside sensor coverage. | project protocol and input policy; HCB-12a..12e; exact retail expiry-service order is not claimed |
-| HCB-12g | The beacon button is a Button: its `Blank_Texture_Name` backing, its `Icon_Texture_Name` ping icon, then the hover, selected and disabled art, drawn in that order over the icon like the ability and reinforcement buttons (AB-07, PU-70, TM-14). The stock hover and selected art (`i_button_heros_over.tga`) is a translucent frame and the stock disabled art (`i_button_disabled.tga`) a translucent dim, so the icon shows through each state, including the placement-delay window after a placement (HCB-12a). The special weapon button and the order buttons draw the same way. A component without `Selected_Alpha` (the order buttons) adds its selected art instead of blending it, as the reinforcement button does (PU-70), so its icon stays visible while the mode is armed; that armed look of an order button has no retail still yet (unverified). | debug build, button draw order (AB-07, TM-14); effective command-bar XML and its texture atlas alpha |
+| HCB-12g | The beacon button is a Button: its `Blank_Texture_Name` backing, its `Icon_Texture_Name` ping icon, then the hover, selected and disabled art, drawn in that order over the icon like the ability and reinforcement buttons (CBA-07, PU-70, TM-14). The stock hover and selected art (`i_button_heros_over.tga`) is a translucent frame and the stock disabled art (`i_button_disabled.tga`) a translucent dim, so the icon shows through each state, including the placement-delay window after a placement (HCB-12a). The special weapon button and the order buttons draw the same way. A component without `Selected_Alpha` (the order buttons) adds its selected art instead of blending it, as the reinforcement button does (PU-70), so its icon stays visible while the mode is armed; that armed look of an order button has no retail still yet (unverified). | debug build, button draw order (CBA-07, TM-14); effective command-bar XML and its texture atlas alpha |
 | HCB-12h | `b_beacon_t` is a text button with an empty `Icon_Texture_Name` and the minimap button's state art. Its activation is the same radar-ping click as `b_special_weapon2`'s, and no shell model has an anchor for it, so retail draws nothing for it over `b_special_weapon2`. It stays unwired. A mod shell that anchors it is not supported yet (fidelity list). | debug build, component logic table (both names run the same click); effective shell models and command-bar XML |
 | HCB-12i | Land battles (legacy EAWR-9426) use the same beacon as space: the tactical shell is shared, the faction tag `Multiplayer_Beacon_Type`, the object's `Beacon_Lifetime_In_Secs` and the `BeaconPlaceDelay` constant carry no domain, and the beacon object authors both a land and a space model (the same file in stock data). Our land session admits the beacon payload with HCB-12b..12d unchanged (one slot per issuer, allied publication, lifetime from the start's rule). A land placement carries the picked ground height as its z; a space placement keeps z 0. The land minimap is not built yet, so the minimap icon and radar-event ring wait for it (fidelity list). The debug-build reads of the click, the placement execution and the deadline calculation (HCB-12a, 12b, 12d) contain no battle-mode test: they take the active mode's object manager, so the rules are one set for both domains. Retail transmits the placement's z; the project did not until this row. No two-human land recording exists (unverified by picture). | debug build (click, placement execution, deadline calculation); effective faction, object and constants XML; shared shell; project input policy |
 
@@ -704,6 +737,10 @@ these code gates.
   left justification. The displayed value is localized `TEXT_TECH`, a space,
   then the highest displayed technology among allied players of the local
   faction. Multiplayer space hides it; Consortium campaign also hides it.
+  Project rule: the Consortium is the faction `Corrupt_Side_Name` names
+  (`Underworld` when the data names none), so a mod's own faction shows its
+  level. Whether the original asks for that name or for the literal one is not
+  verified; stock data gives the same answer.
   Campaign displayed levels include the faction's
   `Displayed_Tech_Level_Adjustment`; multiplayer displayed levels are raw tech.
   The shared presenter accepts the caller's prepared displayed level and mode.
@@ -793,7 +830,7 @@ The existing publication pass derives the nonempty-route readiness gate, so
 empty coordinator identities do not introduce a per-tick completion scan.
 Command admission is exempt from partitioned tick work: its stable member scan runs once per queued command, never per tick.
 
-Retail shows the HCB-30 tactical research dock in space 1v1, team skirmishes and land battles. The viewer adapter wires the dock into both space and land battles (legacy EAWR-4419). It forms a single column flush to the right edge, about 60 reference units below the top at reference height 768. It shows local and allied pending research with percentage complete, retains completed research without a percentage, and removes a completed starbase level-up when its authored completion flag is false. Completed rows appear first, in observed completion order, with pending rows in observed start order; cancelling through the production queue removes its pending row. Completed-row hover uses the usual encyclopedia panel, while left and right clicks are inert. WPR-70 through WPR-77 record the retail capture observations; the initial view opened mid-battle seeds a deterministic ledger order because the snapshot has no historical start timestamp.
+Retail shows the HCB-30 tactical research dock in space 1v1, team skirmishes and land battles. The viewer adapter wires the dock into both space and land battles (legacy EAWR-4419). It forms a single column flush to the right edge, about 60 reference units below the top at reference height 768. It shows local and allied pending research with percentage complete, retains completed research without a percentage, and removes a completed starbase level-up when its authored completion flag is false. Completed rows appear first, in completion order, with pending rows in observed start order; cancelling through the production queue removes its pending row. Completed-row hover uses the usual encyclopedia panel, while left and right clicks are inert. WPR-70 through WPR-77 record the retail capture observations. Completion order is the order of the completed upgrade objects' stable IDs (WPR-22), which the session hands out across all players and a save keeps, so a loaded battle lists the same order. A view opened mid-battle seeds its pending rows in ledger order, because the snapshot has no historical start timestamp. The order the original shows after a load is unverified.
 
 The captured anchor and 38-reference-unit vertical pitch are presentation policy. The component `Offset` (-19,309) and `Default_Offset` (50,-38) consumer is unknown and these fields are not applied by this dock; identifying that consumer remains follow-up work. Existing authored textures, `Scale`, `Size` icon scale, font and text styling remain changeable through the component catalog.
 
@@ -836,7 +873,8 @@ folder); the command and its default come from the key map ([keyboard map](../ui
 
 
 Beacon visibility extension: the battle model's authored scale is multiplied by the
-project's `beacon_model_scale` (3). This presentation choice is not a retail data value.
+project's `beacon_space_model_scale` (3) in a space battle and by `beacon_land_model_scale` (2.1, 30% smaller) in a
+land battle. This presentation choice is not a retail data value. The screen-edge arrow has its own size.
 The white silhouette expands back faces about the model bounds centre by `beacon_outline_pixels` (2 screen pixels); its
 `beacon_outline_priority` (-1) draws the shell before the fill. The nearly white shell's
 `beacon_outline_uniform_epsilon` (0.00001) keeps the shared per-instance colour uniform active.
@@ -855,10 +893,12 @@ build), the retail capture rig, 1600x900 windowed, `out/pw/9689-hud-scroll/retai
 |---|---|---|
 | HCB-M1 | `MeshAlphaScroll.fx` is the alpha program (CEM-17): the mesh blends by source alpha over what is behind it, like `MeshAlpha.fx`, and its first texture coordinate is the authored UV plus time times `UVScrollRate.xy`. The texture repeats, so the offset wraps. | CEM-17; retail captures `<rig>-20261207T115851Z-351a40/capture-*-r1`, `-r2`, `-r3`: the panel's grid art is drawn with a line that moves along V from frame to frame. |
 | HCB-M2 | `UVScrollRate` is a float2 effect parameter with the initializer (0, 0): a mesh that authors none does not scroll. The model authors it as a float3 or float4, and only x and y are read. | Effect declaration (CEM-17); the AotCW model stores a float4. |
-| HCB-M3 | Consumers: the world renderer's `MeshAlphaScroll` family (CEM-17) and the shell meshes of the command bars. The stock FoC shell models carry no `MeshAlphaScroll` mesh (the shader appears once in the stock models, in a land-map model, `plan/inventories/sky-model-surfaces.json`), so every stock HUD picture is unchanged. | Inventory; stock shells draw as before. |
+| HCB-M3 | Consumers: the world renderer's `MeshAlphaScroll` family (CEM-17) and the shell meshes of the command bars, the pause shell, the reinforcement pane and the hero frames (legacy EAWR-9883). The inventory of sky and environment models (`plan/inventories/sky-model-surfaces.json`) names the shader only in a land-map model; it does not list the shell models (`i_*.alo`), so "no stock shell uses it" still needs a scan of those files. | Inventory of the sky models only. |
 | HCB-M4 | The scroll runs while the game is paused. | Retail: after the pause button, the week counter stays at 6 across two captures 100 s apart (`capture-*-p1`, `capture-*-p2`) while the line moved between them. The mod sets `Animate_During_Galactic_Mode_Pause` no, so the clock is not the galaxy animation clock. |
 | HCB-M5 | Unverified in retail: the exact speed against wall time (the captures only show direction and motion), whether the scroll follows frames or wall time, and a MeshAlphaScroll mesh on the battle HUD. The viewer runs its own clock in seconds, wrapped at the retail effect clock's 28800 s (`space::effect_clock_wrap_ticks`). | Not captured. |
 
 Project choice, not retail: the shell mesh is drawn through the HUD's canvas items, with only the first-UV statement shared with the
 world adapter (`legacy::mesh_alpha_scroll::scroll_declarations`, `scroll_vertex_line`); the pixel stage is the HUD's plain alpha
-draw, as for every other alpha shell mesh.
+draw, as for every other alpha shell mesh. The pause shell, the reinforcement pane and the hero frames draw several meshes with one
+canvas item or without a material, so they move the UV themselves by the same amount (`scrolled_shell_uv`) and are redrawn every
+frame only while they show such a mesh. Each of them runs its own clock from the moment it exists, so two shells are not in phase.

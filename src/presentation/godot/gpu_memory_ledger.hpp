@@ -158,22 +158,30 @@ using assets::ContentDigest; // the pair keying a texture lives in eawr/assets/t
             texture.format, texture.width, texture.height, static_cast<std::uint32_t>(texture.mips.size())};
 }
 
-// A layered texture of RGBA8 layers at `edge` with a full mip chain.
-[[nodiscard]] inline GpuItem texture_array_item(const std::span<const assets::Texture> layers, const std::uint32_t edge) {
+// A layered texture at `edge` with a full mip chain, RGBA8 or BC3 (whole blocks of 16 bytes, so 16 for a level of one texel). `keys`: texture_item(layer).key of each layer.
+[[nodiscard]] inline GpuItem texture_array_item(const std::span<const std::uint64_t> keys, const std::uint32_t edge, const bool blocks) {
     ContentDigest digest;
     digest.scalar(edge);
-    for (const assets::Texture& layer : layers) digest.scalar(texture_item(layer).key);
-    const std::uint64_t top = static_cast<std::uint64_t>(edge) * edge * 4U;
-    return {GpuCategory::texture_array, digest.value(), 0, top * 4U / 3U * layers.size(), false,
-            assets::PixelFormat::rgba8, edge, edge, 0};
+    if (blocks) digest.scalar(blocks);
+    for (const std::uint64_t key : keys) digest.scalar(key);
+    std::uint64_t layer = static_cast<std::uint64_t>(edge) * edge * 4U * 4U / 3U;
+    if (blocks) {
+        layer = 0;
+        for (std::uint32_t size = edge; size != 0; size /= 2U) {
+            const std::uint64_t across = (size + 3U) / 4U;
+            layer += across * across * 16U;
+        }
+    }
+    return {GpuCategory::texture_array, digest.value(), 0, layer * keys.size(), blocks,
+            blocks ? assets::PixelFormat::bc3 : assets::PixelFormat::rgba8, edge, edge, 0};
 }
 
 // Estimated device bytes of one uploaded surface: position (12), packed
 // normal and tangent (4 + 4), uv (8), colour (4), optional custom0 binormal
-// (12), skin bones and weights (8 + 8), 16- or 32-bit indices.
+// (12), skin bones and weights (8 + 8), optional second uv (8), 16- or 32-bit indices.
 [[nodiscard]] inline std::uint64_t surface_gpu_bytes(const std::size_t vertices, const std::size_t indices,
-                                                     const bool skinned, const bool binormals) {
-    const std::uint64_t stride = 32U + (binormals ? 12U : 0U) + (skinned ? 16U : 0U);
+                                                     const bool skinned, const bool binormals, const bool second_uv = false) {
+    const std::uint64_t stride = 32U + (binormals ? 12U : 0U) + (skinned ? 16U : 0U) + (second_uv ? 8U : 0U);
     return stride * vertices + indices * (vertices > 65535U ? 4U : 2U);
 }
 

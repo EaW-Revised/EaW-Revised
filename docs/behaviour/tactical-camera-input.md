@@ -380,6 +380,7 @@ options only choose which physical controls feed its actions.
 |---|---|---|
 | Scroll speed | The profile scale (stop 0..9 over 0..3) multiplies the held-key, edge and push pan speed, floored at 0.1. A pointer drag keeps its screen-matched scale. | WGUI-140 (galaxy already applied it) |
 | Absolute scrolling (default on) | On: a scroll drag translates by the pointer motion (the middle-button law). Off: the drag is a push: speed from the pointer's distance from the press beyond a dead region of 5 x `Tactical_Edge_Scroll_Region`, full at `Tactical_Offscreen_Scroll_Region` further out, times `Push_Scroll_Speed_Modifier`. | WGUI-140 and WGUI-141 give the dead region and the modifier; the speed curve between them is a project choice (unverified) |
+| Absolute scrolling and the pointer | On: a scroll or turn drag holds the pointer at its press point. Off: a plain battle or galaxy drag leaves the pointer free; a Ctrl turn still holds it, from the point where Ctrl joined when it is pressed during the drag (that point is a project choice). Only where the host can put the pointer back (Windows). | debug build (legacy EAWR-5990, EAWR-6022) |
 | Right-button scroll (default off) | The right button holds the scroll grab (plain middle drag). A right drag orders nothing and shows no compass; a right click still orders and never view-resets (only the middle click resets). | WGUI-139 (force-right-scroll chooses scroll tracking over the compass) |
 | Both buttons rotate (default off) | Left and right held together hold the Ctrl rotate grab: yaw from x, tilt from y. Either button's release ends it. The battle input drops the selection box and the order of that press. | project choice; the existing space both-buttons compass cancel (O-2) is the same gesture |
 
@@ -387,7 +388,7 @@ Alternate mouse controls stays disabled: retail's alternate button layout is unc
 
 ### The galaxy map and these switches (legacy EAWR-9286)
 
-On the galaxy overview, the saved default mouse mapping admits a right drag for scrolling only when right-button scroll is on. The saved alternate mapping admits it regardless of that switch (WGUI-139); the alternate mapping option remains unavailable in the options screen. A plain middle drag pans and Ctrl tilts and yaws. The other galaxy switch behavior, including a nonabsolute push curve and mixed-button turns, remains unverified.
+On the galaxy overview, the saved default mouse mapping admits a right drag for scrolling only when right-button scroll is on. The saved alternate mapping admits it regardless of that switch (WGUI-139); the alternate mapping option remains unavailable in the options screen. A plain middle drag pans and Ctrl tilts and yaws. Absolute scrolling off frees the pointer there too (table above); the drag itself still pans by the pointer motion. The other galaxy switch behavior, including a nonabsolute push curve and mixed-button turns, remains unverified.
 
 A right click orders the selected fleet at release (project choice). Travel past the click threshold or a second button disarms the order, regardless of whether the right drag scrolls.
 

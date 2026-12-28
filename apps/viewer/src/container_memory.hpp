@@ -140,6 +140,7 @@ diagnostics::MemoryCapacity SpacePopulation::memory_capacity() const {
     result.vector("population", "live_decisions", live_decisions_);
     result.vector("population", "live_models", live_models_);
     result.vector("population", "live_shown", live_shown_);
+    result.vector("population", "live_pieces_later", live_pieces_later_);
     result.vector("population", "live_death_clone", live_death_clone_);
     result.vector("population", "live_defend", live_defend_);
     result.vector("population", "live_stealth", live_stealth_);

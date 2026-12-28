@@ -96,6 +96,7 @@ func _process(delta):
         self.assertGreater(tour["seconds"], 1.0, label + ": the tour's clock runs")
         self.assertEqual(tour["letterbox"], 1.0, label + ": the bands are in")
         self.assertFalse(tour["hud_visible"], label + ": the GUI is hidden")
+        self.assertGreater(tour["names_visible"], 0, label + ": the planets keep their names")
         self.assertFalse(data["paused"], label + ": the game keeps running")
         self.assertEqual(data["live_session"]["pause_depth"], 0, label)
         self.assertGreater(data["live_session"]["galactic_frame"], 0, label + ": the days advance")
@@ -134,13 +135,21 @@ func _process(delta):
         self.assertEqual(keyed["camera"], plain["camera"], "the camera keys moved the camera under the tour")
         self.assertEqual(keyed["map_input"], plain["map_input"], "the camera keys changed the selection under the tour")
 
-    def test_the_tour_is_refused_while_paused_and_the_banner_stays(self):
-        data = self.view([{"at": START, "key": KEY_SPACE}, {"at": START + 2.0, "node": "b_camera_g"}], START + 6.0,
-                         paused="yes")
+    def test_the_tour_plays_as_a_still_view_while_paused(self):
+        for step in ({"at": START, "key": KEY_SPACE}, {"at": START, "node": "b_camera_g"}):
+            data = self.view([step], START + 6.0, paused="yes")
+            tour = data["cinematic_tour"]
+            self.assertTrue(data["paused"], "the tour does not resume the game")
+            self.assertTrue(tour["active"], "a paused game does not refuse the tour")
+            self.assertEqual(tour["seconds"], 0.0, "the tour's clock stands still")
+            self.assertEqual(tour["letterbox"], 1.0, "the bands slide on wall time")
+            self.assertFalse(tour["hud_visible"], "the GUI is hidden")
+            self.assertGreater(tour["names_visible"], 0, "the planets keep their names")
+        data = self.view([{"at": START, "key": KEY_SPACE}, {"at": START + 3.0, "x": 640, "y": 360}], START + 6.0, paused="yes")
+        self.assertFalse(data["cinematic_tour"]["active"], "the click ended the tour")
+        self.assertTrue(data["cinematic_tour"]["hud_visible"], "the GUI is back")
         self.assertTrue(data["paused"])
-        self.assertEqual(data["cinematic_tour"]["started"], 0, "Space and the camera button start no tour while paused")
-        self.assertTrue(data["cinematic_tour"]["hud_visible"], "the GUI (and the pause banner) stay")
-        self.assertIsNotNone(data["pause_banner"]["paused_banner"])
+        self.assertIsNotNone(data["pause_banner"]["paused_banner"], "and the pause banner with it")
 
     def test_space_pauses_option_on_space_only_pauses_and_the_button_still_tours(self):
         """DEV-13: with "Space pauses the galactic game" on, Space pauses (banner up, Resume Game offered) and never starts the

@@ -21,6 +21,8 @@ set(EAWR_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/sha256.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/text.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/text_bounds.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/trace_file.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/verified_folder.cpp"
 )
 
 set(EAWR_CORE_ROOT_ONLY_SOURCES

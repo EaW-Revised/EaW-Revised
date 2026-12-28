@@ -496,9 +496,9 @@ void GalacticMode::State::write_report_command_bar(std::ostringstream& output) c
            << ", \"income_tooltip\": " << json(income_tooltip)
            << ", \"income_layer_visible\": " << (income_layer_visible ? "true" : "false")
            << ", \"shown\": " << (command_bar && command_bar->is_visible_in_tree() ? "true" : "false")
-           << ", \"ground_enabled\": " << (selected_hud.ground_enabled ? "true" : "false")
+           << ", \"ground_enabled\": " << (production_tabs.ground_enabled() ? "true" : "false")
            << ", \"space_tab\": " << (selected_hud.space_tab ? "true" : "false")
-           << ", \"technology_visible\": " << (command_faction == presentation::ui::HudFaction::underworld ? "false" : "true")
+           << ", \"technology_visible\": " << (hides_technology() ? "false" : "true")
            << ", \"speed_source\": \"profile selection unavailable (#1979)\", \"pips\": " << fiscal_pips.size()
            << ", \"current_pip\": " << (current_pip ? std::to_string(*current_pip) : "null")
            << ", \"controls\": [";
@@ -515,7 +515,18 @@ void GalacticMode::State::write_report_command_bar(std::ostringstream& output) c
                << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", "
                << rect.size.x << ", " << rect.size.y << "]"
                << ", \"hit_rect\": [" << hit_position.x << ", " << hit_position.y << ", "
-               << hit.size.x << ", " << hit.size.y << "]}";
+               << hit.size.x << ", " << hit.size.y << "]";
+        // The icon, the state art and the flash as laid out (GCF-02): a button may be smaller than any of them.
+        const auto* layers = static_cast<const EawrHudButton*>(button);
+        const auto write_layer = [&output](const char* name, const Rect2& box) {
+            output << ", \"" << name << "\": [" << box.position.x << ", " << box.position.y << ", " << box.size.x << ", " << box.size.y << "]";
+        };
+        const auto icon = layers->cell_portrait_box();
+        if (layers->icon_texture().is_valid()) write_layer("icon_rect", Rect2(rect.position + icon.position, icon.size));
+        output << ", \"state\": " << json(layers->overlay_name());
+        if (std::string_view(layers->overlay_name()) != "none") write_layer("state_rect", layers->special_overlay_rect());
+        if (layers->flash_shown()) write_layer("flash_rect", layers->flash_rect());
+        output << "}";
     }
     output << "], \"economy_labels\": [";
     std::size_t economy_labels_written{};
@@ -709,6 +720,15 @@ void GalacticMode::State::write_report_panels(std::ostringstream& output) const 
     if (audio) audio->write_report(output);
     else output << "null";
     output << ",\n  \"audio_event_gaps\": " << audio_event_gaps;
+    output << ",\n  \"ping_heard_count\": " << ping_heard.size();
+    output << ",\n  \"ping_arrow_hits\": [";
+    for (std::size_t i = 0; i < ping_hits.size(); ++i) {
+        const auto& hit = ping_hits[i];
+        output << (i ? ", " : "") << "{\"rect\": [" << hit.rect.position.x << ", " << hit.rect.position.y
+               << ", " << hit.rect.size.x << ", " << hit.rect.size.y << "], \"target\": ["
+               << hit.point.x << ", " << hit.point.y << ", " << hit.point.z << "]}";
+    }
+    output << "]";
     output << ",\n  \"map_input\": {\"selected\": " << map_input.selected
            << ", \"deferred\": " << map_input.deferred << ", \"delay\": " << map_input.delay
            << ", \"selection_invalidations\": " << selection_invalidations

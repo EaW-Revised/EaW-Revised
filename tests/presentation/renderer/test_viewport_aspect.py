@@ -67,15 +67,22 @@ class ViewportAspect(unittest.TestCase):
         listener_files = ("apps/viewer/src/battle_audio.cpp", "apps/viewer/src/battle_audio.hpp")
         camera_node_setters = re.compile(
             r"\b(set_perspective|set_orthogonal|set_frustum|set_projection|set_fov|set_keep_aspect_mode)\s*\(|->\s*(?:fov|keep_aspect)\b")
-        # Cached material activation warms a program in a private 16x16 viewport that is never the
-        # player's view; its fixed orthogonal camera is the only other projection setter allowed.
-        warmup_file = "src/presentation/godot/renderer_materials.cpp"
+        # Admission and battle-layout trials each own a private 16x16 viewport.
+        # Only the camera created for that viewport may use an orthogonal projection.
+        trials = {"src/presentation/godot/renderer_materials.cpp": ("", "rendering->"),
+                  "src/presentation/godot/renderer_battle_trial.hpp": ("own.", "server.")}
         perspective = []
         for name, text in source_texts().items():
             for token in forbidden:
-                if token == "camera_set_orthogonal" and name == warmup_file:
+                if token == "camera_set_orthogonal" and name in trials:
+                    prefix, server = trials[name]
+                    camera, viewport = prefix + "camera", prefix + "viewport"
                     self.assertEqual(text.count(token), 1, f"{name}: one warm-up camera only")
-                    self.assertIn("viewport_set_size(viewport, 16, 16)", text, f"{name}: warm-up viewport stays 16x16")
+                    self.assertIn(f"{camera} = {server}camera_create()", text)
+                    self.assertIn(f"{viewport} = {server}viewport_create()", text)
+                    self.assertIn(f"{server}{token}({camera},", text)
+                    self.assertIn(f"{server}viewport_set_size({viewport}, 16, 16)", text)
+                    self.assertIn(f"{server}viewport_attach_camera({viewport}, {camera})", text)
                     self.assertNotIn("camera_set_perspective(", text, f"{name} must not project the player's view")
                     continue
                 self.assertNotIn(token, text, f"{name} uses {token}")

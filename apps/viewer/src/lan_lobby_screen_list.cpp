@@ -529,7 +529,7 @@ bool EawrLanLobby::configure_online_match() {
     // The host's match opens the signalling scope of the room this source published.
     if (impl_->online_rooms) bind_online_room_source(configured.value(), impl_->online_rooms);
     if (match_ && match_ != lan_match_) match_->cancel();
-    match_ = make_online_match(std::move(configured).value(), options_.diagnostic_root, options_.input_delay);
+    match_ = make_online_match(std::move(configured).value(), diagnostic_root(), options_.input_delay);
     match_->set_diagnostic_logger([](std::string_view line) {
         UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
     });

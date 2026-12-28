@@ -82,9 +82,29 @@ state and the authored animations. Pair types, range and action parameters remai
 data-driven. The programme still needs an implementation owner for hero clash;
 its research entry does not allocate a dedicated implementation ticket.
 
+## Stock land capture
+
+FoC debug build on Naboo, session `20261223T185923Z-c560c9`, 23 December 2026.
+With strategic AI suspended, spawn opposing individual heroes at the same Y coordinate.
+The observer samples simulation time, separation and both hull fractions at 30 Hz.
+The logs retain every tenth frame for the 80-unit trial, every twentieth for 100,
+and every fifteenth for 150. A negative hull sample means the object reference
+is no longer valid. The observer did not read an internal membership flag.
+
+| Rule | Observation | Evidence and limits |
+|---|---|---|
+| LR7-28 | The authored melee pair converges from 80 units at 341.000 s to 17.650 at 342.000 s. A fresh pair at exactly 100 at 750.433 s reaches 17.650 by 751.100 s. A pair at 150 stays 150 apart through its last paired sample at 733.200 s. | Session logs `05.log` and `07.log`, `HeroClash.xml`, LR7-01/09/17. This supports inclusive admission and authored spacing. The 150-unit control takes other damage and cannot establish immunity. |
+| LR7-29 | At 80 the second hero falls from full to 0.625 by 345.000 s. Later decreases of 0.375 recur despite intervening healing. The first hero loses 0.09 at a time. At 371.333 s both are still at 17.650 with hull fractions 0.640 and 0.295. At 371.667 s only the first remains valid. | Session log `05.log`, LR7-15/16/18. These are net hull changes after damage processing. The 0.09 observation cannot replace the authored exchange formula. The victim disappears, but the precise frame when locks release was not measured. |
+| LR7-30 | **From pairing to the fight.** Two heroes 31.3 units apart start walking on the same frame. Fourteen frames later both stand at 17.650 for good. A pair pushed together at 6 units stops, then slides apart to 17.650 over 28 or 29 frames. | Debug build capture on Naboo, 24 December 2026, one sample per frame, two runs; LR7-09/10/11. |
+| LR7-31 | **Exchange clock.** The first hit lands 83 frames after the pair reaches its final distance. Later hits fall on multiples of 100 to 101 frames after that, one exchange each; a multiple without a hit is a draw. The second hero loses 0.375 of its hull a hit (0.15 x 2.5). The first hero loses 0.09: 0.15 x 1.0, times the 0.6 damage factor of an AI player on Easy. The authored formula (LR7-16) therefore holds. | Same capture, six and nine hits; LR7-13/15/16/17. The clip lengths were not read. |
+| LR7-32 | **Locks.** Both heroes got a move order on every frame of the clash and neither moved outside the adjustment. After the kill the survivor moves two frames later, the same delay an unlocked unit shows after an order. So the kill's own frame releases it. | Same capture, kills after 1041 and 1450 frames; LR7-08/12/18. Orders to the pair were repeated, so whether one given during the clash is kept was not measured. |
+| LR7-33 | At 80 units first displacement is frame 7 and final spacing is frame 21. At 100 units the corresponding frames are 12 and 26. Both finish at 17.650 after 15 movement samples. The 100-unit case first takes damage on frame 109, 83 after settling. The 80-unit case first takes damage on frame 205, 184 after settling, consistent with an opening draw. | Naboo debug session, 25 December 2026, both positions sampled every frame. This narrows LR7-28. |
+| LR7-34 | In both crowded trials the midpoint at frame 11 agrees with the final midpoint. The initial separations at that frame are 6.6 and 7.8. The first hero walks on frames 13 through 27, pauses on 28 and 29, then slides starting on 30. Final spacing arrives at 57 and 58. | Reanalysis of LR7-30. Inferring admission from the midpoint gives 46 and 47 frames in total. |
+| LR7-35 | One move order at frame 150 did not resume after the opponent died on frame 1103. The survivor remained at (451.9607, 2397.0366) on every frame through 1134 and again at 1920. | Separate Naboo debug trial on 25 December 2026. A single order toward (750, 2300), no later orders. |
+
 ## Unverified behaviour and exact follow-up captures
 
-No capture below has been run. Use the existing battle-session debugger API for
+The stock capture above covers part of the range and exchange cases. Use the existing battle-session debugger API for
 logical state; retain a short lit video and per-frame positions, membership,
 health and command outcomes. Keep fog off except in the explicit fog test.
 

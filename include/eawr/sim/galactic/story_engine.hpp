@@ -155,7 +155,8 @@ struct EventEdit {
     std::string event;   // upper-cased event name
     std::map<std::uint32_t, std::vector<std::string>> event_params, reward_params;
     std::optional<std::string> reward_type, dialog;
-    std::vector<std::string> dialog_text; // extra formatting arguments, in order (Add_Dialog_Text)
+    // Add_Dialog_Text, in order. Each line starts with `line:<text id>`; its arguments follow (story_plot_bindings.cpp).
+    std::vector<std::string> dialog_text;
     friend bool operator==(const EventEdit&, const EventEdit&) = default;
 };
 
@@ -174,6 +175,12 @@ struct BattlePlot {
     std::string file; // upper-cased, as the event names it
     friend bool operator==(const BattlePlot&, const BattlePlot&) = default;
 };
+// WST-43 DISABLE_REINFORCEMENTS: whether a player may call in reinforcements. Player 0 is every player without a row of its own.
+struct ReinforcementBlock {
+    Player player{};
+    bool blocked{};
+    friend bool operator==(const ReinforcementBlock&, const ReinforcementBlock&) = default;
+};
 struct State {
     bool started{};   // the initial tech levels have been delivered
     std::vector<BattlePlot> battle_plots; // of the battle that runs now, in firing order
@@ -191,8 +198,17 @@ struct State {
     SpeechQueue speech;
     // Ability locks the plots set, sorted by (player, type, ability), saved with the state.
     std::vector<AbilityTypeLock> ability_locks;
-    // DISABLE_RETREAT from a galactic plot (WST-43): players whose tactical retreat is off, ascending; saved with the state.
+    // DISABLE_RETREAT from a galactic plot (WST-43): players whose tactical retreat is off, ascending; saved with the state and
+    // emptied when a battle loads.
     std::vector<Player> retreat_blocked;
+    // DISABLE_REINFORCEMENTS (WST-43) and ENABLE_FOW (WST-42) of a galactic or a battle plot, saved with the state: rows sorted
+    // by player, and whether the fog was last switched off (true) or on. A battle plot's own state starts without them and
+    // holds only what it changed, which its campaign takes over when the battle ends.
+    std::vector<ReinforcementBlock> reinforcement_blocks;
+    std::optional<bool> fog_off;
+    // WST-73: the full-screen movie whose end the story still waits for: the `sequence` of the START_MOVIE that asked for it, or 0.
+    // The original has one such end, so a newer movie takes an unfinished one's place. Saved with the state.
+    std::uint64_t movie{};
 };
 
 // One Lua request on a plot, as plain ordered data (ids are names, never pointers). `subplot` is the file name as
@@ -216,7 +232,7 @@ struct Triggered {
     std::vector<std::string> reward_list;
     std::vector<std::string> reward_position; // WST-76
     std::string dialog, tag, variable;
-    std::vector<std::string> dialog_text; // WST-56 extra dialog arguments set by Lua; no presentation consumer yet
+    std::vector<std::string> dialog_text; // WST-56: the event's extra lines when it fired (a goal reads the live ones)
     std::int64_t chapter{};
     bool popup{true}, sound{true};
     bool remove_after_viewed{}; // resolved from authored Story_Tag, independently of Story_Incoming
@@ -232,6 +248,30 @@ struct ScriptCall {
     std::size_t subplot{};
     std::string event; // authored spelling
     friend bool operator==(const ScriptCall&, const ScriptCall&) = default;
+};
+
+// What the host has not taken from the engine yet: a step without a story service (a battle holds the galaxy, or returns) leaves the
+// rewards and script calls of its triggers to the next service, over a save too. `order`, `places` and `turns` are what the waiting
+// rewards need to tell their notices in the original's order (WST-20). Saved beside the state, outside its digest.
+struct Waiting {
+    struct Place { // of one queued reward: its trigger's sequence and its place in the original's order
+        std::uint64_t sequence{};
+        std::vector<std::uint64_t> place;
+        friend bool operator==(const Place&, const Place&) = default;
+    };
+    struct Turn { // an event (indices into definitions()) that came alive (`woke`) or stopped being alive while a reward waited
+        std::uint64_t subplot{}, event{};
+        std::vector<std::uint64_t> place;
+        bool woke{};
+        friend bool operator==(const Turn&, const Turn&) = default;
+    };
+    std::vector<Triggered> rewards;
+    std::vector<ScriptCall> calls;
+    std::uint64_t order{};
+    std::vector<Place> places; // ascending sequence
+    std::vector<Turn> turns;   // ascending (sub-plot, event), one event's in the order they happened
+    [[nodiscard]] bool empty() const noexcept { return rewards.empty() && calls.empty(); }
+    friend bool operator==(const Waiting&, const Waiting&) = default;
 };
 
 // WST-39: what STORY_CHECK_DESTROYED tests (Event_Param2; absent reads as `all`).
@@ -266,6 +306,13 @@ struct Config {
     bool tactical_plot{};
 };
 
+// WST-56/68: one event's extra dialog lines, as the goals of its dialog show them.
+struct ExtraText {
+    std::string subplot, event;
+    std::vector<std::string> tokens; // EventEdit::dialog_text
+    friend bool operator==(const ExtraText&, const ExtraText&) = default;
+};
+
 class Engine final {
 public:
     [[nodiscard]] static core::Result<Engine> create(Config config, std::vector<PlotRecord> plots,
@@ -290,6 +337,10 @@ public:
     // The revision changes when a Lua edit of Event_Param1 can have changed the list.
     [[nodiscard]] std::vector<std::string> click_listeners() const;
     [[nodiscard]] std::uint64_t click_listener_revision() const noexcept;
+    // WST-56/68: the events that hold extra dialog lines now, for the presentation. The revision changes when a Lua edit
+    // changed the lines; a restore does not change it.
+    [[nodiscard]] std::vector<ExtraText> extra_texts() const;
+    [[nodiscard]] std::uint64_t extra_text_revision() const noexcept;
     // WST-108..110: the story speech queue. `kill_speech` empties it and returns the killed lines in queue order; the caller
     // sends each one's STORY_SPEECH_DONE (a TextNotice of kind speech_done) before it queues anything new. `queue_speech`
     // appends a line when the speech table holds the name (case-insensitive) and returns it; an unknown name queues nothing.
@@ -298,8 +349,18 @@ public:
     [[nodiscard]] std::optional<SpeechLine> queue_speech(Player owner, std::string_view name);
     [[nodiscard]] std::optional<SpeechLine> finish_speech(std::uint64_t line);
     [[nodiscard]] const SpeechQueue& speech() const noexcept;
+    // WST-73: START_MOVIE number `sequence` plays; `finish_movie` is true once, for the movie the story waits for.
+    void start_movie(std::uint64_t sequence);
+    [[nodiscard]] bool finish_movie(std::uint64_t movie);
+    [[nodiscard]] std::uint64_t movie() const noexcept; // 0 when none plays
     // The triggers since the last call, in order.
     [[nodiscard]] std::vector<Triggered> take_triggered();
+    // WST-20: the original runs a reward inside its event, before the event wakes its dependants or arms itself again; here the
+    // host applies the queued rewards later. Between these two calls (they nest) every notice is one that the reward of trigger
+    // `sequence` raises, and only an event that was alive at that trigger or came alive while its reward runs hears it. A reward
+    // whose notices the original sends later (INVADE_PLANET) is not bracketed. No reward runs at a save barrier.
+    void begin_reward(std::uint64_t sequence);
+    void end_reward();
     // The `sequence` of the newest trigger so far: a caller brackets a notice with it to know which triggers it caused.
     [[nodiscard]] std::uint64_t triggered_sequence() const noexcept;
     // The Lua callbacks the triggers since the last call asked for, in trigger order (WST-20 (3)).
@@ -314,8 +375,16 @@ public:
     void set_flag(std::string_view name, std::int64_t value);
     // WST-35: drop the battle's plot list (before a battle starts and when it has ended).
     void clear_battle_plots();
+    // WST-43: a battle that loads empties the retreat list, before the plots hear that it starts.
+    void clear_retreat_blocks();
     // WST-41: a lock a battle's plot set stays in the player's list.
     void set_ability_lock(AbilityTypeLock row);
+    // WST-43: whether the plots keep `player` from reinforcing.
+    [[nodiscard]] bool reinforcement_blocked(Player player) const noexcept;
+    // WST-42/43: takes over what an ended battle's plot changed of the reinforcement blocks and the fog switch.
+    void take_battle_switches(const State& battle);
+    // WST-42: a land battle that loads turns the fog on again, and so does loading a save from the menu.
+    void turn_fog_on();
     [[nodiscard]] bool has_subplot(std::string_view name) const;
     [[nodiscard]] bool has_event(std::string_view subplot, std::string_view event) const;
     // True when any loaded sub-plot, in any state, holds an event of this exact type name (definition-wide: a plot that
@@ -327,7 +396,9 @@ public:
     [[nodiscard]] bool landing_blocked(std::string_view planet, std::optional<std::string_view> object, bool land_on) const;
 
     [[nodiscard]] const State& state() const noexcept;
-    [[nodiscard]] core::Result<void> restore(State state);
+    // The rewards and script calls nobody has taken yet, for a save.
+    [[nodiscard]] Waiting waiting() const;
+    [[nodiscard]] core::Result<void> restore(State state, Waiting waiting = {});
     // Hex digest of the saved state (not the story clock), recomputed only after a change.
     [[nodiscard]] const std::string& digest() const;
     [[nodiscard]] bool started() const noexcept;
@@ -361,5 +432,7 @@ private:
 // True for the event types that need a tactical mode (land_battle_refusal).
 [[nodiscard]] bool tactical_event_type(std::string_view type) noexcept;
 [[nodiscard]] bool tactical_reward_type(std::string_view reward) noexcept;
+// WST-20/43: whether the notices of this reward are sent while it runs. INVADE_PLANET only queues its order: the landing comes later.
+[[nodiscard]] bool reward_tells_at_once(std::string_view reward) noexcept;
 
 } // namespace eawr::sim::galactic::story

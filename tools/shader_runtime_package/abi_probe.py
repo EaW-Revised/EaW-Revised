@@ -15,6 +15,17 @@ from pathlib import Path
 from tools.shader_runtime_package.package import verify
 
 
+# The linker settings of our own programs, as a file's header shows them.
+OWN_LINK_FLAGS = 0x0040 | 0x0020 | 0x0100
+
+
+def pe_link_settings(path: Path) -> tuple[int, int]:
+    """Preferred image base and DllCharacteristics of a PE32+ file."""
+    data = path.read_bytes()
+    optional = struct.unpack_from("<I", data, 0x3c)[0] + 24
+    return struct.unpack_from("<Q", data, optional + 24)[0], struct.unpack_from("<H", data, optional + 70)[0]
+
+
 class Code(c.Structure):
     _fields_ = [("code", c.c_void_p), ("size", c.c_size_t)]
 
@@ -45,10 +56,13 @@ def probe(folder: Path):
     require(os.name == "nt" and c.sizeof(c.c_void_p) == 8, "requires qualified Windows x64")
     folder = folder.resolve()
     verify(folder)
-    # Dependencies are loaded in reviewed order; no PATH or CWD fallback.
-    modules = [c.CDLL(str(folder / name), winmode=0x800) for name in
-               ("libgcc_s_seh-1.dll", "libvkd3d-shader-1.dll", "libspirv-cross-c-shared.dll")]
-    vkd3d, cross = modules[1:]
+    names = ("libvkd3d-shader-1.dll", "libspirv-cross-c-shared.dll")
+    for name in names:
+        base, flags = pe_link_settings(folder / name)
+        require(flags & OWN_LINK_FLAGS == OWN_LINK_FLAGS and base >= 1 << 32,
+                f"{name} is not linked with the settings of our own programs")
+    # No PATH or CWD fallback.
+    vkd3d, cross = [c.CDLL(str(folder / name), winmode=0x800) for name in names]
     uint_pointer, handle_pointer = c.POINTER(c.c_uint), c.POINTER(c.c_void_p)
     major, minor, patch = c.c_uint(), c.c_uint(), c.c_uint()
     version = bind(vkd3d, "vkd3d_shader_get_version", c.c_char_p, uint_pointer, uint_pointer)

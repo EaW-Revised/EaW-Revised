@@ -1,4 +1,5 @@
 #include "../support/temp_dir.hpp"
+#include "../support/process_cpu.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "data_test_support.hpp"
 #include "eawr/data/xml.hpp"
@@ -52,6 +53,64 @@ bool has_code(const std::vector<eawr::core::Diagnostic>& values, const std::stri
     return std::any_of(values.begin(), values.end(), [&](const auto& value) { return value.code == code; });
 }
 
+void long_roster_contract(const bool known) {
+    TempTree tree;
+    const std::size_t slots = known ? 340'000 : 100'000;
+    const std::size_t variants = known ? 200 : 0;
+    std::string xml = R"(<Objects><Squadron Name="U0"><Squadron_Units>)";
+    for (std::size_t i = 0; i < slots; ++i) xml += known ? "U0 " : "Z ";
+    xml += "</Squadron_Units></Squadron>\n";
+    for (std::size_t i = 1; i <= variants; ++i)
+        xml += "<Squadron Name=\"U" + std::to_string(i)
+            + "\"><Variant_Of_Existing_Type>U0</Variant_Of_Existing_Type></Squadron>\n";
+    write(tree.root / "XML/A.xml", xml + "</Objects>");
+    write(tree.root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>A.xml</File></Game_Object_Files>");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    const auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "long roster mounts");
+    if (!mounted) return;
+
+    // #12523: allow ample headroom for slow builders without counting time spent descheduled.
+    const auto start = eawr::testing::process_cpu_ms();
+    const auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(eawr::testing::process_cpu_ms() - start < 5'000, "long roster loads within five CPU seconds");
+#if defined(__linux__)
+    rusage usage{};
+    expect(getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss < 512 * 1024,
+           "long roster stays below 512 MiB peak RSS");
+#endif
+    expect(static_cast<bool>(loaded), "long roster loads");
+    if (!loaded) return;
+    const auto& catalog = loaded.value().catalog;
+    expect(catalog.definitions().size() == variants + 1, "all squadron variants load");
+    const auto flags = catalog.member_flags("U0");
+    expect(flags && flags.value() == eawr::data::TypeMemberFlags{false, known}, "long roster marks only known members");
+    const auto& notes = catalog.member_roster_notes();
+    expect(notes.size() == (known ? 0 : slots), "one note per unknown slot");
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        const auto& note = notes[i];
+        if (note.slot == i && note.name == "Z" && note.owner == "U0" && note.tag == "Squadron_Units") continue;
+        expect(false, "unknown roster notes retain slot order and spelling");
+        break;
+    }
+    if (!known) return;
+
+    // Each inheriting owner gets its own note. An authored list replaces only that variant's slots.
+    const std::array changes{
+        eawr::data::ValueOverride{"U0", "Squadron_Units", {"u0,", "Lost"}},
+        eawr::data::ValueOverride{"U1", "Squadron_Units", {"Other"}}};
+    const auto changed = eawr::data::with_overrides(catalog, changes);
+    expect(static_cast<bool>(changed), "overridden roster loads");
+    if (!changed) return;
+    const auto& inherited = changed.value().member_roster_notes();
+    expect(inherited.size() == variants + 1
+               && inherited[0].owner == "U0" && inherited[0].slot == 1 && inherited[0].name == "Lost"
+               && inherited[1].owner == "U1" && inherited[1].slot == 0 && inherited[1].name == "Other"
+               && inherited[2].owner == "U2" && inherited[2].slot == 1 && inherited[2].name == "Lost"
+               && inherited[2].line == 3 && notes.empty(),
+           "overrides preserve per-owner roster notes and leave the original catalog unchanged");
+}
+
 } // namespace
 
 
@@ -102,6 +161,7 @@ void load_health_contracts() {
         std::string hardpoints_a = "<HardPoints><HardPoint Name=\"HP_A\"><Damage>1</Damage></HardPoint></HardPoints>";
         std::string hardpoints_b = "<HardPoints><HardPoint Name=\"HP_B\"><Damage>2</Damage></HardPoint></HardPoints>";
         std::string objects_a = "<Objects><SpaceUnit Name=\"UNIT_A\"><Tactical_Health>5</Tactical_Health></SpaceUnit></Objects>";
+        std::string objects_b;
         bool drop_hardpoints_b = false;
         bool drop_faction_registry = false;
         bool stray_malformed_file = false;
@@ -114,6 +174,7 @@ void load_health_contracts() {
         write(tree.root / "XML" / "hardpoints-a.xml", variant.hardpoints_a);
         if (!variant.drop_hardpoints_b) write(tree.root / "XML" / "hardpoints-b.xml", variant.hardpoints_b);
         write(tree.root / "XML" / "objects-a.xml", variant.objects_a);
+        if (!variant.objects_b.empty()) write(tree.root / "XML" / "objects-b.xml", variant.objects_b);
         write(tree.root / "XML" / "factions.xml", "<Factions><Faction Name=\"FACTION_A\"/></Factions>");
         write(tree.root / "XML" / "campaigns.xml", "<Campaigns><Campaign Name=\"CAMPAIGN_A\"/></Campaigns>");
         write(tree.root / "XML" / "sfx.xml", "<SFXEvents><SFXEvent Name=\"SFX_A\"/></SFXEvents>");
@@ -254,6 +315,33 @@ void load_health_contracts() {
                "a malformed game-object include is counted and reported but not fatal (the issue's scope is hardpoints)");
     }
     {
+        const auto nested_object = [](const std::string_view name, const int depth) {
+            std::string xml = "<Objects><SpaceUnit Name=\"" + std::string(name) + "\">";
+            for (int level = 2; level < depth; ++level) xml += "<a>";
+            xml += "text";
+            for (int level = 2; level < depth; ++level) xml += "</a>";
+            return xml + "</SpaceUnit></Objects>";
+        };
+        Variant nested;
+        nested.object_registry =
+            "<Game_Object_Files><File>objects-a.xml</File><File>objects-b.xml</File></Game_Object_Files>";
+        const auto check_depths = [&](const int rejected, const int accepted) {
+            nested.objects_a = nested_object("TOO_DEEP", rejected);
+            nested.objects_b = nested_object("NEIGHBOR", accepted);
+            const auto loaded = load(nested, false);
+            expect(loaded && loaded.value().health.include_failed == 1 &&
+                       loaded.value().catalog.find("TOO_DEEP", eawr::data::Category::game_object) == nullptr &&
+                       loaded.value().catalog.find("NEIGHBOR", eawr::data::Category::game_object) != nullptr,
+                   "an over-depth object file is skipped and its following neighbor loads");
+            expect(loaded && std::count_if(loaded.value().notes.begin(), loaded.value().notes.end(), [](const auto& note) {
+                       return note.code == eawr::core::load_note_codes::skipped_xml_file &&
+                              note.file == "data/xml/objects-a.xml";
+                   }) == 1, "an over-depth object file leaves one skipped-file note");
+        };
+        check_depths(257, 256);
+        check_depths(10'002, 255);
+    }
+    {
         Variant wrong_root;
         wrong_root.hardpoint_registry = "<Wrong_Root><File>hardpoints-a.xml</File></Wrong_Root>";
         auto strict = load(wrong_root, true);
@@ -361,6 +449,35 @@ void primary_sfx_repeats_unchanged_contract() {
         "SH-03 without additions the primary registry keeps main's repeated include behavior");
 }
 
+// ML-29 (#1443): names at the debug build's asserted sizes load whole and are named in the load notes.
+void long_name_contracts() {
+    TempTree tree;
+    registries(tree.root);
+    const std::string object_fits(127, 'o'), object_long(128, 'p'), hardpoint_fits(255, 'h'), hardpoint_long(256, 'i');
+    const std::string tag_fits(255, 't'), tag_long(256, 'u');
+    write(tree.root / "XML" / "objects-a.xml", "<Objects><SpaceUnit Name=\"" + object_fits + "\"><" + tag_fits + ">1</" + tag_fits
+        + "></SpaceUnit><SpaceUnit Name=\"" + object_long + "\"/><SpaceUnit Name=\"TAGGED\"><" + tag_long + ">1</" + tag_long
+        + "></SpaceUnit></Objects>");
+    write(tree.root / "XML" / "objects-b.xml", "<Objects/>");
+    write(tree.root / "XML" / "hardpoints.xml", "<HardPoints><HardPoint Name=\"" + hardpoint_fits + "\"/><HardPoint Name=\""
+        + hardpoint_long + "\"/></HardPoints>");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "ML-29 long name fixture mounts");
+    if (!filesystem) return;
+    auto loaded = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    expect(loaded && loaded.value().catalog.find(object_long) && loaded.value().catalog.find(hardpoint_long),
+           "ML-29: a name past the original size still loads whole");
+    if (!loaded) return;
+    std::vector<std::string> noted;
+    for (const auto& note : loaded.value().notes)
+        if (note.code == eawr::core::load_note_codes::long_name) noted.push_back(note.object + ":" + note.tag);
+    std::sort(noted.begin(), noted.end());
+    std::vector<std::string> wanted{object_long + ":Name", "TAGGED:tag", hardpoint_long + ":Name"};
+    std::sort(wanted.begin(), wanted.end());
+    expect(noted == wanted, "ML-29: 128 object, 256 hardpoint and 256 tag bytes are noted; one byte less is not");
+}
+
 void additive_sfx_contracts() {
     TempTree tree;
     registries(tree.root);
@@ -454,13 +571,221 @@ void shadowed_definitions_contract() {
         "empty override and effective catalog match independent load");
 }
 
+// The registry rules of docs/behaviour/xml-registry-edge-cases.md that no other case pins (#798, #799).
+void registry_rule_contracts() {
+    const auto load = [](const TempTree& tree, const bool mod) {
+        std::vector<eawr::vfs::MountSpec> mounts;
+        if (mod) mounts.push_back({"mod", tree.mod_root, "data", {}});
+        mounts.push_back({"base", tree.root, "data", {}});
+        auto filesystem = eawr::vfs::Vfs::mount(mounts);
+        expect(static_cast<bool>(filesystem), "registry rule fixture mounts");
+        return eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    };
+    const auto unit = [](const std::string& name, const std::string& base, const std::string& value) {
+        return "<SpaceUnit Name=\"" + name + "\">"
+            + (base.empty() ? std::string{} : "<Variant_Of_Existing_Type>" + base + "</Variant_Of_Existing_Type>")
+            + (value.empty() ? std::string{} : "<ReplaceTag>" + value + "</ReplaceTag>") + "</SpaceUnit>";
+    };
+
+    // Duplicate-name diagnostics come out by folded name, whatever order the names were registered in.
+    {
+        const std::vector<std::string> sorted{"alpha", "Bravo", "charlie", "Delta", "echo", "Foxtrot", "golf", "Hotel", "india",
+            "Juliett", "kilo", "Lima", "mike"};
+        for (const bool reversed : {false, true}) {
+            auto names = sorted;
+            if (reversed) std::reverse(names.begin(), names.end());
+            std::string objects;
+            for (const auto& name : names) objects += unit(name, "", "");
+            TempTree tree;
+            registries(tree.root);
+            write(tree.root / "XML" / "objects-a.xml", "<Objects>" + objects + "</Objects>");
+            write(tree.root / "XML" / "objects-b.xml", "<Objects>" + objects + "</Objects>");
+            const auto loaded = load(tree, false);
+            std::vector<std::string> reported;
+            if (loaded) {
+                for (const auto& row : loaded.value().diagnostics) {
+                    if (row.code != eawr::data::diagnostic_codes::duplicate_id) continue;
+                    const auto first = row.message.find('\'') + 1;
+                    reported.push_back(row.message.substr(first, row.message.find('\'', first) - first));
+                }
+            }
+            expect(reported == sorted, reversed ? "duplicate names registered in reverse are reported by name"
+                                                : "duplicate names are reported by name");
+        }
+    }
+
+    // C-04 and the base of a variant whose base name is defined twice.
+    {
+        TempTree tree;
+        registries(tree.root);
+        write(tree.root / "XML" / "objects-a.xml", "<Objects>" + unit("Probe_Cedar", "", "weaker")
+            + unit("Probe_Oak", "", "first") + unit("Probe_Oak", "", "second") + unit("Probe_Oak_Variant", "Probe_Oak", "") + "</Objects>");
+        write(tree.root / "XML" / "objects-b.xml", "<Objects/>");
+        write(tree.mod_root / "XML" / "GameObjectFiles.xml",
+            "<Game_Object_Files><File>objects-a.xml</File><File>mod-objects.xml</File></Game_Object_Files>");
+        write(tree.mod_root / "XML" / "mod-objects.xml", "<Objects>" + unit("Probe_Cedar", "Probe_Cedar", "stronger") + "</Objects>");
+        const auto loaded = load(tree, true);
+        expect(static_cast<bool>(loaded), "self-base fixture loads");
+        if (loaded) {
+            const auto& catalog = loaded.value().catalog;
+            const auto cycle = [&](const std::string& name) {
+                const auto resolved = catalog.resolve(name);
+                return !resolved && resolved.error().code == eawr::data::diagnostic_codes::variant_cycle
+                    && resolved.error().message.find(name + " -> " + name) != std::string::npos;
+            };
+            expect(catalog.find_all("Probe_Cedar").size() == 2 && cycle("Probe_Cedar"),
+                "C-04: a weaker layer's definition never becomes the base of a stronger self-base");
+            const auto variant = catalog.resolve("Probe_Oak_Variant");
+            const auto* inherited = variant ? variant.value().value("ReplaceTag") : nullptr;
+            expect(inherited && inherited->value.raw_text == "first", "a variant of a name defined twice inherits from the first");
+        }
+    }
+
+    // R-07, R-10, C-06: each include keeps its own outcome, and a variant with an absent base is no include failure.
+    {
+        TempTree tree;
+        registries(tree.root);
+        write(tree.root / "XML" / "GameObjectFiles.xml", "<Game_Object_Files><File>objects-a.xml</File><File>absent.xml</File>"
+            "<File>broken.xml</File><File>objects-b.xml</File></Game_Object_Files>");
+        write(tree.root / "XML" / "objects-a.xml", "<Objects>" + unit("Before", "", "") + "</Objects>");
+        write(tree.root / "XML" / "broken.xml", "<Objects><SpaceUnit Name=\"Broken\"></Objects>");
+        write(tree.root / "XML" / "objects-b.xml", "<Objects>" + unit("After", "Nowhere", "") + "</Objects>");
+        const auto loaded = load(tree, false);
+        expect(static_cast<bool>(loaded), "include outcome fixture loads");
+        if (loaded) {
+            const auto& catalog = loaded.value().catalog;
+            std::vector<std::string> outcomes;
+            for (const auto& file : catalog.registry_files()) {
+                if (file.registry_path == "data/xml/gameobjectfiles.xml") outcomes.push_back(file.outcome);
+            }
+            expect(outcomes == std::vector<std::string>{"loaded", "missing", "parse_error", "loaded"},
+                "every include records its own outcome, in registry order");
+            const auto after = catalog.resolve("After");
+            expect(catalog.find("Before") && catalog.find("After") && !after
+                    && after.error().code == eawr::data::diagnostic_codes::variant_missing_base,
+                "the files around the failed includes load, and an absent base is its own failure");
+        }
+    }
+}
+
+// DEV-6 in a mod chain: the layer names are the ones vfs::resolve_manifest_chain gives (`mod`, `mod-parent-N`).
+void parent_mod_rank_contract() {
+    TempTree tree;
+    // One object file per layer, and the stock files stand first in the winning registry.
+    const std::array<std::string_view, 5> layers{"mod", "mod-parent-1", "mod-parent-2", "expansion", "base"};
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto layer : layers) mounts.push_back({std::string(layer), tree.mod_root / layer, "data", {}});
+    registries(tree.mod_root / "base");
+    write(tree.mod_root / "mod" / "XML" / "GameObjectFiles.xml",
+          "<Game_Object_Files><File>base.xml</File><File>expansion.xml</File><File>mod-parent-2.xml</File>"
+          "<File>mod-parent-1.xml</File><File>mod.xml</File></Game_Object_Files>");
+    // Object LEVEL_n is defined by layer n and by every weaker layer.
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        std::string objects = "<Objects>";
+        for (std::size_t level = 0; level <= layer; ++level)
+            objects += "<SpaceUnit Name=\"LEVEL_" + std::to_string(level) + "\"><Text_ID>" + std::string(layers[layer])
+                + "</Text_ID></SpaceUnit>";
+        write(tree.mod_root / layers[layer] / "XML" / (std::string(layers[layer]) + ".xml"), objects + "</Objects>");
+    }
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "mod chain fixture mounts");
+    if (!mounted) return;
+    auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(loaded), "mod chain fixture loads");
+    if (!loaded) return;
+    for (std::size_t level = 0; level < layers.size(); ++level) {
+        const auto name = "LEVEL_" + std::to_string(level);
+        const auto all = loaded.value().catalog.find_all(name);
+        bool ordered = all.size() == layers.size() - level;
+        for (std::size_t at = 0; ordered && at < all.size(); ++at) ordered = all[at]->root.source.layer_id == layers[level + at];
+        const auto* winner = loaded.value().catalog.find(name);
+        expect(ordered && winner != nullptr && winner->root.source.layer_id == layers[level],
+               name + ": the mod wins, then its parents from nearest to farthest, then expansion and base");
+    }
+}
+
+// ML-18: hardpoint files are read by ascending CRC-32 of the name as authored, and the last definition read wins.
+void hardpoint_file_order_contract() {
+    // Keys: HP_Bravo_Two 6a265837, HP_Fighters 7c43085d, hp_frigates 8655b318, Sub\Bravo_Two b6ed77f3. Folding the case,
+    // adding the data path or dropping the extension turns the first pair around; folding the slash turns the second.
+    TempTree tree;
+    registries(tree.root);
+    write(tree.root / "XML" / "HardpointDataFiles.xml",
+          "<Hard_Point_Files>\n<File>Sub\\Bravo_Two.xml</File>\n<File>absent.xml</File>\n<File> hp_frigates.xml </File>\n"
+          "<File>HP_Fighters.xml</File>\n<File>absent.xml</File>\n<File>HP_Bravo_Two.xml</File>\n"
+          "<File>HP_Fighters.xml</File>\n</Hard_Point_Files>");
+    const auto file = [&](const std::filesystem::path& name, const std::string& hardpoint, const std::string& damage) {
+        write(tree.root / "XML" / name, "<HardPoints><HardPoint Name=\"" + hardpoint + "\"><Damage>" + damage + "</Damage></HardPoint></HardPoints>");
+    };
+    file("HP_Bravo_Two.xml", "HP_PAIR_1", "bravo");
+    file("HP_Fighters.xml", "hp_pair_1", "fighters");
+    file("hp_frigates.xml", "HP_PAIR_2", "frigates");
+    file(std::filesystem::path("Sub") / "Bravo_Two.xml", "HP_PAIR_2", "sub");
+    // The control: a game-object list keeps its own order, and there the first definition wins.
+    write(tree.root / "XML" / "GameObjectFiles.xml",
+          "<Game_Object_Files><File>HP_Fighters_Objects.xml</File><File>HP_Bravo_Two_Objects.xml</File></Game_Object_Files>");
+    write(tree.root / "XML" / "HP_Fighters_Objects.xml", "<Objects><SpaceUnit Name=\"SHIP\"><Text_ID>first</Text_ID></SpaceUnit></Objects>");
+    write(tree.root / "XML" / "HP_Bravo_Two_Objects.xml", "<Objects><SpaceUnit Name=\"SHIP\"><Text_ID>second</Text_ID></SpaceUnit></Objects>");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "hardpoint order fixture mounts");
+    if (!mounted) return;
+    auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(loaded), "hardpoint order fixture loads");
+    if (!loaded) return;
+    const auto& catalog = loaded.value().catalog;
+    std::string order;
+    for (const auto& entry : catalog.registry_files())
+        if (entry.category == eawr::data::Category::hardpoint && entry.loaded) order += entry.included_path + " ";
+    expect(order == "data/xml/HP_Bravo_Two.xml data/xml/HP_Fighters.xml data/xml/hp_frigates.xml data/xml/Sub/Bravo_Two.xml ",
+           "ML-18: hardpoint files are read in key order and a repeated entry is read once: " + order);
+    const auto damage = [&](const std::string& name) {
+        const auto* found = catalog.find(name, eawr::data::Category::hardpoint);
+        return found && !found->root.children.empty() ? found->root.children[0].raw_text : std::string{"?"};
+    };
+    expect(damage("HP_PAIR_1") == "fighters" && damage("HP_PAIR_2") == "sub", "ML-18: the hardpoint read last wins");
+    const auto* ship = catalog.find("SHIP");
+    expect(ship && ship->root.children[0].raw_text == "first", "a game-object list keeps its order and its first definition");
+
+    std::size_t missing = 0;
+    std::size_t missing_line = 0;
+    std::string hardpoint_note;
+    std::string ship_note;
+    for (const auto& note : loaded.value().notes) {
+        if (note.code == eawr::core::load_note_codes::missing_include && note.authored_value == "absent.xml") {
+            ++missing;
+            missing_line = note.line.value_or(0);
+        }
+        if (note.code != eawr::core::load_note_codes::duplicate_object_name) continue;
+        if (note.object == "SHIP") ship_note = note.effective_value;
+        if (note.object == "HP_PAIR_2") hardpoint_note = note.effective_value;
+    }
+    expect(missing == 1 && missing_line == 6, "a missing file listed twice leaves one note, for the later entry");
+    expect(hardpoint_note.ends_with("last registered") && ship_note.ends_with("first registered"),
+           "the duplicate note names the definition that wins");
+    std::size_t last = 0;
+    std::size_t first = 0;
+    for (const auto& row : loaded.value().diagnostics) {
+        if (row.code != eawr::data::diagnostic_codes::duplicate_id) continue;
+        last += row.message.ends_with("last registered one") ? 1U : 0U;
+        first += row.message.ends_with("first registered one") ? 1U : 0U;
+    }
+    expect(last == 2 && first == 1, "the duplicate warning names the definition that wins");
+}
+
 void run_contracts() {
+    long_roster_contract(true);
+    long_roster_contract(false);
+    registry_rule_contracts();
     shadowed_definitions_contract();
+    parent_mod_rank_contract();
     primary_sfx_repeats_unchanged_contract();
     additive_sfx_contracts();
+    long_name_contracts();
     locale_contracts();
     object_class_contracts();
     load_health_contracts();
+    hardpoint_file_order_contract();
     TempTree tree;
     registries(tree.root);
     write(tree.root / "XML" / "objects-a.xml", R"xml(<Objects>
@@ -485,7 +810,7 @@ void run_contracts() {
   <Nested mode="top"><Leaf><Deep>top</Deep></Leaf></Nested><TopOnly>new</TopOnly>
 </SpaceUnit>
 <SpaceUnit Name="MISSING"><Variant_Of_Existing_Type>NO_BASE</Variant_Of_Existing_Type></SpaceUnit>
-<SpaceUnit Name="CYCLE_A"><Variant_Of_Existing_Type>CYCLE_B</Variant_Of_Existing_Type></SpaceUnit>
+<SpaceUnit Name="CYCLE_A"><Variant_Of_Existing_Type>CYCLE_B</Variant_Of_Existing_Type><ReplaceTag>cycle-a</ReplaceTag></SpaceUnit>
 <SpaceUnit Name="CYCLE_B"><Variant_Of_Existing_Type>cycle_a</Variant_Of_Existing_Type></SpaceUnit>
 <SpaceUnit Name="DUP"><ReplaceTag>first</ReplaceTag></SpaceUnit>
 <SpaceUnit Name="DUP_FIRST"><ReplaceTag>base-first-in-registry</ReplaceTag></SpaceUnit>

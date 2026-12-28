@@ -152,7 +152,7 @@ ProgramFixture program_fixture() {
     record(68U, group, (5U << 16U) | 2U, 2U, struct_type, 0U);
     Bytes program = words({version, ((static_cast<std::uint32_t>(table.size() / 4U) + 1U) << 16U) | 0xfffeU, 0x42415443U});
     const auto table_offset = program.size(); padded(program, table);
-    padded(program, words({0x0200001fU, 0x8002000fU, 0xe00f0003U, // unknown usage 15, index 2, output register 3
+    padded(program, words({0x0200001fU, 0x8002000dU, 0xe00f0003U, // usage 13, index 2, output register 3
         0x05000051U, 0xa00f0000U, 0x0000ffffU, 0U, 0U, 0U, // END-shaped immediate is not a boundary
         0x0003fffeU, 0x53455250U, 0x46580201U, 0x0000ffffU, // framed preshader; END inside comment
         0x0000ffffU}));
@@ -186,9 +186,17 @@ void program_contracts() {
     const auto& group = p.constant_types[p.constants[2].type];
     expect(group.elements == 2U && group.members.size() == 1U && group.members[0].name == "OwnedMember" &&
            group.members[0].type == p.constants[0].type, "flat constant struct/array graph shares its member type");
-    expect(p.declarations.size() == 1U && p.declarations[0].usage == 15U && p.declarations[0].usage_index == 2U &&
+    expect(p.declarations.size() == 1U && p.declarations[0].usage == 13U && p.declarations[0].usage_index == 2U &&
            p.declarations[0].register_type == 6U && p.declarations[0].register_index == 3U,
-           "unknown shader semantic is retained with register and semantic indices");
+           "the last shader semantic is retained with register and semantic indices");
+    for (std::uint32_t usage = 0U; usage < 16U; ++usage) {
+        const auto declared = words({0xfffe0200U, 0x0200001fU, 0x80000000U | usage, 0x900f0000U, 0xffffU});
+        const auto result = read_shader_program(declared);
+        if (usage <= 13U) expect(result && result.value().declarations.size() == 1U && result.value().declarations[0].usage == usage,
+                                 "every named declaration usage is accepted");
+        else expect(!result && result.error().code == diagnostic_codes::unsupported && result.error().column,
+                    "a declaration usage without a name is refused with its place");
+    }
     const auto legacy = words({0xfffe0101U, 81U, 0xa00f0000U, 0x0000ffffU, 0U, 0U, 0U, 0x0000ffffU});
     expect(bool(read_shader_program(legacy)), "model-one immediate END-shaped operand does not end a shader");
     expect(bool(read_shader_program(words({0xffff0101U, 67U, 0xb00f0000U, 0xb0e40001U, 0xffffU}))),

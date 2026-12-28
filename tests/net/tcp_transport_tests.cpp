@@ -28,7 +28,9 @@ using Clock = std::chrono::steady_clock;
 void require(bool value, const char* message) {
     if (!value) eawr::testing::require(value, message);
 }
-template<class F> void until(F predicate, std::chrono::milliseconds timeout = 3000ms) {
+// The limit only ends a hang. Both ends are pumped on this thread, so a loaded host stretches every wait; what a case
+// checks about time is in its own assertions.
+template<class F> void until(F predicate, std::chrono::milliseconds timeout = 30'000ms) {
     const auto deadline = Clock::now() + timeout;
     while (!predicate()) {
         require(Clock::now() < deadline, "Timed out waiting for transport");
@@ -38,9 +40,24 @@ template<class F> void until(F predicate, std::chrono::milliseconds timeout = 30
 TcpOptions options() {
     TcpOptions result;
     result.build_identity = "tcp-test-build";
-    result.keepalive = 20ms; result.timeout = 1000ms;
-    return result;
+    result.keepalive = 20ms; // the idle timeout stays the shipped 10 s: a link is judged before it is read, so a pause of this
+    return result;           // thread as long as the timeout closes a healthy link
 }
+// For the cases about the idle timeout itself.
+TcpOptions short_timeout() { auto result = options(); result.timeout = 1000ms; return result; }
+// Called once per round. Says whether this thread itself was held for `limit` between two rounds: a link that closes after
+// that shows a busy host and nothing about the transport, so the case starts again.
+struct HeldUp {
+    std::chrono::milliseconds limit;
+    Clock::time_point last = Clock::now();
+    bool seen = false;
+    bool operator()() {
+        const auto now = Clock::now();
+        seen = seen || now - last >= limit; last = now;
+        return seen;
+    }
+};
+constexpr unsigned timing_attempts = 10;
 struct Pair {
     std::unique_ptr<TcpTransport> host, client;
     Pair(TcpOptions a = options(), TcpOptions b = options()) {
@@ -71,7 +88,7 @@ void frames() {
             ++received;
         }
         return received == expected.size() && !pair.host->has_pending_output();
-    }, 5000ms);
+    });
 }
 void roundtrip() {
     Pair pair; pair.open();
@@ -173,21 +190,28 @@ void crossing_probe_close() {
     }
 }
 void lifecycle() {
-    Pair pair; pair.open();
-    const auto idle_until = Clock::now() + 2200ms;
-    until([&] {
-        require(!pair.host->poll() && !pair.client->poll(), "Keepalive is transport-local");
-        require(pair.host->link(1) == LinkState::open && pair.client->link(0) == LinkState::open, "Keepalive retains idle link beyond timeout");
-        return Clock::now() >= idle_until;
-    });
-    pair.client->close();
-    until([&] { (void)pair.client->poll(); (void)pair.host->poll(); return pair.host->link(1) == LinkState::closed; });
-    require(!pair.host->diagnostic(), "Clean close is not a connection error");
+    for (unsigned attempt = 1;; ++attempt) {
+        Pair pair(short_timeout(), short_timeout()); pair.open();
+        const auto idle_until = Clock::now() + 2200ms;
+        HeldUp held{500ms}; bool open = true;
+        until([&] {
+            require(!pair.host->poll() && !pair.client->poll(), "Keepalive is transport-local");
+            const bool excused = held() && attempt < timing_attempts;
+            open = pair.host->link(1) == LinkState::open && pair.client->link(0) == LinkState::open;
+            require(open || excused, "Keepalive retains idle link beyond timeout");
+            return !open || Clock::now() >= idle_until;
+        });
+        if (!open) continue;
+        pair.client->close();
+        until([&] { (void)pair.client->poll(); (void)pair.host->poll(); return pair.host->link(1) == LinkState::closed; });
+        require(!pair.host->diagnostic(), "Clean close is not a connection error");
+        break;
+    }
     Pair killed; killed.open(); killed.client.reset();
-    until([&] { (void)killed.host->poll(); return killed.host->link(1) == LinkState::closed; }, 1500ms);
-    Pair stalled; stalled.open();
+    until([&] { (void)killed.host->poll(); return killed.host->link(1) == LinkState::closed; });
+    Pair stalled(short_timeout(), short_timeout()); stalled.open();
     // Stop pumping the client, modelling a hung peer that leaves TCP established.
-    until([&] { (void)stalled.host->poll(); return stalled.host->link(1) == LinkState::closed; }, 1500ms);
+    until([&] { (void)stalled.host->poll(); return stalled.host->link(1) == LinkState::closed; }, 9000ms); // sooner than the shipped 10 s
     require(stalled.host->diagnostic() && stalled.host->diagnostic()->code == "EAWR-NET-0207", "Idle peer produces timeout diagnostic");
     Pair ordered; ordered.open();
     require(static_cast<bool>(ordered.client->send(0, { })), "Queue empty before clean close");
@@ -251,12 +275,15 @@ void unread_close() {
     require(!pair.host->diagnostic() && !pair.client->diagnostic(), "Unread incoming traffic does not reset clean close");
 }
 void host_lifecycle() {
-    auto config = options(); config.timeout = 100ms; config.handshake_timeout = 200ms;
+    auto brief = options(); brief.timeout = 100ms; brief.handshake_timeout = 200ms;
+    auto waiting = TcpTransport::host("127.0.0.1", 0, brief);
+    require(static_cast<bool>(waiting), "Waiting listener");
+    const auto wait_until = Clock::now() + 350ms;
+    until([&] { (void)waiting.value()->poll(); return Clock::now() >= wait_until; });
+    require(waiting.value()->link(1) == LinkState::connecting && !waiting.value()->diagnostic(), "Listen phase is not timed out");
+    const auto config = options(); // the attempts below are not about time
     auto result = TcpTransport::host("127.0.0.1", 0, config);
     require(static_cast<bool>(result), "Persistent listener"); auto host = std::move(result).value();
-    const auto wait_until = Clock::now() + 350ms;
-    until([&] { (void)host->poll(); return Clock::now() >= wait_until; });
-    require(host->link(1) == LinkState::connecting && !host->diagnostic(), "Listen phase is not timed out");
     auto wrong = config; wrong.build_identity += "-wrong";
     auto bad_result = TcpTransport::connect("127.0.0.1", host->port(), wrong);
     require(static_cast<bool>(bad_result), "Wrong-build connector"); auto bad = std::move(bad_result).value();
@@ -338,17 +365,24 @@ void fixed_port_rehost() {
 void slow_frame() {
     auto config = options(); config.max_frame_size = 2 * 1024 * 1024; config.queue_bytes = 4 * 1024 * 1024;
     config.timeout = 500ms;
-    Pair pair(config, config); pair.open();
     const Bytes expected(config.max_frame_size, 99);
-    require(static_cast<bool>(pair.host->send(1, expected)), "Queue slow large frame");
-    const auto start = Clock::now(); std::optional<Received> frame;
-    until([&] {
-        (void)pair.host->poll(); frame = pair.client->poll();
-        require(pair.host->link(1) == LinkState::open && pair.client->link(0) == LinkState::open, "Partial bytes count as liveness");
-        if (!frame) std::this_thread::sleep_for(100ms);
-        return frame.has_value();
-    }, 5000ms);
-    require(Clock::now() - start > config.timeout && frame->frame == expected, "Slow whole frame arrives beyond idle timeout");
+    for (unsigned attempt = 1;; ++attempt) {
+        Pair pair(config, config); pair.open();
+        require(static_cast<bool>(pair.host->send(1, expected)), "Queue slow large frame");
+        const auto start = Clock::now(); std::optional<Received> frame;
+        HeldUp held{config.timeout / 2}; bool open = true;
+        until([&] {
+            (void)pair.host->poll(); frame = pair.client->poll();
+            const bool excused = held() && attempt < timing_attempts;
+            open = pair.host->link(1) == LinkState::open && pair.client->link(0) == LinkState::open;
+            require(open || excused, "Partial bytes count as liveness");
+            if (open && !frame) std::this_thread::sleep_for(100ms);
+            return !open || frame.has_value();
+        });
+        if (!open) continue;
+        require(Clock::now() - start > config.timeout && frame->frame == expected, "Slow whole frame arrives beyond idle timeout");
+        return;
+    }
 }
 void invalid_options() {
     require(!TcpTransport::host("127.0.0.1", 0), "Build identity is required");
@@ -586,7 +620,7 @@ void prefix(Bytes bytes, std::uint32_t length) {
 }
 void authenticated_repair() {
     for (const auto injected : {std::uint8_t{58}, std::uint8_t{48}}) {
-        auto config = options(); config.handshake_timeout = 100ms;
+        const auto config = options();
         Pair pair(config, config); pair.open();
         pair.client->cancel();
         until([&] { (void)pair.host->poll(); return pair.host->link(1) == LinkState::closed; });
@@ -725,6 +759,40 @@ void staging_capacity_roster() {
     until([&] { pump(); (void)late->poll(); return late->diagnostic().has_value(); });
     require(late->diagnostic()->code == "EAWR-NET-1305" && !host->diagnostic(), "Late join is named and cannot alter the running roster");
 }
+// A bare socket that completes the hello of a joining player and stops there: verified by the host, not yet seated. With `read` false
+// the host has not looked at its sockets since: the hello waits there unread.
+socket::Handle hello_only(TcpTransport& host, const TcpOptions& config, const bool read = true) {
+    const auto raw = socket::connect("127.0.0.1", host.port());
+    require(raw != socket::invalid, "Queue a connection racing Start");
+    until([&] { return socket::connected(raw) == socket::Status::ready; });
+    const auto word = [](Bytes& bytes, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    Bytes hello{static_cast<std::uint8_t>(TcpMessage::hello), 'E', 'A', 'W', 'R'};
+    word(hello, config.protocol_version);
+    word(hello, static_cast<std::uint32_t>(config.build_identity.size()));
+    hello.insert(hello.end(), config.build_identity.begin(), config.build_identity.end());
+    word(hello, config.max_frame_size); hello.push_back(1); // the joining role
+    word(hello, 2); word(hello, 1); // lobby bootstrap: own capacity, staging mode
+    Bytes wire; word(wire, static_cast<std::uint32_t>(hello.size())); wire.insert(wire.end(), hello.begin(), hello.end());
+    std::size_t written{};
+    until([&] { written += socket::write(raw, std::span(wire).subspan(written)).count; if (read) (void)host.poll(); return written == wire.size(); });
+    if (!read) return raw;
+    // The host sends its accept only after it verified this hello.
+    Bytes received;
+    until([&] {
+        (void)host.poll();
+        std::array<std::uint8_t, 256> part{};
+        const auto got = socket::read(raw, part); received.insert(received.end(), part.begin(), part.begin() + static_cast<std::ptrdiff_t>(got.count));
+        for (std::size_t at = 0; at + 5 <= received.size();) {
+            const auto size = static_cast<std::size_t>(received[at]) | static_cast<std::size_t>(received[at + 1]) << 8U;
+            if (received[at + 4] == static_cast<std::uint8_t>(TcpMessage::accept)) return true;
+            at += 4 + size;
+        }
+        return false;
+    });
+    return raw;
+}
 void staging_refill_and_join_race() {
     auto config = options(); config.peers = 9; config.staging_capacity = true;
     auto guest = options(); guest.staging_capacity = true;
@@ -740,18 +808,44 @@ void staging_refill_and_join_race() {
     require(bool(replacement), "Dial an available staging row"); auto refill = std::move(replacement).value();
     until([&] { (void)pair.host->poll(); (void)refill->poll(); return pair.host->link(1) == LinkState::open && refill->link(0) == LinkState::open; });
     require(refill->self() == 1 && pair.host->edge_identity(1) != old_identity, "Refill reuses the released index with a fresh verified identity");
-    const auto raw = socket::connect("127.0.0.1", pair.host->port());
-    require(raw != socket::invalid, "Queue a connection racing Start");
-    until([&] { return socket::connected(raw) == socket::Status::ready; });
+    const auto raw = hello_only(*pair.host, guest);
     auto raced = pair.host->lock_staging_roster(3U);
     require(!raced && raced.error().code == "EAWR-NET-1774", "An in-flight admission prevents Start without freezing the room");
     socket::close(raw); (void)pair.host->poll();
+    const auto unread = hello_only(*pair.host, guest, false);
+    raced = pair.host->lock_staging_roster(3U);
+    require(!raced && raced.error().code == "EAWR-NET-1774", "A hello that arrived since the last poll holds Start too");
+    socket::close(unread); (void)pair.host->poll();
     auto joining = TcpTransport::connect("127.0.0.1", pair.host->port(), guest);
     require(bool(joining), "Retry the aborted join"); auto next = std::move(joining).value();
     until([&] { (void)pair.host->poll(); (void)refill->poll(); (void)next->poll(); return pair.host->link(2) == LinkState::open && next->link(0) == LinkState::open; });
+    // #4545: a connection that never said hello (a port scan, a stale client) does not hold Start.
+    struct Stray { socket::Handle handle; ~Stray() { socket::close(handle); } } stray{socket::connect("127.0.0.1", pair.host->port())};
+    require(stray.handle != socket::invalid, "Open a silent connection");
+    until([&] { return socket::connected(stray.handle) == socket::Status::ready; });
     auto frozen = pair.host->lock_staging_roster(7U);
-    require(bool(frozen), "The fresh admitted revision can freeze after the join race");
+    require(bool(frozen), "The fresh admitted revision can freeze after the join race, past a silent connection");
     until([&] { (void)pair.host->poll(); (void)refill->poll(); (void)next->poll(); return pair.host->staging_mesh_ready() && refill->staging_mesh_ready() && next->staging_mesh_ready(); });
+}
+// #3568: without the OS random generator the host hands out no pair secrets and the room ends by name.
+void pair_secret_source_failure() {
+    auto config = options(); config.peers = 9; config.staging_capacity = true;
+    config.pair_secret_source = [] {
+        eawr::core::Diagnostic failed; failed.code = "EAWR-TEST-RANDOM"; failed.message = "injected";
+        return eawr::core::Result<RejoinNonce>::failure(std::move(failed));
+    };
+    auto hosted = TcpTransport::host("127.0.0.1", 0, config);
+    require(bool(hosted), "Create the host without a random source"); auto host = std::move(hosted).value();
+    auto guest = options(); guest.staging_capacity = true;
+    auto a = TcpTransport::connect("127.0.0.1", host->port(), guest), b = TcpTransport::connect("127.0.0.1", host->port(), guest);
+    require(bool(a) && bool(b), "Create two guests"); auto left = std::move(a).value(); auto right = std::move(b).value();
+    const auto pump = [&] { (void)host->poll(); (void)left->poll(); (void)right->poll(); };
+    until([&] { pump(); return host->link(1) == LinkState::open && host->link(2) == LinkState::open; });
+    const auto frozen = host->lock_staging_roster(7U);
+    require(!frozen && frozen.error().code == "EAWR-NET-1308", "Start is refused by name when no pair secret can be made");
+    require(host->diagnostic() && host->diagnostic()->code == "EAWR-NET-1308" && !host->staging_mesh_ready(), "The host transport has failed");
+    until([&] { pump(); return left->diagnostic().has_value() && right->diagnostic().has_value(); });
+    require(!left->staging_mesh_ready() && !right->staging_mesh_ready(), "No guest received a roster with a missing secret");
 }
 void staging_freeze_departure_and_bootstrap() {
     auto config = options(); config.peers = 9; config.staging_capacity = true;
@@ -950,7 +1044,7 @@ void staged_gap_freeze_after_departure_before_start() {
 }
 int main() {
     try {
-        staging_capacity_roster(); staging_refill_and_join_race(); staging_freeze_departure_and_bootstrap();
+        staging_capacity_roster(); pair_secret_source_failure(); staging_refill_and_join_race(); staging_freeze_departure_and_bootstrap();
         staged_mesh_repair_with_gap(); staged_two_human_room_repair(); staged_start_join_gate_and_departure_before_start(); staged_gap_freeze_after_departure_before_start();
         authenticated_repair(); close_unproved_repair(); repair_retry();
         join_endpoints(); resolved_loopback(); resolution_errors(); text_contracts(); open_probe_refusals(); stale_probe_echoes(); frames(); roundtrip(); link_measurement(); probe_under_backpressure(); crossing_probe_close(); mismatch(false); mismatch(true); lifecycle(); backpressure(); receive_capacity();

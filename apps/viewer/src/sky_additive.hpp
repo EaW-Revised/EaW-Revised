@@ -88,13 +88,18 @@ void fragment() {
 
 // The program of a MeshAdditive-family scene route (meshadditive,
 // meshadditive2x, meshadditive_vcolor); empty for any other route.
-[[nodiscard]] inline std::string additive_sky_program(const space::SceneRoute route) {
+// `one_sided` leaves the back of a surface out (SceneSurface::one_sided).
+[[nodiscard]] inline std::string additive_sky_program(const space::SceneRoute route, const bool one_sided = false) {
+    std::string program;
     switch (route) {
-    case space::SceneRoute::meshadditive: return std::string(meshadditive_sky_shader);
-    case space::SceneRoute::meshadditive2x: return meshadditive2x_sky_shader();
-    case space::SceneRoute::meshadditive_vcolor: return meshadditive_vcolor_sky_shader();
-    default: return {};
+    case space::SceneRoute::meshadditive: program = std::string(meshadditive_sky_shader); break;
+    case space::SceneRoute::meshadditive2x: program = meshadditive2x_sky_shader(); break;
+    case space::SceneRoute::meshadditive_vcolor: program = meshadditive_vcolor_sky_shader(); break;
+    default: return program;
     }
+    constexpr std::string_view both = "cull_disabled", front = "cull_back";
+    if (const auto at = program.find(both); one_sided && at != std::string::npos) program.replace(at, both.size(), front);
+    return program;
 }
 
 [[nodiscard]] inline bool is_additive_sky_route(const space::SceneRoute route) noexcept {

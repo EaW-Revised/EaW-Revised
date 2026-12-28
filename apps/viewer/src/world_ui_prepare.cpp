@@ -1,4 +1,5 @@
 #include "world_ui_view.hpp"
+#include "healing_blob_admission.hpp"
 #include "land_hardpoint_ui.hpp"
 #include "menu_timeline.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -6,6 +7,7 @@
 
 #include "ui/theme_builder.hpp"
 
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/battle/start.hpp"
@@ -97,33 +99,36 @@ namespace {
 }
 } // namespace
 
-// The two files a standalone texture stem can name, in the order standalone() prefers them.
-static std::array<std::string, 2> standalone_paths(const std::string& stem) {
-    return {"data/art/textures/" + stem + ".dds", "data/art/textures/" + stem + ".tga"};
-}
-
-Ref<ImageTexture> WorldUiView::standalone(const vfs::Vfs& filesystem, const std::string& stem) {
-    for (const std::string& candidate : standalone_paths(stem)) {
-        if (!filesystem.stat(candidate)) continue;
-        auto loaded = icon_read_ahead_ ? icon_read_ahead_->acquire(candidate) : assets::load_texture(filesystem, candidate);
-        if (!loaded) {
-            unresolved_.push_back(candidate + ": " + core::format_diagnostic(loaded.error()));
-            continue;
-        }
+Ref<ImageTexture> WorldUiView::standalone(const vfs::Vfs& filesystem, const std::string& name) {
+    if (const auto* icon = assets::loose_icons(filesystem)->find(name)) {
         std::string failure;
-        const Ref<Image> image = texture_image(loaded.value(), failure);
-        if (image.is_null()) {
-            unresolved_.push_back(candidate + ": " + failure);
-            continue;
-        }
-        return ImageTexture::create_from_image(image);
+        auto loaded = icon->load(filesystem);
+        const Ref<Image> image = loaded ? texture_image(loaded.value(), failure) : Ref<Image>();
+        if (image.is_valid()) return ImageTexture::create_from_image(image);
+        unresolved_.push_back(icon->path + ": " + (loaded ? failure : core::format_diagnostic(loaded.error())));
     }
-    unresolved_.push_back("texture " + stem + " not found");
-    return {};
+    // ANR-01: the shared name rule picks one file. RGC-123: when that file does not decode, no sibling replaces it.
+    const std::string path = assets::resolve_texture(filesystem, assets::dds_first_name(name), "world UI");
+    if (path.empty()) {
+        unresolved_.push_back("texture " + name + " not found");
+        return {};
+    }
+    auto loaded = icon_read_ahead_ ? icon_read_ahead_->acquire(path) : assets::load_texture(filesystem, path);
+    if (!loaded) {
+        unresolved_.push_back(path + ": " + core::format_diagnostic(loaded.error()));
+        return {};
+    }
+    std::string failure;
+    const Ref<Image> image = texture_image(loaded.value(), failure);
+    if (image.is_null()) {
+        unresolved_.push_back(path + ": " + failure);
+        return {};
+    }
+    return ImageTexture::create_from_image(image);
 }
 
 void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                                        TypeStems extra_stems) {
+                                        TypeTextures extra_textures) {
     const units::UnitTables* tables = live.tables();
     if (tables == nullptr || icon_read_ahead_) return;
     try {
@@ -132,25 +137,20 @@ void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::
         icon_read_ahead_ = std::make_unique<scene::TexturePrefetch>(filesystem, options);
         // The icon each unit type will ask for (the same name the type steps derive), in type order. The atlas regions are
         // complete by now and read-only until the types are done; a name the atlas holds needs no file.
-        icon_read_ahead_offers_ = std::async(std::launch::async, [this, &filesystem, &catalog, tables, extra = std::move(extra_stems)] {
-            const auto offer = [&](const std::string& stem) {
-                for (const std::string& candidate : standalone_paths(stem)) {
-                    if (!filesystem.stat(candidate)) continue;
-                    icon_read_ahead_->offer(candidate, 0);
-                    break;
-                }
+        icon_read_ahead_offers_ = std::async(std::launch::async, [this, &filesystem, &catalog, tables, extra = std::move(extra_textures)] {
+            // The file standalone() will ask for; it reports a miss, this does not.
+            const auto offer = [&](const std::string& name) {
+                const std::string path = assets::probe_texture(filesystem, assets::dds_first_name(name));
+                if (!path.empty()) icon_read_ahead_->offer(path, 0);
             };
             for (const units::UnitType& type : tables->units) {
                 const auto object = catalog.resolve(type.id, data::Category::game_object);
                 if (object) {
                     std::string name = lower(ui::object_icon_name(object.value(), catalog));
                     if (name.empty()) name = identity_fallback_icon_;
-                    if (!name.empty() && !atlas_regions_.contains(lower(name))) {
-                        if (const auto dot = name.find_last_of('.'); dot != std::string::npos) name.resize(dot);
-                        offer(name);
-                    }
+                    if (!name.empty() && !atlas_regions_.contains(lower(name))) offer(name);
                 }
-                if (extra) for (const std::string& stem : extra(type)) offer(stem);
+                if (extra) for (const std::string& texture : extra(type)) offer(texture);
             }
         });
     } catch (const std::exception&) {
@@ -204,10 +204,7 @@ Ref<ShaderMaterial> WorldUiView::land_ring_material(const vfs::Vfs& filesystem, 
     const auto load = [&](const std::string_view texture_tag, std::string* name) -> Ref<ImageTexture> {
         const auto texture = ui::selection_blob_texture(filesystem, material, texture_tag);
         if (!texture) return {};
-        std::string stem = *texture;
-        const auto dot = stem.find_last_of('.');
-        if (dot != std::string::npos) stem.resize(dot);
-        auto art = standalone(filesystem, stem);
+        auto art = standalone(filesystem, *texture);
         if (art.is_valid()) {
             land_ring_art_.push_back(art);
             if (name) *name = *texture;
@@ -424,9 +421,16 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     } else if (lower(faction) == "empire") {
         material = "Selection_Empire_Space";
     }
-    const std::string ring = lower(material) == "selection_empire_space" ? "i_selection_empire" : "i_selection_rebel";
+    // WU-01: the named material's own ring texture. A material or picture that does not resolve keeps the stock ring.
+    const auto authored_ring = ui::selection_blob_texture(filesystem, material);
+    std::string ring = authored_ring.value_or(std::string{});
+    ring_ = authored_ring ? standalone(filesystem, ring) : Ref<ImageTexture>();
+    if (ring_.is_null()) {
+        ring = std::string(ui::stock_space_ring_texture(material));
+        unresolved_.push_back("space selection material " + material + " or its texture did not resolve; " + ring + " used");
+        ring_ = standalone(filesystem, ring);
+    }
     ring_source_ = faction + ":" + material + ":" + ring;
-    ring_ = standalone(filesystem, ring);
     if (ring_.is_valid()) {
         ring_material_.instantiate();
         ring_material_->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
@@ -481,8 +485,6 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             }
         }
         if (!texture.empty() && tint && alpha && *alpha >= 0.0F && *alpha <= 255.0F && area_preview_scale_ > 0.0F) {
-            const auto dot = texture.find_last_of('.');
-            if (dot != std::string::npos) texture.resize(dot);
             const auto image = standalone(filesystem, texture);
             if (image.is_valid()) {
                 area_preview_material_.instantiate();
@@ -515,6 +517,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         if (page.is_valid()) {
             atlas_ = ImageTexture::create_from_image(page);
             for (const assets::MegaTextureEntry& entry : atlas.value().atlas.directory.entries) {
+                // A submod's own icon goes before the sheet.
+                if (atlas.value().atlas.directory.loose_icon(entry.name)) {
+                    if (auto own = standalone(filesystem, entry.name); own.is_valid()) {
+                        component_textures_[lower(entry.name)] = own;
+                        continue;
+                    }
+                }
                 const auto& rect = entry.rectangle;
                 atlas_regions_[lower(entry.name)] = Rect2(static_cast<float>(rect.x), static_cast<float>(rect.y),
                                                           static_cast<float>(rect.width), static_cast<float>(rect.height));
@@ -530,10 +539,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     run->cache_art = [this, fs = &filesystem, &attempted_art = run->attempted_art](const std::string& name) {
         const vfs::Vfs& filesystem = *fs;
         if (name.empty() || atlas_region(name) || !attempted_art.insert(lower(name)).second) return;
-        auto stem = name;
-        const auto dot = stem.find_last_of('.');
-        if (dot != std::string::npos) stem.resize(dot);
-        if (auto texture = standalone(filesystem, stem); texture.is_valid()) component_textures_[lower(name)] = texture;
+        if (auto texture = standalone(filesystem, name); texture.is_valid()) component_textures_[lower(name)] = texture;
     };
     const auto& cache_art = run->cache_art;
     for (const auto* name : {&identity_blank_, &identity_hover_, &identity_selected_, &garrison_icon_, &slot_empty_, &slot_filled_})
@@ -553,8 +559,6 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
                 if (lower(child.name) == "render_mode") mode = lower(trim(child.raw_text));
             }
             if (!name.empty() && !texture.empty()) {
-                const auto dot = texture.find_last_of('.');
-                if (dot != std::string::npos) texture.resize(dot);
                 if (mode == "alpha" || mode == "modulate") blob_textures[name] = {texture, mode == "modulate"};
             }
         }
@@ -583,8 +587,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         ui_type.layer_z = to_float(type.movement.layer_z_adjust.value_or(sim::math::Fixed{}));
         ui_type.max_thrust = to_float(type.movement.max_thrust.value_or(sim::math::Fixed{}));
         for (const auto& blob : type.healing_blobs) {
-            if (!tactical::automatic_ability_style(blob.style, tactical::BattleDomain::space,
-                    !tables->campaign_scene || tables->campaign_multiplayer)) continue;
+            if (!viewer::healing_blob_admitted(*tables, blob.style)) continue;
             const auto blob_material = blob_textures.find(lower(blob.material));
             if (blob_material == blob_textures.end() || blob.range.raw() <= 0) continue;
             const auto texture = standalone(filesystem, blob_material->second.texture);
@@ -691,17 +694,17 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         MenuTimeline::detail("world ui icon read-ahead");
         // The reticle art a type's hardpoints ask for in the type step (run->reticle_art is complete and read-only from here).
         start_icon_read_ahead(filesystem, catalog, live, [run](const units::UnitType& type) {
-            std::vector<std::string> stems;
+            std::vector<std::string> textures;
             for (const units::Hardpoint& source : type.hardpoints) {
                 const auto art = run->reticle_art.find(trim(source.type_name));
                 if (art == run->reticle_art.end()) continue;
                 for (const auto* names : {&art->second.enemy, &art->second.enemy_tracked, &art->second.friendly,
                          &art->second.friendly_tracked, &art->second.repairing, &art->second.disabled,
                          &art->second.disabled_tracked}) {
-                    for (const std::string& stem : *names) stems.push_back(stem);
+                    textures.insert(textures.end(), names->begin(), names->end());
                 }
             }
-            return stems;
+            return textures;
         });
         return true;
     });
@@ -750,8 +753,7 @@ void WorldUiView::prepare_waypoints(const vfs::Vfs& filesystem, const std::share
         }
     }
     if (!waypoint_texture_.empty()) {
-        const auto dot = waypoint_texture_.find_last_of('.');
-        const auto image = standalone(filesystem, waypoint_texture_.substr(0, dot));
+        const auto image = standalone(filesystem, waypoint_texture_);
         if (image.is_valid()) {
             const auto pixel = image->get_image()->get_pixel(0, 0);
             waypoint_colour_ *= pixel; // OF-05: line-list UVs are all (0,0).
@@ -770,11 +772,7 @@ void WorldUiView::prepare_waypoints(const vfs::Vfs& filesystem, const std::share
     const auto& model = loaded.value();
     for (const auto& mesh : model.meshes) for (const auto& submesh : mesh.submeshes) {
         if (!mesh.visible || scene::is_shadow_volume_shader(submesh.shader)) continue;
-        const scene::AssetAccess effect_access{
-            .exists = [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); },
-         .model = {}, .sha256 = {}, .particle_system = {}};
-        const bool effect_missing = scene::missing_material_effect(effect_access, submesh.shader);
-        const auto* selector = scene::material_selector(submesh.shader, effect_missing);
+        const auto [selector, effect_missing] = scene::mounted_selector(filesystem, submesh.shader);
         if (!selector) { unresolved_.push_back("waypoint flag shader: " + submesh.shader); continue; }
         MaterialDescription material;
         material.program = std::string(selector->program);
@@ -789,12 +787,9 @@ void WorldUiView::prepare_waypoints(const vfs::Vfs& filesystem, const std::share
         }
         std::optional<assets::Texture> texels;
         if (effect_missing) texels = family_placeholder_texture(legacy::TexturePlaceholder::black);
-        const auto dot = texture.find_last_of('.');
-        if (!effect_missing) for (const auto suffix : {".dds", ".tga"}) {
-            const auto path = "data/art/textures/" + texture.substr(0, dot) + suffix;
-            if (!filesystem.stat(path)) continue;
-            if (auto value = assets::load_texture(filesystem, path)) texels = std::move(value).value();
-            if (texels) break;
+        if (!effect_missing) {
+            if (const auto path = assets::resolve_texture(filesystem, texture, "waypoint flag"); !path.empty())
+                if (auto value = assets::load_texture(filesystem, path)) texels = std::move(value).value();
         }
         if (!texels) { unresolved_.push_back("waypoint flag texture: " + texture); continue; }
         auto geometry = model;

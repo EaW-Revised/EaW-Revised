@@ -1,6 +1,7 @@
 #pragma once
 #include "eawr/assets/memory.hpp"
 
+#include "eawr/presentation/godot/translation_trace.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/model_upload.hpp"
 #include "eawr/presentation/skin_pose_profile.hpp"
@@ -17,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,13 +29,17 @@
 
 namespace godot {
 class Node3D;
+class Viewport;
 class RID;
 }
 
 namespace eawr::presentation::shader_activation { struct Artifact; struct Generation; }
 
+namespace eawr::presentation::lighting { class EffectFogCurves; class EffectCloudReaders; struct CloudCoordinates; }
+
 namespace eawr::presentation::godot_backend {
 
+class ComposeTextureCache;
 namespace detail { struct ModelRecipeProbe; struct RecipeMemoryProbe; }
 
 // Mode/setup-owned immutable shader acceptance. Exact backend source is the key;
@@ -128,28 +134,66 @@ public:
     // for the render thread before returning a retained immutable shader pin.
     [[nodiscard]] core::Result<std::shared_ptr<const shader_activation::Artifact>> prewarm_shader_material(
         const MaterialDescription& material);
+    // After uploads and lighting are ready. Each optional step uses the current
+    // renderer and must run within the load job that owns it.
+    using BattleAA = std::pair<int, int> (*)(godot::Viewport&); // MSAA mode and screen-space AA mode
+    void prepare_battle_pipelines(const std::function<void(std::function<bool()>)>& enqueue, BattleAA settings);
     // Numeric values from the admitted instance-register plan; material and
     // texture resources are prepared at upload, outside frame submission.
     [[nodiscard]] core::Result<void> set_translated_parameters(sim::EntityId entity,
         std::span<const MaterialBinding> parameters);
-    using ShaderTextureResolver = std::function<std::optional<std::pair<std::string, assets::Texture>>(std::string_view)>;
+    // MT-10: canonical adapter program -> texture uniforms that ask for anisotropic minification.
+    using BattleFilters = std::map<std::string, std::vector<std::string>, std::less<>>;
+    void set_battle_filters(const BattleFilters& filters);
+    // At battle teardown, before engine culling. Batched members contribute their own surfaces.
+    [[nodiscard]] std::size_t filtered_battle_surfaces() const;
+    using ShaderTexture = std::pair<std::string, std::shared_ptr<const assets::Texture>>;
+    // The optional composition cache is borrowed only during this call.
+    using ShaderTextureResolver = std::function<std::optional<ShaderTexture>(std::string_view, ComposeTextureCache*)>;
+    // Whether the native translation may try a surface of this program; empty: every admitted one. A surface it declines
+    // takes the caller's own route untouched and is not counted in translation_work().
+    using ShaderAdmission = std::function<bool(std::string_view shader)>;
     // Installed at the loading boundary. Empty generation performs no route work.
     void set_shader_generation(std::shared_ptr<const shader_activation::Generation> generation,
-        ShaderTextureResolver textures);
+        ShaderTextureResolver textures, ShaderAdmission admission = {});
     [[nodiscard]] bool admitted_shader(std::string_view shader) const;
-    [[nodiscard]] bool usable_shader(const assets::Submesh& surface);
+    [[nodiscard]] bool usable_shader(const assets::Submesh& surface, ComposeTextureCache* compose = nullptr);
     // Why usable_shader is false for a surface: the translator's refusal text, empty when the effect is simply not admitted.
-    [[nodiscard]] std::string shader_refusal(const assets::Submesh& surface);
+    // `technique` receives the name of the technique the surface is drawn with, empty when it is refused or not admitted.
+    [[nodiscard]] std::string shader_refusal(const assets::Submesh& surface, std::string* technique = nullptr);
     // Loading-only native attempt, before a caller prepares legacy-only
     // texture dependencies. False leaves the existing adapter path available.
-    [[nodiscard]] core::Result<bool> upload_shader_material(sim::AssetId asset, const assets::Model& model);
+    // `scene`: the background of a space map (sky, stars, planets) is a scene of its own in the original, with the sun and the
+    // ambient colour as its only lights and no distance fog; a sky also lies behind everything. The caller clears the depth of a
+    // planet after it; that works for solid surfaces only, so a planet that is blended and yet writes depth is not translated.
+    // The result says how the caller orders the material, and is empty when the surface is not translated.
+    enum class ShaderScene : std::uint8_t { world, background, planet, sky };
+    struct TranslatedPass final { RenderPass pass{RenderPass::opaque}; bool writes_depth{}; };
+    [[nodiscard]] core::Result<std::optional<TranslatedPass>> upload_shader_material(sim::AssetId asset, const assets::Model& model,
+        ShaderScene scene = ShaderScene::world);
     [[nodiscard]] bool shader_translation_enabled() const;
     [[nodiscard]] bool translated_asset(sim::AssetId asset) const;
+    // The BendScale an uploaded grass material draws with: of its mesh, else of its effect, else 1 (G-10).
+    [[nodiscard]] float clump_bend(sim::AssetId asset) const;
     // A translated asset whose program declares the Colorization parameter: set_unit_colorization reaches it, like the
     // colorizing hand adapters.
     [[nodiscard]] bool translated_colorizes(sim::AssetId asset) const;
-    struct TranslationWork final { std::size_t uploaded{}, approximated{}, refused{}, missing_green{}; };
+    // `late_compiles`: programs of translated surfaces that the activation had not prepared (SAC-04, SAC-06); must stay 0.
+    struct TranslationWork final {
+        std::size_t uploaded{}, approximated{}, refused{}, missing_green{}, late_compiles{}, late_refusals{}, second_materials{}, second_meshes{};
+        std::size_t scene_updates{}, transform_updates{}, object_updates{}, computed_updates{}, parameter_calls{}, cached{}, cpu_surfaces{}, grouped{};
+        std::size_t model_surfaces{}, mirrored{}, singular{}, evaluations{};
+        std::size_t scene_camera_calls{}, material_calls{}, instance_calls{}, group_creation_calls{};
+        // Cumulative, sampled at the same boundary as the renderer submit counters.
+        [[nodiscard]] TranslationCounters counters() const noexcept {
+            return {scene_updates, transform_updates, object_updates, computed_updates, parameter_calls,
+                cached, cpu_surfaces, grouped, model_surfaces, mirrored, singular, evaluations,
+                scene_camera_calls, material_calls, instance_calls, group_creation_calls};
+        }
+    };
     [[nodiscard]] TranslationWork translation_work() const;
+    // Once at report time, only for --eawr-translated-batch-census.
+    void write_translation_memory(std::ostream& output) const;
 
     GodotRenderer(GodotRenderer&&) noexcept;
     GodotRenderer& operator=(GodotRenderer&&) noexcept;
@@ -218,7 +262,7 @@ public:
     [[nodiscard]] core::Result<void> upload_cached(
         sim::AssetId asset_id, const ModelUpload& model,
         const std::shared_ptr<const assets::Texture>& texture, const MaterialDescription& material,
-        std::span<const BindingTexture> binding_textures = {});
+        std::span<const BindingTexture> binding_textures = {}, ComposeTextureCache* compose = nullptr);
     // Shared material textures (P1-06 terrain layers, sky clouds). A binding
     // whose string value is "shared:<name>" binds the named shared texture
     // instead of the asset's own texture; an upload naming an unregistered
@@ -226,22 +270,32 @@ public:
     // are owned by the renderer, live until it is destroyed and cannot be
     // replaced. An array's layers are decompressed to RGBA8, resized to
     // `edge` x `edge` and given a full mip chain, so layers of different
-    // sizes and block formats fit one Texture2DArray.
+    // sizes and block formats fit one Texture2DArray. They can also stay
+    // block-compressed (see TextureArrayStorage).
     [[nodiscard]] core::Result<void> register_shared_texture(
         std::string_view name, const assets::Texture& texture);
-    [[nodiscard]] core::Result<void> register_shared_texture_array(
-        std::string_view name, std::span<const assets::Texture> layers, std::uint32_t edge);
-    // register_shared_texture_array in two parts, so the layer work (decompress, convert, resize, mip chain: seconds for a
-    // terrain with many large layers) runs off the thread that owns the renderer. prepare_texture_array touches no renderer
-    // and no server: any thread, `layers` borrowed for the call, at most `threads` layers at a time (the caller included).
-    // register_prepared_texture_array, on the renderer's thread, only creates the layered texture; its result is the same
-    // as the one-call form for the same layers and edge.
+    // In two parts, so the layer work (decompress, convert, resize, mip chain: seconds for a terrain with many large layers)
+    // runs off the thread that owns the renderer. prepare_texture_array touches no renderer and no server: any thread, at most
+    // `threads` layers at a time (the caller included). It takes the layers over and frees each one as soon as its image is
+    // made, so the files and the images of a large set are never in memory together.
+    // register_prepared_texture_array, on the renderer's thread, only creates the layered texture.
+    enum class TextureArrayStorage : std::uint8_t {
+        unpacked, // RGBA8
+        blocks,   // BC3, a quarter of the memory; unpacked after all when that loads faster (block_layers.hpp)
+    };
     struct PreparedTextureArray;
-    [[nodiscard]] static std::shared_ptr<PreparedTextureArray> prepare_texture_array(
-        std::span<const assets::Texture> layers, std::uint32_t edge, unsigned threads);
+    [[nodiscard]] static std::shared_ptr<PreparedTextureArray> prepare_texture_array(std::vector<assets::Texture> layers,
+        std::uint32_t edge, unsigned threads, TextureArrayStorage storage = TextureArrayStorage::unpacked);
+    [[nodiscard]] static TextureArrayStorage texture_array_storage(const PreparedTextureArray& prepared) noexcept;
     [[nodiscard]] core::Result<void> register_prepared_texture_array(
-        std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared,
-        std::span<const assets::Texture> layers, std::uint32_t edge);
+        std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared);
+    // An array and a texture that are of use only together, for a look the scene can do without. Both are made, and the engine is
+    // asked whether the card really has them, which waits for the render thread. Unless both are there neither is registered or
+    // counted, what was made is freed, and the failure says which one was refused.
+    enum class PairRefusal : std::uint8_t { none, array, texture }; // a developer's check: this one counts as refused once it is made
+    [[nodiscard]] core::Result<void> register_shared_pair(std::string_view array_name,
+        const std::shared_ptr<PreparedTextureArray>& prepared, std::string_view texture_name, const assets::Texture& texture,
+        PairRefusal refusal = PairRefusal::none);
     [[nodiscard]] std::size_t shared_texture_count() const noexcept;
 
     // #2856: GPU memory accounting for the whole process (every renderer).
@@ -274,6 +328,9 @@ public:
     struct GpuMemory final {
         GpuMemoryCategory textures, texture_arrays, meshes;
         std::uint64_t device_textures{}, device_buffers{}, device_total{};
+        // What the engine used of the memory blocks it took from the driver, both read at one moment (that of the sample
+        // before this one): blocks_used over all heaps, blocks_taken on the card, blocks_taken_system in main memory. 0: not known.
+        std::uint64_t blocks_used{}, blocks_taken{}, blocks_taken_system{};
         TextureBudgetFacts budget{};
         std::uint64_t deferred{}, admissions{}, evictions{}, dormant{}, admission_failures{};
     };
@@ -287,6 +344,8 @@ public:
     void stream_uploads(bool units) noexcept;
     // Look-ahead: start the streamed textures of assets that will be drawn soon.
     void prefetch_textures(std::span<const sim::AssetId> assets);
+    // Optional look-ahead for alternates which might never be drawn.
+    void prewarm_textures(std::span<const sim::AssetId> assets);
     // GM-04: take the budget from `bytes` of device memory instead of the device's own figure
     // (a forced small budget for tests and small-card checks); 0 goes back to the device's.
     static void set_device_memory_override(std::uint64_t bytes);
@@ -406,11 +465,20 @@ public:
     // is absent and applies when its instance is (re)created; 1 (fully opaque) ends it. Applied as
     // smooth geometry transparency, shared by hull and attachment materials (FW-19).
     void set_unit_opacity(sim::EntityId entity_id, float alpha);
+    // The same opacity for all drawn parts of one object, in the order in which they are put together. While it fades, the
+    // object is drawn as one thing: its solid parts take the distance of the first part and lie over each other in this
+    // order (SAC-33). At full strength nothing is left to do in a frame.
+    void set_object_opacity(std::span<const sim::EntityId> parts, float alpha);
     // Presentation-only: the entity's distance fade (WGP-02b, the galactic map's camera-distance fade of a model object), multiplied
     // into the colour of its MeshShield surfaces through their per-instance eawr_distance_fade. It is a channel of its own, not the
     // light scale, because the tactical scene sets the light scale of shield pieces (nebula, arrival, cloak, flash) and tactical
     // shields stay as they were. It holds while the entity is absent and applies when its instance is (re)created; 1 ends it.
     void set_distance_fade(sim::EntityId entity_id, float fade);
+    // BML-06: whether the engine sorts the surfaces of this asset by their distance, and the place of one object in that order: the
+    // middle of the merged object it belongs to (render axes, in the world) and its number among the parts of that object. It holds
+    // while the entity is absent, and does nothing for an asset that is not sorted.
+    [[nodiscard]] bool sorted_by_distance(sim::AssetId asset_id) const;
+    void set_sort_place(sim::EntityId entity_id, const std::array<float, 3>& middle, std::uint32_t number);
     // Evidence: the per-instance shader parameters the rendering server holds for the entity's instance (read back from the server,
     // not the renderer's own bookkeeping). `instance` is false while the entity has no instance.
     struct UploadedInstanceParameters final {
@@ -507,6 +575,12 @@ public:
     void set_instance_visible(sim::EntityId entity, bool visible);
     void flush_instance_changes();
     void set_camera(const FixedCamera& camera);
+    // False only when a sphere (render basis) lies wholly outside the view the last set_camera() gave, the window's shape
+    // and ViewCull's margin included. True before the first camera.
+    [[nodiscard]] bool in_view(const std::array<float, 3>& centre, float radius) const noexcept;
+    // Whether listing a piece of this asset, seen or not, decides what the renderer holds of it: its streamed textures
+    // still wait for their first draw, or textures come and go with what a frame lists (over the memory budget).
+    [[nodiscard]] bool listing_loads(sim::AssetId asset_id) const noexcept;
 
     // Scene lighting (P1-04). Without a call to set_lighting every legacy
     // material keeps the frozen P0 hemisphere constants. With one, the three
@@ -559,8 +633,28 @@ public:
     // Preserves the current SH, sun, shadow policy and global atlas settings.
     void set_ambient_light(const std::array<float, 3>& rgb);
     // The environment's distance fog (lighting/distance_fog.hpp), shared by every fogged legacy adapter of every scene on
-    // this device. Empty, or a disabled fog, draws none: the constants return to (0, 1) and a white colour.
+    // this device. Empty, or a disabled fog, draws none: the constants return to (0, 1) and a white colour. The renderer
+    // that set its fog last is drawn; when it goes, the one before it is drawn again (lighting::SceneFogs). A renderer
+    // without a scene of its own (attach_scene false) changes nothing unless it calls this.
     void set_distance_fog(const std::optional<lighting::DistanceFog>& fog);
+    // R-FOG-08: off while the tactical overview is on. The scene keeps its fog and draws it again afterwards.
+    void show_distance_fog(bool shown);
+    // The shared values as they were last written, for reports and tests.
+    [[nodiscard]] static lighting::FogGlobals drawn_distance_fog() noexcept;
+    // The fog curves of the mounted effect files (R-FOG-07). Set before the first upload: a material takes its program's
+    // curve when it is made. Without it every fogged adapter uses the original's straight line.
+    void set_fog_curves(const lighting::EffectFogCurves& curves);
+    // The curve of one program, for a shader made outside the renderer (the land ground and water).
+    [[nodiscard]] lighting::FogCurve fog_curve(std::string_view program) const;
+    // The map's cloud layer (docs/behaviour/map-cloud-layer.md): its texture, and which mounted effect files read it. First
+    // set before the first upload: a material takes the cloud term when it is made. A later call gives the same materials
+    // another texture (a light change in a battle) and keeps the readers. Without a layer no source changes. The
+    // values are shared by the device: the renderer that set its layer last is drawn, and when it goes the one before it
+    // is drawn again. A renderer that never calls this changes nothing.
+    [[nodiscard]] core::Result<void> set_cloud_layer(
+        const assets::Texture& texture, const lighting::EffectCloudReaders& readers);
+    // Where the clouds stand now. Ignored without a layer; repeating the current state changes nothing.
+    void set_cloud_coordinates(const lighting::CloudCoordinates& coordinates);
     // The state of the last set_lighting call; empty before the first. Viewer
     // adapters outside the renderer (bump-mapped particles) follow it.
     [[nodiscard]] const std::optional<LightingState>& lighting() const noexcept;
@@ -736,6 +830,7 @@ public:
         std::size_t surfaces{};
         std::size_t surfaces_with_default_material{};
         std::size_t surfaces_with_fog_material{};
+        bool translated_shadow_receiver{};
         // RenderingServer's code of the asset's own shader, and of the fog
         // variant while one is attached (fixed BatchMesh passes only).
         std::string default_shader_code{};
@@ -793,7 +888,7 @@ private:
     [[nodiscard]] core::Result<void> upload_model(
         sim::AssetId asset_id, const ModelUpload& model, const assets::Texture& texture,
         const MaterialDescription& material, std::span<const BindingTexture> binding_textures,
-        const std::shared_ptr<const assets::Texture>& cached);
+        const std::shared_ptr<const assets::Texture>& cached, ComposeTextureCache* compose = nullptr);
     friend struct detail::ModelRecipeProbe;
     friend struct detail::RecipeMemoryProbe;
     class Impl;

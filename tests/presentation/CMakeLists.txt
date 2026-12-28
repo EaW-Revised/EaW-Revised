@@ -65,6 +65,14 @@ target_compile_features(perf_movers_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(perf_movers_tests)
 add_test(NAME perf_movers_contracts COMMAND perf_movers_tests)
 
+# WSH-10/11 healing range art per battle mode (apps/viewer/src/healing_blob_admission.hpp, header only, engine free).
+add_executable(healing_blob_admission_tests healing_blob_admission_tests.cpp)
+target_include_directories(healing_blob_admission_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(healing_blob_admission_tests PRIVATE eawr::units)
+target_compile_features(healing_blob_admission_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(healing_blob_admission_tests)
+add_test(NAME healing_blob_admission_contracts COMMAND healing_blob_admission_tests)
+
 # OPC-18 script highlight markers (apps/viewer/src/script_highlights.hpp, header only, engine free).
 add_executable(script_highlights_tests script_highlights_tests.cpp)
 target_include_directories(script_highlights_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
@@ -73,6 +81,14 @@ target_compile_features(script_highlights_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(script_highlights_tests)
 add_test(NAME script_highlights_contracts COMMAND script_highlights_tests)
 
+# BHR-04..06 script radar blips (apps/viewer/src/script_radar_blips.hpp, header only, engine free).
+add_executable(script_radar_blips_tests script_radar_blips_tests.cpp)
+target_include_directories(script_radar_blips_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(script_radar_blips_tests PRIVATE eawr::platform)
+target_compile_features(script_radar_blips_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(script_radar_blips_tests)
+add_test(NAME script_radar_blips_contracts COMMAND script_radar_blips_tests)
+
 # Shared decoded UI atlas page (#8579, src/presentation/godot/ui/shared_page_cache.hpp, header only, engine free).
 add_executable(shared_page_cache_tests shared_page_cache_tests.cpp)
 target_link_libraries(shared_page_cache_tests PRIVATE eawr::assets)
@@ -80,6 +96,14 @@ target_include_directories(shared_page_cache_tests PRIVATE "${PROJECT_SOURCE_DIR
 target_compile_features(shared_page_cache_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(shared_page_cache_tests)
 add_test(NAME shared_page_cache_contracts COMMAND shared_page_cache_tests)
+
+# OPC-14 script distance fog switch (apps/viewer/src/script_fog.hpp, header only, engine free).
+add_executable(script_fog_tests script_fog_tests.cpp)
+target_include_directories(script_fog_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(script_fog_tests PRIVATE eawr::platform)
+target_compile_features(script_fog_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(script_fog_tests)
+add_test(NAME script_fog_contracts COMMAND script_fog_tests)
 
 eawr_add_python_contract(python_presentation_gpu_expectations tests.presentation.test_gpu_expectations)
 add_subdirectory(shader_runtime)

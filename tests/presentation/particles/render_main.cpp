@@ -8,8 +8,10 @@ int main() {
     test_parser_retains_renderer_fields();
     test_death_burst_ignores_parent_velocity();
     test_legacy_moving_kite();
+    test_falling_kite_reference();
     test_v1_kite_wins_over_xy_plane();
     test_parent_link_rejection();
+    test_unresolved_child_link();
     test_plan_policy();
     test_quad_geometry();
     test_instanced_rows_match_quads();
@@ -61,6 +63,7 @@ int main() {
     test_particle_lane_contracts();
 #endif
     test_hero_glow();
+    test_still_cloud();
     test_catchup_defer_predicate();
     test_batch_matches_serial();
     test_particle_program_cache();
@@ -76,12 +79,19 @@ int main() {
     test_clean_present_resubmits_only_deferred_instance();
     test_clean_present_matches_rebuild_for_every_input();
     test_clean_present_resubmits_deferred_moved_instance();
+    test_camera_present_keeps_streams();
+    test_camera_present_resubmits_after_incomplete_update();
+    test_put_off_update_keeps_streams();
+    test_grown_outline_holds_followed_particles();
+    test_unseen_linked_effects_match_rebuild();
     test_ordered_run_commits_in_order();
     test_ordered_spread();
+    test_slot_marks();
     test_diagnostic_switches();
     test_pipelined_commit_matches_serial_batches();
     test_pipelined_commit_off_when_backend_forbids_overlap();
     test_async_advance_matches_advance_all();
+    test_async_advance_keeps_unseen_effects();
     test_async_advance_falls_back_and_joins();
     test_intermediate_geometry();
     test_lazy_packing_matches_eager_commit();
@@ -91,6 +101,12 @@ int main() {
     test_pipelined_failure_keeps_a_prefix_and_recovers();
     test_catchup_screen_space_decision();
     test_offscreen_updates_and_bounds();
+    test_needed_storage();
+    test_growth_without_memory_turns_births_away();
+    test_draw_growth_without_memory_keeps_the_last_frame();
+    test_growth_stops_at_the_reserve();
+    test_hidden_steps_spread();
+    test_spread_effect_enters_view_like_before();
     test_empty_stream_residency();
     test_stationary_frame_write_is_redundant();
     test_frame_application_matches_eager_cpu();

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <limits>
 
 using namespace eawr::presentation::animation;
@@ -19,7 +20,7 @@ int main() {
         if (yaw != 45) return 91; // +45 placement yaw plus the local rifle angle points north
         if (land_aim_yaw(yaw, 0, 15, false, {}, {}) != yaw) return 92; // hold when target is lost
         if (land_aim_yaw(yaw, 0, 15, false, south, {}) != 30) return 93; // replacement, no snap
-        if (land_aim_yaw(yaw, 0, 15, true, {}, {}) != 30 || land_aim_yaw(15, 0, 15, true, {}, {})) return 94;
+        if (land_aim_yaw(yaw, 0, 15, true, {}, {}) != 30 || land_aim_yaw(15.0F, 0, 15, true, {}, {})) return 94;
         if (land_aim_yaw({}, 0, 0, false, north, {}) || land_aim_yaw({}, 0, 15, false, {}, rifle)) return 95;
         if (land_aim_yaw({}, 170, 15, true, south, {}) != -175) return 96;
         if (land_aim_yaw({}, 80, 15, false, north, {0, 1}) != 90) return 97;
@@ -143,8 +144,8 @@ int main() {
     if (land_bike_roll(34, 2, 35, LandClip::turn_right) != 35) return 5;
     if (land_bike_roll(1, 2, 35, LandClip::move) != 0) return 6;
     // LR6-22: into the turn (left is negative), rate limited, clamped by the authored angle, level again when straight.
-    if (land_flyer_roll(0, 4.5F, 20, 5) != -4.5F || land_flyer_roll(-18, 4.5F, 20, 5) != -20
-        || land_flyer_roll(0, 4.5F, 20, -0.5F) != 2.5F || land_flyer_roll(3, 4.5F, 20, 0) != 0) return 23;
+    if (land_flyer_roll(0, 4.5F, 20, 5, 4) != -4.5F || land_flyer_roll(-18, 4.5F, 20, 5, 4) != -20
+        || land_flyer_roll(3, 4.5F, 20, -0.5F, 1) != 5.25F || land_flyer_roll(3, 4.5F, 20, 0.01F, 1) != 0) return 23;
     input = {}; input.motion = LandMotion::turning; input.has_turn = true; input.pre_turn = true;
     input.heading_degrees = -30; input.stopped_turn_rate = 7.5F; input.rotation_speed = 2.5F;
     const auto turn = select_land_clip(input);
@@ -157,6 +158,17 @@ int main() {
         LandClipInputs walker;
         walker.pre_turn = walker.has_turn = walker.walk_transition = true;
         walker.maximum_speed = walker.move_speed = 1;
+        LandClipInputs clock = walker;
+        clock.motion = LandMotion::turning;
+        clock.stopped_turn_rate = 1; clock.rotation_speed = 0.5F;
+        constexpr LandClip phases[]{LandClip::turn_left_begin, LandClip::turn_left, LandClip::turn_left_half,
+            LandClip::turn_left_quarter, LandClip::turn_left_end, LandClip::turn_right_begin, LandClip::turn_right,
+            LandClip::turn_right_half, LandClip::turn_right_quarter, LandClip::turn_right_end};
+        for (std::uint8_t k = 0; k < std::size(phases); ++k) {
+            clock.pivot_clip = static_cast<std::uint8_t>(k + 1U);
+            const auto sample = select_land_clip(clock);
+            if (sample.kind != phases[k] || sample.loop || sample.rate != 2) return 120;
+        }
         const auto step = [&](const LandClip expected) {
             const auto next = select_land_clip(walker);
             walker.active = next.kind;
@@ -167,6 +179,9 @@ int main() {
         walker.turn_phase = land_turn_phase(LandTurnPhase::main, false, true, false, walker.motion, 0);
         const float sign = left ? -1.0F : 1.0F;
         walker.heading_degrees = sign * 90;
+        walker.stopped_turn_rate = 1;
+        walker.rotation_speed = 0.5F;
+        if (select_land_clip(walker).rate != 2) return 121;
         if (!step(left ? LandClip::turn_left_begin : LandClip::turn_right_begin)) return 109;
         walker.heading_degrees = 0;
         if (!step(left ? LandClip::turn_left_begin : LandClip::turn_right_begin)) return 118;
@@ -245,6 +260,9 @@ int main() {
     if (select_land_clip(input, true).kind == LandClip::start) return 123;
     input.aligning_start = false;
     if (select_land_clip(input).kind != LandClip::idle) return 122;
+    input.idle_walk_blend = 0.5F;
+    const auto settle = select_land_clip(input);
+    if (settle.blend_seconds != input.idle_walk_blend) return 124;
     input.motion = LandMotion::moving; input.speed = input.maximum_speed;
     const auto walk_transition = select_land_clip(input);
     if (walk_transition.kind != LandClip::move || walk_transition.blend_seconds != 0
@@ -319,8 +337,17 @@ int main() {
     if (select_land_clip(input).kind != LandClip::attack) return 22;                      // still playing
     if (select_land_clip(input, false).kind != LandClip::attack) return 99; // victim gone, finish the shot
     input.ticks_since_shot = 0;
-    if (select_land_clip(input).blend_seconds != 0.1F) return 23;                         // a new shot from an attack clip
+    if (select_land_clip(input).blend_seconds != 0.2F) return 23;                         // a new shot into a running attack clip
+    input.attack_finished = true;
+    if (select_land_clip(input).blend_seconds != 0.1F) return 113;                        // a new shot from a finished one
+    input.blending = true;
+    if (select_land_clip(input).blend_seconds != 0.2F) return 114;                        // the pose has not settled yet
+    input.blending = input.attack_finished = false;
+    input.barrage = true;
+    if (!select_land_clip(input).loop || select_land_clip(input).start_frame != LandStartFrame::carried) return 111;
     input.ticks_since_shot = 10; input.attack_finished = true;
+    if (select_land_clip(input).kind != LandClip::attack || !select_land_clip(input).loop) return 112;
+    input.barrage = false;
     const auto stance = select_land_clip(input);
     if (select_land_clip(input, false).kind != LandClip::idle) return 100;
     if (stance.kind != LandClip::attack_idle || !stance.loop || stance.blend_seconds != 0.1F) return 24;
@@ -336,6 +363,11 @@ int main() {
     if (select_land_clip(input).kind != LandClip::attack) return 27;
     input.active = LandClip::attack; input.ticks_since_shot = 20; input.attack_finished = true;
     if (select_land_clip(input).kind != LandClip::idle) return 28;
+    // UA-15: a type whose shots play as a layer has no attack of its own here, so a shot leaves its opening stride alone.
+    input = {}; input.motion = LandMotion::stopped; input.walk_transition = input.aligning_start = true; input.ticks_since_shot = 0;
+    if (select_land_clip(input).kind != LandClip::start) return 115;
+    input.has_attack = true; input.attack_blend = 0.2F;
+    if (select_land_clip(input).kind != LandClip::attack) return 116;
     // A model with no attack clip, or a member that is moving, keeps its locomotion choice.
     input = {}; input.motion = LandMotion::stopped; input.ticks_since_shot = 0;
     if (select_land_clip(input).kind != LandClip::idle) return 29;

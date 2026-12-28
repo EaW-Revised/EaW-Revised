@@ -2,7 +2,9 @@
 // (Library and Miscellaneous), so a scoring module may `require` a sibling of itself. Synthetic mounted
 // data only; no game data.
 
+#include "../galactic/workshop_mod_folder.hpp"
 #include "../support/check.hpp"
+#include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "../support/self_test.hpp"
 #include "../support/temp_dir.hpp"
@@ -12,6 +14,8 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/platform/battle_scoring.hpp"
+#include "eawr/platform/campaign_scoring.hpp"
+#include "eawr/platform/scoring_environment.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
@@ -34,6 +38,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -132,7 +137,7 @@ constexpr std::string_view objects_xml =
     "<Objects><GroundInfantry Name=\"Rev\"/><SpaceUnit Name=\"Hero_Ship\"/><SpaceUnit Name=\"Plain_Ship\"/><SpaceUnit Name=\"Other_Ship\"/></Objects>";
 
 std::unique_ptr<Scored> create_with_catalog(const std::string& module, std::optional<eawr::sim::tactical::PlayerId> local_player,
-    const eawr::units::UnitTables& tables, std::set<eawr::sim::tactical::PlayerId> humans = {}) {
+    const eawr::units::UnitTables& tables, std::set<eawr::sim::tactical::PlayerId> humans = {}, const std::uint64_t seed = 0) {
     auto out = std::make_unique<Scored>();
     write(out->tree.root / "Scripts" / "Miscellaneous" / "TestScoring.lua", module);
     write(out->tree.root / "XML" / "GameConstants.xml", constants_xml);
@@ -143,7 +148,7 @@ std::unique_ptr<Scored> create_with_catalog(const std::string& module, std::opti
     auto vfs = take(eawr::vfs::Vfs::mount(mounts));
     auto loaded = take(eawr::data::load_catalog(vfs, eawr::data::Profile::foc));
     auto created = eawr::platform::BattleScoring::create(vfs, loaded.catalog, tables, {{1, "Empire"}, {2, "Rebel"}},
-        "Test_Map", local_player, std::move(humans));
+        "Test_Map", local_player, std::move(humans), seed);
     if (created) out->scoring = std::move(created).value(); else out->failure = created.error().message;
     return out;
 }
@@ -218,6 +223,31 @@ void scoring_player_is_human() {
     if (!scored->scoring) return;
     const auto value = scored->scoring->query(1, "IDC_ANY");
     expect(value && value.value() == "false,true", "Is_Human is true for the human seat only: " + (value ? value.value() : value.error().message));
+
+    // The copies follow the human set too, never the local seat: here the local seat (1, Empire) is not in the set.
+    auto seated = create_with_catalog(module, eawr::sim::tactical::PlayerId{1}, eawr::units::UnitTables{}, {eawr::sim::tactical::PlayerId{2}});
+    expect(seated->scoring != nullptr, "the Is_Human module starts with a local seat: " + seated->failure);
+    if (!seated->scoring) return;
+    for (const bool keep_local_player : {false, true}) {
+        auto copy = take(seated->scoring->fresh(keep_local_player));
+        const auto copied = copy->query(1, "IDC_ANY");
+        expect(copied && copied.value() == "false,true", std::string(keep_local_player ? "the results copy" : "the hashed copy")
+            + " reads Is_Human from the human set, not the local seat: " + (copied ? copied.value() : copied.error().message));
+    }
+}
+
+// L-58: the scoring host has the StringCompare of every other host: ASCII case is ignored and a bad call answers false.
+void scoring_string_compare() {
+    const std::string module =
+        "function Base_Definitions() end\nfunction main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+        "  return tostring(StringCompare(\"Rebel\", \"REBEL\")) .. \",\" .. tostring(StringCompare(\"a\", \"b\")) .. \",\""
+        " .. tostring(StringCompare(\"a\")) .. \",\" .. tostring(StringCompare(\"a\", 5))\nend\n";
+    auto scored = create_with_catalog(module, std::nullopt, eawr::units::UnitTables{});
+    expect(scored->scoring != nullptr, "the StringCompare module starts: " + scored->failure);
+    if (!scored->scoring) return;
+    const auto value = scored->scoring->query(1, "IDC_ANY");
+    expect(value && value.value() == "true,false,false,false", "StringCompare in a battle scoring script: " + (value ? value.value() : value.error().message));
 }
 
 void unprovided_names_refuse_visibly() {
@@ -413,11 +443,17 @@ void shared_environment_stages_writes() {
     if (!created->scoring) return;
     auto& scoring = *created->scoring;
     std::map<std::string, lua::Value> game{{"GAME", lua::Value::text("owner")}};
-    const auto seeded = scoring.share_globals([&game](const std::string& key) -> std::optional<lua::Value> {
+    const auto shared = scoring.share_globals([&game](const std::string& key) -> std::optional<lua::Value> {
         const auto found = game.find(key);
         if (found == game.end()) return std::nullopt;
         return found->second;
     });
+    expect(shared.has_value(), "a scorer's registry is shared once");
+    if (!shared) return;
+    const auto& seeded = shared.value();
+    // #9160: a second battle on the same scorer would silently starve the first one.
+    expect(!scoring.share_globals([](const std::string&) -> std::optional<lua::Value> { return lua::Value::text("other"); }),
+        "sharing a scorer a second time is refused");
     const auto key_of = [](const lua::ScriptCommand& command) {
         const auto* key = command.arguments.empty() ? nullptr : std::get_if<std::string>(&command.arguments[0].data);
         return key ? *key : std::string();
@@ -460,7 +496,7 @@ void battle_shares_one_registry() {
     const auto scorer = [] {
         lua::ModuleManifest manifest;
         expect(manifest.add("data/scripts/miscellaneous/SharedProbe.lua",
-            "function Base_Definitions() ServiceRate=0; pump_n=0; GlobalValue.Set(\"MOD_ID\", \"ICW\") end\n"
+            "function Base_Definitions() ServiceRate=0; pump_n=0; GlobalValue.Set(\"MOD_ID\", \"ICW\"); GlobalValue.Set(\"MOD_NAME\", \"PROBE\") end\n"
             // The pump runs inside the scorer's visits: from its third run it writes LATE, a write made DURING a visit.
             "function main() while true do pump_n=pump_n+1; if pump_n >= 3 then GlobalValue.Set(\"LATE\", pump_n) end coroutine.yield(true) end end\n"
             "function Game_Mode_Starting_Event(mode, map) end\n"
@@ -475,17 +511,31 @@ void battle_shares_one_registry() {
     base.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
         eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
     base.xml = {{"data/xml/gameconstants.xml", "<Root/>"}};
+    // #9160: an object script reads the scorer's start write too, and writes back.
+    constexpr tactical::TypeId scripted_type = 100;
+    foc::AiType scripted;
+    scripted.type_id = scripted_type; scripted.name = "SYNTHETIC_SHIP"; scripted.lua_script = "ObjectScript_SharedProbe";
+    base.content.types = {scripted};
     std::map<std::string, std::string> modules{
+        {"Data/Scripts/GameObject/OBJECTSCRIPT_SHAREDPROBE.lua",
+            "function Base_Definitions() ServiceRate=0 end\n"
+            "function main() GlobalValue.Set(\"OBJECT_SEEN\", string.lower(GlobalValue.Get(\"MOD_NAME\")))\n"
+            "  while true do local late = GlobalValue.Get(\"LATE\"); if late ~= nil then GlobalValue.Set(\"OBJECT_LATE\", late) end\n"
+            "    coroutine.yield(true) end end\n"},
         {"Data/Scripts/FreeStore/SharedFree.lua",
             "function Base_Definitions() ServiceRate=0; UnitServiceRate=0\n"
             "  GlobalValue.Set(\"SEEN\", string.lower(GlobalValue.Get(\"MOD_ID\")))\n"
             "  GlobalValue.Set(\"MOD_ID\", \"changed\")\nend\n"
-            "function main() while true do coroutine.yield(true) end end\n"},
+            "function main() while true do local late = GlobalValue.Get(\"LATE\"); if late ~= nil then GlobalValue.Set(\"FREE_LATE\", late) end\n"
+            "  coroutine.yield(true) end end\n"},
         {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
     for (const auto name : {"PGCommands", "PGBaseDefinitions", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
         modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
     tactical::TacticalSetup world_setup;
     world_setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    tactical::UnitState ship;
+    ship.entity_id = 1; ship.type_id = scripted_type; ship.owner = 1;
+    world_setup.units = {ship};
     const auto answer = [](eawr::platform::BattleScoring& scoring, const char* key) {
         const auto value = scoring.query(1, key);
         return value ? value.value() : "error: " + value.error().message;
@@ -541,11 +591,21 @@ void battle_shares_one_registry() {
         if (original_tick) hashes.push_back(original_tick.value().state_sha256);
         expect(answer(*live, "SEEN") == "icw" && answer(*live, "MOD_ID") == "changed",
             "the scorer reads the AI script's writes, over its own start write, from the one registry: " + answer(*live, "SEEN"));
+        expect(answer(*live, "OBJECT_SEEN") == "probe" && answer(*reloaded, "OBJECT_SEEN") == "probe",
+            "an object script reads the scorer's start write and the scorer reads the object script's: " + answer(*live, "OBJECT_SEEN"));
         // #9160: a write the scorer makes during a visit reaches the registry (the before-world commit), and a restore keeps
         // the AI script's later overwrite of the scorer's start write (a re-seed would bring ICW back).
         expect(answer(*live, "LATE") != "nil", "a scorer write made during a visit is committed to the one registry");
         expect(answer(*reloaded, "SEEN") == "icw" && answer(*reloaded, "MOD_ID") == "changed" && answer(*reloaded, "LATE") != "nil",
             "a restored scorer reads the saved registry and the restore does not re-seed the start write: " + answer(*reloaded, "MOD_ID"));
+        // The scorer reads its own staged write even when nobody commits it, so LATE alone does not prove the commit: the
+        // object script and the AI script must have read this tick's value in their own services after the visit.
+        for (auto* scoring_copy : {live.get(), reloaded.get()}) {
+            const auto late = answer(*scoring_copy, "LATE");
+            expect(late != "nil" && answer(*scoring_copy, "OBJECT_LATE") == late && answer(*scoring_copy, "FREE_LATE") == late,
+                "object and AI scripts read a scorer write made during the same tick's visit: " + late + ", object "
+                    + answer(*scoring_copy, "OBJECT_LATE") + ", AI " + answer(*scoring_copy, "FREE_LATE"));
+        }
         if (golden.empty()) golden = hashes;
         else expect(golden == hashes, "the shared-registry battle hashes are equal on 1/2/4/8 workers");
     }
@@ -837,6 +897,65 @@ void scoring_reveal_all_names_players() {
     expect(scored->scoring->take_reveals().empty(), "a take empties the pending reveals");
 }
 
+void scoring_reveal_survives_save() {
+    namespace auth = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    namespace tactical = eawr::sim::tactical;
+    const auto setup = [] {
+        auto scored = create_with_catalog(
+            "function Base_Definitions() ServiceRate = 0 end\n"
+            "function Game_Mode_Starting_Event(mode, map) end\n"
+            "function main()\n"
+            "  coroutine.yield(true)\n"
+            "  coroutine.yield(true)\n"
+            "  FogOfWar.Reveal_All(Find_Player(\"Rebel\"))\n"
+            "  while true do coroutine.yield(true) end\nend\n", std::nullopt, live_tables());
+        expect(scored->scoring != nullptr, "the battle reveal module starts: " + scored->failure);
+        foc::AiSetup ai;
+        ai.players = {{1, "EMPIRE", false, true, ""}, {2, "REBEL", false, false, ""}};
+        ai.freestore_module = "Data/Scripts/FreeStore/Idle.lua";
+        ai.scoring = std::move(scored->scoring);
+        return ai;
+    };
+    const eawr::script::ScriptModules modules{
+        {"Data/Scripts/FreeStore/Idle.lua", "function Base_Definitions() ServiceRate=0 end\n"
+            "function main() while true do coroutine.yield(true) end end\n"}};
+    tactical::TacticalSetup world;
+    world.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    std::vector<std::string> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto battle = take(foc::create_session(take(tactical::TacticalSession::create(world)), setup(), modules));
+        std::vector<std::string> hashes;
+        auto tick = take(battle.step(executor));
+        for (unsigned frame = 1; frame <= 5; ++frame) {
+            const auto at = " at tick " + std::to_string(frame);
+            const auto reveals = std::count_if(tick.scripts.commands.begin(), tick.scripts.commands.end(),
+                [](const auto& command) { return command.verb == foc::verb_reveal_all; });
+            expect(reveals == (frame == 3 ? 1 : 0), "only the third tick has a pending reveal" + at);
+            hashes.push_back(tick.state_sha256);
+
+            const auto saved = take(battle.save_scripts());
+            const auto checkpoint = take(battle.world().save_checkpoint_state());
+            auto rebuilt = take(tactical::TacticalSession::from_replay(battle.record()));
+            take(rebuilt.load_checkpoint_state(checkpoint));
+            auto prepared = take(foc::prepare_session(setup(), modules));
+            auto restored = auth::ScriptedTacticalSession::restore(std::move(rebuilt), std::move(prepared.scripts), saved);
+            tick = take(battle.step(executor));
+            if (!restored) {
+                expect(false, "restore failed" + at + ": " + restored.error().code + " " + restored.error().message);
+                continue;
+            }
+            take(prepared.bind(restored.value()));
+            const auto next = take(restored.value().step(executor));
+            expect(!tick.state_sha256.empty() && next.state_sha256 == tick.state_sha256,
+                "the next state hash matches after restoring the save" + at);
+        }
+        if (golden.empty()) golden = hashes;
+        else expect(hashes == golden, "the reveal battle hashes agree on 1/2/4/8 workers");
+    }
+}
+
 // The failing side of the fault policy (FH-17, #9921's allow-list): only the codes a script's own content raises are
 // reported and survived; a host refusal (a 0209 "cannot allocate a Lua state", an invalid or unroutable request, a refused
 // save or load) and any code added later keep failing the battle start and the visit. A host failure cannot be provoked
@@ -1006,20 +1125,140 @@ void scoring_reveal_all_returns_nothing() {
     expect(plain && plain.value() == "nil" && extra && extra.value() == "nil", "Reveal_All returns nil, with or without a further argument");
 }
 
+// L-54, L-59, RGC-195..198: the scoring script runs in the game's own Lua environment, so it has GameRandom. A mod's results
+// functions answer every efficiency with GameRandom.Get_Float() (the fixture is in our own words, no mod text).
+const std::string random_module =
+    "function Base_Definitions() end\nfunction main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+    "function Efficiency() return GameRandom.Get_Float(), GameRandom.Get_Float() end\n"
+    "function Whole(value) return string.find(tostring(value), \"^%d+$\") ~= nil end\n"
+    "function Forms()\n"
+    "  for draw = 1, 200 do\n"
+    "    local unit, upto, between = GameRandom.Get_Float(), GameRandom.Get_Float(4), GameRandom.Get_Float(9, 5)\n"
+    "    if unit < 0 or unit > 1 or upto < 0 or upto > 4 or between < 5 or between > 9 then return \"float\" end\n"
+    "    local any, six, dice = GameRandom(), GameRandom(6), GameRandom(6, 1)\n"
+    "    if any < 0 or any > 32767 or six < 0 or six > 6 or dice < 1 or dice > 6 then return \"integer\" end\n"
+    "    if not (Whole(any) and Whole(six) and Whole(dice)) then return \"whole\" end\n"
+    "    local free = GameRandom.Free_Random(2, 3)\n"
+    "    if free ~= 2 and free ~= 3 then return \"free\" end\n"
+    "  end\n"
+    "  if GameRandom(7, 7) ~= 7 or GameRandom.Get_Float(3, 3) ~= 3 then return \"equal\" end\n"
+    "  return \"ok\"\nend\n"
+    "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+    "  if control == \"FORMS\" then return Forms() end\n"
+    "  local military, kill = Efficiency()\n"
+    "  if control == \"SUM\" then return military + kill end\n"
+    "  return military\nend\n";
+
+void scoring_random_draws() {
+    auto scored = create_with_catalog(random_module, std::nullopt, eawr::units::UnitTables{});
+    expect(scored->scoring != nullptr, "a scoring module with random results starts: " + scored->failure);
+    if (!scored->scoring) return;
+    const auto forms = scored->scoring->query(1, "FORMS");
+    expect(forms && forms.value() == "ok", "GameRandom, Get_Float and Free_Random answer inside their bounds: "
+        + (forms ? forms.value() : forms.error().message));
+    const auto saved = scored->scoring->save();
+    expect(static_cast<bool>(saved), "a scorer that drew random numbers saves");
+    std::set<std::string> values;
+    std::vector<std::string> answers;
+    for (int call = 0; call < 8; ++call) {
+        const auto value = scored->scoring->query(1, "IDC_MILITARY_EFFICIENCY_STATIC");
+        expect(static_cast<bool>(value), "a random efficiency is a results value: " + (value ? value.value() : value.error().message));
+        if (!value) return;
+        const auto number = std::stod(value.value());
+        expect(number >= 0.0 && number <= 1.0, "a random efficiency is from 0 to 1");
+        answers.push_back(value.value());
+        values.insert(value.value());
+    }
+    expect(values.size() > 1, "successive results calls draw new numbers");
+    // The draws are a function of the battle, never of the process: a restored copy answers the same numbers.
+    auto restored = take(scored->scoring->fresh());
+    if (!saved || !restored->load(saved.value())) { expect(false, "the scorer with random draws restores"); return; }
+    for (const auto& answer : answers) {
+        const auto value = restored->query(1, "IDC_MILITARY_EFFICIENCY_STATIC");
+        expect(value && value.value() == answer, "a restored scorer repeats the same draws");
+    }
+    // The battle's seed decides them: the same seed repeats, another seed draws other numbers, and a fresh copy keeps it.
+    const auto row = [](eawr::platform::BattleScoring& scoring) {
+        std::vector<std::string> out;
+        for (int call = 0; call < 8; ++call) {
+            const auto value = scoring.query(1, "IDC_MILITARY_EFFICIENCY_STATIC");
+            out.push_back(value ? value.value() : value.error().message);
+        }
+        return out;
+    };
+    const auto seeded = [](const std::uint64_t seed) {
+        return create_with_catalog(random_module, std::nullopt, eawr::units::UnitTables{}, {}, seed);
+    };
+    auto five = seeded(5), five_again = seeded(5), six = seeded(6);
+    expect(five->scoring && five_again->scoring && six->scoring, "seeded scorers start");
+    if (!five->scoring || !five_again->scoring || !six->scoring) return;
+    auto five_fresh = take(five->scoring->fresh());
+    const auto five_row = row(*five->scoring);
+    expect(row(*five_again->scoring) == five_row, "the same battle seed gives the same draws");
+    expect(row(*five_fresh) == five_row, "a fresh copy keeps the battle's seed");
+    expect(row(*six->scoring) != five_row, "another battle seed gives other draws");
+}
+
+// The scoring script of an installed workshop mod answers every control the results screens ask, in a battle and at a
+// campaign end. The equations stay the mod's; each control must only give a number or a text key.
+int installed_mod_results(const std::string& id) {
+    const auto root = eawr::testing::game_root();
+    if (!root) return eawr::testing::skip_installed("SKIPPED: set EAWR_EAW_GAME_ROOT\n", 77, std::cout);
+    const fs::path game(*root);
+    const auto folder = galactic_test::workshop_mod_folder(id, game);
+    auto layers = folder.empty() ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(folder);
+    if (layers.empty()) return eawr::testing::skip_installed("SKIPPED: workshop mod " + id + " is not installed on this host\n", 77, std::cout);
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& layer : take(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts)));
+    auto loaded = take(eawr::data::load_catalog(*files, eawr::data::Profile::remake));
+    const auto catalog = std::make_shared<const eawr::data::Catalog>(std::move(loaded).catalog);
+    constexpr std::array controls{"IDC_YOUR_LOSS_VAL_STATIC", "IDC_ENEMY_LOSS_VAL_STATIC", "IDC_MILITARY_EFFICIENCY_STATIC",
+        "IDC_KILL_EFFICIENCY_STATIC", "IDC_CONQUEST_EFFICIENCY_STATIC", "IDC_TITLE_STATIC"};
+    const auto scoring = take(eawr::platform::BattleScoring::create(*files, *catalog, eawr::units::UnitTables{},
+        {{1, "Empire"}, {2, "Rebel"}}, "Test_Map", eawr::sim::tactical::PlayerId{1}));
+    for (const auto& report : scoring->take_diagnostics()) expect(false, "the mod's scoring script starts clean: " + report.message);
+    for (const eawr::sim::tactical::PlayerId player : {1U, 2U}) {
+        for (const auto* control : controls) {
+            const auto value = scoring->query(player, control);
+            expect(value && !value.value().empty(), std::string("the battle results answer ") + control + ": "
+                + (value ? value.value() : value.error().message));
+        }
+    }
+    eawr::platform::CampaignScoringSource source;
+    source.files = files;
+    source.catalog = catalog;
+    source.types = std::make_shared<const eawr::units::GalacticTypeTable>(eawr::units::galactic_type_table(*catalog));
+    source.campaign_name = "Installed_Mod_Scoring";
+    const std::vector<eawr::platform::CampaignScoringPlayer> players{{1, "Rebel"}, {2, "Empire"}};
+    const auto outcome = eawr::platform::evaluate_campaign_scoring(source, {}, players, 1);
+    expect(static_cast<bool>(outcome), "the mod's scoring script answers at a campaign end: "
+        + (outcome ? std::string() : outcome.error().message));
+    if (outcome && outcome.value()) {
+        for (const auto& efficiency : outcome.value()->efficiencies) expect(efficiency.has_value(), "a campaign efficiency is present");
+        expect(!outcome.value()->title_key.empty(), "the campaign title key is present");
+    } else expect(false, "the mod's scoring module mounts for a campaign");
+    return checker.finish();
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!eawr::testing::support_contract_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
         return 1;
     }
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--installed-mod") return installed_mod_results(argv[2]);
         sibling_in_miscellaneous();
         sibling_in_library();
         outside_every_configured_directory();
         mixed_case_names();
         scoring_environment();
         scoring_player_is_human();
+        scoring_string_compare();
         unprovided_names_refuse_visibly();
         type_outside_closure_refuses();
         mode_follows_domain();
@@ -1035,11 +1274,13 @@ int main() {
         scoring_filter_errors_end_the_script_only();
         scoring_module_that_cannot_load_reports_only();
         scoring_reveal_all_names_players();
+        scoring_reveal_survives_save();
         scoring_fault_policy_is_an_allow_list();
         scoring_engine_function_error_drops_the_script();
         scoring_results_query_never_returns_a_stale_value();
         scoring_without_an_instance_saves_and_restores();
         scoring_reveal_all_returns_nothing();
+        scoring_random_draws();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

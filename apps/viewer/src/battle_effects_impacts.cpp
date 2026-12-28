@@ -41,8 +41,6 @@ struct FighterEffectScope final {
     ~FighterEffectScope() { fighter_effect_context = previous; }
 };
 
-// Separate lightning-bolt work policy; not CPU effect-record admission.
-constexpr std::size_t healing_bolt_limit = 256;
 // A detached effect that never reports finished is released after this many further samples.
 constexpr std::uint32_t drain_limit_frames = 300;
 // The report keeps this many placed shield hits.
@@ -212,7 +210,7 @@ void BattleEffects::after_step(LiveEffect& effect, const particles::EffectFrameS
         contact_samples_.push_back({samples_, effect.handle, spawn_log_[effect.log].key, effect.age, effect.contact,
             effect.frame, advanced.has_bounds, scale(add(advanced.bounds_min, advanced.bounds_max), 0.5F), effect.detached});
     }
-    if (!effect.detached && effect.age >= effect.lifetime) {
+    if (should_detach(effect.age, effect.lifetime, effect.detached)) {
         // The particle object's lifetime ends: FoC detaches its system, which drains.
         auto detached = registry_->detach(effect.handle);
         effect.detached = true;
@@ -628,9 +626,13 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             bool created = false;
             if (!process_spawn(handler.heal_particle, point, basis, "heal_target", record.tick, event.target, target_bone, &created)) return false;
             ++healing_pulses_; if (created) ++healing_particles_;
-            if (!handler.heal_lightning.empty() && healing_bolts_.size() < healing_bolt_limit)
+            // Every pulse shows its bolt. draw_healing_lightning drops the ended ones each frame and the list keeps its
+            // storage, so it grows only to the fleet's own peak.
+            if (!handler.heal_lightning.empty()) {
                 healing_bolts_.push_back({event.shooter, event.target, handler.heal_lightning,
                     static_cast<double>(record.tick) - 1.0, source_bone, target_bone});
+                healing_bolts_peak_ = std::max(healing_bolts_peak_, healing_bolts_.size());
+            }
             continue;
         }
         if (event.kind == tactical::CombatEventKind::combat_modifier_applied) {
@@ -751,19 +753,18 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
         if ((event.outcome & tactical::hit_outcome_shield_absorbed) != 0U) {
             // BP-17 to BP-19: where the projectile's flight, cast from its frame-step start,
             // first meets the target's collision meshes (its SHIELD mesh among them), facing
-            // that triangle's normal when the model has a SHIELD sub-object and back along the
-            // flight when it has none.
+            // back along the flight (DEV-58; the original takes the SHIELD mesh's normal).
             const V flight = sub(contact, vec(event.origin));
             std::array<double, 3> place = at;
-            std::optional<space::Vec3d> normal;
             const UnitFrame& target = seen_target->second;
             const auto target_looks = types_.find(target.type);
             std::optional<space::ShieldSegmentHit> shield_hit;
-            if (target_looks != types_.end() && !target_looks->second.collision.triangles.empty()) {
+            const CollisionLook* const target_shape = target_looks != types_.end() ? target_looks->second.collision.get() : nullptr;
+            if (target_shape != nullptr && !target_shape->mesh.triangles.empty()) {
                 const space::LivePose pose{target.position, target.yaw_degrees, target.roll_degrees,
                                            target_looks->second.scale, target.pitch_degrees};
                 FrameTimer owner_cast(measure_owner_ ? &owner_timings_[8] : nullptr, true);
-                if (const auto met = space::shield_flight_hit(target_looks->second.collision, pose,
+                if (const auto met = space::shield_flight_hit(target_shape->mesh, pose,
                                                               dvec(vec(event.origin)), dvec(flight),
                                                               look.step_length, &shield_casts_)) {
                     shield_hit = met->hit;
@@ -774,13 +775,12 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             if (target_looks == types_.end() || !target_looks->second.shield_mesh) {
                 ++shield_no_mesh_;
             } else if (shield_hit) {
-                normal = shield_hit->normal;
                 ++shield_on_mesh_;
             } else {
                 ++shield_mesh_missed_;
             }
             const ParticleType* particle = particle_type(look.shield_absorbed);
-            const space::Vec3d direction = space::shield_hit_direction(normal, dvec(flight));
+            const space::Vec3d direction = space::shield_hit_direction(dvec(flight));
             const space::ShieldHitAxes axes = space::shield_hit_axes(direction,
                                                                      particle != nullptr && particle->attached_to_collision);
             if (shield_samples_.size() < shield_sample_limit) {
@@ -794,14 +794,14 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
                 if (const std::string* pick = hit_pick(target_looks->second.shield_hits, live::HitParticleList::shield,
                                                        event, hit);
                     pick != nullptr && !process_spawn(*pick, place, basis, "shield_hit", record.tick, event.target,
-                        shield_hit && shield_hit->triangle < target_looks->second.collision_bones.size()
-                            ? target_looks->second.collision_bones[shield_hit->triangle] : 0U)) {
+                        shield_hit && shield_hit->triangle < target_shape->bones.size()
+                            ? target_shape->bones[shield_hit->triangle] : 0U)) {
                     return false;
                 }
             }
             continue;
         }
-        if ((event.outcome & tactical::hit_outcome_armor_reduced) != 0U && !look.armor_reduced.empty()) {
+        if (use_reduced_impact(event.outcome, look.armor_reduced)) {
             if (!process_spawn(look.armor_reduced, at, {}, "armor_reduced", record.tick)) return false;
         } else if (!process_spawn(look.detonation, at, {}, "detonation", record.tick)) {
             return false;
@@ -918,8 +918,8 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
                 shield ? live::HitParticleList::shield : live::HitParticleList::damage, choices.size())];
             auto place = seen->second.position;
             space::Vec3d direction{0.0, 0.0, 1.0};
-            const auto& triangles = look.asteroid_collision.triangles;
-            if (!triangles.empty()) {
+            if (look.asteroid_collision && !look.asteroid_collision->mesh.triangles.empty()) {
+                const auto& triangles = look.asteroid_collision->mesh.triangles;
                 const auto& triangle = triangles[live::hit_particle_pick(seed ^ 0x31U, live::HitParticleList::damage, triangles.size())];
                 const double u = std::sqrt((static_cast<double>(live::hit_particle_pick(seed ^ 0x32U, live::HitParticleList::damage, 65536)) + 0.5) / 65536.0);
                 const double v = (static_cast<double>(live::hit_particle_pick(seed ^ 0x33U, live::HitParticleList::damage, 65536)) + 0.5) / 65536.0;
@@ -974,15 +974,12 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
             const auto type = types_.find(unit.type);
             if (type == types_.end()) continue;
             // BP-14/BP-15: explosions share the drawn hull's banked unit frame.
-            const auto axes = space::live_unit_axes(unit.yaw_degrees, unit.roll_degrees, unit.pitch_degrees);
-            const particles::Basis3 basis{vec(axes.x), vec(axes.y), vec(axes.z)};
+            const auto death = death_frame(unit.position, unit.yaw_degrees, unit.roll_degrees, unit.pitch_degrees);
             const auto hardpoint_explosion = [&](const std::uint32_t hardpoint, const std::string& reason) {
                 if (hardpoint >= type->second.hardpoint_explosions.size()) return true;
                 const V local = vec(type->second.hardpoint_points[hardpoint]);
-                const V world = add(add(scale(basis.x, local.x), scale(basis.y, local.y)), scale(basis.z, local.z));
-                return process_spawn(type->second.hardpoint_explosions[hardpoint],
-                             {unit.position[0] + world.x, unit.position[1] + world.y, unit.position[2] + world.z},
-                             basis, reason, record.tick);
+                return process_spawn(type->second.hardpoint_explosions[hardpoint], death.hardpoint(local),
+                                     death.basis, reason, record.tick);
             };
             if (event.kind == tactical::EventKind::unit_destroyed) {
                 // WCC-71 (BP-37): the kill self-destructs every destroyable hardpoint before the
@@ -1001,11 +998,11 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
                        return other.kind == tactical::EventKind::spin_away_started && other.unit == event.unit;
                    });
             if (spins) {
-                if (!process_spawn(type->second.spin_explosion, unit.position, basis, "spin_away", record.tick)) return false;
+                if (!process_spawn(type->second.spin_explosion, death.position, death.basis, "spin_away", record.tick)) return false;
                 continue;
             }
             if (event.kind == tactical::EventKind::unit_destroyed || event.kind == tactical::EventKind::spin_away_ended) {
-                if (!process_spawn(type->second.death_explosion, unit.position, basis, "death", record.tick)) return false;
+                if (!process_spawn(type->second.death_explosion, death.position, death.basis, "death", record.tick)) return false;
                 if (event.kind == tactical::EventKind::unit_destroyed) seen_deaths_[event.unit] = record.tick;
                 last_seen_.erase_slot(seen);
                 continue;

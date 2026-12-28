@@ -150,6 +150,26 @@ void structure_slot_counter(cp::CampaignRoot campaign, const cp::CampaignSetupPl
     };
     const auto before = facts(initial);
     expect(before.structures_known && before.structures.has_value(), "stock local structure count is known");
+    // WGEP-179: the player's planets carry base income and paying trade from the start; the mine bought later follows them.
+    using IncomeKind = gc::PlanetIncomeForecast::Line::Kind;
+    const auto income_order = [](const auto& snapshot, gc::PlanetId id) {
+        std::vector<std::pair<IncomeKind, eawr::sim::EntityId>> out;
+        for (const auto& row : snapshot->income()->modifier_order)
+            if (row.planet == id) out.emplace_back(static_cast<IncomeKind>(row.kind), row.source);
+        return out;
+    };
+    std::size_t own_planets{}, trading_planets{};
+    for (const auto& row : initial->economy_forecast()->planets) {
+        const auto owned = std::find_if(initial->planets().begin(), initial->planets().end(), [&](const auto& value) { return value.id == row.planet; });
+        if (owned == initial->planets().end() || owned->owner != local) continue;
+        const auto order = income_order(initial, row.planet);
+        const auto has = [&](IncomeKind kind) { return std::any_of(order.begin(), order.end(), [&](const auto& entry) { return entry.first == kind; }); };
+        const bool trades = row.trade && row.trade->raw() != 0;
+        ++own_planets; trading_planets += trades ? 1U : 0U;
+        expect(has(IncomeKind::base) && has(IncomeKind::trade) == trades, "an owned stock planet starts with its base income and trade entries");
+    }
+    expect(own_planets != 0, "the stock player owns planets");
+    const auto start_order = income_order(initial, planet);
     if (!before.structures) throw std::runtime_error("stock local structure knowledge missing");
     const auto initial_roster = hud::ground_roster(*initial, local, planet);
     expect(initial_roster.structures.size() == *before.structures,
@@ -193,6 +213,13 @@ void structure_slot_counter(cp::CampaignRoot campaign, const cp::CampaignSetupPl
     }
     expect(new_mines == 1 && roster.structures.size() == initial_roster.structures.size() + 1,
         "one completed ground structure fills exactly one additional icon slot");
+    auto mined_order = start_order;
+    for (const auto& structure : roster.structures)
+        if (structure.type == type && std::none_of(initial_roster.structures.begin(), initial_roster.structures.end(),
+            [&](const auto& old) { return old.id == structure.id; })) mined_order.emplace_back(IncomeKind::source, structure.id);
+    expect(income_order(completed, planet) == mined_order, "the bought stock mine is the last income entry of its planet");
+    std::cout << "income-order own planets=" << own_planets << " trading=" << trading_planets
+        << " entries on the mining planet=" << mined_order.size() << '\n';
     std::cout << "slot-counter before=" << *before.structures << " after=" << *after.structures
         << " capacity=" << *after.ground_capacity << " tick=" << completed->completed_tick() << '\n';
 }
@@ -1617,6 +1644,151 @@ void start_owner_order() {
     eawr::testing::remove_temp_directory(root);
 }
 
+// #8174: a type authored for a build tab whose production row cannot be built directly is noted (EAWR-LOAD-1240) with its
+// reason, once; an offered type and a type without a build tab are not. Reads the providers compiled into this file.
+void unoffered_build_tab_notes() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-build-tab-notes-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&](const char* path, const std::string& value) {
+        std::filesystem::create_directories((root / path).parent_path());
+        std::ofstream output(root / path);
+        output << value;
+        expect(output.good(), "build tab fixture is written");
+    };
+    const auto row = [](const char* element, const char* name, const char* behavior, const char* extra) {
+        return std::string("<") + element + " Name=\"" + name + "\"><Behavior>" + behavior + "</Behavior><Build_Cost_Credits>100</Build_Cost_Credits>"
+            + "<Required_Ground_Base_Level>1</Required_Ground_Base_Level>" + extra + "</" + element + ">";
+    };
+    const std::string tab = "<Build_Tab_Land_Units>Yes</Build_Tab_Land_Units>";
+    write("Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write("Data/XML/Objects.xml", "<Objects>" + row("GroundCompany", "Offered", "DUMMY_GROUND_COMPANY", tab.c_str())
+        + row("GroundCompany", "Untabbed_Member", "DUMMY_GROUND_COMPANY", "") + row("GroundCompany", "Member", "DUMMY_GROUND_COMPANY", tab.c_str())
+        + row("TransportUnit", "Carrier", "TRANSPORT", tab.c_str()) + row("GroundCompany", "Staged", "DUMMY_GROUND_COMPANY", tab.c_str())
+        + row("GroundBase", "Base", "DUMMY_GROUND_BASE", tab.c_str()) + row("GroundInfantry", "Plain", "LAND_UNIT", tab.c_str())
+        + row("GroundCompany", "Rowless", "DUMMY_GROUND_COMPANY", tab.c_str()) + "</Objects>");
+    write("Data/XML/FactionFiles.xml", "<Faction_Files/>"); write("Data/XML/CampaignFiles.xml", "<Campaign_Files/>");
+    write("Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>"); write("Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    {
+        eawr::vfs::MountSpec mount;
+        mount.layer_id = "build-tab-notes";
+        mount.data_root = root / "Data";
+        const auto files = eawr::vfs::Vfs::mount(std::vector{mount}).value();
+        cp::Prepared prepared;
+        prepared.catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value().catalog;
+        const auto types = eawr::units::galactic_type_table(prepared.catalog);
+        struct Row { const char* name; bool direct, cinematic, member; const char* reason; eawr::core::LoadCategory category; };
+        using eawr::core::LoadCategory;
+        const std::vector<Row> rows{{"Offered", true, false, false, nullptr, LoadCategory::retail_accepts},
+            {"Untabbed_Member", false, false, true, nullptr, LoadCategory::retail_accepts},
+            {"Member", false, false, true, "company or squadron member", LoadCategory::retail_accepts},
+            {"Carrier", false, false, false, "a transport", LoadCategory::retail_accepts},
+            {"Staged", true, true, false, "Cinematic_Object_Only", LoadCategory::retail_accepts},
+            {"Base", false, false, false, "ground base type", LoadCategory::retail_accepts},
+            {"Plain", false, false, false, "names no role", LoadCategory::unknown_degrade}};
+        cp::OfferMemo memo;
+        for (const auto& item : rows) {
+            const auto* type = types.find(item.name);
+            if (!type) throw std::runtime_error(std::string("build tab fixture has no type ") + item.name);
+            gc::ProductionOffer offer; offer.direct_build_allowed = item.direct; offer.cinematic = item.cinematic;
+            const auto block = cp::row_block(*type, offer, item.member);
+            cp::note_unoffered_build_tab(prepared, memo, *type, &block);
+        }
+        cp::note_unoffered_build_tab(prepared, memo, *types.find("Rowless"), nullptr);
+        prepared.load_collector.merge(prepared.load_buffer);
+        const auto notes = prepared.load_collector.snapshot();
+        const auto check = [&](const std::string& name, const char* reason, const LoadCategory category) {
+            const auto noted = std::count_if(notes.begin(), notes.end(), [&](const auto& note) { return note.object == name; });
+            expect(noted == (reason ? 1 : 0), name + (reason ? ": is noted once" : ": is not noted"));
+            if (reason) expect(std::any_of(notes.begin(), notes.end(), [&](const auto& note) {
+                return note.object == name && note.code == "EAWR-LOAD-1240" && note.tag == "Build_Tab_Land_Units"
+                    && note.classification == category && note.retail.find(reason) != std::string::npos;
+            }), name + ": the note gives its reason");
+        };
+        for (const auto& item : rows) check(item.name, item.reason, item.category);
+        check("Rowless", "no production row", LoadCategory::retail_accepts);
+    }
+    eawr::testing::remove_temp_directory(root);
+}
+
+// #8174: Required_Planets closes a type's row on the planets it does not name, the campaign's first planet here. That is no reason
+// for a note: the type is offered on the planet it names. Runs the setup's own production pass over a two-planet campaign.
+void required_planets_build_tab_note() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-required-planets-note-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&](const char* path, const std::string& value) {
+        std::filesystem::create_directories((root / path).parent_path());
+        std::ofstream output(root / path);
+        output << value;
+        expect(output.good(), "required planets fixture is written");
+    };
+    const auto row = [](const char* element, const char* name, const char* behavior) {
+        return std::string("<") + element + " Name=\"" + name + "\"><Behavior>" + behavior + "</Behavior><Affiliation>A</Affiliation>"
+            "<Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>"
+            "<Required_Ground_Base_Level>1</Required_Ground_Base_Level><Required_Planets>Second</Required_Planets>"
+            "<Build_Tab_Land_Units>Yes</Build_Tab_Land_Units></" + element + ">";
+    };
+    const auto planet = [](const char* name, const char* position) {
+        return std::string("<Planet Name=\"") + name + "\"><Behavior>PLANET</Behavior><Galactic_Position>" + position + "</Galactic_Position>"
+            "<Planet_Surface_Accessible>Yes</Planet_Surface_Accessible></Planet>";
+    };
+    write("Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write("Data/XML/Objects.xml", "<Objects>" + planet("First", "0, 0, 0") + planet("Second", "100, 0, 0") + row("GroundCompany", "Local", "DUMMY_GROUND_COMPANY")
+        + row("TransportUnit", "Carrier", "TRANSPORT") + "</Objects>");
+    write("Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write("Data/XML/Factions.xml", R"XML(<Factions>
+      <Faction Name="A"><Is_Playable>Yes</Is_Playable><Benefits_From_Corruption>No</Benefits_From_Corruption></Faction>
+      <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)XML");
+    write("Data/XML/CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
+    write("Data/XML/Campaigns.xml", "<Campaigns><Campaign Name=\"Pair\"><Locations>First,Second</Locations></Campaign></Campaigns>");
+    write("Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>"); write("Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("Data/XML/AbilityFiles.xml", "<AbilityFiles/>"); write("Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write("Data/XML/GameConstants.xml", "<GameConstants/>");
+    {
+        eawr::vfs::MountSpec mount;
+        mount.layer_id = "required-planets-note";
+        mount.data_root = root / "Data";
+        const auto files = eawr::vfs::Vfs::mount(std::vector{mount}).value();
+        cp::Prepared prepared;
+        prepared.catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value().catalog;
+        prepared.data = eawr::data::galactic::load_galactic_data(files, prepared.catalog).value();
+        prepared.starting.types = eawr::units::galactic_type_table(prepared.catalog);
+        prepared.starting.bindings = {{1, "Carrier"}, {2, "Local"}};
+        prepared.production_speed = prepared.ai_time = eawr::sim::math::Fixed::from_integer(1).value();
+        cp::CampaignSetupOptions options;
+        options.players = {{{1, 1, 0}, "A", true}, {{2, 2, 0}, "Neutral", true}};
+        options.types = prepared.starting.bindings;
+        const auto plan = cp::plan_campaign_setup(prepared.data, prepared.starting.types, "Pair", options);
+        if (!plan) throw std::runtime_error("required planets fixture: " + eawr::core::format_diagnostic(plan.error()));
+        auto setup = plan.value().galaxy();
+        setup.production.emplace(); setup.control.emplace(); setup.player_economy.emplace();
+        for (const auto& location : plan.value().locations()) {
+            gc::PlanetProduction production; production.planet = location.planet->id;
+            gc::ControlPlanet control; control.planet = production.planet;
+            gc::PlanetControl state; state.planet = production.planet; state.target_player = 1;
+            setup.production->planets.push_back(std::move(production));
+            setup.control->planets.push_back(std::move(control)); setup.control->state.push_back(state);
+        }
+        const auto completed = cp::complete_production(prepared, plan.value(), setup);
+        if (!completed) throw std::runtime_error("required planets fixture: " + eawr::core::format_diagnostic(completed.error()));
+        std::vector<bool> open;
+        for (const auto& at : completed.value().planets) for (const auto& offered : at.offers)
+            if (offered.type == 2) open.push_back(offered.direct_build_allowed);
+        expect(open == std::vector<bool>{false, true}, "the type is closed on the first planet and open on the one it names");
+        prepared.load_collector.merge(prepared.load_buffer);
+        const auto notes = prepared.load_collector.snapshot();
+        const auto noted = [&](const std::string_view name) {
+            return std::count_if(notes.begin(), notes.end(),
+                [&](const auto& note) { return note.code == "EAWR-LOAD-1240" && note.object == name; });
+        };
+        expect(noted("Local") == 0, "a type offered on the planet it names is not noted");
+        expect(noted("Carrier") == 1, "a transport with Required_Planets is still noted once");
+        expect(std::any_of(notes.begin(), notes.end(), [](const auto& note) {
+            return note.object == "Carrier" && note.retail.find("a transport") != std::string::npos;
+        }), "the transport's note gives its own reason");
+    }
+    eawr::testing::remove_temp_directory(root);
+}
+
 // The galaxy preview's start owners (campaign_start_owners, read from the campaign data alone) against the owners the
 // campaign's real setup places, for every listed campaign of the installed game.
 void installed_start_owners() {
@@ -2249,7 +2421,7 @@ void installed_unscouted_intel() {
                     for (const auto& view : view_snapshot->observations()) {
                         if (view.player != local || view.planet != target) continue;
                         // The viewer supplies a display trait for every type (hero class) through the live helper.
-                        struct Row { bool hero{}, named_hero{}, force_sensitive{}; std::optional<float> max_health; };
+                        struct Row { bool hero{}, named_hero{}, force_sensitive{}; std::optional<float> damage; };
                         std::map<std::string, Row> art;
                         std::map<gc::TypeId, std::string> type_names;
                         for (const auto& fleet : view_snapshot->fleets())
@@ -2674,12 +2846,11 @@ void galactic_queue_cap_constant() {
             std::string("Max_Build_Queue ") + zero + " is accepted as a cap of 0 (every human buy refused)");
     expect(cap(std::string_view("1")) && cap(std::string_view("1")).value() == 1, "an authored 1 caps at 1");
     expect(cap(std::string_view("5")) && cap(std::string_view("5")).value() == 5, "an authored 5 equals the stock cap");
-    // Above 62 the original's saves break (63+ entries), so setup still refuses, not silently clamps.
-    for (const char* bad : {"63", "1000000", "2147483647"}) {
-        const auto refused = cap(std::string_view(bad));
-        expect(!refused, std::string("Max_Build_Queue ") + bad + " is refused, not silently clamped");
-        if (!refused) expect(refused.error().message.find("63 entries") != std::string::npos, "the refusal says why (saves break at 63)");
-    }
+    // WGEP-174: a cap of 63 or more is used as authored; text past the 32-bit range saturates as in the shared integer reader.
+    for (const auto& [text, value] : {std::pair{"63", 63U}, std::pair{"1000000", 1000000U}, std::pair{"2147483647", 2147483647U},
+             std::pair{"99999999999", 2147483647U}})
+        expect(cap(std::string_view(text)) && cap(std::string_view(text)).value() == value,
+            std::string("Max_Build_Queue ") + text + " is the cap as authored");
 }
 // LSA-17/18: temporary XML overlays exercise the live readers and full campaign root.
 void installed_retail_production_numbers() {
@@ -2878,6 +3049,9 @@ void installed_retail_production_numbers() {
     const auto queued = load(4, "1", false, "3");
     expect(queued.first.production && queued.first.production->maximum_human_queue == 3,
         "WGEP-27 an authored Max_Build_Queue of 3 caps the galactic human queue at 3");
+    const auto long_queue = load(4, "1", false, "100");
+    expect(long_queue.first.production && long_queue.first.production->maximum_human_queue == 100,
+        "WGEP-174 an authored Max_Build_Queue of 100 starts the campaign with a cap of 100");
     const auto omitted = load(4, "1", true);
     expect(omitted.first.economy_corruption && std::all_of(omitted.first.economy_corruption->players.begin(), omitted.first.economy_corruption->players.end(),
         [](const auto& player) { return !player.benefits; }), "WGS-94 real XML omission defaults the raw economy catalog flag false for playable factions too");
@@ -3585,6 +3759,7 @@ int main(int argc, const char* const argv[]) {
         else if (argc == 2 && std::string_view(argv[1]) == "--origin-starbases") installed_origin_starbases();
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owners") installed_start_owners();
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owner-order") start_owner_order();
+        else if (argc == 2 && std::string_view(argv[1]) == "--build-tab-notes") { unoffered_build_tab_notes(); required_planets_build_tab_note(); }
         else if (argc == 2 && std::string_view(argv[1]) == "--native-ai-restore-matrix") {
             // Where does the restore start to refuse, and does the single-player shape refuse too?
             installed_coop_native_ai_restore("Sandbox_Equal_Footing_Underworld", 300, true);

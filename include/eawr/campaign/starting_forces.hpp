@@ -73,4 +73,13 @@ void omit_unusable_templates(sim::galactic::NestedCreationSetup&, std::set<sim::
 [[nodiscard]] core::Result<void> apply_starting_force_placement(
     const StartingForceInputs&, const StartingForceRequest&, const StartingForcePlacement&,
     sim::galactic::GalacticSetup&, CampaignPlacementContext&);
+// WST-31/33, WGS-80: what the campaign's start tells the plots, which are loaded before the forces are placed. The plan's records
+// are walked in the order they were placed (WGS-70), so a base that a later record replaced and a structure that a base cleared
+// are told too; `world`, still at tick zero, says which records made an object. The forces are told at neutral planets, the
+// multiplayer heroes (WGS-14) at the planets' owners: whether a hero was created is decided again at its own turn, and all that
+// a created hero's record made is told. Nothing here is saved: a load or replay walks the same plan again.
+[[nodiscard]] std::vector<sim::galactic::GalacticSession::StoryCreationNotice> starting_creation_notices(
+    const CampaignSetupPlan&, const data::galactic::GalacticData&, const sim::galactic::GalacticSession& world);
+// WGS-14 / WGS-01a: whether a home planet has production behaviour, from either authored list.
+[[nodiscard]] bool home_has_production(const CampaignSetupPlan&, const data::galactic::GalacticData&, sim::galactic::PlanetId home);
 } // namespace eawr::campaign

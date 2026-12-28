@@ -86,7 +86,8 @@ bool Goals::dialog(const Dialog& d, const LocalPresentation& local, Presentation
     };
     // WST-58 default tag; chapter value is supplied by caller, default is a named seam.
     const auto tag = d.tag.empty() ? d.file + "_" + std::to_string(d.chapter) : d.tag;
-    Goal goal{d.file, d.variable, tag, d.chapter, false, false, d.remove_after_viewed.value_or(d.tag.empty())}; // WST-58: test the authored tag
+    Goal goal{d.file, d.variable, tag, d.chapter, false, false, d.remove_after_viewed.value_or(d.tag.empty()),
+        d.subplot, d.event}; // WST-58: test the authored tag
     auto row = std::find_if(state_.goals.begin(), state_.goals.end(), [&](const auto& g) { return g.tag == tag; });
     if (row == state_.goals.end()) state_.goals.insert(state_.goals.begin(), goal); // WST-58: newest first
     else {

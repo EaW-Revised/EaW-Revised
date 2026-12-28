@@ -12,8 +12,12 @@
 namespace eawr::presentation::godot_backend::detail {
 
 struct ParticleResidencyPolicy final {
-    [[nodiscard]] static constexpr bool immediate(const bool terminal, const bool reuse_enabled,
-        const bool reuse_allowed) noexcept { return terminal && !(reuse_enabled && reuse_allowed); }
+    // An emitter whose draw order never depends on resource identity gets its material, mesh and instance with
+    // its first geometry. Many effects end out of view without any. Opaque draws may sort by resource identity,
+    // and a fog consumer is registered per material, so both keep creating them at spawn.
+    [[nodiscard]] static constexpr bool defer_draw(const bool opaque, const bool fog) noexcept {
+        return !opaque && !fog;
+    }
     [[nodiscard]] static constexpr bool keep_identity(const bool terminal, const bool opaque,
         const bool fog = false) noexcept {
         return !terminal && (opaque || fog);
@@ -89,8 +93,7 @@ private:
     return bytes;
 }
 
-// Retired resources only. Shared textures are conservatively charged in full
-// for every retained emitter. Refusal leaves ownership with the caller, which
+// Retired resources only. Refusal leaves ownership with the caller, which
 // uses the ordinary destruction path; there are no deferred-free queues.
 template<class Value>
 class ParticleReuseCache final {
@@ -112,8 +115,18 @@ public:
     }
 
     [[nodiscard]] std::optional<Value> take(const ParticleReusePolicy& policy) {
-        const auto found = std::find_if(entries_.begin(), entries_.end(),
-            [&](const auto& entry) { return entry.policy == policy; });
+        return take(policy, [](const Value&) { return true; });
+    }
+
+    // The oldest match whose surface fits the new stream, otherwise the oldest match.
+    template<class Fits>
+    [[nodiscard]] std::optional<Value> take(const ParticleReusePolicy& policy, const Fits& fits) {
+        auto found = entries_.end();
+        for (auto entry = entries_.begin(); entry != entries_.end(); ++entry) {
+            if (!(entry->policy == policy)) continue;
+            if (found == entries_.end()) found = entry;
+            if (fits(entry->value)) { found = entry; break; }
+        }
         if (found == entries_.end()) { ++misses_; return std::nullopt; }
         std::optional<Value> result(std::move(found->value));
         bytes_ -= found->bytes;
@@ -135,6 +148,11 @@ public:
             bytes_ -= entry.bytes;
             entries_.pop_front();
         }
+    }
+
+    template<class Visit>
+    void for_each(const Visit& visit) {
+        for (auto& entry : entries_) visit(entry.value);
     }
 
     template<class Release>

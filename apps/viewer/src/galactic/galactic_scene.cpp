@@ -25,8 +25,10 @@
 #include "settings_store.hpp"
 #include "planet_thumbnail_model.hpp"
 #include "planet_effect_defaults.hpp"
+#include "shader_activation_owner.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/camera/constants_source.hpp"
@@ -169,7 +171,7 @@ struct SurfaceMaterial final {
 }
 
 [[nodiscard]] SurfaceMaterial plan_surface_material(const assets::Model& model, const space::SceneSurface& surface,
-                                                    const space::EnvironmentEffectInputs& inputs, const std::string_view planet_alias,
+                                                    const space::EnvironmentEffectInputs& inputs,
                                                     const PlanetEffectDefaults& defaults) {
     SurfaceMaterial result{
         MaterialDescription{
@@ -186,7 +188,8 @@ struct SurfaceMaterial final {
         {},
     };
     // PS-09: galaxy nebula surfaces use the same authored material plan as space environments.
-    const bool mounted_planet = surface.route == space::SceneRoute::planet && !planet_alias.empty();
+    const std::string alias = defaults.mounted ? scene::mounted_effect_alias(*defaults.mounted, surface.shader) : std::string();
+    const bool mounted_planet = surface.route == space::SceneRoute::planet && !alias.empty();
     if ((surface.route == space::SceneRoute::planet && !mounted_planet) || surface.route == space::SceneRoute::nebula) {
         const space::EnvironmentEffectPlan plan = space::plan_environment_effect(
             model, surface.mesh_index, surface.submesh_index, surface.route == space::SceneRoute::planet ? "galaxy_scroll" : "t0", inputs);
@@ -205,8 +208,8 @@ struct SurfaceMaterial final {
         if (surface.route == space::SceneRoute::planet) bind_planet_atmosphere(result.material, defaults);
         return result;
     }
-    // A Skydome.fx surface (a galaxy model's star sphere) is drawn as the space sky draws it: BaseTexture unlit, the cloud
-    // layer not drawn.
+    // A Skydome.fx surface (a galaxy model's star sphere) is drawn with the plain sky program: BaseTexture unlit, the
+    // cloud layer not drawn. The lit two-layer program of the space sky waits for a galaxy picture (skydome-effect.md).
     if (surface.route == space::SceneRoute::skydome) {
         if (surface.base_texture.empty()) {
             result.skip = "the Skydome.fx surface declares no BaseTexture";
@@ -219,10 +222,12 @@ struct SurfaceMaterial final {
     }
     // MeshAdditiveEmissive.fx is a mod effect (the mod ships it compiled only): its additive blend is drawn with the
     // MeshAdditive adapter and its Emissive value is not read. Approximated, unverified (docs/behaviour/walks/gc-presentation.md, WGP-02a).
-    const std::string_view selector_name = surface.route == space::SceneRoute::planet ? planet_alias
-        : ieq(surface.shader, "MeshAdditiveEmissive.fx") ? std::string_view("MeshAdditive.fx")
-                                                                                         : std::string_view(surface.shader);
-    const scene::LegacySelector* selector = scene::find_legacy_selector(selector_name);
+    const scene::LegacySelector* selector = scene::find_legacy_selector(
+        assets::same_effect(surface.shader, "MeshAdditiveEmissive.fx") ? std::string_view("MeshAdditive.fx")
+            : alias.empty() ? std::string_view(surface.shader) : std::string_view(alias));
+    // CEM-30: alDefault has an adapter for unit and prop models of a mod that ships the file. This plan does not know what is
+    // mounted, and without the file the name is a missing effect (missing_effect_plan), so the galaxy map leaves it out here.
+    if (selector != nullptr && selector->program == legacy::al_default::family.program) selector = nullptr;
     result.legacy_selector = selector;
     if (selector == nullptr) {
         result.skip = "no legacy selector for " + surface.shader;
@@ -234,18 +239,13 @@ struct SurfaceMaterial final {
     result.material.technique = std::string(selector->technique);
     result.material.pass_name = std::string(selector->pass);
     // MT-07: a sunlight glow drawn by the mounted MeshAdditive effect takes that effect's anisotropic sampling.
-    if (defaults.glow_anisotropic && (ieq(surface.shader, "MeshAdditive.fx") || ieq(surface.shader, "MeshAdditive.fxo"))
+    if (defaults.glow_anisotropic && assets::same_effect(surface.shader, "MeshAdditive.fx")
         && surface_takes_sunlight(model, surface))
         result.material.technique = "t0_anisotropic";
     for (const assets::MaterialParameter& parameter : model.meshes[surface.mesh_index].submeshes[surface.submesh_index].parameters)
         result.material.bindings.push_back({parameter.name, parameter.value});
-    result.declared.emplace_back("BaseTexture", surface.base_texture);
+    if (legacy::samples_base_texture(result.material)) result.declared.emplace_back("BaseTexture", surface.base_texture);
     return result;
-}
-
-[[nodiscard]] std::string mounted_planet_alias(const vfs::Vfs& filesystem) {
-    scene::VfsAssetCache cache(filesystem);
-    return scene::compiled_effect_alias(cache.access(), "Planet.fx");
 }
 
 [[nodiscard]] bool surface_reads_clock(const space::SceneRoute route, const MaterialDescription& material) {
@@ -283,16 +283,21 @@ struct SurfaceMaterial final {
         : galactic_family_processing(*planned.legacy_selector, name, normal_maps, route == space::SceneRoute::planet);
 }
 
+[[nodiscard]] PlanetEffectDefaults mounted_defaults(const vfs::Vfs& filesystem) {
+    PlanetEffectDefaults result = mounted_planet_defaults(filesystem);
+    result.mounted = &filesystem;
+    return result;
+}
+
 // The texture read-ahead's plan: what the upload will ask for, per surface, in the order it asks.
 class GalaxyTexturePlanner final : public GalaxyAssetAhead::TexturePlanner {
 public:
     GalaxyTexturePlanner(const vfs::Vfs& filesystem, space::EnvironmentEffectInputs inputs)
-        : filesystem_(&filesystem), inputs_(std::move(inputs)), planet_alias_(mounted_planet_alias(filesystem)),
-          defaults_(mounted_planet_defaults(filesystem)) {}
+        : filesystem_(&filesystem), inputs_(std::move(inputs)), defaults_(mounted_defaults(filesystem)) {}
     [[nodiscard]] std::vector<GalaxyAssetAhead::TextureWant> wants(const assets::Model& model) const override {
         std::vector<GalaxyAssetAhead::TextureWant> result;
         for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
-            const SurfaceMaterial planned = plan_surface_material(model, surface, inputs_, planet_alias_, defaults_);
+            const SurfaceMaterial planned = plan_surface_material(model, surface, inputs_, defaults_);
             if (!planned.skip.empty()) continue;
             bool resolved = true;
             for (const auto& [binding, name] : planned.declared) {
@@ -314,7 +319,6 @@ public:
 private:
     const vfs::Vfs* filesystem_;
     space::EnvironmentEffectInputs inputs_;
-    std::string planet_alias_;
     PlanetEffectDefaults defaults_;
 };
 
@@ -502,7 +506,7 @@ void Overlay::release() {
 using namespace galactic_detail;
 
 bool GalacticMode::State::mount() {
-    if (options.setup_content && !options.lan_start) {
+    if (options.setup_content) {
         const auto& setup = *options.setup_content;
         if (!setup.filesystem || !setup.catalog || setup.profile.empty()) {
             failure = "the campaign setup content snapshot is incomplete";
@@ -532,6 +536,8 @@ bool GalacticMode::State::mount() {
     }
     roots.emplace_back("base", base);
     mount_revised_layer(roots);
+    content_folders.clear();
+    for (const auto& root : roots) content_folders.push_back(ViewerPath::utf8(root.second.parent_path()));
     auto chain = vfs::resolve_manifest_chain(roots);
     if (!chain) {
         failure = core::format_diagnostic(chain.error());
@@ -539,12 +545,15 @@ bool GalacticMode::State::mount() {
     }
     std::vector<std::string> requested_layers;
     for (const auto& manifest : chain.value()) requested_layers.push_back(manifest.mount.layer_id);
-    if (options.setup_content && !options.lan_start) {
+    if (options.setup_content) {
         const auto& setup = *options.setup_content;
         if (setup.matches_chain(options.game_root, options.mod_root, profile, requested_layers)) {
             filesystem = setup.filesystem;
             audio_catalog = setup.catalog;
             layers = setup.layers;
+            shader_generation = setup.shader_generation;
+            shader_receipt = setup.shader_receipt;
+            shaders_settled = setup.shaders_settled;
             return true;
         }
         core::gc_load::trace.mark("gc.mount.content_chain_mismatch");
@@ -660,6 +669,7 @@ bool GalacticMode::State::upload_models() {
     if (filesystem) {
         const auto* saved = ActiveSettings::get();
         const auto selected = eawr::viewer::mesh_detail_setting(*filesystem, saved ? saved->video.detail_level : 3);
+        apply_texture_detail(eawr::viewer::texture_mip_levels(*filesystem));
         if (selected) mesh_detail = *selected;
         else UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
     }
@@ -731,8 +741,7 @@ bool GalacticMode::State::upload_models() {
     };
     const auto environment = content ? content->lighting : galactic_view::galaxy_lighting({});
     const space::EnvironmentEffectInputs inputs = galaxy_effect_inputs(environment);
-    const std::string planet_alias = filesystem ? mounted_planet_alias(*filesystem) : std::string{};
-    const PlanetEffectDefaults defaults = filesystem ? mounted_planet_defaults(*filesystem) : PlanetEffectDefaults{};
+    const PlanetEffectDefaults defaults = filesystem ? mounted_defaults(*filesystem) : PlanetEffectDefaults{};
     // ASD-01: one load note per refused asset and stage, however many objects share it. Published at the next HUD update,
     // whichever way this phase ends.
     animation::DegradedClips degraded;
@@ -902,7 +911,7 @@ bool GalacticMode::State::upload_models() {
                 item.cause = std::move(cause);
                 upload.surfaces.push_back(std::move(item));
             };
-            SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
+            SurfaceMaterial planned = plan_surface_material(model, surface, inputs, defaults);
             const auto placeholder = planned.skip.empty() ? std::nullopt : missing_effect_plan(*filesystem, surface);
             if (placeholder) planned = *placeholder;
             if (!planned.skip.empty()) {
@@ -918,7 +927,7 @@ bool GalacticMode::State::upload_models() {
             SharedTexture primary;
             std::vector<GodotRenderer::BindingTexture> extra;
             std::string missing;
-            if (placeholder) // the placeholder samples no texture stage
+            if (placeholder || !legacy::samples_base_texture(material)) // neither samples a base texture
                 primary = std::make_shared<const assets::Texture>(family_placeholder_texture(legacy::TexturePlaceholder::black));
             for (const auto& [binding, name] : declared) {
                 std::string logical;
@@ -970,7 +979,7 @@ bool GalacticMode::State::upload_models() {
             // named in the scene report and, on a layer model, noted once.
             std::string part;
             if (surface.route == space::SceneRoute::skydome) {
-                part = surface.skipped;
+                if (surface.skydome) part = "Skydome.fx cloud layer (CloudTexture, CloudScale, CloudScrollRate) is not drawn; only BaseTexture is";
                 // The star sphere draws behind the layer's other surfaces: the space sky's lowest priority (it writes no depth).
                 if (auto ordered = target.set_material_priority(item.asset, -128); !ordered)
                     part += (part.empty() ? "" : "; ") + std::string("draw order: ") + core::format_diagnostic(ordered.error());
@@ -990,6 +999,9 @@ bool GalacticMode::State::upload_models() {
         // A model may be particles only (hidden meshes and proxies): the planet still takes it.
         if (!upload.proxies.empty()) upload.status = "drawn";
         if (upload.status != "drawn" && upload.cause.empty()) upload.cause = "no surface of the model could be drawn";
+        // The other layers' objects noted each surface as it was skipped.
+        if (upload.layer == 0 && upload.status != "drawn")
+            for (auto& note : viewer::galactic::undrawn_planet_notes(*filesystem, planet.model, upload.surfaces)) degraded.add(std::move(note));
         finish();
     }
     if (chained_by_upload != 0)
@@ -1141,6 +1153,7 @@ void GalacticMode::State::apply_distance_fade() {
         }
         const std::array<float, 3> tint = planet.id == selection_cursor_id ? selection_cursor.tint : std::array<float, 3>{1.0F, 1.0F, 1.0F};
         DistanceFadeEntry entry{planet.id, layer, model.logical_path, excluded, fade, 0, 0, 0, {tint[0] * fade, tint[1] * fade, tint[2] * fade}, std::nullopt, std::nullopt, std::nullopt};
+        std::vector<sim::EntityId> parts;
         for (const ModelUpload::Surface& surface : model.surfaces) {
             if (surface.status != "drawn") continue;
             const auto piece = piece_entities.find({planet.id, surface.asset});
@@ -1155,11 +1168,12 @@ void GalacticMode::State::apply_distance_fade() {
                 ++entry.shield_surfaces;
                 if (!entry.shield_piece) entry.shield_piece = piece->second;
             } else {
-                planet_renderer(planet.id).set_unit_opacity(piece->second, fade);
+                parts.push_back(piece->second);
                 ++entry.alpha_surfaces;
                 if (!entry.alpha_piece) entry.alpha_piece = piece->second;
             }
         }
+        planet_renderer(planet.id).set_object_opacity(parts, fade);
         distance_fade_report.push_back(std::move(entry));
     }
 }
@@ -1207,8 +1221,19 @@ bool GalacticMode::State::service_corruption(const double elapsed) {
     if (game && audio_catalog && galaxy_setup.ability_host) {
         const auto events = game->galactic_events_after(effect_event_cursor, sim::SeatId{galaxy->local.seat});
         for (const auto& published : events.events) {
-            if (!published.feedback || published.feedback->kind != sim::galactic::GalacticFeedbackNotice::Kind::planet_destroyed) continue;
+            if (!published.feedback) continue;
             const auto& notice = *published.feedback;
+            // WGP-50: a sabotage or a super weapon hack attaches its GameConstants effect to the planet.
+            if (const auto effect = galactic_view::ability_effect(notice, galaxy->local.player, content->ability_effects)) {
+                const auto at = std::find_if(galaxy->planets.begin(), galaxy->planets.end(), [&](const auto& row) { return row.id == notice.planet; });
+                if (at == galaxy->planets.end()) continue;
+                auto [art, inserted] = script_particle_art.try_emplace(std::string(effect->particle_type));
+                if (inserted) art->second = galactic_view::load_particle_object_art(*audio_catalog, effect->particle_type);
+                publication.effects.push_back({published.cursor, notice.planet, effect->kind, art->second.target_particle, at->position,
+                    static_cast<std::size_t>(art->second.layer), art->second.lifetime_seconds, std::nullopt, art->second.scale});
+                continue;
+            }
+            if (notice.kind != sim::galactic::GalacticFeedbackNotice::Kind::planet_destroyed) continue;
             if (notice.player != galaxy->local.player) continue;
             const auto name = production_names.find(notice.source_type);
             const auto& profiles = galaxy_setup.ability_host->profiles;
@@ -1526,8 +1551,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
         }
     }
     const space::EnvironmentEffectInputs inputs = galaxy_effect_inputs(environment);
-    const std::string planet_alias = mounted_planet_alias(filesystem);
-    const PlanetEffectDefaults defaults = mounted_planet_defaults(filesystem);
+    const PlanetEffectDefaults defaults = mounted_defaults(filesystem);
     std::map<std::string, assets::Texture> textures;
     const auto load_texture = [&](const std::string_view declared, const scene::TextureProcessing processing) -> std::optional<assets::Texture> {
         const auto path = probe_texture(filesystem, declared);
@@ -1544,7 +1568,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
     std::string last_skip;
     for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
         if (!galactic_view::surface_drawn(eawr::viewer::model_preview::mesh_levels(surface.mesh_name).alt, alternate)) continue;
-        SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
+        SurfaceMaterial planned = plan_surface_material(model, surface, inputs, defaults);
         const auto placeholder = planned.skip.empty() ? std::nullopt : missing_effect_plan(filesystem, surface);
         if (placeholder) planned = *placeholder;
         if (!planned.skip.empty()) { last_skip = std::move(planned.skip); continue; }
@@ -1554,7 +1578,8 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
         item.geometry.meshes.front().submeshes = {model.meshes[surface.mesh_index].submeshes[surface.submesh_index]};
         item.material = planned.material;
         std::optional<assets::Texture> primary;
-        if (placeholder) primary = family_placeholder_texture(legacy::TexturePlaceholder::black);
+        if (placeholder || !legacy::samples_base_texture(planned.material))
+            primary = family_placeholder_texture(legacy::TexturePlaceholder::black);
         bool missing = false;
         for (const auto& [binding, name] : planned.declared) {
             auto texture = load_texture(name, declared_processing(planned, surface.route, binding, surface_takes_sunlight(model, surface)));

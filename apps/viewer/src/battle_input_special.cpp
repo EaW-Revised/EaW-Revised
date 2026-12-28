@@ -112,6 +112,7 @@ bool BattleInput::ability_filter_admits(const sim::EntityId target, const LiveSe
     if (!ability_target_ || live.tables() == nullptr) return true;
     const auto* victim = live.snapshot_index().instance(target);
     if (victim == nullptr) return true;
+    const auto state = ui::ability_target_state(*victim, live.combat(), live.motion());
     const auto& types = live.tables()->units;
     bool resolved = false;
     for (const auto entity : ability_target_->units) {
@@ -122,8 +123,8 @@ bool BattleInput::ability_filter_admits(const sim::EntityId target, const LiveSe
         if (type == types.end()) continue;
         resolved = true;
         // A squadron's container holds its team handlers (AB-60); any aiming unit that admits the target is enough.
-        if (ui::ability_target_admitted(type->special_abilities, ability_target_->ability, victim->type_id, victim->category_bits)
-            && ui::ability_target_admitted(type->team_special_abilities, ability_target_->ability, victim->type_id, victim->category_bits))
+        if (ui::ability_target_admitted(type->special_abilities, ability_target_->ability, state)
+            && ui::ability_target_admitted(type->team_special_abilities, ability_target_->ability, state))
             return true;
     }
     return !resolved;

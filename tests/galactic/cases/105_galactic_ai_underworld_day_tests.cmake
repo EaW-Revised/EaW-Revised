@@ -33,9 +33,10 @@ eawr_add_game_data_test(NAME galactic_ai_underworld_day_remake_late COMMAND gala
 set_tests_properties(galactic_ai_underworld_day_remake_late PROPERTIES LABELS "game-data;mod-data;observation;batch-only"
     TIMEOUT 21600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0;EAWR_AI_DAY_MOD_ID=1770851727;EAWR_GCAI_TEST_SCHEDULE=late")
 
-# The first two windows of the Remake late-inline day (the divergence probe: prints the first differing tick and component).
+# The first four windows (15 ticks each) of the Remake late-inline day (the divergence probe: prints the first differing tick and
+# component). The run ends on a window's last tick: before it the late arm has not counted the open window's refusals yet.
 eawr_add_game_data_test(NAME galactic_ai_underworld_day_remake_late_head COMMAND galactic_area_ai_observation galactic_ai_underworld_day_tests
-    64 GC_Standard_Web_Way_Imperial)
+    60 GC_Standard_Web_Way_Imperial)
 set_tests_properties(galactic_ai_underworld_day_remake_late_head PROPERTIES LABELS "game-data;mod-data;observation;batch-only"
     TIMEOUT 3600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0;EAWR_AI_DAY_MOD_ID=1770851727;EAWR_GCAI_TEST_SCHEDULE=late")
 

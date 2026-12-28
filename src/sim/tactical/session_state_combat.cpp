@@ -215,6 +215,19 @@ void TacticalSession::Impl::append_canonical_command_bonuses_state(std::vector<s
                 for (const auto target : source.targets) sim::detail::append_u64(bytes, target);
             }
         }
+        if (!command_ledger.lasting.empty()) {
+            // WBR-04: the entries of reversed modifiers that have ended; no live source can give them back.
+            constexpr std::array<std::uint8_t, 4> lasting_tag{'L', 'M', 'O', 'D'};
+            bytes.insert(bytes.end(), lasting_tag.begin(), lasting_tag.end());
+            sim::detail::append_u64(bytes, command_ledger.lasting.size());
+            for (const auto& row : command_ledger.lasting) {
+                sim::detail::append_u64(bytes, row.source);
+                const auto& profile = economy.command_bonuses[row.profile];
+                sim::detail::append_u64(bytes, profile.type);
+                sim::detail::append_u32(bytes, profile.slot);
+                sim::detail::append_u32(bytes, row.owner);
+            }
+        }
 }
 
 void TacticalSession::Impl::append_canonical_projectile_defence_state(std::vector<std::uint8_t>& bytes) const {

@@ -76,11 +76,11 @@ struct Builder {
     Limits limits;
     std::map<std::string, std::size_t> parameters;
     Location location;
-    std::size_t retained{};
+    std::size_t retained{}, copied{};
     explicit Builder(Limits bounded) : limits(bounded) {}
     assets::EffectView& view() { return storage->view; }
     void budget() {
-        if (view().types.size() + view().values.size() + view().states.size() + view().objects.size() + view().initializers.size() > limits.nodes)
+        if (view().types.size() + view().values.size() + view().states.size() + view().objects.size() + view().initializers.size() + copied > limits.nodes)
             fail(Failure::budget, location);
     }
     void retain(std::size_t amount) { if (amount > limits.bytes - retained) fail(Failure::budget, location); retained += amount; }
@@ -207,6 +207,9 @@ struct Builder {
             if (reference.size() >= 2 && reference.front() == '<' && reference.back() == '>') reference = trim(reference.substr(1, reference.size() - 2));
             if (parameters.contains(reference)) {
                 const auto parameter = parameters.at(reference); const auto target = view().parameters[parameter].value;
+                // A reference to a sampler copies its state list: count the entries before the copy (SFX-08).
+                for (const auto& element : view().values[target].sampler_elements) copied += element.states.size();
+                budget();
                 out.value = view().values.size(); auto copy = view().values[target];
                 copy.initializer = view().initializers.size(); view().values.push_back(std::move(copy));
                 assets::EffectInitializer initializer; initializer.kind = assets::EffectInitializerKind::parameter_reference;
@@ -237,6 +240,7 @@ struct Builder {
                 view().values[view().parameters[i].value].sampler_elements[0].states.push_back(index);
             }
         }
+        if (storage->graph.stages.size() > limits.stages) fail(Failure::budget, storage->graph.stages[limits.stages].location);
         for (const auto& stage : storage->graph.stages) {
             location = stage.location;
             if (!compiler) fail(Failure::stage_compile, location);
@@ -278,17 +282,6 @@ Produced produce(Graph graph, const Compile& compiler, Limits limits) {
     catch (const Refusal& error) { return {{}, error.diagnostic}; }
     catch (const std::bad_alloc&) { return {{}, Diagnostic{Failure::budget, {}, {}}}; }
 }
-Produced compile(shader_runtime::CompilerSession& session, const shader_runtime::PreprocessedSource& source,
-    Limits limits, shader_runtime::SourceLimits compiler_limits) {
-    if (source.dependencies.empty()) return {{}, Diagnostic{Failure::selection, {}, {}}};
-    std::vector<assets::Source> inputs;
-    for (const auto& dependency : source.dependencies) inputs.push_back(dependency.source);
-    auto parsed = parse(source.expanded, inputs.front(), inputs, limits);
-    if (!parsed.graph) return {{}, parsed.diagnostic};
-    return produce(std::move(*parsed.graph), [&](auto stage_text, auto entry, auto profile) {
-        return shader_runtime::compile_source_stage(session, source, stage_text, entry, profile, compiler_limits);
-    }, limits);
-}
 core::Result<Selection> select(const vfs::Vfs& mounted, std::string_view logical_stem, const Allowed& allowed, const Allowed& mod_source) {
     for (const auto form : {Form::compiled, Form::source}) {
         auto record = mounted.stat(std::string(logical_stem) + (form == Form::compiled ? ".fxo" : ".fx"));
@@ -315,7 +308,8 @@ bool source_identity(shader_cache::Identity& identity, const Selection& selectio
     // field here is the activation root; expanded-input binds resolved context.
     for (const auto& dependency : source.dependencies) identity.includes.push_back({root.source.logical_path, dependency.source.logical_path, hex(dependency.sha256), dependency.source.source_id, dependency.source.layer_id, std::string(vfs::to_string(dependency.source.origin))});
     for (const auto& macro : source.macros) identity.macros.push_back({macro.name, macro.value});
-    for (const auto& stage : graph.stages) identity.stages.push_back({stage.profile.starts_with("vs_") ? "vertex" : "pixel", stage.entry, stage.profile, {}, hash(graph.stage_text)});
+    const auto stage_text = hash(graph.stage_text);
+    for (const auto& stage : graph.stages) identity.stages.push_back({stage.profile.starts_with("vs_") ? "vertex" : "pixel", stage.entry, stage.profile, {}, stage_text});
     identity.package_sha256 = hex(source.compiler.package_lock_sha256);
     identity.compiler_abi = hex(source.compiler.public_c_abi.manifest_sha256);
     identity.capability_manifest = hex(source.compiler.capability_manifest_sha256);

@@ -14,10 +14,10 @@
 
 namespace eawr::presentation::shader_states {
 std::string_view field_name(const Field field) noexcept {
-    constexpr std::array<std::string_view, 31U> names{"depth_test", "depth_write", "depth_compare", "cull", "alpha_test",
+    constexpr std::array<std::string_view, 32U> names{"depth_test", "depth_write", "depth_compare", "cull", "alpha_test",
         "alpha_compare", "alpha_reference", "blend_enabled", "blend_source", "blend_destination", "blend_operation",
         "separate_alpha", "alpha_source", "alpha_destination", "alpha_operation", "color_mask", "srgb_write", "depth_bias",
-        "slope_bias", "stencil_enabled", "address_u", "address_v", "address_w", "border_color", "min_filter", "mag_filter",
+        "slope_bias", "stencil_enabled", "fog_enabled", "address_u", "address_v", "address_w", "border_color", "min_filter", "mag_filter",
         "mip_filter", "lod_bias", "max_mip", "anisotropy", "srgb_texture"};
     const auto index = static_cast<std::size_t>(field);
     return index < names.size() ? names[index] : "unknown";
@@ -69,7 +69,10 @@ constexpr auto render_rules = std::to_array<Rule>({
     {102U, Field::alpha_operation, Domain::blend_operation}, {73U, Field::color_mask, Domain::mask},
     {97U, Field::srgb_write, Domain::boolean}, {98U, Field::depth_bias, Domain::floating},
     {79U, Field::slope_bias, Domain::floating}, {22U, Field::stencil_enabled, Domain::boolean},
+    {14U, Field::fog_enabled, Domain::boolean},
 });
+// The switch for multisample antialiasing. Written at its default, on, it changes nothing, so it is no state of a plan.
+constexpr std::uint32_t multisample_switch = 68U;
 constexpr auto sampler_rules = std::to_array<Rule>({
     {165U, Field::address_u, Domain::address}, {166U, Field::address_v, Domain::address},
     {167U, Field::address_w, Domain::address}, {168U, Field::border_color, Domain::word},
@@ -134,13 +137,15 @@ public:
     core::Result<Plan> run(std::span<const std::size_t> states, bool sampler) {
         try {
             if (states.size() > limits_.states) fail(limit, "state count budget exceeded");
-            step(states.size()); plan_.state_order.assign(states.begin(), states.end());
+            step(states.size()); plan_.state_order.reserve(states.size());
             for (const auto index : states) {
                 offset_ = index < effect_.states.size() ? effect_.states[index].byte_offset : 0U;
                 step();
                 if (index >= effect_.states.size()) fail(descriptor, "state index is out of range");
                 const auto& state = effect_.states[index]; offset_ = state.byte_offset;
                 if (state.selector != (sampler ? 256U : 0U)) fail(unsupported, "unsupported state selector");
+                if (!sampler && state.identifier == multisample_switch) { multisampled(state); continue; }
+                plan_.state_order.push_back(index);
                 if (!sampler && (state.identifier == 146U || state.identifier == 147U)) { shader(index); continue; }
                 if (sampler && state.identifier == 164U) { texture(index); continue; }
                 if (state.shader) fail(descriptor, "numeric state has a shader assignment");
@@ -212,6 +217,12 @@ private:
             index = effect_.parameters[*initializer.parameter].value;
         }
     }
+    void multisampled(const assets::EffectState& state) {
+        if (state.shader) fail(descriptor, "numeric state has a shader assignment");
+        const auto& item = value(state.value); scalar(item);
+        if (item.initializer || type(item).kind == EffectValueKind::floating || word(item.bytes) != 1U)
+            fail(unsupported, "a pass that turns multisample antialiasing off is unsupported");
+    }
     void shader(std::size_t index) {
         const auto& state = effect_.states[index];
         static_cast<void>(type(value(state.value)));
@@ -269,7 +280,8 @@ std::vector<DefaultState> render_defaults(bool depth_attachment) {
         {Field::blend_operation, BlendOperation::add}, {Field::separate_alpha, false}, {Field::alpha_source, BlendFactor::one},
         {Field::alpha_destination, BlendFactor::zero}, {Field::alpha_operation, BlendOperation::add},
         {Field::color_mask, std::uint32_t{15U}}, {Field::srgb_write, false}, {Field::depth_bias, 0.0F},
-        {Field::slope_bias, 0.0F}, {Field::stencil_enabled, false}};
+        {Field::slope_bias, 0.0F}, {Field::stencil_enabled, false},
+        {Field::fog_enabled, true}}; // the scene decides about its distance fog; a pass can only stay out of it (S-37)
 }
 std::vector<DefaultState> sampler_defaults() {
     return {{Field::address_u, Address::wrap}, {Field::address_v, Address::wrap}, {Field::address_w, Address::wrap},
@@ -279,6 +291,10 @@ std::vector<DefaultState> sampler_defaults() {
 }
 core::Result<Plan> normalize_pass(const assets::EffectView& effect, const assets::EffectPass& pass, Limits limits) {
     return Builder(effect, limits).run(pass.states, false);
+}
+bool is_filter_state(std::uint32_t identifier) noexcept {
+    return std::any_of(sampler_rules.begin(), sampler_rules.end(),
+        [&](const Rule& rule) { return rule.identifier == identifier && rule.domain == Domain::filter; });
 }
 core::Result<Plan> normalize_sampler(const assets::EffectView& effect, const assets::EffectSamplerElement& sampler, Limits limits) {
     return Builder(effect, limits).run(sampler.states, true);

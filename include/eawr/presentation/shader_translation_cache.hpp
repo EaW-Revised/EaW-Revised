@@ -41,11 +41,16 @@ struct Identity final {
     std::string package_sha256, compiler_abi, capability_manifest, options_manifest_sha256;
     std::uint32_t descriptor_version{assets::effect_descriptor_version};
     std::uint32_t result_schema_version{1}, options_manifest_version{1};
-    std::string selection_policy, resolver_policy, translator, emitter;
+    // STC-08: what is stored is the translator's own output. The step that turns it into the engine's shader language, the choice
+    // of a technique, the engine, its renderer and the graphics card all come after it, so none of them is a field here: a
+    // change of theirs must not translate again, and whether they accept the shader is decided anew at every start.
+    std::string selection_policy, resolver_policy, translator;
+    // Provenance for the activation's own records, like the same three fields of an Include: not part of the key (STC-08). A layer
+    // is named by its place in the chain, so a mod added on top renames it while the files stay the same.
     std::string root_source, root_layer, root_origin;
     std::uint32_t parser_schema{1};
-    std::string binding_policy, state_policy, technique_policy, admission_policy;
-    std::string godot_engine, shader_abi, language, renderer, backend, platform, architecture;
+    std::string binding_policy, state_policy, admission_policy;
+    std::string shader_abi, language, platform, architecture;
     // Producer's finite numeric IDs in its canonical order; no ad hoc textual
     // capabilities. Producer validates unknown/conflicting token groups.
     std::vector<std::uint16_t> capabilities, variants;

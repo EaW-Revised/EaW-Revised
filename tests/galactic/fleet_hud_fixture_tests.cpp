@@ -17,8 +17,9 @@
 namespace {
 
 // #8428: the fleet HUD's incremental projection (the developer verify mode's comparison) equals a full projection of
-// every publication across a split, a merge, a move (departure, transit, arrival), a sight change and a presentation
-// index change, and reprojects only the planets whose rows changed. The live view built from the shared projection
+// every publication across a split, a hero joining another fleet, a merge, a script owner change (#8484), a move
+// (departure, transit, arrival), a retreat (#8484), a sight change and a presentation index change, and reprojects only
+// the planets whose rows changed. The live view built from the shared projection
 // equals the one that projects by itself.
 void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     namespace gc = eawr::sim::galactic;
@@ -29,7 +30,9 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     std::vector<gc::FleetDisplayType> traits;
     std::vector<gc::FleetDisplayVisibility> visibility;
     std::map<gc::TypeId, std::string> names;
-    view::configure_fleet_hud_fixture(setup, 1, fixture, traits, visibility, names);
+    // The ground fixture is the one with actor records, which a script owner change needs.
+    if (view::ground_fixture(fixture)) view::configure_ground_fixture(setup, 1, fixture, traits, visibility, names);
+    else view::configure_fleet_hud_fixture(setup, 1, fixture, traits, visibility, names);
     auto created = gc::GalacticSession::create(setup);
     if (!created) { galactic_test::expect(false, label + created.error().message); return; }
     auto session = std::move(created).value();
@@ -79,8 +82,29 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     galactic_test::expect(!cache.last_full(), label + "a tick without publication-wide changes is not a full projection");
     order(gc::TransferFleetMembers{{{601, 7003}}, 0, 2}, "split");
     if (!step("split")) return;
+    const auto carrier = [&](const eawr::sim::EntityId member) -> const gc::Fleet* {
+        for (const auto& fleet : session.snapshot()->fleets())
+            for (const auto& row : fleet.members) if (row.id == member) return &fleet;
+        return nullptr;
+    };
+    // The hero-ranked member (type 1003) joins a fleet that had none.
+    const auto* apart = carrier(7003);
+    if (!apart || apart->id == 601 || apart->id == 602) { galactic_test::expect(false, label + "the split makes a new fleet"); return; }
+    order(gc::TransferFleetMembers{{{apart->id, 7003}}, 602, 0}, "hero join");
+    if (!step("hero join")) return;
+    galactic_test::expect(carrier(7003) && carrier(7003)->id == 602, label + "the hero is in the fleet it joined");
     order(gc::MergeFleets{602, 601}, "merge");
     if (!step("merge")) return;
+    if (setup.census) {
+        // One member goes over to player 2 in a fleet of its own, then the rest of its old fleet stays local.
+        const auto changed = session.set_script_object_owner(7003, 2);
+        galactic_test::expect(changed && changed.value(), label + "the script owner change is applied");
+        check("owner change");
+        galactic_test::expect(carrier(7003) && carrier(7003)->owner == 2 && carrier(7001) && carrier(7001)->owner == 1,
+            label + "only the changed member has a new owner");
+        galactic_test::expect(!cache.last_changed().empty() || cache.last_full(), label + "an owner change reprojects its planet");
+        if (!step("after owner change")) return;
+    }
     if (setup.movement) {
         order(gc::MoveFleet{601, {101, 102}, {}}, "move");
         bool arrived = false;
@@ -91,6 +115,19 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
                 return fleet.id == 601 && fleet.orbit == 102 && !fleet.motion.transit; });
         }
         galactic_test::expect(arrived, label + "the moved fleet arrives at its destination");
+        // A retreat sends the fleet back outside the command stream: it leaves its planet between two ticks.
+        const auto retreated = session.apply_retreat_return(1, 102, 101, false, std::vector<gc::FleetId>{601}, {});
+        galactic_test::expect(bool(retreated), label + "the retreat is applied");
+        if (!retreated) return;
+        check("retreat");
+        galactic_test::expect(carrier(7001) && carrier(7001)->motion.transit.has_value(), label + "the retreating fleet is under way");
+        bool back = false;
+        for (int tick = 0; tick < 600 && !back; ++tick) {
+            if (!step("retreat tick " + std::to_string(tick))) return;
+            const auto* fleet = carrier(7001);
+            back = fleet && fleet->orbit == 101 && !fleet->motion.transit;
+        }
+        galactic_test::expect(back, label + "the retreating fleet arrives");
     }
     // A sight change reprojects that planet alone, on the same publication.
     for (auto& row : visibility) if (row.planet == 103) row.current_visible = true;
@@ -106,13 +143,83 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     static_cast<void>(reused);
 }
 
+// #8484: a member can itself be a fleet, whose combat skip (the card's stealth mark) comes from its own members: those of
+// its fleet row, or of its contents row when it has no fleet row (WGM-38). A change of only the innermost actor record
+// must reproject the planet in both shapes. The publications are built by hand: no command makes this shape.
+void nested_fleet_member_change_reprojects_its_planet(const bool own_fleet_row) {
+    namespace gc = eawr::sim::galactic;
+    namespace view = eawr::viewer::galactic;
+    const std::string label = std::string("#8484 nested fleet ") + (own_fleet_row ? "with a fleet row: " : "with a contents row: ");
+    auto setup = view::synthetic_live_setup();
+    view::configure_synthetic_hud_clock(setup);
+    std::vector<gc::FleetDisplayType> traits;
+    std::vector<gc::FleetDisplayVisibility> visibility;
+    std::map<gc::TypeId, std::string> names;
+    view::configure_ground_fixture(setup, 1, "ground-unit-sale", traits, visibility, names);
+    auto created = gc::GalacticSession::create(setup);
+    if (!created) { galactic_test::expect(false, label + created.error().message); return; }
+    auto session = std::move(created).value();
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    if (!session.step(executor)) { galactic_test::expect(false, label + "startup"); return; }
+    const std::shared_ptr<const gc::GalacticSnapshot> base = session.snapshot();
+    if (!base->movement()) { galactic_test::expect(false, label + "the fixture publishes movement"); return; }
+
+    // Fleet 601 holds only the nested fleet 7001, and that one holds ship 7002.
+    std::vector<gc::Fleet> fleets(base->fleets().begin(), base->fleets().end());
+    auto movement = std::make_shared<gc::MovementSetup>(*base->movement());
+    const auto outer = std::find_if(fleets.begin(), fleets.end(), [](const auto& row) { return row.id == 601; });
+    if (outer == fleets.end()) { galactic_test::expect(false, label + "fleet 601"); return; }
+    outer->members = {{7001, 1000}};
+    if (own_fleet_row) {
+        gc::Fleet inner = *outer;
+        inner.id = 7001; inner.members = {{7002, 1000}};
+        fleets.push_back(inner);
+        std::sort(fleets.begin(), fleets.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    } else {
+        std::erase_if(movement->contents, [](const auto& row) { return row.container == 7001; });
+        movement->contents.push_back({7001, {{7002, 1000}}});
+        std::sort(movement->contents.begin(), movement->contents.end(),
+            [](const auto& a, const auto& b) { return a.container < b.container; });
+    }
+    const auto publish = [&](const bool skips) {
+        auto actors = std::make_shared<std::vector<gc::CensusObject>>(base->actor_records().begin(), base->actor_records().end());
+        for (auto& row : *actors) {
+            if (row.id == 7001) row.combat_role = gc::ActorCombatRole::fleet;
+            if (row.id == 7002) { row.container = 7001; row.abilities.present = true; row.abilities.combat_skip = skips; }
+        }
+        gc::NativeSnapshotChanges changes;
+        changes.fleets = fleets; changes.movement = movement; changes.actors = std::move(actors);
+        return gc::GalacticSnapshot::native_view(base, std::move(changes));
+    };
+    const view::FleetProjectionInputs inputs{1, traits, 8, visibility, {}, {}, {}, {}, 0};
+    // The stealth mark of the cell whose representative is the nested fleet.
+    const auto marked = [](const gc::FleetIntelligence& projection) -> std::optional<bool> {
+        for (const auto& card : projection.cards) for (const auto& group : card.groups)
+            if (group.representative == 7001) return group.stealth;
+        return std::nullopt;
+    };
+    view::IncrementalFleetProjection cache;
+    for (const bool skips : {false, true, false}) {
+        const auto snapshot = publish(skips);
+        const bool first = cache.receipts().full == 0;
+        const auto& incremental = cache.update(snapshot, inputs);
+        galactic_test::expect(view::same_fleet_projection(incremental, view::project_observed_fleets(*snapshot, inputs)),
+            label + "incremental equals full");
+        galactic_test::expect(marked(incremental) == std::optional{skips}, label + "the cell follows the innermost ship");
+        if (!first) galactic_test::expect(!cache.last_full() && cache.last_changed().size() == 1 && cache.last_changed().front() == 101,
+            label + "only the planet of the nested fleet is reprojected");
+    }
+}
+
 } // namespace
 
 int main() {
-    for (const auto fixture : {"fleet-contents", "fleet-slot"}) incremental_fleet_projection_matches_full(fixture);
+    for (const auto fixture : {"fleet-contents", "fleet-slot", "fleet-unknown", "fleet-strongest", "fleet-strongest-owners",
+        "ground-unit-sale"}) incremental_fleet_projection_matches_full(fixture);
+    for (const bool own_fleet_row : {true, false}) nested_fleet_member_change_reprojects_its_planet(own_fleet_row);
     namespace gc = eawr::sim::galactic;
     namespace view = eawr::viewer::galactic;
-    for (const auto name : {"fleet-presence", "fleet-count", "fleet-contents", "fleet-heroes"}) {
+    for (const auto name : {"fleet-presence", "fleet-count", "fleet-contents", "fleet-heroes", "fleet-unknown", "fleet-strongest", "fleet-strongest-owners"}) {
         for (const gc::PlayerId player : {1U, 2U, 3U}) {
             auto setup = view::synthetic_live_setup();
             view::configure_synthetic_hud_clock(setup);

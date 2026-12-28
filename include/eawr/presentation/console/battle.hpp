@@ -23,14 +23,16 @@ namespace eawr::presentation::console {
 
 // One spawn command creates at most this many objects (the design's cap; a larger count is refused, not clamped).
 inline constexpr std::int64_t spawn_count_cap = 50;
-// A creation's script reference (DC-4): the console owns the highest instance of the reference namespace, so it never meets a
-// Lua host's reference; the issuer's command sequence picks the block, which is why a sequence must stay below 2^20.
+// A creation's script reference (DC-4): the console owns the highest instances of the reference namespace, so it never meets a
+// Lua host's reference; the issuer's command sequence picks the block, which is why a sequence must stay below 2^20. In
+// multiplayer each issuer has its own instance (#9058): two players' sequences run apart and can be equal.
 inline constexpr std::uint64_t spawn_reference_instance = sim::tactical::console_spawn_instance;
 // Whether a script reference was minted by a console spawn (its instance bits are the console's own); a unit carrying one is
 // a debug creation on every peer, because the reference travels in the journalled order.
 [[nodiscard]] constexpr bool is_console_spawn_identity(const std::uint64_t identity) noexcept {
     return (identity & sim::tactical::script_creation_namespace) != 0
-        && ((identity & ~sim::tactical::script_creation_namespace) >> (20 + sim::tactical::script_reference_member_bits)) == spawn_reference_instance;
+        && ((identity & ~sim::tactical::script_creation_namespace) >> (20 + sim::tactical::script_reference_member_bits))
+            > spawn_reference_instance - sim::tactical::console_spawn_issuer_limit;
 }
 inline constexpr std::uint64_t spawn_sequence_limit = sim::tactical::console_spawn_sequence_limit;
 // The distance between two objects of one spawn, in world units.
@@ -49,8 +51,9 @@ struct BattleType {
     sim::tactical::TypeId id{};
     std::string name;
     bool spawnable{}; // an object the factory can create for a player (the host filters this; the sim refuses the rest)
-    bool drawable{true}; // the content holds a model for it; false: a spawn still runs but the console says it cannot be drawn
+    bool drawable{true}; // false: a spawn still runs, but the console says its base type is missing and it cannot be drawn
     std::string display{}; // the type's name as the active mod's text database shows it (Text_ID); empty when it has none
+    bool creatable{true};  // the original creates an object for it; false: a spawn is refused and the console says why (RCC-031)
 };
 struct BattleUnit {
     sim::EntityId id{};
@@ -67,9 +70,28 @@ public:
     [[nodiscard]] virtual std::uint64_t next(sim::tactical::PlayerId issuer) = 0;
 };
 
+// `collision` (#12420): which collision shapes this screen draws. Draw only: the simulation, saves and replays never see it.
+struct CollisionDraw {
+    bool hull{};    // what a shot hits
+    bool route{};   // what the movement planner keeps clear of
+    bool parking{}; // space: the circle a group slot or an attack position keeps free
+    [[nodiscard]] constexpr bool any() const noexcept { return hull || route || parking; }
+    friend constexpr bool operator==(const CollisionDraw&, const CollisionDraw&) noexcept = default;
+};
+// `navmesh` (#12420): which layer of the land path grid this screen draws. Draw only, like `collision`.
+struct NavmeshDraw {
+    bool shown{};
+    bool follow{};                       // the plain command: the last selected unit's class and radius, now and after every selection
+    sim::EntityId unit{};                // else, not zero: the movement class and radius of this unit's squad
+    std::string layer;                   // else this movement class (its name in the map's movement classes)
+    sim::math::Fixed radius{};           // and this mover radius; zero shows the bare cells
+    friend bool operator==(const NavmeshDraw&, const NavmeshDraw&) = default;
+};
+
 // What the hosting battle lends. Units must be what the local player can see (the fog-filtered snapshot).
 struct BattleFacts {
     sim::tactical::PlayerId me{};
+    std::uint32_t seat{};       // the local controller seat of a battle whose sides are shared; 0 in any other battle
     std::vector<BattlePlayer> players;
     std::string unnamed_label; // the host's localised label for a slot that names no faction
     PlayerWords words;         // the words of a slot's `AI, team 1` label
@@ -84,6 +106,9 @@ struct BattleFacts {
     bool local_permitted{};     // multiplayer: the lobby host allowed cheats (also where `permitted` is not, as in a land battle)
     bool space{true};           // land skirmishes take money, complete, reveal, damage, ceasefire, endbattle and spawn
     bool debug_ids{};           // the debug ID viewer is switched on in this battle (#10137)
+    CollisionDraw collision;    // the collision shapes this screen draws now
+    bool navmesh{};             // this screen draws the land path grid now
+    std::vector<std::string> navmesh_layers; // the map's movement classes, in its own order (empty in space)
     SequenceSource* sequences{};
 };
 
@@ -104,6 +129,8 @@ struct BattleResult {
     std::vector<sim::tactical::PlayerCommand> commands; // debug commands to submit, in order
     std::optional<std::uint32_t> speed_rate; // `speed`: the requested logical frames per second (local, no command)
     std::optional<bool> debug_ids;           // `debug_ids`: the debug ID viewer's new state (local, no command)
+    std::optional<CollisionDraw> collision;  // `collision`: the shapes to draw from now on (local, no command)
+    std::optional<NavmeshDraw> navmesh;      // `navmesh`: the grid layer to draw from now on (local, no command)
     std::optional<bool> reveal;              // multiplayer `reveal`: this screen's new state (local, no command; #10794)
     bool refused{};
     friend bool operator==(const BattleResult&, const BattleResult&) = default;
@@ -132,6 +159,10 @@ public:
     [[nodiscard]] virtual bool set_reveal(bool) { return false; }
     // `debug_ids`: switches the debug ID viewer of this battle (draw only); false when the mode has none.
     [[nodiscard]] virtual bool set_debug_ids(bool) { return false; }
+    // `collision` and `navmesh` (#12420): what this screen draws from now on; false or nothing when the mode cannot draw it.
+    [[nodiscard]] virtual bool set_collision_draw(const CollisionDraw&) { return false; }
+    // The movement class it draws now: empty when off, and while `follow` waits for the first selected unit.
+    [[nodiscard]] virtual std::optional<std::string> set_navmesh_draw(const NavmeshDraw&) { return std::nullopt; }
     // #9969: the reasons (plain text, oldest first) the battle gave since the last call for debug commands this player queued and
     // it did not apply. Submit only queues: a refusal arrives later, at the agreed tick, so the console reports it then.
     [[nodiscard]] virtual std::vector<std::string> take_refusals() { return {}; }

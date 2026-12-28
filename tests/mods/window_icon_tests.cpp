@@ -87,6 +87,23 @@ Bytes ico(const std::vector<std::uint32_t>& sides) {
     return out;
 }
 
+// An ICO whose directory entries all point to the same 16 px bitmap: the file stays small, whatever it promises.
+Bytes ico_sharing_one_picture(const std::uint32_t count) {
+    const auto single = ico({16});
+    const std::uint32_t picture = static_cast<std::uint32_t>(single.size()) - (6 + 16);
+    Bytes out;
+    le16(out, 0);
+    le16(out, 1);
+    le16(out, count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        out.insert(out.end(), single.begin() + 6, single.begin() + 6 + 8);
+        le32(out, picture);
+        le32(out, 6 + 16 * count);
+    }
+    out.insert(out.end(), single.begin() + 6 + 16, single.end());
+    return out;
+}
+
 // Signature and IHDR only: the header is what is checked here, the engine decodes the rest.
 Bytes png_header(const std::uint32_t side) {
     Bytes out{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
@@ -162,6 +179,13 @@ int main() {
     write(base / "content" / "cut.ico", cut);
     const auto damaged = icon::read_icon(s(base / "content" / "cut.ico"));
     check(damaged && !damaged->native && damaged->width == 16, "a damaged entry: the sound one, decoded");
+    // The directory is read up to a fixed number of entries; every one costs a decode, so a longer one is refused.
+    write(base / "content" / "full.ico", ico_sharing_one_picture(icon::max_ico_entries));
+    const auto full = icon::read_icon(s(base / "content" / "full.ico"));
+    check(full && full->native && full->width == 16 && pixel_is(*full, 0, 0, 255, 0, 255),
+          "an ICO with the most entries allowed is read as before");
+    write(base / "content" / "crowded.ico", ico_sharing_one_picture(icon::max_ico_entries + 1));
+    check(!icon::read_icon(s(base / "content" / "crowded.ico")), "an ICO with one entry too many is refused");
     write(base / "content" / "png.ico", png_header(48));
     const auto png = icon::read_icon(s(base / "content" / "png.ico"));
     check(png && !png->native && png->format == icon::Format::png && png->width == 48 && !png->encoded.empty(),
@@ -198,6 +222,12 @@ int main() {
     expect(names(skipped), "Icon.ico", "the unusable file is reported");
     expect(name(icon::choose(std::vector<std::string>{s(base / "broken"), s(base / "good")}, fallbacks)), "logo.ico",
            "unusable: the next mod in the chain");
+    write(base / "crowded" / "icon.ico", ico_sharing_one_picture(4000));
+    skipped.clear();
+    const auto crowded = icon::choose(std::vector<std::string>{s(base / "crowded")}, fallbacks, nullptr, nullptr,
+                                      &skipped);
+    check(crowded && !crowded->from_mod && crowded->path == fallbacks[0], "thousands of entries: the Revised icon");
+    expect(names(skipped), "icon.ico", "the file with thousands of entries is reported");
     write(base / "second" / "Icon.ico", junk);
     write(base / "second" / "z.ico", bitmap_8bit());
     expect(name(icon::choose(std::vector<std::string>{s(base / "second")}, fallbacks)), "z.ico",

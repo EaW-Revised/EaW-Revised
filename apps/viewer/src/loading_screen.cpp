@@ -606,7 +606,7 @@ void EawrLoadingScreen::observe_preparation(std::shared_ptr<const platform::Camp
     }
 }
 
-void EawrLoadingScreen::show_failure(const std::string& message) {
+void EawrLoadingScreen::show_failure(const std::string& message, const std::string& shown) {
     if (planet_) planet_->release();
     failed_ = true; ready_ = false; failure_ = message;
     campaign_gate_.complete(false);
@@ -615,7 +615,7 @@ void EawrLoadingScreen::show_failure(const std::string& message) {
     if (failure_acknowledged_) return;
     present(true);
     // WGP-167: use OS acknowledgement, not a guessed retry/return dialog.
-    OS::get_singleton()->alert(text(message), "Error");
+    OS::get_singleton()->alert(text(shown), "Error");
     failure_acknowledged_ = true;
 }
 

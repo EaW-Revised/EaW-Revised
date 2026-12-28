@@ -83,6 +83,8 @@ core::Result<std::unique_ptr<GnsTransport>> GnsTransport::create(bool hosting, s
         log_turn_refused(static_cast<int>(impl->local_slot), impl->turn);
         return core::Result<std::unique_ptr<GnsTransport>>::failure(error(1519, "TURN-only connection requires relay credentials"));
     }
+    if (impl->signalling)
+        gns_log_push(static_cast<int>(impl->local_slot), -1, turn_list_text(impl->turn, impl->own_turn, impl->options.turn_only), false, "turn-list");
     const auto config = impl->config();
     if (impl->signalling) {
         if (hosting) impl->listener = runtime.sockets->CreateListenSocketP2P(0, static_cast<int>(config.size()), config.data());
@@ -146,8 +148,11 @@ core::Result<std::unique_ptr<GnsTransport>> GnsTransport::host_room(std::shared_
 core::Result<std::unique_ptr<GnsTransport>> GnsTransport::join_room(std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options) {
     return create_room(false, std::move(room), std::move(options));
 }
+core::Result<std::unique_ptr<GnsTransport>> GnsTransport::enter_room(std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options) {
+    return create_room(false, std::move(room), std::move(options), true);
+}
 core::Result<std::unique_ptr<GnsTransport>> GnsTransport::create_room(bool hosting,
-    std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options) {
+    std::shared_ptr<GnsRoomEndpoint> room, GnsOptions options, bool entering) {
 #if EAWR_HAS_GNS
     using Failure = core::Result<std::unique_ptr<GnsTransport>>;
     if (!room) return Failure::failure(error(1509, "Missing GNS room endpoint"));
@@ -159,7 +164,8 @@ core::Result<std::unique_ptr<GnsTransport>> GnsTransport::create_room(bool hosti
     gns_log().seat.store(static_cast<int>(me));
     if (roster.capacity != options.peers || me >= options.peers || (me == 0) != hosting)
         return Failure::failure(error(1765, "Room size or seat differs from the agreed roster"));
-    if (roster.state != GnsRoomState::open || roster.slots[me].state != GnsRoomSlotState::attached)
+    if (roster.state != (entering ? GnsRoomState::locked : GnsRoomState::open) || roster.slots[me].state != GnsRoomSlotState::attached
+        || (entering && roster.slots[0].state != GnsRoomSlotState::attached))
         return Failure::failure(error(1760, "The room is closed or this seat is not attached"));
     const auto& name = roster.slots[me].identity;
     SteamNetworkingIdentity local{}, current{};
@@ -193,6 +199,14 @@ core::Result<std::unique_ptr<GnsTransport>> GnsTransport::create_room(bool hosti
         mesh->slot[seat].state = seat == me ? GnsRoomSlotState::attached : GnsRoomSlotState::vacant;
         mesh->slot[seat].identity = seat == me ? name : std::string{};
     }
+    if (entering) {
+        mesh->locked = mesh->entered = true;
+        // The relay names the host only. Who sits on the other seats is the host's to say (enter_match).
+        auto& first = mesh->slot[0];
+        first.state = roster.slots[0].state; first.identity = roster.slots[0].identity;
+        first.entering = first.entry_seen = first.keyless = true;
+        first.entry_deadline = Clock::now() + mesh->options.repair_grace; // runs from here, whatever the relay shows next
+    }
     mesh->slot[me].admitted = roster.revision;
     if (hosting) {
         mesh->formation.emplace(mesh->peers);
@@ -209,7 +223,7 @@ core::Result<std::unique_ptr<GnsTransport>> GnsTransport::create_room(bool hosti
     if (mesh->listener == k_HSteamListenSocket_Invalid) return Failure::failure(error(1506, "GNS socket creation failed"));
     return Failure::success(std::unique_ptr<GnsTransport>(new GnsTransport(std::move(mesh))));
 #else
-    static_cast<void>(hosting); static_cast<void>(room); static_cast<void>(options);
+    static_cast<void>(hosting); static_cast<void>(room); static_cast<void>(options); static_cast<void>(entering);
     return core::Result<std::unique_ptr<GnsTransport>>::failure(error(1500, "This build has GNS disabled"));
 #endif
 }
@@ -321,15 +335,34 @@ std::optional<std::chrono::microseconds> GnsTransport::connection_rtt(PeerIndex 
 }
 std::optional<LinkStats> GnsTransport::link_stats(PeerIndex peer) const {
 #if EAWR_HAS_GNS
+    // The round trip and loss come from the sampler; the queue and the network counters are read live (a bulk transfer paces itself by them).
+    const auto with_queue = [](const Impl& link) {
+        auto stats = link.stats.cached();
+        SteamNetConnectionRealTimeStatus_t status{};
+        if (stats && link.stream != k_HSteamNetConnection_Invalid
+            && link.sockets().GetConnectionRealTimeStatus(link.stream, &status, 0, nullptr) == k_EResultOK) {
+            const auto pending = static_cast<std::uint64_t>(std::max(status.m_cbPendingReliable, 0));
+            const auto unacked = static_cast<std::uint64_t>(std::max(status.m_cbSentUnackedReliable, 0));
+            stats->queued_bytes = link.outbound_bytes + pending;
+            if (status.m_nPing >= 0)
+                stats->network = LinkStats::Network{link.reliable_bytes - std::min(link.reliable_bytes, pending + unacked), unacked,
+                    static_cast<std::uint32_t>(status.m_nPing)};
+        }
+        return stats;
+    };
     if (mesh_) {
         if (peer >= mesh_->peers || !mesh_->links[peer]) return {};
         const auto& link = *mesh_->links[peer];
         if (link.state != LinkState::open || link.closing) return {};
-        return link.stats.cached();
+        return with_queue(link);
     }
 #endif
     if (peer != impl_->remote() || impl_->state != LinkState::open || impl_->closing) return {};
+#if EAWR_HAS_GNS
+    return with_queue(*impl_);
+#else
     return impl_->stats.cached();
+#endif
 }
 SendRateReport GnsTransport::set_send_rate_limits(PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) {
     SendRateReport report;
@@ -521,8 +554,13 @@ core::Result<void> GnsTransport::repair_closed_links(TcpRejoinAuth auth) {
     if (!mesh_ || !mesh_->locked || mesh_->closing || mesh_->failure || auth.epoch == 0
         || !valid_reconnect_tokens(auth.seat_tokens, mesh_->self, mesh_->peers)
         || std::all_of(auth.match_identity.begin(), auth.match_identity.end(), [](auto byte) { return byte == 0; })
+        || (mesh_->entered && !mesh_->repair_auth) // a newcomer arms through enter_match
         || (mesh_->repair_auth && auth.epoch < mesh_->repair_auth->epoch))
         return core::Result<void>::failure(error(1790, "Invalid room repair credentials or epoch"));
+    // A handed-over seat keeps its new key in every later epoch: the caller's row must carry it.
+    for (PeerIndex peer = 0; mesh_->repair_auth && peer < mesh_->peers; ++peer)
+        if (mesh_->slot[peer].pair_epoch != 0 && auth.seat_tokens[peer] != mesh_->repair_auth->seat_tokens[peer])
+            return core::Result<void>::failure(error(1790, "Repair credentials name a former player's key"));
     if (mesh_->repair_auth && auth.epoch == mesh_->repair_auth->epoch) {
         if (auth.match_identity != mesh_->repair_auth->match_identity || auth.seat_tokens != mesh_->repair_auth->seat_tokens)
             return core::Result<void>::failure(error(1790, "Repair credentials changed within an epoch"));
@@ -605,9 +643,10 @@ core::Result<void> GnsTransport::interrupt_peer(PeerIndex peer) {
 }
 void GnsTransport::fail_repair(PeerIndex peer, unsigned code) {
 #if EAWR_HAS_GNS
+    if (!mesh_ && peer == impl_->remote()) { impl_->cancel_link(); return; }
     if (mesh_ && peer < mesh_->peers && peer != mesh_->self) {
         mesh_->drop_link(peer); auto& slot = mesh_->slot[peer];
-        slot.repair_attempted = slot.reported = slot.gave_up = true;
+        slot.repair_attempted = slot.reported = slot.gave_up = true; slot.entering = slot.keyless = false;
         slot.diag = Mesh::diagnostic(GnsPairPhase::lost, code, mesh_->turn.has_value(), true);
         mesh_->emit(GnsMeshEventKind::pair_failed, peer, 0, code, mesh_->turn.has_value());
     }
@@ -642,6 +681,7 @@ core::Result<void> GnsTransport::close_peer(PeerIndex peer) {
             return core::Result<void>::success();
         }
         mesh_->slot[peer].excluded = true; mesh_->slot[peer].diag = {};
+        mesh_->slot[peer].entering = mesh_->slot[peer].keyless = false;
         mesh_->drop_link(peer); return core::Result<void>::success();
     }
 #endif
@@ -651,6 +691,7 @@ void GnsTransport::erase_reconnect_credentials() noexcept {
 #if EAWR_HAS_GNS
     if (mesh_) {
         mesh_->repair_auth.reset();
+        for (auto& slot : mesh_->slot) slot.entering = slot.keyless = false;
         if (mesh_->room) mesh_->room->learn_room_id({});
         for (auto& link : mesh_->links) if (link && link->proof) {
             if (!link->authenticated()) link->cancel_link();

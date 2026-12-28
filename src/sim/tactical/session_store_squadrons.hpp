@@ -1,12 +1,13 @@
 #pragma once
 
 #include "session_types.hpp"
+#include "eawr/sim/tactical/shared_list.hpp"
 
 namespace eawr::sim::tactical::session_detail {
 
 // Ordered fragments preserve the session's original member lifetime order.
 struct SessionStoreSquadronRoster {
-    std::vector<Squadron> squadrons; // live, ascending container ID (#271)
+    SharedList<Squadron> squadrons; // live, ascending container ID (#271); the published snapshot shares it (#5907)
     explicit SessionStoreSquadronRoster(const TacticalSetup& source) : squadrons(source.squadrons) {}
 };
 

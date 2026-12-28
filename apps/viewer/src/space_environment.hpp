@@ -9,6 +9,7 @@
 
 #include "eawr/assets/map.hpp"
 #include "eawr/core/result.hpp"
+#include "eawr/presentation/godot/translation_trace.hpp"
 #include "eawr/presentation/lighting/scene_bloom.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/render_clock.hpp"
@@ -71,6 +72,8 @@ struct SpacePopulateResult final {
     // Called once per frame after tick with the frame's delta in seconds.
     // Called each frame with the camera the frame renders (#80: the battle effects face it).
     std::function<core::Result<SpaceLiveUpdate>(GodotRenderer&, double, const FixedCamera&)> live;
+    // Adds the instances `live` left for the frame's final camera (which set_camera has by then) to its list.
+    std::function<void(const GodotRenderer&, std::vector<sim::RenderInstance>&)> late;
     std::function<void(GodotRenderer&)> release;
     std::function<void(std::ostream&)> write_report;
     // Null retains the standalone/menu clock. A live tactical population owns
@@ -253,6 +256,8 @@ public:
     [[nodiscard]] std::optional<presentation::camera::TacticalFrame> live_camera_hand_back_frame();
     // The interactive camera's pivot (BoundedTacticalController::pivot).
     [[nodiscard]] std::optional<std::array<float, 3>> live_camera_pivot() const;
+    // BVS-01: the camera a battle save keeps (MapCameraBridge::save_view).
+    [[nodiscard]] std::optional<eawr::viewer::BattleSaveCamera> live_camera_save_view() const;
     // #6448 J1: see EnvironmentView::set_finalize_camera.
     // Returns false while the populated view does not exist yet (nothing installed).
     bool set_live_finalize_camera(std::function<bool()> hook);
@@ -266,10 +271,12 @@ public:
     [[nodiscard]] std::array<double, 9> live_submit_stages() const;
     // order rebuilds, order sorts, instance sweeps during this submit.
     [[nodiscard]] std::array<std::uint64_t, 3> live_submit_counts() const;
+    [[nodiscard]] TranslationCounters live_translation_counts() const;
     [[nodiscard]] std::size_t live_submit_pieces() const;
     // The pieces whose transform that submit sent to the engine (#888: only the moved ones).
     [[nodiscard]] std::uint64_t live_submit_sent() const;
     void live_camera_overview_key();
+    void show_distance_fog(bool shown); // R-FOG-08
     void live_camera_movie(bool on, const std::array<float, 3>& render_target);
     void live_camera_movie_eye(const std::array<float, 3>& eye);
     void live_camera_movie_fov(std::optional<float> fov);

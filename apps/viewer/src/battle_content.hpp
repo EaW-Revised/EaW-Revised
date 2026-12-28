@@ -27,6 +27,9 @@ struct BattleContent final {
     // generation; no compiler/job or mutable cache enters battle content.
     std::shared_ptr<const shader_activation::Generation> shader_generation{};
     std::shared_ptr<const ShaderActivationReceipt> shader_receipt{};
+    // The owner of this snapshot has settled the shader translation, also when that left no generation: a battle on it
+    // does not start another activation.
+    bool shaders_settled{};
 
     [[nodiscard]] bool matches_chain(const std::filesystem::path& requested_game_root,
         const std::filesystem::path& requested_mod_root, const std::string& requested_profile,

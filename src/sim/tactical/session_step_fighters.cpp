@@ -936,7 +936,7 @@ core::Result<void> session_detail::Tick::fighters() {
         // Finish/commit consume these stages even when the space services do not run.
         fighters_.emplace();
         fighters_->spins.emplace(impl_->spins);
-        fighters_->squadrons.emplace(impl_->squadrons);
+        fighters_->squadrons.emplace(impl_->squadrons.copy());
         fighters_->spawners.emplace(impl_->spawners);
         fighters_->free_garrisons.emplace(impl_->free_garrisons);
         return core::Result<void>::success();
@@ -1138,6 +1138,12 @@ core::Result<void> session_detail::Tick::hangars() {
             if (!flown_out) {
                 return core::Result<void>::failure(flown_out.error());
             }
+            // #10110: every launched object names its carrier in the snapshot, a craft, a team or a single ship alike.
+            const auto first_instance = instances.size() - (survivors.size() - first_added);
+            for (auto added = first_added; added < survivors.size(); ++added) {
+                instances[first_instance + (added - first_added)].launched_by = spawner.state.entity_id;
+                fighters_->launched.emplace_back(survivors[added].state.entity_id, spawner.state.entity_id);
+            }
             if (impl_->setup.controllers && spawner.state.control == UnitControl::shared_structure
                 && survivors.size() != first_added)
                 ++spawners.at(hangars[index].first).controller_output_ordinal;
@@ -1199,7 +1205,7 @@ core::Result<void> session_detail::Tick::hangars() {
         respawns.erase(respawns.begin());
     }
 
-    // WSL-38: what the player's held upgrades add to a replacement, in completion order. Read-only in the phase below.
+    // WSL-49: what the player's held upgrades add to a replacement, in completion order. Read-only in the phase below.
     const auto append_garrison_upgrades = [&](const PlayerId player, std::vector<TypeId>& pending) {
         for (const auto& account : staging_->ledgers.value()) {
             if (account.player != player) continue;

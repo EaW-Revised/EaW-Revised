@@ -4,9 +4,9 @@
     "roots": 190,
     "scripts": 204,
     "statuses": {
-      "bound": 14,
+      "bound": 15,
       "forbidden": 1,
-      "missing": 214,
+      "missing": 213,
       "partial": 24,
       "script": 142,
       "unresolved": 18
@@ -17516,37 +17516,6 @@
       "status": "script",
       "symbol": "Geonosian_Spawn_Loop",
       "target": "stock dependency closure"
-    },
-    {
-      "call_count": 6,
-      "call_kind": "member",
-      "locations": [
-        {
-          "call_count": 4,
-          "lines": [
-            1651,
-            1652,
-            1663,
-            1664
-          ],
-          "path": "data/scripts/story/story_underworld_actii_m06_land.lua"
-        },
-        {
-          "call_count": 2,
-          "lines": [
-            1705,
-            1706
-          ],
-          "path": "data/scripts/story/story_underworld_actiii_m12_space.lua"
-        }
-      ],
-      "receiver_expressions": [
-        "ThreadValue.Get"
-      ],
-      "registered_engine_name": true,
-      "status": "missing",
-      "symbol": "Get",
-      "target": "galactic host adapters (legacy #1991)"
     },
     {
       "call_count": 3,
@@ -48748,6 +48717,35 @@
       "registered_engine_name": true,
       "status": "bound",
       "symbol": "ThreadValue",
+      "target": "src/script/authoritative/bindings.cpp"
+    },
+    {
+      "call_count": 6,
+      "call_kind": "dotted",
+      "locations": [
+        {
+          "call_count": 4,
+          "lines": [
+            1651,
+            1652,
+            1663,
+            1664
+          ],
+          "path": "data/scripts/story/story_underworld_actii_m06_land.lua"
+        },
+        {
+          "call_count": 2,
+          "lines": [
+            1705,
+            1706
+          ],
+          "path": "data/scripts/story/story_underworld_actiii_m12_space.lua"
+        }
+      ],
+      "receiver_expressions": [],
+      "registered_engine_name": true,
+      "status": "bound",
+      "symbol": "ThreadValue.Get",
       "target": "src/script/authoritative/bindings.cpp"
     },
     {

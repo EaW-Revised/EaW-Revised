@@ -2,6 +2,7 @@
 #include "eawr/net/galactic_setup.hpp"
 #include "eawr/net/lan_directory.hpp"
 #include "eawr/net/match_chat.hpp"
+#include "eawr/net/match_ping.hpp"
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
@@ -333,7 +334,11 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
     }
     core::Result<void> record(std::uint64_t tick, std::string_view hash,
         std::span<const std::uint8_t> state, std::span<const std::uint8_t> input, bool end) override {
-        auto result = providers.monitor->record(tick, hash, state, input, end);
+        return record_owned(tick, hash, {state.begin(), state.end()}, input, end);
+    }
+    core::Result<void> record_owned(std::uint64_t tick, std::string_view hash,
+        std::vector<std::uint8_t> state, std::span<const std::uint8_t> input, bool end) override {
+        auto result = providers.monitor->record_owned(tick, hash, std::move(state), input, end);
         if (result && tick == options.session.initial_tick) zero_recorded = true;
         return result;
     }
@@ -348,6 +353,7 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
         return providers.monitor->on_departure(peer, tick);
     }
     std::vector<PeerIndex> waiting_for_peers() const override { return providers.monitor->waiting_for_peers(); }
+    std::vector<PeerIndex> false_match_ends() const override { return providers.monitor->false_match_ends(); }
     bool frozen() const override { return refusal.has_value() || providers.monitor->frozen(); }
     core::Result<void> on_reconnect(std::uint64_t tick, std::string_view hash, std::span<const PeerIndex> inactive) override {
         return providers.monitor->on_reconnect(tick, hash, inactive);
@@ -358,6 +364,9 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
     bool may_step() const override { return released && !refusal && providers.monitor->may_step(); }
 
     core::Result<void> refuse(SetupRefusal value, bool notify = true) {
+        // The live session still routes unrecognized frames here. Once it owns
+        // the match, a rejection must not freeze its gate or cancel setup for everyone.
+        if (taken) return core::Result<void>::failure(value.diagnostic());
         if (!refusal) {
             const auto normalize = [](std::string& text, std::size_t limit) {
                 text = sanitize_lan_text(text, limit);
@@ -448,10 +457,10 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
         if (received.from >= transport->peer_count() || received.from == transport->self() || received.frame.empty())
             return fail(SetupReason::malformed, "invalid setup sender or empty frame");
         const auto& frame = received.frame;
-        // In-game chat (104..106) is out of sim: a peer that already started can send it before this one took the result
+        // In-game chat (104..106) and pings (108..109) are out of sim: a peer that already started can send it before this one took the result
         // (or before the driver chained the chat handler in front of this one). It is not a setup message and not an
-        // error: dropped here, and the guest's catch-up recovers the line.
-        if (MatchChatService::handles(frame.front())) return core::Result<void>::success();
+        // error: dropped here, and the guest's catch-up recovers the line (a ping is only lost).
+        if (MatchChatService::handles(frame.front()) || MatchPingService::handles(frame.front())) return core::Result<void>::success();
         if (frame.front() == setup_refuse_kind) {
             auto value = decode_setup_refusal(frame);
             if (!value) return fail(SetupReason::malformed, value.error().message);
@@ -599,6 +608,13 @@ core::Result<SetupResult> SetupSession::take_result() {
 core::Result<void> SetupSession::cancel() {
     if (runtime_->taken) return error<void>(SetupReason::options, "setup ownership already transferred to the session");
     return runtime_->fail(SetupReason::cancelled, "setup cancelled");
+}
+core::Result<void> SetupSession::expire_load() {
+    if (runtime_->taken) return error<void>(SetupReason::options, "setup ownership already transferred to the session");
+    return runtime_->fail(SetupReason::timeout, "Timed out waiting for all players to finish loading the game.");
+}
+bool SetupSession::accepted(PeerIndex peer) const {
+    return peer < runtime_->accepted.size() && runtime_->accepted[peer];
 }
 core::Result<void> SetupSession::accept() { return runtime_->accept_offer(); }
 void SetupSession::erase_reconnect_credentials() noexcept {

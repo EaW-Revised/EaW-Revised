@@ -77,7 +77,8 @@ public:
     void report(const presentation::ui::LoadProgress& progress);
     void observe_preparation(std::shared_ptr<const platform::CampaignLoadingView>);
     // WGP-167: native OS acknowledgement; failure never arms Begin.
-    void show_failure(const std::string& message);
+    // The report keeps `message`; the box shows `shown`, which holds no path of the player's machine.
+    void show_failure(const std::string& message, const std::string& shown);
     // BLD-11: the load finished. The bar is full, Begin shows and the window's 3D view draws again
     // behind the screen, so its pipelines are ready when the player begins.
     void show_ready();

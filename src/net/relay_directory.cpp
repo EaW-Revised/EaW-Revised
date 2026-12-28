@@ -132,15 +132,8 @@ Bytes Directory::request(std::uint64_t client, const std::string& prefix, const 
         if (!reader.done() || (!after.empty() && !code_valid(after)) || limit == 0 || limit > 50) return refusal(1540);
         if (principal.has_queried && now - principal.queried < std::chrono::seconds(1)) return refusal(1542);
         principal.has_queried = true; principal.queried = now;
-        std::vector<const OnlineRoomRow*> rows; std::string next;
-        for (auto it = rooms_.upper_bound(after); it != rooms_.end(); ++it) {
-            if (it->second.row.metadata.starting || it->second.row.metadata.closed) continue;
-            if (rows.size() == limit) { next = rows.back()->room; break; }
-            rows.push_back(&it->second.row);
-        }
-        auto reply = message(Kind::directory_page); string(reply, next); u32(reply, static_cast<std::uint32_t>(rows.size()));
-        for (const auto* row : rows) { string(reply, row->room); metadata(reply, row->metadata); u32(reply, row->passworded ? 1 : 0); }
-        return reply;
+        return room_page_reply(rooms_.upper_bound(after), rooms_.end(), limit,
+            [](const auto& entry) -> const OnlineRoomRow& { return entry.second.row; });
     }
     if (kind == Kind::directory_publish) {
         const auto token = reader.string(256); // Authorization is checked by the TLS server boundary.

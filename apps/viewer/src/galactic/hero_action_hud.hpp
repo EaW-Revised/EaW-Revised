@@ -1,5 +1,6 @@
 #pragma once
 
+#include "menu_slots.hpp"
 #include "eawr/data/ui/shell_anchors.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include <godot_cpp/classes/control.hpp>
@@ -27,5 +28,6 @@ struct HeroActionHudState {
     bool closed{}, theft{}, sabotage{}, enabled{};
     std::uint64_t rebuilds{}, choices_accepted{}, closes{};
     std::optional<std::size_t> accepted_index;
+    viewer::galactic::MenuSlots slots; // what each button of the drawn menu buys (#7456)
 };
 } // namespace eawr::presentation::godot_backend

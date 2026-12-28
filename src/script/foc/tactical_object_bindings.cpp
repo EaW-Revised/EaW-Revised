@@ -92,7 +92,8 @@ core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, BindingCo
     // Project reference namespace: bounded, injective (instance, command sequence), retained in replay/state.
     constexpr unsigned sequence_bits = 20;
     constexpr unsigned low_bits = sequence_bits + tactical::script_reference_member_bits;
-    if (context.instance() >= (std::uint64_t{1} << (63 - low_bits))
+    // The last instances are the battle console's own (console_spawn_reference).
+    if (context.instance() > tactical::console_spawn_instance - tactical::console_spawn_issuer_limit
         || context.command_sequence() >= (std::uint64_t{1} << sequence_bits))
         return refuse(verb + ": script creation identity space exhausted");
     const auto identity = tactical::script_creation_namespace | (context.instance() << low_bits)
@@ -210,6 +211,18 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         return one(authoritative::Value{std::move(planets)});
     });
 
+    // BHR-11: the hint string the object holds (BHR-01), as the map stores it. It is setup data, so an object turn may read it.
+    method("Get_Hint", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const auto& objects = host->setup.hint_objects;
+        context.charge_host_work(objects.size());
+        const auto found = std::find_if(objects.begin(), objects.end(), [&](const AiHintObject& object) { return object.entity == unit->id; });
+        if (found != objects.end()) return one(authoritative::Value::text(found->hint));
+        context.report(authoritative::codes::unsupported_api, host->setup.hint_objects_hosted
+            ? "Get_Hint: the object carries no hint data" : "Get_Hint: map hint objects are not hosted");
+        return none();
+    });
     // Retail ignores arguments and shortens every running recharge countdown to one frame.
     method("Reset_Ability_Counter", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
@@ -247,9 +260,11 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             if (view.active) context.report(authoritative::codes::unsupported_api, "Cancel_Ability(" + normalized + ") is not admitted at the object-turn seam");
             return none();
         }
+        // WLAB-03: a land order goes to the squad, also when the script holds one of its members.
+        const auto squad = land_squad_view(*host, *unit);
         // Do not filter inactive slots here: a prior activation in this same turn must be cancelled in order.
         context.issue_command(std::string(verb_ability),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0],
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), squad ? handle(handle_game_object, squad->root) : arguments[0],
              number(LuaNumber(static_cast<std::int64_t>(kind))),
              number(LuaNumber(static_cast<std::int64_t>(tactical::AbilityAction::deactivate)))});
         return none();
@@ -338,6 +353,32 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         // SCP-01: simulation state (the capture service reads it): one replayed command, applied next tick.
         context.issue_command(std::string(verb_disable_capture),
             {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
+        return none();
+    });
+
+    // TL-29: Enable_Behavior(number, state) (debug build): exactly a number (truncated; 0 to 105) and a Boolean, each a script
+    // error otherwise, checked in that order. It switches the numbered behaviour of the object and does nothing when the
+    // object has no such behaviour. Only the reveal behaviour (24) has a switch in the battle; another number is noted.
+    method("Enable_Behavior", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const std::size_t count = arguments.size() - 1;
+        if (count != 2)
+            return script_error_exit(context, "Enable_Behavior: invalid number of parameters.  Expected 2, got " + std::to_string(count) + ".");
+        const auto* number_given = std::get_if<LuaNumber>(&arguments[1].data);
+        if (number_given == nullptr)
+            return script_error_exit(context, "Enable_Behavior: invalid type for behavior.  Expected number.");
+        const auto behavior = static_cast<std::int64_t>(*number_given);
+        constexpr std::int64_t last_behavior = 105;
+        if (behavior < 0 || behavior > last_behavior) return script_error_exit(context, "Enable_Behavior: invalid behavior");
+        if (!std::holds_alternative<bool>(arguments[2].data))
+            return script_error_exit(context, "Enable_Behavior: invalid type for state.  Expected a bool.");
+        if (behavior != tactical::script_behavior_reveal) {
+            context.report(authoritative::codes::unsupported_api, "Enable_Behavior(" + std::to_string(behavior) + ") has no switch for this behaviour");
+            return none();
+        }
+        context.issue_command(std::string(verb_enable_behavior),
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(LuaNumber(behavior)), arguments[2]});
         return none();
     });
 

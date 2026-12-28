@@ -1,5 +1,6 @@
 #include "galactic_support.hpp"
 #include "../../apps/sim_headless/cli_galactic_install_report.hpp"
+#include "../../apps/sim_headless/cli_memory_checkpoint.hpp"
 #include "eawr/platform/live_game_session.hpp"
 
 #include <chrono>
@@ -153,6 +154,25 @@ void object_script_faults(const std::filesystem::path& report_path) {
         && output.str().find("1 distinct sub-plot script faults") != std::string::npos,
         "both sources are reported apart");
 }
+// #8426: a sampler that never answers ends the run with a line that names the tick and the way out; one that does lets it go on.
+void memory_sampler_release(const std::filesystem::path& report_path) {
+    const auto directory = report_path.parent_path() / "sim-headless-memory-release";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    using std::chrono::milliseconds;
+    { std::ofstream other(directory / "600.release"); }
+    const auto missing = sim_headless::cli::await_memory_release(directory, 1800, milliseconds(20), milliseconds(1));
+    expect(missing && missing->find("never released tick 1800") != std::string::npos
+        && missing->find("unset EAWR_GC_MEMORY_DIR") != std::string::npos,
+        "a missing release names its tick and how to run without a sampler");
+    std::ostringstream output;
+    InstalledCampaignReport(output).note("memory-sampler", false, missing.value_or(""));
+    expect(output.str().starts_with("[FAIL] memory-sampler: the memory sampler never released tick 1800"),
+        "the run's own output shows why it ended");
+    expect(!sim_headless::cli::await_memory_release(directory, 600, milliseconds(0), milliseconds(1)),
+        "a released tick goes on, even with no time left");
+    std::filesystem::remove_all(directory);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -161,5 +181,6 @@ int main(int argc, char** argv) {
     other_stops();
     victory_report(argv[1]);
     object_script_faults(argv[1]);
+    memory_sampler_release(argv[1]);
     return galactic_test::failures ? 1 : 0;
 }

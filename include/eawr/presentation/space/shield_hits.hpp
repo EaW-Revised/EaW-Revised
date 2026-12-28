@@ -22,12 +22,11 @@ struct ShieldHitAxes final {
     Vec3d z{0.0, 0.0, 1.0};
 };
 
-// BP-17: the direction the shield-hit particle faces. A target model with a SHIELD sub-object is
-// hit on that mesh: the particle faces the mesh's normal at the contact, turned round when it
-// points along the flight. A model without one faces back along the flight. `flight` is the
-// projectile's velocity (any length). A flight of zero length gives the zero direction (the
-// remake's choice).
-[[nodiscard]] Vec3d shield_hit_direction(const std::optional<Vec3d>& collide_normal, const Vec3d& flight) noexcept;
+// DEV-58: the direction a projectile's shield-hit particle faces, back along the flight to where the
+// projectile came from. The original does so only for a model without a SHIELD sub-object and otherwise takes the
+// mesh's normal at the contact (BP-17). `flight` is the projectile's velocity (any length). A flight of
+// zero length gives the zero direction (the remake's choice).
+[[nodiscard]] Vec3d shield_hit_direction(const Vec3d& flight) noexcept;
 
 // BP-18: the particle's axes for `direction`. FoC builds a facing from the origin to the
 // direction (yaw about +Z, pitch as the negated elevation, no roll), adds 90 degrees to the

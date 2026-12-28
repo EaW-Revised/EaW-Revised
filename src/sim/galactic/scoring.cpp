@@ -1,8 +1,11 @@
 #include "eawr/sim/galactic/scoring.hpp"
 
+#include "emptied_transports.hpp"
 #include "encoding.hpp"
 #include "session_impl.hpp"
 #include "../replay_internal.hpp"
+
+#include <algorithm>
 
 namespace eawr::sim::galactic::detail {
 namespace {
@@ -79,10 +82,82 @@ void GalacticSession::Impl::record_death(const PlayerId owner, const PlayerId ki
     ++score_ledger.deaths[{owner, killer, type}];
     touch_score_ledger();
 }
+const CensusObject* GalacticSession::Impl::loss_record(const EntityId id) const {
+    if (const auto live = actor_records.find(id); live != actor_records.end()) return &live->second;
+    const auto gone = return_losses.find(id);
+    return gone == return_losses.end() ? nullptr : &gone->second;
+}
+bool GalacticSession::Impl::scored_as_itself(const CensusObject& actor) const {
+    if (actor.combat_role == ActorCombatRole::fleet) return false;
+    const auto* holder = actor.container ? loss_record(actor.container) : nullptr;
+    return !holder || (holder->combat_role != ActorCombatRole::transport && holder->combat_role != ActorCombatRole::squadron);
+}
+std::vector<EntityId> GalacticSession::Impl::emptied_transports(const std::span<const EntityId> destroyed,
+    const std::span<const EntityId> still_aboard) const {
+    return session_detail::emptied_by_losses(destroyed, [&](const EntityId id) { return loss_record(id); },
+        [&](const EntityId id) -> const CensusObject* {
+            const auto live = actor_records.find(id);
+            return live == actor_records.end() ? nullptr : &live->second;
+        },
+        [&](auto&& visit) {
+            for (const auto& row : actor_records) visit(row.second);
+            for (const auto id : still_aboard) if (!actor_records.contains(id)) if (const auto* row = loss_record(id)) visit(*row);
+        });
+}
+void GalacticSession::Impl::score_death(const EntityId object, const PlayerId owner, const TypeId type, const PlayerId killer) {
+    record_death(owner, killer, type);
+    tell_scoring_death(object, owner, type, killer);
+}
 void GalacticSession::Impl::record_planet_change(const PlanetId planet, const PlayerId old_owner, const PlayerId new_owner) {
     if (old_owner == new_owner) return;
     ++score_ledger.changes[{planet, old_owner, new_owner}];
     touch_score_ledger();
+}
+PlayerId GalacticSession::Impl::known_player(const PlayerId player) const {
+    if (player || !control) return player;
+    const auto neutral = std::find_if(control->players.begin(), control->players.end(), [](const auto& row) { return row.neutral; });
+    return neutral == control->players.end() ? player : neutral->player;
+}
+PlayerId GalacticSession::Impl::planet_owner(const PlanetId planet) const {
+    const auto at = planets.find(planet);
+    return known_player(at == planets.end() ? PlayerId{} : registry.get<session_detail::PlanetData>(at->second).owner);
+}
+void GalacticSession::Impl::tell_scoring_production(const ScoringNotice::Kind kind, const PlanetId planet, const TypeId type,
+    const EntityId object, const PlayerId object_owner) const {
+    if (!scoring_notice_handler) return;
+    ScoringNotice notice;
+    notice.kind = kind; notice.planet = planet; notice.planet_owner = planet_owner(planet); notice.type = type;
+    notice.object = object; notice.object_owner = object_owner;
+    scoring_notice_handler(notice);
+}
+void GalacticSession::Impl::tell_scoring_starbase(const PlanetId planet, const TypeId old_type, const TypeId new_type) const {
+    if (!scoring_notice_handler) return;
+    ScoringNotice notice;
+    notice.kind = ScoringNotice::Kind::starbase_changed; notice.planet = planet; notice.planet_owner = planet_owner(planet);
+    notice.type = new_type; notice.old_type = old_type; notice.killer = known_player(starbase_killer);
+    scoring_notice_handler(notice);
+}
+void GalacticSession::Impl::tell_scoring_death(const EntityId object, const PlayerId owner, const TypeId type, const PlayerId killer) const {
+    if (!scoring_notice_handler || !type) return;
+    ScoringNotice notice;
+    notice.kind = ScoringNotice::Kind::object_destroyed; notice.type = type; notice.object = object;
+    notice.object_owner = known_player(owner); notice.killer = known_player(killer);
+    scoring_notice_handler(notice);
+}
+void GalacticSession::Impl::tell_scoring_planet(const PlanetId planet, const PlayerId old_owner, const PlayerId new_owner) const {
+    if (!scoring_notice_handler || old_owner == new_owner) return;
+    ScoringNotice notice;
+    notice.kind = ScoringNotice::Kind::planet_changed; notice.planet = planet; notice.planet_owner = known_player(new_owner);
+    notice.old_owner = known_player(old_owner); notice.new_owner = known_player(new_owner);
+    scoring_notice_handler(notice);
+}
+void GalacticSession::Impl::retire_starbase_type(const std::size_t planet_index) {
+    if (!production || !control || control->planets[planet_index].starbase.level) return;
+    auto& row = production->planets[planet_index];
+    if (!row.starbase_type) return;
+    tell_scoring_starbase(row.planet, row.starbase_type, 0); // WGEP-131: the planet still has the owner it lost the base under
+    row.starbase_type = 0;
+    dirty[static_cast<std::size_t>(StateSection::production)] = true;
 }
 
 } // namespace eawr::sim::galactic

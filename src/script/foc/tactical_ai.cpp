@@ -45,6 +45,8 @@ using namespace detail;
 
 using HostPtr = std::shared_ptr<Host>;
 
+constexpr std::string_view host_record_tag = "tactical-host-v4"; // the native part of a battle's script host
+
 } // namespace
 
 core::Result<void> tactical_ai_detail::resolve_commands(detail::Host& host, authoritative::ServiceReport& report) {
@@ -103,19 +105,10 @@ class FreestoreEngine final : public authoritative::ScriptEngine, public tactica
     public std::enable_shared_from_this<FreestoreEngine> {
 public:
     FreestoreEngine(HostPtr host, std::shared_ptr<ai::Engine> goals, std::string closure,
-        std::vector<std::string> notes)
-        : host_(std::move(host)), goals_(std::move(goals)), closure_(std::move(closure)), startup_notes_(std::move(notes)) {
+        std::vector<std::string> notes, std::vector<authoritative::ScriptCommand> scoring_seed)
+        : host_(std::move(host)), goals_(std::move(goals)), closure_(std::move(closure)), startup_notes_(std::move(notes)),
+          scoring_seed_(std::move(scoring_seed)) {
         hint_rows_ = build_hint_rows(host_->setup);
-        // L-55: the battle has one GlobalValue registry, the goal system's (saved and hashed with its native state). The
-        // scorer reads it from now on and hands its writes over after each visit; what the scorer's start events wrote
-        // before this battle existed enters the registry at a fresh start (a restore has it in the saved registry).
-        if (goals_ && host_->setup.scoring) {
-            const std::weak_ptr<ai::Engine> registry = goals_;
-            scoring_seed_ = host_->setup.scoring->share_globals([registry](const std::string& key) -> std::optional<Value> {
-                const auto engine = registry.lock();
-                return engine ? engine->global_value(key) : std::nullopt;
-            });
-        }
     }
 
     bool supports_battle_ai(const tactical::PlayerId player) const noexcept override {
@@ -282,7 +275,8 @@ public:
                 issuer = commandable->player_id;
             }
             authoritative::ScriptCommand reveal;
-            reveal.tick = world.completed_tick();
+            // Scoring runs before the world advances, but the reveal belongs to the completed step.
+            reveal.tick = world.completed_tick() + 1;
             reveal.issuer = std::numeric_limits<std::uint64_t>::max();
             reveal.sequence = reveal_sequence++;
             reveal.verb = std::string(verb_reveal_all);
@@ -352,7 +346,7 @@ public:
             native.assign(state.value().begin(), state.value().end());
         }
         std::ostringstream out;
-        out << "tactical-host-v4 " << content << ' ' << host_->ai_suspended << ' '
+        out << host_record_tag << ' ' << content << ' ' << host_->ai_suspended << ' '
             << host_->suspension_used << ' ' << bool(host_->setup.scoring) << ' ' << bool(goals_)
             << ' ' << staggered_clock_.paused_frames << ' ' << bool(staggered_clock_.held_since)
             << ' ' << staggered_clock_.held_since.value_or(0)
@@ -372,10 +366,16 @@ public:
         unsigned held{};
         std::uint64_t paused_frames{}, held_since{};
         std::map<std::uint64_t, OrderBlock> blocks;
-        if (!(in >> tag >> identity >> suspended >> used >> has_scoring >> has_goals
+        if (!(in >> tag >> identity)) return refuse();
+        if (tag != host_record_tag) return core::Result<void>::failure(make_error(authoritative::codes::load_rejected,
+            "the saved battle AI host is a different record (" + (tag.size() <= 64 ? tag : std::string("unreadable tag")) + ", this build reads "
+            + std::string(host_record_tag) + "): it was written by another EAWR version than the one that loads it"));
+        if (identity != content) return core::Result<void>::failure(make_error(authoritative::codes::load_rejected,
+            "the saved battle AI was made with different AI scripts, AI data or battle settings than are loaded now"));
+        if (!(in >> suspended >> used >> has_scoring >> has_goals
                 >> paused_frames >> held >> held_since
                 >> std::quoted(scoring) >> std::quoted(native)) || !read_order_blocks(in, world.completed_tick(), blocks)
-            || !(in >> std::ws).eof() || tag != "tactical-host-v4" || identity != content || suspended > 1 || used > 1
+            || !(in >> std::ws).eof() || suspended > 1 || used > 1
             || held > 1 || paused_frames > world.completed_tick()
             || (held ? held_since > world.completed_tick() || paused_frames > held_since : held_since != 0)
             || (host_->setup.schedule.mode != AiSchedule::Mode::staggered && (paused_frames != 0 || held != 0))
@@ -400,8 +400,7 @@ public:
         return core::Result<void>::success();
     }
 
-    core::Result<void> after_service(authoritative::ServiceReport& report) override {
-        host_->script_service_active.store(false, std::memory_order_relaxed);
+    void gather_report(authoritative::ServiceReport& report) override {
         report.commands.insert(report.commands.end(), std::make_move_iterator(scoring_commands_.begin()),
             std::make_move_iterator(scoring_commands_.end()));
         scoring_commands_.clear();
@@ -416,7 +415,13 @@ public:
             std::make_move_iterator(turn_report_.diagnostics.end()));
         report.loads.insert(report.loads.end(), turn_report_.loads.begin(), turn_report_.loads.end());
         report.removed_instances.insert(report.removed_instances.end(), turn_report_.removed_instances.begin(), turn_report_.removed_instances.end());
+        report.exited_instances.insert(report.exited_instances.end(), turn_report_.exited_instances.begin(), turn_report_.exited_instances.end());
         turn_report_ = {};
+    }
+
+    core::Result<void> after_service(authoritative::ServiceReport& report) override {
+        host_->script_service_active.store(false, std::memory_order_relaxed);
+        gather_report(report);
         std::sort(report.commands.begin(), report.commands.end(), [](const auto& left, const auto& right) {
             return std::tie(left.issuer, left.sequence) < std::tie(right.issuer, right.sequence);
         });
@@ -914,32 +919,43 @@ core::Result<PreparedAiSession> prepare_session(
         auto data = ai::load_ai_data(setup.xml, converters(host));
         if (!data) return SessionResult::failure(data.error());
         for (const auto& warning : data.value().equations.warnings()) notes.push_back(warning); // PE-38
-        // AI-16: broken authored references must never silently disable an AI.
-        for (const auto& player : setup.players) {
-            if (!player.ai || player.player_type.empty()) continue;
+        // AI-16: broken authored references must never silently disable an AI. Returns what is missing, or an empty text.
+        const auto select_goals = [&](const AiPlayer& player) -> std::string {
             const auto selected = data.value().players.find(upper(player.player_type));
-            if (selected == data.value().players.end()) return SessionResult::failure(make_error(
-                authoritative::codes::invalid_request, "AI player type is missing: " + player.player_type));
-            for (const auto& name : ai::mode_templates(selected->second, setup.domain)) {
-                if (!data.value().templates.contains(name)) return SessionResult::failure(make_error(
-                    authoritative::codes::invalid_request, "AI player " + player.player_type + " references missing template " + name));
-            }
+            if (selected == data.value().players.end()) return "AI player type is missing: " + player.player_type;
+            for (const auto& name : ai::mode_templates(selected->second, setup.domain))
+                if (!data.value().templates.contains(name)) return "AI player " + player.player_type + " references missing template " + name;
+            std::set<std::string> found;
             for (const auto& name : selected->second.function_sets) {
                 const auto functions = data.value().function_sets.find(name);
-                if (functions == data.value().function_sets.end()) return SessionResult::failure(make_error(
-                    authoritative::codes::invalid_request, "AI player " + player.player_type + " references missing function set " + name));
+                if (functions == data.value().function_sets.end())
+                    return "AI player " + player.player_type + " references missing function set " + name;
                 for (const auto& function : functions->second) {
                     const auto goal = data.value().goals.find(function.goal);
                     if (goal == data.value().goals.end()) {
                         notes.push_back("AI function set " + name + " skips missing goal " + function.goal);
                     } else if (goal->second.mode == ai::ai_mode(setup.domain).goal_mode) {
-                        selected_goals.insert(function.goal);
+                        found.insert(function.goal);
                         if (!data.value().equations.find(function.function))
-                            return SessionResult::failure(make_error(authoritative::codes::invalid_request,
-                                "AI goal " + function.goal + " references missing equation " + function.function));
+                            return "AI goal " + function.goal + " references missing equation " + function.function;
                     }
                 }
             }
+            selected_goals.merge(found);
+            return {};
+        };
+        for (auto& player : host->setup.players) {
+            if (!player.ai || player.player_type.empty()) continue;
+            const auto missing = select_goals(player);
+            if (missing.empty()) continue;
+            auto& departures = host->setup.departure_players;
+            const auto departure = std::find(departures.begin(), departures.end(), player.player);
+            if (departure == departures.end())
+                return SessionResult::failure(make_error(authoritative::codes::invalid_request, missing));
+            // MP-37: the AI a departed human's side would get is optional; the battle starts without it as it always did.
+            notes.push_back("no AI takes over if the human of " + player.faction + " leaves: " + missing);
+            departures.erase(departure);
+            player.ai = false; player.human = true; player.player_type.clear();
         }
         // The load summary (what was loaded, what the selection left out) is journalled with the notes but is not a fault: it
         // never reaches the battle's diagnostics (#9246), whose startup warnings are the definition faults alone.
@@ -1042,7 +1058,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_script_debit, verb_reveal_all, verb_fog_reveal, verb_fog_undo_reveal, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_poll_creations, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_script_debit, verb_reveal_all, verb_fog_reveal, verb_fog_undo_reveal, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_enable_behavior, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_garrison_enter, verb_garrison_leave, verb_force_weather, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_poll_creations, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;
@@ -1070,7 +1086,21 @@ core::Result<PreparedAiSession> prepare_session(
         const auto world_content = session.record().setup.content_identity;
         const auto combined = closure + core::sha256_hex(world_content);
         const auto identity = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(combined.data()), combined.size()));
-        std::shared_ptr<authoritative::ScriptEngine> engine = std::make_shared<FreestoreEngine>(host, goals, identity, notes);
+        // L-55: the battle has one GlobalValue registry, the goal system's (saved and hashed with its native state). The
+        // scorer reads it from now on and hands its writes over after each visit; what the scorer's start events wrote
+        // before this battle existed enters the registry at a fresh start (a restore has it in the saved registry).
+        std::vector<authoritative::ScriptCommand> scoring_seed;
+        if (goals && host->setup.scoring) {
+            const std::weak_ptr<ai::Engine> registry = goals;
+            auto shared = host->setup.scoring->share_globals([registry](const std::string& key) -> std::optional<Value> {
+                const auto live = registry.lock();
+                return live ? live->global_value(key) : std::nullopt;
+            });
+            if (!shared) return core::Result<void>::failure(shared.error());
+            scoring_seed = std::move(shared).value();
+        }
+        std::shared_ptr<authoritative::ScriptEngine> engine
+            = std::make_shared<FreestoreEngine>(host, goals, identity, notes, std::move(scoring_seed));
         if (host->setup.wrap_engine) {
             auto wrapped = host->setup.wrap_engine(session, std::move(engine));
             if (!wrapped) return core::Result<void>::failure(wrapped.error());
@@ -1084,7 +1114,9 @@ core::Result<PreparedAiSession> prepare_session(
 core::Result<authoritative::ScriptedTacticalSession> create_session(
     tactical::TacticalSession world, const AiSetup& setup, const ScriptModules& modules) {
     using SessionResult = core::Result<authoritative::ScriptedTacticalSession>;
-    auto prepared = prepare_session(setup, modules);
+    std::optional<AiSetup> network;
+    if (!setup.multiplayer && network_battle(world.initial_setup())) { network = setup; network->multiplayer = true; }
+    auto prepared = prepare_session(network ? *network : setup, modules);
     if (!prepared) return SessionResult::failure(prepared.error());
     auto session = authoritative::ScriptedTacticalSession::create(std::move(world), std::move(prepared.value().scripts));
     if (!session) return session;
@@ -1094,9 +1126,9 @@ core::Result<authoritative::ScriptedTacticalSession> create_session(
 
 std::vector<std::string> unsupported_plan_calls() {
     return {
-        "recharge/expiration ability plan events remain pending (environmental cancel/ready signals are supported)",
+        "land abilities send no ability plan events (space abilities do, WAB-34)",
         "exploration sweep (Explore_Area): the TaskForce moves to the area's centre",
-        "missing: Garrison, Leave_Garrison, GameObject.Get_Combat_Rating",
+        "missing: GameObject.Get_Combat_Rating",
         "GameRandom and FindTarget draws use the plan instance's seeded stream, not the game's shared one",
     };
 }

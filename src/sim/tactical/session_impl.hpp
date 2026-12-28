@@ -128,6 +128,9 @@ public:
     // waits for the next tick.
     [[nodiscard]] core::Result<bool> service_reinforcement(const PlayerCommand& command);
     void record_paused_frame(const PlayerCommand& command);
+    // #12483: whether the session can still take this order: every issuer keeps a reserved share of the order limit.
+    [[nodiscard]] bool order_room(const PlayerCommand& command);
+    void queue_order(const PlayerCommand& command);
     void publish_paused_frame(const std::vector<LiveUnit>& live, const std::vector<EntityId>& born, std::vector<Event> events,
         const std::vector<EntityId>& disabled_revealers = {});
     [[nodiscard]] core::Result<void> spawn_land_company(const LandTerrain& terrain, const UnitState& entry,
@@ -139,14 +142,36 @@ public:
         std::vector<EntityId>& unloaded);
     // WLAB-01..11, WLAB-77 (#3238, session_land_abilities.cpp): a land ability command, the per-tick expiry, and the Force
     // disabling window the enabled gate reads.
-    void land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
-        std::vector<core::Diagnostic>& diagnostics, bool objects_off, std::vector<Projectile>& spawned);
+    // `only_unit` limits the command to that one member or container (the autofire pass); invalid commands the whole squad.
+    // Answers whether every squad of the command took it.
+    bool land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
+        std::vector<core::Diagnostic>& diagnostics, bool objects_off, std::vector<Projectile>& spawned,
+        EntityId only_unit = invalid_entity_id);
+    [[nodiscard]] AbilityTargetRule land_ability_target_rule(AbilityKind kind) const;
+    // WAB-36, WLAB-80: each unit offers its squad's attack target to its autofired targeted abilities.
+    void land_ability_autofire(std::vector<LiveUnit>& live, bool objects_off, std::vector<Projectile>& spawned);
+    void land_charge_service(const std::vector<LiveUnit>& live, std::vector<session_detail::LandObjectCommand>& hits,
+        std::vector<Projectile>& launched);
+    // WLAB-66: lets a thrown bomb go. The arc and the bomb are refused together.
+    void throw_land_bomb(const session_detail::LiveUnit& source, AbilityKind kind, const AbilityProfile& ability,
+        EntityId target, const math::Vec3& aim, std::vector<Projectile>& launched);
+    // WLAB-39: the player's live thrown remote bombs.
+    [[nodiscard]] std::uint32_t thrown_remote_bombs(PlayerId owner) const noexcept;
     void land_ability_service(std::vector<LiveUnit>& live, std::vector<EntityId>& flares);
     [[nodiscard]] math::Fixed land_speed_bonus(const LiveUnit& unit) const;
+    // LR11-41: `burner` is the member whose fire speeds it up, or a lone member's squad cap with it.
+    [[nodiscard]] math::Fixed land_speed_bonus(const LiveUnit& unit, const LiveUnit* burner,
+        std::span<const session_detail::LandOngoingEffect> effects) const;
     [[nodiscard]] core::Result<void> refresh_land_bonus_speed(const std::vector<LiveUnit>& live, const PartitionExecutor& executor);
+    void land_burning_run(std::vector<LiveUnit>& live, EntityId unit, bool can_stop);
     void refresh_land_mode(LiveUnit& unit, const std::vector<LiveUnit>& live);
     [[nodiscard]] std::vector<PlayerId> land_channel_service(std::vector<LiveUnit>& live);
-    [[nodiscard]] core::Result<void> land_attack_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor);
+    [[nodiscard]] core::Result<void> land_attack_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor,
+        std::span<const std::optional<math::Fixed>> aim_headings, bool cease_fire);
+    [[nodiscard]] std::optional<math::Fixed> land_drain_distance(const LandAttackProfile& drain, const math::Vec3& from,
+        const LiveUnit& victim) const;
+    [[nodiscard]] core::Result<void> land_drain_start(const std::vector<LiveUnit>& live, const PartitionExecutor& executor);
+    [[nodiscard]] std::vector<LandBeamView> land_beam_views() const;
     [[nodiscard]] std::uint32_t land_recharge(const std::vector<LiveUnit>& live, const LiveUnit& unit,
         const AbilityProfile& ability) const;
     [[nodiscard]] bool land_member_ready(const LiveUnit& unit, const UnitAbilityProfile& profile,
@@ -156,7 +181,8 @@ public:
         std::uint64_t sequence) const;
     void land_control_apply(std::vector<LiveUnit>& live, LiveUnit& source, const AbilityPayload& use);
     void land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source, EntityId target, bool change_type);
-    void land_control_service(std::vector<LiveUnit>& live, std::vector<PlayerCommand>& damage);
+    void land_owner_changed(UnitState before, const UnitState& after);
+    void land_control_service(std::vector<LiveUnit>& live, std::vector<session_detail::LandObjectCommand>& damage);
     void land_complete_hacks(std::vector<LiveUnit>& live);
     void land_control_after_combat(std::vector<LiveUnit>& live);
     void land_force_disable_service(const std::vector<LiveUnit>& live);
@@ -195,6 +221,8 @@ public:
     [[nodiscard]] LiveUnit new_unit(const UnitState& unit, const std::uint64_t frame) const;
 
     [[nodiscard]] std::vector<std::size_t> radar_slots(TypeId type) const;
+    // TL-29: whether objects of this type have a reveal service that a script can switch.
+    [[nodiscard]] bool has_reveal_service(TypeId type) const;
     [[nodiscard]] bool skirmish_automatic_admitted() const;
     void record_radar_applied(NamedAbilityLocks&, PlayerId owner, TypeId type) const;
     [[nodiscard]] core::Result<std::vector<SnapshotPlayer>> publish_named_abilities(
@@ -224,6 +252,25 @@ public:
             return row.battlefield && (row.stealth_delta != math::Fixed{} || row.capture_delta != math::Fixed{} || row.special_weapons);
         });
     }
+    // WBR-04: only content with a reversed modifier keeps (and saves) lasting entries.
+    [[nodiscard]] bool keeps_lasting_modifiers() const noexcept {
+        return std::any_of(economy.command_bonuses.begin(), economy.command_bonuses.end(),
+            [](const auto& row) { return row.battlefield && row.reverse; });
+    }
+    // WBR-05: only a modifier that starts off, or that a hardpoint of its type names, can ever change its state.
+    [[nodiscard]] bool switches_modifiers() const noexcept {
+        return std::any_of(economy.command_bonuses.begin(), economy.command_bonuses.end(), [&](const auto& row) {
+            if (!row.battlefield || row.ability_name.empty()) return false;
+            const auto* handlers = abilities.find(row.type);
+            return !row.initially_enabled || (handlers != nullptr && !handlers->modifier_names.empty());
+        });
+    }
+    // WBR-05: whether the modifier runs on a source of `owner`, from the retained locks and the held Enable_Ability upgrades.
+    [[nodiscard]] bool modifier_enabled(const CommandBonusProfile& profile, PlayerId owner, const NamedAbilityLocks& locks,
+        const std::vector<PlayerEconomy>& accounts) const;
+    // WRB-05: a completed upgrade enables the named ability (lower case) on this type for its holder or, when shared, an ally.
+    [[nodiscard]] bool upgrade_enables(const std::vector<PlayerEconomy>& accounts, PlayerId owner, TypeId type,
+        std::string_view name) const;
     [[nodiscard]] std::array<math::Fixed, max_players> fog_multipliers(const CommandLedger& ledger) const {
         std::array<math::Fixed, max_players> values{};
         for (std::size_t i = 0; i < setup.players.size(); ++i) {
@@ -235,9 +282,11 @@ public:
         }
         return values;
     }
+    // Without `staged_locks` the call commits no change (construction, restore, land): no reversed modifier can end in it.
     [[nodiscard]] core::Result<CommandLedger> update_command_ledger(const std::vector<LiveUnit>& live,
         const EntityId first_new, const PartitionExecutor& executor,
-        const std::vector<PlayerEconomy>* staged_accounts = nullptr, std::span<const EntityId> returning = {}) const;
+        const std::vector<PlayerEconomy>* staged_accounts = nullptr, std::span<const EntityId> returning = {},
+        const NamedAbilityLocks* staged_locks = nullptr) const;
     [[nodiscard]] CombatBonuses command_bonuses_for(const LiveUnit& unit, const CommandLedger& ledger,
         const std::vector<PlayerEconomy>& accounts, const std::map<EntityId, TypeId>& containers,
         const std::span<CombatBonuses> categories, const UnitStage* effect_world = nullptr,
@@ -264,8 +313,8 @@ public:
     [[nodiscard]] core::Result<void> build_bonus_profiles(const std::vector<PlayerEconomy>& accounts,
         const std::map<EntityId, TypeId>& containers, const PartitionExecutor& executor);
 
-    // WPR-57: stock skirmish has one station per team; holder loss destroys its held sources.
-    // The debug build's alternate-holder path is outside this scope (#1016).
+    // WPR-57: a held upgrade whose holder is lost moves to another live allied holder that lists it, else it is destroyed. A pending level-up never moves (project choice).
+    // Stock skirmish has one station per team, so only maps with several stations per side reach the move there.
     [[nodiscard]] bool prune_upgrade_holders(std::vector<PlayerEconomy>& accounts,
         const std::vector<LiveUnit>& live) const;
 
@@ -287,6 +336,8 @@ public:
 
     // #76: a unit whose type has abilities enters with every one off and ready (AB-10).
     [[nodiscard]] std::optional<AbilityState> entering_abilities(const TypeId type, const PlayerId owner) const;
+    // AB-45: the content arms human owners; the owner's own preference in the setup can turn that off.
+    [[nodiscard]] bool autofire_default(PlayerId owner) const noexcept;
     void refresh_damage_modes(session_detail::LiveUnit& unit) const;
     [[nodiscard]] const BuzzDroidsProfile* buzz_profile(TypeId source) const;
     [[nodiscard]] const SpawnedAbilityProfile* spawn_profile(TypeId) const;
@@ -298,6 +349,8 @@ public:
     void service_combat_mods(const std::vector<LiveUnit>&, std::uint64_t);
     [[nodiscard]] core::Result<void> service_weaken(std::vector<LiveUnit>&, std::uint64_t, const PartitionExecutor&);
     [[nodiscard]] const SpecialAbilityProfile* beam_profile(const LiveUnit&, AbilityKind) const;
+    // CU-09: the live unit's side of the shared target gates (special_target_admitted).
+    [[nodiscard]] SpecialTargetState special_target_state(const LiveUnit& target, const CombatProfile& profile) const;
     [[nodiscard]] bool beam_target_valid(const LiveUnit&, const LiveUnit&, const SpecialAbilityProfile&, bool admission = true) const;
     [[nodiscard]] bool beam_in_range(const LiveUnit&, const LiveUnit&, const SpecialAbilityProfile&) const;
     // The source-side gates of a targeted beam's switch-on: handler live and user-input, slot ready.
@@ -306,7 +359,7 @@ public:
     [[nodiscard]] AbilitySwitch lock_beam(LiveUnit&, EntityId target, AbilityKind, std::uint64_t) const;
     // WSPL-10: an ordered super laser's target is also the attack target of a ship without a space locomotor.
     void hold_laser_target(LiveUnit&, EntityId target) const;
-    void release_beam(LiveUnit&, AbilityKind, std::uint64_t) const;
+    void release_beam(LiveUnit&, AbilityKind, std::uint64_t, AbilityEndCause) const;
     // WHE-59: an energy beam locked without a chosen hardpoint aims at the target's nearest standing
     // targetable hardpoint (authored order on ties), else the hull (no_hardpoint).
     [[nodiscard]] std::uint32_t energy_hardpoint(const LiveUnit& source, const LiveUnit& target) const;
@@ -346,7 +399,7 @@ public:
     [[nodiscard]] const SpecialAbilityProfile* lucky_profile(const LiveUnit& unit) const;
     [[nodiscard]] bool lucky_target_valid(const LiveUnit& source, const LiveUnit& target) const;
     [[nodiscard]] bool lucky_in_range(const LiveUnit& source, const LiveUnit& target) const;
-    void end_lucky_shot(LiveUnit& unit, std::uint64_t tick) const;
+    void end_lucky_shot(LiveUnit& unit, std::uint64_t tick, AbilityEndCause cause) const;
     void lock_lucky_shot(LiveUnit& unit, EntityId target, std::uint32_t hardpoint, std::uint64_t tick) const;
     void reset_lucky_weapon(LiveUnit& unit) const;
     [[nodiscard]] const AbilitySlot* ion_slot(const LiveUnit& unit) const;
@@ -361,7 +414,7 @@ public:
     // AB-65 (#561): the squadron's ION_CANNON_SHOT ends: the container and every craft switch it
     // off; the container recharges only when at least one craft fired (a live craft no longer due).
     void finish_ion_shot(AbilitySlot& team, const std::vector<AbilitySlot*>& craft, const TypeId container_type,
-        const std::uint64_t tick) const;
+        const std::uint64_t tick, AbilityEndCause cause) const;
 
     // AB-20: the unit's multiplier of one kind from its active abilities; 1 without any.
     [[nodiscard]] std::optional<math::Fixed> attack_distance(const LiveUnit& unit) const noexcept;
@@ -402,7 +455,7 @@ public:
 
     // One unit's ability service at `tick` (the ability phase, AB-11, AB-16, AB-41, AB-42).
     // Returns whether its speed multiplier changed since its move was planned.
-    [[nodiscard]] bool service_abilities(LiveUnit& unit, const std::uint64_t tick) const;
+    [[nodiscard]] bool service_abilities(LiveUnit& unit, const std::uint64_t tick, std::vector<Event>& signals) const;
 
     // WSD-02: switching SELF_DESTRUCT on or off clears the unit's attack target, as every behaviour
     // ability does (WAB-04); the move under way is kept.
@@ -446,6 +499,7 @@ public:
     [[nodiscard]] std::shared_ptr<const PredictedPath> cached_plan(const LiveUnit& unit) const;
     [[nodiscard]] std::shared_ptr<const PredictedPath> remember_plan(const LiveUnit& unit);
     void sweep_plans();
+    void sweep_launch_carriers(); // #10110: the same for the launch log's carriers, once either end is gone
 
     // Publishes the snapshot of the staged units at the completed tick, with the given events.
     // OA-01..05 (the campaign attacker's opening arrival): puts the setup's arriving objects on their lanes at creation.
@@ -453,6 +507,8 @@ public:
     // True for a listed object or a craft of a listed squadron.
     [[nodiscard]] bool opening_arrival_member(EntityId id) const;
     [[nodiscard]] bool arrivals_held() const noexcept; // OA-05
+    [[nodiscard]] std::vector<PlayerId> weatherproof_players(std::span<const LiveUnit> live) const; // ascending ID
+    [[nodiscard]] WeatherSight weather_sight(std::span<const LiveUnit> live) const; // WLEN-18; empty outside land
     void publish_staged(const std::vector<LiveUnit>& live, std::vector<Event> events,
         std::vector<CombatEvent> combat_events);
 
@@ -617,6 +673,16 @@ public:
     struct HeldReveal {
         EntityId id{};
         math::Vec3 position{};
+        bool keep{}; // TL-29: switched off by a script: it keeps the circle it holds, wherever the unit goes
+    };
+    // The units whose reveal service is off, ascending by ID: arrivals before their reveal frame (WR-35/39) and units a
+    // script switched off (TL-29). Give add() every live unit, then close() once.
+    struct DisabledReveals {
+        std::vector<std::pair<EntityId, std::int32_t>> switched;
+        std::vector<EntityId> ids;
+        std::vector<HeldReveal> held;
+        void add(const LiveUnit& unit);
+        void close(const std::map<EntityId, ArrivalState>& arrivals);
     };
     // Live units with a sensor profile, in the order of `units` (ascending ID). A unit in `held`
     // (ascending ID) reveals from its held point instead of its position.
@@ -632,7 +698,8 @@ public:
     [[nodiscard]] TacticalInstance instance_for(const LiveUnit& unit, const math::Mat3x4& transform,
         const std::uint64_t now, const std::map<EntityId, SpecialWeaponState>* staged_special = nullptr) const;
 
-    [[nodiscard]] LiveUnit live_at(const EntityId id, const entt::entity handle) const;
+    // `kept`: an old copy that lends the memory of its lists, or null. The result is the same with and without it.
+    [[nodiscard]] LiveUnit live_at(const EntityId id, const entt::entity handle, LiveUnit* kept = nullptr) const;
     // WU-37: whether the committed unit carries the garrison birth mark (false for an unknown ID).
     [[nodiscard]] bool garrison_marked(EntityId id) const;
 
@@ -678,6 +745,8 @@ public:
         std::uint64_t prediction_frame{};
         std::optional<math::Vec3> centre{}; // OR-28: absent for a last-seen position rather than a target ring.
         std::optional<math::Vec3> offset{}; // WMV-13: the slot from the target's predicted position; absent likewise.
+        math::Vec3 base{};   // OR-28: the target's predicted position (its own, not an aimed hardpoint's).
+        math::Vec3 target{}; // OR-28: the aimed point now, which the slot search's hazard filter reads.
     };
 
     // The unit the order in force sends a unit towards (OR-08, OR-17): order_unit, or zero while
@@ -756,9 +825,12 @@ public:
     // combat state and the visibility of the last published snapshot, and one space index over
     // them. Workers fill disjoint ascending-ID slots; only the index build and squadron
     // overrides are serial (one index and ordered team state).
+    // `replaced`: the view of this same tick that the new one replaces. Its spatial index and team rosters move into the new
+    // view when no unit entered, left, moved or changed owner since; its unit rows stay readable.
     [[nodiscard]] core::Result<detail::CombatWorld> combat_world(std::vector<LiveUnit>& units,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
-        const PartitionExecutor& executor, bool cease_fire) const;
+        const PartitionExecutor& executor, bool cease_fire,
+        detail::CombatWorld* replaced = nullptr) const;
 
     // CO-01, CO-11: a live unit with a combat profile joins its owner's tree with the world box of
     // its collision box (FoC: its model's), or FoC's box for an object without a model: its
@@ -811,6 +883,7 @@ public:
     void append_canonical_arrivals_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_departures_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_sensor_jams_state(std::vector<std::uint8_t>& bytes) const;
     // TL-22: where a departing unit stands after one more frame of its flight.
     [[nodiscard]] core::Result<math::Vec3> departure_step(const UnitState& unit) const;
     void append_canonical_pads_state(std::vector<std::uint8_t>& bytes) const;

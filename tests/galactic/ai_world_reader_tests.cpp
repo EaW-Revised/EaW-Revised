@@ -391,6 +391,32 @@ void player_frontier_contracts() {
     expect(!world.prepare_player_frontiers(executor, reversed) && !world.prepare_player_frontiers(executor, unknown),
         "frontier preparation refuses unordered or unknown player identities");
 }
+// #10363: stacked reductions can take one offer's build time below zero (WGEP-31). That offer is not buildable
+// (WGEP-18); the world still binds, keeps its other offers and names the type once.
+void negative_time_offer(bool live) {
+    eawr::platform::ThreadWorkerAdapter executor(2);
+    auto state = scene(true);
+    auto refused = state.production.planets[0].offers.front();
+    refused.type = 200; refused.seconds = whole(-3);
+    state.production.planets[0].offers.push_back(refused);
+    // The offer's price and time basis, kept in (planet, type) order.
+    state.income->inputs.offers.insert(state.income->inputs.offers.begin() + 1, {10, 200, whole(100), whole(-3)});
+    const auto snapshot = state.snapshot();
+    ai::GalacticWorld world(setup(false));
+    if (live) world.enable_live_deltas(300, std::make_shared<eawr::platform::ThreadWorkerAdapter>(2));
+    const auto bound = world.bind(snapshot, {}, executor, snapshot->completed_tick(), 5000);
+    expect(bool(bound), "a negative build time does not fail the bind" + std::string(bound ? "" : ": " + bound.error().message));
+    if (!bound) return;
+    const std::array<gc::TypeId, 2> types{100, 200};
+    const auto rows = world.copy_input()->producers.read(1, 10, types);
+    expect(rows && rows.value().size() == 2, "both offers are published");
+    if (rows) for (const auto& row : rows.value())
+        expect((row.admission == gc::ProductionAdmission::unavailable) == (row.type == 200), "only the negative offer is unavailable");
+    expect(!world.build_allowed(1, 10, 200), "the negative offer cannot be built");
+    const auto names = world.take_refused_offers();
+    expect(names.size() == 1 && names.front() == "T200", "the refused type is named once");
+    expect(world.take_refused_offers().empty(), "and not repeated");
+}
 } // namespace
 
 int case_galactic_ai_world_reader_tests() {
@@ -398,6 +424,7 @@ int case_galactic_ai_world_reader_tests() {
         for (const unsigned workers : {1U, 2U, 4U, 8U}) for (const bool with_observer : {true, false}) run(workers, with_observer);
         identity_contracts();
         player_frontier_contracts();
+        for (const bool live : {false, true}) negative_time_offer(live);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

@@ -7,8 +7,8 @@ FoC maps: mode **5** is Naboo river water, while mode **4** is
 used by Bespin and Utapau station-light ribbons and the other family-zero
 effect groups. The renderer keeps both as decoded geometry and submits both
 mode 4 and mode 5 even when the header's water-family mini `0x16` is zero.
-A family-zero header still produces no map-wide water plane. Mode 5 uses the
-header tint and alpha and the group's flow mini `0x03` to scroll its texture.
+A family-zero header still produces no map-wide water plane. Every group is
+drawn by the track rules TT-01 to TT-09 below, whatever its draw mode.
 
 Retail classification, from the FoC debug build
 ([audit](debug-build-audit.md#river-groups), debug-build behaviour audit): each group is a terrain track.
@@ -96,22 +96,45 @@ both its before and after reports already counted those mode-4 strips. A
 regression check must assert the report counts as well as compare captures,
 with a separately built baseline viewer to establish the before image.
 
+## Track drawing rules
+
+Read from the FoC debug build and from the compiled effect file `Engine/PrimDiffuseAlpha`, in our own words. Checked
+against the original on Naboo only (a river-type track); road and water-type tracks follow the same reading and have no
+picture comparison yet.
+
+| Rule | Behaviour |
+|---|---|
+| TT-01 | Group 257 minis: `0x01` draw mode (an editor display setting: a running game ignores it), `0x02` section length, `0x03` and `0x04` texture turns per second along and across the track, `0x05` opacity, `0x0a` and `0x0b` opacity shares of the first and last cross-section, `0x0c` own height, `0x0d` tile length, `0x0e` and `0x0f` texture clamp along and across, `0x10` type. Group 261 mini `0x09` lists the opacity of each line of the strip from bank to bank. Without its mini a value is: section length 50, opacity 1, type road, everything else 0. |
+| TT-02 | The centre line is a natural cubic spline through the control points; the width runs linearly between them. Each span is cut into its curve length divided by the section length, rounded up, 1 to 100 sections. Fewer than three control points draw nothing. |
+| TT-03 | A cross-section is level from bank to bank and takes one height and one normal. River type: the ground under the centre line plus the own height. Road type: the ground under the right edge. Water type: one unit above the map's water level, facing straight up. The control points' own heights only count for the curve length. |
+| TT-04 | The texture's first axis runs along the track: curve length divided by the tile length, or once over the whole track when that is 0. The second axis runs 0 to 1 from the right bank to the left. |
+| TT-05 | Vertex opacity is the track's opacity times that of the strip line, times the end shares on the first and last cross-section. The texture's own alpha multiplies it. Naboo's strip is 0, 1, 0: opaque in the middle line and fading to both banks. |
+| TT-06 | The water header's tint and alpha are not used. |
+| TT-07 | Colour: twice the texel times the light on the ground's normal (all three map lights and the ambient light, held to 0..1), plus a highlight of the sun: its specular colour times 0.15 times the 16th power of the cosine between the normal and the half vector. Light and highlight are made per vertex. 0.15 is the default of the effect file's own parameter, which the engine does not set. |
+| TT-08 | Tracks do not write depth. The track pass moves the camera's near and far planes 0.3 units outward, which pulls the strips in front of the ground they lie in. The water-decoration pass does not. The track pass comes before the map's objects, so a boulder in a river covers the water. |
+| TT-09 | The distance fog is switched off while a track is drawn, and the effect does not read the map's cloud layer. |
+
+Project policy:
+
+- The viewer uses a built-in program for TT-07, so a mod's own `PrimDiffuseAlpha` file is not read here.
+- The viewer draws tracks after the map's objects. A strip is therefore pulled forward only until it clears the ground
+  around it, and never farther than TT-08 allows. Boulders then cover the water as in the original.
+
+**The ground cuts through a river close up, as in the original.** The pull of TT-08 is a fixed share of the distance to
+the eye (0.3 / 10.3 with the stock near plane of 10), so it shrinks as the camera comes closer, while the strip stays
+level from bank to bank (TT-03) in ground that is not. Fully zoomed in on Naboo (zoom 0, target 1670,3750) thin bars of
+ground cross the water and both banks are jagged, in the original and in the viewer at the same places (compared
+2026-12-24); near 1590,3690 a wider one cuts the river in two in both. Four wheel steps out (about zoom 0.3) both show it
+whole. A larger pull would be a deviation from the original.
+
 ## Naboo visual mapping
 
-The original FoC stream is a translucent grey-olive strip over a visible
-riverbed, flowing along the authored point order. The four mode-5 groups use
-the base game's `W_River_07.dds` (declared as `.tga` in TED); mini `0x03`
-is -0.611111 in all four. The renderer advances that value along ribbon V,
-so negative scroll moves texture detail toward later control points. The
-recorded waterfall shows a near-vertical grey sheet with moving white
-highlights and small bright flecks. The 150-unit drops in the control points
-shape that sheet; a slope-driven highlight approximates its sheen. Twenty-three
-`P_Waterfall_Top` map particle proxies (three additive emitters each in the
-viewer report) supply the flecks and mist around the drops. The authored
+The original river is a brown, streaky translucent sheet over the visible riverbed, flowing along the authored point
+order. The four groups use the base game's `W_River_07.dds` (declared as `.tga` in TED), whose stored colour is a light
+grey-blue (mean 120, 135, 141, alpha 255 everywhere). The map's warm sunlight gives the brown (TT-07). Earlier viewer
+versions drew the texture unlit with the header's 0.5 alpha, which left it grey-blue. Mini `0x03` is -0.611111 in all
+four groups, so the detail moves toward later control points. Twenty-three `P_Waterfall_Top` map particle proxies (three
+additive emitters each in the viewer report) supply the flecks and mist around the drops. The authored
 `W_Temperate_Riverbed01` terrain layer supplies the rough shoreline.
 
-Family zero skips the map-wide `TerrainWater.fx` effect and its
-reflection/refraction passes. The header's 0.5 alpha still tints mode-5
-ribbons, letting the bed show through. The viewer uses a generic Godot water
-material for these strips; exact retail blending, highlights and particle
-brightness remain visual approximations.
+Family zero skips the map-wide `TerrainWater.fx` effect and its reflection/refraction passes.

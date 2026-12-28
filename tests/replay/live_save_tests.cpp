@@ -8,11 +8,13 @@
 #include "eawr/checkpoint/skirmish.hpp"
 #include "eawr/platform/live_scripts.hpp"
 #include "eawr/platform/live_session.hpp"
+#include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -94,6 +96,49 @@ bool run_to(LiveSession& session, const std::uint64_t tick) {
     return session.wait_for(tick, std::chrono::seconds(60));
 }
 
+// The viewer's load (TP-03a): the session starts paused and polls the local scheduler from its own thread before the
+// viewer knows where the save continues, so the scheduler exists before the session and is told afterwards.
+void test_paused_load_polls_the_scheduler(const Bytes& bytes, const tactical::TacticalReplay& replay,
+    const std::shared_ptr<const eawr::platform::LiveScripts>& scripts, const std::uint64_t saved_tick) {
+    namespace ui = eawr::presentation::ui;
+    const auto player = replay.commands.front().key.player_id;
+    const auto scheduler = std::make_shared<ui::CommandScheduler>(player);
+    const auto polls = std::make_shared<std::atomic<int>>(0);
+    auto options = options_for(2, scripts);
+    options.initially_paused = true;
+    options.command_source = [scheduler](const std::uint64_t next_tick) { return scheduler->take(next_tick); };
+    options.paused_command_source = [scheduler, polls](const std::uint64_t completed_tick) {
+        ++*polls;
+        return scheduler->take_reinforcements(completed_tick);
+    };
+    options.paused_command_done = [scheduler](std::vector<tactical::PlayerCommand> ran, std::vector<tactical::PlayerCommand> declined) {
+        scheduler->settle_reinforcements(ran, std::move(declined));
+    };
+    auto loaded = LiveSession::start(bytes, replay.setup, tactical::TacticalContent{}, options);
+    expect(static_cast<bool>(loaded), "TP-03a: a paused battle loads");
+    if (!loaded) return;
+    auto& live = *loaded.value();
+    for (int attempt = 0; attempt < 1000 && *polls < 3; ++attempt) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    expect(*polls >= 3, "TP-03a: the paused loaded battle polls its scheduler before it is told the saved tick");
+    const auto first = live.next_sequence(player);
+    expect(first > 0, "the save holds orders of the player");
+    scheduler->continue_from(first, live.completed_tick());
+    expect(scheduler->next_sequence() == first && scheduler->open_tick() == saved_tick, "the scheduler continues where the save does");
+    scheduler->continue_from(0, 0);
+    expect(scheduler->next_sequence() == first && scheduler->open_tick() == saved_tick, "a scheduler never goes back");
+    ui::TacticalIntent stop;
+    stop.units = replay.commands.front().units;
+    expect(static_cast<bool>(scheduler->issue(stop)), "an order is given in the paused loaded battle");
+    live.advance_to(saved_tick + 6U);
+    live.set_paused(false);
+    expect(live.wait_for(saved_tick + 6U, std::chrono::seconds(60)), "the paused loaded battle resumes");
+    live.stop();
+    expect(!live.failure() && live.rejected_orders().empty(), "the resumed battle refuses nothing");
+    const auto record = live.record();
+    expect(!record.commands.empty() && record.commands.back().key == eawr::sim::CommandKey{saved_tick, player, first},
+        "the order runs on the first tick after the save with the next free sequence");
+}
+
 void run(const tactical::TacticalReplay& replay) {
     const tactical::TacticalContent content;
     const auto scripts = host_scripts();
@@ -105,6 +150,7 @@ void run(const tactical::TacticalReplay& replay) {
         static_cast<void>(session.submit({command.key.player_id, command.units, command.payload, saved_tick + 2U}));
     };
     std::optional<std::vector<std::string>> reference;
+    Bytes saved_battle;
     for (const std::size_t workers : {std::size_t{1}, std::size_t{8}}) {
         const auto label = " on " + std::to_string(workers) + " workers";
         // Run A: the corpus battle's commands as held orders, saved after `saved_tick`.
@@ -124,6 +170,7 @@ void run(const tactical::TacticalReplay& replay) {
         expect(save->has_value() && save->value() && !save->value().value().empty(), "run A hands its save to the sink once" + label);
         if (!save->has_value() || !save->value()) return;
         const auto hashes = first.value()->tick_hashes();
+        saved_battle = save->value().value();
         const auto record = first.value()->record();
         bool later_order = false;
         for (const auto& command : record.commands) later_order = later_order || command.key.tick > saved_tick;
@@ -164,6 +211,8 @@ void run(const tactical::TacticalReplay& replay) {
         std::cout << "live save" << label << ": saved tick " << saved_tick << ", " << save->value().value().size()
                   << " bytes, ticks " << saved_tick + 1 << ".." << end << " equal\n";
     }
+
+    test_paused_load_polls_the_scheduler(saved_battle, replay, scripts, saved_tick);
 
     // A player's save (request_save, #3989): taken on the simulation thread between two ticks while the
     // battle is paused, at the paused tick; loading it continues with run A's hashes.

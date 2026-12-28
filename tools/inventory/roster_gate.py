@@ -151,7 +151,9 @@ def main():
     args = p.parse_args()
     if args.header:
         args.header.parent.mkdir(parents=True, exist_ok=True)
-        args.header.write_text(header(json.loads(args.output.read_text(encoding="utf-8"))), encoding="utf-8", newline="\n")
+        content = header(json.loads(args.output.read_text(encoding="utf-8"))).encode("utf-8")
+        if not args.header.is_file() or args.header.read_bytes() != content:
+            args.header.write_bytes(content)
         return 0
     if args.game_data:
         game_root = os.environ.get("EAWR_EAW_GAME_ROOT")

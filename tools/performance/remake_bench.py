@@ -1231,7 +1231,8 @@ def prepare_saves(args: argparse.Namespace, live: list[str], preparations: dict 
         raise SystemExit("--from-save needs live scenes")
     viewer_sha256 = ""
     if args.viewer_artifact:
-        viewer_sha256 = json.loads(pathlib.Path(args.viewer_artifact).read_text(encoding="utf-8-sig")).get("sha256", "")
+        manifest = json.loads(pathlib.Path(args.viewer_artifact).read_text(encoding="utf-8-sig"))
+        viewer_sha256 = manifest.get("dllSha256") or manifest.get("sha256", "")
     if not viewer_sha256 and not args.plan_only:
         raise SystemExit("--from-save needs a viewer artifact with its sha256 (saves are made per build)")
     override = None if args.from_save is None else args.from_save

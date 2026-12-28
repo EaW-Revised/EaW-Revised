@@ -281,7 +281,7 @@ template <> struct Fields<::eawr::sim::galactic::FactionController> {
 
 template <> struct Fields<::eawr::sim::galactic::Fleet> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.id, v.owner, v.orbit, v.members, v.orbit_slot, v.motion, v.raid_destination);
+        a(v.id, v.owner, v.orbit, v.members, v.orbit_slot, v.motion, v.raid_destination, v.retreats);
     }
 };
 
@@ -294,6 +294,30 @@ template <> struct Fields<::eawr::sim::galactic::FleetMember> {
 template <> struct Fields<::eawr::sim::galactic::FleetMotion> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.position, v.facing, v.transit, v.orbit_entry, v.land_on_arrival);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::CarriedConflict> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.planet, v.invader);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::PlanetEventFrames> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.planet, v.space_conflict_end, v.ground_conflict_end, v.owner_change);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::PlayerConflictFrames> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.player, v.space_defender, v.space_attacker, v.ground_defender, v.ground_attacker);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::CampaignEventFrames> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.planets, v.players);
     }
 };
 
@@ -413,7 +437,7 @@ template <> struct Fields<::eawr::sim::galactic::LiveCorruptionMission> {
 
 template <> struct Fields<::eawr::sim::galactic::LiveCorruptionTransition> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.planet, v.transition, v.restricted, v.hologram_enabled);
+        a(v.planet, v.transition, v.restricted, v.hologram_enabled, v.black_market_restricted);
     }
 };
 
@@ -857,10 +881,48 @@ template <> struct Fields<::eawr::sim::galactic::story::BattlePlot> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::story::ReinforcementBlock> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.player, v.blocked);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::story::State> {
     template <class A, class T> static void apply(A& a, T& v) {
         // Campaign owner format 8: the Lua edits, TRIGGER_AI flags, event counters and speech queue are ordinary fields.
-        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech, v.ability_locks, v.retreat_blocked, v.battle_plots);
+        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech, v.ability_locks, v.retreat_blocked,
+            v.reinforcement_blocks, v.fog_off, v.battle_plots, v.movie);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::Triggered> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.sequence, v.owner, v.subplot, v.event, v.reward_type, v.reward_params, v.reward_list, v.reward_position, v.dialog, v.tag, v.variable,
+            v.dialog_text, v.chapter, v.popup, v.sound, v.remove_after_viewed, v.engine_applied, v.refusal, v.outcome);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::ScriptCall> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.subplot, v.event);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::Waiting::Place> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.sequence, v.place);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::Waiting::Turn> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.subplot, v.event, v.place, v.woke);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::Waiting> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.rewards, v.calls, v.order, v.places, v.turns);
     }
 };
 
@@ -872,7 +934,7 @@ template <> struct Fields<::eawr::sim::galactic::story::Objective> {
 
 template <> struct Fields<::eawr::sim::galactic::story::Goal> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.dialog, v.variable, v.tag, v.chapter, v.completed, v.hidden, v.remove_after_viewed);
+        a(v.dialog, v.variable, v.tag, v.chapter, v.completed, v.hidden, v.remove_after_viewed, v.subplot, v.event);
     }
 };
 

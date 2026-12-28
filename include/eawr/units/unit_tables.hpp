@@ -1,5 +1,7 @@
 #pragma once
 
+#include "eawr/sim/tactical/land_duel.hpp"
+
 #include "eawr/core/load_note.hpp"
 
 #include "eawr/units/unit_tables_combat.hpp"
@@ -66,6 +68,7 @@ struct UnitType final {
     std::optional<Fixed> bribe_corrupted_modifier, bribe_uncorrupted_modifier; // WGCH-205
     std::optional<Fixed> bounty_sp{}, bounty_mp{}; // WGCH-65: negative means category fallback
     using ObjectTurret = table_rows::ObjectTurret;
+    using DeployedWeapon = table_rows::DeployedWeapon;
     std::string id;
     // Position in the type table: the object's file in registry order, then its place in the file.
     // The AI's category teams enumerate in this order (PL-20); it is not part of the content identity.
@@ -74,6 +77,7 @@ struct UnitType final {
     // content identity.
     bool squadron_member{}, ground_company_member{};
     AuthoredSource source; // #9052: the type's own definition, for load notes; not part of the content identity
+    std::vector<TagSource> economy_sources; // #5382: the node behind each economy tag (`economy_tags`), as `source`
     UnitKind kind{UnitKind::ship};
     std::string campaign_ship_class; // WGT-45: opt-in Ship_Class, independent of movement layer
     bool campaign_hyperspace{};      // WSL-16a: opt-in Hyperspace tag; a station-spawned ship with it arrives by hyperspace
@@ -162,7 +166,8 @@ struct UnitType final {
     std::string conversion_replacement;
     std::string vehicle_thief_inside_clone;
     std::optional<Fixed> force_disable_range;
-    bool telekinesis_target{}, stunnable{}, earthquake_target{};
+    bool telekinesis_target{}, stunnable{}, earthquake_target{}, destroy_stunned_over_water{};
+    std::optional<sim::tactical::LandBurnRule> burning; // LR11-38: present only for an Is_Combustible type
     std::vector<sim::tactical::LandAttackProfile> land_attacks;
     // WLAB-16 (#3239): the locomotor names of a land type with Uses_Multiple_Locomotors. Land tables only; both names stay empty
     // when the type does not use several. A jet-pack carrier names a secondary locomotor beside its walking one.
@@ -192,12 +197,14 @@ struct UnitType final {
         bool operator==(const PermanentWeaponSwap&) const = default;
     };
     std::optional<PermanentWeaponSwap> permanent_weapon_swap;
+    std::optional<sim::tactical::LandPayloadProfile> spawn_attack{};
     std::optional<Fixed> passive_missile_shield_radius;
     std::optional<Fixed> ranged_target_z_adjust;
     std::optional<Fixed> fire_inaccuracy_fixed_radius; // DG-24: Targeting_Fire_Inaccuracy_Fixed_Radius
     bool powered{};  // POWERED in its Behavior or domain behaviour list: it has an energy pool (#361)
-    bool requires_base_power{}; // Requires_Base_Power, space tables only (BP-01)
-    bool provides_base_power{}; // an automatic space Base_Power_Ability (BP-01)
+    bool land_obstacle{}; // LAND_OBSTACLE in its Behavior or LandBehavior list: it blocks the ground (LC-31)
+    bool requires_base_power{}; // Requires_Base_Power (BP-01)
+    bool provides_base_power{}; // an automatic Base_Power_Ability (BP-01)
     bool ion_stun_effect{}; // ION_STUN_EFFECT in its Behavior or SpaceBehavior list: it can be ion stunned (#561)
     bool damage_tracking{}; // DAMAGE_TRACKING in its Behavior or SpaceBehavior list: its rate of damage taken (WCC-82)
     std::optional<CollisionBounds> collision; // collidable meshes of its model (#74)
@@ -212,6 +219,15 @@ struct UnitType final {
     // WBP-35/36: presentation-only; excluded from simulation content identity.
     bool hides_when_built_on{};
     bool visible_to_enemies_when_empty{};
+    // WBS-01: Land_Damage_Thresholds paired with Land_Damage_Alternates in authored order, and Land_Damage_SFX by
+    // alternate. Presentation-only; excluded from simulation content identity. Land tables only.
+    struct DamageStage {
+        Fixed health{};
+        std::uint32_t alternate{};
+        bool operator==(const DamageStage&) const = default;
+    };
+    std::vector<DamageStage> damage_stages;
+    std::vector<std::string> damage_stage_sfx;
     std::uint32_t gui_row{};
     // Squadrons (#271): the team container the squadron spawns (Create_Team_Type, default
     // `Team`), and that container's Space_FOW_Reveal_Range when the container has REVEAL.
@@ -242,8 +258,10 @@ struct UnitType final {
     // Muzzle_Bone_Name prefix (default MUZZLEA) with _00 and consecutive two-digit suffixes while
     // the model has them. Empty without an object weapon or without a _00 bone.
     std::vector<BonePoint> muzzle_bones;
+    Fixed deployment_anim_rate{Fixed::from_raw(Fixed::scale)}; // UA-06: Deployment_Anim_Rate of a SPOILER_LOCK type; presentation only, WDP-03 has it in deploy_poses
     std::optional<DeployPoseData> deploy_poses{}; // WDP-01: the weapon bones' places while SPOILER_LOCK's clips play
     std::optional<ObjectTurret> object_turret{};
+    std::optional<DeployedWeapon> deployed_weapon{}; // WDP-07: land DEPLOY holders only
     std::vector<Ability> abilities;
     std::vector<sim::tactical::SpecialAbilityProfile> special_abilities;
     struct HealingBlob final {
@@ -301,6 +319,10 @@ struct UnitType final {
     bool living_projectile_collision{}; // WBP-50/51: effective living object types opt in
     bool valid_target{true}; // WCC-25: effective Is_Valid_Target, default true
     bool target_stealth_units{}; // WST-07: Target_Stealth_Units
+    bool squashable{}, squashable_by_supercrusher{}, supercrusher{};
+    std::string squash_damage_type; // LC-23: nonempty only for SQUASH
+    std::vector<CollisionBounds> crusher_boxes;
+    bool turns_limited_turrets{true}; // LC-31: Should_Cause_Limited_Turrets_To_Turn (land only)
     bool special_weapon{}; // effective SPECIAL_WEAPON behavior
     // WSW-01/14: a standalone planetary source, separate from station manual weapons.
     using PlanetaryWeapon = table_rows::PlanetaryWeapon;
@@ -312,6 +334,9 @@ struct UnitType final {
     using SpecialUnlock = table_rows::SpecialUnlock;
     std::vector<SpecialUnlock> special_unlocks{}; // WSW-10/46: space-automatic battlefield effects.
     bool consume_after_special_fire{}; // WSW-09: authored marker, independent of unlock kind.
+    // WLEN-15, land only; empty reads the Default modifiers. Outside this table's identity: the land start binds the
+    // modifiers it resolves to.
+    std::string weather_category;
     bool star_base{}; // effective DUMMY_STAR_BASE behavior
     bool ai_dummy{}; // DCL-01: current runtime type's Is_Dummy; a squadron uses its team container
     bool unit_ai{}; // WTA-29: damage retaliation belongs to the type, regardless of owner
@@ -434,8 +459,8 @@ struct HardpointHealthDefault final {
     std::string file;
     std::string layer;
     std::uint64_t line{};
-    std::string effective{"0"}; // the value the slot takes: "0", or the leading number when only trailing text was ignored
-    bool keeps_number{false};   // true when retail kept the leading number (trailing text ignored)
+    std::string effective{"0"}; // the value the slot takes: "0", or the leading number (saturated beyond the fixed range)
+    bool keeps_number{false};   // true when the text has a leading number (trailing text ignored, a huge number saturated)
     bool operator==(const HardpointHealthDefault&) const = default;
 };
 
@@ -487,6 +512,12 @@ struct LandSurfaceSelector {
 };
 
 struct UnitTables final {
+    struct Duel {
+        std::array<std::string, 2> heroes{};
+        sim::tactical::LandDuelRule rule;
+        bool operator==(const Duel&) const = default;
+    };
+    std::vector<Duel> land_duels;
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space}; // BF-2: which variant of the domain tags was read
     bool campaign_scene{}; // opt-in identity for GC-only scene metadata
     bool campaign_multiplayer{}; // WGCH-65: tactical bounty table selection
@@ -494,6 +525,7 @@ struct UnitTables final {
     std::optional<Fixed> ai_credit_multiplier{Fixed::from_raw(Fixed::scale)}; // WPR-12: neutral for synthetic content without difficulty data
     std::optional<Fixed> pad_ai_build_multiplier; // WBP-15: difficulty data, only with live capture content
     std::vector<std::uint64_t> pad_neutral_factions; // WHZ-51: authored Is_Neutral, sorted faction type CRCs
+    std::vector<std::uint64_t> land_scattering_factions; // LC-110: authored Scatters_From_Crushers, sorted; land tables only
     std::vector<UnitType> units; // pinned types, then craft, in first-reference order
     // SSU-09: ids of the units loaded only because a mounted script names them to Find_Object_Type (sorted). They are
     // lookup-only: no AI category team, attract pool, roster or build list draws on them.
@@ -530,13 +562,8 @@ struct UnitTables final {
     std::vector<HardpointHealthDefault> hardpoint_health_defaults;
     // #9052: where GameConstants and each of its read scalars were authored, for load notes. Diagnostic
     // provenance only; excluded from canonical content and replay identity.
-    struct ConstantSource final {
-        std::string tag;
-        AuthoredSource source;
-        bool operator==(const ConstantSource&) const = default;
-    };
     AuthoredSource constants_file;
-    std::vector<ConstantSource> constant_sources;
+    std::vector<TagSource> constant_sources;
     std::vector<InputFile> inputs; // XML and ALO files read, sorted by path
     UnitNameIndex unit_names; // derived from `units` by the loader; see UnitNameIndex
 
@@ -585,6 +612,10 @@ struct LoadInput final {
     // WST-45: the declared space-creatable types a solo campaign's story battles also look up, loaded after the scanned
     // names (space loads only), so the ordinary closure and the script-named types keep their order and bytes.
     const std::vector<std::string>* story_lookup_names{};
+    // Threads that decode unit types (space loads): 0 = chosen from the processor, 1 = one after the other. Never changes
+    // the result, nor which models are asked for, in which order and on which thread (the loading one). A load with a
+    // `digest` callback, a land load and a tag-traced load always use one.
+    unsigned decode_threads{};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data
@@ -648,7 +679,7 @@ struct LandDeployment final {
 // name (assets::object_type_crc) and sorted by it. Health is scaled by
 // Object_Max_Health_Multiplier_Space. Missing globals use stock values; duplicate IDs
 // retain the first profile. Malformed authored hardpoint Health uses zero with a load note (HD-06).
-// FoC has no health cap (SKI-64): a scaled hull above sim::tactical::max_durability_health is held
+// FoC has no health cap (SKI-64): a scaled hull above sim::tactical::max_hull_health is held
 // at that bound and, when `notes` is given, reported there once per type as a warning.
 [[nodiscard]] core::Result<sim::tactical::DurabilityTable> durability_table(const UnitTables& tables,
     std::vector<core::Diagnostic>* notes = nullptr, core::LoadNoteBuffer* load_notes = nullptr);

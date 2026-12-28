@@ -390,7 +390,9 @@ func _close() -> void:
         models = xml.parent / "Art" / "Models"
         models.mkdir(parents=True)
         (models / "w_planet_select_neutral.alo").write_bytes(b"")
-        extra = ("--eawr-mod-root", str(xml.parent.parent))
+        # A render-only check on a cut-down campaign: it needs no galactic AI (on by default), whose start failed here
+        # on the GTX rig with "galactic AI stock provider absent" (#11006).
+        extra = ("--eawr-mod-root", str(xml.parent.parent), "--eawr-galactic-ai", "off")
         empty, backdrop = self.capture("backdrop-only", True, *extra, "--eawr-galactic", "Backdrop")
         background_probe = empty["scene_layers"][1]["colour_probe"]
         final_probe = empty["scene_layers"][0]["colour_probe"]

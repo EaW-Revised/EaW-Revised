@@ -178,7 +178,8 @@ string.rep('a*', 20) .. 'b')` exhausts the default budget.
 **`table.sort`** runs the upstream quicksort on a private copy of `t[1..getn(t)]` and
 writes the result back, so tie order is upstream's. While a comparator runs, any table
 write (including through a binding) faults with `EAWR-SCRIPT-0206`; upvalue writes are not
-table writes.
+table writes. A binding that returns a non-empty list writes a table, so its call fails there
+too; a script may catch the error, and the session still saves.
 
 **`tostring`** of a table, function, thread or userdata without `__tostring` is
 `"<type>: "` followed by its identity as 16 upper-case hex digits, the shape FoC's `%p`
@@ -213,8 +214,9 @@ GOG) have only the compiled ones. Both run on the same VM; the code has no case 
 | CS-02 | A session accepts compiled code only from an archive of the game itself (layers `base` and `expansion`). `script::read_script` looks at the origin when it reads the file, and the bytes carry the answer to the loader in a `ScriptText`. The chunk is converted as in [PGLua chunks](behaviour/pglua-chunks.md) and named like a source module. | CS-01; project policy |
 | CS-03 | All other compiled code is refused with `EAWR-SCRIPT-0207`: from a mod's folder or archive (also one that takes the place of a game archive), from any loose file, in `loadstring`, or not in the game's chunk format. A mod must ship source. Lua 5.0.2 checks the instructions of a chunk when it loads one, but the project does not rely on that check against hostile code. | project policy; `compiled_scripts_contracts` |
 | CS-04 | Where the engine searches script text for names, it reads source without its comments, and for a compiled script a listing instead: its globals, fields, literals and calls. The answers are those for the source. `t.NAME` and `t["NAME"]` compile alike; a name in capitals that is assigned into a global table is listed as the second form. | `compiled_scripts_stock` compares the answers for every script that the install has in both forms |
-| CS-05 | A session module keeps no debug records after it loads: no line numbers and no names of locals or upvalues, from source as from compiled code. So a Lua error has the same text in both (line 0, no local name), and `pcall`, the memory account and the state hash agree. The line numbers of a source module stay on the host's side, which puts them into its diagnostics; no script, save or hash sees them. Loading charges the memory account with the loaded program: its main function, and each prototype with its items and string constants. | project policy; `compiled_scripts_stock` gets the same account for both forms of every script |
+| CS-05 | A session module keeps no debug records after it loads: no line numbers and no names of locals or upvalues, from source as from compiled code. So a Lua error has the same text in both (line 0, no local name), and `pcall`, the memory account and the state hash agree. The line numbers of a source module stay on the host's side, which puts them into its diagnostics: an uncaught error's diagnostic names the script, the line and the traceback of the error's place (L-16). No script, save or hash sees them. Loading charges the memory account with the loaded program: its main function, and each prototype with its items and string constants. | project policy; `compiled_scripts_stock` gets the same account for both forms of every script |
 | CS-06 | In every digest and identity a script is the program it compiles to (`script::program_digest`): constants, instructions, parameters and stack sizes, without debug records. A script that does not load, refused compiled code too, counts by its bytes. | CS-01; project policy. `compiled_scripts_stock` gets the same digest for both forms of every script, and the same state digests from both forms of the library |
+| CS-07 | A script is not compiled again once it is loaded. Its first load keeps the native chunk with the script (`ScriptText::loaded_chunks`), and every later load under the same name, in any sandbox of any thread, takes that chunk. First loads that run at the same time each compile it, and one of their equal chunks stays. The result is the one of a first load: program, memory account, errors with their lines, digests and saves. Two loads neither take nor keep a chunk, because other rules hold for their compile: a `require` inside a `table.sort` comparator, where the compile fails with `EAWR-SCRIPT-0206`, and the restore of a save. Refused code is never kept, and only the sandbox's loader adds a chunk. | project policy (load time); `compiled_scripts_contracts`, and `compiled_scripts_stock` for every script of the game |
 
 So a session on compiled scripts has the state hashes of one on the source. Two source files that differ only in comments or layout
 count as one script too. No list of the game's scripts is stored.
@@ -239,8 +241,8 @@ chain of SplitMix64 finalizers), so an instance's draws never depend on other in
 worker counts. Each instance draws from index 0 in every tick. A bounded draw in [0, b)
 rejects words below 2^64 mod b, each rejected word consuming a draw; a unit draw is
 (word >> 11) × 2^-53, exact. The test `lua_sandbox_clock_rng` freezes words, draws and a
-10,000-word digest. FoC's `GameRandom` API belongs to the tactical AI host, and to the
-galactic story-script host (below).
+10,000-word digest. FoC's `GameRandom` API belongs to the tactical AI host, to the
+galactic story-script host (below) and, with the story host's forms, to the two scoring hosts (L-59).
 
 **Free stream (RGC-195..199).** A stream also has a second, *free* draw counter: `RandomStream::next_free_word` is
 `random_word(free_stream_seed ^ session_seed, tick, instance, free_draw)` (RGC-197a). Retail's free generator is built
@@ -338,8 +340,8 @@ per-script wrapper registry, so repeated lookups preserve identity, including af
 A small pinned prelude validates arity and string type before `EAWR_Story_Player.Lookup`; arbitrary Lua graphs never need
 host conversion. The native remains visible to scripts. Player wrapper methods remain unbound until implemented from their
 own sourced rules.
-The tactical/AI `Find_Player` in `src/script/foc/plan_bindings.cpp` is not yet aligned with WST-90..94; that
-separate correction is tracked in (legacy EAWR-4901).
+The tactical/AI `Find_Player` in `src/script/foc/plan_bindings.cpp` follows WST-90..94 as well: a battle's setup lists the
+content's defined factions. The galactic AI host uses the same binding without that list, so there an unknown name answers nil.
 
 ## Scheduler
 
@@ -436,8 +438,8 @@ deterministic units, to the same instruction budget: one unit per value and per 
 into the host, of every result handed back, of every staged command, posted event and diagnostic, and one unit per
 world record a query scans (the galactic `Find_All_Objects_Of_Type` over a batch visits only the rows its type or owner filter can name, from an index of the published world built once per service, plus the batch's own creations of that type or owner, which are kept until its next write; a category or property filter alone visits every actor). A loop of large calls therefore
 ends at the budget (`EAWR-SCRIPT-0205`) after a bounded amount of host copying. Staging is capped by count as well,
-per instance and service: 4,096 commands, 4,096 posted events and 1,024 diagnostics (`Quotas::staged_*`); reaching
-one is the logical-quota fault (`EAWR-SCRIPT-0208`; the diagnostic names which one). The galactic story host raises the cap to 32,768 (commands and staged presentation requests), because selector-style menu scripts re-click every button on each choice and the original has no per-service cap (Tactics Reborn's selector stages 5,564 commands in its busiest service). Presentation requests the host marks as coalescing (the story GUI calls) replace an earlier request of the same key, so they count once per call kind and component; a presentation request past the cap is dropped with one warning diagnostic per service, not a fault. The caps are fixed limits of the host and are not saved. An
+per instance and service: 4,096 commands, 4,096 posted events and 1,024 diagnostics (`Quotas::staged_*`). Reaching the
+command or event cap is the logical-quota fault (`EAWR-SCRIPT-0208`; the diagnostic names which one). A diagnostic past its cap is dropped and the script goes on, as a log line costs a script nothing in the original: one line says that lines were dropped, and the first line of each code is always kept (Halo's start script hands every unit it placed to the AI and draws one warning for each of the human's, over a thousand in one service). The galactic story host raises the cap to 32,768 (commands and staged presentation requests), because selector-style menu scripts re-click every button on each choice and the original has no per-service cap (Tactics Reborn's selector stages 5,564 commands in its busiest service). Presentation requests the host marks as coalescing (the story GUI calls) replace an earlier request of the same key, so they count once per call kind and component; a presentation request past the cap is dropped with one warning diagnostic per service, not a fault. The caps are fixed limits of the host and are not saved. An
 instance's immediate native actions apply in place on one private copy of the chain's shadow, kept in an action log:
 a refused action or a rolled-back call rebuilds that copy by replaying the log, so a service of k actions copies the
 shadow once, not k times. Every copy is charged by what the state reports it copies (`ImmediateEffectState::clone_units`,

@@ -286,8 +286,7 @@ struct EngineContractAccess {
             && ground_base.target_build_seconds == numeric::from_fixed(admitted->build_seconds),
             "WGA-482 ground-base selection publishes the target's actual cost and time");
         {
-            // WGA-489 through the stock provider: a generic hero company that authors no object script is an ordinary
-            // unit (no hero stage); a named hero keeps the stage only while hero attachment is allowed.
+            // WGA-489 through the stock provider: named and generic companies both need a first member whose type has a script.
             // HA-01/HA-04 keep an explicitly requested hero ordinary when extra attachment is denied.
             const auto find_type = [&](std::string_view name) {
                 const auto at = std::find_if(content.types.begin(), content.types.end(), [&](const auto& row) { return row.second.name == name; });
@@ -296,23 +295,23 @@ struct EngineContractAccess {
             };
             const auto saboteur = find_type("UNDERWORLD_SABOTEUR_TEAM"), smuggler = find_type("SMUGGLER_TEAM_E"), mothma = find_type("MON_MOTHMA_TEAM");
             expect(content.types.at(saboteur).value.hero && content.types.at(saboteur).lua_script.empty() && !content.types.at(saboteur).named_hero
-                && content.types.at(mothma).value.hero && content.types.at(mothma).lua_script.empty() && content.types.at(mothma).named_hero,
+                && content.types.at(mothma).value.hero && content.types.at(mothma).lua_script.empty() && content.types.at(mothma).named_hero
+                && !content.types.at(mothma).type_script,
                 "WGA-489 installed content: the saboteur is a generic unscripted hero, Mon Mothma a named unscripted hero");
-            // A company with no script of its own takes the hero stage when a member unit authors one (the generic
-            // fleet commanders); the saboteur and smuggler companies have neither, so their members are ordinary units.
+            // The first unit of each fleet commander company is itself a scripted hero.
             const auto fleet_empire = find_type("FLEET_COM_EMPIRE_TEAM"), fleet_rebel = find_type("FLEET_COM_REBEL_TEAM");
-            expect(content.types.at(fleet_empire).lua_script.empty() && content.types.at(fleet_empire).member_script
-                && content.types.at(fleet_rebel).lua_script.empty() && content.types.at(fleet_rebel).member_script
-                && !content.types.at(saboteur).member_script && !content.types.at(smuggler).member_script,
+            expect(content.types.at(fleet_empire).lua_script.empty() && content.types.at(fleet_empire).type_script
+                && content.types.at(fleet_rebel).lua_script.empty() && content.types.at(fleet_rebel).type_script
+                && !content.types.at(saboteur).type_script && !content.types.at(smuggler).type_script,
                 "WGA-489 installed content: fleet commander companies author their script on the member unit, saboteur and smuggler have none");
             auto hero_plan = plan; hero_plan.ignore_target = true;
             for (auto& force : hero_plan.taskforces) for (auto& team : force.teams) team.types = {saboteur, smuggler, mothma, fleet_empire, fleet_rebel};
             const auto hero_facts = must(provider(owner.empire, selected_target, e.data_.goals.at("UPGRADE_STARBASE"), hero_plan));
             expect(hero_facts->types.contains(saboteur) && hero_facts->types.contains(smuggler) && hero_facts->types.contains(mothma)
                 && hero_facts->types.contains(fleet_empire) && hero_facts->types.contains(fleet_rebel)
-                && !hero_facts->types.at(saboteur).hero && !hero_facts->types.at(smuggler).hero && hero_facts->types.at(mothma).hero
+                && !hero_facts->types.at(saboteur).hero && !hero_facts->types.at(smuggler).hero && !hero_facts->types.at(mothma).hero
                 && hero_facts->types.at(fleet_empire).hero && hero_facts->types.at(fleet_rebel).hero,
-                "WGA-489 stock provider: generic heroes with no company or member script skip the hero stage; named heroes and member-scripted fleet commanders keep it");
+                "WGA-489 unscripted named and generic companies skip hero weighting while scripted fleet commanders retain it");
         }
         {
             const auto rebel_plan = std::find_if(e.plans_.begin(), e.plans_.end(),
@@ -374,7 +373,11 @@ struct EngineContractAccess {
         const auto& p = *e.player_ai(player);
         expect(!p.functions.empty() && !p.targets.empty(), "stock qualification test has authored functions and real planets");
         Goal goal; goal.function = 0; goal.target = p.targets.front();
-        for (const auto& plan : e.plans_) if (plan.magic || plan.allow_free_store) {
+        // PL-25: the cash drop plans name no unit, so nothing about unit admission is missing for them.
+        const auto names_units = [](const PlanDef& plan) {
+            return std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return !force.teams.empty(); });
+        };
+        for (const auto& plan : e.plans_) if ((plan.magic && names_units(plan)) || plan.allow_free_store) {
             const auto input = e.galactic_selection(p, goal, plan);
             expect(input && !input->complete && !input->missing_facts.empty(), "unsupported stock plan names and refuses its missing live qualifications");
         }
@@ -483,6 +486,37 @@ int main(int argc, char** argv) {
                 "RGC-01/04 stock orbital types take the AI targeted space-structure selection path");
         }
         expect(orbital_types > 0, "stock selection regression exercises authored orbital structures");
+        {
+            // WGA-489: exercise the loader with a generic hero squadron and a scripted first craft.
+            const auto squadron = std::find_if(content->types.begin(), content->types.end(), [](const auto& entry) {
+                const auto& row = entry.second;
+                return !row.company && !row.value.hero && row.lua_script.empty() && row.original && !row.original->squadron_units.empty();
+            });
+            expect(squadron != content->types.end(), "stock ordinary squadron available for hero scoring");
+            const auto& craft = squadron->second.original->squadron_units.front();
+            for (const bool named : {false, true}) {
+                const auto modified = must(eawr::data::with_overrides(loaded.catalog, std::array{
+                    eawr::data::ValueOverride{squadron->second.name, "Is_Generic_Hero", {"Yes"}},
+                    eawr::data::ValueOverride{craft, "Lua_Script", {"CRAFT_AI"}},
+                    eawr::data::ValueOverride{craft, "Execute_Script_On_Type", {"Yes"}},
+                    eawr::data::ValueOverride{craft, "Is_Generic_Hero", {"No"}},
+                    eawr::data::ValueOverride{craft, "Is_Named_Hero", {named ? "Yes" : "No"}}}));
+                const auto result = must(cp::prepare_ai_selection_content(fs, modified, data, types, planned));
+                const auto& candidate = result->types.at(squadron->first);
+                expect(candidate.value.hero && !candidate.named_hero && candidate.type_script == named
+                    && ai::galactic_hero_stage_applies(candidate) == named,
+                    "WGA-489 a generic squadron cannot lend its hero flag to a scripted first craft");
+            }
+            // WGA-489: the same scripted hero without Execute_Script_On_Type has no type script, as a mod's scripted hero company.
+            const auto fleet = std::find_if(content->types.begin(), content->types.end(),
+                [](const auto& entry) { return entry.second.name == "FLEET_COM_EMPIRE_TEAM"; });
+            expect(fleet != content->types.end() && ai::galactic_hero_stage_applies(fleet->second), "stock fleet commander type runs its script");
+            const auto ungated = must(eawr::data::with_overrides(loaded.catalog, std::array{
+                eawr::data::ValueOverride{fleet->second.original->company_units.front(), "Execute_Script_On_Type", {"No"}}}));
+            const auto plain = must(cp::prepare_ai_selection_content(fs, ungated, data, types, planned));
+            expect(plain->types.at(fleet->first).value.hero && !ai::galactic_hero_stage_applies(plain->types.at(fleet->first)),
+                "WGA-489 a scripted hero whose type does not run the script scores as an ordinary unit");
+        }
         const auto station = std::find_if(content->types.begin(), content->types.end(),
             [](const auto& row) { return row.second.starbase && row.second.next_base; });
         expect(station != content->types.end(), "installed station chain available for missing-link boundary");
@@ -494,8 +528,9 @@ int main(int argc, char** argv) {
                 "selection omits an original type whose variant base is missing");
             const auto cyclic = must(eawr::data::with_overrides(loaded.catalog,
                 std::array{eawr::data::ValueOverride{station->second.name, "Variant_Of_Existing_Type", {station->second.name}}}));
-            expect(!cp::prepare_ai_selection_content(fs, cyclic, data, types, planned),
-                "selection still refuses a variant cycle");
+            const auto kept = cp::prepare_ai_selection_content(fs, cyclic, data, types, planned);
+            expect(kept && kept.value()->types.contains(station->first),
+                "RGC-74: selection keeps an original type that is based on itself");
         }
         const auto dangling_catalog = must(eawr::data::with_overrides(loaded.catalog,
             std::array{eawr::data::ValueOverride{station->second.name, "Next_Level_Base", {"UNRESOLVED_NEXT_BASE"}}}));

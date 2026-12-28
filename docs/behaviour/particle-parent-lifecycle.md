@@ -8,8 +8,10 @@ segment. Birth positions use scheduled event fractions and births receive their
 residual age. Local detail must permit trails; masked parents emit no segments.
 
 The V1 dependency chunk names birth and death child indices. A linked child has
-one parent emitter. Invalid, duplicate and cyclic links fail parsing;
-programmatic invalid links remain inactive. V2 parameters remain metadata only.
+one parent emitter. An index that no emitter answers leaves that link empty and
+the file loads (PS-49); duplicate and cyclic links fail parsing, a project
+limit the original does not have. Programmatic invalid links remain inactive.
+V2 parameters remain metadata only.
 Each parent particle retains a stable numeric ID through packed compaction.
 Bounded per-parent records retain association and lifecycle diagnostics; they
 hold no independent emission clock. Existing trail children drain when their

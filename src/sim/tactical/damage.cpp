@@ -79,6 +79,12 @@ struct Arithmetic {
     return Fixed::from_raw(pool.raw() + refresh.raw());
 }
 
+// amount x factor for nonnegative operands; past int64 it is above every hull, which is all a hit needs.
+[[nodiscard]] Fixed saturating_product(const Fixed amount, const Fixed factor) noexcept {
+    Fixed product;
+    return math::try_multiply(amount, factor, product) ? product : Fixed::from_raw(2 * max_raised_health_raw);
+}
+
 // DG-14: amount x alive / total, rounded to nearest like the checked path; when that path overflows (a refresh near
 // the representable bound) the same share is taken from the split quotient and remainder, which cannot overflow
 // because alive <= total.
@@ -144,6 +150,11 @@ void drain_shields(const DurabilityProfile& profile, const DamageRules& rules, D
         return;
     }
     set_shields(profile, rules, state, Fixed::from_raw(std::max<std::int64_t>(0, state.shields.raw() - amount.raw())), frame);
+}
+
+void empty_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
+    const std::uint64_t frame) noexcept {
+    set_shields(profile, rules, state, Fixed{}, frame);
 }
 
 void normalize_damage(DurabilityTable& table, core::LoadNoteBuffer& notes) {
@@ -500,7 +511,7 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
     // The immutable table avoids new mutable state and applies equally to redirected recipients.
     if (rules.under_construction_multiplier.raw() != one_raw
         && std::binary_search(rules.under_construction_types.begin(), rules.under_construction_types.end(), profile.type_id))
-        amount = q.mul(amount, rules.under_construction_multiplier);
+        amount = saturating_product(amount, rules.under_construction_multiplier);
     if (combat_damage) {
         // DG-26/WHZ-14: the target's combat defense modifier (a craft out of combat: -1, twice the
         // damage; #530 PU-38, an arriving unit -3 more). Independent of DG-05's two gates above:
@@ -527,8 +538,12 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
     const bool drains = hit.projectile && hit.energy_damage && has_energy_pool(profile, rules);
     if ((profile.max_shields.raw() > 0 || drains) && amount.raw() > 0) {
         const auto modifier = armor_multiplier(
-            rules, combat_damage ? hit.damage_type : rules.default_damage_type, profile.shield_armor_type);
-        const auto shield_damage = q.mul(amount, modifier);
+            rules, combat_damage ? hit.damage_type : rules.default_damage_type, hit.ability_armor.value_or(profile.shield_armor_type));
+        // A scripted or land-ability kill carries the target's whole hull, which times the armor can pass int64 (#9971).
+        // That much empties any shield; what the shield took then comes off the amount itself.
+        Fixed shield_damage;
+        const bool fits = math::try_multiply(amount, modifier, shield_damage);
+        if (!fits) shield_damage = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
         Fixed absorbed{};
         if (profile.max_shields.raw() > 0 && (!hit.projectile || hit.shield_damage)) {
             if (in_ion_storm(rules, state, frame)) {
@@ -558,15 +573,16 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
             rest = q.sub(rest, outcome.drained);
         }
         if (modifier.raw() > 0) {
-            amount = q.div(rest, modifier);
+            amount = fits ? q.div(rest, modifier) : q.sub(amount, q.div(q.sub(shield_damage, rest), modifier));
         }
     }
     // DG-10: the rest is scaled by the hull armor; a projectile without hitpoint damage stops here.
     if (combat_damage) {
+        const auto hull_armor = hit.ability_armor.value_or(profile.armor_type);
         if (hit.hitpoint_damage && amount.raw() > 0) {
-            outcome.armor_multiplier = armor_multiplier(rules, hit.damage_type, profile.armor_type);
+            outcome.armor_multiplier = armor_multiplier(rules, hit.damage_type, hull_armor);
         }
-        amount = hit.hitpoint_damage ? q.mul(amount, armor_multiplier(rules, hit.damage_type, profile.armor_type)) : Fixed{};
+        amount = hit.hitpoint_damage ? q.mul(amount, armor_multiplier(rules, hit.damage_type, hull_armor)) : Fixed{};
     }
     if (q.error) return core::Result<HitOutcome>::failure(*q.error);
     // DG-11: a hit on a destroyable hardpoint that still has health damages only it; on a

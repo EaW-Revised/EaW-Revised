@@ -24,6 +24,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         render_stream_tests.cpp
         render_submission_tests.cpp
         hero_glow_tests.cpp
+        still_cloud_tests.cpp
         "${EAWR_ROOT}/src/core/diagnostic.cpp"
         "${EAWR_ROOT}/src/presentation/animation/animation.cpp"
         "${EAWR_ROOT}/src/presentation/particles/alo_particles.cpp"
@@ -34,6 +35,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "${EAWR_ROOT}/src/presentation/particles/render_stream.cpp"
         "${EAWR_ROOT}/src/presentation/particles/effect_registry.cpp"
         "${EAWR_ROOT}/src/presentation/particles/hero_glow.cpp"
+        "${EAWR_ROOT}/src/presentation/particles/still_cloud.cpp"
     )
     add_executable(
         map_attachment_owner_tests
@@ -97,12 +99,15 @@ else()
         render_stream_tests.cpp
         render_submission_tests.cpp
         hero_glow_tests.cpp
+        still_cloud_tests.cpp
         # L1.3: the viewer's engine-free lane parts (the parked thread, its guard window and the exit-code contracts).
         "${PROJECT_SOURCE_DIR}/apps/viewer/src/particle_lane.cpp"
         "${PROJECT_SOURCE_DIR}/apps/viewer/src/particle_workers.cpp")
     add_executable(map_attachment_owner_tests map_attachment_owner_main.cpp)
     add_executable(emitter_metadata_tests emitter_metadata_main.cpp)
-    foreach(target particle_cpu_tests particle_render_tests map_attachment_owner_tests emitter_metadata_tests)
+    # Also a project of its own (map_effect_plan/CMakeLists.txt); here it runs with the root tests.
+    add_executable(map_effect_plan_tests map_effect_plan/main.cpp)
+    foreach(target particle_cpu_tests particle_render_tests map_attachment_owner_tests emitter_metadata_tests map_effect_plan_tests)
         target_link_libraries(${target} PRIVATE eawr::presentation)
         target_compile_features(${target} PRIVATE cxx_std_20)
         eawr_target_project_warnings(${target})
@@ -122,6 +127,9 @@ add_test(NAME particle_cpu_contracts COMMAND particle_cpu_tests)
 add_test(NAME particle_render_contracts COMMAND particle_render_tests)
 add_test(NAME map_attachment_owner_contracts COMMAND map_attachment_owner_tests)
 add_test(NAME emitter_metadata_contracts COMMAND emitter_metadata_tests)
+if(TARGET map_effect_plan_tests)
+    add_test(NAME map_effect_plan_contracts COMMAND map_effect_plan_tests)
+endif()
 
 # Tier labels (cmake/EawrTestTiers.cmake).
 eawr_label_tests()

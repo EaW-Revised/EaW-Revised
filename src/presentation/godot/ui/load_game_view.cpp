@@ -154,11 +154,14 @@ std::string EawrLoadGameScreen::resolved_row(const model::LoadGameEntry& entry) 
     }
     // DC-4 #8372 / DC-3 #8377: a save that used debug commands (battle or galaxy) is marked, so it is never taken for a
     // clean one; a clean save shows nothing. The list and row_text both go through here.
-    if (entry.cheated) {
-        std::string marker = context_.boxes.text != nullptr ? data::ui::to_utf8(context_.boxes.text->text("TEXT_EAWR_CHEATS_MARKER")) : std::string{};
-        if (marker.empty() || marker == "TEXT_EAWR_CHEATS_MARKER") marker = "CHEATS";
+    const auto mark = [&](const char* key, const char* fallback) {
+        std::string marker = context_.boxes.text != nullptr ? data::ui::to_utf8(context_.boxes.text->text(key)) : std::string{};
+        if (marker.empty() || marker == key) marker = fallback;
         row += "  [" + marker + "]";
-    }
+    };
+    if (entry.cheated) mark("TEXT_EAWR_CHEATS_MARKER", "CHEATS");
+    // #8876: one player's save of a match that ended is never taken for one the whole room agreed to.
+    if (entry.this_pc_only) mark("TEXT_EAWR_THIS_PC_ONLY_MARKER", "THIS PC ONLY");
     return row;
 }
 
@@ -261,20 +264,21 @@ void EawrLoadGameScreen::_process(const double delta) {
     }
     if (context_.saves && !model_.show_recordings()) {
         const auto* selected = model_.selected_entry();
-        if (selected && selected->problem == "Reading save metadata.") context_.saves->prioritize(selected->file_name);
+        if (selected && selected->problem == model::reading_metadata_problem) context_.saves->prioritize(selected->file_name);
         else if (auto* list = Object::cast_to<ItemList>(gadget(list_id))) {
             const auto scroll = list->get_v_scroll_bar() ? list->get_v_scroll_bar()->get_value() : 0.0;
             const auto& rows = model_.visible();
             for (std::size_t i = 0; i < rows.size(); ++i) {
                 const auto rect = list->get_item_rect(static_cast<int32_t>(i));
                 const auto y = rect.position.y - scroll;
-                if (y + rect.size.y > 0 && y < list->get_size().y && rows[i].problem == "Reading save metadata.") {
+                if (y + rect.size.y > 0 && y < list->get_size().y && rows[i].problem == model::reading_metadata_problem) {
                     context_.saves->prioritize(rows[i].file_name); break;
                 }
             }
         }
     }
     place_dates();
+    service_resume();
     if (!review_request_ && review_result_.valid()
         && review_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         static_cast<void>(review_result_.get()); // discarded after Cancel; never restart the load
@@ -327,6 +331,19 @@ void EawrLoadGameScreen::_process(const double delta) {
         return;
     }
     finish_launch();
+}
+
+// FES-05: Resume Game takes the ordinary load, with its mod check and its refusals. After a refusal or a No the player is left
+// on the list (project choice: what the original shows after a failed autosave load is not known).
+void EawrLoadGameScreen::service_resume() {
+    if (context_.resume.empty() || box_open()) return;
+    const auto before = model_.selected();
+    const auto next = model_.resume(context_.resume);
+    if (model_.selected() != before) sync();
+    if (next == model::ResumeStep::waiting) return;
+    context_.resume.clear();
+    if (next == model::ResumeStep::load) on_load();
+    else static_cast<void>(show_notice(next == model::ResumeStep::missing ? "There is no autosave to resume." : model_.load_disabled_reason()));
 }
 
 // The launcher answers once the Loading box has been on screen: accepted closes the screen with the

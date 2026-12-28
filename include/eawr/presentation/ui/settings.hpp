@@ -43,6 +43,8 @@ inline constexpr int detail_level_default = 2;
 // The advanced page's eleven detail values; -1 follows the basic level (ST-V4).
 inline constexpr std::size_t detail_slot_count = 11;
 inline constexpr int detail_automatic = -1;
+// The advanced page's texture detail slider (IDC_TEXTURE_MIP_DETAIL_SLIDER).
+inline constexpr std::size_t detail_slot_texture = 0;
 // The advanced page's heat-distortion check and particle detail slider (#6560).
 inline constexpr std::size_t detail_slot_heat = 5;
 inline constexpr std::size_t detail_slot_particle = 7;
@@ -82,7 +84,7 @@ struct VideoSettings final {
     // ST-P2: owner-requested render limit; 0 is Off, -1 follows the display.
     int frame_rate_limit{120};
     int detail_level{detail_level_default};
-    // GM-04: project texture detail floor, independent of the retail detail presets.
+    // GM-04: project texture detail floor; texture_mip_floor() adds the detail preset's own.
     int texture_mip_drop{};
     int gamma_permille{1000};
     bool widescreen{false};
@@ -105,6 +107,17 @@ inline constexpr std::array<float, 4> particle_detail_levels{0.4F, 0.6F, 0.8F, 1
     if (level == detail_automatic) return particle_detail_levels.back();
     return particle_detail_levels[static_cast<std::size_t>(
         level < 0 ? 0 : (level > detail_level_maximum ? detail_level_maximum : level))];
+}
+
+// The texture detail floor (#3045): the top mip levels left out of every texture. `mip_levels` is TextureMipLevel of the
+// mounted Default_0..3 presets; the advanced texture value picks the preset, -1 follows the basic level (ST-V4). The
+// project's own floor still counts when it leaves out more.
+[[nodiscard]] constexpr int texture_mip_floor(const VideoSettings& video, const std::array<int, 4>& mip_levels) noexcept {
+    const int chosen = video.detail[detail_slot_texture] == detail_automatic ? video.detail_level
+                                                                             : video.detail[detail_slot_texture];
+    const int level = chosen < 0 ? 0 : (chosen > detail_level_maximum ? detail_level_maximum : chosen);
+    const int preset = mip_levels[static_cast<std::size_t>(level)];
+    return preset > video.texture_mip_drop ? preset : video.texture_mip_drop;
 }
 
 // Heat distortions: automatic keeps them on (today's look); a stored value is on when above zero.
@@ -134,6 +147,11 @@ struct ParticleSettingValues final {
     return static_cast<std::size_t>(saved);
 }
 
+// The count for a session that no launch or profile count can reach: the saved choice, or the automatic count for zero.
+[[nodiscard]] constexpr std::size_t saved_thread_count(const int saved, const std::size_t automatic) noexcept {
+    return resolve_thread_override(std::nullopt, saved).value_or(automatic);
+}
+
 // A fixed limit or Off with vsync disabled is independent of the monitor.
 // The viewer applies launch overrides before deciding whether to query the display.
 [[nodiscard]] constexpr bool frame_rate_uses_refresh(const VideoSettings& video) noexcept {
@@ -161,6 +179,26 @@ struct ParticleSettingValues final {
     if (menu) lower(60);
     if (!focused) lower(30);
     return cap;
+}
+
+// Process-local pacing for diagnostic runs (--eawr-diagnostic-max-fps, --eawr-diagnostic-vsync). Never stored.
+struct FramePacingOverride final {
+    std::optional<int> max_fps; // 0 is uncapped.
+    std::optional<bool> vsync;
+};
+
+[[nodiscard]] constexpr bool effective_vsync(const VideoSettings& video, const FramePacingOverride& diagnostic) noexcept {
+    return diagnostic.vsync.value_or(video.vsync);
+}
+
+// A diagnostic cap wins over the settings, menu and unfocused caps. A diagnostic VSync alone replaces only the
+// VSync input of the ordinary rule. `refresh_rate` is called only when the rule needs the display's rate.
+template <typename RefreshRate>
+[[nodiscard]] constexpr int resolved_frame_rate_cap(VideoSettings video, const FramePacingOverride& diagnostic,
+                                                    RefreshRate&& refresh_rate, const bool menu, const bool focused) {
+    if (diagnostic.max_fps) return *diagnostic.max_fps;
+    video.vsync = effective_vsync(video, diagnostic);
+    return frame_rate_cap(video, frame_rate_uses_refresh(video) ? refresh_rate() : -1.0, menu, focused);
 }
 
 struct GameplaySettings final {

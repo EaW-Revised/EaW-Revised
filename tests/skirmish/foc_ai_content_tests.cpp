@@ -21,6 +21,12 @@
 #include <utility>
 #include <vector>
 
+namespace eawr::script::foc::ai {
+struct EngineContractAccess {
+    static void prepare_producers(Engine& engine) { engine.prepare_producers(); }
+};
+}
+
 namespace foc_ai_test_support {
 
 eawr::testing::Checker local_checker;
@@ -108,6 +114,7 @@ int ordinary_producer_acceptance(const std::filesystem::path& root, const std::s
     host->world = &world.value(); host->snapshot = world.value().snapshot();
     host->view = foc::detail::build_view(world.value(), *host->snapshot);
     foc::ai::Engine engine(host, {}, {});
+    foc::ai::EngineContractAccess::prepare_producers(engine);
     expect(world.value().build_allowed(2, 1, chosen->type), "WAS-27 installed: authoritative admission accepts human teammate factory");
     const auto selected = engine.producer(2, chosen->type);
     expect(selected == 1, "WAS-27 installed: AI discovers the ordinary teammate factory");

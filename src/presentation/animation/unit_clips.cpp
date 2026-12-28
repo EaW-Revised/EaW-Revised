@@ -111,8 +111,9 @@ bool clone_attached_art_shown(const bool death_clone, const std::optional<std::u
     return pose[*attach_bone].visible;
 }
 
-std::optional<std::string> death_clone_type(const std::span<const std::string> entries) {
-    for (const std::string_view damage : {std::string_view("Damage_Normal"), std::string_view("Damage_Misc")}) {
+std::optional<std::string> death_clone_type(const std::span<const std::string> entries, const std::string_view kind) {
+    const std::string_view first = kind.empty() ? std::string_view("Damage_Normal") : kind;
+    for (const std::string_view damage : {first, std::string_view("Damage_Misc")}) {
         for (const std::string& entry : entries) {
             const std::size_t comma = entry.find(',');
             if (comma == std::string::npos) continue;
@@ -127,17 +128,19 @@ std::optional<std::string> death_clone_type(const std::span<const std::string> e
 std::optional<std::string> death_leftover_type(const std::span<const std::string> entries,
                                                const std::string_view own_type, const bool infantry,
                                                const bool remove_upon_death, const bool has_model,
-                                               const bool super_weapon) {
-    if (auto clone = death_clone_type(entries)) return clone;
+                                               const bool super_weapon, const std::string_view damage) {
+    if (auto clone = death_clone_type(entries, damage)) return clone;
     if (infantry || (!remove_upon_death && has_model && !super_weapon)) return std::string(own_type);
     return std::nullopt;
 }
 
 std::optional<std::uint64_t> seconds_to_ticks(const double seconds, const std::uint32_t ticks_per_second) noexcept {
     if (!std::isfinite(seconds) || seconds < 0.0) return std::nullopt;
-    const double ticks = std::round(seconds * static_cast<double>(ticks_per_second));
-    if (ticks >= 9.0e15) return std::nullopt;
-    return static_cast<std::uint64_t>(ticks);
+    if (seconds * static_cast<double>(ticks_per_second) >= 9.0e15) return std::nullopt;
+    // TR-04: the product and the added half are binary32 steps.
+    const float product = static_cast<float>(seconds) * static_cast<float>(ticks_per_second);
+    const float rounded = product + 0.5F;
+    return static_cast<std::uint64_t>(rounded);
 }
 
 std::optional<DeathFrame> death_frame(const DeathPlayback& playback, const std::uint32_t playable_frames,

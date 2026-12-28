@@ -22,12 +22,17 @@ struct SourceDiagnostic {
     DiagnosticLocation location; // logical coordinates only; unknown lines stay absent
 };
 struct SourceDependency { assets::Source source; Digest sha256{}; };
+struct PreprocessedSource;
+struct SourceCompilation;
+using CompileStage = SourceCompilation (*)(CompilerSession&, const PreprocessedSource&, std::span<const std::byte>, std::string_view,
+    std::string_view, SourceLimits);
 struct PreprocessedSource {
     std::vector<std::byte> expanded;
     std::vector<SourceDependency> dependencies; // root first, then EACH successful open
     std::vector<SourceMacro> macros; // original order, including duplicate definitions
     CompilerIdentity compiler;
     Digest manifest_sha256{}, expanded_sha256{};
+    CompileStage compile_stage{}; // set by what made this; the game links nothing that makes one
 };
 struct SourcePreparation {
     std::optional<PreprocessedSource> source;

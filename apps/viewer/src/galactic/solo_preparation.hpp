@@ -20,6 +20,9 @@ namespace eawr::presentation::godot_backend {
 
 struct BattleContent;
 
+// WGP-68..71: the accepted options of the setup page as the campaign setup takes them; heroes stay allowed.
+[[nodiscard]] campaign::CampaignCustomOptions solo_custom_options(const presentation::ui::CampaignStartRequest::Economy& economy);
+
 // Everything a fresh solo campaign preparation is made from. Start and the early preparation build it with the same function,
 // so equal requests mean equal arguments to PreparedLiveCampaign::create (the seed is drawn once, by whoever prepares).
 struct SoloRequest final {

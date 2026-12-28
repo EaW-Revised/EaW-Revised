@@ -1,5 +1,6 @@
 #pragma once
 
+#include "error_report.hpp"
 #include "launcher_flow.hpp"
 
 #include <optional>
@@ -55,6 +56,9 @@ struct ProgramOutput {
     std::string text;
 };
 [[nodiscard]] std::optional<ProgramOutput> run_program(const std::vector<std::string>& command);
+
+// Puts the text on the clipboard with the first of these shell commands that works; each reads the text from its input.
+[[nodiscard]] bool copy_through(const std::vector<std::string>& shell_commands, const std::string& text);
 
 // The system's dialogs; nullptr when it has none.
 [[nodiscard]] std::unique_ptr<Ui> make_dialog_ui();

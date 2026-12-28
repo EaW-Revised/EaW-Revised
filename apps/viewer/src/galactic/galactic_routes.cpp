@@ -140,7 +140,7 @@ void GalacticMode::State::update_fleet_route_preview() {
     bool world = true;
     for (std::size_t index = 0; index < radar_controls.size(); ++index) {
         const auto* radar = radar_controls[index];
-        if (!radar || !radar->is_visible_in_tree() || !radar->get_global_rect().has_point(cursor)) continue;
+        if (!radar || !radar->is_visible_in_tree() || !radar->covers(cursor)) continue;
         world = false;
         for (const auto& [id, blip] : radar_blips[index])
             if (blip->is_visible_in_tree() && blip->get_global_rect().has_point(cursor)) { destination = id; break; }

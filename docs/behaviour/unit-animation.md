@@ -43,17 +43,53 @@ headless replay hashes do not change.
   move or walk: the targeting service first puts it into `ATTACKIDLE` (looped, blend drawn from 0.2 to 0.75 s) and
   the weapon fires from there. How the stance ends is not read here.
   **On land (viewer):** the view reads each member's `weapon_fired` events and, for a member that stands
-  still, plays `ATTACK` (variant 00; once per shot, restarted by the next shot, first blend 0.4 s, retail's initial
-  value). Ordinary infantry body weapons use the visible target for `ATTACKIDLE` between shots and
+  still, plays `ATTACK` (the variant UA-16 draws; once per shot, started over by the next shot). The clip blends in over
+  0.1 s out of a settled `ATTACKIDLE` or a finished `ATTACK`, and over 0.4 s (retail's initial value) out of anything
+  else, a still running `ATTACK` included. A type with `Attack_Animation_Is_Overlay` follows UA-15 instead. Ordinary infantry body weapons use the visible target for `ATTACKIDLE` between shots and
   while waiting to fire (land combat Q5). Losing the target lets the current attack finish and
   releases the stance. Other units retain the unverified 90-tick hold after the last shot.
   Models without `ATTACKIDLE` play `ATTACK` then idle. A moving member keeps its movement clip.
-  Unverified differences include first-shot timing (the simulation can fire immediately),
-  the random variant among several `ATTACK` clips (variant 00 only), the overlay form, and the stance blend
-  drawn from the synchronized generator (a fixed spread by entity here). Presentation only.
+  Unverified differences include first-shot timing (the simulation can fire immediately)
+  and the stance blend drawn from the synchronized generator (a fixed spread by entity here). Presentation only.
 
+- **UA-15 Firing as a layer.** `Attack_Animation_Is_Overlay` changes how a shot shows. The unit keeps the clip it is
+  playing (a stride, a turn, a stop, its idle or a deployed pose) and that clip's clock. The shot's `ATTACK` clip runs on
+  top of it: from its first frame, at three times its own rate, once, without a blend in or out. The next shot starts it
+  over, and it is gone when it reaches one frame short of its last playable one. (debug build)
+  Measured on the stock AT-ST, standing and walking: the frame that first shows the bolt already shows clip frame 3,
+  then 6, 9, 12, 15 and 18. The next pulse, six frames later, goes straight back to 3. Pace and stride do not change.
+  `BARRAGE` is no exception. Measured on a standing stock AT-ST, 480 frames, seven volleys: a shot every second frame
+  starts the clip over each time, so the guns show 3 and 6 by turns, and only the last shot of a volley runs on through
+  9, 12, 15 and 18.
+  A version 2 clip marks, per bone, whether the bone rests in its base pose for the whole clip (the lowest bit of the
+  optional track field 10). The layer leaves a marked bone to the clip below and gives every other bone its own local
+  transform, so a moved parent still carries it. Bones of a version 1 clip carry no mark and are all replaced. A bone whose
+  visibility in the layer differs from the model's own takes the layer's. The procedural turret turn (UA-05) comes after
+  the layer. (debug build)
+  On the stock AT-ST only the two gun bones and two effect bones are unmarked: the guns recoil while the legs walk on.
+  The effect bones carry the muzzle flash, which the clip shows for a moment on every shot.
+  The view derives the layer from the tick of the member's latest shot, so nothing is saved. Whether
+  `AnimationSFXMaps.txt` rows of a layered clip play is not read; the view plays none, and no stock type has any.
+- **UA-16 The firing clip.** Every shot draws its `ATTACK` index anew from the synchronized generator, each clip with the
+  same chance. It is not a cycle, soldiers of a squad draw apart, and a clip can follow itself. (debug build)
+  Measured on nine stock stormtroopers in sustained fire, 344 shots: the three clips came 135, 102 and 107 times, 107 of
+  335 shots repeated the clip before, and no two soldiers shared a sequence. The frame that first shows the bolt shows
+  clip frame 0, and the short blend is over three frames later.
+  The view draws from the battle seed, the shot's tick and the shooter with the shared keyed generator, so every
+  player and every replay sees the same clips. The sequence is not retail's, only its distribution.
 - **UA-05 Turret turn.** The turret behaviour requests only `POWERDOWN` and `POWERUP`. Aiming turns
   the turret and barrel bones procedurally from the `Turret_*` tags; it is not a clip. (UC-E8)
+  `POWERDOWN` is requested when an object that needs base power has none, `POWERUP` when the power is
+  back (FC-61, BP-01). The viewer plays the first clip of each once, at its own rate, from the tick the
+  power changed, holds `POWERDOWN` at its last playable frame during the outage and returns to the
+  object's own pose after `POWERUP`. The turret angles it holds are applied on top. A model without
+  the clip keeps its pose. On stock Naboo (debug build, 2026-12-25), two 240-frame traces of an
+  Imperial tower agreed at every sample. Destroying the generator on frame 5 lowered the muzzle
+  from 89.7 to 76.8 by frame 45. It stayed there until the replacement on frame 120 and reached
+  89.7 again on frame 160. The turret pivot stayed at 88.3 throughout. These world heights are
+  rounded to one decimal place. The start at frame 0 when power returns during `POWERDOWN`, no
+  blend, and `POWERDOWN` for a tower that never had power or was just loaded from a save are project
+  choices without retail evidence.
   Ordinary space objects declaring `TURRET` reject desired angles outside the authored yaw/pitch
   extents, take one shortest wrapped yaw step and one pitch step by `Turret_Rotate_Speed` per
   pointing call, and report ready only when both angles have arrived. Yaw rotates the turret;
@@ -86,6 +122,8 @@ headless replay hashes do not change.
 - **UA-06 X-wing S-foils.** `DEPLOY` plays when the `SPOILER_LOCK` ability is switched on and
   `UNDEPLOY` when it is switched off, at `Deployment_Anim_Rate`, blended over 1/30 s, starting at the
   frame that mirrors the current clip's remaining frames. Attacking does not move the S-foils.
+  The live view reads the rate for a space type with `SPOILER_LOCK` (default 1; zero or less holds the
+  start frame), as the sim's weapon bones do ([space weapon fire](space-weapon-fire.md) WDP-03); it does not draw the 1/30 s blend.
   `DEPLOY` folds the S-foils shut from the open bind pose and `UNDEPLOY` opens them; the live view
   plays both from the snapshot since the space ability implementation work ([space abilities](space-abilities.md) AB-31). (UC-E5)
 - **UA-12 Super laser attack clip.** A unit whose `SUPER_LASER` handler selects an `Attack_Anim_Sub_Index` plays
@@ -161,6 +199,9 @@ headless replay hashes do not change.
   the least visible one that still shows the clone's own pieces.
 - **UA-09 Station death.** A clone type with `Should_Death_Clone_Play_Idle` starts on its idle clip
   when the dying station had no clip running; the death behaviour then blends to `DIE` as in UA-08.
+  Not read by the remake: its clone blends in from the bind pose. The tag is set on 17 shipped clone
+  types, among them both level-1 station clones, whose models have no idle clip, so nothing differs
+  there; a clone model with an idle clip would show the wrong pose while the 0.5 s blend runs.
   (UC-E3, UC-E4)
 - **UA-10 Fighter death.** A fighter has no `Death_Clone` and no `DIE` clip, so its death is its
   death explosion; with `Spin_Away_On_Death` it first spirals away along a spline for
@@ -176,8 +217,16 @@ headless replay hashes do not change.
 
 ### Project policy
 
-- **UA-P1** The snapshot carries no damage type, so the view uses the `Damage_Normal` entry, then
-  `Damage_Misc` (`death_clone_type`). All M2 types list only `Damage_Normal`.
+- **UA-P1** A destruction event carries the killing blow's internal damage kind (DG-05) where a rule names
+  one: fire (LR11-25, LR11-38/39, WLEN-46), infection ticks (LR11-26), force lightning (WLAB-42, WLAB-55), force whirlwind (WLAB-45),
+  eat (WLAB-49), crushing (`Squash_Damage_Type`, LC-25) and the authored `Damage_Type` of a creature melee attack (LR11-23, WLAB-48). The view then follows UA-07 with
+  that kind (`death_clone_type`): its entry, `Damage_Misc`, the unit's own type. Every other death leaves the
+  kind unspecified, an ordinary shot included, and the view uses the `Damage_Normal` entry, then `Damage_Misc`.
+  The kind is presentation only. No hash, replay or save contains it. All M2 types list only `Damage_Normal`.
+  On stock Naboo (debug build, 2026-12-25), a whirlwind cast on frame 5 killed all 15 nearby
+  Rebel infantry on frames 18–29 and 17–28 in two runs. The recording shows the infantry thrown
+  away from the caster. The script's object list did not expose the death clones, so the clip
+  type comes from UA-07 and the installed data.
 - **UA-P2** The death clip's variant is the unit's ID modulo the variant count instead of
   retail's synchronized draw; every M2 clone has one variant. This presentation choice also
   applies to ordinary land infantry. On stock Naboo a stormtrooper hit by a Rebel rifle fell,
@@ -191,6 +240,9 @@ headless replay hashes do not change.
   member pose, including any interrupted movement or firing blend. It checks the slot
   occupant and skeleton before copying the pose. Without a compatible sample it uses
   the death clip directly. The death clip controls bone visibility throughout.
+  A clone chosen for the blow's kind (UA-P1) starts from the same member pose when its
+  skeleton fits. It is composed at the first death that needs it and reused or copied later.
+  A clone type without a model (an explosion object) leaves nothing drawn.
   A live land member awaiting its first motion sample or missing the requested clip
   uses its own bound idle, then `ATTACKIDLE` if available. With neither standing loop,
   an existing live clip can continue. A model without a usable clip can still show its
@@ -309,7 +361,8 @@ clip when they die.
   their S-foils open and no ability used, which is the bind pose the view draws (UA-06). Deaths
   now have retail references (UA-R1, UA-R2); no rig recording shows a firing unit yet. Whether
   the corvette's wreck ends empty (UA-C6) is not visible in the footage: its pieces are gone by 5 s.
-- Which damage type a projectile kill carries is unverified (UA-P1). The retail stills of UA-R5 were weapon
+- Which damage kind a projectile kill carries is unverified (UA-P1), as are the kinds of telekinesis, the
+  earthquake, the berserker, ordinary drain life, saber strikes and scripted damage. The retail stills of UA-R5 were weapon
   kills and showed the breakup clone, which supports the `Damage_Normal` entry for a projectile kill.
 - Frigate wrecks (a 5 s clip) have no retail stills from a weapon kill: only that the clone object stays
   (UA-R5). Whether a frigate hull is drawn empty after 5 s is not seen.

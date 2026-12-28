@@ -15,6 +15,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "harness.hpp"
 #include "p0_oracle.hpp"
+#include "sflua_persist.hpp"
 #include "sflua_sandbox.hpp"
 
 #include <algorithm>
@@ -30,6 +31,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -264,6 +267,171 @@ std::string as_compiled(const std::string& source) {
     return out;
 }
 
+// CS-07: the chunk that a script keeps from its first load under `name`; empty when there is none.
+std::string kept(const script::ScriptText& text, const std::string_view name) {
+    const auto chunk = text.loaded_chunks() ? text.loaded_chunks()->find(name) : nullptr;
+    return chunk ? *chunk : std::string();
+}
+
+// A later load equals a first one: the program, the memory account, the kept chunk.
+void check_reload(const script::ScriptText& text, const std::string& name, const std::string& what) {
+    const script::ScriptText copy = text; // copies share the kept chunk
+    const auto first = account(text, name);
+    const std::string chunk = kept(text, name);
+    expect(first.first != 0 && !chunk.empty() && kept(copy, name) == chunk, "the first load keeps a chunk: " + what);
+    expect(account(copy, name) == first, "a later load has the same memory account: " + what);
+    if (text.compiled()) {
+        expect(chunk == script::native_chunk(text, name).value_or(""), "the kept chunk is the converted one: " + what);
+    } else { // against a script that was never loaded before
+        const script::ScriptText fresh(text.bytes());
+        expect(account(fresh, name) == first && kept(fresh, name) == chunk, "a compile of its own keeps the same chunk: " + what);
+    }
+    const Program left(chunk), right(kept(copy, name));
+    expect(left.good() && left.text() == right.text(), "the kept chunk is well formed: " + what);
+}
+
+void reload_contracts() {
+    const std::string source = "local limit = 3\nfunction Count(n)\n local sum = 0\n for i = 1, n do sum = sum + i end\n"
+        " return function() return sum, limit, nil, true, 'text' end\nend\n";
+    const script::ScriptText text(source);
+    check_reload(text, "@one", "a source");
+    expect(kept(text, "@two").empty() && loads(text) && kept(text, "@test") != kept(text, "@one"), "each name has its own chunk");
+    expect(text == script::ScriptText(source) && !(text == script::ScriptText(source + " ")), "a kept chunk is not part of a script's value");
+    const script::ScriptText broken("x = = 1"), refused(kept(text, "@one"));
+    expect(!loads(broken) && !loads(broken) && kept(broken, "@test").empty(), "a script that does not compile keeps nothing");
+    expect(refused.compiled() && !loads(refused) && kept(refused, "@test").empty(), "our own chunk is refused as a script");
+
+    // The first loads of one script on several threads.
+    const script::ScriptText shared(source);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> accounts(8);
+    std::vector<std::thread> threads;
+    for (auto& result : accounts) threads.emplace_back([&result, copy = shared] { result = account(copy, "@one"); });
+    for (auto& thread : threads) thread.join();
+    expect(std::all_of(accounts.begin(), accounts.end(), [&](const auto& value) { return value == account(text, "@one"); })
+        && kept(shared, "@one") == kept(text, "@one"), "loads on several threads agree");
+}
+
+// CS-07: a require inside a sort comparator fails in the compiler's own tables. A chunk kept by another load must not
+// change that: the script catches the error, and its charges and text are in the state.
+void sort_comparator_contracts() {
+    const std::string path = "Library/M.lua";
+    const std::string name = "@" + *auth::ModuleManifest::normalise(path);
+    const std::string main = "function main()\n local seen\n local list = {2, 1}\n table.sort(list, function(a, b)\n"
+        "  local ok, problem = pcall(require, 'M')\n  seen = tostring(ok) .. ' ' .. tostring(problem)\n  return a < b end)\n"
+        " Seen = seen\n Test_Report(seen, list[1], list[2])\nend\nCreate_Thread('main')\n";
+    struct Run {
+        std::string digest, save;
+        std::vector<std::string> commands, diagnostics;
+        bool operator==(const Run&) const = default;
+    };
+    const auto run = [&](const script::ScriptText& module) {
+        Session session = make_session({{"Main.lua", main}, {path, module}});
+        const std::string error = run_script(session, 3);
+        expect(error.empty(), "the sorting script starts: " + error);
+        auto saved = session.scheduler->save();
+        expect(saved.has_value(), "the sorting script's session saves");
+        return Run{session.scheduler->state_digest(), saved ? std::move(saved).value() : std::string(),
+            std::move(session.commands), std::move(session.diagnostics)};
+    };
+    const script::ScriptText cold("return 42"), warm("return 42");
+    expect(loads(warm) && account(warm, name).first != 0 && !kept(warm, name).empty(), "another state has loaded the module");
+    const Run first = run(cold), second = run(warm);
+    expect(kept(cold, name).empty(), "a load inside a comparator keeps nothing");
+    expect(first.commands.size() == 1 && any_contains(first.commands, "EAWR-SCRIPT-0206"), "the comparator's error\n" + joined(first.commands));
+    expect(first == second, "a kept chunk changes nothing inside a comparator\n" + joined(first.commands) + joined(second.commands));
+
+    // The same at the loader: charge, status and text of each load made inside one comparator.
+    const auto inside = [](const script::ScriptText& module, const std::string& chunk_name) {
+        struct Call {
+            script::sflua::Sandbox* sandbox;
+            const script::ScriptText* module;
+            const std::string* chunk_name;
+            int status;
+            std::uint64_t charged;
+            std::string text;
+        };
+        const auto sandbox = script::sflua::Sandbox::open({});
+        const script::sflua::Sandbox::Scope scope(*sandbox);
+        sandbox->set_budget(100000);
+        static Call* call = nullptr;
+        Call mine{sandbox.get(), &module, &chunk_name, -1, 0, {}};
+        call = &mine;
+        auto* state = sandbox->state();
+        script::sflua::lua_pushstring(state, "Load");
+        script::sflua::lua_pushcclosure(state, [](script::sflua::lua_State* running) {
+            const auto before = call->sandbox->memory_charged();
+            call->status = call->sandbox->load_script(*call->module, *call->chunk_name);
+            call->charged = call->sandbox->memory_charged() - before;
+            const char* message = call->status != 0 ? script::sflua::lua_tostring(running, -1) : nullptr;
+            call->text = message != nullptr ? message : "";
+            script::sflua::lua_settop(running, 0);
+            return 0;
+        }, 0);
+        script::sflua::lua_settable(state, LUA_GLOBALSINDEX);
+        const bool sorted = sandbox->load_source("table.sort({2, 1}, function(a, b) Load() return a < b end)", "@sort") == 0
+            && script::sflua::lua_pcall(state, 0, 0, 0) == 0;
+        const char* problem = sorted ? nullptr : script::sflua::lua_tostring(state, -1);
+        expect(sorted && mine.status != -1, std::string("the sort runs and its comparator loads: ") + (problem != nullptr ? problem : ""));
+        call = nullptr;
+        return std::tuple(mine.status, mine.charged, mine.text);
+    };
+    const script::ScriptText fresh("return 42");
+    const auto refused = inside(fresh, name);
+    expect(std::get<0>(refused) != 0 && std::get<1>(refused) == 0 && contains(std::get<2>(refused), "EAWR-SCRIPT-0206"),
+        "the compile fails in the comparator's table rule, without a charge: " + std::get<2>(refused));
+    expect(inside(warm, name) == refused, "a kept chunk is not used inside a comparator: " + std::get<2>(inside(warm, name)));
+}
+
+// CS-07: a load without the sandbox's rules (a restore) takes and keeps no chunk.
+void restore_contracts() {
+    namespace sflua = script::sflua;
+    const auto unscoped = [](const script::ScriptText& text) { return sflua::Sandbox::open({})->load_script(text, "@test") == 0; };
+    const script::ScriptText weak("return '__mode'");
+    expect(unscoped(weak) && kept(weak, "@test").empty(), "a load without a scope keeps nothing");
+    expect(!loads(weak) && !loads(weak) && kept(weak, "@test").empty(), "a session's load still refuses the literal");
+
+    // A saved graph whose functions name one script in three spellings.
+    const std::string source = "function Later() return 1 end\n";
+    const std::vector<std::string> names{"@MAIN.LUA", "@Main.lua", "@./MAIN.LUA"};
+    sflua::CFunctionTable functions;
+    std::string error;
+    expect(sflua::CFunctionTable::create({}, functions, error), "the function table: " + error);
+    script::persist::ByteWriter saved;
+    {
+        const auto sandbox = sflua::Sandbox::open({});
+        const sflua::Sandbox::Scope scope(*sandbox);
+        for (const auto& name : names) {
+            sflua::lua_pushstring(sandbox->state(), name.c_str());
+            expect(sandbox->load_script(source, name) == 0, "loads as " + name);
+            sflua::lua_settable(sandbox->state(), LUA_GLOBALSINDEX);
+        }
+        expect(sflua::save_graph(*sandbox, functions, saved, error), "the graph saves: " + error);
+    }
+    const auto restore = [&](const script::ScriptText& script) {
+        sflua::RestoreContext context;
+        context.functions = &functions;
+        std::set<std::string> asked;
+        context.module_source = [&](const std::string_view name) { asked.emplace(name); return &script; };
+        script::persist::ByteReader in(saved.bytes());
+        const auto restored = sflua::restore_graph(in, context, error);
+        expect(restored != nullptr && asked == std::set<std::string>(names.begin(), names.end()), "the graph restores: " + error);
+        script::persist::ByteWriter again;
+        expect(restored && sflua::save_graph(*restored, functions, again, error) && again.bytes() == saved.bytes(),
+            "a restored graph saves the same bytes: " + error);
+    };
+    const auto unchanged = [&](const script::ScriptText& script, const std::string& chunk) {
+        return kept(script, names[0]) == chunk && kept(script, names[1]).empty() && kept(script, names[2]).empty();
+    };
+    const script::ScriptText never(source), loaded(source);
+    restore(never);
+    expect(unchanged(never, {}), "a restore keeps no chunk under any spelling");
+    expect(account(loaded, names[0]).first != 0, "a session loads the script");
+    const std::string chunk = kept(loaded, names[0]);
+    restore(loaded);
+    restore(loaded);
+    expect(!chunk.empty() && unchanged(loaded, chunk), "restores leave the kept chunk alone and add none");
+}
+
 // CS-05: a Lua error reads the same from compiled code and from source, whatever the source calls its locals and on
 // whichever line it stands, so a thread that fails leaves the same state. Only the host's log has the source's line.
 void error_states(const std::filesystem::path& root) {
@@ -289,7 +457,15 @@ void error_states(const std::filesystem::path& root) {
         expect(error.empty(), "the script starts: " + error);
         return Run{session.scheduler->state_digest(), std::move(session.commands), std::move(session.diagnostics)};
     };
-    const Run left = run(script::ScriptText(source)), other = run(script::ScriptText(renamed)), right = run(compiled.value());
+    const script::ScriptText first(source);
+    const Run left = run(first), other = run(script::ScriptText(renamed)), right = run(compiled.value());
+    // CS-07: the second session takes the chunk of the first.
+    for (const auto& [text, before] : {std::pair{&first, &left}, std::pair{&compiled.value(), &right}}) {
+        expect(!kept(*text, "@MAIN.LUA").empty(), "a session keeps the script's chunk");
+        const Run again = run(*text);
+        expect(again.digest == before->digest && again.commands == before->commands && again.diagnostics == before->diagnostics,
+            "a later session has the same state, texts and lines\n" + joined(again.diagnostics) + joined(before->diagnostics));
+    }
     expect(left.commands.size() == 1 && left.diagnostics.size() == 1, "one caught error and one failed thread\n" + joined(left.diagnostics));
     expect(left.commands == right.commands && left.commands == other.commands, "scripts read the same error text\n"
         + joined(left.commands) + joined(right.commands) + joined(other.commands));
@@ -402,6 +578,9 @@ void run_contracts() {
     expect(!mounted, "a mod cannot take the base game's name beside it");
 
     error_states(tree.root);
+    reload_contracts();
+    sort_comparator_contracts();
+    restore_contracts();
 }
 
 // Each script of one game, compiled and as source where the install has both. The compiled form is read from a mount of
@@ -535,6 +714,8 @@ int run_stock() {
             const auto charge = account(pair.compiled, "@" + path);
             expect(charge.first != 0 && charge == account(pair.source, "@" + path), "the same memory account: " + path);
             expect(script::program_digest(pair.compiled) == script::program_digest(pair.source), "the same identity: " + path);
+            check_reload(pair.source, "@" + path, "source " + path);
+            check_reload(pair.compiled, "@" + path, "compiled " + path);
         }
     }
     std::cout << "compared " << base->size() << " base game and " << expansion->size() << " expansion scripts in both forms\n";
@@ -551,7 +732,12 @@ int run_stock() {
 
 int main(const int argc, char** argv) {
     const std::string_view mode = argc >= 2 ? argv[1] : "";
-    if (mode == "contracts") run_contracts();
+    if (mode == "contracts") {
+        run_contracts();
+        expect(script::compile_problem("data/scripts/a.lua", "x = 1\n").empty(), "a script that compiles has no problem");
+        const auto problem = script::compile_problem("data/scripts/a.lua", "x = 1\ny = = 2\n");
+        expect(problem.find("a.lua:2:") != std::string::npos, "a script that does not compile names its line: " + problem);
+    }
     else if (mode == "stock") { if (run_stock() == 77) return 77; }
     else return 2;
     return local_checker.finish();

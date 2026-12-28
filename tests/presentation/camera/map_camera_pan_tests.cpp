@@ -467,6 +467,36 @@ void test_middle_drag_is_frame_rate_independent() {
 
 // FoC: a middle click resets zoom, yaw and pitch around the current target;
 // a Ctrl click does not; Home still restores the authored pose.
+// BVS-04: a loaded battle opens with its saved view, and the reset keys still go back to the battle's opening view.
+void test_restored_view_keeps_the_opening_for_resets() {
+    auto config = space_config(read("space-map-camera.xml"));
+    const auto constants = load(camera::Mode::space);
+    expect(config.has_value() && constants.has_value(), "space config and constants load");
+    if (!config || !constants) return;
+    const auto opening_zoom = config->zoom;
+    const auto opening_yaw = config->yaw_degrees;
+    const float zoom = opening_zoom > 0.5F ? 0.25F : 0.75F;
+    config->restored = MapCameraConfig::RestoredView{{100.0F, 0.0F, -50.0F}, zoom, opening_yaw + 20.0F, 0.0F};
+    MapCameraBridge bridge{true, input::Context::space};
+    expect(bridge.activate(*config, constants->constants, read("space-map-camera-bindings.json"), 1280, 720, std::nullopt).has_value(),
+           "a restored space camera activates");
+    if (!bridge.active()) return;
+    close(bridge.controller().pivot()[0], 100.0F, "the saved target X is restored");
+    close(bridge.controller().pivot()[2], -50.0F, "the saved target Z is restored");
+    close(bridge.controller().target_zoom(), zoom, "the saved zoom is restored");
+    close(bridge.controller().yaw_degrees(), opening_yaw + 20.0F, "the saved yaw is restored");
+    const auto saved = bridge.save_view();
+    expect(saved && saved->target == bridge.controller().pivot() && saved->zoom == zoom
+           && saved->yaw_degrees == opening_yaw + 20.0F && saved->fov_degrees > 0.0F,
+           "saving the loaded battle again keeps the same view");
+    expect(!MapCameraBridge(true, input::Context::space).save_view(), "an inactive camera has no view to save");
+    expect(handled(bridge, middle(true)) && handled(bridge, middle(false)) && bridge.step(0.0F).has_value(), "middle click");
+    expect(bridge.view_resets() == 1U, "the click resets the view");
+    close(bridge.controller().state().zoom, opening_zoom, "a reset after a load goes to the opening zoom");
+    close(bridge.controller().yaw_degrees(), opening_yaw, "a reset after a load goes to the opening yaw");
+    close(bridge.controller().pivot()[0], 100.0F, "the reset keeps the target");
+}
+
 void test_middle_click_resets_the_view() {
     Space space;
     activate(space, read("space-map-camera.xml"));

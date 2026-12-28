@@ -41,6 +41,17 @@ struct State final {
     return State{Kind::color_flash, running.color, now_frame, static_cast<double>(remaining_frames), 1U};
 }
 
+// Whether the effect still holds its object at `frame`: from its start until its duration has passed.
+[[nodiscard]] constexpr bool active(const State& state, const double frame) noexcept {
+    return state.kind != Kind::none && state.duration_frames > 0.0 && frame < state.start_frame + state.duration_frames;
+}
+
+// ABG-02: an ability light starts only on an object without an active light effect. A request that
+// finds one is dropped: it neither restarts nor replaces the running light.
+constexpr void start_if_free(State& current, const State& requested) noexcept {
+    if (!active(current, requested.start_frame)) current = requested;
+}
+
 // The light the effect gives `base` at `frame`; nullopt once it has ended or
 // before it starts (the object keeps `base`). A linear pulse rises to its
 // colour at half of each pulse and falls back; a colour flash starts at its

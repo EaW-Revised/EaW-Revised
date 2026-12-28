@@ -19,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -356,6 +357,35 @@ void test_cell_circle() {
     return at(-8000 + column * 100 + 50, 8000 - row * 100 - 50);
 }
 
+// V-13 (#830): a revealer's range counts as at least 10 units, so on a grid of 2-unit cells a
+// range of 0 or 3 marks the same circle as 10 (5 cells) and 12 marks a wider one (6 cells).
+void test_minimum_range() {
+    const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
+        {empire, 1, 2, tactical::player_flag_commandable}};
+    auto rules = kuat();
+    rules.map_left = units(-100);
+    rules.map_top = units(100);
+    rules.cell_size = units(2);
+    rules.cells_wide = rules.cells_tall = 100;
+    for (const auto workers : std::vector<std::size_t>{1, 2, 4, 8}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto mark = [&](const std::int64_t range) {
+            tactical::FogCells cells(rules, players);
+            expect(cells.advance(0, false, std::vector<tactical::FogRevealer>{{1, empire, at(1, 1), units(range)}}, executor)
+                       .has_value(), "V-13: the circle marks");
+            return cells;
+        };
+        const auto ten = mark(10);
+        expect(ten.revealed(1, at(11, 1)) && !ten.revealed(1, at(13, 1)), "V-13: 10 units reach 5 cells of 2 units");
+        const auto wider = mark(12);
+        expect(wider.revealed(1, at(13, 1)) && !wider.revealed(1, at(15, 1)), "V-13: 12 units reach 6 cells");
+        for (const std::int64_t shorter : {0, 3, 9}) {
+            const auto cells = mark(shorter);
+            expect(std::ranges::equal(cells.values(1), ten.values(1)), "V-13: a shorter range marks the 10 unit circle");
+        }
+    }
+}
+
 // V-14: a circle over the top edge is drawn shifted down by its overhang; the bottom and the
 // sides clip without a shift. Expected cells follow the debug build's row fill.
 void test_top_edge_shift() {
@@ -418,6 +448,72 @@ void test_top_edge_shift() {
         }
         if (reference.empty()) reference = joined;
         expect(joined == reference, "V-14: the shifted circles agree across worker counts");
+    }
+}
+
+// The session stages each tick's grids in the ones the tick before replaced: assigning grids over older ones gives the same
+// grids as a new copy, shares every row with them and leaves earlier copies alone, over any history of circles, whole-map and
+// script reveals, teams and grid sizes.
+void test_grids_assigned_over_older_ones() {
+    const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
+        {empire, 1, 2, tactical::player_flag_commandable}};
+    const auto state = [](const tactical::FogCells& cells) {
+        std::vector<std::uint8_t> bytes;
+        cells.append_state(bytes);
+        return bytes;
+    };
+    for (const auto workers : std::vector<std::size_t>{1, 4}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::mt19937 random(static_cast<std::mt19937::result_type>(20 + workers));
+        const auto pick = [&](const std::uint32_t count) { return static_cast<std::int64_t>(random() % count); };
+        tactical::FogCells copied(kuat(), players);
+        auto current = copied;
+        auto spare = tactical::FogCells(coruscant(), players); // another grid size to start from
+        bool equal = true;
+        bool shared = true;
+        bool kept = true;
+        std::vector<tactical::FogRevealer> revealers;
+        for (std::uint64_t tick = 0; tick < 240; ++tick) {
+            for (auto& revealer : revealers) {
+                if (pick(3) == 0) revealer.position = kuat_cell(pick(160), pick(160));
+            }
+            if (revealers.size() < 12 && pick(4) == 0) {
+                revealers.push_back({tick + 1, pick(2) == 0 ? rebel : empire, kuat_cell(pick(160), pick(160)), units(500 + pick(2500))});
+            } else if (!revealers.empty() && pick(12) == 0) {
+                revealers.erase(revealers.begin() + pick(static_cast<std::uint32_t>(revealers.size())));
+            }
+            const auto old = tick % 40 == 0 ? std::optional(current) : std::nullopt;
+            const auto old_state = old ? state(*old) : std::vector<std::uint8_t>{};
+            spare = current; // what the session does
+            for (const auto player : {std::size_t{0}, std::size_t{1}}) shared = shared && spare.value_rows(player) == current.value_rows(player);
+            auto next = copied; // a new copy, as before
+            tactical::FogRevealChange change{pick(2) == 0 ? rebel : empire, pick(2) == 0};
+            if (pick(2) == 0) {
+                change = {change.player, false, 1U + static_cast<std::uint64_t>(pick(3)), true};
+                equal = equal && spare.apply_reveal(change, executor).has_value() == next.apply_reveal(change, executor).has_value();
+                change.undo = false;
+                const auto centre = kuat_cell(pick(160), pick(160));
+                change.x = centre.x;
+                change.y = centre.y;
+                change.inner = units(400 + pick(900));
+                change.outer = units(200 + pick(900));
+            }
+            if (pick(5) == 0)
+                equal = equal && spare.apply_reveal(change, executor).has_value() == next.apply_reveal(change, executor).has_value();
+            const std::vector<tactical::FogFlash> flashes{{empire, kuat_cell(pick(160), pick(160)), units(300)}};
+            equal = equal && spare.advance(tick, true, revealers, executor, flashes).has_value()
+                && next.advance(tick, true, revealers, executor, flashes).has_value();
+            std::swap(current, spare);
+            copied = std::move(next);
+            equal = equal && state(current) == state(copied)
+                && current.local_reveal_count() == copied.local_reveal_count()
+                && current.fully_revealed(rebel) == copied.fully_revealed(rebel)
+                && std::ranges::equal(current.values(0), copied.values(0)) && std::ranges::equal(current.values(1), copied.values(1));
+            kept = kept && (!old || state(*old) == old_state);
+        }
+        expect(equal, "fog grids staged in the ones before equal newly copied grids");
+        expect(shared, "assigned fog grids share every row");
+        expect(kept, "an earlier copy of the fog grids keeps its cells");
     }
 }
 
@@ -855,6 +951,35 @@ void test_story_fog_switch() {
     expect(restored.state_sha256() == session.state_sha256(), "WST-42: the restored battle reaches the same world");
 }
 
+// WST-42: a campaign battle that starts with the fog its campaign's story left off shows everything from its first frame.
+void test_campaign_starts_without_fog() {
+    tactical::TacticalSetup setup;
+    setup.seed = 405;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}};
+    setup.units = {unit(1, tartan_type, 1, at(0, 0)), unit(2, tartan_type, 2, at(-4000, 4000))};
+    setup.first_free_entity_id = 10; // a campaign battle shares the galaxy's identities
+    setup.campaign.emplace();
+    for (const tactical::PlayerId player : {1U, 2U}) {
+        tactical::EconomyPlayer account; account.player = player; account.population_cap = 10;
+        account.credit_cap = math::Fixed::from_integer(1000).value(); account.ai = player == 2;
+        setup.campaign->players.push_back(account);
+    }
+    tactical::EconomyRules economy; economy.campaign = true; economy.players = setup.campaign->players;
+    const eawr::sim::InlineExecutor executor;
+    for (const bool off : {false, true}) {
+        setup.campaign->fog_off = off;
+        auto created = tactical::TacticalSession::create(setup, sensors(), durability(), {}, coruscant(), {}, {}, {}, economy);
+        expect(static_cast<bool>(created), "WST-42: the campaign battle creates");
+        if (!created) return;
+        auto& session = created.value();
+        for (int tick = 0; tick < 3; ++tick) {
+            expect(session.fog_cells()->fully_revealed(1) == off && session.fog_cells()->revealed(0, at(-4000, 4000)) == off,
+                "WST-42: the battle starts with the fog as the campaign's story left it");
+            if (!session.step(executor)) { expect(false, "WST-42: the campaign battle steps"); return; }
+        }
+    }
+}
+
 void test_dense_and_multisample() {
     const std::vector<tactical::Player> players{{rebel, 0, 1, tactical::player_flag_commandable},
         {empire, 1, 2, tactical::player_flag_commandable}};
@@ -966,13 +1091,16 @@ int main() {
     test_team_change_regroups_circles();
     test_story_ally_shares_fog();
     test_story_fog_switch();
+    test_campaign_starts_without_fog();
     test_dense_and_multisample();
     test_validation();
     test_replay();
     test_squadron_exact();
     test_squadron_cells();
     test_cell_circle();
+    test_minimum_range();
     test_top_edge_shift();
+    test_grids_assigned_over_older_ones();
     test_top_edge_checkpoint();
     test_quantisation();
     test_phase_map();

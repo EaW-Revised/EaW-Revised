@@ -1,5 +1,7 @@
 #pragma once
 
+#include "eawr/platform/game_heap.hpp"
+
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/performance.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
@@ -52,6 +54,12 @@ public:
         counters.cb = sizeof(counters);
         if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
             private_bytes = static_cast<std::uint64_t>(counters.PrivateUsage);
+        // The heap profiler (tools/performance/heap_profile), present only when a diagnostic run injected it.
+        if (const auto profiler = GetModuleHandleW(L"eawr_heapprof.dll")) {
+            using Dump = void (*)(const char*);
+            if (const auto dump = reinterpret_cast<Dump>(reinterpret_cast<void*>(GetProcAddress(profiler, "eawr_heapprof_dump"))))
+                dump(label);
+        }
 #endif
         godot::UtilityFunctions::print("EAWR load_mark ", label, " private_bytes=", static_cast<std::int64_t>(private_bytes),
             " cache_retained_bytes=", static_cast<std::int64_t>(cache_retained_bytes),
@@ -76,6 +84,7 @@ public:
             heap_committed += heaps.heaps_[index].committed;
         }
 #endif
+        const auto own = eawr::platform::game_heap::usage(); // zero with the system heap: the Windows heaps hold it then
         std::int64_t static_bytes = 0, video_bytes = 0, texture_bytes = 0, buffer_bytes = 0;
         if (auto* performance = godot::Performance::get_singleton()) {
             static_bytes = static_cast<std::int64_t>(performance->get_monitor(godot::Performance::MEMORY_STATIC));
@@ -87,7 +96,8 @@ public:
             " private_bytes=", static_cast<std::int64_t>(private_bytes),
             " local_texture_bytes=", static_cast<std::int64_t>(local_texture_bytes),
             " heap_allocated=", static_cast<std::int64_t>(heap_allocated), " heap_committed=", static_cast<std::int64_t>(heap_committed),
-            " heaps=", static_cast<std::int64_t>(heap_count), " godot_static=", static_bytes, " render_video=", video_bytes,
+            " heaps=", static_cast<std::int64_t>(heap_count), " game_heap_allocated=", static_cast<std::int64_t>(own.allocated),
+            " game_heap_committed=", static_cast<std::int64_t>(own.committed), " godot_static=", static_bytes, " render_video=", video_bytes,
             " render_texture=", texture_bytes, " render_buffer=", buffer_bytes, " unix_us=", static_cast<std::int64_t>(unix_us()));
     }
     void capture() {
@@ -105,6 +115,7 @@ public:
         texture_bytes_ = static_cast<std::uint64_t>(performance->get_monitor(godot::Performance::RENDER_TEXTURE_MEM_USED));
         buffer_bytes_ = static_cast<std::uint64_t>(performance->get_monitor(godot::Performance::RENDER_BUFFER_MEM_USED));
         capture_heaps();
+        game_heap_ = eawr::platform::game_heap::usage();
         if (auto* rendering = godot::RenderingServer::get_singleton()) {
             {
                 std::lock_guard lock(device_mutex_);
@@ -157,7 +168,10 @@ public:
         }
         output << ']';
         write_size_classes(output);
-        output << "}}";
+        // Our C++ memory when it comes from mimalloc: in none of the Windows heaps above.
+        output << "},\"game_heap\":{\"name\":\"" << eawr::platform::game_heap::name() << "\",\"valid\":" << (game_heap_.valid ? "true" : "false")
+            << ",\"allocated\":" << game_heap_.allocated << ",\"committed\":" << game_heap_.committed
+            << ",\"reserved\":" << game_heap_.reserved << "}}";
     }
     // Opt-in, once per run (the first-frame snapshot): bytes and counts of busy heap blocks by
     // floor(log2(block size)), per heap. Walks every block under the heap lock, so other threads
@@ -328,6 +342,7 @@ private:
     }
     std::uint64_t static_bytes_{}, video_bytes_{}, texture_bytes_{}, buffer_bytes_{}, unix_us_{};
     std::array<Heap, 128> heaps_{};
+    eawr::platform::game_heap::Usage game_heap_{};
     std::size_t heap_count_{}, heaps_captured_{};
     bool heap_summary_supported_{};
     bool engine_debug_{}, engine_editor_{}, extra_gpu_tracking_{};

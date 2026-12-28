@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -530,15 +531,21 @@ public:
     // separately. The atomic binder remains the independent fixture oracle.
     void enable_live_deltas(std::uint64_t perception_period = 300,
         std::shared_ptr<const sim::PartitionExecutor> read_workers = {}) noexcept {
+        drop_step_memo();
         bound().live_deltas_ = true; perception_period_ = std::max<std::uint64_t>(1, perception_period);
         read_workers_ = std::move(read_workers);
     }
     // A store that only answers lookups prepares no producer admission rows: no lookup reads them, and they are the
     // costly part of a large galaxy's bind.
     void prepare_lookups_only() noexcept { lookups_only_ = true; }
+    // The step memo: a repeated equation read of one player returns the first result while nothing it reads can have
+    // changed. Off, every read evaluates (the independent oracle for equality checks).
+    void enable_step_memo(bool enabled) noexcept { step_memo_enabled_ = enabled; drop_step_memo(); }
+    struct StepMemoWork { std::uint64_t hits{}, stored{}, rejected{}; };
+    [[nodiscard]] StepMemoWork step_memo_work() const;
     void set_perception_period(std::uint64_t frames) noexcept {
         const auto period = std::max<std::uint64_t>(1, frames);
-        if (period != perception_period_) { perception_period_ = period; bound().last_catalog_slice_.reset(); }
+        if (period != perception_period_) { perception_period_ = period; bound().last_catalog_slice_.reset(); drop_step_memo(); }
     }
     void set_producer_executor_supplier(std::function<const sim::PartitionExecutor*()> supplier) {
         producer_executor_ = std::move(supplier);
@@ -615,8 +622,9 @@ public:
     // nullopt: unavailable, which includes every value that depends on what this store has observed over a campaign.
     [[nodiscard]] std::optional<Real> script_lookup(tactical::PlayerId owner, std::optional<galactic::PlanetId>,
         const Lookup&, const std::vector<Binding>&) const;
+    [[nodiscard]] std::optional<Real> script_event_age(const Context&, std::optional<galactic::PlanetId>, const Lookup&) const;
     using TimelineReader = std::function<core::Result<int>()>;
-    void bind_timeline_reader(TimelineReader reader) { timeline_reader_ = std::move(reader); }
+    void bind_timeline_reader(TimelineReader reader) { timeline_reader_ = std::move(reader); drop_step_memo(); }
     [[nodiscard]] std::optional<Real> evaluate_with_timeline(const Engine&, std::string_view,
         tactical::PlayerId, const Target*, int) const;
     [[nodiscard]] Context goal_context(const PlayerAi&, const Target*) const override;
@@ -656,6 +664,9 @@ public:
     // WGA-493 project seam; retail publication cadence remains unqualified (#4786).
     [[nodiscard]] core::Result<void> publish_path_coefficients(const sim::PartitionExecutor&, bool force = false);
     [[nodiscard]] std::vector<std::string> take_path_coefficient_diagnostics();
+    // The names of the types whose offer was refused for a negative adjusted build time (WGEP-18) since the last take, each once
+    // per session. Which ones were already named is not saved, so the names must not reach anything saved or hashed.
+    [[nodiscard]] std::vector<std::string> take_refused_offers();
     [[nodiscard]] core::Result<void> publish_execution_route_generations(bool available, std::uint64_t revision,
         std::map<tactical::PlayerId, std::shared_ptr<const std::vector<GalacticExecutionRoute>>>);
     // #7457: a load restores the cache rows saved under the last bound publication, but the world itself starts from the
@@ -691,6 +702,10 @@ public:
     }
     [[nodiscard]] std::uint64_t producer_admission_preparations() const noexcept { return bound().admission_preparations_; }
     [[nodiscard]] std::uint64_t producer_demand_offer_checks() const noexcept;
+    // Test hook (#8542 step B): 1 checks every shared producer catalog against a whole rebuild, 2 forces sharing (negative control).
+    static void set_producer_share_check_for_test(int mode) noexcept;
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> producer_refresh_counts_for_test() noexcept; // shared, rebuilt
+    [[nodiscard]] static bool producer_inputs_equal_for_test(const galactic::GalacticSnapshot& now, const galactic::GalacticSnapshot& old) { return producer_inputs_equal(now, old); }
     [[nodiscard]] std::shared_ptr<const galactic_ai::WorldInput> copy_input() const;
     // Copied owning-service input, refreshed at the same completed boundary.
     [[nodiscard]] core::Result<void> bind_economy_runtime(std::shared_ptr<const GalacticEconomyRuntime>) const;
@@ -760,6 +775,42 @@ private:
     struct Evaluator;
     struct Shard;
     [[nodiscard]] bool refresh_economy_runtime() const;
+    [[nodiscard]] std::optional<Real> step_read(const Engine&, const Equation&, const Context&, AiRandom&) const;
+    // Every change of what an equation can read that no pointer in StepStamp shows calls this.
+    void drop_step_memo() const noexcept { step_memo_epoch_.fetch_add(1, std::memory_order_relaxed); }
+    // The ordered publication also lets go of what the players' stamps pinned.
+    void release_step_memos() const noexcept {
+        for (auto& [who, slice] : shards_) { static_cast<void>(who); slice.step_memo.values.clear(); slice.step_memo.stamp = {}; }
+    }
+    mutable std::atomic<std::uint64_t> step_memo_epoch_{};
+    bool step_memo_enabled_{true};
+    // What the memoized results were read from. The publications are pinned: a freed one's address can return.
+    struct StepStamp {
+        const BoundState* state{};
+        std::uint64_t frame{}, epoch{}, markup{};
+        std::shared_ptr<const galactic::GalacticSnapshot> snapshot;
+        std::shared_ptr<const GalacticConnectivity> connectivity;
+        std::shared_ptr<const GalacticEconomyRuntime> economy;
+        friend bool operator==(const StepStamp&, const StepStamp&) = default;
+    };
+    [[nodiscard]] StepStamp step_stamp() const;
+    // Everything the caller passes in: the equation, the other players of the context, the target and the random seed.
+    struct StepKey {
+        const Equation* equation{};
+        std::optional<tactical::PlayerId> enemy{}, human{};
+        std::optional<sim::EntityId> target{};
+        std::uint32_t seed{};
+        friend bool operator<(const StepKey& a, const StepKey& b) {
+            return std::tie(a.equation, a.enemy, a.human, a.target, a.seed) < std::tie(b.equation, b.enemy, b.human, b.target, b.seed);
+        }
+    };
+    struct StepValue { Real value{}; bool reads_markup{}; };
+    // Process-local, never saved or hashed. One per player, so no result crosses factions.
+    struct StepMemo {
+        StepStamp stamp;
+        std::map<StepKey, StepValue> values;
+        StepMemoWork work;
+    };
     struct PlanetRow {
         galactic::Planet planet;
         GalacticPlanetFacts facts;
@@ -853,9 +904,16 @@ private:
     struct BuildRow { tactical::PlayerId player{}; sim::EntityId producer{}; tactical::BuildOption option; galactic_ai::ProducerInput input; };
     struct PreparedProducerOffers;
     [[nodiscard]] core::Result<void> prepare_catalog_slice(const sim::PartitionExecutor&, std::uint64_t);
-    // inputs_unchanged: the caller proved the income inputs and planets equal to the retained catalog's source.
+    // inputs_unchanged: the caller proved the income inputs and planets equal to the retained catalog's source. Without it the refresh proves
+    // the job inputs equal by value itself (producer_inputs_equal).
     [[nodiscard]] core::Result<void> refresh_live_producers(
         std::shared_ptr<const galactic::GalacticSnapshot>, sim::EntityId, std::size_t, bool inputs_unchanged = false);
+    [[nodiscard]] core::Result<std::shared_ptr<PreparedProducerOffers>> build_producer_offers(
+        std::shared_ptr<const galactic::GalacticSnapshot>, sim::EntityId, std::size_t, bool inputs_unchanged, bool value_proof, bool force_share);
+    [[nodiscard]] static bool producer_inputs_equal(const galactic::GalacticSnapshot&, const galactic::GalacticSnapshot&);
+    [[nodiscard]] static const char* producer_offers_difference(const PreparedProducerOffers&, const PreparedProducerOffers&); // null when equal
+    static std::atomic<int> producer_share_check_;
+    static std::atomic<std::uint64_t> producer_refresh_shared_, producer_refresh_rebuilt_;
     [[nodiscard]] galactic_ai::ProducerInputs::Query producer_query() const;
     [[nodiscard]] static core::Result<std::vector<galactic_ai::ProducerInput>> read_producers(
         const PreparedProducerOffers&, std::uint32_t logical_fps, tactical::PlayerId,
@@ -867,6 +925,10 @@ private:
     };
     std::map<tactical::PlayerId, PathCoefficientMemo> path_coefficients_; // derived; rebuilt at initialization/load
     std::vector<std::string> path_coefficient_diagnostics_;
+    // Offers are prepared on worker threads; each refused type is named once per session. Never saved or hashed.
+    struct RefusedOffers { std::mutex mutex; std::set<tactical::TypeId> seen, pending; };
+    std::shared_ptr<RefusedOffers> refused_offers_ = std::make_shared<RefusedOffers>();
+    [[nodiscard]] static core::Result<std::uint64_t> offer_frames(const galactic::ProductionOffer&, RefusedOffers&);
     std::shared_ptr<const sim::PartitionExecutor> read_workers_;
     std::function<const sim::PartitionExecutor*()> producer_executor_;
     tactical::EconomyRules economy_;
@@ -977,6 +1039,8 @@ private:
         std::map<std::uint64_t, std::shared_ptr<const PerceptionToken>> late_tokens;
         core::RecordDigest records;
         std::uint64_t revision{}, movement_revision{}, movement_read_base{}, record_encodes{};
+        std::uint64_t writes{}; // moves with every saved row this shard adds or changes
+        StepMemo step_memo;
         bool refreshing_visibility{};
         ReadTrace* trace{}; // set only while a serial owner pass records its reads (trace_reads)
         // Positions in `cache` of the rows the deadline scan (force_rows) and the connectivity drop (first_connected)
@@ -1033,12 +1097,12 @@ private:
 
 class GalacticQueries final : public galactic_ai::Queries {
 public:
-    GalacticQueries(const Engine& manager, const GalacticWorld& world) : manager_(manager), world_(world) {}
+    GalacticQueries(Engine& manager, const GalacticWorld& world) : manager_(manager), world_(world) {}
     [[nodiscard]] std::shared_ptr<const galactic_ai::WorldInput> copy_world() const override { return world_.copy_input(); }
     [[nodiscard]] core::Result<Real> equation(std::string_view, const galactic_ai::QueryContext&) const override;
     [[nodiscard]] std::optional<galactic::PlanetId> containing_planet(sim::EntityId id) const override { return world_.containing_planet(id); }
 private:
-    const Engine& manager_;
+    Engine& manager_;
     const GalacticWorld& world_;
 };
 } // namespace eawr::script::foc::ai

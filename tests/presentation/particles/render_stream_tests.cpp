@@ -11,6 +11,8 @@
 // allocates nothing.
 namespace {
 std::atomic<std::size_t> global_allocations{0};
+std::atomic<bool> refuse_large_allocations{false};  // as if memory had run out, for 4 KiB and more
+std::atomic<int> allocations_to_refusal{0};  // counts allocations of 1 KiB and more down; the one that reaches 0 fails, once
 } // namespace
 
 // GCC flags free() in a replaced operator delete as mismatched with new, though the replaced new
@@ -21,6 +23,9 @@ std::atomic<std::size_t> global_allocations{0};
 #endif
 void* operator new(const std::size_t size) {
     global_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (size >= 4096 && refuse_large_allocations.load(std::memory_order_relaxed)) throw std::bad_alloc();
+    if (size >= 1024 && allocations_to_refusal.load(std::memory_order_relaxed) > 0
+        && allocations_to_refusal.fetch_sub(1, std::memory_order_relaxed) == 1) throw std::bad_alloc();
     if (void* const memory = std::malloc(size == 0 ? 1 : size)) return memory;
     throw std::bad_alloc();
 }
@@ -31,6 +36,138 @@ void operator delete(void* const memory, std::size_t) noexcept { std::free(memor
 #endif
 
 namespace particle_render_contracts {
+namespace {
+// Short-lived parents whose sparks live on: past the storage made for them, below the reserve.
+particles::SystemDefinition growing_system() {
+    auto parents = drawable_emitter();
+    parents.particles_per_interval = 10; parents.spawn_interval = 1; parents.stop_time = 0; parents.lifetime = 0.1F;
+    auto sparks = drawable_emitter();
+    sparks.creator_id = 40; sparks.parent_emitter = 0; sparks.bursting = true; sparks.particles_per_interval = 5;
+    sparks.spawn_interval = 0.05F; sparks.stop_time = 0.05F; sparks.lifetime = 10;
+    sparks.velocity.shape = particles::Shape::sphere; sparks.velocity.radius_max = 3;
+    particles::SystemDefinition system;
+    system.emitters = {parents, sparks};
+    return system;
+}
+}
+
+void test_growth_without_memory_turns_births_away() {
+    const auto system = growing_system();
+    particles::CpuSystem cpu(system, 3, particles::authored_request(system), std::nullopt, particles::ParticleStorage::needed);
+    std::size_t before = 0, dropped = 0, spawned = 0;
+    refuse_large_allocations = true;
+    for (int tick = 0; tick < 150; ++tick) dropped += cpu.advance(1.0F / 30.0F).dropped_at_capacity;
+    refuse_large_allocations = false;
+    before = cpu.particles().size();
+    expect(dropped > 0 && before > 0, "without memory a birth is turned away as at the full reserve");
+    for (int tick = 0; tick < 60; ++tick) {
+        const auto stats = cpu.advance(1.0F / 30.0F);
+        spawned += stats.spawned;
+        expect(stats.dropped_at_capacity == 0, "with memory again no birth is turned away");
+    }
+    expect(spawned > 0 && cpu.particles().size() > before, "the effect goes on");
+}
+
+// Every single allocation of every frame fails once, in the particles or in the draw buffers of any emitter. When only the
+// draw buffers failed, the frame shows the last complete picture (nothing, in the first frame) and the next one is right again.
+// The first frame also makes the buffers of the sparks, before there is one.
+void test_draw_growth_without_memory_keeps_the_last_frame() {
+    struct QuietBackend final : particles::RenderBackend {
+        std::uint64_t create_emitter(const particles::EmitterRenderPlan&) override { return ++next; }
+        void update_emitter(std::uint64_t, const particles::VertexStream&) override {}
+        void destroy_emitter(std::uint64_t) override {}
+        std::uint64_t next{};
+    };
+    constexpr std::size_t frames = 48;
+    struct Frame final { std::uint64_t hash{}; std::size_t particles{}, dropped{}, drawn{}; };
+    bool threw = false;
+    // Plays the effect; allocation `nth` of frame `at` fails. True when that frame had so many.
+    const auto play = [&](std::vector<Frame>& out, const std::size_t at, const int nth) {
+        QuietBackend backend;
+        particles::EffectRegistry registry(backend);
+        registry.set_storage(particles::ParticleStorage::needed);
+        const auto system = growing_system();
+        const auto handle = registry.spawn(system, 3, particles::authored_request(system)).value();
+        bool failed = false;
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            if (frame == at) allocations_to_refusal = nth;
+            try {
+                const auto stats = registry.advance(handle, 1.0F / 30.0F, test_camera());
+                if (frame == at) { failed = nth > 0 && allocations_to_refusal == 0; allocations_to_refusal = 0; }
+                out[frame] = {stats.value().hash, stats.value().particles, stats.value().advance.dropped_at_capacity, 0};
+                for (const auto& emitter : stats.value().emitters) out[frame].drawn += emitter.quads;
+            } catch (const std::bad_alloc&) {
+                allocations_to_refusal = 0;
+                threw = true;
+                return false;
+            }
+        }
+        return failed;
+    };
+    std::vector<Frame> right(frames), seen(frames);
+    static_cast<void>(play(right, frames, 0));
+    std::size_t draw_failures = 0, birth_failures = 0, first_frame = 0;
+    bool kept = true, recovered = true;
+    for (std::size_t frame = 0; frame + 1 < frames; ++frame) {
+        for (int nth = 1; play(seen, frame, nth); ++nth) {
+            if (seen[frame].dropped != right[frame].dropped) { ++birth_failures; continue; }
+            ++draw_failures;
+            if (frame == 0) ++first_frame;
+            kept = kept && seen[frame].particles == right[frame].particles
+                && (frame == 0 ? seen[0].drawn == 0 && right[0].drawn > 0 : seen[frame].hash == seen[frame - 1].hash);
+            recovered = recovered && seen[frame + 1].hash == right[frame + 1].hash;
+        }
+    }
+    expect(!threw, "a draw buffer that cannot grow does not throw out of the registry");
+    expect(first_frame > 1 && draw_failures > first_frame && birth_failures > 0, "both the particles and the draw buffers met a failed allocation");
+    expect(kept, "the frame without room shows the last complete one, whatever emitter lacked it");
+    expect(recovered, "the next frame shows what it would have shown");
+}
+
+void test_growth_stops_at_the_reserve() {
+    // The storage starts just below the reserve of 53 particles; half as much again would be past it.
+    const auto system = growing_system();
+    particles::CpuSystem full(system, 3, 53), needed(system, 3, 53, std::nullopt, particles::ParticleStorage::needed);
+    const auto before = needed.reserved_memory_bytes();
+    bool same = true;
+    for (int tick = 0; tick < 150; ++tick) {
+        const auto a = full.advance(1.0F / 30.0F), b = needed.advance(1.0F / 30.0F);
+        same = same && a.spawned == b.spawned && a.dropped_at_capacity == b.dropped_at_capacity
+            && full.particles().size() == needed.particles().size();
+    }
+    expect(same && needed.reserved_memory_bytes() > before, "the storage grew, and the births are the same");
+    expect(needed.reserved_memory_bytes() <= full.reserved_memory_bytes(), "growing storage never takes more than the full reserve");
+}
+
+void test_needed_storage_matches_full_on_workers(const std::function<const particles::StepExecutor*(std::size_t)>& pool) {
+    const auto play = [](const particles::ParticleStorage storage, const particles::StepExecutor* executor) {
+        RecordingBackend backend;
+        particles::EffectRegistry registry(backend);
+        registry.set_storage(storage);
+        registry.set_executor(executor);
+        std::vector<particles::EffectHandle> handles;
+        std::size_t reserved = 0;
+        for (std::uint32_t index = 0; index < 24; ++index) {
+            const auto system = index % 2 == 0 ? growing_system() : mixed_system();
+            handles.push_back(registry.spawn(system, 40 + index, particles::authored_request(system)).value());
+            reserved += registry.reserved_particles(handles.back());
+        }
+        std::vector<particles::EffectFrameStats> stats;
+        std::vector<std::uint64_t> script{reserved};
+        for (int frame = 0; frame < 120; ++frame) {
+            expect(bool(registry.advance_all(handles, 1.0F / 30.0F, test_camera(), stats))
+                && bool(registry.present_all(handles, test_camera())), "the storage batch runs");
+            for (const auto& entry : stats) script.insert(script.end(), {entry.hash, entry.particles, entry.advance.dropped_at_capacity});
+        }
+        script.insert(script.end(), backend.record.begin(), backend.record.end());
+        return script;
+    };
+    const auto full = play(particles::ParticleStorage::full, nullptr);
+    expect(full == play(particles::ParticleStorage::needed, nullptr), "both storages draw the same streams");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U})
+        expect(full == play(particles::ParticleStorage::needed, pool(workers)), "growing storage draws the same on 1, 2, 4 and 8 workers");
+}
+
 void test_corruption_actual_reservation_budget() {
     RecordingBackend backend;
     particles::EffectRegistry registry(backend);
@@ -612,6 +749,36 @@ void test_legacy_moving_kite() {
     }
 }
 
+// MD-10 (#12383): a kite that does not inherit motion measures its tail against birth speed + gravity + acceleration.
+// Without gravity a falling spray always drew the full authored tail and added about twice the light.
+void test_falling_kite_reference() {
+    auto camera = test_camera();
+    camera.right = {1, 0, 0}; camera.up = {0, 1, 0};
+    // Length of the drawn kite along x in half-widths, less its head (1) and unstretched tail (1).
+    const auto tail = [&](const float gravity, const float link, const float speed) {
+        LegacyEmitter spray;
+        spray.tail = true; spray.tail_size = 10; spray.velocity_x = 35; spray.gravity = gravity;
+        spray.parent_link_strength = link;
+        const auto loaded = particles::load_alo(legacy_system({spray}), "falling-kite.alo");
+        expect(bool(loaded), "MD-10: a kite with gravity parses");
+        if (!loaded) return -1.0F;
+        const auto plan = particles::plan_emitter(loaded.value().emitters.front(), 0);
+        particles::Particle particle;
+        particle.size = 1; particle.motion_velocity = {speed, 0, 0};
+        particles::VertexStream stream;
+        particles::build_stream(plan, std::span{&particle, 1}, camera, stream);
+        expect(stream.quads == 1, "MD-10: the kite is drawn for either sign of gravity");
+        return stream.quads == 1 ? stream.bounds_max.x - stream.bounds_min.x - 2.0F : -1.0F;
+    };
+    expect(close(tail(0, 0, 35), 10), "MD-10: without gravity the birth speed already gives the full tail");
+    expect(close(tail(105, 0, 35), 2.5F), "MD-10: gravity 105 on birth speed 35 leaves a quarter of the tail at birth");
+    expect(close(tail(105, 0, 70), 5), "MD-10: the tail grows with the speed of the fall");
+    expect(close(tail(105, 0, 140), 10) && close(tail(105, 0, 280), 10), "MD-10: the full tail is the limit");
+    expect(close(tail(-15, 0, 10), 5), "MD-10: upward gravity lowers the reference");
+    expect(close(tail(-208, 0, 10), 10), "MD-10: a reference below zero leaves the full tail");
+    expect(close(tail(105, 1, 100), 1), "MD-09: a kite that inherits motion ignores gravity in its reference");
+}
+
 void test_parent_link_rejection(){
     LegacyEmitter first;first.name="first";first.spawn_during_life=1;
     LegacyEmitter second;second.name="second";second.spawn_on_death=0;
@@ -626,6 +793,39 @@ void test_parent_link_rejection(){
     const auto mesh_cycle=particles::load_alo(legacy_system({first,second}),"mesh-cycle.alo");
     expect(!mesh_cycle&&mesh_cycle.error().code==particles::diagnostic_codes::structure,
         "mesh root precedence retains parent cycle rejection");
+}
+
+// PS-49: a child number that no emitter carries leaves that link empty; the rest of the file loads and draws.
+void test_unresolved_child_link(){
+    using Definition=particles::EmitterDefinition;
+    const auto emits=[](const particles::SystemDefinition& system,const std::size_t emitter){
+        particles::CpuSystem cpu(system,17,128);
+        static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));
+        static_cast<void>(cpu.advance(1.0F));
+        return std::any_of(cpu.particles().begin(),cpu.particles().end(),
+            [&](const particles::Particle& particle){return particle.emitter_index==emitter;});
+    };
+    // One past the end is what an emitter deleted from the middle of a file leaves behind.
+    for(const std::uint32_t missing:{2U,0x7fffffffU,0xfffffffeU})for(const bool death:{false,true}){
+        LegacyEmitter first;first.name="first";(death?first.spawn_on_death:first.spawn_during_life)=missing;
+        LegacyEmitter second;second.name="second";
+        const auto loaded=particles::load_alo(legacy_system({first,second}),"unresolved.alo");
+        expect(bool(loaded),"PS-49: a child number no emitter carries does not refuse the file");
+        if(!loaded)continue;
+        const auto& emitters=loaded.value().emitters;
+        expect(emitters.size()==2,"PS-49: every emitter of the file is kept");
+        for(std::size_t index=0;index<emitters.size();++index){
+            expect(emitters[index].parent_emitter==Definition::no_parent&&emitters[index].creator_id==34,
+                "PS-49: an unresolved link makes no emitter a child");
+            expect(emits(loaded.value(),index),"PS-49: both emitters spawn on their own");
+        }
+    }
+    LegacyEmitter parent;parent.name="parent";parent.spawn_during_life=1;parent.spawn_on_death=2;
+    LegacyEmitter trail;trail.name="trail";
+    const auto mixed=particles::load_alo(legacy_system({parent,trail}),"half-resolved.alo");
+    expect(mixed&&mixed.value().emitters[1].parent_emitter==0&&mixed.value().emitters[1].creator_id==39
+        &&!mixed.value().emitters[1].spawn_on_parent_death,
+        "PS-49: an unresolved death link leaves the trail link of the same emitter in place");
 }
 
 void test_plan_policy() {

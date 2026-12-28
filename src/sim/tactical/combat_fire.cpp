@@ -1,4 +1,5 @@
 #include "combat_algorithms.hpp"
+#include "rocket_internal.hpp"
 
 namespace eawr::sim::tactical {
 using detail::combat_detail::one_raw;
@@ -56,8 +57,20 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
                 "combat state does not match the type's weapons"));
         }
         domain_ = domain;
-        ship_target(domain);
-        point_object_turret_target(domain);
+        if (unit_.unpowered) {
+            // BP-01 (debug build, the turret service): without base power it drops its target on every service and leaves
+            // before the turret turns.
+            state_.attack_target = state_.handed_target = invalid_entity_id;
+            state_.attack_hardpoint = state_.handed_hardpoint = no_hardpoint;
+            state_.direct = false;
+            for (auto& weapon : state_.weapons) if (weapon.turret) {
+                weapon.turret->target = invalid_entity_id;
+                weapon.turret->ready = false;
+            }
+        } else {
+            ship_target(domain);
+            point_object_turret_target(domain);
+        }
         // OR-23: an ordered hardpoint lasts while the order's target stands and so does it; then
         // the unit goes back to picking the target's nearest hardpoint (OR-24). WSQ-65: a squadron
         // craft's held hardpoint lasts the same way.
@@ -89,14 +102,15 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
             service_weapon(slot);
             // HPT-02 / FS-12: weapon work reads the old pose; turret work commits the next one.
-            if (!profile_.weapons[slot].requires_manual_target && unit_.deployment_allows(profile_.weapons[slot]))
-                hardpoint_turret(slot);
+            if (!unit_.unpowered && !profile_.weapons[slot].requires_manual_target
+                && unit_.deployment_allows(profile_.weapons[slot])) hardpoint_turret(slot);
         }
         // FS-33/FC-61: the later turret turn adjusts only when object tracking is off.
         for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
             auto& turret = state_.weapons[slot].turret;
             // FC-60/61: a retained out-of-range target holds, without starting a rest timer.
-            if (turret && turret->target == invalid_entity_id) idle_object_turret(profile_.weapons[slot], *turret);
+            if (turret && !unit_.barrage_point && !unit_.unpowered && turret->target == invalid_entity_id)
+                idle_object_turret(profile_.weapons[slot], *turret);
         }
         if (error_) {
             return core::Result<CombatStep>::failure(std::move(*error_));
@@ -142,6 +156,9 @@ core::Result<CombatStep> UnitCombat::fire_planetary(const CombatUnit& target) {
 }
 
 const WeaponBonePose* UnitCombat::posed_bones(const std::uint32_t slot) const noexcept {
+    // WDP-07: a deployed land unit holds the last frame of its DEPLOY clip.
+    if (unit_.fire_form == CombatUnit::FireForm::deployed && slot < profile_.weapons.size() && profile_.weapons[slot].deployed)
+        return &*profile_.weapons[slot].deployed;
     if (!unit_.deploy_pose || unit_.profile == nullptr || !unit_.profile->deploy_poses) return nullptr;
     const auto* segment = deploy_pose_segment(*unit_.profile->deploy_poses, *unit_.deploy_pose, world_.frame);
     return segment != nullptr && slot < segment->weapons.size() ? &segment->weapons[slot] : nullptr;
@@ -302,11 +319,11 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         if (!aim && own_weapon) {
             // WWP-50: no hardpoint to aim at: a keyed draw over the target type's Target_Bones (at
             // their bind positions until animated poses exist), else the height-adjusted position
-            // (WWP-72). There is no range test in the choice; the reach test below is G-05's.
+            // (WWP-72). There is no range test in the choice (WWP-43).
             if (!target->profile->target_bones.empty()) {
-                const auto& bones = target->profile->target_bones;
-                const auto pick = random.uniform(0, static_cast<std::uint32_t>(bones.size() - 1));
-                aim = Aim{world_point(*target, bones[pick]), no_hardpoint};
+                const auto& aim_bones = target->profile->target_bones;
+                const auto pick = random.uniform(0, static_cast<std::uint32_t>(aim_bones.size() - 1));
+                aim = Aim{world_point(*target, aim_bones[pick]), no_hardpoint};
             } else {
                 auto point = target->position;
                 point.z = take(math::add(point.z, target->profile->ranged_target_z_adjust));
@@ -318,8 +335,15 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
             if (!aim) return false;
         }
         // W-05 / WWP-21: planar aim distance includes the target's loaded soft radius.
+        // LC-29: on land an object weapon has no range test of its own; its squad's reach admits the shot.
         const auto reach = take(math::add(this->fire_reach(weapon), target_soft_radius(world_.motion, *target)));
-        if ((!planetary_target || unit_.barrage_point) && !within_range(midpoint, aim->point, reach, RangeMetric::planar)) {
+        if (own_weapon && world_.squad_reach && !planetary_target) {
+            if (!in_squad_reach(*target, this->fire_reach(weapon), &weapon)) return false;
+        } else if (own_weapon && !planetary_target) {
+            // WWP-43, WDF-14/16: the targeting state admits the shot; the weapon tests no range to the craft it aims at.
+            // An object turret's readiness above already is that state.
+            if (!weapon.object_turret_required && !okay_to_attack(*held, this->fire_reach(weapon))) return false;
+        } else if ((!planetary_target || unit_.barrage_point) && !within_range(midpoint, aim->point, reach, RangeMetric::planar)) {
             return false;
         }
         // WWP-20: the inclusive lower bound uses the pre-lead aim point, without target-radius padding.
@@ -354,13 +378,23 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
             muzzle.y = coordinate(muzzle.y, other.y);
             muzzle.z = coordinate(muzzle.z, other.z);
         }
+        // WPJ-43: the arc is solved for the target's own height-adjusted position, before lead and scatter and before
+        // any of their draws. Without one the weapon does not fire.
+        std::optional<GrenadeLob> lob;
+        if (is_grenade(weapon)) {
+            lob = grenade_lob(*weapon.shot->flight, weapon.shot->speed, muzzle, adjusted_target(*target));
+            if (!lob) return false;
+        }
+        // WPJ-19: a bomb is released along its carrier's own facing, whatever its target; no cone refuses it.
+        const bool straight_ahead = facing_only
+            || (weapon.shot && weapon.shot->flight && weapon.shot->flight->kind == FlightKind::falling_bomb);
         // WWP-53: the object weapon's cone is tested at its muzzle; the range above stays the unit's.
         const auto cone_origin = muzzled ? muzzle : midpoint;
         // W-10, W-11: the shot leads the target; the weapon must point at the led point.
-        const auto led = facing_only ? std::optional{aim->point} : lead(weapon, *target, aim->point, muzzle);
+        const auto led = straight_ahead ? std::optional{aim->point} : lead(weapon, *target, aim->point, muzzle);
         if (!led) return false;
         math::Vec3 scattered{};
-        if (facing_only) {
+        if (straight_ahead) {
             scattered = *led; // OW-04: no intercept, inaccuracy draws or cone rejection.
         } else if (weapon.hardpoint == object_weapon) {
             // DG-24, W-09: the object weapon scatters by the spatial distance from its muzzle to
@@ -381,17 +415,18 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
                  : barrage ? fired_barrage_shot : firepower ? fired_maximum_firepower_shot : alternate ? fired_ability_shot : 0U) | (charged ? fired_charged_shot : 0U)});
         if (muzzled) events_.back().presentation_muzzle = static_cast<std::uint32_t>(muzzle_index);
         events_.back().facing_only = facing_only;
-        if (facing_only) {
+        if (straight_ahead) {
             events_.back().launch = take(math::normalize(take(math::transform_vector(unit_.transform,
                 math::Vec3{math::Fixed::from_raw(one_raw), {}, {}}))));
         }
-        // RFL-15: a ROCKET is created facing its firing bone's x axis (the muzzle bone, else the fire
+        // RFL-15: a ROCKET (on land an MPTL_ROCKET too) is created facing its firing bone's x axis (the muzzle bone, else the fire
         // bone, posed with its turret), else the unit's facing; the aim stays the scattered point.
-        if (weapon.shot && weapon.shot->flight && weapon.shot->flight->kind == FlightKind::rocket) {
+        if (weapon.shot && weapon.shot->flight && is_rocket(weapon.shot->flight->kind)) {
             math::Vec3 axis{math::Fixed::from_raw(one_raw), {}, {}};
             if (muzzled) {
-                if (muzzle_index < weapon.muzzle_axes.size() && weapon.muzzle_axes[muzzle_index] != math::Vec3{}) {
-                    axis = weapon.muzzle_axes[muzzle_index];
+                const auto& axes = bones && !bones->muzzle_axes.empty() ? bones->muzzle_axes : weapon.muzzle_axes;
+                if (muzzle_index < axes.size() && axes[muzzle_index] != math::Vec3{}) {
+                    axis = axes[muzzle_index];
                     if (state_.weapons[slot].turret) axis = object_turret_muzzle(weapon, *state_.weapons[slot].turret, axis, true);
                 }
             } else if (!host_origin && weapon.fire_axes) {
@@ -400,6 +435,17 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
                     axis = hardpoint_turret_position(weapon, *assignment, axis, true);
             }
             events_.back().launch = take(math::normalize(take(math::transform_vector(unit_.transform, axis))));
+        }
+        if (lob) {
+            // WPJ-43: yaw toward the scattered point, so scatter turns the shot but keeps its range. The launch carries the
+            // velocity over Max_Speed.
+            const auto x = take(math::subtract(scattered.x, muzzle.x)), y = take(math::subtract(scattered.y, muzzle.y));
+            const auto planar = take(math::length(math::Vec2{x, y}));
+            const auto share = take(math::divide(lob->speed, weapon.shot->speed));
+            const auto along = take(math::multiply(share, lob->cosine));
+            const auto part = [&](const math::Fixed side) { return take(math::multiply(take(math::divide(side, planar)), along)); };
+            events_.back().launch = planar.raw() == 0 ? math::Vec3{along, {}, take(math::multiply(share, lob->sine))}
+                : math::Vec3{part(x), part(y), take(math::multiply(share, lob->sine))};
         }
         // HPT-04: keep the last fired reference independently of the directed/opportunity target.
         if (!weapon.requires_manual_target && state_.weapons[slot].manual)
@@ -419,11 +465,26 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // W-06: a hardpoint spends its pulse with the shot; the object weapon only the first of a
         // burst, whose later pulses it spends before it tries them (W-06a, service_weapon).
         auto& state = state_.weapons[slot];
-        if (weapon.hardpoint != object_weapon || !burst_begun) {
-            spend_pulse(weapon, state, random);
-        }
+        if (weapon.hardpoint != object_weapon || !burst_begun) spend_pulse(weapon, state, random);
         return true;
     }
+
+bool UnitCombat::okay_to_attack(const CombatUnit& held, const math::Fixed distance) {
+    // A hardpoint the destination names is the point itself (AT-10): an ion shot's (AB-61), an order's, or the one the
+    // squadron's formation attacks (WSQ-41). Else the held object's own position and extent count: a squadron's container,
+    // whichever craft the shot resolves to.
+    const TargetHardpoint* hardpoint = nullptr;
+    if (unit_.ion_held && held.id == unit_.ion_target) hardpoint = standing_hardpoint(held, unit_.ion_target_hardpoint);
+    if (hardpoint == nullptr && state_.direct && held.id == state_.attack_target) {
+        hardpoint = standing_hardpoint(held, state_.attack_hardpoint);
+        if (hardpoint == nullptr) hardpoint = standing_hardpoint(held, unit_.formation_hardpoint);
+    }
+    const auto point = hardpoint != nullptr ? world_point(held, hardpoint->position) : held.position;
+    if (profile_.min_attack_distance.raw() > 0 && within_range(unit_.position, point,
+            math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar)) return false;
+    const auto reach = take(target_attack_distance(world_.motion, held, unit_.position, distance, hardpoint != nullptr));
+    return within_range(unit_.position, point, reach, RangeMetric::planar);
+}
 
 math::Fixed UnitCombat::fire_reach(const WeaponProfile& weapon) {
     if (weapon.hardpoint == object_weapon) {
@@ -516,6 +577,11 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
             --state.countdown;
             if (state.countdown != 0) return;
         }
+        // The turret's aim gate in attempt() decides each pulse separately.
+        // If the hull turns past lock, later pulses still spend their own
+        // intervals and recharge is drawn on the actual last pulse.
+        if (unit_.barrage_turning && !(unit_.barrage_pivot && weapon.hardpoint == object_weapon
+                && weapon.object_turret_required && weapon.object_turret)) return;
         CombatRandom random(world_.seed, world_.frame, unit_.id, slot);
         if (weapon.requires_manual_target) {
             if (!state.manual || state.manual->target == invalid_entity_id) return;

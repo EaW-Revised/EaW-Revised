@@ -11,6 +11,8 @@
 #include "eawr/sim/tactical/session.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -253,6 +255,142 @@ void test_static_layer() {
 [[nodiscard]] tactical::TrackedLeaf pad_leaf(const eawr::sim::EntityId id, const Vec2 centre) {
     return {id, centre, centre, {units(1), Fixed{}}, decimal("206.25"), decimal("206.25"), decimal("206.25"),
         tactical::collision_static};
+}
+
+[[nodiscard]] double real(const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(one); }
+
+// The corvette's move from rest at the origin, facing +X, past `statics`, searched exactly as FoC's tries go.
+[[nodiscard]] tactical::MotionState searched(const tactical::MotionTable& table, const std::vector<tactical::TrackedLeaf>& statics,
+    const Vec3 target, tactical::PathSearchStats& stats, const std::string& label) {
+    const auto world = empty_world(&statics);
+    auto footprint = *table.footprint(corvette_type);
+    footprint.asteroid_damage = true; // so that asteroid fields are in its way
+    stats = {};
+    const auto planned = tactical::plan_space_move(table, corvette(), footprint, world, 1, 0, at(0, 0, -20), Fixed{}, Fixed{},
+        target, &stats, tactical::PathSearchMode::exact);
+    expect(static_cast<bool>(planned), label + ": the search runs");
+    return planned ? planned.value() : tactical::MotionState{};
+}
+
+[[nodiscard]] Fixed fastest(const tactical::MotionState& state) {
+    Fixed result;
+    for (const auto& node : state.nodes) result = std::max(result, node.speed);
+    return result;
+}
+
+// Twenty-four overlapping circles closing a ring of 1000 units around a point on the x axis.
+[[nodiscard]] std::vector<tactical::TrackedLeaf> closed_ring(const std::int64_t x, const std::uint8_t collision) {
+    // cos and sin of 0, 15, ... degrees, times 1000.
+    constexpr std::array<std::int64_t, 7> quarter{1000, 966, 866, 707, 500, 259, 0};
+    std::vector<tactical::TrackedLeaf> ring;
+    for (std::size_t index = 0; index < 24; ++index) {
+        const auto step = index % 6;
+        const auto along = quarter[step];
+        const auto across = quarter[6 - step];
+        const std::array<Vec2, 4> turned{at2(x + along, across), at2(x - across, along), at2(x - along, -across), at2(x + across, -along)};
+        const auto centre = turned[index / 6];
+        ring.push_back({50 + index, centre, centre, {units(1), Fixed{}}, units(250), units(250), units(250), collision});
+    }
+    return ring;
+}
+
+// AV-17: the planning speed of a short move, from the rule by hand. With R = v / 1.5 degrees, v drops by tenths while the
+// target is nearer than v^2 / 0.06 + R: 250 units take three of them (3.72 x 0.9^3). At 60 the target also lies inside the
+// turn circle or behind the point where v is reached, and the two parts settle at 0.6517. 400 is past the rule's reach.
+void test_short_move_speed() {
+    const auto table = foc_table();
+    tactical::PathSearchStats stats;
+    for (const auto& [distance, speed] : {std::pair{400, 3.72}, std::pair{250, 2.71188}, std::pair{60, 0.65172}}) {
+        const auto plan = searched(table, {}, at(distance, 0, 0), stats, "AV-17");
+        expect(plan.kind == tactical::MotionKind::path && std::abs(real(fastest(plan)) - speed) < 1.0e-3,
+            "AV-17: a move of " + std::to_string(distance) + " units plans at " + std::to_string(real(fastest(plan))));
+    }
+    const auto behind = searched(table, {}, at(-200, 0, 0), stats, "AV-17");
+    expect(behind.kind == tactical::MotionKind::path && std::abs(real(fastest(behind)) - 2.44069) < 1.0e-3,
+        "AV-17: a target 200 units behind counts the run-up in front of it");
+}
+
+// AV-11: a ship at rest with a static object across its way first turns in place, by the first 10-degree probe whose ray is
+// clear; one with room ahead speeds up first.
+void test_emergency_turn() {
+    const auto table = foc_table();
+    tactical::PathSearchStats stats;
+    const auto blocked = searched(table, {pad_leaf(50, at2(400, 0))}, at(1200, 0, 0), stats, "AV-11");
+    expect(blocked.nodes.size() > 3 && stats.tries == 1, "AV-11: a blocked ship finds its way at the first try");
+    if (blocked.nodes.size() > 3) {
+        const auto& turned = blocked.nodes[1];
+        expect(turned.position.x == Fixed{} && turned.position.y == Fixed{} && turned.speed == Fixed{},
+            "AV-11: it turns where it stands");
+        expect(turned.yaw == units(-50) && near(turned.frame, decimal("33.3333"), one / 1000),
+            "AV-11: by five probes of 10 degrees at its rate of turn");
+        expect(blocked.nodes[2].yaw == units(-50) && near(blocked.nodes[2].speed, decimal("3.72"), 64),
+            "AV-11: and then speeds up along the clear ray");
+    }
+    const auto clear = searched(table, {pad_leaf(50, at2(800, 0))}, at(1800, 0, 0), stats, "AV-11");
+    expect(clear.nodes.size() > 1 && clear.nodes[1].yaw == Fixed{} && clear.nodes[1].position.x > Fixed{},
+        "AV-11: a ship with room ahead does not");
+}
+
+// AV-14: the retries. The third try takes one and a half times the arc and the forward step, and every later one half as
+// much again of the first; each may expand 1.7 times the last one's limit; the fifth heeds only static and moving
+// objects; the sixth plans at half speed.
+void test_retry_ladder() {
+    auto table = foc_table();
+    tactical::PathSearchStats stats;
+
+    // A target walled in by static objects fails every try, so each one runs to its expansion limit.
+    const auto walls = closed_ring(6000, tactical::collision_static);
+    table.avoidance->max_expansions = 100;
+    std::uint64_t before = 0;
+    for (const auto& [tries, limit] : {std::pair{1U, 100U}, std::pair{2U, 100U}, std::pair{3U, 170U}, std::pair{4U, 289U},
+             std::pair{5U, 491U}, std::pair{6U, 834U}}) {
+        table.avoidance->tries = tries;
+        const auto walled = searched(table, walls, at(6000, 0, 0), stats, "AV-14");
+        const auto spent = stats.expansions - before;
+        before = stats.expansions;
+        expect(walled.kind == tactical::MotionKind::none && stats.tries == tries, "AV-14: no try reaches a walled-in target");
+        // The limit is read between two parents, so a try may end a few children either side of it.
+        expect(spent + 10 >= limit && spent <= limit + 10,
+            "AV-14: try " + std::to_string(tries) + " expands to its limit, got " + std::to_string(spent));
+    }
+
+    // Asteroid fields around the target block four tries; the fifth ignores them and flies straight in, in forward
+    // steps of 2.5 times 300.
+    table = foc_table();
+    const auto through = searched(table, closed_ring(3000, tactical::collision_field), at(3000, 0, 0), stats, "AV-14");
+    expect(stats.tries == 5 && through.nodes.size() > 3, "AV-14: fields give way at the fifth try");
+    if (through.nodes.size() > 3) {
+        expect(near(through.nodes[2].position.x, decimal("865.32"), one / 100) && through.nodes[2].position.y == Fixed{}
+                && near(fastest(through), decimal("3.72"), 64) && through.nodes.back().position.x == units(3000),
+            "AV-14: with a longer forward step at full speed, onto the target");
+    }
+
+    // A search too small for its first five tries ends at the sixth: half speed, in arcs of three times 15 degrees.
+    table.avoidance->max_expansions = 8;
+    const auto slow = searched(table, {pad_leaf(50, at2(350, 0))}, at(900, 0, 0), stats, "AV-14");
+    expect(stats.tries == 6 && slow.nodes.size() > 3, "AV-14: the sixth try finds the way");
+    if (slow.nodes.size() > 3) {
+        expect(near(fastest(slow), decimal("1.86"), 64), "AV-14: at half speed");
+        expect(slow.nodes[2].yaw == units(45), "AV-14: in arcs of 45 degrees");
+    }
+
+    // From the fourth try on each one lowers its cost coefficient by 0.66, but a try weights its estimate by the one before
+    // it: the fourth still searches unweighted, the fifth by 1 / 0.66 below the distance cutoff.
+    table = foc_table();
+    const auto detour = [&](const std::uint32_t limit, const char* coefficient, const char* cutoff, const std::uint32_t tries) {
+        table.avoidance->max_expansions = limit;
+        table.avoidance->path_cost_coefficient = decimal(coefficient);
+        table.avoidance->failure_cutoff = decimal(cutoff);
+        const auto plan = searched(table, {pad_leaf(50, at2(350, 0))}, at(900, 0, 0), stats, "AV-14");
+        expect(stats.tries == tries && !plan.nodes.empty(), "AV-14: the detour is found at try " + std::to_string(tries));
+        return std::pair{plan.nodes.empty() ? Fixed{} : plan.nodes.back().frame, stats.expansions};
+    };
+    expect(detour(40, "0.66", "1.2", 4) == detour(40, "1", "1.2", 4), "AV-14: the fourth try is not weighted yet");
+    const auto even = detour(20, "1", "1.2", 5);
+    const auto weighted = detour(20, "0.66", "1.2", 5);
+    const auto short_cutoff = detour(20, "0.66", "0", 5);
+    expect(weighted.first > even.first, "AV-14: the fifth try's weighted estimate settles for a later arrival");
+    expect(short_cutoff != weighted, "AV-14: the weight holds only below the distance cutoff");
 }
 
 [[nodiscard]] bool within(const Vec2 value, const double x, const double y) {
@@ -1330,6 +1468,9 @@ void test_ion_storm_service() {
             const auto& instance = step.value().snapshot->instances().front();
             expect(instance.durability && instance.durability->shields == std::optional(units(100)),
                 "WHZ-30/32: storm contact and damage preserve the shield pool");
+            expect(instance.durability && instance.durability->shield_generator_online
+                && instance.durability->shields_online == !instance.in_ion_storm,
+                "CU-09: a storm takes the shield offline but not the generator the orders read");
             if (frame == 0) expect(!instance.in_ion_storm && instance.abilities.front().active,
                 "WHZ-30: DEFEND postpones the first shield service until the next frame");
             if (frame == 1) expect(instance.in_ion_storm && instance.abilities.front().active && !instance.abilities.front().ready,
@@ -1541,6 +1682,9 @@ int main(const int argc, char** argv) {
     test_collision();
     test_open_space();
     test_static_layer();
+    test_short_move_speed();
+    test_emergency_turn();
+    test_retry_ladder();
     test_nearest_open();
     test_map_edge();
     test_session();

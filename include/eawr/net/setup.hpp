@@ -142,6 +142,8 @@ public:
     [[nodiscard]] core::Result<void> receive_offer(Received received);
     [[nodiscard]] core::Result<SetupResult> take_result();
     [[nodiscard]] core::Result<void> cancel();
+    [[nodiscard]] core::Result<void> expire_load();
+    [[nodiscard]] bool accepted(PeerIndex peer) const;
     [[nodiscard]] core::Result<void> accept();
     [[nodiscard]] core::Result<void> start(); // Host request; sent after every seat accepts.
     void erase_reconnect_credentials() noexcept; // Terminal owner, including a failed barrier.

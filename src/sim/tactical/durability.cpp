@@ -93,9 +93,9 @@ core::Result<std::uint32_t> heal_health(const DurabilityProfile& profile, Durabi
     }
     auto& health = picked == hull_target ? state.hull : state.hardpoints[picked];
     const auto maximum = picked == hull_target ? profile.max_hull : profile.hardpoints[picked].max_health;
+    // The share is clamped to the missing health below, so one beyond int64 counts as the whole maximum.
     const auto increment = math::multiply(maximum, percent);
-    if (!increment) return core::Result<std::uint32_t>::failure(increment.error());
-    const auto flat = math::add(increment.value(), amount);
+    const auto flat = math::add(increment ? increment.value() : maximum, amount);
     if (!flat) return core::Result<std::uint32_t>::failure(flat.error());
     // Clamp before adding so a very large authored increment cannot overflow health.
     health = math::Fixed::from_raw(health.raw() + std::min(std::max<std::int64_t>(flat.value().raw(), 0),
@@ -124,6 +124,7 @@ namespace wide = math::detail;
 }
 
 constexpr std::int64_t health_limit_raw = max_durability_health * math::Fixed::scale;
+constexpr std::int64_t hull_limit_raw = max_hull_health * math::Fixed::scale;
 constexpr auto scale = static_cast<std::uint64_t>(math::Fixed::scale);
 
 // A nonnegative exact integer of at most 192 bits; overflow is sticky.
@@ -162,17 +163,33 @@ struct Exact {
     return wide::rounded_divide_to_raw({numerator.value, false}, denominator.value, raw);
 }
 
+// value x factor / denominator with the same single rounding, for value < denominator < 2^160: long division by
+// 32 bits of the factor at a time, for a product beyond 192 bits.
+[[nodiscard]] bool split_quotient(const Exact& value, const std::int64_t factor, const Exact& denominator,
+    std::int64_t& raw) noexcept {
+    const auto high = times(value, factor >> 32);
+    if (high.overflow || denominator.overflow || denominator.value.is_zero()) return false;
+    wide::UInt192 upper{};
+    Exact rest;
+    wide::divide(high.value, denominator.value, upper, rest.value);
+    std::int64_t lower{};
+    if (!quotient(plus(times(rest, std::int64_t{1} << 32), times(value, factor & 0xffffffff)), denominator, lower)) return false;
+    // value < denominator keeps the upper digits below 2^31; they are even in the sum, so the tie rule is unchanged.
+    raw = static_cast<std::int64_t>(upper.limb[0] << 32) + lower;
+    return true;
+}
+
 [[nodiscard]] core::Diagnostic overflow(const char* rule) {
     return detail::diagnostic(diagnostic_codes::resource_limit,
         std::string("durability rule ") + rule + " exceeds the exact arithmetic range");
 }
 
-[[nodiscard]] bool within_health(const math::Fixed value) noexcept {
-    return value.raw() > 0 && value.raw() <= health_limit_raw;
+[[nodiscard]] bool within_hull(const math::Fixed value) noexcept {
+    return value.raw() > 0 && value.raw() <= hull_limit_raw;
 }
 
 [[nodiscard]] bool within_hardpoint_health(const math::Fixed value) noexcept {
-    return value.raw() == 0 || within_health(value); // HD-06: zero starts destroyed.
+    return value.raw() >= 0 && value.raw() <= health_limit_raw; // HD-06: zero starts destroyed.
 }
 
 // Sums of maximum (T) and current (S) health over the destroyable hardpoints.
@@ -226,14 +243,14 @@ const DifficultyScale* DurabilityTable::difficulty_of(const PlayerId player) con
 core::Result<DurabilityProfile> scale_profile(const DurabilityProfile& profile, const DifficultyScale& factors) {
     using Result = core::Result<DurabilityProfile>;
     auto scaled = profile;
-    const auto bounded_product = [](math::Fixed value, math::Fixed factor, std::int64_t minimum) {
+    const auto bounded_product = [](math::Fixed value, math::Fixed factor, std::int64_t minimum, std::int64_t limit) {
         auto product = math::multiply(value, factor);
-        if (!product) return math::Fixed::from_raw((value.raw() < 0) != (factor.raw() < 0) ? minimum : health_limit_raw);
-        return math::Fixed::from_raw(std::clamp(product.value().raw(), minimum, health_limit_raw));
+        if (!product) return math::Fixed::from_raw((value.raw() < 0) != (factor.raw() < 0) ? minimum : limit);
+        return math::Fixed::from_raw(std::clamp(product.value().raw(), minimum, limit));
     };
-    scaled.max_hull = bounded_product(profile.max_hull, factors.health, 1);
+    scaled.max_hull = bounded_product(profile.max_hull, factors.health, 1, hull_limit_raw);
     for (auto& hardpoint : scaled.hardpoints) {
-        if (hardpoint.destroyable) hardpoint.max_health = bounded_product(hardpoint.max_health, factors.health, 0);
+        if (hardpoint.destroyable) hardpoint.max_health = bounded_product(hardpoint.max_health, factors.health, 0, health_limit_raw);
     }
     if (profile.max_shields.raw() > 0) {
         const auto shields = math::multiply(profile.max_shields, factors.shield);
@@ -299,8 +316,8 @@ void normalize_durability(DurabilityTable& table, core::LoadNoteBuffer& notes) {
     for (auto& profile : table.profiles) {
         const auto type_name = "type#" + std::to_string(profile.type_id);
         const auto context = "durability profile of type " + type_name;
-        clamp(profile.max_hull, 1, health_limit_raw, "Tactical_Health",
-              context + ": hull must be in (0, " + std::to_string(max_durability_health) + "]");
+        clamp(profile.max_hull, 1, hull_limit_raw, "Tactical_Health",
+              context + ": hull must be in (0, " + std::to_string(max_hull_health) + "]");
         if (profile.max_speed)
             clamp(*profile.max_speed, 0, health_limit_raw, "Max_Speed",
                   context + ": maximum speed must be in [0, " + std::to_string(max_durability_health) + "]");
@@ -351,9 +368,9 @@ void normalize_durability(DurabilityTable& table, core::LoadNoteBuffer& notes) {
         clamp(entry.shield, 0, limit, "difficulty shield", message);
         clamp(entry.damage, 0, limit, "difficulty damage", message);
         for (const auto& profile : table.profiles) {
-            const auto inspect = [&](math::Fixed value, std::int64_t minimum, const char* tag) {
+            const auto inspect = [&](math::Fixed value, std::int64_t minimum, std::int64_t limit, const char* tag) {
                 const auto product = math::multiply(value, entry.health);
-                if (product && product.value().raw() >= minimum && product.value().raw() <= health_limit_raw) return;
+                if (product && product.value().raw() >= minimum && product.value().raw() <= limit) return;
                 core::LoadNote note;
                 note.code = "EAWR-LOAD-0103";
                 const auto key = std::to_string(entry.player) + ":" + std::to_string(profile.type_id) + ":" + tag;
@@ -366,17 +383,17 @@ void normalize_durability(DurabilityTable& table, core::LoadNoteBuffer& notes) {
                 note.authored_value = fixed_decimal(value);
                 note.action = core::LoadAction::clamped;
                 const auto effective =
-                    product ? std::clamp(product.value().raw(), minimum, health_limit_raw) : health_limit_raw;
+                    product ? std::clamp(product.value().raw(), minimum, limit) : limit;
                 note.effective_value = fixed_decimal(math::Fixed::from_raw(effective));
                 note.diagnostic_code = "EAWR-SIM-0305";
                 note.message = "difficulty scale of player " + std::to_string(entry.player) +
                                ": scaled health outside supported range";
                 notes.append(std::move(note));
             };
-            inspect(profile.max_hull, 1, "Tactical_Health");
+            inspect(profile.max_hull, 1, hull_limit_raw, "Tactical_Health");
             for (const auto& hp : profile.hardpoints)
                 if (hp.destroyable)
-                    inspect(hp.max_health, 0, "Health");
+                    inspect(hp.max_health, 0, health_limit_raw, "Health");
         }
     }
     normalize_damage(table, notes);
@@ -401,8 +418,8 @@ core::Result<void> validate_durability(const DurabilityTable& table) {
         if (index != 0 && profile.type_id <= table.profiles[index - 1].type_id) {
             return invalid("durability type IDs must strictly increase at index " + std::to_string(index));
         }
-        if (!within_health(profile.max_hull)) {
-            return invalid(context + ": hull must be in (0, " + std::to_string(max_durability_health) + "]");
+        if (!within_hull(profile.max_hull)) {
+            return invalid(context + ": hull must be in (0, " + std::to_string(max_hull_health) + "]");
         }
         if (profile.max_speed && (profile.max_speed->raw() < 0 || profile.max_speed->raw() > health_limit_raw)) {
             return invalid(context + ": maximum speed must be in [0, " + std::to_string(max_durability_health) + "]");
@@ -440,9 +457,9 @@ core::Result<void> validate_durability(const DurabilityTable& table) {
         for (const auto& profile : table.profiles) {
             const auto scaled = scale_profile(profile, entry);
             if (!scaled) return invalid(context + ": " + scaled.error().message);
-            if (!within_health(scaled.value().max_hull)) {
+            if (!within_hull(scaled.value().max_hull)) {
                 return invalid(context + ": the scaled hull of type " + std::to_string(profile.type_id)
-                    + " must be in (0, " + std::to_string(max_durability_health) + "]");
+                    + " must be in (0, " + std::to_string(max_hull_health) + "]");
             }
             for (const auto& hardpoint : scaled.value().hardpoints) {
                 if (hardpoint.destroyable && !within_hardpoint_health(hardpoint.max_health)) {
@@ -611,12 +628,14 @@ core::Result<ServiceOutcome> service_durability(
 
     // HS-02: the hull may not exceed min(1, S / T + C) of its maximum.
     if (profile.destroyed_with_hardpoints) {
-        std::int64_t cap{};
+        // A share of 1 or more is the whole maximum, whatever its size.
+        std::int64_t cap = m;
         const auto numerator = plus(times(times(exact(s), m), k), times(times(exact(c), m), t));
-        if (!quotient(numerator, times(exact(t), k), cap)) {
+        const auto whole = times(times(exact(t), m), k);
+        if (numerator.overflow || whole.overflow
+            || (wide::compare(numerator.value, whole.value) < 0 && !quotient(numerator, times(exact(t), k), cap))) {
             return core::Result<ServiceOutcome>::failure(overflow("HS-02"));
         }
-        cap = std::min(cap, m);
         if (state.hull.raw() > cap) {
             state.hull = math::Fixed::from_raw(cap);
             if (cap == 0) {
@@ -648,7 +667,9 @@ core::Result<ServiceOutcome> service_durability(
             continue;
         }
         std::int64_t loss{};
-        if (!quotient(times(excess, before[index].raw()), denominator, loss)) {
+        const auto product = times(excess, before[index].raw());
+        if (product.overflow ? !split_quotient(excess, before[index].raw(), denominator, loss)
+                             : !quotient(product, denominator, loss)) {
             return core::Result<ServiceOutcome>::failure(overflow("HS-04"));
         }
         if (loss <= 0) {
@@ -716,8 +737,10 @@ core::Result<RepairOutcome> repair_frame(
 
 std::vector<std::vector<PlayerId>> reserve_hardpoint_repairs(
     const DurabilityProfile& profile, const DurabilityState& state, const std::span<RepairBudget> budgets) {
-    std::vector<std::vector<PlayerId>> paid(state.repairing_players.size());
-    for (std::size_t slot = 0; slot < state.repairing_players.size(); ++slot) {
+    // #12485: rows past the hardpoints, which only a malformed state has, are never serviced.
+    const auto slots = std::min({state.repairing_players.size(), state.hardpoints.size(), profile.hardpoints.size()});
+    std::vector<std::vector<PlayerId>> paid(slots);
+    for (std::size_t slot = 0; slot < slots; ++slot) {
         const auto& authored = profile.hardpoints[slot];
         auto health = state.hardpoints[slot].raw();
         if (health <= 0 || !authored.destroyable || health >= authored.max_health.raw()) continue;

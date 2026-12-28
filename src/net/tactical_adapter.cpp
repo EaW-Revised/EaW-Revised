@@ -84,7 +84,7 @@ TacticalSessionAdapter::TacticalSessionAdapter(tactical::TacticalSession session
     : session_(std::move(session)), executor_(&executor), bindings_(std::move(bindings)) {}
 std::uint64_t TacticalSessionAdapter::completed_tick() const { return session_.completed_tick(); }
 std::string TacticalSessionAdapter::state_hash() const { return session_.state_sha256(); }
-Bytes TacticalSessionAdapter::canonical_state() const { return session_.canonical_state_bytes(); }
+Bytes TacticalSessionAdapter::canonical_state() const { return session_.canonical_state_bytes(*executor_); }
 const tactical::SeatBinding* TacticalSessionAdapter::binding(sim::SeatId seat) const {
     const auto found = std::find_if(bindings_.begin(), bindings_.end(), [&](const auto& value) { return value.seat == seat; });
     return found == bindings_.end() ? nullptr : &*found;
@@ -106,8 +106,11 @@ core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> ca
         decoded.push_back(std::move(command).value());
     }
     routed_.clear();
+    const auto share = sim::seat_order_share(tactical::max_commands, bindings_.size());
     for (const auto& command : decoded) {
         const auto* bound = binding(command.key.seat);
+        // #12483: past its own share only this seat's orders are dropped, on every peer alike. Its quit always counts.
+        if (command.key.sequence >= share && !std::holds_alternative<tactical::QuitPayload>(command.payload)) continue;
         if (std::holds_alternative<tactical::QuitPayload>(command.payload)) {
             // LAN-8B: leaving a shared owner removes this controller. The existing
             // faction departure policy applies only when its final controller leaves.
@@ -123,7 +126,8 @@ core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> ca
         auto admitted = session_.submit_human(*bound, command, faction_sequences_[bound->player]++);
         if (!admitted) {
             // A console command the battle refuses is dropped, on every peer alike: it never ends the session.
-            if (command.debug) continue;
+            // Neither does an order past the battle's order limit (#12483).
+            if (command.debug || admitted.error().code == tactical::diagnostic_codes::resource_limit) continue;
             return refused<void>(session_errors::simulation, admitted.error().message);
         }
         routed_.push_back(std::move(admitted).value().command);
@@ -138,6 +142,7 @@ core::Result<Bytes> TacticalSessionAdapter::canonical_input() const {
     const auto tick = session_.completed_tick();
     std::erase_if(replay.commands, [tick](const auto& command) { return command.key.tick + 1 != tick; });
     std::erase_if(replay.object_turns, [tick](const auto& command) { return command.tick + 1 != tick; });
+    replay.searched_ticks.clear(); // SAE-10: every peer runs the AI searches itself
     if (replay.commands.empty() && replay.object_turns.empty()) return core::Result<Bytes>::success({});
     return tactical::write_replay(replay);
 }

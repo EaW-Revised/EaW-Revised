@@ -22,6 +22,9 @@ inline std::optional<FleetCellCoordinate> fleet_cell_coordinate(std::string_view
                                (digits[2] - '0') * 10 + digits[3] - '0'};
 }
 
+// WGUI-73: a list picture of at least this many pixels spans two cells on that axis.
+inline constexpr float double_cell_pixels = 52.0F;
+
 struct FleetCellIcon final {
     float width{};
     float height{};
@@ -62,8 +65,8 @@ inline FleetCellLayout fleet_cell_layout(std::span<const std::optional<FleetCell
         };
         const auto admit = [&](std::size_t group, std::size_t cell) {
             if (cell >= cells.size() || out.owners[cell]) return false;
-            const bool wide = double_cells && icons[group].width >= 52.0F;
-            const bool high = double_cells && icons[group].height >= 52.0F;
+            const bool wide = double_cells && icons[group].width >= double_cell_pixels;
+            const bool high = double_cells && icons[group].height >= double_cell_pixels;
             std::array<std::optional<std::size_t>, 4> footprint{cell, std::nullopt, std::nullopt, std::nullopt};
             if (wide) footprint[1] = neighbour(cell, 0, 1);
             if (high) footprint[2] = neighbour(cell, 1, 0);

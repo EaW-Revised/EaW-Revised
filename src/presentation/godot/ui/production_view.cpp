@@ -1,6 +1,7 @@
 #include "eawr/core/json_text.hpp"
 #include "production_view.hpp"
 #include "production_allocation.hpp"
+#include "eawr/platform/game_heap.hpp"
 
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
@@ -18,19 +19,18 @@
 #include <cmath>
 #include <sstream>
 #include <utility>
-#include <cstdlib>
 #include <new>
 
+// The C++ allocation functions of the whole viewer library.
 void* operator new(const std::size_t size) {
     if (auto* counter = eawr::presentation::godot_backend::production_allocation::counter) ++*counter;
-    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
-    throw std::bad_alloc();
+    return eawr::platform::game_heap::take(size);
 }
 void* operator new[](const std::size_t size) { return ::operator new(size); }
-void operator delete(void* memory) noexcept { std::free(memory); }
-void operator delete[](void* memory) noexcept { std::free(memory); }
-void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete(void* memory) noexcept { eawr::platform::game_heap::give(memory); }
+void operator delete[](void* memory) noexcept { eawr::platform::game_heap::give(memory); }
+void operator delete(void* memory, std::size_t) noexcept { eawr::platform::game_heap::give(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { eawr::platform::game_heap::give(memory); }
 
 using namespace godot;
 
@@ -117,8 +117,10 @@ void EawrProductionPanel::setup(Setup setup) {
         // Keep the original ordering: base button, additive overlays, then text children.
         button_item_ = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(button_item_, get_canvas_item());
+        rendering->canvas_item_set_draw_index(button_item_, -2); // the texts are at 0; equal indices have no order (HCB-09a)
         additive_item_ = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(additive_item_, get_canvas_item());
+        rendering->canvas_item_set_draw_index(additive_item_, -1);
         Ref<CanvasItemMaterial> material;
         material.instantiate();
         material->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
@@ -406,20 +408,19 @@ void EawrProductionPanel::_gui_input(const Ref<InputEvent>& event) {
     }
 }
 
-void EawrProductionPanel::draw_text(KitText& text, const String& value, const Rect2& box, const HorizontalAlignment align,
-                                    const data::ui::Rgba8& rgba, const std::int32_t points, const bool outline,
-                                    const bool emboss, const bool close) {
+void EawrProductionPanel::draw_text(KitText& text, const TextFont& font, const String& value, const Rect2& box,
+                                    const HorizontalAlignment align, const data::ui::Rgba8& rgba, const std::int32_t points,
+                                    const bool outline, const bool emboss) {
     if (!setup_.space || !setup_.placement) return;
     const model::FontPixels pixels = model::font_pixels({points, false, 1.0}, model::font_screen_height(setup_.space()));
     KitTextStyle style;
-    style.font = close && setup_.close_font.is_valid() ? setup_.close_font : setup_.font;
+    style.font = font.font;
     style.size = pixels.glyph_height;
     style.top = style.bottom = colour(rgba);
     style.outline = outline;
     style.emboss = emboss;
-    const auto& cell_lookup = close && setup_.close_cell ? setup_.close_cell : setup_.cell;
-    if (cell_lookup) {
-        const model::TextCell cell = cell_lookup(pixels.glyph_height);
+    if (font.cell) {
+        const model::TextCell cell = font.cell(pixels.glyph_height);
         style.cell_ascent = cell.ascent;
         style.cell_descent = cell.descent;
     }
@@ -436,7 +437,7 @@ void EawrProductionPanel::update_text() {
         String value;
         if (queued != view_.queue.end() && queued->percent && look.text) value = String(queued->percent->c_str());
         const assets::Vec2f at{look.button.origin.x + look.text_offset.x, look.button.origin.y + look.text_offset.y};
-        draw_text(*queue_texts_[component], value, screen({at.x - 25.0F, at.y - 6.0F, 50.0F, 12.0F}),
+        draw_text(*queue_texts_[component], setup_.queue_fonts[component], value, screen({at.x - 25.0F, at.y - 6.0F, 50.0F, 12.0F}),
                   HORIZONTAL_ALIGNMENT_CENTER, look.colour, look.point_size, look.outline);
     }
     // PU-65: the whole credits, right-justified at the bone plus Text_Offset.
@@ -462,9 +463,9 @@ void EawrProductionPanel::update_text() {
             auto box = close_rect();
             box.x += label.text_offset.x;
             box.y += label.text_offset.y;
-            draw_text(close_text_, pane_open_ ? String(pane.close_label.c_str()) : String(), pane_screen(box),
+            draw_text(close_text_, setup_.close_font, pane_open_ ? String(pane.close_label.c_str()) : String(), pane_screen(box),
                       HORIZONTAL_ALIGNMENT_CENTER, label.text.colour, label.text.point_size,
-                      label.text.outline, label.text.emboss, true);
+                      label.text.outline, label.text.emboss);
         }
         for (std::size_t slot = 0; slot < pane.slots.size(); ++slot) {
             const auto shown = std::find_if(view_.pool.begin(), view_.pool.end(),
@@ -474,7 +475,7 @@ void EawrProductionPanel::update_text() {
             const auto& look = pane.slots[slot];
             const assets::Vec2f at{look.origin.x + pane.slot_text_offset.x, look.origin.y + pane.slot_text_offset.y};
             const model::PixelRect box = model::shell_to_screen({at.x - 20.0F, at.y - 6.0F, 40.0F, 12.0F}, pane_placement());
-            draw_text(*pool_texts_[slot], value, rect2(box), HORIZONTAL_ALIGNMENT_CENTER, pane.slot_colour,
+            draw_text(*pool_texts_[slot], setup_.pool_font, value, rect2(box), HORIZONTAL_ALIGNMENT_CENTER, pane.slot_colour,
                       pane.slot_point_size, true);
         }
         if (pane.population) {
@@ -483,11 +484,11 @@ void EawrProductionPanel::update_text() {
             const float x = look.text.rect.x + look.text.rect.width + look.text_offset.x;
             const float y = look.text.rect.y + look.text.rect.height / 2.0F + look.text_offset.y;
             if (!value.is_empty()) pane_population_rect_ = pane_screen({x, y - 6.0F, 60.0F, 12.0F});
-            draw_text(population_text_, value, pane_population_rect_,
+            draw_text(population_text_, setup_.pane_population_font, value, pane_population_rect_,
                       HORIZONTAL_ALIGNMENT_LEFT, look.text.colour, look.text.point_size, look.text.outline);
             // #7190: a refused drop names its reason under the population, while the pane is open.
             const String refusal = pane_open_ ? String::utf8(view_.refusal.c_str()) : String();
-            draw_text(refusal_text_, refusal, rect2(model::shell_to_screen({x - 40.0F, y + 8.0F, 220.0F, 12.0F}, pane_placement())),
+            draw_text(refusal_text_, setup_.pane_population_font, refusal, rect2(model::shell_to_screen({x - 40.0F, y + 8.0F, 220.0F, 12.0F}, pane_placement())),
                       HORIZONTAL_ALIGNMENT_LEFT, look.text.colour, look.text.point_size, look.text.outline);
         } else if (setup_.land_population_header && pane.slots.size() >= model::pool_columns) {
             const auto& first = pane.slots.front().rect;
@@ -496,10 +497,14 @@ void EawrProductionPanel::update_text() {
             const String value = pane_open_ ? String(view_.population.c_str()) : String();
             if (!value.is_empty())
                 pane_population_rect_ = pane_screen({first.x, top, last.x + last.width - first.x, 14.0F});
-            draw_text(population_text_, value, pane_population_rect_, HORIZONTAL_ALIGNMENT_CENTER,
+            draw_text(population_text_, setup_.pool_font, value, pane_population_rect_, HORIZONTAL_ALIGNMENT_CENTER,
                       pane.slot_colour, pane.slot_point_size, true);
         }
     }
+}
+
+bool EawrProductionPanel::pane_scrolls() const {
+    return setup_.pane && std::ranges::any_of(setup_.pane->meshes[view_.rows], &model::HudShellMesh::scrolls);
 }
 
 void EawrProductionPanel::_notification(const int what) {
@@ -517,6 +522,12 @@ void EawrProductionPanel::_notification(const int what) {
     }
     if (what != NOTIFICATION_PROCESS || !setup_.placement) return;
     if (allocation_probe_) queue_redraw();
+    if (pane_open_ && pane_scrolls()) {
+        // HCB-M1, HCB-M4: a scrolled UV leaves 0..1, so the panel repeats its textures while such art is shown.
+        effect_time_ = model::advance_shell_effect_time(effect_time_, get_process_delta_time());
+        set_texture_repeat(TEXTURE_REPEAT_ENABLED);
+        queue_redraw();
+    }
     const Vector2 size = get_size();
     if (size != laid_out_) {
         laid_out_ = size;
@@ -695,7 +706,8 @@ void EawrProductionPanel::_draw() {
             for (const auto& vertex : triangle.vertices) {
                 const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
                 points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
-                uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
+                const auto uv = model::scrolled_shell_uv(vertex.uv, mesh.uv_scroll_rate, effect_time_);
+                uvs.push_back(Vector2(uv.x, uv.y));
                 colours.push_back(Color(1, 1, 1, 1));
             }
             draw_polygon(points, colours, uvs, texture);

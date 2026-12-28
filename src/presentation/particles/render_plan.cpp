@@ -102,7 +102,8 @@ EmitterRenderPlan plan_emitter(const EmitterDefinition& emitter, const std::size
         maximum = {velocity.cylinder_radius, 0,
                    std::max(std::fabs(velocity.cylinder_height_min), std::fabs(velocity.cylinder_height_max))};
     }
-    plan.kite_speed_limit = length(maximum) + length(emitter.acceleration);
+    // MD-10: gravity counts as authored, with its sign, so a falling kite reaches its full tail only near this speed.
+    plan.kite_speed_limit = length(maximum) + emitter.gravity + length(emitter.acceleration);
     plan.depth_test = !emitter.disable_depth_test;
     plan.triangles = emitter.primitive_mode == 0;
     plan.sort_particles = emitter.depth_sort && plan.depth_test
@@ -131,6 +132,7 @@ EmitterRenderPlan plan_emitter(const EmitterDefinition& emitter, const std::size
     // PS-54: heat is a phase, not a geometry; kite and XY-plane flags keep their geometry under it.
     plan.kite_geometry = plan.family == RenderFamily::kites
         || (plan.family == RenderFamily::heat_saturation && emitter.kite_sprite);
+    // The billboard test changes nothing for V1 data: a V1 emitter with 0x2e never gets the billboard family.
     plan.world_plane = plan.family == RenderFamily::xy_aligned
         || (plan.family != RenderFamily::billboard && emitter.world_oriented);
     if (plan.triangles && plan.kite_geometry)

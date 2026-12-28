@@ -1,5 +1,6 @@
 #include "galactic_mode_internal.hpp"
 #include "pause_banner_widget.hpp"
+#include "render_profile_viewport.hpp"
 #include "../root_resize_settle.hpp"
 #include "battle_seat_view.hpp"
 #include "bink_load_notes.hpp"
@@ -15,9 +16,12 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/sim/tactical/content.hpp"
 #include "eawr/platform/campaign_battle_view.hpp"
+#include "eawr/platform/campaign_loading_box.hpp"
+#include "eawr/platform/game_heap.hpp"
 
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/performance.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/window.hpp>
@@ -34,6 +38,35 @@ namespace eawr::presentation::godot_backend {
 using namespace godot;
 
 namespace {
+// The process heap and the game heap (eawr/platform/game_heap.hpp) as one: with mimalloc our C++ memory is not in the process
+// heap, so a compaction has to ask both, and the slack is that of both.
+class BattleReturnHeap final : public diagnostics::HeapBackend {
+public:
+    diagnostics::HeapUsage usage() override {
+        auto total = process_.usage();
+        const auto own = platform::game_heap::usage();
+        if (total.valid && own.valid) {
+            total.allocated += own.allocated;
+            total.committed += own.committed;
+        }
+        return total;
+    }
+    bool compact() override {
+        platform::game_heap::give_back_free_memory();
+        return process_.compact();
+    }
+    std::uint64_t now_us() override { return process_.now_us(); }
+    bool available() const override { return process_.available(); }
+
+private:
+    diagnostics::HeapBackend& process_{diagnostics::process_heap_backend()};
+};
+
+diagnostics::HeapBackend& battle_return_heap() {
+    static BattleReturnHeap heap;
+    return heap;
+}
+
 // #8449: the unix wall time in milliseconds, for the readiness gate lines the rig proof compares across the viewers of one host.
 std::int64_t wall_clock_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -93,6 +126,9 @@ void copy_colour_roster(MapMode::Options& map, const sim::galactic::GalacticSnap
 
 GalacticMode::State::~State() {
     disconnect_scene_refresh(); // No pre-draw callback may outlive this state or its viewports.
+    if (ping_canvas.is_valid()) if (auto* server = godot::RenderingServer::get_singleton()) server->free_rid(ping_canvas);
+    if (auto* server = godot::RenderingServer::get_singleton())
+        for (const auto& item : ping_radar_canvas) if (item.is_valid()) server->free_rid(item);
     for (auto& particles : corruption_particles) particles.reset(); // Resources precede scene hosts.
     for (auto& particles : model_particles) particles.reset();
     corruption_lines.reset(); corruption_paths.reset();
@@ -113,6 +149,9 @@ GalacticMode::State::~State() {
     renderer.reset();
     for (auto& layer : scenes) layer.renderer.reset();
     overlay.release();
+    // Leave the render profile before the viewports go, or the graphics memory budget counts them until the next apply (#7391).
+    for (auto& layer : scenes)
+        if (std::exchange(layer.takes_render_profile, false)) unregister_render_viewport(*layer.viewport);
     if (galaxy_container) memdelete(galaxy_container);
 }
 
@@ -121,7 +160,10 @@ void GalacticMode::State::release_battle_presentation() {
     if (retreat_hud) retreat_hud->set_retreat_handler({});
     retreat_layer = nullptr; retreat_root = nullptr; retreat_hud = nullptr;
     retreat_dialog.reset(); retreat_view.reset(); retreat_snapshot.reset(); retreat_dialog_open = false; retreat_completion_sent = false; retreat_playback_started = false; arrival_cinematic_done = false; arrival_gate_checked = false; arrival_counted = false; proof_arrival_frame.reset();
-    if (tactical) tactical->close_requested();
+    if (tactical) {
+        start_xml_rebuild(xml_rebuild, *tactical); // for the campaign's next battle
+        tactical->close_requested();
+    }
     tactical.reset();
     try { flush_bink_load_notes(); } catch (...) { /* Continue the battle transition. */ }
     if (tactical_host) memdelete(tactical_host);
@@ -554,7 +596,7 @@ void GalacticMode::State::start_heap_compaction() {
     if (!config.enabled) return;
     // The slack probe locks the heap for about 0.15 s per GiB of heap: diagnostic runs only.
     config.measure = MemoryAttribution::enabled();
-    if (!heap_compaction) heap_compaction = std::make_unique<diagnostics::HeapCompactionRunner>();
+    if (!heap_compaction) heap_compaction = std::make_unique<diagnostics::HeapCompactionRunner>(battle_return_heap());
     // The line is written from the worker with plain stdio: no Godot object is touched off the main thread.
     heap_compaction_mark_due = heap_compaction->start(config, [](void*, const std::string& line, const diagnostics::HeapCompactionReport&) {
         std::fprintf(stdout, "%s\n", line.c_str());
@@ -655,7 +697,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         if (!loading && preparation) {
             auto mounted = std::make_shared<BattleContent>();
             mounted->filesystem = filesystem; mounted->catalog = audio_catalog;
-            mounted->profile = profile; mounted->layers = layers;
+            mounted->profile = profile; mounted->layers = layers; carry_shaders(*mounted);
             battle_content = std::move(mounted);
             loading = memnew(EawrLoadingScreen);
             auto load = campaign_loading_options(preparation, battle_content, content ? &*content : nullptr, [this, id = frame.conflict->id] {
@@ -681,9 +723,8 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         }
         if (loading) loading->observe_preparation(preparation);
         if (preparation && preparation->outcome == platform::CampaignLoadingOutcome::failed) {
-            failure = campaign_loading_error(preparation->descriptor,
-                preparation->failure ? preparation->failure->message : "Preparation failed");
-            if (loading) loading->show_failure(failure);
+            failure = platform::campaign_preparation_error(*preparation);
+            if (loading) loading->show_failure(failure, platform::campaign_loading_box_text(failure, content_folders));
             return false;
         }
         if (!frame.battle_presentation) {
@@ -707,7 +748,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         if (!battle_content) {
             auto mounted = std::make_shared<BattleContent>();
             mounted->filesystem = filesystem; mounted->catalog = audio_catalog;
-            mounted->profile = profile; mounted->layers = layers;
+            mounted->profile = profile; mounted->layers = layers; carry_shaders(*mounted);
             battle_content = std::move(mounted);
         }
         presented_conflict = frame.conflict;
@@ -840,6 +881,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         };
         map.report_path = options.report_path.parent_path() / "tactical.json";
         map.lighting = "sh"; map.shadows = "on"; map.environment = "map";
+        map.battle_save_view = galactic_view::take_saved_battle_view(restored_battle_view, conflict, sim::SeatId{galaxy->local.seat});
         feed_lifetime = feed;
         tactical_host = memnew(Node3D); host->add_child(tactical_host);
         battle_input_probe_enabled = OS::get_singleton()->has_environment("EAWR_TEST_BATTLE_INPUT_PROBE");
@@ -847,6 +889,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         if (mouse_cursor) mouse_cursor->suspend(); // Release before the child installs its own cursor.
         // HCB-61: the campaign tactical technology label (allied maximum, faction adjustment included).
         map.campaign_displayed_tech = galactic_view::campaign_battle_displayed_tech(displayed_snapshot.get(), galaxy->local.player, options.lan_match != nullptr);
+        map.campaign_hides_tech = hides_technology();
         tactical = std::make_shared<MapMode>(std::move(map));
         scene_lifetime = tactical;
         // The battle's options button opens the campaign's menu, the one Escape opens.
@@ -855,9 +898,9 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         const auto began = std::chrono::steady_clock::now();
         if (!tactical->ready(*tactical_host)) {
             const auto diagnostic = std::string(tactical->failure());
-            failure = preparation ? campaign_loading_error(preparation->descriptor, diagnostic)
+            failure = preparation ? platform::campaign_loading_error(preparation->descriptor, diagnostic)
                 : "Cannot prepare space battle map " + frame.conflict->map_identity + ": " + diagnostic;
-            if (loading) loading->show_failure(failure);
+            if (loading) loading->show_failure(failure, platform::campaign_loading_box_text(failure, content_folders));
             release_battle_presentation();
             return false;
         }
@@ -954,6 +997,12 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     return true;
 }
 
+void GalacticMode::State::carry_shaders(BattleContent& battle) const {
+    battle.shader_generation = shader_generation;
+    battle.shader_receipt = shader_receipt;
+    battle.shaders_settled = shaders_settled;
+}
+
 bool GalacticMode::State::prepare_handoff() {
     if (!filesystem) { failure = "synthetic battle requires installed content"; return false; }
     if (!audio_catalog) { failure = "synthetic battle requires its prepared XML catalog"; return false; }
@@ -963,6 +1012,7 @@ bool GalacticMode::State::prepare_handoff() {
     mounted_content->catalog = audio_catalog;
     mounted_content->profile = profile;
     mounted_content->layers = layers;
+    carry_shaders(*mounted_content);
     battle_content = mounted_content;
     LiveSessionView::Options source_options;
     source_options.fixture = "m2";
@@ -1229,6 +1279,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (mouse_cursor) mouse_cursor->suspend();
         // HCB-61: the campaign tactical technology label (allied maximum, faction adjustment included).
         map.campaign_displayed_tech = galactic_view::campaign_battle_displayed_tech(displayed_snapshot.get(), galaxy->local.player, options.lan_match != nullptr);
+        map.campaign_hides_tech = hides_technology();
         tactical = std::make_shared<MapMode>(std::move(map));
         scene_lifetime = tactical;
         tactical->set_menu_handler([this] { if (save_controls) save_controls->open_menu(); });

@@ -25,6 +25,7 @@ void expect(bool condition, std::string_view message);
 void wide_limb_tests();
 void wide_fast_path_tests();
 void fixed_fast_path_tests();
+void normalize_search_tests();
 
 
 } // namespace math_test_support

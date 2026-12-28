@@ -17,7 +17,9 @@
 #include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/checkpoint/name_record.hpp"
 #include "eawr/checkpoint/restore_continue.hpp"
+#include "eawr/checkpoint/script_text_record.hpp"
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -319,6 +321,125 @@ void test_seating_record() {
         && long_name.starts_with(read[0].name), "a long name is cut at a character boundary");
 }
 
+// The name record is an optional side section: it round-trips, a save without it has none, and a damaged one is told apart from a
+// missing one. A record with an ambiguous number is never written.
+void test_name_record() {
+    using eawr::campaign::NumberedAbilityKind;
+    checkpoint::NameRecord record;
+    record.types = {{1, checkpoint::NamedTypeUse::placed, "Alpha_Cruiser", "SpaceUnit", {1, 2, 3, 4, 5, 6, 7, 8}},
+        {2, checkpoint::NamedTypeUse::planet, "Hoth", "Planet", {9}}, {7, checkpoint::NamedTypeUse::unused, "BROKEN_VARIANT", "", {}}};
+    record.planets = {{1, "Hoth"}};
+    record.routes = {{2, "Hoth_Bespin"}};
+    record.factions = {{1, 4, "Rebel"}, {2, 3, "Empire"}};
+    record.abilities = {{"Alpha_Cruiser", NumberedAbilityKind::control, 0, "Influence"}, {"Hoth", NumberedAbilityKind::income, 0, ""},
+        {"Hoth", NumberedAbilityKind::income, 1, "Mine"}, {"Hoth", NumberedAbilityKind::spy, 1, "Watch"}};
+    record.scripts = {{"data/scripts/story/a.lua", checkpoint::script_host_story, {1}},
+        {"data/scripts/library/pgbase.lua", checkpoint::script_host_ai | checkpoint::script_host_story, {2}}};
+    expect(!checkpoint::encode_name_record(record), "scripts out of path order are refused");
+    std::swap(record.scripts[0], record.scripts[1]);
+    const auto encoded = checkpoint::encode_name_record(record);
+    expect(encoded && encoded.value().id == 0x8005 && !encoded.value().required && encoded.value().version == 1,
+        "the name record is optional section 0x8005 v1");
+    if (!encoded) return;
+    expect(checkpoint::known_section(0x8005) && checkpoint::section_name(0x8005) == "name-record", "the name record is a known section");
+    checkpoint::Checkpoint saved;
+    const auto none = checkpoint::inspect_name_record(saved);
+    expect(none && !none.value(), "a save made before the record existed has none, and that is no error");
+    const auto commitment = checkpoint::game_capture_commitment(saved);
+    saved.sections.push_back(encoded.value());
+    const auto read = checkpoint::inspect_name_record(saved);
+    expect(read && read.value() == record, "every row of the name record round-trips");
+    expect(checkpoint::game_capture_commitment(saved) == commitment, "the name record is outside the capture commitment");
+    const auto damaged = [&](const auto& change) {
+        auto copy = saved; change(copy.sections.back());
+        return !checkpoint::inspect_name_record(copy);
+    };
+    bool every_cut = true;
+    for (std::size_t size = 0; size < encoded.value().bytes.size(); ++size)
+        every_cut = every_cut && damaged([size](auto& section) { section.bytes.resize(size); });
+    expect(every_cut, "a record cut at any byte is damaged, never a shorter record");
+    expect(damaged([](auto& section) { section.bytes.push_back(0); }), "trailing bytes are damage");
+    expect(damaged([](auto& section) { section.version = 2; }), "an unknown record version is not read as version 1");
+    expect(damaged([](auto& section) { section.bytes = {0xff, 0xff, 0xff, 0xff}; }), "an absurd row count is refused without allocating");
+    for (const auto& wrong : {+[](checkpoint::NameRecord& row) { row.types[1].type = 1; }, +[](checkpoint::NameRecord& row) { row.types[0].type = 0; },
+             +[](checkpoint::NameRecord& row) { row.types[0].name.clear(); }, +[](checkpoint::NameRecord& row) { row.factions[1].player = 1; },
+             +[](checkpoint::NameRecord& row) { row.abilities[2].number = 0; }, +[](checkpoint::NameRecord& row) { row.scripts[0].hosts = 0; }}) {
+        auto copy = record; wrong(copy);
+        expect(!checkpoint::encode_name_record(copy), "a record with an ambiguous or empty row is never written");
+    }
+}
+
+// The script text record is an optional side section like the name record. A text that several scripts share is written once, a
+// text over a limit is marked and never cut, and compiled code is never taken as a text.
+void test_script_text_record() {
+    using Origin = checkpoint::ScriptTextOrigin;
+    constexpr auto story = checkpoint::script_host_story, object = checkpoint::script_host_object;
+    const auto stored = [](std::string value) { return std::make_shared<const std::string>(std::move(value)); };
+    const std::string shared_text = "-- a mod's shared function\nfunction Shared() return 1 end\n";
+    checkpoint::ScriptTextRecord record;
+    record.scripts = {{"data/scripts/gameobject/a.lua", object, {1}, Origin::stored, stored(shared_text)},
+        {"data/scripts/gameobject/b.lua", object, {2}, Origin::compiled, nullptr},
+        {"data/scripts/gameobject/c.lua", object, {1}, Origin::stored, stored(shared_text)},
+        {"data/scripts/library/pgbase.lua", static_cast<std::uint8_t>(story | object), {3}, Origin::original_game, nullptr},
+        {"data/scripts/story/d.lua", story, {4}, Origin::stored, stored("")},
+        {"data/scripts/story/e.lua", story, {5}, Origin::too_large, nullptr}};
+    const auto encoded = checkpoint::encode_script_text_record(record);
+    expect(encoded && encoded.value().id == 0x8006 && !encoded.value().required && encoded.value().version == 1,
+        "the script text record is optional section 0x8006 v1");
+    if (!encoded) return;
+    expect(checkpoint::known_section(0x8006) && checkpoint::section_name(0x8006) == "script-text-record", "the script text record is a known section");
+    const std::string bytes(encoded.value().bytes.begin(), encoded.value().bytes.end());
+    expect(bytes.find(shared_text) != std::string::npos && bytes.find(shared_text) == bytes.rfind(shared_text), "a shared text is written once");
+    checkpoint::Checkpoint saved;
+    const auto none = checkpoint::inspect_script_text_record(saved);
+    expect(none && !none.value(), "a save made before the record existed has none, and that is no error");
+    const auto commitment = checkpoint::game_capture_commitment(saved);
+    saved.sections.push_back(encoded.value());
+    const auto read = checkpoint::inspect_script_text_record(saved);
+    expect(read && read.value() == record, "every row of the script text record round-trips");
+    expect(checkpoint::game_capture_commitment(saved) == commitment, "the script text record is outside the capture commitment");
+    const auto damaged = [&](const auto& change) {
+        auto copy = saved; change(copy.sections.back().bytes);
+        return !checkpoint::inspect_script_text_record(copy);
+    };
+    bool every_cut = true;
+    for (std::size_t size = 0; size < encoded.value().bytes.size(); ++size)
+        every_cut = every_cut && damaged([size](auto& data) { data.resize(size); });
+    expect(every_cut, "a record cut at any byte is damaged, never a shorter record");
+    expect(damaged([](auto& data) { data.push_back(0); }), "trailing bytes are damage");
+    expect(damaged([](auto& data) { data = {0xff, 0xff, 0xff, 0xff}; }), "an absurd row count is refused without allocating");
+    expect(damaged([](auto& data) { data[5] = 9; }), "an unknown origin is damage");
+    const auto text_at = bytes.find(shared_text);
+    expect(damaged([&](auto& data) { data[text_at] = 0x1b; }), "compiled code in place of a text is refused");
+    expect(damaged([&](auto& data) { data[text_at - 8] = 7; }), "a reference to a text that does not exist is refused");
+    auto newer = saved; newer.sections.back().version = 2;
+    expect(!checkpoint::inspect_script_text_record(newer), "an unknown record version is not read as version 1");
+    for (const auto& wrong : {+[](checkpoint::ScriptTextRecord& row) { std::swap(row.scripts[0], row.scripts[1]); },
+             +[](checkpoint::ScriptTextRecord& row) { row.scripts[0].hosts = 0; },
+             +[](checkpoint::ScriptTextRecord& row) { row.scripts[0].hosts = checkpoint::script_host_ai; },
+             +[](checkpoint::ScriptTextRecord& row) { row.scripts[0].text.reset(); },
+             +[](checkpoint::ScriptTextRecord& row) { row.scripts[3].text = row.scripts[0].text; },
+             +[](checkpoint::ScriptTextRecord& row) { row.scripts[0].text = std::make_shared<const std::string>("\x1bLua"); },
+             +[](checkpoint::ScriptTextRecord& row) {
+                 row.scripts[0].text = std::make_shared<const std::string>(checkpoint::ScriptTextLimits{}.script + 1, ' '); }}) {
+        auto copy = record; wrong(copy);
+        expect(!checkpoint::encode_script_text_record(copy), "a record that breaks a rule is never written");
+    }
+    // Limits: 10 bytes a script, 12 in all. The shared text counts once.
+    checkpoint::ScriptTextRecord sized;
+    for (const auto& [path, value] : {std::pair{"a", "12345678"}, std::pair{"b", "12345678901"}, std::pair{"c", "12345678"},
+             std::pair{"d", "12345"}, std::pair{"e", "1234"}})
+        sized.scripts.push_back({path, story, {}, Origin::stored, stored(value)});
+    expect(checkpoint::apply_script_text_limits(sized, {10, 12}) == 2, "two texts do not fit");
+    std::string kept;
+    for (const auto& row : sized.scripts) {
+        expect(static_cast<bool>(row.text) == (row.origin == Origin::stored), "a script over a limit has no text");
+        if (row.text) kept += row.path;
+        else expect(row.origin == Origin::too_large, "a script over a limit is marked");
+    }
+    expect(kept == "ace", "the texts that fit are kept in path order: " + kept);
+}
+
 // #8648: a refusal the header cannot explain (config, settings, mods) is attributed from the build the save records.
 void test_build_attribution() {
     const auto attributed = [](const std::string_view saved_build, const std::string_view running) {
@@ -340,6 +461,17 @@ void test_build_attribution() {
     expect(attributed("0.3.8+abc", "0.3.8+def") == checkpoint::source_other_version, "the same version from another commit is another version");
     expect(attributed("garbage", "0.3.8+def") == checkpoint::source_other_version, "an unreadable build is another version");
     expect(attributed("0.3.8+abc", "0.3.8+abc").empty(), "the same build is left as a mods or settings refusal");
+    // The sentence a refused skirmish save shows: both builds, or nothing for a save of the running one.
+    const auto note = [](const std::optional<std::string_view> saved_build) {
+        checkpoint::Checkpoint saved;
+        if (saved_build) saved.sections.push_back(checkpoint::encode_build_identity(*saved_build));
+        return checkpoint::saved_build_note(saved, "0.3.8+def");
+    };
+    expect(note("0.3.8+def").empty(), "a save of the running build needs no build note");
+    expect(note("0.3.7+abc") == "The save was made by EAWR 0.3.7+abc; this is EAWR 0.3.8+def.", "the note names both builds");
+    expect(note(std::nullopt).find("does not name") != std::string::npos && note(std::nullopt).find("0.3.8+def") != std::string::npos,
+        "a save without the section says so and names the running build");
+    expect(note("line\nbreak").find("unreadable") != std::string::npos, "a build name that is no plain word is not repeated");
 }
 
 void test_seats() {
@@ -1253,6 +1385,8 @@ int main(int argc, char** argv) {
     test_container_refusals();
     test_build_attribution();
     test_seating_record();
+    test_name_record();
+    test_script_text_record();
     test_seats();
     test_battle_is_not_trivial();
     test_skirmish_state_checkpoint_union();

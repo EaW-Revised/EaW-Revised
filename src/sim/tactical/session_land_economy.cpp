@@ -121,12 +121,12 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
             return !std::holds_alternative<ScriptCreateObjectPayload>(command.payload);
         })
         || std::any_of(impl_->ledgers.begin(), impl_->ledgers.end(), [&](const PlayerEconomy& account) {
-            // Stable combat, passive block, capture and tech sources need no service or ledger copy.
+            // Stable combat, passive block, capture, weatherproof and tech sources need no service or ledger copy.
             for (const auto& held : account.completed) {
                 const auto* upgrade = impl_->economy.upgrade(held.type);
                 const auto* holder = live_unit(live, held.station);
                 if (!upgrade || (upgrade->bonuses.empty() && upgrade->ability_enables.empty()
-                    && !upgrade->increments_tech && !impl_->economy.capture_upgrade(held.type))
+                    && !upgrade->increments_tech && !upgrade->weatherproof && !impl_->economy.capture_upgrade(held.type))
                     || !upgrade->income_modifiers.empty()
                     || impl_->economy.earner_stream(held.type) || !holder
                     || (!impl_->setup.campaign && !impl_->allied(account.player, holder->state.owner))) return true;

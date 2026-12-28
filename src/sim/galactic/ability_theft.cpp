@@ -73,7 +73,7 @@ void GalacticSession::Impl::execute_spy(const GameCommand& command, const Census
     const auto at = std::lower_bound(retained->spy_targets.begin(), retained->spy_targets.end(), target);
     if (at == retained->spy_targets.end() || *at != target) retained->spy_targets.insert(at, target);
     if (success && ground_ability_story_handler) {
-        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity, ability.hero);
+        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
         if (!told) { failed = true; return; }
     }
     if (success && defeat) {
@@ -186,7 +186,7 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
         defeat->seconds = sampled.value();
     }
     if (ground_ability_story_handler) {
-        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity, ability.hero);
+        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
         if (!told) { failed = true; return; }
     }
     economic->siphon.active = true; economic->siphon.recipient = actor.owner; economic->siphon.fraction = fraction.value();

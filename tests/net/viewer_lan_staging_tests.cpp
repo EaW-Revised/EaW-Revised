@@ -3,7 +3,10 @@
 #include "lan_match.hpp"
 #include "skirmish_prepare.hpp"
 #include "eawr/sim/tactical/session.hpp"
+#include "eawr/core/build_identity.hpp"
+#include "eawr/net/lan_credentials.hpp"
 #include "eawr/net/lobby_session.hpp"
+#include "eawr/net/tcp_transport.hpp"
 #include "eawr/net/match_chat_hub.hpp"
 #include "eawr/platform/cheat_announcement.hpp"
 #include "eawr/net/setup.hpp"
@@ -15,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -33,6 +37,24 @@ namespace tactical = sim::tactical;
 
 namespace viewer_lan_test {
 namespace {
+// Start reaches a peer's room before that peer can hand over: its own setup is still prepared on a worker and compared with the
+// offer. So a handover is waited for; it does not follow from the `starting` phase (#10416).
+template<class Matches, class Wait>
+std::vector<eawr::skirmish::FixtureOptions> take_starts(const Matches& matches, const Wait& wait) {
+    std::vector<std::optional<eawr::skirmish::FixtureOptions>> taken(matches.size());
+    wait([&] {
+        bool all = true;
+        for (std::size_t peer = 0; peer < matches.size(); ++peer) {
+            if (!taken[peer]) taken[peer] = matches[peer]->take_start();
+            all = all && taken[peer].has_value();
+        }
+        return all;
+    });
+    std::vector<eawr::skirmish::FixtureOptions> result;
+    for (auto& start : taken) result.push_back(std::move(*start));
+    return result;
+}
+
 void playable_station_candidates() {
     stage = "loaded playable station candidates in authoritative LAN staging";
     const auto directory = std::filesystem::temp_directory_path()
@@ -216,6 +238,67 @@ void nine_seat_staging(const std::vector<tactical::PlayerId>& owners) {
 }
 
 // SHF-04: a refusal over the game data names the launcher's choice for mixed editions; a build refusal does not.
+// #8944: a player leaves in the moment another one arrives. The host hears both in one pass: the arrival must be seated, the
+// departure is an ordinary vacancy and nobody gets an error. `held` host passes run between the arrival's dial and the departure.
+void arrival_during_a_departure() {
+    stage = "one guest arrives while another leaves";
+    constexpr unsigned rows = 4;
+    auto initial = human_setup(rows);
+    const std::vector<std::string> factions{"H_mod_A", "H_mod_B", "H_mod_C"};
+    eawr::skirmish::FixtureOptions selected;
+    selected.map = initial.skirmish->map; selected.match = initial.skirmish->match; selected.seed = initial.seed;
+    selected.slots.emplace();
+    eawr::skirmish::SetupMap map; map.path = *selected.map;
+    map.metadata.capacity = rows; map.metadata.new_markers = true; map.metadata.start_positions.emplace(rows + 1);
+    for (unsigned row = 0; row < rows; ++row) {
+        const auto& faction = factions[row % factions.size()];
+        selected.slots->push_back({row + 1, faction, row + 1, true, {}, row});
+        map.teams.push_back({row + 1, {faction}, 1});
+    }
+    const viewer::LanLobbyBuilder builder = [initial](const auto&) {
+        return eawr::core::Result<tactical::TacticalSetup>::success(initial);
+    };
+    const auto make = [&](const std::string& name, const unsigned colour) {
+        auto match = make_match(); match->configure_factions(factions); match->configure_seats({1, 2, 3, 4}); match->configure_staging_capacity(true);
+        match->configure_lobby(name, colour, {map}, builder);
+        return match;
+    };
+    auto host = make("Host", 0); host->host(0); host->pump_setup(selected);
+    const auto address = "127.0.0.1:" + std::to_string(host->view().port);
+    std::vector<std::shared_ptr<viewer::LanMatch>> guests{make("Guest", 1), make("Guest", 2)};
+    for (auto& guest : guests) guest->join(address);
+    const auto pump_guests = [&] { for (auto& guest : guests) guest->pump_setup(selected); };
+    const auto settled = [&](const std::string& what) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!(host->lobby_state() && host->lobby_state()->snapshot.seats.size() == guests.size() + 1
+            && std::all_of(guests.begin(), guests.end(), [&](const auto& guest) {
+                return guest->lobby_state() && guest->lobby_state()->snapshot == host->lobby_state()->snapshot; }))) {
+            const auto state = host->lobby_state();
+            const std::string notice = state && state->notice ? state->notice->message : std::string("none");
+            expect(host->view().phase != viewer::LanPhase::ended, what + ": the host keeps its room, notice: " + notice);
+            for (const auto& guest : guests) expect(guest->view().phase != viewer::LanPhase::ended,
+                what + ": no guest who stays or arrives is sent away (" + guest->view().diagnostic_code + "), notice: " + notice);
+            expect(std::chrono::steady_clock::now() < deadline, what + ": every player is seated, notice: " + notice);
+            host->pump_setup(selected); pump_guests(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto state = host->lobby_state();
+        expect(!state->notice, what + ": the host sees no error (" + (state->notice ? state->notice->message : std::string{}) + ")");
+    };
+    settled("two guests join");
+    for (unsigned held = 0; held < 24; ++held) {
+        const auto label = "departure " + std::to_string(held) + " passes after the arrival's dial";
+        guests.push_back(make("Guest", 3)); guests.back()->join(address);
+        for (unsigned pass = 0; pass < held; ++pass) {
+            host->pump_setup(selected); pump_guests(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        guests.front()->cancel(); guests.erase(guests.begin());
+        for (unsigned pass = 0; pass < 20; ++pass) { pump_guests(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        settled(label);
+    }
+    for (auto& guest : guests) guest->cancel();
+    host->cancel();
+}
+
 void edition_hint_contract() {
     expect(viewer::lan_identity_names_game_data("match identity mismatch: ai-data"), "an ai-data refusal is over the game data");
     expect(viewer::lan_identity_names_game_data("match identity mismatch: content"), "a content refusal is over the game data");
@@ -248,7 +331,17 @@ void editable_staging_team_rules() {
     expect(!eawr::skirmish::validate_setup_slots(structural, map.metadata, false, false), "editable staging still requires an authored team");
     const viewer::LanLobbyBuilder builder = [initial](const auto&) { return eawr::core::Result<tactical::TacticalSetup>::success(initial); };
     auto host = make_match(), join = make_match();
-    host->configure_lobby("Host", 0, {map}, builder); join->configure_lobby("Guest", 1, {map}, builder);
+    std::vector<std::string> host_log, join_log;
+    host->set_diagnostic_logger([&](std::string_view line) { host_log.emplace_back(line); });
+    join->set_diagnostic_logger([&](std::string_view line) { join_log.emplace_back(line); });
+    const auto logged = [](const std::vector<std::string>& log, net::LobbyReason reason, std::string_view text) {
+        return std::count_if(log.begin(), log.end(), [&](const auto& line) {
+            return line.find("event=lobby-refused") != std::string::npos && line.find("reason=" + net::lobby_diagnostic(reason, "").code) != std::string::npos
+                && line.find(text) != std::string::npos;
+        });
+    };
+    host->configure_lobby("Host", 0, {map}, builder); join->configure_lobby("Guest", 3, {map}, builder);
+    join->set_lobby_autofire(false);
     host->host(0); host->pump_setup(selected);
     join->join("127.0.0.1:" + std::to_string(host->view().port));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -260,9 +353,21 @@ void editable_staging_team_rules() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     };
-    wait([&] { return host->lobby_state() && host->lobby_state()->snapshot.seats.size() == 2
-        && join->lobby_state() && join->lobby_state()->snapshot == host->lobby_state()->snapshot
-        && !join->lobby_state()->identity_pending; });
+    // AB-45: pump the guest twice before the host can acknowledge its name and colour.
+    wait([&] { return join->lobby_state() && join->lobby_state()->snapshot.seats.size() == 2; });
+    expect(join->lobby_state()->identity_pending && !join->lobby_state()->ready_enabled, "admission choices are still pending");
+    join->pump_setup({});
+    // The ordered chat line marks receipt of all preceding selections, before any identity retry.
+    expect(join->lobby_chat("choices sent"), "guest marks the end of its first choices");
+    wait([&] { return !host->lobby_state()->chat.empty() && host->lobby_state()->chat.back().text == "choices sent"; });
+    const auto accepted = host->lobby_state()->snapshot.seats.back().selection;
+    expect(accepted.name == "Guest" && accepted.colour == 3 && !accepted.autofire,
+        "the guest's name, available colour and manual preference arrive together");
+    wait([&] { return join->lobby_state()->snapshot == host->lobby_state()->snapshot && !join->lobby_state()->identity_pending; });
+    join->set_lobby_autofire(true);
+    expect(join->lobby_state()->identity_pending && !join->lobby_state()->ready_enabled,
+        "a pending preference alone keeps Ready disabled");
+    join->set_lobby_autofire(false);
     auto edited = require(viewer::decode_lan_lobby_game(host->lobby_state()->snapshot));
     // An Open row takes the loaded team's default on admission. Author the
     // mixed-faction case explicitly rather than relying on a vacant row's old choice.
@@ -280,6 +385,8 @@ void editable_staging_team_rules() {
         expect(host->lobby_state()->notice && host->lobby_state()->notice->reason == net::LobbyReason::invalid_choice
             && host->lobby_state()->notice->message.find("held by a human") != std::string::npos, "retype refusal names its reason");
         expect(host->lobby_state()->snapshot == before, "refused retype leaves the lobby unchanged");
+        expect(!host->lobby_game(retyped) && logged(host_log, net::LobbyReason::invalid_choice, "held by a human") == 1,
+            "#7533 a refusal shown in the lobby is in the log with its code and text, once per room revision");
         // The host's own row is held by a human too.
         auto host_retyped = edited;
         host_retyped.slots->erase(std::remove_if(host_retyped.slots->begin(), host_retyped.slots->end(), [&](const auto& row) { return row.slot == host->lobby_state()->snapshot.seats.front().selection.slot; }), host_retyped.slots->end());
@@ -310,7 +417,16 @@ void editable_staging_team_rules() {
         && host->lobby_state()->ready_enabled && join->lobby_state()->ready_enabled, "corrected setup clears reason and enables Ready");
     expect(host->lobby_ready(true) && join->lobby_ready(true), "both players Ready after correcting teams");
     wait([&] { return host->lobby_state()->start_enabled; });
+    expect(host->lobby_kick(1), "the host removes the guest");
+    wait([&] { return join->view().phase == viewer::LanPhase::ended; });
+    expect(logged(join_log, net::LobbyReason::kicked, "message=") == 1, "#7533 a notice sent by the room is in the guest's log too");
     host->cancel(); join->cancel();
+    host->set_diagnostic_logger({}); join->set_diagnostic_logger({});
+
+    eawr::core::Diagnostic refusal; refusal.code = "EAWR-GC-TEST"; refusal.message = "provider absent in C:\\Users\\someone\\ai.xml: selected players";
+    expect(viewer::lobby_refusal_log_detail(refusal) == "message=\"provider absent in <path> selected players\"", "#7533 a campaign refusal is logged without paths");
+    refusal.code = "EAWR-NET-0206"; refusal.message = "cannot listen on 192.0.2.7:4000";
+    expect(viewer::lobby_refusal_log_detail(refusal).empty(), "#7533 a socket error may name an address: its code is enough");
 }
 
 // A skirmish Ready once prepared the whole match setup before it was sent, so the host saw it seconds late. Ready now
@@ -400,6 +516,66 @@ void ready_reaches_host_before_prepare() {
     wait([&] { handover = join->take_start(); return handover.has_value(); });
     expect(guest_prepare->finished == 2 && host_prepare->finished == 1, "Start hands over only after every seat finished its prepare");
     host->cancel(); join->cancel();
+}
+
+// #7527: a guest leaves while its setup still prepares and joins again. The old prepare then fails: the new room shows no error
+// and keeps the guest's Ready, whose own prepare runs next.
+void left_room_prepare_failure_is_silent() {
+    stage = "failed prepare of a left room";
+    const auto initial = setup();
+    eawr::skirmish::FixtureOptions selected;
+    selected.map = initial.skirmish->map; selected.match = initial.skirmish->match;
+    selected.slots = std::vector<eawr::skirmish::LobbySlot>{{1, "Rebel", 0, true, {}, 0}, {2, "Empire", 1, true, {}, 1}};
+    eawr::skirmish::SetupMap map; map.path = *selected.map; map.metadata.capacity = 2;
+    map.metadata.new_markers = true; map.metadata.start_positions.emplace(2);
+    map.teams = {{0, {"Rebel", "Empire"}, 1}, {1, {"Rebel", "Empire"}, 1}};
+    const viewer::LanLobbyBuilder builder = [initial](const auto&) { return eawr::core::Result<tactical::TacticalSetup>::success(initial); };
+    // Only the first prepare waits and fails.
+    std::promise<void> release;
+    const auto calls = std::make_shared<std::atomic<int>>(0), finished = std::make_shared<std::atomic<int>>(0);
+    const viewer::LanLobbyBuilder held = [initial, calls, finished, gate = release.get_future().share()](const auto&) {
+        const bool first = calls->fetch_add(1) == 0;
+        if (first) gate.wait();
+        ++*finished;
+        if (!first) return eawr::core::Result<tactical::TacticalSetup>::success(initial);
+        eawr::core::Diagnostic failure; failure.code = "EAWR-TEST-0004"; failure.message = "the left room's table is missing";
+        return eawr::core::Result<tactical::TacticalSetup>::failure(std::move(failure));
+    };
+    auto host = make_match(), join = make_match();
+    host->configure_lobby("Host", 0, {map}, builder); join->configure_lobby("Guest", 1, {map}, held);
+    // Released before the matches and their workers go, also when an expectation throws.
+    struct Release { std::promise<void>& gate; bool done{}; void now() { if (!std::exchange(done, true)) gate.set_value(); } ~Release() { now(); } } let_go{release};
+    host->host(0); host->pump_setup(selected);
+    const auto endpoint = "127.0.0.1:" + std::to_string(host->view().port);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    std::string_view step = "first room";
+    const auto wait = [&](const auto& predicate) {
+        while (true) {
+            host->pump_setup(selected); join->pump_setup({});
+            if (predicate()) return;
+            expect(std::chrono::steady_clock::now() < deadline, "left room prepare deadline: " + std::string(step));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto joined = [&] {
+        return host->lobby_state() && host->lobby_state()->snapshot.seats.size() == 2 && join->lobby_state()
+            && join->lobby_state()->snapshot == host->lobby_state()->snapshot && !join->lobby_state()->identity_pending && join->lobby_state()->ready_enabled;
+    };
+    join->join(endpoint); wait(joined);
+    expect(join->lobby_ready(true), "the guest accepts and its setup starts to prepare");
+    step = "first prepare runs"; wait([&] { return calls->load() == 1; });
+    join->lobby_leave(); join->cancel();
+    step = "seat freed"; wait([&] { return host->lobby_state()->snapshot.seats.size() == 1; });
+    step = "second room"; join->join(endpoint); wait(joined);
+    expect(join->lobby_ready(true), "the guest accepts in the second room while the old prepare still runs");
+    step = "ready in the second room"; wait([&] { return host->lobby_state()->snapshot.seats.back().ready; });
+    expect(calls->load() == 1, "the builder is not run twice at once");
+    let_go.now();
+    step = "second prepare"; wait([&] { return finished->load() == 2 && !join->lobby_state()->preparing; });
+    for (unsigned i = 0; i < 20; ++i) wait([] { return true; });
+    expect(!join->lobby_state()->notice, "the left room's failure is not shown in the next room");
+    expect(join->lobby_state()->local_ready && host->lobby_state()->snapshot.seats.back().ready, "the left room's failure does not withdraw the new Ready");
+    join->cancel(); host->cancel();
 }
 
 // #4041: three peers stage through the real lobby, the host picks the advanced options, and every peer's
@@ -494,11 +670,10 @@ void advanced_options_three_peers() {
         return match->lobby_state()->snapshot.phase == net::LobbyPhase::starting;
     }); });
     std::vector<std::vector<std::uint8_t>> bytes;
-    for (auto& match : matches) {
-        const auto start = match->take_start();
-        expect(start.has_value() && start->match && !start->match->allow_heroes && !start->match->allow_superweapons,
+    for (const auto& start : take_starts(matches, wait)) {
+        expect(start.match && !start.match->allow_heroes && !start.match->allow_superweapons,
             "each peer's Start hands over the host's advanced options");
-        const auto setup = require(builder(*start));
+        const auto setup = require(builder(start));
         expect(setup.match_policy && !setup.match_policy->allow_heroes && !setup.match_policy->allow_superweapons,
             "each peer's started match applies the options");
         bytes.push_back(require(net::encode_skirmish_setup(setup)));
@@ -677,10 +852,9 @@ void cheats_flag_two_peers() {
     expect(!host.lobby_game(plain), "the host cannot change the cheats flag after Start");
     expect(!matches[1]->lobby_game(plain), "a guest cannot change the cheats flag after Start");
     std::vector<std::vector<std::uint8_t>> on_bytes;
-    for (auto& match : matches) {
-        const auto start = match->take_start();
-        expect(start.has_value() && start->cheats_permitted, "each peer's Start hands over the host's cheats flag");
-        if (start) on_bytes.push_back(require(net::encode_skirmish_setup(require(builder(*start)))));
+    for (const auto& start : take_starts(matches, wait)) {
+        expect(start.cheats_permitted, "each peer's Start hands over the host's cheats flag");
+        on_bytes.push_back(require(net::encode_skirmish_setup(require(builder(start)))));
     }
     expect(host.lobby_state()->snapshot.game == started_game, "the agreed flag is unchanged after Start");
     expect(on_bytes.size() == 2 && on_bytes[0] == on_bytes[1], "both peers start from identical setup bytes with cheats on");
@@ -761,11 +935,10 @@ void ai_difficulty_two_peers() {
             && guest->lobby_state()->snapshot.phase == net::LobbyPhase::starting; });
         std::vector<Bytes> encoded;
         std::vector<sim::MatchIdentity> digests;
-        for (const auto& match : {host, guest}) {
-            const auto start = match->take_start();
-            expect(start && start->slots->back().difficulty == level && start->match->credits == chosen_credits,
+        for (const auto& start : take_starts(std::array{host, guest}, wait)) {
+            expect(start.slots->back().difficulty == level && start.match->credits == chosen_credits,
                 "each peer starts with the chosen level and credits");
-            const auto built = require(builder(*start));
+            const auto built = require(builder(start));
             expect(built.skirmish->slots.back().difficulty == level, "production preparation preserves the level in the agreed setup");
             const auto replay = require(tactical::parse_replay(require(tactical::write_replay({built, 30, {}}))));
             expect(replay.setup.skirmish->match.credits == chosen_credits,
@@ -780,7 +953,59 @@ void ai_difficulty_two_peers() {
     }
 }
 
-void seat_controls_three_peers(bool drop_during_formation) {
+static void check_load_cancellation(std::span<const std::shared_ptr<viewer::LanMatch>> matches,
+    std::span<eawr::platform::LiveStepDriver> drivers, std::span<eawr::platform::LiveStepContext> contexts, LoadCase load) {
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto slow = load == LoadCase::slow_guest ? matches.size() - 1 : 0U;
+    const auto roster = matches.front()->lobby_state()->snapshot.seats;
+    const auto seat = std::find_if(roster.begin(), roster.end(), [&](const auto& row) { return row.peer == matches[slow]->view().seat; });
+    expect(seat != roster.end() && !seat->selection.name.empty(), "the slow peer has a frozen name");
+    // In the three-seat room guest 1 loads first, the host ten seconds later,
+    // and guest 2 stays in its loader. Give real TCP time to deliver the accepts.
+    for (unsigned round = 0; round < 120; ++round) {
+        const auto delay = round < 20 ? 0U : 10'000U;
+        for (std::size_t peer = 0; peer < matches.size(); ++peer) {
+            contexts[peer].advance_allowed = peer != slow && (peer != 0 || delay != 0);
+            require(drivers[peer](contexts[peer], {}, now + delay));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Pump guests first at the deadline. None may independently drop the room.
+    for (std::size_t peer = 1; peer < matches.size(); ++peer)
+        require(drivers[peer](contexts[peer], {}, now + 180'001));
+    if (load == LoadCase::silent_host) {
+        auto expired = drivers[1](contexts[1], {}, now + 195'001);
+        expect(!expired && expired.error().code == "EAWR-NET-0306" && matches[1]->view().load_cancelled
+            && viewer::lan_message(matches[1]->view()).find("did not confirm") != std::string::npos,
+            "a guest only falls back after the host notice grace expires");
+    } else {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (std::size_t peer = 0; peer < matches.size(); ++peer) {
+            for (;;) {
+                auto result = drivers[peer](contexts[peer], {}, now + 180'002);
+                if (!result) {
+                    expect(result.error().code == "EAWR-NET-0306" && result.error().message.find(seat->selection.name) != std::string::npos,
+                        "every driver receives the same named load timeout");
+                    break;
+                }
+                expect(peer != 0 && std::chrono::steady_clock::now() < deadline, "host cancels immediately and every guest receives the notice");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const auto view = matches[peer]->view();
+            const auto text = viewer::lan_message(view);
+            expect(view.load_cancelled && view.reason == viewer::LanReason::timeout && view.peer_name == seat->selection.name
+                && viewer::lan_connection_loss(view.diagnostic_code) && text.find(view.peer_name) != std::string::npos
+                && text.find(peer == slow ? "Your game did not finish loading" : "Timed out waiting for") != std::string::npos
+                && text.find("TEXT_") == std::string::npos && text.find("disconnect") == std::string::npos,
+                "each player returns to the lobby with the slow player's name and the right local explanation");
+        }
+    }
+    for (const auto& context : contexts) expect(context.completed_tick() == 0, "expired room never advances");
+    for (const auto& match : matches) match->cancel();
+}
+
+void seat_controls_three_peers(bool drop_during_formation, LoadCase load) {
     stage = "Open Closed AI Human three-peer staging and launch";
     {
         eawr::skirmish::SetupMap small; small.metadata.capacity = 4; small.metadata.new_markers = true;
@@ -841,8 +1066,6 @@ void seat_controls_three_peers(bool drop_during_formation) {
     }
     require(viewer::select_lan_seat_kind(selection, map, 5, 9, viewer::LanSeatKind::closed));
     expect(host.lobby_game(options()), "host closes a row inside staging");
-    matches[1]->join("127.0.0.1:" + std::to_string(host.view().port));
-    matches[2]->join("127.0.0.1:" + std::to_string(host.view().port));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const auto wait = [&](const auto& predicate, std::string_view step) {
         do {
@@ -872,6 +1095,13 @@ void seat_controls_three_peers(bool drop_during_formation) {
                 && !match->lobby_state()->identity_pending;
         });
     };
+    // The host numbers its guests in the order their connections arrive, not in the order they dial (#10416). The two runs
+    // of this test admit them in both orders.
+    for (const auto guest : drop_during_formation ? std::array{2U, 1U} : std::array{1U, 2U}) {
+        const auto seats = host.lobby_state()->snapshot.seats.size();
+        matches[guest]->join("127.0.0.1:" + std::to_string(host.view().port));
+        wait([&] { return host.lobby_state()->snapshot.seats.size() == seats + 1; }, "admission");
+    }
     wait([&] { return host.lobby_state()->snapshot.seats.size() == 3 && synced(); }, "initial sync");
     auto chosen_host = host.lobby_state()->snapshot.seats.front().selection;
     chosen_host.faction = "Empire"; // Explicitly choose something other than team 0's loaded default.
@@ -898,7 +1128,11 @@ void seat_controls_three_peers(bool drop_during_formation) {
     const auto before = host.lobby_state()->snapshot;
     auto retyped = current; retyped.slots->front().human = false;
     expect(!host.lobby_game(retyped) && host.lobby_state()->snapshot == before, "occupied host cannot become AI");
-    auto choice = matches[1]->lobby_state()->snapshot.seats[1].selection; choice.slot = 2;
+    const auto moving = [&](const net::LobbySnapshot& snapshot) {
+        return std::find_if(snapshot.seats.begin(), snapshot.seats.end(),
+            [seat = matches[1]->view().seat](const auto& value) { return value.peer == seat; })->selection;
+    };
+    auto choice = moving(matches[1]->lobby_state()->snapshot); choice.slot = 2;
     expect(!matches[1]->lobby_select(choice), "guest cannot replace an AI directly");
     choice.slot = 5;
     expect(!matches[1]->lobby_select(choice), "guest cannot take Closed");
@@ -907,16 +1141,18 @@ void seat_controls_three_peers(bool drop_during_formation) {
     require(viewer::select_lan_seat_kind(selection, map, 2, 9, viewer::LanSeatKind::open));
     expect(host.lobby_game(options()), "host makes an AI seat available to a player");
     wait(synced, "row edit sync");
-    const auto old_slot = matches[1]->lobby_state()->snapshot.seats[1].selection.slot;
-    choice = matches[1]->lobby_state()->snapshot.seats[1].selection; choice.slot = 2;
+    const auto old_slot = moving(matches[1]->lobby_state()->snapshot).slot;
+    choice = moving(matches[1]->lobby_state()->snapshot); choice.slot = 2;
     expect(matches[1]->lobby_select(choice), "guest takes the newly Open former AI row");
-    wait([&] { return host.lobby_state()->snapshot.seats[1].selection.slot == 2 && synced(); }, "guest move");
+    wait([&] { return moving(host.lobby_state()->snapshot).slot == 2 && synced(); }, "guest move");
     current = require(viewer::decode_lan_lobby_game(host.lobby_state()->snapshot));
     expect(viewer::lan_seat_kind(current, old_slot) == viewer::LanSeatKind::open && current.slots->size() == 3,
         "moving a human leaves Open and removes the replaced AI from match player count");
     for (auto& match : matches) expect(match->lobby_ready(true), "three humans accept the final rows");
     wait([&] { return host.view().start_enabled; }, "ready");
     host.start(current);
+    // Start freezes the roster once the host's own setup is prepared. A guest that leaves before that only leaves the staging room.
+    wait([&] { return host.lobby_state()->snapshot.phase == net::LobbyPhase::starting; }, "roster freeze");
     expect(!host.take_start(), "Host keeps polling native formation before synchronous scene handover");
     if (drop_during_formation) {
         matches[2]->cancel();
@@ -930,9 +1166,9 @@ void seat_controls_three_peers(bool drop_during_formation) {
         return match->lobby_state()->snapshot.phase == net::LobbyPhase::starting;
     }); }, "formation starting");
     std::vector<Bytes> bytes;
-    for (const auto& match : matches) {
-        const auto start = match->take_start(); expect(start && start->slots->size() == 3, "launch uses occupied rows only");
-        const auto built = require(builder(*start));
+    for (const auto& start : take_starts(matches, [&](const auto& taken) { wait(taken, "handover"); })) {
+        expect(start.slots->size() == 3, "launch uses occupied rows only");
+        const auto built = require(builder(start));
         expect(built.players.size() == 3 && built.skirmish->slots.size() == 3,
             "closed and vacant Open rows create no match players");
         bytes.push_back(require(net::encode_skirmish_setup(built)));
@@ -964,6 +1200,7 @@ void seat_controls_three_peers(bool drop_during_formation) {
     for (unsigned round = 0; round < 20; ++round)
         for (std::size_t peer = 0; peer < 3; ++peer) require(drivers[peer](contexts[peer], {}, clock()));
     for (const auto& world : worlds) expect(world.completed_tick() == 0, "Three-peer live load holds tick zero until every native pair is open");
+    if (load != LoadCase::play) return check_load_cancellation(matches, drivers, contexts, load);
     for (auto& context : contexts) context.advance_allowed = true;
     wait([&] {
         for (std::size_t peer = 0; peer < 3; ++peer)
@@ -975,7 +1212,144 @@ void seat_controls_three_peers(bool drop_during_formation) {
     for (auto& match : matches) match->cancel();
 }
 
-void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during_start) {
+// #3900: the lowest vacant row on the LAN path, as the relay harness checks it online: at a join, after a guest moved away from
+// that row, and for the players who replace two guests that left.
+void lowest_vacant_row_admission_and_refill() {
+    stage = "lowest vacant row admission and refill";
+    const auto initial = setup();
+    eawr::skirmish::SetupMap map; map.path = initial.skirmish->map;
+    map.metadata.capacity = 6; map.metadata.new_markers = true; map.metadata.start_positions.emplace(6);
+    map.teams = {{0, {"Rebel", "Empire"}, 3}, {1, {"Empire", "Rebel"}, 3}};
+    eawr::skirmish::FixtureOptions selected; selected.map = map.path; selected.match = initial.skirmish->match; selected.seed = 84;
+    selected.slots = std::vector<eawr::skirmish::LobbySlot>{{1, "Rebel", 0, true, {}, 0}};
+    selected.open_slots = {2, 3, 4, 5, 6};
+    const viewer::LanLobbyBuilder builder = [initial](const auto&) { return eawr::core::Result<tactical::TacticalSetup>::success(initial); };
+    std::vector<std::shared_ptr<viewer::LanMatch>> matches;
+    const auto add = [&](const std::string& name) {
+        auto match = make_match(); match->configure_seats({1, 2, 3, 4, 5, 6}); match->configure_staging_capacity(true);
+        match->configure_lobby(name, static_cast<std::uint32_t>(matches.size()), {map}, builder);
+        matches.push_back(std::move(match));
+    };
+    add("Host"); const auto host = matches.front(); host->host(0); host->pump_setup(selected);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto wait = [&](const auto& predicate, const std::string& step) {
+        while (true) {
+            for (auto& match : matches) match->pump_setup(selected);
+            if (predicate()) return;
+            expect(std::chrono::steady_clock::now() < deadline, "row admission deadline: " + step);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto synced = [&](std::size_t seats) {
+        return host->lobby_state() && host->lobby_state()->snapshot.seats.size() == seats
+            && std::all_of(matches.begin(), matches.end(), [&](const auto& match) {
+                return match->lobby_state() && match->lobby_state()->snapshot == host->lobby_state()->snapshot && !match->lobby_state()->identity_pending; });
+    };
+    const auto row = [&](const std::string& name) {
+        const auto room = host->lobby_state();
+        for (const auto& seat : room->snapshot.seats) if (seat.selection.name == name) {
+            expect(seat.player == seat.selection.slot, name + ": the seat's owner and its row agree");
+            return seat.selection.slot;
+        }
+        return 0U;
+    };
+    const auto join = [&](const std::string& name) {
+        add(name); matches.back()->join("127.0.0.1:" + std::to_string(host->view().port));
+        wait([&] { return synced(matches.size()); }, name + " joins");
+    };
+    join("First");
+    expect(row("First") == 2, "the first guest takes the lowest vacant row");
+    auto choice = matches.back()->lobby_state()->snapshot.seats.back().selection; choice.slot = 3;
+    expect(matches.back()->lobby_select(choice), "the first guest asks for the row of the next guest");
+    wait([&] { return row("First") == 3 && synced(2); }, "First moves up");
+    join("Late");
+    expect(row("Late") == 2 && row("First") == 3, "a late guest fills the row left vacant below its predecessor, who stays put");
+    while (matches.size() > 1) {
+        matches.back()->lobby_leave(); matches.back()->cancel(); matches.pop_back();
+        wait([&] { return synced(matches.size()); }, "a guest leaves");
+    }
+    const auto vacated = require(viewer::decode_lan_lobby_game(host->lobby_state()->snapshot));
+    expect(host->lobby_state()->snapshot.phase == net::LobbyPhase::staging && vacated.open_slots == std::vector<std::uint32_t>{2, 3, 4, 5, 6},
+        "both rows are open again");
+    join("Third"); join("Fourth");
+    expect(row("Host") == 1 && row("Third") == 2 && row("Fourth") == 3, "the replacements take the vacated rows from the lowest up, in the order of joining");
+    for (auto& match : matches) match->cancel();
+}
+
+// #4534: a LAN guest that the transport refuses before the host's first snapshot ends by name, once, and can try again.
+void refusal_before_the_first_snapshot() {
+    stage = "LAN refusal before the first snapshot";
+    const auto initial = setup();
+    eawr::skirmish::SetupMap map; map.path = initial.skirmish->map;
+    map.metadata.capacity = 3; map.metadata.new_markers = true; map.metadata.start_positions.emplace(3);
+    map.teams = {{0, {"Rebel"}, 2}, {1, {"Empire"}, 2}};
+    eawr::skirmish::FixtureOptions selected; selected.map = map.path; selected.match = initial.skirmish->match; selected.seed = 84;
+    selected.slots = std::vector<eawr::skirmish::LobbySlot>{{1, "Rebel", 0, true, {}, 0}, {2, "Empire", 1, true, {}, 1}};
+    selected.open_slots = {3};
+    const viewer::LanLobbyBuilder builder = [initial](const auto&) { return eawr::core::Result<tactical::TacticalSetup>::success(initial); };
+    const auto make = [&](const std::string& name, unsigned index) {
+        auto match = make_match(); match->configure_seats({1, 2, 3}); match->configure_staging_capacity(true);
+        match->configure_lobby(name, index, {map}, builder); return match;
+    };
+    auto host = make("Host", 0), guest = make("Guest", 1), late = make("Late", 0);
+    std::vector<std::shared_ptr<viewer::LanMatch>> pumped{host, guest};
+    const auto wait = [&](const auto& predicate, const std::string& step) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (true) {
+            for (auto& match : pumped) match->pump_setup(selected);
+            if (predicate()) return;
+            expect(std::chrono::steady_clock::now() < deadline, "refusal deadline: " + step);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto ended = [&](const std::shared_ptr<viewer::LanMatch>& match) { return match->view().phase == viewer::LanPhase::ended; };
+    const auto synced = [&] {
+        return host->lobby_state() && host->lobby_state()->snapshot.seats.size() == 2 && guest->lobby_state()
+            && guest->lobby_state()->snapshot == host->lobby_state()->snapshot && !guest->lobby_state()->identity_pending;
+    };
+    host->host(0); host->pump_setup(selected);
+    const auto endpoint = "127.0.0.1:" + std::to_string(host->view().port);
+    {   // A peer that speaks another lobby bootstrap: refused at the hello, long before any snapshot.
+        net::TcpOptions legacy; legacy.build_identity = std::string(eawr::core::build_identity());
+        legacy.max_frame_size = static_cast<std::uint32_t>(net::max_lobby_frame_bytes);
+        auto other = require(net::TcpTransport::host("127.0.0.1", 0, legacy));
+        late->join("127.0.0.1:" + std::to_string(other->port())); pumped.push_back(late);
+        wait([&] { (void)other->poll(); return ended(late); }, "incompatible bootstrap");
+        expect(late->view().diagnostic_code == "EAWR-NET-1306" && !late->lobby_state(), "an incompatible room is refused by name");
+        // Nobody listens on the port any more: the connection itself is refused.
+        const auto closed = other->port(); other.reset();
+        late->join("127.0.0.1:" + std::to_string(closed));
+        expect(!ended(late), "a new attempt starts after a refusal");
+        wait([&] { return ended(late); }, "refused connection");
+        expect(!late->lobby_state(), "a refused connection leaves no room behind");
+    }
+    guest->join(endpoint);
+    wait([&] { return synced(); }, "guest joins");
+    expect(host->lobby_ready(true) && guest->lobby_ready(true), "both players are ready");
+    wait([&] { return host->view().start_enabled; }, "ready");
+    auto started = require(viewer::decode_lan_lobby_game(host->lobby_state()->snapshot));
+    host->start(started);
+    wait([&] { return host->lobby_state()->snapshot.phase == net::LobbyPhase::starting
+        && guest->lobby_state()->snapshot.phase == net::LobbyPhase::starting; }, "Start");
+    late->join(endpoint);
+    wait([&] { return ended(late); }, "late join");
+    expect(late->view().diagnostic_code == "EAWR-NET-1305" && late->view().reason == viewer::LanReason::refused,
+        "a late guest hears that the room has started: " + late->view().diagnostic_code);
+    const auto shown = late->view().message;
+    for (unsigned i = 0; i < 50; ++i) for (auto& match : pumped) match->pump_setup(selected);
+    expect(ended(late) && late->view().message == shown && !late->lobby_state(), "the refusal is reported once and stays");
+    expect(!ended(host) && !ended(guest) && host->view().diagnostic_code.empty() && host->lobby_state()->snapshot.seats.size() == 2,
+        "the running room does not notice the late guest");
+    host->cancel(); guest->cancel(); late->cancel();
+    // The same player can join another room afterwards.
+    pumped = {late, guest}; std::swap(host, late); late.reset();
+    host->host(0); host->pump_setup(selected);
+    guest->join("127.0.0.1:" + std::to_string(host->view().port));
+    wait([&] { return synced(); }, "a new room after the refusal");
+    host->cancel(); guest->cancel();
+}
+
+void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during_start, LoadCase load) {
     stage = "authoritative viewer staging";
     auto initial = setup();
     for (auto& row : initial.skirmish->slots) row.fleet.clear();
@@ -1019,6 +1393,29 @@ void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during
     const auto initial_room = require(viewer::decode_lan_lobby_game(host->lobby_state()->snapshot));
     expect(initial_room.slots->front().colour_index == 4U && initial_room.slots->at(1).colour_index != 4U,
         "host preferred colour is kept and a colliding vacant owner row gets a distinct colour");
+    if (play && !end_during_start && load == LoadCase::play) {
+        // #12492: another guest takes the free seat, sends credential messages it has no authority for, and leaves. The match
+        // the two players start below must not notice.
+        net::TcpOptions options; options.build_identity = eawr::core::build_identity(); options.staging_capacity = true;
+        options.max_frame_size = static_cast<std::uint32_t>(net::max_lobby_frame_bytes);
+        auto stranger = require(net::TcpTransport::connect("127.0.0.1", host->view().port, options));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto until = [&](const std::string& step, const auto& reached) {
+            while (!reached()) {
+                expect(std::chrono::steady_clock::now() < limit, "stray credential guest: " + step);
+                host->pump_setup(selected); (void)stranger->poll();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+        const auto seats = [&] { return host->lobby_state()->snapshot.seats.size(); };
+        until("admission", [&] { return seats() == 2 && stranger->link(0) == net::LinkState::open; });
+        for (const auto kind : {net::lan_credentials_ack_kind, net::lan_credentials_kind}) require(stranger->send(0, Bytes{kind}));
+        unsigned rounds{};
+        until("delivery", [&] { return ++rounds == 100; });
+        expect(seats() == 2 && stranger->link(0) == net::LinkState::open, "the room took the stray messages from a seated guest");
+        stranger->cancel();
+        until("departure", [&] { return seats() == 1; });
+    }
     join->join("127.0.0.1:" + std::to_string(host->view().port));
     expect(!host->view().credential_provider_available && !host->view().reconnect_enabled,
         "authoritative staging disables the legacy default credential/recovery provider");
@@ -1130,7 +1527,8 @@ void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during
     // Pump the outer stream without core/tick-zero publication until the live bind.
     wait_step = "join starting";
     wait([&] { host->pump_setup(edited); join->pump_setup({}); return join->lobby_state()->snapshot.phase == net::LobbyPhase::starting; });
-    expect(join->take_start().has_value(), "joiner hands frozen choices to the same live loader");
+    wait_step = "join handover";
+    wait([&] { host->pump_setup(edited); join->pump_setup({}); return join->take_start().has_value(); });
     if (end_during_start) {
         if (*end_during_start == net::LobbyReason::kicked) expect(host->lobby_kick(1), "host kick before its own handover cancels Start");
         else host->lobby_leave();
@@ -1154,17 +1552,30 @@ void authoritative_staging(bool play, std::optional<net::LobbyReason> end_during
         context.step = [&, peer] { require(worlds[peer].step(executor)); return eawr::core::Result<void>::success(); };
         context.snapshot = [&, peer] { return worlds[peer].snapshot(); };
     }
-    const auto clock = [] { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
+    std::uint64_t load_delay{};
+    const auto clock = [&] { return load_delay + static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
     if (end_during_start) {
         wait_step = "terminal notice";
         wait([&] { host->pump_setup(edited); auto driven = drivers[1](contexts[1], {}, clock());
             return !driven && join->view().phase == viewer::LanPhase::ended; });
-        expect(join->view().message == (*end_during_start == net::LobbyReason::kicked ? "TEXT_INTERNET_PLAYER_KICKED" : "TEXT_HOST_LEFT_GAME"), "Start-phase terminal notice uses its distinct localized key");
+        expect(join->view().message == (*end_during_start == net::LobbyReason::kicked ? "TEXT_INTERNET_PLAYER_KICKED" : "The host left while the battle was loading."), "Start-phase host loss has a readable message");
         expect(join->view().diagnostic_code == net::lobby_diagnostic(*end_during_start, "").code, "Start-phase notice retains its exact lobby diagnostic");
         join->lobby_leave(); join->cancel(); host->cancel(); return;
     }
     for (unsigned round = 0; round < 20; ++round) for (std::size_t peer = 0; peer < 2; ++peer) require(drivers[peer](contexts[peer], {}, clock()));
     expect(worlds[0].completed_tick() == 0 && worlds[1].completed_tick() == 0, "live load holds tick zero until both peers may advance");
+    if (load != LoadCase::play) return check_load_cancellation(std::array{host, join}, drivers, contexts, load);
+    // Both live workers keep pumping, but only one has finished its local scene. Advance
+    // the driver clock beyond the gameplay input timeout without sleeping for 40 seconds.
+    contexts[0].advance_allowed = true;
+    for (unsigned round = 0; round < 80; ++round) {
+        for (std::size_t peer = 0; peer < 2; ++peer) require(drivers[peer](contexts[peer], {}, clock()));
+        load_delay += 500;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(worlds[0].completed_tick() == 0 && worlds[1].completed_tick() == 0
+        && host->view().phase == viewer::LanPhase::barrier && join->view().phase == viewer::LanPhase::barrier,
+        "a slow loader cannot spend the other player's initial input window");
     for (auto& context : contexts) context.advance_allowed = true;
     wait_step = "live ticks";
     wait([&] { for (std::size_t peer = 0; peer < 2; ++peer) if (worlds[peer].completed_tick() < 10) require(drivers[peer](contexts[peer], {}, clock())); return worlds[0].completed_tick() == 10 && worlds[1].completed_tick() == 10; });

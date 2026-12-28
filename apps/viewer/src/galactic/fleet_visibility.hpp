@@ -28,6 +28,9 @@ struct FleetMapVisibility {
     bool view_everything{};
     // #3931 reveal: orbiting fleets show with their counts even when stealthed or unknown to the observer.
     bool reveal_orbit{};
+    // The synthetic fixture galaxy (no campaign root) publishes no observer, so there is no knowledge to filter by;
+    // its fleets all draw. A live campaign always has an observer, so this never relaxes a real session.
+    bool unobserved_fixture{};
 };
 
 } // namespace eawr::viewer::galactic

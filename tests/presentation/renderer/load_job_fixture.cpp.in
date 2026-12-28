@@ -37,6 +37,15 @@ struct Context final {
 };
 using Job = LoadJob<Context>;
 
+// Time that moves only when the test moves it: the number of gate polls in a budget does not depend on the host's load.
+struct ManualClock final {
+    using duration = std::chrono::steady_clock::duration;
+    using time_point = std::chrono::time_point<ManualClock, duration>;
+    static inline time_point current{};
+    static time_point now() { return current; }
+};
+using ManualJob = LoadJob<Context, ManualClock>;
+
 std::vector<Job::Step> steps() {
     std::vector<Job::Step> result;
     for (int index = 0; index < 11; ++index) {
@@ -201,10 +210,11 @@ int main() {
             int worked_destroyed = 0;
             Job* worker_job = nullptr;
             std::atomic<bool> worker_done{false};
-            int polls = 0;
+            std::atomic<int> polls{0};
             std::function<bool(Context&)> poll = [&](Context& context) {
+                const bool done = worker_done.load();
                 ++polls;
-                if (!worker_done.load()) {
+                if (!done) {
                     worker_job->append(poll);
                     wait_load_worker();
                     return true;
@@ -218,11 +228,12 @@ int main() {
             });
             worker_job = &waiting;
             std::thread worker([&] {
+                while (polls.load() == 0) std::this_thread::yield(); // the first poll always finds the worker busy
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 worker_done.store(true);
             });
             const auto started = std::chrono::steady_clock::now();
-            require(waiting.run_for(std::chrono::seconds(30)) == Job::Status::complete && polls > 1
+            require(waiting.run_for(std::chrono::seconds(30)) == Job::Status::complete && polls.load() > 1
                         && worked == std::vector<int>({20, 21}) && worked_destroyed == 1,
                     "a worker wait did not resume inside the same pump");
             require(std::chrono::steady_clock::now() - started < std::chrono::seconds(10), "a worker wait was not polled promptly");
@@ -307,22 +318,25 @@ int main() {
         {
             std::vector<int> gated_trace;
             int gated_destroyed = 0;
-            Job gated(std::make_unique<Context>(gated_trace, gated_destroyed), steps());
+            ManualJob gated(std::make_unique<Context>(gated_trace, gated_destroyed), steps());
             bool closed = true;
             int asked = 0;
-            // Simulate an early wake while the gate is still closed. A real 250 us sleep can
-            // exceed this entire 2 ms pump on Windows. The stuck gate below uses the real wait.
-            gated.set_gate([&] { ++asked; return closed; }, std::chrono::seconds(20),
-                           [](std::chrono::microseconds) { std::this_thread::yield(); });
-            for (int frame = 0; frame < 5; ++frame) {
-                const auto began = std::chrono::steady_clock::now();
-                require(gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending && gated_trace.empty(),
+            const auto ask = [&] { ++asked; return closed; };
+            gated.set_gate(ask, std::chrono::seconds(20), [](std::chrono::microseconds slice) { ManualClock::current += slice; });
+            for (int frame = 1; frame <= 5; ++frame) {
+                const auto began = ManualClock::now();
+                require(gated.run_for(std::chrono::milliseconds(2)) == ManualJob::Status::pending && gated_trace.empty(),
                         "a step started behind a closed gate");
-                require(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(500), "the gate held a frame past its budget");
+                require(ManualClock::now() - began == std::chrono::milliseconds(2), "the gate did not hold the frame for its budget");
+                require(asked == 8 * frame, "the closed gate was not asked again after every wait inside the budget");
             }
-            require(asked > 5, "the closed gate was not asked again inside the budget");
+            // A host that wakes the wait only after the budget: one question in that frame, and the frame still ends.
+            asked = 0;
+            gated.set_gate(ask, std::chrono::seconds(20), [](std::chrono::microseconds) { ManualClock::current += std::chrono::milliseconds(3); });
+            require(gated.run_for(std::chrono::milliseconds(2)) == ManualJob::Status::pending && gated_trace.empty() && asked == 1,
+                    "a wait past the budget did not end the frame");
             closed = false;
-            while (gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
+            while (gated.run_for(std::chrono::milliseconds(2)) == ManualJob::Status::pending) {}
             require(gated_trace == synchronous && gated_destroyed == 1, "the gate changed the order or the work");
 
             std::vector<int> notified_trace;
@@ -338,12 +352,26 @@ int main() {
 
             std::vector<int> stuck_trace;
             int stuck_destroyed = 0;
-            Job stuck(std::make_unique<Context>(stuck_trace, stuck_destroyed), steps());
-            stuck.set_gate([] { return true; }, std::chrono::milliseconds(30));
-            require(stuck.run_for(std::chrono::milliseconds(1)) == Job::Status::pending && stuck_trace.empty(), "a stuck gate released at once");
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-            while (stuck.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
-            require(stuck_trace == synchronous, "a gate that never opens held the load past its hold time");
+            ManualJob stuck(std::make_unique<Context>(stuck_trace, stuck_destroyed), steps());
+            stuck.set_gate([] { return true; }, std::chrono::milliseconds(30),
+                           [](std::chrono::microseconds slice) { ManualClock::current += slice; });
+            for (int frame = 0; frame < 15; ++frame)
+                require(stuck.run_for(std::chrono::milliseconds(2)) == ManualJob::Status::pending && stuck_trace.empty(),
+                        "a stuck gate released before its hold time");
+            require(stuck.run_for(std::chrono::milliseconds(2)) == ManualJob::Status::complete && stuck_trace == synchronous,
+                    "a gate that never opens held the load past its hold time");
+
+            // The real clock and the real wait: the frame ends, and the work runs once the gate opens.
+            std::vector<int> slept_trace;
+            int slept_destroyed = 0;
+            Job slept(std::make_unique<Context>(slept_trace, slept_destroyed), steps());
+            closed = true;
+            slept.set_gate([&] { return closed; });
+            require(slept.run_for(std::chrono::milliseconds(1)) == Job::Status::pending && slept_trace.empty(),
+                    "a step started behind a closed gate on the real clock");
+            closed = false;
+            while (slept.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
+            require(slept_trace == synchronous && slept_destroyed == 1, "the real gate wait lost work");
         }
 
         std::vector<int> failed;

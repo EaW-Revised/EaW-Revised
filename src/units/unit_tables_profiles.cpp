@@ -1,4 +1,5 @@
 #include "unit_tables_decode.hpp"
+#include "eawr/units/type_defaults.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/load_profile.hpp"
 
@@ -29,7 +30,7 @@ bool Loader::land_mount_ready(const Hardpoint& mount, const Weapon& weapon) {
     // but their decoded bool values alone cannot distinguish absent from an explicit No.
     auto shot = resolve(*input_.catalog, weapon.projectile, data::Category::game_object, mount.id, "Fire_Projectile_Type", report_);
     if (!shot) return false;
-    if (!iequals(shot->effective.type_name, "Projectile")
+    if (!iequals(shot->effective->type_name, "Projectile")
         || !flag(*shot, "Projectile_Does_Shield_Damage", true).has_value()
         || !flag(*shot, "Projectile_Does_Hitpoint_Damage", true).has_value()) {
         report_.missing(mount.id, "Fire_Projectile_Type", weapon.projectile, "expected a projectile with damage flags");
@@ -48,7 +49,7 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
             return;
         }
         record_layers(*object);
-        hardpoint.id = object->effective.object_id;
+        hardpoint.id = object->effective->object_id;
         const auto& owner_id = hardpoint.id;
         hardpoint.type_name = upper(object->text("Type"));
         if (hardpoint.type_name.empty()) {
@@ -95,26 +96,30 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
             hardpoint.health = health ? number(health->raw_text) : std::optional<Fixed>{Fixed{}};
             if (!hardpoint.health) {
                 // HD-06 / AU-82: retail reads the leading number and ignores trailing text, so a stray
-                // character inside the text keeps the number before it. With no leading number (or one outside
-                // the fixed range) the slot takes zero and starts destroyed.
+                // character inside the text keeps the number before it. A number too large for the fixed range
+                // keeps its largest value (LSL-P1). With no leading number the slot takes zero and starts destroyed.
                 const auto leading = data::retail::leading_number(health->raw_text);
+                const auto parsed = data::retail::float_value(health->raw_text);
                 std::string effective = "0";
                 bool keeps_number = false;
                 if (leading && leading->trailing_text && leading->value.raw() >= 0) {
                     hardpoint.health = leading->value;
                     effective = fixed_decimal(leading->value);
                     keeps_number = true;
+                } else if (!leading && parsed && parsed->value.raw() > 0) {
+                    hardpoint.health = parsed->value;
+                    effective = fixed_decimal(parsed->value);
+                    keeps_number = true;
                 } else {
                     hardpoint.health = Fixed{};
                 }
                 HardpointHealthDefault recovered{unit.id, hardpoint.id, trim(health->raw_text),
                     health->source.logical_path, health->source.layer_id, health->source.line, effective, keeps_number};
-                if (std::find(tables_.hardpoint_health_defaults.begin(), tables_.hardpoint_health_defaults.end(), recovered)
-                    == tables_.hardpoint_health_defaults.end())
-                    tables_.hardpoint_health_defaults.push_back(std::move(recovered));
+                add_health_default(std::move(recovered));
                 report_.note(owner_id, "Health", trim(health->raw_text),
                     !keeps_number ? "HD-06: malformed hardpoint Health uses zero; the slot starts destroyed and cannot fire"
-                        : "HD-06 / AU-82: trailing text after the hardpoint Health number is ignored; the leading number is used");
+                        : "HD-06 / AU-82: read as the retail float parse does; trailing text after the hardpoint Health number is "
+                          "ignored and a number beyond the fixed range saturates");
             }
         } else if (!land_host) {
             hardpoint.health = object->fixed("Health", report_, hardpoint.targetable);
@@ -262,13 +267,13 @@ std::vector<SpawnEntry> Loader::spawn_list(Object& object, const std::string_vie
             const auto row = tokens(node->raw_text);
             // AU-82: each occurrence reads its first type and count pair only.
             const auto value = row.size() >= 2
-                ? read_integer(row[1], report_, object.effective.object_id, tag) : std::nullopt;
+                ? read_integer(row[1], report_, object.effective->object_id, tag) : std::nullopt;
             if (row.size() > 2) {
-                report_.note(object.effective.object_id, std::string(tag), trim(node->raw_text),
+                report_.note(object.effective->object_id, std::string(tag), trim(node->raw_text),
                              "only the first type and count pair of an occurrence is read (AU-82)");
             }
             if (!value) {
-                if (row.size() < 2) report_.missing(object.effective.object_id, std::string(tag), trim(node->raw_text),
+                if (row.size() < 2) report_.missing(object.effective->object_id, std::string(tag), trim(node->raw_text),
                                 "expected squadron, count");
                 continue;
             }
@@ -286,14 +291,25 @@ void Loader::load_spawner(Object& object, UnitType& unit) {
             if (has_list) report_.note(unit.id, "Starting_Spawned_Units_Tech_0", {}, "list present without SPAWN_SQUADRON");
             return;
         }
+        // FL-24: a negative starting count reads as 0; a negative reserve stays unlimited (FL-02).
+        const auto starting_list = [&](const std::string& tag) {
+            auto rows = spawn_list(object, tag, true);
+            for (auto& row : rows) {
+                if (row.count >= 0) continue;
+                report_.note(unit.id, tag, row.squadron + ", " + std::to_string(row.count),
+                    "a negative starting count is read as 0; the entry launches nothing (FL-24)");
+                row.count = 0;
+            }
+            return rows;
+        };
         Spawner spawner;
-        spawner.starting = spawn_list(object, "Starting_Spawned_Units_Tech_0", true);
+        spawner.starting = starting_list("Starting_Spawned_Units_Tech_0");
         spawner.delay_seconds = object.fixed("Spawned_Squadron_Delay_Seconds", report_, true);
         spawner.reserves = spawn_list(object, "Reserve_Spawned_Units_Tech_0", input_.campaign_scene);
         spawner.campaign_starting[0] = spawner.starting;
         spawner.campaign_reserves[0] = spawner.reserves;
         for (unsigned tech = 1; tech < 6; ++tech) {
-            spawner.campaign_starting[tech] = spawn_list(object, "Starting_Spawned_Units_Tech_" + std::to_string(tech), true);
+            spawner.campaign_starting[tech] = starting_list("Starting_Spawned_Units_Tech_" + std::to_string(tech));
             spawner.campaign_reserves[tech] = spawn_list(object, "Reserve_Spawned_Units_Tech_" + std::to_string(tech), true);
         }
         if (!input_.campaign_scene && std::all_of(spawner.campaign_starting.begin(), spawner.campaign_starting.end(),
@@ -392,6 +408,8 @@ void Loader::load_planetary_weapon(Object& object, UnitType& unit) {
     weapon.damage = object.fixed("Projectile_Damage", report_, false);
     weapon.inaccuracy = inaccuracy(object, "Targeting_Fire_Inaccuracy");
     // WSW-45: the source's unauthored object turret extents default to 360/180.
+    // No land guard here, unlike read_object_weapon: this is the source of a space battle's bombardment (its SpaceBehavior is
+    // SPECIAL_WEAPON), so a facing-only source takes the same OW-04 path as any space object weapon.
     weapon.fires_forward = flag(object, "Fires_Forward", false).value_or(false);
     if (!weapon.fires_forward) {
         weapon.cone_width_degrees = object.fixed("Turret_Rotate_Extent_Degrees", report_, false)
@@ -484,6 +502,7 @@ void Frames::append_collision(const sim::math::Mat3x4& base, const std::uint32_t
     // Variants and repeated attachments often share the whole transform. Keep the
     // exact Q24 matrix as key. The slot belongs to the consuming unit, so only
     // the immutable indexed triangle buffers are shared between the output rows.
+    const std::lock_guard lock(collision_mutex);
     const auto [at, inserted] = collision.try_emplace(base.rows);
     if (inserted) append_collision_meshes(*model, frames, base, no_index, at->second);
     for (const auto& mesh : at->second) {
@@ -515,13 +534,18 @@ void Loader::load_body(Object& object, UnitType& unit) {
         const Frames* model = nullptr;
         if (unit.model.empty()) {
             report_.missing(unit.id, "Space_Model_Name", {}, "required tag is absent");
+            settle(); // no bones, so no attached model either
         } else {
             unit.model_path = model_path(unit.model);
-            model = frames(unit.model_path, unit.id);
+            model = frames(unit.model_path, unit.id, helper_ && attaches_new_model(unit.id));
             if (model == nullptr) unit.model_path.clear();
         }
-        // DS-01..03/07: this space slice admits the assigned source classes only.
-        if (iequals(unit.xml_type, "SpaceUnit") || iequals(unit.xml_type, "SpecialStructure")) {
+        // DS-01..03/07/11: every space body, whatever its class. SecondaryStructure and the ground classes keep
+        // their own gaps; a land table still reads the two first assigned classes only.
+        const bool survivor_source = iequals(unit.xml_type, "SpaceUnit") || iequals(unit.xml_type, "SpecialStructure")
+            || (input_.domain == sim::tactical::BattleDomain::space && !iequals(unit.xml_type, "SecondaryStructure")
+                && !lower(unit.xml_type).starts_with("ground"));
+        if (survivor_source) {
             const auto choices = tokens(object.text("Destruction_Survivors"));
             for (std::size_t index = 0; index + 1 < choices.size(); index += 2) {
                 const auto weight = data::retail::float_value(choices[index + 1]);
@@ -613,9 +637,8 @@ void Loader::load_body(Object& object, UnitType& unit) {
         unit.targeting_priority_set = object.text("Targeting_Priority_Set");
         if (unit.targeting_priority_set.empty()) {
             if (mobile) report_.missing(unit.id, "Targeting_Priority_Set", {}, "required tag is absent");
-        } else if (std::none_of(priority_ids_.begin(), priority_ids_.end(),
-                                [&](const std::string& id) { return iequals(id, unit.targeting_priority_set); })) {
-            priority_ids_.push_back(unit.targeting_priority_set);
+        } else {
+            want_priority_set(unit.targeting_priority_set);
         }
         unit.targeting_max_attack_distance = object.fixed("Targeting_Max_Attack_Distance", report_, station || mobile);
         unit.targeting_min_attack_distance = object.fixed("Targeting_Min_Attack_Distance", report_, false);
@@ -665,6 +688,12 @@ void Loader::load_body(Object& object, UnitType& unit) {
         unit.fog_box_offset.x = object.fixed("Custom_Hard_XExtent_Offset", report_, false).value_or(Fixed{});
         unit.fog_box_offset.y = object.fixed("Custom_Hard_YExtent_Offset", report_, false).value_or(Fixed{});
         load_selection(object, unit);
+        // LSL-02 / MV-01: a type that flies keeps the type default for a speed or turn rate it omits. Pads, obstacles and
+        // markers have no space locomotor and stay without one.
+        if (input_.domain == sim::tactical::BattleDomain::space && !station && unit.cancels_hyperspace) {
+            if (!movement.max_speed) movement.max_speed = type_default_max_speed;
+            if (!movement.max_rate_of_turn) movement.max_rate_of_turn = type_default_max_rate_of_turn;
+        }
         // #74: the shield behaviour, and what projectiles hit.
         unit.shielded = has_behavior(object, "SHIELDED");
         unit.passive_missile_shield_radius = object.fixed("Passive_Missile_Shield_Radius", report_, false);
@@ -814,7 +843,7 @@ void Loader::load_team(Object& object, UnitType& unit) {
         // fallback is established).
         if (!team) return;
         record_layers(*team);
-        unit.team_type = team->effective.object_id;
+        unit.team_type = team->effective->object_id;
         unit.team_movement.max_speed = team->fixed("Max_Speed", report_, false);
         unit.team_movement.min_speed = team->fixed("Min_Speed", report_, false);
         unit.team_movement.deceleration = team->fixed("OverrideDeceleration", report_, false);
@@ -879,6 +908,9 @@ void Loader::load_deploy_poses(Object& object, UnitType& unit) {
     if (input_.filesystem == nullptr || unit.model_path.empty()) return;
     if (std::none_of(unit.abilities.begin(), unit.abilities.end(),
             [](const Ability& ability) { return iequals(ability.type, "SPOILER_LOCK"); })) return;
+    // UA-06: the drawn S-foils turn at this rate, whether or not a clip moves a weapon bone.
+    const auto rate = object.fixed("Deployment_Anim_Rate", report_, false).value_or(Fixed::from_raw(Fixed::scale));
+    unit.deployment_anim_rate = rate;
     std::vector<std::uint32_t> wanted;
     const auto want = [&](const BonePoint& point) {
         if (point.position && !point.from_attached_model && point.owner_bone_index) wanted.push_back(*point.owner_bone_index);
@@ -914,7 +946,6 @@ void Loader::load_deploy_poses(Object& object, UnitType& unit) {
             "WDP-01: a DEPLOY/UNDEPLOY clip pair is missing beside the model; its weapon bones keep their bind points");
         return;
     }
-    const auto rate = object.fixed("Deployment_Anim_Rate", report_, false).value_or(Fixed::from_raw(Fixed::scale));
     DeployPoseData data;
     data.bones = wanted;
     std::vector<Vec3> bind;

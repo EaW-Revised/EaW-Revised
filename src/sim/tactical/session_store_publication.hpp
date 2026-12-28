@@ -29,6 +29,9 @@ struct SessionStorePublication {
         math::Vec3 target{};
     };
     std::unordered_map<EntityId, PredictedPathEntry> predicted_paths;
+    // #10110: launched object to the unit whose hangar launched it, for the launch log lines. Never hashed, never
+    // checkpointed: after a load only the squadrons linked to a bay still name their carrier.
+    std::map<EntityId, EntityId> launch_carriers;
     // PL-01: sparse disjoint staging retains capacity across ticks; snapshots own only live rows.
     std::array<std::vector<std::pair<std::size_t, SnapshotPredictedPath>>, tick_partition_count> prediction_scratch;
     std::uint64_t predicted_path_builds{}; // plans copied so far (work counter)
@@ -38,6 +41,7 @@ struct SessionStorePublication {
     std::function<void(std::string_view, bool)> commit_observer;
     std::shared_ptr<StateHasher> hasher; // #637: null hashes on the stepping thread
     StateHashPolicy hash_policy{StateHashPolicy::always}; // on_demand: steps skip the encode + hash
+    bool state_bytes_kept{}; // #7556: a hashed tick also returns its encoding
 };
 
 } // namespace eawr::sim::tactical::session_detail

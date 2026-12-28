@@ -1,7 +1,9 @@
 #pragma once
 
 #include "eawr/sim/math/fixed.hpp"
+#include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
 #include <cstdint>
@@ -19,7 +21,7 @@
 // Pure functions of their inputs: no clock, thread or host input, nothing hashed or saved here.
 namespace eawr::sim::tactical {
 
-// WLAB-01: the engine numbers its authorable kinds 1 to 75 (the order the command bar already lists, AB-04).
+// WLAB-01: the engine numbers its authorable kinds 1 to 75 (the order the command bar already lists, CBA-04).
 inline constexpr std::uint32_t ability_vocabulary_count = 75;
 
 struct AbilityVocabularyEntry {
@@ -49,7 +51,7 @@ struct AbilityKindFlags {
     bool nebula_disabled{true};        // set for every kind of the stock table; the enabled gate's nebula step reads it
     bool team{};                       // acts on the container
     bool force_cancelled{};            // refused while the unit is Force disabled (WLAB-06 step 3, WLAB-08)
-    bool targeted{};                   // the command bar asks for a target first (AB-09): a switch-on carries an object or a point
+    bool targeted{};                   // the command bar asks for a target first (CBA-09): a switch-on carries an object or a point
     AbilityBehaviour behaviour{AbilityBehaviour::none};
     AbilityRoute route{AbilityRoute::unit};
     friend constexpr bool operator==(const AbilityKindFlags&, const AbilityKindFlags&) noexcept = default;
@@ -141,6 +143,15 @@ struct AbilityRangeContext {
 // the command card on the company wrapper.
 inline constexpr std::uint32_t land_attack_activation_slot = 0xfffe0016U;
 inline constexpr std::uint32_t land_confusion_destination_slot = 0xfffe0017U;
+inline constexpr std::uint32_t land_burning_slot = 0xfffe0018U; // LR11-39/41, coordinator-reserved
+// LR11-38..42: Burning_Damage_Per_Second, On_Fire_Speed_Modifier, Targeting_Allowed_When_Burning,
+// Can_Indigenous_Unit_Stop of a combustible type. `walks` is false for LAND_TEAM_INFANTRY_LOCOMOTOR.
+struct LandBurnRule {
+    math::Fixed damage_per_second{}, speed{};
+    bool targeting{}, can_stop{}, walks{};
+    friend bool operator==(const LandBurnRule&, const LandBurnRule&) = default;
+};
+inline constexpr std::uint32_t land_burn_interval = 30; // LR11-39: frames, code value
 enum class LandAttackStyle : std::uint8_t { manual, earthquake, generic, eat, sweep };
 struct LandAttackProfile {
     LandAttackStyle style{};
@@ -154,17 +165,35 @@ struct LandAttackProfile {
     bool terminate_on_move{};
     std::uint32_t duration{}, max_victims{};
     bool heal{};
-    std::uint32_t charge_frames{};
-    std::uint32_t attach_frame{}, damage_frame{};
-    math::Fixed heal_amount{}, arc_width{}, arc_min{}, arc_max{};
+    std::uint32_t charge_frames{}; // WLAB-55: how long a directed drain rests after it ends
+    std::uint32_t attach_frame{}, damage_frame{}, toss_release_frame{};
+    math::Fixed heal_amount{}, arc_width{}, arc_min{}, arc_max{}, speed{};
+    math::Fixed catch_distance{}, periodic_damage{};
+    std::string projectile_damage;
+    std::uint32_t damage_type{no_type_index};
+    bool shield_damage{true}, hitpoint_damage{true};
     bool reverse_sweep{};
+    DamageKind damage_kind{DamageKind::unspecified}; // UA-07: a creature attack's authored Damage_Type; presentation only
+    // WLAB-55: Drain_Effect_Name between the caster's and the victim's bones, and the cue of the activation. Presentation only.
+    std::string beam_effect, source_bone, target_bone, activate_sfx;
 };
+
+// LR11-25: coordinates relative to the caster. Activation limits do not bound collateral.
+struct LandFlameSpray {
+    math::Vec2 midpoint;
+    math::Fixed radius, direction, threshold, amount;
+    bool primary_ready{};
+    [[nodiscard]] bool covers(math::Vec2 offset, bool primary) const;
+};
+[[nodiscard]] std::optional<LandFlameSpray> land_flame_spray(const LandAttackProfile& data,
+    math::Vec2 aim, std::uint64_t elapsed_frames);
 
 enum class AbilityRange : std::uint8_t { in_range, too_far, too_close };
 // With no target a handler is close enough and not too close. With one, `distance` is checked against the context's
-// maximum (the weapon's own `weapon_max` where the context has none or a non-positive one) and its minimum.
+// maximum (the weapon's own `weapon_max` where the context has none or a non-positive one) and its minimum. As for a weapon
+// (W-05, WWP-21), the maximum reaches to the target's soft radius and the minimum does not count it.
 [[nodiscard]] AbilityRange land_ability_range(const AbilityRangeContext& context, bool has_target,
-    math::Fixed distance, math::Fixed weapon_max) noexcept;
+    math::Fixed distance, math::Fixed weapon_max, math::Fixed target_radius = {}) noexcept;
 
 // What an effect may ask of the session beyond its own slot (#3239). The session supplies it on a switch; it is null on an
 // expiry and in a test that registers a plain effect, and an effect that needs it does nothing without it.

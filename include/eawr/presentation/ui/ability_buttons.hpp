@@ -13,6 +13,9 @@
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/combat.hpp"
+#include "eawr/sim/tactical/instance.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
 #include <cstddef>
@@ -28,7 +31,7 @@ namespace eawr::data { class Catalog; }
 
 namespace eawr::presentation::ui {
 
-// AB-03: one unit's state of one of its abilities.
+// CBA-03: one unit's state of one of its abilities.
 enum class AbilityStatus : std::uint8_t { ready, active, recharging, disabled };
 [[nodiscard]] std::string_view to_string(AbilityStatus status) noexcept;
 struct UnitAbilityState {
@@ -53,8 +56,8 @@ struct AbilityRequest {
     Kind kind{Kind::activate};
     std::uint32_t ability{ability_none};
     std::vector<sim::EntityId> units; // the group's card units, in card order
-    bool targeted{};                  // activate: the ability first takes a target (AB-09)
-    // #561 (AB-11): the target unit a targeted activation was aimed at; none while it still
+    bool targeted{};                  // activate: the ability first takes a target (CBA-09)
+    // #561 (CBA-11): the target unit a targeted activation was aimed at; none while it still
     // waits for one.
     sim::EntityId target{sim::invalid_entity_id};
     std::optional<sim::math::Vec3> position{}; // world-point abilities; zero retains owner-position fallback
@@ -66,22 +69,28 @@ public:
     virtual void request(const AbilityRequest& request) = 0;
 };
 
-// AB-04: the engine's icon for an ability type; empty when the table has none.
+// CBA-04: the engine's icon for an ability type; empty when the table has none.
 [[nodiscard]] std::string_view ability_icon(std::uint32_t ability) noexcept;
 [[nodiscard]] std::string resolved_ability_icon(std::string_view type, std::uint32_t ability,
     const data::Catalog* objects, const std::function<bool(std::string_view)>& available);
-// AB-09: abilities that take a target before they fire.
+// CBA-09: abilities that take a target before they fire.
 [[nodiscard]] bool ability_targeted(std::uint32_t ability) noexcept;
 // WLAB-28: a targeted ability that is aimed at an own or allied unit; the others aim at an enemy.
 [[nodiscard]] bool ability_targets_friendly(std::uint32_t ability) noexcept;
-// CU-09, WHE-14, WHE-57: whether the authored target filter of the aimed ability admits a victim of this
-// exact type and category mask, so the pointer can refuse a target the order would refuse. `nested` is the
-// aiming unit's nested handlers; an ability without a handler of its kind has no filter to apply and admits
-// (the simulation stays the authority). Several handlers of one kind admit when any does.
+// CU-09, WHE-14, WHE-57: whether the aimed ability's own target gates (special_target_admitted, the rule the order path
+// applies) admit this victim, so the pointer refuses a target the order would refuse. `nested` is the aiming unit's
+// nested handlers; an ability without a handler of its kind has no gate to apply and admits (the simulation stays the
+// authority). Several handlers of one kind admit when any does.
+[[nodiscard]] bool ability_target_admitted(std::span<const sim::tactical::SpecialAbilityProfile> nested,
+    std::uint32_t ability, const sim::tactical::SpecialTargetState& victim) noexcept;
+// The published instance's side of those gates. Null tables leave their gates open.
+[[nodiscard]] sim::tactical::SpecialTargetState ability_target_state(const sim::tactical::TacticalInstance& victim,
+    const sim::tactical::CombatTable* combat, const sim::tactical::MotionTable* motion) noexcept;
+// The authored filter alone, for a victim known only by its exact type and category mask.
 [[nodiscard]] bool ability_target_admitted(std::span<const sim::tactical::SpecialAbilityProfile> nested,
     std::uint32_t ability, sim::tactical::TypeId victim_type, std::uint64_t victim_categories) noexcept;
 
-// AB-01..AB-07: one ability button.
+// CBA-01..CBA-07: one ability button.
 struct AbilityButton {
     std::size_t component{};     // special_button_<component>
     std::uint32_t ability{ability_none};
@@ -94,7 +103,7 @@ struct AbilityButton {
     std::vector<sim::EntityId> units; // the group's card units
     std::string_view disabled_reason{}; // RG-03: borrowed from immutable process-lifetime policy text
 };
-// AB-08: an ability mark on a unit card.
+// CBA-08: an ability mark on a unit card.
 struct CardAbilityMark {
     std::size_t slot{};
     bool second{};
@@ -106,8 +115,8 @@ struct AbilityBar {
     std::vector<AbilityButton> buttons;
     std::vector<CardAbilityMark> marks;
 };
-inline constexpr float ability_button_shift = 14.0F; // shell units (AB-01)
-inline constexpr float card_mark_scale = 0.75F;      // AB-08
+inline constexpr float ability_button_shift = 14.0F; // shell units (CBA-01)
+inline constexpr float card_mark_scale = 0.75F;      // CBA-08
 
 // The buttons and card marks of a card layout. `icon` names a card unit's icon for its first
 // (false) or second (true) ability: the type's Alternate_Icon_Name, else ability_icon().
@@ -115,12 +124,12 @@ inline constexpr float card_mark_scale = 0.75F;      // AB-08
                                      const AbilityState& state,
                                      const std::function<std::string_view(const CardUnit& unit, bool second)>& icon);
 
-// AB-09: a left (activate or deactivate) or right (autofire) release on `button`; nothing when no
+// CBA-09: a left (activate or deactivate) or right (autofire) release on `button`; nothing when no
 // unit of the group can take the request.
 [[nodiscard]] std::optional<AbilityRequest> ability_click(const AbilityButton& button, bool right,
                                                           const AbilityState& state);
 
-// AB-10: the ability whose key-map row (docs/ui/keyboard-map.md, the AB-10 rows) answers to `chord` in the
+// CBA-10: the ability whose key-map row (docs/ui/keyboard-map.md, the CBA-10 rows) answers to `chord` in the
 // player's map: an override, else the default. Nothing when no ability row does, and nothing for an unbound row
 // (KM-B2): a rebound ability answers on its new chord only.
 [[nodiscard]] std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept;

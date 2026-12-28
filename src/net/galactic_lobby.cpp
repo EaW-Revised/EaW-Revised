@@ -59,7 +59,7 @@ std::size_t galactic_lobby_human_row_limit(const gc::MpLobbyCampaign& campaign, 
     return std::min(rows, galactic_lobby_max_human_sides);
 }
 
-std::uint32_t galactic_lobby_max_humans(const gc::MpLobbyCampaign&, const std::uint32_t seat_limit, const std::size_t) noexcept {
+std::uint32_t galactic_lobby_max_humans(const gc::MpLobbyCampaign&, const std::uint32_t seat_limit) noexcept {
     // #8820, #8853: nobody picks a player count in advance. Every campaign room, versus or co-op, opens at the seat limit whatever the
     // campaign's faction count or the staging dialog's rows: the factions bound the human SIDES, and a human past the last free faction
     // shares a side as a co-op seat. The dialog draws every human of a shared row: a slot's stacked cells each list all of its humans
@@ -72,8 +72,8 @@ std::uint32_t galactic_lobby_room_capacity(const std::uint32_t seat_limit) noexc
 }
 
 bool galactic_lobby_has_admission_space(const gc::MpLobbyCampaign& campaign, const std::uint32_t transport_capacity,
-    const std::size_t occupied, const std::size_t dialog_rows) noexcept {
-    return occupied < galactic_lobby_max_humans(campaign, transport_capacity, dialog_rows);
+    const std::size_t occupied) noexcept {
+    return occupied < galactic_lobby_max_humans(campaign, transport_capacity);
 }
 
 const gc::MpLobbyCampaign* galactic_lobby_host_campaign(const std::span<const gc::MpLobbyCampaign> campaigns,
@@ -93,6 +93,15 @@ const gc::MpLobbyCampaign* galactic_lobby_host_campaign(const std::span<const gc
 LobbyGameMode lobby_game_mode(const LobbyGame& game) noexcept {
     const std::string_view bytes(reinterpret_cast<const char*>(game.options.data()), game.options.size());
     return has_tag(bytes) ? LobbyGameMode::galactic : LobbyGameMode::skirmish;
+}
+
+bool lobby_edit_resets_ready(const LobbyGame& before, const LobbyGame& after) {
+    if (before == after) return false;
+    const auto mode = lobby_game_mode(after);
+    if (lobby_game_mode(before) != mode || !lobby_ready_rules(mode).edits_keep_ready || before.map != after.map) return true;
+    const auto old_options = decode_galactic_lobby_game(before), new_options = decode_galactic_lobby_game(after);
+    if (!old_options || !new_options) return true; // unreadable: ask again rather than keep an acceptance of the unknown
+    return new_options.value().cheats_permitted && !old_options.value().cheats_permitted;
 }
 
 std::optional<gc::HumanSideId> galactic_lobby_side(const GalacticLobbyOptions& options, gc::PlayerId player) noexcept {
@@ -233,11 +242,35 @@ core::Result<GalacticLobbyOptions> default_galactic_lobby_options(const gc::MpLo
     return core::Result<GalacticLobbyOptions>::success(std::move(options));
 }
 
+std::string galactic_custom_limits_text(const gc::MpLobbyCampaign& campaign) {
+    const auto limits = gc::lobby_custom_limits(campaign);
+    return "credits " + std::to_string(limits.minimum_credits) + " to " + std::to_string(limits.maximum_credits)
+        + ", tech levels " + std::to_string(limits.minimum_tech) + " to " + std::to_string(limits.maximum_tech);
+}
+
+core::Result<void> check_galactic_custom_limits(const gc::MpLobbyCampaign& campaign, const GalacticLobbyOptions& options) {
+    if (!options.custom || gc::lobby_custom_limits(campaign).admits({options.credits, options.starting_tech, options.maximum_tech}))
+        return core::Result<void>::success();
+    if (options.maximum_tech < options.starting_tech) return refuse("The maximum tech level is below the starting tech level.");
+    return refuse("Custom settings are out of range. This campaign takes " + galactic_custom_limits_text(campaign) + ".");
+}
+
+gc::MpLobbyCustomValues galactic_lobby_custom_values(const gc::MpLobbyCampaign& campaign, const GalacticLobbyOptions& options,
+    const gc::PlayerId row) {
+    const auto limits = gc::lobby_custom_limits(campaign);
+    if (options.custom) {
+        const gc::MpLobbyCustomValues chosen{options.credits, options.starting_tech, options.maximum_tech};
+        return limits.usable() ? limits.clamp(chosen) : chosen;
+    }
+    const auto faction = std::find_if(campaign.factions.begin(), campaign.factions.end(), [&](const auto& value) { return value.player == row; });
+    return faction == campaign.factions.end() ? gc::MpLobbyCustomValues{} : faction->authored;
+}
+
 namespace {
 // Everything that can be checked without the seats: the campaign, the rows against local content, the custom
 // settings and the planned human sides.
 core::Result<const gc::MpLobbyCampaign*> check_options(const LobbyGame& game, const GalacticLobbyOptions& options,
-    std::span<const gc::MpLobbyCampaign> catalog, const std::size_t dialog_rows) {
+    std::span<const gc::MpLobbyCampaign> catalog, const std::size_t dialog_rows, const bool starting) {
     const auto* campaign = find_campaign(catalog, game.map);
     if (!campaign) return refuse<const gc::MpLobbyCampaign*>("Campaign " + game.map + " is not an eligible campaign installed here.");
     if (options.difficulty.empty() || options.difficulty.size() > gc::mp_roster_max_text)
@@ -259,6 +292,11 @@ core::Result<const gc::MpLobbyCampaign*> check_options(const LobbyGame& game, co
             || (campaign->minimum_custom_tech && options.starting_tech < *campaign->minimum_custom_tech)
             || (campaign->maximum_custom_tech && options.maximum_tech > *campaign->maximum_custom_tech))
             return refuse<const gc::MpLobbyCampaign*>("Custom credits or tech levels are out of range.");
+        // A new campaign starts within the full limits. Staging does not ask for them: a saved game publishes its own settings to
+        // the room before it is transferred, and one made before the default limits applied may lie outside them.
+        if (starting)
+            if (auto limits = check_galactic_custom_limits(*campaign, options); !limits)
+                return core::Result<const gc::MpLobbyCampaign*>::failure(limits.error());
     } else if (options.credits != 0 || options.starting_tech != 0 || options.maximum_tech != 0 || !options.allow_heroes) {
         return refuse<const gc::MpLobbyCampaign*>("Custom settings are set without the custom option.");
     }
@@ -359,20 +397,19 @@ core::Result<void> follow_galactic_choice(const LobbySnapshot& before, LobbySnap
 
 std::optional<gc::PlayerId> galactic_lobby_admission_row(const GalacticLobbyOptions& options, const gc::MpLobbyCampaign& campaign,
     const LobbySnapshot& room, const bool staged, const std::size_t dialog_rows) {
-    if (staged && !galactic_lobby_has_admission_space(campaign, room.capacity, room.seats.size(), dialog_rows)) return std::nullopt;
+    if (staged && !galactic_lobby_has_admission_space(campaign, room.capacity, room.seats.size())) return std::nullopt;
     return galactic_lobby_newcomer_row(options, campaign, room, dialog_rows);
 }
 
 std::uint32_t galactic_lobby_saved_room_humans(const std::span<const gc::MpLobbyCampaign> campaigns, const std::string_view host_campaign,
-    const std::uint32_t transport_capacity, const std::size_t dialog_rows) noexcept {
+    const std::uint32_t transport_capacity) noexcept {
     const auto* host = galactic_lobby_host_campaign(campaigns, host_campaign);
-    return host != nullptr ? galactic_lobby_max_humans(*host, transport_capacity, dialog_rows) : transport_capacity;
+    return host != nullptr ? galactic_lobby_max_humans(*host, transport_capacity) : transport_capacity;
 }
 
 std::optional<gc::PlayerId> galactic_lobby_saved_admission_row(const GalacticLobbyOptions& options,
-    const std::span<const gc::MpLobbyCampaign> campaigns, const std::string_view host_campaign, const LobbySnapshot& room, const bool staged,
-    const std::size_t dialog_rows) {
-    if (staged && room.seats.size() >= galactic_lobby_saved_room_humans(campaigns, host_campaign, room.capacity, dialog_rows)) return std::nullopt;
+    const std::span<const gc::MpLobbyCampaign> campaigns, const std::string_view host_campaign, const LobbySnapshot& room, const bool staged) {
+    if (staged && room.seats.size() >= galactic_lobby_saved_room_humans(campaigns, host_campaign, room.capacity)) return std::nullopt;
     const GalacticLobbyRow* best = nullptr;
     std::ptrdiff_t best_count = 0;
     for (const auto& candidate : options.rows) {
@@ -456,7 +493,7 @@ core::Result<void> validate_galactic_lobby(const LobbySnapshot& snapshot, bool s
     const std::size_t dialog_rows) {
     auto options = decode_galactic_lobby_game(snapshot.game);
     if (!options) return core::Result<void>::failure(options.error());
-    auto campaign = check_options(snapshot.game, options.value(), catalog, dialog_rows);
+    auto campaign = check_options(snapshot.game, options.value(), catalog, dialog_rows, starting);
     if (!campaign) return core::Result<void>::failure(campaign.error());
     if (auto seats = check_seats(snapshot, options.value(), starting); !seats) return seats;
     if (starting) {
@@ -477,7 +514,7 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     using Result = core::Result<gc::MpRoster>;
     auto options = decode_galactic_lobby_game(snapshot.game);
     if (!options) return Result::failure(options.error());
-    auto campaign = check_options(snapshot.game, options.value(), catalog, 0);
+    auto campaign = check_options(snapshot.game, options.value(), catalog, 0, false);
     if (!campaign) return Result::failure(campaign.error());
     if (auto seats = check_seats(snapshot, options.value(), false); !seats) return Result::failure(seats.error());
     const auto& value = options.value();
@@ -507,7 +544,10 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
         auto player = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& row) {
             return row.player == seat.selection.slot;
         });
-        if (player != roster.players.end() && !held.contains(player->player)) player->display_name = seat.selection.name;
+        if (player != roster.players.end() && !held.contains(player->player)) {
+            player->display_name = seat.selection.name;
+            player->manual_abilities = !seat.selection.autofire; // AB-45
+        }
         roster.seats.push_back({seat.seat, seat.selection.slot, sim::SeatKind::human, slot++, true, side});
         held.insert(seat.selection.slot);
         leads.emplace(side, seat.seat); // the lowest seat of a side leads it

@@ -1,4 +1,5 @@
 #include "../support/env.hpp"
+#include "eawr/core/load_profile.hpp"
 #include "eawr/data/xml.hpp"
 #include "../support/temp_dir.hpp"
 #include "../support/check.hpp"
@@ -17,9 +18,11 @@
 #include <map>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,12 +39,19 @@ void override_free_identity() {
     eawr::units::GalacticTypeTable table; table.types.push_back(unchanged);
     // Independent v6 fixture digest: no space override was authored. Re-pinned for the
     // Piracy_Value_Credits field added to the identity (#b92e9cbcf, WGM-150): one more absent-optional byte.
+    // Re-pinned again for Score_Cost_Credits (#12246, WBF-45): one more absent-optional byte, 304 to 305 encoded bytes.
     constexpr std::array<std::uint8_t, 32> baseline{
-        0xf2, 0xc9, 0x71, 0xcb, 0xe7, 0xfc, 0xb6, 0x25,
-        0x11, 0x03, 0xeb, 0xb7, 0xd2, 0xe8, 0x63, 0x21,
-        0xeb, 0x1d, 0xa9, 0x59, 0xa1, 0x73, 0x22, 0x81,
-        0xc8, 0x33, 0x46, 0xd9, 0x03, 0x76, 0x9c, 0x06};
+        0x9d, 0x6e, 0x0a, 0x6d, 0xdd, 0x25, 0x2f, 0x33,
+        0xf1, 0xae, 0xd0, 0x85, 0x42, 0x36, 0xd4, 0x39,
+        0xc9, 0x64, 0xe7, 0xa6, 0xe3, 0xba, 0x3a, 0x4f,
+        0x6e, 0xcc, 0x0f, 0x18, 0x54, 0xa6, 0x6d, 0x23};
     const auto current = eawr::units::galactic_content_identity(table);
+    if (current != baseline) {
+        // The digest itself, two hex digits a byte (sha256_hex would hash it once more).
+        std::cerr << "v6 fixture digest is now ";
+        for (const auto byte : current) std::cerr << "0123456789abcdef"[byte >> 4] << "0123456789abcdef"[byte & 15];
+        std::cerr << '\n';
+    }
     expect(current == baseline, "WR-85 v6 content identity matches the reviewed fixture bytes");
     table.types.front().space_override_population_value = Fixed{};
     expect(eawr::units::galactic_content_identity(table) != current,
@@ -108,7 +118,15 @@ void build_level_fixup() {
     const auto loaded = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
     expect(static_cast<bool>(loaded), "level fixup loads");
     if (!loaded) return;
+    namespace profile = eawr::core::load_profile;
+    profile::Recording recording;
+    profile::active = &recording;
     const auto table = eawr::units::galactic_type_table(loaded.value().catalog);
+    static_cast<void>(eawr::units::galactic_economic_table(loaded.value().catalog));
+    profile::active = nullptr;
+    expect(recording.costs[static_cast<std::size_t>(profile::Phase::catalog_resolve)].calls > 0
+        && recording.counters[static_cast<std::size_t>(profile::Counter::resolve_copies)] == 0,
+        "#7368: the galactic type tables look objects up without copying them");
     const auto level = [&](const std::string_view name) -> const eawr::units::GalacticType* {
         const auto* type = table.find(name);
         expect(type != nullptr, name);
@@ -233,6 +251,8 @@ void member_timeline() {
       <GroundUnit Name="Twin"/>
       <GroundCompany Name="Holder"><Company_Units>Twin</Company_Units></GroundCompany>
       <GroundUnit Name="Selfie"><Variant_Of_Existing_Type>Selfie</Variant_Of_Existing_Type></GroundUnit>
+      <GroundUnit Name="SelfieKid"><Variant_Of_Existing_Type>selfie</Variant_Of_Existing_Type></GroundUnit>
+      <GroundUnit Name="Orphan"><Variant_Of_Existing_Type>Nowhere</Variant_Of_Existing_Type></GroundUnit>
     </Types>)xml");
     const auto duplicate_filesystem = eawr::vfs::Vfs::mount(mounts);
     expect(static_cast<bool>(duplicate_filesystem), "duplicate-name fixture mounts");
@@ -246,6 +266,11 @@ void member_timeline() {
         expect(duplicated && duplicated.value().catalog.member_flags("Twin")
             && duplicated.value().catalog.member_flags("Twin").value().ground_company_member,
             "a roster reference marks the duplicate that catalog lookups answer");
+        std::vector<std::string> noted;
+        if (duplicated) for (const auto& note : duplicated.value().notes)
+            if (note.code == eawr::core::load_note_codes::incomplete_variant) noted.push_back(note.object);
+        expect(noted == std::vector<std::string>{"Selfie", "SelfieKid"},
+            "RGC-74: a type based on itself and its variant are noted; one with an absent base is not");
     }
 
     {
@@ -290,6 +315,13 @@ void member_timeline() {
         const auto type0 = long_chain.value().catalog.member_flags("Type0");
         expect(type0 && type0.value() == eawr::data::TypeMemberFlags{false, false},
             "an incomplete variant keeps the retail initial false bits");
+        // Pass zero completes Type11 and Type10's file comes before it, so each later pass completes one more type.
+        const auto chain_of = [&](const char* id) {
+            const auto resolved = long_chain.value().catalog.resolve(id);
+            return resolved ? resolved.value().chain.size() : std::size_t{0};
+        };
+        expect(chain_of("Type0") == 1 && chain_of("Type1") == 1 && chain_of("Type2") == 10 && chain_of("Type11") == 1,
+            "a type the ten passes leave incomplete resolves with its own tags, one below the limit with its bases");
     }
 
     // #9998 (Soafe 'A Galaxy at War'): stray root-level elements with no Name sit in a game-object file. They are left out with
@@ -413,6 +445,69 @@ void retail_numeric_families() {
         "empty and TBD keep inherited values");
 }
 
+// Every field of a table, issues and provenance included (galactic_content_identity leaves some out on purpose).
+std::string every_field(const eawr::units::GalacticTypeTable& table) {
+    std::string out;
+    const auto text = [&](const std::string_view value) { out += std::to_string(value.size()); out += ':'; out += value; };
+    const auto whole = [&](const auto value) { text(std::to_string(value)); };
+    const auto maybe = [&](const auto& value) {
+        if (!value) { out += '-'; return; }
+        if constexpr (std::is_same_v<std::decay_t<decltype(*value)>, Fixed>) whole(value->raw());
+        else whole(static_cast<std::int64_t>(*value));
+    };
+    const auto list = [&](const std::vector<std::string>& values) { whole(values.size()); for (const auto& value : values) text(value); };
+    whole(table.types.size());
+    for (const auto& t : table.types) {
+        text(t.name); text(t.object_class); text(t.file); whole(t.line);
+        for (const auto* value : {&t.hyperspace_speed, &t.population_value, &t.space_override_population_value, &t.political_control,
+                 &t.cheap_bribe_cost, &t.expensive_bribe_cost, &t.build_cost_credits, &t.piracy_value_credits, &t.build_time_seconds,
+                 &t.maintenance_cost, &t.ai_combat_power}) maybe(*value);
+        for (const auto* value : {&t.squadron_capacity, &t.tech_level, &t.required_ground_base_level, &t.required_star_base_level,
+                 &t.base_level, &t.additional_population_capacity, &t.build_limit_current_per_player, &t.build_limit_lifetime_per_player,
+                 &t.build_advances_tech_level}) maybe(*value);
+        for (const auto* value : {&t.can_hyperspace_without_ability, &t.hyperspace_capable, &t.always_spawn_in_orbit,
+                 &t.build_initially_locked, &t.build_requires_initial_placement, &t.build_time_reduced_by_multiple_factories,
+                 &t.ground_company_member, &t.squadron_member, &t.named_hero, &t.superweapon_killer, &t.stealth_company,
+                 &t.can_participate_in_space, &t.stays_in_transport, &t.generic_hero}) maybe(*value);
+        for (const auto* value : {&t.next_level_base, &t.political_faction, &t.required_special_structures, &t.company_transport,
+                 &t.additional_creation_type, &t.unique_space_unit, &t.unique_ground_unit, &t.land_bomber_type, &t.sellable}) text(*value);
+        for (const auto* value : {&t.required_orbiting_units, &t.required_planets, &t.affiliation, &t.squadron_units, &t.company_units,
+                 &t.category_mask, &t.behavior, &t.space_behavior, &t.land_behavior, &t.galactic_behavior}) list(*value);
+        for (const auto& row : t.starting_spawned_units) { whole(row.size()); for (const auto& spawn : row) { text(spawn.type); whole(spawn.count); } }
+        whole(t.strength_bonuses.size());
+        for (const auto& bonus : t.strength_bonuses) {
+            list(bonus.categories); maybe(bonus.health); maybe(bonus.damage); maybe(bonus.enhancement); whole(int{bonus.defense});
+        }
+        whole(t.initial_stealth.size());
+        for (const auto& stealth : t.initial_stealth) { maybe(stealth.initially_enabled); text(stealth.activation_style); maybe(stealth.evade_chance); }
+        whole(t.control_abilities.size());
+        for (const auto& ability : t.control_abilities) {
+            text(ability.name); whole(int{ability.protection}); maybe(ability.initially_enabled); text(ability.activation_style);
+            maybe(ability.multiplier); maybe(ability.category);
+        }
+    }
+    whole(table.issues.size());
+    for (const auto& issue : table.issues) {
+        whole(static_cast<int>(issue.kind)); text(issue.file); whole(issue.line); text(issue.owner); text(issue.tag); text(issue.value); text(issue.reason);
+    }
+    return out;
+}
+
+// The four askers of a campaign start: the roster (every type but planets, plus the campaign's names), the AI content and the
+// object scripts (planets too), and the start owners (a few names only). Each gets the table an own read gives, first and again.
+void kept_rows_equal_an_own_read(const eawr::data::Catalog& catalog, const std::vector<std::string>& names) {
+    struct Ask { bool planets; bool named; bool only; const char* who; };
+    for (int round = 0; round < 2; ++round)
+        for (const auto& ask : {Ask{false, true, true, "start owners"}, Ask{false, true, false, "campaign roster"},
+                 Ask{true, false, false, "AI content and object scripts"}, Ask{false, false, false, "lobby"}}) {
+            const auto wanted = ask.named ? std::span<const std::string>(names) : std::span<const std::string>{};
+            const auto kept = eawr::units::galactic_type_table(catalog, ask.planets, wanted, ask.only);
+            const auto own = eawr::units::read_galactic_type_table(catalog, ask.planets, wanted, ask.only);
+            expect(!own.types.empty() && every_field(kept) == every_field(own), std::string("kept type rows give the own table: ") + ask.who);
+            expect(own.types.empty() || kept.find(own.types.back().name) == &kept.types.back(), "a kept table indexes its own rows");
+        }
+}
+
 void synthetic() {
     const auto root = std::filesystem::temp_directory_path() /
         ("eawr-gc-types-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -490,6 +585,8 @@ void synthetic() {
         expect(static_cast<bool>(eawr::units::resolve_initial_galactic_type(parsed, "Carrier")),
             "numeric authoring survives original-type resolution");
     }
+    // Names in another case, one no table tracks (Shot) and one that does not exist.
+    kept_rows_equal_an_own_read(catalog.value().catalog, {"carrier", "Flight", "Company", "SHOT", "Absent"});
     const auto table = eawr::units::galactic_type_table(catalog.value().catalog);
     expect(table.types.size() == 18 && !table.find("Planet") && !table.find("Shot"), "GC types exclude planets and unrelated projectiles");
     for (const auto name : {"Company", "Renamed_Orbital_Team"}) {
@@ -684,6 +781,61 @@ void synthetic() {
     }
 }
 
+// Legacy #11338: a building lists its planets in one Required_Planets tag per galaxy. The original adds every occurrence of
+// the three prerequisite lists; a variant's first one replaces what it inherits and its further ones add (WAR-84's list kind).
+void repeated_prerequisites() {
+    using Names = std::vector<std::string>;
+    const auto root = std::filesystem::temp_directory_path() /
+        ("eawr-repeated-prerequisites-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "XML");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{root};
+    write(root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write(root / "XML/HardpointDataFiles.xml", "<Hard_Point_Files/>");
+    write(root / "XML/FactionFiles.xml", "<Faction_Files/>");
+    write(root / "XML/CampaignFiles.xml", "<Campaign_Files/>");
+    write(root / "XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write(root / "XML/Objects.xml", R"xml(<GameObjectData>
+      <Planet Name="Large_A"/><Planet Name="Large_B"/><Planet Name="Small_A"/><Planet Name="Other_A"/>
+      <SpaceUnit Name="Scout"><Tech_Level>1</Tech_Level></SpaceUnit><SpaceUnit Name="Tug"><Tech_Level>1</Tech_Level></SpaceUnit>
+      <SpecialStructure Name="Yard"><Required_Planets>
+          Large_A,
+          Large_B
+        </Required_Planets><Required_Planets>TBD</Required_Planets><Required_Planets>Small_A</Required_Planets><Required_Planets/>
+        <Required_Orbiting_Units>Scout</Required_Orbiting_Units><Required_Orbiting_Units>Tug</Required_Orbiting_Units>
+        <Required_Special_Structures>Dock | Pier |</Required_Special_Structures><Required_Special_Structures>Mill</Required_Special_Structures>
+        <Required_Special_Structures/></SpecialStructure>
+      <SpecialStructure Name="Yard_Inherits"><Variant_Of_Existing_Type>Yard</Variant_Of_Existing_Type><Tech_Level>2</Tech_Level>
+        <Required_Planets></Required_Planets></SpecialStructure>
+      <SpecialStructure Name="Yard_Replaces"><Variant_Of_Existing_Type>Yard</Variant_Of_Existing_Type>
+        <Required_Planets>Other_A</Required_Planets><Required_Planets>Large_B</Required_Planets>
+        <Required_Orbiting_Units>Tug</Required_Orbiting_Units>
+        <Required_Special_Structures>Mill</Required_Special_Structures><Required_Special_Structures>| Dock</Required_Special_Structures></SpecialStructure>
+    </GameObjectData>)xml");
+    const std::array mounts{eawr::vfs::MountSpec{"test", root, "data", {}}};
+    const auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "mount repeated prerequisites");
+    if (!filesystem) return;
+    const auto catalog = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "load repeated prerequisites");
+    if (!catalog) return;
+    const auto table = eawr::units::galactic_type_table(catalog.value().catalog);
+    const auto* yard = table.find("Yard");
+    const auto* inherits = table.find("Yard_Inherits");
+    const auto* replaces = table.find("Yard_Replaces");
+    expect(yard && inherits && replaces, "the three structures load");
+    if (!yard || !inherits || !replaces) return;
+    expect(yard->required_planets == Names{"Large_A", "Large_B", "Small_A"}, "every Required_Planets occurrence adds its planets");
+    expect(yard->required_orbiting_units == Names{"Scout", "Tug"}, "every Required_Orbiting_Units occurrence adds its units");
+    expect(inherits->required_planets == yard->required_planets && inherits->required_orbiting_units == yard->required_orbiting_units
+        && inherits->required_special_structures == yard->required_special_structures,
+        "a variant that authors nothing keeps the whole inherited lists");
+    expect(replaces->required_planets == Names{"Other_A", "Large_B"} && replaces->required_orbiting_units == Names{"Tug"},
+        "a variant's occurrences replace the inherited list and add to each other");
+    // The '|' links two names of one occurrence, or the name before an occurrence that starts with it; a trailing one links nothing.
+    expect(yard->required_special_structures == "Dock | Pier, Mill", "every Required_Special_Structures occurrence adds its groups");
+    expect(replaces->required_special_structures == "Mill, | Dock", "a leading '|' still links to the occurrence before it");
+}
+
 // WGEP-163: the credit-halt sabotage profile follows the authored ability data; the stock files
 // never author these two tags, so mods are the only source.
 void credit_halt_authoring() {
@@ -709,6 +861,15 @@ void credit_halt_authoring() {
         </Galactic_Sabotage_Ability></Abilities></HeroUnit>
       <HeroUnit Name="No_Duration"><Abilities SubObjectList="Yes"><Galactic_Sabotage_Ability Name="Open_Sabotage">
         <Can_Halt_Credit_Production>Yes</Can_Halt_Credit_Production></Galactic_Sabotage_Ability></Abilities></HeroUnit>
+      <HeroUnit Name="Zero_Duration"><Abilities SubObjectList="Yes"><Galactic_Sabotage_Ability Name="Zero_Sabotage">
+        <Duration_Of_Credit_Halt>0</Duration_Of_Credit_Halt><Can_Halt_Credit_Production>Yes</Can_Halt_Credit_Production>
+        </Galactic_Sabotage_Ability></Abilities></HeroUnit>
+      <HeroUnit Name="Negative_Duration"><Abilities SubObjectList="Yes"><Galactic_Sabotage_Ability Name="Negative_Sabotage">
+        <Can_Halt_Credit_Production>Yes</Can_Halt_Credit_Production><Duration_Of_Credit_Halt>-1</Duration_Of_Credit_Halt>
+        </Galactic_Sabotage_Ability></Abilities></HeroUnit>
+      <HeroUnit Name="Text_Duration"><Abilities SubObjectList="Yes"><Galactic_Sabotage_Ability Name="Text_Sabotage">
+        <Can_Halt_Credit_Production>Yes</Can_Halt_Credit_Production><Duration_Of_Credit_Halt>long</Duration_Of_Credit_Halt>
+        </Galactic_Sabotage_Ability></Abilities></HeroUnit>
       <GenericHeroUnit Name="Mod_Scout"><Abilities SubObjectList="Yes">
         <System_Spy_Ability Name="Mod_Scout_Spy"><Initially_Enabled>No</Initially_Enabled>
         <Activation_Style>Ground_Activated</Activation_Style><Causes_Despawn>Yes</Causes_Despawn>
@@ -752,6 +913,13 @@ void credit_halt_authoring() {
     const auto open = find("No_Duration");
     expect(open != table.types.end() && open->credit_halt == std::optional<bool>(true) && !open->credit_halt_seconds,
         "an absent duration stays absent for the setup to qualify");
+    for (const auto name : {"Zero_Duration", "Negative_Duration", "Text_Duration"}) {
+        const auto row = find(name);
+        expect(row != table.types.end() && row->credit_halt_seconds == Fixed::from_integer(10).value()
+            && std::any_of(table.issues.begin(), table.issues.end(), [&](const auto& issue) {
+                return issue.owner == name && issue.reason.find("10 seconds") != std::string::npos; }),
+            std::string("LSA-27: an authored halt of zero or less is reported and lasts ten seconds: ") + name);
+    }
     for (const auto name : {"Mod_Scout", "Scout_Variant"}) {
         const auto scout = find(name);
         expect(scout != table.types.end() && scout->system_spies.size() == 1
@@ -821,6 +989,48 @@ void gambling_authoring() {
     const auto reported = std::count_if(table.issues.begin(), table.issues.end(), [](const auto& issue) {
         return (issue.owner == "Cantina" || issue.owner == "Arena") && issue.reason.find("reset to 0") != std::string::npos; });
     expect(reported == 4, "each reset is reported");
+}
+void stacking_category_numbers() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("eawr-stacking-category-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "XML");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{root};
+    write(root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    for (const auto& [file, element] : {std::pair{"HardpointDataFiles", "Hard_Point_Files"},
+            std::pair{"FactionFiles", "Faction_Files"}, std::pair{"CampaignFiles", "Campaign_Files"}, std::pair{"SFXEventFiles", "SFXEvent_Files"}})
+        write(root / (std::string("XML/") + file + ".xml"), std::string("<") + element + "/>");
+    // LSA-22/LSA-24: the tag is an integer, read as LSA-P1 reads one.
+    const std::vector<std::pair<std::string, std::int64_t>> cases{{"4", 4}, {"-1", -1}, {"2.9", 2}, {"text", 0},
+        {"99999999999", 2147483647}, {"-99999999999", -2147483648LL}, {"", 0}, {"TBD", 0}};
+    std::string objects = "<GameObjectData>";
+    for (std::size_t at = 0; at < cases.size(); ++at) {
+        const auto category = "<Stacking_Category>" + cases[at].first + "</Stacking_Category>";
+        objects += "<SpaceUnit Name=\"Case_" + std::to_string(at) + "\"><Abilities SubObjectList=\"Yes\">"
+            "<Political_Transition_Bonus_Ability Name=\"Rate\">" + category + "</Political_Transition_Bonus_Ability>"
+            "<Reduce_Production_Price_Ability Name=\"Price\">" + category + "</Reduce_Production_Price_Ability></Abilities></SpaceUnit>";
+    }
+    write(root / "XML/Objects.xml", objects + "</GameObjectData>");
+    const std::array mounts{eawr::vfs::MountSpec{"test", root, "data", {}}};
+    const auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "stacking fixture mounts"); if (!filesystem) return;
+    const auto catalog = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "stacking fixture loads"); if (!catalog) return;
+    const auto types = eawr::units::galactic_type_table(catalog.value().catalog);
+    const auto economy = eawr::units::galactic_economic_table(catalog.value().catalog);
+    for (std::size_t at = 0; at < cases.size(); ++at) {
+        const auto name = "Case_" + std::to_string(at);
+        const auto* type = types.find(name);
+        expect(type && type->control_abilities.size() == 1 && type->control_abilities[0].category == cases[at].second,
+            "LSA-22: control Stacking_Category " + cases[at].first);
+        const auto row = std::find_if(economy.types.begin(), economy.types.end(), [&](const auto& value) { return value.name == name; });
+        expect(row != economy.types.end() && row->reductions.size() == 1 && row->reductions[0].category == cases[at].second,
+            "LSA-24: reduction Stacking_Category " + cases[at].first);
+        for (const auto* issues : {&types.issues, &economy.issues})
+            expect(std::count_if(issues->begin(), issues->end(), [&](const auto& issue) { return issue.owner == name; }) == (at < 2 || at > 5 ? 0 : 1)
+                && std::none_of(issues->begin(), issues->end(), [&](const auto& issue) {
+                       return issue.owner == name && issue.kind == eawr::data::galactic::IssueKind::bad_value; }),
+                "a converted Stacking_Category " + cases[at].first + " is reported and does not refuse its owner");
+    }
 }
 void technology_price_authoring() {
     const auto root = std::filesystem::temp_directory_path() /
@@ -895,6 +1105,15 @@ void installed() {
     for (const auto& type : table.types) movement_flag = movement_flag || type.can_hyperspace_without_ability.has_value();
     expect(movement_flag, "installed WGM-83 original-type reader");
     expect(!table.types.empty(), "installed galactic type census is nonempty");
+    {
+        std::vector<std::string> names{"Galactic_Fleet", "Galactic_Squadron"};
+        const auto galactic = eawr::data::galactic::load_galactic_data(filesystem.value(), catalog.value().catalog);
+        expect(static_cast<bool>(galactic), "installed galactic data");
+        if (galactic) for (const auto& campaign : galactic.value().campaigns)
+            for (const auto& force : campaign.starting_forces) names.push_back(force.type);
+        expect(names.size() > 100, "the installed campaigns name starting types");
+        kept_rows_equal_an_own_read(catalog.value().catalog, names);
+    }
     std::map<std::string, std::size_t> classes;
     for (const auto& type : table.types) ++classes[type.object_class];
     const auto identity = eawr::units::galactic_content_identity(table);
@@ -956,7 +1175,7 @@ int main(const int argc, char** argv) {
         installed();
     } else if (argc == 1) {
         override_free_identity(); production_domain(); build_level_fixup(); retail_numeric_families(); synthetic(); member_timeline(); member_timeline_cross_layer();
-        credit_halt_authoring(); technology_price_authoring(); gambling_authoring();
+        repeated_prerequisites(); credit_halt_authoring(); stacking_category_numbers(); technology_price_authoring(); gambling_authoring();
     } else return 2;
     return failures == 0 ? 0 : 1;
 }

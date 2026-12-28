@@ -55,17 +55,6 @@ std::string_view stage_name(const report::FailureStage stage) noexcept {
     return index < names.size() ? names[index] : "unknown";
 }
 
-std::string_view reason_name(const report::Reason reason) noexcept {
-    constexpr std::array<std::string_view, 23U> names{"opted_out", "malformed_policy", "unsupported_profile",
-        "unsupported_state", "unsupported_semantic", "unsupported_option", "unsupported_resource",
-        "unsupported_interface", "malformed_effect", "malformed_stage", "dependency_unavailable",
-        "dependency_integrity", "dependency_abi", "compile_failure", "backend_failure", "reflection_failure",
-        "admission_failure", "link_failure", "no_fallback", "missing_effect", "cache_failure", "budget_exceeded",
-        "cancelled"};
-    const auto index = static_cast<std::size_t>(reason);
-    return index < names.size() ? names[index] : "unknown";
-}
-
 std::string_view route_name(const report::Route route) noexcept {
     switch (route) {
     case report::Route::translated: return "translated";
@@ -84,6 +73,8 @@ std::string_view provider_name(const shader_material::routing::ProviderRefusal r
     case ProviderRefusal::colorization: return "colorization";
     case ProviderRefusal::vertex_attributes: return "vertex_attributes";
     case ProviderRefusal::skinning: return "skinning";
+    case ProviderRefusal::bone_weights: return "bone_weights";
+    case ProviderRefusal::changing_state: return "changing_state";
     }
     return "unknown";
 }
@@ -95,7 +86,7 @@ std::string diagnostics_json(const std::vector<activation::Diagnostic>& diagnost
         out += first ? "" : ",";
         first = false;
         out += "{\"stage\":\"" + std::string(stage_name(diagnostic.stage)) + "\",\"reason\":\""
-            + std::string(reason_name(diagnostic.reason)) + "\",\"severity\":\""
+            + std::string(report::to_string(diagnostic.reason)) + "\",\"severity\":\""
             + (diagnostic.severity == report::Severity::error ? "error" : "warning") + "\"}";
     }
     return out + "]";
@@ -110,6 +101,7 @@ struct EffectAnswer final {
     std::string vertex_semantics;
     std::string fallback;
     std::string diagnostics{"[]"};
+    std::string best_technique, better_refused{"[]"}; // SAC-37: what the load admitted; each surface's own is in SurfaceUse
     // Step 3 (#5418): a compiled effect lists its stage programs; a stage preshader refuses the whole stage. A source-form
     // effect is compiled by the runtime and is not counted here (-1).
     std::string form{"unknown"};
@@ -118,7 +110,7 @@ struct EffectAnswer final {
 
 EffectAnswer answer_for(const activation::Generation& generation, std::string_view shader) {
     EffectAnswer answer;
-    const auto identity = shader_material::routing::effect_identity(shader);
+    const auto identity = shader_material::routing::mounted_identity(generation, shader);
     if (!identity) return answer;
     for (const auto& effect : generation.effects) {
         if (effect.input.effect != identity.value()) continue;
@@ -129,6 +121,13 @@ EffectAnswer answer_for(const activation::Generation& generation, std::string_vi
         std::vector<activation::Diagnostic> all = effect.diagnostics;
         for (const auto& variant : effect.variants) all.insert(all.end(), variant.diagnostics.begin(), variant.diagnostics.end());
         answer.diagnostics = diagnostics_json(all);
+        const auto choice = activation::technique_choice(effect);
+        answer.better_refused = "[";
+        for (const auto& refused : choice.refused)
+            answer.better_refused += (answer.better_refused.size() > 1U ? "," : "") + std::string("{\"technique\":") + core::json_quote(refused.technique->name)
+                + ",\"reason\":" + core::json_quote(report::to_string(refused.diagnostic.reason))
+                + ",\"detail\":" + core::json_quote(refused.technique->detail) + "}";
+        answer.better_refused += "]";
         answer.form = effect.input.form == report::SelectedForm::compiled ? "compiled"
             : effect.input.form == report::SelectedForm::source ? "source" : "other";
         if (effect.input.form == report::SelectedForm::compiled) {
@@ -143,21 +142,13 @@ EffectAnswer answer_for(const activation::Generation& generation, std::string_vi
     }
     if (const auto* resident = shader_material::find(generation, identity.value())) {
         answer.translated = true;
-        // A surface bind walks the admitted variants, so the effect answers with the first one a plain surface (no fog, no
-        // skinning) qualifies for, and with the highest when there is none.
-        const auto qualifies = [](const shader_material::Resident& candidate) {
-            return shader_material::routing::provider_refusal(candidate.program, false, false)
-                == shader_material::routing::ProviderRefusal::none;
-        };
-        const auto* reached = resident;
-        for (std::size_t rank = 1U; !qualifies(*reached); ++rank) {
-            const auto* next = shader_material::find(generation, identity.value(), rank);
-            if (!next) { reached = resident; break; }
-            reached = next;
-        }
+        // The technique, its vertex data and its provider answer all come from the best admitted variant. One a plain surface
+        // (no fog, no skinning) cannot use is refused at the load already (routing::drawable).
+        for (const auto& effect : generation.effects) if (effect.input.effect == identity.value())
+            answer.best_technique = activation::technique_label(effect, resident->technique);
         answer.provider = std::string(provider_name(
-            shader_material::routing::provider_refusal(reached->program, false, false)));
-        answer.vertex_semantics = shader_material::vertex_semantic_names(reached->program.vertex_semantics);
+            shader_material::routing::provider_refusal(resident->program, false, false)));
+        answer.vertex_semantics = shader_material::vertex_semantic_names(resident->program.vertex_semantics);
     }
     return answer;
 }
@@ -168,8 +159,9 @@ EffectAnswer answer_for(const activation::Generation& generation, std::string_vi
 // scene cache use. Not covered: the GPU upload after a successful bind and per-frame provider updates.
 struct SurfaceUse final {
     std::string layer, shader, route_off;
-    std::uint64_t surfaces{}, admitted{}, bound{};
+    std::uint64_t surfaces{}, admitted{}, bound{}, skinned{}, skinned_bound{};
     std::map<std::string, std::uint64_t> refused; // refusal text -> surfaces
+    std::map<std::string, std::uint64_t> techniques; // the technique a bound surface is drawn with -> surfaces
 };
 
 struct SurfaceTally final {
@@ -253,13 +245,16 @@ SurfaceTally tally_surfaces(const vfs::Vfs& filesystem, GodotRenderer& renderer,
                 const bool admitted = reaches_renderer && renderer.admitted_shader(surface.shader);
                 auto& use = tally.uses[{record.layer_id, key, route_off}];
                 if (use.shader.empty()) { use.layer = record.layer_id; use.shader = surface.shader; use.route_off = route_off; }
-                ++use.surfaces;
+                const bool skinned = !surface.skin_bones.empty();
+                ++use.surfaces; use.skinned += skinned ? 1U : 0U;
                 std::string outcome = route_off;
                 if (admitted) {
                     ++tally.admitted; ++use.admitted;
-                    const std::string refusal = renderer.shader_refusal(surface);
+                    std::string technique;
+                    const std::string refusal = renderer.shader_refusal(surface, &technique);
                     if (refusal.empty()) {
-                        ++tally.bound; ++use.bound; ++tally.bound_by_route_off[route_off];
+                        ++tally.bound; ++use.bound; use.skinned_bound += skinned ? 1U : 0U; ++tally.bound_by_route_off[route_off];
+                        ++use.techniques[technique];
                         outcome = "translated";
                     } else {
                         ++tally.refused; ++tally.refused_by_route_off[route_off]; ++use.refused[refusal];
@@ -363,10 +358,10 @@ std::string surfaces_json(const SurfaceTally& tally, const std::uint64_t header_
     out << "],\"absent_inputs\":" << absent_inputs_json(tally) << ",\"uses\":[";
     head = true;
     for (const auto& [key, use] : tally.uses) {
-        if (!use.admitted) continue; // an effect the translator never admitted has nothing to report beyond the route table
         out << (head ? "" : ",\n") << "    {\"layer\":" << core::json_quote(use.layer) << ",\"shader\":" << core::json_quote(use.shader)
             << ",\"route_off\":" << core::json_quote(use.route_off) << ",\"surfaces\":" << use.surfaces << ",\"admitted\":" << use.admitted
-            << ",\"bound\":" << use.bound << ",\"refused\":" << count_table(use.refused) << "}";
+            << ",\"bound\":" << use.bound << ",\"skinned\":" << use.skinned << ",\"skinned_bound\":" << use.skinned_bound
+            << ",\"techniques\":" << count_table(use.techniques) << ",\"refused\":" << count_table(use.refused) << "}";
         head = false;
     }
     out << "]}";
@@ -467,12 +462,13 @@ bool ShaderProbeMode::State::run(Node3D& host) {
             const auto executable = ViewerPath(utf8(OS::get_singleton()->get_executable_path())).native();
             const auto package = executable.parent_path().parent_path() / "shader-runtime";
             shader_runtime::Runtime probe;
-            const auto status = probe.open(package);
+            const auto status = probe.verify(package);
             runtime_report = "{\"path\":" + core::json_quote(ViewerPath::utf8(package)) + ",\"status\":"
                 + std::to_string(static_cast<int>(status)) + ",\"diagnostic\":" + core::json_quote(probe.diagnostic()) + "}";
         }
         owner.set_trace(true);
-        auto started = begin_mod_shaders(owner, *filesystem, roots, profile, host, shaders);
+        auto started = begin_mod_shaders(owner, *filesystem, roots, profile, host, shaders,
+            select_mod_shaders(scene::TranslationPolicy::all, *filesystem));
         if (!started) { failure = core::format_diagnostic(started.error()); return false; }
         while (!owner.step(1U)) {}
         if (!owner.generation()) { failure = "the shader activation published no generation"; return false; }
@@ -505,7 +501,7 @@ bool ShaderProbeMode::State::run(Node3D& host) {
         auto textures = std::make_shared<std::map<std::string, std::optional<std::string>>>();
         const vfs::Vfs& mounted = *filesystem;
         renderer.set_shader_generation(generation,
-            [textures, &mounted](std::string_view declared) -> std::optional<std::pair<std::string, assets::Texture>> {
+            [textures, &mounted](std::string_view declared, ComposeTextureCache*) -> std::optional<GodotRenderer::ShaderTexture> {
                 const std::string name(declared);
                 auto found = textures->find(name);
                 if (found == textures->end()) {
@@ -516,7 +512,7 @@ bool ShaderProbeMode::State::run(Node3D& host) {
                     found = textures->emplace(name, std::move(identity)).first;
                 }
                 if (!found->second) return std::nullopt;
-                return std::pair<std::string, assets::Texture>{*found->second, assets::Texture{}};
+                return GodotRenderer::ShaderTexture{*found->second, {}};
             });
         renderer.set_camera(FixedCamera{});
         surfaces = surfaces_json(tally_surfaces(*filesystem, renderer, mesh_detail), audit.visible_meshes);
@@ -539,7 +535,8 @@ bool ShaderProbeMode::State::run(Node3D& host) {
              << ",\"shader\":" << core::json_quote(entry.use.shader) << ",\"meshes\":" << entry.use.meshes
              << ",\"models\":" << entry.use.models << ",\"route_off\":" << core::json_quote(route)
              << ",\"example_model\":" << core::json_quote(entry.use.example_model);
-        if (const auto identity = shader_material::routing::effect_identity(entry.use.shader))
+        if (const auto identity = generation ? shader_material::routing::mounted_identity(*generation, entry.use.shader)
+                                            : shader_material::routing::effect_identity(entry.use.shader))
             uses << ",\"identity\":" << core::json_quote(identity.value());
         if (generation) {
             uses << ",\"route_on\":" << core::json_quote(final_route) << ",\"translator\":{\"effect_found\":"
@@ -547,6 +544,7 @@ bool ShaderProbeMode::State::run(Node3D& host) {
                  << ",\"variants\":" << answer.variants << ",\"translated_variants\":" << answer.translated_variants
                  << ",\"provider_refusal\":" << core::json_quote(answer.provider)
                  << ",\"vertex_semantics\":" << core::json_quote(answer.vertex_semantics) << ",\"form\":" << core::json_quote(answer.form) << ",\"programs\":" << answer.programs << ",\"preshader_programs\":" << answer.preshader_programs
+                 << ",\"best_technique\":" << core::json_quote(answer.best_technique) << ",\"better_refused\":" << answer.better_refused
                  << ",\"diagnostics\":" << answer.diagnostics << "}";
         }
         uses << "}";
@@ -597,7 +595,8 @@ ShaderProbeMode::ShaderProbeMode() : state_(std::make_unique<State>()) {
         else consumed = false;
         if (consumed) ++index;
     }
-    state_->translation = OS::get_singleton()->get_cmdline_user_args().has("--eawr-shader-translation");
+    // The probe translates every effect or none, and only when asked.
+    state_->translation = named_shader_policy().value_or(scene::TranslationPolicy::off) != scene::TranslationPolicy::off;
 }
 ShaderProbeMode::~ShaderProbeMode() = default;
 

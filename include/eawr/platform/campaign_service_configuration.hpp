@@ -17,6 +17,7 @@ namespace eawr::data::galactic { struct GalacticData; }
 
 namespace eawr::platform {
 struct PreparedCampaignBattle;
+class SaveNames;
 
 // Derive presentation policy from the agreed campaign plan, including after restore.
 [[nodiscard]] std::optional<CampaignRetreatPolicy> campaign_retreat_policy(
@@ -60,6 +61,9 @@ struct CampaignServiceConfiguration {
     std::uint64_t seed{};
     std::function<core::Result<std::shared_ptr<const CampaignServiceConfiguration>>(
         std::uint64_t seed, std::span<const std::uint8_t> checkpoint)> for_seed;
+    // The names behind this campaign's numbers and the text of its mod scripts, written into every save (optional sections 0x8005
+    // and 0x8006). Null for a synthetic galaxy.
+    std::shared_ptr<const SaveNames> save_names;
 };
 
 } // namespace eawr::platform

@@ -46,6 +46,8 @@
 #include <utility>
 
 #include "battle_audio_internal.hpp"
+#include "eawr/data/retail_values.hpp"
+#include "eawr/presentation/audio/audio_degradation.hpp"
 #include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/audio/hardpoint_loss.hpp"
 
@@ -161,7 +163,7 @@ const audio::SfxEvent* BattleAudio::event(const std::string_view name, const std
     const std::string text = trim(name);
     if (text.empty()) return nullptr;
     const audio::SfxEvent* found = registry_.find(text);
-    if (found == nullptr) missing_events_.insert(where + ": " + text);
+    if (found == nullptr && missing_events_.insert(where + ": " + text).second) audio::record_undefined_event(text, where);
     return found;
 }
 
@@ -337,6 +339,20 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             data::tag_trace::used(field->value);
             advisor_urgent_ = event(trim(field->value.raw_text), std::string(local_faction));
         }
+        // WSL-29: the free garrison's countdown ran out.
+        if (const auto* field = faction.value().value("Reinforcements_Ready_SFXEvent")) {
+            data::tag_trace::used(field->value);
+            reinforcements_ready_ = event(trim(field->value.raw_text), std::string(local_faction));
+        }
+        // LC-109: the sounds of a squad going into and coming out of a garrison host.
+        if (const auto* field = faction.value().value("SFXEvent_Bunker_Garrisoned"); options_.land && field) {
+            data::tag_trace::used(field->value);
+            garrisoned_ = event(trim(field->value.raw_text), std::string(local_faction));
+        }
+        if (const auto* field = faction.value().value("SFXEvent_Bunker_Vacated"); options_.land && field) {
+            data::tag_trace::used(field->value);
+            vacated_ = event(trim(field->value.raw_text), std::string(local_faction));
+        }
         // SND-40: a faction WAV request, independent of production speech streams.
         if (const auto* field = faction.value().value("SFXEvent_Space_Base_Under_Attack_Announcement"); !options_.land && field) {
             data::tag_trace::used(field->value);
@@ -413,7 +429,7 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
     // MAT-18, SND-71: the demo battle starts no tactical music; the menu's music is the front end's.
     if (!options_.attract_silent) {
         const auto collect = [this](const audio::MusicEvent* music) {
-            if (music) preload_music_files_.insert(music->files.begin(), music->files.end());
+            if (music) battle_music_.insert(music);
         };
         for (const auto* music : ambient) collect(music);
         for (const auto* music : battle) collect(music);
@@ -480,6 +496,7 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         // physical profiles that actually emit shots and attached loops.
         first_type = first_types.contains(battle::type_id(type.id))
             || (options_.preload && tables.domain == tactical::BattleDomain::land && combat.find(battle::type_id(type.id)));
+        collect_ = &type_cues_[battle::type_id(type.id)];
         // WAB-75: the droid object's arming cue comes from the ability that creates it.
         for (const auto* buzz : {&type.buzz_droids, &type.team_buzz_droids}) {
             if (!*buzz || (*buzz)->object_type.empty()) continue;
@@ -598,15 +615,18 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             };
             const auto override_name = tag(value, "Land_Model_Anim_Override_Name");
             const auto model_base = base_of(override_name.empty() ? tag(value, "Land_Model_Name") : override_name);
+            // Models share these cues. event() also notes a cue for the type being bound (its look-ahead and its preload),
+            // so every type asks for its own once, also when another type has bound the key already.
+            std::set<std::pair<bool, std::string_view>> asked;
             for (const auto& [clip, rows] : animation_sfx_) {
                 if (!audio::animation_clip_of_model(clip, model_base)) continue;
                 for (const auto& row : rows) {
                     const auto& key = row.key;
+                    if (!asked.emplace(row.surface, key).second) continue;
                     if (!row.surface) {
-                        if (!animation_cues_.contains(key)) animation_cues_.emplace(key, event(row.name, where));
+                        animation_cues_.emplace(key, event(row.name, where));
                         continue;
                     }
-                    if (surface_cues_.contains(key)) continue;
                     SurfaceCues cues;
                     if (const auto found = surface_sounds_.find(key); found != surface_sounds_.end()) {
                         for (std::size_t surface = 0; surface < cues.by_surface.size(); ++surface)
@@ -719,10 +739,20 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 sounds.ability_targets[tactical::AbilityKind::cluster_bomb] = event(child(handler, "SFXEvent_Activate"), where);
             }
         }
+        if (!type.under_construction && !type.damage_stages.empty()) {
+            sounds.damage_stages = type.damage_stages;
+            for (const auto& name : type.damage_stage_sfx)
+                sounds.damage_stage.push_back(same(name, "null") ? nullptr : event(name, where));
+        }
         const auto& healing = type.kind == units::UnitKind::squadron ? type.team_special_abilities : type.special_abilities;
         for (const auto& nested : healing)
             sounds.heal_pulses.push_back(nested.kind == tactical::SpecialAbilityKind::force_healing
                 ? event(nested.heal_sfx, where) : nullptr);
+        for (const auto& attack : type.land_attacks) {
+            auto& cue = sounds.drain_start[attack.charge_frames != 0 ? 1U : 0U];
+            if (attack.kind == tactical::AbilityKind::drain_life && !cue && !attack.activate_sfx.empty())
+                cue = event(attack.activate_sfx, where);
+        }
         for (const auto& nested : type.special_abilities) {
             if (nested.kind == tactical::SpecialAbilityKind::blast && nested.charged_blast)
                 sounds.blast_activate = event(nested.charged_blast->activate_sfx, where);
@@ -771,19 +801,21 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 if (hardpoint.weapon && !hardpoint.weapon->projectile.empty()) {
                     const audio::SfxEvent* own = event(tag(point.value(), "Fire_SFXEvent"), hardpoint.id);
                     if (tables.domain != tactical::BattleDomain::land || !hardpoint.weapon->appearance_delay_frames.value_or(0))
-                        sounds.fire[slot] = own != nullptr ? own : unit_fire;
+                        sounds.fire[slot] = audio::hardpoint_fire_sound(own, unit_fire);
                     projectile_events(hardpoint.weapon->projectile, slot);
                     if (!hardpoint.weapon->charged_projectile.empty())
                         projectile_events(hardpoint.weapon->charged_projectile, slot, tactical::ProjectileProfileKind::charged_blast);
                 }
                 // BA-17: Death_Explosion_SFXEvent, else the breakoff prop's Death_SFXEvent_Start_Die.
-                death = event(tag(point.value(), "Death_Explosion_SFXEvent"), hardpoint.id);
+                const audio::SfxEvent* const own_death = event(tag(point.value(), "Death_Explosion_SFXEvent"), hardpoint.id);
+                const audio::SfxEvent* prop_death = nullptr;
                 const std::string prop = tag(point.value(), "Death_Breakoff_Prop");
-                if (death == nullptr && !prop.empty()) {
+                if (own_death == nullptr && !prop.empty()) {
                     if (auto prop_object = catalog_->resolve(prop, data::Category::game_object)) {
-                        death = event(tag(prop_object.value(), "Death_SFXEvent_Start_Die"), prop);
+                        prop_death = event(tag(prop_object.value(), "Death_SFXEvent_Start_Die"), prop);
                     }
                 }
+                death = audio::hardpoint_death_sound(own_death, prop_death);
             } else {
                 problems_.push_back("hardpoint " + hardpoint.id + ": " + core::format_diagnostic(point.error()));
             }
@@ -839,6 +871,7 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         };
         if (!selectable("Behavior") && !selectable("LandBehavior")) continue;
         first_type = first_types.contains(id);
+        collect_ = &type_cues_[id];
         TypeSounds sounds;
         sounds.name = company.id;
         sounds.selectable = true;
@@ -860,7 +893,7 @@ void BattleAudio::prepare_tsw_cues(const units::UnitTables& tables, const tactic
         return nullptr;
     };
     const auto keep_music = [this](const audio::MusicEvent* music) {
-        if (music != nullptr && music_ && !options_.attract_silent) preload_music_files_.insert(music->files.begin(), music->files.end());
+        if (music != nullptr && music_ && !options_.attract_silent) battle_music_.insert(music);
     };
     // The power-up voice and sound and the activation music of every type with the behaviour (mods rename the unit).
     for (const auto& type : tables.units) {
@@ -875,6 +908,11 @@ void BattleAudio::prepare_tsw_cues(const units::UnitTables& tables, const tactic
         keep_music(cues.activation);
         tsw_cues_.insert_or_assign(battle::type_id(type.id), cues);
     }
+    for (const auto& type : tables.units) {
+        auto object = catalog_->resolve(type.id, data::Category::game_object);
+        if (!object) continue;
+        if (data::retail::boolean(tag(object.value(), "Is_Super_Weapon_Killer")).value_or(false)) tsw_killer_types_.insert(battle::type_id(type.id));
+    }
     // The local faction's six speech lines, own and enemy phrasing, and its super weapon battle music.
     if (auto faction = catalog_->resolve(local_faction, data::Category::faction)) {
         for (const bool own : {true, false}) {
@@ -886,6 +924,13 @@ void BattleAudio::prepare_tsw_cues(const units::UnitTables& tables, const tactic
                 const auto* speech = speech_event(trim(field->value.raw_text));
                 if (speech != nullptr) preload_speech_events_.insert(lower(speech->name));
                 tsw_speech_[(own ? 0U : space::tsw_speech_count) + line] = speech;
+            }
+        }
+        for (std::size_t index = 0; index < tsw_outcome_events_.size(); ++index) {
+            const auto key = audio::battle_outcome_hud_tag(index != 2, options_.land, options_.corruption_mission, {true, index == 0});
+            if (const auto* field = faction.value().value(key)) {
+                data::tag_trace::used(field->value);
+                tsw_outcome_events_[index] = event(trim(field->value.raw_text), std::string(local_faction));
             }
         }
         tsw_battle_music_ = find_music(tag(faction.value(), "Music_Event_Space_Battle_Super_Weapon"));
@@ -958,12 +1003,16 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
     const auto event = [this, &immediate_roots, &binding_unit, &first_type](
             const std::string_view name, const std::string& where) {
         const audio::SfxEvent* cue = this->event(name, where);
-        if (cue && (!binding_unit || (first_type && (options_.preload || cue->is_3d))))
+        if (cue && demand() && binding_unit && collect_) collect_->push_back(cue);
+        else if (cue && (!binding_unit || (first_type && (options_.preload || cue->is_3d))))
             immediate_roots.insert(cue->name);
         return cue;
     };
     prepare_event_registry();
     prepare_music_and_faction_cues(local_faction, event);
+    for (const std::string& faction : options_.seat_factions)
+        if (const auto object = catalog_->resolve(faction, data::Category::faction))
+            event(tag(object.value(), "SFXEvent_Arrive_From_Hyperspace"), faction);
     surface_sounds_.clear();
     if (options_.land) {
         // Walker footsteps, hydraulics and vehicle motors come from animation rows, not from unit tags.
@@ -1004,16 +1053,32 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
             for (const auto& point : points) marker_loops_.push_back({loop, point, {}});
         }
         options_.land_markers.clear();
-        std::optional<audio::LandWeather> opening;
-        if (!options_.land_scenario.empty()) {
-            if (auto scenarios = data::load_document(*filesystem_, "data/xml/weatherscenarios.xml"))
-                opening = audio::opening_weather(scenarios.value().root, options_.land_scenario);
-            if (!opening) problems_.push_back("unresolved land weather scenario " + options_.land_scenario);
+        auto lights = options_.land_lights;
+        land_light_ = options_.land_light;
+        if (land_light_ >= lights.size()) {
+            lights = {{options_.land_environment, options_.land_scenario}};
+            land_light_ = 0;
+        }
+        const bool scenarios_named = std::any_of(lights.begin(), lights.end(), [](const auto& light) { return !light.scenario.empty(); });
+        std::optional<data::XmlDocument> scenarios;
+        if (scenarios_named) {
+            if (auto read = data::load_document(*filesystem_, "data/xml/weatherscenarios.xml")) scenarios.emplace(std::move(read).value());
         }
         if (auto document = data::load_document(*filesystem_, "data/xml/weatheraudio.xml")) {
-            land_bed_ = audio::land_bed(opening, options_.land_environment, fields_of(document.value().root), registry_);
-            if (land_bed_.loop) immediate_roots.insert(land_bed_.loop->name);
-            if (land_bed_.intermittent) immediate_roots.insert(land_bed_.intermittent->name);
+            const auto rows = fields_of(document.value().root);
+            land_beds_.clear();
+            for (const auto& light : lights) {
+                std::optional<audio::LandWeather> opening;
+                if (!light.scenario.empty()) {
+                    if (scenarios) opening = audio::opening_weather(scenarios->root, light.scenario);
+                    if (!opening) problems_.push_back("unresolved land weather scenario " + light.scenario);
+                }
+                land_beds_.push_back(audio::land_bed(opening, light.environment, rows, registry_));
+            }
+            // Only the light the battle starts in is read ahead; a change by script reads its sounds when they first play.
+            const auto& bed = land_beds_[land_light_];
+            if (bed.loop) immediate_roots.insert(bed.loop->name);
+            if (bed.intermittent) immediate_roots.insert(bed.intermittent->name);
         } else problems_.push_back("land weather audio table unavailable");
     }
     prepare_speech_registry();
@@ -1110,6 +1175,7 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
         const auto object = catalog_->resolve(type.id, data::Category::game_object);
         if (!object) continue;
         first_type = first_types.contains(id);
+        collect_ = &type_cues_[id];
         TypeSounds sounds;
         sounds.name = type.id;
         sounds.health_warning = audio::bind_health_warning_cues([&](const std::string_view key) {
@@ -1117,6 +1183,7 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
         });
         types_.emplace(id, std::move(sounds));
     }
+    collect_ = nullptr;
     // HCB-47: the Death Star switch's own press sound, named by the object's TSW_SFXEvent_GUI_Bttton_Press (sic) tag, for
     // every type with the behaviour. A missing or unknown event leaves the press silent (the refusal cue is the generic one).
     for (const auto& type : tables.units) {
@@ -1148,6 +1215,7 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
             if (!cue->chained.empty()) roots.insert(cue->chained);
         }
     };
+    if (demand()) link_type_sounds(tables);
     // All stages/variants of reachable 2D and 3D cues finish before Begin.
     warm(std::move(immediate_roots));
     for (const auto& [name, speech] : speech_events_) {
@@ -1156,7 +1224,8 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
         for (const auto& file : speech.files) scheduled.emplace(LoadKind::speech, file);
     }
     if (options_.preload) {
-        for (const auto& file : preload_music_files_) scheduled.emplace(LoadKind::music, file);
+        if (demand()) for (const auto& file : next_music()) scheduled.emplace(LoadKind::music, file);
+        else for (const auto* music : battle_music_) for (const auto& file : music->files) scheduled.emplace(LoadKind::music, file);
     }
     return scheduled;
 }
@@ -1197,7 +1266,11 @@ void BattleAudio::finish_prepare() {
     try {
         audio_loader_ = std::make_unique<BattleAudioLoadQueue<LoadKey, PreparedAudio>>(
             [filesystem = filesystem_](const LoadKey& key) {
-                return prepare_audio(filesystem, key);
+                return read_ahead(filesystem, key);
+            });
+        if (demand()) audio_prefetcher_ = std::make_unique<BattleAudioLoadQueue<LoadKey, PreparedAudio>>(
+            [filesystem = filesystem_](const LoadKey& key) {
+                return read_ahead(filesystem, key);
             });
     } catch (const std::system_error& error) {
         // Thread exhaustion must never turn a gameplay miss into a blocking read.
@@ -1233,6 +1306,48 @@ namespace {
 
 } // namespace
 
+BattleAudio::PreparedAudio BattleAudio::read_ahead(const std::shared_ptr<const vfs::Vfs>& filesystem, const LoadKey& key) {
+    PreparedAudio prepared = prepare_audio(filesystem, key);
+    if (key.first != LoadKind::music || !prepared.cause.empty() || prepared.pcm) return prepared;
+    // A stream resource is plain memory: it belongs to this thread alone until the owner thread takes it.
+    const auto begin = std::chrono::steady_clock::now();
+    const auto track = mp3_stream(prepared.bytes);
+    if (track->get_length() > 0.0) prepared.track = track;
+    else prepared.cause = "undecodable: Godot's MP3 decoder read no audio";
+    prepared.bytes = {};
+    prepared.decode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    return prepared;
+}
+
+std::set<std::string> BattleAudio::next_music() const {
+    std::set<std::string> files;
+    for (const auto* music : battle_music_) {
+        if (music->files.empty()) continue;
+        if (music_) files.insert(music_->next_file(*music));
+        // The summary screen counts through its event's files itself.
+        if (music == summary_event_) files.insert(music->files[summary_next_file_ % music->files.size()]);
+        else if (std::find(summary_events_.begin(), summary_events_.end(), music) != summary_events_.end()) files.insert(music->files.front());
+    }
+    return files;
+}
+
+// A track started: drop the tracks that are not next any more and read the one that is, long before it is due. The look-ahead
+// worker does it, so a sound that is due never waits behind a track.
+void BattleAudio::keep_next_music() {
+    if (!music_moved_ || !demand() || !audio_prefetcher_) return;
+    const auto next = next_music();
+    for (auto held = music_streams_.begin(); held != music_streams_.end();) {
+        const bool keep = next.contains(held->first) || pending_music_.waits_for([&](const auto& waiting) { return waiting.file == held->first; });
+        held = keep ? std::next(held) : music_streams_.erase(held);
+    }
+    for (const auto& file : next) {
+        const LoadKey key{LoadKind::music, file};
+        if (music_streams_.contains(file) || pending_audio_.contains(key)) continue;
+        if (!audio_prefetcher_->prefetch(key)) return; // busy: again next frame
+    }
+    music_moved_ = false;
+}
+
 // Speech and music streams: the original adds a fixed directory to the event's file name and
 // lets its decoder tell WAVE from MP3 by content (#1708), so a WAVE named `.mp3` plays too.
 godot::Ref<godot::AudioStream> BattleAudio::open_stream(const std::string& path, const std::string& key,
@@ -1255,7 +1370,7 @@ const BattleAudio::SpeechEvent* BattleAudio::speech_event(const std::string_view
     if (name.empty()) return nullptr;
     const auto found = speech_events_.find(lower(name));
     if (found == speech_events_.end()) {
-        missing_events_.insert("speech: " + std::string(name));
+        if (missing_events_.insert("speech: " + std::string(name)).second) audio::record_undefined_event(name, "speech");
         return nullptr;
     }
     if (samples_prepared_) for (const auto& file : found->second.files)
@@ -1298,7 +1413,10 @@ BattleAudio::PreparedAudio BattleAudio::prepare_audio(const std::shared_ptr<cons
 const BattleAudio::Sample& BattleAudio::sample(const std::string& name) {
     core::load_profile::Scope sample_scope(core::load_profile::Phase::audio);
     const auto found = samples_.find(name);
-    if (found != samples_.end()) return found->second;
+    if (found != samples_.end()) {
+        found->second.used = frames_;
+        return found->second;
+    }
     const LoadKey key{LoadKind::sfx, name};
     if (async_prepare_) return pending_sample_;
     if (samples_prepared_) {
@@ -1540,7 +1658,8 @@ void BattleAudio::commit_audio(const LoadKey& key, PreparedAudio prepared, const
     // belong to the owner thread. Runtime publication handles one file/frame.
     godot::Ref<godot::AudioStream> stream;
     if (prepared.cause.empty()) {
-        if (prepared.pcm) stream = wav_stream(*prepared.pcm);
+        if (prepared.track.is_valid()) stream = prepared.track;
+        else if (prepared.pcm) stream = wav_stream(*prepared.pcm);
         else {
             const auto mp3 = mp3_stream(prepared.bytes);
             if (mp3->get_length() > 0.0) stream = mp3;
@@ -1552,8 +1671,27 @@ void BattleAudio::commit_audio(const LoadKey& key, PreparedAudio prepared, const
         requested = pending->second;
         pending_audio_.erase(pending);
     }
-    if (!stream.is_valid()) missing_samples_[key.second] = prepared.cause;
-    if (key.first == LoadKind::sfx) samples_.emplace(key.second, Sample{stream, prepared.cause, {}});
+    if (const auto miss = miss_since_.find(key); miss != miss_since_.end()) {
+        miss_delays_ms_.push_back(std::chrono::duration<double, std::milli>(begin - miss->second).count());
+        miss_rows_.push_back({key.second, miss_delays_ms_.back(), prefetched_names_.contains(key.second)});
+        miss_since_.erase(miss);
+    }
+    if (!stream.is_valid()) {
+        audio::record_unusable_file(key.second, prepared.cause);
+        missing_samples_[key.second] = prepared.cause;
+    }
+    if (key.first == LoadKind::sfx) {
+        const std::size_t held = stream.is_valid() ? prepared.pcm_bytes : 0U;
+        if (samples_.emplace(key.second, Sample{stream, prepared.cause, {}, held, frames_}).second) {
+            if (runtime) ++runtime_sample_loads_;
+            // The cap covers what came in during play; the load-time set stays.
+            if (runtime && demand()) {
+                sample_bytes_ += held;
+                trim_sample_cache(key.second);
+                sample_bytes_peak_ = std::max(sample_bytes_peak_, sample_bytes_);
+            }
+        }
+    }
     else if (key.first == LoadKind::speech) speech_streams_.emplace(key.second, stream);
     else music_streams_.emplace(key.second, stream);
     const auto commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -1578,6 +1716,7 @@ bool BattleAudio::audio_ready(const LoadKey& key) {
         return true;
     }
     if (pending_audio_.contains(key)) return false;
+    if (demand() && key.first == LoadKind::sfx) miss_since_.try_emplace(key, std::chrono::steady_clock::now());
     if (!audio_loader_) {
         PreparedAudio failed;
         failed.cause = "missing: audio worker unavailable (no synchronous fallback)";
@@ -1593,13 +1732,157 @@ bool BattleAudio::audio_ready(const LoadKey& key) {
 
 void BattleAudio::commit_ready_audio() {
     if (!audio_loader_) return;
-    for (auto& ready : audio_loader_->take_ready(1)) {
+    // With demand loading: every file a sound is waiting for is taken at once (up to 3 ms), then the look-ahead as many as
+    // fit half a millisecond. Otherwise one file a frame.
+    const auto begin = std::chrono::steady_clock::now();
+    const auto take = [this](auto& queue) {
+        auto batch = queue.take_ready(1);
+        if (batch.empty()) return false;
+        auto& ready = batch.front();
         if (ready.value) commit_audio(ready.key, std::move(*ready.value), true);
         else {
             PreparedAudio failed;
             failed.cause = "undecodable: audio worker " + ready.error;
             commit_audio(ready.key, std::move(failed), true);
         }
+        return true;
+    };
+    const auto since = [&begin] { return std::chrono::steady_clock::now() - begin; };
+    while (take(*audio_loader_)) {
+        if (!demand()) return;
+        if (since() >= std::chrono::milliseconds(3)) return;
+    }
+    while (audio_prefetcher_ && since() < std::chrono::microseconds(500) && take(*audio_prefetcher_)) {}
+}
+
+void BattleAudio::trim_sample_cache(const std::string& keep) {
+    while (sample_bytes_ > options_.cache_bytes) {
+        auto oldest = samples_.end();
+        for (auto entry = samples_.begin(); entry != samples_.end(); ++entry) {
+            if (entry->second.bytes == 0 || entry->first == keep || entry->second.used >= frames_
+                || preloaded_samples_.contains(entry->first)) continue;
+            if (oldest == samples_.end() || entry->second.used < oldest->second.used) oldest = entry;
+        }
+        if (oldest == samples_.end()) return;
+        sample_bytes_ -= oldest->second.bytes;
+        ++sample_evictions_;
+        samples_.erase(oldest); // a voice still playing it holds its own reference
+    }
+}
+
+// The same edges as expand_initial_audio_types, kept per type: what a unit on the field or in a queue brings with it.
+void BattleAudio::link_type_sounds(const units::UnitTables& tables) {
+    const auto link = [this](const sim::tactical::TypeId from, const std::string& name) {
+        if (!name.empty()) type_related_[from].push_back(battle::type_id(name));
+    };
+    for (const auto& company : tables.land_companies) {
+        const auto id = battle::type_id(company.id);
+        for (const auto& member : company.members) {
+            link(id, member.type);
+            link(id, member.unique_ground_unit);
+        }
+    }
+    for (const auto& type : tables.units) {
+        const auto id = battle::type_id(type.id);
+        const auto index = [&](const std::uint32_t at) { if (at < tables.units.size()) link(id, tables.units[at].id); };
+        for (const auto& member : type.members) index(member.craft_index);
+        if (type.spawner) {
+            for (const auto& entry : type.spawner->starting) if (entry.count > 0) index(entry.squadron_index);
+            for (const auto& entry : type.spawner->reserves) if (entry.count > 0) index(entry.squadron_index);
+            for (const auto& list : type.spawner->campaign_starting)
+                for (const auto& entry : list) if (entry.count > 0) index(entry.squadron_index);
+            for (const auto& list : type.spawner->campaign_reserves)
+                for (const auto& entry : list) if (entry.count > 0) index(entry.squadron_index);
+        }
+        for (const auto* abilities : {&type.abilities, &type.team_abilities})
+            for (const auto& ability : *abilities) link(id, ability.spawned_object);
+        for (const auto* buzz : {&type.buzz_droids, &type.team_buzz_droids})
+            if (*buzz) link(id, (*buzz)->object_type);
+        if (type.cluster_bomb) link(id, type.cluster_bomb->bomb_type);
+    }
+}
+
+// Every file of a cue and of its chain, to the look-ahead queue.
+void BattleAudio::prefetch_cue(const audio::SfxEvent* cue) {
+    // A chain is short; the bound also ends a mod's loop of chained events.
+    for (int depth = 0; cue && depth < 8; ++depth, cue = registry_.find(cue->chained))
+        for (const auto* stage : {&cue->pre_samples, &cue->samples, &cue->post_samples})
+            for (const auto& file : *stage)
+                if (!samples_.contains(file)) { if (prefetch_front_) prefetch_front_->push_back(file); else prefetch_files_.push_back(file); }
+}
+
+const audio::SfxEvent* BattleAudio::arrival_sound(const std::string& faction) {
+    auto sound = arrival_sounds_.find(faction);
+    if (sound == arrival_sounds_.end()) {
+        const auto object = catalog_->resolve(faction, data::Category::faction);
+        sound = arrival_sounds_.emplace(faction, object
+            ? event(tag(object.value(), "SFXEvent_Arrive_From_Hyperspace"), faction) : nullptr).first;
+    }
+    return sound->second;
+}
+
+// The cues a seat's faction plays whatever units are out: hyperspace arrival and exit, structure building, ability
+// toggles, caps and starbase upgrades. They are looked up by name when they happen, so they are asked for ahead here.
+void BattleAudio::prefetch_faction(const std::string& faction) {
+    if (faction.empty() || !prefetched_factions_.insert(faction).second) return;
+    // These play in the first seconds of a battle: ahead of the unit types' files, the arrivals first.
+    struct Back final { std::vector<std::string>*& at; ~Back() { at = nullptr; } } back{prefetch_front_};
+    prefetch_front_ = &front_first_;
+    prefetch_cue(arrival_sound(faction));
+    prefetch_front_ = &front_rest_;
+    prefetch_cue(event(retreat_faction(faction).exit_hyperspace, faction));
+    const auto& build = build_sounds(faction);
+    for (const auto* cue : {build.started, build.loop, build.complete, build.captured, build.lost, build.sold}) prefetch_cue(cue);
+    for (const auto& [kind, toggle] : toggles_of(faction))
+        for (const auto* cue : {toggle.on, toggle.off, toggle.enemy_on, toggle.enemy_off}) prefetch_cue(cue);
+    if (const auto object = catalog_->resolve(faction, data::Category::faction))
+        for (const char* name : {"SFXEvent_Tactical_Unit_Cap_Reached", "SFXEvent_Tactical_Pop_Cap_Reached",
+                                 "SFXEvent_Starbase_Upgraded", "SFXEvent_Starbase_Ally_Upgraded", "SFXEvent_Starbase_Enemy_Upgraded"})
+            prefetch_cue(event(tag(object.value(), name), faction));
+}
+
+void BattleAudio::prefetch_audio(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live) {
+    if (!demand() || !audio_loader_ || !audio_prefetcher_) return;
+    const sim::tactical::PlayerId local = live.local_player();
+    if (snapshot.completed_tick() != prefetch_tick_) {
+        prefetch_tick_ = snapshot.completed_tick();
+        for (const auto& player : snapshot.players()) prefetch_faction(live.player_faction(player.player_id));
+        prefetch_files_.insert(prefetch_files_.begin(), front_rest_.begin(), front_rest_.end());
+        prefetch_files_.insert(prefetch_files_.begin(), front_first_.begin(), front_first_.end());
+        front_first_.clear();
+        front_rest_.clear();
+        std::vector<sim::tactical::TypeId> open;
+        // Another player's units are heard only in the world: their 2D responses are never asked for here.
+        const auto note = [&](const sim::tactical::TypeId type, const bool own) {
+            if (!prefetched_types_.emplace(type, own).second) return;
+            open.assign(1, type);
+            for (std::size_t at = 0; at < open.size(); ++at) {
+                if (const auto related = type_related_.find(open[at]); related != type_related_.end())
+                    for (const auto next : related->second)
+                        if (std::find(open.begin(), open.end(), next) == open.end()) open.push_back(next);
+                const auto cues = type_cues_.find(open[at]);
+                if (cues == type_cues_.end()) continue;
+                for (const audio::SfxEvent* cue : cues->second)
+                    if (own || cue->is_3d) prefetch_cue(cue);
+            }
+        };
+        for (const auto& instance : snapshot.instances()) note(instance.type_id, instance.owner == local);
+        for (const auto& economy : snapshot.economy()) {
+            const bool own = economy.player == local;
+            for (const auto& entry : economy.queues[0]) note(entry.type, own);
+            for (const auto type : economy.pool) note(type, own);
+            for (const auto& reserve : economy.reserves) if (!reserve.restricted) note(reserve.type, own);
+        }
+    }
+    // A bounded hand-over per frame; a busy queue is tried again next frame.
+    for (int handed = 0; handed < 64 && !prefetch_files_.empty(); ++handed) {
+        const std::string& file = prefetch_files_.front();
+        if (!samples_.contains(file)) {
+            if (!audio_prefetcher_->prefetch({LoadKind::sfx, file})) return;
+            prefetched_names_.insert(file);
+            ++prefetch_requests_;
+        }
+        prefetch_files_.pop_front();
     }
 }
 

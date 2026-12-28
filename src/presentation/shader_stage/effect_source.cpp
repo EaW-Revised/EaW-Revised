@@ -5,7 +5,7 @@
 #include <charconv>
 #include <limits>
 #include <map>
-#include <set>
+#include <memory>
 
 namespace eawr::presentation::shader_source {
 namespace {
@@ -27,13 +27,15 @@ struct Token {
 class Parser {
 public:
     Parser(std::span<const std::byte> bytes, assets::Source root,
-        std::span<const assets::Source> inputs, Limits limits) : limits_(limits) {
+        std::span<const assets::Source> inputs, Limits limits) : limits_(limits),
+          root_(std::make_shared<const std::string>(root.logical_path)) {
         graph_.source = std::move(root);
-        if (bytes.size() > limits.bytes) refuse(Failure::budget, {graph_.source.logical_path, {}, {}});
+        if (bytes.size() > limits.bytes) refuse(Failure::budget, {root_, {}, {}});
         text_.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         stage_ = text_;
-        known_.insert(graph_.source.logical_path);
-        for (const auto& input : inputs) known_.insert(input.logical_path);
+        known_.emplace(*root_, root_);
+        for (const auto& input : inputs)
+            if (!known_.contains(input.logical_path)) known_.emplace(input.logical_path, std::make_shared<const std::string>(input.logical_path));
     }
     Graph run() {
         lex();
@@ -57,13 +59,14 @@ public:
     }
 private:
     Limits limits_;
+    std::shared_ptr<const std::string> root_;
     Graph graph_;
     std::string text_, stage_;
-    std::set<std::string> known_;
+    std::map<std::string, std::shared_ptr<const std::string>> known_;
     std::vector<Token> tokens_;
     std::size_t cursor_{}, nodes_{};
     Location location() const {
-        return cursor_ < tokens_.size() ? tokens_[cursor_].location : Location{graph_.source.logical_path, {}, {}};
+        return cursor_ < tokens_.size() ? tokens_[cursor_].location : Location{root_, {}, {}};
     }
     [[noreturn]] void fail(Failure reason = Failure::syntax) const { refuse(reason, location()); }
     void node() { if (++nodes_ > limits_.nodes) fail(Failure::budget); }
@@ -81,7 +84,7 @@ private:
         return text_.substr(tokens_[first].begin, tokens_[last - 1].end - tokens_[first].begin);
     }
     void lex() {
-        std::string logical = graph_.source.logical_path;
+        auto logical = root_;
         std::optional<std::uint32_t> line{1};
         std::uint32_t column = 1;
         std::size_t i{};
@@ -122,8 +125,9 @@ private:
                     const auto quote = directive.find('"');
                     if (quote == std::string_view::npos) refuse(Failure::syntax, loc);
                     const auto canonical = vfs::canonicalize(directive.substr(0, quote));
-                    logical = canonical && known_.contains(canonical.value()) ? canonical.value() : graph_.source.logical_path;
-                    line = canonical && known_.contains(canonical.value()) ? std::optional(number - 1) : std::nullopt;
+                    const auto known = canonical ? known_.find(canonical.value()) : known_.end();
+                    logical = known != known_.end() ? known->second : root_;
+                    line = known != known_.end() ? std::optional(number - 1) : std::nullopt;
                     directive.remove_prefix(quote + 1); trim();
                     if (!directive.empty()) refuse(Failure::unsupported, loc);
                 } else line = line ? std::optional(number - 1) : std::nullopt;
@@ -144,6 +148,7 @@ private:
                 if (!closed) refuse(Failure::syntax, loc);
             } else if (alpha(c)) {
                 do { advance(text_[i++]); } while (i < text_.size() && (alpha(text_[i]) || digit(text_[i])));
+                if (i - start > limits_.name) refuse(Failure::budget, loc);
             } else if (digit(c) || (c == '.' && i + 1 < text_.size() && digit(text_[i + 1]))) {
                 do { advance(text_[i++]); }
                 while (i < text_.size() && (alpha(text_[i]) || digit(text_[i]) || text_[i] == '.' ||
@@ -186,6 +191,7 @@ private:
             if (at("[")) { // retained selector, consumed by descriptor conversion
                 const auto start = cursor_; cursor_ = tokens_[cursor_].mate + 1;
                 item.name += slice(start, cursor_);
+                if (item.name.size() > limits_.name) fail(Failure::budget);
             }
             expect("="); const auto start = until(";");
             if (start == cursor_) fail();
@@ -251,35 +257,45 @@ private:
             blank(tokens_[start].begin, tokens_[cursor_ - 1].end);
         graph_.declarations.push_back(std::move(item));
     }
+    // The one accepted form: compile <profile> <entry>(). None for an explicit absence of a program.
+    static std::optional<Stage> stage_of(std::string_view value, const Location& location) {
+        if (value.empty() || value == "0" || (value.size() == 4U && lower(std::string(value)) == "null")) return {};
+        std::size_t pos{};
+        const auto skip = [&]() { while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == '\n' || value[pos] == '\r')) ++pos; };
+        const auto ident = [&]() {
+            skip(); const auto begin = pos;
+            if (pos == value.size() || !alpha(value[pos])) refuse(Failure::unsupported, location);
+            while (pos < value.size() && (alpha(value[pos]) || digit(value[pos]))) ++pos;
+            return std::string(value.substr(begin, pos - begin));
+        };
+        if (lower(ident()) != "compile") refuse(Failure::unsupported, location);
+        Stage stage; stage.profile = ident(); stage.entry = ident();
+        skip(); if (pos == value.size() || value[pos++] != '(') refuse(Failure::unsupported, location);
+        skip(); if (pos == value.size() || value[pos++] != ')') refuse(Failure::unsupported, location);
+        skip(); if (pos != value.size()) refuse(Failure::unsupported, location);
+        return stage;
+    }
     void collect_stages() {
-        std::map<std::string, std::string> objects;
+        std::map<std::string_view, std::string_view> objects;
         for (const auto& item : graph_.declarations)
             if (lower(item.type) == "vertexshader" || lower(item.type) == "pixelshader") objects.emplace(item.name, item.expression);
+        // Each named object is read once, however many states name it.
+        std::map<std::string_view, std::optional<Stage>> read;
         const auto collect = [&](Assignment& assignment) {
-            auto value = assignment.expression;
-            if (objects.contains(value)) value = objects.at(value);
-            if (value.empty() || lower(value) == "null" || value == "0") return;
-            // Parse only the bounded compile-profile-entry production.
-            const auto skip = [&](std::size_t& pos) { while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == '\n' || value[pos] == '\r')) ++pos; };
-            std::size_t pos{};
-            const auto ident = [&]() {
-                skip(pos); const auto begin = pos;
-                if (pos == value.size() || !alpha(value[pos])) refuse(Failure::unsupported, assignment.location);
-                while (pos < value.size() && (alpha(value[pos]) || digit(value[pos]))) ++pos;
-                return value.substr(begin, pos - begin);
-            };
-            if (lower(ident()) != "compile") refuse(Failure::unsupported, assignment.location);
-            Stage stage; stage.profile = ident(); stage.entry = ident(); stage.location = assignment.location;
-            skip(pos); if (pos == value.size() || value[pos++] != '(') refuse(Failure::unsupported, assignment.location);
-            skip(pos); if (pos == value.size() || value[pos++] != ')') refuse(Failure::unsupported, assignment.location);
-            skip(pos); if (pos != value.size()) refuse(Failure::unsupported, assignment.location);
-            const auto expected = lower(assignment.name) == "vertexshader" ? "vs_" : "ps_";
-            if (!stage.profile.starts_with(expected)) refuse(Failure::unsupported, assignment.location);
-            if (std::none_of(graph_.stages.begin(), graph_.stages.end(), [&](const Stage& old) { return old.profile == stage.profile && old.entry == stage.entry; })) {
-                node(); graph_.stages.push_back(stage);
-            }
-            for (std::size_t index = 0; index < graph_.stages.size(); ++index)
-                if (graph_.stages[index].profile == stage.profile && graph_.stages[index].entry == stage.entry) assignment.program = index;
+            std::optional<Stage> stage;
+            if (const auto object = objects.find(assignment.expression); object != objects.end()) {
+                auto known = read.find(object->first);
+                if (known == read.end()) known = read.emplace(object->first, stage_of(object->second, assignment.location)).first;
+                stage = known->second;
+            } else stage = stage_of(assignment.expression, assignment.location);
+            if (!stage) return;
+            stage->location = assignment.location;
+            if (!stage->profile.starts_with(lower(assignment.name) == "vertexshader" ? "vs_" : "ps_")) refuse(Failure::unsupported, assignment.location);
+            const auto same = std::find_if(graph_.stages.begin(), graph_.stages.end(), [&](const Stage& old) { return old.profile == stage->profile && old.entry == stage->entry; });
+            assignment.program = static_cast<std::size_t>(same - graph_.stages.begin());
+            if (same != graph_.stages.end()) return;
+            if (graph_.stages.size() >= limits_.stages) refuse(Failure::budget, assignment.location);
+            node(); graph_.stages.push_back(std::move(*stage));
         };
         for (auto& declaration : graph_.declarations) {
             const auto type = lower(declaration.type);

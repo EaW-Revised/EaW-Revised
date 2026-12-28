@@ -49,6 +49,7 @@ struct PlayerWords {
     std::string passive{"passive"};
     std::string team{"team"};
     std::string credits{"credits"};
+    std::string units{"units"};
 };
 // `detail` is the slot's own facts as the host words them (`AI, team 1`); empty when the host has none.
 struct FactionHint { std::uint64_t slot{}; std::string display_name; std::string detail{}; };

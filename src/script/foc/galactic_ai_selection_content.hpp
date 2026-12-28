@@ -11,7 +11,9 @@ struct GalacticSelectionContentType {
     GalacticSelectionType value;
     std::shared_ptr<const units::GalacticType> original;
     std::string name, movement_class, lua_script, survival_type;
-    bool member_script{}; // WGA-489: a company whose own object has no script but one of its member units authors one
+    // WGA-489: the first company member, else the first squadron craft, else the type itself is a named or generic hero whose
+    // type has a script (Lua_Script with Execute_Script_On_Type). An object's own script is a live fact, see hero_script_holders.
+    bool type_script{};
     Real hyperspace_speed{};
     std::uint64_t garrison_categories{};
     bool named_hero{}, special_weapon{}, company{}, team{}, transport{}, craft{}, ground_base{}, starbase{};
@@ -40,7 +42,8 @@ struct GalacticSelectionContent {
     std::map<tactical::PlayerId, sim::galactic::TypeId> initial_starbase_types; // WGA-481 sourced first-base lookup
     // WGA-510: per type, per tech level 0..5, the types whose Starting_Spawned_Units_Tech_N list names it (not for a squadron
     // member craft), each once, in registered load order. Prepared once with the content.
-    std::map<sim::galactic::TypeId, std::array<std::vector<sim::galactic::TypeId>, 6>> carriers;
+    using CarrierLists = std::map<sim::galactic::TypeId, std::array<std::vector<sim::galactic::TypeId>, 6>>;
+    CarrierLists carriers;
     std::vector<std::string> unresolved_names; // CGS-07: names that resolve to no bound type or category, left out
     // CGS-22: the type names (sorted, once each) that stock content names and that cannot be loaded at all (their variant base
     // resolves to nothing): null references, skipped. A name that loads but is not in the galactic type table is not one.
@@ -87,6 +90,10 @@ using GalacticStageSpeedReader = std::function<core::Result<Real>(tactical::Play
 // each space escort once. This describes power, never creates actors.
 [[nodiscard]] core::Result<std::vector<GalacticSelectionGarrison>> galactic_proposal_garrisons(
     const GalacticSelectionContent&, sim::galactic::TypeId, std::uint32_t tech, sim::galactic::PlanetId target);
+// WGA-510: the carrier lists of the content's registered types, from their original types' starting spawns. `identities` maps
+// upper-case type names to ids; a spawn of a name it does not hold is left out.
+[[nodiscard]] GalacticSelectionContent::CarrierLists galactic_carrier_lists(
+    const GalacticSelectionContent&, const std::map<std::string, sim::galactic::TypeId, std::less<>>& identities);
 // WGA-510: the carrier types of one type at a tech level: the list of the highest tech level at or below min(tech, 5)
 // that is not empty (an empty result when no level has one), without bases, structures and cinematic-only objects.
 [[nodiscard]] std::vector<sim::galactic::TypeId> galactic_carrier_types(
@@ -96,9 +103,13 @@ using GalacticStageSpeedReader = std::function<core::Result<Real>(tactical::Play
     const GalacticSelectionContent&, const sim::galactic::PlanetProduction*, sim::galactic::TypeId);
 // The callback receives the completed retained parent snapshot. Reachability
 // and routes remain B/E's distinct copied relations; missing relations refuse.
-// WGA-489: a hero candidate takes the hero stage when it is a named hero, a special weapon or authors an object script
-// (its own, or for a company one of its member units'); a generic hero without one is an ordinary unit.
-[[nodiscard]] bool galactic_hero_stage_applies(bool authored_hero, bool named_hero, bool special_weapon, bool authors_script) noexcept;
+// WGA-489: proposal weighting is separate from the authored hero identity used by perception.
+[[nodiscard]] bool galactic_hero_stage_applies(const GalacticSelectionContentType&) noexcept;
+// WGA-489: the free-store objects (ascending IDs) whose hero still runs its own object script: the first child of a hero company
+// or squadron, else the object itself. `running` answers for one hero object. A pure function of its arguments.
+[[nodiscard]] std::vector<sim::EntityId> hero_script_holders(const GalacticSelectionContent&,
+    std::span<const sim::galactic::CensusObject> actors, std::span<const sim::galactic::MovementContents> contents,
+    const std::function<bool(sim::EntityId)>& running);
 // #7056: the selector input of a (player, target, goal type, plan) is a pure function of the completed snapshot, the completed
 // world input and the content, except for the free-store copy and the hero weights, which read live owners. The cache keeps
 // the pure part for as long as both completed inputs are the same objects (any write that matters publishes new ones), the

@@ -138,6 +138,7 @@ core::Result<std::vector<PathCoefficient>> build_path_coefficients(const PathCoe
 }
 
 core::Result<void> GalacticWorld::publish_path_coefficients(const sim::PartitionExecutor& executor, bool force) {
+    drop_step_memo();
     if (!setup_.path_coefficients_requested) return core::Result<void>::success();
     if (!bound().snapshot_ || !bound().snapshot_->control() || !setup_.maximum_fleet_distance || !setup_.trade_movement_factor) {
         retain_all_path_graphs(); path_coefficients_.clear(); // missing owning data stays unavailable, never a numeric fallback

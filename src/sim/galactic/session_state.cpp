@@ -137,7 +137,7 @@ void GalacticSession::Impl::insert(const Fleet& fleet) {
     }
     const auto handle = registry.create();
     registry.emplace<StableId>(handle, fleet.id);
-    registry.emplace<FleetData>(handle, fleet.owner, fleet.orbit, fleet.members, fleet.orbit_slot, motion, fleet.raid_destination);
+    registry.emplace<FleetData>(handle, fleet.owner, fleet.orbit, fleet.members, fleet.orbit_slot, motion, fleet.raid_destination, fleet.retreats);
     fleets.emplace(fleet.id, handle);
 }
 
@@ -189,7 +189,7 @@ std::vector<Fleet> GalacticSession::Impl::sorted_fleets() const {
     result.reserve(fleets.size());
     for (const auto& [id, handle] : fleets) {
         const auto& data = registry.get<FleetData>(handle);
-        result.push_back({id, data.owner, data.orbit, data.members, data.orbit_slot, data.motion, data.raid_destination});
+        result.push_back({id, data.owner, data.orbit, data.members, data.orbit_slot, data.motion, data.raid_destination, data.retreats});
     }
     return result;
 }
@@ -410,7 +410,12 @@ void GalacticSession::Impl::refresh_credit_caps() {
     for (auto& row : economy->players) {
         const auto count = math::Fixed::from_integer(static_cast<std::int64_t>(std::max(std::size_t{1}, owned_planet_counts[row.player]))).value();
         row.credit_cap = math::multiply(count, setup.fiscal->credit_cap_per_planet).value();
-        row.credits = std::min(row.credits, row.credit_cap);
+        if (row.credits > row.credit_cap) { // WGEP-126: no credit change for the story, so the cut is kept apart
+            auto& cut = credit_changes.cap_cuts[row.player];
+            const auto taken = math::subtract(row.credits, row.credit_cap);
+            if (const auto total = taken ? math::add(cut, taken.value()) : taken) cut = total.value();
+            row.credits = row.credit_cap;
+        }
     }
     dirty[static_cast<std::size_t>(StateSection::players)] = true;
 }
@@ -532,9 +537,11 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
                 && menu.kind != AbilityKind::hero_neutralization)) continue;
             const auto actor = actor_records.find(menu.actor);
             if (actor == actor_records.end() || actor->second.owner != view_player || actor->second.dead || actor->second.delete_pending) continue;
-            if (std::none_of(observer_projection->begin(), observer_projection->end(), [&](const auto& row) {
-                return row.player == view_player && row.planet == menu.planet && row.discovered;
-            })) continue;
+            // WGCH-223 (#11418): on an undiscovered planet the host admits only a script's neutralization menu, and that one shows.
+            if (menu.kind != AbilityKind::hero_neutralization
+                && std::none_of(observer_projection->begin(), observer_projection->end(), [&](const auto& row) {
+                    return row.player == view_player && row.planet == menu.planet && row.discovered;
+                })) continue;
             HeroActionMenus value; value.player = view_player; value.actor = menu.actor;
             value.planet = menu.planet; value.preparation = menu.id;
             if (menu.kind == AbilityKind::technology_theft) value.theft.emplace();
@@ -688,11 +695,10 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
                 // This read-only publication neither samples income nor changes its cadence.
                 publish_income_modifiers(value, current_planets);
                 publish_income_breakdown(value, contributions.value(), current_planets, workers);
-                value.credit_multiplier = player->positive_credit_multiplier;
+                value.credit_multiplier = credit_multiplier(player->player);
                 if (economy) for (const auto& account : economy->players) {
                     if (account.player != value.player) continue;
-                    auto adjusted = adjusted_credits(account.credits, value.gross_total,
-                        player->positive_credit_multiplier, account.credit_cap);
+                    auto adjusted = adjusted_credits(account.credits, value.gross_total, *value.credit_multiplier, account.credit_cap);
                     if (adjusted) {
                         auto delta = math::subtract(adjusted.value(), account.credits);
                         if (delta) value.adjusted_payment = delta.value();
@@ -802,6 +808,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     share(rows.observer, keys[7], generation(StateSection::observer), [&] { return observer; });
     share(rows.income, keys[8], generation(StateSection::income), [&] { return income; });
     share(rows.victory, keys[9], generation(StateSection::victory), [&] { return victory; });
+    share(rows.event_frames, keys[11], event_frames_generation, [&] { return event_frames; });
     auto projected_rows = rows;
     projected_rows.production_offers = offers;
     projected_rows.ability_services = published_ability_services;
@@ -918,33 +925,18 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     // Legacy clock-only fixtures retain their historical encoding.
     if (setup.fiscal) impl->clock.fiscal_cycle = 1;
     impl->clock.fiscal_end = setup.rules.fiscal_cycle_frames;
-    EntityId highest = 0;
-    for (const auto& planet : setup.planets) {
-        impl->insert(planet);
-        highest = std::max(highest, planet.id);
-    }
-    for (const auto& route : setup.routes) {
-        impl->insert(route);
-        highest = std::max(highest, route.id);
-    }
-    for (const auto& fleet : setup.fleets) {
-        impl->insert(fleet);
-        highest = std::max(highest, fleet.id);
-        for (const auto& member : fleet.members) highest = std::max(highest, member.id);
-    }
+    for (const auto& planet : setup.planets) impl->insert(planet);
+    for (const auto& route : setup.routes) impl->insert(route);
+    for (const auto& fleet : setup.fleets) impl->insert(fleet);
     impl->live_object_count = setup.planets.size() + setup.routes.size() + setup.fleets.size();
     for (const auto& fleet : setup.fleets) impl->live_object_count += fleet.members.size();
     // WGUI-19/101: the ability actors were refreshed before the planets existed, so automatic spies apply here, in actor order.
     if (impl->ability_host) for (const auto& [id, row] : impl->actor_records) impl->sync_auto_spies(id, row.current_type, &row);
     if (setup.fleet_control) for (const auto& unit : setup.fleet_control->detached_units) {
         impl->detached_units.emplace(unit.member.id, unit);
-        highest = std::max(highest, unit.member.id);
         ++impl->live_object_count;
     }
-    if (setup.production) for (const auto& planet : setup.production->planets) for (const auto& object : planet.objects) {
-        highest = std::max(highest, object.id);
-        ++impl->live_object_count;
-    }
+    if (setup.production) for (const auto& planet : setup.production->planets) impl->live_object_count += planet.objects.size();
     if (setup.census) {
         std::set<EntityId> existing;
         for (const auto& object : impl->sorted_objects()) existing.insert(object.first);
@@ -952,18 +944,12 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
         for (const auto& unit : setup.fleet_control->detached_units) existing.insert(unit.member.id);
         for (const auto& planet : setup.production->planets) for (const auto& object : planet.objects) existing.insert(object.id);
         if (setup.movement) for (const auto& row : setup.movement->contents) for (const auto& child : row.children) existing.insert(child.id);
-        for (const auto& object : setup.census->objects) {
-            highest = std::max(highest, object.id);
-            if (existing.insert(object.id).second) ++impl->live_object_count;
-        }
+        for (const auto& object : setup.census->objects) if (existing.insert(object.id).second) ++impl->live_object_count;
     }
-    if (setup.movement) for (const auto& c : setup.movement->contents) for (const auto& child : c.children) {
-        highest = std::max(highest, child.id); ++impl->live_object_count;
-    }
-    if (setup.control) for (const auto& planet : setup.control->planets) for (const auto& force : planet.landed) {
-        highest = std::max(highest, force.id); ++impl->live_object_count;
-    }
-    impl->next_id = highest + 1;
+    if (setup.movement) for (const auto& c : setup.movement->contents) impl->live_object_count += c.children.size();
+    if (setup.control) for (const auto& planet : setup.control->planets) impl->live_object_count += planet.landed.size();
+    // CGS-10: identities the start handed out stay used, also those of objects a base cleared again (validate_setup checked the value).
+    impl->next_id = setup.first_free_entity_id ? setup.first_free_entity_id : highest_entity_id(setup) + 1;
     if (auto controlled = impl->initialize_control(); !controlled)
         return core::Result<GalacticSession>::failure(controlled.error());
     for (const auto& planet : impl->sorted_planets()) ++impl->owned_planet_counts[planet.owner];
@@ -987,8 +973,9 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     if (auto refreshed = impl->refresh_population(inline_executor); !refreshed) return core::Result<GalacticSession>::failure(refreshed.error());
     impl->dirty.fill(true);
     impl->initialize_observer();
+    impl->refresh_shown_income_modifiers(inline_executor); // WGEP-179: the start placements stand first, before any later source
     impl->snapshot = impl->make_snapshot({});
-    const auto replay_fleet = [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) -> core::Result<void> {
+    const auto replay_fleet = [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor& executor) -> core::Result<void> {
         sim::detail::Reader input(effect.payload);
         PlayerId player{}; EntityId actor{}, target{}, expected_object{};
         std::uint8_t pending{}, admitted{}; std::uint16_t opcode{}, reason{}; std::uint32_t length{};
@@ -1016,8 +1003,13 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
                 if (!landed) return core::Result<void>::failure(landed.error());
                 result = core::Result<NativeFleetReceipt>::success(landed.value().event);
             }
-            else if (effect.kind == NativeEffectKind::orbit_recheck && !target && !pending) {
-                auto checked = world.recheck_native_orbit(player, actor);
+            else if (effect.kind == NativeEffectKind::orbit_recheck && !pending) {
+                // A target is the orbit planet of a recheck whose conflict the next step starts with.
+                const auto at = world.impl_->fleets.find(actor);
+                if (target && (at == world.impl_->fleets.end()
+                    || world.impl_->registry.get<session_detail::FleetData>(at->second).orbit != target))
+                    return fail<void>(diagnostic_codes::invalid_setup, "carried orbit recheck differs from its recorded planet");
+                auto checked = target ? world.recheck_native_orbit_for_next_step(player, actor, executor) : world.recheck_native_orbit(player, actor);
                 if (!checked) return checked;
                 result = core::Result<NativeFleetReceipt>::success({true, actor});
             } else return fail<void>(diagnostic_codes::invalid_setup, "invalid native fleet journal owner");
@@ -1088,11 +1080,11 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     });
     impl->native_replayers.emplace(NativeEffectKind::corruption_lifecycle, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); std::uint8_t operation{}, type{}; std::uint64_t id{};
-        if (!in.read_u8(operation) || operation > 3 || !in.read_u64(id) || !id || !in.read_u8(type))
+        if (!in.read_u8(operation) || operation > 4 || !in.read_u64(id) || !id || !in.read_u8(type))
             return fail<void>(diagnostic_codes::invalid_setup, "invalid corruption lifecycle journal");
         if (operation >= 2) {
             if (type > 1 || in.remaining()) return fail<void>(diagnostic_codes::invalid_setup, "invalid corruption policy journal");
-            auto applied = world.set_corruption_flag(id, operation == 2 ? CorruptionPlanetFlag::restricted : CorruptionPlanetFlag::hologram, type != 0);
+            auto applied = world.set_corruption_flag(id, static_cast<CorruptionPlanetFlag>(operation - 2), type != 0);
             return applied ? core::Result<void>::success() : core::Result<void>::failure(applied.error());
         }
         if (operation == 1) {
@@ -1193,9 +1185,10 @@ std::vector<std::uint8_t> GalacticSession::canonical_bytes_with(OfferPool* const
     detail::put_u32(bytes, detail::state_encoding_version);
     detail::put_u32(bytes, static_cast<std::uint32_t>(impl_->section_count()));
     for (const auto section : impl_->section_ids()) {
-        // The production section is the only one that carries offer tables: with a pool they become pool indices.
+        // The production and income sections are the only ones that carry offer tables: with a pool they become pool indices.
         std::vector<std::uint8_t> encoded;
         if (pool && section == static_cast<std::size_t>(StateSection::production)) detail::encode_production_pooled(encoded, *impl_->production, *pool);
+        else if (pool && section == static_cast<std::size_t>(StateSection::income)) detail::encode_income_state(encoded, *impl_->income, pool);
         else encoded = impl_->encode_section(static_cast<StateSection>(section));
         detail::put_u16(bytes, static_cast<std::uint16_t>(section));
         detail::put_u16(bytes, detail::section_version);

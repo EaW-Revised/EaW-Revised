@@ -1,6 +1,7 @@
 """usable_bash(): never the WSL launcher stub on Windows, Git's bash first, shutil.which on Linux."""
 import os
 import pathlib
+import re
 import sys
 import unittest
 from unittest import mock
@@ -37,6 +38,16 @@ class UsableBashTests(unittest.TestCase):
             with mock.patch.object(ub.os, "name", "nt"), mock.patch.object(ub, "_git_roots", return_value=[root]), \
                     mock.patch.object(ub.shutil, "which", return_value="C:/Windows/System32/bash.exe"):
                 self.assertEqual(ub.usable_bash(), str(root / "bin" / "bash.exe"))
+
+    def test_no_other_file_looks_for_bash_itself(self):
+        # #8707: on a Windows host without a WSL distribution the bash on PATH is a launcher that only fails.
+        allowed = {"tools/common/usable_bash.py",
+                   "tests/ci/build_queue_recovery_cases.py", "tests/ci/test_build_lock.py", "tests/ci/test_linux_build.py",  # POSIX only
+                   "tests/ci/kit_host_package_cases.py", "tests/ci/test_provision_linux_runner.py"}  # run each candidate first
+        lookup = re.compile(r"""which\(\s*["']bash(?:\.exe)?["']""")
+        found = {path.relative_to(ROOT).as_posix() for folder in ("tests", "tools") for path in (ROOT / folder).rglob("*.py")
+                 if lookup.search(path.read_text(encoding="utf-8", errors="replace"))}
+        self.assertEqual(found, allowed, "use tools/common/usable_bash.py, or list a file with its reason")
 
 
 if __name__ == "__main__":

@@ -11,12 +11,14 @@
 #include "eawr/sim/math/math.hpp"
 #include "eawr/sim/replay.hpp"
 #include "eawr/sim/tactical/motion.hpp"
+#include "eawr/sim/tactical/pathfind.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -127,7 +130,7 @@ void test_motion_normalization() {
     authored.nebula_disable_seconds = units(4000);
     eawr::core::LoadNoteBuffer notes;
     const auto owned = tactical::prepare_motion(authored, notes);
-    expect(owned && owned.value().profiles[0].max_speed == Fixed::from_raw(one / 16)
+    expect(owned && owned.value().profiles[0].max_speed == Fixed::from_raw(one / 128)
         && owned.value().rules.guard_range == Fixed{} && owned.value().nebula_disable_seconds == units(3600),
         "class C motion normalizes an owned copy to effective bounds");
     expect(authored.profiles[0].max_speed == Fixed{}, "normalization retains the caller's authored table");
@@ -226,7 +229,7 @@ void test_motion_boundaries() {
     fixed([](auto& t) -> auto& { return t.rules.guard_range; }, 0, 262144 * one, "EAWR-LOAD-0153");
     fixed([](auto& t) -> auto& { return t.nebula_disable_seconds; }, 0, 3600 * one, "EAWR-LOAD-0154");
     fixed([](auto& t) -> auto& { return t.squadrons.space_idle_speed; }, 0, 1024 * one, "EAWR-LOAD-0158"); // WSQ-05
-    fixed([](auto& t) -> auto& { return t.profiles[0].max_speed; }, one / 16, 1024 * one, "EAWR-LOAD-0155");
+    fixed([](auto& t) -> auto& { return t.profiles[0].max_speed; }, one / 128, 1024 * one, "EAWR-LOAD-0155");
     fixed([](auto& t) -> auto& { return t.profiles[0].acceleration; }, one / 4096, 1024 * one, "EAWR-LOAD-0155");
     fixed([](auto& t) -> auto& { return t.profiles[0].deceleration; }, one / 4096, 1024 * one, "EAWR-LOAD-0155");
     fixed([](auto& t) -> auto& { return t.profiles[0].rate_of_turn; }, one / 128, 1024 * one, "EAWR-LOAD-0155");
@@ -368,7 +371,22 @@ void test_rules() {
         expect(near(end.yaw, decimal("97.9296"), one / 1000), "the tangent match heads at the target (97.93 degrees)");
         expect(end.position.x == units(-1800) && end.position.y == units(500), "the path ends on the target");
     }
-    // MV-20, MV-21: turning in place (the S-11 shape) and the frigate slowdown.
+    // MV-17: at full speed the corvette's turn circle is 3.72 / 1.5 degrees = 142.1 units. The target lies inside it,
+    // so the ship flies on until the target is 1/16 unit outside the circle, and only then turns.
+    const auto inside = tactical::plan_move(corvette(), rules, 100, at(0, 0, -20), Fixed{}, decimal("3.72"), at(50, 100, 0));
+    expect(inside && inside.value().nodes.size() >= 4, "MV-17: a move to a target inside the turn circle plans");
+    if (inside && inside.value().nodes.size() >= 4) {
+        const auto& nodes = inside.value().nodes;
+        const double radius = 3.72 * 180.0 / (1.5 * std::numbers::pi);
+        const auto real = [](const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(one); };
+        expect(nodes[1].position.x > units(50) && nodes[1].position.y == Fixed{} && nodes[1].yaw == Fixed{}
+                && nodes[1].speed == decimal("3.72"), "MV-17: it first flies straight on at its speed, past the target");
+        expect(std::abs(std::hypot(real(nodes[1].position.x) - 50.0, radius - 100.0) - radius - 1.0 / 16.0) < 1.0e-3,
+            "MV-17: until the target is 1/16 unit outside the turn circle");
+        expect(near(nodes[2].yaw, units(15), 64) && nodes.back().position.x == units(50) && nodes.back().position.y == units(100),
+            "MV-17: then it turns toward the target and reaches it");
+    }
+    // MV-20, MV-21 (WMV-01 to WMV-03: a stopped unit, its order to face, the turn in place): the S-11 shape and the frigate slowdown.
     const auto face = tactical::plan_face(corvette(), 100, at(-1800, -1500, -20), Fixed{}, at(-1800, 0, 0));
     expect(face && face.value().kind == tactical::MotionKind::turn && face.value().nodes.back().frame == units(220),
            "a corvette turns 90 degrees in place in 90 / 1.5 x 2 = 120 frames");
@@ -416,6 +434,52 @@ void test_turn_duration_scales() {
             "MV-20: a subunit or large scale samples the corresponding turn rate");
         const auto final = tactical::sample_motion(face.value(), static_cast<std::uint64_t>(duration.trunc_to_integer()), Vec3{}, Fixed{});
         expect(final && final.value().finished && final.value().yaw == units(90), "MV-20: scaled face ends on its requested heading");
+    }
+}
+
+// MV-01, MV-30: a ship authored far below 1/16 units per frame keeps its speed. Its longest move
+// takes over 2^24 frames, so the plan holds cut legs and every sample of them is exact.
+void test_slow_ship() {
+    auto table = foc_table();
+    auto& profile = table.profiles.front();
+    profile.max_speed = profile.acceleration = profile.deceleration = decimal("0.012");
+    table.footprints = {{corvette_type, tactical::SpaceLayer::corvette, decimal("17.755"), decimal("41.822"), decimal("41.822")}};
+    eawr::core::LoadNoteBuffer notes;
+    const auto owned = tactical::prepare_motion(table, notes);
+    expect(owned && owned.value().profiles.front().max_speed == decimal("0.012"), "MV-01: 0.012 is flown as authored");
+    table.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
+        decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"), 3500, 6, 90, 45,
+        units(50)};
+    tactical::CollisionWorld world;
+    world.interval = 90;
+    const Vec3 start = at(-262144, -262144, 0);
+    const Vec3 target = at(262144, 262144, 0);
+    for (const auto speed : {profile.max_speed, Fixed::from_raw(one / 128)}) {
+        profile.max_speed = speed;
+        for (const bool searched : {false, true}) {
+            const auto path = searched
+                ? tactical::plan_space_move(table, profile, table.footprints.front(), world, 1, 0, start, Fixed{}, Fixed{}, target)
+                : tactical::plan_move(profile, table.rules, 0, start, Fixed{}, Fixed{}, target);
+            expect(path && path.value().kind == tactical::MotionKind::path, "MV-30: the longest slow move plans");
+            if (!path || path.value().nodes.size() < 2) continue;
+            const auto& nodes = path.value().nodes;
+            expect(nodes.back().position.x == target.x && nodes.back().position.y == target.y
+                    && nodes.back().frame > units(std::int64_t{1} << 25), "MV-30: it ends on the target after over 2^25 frames");
+            std::size_t cuts = 0;
+            for (std::size_t i = 1; i < nodes.size(); ++i) {
+                const auto span = math::subtract(nodes[i].frame, nodes[i - 1].frame).value();
+                expect(span <= units(std::int64_t{1} << 24), "MV-30: no leg takes over 2^24 frames");
+                if (span > units(std::int64_t{1} << 22)) ++cuts;
+                for (const auto part : {1, 7, 15}) {
+                    const auto tick = static_cast<std::uint64_t>((nodes[i - 1].frame.raw() + span.raw() / 16 * part) / one);
+                    const auto sample = tactical::sample_motion(path.value(), tick, Vec3{}, Fixed{});
+                    expect(static_cast<bool>(sample), "MV-30: every part of a slow leg is in the exact range");
+                    if (sample && span > units(std::int64_t{1} << 22))
+                        expect(near(sample.value().speed, speed, one / 100000), "MV-30: a cut leg holds the authored speed");
+                }
+            }
+            expect(cuts >= 2, "MV-30: the long leg is cut");
+        }
     }
 }
 
@@ -655,6 +719,39 @@ struct Run {
         result.final_without_waypoint_identity = eawr::sim::sha256_hex(bytes);
     }
     return result;
+}
+
+// MV-01, FM-09 in a session: a ship of 0.012 units per frame moves 12 units in 1,000 frames, not the 62 of a 1/16 floor,
+// and a faster ship ordered with it keeps its pace. Equal on 1, 2, 4 and 8 workers.
+void test_slow_ship_session() {
+    auto table = foc_table();
+    auto& profile = table.profiles.front();
+    profile.max_speed = profile.acceleration = profile.deceleration = decimal("0.012");
+    table.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
+        decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"), 3500, 6, 90, 45,
+        units(50)};
+    table.footprints = {{corvette_type, tactical::SpaceLayer::corvette, units(10), units(20), units(20), false},
+        {acclamator_type, tactical::SpaceLayer::capital, units(20), units(40), units(40), false}};
+    tactical::TacticalReplay replay;
+    replay.setup = setup({{1, corvette_type, 1, at(0, 0, -20), yaw(0), {}}, {2, acclamator_type, 1, at(0, 300, -110), yaw(0), {}}});
+    replay.final_tick_count = 1003;
+    replay.commands = {{{0, 1, 0}, {1, 2}, tactical::MovePayload{at(10000, 0, 0)}}};
+    std::optional<Run> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto session = tactical::TacticalSession::from_replay(replay, {}, {}, table);
+        auto result = session ? run(std::move(session).value(), replay.final_tick_count, workers, workers > 1) : std::nullopt;
+        expect(result.has_value(), "MV-01: the slow group's session runs");
+        if (!result) return;
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto& from = result->units.front()[index].position;
+            const auto& to = result->units.back()[index].position;
+            const auto moved = math::length(math::Vec2{math::subtract(to.x, from.x).value(), math::subtract(to.y, from.y).value()});
+            expect(moved && moved.value() > units(11) && moved.value() < units(13),
+                "MV-01: 1,000 frames carry each ship of the slow group about 12 units");
+        }
+        if (!reference) reference = std::move(result);
+        else expect(result->hashes == reference->hashes, "MV-01: the slow group is equal on 1/2/4/8 workers");
+    }
 }
 
 [[nodiscard]] std::vector<std::uint8_t> read_bytes(const std::filesystem::path& path) {
@@ -1725,6 +1822,8 @@ int main(const int argc, char** argv) {
     test_motion_normalization();
     test_motion_boundaries();
     test_rules();
+    test_slow_ship();
+    test_slow_ship_session();
     test_turn_duration_scales();
     test_super_capital_math();
     test_bank_rules();

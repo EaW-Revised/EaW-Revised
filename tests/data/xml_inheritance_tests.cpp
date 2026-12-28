@@ -1,14 +1,17 @@
 #include "data_test_support.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/data/variant_loop.hpp"
 #include "eawr/data/xml.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace eawr::tests::data_contracts {
@@ -18,6 +21,9 @@ void inheritance_contracts(const eawr::data::Catalog& catalog, const eawr::core:
     // They were inline optionals, which made one value (and every record of every resolved object) three XmlNodes wide.
     static_assert(sizeof(eawr::data::EffectiveValue) < 2 * sizeof(eawr::data::XmlNode),
                   "an empty provenance slot must not reserve a whole XmlNode in every resolved value");
+    // Vector reallocation of the resolved values must move, not copy, the boxed slots (#8813).
+    static_assert(std::is_nothrow_move_constructible_v<eawr::core::HeapOptional<eawr::data::XmlNode>>);
+    static_assert(std::is_nothrow_move_constructible_v<eawr::data::EffectiveValue>);
     {
         eawr::data::EffectiveValue plain;
         expect(!plain.displaced_value && !plain.inherited_real, "a new value holds no displaced or inherited value");
@@ -164,9 +170,56 @@ void inheritance_contracts(const eawr::data::Catalog& catalog, const eawr::core:
     expect(!missing && missing.error().code == eawr::data::diagnostic_codes::variant_missing_base &&
                missing.error().message.find("MISSING -> NO_BASE") != std::string::npos,
            "missing base diagnostic contains the full attempted chain");
-    auto cycle = catalog.resolve("CYCLE_A");
-    expect(!cycle && cycle.error().code == eawr::data::diagnostic_codes::variant_cycle &&
-               cycle.error().message.find("CYCLE_A -> CYCLE_B -> CYCLE_A") != std::string::npos,
+    // RGC-74: a type that never gets a complete base keeps its own tags; the data tools still see the loop.
+    const auto cycle = eawr::data::variant_loop(catalog, "CYCLE_A");
+    expect(cycle && cycle->code == eawr::data::diagnostic_codes::variant_cycle &&
+               cycle->message.find("CYCLE_A -> CYCLE_B -> CYCLE_A") != std::string::npos,
            "cycle diagnostic contains the complete repeated chain");
+    expect(!eawr::data::variant_loop(catalog, "TOP") && !eawr::data::variant_loop(catalog, "MISSING") &&
+               !eawr::data::variant_loop(catalog, "NOWHERE"),
+           "only a looping chain is a loop");
+    const auto own_values = [&](const eawr::data::Catalog& from, const char* id, const char* text) {
+        const auto resolved = from.resolve(id);
+        return resolved && resolved.value().chain == std::vector<std::string>{id} &&
+               resolved.value().single_text("ReplaceTag") == text && !resolved.value().value("BaseOnly");
+    };
+    expect(own_values(catalog, "CYCLE_A", "cycle-a") && own_values(catalog, "CYCLE_B", ""),
+           "RGC-74: the types of a closed loop resolve with their own tags");
+    const auto rebased = [&](const char* id, const char* base) {
+        return eawr::data::with_overrides(catalog, std::array{eawr::data::ValueOverride{id, "Variant_Of_Existing_Type", {base}}});
+    };
+    const auto self = rebased("MID", "mid");
+    expect(self && own_values(self.value(), "MID", "mid") && own_values(self.value(), "TOP", "top"),
+           "RGC-74: a type based on itself in any ASCII case, and a variant of it, resolve with their own tags");
+    // Here DUP_LAYER's stronger definition would take the weaker one as its base (ML-20), which a chain of names cannot say.
+    const auto earlier = rebased("DUP_LAYER", "DUP_LAYER");
+    expect(earlier && !earlier.value().resolve("DUP_LAYER") &&
+               earlier.value().resolve("DUP_LAYER").error().code == eawr::data::diagnostic_codes::variant_cycle,
+           "a self-base over an earlier type of the same name is still refused");
+
+    // read_texts() is value() without making the object: every tag of every object, nothing for a refused chain, and its own
+    // tags for a type in a loop (RGC-74).
+    std::size_t compared = 0;
+    const auto same_texts = [&](const eawr::data::Catalog& from) {
+        for (const auto& definition : from.definitions()) {
+            const auto object = from.resolve_shared(definition.id, definition.category);
+            std::vector<std::string> names{"No_Such_Tag", "Variant_Of_Existing_Type"};
+            if (object) for (const auto& value : object.value()->values) names.emplace_back(value.value.name);
+            const std::vector<std::string_view> tags(names.begin(), names.end());
+            std::vector<std::optional<std::string>> texts(tags.size(), std::string("stale"));
+            bool same = from.read_texts(definition.id, definition.category, tags, texts) == static_cast<bool>(object);
+            for (std::size_t index = 0; index < tags.size(); ++index) {
+                const auto* value = object ? object.value()->value(tags[index]) : nullptr;
+                same = same && texts[index].has_value() == (value != nullptr)
+                    && (value == nullptr || *texts[index] == value->value.raw_text);
+                ++compared;
+            }
+            expect(same, "read_texts() gives the resolved object's texts: " + definition.id);
+        }
+    };
+    same_texts(catalog);
+    same_texts(self.value());
+    same_texts(earlier.value());
+    expect(compared > 20, "read_texts() was compared on real tags");
 }
 } // namespace eawr::tests::data_contracts

@@ -462,35 +462,29 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   Versus arbitration gets one side decision, derived from that side's first canonical
   choice command, then follows the two-side vote rule; a seat count never changes the vote weight.
   This is a project rule for a mode FoC does not have, recorded on the fidelity list.
-- **Versus battle participation.** Every human seat whose faction is not in a battle must join one
-  of its two sides before the battle starts (owner rules D11-D13) (legacy EAWR-8082) (superseded: such a
-  seat now stays out by default (legacy EAWR-9635) or watches the battle (legacy EAWR-10375); see
-  [architecture decisions](architecture-decisions.md)). The seat decides for
-  itself, not its team: a conflict-scoped session command names the side (1 the player team, 2 the
-  other fighting side); a seat that is not uninvolved at the start of the conflict, a stale
-  conflict ID, a second decision and a decision after the start are refused. The countdown is
-  the room's battle vote timeout in session ticks (30 seconds when a session has none: that default is the join countdown only; the battle vote itself reads `AutoResolveVoteDefaultTimeOut`, owner decision 2026-11-30); the
-  deadline is part of the agreed session state, so every peer applies the default at the same
-  tick, and the child battle waits at tick zero until every active seat has decided or the
-  deadline has passed. A seat that has not decided joins the **player team**, defined from the
-  agreed roster alone: the human fighting faction; with two human fighting factions the one
-  whose human side has the lower id (until the owner says otherwise); with none, the invader.
-  The fighting team keeps its auto-resolve vote before this. Joining happens at the start only.
+- **Versus battle participation.** A human seat whose faction is not in a battle stays out of it from
+  the first tick (legacy EAWR-9635): it has no battle player and keeps playing the galaxy. Until the battle
+  starts or the join deadline passes, whichever comes first, it may join one of the two sides (DEV-60,
+  owner rules D11-D13 as amended) (legacy EAWR-8082), and
+  until the battle ends it may switch between staying out and watching (DEV-42) (legacy EAWR-10375, EAWR-9966).
+  Each seat decides for itself, not its team, with a conflict-scoped session command (1 the player team,
+  2 the other fighting side, 3 stay out, 4 watch). The player team is defined from the agreed roster
+  alone: the human fighting faction; with two human fighting factions the one whose human side has the
+  lower id; with none, the invader. A seat of a fighting faction, a stale conflict ID, a second choice of
+  a side and a side chosen after the start or the deadline are refused. Nothing waits for the choice: the child battle
+  waits at tick zero only for the fighters' battle views (see
+  [the readiness gate](multiplayer-readiness.md#child-battle-readiness-gate-legacy-8449)). When the
+  window closes and what an older save does is in [architecture decisions](architecture-decisions.md).
+  The fighting team keeps its auto-resolve vote before this.
   The conflict record stores the effective seat-to-battle-side mapping. Joiners share the side's
   units and reinforcement pool like co-op teammates (no extra fleet is imported); the controller
   policy is enabled at battle entry when either fighting faction has two humans or any human seat
   of another faction exists, and the initial split of mobile roots (below) is redone once the
-  join is decided, counting the joiners. The joiners of an AI side take **all** its units, split
+  joins are decided, counting the joiners. The joiners of an AI side take **all** its units, split
   among them, and the AI seat of that side stops commanding in this battle. All peers seal
   inputs and compare hashes throughout. Reconciliation applies casualties to original persistent
   owners and removes every temporary assignment on return. Checkpoint and child-log restore
   retain the join state (open or decided) so save/load cannot silently grant or lose control.
-  The viewer shows one small dialog on the galaxy with two buttons and the countdown, in the
-  pending battle prompt's style. While a join is open no seat enters or loads the battle, the fighters
-  included (legacy EAWR-8821): they wait on the galaxy with the same dialog without buttons ("waiting for
-  players to choose a side" and the countdown), and every seat enters and loads together once the join
-  is decided. This is presentation only. The view-only battle view (legacy EAWR-8182) is the one a seat
-  gets after "Watch battle" on the galaxy of a seat that stays out (DEV-42) (legacy EAWR-10375).
 - **Per-seat presentation.** Selection, control groups and camera are per seat and live in the
   viewer, never in the simulation; a player-save stores them per seat in the unhashed
   presentation-hints section. Intelligence is per faction: all its seats see the same snapshot
@@ -845,7 +839,7 @@ invisible, and recorded on the fidelity list.
 
 | Check | What | Per PR | GC integration batch / nightly |
 |---|---|---|---|
-| Unit and contract tests | galactic rules, commands, encodings | root CTest (Linux GCC and Clang, clang-cl) | three compilers nightly; MSVC nightly compile-only watch |
+| Unit and contract tests | galactic rules, commands, encodings | root CTest (Linux GCC and Clang, clang-cl) | full galactic set nightly (clang-cl); Linux GCC and Clang in the release batch |
 | GC replay corpus | synthetic campaigns, pinned per-tick hashes | 1/2/4/8 workers, in the Linux job, for any galactic or campaign C++ | five targets |
 | Lockstep loopback | two in-process peers, same sealed command batches, input delay, hash compare every N ticks, peer B with 4 workers and scrambled storage; a coop scenario where each peer drives one seat of the same faction | for galactic, campaign and command changes | |
 | Restore and continue | checkpoint at sampled ticks (also inside a child battle), restore, continue, compare with the uninterrupted run | once the checkpoint container exists, for any stateful change | the full corpus |

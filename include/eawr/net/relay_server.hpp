@@ -45,6 +45,14 @@ struct RelayServerOptions {
     // Receives sanitized warnings (e.g. EAWR-NET-1556 when Cloudflare is unreachable).
     // Called on the poll owner thread only.
     std::function<void(const core::Diagnostic&)> diagnostics;
+    // Receives one line per session or room event, and once a minute the nonzero counts of TURN credentials and of refused
+    // clients (#3738). Fixed words and process-local numbers only: never a code, name, address, username or secret.
+    // Called on the poll owner thread only (and by the destructor, for the last partial minute).
+    std::function<void(const std::string&)> activity;
+    // Daily statistics: one file of counts per UTC day in this existing, writable directory; empty = off. No address is ever
+    // written (src/net/relay_stats.hpp). stats_clock is a contract seam; production leaves it empty (the system clock).
+    std::string stats_directory;
+    std::function<std::chrono::system_clock::time_point()> stats_clock;
     std::size_t max_connections{1024};
     std::size_t max_sessions{512};
     // 18 = 2 x max_match_seats: nine room members behind one NAT, each with a directory and a room connection.
@@ -98,6 +106,8 @@ public:
     void poll();
     std::uint16_t port() const;
     std::size_t connections() const;
+    // Connections in use: directory, menu, room and invitation ones. Health probes and unfinished handshakes do not count.
+    std::size_t active_connections() const;
     std::size_t sessions() const;
     std::size_t rooms() const;
     // Operator moderation, called on the same owner thread as poll().

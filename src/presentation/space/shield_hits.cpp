@@ -115,12 +115,7 @@ constexpr double foc_min_determinant = 1.0e-4;
 
 } // namespace
 
-Vec3d shield_hit_direction(const std::optional<Vec3d>& collide_normal, const Vec3d& flight) noexcept {
-    if (!collide_normal) return normalized_or_zero(scale(flight, -1.0));
-    Vec3d direction = *collide_normal;
-    if (dot(direction, flight) > 0.0) direction = scale(direction, -1.0);
-    return direction;
-}
+Vec3d shield_hit_direction(const Vec3d& flight) noexcept { return normalized_or_zero(scale(flight, -1.0)); }
 
 ShieldHitAxes shield_hit_axes(const Vec3d& direction, const bool attached_to_collision) noexcept {
     // The debug build's facing from origin to direction (BP-10): yaw 0 when x and y match, else atan2 in [0, 360);

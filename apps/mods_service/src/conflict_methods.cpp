@@ -2,6 +2,7 @@
 #include "loadcheck.hpp"
 #include "model_methods.hpp"
 #include "profile_locks.hpp"
+#include "records.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/mods/conflicts.hpp"
@@ -122,6 +123,23 @@ bool read_range(const fs::path& file, std::uint64_t offset, std::string& bytes) 
     input.seekg(static_cast<std::streamoff>(offset));
     input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     return static_cast<std::size_t>(input.gcount()) == bytes.size();
+}
+
+// Fills `bytes` from `start` in a copy; false when they cannot be had. A patched copy is in the index itself.
+bool read_copy(const mods::FileIndex& index, const mods::FileCandidate& copy, const std::uint64_t start, std::string& bytes) {
+    if (copy.origin == "patched") {
+        if (!copy.offset) return false;
+        bytes = index.merged[copy.offset - 1].substr(static_cast<std::size_t>(start), bytes.size());
+        return true;
+    }
+    const auto file = copy_file(index, copy);
+    return file && (bytes.empty() || read_range(*file, copy.offset + start, bytes));
+}
+
+// The features that make a patched copy, or null for a file of its own.
+std::string patches_or_null(const mods::FileRow& row, const std::size_t copy) {
+    const auto* patched = mods::patched_at(row, copy);
+    return patched ? mods::file_patches_json(patched->features) : "null";
 }
 
 std::string base64(const std::string& bytes) {
@@ -306,6 +324,23 @@ public:
         created_.back() = destination;
         return true;
     }
+    // A new file with this text; it appears under its name only when complete.
+    bool text(const fs::path& destination, const std::string& content) {
+        auto partial = destination;
+        partial += ".eawr-part";
+        created_.push_back(partial);
+        {
+            std::ofstream output(partial, std::ios::binary | std::ios::trunc);
+            output << content;
+            output.close();
+            if (!output) return false;
+        }
+        std::error_code ec;
+        fs::rename(partial, destination, ec);
+        if (ec) return false;
+        created_.back() = destination;
+        return true;
+    }
     void keep() { kept_ = true; }
 
 private:
@@ -313,7 +348,75 @@ private:
     bool kept_ = false;
 };
 
+// A file below `root` whatever the letter case of its folders; empty when there is none.
+std::optional<fs::path> existing_path(const fs::path& root, const fs::path& relative) {
+    auto at = root;
+    std::error_code ec;
+    for (const auto& part : relative) {
+        auto next = at / part;
+        if (!fs::exists(fs::symlink_status(next, ec))) {
+            next.clear();
+            for (fs::directory_iterator it(at, ec), end; !ec && it != end; it.increment(ec))
+                if (lower(path_to_utf8(it->path().filename())) == lower(path_to_utf8(part))) { next = it->path(); break; }
+            if (next.empty()) return {};
+        }
+        if (is_link(next)) return {};
+        at = next;
+    }
+    return fs::is_regular_file(at, ec) ? std::optional(at) : std::nullopt;
+}
+
 } // namespace
+
+Reply method_patches_save(Service& service, const J& params) {
+    const auto* profile_id = params.string_member("profile");
+    const auto* layer = params.string_member("layer");
+    const auto* path = params.string_member("path");
+    const auto* name = params.string_member("name");
+    const auto* text = params.string_member("text");
+    if (!profile_id || !layer || !path || !name || !text) return invalid("profile, layer, path, name and text must be strings");
+    if (name->empty() || name->size() > 60 || !safe_name(*name)
+        || !std::all_of(name->begin(), name->end(), [](const char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'; }))
+        return invalid("name must be 1..60 of a-z, 0-9, - and _");
+    if (!text->starts_with("<patch>")) return invalid("text must be the patch file of patches.draft");
+    auto& model = service.model;
+    Reply error;
+    const auto profile = records_profile(service, params, error);
+    if (!profile) return error;
+    if (profile_block_for(model.user_data, *profile_id).blocked())
+        return Reply::fail(kProfileLocked, "profile \"" + *profile_id + "\" is running and its mods cannot be changed");
+    if (model.game_root.empty()) return invalid("no game folder: call game.find first");
+    const auto found = std::find_if(profile->layers.begin(), profile->layers.end(), [&](const auto& one) { return one.key == *layer; });
+    if (found == profile->layers.end()) return invalid("that mod is not in the profile");
+    // Only a mod in the game's own Mods folder is the author's: Steam and other folders are never written.
+    const auto mods_folder = model.discovery.mods_folder.value_or(mods::game_folders(model.game_root).expansion / "Mods");
+    const auto root = path_from_utf8(found->root);
+    std::error_code ec;
+    if (!layer->starts_with("mods:") || is_link(root) || !fs::equivalent(root.parent_path(), mods_folder, ec) || ec)
+        return invalid("only a mod in the game's Mods folder can be changed");
+    const auto relative = patch_destination(lower(*path), *path);
+    if (!relative) return invalid("unsafe file name: " + *path);
+    const auto copy = existing_path(root, *relative);
+    if (!copy) return invalid("the mod has no copy of that file");
+    const auto patch = root / "Data" / "EAWR" / "Patches" / path_from_utf8(*name + ".eawpatch");
+    for (auto at = patch; at != root; at = at.parent_path()) if (is_link(at)) return invalid("the mod holds a link");
+    if (existing_path(root, fs::path("Data") / "EAWR" / "Patches" / patch.filename())) return invalid("the mod already has a patch with that name");
+    // The full copy would hide the patch. It stays the author's: it moves out of Data and is never deleted.
+    fs::path aside = root / "Edited copies" / *relative;
+    for (int number = 2; fs::exists(fs::symlink_status(aside, ec)); ++number) {
+        if (number > 99) return invalid("too many kept copies of that file");
+        aside = (root / "Edited copies" / *relative).parent_path()
+            / path_from_utf8(path_to_utf8(relative->stem()) + ' ' + std::to_string(number) + path_to_utf8(relative->extension()));
+    }
+    for (auto at = aside.parent_path(); at != root; at = at.parent_path()) if (is_link(at)) return invalid("the mod holds a link");
+    Written written;
+    const auto refused = [] { return Reply::fail(kNotWritable, "the mod folder cannot be written; nothing was changed"); };
+    if (!written.directories(patch.parent_path()) || !written.text(patch, *text) || !written.directories(aside.parent_path())) return refused();
+    fs::rename(*copy, aside, ec);
+    if (ec) return refused();
+    written.keep();
+    return Reply::ok("{\"file\":" + json_quote(path_to_utf8(patch)) + ",\"kept_copy\":" + json_quote(path_to_utf8(aside)) + '}');
+}
 
 Reply method_conflicts_overview(Service& service, const J& params) {
     const auto files = service.loadcheck().indexed_files(params, false);
@@ -383,6 +486,9 @@ Reply method_conflicts_page(Service& service, const J& params) {
             out += ",\"other\":null,\"other_copy_id\":null,\"other_size\":null,\"other_archive\":null";
         }
         out += std::string(",\"identical\":") + (item.identical ? "true" : "false");
+        if (mods::patched_at(path, item.copy) || (item.other_copy && mods::patched_at(path, *item.other_copy)))
+            out += ",\"patches\":" + patches_or_null(path, item.copy) + ",\"other_patches\":"
+                + (item.other_copy ? patches_or_null(path, *item.other_copy) : "null") + ",\"partial\":" + (item.partial ? "true" : "false");
         if (section == mods::ConflictSection::never_read)
             out += ",\"reason\":" + json_quote(item.reason) + ",\"cause\":" + or_null(item.cause);
         out += '}';
@@ -418,21 +524,31 @@ Reply method_copy_list(Service& service, const J& params) {
     const auto tag = revision_tag(*files);
     const auto view = mods::view_path(*found);
     const auto count = mods::copy_count(*found);
+    auto order = mods::search_order(*found);
+    const auto mounted_copies = order.size();
+    for (std::size_t i = 0; i < found->unmounted.size(); ++i) order.push_back(found->candidates.size() + i);
     std::string out = "{\"path\":" + json_quote(found->path) + ",\"copies\":[";
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t place = 0; place < order.size(); ++place) {
+        const auto i = order[place];
         const auto& copy = mods::copy_at(*found, i);
-        const bool mounted = i < found->candidates.size();
+        const bool mounted = place < mounted_copies;
         const bool dead = !mounted || (view.dropped && view.chain.front() == i);
         const std::string reason = !mounted ? copy.unread : dead ? "list" : "";
         const std::string cause = !mounted ? copy.cause : found->list_cause;
         const bool used = !view.chain.empty() && view.chain.front() == i;
-        if (i) out += ',';
+        if (place) out += ',';
         out += "{\"copy_id\":" + json_quote(copy_id(tag, at, i)) + ",\"row\":" + json_quote(mods::copy_row(*found, i))
             + ",\"layer\":" + json_quote(copy.layer) + ",\"archive\":" + or_null(mods::copy_archive_path(copy))
             + ",\"size\":" + std::to_string(copy.size)
             + ",\"sha256\":" + (count > 1 && copy.sha256 ? json_quote(*copy.sha256) : "null")
             + ",\"state\":" + json_quote(dead ? "never_read" : used ? "used" : "overridden")
-            + ",\"reason\":" + or_null(reason) + ",\"cause\":" + or_null(dead ? cause : std::string{}) + '}';
+            + ",\"reason\":" + or_null(reason) + ",\"cause\":" + or_null(dead ? cause : std::string{});
+        if (const auto* patched = mods::patched_at(*found, i)) {
+            out += ",\"patched_by\":[";
+            for (const auto& patch : patched->features) out += (out.back() == '[' ? "" : ",") + json_quote(patch.feature);
+            out += ']';
+        }
+        out += '}';
     }
     out += "]}";
     if (out.size() + kEnvelope > kLineLimit) return Reply::fail(kInternalError, "the copies of one path exceed the line limit");
@@ -451,11 +567,11 @@ Reply method_copy_read(Service& service, const J& params) {
     const auto ref = parse_copy_id(*id, revision_tag(*files), *files->index);
     if (!ref) return invalid("unknown or stale copy id");
     const auto& copy = mods::copy_at(files->index->rows[ref->path], ref->copy);
-    const auto file = copy_file(*files->index, copy);
-    if (!file) return invalid("the copy's source changed: run a load check");
     const auto start = std::min<std::uint64_t>(*offset, copy.size);
     std::string bytes(static_cast<std::size_t>(std::min<std::uint64_t>(*length, copy.size - start)), '\0');
-    if (!bytes.empty() && !read_range(*file, copy.offset + start, bytes)) return invalid("the copy could not be read");
+    if (copy.origin == "patched" && !copy.offset) return invalid("the patched file is too large to show");
+    if (copy.origin != "patched" && !copy_file(*files->index, copy)) return invalid("the copy's source changed: run a load check");
+    if (!read_copy(*files->index, copy, start, bytes)) return invalid("the copy could not be read");
     return Reply::ok("{\"total\":" + std::to_string(copy.size) + ",\"offset\":" + std::to_string(start)
         + ",\"data\":\"" + base64(bytes) + "\"}");
 }
@@ -475,11 +591,10 @@ Reply method_copy_strings(Service& service, const J& params) {
     auto& model = service.model;
     if (model.strings_id != *id) {
         const auto& copy = mods::copy_at(files->index->rows[ref->path], ref->copy);
-        const auto file = copy_file(*files->index, copy);
-        if (!file) return invalid("the copy's source changed: run a load check");
+        if (copy.origin != "patched" && !copy_file(*files->index, copy)) return invalid("the copy's source changed: run a load check");
         if (copy.size > kStringsLimit) return Reply::fail(kUnreadableStrings, "text database is too large");
         std::string bytes(static_cast<std::size_t>(copy.size), '\0');
-        if (!bytes.empty() && !read_range(*file, copy.offset, bytes)) return invalid("the copy could not be read");
+        if (!read_copy(*files->index, copy, 0, bytes)) return invalid("the copy could not be read");
         auto database = data::ui::load_text_database(std::as_bytes(std::span(bytes.data(), bytes.size())), {});
         if (!database)
             return Reply::fail(kUnreadableStrings, database.error().message, "{\"diagnostics\":[{\"code\":"
@@ -536,7 +651,7 @@ Reply method_patch_copy(Service& service, const J& params) {
 
     const auto& index = *files->index;
     const auto tag = revision_tag(*files);
-    struct Item { fs::path destination, source; std::uint64_t offset{}, size{}; bool archive{}, present{}; };
+    struct Item { fs::path destination, source; std::uint64_t offset{}, size{}; bool archive{}, present{}; const std::string* text{}; };
     std::vector<Item> items;
     std::set<std::size_t> paths;
     for (const auto& id : ids->array) {
@@ -553,12 +668,16 @@ Reply method_patch_copy(Service& service, const J& params) {
             if (is_link(at)) return invalid("the patch mod holds a link: " + index.rows[ref->path].path);
         std::error_code ec;
         item.present = fs::exists(item.destination, ec);
-        if (!item.present) {
+        item.size = copy.size;
+        if (!item.present && copy.origin == "patched") {
+            // The file as the game reads it: the full copy goes over the submod's patch and must hold what it says.
+            if (!copy.offset) return invalid("the patched file is too large to copy: " + index.rows[ref->path].path);
+            item.text = &index.merged[copy.offset - 1];
+        } else if (!item.present) {
             const auto source = copy_file(index, copy);
             if (!source) return invalid("a source changed: run a load check");
             item.source = *source;
             item.offset = copy.offset;
-            item.size = copy.size;
             item.archive = copy.origin == "archive";
         }
         items.push_back(std::move(item));
@@ -595,7 +714,8 @@ Reply method_patch_copy(Service& service, const J& params) {
         for (const auto& item : items) {
             if (item.present) continue;
             if (!written.directories(item.destination.parent_path())
-                || !written.file(item.destination, item.source, item.offset, item.size)) return refused();
+                || !(item.text ? written.text(item.destination, *item.text)
+                               : written.file(item.destination, item.source, item.offset, item.size))) return refused();
         }
         written.keep();
         if (created) rescan_catalog(service);

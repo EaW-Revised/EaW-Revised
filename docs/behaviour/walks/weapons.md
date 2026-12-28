@@ -387,7 +387,7 @@ at.
 | Note rule | Verdict |
 |---|---|
 | space-weapon-fire W-01, W-02 | same (WWP-03, WWP-12); W-02 misses WWP-02's stun, limbo and disabled gates |
-| W-03 | differs: the unit weapon's gate is the targeting state and it tests no range (WWP-43, WWP-50) |
+| W-03 | same: the unit weapon's gate is the targeting state and it tests no range (WWP-43, WWP-50) |
 | W-04 | same (WWP-05, WWP-08, WWP-11) |
 | W-05 | differs for the unit weapon (its aim point is WWP-50, not the nearest hardpoint); for a hardpoint the range adds the soft radius (WWP-20) and a squadron target is a random craft (WWP-19) |
 | W-06, W-08 | same (WWP-22, WWP-31) |
@@ -447,7 +447,7 @@ Ours: `src/sim/tactical/combat_fire.cpp` and `src/sim/tactical/combat_aim.cpp` (
 | WWP-34, WWP-35 | no memory needed; no line of fire | same |
 | WWP-41 | countdown | same |
 | WWP-42 | dogfight scatter and burst timing | same after the dogfight scatter and burst timing work |
-| WWP-43 | planar range to the aim point against `Targeting_Max_Attack_Distance` in `attempt` | **differs (G-05)**, the gate's inside is walk 1/2's |
+| WWP-43 | `okay_to_attack` (WDF-14) in `attempt`; an object turret's readiness; no range to the aim point | **same** in space (G-05) |
 | WWP-44 | drops only a dead or fogged target | same for M2 (no ownership changes) |
 | WWP-45, WWP-46 | `service_weapon` | same |
 | WWP-47 | the object weapon's muzzle bones (`Muzzle_Bone_Name`, default `MUZZLEA`, then `_00` and consecutive two-digit suffixes; U-06), next one in turn kept in the weapon state and advanced on every launch attempt, also one the cone or lead rejects (EWW-07); the unit's origin when the model has no `_00` bone | **same** for the first projectile type (the loader reads the first of several types); the bone of the current type's index is not modelled |
@@ -457,7 +457,7 @@ Ours: `src/sim/tactical/combat_fire.cpp` and `src/sim/tactical/combat_aim.cpp` (
 | WWP-51, WWP-52 | `lead`; no unit weapon scatter | same |
 | WWP-53 | cone as W-09; `Fires_Forward` yes flies at the aim point | same for M2; missing for `Fires_Forward` yes (G-08) |
 | WWP-54, WWP-55 | new shots move from the next frame | same |
-| WWP-60, WWP-61 | no delay, no acceleration | missing (not in M2; G-08) |
+| WWP-60, WWP-61 | `step_projectile` holds the shot for its muzzle delay, then adds `Projectile_Acceleration_Per_Frame` once per service, never below zero speed | same (WPJ-07, WPJ-08) |
 | WWP-62 to WWP-64 | `step_projectile`; no jamming or missile shield | same for M2 |
 | WWP-65 | no ground in space | same |
 | WWP-66 | hostile-player gate shared with ordinary targeting; living collision permission loaded and applied; a separate persistent owner tree supplies ray contacts in DG-30 order | agrees in query order; DG-30f records deterministic tick commit and equal-centre tie choices |
@@ -475,10 +475,10 @@ The row verdicts above are authoritative; older aggregate counts predate subsequ
 | G-02 MC80 hardpoint damage overrides (legacy EAWR-709) | WWP-26 | Resolved: a positive hardpoint `Projectile_Damage` replaces the projectile's; the MC80's lasers use 20 and ions 40. | resolved |
 | G-03 fighter aim and muzzle bones (legacy EAWR-710) | WWP-47, WWP-48, WWP-49, WWP-50 | The unit's own weapon: aim at its attached hardpoint (ordered, else the nearest the targeting attached), else a random target bone, else the height-adjusted centre; fire from the muzzle bones in turn; travel `Targeting_Max_Attack_Distance`. | **Implemented** (legacy EAWR-710) for the unit's own weapon: keyed bone draw and height-adjusted centre when the target has no attached hardpoint; muzzle bones in turn; travel `Targeting_Max_Attack_Distance`. The aim at the nearest hardpoint stays: the debug build's targeting attaches it (G-W3), so the issue's "never the nearest hardpoint" did not hold (S-45 records no direct hull loss). The weapon's cone opens at the muzzle (WWP-53); its planar range test still measures from the unit (G-05). |
 | G-04 random craft selection by ordered hardpoints (legacy EAWR-711) | WWP-19 | **Resolved**: a hardpoint ordered at a squadron fires at a random craft each attempt (a keyed draw), not the nearest; FO-04 is corrected. | resolved |
-| G-05 fighter targeting-state fire gate (legacy EAWR-712) | WWP-43 | The unit's own weapon fires only in the "okay to attack" targeting state and tests no range; ours tests the planar attack distance. The state's inside (walk 1/2) decides when a fighter may fire; the retail dogfight outcome comparison shot log shows retail fighters never firing beyond 424 units. | M (after walk 1/2) |
+| G-05 fighter targeting-state fire gate (legacy EAWR-712) | WWP-43 | **Implemented** in space: the unit's own weapon fires while its held target is in the reach of WDF-14 and tests no range to its aim point. The S-97/S-98 fire distances are still to be compared again. | resolved |
 | G-06 height-adjusted target positions (legacy EAWR-713) | WWP-16, WWP-19, WWP-64, WWP-72 | **Implemented** for `SpaceUnit` and `SpaceStructure`: launch fallbacks, nearest-hardpoint reference and missile steering use `Ranged_Target_Z_Adjust` (Nebulon-B +35; resource container +30). | S |
 | G-07 | WWP-02 | Recharge gates tracked under G-08; ion stun is a separate mechanic (IS-05, IS-06). | moved to G-08 |
-| G-08 unused M2 weapon-rule coverage (legacy EAWR-714) | WWP-02, 04, 09, 14, 17, 28, 53 (`Fires_Forward` yes), 60, 61, 68 (lifetime) | Remaining recharge gates and rules FoC reads that no M2 object authors. | M (nice-to-have) |
+| G-08 unused M2 weapon-rule coverage (legacy EAWR-714) | WWP-02, 04, 09, 14, 17, 28, 53 (`Fires_Forward` yes), 68 (lifetime) | Remaining recharge gates and rules FoC reads that no M2 object authors. | M (nice-to-have) |
 
 WWP-20 minimum range is no longer part of G-08: effective authored values reach space hardpoint
 firing and manual admission. WWP-22 is also covered: omitted tags enable the random box by default

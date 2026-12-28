@@ -1,4 +1,5 @@
 set(EAWR_PLATFORM_NET_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/desync_bundle_sink.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_diagnostics.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_drive.cpp"

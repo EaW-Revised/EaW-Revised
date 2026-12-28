@@ -341,6 +341,11 @@ void Engine::emit_call(const Plan& plan, const TaskForce& taskforce, std::string
     record(&plan, plan.player, "event", taskforce.name + "_" + std::string(event));
 }
 
+// WAB-34: Unit_Ability_Finished names the TaskForce and the unit, not the ability.
+void Engine::emit_ability_finished(const Plan& plan, const TaskForce& taskforce, const sim::EntityId unit) {
+    emit_call(plan, taskforce, "Unit_Ability_Finished", {Value{authoritative::Handle{handle_game_object, unit}}});
+}
+
 // EX-14: whether a TaskForce has no unit left and none still to come.
 bool Engine::nothing_left(const TaskForce& taskforce) {
     if (!taskforce.units.empty() || !taskforce.pooled.empty()) return false;
@@ -715,7 +720,7 @@ void Engine::service_taskforce_events() {
                 native_record_changed(plan.player, 21, tf_id);
                 last = target;
             }
-            // WHZ-23/24, WAB-34: environmental signals already name a craft's container.
+            // WHZ-23/24, WAB-34: ability signals already name a craft's container.
             if (host_->ai_world) {
                 for (const auto& signal : host_->ai_world->events()) {
                     // WSW-34/37: the retained source's online signal drives Empire retries.
@@ -724,8 +729,13 @@ void Engine::service_taskforce_events() {
                             emit_call(plan, tf, "Special_Weapon_Online", {Value{authoritative::Handle{handle_game_object, signal.unit}}});
                         continue;
                     }
-                    if (signal.kind != tactical::EventKind::ability_cancelled && signal.kind != tactical::EventKind::ability_ready) continue;
+                    if (signal.kind != tactical::EventKind::ability_cancelled && signal.kind != tactical::EventKind::ability_ready
+                        && signal.kind != tactical::EventKind::ability_finished) continue;
                     if (view.find(signal.unit) == nullptr || std::find(tf.units.begin(), tf.units.end(), signal.unit) == tf.units.end()) continue;
+                    if (signal.kind == tactical::EventKind::ability_finished) {
+                        emit_ability_finished(plan, tf, signal.unit);
+                        continue;
+                    }
                     const auto kind = static_cast<tactical::AbilityKind>(signal.sequence);
                     const auto name = tactical::to_string(kind);
                     if (name == "NONE") continue;

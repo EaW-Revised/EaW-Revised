@@ -114,9 +114,11 @@ std::string first_error_code(const std::string_view text) {
     return {};
 }
 
-// The first line with text, trimmed, and cut to what a box line can show (never inside a UTF-8 sequence).
+// The first line with text, trimmed, and cut to what the box can show (never inside a UTF-8 sequence). The box wraps the
+// text and grows with it. The limit holds the longest refusal of a saved battle: the stage and code prefixes, the cause
+// with both record tags, and both build names (at most 128 characters each).
 std::string first_text_line(const std::string_view text) {
-    constexpr std::size_t limit = 220;
+    constexpr std::size_t limit = 800;
     std::size_t begin = 0;
     while (begin < text.size()) {
         std::size_t end = text.find('\n', begin);

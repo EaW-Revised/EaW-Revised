@@ -21,6 +21,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/presentation/renderer"))
 
+import save_view_test_support as view  # noqa: E402
 import test_front_end as front  # noqa: E402
 
 RUNTIME = os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST")
@@ -53,6 +54,9 @@ class SkirmishSaveMenuContracts(unittest.TestCase):
         hud = read("apps/viewer/src/map_mode_hud.cpp")
         opened = body(hud, "bool MapMode::State::open_game_menu() {")
         self.assertIn("if (live_session->can_save()) {", opened)
+        # #6490: the page shows names, so it opens no save.
+        self.assertIn("platform::list_saved_game_names(directory)", opened)
+        self.assertNotIn("list_saved_games(", opened)
         view = read("apps/viewer/src/live_session_save.cpp")
         can = body(view, "bool LiveSessionView::can_save() const noexcept {")
         for refusal in ("!setup_->campaign", "ai_scripts_ != nullptr", "!options_.lan", "!options_.borrowed_feed",
@@ -69,6 +73,18 @@ class SkirmishSaveMenuContracts(unittest.TestCase):
         self.assertIn('"TEXT_SAVE_CONFIRM"', body(screen, "void EawrOptionsScreen::ask_overwrite("))
         confirmed = body(screen, "void EawrOptionsScreen::on_confirm_result(")
         self.assertLess(confirmed.index("Confirm::overwrite"), confirmed.index("quit_requested_ = true;"))
+
+    def test_a_loaded_battle_has_its_scheduler_before_its_session(self):
+        # The session of a loaded battle starts paused and polls the paused hooks from its own thread at once: they must
+        # not copy a scheduler that finish_start would only make later.
+        prepare = read("apps/viewer/src/live_session_prepare.cpp")
+        begin = body(prepare, "bool LiveSessionView::begin_start(")
+        made = begin.index("\n    scheduler_ = std::make_shared<ui::CommandScheduler>(")  # for every start, not in a branch
+        self.assertLess(made, begin.index("[scheduler = scheduler_]"))
+        self.assertLess(made, begin.index("LiveSession::start(checkpoint"))
+        finish = body(prepare, "bool LiveSessionView::finish_start(")
+        self.assertIn("scheduler_->continue_from(", finish)
+        self.assertNotIn("scheduler_ =", finish)  # the session already holds the one begin_start made
 
     def test_the_file_is_written_off_the_frame_and_simulation_threads(self):
         view = read("apps/viewer/src/live_session_save.cpp")
@@ -130,6 +146,43 @@ class SkirmishSaveMenuGpu(unittest.TestCase):
                 "--eawr-live-input", "f100:click:hud=menu_load_button"], engine=("--render-thread", "separate", "--quit-after", "800"), timeout=420)
             self.assertIn("EAWR saved game load refused:", battle.stdout, battle.stdout[-6000:])
             self.assertNotIn("EAWR skirmish battle restored from", battle.stdout)
+
+    def test_a_loaded_battle_keeps_camera_and_control_groups(self):
+        # BVS-01..BVS-04: three viewer runs over one save. The first one stores a group and moves the camera; the second
+        # loads that battle and saves it again untouched; the third loads it, resets the view and saves.
+        save_menu = ("f240:click:hud=options", "f260:click:hud=menu_save", "f280:click:hud=menu_save_first",
+                     "f300:click:hud=menu_save_button", "f320:click:hud=menu_yes")
+        with tempfile.TemporaryDirectory(prefix="skirmish-save-view-") as temporary:
+            output = pathlib.Path(temporary).resolve()
+            saves = output / "saves"
+            saves.mkdir()
+            save = saves / "Old Save.eawrsave"
+            shutil.copyfile(FIXTURE, save)
+
+            def run(name, start, gestures):
+                arguments = [start, "--eawr-save-dir", str(saves), "--eawr-audio", "off",
+                             "--eawr-live-step", "1", "--eawr-live-ticks", "6000", "--eawr-live-ai", "on"]
+                for gesture in ("f5:click:hud=begin", *gestures, *save_menu):
+                    arguments += ["--eawr-live-input", gesture]
+                result, _ = front.run_front_end(output, name, arguments,
+                                                engine=("--render-thread", "separate", "--quit-after", "1000"), timeout=420)
+                self.assertIn("EAWR battle saved: Old Save at tick ", result.stdout, result.stdout[-6000:])
+                shutil.copyfile(save, output / (name + ".eawrsave"))
+                return view.skirmish_view(save.read_bytes())
+
+            # Select everything, store it as group 1, zoom in, then press 1 twice: the camera looks at the group.
+            played, groups = run("played", "--eawr-front-end-test-battle", (
+                "f40:key:A+ctrl", "f50:key:1+ctrl", "f60:wheel:in", "f70:wheel:in", "f80:wheel:in", "f150:key:1", "f155:key:1"))
+            self.assertTrue(groups.get(1), "the played battle stored control group 1")
+            self.assertIsNotNone(played, "the save holds the live space camera")
+            loaded, loaded_groups = run("loaded", "--eawr-front-end-test-load-battle", ())
+            self.assertEqual(loaded_groups, groups, "the loaded battle has the saved control groups, in order")
+            self.assertEqual(view.camera_differences(played, loaded), {}, "the loaded battle opens with the saved camera")
+            reset, reset_groups = run("reset", "--eawr-front-end-test-load-battle", ("f120:mclick:centre",))
+            self.assertEqual(reset_groups, groups)
+            self.assertGreater(abs(reset["zoom"] - played["zoom"]), 0.01,
+                               "a view reset after a load goes to the opening zoom, not to the saved one")
+            print("SKIRMISH-SAVE-VIEW,group=%d,zoom=%.3f,reset_zoom=%.3f" % (len(groups[1]), loaded["zoom"], reset["zoom"]))
 
     def test_menu_load_restarts_the_saved_battle(self):
         gestures = (

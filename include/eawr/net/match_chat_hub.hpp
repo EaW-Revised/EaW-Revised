@@ -21,6 +21,7 @@
 // nothing here writes a file: chat is not logged (owner 12-02: no chat in logs or replays).
 
 #include "eawr/net/match_chat.hpp"
+#include "eawr/net/match_ping.hpp"
 #include "eawr/net/transport.hpp"
 
 #include <cstdint>
@@ -88,6 +89,7 @@ struct ChatSnapshot {
     std::uint64_t lost_lines{};       // lines the host history no longer held
     std::uint64_t refused_frames{};   // frames refused (malformed, departed seat, over rate): informational
     bool attached{};
+    bool local_only{};                // a replay watcher's window: nothing can be posted, neither a line nor a ping
 };
 
 class MatchChatHub {
@@ -130,6 +132,8 @@ public:
     void set_alliance(ChatAllianceTable table);
     void set_roles(std::vector<ChatRole> roles);
     void set_seat_labels(std::vector<ChatSeatLabel> seats);
+    // #9382: the admitted roster for presentation-only ping messages.
+    void set_ping_roster(std::vector<MatchPingService::Seat> seats);
     // An agreed departure: later chat requests from the seat are refused and the window shows one "left the game" line.
     void depart(PeerIndex seat);
     // DC-7 #8374: one local "<seat> used <verb>" line for an executed cheat. `id` is the battle's debug-command ordinal + 1:
@@ -139,6 +143,10 @@ public:
     // --- presentation thread ----------------------------------------------------------------------------------
     // Queues a line for the next pump. False when the queue is full (the caller shows the refused notice).
     [[nodiscard]] bool submit(std::string text, ChatChannel channel);
+    // Queues a ping for the next pump. False when the queue is full or the hub is a replay watcher's.
+    [[nodiscard]] bool submit_ping(MatchPingPayload payload);
+    // The newest ping of every sender the local viewer may see; its display time is the caller's to check.
+    [[nodiscard]] std::vector<MatchPingReceived> ping_snapshot() const;
     [[nodiscard]] std::shared_ptr<const ChatSnapshot> snapshot() const;
     // Changes whenever the published snapshot does; lock-free so a per-frame reader locks only when it moved.
     [[nodiscard]] std::uint64_t revision() const noexcept;

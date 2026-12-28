@@ -3,6 +3,7 @@
 #include "eawr/assets/effect.hpp"
 #include "eawr/presentation/shader_runtime.hpp"
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,12 +30,30 @@ struct StageLimits {
     bool (*cancelled)(void *){};
     void *cancellation_context{}; // borrowed for synchronous calls only
 };
+struct StageResult;
+struct PreparedStageRequest;
+// Translates one stage in another process.
+class RemoteTranslator {
+public:
+    virtual ~RemoteTranslator() = default;
+    // `asked` comes from request_stage. The flag may be set from any thread; null
+    // when nobody can cancel.
+    [[nodiscard]] virtual StageResult
+    translate(const assets::EffectProgram &program,
+              const PreparedStageRequest &asked,
+              const std::atomic<bool> *cancelled) = 0;
+};
 class CompilerSession {
 public:
     // Consumes a Runtime opened with the complete reviewed pin. Closed or
     // replacement identities are refused; reported versions alone never
     // suffice.
     explicit CompilerSession(Runtime runtime, StageLimits limits = {});
+    // The runtime is only verified, not loaded: this process calls no library
+    // function and every translation goes to `remote`, which must be set.
+    // prepare_stage and the source compiler are refused.
+    CompilerSession(Runtime runtime, std::shared_ptr<RemoteTranslator> remote,
+                    StageLimits limits = {});
     ~CompilerSession();
     CompilerSession(CompilerSession &&) noexcept;
     CompilerSession &operator=(CompilerSession &&) noexcept;
@@ -259,6 +278,7 @@ enum class DiagnosticReason : std::uint16_t {
     invalid_cached_result,
     reflection_failure,
     invalid_shader, // public compiler INVALID_SHADER; deterministic for this request
+    translator_stopped, // the translator's own process ended, hung or answered nonsense
 };
 enum class Severity : std::uint8_t { warning, error };
 struct DiagnosticLocation {
@@ -324,7 +344,23 @@ struct StageResult {
     std::vector<StageDiagnostic> diagnostics;
 };
 
-// B/P6 calls this before C's lookup. Resolves/scans the binding plan without
+// The version of our own checks in the scan, the translation and the reflection.
+// They refuse what this build does not support although the package may accept
+// it, so a stored refusal counts only for the same version. RAISE IT whenever a
+// check that ends in unsupported_resource, unsupported_interface,
+// unsupported_option or invalid_shader is added, removed or changed.
+inline constexpr std::uint32_t stage_check_version = 1;
+[[nodiscard]] std::uint32_t stage_checks(CompilerSession &session);
+
+// The part of a request that needs no library call: checks the stage bytes and the
+// options asked for, sorts the tokens and names the CURRENT verified package. An
+// empty binding plan stays empty; expected_identity hashes the options asked for.
+// A stored result is looked up by this, before anything is scanned.
+[[nodiscard]] StagePreparation
+request_stage(CompilerSession &session, const assets::EffectProgram &program,
+              const StageOptions &options);
+
+// Resolves/scans the binding plan without
 // translating, canonicalizes options/tokens, hashes current stage bytes, and
 // binds the request to the CURRENT verified session/package/ABI/capabilities.
 // The activation owner retains this immutable snapshot and gives C its owned
@@ -338,7 +374,8 @@ prepare_stage(CompilerSession &session, const assets::EffectProgram &program,
 // of DLL/context/session lifetime. A retains binding/state/admission policy.
 [[nodiscard]] StageResult translate_stage(CompilerSession &session,
                                           const assets::EffectProgram &program,
-                                          const StageOptions &options);
+                                          const StageOptions &options,
+                                          const std::atomic<bool> *cancelled = nullptr);
 
 // Complete success envelope only. Decode requires the freshly prepared CURRENT
 // request and validates everything before publishing an owned artifact.
@@ -352,6 +389,13 @@ struct EnvelopeResult {
 decode_stage_result(std::span<const std::byte> envelope,
                     const PreparedStageRequest &current,
                     StageLimits limits = {});
+// The same without a scan: `asked` comes from request_stage. The resolved plan is
+// read back from the stored options manifest and must be what the fixed
+// assignment rule makes of the options asked for, and every reflected resource
+// must agree with it. No library call.
+[[nodiscard]] StageResult
+reuse_stage_result(std::span<const std::byte> envelope,
+                   const PreparedStageRequest &asked, StageLimits limits = {});
 // Returned views borrow artifact.compiled_stage; retain it unchanged while
 // used.
 [[nodiscard]] core::Result<assets::EffectProgram>

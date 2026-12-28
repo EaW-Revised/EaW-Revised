@@ -1,5 +1,5 @@
 // #9031 PR 1: the engine-free key map model (docs/ui/keyboard-map.md). The command table generated from
-// docs/ui/keyboard-map-table.json, the AB-10 cross-check, physical chords, effective keys, chord status with
+// docs/ui/keyboard-map-table.json, the CBA-10 cross-check, physical chords, effective keys, chord status with
 // reservations derived from the table (KM-B3, KM-T6) and Restore's scope (KM-M2).
 
 #include "eawr/presentation/ui/key_map.hpp"
@@ -41,16 +41,17 @@ void test_table_shape() {
         expect(ui::find_key_command(row.command) == &row, "command lookup: " + name);
         // The generator checks each tag against the JSON's evidence_tags; here: every row keeps its evidence.
         expect(!row.evidence.empty() && row.evidence.find("registry") != std::string_view::npos, "evidence kept: " + name);
-        expect(row.ab10.empty() == (row.consumer != "AB-10"), "an AB-10 ability exactly on AB-10 rows: " + name);
+        expect(row.ab10.empty() == (row.consumer != "CBA-10"), "an CBA-10 ability exactly on CBA-10 rows: " + name);
         ++consumers[row.consumer];
     }
     expect(with_row == 123, "KM-T3: 123 key rows");
-    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 17 && consumers["MPC-01 chat"] == 1
+    expect(consumers["CBA-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 15 && consumers["MPC-01 chat"] == 1
         && consumers["ST-K3 camera"] == 4 && consumers["select all"] == 1 && consumers["tactical overview"] == 1
         && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1
         && consumers["tether camera"] == 1 && consumers["PU-70 reinforcements"] == 1 && consumers["WGUI-138 home planet"] == 1
         && consumers["battle camera"] == 1 && consumers["BCAM-28 unit preview"] == 1 && consumers["galactic quick save"] == 1
-        && consumers["galactic quick load"] == 1 && consumers["WGP-212 holocron"] == 1,
+        && consumers["galactic quick load"] == 1 && consumers["WGP-212 holocron"] == 1
+        && consumers["WGUI-146 next planet"] == 1 && consumers["WGUI-146 previous planet"] == 1,
         "consumer counts as the table (KM-T5, KM-T6)");
     expect(ui::find_key_command_by_gadget("IDC_EDIT_IP") == nullptr && ui::find_key_command_by_gadget("") == nullptr
         && ui::find_key_command("SELECT_OWN_ALL") == nullptr, "KM-T3/KM-B4: the address box and project keys are not table rows");
@@ -59,17 +60,17 @@ void test_table_shape() {
         && ui::format_key_chord(ui::default_chord(*like)) == "Ctrl+Q", "KM-T6: SELECT_LIKE Ctrl+Q, no consumer in this build");
 }
 
-// The static check: every AB-10 row is a table row, and every AB-10 table row is an AB-10 row.
+// The static check: every CBA-10 row is a table row, and every CBA-10 table row is an CBA-10 row.
 void test_ab10_rows_are_table_rows() {
-    std::map<std::string, std::string_view> table_ab10; // default chord -> AB-10 ability
+    std::map<std::string, std::string_view> table_ab10; // default chord -> CBA-10 ability
     for (const auto& row : ui::key_map_commands()) {
-        if (row.consumer != "AB-10") continue;
+        if (row.consumer != "CBA-10") continue;
         const auto chord = ui::default_chord(row);
         table_ab10[ui::format_key_chord(chord)] = row.ab10;
-        expect(row.key.size() == 1, "AB-10 rows use one-character keys: " + std::string(row.command));
+        expect(row.key.size() == 1, "CBA-10 rows use one-character keys: " + std::string(row.command));
         const auto hotkey = ui::ability_hotkey(ui::PlayerSettings{}, chord);
         expect(hotkey && *hotkey == ui::ability_index(row.ab10),
-            "table row " + std::string(row.command) + " is the AB-10 row of " + std::string(row.ab10));
+            "table row " + std::string(row.command) + " is the CBA-10 row of " + std::string(row.ab10));
     }
     int hits = 0;
     for (char key = 0x21; key < 0x7F; ++key) {
@@ -82,10 +83,10 @@ void test_ab10_rows_are_table_rows() {
             const auto text = ui::format_key_chord(chord);
             const auto found = table_ab10.find(text);
             expect(found != table_ab10.end() && ui::ability_index(found->second) == *hotkey,
-                "AB-10 chord " + text + " (" + std::string(ui::ability_name(*hotkey)) + ") is a table row");
+                "CBA-10 chord " + text + " (" + std::string(ui::ability_name(*hotkey)) + ") is a table row");
         }
     }
-    expect(hits == 72 && table_ab10.size() == 72, "AB-10: 72 rows on both sides");
+    expect(hits == 72 && table_ab10.size() == 72, "CBA-10: 72 rows on both sides");
 }
 
 void test_chords() {
@@ -165,11 +166,11 @@ void test_row_availability() {
         expect(ui::key_row_reason(row).empty() == ui::key_row_editable(row), "a refused row says why: " + std::string(row.command));
         if (ui::key_row_editable(row)) ++editable;
     }
-    // 72 AB-10 + 18 G-1 select/assign...: every consumer row except the group rows without an editor row (123..152).
-    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 7 + 4,
-        "KM-B3: AB-10 rows, the ten group-select rows, the six order rows, select all, overview, the interface toggle, chat, "
+    // 72 CBA-10 + 18 G-1 select/assign...: every consumer row except the group rows without an editor row (123..152).
+    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 7 + 4 + 2,
+        "KM-B3: CBA-10 rows, the ten group-select rows, the six order rows, select all, overview, the interface toggle, chat, "
         "the player list, beacon, the tether camera (#9832), the seven keys that were fixed before (reinforce, camera home, "
-        "battle camera, unit preview, quick save and load, holocron) and the four camera scroll rows (KM-B6)");
+        "battle camera, unit preview, quick save and load, holocron), the four camera scroll rows (KM-B6) and the two planet step rows (WGUI-146)");
     expect(ui::key_row_reason(*ui::find_key_command("SCROLL_UP")).empty()
         && ui::key_row_reason(*ui::find_key_command("TOGGLE_INTERFACE")).empty()
         && ui::key_row_reason(*ui::find_key_command("SELECT_LIKE")) == ui::key_row_reason_unused,
@@ -265,16 +266,17 @@ void test_shared_chords_and_lowest_index() {
     expect(ui::retail_holder_of(moved, ui::KeyChord{true, false, false, "Y"}) == "DEPLOY"
         && ui::retail_holder_of(moved, ui::KeyChord{true, false, false, "D"}).empty()
         && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "G"}) == "GUARD"
-        && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "F"}).empty(),
+        && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "F"}) == "NEXT_UNIT"
+        && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "E"}).empty(),
         "SH-01 vs a rebound row: the holder is the row's effective chord, rows without a consumer hold nothing");
 }
 
 void test_reserved_by_default() {
     const auto reserved = [](const char* text) { return ui::key_chord_reserved_by_default(*ui::parse_key_chord(text)); };
-    for (const auto* held : {"Ctrl+A", "G", "K", "Ctrl+D", "Shift+O", "Alt+[", "Insert", "Up", "1", "Ctrl+1", "W", "D", "U", "H"})
+    for (const auto* held : {"Ctrl+A", "G", "K", "Ctrl+D", "Shift+O", "Alt+[", "Insert", "Up", "1", "Ctrl+1", "W", "D", "F", "U", "H"})
         expect(reserved(held), std::string("reserved: ") + held);
-    // KM-B3: rows without a consumer (SELECT_LIKE, NEXT_UNIT, RETREAT, DROID_ADVISOR, MAGNEPULSE_SHOT) reserve nothing.
-    for (const auto* free : {"Ctrl+Q", "F", "E", "NumMinus", "Ctrl+U", "Q", "Ctrl+Y"})
+    // KM-B3: rows without a consumer (SELECT_LIKE, RETREAT, DROID_ADVISOR, MAGNEPULSE_SHOT) reserve nothing.
+    for (const auto* free : {"Ctrl+Q", "E", "NumMinus", "Ctrl+U", "Q", "Ctrl+Y"})
         expect(!reserved(free), std::string("free: ") + free);
 }
 
@@ -298,7 +300,7 @@ void test_chord_status() {
         "KM-T6: SH-01 Ctrl+Q valid");
     const auto like = status("SELECT_LIKE", "Ctrl+Q");
     expect(like.status == Status::project_key && like.holder == "SELECT_OWN_ALL", "KM-T6: Ctrl+Q kept by Select own units");
-    expect(status("GUARD", "F").status == Status::ok && status("GUARD", "NumMinus").status == Status::ok,
+    expect(status("GUARD", "E").status == Status::ok && status("GUARD", "NumMinus").status == Status::ok,
         "KM-B3: rows without a consumer reserve nothing");
     expect(status("SELECT_LIKE", "J").status == Status::ok && status("SELECT_LIKE", "G").status == Status::duplicate,
         "KM-B3: a row without a consumer may hold an override, not another consumer's chord");

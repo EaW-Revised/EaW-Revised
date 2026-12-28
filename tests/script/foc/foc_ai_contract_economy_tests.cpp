@@ -13,9 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -471,7 +473,201 @@ void normalised_force_parameters() {
 }
 
 
+// WLAI-41 / WAS-27. Give the goal service a definition and a menu, never a selected
+// potential, attachment event or order. Observe the Lua request before the engine
+// consumes it and the resulting buy after the normal scripted input barrier.
+static std::vector<std::string> autonomous_land_buyer(const sim::PartitionExecutor& executor, bool request) {
+    using eawr::land_test::whole;
+    namespace t = tactical;
+    t::TacticalSetup setup;
+    t::TacticalContent content;
+    setup.domain = content.domain = t::BattleDomain::land;
+    setup.players = {{1, 1, 100, t::player_flag_commandable}, {2, 2, 200, t::player_flag_commandable}};
+    setup.units = {{1, 10, 1, {whole(80), whole(80), {}}}};
+    content.land_terrain = eawr::land_test::make_field(std::vector<std::string>(32, std::string(32, '.'))).terrain;
+    content.land.clear_bit = eawr::land_test::clear;
+    content.land.contacts = {4096, 1, sim::math::Fixed::from_ratio(1, 3).value(), whole(1)};
+    content.land.point_objects = {10};
+    content.economy.players = {{1, whole(1000), 2, true}, {2, whole(1000), 2}};
+    content.economy.menus = {{10, 100, {{50, t::BuildKind::unit, t::BuildQueue::units, whole(100), 2, 2, 1, true}}}};
+    auto world = t::TacticalSession::create(setup, content);
+    expect(world.has_value(), "land buyer: factory opens");
+    if (!world) return {};
+
+    struct Buyer final : auth::ScriptEngine {
+        std::shared_ptr<ai::Host> host = ai::make_tactical_host();
+        std::unique_ptr<ai::Engine> engine;
+        const sim::PartitionExecutor& pool;
+        std::uint64_t sequence{}, issuer{};
+        explicit Buyer(const sim::PartitionExecutor& workers) : pool(workers) {}
+
+        eawr::core::Result<auth::ServiceOptions> before_service(const t::TacticalSession& live,
+            const t::TacticalTick&, auth::ScriptScheduler& scripts) override {
+            using Result = eawr::core::Result<auth::ServiceOptions>;
+            host->world = &live;
+            host->snapshot = live.snapshot();
+            host->view = foc::detail::build_view(live, *host->snapshot, &pool);
+            host->credit_changes.clear();
+            if (auto step = engine->before_service(*host->ai_world, scripts, sequence, &pool); !step)
+                return Result::failure(step.error());
+            return Result::success({});
+        }
+
+        eawr::core::Result<void> after_service(auth::ServiceReport& report) override {
+            for (const auto& command : report.commands) {
+                if (command.verb != ai::verb_ai || command.arguments.empty()) continue;
+                const auto* op = std::get_if<std::string>(&command.arguments.front().data);
+                if (!op || *op != "produce") continue;
+                const auto* plan = engine->plan_of_instance(command.issuer);
+                expect(!issuer && plan && plan->player == 1 && plan->requires_production,
+                    "land buyer: one attached plan requests production through Lua");
+                issuer = command.issuer;
+            }
+            return engine->after_service(report);
+        }
+    };
+    auto buyer = std::make_shared<Buyer>(executor);
+    auto& host = *buyer->host;
+    host.setup.domain = setup.domain;
+    host.setup.perception.campaign_game = false;
+    host.setup.journal = std::make_shared<foc::AiJournal>();
+    host.setup.players = {{1, "SYNTHETIC", false, true, "BUYER"}};
+    host.players.emplace(1, &host.setup.players.front());
+    foc::AiType factory, company;
+    factory.type_id = 10; factory.name = "FACTORY";
+    company.type_id = 50; company.name = "COMPANY";
+    host.setup.content.types = {factory, company};
+    for (const auto& type : host.setup.content.types) host.types.emplace(type.type_id, &type);
+    ai::AiData data;
+    const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+    auto equations = ai::EquationSet::parse({{"Buyer.xml", "<Root><Room>Variable_Self.UnitSpaceAvailable</Room></Root>"}}, converters);
+    expect(equations.has_value(), "land buyer: room proposal parses");
+    if (!equations) return {};
+    data.equations = std::move(equations).value();
+    data.players["BUYER"].function_sets = {"OPENING"};
+    data.function_sets["OPENING"] = {{"BUY", "Room"}};
+    auto& goal = data.goals["BUY"];
+    goal.name = "BUY"; goal.mode = "LAND"; goal.application = {"GLOBAL"};
+    ai::PlanDef plan;
+    plan.name = "Factory"; plan.module = "Factory.lua"; plan.goals = {"BUY"};
+    plan.ignore_target = true; plan.allow_free_store = false;
+    plan.taskforces.push_back({"Force", {{1, 1, 0, false, {50}}}, false, true, {}, 1});
+    buyer->engine = std::make_unique<ai::Engine>(buyer->host, std::move(data), std::vector<ai::PlanDef>{plan});
+    host.engine = buyer->engine.get();
+
+    auth::ModuleManifest modules;
+    std::string source = "function Base_Definitions() end\nfunction Force_Thread()\n";
+    if (request) source += "local block = Force.Produce_Force()\n";
+    source += "while true do coroutine.yield(true) end\nend\n";
+    expect(modules.add(plan.module, source).has_value(), "land buyer: plan loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    expect(scripts.has_value(), "land buyer: scheduler starts");
+    if (!scripts) return {};
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::detail::register_plan_bindings(scripts.value(), buyer->host, errors);
+    expect(errors.empty(), "land buyer: bindings register");
+    auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(scripts).value());
+    if (!session || !session.value().set_engine(buyer)) { expect(false, "land buyer: engine binds"); return {}; }
+    for (const auto verb : {foc::verb_reservation_debit, foc::verb_credit_grant, foc::verb_buy})
+        expect(session.value().register_verb(verb, foc::tactical_ai_detail::translate_order).has_value(), "land buyer: verb registers");
+
+    std::vector<std::string> hashes;
+    std::optional<sim::CommandKey> debit, buy;
+    std::uint64_t token = 0;
+    bool funded = false, issued = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        auto step = session.value().step(executor);
+        if (!step) { expect(false, "land buyer: " + step.error().message); return {}; }
+        hashes.push_back(step.value().state_sha256);
+        expect(step.value().scripts.diagnostics.empty(), "land buyer: plan runs without diagnostics");
+        const auto& live = session.value().world();
+        const auto& ledger = live.ledgers().front();
+        const auto& queue = ledger.queues[0];
+        expect(step.value().refused_input.empty(), "land buyer: no refused player input");
+        for (const auto& route : step.value().script_input) {
+            expect(route.submitted && route.key.player_id == 1,
+                "land buyer: buyer input submitted " + route.command.verb + " " + route.dropped.message);
+            if (route.command.verb == foc::verb_reservation_debit) {
+                expect(!debit && !buy, "land buyer: one debit precedes production");
+                debit = route.key;
+            } else {
+                expect(route.command.verb == foc::verb_buy && request && debit && issued && !buy
+                    && buyer->issuer && route.command.issuer == buyer->issuer,
+                    "land buyer: only the requesting Lua instance issues a buy");
+                buy = route.key;
+                expect(queue.size() == 1 && queue.front().station == 1 && queue.front().type == 50
+                    && queue.front().paid == whole(100) && ledger.pool.empty(),
+                    "land buyer: the factory queues one company at its cancellation price");
+            }
+        }
+        expect(ledger.player == 1 && ledger.credits == whole(debit ? 900 : 1000)
+            && live.ledgers().back().credits == whole(1000),
+            "land buyer: the reservation debits only the buyer and the prepaid order costs nothing further");
+        const auto* player = ai::EngineContractAccess::player(*buyer->engine, 1);
+        if (player && !player->running.empty()) {
+            const auto& active = player->running.begin()->second;
+            const auto& funds = player->reserved_credits;
+            expect(player->running.size() == 1 && funds.size() == 1 && funds.contains(active.goal)
+                && funds.at(active.goal) == (buy ? Real{} : ai::real(100)),
+                "land buyer: only accepted work consumes the active goal's refundable balance");
+            if (!buy) funded = true;
+            if (!buy && !player->tasks.empty() && player->tasks.front().issued) {
+                const auto& task = player->tasks.front();
+                expect(request && active.instance == buyer->issuer && player->tasks.size() == 1
+                    && active.taskforces.size() == 1 && active.taskforces.front() == task.taskforce
+                    && task.source == 2 && task.type == 50 && task.producer == 1 && task.prepaid,
+                    "land buyer: the selected plan issues its own funded production task");
+                issued = true;
+            }
+        }
+        if (!buy) expect(queue.empty() && ledger.pool.empty() && ledger.pool_tokens.empty(),
+            "land buyer: reservation alone creates no company");
+        if (!ledger.pool.empty() || token) {
+            if (!token && !ledger.pool_tokens.empty()) token = ledger.pool_tokens.front();
+            expect(buy && queue.empty() && ledger.pool == std::vector<t::TypeId>{50} && token
+                && ledger.pool_tokens == std::vector<std::uint64_t>{token},
+                "land buyer: one stable purchase token remains after the queue drains");
+        }
+    }
+    // Match the world's entire input history to bridge keys. A separate player
+    // order must never be able to supply a missing payment or company.
+    const auto commands = session.value().world().executed_commands();
+    const auto* payment = commands.empty() ? nullptr : std::get_if<t::AiReservationDebitPayload>(&commands.front().payload);
+    expect(debit && commands.size() == (request ? 2U : 1U) && commands.front().key == *debit
+        && payment && payment->amount == whole(100),
+        "land buyer: the host executed the exact routed reservation debit");
+    if (request) {
+        const auto* order = commands.empty() ? nullptr : std::get_if<t::BuyPayload>(&commands.back().payload);
+        expect(buy && order && commands.back().key == *buy
+            && commands.back().units == std::vector<sim::EntityId>{1}
+            && order->type == 50 && order->prepaid,
+            "land buyer: the host executed the routed prepaid factory buy");
+    }
+    const auto& events = host.setup.journal->plans;
+    expect(std::any_of(events.begin(), events.end(), [](const auto& event) {
+        return event.player == 1 && event.goal == "BUY" && event.event == "selected";
+    }), "land buyer: the global goal passes proposal and unit selection");
+    expect(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.player == 1 && event.goal == "BUY" && event.plan == "Factory" && event.event == "started";
+    }) == 1, "land buyer: both variants attach the selected plan once");
+    const auto* player = ai::EngineContractAccess::player(*buyer->engine, 1);
+    expect(funded && player && player->running.size() == 1 && player->tasks.empty()
+        && (request ? buyer->issuer && buy && token : !buyer->issuer && !buy && !token),
+        "land buyer: only the Lua production call turns the reservation into a pooled company");
+    return hashes;
+}
+
 void economy_inputs() {
+    for (const bool request : {false, true}) {
+        const auto expected = autonomous_land_buyer(eawr::platform::ThreadWorkerAdapter(1), request);
+        for (const auto workers : {2U, 4U, 8U})
+            expect(autonomous_land_buyer(eawr::platform::ThreadWorkerAdapter(workers), request) == expected,
+                "land buyer: hashes agree on 1/2/4/8 workers");
+        expect(autonomous_land_buyer(eawr::test_support::ReverseOrderExecutor(8), request) == expected,
+            "land buyer: reversed partitions agree");
+    }
     World world;
     foc::AiType other; other.type_id = 2; other.name = "OTHER";
     world.host->types.emplace(2, &other); world.host->types_by_name.emplace(other.name, &other);
@@ -716,6 +912,7 @@ void tactical_activation_estimate() {
         force.teams = {team};
         definition.taskforces = {force};
         ai::Engine engine(host, {}, {definition});
+        ai::EngineContractAccess::prepare_producers(engine);
         expect(engine.producer(1, 50) == 1 && host->economy(1) != nullptr,
             "SAE-09: tactical selection has a producer and a current credit account");
         ai::GoalType type;
@@ -740,7 +937,629 @@ void tactical_activation_estimate() {
 }
 
 
+namespace {
+// A binding contract, independent of goal desirability. The test asks for one company, then for
+// that type from the pool (WAS-27). Selection, funding, plan attachment and execution are the AI's.
+struct LandRequests final : auth::ScriptEngine {
+    using Access = ai::EngineContractAccess;
+    std::shared_ptr<ai::Host> host = ai::make_tactical_host();
+    ai::Engine engine;
+    ai::PlayerAi& buyer;
+    ai::Goal unused, production, landing;
+    std::optional<Real> joined;
+
+    explicit LandRequests(const ai::PlanDef& build, const ai::PlanDef& deploy)
+        : engine(host, {}, {build, deploy}), buyer(Access::add_player(engine, 1)) {
+        host->setup.domain = tactical::BattleDomain::land;
+        host->engine = &engine;
+        Access::target_fixture(engine, 1, 1);
+        unused.id = 1;
+        production.id = 2;
+        landing.id = 3;
+        landing.target = 1;
+    }
+
+    eawr::core::Result<auth::ServiceOptions> before_service(const tactical::TacticalSession& world,
+        const tactical::TacticalTick&, auth::ScriptScheduler& scripts) override {
+        using Result = eawr::core::Result<auth::ServiceOptions>;
+        host->world = &world;
+        host->snapshot = world.snapshot();
+        host->view = foc::detail::build_view(world, *host->snapshot);
+        host->credit_changes.clear();
+        if (const auto plan = buyer.running.find(landing.plan); plan != buyer.running.end()) {
+            const auto count = scripts.read_global(plan->second.instance, "Joined");
+            if (count && count.value() && std::holds_alternative<Real>(count.value()->data))
+                joined = std::get<Real>(count.value()->data);
+        }
+        Access::service(engine, buyer, static_cast<std::int64_t>(world.completed_tick()));
+        // Release one unused reservation before the purchase to exercise the other half of WAS-26.
+        ai::Goal* request = nullptr;
+        if (world.completed_tick() == 1) request = &unused;
+        else if (world.completed_tick() == 2) Access::release(engine, buyer, unused);
+        else if (world.completed_tick() == 3) request = &production;
+        else if (!landing.potential && !world.ledgers().front().pool.empty()) request = &landing;
+        if (!request) return Result::success({});
+
+        auto& plan = request->potential.emplace();
+        plan.plan = request == &landing ? 1U : 0U;
+        const bool selected = Access::selection(engine, buyer, plan, 1, request->id);
+        expect(selected, "WAS-27: selection finds the factory or its completed pool entry");
+        if (!selected) return Result::success({});
+        Access::reserve(engine, buyer, *request);
+        if (request == &unused) return Result::success({});
+
+        std::uint64_t sequence = 0;
+        if (auto attached = Access::attach(engine, buyer, *request, scripts, sequence); !attached)
+            return Result::failure(attached.error());
+        for (auto& event : Access::take_attachment_events(engine)) {
+            event.key.tick = scripts.completed_tick() + 1;
+            if (auto queued = scripts.submit_event(std::move(event)); !queued) return Result::failure(queued.error());
+        }
+        return Result::success({});
+    }
+
+    eawr::core::Result<void> after_service(auth::ServiceReport& report) override {
+        return engine.after_service(report);
+    }
+};
+
+enum class LandForce { teams, individuals, direct, scout, scout_pair, mixed };
+
+// Restore the child and land sections in loader order. Neither a transient
+// unload event nor the caller's old view can be required for settlement.
+void restore_landing(tactical::TacticalSession& world, const tactical::TacticalContent& content) {
+    const auto child = world.save_checkpoint_state();
+    const auto land = world.save_land_checkpoint_state();
+    auto resumed = tactical::TacticalSession::from_replay(world.record(), content);
+    if (!child || !land || !resumed || !resumed.value().load_checkpoint_state(child.value())
+        || !resumed.value().load_land_checkpoint_state(land.value())) {
+        expect(false, "WLAI-24: restore a transport and its live roster");
+        return;
+    }
+    expect(resumed.value().canonical_state_bytes() == world.canonical_state_bytes(),
+        "WLAI-24: the purchase, group cursor and roster survive restore");
+    world = std::move(resumed).value();
+}
+
+// Each scout travels under its own company root. Identity comes from the
+// movement links, even when both bodies have the same purchase and type.
+void check_scout_roster(const tactical::TacticalSession& world, const std::size_t count,
+    const std::uint64_t token, const bool settled) {
+    const auto members = world.land_movement()->members();
+    const auto squads = world.land_movement()->squads();
+    const auto rows = world.land_landings();
+    const auto view = foc::detail::build_view(world, *world.snapshot());
+    std::vector<sim::EntityId> ids;
+    for (const auto& member : members) {
+        if (member.squad >= squads.size()) { expect(false, "WLAI-24: missing scout root"); return; }
+        const auto root = squads[member.squad].object;
+        for (const auto id : {root, member.object}) {
+            const auto* unit = view->find(id);
+            expect(unit && unit->owner == 1 && unit->type == (id == root ? 50U : 51U)
+                && unit->purchase_token == (settled ? token : 0) && unit->ai_excluded == !settled
+                && !world.arrivals().contains(id), "WLAI-24: root and scout change ownership together at unload");
+            ids.push_back(id);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    expect(members.size() == count && squads.size() == count
+        && std::adjacent_find(ids.begin(), ids.end()) == ids.end()
+        && world.land_purchase_pending(1, token) == !settled
+        && (settled ? rows.empty() || (rows.size() == 1 && rows.front().phase == 3 && rows.front().deployed.empty())
+                    : rows.size() == 1 && rows.front().owner == 1 && rows.front().deployed == ids),
+        "LR5-14..18: one distinct root per scout and exactly the pending roster");
+    for (const auto& unit : view->units)
+        if (unit.purchase_token == token || unit.type == 50 || unit.type == 51)
+            expect(std::binary_search(ids.begin(), ids.end(), unit.id), "WLAI-24: no ghost scout or purchase");
+}
+
+// Seed the already-issued block against a freshly loaded world. The restored
+// snapshot has no unload event to drive a second claim or repair a missing root.
+void poll_restored_scouts(const tactical::TacticalSession& world, const std::uint64_t token, const bool settled) {
+    using Access = ai::EngineContractAccess;
+    std::vector<sim::EntityId> roots;
+    for (const auto& squad : world.land_movement()->squads()) roots.push_back(squad.object);
+    if (roots.empty()) { expect(false, "WLAI-24: expected a deployed scout"); return; }
+    for (const bool missing : {false, true}) {
+        if (missing && !settled) continue;
+        auto host = ai::make_tactical_host();
+        host->setup.domain = tactical::BattleDomain::land;
+        host->world = &world;
+        host->snapshot = world.snapshot();
+        auto view = std::make_shared<ai::WorldView>(*foc::detail::build_view(world, *host->snapshot));
+        if (missing) std::erase_if(view->units, [&](const auto& row) { return row.id == roots.back(); });
+        host->view = view;
+        ai::Engine engine(host, {}, {ai::PlanDef{}});
+        auto& buyer = Access::concurrent_fixture(engine);
+        buyer.blocks.at(2).finished = true;
+        buyer.running.at(1).goal = 1;
+        buyer.reserved_pool = {{50, 1}};
+        buyer.reserved_pool_tokens = {{token, 1}};
+        auto& force = buyer.taskforces.at(1);
+        force.pooled = {{50, token}};
+        auto& block = buyer.blocks.at(1);
+        block.reinforcing = 50;
+        block.pool_token = token;
+        for (int i = 0; i < 2; ++i) {
+            const auto frame = static_cast<std::int64_t>(world.completed_tick()) + i;
+            expect(Access::reinforce_service(engine, buyer, frame).empty() && block.finished == settled
+                && (settled ? force.pooled.empty() && buyer.reserved_pool_tokens.empty() && buyer.reserved_pool.at(50) == 0
+                            : force.pooled.size() == 1 && force.pooled.front().token == token
+                                && buyer.reserved_pool_tokens.at(token) == 1 && buyer.reserved_pool.at(50) == 1),
+                "WLAI-24: restored request waits or retires exactly once without reissue");
+            if (settled && !missing)
+                expect(block.result && force.had_units && force.units == roots && buyer.assigned.size() == roots.size()
+                    && std::all_of(roots.begin(), roots.end(), [&](auto id) { return buyer.assigned.at(id) == force.id; }),
+                    "WLAI-24: only the recovered scout roots join the waiting force");
+            else
+                expect((!settled || !block.result) && !force.had_units && force.units.empty() && buyer.assigned.empty(),
+                    "WLAI-24: a pending or incomplete scout purchase cannot leave ghost membership");
+        }
+    }
+}
+
+// Two waiting blocks, one player, same company. Resolve their physical drops
+// in reverse order, then exercise the callback against the published roster.
+void concurrent_land_arrival(const tactical::TacticalSetup& setup, const tactical::TacticalContent& content,
+    const sim::PartitionExecutor& executor) {
+    namespace t = tactical;
+    using eawr::land_test::whole;
+    auto made = t::TacticalSession::create(setup, content);
+    expect(made.has_value(), "WLAI-24: concurrent purchase session starts");
+    if (!made) return;
+    auto& world = made.value();
+    const auto type = content.land.companies.front().type;
+    expect(world.submit({{0, 1, 1}, {1}, t::BuyPayload{type}})
+        && world.submit({{1, 1, 2}, {1}, t::BuyPayload{type}}), "WLAI-24: both purchases submit");
+    for (int i = 0; i < 10; ++i) expect(world.step(executor).has_value(), "WLAI-24: factories advance");
+    const auto tokens = world.ledgers().front().pool_tokens;
+    expect(tokens.size() == 2, "WLAI-24: two identical purchases reach the pool");
+    if (tokens.size() != 2) return;
+    const auto tick = world.completed_tick();
+    expect(world.submit({{tick, 1, 3}, {}, t::ReinforcePayload{type, {whole(300), whole(240), {}}, tokens[1]}})
+        && world.submit({{tick, 1, 4}, {}, t::ReinforcePayload{type, {whole(180), whole(240), {}}, tokens[0]}}),
+        "WLAI-24: the second purchase lands first");
+    bool between = false, departing = false;
+    for (int i = 0; i < 10; ++i) {
+        expect(world.step(executor).has_value(), "WLAI-24: concurrent landings advance");
+        const auto rows = world.land_landings();
+        if (rows.size() != 2) continue;
+        if (!between && rows.front().groups_done == 1 && rows.back().groups_done == 1) {
+            between = true;
+            restore_landing(world, content);
+            auto host = ai::make_tactical_host();
+            host->setup.domain = t::BattleDomain::land;
+            host->world = &world;
+            host->snapshot = world.snapshot();
+            host->view = foc::detail::build_view(world, *host->snapshot);
+            ai::Engine engine(host, {}, {ai::PlanDef{}});
+            foc::AiType mobile;
+            mobile.locomotor = true;
+            for (const auto& row : rows) for (const auto id : row.deployed) {
+                const auto* unit = host->view->find(id);
+                if (!unit) { expect(false, "LR5-14: pending object is live"); continue; }
+                host->types.emplace(unit->type, &mobile);
+                auto unlocked = *unit;
+                unlocked.ai_excluded = false;
+                expect(!unit->purchase_token && !ai::EngineContractAccess::in_freestore(engine, *unit)
+                    && ai::EngineContractAccess::in_freestore(engine, unlocked),
+                    "LR5-14: neither a deployed root nor its body can enter freestore, even without a reservation");
+            }
+        }
+        if (!departing && rows.front().phase == 3 && rows.back().phase == 3) {
+            departing = true;
+            restore_landing(world, content);
+        }
+    }
+    expect(between && departing && !world.land_purchase_pending(1, tokens[0])
+        && !world.land_purchase_pending(1, tokens[1]), "WLAI-24: restored takeoff is already settled");
+    const auto members = world.land_movement()->members();
+    expect(members.size() == 6, "WLAI-24: two complete companies unload");
+    if (members.size() != 6) return;
+    enum class Fault { none, missing, dead, owner, identity, claimed, reservation, floor, unissued };
+    for (const auto fault : {Fault::none, Fault::missing, Fault::dead, Fault::owner, Fault::identity,
+            Fault::claimed, Fault::reservation, Fault::floor, Fault::unissued}) {
+        auto host = ai::make_tactical_host();
+        host->setup.domain = t::BattleDomain::land;
+        host->world = &world;
+        host->snapshot = world.snapshot();
+        auto view = std::make_shared<ai::WorldView>(*foc::detail::build_view(world, *host->snapshot));
+        host->view = view;
+        ai::Engine engine(host, {}, {ai::PlanDef{}});
+        auto& buyer = ai::EngineContractAccess::concurrent_fixture(engine);
+        buyer.reserved_pool = {{type, 2}};
+        buyer.reserved_pool_tokens = {{tokens[0], 1}, {tokens[1], 2}};
+        for (const auto id : {1U, 2U}) {
+            buyer.running.at(id).goal = id;
+            buyer.taskforces.at(id).pooled = {{type, tokens[id - 1]}};
+            auto& block = buyer.blocks.at(id);
+            block.reinforcing = type;
+            block.pool_token = tokens[id - 1];
+        }
+        const auto last = std::find_if(view->units.begin(), view->units.end(),
+            [&](const auto& unit) { return unit.id == members.back().object; });
+        expect(last != view->units.end(), "WLAI-24: final member is published");
+        if (last == view->units.end()) return;
+        if (fault == Fault::owner) last->owner = 2;
+        if (fault == Fault::dead) last->hull = sim::math::Fixed{};
+        if (fault == Fault::identity) last->purchase_token = 0;
+        if (fault == Fault::claimed) buyer.assigned[last->id] = 3;
+        if (fault == Fault::reservation) buyer.reserved_pool_tokens[tokens[0]] = 3;
+        if (fault == Fault::floor) buyer.blocks.at(1).entity_floor = members[1].object;
+        if (fault == Fault::unissued) buyer.blocks.at(1).reinforcing = 0;
+        if (fault == Fault::missing) view->units.erase(last);
+        ai::EngineContractAccess::reinforce_service(engine, buyer, 21);
+        ai::EngineContractAccess::reinforce_service(engine, buyer, 22);
+        // Each transport creates one body per hold, in reverse purchase order.
+        const std::vector<sim::EntityId> first{members[1].object, members[3].object, members[5].object};
+        const std::vector<sim::EntityId> second{members[0].object, members[2].object, members[4].object};
+        expect(buyer.taskforces.at(2).units == second && buyer.blocks.at(2).finished && buyer.blocks.at(2).result
+            && buyer.blocks.at(1).finished && buyer.blocks.at(1).result == (fault == Fault::none)
+            && (fault == Fault::none ? buyer.taskforces.at(1).units == first : buyer.taskforces.at(1).units.empty())
+            && buyer.assigned.size() == (fault == Fault::none ? 6U : fault == Fault::claimed ? 4U : 3U)
+            && (fault != Fault::claimed || buyer.assigned.at(members.back().object) == 3)
+            && (fault == Fault::reservation
+                ? buyer.reserved_pool_tokens.size() == 1 && buyer.reserved_pool_tokens.contains(tokens[0])
+                    && buyer.reserved_pool_tokens.at(tokens[0]) == 3 && buyer.reserved_pool.at(type) == 1
+                : buyer.reserved_pool_tokens.empty() && buyer.reserved_pool.at(type) == 0),
+            "WLAI-24: only complete live purchases join once and a failed claim leaves its neighbour intact");
+    }
+}
+
+// One spare identity cannot create a root and body. Three permit exactly one
+// group. Drive both failures through the actual landing, then poll twice.
+void failed_land_arrival(tactical::TacticalSetup setup, const tactical::TacticalContent& content,
+    const sim::PartitionExecutor& executor, const bool partial) {
+    namespace t = tactical;
+    using Access = ai::EngineContractAccess;
+    using eawr::land_test::whole;
+    setup.first_free_entity_id = std::numeric_limits<sim::EntityId>::max() - (partial ? 3U : 1U);
+    auto made = t::TacticalSession::create(setup, content);
+    expect(made.has_value(), "WLAI-24: limited identity session starts");
+    if (!made) return;
+    auto& world = made.value();
+    const auto type = content.land.companies.front().type;
+    expect(world.submit({{0, 1, 1}, {1}, t::BuyPayload{type}}).has_value(), "WLAI-24: buy one company");
+    for (int i = 0; i < 10; ++i) expect(world.step(executor).has_value(), "WLAI-24: advance production");
+    const auto& tokens = world.ledgers().front().pool_tokens;
+    expect(tokens.size() == 1, "WLAI-24: one purchase is ready");
+    if (tokens.size() != 1) return;
+    const auto token = tokens.front();
+    auto host = ai::make_tactical_host();
+    host->setup.domain = t::BattleDomain::land;
+    host->world = &world;
+    ai::Engine engine(host, {}, {ai::PlanDef{}});
+    auto& buyer = Access::concurrent_fixture(engine);
+    buyer.reserved_pool = {{type, 1}};
+    buyer.reserved_pool_tokens = {{token, 1}};
+    buyer.running.at(1).goal = 1;
+    buyer.taskforces.at(1).pooled = {{type, token}};
+    buyer.blocks.at(2).finished = true;
+    auto& block = buyer.blocks.at(1);
+    const auto poll = [&] {
+        host->snapshot = world.snapshot();
+        host->view = foc::detail::build_view(world, *host->snapshot);
+        return Access::reinforce_service(engine, buyer, static_cast<std::int64_t>(world.completed_tick())).size();
+    };
+    expect(poll() == 1 && block.pool_token == token, "WLAI-24: issue the reserved purchase");
+    // Outside the enabling ring. A refusal before consumption keeps the same token.
+    expect(world.submit({{world.completed_tick(), 1, 2}, {}, t::ReinforcePayload{type, {whole(60), whole(60), {}}, token}})
+        && world.step(executor) && poll() == 1 && block.pool_token == token && !block.finished
+        && buyer.reserved_pool_tokens.contains(token), "WLAI-24: retry after point refusal");
+    if (!partial) {
+        buyer.reserved_pool_tokens.at(token) = 2;
+        expect(poll() == 0 && block.finished && !block.result && buyer.reserved_pool_tokens.at(token) == 2
+            && buyer.reserved_pool.at(type) == 1, "WLAI-24: a stale retry cannot spend another goal's token");
+        buyer.running.at(1).goal = 2;
+        buyer.taskforces.at(1).pooled = {{type, token}};
+        block.finished = false;
+        block.result = true;
+        expect(poll() == 1, "WLAI-24: the new owner can still issue the purchase");
+    }
+    expect(world.submit({{world.completed_tick(), 1, 3}, {}, t::ReinforcePayload{type, {whole(300), whole(240), {}}, token}})
+        .has_value(), "WLAI-24: submit the retry");
+    unsigned rejects = 0, unloads = 0;
+    bool deployed = false;
+    for (int i = 0; i < 10; ++i) {
+        auto step = world.step(executor);
+        if (!step) { expect(false, "WLAI-24: advance failing landing"); return; }
+        for (const auto& event : step.value().snapshot->events()) {
+            if (event.kind == t::EventKind::order_rejected) ++rejects;
+            if (event.kind == t::EventKind::reinforcement_unloaded) ++unloads;
+        }
+        const auto rows = world.land_landings();
+        if (!rows.empty() && !rows.front().deployed.empty()) {
+            deployed = true;
+            restore_landing(world, content);
+        }
+        expect(poll() == 0 && buyer.assigned.empty() && buyer.taskforces.at(1).units.empty(),
+            "WLAI-24: no duplicate request or partial claims");
+        if (world.land_purchase_pending(1, token))
+            expect(!block.finished && buyer.reserved_pool_tokens.contains(token), "WLAI-24: hold through the last live group");
+    }
+    const auto& pool = world.ledgers().front().pool_tokens;
+    expect(deployed == partial && block.finished && !block.result && buyer.taskforces.at(1).pooled.empty()
+        && buyer.reserved_pool_tokens.empty() && buyer.reserved_pool.at(type) == 0
+        && (partial ? unloads == 1 && !rejects && pool.empty() && world.land_movement()->members().size() == 1
+                    : rejects == 1 && !unloads && pool.size() == 1 && pool.front() != token),
+        "WLAI-24: partial unload or fresh-token refund fails the old block and releases only its purchase");
+}
+
+std::vector<std::string> land_plan_purchase(const sim::PartitionExecutor& executor, const LandForce kind) {
+    using eawr::land_test::whole;
+    namespace t = tactical;
+    t::TacticalSetup setup;
+    t::TacticalContent content;
+    setup.domain = content.domain = t::BattleDomain::land;
+    setup.players = {{1, 1, 100, t::player_flag_commandable}, {2, 2, 200, t::player_flag_commandable}};
+    setup.units = {{1, 10, 1, {whole(80), whole(80), {}}}, {2, 20, 1, {whole(240), whole(240), {}}}};
+    content.land_terrain = eawr::land_test::make_field(std::vector<std::string>(32, std::string(32, '.'))).terrain;
+    content.land.clear_bit = eawr::land_test::clear;
+    content.land.contacts = {4096, 1, sim::math::Fixed::from_ratio(1, 3).value(), whole(1)};
+    content.land.point_objects = {10, 20};
+    auto& rules = content.land.reinforcement;
+    rules.enabled = true;
+    rules.points = {{20, whole(120)}};
+    rules.capacities = {{20, 2}};
+    rules.caps = {{1, 2}};
+    rules.delay_frames = rules.unload_frames = 1;
+    auto& company = content.land.companies.emplace_back();
+    company.type = 50;
+    company.company.id = "Company";
+    company.company.population_value = 1;
+    company.company.direct_object = kind == LandForce::direct;
+    const bool scouts = kind == LandForce::scout || kind == LandForce::scout_pair;
+    // LR5-11: a mixed company lands two team members under one root, then a member that asks for no team.
+    const bool mixed = kind == LandForce::mixed;
+    const bool teams = kind == LandForce::teams || mixed || scouts;
+    const auto bodies = kind == LandForce::scout_pair ? 2U : kind == LandForce::scout || company.company.direct_object ? 1U : 3U;
+    company.company.max_squad_size = scouts ? 1 : 2;
+    auto& transport = company.company.landing;
+    transport.present = true;
+    transport.type = "Transport";
+    transport.landing_clip_frames = 2;
+    transport.landing_clip_fps = whole(30);
+    if (kind != LandForce::direct) {
+        transport.takeoff_clip_frames = 30;
+        transport.takeoff_clip_fps = whole(30);
+    }
+    if (teams) company.company.team_locomotor = "TEAM_LOCOMOTOR";
+    company.formation_spacing = sim::math::Fixed::from_ratio(1, 5).value();
+    for (unsigned index = 0; index < bodies; ++index) {
+        auto& member = company.company.members.emplace_back();
+        member.type = scouts ? "Scout" : company.company.direct_object ? "Company" : "Member" + std::to_string(index);
+        member.max_speed = whole(80);
+        member.movement_class = "walker";
+        member.locomotor = "walking";
+        member.kind = scouts ? eawr::units::LandObjectKind::vehicle : eawr::units::LandObjectKind::infantry;
+        member.create_team = teams && !(mixed && index == 2);
+        company.members.push_back({company.company.direct_object ? company.type : 51U + (scouts ? 0U : index),
+            {whole(80), whole(120), whole(150), whole(2), whole(1), false,
+                scouts ? eawr::units::LandCollisionGroup::bike : eawr::units::LandCollisionGroup::infantry}, 0, {}, {}, {}});
+    }
+    content.economy.players = {{1, whole(1000), 2, true}, {2, whole(1000), 2}};
+    content.economy.menus = {{10, 100, {{50, t::BuildKind::unit, t::BuildQueue::units, whole(100), 2, 2, 1, true}}}};
+    if (kind == LandForce::individuals) {
+        concurrent_land_arrival(setup, content, executor);
+        failed_land_arrival(setup, content, executor, false);
+        failed_land_arrival(setup, content, executor, true);
+    }
+    if (kind == LandForce::scout_pair) failed_land_arrival(setup, content, executor, true);
+    // Even in a debug-enabled battle the reservation route belongs to the engine.
+    auto debug_setup = setup;
+    debug_setup.debug_permitted = true;
+    auto guards = t::TacticalSession::create(debug_setup, content);
+    expect(guards.has_value(), "WAS-25: land wallet admission fixture starts");
+    if (!guards) return {};
+    for (const auto& payload : {t::CommandPayload{t::AiReservationDebitPayload{whole(1)}},
+            t::CommandPayload{t::CreditGrantPayload{whole(1)}}}) {
+        expect(!guards.value().submit_human({{1}, 1}, {{0, {1}, 1}, 1, {}, payload}, 1)
+            && !guards.value().submit({{0, 1, 1}, {}, payload, {1}, t::CommandOrigin::seat}),
+            "WAS-25/26: seats cannot use the AI wallet route");
+        expect(!guards.value().submit({{0, 2, 1}, {}, payload}), "WAS-25/26: a human account has no AI reservation");
+    }
+    // The console may grant money in a local debug battle, but it cannot debit a reservation.
+    expect(!guards.value().submit({{0, 1, 1}, {}, t::AiReservationDebitPayload{whole(1)}, {}, t::CommandOrigin::ordinary, true})
+        && !guards.value().submit({{0, 1, 1}, {}, t::CreditGrantPayload{whole(1)}}),
+        "WAS-25/26: a debug order cannot debit and a refund needs engine provenance");
+    auto world = t::TacticalSession::create(setup, content);
+    expect(world.has_value(), "WAS-25: land factory session starts");
+    if (!world) return {};
+
+    ai::PlanDef build;
+    build.module = "Produce.lua";
+    build.ignore_target = true;
+    build.allow_free_store = false;
+    auto& force = build.taskforces.emplace_back();
+    force.name = "Force";
+    force.teams.push_back({1, 1, 0, false, {50}});
+    auto deploy = build;
+    deploy.module = "Deploy.lua";
+    deploy.allow_free_store = true;
+    auto requests = std::make_shared<LandRequests>(build, deploy);
+    auth::ModuleManifest modules;
+    const std::string start = "function Base_Definitions() end\nfunction Force_Thread()\n"
+        "local build = Force.Produce_Force()\nwhile not build.IsFinished() do coroutine.yield(true) end\n";
+    expect(modules.add(build.module, start + "end\n").has_value()
+        && modules.add(deploy.module, start + "local arrival = Force.Reinforce(Target)\n"
+            "while not arrival.IsFinished() do coroutine.yield(true) end\n"
+            "Joined = arrival.Result() and Force.Get_Force_Count() or -1\nend\n").has_value(),
+        "WAS-27: production and pool request probes load");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    config.preserve_output_on_lua_error = true;
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    expect(scripts.has_value(), "WAS-27: land scheduler starts");
+    if (!scripts) return {};
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::detail::register_plan_bindings(scripts.value(), requests->host, errors);
+    expect(errors.empty(), "WAS-27: TaskForce bindings register");
+    auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(scripts).value());
+    expect(session && session.value().set_engine(requests), "WAS-27: script bridge binds");
+    if (!session) return {};
+    for (const auto verb : {foc::verb_reservation_debit, foc::verb_credit_grant, foc::verb_buy, foc::verb_reinforce})
+        expect(session.value().register_verb(verb, foc::tactical_ai_detail::translate_order).has_value(), "WAS-27: verb registers");
+
+    std::vector<std::string> hashes;
+    std::vector<std::string> verbs;
+    std::uint64_t token = 0, landing_sequence = 0;
+    bool accepted = false, in_flight = false, unloaded = false, saw_locked = false;
+    for (int i = 0; i < 32 && !requests->joined; ++i) {
+        auto step = session.value().step(executor);
+        if (!step) { expect(false, "WAS-27: land script step: " + step.error().message); break; }
+        hashes.push_back(step.value().state_sha256);
+        expect(step.value().scripts.diagnostics.empty(), "WAS-27: Lua requests complete without a fault");
+        for (const auto& route : step.value().script_input) {
+            expect(route.submitted, "WAS-27: land bridge submitted " + route.command.verb + " " + route.dropped.message);
+            verbs.push_back(route.command.verb);
+        }
+        const auto& live = session.value().world();
+        const auto& ledger = live.ledgers().front();
+        expect(ledger.credits == whole(i == 0 || i == 2 ? 1000 : 900),
+            "WAS-25/26: reserve, refund, reserve once and never pay twice for the prepaid buy");
+        if (!ledger.pool.empty()) {
+            expect(ledger.pool == std::vector<t::TypeId>{50} && ledger.pool_tokens.size() == 1,
+                "WAS-27: exactly one paid company reaches the pool");
+            if (!ledger.pool_tokens.empty()) token = ledger.pool_tokens.front();
+        }
+        const auto pending = live.land_landings();
+        const bool departing = !pending.empty() && pending.front().phase == 3;
+        if (!pending.empty() && !departing) {
+            const auto commands = live.executed_commands();
+            const auto* order = commands.empty() ? nullptr : std::get_if<t::ReinforcePayload>(&commands.back().payload);
+            const auto near = [](sim::math::Fixed value, sim::math::Fixed expected) {
+                constexpr auto tolerance = sim::math::Fixed::scale / 50;
+                return value.raw() >= expected.raw() - tolerance && value.raw() <= expected.raw() + tolerance;
+            };
+            expect(token && order && order->pool_token == token && pending.size() == 1 && ledger.pool.empty()
+                && pending.front().position == order->position && near(order->position.x, whole(300)) && near(order->position.y, whole(240)),
+                "WLAI-21..23: the chooser lands the exact purchase on the allied ring away from the plan target");
+            expect(requests->buyer.reserved_pool_tokens.contains(token) && requests->buyer.assigned.empty()
+                && !requests->joined && live.land_purchase_pending(1, token),
+                "WLAI-24: the reservation is held without assigning a unit during flight");
+            landing_sequence = pending.front().sequence;
+            in_flight = true;
+            if (scouts) {
+                const auto& buyer = requests->buyer;
+                const auto force_row = std::find_if(buyer.taskforces.begin(), buyer.taskforces.end(),
+                    [&](const auto& row) { return row.second.plan == requests->landing.plan; });
+                expect(force_row != buyer.taskforces.end() && force_row->second.units.empty() && !force_row->second.had_units
+                    && force_row->second.pooled.size() == 1 && force_row->second.pooled.front().token == token
+                    && buyer.reserved_pool.at(company.type) == 1 && buyer.reserved_pool_tokens.at(token) == requests->landing.id
+                    && std::any_of(buyer.blocks.begin(), buyer.blocks.end(), [&](const auto& row) {
+                        const auto& block = row.second;
+                        return block.kind == ai::Block::Kind::reinforce && block.taskforce == force_row->first
+                            && block.pool_token == token && !block.finished;
+                    }), "WLAI-24: the waiting scout force holds just its purchase without membership or completion");
+            }
+            for (const auto id : pending.front().deployed) {
+                saw_locked = true;
+                const auto* row = requests->host->view->find(id);
+                expect(row && !row->purchase_token && row->ai_excluded,
+                    "LR5-14: even the final group remains unclaimed until handoff");
+            }
+        }
+        for (const auto& event : step.value().world.snapshot->events()) {
+            if (event.kind == t::EventKind::order_accepted && event.order == t::OrderKind::reinforce) {
+                expect(!accepted && in_flight && !saw_locked && !unloaded, "WLAI-24: acceptance precedes deployment");
+                accepted = true;
+            }
+            if (event.kind != t::EventKind::reinforcement_unloaded || event.player != 1) continue;
+            const auto* arrived = requests->host->view->find(event.unit);
+            expect(!unloaded && accepted && saw_locked && ledger.pool.empty() && arrived && arrived->type == company.type
+                && arrived->purchase_token == token && landing_sequence == event.sequence
+                && !live.land_purchase_pending(1, token) && !arrived->ai_excluded
+                && (kind == LandForce::direct ? pending.empty() : departing && pending.front().deployed.empty()),
+                "LR5-15..18: one unload hands off the purchase before takeoff ends, or immediately without a clip");
+            unloaded = true;
+        }
+        if (scouts && in_flight && (unloaded || !pending.empty()))
+            check_scout_roster(live, unloaded ? bodies : pending.front().groups_done, token, unloaded);
+        if (departing) expect(unloaded && !live.land_purchase_pending(1, token),
+            "WLAI-24: departure never blocks or repeats the arrival");
+        if (!unloaded) expect(requests->buyer.assigned.empty() && !requests->joined,
+            "WLAI-24: no plan members or completed Lua block before physical unload");
+    }
+    expect(unloaded && verbs == std::vector<std::string>{std::string(foc::verb_reservation_debit),
+        std::string(foc::verb_credit_grant), std::string(foc::verb_reservation_debit), std::string(foc::verb_buy),
+        std::string(foc::verb_reinforce)}, "WAS-27/LC-51: the script orders pay for and unload one company");
+    const auto& live = session.value().world();
+    std::vector<sim::EntityId> expected;
+    if (mixed) {
+        const auto squads = live.land_movement()->squads();
+        const auto members = live.land_movement()->members();
+        if (squads.size() == 2 && members.size() == 3) expected = {squads[0].object, members[2].object};
+    } else if (teams) {
+        for (const auto& squad : live.land_movement()->squads()) expected.push_back(squad.object);
+    } else {
+        for (const auto& body : live.land_movement()->members()) expected.push_back(body.object);
+    }
+    const auto count = kind == LandForce::teams || mixed ? 2U : bodies;
+    const auto& buyer = requests->buyer;
+    const auto force_it = std::find_if(buyer.taskforces.begin(), buyer.taskforces.end(),
+        [&](const auto& row) { return row.second.plan == requests->landing.plan; });
+    expect(expected.size() == count && requests->joined == ai::real(count)
+        && (kind == LandForce::direct || !live.land_landings().empty())
+        && force_it != buyer.taskforces.end() && force_it->second.units == expected && force_it->second.had_units
+        && force_it->second.pooled.empty() && buyer.assigned.size() == count
+        && std::all_of(expected.begin(), expected.end(), [&](const auto id) {
+            const auto* row = requests->host->view->find(id);
+            return row && row->purchase_token == token && buyer.assigned.contains(id)
+                && buyer.assigned.at(id) == force_it->first;
+        }) && buyer.reserved_pool_tokens.empty() && buyer.reserved_pool.at(company.type) == 0,
+        "WLAI-24: Lua resumes with the exact squad roots, individual members or direct body and releases one purchase");
+    const auto record = live.record();
+    const auto* buy = record.commands.size() == 5 ? std::get_if<t::BuyPayload>(&record.commands[3].payload) : nullptr;
+    const auto remainder = requests->buyer.reserved_credits.find(requests->production.id);
+    expect(buy && buy->prepaid && buy->type == company.type
+        && remainder != requests->buyer.reserved_credits.end() && remainder->second == Real{},
+        "WAS-26: the accepted prepaid buy consumes the refundable remainder");
+    auto replay = t::TacticalSession::from_replay(record, content);
+    expect(replay.has_value(), "WAS-27: the resolved land orders replay without the script host");
+    if (replay) {
+        unsigned restored_groups = 0;
+        bool restored_departure = false;
+        for (std::uint64_t tick = 0; tick < record.final_tick_count; ++tick) {
+            expect(replay.value().step(executor).has_value(), "WAS-27: land replay advances");
+            if (!scouts) continue;
+            const auto rows = replay.value().land_landings();
+            if (rows.empty() || !rows.front().groups_done) continue;
+            const bool departing = rows.front().phase == 3;
+            if (departing ? restored_departure : rows.front().groups_done == restored_groups) continue;
+            if (departing) restored_departure = true;
+            else ++restored_groups;
+            restore_landing(replay.value(), content);
+            check_scout_roster(replay.value(), restored_groups, token, departing);
+            poll_restored_scouts(replay.value(), token, departing);
+        }
+        expect(replay.value().canonical_state_bytes() == live.canonical_state_bytes(),
+            "WAS-27: the replay reproduces the wallet and unloaded company");
+        if (scouts) {
+            expect(restored_groups == bodies && restored_departure, "LR5-19: recover every scout hold and takeoff");
+            for (unsigned i = 0; i <= transport.takeoff_clip_frames && !replay.value().land_landings().empty(); ++i) {
+                auto step = replay.value().step(executor);
+                if (!step) { expect(false, "LR5-18: restored scout takeoff advances"); break; }
+                for (const auto& event : step.value().snapshot->events())
+                    expect(event.kind != t::EventKind::reinforcement_unloaded, "LR5-18: no second scout completion");
+                check_scout_roster(replay.value(), bodies, token, true);
+            }
+            expect(replay.value().land_landings().empty(), "LR5-18: takeoff retires the transport");
+        }
+    }
+    return hashes;
+}
+} // namespace
+
 void production_lifecycle() {
+    for (const auto kind : {LandForce::teams, LandForce::individuals, LandForce::direct, LandForce::scout, LandForce::scout_pair,
+             LandForce::mixed}) {
+        const auto land = land_plan_purchase(eawr::platform::ThreadWorkerAdapter(1), kind);
+        for (const auto workers : {2U, 4U, 8U})
+            expect(land_plan_purchase(eawr::platform::ThreadWorkerAdapter(workers), kind) == land,
+                "WAS-27: scripted land purchase hashes agree across workers");
+        expect(land_plan_purchase(eawr::test_support::ReverseOrderExecutor{}, kind) == land,
+            "WAS-27: scripted land purchase hashes agree with reversed partitions");
+    }
     namespace t = eawr::sim::tactical;
     namespace m = eawr::sim::math;
     const auto q = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
@@ -910,6 +1729,7 @@ void production_lifecycle() {
     host->types.emplace(10, &station_type);
     host->view = view; host->world = &made.value();
     ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::prepare_producers(engine);
     expect(made.value().build_allowed(1, 1, 51) && engine.producer(1, 51) == 1,
         "SAE-03: AI discovers a type exclusive to its allied station owner's faction");
     const auto* option = engine.build_option(1, 50, 1);
@@ -933,6 +1753,7 @@ void production_lifecycle() {
     const auto snapshot = made.value().snapshot();
     expect(engine.before_service(*host->ai_world, scripts.value(), sequence).has_value(),
         "SAE-03: next AI service resets its derived producer index");
+    ai::EngineContractAccess::prepare_producers(engine); // no AI player here, so the service itself prepared none
     expect(engine.producer(1, 50) == 1 && engine.producer_work().entities == 1001 && engine.producer_work().candidates == 1,
         "SAE-03: producer work counters reset and the next service rebuilds once");
 
@@ -964,6 +1785,7 @@ void production_lifecycle() {
         ai::Engine pad_engine(host, {}, {ai::PlanDef{}});
         expect(pad_engine.build_option(1, 30, 1) != nullptr && pad_engine.build_option(1, 31, 1) == nullptr,
             "SAE-03: allied pad preserves buyer-faction menu exception");
+        ai::EngineContractAccess::prepare_producers(pad_engine);
         expect(pad_engine.producer(1, 30) == 1, "SAE-03: indexed allied pad is initially available");
         auto& player = ai::EngineContractAccess::add_player(pad_engine, 1);
         ai::EngineContractAccess::seed(pad_engine, player, scripts.value());
@@ -2779,6 +3601,35 @@ void reinforcement_population_wait() {
             [](const auto& event) { return event.kind == t::EventKind::order_rejected
                 || event.kind == t::EventKind::order_accepted; }),
         "SAE-03/10: no population room preserves the pool and current ring without placement work");
+}
+
+// #1173: a player turn or a script only reads the producers; asking before the barrier prepared them is an error, never
+// a fill behind a const read.
+void unprepared_producers() {
+    const auto whole = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 100, 1}};
+    setup.units = {{1, 10, 1}};
+    tactical::EconomyRules rules;
+    rules.players = {{1, whole(1000), 20}};
+    rules.menus = {{10, 100, {{50, tactical::BuildKind::unit, tactical::BuildQueue::units, whole(100), 30, 30, 1, true}}}};
+    auto made = tactical::TacticalSession::create(setup, {}, {}, {}, {}, {}, {}, {}, rules);
+    if (!made) { expect(false, "#1173: producer fixture starts"); return; }
+    auto host = ai::make_tactical_host();
+    foc::AiType station;
+    station.type_id = 10; station.star_base = true;
+    host->types.emplace(10, &station);
+    host->world = &made.value();
+    host->snapshot = made.value().snapshot();
+    host->view = foc::detail::build_view(made.value(), *host->snapshot);
+    ai::Engine engine(host, {}, {});
+    bool refused = false;
+    try { static_cast<void>(engine.producer(1, 50)); } catch (const std::logic_error&) { refused = true; }
+    expect(refused && engine.producer_work().entities == 0 && engine.input_counts().producer_prepasses == 0,
+        "#1173: a lookup before the barrier's preparation is refused and prepares nothing");
+    ai::EngineContractAccess::prepare_producers(engine);
+    expect(engine.producer(1, 50) == 1 && engine.producer(1, 50) == 1 && engine.producer_work().candidates == 2
+        && engine.input_counts().producer_prepasses == 1, "#1173: prepared lookups only read");
 }
 
 } // namespace foc_contract

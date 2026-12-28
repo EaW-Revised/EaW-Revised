@@ -63,6 +63,12 @@ public:
         const math::Vec3& centre,
         const math::Vec3& half_extent,
         std::optional<PlayerId> owner = std::nullopt) const;
+    // The same into `out`, cleared first, whose memory a caller can keep.
+    void box(
+        const math::Vec3& centre,
+        const math::Vec3& half_extent,
+        std::optional<PlayerId> owner,
+        std::vector<EntityId>& out) const;
     // box() without its order (#636): the positions in bodies() of the bodies inside the closed
     // box, in no particular order, written to `out` (cleared first, so a caller can keep reusing
     // its capacity). Sorting them gives box()'s ascending-ID order.
@@ -86,11 +92,12 @@ private:
     };
 
     template <typename Match>
-    [[nodiscard]] std::vector<EntityId> collect(
+    void collect(
         const math::Vec3& centre,
         const math::Vec3& half_extent,
         std::optional<PlayerId> owner,
-        const Match& match) const;
+        const Match& match,
+        std::vector<EntityId>& result) const;
 
     std::vector<SpaceBody> bodies_;
     std::vector<CellEntry> cells_; // sorted by (y, x, body)

@@ -43,6 +43,7 @@ struct GalacticSelectionObject {
     bool garrison{};
     sim::galactic::TypeId type{}; // retained whole-object identity, including transit
     bool in_transit{};
+    bool hero_script{}; // WGA-489: its hero still runs its own object script
 };
 struct GalacticSelectionContrast {
     galactic_goals::ProductionChannel channel{};

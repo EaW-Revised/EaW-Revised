@@ -207,6 +207,44 @@ void trade_and_alignment() {
         expect(balance(game, 0) == take(Fixed::from_decimal("32.5")), "nonpositive trade factors ignored");
     }
 }
+// CGS-16 / RGC-17: the faction's neutral mark decides who takes part in alignment income, not its alignment enum.
+void neutral_mark_and_alignment() {
+    auto config = setup();
+    config.fleets.clear();
+    config.fiscal->players[2].earns_planet_income = true;
+    config.fiscal->contributions = rules(config);
+    auto& inputs = *config.fiscal->contributions;
+    inputs.factions[0].alignment = galactic::IncomeAlignment::neutral;
+    inputs.factions[2].alignment = galactic::IncomeAlignment::light;
+    inputs.planets[0].alignment = galactic::IncomeAlignment::neutral;
+    inputs.planets[0].strength = f(1);
+    inputs.planets[3].alignment = galactic::IncomeAlignment::light;
+    inputs.planets[3].strength = take(Fixed::from_decimal("0.5"));
+    inputs.planets[2].alignment = galactic::IncomeAlignment::light;
+    inputs.planets[2].strength = f(1);
+    config.control.emplace();
+    auto& control = *config.control;
+    control.change_seconds = f(7); control.max_ground_forces = 10;
+    control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+    for (auto a : {1U, 2U, 3U}) for (auto b : {1U, 2U, 3U}) control.relations.push_back({a, b, a == b});
+    for (const auto& planet : config.planets) {
+        galactic::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id;
+        row.ground_base = {planet.owner, 1}; control.planets.push_back(row);
+    }
+    for (const auto& route : config.routes) control.routes.push_back({route.id});
+    std::optional<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto game = take(galactic::GalacticSession::create(config));
+        for (int i = 0; i < 4; ++i) (void)take(game.step(pool));
+        // start 10 + basic 20 + like 5 - opposing 2.5
+        expect(balance(game, 0) == take(Fixed::from_decimal("32.5")),
+            "a nonneutral faction of Neutral alignment gets the like bonus and the opposing penalty");
+        expect(balance(game, 2) == f(50), "a faction marked neutral gets no alignment income whatever its alignment");
+        if (!reference) reference = game.state_sha256();
+        expect(game.state_sha256() == *reference, "neutral mark income worker parity");
+    }
+}
 void malformed_static_tail() {
     auto config = setup();
     config.fiscal->contributions = rules(config);
@@ -722,7 +760,7 @@ void replay_and_checkpoint() {
 }
 }
 int case_galactic_fiscal_tests() {
-    try { runtime_saturation(); forecast_implies_income_rows(); game_tick_publishes_full_snapshot(); retail_c01(); contribution_math(); unclamped_alignment(); trade_and_alignment(); malformed_static_tail(); preview(); preview(true); accounts(); signed_planet_income(); boundaries(); ownership_at_deadline(); combined_extensions(); replay_and_checkpoint(); }
+    try { runtime_saturation(); forecast_implies_income_rows(); game_tick_publishes_full_snapshot(); retail_c01(); contribution_math(); unclamped_alignment(); trade_and_alignment(); neutral_mark_and_alignment(); malformed_static_tail(); preview(); preview(true); accounts(); signed_planet_income(); boundaries(); ownership_at_deadline(); combined_extensions(); replay_and_checkpoint(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
 }

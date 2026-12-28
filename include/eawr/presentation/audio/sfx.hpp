@@ -209,6 +209,24 @@ struct Space3D final {
 // SND-46: absent tags use the sourced 5/10-second defaults silently; invalid ranges diagnose.
 [[nodiscard]] std::optional<std::array<int, 2>> ambient_moving_delays(std::string_view minimum,
     std::string_view maximum, std::string_view context, std::vector<std::string>& problems);
+// FC-50: an object's ambient behavior runs once per 30 logical frames, on its own phase (FS-11), and only such a turn
+// looks at the cue's deadline. The cue therefore starts up to 29 frames after its delay ran out.
+struct AmbientService final {
+    static constexpr std::uint64_t period_frames = 30;
+    std::uint64_t turn{}; // the next frame the behavior runs
+    std::uint64_t cue{};  // the cue's own deadline
+    // `phase` is drawn from 0..period_frames - 1 when the object appears, `delay` from the authored range.
+    [[nodiscard]] static constexpr AmbientService begin(const std::uint64_t now, const int phase, const int delay) noexcept {
+        return {now + static_cast<std::uint64_t>(phase), now + static_cast<std::uint64_t>(delay)};
+    }
+    // True when the behavior runs at `now`; its next turn is then a full period away.
+    [[nodiscard]] constexpr bool serviced(const std::uint64_t now) noexcept {
+        if (turn > now) return false;
+        turn = now + period_frames;
+        return true;
+    }
+    [[nodiscard]] constexpr bool cue_due(const std::uint64_t now) const noexcept { return cue <= now; }
+};
 
 // FoC's volume sliders (master, music, speech, SFX) start at 0.75, and a channel plays at its
 // slider times the master's (BA-45).
@@ -344,6 +362,9 @@ public:
         bool forced{};
         bool delete_pending{};
         std::optional<double> started_at{}; // backend clock; omitted callers use admission sequence
+        // BA-05: the playing voices in the active list's order, which decides between equally far instances.
+        // EventQueue supplies it, valid only during the start call; without it the lowest voice comes first.
+        std::span<const std::size_t> active_order{};
     };
     Start start(const Request& request, const Vec3& listener, Random& random, const Admission& admission = {});
     // SND-18: allocation after event admission, with values already drawn for this loop.
@@ -445,7 +466,9 @@ private:
     };
     struct Cursors final { std::size_t pre{}, main{}, post{}; };
     Entry* find(Handle handle);
-    std::list<Entry> entries_; // 2D head, 3D tail; spatial service orders by distance
+    void sort_active(const Vec3& listener);
+    std::list<Entry> entries_; // 2D head, 3D tail; every service re-sorts it in place (BA-05)
+    std::vector<std::size_t> active_order_; // scratch: the voices of entries_ in list order
     std::map<Handle, Entry*> handles_;
     std::map<const SfxEvent*, Cursors> cursors_;
     Handle next_{1};
@@ -541,6 +564,8 @@ public:
     // OPC-23: Resume_Mode_Based_Music takes the music back to the faction's ambient list, from any mode.
     std::optional<Cue> resume(Random& random);
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
+    // The file `event` plays the next time it is picked, by whichever rule; empty for an event without files.
+    [[nodiscard]] std::string next_file(const MusicEvent& event) const;
 
 private:
     std::optional<Cue> start(Mode mode, Random& random);

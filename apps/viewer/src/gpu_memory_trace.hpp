@@ -239,7 +239,9 @@ private:
         std::ostringstream output;
         output << "{\"label\":\"" << sample.label << "\",\"tick\":" << sample.tick
                << ",\"device\":{\"textures\":" << memory.device_textures << ",\"buffers\":" << memory.device_buffers
-               << ",\"total\":" << memory.device_total << "},\"textures\":" << json(memory.textures)
+               << ",\"total\":" << memory.device_total << "},\"blocks\":{\"used\":" << memory.blocks_used
+               << ",\"taken\":" << memory.blocks_taken << ",\"taken_system\":" << memory.blocks_taken_system
+               << "},\"textures\":" << json(memory.textures)
                << ",\"texture_arrays\":" << json(memory.texture_arrays) << ",\"meshes\":" << json(memory.meshes)
                << ",\"budget\":" << json(memory.budget)
                << ",\"residency\":{\"deferred\":" << memory.deferred << ",\"admissions\":" << memory.admissions

@@ -5,11 +5,12 @@
 //  - simulation thread: takes the battle between two ticks (also while paused) and hands the bytes to
 //    the sink below, which only stores them in the PendingSave (its own mutex);
 //  - frame thread: service_save() takes the stored bytes and starts the disk worker;
-//  - disk worker (std::async): adds the view's hints and writes <directory>/<name>.eawrsave
+//  - disk worker (std::async): adds the view's hints and the mounted mods and writes <directory>/<name>.eawrsave
 //    (platform::write_battle_save); service_save() reads its result on the frame thread.
 // The view's members are touched on the frame thread only.
 
 #include "live_session_view.hpp"
+#include "viewer_mounted_mods.hpp"
 
 #include "eawr/platform/saved_games.hpp"
 
@@ -26,6 +27,7 @@ struct LiveSessionView::PendingSave final {
     std::string name;
     bool overwrite{};
     std::vector<std::uint8_t> hints;
+    std::vector<std::uint8_t> mod_list; // the mounted mods, for the Load Game screen
     std::mutex mutex; // the sink (simulation thread) and service_save (frame thread)
     std::optional<std::pair<std::uint64_t, core::Result<std::vector<std::uint8_t>>>> taken;
 };
@@ -49,6 +51,8 @@ bool LiveSessionView::save_game(std::filesystem::path directory, std::string nam
     pending->name = std::move(name);
     pending->overwrite = overwrite;
     pending->hints = std::move(hints);
+    if (const auto mounted = mounted_mod_description())
+        if (auto encoded = mods::encode_description(*mounted)) pending->mod_list = std::move(*encoded);
     const bool requested = session_->request_save(
         [pending](const std::uint64_t tick, core::Result<std::vector<std::uint8_t>> bytes) {
             const std::lock_guard lock(pending->mutex);
@@ -81,7 +85,7 @@ bool LiveSessionView::service_save() {
             save_write_ = std::async(std::launch::async,
                 [pending, bytes = std::move(taken->second).value()] {
                     return platform::write_battle_save(pending->directory, pending->name, bytes, pending->hints,
-                                                       pending->overwrite);
+                                                       pending->overwrite, pending->mod_list);
                 });
         } else if (!session_ || session_->failure() || finished_) {
             const auto failure = session_ ? session_->failure() : std::nullopt;

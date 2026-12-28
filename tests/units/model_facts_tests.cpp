@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -961,17 +962,20 @@ void provider_refuses_a_malformed_record() {
 
 // ---- over a real mount: stamps and the hint gate ---------------------------------------------------------------------------
 
+void u32(std::vector<std::byte>& out, const std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(static_cast<std::byte>((value >> shift) & 0xffU));
+}
+
+std::vector<std::byte> chunk(const std::uint32_t kind, const std::vector<std::byte>& payload, const bool group = false) {
+    std::vector<std::byte> out;
+    u32(out, kind); u32(out, static_cast<std::uint32_t>(payload.size()) | (group ? 0x80000000U : 0));
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+void add(std::vector<std::byte>& out, const std::vector<std::byte>& part) { out.insert(out.end(), part.begin(), part.end()); }
+
 std::vector<std::byte> bone_alo() {
-    const auto u32 = [](std::vector<std::byte>& out, const std::uint32_t value) {
-        for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(static_cast<std::byte>((value >> shift) & 0xffU));
-    };
-    const auto chunk = [&](const std::uint32_t kind, const std::vector<std::byte>& payload, const bool group = false) {
-        std::vector<std::byte> out;
-        u32(out, kind); u32(out, static_cast<std::uint32_t>(payload.size()) | (group ? 0x80000000U : 0));
-        out.insert(out.end(), payload.begin(), payload.end());
-        return out;
-    };
-    const auto add = [](std::vector<std::byte>& out, const std::vector<std::byte>& part) { out.insert(out.end(), part.begin(), part.end()); };
     std::vector<std::byte> bone;
     add(bone, chunk(0x203, {std::byte{'R'}, std::byte{'O'}, std::byte{'O'}, std::byte{'T'}, std::byte{}}));
     std::vector<std::byte> data;

@@ -171,6 +171,10 @@ void sabotage() {
     w = fixture(); w.planets[0].ground[0].deletion_pending = true; w.planets[0].revealed = false;
     r = h::sabotage_ai(w, 10, 30, f("2"), 0).value();
     check(r.success && w.planets[0].ground[0].present && !w.planets[0].space[0].present && w.objects[0].present && w.accounts[0].base.player.credits == f("100000") && w.accounts[0].frame_credit_income == f("-100") && !has(r, Effect::sabotage_effect), "AI skips pending, posts fiscal debit, hidden feedback suppressed");
+    check(!has(r, Effect::sabotage_story), "the direct route reports no structure to the story");
+    w = fixture(); w.planets[0].ground[0].cost = Fixed{}; w.accounts[0].base.player.credits = Fixed{};
+    r = h::sabotage_ai(w, 10, 30, f("2"), 0).value();
+    check(r.success && !w.planets[0].ground[0].present && w.accounts[0].base.player.credits == Fixed{}, "the direct route takes a structure without a price, even with no credits");
     h::consume_success(w, 10, true, f("360"), r); check(r.consumed && !w.objects[0].present && w.objects[1].present, "generic host consumes only actor after AI success");
     w = fixture(); w.objects[0].named = false; w.planets[0].auto_capture_minor = true;
     r = h::sabotage_ai(w, 10, 30, f("2"), 0).value(); check(r.success && r.refusal == Refusal::captured && w.planets[0].ground[0].present, "legacy sabotage auto-capture returns true");

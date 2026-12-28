@@ -22,9 +22,9 @@ def rule_index():
     gaps = defaultdict(list)
     tag_rules = defaultdict(set)
     for path in sorted((ROOT / "docs/behaviour/walks").glob("*.md")):
-        # Galactic walks (gc-*.md) describe phase-3 rules: they are indexed for references but are not
+        # Galactic (gc-*.md) and land (land-*.md) walks are indexed for references but are not
         # space-consumption evidence or space-census gaps.
-        galactic = path.name.startswith("gc-")
+        outside_space = path.name.startswith(("gc-", "land-"))
         context = []
         for line in path.read_text(encoding="utf-8").splitlines():
             ids = re.findall(r"\bW[A-Z]{2}-\d+\b", line)
@@ -33,11 +33,11 @@ def rule_index():
             if re.match(r"(?:\| W[A-Z]{2}-|[-*] \*\*W[A-Z]{2}-)", line):
                 context = ids[:1]
             for tag in re.findall(r"`([A-Za-z][A-Za-z0-9_/]*)`", line):
-                if "_" in tag and not galactic:
+                if "_" in tag and not outside_space:
                     tag_rules[tag.lower().split("/")[-1]].update(ids or context)
             for rule in ids:
                 rules[rule] = path.relative_to(ROOT).as_posix()
-            if line.startswith("| G") and not galactic:
+            if line.startswith("| G") and not outside_space:
                 for ticket in re.findall(r"legacy #(\d+)", line):
                     gaps[int(ticket)].append({"source": path.relative_to(ROOT).as_posix(), "text": line})
             for label, number in re.findall(r"([A-Za-z][A-Za-z -]+) \(legacy #(\d+)\)", line):

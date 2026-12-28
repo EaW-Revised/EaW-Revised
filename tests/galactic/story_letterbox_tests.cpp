@@ -146,16 +146,20 @@ std::vector<st::SubPlotDef> plots() {
 
 struct Outcome {
     std::string digest, trail;
+    std::uint64_t first_gui_tick{}; // the completed tick of the first GUI request
 };
 
-Outcome run(const std::size_t workers, const std::filesystem::path& root, const bool replaying) {
+// `recording_end`: the replayed recording ends with this tick, and so does the run.
+Outcome run(const std::size_t workers, const std::filesystem::path& root, const bool replaying, const std::uint64_t recording_end = 1000) {
     gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
     const auto setup = gc::synthetic_galaxy(shape);
-    const auto folder = root / ((replaying ? "r" : "w") + std::to_string(workers));
+    const bool to_the_end = recording_end != 1000;
+    const std::string tag = to_the_end ? "e" : replaying ? "r" : "w";
+    const auto folder = root / (tag + std::to_string(workers));
     std::filesystem::remove_all(folder);
     write(folder / "loose" / "scripts" / "story" / "Letterbox_Good.lua", std::string(good_script));
     write(folder / "loose" / "scripts" / "story" / "Letterbox_Bad.lua", std::string(bad_script));
-    eawr::vfs::MountSpec mount; mount.layer_id = std::string(replaying ? "letterbox-replay-" : "letterbox-") + std::to_string(workers); mount.data_root = folder / "loose";
+    eawr::vfs::MountSpec mount; mount.layer_id = "letterbox-" + tag + "-" + std::to_string(workers); mount.data_root = folder / "loose";
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     const auto subs = plots();
     const auto content = take(cpn::GalacticStoryScripts::load(files, subs));
@@ -184,24 +188,28 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     take(game.connect_story_link(link));
     if (replaying) {
         // A session reconstructing a recording makes no local presentation request. One native effect that falls due long
-        // after this run's last tick keeps the world in native replay for every step below.
+        // after this run's last tick keeps the world in native replay for every step below; one that falls due in the last tick
+        // ends the world's replay inside that step, before the scripts run.
         gc::NativeEffect pending;
-        pending.frontier = 1000; pending.sequence = 1; pending.phase = gc::NativeEffectPhase::barrier; pending.kind = gc::NativeEffectKind::cash;
+        pending.frontier = recording_end; pending.sequence = 1; pending.phase = gc::NativeEffectPhase::barrier; pending.kind = gc::NativeEffectKind::cash;
         pending.payload = {0};
         take(game.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            world.set_native_effect_replayer(gc::NativeEffectKind::cash,
+                [](auto&, const auto&, const auto&) { return eawr::core::Result<void>::success(); });
             const std::array<gc::NativeEffect, 1> effects{pending};
-            return world.stage_native_replay(effects, 1000);
+            return world.stage_native_replay(effects, recording_end);
         }));
     }
 
     Outcome out;
     std::vector<std::string> requests_one, requests_two, gui_requests;
     std::size_t faults{}, gui_faults{};
-    for (int i = 0; i < 90; ++i) {
+    for (int i = 0; i < 90 && game.completed_tick() < recording_end; ++i) {
         const auto tick = take(game.step(executor));
         for (const auto& row : tick.story_presentation) {
             const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
             if (request && request->consumer == st::Consumer::gui) {
+                if (!out.first_gui_tick) out.first_gui_tick = tick.completed_tick;
                 std::string line = std::to_string(row.owner) + ":" + request->reward_name;
                 for (const auto& parameter : request->parameters) line += ":" + parameter;
                 gui_requests.push_back(std::move(line));
@@ -217,6 +225,10 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     if (replaying) {
         expect(requests_one.empty() && requests_two.empty(), "a session in native replay makes no letterbox request");
         expect(gui_requests.empty(), "native replay makes no GUI presentation requests");
+        if (to_the_end) {
+            expect(game.completed_tick() == recording_end && !game.galaxy().replaying_native_effects(), "the recording's last step ends the replay");
+            return out;
+        }
     } else {
         expect(gui_requests == (std::vector<std::string>{"1:GUI_Component_Visibility:ExampleButton:1",
             "1:GUI_Component_Enable:ExampleButton:0", "1:GUI_Component_Text:ExampleButton:TEXT_EXAMPLE",
@@ -486,7 +498,13 @@ int case_galactic_story_letterbox_tests(int argc, char** argv) {
         run(1, root, true); // its own checks: no request, the seven faults still reported
         for (const auto workers : eawr::platform::determinism_worker_counts()) {
             const auto result = run(workers, root, false);
-            if (first) { reference = result; first = false; continue; }
+            if (first) {
+                reference = result; first = false;
+                // A recording that ends on the tick of the good script's first requests: that step repeats the recording too.
+                expect(result.first_gui_tick != 0, "the live run has a tick with GUI requests");
+                if (result.first_gui_tick) run(1, root, true, result.first_gui_tick);
+                continue;
+            }
             expect(result.digest == reference.digest, "the session digest is equal on " + std::to_string(workers) + " workers");
             expect(result.trail == reference.trail, "the requests and faults are equal on " + std::to_string(workers) + " workers");
         }

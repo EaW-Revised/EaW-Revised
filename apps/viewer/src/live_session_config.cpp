@@ -424,7 +424,8 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
                                      Options& options, bool& value_used, std::string& error) {
     value_used = false;
     if (name.substr(0, 12) != "--eawr-live-" && !name.starts_with("--eawr-skirmish-")
-        && name != "--eawr-land-bindings" && name != "--eawr-land-vehicles-only" && name != "--eawr-audio-preload" && name != "--eawr-particle-lane") return false;
+        && name != "--eawr-land-bindings" && name != "--eawr-land-vehicles-only" && name != "--eawr-audio-preload"
+        && name != "--eawr-audio-demand" && name != "--eawr-particle-lane") return false;
     if (!value) {
         error = "missing value for " + std::string(name);
         return true;
@@ -443,9 +444,9 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         options.land_vehicles_only = text == "on";
     } else if (name == "--eawr-live-lan-test") {
         if (text != "waiting" && text != "paused" && text != "roster_left" && text != "roster_four" && text != "roster_factions" && text != "desync" && text != "result" && text != "result_join" && text != "loss"
-            && text != "barrier" && text != "peer_left" && text != "failed_peer" && text != "reconnecting" && text != "resyncing" && text != "held" && text != "catching_up" && text != "proving"
+            && text != "barrier" && text != "peer_left" && text != "failed_peer" && text != "load_timeout" && text != "reconnecting" && text != "resyncing" && text != "held" && text != "catching_up" && text != "proving"
             && text != "desync_paused" && text != "recovered" && text != "recovery_failed" && text != "rejoin_failed" && text != "recovery_barrier" && text != "recovery_disabled") {
-            error = "--eawr-live-lan-test expects waiting, paused, roster_left, roster_four, roster_factions, desync, result, result_join, loss, barrier, peer_left, failed_peer, reconnecting, resyncing, held, catching_up, proving, desync_paused, recovered, recovery_failed, rejoin_failed, recovery_barrier or recovery_disabled";
+            error = "--eawr-live-lan-test expects waiting, paused, roster_left, roster_four, roster_factions, desync, result, result_join, loss, barrier, peer_left, failed_peer, load_timeout, reconnecting, resyncing, held, catching_up, proving, desync_paused, recovered, recovery_failed, rejoin_failed, recovery_barrier or recovery_disabled";
         } else { options.lan = make_fake_lan_match(text); options.begin_barrier = false; }
     } else if (name == "--eawr-skirmish-map") {
         options.skirmish.map = lower_path(text);
@@ -779,6 +780,9 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
     } else if (name == "--eawr-audio-preload") {
         if (text != "on" && text != "off") error = "--eawr-audio-preload expects on or off";
         else options.audio_preload = text == "on";
+    } else if (name == "--eawr-audio-demand") {
+        if (text != "on" && text != "off") error = "--eawr-audio-demand expects on or off";
+        else options.audio_demand = text == "on";
     } else if (name == "--eawr-live-audio-pace") {
         if (text != "on" && text != "off") error = "--eawr-live-audio-pace expects on or off";
         options.audio_pace = text == "on";

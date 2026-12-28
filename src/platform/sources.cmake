@@ -10,10 +10,12 @@ set(EAWR_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/sim_workers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/publish_files.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/load_notes.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/load_note_writer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/degradation_summary.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/log_cleanup.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scoring_environment.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_debug_overlay.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/collision_debug_overlay.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/steam_library_path.cpp"
 )
 
@@ -25,6 +27,8 @@ set(EAWR_PLATFORM_ROOT_ONLY_SOURCES
 # library: it needs units, scene and the VFS, which eawr_platform does not link.
 set(EAWR_PLATFORM_MODEL_FACTS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/model_facts.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/effect_attempts.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/exclusive_file.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/setup_map_facts.cpp"
 )
 # Plus the generated source that defines the facts code id (the epoch's hash of the files that decide a record's content;

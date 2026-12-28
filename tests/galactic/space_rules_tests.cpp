@@ -381,6 +381,8 @@ void proof() {
         yard_menu = priced_content.economy.menu(skirmish::type_id("ModShipyard"), skirmish::faction_id("Empire"));
         expect(yard_menu && yard_menu->options.size() == 1 && yard_menu->options[0].price == Fixed{} && !yard_menu->options[0].available,
             "ordinary mod shipyard still rejects a campaign price rounded to zero");
+        expect(yard_menu && !yard_menu->options.empty() && !yard_menu->options[0].disabled_reason.empty(),
+            "#6884: a campaign price of zero says why the card is grey");
     }
     expect(entry.content.victory.condition == tactical::VictoryCondition::all_enemy_units_destroyed
         && entry.content.victory.countdown_frames == 210 && setup.free_garrisons.empty()

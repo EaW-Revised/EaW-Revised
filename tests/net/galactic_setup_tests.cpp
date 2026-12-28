@@ -23,6 +23,8 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <span>
@@ -574,14 +576,21 @@ void payload_codec() {
         const auto bytes = require(net::encode_galactic_setup(cheats));
         expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.cheats_permitted,
             "the cheats flag round trips through the setup payload and changes the agreed bytes");
-        expect(proposal.setup[4] == 9 && bytes[4] == 9, "the payload with names and the two room-rule flags is version 9");
+        expect(proposal.setup[4] == 10 && bytes[4] == 10, "the payload with names, the two room-rule flags and the autofire preference is version 10");
         const auto cheats_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U;
         expect(bytes.at(cheats_offset) == 1U && proposal.setup.at(cheats_offset) == 0U, "the cheats byte sits after the vote timeout");
+    }
+    {   // AB-45: each player's autofire preference is part of the agreed setup.
+        auto manual = payload; manual.roster.players.back().manual_abilities = true;
+        const auto bytes = require(net::encode_galactic_setup(manual));
+        const auto decoded = require(net::decode_galactic_setup(bytes));
+        expect(bytes != proposal.setup && !decoded.roster.players.front().manual_abilities && decoded.roster.players.back().manual_abilities,
+            "the autofire preference round trips per player and changes the agreed bytes");
     }
     {   // DEV-43: the room's retreat rule is one flag byte of the one version, after the pause-orders flag; a payload with any other byte is refused.
         auto retreat = payload; retreat.roster.pending_retreat = !payload.roster.pending_retreat;
         const auto bytes = require(net::encode_galactic_setup(retreat));
-        expect(bytes.size() == proposal.setup.size() && bytes != proposal.setup && bytes[4] == 9, "the retreat flag changes one byte of the same version");
+        expect(bytes.size() == proposal.setup.size() && bytes != proposal.setup && bytes[4] == 10, "the retreat flag changes one byte of the same version");
         expect(require(net::decode_galactic_setup(bytes)).roster.pending_retreat == retreat.roster.pending_retreat, "the retreat rule round trips");
         const auto retreat_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U + 2U;
         auto bad = proposal.setup; bad.at(retreat_offset) = 2;
@@ -1818,6 +1827,278 @@ private:
     eawr::testing::FakeTransport& native_;
 };
 
+// A transport that takes a whole window at once and sends it at the pinned rate, like the online one. One round is 1 ms.
+class QueueingTransport final : public net::MessageTransport {
+public:
+    QueueingTransport(eawr::testing::FakeTransport& native, bool reports) : native_(native), reports_(reports) {}
+    eawr::core::Result<void> send(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override {
+        queue_.push_back({peer, Bytes(bytes.begin(), bytes.end())}); queued_ += static_cast<double>(bytes.size());
+        return eawr::core::Result<void>::success();
+    }
+    void drain(double ms) {
+        budget_ = queue_.empty() ? 0.0 : budget_ + ms * rate_ / 1000.0;
+        while (!queue_.empty() && budget_ >= static_cast<double>(queue_.front().second.size())) {
+            const auto size = static_cast<double>(queue_.front().second.size());
+            require(native_.send(queue_.front().first, queue_.front().second));
+            budget_ -= size; queued_ -= size; queue_.pop_front();
+        }
+    }
+    std::optional<net::Received> poll() override { return native_.poll(); }
+    net::LinkState link(net::PeerIndex peer) const override { return native_.link(peer); }
+    net::PeerIndex self() const override { return native_.self(); }
+    std::uint32_t peer_count() const override { return native_.peer_count(); }
+    std::optional<net::LinkStats> link_stats(net::PeerIndex) const override {
+        net::LinkStats stats; stats.sample_count = 1;
+        if (reports_) stats.queued_bytes = static_cast<std::uint64_t>(std::max(queued_ - budget_, 0.0));
+        return stats;
+    }
+    net::SendRateReport set_send_rate_limits(net::PeerIndex, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        const auto before = static_cast<std::uint32_t>(rate_);
+        if (min_bps == max_bps) rate_ = min_bps;
+        return {before, static_cast<std::uint32_t>(rate_), 80, true};
+    }
+private:
+    eawr::testing::FakeTransport& native_;
+    bool reports_{};
+    std::deque<std::pair<net::PeerIndex, Bytes>> queue_;
+    double queued_{}, budget_{}, rate_{static_cast<double>(net::save_send_rate_base)};
+};
+
+// #11186: how long a 4 MB save takes over an 80 ms path when the transport queues the window itself.
+std::uint64_t queued_save_ms(bool reports) {
+    const auto fixture = pacing_fixture(64 * net::save_chunk_bytes);
+    const auto restore = [](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    eawr::testing::FakeNetwork network(2);
+    network.emulate({"80ms", {40, 0, 0, 0, 0, 0}, {40, 0, 0, 0, 0, 0}});
+    eawr::testing::FakeTransport native_host(network, 0), guest(network, 1);
+    QueueingTransport host(native_host, reports);
+    net::GalacticCheckpointTransfer send, receive;
+    require(send.select(host, fixture.manifest, fixture.file, restore, 0));
+    std::uint64_t now = 0;
+    while (now < 20'000 && !send.view().agreed && !send.view().refusal) {
+        now += 5; network.round = now;
+        static_cast<void>(send.pump(host, now));
+        host.drain(5.0);
+        while (auto frame = guest.poll()) static_cast<void>(receive.receive(guest, *frame, restore, now));
+        while (auto frame = native_host.poll()) static_cast<void>(send.receive(host, *frame, restore, now));
+        static_cast<void>(receive.pump(guest, now));
+    }
+    expect(send.view().agreed && receive.view().restored, "the queued save arrives whole");
+    return now;
+}
+void checkpoint_transfer_times_departures() {
+    const auto timed = queued_save_ms(true), blind = queued_save_ms(false);
+    std::cout << "4 MB save, 80 ms path, queueing transport: " << timed << " ms with the queue report, " << blind << " ms without\n";
+    expect(timed <= 5000, "the save's rate rises when the transport reports its queue");
+    expect(blind >= 7000, "control: without the report the save stays at its 512 KiB/s start");
+}
+
+// One uplink of a busy PC, with the online library's timing: its queue leaves in packets at the pinned rate and shares one FIFO uplink
+// with the game's packets to another player (200 bytes every 33 ms). The other machine acknowledges every 50 ms whatever its game
+// does; the ping leaves that delay out and is the mean of the two best of three samples 100 ms apart. step() is 1 ms.
+struct Uplink {
+    const char* name{};
+    double mbit{};
+    std::uint64_t one_way_ms{};
+    std::uint64_t drop_at_ms{};        // the uplink changes to `drop_mbit` at this time (0: never)
+    double drop_mbit{};
+};
+class SharedUplink final : public net::MessageTransport {
+public:
+    SharedUplink(eawr::testing::FakeTransport& native, const Uplink& uplink) : native_(native), uplink_(uplink) {
+        const auto ping = static_cast<std::uint32_t>(2 * uplink.one_way_ms); samples_ = {ping, ping, ping};
+    }
+    eawr::core::Result<void> send(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override {
+        held_.push_back({peer, Bytes(bytes.begin(), bytes.end())}); held_bytes_ += bytes.size();
+        return eawr::core::Result<void>::success();
+    }
+    void step(std::uint64_t now) {
+        const double line = (uplink_.drop_at_ms && now >= uplink_.drop_at_ms ? uplink_.drop_mbit : uplink_.mbit) * 125.0;
+        if (now % 33 == 0) fifo_.push_back({200.0 + header, now, true, false, 0});
+        pace_ = held_.empty() ? 0.0 : pace_ + rate_ / 1000.0;
+        while (!held_.empty()) {
+            const auto size = std::min<std::size_t>(1200, held_.front().second.size() - offset_);
+            if (pace_ < static_cast<double>(size)) break;
+            pace_ -= static_cast<double>(size); offset_ += size; held_bytes_ -= size; left_ += size;
+            const bool last = offset_ == held_.front().second.size();
+            fifo_.push_back({static_cast<double>(size) + header, now, false, last, left_});
+            if (last) { crossing_.push_back(std::move(held_.front())); held_.pop_front(); offset_ = 0; }
+        }
+        line_ += line;
+        while (!fifo_.empty() && line_ >= fifo_.front().size) {
+            const auto packet = fifo_.front(); fifo_.pop_front(); line_ -= packet.size;
+            if (packet.game) { worst_game_delay = std::max(worst_game_delay, now - packet.queued); continue; }
+            arrived_ = packet.end; wait_ = now - packet.queued;
+            if (packet.last) { require(native_.send(crossing_.front().first, crossing_.front().second)); crossing_.pop_front(); }
+        }
+        if (fifo_.empty()) line_ = 0.0;   // a line saves nothing up while it is idle
+        if (now % 50 == 0 && arrived_ != reported_ && (now < silent_from || now >= silent_to)) {
+            reported_ = arrived_;
+            acks_.push_back({now + 2 * uplink_.one_way_ms, arrived_, static_cast<std::uint32_t>(2 * uplink_.one_way_ms + wait_)});
+        }
+        while (!acks_.empty() && acks_.front().due <= now) {
+            const auto ack = acks_.front(); acks_.pop_front(); delivered_ = ack.end;
+            if (ack.ping > 2000) continue;   // the library throws such a sample away
+            if (now < next_sample_) { samples_[0] = std::min(samples_[0], ack.ping); continue; }
+            samples_ = {ack.ping, samples_[0], samples_[1]}; next_sample_ = now + 100;
+        }
+    }
+    std::optional<net::Received> poll() override { return native_.poll(); }
+    net::LinkState link(net::PeerIndex peer) const override { return native_.link(peer); }
+    net::PeerIndex self() const override { return native_.self(); }
+    std::uint32_t peer_count() const override { return native_.peer_count(); }
+    std::optional<net::LinkStats> link_stats(net::PeerIndex) const override {
+        net::LinkStats stats; stats.sample_count = 1; stats.queued_bytes = held_bytes_;
+        const auto ping = (samples_[0] + samples_[1] + samples_[2] - *std::max_element(samples_.begin(), samples_.end())) / 2;
+        stats.network = net::LinkStats::Network{delivered_, left_ - delivered_, ping};
+        return stats;
+    }
+    net::SendRateReport set_send_rate_limits(net::PeerIndex, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        const auto before = static_cast<std::uint32_t>(rate_);
+        if (min_bps == max_bps) { rate_ = min_bps; lowest_rate = std::min(lowest_rate, min_bps); }
+        lowest_bound = min_bps; highest_bound = max_bps;
+        return {before, static_cast<std::uint32_t>(rate_), static_cast<std::int32_t>(2 * uplink_.one_way_ms), true};
+    }
+    std::uint64_t worst_game_delay{};
+    std::uint32_t lowest_rate{std::numeric_limits<std::uint32_t>::max()}, lowest_bound{}, highest_bound{};
+    std::uint64_t silent_from{}, silent_to{};   // the other machine acknowledges nothing in this time
+private:
+    static constexpr double header = 48.0;
+    struct Packet { double size{}; std::uint64_t queued{}; bool game{}, last{}; std::uint64_t end{}; };
+    struct Ack { std::uint64_t due{}, end{}; std::uint32_t ping{}; };
+    eawr::testing::FakeTransport& native_;
+    Uplink uplink_;
+    std::deque<std::pair<net::PeerIndex, Bytes>> held_, crossing_;
+    std::deque<Packet> fifo_;
+    std::deque<Ack> acks_;
+    std::array<std::uint32_t, 3> samples_{};
+    std::uint64_t held_bytes_{}, left_{}, arrived_{}, reported_{}, delivered_{}, wait_{}, next_sample_{};
+    std::size_t offset_{};
+    double pace_{}, line_{}, rate_{static_cast<double>(net::save_send_rate_base)};
+};
+
+struct MatchRun { std::uint64_t ms{}, game_delay{}; std::uint32_t lowest_rate{}; };
+// A checkpoint into a running match. Each side services the transfer only once per its own gap, and the source pauses for 4 s right
+// after the first chunks left, as measured with a big mod (#11982).
+MatchRun match_transfer(const Uplink& uplink, std::size_t byte_count, std::uint64_t source_gap, std::uint64_t returner_gap) {
+    auto cohort = peers_of(2);
+    const auto offer = make_offer(*cohort[0], two_sides());
+    const auto file = std::make_shared<const Bytes>(byte_count, std::uint8_t{29});
+    net::SaveManifest manifest; manifest.epoch = 1; manifest.byte_length = file->size(); manifest.peers = {0, 1}; manifest.offer = offer;
+    net::RecoveryTransferIdentity identity;
+    identity.source = offer.seats[0].seat; identity.target = offer.seats[1].seat;
+    identity.proof[0] = eawr::core::sha256(*file); identity.proof[1].fill(7); identity.proof[2].fill(9);
+    identity.proof[3] = eawr::core::sha256(require(net::encode_setup_offer(offer)));
+    manifest.recovery = identity;
+    const auto restore = [](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    const auto rebuilt = [](const auto&, std::shared_ptr<const Bytes>) { return eawr::core::Result<bool>::success(true); };
+    eawr::testing::FakeNetwork network(2);
+    network.emulate({uplink.name, {uplink.one_way_ms, 0, 0, 0, 0, 0}, {uplink.one_way_ms, 0, 0, 0, 0, 0}});
+    eawr::testing::FakeTransport native_source(network, 0), returner(network, 1);
+    SharedUplink source(native_source, uplink);
+    net::GalacticCheckpointTransfer send(true), receive(true);
+    require(send.select(source, manifest, file, restore, 0));
+    std::uint64_t now = 0;
+    while (now < 600'000 && !send.view().agreed && !send.view().refusal) {
+        network.round = ++now;
+        if (now % returner_gap == 0) {
+            while (auto frame = returner.poll()) static_cast<void>(receive.receive_recovery(returner, *frame, rebuilt, now));
+            static_cast<void>(receive.pump(returner, now));
+        }
+        if (now % source_gap == 0 && (now == source_gap || now > 4000)) {
+            while (auto frame = native_source.poll()) static_cast<void>(send.receive(source, *frame, restore, now));
+            static_cast<void>(send.pump(source, now));
+        }
+        source.step(now);
+    }
+    const bool whole = send.view().agreed && receive.view().restored;
+    std::cout << "checkpoint into a match, " << uplink.name << ", serviced every " << source_gap << '/' << returner_gap << " ms: "
+              << byte_count / 1'000'000 << " MB in " << now << " ms" << (whole ? "" : " (NOT WHOLE)") << ", worst game packet delay "
+              << source.worst_game_delay << " ms, lowest rate " << source.lowest_rate << '\n';
+    return {whole ? now : 600'000, source.worst_game_delay, source.lowest_rate};
+}
+// #11982: the pacer took the source's own gaps and pauses for a slow link, and 87 MB crawled over a free one for ten minutes.
+void match_transfer_uses_a_free_link() {
+    const Uplink free{"1 Gbit 2 ms", 1000.0, 1};
+    struct Case { std::uint64_t source_gap, returner_gap, limit_ms; };
+    std::vector<std::string> slow;
+    for (const auto& c : {Case{33, 33, 45'000}, Case{150, 33, 70'000}, Case{190, 5, 75'000}, Case{300, 100, 100'000}})
+        if (match_transfer(free, 86'938'640, c.source_gap, c.returner_gap).ms > c.limit_ms)
+            slow.push_back(std::to_string(c.source_gap) + " ms");
+    std::string note; for (const auto& gap : slow) note += " " + gap;
+    expect(slow.empty(), "a source that services the transfer rarely still uses a free link; too slow at" + note);
+    expect(match_transfer(free, 20'000'000, 33, 3000).lowest_rate >= net::match_send_rate_start,
+        "slow replies of a busy returner never lower the rate of a free link");
+}
+// The other players' packets on the source's uplink: at most 40 ms extra from 5 Mbit up (agreed 12-24), and hardly more at 2 Mbit
+// thanks to the low start. An uplink that drops under a transfer at full speed costs one hitch: there it stays under the 2.2 s and
+// more that main's rules gave for the rest of the transfer.
+void match_transfer_leaves_room_for_the_game() {
+    std::string over, lowered;
+    for (const auto& uplink : {Uplink{"5 Mbit 20 ms", 5.0, 10}, Uplink{"5 Mbit 80 ms", 5.0, 40}, Uplink{"10 Mbit 45 ms", 10.0, 22},
+             Uplink{"20 Mbit 80 ms", 20.0, 40}, Uplink{"50 Mbit 40 ms", 50.0, 20}})
+        for (const auto& [source_gap, returner_gap] : {std::pair<std::uint64_t, std::uint64_t>{33, 33}, {190, 5}})
+        {
+            // 87 MB: long enough to get up to the speed of the link.
+            const auto run = match_transfer(uplink, uplink.mbit == 20.0 ? 86'938'640 : 12'000'000, source_gap, returner_gap);
+            const auto label = std::string(" ") + uplink.name + "/" + std::to_string(source_gap) + " ms";
+            if (run.game_delay > 40) over += label;
+            if (uplink.mbit >= 10.0 && run.lowest_rate < net::match_send_rate_start) lowered += label;
+        }
+    expect(over.empty(), "game packets wait at most 40 ms behind a transfer into the match; over it:" + over);
+    expect(lowered.empty(), "the source's own pause and gaps never lower the rate under its start on a faster uplink; lowered:" + lowered);
+    for (const std::uint64_t source_gap : {std::uint64_t{33}, std::uint64_t{190}}) {
+        expect(match_transfer({"2 Mbit 80 ms", 2.0, 40}, 6'000'000, source_gap, 33).game_delay <= 100, "a transfer into the match is hardly noticed on a 2 Mbit uplink");
+        expect(match_transfer({"20 to 3 Mbit", 20.0, 40, 8000, 3.0}, 12'000'000, source_gap, 33).game_delay <= 400, "an uplink that drops early costs a short hitch");
+        expect(match_transfer({"20 to 3 Mbit late", 20.0, 40, 25'000, 3.0}, 60'000'000, source_gap, 33).game_delay <= 2000, "an uplink that drops at full speed is not worse than before");
+    }
+}
+// The link gets its own bounds back when the returner holds the file, and nothing may pin it again while the returner restores: here
+// the other machine stays silent for 3 s in that time, with one small message on the way.
+void match_transfer_never_pins_a_finished_link() {
+    auto cohort = peers_of(2);
+    const auto offer = make_offer(*cohort[0], two_sides());
+    const auto file = std::make_shared<const Bytes>(2'000'000, std::uint8_t{29});
+    net::SaveManifest manifest; manifest.epoch = 1; manifest.byte_length = file->size(); manifest.peers = {0, 1}; manifest.offer = offer;
+    net::RecoveryTransferIdentity identity;
+    identity.source = offer.seats[0].seat; identity.target = offer.seats[1].seat;
+    identity.proof[0] = eawr::core::sha256(*file); identity.proof[1].fill(7); identity.proof[2].fill(9);
+    identity.proof[3] = eawr::core::sha256(require(net::encode_setup_offer(offer)));
+    manifest.recovery = identity;
+    const auto restore = [](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    const Uplink uplink{"50 Mbit 40 ms", 50.0, 20};
+    eawr::testing::FakeNetwork network(2);
+    network.emulate({uplink.name, {uplink.one_way_ms, 0, 0, 0, 0, 0}, {uplink.one_way_ms, 0, 0, 0, 0, 0}});
+    eawr::testing::FakeTransport native_source(network, 0), returner(network, 1);
+    SharedUplink source(native_source, uplink);
+    net::GalacticCheckpointTransfer send(true), receive(true);
+    require(send.select(source, manifest, file, restore, 0));
+    const auto released = [&] { return source.lowest_bound == net::save_send_rate_base && source.highest_bound == net::save_send_rate_release_max; };
+    const Bytes small{17, 31, 47};
+    std::uint64_t now = 0, whole_at = 0;
+    bool pinned_again = false;
+    while (now < 60'000 && !send.view().agreed && !send.view().refusal) {
+        network.round = ++now;
+        const auto rebuilt = [&](const auto&, std::shared_ptr<const Bytes>) { return eawr::core::Result<bool>::success(whole_at && now >= whole_at + 20'000); };
+        if (now % 33 == 0) {
+            while (auto frame = returner.poll()) if (net::GalacticCheckpointTransfer::handles(frame->frame))
+                static_cast<void>(receive.receive_recovery(returner, *frame, rebuilt, now));
+            static_cast<void>(receive.pump(returner, now));
+            while (auto frame = native_source.poll()) static_cast<void>(send.receive(source, *frame, restore, now));
+            static_cast<void>(send.pump(source, now));
+        }
+        if (!whole_at && send.view().timed_chunks && send.view().last_chunk_ms > send.view().first_chunk_ms && released()) {
+            whole_at = now; source.silent_from = now + 5000; source.silent_to = now + 8000;
+        }
+        if (whole_at && now == whole_at + 5000) require(source.send(1, small));
+        if (whole_at && !released()) pinned_again = true;
+        source.step(now);
+    }
+    expect(whole_at != 0 && send.view().agreed && receive.view().restored, "the returner restores after the silence");
+    expect(!pinned_again && released(), "the link stays released while the returner restores and after it");
+    std::cout << "link released at " << whole_at << " ms, agreed at " << now << " ms\n";
+}
+
 // #11139: the worker pins links through a transport that lives only as long as its thread. Stopping mid-transfer (leaving the
 // lobby) must release them before stop() returns, and a later new room must not touch that transport again.
 void checkpoint_worker_stop_releases_rate() {
@@ -2349,9 +2630,65 @@ void recovery_transfer_contracts() {
     }
 }
 
-// #11139: one save transfer between two real processes through gns_wan_processes.py's WAN shaper (--save-bytes), through the
+// #9004: one side of a room made of two-peer GNS connections, so each guest's path can cross its own proxy socket. The host (seat
+// 0) holds one connection per guest; a guest holds its connection to the host.
+class RoomOfPairs final : public net::MessageTransport {
+public:
+    RoomOfPairs(net::PeerIndex self, std::uint32_t peers, std::vector<std::unique_ptr<net::GnsTransport>> pairs)
+        : self_(self), peers_(peers), pairs_(std::move(pairs)) {}
+    eawr::core::Result<void> send(net::PeerIndex to, std::span<const std::uint8_t> frame) override {
+        const auto* pair = at(to);
+        if (!pair) throw std::runtime_error("no connection to this seat");
+        return (*pair)->send(remote(), frame);
+    }
+    std::optional<net::Received> poll() override {
+        for (std::size_t i = 0; i < pairs_.size(); ++i) {
+            const auto served = next_++ % pairs_.size();
+            if (auto frame = pairs_[served]->poll()) {
+                frame->from = self_ == 0 ? static_cast<net::PeerIndex>(served + 1) : net::PeerIndex{0};
+                return frame;
+            }
+        }
+        return {};
+    }
+    net::LinkState link(net::PeerIndex peer) const override {
+        const auto* pair = at(peer);
+        return pair ? (*pair)->link(remote()) : net::LinkState::closed;
+    }
+    net::PeerIndex self() const override { return self_; }
+    std::uint32_t peer_count() const override { return peers_; }
+    std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override {
+        const auto* pair = at(peer);
+        return pair ? (*pair)->link_stats(remote()) : std::nullopt;
+    }
+    net::SendRateReport set_send_rate_floor(net::PeerIndex peer, std::uint32_t floor) override {
+        const auto* pair = at(peer);
+        return pair ? (*pair)->set_send_rate_floor(remote(), floor) : net::SendRateReport{};
+    }
+    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        const auto* pair = at(peer);
+        return pair ? (*pair)->set_send_rate_limits(remote(), min_bps, max_bps) : net::SendRateReport{};
+    }
+    std::size_t queued_received(net::PeerIndex peer) const override {
+        const auto* pair = at(peer);
+        return pair ? (*pair)->queued_received(remote()) : 0;
+    }
+private:
+    [[nodiscard]] net::PeerIndex remote() const { return self_ == 0 ? net::PeerIndex{1} : net::PeerIndex{0}; } // in the pair's own numbering
+    [[nodiscard]] const std::unique_ptr<net::GnsTransport>* at(net::PeerIndex peer) const {
+        const std::size_t index = self_ == 0 ? static_cast<std::size_t>(peer) - 1 : peer;
+        return peer != self_ && index < pairs_.size() ? &pairs_[index] : nullptr;
+    }
+    net::PeerIndex self_{};
+    std::uint32_t peers_{};
+    std::vector<std::unique_ptr<net::GnsTransport>> pairs_;
+    std::size_t next_{};
+};
+
+// #11139: one save transfer between real processes through gns_wan_processes.py's WAN shaper (--save-bytes), through the
 // same worker the lobby uses. The host prints the pacer's first-chunk trace (controlled=yes/no, ping_ms) and the elapsed time.
-int wan_save_peer(bool host_side, std::uint16_t port, std::size_t byte_count) {
+// `seat` is a guest's own seat, 1 to `guests`; the host listens on one port per guest.
+int wan_save_peer(bool host_side, std::uint16_t port, std::size_t byte_count, net::PeerIndex seat = 1, std::uint32_t guests = 1) {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
     // Incompressible-looking but deterministic bytes: both processes derive the same file.
@@ -2366,14 +2703,36 @@ int wan_save_peer(bool host_side, std::uint16_t port, std::size_t byte_count) {
         fixture.manifest.byte_length = fixture.file->size();
         fixture.manifest.offer.setup = require(net::encode_galactic_setup(payload));
     }
+    if (guests > 1) {
+        auto roster = coop_eight();
+        roster.seats.erase(roster.seats.begin() + guests + 1, roster.seats.begin() + 8); // the host and the guests stay, and the AI seats
+        auto payload = require(net::decode_galactic_setup(fixture.manifest.offer.setup));
+        fixture.manifest.offer = make_offer(*peers_of(1)[0], roster);
+        payload.roster = require(net::decode_galactic_setup(fixture.manifest.offer.setup)).roster;
+        payload.state_digest = payload.roster.tick_zero;
+        fixture.manifest.offer.setup = require(net::encode_galactic_setup(payload));
+        fixture.manifest.peers.clear();
+        for (std::uint32_t peer = 0; peer <= guests; ++peer) fixture.manifest.peers.push_back(static_cast<net::PeerIndex>(peer));
+    }
     net::GnsOptions options; options.build_identity = "wan-save";
     options.timeout = 60s; options.handshake_timeout = 60s;
-    auto transport = host_side ? require(net::GnsTransport::host("127.0.0.1", port, options))
-                               : require(net::GnsTransport::connect("127.0.0.1", port, options));
-    if (host_side) std::cout << "PORT " << transport->port() << std::endl;
-    const auto remote = host_side ? 1U : 0U;
+    std::vector<std::unique_ptr<net::GnsTransport>> pairs;
+    for (std::uint32_t i = 0; i < (host_side ? guests : 1U); ++i)
+        pairs.push_back(host_side ? require(net::GnsTransport::host("127.0.0.1", port, options))
+                                  : require(net::GnsTransport::connect("127.0.0.1", port, options)));
+    if (host_side) {
+        std::cout << "PORT";
+        for (const auto& pair : pairs) std::cout << ' ' << pair->port();
+        std::cout << std::endl;
+    }
+    const auto transport = std::make_unique<RoomOfPairs>(host_side ? net::PeerIndex{0} : seat, guests + 1, std::move(pairs));
+    const auto all_open = [&] {
+        for (std::uint32_t peer = host_side ? 1U : 0U; peer <= (host_side ? guests : 0U); ++peer)
+            if (transport->link(static_cast<net::PeerIndex>(peer)) != net::LinkState::open) return false;
+        return true;
+    };
     const auto connected = Clock::now() + 60s;
-    while (transport->link(remote) != net::LinkState::open) {
+    while (!all_open()) {
         static_cast<void>(transport->poll());
         if (Clock::now() > connected) throw std::runtime_error("wan-save handshake deadline");
         std::this_thread::sleep_for(1ms);
@@ -2410,9 +2769,11 @@ int wan_save_peer(bool host_side, std::uint16_t port, std::size_t byte_count) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 5 && std::string_view(argv[1]) == "--wan-save") {
+        if ((argc == 5 || argc == 7) && std::string_view(argv[1]) == "--wan-save") { // [seat, number of guests]
             if (!net::GnsTransport::available()) { std::cout << "GNS disabled\n"; return 77; }
-            return wan_save_peer(std::string_view(argv[2]) == "host", static_cast<std::uint16_t>(std::stoul(argv[3])), std::stoull(argv[4]));
+            return wan_save_peer(std::string_view(argv[2]) == "host", static_cast<std::uint16_t>(std::stoul(argv[3])), std::stoull(argv[4]),
+                argc == 7 ? static_cast<net::PeerIndex>(std::stoul(argv[5])) : net::PeerIndex{1},
+                argc == 7 ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 1U);
         }
         if (argc == 4 && std::string_view(argv[1]) == "--disk-checkpoint") { checkpoint_transfer_disk(argv[2], argv[3]); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--large-checkpoint") { checkpoint_transfer_large(); return 0; }
@@ -2425,6 +2786,10 @@ int main(int argc, char** argv) {
             if (!net::GnsTransport::available()) return 77;
             checkpoint_transfer_threaded(true); return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--match-transfer") {
+            match_transfer_never_pins_a_finished_link(); match_transfer_uses_a_free_link(); match_transfer_leaves_room_for_the_game();
+            std::cout << "match transfer contracts passed\n"; return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--checkpoint-worker") {
             checkpoint_transfer_threaded(false);
             for (unsigned mutation = 0; mutation < 3; ++mutation) checkpoint_worker_restart(mutation);
@@ -2432,7 +2797,7 @@ int main(int argc, char** argv) {
             checkpoint_worker_new_room(false); checkpoint_worker_new_room(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_transfer_new_room_epochs(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_worker_stop_releases_rate(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_transfer_new_room_epochs(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_times_departures(); checkpoint_worker_stop_releases_rate(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

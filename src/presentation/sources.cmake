@@ -9,6 +9,8 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/console/debug_ids.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/keys.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/session.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shader_bone_palette.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shader_object_space.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_material.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_material_activation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_material_route.cpp"
@@ -18,16 +20,18 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/shader_activation_snapshot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/effect_source.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/effect_activation.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/shader_stage/source.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_techniques.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_states.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_runtime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_lowering.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/session.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shader_stage/registers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/scan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/translate.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/reflection.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_stage/wire.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shader_stage/helper_protocol.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shader_stage/helper_client.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_bindings.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_pause.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/animation/animation.cpp"
@@ -47,7 +51,10 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/camera/retreat_camera.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/camera/story_cinematic.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fog/fog.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lighting/cloud_layer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lighting/effect_inputs.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lighting/distance_fog.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lighting/effect_fog.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lighting/lighting.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lighting/scene_bloom.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lighting/wind.cpp"
@@ -63,6 +70,7 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/particles/render_stream.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/particles/effect_registry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/particles/hero_glow.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/particles/still_cloud.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space/debris.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space/environment_scene.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space/fog_field.cpp"
@@ -79,6 +87,9 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/terrain/terrain.cpp"
 )
 
+# shader_stage/source.cpp hands an effect's source text to the translator library. The game never does (SAC-22), so it is not in
+# the game's list: only the tests link it.
 set(EAWR_PRESENTATION_ROOT_ONLY_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/shader_stage/source.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/animation/shot_readiness.cpp"
 )

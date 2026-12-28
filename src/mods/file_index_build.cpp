@@ -3,6 +3,7 @@
 #include "eawr/mods/steam/paths.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/platform/native_read.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <tuple>
 
 namespace eawr::mods {
 namespace {
@@ -297,8 +299,117 @@ std::optional<std::set<std::string>> listed_files(const std::string_view list, c
     return names;
 }
 
-std::vector<std::byte> read_copy(const FileCandidate& copy, const std::vector<std::string>& containers) {
+// Text of a patch or a mod file as valid UTF-8 of a bounded length; a byte that is none or a control character becomes '?'.
+std::string readable(const std::string_view text) {
+    constexpr std::size_t longest = 300;
+    std::string out;
+    for (std::size_t at = 0; at < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        const std::size_t length = lead < 0x80 ? 1 : lead >= 0xc2 && lead < 0xe0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead < 0xf5 ? 4 : 0;
+        bool good = length != 0 && at + length <= text.size();
+        for (std::size_t i = 1; good && i < length; ++i) good = (static_cast<unsigned char>(text[at + i]) & 0xc0) == 0x80;
+        if (good && length > 2) { // no overlong forms, surrogates or values past the last code point
+            const auto next = static_cast<unsigned char>(text[at + 1]);
+            good = !(lead == 0xe0 && next < 0xa0) && !(lead == 0xed && next > 0x9f) && !(lead == 0xf0 && next < 0x90) && !(lead == 0xf4 && next > 0x8f);
+        }
+        if (out.size() + (good ? length : 1) > longest) return out + "...";
+        if (good && lead >= 0x20) out += text.substr(at, length);
+        else out += '?';
+        at += good ? length : 1;
+    }
+    return out;
+}
+
+// The changes of one patched copy that the views show. All its features share the room, and what would be missed most comes
+// first: one change for every feature that lost a value to them, then the others that took over a value, then the rest.
+void keep_edits(PatchedCopy& patched, const std::string& path, const std::vector<const vfs::PatchFeature*>& features) {
+    constexpr std::size_t kept_edits = 200, kept_takes = 400;
+    struct Candidate { std::size_t rank{}, feature{}; const vfs::PatchEdit* edit{}; };
+    std::vector<Candidate> all;
+    std::set<std::pair<std::size_t, std::string>> met;
+    for (std::size_t i = 0; i < features.size(); ++i) {
+        for (const auto& edit : features[i]->edits) {
+            if (edit.path != path) continue;
+            ++patched.features[i].changes;
+            std::size_t rank = edit.replaces.empty() ? 2 : 1;
+            for (const auto& take : edit.replaces) if (met.emplace(i, take.feature).second) rank = 0;
+            all.push_back({rank, i, &edit});
+        }
+    }
+    const auto by_rank = [](const Candidate& a, const Candidate& b) { return a.rank < b.rank; };
+    std::stable_sort(all.begin(), all.end(), by_rank);
+    if (all.size() > kept_edits) all.resize(kept_edits);
+    std::sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
+        return std::tuple(a.edit->replaces.empty(), a.feature, a.edit) < std::tuple(b.edit->replaces.empty(), b.feature, b.edit);
+    });
+    std::size_t takes = 0;
+    for (const auto& [rank, feature, edit] : all) {
+        FileEdit shown{edit->action, readable(edit->place), readable(edit->before), readable(edit->after), {}};
+        for (const auto& take : edit->replaces) {
+            if (rank != 0 && !shown.replaces.empty() && takes >= kept_takes) break;
+            ++takes;
+            const auto colon = take.feature.rfind(':'); // a feature's name holds none
+            shown.replaces.push_back({take.feature.substr(0, colon), take.feature.substr(colon + 1), readable(take.before)});
+        }
+        patched.features[feature].edits.push_back(std::move(shown));
+    }
+}
+
+// Puts what the submod patches make of the files beside the files themselves.
+void add_patched_copies(FileIndex& index, const std::span<const vfs::PatchFeature> features) {
+    constexpr std::size_t kept_texts = 64U * 1024U * 1024U; // of all files together; the rest is listed without its text
+    std::map<std::string, std::size_t> rank; // 0 is the strongest
+    for (std::size_t i = 0; i < index.layers.size(); ++i) rank.emplace(index.layers[i].key, i);
+    std::size_t kept = 0;
+    std::map<FileRow*, std::map<std::string, std::vector<const vfs::PatchFeature*>>> edits; // file -> submod -> its features, as in `patched`
+    for (const auto& feature : features) {
+        const auto own = rank.find(feature.layer_id);
+        if (feature.state != vfs::PatchState::applied || own == rank.end()) continue;
+        for (const auto& path : feature.files) {
+            const auto row = std::lower_bound(index.rows.begin(), index.rows.end(), path,
+                [](const FileRow& entry, const std::string& value) { return entry.path < value; });
+            if (row == index.rows.end() || row->path != path) continue;
+            // As the merge does: the first copy that is not a stronger mod's (SMP-04).
+            const auto base = std::find_if(row->candidates.begin(), row->candidates.end(), [&](const FileCandidate& copy) {
+                const auto place = rank.find(copy.layer);
+                return place != rank.end() && place->second >= own->second;
+            });
+            if (base == row->candidates.end()) continue;
+            auto patched = std::find_if(row->patched.begin(), row->patched.end(),
+                [&](const PatchedCopy& copy) { return copy.copy.layer == feature.layer_id; });
+            if (patched == row->patched.end()) { // the features come weakest layer first
+                PatchedCopy made;
+                made.base = static_cast<std::size_t>(base - row->candidates.begin());
+                made.copy = FileCandidate{feature.layer_id, "patched", feature.layer_id + ":patched:" + path, 0, {}};
+                made.copy.name = base->name;
+                patched = row->patched.insert(row->patched.begin(), std::move(made));
+            }
+            if (const auto text = feature.merged.find(path); text != feature.merged.end()) {
+                const auto& bytes = *text->second;
+                patched->copy.size = bytes.size();
+                patched->copy.sha256 = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+                if (bytes.size() <= kept_texts - kept) {
+                    kept += bytes.size();
+                    index.merged.push_back(bytes);
+                    patched->copy.offset = index.merged.size();
+                }
+            }
+            patched->features.push_back({feature.name, 0, {}});
+            edits[&*row][feature.layer_id].push_back(&feature);
+        }
+    }
+    for (auto& [row, layers] : edits)
+        for (auto& patched : row->patched) keep_edits(patched, row->path, layers.at(patched.copy.layer));
+}
+
+std::vector<std::byte> read_copy(const FileCandidate& copy, const FileIndex& index) {
     constexpr std::uint64_t list_limit = 16ULL * 1024 * 1024;
+    if (copy.origin == "patched") {
+        if (!copy.offset) return {};
+        const auto bytes = std::as_bytes(std::span(index.merged[copy.offset - 1]));
+        return {bytes.begin(), bytes.end()};
+    }
+    const auto& containers = index.containers;
     if (!copy.container || copy.size == 0 || copy.size > list_limit) return {};
     std::vector<std::byte> bytes;
     std::vector<std::byte> buffer(static_cast<std::size_t>(copy.size));
@@ -320,7 +431,7 @@ void mark_unlisted_xml(FileIndex& index) {
     const auto add_winner = [&](const std::string_view list) -> std::optional<std::set<std::string>> {
         const auto* row = find(list);
         if (!row || row->candidates.empty()) return {};
-        auto names = listed_files(list, read_copy(row->candidates.front(), index.containers));
+        auto names = listed_files(list, read_copy(copy_at(*row, view_path(*row).chain.front()), index));
         if (names) read.insert(names->begin(), names->end());
         return names;
     };
@@ -329,9 +440,11 @@ void mark_unlisted_xml(FileIndex& index) {
         const auto winner = add_winner(list);
         if (!winner) continue; // an unreadable list in use decides nothing
         const auto* row = find(list);
-        const auto owner = mounted_copy_row(row->candidates.front());
-        for (std::size_t copy = 1; copy < copy_count(*row); ++copy) {
-            const auto names = listed_files(list, read_copy(copy_at(*row, copy), index.containers));
+        const auto used = view_path(*row).chain.front();
+        const auto owner = copy_row(*row, used);
+        for (std::size_t copy = 0; copy < copy_count(*row); ++copy) {
+            if (copy == used) continue;
+            const auto names = listed_files(list, read_copy(copy_at(*row, copy), index));
             if (!names) continue;
             for (const auto& name : *names)
                 if (!winner->contains(name)) dropped.emplace(name, owner);
@@ -348,7 +461,7 @@ void mark_unlisted_xml(FileIndex& index) {
 core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
     std::span<const vfs::ManifestResolution> chain,
-    FileIndexProgress* progress, const bool defer_unique_sizes) {
+    FileIndexProgress* progress, const bool defer_unique_sizes, const std::span<const vfs::PatchFeature> patches) {
     using Result = core::Result<FileIndex>;
     FileIndex result;
     result.chain_fingerprint = std::move(chain_fingerprint);
@@ -469,6 +582,7 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
         }));
         result.slots.push_back(std::move(slot));
     }
+    add_patched_copies(result, patches);
     mark_unlisted_xml(result);
     summarize_file_index(result);
     return Result::success(std::move(result));

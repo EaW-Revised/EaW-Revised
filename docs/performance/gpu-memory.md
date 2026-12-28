@@ -12,6 +12,11 @@ in bytes) and the renderer's ledger of what it uploaded, by category
 - `uploads`: every creation since the process started; `reuses`: requests served by a
   resident copy instead.
 
+`blocks` compares what the engine uses with what it took from the driver, in bytes: `used` over all its memory, `taken` on
+the card and `taken_system` in main memory. The engine takes memory in blocks of up to 256 MiB, so a few textures more can
+make it take a whole block, and Windows counts that as memory of the process. The three figures are those of the sample
+before, because they are read on the render thread and nothing waits for it. 0: the driver does not tell.
+
 Samples are taken when the setup screen is ready, when a battle starts from it, at
 the battle's first frame, at presented ticks 300, 1800, 18000 and 54000 (10 s, 1,
 10 and 30 minutes), when the battle is released, when the setup screen draws
@@ -61,8 +66,11 @@ render targets, shadow maps, particles and UI.
   and the current `dormant` resource count. Fitting cards have zero admissions and
   evictions. This policy changes presentation only.
   `VideoSettings::texture_mip_drop` stores a project-authored 0..4 detail floor,
-  applied through the existing settings application path. It does not map the
-  retail basic or advanced detail presets; their XML mapping remains separate.
+  applied through the existing settings application path. The detail preset adds
+  its own floor (legacy EAWR-3045): each load reads `TextureMipLevel` of `Default_0..3` from
+  the mounted `GraphicDetails.xml`, the advanced texture value picks the preset
+  and -1 follows the basic detail level (ST-V4). The larger of the two floors is
+  used. A missing value, an evidence run and `--eawr-texture-mip-drop` add none.
 
 - **GM-01: one GPU texture per content.** A texture upload is keyed by two
   independent 64-bit digests of the bytes it hands to the GPU (format, size, mip

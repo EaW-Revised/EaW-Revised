@@ -64,16 +64,18 @@ struct EffectRegistry::LayoutTelemetry final {
 
 struct EffectRegistry::Instance final {
     Instance(EffectHandle id, SystemDefinition definition, const std::uint32_t seed,
-             const std::size_t capacity, std::optional<MeshBinding> mesh_binding)
+             const std::size_t capacity, std::optional<MeshBinding> mesh_binding,
+             const ParticleStorage storage = ParticleStorage::full)
         : handle(id), leave_particles(definition.leave_particles), plans(plan_system(definition)),
-          cpu(std::move(definition), seed, capacity, std::move(mesh_binding)), streams(plans.size()),
-          particle_buckets(plans.size()) {
+          cpu(std::move(definition), seed, capacity, std::move(mesh_binding), storage), streams(plans.size()),
+          particle_buckets(plans.size()), grows(storage == ParticleStorage::needed) {
         bucket_particles = default_stream_bucketing.load(std::memory_order_relaxed) && std::count_if(plans.begin(), plans.end(), [](const auto& plan) {
             return plan.drawable;
         }) > 1;
+        render_active.reserve(plans.size());
         for (std::size_t index = 0; index < plans.size(); ++index) {
             if (!plans[index].drawable) continue;
-            const auto count = cpu.emitter_capacities()[index].reserved;
+            const auto count = cpu.emitter_capacities()[index].stored;
             if (plans[index].sort_particles || plans[index].legacy_slot_order)
                 streams[index].sorted_particles.reserve(count);
             if (bucket_particles) particle_buckets[index].reserve(count);
@@ -81,7 +83,7 @@ struct EffectRegistry::Instance final {
     }
 
     void reserve_geometry(const std::size_t index, const bool rows) {
-        const auto count = cpu.emitter_capacities()[index].reserved;
+        const auto count = cpu.emitter_capacities()[index].stored;
         auto& stream = streams[index];
         if (rows) {
             stream.rows.reserve(count);
@@ -89,6 +91,46 @@ struct EffectRegistry::Instance final {
             stream.vertices.reserve(count * (plans[index].triangles ? 3U : 4U));
             stream.indices.reserve(count * (plans[index].triangles ? 3U : 6U));
         }
+    }
+
+    // Every draw buffer a build can need, before it touches the last frame: the first ones, also for an emitter that has no
+    // particle yet, and with ParticleStorage::needed room for everything alive. The particles can outgrow the first buffers;
+    // these then grow in steps of half as much again, up to the reserve. False when there is no memory. A build after a true
+    // result allocates nothing.
+    [[nodiscard]] bool make_draw_room(const bool heat) noexcept {
+        if (cpu.particles().empty()) return true;
+        try {
+            for (std::size_t index = 0; index < plans.size(); ++index) {
+                auto& resource = resources[index];
+                if (!resource.reserve_on_build || !plans[index].drawable || (!heat && plans[index].phase == DrawPhase::heat)) continue;
+                reserve_geometry(index, resource.rows);
+                resource.reserve_on_build = false;
+            }
+            if (!grows) return true;
+            for (std::size_t index = 0; index < plans.size(); ++index) {
+                const auto& plan = plans[index];
+                const std::size_t alive = cpu.emitter_live(index), limit = cpu.emitter_capacities()[index].reserved;
+                if (alive == 0 || !plan.drawable || (!heat && plan.phase == DrawPhase::heat)) continue;
+                const auto room = [&](auto& values, const std::size_t each) {
+                    if (alive * each > values.capacity())
+                        values.reserve(std::max(alive * each, std::min(values.capacity() + values.capacity() / 2, limit * each)));
+                };
+                auto& stream = streams[index];
+                if (plan.sort_particles || plan.legacy_slot_order) room(stream.sorted_particles, 1U);
+                if (bucket_particles) room(particle_buckets[index], 1U);
+                if (resources[index].rows) {
+                    room(stream.rows, 1U);
+                } else {
+                    room(stream.vertices, plan.triangles ? 3U : 4U);
+                    room(stream.indices, plan.triangles ? 3U : 6U);
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::length_error&) {
+            return false;
+        }
+        return true;
     }
 
     EffectHandle handle{};
@@ -116,6 +158,8 @@ struct EffectRegistry::Instance final {
     // Disjoint instance-local scratch: one scan replaces one full-system scan
     // per drawable emitter. Pointers keep particle bits and input order intact.
     std::vector<std::vector<const Particle*>> particle_buckets;
+    bool grows{};      // ParticleStorage::needed
+    bool kept_frame{}; // no memory for the last build: the streams are those of the last complete one, and the next present builds again
     bool bucket_particles{};
     std::uint64_t bucket_visits{}, stream_visits{};
     float brightness{1.0F};
@@ -123,7 +167,7 @@ struct EffectRegistry::Instance final {
     // produce while nothing below changed (EffectRegistry::set_clean_present_default).
     bool dirty{true};
     bool frame_dirty{};
-    bool skipped{};
+    Kept kept{Kept::no};
     bool frame_known{}, mesh_known{}, dynamic_known{};
     EmitterFrame frame_set{};
 
@@ -135,9 +179,24 @@ struct EffectRegistry::Instance final {
         cpu.set_basis(frame_set.basis);
     }
 
+    // What an owner that only follows the effect's life reads of an update.
+    void report_lifecycle(EffectFrameStats& output) const {
+        output.particles = cpu.particles().size();
+        output.elapsed_seconds = cpu.presentation_time();
+        output.deferred_seconds = accumulated;
+        output.detached = cpu.detached();
+        output.finished = cpu.finished();
+    }
+
     MeshFrame mesh_set{};
     float dynamic_size{}, dynamic_energy{};
     std::uint64_t built_environment{~std::uint64_t{0}};
+    // What the last build saw, for a present where only the camera or the culling frame changed: the bounds of its
+    // particles, the camera of its streams, what of that camera they use, and the backend's resubmit count.
+    ParticleBounds bounds{};
+    CameraFrame built_camera{};
+    CameraUse camera_uses{};
+    std::uint64_t built_resubmits{};
     bool visible{true};
     bool prepared{true};
     bool pending_upload{};
@@ -147,8 +206,10 @@ struct EffectRegistry::Instance final {
     std::optional<PendingGeometry> pending_geometry;
     bool stepped{};
     bool deferred{};
+    std::size_t followed{};  // the linked particles the last put-off update carried along
     bool updated{};
     bool was_rendered{};
+    bool hidden_before{};  // the last step was already one out of view
     bool backend_visible{true};
     bool exhausted{};
     float accumulated{};
@@ -272,11 +333,13 @@ void EffectRegistry::observe_environment(const CameraFrame& camera) {
     const std::uint64_t incomplete = backend_->incomplete_updates();
     const bool retry = incomplete != incomplete_updates_;
     incomplete_updates_ = incomplete;
+    if (retry) ++resubmits_;
     if (!retry && environment_known_ && same_camera(camera, environment_camera_) && same_culling(culling_, environment_culling_)) return;
     environment_known_ = true;
     environment_camera_ = camera;
     environment_culling_ = culling_;
     ++environment_;
+    backend_->observe_camera(camera);
 }
 
 EffectRegistry::FrameUploads::FrameUploads(EffectRegistry& registry, const bool enabled) noexcept
@@ -563,7 +626,7 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
             instance->pending_geometry.reset();
             instance->pending_upload = instance->stepped = instance->deferred = instance->updated = instance->was_rendered = instance->exhausted = false;
             instance->accumulated = 0; instance->render_active.clear();
-            instance->dirty = true; instance->frame_dirty = false; instance->skipped = false;
+            instance->dirty = true; instance->frame_dirty = false; instance->kept = Kept::no;
             instance->frame_known = instance->mesh_known = instance->dynamic_known = false;
             instance->built_environment = ~std::uint64_t{0};
             for (auto& stream : instance->streams) stream.clear();
@@ -790,7 +853,7 @@ core::Result<EffectHandle> EffectRegistry::spawn_impl(
         return core::Result<EffectHandle>::failure(std::move(diagnostic));
     }
     auto instance = std::make_unique<Instance>(next_handle_++, std::move(system), seed,
-        max_particles, std::move(mesh_binding));
+        max_particles, std::move(mesh_binding), storage_);
     static_cast<void>(instance->cpu.set_detail(detail_));
     const auto backend_start=measure_?TimingClock::now():TimingClock::time_point{};
     if(measure_)timings_.spawn_cpu_ms+=std::chrono::duration<double,std::milli>(backend_start-spawn_start).count();
@@ -954,16 +1017,13 @@ core::Result<void> EffectRegistry::present(const EffectHandle handle, const Came
     instance->measured_on_main = true;
     instance->cpu.measure_phases(measure_);
     instance->step_ms = instance->build_ms = 0;
-    bool skipped = false;
+    auto kept = Kept::no;
     { Measure timer(measure_?&instance->build_ms:nullptr);
-      instance->apply_frame();
-      const std::size_t moved = instance->cpu.follow_emitter();
-      if (clean_present_ && moved == 0 && follow_only(*instance)) skipped = true;
-      else build(*instance, camera, nullptr); }
+      kept = keep_present(*instance, camera);
+      if (kept == Kept::no) build(*instance, camera, nullptr); }
     if (measure_) timings_.scalar_build_ms += instance->build_ms;
-    if (skipped) {
-        instance->frame_dirty = false;
-        ++work_.presents_unmoved;
+    if (kept != Kept::no) {
+        finish_kept(*instance, kept);
         return core::Result<void>::success();
     }
     upload(*instance, false, false);
@@ -1028,11 +1088,15 @@ core::Result<void> EffectRegistry::advance_batch(const std::span<const EffectHan
             !inputs.intermediate.empty() && inputs.intermediate[index] != 0,
             !inputs.lifecycle_only.empty() && inputs.lifecycle_only[index] != 0);
     }, [this](const std::size_t index) {
-        Instance* const instance = batch_[index];
-        if(measure_){timings_.batch_step_cpu_ms+=instance->step_ms;timings_.batch_build_cpu_ms+=instance->build_ms;}
-        upload(*instance, true, stream_hashes_);
+        commit_step(*batch_[index]);
     });
     return ran;
+}
+
+void EffectRegistry::commit_step(Instance& instance) {
+    if(measure_){timings_.batch_step_cpu_ms+=instance.step_ms;timings_.batch_build_cpu_ms+=instance.build_ms;}
+    if (instance.kept != Kept::no) finish_kept(instance, std::exchange(instance.kept, Kept::no));
+    else upload(instance, true, stream_hashes_);
 }
 
 void EffectRegistry::advance_task(Instance& instance, const float delta, const CameraFrame& camera,
@@ -1046,11 +1110,20 @@ void EffectRegistry::advance_task(Instance& instance, const float delta, const C
     instance.cpu.measure_phases(measure_);
     instance.step_ms=instance.build_ms=0.0;
     { Measure timer(measure_?&instance.step_ms:nullptr); step(instance, delta, slot); }
-    { Measure timer(measure_?&instance.build_ms:nullptr); build(instance, camera, &slot, intermediate, lifecycle_only); }
+    { Measure timer(measure_?&instance.build_ms:nullptr);
+      // PS-38 puts most updates outside the view off. One that carried no linked particle along left everything the last
+      // build saw as it was, so its streams stand as they do in a present where only the camera moved. One that did
+      // still has nothing to draw while the grown outline stays outside the view.
+      if (clean_present_ && lifecycle_only && !intermediate && upload_scopes_ == 0 && instance.deferred
+          && (instance.followed == 0 || !instance.prepared) && keeps_streams(instance, camera)) {
+          instance.kept = Kept::update;
+          instance.report_lifecycle(slot);
+      } else build(instance, camera, &slot, intermediate, lifecycle_only); }
 }
 
 core::Result<bool> EffectRegistry::begin_advance_all(const std::span<const EffectHandle> handles,
-    const std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats) {
+    const std::span<const float> delta_seconds, const CameraFrame& camera, std::vector<EffectFrameStats>& stats,
+    const std::span<const std::uint8_t> lifecycle_only) {
     if (async_.active) {
         core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
             "an asynchronous particle batch is still running", {}, {}, {}, {}};
@@ -1060,6 +1133,12 @@ core::Result<bool> EffectRegistry::begin_advance_all(const std::span<const Effec
     if (delta_seconds.size() != handles.size()) {
         core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
             "the particle batch needs one delta per effect", {}, {}, {}, {}};
+        diagnostics_.push_back(diagnostic);
+        return core::Result<bool>::failure(std::move(diagnostic));
+    }
+    if (!lifecycle_only.empty() && lifecycle_only.size() != handles.size()) {
+        core::Diagnostic diagnostic{std::string(diagnostic_codes::batch), core::Severity::error,
+            "the lifecycle mask needs one entry per effect", {}, {}, {}, {}};
         diagnostics_.push_back(diagnostic);
         return core::Result<bool>::failure(std::move(diagnostic));
     }
@@ -1074,6 +1153,8 @@ core::Result<bool> EffectRegistry::begin_advance_all(const std::span<const Effec
     async_.batch.swap(batch_);
     batch_.clear();
     async_.deltas.assign(delta_seconds.begin(), delta_seconds.end());
+    async_.lifecycle_only.clear();
+    if (!stream_hashes_) async_.lifecycle_only.assign(lifecycle_only.begin(), lifecycle_only.end());
     async_.camera = camera;
     async_.stats = &stats;
     const std::size_t max_tasks = default_slice_cap.load(std::memory_order_relaxed);
@@ -1085,7 +1166,8 @@ core::Result<bool> EffectRegistry::begin_advance_all(const std::span<const Effec
         const std::size_t first = count * slice / async_.tasks;
         const std::size_t last = count * (slice + 1) / async_.tasks;
         for (std::size_t index = first; index < last; ++index) {
-            advance_task(*async_.batch[index], async_.deltas[index], async_.camera, (*async_.stats)[index], false);
+            advance_task(*async_.batch[index], async_.deltas[index], async_.camera, (*async_.stats)[index], false, false,
+                !async_.lifecycle_only.empty() && async_.lifecycle_only[index] != 0);
         }
     };
     if (!executor_->start_async(async_.tasks, async_.job)) {
@@ -1114,10 +1196,7 @@ core::Result<void> EffectRegistry::finish_advance_all() {
         outcome = core::Result<void>::failure(std::move(diagnostic));
     } else {
         // The commit, in handle order, on the calling thread: what the pipelined commit does one by one.
-        for (Instance* const instance : async_.batch) {
-            if(measure_){timings_.batch_step_cpu_ms+=instance->step_ms;timings_.batch_build_cpu_ms+=instance->build_ms;}
-            upload(*instance, true, stream_hashes_);
-        }
+        for (Instance* const instance : async_.batch) commit_step(*instance);
     }
     async_.batch.clear();
     async_.job = nullptr;
@@ -1145,22 +1224,13 @@ core::Result<void> EffectRegistry::present_all(const std::span<const EffectHandl
         instance.cpu.measure_phases(measure_);
         instance.step_ms=instance.build_ms=0.0;
         Measure timer(measure_?&instance.build_ms:nullptr);
-        instance.skipped = false;
-        instance.apply_frame();
-        const std::size_t moved = instance.cpu.follow_emitter();
-        // The frame moved but nothing lives in it: the streams of the last build still stand.
-        if (clean_present_ && moved == 0 && follow_only(instance)) {
-            instance.skipped = true;
-            return;
-        }
-        build(instance, camera, nullptr);
+        instance.kept = keep_present(instance, camera);
+        if (instance.kept == Kept::no) build(instance, camera, nullptr);
     }, [this](const std::size_t index) {
         Instance* const instance = batch_[index];
         if(measure_){timings_.batch_step_cpu_ms+=instance->step_ms;timings_.batch_build_cpu_ms+=instance->build_ms;}
-        if (instance->skipped) {
-            instance->skipped = false;
-            instance->frame_dirty = false;
-            ++work_.presents_unmoved;
+        if (instance->kept != Kept::no) {
+            finish_kept(*instance, std::exchange(instance->kept, Kept::no));
             return;
         }
         upload(*instance, false, false);
@@ -1268,7 +1338,18 @@ void EffectRegistry::begin_measurement(const bool on) noexcept { measure_=on; ti
 
 void EffectRegistry::set_executor(const StepExecutor* const executor) noexcept { executor_ = executor; }
 void EffectRegistry::set_stream_hashes(const bool on) noexcept { stream_hashes_ = on; }
+void EffectRegistry::set_storage(const ParticleStorage storage) noexcept { storage_ = storage; }
+void EffectRegistry::set_spread_hidden_steps(const bool on) noexcept { spread_hidden_steps_ = on; }
 const RegistryWorkCounts& EffectRegistry::work() const noexcept { return work_; }
+
+float EffectRegistry::hidden_step_seconds(const Instance& instance) const noexcept {
+    // PS-38's limit, and with it the three 30 Hz samples a hidden effect takes from one step to the next.
+    constexpr float limit = 0.1F;
+    if (!spread_hidden_steps_ || instance.hidden_before) return limit;
+    // Halfway between samples, so the sum of the deltas may round either way.
+    constexpr std::array<float, 3> first{0.5F / 30.0F, 1.5F / 30.0F, limit};
+    return first[static_cast<std::size_t>(instance.handle % first.size())];
+}
 
 void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectFrameStats& stats) const {
     // Even a zero-delta build can clear frame_dirty. A paused present must still see the new
@@ -1288,12 +1369,14 @@ void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectF
     // PS-38: the first update establishes the transform; thereafter successful
     // submission admits the full saved time, otherwise equality at 0.1 s admits.
     // PS-42: zero delta cannot initialize or consume a generation.
-    if (instance.updated && !instance.was_rendered && instance.accumulated < 0.1F) {
+    const bool hidden = instance.updated && !instance.was_rendered;
+    if (hidden && instance.accumulated < hidden_step_seconds(instance)) {
         instance.deferred = delta_seconds > 0.0F;
-        instance.cpu.follow_emitter();
+        instance.followed = follow(instance);
         return;
     }
     instance.was_rendered = false;
+    instance.hidden_before = hidden;
     if (instance.updated && (instance.accumulated == 0.0F || instance.cpu.finished())) return;
     stats.advance = instance.cpu.advance(instance.accumulated);
     instance.accumulated = 0.0F;
@@ -1307,20 +1390,17 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
     // vector and a second bounds reduction over the finished streams.
     auto* const stats = lifecycle_only ? nullptr : output;
     instance.pending_geometry.reset();
+    instance.kept_frame = false;
     instance.bucket_visits = instance.stream_visits = 0;
     instance.stream_timing = {};
     instance.packing_ms = 0;
     const std::span<const Particle> live = instance.cpu.particles();
     instance.exhausted = instance.cpu.exhausted();
-    const ParticleBounds bounds = particle_bounds(instance.plans, live);
+    const ParticleBounds bounds = instance.bounds = particle_bounds(instance.plans, live);
     instance.visible = intersects(bounds, culling_);
     instance.prepared = !culling_.enabled || (instance.visible && !instance.cpu.finished());
     if (output != nullptr) {
-        output->particles = live.size();
-        output->elapsed_seconds = instance.cpu.presentation_time();
-        output->deferred_seconds = instance.accumulated;
-        output->detached = instance.cpu.detached();
-        output->finished = instance.cpu.finished();
+        instance.report_lifecycle(*output);
         // The next CPU step needs the render-admission bit, even on a frame
         // nobody draws. One guaranteed primitive proves it without sorting or
         // writing any vertices. Ambiguous cases retain the exact full builder.
@@ -1369,7 +1449,14 @@ void EffectRegistry::build_streams(Instance& instance, const CameraFrame& camera
                                    EffectFrameStats* const stats) const {
     const auto live = instance.cpu.particles();
     instance.bucket_visits = instance.stream_visits = 0;
-    if (instance.bucket_particles) {
+    const bool room = instance.make_draw_room(detail_.heat);
+    instance.kept_frame = !room;
+    if (room) {
+        instance.built_camera = camera;
+        instance.camera_uses = {};
+        instance.render_active.clear();
+    } else instance.dirty = true;
+    if (room && instance.bucket_particles) {
         for (auto& bucket : instance.particle_buckets) bucket.clear();
         for (const Particle& particle : live) {
             ++instance.bucket_visits;
@@ -1379,19 +1466,16 @@ void EffectRegistry::build_streams(Instance& instance, const CameraFrame& camera
             instance.particle_buckets[particle.emitter_index].push_back(&particle);
         }
     }
-    instance.render_active.clear();
     for (std::size_t index = 0; index < instance.plans.size(); ++index) {
         VertexStream& stream = instance.streams[index];
-        stream.clear();
+        if (room) stream.clear();
         // PS-34: heat phase admission is independent of the ordinary slot mask.
         const auto& plan = instance.plans[index];
-        if (!live.empty() && plan.drawable && (detail_.heat || plan.phase != DrawPhase::heat)) {
-            auto& resource = instance.resources[index];
-            const bool rows = resource.rows;
-            if (resource.reserve_on_build) {
-                instance.reserve_geometry(index, rows);
-                resource.reserve_on_build = false;
-            }
+        if (room && !live.empty() && plan.drawable && (detail_.heat || plan.phase != DrawPhase::heat)) {
+            const bool rows = instance.resources[index].rows;
+            const CameraUse uses = camera_use(plan, rows);
+            instance.camera_uses.position |= uses.position;
+            instance.camera_uses.axes |= uses.axes;
             auto* const timing = measure_ ? &instance.stream_timing : nullptr;
             if (instance.bucket_particles) {
                 const auto& selected = instance.particle_buckets[index];
@@ -1407,7 +1491,7 @@ void EffectRegistry::build_streams(Instance& instance, const CameraFrame& camera
             }
         }
         if (instance.resources[index].id != 0U && stream.has_geometry()) {
-            instance.render_active.push_back(index);
+            if (room) instance.render_active.push_back(index);
             // Inside a deferred-upload scope only the last build of the frame is committed, so its
             // bytes are packed once at the scope's exit (commit_pending_uploads), not in every pass.
             if (upload_scopes_ == 0) {
@@ -1468,11 +1552,83 @@ bool EffectRegistry::follow_only(const Instance& instance) const noexcept {
         && !instance.pending_upload;
 }
 
+bool EffectRegistry::keeps_streams(Instance& instance, const CameraFrame& camera) const noexcept {
+    if (instance.dirty || instance.pending_upload || instance.built_resubmits != resubmits_) return false;
+    // The particles are those of the last build, so its bounds and its finished state still hold. Outside the view
+    // they may have followed their emitter since; follow() grew the bounds with them.
+    const bool visible = intersects(instance.bounds, culling_);
+    const bool prepared = !culling_.enabled || (visible && !instance.cpu.finished());
+    if (prepared != instance.prepared) return false;
+    if (prepared && !instance.cpu.particles().empty()) {
+        const CameraFrame& built = instance.built_camera;
+        // Every builder refuses a nonfinite camera in its own way, so nothing is claimed about one.
+        const auto known = [](const CameraFrame& frame) { return finite(frame.position) && finite(frame.right) && finite(frame.up); };
+        if (!known(built) || !known(camera) || built.collect_axis_diagnostics != camera.collect_axis_diagnostics
+            || (instance.camera_uses.position && !same_bits(built.position, camera.position))
+            || (instance.camera_uses.axes && !(same_bits(built.right, camera.right) && same_bits(built.up, camera.up)))) return false;
+    }
+    instance.visible = visible;
+    return true;
+}
+
+std::size_t EffectRegistry::follow(Instance& instance) {
+    ParticleBounds grown = instance.bounds;
+    if (!instance.prepared && grown.valid) grown.valid = instance.cpu.grow_for_follow(grown.minimum, grown.maximum);
+    const std::size_t moved = instance.cpu.follow_emitter();
+    // Invalid bounds count as in view (intersects), so an outline that is not known asks for a build.
+    if (moved != 0) instance.bounds = grown;
+    return moved;
+}
+
+EffectRegistry::Kept EffectRegistry::keep_present(Instance& instance, const CameraFrame& camera) const {
+    instance.apply_frame();
+    // An emitter already followed to this very frame would carry its linked particles nowhere.
+    if (clean_present_ && !instance.frame_dirty && instance.cpu.emitter_followed() && keeps_streams(instance, camera))
+        return Kept::camera;
+    const std::size_t moved = follow(instance);
+    if (!clean_present_) return Kept::no;
+    if (moved != 0) return !instance.prepared && keeps_streams(instance, camera) ? Kept::unseen : Kept::no;
+    // The frame moved but nothing lives in it: the streams of the last build still stand.
+    if (follow_only(instance)) return Kept::unmoved;
+    return keeps_streams(instance, camera) ? Kept::camera : Kept::no;
+}
+
+void EffectRegistry::finish_kept(Instance& instance, const Kept kept) {
+    instance.frame_dirty = false;
+    if (kept == Kept::unmoved) {
+        ++work_.presents_unmoved;
+        return;
+    }
+    instance.built_environment = environment_;
+    // The kept streams stay submitted, which admits the next update as handing them over again would.
+    admit_render(instance);
+    if (kept == Kept::update) {
+        ++work_.updates_deferred;
+        ++work_.updates_kept;
+    } else if (kept == Kept::unseen) ++work_.presents_unseen;
+    else ++work_.presents_camera;
+}
+
+void EffectRegistry::admit_render(Instance& instance) noexcept {
+    if (!instance.prepared || instance.render_active.empty()) return;
+    // build_streams records only nonempty uploads, then clears the
+    // geometry of an exhausted system. A hidden present leaves the
+    // previous admission latched until the next step consumes it.
+    if (!instance.exhausted) instance.was_rendered = true;
+    else {
+        for (const auto index : instance.render_active) {
+            if (instance.streams[index].has_geometry()) instance.was_rendered = true;
+        }
+    }
+}
+
 void EffectRegistry::upload(Instance& instance, const bool stepped, const bool hashed) {
     Measure commit_time(measure_?&timings_.commit_ms:nullptr);
     // A pending upload prevents a clean present until the final geometry is committed.
-    instance.dirty = instance.frame_dirty = false;
+    instance.dirty = instance.kept_frame;
+    instance.frame_dirty = false;
     instance.built_environment = environment_;
+    instance.built_resubmits = resubmits_;
     work_.particle_bucket_visits += instance.bucket_visits;
     work_.stream_particle_visits += instance.stream_visits;
     if (measure_) {
@@ -1503,17 +1659,7 @@ void EffectRegistry::upload(Instance& instance, const bool stepped, const bool h
     }
     // Preserve the logical render-admission feedback between catch-up samples.
     // Delaying the backend submission must not change PS-38 CPU update admission.
-    if (instance.prepared && !instance.render_active.empty()) {
-        // build_streams records only nonempty uploads, then clears the
-        // geometry of an exhausted system. A hidden present leaves the
-        // previous admission latched until the next step consumes it.
-        if (!instance.exhausted) instance.was_rendered = true;
-        else {
-            for (const auto index : instance.render_active) {
-                if (instance.streams[index].has_geometry()) instance.was_rendered = true;
-            }
-        }
-    }
+    admit_render(instance);
     if (upload_scopes_ != 0) {
         instance.pending_upload = true;
         return;

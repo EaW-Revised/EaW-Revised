@@ -17,10 +17,15 @@ namespace eawr::presentation::godot_backend {
 
 namespace galactic_view = eawr::viewer::galactic;
 
+campaign::CampaignCustomOptions solo_custom_options(const presentation::ui::CampaignStartRequest::Economy& economy) {
+    using Options = campaign::CampaignCustomOptions;
+    return {economy.credits, economy.starting_tech, economy.maximum_tech, true,
+        economy.always_auto_resolve ? Options::auto_resolve_always : Options::auto_resolve_ask};
+}
+
 bool SoloRequest::same(const SoloRequest& other) const noexcept {
     const bool economy_equal = economy.has_value() == other.economy.has_value()
-        && (!economy || (economy->credits == other.economy->credits && economy->starting_tech == other.economy->starting_tech
-            && economy->maximum_tech == other.economy->maximum_tech));
+        && (!economy || *economy == *other.economy);
     return content == other.content && campaign == other.campaign && difficulty_level == other.difficulty_level && economy_equal
         && seat == other.seat && coop_preview == other.coop_preview && debug_spawn_types == other.debug_spawn_types
         && native_ai == other.native_ai && all_ai == other.all_ai && fixed_run == other.fixed_run
@@ -59,27 +64,27 @@ std::optional<SoloPrepared> prepare_solo_campaign(const SoloRequest& request, co
     const core::gc_load::Scope scope("prep.ahead");
     const auto& filesystem = *request.content->filesystem;
     const auto& catalog = *request.content->catalog;
-    auto tables = data::galactic::load_galactic_data(filesystem, catalog);
-    if (!tables || dropped()) return std::nullopt;
-    auto scene = galactic_view::load_scene_content(filesystem, catalog, tables.value(), request.campaign, std::nullopt);
+    auto loaded_tables = data::galactic::shared_galactic_data(filesystem, catalog);
+    if (!loaded_tables || dropped()) return std::nullopt;
+    const auto tables = std::move(loaded_tables).value();
+    auto scene = galactic_view::load_scene_content(filesystem, catalog, *tables, request.campaign, std::nullopt);
     if (!scene || dropped()) return std::nullopt;
     auto snapshot = std::move(scene.value().snapshot);
     campaign::CampaignSetupOptions options;
     options.debug_spawn_types = request.debug_spawn_types;
     options.seed = galactic_view::local_campaign_seed({std::nullopt, request.requested_seed, request.all_ai, request.fixed_run},
         [] { return net::draw_galactic_session_seed(); });
-    if (request.economy) options.custom = campaign::CampaignCustomOptions{
-        request.economy->credits, request.economy->starting_tech, request.economy->maximum_tech, true};
+    if (request.economy) options.custom = solo_custom_options(*request.economy);
     const auto observer = galactic_view::configure_campaign_seats(snapshot, request.seat, request.coop_preview);
     if (!observer) return std::nullopt;
-    const auto roster = bind_campaign_roster(options, snapshot, tables.value(), catalog, request.campaign, request.all_ai);
+    const auto roster = bind_campaign_roster(options, snapshot, *tables, catalog, request.campaign, request.all_ai);
     options.solo_reference_human = observer->player;
     SoloPrepared prepared;
     prepared.seed = options.seed;
-    prepared.difficulty = solo_campaign_difficulty(filesystem, tables.value(), request.campaign, request.difficulty_level);
+    prepared.difficulty = solo_campaign_difficulty(filesystem, *tables, request.campaign, request.difficulty_level);
     if (dropped()) return std::nullopt;
     const campaign::PreparationAhead ahead{abandoned};
-    auto created = platform::PreparedLiveCampaign::create(request.content->filesystem, catalog, tables.value(), roster.types,
+    auto created = platform::PreparedLiveCampaign::create(request.content->filesystem, catalog, *tables, roster.types,
         request.campaign, std::move(options), prepared.difficulty, request.native_ai || request.all_ai,
         {300, 1, 3, 3, 300, 1}, false, nullptr, &ahead);
     if (!created || dropped()) return std::nullopt;

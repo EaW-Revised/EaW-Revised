@@ -43,12 +43,15 @@ namespace eawr::sim::tactical::detail {
 inline constexpr std::int64_t lost_sight_reach = 40;
 [[nodiscard]] bool lost_target_reached(const math::Vec3& at, const math::Vec3& place) noexcept;
 
-// OR-28: try the nominal slot, then alternate five-degree offsets about the target.
-// The per-unit coordinator uses a quarter turn on either side; group layout remains OR-U1 (#6278).
-// No open point leaves slot placement to the existing planner's fallback.
+// OR-28: the open point for the unit on the rings around the target, or none (the unit then keeps its place). `slot` is
+// the nominal point (OR-05) on the first ring, `centre` the target's predicted position the rings are drawn around,
+// `target` where the target is now (the hazard filter reads it and `position`, the unit's own place), `occupation` the
+// unit's occupation radius (FM-04). Each ring is searched in steps of 4 degrees to a quarter turn with 1.02 times the
+// occupation radius, then in steps of 5 degrees in a narrower arc with the radius itself; a blocked ring gives way to one
+// nearer the target by the radius plus 200, and on to its far side. `candidates` counts the collision tests.
 [[nodiscard]] core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slot,
-    const math::Vec3& centre, const math::Vec3& position, const AvoidanceRules& rules,
-    const Footprint& footprint, const CollisionWorld& world, EntityId entity, std::uint64_t frame,
-    bool through_hazards, std::uint32_t* candidates = nullptr);
+    const math::Vec3& centre, const math::Vec3& target, const math::Vec3& position, math::Fixed occupation,
+    const AvoidanceRules& rules, const Footprint& footprint, const CollisionWorld& world, EntityId entity,
+    std::uint64_t frame, bool through_hazards, std::uint32_t* candidates = nullptr);
 
 } // namespace eawr::sim::tactical::detail

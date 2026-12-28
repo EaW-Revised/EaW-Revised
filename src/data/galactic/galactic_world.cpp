@@ -164,7 +164,12 @@ void load_factions(const Catalog& catalog, GalacticData& data) {
 
 core::Result<bool> load_trade_routes(const vfs::Vfs& filesystem, GalacticData& data) {
     auto registry = load_document(filesystem, trade_route_registry);
-    if (!registry) return core::Result<bool>::failure(registry.error());
+    if (!registry) {
+        // A missing or unreadable registry leaves the galaxy without trade routes, as an unreadable listed file leaves out its own.
+        add_issue(data, IssueKind::missing_required, std::string(trade_route_registry), 0, "TradeRouteFiles", "file", {},
+            registry.error().message);
+        return core::Result<bool>::success(true);
+    }
     record_input(data, registry.value().source, registry.value().input_sha256);
     tag_trace::document(registry.value().root);
     for (const auto& entry : registry.value().root.children) {

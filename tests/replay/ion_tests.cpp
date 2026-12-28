@@ -415,6 +415,68 @@ void test_session_stun() {
     }
 }
 
+// WAB-61 (IS-07, legacy #809): the hit that stuns a unit ends its DEFEND in the same tick, early (AB-12),
+// and the ability cannot be switched on again before the stun ends.
+void test_stun_ends_defend() {
+    tactical::AbilityProfile defend;
+    defend.kind = tactical::AbilityKind::defend;
+    defend.expiration_frames = 450;
+    defend.recharge_frames = 0; // so that only the stun can refuse the switch-on
+    tactical::AbilityTable abilities;
+    abilities.profiles = {{frigate_type, {defend}, false}};
+    abilities.humans = {2};
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        tactical::TacticalSetup setup;
+        setup.seed = 5610;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        setup.units = {unit(1, shooter_type, 1, at(0, 0)), unit(2, frigate_type, 2, at(300, 0), true)};
+        auto created = tactical::TacticalSession::create(
+            setup, sensors(), durability(), motion(), std::nullopt, combat(true), {}, abilities);
+        expect(static_cast<bool>(created), "WAB-61: the stunned DEFEND session is created");
+        if (!created) return;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> rows;
+        std::uint64_t sequence = 0;
+        std::size_t ended = 0, refused = 0, resumed = 0;
+        bool was_active = false, was_stunned = false;
+        for (std::uint64_t tick = 0; tick < 600; ++tick) {
+            // The shooter leaves halfway, so the last stun runs out.
+            if (tick == 300) expect(static_cast<bool>(session.stage_remove(1)), "WAB-61: the shooter leaves");
+            // The player asks for DEFEND every tick it is off.
+            if (!was_active) {
+                expect(static_cast<bool>(session.submit({{tick, 2, sequence++}, {2},
+                    tactical::AbilityPayload{tactical::AbilityKind::defend, tactical::AbilityAction::activate}})),
+                    "WAB-61: the switch-on submits");
+            }
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "WAB-61: a stunned DEFEND step succeeds");
+            if (!stepped) return;
+            rows.push_back(stepped.value().state_sha256);
+            bool stunned = false;
+            for (const auto& instance : stepped.value().snapshot->instances()) {
+                if (instance.entity_id == 2) stunned = instance.ion_stun_frames != 0;
+            }
+            const auto state = session.ability_state(2);
+            expect(state && state->slots.size() == 1, "WAB-61: the frigate keeps its ability");
+            if (!state || state->slots.empty()) return;
+            const bool active = state->slots.front().active;
+            expect(!(stunned && active), "WAB-61: DEFEND is never on at the end of a stunned tick");
+            ended += was_active && stunned && !active;
+            refused += was_stunned && stunned && !active;
+            resumed += tick > 0 && !was_active && active;
+            was_active = active;
+            was_stunned = stunned;
+        }
+        expect(ended > 0, "WAB-61: a stunning hit ends a running DEFEND");
+        expect(refused > 0, "WAB-61: a switch-on is refused while the stun lasts");
+        expect(resumed > 0, "WAB-61: DEFEND switches on again once a stun has ended");
+        if (reference.empty()) reference = rows;
+        else expect(rows == reference, "WAB-61: the stunned DEFEND hashes alike on " + std::to_string(workers) + " workers");
+    }
+}
+
 // IS-11, WHZ-30: no shield recharge lands while the unit is ion-stunned.
 void test_stun_blocks_shield_recharge() {
     const eawr::sim::InlineExecutor executor;
@@ -708,6 +770,7 @@ int main() {
     test_drain();
     test_stun_rules();
     test_session_stun();
+    test_stun_ends_defend();
     test_stun_blocks_shield_recharge();
     test_energy_bar_state();
     test_radial_stun();

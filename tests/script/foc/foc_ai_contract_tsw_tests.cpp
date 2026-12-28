@@ -77,6 +77,7 @@ struct TswWorld {
         auth::ModuleManifest manifest;
         const auto added = manifest.add("TSW.LUA", R"LUA(
             function First(name) found = Find_First_Object(name) end
+            function OfType(name) local list = Find_All_Objects_Of_Type(name) count = table.getn(list) first = list[1] second = list[2] end
             function FirstExtra(name) found = Find_First_Object(name, 5, nil) end
             function FirstNone() Find_First_Object() end
             function FirstNumber() Find_First_Object(5) end
@@ -201,6 +202,13 @@ void find_first_object_cases() {
             && foc::is_hint_object(rows->back().id) && rows->back().position == fixture.unit(ship).position
             && rows->front().id < rows->back().id,
         "#10843: Find_First_Object answers the newest delivery's particle, placed on its recipient");
+    // AB-71, BHR-08: the type scan lists every status particle, the newest delivery's first.
+    report = fixture.call(1, "OfType", {text("CATALOG_ONLY")});
+    const auto count = fixture.global(1, "count");
+    const auto* listed = count ? std::get_if<eawr::script::numeric::LuaNumber>(&count->data) : nullptr;
+    expect(report && report->diagnostics.empty() && listed != nullptr && *listed == eawr::script::numeric::LuaNumber(2) && rows && rows->size() == 2
+            && is_object(fixture.global(1, "first"), rows->back().id) && is_object(fixture.global(1, "second"), rows->front().id),
+        "AB-71: Find_All_Objects_Of_Type lists the status particles, newest first");
 }
 
 void readiness_cases() {

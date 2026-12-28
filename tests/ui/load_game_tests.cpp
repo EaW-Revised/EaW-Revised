@@ -225,6 +225,26 @@ void saved_game_rules() {
                && model.load_disabled_reason() == saves->rows[1].problem,
            "an unreadable save cannot load but can be deleted, with its reason");
 
+    // FES-05: Resume Game waits for the row's metadata, then loads it; an unreadable or absent save says so.
+    {
+        ui::LoadGameModel resumed(fs::path("store"), saves);
+        resumed.refresh();
+        resumed.set_saved_load_unavailable({});
+        auto reading = saved("Auto Save", false);
+        reading.problem = ui::reading_metadata_problem;
+        resumed.set_saved_games({saved("Newest"), reading});
+        expect(resumed.resume("Auto Save") == ui::ResumeStep::waiting && resumed.selected() == 1U && !resumed.saved_request(),
+               "FES-05: the autosave is selected while its metadata is read");
+        resumed.set_saved_games({saved("Newest"), saved("Auto Save")});
+        expect(resumed.resume("Auto Save") == ui::ResumeStep::load && resumed.saved_request()->name == "Auto Save",
+               "FES-05: a readable autosave loads");
+        resumed.set_saved_games({saved("Newest"), saved("Auto Save", false)});
+        expect(resumed.resume("Auto Save") == ui::ResumeStep::refused && !resumed.load_disabled_reason().empty(),
+               "FES-05: an unreadable autosave gives its reason");
+        resumed.set_saved_games({saved("Newest")});
+        expect(resumed.resume("Auto Save") == ui::ResumeStep::missing && !resumed.selected(), "FES-05: an absent autosave loads nothing");
+    }
+
     // Delete: the confirmation is bound to the row it was opened for.
     model.select(2);
     const std::string asked = model.selected_entry()->file_name;

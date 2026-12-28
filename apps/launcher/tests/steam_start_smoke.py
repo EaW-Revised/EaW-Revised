@@ -63,20 +63,18 @@ def main():
         assert code == 7, code
         expect_eawr(data)
 
-        # Arguments that are not mods follow the game folder unchanged.
-        for arguments in (("-windowed",), ("-windowed", "-x=a b", "quote\"d", "trail\\", "\u00fc", "")):
+        # Steam's arguments follow the game folder unchanged, mods included: the start always opens EAWR.
+        for arguments in (("STEAMMOD=123",), ("-windowed", "ModPath=Mods\\my mod"), ("-windowed",), ("-windowed", "-x=a b", "quote\"d", "trail\\", "\u00fc", "")):
             expect_eawr(run(*arguments)[1], *arguments)
-        # Mod arguments keep the start on the original game, passed on unchanged.
-        for arguments in (("STEAMMOD=123",), ("-windowed", "ModPath=Mods\\my mod")):
-            expect_original(run(*arguments)[1], *arguments)
 
-        # EAWR deleted, or no readable settings: the original game.
+        # EAWR deleted, or no readable settings: the original game, with the same arguments.
         for text in (json.dumps({"eawr": str(root / "gone" / "EAWR.exe")}), "{", None):
             if text is None:
                 settings.unlink()
             else:
                 settings.write_text(text, encoding="utf-8")
-            expect_original(run()[1])
+            for arguments in ((), ("STEAMMOD=123",), ("-windowed", "ModPath=Mods\\my mod")):
+                expect_original(run(*arguments)[1], *arguments)
 
         # A stand-in is never started, neither as the kept original nor as EAWR: an error, not a chain without end.
         # The kept original here is another version of the stand-in.
@@ -97,9 +95,9 @@ def main():
                 raise AssertionError(f"a stand-in kept starting stand-ins ({arguments})") from None
 
         original.write_bytes(other_version)
-        settings.write_text(json.dumps({"eawr": str(kit / "EAWR.exe")}), encoding="utf-8")
         assert run_without_chain("STEAMMOD=1") == 2
         assert not record.exists()
+        settings.write_text(json.dumps({"eawr": str(kit / "EAWR.exe")}), encoding="utf-8")
         expect_eawr(run()[1])  # EAWR is still there, so a plain start is not affected
         settings.write_text(json.dumps({"eawr": str(game / "runme2.exe")}), encoding="utf-8")
         assert run_without_chain() == 2

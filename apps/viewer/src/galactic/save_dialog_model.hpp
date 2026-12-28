@@ -17,12 +17,32 @@ struct SaveMenuEnabled { bool open{}, save{}, load{}; };
     return {!facts.cinematic, !both && !(facts.multiplayer_campaign && facts.tactical),
         !both && !facts.multiplayer_campaign};
 }
-// #8807: a multiplayer save needs every other player to answer a barrier. When one does not, the click gives up after this
-// long instead of holding the dialog and the quit for ever.
-inline constexpr std::int64_t multiplayer_save_patience_ms = 15000;
-[[nodiscard]] constexpr bool multiplayer_save_expired(bool multiplayer, std::int64_t waited_ms) {
-    return multiplayer && waited_ms >= multiplayer_save_patience_ms;
-}
+// #8807: a multiplayer save needs every other player to answer a barrier. When nothing comes of it the click gives up instead of
+// holding the dialog and the quit for ever. #8954: the limit counts time without progress, not time since the click: a big save
+// takes longer to capture than any fixed limit, and a healthy match can stand still for 55 s and then go on. Progress is a tick
+// the match completed or an open save barrier (the match bounds that one itself). The cap ends a wait that progresses for ever.
+inline constexpr std::int64_t multiplayer_save_patience_ms = 60'000;
+inline constexpr std::int64_t multiplayer_save_cap_ms = 600'000;
+// A player known to be missing ends the wait at once: nobody can agree the save, and the Saving window covers the disconnect
+// dialog and its choice. The second keeps a save whose barrier closed this moment: its result follows within the same step.
+inline constexpr std::int64_t multiplayer_save_missing_ms = 1'000;
+class MultiplayerSaveWait {
+public:
+    constexpr void start(const std::int64_t now_ms, const std::uint64_t completed_tick) {
+        started_ms_ = progress_ms_ = now_ms; tick_ = completed_tick;
+    }
+    // Once per frame while the save is in flight; true when it should be given up.
+    [[nodiscard]] constexpr bool expired(const bool multiplayer, const std::int64_t now_ms, const std::uint64_t completed_tick,
+        const bool barrier_open, const bool player_missing) {
+        if (!multiplayer) return false;
+        if (barrier_open || completed_tick != tick_) { progress_ms_ = now_ms; tick_ = completed_tick; }
+        return now_ms - progress_ms_ >= (player_missing ? multiplayer_save_missing_ms : multiplayer_save_patience_ms)
+            || now_ms - started_ms_ >= multiplayer_save_cap_ms;
+    }
+private:
+    std::int64_t started_ms_{}, progress_ms_{};
+    std::uint64_t tick_{};
+};
 // WGS-143/165: leaving a multiplayer match writes no autosave (it would need a barrier with every other peer, and a
 // stalled one never answers). A network match counts, not only the co-op preview.
 [[nodiscard]] constexpr bool quit_writes_autosave(bool coop_preview, bool network_match, bool tactical) {
@@ -38,6 +58,16 @@ enum class LeaveMatchPhase { none, connecting, active, ended };
 // How long closing waits for that SeatLeave to be sent. A hard bound: nothing the room is waiting for may hold a leave.
 inline constexpr std::int64_t leave_signal_bound_ms = 750;
 [[nodiscard]] constexpr bool leave_signal_expired(std::int64_t waited_ms) { return waited_ms >= leave_signal_bound_ms; }
+// The leave itself: submit once, then sleep in short steps until the leave was sent or the bound passed. Nothing happens when no
+// leave is due. The caller hands in the session and the clock, so the order and the bound are tested without a match (#8972).
+template <class Submit, class Settled, class NowMs, class SleepMs>
+constexpr void signal_leave(bool network_match, LeaveMatchPhase phase, Submit&& submit, Settled&& settled, NowMs&& now_ms,
+    SleepMs&& sleep_ms) {
+    if (!leave_signal_due(network_match, phase)) return;
+    submit();
+    const std::int64_t began = now_ms();
+    while (!settled() && !leave_signal_expired(now_ms() - began)) sleep_ms(std::int64_t{5});
+}
 [[nodiscard]] constexpr bool reserved_save_name(std::string_view name) {
     return name == "[AutoSave]" || name == "[QuickSave]";
 }

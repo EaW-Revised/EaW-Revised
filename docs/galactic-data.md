@@ -19,7 +19,7 @@ of the [tag registry](tag-coverage/statuses.json).
 | Planets | `Planet` catalog records with `PLANET` in common `Behavior` or `GalacticBehavior` (WGS-01a) | catalog definition order |
 | Galaxy art objects | the remaining `Planet`-typed catalog records, retaining their position/model and authored background metadata | catalog definition order |
 | Factions | the catalog's `faction` category (`factionfiles.xml`) | catalog definition order |
-| Trade routes | `data/xml/traderoutefiles.xml` and the files it lists, read like a registry include | file order, then document order |
+| Trade routes | `data/xml/traderoutefiles.xml` and the files it lists, read like a registry include; a registry or listed file that cannot be read adds an issue and no routes | file order, then document order |
 | Constants | `data/xml/gameconstants.xml`, the tags of `galactic_constant_tags()` | that list |
 
 Variants (`Variant_Of_Existing_Type`) resolve through the catalog, so a planet variant inherits

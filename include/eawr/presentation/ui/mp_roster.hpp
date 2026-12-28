@@ -128,13 +128,35 @@ struct Layout final {
     std::vector<double> panel_columns{0.26, 0.26, 0.12, 0.14, 0.22};
     std::string back_component;                // empty: the entry template's own frame art
     std::vector<Candidate> strip{{"team_dock", "left", -6, 0}, {"viewport", "inside_top_right", -6, 60}};
-    std::vector<Candidate> panel{{"viewport", "inside_top_right", -6, 60}};
+    std::vector<Candidate> panel{{"team_dock", "left", -6, 0}, {"viewport", "inside_top_right", -6, 60}};
     // The galaxy map's Players list (a multiplayer campaign): the same frame and text, placed below the leader portrait buttons.
     // Faction lines count as rows there. Our own presentation choices, not retail values.
     std::size_t galaxy_max_rows{16};
     std::vector<Candidate> galaxy{{"viewport", "inside_top_right", -6, 88}};
     friend bool operator==(const Layout&, const Layout&) = default;
 };
+
+struct Box final {
+    double x{}, y{}, width{}, height{};
+    friend bool operator==(const Box&, const Box&) = default;
+};
+// Everything outside the list itself that decides where it goes: a list whose inputs are unchanged stays where it is.
+struct PlacementInputs final {
+    double viewport_width{}, viewport_height{};
+    std::vector<std::optional<Box>> anchors; // one per candidate: its anchor's box; nothing for `viewport` and for an anchor not on screen
+    friend bool operator==(const PlacementInputs&, const PlacementInputs&) = default;
+};
+struct Placement final {
+    double x{}, y{};
+    std::size_t candidate{}; // the index of the candidate that was used
+};
+// The first candidate whose box of `width` x `height` lies inside the viewport; a candidate whose anchor is not on screen is
+// passed over. `scale` turns the authored offsets into pixels. Nothing when no candidate fits.
+[[nodiscard]] std::optional<Placement> place_list(std::span<const Candidate> candidates, const PlacementInputs& inputs,
+    double width, double height, double scale);
+
+// The warning for a list of `lines` rows of which only `max_rows` are drawn; empty when all of them are.
+[[nodiscard]] std::string cut_rows_warning(std::size_t lines, std::size_t max_rows);
 
 struct Parsed final {
     std::optional<Layout> value;

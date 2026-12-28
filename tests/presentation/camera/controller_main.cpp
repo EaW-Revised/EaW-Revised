@@ -1,5 +1,6 @@
 #include "../../support/check.hpp"
 #include "eawr/presentation/camera/controller.hpp"
+#include "eawr/presentation/ui/movie_letterbox.hpp"
 #include "../../../apps/viewer/src/battlecam_chase.hpp"
 #include "../../../apps/viewer/src/battlecam_auto_fov.hpp"
 #include "../../../apps/viewer/src/battlecam_lag.hpp"
@@ -1381,6 +1382,66 @@ int main() {
         expect(followed_target, "attack target shortcut can select a target of the same type");
         BattlecamRandom empty{5};
         expect(choose_battlecam_subject({}, size_weight, 0, true, empty) == 0, "empty selection refuses startup");
+    }
+    {
+        using namespace eawr::presentation::godot_backend;
+        using Mode = ScriptCinematicMode;
+        using Owner = CinematicOwner;
+        expect(script_cinematic_mode(true, Owner::none) == Mode::start, "TSC-16: a start with no cinematic starts the battle camera");
+        expect(script_cinematic_mode(true, Owner::movie) == Mode::end && script_cinematic_mode(true, Owner::story) == Mode::end,
+            "TSC-16: a start ends the battle camera or the story camera and starts nothing");
+        expect(script_cinematic_mode(true, Owner::in_game) == Mode::start, "TSC-16: a start over an in-game shot tries the battle camera");
+        expect(script_cinematic_mode(true, Owner::demo_retry) == Mode::keep, "TSC-16: a start keeps a demo camera only our later try started");
+        for (const auto owner : {Owner::none, Owner::in_game, Owner::movie, Owner::story, Owner::demo_retry})
+            expect(script_cinematic_mode(false, owner) == Mode::end, "TSC-16: an end always ends, a special shot too");
+        // With a special shot active: arrival and retreat are in-game shots, the superweapon's is a movie.
+        expect(cinematic_owner(false, true, false, true, false) == Owner::in_game, "TSC-16: an arrival or retreat shot is an in-game cinematic");
+        expect(cinematic_owner(false, false, true, true, false) == Owner::movie, "TSC-16: the superweapon's shot is a movie");
+        expect(cinematic_owner(true, true, true, true, true) == Owner::story, "TSC-16: the story camera comes before every other shot");
+        expect(cinematic_owner(false, false, false, false, true) == Owner::none, "TSC-16: no camera, no cinematic");
+
+        // The dispatch, with a script's letterbox up before the call: over an arrival or retreat shot and with no camera at all, with
+        // and without something to watch. The end comes first, so a start that finds nothing leaves neither the shot nor the bands.
+        for (const bool shot_runs : {true, false}) for (const bool subject : {false, true}) {
+            eawr::presentation::ui::CinematicBands bands;
+            bands.request_script(true, 0.0);
+            bool shot = shot_runs, movie = false, shot_at_search = true;
+            if (shot) bands.set_movie(true);
+            run_script_cinematic_mode(script_cinematic_mode(true, cinematic_owner(false, shot, false, shot, false)),
+                [&] { shot = false; bands.set_movie(false); bands.release(eawr::presentation::ui::movie_letterbox_slide_seconds); },
+                [&] { shot_at_search = shot; movie = subject; bands.set_movie(movie); });
+            expect(!shot && !shot_at_search, "TSC-16: a start ends the running shot before it looks for a subject");
+            expect(movie == subject && bands.wanted() == subject && !bands.script(), "TSC-16: only a battle camera that started keeps the bands");
+            bands.set_movie(false); // the battle camera's own exit
+            expect(!bands.wanted(), "TSC-16: no script letterbox is left behind the battle camera");
+            for (int frame = 0; frame < 32; ++frame) bands.advance(1.0 / 60.0);
+            expect(!bands.visible(), "TSC-16: the bands are gone after half a second");
+        }
+        int ends = 0, starts = 0;
+        const auto run = [&](const Mode mode) { run_script_cinematic_mode(mode, [&] { ++ends; }, [&] { ++starts; }); };
+        run(Mode::keep);
+        expect(ends == 0 && starts == 0, "TSC-16: a kept demo camera is left alone");
+        run(Mode::end);
+        expect(ends == 1 && starts == 0, "TSC-16: an end starts nothing");
+
+        // The demo battle: the first try finds nothing, a later one starts the camera, then a script takes over.
+        DemoCameraTries tries;
+        tries.tried(false);
+        expect(!tries.retry(), "TSC-16: a failed first try leaves no camera of ours");
+        tries.tried(false);
+        expect(!tries.retry(), "TSC-16: nor does a failed later try");
+        tries.tried(true);
+        expect(tries.retry() && cinematic_owner(false, false, false, true, tries.retry()) == Owner::demo_retry, "TSC-16: the later try's camera is ours");
+        tries.story_started();
+        const auto story = script_cinematic_mode(true, cinematic_owner(true, false, false, true, tries.retry()));
+        expect(!tries.retry() && story == Mode::end, "TSC-16: Start_Cinematic_Camera, then Start_Cinematic_Mode ends the story");
+        tries.scripted(story);
+        expect(tries.held(), "TSC-16: an end holds our tries back");
+        tries.scripted(Mode::start);
+        expect(!tries.held() && !tries.retry(), "TSC-16: a script's start lets them go on");
+        DemoCameraTries first;
+        first.tried(true);
+        expect(!first.retry(), "TSC-16: the first try is the original's own request");
     }
     {
         // BCAM-27: target overshoot (look-ahead of the aim point) for flyby, belly and frigate.

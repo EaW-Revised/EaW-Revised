@@ -69,10 +69,9 @@ inline constexpr std::size_t galactic_lobby_max_human_sides = sim::galactic::gal
 // The most humans a campaign room is opened for (its capacity, #8130, #8820, #8853): nobody picks a player count in advance, so every
 // campaign, multiplayer (versus) or co-op, opens at the seat limit whatever its faction count: the factions bound the human SIDES, and a
 // human past the last free faction shares a side as a co-op seat (a co-op campaign's one side takes them all). The staging dialog's row
-// count no longer bounds it (`dialog_rows` is unused; it was the #8497 co-op cap): a shared row's stacked cells each list every human of
-// the row (#8020). At least two, at most `seat_limit` (the transport's seats) and the human seat ceiling (eight).
-[[nodiscard]] std::uint32_t galactic_lobby_max_humans(const sim::galactic::MpLobbyCampaign& campaign, std::uint32_t seat_limit,
-    std::size_t dialog_rows = 0) noexcept;
+// count does not bound it: a shared row's stacked cells each list every human of the row (#8020).
+// At least two, at most `seat_limit` (the transport's seats) and the human seat ceiling (eight).
+[[nodiscard]] std::uint32_t galactic_lobby_max_humans(const sim::galactic::MpLobbyCampaign& campaign, std::uint32_t seat_limit) noexcept;
 
 // The transport seats a campaign room opens with, LAN and online alike (#8820): always the seat limit (at most eight), whatever campaign
 // the host picks. The selected campaign still bounds admission (`galactic_lobby_has_admission_space`). An online room is published with
@@ -80,7 +79,7 @@ inline constexpr std::size_t galactic_lobby_max_human_sides = sim::galactic::gal
 [[nodiscard]] std::uint32_t galactic_lobby_room_capacity(std::uint32_t seat_limit) noexcept;
 
 [[nodiscard]] bool galactic_lobby_has_admission_space(const sim::galactic::MpLobbyCampaign& campaign,
-    std::uint32_t transport_capacity, std::size_t occupied, std::size_t dialog_rows = 0) noexcept;
+    std::uint32_t transport_capacity, std::size_t occupied) noexcept;
 
 // The row a new campaign room opens on (#8497): the campaign the host last picked (so a room opened again keeps its mode,
 // Multiplayer or Co-op) while the catalog still lists it with a playable faction, else the catalog's first row with one (the
@@ -91,6 +90,22 @@ inline constexpr std::size_t galactic_lobby_max_human_sides = sim::galactic::gal
 enum class LobbyGameMode : std::uint8_t { skirmish, galactic };
 // Which text the room's options carry. An empty or unrecognised option blob is a skirmish room (its own codec refuses it).
 [[nodiscard]] LobbyGameMode lobby_game_mode(const LobbyGame& game) noexcept;
+// The ready rules of a room, per room type (docs/net-online-lobby.md, Ready). The one switch: every place that asks reads it here.
+struct LobbyReadyRules {
+    // The host's seat is ready for as long as the room exists: its Start is its acceptance, so it has no Accept (#8887).
+    bool host_always_ready{};
+    // Owner order 2026-12-24: an acceptance survives every edit but those `lobby_edit_resets_ready` names, whoever made the edit, and
+    // a Ready that crosses such an edit on its way to the host counts. Off: a game edit clears every seat and a changed seat its own.
+    bool edits_keep_ready{};
+};
+[[nodiscard]] constexpr LobbyReadyRules lobby_ready_rules(const LobbyGameMode mode) noexcept {
+    const bool campaign = mode == LobbyGameMode::galactic;
+    return {.host_always_ready = campaign, .edits_keep_ready = campaign};
+}
+// Whether replacing the room's game `before` by `after` withdraws every acceptance. A room type without `edits_keep_ready`: any
+// difference. A campaign room: another campaign, or cheats switched on. The rows (factions, AI players), the AI difficulty and the other
+// options do not. Choosing a saved game always does; its caller says so (LobbyReadyEffect::reset).
+[[nodiscard]] bool lobby_edit_resets_ready(const LobbyGame& before, const LobbyGame& after);
 
 // One faction row of the room: the campaign's faction, whether humans may hold it and what it becomes when its
 // last human leaves (WGS-P04).
@@ -164,6 +179,17 @@ inline void apply_new_room_defaults(GalacticLobbyOptions& options, const bool pe
     const sim::galactic::MpLobbyCampaign& campaign, std::string_view difficulty, std::uint64_t seed,
     std::uint64_t input_delay = 3, std::size_t planned_humans = 1);
 
+// The credits and tech the host's options dialog shows (WGP-68..70). Custom settings on: the room's own values, held to the
+// campaign's limits. Off: what the campaign authors for the host's faction row, unclamped (stock credits of 12000 lie above the
+// limit of 10000); the dialog clamps them when the host switches custom settings on.
+[[nodiscard]] sim::galactic::MpLobbyCustomValues galactic_lobby_custom_values(const sim::galactic::MpLobbyCampaign& campaign,
+    const GalacticLobbyOptions& options, sim::galactic::PlayerId row);
+// Custom settings outside the campaign's limits, refused with the limits named. The host's dialog asks on Accept and every peer at
+// Ready and Start (validate_galactic_lobby).
+[[nodiscard]] core::Result<void> check_galactic_custom_limits(const sim::galactic::MpLobbyCampaign& campaign, const GalacticLobbyOptions& options);
+// "credits 0 to 10000, tech levels 1 to 5", for the refusal and the dialog's tooltip.
+[[nodiscard]] std::string galactic_custom_limits_text(const sim::galactic::MpLobbyCampaign& campaign);
+
 // The stock AI caption level a room difficulty name stands for ("Easy_Default" -> easy, "Normal_Default" -> normal,
 // "Hard_Default" -> hard; case-insensitive prefix). Nothing for a mod's own name: the lobby shows that name as authored.
 // The room has one difficulty, so every AI seat caption comes from this, never from a fixed "Medium".
@@ -227,10 +253,9 @@ enum class GalacticAiCaption : std::uint8_t { easy, normal, hard };
 // humans is what the room list shows: the host's own picked campaign's (`galactic_lobby_host_campaign` of `host_campaign`), not the transport's
 // seat limit. `staged` is a room whose transport is the seat limit; a fixed-roster room is bounded by its transport.
 [[nodiscard]] std::uint32_t galactic_lobby_saved_room_humans(std::span<const sim::galactic::MpLobbyCampaign> campaigns,
-    std::string_view host_campaign, std::uint32_t transport_capacity, std::size_t dialog_rows = 0) noexcept;
+    std::string_view host_campaign, std::uint32_t transport_capacity) noexcept;
 [[nodiscard]] std::optional<sim::galactic::PlayerId> galactic_lobby_saved_admission_row(const GalacticLobbyOptions& options,
-    std::span<const sim::galactic::MpLobbyCampaign> campaigns, std::string_view host_campaign, const LobbySnapshot& room, bool staged,
-    std::size_t dialog_rows = 0);
+    std::span<const sim::galactic::MpLobbyCampaign> campaigns, std::string_view host_campaign, const LobbySnapshot& room, bool staged);
 
 // A campaign switch in staging (D8): the rows of the room's seats after the host changed the campaign to `fresh` (the new campaign's
 // default options, host row planned only). The host takes the first planned row; every guest, in seat order, keeps a row of its own:

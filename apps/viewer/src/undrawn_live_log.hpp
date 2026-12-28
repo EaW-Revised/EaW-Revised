@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 // #8799: a live unit the simulation holds but the viewer cannot draw (no placement, no slot, a rejected upload) was
 // only listed in the evidence report, so a player's godot.log said nothing about it. This is the engine-free
@@ -43,6 +44,8 @@ public:
     static constexpr double summary_interval_seconds = 30.0;
     // Upload rejection lines before the rest are only counted.
     static constexpr std::size_t upload_line_limit = 32;
+    // Unknown shader lines (one per shader and model) before the rest are left out.
+    static constexpr std::size_t shader_line_limit = 32;
 
     // One live unit without a drawn placement. `kind` names what the slot holds ("unit", "launch slot",
     // "projectile slot"). Returns the line to print, if any: the first time this entity is seen for the (kind, row,
@@ -78,6 +81,22 @@ public:
         return std::nullopt;
     }
 
+    // Parts of a drawn model that are left out because nothing draws their shader (legacy #11430: a mod's ships showed only
+    // their lights). `surfaces` is how many parts of the model name it. One line per (shader, model), so a fleet of one
+    // type costs one line; past shader_line_limit one notice.
+    [[nodiscard]] std::optional<std::string> note_unknown_shader(const std::string_view shader, const std::string_view type,
+                                                                 const std::string_view model, const std::size_t surfaces) {
+        std::string key(shader);
+        for (char& letter : key) if (letter >= 'A' && letter <= 'Z') letter = static_cast<char>(letter - 'A' + 'a');
+        if (shader_models_.size() > shader_line_limit
+            || !shader_models_.emplace(std::move(key), std::string(model)).second) return std::nullopt;
+        if (shader_models_.size() > shader_line_limit)
+            return "EAWR undrawn surfaces: further models with an unknown shader are not listed";
+        return "EAWR undrawn surfaces: shader=" + std::string(shader) + " surfaces=" + std::to_string(surfaces)
+            + " type=" + std::string(type) + " model=" + std::string(model)
+            + " (no adapter for this shader; these parts are not drawn)";
+    }
+
     [[nodiscard]] std::size_t count(const std::string_view kind, const UndrawnRow row, const std::string_view type) const {
         const auto found = groups_.find(std::tuple<std::string, UndrawnRow, std::string>(std::string(kind), row, std::string(type)));
         return found == groups_.end() ? 0 : found->second.entities.size();
@@ -92,6 +111,7 @@ private:
         double printed_at{};
     };
     std::map<std::tuple<std::string, UndrawnRow, std::string>, Group> groups_;
+    std::set<std::pair<std::string, std::string>> shader_models_; // folded shader, model
     std::size_t uploads_{};
 };
 

@@ -200,9 +200,11 @@ class ProjectileIdleEmitters(unittest.TestCase):
         # Only the projectile's own model rides the clip; attached models keep their bind frames.
         self.assertIn('const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;', prepare)
         # The clip is loaded with the other emitter assets, so a first shot reads no file on the frame path.
-        self.assertIn('if (view->projectile) static_cast<void>(projectile_idle_clip(*view));', prepare)
+        # A projectile's clip is one of the inputs of that preparation, and the preparation loads the clip of every input.
+        self.assertIn('view->projectile && view->idle_playback.has_value()', prepare)
+        self.assertIn('static_cast<void>(projectile_idle_clip(recipe.model_path, recipe.projectile_idle_animation));', prepare)
         # The clip is bound per (model, clip), so two models sharing a clip path each get their own player.
-        self.assertIn('std::make_pair(placement.model_path, placement.idle_animation)', prepare)
+        self.assertIn('std::make_pair(model_path, idle_animation)', prepare)
 
 
 if __name__ == '__main__':

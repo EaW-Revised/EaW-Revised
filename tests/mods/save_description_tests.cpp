@@ -56,6 +56,15 @@ void run() {
     const auto now_lacks = compare_descriptions(saved, {true, {bare_now, y}});
     REQUIRE(now_lacks.size() == 1 && now_lacks[0].kind == FindingKind::unknown_version);
     REQUIRE(describe_finding(now_lacks[0]) == "X: the installed mod reports no version; matched by id.");
+    // An authored but empty version is still a version: the side that has none is named, and a change shows it as empty.
+    auto empty_version = x; empty_version.version = "";
+    const auto empty_now = compare_descriptions({true, {bare_saved, y}}, {true, {empty_version, y}});
+    REQUIRE(empty_now.size() == 1 && describe_finding(empty_now[0]) == "X: the save did not record a version; matched by id.");
+    const auto empty_saved = compare_descriptions({true, {empty_version, y}}, {true, {bare_now, y}});
+    REQUIRE(empty_saved.size() == 1 && describe_finding(empty_saved[0]) == "X: the installed mod reports no version; matched by id.");
+    const auto to_empty = compare_descriptions(saved, {true, {empty_version, y}});
+    REQUIRE(to_empty.size() == 1 && describe_finding(to_empty[0]) == "X reports version (empty); the save used 1.");
+    REQUIRE(description_needs_confirmation(saved, {true, {empty_version, y}}));
     auto newer = x; newer.version = "9";
     REQUIRE(has(compare_descriptions({true, {bare_saved, y}}, {true, {newer, y}}), FindingKind::unknown_version));
     REQUIRE(has(compare_descriptions(saved, {true, {newer, y}}), FindingKind::version_changed));

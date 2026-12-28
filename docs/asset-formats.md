@@ -351,7 +351,9 @@ its chunk path. Water minis `0x1D`/`0x1E` are `Map::water_textures` references w
 field ids, and they join the texture denominator whether or not the terrain view decoded.
 For rendering, terrain descriptor `1/257/2/3` minis `0x07`/`0x08`/`0x09`/`0x0A`
 carry float tile size, rotation, tilt and RGB tint; each grid sample's material
-slot selects a descriptor and adjacent samples blend bilinearly. Retail turns a
+slot selects a descriptor. How the textures of adjacent samples meet, and descriptor flags
+`0x12` (hard-edged) and `0x23` (hole), are in
+[land ground layers](behaviour/land-ground-layers.md). Retail turns a
 descriptor into the diffuse pass's TexU/TexV as rows 0 and 1 of
 `Scale(1/tile) * Rotate_X(tilt) * Rotate_Z(rotation)` (row-vector order):
 TexU = (cos r, -sin r, 0)/tile, TexV = (sin r cos t, cos r cos t, -sin t)/tile,
@@ -435,7 +437,8 @@ per-map counts for four maps.
 
 Placement mini 2 is the owning player index (signed 32-bit). On the reference and Alderaan maps it
 follows the catalog's faction load order (0 Rebel, 1 Empire, 2 Pirates, 3 Neutral, 7 Hostile); the
-static scene takes that faction's `<Color>` as the placement's team colour (`scene::team_colour_statuses`).
+static scene gives the placement the object type's nonzero `<No_Colorization_Color>`, else that faction's (WGT-120).
+In a skirmish an owner that is not neutral takes its faction's `<Color>` instead (`scene::team_colour_statuses`).
 A skirmish lobby recolours player-owned objects; that is not modelled.
 
 Placement mini 41 (one byte) is the object's garrison-spawn flag (FL-13): non-zero lets a `SPAWN_SQUADRON` object launch its

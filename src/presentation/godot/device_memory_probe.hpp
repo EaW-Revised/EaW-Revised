@@ -13,7 +13,17 @@ struct DeviceMemory final {
     std::uint64_t bytes{};
     std::string source;
     std::uint64_t device_local_bytes{};
+    // What this process has taken from the driver, on the card and in main memory (the memory budget's own figures).
+    std::uint64_t taken{}, taken_system{};
 };
+
+// What the engine uses of the memory blocks it took. It takes a block of up to 256 MiB for a few textures more, and Windows
+// counts a block as memory of the process, so the two figures explain a jump that no upload explains.
+struct DeviceBlocks final {
+    std::uint64_t used{}, taken{}, taken_system{};
+};
+// The figures of the last finished sample, and a request for the next one on the render thread. It never waits.
+[[nodiscard]] DeviceBlocks sample_device_blocks();
 
 // A cached process-wide sample, refreshed explicitly before live target changes.
 // Pending is distinct from a completed, unsupported probe:

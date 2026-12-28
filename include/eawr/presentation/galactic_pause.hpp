@@ -2,6 +2,9 @@
 
 #include "eawr/sim/galactic/snapshot.hpp"
 
+#include <cstdint>
+#include <optional>
+
 namespace eawr::presentation {
 
 enum class GalacticPausedAction { fleet_management, surface_deploy, fleet_move, ability };
@@ -22,5 +25,35 @@ enum class GalacticSlotOrder { deploy_here, move, launch };
 // A paused departure has not begun translating along its first hop (WGM-28/29).
 [[nodiscard]] bool galactic_departure_ready(const sim::galactic::GalacticSnapshot&,
     const sim::galactic::Fleet&) noexcept;
+
+// HCB-73 / WST-96: what the pause button and the "Game Paused" banner show in a solo game. The mission log and the Escape
+// menu hold the galaxy with a pause level of their own, which is not the player's pause: opening one neither lights the
+// button nor shows the banner, and closing it leaves both as they were. The level comes and goes a few ticks after the
+// window does, so the value from before the window stays until the released level is gone (or an answer window has passed).
+// Presentation only: it never reaches the simulation.
+class PlayerPauseView final {
+public:
+    static constexpr std::uint64_t release_ticks = 60; // as the pause button's own latch: a request answers in a few ticks
+
+    bool observe(const std::uint32_t depth, const bool window_holds, const std::uint64_t tick) noexcept {
+        if (window_holds) {
+            held_ = true;
+            release_.reset();
+        } else if (held_) {
+            held_ = false;
+            release_ = Release{depth, tick};
+        }
+        if (release_ && (depth < release_->depth || tick >= release_->tick + release_ticks)) release_.reset();
+        if (!depth) shown_ = false;
+        else if (!held_ && !release_) shown_ = true;
+        return shown_;
+    }
+    [[nodiscard]] bool shown() const noexcept { return shown_; }
+
+private:
+    struct Release { std::uint32_t depth{}; std::uint64_t tick{}; };
+    std::optional<Release> release_;
+    bool held_{}, shown_{};
+};
 
 } // namespace eawr::presentation

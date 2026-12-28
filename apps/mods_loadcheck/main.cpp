@@ -10,12 +10,17 @@
 #include "eawr/skirmish/start.hpp"
 #include "eawr/units/simulation_model.hpp"
 #include "eawr/units/unit_tables.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/assets/assets.hpp"
+#include "eawr/data/ui/text_database.hpp"
+#include "eawr/script/program_identity.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/load_profile_report.hpp"
 #include "eawr/platform/load_notes.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/mods/fingerprint.hpp"
+#include "eawr/scene/changed_effects.hpp"
 #include "eawr/scene/shader_routes.hpp"
 #include "../../src/mods/thread_priority.hpp"
 #include <filesystem>
@@ -242,14 +247,31 @@ int run(std::vector<fs::path> args) {
         if (!chain) { failure(chain.error()); return; }
         std::vector<eawr::vfs::MountSpec> mounts;
         for (const auto& manifest : chain.value()) mounts.push_back(manifest.mount);
+        eawr::vfs::check_patched_scripts(eawr::script::compile_problem);
         auto filesystem = eawr::vfs::Vfs::mount(mounts);
         if (!filesystem) { failure(filesystem.error()); return; }
+        // The game does not start with a submod feature that does not fit, so the check is not clean either.
+        for (const auto& feature : filesystem.value().patch_features()) {
+            if (feature.state != eawr::vfs::PatchState::failed) continue;
+            ok = false;
+            eawr::loadcheck::add(diagnostics, std::string(eawr::vfs::diagnostic_codes::patch_unfit),
+                "\"" + feature.name + "\" of " + feature.layer_id + " does not fit: " + feature.problem, Severity::error);
+        }
+        // Text lists and icons only change what a player sees: what is wrong with one is left out, never fatal.
+        for (const auto& note : eawr::assets::loose_icons(filesystem.value())->notes)
+            eawr::loadcheck::add(diagnostics, std::string(eawr::assets::diagnostic_codes::loose_icon), note, Severity::warning);
+        if (const auto lists = filesystem.value().enumerate(eawr::data::ui::text_list_folder, ".txt"); lists && !lists.value().empty())
+            if (const auto texts = eawr::data::ui::load_language_text_database(filesystem.value(), "english"))
+                for (const auto& d : texts.value().diagnostics)
+                    if (d.code == eawr::data::ui::diagnostic_codes::text_list_line)
+                        eawr::loadcheck::add(diagnostics, d.code, d.logical_path.value_or("") + ": " + d.message, d.severity);
         if (args.size() >= 6) {
             progress("files", 0);
             try {
                 // The index shows the chain the game mounts, so with the Revised layer it needs a mount of its own.
                 auto shown = chain.value();
-                std::optional<eawr::vfs::Vfs> revised;
+                std::optional<eawr::vfs::Vfs> revised, revised_merged;
+                const auto patches = filesystem.value().patch_features();
                 if (args.size() == 7) {
                     auto with_revised = roots;
                     if (eawr::vfs::insert_revised_layer(with_revised, true, {}, args[6])) {
@@ -258,16 +280,34 @@ int run(std::vector<fs::path> args) {
                         shown = std::move(resolved.value());
                         std::vector<eawr::vfs::MountSpec> specs;
                         for (const auto& manifest : shown) specs.push_back(manifest.mount);
-                        auto mounted = eawr::vfs::Vfs::mount(specs);
+                        auto mounted = eawr::vfs::Vfs::mount(specs, false); // the conflict views show the files themselves
                         if (!mounted) throw std::runtime_error(mounted.error().message);
                         revised = std::move(mounted.value());
+                        // Only a file the Revised layer has too is patched differently with it.
+                        const auto in_revised = [&](const std::string& path) {
+                            const auto copies = revised->candidates(path);
+                            return copies && std::any_of(copies.value().begin(), copies.value().end(),
+                                [](const auto& copy) { return copy.layer_id == eawr::vfs::revised_layer_id; });
+                        };
+                        if (std::any_of(patches.begin(), patches.end(), [&](const auto& feature) {
+                                return std::any_of(feature.files.begin(), feature.files.end(), in_revised); })) {
+                            auto merged = eawr::vfs::Vfs::mount(specs);
+                            if (!merged) throw std::runtime_error(merged.error().message);
+                            revised_merged = std::move(merged.value());
+                        }
                     }
+                }
+                if (!revised && !patches.empty()) {
+                    auto mounted = eawr::vfs::Vfs::mount(mounts, false);
+                    if (!mounted) throw std::runtime_error(mounted.error().message);
+                    revised = std::move(mounted.value());
                 }
                 std::vector<std::string> layers;
                 for (const auto& manifest : shown) layers.push_back(manifest.mount.layer_id);
                 ReadingProgress reading;
                 auto built = eawr::mods::build_file_index(revised ? *revised : filesystem.value(), layers,
-                    eawr::mods::steam::path_to_utf8(args[4]), shown, &reading, true);
+                    eawr::mods::steam::path_to_utf8(args[4]), shown, &reading, true,
+                    revised_merged ? revised_merged->patch_features() : patches);
                 if (!built) index_warning("File index unavailable: " + built.error().message);
                 else {
                     index = std::move(built.value());
@@ -287,16 +327,25 @@ int run(std::vector<fs::path> args) {
         std::vector<std::string> mod_ids;
         for (const auto& layer : profile.profile->layers) mod_ids.push_back(layer.key);
         const std::vector<std::string> stock_ids{"expansion", "base"};
+        auto layer_ids = mod_ids; // the owners a report row can name
+        layer_ids.insert(layer_ids.end(), stock_ids.begin(), stock_ids.end());
         eawr::core::bind_load_note_layers(catalog.value().notes, mod_ids, stock_ids);
         for (auto& note : catalog.value().notes) notes.append(std::move(note));
-        for (const auto& d : catalog.value().diagnostics) eawr::loadcheck::add(diagnostics, d);
+        for (const auto& d : catalog.value().diagnostics) eawr::loadcheck::add(diagnostics, d, layer_ids);
         if (catalog.value().health.failed()) { ok = false; return; }
         {
             // Per-mod shader activation report: every visible model layer whose shader nothing draws (no adapter, alias,
             // planet/environment/built-in route). The header-only scan reads no geometry; the native translation is off in
             // this pass, so a name only that route could admit is listed too.
-            const auto audit = eawr::scene::audit_model_shaders(filesystem.value());
+            const auto audit = eawr::scene::audit_model_shaders(filesystem.value(), nullptr, true);
             auto shader_notes = eawr::scene::shader_audit_notes(audit);
+            // A rewritten effect the standard shader draws: a line in this report only, never a message in the game.
+            for (auto& note : eawr::scene::changed_effect_notes(eawr::scene::changed_effects(filesystem.value(), audit, stock_ids)))
+                shader_notes.push_back(std::move(note));
+            // A sky effect on an ordinary object: that part of the object is not drawn.
+            if (!audit.sky_uses.empty())
+                for (auto& note : eawr::scene::sky_effect_notes(audit, eawr::scene::object_model_types(catalog.value().catalog.definitions())))
+                    shader_notes.push_back(std::move(note));
             eawr::core::bind_load_note_layers(shader_notes, mod_ids, stock_ids);
             for (auto& note : shader_notes) notes.append(std::move(note));
             std::cerr << "shader audit: " << audit.models_scanned << " models, " << audit.visible_meshes
@@ -347,8 +396,19 @@ int run(std::vector<fs::path> args) {
                 + ",\"disk\":" + (stats.disk == 2 ? "\"spinning\"" : stats.disk == 1 ? "\"solid_state\"" : "\"unknown\"") + '}';
         }
         if (!tables) { failure(tables.error()); return; }
-        for (const auto& row : tables.value().unresolved)
-            eawr::loadcheck::add(diagnostics, "EAWR-UNITS-0001", row.owner + ": " + row.field + ": " + row.reason, Severity::warning);
+        for (const auto& row : tables.value().unresolved) {
+            eawr::core::Diagnostic missing;
+            missing.code = "EAWR-UNITS-0001";
+            missing.severity = Severity::warning;
+            missing.message = row.owner + ": " + row.field + ": " + row.reason;
+            // The row names its owner; the owner's definition gives the file. An owner that is no object has none.
+            if (const auto* definition = catalog.value().catalog.find(row.owner)) {
+                missing.logical_path = definition->root.source.logical_path;
+                missing.source_id = definition->root.source.source_id;
+                missing.line = definition->root.source.line;
+            }
+            eawr::loadcheck::add(diagnostics, missing, layer_ids);
+        }
         progress("units", 3);
         std::vector<eawr::core::Diagnostic> skipped;
         const auto content = eawr::skirmish::session_content(tables.value(), {}, {}, eawr::units::ContentErrors::skip_object, &skipped);

@@ -15,6 +15,7 @@ LockstepSession::LockstepSession(SessionAdapter& adapter, MessageTransport& tran
     initial_tick_ = options.initial_tick;
     next_seal_ = initial_tick_;
     std::fill(received_through_.begin(), received_through_.end(), initial_tick_);
+    for (auto& digests : accepted_) digests.restart(initial_tick_, initial_tick_);
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
         const auto at = options.producer_sequences.find(seats_[peer].seat);
         if (at == options.producer_sequences.end()) continue;
@@ -80,6 +81,10 @@ core::Result<LockstepSession> LockstepSession::create(SessionAdapter& adapter, M
         }); !enabled)
             return core::Result<LockstepSession>::failure(enabled.error());
     }
+    // The host of two: a hash its guest's stream refuses stays pending, as the pairs of a mesh do. A lost guest departs; a stream
+    // that is still the same one also refuses the next sealed batch, and that ends the session.
+    if (monitor && count == 2 && transport.self() == 0 && options.unconfirmed_departure == UnconfirmedDeparture::host_continues)
+        static_cast<void>(monitor->on_link_repair(transport.self(), [](PeerIndex peer) { return peer == 1; }));
     return core::Result<LockstepSession>::success(LockstepSession(adapter, transport, std::move(seats), options, monitor));
 }
 
@@ -89,9 +94,9 @@ core::Diagnostic LockstepSession::connection_loss(PeerIndex peer, std::string_vi
         + std::string(cause) + " (peer " + std::to_string(peer) + ").");
 }
 
-core::Result<PumpResult> LockstepSession::fail(core::Diagnostic error) {
+core::Result<PumpResult> LockstepSession::fail(core::Diagnostic error, bool announce) {
     const auto code = std::find(resync_codes.begin(), resync_codes.end(), error.code);
-    if (options_.resync && (resync_ || refused_resync_epoch_ || code != resync_codes.end())) {
+    if (announce && options_.resync && (resync_ || refused_resync_epoch_ || code != resync_codes.end())) {
         Bytes abort{resync_abort_kind};
         append(abort, resync_ ? resync_->epoch : refused_resync_epoch_.value_or(std::max(resync_epoch_, reconnect_epoch_) + 1), 8);
         append(abort, code == resync_codes.end() ? 3 : static_cast<std::size_t>(code - resync_codes.begin()), 1);
@@ -100,7 +105,7 @@ core::Result<PumpResult> LockstepSession::fail(core::Diagnostic error) {
     }
     // #9636: every peer computes a simulation refusal at the same tick, but the first to end must not look like a lost
     // link to the others: say what ended it before the transport goes.
-    if (error.code == session_errors::simulation || error.code == session_errors::admission) announce_abort(error);
+    if (announce && (error.code == session_errors::simulation || error.code == session_errors::admission)) announce_abort(error);
     failure_ = std::move(error);
     return core::Result<PumpResult>::failure(*failure_);
 }
@@ -121,14 +126,16 @@ void LockstepSession::announce_abort(const core::Diagnostic& error) {
 }
 
 core::Result<void> LockstepSession::receive_abort(const Received& received) {
+    // A seat that already departed ends its own session only: over a pair that opened again it cannot end this one.
+    if (departed_[received.from] || agreed_departures_.contains(received.from)) return core::Result<void>::success();
     auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1);
     std::uint64_t tick{}, code_size{}, message_size{};
     if (!read(bytes, tick, 8) || !read(bytes, code_size, 1) || code_size == 0 || bytes.size() < code_size)
-        return refused<void>(session_errors::malformed, "invalid session abort");
+        return reject_frame(received.from, session_errors::malformed, "invalid session abort");
     const std::string code(reinterpret_cast<const char*>(bytes.data()), static_cast<std::size_t>(code_size));
     bytes = bytes.subspan(static_cast<std::size_t>(code_size));
     if (!read(bytes, message_size, 2) || message_size > max_abort_message || bytes.size() != message_size)
-        return refused<void>(session_errors::malformed, "invalid session abort");
+        return reject_frame(received.from, session_errors::malformed, "invalid session abort");
     std::string message(reinterpret_cast<const char*>(bytes.data()), static_cast<std::size_t>(message_size));
     // The sender already told everyone; do not echo it back.
     abort_announced_ = true;
@@ -149,12 +156,16 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
     if (failure_) return core::Result<PumpResult>::failure(*failure_);
     if (encode_departure_ && departed_[self_]) return core::Result<PumpResult>::success({});
     if (last_now_ && now_ms < *last_now_) return fail(diagnostic(session_errors::clock, "caller clock went backwards"));
+    // One fresh deadline per tick: a peer that keeps standing still on the same tick cannot put off a dead peer's loss for ever.
+    if (options_.own_stall_ms && last_now_ && now_ms - *last_now_ >= options_.own_stall_ms && resumed_tick_ != adapter_->completed_tick()) {
+        resumed_ms_ = now_ms; resumed_tick_ = adapter_->completed_tick();
+    }
     last_now_ = now_ms;
     if (!recorded_zero_ && !(options_.reconnect && options_.reconnect->rejoin_source)) {
         if (monitor_) {
             const bool end = options_.final_tick_count == initial_tick_;
-            const auto encoding = monitor_->needs_encoding(initial_tick_, end) ? adapter_->canonical_state() : Bytes{};
-            auto recorded = monitor_->record(initial_tick_, adapter_->state_hash(), encoding, {}, end);
+            auto encoding = monitor_->needs_encoding(initial_tick_, end) ? adapter_->canonical_state() : Bytes{};
+            auto recorded = monitor_->record_owned(initial_tick_, adapter_->state_hash(), std::move(encoding), {}, end);
             if (!recorded) return fail(recorded.error());
         }
         recorded_zero_ = true;
@@ -169,9 +180,17 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             galactic_recovery_input_bytes_ -= frame->frame.size();
         } else frame = transport_->poll();
         if (!frame) { receive_drained = true; break; }
+        const auto from = frame->from;
         auto accepted = receive(std::move(*frame));
-        if (!accepted) return fail(accepted.error());
+        // A receive refusal is never evidence that our simulation failed (#12404).
+        if (!accepted) return fail(accepted.error(), from < seats_.size() && !rejected_[from]);
     }
+    if (monitor_) for (const auto peer : monitor_->false_match_ends()) {
+        if (rejected_[peer]) continue;
+        if (auto rejected = reject_frame(peer, "EAWR-NET-0401", "desync summary contradicts the agreed match end"); !rejected)
+            return fail(rejected.error(), false);
+    }
+    observe_guest_stream(); // before the save barrier, which would otherwise hold a lost guest's departure back
     if (checkpoint_) {
         auto saved = service_checkpoint();
         if (!saved) return fail(saved.error());
@@ -184,7 +203,8 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
     if (receive_drained)
         if (auto checked = check_held_survivors(); !checked) return fail(checked.error());
     if (!deferred_resync_votes_.empty()) {
-        if (auto serviced = service_deferred_resync(); !serviced) return fail(serviced.error());
+        if (auto serviced = service_deferred_resync(); !serviced)
+            return fail(serviced.error(), monitor_->frozen() || serviced.error().code == resync_errors::overlap);
     }
     if (options_.resync && (resync_ || (monitor_ && monitor_->frozen()))) {
         auto serviced = service_resync();
@@ -252,7 +272,10 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             const auto expired = now_ms - wait_start(monitor_wait_->since_ms, monitor_wait_->peers) >= options_.completeness_timeout_ms;
             if (expired && mesh_ && mesh_->running())
                 monitor_wait_->since_ms = now_ms; // a pair-loss incident has its own deadlines
-            else if (expired) return fail(connection_loss(quietest(monitor_wait_->peers), "Required hash voter timed out"));
+            else if (expired) {
+                if (auto lost = lose_peer(quietest(monitor_wait_->peers), "Required hash voter timed out"); !lost) return fail(lost.error());
+                return core::Result<PumpResult>::success({});
+            }
         }
     } else monitor_wait_.reset();
     // Before the vote clock is read: a leave is settled by the departure rules, never ended by an expired delay vote.
@@ -307,7 +330,8 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             && now_ms - wait_start(waiting_->since_ms, waiting_->peers) >= options_.completeness_timeout_ms;
         if (expired && mesh_ && mesh_->running())
             waiting_->since_ms = now_ms; // a pair-loss incident has its own deadlines
-        else if (expired) return fail(connection_loss(quietest(waiting_->peers), "Required input batch timed out"));
+        else if (expired)
+            if (auto lost = lose_peer(quietest(waiting_->peers), "Required input batch timed out"); !lost) return fail(lost.error());
         return core::Result<PumpResult>::success({});
     }
     waiting_.reset();
@@ -406,9 +430,9 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
         const auto& completed = *result.completed;
         const bool end = completed.completed_tick == options_.final_tick_count;
         const bool exchange = monitor_->needs_encoding(completed.completed_tick, end);
-        const auto encoding = exchange ? adapter_->canonical_state() : Bytes{};
-        auto recorded = monitor_->record(completed.completed_tick,
-            completed.world_only && exchange ? adapter_->state_hash() : completed.state_sha256, encoding, input, end);
+        auto encoding = exchange ? adapter_->canonical_state() : Bytes{};
+        auto recorded = monitor_->record_owned(completed.completed_tick,
+            completed.world_only && exchange ? adapter_->state_hash() : completed.state_sha256, std::move(encoding), input, end);
         if (!recorded) return fail(recorded.error());
     }
     if (departure_handler_ && !result.departures.empty()) {

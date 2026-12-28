@@ -15,12 +15,18 @@ struct Json {
     enum class Type { null, boolean, number, string, array, object } type{Type::null};
     std::string text;
     std::vector<Json> items;
-    std::vector<std::pair<std::string, Json>> members;
-    const Json* find(std::string_view name) const {
-        for (const auto& [key, value] : members) if (key == name) return &value;
-        return nullptr;
-    }
+    struct Member; // complete only after Json: a pair of an incomplete Json does not compile with Clang
+    std::vector<Member> members;
+    const Json* find(std::string_view name) const;
 };
+struct Json::Member {
+    std::string key;
+    Json value;
+};
+const Json* Json::find(std::string_view name) const {
+    for (const auto& [key, value] : members) if (key == name) return &value;
+    return nullptr;
+}
 class JsonReader {
 public:
     explicit JsonReader(std::string_view text) : text_(text) {}
@@ -64,7 +70,7 @@ private:
                     if (!key || !take(':')) return {};
                     auto member = parse_value(depth + 1);
                     if (!member) return {};
-                    value.members.emplace_back(std::move(*key), std::move(*member));
+                    value.members.push_back({std::move(*key), std::move(*member)});
                 } while (take(','));
                 if (!take('}')) return {};
             }

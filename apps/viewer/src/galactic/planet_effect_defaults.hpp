@@ -25,12 +25,24 @@ struct PlanetEffectDefaults final {
     // MT-07 (legacy #10103): the mounted MeshAdditive effect samples anisotropically, so the planets' sunlight glows do.
     bool glow_anisotropic{};
     std::optional<assets::Vec3f> city_color{};
-    // The mounted Planet.fx is another effect (CEM-12 alias), which does not mask its city lights with the base alpha.
-    bool planet_aliased{};
+    // CEM-12: the mounted content these values are from; it says which program a surface's effect really is
+    // (scene::mounted_effect_alias). Absent = every effect is what its name says.
+    const vfs::Vfs* mounted{};
 };
 
 // Whether a compiled effect declares anisotropic minification on a sampler.
 [[nodiscard]] bool samples_anisotropically(const assets::EffectView& effect);
+
+// MT-09 (legacy #6779): the same question for the compiled effect a surface names ("MeshAdditive2x.fxo" or ".fx"), read from the
+// mounted content. An effect without a readable compiled file does not.
+[[nodiscard]] bool mounted_effect_samples_anisotropically(const vfs::Vfs& filesystem, std::string_view effect);
+
+// MT-09: turns the mipmapped sampler hints of a shader program into anisotropic ones; the level stays the render profile's.
+inline void request_anisotropic_sampling(std::string& program) {
+    constexpr std::string_view from = "filter_linear_mipmap,", to = "filter_linear_mipmap_anisotropic,";
+    for (std::size_t at = program.find(from); at != std::string::npos; at = program.find(from, at + to.size()))
+        program.replace(at, from.size(), to);
+}
 
 // Reads data/art/shaders/planet.fxo (an unreadable effect gives no planet defaults) and meshadditive.fxo.
 [[nodiscard]] PlanetEffectDefaults mounted_planet_defaults(const vfs::Vfs& filesystem);
@@ -70,13 +82,16 @@ inline void bind_planet_atmosphere(presentation::MaterialDescription& material, 
     if (atmosphere.bind_default_power) material.bindings.push_back({"AtmospherePower", *defaults.atmosphere_power});
 }
 
-// The battle backdrop, populated and loading-screen planets: the rim inputs, and the effect's city colour when the model
-// sets none (GPR-03). The galaxy material draws no city lights, so it is not given the colour. Under an aliased Planet.fx
-// no colour is bound at all (an unbound colour is black): that effect's textures carry no light mask in the base alpha.
+// The battle backdrop, populated and loading-screen planets: the rim inputs, the effect's cloud rate when the model sets
+// none (GPR-05; no readable default means still clouds), and its city colour (GPR-03). The galaxy material draws no city
+// lights, so it is not given the colour. A planet of an aliased Planet.fx (CEM-12) never comes here: it draws with the
+// effect it really is.
 inline void bind_battle_planet(presentation::MaterialDescription& material, const PlanetEffectDefaults& defaults) {
     bind_planet_atmosphere(material, defaults);
+    const auto rate = [](const presentation::MaterialBinding& binding) { return core::iequals(binding.name, "CloudScrollRate"); };
+    if (std::none_of(material.bindings.begin(), material.bindings.end(), rate) && defaults.cloud_scroll_rate)
+        material.bindings.push_back({"CloudScrollRate", *defaults.cloud_scroll_rate});
     const auto city = [](const presentation::MaterialBinding& binding) { return core::iequals(binding.name, "CityColor"); };
-    if (defaults.planet_aliased) { std::erase_if(material.bindings, city); return; }
     if (std::none_of(material.bindings.begin(), material.bindings.end(), city) && defaults.city_color)
         material.bindings.push_back({"CityColor", *defaults.city_color});
 }

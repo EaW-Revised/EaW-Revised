@@ -79,10 +79,22 @@ last physical step. At brake entry the discrete coast can be half a step shorter
 continuous braking distance. If that would leave the walker short of the goal it retains
 entry speed on the first brake sample. Temporary paths and formations retain their own endpoint rules.
 
-Land section 28 writes the walker records after the ongoing effects and before the
-Force-disable stamps. Live members follow movement roster order, then detached
+Land state writes the walker records (version 29) after the ongoing effects and the
+melee duels (version 30), and before the Force-disable stamps.
+Live members follow movement roster order, then detached
 occupants follow garrison entry and member order. Both counts come from the earlier
-rosters. The reader rejects section 27 before it attempts to read these records.
+rosters. The reader rejects section 28 before it attempts to read these records.
+Each walker saves authored pivot durations, its committed step and the turn-only
+flag. Opening and exit poses hold yaw. A full, half or quarter step owns its
+direction and rate through the step boundary. A chase turn ends at rest, while a
+travel order can leave its exit pose directly into the first translating sample.
+On a direct leg the authored side-error range governs the return to the line.
+The final stop retains its entry heading even when the body passes beside the goal.
+Only a replaced order runs out the old stop: a walker that a contact held for one visit walks on.
+A lone walker shares its container's rounded step only while its hull faces that step within one turn
+sample. On a contact route or at a corner it keeps its own step. In the original's
+open-ground AT-ST trace, reversal included, no step was more than 1.7 degrees off the hull. A contact
+route has not been captured.
 
 Final approach or loss of the walking request selects an end region once. The movement cycle is
 divided equally across available end clips. The walker carries the within-region frame and holds
@@ -161,8 +173,9 @@ primary by collision class, formation length, higher first-member ID, then
 lower maximum speed when both formations are unavailable (LR3-10). Ordinary
 path-around routes the yielding actor; pass and deadlock escape route primary.
 Pass admission, offset compatibility, path acceptance, collision lock and the
-two escape-direction admissions are explicit instance inputs. Crush/flee and
-attack decisions are outside this service.
+two escape-direction admissions are explicit instance inputs. A body that
+scatters from a crusher has its own row here (LC-110..112): only that body acts, the
+crusher is never stopped or slowed. Attack decisions are outside this service.
 
 Repulsion eligibility (WLPA-82): the moving/stopped repulsion of WLPA-57/60/81 applies when both members'
 authored collision class is Infantry or Bike; the object kind is not read. Any other class keeps the
@@ -250,7 +263,9 @@ pair stays held apart), and the soldiers steer as in repulsion until the pair no
 longer meets. A friendly or neutral soft pair keeps WLPA-57's repulsion
 fallthrough. A deadlock with several sources, which
 has no escape, counts one failed attempt per retry count; a failed escape and a
-released escape route keep the row deadlocked.
+released escape route keep the row deadlocked. A terrain detour that another body
+holds is no failed attempt while the search budget lasts, nor is a terrain search
+refused because the squad walks the route of another contact.
 
 Physical pair guards evaluate relative swept proposals in a partitioned phase,
 then stop blocked members and parent trackers in ordered commit. A current

@@ -29,7 +29,7 @@ class FilesPageContracts(unittest.TestCase):
         self.client = contract.Interactive(args=["--user-data", str(self.user), "--loadcheck-helper", str(FAKE)])
         self.counter = 0
         hello = self.call("hello")
-        self.assertEqual(hello["result"]["protocol"], {"major": 1, "minor": 19})
+        self.assertEqual(hello["result"]["protocol"], {"major": 1, "minor": 22})
         self.assertIn("files.page", hello["result"]["capabilities"])
         self.assertIn("result", self.call("game.find", hint=str(self.game)))
         self.profile = {"id": "file-index", "name": "file-index", "layers": [{"key": "mods:Leaf", "root": str(self.mod)}]}
@@ -105,7 +105,7 @@ class FilesPageContracts(unittest.TestCase):
         cache = next((self.user / "mods/cache/loadcheck").glob("*.files"))
         data = cache.read_bytes()
         wrong = bytearray(data)
-        struct.pack_into("<Q", wrong, 11, 3)
+        struct.pack_into("<Q", wrong, 11, struct.unpack_from("<Q", data, 11)[0] + 1)
         cache.write_bytes(wrong)
         self.assertFalse(self.page()["result"]["ready"], "new cache versions require rebuild")
         self.assertEqual(self.page(cursor=first["next_cursor"])["error"]["code"], "EAWR-MODS-SVC-0005")
@@ -118,6 +118,23 @@ class FilesPageContracts(unittest.TestCase):
         self.assertFalse(changed["ready"])
         self.assertNotEqual(changed["chain_fingerprint"], first["chain_fingerprint"])
         self.assertEqual(self.page(cursor=first["next_cursor"])["error"]["code"], "EAWR-MODS-SVC-0005")
+
+    def test_same_size_rewrite_with_an_unchanged_file_time_is_read_again(self):
+        # Two writes within one system clock tick get the same file time. The time is set by hand (in the future, so it
+        # never counts as settled) to make that case independent of the host's speed.
+        self.build()
+        cache = next((self.user / "mods/cache/loadcheck").glob("*.files"))
+        stamp = time.time_ns() + 3_600_000_000_000
+        os.utime(cache, ns=(stamp, stamp))
+        self.assertTrue(self.page()["result"]["ready"])
+        before = cache.stat()
+        wrong = bytearray(cache.read_bytes())
+        struct.pack_into("<Q", wrong, 11, struct.unpack_from("<Q", wrong, 11)[0] + 1)
+        cache.write_bytes(wrong)
+        os.utime(cache, ns=(stamp, stamp))
+        after = cache.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_size), (before.st_mtime_ns, before.st_size))
+        self.assertFalse(self.page()["result"]["ready"], "a same-size rewrite in one clock tick is seen")
 
     def test_read_only_roots_and_wrong_profile_cursor(self):
         roots = (self.mod, self.game)

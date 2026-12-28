@@ -5,10 +5,16 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/data/tag_trace.hpp"
 
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <span>
 #include <unordered_set>
 #include <utility>
 
@@ -40,10 +46,69 @@ constexpr HardpointTypeName hardpoint_types[] = {
 struct Frames final {
     const assets::Model* model{};
     std::vector<sim::math::Mat3x4> frames;
-    // Private to one ordered loader, one model path and its fixed bind pose.
+    // Private to one load, one model path and its fixed bind pose. Types decoded side by side share it under the lock.
+    mutable std::mutex collision_mutex;
     mutable std::map<decltype(sim::math::Mat3x4::rows), std::vector<CollisionMesh>> collision;
     void append_collision(const sim::math::Mat3x4& base, std::uint32_t hardpoint, std::vector<CollisionMesh>& out) const;
 };
+
+// The models of one load, each looked up and posed once, also when types are decoded side by side. Only the loading thread
+// calls the caller's model lookup and its `model_taken` hook; any thread may pose a model that was looked up.
+class FrameCache final {
+public:
+    struct Slot final {
+        // The lookup's outcome, final before another thread can find the slot.
+        const assets::Model* model{};
+        std::exception_ptr refused; // what the caller's lookup threw: every type that asks for the model gets it
+        // The pose, built by the first type that uses it.
+        std::once_flag posed;
+        Frames frames; // frames.model is set only when the model loaded and its bind pose is usable
+        bool loaded{};
+        std::string source_id, layer_id;
+        std::optional<std::string> failure;
+        std::exception_ptr pose_error;
+    };
+    // The slot of a path that was looked up, else null; it stays where it is for the cache's lifetime.
+    [[nodiscard]] Slot* find(const std::string& path) const;
+    // Asks the caller for the model. Loading thread only, once per path.
+    [[nodiscard]] Slot& look_up(const LoadInput& input, const std::string& path);
+    // The model path a hardpoint attaches; empty for none.
+    [[nodiscard]] std::string attached_path(const data::Catalog& catalog, const std::string& hardpoint);
+private:
+    mutable std::mutex mutex_;
+    std::map<std::string, std::unique_ptr<Slot>> slots_;
+    std::map<std::string, std::string> attached_;
+};
+
+// Where a helper gets a model nobody looked up yet: from the loading thread, in the order of a serial load.
+class ModelDesk {
+public:
+    // `more`: the type may still ask for another new model.
+    [[nodiscard]] virtual FrameCache::Slot& ask(const std::string& path, bool more) = 0;
+    // The type asks for no further new model.
+    virtual void settle() = 0;
+protected:
+    virtual ~ModelDesk() = default;
+};
+
+// Tests only: called before a helper starts and before its profile is merged; it may throw.
+enum class CrewStep : std::uint8_t { start, merge };
+inline std::atomic<void (*)(CrewStep, unsigned helper)> crew_step_hook{nullptr};
+
+// What decoding one queued type produced, before it joins the load (Loader::commit).
+struct DecodedType final {
+    std::vector<UnitType> units; // none or one
+    std::vector<HardpointHealthDefault> health_defaults;
+    Report report;
+    std::vector<std::pair<std::string, UnitKind>> queue;
+    std::vector<std::string> projectile_ids, production_ids, priority_ids;
+    // The models the type asked for, in order, with the row of `report.unresolved` that says one is unusable.
+    std::vector<std::pair<std::string, std::optional<std::size_t>>> models;
+    std::exception_ptr error;
+    bool decoded{}; // false with no error: the load stopped before this type
+};
+
+class DecodeCrew;
 
 [[nodiscard]] bool is_weapon(const HardpointType type) noexcept;
 [[nodiscard]] bool has_behavior(Object& object, const std::string_view behavior);
@@ -73,6 +138,13 @@ struct ProjectileUse final {
 class Loader final {
 public:
     Loader(const LoadInput& input, UnitTables& tables, Report& report, bool placement_index = false);
+    // A helper of `parent` that decodes single types into `tables` and `report`, its own; decode() hands each result out.
+    Loader(const Loader& parent, UnitTables& tables, Report& report, ModelDesk& desk);
+    ~Loader();
+    Loader(const Loader&) = delete;
+    Loader& operator=(const Loader&) = delete;
+
+    [[nodiscard]] DecodedType decode(const std::string& id, UnitKind kind);
 
     void run(const std::vector<std::string>& types, const std::vector<std::string>& obstacles);
     void read_land_statics(std::span<const std::string> types) {
@@ -84,11 +156,20 @@ private:
         return input_.cancel != nullptr && input_.cancel->load(std::memory_order_acquire);
     }
     void enqueue(const std::string& id, const UnitKind kind);
+    // Decodes the queue from `loaded` to its end, whatever it grows to. A large enough batch is decoded side by side and
+    // committed in queue order, so the tables, the reports and the queue are those of decoding one type after the other.
+    // False when the load was cancelled.
+    [[nodiscard]] bool decode_queue(std::size_t& loaded);
+    [[nodiscard]] unsigned decode_threads() const;
+    void commit(DecodedType&& decoded);
+    void want_priority_set(const std::string& id);
+    void add_health_default(HardpointHealthDefault row);
 
     // The unit `id` is done (loaded or failed): tell the decode-ahead when no queued unit still waits for its hinted model
     // and the loader never asked for it.
     void release_hint(const std::string& id);
 
+    void bind_land_payload(Object& object, UnitType& unit, Ability& ability, const AbilityFields& row);
     void want_projectile(const std::string& id);
     // WFP-02 (#10210): the type resolves to an object class other than Projectile (read from the catalog, never from a name).
     bool names_game_object_class(const std::string& id);
@@ -99,7 +180,12 @@ private:
 
     void record_layers(const Object& object);
 
-    const Frames* frames(const std::string& path, const std::string& owner);
+    // `more`: the type may ask for other models after this one (it only holds back the lookups of later types).
+    const Frames* frames(const std::string& path, const std::string& owner, bool more = true);
+    // Whether a hardpoint of the type attaches a model nobody looked up yet.
+    [[nodiscard]] bool attaches_new_model(const std::string& id);
+    // The type being decoded asks for no further new model.
+    void settle() { if (desk_ != nullptr) desk_->settle(); }
 
     // A bone of the owner model; failing that, a bone of the hardpoint's
     // attached model (loaded only then) placed at the owner's attachment bone.
@@ -142,7 +228,10 @@ private:
     void load_bonus_abilities(Object& object, UnitType& unit, const std::string& name, const AbilityFields& child_text);
     void load_nested_abilities(Object& object, UnitType& unit);
     void load_land_nested_abilities(Object& object, UnitType& unit);
-    [[nodiscard]] std::uint32_t land_ability_clip_frames(const UnitType&, Object&, std::string_view clip) const;
+    [[nodiscard]] std::uint32_t land_ability_clip_frames(const UnitType&, Object&, std::string_view clip,
+        bool almost_finished = false, std::uint32_t authored_frame = 0) const;
+    [[nodiscard]] std::optional<Vec3> land_throw_point(const UnitType&, Object&, const std::string& bone, std::string_view clip,
+        std::uint32_t frame);
     void load_land_reflectors(Object& object, UnitType& unit);
     void load_land_attacks(Object& object, UnitType& unit);
     void load_land_weapon_swap(Object& object, UnitType& unit); // WLAB-71 (#3239)
@@ -158,6 +247,8 @@ private:
     void read_object_weapon(Object& object, UnitType& unit, const Frames* model, bool object_damage);
     // WDP-01: the weapon bones' places at each frame of a SPOILER_LOCK type's DEPLOY and UNDEPLOY clips.
     void load_deploy_poses(Object& object, UnitType& unit);
+    void load_standing_weapon(Object& object, UnitType& unit, const Frames& model);
+    void load_deployed_weapon(Object& object, UnitType& unit, const Frames& model);
     // LS shoot PR 1: a ground object's body in a land table (Land_Model_Name, health, armor, weapon, targeting,
     // collision and death rows) and its ordinary weapon mounts.
     void load_land_body(Object& object, UnitType& unit);
@@ -176,6 +267,7 @@ private:
     LandCompanyMember land_member(Object& object);
     LandGarrisonData land_garrison(Object& object);
     LandLocomotionData land_locomotion(Object& object);
+    void load_land_duels();
     void load_land_movement_classes();
     void load_land_static(Object& object);
     // LE-LOADER: a land build pad or construction child (TACTICAL_BUILD_OBJECTS / TACTICAL_UNDER_CONSTRUCTION): the pad
@@ -183,6 +275,8 @@ private:
     // the same tags as the space path. The space decode is deliberately not shared: its enqueue order is the type-table order
     // that the space content identity and the replay pins rest on, so it stays byte-identical.
     void load_land_pad(Object& object, UnitType& unit);
+    void load_damage_stages(Object& object, UnitType& unit);
+    void load_fog_memory(Object& object, UnitType& unit);
     // LC-86 (#6183): the fog inputs shared by a land body and a placed static row.
     LandRevealInputs read_land_reveal(Object& object);
 
@@ -199,6 +293,7 @@ private:
 
     // #71: a map object type's footprint alone.
     void load_obstacle(const std::string& id);
+    [[nodiscard]] bool authors_weapon_hardpoint(Object& object);
 
     SpaceFootprint read_footprint(Object& object, const Frames* model);
 
@@ -218,8 +313,13 @@ private:
     UnitTables& tables_;
     Report& report_;
     bool placement_index_{};
-    std::map<std::string, std::string> xml_digests_;
-    std::map<std::string, Frames> models_;
+    bool helper_{};
+    ModelDesk* desk_{}; // helper only
+    std::shared_ptr<const std::map<std::string, std::string>> xml_digests_;
+    std::shared_ptr<FrameCache> models_;
+    std::set<std::string> asked_models_; // whose input row or failure this loader has reported
+    std::vector<std::pair<std::string, std::optional<std::size_t>>> model_requests_; // helper only (DecodedType::models)
+    std::unique_ptr<DecodeCrew> crew_;
     std::vector<std::pair<std::string, UnitKind>> queue_;
     std::set<std::string> queued_;
     std::map<std::string, std::string> hinted_path_; // lower-case unit id -> model path handed to model_hint

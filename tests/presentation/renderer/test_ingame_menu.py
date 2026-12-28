@@ -88,13 +88,28 @@ class InGameMenuContracts(unittest.TestCase):
         host = read("apps/viewer/src/viewer_host_process.cpp")
         frame = host.split("void ViewerHost::process_campaign_frame(", 1)[1].split("\n}\n", 1)[0]
         failed = frame.split("if (*exit_code != 0) {", 1)[1].split("stop(*exit_code);", 1)[0]
-        self.assertIn("return_failed_campaign(reason)", failed)
+        # #12200: the notice gets the shortened text with the cause; the log line before it keeps the full reason.
+        self.assertIn("return_failed_campaign(galactic_mode_->failure_notice())", failed)
+        self.assertIn("reason = galactic_mode_->failure();", failed)
+        mode = read("apps/viewer/src/galactic/galactic_mode.cpp")
+        notice = mode.split("std::string GalacticMode::failure_notice() const {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("platform::campaign_loading_notice_text(state_->failure, state_->content_folders)", notice)
         self.assertLess(failed.index("printerr"), failed.index("return_failed_campaign"))
         ret = host.split("bool ViewerHost::return_failed_campaign(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("front_end_->show_refusal(", ret)
         self.assertIn("skirmish_setup_->show_refusal(", ret)
         self.assertLess(ret.index("galactic_mode_->close();"), ret.index("memdelete(galactic_host_)"))
         self.assertNotIn("stop(", ret)
+
+    def test_a_failed_campaigns_report_is_kept_before_the_menu_can_replace_it(self):
+        # #12201: the menu's exit writes the front end's report to the campaign's path. The campaign's report is
+        # final once it is closed, and its path is gone once the mode is.
+        host = read("apps/viewer/src/viewer_host_process.cpp")
+        ret = host.split("bool ViewerHost::return_failed_campaign(", 1)[1].split("\n}\n", 1)[0]
+        menu = ret.split("    if (front_end_) {", 1)[1].split("return true;", 1)[0]
+        keep = menu.index("keep_campaign_failure_report(galactic_mode_->report_path())")
+        self.assertLess(menu.index("galactic_mode_->close();"), keep)
+        self.assertLess(keep, menu.index("leave_campaign_to_menu();"))
 
     def test_the_campaign_menu_options_and_quit_are_wired(self):
         widget = read("apps/viewer/src/galactic/save_dialog_widget.cpp")

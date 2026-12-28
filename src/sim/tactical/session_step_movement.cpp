@@ -72,7 +72,7 @@ core::Result<void> session_detail::Tick::gather() {
         const auto range = gather_partitions == 1 ? PartitionRange{0, handles.size()} : partition_range(partition, handles.size());
         for (auto index = range.begin; index < range.end; ++index) {
             const auto [id, handle] = handles[index];
-            moving[index] = impl_->live_at(id, handle);
+            moving[index] = impl_->live_at(id, handle, &moving[index]);
             // WHE-51: these are derived scratch values. Early projectile delivery
             // reads the carried current modes before this ship's ability service.
             impl_->refresh_damage_modes(moving[index]);
@@ -1068,6 +1068,7 @@ core::Result<void> session_detail::Tick::open_staging() {
         }
     }
     staging_->departures = impl_->departures;
+    staging_->sensor_jams = impl_->sensor_jams;
     for (auto& [id, departure] : staging_->departures) if (departure.frames_left > 0) --departure.frames_left;
     staging_.value().ledgers.emplace(impl_->ledgers);
     impl_->pad_stage.begin(impl_->pads, impl_->pads.size());

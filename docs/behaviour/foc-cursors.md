@@ -155,8 +155,10 @@ concentrate fire, lucky shot and ion shot): a hostile contact the filter refuses
 pointer and a click on it is refused with the usual feedback (legacy EAWR-7186). Retail applies the same
 filter in the same way to whatever object is under the pointer, so a craft is aimable exactly when its
 own category or type is listed (the stock energy-weapon filter lists Fighter and Bomber; a mod's filter
-may not). The other restrictions of the activation (hyperspace, duel, target model, nebula, range, fog)
-have no shared admission query yet; a shared evaluated predicate must cover them before full CU-09
+may not). The aimed target's nebula, shield, projectile-collision and ship-locomotor restrictions come from
+the simulation's own handler predicate (`special_target_admitted`), so pointer, click and activation agree.
+The remaining restrictions (hyperspace, duel, target model, range, fog) have no shared admission query yet;
+a shared evaluated predicate must cover them before full CU-09
 parity can be claimed; the ordinary hostile-ship and empty-space GPU pair does not establish that
 parity (legacy EAWR-578). These restrictions must not be invented by the cursor adapter.
 CU-12 matches current simulation point admission. BARRAGE's separate debug-build

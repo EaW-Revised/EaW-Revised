@@ -46,6 +46,13 @@ Output: the card in each slot, the column borders, and on a click the new select
   health is the same mean of the members still standing, and a click selects the squad. A selected squad is
   one card, never one per trooper. Source: owner report and stock company/team data; the card art and health
   rule for land are not debug-build verified separately (unverified, least visible choice: the space rule).
+  A land company forms a team only when its first created member authors `Create_Team`. Without one there is no
+  squad: each member is selected on its own, and its card, name, description and abilities are that member type's,
+  never the bought company's (project: the card keeps the member's command wrapper as its click target). Seen in
+  debug-build captures on Naboo (2026-12-22): Han Solo and Chewbacca each show their own card and popup, and a box
+  around both shows two cards; the artillery brigade's vehicles and spotters likewise show their own cards (four
+  for the whole brigade). The two droids, which author `Create_Team`, stay one selection with one card under the
+  team's name although their company authors `Is_Homogeneous` No.
 - L-3 (CARD-2). The debug build's stacking compares the exact object type and ability
   status; ship class and shared ability do not merge different types into one stack. A stack keeps
   the ability of its first unit. Stacks keep first-seen order.

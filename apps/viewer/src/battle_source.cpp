@@ -31,7 +31,7 @@ const BattleSource* local_battle_source(const std::string_view fixture) {
     static const AttractSource attract;
     static const ReplaySource replay;
     static const MeleeSource melee;
-    if (fixture == "attract") return &attract;
+    if (fixture == live_session::attract_fixture) return &attract;
     if (fixture == "replay") return &replay;
     if (fixture == "melee") return &melee;
     if (fixture == "m2") return &m2;

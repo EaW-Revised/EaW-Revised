@@ -10,6 +10,8 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace eawr::viewer::galactic {
 
@@ -46,6 +48,25 @@ namespace eawr::viewer::galactic {
     note.effective_value = "the surface is drawn without that part";
     note.message = "surface " + std::string(mesh) + " (" + std::string(shader) + ") is drawn without a part: " + std::string(cause);
     return note;
+}
+
+// A planet none of whose surfaces is drawn shows the plain placeholder sphere in its owner's colour: grey for a neutral one.
+// Each surface then gets the note that says why it was left out. A planet that keeps at least one surface gets none.
+template <typename Surfaces>
+[[nodiscard]] std::vector<core::LoadNote> undrawn_planet_notes(const vfs::Vfs& filesystem, const std::string_view path,
+                                                               const Surfaces& surfaces) {
+    std::vector<core::LoadNote> notes;
+    for (const auto& surface : surfaces) {
+        if (surface.status == "drawn") return {};
+        auto note = surface_skipped_note(filesystem, path, surface.mesh, surface.shader, surface.cause);
+        note.effective_value = "no surface of the planet is drawn; a plain sphere stands in for it";
+        notes.push_back(std::move(note));
+    }
+    if (notes.empty()) {
+        notes.push_back(surface_skipped_note(filesystem, path, "(none)", {}, "the model has no visible surface"));
+        notes.back().effective_value = "nothing of the planet is drawn; a plain sphere stands in for it";
+    }
+    return notes;
 }
 
 } // namespace eawr::viewer::galactic

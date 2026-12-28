@@ -119,18 +119,18 @@ struct RawField final {
 // colour = float3 at mini 0x00+i, intensity = float at 0x05+i, heading =
 // float at 0x08+i and elevation = float at 0x0b+i (radians, turned into a
 // direction by retail_light_direction, R-LIT-01); specular = float3 at 0x03;
-// ambient = float3 at 0x04. The first occurrence of each ID is the one
-// read (see diagnose_candidate_environment). Returns nullopt when any of those
-// fields is absent, the wrong size or not finite. The shadow colour is the
-// float3 at 0x17, which has a per-record default (0.5, 0.5, 0.5) and may be
-// absent; present, it must be twelve bytes and finite like the colour fields
+// ambient = float3 at 0x04. The last readable occurrence of each ID is the one
+// read (see CandidateFieldResult). Returns nullopt when any of those fields is
+// absent, too short or not finite. The shadow colour is the float3 at 0x17,
+// which has a per-record default (0.5, 0.5, 0.5) and may be absent; present, it
+// must hold twelve bytes and be finite like the colour fields
 // (R-DEC-04, R-DEC-07 in docs/behaviour/p1-effective-environment.md).
 [[nodiscard]] std::optional<Environment> candidate_environment(std::span<const RawField> fields);
 
 // --- candidate field diagnostics ---------------------------------------------
 
 // Per-field outcome of reading one candidate mini. Only shape is checked:
-// presence, byte size and IEEE finiteness. No range, default or semantic check
+// presence, enough bytes (`wrong_size` means too short) and IEEE finiteness. No range, default or semantic check
 // is applied, so `decoded` says nothing about whether the mapping is right.
 enum class CandidateFieldStatus : std::uint8_t { decoded, missing, wrong_size, nonfinite };
 
@@ -157,10 +157,11 @@ inline constexpr std::uint32_t shadow_color_field_id = 0x17U;
 inline constexpr std::size_t shadow_color_field_size = 12U;
 
 // Owns no bytes and no span, so it stays valid after the input is released.
-// When an ID occurs more than once, the FIRST occurrence in input order is the
-// one judged and decoded, even if it is malformed and a later one is valid;
-// later occurrences are only counted. (This differs on purpose from the map
-// reference ledger, where the last valid mini supplies the resolved row.)
+// When an ID occurs more than once, the LAST occurrence that holds the expected
+// bytes is the one decoded (R-DEC-02), a longer one as its prefix (R-DEC-03).
+// A short scalar is skipped when another occurrence can be read; a short float3
+// is selected and fails the field whatever else there is (R-DEC-04). Finiteness
+// plays no part in the choice: a non-finite last read is `nonfinite`.
 struct CandidateFieldResult final {
     std::uint32_t id{};
     CandidateFieldStatus status{CandidateFieldStatus::missing};
@@ -267,6 +268,14 @@ inline constexpr std::array<float, 3> hemisphere_directional{2.0F, 1.88F, 1.72F}
 [[nodiscard]] Matrix4 render_to_source(const Matrix4& matrix) noexcept;
 [[nodiscard]] IrradianceMatrices render_to_source(const IrradianceMatrices& matrices) noexcept;
 [[nodiscard]] Vec3 render_to_source(Vec3 vector) noexcept;
+
+// The light of the background scene, sky and backdrop planets (SKD-02): the sun and the ambient colour; the fill lights 1
+// and 2 do not reach it. `fill` holds the ambient colour and those two, so what `all` has more is the sun.
+struct BackgroundIrradiance final {
+    IrradianceMatrices all{}, fill{};
+};
+[[nodiscard]] BackgroundIrradiance background_irradiance(const IrradianceMatrices& all, const IrradianceMatrices& fill,
+    const std::array<float, 3>& ambient) noexcept;
 
 // Retail DIR_LIGHT_OBJ_VEC (R-LIT-06, legacy #3824): the light's world vector as a four-component vector with w = 0,
 // transformed as a row vector by the model's inverse transform and then normalized as a four-component vector. A

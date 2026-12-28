@@ -491,6 +491,37 @@ bool matches_point(Vec2 actual, land_path_battery::Point recorded) {
     return std::abs(real(actual.x) - recorded.x) <= 0.01 && std::abs(real(actual.y) - recorded.y) <= 0.01;
 }
 
+// One line per step of a single order, with the answer of the terrain test that uses the body radius (no authored grid width).
+// Two builds that travel a different distance on the same route part at the first line that differs.
+void print_walk(const Prepared& prepared, const EntityId id, const Vec2 goal, const std::uint64_t ticks) {
+    auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto* movement = session.land_movement();
+    const sim::InlineExecutor serial;
+    const auto body = [&]() -> const LandMovingMember& {
+        for (const auto& member : movement->members()) if (movement->squads()[member.squad].object == id) return member;
+        throw std::runtime_error("missing walk subject");
+    };
+    auto last = body().position;
+    for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+        if (tick == 5) must(session.submit(PlayerCommand{{tick, 1, 1}, {id}, MovePayload{{goal.x, goal.y, {}}}}));
+        static_cast<void>(take(session.step(serial)));
+        const auto& member = body();
+        if (member.position == last) continue;
+        const auto& squad = movement->squads()[member.squad];
+        std::string rows;
+        for (const auto& row : movement->contacts()) if (row.first == id || row.second == id)
+            rows += ' ' + contact_kind_name(row.kind) + '/' + contact_state_name(row.state) + '/' + std::to_string(row.first) + '-'
+                + std::to_string(row.second) + "/s" + std::to_string(row.first_stopped ? 1 : 0) + std::to_string(row.second_stopped ? 1 : 0);
+        const bool radius_admits = land_segment_admitted(*session.land_occupancy(), last, member.position, member.profile.radius, member.mask);
+        std::cout << "WALK," << tick << ',' << std::setprecision(9) << real(member.position.x) << ',' << real(member.position.y) << ','
+            << real(member.facing) << ',' << real(member.speed) << ',' << radius_admits << ',' << real(squad.position.x) << ','
+            << real(squad.position.y) << ',' << real(squad.speed) << ',' << real(squad.assigned_speed) << ',' << squad.terrain_blocked << ','
+            << order_name(squad.order) << ',' << squad.next_node << '/' << squad.path.nodes.size() << ',' << squad.temporary_path.nodes.size()
+            << ',' << movement->contacts().size() << ',' << rows << std::setprecision(6) << '\n';
+        last = member.position;
+    }
+}
+
 void run_path_battery(Prepared& prepared, const land_path_battery::MapCases& field,
     const std::string_view company, const bool smoke) {
     const auto& matrix = land_path_battery::expected_orders;
@@ -537,7 +568,8 @@ void run_path_battery(Prepared& prepared, const land_path_battery::MapCases& fie
         MIssue order;
         order.ids = {id}; order.goal = goal; order.category = category; order.selection = "single";
         order.tick = 5;
-        const auto run = run_scenario(prepared, serial, MScenario{"battery", {order}}, 2400);
+        // An AT-AT spends about 150 ticks on its first turn. Let the longest Naboo detour end before the cap.
+        const auto run = run_scenario(prepared, serial, MScenario{"battery", {order}}, 3000);
         if (run.outcomes.size() != 1) throw std::runtime_error("no path battery outcome");
         const auto& r = run.outcomes.front();
         std::cout << "BATTERY," << field.name << ',' << company << ',' << r.type << ',' << category
@@ -557,6 +589,25 @@ void run_path_battery(Prepared& prepared, const land_path_battery::MapCases& fie
                 << ", nodes " << r.path_nodes << ", stopped " << r.stopped;
         expect(core::iequals(r.type, row->member) && matches_point(r.start, field.start)
             && route_matches && r.cause == expected.cause && r.d_goal_final <= expected.max_distance, message.str());
+        if (field.name == "naboo" && company == "Imperial_Heavy_Assault_Company" && matches_point(goal, {1440, 3640})) {
+            // #12441: 182.3986 before walkers kept their positions on the coarse grid measured in the
+            // original's braking (#11841). The settle tick did not move.
+            std::ostringstream walk;
+            walk << "Naboo AT-AT (1440, 3640) expected settle tick 604 and travel 182.4045, got "
+                 << r.tick_settled << " and " << std::setprecision(9) << r.moved;
+            expect(r.tick_settled == 604 && std::abs(r.moved - 182.4045) <= 0.0005, walk.str());
+        }
+        // The scout can still reach this click after several unnecessary stop-turns.
+        // Check the walk itself against the six-significant-digit stock order log.
+        if (field.name == "naboo" && company == "Imperial_Heavy_Scout_Squad" && matches_point(goal, {1440, 3640})) {
+            std::ostringstream walk;
+            // The walker pushes an idle squad aside on its way. That push stalls at tick 82, when the walker is already past:
+            // it keeps its speed (WLPA-97). Before, both were stopped for one tick, which made the travel 195.744.
+            walk << "Naboo scout (1440, 3640) expected settle tick 251 and travel 195.834, got "
+                 << r.tick_settled << " and " << std::setprecision(9) << r.moved;
+            expect(r.tick_settled == 251 && std::abs(r.moved - 195.834) <= 0.0005, walk.str());
+            print_walk(prepared, id, goal, r.tick_settled);
+        }
     };
     if (smoke) {
         const bool soldiers = company == land_path_battery::companies.front();
@@ -623,6 +674,39 @@ void run_capture_point_order(const Prepared& prepared) {
         << " cause=" << row.cause << '\n';
 }
 
+// #12303: the original's AI takes the neutral small shield slot on Naboo. A squad standing beside it takes it here too.
+void run_shield_slot_capture(Prepared& prepared) {
+    constexpr std::string_view slot_type = "N_Small_Ground_Base_Shield_Build_Pad";
+    const auto& units = prepared.land.start.units;
+    const auto slot = std::find_if(units.begin(), units.end(), [&](const auto& unit) { return core::iequals(unit.type, slot_type); });
+    const auto squad = std::find_if(units.begin(), units.end(), [](const auto& unit) {
+        return unit.state.owner == 1 && core::iequals(unit.type, "Imperial_Stormtrooper_Squad"); });
+    if (slot == units.end() || squad == units.end()) throw std::runtime_error("Naboo has no small shield slot or no stormtrooper squad");
+    const auto* profile = prepared.land.content.economy.pads.point(skirmish::type_id(std::string(slot_type)));
+    expect(profile != nullptr && profile->build_pad && profile->captures && real(profile->radius) == 250.0
+            && real(profile->transition_seconds) == 5.0,
+        "the small shield slot captures with its authored radius 250 and time 5");
+    auto& setup = prepared.land.start.setup.units;
+    const auto staged = std::find_if(setup.begin(), setup.end(), [&](const auto& row) { return row.entity_id == squad->state.entity_id; });
+    if (staged == setup.end()) throw std::runtime_error("missing squad setup unit");
+    staged->position.x = fixed_of(real(slot->state.position.x) + 120.0);
+    staged->position.y = slot->state.position.y;
+    const auto id = slot->state.entity_id;
+    auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto before = session.unit_state(id);
+    expect(before && before->owner == prepared.land.content.economy.pads.neutral, "the small shield slot starts neutral");
+    const sim::InlineExecutor serial;
+    int tick = 0;
+    for (; tick < 600; ++tick) {
+        take(session.step(serial));
+        if (const auto now = session.unit_state(id); now && now->owner == 1) break;
+    }
+    const auto after = session.unit_state(id);
+    expect(after && after->owner == 1, "the squad beside the small shield slot takes it");
+    expect(tick >= 100, "the slot is not taken before its transition time has run");
+    std::cout << "SHIELD_SLOT entity=" << id << " owner=" << (after ? after->owner : 0) << " tick=" << tick + 1 << '\n';
+}
+
 // Group orders for side-by-side comparison with the original (each company root is staged at a fixed offset from
 // the map's battery start; one move names every mobile squad). GROUP rows sample every member each 15 ticks.
 struct GroupCompany { std::string_view type; double dx, dy; };
@@ -655,6 +739,9 @@ const std::vector<GroupCase>& group_cases() {
         // Matched with the original: the three vehicle companies spawned at the same points (company types) and ordered together.
         {"naboo", "naboo_vehicles_long", {{"Imperial_Heavy_Scout_Squad", -90, 0}, {"Imperial_Armor_Group", -90, 90},
             {"Imperial_Light_Scout_Squad", 90, 0}}, {2060, 3700}},
+        // The same without the scouts: four AT-STs and four M1s, the vehicles of the second captured mixed run. There the group
+        // stood around the click (centre 10 from it, units on both sides).
+        {"naboo", "naboo_vehicles_retail8", {{"Imperial_Heavy_Scout_Squad", -90, 0}, {"Imperial_Armor_Group", -90, 90}}, {2060, 3700}},
         // The stock starting army of both sides, every Empire mobile squad in one order (select all, click).
         {"naboo", "naboo_army_long", {}, {2060, 3700}},
         {"naboo", "naboo_army_choke", {}, {1080, 3440}},
@@ -663,6 +750,38 @@ const std::vector<GroupCase>& group_cases() {
     };
     return cases;
 }
+
+// Limits on the totals of a group order. One changed walker step makes the vehicles of a crowd meet at other moments, and then
+// single squads end better or worse with no fault of their own (#12552 moved 31 of them). So the totals are held close, and a
+// single squad only has the wide caps below. Every squad is still printed (GSQUAD, GSTALL). In the two mixed choke orders the
+// crowd before the neck leaves one squad outside the click cap (Endor 271 from the click, Naboo 253); no other order may have one.
+// Measured on 27 December plus at most 5 %. They are ceilings, not targets, and no evidence of the original's timing.
+struct GroupLimits {
+    std::string_view group;
+    double mean_click, mean_gap; // to the click and to the squad's own route end
+    std::size_t far_short;       // squads more than 50 from their route end
+    std::uint64_t still_ticks;   // the longest stand of each squad, summed
+    std::size_t over_cap{0};     // squads beyond squad_click_cap
+};
+constexpr GroupLimits group_limits[] = {
+    {"endor_army_long", 66.6, 0.0, 0, 79},
+    {"endor_mixed_choke", 196.1, 46.9, 6, 862, 1},
+    {"endor_mixed_long", 116.8, 7.0, 0, 555},
+    {"naboo_army_choke", 44.6, 0.0, 0, 38},
+    {"naboo_army_long", 61.5, 0.0, 0, 109},
+    {"naboo_infantry_long", 66.3, 2.8, 0, 181},
+    {"naboo_mixed_choke", 169.4, 37.3, 4, 2084, 1},
+    {"naboo_mixed_detour", 127.7, 21.7, 3, 1190},
+    {"naboo_mixed_long", 75.7, 40.0, 4, 1072},
+    {"naboo_retail4_long", 88.0, 0.0, 0, 88},
+    {"naboo_vehicles_long", 118.2, 2.5, 0, 620},
+    {"naboo_vehicles_retail8", 98.4, 4.6, 0, 520},
+    {"tatooine_army_long", 74.5, 0.0, 0, 52},
+    {"tatooine_mixed_choke", 144.9, 22.3, 2, 496},
+    {"tatooine_mixed_long", 123.4, 17.8, 2, 1040},
+};
+constexpr double squad_click_cap = 250.0;
+constexpr std::uint64_t squad_still_cap = 600; // 20 seconds; the longest in four original mixed orders was 10.833
 
 void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path_battery::MapCases& field, const std::uint64_t cap) {
     // Stage each listed company root, in roster order, at its offset from the common start.
@@ -695,8 +814,18 @@ void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path
     const sim::InlineExecutor serial;
     std::map<EntityId, Vec2> last;
     std::map<EntityId, std::uint64_t> last_motion;
+    std::map<EntityId, std::uint64_t> still, longest_still, stall_end;
+    bool walker_took_south_route = false;
     std::map<EntityId, double> moved;
     std::map<EntityId, Vec2> first;
+    // Distance from a squad to the end of its own route on the tick its order became reached: an arrival is there, an
+    // order the contact ladder ended in place (WLPA-97) is not.
+    std::map<EntityId, double> reached_gap;
+    // Length of the route each squad was first given for the order (its position, then every node): a long way round a
+    // choke is the route, not a loop.
+    std::map<EntityId, double> route_length;
+    std::map<EntityId, std::uint64_t> route_tick; // when a squad got its first route
+    std::set<EntityId> planned;
     std::uint64_t overlap_samples = 0, worst_overlaps = 0, settled_tick = 0;
     std::uint64_t sequence = 1;
     const auto squad_index = [&](const EntityId id) -> std::optional<std::size_t> {
@@ -728,12 +857,60 @@ void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path
             const auto index = squad_index(id);
             if (!index) continue;
             const auto& squad = all[*index];
+            if (group.name == "naboo_mixed_choke" && id == 1756 && real(squad.position.y) < 3000)
+                walker_took_south_route = true;
             if (!first.count(id)) first[id] = squad.position;
+            // Where the plan sends the squad, once, before contacts can shorten its route.
+            if (tick > 5 && squad.formation != 0 && !squad.path.nodes.empty() && planned.insert(id).second) {
+                const auto& end = squad.path.nodes.back();
+                std::cout << "GPLAN," << group.name << ',' << tick << ',' << id << ',' << squad.formation << std::fixed << std::setprecision(2)
+                    << ',' << real(end.x) << ',' << real(end.y) << ',' << real(squad.formation_slot.x) << ',' << real(squad.formation_slot.y)
+                    << ',' << planar(end, click) << '\n';
+                std::cout.unsetf(std::ios::floatfield);
+            }
             const auto previous = last.count(id) ? last[id] : squad.position;
             const auto step = planar(previous, squad.position);
+            const bool walking = squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering
+                || squad.order == LandMoveOrder::yielded;
+            if (tick >= 5 && walking && step <= 0.01) {
+                if (++still[id] > longest_still[id]) {
+                    longest_still[id] = still[id];
+                    stall_end[id] = tick;
+                }
+            } else still[id] = 0;
             if (step > 0.01) { last_motion[id] = tick; moved[id] += step; }
+            // Each original 1670 crossed 230 units of displacement by 20 s.
+            // Count displacement so a loop around the start cannot pass.
+            if (tick == 605 && group.name == "naboo_mixed_choke" && id == 1670)
+                expect(planar(first[id], squad.position) >= 230.0, "Naboo 1670 must walk out of the opening hold within 20 seconds");
+            // Original tanks displaced 480 and 561 units by 20 s. Even
+            // allowing for a detour, neither should queue near the start.
+            if (tick == 605 && group.name == "tatooine_mixed_long" && (id == 1265 || id == 1351))
+                expect(planar(first[id], squad.position) >= 230.0, "Tatooine tanks must leave the opening queue within 20 seconds");
+            if (tick > 5 && !route_length.count(id) && !squad.path.nodes.empty()) {
+                double length = planar(squad.position, squad.path.nodes[std::min(squad.next_node, squad.path.nodes.size() - 1)]);
+                for (auto k = squad.next_node + 1; k < squad.path.nodes.size(); ++k)
+                    length += planar(squad.path.nodes[k - 1], squad.path.nodes[k]);
+                route_length[id] = length;
+                route_tick[id] = tick;
+            }
+            // Before it has its route a squad can still count as reached from an earlier state.
+            if (route_tick.count(id) && !reached_gap.count(id)) {
+                // Contacts run after movement. An idle container can be
+                // pushed on its arrival tick before we see "reached".
+                // The push has not moved it yet, so sample the gap now.
+                const bool pushed = !squad.path.nodes.empty() && squad.order == LandMoveOrder::recovering && squad.temporary_first
+                    && squad.next_node == squad.path.nodes.size()
+                    && std::any_of(movement->contacts().begin(), movement->contacts().end(), [&](const auto& c) {
+                        return c.state == LandContactState::infantry_push && c.installed && c.route_actor == id;
+                    });
+                if (squad.order == LandMoveOrder::reached || pushed)
+                    reached_gap[id] = squad.path.nodes.empty() ? std::numeric_limits<double>::infinity() : planar(squad.position, squad.path.nodes.back());
+            }
             last[id] = squad.position;
             if (squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering || tick < last_motion[id] + 90) any_active = true;
+            // A squad that waits for its route stands still. The run must not end before it walks.
+            if (squad.order == LandMoveOrder::dropped && tick < 600) any_active = true;
         }
         // Physical overlap between members of the order (body radii), sampled every 15 ticks.
         if (tick % 15 == 0) {
@@ -778,26 +955,83 @@ void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path
     if (!settled_tick) settled_tick = cap;
     print_members(settled_tick);
     const auto all = movement->squads();
-    double worst = 0, mean = 0;
-    std::size_t count = 0, stuck = 0;
+    double worst = 0, mean = 0, gaps = 0;
+    std::size_t count = 0, stuck = 0, far_short = 0, over_cap = 0;
+    std::uint64_t stands = 0;
+    std::string unfinished;
     for (const auto id : ids) {
         const auto index = squad_index(id);
+        expect(index.has_value(), std::string(group.name) + " missing squad " + std::to_string(id));
         if (!index) continue;
         const auto& squad = all[*index];
         std::string type;
-        for (const auto& member : movement->members()) if (member.squad == *index) { type = member.source.type; break; }
+        Fixed body_speed;
+        for (const auto& member : movement->members()) if (member.squad == *index) {
+            type = member.source.type;
+            // A lone vehicle must stand too: its body can circle a squad that has arrived. Walkers have their own stop.
+            if (!squad.has_formation && !squad.generic_team && member.walker.pivot_rate == Fixed{}) body_speed = member.speed;
+            break;
+        }
         const auto distance = planar(squad.position, click);
         worst = std::max(worst, distance); mean += distance; ++count;
         const bool following = squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering;
         if (following && settled_tick >= last_motion[id] + 300) ++stuck;
+        if (following || body_speed > Fixed{}) unfinished += ' ' + type + ' ' + std::to_string(id);
+        const auto final_gap = squad.path.nodes.empty() ? std::numeric_limits<double>::infinity()
+            : planar(squad.position, squad.path.nodes.back());
+        const auto first_gap = reached_gap.count(id) ? reached_gap[id] : std::numeric_limits<double>::infinity();
+        std::cout << std::setprecision(8);
         std::cout << "GSQUAD," << group.name << ',' << id << ',' << type << ',' << real(first[id].x) << ',' << real(first[id].y)
             << ',' << real(squad.position.x) << ',' << real(squad.position.y) << ',' << distance << ',' << moved[id] << ','
             << last_motion[id] << ',' << order_name(squad.order) << ',' << real(squad.formation_slot.x) << ',' << real(squad.formation_slot.y)
-            << ',' << (squad.path.nodes.empty() ? 0.0 : planar(squad.path.nodes.back(), click)) << '\n';
+            << ',' << (squad.path.nodes.empty() ? 0.0 : planar(squad.path.nodes.back(), click))
+            << ',' << (route_length.count(id) ? route_length[id] : 0.0) << ',' << first_gap << ',' << final_gap << '\n';
+        gaps += final_gap; stands += longest_still[id];
+        if (final_gap > 50.0) ++far_short;
+        const bool walker = group.name == "naboo_mixed_choke" && id == 1756;
+        const auto straight = planar(first[id], click);
+        std::string problems;
+        std::cout << "GSTALL," << group.name << ',' << id << ',' << longest_still[id] << ',' << stall_end[id] << '\n';
+        if (distance > squad_click_cap) {
+            ++over_cap; // limited per order below
+            std::cout << "GCAP," << group.name << ',' << id << ',' << type << ',' << distance << '\n';
+        }
+        if (longest_still[id] > squad_still_cap) problems += " stationary=" + std::to_string(longest_still[id]);
+        // The original and the comparison build both go south of y=3000.
+        // A stalled push once completed the walk at node 6 of 76.
+        if (walker && !walker_took_south_route) problems += " missed_south_route";
+        // On main the last squad of these orders gets its route between the samples at ticks 60 and 75; the click is at tick 5.
+        if (!route_tick.count(id) || route_tick[id] > 75)
+            problems += " route_tick=" + (route_tick.count(id) ? std::to_string(route_tick[id]) : std::string("none"));
+        if (squad.order != LandMoveOrder::reached)
+            problems += std::string(" unfinished=") + order_name(squad.order);
+        const auto route = route_length.count(id) ? route_length[id] : straight;
+        if (moved[id] > 3.0 * straight + 1000.0 && moved[id] > 1.5 * route + 500.0)
+            problems += " loop=" + std::to_string(moved[id]) + "/route=" + std::to_string(route);
+        if (!problems.empty()) {
+            std::cout << "GCHECK," << group.name << ',' << id << ',' << type << ',' << problems << '\n';
+            expect(false, std::string(group.name) + " squad " + std::to_string(id) + " " + type + ":" + problems);
+        }
     }
     std::cout << "GSUMMARY," << group.name << ",squads=" << count << ",settled_tick=" << settled_tick << ",mean_to_click="
               << (count ? mean / static_cast<double>(count) : 0.0) << ",worst_to_click=" << worst << ",stuck=" << stuck
               << ",overlap_samples=" << overlap_samples << ",worst_overlaps=" << worst_overlaps << std::endl;
+    if (!unfinished.empty()) std::cout << "GUNFINISHED," << group.name << ',' << settled_tick << ',' << unfinished << '\n';
+    const auto mean_click = count ? mean / static_cast<double>(count) : 0.0, mean_gap = count ? gaps / static_cast<double>(count) : 0.0;
+    std::cout << "GTOTAL," << group.name << ',' << count << ',' << mean_click << ',' << mean_gap << ',' << far_short << ',' << stands << '\n';
+    const auto limits = std::find_if(std::begin(group_limits), std::end(group_limits), [&](const auto& row) { return row.group == group.name; });
+    if (limits != std::end(group_limits)) {
+        std::ostringstream totals;
+        totals << group.name << " totals: mean to click " << mean_click << " (limit " << limits->mean_click << "), mean gap " << mean_gap
+               << " (" << limits->mean_gap << "), over 50 short " << far_short << " (" << limits->far_short << "), summed stands "
+               << stands << " (" << limits->still_ticks << "), over " << squad_click_cap << " from the click " << over_cap
+               << " (" << limits->over_cap << ')';
+        constexpr double rounding = 1e-6; // of the printed distances
+        expect(mean_click <= limits->mean_click + rounding && mean_gap <= limits->mean_gap + rounding && far_short <= limits->far_short
+            && stands <= limits->still_ticks && over_cap <= limits->over_cap, totals.str());
+    } else expect(false, std::string(group.name) + ": no limits for this group order");
+    expect(unfinished.empty(), std::string(group.name) + ": every squad finishes the group order, unfinished at tick "
+        + std::to_string(settled_tick) + ':' + unfinished);
 }
 
 int installed(const std::string_view only, const std::string_view battery_map = {},
@@ -893,6 +1127,12 @@ int installed(const std::string_view only, const std::string_view battery_map = 
         run_capture_point_order(*prepared);
         return checks.finish();
     }
+    if (battery_selection == "shield_slot") {
+        const auto prepared = prepare(naboo_path, first, second, std::nullopt, "Imperial_Stormtrooper_Squad");
+        if (!prepared) throw std::runtime_error("cannot start the Naboo shield slot fixture");
+        run_shield_slot_capture(*prepared);
+        return checks.finish();
+    }
     if (battery_selection == "group") {
         for (const auto& group : group_cases()) {
             if (group.map != battery_map && battery_map != "all") continue;
@@ -912,6 +1152,28 @@ int installed(const std::string_view only, const std::string_view battery_map = 
         if (field == land_path_battery::maps.end()) throw std::runtime_error("unknown path battery map");
         const auto file = "data/art/maps/_mp_land_" + std::string(field->name) + ".ted";
         const bool smoke = battery_selection == "smoke";
+        if (smoke) {
+            const std::vector<GroupCompany> walkers{{"Imperial_Heavy_Assault_Company", 0, 0},
+                {"Imperial_Heavy_Scout_Squad", 0, 0}, {"Imperial_Artillery_Corp", 0, 0}};
+            const auto stock = prepare(file, first, second, true, {}, &walkers);
+            if (!stock) throw std::runtime_error("missing stock walker companies");
+            auto probe = take(TacticalSession::create(stock->land.start.setup, stock->land.content));
+            const auto* movement = probe.land_movement();
+            if (!movement) throw std::runtime_error("missing stock walker movement");
+            const auto check_start = [&](std::string_view type, int degrees, bool restricted) {
+                for (const auto& member : movement->members()) {
+                    if (!core::iequals(member.source.type, type)) continue;
+                    expect(member.profile.close_enough_angle == Fixed::from_ratio(degrees, 360).value()
+                        && member.walker_needs_start_turn(Fixed::from_ratio(1, 2).value(), Fixed{}) == restricted,
+                        std::string(type) + " uses its effective move-start angle");
+                    return;
+                }
+                throw std::runtime_error("missing stock walker " + std::string(type));
+            };
+            check_start("AT_AT_Walker", 30, true);
+            check_start("AT_ST_Walker", 180, false);
+            check_start("SPMAT_Walker", 45, true);
+        }
         const auto& companies = land_path_battery::companies;
         if (!smoke && std::find(companies.begin(), companies.end(), battery_selection) == companies.end())
             throw std::runtime_error("unknown path battery company: " + std::string(battery_selection));
@@ -943,10 +1205,12 @@ int installed(const std::string_view only, const std::string_view battery_map = 
         if (staged == setup_units.end()) throw std::runtime_error("missing Endor scout setup");
         staged->position.x = fixed_of(1020);
         staged->position.y = fixed_of(3140);
-        // The baseline reached its installed endpoint 176.132 units from this blocked click.
-        // Retail settled 29.44 units away. Preserve the baseline arrival and admit a closer placement.
-        check_vehicle_orders(*endor, "Scout_Trooper", {{fixed_of(1680), fixed_of(3820)}}, 177.0);
-        check_vehicle_orders(*naboo, "Scout_Trooper", {{fixed_of(2040), fixed_of(3940)}});
+        // Retail settled 29.44 units from this blocked Endor click (at 1699.9,3798.3); with the engine terrain bits and the
+        // authored one-cell grid the scout ends at (1700,3800), 28.28 away.
+        check_vehicle_orders(*endor, "Scout_Trooper", {{fixed_of(1680), fixed_of(3820)}}, 30.0);
+        // The Naboo click is an Impassable cell (raw 256) that the Hover class excludes; the unique nearest admitted centre is
+        // (2040,3780), 160 units south, and the scout settles there.
+        check_vehicle_orders(*naboo, "Scout_Trooper", {{fixed_of(2040), fixed_of(3940)}}, 160.0);
         check_vehicle_orders(*tatooine, "Scout_Trooper", {{fixed_of(1520), fixed_of(1080)}, {fixed_of(1480), fixed_of(2280)}});
         return checks.finish();
     }
@@ -1159,11 +1423,11 @@ int installed(const std::string_view only, const std::string_view battery_map = 
             // an empty pad and beside terrain edges.
             scenarios.clear();
             if (pre_built) {
-                const std::vector<Vec2> buildings{{fixed_of(938.2), fixed_of(3263.1)},
+                const std::vector<Vec2> sample_buildings{{fixed_of(938.2), fixed_of(3263.1)},
                     {fixed_of(900.4), fixed_of(3967.9)}};
-                for (std::size_t i = 0; i < buildings.size(); ++i) {
+                for (std::size_t i = 0; i < sample_buildings.size(); ++i) {
                     MIssue issue;
-                    issue.ids = {squads[i % squads.size()].id}; issue.goal = buildings[i];
+                    issue.ids = {squads[i % squads.size()].id}; issue.goal = sample_buildings[i];
                     issue.category = "building_centre"; issue.selection = "single_infantry";
                     MScenario scenario;
                     scenario.name = "sample_building" + std::to_string(i);

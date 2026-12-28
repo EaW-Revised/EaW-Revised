@@ -98,7 +98,6 @@ namespace map_mode_detail {
 [[nodiscard]] std::optional<std::string> probe_reference(
     const vfs::Vfs& filesystem, std::string_view root,
     std::string_view name, std::span<const std::string_view> suffixes);
-[[nodiscard]] assets::Texture placeholder_texture();
 [[nodiscard]] std::string effect_name(terrain::SurfaceEffect effect);
 [[nodiscard]] Ref<Image> decode_png(const std::vector<std::byte>& bytes);
 [[nodiscard]] camera::TacticalFrame camera_frame(const FixedCamera& source);
@@ -156,6 +155,8 @@ struct ParticlePlacement final {
     std::uint32_t record_ordinal{};
     std::uint32_t seed{};
     std::uint32_t capacity{};
+    // One of the map's own particle placements whose data asks for more than `capacity`: what it asks for; else 0.
+    std::size_t authored_capacity{};
     std::int64_t scale_raw{};
     std::array<std::int64_t, 12> transform_raw{};
     particles::EmitterFrame frame;
@@ -225,7 +226,7 @@ public:
         GodotRenderer* renderer = nullptr, FogMode* fog = nullptr);
 
     [[nodiscard]] bool prepare(const assets::Map& map, const scene::Scene& scene,
-        std::uint32_t seed, std::uint32_t capacity);
+        std::uint32_t seed, std::uint32_t capacity, std::size_t growth = 0);
     [[nodiscard]] bool prepare_attached(const particles::MapEffectPlan& plan, const scene::Scene& scene,
         const MapOwnerInput* owners = nullptr);
     // Follows a re-made attached plan (#136): records match by scene and
@@ -235,7 +236,8 @@ public:
     // emitters only (the space path has no idle-clip owners).
     [[nodiscard]] bool sync_attached(const particles::MapEffectPlan& before, const particles::MapEffectPlan& after,
         const scene::Scene& scene);
-    [[nodiscard]] bool advance(float delta, const particles::CameraFrame& camera);
+    // Advances the clock to presentation tick `tick`: every sample due steps, the frame uploads once (map_owner_frame).
+    [[nodiscard]] bool advance_to(std::uint32_t tick, const particles::CameraFrame& camera);
     // Bump-mapped emitters are lit by the scene's sun and fill, as the
     // renderer's bump hull adapters are (#238).
     void follow_lighting(const GodotRenderer& renderer);
@@ -246,9 +248,27 @@ public:
     [[nodiscard]] std::size_t live_resources() const { return registry_->live_backend_resources(); }
     [[nodiscard]] std::uint32_t frames() const { return frames_; }
     [[nodiscard]] bool failed() const { return failed_; }
-    // Space maps: an attached effect that cannot be prepared is dropped, not
-    // a failure of the run (land maps keep the strict evidence contract).
+    // Space maps and live land battles: an effect that cannot be prepared,
+    // attached to an object or placed by the map itself, is dropped, not a
+    // failure of the run (a land capture keeps the strict evidence contract).
     void set_drop_unpreparable(const bool drop) { drop_unpreparable_ = drop; }
+    [[nodiscard]] bool drops_unpreparable() const noexcept { return drop_unpreparable_; }
+    // A live land battle: nobody reads the per-frame stream evidence, so no stream is hashed, an effect that kept its
+    // particles out of view is not built again, and a fog-free one names no emitter resources. Before prepare().
+    void set_live(const bool live) {
+        live_ = live;
+        registry_->set_stream_hashes(!live);
+    }
+    // A view on the real-time clock: the steps of effects out of view are spread over the samples (PS-38). A capture
+    // counts its frames and keeps the original's timing, so its pictures stay what they were.
+    void set_real_time(const bool real_time) { registry_->set_spread_hidden_steps(real_time); }
+    // The pool the effects without a clip owner are stepped and built on; the calling thread uploads, in map order.
+    void set_workers(const particles::StepExecutor* const workers) noexcept {
+        registry_->set_executor(workers);
+        backend_->set_executor(workers);
+    }
+    // What the map does not draw as authored, one list per reason, once everything is prepared.
+    [[nodiscard]] std::vector<particles::MapEffectPointsLoss> losses() const;
     // Test only (--eawr-map-particle-reject-resource-test): the backend refuses every emitter as an
     // engine resource refusal, which must stay a whole-run failure even when effects are dropped.
     void set_reject_resource_for_test(const bool reject) { backend_->set_reject_resource_for_test(reject); }
@@ -283,6 +303,7 @@ public:
     }
 
 private:
+    [[nodiscard]] bool advance(float delta, const particles::CameraFrame& camera, bool last);
     struct Clip final {
         std::shared_ptr<const animation::Player> player;
         std::optional<animation::Pose> pose;
@@ -301,6 +322,12 @@ private:
         particles::SystemDefinition system, std::size_t capacity,
         std::optional<particles::MeshBinding> mesh_binding);
     [[nodiscard]] const assets::Texture* resolve_texture(std::string_view name);
+    // An effect that cannot be prepared: left out when dropping, a failure of the run otherwise.
+    void refuse(ParticlePlacement& placement, const std::string& cause);
+    // Lists the emitters of a spawned effect and settles its status. `resources` are the backend's emitters now, the new
+    // ones those after `last_resource`.
+    void settle(ParticlePlacement& placement, std::span<const GodotParticleBackend::FogEmitterEvidence> resources,
+        std::uint64_t last_resource);
     // Starts one admitted plan record (a placement is appended either way).
     void start_attached(const particles::MapEffectPlan& plan, std::size_t index, const scene::Scene& scene,
         const MapOwnerInput* owners);
@@ -318,6 +345,13 @@ private:
     std::uint32_t frames_{};
     bool failed_{};
     bool drop_unpreparable_{};
+    bool live_{};
+    // One frame's batch, kept between frames so that a steady frame allocates nothing.
+    std::vector<particles::EffectHandle> batch_handles_;
+    std::vector<std::size_t> batch_placements_;
+    std::vector<float> batch_deltas_;
+    std::vector<std::uint8_t> batch_unread_;
+    std::vector<particles::EffectFrameStats> batch_stats_;
 };
 
 } // namespace map_mode_detail

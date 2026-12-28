@@ -5,21 +5,26 @@
 #include "frame_timer.hpp"
 #include "startup_trace.hpp"
 #include "texture_census_journal.hpp"
+#include "emitter_asset_inputs.hpp"
 #include "texture_prefetch_policy.hpp"
 #include "battle_content.hpp"
 #include "shader_activation_owner.hpp"
 #include "environment_texture.hpp"
 #include "eawr/assets/texture_chain.hpp"
+#include "cloud_layer_source.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "match_chat_overlay.hpp"
 #include "mesh_detail_setting.hpp"
+#include "missing_texture.hpp"
 #include "frame_diag.hpp"
 #include "eawr/presentation/camera/overview.hpp"
+#include "eawr/skirmish/land_start.hpp"
 #include "render_profile_viewport.hpp"
 #include "settings_store.hpp"
+#include "texture_volumes.hpp"
 #include "viewer_path.hpp"
 #include "viewer_load_notes.hpp"
 #include "load_job.hpp"
@@ -36,6 +41,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <future>
+#include <limits>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
@@ -87,6 +93,11 @@ bool MapMode::State::fail_ready(std::string message) {
 
 void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::string& shadows_argument, std::string& environment_argument, std::string& bloom_argument, std::string& fog_argument_error) {
     State& state = *this;
+    // The environment switch reaches a battle that the front end starts; the option wins over it.
+    state.ground_relief = OS::get_singleton()->get_environment("EAWR_GROUND_RELIEF") == String("on");
+    if (const auto look = land_look::parse_water_look(OS::get_singleton()->get_environment("EAWR_LAND_WATER").utf8().get_data())) {
+        state.water_look = *look;
+    }
     {
         const PackedStringArray arguments = viewer_profile_arguments();
         for (int64_t index = 0; index < arguments.size(); ++index) {
@@ -205,6 +216,13 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                 }
                 continue;
             }
+            if (argument == String("--eawr-map-water")) {
+                const auto look = has_value
+                    ? land_look::parse_water_look(String(arguments[++index]).utf8().get_data()) : std::nullopt;
+                if (look) state.water_look = *look;
+                else fog_argument_error = "--eawr-map-water expects standard, stand-in, none, 0 or 1";
+                continue;
+            }
             if (argument == String("--eawr-map-water-time")) {
                 if (!has_value) {
                     fog_argument_error = "missing value for --eawr-map-water-time";
@@ -294,6 +312,17 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                     ViewerPath{std::string(String(arguments[++index]).utf8().get_data())}.native();
                 continue;
             }
+            if (argument == String("--eawr-ground-relief")) {
+                const String value = has_value ? arguments[++index] : String();
+                state.ground_relief_refusal = value == String("refused") ? GodotRenderer::PairRefusal::array
+                    : value == String("refused-normals") ? GodotRenderer::PairRefusal::texture : GodotRenderer::PairRefusal::none;
+                state.ground_relief_unpacked = value == String("unpacked");
+                state.ground_relief = value == String("on") || state.ground_relief_unpacked
+                    || state.ground_relief_refusal != GodotRenderer::PairRefusal::none;
+                if (!state.ground_relief && value != String("off"))
+                    fog_argument_error = "--eawr-ground-relief expects on, off, unpacked, refused or refused-normals";
+                continue;
+            }
             if (argument == String("--eawr-map-effects") && has_value) {
                 if (arguments[index + 1] == String("off")) state.options.map_effects = false;
                 else if (arguments[index + 1] == String("on")) state.options.map_effects = true;
@@ -355,12 +384,24 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                 if (!has_value) {
                     fog_argument_error = "missing value for --eawr-environment-record";
                 } else {
-                    state.environment_record_argument = parse_unsigned<std::uint32_t>(
-                        std::string_view(String(arguments[++index]).utf8().get_data()));
-                    if (!state.environment_record_argument) {
-                        fog_argument_error = "--eawr-environment-record requires a uint32";
+                    const std::string value(String(arguments[++index]).utf8().get_data());
+                    state.battle_light = value == "battle";
+                    state.environment_record_argument = state.battle_light ? std::nullopt
+                        : parse_unsigned<std::uint32_t>(std::string_view(value));
+                    if (!state.battle_light && !state.environment_record_argument) {
+                        fog_argument_error = "--eawr-environment-record requires a uint32 or battle";
                     }
                 }
+                continue;
+            }
+            if (argument == String("--eawr-environment-change")) {
+                const std::string value = has_value ? String(arguments[++index]).utf8().get_data() : std::string();
+                const auto colon = value.find(':');
+                const auto tick = parse_unsigned<std::uint64_t>(std::string_view(value).substr(0, colon));
+                const auto record = colon == std::string::npos ? std::nullopt
+                    : parse_unsigned<std::uint32_t>(std::string_view(value).substr(colon + 1));
+                if (tick && record) state.light_change_test = std::pair{*tick, *record};
+                else fog_argument_error = "--eawr-environment-change expects <tick>:<record>";
                 continue;
             }
             if (argument == String("--eawr-model-cache-load-budget")) {
@@ -377,6 +418,7 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
             }
             if (argument == String("--eawr-fog-paint")) state.fog_paint_requested = true;
             if (argument == String("--eawr-fog-inject-input")) state.fog_inject_input = true;
+            if (argument == String("--eawr-fog-conflict-test")) state.fog_conflict_test = true;
             if (argument == String("--eawr-space-populate-reject-upload-test"))
                 state.space_populate_reject_upload_test = true;
             if (argument == String("--eawr-map-particle-reject-resource-test"))
@@ -474,9 +516,11 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         const auto user_args = OS::get_singleton()->get_cmdline_user_args();
         std::vector<std::string> prefetch_args;
         for (int i = 0; i < user_args.size(); ++i) prefetch_args.emplace_back(user_args[i].utf8().get_data());
+        state.live_options.emitters_ahead = choose_emitters_ahead(separate, state.options.attract.has_value(), prefetch_args);
         const TexturePrefetchChoice prefetch = choose_texture_prefetch(separate, prefetch_args);
         state.live_options.texture_prefetch = prefetch.enabled;
         state.live_options.texture_prefetch_readers = prefetch.readers;
+        state.live_options.ship_models_ahead = choose_ship_models_ahead(separate, state.options.attract.has_value(), prefetch_args);
     }
     if (state.options.attract || state.options.setup) {
         // The slowest volume sets the read-ahead policy. Include parent mods on other drives.
@@ -486,7 +530,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
     }
     if (state.options.attract) {
         // MAT-08, MAT-09: a demo map starts at once, spectated, with every unit drawn.
-        state.live_options.fixture = "attract";
+        state.live_options.fixture = live_session::attract_fixture;
         state.live_options.attract_ai = state.options.attract->ai;
         state.live_options.load_offload = separate;
         state.live_options.begin_barrier = false;
@@ -670,6 +714,9 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
     const bool fog_requested = !state.fog_paths.empty() || !state.fog_expected_hashes.empty()
         || state.fog_team || state.fog_revision || state.fog_tick
         || state.fog_paint_requested || state.fog_inject_input || !state.fog_paint_evidence.empty();
+    if (state.fog_conflict_test && (!fog_requested || !state.populate || state.options.capture_path.empty())) {
+        return state.fail_ready("--eawr-fog-conflict-test requires a populated fixed fog capture");
+    }
     if (!state.space_fog_admit.empty() && !fog_requested) {
         return state.fail_ready("--eawr-space-fog-admit requires the fog grid arguments");
     }
@@ -807,6 +854,8 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
             : state.profile == "foc" ? data::Profile::foc : data::Profile::eaw;
         data::LoadOptions load_options;
         load_options.parse_unregistered_xml = false;
+        load_options.parallel_reads = game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root),
+            ViewerPath::utf8(state.options.mod_root));
         if (auto loaded = data::load_catalog(*state.filesystem, catalog_profile, load_options)) {
             publish_viewer_load_notes(std::move(loaded.value().notes), state.layers);
             // Map mode also runs on partial synthetic trees, so a failed registry does not stop it, but it is
@@ -821,7 +870,8 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
             catalog_failure = core::format_diagnostic(loaded.error());
         }
     }
-    if (!state.shader_generation && OS::get_singleton()->get_cmdline_user_args().has("--eawr-shader-translation")) {
+    const bool shaders_settled = state.options.content && (state.shader_generation || state.options.content->shaders_settled);
+    if (const auto policy = shaders_settled ? scene::TranslationPolicy::off : requested_shader_policy(); policy != scene::TranslationPolicy::off) {
         if (roots.empty()) {
             // Reused catalog content can originate outside the setup screen.
             // Reconstruct only contributor metadata; the effective VFS stays pinned.
@@ -836,7 +886,8 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
         }
         if (!state.options.shaders) state.options.shaders = std::make_shared<GodotShaderCache>();
         ShaderActivationOwner owner;
-        auto started = begin_mod_shaders(owner, *state.filesystem, roots, state.profile, host, state.options.shaders);
+        auto started = begin_mod_shaders(owner, *state.filesystem, roots, state.profile, host, state.options.shaders,
+            select_mod_shaders(policy, *state.filesystem));
         if (!started) UtilityFunctions::printerr(String::utf8(core::format_diagnostic(started.error()).c_str()));
         else {
             while (!owner.step(1U)) {}
@@ -850,6 +901,7 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
     const auto* saved_mesh_settings = ActiveSettings::get();
     const auto mesh_detail = eawr::viewer::mesh_detail_setting(*state.filesystem,
         saved_mesh_settings ? saved_mesh_settings->video.detail_level : 3);
+    apply_texture_detail(eawr::viewer::texture_mip_levels(*state.filesystem));
     if (mesh_detail) state.mesh_detail = *mesh_detail;
     else UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
     if (MemoryAttribution::enabled()) scene::VfsAssetCache::enable_owner_census(*state.filesystem, !state.options.content);
@@ -1007,17 +1059,37 @@ bool MapMode::State::prepare_ready_particles(Node3D& host, const assets::Map& ma
         if (!state.attached_animation_failure.empty()) return state.fail_ready(state.attached_animation_failure);
         state.particles = std::make_unique<MapParticleProvider>(host, *state.filesystem,
             state.fog ? state.renderer.get() : nullptr, state.fog ? &*state.fog : nullptr);
-        // Ordinary placements get what the attached allocation and its drain
-        // headroom leave; the headroom is 0 unless idle owners exist.
-        const bool prepared = state.particles->prepare(map, *state.scene,
-            state.options.particle_seed,
-            state.options.particle_capacity - static_cast<std::uint32_t>(state.attached_plan.allocated_capacity)
-                - static_cast<std::uint32_t>(state.attached_drain_headroom));
+        // A player's battle goes on without an effect its mod cannot supply; a capture stays strict (#12302: every point is
+        // admitted now, so one broken effect far down the map would otherwise end the load).
+        const bool live_battle = !state.live_options.fixture.empty();
+        state.particles->set_drop_unpreparable(live_battle);
+        state.particles->set_live(live_battle && !state.fog);
+        state.particles->set_real_time(state.options.interactive);
+        // Under an explicit total, ordinary placements get what the attached allocation and its drain headroom leave; the
+        // headroom is 0 unless idle owners exist. Otherwise they share their own reserve, and each may grow to what its
+        // data asks for while the map's protection limit has room.
+        const std::size_t attached_total = state.attached_plan.allocated_capacity + state.attached_drain_headroom;
+        std::size_t ordinary = state.options.particle_capacity;
+        std::size_t growth = 0;
+        if (state.options.particle_capacity_explicit) {
+            ordinary -= attached_total;
+        } else {
+            ordinary = std::max<std::size_t>(ordinary, state.scene->count(scene::Cause::model_particle_system));
+            growth = particles::land_map_particles_left(ordinary + attached_total);
+        }
+        const bool prepared = state.particles->prepare(map, *state.scene, state.options.particle_seed,
+            static_cast<std::uint32_t>(ordinary), growth);
         const bool attached_prepared = state.particles->prepare_attached(state.attached_plan, *state.scene,
             state.effect_animation_idle() ? &state.attached_owners : nullptr);
         if (!prepared || !attached_prepared) {
             return state.fail_ready("one or more map particle placements failed; identities and causes are in map_particles");
         }
+        std::vector<core::LoadNote> notes;
+        const std::string layer = state.map_layer_id();
+        for (const particles::MapEffectPointsLoss& loss : state.particles->losses())
+            if (auto note = particles::map_effect_points_note(state.options.map_path, layer, loss))
+                notes.push_back(std::move(*note));
+        if (!notes.empty()) publish_viewer_load_notes(std::move(notes), {}, true);
     }
 
     return true;
@@ -1117,10 +1189,28 @@ struct MapMode::State::ReadyLoad final {
             return context.state.fail_ready(std::string("terrain preparation failed: ") + error.what());
         }
     }
+    // A map whose relief textures were refused draws its ground without them, before the material is chosen.
+    static void note_ground_relief(State& state) {
+        const auto& blend = state.terrain_blend;
+        const bool refused = !blend.relief_refused.empty();
+        if (!refused && (blend.reliefs == 0 || blend.relief_blocks || state.ground_relief_unpacked)) return;
+        core::LoadNote note;
+        note.code = refused ? "EAWR-LOAD-1250" : "EAWR-LOAD-1251";
+        note.classification = core::LoadCategory::unknown_degrade;
+        note.action = core::LoadAction::runtime_degraded;
+        note.phase = core::LoadPhase::runtime;
+        note.object = "ground relief";
+        note.message = refused ? "the relief textures were refused, the ground is drawn without relief: " + blend.relief_refused
+            : "too many of the " + std::to_string(blend.reliefs) + " relief textures would have to be compressed while the map loads; "
+                "they stay unpacked and take four times the graphics memory";
+        publish_viewer_load_notes({std::move(note)}, {}, true);
+        if (refused) state.ground_relief = false;
+    }
     // The terrain material and its surface steps, once the blend's bindings exist: the rest of the composition step that makes them.
     static bool finish_terrain_blend(ReadyContext& context, std::vector<MaterialBinding> bindings) {
         auto& state = context.state;
         const terrain::Mesh& mesh = *context.terrain_mesh;
+        note_ground_relief(state);
         if (state.land_fog) {
             context.land_fog_rgb = land_look::land_fog_colour(*state.filesystem);
             if (!context.land_fog_rgb) {
@@ -1129,6 +1219,8 @@ struct MapMode::State::ReadyLoad final {
             }
             bindings.push_back({"eawr_land_fog_rgb", *context.land_fog_rgb});
         }
+        if (state.cloud_readers && state.cloud_readers->reads("TerrainRenderBump.fx"))
+            bindings.push_back({std::string(cloud_layer_source::switch_name), 1.0F});
         MaterialDescription terrain_material{
             .schema_version = MaterialDescription::current_schema_version,
             .route = MaterialRoute::modern_spatial,
@@ -1140,7 +1232,7 @@ struct MapMode::State::ReadyLoad final {
         };
         // Every surface draws the same blended material; its own texture is unused.
         context.land_material.emplace(std::move(terrain_material));
-        context.land_unused_texture.emplace(placeholder_texture());
+        context.land_unused_texture.emplace(untextured_texel());
         if (context.incremental) {
             for (std::size_t chunk = 0; chunk < mesh.chunks.size(); ++chunk) {
                 for (std::size_t surface = 0; surface < mesh.chunks[chunk].surfaces.size(); ++surface) {
@@ -1171,7 +1263,7 @@ struct MapMode::State::ReadyLoad final {
             auto prepared = context.land_blend_job.get();
             if (!prepared) return context.state.fail_ready(core::format_diagnostic(prepared.error()));
             auto bindings = land_look::register_prepared_terrain_blend(*context.state.renderer, prepared.value(),
-                context.state.terrain_blend);
+                context.state.terrain_blend, context.state.ground_relief_refusal);
             if (!bindings) return context.state.fail_ready(core::format_diagnostic(bindings.error()));
             return finish_terrain_blend(context, std::move(bindings.value()));
         } catch (const std::exception& error) {
@@ -1313,13 +1405,14 @@ struct MapMode::State::ReadyLoad final {
                 }
                 state.environment_record = *state.environment_record_argument;
             }
+            if (map.kind == assets::MapKind::land) state.choose_start_light(map);
             if (state.environment_record < map.environments.size()) {
                 state.environment_record_name = map.environments[state.environment_record].name.value_or("");
             }
             state.water_records = map.water_records.size();
             // #201: retail land and space battles bloom with the current environment's
             // parameters; the viewer's current environment is the selected record
-            // (--eawr-environment-record, default 0).
+            // (--eawr-environment-record, else the battle's pick, else 0).
             if (state.bloom) {
                 state.scene_bloom = map.environments.empty()
                     ? lighting::bloom::SceneBloom{} : lighting::bloom::environment_bloom(map.environments[state.environment_record]);
@@ -1415,7 +1508,11 @@ struct MapMode::State::ReadyLoad final {
             // The staged load holds its next step while the identity pool is backed up (the job's gate, begin_ready).
             if (context.incremental) state.renderer->set_external_upload_backpressure(true);
             split("renderer");
+            if (state.shader_receipt) state.renderer->set_battle_filters(state.shader_receipt->filters);
             install_mod_shaders(*state.renderer, state.shader_generation, state.filesystem);
+            std::vector<std::string_view> ground_effects{"TerrainRenderBump.fx", "TerrainFogOfWar.fx"};
+            if (const auto plane = terrain::water_plane(map)) ground_effects.push_back(land_look::water_effect(plane->family));
+            install_fog_curves(*state.renderer, *state.filesystem, ground_effects);
             state.renderer->set_texture_loader([filesystem = state.filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
                 auto loaded = assets::load_texture(*filesystem, source.logical_path);
                 if (!loaded) return std::nullopt;
@@ -1443,23 +1540,22 @@ struct MapMode::State::ReadyLoad final {
             }
 
             if (state.environment_choice == "map") {
-                if (map.environments.empty()) return state.fail_ready("--eawr-environment map: the map declares no environment record");
-                const assets::EnvironmentDescriptor& record = map.environments[state.environment_record];
-                std::vector<lighting::RawField> fields;
-                for (const auto& field : record.fields) fields.push_back({field.id, field.bytes});
-                auto candidate = lighting::candidate_environment(fields);
-                if (!candidate) {
-                    return state.fail_ready("--eawr-environment map: environment " + std::to_string(state.environment_record)
-                        + " does not decode under the candidate mapping");
+                const bool read = state.environment_record < map.environments.size()
+                    && state.read_light(map.environments[state.environment_record], true);
+                if (!read) {
+                    if (state.environment_record_argument) {
+                        return state.fail_ready("--eawr-environment map: environment " + std::to_string(state.environment_record)
+                            + " does not decode under the candidate mapping");
+                    }
+                    // No light of the map can be read: the battle still starts, under the default light (R-SEL-09).
+                    UtilityFunctions::printerr("EAWR load note: the map has no environment record that can be read, using the default light");
+                    state.environment_choice = "default";
                 }
-                state.environment = *candidate;
-                state.wind = lighting::wind::environment_wind(record);
-                // The record's distance fog, applied to the fogged legacy adapters (R-FOG-01).
-                state.renderer->set_distance_fog(space::environment_fog(record));
-            } else {
-                state.renderer->set_distance_fog(std::nullopt); // a default environment has no fog (never the last scene's)
             }
-            lighting::apply_light_scale(state.environment, viewer_light_scale(*state.filesystem));
+            if (state.environment_choice != "map") {
+                state.renderer->set_distance_fog(std::nullopt); // a default environment has no fog (never the last scene's)
+                lighting::apply_light_scale(state.environment, viewer_light_scale(*state.filesystem));
+            }
             if (state.policy != lighting::Policy::off) {
                 // Set before any upload so legacy materials compile in the
                 // shadow-receiving variant; the shadow distance is refined once the
@@ -1490,17 +1586,22 @@ struct MapMode::State::ReadyLoad final {
             };
             context.land_texture = land_texture_lookup(false);
             context.sky_texture = land_texture_lookup(true);
+            // Before the first upload: a material takes its cloud term when it is made.
+            state.set_up_cloud_layer(context.land_texture);
+            split("cloud_layer");
             auto blend = terrain::blend_map(map);
             split("blend_map");
             if (!blend) return state.fail_ready(core::format_diagnostic(blend.error()));
             if (context.incremental) {
-                // The layer lookups, the index and parameter textures and the layers' decompress, resize and mip chain
+                // The layer lookups, the cell and parameter textures and the layers' decompress, resize and mip chain
                 // (seconds on a mod with large terrain layers) run on a worker; the step that follows registers them.
                 context.land_blend.emplace(std::move(blend.value()));
                 try {
-                    context.land_blend_job = std::async(std::launch::async, [&context] {
+                    context.land_blend_job = std::async(std::launch::async, [&context, relief = state.draws_ground_relief(),
+                                                                               storage = state.relief_storage()] {
+                        const auto normals = relief ? terrain::corner_normals(*context.map) : std::vector<assets::Vec3f>{};
                         return land_look::prepare_terrain_blend(*context.land_blend, context.map->terrain->materials,
-                            context.land_texture, main_thread_chain_threads());
+                            context.land_texture, main_thread_chain_threads(), normals, storage);
                     });
                 } catch (const std::exception& error) {
                     return state.fail_ready(std::string("terrain blend worker failed: ") + error.what());
@@ -1509,7 +1610,9 @@ struct MapMode::State::ReadyLoad final {
                 return true;
             }
             auto blend_bindings = land_look::register_terrain_blend(*state.renderer, blend.value(),
-                map.terrain->materials, context.land_texture, state.terrain_blend);
+                map.terrain->materials, context.land_texture, main_thread_chain_threads(), state.terrain_blend,
+                state.draws_ground_relief() ? terrain::corner_normals(map) : std::vector<assets::Vec3f>{}, state.relief_storage(),
+                state.ground_relief_refusal);
             split("register_blend");
             if (!blend_bindings) return state.fail_ready(core::format_diagnostic(blend_bindings.error()));
             return finish_terrain_blend(context, std::move(blend_bindings.value()));
@@ -1538,11 +1641,25 @@ struct MapMode::State::ReadyLoad final {
                 }
                 return texture;
             };
-            // Approximate water: the header's plane and every authored river.
+            // The header's approximate water plane and every authored terrain track.
             if (auto water = land_look::compose_water(*state.renderer, map, mesh, water_lookup_texture,
-                    next_asset, next_entity, instances, state.water_capture_time, state.options.interactive,
-                    state.fog.has_value(), context.land_fog_rgb)) {
+                    next_asset, next_entity, instances, state.policy != lighting::Policy::off,
+                    state.water_capture_time, state.options.interactive,
+                    state.fog.has_value(), context.land_fog_rgb,
+                    state.cloud_readers ? &*state.cloud_readers : nullptr, state.water_look,
+                    state.environment_record < map.environments.size()
+                        ? land_look::sky_background(map.environments[state.environment_record]) : assets::Vec3f{0.3F, 0.3F, 1.0F})) {
                 state.water = std::move(water.value());
+                if (!state.water.refused.empty()) {
+                    core::LoadNote note;
+                    note.code = "EAWR-LOAD-1243";
+                    note.classification = core::LoadCategory::unknown_degrade;
+                    note.action = core::LoadAction::runtime_degraded;
+                    note.phase = core::LoadPhase::runtime;
+                    note.object = "water plane";
+                    note.message = "the plane's own program was refused, one even sheet is drawn: " + state.water.refused;
+                    publish_viewer_load_notes({std::move(note)}, {}, true);
+                }
                 state.water_status = state.water.status;
                 state.water_cause = state.water.cause;
             } else {
@@ -1582,6 +1699,12 @@ struct MapMode::State::ReadyLoad final {
 
             // #6144: the land session first, so the static composition sees the start's removed records.
             if (!state.live_options.fixture.empty() && !state.ready_land_session(host, map)) return false;
+            // A loaded battle holds the light it was saved with, whatever this start's seed draws.
+            if (state.battle_light && state.live_session && !state.land_lights.empty()
+                && state.live_session->land_light() != state.drawn_light) {
+                state.drawn_light = state.live_session->land_light();
+                if (const auto record = state.light_change.select(state.drawn_light)) state.change_light(*record, true);
+            }
             if (state.land_fog) {
                 const auto enabled = state.renderer->enable_fog({
                     .selection = {0, state.live_session->local_player()}, .derive_legacy_stages = true});
@@ -1663,6 +1786,22 @@ struct MapMode::State::ReadyLoad final {
             }
             state.snapshot = state.fog ? state.fog->snapshot(std::move(instances))
                 : std::make_shared<const sim::RenderSnapshot>(0, std::move(instances));
+            if (state.fog_conflict_test && state.fog) {
+                // Same selection, revision, tick, instances and bytes. Only the origin changes.
+                const auto* source = state.fog->source().find(state.fog->team());
+                auto desc = source->desc();
+                if (desc.origin_x_raw > std::numeric_limits<std::int64_t>::max() - desc.cell_x_raw) {
+                    return state.fail_ready("fog conflict test origin would overflow");
+                }
+                desc.origin_x_raw += desc.cell_x_raw;
+                auto shifted = sim::fog::FogGrid::create(desc, source->cells());
+                if (!shifted) return state.fail_ready("cannot shift fog conflict test grid");
+                auto grids = sim::fog::FogGridSet::create({shifted.value()});
+                if (!grids) return state.fail_ready("cannot create fog conflict test set");
+                const auto drawn = state.snapshot->instances();
+                state.fog_conflict_snapshot = std::make_shared<const sim::RenderSnapshot>(state.fog->tick(),
+                    std::vector<sim::RenderInstance>(drawn.begin(), drawn.end()), std::move(grids.value()));
+            }
             if (state.fog && state.terrain_snapshot) {
                 std::vector<sim::RenderInstance> terrain(
                     state.terrain_snapshot->instances().begin(), state.terrain_snapshot->instances().end());
@@ -1683,7 +1822,19 @@ struct MapMode::State::ReadyLoad final {
             // This bounds cache ownership; renderer and simulation owners remain valid.
             scene::VfsAssetCache(*state.filesystem).end_model_load(scene::default_model_cache_budget_bytes);
             if (state.options.attract) MenuTimeline::mark("attract_load_composition");
+            if (state.renderer) {
+                // In a synchronous load the render thread can have answered
+                // the budget query before the host's first process callback.
+                refresh_render_viewport_sizes();
+                state.renderer->prepare_battle_pipelines(context.enqueue, battle_aa);
+            }
+            return true;
+        },
+        [](ReadyContext& context) {
+            if (context.map->kind == assets::MapKind::space) return true;
+            auto& state = context.state;
             if (context.incremental && state.live_session) state.complete_land_loading();
+            if (state.live_session) state.release_resolved_xml();
             return true;
         },
     }) {}

@@ -112,8 +112,10 @@ void GalacticMode::State::update_destruction_hud() {
         }
     }
     if (changed && dragged_fleet && galaxy_setup.ability_host && !state.fixture && !prepared_slot) {
-        state.abilities = galactic_view::ability_drop_candidates(input_planets(),
-            [this](auto planet) { return hero_ability_drop(dragged_fleet, planet); });
+        const auto planets = input_planets();
+        state.abilities = galactic_view::orderable_ability_drops(*displayed_snapshot, galaxy->local.player, dragged_fleet,
+            galactic_view::ability_drop_candidates(planets,
+                [this](auto planet) { return hero_ability_drop(dragged_fleet, planet); }), planets);
         std::erase_if(state.abilities, [&](const auto& ability) {
             return std::any_of(state.raids.begin(), state.raids.end(),
                 [&](const auto& raid) { return raid.planet == ability.planet; });
@@ -368,36 +370,19 @@ bool GalacticMode::State::drop_hero_ability(galactic_view::ObjectId source, bool
         const auto text = battle_text ? battle_text(key) : std::string{};
         return refuse((text.empty() ? std::string(key) : text).c_str());
     }
-    galactic_view::DropIntent intent;
-    intent.kind = galactic_view::DropKind::ability;
-    intent.source = drop->supplied; intent.planet = drop->planet;
-    intent.ability = galactic_view::ability_drop_order(*drop);
-    const auto fleet = std::find_if(displayed_snapshot->fleets().begin(), displayed_snapshot->fleets().end(),
-        [&](const auto& row) { return row.id == source; });
-    const bool surface = fleet == displayed_snapshot->fleets().end();
-    const auto from = surface ? galactic_view::actor_containing_planet(*displayed_snapshot, drop->supplied) : fleet->orbit;
-    if (!from) return refuse("The hero is not at a planet.");
+    const auto planets = input_planets();
+    const auto route = galactic_view::ability_drop_route(*displayed_snapshot, galaxy->local.player, source, planets);
+    if (!route.from) return refuse("The hero is not at a planet.");
+    const bool here = route.from == drop->planet;
     // WGCH-221: silent while the pause holds this order, like any other paused drop.
-    if (!slot_release_allows(from == drop->planet ? presentation::GalacticSlotOrder::deploy_here
-            : surface ? presentation::GalacticSlotOrder::launch : presentation::GalacticSlotOrder::move,
+    if (!slot_release_allows(here ? presentation::GalacticSlotOrder::deploy_here
+            : route.surface ? presentation::GalacticSlotOrder::launch : presentation::GalacticSlotOrder::move,
             dragged_stack.size() > 1)) return false;
-    if (from != drop->planet) {
-        if (!submit) return displayed_snapshot->movement() != nullptr;
-        if (surface) {
-            const auto path = galactic_view::destination_path(*displayed_snapshot, galaxy->local.player,
-                from, drop->planet, input_planets());
-            if (!path) return refuse("There is no route for the hero to that planet.");
-            intent = {}; intent.kind = galactic_view::DropKind::launch;
-            intent.source = drop->supplied; intent.planet = from; intent.path = *path;
-        } else {
-            const auto movement = galactic_view::fleet_destination_intent(*displayed_snapshot,
-                galaxy->local.player, source, drop->planet, input_planets(), {});
-            if (!movement) return refuse("The hero cannot travel to that planet.");
-            intent = *movement;
-        }
-        intent.destination_actor = drop->supplied;
-    }
-    const auto command = map_input.command(intent, input_planets());
+    // #7428: the tile asked the same question, so a shown tile's release finds an order here.
+    const auto intent = galactic_view::ability_drop_intent(route, source, *drop, planets);
+    if (!intent) return refuse(here ? "That order is not available right now."
+        : route.surface ? "There is no route for the hero to that planet." : "The hero cannot travel to that planet.");
+    const auto command = map_input.command(*intent, planets);
     if (!command) return refuse("That order is not available right now.");
     if (submit) {
         // WGCH-154: no confirmation. The prepared publication opens the hero action menu (hero_action_modal);

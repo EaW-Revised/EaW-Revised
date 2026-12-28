@@ -6,6 +6,7 @@
 # The Steam text formats and path helpers are shared with the mod core (src/mods/steam).
 include("${PROJECT_SOURCE_DIR}/src/mods/sources.cmake")
 set(EAWR_LAUNCHER_PORTABLE_SOURCES
+    src/error_report.cpp
     src/install_discovery.cpp
     src/instance.cpp
     src/launch_plan.cpp
@@ -15,6 +16,13 @@ set(EAWR_LAUNCHER_PORTABLE_SOURCES
     "${PROJECT_SOURCE_DIR}/src/mods/game_layout.cpp"
     ${EAWR_MODS_STEAM_SOURCES}
 )
+
+# The version an error dialog's details name: the kit label of a kit, else the release version.
+set(EAWR_LAUNCHER_VERSION "${PROJECT_VERSION}")
+if(NOT "${EAWR_KIT_LABEL}" STREQUAL "")
+    set(EAWR_LAUNCHER_VERSION "${EAWR_KIT_LABEL}")
+endif()
+set_source_files_properties(src/error_report.cpp PROPERTIES COMPILE_DEFINITIONS "EAWR_LAUNCHER_VERSION=\"${EAWR_LAUNCHER_VERSION}\"")
 
 if(NOT WIN32)
     # eawr: the Linux and macOS launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for the

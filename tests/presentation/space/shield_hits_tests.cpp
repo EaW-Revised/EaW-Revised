@@ -48,22 +48,10 @@ void expect(const bool condition, const std::string& message) {
 }
 
 void direction_rule() {
-    // BP-17 without a SHIELD sub-object: back along the flight, normalised.
-    expect(near(space::shield_hit_direction(std::nullopt, {25.0, 0.0, 0.0}), {-1.0, 0.0, 0.0}),
-           "BP-17: no shield mesh faces back along the flight");
-    expect(near(space::shield_hit_direction(std::nullopt, {3.0, -4.0, 0.0}), {-0.6, 0.8, 0.0}),
-           "BP-17: the reversed flight is normalised");
-    expect(near(space::shield_hit_direction(std::nullopt, {0.0, 0.0, 0.0}), {0.0, 0.0, 0.0}),
-           "BP-17: a zero flight gives the zero direction");
-    // With one: the mesh normal, turned round only when it points along the flight.
-    expect(near(space::shield_hit_direction(Vec3d{0.0, 1.0, 0.0}, {0.0, -10.0, 0.0}), {0.0, 1.0, 0.0}),
-           "BP-17: a normal against the flight is kept");
-    expect(near(space::shield_hit_direction(Vec3d{0.0, -1.0, 0.0}, {0.0, -10.0, 0.0}), {0.0, 1.0, 0.0}),
-           "BP-17: a normal along the flight is turned round");
-    expect(near(space::shield_hit_direction(Vec3d{1.0, 0.0, 0.0}, {0.0, -10.0, 0.0}), {1.0, 0.0, 0.0}),
-           "BP-17: a normal across the flight (zero dot) is kept");
-    expect(near(space::shield_hit_direction(Vec3d{0.6, 0.8, 0.0}, {-3.0, 1.0, 0.0}), {0.6, 0.8, 0.0}),
-           "BP-17: the normal is not the reversed flight");
+    // DEV-58: every projectile's shield hit faces back along the flight, normalised, with or without a SHIELD sub-object.
+    expect(near(space::shield_hit_direction({25.0, 0.0, 0.0}), {-1.0, 0.0, 0.0}), "DEV-58: faces back along the flight");
+    expect(near(space::shield_hit_direction({3.0, -4.0, 0.0}), {-0.6, 0.8, 0.0}), "DEV-58: the reversed flight is normalised");
+    expect(near(space::shield_hit_direction({0.0, 0.0, 0.0}), {0.0, 0.0, 0.0}), "DEV-58: a zero flight gives the zero direction");
 }
 
 void axes_rule() {
@@ -133,12 +121,10 @@ void segment_rule() {
     both.push_back({{5.0, -1.0, -1.0}, {5.0, -1.0, 1.0}, {5.0, 1.0, 1.0}});
     hit = space::first_shield_hit(both, {0.0, 0.1, 0.1}, {20.0, 0.0, 0.0});
     expect(hit && near(hit->contact[0], 5.0), "BP-19: the nearest surface wins");
-    // The normal is the wound face normal, which BP-17 then turns against the flight.
+    // The normal is the wound face normal, whichever side was hit.
     const std::vector<space::ShieldTriangle> wound{{{10.0, 0.0, 0.0}, {10.0, 1.0, 0.0}, {10.0, 0.0, 1.0}}};
     hit = space::first_shield_hit(wound, {0.0, 0.2, 0.2}, {20.0, 0.0, 0.0});
     expect(hit && near(hit->normal, {1.0, 0.0, 0.0}), "BP-19: the normal follows the winding");
-    expect(hit && near(space::shield_hit_direction(hit->normal, {20.0, 0.0, 0.0}), {-1.0, 0.0, 0.0}),
-           "BP-17: the wound normal is turned to face the shooter");
 }
 
 void segment_ends() {
@@ -187,8 +173,12 @@ void flight_rule() {
     auto hit = space::shield_flight_hit(bubble, pose, {-5.0, 0.1, 0.2}, {3.0, 0.0, 0.0}, 10.0);
     expect(hit && near(hit->hit.contact, {-1.0, 0.1, 0.2}) && hit->in_step,
            "BP-19: a step from outside meets the near side in the step");
-    expect(hit && near(space::shield_hit_direction(hit->hit.normal, {1.0, 0.0, 0.0}), {-1.0, 0.0, 0.0}),
-           "BP-17: the near side faces the shooter");
+    // DEV-58: a glancing shot meets the same face, and its effect still faces the shooter, not along that face's normal.
+    const Vec3d glancing{3.0, 0.0, 4.0};
+    hit = space::shield_flight_hit(bubble, pose, {-1.6, 0.1, -1.0}, glancing, 10.0);
+    expect(hit && near(hit->hit.contact, {-1.0, 0.1, -0.2}, 1.0e-9) && near(std::abs(hit->hit.normal[0]), 1.0),
+           "BP-19: a glancing shot meets the near side");
+    expect(near(space::shield_hit_direction(glancing), {-0.6, 0.0, -0.8}), "DEV-58: a glancing hit faces the shooter");
     // The step starts inside the bubble: FoC's step meets the far side, where the shot leaves it.
     hit = space::shield_flight_hit(bubble, pose, {0.0, 0.1, 0.2}, {3.0, 0.0, 0.0}, 2.0);
     expect(hit && near(hit->hit.contact, {1.0, 0.1, 0.2}, 1.0e-9) && hit->in_step,

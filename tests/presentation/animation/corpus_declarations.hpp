@@ -22,6 +22,7 @@
 #include "corpus_diagnostics.hpp"
 
 #include "eawr/core/text.hpp"
+#include "eawr/data/variant_loop.hpp"
 #include "eawr/data/xml.hpp"
 
 #include <algorithm>

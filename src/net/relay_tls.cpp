@@ -2,7 +2,7 @@
 #include "relay_https.hpp"
 #include "eawr/platform/relay_credentials.hpp"
 
-#ifndef _WIN32
+#if !defined(EAWR_RELAY_TLS_MBEDTLS) || !EAWR_RELAY_TLS_MBEDTLS
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -90,9 +90,8 @@ core::Result<void> create_certificate(const std::string& certificate, const std:
         X509_EXTENSION_free(san); return core::Result<void>::failure(error(1529, "Certificate signing failed"));
     }
     X509_EXTENSION_free(san);
-    std::unique_ptr<BIO, decltype(&BIO_free)> key_out(platform::relay_credentials::open_pem(key.c_str(), "w"), BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> key_out(platform::relay_credentials::create_private_key(key), BIO_free);
     std::unique_ptr<BIO, decltype(&BIO_free)> cert_out(platform::relay_credentials::open_pem(certificate.c_str(), "w"), BIO_free);
-    if (key_out) platform::relay_credentials::restrict_private_key(key);
     if (!key_out || !cert_out || PEM_write_bio_PrivateKey(key_out.get(), private_key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1
         || PEM_write_bio_X509(cert_out.get(), cert.get()) != 1)
         return core::Result<void>::failure(error(1519, "Cannot write relay certificate files"));

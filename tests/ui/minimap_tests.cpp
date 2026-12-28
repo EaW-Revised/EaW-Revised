@@ -145,6 +145,9 @@ void test_settings() {
            "MM-07: faction colours by name, in any case");
     expect(!ui::faction_colour(coloured, "Broken") && !ui::faction_colour(coloured, "Hutts"),
            "a faction without a readable colour has none");
+    expect(ui::neutral_fog_colour(coloured) == std::array<float, 3>{100 / 255.0F, 100 / 255.0F, 100 / 255.0F},
+           "FW-30: a capture point's fog copy takes the neutral faction's authored colour");
+    expect(!ui::neutral_fog_colour(missing), "FW-30: without an authored neutral colour the copy has none");
 }
 
 // Legacy #9305, WGUI-187: the simplified-faction-colours resolver and the tactical drag-select box colour.
@@ -674,6 +677,42 @@ void test_guide() {
            "a rectangle guide draws the points' bounding box");
 }
 
+// MM-06: Is_Visible_On_Enemy_Radar is read from the resolved object whatever its element is called, and hides
+// the blip from a hostile player only.
+void test_enemy_radar_visibility() {
+    for (const std::string spelling : {"SpaceUnit", "SpecialStructure", "SecondaryStructure", "GenericHeroUnit", "Template"}) {
+        test::ui::TempTree tree("radar-enemy");
+        test::ui::write_text(tree.root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
+        const auto object = [&](const std::string& name, const std::string& body) {
+            return "<" + spelling + " Name=\"" + name + "\">" + body + "</" + spelling + ">";
+        };
+        test::ui::write_text(tree.root / "XML/objects.xml", "<Objects>"
+            + object("Plain", "<Is_Visible_On_Radar>Yes</Is_Visible_On_Radar>")
+            + object("Secret", "<Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><Is_Visible_On_Enemy_Radar>No</Is_Visible_On_Enemy_Radar>")
+            + object("Inherited", "<Variant_Of_Existing_Type>Secret</Variant_Of_Existing_Type>")
+            + object("Overridden", "<Variant_Of_Existing_Type>Secret</Variant_Of_Existing_Type>"
+                "<Is_Visible_On_Enemy_Radar>Yes</Is_Visible_On_Enemy_Radar>") + "</Objects>");
+        const std::array mounts{vfs::MountSpec{"synthetic", tree.root, "data", {}}};
+        auto filesystem = vfs::Vfs::mount(mounts);
+        expect(static_cast<bool>(filesystem), "enemy radar fixture mounts");
+        if (!filesystem) continue;
+        auto loaded = data::load_catalog(filesystem.value(), data::Profile::foc);
+        expect(static_cast<bool>(loaded), "enemy radar fixture loads");
+        if (!loaded) continue;
+        std::map<std::string, ui::MinimapTypeLooks, std::less<>> types;
+        for (const auto name : {"Plain", "Secret", "Inherited", "Overridden"})
+            types[name] = ui::minimap_type_looks(name, &loaded.value().catalog);
+        const auto looks = [&](const std::string_view type) -> const ui::MinimapTypeLooks& { return types.find(type)->second; };
+        const auto shown = [&](const std::string& type, const bool hostile) {
+            const std::vector<ui::MinimapUnit> units{{1, type, {255, 0, 0, 255}, hostile, false, 0.0, 0.0, 0.0}};
+            return ui::minimap_blips(units, looks, ui::minimap_extents(-1000.0, 1000.0, -1000.0, 1000.0), {}).size() == 1;
+        };
+        expect(shown("Plain", true) && shown("Overridden", true) && !shown("Secret", true) && !shown("Inherited", true),
+            ("MM-06: an authored or inherited No hides a hostile " + spelling + ", an overriding Yes shows it").c_str());
+        expect(shown("Secret", false) && shown("Inherited", false), ("MM-06: the owner's side still sees its " + spelling).c_str());
+    }
+}
+
 // MM-16/17: the empty-name path is distinct from a missing name; point clipping and
 // conditional world scaling must stay independent of squadron member spread and camera zoom.
 void test_point_and_scale() {
@@ -692,6 +731,9 @@ void test_point_and_scale() {
 <Container Name="Dome"><LandBehavior>SELECTABLE, BASE_SHIELD</LandBehavior><Base_Shield_Radius>75</Base_Shield_Radius></Container>
 <Container Name="Down"><Variant_Of_Existing_Type>Dome</Variant_Of_Existing_Type><Base_Shield_Always_Off>Yes</Base_Shield_Always_Off></Container>
 <Container Name="Other"><LandBehavior>BASE_SHIELD_TARGET, REINFORCEMENT_POINT_PROXY</LandBehavior></Container>
+<Container Name="Huge"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><SpaceBehavior>IDLE, SPACE_OBSTACLE</SpaceBehavior><Radar_Clip_To_Visible_Region>Yes</Radar_Clip_To_Visible_Region></Container>
+<Container Name="HugeUnclipped"><Variant_Of_Existing_Type>Huge</Variant_Of_Existing_Type><Radar_Clip_To_Visible_Region>No</Radar_Clip_To_Visible_Region></Container>
+<Container Name="HugeShip"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><SpaceBehavior>IDLE</SpaceBehavior><LandBehavior>SPACE_OBSTACLE</LandBehavior><Radar_Clip_To_Visible_Region>Yes</Radar_Clip_To_Visible_Region></Container>
 <Container Name="Background"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><In_Background>Yes</In_Background><Radar_Icon_Name>custom.tga</Radar_Icon_Name></Container>
 <Container Name="Foreground"><Variant_Of_Existing_Type>Background</Variant_Of_Existing_Type><Radar_Register_As_Foreground_Object>Yes</Radar_Register_As_Foreground_Object></Container>
 </Objects>)xml");
@@ -731,6 +773,25 @@ void test_point_and_scale() {
         && near(types["Bad"].point_size, 2), "MM-16: explicit empty name plots points; invalid size keeps default");
     const auto looks = [&](const std::string_view name) -> const ui::MinimapTypeLooks& { return types.find(name)->second; };
     const auto extents = ui::minimap_extents(-1000, 1000, -1000, 1000);
+    // WHP-6: only a SPACE_OBSTACLE with the flag is clamped, to the playable bounds less 400 units on each side.
+    for (const auto name : {"Huge", "HugeUnclipped", "HugeShip"}) types[name] = ui::minimap_type_looks(name, &loaded.value().catalog);
+    const auto obstacle_at = [&](const char* name, const double x, const double y, const ui::MinimapSettings& settings = {}) {
+        ui::MinimapUnit huge{9, name, {12, 34, 56, 255}, false, false, x, y};
+        huge.radar.capital_layer = true;
+        huge.radar.locally_visible = true;
+        const auto found = ui::minimap_blips(std::span(&huge, 1), looks, extents, settings);
+        return found.size() == 1 ? std::optional(found.front().centre) : std::nullopt;
+    };
+    const auto is_at = [&](const std::optional<ui::MinimapPoint>& at, const double x, const double y) {
+        return at && near(at->x, x, 1e-9) && near(at->y, y, 1e-9);
+    };
+    expect(is_at(obstacle_at("Huge", 950, -3000), 0.6, -0.6), "WHP-6: a flagged obstacle near or past the edge is drawn at the clip bounds");
+    expect(is_at(obstacle_at("Huge", 100, -599), 0.1, -0.599), "WHP-6: a flagged obstacle inside the clip bounds stays in place");
+    expect(is_at(obstacle_at("HugeUnclipped", 950, 100), 0.95, 0.1), "WHP-6: without the flag the icon sits at the object");
+    expect(!obstacle_at("HugeUnclipped", 0, -3000), "without the flag an object past the map has no icon");
+    expect(is_at(obstacle_at("HugeShip", 950, 100), 0.95, 0.1), "WHP-6: the flag does nothing on a type that is no space obstacle");
+    expect(ui::radar_clipped_position(ui::minimap_extents(-300, 300, -1000, 1000), 250, 900) == std::array<double, 2>{0, 600},
+        "WHP-6: bounds narrower than the margins leave their centre");
     ui::MinimapUnit unit{7, "Point", {12, 34, 56, 255}, false, true};
     auto blips = ui::minimap_blips(std::span(&unit, 1), looks, extents, {});
     expect(blips.size() == 1 && blips.front().icon.empty() && blips.front().point_pixels == 2
@@ -1094,7 +1155,7 @@ void test_beacon_event_pool() {
         expect(slot && !slot->beacon_player, "ordinary radar events cannot evict live beacons");
         if (slot) { slot->active = true; slot->art = 0; slot->born = 4.0 + i; }
     }
-    expect(slots[0].beacon_player == 1 && slots[3].beacon_player == 2, "multiple beacon slots survive a burst");
+    expect(slots[0].beacon_player == 1U && slots[3].beacon_player == 2U, "multiple beacon slots survive a burst");
     slots[0].active = false; // Replacement by the same owner reuses the released slot.
     auto* replacement = ui::radar_event_slot(slots, 0, false, false);
     expect(replacement == &slots[0], "a replacement reuses the released beacon slot");
@@ -1228,7 +1289,7 @@ void test_land_minimap_surface() {
     // sample row one, not row zero. Check the ramp and immediate retirement.
     using Row = std::vector<std::uint8_t>;
     using Rows = std::vector<std::shared_ptr<const Row>>;
-    Rows rows{std::make_shared<Row>(5, 0), std::make_shared<Row>(Row{255, 128, 0, 0, 0}), std::make_shared<Row>(5, 0)};
+    Rows rows{std::make_shared<Row>(5U, std::uint8_t{0}), std::make_shared<Row>(Row{255, 128, 0, 0, 0}), std::make_shared<Row>(5U, std::uint8_t{0})};
     ui::MinimapFogCells cells{0, 300, 100, 5, 3, {}, std::make_shared<Rows>(rows)};
     const data::ui::Rgba8 tint{2, 4, 6, 160};
     ui::MinimapFog fog;
@@ -1609,6 +1670,7 @@ int main() {
     test_coop_player_colours();
     test_mapping();
     test_blips();
+    test_enemy_radar_visibility();
     test_point_and_scale();
     test_background_projection();
     test_skirmish_footprint_independent_geometry();

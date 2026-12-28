@@ -3,6 +3,7 @@
 // below are the FoC death-clone clips the M2 roster uses; no asset is read.
 
 #include "../../support/check.hpp"
+#include "eawr/presentation/animation/s_foil.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
 
 #include <cmath>
@@ -107,6 +108,13 @@ void test_death_clone_type() {
     expect(clips::death_clone_type(misc) == "B", "Damage_Misc is the fallback");
     const std::vector<std::string> none{"Damage_Fire, A", "Damage_Normal", "Damage_Normal, "};
     expect(!clips::death_clone_type(none), "no usable entry");
+
+    // UA-07: a known kind takes its own entry, then Damage_Misc. Damage_Normal never stands in for it.
+    const std::vector<std::string> trooper{"Damage_Normal, Fallen", "damage_crush , Flat", "Damage_Fire, Burnt", "Damage_Fire, Second"};
+    expect(clips::death_clone_type(trooper, "Damage_Crush") == "Flat" && clips::death_clone_type(trooper, "Damage_Fire") == "Burnt"
+        && clips::death_clone_type(trooper) == "Fallen", "the killing blow's own entry wins");
+    expect(!clips::death_clone_type(trooper, "Damage_Force_Lightning"), "no entry for the kind and no Damage_Misc");
+    expect(clips::death_clone_type(several, "Damage_Crush") == "B", "Damage_Misc stands in for a kind without an entry");
 }
 
 // UA-13: a destroyed unit with no usable entry leaves its own type behind.
@@ -116,6 +124,11 @@ void test_death_leftover_type() {
     expect(clips::death_leftover_type(listed, "Station", false, true, true, false) == "Wreck", "the listed clone wins");
     expect(clips::death_leftover_type(none, "Station", false, false, true, false) == "Station",
            "no entry and no Remove_Upon_Death: the station stays as its own type");
+    const std::vector<std::string> burnt{"Damage_Normal, Wreck", "Damage_Fire, Ash"};
+    expect(clips::death_leftover_type(burnt, "Trooper", true, true, true, false, "Damage_Fire") == "Ash"
+        && clips::death_leftover_type(burnt, "Trooper", true, true, true, false, "Damage_Crush") == "Trooper"
+        && clips::death_leftover_type(burnt, "Trooper", true, true, true, false) == "Wreck",
+        "UA-07: the kind's entry, else the unit's own type");
     expect(!clips::death_leftover_type(none, "Fighter", false, true, true, false), "Remove_Upon_Death leaves nothing");
     expect(!clips::death_leftover_type(none, "Squadron", false, false, false, false), "a type without a model leaves nothing");
     expect(clips::death_leftover_type(none, "Trooper", true, true, false, false) == "Trooper", "infantry fall as themselves");
@@ -154,6 +167,10 @@ void test_death_frame() {
     expect(clips::seconds_to_ticks(0.5, 30) == 15U && clips::seconds_to_ticks(0.25, 30) == 8U
                && clips::seconds_to_ticks(34.0, 30) == 1020U,
            "seconds round to the nearest tick");
+    // TC-05: the binary32 product decides near a tie, up or down.
+    expect(clips::seconds_to_ticks(1.05, 30) == 31U && clips::seconds_to_ticks(2.05, 30) == 62U
+               && clips::seconds_to_ticks(8.15, 30) == 244U && clips::seconds_to_ticks(8.45, 30) == 254U,
+           "TC-05: seconds round in binary32");
     expect(!clips::seconds_to_ticks(-1.0, 30) && !clips::seconds_to_ticks(1.0e300, 30), "negative or huge seconds");
     // A clone whose clip did not start: its persistence runs from its appearance (#363 review 2).
     const clips::DeathPlayback posed{.blend_ticks = 15, .persistence_ticks = 60U, .fade_ticks = 8};
@@ -280,6 +297,33 @@ void test_sample_death_frame() {
     expect(!player->sample_transition(31, 30, live.value().bones, 1.0F, output), "invalid death sample still fails");
 }
 
+// UA-06: the S-foil clips' rate, the held last frame and the mirrored start of a switch.
+void test_s_foils() {
+    constexpr double tick_rate = 30.0;
+    const clips::SFoilClip deploy{31, 30.0};
+    const clips::SFoilClip undeploy{31, 30.0};
+    const auto frame = [&](const clips::SFoil& foil, const double tick) { return clips::s_foil_frame(foil, deploy, tick, tick_rate); };
+
+    const clips::SFoil parked{};
+    const auto folding = clips::s_foil_switched(parked, deploy, true, 100.0, tick_rate, 1.0);
+    expect(folding.on && folding.started && !folding.alternate && folding.start_frame == 0, "the first switch starts DEPLOY at frame 0");
+    expect(frame(folding, 100.0) == 0.0 && frame(folding, 110.5) == 10.5 && frame(folding, 130.0) == 30.0, "rate 1 plays the clip's own rate");
+    expect(frame(folding, 500.0) == 30.0, "the clip holds its last playable frame");
+    expect(frame(folding, 90.0) == 0.0, "a tick before the switch shows the start frame");
+
+    const auto twice = clips::s_foil_switched(parked, deploy, true, 100.0, tick_rate, 2.0);
+    expect(frame(twice, 110.0) == 20.0 && frame(twice, 115.0) == 30.0, "Deployment_Anim_Rate 2 plays the clip in half the time");
+    const auto stopped = clips::s_foil_switched(parked, deploy, true, 100.0, tick_rate, -1.0);
+    expect(frame(stopped, 200.0) == 0.0, "a rate below zero holds the start frame");
+
+    // Switched off after 10 of 31 frames: 20 frames remain after the shown one, so UNDEPLOY starts at 20.
+    const auto opening = clips::s_foil_switched(folding, deploy, false, 110.0, tick_rate, 1.0);
+    expect(!opening.on && opening.started && opening.alternate && opening.start_frame == 20, "a switch mirrors the remaining frames");
+    expect(clips::s_foil_frame(opening, undeploy, 115.0, tick_rate) == 25.0, "the mirrored clip runs on from its start frame");
+    expect(clips::s_foil_switched(twice, deploy, false, 110.0, tick_rate, 2.0).start_frame == 10, "the mirror follows the running clip's rate");
+    expect(clips::s_foil_switched(folding, deploy, false, 400.0, tick_rate, 1.0).start_frame == 0, "a finished clip mirrors to frame 0");
+}
+
 } // namespace
 
 int main() {
@@ -292,6 +336,7 @@ int main() {
     test_death_start();
     test_clone_attached_art();
     test_sample_death_frame();
+    test_s_foils();
     if (failures != 0) {
         std::cerr << failures << " unit clip contract(s) failed\n";
         return EXIT_FAILURE;

@@ -2,6 +2,7 @@
 
 #include "relay_prefix_budget.hpp"
 #include "relay_protocol.hpp"
+#include "relay_stats.hpp"
 #include "eawr/net/gns_room.hpp"
 
 #include <algorithm>
@@ -58,6 +59,9 @@ struct RoomOptions {
     std::chrono::milliseconds renew_cooldown{30000};     // per member, after a renewal attempt it started
     bool aliases{};
 };
+// What the operator's activity log says about a room (#3738). A seat is attached once its member has its credentials, lost when
+// the connection goes, and expired when a started room with nobody left stops waiting for it.
+enum class RoomEvent : std::uint8_t { opened, started, closed, seat_attached, seat_reattached, seat_lost, seat_left, seat_removed, seat_expired };
 // What the service needs from its host: queued output, typed failure, TURN credentials and a directory view.
 class RoomSink {
 public:
@@ -75,6 +79,10 @@ public:
     virtual std::optional<std::string> new_alias() = 0;
     virtual void warn(core::Diagnostic) = 0;
     virtual void directory_state(const std::string& room, bool locked, bool closed) = 0;
+    // `slot` counts for the seat events, `reason` (the number the members are told) for closed.
+    virtual void room_event(const std::string& room, RoomEvent event, std::uint32_t slot, unsigned reason) {
+        (void)room; (void)event; (void)slot; (void)reason;
+    }
 };
 
 // Single owner thread, no sockets, no wall clock: the same state machine runs in the contracts with a fake sink and
@@ -106,6 +114,8 @@ public:
     std::size_t reservations() const { return reservers_.size(); }
     // Signals to a seat that is not attached (or whose receiver queue is full): dropped, counted, nobody disconnected.
     std::uint64_t dropped_signals() const { return dropped_; }
+    // Rooms opened, matches started, seats taken and attached again, signal bytes passed on: counts for the daily statistics.
+    const RelayTotals& totals() const { return totals_; }
 private:
     enum class Purpose : std::uint8_t { attach, renew };
     struct Slot {
@@ -140,6 +150,7 @@ private:
     Directory& directory_;
     PrefixBudgets& budgets_;
     std::uint64_t sequence_{}, dropped_{};
+    RelayTotals totals_;
     std::map<std::string, Room> rooms_;
     std::map<std::string, std::string> aliases_;
     std::map<std::uint64_t, std::pair<std::string, std::uint32_t>> bound_, reservers_;
@@ -160,7 +171,7 @@ private:
     void revoke_issued(Slot&);
     bool charge(Room&, Slot&, std::size_t bytes, std::uint64_t connection, Time);
     void uncount(Slot&);
-    void close_room(const std::string& id, unsigned reason, bool from_directory);
+    void close_room(std::string id, unsigned reason, bool from_directory); // by value: callers pass the id the erased room holds
     void refuse_refresh(Room&, Time);
     void settle_renewal(Room&, Time);
     void leave(Room&, std::uint32_t, Time);

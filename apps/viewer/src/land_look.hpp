@@ -4,6 +4,7 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
+#include "eawr/presentation/lighting/cloud_layer.hpp"
 #include "eawr/presentation/terrain/terrain.hpp"
 #include "eawr/sim/snapshot.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
@@ -29,48 +30,67 @@ using TextureLookup = std::function<std::optional<assets::Texture>(std::string_v
 
 // ---- terrain -----------------------------------------------------------------
 
-inline constexpr std::string_view terrain_adapter_id = "eawr-terrain-blend-v1";
+inline constexpr std::string_view terrain_adapter_id = "eawr-terrain-blend-v2";
 
 // The terrain surface shader (unshaded) or its SH-lit, shadow-receiving
 // variant. Both declare `void vertex() {` and a single `    ALBEDO = ...;`
 // statement, which is what the fog variant builder edits.
-[[nodiscard]] std::string terrain_shader(bool lit);
+// `relief` lights each layer through its relief texture with the sun's highlight
+// (docs/behaviour/land-ground-relief.md); it needs the lit one.
+[[nodiscard]] std::string terrain_shader(bool lit, bool relief = false);
 
 struct TerrainBlendReport final {
     std::size_t layers{};
     std::uint32_t layer_edge{};
     std::size_t unresolved_layers{};
+    std::size_t reliefs{}; // relief textures on the card, 0 when the relief is off
+    std::uint32_t relief_edge{};
+    std::size_t flat_reliefs{}; // layers that use the flat one
+    bool relief_blocks{};       // the relief textures are block-compressed on the card
+    std::string relief_refused; // why the relief could not be drawn; the ground is then drawn without it
 };
 
 // The terrain blend's textures and the layer images, ready for the renderer: everything register_terrain_blend does that
-// does not touch the renderer (the layer lookups, the index and parameter textures, and the layers' decompress, resize and
+// does not touch the renderer (the layer lookups, the cell and parameter textures, and the layers' decompress, resize and
 // mip chain), so a staged load can make it on a worker and leave the main thread only the registration.
 struct PreparedTerrainBlend final {
-    std::vector<assets::Texture> layers;
     std::uint32_t edge{};
-    assets::Texture index;
+    assets::Texture cells;
     assets::Texture params;
     std::shared_ptr<GodotRenderer::PreparedTextureArray> images;
     std::size_t layer_count{};
     std::size_t unresolved_layers{};
     assets::Vec4f grid{};
+    std::size_t reliefs{}; // relief textures, 0 when the relief is off
+    std::uint32_t relief_edge{};
+    std::shared_ptr<GodotRenderer::PreparedTextureArray> relief_images;
+    std::size_t flat_reliefs{};
+    assets::Texture corner_normals; // with the reliefs
 };
 
-// Any thread; `lookup` and `materials` are only read. `image_threads`: how many layers are made at once.
+// Any thread; `materials` is only read. `image_threads`: how many files are read, and then how many layers are made, at once, so
+// `lookup` is called from that many threads. `corner_normals`
+// (terrain::corner_normals) makes the relief's textures too; empty is without relief. `relief_storage`: how the card holds them.
 [[nodiscard]] core::Result<PreparedTerrainBlend> prepare_terrain_blend(
     const terrain::BlendMap& blend, const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    unsigned image_threads);
+    unsigned image_threads, const std::vector<assets::Vec3f>& corner_normals = {},
+    GodotRenderer::TextureArrayStorage relief_storage = GodotRenderer::TextureArrayStorage::blocks);
 
-// The renderer's thread: registers the layer array, the per-sample layer index and the per-layer mapping table on the
-// renderer, and returns the bindings every terrain surface material carries.
+// The renderer's thread: registers the layer array, the per-cell layers and the per-layer mapping table on the
+// renderer, and returns the bindings every terrain surface material carries. When the relief textures are refused it goes on
+// without them: `report.relief_refused` says why, and the material must then draw the ground without relief.
+// `refusal`: a developer's check of that way; it acts as if the card had refused that one of the two.
 [[nodiscard]] core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
-    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report);
+    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report,
+    GodotRenderer::PairRefusal refusal = GodotRenderer::PairRefusal::none);
 
-// Both parts in one call, on the calling thread.
+// Both parts in one call.
 [[nodiscard]] core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     GodotRenderer& renderer, const terrain::BlendMap& blend,
-    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    TerrainBlendReport& report);
+    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup, unsigned image_threads,
+    TerrainBlendReport& report, const std::vector<assets::Vec3f>& corner_normals = {},
+    GodotRenderer::TextureArrayStorage relief_storage = GodotRenderer::TextureArrayStorage::blocks,
+    GodotRenderer::PairRefusal refusal = GodotRenderer::PairRefusal::none);
 
 // ---- sky -----------------------------------------------------------------------
 
@@ -88,6 +108,8 @@ struct SkyComposition final {
     std::size_t sun_surfaces{};
     std::size_t skipped_surfaces{};
     std::vector<std::string> skipped;
+    // Domes whose cloud layer moves: their eawr_effect_time follows the scene's effect clock.
+    std::vector<sim::AssetId> scrolling_assets;
 };
 
 // Uploads each Skydome.fx surface as a camera-centred dome with its own base
@@ -103,7 +125,18 @@ struct SkyComposition final {
 // (0x08) and elevation (0x0b), radians, toward the light.
 [[nodiscard]] std::optional<assets::Vec3f> toward_sun(const assets::EnvironmentDescriptor& environment);
 
+// The colour behind the sky (0x15, stored values); the loader's default without the field.
+[[nodiscard]] assets::Vec3f sky_background(const assets::EnvironmentDescriptor& environment);
+
 // ---- water ----------------------------------------------------------------------
+
+// How the map-wide plane is drawn (docs/behaviour/land-water-draw.md). `standard`: ice and lava by their own rules, water
+// as `soft_shore`. `stand_in` is one even sheet for all three, for comparing and when a program is refused; `none` leaves the plane out,
+// for measuring the ground below it; `soft_shore` (0) is the original's cheapest step for water; `waves` (1) adds the waves, the
+// view through the water and the sky. Ice and lava draw by their own rules in every value but these two.
+enum class WaterLook { standard, stand_in, none, soft_shore, waves };
+[[nodiscard]] std::optional<WaterLook> parse_water_look(std::string_view text) noexcept;
+[[nodiscard]] std::string_view water_look_name(WaterLook look) noexcept;
 
 struct WaterComposition final {
     std::string status{"absent"};
@@ -114,6 +147,11 @@ struct WaterComposition final {
     std::size_t water_decoration_tracks_drawn{};
     std::size_t terrain_tracks_drawn{};
     std::uint32_t rivers_skipped{};
+    WaterLook look{WaterLook::standard};
+    // Why the plane's own program was refused; the even sheet is drawn then.
+    std::string refused;
+    // The plane's asset when its textures move: the battle's ground clock goes to its `eawr_water_time` (LWD-08).
+    std::optional<sim::AssetId> clock_asset;
 };
 
 // Live terrain and water share one RGB multiplier at zero sight. The diagnostic
@@ -121,13 +159,31 @@ struct WaterComposition final {
 [[nodiscard]] std::optional<assets::Vec3f> land_fog_colour(const vfs::Vfs& filesystem);
 [[nodiscard]] std::string with_map_fog(std::string shader, bool live);
 
-// Approximate water: the map-wide plane and authored terrain tracks, submitted
-// in track then water-decoration order using mini 0x10 for classification.
+// R-12: the effect that draws a water plane of this family.
+[[nodiscard]] constexpr std::string_view water_effect(const std::uint32_t family) noexcept {
+    return family == 2 ? "TerrainLava.fx" : family == 3 ? "TerrainIce.fx" : "TerrainWater.fx";
+}
+
+// #11479, R-FOG-09: the environment's distance fog on the ground and on the land water, by the curves of the mounted effects.
+// The ground fades first and is then multiplied by the fog of war, a pass that fades too; without a fog-of-war grid the ground is in full
+// sight and that pass is white. The water holds the fog of war in
+// its own pass, so it fades last; `effect` is the one its family picks (R-12: water, lava or ice); empty for a track, which stays out of the distance fog.
+[[nodiscard]] std::string ground_with_fogs(const GodotRenderer& renderer, std::string shader, bool map_fog, bool live);
+[[nodiscard]] std::string water_with_fogs(const GodotRenderer& renderer, std::string shader, std::string_view effect,
+    bool map_fog, bool live);
+
+// A terrain track's program (TT-05..TT-09): lit by the map's lights, or as stored when lighting is off.
+[[nodiscard]] std::string track_shader(bool lit);
+
+// The approximate map-wide plane and the authored terrain tracks, submitted
+// in track then water-decoration order using mini 0x10 for classification. `clouds`: the scene's cloud layer readers, null
+// without a layer; the plane takes the cloud shadows when its effect file reads them. `sky_colour`: sky_background of the light.
 [[nodiscard]] core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
-    std::vector<sim::RenderInstance>& instances, float flow_time, bool flow_animate,
-    bool diagnostic_fog, std::optional<assets::Vec3f> live_fog);
+    std::vector<sim::RenderInstance>& instances, bool lit, float flow_time, bool flow_animate,
+    bool diagnostic_fog, std::optional<assets::Vec3f> live_fog, const lighting::EffectCloudReaders* clouds = nullptr,
+    WaterLook look = WaterLook::standard, assets::Vec3f sky_colour = {0.3F, 0.3F, 1.0F});
 
 // ---- camera ---------------------------------------------------------------------
 

@@ -10,6 +10,7 @@
 #include "eawr/core/ascii.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/platform/battle_scoring.hpp"
+#include "eawr/skirmish/ai.hpp"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +63,9 @@ std::shared_ptr<Host> make_tactical_host() {
     ThreatGrid& EngineContractAccess::grid(Engine& engine) { return engine.grid_; }
     void EngineContractAccess::prepare_inputs(Engine& engine, const sim::PartitionExecutor& executor) {
         engine.prepare_producers(&executor); engine.prepare_pad_inputs(&executor);
+    }
+    void EngineContractAccess::prepare_producers(Engine& engine) {
+        if (engine.host_->ai_world) engine.prepare_producers();
     }
     void EngineContractAccess::prepare_pads(Engine& engine, const sim::PartitionExecutor& executor) { engine.prepare_pad_inputs(&executor); }
     void EngineContractAccess::request_open(Engine& engine, tactical::PlayerId player) { engine.pad_open_requested_.insert(player); }
@@ -119,6 +123,7 @@ std::shared_ptr<Host> make_tactical_host() {
         Target target;
         target.id = id;
         target.object = object;
+        engine.index_target(target);
         engine.targets_.emplace(id, target);
     }
     void EngineContractAccess::order_fixture(Engine& engine, std::vector<sim::EntityId> members) {
@@ -215,6 +220,7 @@ std::shared_ptr<Host> make_tactical_host() {
     bool EngineContractAccess::selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         std::uint64_t goal_id) {
         player.sync.set_seed(seed);
+        prepare_producers(engine);
         Goal goal;
         goal.id = goal_id;
         return engine.select_units(player, goal, potential);
@@ -222,6 +228,7 @@ std::shared_ptr<Host> make_tactical_host() {
     bool EngineContractAccess::proposal_selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         std::uint64_t goal_id) {
         player.sync.set_seed(seed);
+        prepare_producers(engine);
         Goal goal;
         goal.id = goal_id;
         return engine.select_units(player, goal, potential, true);
@@ -233,7 +240,9 @@ std::shared_ptr<Host> make_tactical_host() {
         target.id = 77;
         target.object = object;
         target.name = "OBJECT_" + std::to_string(object);
+        engine.index_target(target);
         engine.targets_[target.id] = target;
+        prepare_producers(engine);
         Goal goal;
         goal.id = 1;
         goal.target = target.id;
@@ -327,7 +336,10 @@ std::shared_ptr<Host> make_tactical_host() {
     void EngineContractAccess::finish(Engine& engine, tactical::PlayerId owner, std::uint64_t plan_id, authoritative::ScriptScheduler& scripts) {
         engine.finish_plan(checked_player(engine, owner), plan_id, scripts, true);
     }
-    void EngineContractAccess::execute(Engine& engine, tactical::PlayerId owner) { engine.service_execution(checked_player(engine, owner)); }
+    void EngineContractAccess::execute(Engine& engine, tactical::PlayerId owner) {
+        prepare_producers(engine);
+        engine.service_execution(checked_player(engine, owner));
+    }
     void EngineContractAccess::pool_task(Engine& engine, tactical::PlayerId owner, std::uint64_t force, std::uint64_t token) {
         BuildTask task; task.taskforce = force; task.source = 1; task.type = 1; task.pool_token = token;
         checked_player(engine, owner).tasks.push_back(task);
@@ -432,7 +444,7 @@ std::shared_ptr<Host> make_tactical_host() {
         }
         out << 'S' << engine.sequence_ << ',' << engine.order_sequence_ << ',' << engine.native_revision_ << ','
             << engine.work_.goals_evaluated << ',' << engine.work_.maintenances << ',' << engine.work_.plans_pumped << ','
-            << engine.producer_work_.candidates << ',' << engine.records_dropped_ << ';';
+            << engine.producer_work().candidates << ',' << engine.records_dropped_ << ';';
         for (const auto& [id, owner] : engine.runtime_index_.plans) out << "Ip" << id << ',' << owner << ';';
         for (const auto& [id, owner] : engine.runtime_index_.taskforces) out << "It" << id << ',' << owner << ';';
         for (const auto& [id, owner] : engine.runtime_index_.blocks) out << "Ib" << id << ',' << owner << ';';
@@ -537,6 +549,7 @@ std::shared_ptr<Host> make_tactical_host() {
         plan.player = 1;
         plan.taskforces = {1};
         fixture_owner(engine, 1).running.emplace(1, plan);
+        fixture_owner(engine, 1).plan_of_instance[1] = 1;
         TaskForce force;
         force.id = force.plan = 1;
         force.name = "MainForce";
@@ -545,11 +558,18 @@ std::shared_ptr<Host> make_tactical_host() {
 
         engine.rebuild_runtime_index();
     }
+    std::vector<authoritative::ScriptEvent> EngineContractAccess::pending_events(const Engine& engine) { return engine.events_; }
     std::size_t EngineContractAccess::queued_events(const Engine& engine) { return engine.events_.size(); }
     std::vector<authoritative::ScriptEvent> EngineContractAccess::run_events(Engine& engine) {
         engine.events_.clear();
         engine.service_taskforce_events();
         return engine.events_;
+    }
+    void EngineContractAccess::pump_plans(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts) {
+        // The fixture's plan starts on this frame, so its idle thread slots do not end it.
+        for (auto& [id, plan] : player.running) { static_cast<void>(id); plan.start_tick = static_cast<std::uint64_t>(engine.frame_); }
+        if (auto pumped = engine.service_plans(player, scripts, engine.sequence_); !pumped) throw std::runtime_error(pumped.error().message);
+        engine.events_.clear();
     }
     void EngineContractAccess::seed(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts) {
         engine.scripts_ = &scripts;
@@ -580,6 +600,7 @@ std::shared_ptr<Host> make_tactical_host() {
     void EngineContractAccess::service(Engine& engine, PlayerAi& player, std::int64_t frame) {
         engine.frame_ = frame;
         if (engine.host_->ai_world) engine.observe_purchases(player, *engine.host_->ai_world);
+        prepare_producers(engine);
         engine.service_execution(player);
     }
     PlayerAi& EngineContractAccess::rejected_station_fixture(Engine& engine) {
@@ -753,6 +774,7 @@ std::shared_ptr<Host> make_tactical_host() {
     }
     bool EngineContractAccess::test_valid(Engine& engine, PlayerAi& player, Goal& goal) {
         engine.frame_ = 1;
+        prepare_producers(engine);
         return engine.test_valid(player, goal);
     }
     void EngineContractAccess::reinforce_at(Engine& engine, const math::Vec3& position) {
@@ -1005,6 +1027,7 @@ void stock_sundered_heart(const std::filesystem::path& root);
 void stock_missile_shield(const std::filesystem::path& root);
 void stock_script_admission(const std::filesystem::path& root);
 void script_evaluator_contracts();
+int installed_mod_pad_script(const std::string& id);
 void object_build_contracts();
 
 
@@ -1401,6 +1424,7 @@ void shared_pad_competition() {
         auth::ModuleManifest modules;
         auto scripts = auth::ScriptScheduler::create({}, std::move(modules));
         if (!scripts) { expect(false, "shared pad scheduler creates"); return; }
+        ai::EngineContractAccess::prepare_producers(engine);
         std::vector<int> seen;
         const auto producer = [&] { seen.push_back(engine.producer(1, 30) == 1 ? 1 : 0); };
         const auto in_turn = [&](const tactical::PlayerId id, const auto& body) {
@@ -1677,6 +1701,227 @@ void switch_control_admission_contract() {
         expect(count && count.value() && std::get<Real>(count.value()->data) == ai::real(expected),
             "WGS-136: the side's free store runs only from the switch on; frame=" + std::to_string(frame));
     }
+}
+
+// WGS-136 (#12498): a battle saved before the switch, in the tick of the switch or after it plays on like the one that was not
+// saved, also when ships left the battle before the save: the side's first turn budgets its goals from the targets of then.
+void switch_control_save_contract() {
+    const std::map<std::string, std::string> modules{
+        {"AdmissionProbe.lua", "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\n"
+            "function main() while true do coroutine.yield(true) end end"},
+        {"Data/Scripts/GameObject/LeavingProbe.lua", "function Base_Definitions() ServiceRate=0 end\n"
+            "function main() for turn=1,3 do coroutine.yield(true) end Object.Despawn() coroutine.yield(true) end"}, // after the first budget
+        {"data/scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    constexpr unsigned ships = 40, leaving = 20, goals = 10, switch_tick = 10, last_tick = 40;
+    std::string goal_rows, function_rows;
+    for (unsigned goal = 0; goal < goals; ++goal) {
+        const auto name = "ProbeGoal" + std::to_string(goal);
+        goal_rows += "<" + name + "><GameMode>Space</GameMode><Category>Offensive</Category>"
+            "<AIGoalApplicationFlags>Enemy_Unit</AIGoalApplicationFlags></" + name + ">";
+        function_rows += "<" + name + "><Goal>" + name + "</Goal><Function>Score</Function></" + name + ">";
+    }
+    for (const bool losses : {false, true}) {
+        tactical::TacticalSetup setup;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        for (unsigned id = 1; id <= ships; ++id)
+            setup.units.push_back({id, static_cast<tactical::TypeId>(losses && id <= leaving ? 101 : 100), 1});
+        std::shared_ptr<auth::ScriptEngine> bound;
+        foc::AiSetup ai_setup;
+        ai_setup.players = {{1, "SYNTHETIC", false, false, ""}, {2, "SYNTHETIC", false, true, "Probe"}};
+        ai_setup.switch_players = {2};
+        ai_setup.freestore_module = "AdmissionProbe.lua";
+        ai_setup.wrap_engine = [&bound](auth::ScriptedTacticalSession&, std::shared_ptr<auth::ScriptEngine> inner) {
+            bound = inner;
+            return eawr::core::Result<std::shared_ptr<auth::ScriptEngine>>::success(std::move(inner));
+        };
+        foc::AiType stays; stays.type_id = 100; stays.name = "STAYS"; stays.locomotor = stays.moves = stays.space_evaluator = true;
+        foc::AiType leaves = stays; leaves.type_id = 101; leaves.name = "LEAVES"; leaves.lua_script = "LeavingProbe";
+        ai_setup.content.types = {stays, leaves};
+        const auto edge = eawr::script::numeric::LuaNumber(1000);
+        ai_setup.bounds = foc::AiBounds{-edge, edge, edge, -edge};
+        ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceEvaluatorRegionSize>1000</AI_SpaceEvaluatorRegionSize></Root>"},
+            {"data/xml/enum/aigoalcategorytype.xml", "<EnumDefinition><Offensive>1</Offensive></EnumDefinition>"},
+            {"data/xml/ai/players/probe.xml", "<AIPlayerType><Name>Probe</Name><GoalProposalFunctionSets>ProbeSet</GoalProposalFunctionSets>"
+                "<Templates><Space>ProbeTemplate</Space></Templates></AIPlayerType>"},
+            {"data/xml/ai/templates/probe.xml", "<AITemplates><ProbeTemplate><Budget><Offensive>Score</Offensive></Budget></ProbeTemplate></AITemplates>"},
+            {"data/xml/ai/goalfunctions/probeset.xml", "<GoalFunctions>" + function_rows + "</GoalFunctions>"},
+            {"data/xml/ai/goals/probe.xml", "<Goals>" + goal_rows + "</Goals>"},
+            {"data/xml/ai/perceptualequations/probe.xml", "<Equations><Score>1</Score></Equations>"}};
+        std::vector<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            // The save lies two ticks before the switch, right after it but before the side's first turn, or after that turn.
+            for (const unsigned save_tick : {switch_tick - 2, switch_tick, switch_tick + 1}) {
+                const std::string label = std::string("#12498: ") + (losses ? "ships lost" : "no ship lost") + ", saved at tick "
+                    + std::to_string(save_tick) + ", " + std::to_string(workers) + " workers: ";
+                auto world = tactical::TacticalSession::create(setup);
+                if (!world) { expect(false, label + "the world creates"); return; }
+                auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+                expect(session && bound, label + "the battle creates");
+                if (!session || !bound) return;
+                const auto engine = bound;
+                std::shared_ptr<auth::ScriptEngine> loaded_engine;
+                std::optional<auth::ScriptedTacticalSession> loaded;
+                std::vector<std::string> hashes;
+                for (unsigned tick = 0; tick < last_tick; ++tick) { // `tick` ticks are complete here
+                    if (tick == switch_tick) {
+                        expect(engine->admit_battle_ai(2, "Probe"), label + "the switch is taken");
+                        if (loaded_engine) expect(loaded_engine->admit_battle_ai(2, "Probe"), label + "the loaded battle takes the switch");
+                    }
+                    if (tick == save_tick) {
+                        expect(session.value().world().units().size() == (losses ? ships - leaving : ships), label + "the ships left before the save");
+                        auto saved = session.value().save_scripts();
+                        auto checkpoint = session.value().world().save_checkpoint_state();
+                        auto rebuilt = tactical::TacticalSession::create(setup);
+                        auto prepared = foc::prepare_session(ai_setup, modules);
+                        const bool ready = saved && saved.value().native && checkpoint && rebuilt && prepared
+                            && rebuilt.value().load_checkpoint_state(checkpoint.value());
+                        expect(ready, label + "the battle saves and its world loads");
+                        if (!ready) return;
+                        auto restored = auth::ScriptedTacticalSession::restore(std::move(rebuilt).value(),
+                            std::move(prepared.value().scripts), saved.value());
+                        const bool binds = restored && prepared.value().bind(restored.value());
+                        expect(binds, label + "the saved battle AI loads");
+                        if (!binds) return;
+                        loaded_engine = bound;
+                        // The story battle takes a saved switch again when it loads.
+                        if (save_tick >= switch_tick) expect(loaded_engine->admit_battle_ai(2, "Probe"), label + "the saved switch is taken again");
+                        expect(restored.value().save_scripts().value().native == saved.value().native, label + "the loaded state is byte-equal to the save");
+                        loaded.emplace(std::move(restored).value());
+                    }
+                    const auto direct = session.value().step(executor);
+                    expect(direct.has_value(), label + "the battle steps");
+                    if (!direct) return;
+                    hashes.push_back(direct.value().state_sha256);
+                    if (!loaded) continue;
+                    const auto resumed = loaded->step(executor);
+                    const bool equal = resumed && resumed.value().state_sha256 == direct.value().state_sha256;
+                    expect(equal, label + "the loaded battle plays on with equal states; tick " + std::to_string(tick + 1));
+                    if (!equal) break;
+                }
+                if (hashes.size() < last_tick) continue; // already reported
+                if (reference.empty()) reference = hashes;
+                else expect(reference == hashes, label + "the states are equal on every worker count");
+            }
+        }
+    }
+}
+
+// MP-37 (legacy #2133): in a battle of three humans the side whose human leaves gets its prepared AI, from the agreed departure
+// on and equal on every worker count.
+void departed_side_ai_contract() {
+    tactical::TacticalSetup setup;
+    setup.departure_policy = tactical::MultiplayerDeparturePolicy{{1, 2, 3}};
+    for (std::uint32_t id = 1; id <= 3; ++id) {
+        setup.players.push_back({id, id, id, tactical::player_flag_commandable});
+        tactical::UnitState unit;
+        unit.entity_id = id; unit.type_id = 1; unit.owner = id; unit.rotation = eawr::sim::math::identity_quat();
+        setup.units.push_back(unit);
+    }
+    foc::AiSetup ai_setup;
+    ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, true, ""}, {3, "SYNTHETIC", false, true, ""}};
+    ai_setup.departure_players = {1, 2, 3};
+    ai_setup.freestore_module = "DepartureProbe.lua";
+    foc::AiType ship; ship.type_id = 1; ship.name = "SHIP"; ship.locomotor = true; ship.moves = true;
+    ai_setup.content.types = {ship};
+    const std::map<std::string, std::string> modules{
+        {"DepartureProbe.lua", "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; pumps=0 end\n"
+            "function main() while true do pumps=pumps+1; coroutine.yield(true) end end\n"
+            "function On_Unit_Service(object) object.Move_To({500,0,0}) end"},
+        {"data/scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    std::string first_world, first_scripts;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = tactical::TacticalSession::create(setup);
+        auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+        expect(session.has_value(), "MP-37: the departure fixture creates");
+        if (!session) return;
+        const auto pumps = [&](const auto& saved, const tactical::PlayerId player) {
+            auto inspector = foc::prepare_session(ai_setup, modules);
+            if (!saved || !inspector || !inspector.value().scripts.load(saved.value().scheduler)) return ai::real(-1);
+            auto count = inspector.value().scripts.read_global(foc::freestore_instance(player), "pumps");
+            return count && count.value() ? std::get<Real>(count.value()->data) : ai::real(-1);
+        };
+        std::set<tactical::PlayerId> ordered;
+        for (unsigned frame = 1; frame <= 8; ++frame) {
+            std::vector<tactical::PlayerCommand> input;
+            if (frame == 4) input.push_back({{3, 2, 0}, {}, tactical::QuitPayload{}});
+            expect(session.value().step(executor, input).has_value(), "MP-37: the departure fixture steps");
+            for (const auto& event : session.value().world().snapshot()->events()) {
+                if (event.kind == tactical::EventKind::order_accepted) ordered.insert(event.player);
+                expect(event.kind != tactical::EventKind::order_rejected, "MP-37: no order is refused");
+            }
+            const auto saved = session.value().save_scripts();
+            expect(pumps(saved, 1) == ai::real(0) && pumps(saved, 3) == ai::real(0), "MP-37: the AI of a side whose human stays runs nothing");
+            const unsigned expected = frame < 4 ? 0 : frame - 3;
+            expect(pumps(saved, 2) == ai::real(expected), "MP-37: the departed side's AI runs from the departure tick's script service on; frame="
+                + std::to_string(frame));
+        }
+        expect(!session.value().world().outcome(), "MP-38: two humans remain and the battle goes on");
+        expect(ordered == std::set<tactical::PlayerId>{2}, "MP-37: the world accepts the AI's orders for the departed side, and no other side has any");
+        const auto state = session.value().world().state_sha256();
+        const auto scripts = session.value().save_scripts();
+        expect(scripts.has_value(), "MP-37: the scripts save");
+        if (!scripts) return;
+        if (first_world.empty()) { first_world = state; first_scripts = scripts.value().scheduler; }
+        expect(state == first_world && scripts.value().scheduler == first_scripts, "MP-37: 1/2/4/8 workers agree");
+    }
+}
+
+// MP-37: whatever the prepared AI misses in the authored data, the battle starts; a side whose AI plays from the start still refuses.
+void departed_side_missing_data_contract() {
+    const std::map<std::string, std::string> modules{
+        {"DepartureProbe.lua", "function Base_Definitions() end\nfunction main() while true do coroutine.yield(true) end end"},
+        {"data/scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    const std::string type = "data/xml/ai/players/probe.xml", templates = "data/xml/ai/templates/probe.xml",
+        set = "data/xml/ai/goalfunctions/probeset.xml", equations = "data/xml/ai/perceptualequations/probe.xml";
+    for (const auto& missing : {std::string{}, type, templates, set, equations}) {
+        foc::AiSetup setup;
+        setup.players = {{1, "SYNTHETIC", false, true, "Probe"}};
+        setup.freestore_module = "DepartureProbe.lua";
+        const auto edge = eawr::script::numeric::LuaNumber(1000);
+        setup.bounds = foc::AiBounds{-edge, edge, edge, -edge};
+        setup.xml = {{"data/xml/gameconstants.xml", "<Root/>"}, {"data/xml/enum/aigoalcategorytype.xml", "<EnumDefinition><Offensive>1</Offensive></EnumDefinition>"},
+            {type, "<AIPlayerType><Name>Probe</Name><GoalProposalFunctionSets>ProbeSet</GoalProposalFunctionSets><Templates><Space>ProbeTemplate</Space></Templates></AIPlayerType>"},
+            {templates, "<AITemplates><ProbeTemplate><Budget><Offensive>Score</Offensive></Budget></ProbeTemplate></AITemplates>"},
+            {set, "<GoalFunctions><Entry><Goal>ProbeGoal</Goal><Function>Score</Function></Entry></GoalFunctions>"},
+            {"data/xml/ai/goals/probe.xml", "<Goals><ProbeGoal><GameMode>Space</GameMode><Category>Offensive</Category></ProbeGoal></Goals>"},
+            {equations, "<Equations><Score>1</Score></Equations>"}};
+        setup.xml.erase(missing);
+        const auto playing = foc::prepare_session(setup, modules);
+        expect(playing.has_value() == missing.empty(), "AI-16: a playing AI needs its whole data; missing: " + missing);
+        setup.departure_players = {1};
+        const auto waiting = foc::prepare_session(setup, modules);
+        if (!waiting) std::cerr << waiting.error().message << '\n';
+        expect(waiting.has_value(), "MP-37: the battle starts without " + missing);
+    }
+}
+
+// MP-37/38: the lobby facts decide which sides are prepared.
+void departed_side_preparation_contract() {
+    namespace skirmish = eawr::skirmish;
+    skirmish::StartInputs inputs;
+    inputs.factions.resize(2);
+    inputs.factions[0].name = "First"; inputs.factions[0].basic_ai = "FirstPlayer";
+    inputs.factions[1].name = "Second"; // names no Basic_AI
+    const auto prepared = [&](const std::vector<std::pair<std::string, bool>>& slots) {
+        skirmish::SkirmishStart start;
+        for (const auto& [faction, human] : slots) {
+            skirmish::StartPlayer player;
+            player.player.player_id = static_cast<tactical::PlayerId>(start.players.size() + 1);
+            player.faction = faction; player.lobby = true; player.human = human;
+            start.players.push_back(player);
+        }
+        auto setup = skirmish::ai_setup(start, inputs, {});
+        skirmish::prepare_departure_ai(setup, start, inputs);
+        return setup;
+    };
+    const auto three = prepared({{"First", true}, {"FIRST", false}, {"Second", true}, {"first", true}});
+    expect(three.departure_players == std::vector<tactical::PlayerId>{1, 4}, "MP-37: every human side with a Basic_AI is prepared, in player order");
+    expect(three.players[0].ai && !three.players[0].human && three.players[0].player_type == "FirstPlayer"
+        && three.players[1].ai && !three.players[2].ai && three.players[2].human, "MP-37: a lobby AI and a side without Basic_AI stay as they were");
+    const auto two = prepared({{"First", true}, {"First", false}, {"First", true}});
+    expect(two.departure_players.empty() && two.players[0].human && !two.players[0].ai, "MP-38: two humans end with the first departure; nothing is prepared");
 }
 
 void scoring_startup_contract() {
@@ -2452,6 +2697,9 @@ void mode_world_contract() {
     const auto* targets = engine.target_list(2);
     expect(targets && targets->size() == 1 && engine.target(targets->front())->object == 700,
         "world interface: host supplies targets with engine-allocated IDs");
+    const auto by_object = engine.object_targets();
+    expect(by_object.size() == 1 && by_object.find(700) && by_object.find(700)->second == engine.target_of_object(700)
+        && !by_object.contains(701), "world interface: the object index answers what the single lookup answers");
     expect(engine.target_matches(2, {"PLANET"}, engine.target_of_object(700)), "world interface: host supplies goal application");
     expect(engine.evaluate("Count", 2, engine.target_of_object(700)) == ai::real(5)
         && mode->contexts > 0 && mode->evaluations > 0, "world interface: host resolves context and perception through shared expressions");
@@ -2463,6 +2711,7 @@ void mode_world_contract() {
 using namespace foc_contract;
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--installed-mod-pad-script") return installed_mod_pad_script(argv[2]);
     if (argc > 1 && std::string_view(argv[1]) == "--stock-object-scripts") {
         std::string root;
         if (argc > 2) root = argv[2];
@@ -2481,8 +2730,10 @@ int main(int argc, char** argv) {
         object_turn_cadence_pins();
         order_block_ends();
         order_block_wait();
+        neutral_ship_orders();
         production_object_turns();
         object_turn_wallet_contracts();
+        object_turn_tech_read_contracts();
         object_script_contracts();
         despawn_then_exit_contracts();
         native_object_script_ownership();
@@ -2551,6 +2802,10 @@ int main(int argc, char** argv) {
     mode_world_contract();
     player_ai_admission_contract();
     switch_control_admission_contract();
+    switch_control_save_contract();
+    departed_side_ai_contract();
+    departed_side_preparation_contract();
+    departed_side_missing_data_contract();
     scoring_startup_contract();
     tactical_player_streams();
     player_runtime_ownership();
@@ -2559,9 +2814,18 @@ int main(int argc, char** argv) {
     effects_error_path();
     freestore_execution_hook_order();
     equations();
+    unprepared_producers();
+    service_cadence();
+    produce_force_tasks();
+    unit_damaged_signal();
+    deadly_enemy_choice();
+    good_against();
+    project_by_unit_range();
+    target_index();
     random_and_hash();
     game_random_forms();
     campaign_game_binding();
+    game_mode_binding();
     plan_scan_is_charged();
     running_target_contrast();
     running_reservation_contrast();
@@ -2604,15 +2868,19 @@ int main(int argc, char** argv) {
     activation_failure_holds();
     release_signals_no_units();
     threat_grid();
+    most_defended_position();
+    threat_hardpoint_centre();
     unit_ai_grid_admission();
     shared_view_prepass();
     shared_view_formation_join();
     shared_input_prepasses();
     threat_preparation();
+    threat_prepared_key_cap();
     threat_unscoped_cache_equality();
     threat_flat_storage();
     plan_definition_paths();
     mounted_ai_discovery();
+    network_match_mode_contract();
     mode_selected_closure();
     authored_goal_extension();
     unit_concentration();
@@ -2629,6 +2897,7 @@ int main(int argc, char** argv) {
     taskforce_team_order();
     plan_requires_production_sources();
     hazard_plan_events();
+    refused_ability_plan_events();
     squadron_ability_context();
     squadron_lost_order_context();
     squadron_escort_underway_context();
@@ -2655,6 +2924,7 @@ int main(int argc, char** argv) {
     reachable_target_contract();
     retail_soft_error_contract();
     script_error_thread_contract();
+    script_error_message_contract();
     find_target_reach_contract();
     threat_decay_constant();
     faction_controller_inventory();

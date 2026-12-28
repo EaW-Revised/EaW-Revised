@@ -6,4 +6,5 @@ set(EAWR_PLATFORM_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/save_repository.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/saved_games.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/live_save_transport.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/save_names.cpp"
 )

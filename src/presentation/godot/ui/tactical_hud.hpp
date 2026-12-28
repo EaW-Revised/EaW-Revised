@@ -68,6 +68,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eawr::data {
@@ -394,6 +395,8 @@ public:
     void advance_movie_bands(double delta);
     // legacy #6634 (HCB-75): Letter_Box_In (on) / Letter_Box_Out (off) of a tactical script over `seconds` (0 = at once).
     void set_script_letterbox(bool on, double seconds);
+    // TSC-16: a script ended the cinematic: no owner asks for the bands any more; they slide out, or go at once (`immediate`).
+    void release_letterbox(bool immediate);
     // Whether the letterbox bands are asked for (the battle camera's movie mode or a script): a cinematic holds the screen.
     [[nodiscard]] bool letterbox_wanted() const noexcept;
     // TSC-11: a tactical script's Fade_Screen_Out / Fade_Screen_In (over `seconds`), Fade_On / Fade_Off (at once). `op` is "out", "in",
@@ -478,5 +481,12 @@ private:
 
 // Registers the HUD classes with ClassDB (scene initialisation level).
 void register_tactical_hud_classes();
+
+// WGP-209..212: the objective panel's look from the command bar's objective components, shared by the battle and the
+// galaxy map. `texture` finds a command-bar texture by name (`use` names it in a report). Empty when one of the four
+// components, a size or the font provider is missing.
+using ObjectiveTextureLookup = std::function<godot::Ref<godot::Texture2D>(const std::string& name, const char* use)>;
+[[nodiscard]] std::optional<TacticalHud::ObjectivePanelLook> objective_panel_look(const data::ui::CommandBarCatalog& catalog,
+    FontProvider& fonts, std::string_view language, const ObjectiveTextureLookup& texture);
 
 } // namespace eawr::presentation::godot_backend

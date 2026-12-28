@@ -26,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -104,6 +105,10 @@ struct ScriptedInput final {
     bool alt{};
 };
 
+// The main menu's demo battle: the fixture kind the map mode sets itself. Everything that treats the menu battle differently
+// asks is_attract, so the kind is spelled once.
+inline constexpr std::string_view attract_fixture = "attract";
+
 struct Options final {
     bool land{};
     // HCB-46/63: skirmish has tactical production; GC tactical children do not.
@@ -125,7 +130,7 @@ struct Options final {
     std::shared_ptr<const PreparedBattle> borrowed_battle;
     std::shared_ptr<platform::TacticalFeed> borrowed_feed;
     std::shared_ptr<LanMatch> lan;
-    std::string fixture;                                  // --eawr-live-session (m2|skirmish|replay|melee)
+    std::string fixture;                                  // --eawr-live-session (m2|skirmish|replay|melee), or attract_fixture
     skirmish::FixtureOptions skirmish;                    // --eawr-skirmish-* (#908)
     FixtureFleetOrigins skirmish_fixture_fleets;
     bool skirmish_tsw_conflict{};                         // --eawr-skirmish-tsw-conflict on: staging, the super weapon's gate is open
@@ -144,10 +149,12 @@ struct Options final {
     // `--eawr-texture-prefetch off|on` (default on there). `texture_prefetch_readers` nonzero fixes the reader count.
     bool texture_prefetch{};
     unsigned texture_prefetch_readers{};
+    bool ship_models_ahead{}; // the initial compose reads its ship models ahead (choose_ship_models_ahead)
     std::vector<std::filesystem::path> model_volumes;
-    // The attract load's first three stages (fixture + unit tables, start inputs, start + content) run back to back on one
-    // worker thread while the main thread polls (OffloadedStages). Set on the Separate render thread (Safe stays inline).
+    // The first stages of an attract or selected start (local_worker_stages: tables, inputs, content, scripts) run back to back
+    // on one worker thread while the main thread polls (OffloadedStages). Set on the Separate render thread (Safe stays inline).
     bool load_offload{};
+    bool emitters_ahead{}; // the live units' emitter assets are read beside the compose of the ships (choose_emitters_ahead)
     std::filesystem::path replay_input;                   // --eawr-live-replay <file> (replay)
     // #601: --eawr-live-melee s|m|l and --eawr-live-melee-seed <n> (melee, skirmish/melee.hpp).
     std::optional<skirmish::MeleeSize> melee_size;
@@ -275,6 +282,8 @@ struct Options final {
     bool audio_pace{};
     // Hidden start-time A/B diagnostic; never persisted in player settings.
     bool audio_preload{true};
+    // --eawr-audio-demand on|off (PF memory): unit sounds load when a unit comes into play, not all before Begin.
+    bool audio_demand{true};
     // --eawr-live-verify on|off: whether finish() replays the recorded command stream headlessly
     // and compares the hashes (report row headless_hashes_equal, else null). The replay costs about
     // as long as the battle did, on one thread, so an interactive (real-time) session skips it by
@@ -284,6 +293,8 @@ struct Options final {
     bool real_time{};
     std::uint32_t warmup_frames{};
 };
+
+[[nodiscard]] inline bool is_attract(const Options& options) noexcept { return options.fixture == attract_fixture; }
 
 } // namespace live_session
 } // namespace eawr::presentation::godot_backend

@@ -401,7 +401,8 @@ core::Result<TacticalRestore> load_tactical_checkpoint(const std::span<const std
         const auto id = static_cast<SectionId>(section.id);
         if (known_section(section.id) && id != SectionId::seats && id != SectionId::child_log
             && id != SectionId::child_state && id != SectionId::land_state && id != SectionId::tactical_host
-            && id != SectionId::presentation_hints && id != SectionId::battle_debug) {
+            && id != SectionId::presentation_hints && id != SectionId::battle_debug && id != SectionId::build_identity
+            && id != SectionId::mod_list) { // a player's battle save names its mods for the Load list; loading ignores it
             return inconsistent("section " + std::string(section_name(section.id)) + " belongs to a galaxy, not a tactical checkpoint");
         }
     }

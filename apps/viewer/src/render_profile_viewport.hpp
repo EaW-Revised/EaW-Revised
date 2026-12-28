@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 
@@ -94,6 +95,7 @@ struct RenderState final {
     bool budget_dirty{};
     std::uint64_t budget_viewports{};
     std::unordered_map<std::uint64_t, AaViewportState> targets;
+    std::vector<std::uint64_t> loading_viewports; // disappear between readiness and the first battle frame
     std::vector<std::uint64_t> extra_viewports; // SubViewports that draw 3D, by object id (registered at creation)
 };
 
@@ -139,6 +141,30 @@ inline void refresh_render_memory() {
     return budgeted_render_settings(requested, static_cast<std::uint32_t>(std::max(0.0F, size.x)),
         static_cast<std::uint32_t>(std::max(0.0F, size.y)), state.memory.device_local_bytes,
         state.extra_viewports.size() + 1, state.memory.budget_bytes, previous_bytes);
+}
+
+// Replay the actual viewport transition on a copy. Existing targets still
+// cost memory until their replacements are ready, even after the loading
+// planet goes away. Only a scheduled recovery gets a second step.
+[[nodiscard]] inline std::pair<int, int> battle_aa(godot::Viewport& viewport) {
+    const auto& state = render_state();
+    const auto found = state.targets.find(static_cast<std::uint64_t>(viewport.get_instance_id()));
+    if (!state.profile || state.memory.pending || found == state.targets.end()
+        || (state.loading_viewports.empty() && !found->second.recover))
+        return {static_cast<int>(viewport.get_msaa_3d()), static_cast<int>(viewport.get_screen_space_aa())};
+    const auto requested = effective_render_settings(*state.profile, state.scene, state.override_aa, state.supersampling);
+    const auto size = viewport.get_texture()->get_size();
+    const auto targets = 1U + state.extra_viewports.size() - state.loading_viewports.size();
+    auto copy = found->second;
+    const auto advance = [&](const RenderSettings current) {
+        return apply_render_state(copy, requested, current, static_cast<std::uint32_t>(std::max(0.0F, size.x)),
+            static_cast<std::uint32_t>(std::max(0.0F, size.y)), state.memory.device_local_bytes,
+            copy.applied_frame + 1U, targets, state.memory.budget_bytes).settings;
+    };
+    auto settings = advance(render_profile_detail::settings_of(viewport));
+    if (copy.recover) settings = advance(settings);
+    return {static_cast<int>(render_profile_detail::msaa(settings.msaa_samples)),
+        static_cast<int>(settings.smaa ? godot::Viewport::SCREEN_SPACE_AA_SMAA : godot::Viewport::SCREEN_SPACE_AA_DISABLED)};
 }
 
 // Every apply uses the requested level + override, followed by the same safety decision.
@@ -204,6 +230,7 @@ inline void apply_render_state_to_registered() {
         auto* viewport = godot::Object::cast_to<godot::Viewport>(godot::ObjectDB::get_instance(id));
         if (viewport == nullptr) {
             render_state().targets.erase(id);
+            std::erase(render_state().loading_viewports, id);
             render_state().budget_dirty = true;
             return true;
         }
@@ -215,11 +242,12 @@ inline void apply_render_state_to_registered() {
 
 // A SubViewport that draws a 3D scene takes the profile: applied now (the state in force) and again on every
 // later apply (the options screen, a scene change). Registering twice is harmless.
-inline void register_render_viewport(godot::Viewport& viewport) {
+inline void register_render_viewport(godot::Viewport& viewport, const bool loading = false) {
     auto& ids = render_state().extra_viewports;
     const auto id = static_cast<std::uint64_t>(viewport.get_instance_id());
     if (std::find(ids.begin(), ids.end(), id) != ids.end()) return;
     ids.push_back(id);
+    if (loading) render_state().loading_viewports.push_back(id);
     refresh_render_memory();
     // A new target shares the same total allowance; existing targets may need to step down.
     if (auto* root = render_root()) apply_render_state(*root);
@@ -233,6 +261,7 @@ inline void unregister_render_viewport(const godot::Viewport& viewport) {
     const auto id = static_cast<std::uint64_t>(viewport.get_instance_id());
     ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
     render_state().targets.erase(id);
+    std::erase(render_state().loading_viewports, id);
     refresh_render_memory();
     if (auto* root = render_root(); root && root->is_inside_tree()) {
         apply_render_state(*root);

@@ -1,4 +1,5 @@
 #include "legacy_family_support.hpp"
+#include "shader_adapter.hpp"
 #include "eawr/presentation/animation/land_treads.hpp"
 
 #include <array>
@@ -56,14 +57,25 @@ void gloss_colorize_contracts() {
         "MeshGlossColorize has no transparent LIGHT_SCALE source and is opaque only");
 }
 
+// The highlight follows the camera that draws the picture; a place set on the material once would stay where it was.
+void highlight_eye_contracts() {
+    using namespace eawr::presentation::godot_backend;
+    for (const std::string_view source : {meshgloss_shader_opaque, meshgloss_shader_alpha, rskin_shader_opaque,
+             legacy::mesh_gloss_colorize::shader_source, legacy::tree::shader_source}) {
+        check(source.find("vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);") != std::string_view::npos
+                && source.find("eye_position") == std::string_view::npos,
+            "the highlight of a gloss effect is calculated from the drawing camera");
+    }
+}
+
 void vegetation_contracts() {
     const auto& tree = legacy::tree::shader_source;
-    check(tree.find("render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;")
+    check(tree.find("render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;")
                 != std::string_view::npos
             && tree.find("blend_") == std::string_view::npos
             && tree.find("ALPHA_SCISSOR_THRESHOLD = 128.5 / 255.0;") != std::string_view::npos
             && tree.find("filter_nearest_mipmap") != std::string_view::npos
-            && tree.find("2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb\n        + 2.0 * eawr_vertex_specular * base_sample.a")
+            && tree.find("2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb\n        + 2.0 * eawr_vertex_specular * base_sample.a")
                 != std::string_view::npos,
         "Tree is alpha-tested at 128 without blending, point-filtered, 2x diffuse plus 2x alpha-masked specular");
     check(tree.find("uniform vec3 eawr_wind = vec3(0.0);") != std::string_view::npos
@@ -116,12 +128,12 @@ void vegetation_contracts() {
         "Tree is admitted only as the alpha-tested opaque pass");
 
     const auto& grass = legacy::grass::shader_source;
-    check(grass.find("render_mode unshaded, fog_disabled, blend_mix, depth_draw_always, depth_test_default, cull_disabled;")
+    check(grass.find("render_mode unshaded, fog_disabled, blend_mix, depth_draw_never, depth_test_default, cull_disabled;")
                 != std::string_view::npos
             && grass.find("if (alpha <= 8.0 / 255.0) {\n        discard;") != std::string_view::npos
             && grass.find("vec3(0.0, 1.0, 0.0)") != std::string_view::npos
             && grass.find("mix(eawr_diffuse.rgb, eawr_diffuse1, wave)") != std::string_view::npos,
-        "Grass blends with depth writes, alpha-tests at 8, lights an up normal and lerps Diffuse to Diffuse1");
+        "Grass blends without depth writes (G-08), alpha-tests at 8, lights an up normal and lerps Diffuse to Diffuse1");
     check(grass.find("float time_scale = 0.125 + 0.875 * normalized_speed;") != std::string_view::npos
             && grass.find("float bend = 10.0 * normalized_speed + (10.0 + 10.5 * normalized_speed) * wave;")
                 != std::string_view::npos
@@ -129,6 +141,11 @@ void vegetation_contracts() {
             && grass.find("TIME") == std::string_view::npos,
         "Grass waves at 0.125 + 0.875 w and moves its tip (1 - v) x (10w + (10 + 10.5w) a) along the wind");
     MaterialDescription cover = selector(legacy::grass::family, RenderPass::transparent);
+    check(legacy::clump_bend(cover) == 1.0F, "our own grass bends by 1 when the mesh leaves the BendScale out");
+    MaterialDescription changed;
+    changed.clump_centres = true;
+    changed.clump_bend = 4.0F;
+    check(legacy::clump_bend(changed) == 4.0F, "a translated grass effect bends by the value it declares when the mesh leaves it out");
     cover.bindings = {
         {"Emissive", eawr::assets::Vec4f{0.0F, 0.0F, 0.0F, 0.0F}},
         {"Diffuse0", eawr::assets::Vec4f{9.0F, 9.0F, 9.0F, 9.0F}},
@@ -405,14 +422,14 @@ void ownership_colorization_contracts() {
         check(near(edge[0], (rock[0] + trim[0]) * 0.5F), "WBP-52: mask edges retain partial coverage");
     }
     for (const auto& family : {legacy::bump_colorize::mesh_family, legacy::bump_colorize::rskin_family,
-                              legacy::mesh_gloss_colorize::family}) {
+                              legacy::mesh_gloss_colorize::family, legacy::rskin::gloss_colorize_family}) {
         const auto source = family.shader(RenderPass::opaque);
         check(source.find("instance uniform vec4 eawr_unit_colorization = vec4(0.0, 0.0, 0.0, -1.0)")
                   != std::string_view::npos
                 && source.find("eawr_unit_colorization.a < 0.0 ? eawr_colorization") != std::string_view::npos,
             "WBP-52: ownership override preserves ordinary uploaded colours until explicitly bound");
     }
-    check(godot_backend::rskin_shader_opaque.find("mix(base_linear_rgb, colorization, base_sample.a)")
+    check(godot_backend::rskin_shader_opaque.find("mix(base_sample.rgb, colorization, base_sample.a)")
               != std::string_view::npos,
         "WBP-52: RSKIN override remains inside its existing alpha mask");
     check(godot_backend::meshgloss_shader_opaque.find("eawr_unit_colorization") == std::string_view::npos,

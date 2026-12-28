@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <string_view>
 
 namespace eawr::campaign {
 namespace {
@@ -180,14 +181,18 @@ core::Result<StartingForceInputs> prepare_initial_starting_force_inputs(const un
     StartingForceInputs result; result.bindings.assign(bindings.begin(), bindings.end());
     result.relations.assign(relations.begin(), relations.end());
     result.fleet_type = fleet_type; result.squadron_type = squadron_type;
+    // The owners with an unusable stealth value, collected once: every bound type asks for its own below.
+    std::set<std::string_view> invalid_stealth;
+    for (const auto& issue : types.issues) if (issue.kind == data::galactic::IssueKind::bad_value
+            && (issue.tag == "Abilities/Galactic_Stealth_Ability/Initially_Enabled" || issue.tag == "Evade_Detection_Chance"))
+        invalid_stealth.insert(issue.owner);
     gc::TypeId previous{};
     for (const auto& binding : bindings) {
         if (binding.id <= previous) return refuse<StartingForceInputs>("unordered or zero original identity");
         previous = binding.id;
         auto resolved = units::resolve_initial_galactic_type(types, binding.original_type);
         if (!resolved) return core::Result<StartingForceInputs>::failure(resolved.error());
-        for (const auto& issue : types.issues) if (issue.kind == data::galactic::IssueKind::bad_value && issue.owner == resolved.value().name
-            && (issue.tag == "Abilities/Galactic_Stealth_Ability/Initially_Enabled" || issue.tag == "Evade_Detection_Chance"))
+        if (invalid_stealth.contains(resolved.value().name))
             return refuse<StartingForceInputs>(binding.original_type + ": invalid authored galactic stealth value");
         bool skips = false; gc::ActorAbilityState state;
         state.present = !resolved.value().initial_stealth.empty() || behaves(resolved.value(), "SPECIAL_ABILITIES");
@@ -221,21 +226,25 @@ core::Result<MovementInputs> prepare_initial_movement_inputs(const StartingForce
     return build_movement_inputs(inputs.types, data, bindings, players, notes);
 }
 
-// WGM-153: a fleet linked to orbit with no previous slot (a fresh one) takes the first of slots 1, 2, 0 that no fleet of the
-// same owner holds at that planet (a fleet in transit holds none); with all three held it takes 0. The same helper serves the
-// campaign start and live creation (story rewards, AI placement): a live fresh fleet also has no previous slot.
-static std::uint8_t open_start_orbit_slot(const std::vector<gc::Fleet>& fleets, const gc::PlayerId owner, const gc::PlanetId planet) {
-    for (const std::uint8_t candidate : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{0}})
-        if (std::none_of(fleets.begin(), fleets.end(), [&](const gc::Fleet& other) {
-                // A departed fleet keeps its source orbit while it travels (motion.transit set) and holds no slot.
-                return other.orbit == planet && other.owner == owner && !other.motion.transit && other.orbit_slot == candidate; }))
-            return candidate;
-    return 0;
+// CGS-09: creation tests the dummy behaviours in this order, and the first one decides what a type becomes.
+enum class PlacementKind { none, ground_base, star_base, ground_structure, orbital_structure, company, squadron, starship };
+static PlacementKind placement_kind(const units::GalacticType& type) {
+    if (behaves(type, "DUMMY_GROUND_BASE")) return PlacementKind::ground_base;
+    if (behaves(type, "DUMMY_STAR_BASE")) return PlacementKind::star_base;
+    if (behaves(type, "DUMMY_GROUND_STRUCTURE")) return PlacementKind::ground_structure;
+    if (behaves(type, "DUMMY_ORBITAL_STRUCTURE")) return PlacementKind::orbital_structure; // the debug build's token for a space special structure
+    if (behaves(type, "DUMMY_GROUND_COMPANY")) return PlacementKind::company;
+    if (behaves(type, "DUMMY_SPACE_FIGHTER_SQUADRON")) return PlacementKind::squadron;
+    if (behaves(type, "DUMMY_STARSHIP")) return PlacementKind::starship;
+    return PlacementKind::none;
 }
 
+// `creation` is the resolved nested-creation table, read in place: it lists every type, so a copy per creation is most of the
+// creation's cost. Null when the caller has none (the context's own member is not read here).
 static core::Result<StartingForcePlacement> place_starting_force_once(const StartingForceInputs& inputs,
     const StartingForceRequest& request, sim::EntityId first_free, const gc::GalacticSetup& setup,
-    const CampaignPlacementContext& context, const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
+    const CampaignPlacementContext& context, const gc::NestedCreationSetup* const creation,
+    const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
     const auto* type = original(inputs, request.type);
     const auto planet = std::find_if(context.control.planets.begin(), context.control.planets.end(),
         [&](const auto& row) { return row.planet == request.planet; });
@@ -252,13 +261,16 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
     const auto metadata = [&](gc::FleetMember member, gc::TypeId original_type, sim::EntityId parent) {
         out.originals.push_back({member.id, original_type, request.owner, request.planet, parent, false, false, member.type, 0, gc::ActorCombatRole::unavailable, {}, {}});
     };
-    const auto fleet = [&](gc::FleetMember member, sim::EntityId id, std::uint8_t slot = 0) {
-        out.fleets.push_back({id, request.owner, request.planet, {member}, slot, {}});
+    // WGM-134: creation names the first orbit slot itself, whatever stands there; the open-slot chooser (WGM-35) runs only
+    // when a fleet is linked without a slot (an arrival, an orbit recheck, the relink after a story unit reward).
+    const auto fleet = [&](gc::FleetMember member, sim::EntityId id) {
+        out.fleets.push_back({id, request.owner, request.planet, {member}, 0, {}});
         metadata({id, inputs.fleet_type}, inputs.fleet_type, request.planet);
     };
-    if (behaves(*type, "DUMMY_GROUND_BASE"))
+    const auto made = placement_kind(*type);
+    if (made == PlacementKind::ground_base)
         return refuse<StartingForcePlacement>("CGS-03 direct ground-base dispatch asserts in the debug build");
-    if (behaves(*type, "DUMMY_STAR_BASE")) {
+    if (made == PlacementKind::star_base) {
         if (!type->base_level || *type->base_level < 1 || *type->base_level > std::max<std::int64_t>(production->maximum_space_level, 5))
             return refuse<StartingForcePlacement>("missing or invalid authored starbase level");
         if (*type->base_level < 2) {
@@ -277,12 +289,11 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
         // lower levels and a different supplied owner. Authored order wins.
         out.starbase = gc::ControlBase{request.owner, static_cast<std::uint32_t>(*type->base_level)};
         out.starbase_type = request.type;
-        out.constructed.push_back({request.type, static_cast<std::uint32_t>(*type->base_level)});
+        out.constructed.push_back({request.type, static_cast<std::uint32_t>(*type->base_level), 0});
         return core::Result<StartingForcePlacement>::success(std::move(out));
     }
-    const bool ground_structure = behaves(*type, "DUMMY_GROUND_STRUCTURE");
-    const bool space_structure = behaves(*type, "DUMMY_ORBITAL_STRUCTURE"); // the debug build's token for an orbital special structure
-    if (ground_structure || space_structure) {
+    const bool ground_structure = made == PlacementKind::ground_structure;
+    if (ground_structure || made == PlacementKind::orbital_structure) {
         if (ground_structure && !planet->surface_accessible)
             return core::Result<StartingForcePlacement>::success(std::move(out));
         const auto domain = ground_structure ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
@@ -309,26 +320,25 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
                 if (resolved.value().political_control->raw() != 0) out.special_control.push_back(*resolved.value().political_control);
             }
         if (out.special_control.size() > 3) return refuse<StartingForcePlacement>("special-control category overflow");
-    } else if (behaves(*type, "DUMMY_GROUND_COMPANY") || behaves(*type, "DUMMY_SPACE_FIGHTER_SQUADRON")) {
+    } else if (made == PlacementKind::company || made == PlacementKind::squadron) {
         // Root prepares these once; standalone placement callers use the same adapter.
         std::optional<gc::NestedCreationSetup> fallback;
-        if (!context.production.nested_creation) {
+        if (!creation) {
             auto prepared = prepare_nested_creation(inputs);
             if (!prepared) return core::Result<StartingForcePlacement>::failure(prepared.error());
             fallback = std::move(prepared).value();
         }
-        const auto& creation = context.production.nested_creation ? *context.production.nested_creation : *fallback;
-        auto nested = gc::place_nested_force(creation, request.type, request.owner, request.planet,
+        auto nested = gc::place_nested_force(creation ? *creation : *fallback, request.type, request.owner, request.planet,
             first_free, setup.fleets, context.movement, context.control, combat_skip);
         if (!nested) return core::Result<StartingForcePlacement>::failure(nested.error());
         out.next_id = nested.value().next_id;
         out.fleets = std::move(nested.value().fleets); out.contents = std::move(nested.value().contents);
         out.landed = std::move(nested.value().landed); out.originals = std::move(nested.value().originals);
         // WGM-133/134: a company returns its transport; a squadron returns its outer fleet.
-        out.primary = behaves(*type, "DUMMY_GROUND_COMPANY") ? first_free : out.fleets.front().id;
-    } else if (behaves(*type, "DUMMY_STARSHIP")) {
+        out.primary = made == PlacementKind::company ? first_free : out.fleets.front().id;
+    } else if (made == PlacementKind::starship) {
         const auto outer = allocate(); const gc::FleetMember ship{allocate(), request.type};
-        fleet(ship, outer, open_start_orbit_slot(setup.fleets, request.owner, request.planet)); metadata(ship, request.type, outer);
+        fleet(ship, outer); metadata(ship, request.type, outer);
         // A single ship with the transport behaviour carries nothing, but it still has its own (empty) cargo row, as a
         // company's transport does: every reader of a transport asks for it.
         if (behaves(*type, "TRANSPORT")) out.contents.push_back({ship.id, {}});
@@ -342,7 +352,7 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
     if (!out.next_id || std::any_of(out.originals.begin(), out.originals.end(), [](const auto& row) { return !row.id; }))
         return refuse<StartingForcePlacement>("allocation frontier exhausted");
     out.created = out.next_id != first_free;
-    if (out.primary) out.constructed.push_back({request.type, 0}); // RGC-91: a null creation reports nothing
+    if (out.primary) out.constructed.push_back({request.type, 0, out.fleets.size()}); // RGC-91: a null creation reports nothing
     std::sort(out.originals.begin(), out.originals.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     for (auto& actor : out.originals) {
         const auto* current = original(inputs, actor.current_type);
@@ -355,8 +365,8 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
 }
 
 static core::Result<StartingForcePlacement> place_starting_force_checked(const StartingForceInputs&,
-    const StartingForceRequest&, sim::EntityId, const gc::GalacticSetup&, const CampaignPlacementContext&,
-    const std::function<core::Result<bool>(const gc::Fleet&)>&);
+    const StartingForceRequest&, sim::EntityId, const gc::GalacticSetup&, CampaignPlacementContext,
+    const gc::NestedCreationSetup*, const std::function<core::Result<bool>(const gc::Fleet&)>&);
 
 sim::galactic::GalacticSession::NativeForceBuilder stock_native_force_builder(
     std::shared_ptr<const StartingForceInputs> inputs, gc::GalacticSession::NativeProductionRequest request) {
@@ -417,10 +427,9 @@ static core::Result<gc::GalacticSession::NativeForcePlacement> stock_native_shad
     context.control.planets.push_back(view.presence);
     context.movement.contents.assign(view.contents.begin(), view.contents.end());
     context.production.planets.push_back(view.production);
-    context.production.nested_creation = view.creation;
     setup.control = context.control; setup.movement = context.movement;
     auto placed = place_starting_force_checked(*inputs, {request.planet, request.player, request.type, binding->original_type, false, {}},
-        frontier, setup, context, view.combat_skip);
+        frontier, setup, std::move(context), &view.creation, view.combat_skip);
     if (!placed) return Result::failure(placed.error());
     const auto& row = placed.value();
     if (!row.detached_units.empty()) return refuse<gc::GalacticSession::NativeForcePlacement>("native detached placement requires its owning service");
@@ -445,14 +454,15 @@ gc::GalacticSession::NativeReconciledForceBuilder stock_native_force_reconciliat
 }
 static core::Result<StartingForcePlacement> place_starting_force_checked(const StartingForceInputs& inputs,
     const StartingForceRequest& request, sim::EntityId first_free, const gc::GalacticSetup& setup,
-    const CampaignPlacementContext& context, const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
-    auto staged = setup; auto presence = context;
+    CampaignPlacementContext presence, const gc::NestedCreationSetup* const creation,
+    const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
+    auto staged = setup;
     staged.control = presence.control; staged.movement = presence.movement;
     StartingForcePlacement result; result.next_id = first_free;
     std::set<gc::TypeId> chain;
     auto current = request;
     for (unsigned depth = 0; ; ++depth) {
-        if (presence.production.nested_creation && omitted_composite(inputs, *presence.production.nested_creation, current.type))
+        if (creation && omitted_composite(inputs, *creation, current.type))
             break;
         if (depth >= 32 || !chain.insert(current.type).second)
             return refuse<StartingForcePlacement>("cyclic or excessive additional creation chain");
@@ -464,7 +474,7 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
                 return gc::fleet_combat_skip(fleet, actors, &presence.movement);
             return combat_skip(fleet);
         };
-        auto placed = place_starting_force_once(inputs, current, result.next_id, staged, presence,
+        auto placed = place_starting_force_once(inputs, current, result.next_id, staged, presence, creation,
             combat_skip ? std::function<core::Result<bool>(const gc::Fleet&)>(reader) : std::function<core::Result<bool>(const gc::Fleet&)>{});
         if (!placed) return placed;
         const auto& part = placed.value();
@@ -473,6 +483,7 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
             return core::Result<StartingForcePlacement>::failure(applied.error());
         if (depth == 0) result.primary = part.primary; // WGM-135: recursive success is never primary success.
         result.next_id = part.next_id; result.created |= part.created;
+        const auto earlier_fleets = result.fleets.size();
         result.fleets.insert(result.fleets.end(), part.fleets.begin(), part.fleets.end());
         result.contents.insert(result.contents.end(), part.contents.begin(), part.contents.end());
         result.landed.insert(result.landed.end(), part.landed.begin(), part.landed.end());
@@ -491,7 +502,7 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
         if (part.ground_base) result.ground_base = part.ground_base;
         if (!part.structures.empty() || part.clear_space_structures) result.special_control = part.special_control;
         result.clear_space_structures |= part.clear_space_structures;
-        result.constructed.insert(result.constructed.end(), part.constructed.begin(), part.constructed.end());
+        for (auto made : part.constructed) { made.fleets += earlier_fleets; result.constructed.push_back(made); }
         const auto* source = original(inputs, current.type);
         // WGEP-84 / ET-T053: Create_Additional_Object is an engine tag with
         // no stock XML use; direct creation retains the supplied owner.
@@ -505,6 +516,7 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
 core::Result<StartingForcePlacement> place_starting_force(const StartingForceInputs& inputs,
     const StartingForceRequest& request, sim::EntityId first_free, const gc::GalacticSetup& setup,
     const CampaignPlacementContext& context, const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
+    const auto* creation = context.production.nested_creation ? &*context.production.nested_creation : nullptr;
     // Only a subsequent creation needs to see a private commit of this placement.
     // The single dispatch already checks both planet records. It reads fleets from
     // setup and movement/control from context, just like the staged copies above.
@@ -512,10 +524,10 @@ core::Result<StartingForcePlacement> place_starting_force(const StartingForceInp
     if (!combat_skip) {
         const auto* source = original(inputs, request.type);
         if (source && source->additional_creation_type.empty()
-            && (!context.production.nested_creation || !omitted_composite(inputs, *context.production.nested_creation, request.type)))
-            return place_starting_force_once(inputs, request, first_free, setup, context, {});
+            && (!creation || !omitted_composite(inputs, *creation, request.type)))
+            return place_starting_force_once(inputs, request, first_free, setup, context, creation, {});
     }
-    return place_starting_force_checked(inputs, request, first_free, setup, context, combat_skip);
+    return place_starting_force_checked(inputs, request, first_free, setup, context, creation, combat_skip);
 }
 
 core::Result<void> apply_starting_force_placement(const StartingForceInputs&,
@@ -555,5 +567,109 @@ core::Result<void> apply_starting_force_placement(const StartingForceInputs&,
     std::sort(context.census.objects.begin(), context.census.objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     context.control = *setup.control; context.movement = *setup.movement;
     return core::Result<void>::success();
+}
+
+bool home_has_production(const CampaignSetupPlan& plan, const data::galactic::GalacticData& data, const gc::PlanetId home) {
+    const auto at = std::find_if(plan.locations().begin(), plan.locations().end(),
+        [&](const auto& location) { return location.planet && location.planet->id == home; });
+    const auto* source = at == plan.locations().end() ? nullptr : data.planet(at->original_type);
+    const auto produces = [](const std::vector<std::string>& behaviors) {
+        return std::any_of(behaviors.begin(), behaviors.end(), [](const auto& name) { return core::iequals(name, "PRODUCTION"); });
+    };
+    return source && (produces(source->behaviors) || produces(source->galactic_behaviors));
+}
+
+std::vector<gc::GalacticSession::StoryCreationNotice> starting_creation_notices(const CampaignSetupPlan& plan,
+    const data::galactic::GalacticData& data, const gc::GalacticSession& world) {
+    using Built = gc::GalacticSession::ConstructStoryNotice;
+    std::vector<gc::GalacticSession::StoryCreationNotice> notices;
+    const auto view = world.snapshot();
+    if (!view || !view->production()) return notices; // a galaxy that was never given its starting forces
+    std::map<std::string, gc::TypeId> types;
+    for (const auto& binding : plan.type_bindings()) types.try_emplace(core::to_lower(binding.original_type), binding.id);
+    const auto orbital = [&](const gc::TypeId type) {
+        const auto* source = plan.original_type(type);
+        return source && placement_kind(*source) == PlacementKind::orbital_structure;
+    };
+    // The world shows what stands after the whole start. Only a space structure placed at a planet can be gone again (CGS-10), so
+    // the walk itself keeps the ones that stand at each moment; everything else is found in the world, in the order it was made.
+    struct Structure { gc::PlanetId planet{}; gc::PlayerId owner{}; gc::TypeId type{}; };
+    std::vector<Structure> structures;
+    auto creations = world.story_creations();
+    std::erase_if(creations, [&](const auto& row) { return orbital(row.type); });
+    auto next = creations.begin();
+    // One admitted record and its additional creations, as place_starting_force_checked made them, for `player`; `owner` is the
+    // planet's at that moment. Returns whether the record made an object (a star base is none).
+    const auto place = [&](const gc::PlanetId planet, gc::TypeId type, const gc::PlayerId player, const gc::PlayerId owner) {
+        bool created = false;
+        const auto& rows = view->production()->planets;
+        const auto site = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == planet; });
+        if (site == rows.end()) return created;
+        for (std::set<gc::TypeId> chain; type && chain.insert(type).second;) {
+            const auto* source = plan.original_type(type);
+            if (!source) return created;
+            const auto stands = [&] { return next != creations.end() && next->planet == planet && next->type == type; };
+            const auto built = [&](const std::int64_t level) {
+                Built notice{Built::Kind::built, owner, planet, type, {}, level != 0, 0};
+                notices.push_back(notice);
+                if (!level) return;
+                notice.kind = Built::Kind::base_level; notice.level = level;
+                notices.push_back(notice);
+            };
+            const auto kind = placement_kind(*source);
+            if (kind == PlacementKind::star_base) {
+                const auto level = source->base_level.value_or(0);
+                if (level < 1 || level > std::max<std::int64_t>(site->maximum_space_level, 5)) return created; // the start left it out
+                if (level < 2) std::erase_if(structures, [&](const auto& row) { return row.planet == planet; }); // CGS-10
+                built(level);
+            } else if (kind == PlacementKind::orbital_structure) {
+                structures.push_back({planet, player, type});
+                created = true;
+                built(0);
+            } else if (kind == PlacementKind::ground_structure) {
+                // One that is not there was never made (no surface); its additional creation still followed.
+                if (stands()) { ++next; created = true; built(0); }
+            } else if (kind != PlacementKind::none) { // a company, a squadron or a ship
+                if (!stands()) return created; // an unusable template: the record ended here
+                if (next->link) notices.push_back(std::move(*next->link));
+                ++next; created = true;
+                built(0);
+            }
+            if (source->additional_creation_type.empty()) return created;
+            const auto additional = types.find(core::to_lower(source->additional_creation_type));
+            type = additional == types.end() ? 0 : additional->second;
+        }
+        return created;
+    };
+    for (const auto& force : plan.forces()) place(force.planet, force.type, force.owner, 0); // every planet is still neutral (WGS-09)
+    // WGS-14: the heroes follow political control. CampaignRoot::create admits each at its own turn: the home has production, and
+    // the player has no object of the type, down to what a container holds, and was not given that hero before.
+    const auto actors = view->actor_records();
+    const auto owns = [&](const gc::PlayerId player, const gc::TypeId type) {
+        if (std::any_of(structures.begin(), structures.end(), [&](const auto& row) { return row.owner == player && row.type == type; })) return true;
+        // The walk above answered for the space structures placed at a planet. One that a squadron holds counts like any object.
+        const auto planets = view->planets();
+        const auto placed_in_orbit = [&](const auto& actor) {
+            return orbital(type) && std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == actor.container; });
+        };
+        // What the walk has not reached yet did not exist then. A company takes its identity before the fleet it orbits in.
+        auto frontier = std::numeric_limits<sim::EntityId>::max();
+        if (next != creations.end()) {
+            frontier = next->id;
+            for (const auto& actor : actors) if (actor.container == next->id) frontier = std::min(frontier, actor.id);
+        }
+        return std::any_of(actors.begin(), actors.end(), [&](const auto& actor) {
+            return actor.id < frontier && actor.owner == player && actor.original_type == type && !placed_in_orbit(actor); });
+    };
+    std::set<std::pair<gc::PlayerId, gc::TypeId>> given;
+    for (const auto& hero : plan.multiplayer_heroes()) {
+        const auto planets = view->planets();
+        const auto home = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == hero.home; });
+        const std::pair original{hero.player, hero.original_type_id};
+        if (home == planets.end() || !home_has_production(plan, data, hero.home) || given.contains(original)
+            || owns(hero.player, hero.original_type_id)) continue;
+        if (place(hero.home, hero.original_type_id, hero.player, home->owner)) given.insert(original);
+    }
+    return notices;
 }
 } // namespace eawr::campaign

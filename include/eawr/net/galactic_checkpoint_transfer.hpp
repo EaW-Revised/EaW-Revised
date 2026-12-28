@@ -18,6 +18,10 @@ inline constexpr std::size_t save_chunk_bytes = 64U * 1024U;
 // acknowledgement arrives, so a small save needs a couple of frames, not one per window.
 inline constexpr std::size_t save_window_bytes = 2U * 1024U * 1024U;
 inline constexpr std::size_t save_window_chunks = save_window_bytes / save_chunk_bytes;
+// A transfer into a running match: the online library drops what goes over 1 MiB unread at a busy returner and sends it again.
+inline constexpr std::size_t match_window_bytes = 14U * save_chunk_bytes;
+// It starts at 2.1 Mbit: until the first measurement nothing protects the other players' packets on a slow uplink.
+inline constexpr std::uint32_t match_send_rate_start = 256U * 1024U;
 // Send-rate floors (bytes/s). The provider seeds a WAN link's rate once and 64 KiB/s then pinned an 86 MB save at
 // ~62 KB/s (23 min). A transfer lifts each receiving link's floor for its own duration: 512 KiB/s TOTAL, split over
 // the receivers still downloading (never below the base), so the host's uplink need is about 4.2 Mbit whatever the

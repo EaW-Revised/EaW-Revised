@@ -68,6 +68,38 @@ struct HangarWarmPlan final {
     return wants;
 }
 
+// Adds to `existing` (the slots there are) the slots the queued jobs still add. Jobs have `.owner`, `.craft`, `.slots`,
+// `.have`, `.added` and `.composing`: a recipe that is still composing has its slot already, so only the rest is pending.
+template <class Jobs>
+void add_queued_slots(std::map<std::pair<sim::tactical::PlayerId, std::string>, std::size_t>& existing, const Jobs& jobs) {
+    for (const auto& job : jobs) {
+        const std::size_t made = job.have + job.added + (job.composing ? 1U : 0U);
+        if (job.slots > made) existing[{job.owner, job.craft}] += job.slots - made;
+    }
+}
+
+// After `dropped` (already off the queue) ended with nothing made: the later jobs of its craft counted the slots it was to
+// add, so they would find no recipe and be dropped too. Takes them out of `jobs` as one job for the highest target, which
+// starts over; empty when there is none. A job that holds a read-ahead or composes is on its own and stays.
+template <class Jobs, class Job>
+[[nodiscard]] std::optional<Job> restart_after_dropped(Jobs& jobs, const Job& dropped) {
+    std::optional<Job> next;
+    const std::size_t missing = dropped.slots - std::min(dropped.slots, dropped.have + dropped.added);
+    for (auto job = jobs.begin(); job != jobs.end();) {
+        if (job->owner != dropped.owner || job->craft != dropped.craft || job->ticket != 0 || job->composing) { ++job; continue; }
+        if (next) {
+            next->slots = std::max(next->slots, job->slots);
+            next->urgent = next->urgent || job->urgent;
+        } else next = std::move(*job);
+        job = jobs.erase(job);
+    }
+    if (next) {
+        next->have -= std::min(next->have, missing);
+        next->started = false;
+    }
+    return next;
+}
+
 // The craft all the carriers on the field launch at once (`carriers` counts them per owner and type, `types` holds their
 // hangars), against `existing` (slots there or queued). Sisters and different carriers of one craft add up.
 [[nodiscard]] inline std::vector<HangarWarmWant> plan_field_hangars(const std::span<const CampaignWarmSeed> carriers,

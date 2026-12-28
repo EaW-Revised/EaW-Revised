@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/asset_names.hpp"
+#include "eawr/core/result.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <cstddef>
@@ -13,6 +14,8 @@
 // or an empty string, and a miss is reported once per (kind, name) as one `EAWR-ASSET-NAME-0001` line.
 // tools/ci/asset_name_guard.py fails when new code builds such a path itself.
 namespace eawr::assets {
+
+struct Model; // eawr/assets/assets.hpp, for a caller of load_named_model
 
 enum class NameKind { texture, model };
 
@@ -49,10 +52,26 @@ void reset_name_misses();
 [[nodiscard]] std::string resolve_model(const vfs::Vfs& filesystem, std::string_view name, std::string_view site,
                                         std::string_view root = model_root);
 
+// Resolves an authored model name (ANR-02) and decodes the file. A miss is reported as above and fails with the read
+// error of the name as authored; a file that is found but does not decode fails with the decoder's error.
+[[nodiscard]] core::Result<Model> load_named_model(const vfs::Vfs& filesystem, std::string_view name, std::string_view site);
+
 // The same lookup without the miss report, for a probe whose miss is expected and is not a missing authored name
 // (the end of a numbered frame sequence). Do not use it for an authored name a person would want reported.
 [[nodiscard]] std::string probe_texture(const vfs::Vfs& filesystem, std::string_view name,
                                         std::string_view root = texture_root);
+[[nodiscard]] std::string probe_model(const vfs::Vfs& filesystem, std::string_view name,
+                                      std::string_view root = model_root);
+
+// Art the data names without an extension (the hardpoint reticles): the name with `.dds`, so that file is asked for first,
+// as the original does (ANR-01), and a `.tga` is only the sibling tolerance. resolve_texture alone keeps the older
+// `.tga`-first order for such a name (ANR-C4). A name whose leaf has an extension comes back unchanged.
+[[nodiscard]] inline std::string dds_first_name(const std::string_view name) {
+    std::string result = normalized_asset_name(name);
+    const auto slash = result.find_last_of('/');
+    if (!result.empty() && result.find('.', slash == std::string::npos ? 0 : slash + 1) == std::string::npos) result += ".dds";
+    return result;
+}
 
 // The same rules over an existence functor (a scene cache, a test set) with the same once-per-name miss report.
 // `exists` takes a logical path. Same `data/` prefix handling.

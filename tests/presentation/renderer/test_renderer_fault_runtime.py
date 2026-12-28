@@ -80,6 +80,8 @@ LEGACY = (
     ("BatchMeshGloss.fx", "BatchMeshGloss.fx", "sph_t1", "sph_t1_p0", "fixed_mesh_shader_opaque"),
     ("BatchMeshAlpha.fx", "BatchMeshAlpha.fx", "sph_t1", "sph_t1_p0", "fixed_mesh_shader_alpha"),
 )
+# A see-through effect is drawn after the shadows of the units (FOW-04), so it has no shadow-receiving form that could fail.
+RECEIVING = tuple(row for row in LEGACY if row[1] != "BatchMeshAlpha.fx")
 FOG = (
     ("BatchMeshGloss", 70, "fixed_mesh_shader_opaque", "fixed_mesh_shader_opaque_fog"),
     ("BatchMeshAlpha", 71, "fixed_mesh_shader_alpha", "fixed_mesh_shader_alpha_fog"),
@@ -132,22 +134,23 @@ ADMISSION_ACCEPTED = (
     "modern fog texture unbound", "legacy undeclared authored parameters", "modern engine-supplied sampler unbound",
 )
 
-# Exit-time leak line expected from one unfreed RID of each owner type. The
+# Exit-time leak line expected from one unfreed RID of each owner type, as
+# readable_type() writes the name: the engine prints it in its compiler's spelling. The
 # dummy server's skeleton_create returns an invalid RID, so there is no
 # skeleton owner (and no skeleton leak report) on headless runs.
 LEAK_TYPES = {
     "rd": {
-        "texture": "N10RendererRD14TextureStorage7TextureE",
-        "shader": "N10RendererRD15MaterialStorage6ShaderE",
-        "material": "N10RendererRD15MaterialStorage8MaterialE",
-        "mesh": "N10RendererRD11MeshStorage4MeshE", "instance": "N17RendererSceneCull8InstanceE",
-        "skeleton": "N10RendererRD11MeshStorage8SkeletonE",
+        "texture": "RendererRD::TextureStorage::Texture",
+        "shader": "RendererRD::MaterialStorage::Shader",
+        "material": "RendererRD::MaterialStorage::Material",
+        "mesh": "RendererRD::MeshStorage::Mesh", "instance": "RendererSceneCull::Instance",
+        "skeleton": "RendererRD::MeshStorage::Skeleton",
     },
     "headless": {
-        "texture": "PN13RendererDummy14TextureStorage12DummyTextureE",
-        "shader": "N13RendererDummy15MaterialStorage11DummyShaderE",
-        "material": "N13RendererDummy15MaterialStorage13DummyMaterialE",
-        "mesh": "N13RendererDummy9DummyMeshE", "instance": "N17RendererSceneCull8InstanceE", "skeleton": None,
+        "texture": "RendererDummy::TextureStorage::DummyTexture*",
+        "shader": "RendererDummy::MaterialStorage::DummyShader",
+        "material": "RendererDummy::MaterialStorage::DummyMaterial",
+        "mesh": "RendererDummy::DummyMesh", "instance": "RendererSceneCull::Instance", "skeleton": None,
     },
 }
 LEAK_RE = re.compile(r"^ERROR: (\d+) RID allocations of type '([^']+)' were leaked at exit\.$")
@@ -178,7 +181,8 @@ def expected_cases(scenario, backend):
         for index, (label, _, _, _, slot) in enumerate(LEGACY):
             cases.append(accepted("default " + label, 10 + index, slot, shadow_receiving=0))
         for index, (label, _, _, _, slot) in enumerate(LEGACY):
-            cases.append(accepted("shadow-receiving " + label, 20 + index, slot, shadow_receiving=index + 1,
+            receiving = sum(row in RECEIVING for row in LEGACY[:index + 1])
+            cases.append(accepted("shadows on " + label, 20 + index, slot, shadow_receiving=receiving,
                                   shadow_variant_failures=0))
     elif scenario == "legacy-compile-failure":
         for index, (label, program, technique, pass_name, slot) in enumerate(LEGACY):
@@ -189,8 +193,8 @@ def expected_cases(scenario, backend):
     elif scenario == "shadow-variant-compile-failure":
         for index, (label, _, _, _, slot) in enumerate(LEGACY):
             cases.append(accepted("armed text compiles unshadowed " + label, 40 + index, slot))
-        for index, (label, program, technique, pass_name, slot) in enumerate(LEGACY):
-            asset = 50 + index
+        for label, program, technique, pass_name, slot in RECEIVING:
+            asset = 50 + LEGACY.index((label, program, technique, pass_name, slot))
             cases.append(failed("shadow-receiving " + label, asset, COMPILE,
                                 adapter_message(program, technique, pass_name, asset, shadow=True), slot))
     elif scenario == "fog-variant-compile-failure":
@@ -325,8 +329,9 @@ def expected_engine_lines(scenario, backend):
     """Exact engine diagnostic lines (with counts) a scenario's output must hold."""
     rd = backend == "rd"
     return {
-        "legacy-compile-failure": {UNKNOWN: 5, COMPILE_FAILED: 5},
-        "shadow-variant-compile-failure": {REDEFINED: 5, COMPILE_FAILED: 5},
+        "legacy-compile-failure": {UNKNOWN: len(LEGACY), COMPILE_FAILED: len(LEGACY)},
+        # Only what takes shadows has the second form whose compile is made to fail.
+        "shadow-variant-compile-failure": {REDEFINED: len(RECEIVING), COMPILE_FAILED: len(RECEIVING)},
         "fog-variant-compile-failure": {UNKNOWN: 4, COMPILE_FAILED: 4} if rd else {},
         "fog-shadow-variant-failure": {REDEFINED: 1, COMPILE_FAILED: 1} if rd else {},
         "modern-compile-failure": {UNKNOWN: 1, COMPILE_FAILED: 1},
@@ -362,6 +367,27 @@ def check_engine_output(text, scenario, backend):
 
 def leak_lines(text):
     return [LEAK_RE.match(raw.strip()) for raw in text.splitlines() if LEAK_RE.match(raw.strip())]
+
+
+def readable_type(name):
+    """The type name of a leak line as A::B::C, with a trailing * for a pointer. An engine built with GCC or Clang prints
+    N10RendererRD11MeshStorage4MeshE, one built with Visual C++ prints struct RendererRD::MeshStorage::Mesh. Any other
+    spelling comes back unchanged, so it never matches an expected name by accident."""
+    coded = re.fullmatch(r"(P?)N((?:\d+[A-Za-z_]\w*)+)E", name)
+    if coded:
+        parts, rest = [], coded.group(2)
+        while rest:
+            digits = re.match(r"\d+", rest)
+            if not digits:
+                return name
+            end = digits.end() + int(digits.group())
+            if end > len(rest):
+                return name
+            parts.append(rest[digits.end():end])
+            rest = rest[end:]
+        return "::".join(parts) + ("*" if coded.group(1) else "")
+    plain = re.fullmatch(r"(?:class|struct) (\w+(?:::\w+)*)( \*(?: __ptr64)?)?", name)
+    return plain.group(1) + ("*" if plain.group(2) else "") if plain else name
 
 
 def sample_report(scenario, backend):
@@ -470,8 +496,11 @@ class RendererFaultReport(unittest.TestCase):
                                         lambda r: case(r, "fog shadow no rewritable mode").update(message="x")),
             "production fog detached": ("production-adapters", "rd", lambda r: r.update(fog_attached=2)),
             "production variant missing": ("production-adapters", "rd",
-                                           lambda r: case(r, "shadow-receiving BatchMeshAlpha.fx").update(
-                                               shadow_receiving=4)),
+                                           lambda r: case(r, "shadows on BatchMeshGloss.fx").update(
+                                               shadow_receiving=3)),
+            "see-through counted as receiver": ("production-adapters", "rd",
+                                                lambda r: case(r, "shadows on BatchMeshAlpha.fx").update(
+                                                    shadow_receiving=5)),
             "production undrawn": ("production-adapters", "rd", lambda r: r.update(drawn_objects=9)),
             "teardown leak": ("upload-failure-kinds", "rd", lambda r: r.update(teardown_memory_restored=False)),
             "missing case": ("upload-failure-kinds", "headless", lambda r: r["cases"].pop()),
@@ -490,6 +519,10 @@ class RendererFaultReport(unittest.TestCase):
         self.assertNotEqual(check_engine_output(compile_output, "shadow-variant-compile-failure", "rd")[0], [])
         self.assertNotEqual(check_engine_output(
             "\n".join([UNKNOWN, COMPILE_FAILED] * 4), "legacy-compile-failure", "rd")[0], [])
+        for pairs, wrong in ((len(RECEIVING), False), (len(LEGACY), True)):  # the see-through one must not try either
+            problems, _ = check_engine_output("\n".join([REDEFINED, COMPILE_FAILED] * pairs), "shadow-variant-compile-failure", "rd")
+            self.assertEqual(bool(problems), wrong, problems)
+        self.assertEqual((len(LEGACY), len(RECEIVING)), (5, 4))
         leak = "ERROR: 1 RID allocations of type 'N10RendererRD15MaterialStorage6ShaderE' were leaked at exit."
         self.assertNotEqual(check_engine_output(leak, "upload-failure-kinds", "rd")[0], [])
         self.assertNotEqual(check_engine_output("ERROR: anything", "upload-failure-kinds", "headless")[0], [])
@@ -499,6 +532,25 @@ class RendererFaultReport(unittest.TestCase):
         mesh = "N10RendererRD11MeshStorage4MeshE"
         matches = leak_lines("x\nERROR: 1 RID allocations of type '%s' were leaked at exit.\n" % mesh)
         self.assertEqual([(m.group(1), m.group(2)) for m in matches], [("1", mesh)])
+
+    def test_leak_type_spellings(self):
+        spellings = {
+            "RendererRD::TextureStorage::Texture": (
+                "N10RendererRD14TextureStorage7TextureE", "class RendererRD::TextureStorage::Texture"),
+            "RendererRD::MeshStorage::Mesh": ("N10RendererRD11MeshStorage4MeshE", "struct RendererRD::MeshStorage::Mesh"),
+            "RendererSceneCull::Instance": ("N17RendererSceneCull8InstanceE", "struct RendererSceneCull::Instance"),
+            "RendererDummy::TextureStorage::DummyTexture*": (
+                "PN13RendererDummy14TextureStorage12DummyTextureE",
+                "struct RendererDummy::TextureStorage::DummyTexture *",
+                "struct RendererDummy::TextureStorage::DummyTexture * __ptr64"),
+        }
+        for wanted, printed in spellings.items():
+            for name in printed:
+                self.assertEqual(readable_type(name), wanted, name)
+        # Another owner, a cut-off name and an unknown spelling must not pass for a mesh.
+        for name in ("N10RendererRD11MeshStorage8SkeletonE", "struct RendererRD::MeshStorage::Skeleton",
+                     "struct RendererRD::MeshStorage::Mesh *", "N10RendererRD11MeshStorage9MeshE", "Mesh", ""):
+            self.assertNotEqual(readable_type(name), "RendererRD::MeshStorage::Mesh", name)
 
 
 @unittest.skipUnless(os.environ.get("EAWR_GODOT_RENDERER_FAULT_RUNTIME_TEST"),
@@ -543,7 +595,7 @@ class GodotRendererFaultProbe(unittest.TestCase):
             (target / ("%s-%s.log" % (self.backend, name))).write_text(output, encoding="utf-8")
             if report_path.is_file():
                 shutil.copy2(report_path, target / report_path.name)
-        self.assertIsNotNone(HARNESS.engine_banner(completed.stdout, HARNESS.PINNED_GODOT_IDENTITY), output)
+        self.assertIsNotNone(HARNESS.accepted_engine_banner(completed.stdout), output)
         self.assertTrue(report_path.is_file(), output)
         return completed, output, json.loads(report_path.read_text(encoding="utf-8"))
 
@@ -567,7 +619,7 @@ class GodotRendererFaultProbe(unittest.TestCase):
                     ["--eawr-fault-scenario", "leak-control", "--eawr-fault-leak-control", owner])
                 self.assertEqual(completed.returncode, 0, output)
                 self.assertEqual(report.get("leak_control"), owner)
-                found = [(m.group(1), m.group(2)) for m in leak_lines(output)]
+                found = [(m.group(1), readable_type(m.group(2))) for m in leak_lines(output)]
                 self.assertEqual(found, [("1", expected)] if expected else [], output)
 
 

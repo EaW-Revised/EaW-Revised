@@ -511,6 +511,22 @@ std::optional<Terrain> extract_terrain(Map& map, const Chunk& bundle) {
 
 } // namespace
 
+namespace {
+// WSS-05: the team starts chunk (type 3) is a count and that many finite points, nothing else.
+std::optional<std::vector<Vec2f>> decode_start_positions(const std::span<const std::byte> payload) {
+    Reader reader(payload);
+    std::uint32_t count{};
+    if (!reader.u32(count) || count > reader.remaining() / 8 || reader.remaining() != static_cast<std::size_t>(count) * 8) return std::nullopt;
+    std::vector<Vec2f> positions;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        Vec2f point;
+        if (!reader.f32(point.x) || !reader.f32(point.y) || !std::isfinite(point.x) || !std::isfinite(point.y)) return std::nullopt;
+        positions.push_back(point);
+    }
+    return positions;
+}
+} // namespace
+
 core::Result<Map> load_map_header(const std::span<const std::byte> bytes, Source source) {
     if (bytes.size() > detail::max_file_size) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::limit, "TED exceeds 512 MiB safety limit"));
     if (source.stored_size != 0 && source.stored_size != bytes.size()) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::source_mismatch, "provenance size does not match supplied TED bytes"));
@@ -587,6 +603,12 @@ core::Result<Map> load_map_header(const std::span<const std::byte> bytes, Source
         issue(map, MapIssue::declared_extents_invalid, "root", 8, root_size,
               "root extent pair 0x10/0x11 is incomplete, malformed or nonfinite; body bounds apply");
     }
+    // The team starts, where they directly follow the root header (22 of the 24 stock land maps; the other two put a large
+    // embedded picture between). Anywhere else they stay unset until load_map.
+    std::uint32_t type{}, size{};
+    std::span<const std::byte> payload;
+    if (root_reader.u32(type) && type == 3 && root_reader.u32(size) && root_reader.bytes(size, payload)) // a group's size has bit 31 set
+        map.lobby.start_positions = decode_start_positions(payload);
     return core::Result<Map>::success(std::move(map));
 }
 
@@ -610,26 +632,14 @@ core::Result<Map> load_map(const std::span<const std::byte> bytes, Source source
     if (!header) return core::Result<Map>::failure(header.error());
     Map map = std::move(header).value();
     for (const auto& chunk : chunks.value()) map.chunks.push_back(raw_chunk(chunk));
-    // WSS-05: capacity and team starts are separate authored quantities.
+    // WSS-05: capacity and team starts are separate authored quantities. The whole map decides: one starts chunk, wherever it is.
+    map.lobby.start_positions.reset();
     const auto starts = std::count_if(chunks.value().begin(), chunks.value().end(),
         [](const Chunk& chunk) { return chunk.type == 3; });
     if (starts == 1) {
         const auto& chunk = *std::find_if(chunks.value().begin(), chunks.value().end(),
             [](const Chunk& item) { return item.type == 3; });
-        Reader reader(chunk.payload);
-        std::uint32_t count{};
-        if (!chunk.group && reader.u32(count) && count <= reader.remaining() / 8
-            && reader.remaining() == static_cast<std::size_t>(count) * 8) {
-            std::vector<Vec2f> positions;
-            bool valid = true;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                Vec2f point;
-                if (!reader.f32(point.x) || !reader.f32(point.y)
-                    || !std::isfinite(point.x) || !std::isfinite(point.y)) { valid = false; break; }
-                positions.push_back(point);
-            }
-            if (valid) map.lobby.start_positions = std::move(positions);
-        }
+        if (!chunk.group) map.lobby.start_positions = decode_start_positions(chunk.payload);
     }
     std::set<std::string> seen_paths;
     walk_schema(map, chunks.value(), {}, seen_paths);

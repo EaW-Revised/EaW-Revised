@@ -9,6 +9,7 @@
 #include "eawr/core/result.hpp"
 #include "eawr/sim/fog.hpp"
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -195,6 +196,9 @@ public:
     [[nodiscard]] std::size_t live_textures() const noexcept { return entries_.size(); }
     [[nodiscard]] std::size_t consumers() const noexcept { return consumers_.size(); }
     [[nodiscard]] std::optional<StreamTeam> active() const noexcept { return active_; }
+    // SAC-29. Each row dotted with source-world (x,y,z,1) gives one UV
+    // component of the bound texture, including after a rejected submit.
+    [[nodiscard]] std::array<std::array<float, 4>, 2> bound_uv_rows() const noexcept;
     [[nodiscard]] const sim::fog::FogGrid* accepted(StreamTeam key) const noexcept;
     [[nodiscard]] TextureHandle texture(StreamTeam key) const noexcept;
 

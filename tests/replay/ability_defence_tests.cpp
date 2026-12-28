@@ -325,6 +325,7 @@ struct RedirectScenario {
     bool absorbable{true};
     std::int64_t wound{};        // scripted hull damage at tick 0; the deflector then has no shield
     bool absorb_and_block{};     // an absorb handler ahead of the block handler
+    bool cause_nothing{}, take_nothing{}; // a mode of the shooter or the deflector scales the hit to zero (from tick 1)
 };
 
 
@@ -360,6 +361,15 @@ struct RedirectScenario {
     if (scenario.reflect_twice) {
         handler.filter.applicable_categories = 2;
         table.profiles.insert(table.profiles.begin(), {blaster_type, {}, false, {handler}});
+    }
+    tactical::AbilityProfile mode;
+    mode.kind = tactical::AbilityKind::power_to_weapons;
+    if (scenario.take_nothing) {
+        mode.modifiers.take_damage = {};
+        table.profiles[0].abilities = {mode};
+    } else if (scenario.cause_nothing) {
+        mode.modifiers.cause_damage = {};
+        table.profiles.insert(table.profiles.begin(), {blaster_type, {mode}, false, {}});
     }
     return table;
 }
@@ -442,6 +452,7 @@ struct RedirectRun {
     std::vector<std::string> events;
     std::uint64_t last_deflected_tick{}, last_landed_tick{};
     std::uint64_t healed{}; // hits with hit_outcome_absorbed
+    std::uint64_t absorbed_full{}; // absorbed hits that healed nothing
 };
 
 
@@ -497,6 +508,9 @@ struct RedirectRun {
         tactical::BuyPayload{armour_upgrade_type}))), "the armour upgrade is bought");
     if (scenario.destroy_at) expect(static_cast<bool>(session.submit(command(*scenario.destroy_at, owner, 1, 2,
         tactical::DamagePayload{units(50), 0}))), "the ability hardpoint is damaged");
+    if (scenario.cause_nothing || scenario.take_nothing) expect(static_cast<bool>(session.submit(command(1,
+        scenario.take_nothing ? owner : 1, 2, scenario.take_nothing ? 2 : 1, tactical::AbilityPayload{
+            tactical::AbilityKind::power_to_weapons, tactical::AbilityAction::activate}))), "the zero damage mode is switched on");
     const eawr::platform::ThreadWorkerAdapter executor(workers);
     for (std::uint64_t tick = 0; tick < ticks; ++tick) {
         if (scenario.reload_at == tick) {
@@ -510,6 +524,7 @@ struct RedirectRun {
         for (const auto& event : stepped.value().snapshot->combat_events()) {
             if (event.kind != tactical::CombatEventKind::projectile_hit || event.target != 2) continue;
             if ((event.outcome & tactical::hit_outcome_absorbed) != 0U) ++result.healed;
+            if (event.absorbed_full) ++result.absorbed_full;
             if ((event.outcome & tactical::hit_outcome_redirected) != 0U) { ++result.deflected; result.last_deflected_tick = tick; }
             else { ++result.landed; result.last_landed_tick = tick; }
         }
@@ -570,6 +585,8 @@ void test_absorb_blaster() {
     const auto full = redirect_run(absorber("1.0", 5), 1, 400);
     expect(full.hull == units(3600) && full.healed == 1 && full.deflected > full.healed,
         "WABS-05: the health caps at the maximum and a full unit still takes no damage");
+    expect(full.absorbed_full == full.deflected - full.healed && always.absorbed_full == 0,
+        "WABS-07: an absorb that raises no health is told apart from a healing one");
     {
         auto missile = absorber("1.0", 1000);
         missile.absorbable = false;
@@ -579,6 +596,15 @@ void test_absorb_blaster() {
         other.filter_categories = 4;
         const auto filtered = redirect_run(other, 1, 400);
         expect(filtered.deflected == 0 && filtered.landed > 0, "WABS-03: a shooter outside the categories is not absorbed");
+    }
+    // The cause and take multipliers come first: a hit they scale to zero never reaches the handler.
+    for (const bool take : {false, true}) {
+        auto nothing = absorber("1.0", 1000);
+        (take ? nothing.take_nothing : nothing.cause_nothing) = true;
+        const auto run = redirect_run(nothing, 1, 400);
+        expect(run.deflected == 0 && run.healed == 0 && run.landed > 0 && run.hull == units(2600),
+            take ? "WABS-01: a hit the target takes at zero is not absorbed and does not heal"
+                 : "WABS-01: a hit its shooter causes at zero is not absorbed and does not heal");
     }
     const auto half = redirect_run(absorber("0.5", 1000), 1, 900);
     expect(half.healed > 0 && half.landed > 0, "WABS-04: a chance of one half absorbs some shots and lets some land");
@@ -597,6 +623,10 @@ void test_absorb_blaster() {
         const auto run = redirect_run(both, 1, 900);
         expect(run.healed > 0 && run.landed == 0 && run.deflected > run.healed && run.fired_back > 0,
             "WABS-01: a failed absorb falls through to the block handler, a successful one does not");
+        both.wound = 5;
+        const auto full_both = redirect_run(both, 1, 900);
+        expect(full_both.absorbed_full > 0 && full_both.deflected > full_both.healed + full_both.absorbed_full,
+            "WABS-07: with both handlers a full-health absorb is not reported as a block, and a block not as an absorb");
     }
 }
 
@@ -873,6 +903,194 @@ void test_projectile_defence_producers() {
     auto invalid = tactical::AbilityTable{}; jammer.effective_radius = units(-1);
     invalid.profiles = {unit_of(1, jammer)};
     expect(!tactical::validate_abilities(invalid), "WPJ-17: invalid authored defence radius is refused");
+}
+
+
+// WAB-34, WHZ-24: a unit that leaves a nebula on the tick its recharge ends signals ready once.
+void test_nebula_exit_ready_once() {
+    using Kind = tactical::AbilityKind;
+    // The ticks of the unit's ready signals when it starts inside the nebula and moves out; `recharge` frames are forced at tick 0.
+    const auto ready_ticks = [](const std::uint32_t recharge, const std::size_t workers) {
+        std::vector<std::uint64_t> ticks;
+        tactical::AbilityProfile ordinary;
+        ordinary.kind = Kind::sensor_jamming;
+        ordinary.expiration_frames = 1; ordinary.recharge_frames = 1; ordinary.effective_radius = units(200);
+        tactical::AbilityTable table;
+        table.profiles = {{crusader_type, {ordinary}, false, {}}};
+        tactical::MotionTable movement;
+        movement.rules = {units(15), units(300)};
+        movement.profiles = {{missile_shooter_type, units(1), decimal("0.2"), decimal("0.2"), units(3), units(1)},
+            {crusader_type, units(8), decimal("0.8"), decimal("0.8"), units(3), units(1)}};
+        movement.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
+            decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"),
+            3500, 6, 90, 45, units(50)};
+        tactical::Footprint volume;
+        volume.type_id = 999; volume.layer = tactical::SpaceLayer::static_object;
+        volume.radius = volume.x_extent = volume.y_extent = units(65);
+        volume.obstacle = volume.nebula = true;
+        movement.footprints = {volume}; movement.nebula_service_types = {crusader_type};
+        movement.nebula_disable_seconds = decimal("0.1");
+        auto setup = laser_defence_setup(800);
+        setup.units.push_back({4, 999, 2, at(800, 0), math::identity_quat(), {}});
+        auto made = tactical::TacticalSession::create(setup, laser_defence_sensors(), laser_defence_durability(),
+            movement, std::nullopt, laser_defence_combat(false), {}, table);
+        expect(static_cast<bool>(made), "WHZ-24: nebula exit session creates");
+        if (!made) return ticks;
+        auto session = std::move(made).value();
+        expect(static_cast<bool>(session.submit(command(0, 2, 0, 2,
+            tactical::MovePayload{at(800, 1000)}))), "WHZ-24: the move out of the nebula submits");
+        if (recharge != 0) expect(static_cast<bool>(session.submit(command(0, 2, 1, 2,
+            tactical::ScriptRechargePayload{Kind::sensor_jamming, false, recharge}))), "WHZ-24: the recharge submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (unsigned frame = 0; frame < 300; ++frame) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "WHZ-24: nebula exit frame advances");
+            if (!stepped) break;
+            for (const auto& event : stepped.value().snapshot->events())
+                if (event.kind == tactical::EventKind::ability_ready && event.unit == 2) ticks.push_back(event.tick);
+        }
+        return ticks;
+    };
+    const auto exit = ready_ticks(0, 1);
+    expect(exit.size() == 1 && exit.front() > 1, "WHZ-24: a charged ability signals ready on leaving the nebula");
+    if (exit.size() != 1) return;
+    // One frame longer ends just after the exit, so the exit finds it recharging and only the end signals.
+    const auto later = ready_ticks(static_cast<std::uint32_t>(exit.front() + 1), 1);
+    expect(later == std::vector<std::uint64_t>{exit.front() + 1}, "WAB-34: the forced recharge ends one tick after the exit");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U})
+        expect(ready_ticks(static_cast<std::uint32_t>(exit.front()), workers) == exit,
+            "WHZ-24: a recharge that ends on the exit tick signals ready once");
+}
+
+// FC-78, FSC-82: a unit a jammer reached stays jammed until the stamp's age reaches Sensor_Jamming_Time, although the jammer
+// has stopped. A guided missile does not steer at it meanwhile.
+void test_sensor_jamming_time() {
+    using Kind = tactical::AbilityKind;
+    const auto stamps_of = [](const tactical::TacticalSession& session) {
+        const auto bytes = session.canonical_state_bytes();
+        const std::array<std::uint8_t, 4> tag{'J', 'S', 'T', 'P'};
+        return std::search(bytes.begin(), bytes.end(), tag.begin(), tag.end()) != bytes.end();
+    };
+    for (const std::uint32_t frames : {1U, 4U, 15U}) {
+        const auto label = " (" + std::to_string(frames) + " frames)";
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            tactical::AbilityProfile ordinary;
+            ordinary.kind = Kind::sensor_jamming;
+            ordinary.gui_activated_ability_name = "Timed_Jammer";
+            ordinary.expiration_frames = 40;
+            ordinary.effective_radius = units(200);
+            tactical::SpecialAbilityProfile handler;
+            handler.name = "Timed_Jammer";
+            handler.kind = tactical::SpecialAbilityKind::sensor_jamming;
+            handler.style = tactical::SpecialActivationStyle::space_automatic;
+            handler.initially_enabled = true;
+            handler.service_interval = 1;
+            tactical::AbilityTable table;
+            table.profiles = {{crusader_type, {ordinary}, false, {handler}}};
+            table.sensor_jam_frames = frames;
+            tactical::MotionTable movement;
+            movement.rules = {units(15), units(300)};
+            movement.profiles = {{missile_shooter_type, units(1), decimal("0.2"), decimal("0.2"), units(3), units(1)},
+                {crusader_type, units(2), decimal("0.2"), decimal("0.2"), units(3), units(1)}};
+            const auto make = [&] {
+                return tactical::TacticalSession::create(laser_defence_setup(800), laser_defence_sensors(),
+                    laser_defence_durability(), movement, std::nullopt, laser_defence_combat(true), {}, table);
+            };
+            auto created = make();
+            expect(static_cast<bool>(created), "FC-78: the jamming session creates" + label);
+            if (!created) return;
+            auto session = std::move(created).value();
+            expect(static_cast<bool>(session.submit(command(0, 1, 0, 1, tactical::AttackPayload{2})))
+                && static_cast<bool>(session.submit(command(0, 2, 0, 2, tactical::MovePayload{at(800, 1000)}))),
+                "FC-78: the commands are accepted" + label);
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            std::optional<Fixed> previous_yaw;
+            std::optional<std::uint64_t> missile, stopped, steered;
+            std::optional<std::vector<std::uint8_t>> saved;
+            std::uint64_t saved_at = 0;
+            bool active_before = false;
+            for (std::uint64_t frame = 0; frame < 80; ++frame) {
+                auto step = session.step(executor);
+                expect(static_cast<bool>(step), "FC-78: the battle steps" + label);
+                if (!step) return;
+                hashes.push_back(step.value().state_sha256);
+                std::optional<Fixed> yaw;
+                for (const auto& projectile : session.projectiles()) {
+                    if (projectile.shooter != 1) continue;
+                    if (!missile) missile = projectile.id;
+                    if (projectile.id == *missile) yaw = projectile.yaw;
+                }
+                const auto state = session.ability_state(2);
+                const bool active = state && state->special.slots[0].jammer_active;
+                if (active_before && !active) stopped = frame;
+                active_before = active;
+                if (frame > 0 && active) expect(stamps_of(session) == (frames > 1), "FC-78: only a stamp a later frame reads is kept" + label);
+                // The last stamp is one frame old on the frame the jammer stops, so it is read for `frames` - 1 more frames.
+                if (stopped && !steered) {
+                    expect(yaw && previous_yaw, "FC-78: a missile is in flight when the jammer stops" + label);
+                    if (yaw && previous_yaw && *yaw != *previous_yaw) steered = frame;
+                    expect(stamps_of(session) == (frame + 2 < *stopped + frames), "FC-78: the stamp is dropped once no later frame reads it" + label);
+                }
+                previous_yaw = yaw;
+                if (stopped && frame == *stopped + 1) {
+                    auto state_bytes = session.save_checkpoint_state();
+                    expect(static_cast<bool>(state_bytes), "FC-78: the battle saves" + label);
+                    if (state_bytes) saved = std::move(state_bytes).value();
+                    saved_at = frame + 1;
+                }
+            }
+            expect(stopped && steered && *steered == *stopped + frames - 1,
+                "FC-78: the missile steers again when the last stamp's age reaches the authored time" + label);
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "FC-78: every worker count gives the same battle" + label);
+
+            auto resumed = make();
+            expect(saved && resumed && static_cast<bool>(resumed.value().load_checkpoint_state(*saved)), "FC-78: the saved battle loads" + label);
+            if (!saved || !resumed) return;
+            const auto again = resumed.value().save_checkpoint_state();
+            expect(again && again.value() == *saved, "FC-78: a loaded battle saves the same bytes" + label);
+            std::vector<std::string> continued(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(saved_at));
+            while (continued.size() < hashes.size()) {
+                auto step = resumed.value().step(executor);
+                if (!step) break;
+                continued.push_back(step.value().state_sha256);
+            }
+            expect(continued == hashes, "FC-78: saving and loading while a stamp is held changes nothing" + label);
+
+            auto replayed = tactical::TacticalSession::from_replay(session.record(), laser_defence_sensors(), laser_defence_durability(),
+                movement, std::nullopt, laser_defence_combat(true), {}, table);
+            expect(static_cast<bool>(replayed), "FC-78: the battle replays" + label);
+            if (!replayed) return;
+            std::vector<std::string> played;
+            for (std::size_t frame = 0; frame < hashes.size(); ++frame) {
+                auto step = replayed.value().step(executor);
+                if (!step) break;
+                played.push_back(step.value().state_sha256);
+            }
+            expect(played == hashes, "FC-78: the played back battle is the same" + label);
+        }
+    }
+    // A time of zero never jams: no age is less than it.
+    namespace detail = tactical::detail;
+    tactical::MotionTable movement;
+    movement.profiles = {{1, units(1), units(1), units(1), units(1), units(1)}};
+    tactical::CombatProfile profile; profile.type_id = 1;
+    tactical::CombatState combat;
+    detail::CombatWorld world; world.motion = &movement; world.units.resize(1);
+    world.units[0].id = 1; world.units[0].type_id = 1; world.units[0].owner = 1;
+    world.units[0].profile = &profile; world.units[0].combat = &combat;
+    const std::vector<tactical::Player> players{{1, 1, 1, tactical::player_flag_commandable}};
+    world.players = players;
+    std::vector<detail::ProjectileDefenceAbilityInput> inputs(1);
+    inputs[0].active_jamming = true; inputs[0].jamming_radius = units(10);
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    expect(static_cast<bool>(detail::prepare_projectile_defences(world, inputs, executor)) && world.units[0].sensor_jammed,
+        "FC-78: a jammer reaches itself");
+    world.sensor_jam_frames = 0;
+    expect(static_cast<bool>(detail::prepare_projectile_defences(world, inputs, executor)) && !world.units[0].sensor_jammed,
+        "FC-78: a time of zero never jams");
 }
 
 
@@ -1962,7 +2180,7 @@ void test_mode_entries() {
             tactical::AbilitySlot slot;
             expect(tactical::activate_ability(profile, slot, gate, 0).speed == counts,
                 "AB-20: activating a speed mode asks for a re-plan only at entry 0 or 1");
-            expect(tactical::deactivate_ability(profile, slot, 10).speed == counts,
+            expect(tactical::deactivate_ability(profile, slot, 10, tactical::AbilityEndCause::switched_off).speed == counts,
                 "AB-20: deactivating a speed mode asks for a re-plan only at entry 0 or 1");
             const auto listed = unit_with({profile});
             auto state = tactical::initial_abilities(listed);
@@ -2080,7 +2298,7 @@ void test_laser_defence() {
         tactical::AbilitySlot slot;
         expect(tactical::activate_ability(ability, slot, open_gate, 40).changed && slot.expires_tick == 1090
             && slot.ready_tick == 1840, "WLD-06: the 60 s countdown starts when the ability switches on");
-        expect(tactical::deactivate_ability(ability, slot, 100).changed && !slot.active && slot.ready_tick == 1840,
+        expect(tactical::deactivate_ability(ability, slot, 100, tactical::AbilityEndCause::switched_off).changed && !slot.active && slot.ready_tick == 1840,
             "WLD-06: switching off early changes nothing about the countdown");
         expect(!tactical::activate_ability(ability, slot, open_gate, 200).changed, "WLD-06: it cannot switch on again while counting down");
         tactical::AbilityState state;

@@ -3,7 +3,9 @@
 #include "battle_dialog_model.hpp"
 #include "eawr/platform/live_game_session.hpp"
 
+#include <algorithm>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,7 +19,9 @@ namespace eawr::viewer::galactic {
     if (frame.result && frame.result->conflict == conflict) result = &*frame.result;
     else if (frame.auto_resolve_outcome && frame.auto_resolve_outcome->result.conflict == conflict)
         result = &frame.auto_resolve_outcome->result;
-    if (!result || !result->bounty) return std::nullopt;
+    if (!result) return std::nullopt;
+    const auto own = std::find_if(result->bounties.begin(), result->bounties.end(), [&](const auto& row) { return row.player == local; });
+    if (own == result->bounties.end()) return std::nullopt; // never another player's tally
     bool benefits = false;
     if (frame.latest && frame.latest->observer()) for (const auto& player : frame.latest->observer()->players)
         if (player.player == local) { benefits = player.benefits_from_corruption; break; }
@@ -26,8 +30,8 @@ namespace eawr::viewer::galactic {
     // never pass a mod-authored string to a variadic printf function.
     const auto token = caption.find("%d");
     if (token != std::string::npos)
-        caption.replace(token, 2, std::to_string(result->bounty->trunc_to_integer()));
-    return CampaignBounty{result->bounty->raw() > 0, benefits, std::move(caption)};
+        caption.replace(token, 2, std::to_string(own->credits.trunc_to_integer()));
+    return CampaignBounty{own->credits.raw() > 0, benefits, std::move(caption)};
 }
 
 // Used synchronously while projecting this frame; the caller retains the frame.

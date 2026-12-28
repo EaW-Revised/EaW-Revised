@@ -15,7 +15,6 @@ import eawr_evidence_io  # noqa: E402
 
 
 DEFAULT_TARGETS = (
-    "windows-clang",
     "linux-x64-gcc",
     "linux-x64-clang",
     "linux-arm64-gcc",

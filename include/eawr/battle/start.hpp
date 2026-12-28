@@ -31,6 +31,12 @@ struct MarkerCandidate final {
     std::string affiliation{};
 };
 
+// WGT-121: cumulative single-precision weights, stored as exact binary64 words for deterministic arithmetic.
+struct MapSpawnChoice final {
+    std::string type;
+    std::uint64_t cumulative_weight_bits{};
+};
+
 // One TED placement record with the catalog facts the start needs.
 struct MapPlacement final {
     std::uint32_t record{};                   // 1100 record ordinal
@@ -74,6 +80,7 @@ struct MapPlacement final {
     // MAT-23: the type's effective Lua_Script (variant chain resolved), blank when none. The demo attract runs it
     // for a marker that is no unit.
     std::string lua_script{};
+    std::vector<MapSpawnChoice> map_load_spawns{};
 };
 
 struct LobbyColour final {
@@ -166,6 +173,7 @@ enum class Removal : std::uint8_t {
     playable_faction, // its owner index names a playable faction
     no_player,        // no player of its non-playable faction, and not a kept decoration
     roster_gated,     // MAT-08: a demo map's force the roster gate disables (RG-04)
+    map_load_spawn,  // WGT-121: consumed even on a missed draw
     campaign_branch, // WGT-121: rejected by the supplied campaign map admission rule
     destroyed_planet, // WGT-57 (interim): the planet backdrop of a destroyed planet, see destroyed_backdrop_record
 };

@@ -14,5 +14,6 @@
   "windowsBuildUser": "",
   "windowsBuildIdentity": "",
   "localGpuSlotTool": "",
-  "localLabRoot": ""
+  "localLabRoot": "",
+  "shaderRuntimeRoot": ""
 }

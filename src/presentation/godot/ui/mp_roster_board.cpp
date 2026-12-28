@@ -14,20 +14,6 @@ namespace {
 
 namespace roster = presentation::ui::mp_roster;
 
-// One candidate against its anchor rectangle; the position of a box of `size` at the named side, plus the offset.
-Vector2 place(const Rect2& anchor, const std::string& side, const Vector2& size, const Vector2& offset) {
-    Vector2 position;
-    if (side == "left") position = {anchor.position.x - size.x, anchor.position.y};
-    else if (side == "right") position = {anchor.position.x + anchor.size.x, anchor.position.y};
-    else if (side == "above") position = {anchor.position.x + anchor.size.x - size.x, anchor.position.y - size.y};
-    else if (side == "below") position = {anchor.position.x + anchor.size.x - size.x, anchor.position.y + anchor.size.y};
-    else if (side == "inside_top_left") position = anchor.position;
-    else if (side == "inside_top_right") position = {anchor.position.x + anchor.size.x - size.x, anchor.position.y};
-    else if (side == "inside_bottom_left") position = {anchor.position.x, anchor.position.y + anchor.size.y - size.y};
-    else position = {anchor.position.x + anchor.size.x - size.x, anchor.position.y + anchor.size.y - size.y};
-    return position + offset;
-}
-
 EawrHudButton* make_text_cell(Control* parent) {
     auto* cell = memnew(EawrHudButton);
     cell->setup_art({.normal = {}, .hover = {}, .pressed = {}, .disabled = {}, .portrait = HudButtonArt::Portrait{{}, false, true}, .overlays = {}});
@@ -101,19 +87,19 @@ void MpRosterBoard::show(const Show& request) {
     const Vector2 viewport = request.viewport;
     const auto& candidates = request.kind == Kind::galaxy ? layout.galaxy : request.kind == Kind::panel ? layout.panel : layout.strip;
     // The anchors a candidate names (the research dock) come and go while the list is up: the list is placed again when one moves.
-    std::vector<Rect2> anchors;
+    roster::PlacementInputs placement{viewport.x, viewport.y, {}};
     for (const auto& candidate : candidates) {
         const auto found = candidate.anchor != "viewport" && request.host ? request.host->anchor(candidate.anchor) : std::nullopt;
-        anchors.push_back(found ? *found : Rect2(Vector2(), Vector2(-1.0F, -1.0F)));
+        placement.anchors.push_back(found ? std::optional(roster::Box{found->position.x, found->position.y, found->size.x, found->size.y})
+                                          : std::nullopt);
     }
-    const bool same = group_ && group_->is_visible() && viewport == viewport_ && request.kind == drawn_kind_
-        && request.header == drawn_header_ && anchors == drawn_anchors_ && std::equal(lines.begin(), lines.end(), drawn_.begin(), drawn_.end());
+    const bool same = group_ && group_->is_visible() && placement == drawn_placement_ && request.kind == drawn_kind_
+        && request.header == drawn_header_ && std::equal(lines.begin(), lines.end(), drawn_.begin(), drawn_.end());
     // A ping or credit change redraws only that text, but the rows are small, so one comparison of the whole list decides.
     if (same) return;
-    viewport_ = viewport;
     drawn_kind_ = request.kind;
     drawn_header_ = request.header;
-    drawn_anchors_ = anchors;
+    drawn_placement_ = std::move(placement);
     drawn_.assign(lines.begin(), lines.end());
 
     const float ui = static_cast<float>(request.space.scale);
@@ -207,28 +193,16 @@ void MpRosterBoard::show(const Show& request) {
         header_ = make_text_cell(group_);
     }
     // Candidates in order; the first whose box lies inside the viewport is used (the team dock anchor needs the dock shown).
-    std::optional<Vector2> position;
-    candidate_.clear();
-    for (std::size_t index = 0; index < candidates.size(); ++index) {
-        const auto& candidate = candidates[index];
-        Rect2 anchor(Vector2(), viewport);
-        if (candidate.anchor != "viewport") {
-            if (anchors[index].size.x < 0.0F) continue; // the anchor is not on screen
-            anchor = anchors[index];
-        }
-        const Vector2 at = place(anchor, candidate.side, size, Vector2(static_cast<float>(candidate.x), static_cast<float>(candidate.y)) * ui);
-        if (at.x < 0.0F || at.y < 0.0F || at.x + size.x > viewport.x || at.y + size.y > viewport.y) continue;
-        position = at;
-        candidate_ = candidate.anchor + "/" + candidate.side;
-        break;
-    }
-    if (!position) {
+    const auto placed = roster::place_list(candidates, drawn_placement_, size.x, size.y, ui);
+    candidate_ = placed ? candidates[placed->candidate].anchor + "/" + candidates[placed->candidate].side : std::string();
+    if (!placed) {
         if (group_->is_visible()) group_->hide();
         return;
     }
-    group_->set_position(*position);
+    const Vector2 position(static_cast<float>(placed->x), static_cast<float>(placed->y));
+    group_->set_position(position);
     group_->set_size(size);
-    rect_ = Rect2(*position, size);
+    rect_ = Rect2(position, size);
     if (!group_->is_visible()) group_->show();
 
     if (frame_.is_valid()) {

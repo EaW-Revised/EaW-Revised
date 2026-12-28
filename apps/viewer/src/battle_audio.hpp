@@ -17,14 +17,17 @@
 #include "eawr/presentation/audio/ability_history.hpp"
 #include "eawr/presentation/animation/land_locomotion_clips.hpp"
 #include "eawr/presentation/audio/animation_sfx.hpp"
-#include "eawr/presentation/audio/projectile_history.hpp"
+#include "eawr/presentation/audio/battle_cues.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
 #include "eawr/sim/tactical/land_terrain.hpp"
 #include "eawr/presentation/audio/land_ambient.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
+#include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
+#include "eawr/presentation/audio/load_waits.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/space/tsw.hpp"
+#include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/retreat_presentation.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/units/unit_tables.hpp"
@@ -44,6 +47,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <limits>
 #include <map>
@@ -82,11 +86,20 @@ public:
         bool land{};
         std::string land_environment{};
         std::string land_scenario{};
+        struct LandLight final { std::string environment, scenario; };
+        std::vector<LandLight> land_lights{}; // every light of the map, for a change in the battle; empty: the one above
+        std::size_t land_light{};             // which of them the battle starts in
         std::map<std::string, std::vector<audio::Vec3>> land_markers{};
         audio::MixLevels levels{};
         audio::Admission admission{};
         // Hidden diagnostic opt-out for same-binary loading comparisons.
         bool preload{true};
+        // With `preload`: unit cues are not read before Begin but when their type comes into play (look-ahead from the
+        // field, the build queues and the reinforcements), and the sounds read so are capped at `cache_bytes`.
+        bool demand{true};
+        // Every seat's faction: the hyperspace arrival of each is the first sound of a battle, so it is read before Begin.
+        std::vector<std::string> seat_factions{};
+        std::size_t cache_bytes{96U * 1024U * 1024U};
         // #8667: the 3D voice pool (the Tweaks choice); the original has 32 on every path. EAWR_AUDIO_VOICES_3D overrides it.
         std::size_t voices_3d{audio::Voices::voices_3d};
         // #8667: scale 3D events' instance limits by this (opt-in deviation, 1 = the original's limits).
@@ -96,6 +109,9 @@ public:
     ~BattleAudio();
     BattleAudio(const BattleAudio&) = delete;
     BattleAudio& operator=(const BattleAudio&) = delete;
+
+    // The map light a land battle shows from now on (R-SEL-08); its weather brings its own sounds.
+    void change_land_light(std::size_t light);
 
     // Reads the SFXEvents, audio.xml, the command rankings, the music events and each unit type's
     // sound events. Never fails the view: what does not resolve is reported.
@@ -212,7 +228,11 @@ private:
     void update_listener(const LiveSessionView& live, const FixedCamera& camera);
     void remember_visible_units(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle);
     void present_land_ambient(const LiveSessionView& live, double delta);
-    audio::LandBed land_bed_;
+    void play_weather_loop();
+    // One bed per light of the map, never moved: a loop that fades out still reads its own.
+    std::vector<audio::LandBed> land_beds_;
+    std::size_t land_light_{};
+    const audio::SfxEvent* weather_loop_{}; // the loop weather_handle_ plays
     audio::LandSurround land_surround_;
     std::optional<audio::EventQueue::Handle> weather_handle_;
     bool weather_paused_{};
@@ -227,6 +247,8 @@ private:
     std::map<sim::EntityId, LandAmbientLoop> land_ambient_loops_;
     std::optional<std::uint64_t> land_ambient_tick_;
     std::uint64_t land_flyby_through_{};
+    void present_land_garrison(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
+    void present_garrison_ready(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle);
     // AnimationSFXMaps.txt (walker footsteps, hydraulics, vehicle motors): the rows by clip stem, and the cues
     // of the rows that belong to a land model of this battle, by lowercase event name or SurfaceFX trigger.
     audio::AnimationSfxMap animation_sfx_;
@@ -248,6 +270,7 @@ private:
     void present_land_music(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
     void present_reached_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local);
     void present_combat_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local, const std::vector<BattleEffects::TerminalSound>& terminal_sounds);
+    void link_type_sounds(const units::UnitTables& tables);
     void expand_initial_audio_types(const units::UnitTables& tables, std::set<sim::tactical::TypeId>& first_types);
     void prepare_event_registry();
     template <typename Event>
@@ -349,6 +372,7 @@ private:
         std::map<sim::tactical::AbilityKind, const audio::SfxEvent*> ability_loops;
         std::uint32_t super_laser_fire_delay{};
         const audio::SfxEvent* corrupt_activate{};
+        std::array<const audio::SfxEvent*, 2> drain_start{}; // WLAB-55: SFXEvent_Activate, button form [0] and attack form [1]
         // WLD-12: LASER_DEFENSE's Zap_SFXEvent, started on the Crusader at each shot it shoots down.
         const audio::SfxEvent* point_defence_zap{};
         std::vector<const audio::SfxEvent*> heal_pulses;
@@ -357,6 +381,8 @@ private:
         // WRB-12: a Redirect_Blaster handler's SFXEvent_Activate, played where it deflects a shot.
         const audio::SfxEvent* redirect_block{};
         const audio::SfxEvent* absorb{}; // WABS-05: an Absorb_Blaster handler's SFXEvent_Activate, when it healed
+        std::vector<units::UnitType::DamageStage> damage_stages; // WBS-06: construction children aside
+        std::vector<const audio::SfxEvent*> damage_stage; // Land_Damage_SFX by alternate; null is silent
     };
     // BA-50 faction data; SND-26 owner policy only requests the local seat's on/off cues.
     struct Toggle final {
@@ -378,6 +404,7 @@ private:
         std::uint64_t encoded_bytes{}, pcm_bytes{};
         double open_ms{}, decode_ms{};
         std::thread::id reader_thread;
+        godot::Ref<godot::AudioStream> track; // a music file made ready by the look-ahead worker (read_ahead)
     };
     [[nodiscard]] static PreparedAudio prepare_audio(const std::shared_ptr<const vfs::Vfs>& filesystem,
                                                     const LoadKey& key);
@@ -398,12 +425,27 @@ private:
     void commit_audio(const LoadKey& key, PreparedAudio prepared, bool runtime);
     [[nodiscard]] bool audio_ready(const LoadKey& key);
     void commit_ready_audio();
+    // prepare_audio() for the workers that read during play: a music track also gets its stream there. Making one goes
+    // through the whole file (up to 28 ms), which the owner thread cannot spend in a frame.
+    [[nodiscard]] static PreparedAudio read_ahead(const std::shared_ptr<const vfs::Vfs>& filesystem, const LoadKey& key);
+    // The one file each event of this battle plays next. Only these are held; the players hold what sounds now.
+    [[nodiscard]] std::set<std::string> next_music() const;
+    void keep_next_music();
+    [[nodiscard]] bool demand() const noexcept { return options_.preload && options_.demand; }
+    // The unit types of the snapshot, the build queues, the pool and the reserves: each new (type, local) queues its cues.
+    void prefetch_audio(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
+    void prefetch_cue(const audio::SfxEvent* cue);
+    void prefetch_faction(const std::string& faction);
+    [[nodiscard]] const audio::SfxEvent* arrival_sound(const std::string& faction);
+    void trim_sample_cache(const std::string& keep);
     struct Sample final {
         godot::Ref<godot::AudioStream> stream;
         std::string cause;  // why it did not load
         // Looping copy of `stream` for continuous cues, built on the first continuous start and shared by later ones
         // (the data is read-only once built; every player keeps its own playback position).
         mutable godot::Ref<godot::AudioStreamWAV> loop;
+        std::size_t bytes{};                 // decoded PCM held
+        mutable std::uint64_t used{};        // frame of the last start (least recently used goes first)
     };
     [[nodiscard]] static godot::Ref<godot::AudioStreamWAV> loop_stream(const Sample& sample);
     struct Seen final {
@@ -458,6 +500,8 @@ private:
         std::optional<audio::EventQueue::Handle> handle;
     };
     std::map<sim::EntityId, AbilityLoop> leech_loops_;
+    std::map<sim::EntityId, std::uint64_t> drains_heard_; // WLAB-55: each running drain's caster, by its first service
+    void start_drains(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
     // WSD-02/WSD-08: each running countdown's start sound; it stops when the countdown stops (a cancel
     // or the unit's end), as the debug build's disable path does.
     std::map<sim::EntityId, audio::EventQueue::Handle> self_destruct_sounds_;
@@ -534,10 +578,13 @@ private:
     std::uint64_t engine_hidden_updates_{};
     std::uint64_t engine_fade_updates_{};
     std::uint64_t engine_detached_{};
+    void damage_stage_cues(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live,
+                           std::span<const sim::EntityId> visible);
+    std::map<sim::EntityId, std::uint32_t> damage_stage_shown_;
     void ambient_moving(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live,
                         std::span<const sim::EntityId> visible);
     struct AmbientTimer final {
-        std::uint64_t next{};
+        audio::AmbientService service;
         std::uint64_t seen{};
     };
     struct AmbientMember final {
@@ -626,6 +673,8 @@ private:
     const data::Catalog* catalog_;
     std::map<sim::tactical::TypeId, const audio::SfxEvent*> beacon_sounds_;
     std::map<sim::tactical::PlayerId, std::uint64_t> beacon_heard_;
+    std::map<std::uint32_t, std::uint64_t> spectator_beacon_heard_;
+    std::map<std::string, const audio::SfxEvent*> spectator_beacon_sounds_;
     Options options_;
     bool previous_master_mute_{};
     bool listener_current_{};
@@ -662,9 +711,29 @@ private:
     std::uint64_t synchronous_runtime_loads_{};
     const std::thread::id audio_owner_thread_{std::this_thread::get_id()};
     std::unique_ptr<BattleAudioLoadQueue<LoadKey, PreparedAudio>> audio_loader_;
+    // Look-ahead reads run on a worker of their own, so a sound that is due never waits behind one.
+    std::unique_ptr<BattleAudioLoadQueue<LoadKey, PreparedAudio>> audio_prefetcher_;
     std::map<LoadKey, std::pair<std::uint64_t, double>> pending_audio_;
     std::map<std::string, godot::Ref<godot::AudioStream>> speech_streams_;
-    std::set<std::string> preload_speech_events_, preload_music_files_;
+    std::set<std::string> preload_speech_events_;
+    std::set<const audio::MusicEvent*> battle_music_; // every music event this battle can play
+    bool music_moved_{};                              // a track started: the next files are others now
+    // Demand loading. Each type's unit cues (collected by scan) and the types whose sounds it brings with it.
+    std::map<sim::tactical::TypeId, std::vector<const audio::SfxEvent*>> type_cues_;
+    std::map<sim::tactical::TypeId, std::vector<sim::tactical::TypeId>> type_related_;
+    std::vector<const audio::SfxEvent*>* collect_{}; // the type scan() is binding
+    std::set<std::pair<sim::tactical::TypeId, bool>> prefetched_types_;
+    std::deque<std::string> prefetch_files_;
+    std::set<std::string> prefetched_factions_, prefetched_names_;
+    std::vector<std::string>* prefetch_front_{}; // set: a cue's files go to that list, put at the head of the queue in order
+    std::vector<std::string> front_first_, front_rest_;
+    struct MissRow final { std::string file; double delay_ms; bool prefetched; };
+    std::vector<MissRow> miss_rows_;
+    std::uint64_t prefetch_tick_{std::numeric_limits<std::uint64_t>::max()};
+    std::map<LoadKey, std::chrono::steady_clock::time_point> miss_since_;
+    std::vector<double> miss_delays_ms_; // a sound that was due before its file was in: how late it became ready
+    std::size_t sample_bytes_{}, sample_bytes_peak_{};
+    std::uint64_t prefetch_requests_{}, sample_evictions_{}, runtime_sample_loads_{};
     Sample pending_sample_;
     struct AudioLoadRow final {
         LoadKey key;
@@ -697,7 +766,7 @@ private:
     audio::ScriptSoundSwitches script_switches_;
     std::vector<std::string> script_audio_log_; // the script calls applied: "tick name words"
     std::uint64_t script_refused_{};            // sounds a switched-off class refused
-    std::optional<audio::MusicDirector::Cue> pending_music_;
+    audio::PendingMusic<audio::MusicDirector::Cue> pending_music_;
     godot::SubViewport* listener_viewport_{};
     godot::Camera3D* listener_camera_{};
     godot::AudioListener3D* listener_{};
@@ -785,7 +854,7 @@ private:
     // The type of every unit the session has held (a hit's shooter may have died).
     core::FlatIdMap<sim::tactical::TypeId> entity_types_;
     audio::Vec3 listener_position_{};
-    audio::ProjectileHistory projectiles_seen_;
+    audio::ProjectileFireCues projectiles_seen_;
     // The abilities each unit showed active in the last snapshot read. A timed one is remembered as such
     // once it has read frames left, with its latest count: the snapshot of its last active tick reads
     // zero, like an untimed ability, so BA-51 tells a natural end from a switch-off by this history.
@@ -821,6 +890,14 @@ private:
     std::size_t economy_cues_delivered_{};
     std::size_t productions_delivered_{};
     bool population_full_{};
+    // WSL-29: the local faction's cue when its free-garrison countdown runs out.
+    const audio::SfxEvent* reinforcements_ready_{};
+    ui::GarrisonReadyCue garrison_ready_;
+    // LC-109: the local faction's garrison and vacated sounds, and the occupants last heard.
+    const audio::SfxEvent* garrisoned_{};
+    const audio::SfxEvent* vacated_{};
+    std::map<sim::EntityId, std::pair<sim::EntityId, sim::tactical::PlayerId>> garrison_inside_;
+    std::optional<std::uint64_t> garrison_tick_;
     std::map<std::string, const audio::SfxEvent*> arrival_sounds_;
     // HCB-47: TSW_SFXEvent_GUI_Bttton_Press by object type, played when the switch's request is accepted.
     std::map<sim::tactical::TypeId, const audio::SfxEvent*> tsw_press_events_;
@@ -837,6 +914,11 @@ private:
     std::map<sim::tactical::TypeId, TswCues> tsw_cues_;
     std::array<const SpeechEvent*, 2 * space::tsw_speech_count> tsw_speech_{}; // [(own ? 0 : 1) * 6 + line]
     const audio::MusicEvent* tsw_battle_music_{};
+    // TSW-W6: the local faction's result cues against an enemy super weapon, and the types that count as its killer.
+    std::array<const audio::SfxEvent*, 3> tsw_outcome_events_{}; // won with a live killer, won without, lost
+    std::set<sim::tactical::TypeId> tsw_killer_types_;
+    [[nodiscard]] audio::OutcomeSuperweapon outcome_superweapon(const sim::tactical::TacticalSnapshot& snapshot,
+                                                                sim::tactical::PlayerId local) const;
     std::vector<sim::tactical::TypeId> tsw_target_types_; // by the setup's 1-based target index minus one
     std::map<sim::tactical::TypeId, const audio::SfxEvent*> tsw_target_death_;
     // The super weapon events of one reached tick; true when the event was one.

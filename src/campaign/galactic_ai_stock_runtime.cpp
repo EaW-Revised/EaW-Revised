@@ -1,4 +1,5 @@
 #include "galactic_ai_runtime.hpp"
+#include "eawr/core/from_chars.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/space_entry.hpp"
@@ -150,6 +151,15 @@ core::Result<ga::NativeActions::FreestoreMoveInput> read_stock_galactic_ai_frees
         out.grandparent = parent->container;
     }
     return Result::success(out);
+}
+core::Result<bool> read_stock_galactic_ai_planet_corruption(
+    const sim::galactic::GalacticSnapshot& snapshot, sim::galactic::PlanetId planet) {
+    const auto* economy = snapshot.economy_corruption();
+    if (!economy) return absent<bool>("planet corruption state");
+    const auto found = std::find_if(economy->planets.begin(), economy->planets.end(),
+        [&](const auto& row) { return row.planet == planet; });
+    if (found == economy->planets.end()) return absent<bool>("planet corruption row");
+    return core::Result<bool>::success(found->corruption != sim::galactic::corruption_fixture::Type::none);
 }
 core::Result<ga::NativeActions::FreestorePathInput> copy_galactic_ai_freestore_path(
     const ga::ExecutionRoutes& routes, sim::galactic::PlayerId player,
@@ -404,9 +414,6 @@ std::vector<std::string> describe_galactic_ai_goals(const GalacticAiRuntimeView&
             + " engine=" + std::to_string(probe->outside(Writer::engine)) + " actions=" + std::to_string(probe->outside(Writer::actions))
             + " tracked=" + std::to_string(probe->outside(Writer::tracked)));
     }
-    // Async AI step 1 counters (diagnostic): the AI engine's size, per-window and per-faction time, the join wait and the per-table copy cost.
-    for (auto& line : gc_profile::AiStats::instance().describe()) lines.push_back(std::move(line));
-    for (auto& line : gc_profile::describe_copies()) lines.push_back(std::move(line));
     lines.push_back("gcai changed_without_birth_admitted=" + std::to_string(galactic_ai_changed_without_birth_admitted()));
     lines.push_back("gcai changed_without_birth_ignored=" + std::to_string(galactic_ai_changed_without_birth_ignored()));
     const auto refusals = engine->galactic_refusals();
@@ -420,7 +427,9 @@ std::vector<std::string> describe_galactic_ai_goals(const GalacticAiRuntimeView&
             if (goal.active) ++row.active;
             if (goal.planned) ++row.planned;
             if (goal.running_plan) ++row.running;
-            row.largest = std::max(row.largest, std::strtod(goal.desire.c_str(), nullptr));
+            double desire{};
+            static_cast<void>(core::from_chars(goal.desire.data(), goal.desire.data() + goal.desire.size(), desire));
+            row.largest = std::max(row.largest, desire);
         }
         std::uint64_t movements{};
         if (actions) for (const auto& [request, movement] : actions->movements()) {
@@ -583,14 +592,9 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
                 actions.bind_planet_usability([usable, predicate_seat](const auto& snapshot, auto planet) {
                     return usable(predicate_seat, snapshot, planet);
                 });
-            // WGA-450 (#7188): committed corruption of the receiving planet, the same fact the ISCORRUPTED perception reads.
-            actions.bind_planet_corruption([](const auto& snapshot, auto planet) -> core::Result<bool> {
-                const auto* economy = snapshot.economy_corruption();
-                if (!economy) return absent<bool>("planet corruption state");
-                const auto found = std::find_if(economy->planets.begin(), economy->planets.end(),
-                    [&](const auto& row) { return row.planet == planet; });
-                if (found == economy->planets.end()) return core::Result<bool>::success(false);
-                return core::Result<bool>::success(found->corruption != sim::galactic::corruption_fixture::Type::none);
+            // #7188: Is_Corrupted on the receiving planet.
+            actions.bind_planet_corruption([](const auto& snapshot, auto planet) {
+                return read_stock_galactic_ai_planet_corruption(snapshot, planet);
             });
             actions.bind_freestore_births([content, members](auto& retained, const auto& snapshot, const auto& shadow,
                 auto changes, const auto& workers) {

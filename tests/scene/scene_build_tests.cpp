@@ -366,6 +366,13 @@ void scene_contracts() {
             {"EAWR_SCENE_LAND_TBD", std::array<float, 3>{1, 2, 3}},
             {"EAWR_SCENE_LAND_REPLACED", std::array<float, 3>{1, 2, 3}},
             {"EAWR_SCENE_LAND_ONLY_BLANK", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_MARKER", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_LAND_MARKER", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_POINT", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_MARKER_BLANK", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_MARKER_TBD", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_MARKER_REPLACED", std::array<float, 3>{1, 2, 3}},
+            {"EAWR_SCENE_MARKER_BAD_SCALE", std::array<float, 3>{1, 2, 3}},
         };
         const auto land_bytes = ted(lands);
         auto land_source = source;
@@ -376,13 +383,32 @@ void scene_contracts() {
             auto land_input = input;
             land_input.map = &land_map.value();
             const auto land_scene = eawr::scene::build(land_input);
-            expect(land_scene.placements.size() == 5, "LandBehavior fixtures compose");
-            if (land_scene.placements.size() == 5) {
+            expect(land_scene.placements.size() == 12, "LandBehavior fixtures compose");
+            if (land_scene.placements.size() == 12) {
                 const auto& l = land_scene.placements;
                 expect(l[0].capture_point && l[1].capture_point && l[2].capture_point,
                        "a blank or TBD variant LandBehavior inherits CAPTURE_POINT from its parent");
+                expect(l[0].decoration && l[1].decoration && !l[4].decoration,
+                       "Is_Decoration is read from the type and inherited by a variant");
                 expect(!l[3].capture_point && !l[4].capture_point,
                        "a real variant LandBehavior replaces the list; a lone blank names nothing");
+                for (const std::size_t index : {5U, 6U})
+                    expect(l[index].marker && l[index].model_path.empty() && l[index].surfaces.empty() && l[index].effects.empty()
+                               && !l[index].drawable() && !l[index].composable() && l[index].resolved()
+                               && !l[index].object_id.empty() && l[index].transform,
+                           "UDE-05: the MARKER behaviour, general or for land, gives a placed object no model and no effect");
+                expect(!l[7].marker && l[7].reinforcement_point && l[7].drawable() && l[7].effects.size() == 2,
+                       "a Marker element or Is_Marker without the behaviour keeps its model and its effects");
+                constexpr auto twice = 2 * eawr::sim::math::Fixed::scale;
+                for (const std::size_t index : {8U, 9U})
+                    expect(l[index].marker && l[index].model_path.empty() && !l[index].drawable() && l[index].resolved()
+                               && l[index].scale_declared && l[index].scale_raw == twice && l[index].transform
+                               && l[index].transform->scale_raw == twice,
+                           "a variant with a blank or TBD Behavior stays a marker, and a marker keeps its scale");
+                expect(!l[10].marker && l[10].drawable() && l[10].scale_raw == twice,
+                       "a real Behavior of a variant replaces the list, and its model is drawn");
+                expect(l[11].marker && l[11].model_path.empty() && has(l[11], Cause::scale_invalid),
+                       "a marker with an invalid scale still reports it");
             }
         }
     }
@@ -552,6 +578,94 @@ void scene_contracts() {
                    && land.placements[0].transform->matrix.rows[2][3].raw() == -4500 * Fixed::scale,
                "the space height rule does not raise a land placement");
     }
+}
+
+// WGT-120: the colour of a map object by mode and owner: the type's No_Colorization_Color, then its faction's, then Color.
+void no_colorization_contracts() {
+    TempTree tree;
+    write_catalog(tree.root);
+    write(tree.root / "XML" / "eawr_scene_factions.xml", R"xml(<Factions>
+<Faction Name="EAWR_OWNED">
+  <Color>200, 10, 20, 255</Color>
+  <No_Colorization_Color>199, 105, 59, 255</No_Colorization_Color>
+  <Is_Neutral>No</Is_Neutral>
+</Faction>
+<Faction Name="EAWR_NOBODY">
+  <Color>100, 100, 100, 255</Color>
+  <No_Colorization_Color>250, 251, 252, 255</No_Colorization_Color>
+  <Is_Neutral> Yes </Is_Neutral>
+</Faction>
+<Faction Name="EAWR_BARE">
+  <Color>1, 2, 3</Color>
+</Faction>
+</Factions>)xml");
+    write(tree.root / "XML" / "eawr_scene_objects.xml", R"xml(<Objects>
+<SpaceProp Name="EAWR_COLOUR_PLAIN"><Model_Name>eawr_scene_plain.alo</Model_Name></SpaceProp>
+<SpaceProp Name="EAWR_COLOUR_OWN">
+  <Model_Name>eawr_scene_plain.alo</Model_Name>
+  <No_Colorization_Color>40, 50, 60, 255</No_Colorization_Color>
+</SpaceProp>
+<SpaceProp Name="EAWR_COLOUR_INHERITED">
+  <Variant_Of_Existing_Type>EAWR_COLOUR_OWN</Variant_Of_Existing_Type>
+  <No_Colorization_Color></No_Colorization_Color>
+</SpaceProp>
+<SpaceProp Name="EAWR_COLOUR_ZERO">
+  <Model_Name>eawr_scene_plain.alo</Model_Name>
+  <No_Colorization_Color>0, 0, 0, 0</No_Colorization_Color>
+</SpaceProp>
+</Objects>)xml");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "colour catalog mounts");
+    if (!mounted) return;
+    auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::eaw);
+    expect(static_cast<bool>(loaded), "colour catalog loads");
+    if (!loaded) return;
+    const auto& catalog = loaded.value().catalog;
+    const std::array<float, 3> at{0.0F, 0.0F, 0.0F};
+    const std::vector<Record> records{
+        {"EAWR_COLOUR_PLAIN", at, {}, false, 0},      // 0 owned
+        {"EAWR_COLOUR_PLAIN", at, {}, false, 1},      // 1 neutral
+        {"EAWR_COLOUR_PLAIN", at, {}, false, 2},      // 2 a faction without the tag
+        {"EAWR_COLOUR_OWN", at, {}, false, 0},        // 3 the type's colour, owned
+        {"EAWR_COLOUR_OWN", at, {}, false, 1},        // 4 the type's colour, neutral
+        {"EAWR_COLOUR_INHERITED", at, {}, false, 1},  // 5 a blank variant inherits it
+        {"EAWR_COLOUR_ZERO", at, {}, false, 1},       // 6 all zero names none
+        {"EAWR_COLOUR_OWN", at, {}},                  // 7 no owner
+    };
+    const auto bytes = ted(records);
+    eawr::assets::Source source;
+    source.logical_path = "data/art/maps/eawr_scene_colours.ted";
+    source.stored_size = bytes.size();
+    const auto map = eawr::assets::load_map(bytes, source, eawr::assets::object_type_catalog(catalog));
+    expect(static_cast<bool>(map), "colour TED loads");
+    if (!map) return;
+    const Assets assets;
+    eawr::scene::BuildInput input;
+    input.map = &map.value();
+    input.map_sha256 = "colour-map-sha";
+    input.catalog = &catalog;
+    input.access = assets.access();
+    using Rgb = std::array<std::uint8_t, 3>;
+    const auto check = [&](const std::vector<std::optional<Rgb>>& wanted, const std::string& mode) {
+        const auto scene = eawr::scene::build(input);
+        expect(scene.placements.size() == wanted.size(), mode + ": every record is a placement");
+        for (std::size_t index = 0; index < std::min(scene.placements.size(), wanted.size()); ++index)
+            expect(scene.placements[index].team_colour == wanted[index], mode + ": colour of placement " + std::to_string(index));
+        return scene;
+    };
+    const Rgb type{40, 50, 60}, neutral{250, 251, 252}, bare{1, 2, 3};
+    const auto off = check({Rgb{199, 105, 59}, neutral, bare, type, type, type, neutral, std::nullopt}, "without team colours");
+    input.player_colours = true;
+    const auto on = check({Rgb{200, 10, 20}, neutral, bare, Rgb{200, 10, 20}, type, type, neutral, std::nullopt}, "with team colours");
+    if (off.placements.size() != records.size() || on.placements.size() != records.size()) return;
+    expect(off.placements[0].team_colour_provenance.tag == "No_Colorization_Color"
+               && off.placements[0].team_colour_status == "faction_colour"
+               && on.placements[0].team_colour_provenance.tag == "Color", "the provenance names the tag the mode reads");
+    expect(off.placements[5].team_colour_status == "type_colour"
+               && off.placements[5].team_colour_provenance.source_object_id == "EAWR_COLOUR_OWN",
+           "an inherited type colour names its parent");
+    expect(off.scene_sha256 != on.scene_sha256, "the hash covers the mode's colours");
 }
 
 } // namespace eawr::tests::scene_tests

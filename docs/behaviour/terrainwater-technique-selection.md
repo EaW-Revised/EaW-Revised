@@ -63,15 +63,31 @@ with `W` of 0 or 1; `S` = 0 with `W` = 0.
 | R-17 | Reflection and refraction passes. For family 1, the reflection pass is rendered when the selected technique uses the reflection-semantic texture (t0 and t1). The refraction pass is rendered when it uses the refraction-semantic texture (t0 only). Family 3 (ice) also gets a reflection pass when its technique uses reflection. Both targets are square, size `Water_Render_Target_Resolution` clamped to 256…1024 (EaW `config.meg` and `patch2.meg` GameConstants copies set 512), 32-bit ARGB, with a shared depth surface. If a target cannot be begun, its pass is skipped. |
 | R-18 | When a map loads, an empty name in mini `0x1d`, `0x1e` or `0x1f` loads the engine's generic white texture instead. |
 
+### The water effect on a placed model
+
+A model material can name `TerrainWater` too. One total conversion does: a flat grid of 10,000 units, scaled nine times and
+placed at height 10 on six land maps whose own water stands at height 5.
+
+| Rule | Behaviour | Evidence |
+|---|---|---|
+| R-19 | A model draw does not set the reflection and refraction textures. The effect only notes which textures carry those semantics. The map's water draw sets them itself and clears both afterwards, so they are empty whenever a model draws. | Debug build: effect texture list, water draw set-up and clean-up. |
+| R-20 | A material sets only the effect parameters that carry an artist name annotation. `TerrainWater` has none, in the original's files or in that mod's copy, so a model gives it no texture, colour or scale of its own. | Debug build: material parameter list. Data: compiled effects. |
+| R-21 | The effect names a render phase the engine does not know, and the default applies: a model with it is drawn with the ordinary opaque surfaces, before the map's water, and writes depth. | Debug build: phase names and phase loop. Data. |
+| R-22 | **Unverified.** Expected result with `t0`: the colour is the sky cube times the sum of refraction and reflection. Both read black when empty (UMT-03), so the surface is black. Its alpha is the vertex alpha, 1 in that model. That makes the plane an opaque black sheet, changed only by distance fog. | Derived from R-19 to R-21 and the compiled program. Doubtful: on the one map measured, 99.9 percent of the ground lies below height 10, so the sheet would hide the whole map, which its author would have noticed. |
+
+With `t1` or `t2` the same sheet would show a flat water colour or the base texture instead, as far as the map's water draw left its
+values on the shared effect. That was not worked out further.
+
+Project policy until a capture decides (G-13): no water adapter for models. The surface is left out and named in the load report, so
+the ground and the map's own water show.
+
 ### Authored water minis (not selection inputs)
 
-These minis never change which technique is selected. They are listed so terrain, water, sky and nebula rendering does not
-need to reopen them. `0x15` is stored next to the family field, but none of the selection
-or draw paths above read it (G-07). `0x16` is the family (R-12). `0x1d`, `0x1e` and `0x1f`
-are the bump, base and third texture names (R-16, R-18). `0x1a` is the water RGB colour
-and `0x20` its alpha. `0x17` splits that colour between the t0 reflect and refract
-colours. `0x18` and `0x19` scale reflection and refraction distortion (each × 0.02).
-`0x21` yields a stored value and a derived inverse value; `0x22` is stored.
+These minis never change which technique is selected. `0x15` is the height of the plane and `0x16` the family (R-12).
+`0x1d`, `0x1e` and `0x1f` are the first, second and third texture names (R-16, R-18). `0x1a` is the water RGB colour.
+`0x17` splits that colour between the t0 reflect and refract colours; `0x20` is the opacity of t1 and t2 and t0 does not
+use it. `0x18` and `0x19` scale reflection and refraction distortion (each × 0.02). `0x21` and `0x22` are the fade depth
+and the edge opacity of the soft shore. What each step does with them is in [land-water-draw.md](land-water-draw.md).
 
 ## Truth table: `F` = 1 (TerrainWater)
 
@@ -224,13 +240,14 @@ selections R-01…R-14 predict. They were **not** observed at runtime (G-08).
 | --- | --- |
 | G-01 | What the water draw does when no technique qualified (R-10). |
 | G-02 | Draw behaviour for family 0 and out-of-range family values. |
-| G-03 | The precise texture operations and visual result of each retail program remain unverified. Retail compiled sampler tables and texture-state references already identify the sampled resource sets in R-16/R-17; the FoC source agrees. A positional comparison of the unequal-length base and patch effect files finds 2,508 differences in their shared byte range, with 12 additional patch bytes. |
+| G-03 | Closed: the arithmetic of t0, t1 and t2 is described in [land-water-draw.md](land-water-draw.md). The patch copy of the effect differs from the base copy in 2,508 bytes of the shared range and has 12 more; only the expansion's effective copy was decoded. |
 | G-04 | What the reflection/refraction slot samples when a target could not be begun. |
 | G-05 | In land mode, if the 128-pixel scene sky-cube target exists but its surface is unavailable for a frame, a water-detail request of at least 1 can result even when the applied level was 0. This could change the selected technique after a device reset; trigger frequency and purpose are unresolved. |
 | G-06 | Outside the traced preset and device-create/reset paths, a water-2 request on PS 1.3/1.4 may remain at 2; requests above water detail 2 also have no established outcome. |
-| G-07 | What mini `0x15` means. |
+| G-07 | Closed: `0x15` is the height of the plane (LWD-01). |
 | G-08 | No runtime draw has confirmed any row. |
-| G-09 | When water detail is exactly 2 and the family is water, the reflection pass uses an additional setup variant. What that changes is unresolved. |
+| G-09 | Closed: the picture starts white and the sky domes are hidden (LWD-18). |
 | G-10 | `t1` selected while applied `W` = 2 (a validation fallback, or the one-frame coupling lag). Its Bump0 slot is empty if no derived du/dv texture exists, or holds a stale one retained from an earlier `W` = 1 period. |
 | G-11 | The XML uses `Based_On` for several presets, but its inheritance behaviour in the retail loader has not been traced. |
+| G-13 | What the original shows for the water effect on a placed model (R-22). One capture of such a land map settles it. An adapter that is not NVIDIA may read an empty texture differently (UMT-03). |
 | G-12 | On the traced preset path, a water-2 request on PS 1.3/1.4 without `V8U8` settles at water 1, yet no supported du/dv format is available. The t1 image and any late fallback are unobserved. |

@@ -184,7 +184,9 @@ void EawrLanLobby::build_staging_rows(Impl& impl, Resources& resources, const La
                 : room->notice->reason == net::LobbyReason::host_closed ? "TEXT_HOST_LEFT_GAME" : "";
             if (!lan_notice_in_chat(*room->notice, room->chat)) note_chat(model::ChatKind::error, *key ? key : impl.room_notice);
         }
-        if (auto* ready = EAWR_CONTROL(EawrUiButton, "IDC_LOAD_GAME")) {
+        if (auto* ready = EAWR_CONTROL(EawrUiButton, "IDC_LOAD_GAME"); ready && impl.host) {
+            // The host's own Accept, only in a room type that asks the host for one.
+            ready->set_visible(!net::lobby_ready_rules(net::lobby_game_mode(room->snapshot.game)).host_always_ready);
             ready->set_text(resolved(resources.text, room->local_ready ? "TEXT_BUTTON_CANCEL" : "TEXT_BUTTON_ACCEPT"));
             ready->set_disabled(!room->ready_enabled);
             ready->set_tooltip_text(text(room->ready_reason));
@@ -577,7 +579,8 @@ void EawrLanLobby::refresh_staging_start(Impl& impl, Resources& resources, const
         const bool cancelling = room && impl.host && room->start_preparing;
         const bool enabled = cancelling ? true : room ? (impl.host ? room->start_enabled : room->ready_enabled)
             : impl.host ? (view.start_enabled && model::host_start_enabled(rows, impl.human_owners.size())) : view.accept_enabled;
-        if (room && !impl.host) start->set_text(resolved(resources.text, room->local_ready ? "TEXT_BUTTON_CANCEL" : "TEXT_BUTTON_ACCEPT"));
+        // A guest with the saved game restored has nothing to accept or take back: the greyed button keeps its Accept caption.
+        if (room && !impl.host) start->set_text(resolved(resources.text, room->local_ready && !room->saved_game_restored ? "TEXT_BUTTON_CANCEL" : "TEXT_BUTTON_ACCEPT"));
         if (cancelling) {
             if (impl.start_original_caption.empty()) impl.start_original_caption = utf8(start->get_text());
             start->set_text(resolved(resources.text, "TEXT_BUTTON_CANCEL"));
@@ -1136,8 +1139,10 @@ bool EawrLanLobby::condition(const std::string& wanted) const {
     if (key == "room_player") {
         const auto room = match_->lobby_state(); return room && std::any_of(room->snapshot.seats.begin(), room->snapshot.seats.end(), [&](const auto& seat) { return seat.selection.name == value; });
     }
-    if (key == "unready") {
-        const auto room = match_->lobby_state(); return room && std::none_of(room->snapshot.seats.begin(), room->snapshot.seats.end(), [](const auto& seat) { return seat.ready; });
+    if (key == "unready") { // nobody who has to accept has done so; a campaign host is always ready (#8887)
+        const auto room = match_->lobby_state(); if (!room) return false;
+        const bool host_counts = !net::lobby_ready_rules(net::lobby_game_mode(room->snapshot.game)).host_always_ready;
+        return std::none_of(room->snapshot.seats.begin(), room->snapshot.seats.end(), [&](const auto& seat) { return seat.ready && (host_counts || seat.peer != room->snapshot.host); });
     }
     if (key == "notall") {
         const auto room = match_->lobby_state(); return room && std::any_of(room->snapshot.seats.begin(), room->snapshot.seats.end(), [](const auto& seat) { return !seat.ready; });

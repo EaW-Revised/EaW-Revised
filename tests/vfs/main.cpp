@@ -303,6 +303,41 @@ void vfs_mod_chain() {
         "chain roots: a drive-letter chain names its layers in order");
 }
 
+// #12475: a mod's data folder counts in any spelling, as in mod discovery; a case-sensitive disk showed the difference.
+void vfs_mod_data_spelling() {
+    using namespace eawr::vfs;
+    TempTree tree;
+    const auto game = tree.root / "game" / "Data";
+    write_text(game / "Xml/Order.xml", "game");
+    const auto supplied = [&](const std::filesystem::path& mod) {
+        auto roots = mod_chain_roots(mod);
+        roots.emplace_back("expansion", game);
+        std::vector<MountSpec> specs;
+        for (const auto& [id, folder] : roots) specs.push_back({id, folder, "data", {}});
+        auto files = Vfs::mount(specs);
+        if (!files) return std::string("no mount");
+        auto order = files.value().open("data/xml/order.xml");
+        return order ? bytes_as_string(order.value()) : std::string("no file");
+    };
+    for (const std::string spelling : {"Data", "data", "DATA", "dAtA"}) {
+        const auto mod = tree.root / ("mod-" + spelling);
+        write_text(mod / spelling / "Xml/Order.xml", "mod");
+        expect(supplied(mod) == "mod", ("a mod folder named " + spelling + " wins over the game's files").c_str());
+        std::error_code error;
+        expect(std::filesystem::equivalent(mod_data_root(mod), mod / spelling, error),
+            ("the data root of a mod is its folder named " + spelling).c_str());
+    }
+    // The exact spelling is written last, so it also holds where both names are one folder.
+    const auto both = tree.root / "mod-both";
+    for (const std::string spelling : {"DATA", "data", "Data"}) write_text(both / spelling / "Xml/Order.xml", spelling);
+    expect(supplied(both) == "Data", "the exact spelling wins over the others");
+    const auto file = tree.root / "mod-file";
+    write_text(file / "data", "not a folder");
+    write_text(file / "Xml/Order.xml", "direct");
+    expect(mod_data_root(file) == file && supplied(file) == "direct", "a file named data is not a data folder");
+    expect(mod_data_root(tree.root / "missing") == tree.root / "missing", "a missing mod folder is its own data root");
+}
+
 // The game's order across folders (ML-05/07/08/09), as the retail rig runs showed it.
 void vfs_game_order() {
     using namespace eawr::vfs;
@@ -695,6 +730,18 @@ int main(const int argc, char** argv) {
     expect(!truncated && truncated.error().code == diagnostic_codes::truncated_archive, "truncated archive has stable diagnostic");
     expect(!invalid_index && invalid_index.error().code == diagnostic_codes::archive_index, "bad name index has stable diagnostic");
     expect(!invalid_bounds && invalid_bounds.error().code == diagnostic_codes::archive_bounds, "bad entry bounds have stable diagnostic");
+    for (const auto flags : {std::byte{0xff}, std::byte{0x8f}}) {
+        std::vector<std::byte> newer(64);
+        newer[0] = newer[1] = newer[2] = std::byte{0xff};
+        newer[3] = flags;
+        newer[4] = std::byte{0xa4}; newer[5] = std::byte{0x70}; newer[6] = std::byte{0x7d}; newer[7] = std::byte{0x3f};
+        write_bytes(fixture.root / "newer.meg", newer);
+        const auto refused = probe_meg_archive(fixture.root / "newer.meg", "fixture:newer");
+        expect(!refused && refused.error().code == diagnostic_codes::archive_format
+                && refused.error().message.find("newer.meg") != std::string::npos
+                && refused.error().message.find("repair") == std::string::npos,
+            "a MEG format 2 or 3 archive is named as unsupported, not as damaged");
+    }
 
     const auto manifest_root = fixture.root / "manifest";
     std::filesystem::create_directories(manifest_root / "Audio" / "SFX");
@@ -743,6 +790,15 @@ int main(const int argc, char** argv) {
     auto malformed_manifest = resolve_manifest_mount("fixture", manifest_root);
     expect(!malformed_manifest && malformed_manifest.error().code == diagnostic_codes::manifest_invalid,
            "malformed manifest fails with the stable manifest diagnostic");
+
+    write_text(manifest_root / "MegaFiles.xml",
+               "<Mega_Files><File>../" + std::string(250000, 'x') + ".meg</File></Mega_Files>");
+    auto traversal = resolve_manifest_mount("fixture", manifest_root);
+    expect(!traversal && traversal.error().code == diagnostic_codes::manifest_invalid &&
+               traversal.error().logical_path && traversal.error().logical_path->starts_with("../xxx") &&
+               traversal.error().logical_path->ends_with("...") &&
+               eawr::core::format_diagnostic(traversal.error()).size() < 512,
+           "a rejected manifest path leaves only a short preview in the log");
 
     write_text(manifest_root / "MegaFiles.xml", "<Other><File>WrongRoot.meg</File></Other>");
     auto wrong_root = resolve_manifest_mount("fixture", manifest_root);
@@ -847,6 +903,7 @@ int main(const int argc, char** argv) {
 
     vfs_loose_only_mod();
     vfs_mod_chain();
+    vfs_mod_data_spelling();
     vfs_game_order();
     vfs_steam_patches();
     vfs_shared_files();

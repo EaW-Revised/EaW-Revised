@@ -84,8 +84,8 @@ struct ThemeTexture final {
     std::string slot;
     std::string texture; // as written; empty for none
     TextureOrigin origin{TextureOrigin::missing};
-    assets::AtlasRectangle rectangle; // atlas only, in page pixels
-    bool has_alpha{};                 // atlas only
+    assets::AtlasRectangle rectangle; // atlas, in page pixels, and the size of a submod's own icon
+    bool has_alpha{};                 // atlas and a submod's own icon
     std::string logical_path;         // standalone only
 };
 
@@ -168,7 +168,7 @@ using StandaloneTextures = std::function<std::optional<std::string>(std::string_
 // the same lookup, no EAWR-ASSET-NAME-0001 line and no degradation-ledger entry.
 [[nodiscard]] StandaloneTextures vfs_standalone_textures(const vfs::Vfs& filesystem, bool report_misses = true);
 
-// Exact atlas, standalone exact/retry, then atlas sibling tolerance. Legacy loose-only
+// A submod's own icon (docs/submod-patches.md), exact atlas, standalone exact/retry, then atlas sibling tolerance. Legacy loose-only
 // shell meshes set standalone_first to preserve their full-image source when present.
 // Returns missing when none has it; no diagnostic is recorded.
 [[nodiscard]] ThemeTexture resolve_ui_texture(std::string_view texture, const assets::MegaTexture* atlas,

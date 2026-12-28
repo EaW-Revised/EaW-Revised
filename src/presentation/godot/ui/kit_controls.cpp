@@ -228,6 +228,11 @@ void EawrUiList::apply_skin() {
                                       "font_hovered_selected_color"});
     add_theme_color_override("font_outline_color", outline_colour);
     add_theme_constant_override("outline_size", style.outline ? std::max(1, static_cast<int>(scale)) : 0);
+    if (row_gradients_) { // draw_rows draws the text
+        for (const char* name : {"font_color", "font_hovered_color", "font_selected_color", "font_hovered_selected_color"})
+            add_theme_color_override(name, Color(0, 0, 0, 0));
+        add_theme_constant_override("outline_size", 0);
+    }
     add_theme_constant_override("v_separation", static_cast<int>(std::round(2.0F * scale)));
     add_theme_color_override("guide_color", Color(0, 0, 0, 0));
     end_bulk_theme_override();
@@ -271,6 +276,51 @@ void EawrUiList::_notification(const int what) {
 
 void EawrUiList::_draw() {
     draw_small_frame(*this, Rect2(Vector2(), get_size()), false);
+    draw_rows();
+}
+
+void EawrUiList::set_row_gradients(const bool enabled) {
+    if (row_gradients_ == enabled) return;
+    row_gradients_ = enabled;
+    apply_skin();
+    queue_redraw();
+}
+
+void EawrUiList::set_item_gradient(const int index, const Color& top, const Color& bottom) {
+    PackedColorArray colours;
+    colours.push_back(top);
+    colours.push_back(bottom);
+    set_item_metadata(index, colours);
+    queue_redraw();
+}
+
+PackedColorArray EawrUiList::get_item_gradient(const int index) const {
+    const Variant kept = get_item_metadata(index);
+    return kept.get_type() == Variant::PACKED_COLOR_ARRAY ? static_cast<PackedColorArray>(kept) : PackedColorArray();
+}
+
+void EawrUiList::draw_rows() {
+    std::size_t used = 0;
+    if (row_gradients_) {
+        KitTextStyle style = kit_text_style(*this, "List_Box");
+        style.cell_ascent = style.cell_descent = 0; // the engine's own row placement
+        const auto top = style.top, bottom = style.bottom;
+        const VScrollBar* bar = get_v_scroll_bar();
+        const float scrolled = bar != nullptr ? static_cast<float>(bar->get_value()) : 0.0F;
+        for (int index = 0; index < get_item_count(); ++index) {
+            Rect2 row = get_item_rect(index);
+            row.position.y -= scrolled;
+            if (row.position.y + row.size.y < 0.0F || row.position.y > get_size().y) continue;
+            row.size.x = std::max(row.size.x, get_size().x - row.position.x);
+            const PackedColorArray colours = get_item_gradient(index);
+            style.top = colours.size() == 2 ? colours[0] : top;
+            style.bottom = colours.size() == 2 ? colours[1] : bottom;
+            if (used == rows_.size()) rows_.push_back(std::make_unique<KitText>());
+            rows_[used++]->draw(*this, style, get_item_text(index), row, HORIZONTAL_ALIGNMENT_LEFT, true, false,
+                                piece_scale(*this), 1.0F);
+        }
+    }
+    rows_.resize(used); // a row that is gone frees its text
 }
 
 void EawrUiList::draw_scroll_tab() {

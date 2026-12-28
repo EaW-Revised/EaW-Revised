@@ -65,6 +65,40 @@ int case_galactic_planet_hud_tests() {
         assert((planet_hover_levels(facts, std::nullopt, std::nullopt) == PlanetHoverLevels{}));
     }
     {
+        // GCF-02: every button of the bar that keeps its layers draws its icon at the icon's own size, not only those with a
+        // known name. A mod's clock buttons have a 1 x 1 blank. Cards and queue slots keep their own icon rule.
+        const std::string layer = "<CommandBarComponents>"
+            "<CommandBarComponent Name='b_play_pause'><Type>Button</Type><Swap_Texture>False</Swap_Texture></CommandBarComponent>"
+            "<CommandBarComponent Name='b_droid_help'><Type>Button</Type></CommandBarComponent>"
+            "<CommandBarComponent Name='b_swaps'><Type>Button</Type><Swap_Texture>True</Swap_Texture></CommandBarComponent>"
+            "<CommandBarComponent Name='B_CREATE_17'><Type>Button</Type><Group>Hero Buttons</Group></CommandBarComponent>"
+            "<CommandBarComponent Name='b_Create_x'><Type>Button</Type><Group>Filter_Units</Group><Swap_Texture>False</Swap_Texture></CommandBarComponent>"
+            "<CommandBarComponent Name='b_Create_16'><Type>Button</Type><Group>Filter_Space</Group></CommandBarComponent>"
+            "<CommandBarComponent Name='b_Create_5'><Type>Button</Type></CommandBarComponent>"
+            "<CommandBarComponent Name='b_Create_030'><Type>Button</Type></CommandBarComponent>"
+            "<CommandBarComponent Name='b_Create_18'><Type>Button</Type></CommandBarComponent>"
+            "<CommandBarComponent Name='queue00'><Type>TextButton</Type><Group>Build_Queue</Group></CommandBarComponent>"
+            "<CommandBarComponent Name='queue05'><Type>TextButton</Type><Group>Build_Queue_Land</Group></CommandBarComponent>"
+            "</CommandBarComponents>";
+        eawr::data::ui::CommandBarCatalog catalog;
+        eawr::vfs::AssetRecord record; record.canonical_path = "data/xml/synthetic_layers.xml";
+        std::vector<eawr::core::Diagnostic> diagnostics;
+        assert(eawr::data::ui::parse_command_bar_components(std::as_bytes(std::span(layer.data(), layer.size())),
+            record, catalog, diagnostics));
+        // Only what the bar builds as a card is a card: not a filter, whatever its name (a mod's unit filters are b_Create_26 and
+        // up), not another spelling of the number, not a number past the bar's slots.
+        const auto slots = production_slot_count(catalog, 18);
+        assert(slots == 18);
+        for (const auto* name : {"b_play_pause", "b_droid_help", "b_Create_x", "b_Create_16", "b_Create_5", "b_Create_030", "b_Create_18"})
+            assert(command_layers_keep_size(*catalog.find(name), slots));
+        for (const auto* name : {"b_swaps", "B_CREATE_17", "queue00", "queue05"})
+            assert(!command_layers_keep_size(*catalog.find(name), slots));
+        assert(!command_layers_keep_size(*catalog.find("b_Create_18"), 19)); // a bar with one more slot
+        assert(is_command_filter(*catalog.find("b_Create_x")) && is_command_filter(*catalog.find("b_Create_16")));
+        const auto play = command_layer_rect(1.5F, 1.5F, 36.0F, 37.0F, 1.5F); // the icon over a 1 x 1 blank at shell scale 1.5
+        assert(play.width == 54.0F && play.height == 55.5F && play.x == -26.25F && play.y == -27.0F);
+    }
+    {
         // GHUD-S91: the numbered production slots count whatever group the layer files them under (a mod files the slots past
         // the sixteenth under another group; the original draws them all).
         const std::string layer = "<CommandBarComponents>"
@@ -85,6 +119,9 @@ int case_galactic_planet_hud_tests() {
         assert(production_slot_count(catalog, 3) == 2);  // below the row-count constant only
         assert(production_slot_count(catalog, 0) == 0);
         assert(production_slot_count(eawr::data::ui::CommandBarCatalog{}, 40) == 0);
+        assert(is_production_component(*catalog.find("b_Create_00"), 4) && is_production_component(*catalog.find("b_Create_01"), 4));
+        for (const auto* name : {"b_scroll_left", "b_Create_5", "b_Create_x", "b_Create_41"})
+            assert(!is_production_component(*catalog.find(name), 4));
         // A stock-style shell (16 numbered slots, all in the Structure Buttons group) counts 16; a Remake-style one files slots
         // 16 and up under another group and still counts 40, 20 per row class.
         const auto numbered = [](const std::size_t total, const std::size_t grouped) {
@@ -170,6 +207,21 @@ int case_galactic_planet_hud_tests() {
         assert(missing.code == "EAWR-LOAD-UI-TEXTURE" && missing.object == "i_radar_view.tga"
             && missing.authored_value == "i_radar_view.tga" && missing.action == eawr::core::LoadAction::runtime_degraded
             && missing.phase == eawr::core::LoadPhase::runtime);
+        // #8880: a texture name a mod's command bar authors is reported with the mod's layer, file, line and tag.
+        const std::string mod_bar = "<CommandBarComponents>\n<CommandBarComponent Name='synthetic_scroll'>\n"
+            "<Type>Button</Type>\n<Blank_Texture_Name>other.tga</Blank_Texture_Name>\n"
+            "<Icon_Texture_Name>first.tga Mod_Scroll.tga</Icon_Texture_Name>\n"
+            "</CommandBarComponent>\n</CommandBarComponents>";
+        eawr::vfs::AssetRecord mod_record;
+        mod_record.canonical_path = "data/xml/mod_bar.xml"; mod_record.layer_id = "synthetic_mod";
+        assert(eawr::data::ui::parse_command_bar_components(std::as_bytes(std::span(mod_bar.data(), mod_bar.size())),
+            mod_record, catalog, diagnostics));
+        const auto from_mod = unresolved_ui_texture_note("mod_scroll.TGA", catalog);
+        assert(from_mod.layer.mod_id == "synthetic_mod" && from_mod.file == "data/xml/mod_bar.xml" && from_mod.line == 5
+            && from_mod.tag == "Icon_Texture_Name" && from_mod.object == "mod_scroll.TGA" && from_mod.code == missing.code);
+        assert(unresolved_ui_texture_note("i_radar_view.tga", catalog) == missing); // no component lists it
+        assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "b_Create_00").layer.mod_id == "stock");
+        assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "SYNTHETIC_scroll").layer.mod_id == "synthetic_mod");
         assert(catalog.find("b_Create_00") && catalog.find("b_Create_00")->in_group("Structure Buttons"));
     }
     {
@@ -257,6 +309,42 @@ int case_galactic_planet_hud_tests() {
         assert(command_button_geometry(help, {2, 3}, 35, 20, 1.0F, true).mesh.front() == (std::array<float, 2>{0, 0}));
         const std::array<std::array<float, 2>, 3> flat{{{0, 0}, {1, 1}, {2, 2}}};
         assert(!triangle_list_contains(flat, 1, 1));
+    }
+    {
+        // HCB-66 (#11433): a mod's round radar takes its disc, not the corners of its rectangle where the buttons around
+        // the rim sit; a square one (stock) keeps every corner, and an anchor without a mesh its rectangle.
+        using eawr::presentation::ui::triangle_list_contains;
+        const auto corner = [](float x, float y) { return eawr::data::ui::ShellVertex{{x, y, 1.0F}, {}}; };
+        eawr::data::ui::ShellAnchor round;
+        round.rect = {80, 30, 200, 200};
+        const std::array<std::array<float, 2>, 8> rim{{{140, 30}, {220, 30}, {280, 90}, {280, 170}, {220, 230}, {140, 230}, {80, 170}, {80, 90}}};
+        for (std::size_t i = 0; i < rim.size(); ++i) {
+            const auto& next = rim[(i + 1) % rim.size()];
+            round.triangles.push_back({{corner(180, 130), corner(rim[i][0], rim[i][1]), corner(next[0], next[1])}, {}});
+        }
+        const auto disc = eawr::viewer::galactic::radar_hit_mesh(round);
+        assert(disc.size() == 24);
+        assert(triangle_list_contains(disc, 0.5F, 0.5F) && triangle_list_contains(disc, 0.75F, 0.25F) && triangle_list_contains(disc, 0.02F, 0.5F));
+        assert(!triangle_list_contains(disc, 0.96F, 0.04F) && !triangle_list_contains(disc, 0.04F, 0.96F));
+        eawr::data::ui::ShellAnchor square;
+        square.rect = {10, 10, 100, 50};
+        square.triangles.push_back({{corner(10, 10), corner(110, 10), corner(110, 60)}, {}});
+        square.triangles.push_back({{corner(10, 10), corner(110, 60), corner(10, 60)}, {}});
+        const auto whole = eawr::viewer::galactic::radar_hit_mesh(square);
+        assert(triangle_list_contains(whole, 0.01F, 0.99F) && triangle_list_contains(whole, 0.99F, 0.01F));
+        // Shell y points up, the control's y down: a mesh that fills only the upper half of its rectangle takes the top.
+        eawr::data::ui::ShellAnchor top;
+        top.rect = {10, 10, 100, 50};
+        top.triangles.push_back({{corner(10, 35), corner(110, 35), corner(110, 60)}, {}});
+        top.triangles.push_back({{corner(10, 35), corner(110, 60), corner(10, 60)}, {}});
+        auto upper = eawr::viewer::galactic::radar_hit_mesh(top);
+        assert(triangle_list_contains(upper, 0.5F, 0.1F) && triangle_list_contains(upper, 0.05F, 0.4F));
+        assert(!triangle_list_contains(upper, 0.5F, 0.9F) && !triangle_list_contains(upper, 0.05F, 0.6F));
+        // The same mesh without the turn answers the other way round, so these points do tell the two ends apart.
+        for (auto& vertex : upper) vertex[1] = 1.0F - vertex[1];
+        assert(!triangle_list_contains(upper, 0.5F, 0.1F) && triangle_list_contains(upper, 0.5F, 0.9F));
+        square.triangles.clear();
+        assert(eawr::viewer::galactic::radar_hit_mesh(square).empty());
     }
     {
         // #5490: a tab that authors Selected_Texture_Name stays drawn when selected; stock composite tabs hide.
@@ -679,8 +767,8 @@ int case_galactic_planet_hud_tests() {
     const auto view = planet_hud_view(&facts, false, 3, 2);
     assert(view.selected == 7 && view.income == "$ 13");
     assert(!view.ground_enabled && view.space_tab && view.accepts_queue);
-    // #6937: the chosen panel is the view's tab with nothing selected (and for a planet that has no ground panel the space
-    // panel shows without the choice being rewritten), so selecting a planet again opens the panel last chosen.
+    // #6937: the chosen panel is the view's tab with nothing selected, so selecting a planet again opens the panel
+    // last chosen. What a planet without a surface does to the choice is ProductionTabs' (below).
     assert(planet_hud_view(nullptr, true, 3, 2).space_tab && !planet_hud_view(nullptr, false, 3, 2).space_tab);
     {
         auto fogged = facts;
@@ -690,6 +778,40 @@ int case_galactic_planet_hud_tests() {
         landable.surface_accessible = true;
         assert(planet_hud_view(&landable, true, 3, 2).space_tab && !planet_hud_view(&landable, false, 3, 2).space_tab);
         assert(planet_hud_view(&landable, false, 3, 2).ground_enabled && !planet_hud_view(&landable, false, 3, 2).space_tab);
+    }
+    {
+        // WGUI-34: the tabs are one lasting choice. A campaign opens on the ground tab.
+        auto landable = facts;
+        landable.surface_accessible = true;
+        ProductionTabs tabs;
+        tabs.show(&landable);
+        assert(!tabs.space() && tabs.ground_enabled());
+        tabs.press_space();
+        tabs.show(nullptr);
+        tabs.show(&landable);
+        assert(tabs.space() && tabs.ground_enabled()); // the choice stays for the next planet
+        assert(tabs.press_ground() && !tabs.space());
+        // A planet without a surface presses the space tab: it stays on for the next planet, until the ground tab is pressed.
+        tabs.show(&facts);
+        assert(tabs.space() && !tabs.ground_enabled());
+        assert(!tabs.press_ground() && tabs.space());
+        tabs.show(&landable);
+        assert(tabs.space() && tabs.ground_enabled());
+        assert(tabs.press_ground() && !tabs.space());
+        // With no planet the ground tab keeps the state the last planet left it in, so it can still be chosen.
+        tabs.press_space();
+        tabs.show(nullptr);
+        assert(tabs.ground_enabled() && tabs.press_ground() && !tabs.space());
+        tabs.show(&facts);
+        tabs.show(nullptr);
+        assert(tabs.space() && !tabs.ground_enabled());
+        // Nothing is known of an undiscovered planet: it changes neither tab.
+        ProductionTabs fresh;
+        assert(fresh.ground_enabled() && !fresh.space());
+        auto fogged = facts;
+        fogged.discovered = false;
+        fresh.show(&fogged);
+        assert(fresh.ground_enabled() && !fresh.space());
     }
     assert(view.queues.size() == 5);
     assert(view.queues[0].icon == "fallback" && view.queues[0].percent == 45);

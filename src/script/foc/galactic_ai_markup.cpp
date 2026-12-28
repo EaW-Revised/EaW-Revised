@@ -104,6 +104,7 @@ std::shared_ptr<const GalacticMarkupState> GalacticMarkup::snapshot() const {
     return snapshot_;
 }
 std::uint64_t GalacticMarkup::revision() const noexcept { std::scoped_lock lock(mutex_); return revision_; }
+bool GalacticMarkup::private_query() const noexcept { return query_owner == this && query_state; }
 core::Result<void> GalacticMarkup::validate(const GalacticMarkupState& input) const {
     std::scoped_lock lock(mutex_);
     if (!input.next_handle) return invalid<void>("invalid markup handle frontier");

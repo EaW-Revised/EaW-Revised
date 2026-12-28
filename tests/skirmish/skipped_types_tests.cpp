@@ -216,6 +216,33 @@ int main() {
         }
     }
 
+    // #8925: a replay derives its skipped types from the tables alone and must agree with the live load of the same hostile
+    // content. Every value below made a type disappear before the unit-type policy (SKP); both sides now keep all of them.
+    eawr::units::UnitTables hostile;
+    eawr::units::Projectile stun;
+    stun.id = "Hostile_Projectile";
+    stun.max_speed = Fixed::from_raw(10 * Fixed::scale);
+    stun.ion_stun = true;
+    hostile.projectiles.push_back(stun);
+    eawr::units::UnitType hostile_ship = bad;
+    hostile_ship.id = "Hostile_Ship";
+    eawr::units::Hardpoint far_hardpoint;
+    far_hardpoint.id = "Hostile_Hardpoint";
+    far_hardpoint.weapon.emplace();
+    far_hardpoint.weapon->projectile_index = 0;
+    far_hardpoint.attachment.position = eawr::sim::math::Vec3{Fixed::from_raw(300000 * Fixed::scale), {}, {}};
+    hostile_ship.hardpoints.push_back(far_hardpoint);
+    hostile_ship.abilities.push_back(ability);
+    hostile.units.push_back(hostile_ship);
+    check(!eawr::skirmish::session_content(hostile), "#8925: a strict load refuses the hostile content");
+    std::vector<eawr::core::Diagnostic> live;
+    check(static_cast<bool>(eawr::skirmish::session_content(hostile, {}, {}, eawr::units::ContentErrors::skip_object, &live))
+            && !live.empty(),
+        "#8925: a lenient load keeps the hostile content and names what it degraded");
+    check(eawr::skirmish::skipped_type_ids(live) == eawr::skirmish::skipped_type_ids_of(hostile)
+            && eawr::skirmish::skipped_type_ids_of(hostile).empty(),
+        "#8925: the live and the replay-side skipped types agree, and no type is skipped");
+
     // AG-12: authored powers can exceed fixed storage and the consumer's supported
     // rating range without rejecting the content or ending a match.
     eawr::units::UnitTables arithmetic_tables;

@@ -58,3 +58,4 @@ set_tests_properties(galactic_coop_native_ai_restore_live_stock PROPERTIES LABEL
 
 eawr_add_game_data_test(NAME galactic_story_without_ai_stock COMMAND galactic_live_campaign_setup_tests --story-without-ai)
 add_test(NAME galactic_start_owner_order COMMAND galactic_live_campaign_setup_tests --start-owner-order)
+add_test(NAME galactic_build_tab_notes COMMAND galactic_live_campaign_setup_tests --build-tab-notes)

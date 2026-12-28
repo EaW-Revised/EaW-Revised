@@ -3,6 +3,7 @@
 #include "interface_switch.hpp"
 #include "key_map_input.hpp"
 #include "settings_store.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 
 #include "eawr/presentation/live/land_minimap_input.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
@@ -80,12 +81,28 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
     if (live.view_only()) {
         if (ping_input(event, space)) return true;
         if (const auto* pressed_key = Object::cast_to<InputEventKey>(event.ptr())) {
-            if (!pressed_key->is_pressed() || pressed_key->is_echo() || camera_holds(*pressed_key)) return false;
+            if (!pressed_key->is_pressed() || pressed_key->is_echo()) return false;
             const Key code = pressed_key->get_physical_keycode() != KEY_NONE ? pressed_key->get_physical_keycode()
                                                                               : pressed_key->get_keycode();
-            const bool taken = key(static_cast<std::int64_t>(code), modifiers_of(*pressed_key), live, space);
+            const auto modifiers = modifiers_of(*pressed_key);
+            if (beacon_gate_.armed && code == KEY_ESCAPE) { beacon_gate_.cancel(); return true; }
+            if (camera_holds(*pressed_key)) return false;
+            // #9382: a spectator's ping is a presentation message to the other spectators, never an order.
+            const auto command = ui::battle_key(key_settings(), {modifiers.ctrl, modifiers.shift, modifiers.alt, key_map_name(code)});
+            if (command && command->action == ui::BattleKeyAction::place_beacon) return beacon_click(live);
+            const bool taken = key(static_cast<std::int64_t>(code), modifiers, live, space);
             if (taken) ++events_;
             return taken;
+        }
+        if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr()); button && beacon_gate_.armed) {
+            if (button->get_button_index() == MOUSE_BUTTON_RIGHT && button->is_pressed()) { beacon_gate_.cancel(); return true; }
+            if (button->get_button_index() == MOUSE_BUTTON_LEFT) {
+                if (!button->is_pressed()) {
+                    const auto point = button->get_position();
+                    left_release({static_cast<float>(point.x), static_cast<float>(point.y)}, {}, live);
+                }
+                return true;
+            }
         }
         if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
             pointer_ = {static_cast<float>(motion->get_position().x), static_cast<float>(motion->get_position().y)};
@@ -363,6 +380,15 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         const auto pick = ray(at[0], at[1]);
         const auto point = pick ? ground_point(*pick) : std::nullopt;
         if (!point) return;
+        if (live.view_only()) {
+            beacon_gate_.placed();
+            if (const auto hub = net::ActiveMatchChat::current()) {
+                const net::MatchPingPayload ping{net::MatchPingTarget::battle_spectator, 0,
+                                                 {(*point)[0], (*point)[1], (*point)[2]}};
+                static_cast<void>(hub->submit_ping(ping));
+            }
+            return;
+        }
         const auto x = scene::fixed_from_binary32((*point)[0]);
         const auto y = scene::fixed_from_binary32((*point)[1]);
         if (!x || !y) return;
@@ -375,6 +401,11 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         }
         beacon_gate_.placed();
         if (live.place_beacon({x.value(), y.value(), height})) {
+            if (auto hub = net::ActiveMatchChat::current()) {
+                const net::MatchPingPayload attribution{net::MatchPingTarget::battle_attribution, 0,
+                                                        {(*point)[0], (*point)[1], 0.0F}};
+                static_cast<void>(hub->submit_ping(attribution));
+            }
             ++orders_;
             note("beacon placement tick " + std::to_string(live.order_tick()));
         } else { ++refused_; negative_feedback(); }
@@ -477,8 +508,11 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
     }
     if (ability_target_) {
         const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
-        // AB-09 / WAD-38: area abilities accept a world point, including empty space.
-        if ((live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
+        const auto name = ui::ability_name(ability_target_->ability);
+        const bool land_point = name == "PROXIMITY_MINES"
+            || name == "RADIOACTIVE_CONTAMINATE";
+        // CBA-09 / WAD-38: area abilities accept a world point, including empty space.
+        if (land_point || (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
             || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::fow_reveal_ping || kind == sim::tactical::AbilityKind::barrage
             || kind == sim::tactical::AbilityKind::buzz_droids || kind == sim::tactical::AbilityKind::corrupt_systems) {
             const auto point = ability_point(at, live);
@@ -496,7 +530,7 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
             acknowledge(Acknowledgement::Kind::attack);
             return;
         }
-        // #561 (AB-11): the click aims the waiting targeted ability; the selection stays.
+        // #561 (CBA-11): the click aims the waiting targeted ability; the selection stays.
         const auto unit = std::find_if(units_.begin(), units_.end(),
             [&](const ui::BattleUnit& candidate) {
                 return hit_reticle ? matches_reticle(candidate, hit_reticle->selection, hit_reticle->entity)
@@ -518,7 +552,7 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
             return;
         }
         if (!ability_filter_admits(aimed, live)) {
-            // #7186: the ability's authored target filter refuses this contact (WHE-14); same refusal as a non-enemy.
+            // #7186, CU-09: the ability's own target gates refuse this contact; same refusal as a non-enemy.
             negative_feedback();
             cancel_ability_target("target filtered");
             return;
@@ -611,7 +645,7 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
         }
         return;
     }
-    // #561 (AB-11): a right click cancels a waiting targeted ability and orders nothing.
+    // #561 (CBA-11): a right click cancels a waiting targeted ability and orders nothing.
     if (ability_target_) {
         cancel_ability_target("right click");
         return;
@@ -933,7 +967,7 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         cancel_special_target("escape");
         return true;
     }
-    // #561 (AB-11): Esc cancels a waiting targeted ability.
+    // #561 (CBA-11): Esc cancels a waiting targeted ability.
     if (ability_target_ && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
         cancel_ability_target("escape");
         return true;
@@ -944,7 +978,7 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
     const ui::KeyChord chord{modifiers.ctrl, modifiers.shift, modifiers.alt, key_map_name(code)};
     const auto command = ui::battle_key(settings, chord);
     using Action = ui::BattleKeyAction;
-    // #454 AB-10: an ability key presses the selection's buttons of that ability; a key no shown button takes goes on to
+    // #454 CBA-10: an ability key presses the selection's buttons of that ability; a key no shown button takes goes on to
     // the other bindings. KM-S5 (PR 3, a shared chord is allowed, KM-I6): when a command and an ability row share the chord
     // the lower index answers, so the ability goes first only when its row comes before the command's.
     const ui::KeyMapCommand* ability_row = ui::ability_hotkey_row(settings, chord);

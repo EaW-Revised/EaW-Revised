@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bookkeeping_trace.hpp"
+#include "hud_trace.hpp"
 
 #include <cstdint>
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <godot_cpp/variant/rid.hpp>
 #include "battle_audio_trace.hpp"
 #include "particle_adapter.hpp"
+#include "eawr/presentation/godot/translation_trace.hpp"
 #include "eawr/presentation/skin_pose_profile.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -92,6 +94,9 @@ public:
         std::size_t hangar_warm_slots{};    // slots (recipes and copies) that pass made this frame
         double hud_ms{};
         double minimap_prepare_ms{}, minimap_sync_ms{}; // HUD substeps before and after the particle join
+        hud_trace::Laps hud_laps{};
+        TranslationCounters translation{};
+        std::size_t hud_hidden_panel_syncs{}; // hand-offs to panels of the command shell while the shell is hidden
         double audio_ms{};
         std::array<double, audio_trace::lap_count> audio_laps{};
         std::array<std::uint64_t, audio_trace::count_count> audio_counts{};
@@ -213,6 +218,7 @@ private:
     std::ofstream movers_output_;
     std::string path_;
     godot::RID viewport_;
+    TranslationCounters previous_translation_{};
     std::uint64_t frames_{};
     std::array<double, 5> pipeline_compiles_{}; // The engine's cumulative counters at the previous row.
     using Clock = std::chrono::steady_clock;

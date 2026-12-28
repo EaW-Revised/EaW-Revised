@@ -147,18 +147,19 @@ void GalacticMode::State::update_hero_map_bar() {
     const auto placement = presentation::ui::hero_frame_placement(space, hero_map_frame, 46.9, 29.9, false);
     const presentation::ui::HeroStripBounds bounds{(space.safe_left + space.safe_width / 2.0) * space.scale,
                                                   space.height * 0.45 * space.scale};
-    const auto layout = presentation::ui::hero_strip_layout(hero_map_frame, placement, hero_map_entries.size(), bounds,
-                                                           50.0 * placement.scale);
+    presentation::ui::hero_strip_layout(hero_map_frame, placement, hero_map_entries.size(), bounds, 50.0 * placement.scale,
+                                        hero_map_layout);
     if (hero_map_art) hero_map_art->show(&hero_map_frame, presentation::ui::hero_frame_variant(hero_map_frame, hero_map_entries.size()), placement);
-    const auto& authored = hero_map_frame.slots.front().button;
     for (std::size_t index = 0; index < hero_map_entries.size(); ++index) {
         auto* button = hero_map_buttons[index];
-        // The ring texture sized by the slot's authored scale; the portrait is the circle inside it.
-        const auto ring = command_texture(hero_map_frame.slots[std::min(index, hero_map_frame.slots.size() - 1)].button.blank);
+        // The ring texture sized by the slot's authored scale; the portrait is the circle inside it. A hero past the
+        // authored slots takes the last slot's look.
+        const auto& authored = hero_map_frame.slots[std::min(index, hero_map_frame.slots.size() - 1)].button;
+        const auto ring = command_texture(authored.blank);
         const float texels = ring.is_valid() ? static_cast<float>(ring->get_width()) : 48.0F;
         const float diameter = texels * authored.scale * static_cast<float>(placement.scale);
         const float scale = static_cast<float>(space.scale);
-        const auto centre = layout.centres[index];
+        const auto centre = hero_map_layout.centres[index];
         button->set_position(Vector2(static_cast<float>(centre.x) - diameter / 2.0F, static_cast<float>(centre.y) - diameter / 2.0F));
         button->set_size(Vector2(diameter, diameter));
         button->set_hit_rect(Rect2(0, 0, diameter, diameter));

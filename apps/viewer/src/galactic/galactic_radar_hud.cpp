@@ -104,6 +104,7 @@ bool GalacticMode::State::build_radar_hud() {
         if (anchors.find(name) && command_catalog.find(name)) {
             auto* radar = memnew(EawrGalacticRadar); parent->add_child(radar); radar->set_name(name);
             radar_controls[index] = radar;
+            radar->set_hit_mesh(galactic_view::radar_hit_mesh(*anchors.find(name)));
             radar->set_actions([this](auto point, float width, float height) {
                 return request_radar_position(point, width, height);
             }, [this](bool inward) {
@@ -164,8 +165,8 @@ bool GalacticMode::State::build_radar_hud() {
             mask->set_hit_test([this, mask](double x, double y) {
                 if (!fleet_organize->is_visible_in_tree() || !fleet_organize->hit(x, y)) return false;
                 const auto point = mask->get_global_transform().xform(Vector2(static_cast<float>(x), static_cast<float>(y)));
-                for (const auto* control : {static_cast<const Control*>(radar_controls[0]),
-                         static_cast<const Control*>(radar_zoom_buttons[0]),
+                if (const auto* radar = radar_controls[0]; radar && radar->is_visible_in_tree() && radar->covers(point)) return false;
+                for (const auto* control : {static_cast<const Control*>(radar_zoom_buttons[0]),
                          static_cast<const Control*>(planet_finder_button)}) {
                     if (control && control->is_visible_in_tree() && control->get_global_rect().has_point(point)) return false;
                 }
@@ -181,10 +182,10 @@ bool GalacticMode::State::build_radar_hud() {
 // quantity feeds each capacity number and the captions' text keys are name matches, not captured behaviour (see
 // docs/behaviour/walks/gc-planetary-view-gap.md).
 void GalacticMode::State::build_advanced_map_labels() {
-    auto text = data::ui::load_language_text_database(*filesystem, "english");
+    const auto text = data::ui::shared_language_text_database(*filesystem, "english");
     const auto caption = [&](const char* name, const char* key) {
         if (!text) return;
-        if (const auto* entry = text.value().find(key)) advanced_map_captions[name] = data::ui::to_utf8(entry->value);
+        if (const auto* entry = text.value()->find(key)) advanced_map_captions[name] = data::ui::to_utf8(entry->value);
     };
     caption("unit_cap_text", "TEXT_UNIT_CAP");
     caption("building_cap_text", "TEXT_BUILDING_CAP");
@@ -619,7 +620,8 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
             const auto fs = filesystem;
             advanced_map_preview_load = std::async(std::launch::async, [fs, name = advanced_map_preview_name] {
                 PreviewLoadResult result{name, {}};
-                if (const auto path = presentation::ui::vfs_standalone_textures(*fs)(name))
+                // Quiet (#8880): the name is the planet's map file, and no authored tag promises a picture of it.
+                if (const auto path = presentation::ui::vfs_standalone_textures(*fs, false)(name))
                     if (auto loaded = assets::load_texture(*fs, *path)) result.texture = std::move(loaded).value();
                 return result;
             });

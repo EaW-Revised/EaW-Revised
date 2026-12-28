@@ -5,11 +5,14 @@
 #include "eawr/assets/geometry_stripped.hpp"
 
 #include "renderer_internal.hpp"
+#include "shader_parameter_list.hpp"
 #include "lighting_propagation.hpp"
 #include "distance_fog_source.hpp"
+#include "cloud_layer_source.hpp"
 #include <cstring>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include "texture_budget.hpp"
+#include "device_memory_probe.hpp"
 #include "particle_culling.hpp"
 #include "global_shadow_quality.hpp"
 
@@ -70,8 +73,10 @@ void apply_directional_shadow_settings(RenderingServer& rendering, const GodotRe
 }
 
 CachedShader::~CachedShader() {
-    if (auto* rendering = RenderingServer::get_singleton(); rendering && shader.is_valid())
+    if (auto* rendering = RenderingServer::get_singleton(); rendering && shader.is_valid()) {
+        forget_shader_parameter_list(shader);
         render_churn::free_rid(*rendering, shader, render_churn::Owner::model_resource);
+    }
 }
 
 GodotShaderCache::GodotShaderCache() : impl_(std::make_unique<Impl>()) {}
@@ -98,10 +103,64 @@ void ensure_distance_fog_globals(RenderingServer& rendering) {
     }();
 }
 
+// The fogs of the renderers that draw a scene, and the values last written (the engine cannot be asked for them outside the
+// editor). A renderer that adds its instances to another one's scene (the waypoint, highlight and compass helpers of a
+// running battle) has no fog of its own and changes nothing here. Main thread only, as every renderer call.
+lighting::SceneFogs scene_fogs;
+lighting::FogGlobals written_distance_fog;
+
+void write_distance_fog(RenderingServer& rendering) {
+    const lighting::FogGlobals globals = scene_fogs.drawn();
+    if (globals == written_distance_fog) return;
+    written_distance_fog = globals;
+    rendering.global_shader_parameter_set(StringName(std::string(distance_fog_source::vals_name).c_str()),
+        Vector2(globals.vals.x, globals.vals.y));
+    rendering.global_shader_parameter_set(StringName(std::string(distance_fog_source::color_name).c_str()),
+        Vector3(globals.color[0], globals.color[1], globals.color[2]));
+    rendering.global_shader_parameter_set(StringName(std::string(distance_fog_source::enabled_name).c_str()), globals.enabled);
+}
+
+// The shared cloud layer values (cloud_layer_source.hpp), added once per process like the fog's: the terrain shader declares
+// them on every land map.
+void ensure_cloud_layer_globals(RenderingServer& rendering) {
+    [[maybe_unused]] static const bool added = [&rendering] {
+        rendering.global_shader_parameter_add(StringName(std::string(cloud_layer_source::texture_name).c_str()),
+            RenderingServer::GLOBAL_VAR_TYPE_SAMPLER2D, RID());
+        rendering.global_shader_parameter_add(StringName(std::string(cloud_layer_source::u_name).c_str()),
+            RenderingServer::GLOBAL_VAR_TYPE_VEC4, Vector4());
+        rendering.global_shader_parameter_add(StringName(std::string(cloud_layer_source::v_name).c_str()),
+            RenderingServer::GLOBAL_VAR_TYPE_VEC4, Vector4());
+        return true;
+    }();
+}
+
+// The cloud layers of the scenes that are alive; the last one is drawn. A scene takes its layer along when it goes, and a
+// renderer without a layer (the helpers of a running battle) is not in the list. Main thread only, as every renderer call.
+struct SceneCloud final {
+    const void* scene{};
+    RID texture;
+    lighting::CloudCoordinates coordinates;
+};
+std::vector<SceneCloud> scene_clouds;
+
+void write_cloud_coordinates(RenderingServer& rendering, const lighting::CloudCoordinates& at) {
+    rendering.global_shader_parameter_set(StringName(std::string(cloud_layer_source::u_name).c_str()),
+        Vector4(at.u[0], at.u[1], at.u[2], at.u[3]));
+    rendering.global_shader_parameter_set(StringName(std::string(cloud_layer_source::v_name).c_str()),
+        Vector4(at.v[0], at.v[1], at.v[2], at.v[3]));
+}
+
+void write_scene_cloud(RenderingServer& rendering) {
+    const SceneCloud drawn = scene_clouds.empty() ? SceneCloud{} : scene_clouds.back();
+    rendering.global_shader_parameter_set(StringName(std::string(cloud_layer_source::texture_name).c_str()), drawn.texture);
+    write_cloud_coordinates(rendering, drawn.coordinates);
+}
+
 } // namespace
 
 GodotRenderer::Impl::Impl(Node3D& owner, std::shared_ptr<GodotShaderCache> shaders, const bool attach_scene)
     : attach_scene_(attach_scene), owner_(owner), shader_cache_(std::move(shaders)) {
+    if (attach_scene_) enable_pipeline_trace();
     if (detail::TextureCensusRegistry::enabled().load(std::memory_order_relaxed)) {
         detail::TextureCensusRenderers::instance().add(this);
         census_registered_ = true;
@@ -113,9 +172,10 @@ GodotRenderer::Impl::Impl(Node3D& owner, std::shared_ptr<GodotShaderCache> shade
         return;
     }
     ensure_distance_fog_globals(*rendering);
-    // The shared values belong to the device, not to this renderer: every new renderer starts with no fog, so a scene
-    // that never sets one (a land map with the default environment) cannot inherit an earlier scene's fog.
-    set_distance_fog(std::nullopt);
+    ensure_cloud_layer_globals(*rendering);
+    // A new scene starts without fog, so one that never sets it (a land map with the default environment) cannot inherit
+    // an earlier scene's.
+    if (attach_scene_) set_distance_fog(std::nullopt);
     scenario_ = owner_.get_world_3d()->get_scenario();
     viewport_ = owner_.get_viewport()->get_viewport_rid();
     camera_ = rendering->camera_create();
@@ -150,6 +210,8 @@ GodotRenderer::Impl::Impl(Node3D& owner, std::shared_ptr<GodotShaderCache> shade
 }
 
 GodotRenderer::Impl::~Impl() {
+    fading_objects_ = {};
+    follow_fading_objects();
     if (census_registered_) detail::TextureCensusRenderers::instance().remove(this);
     distance_band::cameras().erase(scenario_.get_id());
     if (attach_scene_) particle_culling::clear_camera(scenario_);
@@ -157,6 +219,8 @@ GodotRenderer::Impl::~Impl() {
     disable_fog();
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return;
+    scene_fogs.leave(this);
+    write_distance_fog(*rendering);
     if (stream_) {
         for (const PooledTexture& unused : stream_->stop()) rendering->free_rid(unused.rid);
         stream_.reset();
@@ -187,10 +251,16 @@ GodotRenderer::Impl::~Impl() {
     }
     if (silhouette_mark_shader_.is_valid()) rendering->free_rid(silhouette_mark_shader_);
     if (silhouette_draw_shader_.is_valid()) rendering->free_rid(silhouette_draw_shader_);
+    for (const auto& item : preparing_) {
+        rendering->free_rid(item.instance);
+        if (item.skeleton.is_valid()) rendering->free_rid(item.skeleton);
+    }
     for (const auto& [asset, resource] : resources_) {
         static_cast<void>(asset);
         free_resource(*rendering, resource);
     }
+    // Before the layer's texture goes below.
+    if (std::erase_if(scene_clouds, [this](const SceneCloud& cloud) { return cloud.scene == this; }) != 0U) write_scene_cloud(*rendering);
     for (const auto& [name, texture] : shared_textures_) {
         static_cast<void>(name);
         if (texture.is_valid()) render_churn::free_rid(*rendering, texture, render_churn::Owner::model_resource);
@@ -266,13 +336,47 @@ void GodotRenderer::Impl::set_distance_fog(const std::optional<lighting::Distanc
     if (!rendering) return;
     ensure_distance_fog_globals(*rendering);
     const lighting::FogGlobals globals = lighting::fog_globals(fog);
-    distance_fog_globals_ = globals;
+    effect_fog_ = lighting::effect_fog_vals(fog); // the range also with the fog off; `globals` holds the switch
     apply_translation_fog();
-    rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::vals_name).c_str()),
-        Vector2(globals.vals.x, globals.vals.y));
-    rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::color_name).c_str()),
-        Vector3(globals.color[0], globals.color[1], globals.color[2]));
-    rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::enabled_name).c_str()), globals.enabled);
+    scene_fogs.set(this, globals);
+    write_distance_fog(*rendering);
+}
+
+std::optional<std::string> GodotRenderer::Impl::distance_fogged(
+    const std::string_view source, const std::string_view program) const {
+    if (!lighting::program_fades_to_fog(program)) return std::nullopt;
+    return distance_fog_source::fogged(source, fog_curves_.curve(program));
+}
+
+core::Result<void> GodotRenderer::Impl::set_cloud_layer(
+    const assets::Texture& texture, const lighting::EffectCloudReaders& readers) {
+    const auto own = std::find_if(scene_clouds.begin(), scene_clouds.end(),
+        [this](const SceneCloud& cloud) { return cloud.scene == this; });
+    // Each texture stays registered, so a change back to an earlier light uploads nothing.
+    const std::string name = "map-clouds" + (own == scene_clouds.end() ? std::string() : ":" + texture.source.logical_path);
+    if (!shared_textures_.contains(name)) {
+        if (auto registered = register_shared_texture(name, texture); !registered) return registered;
+    }
+    const RID target = shared_textures_.find(name)->second;
+    if (own == scene_clouds.end()) {
+        cloud_readers_ = readers;
+        scene_clouds.push_back({this, target, {}});
+    } else {
+        own->texture = target;
+    }
+    write_scene_cloud(*RenderingServer::get_singleton());
+    return core::Result<void>::success();
+}
+
+void GodotRenderer::Impl::set_cloud_coordinates(const lighting::CloudCoordinates& coordinates) {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    const auto own = std::find_if(scene_clouds.begin(), scene_clouds.end(),
+        [this](const SceneCloud& cloud) { return cloud.scene == this; });
+    if (!rendering || own == scene_clouds.end() || own->coordinates == coordinates) return;
+    own->coordinates = coordinates;
+    cloud_coordinates_ = coordinates;
+    if (translation_) apply_translation_weather();
+    if (&*own == &scene_clouds.back()) write_cloud_coordinates(*rendering, coordinates);
 }
 
 void GodotRenderer::Impl::apply_wind_params(
@@ -286,7 +390,15 @@ void GodotRenderer::Impl::apply_wind_params(
 void GodotRenderer::Impl::set_wind(const GodotRenderer::WindState& wind) {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering || (wind_ && *wind_ == wind)) return;
+    const bool blows_anew = !wind_ || wind_->wind != wind.wind;
     wind_ = wind;
+    if (blows_anew) for (auto& [entity, instance] : instances_) { // G-10; the wind of a map changes with its weather only
+        const auto resource = resources_.find(instance.asset_id);
+        if (resource == resources_.end() || !(resource->second.clump_tip > 0.0F) || !instance.rid.is_valid()) continue;
+        instance.wind_push = wind_push(resource->second);
+        if (!instance.batch_group) send_place(*rendering, instance);
+    }
+    if (translation_) apply_translation_weather();
     for (const auto& [asset, resource] : resources_) {
         if (resource.material.is_valid()) apply_wind_params(*rendering, resource.material, resource.description);
         const auto consumer = fog_consumers_.find(asset);
@@ -306,7 +418,6 @@ void GodotRenderer::Impl::set_scene_bloom(const std::optional<lighting::bloom::S
 void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& lighting) {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering || !scenario_.is_valid()) return;
-    ++view_serial_; // the groups' shadow sweep follows the light
     // RenderingServer cannot restore an unset light parameter. Replace a
     // previously tuned light when a later scene requests the defaults.
     if (lighting_ && ((lighting_->shadow_bias && !lighting.shadow_bias)
@@ -321,16 +432,29 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     // read (the compose of each arriving slot sets the same lighting again, only its shadow distance moves) leaves them
     // as they are: the pass over every resource and fog consumer is skipped, the light below is still updated.
     const bool materials_need = detail::materials_need_lighting(lighting_, lighting);
+    const bool shadow_change = (lighting_ && lighting_->shadows) != lighting.shadows;
     lighting_ = lighting;
+    view_changed(*rendering); // how far a shadow reaches follows the light
     apply_translation_lighting();
+    if (shadow_change && translation_)
+        for (const auto& [asset, resource] : resources_)
+            if (resource.material.is_valid() && batch_translated_asset(asset)) translated_shadows(*rendering, asset);
     if (materials_need) {
         for (const auto& [asset, resource] : resources_) {
             static_cast<void>(asset);
-            if (resource.material.is_valid()) apply_lighting_params(*rendering, resource.material);
+            if (!resource.material.is_valid()) continue;
+            apply_lighting_params(*rendering, resource.material);
+            apply_light_lobe_params(*rendering, resource.material, resource.description);
+            // An object that fades has the same shadow colour as a solid one (SAC-33).
+            if (resource.second && resource.second->material.is_valid()) apply_lighting_params(*rendering, resource.second->material);
         }
         for (const auto& [asset, consumer] : fog_consumers_) {
-            static_cast<void>(asset);
-            if (consumer.shader.is_valid()) apply_lighting_params(*rendering, consumer.material);
+            if (!consumer.shader.is_valid()) continue;
+            apply_lighting_params(*rendering, consumer.material);
+            const auto resource = resources_.find(asset);
+            if (resource != resources_.end()) {
+                apply_light_lobe_params(*rendering, consumer.material, resource->second.description);
+            }
         }
     }
     if (!attach_scene_) return;
@@ -386,7 +510,6 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     Transform3D transform;
     transform = transform.looking_at(travel, up);
     rendering->instance_set_transform(sun_instance_, transform);
-    ++view_serial_; // the groups' shadow sweep follows the light
 }
 
 void GodotRenderer::Impl::set_shadows_enabled(const bool enabled) {
@@ -444,7 +567,7 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
                 std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
             stream_wide_.emplace(camera.eye, camera.target, camera.up,
                 2.0F * std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
-            ++view_serial_;
+            view_changed(*rendering);
         }
     }
     if (render_categories::ablation != "off") {
@@ -500,7 +623,7 @@ void GodotRenderer::Impl::note_billboard_candidate(const sim::EntityId entity, c
     });
 }
 
-[[nodiscard]] BackendInfo GodotRenderer::Impl::backend_info() const {
+[[nodiscard]] BackendInfo GodotRenderer::Impl::read_backend_info() {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return {"Godot", "unavailable", {}, {}, {}};
     // The running method: --rendering-method overrides the project setting.
@@ -515,7 +638,7 @@ void GodotRenderer::Impl::note_billboard_candidate(const sim::EntityId entity, c
 
 [[nodiscard]] core::Diagnostic GodotRenderer::Impl::make_diagnostic(
     const std::string_view code, std::string message) const {
-    BackendInfo info = backend_info();
+    const BackendInfo& info = backend_;
     if (!info.adapter_name.empty()) {
         message += " [" + info.rendering_method + "; " + info.adapter_vendor + " "
             + info.adapter_name + "; " + info.driver_api + "]";
@@ -587,19 +710,19 @@ core::Result<void> GodotRenderer::upload(
 core::Result<void> GodotRenderer::upload_cached(
     const sim::AssetId asset_id, const ModelUpload& model,
     const std::shared_ptr<const assets::Texture>& texture, const MaterialDescription& material,
-    const std::span<const BindingTexture> binding_textures) {
+    const std::span<const BindingTexture> binding_textures, ComposeTextureCache* compose) {
     if (!texture) {
         return core::Result<void>::failure({.code = std::string(diagnostic_codes::upload_failed),
             .message = "renderer upload has a missing cached texture",
             .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt});
     }
-    return upload_model(asset_id, model, *texture, material, binding_textures, texture);
+    return upload_model(asset_id, model, *texture, material, binding_textures, texture, compose);
 }
 
 core::Result<void> GodotRenderer::upload_model(
     const sim::AssetId asset_id, const ModelUpload& model, const assets::Texture& texture,
     const MaterialDescription& material, const std::span<const BindingTexture> binding_textures,
-    const std::shared_ptr<const assets::Texture>& cached) {
+    const std::shared_ptr<const assets::Texture>& cached, ComposeTextureCache* compose) {
     if (model.valid() && assets::geometry_stripped(model.view().original)) {
         return core::Result<void>::failure({.code = std::string(diagnostic_codes::upload_failed),
             .message = "renderer upload was handed a geometry-stripped emitter metadata model",
@@ -610,7 +733,7 @@ core::Result<void> GodotRenderer::upload_model(
             .message = "renderer upload has a missing model or invalid surface selection",
             .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt});
     }
-    return impl_->upload(asset_id, model.view(), texture, material, binding_textures, model, cached);
+    return impl_->upload(asset_id, model.view(), texture, material, binding_textures, model, cached, compose);
 }
 
 core::Result<void> GodotRenderer::register_shared_texture(
@@ -618,20 +741,24 @@ core::Result<void> GodotRenderer::register_shared_texture(
     return impl_->register_shared_texture(name, texture);
 }
 
-core::Result<void> GodotRenderer::register_shared_texture_array(
-    const std::string_view name, const std::span<const assets::Texture> layers, const std::uint32_t edge) {
-    return impl_->register_shared_texture_array(name, layers, edge);
+GodotRenderer::TextureArrayStorage GodotRenderer::texture_array_storage(const PreparedTextureArray& prepared) noexcept {
+    return Impl::texture_array_storage(prepared);
 }
 
 std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::prepare_texture_array(
-    const std::span<const assets::Texture> layers, const std::uint32_t edge, const unsigned threads) {
-    return Impl::prepare_texture_array(layers, edge, threads);
+    std::vector<assets::Texture> layers, const std::uint32_t edge, const unsigned threads, const TextureArrayStorage storage) {
+    return Impl::prepare_texture_array(std::move(layers), edge, threads, storage);
 }
 
 core::Result<void> GodotRenderer::register_prepared_texture_array(
-    const std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared,
-    const std::span<const assets::Texture> layers, const std::uint32_t edge) {
-    return impl_->register_prepared_texture_array(name, prepared, layers, edge);
+    const std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared) {
+    return impl_->register_prepared_texture_array(name, prepared);
+}
+
+core::Result<void> GodotRenderer::register_shared_pair(const std::string_view array_name,
+    const std::shared_ptr<PreparedTextureArray>& prepared, const std::string_view texture_name, const assets::Texture& texture,
+    const PairRefusal refusal) {
+    return impl_->register_shared_pair(array_name, prepared, texture_name, texture, refusal);
 }
 
 std::size_t GodotRenderer::shared_texture_count() const noexcept { return impl_->shared_texture_count(); }
@@ -646,6 +773,41 @@ void GodotRenderer::prefetch_textures(const std::span<const sim::AssetId> assets
         if (!impl_->stream_pending_.contains(asset)) continue;
         impl_->stream_request(*rendering, impl_->resources_.at(asset), false);
     }
+}
+
+void GodotRenderer::prewarm_textures(const std::span<const sim::AssetId> assets) {
+    auto* rendering = RenderingServer::get_singleton();
+    if (!rendering || !texture_stream_enabled() || impl_->residency_.active() || impl_->stream_pending_.empty()) return;
+    Impl::Stream::Batch batch;
+    for (const sim::AssetId asset : assets) {
+        if (!impl_->stream_pending_.contains(asset)) continue;
+        const auto add = [&](const detail::TextureRecipe& recipe) {
+            const auto& item = recipe.item();
+            const Impl::Stream::Key key{item.key, item.check};
+            if (impl_->texture_pool_.contains(key)) return;
+            auto [entry, inserted] = batch.try_emplace(key);
+            if (inserted) {
+                entry->second.bytes = item.bytes;
+                entry->second.job = Impl::stream_job(*rendering, recipe);
+            }
+            entry->second.assets.insert(asset);
+        };
+        const auto& recipe = *impl_->resources_.at(asset).recipe;
+        add(*recipe.texture);
+        for (const auto& binding : recipe.bindings) add(*binding.second);
+    }
+    if (batch.empty()) return;
+    const auto memory = gpu_memory();
+    const auto held = std::max(memory.device_total,
+        memory.textures.live_bytes + memory.texture_arrays.live_bytes + memory.meshes.live_bytes);
+    if (!impl_->stream_) impl_->stream_ = std::make_unique<Impl::Stream>();
+    const auto count = batch.size();
+    if (impl_->stream_->prewarm(std::move(batch), detail::texture_budget(), held, Impl::drawn_frame(),
+            [](const Impl::PooledTexture& texture) { return texture.item.bytes; },
+            [](const Impl::PooledTexture& texture) {
+                if (auto* server = RenderingServer::get_singleton()) server->free_rid(texture.rid);
+            }, Impl::drawn_frame))
+        impl_->stream_requested_ += count;
 }
 
 void GodotRenderer::set_device_memory_override(const std::uint64_t bytes) { detail::texture_budget().set_override(bytes); }
@@ -677,6 +839,10 @@ GodotRenderer::GpuMemory GodotRenderer::gpu_memory() {
         memory.device_textures = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_TEXTURE_MEM_USED);
         memory.device_buffers = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_BUFFER_MEM_USED);
         memory.device_total = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_VIDEO_MEM_USED);
+        const detail::DeviceBlocks blocks = detail::sample_device_blocks();
+        memory.blocks_used = blocks.used;
+        memory.blocks_taken = blocks.taken;
+        memory.blocks_taken_system = blocks.taken_system;
     }
     return memory;
 }
@@ -834,6 +1000,15 @@ void GodotRenderer::set_distance_fade(const sim::EntityId entity_id, const float
     impl_->set_distance_fade(entity_id, fade);
 }
 
+bool GodotRenderer::sorted_by_distance(const sim::AssetId asset_id) const {
+    const auto resource = impl_->resources_.find(asset_id);
+    return resource != impl_->resources_.end() && impl_->sorted_by_distance(resource->second);
+}
+
+void GodotRenderer::set_sort_place(const sim::EntityId entity_id, const std::array<float, 3>& middle, const std::uint32_t number) {
+    impl_->set_sort_place(entity_id, middle, number);
+}
+
 void GodotRenderer::set_beacon_style(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
     impl_->set_beacon_style(entity_id, rgb);
 }
@@ -857,6 +1032,10 @@ std::size_t GodotRenderer::occlusion_silhouette_material_count() const { return 
 
 void GodotRenderer::set_unit_opacity(const sim::EntityId entity_id, const float alpha) {
     impl_->set_unit_opacity(entity_id, alpha);
+}
+
+void GodotRenderer::set_object_opacity(const std::span<const sim::EntityId> parts, const float alpha) {
+    impl_->set_object_opacity(parts, alpha);
 }
 
 GodotRenderer::LifecycleCounts GodotRenderer::lifecycle_counts() const noexcept {
@@ -884,6 +1063,29 @@ void GodotRenderer::set_camera(const FixedCamera& camera) { impl_->set_camera(ca
 void GodotRenderer::set_lighting(const LightingState& lighting) { impl_->set_lighting(lighting); }
 void GodotRenderer::set_ambient_light(const std::array<float, 3>& rgb) { impl_->set_ambient_light(rgb); }
 void GodotRenderer::set_distance_fog(const std::optional<lighting::DistanceFog>& fog) { impl_->set_distance_fog(fog); }
+void GodotRenderer::show_distance_fog(const bool shown) {
+    scene_fogs.show(impl_.get(), shown);
+    if (RenderingServer* rendering = RenderingServer::get_singleton()) write_distance_fog(*rendering);
+}
+lighting::FogGlobals GodotRenderer::drawn_distance_fog() noexcept { return written_distance_fog; }
+void GodotRenderer::set_battle_filters(const BattleFilters& filters) { impl_->battle_filters_ = filters; }
+std::size_t GodotRenderer::filtered_battle_surfaces() const {
+    if (impl_->battle_filters_.empty()) return 0;
+    std::size_t count = 0;
+    for (const auto& [entity, instance] : impl_->instances_) {
+        if (!instance.visible) continue;
+        const auto resource = impl_->resources_.find(instance.asset_id);
+        if (resource != impl_->resources_.end() && resource->second.battle_filtered)
+            count += static_cast<std::size_t>(resource->second.surface_count);
+    }
+    return count;
+}
+void GodotRenderer::set_fog_curves(const lighting::EffectFogCurves& curves) { impl_->fog_curves_ = curves; }
+lighting::FogCurve GodotRenderer::fog_curve(const std::string_view program) const { return impl_->fog_curves_.curve(program); }
+core::Result<void> GodotRenderer::set_cloud_layer(const assets::Texture& texture, const lighting::EffectCloudReaders& readers) {
+    return impl_->set_cloud_layer(texture, readers);
+}
+void GodotRenderer::set_cloud_coordinates(const lighting::CloudCoordinates& coordinates) { impl_->set_cloud_coordinates(coordinates); }
 const std::optional<GodotRenderer::LightingState>& GodotRenderer::lighting() const noexcept {
     return impl_->lighting();
 }
@@ -921,6 +1123,16 @@ void GodotRenderer::set_scene_bloom(const std::optional<lighting::bloom::SceneBl
 }
 
 bool GodotRenderer::scene_bloom_active() const noexcept { return impl_->scene_bloom_active(); }
+
+bool GodotRenderer::in_view(const std::array<float, 3>& centre, const float radius) const noexcept {
+    return !impl_->view_cull_ || impl_->view_cull_->visible(centre, radius, {});
+}
+
+bool GodotRenderer::listing_loads(const sim::AssetId asset_id) const noexcept {
+    if (impl_->residency_.active()) return true;
+    const auto found = impl_->resources_.find(asset_id);
+    return found != impl_->resources_.end() && found->second.stream_pending;
+}
 
 void GodotRenderer::set_casts_shadows(const sim::AssetId asset_id, const bool casts) {
     impl_->set_casts_shadows(asset_id, casts);
@@ -997,14 +1209,25 @@ bool GodotRenderer::submit_timing_enabled() const noexcept { return impl_->measu
 GodotRenderer::SubmitTimings GodotRenderer::submit_timings() const noexcept { return impl_->submit_timings_; }
 
 void GodotRenderer::submit(std::shared_ptr<const sim::RenderSnapshot> snapshot) {
+    if (snapshot && impl_->stream_ && impl_->stream_->warming()) {
+        if (impl_->residency_.active()) {
+            impl_->stream_->release_optional_textures();
+        } else {
+            for (const auto& instance : snapshot->instances()) {
+                if (impl_->stream_->demand(instance.asset_id)) impl_->stream_gate_.note();
+            }
+        }
+    }
     impl_->submit(std::move(snapshot));
+    if (impl_->stream_ && impl_->stream_->warming() && impl_->residency_.active())
+        impl_->stream_->release_optional_textures();
 }
 
 core::Result<CaptureResult> GodotRenderer::capture(const FixedCamera& camera) {
     return impl_->capture(camera);
 }
 
-BackendInfo GodotRenderer::backend_info() const { return impl_->backend_info(); }
+BackendInfo GodotRenderer::backend_info() const { return impl_->backend_; }
 std::span<const core::Diagnostic> GodotRenderer::diagnostics() const {
     return impl_->diagnostics();
 }

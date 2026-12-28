@@ -150,7 +150,8 @@ class SpaceSourceCases:
         mode = mode_source("map_mode")
         environment = mode_source("space_environment")
         self.assertIn("options_.effects.tick(camera_, tick)", environment)
-        self.assertIn("particles::map_owner_samples_due(state.particles->frames(), last)", mode)
+        self.assertIn("state.particles->advance_to(last, view)", mode)
+        self.assertIn("particles::map_owner_frame(*registry_, frames_, tick,", mode)
         self.assertIn("? tick : std::min(tick, state.options.particle_frames - 1U)", mode)
         rule = read("include/eawr/presentation/particles/map_attachment_owner.hpp")
         self.assertIn("map_owner_samples_due(", rule)
@@ -184,8 +185,11 @@ class SpaceSourceCases:
         # A space map's frame is the space view's (then the #82 battle input's), never the land loop.
         live = (ROOT / "apps/viewer/src/map_mode_live.cpp").read_text(encoding="utf-8")
         # The only thing allowed between the branch and the space view's process() is the one-time live
-        # finalize-camera install (#6557); the frame is still the space view's.
-        self.assertRegex(live, r"if \(state\.space\) \{\s*(?:if \(!state\.finalize_camera_installed\) \{(?:[^{}]|\{[^{}]*\})*\}\s*)?"
+        # finalize-camera install (#6557), exactly that statement; the frame is still the space view's.
+        self.assertRegex(live, r"if \(state\.space\) \{\s*"
+                               r"if \(!state\.finalize_camera_installed\) \{\s*"
+                               r"state\.finalize_camera_installed = state\.space->set_live_finalize_camera\(\s*"
+                               r"\[&state\] \{ return state\.finalize_camera\(\); \}\);\s*\}\s*"
                                r"const std::optional<int> finished = state\.space->process\(delta\);")
         # Space options on a land map are refused rather than ignored.
         self.assertIn("apply only to a kind-2 (space) map", source)
@@ -292,5 +296,11 @@ class SpaceSourceCases:
         for family in ("Planet", "Nebula"):
             self.assertTrue(any(family in item for item in entry["not_rendered"]), family)
         programs = {row["program"] for row in coverage["routes"]["legacy_effect"]["selectors"]}
-        for program in ("Skydome.fx", "Planet.fx", "Nebula.fx"):
+        for program in ("Skydome.fx", "Planet.fx"):
             self.assertNotIn(program, programs, "the diffuse preview is not a legacy selector")
+        # NBE-01: Nebula.fx is a selector for ordinary objects. The space map's own nebulae keep the environment route.
+        self.assertIn("Nebula.fx", programs)
+        surfaces = read("apps/viewer/src/space_environment_surfaces.cpp")
+        nebula = surfaces[surfaces.index("case space::SceneRoute::nebula: {"):surfaces.index("case space::SceneRoute::unsupported:")]
+        self.assertIn("plan_environment_effect", surfaces)
+        self.assertNotIn("find_legacy_selector", nebula[:nebula.index("break;")])

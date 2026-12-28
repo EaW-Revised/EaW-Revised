@@ -81,8 +81,8 @@ bool intersects(Calc& c, const Box& a, const Box& b) {
 
 Fixed area_of(Calc& c, const Box& box) { return c.mul(c.mul(box.hx, box.hy), c.integer(4)); }
 
-// Can_Occupy_Point analogue: the footprint of `radius` around the cell of `at` is admitted by `mask`, inside the playable area.
-bool point_admitted(const LandOccupancy& occupancy, std::uint32_t mask, Fixed radius, Vec2 at) {
+// WLPA-06: admit the terrain footprint at the proposed origin inside the playable area.
+bool point_admitted(const LandOccupancy& occupancy, std::uint32_t mask, Fixed radius, Vec2 at, std::uint32_t occupation_width = 0) {
     const auto& terrain = occupancy.terrain();
     const auto spacing = terrain.spacing();
     const auto columns = terrain.width(), rows = terrain.height();
@@ -90,7 +90,7 @@ bool point_admitted(const LandOccupancy& occupancy, std::uint32_t mask, Fixed ra
     if (!column || !row) return false;
     const auto playable = terrain.playable_centre(at.x, at.y);
     if (playable && !*playable) return false;
-    const auto footprint = land_footprint(radius, spacing);
+    const auto footprint = land_terrain_footprint(occupation_width, radius, spacing);
     const std::int64_t low_x = static_cast<std::int64_t>(*column) + footprint.low, high_x = static_cast<std::int64_t>(*column) + footprint.high;
     const std::int64_t low_y = static_cast<std::int64_t>(*row) + footprint.low, high_y = static_cast<std::int64_t>(*row) + footprint.high;
     if (low_x < 0 || low_y < 0 || high_x >= columns || high_y >= rows) return false;
@@ -99,7 +99,7 @@ bool point_admitted(const LandOccupancy& occupancy, std::uint32_t mask, Fixed ra
 }
 
 // A straight line is clear when samples half a cell apart are all admitted for the footprint.
-bool line_clear(Calc& c, const LandOccupancy& occupancy, std::uint32_t mask, Fixed radius, Vec2 from, Vec2 to) {
+bool line_clear(Calc& c, const LandOccupancy& occupancy, std::uint32_t mask, Fixed radius, Vec2 from, Vec2 to, std::uint32_t occupation_width = 0) {
     const auto half = Fixed::from_raw(std::max<std::int64_t>(occupancy.terrain().spacing().raw() / 2, 1));
     const auto length = c.length(c.sub(to, from));
     if (!c.ok) return false;
@@ -109,7 +109,7 @@ bool line_clear(Calc& c, const LandOccupancy& occupancy, std::uint32_t mask, Fix
     for (std::int64_t step = 0; step <= steps; ++step) {
         const auto t = Fixed::from_ratio(step, steps).value();
         const Vec2 at{c.add(from.x, c.mul(c.sub(to.x, from.x), t)), c.add(from.y, c.mul(c.sub(to.y, from.y), t))};
-        if (!c.ok || !point_admitted(occupancy, mask, radius, at)) return false;
+        if (!c.ok || !point_admitted(occupancy, mask, radius, at, occupation_width)) return false;
     }
     return c.ok;
 }
@@ -350,7 +350,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
                             if (first || d < nearest) { nearest = d; first = false; }
                         }
                         if (!c.ok || nearest > candidate.recruit) continue;
-                        if (!line_clear(c, occupancy, common, candidate.radius, candidate.position, objects[seed].position)) continue;
+                        if (!line_clear(c, occupancy, common, candidate.radius, candidate.position, objects[seed].position, candidate.occupation_width)) continue;
                         formation.members.push_back(remaining[r]);
                         formation.mask = common;
                         remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(r));
@@ -380,11 +380,20 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             return a.id < b.id;
         });
         const auto n = ranked.size();
-        std::size_t capacity = 1;
-        while (capacity * capacity < n) ++capacity;
-        // LMF-06: each rank has its own row band; a row also ends at `ceil(sqrt N)` objects.
+        // WLPA-29 measures the base box in formation cells. Convert both footprint axes
+        // before accumulating area, then return to world units for LMF-06 slot placement.
+        const auto scale = c.integer(land_formation_spacing_scale);
+        const auto cell_width = [&](std::size_t m) { return c.add(c.mul(objects[m].half_side, c.integer(2)), objects[m].spacing); };
+        const auto cell_depth = [&](std::size_t m) { return c.add(c.mul(objects[m].half_forward, c.integer(2)), objects[m].spacing); };
+        Fixed largest_width, cell_area;
+        for (const auto m : ranked) {
+            const auto width = c.div(cell_width(m), scale);
+            largest_width = std::max(largest_width, width);
+            cell_area = c.add(cell_area, c.mul(width, c.div(cell_depth(m), scale)));
+        }
+        const auto box_width = c.mul(land_formation_width(static_cast<std::uint32_t>(n), largest_width, cell_area), scale);
         const auto same_rank = [&](std::size_t x, std::size_t y) { return objects[x].hero == objects[y].hero && objects[x].range == objects[y].range; };
-        Fixed half_total, widest;
+        Fixed half_total;
         // Rows, cells and offsets for the objects in the order of `ranked`. Cell widths and row depths come from the objects
         // that stand in them, so the layout runs again after the slots are assigned by proximity.
         const auto layout = [&]() {
@@ -393,7 +402,15 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             for (std::size_t i = 0; i < n;) {
                 Row row;
                 std::size_t j = i;
-                while (j < n && row.members.size() < capacity && same_rank(ranked[i], ranked[j])) row.members.push_back(ranked[j++]);
+                while (j < n && same_rank(ranked[i], ranked[j])) {
+                    const auto m = ranked[j];
+                    const auto width = c.add(row.width, cell_width(m));
+                    if (!row.members.empty() && width > box_width) break;
+                    row.width = width;
+                    row.depth = std::max(row.depth, cell_depth(m));
+                    row.members.push_back(m);
+                    ++j;
+                }
                 i = j;
                 const auto side = side_of(heading);
                 std::vector<Fixed> lateral(count);
@@ -402,28 +419,24 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
                     if (lateral[x] != lateral[y]) return lateral[x] < lateral[y];
                     return objects[x].id < objects[y].id;
                 });
-                for (const auto m : row.members) {
-                    row.depth = std::max(row.depth, c.add(c.mul(objects[m].half_forward, c.integer(2)), objects[m].spacing));
-                    row.width = c.add(row.width, c.add(c.mul(objects[m].half_side, c.integer(2)), objects[m].spacing));
-                }
                 rows.push_back(std::move(row));
             }
             Fixed total_depth;
-            widest = Fixed{};
-            for (const auto& row : rows) { total_depth = c.add(total_depth, row.depth); widest = std::max(widest, row.width); }
+            for (const auto& row : rows) total_depth = c.add(total_depth, row.depth);
             // A lone object has no spacing around it: its box is its own.
             half_total = c.div(total_depth, c.integer(2));
             formation.members.clear(); formation.offsets.clear();
             Fixed ahead;
             for (const auto& row : rows) {
                 const auto forward = c.sub(half_total, c.add(ahead, c.div(row.depth, c.integer(2))));
-                Fixed taken;
+                const auto gap = c.div(c.sub(box_width, row.width), c.integer(static_cast<std::int64_t>(row.members.size()) + 1));
+                Fixed taken = gap;
                 for (const auto m : row.members) {
-                    const auto cell = c.add(c.mul(objects[m].half_side, c.integer(2)), objects[m].spacing);
-                    const auto lateral_offset = c.sub(c.add(taken, c.div(cell, c.integer(2))), c.div(row.width, c.integer(2)));
+                    const auto cell = cell_width(m);
+                    const auto lateral_offset = c.sub(c.add(taken, c.div(cell, c.integer(2))), c.div(box_width, c.integer(2)));
                     formation.members.push_back(m);
                     formation.offsets.push_back({forward, lateral_offset});
-                    taken = c.add(taken, cell);
+                    taken = c.add(c.add(taken, cell), gap);
                 }
                 ahead = c.add(ahead, row.depth);
             }
@@ -474,8 +487,18 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             formation.half_forward = objects[ranked[0]].half_forward;
             formation.half_side = objects[ranked[0]].half_side;
         } else {
-            formation.half_forward = half_total;
-            formation.half_side = c.div(widest, c.integer(2));
+            // Placement checks the span occupied by the mapped hard boxes.
+            auto low = formation.offsets.front(), high = low;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& object = objects[formation.members[i]];
+                const auto offset = formation.offsets[i];
+                low.x = std::min(low.x, c.sub(offset.x, object.half_forward));
+                high.x = std::max(high.x, c.add(offset.x, object.half_forward));
+                low.y = std::min(low.y, c.sub(offset.y, object.half_side));
+                high.y = std::max(high.y, c.add(offset.y, object.half_side));
+            }
+            formation.half_forward = c.div(c.sub(high.x, low.x), c.integer(2));
+            formation.half_side = c.div(c.sub(high.y, low.y), c.integer(2));
         }
         formation.radius = first.radius;
         bool infantry_bike = true, giant = true, team = true;
@@ -489,9 +512,9 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
         // R-26: the centre path starts at the formation's centre when that stands in the class's zone with a clear line to
         // the seed, else at the seed object.
         formation.start = formation.seed;
-        if (n > 1 && point_admitted(occupancy, formation.mask, formation.radius, centre)
+        if (n > 1 && point_admitted(occupancy, formation.mask, formation.radius, centre, objects[formation.seed_index].occupation_width)
             && zones.same(formation.mask, centre, formation.seed)
-            && line_clear(c, occupancy, formation.mask, formation.radius, centre, formation.seed))
+            && line_clear(c, occupancy, formation.mask, formation.radius, centre, formation.seed, objects[formation.seed_index].occupation_width))
             formation.start = centre;
     }
     if (!c.ok) return std::nullopt;
@@ -565,7 +588,8 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             for (const auto& other : placed) if (intersects(c, box, other)) { overlaps_placed = true; break; }
             if (overlaps_placed) continue;
             // LMF-04: the first object's footprint determines ground admission at this origin.
-            if (!point_admitted(occupancy, formation.mask, objects[formation.members.front()].radius, at)) {
+            const auto& member = objects[formation.members.front()];
+            if (!point_admitted(occupancy, formation.mask, member.radius, at, member.occupation_width)) {
                 if (terrain_mode) { box = saved; break; }
                 blocked_state = true;
                 continue;
@@ -573,7 +597,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             if (blocked_state) { blocked_state = false; terrain_mode = true; }
             if (terrain_mode) {
                 if (!zones.same(formation.mask, anchor, at)) continue;
-                if (!line_clear(c, occupancy, formation.mask, objects[formation.members.front()].radius, anchor, at)) continue;
+                if (!line_clear(c, occupancy, formation.mask, member.radius, anchor, at, member.occupation_width)) continue;
             }
             saved = box;
             // LMF-05: objects outside the order whose box meets a member's slot box, within the query extension.
@@ -663,7 +687,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
 
 std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy& occupancy, const std::span<const Vec2> centre,
     const Vec2 member_start, const Vec2 slot, const std::uint32_t mask, const Fixed radius, const Vec2 final_heading,
-    std::vector<std::uint32_t>* centre_segments) {
+    std::vector<std::uint32_t>* centre_segments, const std::uint32_t occupation_width) {
     if (centre.size() < 2) return std::nullopt;
     Calc c;
     const auto n = centre.size();
@@ -710,7 +734,7 @@ std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy&
     std::vector<std::int64_t> narrowing(samples.size(), 0);
     for (std::size_t index = 0; index < samples.size(); ++index) {
         std::int64_t step = 0;
-        while (step <= row_squeeze_steps && !(c.ok && point_admitted(occupancy, mask, radius, position_at(samples[index], step)))) ++step;
+        while (step <= row_squeeze_steps && !(c.ok && point_admitted(occupancy, mask, radius, position_at(samples[index], step), occupation_width))) ++step;
         if (!c.ok || step > row_squeeze_steps) return std::nullopt;
         narrowing[index] = step;
     }
@@ -728,7 +752,7 @@ std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy&
         std::optional<Vec2> chosen;
         for (std::int64_t step = smoothed[index]; step <= row_squeeze_steps && !chosen; ++step) {
             const auto at = position_at(sample, step);
-            if (c.ok && point_admitted(occupancy, mask, radius, at)) chosen = at;
+            if (c.ok && point_admitted(occupancy, mask, radius, at, occupation_width)) chosen = at;
         }
         if (!chosen || !c.ok) return std::nullopt;
         if (*chosen == nodes.back()) continue;
@@ -742,7 +766,7 @@ std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy&
             if ((last || c.dot(step, sample.heading) > Fixed{}) && c.dot(step, before) >= Fixed{}) break;
             // Only cut the corner when the shortcut itself is clear: across a wall tip it is not, and the member then keeps
             // the small step back rather than losing its whole shared route.
-            if (!line_clear(c, occupancy, mask, radius, nodes[nodes.size() - 2], *chosen)) break;
+            if (!line_clear(c, occupancy, mask, radius, nodes[nodes.size() - 2], *chosen, occupation_width)) break;
             nodes.pop_back();
             segments.pop_back();
         }
@@ -752,7 +776,7 @@ std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy&
     }
     if (nodes.size() < 2) return std::nullopt;
     for (std::size_t i = 1; i < nodes.size(); ++i)
-        if (!line_clear(c, occupancy, mask, radius, nodes[i - 1], nodes[i])) return std::nullopt;
+        if (!line_clear(c, occupancy, mask, radius, nodes[i - 1], nodes[i], occupation_width)) return std::nullopt;
     if (centre_segments) *centre_segments = std::move(segments);
     return nodes;
 }

@@ -169,12 +169,23 @@ core::Result<void> TacticalSession::Impl::build_bonus_profiles(const std::vector
         });
     }
 
+bool TacticalSession::Impl::modifier_enabled(const CommandBonusProfile& profile, const PlayerId owner,
+    const NamedAbilityLocks& locks, const std::vector<PlayerEconomy>& accounts) const {
+    // WRB-13: a held upgrade's enable is taken as the later write, so it also wins over a lock.
+    return profile.ability_name.empty()
+        || named_ability_enabled(locks, owner, profile.type, profile.ability_name, profile.initially_enabled)
+        || upgrade_enables(accounts, owner, profile.type, profile.ability_name);
+}
+
 core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update_command_ledger(
     const std::vector<LiveUnit>& live, const EntityId first_new, const PartitionExecutor& executor,
-    const std::vector<PlayerEconomy>* staged_accounts, const std::span<const EntityId> returning) const {
+    const std::vector<PlayerEconomy>* staged_accounts, const std::span<const EntityId> returning,
+    const NamedAbilityLocks* staged_locks) const {
     using Result = core::Result<CommandLedger>;
     using math::Fixed;
     CommandLedger result;
+    const auto& current_accounts = staged_accounts ? *staged_accounts : ledgers;
+    const auto& current_locks = staged_locks ? *staged_locks : named_ability_locks;
     const auto find = [&](const EntityId id) -> const LiveUnit* {
         const auto found = std::lower_bound(live.begin(), live.end(), id,
             [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
@@ -252,6 +263,8 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
             const auto& profile = economy.command_bonuses[source.profile];
             if (profile.battlefield) {
                 source.targets.clear();
+                // WBR-04/05: a source that is switched off, or reversed, stays registered and adds nothing.
+                if (profile.reverse || !modifier_enabled(profile, host->state.owner, current_locks, current_accounts)) continue;
                 for (const auto& player : setup.players) {
                     if (profile.all_allies ? !allied(host->state.owner, player.player_id) : host->state.owner != player.player_id) continue;
                     player_parts[partition].emplace_back(source.id, source.profile, player.player_id,
@@ -285,6 +298,28 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
     if (setup.campaign) result.sources.erase(std::unique(result.sources.begin(), result.sources.end(), [](const auto& a, const auto& b) {
         return a.id == b.id && a.profile == b.profile;
     }), result.sources.end());
+    // WBR-04/05: a reversed ability leaves its entries when it ends (its source is gone or it is switched off) and takes them
+    // back when it runs again. The committed sources, locks and upgrades give the state before, so evaluating one change twice
+    // is harmless.
+    if (!staged_locks) result.lasting = command_ledger.lasting; // construction and restore: nothing ends
+    else if (keeps_lasting_modifiers()) {
+        std::map<std::pair<EntityId, std::size_t>, PlayerId> lasting;
+        for (const auto& row : command_ledger.lasting) lasting.emplace(std::pair{row.source, row.profile}, row.owner);
+        for (const auto& before : command_ledger.sources) {
+            const auto& profile = economy.command_bonuses[before.profile];
+            const auto committed = handles.find(before.host);
+            if (!profile.battlefield || !profile.reverse || committed == handles.end()) continue;
+            const auto owner = live_at(before.host, committed->second).state.owner;
+            const bool ran = modifier_enabled(profile, owner, named_ability_locks, ledgers);
+            const auto after = std::find_if(result.sources.begin(), result.sources.end(),
+                [&](const auto& source) { return source.id == before.id && source.profile == before.profile; });
+            const bool runs = after != result.sources.end()
+                && modifier_enabled(profile, find(after->host)->state.owner, current_locks, current_accounts);
+            if (ran && !runs) lasting.insert_or_assign(std::pair{before.id, before.profile}, owner);
+            else if (!ran && runs) lasting.erase(std::pair{before.id, before.profile});
+        }
+        for (const auto& [key, owner] : lasting) result.lasting.push_back({key.first, key.second, owner});
+    }
     // Ordered sparse commit: no target discovery or per-entity work in this reduction.
     for (std::size_t index = 0; index < result.sources.size(); ++index)
         for (const auto target : result.sources[index].targets) result.recipients[target].push_back(index);
@@ -292,21 +327,31 @@ core::Result<TacticalSession::Impl::CommandLedger> TacticalSession::Impl::update
     std::vector<PlayerContribution> contributions;
     // LC-52 / WBR-02..05: merge held entries before the signed category maximum.
     // Restore uses committed accounts. A transfer changes the holder, not the buyer.
-    if (!setup.campaign && setup.domain == BattleDomain::land) {
-        const auto& accounts = staged_accounts ? *staged_accounts : ledgers;
-        for (const auto& account : accounts) for (const auto& held : account.completed) {
+    // WBR-01, WST-03: in space a held reveal upgrade serves its buyer while the object exists (WBR-05).
+    if (!setup.campaign) {
+        const bool ground = setup.domain == BattleDomain::land;
+        for (const auto& account : current_accounts) for (const auto& held : account.completed) {
             if (held.script_identity) continue;
-            const auto* row = economy.capture_upgrade(held.type);
+            const auto* row = ground ? economy.capture_upgrade(held.type) : economy.reveal_upgrade(held.type);
             if (!row) continue;
             const auto* holder = find(held.station);
-            if (!holder || (holder->durability && holder->durability->hull.raw() <= 0)
-                || !allied(account.player, holder->state.owner)) continue;
+            if (!holder || (ground && ((holder->durability && holder->durability->hull.raw() <= 0)
+                || !allied(account.player, holder->state.owner)))) continue;
             const auto index = static_cast<std::size_t>(row - economy.command_bonuses.data());
             for (const auto& player : setup.players) {
                 if (row->all_allies ? !allied(account.player, player.player_id) : account.player != player.player_id) continue;
                 contributions.emplace_back(held.object, index, player.player_id, row->bonus.stacking_category,
-                    Fixed{}, Fixed{}, Fixed{}, row->capture_delta, false);
+                    Fixed{}, row->reveal_delta, Fixed{}, row->capture_delta, false);
             }
+        }
+    }
+    for (const auto& row : result.lasting) {
+        const auto& profile = economy.command_bonuses[row.profile];
+        for (const auto& player : setup.players) {
+            if (profile.all_allies ? !allied(row.owner, player.player_id) : row.owner != player.player_id) continue;
+            contributions.emplace_back(row.source, row.profile, player.player_id, profile.bonus.stacking_category,
+                profile.bonus.percentages[4], profile.reveal_delta, profile.stealth_delta, profile.capture_delta,
+                profile.special_weapons);
         }
     }
     for (auto& part : player_parts) contributions.insert(contributions.end(),
@@ -500,6 +545,21 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                 const auto* upgrade = economy.upgrade(held.type);
                 // U-BP-6: mine-host loss does not establish deletion of a modifier object.
                 if (upgrade != nullptr && !upgrade->income_modifiers.empty()) return false;
+                // WPR-57: the skirmish search, over the allied holders' lists for the upgrade owner's faction. Several stations
+                // per side come from custom maps; stable entity order stands in for the unverified search order. Losing a pending
+                // level-up with its station is a project choice.
+                const auto* owner = upgrade != nullptr && upgrade->level_up ? nullptr : player_of(account.player);
+                if (owner != nullptr) for (const auto& candidate : live) {
+                    if (candidate.state.entity_id == held.station || !allied(account.player, candidate.state.owner)
+                        || economy.player(candidate.state.owner) == nullptr // WPR-57: allied playable players only
+                        || (candidate.durability && candidate.durability->hull.raw() <= 0)) continue;
+                    const auto* menu = economy.menu(candidate.state.type_id, owner->faction_id);
+                    const auto* option = menu != nullptr ? menu->find(held.type) : nullptr;
+                    if (option == nullptr || option->kind != BuildKind::upgrade) continue;
+                    held.station = candidate.state.entity_id;
+                    changed = true;
+                    return false;
+                }
                 changed = true;
                 return true;
             });
@@ -603,8 +663,15 @@ core::Result<void> TacticalSession::Impl::apply_bonuses(LiveUnit& unit, const Co
             const auto raise = [&](const math::Fixed initial, const std::size_t stat) {
                 return math::multiply(initial, math::Fixed::from_raw(math::Fixed::scale + bonuses[stat].raw()));
             };
-            const auto hull = raise(base->max_hull, 0);
-            const auto shield = raise(base->max_shields, 3);
+            // Raised health saturates at max_raised_health_raw, so a hull and a shield still add up in int64.
+            const auto raise_health = [&](const math::Fixed initial, const std::size_t stat) {
+                auto raised = raise(initial, stat);
+                const auto most = math::Fixed::from_raw(max_raised_health_raw);
+                return bonuses[stat].raw() > 0 && (!raised || raised.value() > most)
+                    ? core::Result<math::Fixed>::success(most) : raised;
+            };
+            const auto hull = raise_health(base->max_hull, 0);
+            const auto shield = raise_health(base->max_shields, 3);
             const auto energy = raise(base->max_energy, 2);
             if (!hull || !shield || !energy) return Void::failure(!hull ? hull.error() : !shield ? shield.error() : energy.error());
             changed.max_hull = hull.value(); changed.max_shields = shield.value(); changed.max_energy = energy.value();
@@ -720,7 +787,7 @@ std::vector<EconomyView> TacticalSession::Impl::economy_views(
                 if (share.owner == ledger.player) total += share.share;
             }
             const auto* player = economy.player(ledger.player);
-            views.push_back(EconomyView{ledger.player, ledger.credits, population_count(total),
+            views.push_back(EconomyView{ledger.player, ledger.credits, population_count(total, economy.population_allow_fraction),
                 player != nullptr ? player->population_cap : 0U, ledger.queues, ledger.pool,
                 ledger.pool_version, ledger.pool_additions, ledger.pool_addition_frame,
                 ledger.completed, ledger.lifetime, ledger.tech_level, ledger.pool_tokens});
@@ -1791,7 +1858,7 @@ core::Result<void> execute_economy_reinforcement(auto& impl, const PlayerCommand
     }
     const auto population = impl.population_of(campaign_reserve && campaign_reserve->purchase_type != 0
         ? campaign_reserve->purchase_type : reinforce.type);
-    const auto count = population_count(owned);
+    const auto count = population_count(owned, impl.economy.population_allow_fraction);
     if (count > player->population_cap || population > player->population_cap - count) {
         stage.cues.push_back({issuer, reinforce.type, tick, BattleEconomyCue::Kind::unit_cap});
         return finish(RejectReason::no_population_room);
@@ -2111,7 +2178,7 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                             static_cast<void>(id);
                             if (share.owner == created->owner) owned += share.share;
                         }
-                        const auto count = population_count(owned);
+                        const auto count = population_count(owned, economy.population_allow_fraction);
                         const auto population = population_of(created->type);
                         room = count <= *unit_cap && population <= *unit_cap - count;
                     }
@@ -2141,7 +2208,7 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                 }
                 // SSU-07: a special weapon (Spawn_Special_Weapon) stands at its source, raised only by its own height (LZ-01),
                 // not on its flight layer: M09's Hypervelocity Gun stands inside Carida, as the original's shot shows.
-                if (const auto* profile = combat.find(body); profile != nullptr && profile->planetary_weapon) {
+                if (const auto* weapon_profile = combat.find(body); weapon_profile != nullptr && weapon_profile->planetary_weapon) {
                     request.placement = CompanyPlacement::exact;
                     if (const auto* footprint = economy.footprint_of(body); footprint != nullptr
                         && !math::try_add(request.prototype.position.z, footprint->layer_z, request.prototype.position.z))
@@ -2156,14 +2223,14 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                     adjust_owned(carrier, false);
                     carrier.purchase_type = created->type;
                     adjust_owned(carrier, true);
-                    for (const auto& profile : hero->riders) {
+                    for (const auto& rider_profile : hero->riders) {
                         if (stage.next_id == invalid_entity_id)
                             return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit, "stable rider ID space exhausted"));
                         CarriedObject rider;
                         rider.entity_id = stage.next_id;
-                        rider.type_id = profile.type;
-                        rider.named_hero = profile.named;
-                        rider.generic_hero = profile.generic;
+                        rider.type_id = rider_profile.type;
+                        rider.named_hero = rider_profile.named;
+                        rider.generic_hero = rider_profile.generic;
                         if (!contain_object(carrier, rider, false))
                             return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid rider parent"));
                         stage.next_id = stage.next_id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : stage.next_id + 1;

@@ -44,6 +44,9 @@ struct CampaignFacts final {
     bool tutorial{};
     bool supports_custom_settings{true};
     std::int64_t starting_credits{};
+    // WGP-68/74: the limits of the advanced options' credits slider, not of the authored credits.
+    std::int64_t minimum_custom_credits{0};
+    std::int64_t maximum_custom_credits{10000};
     std::int64_t starting_tech{};
     std::int64_t maximum_tech{5};
     std::int64_t minimum_custom_tech{1};
@@ -95,12 +98,14 @@ public:
     // captions. Before a campaign is selected, the whole playable faction table is offered.
     [[nodiscard]] const std::vector<FactionChoice>& factions() const noexcept { return factions_; }
 
-    // Opening the screen: no row (WGP-66: a profile's last campaign is not stored yet), the last
-    // faction and the normal difficulty (WGP-40).
-    void reset();
+    // Opening the screen: the row of the profile's last campaign, or no row when the list has no such entry (WGP-66; FES-15:
+    // the tutorial picker's first row), the first faction (DEV-52) and the normal difficulty (WGP-40).
+    void reset(std::string_view last_campaign = {});
     void select_row(std::optional<std::size_t> row);
     [[nodiscard]] std::optional<std::size_t> selected_row() const noexcept { return row_; }
     [[nodiscard]] const CampaignRow* selected() const noexcept;
+    // WGP-67: the selected row's own entry, which the profile remembers; empty with none.
+    [[nodiscard]] std::string_view selected_name() const noexcept;
     // The description box: the selected row's, empty with none (WGP-40).
     [[nodiscard]] std::string_view description() const noexcept;
 
@@ -132,12 +137,22 @@ public:
         std::int64_t starting{}; // displayed coordinates (WGP-190)
         std::int64_t maximum{};
         bool custom{};
+        std::int64_t credits{}; // WGP-70: an authored value may lie outside the slider's limits until it is edited
+        bool always_auto_resolve{}; // WGP-71: the drop-down offers Always and Ask, Ask by default
     };
     bool open_options();
     void close_options(bool accept);
     void default_options();
     bool select_starting_tech(std::int64_t displayed);
     bool select_maximum_tech(std::int64_t displayed);
+    bool select_always_auto_resolve(bool always);
+    // WGP-68: a slider edit, a value between the limits, taken to its 1000-credit step.
+    bool select_credits(double value);
+    [[nodiscard]] std::int64_t minimum_credits() const noexcept;
+    [[nodiscard]] std::int64_t maximum_credits() const noexcept;
+    // Where the slider stands: the working credits inside its limits.
+    [[nodiscard]] std::int64_t shown_credits() const noexcept;
+    [[nodiscard]] double credits_button_step() const noexcept;
     [[nodiscard]] bool options_open() const noexcept { return editing_.has_value(); }
     [[nodiscard]] TechOptions tech_options() const noexcept;
     [[nodiscard]] std::int64_t minimum_tech() const noexcept;
@@ -155,6 +170,7 @@ private:
     bool options_visible_{false};
     void refresh_options_visible() noexcept;
     void refresh_factions();
+    void select_opening_row();
     CampaignDifficulty difficulty_{CampaignDifficulty::normal};
     std::optional<TechOptions> accepted_{};
     std::optional<TechOptions> editing_{};

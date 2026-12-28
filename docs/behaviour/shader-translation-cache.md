@@ -7,8 +7,8 @@ This is an EAWR cache policy, with no claim about the original game's cache.
   digest includes logical roots, root/include bytes, include parent context,
   ordered macros/options, stage entries/profiles, verified complete compiler
   package/lock digest and ABI/capability manifest, descriptor/parser, translator,
-  emitter, binding/state/technique/admission/selection/resolver policies, engine
-  and shader ABI, language/backend/renderer/platform/architecture, and finite
+  binding/state/admission/selection/resolver policies, shader ABI,
+  language/platform/architecture, and finite
   capability/variant tokens. Effective layer/mount and opt-out provenance remain
   in the outer activation result even when payloads share a key. Current time,
   team, light, fade and instance values stay dynamic. Timestamps are never content
@@ -44,6 +44,15 @@ This is an EAWR cache policy, with no claim about the original game's cache.
   modifying their targets. Contract tests hold an independent native lease,
   race two writer threads and exercise each link position. If host privileges
   prevent link creation, those cases print an explicit skip reason.
+
+- **STC-08 — only the translator's output is stored.** An entry holds the translated stage (its bytecode, SPIR-V, GLSL and reflection),
+  a compiled source stage, or the translator's own refusal. Three things happen after the entry is read, at every start, and leave no
+  trace in it: our step that turns the stage into the engine's shader language, the choice of a technique (every technique's stages are
+  translated and stored, each under its own bytecode's hash, so an entry cannot answer for another choice), and the question
+  whether the engine and the driver accept the shader. The key therefore names no engine version, renderer, graphics driver, card
+  vendor, detail setting or version of our step: a change of those translates nothing again. Nor does it name the layer or
+  archive a file came from: a layer is named by its place in the chain, so another mod order that supplies the same files
+  finds the same entries.
 
 The compile/reflect payload format and finite capability/variant vocabulary
 belong to their producers. This helper does not define another effect descriptor

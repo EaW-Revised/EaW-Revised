@@ -100,12 +100,10 @@ core::Diagnostic galactic_start_aborted(const std::optional<net::LobbyNotice>& n
     if (notice) return net::lobby_diagnostic(notice->reason, notice->message);
     return net::lobby_diagnostic(net::LobbyReason::setup_failed, "The campaign room ended before commitment.");
 }
-std::string failure_log_detail(const core::Diagnostic& diagnostic) {
-    const bool known = diagnostic.code.starts_with("EAWR-NET-03")
-        || (diagnostic.code.starts_with("EAWR-NET-16") && diagnostic.code != "EAWR-NET-1762" && diagnostic.code != "EAWR-NET-1764");
-    if (!known || diagnostic.message.empty()) return {};
-    // One line, no quotes, and no token that looks like a path: a derivation error may carry a file name.
-    const auto text = net::sanitize_lobby_text(diagnostic.message, 160);
+namespace {
+// One line, no quotes, and no token that looks like a path: a derivation error may carry a file name.
+std::string log_message(const std::string& message, const std::size_t limit) {
+    const auto text = net::sanitize_lobby_text(message, limit);
     std::string out;
     std::size_t at = 0;
     while (at < text.size()) {
@@ -118,6 +116,19 @@ std::string failure_log_detail(const core::Diagnostic& diagnostic) {
     std::replace(out.begin(), out.end(), '"', '\'');
     return "message=\"" + out + "\"";
 }
+}
+std::string failure_log_detail(const core::Diagnostic& diagnostic) {
+    const bool known = diagnostic.code.starts_with("EAWR-NET-03") || diagnostic.code == "EAWR-NET-0402"
+        || (diagnostic.code.starts_with("EAWR-NET-16") && diagnostic.code != "EAWR-NET-1762" && diagnostic.code != "EAWR-NET-1764");
+    if (!known || diagnostic.message.empty()) return {};
+    return log_message(diagnostic.message, 160);
+}
+std::string lobby_refusal_log_detail(const core::Diagnostic& diagnostic) {
+    // The rule of failure_log_detail for network codes; every other code is this computer's own content or campaign error.
+    if (diagnostic.message.empty()) return {};
+    if (diagnostic.code.starts_with("EAWR-NET-") && failure_log_detail(diagnostic).empty()) return {};
+    return log_message(diagnostic.message, 512);
+}
 void handle_online_start_failure(const core::Diagnostic& error,
     const std::function<void(const core::Diagnostic&)>& feedback,
     const std::function<void(const core::Diagnostic&)>& end_room) {
@@ -126,7 +137,7 @@ void handle_online_start_failure(const core::Diagnostic& error,
 }
 using namespace lan_detail;
 net::LobbyReason lan_lobby_reason(const core::Diagnostic& error) {
-    for (unsigned value = 0; value <= static_cast<unsigned>(net::LobbyReason::mesh_incomplete); ++value)
+    for (unsigned value = 0; value <= static_cast<unsigned>(net::LobbyReason::load_timeout); ++value)
         if (error.code == net::lobby_diagnostic(static_cast<net::LobbyReason>(value), "").code) return static_cast<net::LobbyReason>(value);
     return net::LobbyReason::invalid_choice;
 }

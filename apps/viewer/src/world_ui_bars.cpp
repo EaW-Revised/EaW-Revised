@@ -137,15 +137,11 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         bool hovered_group{}; // an unselected land squad under the pointer
     };
     std::vector<Candidate> candidates;
-    const auto add = [&candidates](const ui::BattleUnit& unit, const sim::EntityId entity) {
-        if (std::none_of(candidates.begin(), candidates.end(), [entity](const Candidate& c) { return c.entity == entity; })) {
-            candidates.push_back({&unit, entity});
-        }
-    };
     const auto& units = *frame.units;
     const bool land = frame.live->land_terrain() != nullptr;
     const auto groups = land ? ui::land_bar_groups(units, *frame.selection) : std::vector<ui::LandBarGroup>{};
     ui::LandBarGroup hovered_group;
+    std::optional<std::size_t> hovered_unit;
     if (frame.hovered && *frame.hovered < units.size()) {
         const ui::BattleUnit& unit = units[*frame.hovered];
         // A selected land squad already has a bracket. Moving across its bodies
@@ -158,17 +154,14 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
                     if (units[slot].entity == unit.entity && units[slot].part != sim::invalid_entity_id)
                         hovered_group.slots.push_back(slot);
             } else {
-                add(unit, unit.part != sim::invalid_entity_id ? unit.part : unit.entity);
+                hovered_unit = *frame.hovered;
             }
         }
     }
-    for (const ui::BattleUnit& unit : units) {
-        // WU-16 (#502): only these reach the bar rules; an unhovered, unselected unit shows none
-        // even at critical health, and hovering a squadron's icon adds none of its craft.
-        const bool craft = unit.part != sim::invalid_entity_id;
-        const bool selected = !craft && frame.selection->contains(unit.entity);
-        if (ui::bar_candidate(false, selected)) add(unit, craft ? unit.part : unit.entity);
-    }
+    // WU-16 (#502): only these reach the bar rules; an unhovered, unselected unit shows none
+    // even at critical health, and hovering a squadron's icon adds none of its craft.
+    for (const auto& [slot, entity] : ui::bar_candidates(units, *frame.selection, hovered_unit))
+        candidates.push_back({&units[slot], entity});
     const auto add_group = [&](const ui::LandBarGroup& group, const bool hovered) {
         if (frame.live->snapshot_index().is_script_hidden(group.root)) return;
         // A mixed squad can have a non-durable body first. Choose a real

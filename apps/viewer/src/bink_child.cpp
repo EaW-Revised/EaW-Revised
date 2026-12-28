@@ -104,18 +104,21 @@ public:
         metadata_ = metadata; source_size_ = source.size();
         // #9022: audio only when the child opened track 0 with the header's own format and a bound
         // inside our slot; anything else plays the picture silently.
+        const std::uint32_t audio_max = exchange_->audio_max; // read once: the child can still write to the mapping
         audio_ = exchange_->audio_channels != 0;
         if (audio_ && (exchange_->audio_rate != metadata.audio_rate || exchange_->audio_bits != 16
-                || exchange_->audio_channels != metadata.audio_channels || exchange_->audio_max == 0
-                || exchange_->audio_max > audio_slot)) audio_ = false;
+                || exchange_->audio_channels != metadata.audio_channels || audio_max == 0
+                || audio_max > audio_slot)) audio_ = false;
         audio_note_ = metadata.audio_tracks != 0 && !audio_;
-        audio_max_ = audio_ ? exchange_->audio_max : 0;
+        audio_max_ = audio_ ? audio_max : 0;
         return true;
     }
     bool next(BinkFrame& frame) override {
+        // The child can still write to the mapping, so its sizes are only compared with ours, never used to copy.
+        const auto output = static_cast<std::uint64_t>(metadata_.width) * metadata_.height * 4;
         exchange_->status = 0; exchange_->command = 1;
         if (!SetEvent(request_.value) || !wait() || exchange_->status != 1
-            || exchange_->output_size != static_cast<std::uint64_t>(metadata_.width) * metadata_.height * 4
+            || exchange_->output_size != output
             || exchange_->width != metadata_.width || exchange_->height != metadata_.height
             || exchange_->rate_numerator != metadata_.rate_numerator
             || exchange_->rate_denominator != metadata_.rate_denominator) return false;
@@ -128,14 +131,14 @@ public:
             frame.trace_last = exchange_->trace_last;
         }
         const auto* begin = reinterpret_cast<const std::uint8_t*>(exchange_ + 1) + source_size_;
-        frame.rgba.assign(begin, begin + exchange_->output_size);
+        frame.rgba.assign(begin, begin + output);
         frame.pcm.clear();
         if (audio_) {
             const std::uint32_t bytes = exchange_->audio_size;
             if (bytes > audio_max_ || bytes % (metadata_.audio_channels * 2U) != 0) return false;
             frame.audio_rate = metadata_.audio_rate; frame.audio_channels = metadata_.audio_channels;
             frame.pcm.resize(bytes / 2U);
-            const auto* slot = reinterpret_cast<const std::uint8_t*>(exchange_) + bink_audio_offset(source_size_, exchange_->output_size);
+            const auto* slot = reinterpret_cast<const std::uint8_t*>(exchange_) + bink_audio_offset(source_size_, output);
             if (bytes != 0) std::memcpy(frame.pcm.data(), slot, bytes);
         }
         frame.audio_unavailable = audio_note_;

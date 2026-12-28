@@ -36,31 +36,6 @@ from tools.numeric_ranges.ted import (
     MegEntry, TedExtent, read_exact, read_meg_index, parse_ted_extent_bytes, ted_files, analyse_ted_sources, analyse_ted_archives
 )
 
-AnalysisError.__module__ = __name__
-LabelledPath.__module__ = __name__
-Evidence.__module__ = __name__
-RangeAccumulator.__module__ = __name__
-MegEntry.__module__ = __name__
-TedExtent.__module__ = __name__
-decimal_text.__module__ = __name__
-optional_evidence.__module__ = __name__
-magnitude_evidence.__module__ = __name__
-parse_labelled_path.__module__ = __name__
-sha256_path.__module__ = __name__
-parse_numeric_text.__module__ = __name__
-local_tag.__module__ = __name__
-categories_for_tag.__module__ = __name__
-xml_files.__module__ = __name__
-analyse_xml_roots.__module__ = __name__
-read_exact.__module__ = __name__
-read_meg_index.__module__ = __name__
-parse_ted_extent_bytes.__module__ = __name__
-ted_files.__module__ = __name__
-analyse_ted_sources.__module__ = __name__
-analyse_ted_archives.__module__ = __name__
-decimal_from_evidence.__module__ = __name__
-derive_headroom.__module__ = __name__
-
 
 def build_inventory(
     xml_roots: Sequence[LabelledPath],

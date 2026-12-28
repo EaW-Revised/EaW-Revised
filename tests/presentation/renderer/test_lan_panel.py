@@ -52,29 +52,57 @@ class LanPanelGpu(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lan-abort-") as temporary:
             output = Path(os.environ.get("EAWR_LAN_EYECHECK", temporary)).resolve() / "abort"
             output.mkdir(parents=True, exist_ok=True)
-            for state in ("barrier", "peer_left", "failed_peer"):
-                for gesture in ("click:screen=640,406", "key:Escape"):
+            # LanLeave is centered at (380, 246) in the centered 820 x 280 status panel.
+            leave = "click:screen=610,466"
+            for state in ("barrier", "peer_left", "failed_peer", "load_timeout"):
+                gestures = ("",) if state == "load_timeout" else (leave, "key:Escape")
+                for gesture in gestures:
                     with self.subTest(state=state, gesture=gesture):
-                        name = state + ("-button" if gesture.startswith("click") else "-escape")
+                        name = state + ("-button" if gesture.startswith("click") else "-escape" if gesture else "-auto")
                         report = output / (name + ".json")
-                        capture_args = (["--eawr-camera-interactive"] if state == "failed_peer" else
+                        gesture_args = ["--eawr-live-input", "f30:" + gesture] if gesture else []
+                        capture_args = (["--eawr-camera-interactive"] if state in ("failed_peer", "load_timeout") else
                             ["--eawr-capture", str(output / (name + ".png")), "--eawr-live-capture-frames", "10"])
                         result = subprocess.run([
                             os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
                             "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-live-session", "m2",
                             "--eawr-map", "data/art/maps/_mp_space_coruscant.ted", "--eawr-populate",
                             "--eawr-live-lan-test", state, "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
-                            "--eawr-report", str(report), *capture_args, "--eawr-live-input", "f30:" + gesture,
+                            "--eawr-report", str(report), *capture_args, *gesture_args,
                             "--eawr-live-ticks", "10000", "--eawr-live-ai", "off", "--eawr-audio", "off",
                             "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on"],
                             cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
                         (output / (name + ".log")).write_text(result.stdout, encoding="utf-8")
                         self.assertEqual(result.returncode, 0, result.stdout[-6000:])
                         live = json.loads(report.read_text(encoding="utf-8"))["live_session"]
-                        self.assertEqual(live["phase"], "returning", "Leave returns without an agreed quit tick")
-                        if state == "failed_peer":
+                        self.assertEqual(live["phase"], "returning", "The battle returns without an agreed quit tick")
+                        if state == "load_timeout":
+                            # The exit watchdog preserves the requested exit code even if
+                            # the engine hangs after freeing the viewer host.
+                            self.assertIn("extension shutdown: done", result.stdout, result.stdout[-3000:])
+                            self.assertIn("Timed out waiting for Mira to finish loading", live["lan_message"])
+                            self.assertIn("event=battle-end reason=connection-loss tick=0 code=EAWR-NET-0306", result.stdout)
+                            self.assertNotIn("event=quit-request", result.stdout)
+                            sidecar = Path(live["failure_replay"] + ".connection-loss.json")
+                            failure = json.loads(sidecar.read_text(encoding="utf-8"))
+                            self.assertEqual(failure["peer"], "Mira")
+                            self.assertEqual(failure["code"], "EAWR-NET-0306")
+                            self.assertEqual(failure["completed_tick"], 0)
+                        elif state == "failed_peer":
                             self.assertIn("EAWR-NET-0305", live["error"])
+                            self.assertIn("lost during game setup", live["lan_message"])
+                            self.assertIn("EAWR-NET-0305", live["lan_message"])
+                            self.assertIn("event=battle-end reason=connection-loss tick=0 code=EAWR-NET-0305", result.stdout)
                             self.assertEqual(live["completed_ticks"], 0)
+                            builds = [line.removeprefix("EAWR-BUILD ").strip() for line in result.stdout.splitlines()
+                                      if line.startswith("EAWR-BUILD ")]
+                            self.assertEqual(len(builds), 1)
+                            self.assertTrue(builds[0])
+                            for suffix in (".failure.json", ".connection-loss.json"):
+                                sidecar = Path(live["failure_replay"] + suffix)
+                                failure = json.loads(sidecar.read_text(encoding="utf-8"))
+                                self.assertEqual(failure["code"], "EAWR-NET-0305")
+                                self.assertEqual(failure["build"], builds[0])
                         else:
                             self.assertTrue((output / (name + "_f0010.png")).exists())
 
@@ -94,8 +122,11 @@ class LanPanelGpu(unittest.TestCase):
                     (output / (state + "-escape.log")).write_text(result.stdout, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout[-6000:])
                     data = json.loads(report.read_text(encoding="utf-8"))
-                    self.assertNotEqual(data["live_session"]["phase"], "returning", "decided Escape keeps the battle view")
-                    self.assertEqual(data["hud"]["battle_overlay"]["end_panel"]["title"], title)
+                    # MNU-45 routes Escape to Continue once the result dialog owns input.
+                    panel = data["hud"]["battle_overlay"]["end_panel"]
+                    self.assertTrue(panel["authored_dialog"])
+                    self.assertEqual(panel["title"], title)
+                    self.assertEqual(data["live_session"]["phase"], "returning", "Escape continues from the result dialog")
 
     def test_facade_states(self):
         with tempfile.TemporaryDirectory(prefix="lan-panel-") as temporary:

@@ -49,13 +49,7 @@ void GalacticMode::State::service_lan_hud() {
             lan_roster.chat_colour_in_battle = in_battle;
         }
     }
-    for (const auto& refusal : view.clock_refusals) {
-        if (refusal.seat == options.lan_match->local_seat() && refusal.completed_tick > lan_clock_refusal_seen) {
-            lan_clock_refusal_seen = refusal.completed_tick;
-            pause_guard = galactic_view::PauseToggleGuard{};
-            speed_guard.reset();
-        }
-    }
+    lan_clock_refusals.release(view, options.lan_match->local_seat(), pause_guard, speed_guard);
     if (galactic_lan_gameplay_enabled(view) && game && !game->frame(sim::SeatId{galaxy->local.seat}).battle
         && galactic_view::lan_releases_departed_pause(view, options.lan_players, options.lan_match->local_seat())) request_pause(false);
     if (displayed_snapshot)
@@ -285,7 +279,7 @@ void GalacticMode::State::service_lan_disconnect(const galactic_view::LanDisconn
     if (pressed(ui.quit, true, dialog.quit_enabled)) leave_requested = true; // the in-game menu's Quit: the seat leaves
 }
 
-// Hot join PR A: the Rejoin entry (a lost connection of a match of three or more) and its progress screen. The press goes through
+// Hot join PR A: the Rejoin entry of a player who lost the connection and its progress screen. The press goes through
 // GalacticLanMatch::request_rejoin, the same call the acceptance run makes; the screen text is lan_rejoin_screen (pure, tested).
 void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const std::uint64_t now_ms) {
     if (!host || !hud || !options.lan_match || !kit_theme_builder) return;
@@ -351,6 +345,13 @@ void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const 
         quit->set_text(String::utf8(lan_disconnect.words.quit.c_str()));
         panel->add_child(quit);
         lan_rejoin.quit = quit;
+        auto* alone = memnew(EawrUiButton);
+        alone->set_name("GalacticLanRejoinAlone");
+        alone->set_fit_to_rect(true);
+        alone->set_toggle_mode(true);
+        alone->set_text(String::utf8(lan_disconnect.words.continue_alone.c_str()));
+        panel->add_child(alone);
+        lan_rejoin.alone = alone;
         lan_rejoin.root->add_child(panel);
         lan_rejoin.panel = panel;
     }
@@ -369,6 +370,8 @@ void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const 
         lan_rejoin.button->set_size({px(200), px(36)});
         lan_rejoin.quit->set_position({panel_w - pad - px(200), panel_h - pad - px(36)});
         lan_rejoin.quit->set_size({px(200), px(36)});
+        lan_rejoin.alone->set_position({pad, panel_h - pad - px(36)}); // left of Rejoin: two buttons of 200 and two gaps of 10 are taken
+        lan_rejoin.alone->set_size({panel_w - 2 * pad - 2 * px(200) - 2 * px(10), px(36)});
     }
     lan_rejoin.root->set_visible(screen.shown);
     if (!screen.shown) return;
@@ -394,6 +397,12 @@ void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const 
             ++lan_rejoin.pressed_count;
             static_cast<void>(options.lan_match->request_rejoin());
         }
+    }
+    auto* alone = static_cast<EawrUiButton*>(lan_rejoin.alone);
+    alone->set_visible(screen.alone);
+    if (alone->is_pressed()) {
+        alone->set_pressed_no_signal(false);
+        if (screen.alone) options.lan_match->continue_alone();
     }
     auto* quit = static_cast<EawrUiButton*>(lan_rejoin.quit);
     quit->set_visible(screen.quit);
@@ -563,7 +572,7 @@ godot::Ref<godot::Texture2D> GalacticMode::State::LanRosterHost::faction_icon(co
 
 // The Players list rides the command-bar route (the same authored-data path as the production tray and the skirmish roster): the
 // frame art and text of the mounted skin, placed by the layered Data/XML/RevisedMpRoster.xml. A skin or layer without the
-// definition (or without its entry template) has no list, with one warning; no dialog look is substituted.
+// definition (or without its entry template) has no list; no dialog look is substituted.
 void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRosterRow>& rows, const bool /*ended*/, const std::uint64_t signature) {
     if (!host || !hud || !command_bar || !hud_fonts || !filesystem) return;
     const auto size = hud->get_size();
@@ -590,6 +599,11 @@ void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRo
             request.kind = presentation::godot_backend::MpRosterBoard::Kind::galaxy;
             request.lines = lines;
             request.max_rows = lan_roster.board.layout()->galaxy_max_rows;
+            if (const auto cut = presentation::ui::mp_roster::cut_rows_warning(lines.size(), request.max_rows); !cut.empty() && !lan_roster.cut_warned) {
+                lan_roster.cut_warned = true;
+                godot::UtilityFunctions::push_warning(godot::String::utf8(core::format_diagnostic(
+                    core::Diagnostic{"EAWR-UI-MPR-003", core::Severity::warning, cut, {}, {}, {}, {}}).c_str()));
+            }
             request.header = godot::String::utf8((header.empty() ? std::string("Players") : header).c_str());
             LanRosterHost roster_host(*this);
             request.host = &roster_host;

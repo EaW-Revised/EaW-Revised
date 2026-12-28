@@ -3,7 +3,7 @@
      income readout (#9399; the title is the readout's authored Tooltip_Text, the labels are the retail economy keys):
      one row per income mechanism and income object, in the order listed here, then the total. Presentation only:
      it shows what the economy computes and never changes it. A mod replaces this file whole by shipping it higher
-     in the load order. A Source not listed is not shown, except Other and Blocked, which always show. -->
+     in the load order. A Source not listed has no row of its own: its income counts in Other. Other and Blocked always show. -->
 <Revised_Income_Breakdown>
     <Enabled>True</Enabled>
     <Line Source="Base">TEXT_ECONOMY_BASE_INCOME</Line>

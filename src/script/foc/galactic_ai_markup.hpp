@@ -60,6 +60,8 @@ public:
     [[nodiscard]] GalacticMarkupState state() const;
     [[nodiscard]] std::shared_ptr<const GalacticMarkupState> snapshot() const;
     [[nodiscard]] std::uint64_t revision() const noexcept;
+    // True inside query_with_state: value() then answers from a Lua transaction's own rows, which revision() does not show.
+    [[nodiscard]] bool private_query() const noexcept;
     [[nodiscard]] std::string record_sync_hash(bool cold = false) const;
     [[nodiscard]] std::size_t record_byte_upper_bound() const noexcept;
     [[nodiscard]] bool is_ai_player(tactical::PlayerId player) const { return ai_players_.contains(player); }

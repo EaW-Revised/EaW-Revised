@@ -122,7 +122,10 @@ func _process(_delta):
         self.assertEqual(len(list(directory.glob("page-*.png"))), 8)
         self.assertTrue(report.is_file(), result.stdout + result.stderr)
         data = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual(data["live_session"]["submitted_orders"], 1, "reference actions issued simulation commands")
+        # The HUD fixture exposes fast-forward, so startup submits both the
+        # normal-speed reset and the initial pause (TM-05 / WGM-05).
+        self.assertEqual(data["live_session"]["submitted_orders"], 2,
+            "reference actions must not issue simulation commands beyond startup's speed reset and pause")
 
 
 if __name__ == "__main__":

@@ -106,6 +106,8 @@ std::string_view section_name(const std::uint16_t id) noexcept {
     case SectionId::campaign_identity: return "campaign-identity";
     case SectionId::build_identity: return "build-identity";
     case SectionId::seating_record: return "seating-record";
+    case SectionId::name_record: return "name-record";
+    case SectionId::script_text_record: return "script-text-record";
     }
     return "unknown";
 }
@@ -315,6 +317,20 @@ std::string saved_build_identity(const Checkpoint& checkpoint) {
     const auto* at = checkpoint.find(SectionId::build_identity);
     if (at == nullptr) return {};
     return std::string(at->bytes.begin(), at->bytes.end());
+}
+
+Section encode_build_identity(const std::string_view build) {
+    return {static_cast<std::uint16_t>(SectionId::build_identity), 1, false, std::vector<std::uint8_t>(build.begin(), build.end())};
+}
+
+std::string saved_build_note(const Checkpoint& saved, const std::string_view running_build) {
+    const auto build = saved_build_identity(saved);
+    if (build == running_build) return {};
+    const auto running = "this is EAWR " + std::string(running_build) + ".";
+    if (build.empty()) return "The save does not name the EAWR build that made it (older builds did not record it); " + running;
+    // The section is a file's own text: only a plausible build name is repeated.
+    const bool plain = build.size() <= 128 && std::all_of(build.begin(), build.end(), [](const char c) { return c > ' ' && c <= '~'; });
+    return "The save was made by EAWR " + (plain ? build : std::string("(unreadable build name)")) + "; " + running;
 }
 
 namespace {

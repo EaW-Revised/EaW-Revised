@@ -1,4 +1,4 @@
-add_executable(data_tests main.cpp retail_values_tests.cpp tag_trace_tests.cpp xml_catalog_tests.cpp xml_inheritance_tests.cpp xml_override_tests.cpp xml_schema_tests.cpp)
+add_executable(data_tests main.cpp retail_values_tests.cpp tag_trace_tests.cpp xml_behavior_lists_tests.cpp xml_catalog_tests.cpp xml_inheritance_tests.cpp xml_override_tests.cpp xml_schema_tests.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(data_tests PRIVATE eawr::data eawr::vfs Threads::Threads)
 target_compile_features(data_tests PRIVATE cxx_std_20)
@@ -18,12 +18,30 @@ target_link_libraries(xml_installed_ml24_tests PRIVATE eawr::data eawr::vfs)
 target_compile_features(xml_installed_ml24_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(xml_installed_ml24_tests)
 eawr_add_game_data_test(NAME xml_installed_ml24_contracts COMMAND xml_installed_ml24_tests)
+# Catalog content digest (compare the printed line between two builds).
+add_executable(xml_resolved_digest_tests xml_resolved_digest_tests.cpp)
+target_link_libraries(xml_resolved_digest_tests PRIVATE eawr::data eawr::vfs eawr::core)
+target_compile_features(xml_resolved_digest_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(xml_resolved_digest_tests)
+eawr_add_game_data_test(NAME xml_resolved_digest_stock COMMAND xml_resolved_digest_tests stock)
+foreach(eawr_digest_mod remake 1125571106)
+    add_test(NAME xml_resolved_digest_mod_${eawr_digest_mod} COMMAND xml_resolved_digest_tests ${eawr_digest_mod})
+    set_tests_properties(xml_resolved_digest_mod_${eawr_digest_mod} PROPERTIES SKIP_RETURN_CODE 77 LABELS mod-data)
+endforeach()
 
 add_executable(xml_namespace_tests xml_namespace_tests.cpp)
 target_link_libraries(xml_namespace_tests PRIVATE eawr::data)
 target_compile_features(xml_namespace_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(xml_namespace_tests)
 add_test(NAME xml_namespace_contracts COMMAND xml_namespace_tests)
+
+# #7369: the same catalog, notes and hashes for every number of read-ahead threads.
+add_executable(xml_read_ahead_tests xml_read_ahead_tests.cpp)
+target_include_directories(xml_read_ahead_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/data")
+target_link_libraries(xml_read_ahead_tests PRIVATE eawr::data eawr::vfs pugixml::pugixml)
+target_compile_features(xml_read_ahead_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(xml_read_ahead_tests)
+add_test(NAME xml_read_ahead_contracts COMMAND xml_read_ahead_tests)
 
 # The data rules (docs/game-data-rules.md): the rules on invented objects, then on the installed game.
 add_executable(game_data_rules_tests game_data_rules_tests.cpp)

@@ -125,6 +125,12 @@ template <> struct Fields<Access::CommandSource> {
     }
 };
 
+template <> struct Fields<Access::LastingModifier> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.source, v.profile, v.owner);
+    }
+};
+
 template <> struct Fields<CompletedBuild> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.type, v.station, v.object, v.income_modifiers, v.level_up_service_frame, v.script_identity, v.script_position);
@@ -156,7 +162,8 @@ template <> struct Fields<session_detail::PendingCreation> {
 };
 
 template <> struct Fields<ScriptViewState> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set, v.opportunity_fire_prevented); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set, v.opportunity_fire_prevented);
+        if (a.reveal_switches) a(v.reveal_disable_count); }
 };
 
 template <> struct Fields<CorruptSystemsState> {
@@ -372,6 +379,7 @@ template <> struct Fields<Projectile> {
         a(v.id, v.shooter, v.owner, v.weapon, v.target, v.target_hardpoint, v.position, v.step, v.speed, v.travelled, v.max_travel, v.damage, v.damage_type, v.shield_damage, v.hitpoint_damage, v.allow_diminishing_firepower, v.internal_damage_misc, v.homing, v.locked, v.turn_rate, v.yaw, v.pitch, v.offset, v.energy_damage, v.ion_stun, v.blast, v.explosion_requested, v.source_damage_factor, v.disable_engines_frames, v.flight, v.muzzle_delay_until, v.damage_delay, v.profile_key, v.reflected);
         if (a.random_hardpoints) a(v.damages_random_hardpoints);
         if (a.combat_mods) a(v.combat_mod);
+        if (a.accelerating_projectiles) a(v.acceleration);
     }
 };
 

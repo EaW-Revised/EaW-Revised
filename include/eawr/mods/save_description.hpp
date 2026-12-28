@@ -14,6 +14,9 @@ namespace eawr::mods {
 inline constexpr std::size_t kMaxDescriptionLayers = 256;
 inline constexpr std::size_t kMaxDescriptionString = 4096;
 inline constexpr std::size_t kMaxDescriptionBytes = 1024 * 1024;
+// The first byte of an encoded description: the format this build writes, and the oldest one it still reads.
+inline constexpr std::uint8_t kDescriptionVersion = 3;
+inline constexpr std::uint8_t kOldestDescriptionVersion = 2;
 enum class DescriptionKeyKind : std::uint8_t { unknown = 0, workshop = 1, mods_folder = 2, manual = 3 };
 struct DescriptionEntry {
     DescriptionKeyKind kind = DescriptionKeyKind::unknown;
@@ -30,7 +33,7 @@ struct ModDescription {
     friend bool operator==(const ModDescription&, const ModDescription&) = default;
 };
 
-// Version 3, little endian. Both operations reject invalid or unrepresentable descriptions.
+// kDescriptionVersion, little endian. Both operations reject invalid or unrepresentable descriptions.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> encode_description(const ModDescription& description);
 [[nodiscard]] std::optional<ModDescription> decode_description(std::span<const std::uint8_t> bytes);
 [[nodiscard]] ModDescription describe_chain(const Chain& chain, std::span<const ModRecord> records);
@@ -52,5 +55,7 @@ struct DescriptionFinding {
 [[nodiscard]] std::vector<DescriptionFinding> compare_descriptions(const ModDescription& saved, const ModDescription& current);
 // Only definite differences prompt; unavailable identities, versions and checksums remain advisory findings.
 [[nodiscard]] bool description_needs_confirmation(const ModDescription& saved, const ModDescription& current);
+// A version as a message shows it: a mod may author an empty one.
+[[nodiscard]] std::string version_text(const std::string& version);
 [[nodiscard]] std::string describe_finding(const DescriptionFinding& finding);
 } // namespace eawr::mods

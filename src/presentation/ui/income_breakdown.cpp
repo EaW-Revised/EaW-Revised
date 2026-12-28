@@ -54,6 +54,26 @@ std::string_view default_key(const Kind kind) noexcept {
     return {};
 }
 
+// GIB-06: the income of the kinds the definition does not list goes to the Other row, so the rows keep adding up to the
+// planet's income (GIB-02). Nothing to fold: the published lines, unchanged.
+std::vector<sim::galactic::PlanetIncomeForecast::Line> listed_lines(const Definition& definition,
+    const std::vector<sim::galactic::PlanetIncomeForecast::Line>& published) {
+    const auto listed = [&](const Kind kind) {
+        return kind == Kind::other || kind == Kind::blocked
+            || std::any_of(definition.lines.begin(), definition.lines.end(), [&](const auto& row) { return row.kind == kind; });
+    };
+    std::vector<sim::galactic::PlanetIncomeForecast::Line> lines;
+    for (const auto& line : published) if (listed(line.kind)) lines.push_back(line);
+    for (const auto& line : published) {
+        if (listed(line.kind) || line.income.raw() == 0) continue;
+        const auto other = std::find_if(lines.begin(), lines.end(), [](const auto& row) { return row.kind == Kind::other; });
+        Fixed sum;
+        if (other != lines.end() && sim::math::try_add(other->income, line.income, sum)) other->income = sum;
+        else lines.push_back({Kind::other, 0, line.income});
+    }
+    return lines;
+}
+
 // `%s` in a label takes the object's display name.
 std::string substitute(std::string label, const std::string_view name) {
     if (const auto at = label.find("%s"); at != std::string::npos) label.replace(at, 2, name);
@@ -182,6 +202,15 @@ std::string format_amount(const Fixed value, const std::uint32_t decimals, const
     return sign ? "+" + digits : digits;
 }
 
+std::map<sim::galactic::TypeId, sim::galactic::PlanetId> planet_source_types(
+    const std::span<const sim::galactic::PlanetIncomeForecast> planets) {
+    std::map<sim::galactic::TypeId, sim::galactic::PlanetId> types;
+    for (const auto& planet : planets) if (planet.breakdown) for (const auto& line : *planet.breakdown)
+        if ((line.kind == Kind::source || line.kind == Kind::gambling) && line.source == planet.planet)
+            types.try_emplace(line.source_type, planet.planet);
+    return types;
+}
+
 std::vector<Row> unpermitted_rows(const Labels& labels, const std::optional<Fixed> corruption_cut, const std::optional<Fixed> piracy) {
     std::vector<Row> rows;
     const auto add = [&](const std::string_view key, const std::optional<Fixed> value, const std::string_view suffix) {
@@ -196,7 +225,7 @@ std::vector<Row> unpermitted_rows(const Labels& labels, const std::optional<Fixe
 
 std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs& inputs) {
     if (!definition.enabled || !inputs.planet || !inputs.planet->breakdown) return std::nullopt;
-    const auto& lines = *inputs.planet->breakdown;
+    const auto lines = listed_lines(definition, *inputs.planet->breakdown);
     const auto label = [&](const std::string_view key) {
         auto value = inputs.labels ? inputs.labels->text(key) : std::string{};
         return value.empty() ? std::string(key) : value;
@@ -221,10 +250,11 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
             std::string caption = label(*key);
             std::string group(*key);
             if (per_object) {
-                const auto object = inputs.labels ? inputs.labels->object(line.source_type, line.ability)
+                const auto block = line.kind == Kind::gambling ? own_text : line.ability;
+                const auto object = inputs.labels ? inputs.labels->object(line.source_type, block)
                                                   : std::optional<std::pair<std::string, std::string>>{};
                 std::string name = object ? object->second : std::string{};
-                group = inputs.labels ? inputs.labels->object_key(line.source_type, line.ability) : std::string{};
+                group = inputs.labels ? inputs.labels->object_key(line.source_type, block) : std::string{};
                 if (object) {
                     const auto custom = std::find_if(definition.object_labels.begin(), definition.object_labels.end(),
                         [&](const auto& item) { return core::iequals(item.type, object->first); });
@@ -277,7 +307,7 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         std::vector<Merged> merged;
         for (const auto& line : lines) {
             if (line.kind != kind) continue;
-            auto caption = caption_of(line.source_type, line.ability);
+            auto caption = caption_of(line.source_type, kind == Kind::gambling ? own_text : line.ability);
             auto at = (per_object && definition.merge_same_type) || inputs.sum_same_label
                 ? std::find_if(merged.begin(), merged.end(), [&](const auto& row) { return row.caption == caption; })
                 : merged.end();

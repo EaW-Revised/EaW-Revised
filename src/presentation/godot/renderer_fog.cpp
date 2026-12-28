@@ -1,5 +1,6 @@
 #include "renderer_internal.hpp"
 #include "shader_parameter_list.hpp"
+#include "legacy/battle_filters.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -90,15 +91,28 @@ void GodotRenderer::Impl::disable_fog() {
 
 void GodotRenderer::Impl::set_fog_team(const std::uint32_t team) {
     if (!fog_) return;
+    const bool changed = team != fog_->selection.team;
     fog_->selection.team = team;
     fog_->last_action.reset();
     fog_->last_rejection.reset();
+    // A team can change without another submit. Refresh the materials
+    // only after the cache has selected the texture and its mapping.
     apply_fog();
+    if (changed && translation_ && fog_->grids) {
+        if (auto* rendering = RenderingServer::get_singleton()) {
+            for (auto& [entity, instance] : instances_) {
+                if (!batch_translated_asset(instance.asset_id) || !fog_consumers_.contains(instance.asset_id)) continue;
+                auto resource = resources_.find(instance.asset_id);
+                if (resource != resources_.end()) update_translation(*rendering, entity, instance, resource->second);
+            }
+        }
+    }
 }
 
 void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
     if (!fog_) return;
     fog_->cache->reset_stream(fog_->selection.stream);
+    if (translation_) set_translation_grid();
     fog_->selection.stream = stream;
     fog_->grids.reset();
     fog_->submitted_tick.reset();
@@ -126,6 +140,8 @@ void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
         return failure(fog_diagnostic_codes::unsupported_consumer,
             "asset " + std::to_string(asset_id) + " is not a fog-stub-v1 consumer: " + reason);
     }
+    if (!separate_hull(*rendering, asset_id, resource->second))
+        return failure(diagnostic_codes::upload_failed, "could not copy the translated material pair");
     FogConsumer& consumer = fog_consumers_.emplace(asset_id,
         FogConsumer{.kind = *kind, .land_prop_rgb = land_prop_rgb}).first->second;
     // A consumer declared while fog is enabled receives the current grid.
@@ -215,7 +231,9 @@ void GodotRenderer::Impl::unregister_external_fog_material(const GodotRenderer::
     status.last_rejection = fog_->last_rejection;
     status.cache = fog_->cache->stats();
     status.live_textures = fog_->backend->live_textures();
-    status.attached_consumers = fog_->cache->consumers();
+    // The second material of a fading asset is a consumer of the grid too, but not one more surface (SAC-33).
+    status.attached_consumers = fog_->cache->consumers() - static_cast<std::size_t>(std::ranges::count_if(fog_consumers_,
+        [](const auto& item) { return item.second.second_id != fog::ConsumerId{}; }));
     const bool bound = active && *active == key;
     if (bound) status.bound_revision = fog_->cache->accepted(key)->revision();
     status.binding_retained = bound && fog_->last_rejection.has_value();
@@ -250,6 +268,10 @@ void GodotRenderer::Impl::unregister_external_fog_material(const GodotRenderer::
             evidence.fog_shader_code = utf8(rendering->shader_get_code(consumer.shader));
         }
         const RID& drawn = evidence.attached ? consumer.material : resource.material;
+        if (batch_translated_asset(asset)) {
+            const auto enabled = rendering->material_get_param(drawn, StringName("eawr_receive_shadows"));
+            evidence.translated_shadow_receiver = enabled.get_type() == Variant::BOOL && static_cast<bool>(enabled);
+        }
         const auto read_parameter = [&](const std::string_view parameter) {
             const Variant value = rendering->material_get_param(drawn,
                 StringName(String::utf8(parameter.data(), static_cast<int64_t>(parameter.size()))));
@@ -266,6 +288,7 @@ void GodotRenderer::Impl::unregister_external_fog_material(const GodotRenderer::
 void GodotRenderer::Impl::apply_fog() {
     if (!fog_ || !fog_->grids) return;
     auto result = fog_->cache->submit(*fog_->grids, fog_key());
+    if (translation_) set_translation_grid();
     if (result) {
         fog_->last_action = result.value();
         fog_->last_rejection.reset();
@@ -328,7 +351,11 @@ void GodotRenderer::Impl::apply_fog() {
     const Resource& resource, const bool land_prop) {
     const auto selected = legacy_shader_source(resource.description);
     if (!selected) return std::nullopt;
-    auto derived = derived_legacy_fog_variant(*selected, land_prop);
+    const legacy::Family* family = legacy::find_family(resource.description);
+    std::optional<std::string> clouded;
+    if (family && resource.clouded) clouded = cloud_layer_source::clouded(*selected, family->cloud_terms);
+    auto derived = derived_legacy_fog_variant(clouded ? std::string_view(*clouded) : *selected, land_prop,
+        land_prop && family && family->fog_of_war_at_place);
     if (!derived || !resource.shadow_receiving) return derived;
     return shadow_receiving_variant(*derived);
 }
@@ -408,7 +435,10 @@ void GodotRenderer::Impl::set_surface_material(
             }
             source = std::move(*receiving);
         }
+        // The environment's distance fog comes after the fog of war, as in the default material (R-FOG-06).
+        if (auto fogged = distance_fogged(source, resource.description.program)) source = std::move(*fogged);
         source = stored_output::backend_source(source);
+        legacy::apply_battle_filters(source, resource.filter_program, battle_filters_);
         // The fog variant of one program is the same text for every asset using it, so it shares through
         // the setup/session cache like the default material. The cache is keyed by source text only: a
         // program admitted by the default-material route with identical text is a hit here too, so the
@@ -435,6 +465,7 @@ void GodotRenderer::Impl::set_surface_material(
             rendering->shader_set_code(consumer.shader,
                 String::utf8(source.data(), static_cast<int64_t>(source.size())));
             if (const auto problem = fog_uniform_problem(*rendering, consumer.shader)) {
+                forget_shader_parameter_list(consumer.shader);
                 render_churn::free_rid(*rendering, consumer.shader, render_churn::Owner::model_resource);
                 consumer.shader = {};
                 return fog_rejection(*problem);
@@ -442,6 +473,7 @@ void GodotRenderer::Impl::set_surface_material(
             auto tokens = shader_tokens(source).value_or(std::vector<std::string>{});
             auto uniforms = reflected_uniforms(*rendering, consumer.shader);
             if (auto problem = portable_limit_problem(uniforms, tokens)) {
+                forget_shader_parameter_list(consumer.shader);
                 render_churn::free_rid(*rendering, consumer.shader, render_churn::Owner::model_resource);
                 consumer.shader = {};
                 return pushed(diagnostic_codes::shader_compile_failed,
@@ -469,6 +501,13 @@ void GodotRenderer::Impl::set_surface_material(
         set_surface_material(*rendering, resource, consumer.material);
     } else {
         consumer.material = resource.material;
+        if (batch_translated_asset(asset_id)) {
+            translated_fog_of_war(*rendering, asset_id, consumer.material, true, consumer.land_prop_rgb);
+            if (resource.second && resource.second->material.is_valid()) {
+                consumer.second_id = fog_->backend->register_material(resource.second->material);
+                static_cast<void>(fog_->cache->add_consumer(consumer.second_id));
+            }
+        }
     }
     consumer.id = fog_->backend->register_material(consumer.material);
     // add_consumer binds at once when a grid is already bound. It fails
@@ -483,14 +522,23 @@ void GodotRenderer::Impl::detach_fog_consumer(const sim::AssetId asset_id, FogCo
     static_cast<void>(fog_->cache->remove_consumer(consumer.id));
     fog_->backend->forget_material(consumer.id);
     consumer.id = {};
+    if (consumer.second_id != fog::ConsumerId{}) {
+        static_cast<void>(fog_->cache->remove_consumer(consumer.second_id));
+        fog_->backend->forget_material(consumer.second_id);
+        consumer.second_id = {};
+    }
     RenderingServer* rendering = RenderingServer::get_singleton();
+    if (rendering && consumer.kind == GodotRenderer::FogConsumerKind::modern_spatial && batch_translated_asset(asset_id))
+        translated_fog_of_war(*rendering, asset_id, consumer.material, false, {});
     if (consumer.shader.is_valid() && rendering) {
         const Resource& resource = resources_.at(asset_id);
         set_surface_material(*rendering, resource, resource.material);
         render_churn::free_rid(*rendering, consumer.material, render_churn::Owner::model_resource);
         // A cached program belongs to its cache; only an uncached one is the consumer's to free.
-        if (!consumer.shared_shader)
+        if (!consumer.shared_shader) {
+            forget_shader_parameter_list(consumer.shader);
             render_churn::free_rid(*rendering, consumer.shader, render_churn::Owner::model_resource);
+        }
     }
     consumer.shared_shader.reset();
     consumer.shader = {};

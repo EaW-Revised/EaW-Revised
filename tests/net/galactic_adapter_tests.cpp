@@ -18,6 +18,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -173,6 +174,7 @@ struct Rig {
         bool departures{false};
         std::size_t observers{0}; // trailing peers are observers on AI seats
         std::uint64_t initial_tick{};
+        net::UnconfirmedDeparture unconfirmed{net::UnconfirmedDeparture::continue_alone}; // with departures
     };
     Rig(galactic::GalacticSetup initial, const Options rig_options)
         : setup(std::move(initial)), options(rig_options), humans(human_seats(setup)),
@@ -206,7 +208,7 @@ struct Rig {
             session_options.input_delay = options.delay;
             session_options.final_tick_count = options.final_tick;
             session_options.completeness_timeout_ms = options.completeness_timeout_ms;
-            if (options.departures) session_options.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone;
+            if (options.departures) session_options.unconfirmed_departure = options.unconfirmed;
             sessions.push_back(require(net::LockstepSession::create(*adapters.back(), *transports.back(), seats, session_options, monitor)));
             if (options.departures)
                 sessions.back().enable_departures([](eawr::sim::SeatCommandKey key) {
@@ -462,6 +464,60 @@ void child_hash_and_execution_refusal() {
         "battle ticks keep the whole-game digest");
 }
 
+// #9223: clock orders of a seat that is bound to the battle without a player (the viewer never sends them) are refused by the
+// step and leave no trace in the shared clock: not in its pause, its pause actor, its speed budget or its agreed digest.
+void clock_orders_from_outside_the_battle() {
+    auto setup = versus_setup(); galactic_test::mark_multiplayer(setup);
+    const eawr::sim::SeatId outsider{1}, fighter{2}; // the outsider's orders come first in canonical order
+    const eawr::sim::InlineExecutor executor;
+    const math::Fixed twice = math::Fixed::from_raw(2 * math::Fixed::scale);
+    struct Run { std::vector<std::string> hashes; std::vector<std::uint32_t> depths; std::optional<eawr::sim::SeatId> actor; std::size_t refused{}; };
+    const auto run = [&](const bool forged) {
+        auto game = require(GameSession::create(setup));
+        net::GalacticAdapterOptions options;
+        options.child_battle_commands = true; options.clock_policy = net::GalacticClockPolicy::limited;
+        net::GalacticSessionAdapter adapter(game, executor, options);
+        eawr::campaign::ConflictRecord entry;
+        entry.id = game.galaxy().next_entity_id(); entry.planet = setup.planets.front().id;
+        entry.invader = 1; entry.defender = 2;
+        entry.tactical.content_identity = setup.content_identity;
+        entry.tactical.first_free_entity_id = entry.id + 1;
+        entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+        entry.seats = {{outsider, 0}, {fighter, 2}};
+        require(game.stage_battle(entry, {}, eawr::campaign::ScriptRequirement::none));
+        require(adapter.install({})); (void)require(adapter.step());
+        Run out;
+        const auto tick = [&](const std::vector<std::pair<eawr::sim::SeatId, galactic::CommandPayload>>& orders) {
+            std::vector<net::SeatInput> inputs; std::uint64_t sequence{};
+            for (const auto& [seat, payload] : orders) {
+                if (seat == outsider && !forged) continue;
+                const eawr::sim::SeatCommandKey key{game.completed_tick(), seat, ++sequence};
+                inputs.push_back({key, require(net::encode_galactic_input(key, payload))});
+            }
+            require(adapter.install(inputs));
+            out.hashes.push_back(require(adapter.step()).state_sha256);
+            out.depths.push_back(game.galaxy().clock().pause_depth);
+            const auto completed = adapter.take_tick();
+            for (const auto& row : completed->diagnostics)
+                if (row.message.find("a seat outside the battle cannot change its clock") != std::string::npos) ++out.refused;
+        };
+        tick({{outsider, galactic::PauseGalaxy{}}, {fighter, galactic::PauseGalaxy{}}});
+        out.actor = adapter.pause_actor();
+        expect(game.child_paused(), "the fighter's pause stops the battle");
+        tick({{outsider, galactic::ResumeGalaxy{}}});
+        expect(game.child_paused(), "a seat outside the battle cannot resume it");
+        for (unsigned step = 0; step < 8; ++step) tick({{outsider, galactic::SetSpeed{true, twice}}, {outsider, galactic::PauseGalaxy{}}});
+        tick({{outsider, galactic::ResumeGalaxy{}}, {fighter, galactic::ResumeGalaxy{}}});
+        expect(!game.child_paused(), "the fighter's resume runs the battle again");
+        return out;
+    };
+    const auto clean = run(false), forged = run(true);
+    expect(clean.actor == fighter && forged.actor == fighter, "the pause belongs to the fighter who gave it");
+    expect(forged.depths == clean.depths, "orders from outside the battle change no pause");
+    expect(forged.hashes == clean.hashes, "orders from outside the battle leave the agreed digest untouched");
+    expect(clean.refused == 0 && forged.refused == 19, "every such order is refused by name (" + std::to_string(forged.refused) + ")");
+}
+
 void unavailable_battle_callback_coop() {
     namespace ga = eawr::script::foc::galactic_ai;
     namespace auth = eawr::script::authoritative;
@@ -664,7 +720,8 @@ void pause_refusal_reaches_the_issuing_seat() {
         expect(seen[0] && seen[1], "both peers completed the tick that executed the clock inputs");
     };
     const auto refused_seats = [&](net::PeerIndex peer) {
-        const auto seats = rig.adapters[peer]->clock_refusals();
+        const auto seats = rig.adapters[peer]->pause_refusals();
+        expect(rig.adapters[peer]->speed_refusals().empty(), "a pause or resume is never reported as a refused speed change");
         return std::vector<eawr::sim::SeatId>(seats.begin(), seats.end());
     };
     // The first seat pauses, resumes and pauses again within the debounce: the third input is refused, the game runs.
@@ -1060,6 +1117,110 @@ void two_peer_split_continues_separately() {
     }
 }
 
+// Two players, host_continues: the host plays on whole, the guest's session ends until it chooses a campaign of its own.
+void host_keeps_the_campaign_of_two() {
+    for (const auto workers : {1U, 8U}) {
+        Rig::Options options;
+        options.final_tick = 80;
+        options.departures = true;
+        options.workers = {workers};
+        options.unconfirmed = net::UnconfirmedDeparture::host_continues;
+        Rig rig(policy_setup(), options);
+        for (std::uint64_t round = 0; round < 40; ++round) {
+            rig.network.round = round;
+            for (auto& session : rig.sessions) require(session.pump(round));
+        }
+        expect(!rig.sessions[0].can_continue_alone() && !rig.sessions[0].continue_alone(),
+            "host_continues: the host can never split the match");
+        rig.network.open[0] = rig.network.open[1] = false;
+        std::optional<eawr::core::Diagnostic> lost;
+        std::uint64_t round = 40;
+        const auto pump_host = [&] {
+            const auto result = require(rig.sessions[0].pump(round));
+            for (const auto& event : result.departure_events) rig.departures[0].push_back(event.key);
+        };
+        for (; round < 2000 && !(lost && rig.monitors[0]->agreed_end()); ++round) {
+            rig.network.round = round;
+            pump_host();
+            if (lost) continue;
+            if (const auto result = rig.sessions[1].pump(round); !result) lost = result.error();
+        }
+        expect(rig.adapters[0]->completed_tick() == options.final_tick && rig.monitors[0]->agreed_end() && !rig.sessions[0].split(),
+            "host_continues: the host plays to the end with no split");
+        expect(rig.departures[0].size() == 1 && rig.departures[0].front().seat == rig.humans[1],
+            "host_continues: the host applies one leave for the guest");
+        const auto stands = rig.adapters[1]->completed_tick();
+        expect(lost && lost->code == net::session_errors::link_closed && stands < options.final_tick,
+            "host_continues: the guest's session ends as a lost connection");
+        expect(!rig.sessions[1].split() && rig.sessions[1].can_continue_alone() && !rig.sessions[0].can_continue_alone(),
+            "host_continues: only the guest may continue alone, and has not yet");
+        const auto frozen = rig.adapters[1]->state_hash();
+        expect(!rig.sessions[1].pump(round) && rig.adapters[1]->state_hash() == frozen, "host_continues: the ended session changes nothing");
+        require(rig.sessions[1].continue_alone());
+        expect(!rig.sessions[1].can_continue_alone(), "host_continues: the choice is made once");
+        for (const auto limit = round + 2000; round < limit && !rig.monitors[1]->agreed_end(); ++round) {
+            rig.network.round = round;
+            const auto result = require(rig.sessions[1].pump(round));
+            for (const auto& event : result.departure_events) rig.departures[1].push_back(event.key);
+        }
+        expect(rig.adapters[1]->completed_tick() == options.final_tick && rig.monitors[1]->agreed_end() && rig.sessions[1].split(),
+            "host_continues: the guest plays on as a recorded split");
+        expect(rig.departures[1].size() == 1 && rig.departures[1].front().seat == rig.humans[0],
+            "host_continues: the guest applies one leave for the host");
+        for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+            const auto& policy = rig.games[peer]->galaxy().seat_control()->control;
+            expect(policy.controllers[peer].kind == galactic::FactionControl::human
+                && policy.controllers[1U - peer].kind == galactic::FactionControl::ai,
+                "host_continues: each campaign keeps its own human and the other's configured fallback");
+        }
+    }
+}
+
+// A seat that departed ends its own session only: its abort, sent over a stream that opened again, ends nobody else's match.
+void departed_seat_cannot_end_the_match(const std::uint32_t humans) {
+    const std::string label = "abort of a departed seat, " + std::to_string(humans) + " players: ";
+    Rig::Options options;
+    options.final_tick = 80;
+    options.departures = true;
+    options.workers = {1, 2, 4, 8};
+    options.unconfirmed = net::UnconfirmedDeparture::host_continues;
+    Rig rig(humans == 2 ? policy_setup() : coop_policy_setup(humans), options);
+    const net::PeerIndex leaver = humans - 1;
+    std::vector<unsigned> aborts(humans);
+    rig.network.before_send = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) {
+        if (from == leaver && !frame.empty() && frame.front() == net::session_abort_kind) ++aborts[to];
+    };
+    bool cut = false, told = false;
+    for (std::uint64_t round = 0; round < 20'000; ++round) {
+        rig.network.round = round;
+        if (!cut && rig.adapters[leaver]->completed_tick() >= 12) { cut = true; rig.network.open[leaver] = false; }
+        bool settled = cut, finished = true;
+        for (net::PeerIndex peer = 0; peer < humans; ++peer) {
+            if (cut && peer == leaver) continue;
+            const auto result = rig.sessions[peer].pump(round);
+            expect(static_cast<bool>(result), label + "no survivor's session ends" + (result ? std::string{} : " (" + result.error().code + ")"));
+            if (!result) return;
+            for (const auto& event : result.value().departure_events) rig.departures[peer].push_back(event.key);
+            settled = settled && !rig.departures[peer].empty();
+            finished = finished && rig.adapters[peer]->completed_tick() == options.final_tick && rig.monitors[peer]->agreed_end();
+        }
+        if (settled && !told) {
+            told = true;
+            rig.network.open[leaver] = true;
+            eawr::core::Diagnostic error; error.code = std::string(net::session_errors::simulation); error.message = "the returner's own fault";
+            rig.sessions[leaver].announce_abort(error);
+        }
+        if (told && finished) break;
+    }
+    expect(told, label + "every survivor departed the lost seat");
+    for (net::PeerIndex peer = 0; peer < leaver; ++peer) {
+        expect(aborts[peer] == 1, label + "the abort reached every survivor");
+        expect(rig.adapters[peer]->completed_tick() == options.final_tick && rig.monitors[peer]->agreed_end()
+            && rig.adapters[peer]->state_hash() == rig.adapters[0]->state_hash(), label + "the survivors play to the end on one state");
+        expect(rig.departures[peer].size() == 1 && rig.departures[peer].front().seat == rig.humans[leaver], label + "only the lost seat departed");
+    }
+}
+
 void multiple_survivors_keep_confirmation_policy() {
     Rig::Options options;
     options.final_tick = 80;
@@ -1183,6 +1344,50 @@ net::RecoveryDigest recovery_digest(std::string_view text) {
     for (std::size_t index = 0; index < digest.size(); ++index)
         digest[index] = static_cast<std::uint8_t>((nibble(text[index * 2]) << 4U) | nibble(text[index * 2 + 1]));
     return digest;
+}
+// When the source stops the catch-up rounds: by the hold the others would have, with the numbers of a big mod measured on the rig.
+void catch_up_judge_contracts() {
+    constexpr std::uint64_t margin = 68, limit = 30'000, ample = 1'000'000'000'000'000;
+    struct Outcome { unsigned rounds{}; std::uint64_t hold_ms{}, left_ms{}; };
+    // The match plays a tick in `live_us`, the returner replays one in `replay_us`; every round costs `extra_us` more.
+    const auto play = [&](std::uint64_t gap, const std::uint64_t live_us, const std::uint64_t replay_us, const std::uint64_t extra_us, const unsigned most, const std::uint64_t time_ms = 1'000'000'000'000'000) {
+        net::GalacticCatchUpJudge judge; Outcome out; std::uint64_t replayed{}, round_ms{}; out.left_ms = time_ms;
+        while (out.rounds < most && out.left_ms && judge.another_round(gap, replayed, round_ms, margin, limit, out.left_ms, false)) {
+            ++out.rounds; replayed = gap; round_ms = (replayed * replay_us + extra_us) / 1000; gap = round_ms * 1000 / live_us;
+            out.left_ms -= std::min(out.left_ms, round_ms);
+        }
+        out.hold_ms = net::GalacticCatchUpJudge::hold_ms(gap, replayed, round_ms, margin);
+        return out;
+    };
+    const auto big = play(2136, 57'000, 48'000, 300'000, 200);
+    expect(big.rounds > 5 && big.rounds < 40 && big.hold_ms <= 5'000, "a big mod's returner catches up until the hold is on target: "
+        + std::to_string(big.rounds) + " rounds, " + std::to_string(big.hold_ms) + " ms");
+    const auto small = play(487, 16'600, 1'200, 10'000, 200);
+    expect(small.rounds == 1 && small.hold_ms < 100, "a stock return is fenced after one round");
+    expect(play(100, 57'000, 48'000, 0, 200).rounds == 0, "a short gap is fenced at once");
+    const auto slower = play(150, 57'000, 74'000, 0, 200);
+    expect(slower.rounds == 1 && slower.hold_ms < limit, "a returner slower than the match is fenced while the hold is still allowed");
+    expect(play(1000, 57'000, 74'000, 0, 50).rounds == 50, "a hold over the limit never starts");
+    // An allowed hold is not passed up until the 30 minutes are over (240 s of them went into the transfer and the rebuild).
+    struct Pace { std::uint64_t gap, live_us, replay_us; };
+    for (const auto& pace : {Pace{2136, 57'000, 53'000}, Pace{800, 57'000, 55'000}, Pace{370, 57'000, 62'000}}) {
+        const auto out = play(pace.gap, pace.live_us, pace.replay_us, 300'000, 1000, 1'560'000);
+        expect(out.hold_ms <= limit && out.left_ms > 2 * limit, "gap " + std::to_string(pace.gap) + " at " + std::to_string(pace.replay_us)
+            + " us per tick is fenced in time: hold " + std::to_string(out.hold_ms) + " ms, " + std::to_string(out.left_ms) + " ms left");
+    }
+    // The rig run: one round without a better gap (242 after 233 ticks) ended the rounds with a hold of 14.7 s ahead.
+    const std::vector<std::uint64_t> gaps{2136, 1920, 2122, 1753, 1244, 1101, 791, 652, 580, 466, 400, 323, 233, 242},
+        took{102'800, 113'200, 102'200, 79'400, 63'900, 50'400, 39'300, 33'500, 28'400, 23'400, 18'900, 15'500, 13'600};
+    net::GalacticCatchUpJudge judge;
+    expect(judge.another_round(gaps.front(), 0, 0, margin, limit, ample, false), "the first gap needs a round");
+    for (std::size_t at = 1; at < gaps.size(); ++at)
+        expect(judge.another_round(gaps[at], gaps[at - 1], took[at - 1], margin, limit, ample, false), "a noisy round does not end the rounds: gap " + std::to_string(gaps[at]));
+    for (unsigned round = 0; round < 2; ++round)
+        expect(judge.another_round(240, 240, 13'700, margin, limit, ample, false) == (round == 0), "three rounds without a better gap do");
+    // A round across a save is slow and says nothing about the pace.
+    net::GalacticCatchUpJudge crossing;
+    expect(crossing.another_round(200, 0, 0, margin, limit, ample, false) && crossing.another_round(280, 200, 15'000, margin, limit, ample, true)
+        && crossing.another_round(230, 280, 14'000, margin, limit, ample, false), "a round across a save is not a round without a better gap");
 }
 std::optional<net::GalacticRecoveryWorker::Result> wait_recovery(net::GalacticRecoveryWorker& worker,
     const net::GalacticRecoveryAnchor& barrier) {
@@ -1308,6 +1513,39 @@ void checkpoint_recovery_contracts() {
             expect(!net::decode_galactic_recovery_delta(cut, staged), "a cut delta refuses");
             auto moved = delta; moved[8] ^= 1U; // the new frontier's tick
             expect(!net::decode_galactic_recovery_delta(moved, staged), "a delta whose frontier does not match its rows refuses");
+            // An agreed save three ticks after the staged frontier: the delta carries the ticks up to it, the base and the ticks after it.
+            const auto anchor_at = [&](const std::size_t rows) {
+                auto at = anchor; at.completed_tick += rows; at.state = package.ticks[rows - 1].state; return at;
+            };
+            auto saved = package;
+            saved.checkpoint = anchor_at(8); saved.checkpoint_digest.fill(9); saved.rebases_history = true;
+            saved.lead.assign(package.ticks.begin() + 5, package.ticks.begin() + 8);
+            saved.ticks.assign(package.ticks.begin() + 8, package.ticks.end());
+            net::RecoveryDigest first{}; first.fill(3);
+            saved.bases = {{anchor_at(6), first, {{{1}, 4}}}, {saved.checkpoint, saved.checkpoint_digest, {{{1}, 9}, {{2}, 0}}}};
+            const auto across = require(net::encode_galactic_recovery_delta(saved, staged.frontier.completed_tick));
+            const auto crossed = require(net::decode_galactic_recovery_delta(across, staged));
+            expect(crossed.checkpoint == saved.checkpoint && crossed.checkpoint_digest == saved.checkpoint_digest && crossed.frontier == package.frontier
+                && crossed.bases == saved.bases && crossed.lead.size() == 3 && crossed.ticks.size() == saved.ticks.size() && crossed.rebases_history
+                && !crossed.bytes, "a delta across a save names the new base and leaves its bytes to the returner");
+            expect(require(net::encode_galactic_recovery_log(crossed)) == require(net::encode_galactic_recovery_log(saved)),
+                "the package joined across a save has the sealed log of the survivors");
+            const auto refuses = [&](const char* why, const auto& change) {
+                auto wrong = saved; change(wrong);
+                const auto encoded = net::encode_galactic_recovery_delta(wrong, staged.frontier.completed_tick);
+                expect(!encoded || !net::decode_galactic_recovery_delta(encoded.value(), staged), why);
+            };
+            refuses("a base whose state is not the replayed one refuses", [](auto& wrong) { wrong.bases.front().anchor.state[0] ^= 1U; });
+            refuses("bases out of order refuse", [](auto& wrong) { std::swap(wrong.bases.front(), wrong.bases.back()); });
+            refuses("a base before the staged frontier refuses", [](auto& wrong) { wrong.bases.front().anchor.completed_tick = 8; });
+            refuses("a base of another lineage refuses", [](auto& wrong) { wrong.bases.front().anchor.lineage[0] ^= 1U; });
+            refuses("a last base that is not the package's refuses", [](auto& wrong) { wrong.bases.pop_back(); });
+            refuses("missing lead ticks refuse", [](auto& wrong) { wrong.lead.erase(wrong.lead.begin()); });
+            refuses("producer cursors out of order refuse", [](auto& wrong) { std::swap(wrong.bases.back().sequences[0], wrong.bases.back().sequences[1]); });
+            auto short_across = across; short_across.pop_back();
+            expect(!net::decode_galactic_recovery_delta(short_across, staged), "a cut delta across a save refuses");
+            net::GalacticRecoveryWorker no_taker; auto job = package; job.bases = saved.bases;
+            expect(no_taker.start(job, restore) == Refusal::malformed, "a job with a base needs the means to take it");
         }
         net::GalacticRecoveryWorker worker;
         expect(worker.start(package, restore) == Refusal::none, "private catch-up starts without touching the live owner");
@@ -1315,6 +1553,22 @@ void checkpoint_recovery_contracts() {
         auto result = wait_recovery(worker, package.frontier);
         expect(result && result->refusal == Refusal::none && result->owner
             && result->owner->state_hash() == adapter.state_hash(), "checkpoint catch-up reproduces N+k on all worker counts");
+        expect(!worker.restoring() && worker.progress() == package.frontier.completed_tick, "a finished catch-up is no longer restoring");
+        {
+            // #11316: the worker says so while the restore itself runs, and stops saying so when that restore fails.
+            auto open = std::make_shared<std::promise<void>>();
+            const std::shared_future<void> opened = open->get_future().share();
+            net::GalacticRecoveryWorker held;
+            expect(!held.restoring(), "a worker that was never started is not restoring");
+            expect(held.start(package, [opened](const auto&) -> eawr::core::Result<std::unique_ptr<net::SessionAdapter>> {
+                opened.wait();
+                return eawr::core::Result<std::unique_ptr<net::SessionAdapter>>::failure(eawr::core::Diagnostic{});
+            }) == Refusal::none, "a held restore starts");
+            expect(held.restoring() && held.progress() == 0, "a running restore is reported before any replayed tick");
+            open->set_value();
+            const auto refused = wait_recovery(held, package.frontier);
+            expect(refused && refused->refusal == Refusal::restore && !held.restoring(), "a failed restore ends the report");
+        }
         const auto live_hash = adapter.state_hash();
         auto wrong = anchor; ++wrong.epoch;
         expect(log.package(peers - 1, {wrong, {peers}}, package) == Refusal::divergent_epoch, "divergent epochs refuse recovery");
@@ -1651,8 +1905,38 @@ void galactic_speed_step_orders_on_the_wire() {
     }
 }
 
+// #12483: a seat past its share of the campaign's commands is refused on every peer and the campaign goes on; the other seat's
+// command of the same tick runs, and the flooding seat can still leave.
+void one_seat_cannot_use_up_the_command_limit() {
+    const auto setup = policy_setup();
+    const eawr::sim::InlineExecutor executor;
+    const auto share = eawr::sim::seat_order_share(galactic::galactic_max_commands, eawr::sim::max_match_seats);
+    const auto input = [&](std::uint64_t tick, std::uint32_t seat, std::uint64_t sequence, const galactic::CommandPayload& payload) {
+        const eawr::sim::SeatCommandKey key{tick, {seat}, sequence};
+        return net::SeatInput{key, require(net::encode_galactic_input(key, payload))};
+    };
+    const auto order = [&](std::uint32_t seat) { return galactic::DebugSetPlanetOwner{setup.planets[seat].id, seat}; };
+    std::vector<std::string> hashes;
+    for (int peer = 0; peer < 2; ++peer) {
+        auto game = require(GameSession::create(setup));
+        net::GalacticSessionAdapter adapter(game, executor);
+        require(adapter.install(std::vector{input(0, 1, 0, order(1)), input(0, 2, share, order(2)), input(0, 2, share + 1, order(2))}));
+        require(adapter.step());
+        const auto cursors = game.producer_sequences();
+        expect(cursors.contains(eawr::sim::SeatId{1}) && !cursors.contains(eawr::sim::SeatId{2}), "only the seat inside its share is admitted");
+        expect(adapter.refused().size() == 1 && adapter.refused().front().code == galactic::diagnostic_codes::resource_limit,
+            "the flood is reported once for the tick");
+        require(adapter.install(std::vector{input(1, 1, 1, order(1)), input(1, 2, share + 2, galactic::SeatLeave{})}));
+        require(adapter.step());
+        expect(game.producer_sequences().contains(eawr::sim::SeatId{2}) && adapter.refused().size() == 1, "the flooding seat's departure is admitted");
+        hashes.push_back(adapter.state_hash());
+    }
+    expect(hashes[0] == hashes[1], "both peers agree");
+}
+
 int main() {
     try {
+        one_seat_cannot_use_up_the_command_limit();
         galactic_speed_step_orders_on_the_wire();
         long_campaign_session_and_save();
         legacy_clock_continuation();
@@ -1661,8 +1945,10 @@ int main() {
         forced_mismatch_bundles();
         recovered_membership_frontier_contracts();
         checkpoint_recovery_contracts();
+        catch_up_judge_contracts();
         classification_and_codec();
         child_hash_and_execution_refusal();
+        clock_orders_from_outside_the_battle();
         unavailable_battle_callback_coop();
         loopback("versus", versus_setup(), std::nullopt);
         loopback("versus-wan", versus_setup(), eawr::testing::wan_profiles[1]);
@@ -1678,6 +1964,8 @@ int main() {
         for (const auto humans : {2U, 3U, 4U})
             for (const auto disconnect : {false, true}) agreed_departure_policy(humans, disconnect);
         two_peer_split_continues_separately();
+        host_keeps_the_campaign_of_two();
+        for (const auto humans : {2U, 3U, 4U}) departed_seat_cannot_end_the_match(humans);
         multiple_survivors_keep_confirmation_policy();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

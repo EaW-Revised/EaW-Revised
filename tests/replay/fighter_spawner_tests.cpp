@@ -157,7 +157,7 @@ void test_validation() {
         auto& profile = large.spawners.front();
         profile.entries.assign(65, {squadron_a, 0, 0});
         profile.entries.back().starting = 1;
-        profile.bays.assign(256, profile.bays.front());
+        profile.bays.resize(256, profile.bays.front());
         expect(static_cast<bool>(tactical::validate_squadron_table(large)),
             "FL-02: more than 64 spawn entries and 255 bays are admitted");
         std::vector<bool> intact(256, false);
@@ -829,6 +829,131 @@ static void controller_launch_attribution() {
     }
 }
 
+// #12485: a checkpoint with repair or disabled rows that do not match the hardpoints, or with a ledger that is not of
+// one economy player, is rejected; the honest checkpoint of a running repair continues with the same hashes.
+static void repair_and_ledger_bindings() {
+    namespace archive = tactical::checkpoint_detail;
+    tactical::TacticalSetup setup;
+    setup.seed = seed;
+    setup.players = players();
+    setup.units = {unit(1, carrier_type, empire, at(0, 0)), unit(2, frigate_type, empire, at(100, 0))};
+    auto health = durability();
+    tactical::HardpointProfile point;
+    point.role = tactical::HardpointRole::weapon;
+    point.destroyable = true;
+    point.max_health = units(100);
+    point.repair_amount_per_frame = units(1);
+    point.repair_cost_per_frame = units(1);
+    health.profiles[0].hardpoints = {point, point};
+    tactical::EconomyRules money;
+    for (const auto& player : setup.players) {
+        tactical::EconomyPlayer account;
+        account.player = player.player_id;
+        account.credits = units(1000);
+        account.population_cap = 25;
+        money.players.push_back(account);
+        if (player.player_id != empire) continue;
+        tactical::StationMenu menu;
+        menu.station = carrier_type;
+        menu.faction = player.faction_id;
+        money.menus.push_back(menu);
+    }
+    const auto create = [&] {
+        return tactical::TacticalSession::create(setup, sensors(), health, motion(), std::nullopt, {}, {}, {}, money);
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = create();
+        expect(static_cast<bool>(made), "repair binding fixture creates");
+        if (!made) { std::cerr << made.error().message << '\n'; return; }
+        auto session = std::move(made).value();
+        expect(session.submit({{0, empire, 0}, {1}, tactical::DamagePayload{units(50), 0}})
+            && session.submit({{0, empire, 1}, {1}, tactical::RepairHardpointPayload{0}}), "repair binding commands submit");
+        expect(static_cast<bool>(session.step(executor)), "repair binding fixture advances");
+        const auto saved = session.save_checkpoint_state();
+        auto fresh = create();
+        expect(saved && fresh, "repair binding fixture saves");
+        if (!saved || !fresh) return;
+        const auto honest = fresh.value().load_checkpoint_state(saved.value());
+        expect(static_cast<bool>(honest), "honest checkpoint of a running repair restores");
+        if (!honest) { std::cerr << honest.error().message << '\n'; return; }
+
+        archive::Reader reader(saved.value());
+        std::uint32_t version{};
+        reader(version);
+        expect(version == 38, "repair binding fixture uses no optional checkpoint domain");
+        auto decoded = create();
+        if (!decoded) { expect(false, "repair binding decoder creates"); return; }
+        auto& state = archive::Access::state_for_testing(decoded.value());
+        archive::Access::state(reader, state);
+        std::vector<tactical::LiveUnit> live;
+        reader(live);
+        const auto tail = saved.value().size() - reader.remaining();
+        const auto encode = [&] {
+            archive::Writer writer;
+            writer(version);
+            archive::Access::state(writer, state);
+            writer(live);
+            writer.bytes.insert(writer.bytes.end(), saved.value().begin() + static_cast<std::ptrdiff_t>(tail), saved.value().end());
+            return writer.bytes;
+        };
+        expect(encode() == saved.value(), "repair binding fixture re-encodes exactly");
+        const auto rejects = [&](const std::string_view diagnostic, const std::string& what) {
+            auto target = create();
+            if (!target) { expect(false, what); return; }
+            const auto loaded = target.value().load_checkpoint_state(encode());
+            expect(!loaded && loaded.error().message.find(diagnostic) != std::string::npos, what);
+        };
+        auto& body = *live[0].durability;
+        const auto rows = body.repairing_players;
+        expect(rows.size() == 2 && rows[0] == std::vector<tactical::PlayerId>{empire}, "the fixture saves a running repair");
+        body.repairing_players.resize(3);
+        rejects("hardpoint repair rows disagree", "surplus repair rows are rejected");
+        body.repairing_players.resize(1);
+        rejects("hardpoint repair rows disagree", "missing repair rows are rejected");
+        body.repairing_players = rows;
+        const auto disabled = body.disabled;
+        body.disabled.resize(3);
+        rejects("hardpoint repair rows disagree", "surplus disabled rows are rejected");
+        body.disabled = disabled;
+
+        const auto ledgers = state.ledgers;
+        expect(ledgers.size() >= 2, "the fixture has two ledgers");
+        if (ledgers.size() < 2) return;
+        state.ledgers[0].player = 0;
+        rejects("invalid player ledger", "a ledger of an unknown player is rejected");
+        state.ledgers = ledgers;
+        std::swap(state.ledgers[0], state.ledgers[1]);
+        rejects("invalid player ledger", "ledgers out of order are rejected");
+        state.ledgers = ledgers;
+        state.ledgers[1] = state.ledgers[0];
+        rejects("invalid player ledger", "a repeated ledger is rejected");
+        state.ledgers = ledgers;
+
+        // The service itself stays inside the hardpoint lists when such rows still reach it.
+        body.repairing_players.resize(3);
+        std::vector<tactical::RepairBudget> budgets{{empire, units(10)}};
+        const auto paid = tactical::reserve_hardpoint_repairs(health.profiles[0], body, budgets);
+        expect(paid.size() == 2 && paid[0] == std::vector<tactical::PlayerId>{empire} && budgets[0].credits == units(9),
+            "repair reservation ignores rows past the hardpoints");
+
+        std::vector<std::string> hashes;
+        for (std::size_t frame = 0; frame < 60; ++frame) {
+            const auto lived = session.step(executor);
+            const auto resumed = fresh.value().step(executor);
+            if (!lived || !resumed) { expect(false, "live and restored repair advance"); return; }
+            expect(lived.value().state_sha256 == resumed.value().state_sha256, "restored repair equals the live battle");
+            hashes.push_back(resumed.value().state_sha256);
+        }
+        const auto* mended = instance(*fresh.value().snapshot(), 1);
+        expect(mended && mended->durability && mended->durability->hardpoints[0].health == units(100),
+            "the restored repair completes");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "restored repair agrees across worker counts");
+    }
+}
+
 // A checkpoint whose durability or hangar tables disagree with local content is rejected, and the damage and
 // hangar services fail cleanly if such state still reaches them.
 void test_restore_bindings() {
@@ -1158,8 +1283,62 @@ static void zero_vector_single_ship() {
     expect(yaw && yaw.value() == Fixed{}, "FL-05a: a zero spawn vector launches with heading zero (FM-27)");
 }
 
+// LZ-01, LZ-02 (legacy #847): a hangar launch raises each craft by its own Layer_Z_Adjust and leaves the
+// squadron's team container at the bay point.
+void launched_craft_heights() {
+    constexpr tactical::TypeId low_type = craft_type + 1;
+    auto table = motion();
+    auto& craft = table.squadrons.craft;
+    craft.front().layer_z = units(35);
+    auto low = craft.front();
+    low.type_id = low_type;
+    low.layer_z = units(-15);
+    craft.insert(craft.begin() + 1, low);
+    table.squadrons.squadrons.front().members = {craft_type, low_type};
+    table.squadrons.spawners[0].entries = {{squadron_a, 1, 0}};
+    auto health = durability();
+    auto low_health = health.profiles[1];
+    low_health.type_id = low_type;
+    health.profiles.insert(health.profiles.begin() + 2, low_health);
+    tactical::TacticalSetup setup;
+    setup.seed = seed;
+    setup.players = players();
+    setup.units = {unit(1, carrier_type, empire, at(0, 0, 100))};
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(setup, sensors(), health, table);
+        expect(static_cast<bool>(created), "LZ-02: the raised launch session builds");
+        if (!created) return;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        bool launched = false;
+        for (std::uint64_t tick = 0; tick < 60; ++tick) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "LZ-02: the raised launch steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+            const auto& snapshot = *stepped.value().snapshot;
+            const auto* container = instance(snapshot, 4);
+            if (launched || container == nullptr) continue;
+            launched = true;
+            const auto* first = instance(snapshot, 2);
+            const auto* second = instance(snapshot, 3);
+            // The bay point is (20, 0, -10) on a carrier at height 100.
+            expect(first != nullptr && position(*first) == at(20, 0, 90 + 35), "LZ-01: a craft starts its Layer_Z_Adjust above the bay");
+            expect(second != nullptr && position(*second) == at(20, 0, 90 - 15), "LZ-01: each craft by its own height");
+            expect(position(*container) == at(20, 0, 90), "LZ-02: the team container starts at the bay point itself");
+        }
+        expect(launched, "LZ-02: the squadron launches");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "LZ-02: the raised launch hashes alike on " + std::to_string(workers) + " workers");
+    }
+}
+
 void test_launch() {
+    launched_craft_heights();
     test_restore_bindings();
+    repair_and_ledger_bindings();
     controller_launch_attribution();
     world_origin_bay();
     zero_vector_single_ship();
@@ -1225,6 +1404,7 @@ void test_launched_squadron() {
     expect(std::vector<tactical::Squadron>(session.snapshot()->squadrons().begin(), session.snapshot()->squadrons().end())
                == start,
         "#518: the tick-zero snapshot lists the setup's squadron");
+    const auto first = session.snapshot();
     const eawr::platform::ThreadWorkerAdapter executor(2);
     std::optional<std::uint64_t> launched;
     for (std::uint64_t tick = 0; tick < 40 && !launched; ++tick) {
@@ -1245,6 +1425,8 @@ void test_launched_squadron() {
     const auto listed = session.snapshot()->squadrons();
     expect(std::vector<tactical::Squadron>(listed.begin(), listed.end()) == both,
         "#518: the snapshot lists the launched squadron after the setup's");
+    expect(listed.data() == session.squadrons().data(), "#5907: the snapshot shares the session's squadron list");
+    expect(std::ranges::equal(first->squadrons(), start), "#5907: later steps never change a published squadron list");
     const auto destination = at(-1500, 1500);
     expect(static_cast<bool>(session.submit({{*launched + 1, empire, 1}, {14}, tactical::MovePayload{destination}})),
         "#518: the player's move to the launched squadron's container submits");
@@ -1262,9 +1444,15 @@ void test_launched_squadron() {
     auto marked = unmarked;
     for (auto& value : unmarked) value.garrison_unit = false;
     for (auto& value : marked) value.garrison_unit = true;
+    for (auto& value : unmarked) value.launched_by = 0;
+    for (auto& value : marked) value.launched_by = 1;
     expect(tactical::TacticalSnapshot(0, {}, unmarked, {}).canonical_bytes()
         == tactical::TacticalSnapshot(0, {}, marked, {}).canonical_bytes(),
-        "WU-37: garrison presentation does not affect canonical snapshot bytes");
+        "WU-37, #10110: garrison and carrier presentation does not affect canonical snapshot bytes");
+    const auto saved = session.save_checkpoint_state();
+    expect(saved && session.load_checkpoint_state(saved.value()) && instance(*session.snapshot(), 14)->launched_by == 1
+            && instance(*session.snapshot(), 12)->launched_by == 0,
+        "#10110: after a load the bay's own team still names its carrier; its craft do not");
     const auto near = [&](const eawr::sim::EntityId id) {
         const auto* found = instance(*snapshot, id);
         if (found == nullptr) return false;
@@ -1337,9 +1525,19 @@ void test_garrison_provenance() {
             expect(instance(*world.snapshot(), source)->garrison_unit
                 && instance(*world.snapshot(), container)->garrison_unit,
                 "WU-37: solo or parent and original craft are marked at birth");
+            const auto carried = [&] {
+                std::vector<eawr::sim::EntityId> born = originals;
+                born.push_back(container);
+                return std::all_of(born.begin(), born.end(), [&](const auto id) {
+                    const auto* shown = instance(*world.snapshot(), id);
+                    return shown && shown->launched_by == 1;
+                }) && instance(*world.snapshot(), 1)->launched_by == 0;
+            };
+            expect(carried(), "#10110: a free-garrison launch names the station it left, craft and team");
             if (!advance()) return;
             expect(instance(*world.snapshot(), source)->garrison_unit,
                 "WU-37: the independent craft mark survives ECS gather and shuffled rebuild");
+            expect(carried(), "#10110: and still does after the launch tick");
             if (parent) {
                 std::vector<eawr::sim::EntityId> lost(originals.begin() + 1, originals.end());
                 expect(static_cast<bool>(world.submit({{world.completed_tick(), empire, 1}, lost,
@@ -1547,6 +1745,10 @@ void test_worker_equality() {
                 const auto mind = world.squadron_state(groups[i].container);
                 expect(mind && mind->spawner == (i == 0 ? 1U : 0U), "FL-06: only first team notifies its bay");
                 expect(mind && mind->garrison_unit == (i == 0), "FL-06: only returned first team is marked as a garrison");
+                auto launched = groups[i].members;
+                launched.push_back(groups[i].container);
+                for (const auto id : launched) expect(instance(*world.snapshot(), id)->launched_by == 1,
+                    "#10110: every craft and every team of a launch names its carrier, later teams included");
                 expect(mind && (i == 0 ? mind->mode == tactical::SquadronMode::escort
                     : mind->mode == tactical::SquadronMode::idle), "FL-07: only first team receives the bay escort");
             }
@@ -1697,7 +1899,7 @@ void test_large_complement() {
     auto& hangar = table.squadrons.spawners[0];
     hangar.entries = {{squadron_a, static_cast<std::int32_t>(squadrons), 0}};
     hangar.delay_frames = 1;
-    hangar.bays.assign(6, hangar.bays.front());
+    hangar.bays.resize(6, hangar.bays.front());
     expect(static_cast<bool>(tactical::validate_squadron_table(table.squadrons)), "#5559: the large complement table is valid");
     tactical::TacticalSetup setup;
     setup.seed = seed;

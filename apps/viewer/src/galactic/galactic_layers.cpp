@@ -1,7 +1,9 @@
 #include "gpu_debug_labels.hpp"
 #include "galactic_mode_internal.hpp"
+#include "picture_marks.hpp"
 #include "render_profile_viewport.hpp"
 #include "settings_store.hpp"
+#include "shown_pictures.hpp"
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
@@ -13,6 +15,7 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/world3d.hpp>
@@ -79,9 +82,12 @@ bool GalacticMode::State::build_scenes() {
         if (galactic_layer_takes_render_profile({
                 .world = index == static_cast<std::size_t>(galactic_view::SceneLayer::world),
                 .background = index == static_cast<std::size_t>(galactic_view::SceneLayer::background),
-                .authored_models = authored_models}))
+                .authored_models = authored_models})) {
             register_render_viewport(*layer.viewport);
+            layer.takes_render_profile = true;
+        }
         galaxy_host->add_child(layer.viewport);
+        show_picture(*layer.viewport, *galaxy_container, *galaxy_viewport, index != 0);
         layer.host = memnew(Node3D);
         layer.viewport->add_child(layer.host);
         layer.scenario_id = layer.host->get_world_3d()->get_scenario().get_id();
@@ -134,7 +140,8 @@ void fragment() {
                 previous->image->set_material(material);
             }
             // #10790: the same underlay can show an earlier layer's picture instead of `previous`'s, so a layer with
-            // nothing in it can be left out. Hidden until refresh_scenes() finds a layer empty.
+            // nothing in it can be left out. apply_layer_bypass() decides which picture of an underlay is drawn. The nodes
+            // stay visible: Godot records no draw for a hidden one, and drops the recorded one when it changes (#11299).
             for (std::size_t source : drawn_before) {
                 if (&scenes[source] == previous) continue;
                 auto* bypass = memnew(TextureRect);
@@ -144,7 +151,6 @@ void fragment() {
                 bypass->set_size(Vector2(static_cast<float>(camera.width), static_cast<float>(camera.height)));
                 bypass->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
                 if (material.is_valid()) bypass->set_material(material);
-                bypass->set_visible(false);
                 underlay->add_child(bypass);
                 layer.bypass_images[source] = bypass;
             }
@@ -191,8 +197,7 @@ void fragment() {
         callable_mp_static(&State::refresh_scenes_thunk).bind(reinterpret_cast<int64_t>(this)));
     scene_refresh_connected = true;
     // Planet names use the command-bar HUD template and camera (WGP-04,
-    // WGUI-05). Keep the decoded fields for that seam; Name_Adjust has no
-    // verified world-space placement rule here.
+    // WGUI-05). The original map ignores Name_Adjust (WGP-203), so it is not read.
     return true;
 }
 
@@ -242,6 +247,18 @@ void GalacticMode::State::refresh_scenes() {
             bypassed[index] = scenes[index].submitted_instances == 0 && !dynamic_owners[index];
     }
     apply_layer_bypass(bypassed);
+    if (visible) {
+        std::array<bool, 4> undecoded{};
+        for (std::size_t index = 1; undecoded_pictures().any() && index < scenes.size(); ++index) {
+            Layer& layer = scenes[index];
+            if (layer.target_id == 0) {
+                layer.target_id = static_cast<std::uint64_t>(RenderingServer::get_singleton()
+                    ->viewport_get_render_target(layer.viewport->get_viewport_rid()).get_id());
+            }
+            undecoded[index] = undecoded_pictures().contains(layer.target_id);
+        }
+        scene_refresh.observe_undecoded(undecoded, bypassed, Time::get_singleton()->get_ticks_msec());
+    }
     const auto refresh = scene_refresh.begin_frame(visible, bypassed);
     if (!visible) return; // Loading, tactical and advanced-map owners control their disabled viewports.
     for (std::size_t index = 1; index < scenes.size(); ++index) {
@@ -258,24 +275,18 @@ void GalacticMode::State::refresh_scenes() {
 void GalacticMode::State::apply_layer_bypass(const std::array<bool, 4>& bypassed) {
     // The chain is 1 -> 2 -> 3 -> 0. Each layer after the first shows the picture of the nearest earlier layer that
     // is drawn: its predecessor's own image, or that layer's image kept beside it.
+    // This runs just before the draw, after the nodes recorded theirs: a node shown here would draw nothing in this
+    // frame and leave the window's clear colour behind the world (#11299). So only the server's item is switched.
     constexpr std::array<std::size_t, 4> composition{1, 2, 3, 0};
+    auto* server = RenderingServer::get_singleton();
     for (std::size_t position = 1; position < composition.size(); ++position) {
         const std::size_t target = composition[position];
         std::size_t source = composition[position - 1];
         for (std::size_t back = position - 1; back > 0 && bypassed[composition[back]]; --back) source = composition[back - 1];
-        const auto size = Vector2(scenes[target].viewport->get_size());
         for (std::size_t candidate = 0; candidate < position; ++candidate) {
             const std::size_t from = composition[candidate];
             auto* picture = candidate + 1 == position ? scenes[from].image : scenes[target].bypass_images[from];
-            if (!picture) continue;
-            const bool shown = from == source;
-            if (candidate + 1 != position) {
-                if (shown && (picture->get_size() != size || picture->get_position() != Vector2())) {
-                    picture->set_size(size);
-                    picture->set_position(Vector2());
-                }
-                if (picture->is_visible() != shown) picture->set_visible(shown);
-            } else if (picture->is_visible() != shown) picture->set_visible(shown);
+            if (picture) server->canvas_item_set_visible(picture->get_canvas_item(), from == source);
         }
     }
     for (std::size_t index = 1; index < scenes.size(); ++index) {

@@ -1,6 +1,7 @@
 #include "eawr/sim/tactical/land_abilities.hpp"
 
 #include "eawr/core/text.hpp"
+#include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,7 +59,8 @@ constexpr bool instant(const Kind kind) noexcept {
     case Kind::untargeted_sticky_bomb: case Kind::harmonic_bomb: case Kind::place_remote_bomb:
     case Kind::detonate_remote_bomb: case Kind::cluster_bomb: case Kind::targeted_invulnerability: case Kind::fow_reveal_ping:
     case Kind::targeted_hack: case Kind::targeted_repair: case Kind::deploy_troopers: case Kind::drain_life:
-    case Kind::stun: case Kind::tactical_bribe:
+    case Kind::proximity_mines: case Kind::radioactive_contaminate: case Kind::summon:
+    case Kind::stun: case Kind::area_effect_stun: case Kind::infection: case Kind::tactical_bribe:
         return true;
     default: return false;
     }
@@ -78,9 +80,10 @@ constexpr bool force_cancelled(const Kind kind) noexcept {
     default: return false;
     }
 }
-// AB-09: the command bar asks for a target first.
+// CBA-09: the command bar asks for a target first.
 constexpr bool targeted(const Kind kind) noexcept {
     switch (kind) {
+    case Kind::proximity_mines: case Kind::radioactive_contaminate: case Kind::summon:
     case Kind::barrage: case Kind::tractor_beam: case Kind::energy_weapon: case Kind::lucky_shot:
     case Kind::concentrate_fire: case Kind::ion_cannon_shot: case Kind::super_laser: case Kind::force_telekinesis:
     case Kind::force_lightning: case Kind::flame_thrower: case Kind::capture_vehicle: case Kind::targeted_hack:
@@ -217,7 +220,7 @@ AbilityRefusal land_ability_enabled(const AbilityKind kind, const AbilityGateInp
     if (flags.team && input.team_member_fails) return AbilityRefusal::team_member;                 // (8)
     if (input.locomotor_hold) return AbilityRefusal::locomotor_hold;                               // (9)
     switch (kind) {                                                                                // WLAB-07
-    case Kind::defend: case Kind::interdict: case Kind::hunt:
+    case Kind::defend: case Kind::interdict: case Kind::hunt: case Kind::lure:
         if (input.movement_locked) return AbilityRefusal::movement_locked;
         break;
     case Kind::capture_vehicle: case Kind::targeted_invulnerability: case Kind::area_effect_stun:
@@ -253,11 +256,33 @@ AbilityRefusal land_ability_enabled(const AbilityKind kind, const AbilityGateInp
     return AbilityRefusal::none;
 }
 
+std::optional<LandFlameSpray> land_flame_spray(const LandAttackProfile& data,
+    math::Vec2 aim, std::uint64_t elapsed_frames) {
+    using math::Fixed;
+    Fixed distance, radius;
+    const auto angle = math::atan2_turn(aim.y, aim.x);
+    if (!angle || !math::try_length(aim, distance) || distance <= Fixed{} || !math::try_add(distance, distance, radius)
+        || data.duration <= data.damage_frame) return {};
+    return LandFlameSpray{{Fixed::from_raw(aim.x.raw() / 2), Fixed::from_raw(aim.y.raw() / 2)},
+        radius, angle.value(), math::cos_turn(data.arc_width),
+        Fixed::from_raw(data.amount.raw() / (data.duration - data.damage_frame)), elapsed_frames > data.damage_frame};
+}
+
+bool LandFlameSpray::covers(math::Vec2 offset, bool primary) const {
+    math::Fixed dx, dy, distance, delta;
+    if ((primary && !primary_ready) || !math::try_subtract(offset.x, midpoint.x, dx)
+        || !math::try_subtract(offset.y, midpoint.y, dy) || !math::try_length(math::Vec2{dx, dy}, distance)
+        || distance > radius) return false;
+    const auto bearing = math::atan2_turn(offset.y, offset.x);
+    return bearing && math::try_subtract(bearing.value(), direction, delta) && math::cos_turn(delta) >= threshold;
+}
+
 AbilityRange land_ability_range(const AbilityRangeContext& context, const bool has_target, const math::Fixed distance,
-    const math::Fixed weapon_max) noexcept {
+    const math::Fixed weapon_max, const math::Fixed target_radius) noexcept {
     if (!has_target) return AbilityRange::in_range;
     const auto maximum = context.activation_max && context.activation_max->raw() > 0 ? *context.activation_max : weapon_max;
-    if (distance > maximum) return AbilityRange::too_far;
+    math::Fixed reach;
+    if (math::try_add(maximum, target_radius, reach) && distance > reach) return AbilityRange::too_far;
     if (context.activation_min && distance < *context.activation_min) return AbilityRange::too_close;
     return AbilityRange::in_range;
 }

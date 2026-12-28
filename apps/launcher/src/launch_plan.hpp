@@ -31,16 +31,17 @@ struct LaunchInputs {
     bool no_fog = false;              // --eawr-no-fog: owner convenience (not retail), the viewer draws every unit
     bool direct3d12 = false;          // profile launch.render_driver "d3d12": Godot's --rendering-driver d3d12 (an engine argument, before "--")
     bool allow_unknown_build = false; // --eawr-allow-unknown-build: accept a game build the viewer has not verified
-    std::optional<bool> safe_render_thread;  // Explicit CLI override: true Safe, false Separate
     std::optional<fs::path> mod_profile; // selected by the manager loop
     std::optional<fs::path> mod_names_file; // optional launch-profile display names
+    std::vector<std::string> skip_patches; // --eawr-skip-patch: submod features this one game starts without
     std::optional<fs::path> save_dir;    // instance n >= 2: --eawr-save-dir (the primary's saves, shared)
     std::optional<fs::path> digest_cache; // instance n >= 2: shared content digest cache
+    std::optional<fs::path> shader_store; // instance n >= 2: --eawr-shader-store (the primary's user folder: a mod's prepared shaders, shared)
     std::optional<fs::path> font_cache;  // instance n >= 2: --eawr-font-cache (the primary's fonts, shared)
     std::optional<unsigned> lan_game_port; // instance n >= 2: --eawr-lan-game-port (47624 + 2*(n-1))
-    std::optional<std::wstring> render_thread; // profile mode or saved fallback, before Godot user arguments
     std::optional<int> quit_after; // smoke checks: Godot --quit-after N frames
     std::vector<std::wstring> extra; // appended after the viewer arguments (after "--")
+    std::optional<bool> debug_console; // the manager's "Debug console" switch: --eawr-debug-console=on|off; none = not passed
 };
 
 // A path as a command-line argument of the launcher and its children, and back. Windows: the path's own wide text. POSIX:

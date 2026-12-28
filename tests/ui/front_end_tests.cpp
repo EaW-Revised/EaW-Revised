@@ -4,8 +4,12 @@
 
 #include "eawr/presentation/ui/front_end.hpp"
 #include "ui_test_support.hpp"
+#include "../../apps/viewer/src/campaign_failure_report.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 namespace {
@@ -110,6 +114,17 @@ void enable_state() {
         const auto found = rule(FrontEndScreen::multiplayer, control);
         expect(found.kind == GadgetKind::open && found.reason.empty(),
                std::string("Online service: ") + control + " opens its screen");
+    }
+    {
+        // FES-05: Resume Game opens the autosave as soon as the save list has one, and stays off without one.
+        ui::GadgetFacts facts{true};
+        facts.autosave_listed = true;
+        const auto resume = rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_RESUME_GAME", facts);
+        ui::FrontEndNav resume_nav;
+        expect(resume.kind == GadgetKind::open && resume.resume && ui::press(resume_nav, resume) == ui::Step::changed
+                   && resume_nav.current() == FrontEndScreen::load_game,
+               "FES-05: Resume Game loads the listed autosave");
+        expect(!rule(FrontEndScreen::main_menu, "IDC_LOAD_GAME_MAIN", facts).resume, "FES-05: Load Game itself resumes nothing");
     }
     ui::FrontEndNav nav;
     const auto disabled = rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_RESUME_GAME");
@@ -238,6 +253,38 @@ void seams() {
     expect(entry.lan, "FES-12: the setup screen opens in LAN mode on request");
 }
 
+std::string read_text(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+// #12201: the campaign and the menu behind it write to one report path; the menu's exit must not lose the failure.
+void failed_campaign_report() {
+    namespace viewer = eawr::presentation::godot_backend;
+    const eawr::test::ui::TempTree tree("campaign-failure");
+    const auto report = tree.root / std::filesystem::path(u8"report-\u03b1") / "front.end.json";
+    const auto kept = report.parent_path() / "front.end.campaign-failure.json";
+    const std::string first = R"({"mode": "galactic", "status": "failed", "failure": "first"})";
+    const std::string second = R"({"mode": "galactic", "status": "failed", "failure": "2"})";
+    const std::string menu = R"({"status": "ok", "failure": ""})";
+
+    eawr::test::ui::write_text(report, first);
+    expect(!viewer::keep_campaign_failure_report(report), "#12201: a failed campaign's report is kept");
+    expect(read_text(report) == first, "#12201: the report itself stays until the menu writes its own");
+    eawr::test::ui::write_text(report, menu);
+    expect(read_text(kept) == first, "#12201: the failure is still in a report after the menu wrote its own");
+
+    eawr::test::ui::write_text(report, second);
+    expect(!viewer::keep_campaign_failure_report(report), "#12201: a second failure is kept too");
+    eawr::test::ui::write_text(report, menu);
+    expect(read_text(kept) == second && read_text(report) == menu, "#12201: the latest failure replaces an earlier one");
+
+    expect(!viewer::keep_campaign_failure_report({}), "#12201: a run without a report has nothing to keep");
+    expect(static_cast<bool>(viewer::keep_campaign_failure_report(tree.root / "missing.json"))
+               && !std::filesystem::exists(tree.root / "missing.campaign-failure.json"),
+           "#12201: a report that cannot be copied is an error, not a silent loss");
+}
+
 } // namespace
 
 int main() {
@@ -250,6 +297,7 @@ int main() {
     campaigns();
     credits();
     seams();
+    failed_campaign_report();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " front end contract(s) failed\n";
         return 1;

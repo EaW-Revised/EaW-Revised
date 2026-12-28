@@ -1,9 +1,9 @@
 // eawr_steam_start.exe: the stand-in the player may let Revised Launcher put in place of the game's Forces of Corruption
 // entry (runme2.exe at the install root, which Steam starts for that Play choice). It opens Revised Launcher (EAWR.exe
-// --mods), whose Play starts the game, or starts the kept original game when EAWR is gone or the start carries mod
-// arguments. Steam's environment and overlay reach the game through ordinary process inheritance: the launcher and the
-// game are children of this process, which waits for the launcher. Opt-in: the Windows player kit carries it, Revised
-// Launcher puts it in place only when the player asks.
+// --mods), whose Play starts the game, or starts the kept original game when EAWR is gone. Steam's environment and
+// overlay reach the game through ordinary process inheritance: the launcher and the game are children of this process,
+// which waits for the launcher. Opt-in: the Windows player kit carries it, Revised Launcher puts it in place only when
+// the player asks.
 
 #include "launch_plan.hpp"
 #include "paths.hpp"
@@ -112,11 +112,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const bool eawr_ready = is_file(eawr) && !may_be_stand_in(eawr);
     const bool original_ready = is_file(original) && !may_be_stand_in(original);
 
-    if (steam::choose_route(tail, eawr_ready, original_ready) == steam::Route::eawr) {
+    if (steam::choose_route(eawr_ready, original_ready) == steam::Route::eawr) {
         const fs::path library = folder / L"corruption" / L"steam_api64.dll";
         SetEnvironmentVariableW(steam::kLibraryVariable, is_file(library) ? library.c_str() : nullptr);
         auto command = eawr::launcher::quote_command_line(eawr.wstring(), {L"--mods", L"--game-root", folder.wstring()});
-        // Everything else Steam sent follows unchanged; EAWR skips what it does not know.
+        // Everything Steam sent follows unchanged; EAWR hands mod arguments to Revised Launcher and skips what it does
+        // not know.
         if (!tail.empty()) command += L" " + tail;
         if (run(eawr, command, eawr.parent_path(), exit_code)) return static_cast<int>(exit_code);
         SetEnvironmentVariableW(steam::kLibraryVariable, nullptr);

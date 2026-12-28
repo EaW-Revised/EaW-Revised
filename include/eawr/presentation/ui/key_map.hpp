@@ -28,7 +28,7 @@ struct KeyMapCommand final {
     std::uint16_t virtual_key{}; // the default as stored in an untouched FoC profile (KM-S1)
     std::uint8_t modifier{};    // 0 none, 1 Shift, 2 Ctrl, 3 Alt (KM-S1)
     std::string_view key;       // the default's physical key name (the table's chord without its modifier)
-    std::string_view ab10;      // the AB-10 ability this row binds; empty for other rows
+    std::string_view ab10;      // the CBA-10 ability this row binds; empty for other rows
     std::string_view consumer;  // the project feature that reads the key today; empty = none yet (KM-B3)
     std::string_view evidence;  // comma-separated evidence tags (registry, rc, ab10, st-k, g-1)
     std::string_view confirm;   // a "confirm pending" note; empty when the row is confirmed
@@ -113,7 +113,7 @@ inline constexpr std::string_view unbound_key_text = "none";
 [[nodiscard]] std::optional<KeyChord> effective_key(const PlayerSettings&, std::string_view command) noexcept;
 [[nodiscard]] std::optional<KeyChord> effective_key(const PlayerSettings&, const KeyMapCommand& command) noexcept;
 
-// What a tactical key does in battle input (#9031 consumers): the rows with a consumer outside AB-10 (the ability
+// What a tactical key does in battle input (#9031 consumers): the rows with a consumer outside CBA-10 (the ability
 // rows go through ability_hotkey) that the battle input reads. SCROLL_* are not among them: the camera reads them
 // (camera_pan, camera_binding_key).
 enum class BattleKeyAction : std::uint8_t {

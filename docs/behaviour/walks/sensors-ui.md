@@ -355,6 +355,9 @@
   multiplied by 1 + h x (`Mouse_Over_Highlight_Scale` - 1), where h is a smoothed 0-to-1
   mouse-over value and the constant is 1.5. So the unit under the pointer brightens by up to half.
   **Sourced by EUS-07:** zero initial value/velocity, 0.075-second damping; target one sets the value immediately, target zero eases out in logical select service. Team-member hover applies to selectable members of the parent team.
+  **Owner choice (2026-12-28).** The pointer remains active while paused. Use elapsed display
+  time for its fade, including during pause and fast forward. Forget a departed unit immediately,
+  even if the previous pick still names it. Fog and other battle fades keep their own clocks.
 - **WSU-66** (debug build, ESU-27; WU-01 to WU-03) `Select_Box_Z_Adjust` moves only the select
   billboard model, not the space selection blob; M2's ships set -30 and their rings stay at the
   unit's position (WU-02). A team container's billboard takes the team's own select box scale
@@ -430,14 +433,15 @@ box), `include/eawr/presentation/ui/world_ui.hpp`, `src/presentation/ui/world_ui
 | WSU-55 | indexed control-group digit above the bars (world ability icons and control-group numbers, WU-45) | same |
 | WSU-58 | allied active-ability icon above the bracket (world ability icons and control-group numbers, WU-44) | same |
 | WSU-60 | card-bar screen origins and extents snapped independently before the smooth fill | same: equal pixel heights in both card rows |
-| WSU-65 | no hover highlight | **missing** |
+| WSU-65 | `live::HoverHighlight` and `ui::hover_highlight_targets`, multiplied into the unit's light in `apply_frame_opacity`; hovering a squadron's icon highlights nothing (unsourced) | same strength and targets, differs on pointer exit |
+| WSU-65, pointer exit | The original holds the light on both ships when the pointer moves between them during pause (`corvette-then-stardestroyer-paused.video.mp4`, 2026-12-28). | Deliberate difference requested by the owner. A unit loses the light on display time even when battle time stands still or runs faster. |
 | WSU-66 | rings at the unit's position | same |
 
-Counts, by rule (49): **same 38**, **differs 8** (WSU-10 to WSU-12 picking, WSU-14 the fog
+Counts, by rule (49): **same 38**, **differs 9** (WSU-10 to WSU-12 picking, WSU-14 the fog
 pick, WSU-17 the fade-out click,
 WSU-38 the icon double click, WSU-50 WU-17's hover
-exception, WSU-63 neutral presentation),
-**missing 3** (WSU-05 and WSU-06 the ghost, WSU-65 the hover highlight).
+exception, WSU-63 neutral presentation, WSU-65 pointer exit during pause and fast forward),
+**missing 2** (WSU-05 and WSU-06 the ghost).
 
 ### XML tags this subsystem reads
 
@@ -465,7 +469,7 @@ Marked `todo` in `docs/tag-coverage/statuses.json`: `SpaceUnit/Mouse_Collide_Ove
 `SpaceUnit`/`StarBase` `Multisample_FOW_Check` (G-V1), `SpaceUnit/Dense_FOW_Reveal_Range_Multiplier`
 (G-V2), `SpaceUnit`/`StarBase` `Select_Box_Z_Adjust` (WSU-66: no effect on the space ring),
 `StarBase/GUI_Bounds_Scale`,
-`Mouse_Over_Highlight_Scale` (WSU-65), `Health_Bar_Scale`, `Min_Health_Bar_Scale`,
+`Health_Bar_Scale`, `Min_Health_Bar_Scale`,
 `Health_Bar_Spacing` and `Team_Healthbar_Offset` (read by the world UI, the table is stale), and the
 `SpaceFOW*` constants (read by the fog, stale).
 

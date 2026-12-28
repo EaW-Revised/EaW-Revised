@@ -38,3 +38,30 @@ def tag_family(tag):
         ("identity and lifecycle", r"Hero|Victory|Death|Destroy|Behavior|SpaceBehavior"),
     )
     return next((title for title, pattern in patterns if re.search(pattern, tag, re.I)), "other runtime inputs")
+
+
+def committed_display_ids(path):
+    """The checked-in snapshot's mechanic id -> display id, retired mechanics included."""
+    if not path.is_file():
+        return {}
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path.name} holds the display IDs to keep and is not valid JSON ({exc}); "
+                         "after a merge conflict take either side of the file first, then regenerate") from exc
+    return {**snapshot.get("retired_mechanics", {}),
+            **{m["id"]: m["display_id"] for m in snapshot["mechanics"]}}
+
+
+def stable_display_ids(mechanics, committed):
+    """(display ids, retired ids): a known mechanic keeps its number, a new one is appended, none is reused."""
+    current, retired, taken = {}, {}, set()
+    # Two merged branches may each have appended the same number: the mechanic in use, then the first by id, keeps it.
+    for key in sorted(committed, key=lambda k: (k not in mechanics, k)):
+        if committed[key] not in taken:
+            taken.add(committed[key])
+            (current if key in mechanics else retired)[key] = committed[key]
+    last = max((int(display_id[1:]) for display_id in taken), default=0)
+    for number, key in enumerate(sorted(set(mechanics) - set(current)), last + 1):
+        current[key] = f"M{number:03}"
+    return current, retired

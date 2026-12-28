@@ -13,7 +13,6 @@
 #include <charconv>
 #include <mutex>
 #include <thread>
-#include <random>
 #include <set>
 
 namespace eawr::net {
@@ -677,13 +676,18 @@ struct TcpTransport::Mesh {
     }
     void publish_roster() {
         if (!options.staging_capacity) frozen_mask = (1U << options.peers) - 1U;
-        std::random_device random;
         std::vector<PairSecret> pairs(options.peers * options.peers);
         for (PeerIndex first = 1; first < options.peers; ++first)
             for (PeerIndex second = first + 1; second < options.peers; ++second) {
                 if (!(frozen_mask & (1U << first)) || !(frozen_mask & (1U << second))) continue;
                 auto& secret = pairs[first * options.peers + second];
-                for (auto& byte : secret) byte = static_cast<std::uint8_t>(random());
+                auto random = options.pair_secret_source();
+                if (!random) {
+                    failure = error("EAWR-NET-1308", "OS mesh pair secret generation failed");
+                    fail(failure->message); return;
+                }
+                std::copy_n(random.value().begin(), secret.size(), secret.begin());
+                erase_reconnect_secret(random.value());
                 pairs[second * options.peers + first] = secret;
             }
         Bytes roster{static_cast<std::uint8_t>(TcpMessage::mesh_roster)}; u32(roster, options.peers);
@@ -1107,8 +1111,11 @@ core::Result<bool> TcpTransport::lock_staging_roster(std::uint32_t active) {
     // Observe an already queued connection before the atomic owner-thread
     // comparison. Anything arriving after this point is a late, refused join.
     mesh.accept_candidate();
+    for (auto& candidate : mesh.pending) if (candidate) candidate->pump(); // read a hello that has already arrived
     const bool joining = std::any_of(mesh.pending.begin(), mesh.pending.end(), [](const auto& candidate) {
-        return candidate && candidate->stream != socket::invalid && !candidate->closing;
+        // Only a peer whose hello was verified is a join in flight. A silent or foreign connection (a port scan, a stale client)
+        // cannot hold Start until its handshake deadline; one that still says hello later is refused by the frozen roster (1305).
+        return candidate && candidate->stream != socket::invalid && !candidate->closing && candidate->hello_seen;
     });
     if (joining || mesh.attached_mask() != active)
         return Result::failure(error("EAWR-NET-1774", "Start raced a player joining or leaving. Wait for the player list and accept again."));

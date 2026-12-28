@@ -134,10 +134,17 @@ struct Projectile final {
     sim::tactical::BlastProfile blast{};
     std::string blast_immune_faction;
     std::optional<Fixed> max_lifetime{};
+    std::optional<Fixed> acceleration_per_frame{}; // WPJ-08: source units per frame, each frame; either sign
     std::optional<bool> explode_at_target_radius{};
     std::optional<Fixed> rocket_curve_distance{};
     std::optional<Fixed> rocket_curve_offset{};
     std::optional<Fixed> rocket_straight_distance{};
+    bool target_point_on_terrain{}; // Projectile_Target_Point_On_Terrain, land rockets only (RFL-17)
+    // WPJ-43, land GRENADE only: Projectile_Grenade_Gravity, _Gravity_Lob_Mod and _Can_Lob_Slower.
+    std::optional<Fixed> grenade_gravity{}, grenade_gravity_mod{};
+    bool grenade_lobs_slower{};
+    bool grenade_sticks{}; // WPJ-44: Projectile_Grenade_Sticks_On_Collision
+    std::optional<Fixed> bomb_fall_rate{}; // WPJ-19, land BOMB only: Projectile_Bomb_Fall_Accel_Rate
     sim::tactical::WeakenProfile weaken{};
     sim::tactical::InvulnerabilityProfile invulnerability{}; // #10843, LR11-12
     sim::tactical::InstantHealProfile heal{}; // #10843, LR11-13
@@ -269,6 +276,9 @@ struct CombatConstants final {
     bool prediction_paths{};
     // PU-15: Pay_As_You_Go. An omitted constant keeps the debug build's "on"; stock authors it off.
     bool pay_as_you_go{};
+    // WHZ-40: Space_Capture_Allowed_Countdown_Seconds, read by campaign space loads only. A standalone or multiplayer
+    // battle has no opening delay, so neither carries it in its content identity.
+    std::optional<Fixed> space_capture_countdown{};
     bool operator==(const CombatConstants&) const = default;
 };
 
@@ -279,6 +289,14 @@ struct ObjectTurret {
     std::optional<Fixed> speed, yaw_extent, pitch_extent, rest_delay;
     bool xy_only{};
     bool operator==(const ObjectTurret&) const = default;
+};
+
+// WDP-07: the object weapon's bones on the last frame of the unit's DEPLOY clip; muzzle_bones run parallel to
+// UnitType::muzzle_bones. A bone the unit does not have stays without a position.
+struct DeployedWeapon {
+    std::vector<BonePoint> muzzle_bones;
+    BonePoint turret, barrel;
+    bool operator==(const DeployedWeapon&) const = default;
 };
 
 struct PlanetaryWeapon {

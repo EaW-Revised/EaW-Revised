@@ -4,10 +4,12 @@
 // result does not depend on which thread ran a range.
 
 #include "../support/check.hpp"
+#include "../../src/sim/tactical/checkpoint_fields_internal.hpp"
 #include "../../src/sim/tactical/session_release.hpp"
 #include "../../src/sim/tactical/session_types.hpp"
 
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/session.hpp"
 
 #include <array>
 #include <atomic>
@@ -155,9 +157,108 @@ void test_live_units(const PartitionExecutor& executor, const std::size_t worker
     expect(clean, "a reset live unit is default-constructed" + label);
 }
 
+// #5902: a unit gathered over an old copy keeps that copy's memory and none of its values.
+void test_gather_over_an_old_copy() {
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}};
+    for (std::uint64_t id = 1; id <= 2; ++id) {
+        tactical::UnitState unit;
+        unit.entity_id = id;
+        unit.type_id = 1;
+        unit.owner = 1;
+        setup.units.push_back(unit);
+    }
+    auto created = tactical::TacticalSession::create(setup);
+    expect(static_cast<bool>(created), "the gather fixture creates");
+    if (!created) return;
+    auto& state = tactical::checkpoint_detail::Access::state_for_testing(created.value());
+    const auto full = state.handles.at(1), bare = state.handles.at(2);
+    tactical::CombatState combat;
+    combat.weapons.resize(6);
+    combat.weapons[2].countdown = 17;
+    tactical::DurabilityState health;
+    health.hardpoints.resize(5);
+    tactical::MotionState motion;
+    motion.nodes.resize(4);
+    tactical::AbilityState abilities;
+    abilities.slots.resize(3);
+    sd::Waypoints route;
+    route.value.points.resize(2);
+    state.registry.emplace_or_replace<sd::Combat>(full, combat);
+    state.registry.emplace_or_replace<sd::Health>(full, health);
+    state.registry.emplace_or_replace<sd::Motion>(full, motion);
+    state.registry.emplace_or_replace<sd::Abilities>(full, abilities);
+    state.registry.emplace_or_replace<sd::Waypoints>(full, route);
+    state.registry.remove<sd::Combat, sd::Health, sd::Motion, sd::Abilities, sd::Waypoints>(bare);
+    // Every member differs from a gathered unit's, the derived scratch members included.
+    const auto dirty = [] {
+        sd::LiveUnit unit;
+        unit.state.entity_id = 99;
+        unit.state.contained.resize(3);
+        unit.durability.emplace().hardpoints.resize(9);
+        unit.motion.emplace().nodes.resize(9);
+        unit.speed = unit.roll = eawr::sim::math::Fixed::from_raw(5);
+        unit.combat.emplace().weapons.resize(9);
+        unit.combat->weapons.front().countdown = 3;
+        unit.combat->attack_target = 7;
+        unit.formation.emplace();
+        unit.abilities.emplace().slots.resize(9);
+        unit.approach.emplace();
+        unit.ion_stun.emplace();
+        unit.arrival_vulnerable_until = 4;
+        unit.upgraded_durability.emplace();
+        unit.placement_cache.emplace();
+        unit.matrix_builds = unit.banked_matrix_builds = 2;
+        unit.asteroid_contact = 1;
+        unit.engines_recovered = true;
+        unit.nebula.emplace();
+        unit.cause_damage_mode = unit.take_damage_mode = eawr::sim::math::Fixed::from_raw(3);
+        unit.in_tractor_beam = true;
+        unit.corrupt.emplace();
+        unit.waypoints.emplace().points.resize(9);
+        unit.banked_placement_cache.emplace();
+        unit.garrison_unit = unit.script_invulnerable = unit.hold_fire = unit.suspended_locomotor = true;
+        unit.sighting.emplace();
+        unit.position_history.emplace();
+        unit.script_view.emplace();
+        return unit;
+    };
+    const auto saved = [](const sd::LiveUnit& unit) {
+        tactical::checkpoint_detail::Writer out;
+        out(unit);
+        return out.bytes;
+    };
+    const auto scratch_clear = [](const sd::LiveUnit& unit) {
+        const sd::LiveUnit fresh;
+        return !unit.placement_cache && !unit.banked_placement_cache && unit.matrix_builds == 0 && unit.banked_matrix_builds == 0
+            && !unit.engines_recovered && !unit.in_tractor_beam && unit.cause_damage_mode == fresh.cause_damage_mode
+            && unit.take_damage_mode == fresh.take_damage_mode;
+    };
+    for (const auto& [id, handle] : {std::pair{std::uint64_t{1}, full}, std::pair{std::uint64_t{2}, bare}}) {
+        auto old = dirty();
+        const auto* weapons = old.combat->weapons.data();
+        const auto* hardpoints = old.durability->hardpoints.data();
+        const auto* nodes = old.motion->nodes.data();
+        const auto* slots = old.abilities->slots.data();
+        const auto* points = old.waypoints->points.data();
+        const auto fresh = state.live_at(id, handle);
+        const auto refilled = state.live_at(id, handle, &old);
+        expect(saved(refilled) == saved(fresh), "a unit gathered over an old copy equals a fresh one");
+        expect(scratch_clear(refilled), "no derived scratch value of the old copy survives");
+        expect(refilled.combat.has_value() == (id == 1), "a component the unit lacks stays absent");
+        if (id == 1) {
+            expect(refilled.combat->weapons.data() == weapons && refilled.durability->hardpoints.data() == hardpoints
+                    && refilled.motion->nodes.data() == nodes && refilled.abilities->slots.data() == slots
+                    && refilled.waypoints->points.data() == points,
+                "the old copy's lists are reused");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    test_gather_over_an_old_copy();
     test_small_tick_issues_no_phase();
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         eawr::platform::ThreadWorkerAdapter pool(workers);

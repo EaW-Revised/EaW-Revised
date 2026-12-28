@@ -47,6 +47,9 @@ public:
     // `journal_entries` is the most native-journal entries the write adds: the batch's journal bound counts them before
     // the write is accepted.
     virtual void on_publish(std::function<core::Result<void>(sim::galactic::GalacticSession&)>, std::size_t journal_entries = 0) = 0;
+    // WST-57: a landing order the ordered commit after this batch journals. Its entry counts against the bound like a write's and is
+    // kept until that commit. In a step that repeats a recording the entry is in the journal already: it only counts.
+    virtual void keep_order_entry() = 0;
     // A query that scans world state reports the budget units of what it visited (records visited times
     // `script::authoritative::host_record_visit_units`); the script instance that asked pays them from its budget (a scan is
     // host work the script's own steps do not show).

@@ -373,6 +373,36 @@ void setup_contract(const std::filesystem::path& fixtures) {
                 const auto cycle = eawr::data::with_overrides(catalog.value().catalog,
                     std::array{eawr::data::ValueOverride{"Team_00_Space_Station", "Variant_Of_Existing_Type", {"Team_00_Space_Station"}}});
                 const eawr::units::UnitTables empty_tables;
+                {
+                    // #6495: a start that reads its inputs twice reads the data identity once, and gets the same inputs.
+                    namespace profile = eawr::core::load_profile;
+                    profile::Recording recording;
+                    std::optional<skirmish::DataIdentity> kept;
+                    const auto read = [&](const eawr::vfs::Vfs& files) {
+                        return skirmish::read_start_inputs(fixture, files, catalog.value().catalog, empty_tables, kept);
+                    };
+                    auto* const previous = std::exchange(profile::active, &recording);
+                    const auto first = read(fs.value());
+                    const auto second = read(fs.value());
+                    profile::active = previous;
+                    expect(recording.costs[static_cast<std::size_t>(profile::Phase::data_identity)].calls == 1,
+                        "two reads of one start hash the Lua and XML files once");
+                    const auto plain = skirmish::read_start_inputs(fixture, fs.value(), catalog.value().catalog, empty_tables);
+                    expect(plain && first && second && !plain.value().ai_data_digest.empty()
+                        && skirmish::match_identity(plain.value()).sha256 == skirmish::match_identity(first.value()).sha256
+                        && skirmish::match_identity(plain.value()).sha256 == skirmish::match_identity(second.value()).sha256
+                        && setup_map_golden::digest(plain.value()) == setup_map_golden::digest(second.value()),
+                        "a kept data identity gives the match identity of a fresh one");
+                    // Another start keeps its own: a changed file is seen.
+                    { std::ofstream(directory / "xml/identity_probe.xml") << "<Probe/>"; }
+                    auto changed_fs = eawr::vfs::Vfs::mount(std::span(&mount, 1));
+                    kept.reset();
+                    const auto changed = changed_fs ? read(changed_fs.value())
+                        : eawr::core::Result<skirmish::StartInputs>::failure(changed_fs.error());
+                    expect(changed && plain && changed.value().ai_data_digest != plain.value().ai_data_digest,
+                        "the next start sees a changed XML file");
+                    std::filesystem::remove(directory / "xml/identity_probe.xml");
+                }
                 const auto object_types = eawr::assets::object_type_catalog(catalog.value().catalog);
                 const skirmish::DataIdentity identity{};
                 skirmish::CampaignStartInputsCache common;
@@ -392,7 +422,11 @@ void setup_contract(const std::filesystem::path& fixtures) {
                         && fresh.value().land_fog_regrow_seconds == cached.value().land_fog_regrow_seconds
                         && ((!fresh.value().catalog_types && !cached.value().catalog_types)
                             || (fresh.value().catalog_types && cached.value().catalog_types
-                                && *fresh.value().catalog_types == *cached.value().catalog_types)),
+                                && *fresh.value().catalog_types == *cached.value().catalog_types))
+                        && fresh.value().catalog_tech_levels && cached.value().catalog_tech_levels
+                        && *fresh.value().catalog_tech_levels == *cached.value().catalog_tech_levels
+                        && fresh.value().shared_id_tech_levels && cached.value().shared_id_tech_levels
+                        && *fresh.value().shared_id_tech_levels == *cached.value().shared_id_tech_levels,
                         "cached campaign inputs preserve notes and remaining input fields");
                 }
                 {
@@ -421,9 +455,9 @@ void setup_contract(const std::filesystem::path& fixtures) {
                             return note.code == "EAWR-XML-0008" && note.object == "Team_00_Space_Station"
                                 && note.action == eawr::core::LoadAction::skipped_placement;
                         }), "missing variant base skips only the placement and records its diagnostic");
-                    const auto rejected = skirmish::read_start_inputs(fixture, fs.value(), cycle.value(), empty_tables);
-                    expect(!rejected && rejected.error().code == eawr::data::diagnostic_codes::variant_cycle,
-                        "variant cycle remains a failure");
+                    const auto kept = skirmish::read_start_inputs(fixture, fs.value(), cycle.value(), empty_tables);
+                    expect(kept && fresh && kept.value().placements.size() == fresh.value().placements.size() && kept.value().placement_load_notes.empty(),
+                        "RGC-74: a placement whose type is based on itself is kept, with the type's own values");
                 }
                 eawr::units::UnitTables tables;
                 eawr::units::UnitType unit;
@@ -434,13 +468,22 @@ void setup_contract(const std::filesystem::path& fixtures) {
                 unit.footprint.hazard.nebula = true;
                 tables.units.push_back(unit);
                 auto bound = skirmish::read_start_inputs(fixture, fs.value(), catalog.value().catalog, tables);
-                expect(bound && !bound.value().placements.front().space_hazard,
-                    "unit-only hazard footprint does not bind a space hazard");
+                // WHZ-01a: a field that is a live row (armed, or serving an automatic ability) stays in the battle.
+                expect(bound && bound.value().placements.front().space_hazard, "a live row's hazard footprint binds the space hazard");
+                if (bound) {
+                    auto prop = bound.value().placements.front();
+                    prop.element = "SpaceProp_Obstacle";
+                    prop.marker = false;
+                    expect(skirmish::is_map_object_placement(prop), "WHZ-01a: a live SpaceProp field is a map object");
+                }
+                tables.units.back().footprint.hazard.nebula = false;
+                bound = skirmish::read_start_inputs(fixture, fs.value(), catalog.value().catalog, tables);
+                expect(bound && !bound.value().placements.front().space_hazard, "a live row without a hazard binds none");
                 if (bound) {
                     auto prop = bound.value().placements.front();
                     prop.element = "SpaceProp";
                     prop.marker = false;
-                    expect(!skirmish::is_map_object_placement(prop), "unit-only SpaceProp remains dropped");
+                    expect(!skirmish::is_map_object_placement(prop), "unit-only SpaceProp without a hazard remains dropped");
                     // The backdrop planets are SpaceProp variants (SpaceProp_LowOrbit, SpaceProp_PlanetScape): the
                     // view draws them, so the simulation must not also spawn them as map objects (a flat second
                     // planet in the battle plane beside the tilted one).
@@ -1356,6 +1399,86 @@ void setup_contract(const std::filesystem::path& fixtures) {
         std::filesystem::remove_all(directory);
         std::filesystem::remove_all(overlay);
     }
+    // K-02, K-03 (#1705): a mod without Rebel and Empire that ships its own _mp_space_coruscant.ted. The list judges a
+    // map by its own content, and a start that names the map takes the mod's bytes and records their hash.
+    {
+        const auto directory = std::filesystem::temp_directory_path()
+            / ("eawr-setup-mod-factions-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        setup_map_golden::write_team_corpus(directory);
+        const auto stock_named = directory / "art/maps/_mp_space_coruscant.ted";
+        std::filesystem::copy_file(directory / "art/maps/team_contract.ted", stock_named);
+        std::ofstream(directory / "xml/factions.xml") << "<Factions>"
+            "<Faction Name=\"Republic\"><Is_Playable>yes</Is_Playable></Faction>"
+            "<Faction Name=\"Separatists\"><Is_Playable>yes</Is_Playable></Faction></Factions>";
+        {
+            std::ofstream objects(directory / "xml/markers.xml");
+            objects << "<Objects>";
+            for (const auto name : {"Team_00_Space_Station", "Team_01_Space_Station", "Team_00_Spawn_Point_Marker", "Team_01_Spawn_Point_Marker"})
+                objects << "<Marker Name=\"" << name << "\"><Is_Marker>yes</Is_Marker>"
+                    "<Marker_For_Specific_Object_Type>Fixture_Republic,Fixture_Separatists</Marker_For_Specific_Object_Type></Marker>";
+            objects << "<StarBase Name=\"Fixture_Republic\"><Affiliation>Republic</Affiliation></StarBase>"
+                "<StarBase Name=\"Fixture_Separatists\"><Affiliation>Separatists</Affiliation></StarBase></Objects>";
+        }
+        const eawr::vfs::MountSpec mount{.layer_id = "mod-factions", .data_root = directory,
+            .loose_logical_prefix = "data", .active_archives = {}};
+        auto filesystem = eawr::vfs::Vfs::mount(std::span(&mount, 1));
+        auto loaded = filesystem ? eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc)
+                                 : eawr::core::Result<eawr::data::LoadResult>::failure(filesystem.error());
+        expect(static_cast<bool>(loaded), "the catalog without Rebel and Empire loads");
+        if (loaded) {
+            const auto& catalog = loaded.value().catalog;
+            const auto maps = skirmish::setup_maps(filesystem.value(), catalog);
+            expect(maps && maps.value().size() == 2 && std::all_of(maps.value().begin(), maps.value().end(), [](const auto& map) {
+                return map.unavailable.empty() && map.teams.size() == 2
+                    && map.teams[0].factions == std::vector<std::string>{"Republic", "Separatists"};
+            }), "K-02: every map stays available with the mod's own factions, the replaced Coruscant map included");
+            skirmish::FixtureOptions selection;
+            selection.map = skirmish::m2_fixture().map;
+            selection.slots = std::vector<skirmish::LobbySlot>{{1, "Republic", 0, true, {}}, {2, "Separatists", 1, false, {}}};
+            const auto started = skirmish::fixture_from_options(selection, filesystem.value(), catalog);
+            const auto bytes = filesystem.value().open(skirmish::m2_fixture().map);
+            expect(started && bytes && started.value().map_sha256 != skirmish::m2_fixture().map_sha256
+                && started.value().map_sha256 == eawr::core::sha256_hex(std::span(
+                    reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size())),
+                "K-03: a start that names the replaced Coruscant map records the effective file's hash");
+            // The battle's save and replay reopen it with the recorded seats, not with the default Rebel and Empire ones.
+            if (started) {
+                skirmish::SkirmishStart recorded_start;
+                recorded_start.map = started.value().map;
+                recorded_start.map_sha256 = started.value().map_sha256;
+                for (const auto& slot : started.value().slots) {
+                    eawr::sim::tactical::Player player;
+                    player.flags = eawr::sim::tactical::player_flag_commandable;
+                    player.player_id = slot.slot;
+                    player.team_id = slot.team;
+                    player.faction_id = eawr::battle::faction_id(slot.faction);
+                    recorded_start.setup.players.push_back(player);
+                }
+                auto recording = skirmish::recording_setup(started.value(), recorded_start);
+                const auto options = skirmish::recorded_fixture_options(recording, recording.skirmish->map, catalog);
+                const auto reopened = skirmish::fixture_from_options(options, filesystem.value(), catalog);
+                expect(reopened && reopened.value().slots == started.value().slots
+                    && reopened.value().map_sha256 == started.value().map_sha256,
+                    "a recorded battle of a mod without Rebel and Empire reopens with its own seats");
+                recording.skirmish->campaign_origin = true;
+                expect(!skirmish::recorded_fixture_options(recording, recording.skirmish->map, catalog).slots,
+                    "a campaign battle's recording keeps the default seats");
+                recording.skirmish->campaign_origin = false;
+                recording.players.front().faction_id = eawr::battle::faction_id("Rebel");
+                expect(!skirmish::recorded_fixture_options(recording, recording.skirmish->map, catalog).slots,
+                    "a recorded faction the catalog lacks keeps the default seats");
+            }
+            selection.map.reset();
+            const auto pinned = skirmish::fixture_from_options(selection, filesystem.value(), catalog);
+            expect(!pinned && pinned.error().message == "pinned M2 map SHA-256 differs",
+                "the default fixture, which names no map, stays pinned to the stock bytes");
+            selection.map = skirmish::m2_fixture().map;
+            selection.slots->front().faction = "Rebel";
+            expect(!skirmish::fixture_from_options(selection, filesystem.value(), catalog),
+                "a faction the mod lacks is still refused at Start");
+        }
+        std::filesystem::remove_all(directory);
+    }
     {
         const auto directory = std::filesystem::temp_directory_path()
             / ("eawr-playable-candidates-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1387,6 +1510,83 @@ void setup_contract(const std::filesystem::path& fixtures) {
                             && refused.error().message.find(invalid) != std::string::npos,
                             "a station affiliation outside the playable catalog cannot bypass local Start validation");
                     }
+                }
+            }
+        }
+        std::filesystem::remove_all(directory);
+    }
+    // GA-20: a battle's setup holds the effective Tech_Level of every registered type, projectiles included.
+    {
+        const auto directory = std::filesystem::temp_directory_path()
+            / ("eawr-tech-levels-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        setup_map_golden::write_team_corpus(directory);
+        std::ofstream(directory / "xml/gameobjectfiles.xml")
+            << "<Game_Object_Files><File>markers.xml</File><File>levels.xml</File></Game_Object_Files>";
+        std::ofstream(directory / "xml/levels.xml") << "<Objects>"
+            "<Projectile Name=\"Bolt_Untagged\"><Projectile_Damage>1</Projectile_Damage></Projectile>"
+            "<Projectile Name=\"Bolt_Authored\"><Tech_Level> 3 </Tech_Level></Projectile>"
+            "<Projectile Name=\"Bolt_Inherits\"><Variant_Of_Existing_Type>bolt_authored</Variant_Of_Existing_Type></Projectile>"
+            "<Projectile Name=\"Bolt_Own\"><Variant_Of_Existing_Type>Bolt_Authored</Variant_Of_Existing_Type><Tech_Level>-1</Tech_Level></Projectile>"
+            "<Projectile Name=\"Bolt_Placeholder\"><Variant_Of_Existing_Type>Bolt_Authored</Variant_Of_Existing_Type><Tech_Level></Tech_Level></Projectile>"
+            "<SpaceProp Name=\"Prop_Authored\"><Tech_Level>2</Tech_Level></SpaceProp>"
+            "<SpaceProp Name=\"SYNTH_QLU1MOI5PTT3\"><Tech_Level>4</Tech_Level></SpaceProp>"
+            "<SpaceProp Name=\"SYNTH_OIVRHNPFF4K4\"><Tech_Level>0</Tech_Level></SpaceProp>"
+            "</Objects>";
+        const eawr::vfs::MountSpec mount{.layer_id = "tech-levels", .data_root = directory,
+            .loose_logical_prefix = "data", .active_archives = {}};
+        auto filesystem = eawr::vfs::Vfs::mount(std::span(&mount, 1));
+        expect(static_cast<bool>(filesystem), "GA-20: the tech level corpus mounts");
+        if (filesystem) {
+            auto loaded = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+            expect(static_cast<bool>(loaded), "GA-20: the tech level catalog loads");
+            skirmish::Fixture fixture;
+            fixture.map = "data/art/maps/team_contract.ted";
+            const eawr::units::UnitTables tables;
+            const auto level = [](const skirmish::StartInputs& inputs, const std::string_view type) -> std::optional<std::int32_t> {
+                if (!inputs.catalog_tech_levels) return std::nullopt;
+                for (const auto& [id, value] : *inputs.catalog_tech_levels) if (id == skirmish::type_id(type)) return value;
+                return std::nullopt;
+            };
+            if (loaded) {
+                const auto inputs = skirmish::read_start_inputs(fixture, filesystem.value(), loaded.value().catalog, tables);
+                expect(static_cast<bool>(inputs), "GA-20: the start inputs read");
+                if (inputs) {
+                    for (const auto& [type, expected] : {std::pair{"Bolt_Untagged", 0}, {"Bolt_Authored", 3}, {"Bolt_Inherits", 3},
+                            {"Bolt_Own", -1}, {"Bolt_Placeholder", 3}, {"Prop_Authored", 2}, {"Fixture_Rebel", 0}})
+                        expect(level(inputs.value(), type) == expected, "GA-20: a registered type holds its effective Tech_Level");
+                    expect(!level(inputs.value(), "Not_Registered"), "GA-20: an unknown type has no level");
+                    const auto& levels = *inputs.value().catalog_tech_levels;
+                    expect(std::adjacent_find(levels.begin(), levels.end(), [](const auto& left, const auto& right) {
+                        return left.first >= right.first; }) == levels.end(), "GA-20: one level per type id, sorted by id");
+                    const auto shared = skirmish::type_id("SYNTH_QLU1MOI5PTT3");
+                    expect(shared == skirmish::type_id("SYNTH_OIVRHNPFF4K4"), "AG-12: the two names share a type id");
+                    expect(level(inputs.value(), "SYNTH_QLU1MOI5PTT3") == 4, "GA-20: a shared id answers for the first placement candidate");
+                    // The unit the battle's tables select for the id answers instead, whichever name the catalog lists first.
+                    const auto battle_level = [&](const std::initializer_list<const char*> units) -> std::optional<std::int32_t> {
+                        eawr::units::UnitTables selected;
+                        for (const char* name : units) {
+                            eawr::units::UnitType unit;
+                            unit.id = name;
+                            unit.table_order = selected.units.size();
+                            selected.units.push_back(std::move(unit));
+                        }
+                        std::reverse(selected.units.begin(), selected.units.end()); // the table order decides, not the load order
+                        const auto setup = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs.value(), selected);
+                        for (const auto& [id, value] : *setup.content.catalog_tech_levels) if (id == shared) return value;
+                        return std::nullopt;
+                    };
+                    expect(battle_level({}) == 4, "GA-20: without a unit of the shared id the first candidate answers");
+                    expect(battle_level({"Synth_Oivrhnpff4k4"}) == 0, "GA-20: the selected unit answers for the shared id");
+                    expect(battle_level({"SYNTH_QLU1MOI5PTT3", "SYNTH_OIVRHNPFF4K4"}) == 4, "GA-20: the higher level wins when its unit is first");
+                    expect(battle_level({"SYNTH_OIVRHNPFF4K4", "SYNTH_QLU1MOI5PTT3"}) == 0, "GA-20: the lower level wins when its unit is first");
+                }
+                const auto cyclic = eawr::data::with_overrides(loaded.value().catalog, std::array{
+                    eawr::data::ValueOverride{"Bolt_Authored", "Variant_Of_Existing_Type", {"Bolt_Inherits"}}});
+                expect(static_cast<bool>(cyclic), "GA-20: the variant cycle overlay is admitted");
+                if (cyclic) {
+                    const auto looped = skirmish::read_start_inputs(fixture, filesystem.value(), cyclic.value(), tables);
+                    expect(looped && !level(looped.value(), "Bolt_Inherits") && level(looped.value(), "Bolt_Untagged") == 0,
+                        "GA-20: a variant cycle has no level, and the other types keep theirs");
                 }
             }
         }
@@ -1765,6 +1965,17 @@ void setup_contract(const std::filesystem::path& fixtures) {
                 if (reference.empty()) reference = hashes;
                 expect(hashes == reference, "PU-14: queue admission stays equal on 1/2/4/8 workers");
             }
+        }
+        // WR-04: the authored allowance binds; stock and an absent row leave every fraction rounding up.
+        if (allowed) for (const auto& [authored, expected] : {std::pair{std::optional<Fixed>{}, Fixed{}},
+                 std::pair{std::optional(Fixed::from_raw(Fixed::scale / 4)), Fixed::from_raw(Fixed::scale / 4)},
+                 std::pair{std::optional(whole(-1)), Fixed{}}, std::pair{std::optional(whole(3)), whole(1)}}) {
+            auto allowance_tables = policy_tables;
+            if (authored) allowance_tables.constants.scalars.push_back(
+                {"Allow_Reinforcement_Percentage_Normalized", *authored, "authored"});
+            const auto bound = skirmish::economy_rules(policy_start.value(), policy_inputs, allowance_tables);
+            expect(bound && bound.value().population_allow_fraction == expected,
+                "WR-04: Allow_Reinforcement_Percentage_Normalized binds the space population allowance");
         }
         expect(std::any_of(rules.value().players.begin(), rules.value().players.end(), [](const auto& player) { return player.ai; })
             && std::any_of(rules.value().players.begin(), rules.value().players.end(), [](const auto& player) { return !player.ai; }),

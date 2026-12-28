@@ -14,6 +14,7 @@
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/presentation/space/compose_slot_pages.hpp"
+#include "eawr/presentation/space/held_poses.hpp"
 #include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/scene/scene.hpp"
@@ -42,6 +43,8 @@
 namespace eawr::battle { struct BattleStart; }
 
 namespace eawr::presentation::godot_backend {
+
+class LandDamageAssets;
 
 // `--eawr-populate` on a kind-2 (space) map (P1-11 #32). The static scene
 // builder reads the map (Space_Model_Name chain); scene::classify_space_placements
@@ -88,6 +91,7 @@ public:
         // fixed capture can show any moment of the idle clips.
         std::uint32_t idle_offset{};
         std::function<std::optional<std::array<std::uint8_t, 3>>(const scene::Placement&)> team_colour;
+        bool player_colours{}; // WGT-120: the map's objects show their owners' colours (a skirmish)
         bool reject_upload_for_test{};
         // --eawr-space-populate-reject-upload-model <path fragment>: every surface upload of a model whose path contains the
         // fragment (any case) is refused, so a live unit's hull can be left wholly un-uploaded (pick volume regression).
@@ -121,7 +125,7 @@ public:
         // threads (scene::TexturePrefetch); the steps take them in their own order and upload on this thread. Off = every
         // texture is decoded by the step that asks for it. `texture_prefetch_solid_state`: the texture volumes reported
         // no seek penalty (reader count rule); `texture_prefetch_readers` nonzero fixes the count (A/B, tests).
-        bool attract_texture_plan{}; // main-menu battle only, prefer evicting textures past their final use
+        bool attract_texture_plan{}; // main-menu battle only: release textures past their final use early, plan attachments
         bool texture_prefetch{};
         bool texture_prefetch_solid_state{};
         unsigned texture_prefetch_readers{};
@@ -131,6 +135,9 @@ public:
         // volumes reported no seek penalty (reader count rule).
         bool model_prefetch{};
         bool model_prefetch_solid_state{};
+        // Staged initial compose on solid state volumes only: the model of each drawn ship and its attached models are read
+        // ahead of the ship's own steps, a few ships at a time, inside ModelPrefetch's window. The steps keep their order.
+        bool compose_models_ahead{};
     };
 
     explicit SpacePopulation(Options options);
@@ -150,6 +157,9 @@ public:
                                const FixedCamera& camera, std::span<const std::uint32_t> environment_records,
                                sim::AssetId first_asset, sim::EntityId first_entity,
                                const EnqueueLoadStep& enqueue = {});
+    // Runs once in the next staged compose, on its thread, when every ship is classified and none is composed yet: from
+    // there on live_ship_emitter_assets() answers what it answers after the compose.
+    void on_classified(std::function<void()> action) { on_classified_ = std::move(action); }
     // Append newly demanded slots without replacing any existing ship, piece or playback state.
     [[nodiscard]] bool append_live_ships(GodotRenderer& renderer, const vfs::Vfs& filesystem,
                                         std::span<const Options::PlacedShip> ships) override;
@@ -158,6 +168,7 @@ public:
     // scene::TexturePrefetch decodes those textures; append_live_ships then takes them while a ticket is in use.
     [[nodiscard]] std::uint64_t arrival_ahead_begin(const vfs::Vfs& filesystem, std::span<const Options::PlacedShip> ships) override;
     void prefetch_textures(GodotRenderer& renderer, const std::set<std::string>& objects) const override;
+    void prefetch_damage_textures(GodotRenderer& renderer, const LandDamageAssets& damage) const;
     [[nodiscard]] AheadState arrival_ahead_poll(std::uint64_t ticket) override;
     void arrival_ahead_use(std::uint64_t ticket, bool on) override;
     void arrival_ahead_release(std::uint64_t ticket) override;
@@ -176,6 +187,8 @@ public:
     // then consume this same idle sample once before current live posing.
     void defer_unit_sample(std::uint32_t sample) noexcept override { pending_unit_sample_ = sample; }
     void pose_pending_units(GodotRenderer& renderer, const particles::StepExecutor* workers = nullptr) override;
+    void pose_shown_units(GodotRenderer& renderer, std::span<const BattleScene::LivePose> poses,
+        const particles::StepExecutor* workers = nullptr) override;
 
     // #80: where a live-session unit is drawn this frame. `ship` indexes
     // Options::placed_ships; position (source units), the facing yaw and
@@ -210,11 +223,14 @@ public:
     [[nodiscard]] std::optional<animation::ClipPosition> capture_point_clip(std::size_t ship, bool transition,
         std::string_view faction, std::uint32_t pick, double tick) override;
     [[nodiscard]] std::string capture_point_state(std::size_t ship) const override;
+    [[nodiscard]] const animation::Player* base_power_clip(std::size_t ship, std::size_t type) const noexcept override;
     // WBP-55: a capture point's clips show and hide its model proxies, so its emitters run on them.
     [[nodiscard]] bool live_capture_point(std::size_t ship) const noexcept { return capture_clips_.contains(ship); }
     [[nodiscard]] const animation::Player* live_build_clip(std::size_t ship) const noexcept;
     [[nodiscard]] const animation::Player* land_clip(std::size_t ship, std::size_t type) const noexcept override;
     [[nodiscard]] const std::string* land_clip_stem(std::size_t ship, std::size_t type) const noexcept override;
+    [[nodiscard]] std::size_t land_attack_clips(std::size_t ship) const noexcept override;
+    [[nodiscard]] bool land_attack_layered(std::size_t ship) const noexcept override;
     [[nodiscard]] std::span<const animation::BonePose> land_death_source(sim::EntityId entity,
         std::size_t ship, std::size_t type, std::size_t clone) const noexcept override;
     [[nodiscard]] std::optional<animation::ClipPosition> land_idle_position(std::size_t ship, std::uint64_t tick) const noexcept override;
@@ -231,6 +247,11 @@ public:
         animation::ClipPosition position, float blend_from) const noexcept;
     [[nodiscard]] bool pose_live_turrets(GodotRenderer& renderer, std::span<const LivePose> poses,
         std::span<const LiveClipPose> clips, const particles::StepExecutor* workers = nullptr) override;
+    // While on, the two calls above work the poses out but keep them until send_held_poses(), which must follow in the same
+    // frame, before the submit. False (failure() set) when the renderer refuses a pose, as the two calls answer otherwise.
+    void hold_live_poses(bool on) noexcept { held_poses_.hold(on); }
+    [[nodiscard]] bool send_held_poses(GodotRenderer& renderer);
+    void drop_held_poses() noexcept { held_poses_.drop(); } // a frame that ends early: stops holding, forgets what waits
     // #81: a live ship that is gone for good (a death clone removed or faded
     // out): drops its pieces and instance poses. Reusable launch clones keep
     // immutable compose templates and shared uploads until restored for a new owner.
@@ -244,17 +265,47 @@ public:
     // The placed ships that compose drew; the others are listed with a reason
     // in the report.
     [[nodiscard]] bool live_ship_drawn(std::size_t ship) const noexcept override;
+    // The opacity the ship's model has this frame, whatever thins it out: fog, cloak, nebula, retreat.
+    [[nodiscard]] float live_ship_opacity(const std::size_t ship) const noexcept { return piece_index_.opacity(ship); }
     [[nodiscard]] bool live_attachment_bound(std::size_t ship, std::size_t slot) const override;
     bool hide_sub_object(sim::EntityId entity, std::string_view name, bool hidden) override;
     // Whether the unit emitters have anything to do for this slot besides stopping what it runs:
     // it is drawn and not retired, and is posed this frame or is a death clone (which they step
     // on its clip). A slot that fails this and runs nothing needs no visit (5000+ pooled slots).
     [[nodiscard]] bool live_ship_emitter_visit(std::size_t ship) const noexcept;
+    // WBS-05: a shown land unit, building or empty pad whose model carries effects for its current alternate.
+    [[nodiscard]] bool live_damage_effects(std::size_t ship) const noexcept;
+    [[nodiscard]] bool any_live_damage_effects() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> live_highest_alternate(std::size_t ship) const noexcept override;
+    // The slots the last pose_live() posed, in pose order: live_ship_emitter_visit is false for every other slot that
+    // holds no death clone. Null before the first pose_live() of a composed population, when every slot counts as shown.
+    [[nodiscard]] const std::vector<std::size_t>* live_posed_ships() const noexcept { return posed_known_ ? &posed_ships_ : nullptr; }
+    // Whether this slot holds a death clone (fixed at compose).
+    [[nodiscard]] bool live_ship_is_death_clone(std::size_t ship) const noexcept;
     // #82: a drawn live ship's pick volume this frame: the box of its composed
     // pieces in its model space (source basis) and the model transform the
     // last pose_live() gave it. Empty when it is not drawn or not posed.
     using LiveShipBox = BattleScene::LiveShipBox;
     [[nodiscard]] std::optional<LiveShipBox> live_ship_box(std::size_t ship) const override;
+    // A model whose own surfaces are see-through meshes in one fixed pose: no clip, turret, hardpoint art or alternate, and
+    // nothing that casts a shadow. Its surfaces need a place and nothing else. `reach` is how far they reach from its
+    // origin (source units, its scale included); `bare` says that no effect follows the model either. Empty for any other
+    // model and for a slot that draws nothing.
+    struct PlainSurfaces final {
+        float reach{};
+        bool bare{};
+    };
+    [[nodiscard]] std::optional<PlainSurfaces> plain_surfaces(std::size_t ship) const;
+    // The instances pose_live() would list for such a model at `pose`. Reads composed state only.
+    struct PlainModel final {
+        sim::math::Mat3x4 transform{};
+        std::vector<sim::RenderInstance> pieces;
+    };
+    [[nodiscard]] bool place_plain_model(const LivePose& pose, PlainModel& placed) const;
+    // The same for a model already placed that only moved to `position`.
+    [[nodiscard]] bool move_plain_model(std::size_t ship, const sim::math::Vec3& position, PlainModel& placed) const;
+    // GodotRenderer::listing_loads for any of its surfaces.
+    [[nodiscard]] bool listing_loads(const GodotRenderer& renderer, std::size_t ship) const;
     [[nodiscard]] std::optional<sim::math::Vec3> live_hardpoint_anchor(
         sim::EntityId entity, std::size_t slot, std::uint32_t bone, const sim::math::Vec3& bind) const override;
     // MM-17: composition's model identity, independent of fog, posing or current visibility.
@@ -288,6 +339,10 @@ public:
         bool land_construction{};
         // BP-78: build_clip and build_bones are an attack clip's, not a construction's.
         bool attack_clip{};
+        // WBS-05: the shown alternate of a type with damage stages; its _ALT<n> proxies run.
+        std::optional<std::uint32_t> alternate;
+        bool alternate_fell{}, construction_child{}; // WBS-07
+        bool land_stage{}; // WBS-05: an alternate in a land battle, where the stage's effects run alone
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -328,14 +383,14 @@ public:
     [[nodiscard]] bool remember_fog_model(GodotRenderer& renderer, sim::EntityId entity, std::size_t ship,
         std::span<const animation::BonePose> neutral_pose = {},
         std::optional<std::array<float, 3>> neutral_colour = {},
-        // FW-25: first knowledge uses the immutable composed start placement,
-        // including intact art, before the object has ever been submitted.
-        bool initial = false) override;
+        // FW-25: first knowledge uses the immutable composed start placement with
+        // the art of this damage stage, before the object has ever been submitted.
+        std::optional<std::uint32_t> initial_stage = {}) override;
     void draw_fog_models(GodotRenderer& renderer, const live::FogGhosts& memory,
                          std::vector<sim::RenderInstance>& output) override;
     [[nodiscard]] std::size_t fog_model_pieces(sim::EntityId entity) const noexcept override;
-    // #427: the shield shells' effect clock (seconds).
-    void set_shield_time(GodotRenderer& renderer, float seconds) override;
+    [[nodiscard]] std::optional<std::uint32_t> fog_model_alternate(sim::EntityId entity) const noexcept override;
+    [[nodiscard]] std::optional<std::array<float, 3>> fog_model_neutral_colour(sim::EntityId entity) const noexcept override;
     void release(GodotRenderer& renderer);
 
     // The report's populate.attached_effects. A space map's attached particle
@@ -416,8 +471,10 @@ private:
     void prepare_compose_slots(bool appending);
     bool classify_arrivals(ComposeContext& context, std::size_t first_ship, std::size_t first_decision);
     // classify_arrivals one ship at a time, then its closing pass (the attract load runs them as separate steps).
-    bool classify_arrival(ComposeContext& context, std::size_t ship_index);
+    bool classify_arrival(ComposeContext& context, std::size_t ship_index, ComposeBatch* initial = nullptr);
     void log_undrawn(const Options::PlacedShip& ship, UndrawnRow row, const std::string& detail);
+    void log_unknown_shaders(const std::string& type, const std::string& model, const std::map<std::string, std::size_t>& surfaces);
+    void log_unknown_shaders(const scene::Placement& placement); // a drawn placement's left-out surfaces
     void reject_upload(std::string detail);
     bool finish_classify(ComposeContext& context, std::size_t first_decision);
     std::optional<std::size_t> bind_composed_idle(ComposeContext& context, ComposeBatch& batch,
@@ -472,6 +529,11 @@ private:
     [[nodiscard]] bool compose_range(ComposeContext&, std::size_t first_ship, std::size_t first_decision,
                                     sim::AssetId first_asset, sim::EntityId first_entity);
     void schedule_arrival_sample() noexcept;
+    // The idle pass over the placements idle_wanted_ marks, and the reports it needs from the renderer first.
+    void take_idle_disturbance(GodotRenderer& renderer);
+    void pose_idle_rows(GodotRenderer& renderer, std::uint32_t held_sample, const particles::StepExecutor* workers);
+    // Brings the ships idle_stale_ships_ marks with 2 to the last idle sample.
+    void pose_stale_idle(GodotRenderer& renderer, const particles::StepExecutor* workers);
     assets::Source compose_source_;
     FixedCamera compose_camera_{};
     sim::AssetId next_arrival_asset_{std::numeric_limits<sim::AssetId>::max() / 32U};
@@ -526,7 +588,7 @@ private:
         bool shield{};
         std::optional<std::uint32_t> alternate{};
         // WST-12: its ship's STEALTH sub-object (shown while cloaked), or a BASEMESH surface or
-        // attached hardpoint model (hidden while cloaked).
+        // attached hardpoint model (hidden while cloaked, see switched_off_by_cloak).
         bool cloak{};
         bool cloak_hidden{};
         std::optional<bool> blast_charged{}; // BP-74: false=buildup, true=charged
@@ -534,9 +596,14 @@ private:
         bool colorizable{};
         std::optional<std::uint32_t> model_mesh{};
         bool skinned{}; // A model can mix plain surfaces with rigid-bone and weighted surfaces.
+        bool cloak_shown{}; // WST-12: a STEALTH surface with an ordinary effect, drawn only while its ship is cloaked
     };
     // False while a death clone's pose hides the bone this piece's attached model hangs on (UA-12).
     [[nodiscard]] bool attached_art_shown(const GatedInstance& piece) const;
+    // Whether this piece is left out because its ship is cloaked, or because it is not (WST-12).
+    [[nodiscard]] bool switched_off_by_cloak(const GatedInstance& piece, bool cloaked) const;
+    // A ship that takes over the finished hardpoint art of `source` takes its turrets and the files it attached; its own damage stays.
+    void reuse_attachments(std::size_t ship, std::size_t source);
     void rebuild_piece_index();
     void append_piece_index(std::size_t first_piece, std::size_t first_clip);
     void refresh_instances(const particles::StepExecutor* workers = nullptr);
@@ -565,6 +632,10 @@ private:
     std::map<std::size_t, std::vector<Tread>> land_treads_;
     std::vector<std::uint32_t> live_alternates_;
     std::vector<std::uint32_t> live_alternate_counts_;
+    std::vector<std::uint8_t> live_damage_stages_; // WBS-01: the type authors damage stages, so every alternate loads
+    std::vector<std::uint8_t> live_has_alternates_; // WBS-03: the model names an alternate, so live_alternate_counts_ holds
+    std::vector<std::uint32_t> live_effect_alternates_; // WBS-05: bit n: the model has effects for alternate n
+    std::vector<std::uint8_t> live_alternate_fell_; // WBS-07: the shown alternate was reached from a higher one
     space::PopulationIndex piece_index_;
     space::AttachmentMarks attachment_marks_;
     std::vector<std::uint8_t> compose_errors_;
@@ -575,6 +646,8 @@ private:
     struct FogPiece {
         sim::EntityId source{};
         sim::RenderInstance instance;
+        std::optional<std::uint32_t> alternate{};
+        std::optional<std::array<float, 3>> neutral_colour{}; // FW-30
     };
     std::map<sim::EntityId, std::vector<FogPiece>> fog_models_;
     std::vector<sim::EntityId> fog_drawn_entities_;
@@ -626,6 +699,11 @@ private:
     std::vector<GodotRenderer::PreparedSkinPose> idle_last_palette_;
     std::vector<std::uint64_t> idle_disturbed_groups_;
     std::vector<std::uint8_t> idle_bind_failed_;
+    std::vector<std::uint8_t> idle_wanted_;      // per placement: this pass poses it
+    // Per placed ship: 1 while its idle pose is older than idle_posed_sample_ (it was hidden), 2 while it is being caught up.
+    std::vector<std::uint8_t> idle_stale_ships_;
+    std::optional<std::uint32_t> idle_posed_sample_; // the last sample the idle pass ran for
+    bool idle_on_show_{};                        // the caller poses ships when they are shown (pose_shown_units)
     std::size_t idle_uploaded_{}, idle_skipped_{}, idle_visited_{}, idle_disturbed_{};
     std::array<std::uint64_t, 9> idle_causes_{}, idle_causes_seen_{};
     std::vector<std::vector<PreparedTurretBinding>> turret_staged_;
@@ -643,6 +721,7 @@ private:
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::map<sim::EntityId, std::size_t> contact_live_ships_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
+    space::HeldPoses<sim::EntityId, sim::AssetId, GodotRenderer::PreparedSkinPose> held_poses_;
     std::vector<std::uint8_t> clip_effects_; // BP-78: ships posed by an attack clip in the last pose_live_clips()
     // #10181: the pose each clip-driven upload was composed in, which a proxy copy is put back to.
     std::map<sim::AssetId, std::vector<animation::BonePose>> clip_rest_;
@@ -664,8 +743,8 @@ private:
     // Idle clips bound once per (model, clip) for the population's life, like clips_ they index.
     struct IdleClipBinding final { std::optional<std::size_t> clip; std::string status; };
     std::map<std::pair<std::string, std::string>, IdleClipBinding> idle_clip_bindings_;
-    // Live clips (a ship's own clip, a land unit's clips) bound once per (model path, clip path, rate rule), like the idle ones.
-    struct LiveClipBinding final { std::optional<std::size_t> clip; std::string status; };
+    // Cache the player independently of each ship's slot, which retirement can clear.
+    struct LiveClipBinding final { std::shared_ptr<const animation::Player> player; std::string status; };
     std::map<std::tuple<std::string, std::string, bool>, LiveClipBinding> live_clip_bindings_;
     // Each attached model owns its own skeleton; hardpoint indices follow HardPoints.
     space::ComposeSlotPages<std::map<std::uint32_t, TurretBinding>> hardpoint_turret_bindings_;
@@ -694,6 +773,9 @@ private:
     std::vector<std::shared_ptr<const std::vector<std::string>>> live_mesh_names_;
     space::ComposeSlotPages<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<bool> live_shown_;
+    std::vector<bool> live_pieces_later_;   // LivePose::pieces_later of the shown slots
+    std::vector<std::size_t> posed_ships_;  // the slots the last pose_live() set in live_shown_
+    bool posed_known_{};
     std::vector<bool> live_death_clone_;  // per placed ship, PlacedShip::death_clone (fixed at compose)
     // #427: per placed ship, whether the last pose_live() gave it an active DEFEND; the
     // shield shell uploads and, per object id, what became of its shell.
@@ -707,6 +789,7 @@ private:
     std::map<std::string, std::string> stealth_shells_;
     std::uint64_t stealth_shells_shown_{};
     std::vector<sim::AssetId> shield_assets_;
+    void set_shield_time(GodotRenderer& renderer, float seconds); // the shields' own binding of the effect clock (BP-23)
     std::map<std::string, std::string> shield_shells_;
     std::uint64_t shield_shells_shown_{};
     // #82: each live ship's model-space box (min, max) and last pose transform.
@@ -718,14 +801,19 @@ private:
     std::vector<std::string> live_undrawn_;
     std::vector<std::string> launch_slots_undrawn_;
     std::vector<std::string> projectile_slots_undrawn_;
-    // #8799: godot.log lines for live units without a drawn placement or a refused upload.
+    // #8799: godot.log lines for live units without a drawn placement, a refused upload or a shader nothing draws.
     UndrawnLiveLog undrawn_log_;
     // #81: per placed ship, the index in clips_ of its PlacedShip::clip, and
     // the skinned pieces that clip poses; "<object> <clip>" -> binding status.
     struct LiveClipInstance final { std::size_t ship{}; sim::EntityId entity{}; sim::AssetId asset{}; };
     std::vector<std::optional<std::size_t>> live_clips_;
     std::vector<std::optional<std::size_t>> live_alternate_clips_; // #76
-    std::vector<std::array<std::optional<std::size_t>, 119>> land_clips_;
+    // One row per clip type, then the ship's melee duel clips. Empty for a ship without land motion.
+    std::vector<std::vector<std::optional<std::size_t>>> land_clips_;
+    // UA-16: the ATTACK clips after the first, in index order (the first is in land_clips_). UA-15: the layered types.
+    struct LandAttack final { std::vector<std::size_t> further; bool layered{}; };
+    std::vector<LandAttack> land_attacks_;
+    [[nodiscard]] std::optional<std::size_t> land_clip_index(std::size_t ship, std::size_t selector) const noexcept;
     std::vector<std::optional<IdlePlacement>> land_idle_;
     std::map<std::pair<std::string, std::string>, std::size_t> land_clip_bindings_;
     std::map<std::size_t, std::string> land_clip_stems_; // clip index -> lowercase .ala stem, node-stable
@@ -738,6 +826,11 @@ private:
     };
     std::map<std::size_t, CapturePointClips> capture_clips_;
     bool bind_capture_point_clips(ComposeContext& context, std::size_t ship, const scene::Placement& placement,
+        const assets::Model& model);
+    // UA-05: the first POWERDOWN and POWERUP clip of each ship whose type needs base power; null when one is missing.
+    struct BasePowerClipSet final { std::shared_ptr<const animation::Player> down, up; };
+    std::map<std::size_t, BasePowerClipSet> base_power_clips_;
+    bool bind_base_power_clips(ComposeContext& context, std::size_t ship, const scene::Placement& placement,
         const assets::Model& model);
     std::vector<LiveClipInstance> live_clip_instances_;
     struct HeldClip {
@@ -784,6 +877,7 @@ private:
     std::string debug_ship_type_{"SpaceUnit"};
     float debug_ship_yaw_{};
     std::size_t map_placements_{};
+    std::function<void()> on_classified_;
     // Set once compose has planned the attached effects; a state change
     // re-plans them only from then on.
     bool composed_{};

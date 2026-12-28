@@ -24,6 +24,12 @@ target_compile_features(effect_reader_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(effect_reader_tests)
 add_test(NAME effect_reader_contracts COMMAND effect_reader_tests)
 
+add_executable(effect_version_tests effect_version_tests.cpp)
+target_link_libraries(effect_version_tests PRIVATE eawr::assets)
+target_compile_features(effect_version_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(effect_version_tests)
+add_test(NAME effect_version_contracts COMMAND effect_version_tests)
+
 add_executable(map_tests map_decode_tests.cpp map_reference_tests.cpp map_rules_tests.cpp map_tests.cpp)
 target_link_libraries(map_tests PRIVATE eawr::assets)
 target_compile_features(map_tests PRIVATE cxx_std_20)

@@ -48,6 +48,7 @@ struct FleetData {
     std::uint8_t orbit_slot{};
     FleetMotion motion{};
     std::optional<PlanetId> raid_destination{};
+    std::uint32_t retreats{};
 };
 
 enum class ObjectKind : std::uint8_t { planet, route, fleet };
@@ -104,7 +105,26 @@ public:
     void touch_score_ledger() { dirty[static_cast<std::size_t>(StateSection::campaign_scoring)] = true; }
     void record_build(PlayerId owner, PlanetId planet, TypeId type);
     void record_death(PlayerId owner, PlayerId killer, TypeId type);
+    // WGP-104: a unit inside a company and a fighter inside a squadron are not deaths of their own: the company or the squadron is,
+    // once. An outer fleet is no death either. A hero aboard an ordinary ship is one beside the ship.
+    [[nodiscard]] bool scored_as_itself(const CensusObject& actor) const;
+    // The record of an object a loss commit removes: the live one, or the one this battle return's control commit already took.
+    [[nodiscard]] const CensusObject* loss_record(EntityId id) const;
+    void score_death(EntityId object, PlayerId owner, TypeId type, PlayerId killer);
+    // WGM-56: what a battle return's losses empty, ascending; see emptied_by_losses. `still_aboard` names actors that count as
+    // contents although this return's control commit already took them.
+    [[nodiscard]] std::vector<EntityId> emptied_transports(std::span<const EntityId> destroyed, std::span<const EntityId> still_aboard) const;
     void record_planet_change(PlanetId planet, PlayerId old_owner, PlayerId new_owner);
+    // WGEP-132: what the live scoring script hears. Not in the ledger, which only counts what scores (WGP-99).
+    void tell_scoring_production(ScoringNotice::Kind kind, PlanetId planet, TypeId type, EntityId object = {}, PlayerId object_owner = {}) const;
+    void tell_scoring_starbase(PlanetId planet, TypeId old_type, TypeId new_type) const;
+    void tell_scoring_death(EntityId object, PlayerId owner, TypeId type, PlayerId killer) const;
+    void tell_scoring_planet(PlanetId planet, PlayerId old_owner, PlayerId new_owner) const;
+    // The planet's star base is gone while its production row still names it: tells the scoring script and clears the name.
+    void retire_starbase_type(std::size_t planet_index);
+    PlayerId known_player(PlayerId player) const; // WGP-104: no player is the neutral player
+    PlayerId planet_owner(PlanetId planet) const;
+    PlayerId starbase_killer{}; // scratch of one battle return: who gets the star base's final blow
     std::uint64_t ability_input_generation{1};
     mutable AbilityWork ability_work;
     void touch_abilities() { dirty[static_cast<std::size_t>(StateSection::ability_host)] = true; ++ability_input_generation; }
@@ -165,6 +185,7 @@ public:
     core::Result<void> retreat_departure(PlayerId player, PlanetId source, PlanetId destination, bool surface,
         std::span<const FleetId> orbital_fleets, std::span<const EntityId> confirmed_destroyed,
         std::vector<GalacticEvent>& events);
+    void count_retreats(std::span<const FleetId> ids);
     core::Result<void> initialize_corruption();
     // WGCH-67/140..142: the shared live ruins owner; native effect 17 journals the public request.
     PlanetRuinsStoryHandler planet_ruins_story_handler;
@@ -213,21 +234,29 @@ public:
     const CensusObject* movement_actor(EntityId id) const {
         const auto at = actor_records.find(id); return at == actor_records.end() ? nullptr : &at->second;
     }
+    // WGEP-139: whether a story's RESTRICT_BLACK_MARKET closed the planet's black market.
+    [[nodiscard]] bool market_restricted(PlanetId) const;
     // `explicit_use` is a seat's own drop (a DeployGroundAbility or a remote drop that arrived): its refusals answer the seat. A
     // transport landing is not (#6120): neutralization found nothing to offer there is silent, as the theft prefilters are.
     void dispatch_ground_ability(EntityId supplied, PlanetId, SeatId, std::uint64_t sequence, std::uint64_t tick, std::vector<GalacticEvent>&,
-        bool explicit_use);
-    void execute_ability(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
+        bool explicit_use, bool script = false);
+    void execute_ability(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&, bool script = false);
     [[nodiscard]] std::optional<HeroDefeat> prepare_ability_defeat(const CensusObject&, math::Fixed, bool bypass);
     // WGCH-27..30/96..99: live structure sabotage and WGCH-20..26/91..95 hero neutralization on the shared host.
     void release_structure_object(PlanetProduction&, const ProductionObject&);
     [[nodiscard]] bool sabotage_admitted(const CensusObject& actor, PlanetId) const;
+    [[nodiscard]] bool sabotage_captures(const CensusObject& actor, PlanetId) const;
+    void capture_saboteur(const CensusObject&, PlanetId, std::uint64_t preparation, GalacticEvent, std::vector<GalacticEvent>&);
     void prepare_sabotage(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
-    // WGCH-29/30: removal, story notice and history of a sabotaged structure; false when the notice failed.
-    [[nodiscard]] bool remove_sabotaged_structure(std::size_t planet_index, ProductionObject, PlayerId saboteur);
+    // WGCH-29/30: removal, story notice and history of a sabotaged structure; false when the notice failed. Without `told` the
+    // story hears nothing: a computer player's direct route reports no structure (WST-113).
+    [[nodiscard]] bool remove_sabotaged_structure(std::size_t planet_index, ProductionObject, PlayerId saboteur, bool told);
     void execute_sabotage(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGP-204: the acting owner's faction cue for an ability result, delivered to a local human owner only.
     void voice_ability_result(GalacticFeedbackNotice::Kind, PlayerId owner, PlanetId planet, std::size_t preceding_events);
+    // WGP-50, WGCH-135: the planet effect of a carried-out sabotage or hack, for every human observer; `revealed_only` keeps it
+    // to those who have discovered the planet (WGCH-77: an AI's direct sabotage).
+    void show_ability_effect(AbilityKind, PlanetId planet, std::size_t preceding_events, bool revealed_only);
     // WGUI-187-S8 (legacy #9823): queue one advisor line for each human observer that `recipient` selects (a player id, or 0 for
     // every human observer). Presentation only: the notice is never saved, hashed or replayed.
     void advise(const GalacticFeedbackNotice& notice, PlayerId recipient, std::size_t preceding_events);
@@ -275,6 +304,15 @@ public:
     void invalidate_income_inputs() noexcept { ++income_input_generation; }
     [[nodiscard]] const IncomeSetup& live_income_inputs() const;
     void set_income_modifier_order(PlanetId, PlanetIncomeForecast::Line::Kind, EntityId, bool);
+    // WGEP-177: one actual calculation of one planet registers, keeps or removes these four entries, in this order.
+    void refresh_income_modifiers(PlanetId, const PlanetIncomeContribution&);
+    // WGEP-179: the planets whose income a human player is shown are calculated all the time, not only at the payment.
+    void refresh_shown_income_modifiers(const PartitionExecutor&);
+    struct ShownIncome {
+        std::uint64_t forecast{}; // income_forecast_rebuilds of the contributions last applied
+        std::vector<std::uint8_t> planets; // per planet in id order: shown to a human player
+    };
+    std::optional<ShownIncome> shown_income; // derived; what the last refresh applied
     void reconcile_income_source_order();
     [[nodiscard]] core::Result<void> service_income(const PartitionExecutor&, std::uint64_t,
         std::vector<GalacticEvent>&, bool sample = true);
@@ -331,11 +369,11 @@ public:
     mutable std::shared_ptr<const std::optional<ProductionSetup>> published_production;
     // Section copies shared by consecutive snapshots, rebuilt only when their section was counted dirty (see
     // refresh_economy_input_generation). keys: fleets, planets, players, routes, fleet control, economy, control,
-    // observer, income, victory, economy corruption.
+    // observer, income, victory, economy corruption, event frames.
     mutable std::array<std::uint64_t, state_section_count> section_generation{};
     struct PublishedSections {
         SharedSnapshotSections rows;
-        std::array<std::uint64_t, 11> keys{};
+        std::array<std::uint64_t, 12> keys{};
     };
     mutable PublishedSections published_sections;
     mutable std::uint64_t production_generation{1}, published_production_generation{};
@@ -352,9 +390,20 @@ public:
     void refresh_containing_fleet_combat_skip(EntityId);
     std::vector<PopulationTotal> population;
     bool population_stale{true};
-    // #9970: movement_conflict events a console spawn's orbit recheck raised before the step: the next step starts with them.
-    // Never saved or hashed; the step that follows the command phase always drains it.
-    std::vector<GalacticEvent> carried_events;
+    // #9970, #11377: conflicts an orbit recheck raised outside the step (a console spawn, a story reward's relink), at most one
+    // per planet: the next step without a pending battle starts with them. Saved, not hashed.
+    std::vector<CarriedConflict> carried_conflicts;
+    // GOL-17: what story and object scripts read as the time since a battle or a change of owner, for every player. It is the
+    // galaxy's own, so it does not depend on an AI. Saved, not hashed: it only repeats agreed events.
+    CampaignEventFrames event_frames;
+    std::uint64_t event_frames_generation{1};
+    PlanetEventFrames& planet_event_frames(PlanetId);
+    // Every committed change of a planet's owner ends here, after its event is in the list.
+    void announce_owner_change(const GalacticEvent&);
+    core::Result<void> recheck_live_orbit(GalacticSession& world, PlayerId player, FleetId id, bool carry);
+    // Their movement_conflict events: each names its invader's first fleet in the planet's orbit list, since the event's fleet
+    // decides the invader. A conflict whose invader has no fleet there has no event: a battle needs forces of both sides (WGM-41).
+    [[nodiscard]] std::vector<GalacticEvent> carried_conflict_events(std::span<const CarriedConflict>, std::uint64_t tick) const;
     // Exact dynamic inputs of the last population projection and its result: an equal key is an equal result (the
     // projection is a pure function of these inputs and the immutable schema), so a tick that only moved fleets reuses it.
     std::vector<std::uint64_t> population_projection_key;
@@ -386,6 +435,19 @@ public:
     // integer political control and base levels follow every commit instead of staying at the start values.
     void sync_observer_control(std::size_t control_index);
     void unpublish_surface_departures(PlanetId, std::span<const EntityId>);
+    // A faction that began under the AI buys, pays and meets the black market as a human's while a human controls it, and as the AI's
+    // again when the last one has left (WGS-P10). A faction that began under a human keeps its rules, as before.
+    void follow_faction_control(PlayerId player, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    // The AI's ledger knows the bills of its own orders only, so none of a human's may reach it: as the last human leaves, an order still
+    // being paid for is paid in full, or, when the account cannot cover the rest, cancelled with what was paid for it (WGEP-46).
+    void settle_human_orders(PlayerId player, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    // A human controls a faction that began without one.
+    [[nodiscard]] bool human_took_over(PlayerId player) const;
+    // WGEP-16/46: what a positive addition to the player's account is multiplied by: the difficulty's factor of a computer player, one
+    // while a human plays the faction it had. The setup keeps the authored factor.
+    [[nodiscard]] math::Fixed credit_multiplier(PlayerId player) const;
+    // A human seated on a faction that had none (WGS-P10): the faction gets the view and the discovery service every human has.
+    void admit_observer(PlayerId player);
     void refresh_observers_for_load(std::uint64_t frame, std::uint32_t logical_fps);
     [[nodiscard]] std::optional<PlayerId> intelligence_source_owner(EntityId) const;
     void execute_observer(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
@@ -432,9 +494,10 @@ public:
     ControlEffectsHandler control_handler;
     CreditNotificationHandler credit_notification_handler;
     NeutralizationHandler neutralization_handler;
+    ScoringNoticeHandler scoring_notice_handler;
     [[nodiscard]] core::Result<void> apply_native_force(const NativeProductionRequest&, const NativeForcePlacement&, MovementSetup&);
-    // RGC-91: the construction notices of an applied script creation.
-    [[nodiscard]] core::Result<void> announce_native_force(const NativeProductionRequest&, const NativeForcePlacement&);
+    // WST-31 / RGC-91: the orbit links of an applied creation and, when it announces them, its constructions.
+    [[nodiscard]] core::Result<void> announce_native_force(const NativeProductionRequest&, const NativeForcePlacement&, const MovementSetup&);
     NativeProductionHandler native_production_handler;
     NativeProductionOutcomeHandler native_production_outcome_handler;
     NativeActorChangesHandler native_actor_changes_handler;
@@ -462,7 +525,26 @@ public:
     [[nodiscard]] core::Result<void> replay_native_invasion(GalacticSession&, const NativeEffect&);
     NativeMovementListener native_movement_listener;
     NativeMovementListener native_owner_listener;
-    FleetStoryHandler fleet_story_handler; // WST-31: announces jump arrivals and bounces, in a fixed order
+    FleetStoryHandler fleet_story_handler; // WST-31: announces orbit links and bounces, in a fixed order
+    // WST-31: links waiting for the story, in commit order, and those a story reward keeps for itself by its sequence. The
+    // constructions of a reward's units stand between them (WST-33).
+    std::vector<StoryCreationNotice> orbit_links;
+    std::map<std::uint64_t, std::vector<StoryCreationNotice>> reward_orbit_links;
+    bool orbit_links_held{};
+    std::uint64_t noted_story_notices{};
+    [[nodiscard]] core::Result<void> deliver_orbit_links();
+    using ContainerIndex = std::map<EntityId, std::vector<EntityId>>; // container -> immediate children
+    [[nodiscard]] ContainerIndex container_index() const;
+    // `contents`: an index of this commit to reuse, or null to build one.
+    [[nodiscard]] FleetStoryNotice orbit_link(FleetStoryNotice::Kind, FleetId, PlanetId, bool stealth, const ContainerIndex* contents) const;
+    // `movement`: the movement state of a commit that has not published it yet, or null for the session's.
+    [[nodiscard]] bool orbit_link_stealth(FleetId, const MovementSetup* movement = nullptr) const;
+    void note_orbit_link(FleetId, PlanetId, const MovementSetup* movement = nullptr); // a link with the fleet's members in it
+    void note_empty_orbit_link(FleetId, PlanetId); // a new fleet: its members join it after the link
+    // A creator's link: a ship's or squadron's fleet is empty then, a company's transport is already in (WGM-133/134).
+    [[nodiscard]] bool links_before_its_members(const session_detail::FleetData&) const;
+    void note_creation_link(FleetId, const MovementSetup* movement = nullptr);
+    void note_created_fleets(std::span<const GalacticEvent> events); // the new fleets of one fleet or movement order
     LandingStoryHandler landing_story_handler; // WST-118: asked by every landing order before anything lands
     // WST-118: the landing notice for `members` of `fleet` (the transports among them, containers flattened) and the
     // handler's answer: true when the story took the landing over. Without a handler nothing is asked.
@@ -470,12 +552,13 @@ public:
     [[nodiscard]] core::Result<bool> story_landing(PlayerId owner, FleetId fleet, PlanetId planet, std::span<const FleetMember> members,
         std::span<const EntityId> ordered = {});
     ConstructStoryHandler construct_story_handler; // WST-33: completed builds, in a fixed order
+    GalacticSession::CreditChanges credit_changes; // WST-33: take_credit_changes; at most one entry per player
     LossStoryHandler loss_story_handler;           // WST-34: battle losses, in ascending object id
     GalacticSession::ScriptKillHandler script_kill_handler; // WST-40: a hero's death by a script
     bool script_kill{};
-    // WST-34: who the last control battle return removed. It runs before the loss commit of the same return (WGM-57),
-    // which no longer finds their records and still has to tell the story (landed forces, carried heroes).
-    std::map<EntityId, LossStoryNotice> return_losses;
+    // WST-34 / WGP-104: who the last control battle return removed. It runs before the loss commit of the same return (WGM-57),
+    // which no longer finds their records and still has to tell the story and the scoring (landed forces, companies, carried heroes).
+    std::map<EntityId, CensusObject> return_losses;
     bool noting_return_losses{};
     AbilityStoryHandler ability_story_handler;     // WST-113: black-market and sabotage moments, in command order
     std::vector<NativeEffect> native_effects;
@@ -483,6 +566,8 @@ public:
     std::size_t native_replay_cursor{};
     std::uint64_t native_sequence{1}, native_replay_end{};
     bool native_replaying{}, native_applying{};
+    bool repeated_step{}; // the running step repeats a recording, its scripts and story included; false between steps
+    std::uint64_t repeated_frontier{}, repeated_order{}; // WST-57: of a replay's scripts, see GalacticSession::repeated_order
     // Set while the ordered script commit replays a story lift or merge: the commit delivers the batch's actor changes once, at its end.
     bool hold_script_delivery{};
     std::map<NativeEffectKind, NativeEffectReplayer> native_replayers;
@@ -552,6 +637,7 @@ public:
     std::uint64_t executed_dropped{}, native_dropped{};
     // The command-journal entries this session takes: galactic_max_commands unless a host lowered it.
     std::uint64_t journal_bound{galactic_max_commands};
+    std::uint64_t journal_reserved{}; // entries kept for the story's ordered commit; zero between steps
 
     std::shared_ptr<StateHasher> hasher;
     // Each section's digest as of its last change, and whether a commit changed it since.
@@ -664,7 +750,8 @@ public:
         const PartitionExecutor& executor, std::uint64_t tick, std::vector<GalacticEvent>& events);
     void link_movement_orbit(FleetId, PlanetId, std::uint64_t, std::vector<GalacticEvent>&);
     void gather_movement_orbit(FleetId, PlanetId, std::uint64_t, std::vector<GalacticEvent>&);
-    [[nodiscard]] core::Result<void> recheck_movement_orbit(EntityId, std::uint64_t, std::vector<GalacticEvent>&);
+    // `announce` is off where the recheck stands for a link that has already been told (a surface launch's new fleet).
+    [[nodiscard]] core::Result<void> recheck_movement_orbit(EntityId, std::uint64_t, std::vector<GalacticEvent>&, bool announce = true);
     [[nodiscard]] std::vector<std::pair<EntityId, session_detail::ObjectKind>> sorted_objects() const;
     [[nodiscard]] session_detail::GatheredObject gather(EntityId id, session_detail::ObjectKind kind) const;
 

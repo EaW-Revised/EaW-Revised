@@ -59,6 +59,7 @@ inline constexpr std::uint16_t story_escape = 67; // WST-122: Escape during a st
 inline constexpr std::uint16_t story_land_mission_begin = 68; // WST-123: Begin on a story land mission's banner (next free after 65)
 inline constexpr std::uint16_t tray_refresh = 69; // docs/ui/tray-lua-api.md: ask the seat's tray scripts to apply their choice again (SK allocation 12-10)
 inline constexpr std::uint16_t seat_kick = 70; // #11147: the host removed a departed player
+inline constexpr std::uint16_t story_movie_done = 71; // WST-73: a story full-screen movie ended (#11397)
 } // namespace session_opcodes
 
 // Galactic-layer opcodes, coordinator-reserved as one block: additions below, remaining IDs kept for the
@@ -159,10 +160,11 @@ struct SaveRequest {
     friend constexpr bool operator==(const SaveRequest&, const SaveRequest&) noexcept = default;
 };
 // Internal restore prologue, never admitted as a player command. Runtime checkpoints preserve
-// pause exactly; player loads explicitly request WGS-43/61 normalization and WGS-63/64 context.
+// pause exactly; player loads explicitly request WGS-43/61 normalization and WGS-63/64 context, and `fog_on` turns the
+// campaign's fog of war on again (WST-42).
 struct PostLoadFixup {
     std::uint32_t pause_depth{};
-    bool resume{}, pending_battle{}, autosave{};
+    bool resume{}, pending_battle{}, autosave{}, fog_on{};
     friend constexpr bool operator==(const PostLoadFixup&, const PostLoadFixup&) noexcept = default;
 };
 
@@ -289,6 +291,7 @@ struct MoveFleet {
     std::optional<std::uint8_t> destination_slot;
     bool raid{}; // WGM-37: explicit overview raid order, ordinary movement defaults false
     EntityId destination_actor{}; // WGM-14/34: original supplied actor/container only
+    bool straight{}; // WGM-218: a movement block's one-hop move-to-object order, planet centre to planet centre
     friend bool operator==(const MoveFleet&, const MoveFleet&) = default;
 };
 
@@ -384,6 +387,12 @@ struct StoryBattleSpeechDone {
     std::uint64_t line{};
     friend bool operator==(const StoryBattleSpeechDone&, const StoryBattleSpeechDone&) = default;
 };
+// WST-73: the presentation's report that the story's full-screen movie (story::State::movie) ended: it ran out, was skipped or could
+// not play. A report for a movie that a newer START_MOVIE replaced, or that was reported already, changes nothing.
+struct StoryMovieDone {
+    std::uint64_t movie{};
+    friend bool operator==(const StoryMovieDone&, const StoryMovieDone&) = default;
+};
 // WST-122: the player pressed Escape while a story battle's cinematic ran; the battle plot's script hears Story_Handle_Esc.
 struct StoryEscape {
     EntityId conflict{};
@@ -476,7 +485,7 @@ using CommandPayload =
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
         StorySpeechDone, ConflictZoomDone, PendingBattleRetreat, StoryBattleSpeechDone, StoryEscape, StoryLandMissionBegin,
-        TrayRefresh, SeatKick>;
+        TrayRefresh, SeatKick, StoryMovieDone>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

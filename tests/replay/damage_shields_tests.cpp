@@ -355,6 +355,79 @@ void test_hit_saturation() {
         "WAB-66: below the cap the factors apply exactly (10 x 2 x 3 x hull armor 3)");
 }
 
+// SKI-64 (#9971): hulls up to 2^32 keep their value through hits, bonuses, saves and replays at every worker count.
+void test_largest_hull() {
+    // A kill carries the target's whole hull; against the largest shield armor the shield still takes its own share first:
+    // 100 of shield at multiplier 256 is 0.390625 of the hit, which the hull keeps.
+    auto value = rules();
+    value.default_damage_type = 0;
+    value.armor_mods[1] = units(tactical::max_damage_multiplier);
+    auto profile = frigate();
+    profile.max_hull = units(tactical::max_hull_health);
+    auto state = tactical::full_durability(profile);
+    const tactical::Hit kill{state.hull, tactical::no_type_index, false, true, true, tactical::hull_target};
+    const auto outcome = tactical::apply_hit(profile, value, state, kill, 10);
+    expect(outcome && outcome.value().absorbed == units(100) && state.shields == Fixed{} && state.hull == decimal("0.390625"),
+        "DG-06: a hit of the largest hull times the largest shield armor stays exact");
+    const auto again = tactical::apply_hit(profile, value, state, {profile.max_hull, tactical::no_type_index, false, true, true,
+        tactical::hull_target}, 11);
+    expect(again && again.value().damage.unit_destroyed, "DG-07: without the shield the same hit kills");
+
+    // 3,000,000,000 authored, +25 % health from a command source, one shooter and one scripted hit.
+    auto table = durability();
+    for (auto& entry : table.profiles) if (entry.type_id == frigate_type) entry.max_hull = units(3'000'000'000);
+    tactical::EconomyRules economy;
+    tactical::CommandBonusProfile bonus;
+    bonus.type = corvette_type;
+    bonus.bonus.applicable = {frigate_type};
+    bonus.bonus.percentages[0] = decimal("0.25");
+    economy.command_bonuses = {bonus};
+    const auto battle = setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, frigate_type, 2, at(300, 0), true),
+        unit(3, corvette_type, 2, at(3000, 0), true)});
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(battle, sensors(), table, {}, std::nullopt, combat(), {}, {}, economy);
+        expect(static_cast<bool>(created), "SKI-64: a session with a 3,000,000,000 hull is created");
+        if (!created) return;
+        auto session = std::move(created).value();
+        const auto full = session.durability_state(2);
+        expect(full && full->hull == units(3'750'000'000), "SKI-64: the health bonus raises the whole hull");
+        expect(static_cast<bool>(session.submit({{5, 1, 0}, {2}, tactical::DamagePayload{units(3'000'000'000)}})),
+            "SKI-64: the scripted hit submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        tactical::TacticalReplay recorded;
+        for (unsigned tick = 0; tick < 90; ++tick) {
+            if (tick == 40) {
+                recorded = session.record(); // a reload drops the commands already run: their log is the caller's
+                const auto saved = session.save_checkpoint_state();
+                expect(saved && session.load_checkpoint_state(saved.value()), "SKI-64: the session saves and reloads");
+            }
+            const auto step = session.step(executor);
+            expect(static_cast<bool>(step), "SKI-64: a step with the large hull succeeds");
+            if (!step) return;
+            hashes.push_back(step.value().state_sha256);
+        }
+        const auto left = session.durability_state(2);
+        expect(left && left->hull < units(750'000'100) && left->hull > units(749'990'000) && left->shields < units(100),
+            "SKI-64: 3,000,000,000 of damage leaves 750,000,000 of the hull, less the shooter's hits");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "SKI-64: 1/2/4/8 workers give identical hashes with a 3,000,000,000 hull");
+        auto replayed = tactical::TacticalSession::from_replay(recorded, sensors(), table, {}, std::nullopt,
+            combat(), {}, {}, economy);
+        expect(static_cast<bool>(replayed), "SKI-64: the recording loads");
+        if (!replayed) return;
+        auto copy = std::move(replayed).value();
+        std::vector<std::string> played;
+        for (unsigned tick = 0; tick < 40; ++tick) {
+            const auto step = copy.step(executor);
+            if (!step) break;
+            played.push_back(step.value().state_sha256);
+        }
+        expect(played == std::vector<std::string>(reference.begin(), reference.begin() + 40), "SKI-64: the recording replays to the same hashes");
+    }
+}
+
 // EN-01 to EN-06 on a POWERED frigate: Energy_Capacity 300, Energy_Refresh_Rate 100.
 void test_energy() {
     auto profile = frigate();

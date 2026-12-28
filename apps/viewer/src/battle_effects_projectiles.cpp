@@ -5,6 +5,7 @@
 #include "laser_line.hpp"
 
 #include "eawr/presentation/space/space.hpp"
+#include "eawr/presentation/live/laser_quads.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
 #include "eawr/scene/scene.hpp"
@@ -133,20 +134,23 @@ void push(particles::VertexStream& stream, const V position, const particles::Co
 
 void BattleEffects::plan_projectile_models(std::vector<SpacePopulation::Options::PlacedShip>& placed_ships) {
     // Between the launch slots (max / 4 up) and the session's own entities.
-    for (const auto& [type, looks] : types_) {
+    for (auto& [type, looks] : types_) {
         // #862: an ability shot (AB-66) may fly a model of its own.
-        std::vector<const ProjectileLook*> all;
-        for (const auto& [slot, look] : looks.weapons) all.push_back(&look);
-        for (const auto& [slot, look] : looks.ability_weapons) all.push_back(&look);
-        for (const auto& [holder, weapons] : looks.lucky_weapons)
-            for (const auto& [slot, look] : weapons) all.push_back(&look);
-        for (const auto& [slot, look] : looks.barrage_weapons) all.push_back(&look);
-        for (const auto& [slot, look] : looks.maximum_firepower_weapons) all.push_back(&look);
-        for (const auto& [slot, look] : looks.charged_weapons) all.push_back(&look);
-        for (const ProjectileLook* entry : all) {
-            const ProjectileLook& look = *entry;
-            if (look.render != Render::model || model_pools_.contains(look.projectile)) continue;
-            ModelPool& pool = model_pools_[look.projectile];
+        std::vector<ProjectileLook*> all;
+        for (auto& [slot, look] : looks.weapons) all.push_back(&look);
+        for (auto& [slot, look] : looks.ability_weapons) all.push_back(&look);
+        for (auto& [holder, weapons] : looks.lucky_weapons)
+            for (auto& [slot, look] : weapons) all.push_back(&look);
+        for (auto& [slot, look] : looks.barrage_weapons) all.push_back(&look);
+        for (auto& [slot, look] : looks.maximum_firepower_weapons) all.push_back(&look);
+        for (auto& [slot, look] : looks.charged_weapons) all.push_back(&look);
+        for (ProjectileLook* const entry : all) {
+            ProjectileLook& look = *entry;
+            if (look.render != Render::model) continue;
+            const auto [known, added] = model_pools_.try_emplace(look.projectile);
+            ModelPool& pool = known->second;
+            look.pool = &pool;
+            if (!added) continue;
             pool.ordinal = model_pools_.size() - 1U;
             for (std::size_t index = 0; index < pool.slots.size(); ++index) {
                 SpacePopulation::Options::PlacedShip ship;
@@ -162,6 +166,9 @@ void BattleEffects::plan_projectile_models(std::vector<SpacePopulation::Options:
 }
 
 void BattleEffects::note_types(const tactical::TacticalSnapshot& previous, const tactical::TacticalSnapshot& latest) {
+    const auto pair = SnapshotPair::of(previous, latest);
+    if (noted_pair_ == pair) return;
+    noted_pair_ = pair;
     spawned_projectile_types_.clear();
     for (const auto& spawn : previous.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
     for (const auto& spawn : latest.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
@@ -229,22 +236,31 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
     if (!model_emitter_samples_.empty()) model_emitter_samples_.clear();
     projectile_observer_ = std::move(observer);
+    // A later frame of the same tick reads the same rows: a shot whose look its launch profile fixed learns nothing
+    // new from them, only its fade moves on.
+    const auto pair = SnapshotPair::of(previous, latest);
+    const bool repeated = observed_pair_ == pair;
+    observed_pair_ = pair;
+    if (!repeated) noted_pair_.reset();
     const auto observe = [&](const tactical::Projectile& projectile, ProjectileVisibility& state, const bool historical) {
         const auto& snapshot = historical ? previous : latest;
         const double tick = historical ? static_cast<double>(previous.completed_tick()) : presented_tick;
-        // Historical observations need only this shot's metadata. Reuse the
-        // snapshot's ordered indices, without traversing every unit per tick.
-        if (const auto* shooter = space::find_instance(snapshot, projectile.shooter))
-            entity_types_[projectile.shooter] = shooter->type_id;
-        const auto spawns = snapshot.ability_spawns();
-        const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
-            [](const auto& item, const std::uint64_t id) { return item.id < id; });
-        if (spawn != spawns.end() && spawn->id == projectile.id)
-            spawned_projectile_types_[projectile.id] = spawn->type;
-        state.owner = projectile.owner;
-        if (const auto* look = flight_look(projectile, state)) {
-            state.look = look;
-            state.look_profile = projectile.profile_key;
+        if (!repeated || historical || !projectile.profile_key || state.look == nullptr
+            || state.look_profile != projectile.profile_key) {
+            // Historical observations need only this shot's metadata. Reuse the
+            // snapshot's ordered indices, without traversing every unit per tick.
+            if (const auto* shooter = space::find_instance(snapshot, projectile.shooter))
+                entity_types_[projectile.shooter] = shooter->type_id;
+            const auto spawns = snapshot.ability_spawns();
+            const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
+                [](const auto& item, const std::uint64_t id) { return item.id < id; });
+            if (spawn != spawns.end() && spawn->id == projectile.id)
+                spawned_projectile_types_[projectile.id] = spawn->type;
+            state.owner = projectile.owner;
+            if (const auto* look = flight_look(projectile, state)) {
+                state.look = look;
+                state.look_profile = projectile.profile_key;
+            }
         }
         const auto fog_tick = snapshot.completed_tick();
         const bool limbo = projectile.muzzle_delay_until != 0 && fog_tick <= projectile.muzzle_delay_until;
@@ -317,6 +333,8 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
     modelled_now_.clear();
     posed_ships_.clear();
     if (!model_emitter_samples_.empty()) model_emitter_samples_.clear();
+    late_shots_.clear();
+    late_alpha_ = alpha;
     if (released_ || model_pools_.empty()) return;
     // Birth metadata follows the projectile identity, not its reusable renderer slot.
     // Retire it with the snapshot so the cache stays bounded by live demand.
@@ -325,13 +343,7 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
     // WPJ-38/39: join the sorted snapshot and visibility rows before grouping by model.
     // The snapshots and visibility map stay intact through binding and posing.
     // Pool growth only appends proxies. Visibility retirement happens later.
-    struct Flight {
-        const tactical::Projectile* current;
-        const tactical::Projectile* before;
-        ProjectileVisibility* visibility;
-        std::optional<double> birth;
-    };
-    std::map<std::string, std::vector<Flight>> flying;
+    for (auto& [name, pool] : model_pools_) pool.flights.clear();
     auto birth = model_births_.cbegin();
     const auto earlier = previous.projectiles();
     auto prior = earlier.begin();
@@ -341,23 +353,20 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         while (visible != projectile_visibility_.end() && visible->first < projectile.id) ++visible;
         if (visible == projectile_visibility_.end() || visible->first != projectile.id || !visible->second.hide.drawn()) continue;
         const ProjectileLook* look = flight_look(projectile, visible->second);
-        if (look == nullptr || look->render != Render::model) continue;
+        if (look == nullptr || look->render != Render::model || look->pool == nullptr) continue;
         while (prior != earlier.end() && prior->id < projectile.id) ++prior;
         // The birth table, like the two snapshots, is in flight ID order.
         while (birth != model_births_.cend() && birth->first < projectile.id) ++birth;
         const auto known = birth != model_births_.cend() && birth->first == projectile.id
             ? std::optional<double>{birth->second} : std::nullopt;
-        flying[look->projectile].push_back({&projectile,
+        static_cast<ModelPool*>(look->pool)->flights.push_back({&projectile,
             prior != earlier.end() && prior->id == projectile.id ? &*prior : nullptr, &visible->second, known});
     }
     std::vector<std::uint64_t> ids;
     for (auto& [name, pool] : model_pools_) {
-        const auto found = flying.find(name);
         ids.clear();
-        if (found != flying.end()) {
-            ids.reserve(found->second.size());
-            for (const auto& flight : found->second) ids.push_back(flight.current->id);
-        }
+        ids.reserve(pool.flights.size());
+        for (const auto& flight : pool.flights) ids.push_back(flight.current->id);
         pool.peak_requested = std::max(pool.peak_requested, ids.size());
         bool grow_called = false;
         const auto attempts_before = pool.slots.growth_attempts();
@@ -418,7 +427,7 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         }
         for (std::size_t index = 0; index < slots.size(); ++index) {
             if (slots[index]) continue;
-            auto& visibility = *found->second[index].visibility;
+            auto& visibility = *pool.flights[index].visibility;
             if (!visibility.model_denied) {
                 visibility.model_denied = true;
                 ++pool.unique_denied_flights;
@@ -429,12 +438,47 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
                 ++pool.recipe_refusals;
             else ++pool.allocation_failures;
         }
+        // The model is composed by the time a shot asks for it.
+        if (late_population_ != nullptr && !pool.plain_read && !ids.empty() && !pool.ships.empty()) {
+            pool.plain = late_population_->plain_surfaces(pool.ships.front());
+            pool.plain_read = true;
+        }
+        const bool late = late_population_ != nullptr && pool.plain.has_value();
+        if (late) pool.late.resize(pool.ships.size());
+        pool.opacities.resize(pool.ships.size());
+        const auto spawns = latest.ability_spawns();
+        // A drawn shot's opacity and report entry, whoever places its model.
+        const auto show = [&](const ModelFlight& flight, const std::size_t slot) {
+            const tactical::Projectile& projectile = *flight.current;
+            auto& visibility = *flight.visibility;
+            const float opacity = visibility.hide.opacity();
+            if (pool.opacities[slot] != opacity) {
+                pool.opacities[slot] = opacity;
+                posed_ships_.push_back({pool.ships[slot], opacity});
+            }
+            modelled_now_.push_back(projectile.id);
+            if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[name];
+            if (projectile.reflected) ++reflected_shots_drawn_[name];
+            // A failed pose must never create a report entry. Historical
+            // samples and subsequent poses update this same stable node.
+            auto*& last = visibility.last_model_tick;
+            if (!last) last = &model_last_posed_tick_[projectile.id];
+            *last = std::max(*last, latest.completed_tick());
+        };
         for (std::size_t index = 0; index < ids.size(); ++index) {
             if (!slots[index]) continue;
-            const auto& flight = found->second[index];
+            const auto& flight = pool.flights[index];
             const tactical::Projectile& projectile = *flight.current;
+            // An ability's object stands where its spawn says, so it is posed whole.
+            const bool later = late
+                && (spawns.empty() || !std::ranges::binary_search(spawns, projectile.id, {}, &tactical::AbilitySpawnState::id));
+            if (later && pool.plain->bare) {
+                if (!live::projectile_faces(projectile)) continue;
+                late_shots_.push_back({&projectile, flight.before, &pool, *slots[index]});
+                show(flight, *slots[index]);
+                continue;
+            }
             auto pose = live::interpolate_projectile(flight.before, projectile, alpha);
-            const auto spawns = latest.ability_spawns();
             const auto entry = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
                 [](const auto& spawn, const std::uint64_t id) { return spawn.id < id; });
             if (entry != spawns.end() && entry->id == projectile.id && entry->kind != tactical::AbilityKind::cluster_bomb) {
@@ -447,23 +491,57 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
             }
             if (!pose) continue;
             if (auto placed = live_pose(pool.ships[*slots[index]], *pose)) {
+                placed->pieces_later = later;
                 live.push_back(std::move(*placed));
+                if (later) late_shots_.push_back({&projectile, flight.before, &pool, *slots[index]});
                 const auto ship = pool.ships[*slots[index]];
-                const float opacity = flight.visibility->hide.opacity();
-                posed_ships_.push_back({ship, opacity});
-                model_emitter_samples_[ship] = {projectile.id, opacity, flight.birth};
-                modelled_now_.push_back(projectile.id);
-                if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[name];
-                if (projectile.reflected) ++reflected_shots_drawn_[name];
-                // A failed pose must never create a report entry. Historical
-                // samples and subsequent poses update this same stable node.
-                auto*& last = flight.visibility->last_model_tick;
-                if (!last) last = &model_last_posed_tick_[projectile.id];
-                *last = std::max(*last, latest.completed_tick());
+                model_emitter_samples_[ship] = {projectile.id, flight.visibility->hide.opacity(), flight.birth};
+                show(flight, *slots[index]);
             }
         }
     }
     std::sort(modelled_now_.begin(), modelled_now_.end());
+}
+
+void BattleEffects::place_late_shots(const GodotRenderer& renderer, std::vector<sim::RenderInstance>& instances) {
+    if (late_shots_.empty() || late_population_ == nullptr) return;
+    instances.reserve(instances.size() + late_shots_.size());
+    const ModelPool* pool = nullptr;
+    float reach = 0.0F;
+    bool all = false;
+    for (const LateShot& shot : late_shots_) {
+        if (shot.pool != pool) {
+            pool = shot.pool;
+            reach = pool->plain->reach;
+            all = late_population_->listing_loads(renderer, pool->ships.front());
+        }
+        const auto position = live::interpolate_projectile_position(shot.before, *shot.current, late_alpha_);
+        const std::array<float, 3> centre{static_cast<float>(position[0]), static_cast<float>(position[2]),
+                                          static_cast<float>(-position[1])};
+        // Twice the reach: a part that turns towards the camera can swing out of the box measured at rest.
+        if (!all && !renderer.in_view(centre, 2.0F * reach)) {
+            ++late_out_of_view_;
+            continue;
+        }
+        const std::size_t ship = pool->ships[shot.slot];
+        LatePlace& place = shot.pool->late[shot.slot];
+        const bool straight = live::projectile_holds_course(shot.before, *shot.current);
+        if (straight && place.placed && place.straight && place.course == shot.current->step) {
+            const auto x = scene::fixed_from_binary32(static_cast<float>(position[0]));
+            const auto y = scene::fixed_from_binary32(static_cast<float>(position[1]));
+            const auto z = scene::fixed_from_binary32(static_cast<float>(position[2]));
+            place.placed = x && y && z && late_population_->move_plain_model(ship, {x.value(), y.value(), z.value()}, place.model);
+        } else {
+            const auto pose = live::interpolate_projectile(shot.before, *shot.current, late_alpha_);
+            const auto placed = pose ? live_pose(ship, *pose) : std::nullopt;
+            place.placed = placed && late_population_->place_plain_model(*placed, place.model);
+            place.straight = straight;
+            place.course = shot.current->step;
+        }
+        if (!place.placed) continue;
+        ++late_placed_;
+        instances.insert(instances.end(), place.model.pieces.begin(), place.model.pieces.end());
+    }
 }
 
 std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(
@@ -624,8 +702,17 @@ template <typename ViewFrame>
 bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest, const double alpha, const ViewFrame& view) {
     kites_.stream.clear();
     beams_.stream.clear();
+    const live::SettledFlights::Pass pass{previous.completed_tick(), latest.completed_tick(), latest.projectiles().data(),
+        latest.projectiles().size(), ability_noted_through_};
+    if (settled_flights_.holds(pass, modelled_now_)) {
+        models_drawn_ += modelled_now_.size();
+        projectiles_hidden_ += pass.count - modelled_now_.size();
+        return true;
+    }
+    settled_flights_.clear();
     const auto earlier = previous.projectiles();
     std::size_t cursor = 0;
+    bool only_models = true;  // every flight is posed as a model, or hidden and would be one
     // Flights and lookup ranges ascend by ID. Keep the existing shooter type even
     // after death or reflection. Stage new nodes until the whole draw succeeds.
     auto known = projectile_shooters_.cbegin();
@@ -647,11 +734,13 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
         }
         // HIDE_WHEN_FOGGED, approximated: shown while the local player sees its shooter or target.
         while (visibility != projectile_visibility_.end() && visibility->first < projectile.id) ++visibility;
-        if (visibility == projectile_visibility_.end() || visibility->first != projectile.id || !visibility->second.hide.drawn()) {
+        const bool observed = visibility != projectile_visibility_.end() && visibility->first == projectile.id;
+        const ProjectileLook* look = observed ? flight_look(projectile, visibility->second) : nullptr;
+        only_models = only_models && look != nullptr && look->render == Render::model;
+        if (!observed || !visibility->second.hide.drawn()) {
             ++projectiles_hidden_;
             continue;
         }
-        const ProjectileLook* look = flight_look(projectile, visibility->second);
         // #456: a model projectile flies on its pool's placed ship (pose_projectile_models).
         while (modelled != modelled_now_.cend() && *modelled < projectile.id) ++modelled;
         if (look != nullptr && look->render == Render::model
@@ -659,6 +748,7 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             ++models_drawn_;
             continue;
         }
+        only_models = false;
         if (look == nullptr || look->render == Render::none || look->render == Render::model) {
             ++not_drawn_[look == nullptr ? std::string("<unknown weapon>") : look->projectile];
             continue;
@@ -706,16 +796,12 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
                 dot(sub(centre, view.eye), view.forward), normalized_view_z(view, centre),
                 laser_scales_.kite * normalized_view_z(view, centre) + 1.0F, width};
             const float reach = std::max(1.0F, look->length * axes.across);
-            const float u0 = look->slot[0] / 8.0F;
-            const float v0 = look->slot[1] / 8.0F;
             const particles::Color colour{look->colour[0], look->colour[1], look->colour[2],
                 look->colour[3] * visibility->second.hide.opacity()};
-            const V tail = add(centre, scale(axes.along, width * reach));
-            const V head = sub(centre, scale(axes.along, width));
-            push(stream, add(centre, scale(axes.side, width)), colour, u0, v0 + 0.125F);
-            push(stream, tail, colour, u0, v0);
-            push(stream, sub(centre, scale(axes.side, width)), colour, u0 + 0.125F, v0);
-            push(stream, head, colour, u0 + 0.125F, v0 + 0.125F);
+            const auto quad = live::kite_quad(centre, axes.along, axes.side, width, reach, look->slot);
+            for (const auto& corner : quad) push(stream, corner.position, colour, corner.u, corner.v);
+            const V tail = quad[live::kite_tail].position;
+            const V head = quad[live::kite_head].position;
             if (collect_axis_diagnostics_) {
                 // BP-68: measure the drawn endpoints against an independently projected flight step.
                 // This report uses perspective point division, rather than the axis construction.
@@ -744,7 +830,7 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
                     }
                 }
             }
-            for (const std::uint32_t index : {0U, 1U, 2U, 0U, 2U, 3U}) stream.indices.push_back(base + index);
+            for (const std::uint32_t index : live::kite_indices) stream.indices.push_back(base + index);
         } else {
             // BP-06 to BP-09: the pill from B1 (front) to B2 with pointed ends, white.
             const V half = scale(backward, 0.5F * look->length);
@@ -755,60 +841,61 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             if (!first_beam_depth_) first_beam_depth_ = std::array<float, 4>{
                 dot(sub(centre, view.eye), view.forward), normalized_view_z(view, centre),
                 laser_scales_.beam * normalized_view_z(view, centre) + 1.0F, width};
-            const V a = scale(axes.along, width);
-            const V p = scale(axes.side, width);
-            const float u0 = look->slot[0] / 4.0F;
-            const float v0 = look->slot[1] / 4.0F;
             const particles::Color white{1.0F, 1.0F, 1.0F, visibility->second.hide.opacity()};
-            push(stream, sub(b1, a), white, u0 + 0.25F, v0);
-            push(stream, add(b1, p), white, u0 + 0.125F, v0);
-            push(stream, sub(b1, p), white, u0 + 0.25F, v0 + 0.125F);
-            push(stream, add(b2, p), white, u0, v0 + 0.125F);
-            push(stream, sub(b2, p), white, u0 + 0.125F, v0 + 0.25F);
-            push(stream, add(b2, a), white, u0, v0 + 0.25F);
-            for (const std::uint32_t index : {0U, 1U, 2U, 1U, 3U, 2U, 2U, 3U, 4U, 3U, 5U, 4U}) {
-                stream.indices.push_back(base + index);
+            for (const auto& corner : live::beam_pill(b1, b2, axes.along, axes.side, width, look->slot)) {
+                push(stream, corner.position, white, corner.u, corner.v);
             }
+            for (const std::uint32_t index : live::beam_indices) stream.indices.push_back(base + index);
         }
         ++stream.quads;
         ++projectiles_drawn_;
         if (projectile.reflected) ++reflected_shots_drawn_[look->projectile];
         if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[look->projectile];
     }
+    if (only_models) settled_flights_.settle(pass, modelled_now_);
     live::retain_flying_projectiles(projectile_shooters_, latest.projectiles());
     projectile_shooters_.merge(new_shooters);
     return true;
 }
 
 bool BattleEffects::update_weaken_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units) {
-    std::set<std::pair<std::uint64_t, sim::EntityId>> active_weaken;
+    std::set<live::StatusParticle::Key> active_status;
     for (const auto& spawn_state : latest.ability_spawns()) {
-        const auto particle = weaken_particles_.find(spawn_state.type);
-        if (particle == weaken_particles_.end() || particle->second.empty()) continue;
-        for (const auto& recipient : spawn_state.recipients) {
-            const auto pose = units(recipient.target);
+        const auto names = status_particles_.find(spawn_state.type);
+        if (names == status_particles_.end()) continue;
+        for (const auto& status : live::status_particles(spawn_state, names->second)) {
+            const auto pose = units(status.target());
             if (!pose) continue;
-            const auto key = std::pair{spawn_state.id, recipient.target};
-            active_weaken.insert(key);
-            auto active = weaken_effects_.find(key);
-            if (active == weaken_effects_.end()) {
+            active_status.insert(status.key);
+            auto active = status_effects_.find(status.key);
+            if (active == status_effects_.end()) {
+                const auto birth = birth_; // the other effects of this frame keep theirs
+                if (status.attached()) {
+                    // AB-71: the object was made at the delivery, its lifetime before the entry ends, also when the unit is
+                    // first shown later. An event of tick t is born at presented tick t - 1.
+                    const auto* type = particle_type(*status.particle);
+                    const double made = static_cast<double>(status.expires) - (type != nullptr ? type->lifetime_frames : 0U);
+                    birth_ = static_cast<std::uint64_t>(std::max(0.0, std::ceil(made - 1.0 - clock_start_.value_or(0.0) - 1.0e-9)));
+                }
                 const auto count = effects_.size();
-                if (!process_spawn(particle->second, pose->position, {}, "weaken_status", latest.completed_tick())) return false;
+                if (!process_spawn(*status.particle, pose->position, {}, status.attached() ? "attached_status" : "weaken_status",
+                                   latest.completed_tick())) return false;
+                birth_ = birth;
                 if (effects_.size() > count) {
                     effects_.back().lifetime = std::numeric_limits<std::uint32_t>::max();
-                    active = weaken_effects_.emplace(key, effects_.back().handle).first;
+                    active = status_effects_.emplace(status.key, effects_.back().handle).first;
                 }
             }
-            if (active != weaken_effects_.end()) {
+            if (active != status_effects_.end()) {
                 particles::EmitterFrame frame; frame.origin = vec(pose->position);
                 if (!registry_->set_frame(active->second, frame)) return false;
             }
         }
     }
-    for (auto active = weaken_effects_.begin(); active != weaken_effects_.end();) {
-        if (active_weaken.contains(active->first)) { ++active; continue; }
+    for (auto active = status_effects_.begin(); active != status_effects_.end();) {
+        if (active_status.contains(active->first)) { ++active; continue; }
         for (auto& effect : effects_) if (effect.handle == active->second) effect.lifetime = effect.age;
-        active = weaken_effects_.erase(active);
+        active = status_effects_.erase(active);
     }
     return true;
 }
@@ -870,6 +957,154 @@ bool BattleEffects::draw_defence_beams(const sim::tactical::TacticalSnapshot& la
     return true;
 }
 
+// TBF-06..08: independent lightning geometry, lifetime and texture. `source` names the beam's record and seeds its bolts.
+template <typename ViewFrame, typename Random>
+bool BattleEffects::draw_lightning(HeroBeamLook::Lightning& lightning, const sim::EntityId source, const sim::EntityId target,
+    const V& start, const V& end, const ViewFrame& view, Random& random) {
+    if (lightning.name.empty() || lightning.count == 0) return true;
+    const V delta = sub(end, start);
+    const float distance = length(delta);
+    if (distance > 0.0F) {
+        if (lightning.batch.resource == 0) {
+            particles::EmitterRenderPlan plan;
+            plan.family = particles::RenderFamily::billboard;
+            plan.blend_selector = 1; plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1";
+            plan.blend = particles::Blend::additive; plan.phase = particles::DrawPhase::transparent;
+            plan.depth_test = true; plan.depth_write = false; plan.drawable = true; plan.texture = lightning.texture;
+            lightning.batch.resource = backend_->create_emitter(plan);
+            if (lightning.batch.resource == 0) { failure_ = "beam lightning: " + backend_->failure_cause(); return false; }
+        }
+        auto& live = lightning.sources[source];
+        if (live.target != target) { live = {}; live.target = target; }
+        const double now = healing_presented_tick_ / 30.0;
+        std::erase_if(live.bolts, [&](const auto& bolt) { return now - bolt.born > bolt.lifetime; });
+        if (now > live.sampled && now >= live.next && live.bolts.size() < lightning.count
+            && (lightning.replace_faded || live.created < lightning.count)) {
+            HeroBeamLook::Lightning::Bolt bolt;
+            const auto key = static_cast<std::uint64_t>(source) * 65537U + live.created * 17ULL;
+            bolt.born = now;
+            bolt.lifetime = std::max(0.0F, lightning.fade_min + random(key) * (lightning.fade_max - lightning.fade_min));
+            bolt.width = lightning.width_min + random(key + 1) * (lightning.width_max - lightning.width_min);
+            bolt.phase = random(key + 2) * 6.283185307F;
+            bolt.start = start; bolt.end = end;
+            const auto basis = screen_axes(view, scale(add(start, end), 0.5F), scale(delta, 1.0F / distance));
+            bolt.side = basis.side; bolt.normal = cross(scale(delta, 1.0F / distance), basis.side);
+            // Normalized midpoint path; resource guards bound malformed mod data,
+            // independently of any retail definition's values (TBF-08).
+            bolt.points = {{0.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F}};
+            float amplitude = std::max({lightning.displacement[0], lightning.displacement[1], lightning.displacement[2]}) * distance;
+            for (std::uint32_t level = 0; level < 16 && amplitude > 0.0001F && amplitude >= lightning.detail; ++level) {
+                std::vector<V> refined;
+                refined.reserve(bolt.points.size() * 2 - 1);
+                for (std::size_t point = 0; point + 1 < bolt.points.size(); ++point) {
+                    refined.push_back(bolt.points[point]);
+                    auto middle = scale(add(bolt.points[point], bolt.points[point + 1]), 0.5F);
+                    const auto noise = key + level * 104729ULL + point * 3ULL;
+                    const float attenuation = std::ldexp(1.0F, -static_cast<int>(level));
+                    middle.x += (random(noise) - 0.5F) * lightning.displacement[0] * attenuation;
+                    middle.y += (random(noise + 1) - 0.5F) * lightning.displacement[1] * attenuation;
+                    middle.z += (random(noise + 2) - 0.5F) * lightning.displacement[2] * attenuation;
+                    refined.push_back(middle);
+                }
+                refined.push_back(bolt.points.back()); bolt.points = std::move(refined);
+                amplitude *= 0.5F;
+            }
+            live.bolts.push_back(std::move(bolt)); ++live.created; ++lightning.bolts_created;
+            live.next = now + std::max(0.0F, lightning.interval_min + random(key + 3) * (lightning.interval_max - lightning.interval_min));
+        }
+        live.sampled = now;
+        for (const auto& bolt : live.bolts) {
+            const float age = static_cast<float>(std::max(0.0, now - bolt.born));
+            const float fade = bolt.lifetime > 0.0 ? static_cast<float>(std::clamp((now - bolt.born) / bolt.lifetime, 0.0, 1.0)) : 1.0F;
+            const particles::Color colour{
+                lightning.start.x + (lightning.end.x - lightning.start.x) * fade,
+                lightning.start.y + (lightning.end.y - lightning.start.y) * fade,
+                lightning.start.z + (lightning.end.z - lightning.start.z) * fade,
+                lightning.start.w + (lightning.end.w - lightning.start.w) * fade};
+            const float born_distance = length(sub(bolt.end, bolt.start));
+            const auto point_at = [&](const std::size_t index) {
+                if (index == 0) return start;
+                if (index + 1 == bolt.points.size()) return end;
+                const V point = bolt.points[index];
+                const float angle = bolt.phase + 6.283185307F * (lightning.cycles * point.x * born_distance + lightning.rotations * age);
+                const float spread = live::lightning_spread(point.y * born_distance, point.z * born_distance, point.x,
+                    lightning.radius, lightning.cycles);
+                const float y = (point.y * std::cos(angle) - point.z * std::sin(angle)) * spread;
+                const float z = (point.y * std::sin(angle) + point.z * std::cos(angle)) * spread;
+                auto centre = add(bolt.start, scale(sub(bolt.end, bolt.start), point.x));
+                if (lightning.update_all) {
+                    const float fraction = static_cast<float>(index) / static_cast<float>(bolt.points.size() - 1);
+                    centre = add(centre, add(scale(sub(start, bolt.start), 1.0F - fraction), scale(sub(end, bolt.end), fraction)));
+                }
+                return add(centre, add(scale(bolt.side, y * born_distance), scale(bolt.normal, z * born_distance)));
+            };
+            for (std::size_t point = 0; point + 1 < bolt.points.size(); ++point) {
+                const V a = point_at(point), b = point_at(point + 1);
+                const auto tangent = normalized(sub(b, a));
+                if (!tangent) continue;
+                const V side = scale(screen_axes(view, scale(add(a, b), 0.5F), *tangent).side, bolt.width * 0.5F);
+                auto& mesh = lightning.batch.stream;
+                const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+                // TBF-09: U follows the bolt; V crosses its width and scrolls.
+                const auto from = live::lightning_uv(bolt.points[point].x, distance, lightning.repeat, lightning.scroll, age);
+                const auto to = live::lightning_uv(bolt.points[point + 1].x, distance, lightning.repeat, lightning.scroll, age);
+                push(mesh, add(a, side), colour, from.u, from.v_near); push(mesh, sub(a, side), colour, from.u, from.v_far);
+                push(mesh, add(b, side), colour, to.u, to.v_near); push(mesh, sub(b, side), colour, to.u, to.v_far);
+                for (const auto index : {0U, 1U, 2U, 1U, 3U, 2U}) mesh.indices.push_back(first + index);
+                ++mesh.quads; ++lightning.segments_drawn;
+            }
+            if (lightning.batch.stream.vertices.size() >= 4) {
+                const auto& vertices = lightning.batch.stream.vertices;
+                lightning.last_uv_ends = {vertices.front().u, vertices.front().v,
+                    vertices[1].u, vertices[1].v, vertices.back().u, vertices.back().v};
+            }
+        }
+        lightning.last_start = {start.x, start.y, start.z}; lightning.last_end = {end.x, end.y, end.z};
+    }
+    return true;
+}
+
+// WLAB-55: a running drain draws its lightning from the caster's bone to each victim's bone, or to the height a shot aims
+// at where a model has no such bone, for as long as the drain lasts.
+template <typename ViewFrame, typename Random>
+bool BattleEffects::draw_land_beams(const tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view,
+    Random& random) {
+    if (land_beams_.empty()) return true;
+    for (auto& [name, look] : land_beams_) { static_cast<void>(name); look.batch.stream.clear(); }
+    std::set<sim::EntityId> active;
+    for (const auto& beam : latest.land_beams()) {
+        const auto source = units(beam.caster), target = units(beam.victim);
+        if (!source || !target) continue;
+        const auto type = types_.find(source->type);
+        if (type == types_.end()) continue;
+        const auto& form = type->second.land_beams[beam.directed ? 1U : 0U];
+        const auto look = land_beams_.find(form.effect);
+        if (look == land_beams_.end() || look->second.name.empty()) continue;
+        const auto end_of = [&](const sim::EntityId id, const UnitFrame& unit, const std::string& bone_name) {
+            V point = vec(unit.position);
+            const auto looks = types_.find(unit.type);
+            if (looks == types_.end()) return point;
+            const auto bone = looks->second.named_bones.find(bone_name);
+            if (contact_bones_ && bone != looks->second.named_bones.end())
+                if (const auto posed = contact_bones_(id, bone->second)) return V{posed->frame.origin};
+            point.z += static_cast<float>(looks->second.target_height);
+            return point;
+        };
+        // One caster can hold several victims: a record of its own for each pair.
+        const auto key = (beam.caster << 32U) ^ beam.victim;
+        active.insert(key);
+        if (!draw_lightning(look->second, key, beam.victim, end_of(beam.caster, *source, form.source_bone),
+                end_of(beam.victim, *target, form.target_bone), view, random)) return false;
+        ++land_beams_drawn_;
+    }
+    for (auto& [name, look] : land_beams_) {
+        static_cast<void>(name);
+        std::erase_if(look.sources, [&](const auto& entry) { return !active.contains(entry.first); });
+        if (look.batch.resource != 0) backend_->update_emitter(look.batch.resource, look.batch.stream);
+    }
+    return true;
+}
+
 template <typename ViewFrame, typename Random>
 bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view, Random& random) {
     std::set<sim::EntityId> active_energy;
@@ -887,14 +1122,19 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
         look.lightning.batch.stream.clear();
     }
     // WHE-26/27: tracked endpoints follow the live poses; releasing the slot removes the beam.
+    // Few units ever run a beam, so the ability is asked before the unit's frame is looked up.
+    const auto beams = [](const auto& status) {
+        return status.active && (status.kind == tactical::AbilityKind::energy_weapon || status.kind == tactical::AbilityKind::tractor_beam
+            || status.kind == tactical::AbilityKind::leech_shields || status.kind == tactical::AbilityKind::super_laser);
+    };
     for (const auto& instance : latest.instances()) {
+        if (std::none_of(instance.abilities.begin(), instance.abilities.end(), beams)) continue;
         const auto source = units(instance.entity_id);
         if (!source) continue;
         const auto type = types_.find(instance.type_id);
         if (type == types_.end()) continue;
         for (const auto& status : instance.abilities) {
-            if (!status.active || (status.kind != tactical::AbilityKind::energy_weapon && status.kind != tactical::AbilityKind::tractor_beam
-                && status.kind != tactical::AbilityKind::leech_shields && status.kind != tactical::AbilityKind::super_laser)) continue;
+            if (!beams(status)) continue;
             // #6554 (WSPL-08/09): the SUPER_LASER beam exists from its fire stage; after the target left the world it
             // continues to the end point it last reached.
             const bool laser = status.kind == tactical::AbilityKind::super_laser;
@@ -987,109 +1227,7 @@ bool BattleEffects::draw_ability_beams(const sim::tactical::TacticalSnapshot& la
             look.last_source = *source;
             look.last_bind_origin = type->second.beam_origins[beam];
             look.last_origin_from_pose = origin_from_pose;
-            // TBF-06..08: independent lightning geometry, lifetime and texture.
-            auto& lightning = look.lightning;
-            if (!lightning.name.empty() && lightning.count != 0) {
-                const V start = vec(origin), end = vec(endpoint), delta = sub(end, start);
-                const float distance = length(delta);
-                if (distance > 0.0F) {
-                    if (lightning.batch.resource == 0) {
-                        particles::EmitterRenderPlan plan;
-                        plan.family = particles::RenderFamily::billboard;
-                        plan.blend_selector = 1; plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1";
-                        plan.blend = particles::Blend::additive; plan.phase = particles::DrawPhase::transparent;
-                        plan.depth_test = true; plan.depth_write = false; plan.drawable = true; plan.texture = lightning.texture;
-                        lightning.batch.resource = backend_->create_emitter(plan);
-                        if (lightning.batch.resource == 0) { failure_ = "beam lightning: " + backend_->failure_cause(); return false; }
-                    }
-                    auto& live = lightning.sources[instance.entity_id];
-                    if (live.target != status.target) { live = {}; live.target = status.target; }
-                    const double now = healing_presented_tick_ / 30.0;
-                    std::erase_if(live.bolts, [&](const auto& bolt) { return now - bolt.born > bolt.lifetime; });
-                    if (now > live.sampled && now >= live.next && live.bolts.size() < lightning.count
-                        && (lightning.replace_faded || live.created < lightning.count)) {
-                        HeroBeamLook::Lightning::Bolt bolt;
-                        const auto key = static_cast<std::uint64_t>(instance.entity_id) * 65537U + live.created * 17ULL;
-                        bolt.born = now;
-                        bolt.lifetime = std::max(0.0F, lightning.fade_min + random(key) * (lightning.fade_max - lightning.fade_min));
-                        bolt.width = lightning.width_min + random(key + 1) * (lightning.width_max - lightning.width_min);
-                        bolt.phase = random(key + 2) * 6.283185307F;
-                        bolt.start = start; bolt.end = end;
-                        const auto basis = screen_axes(view, scale(add(start, end), 0.5F), scale(delta, 1.0F / distance));
-                        bolt.side = basis.side; bolt.normal = cross(scale(delta, 1.0F / distance), basis.side);
-                        // Normalized midpoint path; resource guards bound malformed mod data,
-                        // independently of any retail definition's values (TBF-08).
-                        bolt.points = {{0.0F, 0.0F, 0.0F}, {1.0F, 0.0F, 0.0F}};
-                        float amplitude = std::max({lightning.displacement[0], lightning.displacement[1], lightning.displacement[2]}) * distance;
-                        for (std::uint32_t level = 0; level < 16 && amplitude > 0.0001F && amplitude >= lightning.detail; ++level) {
-                            std::vector<V> refined;
-                            refined.reserve(bolt.points.size() * 2 - 1);
-                            for (std::size_t point = 0; point + 1 < bolt.points.size(); ++point) {
-                                refined.push_back(bolt.points[point]);
-                                auto middle = scale(add(bolt.points[point], bolt.points[point + 1]), 0.5F);
-                                const auto noise = key + level * 104729ULL + point * 3ULL;
-                                const float attenuation = std::ldexp(1.0F, -static_cast<int>(level));
-                                middle.x += (random(noise) - 0.5F) * lightning.displacement[0] * attenuation;
-                                middle.y += (random(noise + 1) - 0.5F) * lightning.displacement[1] * attenuation;
-                                middle.z += (random(noise + 2) - 0.5F) * lightning.displacement[2] * attenuation;
-                                refined.push_back(middle);
-                            }
-                            refined.push_back(bolt.points.back()); bolt.points = std::move(refined);
-                            amplitude *= 0.5F;
-                        }
-                        live.bolts.push_back(std::move(bolt)); ++live.created; ++lightning.bolts_created;
-                        live.next = now + std::max(0.0F, lightning.interval_min + random(key + 3) * (lightning.interval_max - lightning.interval_min));
-                    }
-                    live.sampled = now;
-                    for (const auto& bolt : live.bolts) {
-                        const float age = static_cast<float>(std::max(0.0, now - bolt.born));
-                        const float fade = bolt.lifetime > 0.0 ? static_cast<float>(std::clamp((now - bolt.born) / bolt.lifetime, 0.0, 1.0)) : 1.0F;
-                        const particles::Color colour{
-                            lightning.start.x + (lightning.end.x - lightning.start.x) * fade,
-                            lightning.start.y + (lightning.end.y - lightning.start.y) * fade,
-                            lightning.start.z + (lightning.end.z - lightning.start.z) * fade,
-                            lightning.start.w + (lightning.end.w - lightning.start.w) * fade};
-                        const float born_distance = length(sub(bolt.end, bolt.start));
-                        const auto point_at = [&](const std::size_t index) {
-                            if (index == 0) return start;
-                            if (index + 1 == bolt.points.size()) return end;
-                            const V point = bolt.points[index];
-                            const float angle = bolt.phase + 6.283185307F * (lightning.cycles * point.x * born_distance + lightning.rotations * age);
-                            const float y = point.y * std::cos(angle) - point.z * std::sin(angle);
-                            const float z = point.y * std::sin(angle) + point.z * std::cos(angle);
-                            auto centre = add(bolt.start, scale(sub(bolt.end, bolt.start), point.x));
-                            if (lightning.update_all) {
-                                const float fraction = static_cast<float>(index) / static_cast<float>(bolt.points.size() - 1);
-                                centre = add(centre, add(scale(sub(start, bolt.start), 1.0F - fraction), scale(sub(end, bolt.end), fraction)));
-                            }
-                            return add(centre, add(scale(bolt.side, y * born_distance), scale(bolt.normal, z * born_distance)));
-                        };
-                        for (std::size_t point = 0; point + 1 < bolt.points.size(); ++point) {
-                            const V a = point_at(point), b = point_at(point + 1);
-                            const auto tangent = normalized(sub(b, a));
-                            if (!tangent) continue;
-                            const V side = scale(screen_axes(view, scale(add(a, b), 0.5F), *tangent).side, bolt.width * 0.5F);
-                            const float offset = lightning.scroll * age;
-                            const float repeats = lightning.repeat == 0.0F ? 1.0F : distance * lightning.repeat;
-                            auto& mesh = lightning.batch.stream;
-                            const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
-                            const float u0 = bolt.points[point].x * repeats + offset;
-                            const float u1 = bolt.points[point + 1].x * repeats + offset;
-                            // TBF-09: U follows the bolt; V crosses its width.
-                            push(mesh, add(a, side), colour, u0, 0.0F); push(mesh, sub(a, side), colour, u0, 1.0F);
-                            push(mesh, add(b, side), colour, u1, 0.0F); push(mesh, sub(b, side), colour, u1, 1.0F);
-                            for (const auto index : {0U, 1U, 2U, 1U, 3U, 2U}) mesh.indices.push_back(first + index);
-                            ++mesh.quads; ++lightning.segments_drawn;
-                        }
-                        if (lightning.batch.stream.vertices.size() >= 4) {
-                            const auto& vertices = lightning.batch.stream.vertices;
-                            lightning.last_uv_ends = {vertices.front().u, vertices.front().v,
-                                vertices[1].u, vertices[1].v, vertices.back().u, vertices.back().v};
-                        }
-                    }
-                    lightning.last_start = {start.x, start.y, start.z}; lightning.last_end = {end.x, end.y, end.z};
-                }
-            }
+            if (!draw_lightning(look.lightning, instance.entity_id, status.target, vec(origin), vec(endpoint), view, random)) return false;
             if (look.texture.empty() || look.width <= 0) continue;
             if (look.batch.resource == 0) {
                 particles::EmitterRenderPlan plan;
@@ -1238,6 +1376,7 @@ bool BattleEffects::draw_projectiles(const tactical::TacticalSnapshot& previous,
     if (!draw_flying_projectiles(previous, latest, alpha, view)) return false;
     if (!update_weaken_effects(latest, units)) return false;
     if (!draw_ability_beams(latest, units, view, random)) return false;
+    if (!draw_land_beams(latest, units, view, random)) return false;
     max_kites_ = std::max<std::uint64_t>(max_kites_, kites_.stream.quads);
     max_beams_ = std::max<std::uint64_t>(max_beams_, beams_.stream.quads);
     timer.finish();

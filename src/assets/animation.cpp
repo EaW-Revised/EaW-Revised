@@ -48,7 +48,11 @@ core::Result<TrackInfo> parse_track(const Chunk& group, const Source& source, co
     auto require=[&](std::uint8_t type)->const Mini*{if(pos>=minis.value().size()||minis.value()[pos].type!=type)return nullptr;return &minis.value()[pos++];};
     const Mini* name=require(4);const Mini* index=require(5);if(!name||!index||!read_string(*name,info.track.bone_name))return fail<TrackInfo>(source,"animation track lacks valid name/index",group.children[0].header_offset);
     {Reader r(index->payload);if(!r.u32(info.track.bone_index)||r.remaining()!=0)return fail<TrackInfo>(source,"invalid animation bone index",index->offset);}
-    if(pos<minis.value().size()&&minis.value()[pos].type==10)++pos;
+    if(pos<minis.value().size()&&minis.value()[pos].type==10){
+        // Optional bone flags. A short payload keeps its missing bytes at zero, as before nothing here refuses a clip.
+        const auto& flags=minis.value()[pos++].payload;
+        info.track.rests_in_base_pose=version==AnimationVersion::v2&&!flags.empty()&&(std::to_integer<unsigned>(flags[0])&1U)!=0;
+    }
     const Mini* to=require(6);const Mini* ts=require(7);const Mini* so=require(8);const Mini* ss=require(9);
     auto read_vec=[](const Mini* m,Vec3f& value){if(!m)return false;Reader r(m->payload);return r.vec3(value)&&r.remaining()==0;};
     if(!read_vec(to,info.trans_offset)||!read_vec(ts,info.trans_scale)||!read_vec(so,info.scale_offset)||!read_vec(ss,info.scale_scale))return fail<TrackInfo>(source,"invalid animation vector metadata",group.children[0].header_offset);
@@ -96,6 +100,8 @@ core::Result<Animation> load_animation(const std::span<const std::byte> bytes, S
     if(hp<header.value().size()&&header.value()[hp].type==11){result.version=AnimationVersion::v2;const Mini* r=req(11);const Mini* t=req(12);const Mini* s=req(13);if(!u32(r,rot_block)||!u32(t,trans_block)||!u32(s,scale_block)||rot_block%4U||trans_block%3U||scale_block%3U)return fail<Animation>(result.source,"invalid v2 animation block sizes",root.children[0].header_offset,diagnostic_codes::index);rot_block/=4U;trans_block/=3U;scale_block/=3U;}
     if(hp!=header.value().size())return fail<Animation>(result.source,"unknown ALA information mini-chunk",header.value()[hp].offset,diagnostic_codes::unsupported);
     if(root.children.size()<static_cast<std::size_t>(track_count)+1U)return fail<Animation>(result.source,"ALA has fewer tracks than declared",root.header_offset,diagnostic_codes::truncated);
+    // A track without per-frame payload still decodes to one sample per frame, so the budget is on the product.
+    if(static_cast<std::uint64_t>(result.stored_frame_count)*track_count>detail::max_elements)return fail<Animation>(result.source,"animation frames times tracks exceed the sample limit",root.children[0].header_offset,diagnostic_codes::limit);
     std::vector<TrackInfo> tracks;tracks.reserve(track_count);std::unordered_set<std::uint32_t> bone_indices;
     for(std::size_t i=0;i<track_count;++i){if(root.children[i+1].type!=0x1002)return fail<Animation>(result.source,"unexpected chunk in animation track sequence",root.children[i+1].header_offset);auto parsed=parse_track(root.children[i+1],result.source,result.version,result.stored_frame_count);if(!parsed)return core::Result<Animation>::failure(parsed.error());if(!bone_indices.insert(parsed.value().track.bone_index).second)return fail<Animation>(result.source,"duplicate animation bone index",root.children[i+1].header_offset,diagnostic_codes::index);tracks.push_back(std::move(parsed.value()));}
     std::vector<PackedVector> global_trans;std::vector<PackedQuat> global_rot;std::size_t tail=static_cast<std::size_t>(track_count)+1U;

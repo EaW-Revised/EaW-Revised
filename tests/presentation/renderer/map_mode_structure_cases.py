@@ -61,7 +61,7 @@ class MapModeStructureCases:
         # onto the far sphere in land_look and the converted effect's vertex
         # stage applies the shared clip-depth transform (CLIP_SPACE_FAR).
         land_look = (ROOT / "apps/viewer/src/land_look.cpp").read_text(encoding="utf-8")
-        self.assertIn('ieq(submesh.shader, "Skydome.fx")', land_look)
+        self.assertIn('assets::same_effect(submesh.shader, "Skydome.fx")', land_look)
         shader_material = (ROOT / "src/presentation/shader_material.cpp").read_text(encoding="utf-8")
         self.assertIn("POSITION.z = CLIP_SPACE_FAR < 0.0", shader_material)
         self.assertNotIn("skydome_shader", source)
@@ -129,8 +129,9 @@ class PopulatedStructureCases:
         for token in ("--eawr-populate", "scene::build", "compose_placements", "verify_units",
                       "source_to_render", "set_skin_pose", "scene_sha256"):
             self.assertIn(token, source, token)
-        # The shared host is untouched by P1-11: the mode reads its own flag.
-        for token in ("eawr-populate", "scene::", "compose_placements"):
+        # The host sets the global hull lighting option. Only the map mode owns population.
+        self.assertNotRegex(host, r"scene::(?!set_lobe_hulls\()")
+        for token in ("eawr-populate", "compose_placements"):
             self.assertNotIn(token, host, f"{token} leaked into the shared viewer host")
 
 
@@ -192,6 +193,12 @@ class PopulatedStructureCases:
         animation_source = source_text("apps/viewer/src/space_populate_animation.cpp")
         start = animation_source.index("void SpacePopulation::prepare_live_clip(")
         live_body = animation_source[start:animation_source.index("\nbool SpacePopulation::", start)]
+        # The wrapper is exempt above by name, so its body is held to the shared rule: one call, no sampling of its own.
+        start = animation_source.index("SpacePopulation::land_idle_position(")
+        wrapper = animation_source[start:animation_source.index("\n}\n", start)]
+        self.assertEqual(re.findall(r"[\w:]*(?:idle_position|sample_\w+)\(", wrapper),
+                         ["SpacePopulation::land_idle_position(", "animation::idle_position("])
+        self.assertIn("return animation::idle_position(", wrapper)
         self.assertGreaterEqual(space.count(live_sample), 1)
         self.assertEqual(space.count(live_sample), live_body.count(live_sample))
         self.assertIn("scene::space_object_tags(*object).idle)", space)
@@ -208,7 +215,8 @@ class PopulatedStructureCases:
         # and a capture keeps one sample per frame and holds after its count.
         source = mode_source("map_mode")
         self.assertIn(": std::min(state.frame - 1U, state.options.particle_frames - 1U);", source)
-        self.assertIn("particles::map_owner_samples_due(state.particles->frames(), tick)", source)
+        self.assertIn("state.particles->advance_to(tick, camera_frame)", source)
+        self.assertIn("particles::map_owner_frame(*registry_, frames_, tick,", source)
         self.assertIn("state.pose_units(tick);", source)
         self.assertNotIn("state.particles->frames() < state.options.particle_frames", source)
 
@@ -226,7 +234,8 @@ class LightingStructureCases:
         for token in ("eawr-lighting", "eawr-shadows", "lighting::"):
             self.assertNotIn(token, host, f"{token} leaked into the shared viewer host")
         # Lighting off keeps the P1-06 unshaded terrain adapter.
-        self.assertIn("lighting::Policy::off ? terrain_surface_shader : terrain_lit_shader", source)
+        self.assertRegex(source, r"lighting::Policy::off \? terrain_surface_shader\s+: draws_ground_relief\(\) "
+                                 r"\? terrain_relief_shader : terrain_lit_shader")
 
 
     def test_land_shadows_follow_the_retail_casters(self):
@@ -236,6 +245,14 @@ class LightingStructureCases:
         upload = source.index("renderer->upload(next_asset, model, unused_texture, terrain_material)")
         self.assertIn("renderer->set_casts_shadows(next_asset, false);", source[upload:upload + 600])
         source = mode_source("map_mode")
+        # A model without a shadow mesh casts none, on land and in the unit composition of both battle kinds.
+        self.assertIn("if (!casts_shadow) renderer->set_casts_shadows(upload.renderer_asset, false);", source)
+        units = (ROOT / "apps/viewer/src/space_populate_materials.cpp").read_text(encoding="utf-8")
+        self.assertEqual(units.count("if (!scene::model_casts_shadow(model)) renderer.set_casts_shadows(asset, false);"),
+                         units.count("return register_surface_upload("))
+        # A shield or cloak shell casts none, whatever effect a mod gives it (BP-23).
+        shell = units[units.index("SpacePopulation::upload_shell("):]
+        self.assertIn("renderer.set_casts_shadows(next_asset, false);", shell[:shell.index("passes_.emplace(")])
         # Tactical and live cameras cascade; a top-down overview keeps one map.
         self.assertIn("state.shadow_layout = GodotRenderer::ShadowLayout::parallel_4_splits;", source)
         self.assertIn("shadow_layout = GodotRenderer::ShadowLayout::orthogonal;", source)
@@ -267,7 +284,8 @@ class LightingStructureCases:
         """#201: retail blooms land and space battles; previews and the space evidence harness do not."""
         callers = sorted(path.name for path in (ROOT / "apps/viewer/src").glob("*.cpp")
                          if "set_scene_bloom(" in path.read_text(encoding="utf-8"))
-        self.assertEqual(callers, ["map_mode_live.cpp", "map_mode_ready.cpp", "space_environment_view.cpp"])
+        self.assertEqual(callers, ["map_mode_live.cpp", "map_mode_ready.cpp", "map_mode_units.cpp",
+                                   "space_environment_view.cpp"])
         # #307: an unlit (lighting policy off) debug image does not bloom.
         mode = source_text("apps/viewer/src/map_mode.cpp")
         self.assertIn('if (bloom_argument == "on") return state.fail_ready("--eawr-bloom on needs a lighting policy', mode)

@@ -19,6 +19,13 @@ inline constexpr std::string_view chain_order = "EAWR-MODS-0019";
 }
 inline constexpr std::size_t kMaxModText = 1024 * 1024;
 inline constexpr std::size_t kMaxModTopEntries = 2048;
+// What is kept of one mod's modinfo files. The cost of a JSON value is an estimate of its memory and never less than
+// its JSON text, so the first limit also bounds the text of one record. Above a limit, fields are left out and the
+// record carries `malformed_modinfo`.
+inline constexpr std::size_t kMaxModInfoCost = 256 * 1024;              // one record
+inline constexpr std::size_t kMaxModInfoTotalCost = 32 * 1024 * 1024;   // one mod: its record and all its variants
+inline constexpr std::size_t kMaxModName = 256;                         // bytes of a display name
+inline constexpr std::size_t kMaxModInfoWarnings = 32;                  // listed modinfo problems of one mod
 enum class ResolveLayout { recursive, last_item, full };
 struct Dependencies {
     ResolveLayout layout = ResolveLayout::recursive;

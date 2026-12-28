@@ -121,7 +121,9 @@ Clock::time_point shared_start(Transport& transport, bool host, PeerIndex remote
                 throw std::runtime_error("WAN shared epoch frame differs");
             if (host && received->frame != frame) throw std::runtime_error("WAN shared epoch acknowledgement differs");
             frame = std::move(received->frame);
-            if (!host && !transport.send(remote, frame)) throw std::runtime_error("WAN shared epoch acknowledgement failed");
+            // send only queues, and with --polling tick nothing polls again before the epoch: the acknowledgement would
+            // leave after the time it confirms. Put it on the wire now.
+            if (!host && !transport.native.send_busy(remote, frame)) throw std::runtime_error("WAN shared epoch acknowledgement failed");
             std::uint64_t epoch{};
             for (unsigned byte = 0; byte < 8; ++byte) epoch |= std::uint64_t{frame[byte + 1]} << (byte * 8);
             const auto start = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(epoch)));

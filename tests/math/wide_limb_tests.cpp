@@ -271,6 +271,79 @@ std::int64_t reference_atan2(std::int64_t y, std::int64_t x) {
     return wrap_turn(Fixed::from_raw(rounded)).raw();
 }
 
+// normalize searches each component between two quotients by the length's floor root. The reference searches all of 0 to
+// 1: the results are equal for lengths near one, tiny and huge ones, and lengths above 2^128 squared, which have no root.
+void normalize_search_tests() {
+    std::uint64_t state = 1223;
+    const auto next = [&state] {
+        std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31U);
+    };
+    const auto reference = [](const std::int64_t component, const wide::UInt192 square) {
+        const auto numerator = wide::shift_left_u64(wide::unsigned_magnitude(component), Fixed::fractional_bits);
+        wide::UInt192 numerator_square{};
+        static_cast<void>(wide::multiply(numerator, numerator, numerator_square));
+        std::uint64_t floor_value = 0;
+        for (std::uint64_t step = std::uint64_t{1} << Fixed::fractional_bits; step != 0; step >>= 1U) {
+            const auto candidate = floor_value + step;
+            wide::UInt192 product{};
+            static_cast<void>(wide::multiply_by_u64(square, candidate * candidate, product));
+            if (candidate <= static_cast<std::uint64_t>(Fixed::scale) && wide::compare(product, numerator_square) <= 0) floor_value = candidate;
+        }
+        wide::UInt192 four{};
+        static_cast<void>(wide::multiply_by_u64(numerator_square, 4U, four));
+        const auto midpoint = floor_value * 2U + 1U;
+        wide::UInt192 middle{};
+        static_cast<void>(wide::multiply_by_u64(square, midpoint * midpoint, middle));
+        const auto relation = wide::compare(four, middle);
+        if (relation > 0 || (relation == 0 && (floor_value & 1U) != 0)) ++floor_value;
+        const auto value = static_cast<std::int64_t>(floor_value);
+        return component < 0 ? -value : value;
+    };
+    const auto check = [&](const std::array<std::int64_t, 4>& raw) {
+        for (const std::size_t count : {std::size_t{2}, std::size_t{3}, std::size_t{4}}) {
+            wide::UInt192 square{};
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto magnitude = wide::unsigned_magnitude(raw[index]);
+                static_cast<void>(wide::add_magnitude(square, wide::multiply_u64(magnitude, magnitude)));
+            }
+            if (square.is_zero()) continue;
+            std::array<std::int64_t, 4> actual{};
+            const auto at = [&](const std::size_t index) { return Fixed::from_raw(raw[index]); };
+            if (count == 2) {
+                const auto value = normalize(Vec2{at(0), at(1)}).value();
+                actual = {value.x.raw(), value.y.raw(), 0, 0};
+            } else if (count == 3) {
+                const auto value = normalize(Vec3{at(0), at(1), at(2)}).value();
+                actual = {value.x.raw(), value.y.raw(), value.z.raw(), 0};
+            } else {
+                const auto value = normalize(Quat{at(0), at(1), at(2), at(3)}).value();
+                actual = {value.x.raw(), value.y.raw(), value.z.raw(), value.w.raw()};
+            }
+            for (std::size_t index = 0; index < count; ++index)
+                expect(actual[index] == reference(raw[index], square), "normalize matches the search over the whole range");
+        }
+    };
+    const std::array<std::int64_t, 11> edges{0, 1, -1, 2, 3, Fixed::scale, -Fixed::scale, Fixed::scale + 1,
+        std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::min(), std::int64_t{1} << 40};
+    for (const auto a : edges) for (const auto b : edges) for (const auto c : edges) check({a, b, c, a});
+    for (int round = 0; round < 60'000; ++round) {
+        std::array<std::int64_t, 4> raw{};
+        if (round % 3 == 0) {
+            // A rotation: components up to one, the length close to one after the first pass.
+            for (auto& value : raw) value = static_cast<std::int64_t>(next() % (2U * static_cast<std::uint64_t>(Fixed::scale) + 1U)) - Fixed::scale;
+            const auto unit = normalize(Quat{Fixed::from_raw(raw[0]), Fixed::from_raw(raw[1]), Fixed::from_raw(raw[2]), Fixed::from_raw(raw[3])});
+            if (unit) raw = {unit.value().x.raw(), unit.value().y.raw(), unit.value().z.raw(), unit.value().w.raw()};
+        } else {
+            const auto shift = 1U + static_cast<unsigned>(next() % 63U);
+            for (auto& value : raw) value = static_cast<std::int64_t>(next()) >> (round % 3 == 1 ? shift : 1U + static_cast<unsigned>(next() % 63U));
+        }
+        check(raw);
+    }
+}
+
 void fixed_fast_path_tests() {
     std::uint64_t state = 520;
     const auto next = [&state] {

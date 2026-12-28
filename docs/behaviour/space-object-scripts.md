@@ -247,12 +247,12 @@ script runs. Library functions are Lua code, not missing engine bindings.
 | `Type.Get_Combat_Rating` | M; an unsupported object-method namesake is not this API | MC30, Krayt, Slave I |
 | `Object.Get_Contained_Object_Count` | M | Vader/container replenishment |
 | `Find_Best_Local_Threat_Center` | M; native IG-2000 logic does not bind it | Sundered Heart, IG-2000 |
-| `WeightedTypeList.Create`, list `Parse` | B in the galactic object host: a per-instance Lua list that retains the upper-case names and weights; nothing evaluates them yet (see `EvaluateTypeList`) | hero metadata |
+| `WeightedTypeList.Create`, list `Parse` | B in the galactic object and story hosts: a per-instance Lua list that retains the upper-case names and weights; nothing evaluates them yet (see `EvaluateTypeList`) | hero metadata |
 | `Find_Player`, `Find_First_Object` | B in the galactic object host with the story host's rules (faction or "local" lookup; planet or newest live object of a named type) | start-time scripts |
 | `EvaluateTypeList` | M | `HeroPlanAttach.Get_Target_Weight` metadata evaluation |
 | `Player.Get_Difficulty` | P: constant Normal | stock `Try_Ability` chance policy |
 | `GameRandom` | P: deterministic per-instance stream rather than original shared stream | original initial service phasing uses synchronized host RNG; preserve that distinct host-phase seam |
-| `GetCurrentTime`, `GetThreadID`, `_ScriptExit`, `ThreadValue`/`.Set`/`.Reset`, `GetEvent`/`.Params`/`.Reset`, `_ScriptMessage`, `Script.Debug_Should_Issue_Event_Alert` | B in existing host/bindings | state-machine base initialization and event/yield loop; debug alert is false |
+| `GetCurrentTime`, `GetThreadID`, `_ScriptExit`, `ThreadValue`/`.Get`/`.Set`/`.Reset`, `GetEvent`/`.Params`/`.Reset`, `_ScriptMessage`, `Script.Debug_Should_Issue_Event_Alert` | B in existing host/bindings | state-machine base initialization and event/yield loop; debug alert is false |
 | `Define_State`, `Set_Next_State`, `Register_Prox`, `PumpEvents`, `Try_Ability`, `TestValid`, `Register_Timer`, `Sleep`, `ScriptExit`, `DebugMessage`, `ScriptError` | Lua library facilities | provide PGStateMachine and existing PGCommands/PGBase dependencies through logical module loading; `Try_Ability` includes time-seeded chance and ready/inactive tests; stock chance is 100 for all difficulties |
 
 The current native-substitute sites are
@@ -459,8 +459,8 @@ The contract contrasts the staged wallet with a different completed balance on
 tripwires.
 
 The tick-start tech level equals the live value at the object's turn because build queues
-complete after object service in the same frame (FC-31, FS-17); it could differ only if a
-tech source were lost earlier in the same object pass. A debit (`Give_Money` with a negative
+complete after object service in the same frame (FD-87, from FC-31 and FS-17); it could differ only if a
+tech source were lost earlier in the same object pass (unverified). A debit (`Give_Money` with a negative
 amount) becomes a seam use of the same tick: it is taken from the wallet, floored at zero
 (WGA-100), after that tick's commands and before its income, AI turn and build queues. The commands
 were issued against the balance before the object turn, as the original's AI takes a reservation
@@ -469,11 +469,11 @@ refuse a whole AI reservation. It
 is never deferred to the next tick. The original executes the call inside the object's own
 turn (FS-29), so here the other scripts of the same turn still read the tick-start balance,
 including a second script that pays in the same tick. Unverified: object-script credit write
-order, and the same-frame tech read, until the frame service map has a row (legacy EAWR-9571);
-see also UFS-27. A positive object-turn grant still takes effect at the later command barrier.
+order (legacy EAWR-9571); see also UFS-27. A positive object-turn grant still takes effect at the later command barrier.
 
-Completed-world dynamic-read audit (`EvaluatePerception` is the exception: SOS-48 runs it in the turn's serial round): `Evaluate_In_Galactic_Context`,
-`FindTarget` (including the reachable form), `Fire_Special_Weapon`, `Get_Build_Pad_Contents`,
+Completed-world dynamic-read audit (`EvaluatePerception` and `Get_Build_Pad_Contents` are the exceptions: SOS-48 runs them in the turn's serial round, and only a call
+that cannot be suspended trips): `Evaluate_In_Galactic_Context`,
+`FindTarget` (including the reachable form), `Fire_Special_Weapon`,
 player-filtered `Find_Nearest` (raw fog; a direct call waits for the serial round like SOS-48, only a protected call trips), and the plan-only
 `Withdraw_Units` fail with an object-turn
 tripwire diagnostic before entering their completed-world readers. Static type/profile/player

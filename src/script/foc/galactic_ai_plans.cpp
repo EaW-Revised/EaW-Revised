@@ -203,17 +203,27 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
         lists->emplace_back();
         return detail::one(detail::handle(handle_type_list, lists->size()));
     }));
-    check(scripts.register_method(handle_type_list, "Parse", [lists](auth::BindingContext&, const auth::ValueList& values) -> core::Result<auth::ValueList> {
+    // GOL-18: the names drive the pass; surplus weights are ignored. The first name without a weight is noted once and ends the
+    // pass with the pairs before it kept; an entry that is not a text name with a number is noted and skipped. The plan goes on.
+    auto list_notes = std::make_shared<std::vector<std::string>>();
+    check(scripts.register_method(handle_type_list, "Parse", [lists, list_notes](auth::BindingContext&, const auth::ValueList& values) -> core::Result<auth::ValueList> {
         const auto* handle = values.empty() ? nullptr : detail::as_handle(values[0], handle_type_list);
         const auto names = field<std::vector<auth::Value>>(values, 1);
         const auto weights = field<std::vector<auth::Value>>(values, 2);
-        if (!handle || !handle->id || handle->id > lists->size() || !names || !weights || names->size() != weights->size())
-            return detail::fail("plan weighted list requires names and weights of equal length");
+        if (!handle || !handle->id || handle->id > lists->size() || !names || !weights)
+            return detail::fail("plan weighted list requires a table of names and a table of weights");
         WeightedList parsed;
         for (std::size_t index = 0; index < names->size(); ++index) {
+            if (index >= weights->size()) {
+                list_notes->push_back("WeightedTypeList.Parse: types and weights are mismatched (GOL-18)");
+                break;
+            }
             const auto* name = std::get_if<std::string>(&(*names)[index].data);
             const auto* weight = std::get_if<Real>(&(*weights)[index].data);
-            if (!name || !weight) return detail::fail("plan weighted list requires text names and numeric weights");
+            if (!name || !weight) {
+                list_notes->push_back("WeightedTypeList.Parse: invalid entry " + std::to_string(index + 1) + " skipped (GOL-18)");
+                continue;
+            }
             parsed.emplace_back(upper_case(*name), *weight);
         }
         (*lists)[handle->id - 1] = std::move(parsed);
@@ -243,7 +253,10 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
     for (const auto& path : paths) {
         ++instance;
         const auto skip = [&](const core::Diagnostic& why) { out.skipped_plans.push_back(path + ": " + core::format_diagnostic(why)); };
-        if (const auto loaded = scripts.create_instance(instance, chunks[instance - 1]); !loaded) {
+        const auto loaded = scripts.create_instance(instance, chunks[instance - 1]);
+        for (const auto& note : *list_notes) out.item_diagnostics.push_back(path + ": " + note);
+        list_notes->clear();
+        if (!loaded) {
             skip(loaded.error());
             continue;
         }

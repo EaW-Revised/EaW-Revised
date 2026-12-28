@@ -69,7 +69,8 @@ std::shared_ptr<void> LockstepSession::busy_span(const std::uint64_t tick) {
     return std::shared_ptr<void>(busy_.get(), [](BusyNotifier* notifier) { notifier->end(); });
 }
 
-std::uint64_t LockstepSession::wait_start(const std::uint64_t since_ms, const std::span<const PeerIndex> voters) const noexcept {
+std::uint64_t LockstepSession::wait_start(std::uint64_t since_ms, const std::span<const PeerIndex> voters) const noexcept {
+    since_ms = std::max(since_ms, resumed_ms_); // #4263: what this peer slept through is nobody else's silence
     const auto now = last_now_.value_or(0);
     if (voters.empty() || now - since_ms >= options_.busy_wait_cap_ms) return since_ms;
     auto start = now;

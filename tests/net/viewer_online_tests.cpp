@@ -440,6 +440,11 @@ int main(int argc, char** argv) {
                     std::ofstream(marker + ".vacant") << "vacant";
                     refill_stage = 2;
                 } else if (host && refill_stage == 2 && seats == seat_count && view.online_connected == seat_count) {
+                    // The replacements join one after the other: each takes the lowest row left vacant, whatever row its
+                    // predecessor on the same peer index had moved to, and nobody who stayed is moved.
+                    for (const auto& seat : staged->snapshot.seats)
+                        expect(seat.player == seat.peer + 1U && seat.selection.slot == seat.player,
+                            "a replacement guest fills the lowest vacant human row in the order of joining");
                     std::ofstream(marker + ".refilled") << "refilled";
                     refill_stage = 3;
                 }

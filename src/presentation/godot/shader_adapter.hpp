@@ -18,7 +18,7 @@ namespace eawr::presentation::godot_backend {
 // stock/PBR approximation and does not ingest private shader text.
 inline constexpr std::string_view meshgloss_shader_opaque = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform vec4 Emissive = vec4(0.0, 0.0, 0.0, 1.0);
@@ -29,28 +29,10 @@ uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
 uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
-uniform vec3 eawr_eye_position = vec3(0.0, 420.0, 1050.0);
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 varying vec4 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
-
-// ALBEDO is a stored (sRGB-encoded) value on every backend (docs/rendering.md,
-// colour policy). MeshGloss arithmetic is linear, so cross that boundary
-// explicitly instead of feeding linear RGB to ALBEDO.
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
 
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -61,23 +43,22 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    vec3 eye_direction = normalize(eawr_eye_position - position_world);
+    vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_light_direction);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), 16.0);
-    eawr_vertex_diffuse = vec4(
+    // Both are colour outputs of the vertex stage, which hold 0..1 (MGL-02).
+    eawr_vertex_diffuse = clamp(vec4(
         Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb,
-        eawr_light_scale.a);
-    eawr_vertex_specular = Specular.rgb * (specular_factor * eawr_light_specular);
+        eawr_light_scale.a), 0.0, 1.0);
+    eawr_vertex_specular = clamp(Specular.rgb * (specular_factor * eawr_light_specular), 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    // Texels are sampled as stored values (no source_color decode); decode the
-    // common scene's declared sRGB texels before the linear material equation.
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb
-        + eawr_vertex_specular * base_sample.a;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    // The original multiplies the stored texel (meshgloss-programmable.md,
+    // MGL-01), and ALBEDO is a stored value (docs/rendering.md, colour policy).
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb
+        + eawr_vertex_specular * base_sample.a, 0.0, 1.0);
 }
 )GODOT";
 
@@ -95,26 +76,10 @@ uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
 uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0, 1.0, 1.0, 0.5);
-uniform vec3 eawr_eye_position = vec3(0.0, 420.0, 1050.0);
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 varying vec4 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
-
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
 
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -124,21 +89,20 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    vec3 eye_direction = normalize(eawr_eye_position - position_world);
+    vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_light_direction);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), 16.0);
-    eawr_vertex_diffuse = vec4(
+    // Both are colour outputs of the vertex stage, which hold 0..1 (MGL-02).
+    eawr_vertex_diffuse = clamp(vec4(
         Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb,
-        eawr_light_scale.a);
-    eawr_vertex_specular = Specular.rgb * (specular_factor * eawr_light_specular);
+        eawr_light_scale.a), 0.0, 1.0);
+    eawr_vertex_specular = clamp(Specular.rgb * (specular_factor * eawr_light_specular), 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb
-        + eawr_vertex_specular * base_sample.a;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb
+        + eawr_vertex_specular * base_sample.a, 0.0, 1.0);
     ALPHA = eawr_vertex_diffuse.a;
     ALPHA *= eawr_unit_opacity;
 }
@@ -149,7 +113,7 @@ void fragment() {
 // vertex deformation. Plain gloss uses base alpha only for specular lighting.
 inline constexpr std::string_view rskin_shader_opaque = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform vec4 Emissive = vec4(0.0, 0.0, 0.0, 1.0);
@@ -165,25 +129,10 @@ uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
 // The unit's own light scale (GodotRenderer::set_light_scale), e.g. the shield flash.
 instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
-uniform vec3 eawr_eye_position = vec3(0.0, 420.0, 1050.0);
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 varying vec3 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
-
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
 
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -193,23 +142,22 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    vec3 eye_direction = normalize(eawr_eye_position - position_world);
+    vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_light_direction);
-    float power = max(Shininess, 1.0);
+    // RSkinGloss uses the fixed exponent of MeshGloss and never reads Shininess (MGL-03).
+    float power = eawr_plain_gloss ? 16.0 : max(Shininess, 1.0);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), power);
-    eawr_vertex_diffuse = Diffuse.rgb * irradiance * eawr_light_scale.rgb * eawr_unit_light_scale + Emissive.rgb;
-    eawr_vertex_specular = Specular.rgb * (specular_factor * eawr_light_specular);
+    // Both are colour outputs of the vertex stage, which hold 0..1 (MGL-02).
+    eawr_vertex_diffuse = clamp(Diffuse.rgb * irradiance * eawr_light_scale.rgb * eawr_unit_light_scale + Emissive.rgb, 0.0, 1.0);
+    eawr_vertex_specular = clamp(Specular.rgb * (specular_factor * eawr_light_specular), 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 colorization = eawr_unit_colorization.a < 0.0 ? Colorization.rgb
-        : eawr_srgb_to_linear(eawr_unit_colorization.rgb);
-    vec3 colorized = eawr_plain_gloss ? base_linear_rgb : mix(base_linear_rgb, colorization, base_sample.a);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse * colorized
-        + eawr_vertex_specular * base_sample.a;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 colorization = eawr_unit_colorization.a < 0.0 ? Colorization.rgb : eawr_unit_colorization.rgb;
+    vec3 colorized = eawr_plain_gloss ? base_sample.rgb : mix(base_sample.rgb, colorization, base_sample.a);
+    // Stored values (MGL-02).
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse * colorized + eawr_vertex_specular * base_sample.a, 0.0, 1.0);
 }
 )GODOT";
 
@@ -231,10 +179,11 @@ void fragment() {
 // D is fixed-function vertex lighting: material diffuse (Diffuse * light
 // scale) against engine lights plus emissive. Engine lights are external draw
 // inputs owned by #25, so D is evaluated with the renderer's placeholder
-// hemisphere rig, exactly as the accepted MeshGloss adapter does.
+// hemisphere rig, exactly as the accepted MeshGloss adapter does. D holds 0..1
+// and B is the texel as stored (MGL-02).
 inline constexpr std::string_view fixed_mesh_shader_opaque = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform vec4 Emissive = vec4(0.0, 0.0, 0.0, 1.0);
@@ -245,20 +194,6 @@ uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
 varying vec3 eawr_vertex_diffuse;
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
     vec4 normal_h = vec4(normal_world, 1.0);
@@ -266,14 +201,13 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    eawr_vertex_diffuse = Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb;
+    eawr_vertex_diffuse = clamp(Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb, 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse * base_linear_rgb;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 eawr_stored_rgb = clamp(2.0 * eawr_vertex_diffuse * base_sample.rgb, 0.0, 1.0);
+    ALBEDO = eawr_stored_rgb;
 }
 )GODOT";
 
@@ -284,8 +218,7 @@ void fragment() {
 // inputs are unchanged. Source XY is the
 // world (X, -Z) of the posed vertex after MODEL_MATRIX. Nearest texel-centre
 // sampling, half-open bounds tested before clamping, dark outside or while
-// unbound, and the attenuation multiplies linear RGB once before the output
-// transfer. Harness policy, not retail fog semantics.
+// unbound, and the attenuation multiplies the stored RGB once. Harness policy, not retail fog semantics.
 inline constexpr std::string_view fog_stage1_declarations = R"GODOT(uniform sampler2D eawr_fog_texture : filter_nearest, repeat_disable;
 uniform vec2 eawr_fog_origin = vec2(0.0);
 uniform vec2 eawr_fog_extent = vec2(1.0);
@@ -306,40 +239,30 @@ float eawr_fog_attenuation() {
 )GODOT";
 inline constexpr std::string_view fog_stage1_vertex =
     "    eawr_fog_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n";
+// The same for an object the fog of war darkens as a whole (FOW-06): every vertex passes the object's own place.
+inline constexpr std::string_view fog_place_vertex =
+    "    eawr_fog_world_position = MODEL_MATRIX[3].xyz;\n";
 inline constexpr std::string_view fog_stage1_fragment =
-    "    eawr_linear_rgb *= eawr_fog_attenuation();\n";
+    "    eawr_stored_rgb *= eawr_fog_attenuation();\n";
 
 // Derived fog-stub-v1 stage for an accepted legacy adapter with no fixed fog
 // variant (P1-07 #28; opt-in, harness policy, not retail fog semantics). The
-// result is `source` plus: fog_stage1_declarations and two sRGB helpers after
-// the render_mode statement, fog_stage1_vertex first in vertex() (a vertex()
-// is added when the source has none), and one statement right after the
-// single `ALBEDO = ` assignment that decodes the stored ALBEDO, multiplies the
-// linear colour once and re-encodes it. Render modes, alpha, depth, lighting and
-// every other statement are unchanged. nullopt when the source does not have
+// result is `source` plus: fog_stage1_declarations after the render_mode
+// statement, fog_stage1_vertex first in vertex() (a vertex() is added when the
+// source has none), and one statement right after the single `ALBEDO = `
+// assignment that multiplies the stored colour, as the original's own prop
+// programs do (FOW-01 in docs/behaviour/land-fog-of-war-draw.md). Render modes,
+// alpha, depth, lighting and every other statement are unchanged. nullopt when the source does not have
 // exactly one render_mode, fragment() and ALBEDO assignment, already declares
 // a fog uniform, or uses a render mode under which MODEL_MATRIX * VERTEX is
 // not the world position.
-inline constexpr std::string_view derived_fog_helpers = R"GODOT(
-vec3 eawr_fog_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    return mix(pow((nonnegative + 0.055) / 1.055, vec3(2.4)), nonnegative / 12.92,
-        lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
-vec3 eawr_fog_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    return mix(1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055, 12.92 * nonnegative,
-        lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-)GODOT";
-inline constexpr std::string_view derived_fog_fragment =
-    "\n    ALBEDO = eawr_fog_to_srgb(eawr_fog_to_linear(ALBEDO) * eawr_fog_attenuation());";
+inline constexpr std::string_view derived_fog_fragment = "\n    ALBEDO *= eawr_fog_attenuation();";
 
 // LC-87 scenery also starts from the unfogged adapter, including both fixed
 // BatchMesh passes. Its tint acts on stored RGB after the adapter's encoding.
+// `at_place` reads the fog of war at the object's own place instead of at each pixel (FOW-06).
 [[nodiscard]] inline std::optional<std::string> derived_legacy_fog_variant(
-    const std::string_view source, const bool land_prop = false) {
+    const std::string_view source, const bool land_prop = false, const bool at_place = false) {
     const auto once = [source](const std::string_view token) {
         const std::size_t at = source.find(token);
         return at != std::string_view::npos && source.find(token, at + 1) == std::string_view::npos
@@ -366,16 +289,17 @@ inline constexpr std::string_view derived_fog_fragment =
             && (vertex < mode_end || source.compare(vertex, vertex_open.size(), vertex_open) != 0))) {
         return std::nullopt;
     }
+    const std::string_view position = at_place ? fog_place_vertex : fog_stage1_vertex;
     // Insertions at offsets of the unmodified source, applied last-first so
     // every earlier offset stays valid.
     std::array<std::pair<std::size_t, std::string>, 3> inserts{{
         {mode_end + 1, land_prop ? std::string(land_fog_declarations)
-            : "\n" + std::string(fog_stage1_declarations) + std::string(derived_fog_helpers)},
+            : "\n" + std::string(fog_stage1_declarations)},
         vertex != std::string_view::npos
-            ? std::pair<std::size_t, std::string>{vertex + vertex_open.size(), std::string(fog_stage1_vertex)}
+            ? std::pair<std::size_t, std::string>{vertex + vertex_open.size(), std::string(position)}
             : std::pair<std::size_t, std::string>{fragment, std::string(vertex_open)
-                + std::string(fog_stage1_vertex) + "}\n\n"},
-        {albedo_end + 1, land_prop ? "\n    ALBEDO *= eawr_fog_attenuation();" : std::string(derived_fog_fragment)},
+                + std::string(position) + "}\n\n"},
+        {albedo_end + 1, std::string(derived_fog_fragment)},
     }};
     std::sort(inserts.begin(), inserts.end(),
         [](const auto& left, const auto& right) { return left.first > right.first; });
@@ -386,7 +310,7 @@ inline constexpr std::string_view derived_fog_fragment =
 
 inline constexpr std::string_view fixed_mesh_shader_opaque_fog = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform vec4 Emissive = vec4(0.0, 0.0, 0.0, 1.0);
@@ -414,20 +338,6 @@ float eawr_fog_attenuation() {
     return attenuation;
 }
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
     vec4 normal_h = vec4(normal_world, 1.0);
@@ -435,16 +345,15 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    eawr_vertex_diffuse = Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb;
+    eawr_vertex_diffuse = clamp(Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb, 0.0, 1.0);
     eawr_fog_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse * base_linear_rgb;
-    eawr_linear_rgb *= eawr_fog_attenuation();
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 eawr_stored_rgb = clamp(2.0 * eawr_vertex_diffuse * base_sample.rgb, 0.0, 1.0);
+    eawr_stored_rgb *= eawr_fog_attenuation();
+    ALBEDO = eawr_stored_rgb;
 }
 )GODOT";
 
@@ -462,20 +371,6 @@ uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
 varying vec4 eawr_vertex_diffuse;
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
     vec4 normal_h = vec4(normal_world, 1.0);
@@ -483,16 +378,15 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    eawr_vertex_diffuse = vec4(
+    eawr_vertex_diffuse = clamp(vec4(
         Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb,
-        Diffuse.a * eawr_light_scale.a);
+        Diffuse.a * eawr_light_scale.a), 0.0, 1.0);
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 eawr_stored_rgb = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb, 0.0, 1.0);
+    ALBEDO = eawr_stored_rgb;
     ALPHA = base_sample.a * eawr_vertex_diffuse.a;
     ALPHA *= eawr_unit_opacity;
 }
@@ -500,7 +394,7 @@ void fragment() {
 
 // Opt-in fog-stub-v1 stage 1 for exactly BatchMeshAlpha sph_t1/sph_t1_p0.
 // The fixed alpha adapter's lighting, source alpha, blend/depth/cull modes and
-// pass priority remain unchanged. Visibility multiplies linear RGB once;
+// pass priority remain unchanged. Visibility multiplies the stored RGB once;
 // neither texture alpha nor interpolated material alpha is attenuated.
 inline constexpr std::string_view fixed_mesh_shader_alpha_fog = R"GODOT(
 shader_type spatial;
@@ -533,20 +427,6 @@ float eawr_fog_attenuation() {
     return attenuation;
 }
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);
     vec4 normal_h = vec4(normal_world, 1.0);
@@ -554,18 +434,17 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    eawr_vertex_diffuse = vec4(
+    eawr_vertex_diffuse = clamp(vec4(
         Diffuse.rgb * irradiance * eawr_light_scale.rgb + Emissive.rgb,
-        Diffuse.a * eawr_light_scale.a);
+        Diffuse.a * eawr_light_scale.a), 0.0, 1.0);
     eawr_fog_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb;
-    eawr_linear_rgb *= eawr_fog_attenuation();
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    vec3 eawr_stored_rgb = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb, 0.0, 1.0);
+    eawr_stored_rgb *= eawr_fog_attenuation();
+    ALBEDO = eawr_stored_rgb;
     ALPHA = base_sample.a * eawr_vertex_diffuse.a;
     ALPHA *= eawr_unit_opacity;
 }

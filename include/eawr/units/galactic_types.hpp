@@ -55,6 +55,7 @@ struct GalacticType {
     std::optional<sim::math::Fixed> cheap_bribe_cost; // WGM-85
     std::optional<sim::math::Fixed> expensive_bribe_cost;
     std::optional<sim::math::Fixed> build_cost_credits; // WGEP-29
+    std::optional<sim::math::Fixed> score_cost_credits; // WBF-45: what scoring scripts read, never a price
     std::optional<sim::math::Fixed> piracy_value_credits; // WGM-150
     std::optional<sim::math::Fixed> build_time_seconds; // WGEP-32
     std::optional<sim::math::Fixed> maintenance_cost; // WGA-291: perception only, not a fiscal debit
@@ -173,6 +174,10 @@ struct GalacticEconomicTable {
 // refers to (starting forces, special production): they resolve by name in FoC whatever tags they carry,
 // so they enter the table with the omission defaults. With `only_included` the table holds those names alone.
 [[nodiscard]] GalacticTypeTable galactic_type_table(const data::Catalog& catalog, bool include_planets = false,
+    std::span<const std::string> always_include = {}, bool only_included = false);
+// The same table, read from the catalog each time. galactic_type_table keeps the rows it read of the last catalog (keyed by
+// Catalog::generation()), so the tables of one campaign start and of the next start on that catalog resolve each object once.
+[[nodiscard]] GalacticTypeTable read_galactic_type_table(const data::Catalog& catalog, bool include_planets = false,
     std::span<const std::string> always_include = {}, bool only_included = false);
 [[nodiscard]] std::array<std::uint8_t, 32> galactic_content_identity(const GalacticTypeTable& table);
 

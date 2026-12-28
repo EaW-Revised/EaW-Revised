@@ -1,11 +1,14 @@
 #include "game_session_impl.hpp"
+#include "eawr/core/text.hpp"
 #include "story_battle.hpp"
 #include "eawr/battle/start.hpp"
 #include "story_tray.hpp"
 #include "game_session_diagnostic.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/tactical_return.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/trace_file.hpp"
 #include "eawr/core/work_counters.hpp"
 #include "eawr/script/authoritative/tray_api.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
@@ -17,12 +20,11 @@
 
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <charconv>
 #include <cstdlib>
-#include <fstream>
 #include <limits>
 #include <span>
+#include <sstream>
 #include <algorithm>
 #include <exception>
 #include <map>
@@ -189,7 +191,98 @@ std::string GameSession::Impl::with_timeline(const std::string& base, const Time
     return digest;
 }
 
+std::optional<std::uint64_t> GameSession::Impl::replayed_reward() const {
+    return story_reward_of_repeated_effect(world().repeated_native_effects());
+}
+core::Result<void> GameSession::Impl::tell_reward_notices(const std::uint64_t sequence) {
+    auto held = reward_notices.extract(sequence);
+    if (held) for (auto& row : held.mapped()) {
+        if (row.landing) {
+            if (auto told = story_landing(*row.landing); !told) return core::Result<void>::failure(told.error());
+        } else if (auto told = row.notice ? story_notice(std::move(*row.notice)) : tech_assigned(row.player, row.tech, row.tech); !told) return told;
+    }
+    return core::Result<void>::success();
+}
+
+// WST-118: a landing order asks the plots first, in the original's order: for each landing transport, whether an armed
+// LINK_TACTICAL deploy or land-on event takes the landing over (for the type it represents, and the deploy events for
+// each type it carries), then the transport is reported as landed (STORY_LAND_ON with its fleet, STORY_DEPLOY for the
+// named hero it represents and each named hero it carries). When no transport was taken over, the planet alone is asked:
+// a match refuses the invasion (STORY_INVASION_BOUNCED).
+core::Result<bool> GameSession::Impl::story_landing(const galactic::GalacticSession::LandingStoryNotice& landing) {
+    namespace st = galactic::story;
+    if (const auto reward = replayed_reward()) { // the recording holds the answer (operation 7); the plots hear the landing with the reward
+        reward_notices[*reward].push_back({std::nullopt, {}, {}, landing});
+        return core::Result<bool>::success(false);
+    }
+    if (scripts && !reconstructing_native_notices)
+        if (auto order = answered_scripted_invasion(world().repeated_native_effects())) { // so does operation 8; its script runs later
+            script_landings.push_back({world().completed_tick(), order->planet, std::move(order->transports), landing});
+            return core::Result<bool>::success(false);
+        }
+    const auto at = story_planets.find(landing.planet);
+    if (at == story_planets.end() || !story_engine) return core::Result<bool>::success(false);
+    const auto& planet = at->second;
+    const auto& engine = *story_engine;
+    const auto name_of = [&](const galactic::TypeId type) {
+        const auto known = story_types.find(type);
+        return known == story_types.end() ? std::string{} : known->second;
+    };
+    st::Fleet fleet;
+    fleet.owner = landing.owner; fleet.direct_members = landing.direct_members;
+    for (const auto type : landing.fleet_types) if (auto name = name_of(type); !name.empty()) fleet.types.push_back(std::move(name));
+    const auto send = [&](const st::Travel kind, std::optional<std::string> hero) {
+        return story_notice({std::nullopt, st::TravelNotice{kind, planet, fleet, std::move(hero)}, 0, 0, landing.planet});
+    };
+    bool taken = false;
+    for (const auto& transport : landing.transports) {
+        const auto represented = name_of(transport.represented);
+        const bool named = story_heroes.count(transport.represented) != 0;
+        if (engine.landing_blocked(planet, represented, !named)) taken = true;
+        for (const auto type : transport.carried)
+            if (const auto name = name_of(type); !name.empty() && engine.landing_blocked(planet, name, false)) taken = true;
+        if (auto told = send(st::Travel::land, std::nullopt); !told) return core::Result<bool>::failure(told.error());
+        if (named && !represented.empty())
+            if (auto told = send(st::Travel::deploy_hero, represented); !told) return core::Result<bool>::failure(told.error());
+        for (const auto type : transport.carried) {
+            if (story_heroes.count(type) == 0) continue;
+            if (auto told = send(st::Travel::deploy_hero, name_of(type)); !told) return core::Result<bool>::failure(told.error());
+        }
+    }
+    if (!taken && engine.landing_blocked(planet, std::nullopt, true)) {
+        if (auto told = send(st::Travel::invasion_bounced, std::nullopt); !told) return core::Result<bool>::failure(told.error());
+        return core::Result<bool>::success(true);
+    }
+    return core::Result<bool>::success(taken);
+}
+
+core::Result<bool> GameSession::Impl::repeat_script_landing(const galactic::PlanetId planet, const std::span<const sim::EntityId> transports) {
+    if (!repeats_recording()) return core::Result<bool>::success(false);
+    pass_repeated_invasion(world(), planet, transports);
+    const auto held = std::find_if(script_landings.begin(), script_landings.end(),
+        [&](const auto& row) { return row.frontier == world().completed_tick() && row.planet == planet && std::ranges::equal(row.transports, transports); });
+    if (held == script_landings.end()) return core::Result<bool>::success(true);
+    const auto landing = std::move(held->landing);
+    script_landings.erase(held);
+    if (auto told = story_landing(landing); !told) return told;
+    return core::Result<bool>::success(true);
+}
+core::Result<void> GameSession::Impl::tell_script_landings(const bool all) {
+    const auto waiting = std::stable_partition(script_landings.begin(), script_landings.end(),
+        [&](const auto& row) { return all || row.frontier < world().completed_tick(); });
+    const std::vector<HeldScriptLanding> due(std::make_move_iterator(script_landings.begin()), std::make_move_iterator(waiting));
+    script_landings.erase(script_landings.begin(), waiting);
+    for (const auto& row : due)
+        if (auto told = story_landing(row.landing); !told) return core::Result<void>::failure(told.error());
+    return core::Result<void>::success();
+}
+
 core::Result<void> GameSession::Impl::story_notice(GameStoryNotice notice) {
+    if (const auto reward = replayed_reward()) {
+        reward_notices[*reward].push_back({std::move(notice), {}, {}});
+        return core::Result<void>::success();
+    }
+    world().note_story_notice();
     world().note_native_output_published(); // notice history and plot notification are already published output
     story_notices.push_back(std::move(notice));
     // The plot engine rebuilds its state from the same notices when a session is reconstructed, so it
@@ -206,6 +299,18 @@ core::Result<void> GameSession::Impl::story_notice(GameStoryNotice notice) {
     return core::Result<void>::success();
 }
 
+// Whoever acts, every active plot hears STORY_LAND_ON, which names no fleet, and then STORY_DEPLOY.
+core::Result<void> GameSession::Impl::story_hero_landed(const galactic::PlayerId player, const galactic::PlanetId planet, std::string hero) {
+    const auto name = story_planets.find(planet);
+    galactic::story::TravelNotice landed;
+    landed.kind = galactic::story::Travel::land;
+    landed.planet = name == story_planets.end() ? std::string{} : name->second;
+    landed.fleet.owner = player; landed.fleet.absent = true;
+    if (auto told = story_notice({std::nullopt, landed, 0, 0, planet}); !told || hero.empty()) return told;
+    landed.kind = galactic::story::Travel::deploy_hero; landed.hero = std::move(hero);
+    return story_notice({std::nullopt, std::move(landed), 0, 0, planet});
+}
+
 namespace {
 [[nodiscard]] bool is_objective_reward(std::string_view type) noexcept {
     return type == "ADD_OBJECTIVE" || type == "REMOVE_OBJECTIVE" || type == "OBJECTIVE_COMPLETE" || type == "OBJECTIVE_FAILED"
@@ -213,37 +318,94 @@ namespace {
 }
 [[nodiscard]] std::string trimmed_token(const galactic::story::Triggered& record, std::size_t slot) {
     if (slot >= record.reward_params.size() || record.reward_params[slot].empty()) return {};
-    auto text = record.reward_params[slot].front();
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.erase(text.begin());
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
-    return text;
+    return core::trim(record.reward_params[slot].front());
 }
 } // namespace
 
+// How many drains of rewards that other rewards cause may nest (speech kills, WST-109; orbit links, WST-31; other notices, WST-20)
+// before the rest waits for the enclosing drain.
+constexpr unsigned max_nested_reward_drains = 8;
+
+core::Result<void> GameSession::Impl::story_fleet_notice(const galactic::GalacticSession::FleetStoryNotice& arrival,
+    const std::optional<unsigned> drain) {
+    using Link = galactic::GalacticSession::FleetStoryNotice;
+    const auto name = story_planets.find(arrival.planet);
+    galactic::story::TravelNotice notice;
+    notice.kind = arrival.kind == Link::Kind::arrived ? galactic::story::Travel::enter : galactic::story::Travel::fleet_bounced;
+    notice.planet = name == story_planets.end() ? std::string{} : name->second;
+    notice.fleet.owner = arrival.owner; notice.fleet.stealth = arrival.stealth; notice.fleet.direct_members = arrival.direct_members;
+    if (arrival.cyclic) { // reported once, with the next step's diagnostics
+        std::string text = "a fleet's contents form a containment cycle (malformed data); the story saw each object once";
+        if (story_reported.insert(text).second) story_notes.push_back(std::move(text));
+    }
+    std::vector<std::string> heroes; // STORY_MOVE: once per hero type; arrival.types is sorted and unique, so ascending id
+    for (const auto type : arrival.types) {
+        const auto known = story_types.find(type);
+        if (known == story_types.end()) continue;
+        notice.fleet.types.push_back(known->second);
+        if (arrival.kind == Link::Kind::arrived && story_heroes.count(type) != 0) heroes.push_back(known->second);
+    }
+    const auto tell = [&](galactic::story::TravelNotice told) -> core::Result<void> {
+        if (auto done = story_notice({std::nullopt, std::move(told), 0, 0, arrival.planet}); !done) return done;
+        return drain && *drain < max_nested_reward_drains ? apply_story_rewards(*drain + 1) : core::Result<void>::success();
+    };
+    auto moves = galactic::story::hero_moves(notice, heroes);
+    if (auto done = tell(std::move(notice)); !done) return done;
+    for (auto& moved : moves) if (auto done = tell(std::move(moved)); !done) return done;
+    return core::Result<void>::success();
+}
+
+core::Result<void> GameSession::Impl::story_construct_notice(const galactic::GalacticSession::ConstructStoryNotice& built) {
+    const auto name = story_planets.find(built.planet);
+    const auto type = story_types.find(built.type);
+    galactic::story::EconomyNotice notice;
+    const bool level = built.kind == galactic::GalacticSession::ConstructStoryNotice::Kind::base_level;
+    notice.kind = level ? galactic::story::Economy::construct_level : galactic::story::Economy::construct;
+    notice.value = level ? built.level : 1;
+    notice.type = type == story_types.end() ? std::string{} : type->second;
+    notice.planet = name == story_planets.end() ? std::string{} : name->second;
+    notice.base = built.space ? galactic::story::BaseKind::space : galactic::story::BaseKind::ground;
+    notice.object_owner = built.owner;
+    return story_notice({std::nullopt, std::move(notice), 0, 0, built.planet});
+}
+
+core::Result<void> GameSession::Impl::story_creation_notice(const galactic::GalacticSession::StoryCreationNotice& notice,
+    const std::optional<unsigned> drain) {
+    if (const auto* link = std::get_if<galactic::GalacticSession::FleetStoryNotice>(&notice)) return story_fleet_notice(*link, drain);
+    if (auto told = story_construct_notice(std::get<galactic::GalacticSession::ConstructStoryNotice>(notice)); !told) return told;
+    return drain && *drain < max_nested_reward_drains ? apply_story_rewards(*drain + 1) : core::Result<void>::success();
+}
+
 // The engine's queue is applied only here, at the end of the galaxy step's story service, never from inside a notice
 // (the world is mid-service then). A reward can notify the engine again (a tech change), so the queue is drained until
-// it is empty. A record already refused, or run by the engine itself, is only published. `depth` counts the speech kills
-// this drain runs inside (story_speech_request).
+// it is empty. A record already refused, or run by the engine itself, is only published. `depth` counts the speech kills,
+// orbit links and other notices of rewards this drain runs inside (story_speech_request, story_fleet_notice).
 core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) {
     constexpr unsigned max_rounds = 64;
     for (unsigned round = 0; round < max_rounds; ++round) {
         if (auto forwarded = forward_story_calls(); !forwarded) return forwarded;
         auto batch = story_engine->take_triggered();
-        if (batch.empty() && depth == 0 && std::exchange(pending_story_movie_end, false)) {
-            if (auto ended = story_movie_done(); !ended) return ended;
-            continue;
-        }
         if (batch.empty()) {
-            if (depth == 0) clicked_triggers.clear(); // a nested drain leaves the outer batch's rows
+            if (depth == 0) { clicked_triggers.clear(); movie_end_triggers = {}; } // a nested drain leaves the outer batch's rows
             return core::Result<void>::success();
         }
-        const bool replaying = world().replaying_native_effects();
+        const bool replaying = repeats_recording();
         bool lock_batch = false;
         const auto finish_locks = [&] {
             if (lock_batch) { lock_batch = false; world().end_production_lock_batch(); }
         };
         try {
             for (auto& record : batch) {
+                struct Running { // WST-20: the notices this reward causes are its own
+                    galactic::story::Engine* engine;
+                    Running(galactic::story::Engine& value, const galactic::story::Triggered& reward)
+                        : engine(galactic::story::reward_tells_at_once(reward.reward_type) ? &value : nullptr) {
+                        if (engine) engine->begin_reward(reward.sequence);
+                    }
+                    ~Running() { if (engine) engine->end_reward(); }
+                } running(*story_engine, record);
+                const auto triggered = story_engine->triggered_sequence();
+                const auto effects = world().native_effects().size();
                 const bool lock_reward = !record.engine_applied && record.refusal.empty() && !replaying
                     && (record.reward_type == "LOCK_UNIT" || record.reward_type == "BUILDABLE_UNIT") && story_rewards && executor;
                 if (lock_reward && !lock_batch) { world().begin_production_lock_batch(); lock_batch = true; }
@@ -275,7 +437,7 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     record.outcome = !changed ? "refused: " + changed.error().message
                         : declined ? "refused: the galaxy has no story pause to end" : replaying ? "applied (replay)" : "applied";
                 }
-                else if (record.reward_type == "START_MOVIE") declined = !story_full_movie_request(record); // WST-73: story state, in a replay too
+                else if (record.reward_type == "START_MOVIE") declined = !story_full_movie_request(record, replaying); // WST-73: the movie that plays is story state, in a replay too
                 else if (record.reward_type == "LINK_TACTICAL" && galactic::story::upper(trimmed_token(record, 1)) != "SPACE") {
                     auto skipped = skip_story_mission(record); // WST-116: story state only, in a replay too
                     if (!skipped) { finish_locks(); return core::Result<void>::failure(skipped.error()); }
@@ -308,6 +470,22 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     record.outcome = applied.value().applied ? "applied" : "refused: " + applied.value().note;
                     declined = !applied.value().applied;
                 }
+                if (auto told = tell_reward_notices(record.sequence); !told) { finish_locks(); return told; }
+                // WST-20/33/34: so are its payment and the starbases it cost. A reward that changed the world wrote a journal entry; an
+                // unlock pays nothing, and its batch publishes the world only at its end.
+                if (story_step && !lock_reward && (repeats_recording() || world().native_effects().size() != effects))
+                    if (auto told = story_step_changes(*story_step, reward_telling | record.sequence); !told) {
+                        finish_locks(); return core::Result<void>::failure(told.error());
+                    }
+                // WST-20: what the reward's notices triggered runs inside it, before the next reward.
+                if (running.engine && story_engine->triggered_sequence() != triggered && depth < max_nested_reward_drains) {
+                    finish_locks();
+                    if (auto nested = apply_story_rewards(depth + 1); !nested) return nested;
+                }
+                if (const auto links = world().take_reward_links(record.sequence); !links.empty()) { // WST-31/33, in a replay too
+                    finish_locks();
+                    for (const auto& link : links) if (auto told = story_creation_notice(link, depth); !told) return told;
+                }
                 if (declined && record.reward_type == "LOAD_CAMPAIGN") { // a script warning, once per reason
                     auto text = campaign_switch_warning(record.outcome.substr(std::string_view("refused: ").size()));
                     if (story_reported.insert(text).second) script_warnings.push_back(std::move(text));
@@ -325,7 +503,6 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
             finish_locks();
         } catch (...) { finish_locks(); throw; }
     }
-    pending_story_movie_end = false; // never carried into a later step: the flag is not saved
     story_notes.push_back("reward chain exceeds " + std::to_string(max_rounds) + " rounds; the rest waits for the next step");
     return core::Result<void>::success();
 }
@@ -349,7 +526,7 @@ void GameSession::Impl::apply_story_dialog(const galactic::story::Triggered& rec
     StoryPresentationQueue queue(story_presentation);
     st::LocalPresentation local; local.defer_summary_state = true;
     static_cast<void>(at->second.dialog(st::Dialog{record.dialog, record.variable, record.tag, record.chapter, record.popup, record.sound,
-        record.remove_after_viewed}, local, queue));
+        record.remove_after_viewed, record.subplot, record.event}, local, queue));
 }
 
 // WST-95: LOAD_CAMPAIGN (Reward_Param1 campaign, 2 side, 3 difficulty, 4 technology marker) only records the request. The
@@ -390,11 +567,7 @@ bool GameSession::Impl::campaign_switch_request(galactic::story::Triggered& reco
 bool GameSession::Impl::input_gate_request(galactic::story::Triggered& record) {
     namespace st = galactic::story;
     const auto token = [&](const std::size_t index) {
-        std::string value;
-        if (!record.reward_params[index].empty()) value = record.reward_params[index].front();
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
-        return value;
+        return record.reward_params[index].empty() ? std::string{} : core::trim(record.reward_params[index].front());
     };
     auto kind = token(0);
     auto component = token(1);
@@ -415,17 +588,15 @@ bool GameSession::Impl::input_gate_request(galactic::story::Triggered& record) {
 bool GameSession::Impl::force_click_request(galactic::story::Triggered& record) {
     namespace st = galactic::story;
     std::string component;
-    if (!record.reward_params[0].empty()) component = record.reward_params[0].front();
-    while (!component.empty() && std::isspace(static_cast<unsigned char>(component.front()))) component.erase(component.begin());
-    while (!component.empty() && std::isspace(static_cast<unsigned char>(component.back()))) component.pop_back();
+    if (!record.reward_params[0].empty()) component = core::trim(record.reward_params[0].front());
     if (component.empty() || component.size() > galactic::max_gui_component_name) {
         record.outcome = "refused: FORCE_CLICK_GUI needs one component name as parameter 1";
         return false;
     }
     std::vector<std::string> parameters{std::move(component)};
-    // #10521: a press that a click caused is for the clicking seat's screen only; co-op partners keep theirs.
+    // #10521: a press that a click caused is for the clicking seat's screen only, whoever owns the plot; other seats keep theirs.
     for (const auto& clicked : clicked_triggers)
-        if (record.sequence > clicked.after && record.sequence <= clicked.through && record.owner == clicked.player) {
+        if (record.sequence > clicked.after && record.sequence <= clicked.through) {
             parameters.push_back(std::to_string(clicked.seat));
             break;
         }
@@ -542,11 +713,6 @@ bool GameSession::Impl::story_text_request(galactic::story::Triggered& record) {
     return true;
 }
 
-namespace {
-// How many speech kills may nest inside each other's completions before the completions' rewards wait for the enclosing drain.
-constexpr unsigned max_speech_kill_depth = 8;
-} // namespace
-
 // WST-74/108: SPEECH names its speech event in parameter 1. MULTIMEDIA shows the screen text of parameters 1..7 when parameter 1 is
 // set (the SCREEN_TEXT request), then speaks parameter 8, then plays the command-bar movie of parameter 9 (loop flag 10). A speech
 // name first kills the story's queued lines: each one is reported done at once, in queue order, and the rewards each report
@@ -564,7 +730,7 @@ core::Result<bool> GameSession::Impl::story_speech_request(galactic::story::Trig
     if (!name.empty()) {
         for (const auto& line : story_engine->kill_speech()) { // WST-109: each killed line's rewards run before the next line's
             if (auto done = story_speech_done(line); !done) return core::Result<bool>::failure(done.error());
-            if (depth < max_speech_kill_depth)
+            if (depth < max_nested_reward_drains)
                 if (auto applied = apply_story_rewards(depth + 1); !applied) return core::Result<bool>::failure(applied.error());
         }
         if (!story_engine->queue_speech(record.owner, name))
@@ -587,27 +753,42 @@ void GameSession::Impl::story_movie_request(const galactic::story::Triggered& re
         {std::move(movie), looping ? "1" : "0"}}});
 }
 
-// WST-73: START_MOVIE's full-screen movie. No player shows it here, so it ends at once, as the original's movie that cannot
-// open does, and STORY_MOVIE_DONE follows. A multiplayer game plays no movie and sends no end (the original's movie start).
-bool GameSession::Impl::story_full_movie_request(galactic::story::Triggered& record) {
+// WST-73: START_MOVIE's full-screen movie (parameter 1). The story waits for its end, which the presentation reports with
+// StoryMovieDone, so the end is a recorded order like a finished speech line. The original stops its frame clock when a movie
+// starts and lets it run again after the events of a movie's end: a movie which such an event starts plays over a running
+// galaxy, any other one holds it. The presentation is told which (the request's third parameter); the live session does the
+// holding. A multiplayer game plays no movie and sends no end (the original's movie start).
+bool GameSession::Impl::story_full_movie_request(galactic::story::Triggered& record, const bool replaying) {
+    namespace st = galactic::story;
     if (world().multiplayer()) {
         record.outcome = "refused: a multiplayer game plays no full-screen movie";
         return false;
     }
-    pending_story_movie_end = true;
-    record.outcome = "applied: the movie is not shown and ends at once";
+    story_engine->start_movie(record.sequence);
+    const bool holds = record.sequence <= movie_end_triggers.first || record.sequence > movie_end_triggers.second;
+    if (auto movie = trimmed_token(record, 0); !movie.empty() && !replaying)
+        story_presentation.push_back({record.owner, st::ConsumerRequest{st::Consumer::movie, std::string(st::full_movie_request),
+            {std::move(movie), std::to_string(record.sequence), holds ? "1" : "0"}}});
+    record.outcome = replaying ? "applied (replay)" : "applied";
     return true;
 }
 
-// The end is delivered once the rewards already queued are applied and the timers already due have fired: the movie holds
-// the galaxy, so an event that waits for one of them is armed by the time it ends.
-core::Result<void> GameSession::Impl::story_movie_done() {
-    const auto& clock = world().clock();
-    auto time = sim::math::Fixed::from_ratio(static_cast<std::int64_t>(clock.galactic_frame), galactic::galactic_frames_per_second);
-    if (!time) return core::Result<void>::failure(time.error());
-    if (auto served = story_engine->service(time.value(), clock.pause_depth != 0); !served) return served;
-    if (auto applied = apply_story_rewards(1); !applied) return applied; // depth 1: no movie end inside this drain
-    return story_notice({std::nullopt, galactic::story::MovieDoneNotice{}});
+// WST-39/73: the movie the story waits for ended. The rewards its events trigger run in this step's story service. The end of a
+// movie that another one replaced meanwhile, or that ended before, changes nothing.
+core::Result<void> GameSession::Impl::story_movie_done(const std::uint64_t movie) {
+    if (!story_engine || !story_engine->finish_movie(movie)) return core::Result<void>::success();
+    const auto before = story_engine->triggered_sequence();
+    if (auto told = story_notice({std::nullopt, galactic::story::MovieDoneNotice{}}); !told) return told;
+    movie_end_triggers = {before, story_engine->triggered_sequence()};
+    return core::Result<void>::success();
+}
+
+// Nobody can report a movie's end in a game without a human seat, so it ends by itself in the step after the one that asked for it.
+core::Result<void> GameSession::Impl::end_unwatched_story_movie() {
+    if (!story_engine || story_engine->movie() == 0) return core::Result<void>::success();
+    for (const auto& seat : world().snapshot()->seats())
+        if (seat.kind == galactic::SeatKind::human && seat.active) return core::Result<void>::success();
+    return story_movie_done(story_engine->movie());
 }
 
 bool GameSession::Impl::story_movie_reward(galactic::story::Triggered& record) {
@@ -671,7 +852,9 @@ core::Result<void> GameSession::Impl::play_story_mission_won(const std::string& 
 // replay queues the recorded battle instead. Only a solo game hosts story battles.
 bool GameSession::Impl::request_story_battle(galactic::story::Triggered& record, bool replaying) {
     namespace st = galactic::story;
-    if (replaying) { record.outcome = "applied: the recorded story battle replays"; return true; }
+    // The world ends its replay inside the recording's last step: a battle asked for there began after the recording ended, so it
+    // waits here like a live one.
+    if (replaying && world().replaying_native_effects()) { record.outcome = "applied: the recorded story battle replays"; return true; }
     const auto refuse = [&](std::string why) { record.outcome = "refused: " + std::move(why); return false; };
     if (world().multiplayer()) return refuse("a multiplayer game hosts no story battles");
     if (!story_battle_service) return refuse("no story battle service is bound");
@@ -777,6 +960,7 @@ core::Result<void> GameSession::Impl::finish_story_battle(const BattleResult& re
         if (story_engine->flag(name) != std::optional<std::int64_t>(value)) story_engine->set_flag(name, value);
     // WST-41: and the ability locks it set; the original keeps them on the player (debug build: no reset between modes).
     for (const auto& row : runtime->engine().state().ability_locks) story_engine->set_ability_lock(row);
+    story_engine->take_battle_switches(runtime->engine().state()); // WST-42/43: the next battles keep them
     galactic::PlayerId local{};
     for (const auto& seat : world().snapshot()->seats())
         if (seat.kind == galactic::SeatKind::human && seat.active) { local = seat.player; break; }
@@ -827,12 +1011,7 @@ core::Result<void> GameSession::Impl::story_speech_done(const galactic::story::S
 // reported by the HUD. DUAL_FLASH and the other WST-49 HUD rewards stay declined until their effects are read (WST-U09).
 bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
     namespace st = galactic::story;
-    const auto trimmed = [](std::string text) {
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.erase(text.begin());
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
-        return text;
-    };
-    const auto first = [&](std::size_t slot) { return record.reward_params[slot].empty() ? std::string() : trimmed(record.reward_params[slot].front()); };
+    const auto first = [&](std::size_t slot) { return record.reward_params[slot].empty() ? std::string() : core::trim(record.reward_params[slot].front()); };
     // WST-124: the tutorial cursor. FLASH_PLANET_GUI (1 planet type, 2 region keyword, 3 index, 4 label, 5 keep) and
     // FLASH_PRODUCTION_CHOICE (1 object type, 2 label) put an arrow on a planet or a build button; HIDE_TUTORIAL_CURSOR
     // (1 label, optional) takes one away.
@@ -864,11 +1043,11 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
         }
         if (record.reward_type == "POSITION_CAMERA") {
             std::string offset;
-            for (const auto& token : record.reward_params[1]) offset += (offset.empty() ? "" : ",") + trimmed(token);
+            for (const auto& token : record.reward_params[1]) offset += (offset.empty() ? "" : ",") + core::trim(token);
             parameters.push_back(std::move(offset));
             if (parameters.front().empty()) {
                 std::string at;
-                for (const auto& token : record.reward_position) at += (at.empty() ? "" : ",") + trimmed(token);
+                for (const auto& token : record.reward_position) at += (at.empty() ? "" : ",") + core::trim(token);
                 parameters.push_back(std::move(at));
             }
         }
@@ -983,19 +1162,184 @@ core::Result<void> GameSession::Impl::call_scoring_neutralized(const galactic::T
         story_call_sequence);
 }
 
+// #7075 / #12096 (WGEP-131/132, WGP-104): the original calls these handlers at the notification itself; here they run in the next story
+// service, like the other calls of the scoring script, in the order the galaxy committed them. Each call carries what the galaxy knew of
+// its objects at the notification.
+core::Result<void> GameSession::Impl::call_scoring_notices() {
+    const auto notices = std::exchange(scoring_notices, {});
+    if (!has_scoring_script() || reconstructing_native_notices) return core::Result<void>::success();
+    namespace lua = script::authoritative;
+    using Kind = galactic::GalacticSession::ScoringNotice::Kind;
+    const auto handle = [](const std::uint32_t kind, const std::uint64_t id) { return lua::Value{lua::Handle{kind, id}}; };
+    const auto object = [&](const std::uint64_t id) { return handle(script::foc::handle_game_object, id); };
+    const auto player = [&](const galactic::PlayerId id) { return handle(script::foc::handle_player, id); };
+    const auto type = [&](const galactic::TypeId id) { return handle(script::foc::handle_type, id); };
+    for (const auto& notice : notices) {
+        std::string name;
+        lua::ValueList arguments;
+        std::vector<ScoringCallFact> facts;
+        if (notice.planet) { arguments.push_back(object(notice.planet)); facts.push_back({notice.planet, notice.planet_owner, {}, {}}); }
+        switch (notice.kind) {
+        case Kind::production_begin: name = "Galactic_Production_Begin_Event"; arguments.push_back(type(notice.type)); break;
+        case Kind::production_cancelled: name = "Galactic_Production_Canceled_Event"; arguments.push_back(type(notice.type)); break;
+        case Kind::production_finished:
+            name = "Galactic_Production_End_Event";
+            if (notice.object) facts.push_back({notice.object, notice.object_owner, {}, notice.type});
+            arguments.push_back(notice.object ? object(notice.object) : type(notice.type));
+            break;
+        case Kind::starbase_changed: // a missing new type is no argument, a missing old one is nil
+            name = "Galactic_Starbase_Level_Change";
+            facts.front().killer = notice.killer;
+            arguments.push_back(notice.old_type ? type(notice.old_type) : lua::Value{});
+            if (notice.type) arguments.push_back(type(notice.type));
+            break;
+        case Kind::object_destroyed:
+            name = "Galactic_Unit_Destroyed_Event";
+            facts.push_back({notice.object, notice.object_owner, notice.killer, notice.type});
+            arguments = {object(notice.object), player(notice.killer)};
+            break;
+        case Kind::planet_changed:
+            name = "Galactic_Planet_Faction_Change";
+            arguments.push_back(player(notice.new_owner)); arguments.push_back(player(notice.old_owner));
+            break;
+        }
+        if (auto queued = submit_galactic_scoring_call(scripts->story_scheduler(), *story_scripts, std::move(name), std::move(arguments),
+                story_call_sequence, facts); !queued) return queued;
+    }
+    return core::Result<void>::success();
+}
+
 // WGEP-130/147: the assigned level reaches the story before the unlocks it causes. Not a UI notice.
-core::Result<void> GameSession::Impl::tech_assigned(galactic::PlayerId player, std::int64_t level) {
+core::Result<void> GameSession::Impl::tech_assigned(galactic::PlayerId player, std::int64_t level, std::int64_t previous) {
     if (!story_engine) return core::Result<void>::success();
+    if (const auto reward = replayed_reward()) {
+        if (!story_engine->started()) starting_tech.try_emplace(player, previous);
+        reward_notices[*reward].push_back({std::nullopt, player, level});
+        return core::Result<void>::success();
+    }
+    world().note_story_notice();
     galactic::story::EconomyNotice notice;
     notice.kind = galactic::story::Economy::tech_level; notice.value = level; notice.object_owner = player;
     return story_engine->notify(player, notice);
 }
 
+GameSession::Impl::StoryStepStart GameSession::Impl::story_step_start() {
+    StoryStepStart start;
+    world().mark_repeated_step(world().replaying_native_effects());
+    static_cast<void>(world().take_credit_changes()); // older than this step: already in the balances read here
+    if (!story_engine) return start;
+    const auto snapshot = world().snapshot();
+    if (story_engine->has_event_type("STORY_ACCUMULATE") && snapshot->player_economy())
+        for (const auto& row : snapshot->player_economy()->players) start.credits.emplace(row.player, row.credits);
+    if (story_engine->has_event_type("STORY_DESTROY_BASE") && snapshot->control())
+        for (const auto& row : snapshot->control()->planets)
+            if (row.starbase.level) start.starbases.emplace(row.planet, StoryStepStart::Starbase{row.starbase.owner, row.starbase.level});
+    return start;
+}
+
+GameSession::Impl::StoryStepChanges GameSession::Impl::take_story_step_changes(StoryStepStart& start) {
+    const auto accounts = world().take_credit_changes();
+    StoryStepChanges changed;
+    if (start.credits.empty() && start.starbases.empty()) return changed;
+    const auto snapshot = world().snapshot();
+    if (!start.starbases.empty() && snapshot->control())
+        for (const auto& row : snapshot->control()->planets) {
+            const auto before = start.starbases.find(row.planet);
+            if (before == start.starbases.end() || row.starbase.level) continue;
+            changed.lost_starbases.emplace_back(row.planet, before->second.owner);
+            start.starbases.erase(before);
+        }
+    if (!start.credits.empty() && snapshot->player_economy())
+        for (const auto& row : snapshot->player_economy()->players) {
+            const auto before = start.credits.find(row.player);
+            if (before == start.credits.end()) continue;
+            auto balance = std::exchange(before->second, row.credits);
+            if (const auto cut = accounts.cap_cuts.find(row.player); cut != accounts.cap_cuts.end()) // WGEP-126: a cap refresh tells nothing
+                if (const auto lowered = sim::math::subtract(balance, cut->second)) balance = lowered.value();
+            if (balance != row.credits || accounts.credited.contains(row.player))
+                changed.balances.emplace_back(row.player, row.credits.raw() / sim::math::Fixed::scale);
+        }
+    return changed;
+}
+
+// WST-34 / WGEP-53: a starbase whose level went from positive to zero in this step reaches every plot as STORY_DESTROY_BASE, with
+// the owner it had. WST-33 / WGEP-16/126: a player whose account changed in this step (or took an addition the cap swallowed)
+// hears its whole balance, without the fraction, as STORY_ACCUMULATE. Bases first, then credits, each in ascending id.
+// Like the technology notice these are not UI notices.
+core::Result<void> GameSession::Impl::tell_story_step_changes(const StoryStepChanges& changed) {
+    for (const auto& [planet, owner] : changed.lost_starbases) {
+        const auto name = story_planets.find(planet);
+        galactic::story::LossNotice lost;
+        lost.kind = galactic::story::Loss::destroy_base; lost.base = galactic::story::BaseKind::space;
+        lost.planet = name == story_planets.end() ? std::string{} : name->second;
+        lost.object_owner = owner;
+        if (auto told = story_engine->notify(std::nullopt, lost); !told) return told;
+    }
+    for (const auto& [player, whole] : changed.balances) {
+        galactic::story::EconomyNotice balance;
+        balance.kind = galactic::story::Economy::credits; balance.object_owner = player; balance.value = whole;
+        if (auto told = story_engine->notify(player, balance); !told) return told;
+    }
+    return core::Result<void>::success();
+}
+
+// One telling of the step's story service: `round` 0 before the events are evaluated, then one inside each reward that changed the
+// world (reward_telling with the reward's sequence) and one after each run of the rewards for what no reward told, so nothing waits
+// over a save. A replay applies the journaled effects of a step before its story service, so it cannot find out
+// again what was new at which moment: the live step journals each telling and the replay repeats it. True when a plot was told.
+core::Result<bool> GameSession::Impl::story_step_changes(StoryStepStart& start, const std::uint64_t round) {
+    using Told = core::Result<bool>;
+    auto changed = take_story_step_changes(start);
+    if (repeats_recording()) {
+        story_step_journal.erase(story_step_journal.begin(), story_step_journal.lower_bound({tick, 0}));
+        auto recorded = story_step_journal.extract({tick, round});
+        changed = recorded.empty() ? StoryStepChanges{} : std::move(recorded.mapped());
+    }
+    if (changed.lost_starbases.empty() && changed.balances.empty()) return Told::success(false);
+    if (!repeats_recording()) {
+        std::vector<std::uint8_t> payload;
+        const auto put = [&](const std::uint64_t value) {
+            for (unsigned shift = 0; shift < 64; shift += 8) payload.push_back(static_cast<std::uint8_t>(value >> shift));
+        };
+        put(tick); put(round); put(changed.lost_starbases.size());
+        for (const auto& [planet, owner] : changed.lost_starbases) { put(planet); put(owner); }
+        for (const auto& [player, whole] : changed.balances) { put(player); put(static_cast<std::uint64_t>(whole)); }
+        if (auto saved = world().append_native_effect(galactic::NativeEffectKind::story_changes, std::move(payload)); !saved)
+            return Told::failure(saved.error());
+    }
+    if (auto told = tell_story_step_changes(changed); !told) return Told::failure(told.error());
+    return Told::success(true);
+}
+
+// The replay owner of NativeEffectKind::story_changes: keeps the telling for the step's story service.
+core::Result<void> GameSession::Impl::replay_story_step_changes(const std::span<const std::uint8_t> payload) {
+    std::vector<std::uint64_t> words(payload.size() / 8);
+    for (std::size_t i = 0; i < words.size() * 8; ++i) words[i / 8] |= std::uint64_t{payload[i]} << (i % 8 * 8);
+    const auto id = [](const std::uint64_t word) { return word <= std::numeric_limits<galactic::PlayerId>::max(); };
+    if (payload.size() % 8 || words.size() < 5 || words.size() % 2 == 0 || words[2] > (words.size() - 3) / 2)
+        return fail<void>("invalid story changes journal");
+    StoryStepChanges changed;
+    for (std::size_t i = 3; i < words.size(); i += 2) {
+        const bool base = (i - 3) / 2 < words[2];
+        if (!id(words[base ? i + 1 : i])) return fail<void>("invalid story changes journal");
+        if (base) changed.lost_starbases.emplace_back(words[i], static_cast<galactic::PlayerId>(words[i + 1]));
+        else changed.balances.emplace_back(static_cast<galactic::PlayerId>(words[i]), static_cast<std::int64_t>(words[i + 1]));
+    }
+    if (!story_step_journal.emplace(std::pair{words[0], words[1]}, std::move(changed)).second)
+        return fail<void>("a story changes journal entry repeats");
+    return core::Result<void>::success();
+}
+
 // GFS-15: the plot story is serviced once the hosted AI/story work of a galaxy step is done, with the
 // mode time before the frame timer advances. The tech levels set up before the first service reach
 // the plots first (WGS-140: plots load before the authored forces, credits and tech).
-core::Result<void> GameSession::Impl::service_story() {
+core::Result<void> GameSession::Impl::service_story(StoryStepStart& start) {
     if (!story_engine) return core::Result<void>::success();
+    const struct StepScope {
+        StoryStepStart*& step;
+        StepScope(StoryStepStart*& slot, StoryStepStart& value) : step(slot) { step = &value; }
+        ~StepScope() { step = nullptr; }
+    } step_scope{story_step, start};
     auto begun = world().begin_native_output_phase();
     if (!begun) return core::Result<void>::failure(begun.error());
     auto output = std::move(begun).value();
@@ -1006,11 +1350,22 @@ core::Result<void> GameSession::Impl::service_story() {
     } exceptional{*output};
     const auto run = [&]() -> core::Result<void> {
         if (!story_engine->started()) {
+            // WGS-140, WST-31/33: the plots are loaded when the starting forces are placed: each placed fleet links to its orbit and
+            // each placement is a construction.
+            for (const auto& notice : std::exchange(story_start_notices, {}))
+                if (auto told = story_creation_notice(notice, std::nullopt); !told) return told;
             if (const auto& economy = world().snapshot()->player_economy())
-                for (const auto& row : economy->players)
-                    if (auto told = tech_assigned(row.player, row.current_tech); !told) return told;
+                for (const auto& row : economy->players) {
+                    // A replay has already repeated the rewards of this step: the plots start from the level before them.
+                    const auto before = starting_tech.find(row.player);
+                    const auto level = before == starting_tech.end() ? row.current_tech : before->second;
+                    if (auto told = tech_assigned(row.player, level, level); !told) return told;
+                }
+            starting_tech.clear();
             story_engine->mark_started();
         }
+        if (auto told = world().deliver_orbit_links(); !told) return told; // the links since the movement service, before the poll
+        if (auto told = story_step_changes(start, 0); !told) return core::Result<void>::failure(told.error()); // WST-33/34
         const auto& clock = world().clock();
         auto time = sim::math::Fixed::from_ratio(static_cast<std::int64_t>(clock.galactic_frame), galactic::galactic_frames_per_second);
         if (!time) return core::Result<void>::failure(time.error());
@@ -1019,7 +1374,13 @@ core::Result<void> GameSession::Impl::service_story() {
         // poll, so the events that wait for both the mission's flag and the screen can follow.
         if (std::exchange(pending_battle_end, false))
             if (auto told = story_notice({std::nullopt, galactic::story::TextNotice{galactic::story::Text::generic, "battle_end_closed", std::nullopt}}); !told) return told;
-        if (auto applied = apply_story_rewards(); !applied) return applied;
+        // WST-33: each reward told its own payment; what changed the accounts outside a reward is told here, and may trigger more.
+        for (std::uint64_t round = 1; round <= 64; ++round) {
+            if (auto applied = apply_story_rewards(); !applied) return applied;
+            auto told = story_step_changes(start, round);
+            if (!told) return core::Result<void>::failure(told.error());
+            if (!told.value()) break;
+        }
         release_ended_story_locks();
         return core::Result<void>::success();
     };
@@ -1070,25 +1431,17 @@ core::Result<void> GameSession::Impl::battle_story(galactic::PlanetId planet, Ba
 
 core::Result<void> GameSession::Impl::battle_notice(GalacticAiBattleKind kind, const ConflictRecord& conflict,
         const BattleResult* result, bool automatic) {
+    // The scripts' own record (GOL-17), with or without an AI. The same rule as record_galactic_ai_conflict: a conflict begins
+    // when its battle is entered, or when it is resolved without one.
+    const bool ground = conflict.layer == BattleLayer::land;
+    if (kind == GalacticAiBattleKind::entered || automatic) world().note_conflict_began(conflict.defender, conflict.invader, ground, tick);
+    if (kind == GalacticAiBattleKind::returned) world().note_conflict_ended(conflict.planet, ground, tick);
     if (!native_ai.battle) return core::Result<void>::success();
     const auto snapshot = world().snapshot();
     world().note_native_output_published();
-    // Owned copies, handed over at once: the AI runtime's own inbox decides when the AI applies them (at once on the reference
-    // schedule, at the next window start on the async one). This queue only keeps the notice alive across the call.
-    battle_inbox.push_back(OwnedGalacticAiBattleNotice{kind, tick, conflict, snapshot,
-        result ? std::optional<BattleResult>(*result) : std::nullopt, automatic});
-    return deliver_battle_inbox();
-}
-
-core::Result<void> GameSession::Impl::deliver_battle_inbox() {
-    // The queue is taken first: a failed delivery never leaves older notices behind to be applied twice.
-    auto notices = std::move(battle_inbox);
-    battle_inbox.clear();
-    for (const auto& item : notices) {
-        if (!native_ai.battle) break;
-        if (auto delivered = native_ai.battle(item.view()); !delivered) return delivered;
-    }
-    return core::Result<void>::success();
+    // Borrowed for the call only: the AI runtime copies the facts it needs, and its own inbox decides when the AI applies them
+    // (at once on the reference schedule, at the next window start on the async one).
+    return native_ai.battle(GalacticAiBattleNotice{kind, tick, conflict, *snapshot, result, automatic});
 }
 
 core::Result<std::string> GameSession::Impl::native_hash() const {
@@ -1125,11 +1478,11 @@ core::Result<std::string> GameSession::Impl::native_hash() const {
             put(events, event.producer.value, 8); put(events, event.subject, 8); put(events, event.sequence, 8);
             put(events, event.value, 8); put(events, static_cast<std::uint64_t>(event.reason), 8);
         }
-        std::ofstream trace(oracle_path, std::ios::app);
+        std::ostringstream trace;
         trace << *native_oracle_session << ',' << tick << ',' << world().completed_tick() << ',' << full.value() << ',' << world().state_sha256()
             << ',' << (goals == captured.value().components.end() ? std::string{} : core::sha256_hex(goals->second))
-            << ',' << core::sha256_hex(events) << ',' << digest.value() << '\n';
-        if (!trace) return fail<std::string>("native oracle trace could not be written");
+            << ',' << core::sha256_hex(events) << ',' << digest.value();
+        if (!core::append_trace_line(oracle_path, trace.str())) return fail<std::string>("native oracle trace could not be written");
     }
     return digest;
 }
@@ -1660,8 +2013,9 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
         // Bounded action commit reuses canonical loss cleanup; never an idle/tick scan.
         // WGP-98: the defeated hero is credited to its recorded killer.
         const std::array killers{galactic::BattleKiller{defeat.id, defeat.killer}};
-        return owner->world().apply_battle_losses(removed, defeat.killer ? std::span<const galactic::BattleKiller>(killers)
-            : std::span<const galactic::BattleKiller>());
+        const auto blows = defeat.killer ? std::span<const galactic::BattleKiller>(killers) : std::span<const galactic::BattleKiller>();
+        return defeat.takes_emptied_transport ? owner->world().apply_battle_return_losses(removed, blows)
+            : owner->world().apply_battle_losses(removed, blows);
     };
     impl_->world().set_ability_consumption_handler([owner = impl_.get(), consume_hero](const galactic::HeroDefeat& defeat) {
         return consume_hero(owner, defeat, nullptr);
@@ -1762,25 +2116,18 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
             mission.state == galactic::CorruptionMissionState::succeeded ? galactic::story::Corruption::complete : galactic::story::Corruption::failed,
             name == owner->story_planets.end() ? std::string{} : name->second, corruption_name(mission.choice.type)}, 0, 0, mission.planet});
     });
-    // WGCH-108: successful ground spy insertion notifies story before consumption.
+    // WGCH-103/108/190: a successful spy, credit siphon or corruption removal tells the story before the hero is consumed.
     impl_->world().set_ground_ability_story_handler([owner = impl_.get()](galactic::PlayerId player, galactic::PlanetId planet,
-        const std::string& hero, bool hero_source) -> core::Result<void> {
-        const auto name = owner->story_planets.find(planet);
-        galactic::story::TravelNotice notice; notice.kind = galactic::story::Travel::land;
-        notice.planet = name == owner->story_planets.end() ? std::string{} : name->second;
-        notice.fleet.owner = player; notice.fleet.types = {hero};
-        if (hero_source) { notice.fleet.heroes = {hero}; notice.hero = hero; }
-        // WST-31: land-on first, then deploy for an authored named/generic hero.
-        if (const auto told = owner->story_notice({player, notice, 0, 0, planet}); !told) return told;
-        if (!hero_source) return core::Result<void>::success();
-        notice.kind = galactic::story::Travel::deploy_hero;
-        return owner->story_notice({player, std::move(notice), 0, 0, planet});
-    });
+        const std::string& hero) -> core::Result<void> { return owner->story_hero_landed(player, planet, hero); });
     // WGCH-140: announce destruction before cleanup or flag writes.
     // WGCH-94: the scoring script's Galactic_Neutralized_Event, in the next story service like its other calls.
     impl_->world().set_neutralization_handler([owner = impl_.get()](galactic::TypeId victim, galactic::PlayerId neutralizer,
             galactic::TypeId neutralizer_type) -> core::Result<void> {
         return owner->call_scoring_neutralized(victim, neutralizer, neutralizer_type);
+    });
+    // WGEP-132: a native reconstruction restores the script with the calls it had, so nothing is told again.
+    impl_->world().set_scoring_notice_handler([owner = impl_.get()](const galactic::GalacticSession::ScoringNotice& notice) {
+        if (owner->has_scoring_script() && !owner->reconstructing_native_notices) owner->scoring_notices.push_back(notice);
     });
     impl_->world().set_planet_ruins_story_handler([owner = impl_.get()](galactic::PlanetId planet) -> core::Result<void> {
         const auto name = owner->story_planets.find(planet);
@@ -1791,7 +2138,7 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
     });
     impl_->world().set_technology_notice_handler([owner = impl_.get()](const auto& notice) -> core::Result<void> {
         if (notice.kind == galactic::GalacticSession::TechnologyNotice::Kind::assigned)
-            if (auto told = owner->tech_assigned(notice.player, notice.tech); !told) return told;
+            if (auto told = owner->tech_assigned(notice.player, notice.tech, notice.previous); !told) return told;
         if (owner->technology_handler) {
             owner->world().note_native_output_published();
             return owner->technology_handler(notice);
@@ -1874,6 +2221,10 @@ core::Result<void> GameSession::finish_native_reconstruction(const sim::Partitio
     return core::Result<void>::success();
 }
 bool GameSession::native_ai_installed() const noexcept { return impl_->native_ai.state && impl_->native_ai.controllers_installed; }
+void GameSession::settle_scripts() noexcept {
+    // A failure only concerns the session that is being thrown away.
+    try { if (impl_ && impl_->scripts) static_cast<void>(impl_->scripts->settle_ai()); } catch (...) {}
+}
 core::Result<GalacticAiSave> GameSession::save_galactic_ai() const {
     if (impl_->failure) return core::Result<GalacticAiSave>::failure(*impl_->failure);
     GalacticAiSave save{impl_->tick, impl_->world().clock().galactic_frame, {}};
@@ -1940,6 +2291,29 @@ void GameSession::bind_story_scripts(std::shared_ptr<const GalacticStoryScripts>
 authoritative::ScriptedGalacticSession* GameSession::galactic_scripts() noexcept {
     return impl_->scripts ? &*impl_->scripts : nullptr;
 }
+core::Result<std::optional<authoritative::ScriptAnswers>> GameSession::ask_scoring_script(
+    const galactic::PlayerId player, const std::span<const std::string_view> controls) const {
+    using Answers = core::Result<std::optional<authoritative::ScriptAnswers>>;
+    auto& impl = *impl_;
+    if (!impl.has_scoring_script()) return Answers::success({});
+    auto& scripts = impl.scripts->story_scheduler();
+    const auto instance = impl.story_scripts->scoring_instance();
+    const auto running = scripts.instances();
+    if (!std::binary_search(running.begin(), running.end(), instance)) return Answers::success({});
+    namespace lua = authoritative;
+    const auto handle = [](const galactic::PlayerId id) { return lua::Value{lua::Handle{script::foc::handle_player, id}}; };
+    // No producer tells the resident script of a quit (WGP-180), so the question brings the recorded ones along.
+    std::vector<lua::ScriptQuestion> questions;
+    for (const auto quitter : impl.world().score_ledger().quits) questions.push_back({"Player_Quit_Event", {handle(quitter)}});
+    const auto quits = questions.size();
+    for (const auto control : controls)
+        questions.push_back({"Get_Game_Stat_For_Control_ID", {handle(player), lua::Value::text(std::string(control)), lua::Value{false}}});
+    auto asked = scripts.ask(instance, questions);
+    if (!asked) return Answers::failure(asked.error());
+    auto answers = std::move(asked).value();
+    answers.values.erase(answers.values.begin(), answers.values.begin() + static_cast<std::ptrdiff_t>(quits));
+    return Answers::success(std::move(answers));
+}
 core::Result<std::optional<authoritative::GalacticScriptSave>> GameSession::save_galactic_scripts() const {
     using Save = std::optional<authoritative::GalacticScriptSave>;
     if (impl_->failure) return core::Result<Save>::failure(*impl_->failure);
@@ -1984,6 +2358,10 @@ std::vector<GameStoryNotice> GameTick::observer_story_notices(galactic::PlayerId
 }
 void GameSession::set_movement_access_provider(galactic::GalacticSession::MovementAccessProvider provider) { impl_->world().set_movement_access_provider(std::move(provider)); }
 void GameSession::set_entry_resolver(EntryResolver resolver) { if (impl_->assembling_layers()) impl_->layer(BattleLayer::space).services.entry = std::move(resolver); }
+void GameSession::set_manual_ability_players(std::vector<sim::galactic::PlayerId> players) {
+    impl_->manual_ability_players = std::move(players);
+}
+const std::vector<sim::galactic::PlayerId>& GameSession::manual_ability_players() const noexcept { return impl_->manual_ability_players; }
 void GameSession::set_result_applier(ResultApplier applier) {
     if (!impl_->assembling_layers()) return;
     auto& target = impl_->layer(BattleLayer::space).services.apply;
@@ -2409,6 +2787,9 @@ core::Result<void> GameSession::apply_handoff_starting_tech(const std::int64_t l
     }
     return core::Result<void>::success();
 }
+void GameSession::set_story_start(std::vector<galactic::GalacticSession::StoryCreationNotice> notices) {
+    impl_->story_start_notices = std::move(notices);
+}
 core::Result<void> GameSession::install_story(galactic::story::Config config, std::vector<galactic::story::PlotRecord> plots,
     std::vector<galactic::story::SubPlotDef> subplots, std::vector<std::string> notes) {
     if (impl_->failure || impl_->story_engine || impl_->tick != 0)
@@ -2418,98 +2799,34 @@ core::Result<void> GameSession::install_story(galactic::story::Config config, st
     auto engine = galactic::story::Engine::create(config, std::move(plots), std::move(subplots));
     if (!engine) return core::Result<void>::failure(engine.error());
     impl_->story_engine.emplace(std::move(engine).value());
-    // WST-31: jump arrivals and bounces reach the plots as STORY_ENTER / STORY_FLEET_BOUNCED, already in a fixed order;
-    // an arrival also reaches them once per hero in the fleet or its transports as STORY_MOVE (heroes in ascending type id).
-    // The world hook is installed only when a plot holds such an event, so a game without them pays nothing per arrival and
+    // WST-31: orbit links and bounces reach the plots as STORY_ENTER / STORY_FLEET_BOUNCED, already in a fixed order;
+    // a link also reaches them once per hero in the fleet or its transports as STORY_MOVE (heroes in ascending type id).
+    // The world hook is installed only when a plot holds such an event, so a game without them pays nothing per link and
     // publishes no notice for it.
     const auto& installed = *impl_->story_engine;
+    impl_->world().set_native_effect_replayer(galactic::NativeEffectKind::story_changes,
+        [owner = impl_.get()](galactic::GalacticSession&, const galactic::NativeEffect& effect, const sim::PartitionExecutor&) {
+            return owner->replay_story_step_changes(effect.payload);
+        });
     if (installed.has_event_type("STORY_ENTER") || installed.has_event_type("STORY_MOVE") || installed.has_event_type("STORY_FLEET_BOUNCED")
         || installed.has_event_type("STORY_INVASION_BOUNCED"))
-        impl_->world().set_fleet_story_handler([owner = impl_.get()](const galactic::GalacticSession::FleetStoryNotice& arrival) -> core::Result<void> {
-            const auto name = owner->story_planets.find(arrival.planet);
-            galactic::story::TravelNotice notice;
-            notice.kind = arrival.kind == galactic::GalacticSession::FleetStoryNotice::Kind::arrived
-                ? galactic::story::Travel::enter : galactic::story::Travel::fleet_bounced;
-            notice.planet = name == owner->story_planets.end() ? std::string{} : name->second;
-            notice.fleet.owner = arrival.owner; notice.fleet.stealth = arrival.stealth; notice.fleet.direct_members = arrival.direct_members;
-            if (arrival.cyclic) { // reported once, with the next step's diagnostics
-                std::string text = "a fleet's contents form a containment cycle (malformed data); the story saw each object once";
-                if (owner->story_reported.insert(text).second) owner->story_notes.push_back(std::move(text));
-            }
-            for (const auto type : arrival.types)
-                if (const auto known = owner->story_types.find(type); known != owner->story_types.end()) notice.fleet.types.push_back(known->second);
-            if (notice.kind != galactic::story::Travel::enter) return owner->story_notice({std::nullopt, std::move(notice), 0, 0, arrival.planet});
-            auto done = owner->story_notice({std::nullopt, notice, 0, 0, arrival.planet});
-            if (!done) return done;
-            std::vector<std::string> heroes; // STORY_MOVE: once per hero type; arrival.types is sorted and unique, so ascending id
-            for (const auto type : arrival.types) {
-                if (owner->story_heroes.count(type) == 0) continue;
-                if (const auto known = owner->story_types.find(type); known != owner->story_types.end()) heroes.push_back(known->second);
-            }
-            for (auto& moved : galactic::story::hero_moves(notice, heroes))
-                if (done = owner->story_notice({std::nullopt, std::move(moved), 0, 0, arrival.planet}); !done) return done;
-            return done;
+        impl_->world().set_fleet_story_handler([owner = impl_.get()](const galactic::GalacticSession::FleetStoryNotice& link) {
+            return owner->story_fleet_notice(link, std::nullopt);
         });
-    // WST-118: a landing order asks the plots first, in the original's order: for each landing transport, whether an armed
-    // LINK_TACTICAL deploy or land-on event takes the landing over (for the type it represents, and the deploy events for
-    // each type it carries), then the transport is reported as landed (STORY_LAND_ON with its fleet, STORY_DEPLOY for the
-    // named hero it represents and each named hero it carries). When no transport was taken over, the planet alone is asked:
-    // a match refuses the invasion (STORY_INVASION_BOUNCED). Installed only when a plot holds such an event.
+    // WST-118: a landing order asks the plots first (story_landing). Installed only when a plot holds such an event.
     if (installed.has_event_type("STORY_LAND_ON") || installed.has_event_type("STORY_DEPLOY") || installed.has_event_type("STORY_INVASION_BOUNCED"))
-        impl_->world().set_landing_story_handler([owner = impl_.get()](const galactic::GalacticSession::LandingStoryNotice& landing) -> core::Result<bool> {
-            namespace st = galactic::story;
-            const auto at = owner->story_planets.find(landing.planet);
-            if (at == owner->story_planets.end() || !owner->story_engine) return core::Result<bool>::success(false);
-            const auto& planet = at->second;
-            const auto& engine = *owner->story_engine;
-            const auto name_of = [&](const galactic::TypeId type) {
-                const auto known = owner->story_types.find(type);
-                return known == owner->story_types.end() ? std::string{} : known->second;
-            };
-            st::Fleet fleet;
-            fleet.owner = landing.owner; fleet.direct_members = landing.direct_members;
-            for (const auto type : landing.fleet_types) if (auto name = name_of(type); !name.empty()) fleet.types.push_back(std::move(name));
-            const auto send = [&](const st::Travel kind, std::optional<std::string> hero) {
-                return owner->story_notice({std::nullopt, st::TravelNotice{kind, planet, fleet, std::move(hero)}, 0, 0, landing.planet});
-            };
-            bool taken = false;
-            for (const auto& transport : landing.transports) {
-                const auto represented = name_of(transport.represented);
-                const bool named = owner->story_heroes.count(transport.represented) != 0;
-                if (engine.landing_blocked(planet, represented, !named)) taken = true;
-                for (const auto type : transport.carried)
-                    if (const auto name = name_of(type); !name.empty() && engine.landing_blocked(planet, name, false)) taken = true;
-                if (auto told = send(st::Travel::land, std::nullopt); !told) return core::Result<bool>::failure(told.error());
-                if (named && !represented.empty())
-                    if (auto told = send(st::Travel::deploy_hero, represented); !told) return core::Result<bool>::failure(told.error());
-                for (const auto type : transport.carried) {
-                    if (owner->story_heroes.count(type) == 0) continue;
-                    if (auto told = send(st::Travel::deploy_hero, name_of(type)); !told) return core::Result<bool>::failure(told.error());
-                }
-            }
-            if (!taken && engine.landing_blocked(planet, std::nullopt, true)) {
-                if (auto told = send(st::Travel::invasion_bounced, std::nullopt); !told) return core::Result<bool>::failure(told.error());
-                return core::Result<bool>::success(true);
-            }
-            return core::Result<bool>::success(taken);
+        impl_->world().set_landing_story_handler([owner = impl_.get()](const galactic::GalacticSession::LandingStoryNotice& landing) {
+            return owner->story_landing(landing);
         });
-    // WST-33 / RGC-91: a completed build or a scripted creation reaches the plots as STORY_CONSTRUCT and, for a starbase, as
-    // STORY_CONSTRUCT_LEVEL (both to every plot; the owner filter reads the planet's owner). Installed only when a plot
-    // holds such an event.
+    // WST-33 / RGC-91: a completed build, a scripted creation, a reward's unit or a starting force reaches the plots as
+    // STORY_CONSTRUCT and, for a starbase, as STORY_CONSTRUCT_LEVEL (both to every plot; the owner filter reads the planet's
+    // owner). Installed only when a plot holds such an event.
     if (installed.has_event_type("STORY_CONSTRUCT") || installed.has_event_type("STORY_CONSTRUCT_LEVEL"))
-        impl_->world().set_construct_story_handler([owner = impl_.get()](const galactic::GalacticSession::ConstructStoryNotice& built) -> core::Result<void> {
-            const auto name = owner->story_planets.find(built.planet);
-            const auto type = owner->story_types.find(built.type);
-            galactic::story::EconomyNotice notice;
-            const bool level = built.kind == galactic::GalacticSession::ConstructStoryNotice::Kind::base_level;
-            notice.kind = level ? galactic::story::Economy::construct_level : galactic::story::Economy::construct;
-            notice.value = level ? built.level : 1;
-            notice.type = type == owner->story_types.end() ? std::string{} : type->second;
-            notice.planet = name == owner->story_planets.end() ? std::string{} : name->second;
-            notice.base = built.space ? galactic::story::BaseKind::space : galactic::story::BaseKind::ground;
-            notice.object_owner = built.owner;
-            return owner->story_notice({std::nullopt, std::move(notice), 0, 0, built.planet});
+        impl_->world().set_construct_story_handler([owner = impl_.get()](const galactic::GalacticSession::ConstructStoryNotice& built) {
+            return owner->story_construct_notice(built);
         });
+    // The start's orbit links; bind_story_rewards, which knows the campaign's plan, replaces them with the whole placement.
+    for (auto& made : impl_->world().story_creations()) if (made.link) impl_->story_start_notices.push_back(std::move(*made.link));
     // WST-34: a battle loss reaches the plots as STORY_DESTROY once for the type and once more for the original type
     // when they differ (every plot, the owner filter decides); WST-35: a lost named hero also reaches them as
     // STORY_DEFEAT_HERO; WST-34: a lost hero or selectable object then reaches them as STORY_TACTICAL_DESTROY, again for
@@ -2536,15 +2853,31 @@ core::Result<void> GameSession::install_story(galactic::story::Config config, st
         });
     // WST-111/113: the black-market and sabotage moments reach every plot: the menus opening as STORY_GENERIC
     // ("open_black_market_menu", "open_galactic_sabotage_menu"), a purchase as STORY_BUY_BLACK_MARKET (the item's name) and a
-    // sabotaged structure as STORY_GALACTIC_SABOTAGE (its type). Installed only when a plot holds one of those events.
-    if (installed.has_event_type("STORY_GENERIC") || installed.has_event_type("STORY_BUY_BLACK_MARKET")
-        || installed.has_event_type("STORY_GALACTIC_SABOTAGE"))
-        impl_->world().set_ability_story_handler([owner = impl_.get()](const galactic::GalacticSession::AbilityStoryNotice& moment) -> core::Result<void> {
+    // sabotaged structure as STORY_GALACTIC_SABOTAGE (its type). Installed only when a plot holds one of those events, or one
+    // that hears a hero action land (WGCH-134); with only the latter the other moments stay untold.
+    const bool ability_texts = installed.has_event_type("STORY_GENERIC") || installed.has_event_type("STORY_BUY_BLACK_MARKET")
+        || installed.has_event_type("STORY_GALACTIC_SABOTAGE");
+    if (ability_texts || installed.has_event_type("STORY_LAND_ON") || installed.has_event_type("STORY_DEPLOY"))
+        impl_->world().set_ability_story_handler([owner = impl_.get(), ability_texts](
+            const galactic::GalacticSession::AbilityStoryNotice& moment) -> core::Result<void> {
             using Kind = galactic::GalacticSession::AbilityStoryNotice::Kind;
+            if (!ability_texts && moment.kind != Kind::hero_neutralized && moment.kind != Kind::hero_landed) return core::Result<void>::success();
             galactic::story::TextNotice notice;
             switch (moment.kind) {
             case Kind::black_market_opened: notice = {galactic::story::Text::generic, "open_black_market_menu", std::nullopt}; break;
             case Kind::sabotage_opened: notice = {galactic::story::Text::generic, "open_galactic_sabotage_menu", std::nullopt}; break;
+            case Kind::hero_landed:
+            case Kind::hero_neutralized: {
+                // WGCH-134: every plot hears the hero land (land-on names no fleet, then deploy with its type); after a neutralization
+                // the name follows (WST-84).
+                const auto hero = owner->story_types.find(static_cast<galactic::TypeId>(moment.subject));
+                if (owner->story_planets.contains(moment.planet))
+                    if (auto told = owner->story_hero_landed(moment.player, moment.planet,
+                            hero == owner->story_types.end() ? std::string{} : hero->second); !told) return told;
+                if (!ability_texts || moment.kind == Kind::hero_landed) return core::Result<void>::success();
+                notice = {galactic::story::Text::generic, "hero_neutralized", std::nullopt};
+                break;
+            }
             case Kind::black_market_bought:
                 if (moment.subject == 0 || moment.subject > owner->story_market_items.size()) return core::Result<void>::success();
                 notice = {galactic::story::Text::black_market, owner->story_market_items[moment.subject - 1], std::nullopt};
@@ -2578,6 +2911,12 @@ const galactic::story::GoalsState* GameSession::story_goals(const galactic::stor
 const std::set<galactic::TypeId>& GameSession::story_heroes() const noexcept { return impl_->story_heroes; }
 const galactic::story::Engine* GameSession::story_engine() const noexcept {
     return impl_->story_engine ? &*impl_->story_engine : nullptr;
+}
+bool GameSession::fog_switched_off() const noexcept {
+    // The battle takes its plot's reward a tick later, and a load can leave it without fog after the switch is on again.
+    if (impl_->child && impl_->child_story)
+        if (const auto& own = impl_->child_story->engine().state().fog_off) return *own;
+    return impl_->story_engine && impl_->story_engine->state().fog_off.value_or(false);
 }
 const galactic::story::SpeechQueue* GameSession::battle_story_speech() const noexcept {
     return impl_->child && impl_->child_story ? &impl_->child_story->engine().speech() : nullptr;
@@ -2657,7 +2996,12 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
         link->bind(impl_->story_engine->definitions(), std::make_unique<StoryScriptSink>(*impl_->story_engine, story_plot_applier(),
             [impl = impl_.get()] { impl->world().note_native_output_published(); }, std::weak_ptr<const bool>(impl_->story_plot_alive)));
     else link->bind({}, std::make_unique<NoStoryPlotSink>());
+    link->set_repeated_invasion([impl = impl_.get()](const auto planet, const auto transports) {
+        return impl->repeat_script_landing(planet, transports);
+    });
     impl_->scripts->set_story_command_committer([link, impl = impl_.get()](script::authoritative::ServiceReport& report) {
+        // WST-57: a replayed landing of an earlier frontier has had every service that could order it.
+        if (auto told = impl->tell_script_landings(false); !told) return told;
         // A story script thread that ended in an error releases the control locks its plot set (the plot's own lock
         // list is local presentation state; the failure list is deterministic, in ascending instance order).
         if (!report.thread_failures.empty() && impl->story_scripts)
@@ -2666,7 +3010,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
         // request kind for one component of one issuer in this report supersedes an earlier one (the last value wins, the first
         // appearance keeps its place), so a script that repeats a request adds no rows; the plots of an issuer and the owners of
         // a plot are looked up once per report, not once per request.
-        if (impl->story_scripts && impl->story_engine && !impl->world().replaying_native_effects()) {
+        if (impl->story_scripts && impl->story_engine && !impl->repeats_recording()) {
             struct GuiRequest { std::uint64_t issuer{}; std::string name; std::vector<std::string> parameters; };
             std::vector<GuiRequest> requests;
             std::unordered_map<std::string, std::size_t> latest; // issuer + coalescing key -> index in `requests`
@@ -2716,7 +3060,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             }
         }
         // WGUI-115: script advisor messages, for every player's HUD. Presentation only.
-        if (!impl->world().replaying_native_effects()) {
+        if (!impl->repeats_recording()) {
             for (const auto& command : report.presentation) {
                 if (command.verb != verb_game_message || command.arguments.size() != 1) continue;
                 if (const auto* key = std::get_if<std::string>(&command.arguments[0].data))
@@ -2725,7 +3069,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             }
         }
         // GOL-21: script particle objects, for every player to see. Presentation only.
-        if (!impl->world().replaying_native_effects()) {
+        if (!impl->repeats_recording()) {
             std::optional<std::uint64_t> frame;
             for (const auto& command : report.presentation) {
                 if (command.verb != verb_particle_attach || command.arguments.size() != 2) continue;
@@ -2737,7 +3081,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             }
         }
         // docs/ui/tray-lua-api.md: EawrTray requests, in call order, for the player each one names. Presentation only.
-        if (!impl->world().replaying_native_effects())
+        if (!impl->repeats_recording())
             publish_story_tray_requests(report.presentation, impl->story_presentation);
         // legacy #6634: Letter_Box_In / Letter_Box_Out become a local presentation request for the calling plot's owner (the
         // viewer draws the bands). Unhashed, unsaved and not made in a replay, like the other story HUD requests; the commands
@@ -2748,7 +3092,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                 // other two as list moves of their own). A replay carries them in the native journal, so a replayed script applies nothing.
                 const auto& args = command.arguments;
                 const auto text = [&](std::size_t at) { const auto* value = at < args.size() ? std::get_if<std::string>(&args[at].data) : nullptr; return value ? *value : std::string{}; };
-                if (args.size() != 4 || impl->world().replaying_native_effects()) return true;
+                if (args.size() != 4 || impl->repeats_recording()) return true;
                 galactic::story::Triggered record;
                 record.event = "SCRIPT_" + text(0);
                 record.reward_type = text(0);
@@ -2769,7 +3113,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             }
             if (command.verb == verb_stop_all_music || command.verb == verb_resume_mode_music) {
                 const char* call = command.verb == verb_stop_all_music ? "STOP_ALL_MUSIC" : "RESUME_MODE_BASED_MUSIC";
-                if (!impl->world().replaying_native_effects())
+                if (!impl->repeats_recording())
                     for (const auto& seat : impl->world().snapshot()->seats())
                         if (seat.kind == galactic::SeatKind::human && seat.active)
                             impl->story_presentation.push_back({seat.player,
@@ -2779,7 +3123,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             if (command.verb != verb_letter_box) return false;
             const auto* direction = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
             const auto* seconds = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
-            if (!direction || !seconds || !impl->story_scripts || !impl->story_engine || impl->world().replaying_native_effects()) return true;
+            if (!direction || !seconds || !impl->story_scripts || !impl->story_engine || impl->repeats_recording()) return true;
             const std::uint64_t issuer[]{command.issuer};
             for (const auto& plot : impl->story_scripts->subplots_of(issuer))
                 for (const auto& definition : impl->story_engine->definitions())
@@ -2788,7 +3132,9 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                             galactic::story::Consumer::camera, *direction == "in" ? "LETTER_BOX_IN" : "LETTER_BOX_OUT", {*seconds}}});
             return true;
         });
-        return link->commit(report);
+        auto committed = link->commit(report);
+        impl->world().drop_reserved_journal_entries(); // every order of this service has written its entry
+        return committed;
     });
     return core::Result<void>::success();
 }

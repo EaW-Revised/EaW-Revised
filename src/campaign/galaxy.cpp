@@ -48,8 +48,12 @@ core::Result<GalaxyModel> build_campaign_galaxy(const data::galactic::GalacticDa
     };
     std::map<std::string, sim::galactic::PlanetId> ids;
     std::set<std::string> duplicate_endpoints;
+    // The first planet of a name wins, as in GalacticData::planet; a scan per name is quadratic for a long list (#12702).
+    std::map<std::string, const data::galactic::Planet*> authored;
+    for (const auto& planet : data.planets) authored.try_emplace(key(planet.name), &planet);
     for (const auto& name : campaign.planets) {
-        const auto* planet = data.planet(name);
+        const auto found = authored.find(key(name));
+        const auto* planet = found == authored.end() ? nullptr : found->second;
         if (data.galaxy_art_object(name) || (planet && !planet->has_planetary_behavior()))
             return invalid(campaign, "non-conquerable galaxy art object listed as a planet: " + name);
         if (!planet || !planet->galactic_position) return invalid(campaign, "missing Galactic_Position for " + name);
@@ -71,7 +75,7 @@ core::Result<GalaxyModel> build_campaign_galaxy(const data::galactic::GalacticDa
             continue;
         }
         // WGS-182/183: no link without both live endpoint types; an endpoint that is no planet type is never live.
-        if (!data.planet(route->point_a) || !data.planet(route->point_b)) {
+        if (!authored.contains(key(route->point_a)) || !authored.contains(key(route->point_b))) {
             warn("campaign_route_unknown_endpoint", "skipped route " + name + ": an endpoint is not a planet type");
             continue;
         }

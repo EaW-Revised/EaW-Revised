@@ -36,8 +36,9 @@ records what the engine runs today and the decisions it makes while rules are op
     below the current level (unverified). The faction names the first active player of that faction.
   - Supported tech level, a project decision (legacy EAWR-10793): 5, or the highest level the agreed setup gives any player where that is
     more. Either tech reward, a script's `Set_Tech_Level` and the console `tech` cheat are declined past it, never ending the
-    session. The original only asserts 0..5 (debug build) and clamps a level to the player's maximum.
-  - `CREDITS` (amount): a whole-number windfall with multiplier one.
+    session. The original only asserts 0..5 (debug build) and clamps a level to the player's maximum. The cheat leaves a lower
+    maximum as it is and clamps to it (WGEP-42); only the story reward raises it.
+  - `CREDITS` (amount): a windfall with multiplier one. The amount is read as a float, so a fraction is paid (LSA-48).
   - `GIVE_BLACK_MARKET` (item name, WGEP-139): the first registered black-market item of that name joins the owning player's
     unlock list, deduplicated. It debits nothing, queues no production, despawns no buyer and sends no purchase feedback; the
     next market preparation shows the item as owned. An unregistered name, an unknown player or an open native barrier declines.
@@ -97,9 +98,17 @@ records what the engine runs today and the decisions it makes while rules are op
   not affected yet. A battle plot's locks return to the campaign's list with its flags when the battle ends (the original keeps
   the list on the player; no reset between modes was found in the debug build, inferred).
 - **Retreat (WST-43).** `DISABLE_RETREAT` (faction, flag) from a galactic plot keeps that faction's player on a saved list;
-  every battle created while it is listed refuses its retreat (the in-battle countdown; the pending-battle prompt is not
-  asked, as in the original's retreat coordinators). A battle's own plot changes only that battle; in the original its change
-  stays after the battle.
+  the battle takes the list when it is created and refuses that player's retreat (the in-battle countdown; the pending-battle
+  prompt is not asked, as in the original's retreat coordinators). Every campaign battle that loads, in space or on land, first
+  empties the list, as the original does; then the plots hear the battle start (`STORY_SPACE_TACTICAL`), and a block they set on
+  that holds in it. A battle's own plot changes only that battle; the original's list keeps the change until the next battle
+  loads, but nothing outside a battle reads it.
+- **Reinforcement and fog switches (WST-42, WST-43).** `DISABLE_REINFORCEMENTS` (flag, optional faction) and `ENABLE_FOW` (flag)
+  from a galactic or a battle plot stay in the saved story state until a plot changes them, as in the original. Every battle
+  created meanwhile starts with its players' blocks, and a space battle with the fog switch as it stands; a land battle that
+  loads turns the fog on again, and so does a player's load from the menu: the original keeps the fog switch out of its save. A
+  load by a running game that has the fog off keeps it off. A battle's own plot also changes its running battle, and hands both back when the battle ends.
+  Seam: the fog switch does not change what the galaxy map itself shows.
 - **Story pause (WST-49).** `PAUSE_GALACTIC` adds one level to the galaxy's pause counter and `UNPAUSE_GALACTIC` removes one, as
   the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
   button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
@@ -112,8 +121,10 @@ records what the engine runs today and the decisions it makes while rules are op
 - **Not applied, declined by name.** `SET_HEALTH`,
   `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, the
   victory movie, other camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
-  with `refused: this reward type has no live owner yet`. A save taken while a tactical child is active keeps rewards queued
-  in the engine only in memory (they are not saved); the stock plots queue none then.
+  with `refused: this reward type has no live owner yet`.
+- **Waiting rewards.** A step without a story service (a battle holds the galaxy, or returns) leaves the rewards and script calls of
+  its triggers to the next service. A save taken then keeps them, with their order (`story::Waiting`), as a tail of the campaign owner
+  blob that is absent when nothing waits; the digest does not cover it.
 - **State.** The triggered state, the clocks and the flag table are saved in the campaign owner blob and are part of the session
   digest (see [checkpoint format](checkpoint-format.md)). Sessions without plots hash as before.
 
@@ -148,6 +159,14 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   new lines in its speech FIFO with their ids, stops all speech when the kill count changes, and reports each story line that
   finishes, cannot start or has no speech event; a viewer without audio reports each line at once, except while paused.
   The headless tool reports the front line at each sample boundary.
+
+## Full-screen movies (WST-39, WST-73)
+
+`START_MOVIE` works like a speech line. The session stores the reward's trigger number in the story state (`Engine::start_movie`,
+`State::movie`), asks the presentation for the movie, and the end comes back as `StoryMovieDone{movie}` (session opcode 71): at its
+tick `STORY_MOVIE_DONE` goes to every plot if the story still waits for that movie. The request says whether the movie holds the
+galaxy; one that the triggers of a movie's end started does not. `LiveGameSession` does the holding and, for a host that plays no
+movies, reports the end itself for the next step. A game without a human seat ends its movies in `GameSession`.
 
 ## Story missions (WST-45, WST-50, WST-51, WST-55, WST-115, WST-116)
 
@@ -204,7 +223,7 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
 - **Story battles in the viewer.** A campaign battle's feed carries the battle scripts' letterbox, story camera and fade,
   control lock and presentation calls as a skirmish battle's does, so a story mission's cinematic plays. The text and
   objective rewards become the same objective and screen-text events the galactic HUD reads (objectives numbered by a
-  battle-local objective list), drawn by a battle overlay (`BattleStoryText`, placeholder chrome like the galactic one).
+  battle-local objective list), drawn by a battle overlay (`BattleStoryText`, the same objective panel as the galactic one, WGP-209..212).
 - **What the battle host gives story scripts.** The map's hint objects (BHR-01, battle-hint-radar-lua.md), where
   `Teleport_And_Face` to a marker goes to its point and takes its facing; the
   passengers the battle's transports carry (a hero company's member such as Tyber Zann), whose parent object is their
@@ -238,22 +257,42 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   `STORY_DESTROY` and `STORY_DESTROY_BASE` run from the typed notices (WST-32/34/35). Their running counts are sparse
   `State::counters` rows, kept only until the event fires or resets; they are an ordinary field of the saved story state and
   its digest (campaign owner format 8). The owner filters are
-  relative to the sub-plot's owner through `Config::relations`. Open points are WST-U16. Two seams remain: the session
-  emits no starbase-loss notice, so `STORY_DESTROY_BASE` is listed in `Engine::unavailable()` as "cannot
-  fire"; and the fleet-content filter of the battle events needs per-side ship classes the session does not supply, so an event that
+  relative to the sub-plot's owner through `Config::relations`. Open points are WST-U16. One seam remains: the fleet-content filter of the battle events needs per-side ship classes the session does not supply, so an event that
   lists classes is refused with one diagnostic and never matches.
 - **Galactic destroy notices (WST-34).** A battle loss reaches the plots as `STORY_DESTROY` (type and original type, at its
   planet) and, for a named or generic hero or a type that is selectable in the galaxy, then as `STORY_TACTICAL_DESTROY`
   (type and original type, no planet). Respawn chains of mods start on the second. A story battle's own plot
   (`Config::tactical_plot`) does not run it yet. What is not announced is listed under WST-34 in the walk.
-- **Arrival evaluators (batch 2, part A).** `STORY_ENTER` and `STORY_FLEET_BOUNCED` run from the jump arrival and bounce
-  notices that the galaxy's movement service collects during its serial commit and hands to the story once per tick, sorted by
-  (fleet, kind), so the order is the same on every worker count (`GalacticSession::set_fleet_story_handler`). A fleet's
+- **Arrival evaluators (batch 2, part A).** `STORY_ENTER` and `STORY_FLEET_BOUNCED` run from the orbit link and bounce
+  notices (`GalacticSession::set_fleet_story_handler`). The galaxy collects them in its serial commits, so the order is the same on
+  every worker count, and hands them over at the end of the movement service, before a construction notice and at the end of the
+  step (`deliver_orbit_links`). A fleet's
   contents are the types the members represent plus everything inside the members (WST-117). A bounce is announced when the movement access table
   (WGM-20/31) refuses the final destination; the story's own planet-entry restriction (WST-52) is not wired into that table yet,
   so a story-restricted planet does not bounce a fleet. An event that lists an orbit-type list (parameter 4) or
   the raid flag (parameter 7) needs data the session does not supply: it is refused with one diagnostic and never matches.
-  Orbit links outside a hyperspace jump (production, launching from the surface, orbit rechecks) are not announced: WST-U17.
+  Every orbit link is announced (WST-31): arrivals, planets passed on a path, rechecks and relinks, and creations. The links of
+  the starting forces are derived from the setup and told before the first story service.
+- **Links raised by a reward (WST-20, WST-31).** The original runs a reward inside its event; ours applies the queued rewards
+  later, when the event has already woken its dependants and armed itself again. So a unit reward keeps the links it raises
+  (`keep_reward_links`, under the trigger's sequence number), and the session tells them while that reward runs
+  (`Engine::begin_reward` / `end_reward`): an event that came alive after the trigger does not hear them, and what they trigger
+  runs before the next reward. The story journal records which links belong to a reward (operation 19), because a replay repeats
+  the world effects of a step's rewards before the story runs.
+  Each queued reward and each wake has a place in the original's order (the enclosing reward's place and a number), so a reward
+  that waits past the depth limit still tells its notices as if it ran inside its event.
+- **Other notices raised by a reward (WST-20).** The same holds for every notice a reward raises while it runs: a tech level, an
+  owner change, a killed object, a sabotaged structure, a killed speech line. `Engine` tests it in one place (`eligible`), so a
+  new notice needs nothing of its own. Such a reward is followed in the journal by operation 20, which says how many entries
+  before it are the reward's; a replay holds the notices of those entries until the story reaches the reward, and its first story
+  service tells the tech levels from before them. `INVADE_PLANET` is
+  the exception (`reward_tells_at_once`): the original only queues that order, so the events its own event wakes hear the landing.
+  Whether a plot takes that landing over depends on what the step's earlier rewards woke, and a replay queues the invasion before its
+  story has reached them. So operation 7 records the answer, and operation 20 holds the landing for its reward like any other notice.
+- **Destroyed planets (WST-31).** `STORY_PLANET_DESTROYED` runs from the notice a planet's ruin sends (WGCH-140: the ability, and a
+  battle result that carries the planet's destruction), once per planet and to every side's plots, before the ruin's cleanup. Only
+  the planet list (parameter 1, empty for any) is tested; the other `STORY_ENTER` parameters describe a fleet, there is none, and
+  they are not read.
 - **Landings (WST-118).** Every landing order (`LandFleet`, the units `LandUnits` names) asks the plots before anything
   lands (`GalacticSession::set_landing_story_handler`, `Engine::landing_blocked`): an armed `STORY_DEPLOY` or `STORY_LAND_ON`
   whose reward is `LINK_TACTICAL` takes the landing over, and then nothing lands and no invasion starts. The transports are
@@ -271,25 +310,52 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   layer sends one move notice per hero in the fleet or its transports, in ascending type id, so the order stays worker-count
   independent. A hero is a type with `Is_Named_Hero` (the set is built from the plan's type bindings and rebuilt on load, never saved);
   a generic hero (`Is_Generic_Hero`) is not counted yet because the galactic type table does not carry that flag and adding
-  it would move the content identity (WST-U12). The hero list (parameter 1) and the planet list (parameter 2) must both match, an empty list
-  matching anything (an empty hero list is unverified, WST-U12); there is no owner filter, so an enemy hero's move fires the
+  it would move the content identity (WST-U12). The hero list (parameter 1) and the planet list (parameter 2) must both match, and an
+  event that leaves either list empty never fires (WST-31); there is no owner filter, so an enemy hero's move fires the
   event too. Two instances of one hero type in a fleet send one notice (the contents are a sorted unique set of original types: per type versus per unit is unverified, WST-U12); heroes are matched by authored type
-  name. `STORY_LAND_ON` and `STORY_DEPLOY` are still not evaluated.
+  name. `STORY_DEPLOY` shares the evaluator.
+- **Hero actions that land (WGCH-134).** A successful spy, credit siphon, corruption removal or neutralization reports the hero's
+  landing to every plot, whoever acts: `STORY_LAND_ON` without a fleet, so the event's owner filter and required types are not
+  read, then `STORY_DEPLOY` with the hero's type (`GameSession::Impl::story_hero_landed`). Planting corruption on the direct
+  route does the same. A corruption choice that is a battle mission in the original reports no landing, also when ours plays it
+  on the timed route. Sabotage and hacking report it for a computer player only; a human's paid menu route does not, as in the
+  original. Computer players only open those two menus in this build and never carry them out, so a campaign does not reach
+  these two landings yet.
 - **Construction and loss evaluators (batch 2, part B).** `STORY_CONSTRUCT` and `STORY_CONSTRUCT_LEVEL` run from the
   production service: a completed build other than a technology is collected during the ordered commit and handed over after
-  it, sorted by (planet, build, kind) (`set_construct_story_handler`); a starbase also sends its base level. `STORY_DESTROY`
+  it, sorted by (planet, build, kind) (`set_construct_story_handler`); a starbase also sends its base level. A script's
+  `Spawn_Unit` is told as its commit applies it, and so are a returning hero and the units of the AI's magic plans. A unit reward keeps the constructions of its units in the same list as their
+  orbit links, each after its unit's link, and tells them while it runs (as under "Links raised by a reward"). An additional
+  creation links and is told after the construction it follows. The starting forces are told before the first story service with
+  their links (`starting_creation_notices`): the campaign plan's records are walked again in the order they were placed, so a base
+  that a later record replaced and a structure that a base cleared are told too. A type becomes what the creation dispatcher
+  makes of it (CGS-09), so a base clears neither a ground structure that also has the orbital behaviour nor a structure that a
+  squadron holds. The planet is still neutral then; the multiplayer
+  campaign heroes follow at planets that have their owners (WGS-14). Whether a hero was created is decided again at its own turn;
+  all that a created hero's record made is told, also what a later hero cleared. Nothing of this is saved: a load or a replay
+  walks the same plan. `STORY_DESTROY`
   runs from the battle-loss commit (tactical return and auto-resolve): each lost object is announced after the commit in
   ascending object id, once for its type and once more for the original type when they differ
   (`set_loss_story_handler`). The world hooks are installed only when a loaded plot holds one of these events, so other games
-  pay nothing and publish no notice. Seams: `STORY_DESTROY_BASE` has no emitter (a starbase can be lost in several ways) and is
-  listed as "cannot fire"; a `STORY_CONSTRUCT_LEVEL` that names a ground base is listed the same way (only a starbase completion sends a level); tactical build-pad construction is not announced (M4); losses outside a battle result
-  (abilities, planet ruins, script despawns) are not announced; `STORY_ACCUMULATE` has no emitter, the credit hook is single
-  owner (the AI's) and a general credit-change notice does not exist: WST-U18.
+  pay nothing and publish no notice. Seams: a `STORY_CONSTRUCT_LEVEL` that names a ground base is listed the same way (only a starbase completion sends a level); tactical build-pad construction is not announced (M4); losses outside a battle result
+  (abilities, planet ruins, script despawns) are not announced: WST-U18.
+- **Lost starbases and credits (WST-33/34).** The story service compares the galaxy with what it was when the step began
+  (`GameSession::Impl::story_step_changes`), so every cause counts and nothing is saved for it; games whose plots hold neither
+  event compare nothing. A starbase whose level fell from positive to zero raises `STORY_DESTROY_BASE` for every plot with the
+  owner it had; an event that names a ground base is listed as "cannot fire". A player whose balance changed, or took an
+  addition the credit cap swallowed (WGEP-126), raises `STORY_ACCUMULATE` for that player's plots with the whole balance
+  without its fraction, compared like a flag (WST-27). Each reward that changed the world is compared again before it ends, so its
+  payment or lost starbase is told inside the reward (WST-20): the events armed then hear it, and those its own event wakes do not. What a credit-cap refresh cuts after a planet is lost is no change (WGEP-126). Each telling is journaled (native
+  effect kind 27), so a replay repeats it at the same moment, also in the recording's last step, whose rewards are not paid again. Differences from the original: several changes in one step outside the rewards, or in one reward, are one notice with the last
+  balance; a reward that takes a planet tells the lost starbase after the change of owner, not before it; and the starting credits send
+  none (WST-U18).
 - **Corruption, black market and sabotage (WST-111..113).** `STORY_CORRUPTION_CHANGED` and the corruption missions'
   complete and failed events are evaluated from the corruption owner's notices. `STORY_GENERIC`, `STORY_BUY_BLACK_MARKET` and
   `STORY_GALACTIC_SABOTAGE` use the click evaluator; the world's ability story hook (`set_ability_story_handler`, installed
-  only when a plot holds one of them) tells a human player's black-market and sabotage menus opening, a human player's
-  purchase (named through `set_story_market_items`) and any sabotaged structure. `battle_end_closed` (WST-114) has no
+  only when a plot holds one of them, `STORY_LAND_ON` or `STORY_DEPLOY`) tells a human player's black-market and sabotage menus opening, a human player's
+  purchase (named through `set_story_market_items`), a structure sabotaged by a human or a story reward and any player's hero neutralization
+  (WGCH-134, in the step that removes the hunter: `STORY_LAND_ON` without a fleet, `STORY_DEPLOY` with the hunter's type, then
+  `hero_neutralized`). `battle_end_closed` (WST-114) has no
   emitter until story missions have their battle-end screen.
 - **Space battle plots (WST-35).** In a single-player campaign (WST-50), a space battle that is fought tactically raises `STORY_SPACE_TACTICAL` with its planet;
   each matching event's plot file (parameter 1) loads into the battle's story for the event's owner, and is dropped when the
@@ -300,7 +366,7 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   several human seats only the selecting seat's plots do. A `SELECT_PLANET` reward selects through the same command bar call
   in the original (debug build), so it raises the event too: the galaxy raises it once for every plot while running the reward,
   and the viewer's scripted selection sends no click.
-- **Later evaluators.** The galactic event types of WST-31..39 not named above (accumulate, retreat and victory, zoom) are
+- **Later evaluators.** The galactic event types of WST-31..39 not named above (retreat and victory, zoom) are
   listed in `Engine::unavailable()` as "no evaluator yet".
 - **Lua.** `Lua_Script` names are stored with their sub-plot; the `Story_Event_Trigger` callback of WST-20 step 3 and the
   story Lua service of WST-54 belong to the Lua story host.

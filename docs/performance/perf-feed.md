@@ -77,7 +77,8 @@ the order of work inside a tick.
 
 `python tools/performance/perf_capture_summary.py <feed.jsonl ...|capture.json>` prints the tick and frame percentiles, the
 hitch list with the spacing to the previous hitch and the dominant phase, the repeating-pattern readout and the verdict. It
-also reads the older `EAWR_GC_TICK_TRACE` series (the tool replaces `gc_tick_trace_summary.py`).
+also reads the older `EAWR_GC_TICK_TRACE` series (the tool replaces `gc_tick_trace_summary.py`);
+for that series it also prints the phases that ran off the game thread by thread role, and the AI's world copy by table.
 
 ## Threads, memory and fight counters
 

@@ -11,11 +11,11 @@ deadlock recovery (WLPA-19..21, 33..45, 56) are land local movement and are not 
 The original walk allows an alternative deterministic planner when the visible outcome matches and the
 deviation is recorded. The project searches the 20-unit cell grid directly; the original also has a rectangle
 graph search that wins when enabled (WLPA-15). **Ours** below is that alternative. Evidence for each rule is
-the walk row it cites; nothing here was measured against a retail recording.
+the walk row it cites, with a matched movement observation under LP-03.
 
 ## Interface
 
-A `LandPathRequest` (entity, movement-class bits, start, end, soft footprint radius, requested width, optional
+A `LandPathRequest` (entity, movement-class bits, start, end, occupation grid, soft radius, requested width, optional
 detour ratio, trivial and smooth flags) starts a `LandSearch`. A search runs in slices (`run(budget)`), can be
 saved and restored (`checkpoint`, `LandPathBackend::restore`), and ends with a `LandPath` whose `status` is one
 of `found`, `no_route`, `width_rejected`, `detour_rejected`, `destination_blocked`, `start_outside` or
@@ -28,7 +28,7 @@ of `found`, `no_route`, `width_rejected`, `detour_rejected`, `destination_blocke
 |---|---|---|---|
 | LP-01 | A cell's centre is `(i * pitch, j * pitch)` with no half-cell shift; a coordinate maps to a cell by adding half a pitch and truncating. A coordinate below minus half a pitch is outside the grid, never cell 0. | R3 LR3-16 | Same for in-grid values. The grid-allocation size (N versus N-1) stays unverified (LR3-16), so the grid is the terrain's width by height. |
 | LP-02 | A cell is entered only when every bit of its derived passability is in the mover's mask (the subset predicate); base cost per cell entered is one. | WLPA-01, WLPA-17 | Same predicate, read from the committed occupancy grid, so primary and secondary occupants count (WLPA-03/04). Connectivity is not established by the walk: the search uses eight neighbours at 1000 per orthogonal and 1414 per diagonal step, with an octile heuristic. Remake choice; smoothing removes most of its shape. |
-| LP-03 | A cell is admitted for a mover when its whole soft footprint rectangle is admitted; one centre sample is not enough. The rectangle runs from the cell of `centre - radius` to the cell of `centre + radius` (LP-01 conversion at both corners). | LC-07, WLPA-06, LR3-16 | The corner conversion is the project's reading of the two sources (unverified); a rectangle that leaves the grid is refused. Radius comes from the request, never a fixed infantry value (WLPA-14). |
+| LP-03 | The first formation member's `OccupationStyle` selects the origin grid. Both path endpoints and intervening rectangles use the selected occupation grid. A rectangle requires every bit in its terrain value. The alternate cell search checks newly entered leading cells. | Debug build, WLPA-06, WLPA-14..17, LMF-04 | The project evaluates a square of derived cells at each candidate, including intermediate steps. An invalid or out-of-bounds footprint fails. LP-04 and LP-06 describe the start and trivial-path exceptions. |
 | LP-04 | The start cell is exempt from admission (a unit may leave a cell the grid has since closed). The end cell must admit the footprint; otherwise the result is `destination_blocked`, not a path to a neighbour. | WLPA-14, WLPA-25 | Remake choice, unverified; destination adjustment is the placement query's job. |
 | LP-05 | A diagonal step needs both orthogonal neighbours admitted (no corner cutting). | WLPA-17 | Remake choice. |
 | LP-06 | A forced trivial path, or a destination inside the start's own cell, appends start and end directly. | WLPA-15 | Same. |
@@ -44,18 +44,42 @@ of `found`, `no_route`, `width_rejected`, `detour_rejected`, `destination_blocke
 | LP-16 | Search storage is pooled (`LandPathArena`) and stamped, so starting a search costs no clearing and a warmed pool makes no heap allocation per slice (the finished route allocates its nodes). | project performance rule | Tested with an allocation counter. |
 | LP-17 | `LandSliceScheduler` makes the admission decision serially in a total order (longest waiting, then ascending entity), then runs the admitted slices in the partitioned `land-path-slices` phase. Each search reads the committed grid and writes only itself; the caller publishes ended routes in ascending entity ID. Results equal on 1/2/4/8 workers and in reverse partition order. The phase has no tick placement yet: the land frame map (R1) places the dynamic collision service and its quota reset (LR1-09) but no static search service, so the session integration chooses and records it. | ADR-009, R3, R1 | Tested; placement open. |
 | LP-18 | A mixed group moves with the intersection of its members' movement masks; if that intersection is not itself an authored class the group has no class (a distinct failure, never the least restrictive member's mask). | WLPA-12 | Same. The shield alternative (WLPA-13: prefer a matching no-shield class when it still connects start and end) needs the content profile to say which class that is; the caller passes that mask, nothing is derived from class names. |
-| LP-19 | Connected zones are the 8-connected components of the cells a mask admits, with the search's corner rule, so two cells share a zone exactly when a footprint-free search can join them. Zones are rebuilt serially at the commit point when the occupancy revision moved (`LandZoneCache::prepare`); partitioned workers only read. | WLPA-13, WLPA-25 | Remake data structure; checked against a breadth-first oracle on every stock land map. Footprint-aware connectivity is the search's job. |
+| LP-19 | Connected zones are the 8-connected components of the cells a mask admits, with the search's corner rule, so two cells share a zone exactly when a footprint-free search can join them. Zones are rebuilt serially at the commit point when the occupancy revision moved (`LandZoneCache::prepare`); partitioned workers only read. | WLPA-13, WLPA-25 | Remake data structure; checked against a breadth-first oracle on every stock land map. After a single squad fails width repair, the remake checks connected centres on the larger of the authored square and the radius footprint. The cache distinguishes widths. A changed destination on the first reachable ring goes through the same width-constrained search on the next visit. An unchanged destination retains the refusal. |
 | LP-20 | Placement padding is the larger of a quarter of the hard radius and 0.3 times the formation spacing times 20; a zero radius with no spacing gives none. The padding widens the footprint tested at a candidate. | WLPA-24 | The 20 is the original's code constant, not the terrain pitch. Adding the padding to the tested footprint is the project's reading (unverified). |
-| LP-21 | The nearest open position tries the desired position, then up to 19 rings around it: the ring grows by an increment that itself grows by 0.8 per try, capped at the smaller of 10 and 1.5 hard radii (5 for a zero radius). A candidate needs a position inside the grid and the playable bounds, the mover's zone when zones are given (a mover standing on ground its own mask does not admit has no zone, so the gate is off for it and callers must not rely on it there), an admitted footprint and the caller's filter. | WLPA-25 | Ring radii, the samples per ring (8 plus 8 per two pitches of ring radius, alternating either side of the direction toward the mover, nearest the mover first) and the order are the project's reading of "ring/subdivision state"; the original's candidate order is unverified. The filter carries the object collisions and predicted overlaps that land local movement owns. |
+| LP-21 | The nearest open position tries the desired position, then up to 19 rings around it: the ring grows by an increment that itself grows by 0.8 per try, capped at the smaller of 10 and 1.5 hard radii (5 for a zero radius). A candidate needs a position inside the grid and the playable bounds, the mover's zone when zones are given (a mover standing on ground its own mask does not admit has no zone, so the gate is off for it and callers must not rely on it there), an admitted footprint and the caller's filter. | WLPA-25 | Ring radii, the samples per ring (8 plus 8 per two pitches of ring radius, alternating either side of the direction toward the mover, nearest the mover first) and the order are the project's reading of "ring/subdivision state"; the original's candidate order is unverified. The filter carries the object collisions and predicted overlaps that land local movement owns. A console spawn places a new object, so it uses the creation rings out to 2500 and tests only the centre cell, without LP-20's padding (RCC-031a). |
 | LP-22 | No legal position within the tries is a distinct result (`none`) that keeps the requested destination; it is never an automatic path to the nearest cell. | WLPA-25 | Same. |
 | LP-23 | The base width of a formation of N members is the largest member's extent for one member, otherwise the larger of `ceil(sqrt(N))` rows of the largest extent plus 0.25 and `sqrt(max(1, 1.8 * area sum))`. | WLPA-29 | Same (code constants); extents and area come from the members' authored geometry. |
+| LP-24 | A squad inside its minimum range walks to the first position at least a given distance from its target (`land_find_standoff_position`). Rings lie around the squad itself, 20 at most. The first is as wide as the squad is short of the minimum. The next are wider by 1, then 1.8, 2.6 and so on, up to the smaller of 10 and 1.5 hard radii (5 for a zero radius). Each ring is sampled from straight away from the target, counter-clockwise, once per hard radius of its circumference plus one, at least 4 times from the second ring on. A position outside the playable bounds or the squad's zone is passed over. The squad paths to that position, around whatever is in the way, and stops on the way once the target is no longer too close (LC-31). | WLPA-25; debug build, the nearest open land position search | The original has the same rings, order and gates. This is its order for every nearest-open search; LP-21 still uses the project's own. Without a position the squad stays (the original keeps the target's own position as the end). A squad on ground its mask does not admit has no zone gate (as LP-21). |
+
+## Terrain and clearance (LP-03)
+
+The XML loader accepts positive square dimensions such as `1x1` or `3x3`.
+Each cell of the square must pass the movement mask. An even width uses
+the existing LP-01 tie toward positive coordinates. An absent tag retains
+the radius-based footprint. These two conventions are project choices.
+The original default, even-width anchoring and full set of styles remain
+unverified. Unsupported dimensions produce a binding diagnostic.
+
+The point query at a formation origin uses the first ranked object's grid.
+A centre route uses its seed object's grid and each member checks its own
+slot path. A team container uses its team type. Placement of new units
+and the open-position search still use the separate padded radius (WLPA-24).
+Width repair, contact exclusions, physical overlap and collision response
+keep their existing sizes. In particular a one-cell grid does not let a
+vehicle move through a neighbouring vehicle.
+
+The project carries the same terrain square through the swept step, route
+ends and terrain contact rechecks (WLPA-36, WLPA-99). The exact walker
+step predicate remains unverified. In two observed Endor orders a walker
+with a one-cell grid stopped next to excluded water and steep ground.
+A radius covering the neighbouring cells would refuse both positions.
+The installed walker test compares the first committed step that distinguishes
+these predicates and records endpoint error and time to rest.
 
 ## Not wired (named gaps)
 
 - **Steep-to-water conversion** (WLEN-38): its caller is unverified (U-LEN-05), so it is not applied to the
   terrain; the cell masks are the authored bits.
-- **Movement-class tags**: the request takes resolved bits; reading the XML movement-class definitions into the terrain's
-  mask table is the content profile's job (tag rows stay `todo`).
 - **Threat cost** (WLPA-17's optional multiplier) is the land AI's supplier; the search has no hook yet.
 - **Rectangle search** (WLPA-15) is replaced by the cell search above; the walk's `BetweenFormationSpacing` and
   `Destination_Collision_Query_Extension` collision filters for a formation destination (LC-09) ride on the

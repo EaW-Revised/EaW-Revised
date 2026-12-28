@@ -53,20 +53,22 @@ public:
     [[nodiscard]] core::Result<Prototype> decode() {
         if (bytes_.size() > max_input) {
             return core::Result<Prototype>::failure(
-                diagnostic(diagnostic_codes::resource_limit, source_, 0, "PGLua input exceeds 64 MiB")
+                problem(diagnostic_codes::resource_limit, 0, "PGLua input exceeds 64 MiB")
             );
         }
         if (bytes_.size() < pglua_header.size() ||
             !std::equal(pglua_header.begin(), pglua_header.end(), bytes_.begin())) {
             return core::Result<Prototype>::failure(
-                diagnostic(diagnostic_codes::load_parse, source_, 0, "invalid pinned PGLua header")
+                problem(diagnostic_codes::load_parse, 0, "invalid pinned PGLua header")
             );
         }
         offset_ = pglua_header.size();
-        auto root = read_prototype({}, 0);
+        field_ = "prototype";
+        auto root = read_prototype(0);
         if (root && offset_ != bytes_.size()) {
+            field_ = "trailing data";
             return core::Result<Prototype>::failure(
-                diagnostic(diagnostic_codes::load_parse, source_, offset_, "trailing data after root prototype")
+                problem(diagnostic_codes::load_parse, offset_, "trailing data after root prototype")
             );
         }
         return root;
@@ -89,15 +91,25 @@ public:
             return left.persistence_id < right.persistence_id;
         });
         result.prototypes = std::move(prototype_info_);
-        result.unsupported_execution = std::move(unsupported_execution_);
         return core::Result<ConvertedChunk>::success(std::move(result));
     }
 
 private:
+    // The rejection contract (docs/behaviour/pglua-chunks.md): the byte offset in `column`, and the prototype path and the
+    // field after the reason.
+    [[nodiscard]] core::Diagnostic problem(const std::string_view code, const std::size_t at, std::string message) const {
+        message += " (prototype root";
+        for (const auto child : path_) message += '.' + std::to_string(child);
+        message += ", field ";
+        message += field_;
+        message += ')';
+        return diagnostic(code, source_, at, std::move(message));
+    }
+
     template <typename T>
     [[nodiscard]] core::Result<T> fail(const std::size_t at, std::string message) const {
         return core::Result<T>::failure(
-            diagnostic(diagnostic_codes::load_parse, source_, at, std::move(message))
+            problem(diagnostic_codes::load_parse, at, std::move(message))
         );
     }
 
@@ -156,7 +168,7 @@ private:
         }
         if (count > max_string) {
             return core::Result<StoredString>::failure(
-                diagnostic(diagnostic_codes::resource_limit, source_, start, "PGLua string exceeds 16 MiB")
+                problem(diagnostic_codes::resource_limit, start, "PGLua string exceeds 16 MiB")
             );
         }
         if (!available(count)) {
@@ -188,9 +200,8 @@ private:
         const auto count = static_cast<std::size_t>(signed_count.value());
         if (count > max_entries || aggregate > max_entries - count) {
             return core::Result<std::size_t>::failure(
-                diagnostic(
+                problem(
                     diagnostic_codes::resource_limit,
-                    source_,
                     start,
                     std::string(field) + " aggregate entry limit exceeded"
                 )
@@ -200,13 +211,13 @@ private:
         return core::Result<std::size_t>::success(count);
     }
 
-    [[nodiscard]] core::Result<Prototype> read_prototype(
-        std::vector<std::uint32_t> path,
-        const std::size_t depth
-    ) {
+    // `depth` is the number of enclosing prototypes: the root has depth 0, so 128 levels may lie below it. A failure
+    // leaves `path_` at the prototype it is in.
+    [[nodiscard]] core::Result<Prototype> read_prototype(const std::size_t depth) {
+        field_ = "prototype header";
         if (depth > max_depth) {
             return core::Result<Prototype>::failure(
-                diagnostic(diagnostic_codes::resource_limit, source_, offset_, "prototype depth exceeds 128")
+                problem(diagnostic_codes::resource_limit, offset_, "prototype depth exceeds 128")
             );
         }
         Prototype result;
@@ -243,6 +254,7 @@ private:
             return fail<Prototype>(offset_ - 1, "prototype maximum stack is below Lua 5.0.2 minimum") ;
         }
 
+        field_ = "line-info";
         auto line_count = read_count(line_entries_, "line-info");
         if (!line_count) return core::Result<Prototype>::failure(std::move(line_count).error());
         result.lines.reserve(line_count.value());
@@ -253,6 +265,7 @@ private:
             result.lines.push_back(value.value());
         }
 
+        field_ = "local-variable";
         auto local_count = read_count(local_entries_, "local-variable");
         if (!local_count) return core::Result<Prototype>::failure(std::move(local_count).error());
         result.locals.reserve(local_count.value());
@@ -271,6 +284,7 @@ private:
             result.locals.push_back({std::move(name).value(), start.value(), end.value()});
         }
 
+        field_ = "upvalue-name";
         auto upvalue_count = read_count(upvalue_name_entries_, "upvalue-name");
         if (!upvalue_count) return core::Result<Prototype>::failure(std::move(upvalue_count).error());
         result.upvalue_names.reserve(upvalue_count.value());
@@ -280,6 +294,7 @@ private:
             result.upvalue_names.push_back(std::move(name).value());
         }
 
+        field_ = "constant";
         auto constant_count = read_count(constant_entries_, "constant");
         if (!constant_count) return core::Result<Prototype>::failure(std::move(constant_count).error());
         result.constants.reserve(constant_count.value());
@@ -304,39 +319,42 @@ private:
             result.constants.push_back(std::move(constant));
         }
 
+        field_ = "prototype";
         auto nested_count = read_count(prototype_entries_, "prototype");
         if (!nested_count) return core::Result<Prototype>::failure(std::move(nested_count).error());
         result.nested.reserve(nested_count.value());
         for (std::size_t i = 0; i < nested_count.value(); ++i) {
-            auto child_path = path;
-            child_path.push_back(static_cast<std::uint32_t>(i));
-            auto child = read_prototype(std::move(child_path), depth + 1);
+            path_.push_back(static_cast<std::uint32_t>(i));
+            auto child = read_prototype(depth + 1);
             if (!child) return core::Result<Prototype>::failure(std::move(child).error());
+            path_.pop_back();
             result.nested.push_back(std::move(child).value());
         }
 
+        field_ = "instruction";
         auto instruction_count = read_count(instruction_entries_, "instruction");
         if (!instruction_count) return core::Result<Prototype>::failure(std::move(instruction_count).error());
+        const auto code_offset = offset_;
         result.code.reserve(instruction_count.value());
         for (std::size_t i = 0; i < instruction_count.value(); ++i) {
             auto instruction = read_u32();
             if (!instruction) return core::Result<Prototype>::failure(std::move(instruction).error());
             result.code.push_back(instruction.value());
         }
-        auto valid = validate_code(result);
+        auto valid = validate_code(result, code_offset);
         if (!valid) return core::Result<Prototype>::failure(std::move(valid).error());
         prototype_info_.push_back({
             result.persistence_id,
-            std::move(path),
+            path_,
             static_cast<std::uint32_t>(result.code.size()),
         });
         return core::Result<Prototype>::success(std::move(result));
     }
 
-    [[nodiscard]] core::Result<void> validate_code(const Prototype& prototype) {
+    [[nodiscard]] core::Result<void> validate_code(const Prototype& prototype, const std::size_t code_offset) {
         if (prototype.code.empty() || (prototype.code.back() & 0x3fU) != 27U) {
             return core::Result<void>::failure(
-                diagnostic(diagnostic_codes::load_parse, source_, offset_, "prototype does not end in RETURN")
+                problem(diagnostic_codes::load_parse, offset_, "prototype does not end in RETURN")
             );
         }
         const auto register_ok = [&](const std::uint32_t value) {
@@ -347,6 +365,8 @@ private:
         };
         for (std::size_t pc = 0; pc < prototype.code.size(); ++pc) {
             const auto word = prototype.code[pc];
+            const auto at = code_offset + pc * sizeof(word);
+            const auto reason = [&](const std::string_view text) { return std::string(text) + " at PC " + std::to_string(pc); };
             const auto opcode = word & 0x3fU;
             const auto a = word >> 24U;
             const auto c = (word >> 6U) & 0x1ffU;
@@ -354,29 +374,23 @@ private:
             const auto bx = (word >> 6U) & 0x3ffffU;
             if (opcode > 34U) {
                 return core::Result<void>::failure(
-                    diagnostic(diagnostic_codes::unsupported_feature, source_, pc, "unknown PGLua opcode")
+                    problem(diagnostic_codes::unsupported_feature, at, reason("unknown PGLua opcode"))
                 );
-            }
-            if (opcode == 28U || opcode == 32U) {
-                unsupported_execution_.push_back({
-                    prototype.persistence_id,
-                    static_cast<std::uint32_t>(pc),
-                });
             }
             if (opcode != 20U && opcode != 21U && opcode != 22U && opcode != 23U &&
                 !register_ok(a)) {
                 return core::Result<void>::failure(
-                    diagnostic(diagnostic_codes::load_parse, source_, pc, "instruction A register is out of range")
+                    problem(diagnostic_codes::load_parse, at, reason("instruction A register is out of range"))
                 );
             }
             if ((opcode == 1U || opcode == 5U || opcode == 7U) && bx >= prototype.constants.size()) {
                 return core::Result<void>::failure(
-                    diagnostic(diagnostic_codes::load_parse, source_, pc, "instruction constant index is out of range")
+                    problem(diagnostic_codes::load_parse, at, reason("instruction constant index is out of range"))
                 );
             }
             if (opcode == 34U && bx >= prototype.nested.size()) {
                 return core::Result<void>::failure(
-                    diagnostic(diagnostic_codes::load_parse, source_, pc, "instruction prototype index is out of range")
+                    problem(diagnostic_codes::load_parse, at, reason("instruction prototype index is out of range"))
                 );
             }
             if (((opcode == 6U || opcode == 11U) && (!register_ok(b) || !rk_ok(c))) ||
@@ -384,7 +398,7 @@ private:
                 ((opcode >= 12U && opcode <= 15U) && (!rk_ok(b) || !rk_ok(c))) ||
                 ((opcode >= 21U && opcode <= 23U) && (!rk_ok(b) || !rk_ok(c)))) {
                 return core::Result<void>::failure(
-                    diagnostic(diagnostic_codes::load_parse, source_, pc, "instruction register/constant operand is out of range")
+                    problem(diagnostic_codes::load_parse, at, reason("instruction register/constant operand is out of range"))
                 );
             }
             if (opcode == 20U || opcode == 28U || opcode == 30U) {
@@ -392,7 +406,7 @@ private:
                     static_cast<std::int64_t>(bx) - 131071;
                 if (target < 0 || target >= static_cast<std::int64_t>(prototype.code.size())) {
                     return core::Result<void>::failure(
-                        diagnostic(diagnostic_codes::load_parse, source_, pc, "jump target is out of range")
+                        problem(diagnostic_codes::load_parse, at, reason("jump target is out of range"))
                     );
                 }
             }
@@ -483,7 +497,9 @@ private:
     std::size_t prototype_entries_{1};
     std::size_t instruction_entries_{0};
     std::vector<PgluaPrototypeInfo> prototype_info_;
-    std::vector<PgluaLocation> unsupported_execution_;
+    // Where the decoder is, for diagnostics: child indices from the root, and the field it reads.
+    std::vector<std::uint32_t> path_;
+    std::string_view field_{"header"};
 };
 
 [[nodiscard]] bool valid_retail_identity(const RetailIdentity& identity) {

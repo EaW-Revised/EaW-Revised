@@ -79,8 +79,16 @@ void positive_controls() {
     check(vs.value().function_source.find("gl_Position") == std::string::npos, "source builtin is a typed function port");
     check(vs.value().function_source.find("bank.") == std::string::npos, "block accesses use generated uniforms");
     check(vs.value().function_source.find("eawr_vu0") != std::string::npos, "static array reference lowered");
-    check(ps.value().function_source.find(" ? 1.0 : pow(") != std::string::npos, "exponent-zero guard remains explicit");
+    check(ps.value().function_source.find(" ? 1.0 : eawr_pow1(") != std::string::npos, "exponent-zero guard remains explicit");
     check(ps.value().function_source.find("texture(eawr_fu0") != std::string::npos, "sampler identity is stage-specific");
+    const auto nested = lower_stage("uniform sampler2D a; uniform sampler2D b; in vec2 uv; out vec4 o;"
+        "void main(){o=texture(b,texture(a,uv).xy);}", Stage::fragment);
+    check(nested && nested.value().samples.size() == 2U && nested.value().samples[0].uniform == 1U
+        && nested.value().samples[1].uniform == 0U
+        && nested.value().samples[0].coordinates <= nested.value().samples[1].begin
+        && nested.value().function_source.substr(nested.value().samples[1].begin,
+            nested.value().samples[1].coordinates - nested.value().samples[1].begin) == "texture(eawr_fu0, ",
+        "sampler call prefixes follow emission order and leave nested coordinates intact");
     check(vs.value().uniforms.front().emitted_name != ps.value().uniforms.front().emitted_name, "cross-stage globals do not collide");
     const auto again = lower_stage(vertex, Stage::vertex);
     check(again && again.value().function_source == vs.value().function_source
@@ -133,6 +141,52 @@ void positive_controls() {
             && normalize.value().function_source.find("uvec3(0u)") != std::string::npos, "the guard is emitted as written");
         check(port(normalize.value(), "v") && port(normalize.value(), "v")->read_mask == 7U, "the bit cast reads the components of its operand only");
     }
+}
+bool has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+// S-40: the shapes the backend writes for a logarithm, a reciprocal, a reciprocal root, a power and a product. GLSL leaves
+// their result for zero, a negative or an infinite operand open; the original's shader model does not.
+void arithmetic_controls() {
+    const auto stage = lower_stage("uniform vec4 c; in vec4 v; out vec4 o; void main(){vec4 r; vec4 t; r=v; t=v;"
+        " r.x=log2(r.x); r.y=1.0/r.y; r.z=inversesqrt(r.z); r.w=exp2(((r.w!=0.0)?log2(abs(r.w)):abs(r.w))*c.x);"
+        " t.xyz=r.xyz*t.www+c.xyz; t.w*=r.x; r.w=dot(r.xyz,t.xyz); r.xyz*=t.w; o=r;}", Stage::fragment);
+    check(stage.has_value(), "the backend's arithmetic lowers");
+    if (!stage) { std::cerr << stage.error().message << '\n'; return; }
+    const auto& source = stage.value().function_source;
+    for (const auto raw : {" log2(", "(log2(", "inversesqrt(", "1.0 / ", " dot(", " *= ", "pow("})
+        check(!has(source, raw), "no operation with an open result is left as written");
+    check(has(source, "eawr_log1((eawr_l") && has(source, "eawr_rcp1((eawr_l") && has(source, "eawr_rsq1((eawr_l"),
+        "logarithm, reciprocal and reciprocal root take their defined form");
+    check(has(source, "eawr_mul3((eawr_l") && has(source, "eawr_mul1((eawr_l") && has(source, "eawr_dot3((eawr_l"),
+        "products and dot products of computed values take the zero rule at their own width");
+    check(has(source, "eawr_mul3((eawr_l") && has(source, ", vec3((eawr_l"), "a scalar factor is widened to the product");
+    const auto definitions = arithmetic_source(stage.value().arithmetic);
+    for (const auto name : {"float eawr_log1(float v)", "float eawr_rcp1(float v)", "float eawr_rsq1(float v)",
+            "float eawr_mul1(float a, float b)", "vec3 eawr_mul3(vec3 a, vec3 b)", "float eawr_dot3(vec3 a, vec3 b)"})
+        check(has(definitions, name), "every called operation is defined");
+    check(definitions.find("vec3 eawr_mul3(") < definitions.find("float eawr_dot3("), "a definition follows what it uses");
+    check(!has(definitions, "eawr_pow") && !has(definitions, "vec4") && !has(definitions, "$"), "nothing unused is defined");
+    check(arithmetic_source(0U).empty(), "a stage without such an operation defines nothing");
+
+    // Where no factor can be infinite the product stays as written: literals, uniforms, vertex attributes, texels, squares.
+    const auto plain = lower_stage("uniform vec4 c; uniform sampler2D s; in vec4 v; out vec4 o; void main(){"
+        "vec4 t=texture(s,v.xy)*c; vec4 u=t*2.0; vec3 w=t.xyz*vec3(0.5); float d=dot(u.xyz,u.xyz); o=vec4(w,d)*vec4(2.0,1.0,1.0,1.0); o=o/4.0;}",
+        Stage::fragment);
+    check(plain && plain.value().arithmetic == 0U && !has(plain.value().function_source, "eawr_mul"), "a product that cannot be zero times infinity stays plain");
+    const auto position = lower_stage("uniform vec4 c[4]; in vec4 v; void main(){gl_Position=vec4(dot(v,c[0]),dot(v,c[1]),dot(v,c[2]),dot(v,c[3]));}", Stage::vertex);
+    check(position && position.value().arithmetic == 0U, "the clip position of a vertex attribute is computed as written");
+    const auto varying = lower_stage("uniform vec4 c; in vec4 v; out vec4 o; void main(){o=v*c;}", Stage::fragment);
+    check(varying && has(varying.value().function_source, "eawr_mul4("), "a varying is not known to be finite");
+    const auto zero = lower_stage("in vec4 v; out vec4 o; void main(){o=v*vec4(1.0,1.0,1.0,0.0);}", Stage::fragment);
+    check(zero && has(zero.value().function_source, "eawr_mul4("), "a literal factor with a zero lane keeps the zero rule");
+    const auto quotient = lower_stage("in vec4 v; out vec4 o; void main(){o=v/v.wwww;}", Stage::fragment);
+    check(quotient && has(quotient.value().function_source, "eawr_mul4(") && has(quotient.value().function_source, "eawr_rcp4("),
+        "a general quotient is a product with the reciprocal");
+    const auto power = lower_stage("in vec2 v; out vec2 o; void main(){o=pow(v,v.yx);}", Stage::fragment);
+    const auto power_source = power ? arithmetic_source(power.value().arithmetic) : std::string{};
+    check(has(power_source, "eawr_pow2(") && has(power_source, "vec2 eawr_log2(vec2") && has(power_source, "vec2 eawr_mul2(vec2"),
+        "a power brings the logarithm and the product it is made of");
+    const auto integers = lower_stage("void main(){int a=2; a*=3; int b=a*a; b=b/a;}", Stage::fragment);
+    check(integers && integers.value().arithmetic == 0U && has(integers.value().function_source, " *= "), "integer arithmetic is untouched");
 }
 void rejection_controls() {
     for (const auto source : {
@@ -234,6 +288,6 @@ int main() {
         "void main(){color=vec4(1.0);color.a*=1.0;}", Stage::fragment);
     check(arithmetic && arithmetic.value().ports[0U].proven_one_mask == 7U,
         "unqualified arithmetic remains conservatively unknown");
-    positive_controls(); rejection_controls(); budget_controls();
+    positive_controls(); arithmetic_controls(); rejection_controls(); budget_controls();
     return checks.finish();
 }

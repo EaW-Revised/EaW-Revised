@@ -77,6 +77,7 @@ void test_scroll_scale_is_floored();
 void test_right_button_scroll_option();
 void test_both_buttons_rotate_option();
 void test_absolute_scrolling_option();
+void test_absolute_scrolling_pointer_hold();
 void test_galaxy_mouse_mapping();
 
 // camera_binding_event_tests.cpp

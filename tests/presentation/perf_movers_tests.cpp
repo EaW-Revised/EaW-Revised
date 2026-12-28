@@ -161,6 +161,27 @@ int main() {
     check(fields(clip_row.str()) == fields(pm::frame_columns), "a measured frame writes as many fields as the header names");
     check(clip_row.str().find(",1.000000,1,7,") != std::string::npos, "the clip columns carry near, box count and nearest entity");
 
+    // Which frames get rows. Frames between two ticks do: the trace measures the interpolation.
+    {
+        pm::RowGate gate;
+        auto step = gate.step(1U, 0U, 0.0, false);
+        check(step.new_session && !step.write, "a session that has not shown a frame writes no row");
+        step = gate.step(1U, 1U, 7.25, false);
+        check(!step.new_session && step.write, "the first shown frame writes");
+        check(gate.step(1U, 2U, 7.75, false).write, "a frame between the same two ticks writes");
+        check(gate.step(1U, 3U, 7.75, false).write, "a paused battle still writes: its camera moves");
+        check(!gate.step(1U, 3U, 7.75, false).write, "a frame whose live step failed writes nothing");
+        check(gate.step(1U, 4U, 9.0, true).write, "the frame that reaches the end tick writes");
+        for (std::uint64_t held = 5; held < 9; ++held)
+            check(!gate.step(1U, held, 9.0, true).write, "the end hold writes nothing");
+        check(gate.step(1U, 9U, 9.5, true).write, "a battle that runs on after its end writes");
+
+        // The next battle can sit at the same address and reach the same frame number: only the serial tells them apart.
+        step = gate.step(2U, 9U, 9.5, true);
+        check(step.new_session && step.write, "a new session resets and writes");
+        check(!gate.step(2U, 9U, 9.5, true).new_session, "the reset happens once");
+    }
+
     // --eawr-perf-screenshot-frames: a list of trace frames, refused whole when bad.
     std::string error;
     const auto frames = pm::parse_screenshot_frames("40,7,40,900", error);

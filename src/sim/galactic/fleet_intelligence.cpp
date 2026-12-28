@@ -66,7 +66,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
     const std::function<std::optional<std::uint32_t>(TypeId)>& icon_rank,
     const std::span<const std::pair<EntityId, std::int64_t>> presentation_indices,
     const std::function<std::optional<std::int64_t>(TypeId)>& hero_rank,
-    const std::span<const EntityId> departing_transports) {
+    const std::span<const EntityId> departing_transports, const UnknownUnitLookup& unknown_look) {
     FleetIntelligence output;
     const auto departing = [&](const FleetMember& member) {
         return std::binary_search(departing_transports.begin(), departing_transports.end(), member.id);
@@ -241,25 +241,45 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         scan_members(card, scans.back(), fleet);
         output.cards.push_back(std::move(card));
     }
+    // WGUI-73: the original picks the strongest ship once from the whole list at the planet, every foreign owner's fleets
+    // together. Equal values keep the first listed.
+    struct Strongest {
+        math::Fixed greatest = math::Fixed::from_raw(-math::Fixed::scale);
+        std::optional<TypeId> type; // the listed (true) type
+        bool complete{true};
+    };
+    FlatTable<PlanetId, Strongest> strongest_ships;
+    for (const auto& scan : scans) {
+        const auto& card = output.cards[scan.card];
+        if (scan.allied || scan.knowledge->fleet_contents || !scan.knowledge->strongest_ship) continue;
+        static_cast<void>(flat_emplace(strongest_ships, card.planet, Strongest{}));
+        auto& best = strongest_ships[static_cast<std::size_t>(flat_find(strongest_ships, card.planet) - strongest_ships.begin())].second;
+        for (const auto& entry : scan.entries) {
+            const auto type = flat_find(types, entry.representative->type);
+            if (type == types.end() || !type->second->damage) { best.complete = false; continue; }
+            if (*type->second->damage > best.greatest) { best.greatest = *type->second->damage; best.type = entry.key.first; }
+        }
+    }
+    // GHUD-S104: the undisclosed types of each planet, numbered in the order they are met.
+    FlatTable<std::pair<PlanetId, TypeId>, std::uint32_t> unknown_types;
+    FlatTable<PlanetId, std::uint32_t> unknown_counts;
+    const auto number_unknown = [&](const PlanetId planet, const TypeId type) {
+        const auto key = std::pair{planet, type};
+        if (const auto known = flat_find(unknown_types, key); known != unknown_types.end()) return known->second;
+        static_cast<void>(flat_emplace(unknown_counts, planet, std::uint32_t{}));
+        auto& next = unknown_counts[static_cast<std::size_t>(flat_find(unknown_counts, planet) - unknown_counts.begin())].second;
+        static_cast<void>(flat_emplace(unknown_types, key, next));
+        return next++;
+    };
     // Groups are classified once per card, after every merged fleet is scanned.
     for (const auto& scan : scans) {
         auto& card = output.cards[scan.card];
         const auto& entries = scan.entries;
         const auto& knowledge = *scan.knowledge;
         const bool allied = scan.allied;
-        std::optional<std::size_t> strongest;
-        auto greatest = math::Fixed::from_raw(-math::Fixed::scale);
-        if (!allied && !knowledge.fleet_contents && knowledge.strongest_ship) {
-            bool complete = true;
-            for (std::size_t index = 0; index < entries.size(); ++index) {
-                const auto type = flat_find(types, entries[index].representative->type);
-                if (type == types.end() || !type->second->damage) complete = false;
-                if (type != types.end() && type->second->damage && *type->second->damage > greatest) {
-                    greatest = *type->second->damage; strongest = index;
-                }
-            }
-            if (!complete) strongest.reset();
-        }
+        std::optional<TypeId> strongest;
+        if (const auto best = flat_find(strongest_ships, card.planet);
+            !allied && best != strongest_ships.end() && best->second.complete) strongest = best->second.type;
         for (std::size_t index = 0; index < card.groups.size(); ++index) {
             auto& group = card.groups[index];
             const auto& member = *entries[index].representative;
@@ -282,7 +302,9 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             if (type == types.end() || !observed_type) continue; // a type without display facts names nothing
             const auto& display = *type->second;
             const bool superweapon = observed_type->superweapon;
-            const bool details = allied || knowledge.fleet_contents || strongest == index || superweapon;
+            // Every fleet at the planet that holds the strongest type shows it: the original counts them in one cell.
+            const bool is_strongest = strongest == entries[index].key.first;
+            const bool details = allied || knowledge.fleet_contents || is_strongest || superweapon;
             auto live_observer = *observed_type;
             if (!snapshot.actor_records().empty()) {
                 const auto skip = snapshot.actor_combat_skip(member.id);
@@ -299,8 +321,16 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             if (allied || knowledge.fleet_contents) group.fleet = entries[index].owner;
             group.gui_slot = display.gui_slot == -1 ? 0 : display.gui_slot;
             group.transport = display.transport;
-            group.strongest = strongest == index; group.superweapon = superweapon; group.hero = display.hero;
+            group.strongest = is_strongest; group.superweapon = superweapon; group.hero = display.hero;
             group.stealth = live_observer.stealth_object || live_observer.stealth_hero;
+        }
+        // GHUD-S104: a group known by its count alone is an unknown unit. Its type stays here; the card gets its number and look.
+        if (!allied && !knowledge.fleet_contents) for (std::size_t index = 0; index < card.groups.size(); ++index) {
+            auto& group = card.groups[index];
+            if (group.type) continue;
+            const TypeId hidden = entries[index].key.first;
+            group.unknown = number_unknown(card.planet, hidden);
+            if (unknown_look) group.look = unknown_look(hidden);
         }
     }
     std::sort(presence.begin(), presence.end());

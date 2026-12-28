@@ -13,5 +13,6 @@ set(EAWR_UI_DATA_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/shell_anchors.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/sfnt.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/movie.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/text_crawl.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/cursors.cpp"
 )

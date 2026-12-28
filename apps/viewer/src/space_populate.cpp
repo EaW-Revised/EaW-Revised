@@ -1,4 +1,5 @@
 #include "space_populate.hpp"
+#include "land_damage_assets.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/space/script_mesh_hide.hpp"
@@ -34,6 +35,12 @@ namespace {
 } // namespace
 
 // SpacePopulation::SpacePopulation and ~SpacePopulation are in space_populate_arrivals.cpp, where PendingAppend is complete.
+
+void SpacePopulation::prefetch_damage_textures(GodotRenderer& renderer, const LandDamageAssets& damage) const {
+    // Composition already chose and uploaded each surface's material. Only streamed
+    // textures can still be pending. Their ordinary submit path installs them in order.
+    renderer.prewarm_textures(damage.surfaces(pieces_));
+}
 
 std::optional<lighting::Environment> SpacePopulation::environment(
     const assets::Map& map, const std::string_view choice, std::string& failure) {
@@ -109,6 +116,22 @@ bool SpacePopulation::attached_art_shown(const GatedInstance& piece) const {
     return animation::clone_attached_art_shown(live_death_clone_[ship], piece.gate->bone, contact_bones_[ship]);
 }
 
+void SpacePopulation::reuse_attachments(const std::size_t ship, const std::size_t source) {
+    hardpoint_turret_bindings_[ship] = hardpoint_turret_bindings_[source];
+    // Its decision was copied before the art of `source` was made (WST-12 asks for these files).
+    const auto& made = decisions_[*live_decisions_[source]].hardpoints;
+    auto& own = decisions_[*live_decisions_[ship]].hardpoints;
+    for (std::size_t index = 0; index < std::min(own.size(), made.size()); ++index)
+        own[index].attached_model = made[index].attached_model;
+}
+
+bool SpacePopulation::switched_off_by_cloak(const GatedInstance& piece, const bool cloaked) const {
+    if (!cloaked) return piece.cloak_shown;
+    if (!piece.cloak_hidden || !piece.gate || piece.gate->art != HardpointGate::Art::attached_model) return piece.cloak_hidden;
+    const HardpointGate& gate = *piece.gate;
+    return scene::cloak_hides_hardpoint(decisions_[gate.decision].hardpoints, hardpoint_states_[gate.decision], gate.hardpoint);
+}
+
 // Admission at loss uses the composed socket, independent of the last camera
 // sample. The current frame is about to hide the original attachment.
 bool SpacePopulation::live_attachment_bound(const std::size_t ship, const std::size_t slot) const {
@@ -173,7 +196,9 @@ void SpacePopulation::append_piece_index(const std::size_t first_piece, const st
 
 void SpacePopulation::gather_frame_pieces() {
     piece_index_.gather(pieces_.size(),
-        [this](const std::size_t ship) { return ship >= live_shown_.size() || live_shown_[ship]; }, frame_pieces_);
+        [this](const std::size_t ship) {
+            return ship >= live_shown_.size() || (live_shown_[ship] && !live_pieces_later_[ship]);
+        }, frame_pieces_);
 }
 
 void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) {
@@ -201,7 +226,7 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
                 ++shells;
                 ++cloaks;
             }
-            if (piece.cloak_hidden && cloaked) continue;
+            if (switched_off_by_cloak(piece, cloaked)) continue;
             if (piece.blast_charged) {
                 const auto& shown = *piece.blast_charged ? live_blast_charged_ : live_blast_charging_;
                 if (!piece.live || *piece.live >= shown.size() || !shown[*piece.live]) continue;
@@ -237,7 +262,7 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
                 if (!cloaked) return false;
                 counts[slot] |= 2;
             }
-            if (piece.cloak_hidden && cloaked) return false;
+            if (switched_off_by_cloak(piece, cloaked)) return false;
             if (piece.blast_charged) {
                 const auto& shown = *piece.blast_charged ? live_blast_charged_ : live_blast_charging_;
                 if (!piece.live || *piece.live >= shown.size() || !shown[*piece.live]) return false;

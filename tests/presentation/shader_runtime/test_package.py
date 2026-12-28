@@ -34,15 +34,16 @@ class PackageTests(unittest.TestCase):
 
     def test_shipping_lock_and_generated_header_and_publish_pin(self):
         lock = package.load_lock()
-        self.assertEqual(lock["activation"], "disabled")
+        self.assertNotIn("activation", lock)
         self.assertEqual(lock["abi"]["spirv_cross"], [0, 61, 0])
         self.assertEqual({item["path"] for item in lock["files"] if item["role"] == "dll"},
-                         {"libgcc_s_seh-1.dll", "libvkd3d-shader-1.dll", "libspirv-cross-c-shared.dll"})
-        for source in lock["sources"][:2]:
-            self.assertFalse(source["modified"])
+                         {"libvkd3d-shader-1.dll", "libspirv-cross-c-shared.dll"})
+        self.assertEqual([source["modified"] for source in lock["sources"][:2]], [True, False])
         names = {item["path"] for item in lock["files"]}
         self.assertIn("sources/vkd3d-2.1.tar.xz", names)
-        for name in ["SOURCE-OFFER.md", "ATTRIBUTION.md", "licenses/vkd3d-LICENSE",
+        recipe = (package.ROOT / "tools/shader_runtime_package/build_vkd3d.sh").read_text(encoding="utf-8")
+        self.assertIn(next(item["sha256"] for item in lock["files"] if item["path"] == "sources/vkd3d-2.1.patch"), recipe)
+        for name in ["sources/vkd3d-2.1.patch", "SOURCE-OFFER.md", "ATTRIBUTION.md", "licenses/vkd3d-LICENSE",
                      "licenses/SPIRV-Cross-LICENSE", "licenses/GCC-MinGW-copyright"]:
             item = next(item for item in lock["files"] if item["path"] == name)
             self.assertEqual(package.digest(package.LOCK.parent / name), item["sha256"])

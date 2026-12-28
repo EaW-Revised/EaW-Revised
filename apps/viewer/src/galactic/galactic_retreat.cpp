@@ -142,8 +142,8 @@ void GalacticMode::State::service_retreat_controls() {
         const auto& state = retreat_view->state;
         const bool playable = tactical && tactical->retreat_cinematic_ready();
         if (playable) tactical->update_retreat_cinematic(state, frame.battle->completed_tick());
-        const bool playing = playable && tactical->retreat_cinematic_active();
-        if (playing && options.space_cycle_proof == "retreat") capture_retreat_cinematic_frame(state.cinematic_frame);
+        const bool playing = playable && tactical->retreat_playback_running();
+        if (tactical && tactical->retreat_cinematic_active() && options.space_cycle_proof == "retreat") capture_retreat_cinematic_frame(state.cinematic_frame);
         // #4444: retail plays the cinematic for whichever side retreats; only the retreating local player's own reports
         // are commands of that player (an AI side's seat setting already says its playback exists, and the simulation's
         // timer ends it, FC-R02).
@@ -165,12 +165,12 @@ void GalacticMode::State::service_retreat_controls() {
                 }
             }
         }
-    } else if (tactical && tactical->retreat_cinematic_active()) {
+    } else if (tactical && tactical->retreat_playback_running()) {
         tactical->end_retreat_cinematic();
     }
     if (tactical && retreat_view)
         tactical->update_retreat_countdown(retreat_view->state, frame.battle->completed_tick(),
-            retreat_view->state.playback_playing || tactical->retreat_cinematic_active());
+            retreat_view->state.playback_playing || tactical->retreat_playback_running());
     if (retreat_hud) retreat_hud->set_retreat(presentation::ui::retreat_button_view(
         retreat_view, frame.battle->completed_tick(), frame.battle->outcome().has_value(), observed->retreat_allowed));
     retreat_dialog->frame->set_visible(retreat_dialog_open);

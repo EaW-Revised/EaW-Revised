@@ -11,6 +11,7 @@
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/style_box.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/v_scroll_bar.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <sstream>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 namespace story = sim::galactic::story;
@@ -26,6 +28,8 @@ using presentation::ui::StoryGoalRow;
 using presentation::ui::StorySummary;
 
 namespace {
+constexpr const char* story_button = "b_story_arc_g"; // the galactic command bar's story button
+
 StorySummary::Request request_of(const story::SummaryAction action) {
     switch (action) {
     case story::SummaryAction::open: return StorySummary::Request::open;
@@ -39,6 +43,7 @@ StoryGoalRow row_of(const story::Goal& goal) {
     StoryGoalRow row;
     row.tag = goal.tag; row.dialog = goal.dialog; row.chapter = goal.chapter;
     row.completed = goal.completed; row.hidden = goal.hidden; row.remove_after_viewed = goal.remove_after_viewed;
+    row.subplot = goal.subplot; row.event = goal.event;
     return row;
 }
 
@@ -49,8 +54,13 @@ float row_room(godot::ItemList& list) {
     if (auto* bar = list.get_v_scroll_bar()) width -= bar->get_combined_minimum_size().x;
     return std::max(32.0F, width - 4.0F);
 }
-// Greedy word wrap of one authored line to the list's width. Leading spaces are kept on the first row (the authored
-// victory conditions are indented that way); `\n` (a real one or the two characters) starts another row.
+godot::Color colour_of(const presentation::ui::StoryColour& c) {
+    return {static_cast<float>(c[0]) / 255.0F, static_cast<float>(c[1]) / 255.0F, static_cast<float>(c[2]) / 255.0F,
+        static_cast<float>(c[3]) / 255.0F};
+}
+// Greedy word wrap of one authored line to the list's width. Authored spaces are kept: the leading ones on the first row
+// (the victory conditions are indented that way) and those between two words of one row (WST-137: a mod lines up its values
+// with them); `\n` (a real one or the two characters) starts another row.
 std::vector<std::string> wrap_row(const godot::ItemList& list, const std::string& text, const float room) {
     std::vector<std::string> rows;
     const auto font = list.get_theme_font("font");
@@ -69,17 +79,17 @@ std::vector<std::string> wrap_row(const godot::ItemList& list, const std::string
     for (const auto& paragraph : paragraphs) {
         std::size_t indent = 0;
         while (indent < paragraph.size() && paragraph[indent] == ' ') ++indent;
-        std::string line(indent, ' '), word;
+        std::string line(indent, ' '), gap, word;
         bool first = true;
         const auto push_word = [&] {
             if (word.empty()) return;
-            const auto candidate = first ? line + word : line + ' ' + word;
+            const auto candidate = line + gap + word;
             if (!first && width(candidate) > room) { rows.push_back(line); line = word; }
             else line = candidate;
-            first = false; word.clear();
+            first = false; gap.clear(); word.clear();
         };
         for (std::size_t i = indent; i < paragraph.size(); ++i) {
-            if (paragraph[i] == ' ') push_word(); else word += paragraph[i];
+            if (paragraph[i] == ' ') { push_word(); gap += ' '; } else word += paragraph[i];
         }
         push_word();
         rows.push_back(line);
@@ -104,9 +114,10 @@ std::string read_dialog(const vfs::Vfs& files, const std::string& name) {
 } // namespace
 
 void StorySummaryWidget::reset() {
+    if (model_.visible() && state_) state_->galactic_movie.stop(); // the page's hologram goes with it
     model_ = StorySummary{};
     cursor_ = 0; drawn_ = 0; dirty_ = true;
-    recap_ = {}; list_tags_.clear(); transmission_.reset(); // a new session may play another faction
+    playback_ = {}; playing_.reset(); playing_chapter_.reset(); list_tags_.clear(); transmission_.reset(); // a new session may play another faction
     if (root_) root_->hide();
 }
 
@@ -130,26 +141,83 @@ std::optional<presentation::ui::StoryChapterText> StorySummaryWidget::chapter_of
     return presentation::ui::story_dialog_chapter(dialog_text(state, goal.dialog), goal.chapter);
 }
 
+// WST-56/68: the lines the goal's event holds now. A display name is the type's own Text_ID, as everywhere on the galaxy HUD.
+std::vector<std::string> StorySummaryWidget::extra_lines(GalacticMode::State& state, const StoryGoalRow& goal) {
+    struct Names final : presentation::ui::StoryTextNames {
+        StorySummaryWidget& widget;
+        GalacticMode::State& state;
+        Names(StorySummaryWidget& owner, GalacticMode::State& view) : widget(owner), state(view) {}
+        std::string text(const std::string_view key) const override { return widget.resolve(state, std::string(key)); }
+        std::optional<std::string> named_type(const std::string_view name) const override {
+            const auto* art = galactic_view::find_production_art(state.production_art.map(), name);
+            if (!art || art->text_id.empty()) return std::nullopt;
+            return text(art->text_id);
+        }
+        std::optional<std::string> type(const std::uint64_t id) const override {
+            const auto name = state.production_names.find(id);
+            return name == state.production_names.end() ? std::nullopt : named_type(name->second);
+        }
+        std::optional<std::string> object(const std::uint64_t id) const override {
+            for (const auto& planet : state.galaxy->planets) if (planet.id == id) return named_type(planet.name);
+            if (!state.displayed_snapshot) return std::nullopt;
+            const auto current = state.displayed_snapshot->current_type(id);
+            return current ? type(current.value()) : std::nullopt;
+        }
+    } const names{*this, state};
+    return presentation::ui::story_extra_lines(state.game->story_extra_text(goal.subplot, goal.event), names);
+}
+
+bool StorySummaryWidget::play(GalacticMode::State& state) {
+    const auto* goal = model_.selected();
+    std::optional<Playing> wanted;
+    if (goal) wanted = Playing{goal->tag, goal->dialog, goal->chapter, model_.showing()};
+    bool changed = false;
+    if (playing_ != wanted) {
+        playing_ = std::move(wanted);
+        playing_chapter_ = goal ? chapter_of(state, *goal) : std::nullopt;
+        playback_.restart();
+        changed = true;
+    }
+    if (!goal || !playing_chapter_) return changed;
+    struct Source final : presentation::ui::StoryPlayback::Source {
+        StorySummaryWidget& widget;
+        GalacticMode::State& state;
+        const StoryGoalRow& goal;
+        Source(StorySummaryWidget& owner, GalacticMode::State& view, const StoryGoalRow& shown) : widget(owner), state(view), goal(shown) {}
+        std::string text(const std::string_view key) const override { return widget.resolve(state, std::string(key)); }
+        std::vector<std::string> extra_lines() const override { return widget.extra_lines(state, goal); }
+        void sound(const std::string_view name) const override { if (state.audio) state.audio->ui_sound(name); }
+        void movie(const std::string_view name, const bool loop) const override { state.play_galactic_movie(std::string(name), loop); }
+        void stop_movie() const override { state.galactic_movie.stop(); }
+        bool speech(const std::string_view name) const override {
+            if (state.audio) state.audio->page_speech(name);
+            return state.audio != nullptr;
+        }
+    } const source{*this, state, *goal};
+    // Real time, whatever the game speed or pause (WST-83).
+    return playback_.advance(*playing_chapter_, godot::Time::get_singleton()->get_ticks_msec(), source) || changed;
+}
+
 void StorySummaryWidget::feed(GalacticMode::State& state) {
     const auto published = state.game->story_presentation_after(cursor_, sim::SeatId{state.galaxy->local.seat});
     if (published.incomplete) {
-        // The reader fell off the bounded feed: rebuild the goal list from the owner's published state.
+        // The snapshot includes every visible goal change through this batch. Apply summary requests afterwards.
         model_.clear_goals();
         if (published.objectives)
             for (auto goal = published.objectives->goals.rbegin(); goal != published.objectives->goals.rend(); ++goal)
                 model_.set_goal(row_of(*goal)); // oldest first: each one goes to the head
-    } else {
-        for (const auto& row : published.events) {
-            if (const auto* goal = std::get_if<story::GoalChanged>(&row.event.payload)) {
-                if (goal->value) model_.set_goal(row_of(*goal->value)); else model_.erase_goal(goal->tag);
-            } else if (const auto* summary = std::get_if<story::SummaryRequest>(&row.event.payload)) {
-                const bool was_visible = model_.visible();
-                model_.request(request_of(summary->action), summary->tag, summary->chapter);
-                // WST-58: the quiet branch (the summary stays closed) flashes the holocron and gives the advisor the faction's
-                // transmission line, with its mission-added sound when the event asked for it.
-                if (summary->action == story::SummaryAction::refresh_or_flash && !was_visible && !model_.visible())
-                    announce_transmission(state, summary->mission_sound);
-            }
+    }
+    for (const auto& row : published.events) {
+        if (const auto* goal = std::get_if<story::GoalChanged>(&row.event.payload)) {
+            if (published.incomplete) continue;
+            if (goal->value) model_.set_goal(row_of(*goal->value)); else model_.erase_goal(goal->tag);
+        } else if (const auto* summary = std::get_if<story::SummaryRequest>(&row.event.payload)) {
+            const bool was_visible = model_.visible();
+            model_.request(request_of(summary->action), summary->tag, summary->chapter);
+            // WST-58/144: the quiet branch (the summary stays closed) flashes the holocron until it is pressed, gives the
+            // advisor the faction's transmission line and plays its mission-added sound when the event asked for it.
+            if (summary->action == story::SummaryAction::refresh_or_flash && !was_visible && !model_.visible())
+                announce_transmission(state, summary->mission_sound);
         }
     }
     cursor_ = published.through; // the cursor includes filtered notifications for the other owners
@@ -169,21 +237,29 @@ void StorySummaryWidget::announce_transmission(GalacticMode::State& state, const
                 transmission_ = std::pair{read("Default_Transmission_Message"), read("SFXEvent_Mission_Added")};
             }
     }
-    state.story_hud.apply(story::ConsumerRequest{story::Consumer::gui, "FLASH_GUI", {"b_story_arc_g"}});
-    if (transmission_->first.empty() || !state.battle_text) return;
+    state.story_hud.flash_until_pressed(story_button);
+    const auto text = transmission_->first.empty() || !state.battle_text ? std::string() : state.battle_text(transmission_->first);
+    const auto notice = presentation::ui::story_quiet_notice(text, transmission_->second, sound);
+    if (!notice.sound.empty() && state.audio) state.audio->ui_sound(notice.sound);
+    if (!notice.line) return;
     GalacticMode::State::AdvisorLine line;
-    line.text = godot::String::utf8(state.battle_text(transmission_->first).c_str());
+    line.text = godot::String::utf8(text.c_str());
     line.colour = {255, 255, 255, 255};
-    if (sound) line.sound = transmission_->second;
+    line.sound = notice.line_sound;
     state.approach_text.push_back(std::move(line));
 }
 
 void StorySummaryWidget::close() {
+    if (model_.visible() && state_) { // WST-137: a speech the page left unfinished stops, and so does the movie in the slot
+        if (playback_.speaking() && state_->audio) state_->audio->stop_speech();
+        state_->galactic_movie.stop();
+    }
     // #10359 / WST-84: closing the open summary raises STORY_GENERIC CLOSE_STORY_DIALOG when a plot listens (Remake's intro
     // goals complete on it); the sim completes the goal at the agreed tick, so it moves to the Completed tab on every peer.
     if (model_.visible() && state_ && state_->game && state_->galaxy
         && state_->game->story_listens_for_click(sim::galactic::story::close_story_dialog_click))
         state_->submit_gui_click(std::string(sim::galactic::story::close_story_dialog_click));
+    playback_.closed(); playing_.reset(); // a window opened later starts without a header (WST-137)
     model_.close(); // WST-68: goals read and marked remove-after-viewed go with it
 }
 
@@ -244,19 +320,11 @@ void StorySummaryWidget::rebuild(GalacticMode::State& state) {
     dirty_ = true;
 }
 
-// Fills the dialog from the model: the tabs, the goal list, the chapter's header and recap. Runs when the model changed or
-// the dialog was rebuilt; lists are refilled whole (a handful of rows).
+// Fills the dialog from the model: the tabs and the goal list. Runs when the model changed or the dialog was rebuilt; the
+// list is refilled whole (a handful of rows).
 void StorySummaryWidget::refresh(GalacticMode::State& state) {
     if (!dialog_ || !dialog_->frame) return;
     const auto* selected = model_.selected();
-    recap_ = {};
-    if (selected) {
-        if (const auto chapter = chapter_of(state, *selected)) {
-            if (!chapter->title.empty()) recap_.header = resolve(state, chapter->title);
-            for (const auto& line : chapter->lines)
-                recap_.lines.emplace_back(line.key.empty() ? std::string{} : resolve(state, line.key), line.colour);
-        }
-    }
     list_tags_.clear();
     for (auto& gadget : dialog_->gadgets) {
         auto* control = gadget.control;
@@ -270,46 +338,61 @@ void StorySummaryWidget::refresh(GalacticMode::State& state) {
                 button->set_pressed_no_signal(model_.tab() == StorySummary::Tab::completed);
         } else if (id == "IDC_SUMMARY_DIALOG_ABANDON") {
             control->hide(); // WST-58: no goal can be abandoned, so the control never applies
-        } else if (gadget.kind == "label" && id == "IDC_STATIC") {
-            caption(control, recap_.header); // the incoming-transmission header names the speaker of the shown chapter
         } else if (id == "IDC_GOAL_LIST") {
             auto* list = godot::Object::cast_to<godot::ItemList>(control);
             if (!list) continue;
             list->clear();
+            presentation::ui::StoryGoalInk ink;
+            auto* gradient = godot::Object::cast_to<EawrUiList>(control);
+            if (gradient) gradient->set_row_gradients(true);
             int chosen = -1;
             for (const auto* row : model_.rows()) {
                 // The goal's name is its chapter's first text line; a goal whose file or chapter cannot be read shows its tag.
                 std::string name = row->tag;
+                std::optional<presentation::ui::StoryGoalColours> colours;
                 if (const auto chapter = chapter_of(state, *row)) {
                     if (const auto key = chapter->first_text_key(); !key.empty()) name = resolve(state, key);
+                    colours = ink.next(*chapter, row->completed, model_.listed_viewed(row->tag)); // WST-138
                 }
                 const int index = list->add_item(godot::String::utf8(name.c_str()));
+                if (colours && gradient) gradient->set_item_gradient(index, colour_of(colours->top), colour_of(colours->bottom));
                 list_tags_.push_back(row->tag);
                 if (selected && row->tag == selected->tag) chosen = index;
             }
             if (chosen >= 0) { list->select(chosen); list->ensure_current_is_visible(); }
             else list->deselect_all();
-        } else if (id == "IDC_STORY_RECAP") {
+        }
+    }
+}
+
+void StorySummaryWidget::refresh_recap() {
+    if (!dialog_ || !dialog_->frame) return;
+    for (auto& gadget : dialog_->gadgets) {
+        auto* control = gadget.control;
+        if (!control) continue;
+        if (gadget.kind == "label" && gadget.id == "IDC_STATIC") {
+            caption(control, playback_.header()); // the incoming-transmission header names the speaker of the last titled chapter
+        } else if (gadget.id == "IDC_STORY_RECAP") {
             auto* list = godot::Object::cast_to<godot::ItemList>(control);
             if (!list) continue;
             list->clear();
             const float room = row_room(*list);
-            for (const auto& [text, colour] : recap_.lines) {
+            for (const auto& [text, colour] : playback_.lines()) {
                 for (const auto& row : wrap_row(*list, text, room)) {
                     // A blank row is one space: the list gives an empty item no height, and the blank row would vanish.
                     const int index = list->add_item(godot::String::utf8(row.empty() ? " " : row.c_str()));
                     list->set_item_selectable(index, false);
-                    if (colour) list->set_item_custom_fg_color(index, godot::Color(
-                        static_cast<float>((*colour)[0]) / 255.0F, static_cast<float>((*colour)[1]) / 255.0F,
-                        static_cast<float>((*colour)[2]) / 255.0F, static_cast<float>((*colour)[3]) / 255.0F));
+                    list->set_item_custom_fg_color(index, colour_of(colour));
                 }
             }
-            if (auto* bar = list->get_v_scroll_bar()) bar->set_value(0); // a new chapter opens at its first line
+            if (auto* bar = list->get_v_scroll_bar()) bar->set_value(0); // every step shows the list from its first line (WST-137)
         }
     }
 }
 
 void StorySummaryWidget::open(GalacticMode::State& state) {
+    model_.button_pressed();
+    state.story_hud.stop_flash(story_button);
     if (!has_goals()) return;
     // The button reopens the window at the goal last shown, else at the first goal of the shown tab (newest).
     const auto* goal = model_.selected();
@@ -326,6 +409,11 @@ void StorySummaryWidget::service(GalacticMode::State& state) {
     if (!state.hud || !state.galaxy || !state.game || !state.filesystem) return;
     state_ = &state;
     feed(state);
+    // WST-137: the end of any speech ends the hologram while the window is open.
+    if (state.audio && std::exchange(speeches_ended_, state.audio->speeches_ended()) != state.audio->speeches_ended() && model_.visible()) {
+        playback_.speech_ended();
+        state.galactic_movie.stop();
+    }
     if (state.options.dismiss_story) close(); // capture only: keep the intro summary off the frame
     if (!root_) {
         // The modal layer stops every pointer event, the wheel included, and keeps keys from the map while it is up (#6758).
@@ -347,7 +435,9 @@ void StorySummaryWidget::service(GalacticMode::State& state) {
     // A modal window: while it is up the map and bar beneath take no mouse input (the layer is hidden, so inert, otherwise).
     if (!shown) return;
     if ((!dialog_ || built_size_ != root_->get_size()) && failed_size_ != root_->get_size()) rebuild(state);
-    if (dialog_ && (model_.revision() != drawn_ || dirty_)) { drawn_ = model_.revision(); dirty_ = false; refresh(state); }
+    const bool redraw = model_.revision() != drawn_ || dirty_;
+    if (dialog_ && redraw) { drawn_ = model_.revision(); dirty_ = false; refresh(state); }
+    if (play(state) || (dialog_ && redraw)) refresh_recap();
 }
 
 std::string StorySummaryWidget::report_json() const {
@@ -365,7 +455,7 @@ std::string StorySummaryWidget::report_json() const {
             << ",\"chapter\":" << goal.chapter << ",\"completed\":" << (goal.completed ? "true" : "false")
             << ",\"remove_after_viewed\":" << (goal.remove_after_viewed ? "true" : "false")
             << ",\"viewed\":" << (model_.viewed(goal.tag) ? "true" : "false") << '}';
-    out << "],\"header\":" << json(recap_.header) << ",\"controls\":[";
+    out << "],\"header\":" << json(playback_.header()) << ",\"controls\":[";
     count = 0;
     if (dialog_) for (const auto& gadget : dialog_->gadgets) if (gadget.control) {
         const auto rect = gadget.control->get_global_rect();
@@ -384,17 +474,24 @@ std::string StorySummaryWidget::report_json() const {
                 out << ",\"scroll\":" << bar->get_value() << ",\"scroll_max\":" << std::max(0.0, bar->get_max() - bar->get_page());
             out << ",\"items\":[";
             for (int item = 0; item < list->get_item_count(); ++item) {
-                const auto colour = list->get_item_custom_fg_color(item);
+                auto colour = list->get_item_custom_fg_color(item), bottom = colour;
+                if (const auto* drawn = godot::Object::cast_to<EawrUiList>(list))
+                    if (const auto gradient = drawn->get_item_gradient(item); gradient.size() == 2) { colour = gradient[0]; bottom = gradient[1]; }
+                const auto bytes = [](const godot::Color& c) {
+                    const auto part = [](const float v) { return std::to_string(static_cast<int>(v * 255.0F + 0.5F)); };
+                    return '[' + part(c.r) + ',' + part(c.g) + ',' + part(c.b) + ',' + part(c.a) + ']';
+                };
                 out << (item ? "," : "") << "{\"text\":" << json(text_of(list->get_item_text(item)))
                     << ",\"selected\":" << (list->is_selected(item) ? "true" : "false")
-                    << ",\"colour\":[" << static_cast<int>(colour.r * 255.0F + 0.5F) << ',' << static_cast<int>(colour.g * 255.0F + 0.5F)
-                    << ',' << static_cast<int>(colour.b * 255.0F + 0.5F) << ',' << static_cast<int>(colour.a * 255.0F + 0.5F) << "]}";
+                    << ",\"colour\":" << bytes(colour) << ",\"colour_bottom\":" << bytes(bottom) << '}';
             }
             out << ']';
         }
         out << '}';
     }
-    out << "]}";
+    out << "],\"speaking\":" << (playback_.speaking() ? "true" : "false") << ",\"movie\":";
+    if (state_) state_->galactic_movie.write_report(out); else out << "null";
+    out << '}';
     return out.str();
 }
 

@@ -4,6 +4,7 @@
 #include "legacy/registry.hpp"
 #include "shader_adapter.hpp"
 #include "../../../apps/viewer/src/family_textures.hpp"
+#include "../../../apps/viewer/src/shield_shell.hpp"
 
 #include <string>
 #include <string_view>
@@ -32,10 +33,13 @@ void check(const bool condition, const std::string_view message);
 [[nodiscard]] const legacy::Uniform* uniform(const std::vector<legacy::Uniform>& uniforms, const std::string_view name);
 void registry_contracts();
 void source_contracts();
+void shield_strength_contracts();
 void depth_range_contracts();
+void fade_order_contracts();
 void selector_contracts();
 void binding_contracts();
 void gloss_colorize_contracts();
+void highlight_eye_contracts();
 void vegetation_contracts();
 void bump_colorize_contracts();
 void ownership_colorization_contracts();

@@ -1,4 +1,5 @@
 #include "scheduler_internal.hpp"
+#include "../script_directories.hpp"
 #include "eawr/core/script_profile.hpp"
 
 #include "eawr/script/program_identity.hpp"
@@ -102,7 +103,8 @@ void dispatch(Instance& instance, const ScriptEvent& event) {
         if (record_fault(instance)) return;
         if (status != 0) {
             const ::std::string text = logged_error(instance, state);
-            add_lua_error(instance, error_code(text), "dispatch " + event.name + ": " + text);
+            add_lua_error(instance, error_code(text), "dispatch " + event.name + ": " + text,
+                instance.sandbox->error_place(state));
             lua_settop(state, 0);
             if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
             return;
@@ -132,6 +134,26 @@ void signal_thread(Instance& instance, const ScriptEvent& event) {
     instance.queued_events += 2;
 }
 
+// The value at `index` when it is nil, a boolean, a number, a string or a handle; nothing otherwise. Reads only.
+::std::optional<Value> plain_value(Instance& instance, lua_State* state, const int index) {
+    sf::HostHandle handle;
+    switch (lua_type(state, index)) {
+    case LUA_TNIL:
+        return Value{};
+    case LUA_TBOOLEAN:
+        return Value{lua_toboolean(state, index) != 0};
+    case LUA_TNUMBER:
+        return Value::number(lua_tonumber(state, index));
+    case LUA_TSTRING:
+        return Value::text(::std::string(lua_tostring(state, index), lua_strlen(state, index)));
+    case LUA_TUSERDATA:
+        if (instance.sandbox->to_handle(state, index, handle)) return Value{Handle{handle.kind, handle.id, handle.aux}};
+        return ::std::nullopt;
+    default:
+        return ::std::nullopt;
+    }
+}
+
 // The global function with the event's arguments (#79); nothing when the
 // global is absent or not a function (L-10).
 void call_global(Instance& instance, const ScriptEvent& event) {
@@ -144,12 +166,17 @@ void call_global(Instance& instance, const ScriptEvent& event) {
     }
     const Mark mark = instance.pump_mark();
     for (const Value& argument : event.arguments) push_value(state, argument);
-    const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), 0, 0);
+    instance.call_facts = event.parameter ? &*event.parameter : nullptr;
+    const bool question = instance.answers != nullptr && event.key.producer == producer_script_question;
+    const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), question ? 1 : 0, 0);
+    instance.call_facts = nullptr;
     if (record_fault(instance)) return;
     if (status != 0) {
         const ::std::string text = logged_error(instance, state);
-        add_lua_error(instance, error_code(text), "call " + event.name + ": " + text);
+        add_lua_error(instance, error_code(text), "call " + event.name + ": " + text, instance.sandbox->error_place(state));
         if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
+    } else if (question) {
+        instance.answers->at(static_cast<::std::size_t>(event.key.sequence)) = plain_value(instance, state, -1);
     }
     lua_settop(state, 0);
 }
@@ -163,7 +190,10 @@ void start_thread(Instance& instance, const ScriptEvent& event) {
     lua_pushlstring(state, event.name.data(), event.name.size());
     const int status = lua_pcall(state, 1, 0, 0);
     if (record_fault(instance)) return;
-    if (status != 0) add_lua_error(instance, codes::script_error, "start thread " + event.name + ": " + logged_error(instance, state));
+    if (status != 0) {
+        add_lua_error(instance, codes::script_error, "start thread " + event.name + ": " + logged_error(instance, state),
+            instance.sandbox->error_place(state));
+    }
     lua_settop(state, 0);
 }
 
@@ -199,7 +229,10 @@ bool after_resume(Instance& instance, const ::std::size_t index, lua_State* thre
     bool live = false;
     if (status != 0) {
         const ::std::string text = pushed_site != nullptr ? error_text(thread) + *pushed_site : logged_error(instance, thread);
-        add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text);
+        // A failure the host pushed left the thread where it made the call.
+        const sf::ScriptPlace pushed = pushed_site != nullptr ? instance.sandbox->place(thread) : sf::ScriptPlace{};
+        add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text,
+            pushed_site != nullptr ? &pushed : instance.sandbox->error_place(thread));
         if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
     } else {
         lua_Debug activation;
@@ -749,6 +782,8 @@ core::Result<ScriptScheduler> ScriptScheduler::create(SessionConfig config, Modu
         config.quotas.instructions_per_service <= 0 || config.quotas.memory_bytes == 0) {
         return core::Result<ScriptScheduler>::failure(detail::make_error(codes::invalid_request, "invalid quotas"));
     }
+    // Before anything reads them: the saved session identity holds the normalised directories.
+    config.script_directories = normalised_script_directories(::std::move(config.script_directories));
     auto impl = ::std::make_unique<Impl>();
     impl->shared = ::std::make_unique<detail::Shared>();
     impl->shared->config = ::std::move(config);
@@ -1587,6 +1622,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
             ::std::none_of(instance->slots.begin(), instance->slots.end(), [](const auto& slot) { return slot.live; });
         if (instance->outcome == InstanceOutcome::running && !object_finished) continue;
         report.removed_instances.push_back(instance->id);
+        if (instance->outcome == InstanceOutcome::exited) report.exited_instances.push_back(instance->id);
         impl_->instances.erase(instance->id);
         ++impl_->instance_revision;
     }
@@ -1770,6 +1806,7 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
             instance->slots.begin(), instance->slots.end(), [](const auto& slot) { return slot.live; });
         if (instance->outcome == InstanceOutcome::running && !object_finished) continue;
         report.removed_instances.push_back(instance->id);
+        if (instance->outcome == InstanceOutcome::exited) report.exited_instances.push_back(instance->id);
         impl_->instances.erase(instance->id);
         ++impl_->instance_revision;
     }
@@ -1805,29 +1842,63 @@ core::Result<::std::optional<Value>> ScriptScheduler::read_global(
     lua_State* state = target.sandbox->state();
     const int top = lua_gettop(state);
     target.sandbox->push_global(name);
-    ::std::optional<Value> value;
-    detail::sf::HostHandle handle;
-    switch (lua_type(state, -1)) {
-    case LUA_TNIL:
-        value = Value{};
-        break;
-    case LUA_TBOOLEAN:
-        value = Value{lua_toboolean(state, -1) != 0};
-        break;
-    case LUA_TNUMBER:
-        value = Value::number(lua_tonumber(state, -1));
-        break;
-    case LUA_TSTRING:
-        value = Value::text(::std::string(lua_tostring(state, -1), lua_strlen(state, -1)));
-        break;
-    case LUA_TUSERDATA:
-        if (target.sandbox->to_handle(state, -1, handle)) value = Value{Handle{handle.kind, handle.id, handle.aux}};
-        break;
-    default:
-        break;
-    }
+    auto value = detail::plain_value(target, state, -1);
     lua_settop(state, top);
     return ReadResult::success(::std::move(value));
+}
+
+core::Result<ScriptAnswers> ScriptScheduler::ask(const ::std::uint64_t id, const ::std::span<const ScriptQuestion> questions) {
+    using AskResult = core::Result<ScriptAnswers>;
+    if (auto usable = impl_->check_usable(); !usable) return AskResult::failure(usable.error());
+    if (!impl_->shared->config.galactic_clock || !impl_->instances.contains(id))
+        return AskResult::failure(detail::make_error(codes::invalid_request, "a question requires a live instance on the galactic clock"));
+    const sim::InlineExecutor executor;
+    auto phase = begin_phase(executor);
+    if (!phase) return AskResult::failure(phase.error());
+    ScriptAnswers out;
+    out.values.resize(questions.size());
+    ::std::optional<core::Diagnostic> failure;
+    try {
+        detail::Instance& instance = *impl_->instances.at(id);
+        const ::std::uint64_t tick = impl_->completed_tick + 1;
+        for (auto iterator = impl_->pending.begin(); iterator != impl_->pending.end() && iterator->first.tick <= tick;) {
+            if (iterator->second.target != id) { ++iterator; continue; }
+            auto node = impl_->pending.extract(iterator++);
+            instance.inbox.push_back(::std::move(node.mapped()));
+        }
+        for (::std::size_t index = 0; index < questions.size(); ++index) {
+            ScriptEvent event;
+            event.key = {tick, producer_script_question, id, index};
+            event.target = id;
+            event.kind = ScriptEvent::Kind::call;
+            event.name = questions[index].name;
+            event.arguments = questions[index].arguments;
+            instance.inbox.push_back(::std::move(event));
+        }
+        if (impl_->immediate_host) {
+            // A shadow of its own that is never published.
+            auto captured = impl_->immediate_host->capture();
+            if (!captured) failure = captured.error();
+            else if (!captured.value()) failure = detail::make_error(codes::invalid_request, "immediate effect capture is null");
+            else instance.begin_immediate(::std::move(captured).value());
+        }
+        if (!failure) {
+            instance.answers = &out.values;
+            detail::service_instance_guarded(instance, tick, true, impl_->galactic_frame);
+            instance.answers = nullptr;
+            detail::settle_memory(instance); // as in service(): a spent memory quota is a fault too
+            out.outcome = instance.outcome;
+            out.exit_called = instance.exit_called;
+            out.diagnostics = ::std::move(instance.staging.diagnostics);
+            if (impl_->immediate_host) instance.end_immediate();
+        }
+    } catch (const ::std::exception& error) {
+        failure = detail::make_error(codes::invalid_request, ::std::string("the question failed on the host: ") + error.what());
+    }
+    // Replaces every instance with its state at begin_phase and brings the delivered events back.
+    if (auto restored = phase.value()->rollback(); !restored) return AskResult::failure(restored.error());
+    if (failure) return AskResult::failure(::std::move(*failure));
+    return AskResult::success(::std::move(out));
 }
 
 core::Result<void> ScriptScheduler::stamp_galactic_object_service(::std::uint64_t instance, bool first,

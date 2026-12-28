@@ -29,6 +29,11 @@ inline constexpr const char* kGodotDataFolder = "godot";
 // ~/Library/Application Support/Godot/app_userdata/EAWR Viewer. Empty if no data folder can be found.
 // Godot 4 uses this folder for user:// unless a project sets a custom user dir; ours does not.
 [[nodiscard]] fs::path default_user_data_dir();
+// USERPROFILE and USERNAME, or HOME and USER on Linux and macOS; empty when not set.
+[[nodiscard]] fs::path home_folder();
+[[nodiscard]] std::string user_name();
+// C:\Users\<SHORT~1> for a folder that exists, as some programs write it; empty on Linux and macOS.
+[[nodiscard]] fs::path short_form(const fs::path& path);
 
 struct LauncherState {
     std::optional<fs::path> game_root;

@@ -251,6 +251,7 @@ CollisionMesh collision_mesh(std::vector<CollisionTriangle> triangles, const std
     std::iota(build.order.begin(), build.order.end(), 0U);
     build.nodes.emplace_back();
     build.split(0, 0, static_cast<std::uint32_t>(build.source.size()));
+    build.nodes.shrink_to_fit(); // the tree never grows again
     mesh.nodes = std::move(build.nodes);
     mesh.grid_exponent = collision_grid_exponent({mesh.nodes[0].min, mesh.nodes[0].max});
     std::vector<CollisionTriangle> ordered;

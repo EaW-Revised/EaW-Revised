@@ -61,8 +61,24 @@ void dx8_mesh_contracts() {
             name + " unauthored Emissive and Specular keep the effect initializers");
     }
 
+    // BML-01: only the two batched programs light with the stored normal; what is derived from them keeps the placed one.
+    const std::string_view stored = "normalize(dot(CUSTOM0.xyz, CUSTOM0.xyz) > 0.0 ? CUSTOM0.xyz : mat3(MODEL_MATRIX) * NORMAL)";
+    for (const legacy::Family& family : legacy::families) {
+        const bool batched = family.program == "BatchMeshGloss.fx" || family.program == "BatchMeshAlpha.fx";
+        const std::string_view text = family.shader(admitted_pass(family));
+        check((text.find(stored) != std::string_view::npos) == batched && family.stored_light_normals == batched,
+            std::string(family.program) + (batched ? " lights with the stored normal" : " does not light with the stored normal"));
+    }
+    auto merged = admissible(gloss, RenderPass::opaque);
+    check(legacy::stored_light_normals(merged) && legacy::carries_custom0(merged)
+            && legacy::authored_normal(merged) == legacy::AuthoredNormal::empty_channel,
+        "an object the original does not merge keeps the placed normal: its channel stays empty");
+    merged.merged_object = true;
+    check(legacy::authored_normal(merged) == legacy::AuthoredNormal::channel && legacy::carries_custom0(merged),
+        "a merged object carries the stored normal beside the placed one");
+
     const std::string gloss_source(gloss.shader(RenderPass::opaque));
-    check(gloss_source.find("render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;")
+    check(gloss_source.find("render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;")
                 != std::string::npos
             && gloss_source.find("uniform vec3 eawr_diffuse") != std::string::npos
             && gloss_source.find("        eawr_light_scale.a), 0.0, 1.0);") != std::string::npos
@@ -197,16 +213,30 @@ void unbound_sampler_contracts() {
         {&legacy::dx8_mesh::mesh_alpha_gloss_family, "GlossTexture", legacy::UnboundSampler::white},
         {&legacy::rskin::alpha_gloss_family, "GlossTexture", legacy::UnboundSampler::white},
         {&legacy::mesh_gloss_colorize::family, "GlossTexture", legacy::UnboundSampler::white},
-        {&legacy::mesh_bump_light::family, "NormalTexture", legacy::UnboundSampler::white},
+        {&legacy::rskin::gloss_colorize_family, "GlossTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_bump_light::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_bump_reflect_colorize::mesh_family, "NormalTexture", legacy::UnboundSampler::white},
         {&legacy::mesh_bump_reflect_colorize::rskin_family, "NormalTexture", legacy::UnboundSampler::white},
         {&legacy::mesh_heat::family, "DistortionTexture", legacy::UnboundSampler::white},
+        {&legacy::al_default::family, "m_diffuseTexture", legacy::UnboundSampler::white},
         {&legacy::bump_colorize::mesh_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::bump_colorize::rskin_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_bump_spec_glow_colorize::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_bump_spec_glow_colorize::family, "SpecularTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_spec_colorize::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_spec_colorize::family, "GlossTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::terrain_mesh::bump_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_alpha_colorize::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_alpha_colorize::family, "AlphaTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::stargate3::family, "NormalMap_2581", legacy::UnboundSampler::black_opaque},
+        {&legacy::stargate3::family, "TextureMap_8490", legacy::UnboundSampler::black_opaque},
+        {&legacy::stargate3::family, "TextureMap_3384", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_bump_lobes_colorize::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_shield::family, "WaveTexture", legacy::UnboundSampler::black_opaque},
         {&legacy::mesh_shield::family, "DistortionTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::planet_deathstar::family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::planet_deathstar::family, "CloudTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::planet_deathstar::family, "CloudNormalTexture", legacy::UnboundSampler::black_opaque},
     };
     check(legacy::unbound_texel(legacy::UnboundSampler::white) == std::array<std::uint8_t, 4>{255, 255, 255, 255}
             && legacy::unbound_texel(legacy::UnboundSampler::black_opaque) == std::array<std::uint8_t, 4>{0, 0, 0, 255},

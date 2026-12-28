@@ -3,6 +3,7 @@
 #include "eawr/presentation/lighting/distance_fog.hpp"
 
 #include "distance_fog_source.hpp"
+#include "legacy/mesh_additive_reflection.hpp"
 #include "shader_adapter.hpp"
 
 #include <array>
@@ -12,7 +13,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -75,6 +80,27 @@ void value_contracts() {
     expect(near_value(full[0], 0.8F) && near_value(full[1], 0.9F) && near_value(full[2], 1.0F), "beyond the end it is the fog colour");
 }
 
+// R-FOG-10: what an effect gets. The range alone decides, never the switch.
+void effect_contracts() {
+    const auto near_of = [](const FogVals& vals) { return (1.0F - vals.y) / vals.x; };
+    const auto end_of = [](const FogVals& vals) { return -vals.y / vals.x; };
+    DistanceFog fog{true, {0.5F, 0.5F, 0.5F}, 400.0F, 2400.0F};
+    const FogVals on = effect_fog_vals(fog);
+    expect(on == fog_vals(fog), "with the fog on an effect gets the pair our own shaders get");
+    fog.enabled = false;
+    expect(effect_fog_vals(fog) == on, "turning the fog off does not change the pair of an effect");
+    expect(fog_vals(fog) == FogVals{} && fog_globals(fog).enabled == 0.0F, "our own shaders still get no fog, and the switch is off");
+    const FogVals unset = effect_fog_vals(std::nullopt);
+    expect(near_value(near_of(unset), 10000.0F, 0.1F) && near_value(end_of(unset), 15000.0F, 0.1F), "without an environment the range is 10000 to 15000");
+    const float infinite = std::numeric_limits<float>::infinity();
+    for (const auto& [start, end] : {std::pair{700.0F, 700.0F}, std::pair{900.0F, 700.0F}, std::pair{0.0F, 0.0F}, std::pair{0.0F, infinite},
+             std::pair{-infinite, 700.0F}, std::pair{std::numeric_limits<float>::quiet_NaN(), 700.0F}, std::pair{0.0F, std::numeric_limits<float>::denorm_min()}}) {
+        const DistanceFog unusable{true, {0.5F, 0.5F, 0.5F}, start, end};
+        expect(effect_fog_vals(unusable) == unset, "a range without a usable length gives an effect the unset range");
+        expect(fog_globals(unusable) == FogGlobals{}, "and draws no fog");
+    }
+}
+
 void decode_contracts() {
     Record record;
     record.add(fog_color_field_id, floats({0.5F, 0.6F, 0.7F}));
@@ -119,8 +145,20 @@ void program_contracts() {
     expect(program_fades_to_fog("MeshGloss.fx") && program_fades_to_fog("meshgloss.fxo") && program_fades_to_fog("data/art/shaders/BatchMeshGloss.fx"),
            "the opaque gloss programs are fogged, whatever the spelling");
     expect(program_fades_to_fog("RSkinGloss.fx") && program_fades_to_fog("Planet.fx"), "skinned gloss and the planet are fogged");
-    expect(!program_fades_to_fog("MeshAdditive.fx") && !program_fades_to_fog("MeshShield.fx") && !program_fades_to_fog("Skydome.fx"),
-           "additive, shield and sky programs write a constant fog output and stay unfogged");
+    expect(program_fades_to_fog("MeshBumpSpecColorize.fx"), "the specular-map colorize effect computes the fog factor (CEM-26)");
+    expect(program_fades_to_fog("MeshBumpAlphaColorize.fx") && program_fades_to_fog("FSAMeshGlow.fxo"),
+           "the mod-shipped alpha-map and constant-glow effects compute the fog factor (CEM-27, CEM-28)");
+    for (const char* name : {"MeshGlow.fx", "MeshBumpLight.fx", "MeshBumpReflectColorize1.fx", "MeshBumpSpecGlowColorize.fx", "MeshShieldFarseer.fxo",
+             "Planet_Shim_Closeup.fx", "MeshAlphaScrollLit.fx", "MeshGlowBrightness.fx"})
+        expect(program_fades_to_fog(name), std::string(name) + " computes the fog factor");
+    expect(fog_program_key("MeshAlphaScrollLit.fx") == "meshalphascroll" && fog_program_key("MeshGlowBrightness.fx") == "meshglow", "a project label stands for the file it was chosen from");
+    expect(program_fades_to_fog("MeshAdditiveReflection.fx"), "the additive reflection computes the fog factor (CEM-29)");
+    expect(program_fades_to_fog("TerrainRenderBump.fx") && program_fades_to_fog("TerrainFogOfWar.fx")
+               && program_fades_to_fog("TerrainWater.fx"),
+           "the land ground, its fog-of-war pass and the land water compute the fog factor (R-FOG-09)");
+    expect(!program_fades_to_fog("MeshAdditive.fx") && !program_fades_to_fog("MeshShield.fx") && !program_fades_to_fog("Skydome.fx")
+               && !program_fades_to_fog("Nebula.fx"),
+           "plain additive, shield, sky and nebula (NBE-07) programs write a constant fog output and stay unfogged");
     expect(!program_fades_to_fog("") && !program_fades_to_fog("Unknown.fx"), "unknown names are unfogged");
 }
 
@@ -143,20 +181,45 @@ void source_contracts() {
         expect(factor != std::string::npos && factor > vertex_end, "the factor is computed per pixel in the fragment stage");
         const auto blend = text.rfind("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, eawr_distance_fog_factor);");
         const auto last_brace = text.rfind('}');
-        expect(blend != std::string::npos && blend < last_brace && text.find("ALBEDO = eawr_linear_to_srgb") < blend,
+        expect(blend != std::string::npos && blend < last_brace && text.find("ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb") < blend,
                "the blend is the last statement of the fragment stage, after the adapter's own ALBEDO write");
         expect(!source::fogged(text), "an already fogged source is not fogged twice");
         expect(text.size() > std::string_view(meshgloss_shader_opaque).size(), "the source only grows");
     }
     expect(source::fogged(meshgloss_shader_alpha).has_value(), "the blended (alpha) MeshGloss adapter can be fogged");
+    const auto additive = source::fogged(eawr::presentation::godot_backend::legacy::mesh_additive_reflection::shader(
+        eawr::presentation::RenderPass::transparent));
+    expect(additive && additive->rfind("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, eawr_distance_fog_factor);")
+                   != std::string::npos,
+           "the additive reflection is blended toward the fog colour before it is added (R-FOG-08)");
     expect(!source::fogged(R"(shader_type spatial;
-render_mode blend_add;
+render_mode blend_mul;
 void fragment() { ALBEDO = vec3(1.0); }
 )"),
-           "an additive source is left alone");
+           "a multiplied source is left alone");
     expect(!source::fogged(R"(shader_type spatial;
 void vertex() { }
 )"), "a source without a fragment stage is left alone");
+    constexpr std::string_view ground = R"(shader_type spatial;
+void vertex() { }
+void fragment() { ALBEDO = vec3(0.5); }
+void light() { DIFFUSE_LIGHT += vec3(1.0); }
+)";
+    const auto faded = source::fogged(ground);
+    const auto covered = faded ? source::with_fogged_multiply(*faded, "sight()", FogCurve{2.0F, 1.0F}) : std::nullopt;
+    const auto own = covered ? covered->find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, ") : std::string::npos;
+    const auto pass = covered ? covered->find("ALBEDO *= mix(eawr_distance_fog_color, sight(), min(exp(-2.000000") : std::string::npos;
+    expect(own != std::string::npos && pass != std::string::npos && own < pass && pass < covered->find("void light()"),
+           "the ground fades first, then the fog-of-war pass multiplies it, faded by its own curve (R-FOG-09)");
+    // Ground without a fog-of-war grid is ground in full sight: the text of the grid with white for the sight, each step with its own curve.
+    const auto thick = source::fogged(ground, FogCurve{3.0F, 0.5F});
+    auto grid = thick ? source::with_fogged_multiply(*thick, "sight()", FogCurve{2.0F, 1.0F}) : std::nullopt;
+    const auto seen = thick ? source::with_fogged_multiply(*thick, "vec3(1.0)", FogCurve{2.0F, 1.0F}) : std::nullopt;
+    if (const auto at = grid ? grid->find("sight()") : std::string::npos; at != std::string::npos) grid->replace(at, 7U, "vec3(1.0)");
+    const auto white = seen ? seen->find("ALBEDO *= mix(eawr_distance_fog_color, vec3(1.0), min(exp(-2.000000") : std::string::npos;
+    expect(white != std::string::npos && seen->find("exp(-3.000000") < white && grid == seen,
+           "ground in full sight is multiplied by white, which fades to the fog colour by the second curve (R-FOG-09)");
+    expect(!source::with_fogged_multiply(ground, "sight()"), "a second pass needs a fogged ground");
     const auto no_vertex = source::fogged(R"(shader_type spatial;
 void fragment() { ALBEDO = vec3(0.5); }
 )");
@@ -188,8 +251,36 @@ void fog_globals_never_carry_over() {
     expect(fog_factor(fog_globals(std::nullopt).vals, 123456.0F) == 1.0F, "neutral values give factor 1 at any distance");
 }
 
+void scenes_keep_their_own_fog() {
+    const int menu = 0, battle = 0, helper = 0;
+    const FogGlobals fog = fog_globals(DistanceFog{true, {0.2F, 0.4F, 0.8F}, 500.0F, 3500.0F});
+    SceneFogs fogs;
+    expect(fogs.drawn() == FogGlobals{}, "without a scene nothing is fogged");
+    fogs.set(&menu, FogGlobals{});
+    fogs.set(&battle, fog);
+    expect(fogs.drawn() == fog, "the scene that set its fog last is drawn");
+    fogs.leave(&helper);
+    expect(fogs.drawn() == fog, "a renderer without a scene does not change the fog when it goes (#8286)");
+    fogs.show(&battle, false);
+    expect(fogs.drawn() == FogGlobals{}, "the overview draws no fog (R-FOG-08)");
+    fogs.set(&battle, fog);
+    expect(fogs.drawn() == FogGlobals{}, "an environment change in the overview keeps the fog off");
+    fogs.show(&battle, true);
+    expect(fogs.drawn() == fog, "leaving the overview draws it again");
+    fogs.set(&menu, FogGlobals{});
+    expect(fogs.drawn() == FogGlobals{}, "a scene without fog that becomes current draws none");
+    fogs.set(&battle, fog);
+    fogs.show(&battle, false);
+    fogs.leave(&battle);
+    expect(fogs.drawn() == FogGlobals{}, "a scene that ends leaves no fog behind");
+    fogs.set(&battle, fog);
+    expect(fogs.drawn() == fog, "the next scene does not inherit the overview switch");
+}
+
 int main() {
+    scenes_keep_their_own_fog();
     value_contracts();
+    effect_contracts();
     decode_contracts();
     program_contracts();
     source_contracts();

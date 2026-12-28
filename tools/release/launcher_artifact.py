@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PIN = ROOT / "config/launcher-pin.json"
+VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.[1-9][0-9]{0,2})?")  # the rule of release_version.VERSION: a hotfix has a fourth part
 
 
 def read_pin(path: Path = DEFAULT_PIN) -> dict:
@@ -19,7 +20,7 @@ def read_pin(path: Path = DEFAULT_PIN) -> dict:
     version = pin.get("launcher_version", "")
     artifact = pin.get("artifact", {})
     protocol = pin.get("protocol", {})
-    if (not re.fullmatch(r"\d+\.\d+\.\d+", version)
+    if (not VERSION.fullmatch(version)
             or artifact.get("file") != f"eawr-launcher-{version}.zip"
             or not re.fullmatch(r"[0-9a-f]{64}", artifact.get("sha256", ""))
             or protocol.get("major") != 1

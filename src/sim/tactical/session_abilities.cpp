@@ -14,6 +14,7 @@
 #include "orders_internal.hpp"
 #include "staging.hpp"
 #include "session_impl.hpp"
+#include "session_land_garrison.hpp"
 #include "session_services.hpp"
 #include "eawr/sim/tactical/combat_modifiers.hpp"
 #include "tactical_internal.hpp"
@@ -33,6 +34,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -168,7 +170,7 @@ core::Result<void> TacticalSession::Impl::service_jamming(std::vector<LiveUnit>&
                     state.jammer_registered = false;
                     state.jammer_remaining = 0;
                     if (manual) static_cast<void>(deactivate_ability(profile->abilities[*ordinary],
-                        source.abilities->slots[*ordinary], tick));
+                        source.abilities->slots[*ordinary], tick, AbilityEndCause::nebula));
                 }
                 registered = registered || state.jammer_registered;
             }
@@ -443,15 +445,22 @@ const SpecialAbilityProfile* TacticalSession::Impl::beam_profile(const LiveUnit&
 bool TacticalSession::Impl::beam_target_valid(const LiveUnit& source, const LiveUnit& target,
     const SpecialAbilityProfile& nested, const bool admission) const {
     const auto* profile = combat.find(target.state.type_id);
-    return target.durability && target.durability->hull.raw() > 0 && profile != nullptr
+    return target.durability && profile != nullptr
         && players_hostile(snapshot_players, source.state.owner, target.state.owner)
-        && !(target.nebula && target.nebula->present)
-        && special_type_matches(nested.filter, target.state.type_id, profile->category_bits)
-        && (nested.kind != SpecialAbilityKind::energy_weapon || profile->living_projectile_collision)
-        && (nested.kind != SpecialAbilityKind::leech_shields || !admission || (target.durability->shields.raw() > 0
-            && shields_online(*health_profile(target), *target.durability)))
-        // U-09: only the supported space-ship locomotor is admitted until the virtual exclusion is identified.
-        && (nested.kind != SpecialAbilityKind::tractor_beam || motion.find(target.state.type_id) != nullptr);
+        && special_target_admitted(nested, special_target_state(target, *profile), admission);
+}
+
+SpecialTargetState TacticalSession::Impl::special_target_state(const LiveUnit& target, const CombatProfile& profile) const {
+    SpecialTargetState state;
+    state.type = target.state.type_id;
+    state.categories = profile.category_bits;
+    state.living = target.durability && target.durability->hull.raw() > 0;
+    state.in_nebula = target.nebula && target.nebula->present;
+    state.shields_up = target.durability && target.durability->shields.raw() > 0
+        && shields_online(*health_profile(target), *target.durability);
+    state.projectile_collision = profile.living_projectile_collision;
+    state.ship_locomotor = motion.find(target.state.type_id) != nullptr;
+    return state;
 }
 
 bool TacticalSession::Impl::beam_in_range(const LiveUnit& source, const LiveUnit& target,
@@ -566,13 +575,14 @@ std::uint32_t TacticalSession::Impl::energy_hardpoint(const LiveUnit& source, co
     return chosen;
 }
 
-void TacticalSession::Impl::release_beam(LiveUnit& unit, const AbilityKind kind, const std::uint64_t tick) const {
+void TacticalSession::Impl::release_beam(LiveUnit& unit, const AbilityKind kind, const std::uint64_t tick,
+    const AbilityEndCause cause) const {
     const auto* nested = beam_profile(unit, kind);
     if (!nested || !unit.abilities) return;
     const auto& profile = *abilities.find(unit.state.type_id);
     const auto slot = *ability_slot(profile, kind);
     auto& state = unit.abilities->slots[slot];
-    const auto switched = deactivate_ability(profile.abilities[slot], state, tick);
+    const auto switched = deactivate_ability(profile.abilities[slot], state, tick, cause);
     unit.abilities->replan_due = unit.abilities->replan_due || switched.speed;
     if (switched.changed && kind == AbilityKind::tractor_beam)
         state.ready_tick = tick + profile.abilities[slot].recharge_frames; // U-09 conservative full recharge
@@ -756,19 +766,18 @@ core::Result<void> TacticalSession::Impl::service_beams(std::vector<LiveUnit>& u
                 const bool continuing = laser && gates_ok && special.laser_ending && tick < special.laser_end_tick;
                 const bool target_found = target != units.end() && target->state.entity_id == state.target;
                 const bool target_lost = !target_found || !target->durability || target->durability->hull.raw() <= 0;
+                const bool usable = gates_ok && (kind != AbilityKind::leech_shields
+                    || ability_ready(profile.abilities[slot], state, ability_gate(source, tick), tick)); // WLS-03, WHZ-25
                 if (continuing) {
                     // nothing to check: the target is gone
-                } else if (!gates_ok
-                    || (kind == AbilityKind::leech_shields
-                        && !ability_ready(profile.abilities[slot], state, ability_gate(source, tick), tick)) // WLS-03, WHZ-25
-                    || !target_found
+                } else if (!usable || !target_found
                     || !beam_target_valid(source, *target, *nested, false) || !beam_in_range(source, *target, *nested)
                     || (state.target_hardpoint != no_hardpoint && !target_hardpoint_standing(*target, state.target_hardpoint))) {
                     if (laser && gates_ok && target_lost && special.laser_fired && !special.laser_ending
                         && nested->laser_continuation_frames > 0) {
                         detach_laser(source, *nested, special, tick);
                     } else {
-                        release_beam(source, kind, tick);
+                        release_beam(source, kind, tick, usable ? AbilityEndCause::target_lost : AbilityEndCause::unavailable);
                     }
                 } else if (laser && laser_pass) {
                     fire_laser(source, *nested, slot, special, *target, tick);
@@ -801,6 +810,23 @@ core::Result<void> TacticalSession::Impl::service_beams(std::vector<LiveUnit>& u
     return core::Result<void>::success();
 }
 
+bool TacticalSession::Impl::upgrade_enables(const std::vector<PlayerEconomy>& accounts, const PlayerId owner,
+    const TypeId type, const std::string_view name) const {
+    for (const auto& account : accounts) {
+        const bool own = account.player == owner;
+        if (!own && !allied(account.player, owner)) continue;
+        for (const auto& held : account.completed) {
+            const auto* upgrade = economy.upgrade(held.type);
+            if (upgrade == nullptr) continue;
+            for (const auto& rule : upgrade->ability_enables) {
+                if ((!own && !rule.all_allies) || rule.ability_name != name) continue;
+                if (std::binary_search(rule.applicable.begin(), rule.applicable.end(), type)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<const SpecialAbilityProfile*> TacticalSession::Impl::redirect_blaster_handlers(const LiveUnit& defender,
     const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers, const NamedAbilityLocks& locks) const {
     std::vector<const SpecialAbilityProfile*> result;
@@ -825,21 +851,7 @@ std::vector<const SpecialAbilityProfile*> TacticalSession::Impl::redirect_blaste
         if (!locks.empty())
             enabled = named_ability_enabled(locks, defender.state.owner, defender.state.type_id, name, enabled);
         // WRB-13: a held upgrade's enable is taken as the later write, so it also wins over a lock.
-        if (!enabled) {
-            for (const auto& account : staged_ledgers) {
-                const bool own = account.player == defender.state.owner;
-                if (!own && !allied(account.player, defender.state.owner)) continue;
-                for (const auto& held : account.completed) {
-                    const auto* upgrade = economy.upgrade(held.type);
-                    if (upgrade == nullptr) continue;
-                    for (const auto& rule : upgrade->ability_enables) {
-                        if ((!own && !rule.all_allies) || rule.ability_name != name) continue;
-                        if (std::binary_search(rule.applicable.begin(), rule.applicable.end(), defender.state.type_id)) enabled = true;
-                    }
-                }
-            }
-        }
-        if (enabled) result.push_back(&special);
+        if (enabled || upgrade_enables(staged_ledgers, defender.state.owner, defender.state.type_id, name)) result.push_back(&special);
     }
     return result;
 }
@@ -896,17 +908,22 @@ core::Result<void> TacticalSession::Impl::service_laser_defence(const std::vecto
     });
     if (!searched) return searched;
     // WLD-05: one shot per look, the first in projectile order. An earlier unit's zap this frame removes its
-    // shot from the later units' search, so a conflict re-reads the list past the shot just taken.
+    // shot from the later units' search, so a conflict re-reads the list past the shot just taken. The published list
+    // never changes, so the first zap starts a new one.
+    std::vector<Projectile> marked;
     for (std::size_t index = 0; index < units.size(); ++index) {
         if (due[index] == nullptr || picked[index] >= projectiles.size()) continue;
         std::size_t shot = picked[index];
-        while (shot < projectiles.size() && !matches(units[index], *due[index], projectiles[shot])) ++shot;
-        if (shot >= projectiles.size()) continue;
-        auto& target = projectiles[shot];
+        const std::span<const Projectile> current = marked.empty() ? std::span<const Projectile>(projectiles) : marked;
+        while (shot < current.size() && !matches(units[index], *due[index], current[shot])) ++shot;
+        if (shot >= current.size()) continue;
+        if (marked.empty()) marked = projectiles.copy();
+        auto& target = marked[shot];
         target.explosion_requested = true; // WLD-05: it detonates where it is, then is gone (WAD-05)
         zaps.push_back(CombatEvent{tick, CombatEventKind::point_defence_zap, units[index].state.entity_id, 0, target.id,
             no_hardpoint, units[index].state.position, target.position, 0, target.target});
     }
+    if (!marked.empty()) projectiles = std::move(marked);
     return core::Result<void>::success();
 }
 
@@ -967,7 +984,8 @@ core::Result<void> TacticalSession::Impl::service_concentrate(std::vector<LiveUn
             const bool target_live = target != units.end() && target->state.entity_id == active.target;
             if (!active.active || !target_live
                 || state.special.service_cancelled || special.cancelled || (active.target != 0 && !special.enabled)) {
-                if (active.active) static_cast<void>(deactivate_ability(profile.abilities[slot], active, tick));
+                if (active.active) static_cast<void>(deactivate_ability(profile.abilities[slot], active, tick,
+                    target_live ? AbilityEndCause::unavailable : AbilityEndCause::target_lost));
                 active.target = invalid_entity_id;
                 active.target_hardpoint = no_hardpoint;
                 state.concentrate_recruits.clear();
@@ -1056,9 +1074,15 @@ core::Result<void> TacticalSession::Impl::service_weaken(std::vector<LiveUnit>& 
         if (!profile || !profile->invulnerability.on_detonation) continue;
         std::erase_if(spawn.recipients, [&](const auto& recipient) {
             if (recipient.expires == 0 || tick < recipient.expires) return false;
-            const auto found = std::lower_bound(units.begin(), units.end(), recipient.target,
-                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
-            if (found != units.end() && found->state.entity_id == recipient.target) found->script_invulnerable = false;
+            auto* unit = session_detail::land_live_unit(units, recipient.target);
+            // Boarding moves the whole unit, including its timed flag, off the live roster.
+            if (!unit && land) {
+                for (auto& [id, entry] : land->garrison_entries) {
+                    unit = session_detail::land_live_unit(entry.hidden, recipient.target);
+                    if (unit) break;
+                }
+            }
+            if (unit) unit->script_invulnerable = false;
             return true;
         });
     }
@@ -1163,7 +1187,14 @@ core::Result<void> TacticalSession::Impl::refresh_concentrate_bonuses(std::vecto
 
 std::optional<AbilityState> TacticalSession::Impl::entering_abilities(const TypeId type, const PlayerId owner) const {
         const auto* profile = abilities.find(type);
-        return profile != nullptr ? std::optional(initial_abilities(*profile, abilities.autofire_default(owner))) : std::nullopt;
+        return profile != nullptr ? std::optional(initial_abilities(*profile, autofire_default(owner))) : std::nullopt;
+    }
+
+bool TacticalSession::Impl::autofire_default(const PlayerId owner) const noexcept {
+        return abilities.autofire_default(owner)
+            && std::none_of(setup.players.begin(), setup.players.end(), [owner](const Player& player) {
+                   return player.player_id == owner && (player.flags & player_flag_manual_abilities) != 0U;
+               });
     }
 
 AbilityGate TacticalSession::Impl::ability_gate(const LiveUnit& unit, const std::uint64_t tick) const {
@@ -1259,18 +1290,20 @@ bool TacticalSession::Impl::ion_handler_admits(const LiveUnit& source, const Liv
     return mode && (!from_attack || attack_pass)
         && named_ability_enabled(named_ability_locks, source.state.owner, source.state.type_id, *found)
         && !state.cancelled
-        && special_type_matches(found->filter, target->state.type_id, combat.find(target->state.type_id)->category_bits);
+        && special_target_admitted(*found, special_target_state(*target, *combat.find(target->state.type_id)));
 }
 
 void TacticalSession::Impl::finish_ion_shot(AbilitySlot& team, const std::vector<AbilitySlot*>& craft, const TypeId container_type,
-    const std::uint64_t tick) const {
+    const std::uint64_t tick, const AbilityEndCause cause) const {
         std::size_t due = 0;
         for (auto* slot : craft) {
             due += slot->active ? 1 : 0;
+            if (slot->active) slot->ended = {cause, tick};
             slot->active = false;
         }
         const auto& profile = *abilities.find(container_type);
         const auto& ability = profile.abilities[*ability_slot(profile, AbilityKind::ion_cannon_shot)];
+        if (team.active) team.ended = {cause, tick};
         team.active = false;
         team.target = invalid_entity_id;
         team.target_hardpoint = no_hardpoint;
@@ -1296,6 +1329,7 @@ math::Fixed TacticalSession::Impl::ability_factor(const LiveUnit& unit, const Ab
 
 void TacticalSession::Impl::refresh_damage_modes(LiveUnit& unit) const {
     unit.cause_damage_mode = ability_factor(unit, AbilityModifier::cause_damage);
+    unit.ability_armor = unit.abilities ? ability_armor_type(*abilities.find(unit.state.type_id), *unit.abilities) : std::nullopt;
     if (retreat_escape(unit.state.entity_id)) { unit.take_damage_mode = math::Fixed{}; return; }
     unit.take_damage_mode = ability_factor(unit, AbilityModifier::take_damage);
     // WR-92: a roster ship takes its faction's retreat damage factor during the countdown (immune once it escapes).
@@ -1320,7 +1354,10 @@ void TacticalSession::Impl::track_damage(LiveUnit& unit, const math::Fixed hull_
         const auto before = hull_before.raw() + shields_before.raw();
         const auto after = unit.durability->hull.raw() + unit.durability->shields.raw();
         if (before > after) {
-            unit.durability->window_damage = math::Fixed::from_raw(unit.durability->window_damage.raw() + (before - after));
+            // Healing between the hits of one window can take the sum past int64 for the largest hulls.
+            auto& window = unit.durability->window_damage;
+            window = math::Fixed::from_raw(window.raw()
+                + std::min(before - after, std::numeric_limits<std::int64_t>::max() - window.raw()));
         }
     }
 
@@ -1331,7 +1368,8 @@ void TacticalSession::Impl::ion_stun_unit(LiveUnit& unit, const IonStunShot& sho
         const auto& profile = *abilities.find(unit.state.type_id);
         const auto slot = ability_slot(profile, AbilityKind::defend);
         if (!slot) return;
-        const auto switched = deactivate_ability(profile.abilities[*slot], unit.abilities->slots[*slot], tick);
+        const auto switched = deactivate_ability(profile.abilities[*slot], unit.abilities->slots[*slot], tick,
+            AbilityEndCause::stunned);
         unit.abilities->replan_due = unit.abilities->replan_due || switched.speed;
         if (switched.changed) refresh_damage_modes(unit);
     }
@@ -1348,9 +1386,11 @@ void TacticalSession::Impl::stealth_switched_on(LiveUnit& unit, const std::uint6
     if (const auto slot = ability_slot(profile, AbilityKind::stealth)) {
         const auto& ability = profile.abilities[*slot];
         // A profile without authored seconds (built from frames alone) scales its frame count.
-        const auto frames = ability.expiration_seconds.raw() > 0 ? stealth_frames(ability.expiration_seconds, factor)
-            : (factor.raw() > 0 ? (std::uint64_t{ability.expiration_frames} * static_cast<std::uint64_t>(factor.raw()))
-                    >> math::Fixed::fractional_bits : std::uint64_t{ability.expiration_frames});
+        // At a factor of one (or a nonpositive one, which counts as one) it is the slot's own count (WST-04, TC-05).
+        const bool unscaled = factor.raw() <= 0 || factor.raw() == math::Fixed::scale;
+        const auto frames = unscaled ? std::uint64_t{ability.expiration_frames}
+            : ability.expiration_seconds.raw() > 0 ? stealth_frames(ability.expiration_seconds, factor)
+            : (std::uint64_t{ability.expiration_frames} * static_cast<std::uint64_t>(factor.raw())) >> math::Fixed::fractional_bits;
         if (frames != ability.expiration_frames) unit.abilities->stealth_end = tick + frames;
     }
     if (unit.combat) {
@@ -1466,7 +1506,8 @@ void TacticalSession::Impl::end_depleted_defend(LiveUnit& unit, const std::uint6
         const auto& profile = *abilities.find(unit.state.type_id);
         const auto slot = ability_slot(profile, AbilityKind::defend);
         if (!slot) return;
-        const auto switched = deactivate_ability(profile.abilities[*slot], unit.abilities->slots[*slot], tick);
+        const auto switched = deactivate_ability(profile.abilities[*slot], unit.abilities->slots[*slot], tick,
+            AbilityEndCause::shield_depleted);
         unit.abilities->replan_due = unit.abilities->replan_due || switched.speed;
         if (switched.changed) refresh_damage_modes(unit);
     }
@@ -1689,16 +1730,38 @@ bool TacticalSession::Impl::service_mc30(LiveUnit& unit, const std::span<const U
     return fired;
 }
 
-bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_t tick) const {
+bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_t tick, std::vector<Event>& signals) const {
         auto& state = *unit.abilities;
         const auto& profile = *abilities.find(unit.state.type_id);
         bool speed = state.replan_due;
         state.replan_due = false;
+        // WAB-34: the plan events of this service. The recharge ends (WAB-13) are read before the expiry below, so a
+        // recharge of 0 frames, which ends in the frame it would start, signals nothing.
+        const auto signal = [&](const EventKind kind, const std::size_t slot) {
+            signals.push_back(Event{tick, kind, unit.state.owner,
+                static_cast<std::uint64_t>(profile.abilities[slot].kind), unit.state.entity_id});
+        };
+        std::vector<std::size_t> due;
+        if (setup.domain == BattleDomain::space) {
+            for (std::size_t index = 0; index < state.slots.size() && index < profile.abilities.size(); ++index) {
+                const auto& slot = state.slots[index];
+                if (slot.active) {
+                    if (slot.expires_tick != 0 && tick >= slot.expires_tick) due.push_back(index);
+                } else if (slot.ready_tick != 0 && slot.ready_tick == tick
+                    && ability_ready(profile.abilities[index], slot, ability_gate(unit, tick), tick)) {
+                    signal(EventKind::ability_ready, index);
+                }
+            }
+        }
         speed = expire_abilities(profile, state, tick).speed || speed;
+        for (const auto index : due) {
+            if (!state.slots[index].active) signal(EventKind::ability_finished, index); // WAB-11
+        }
         // WHD-04: generator loss explicitly switches INTERDICT off.
         if (const auto index = ability_slot(profile, AbilityKind::interdict);
             index && !ability_hardpoints_online(profile.abilities[*index], ability_gate(unit, tick))) {
-            static_cast<void>(deactivate_ability(profile.abilities[*index], state.slots[*index], tick));
+            static_cast<void>(deactivate_ability(profile.abilities[*index], state.slots[*index], tick,
+                AbilityEndCause::unavailable));
         }
         // WST-04/05: the cloak ends with its slot's time limit (the handler counts the same frames),
         // or at its own end when a duration modifier lengthened it: the slot's expiry leaves it on.
@@ -1706,7 +1769,8 @@ bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_
             && (state.stealth_end != 0 ? tick >= state.stealth_end : !state.slots[*cloak].active)) clear_stealth(unit);
         if (!unit.motion) {
             if (const auto index = ability_slot(profile, AbilityKind::barrage)) {
-                speed = deactivate_ability(profile.abilities[*index], state.slots[*index], tick).speed || speed;
+                speed = deactivate_ability(profile.abilities[*index], state.slots[*index], tick,
+                    AbilityEndCause::unavailable).speed || speed;
             }
         }
         // AB-16: lost engines end TURBO and SPOILER_LOCK (HD-11).
@@ -1715,7 +1779,8 @@ bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_
                 for (std::size_t index = 0; index < profile.abilities.size(); ++index) {
                     const auto kind = profile.abilities[index].kind;
                     if (kind != AbilityKind::turbo && kind != AbilityKind::spoiler_lock) continue;
-                    speed = deactivate_ability(profile.abilities[index], state.slots[index], tick).speed || speed;
+                    speed = deactivate_ability(profile.abilities[index], state.slots[index], tick,
+                        AbilityEndCause::engines_lost).speed || speed;
                 }
             }
         }
@@ -1769,8 +1834,37 @@ std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(const LiveUni
             status.kind = ability.kind;
             status.started_tick = slot.started_tick;
             status.position = slot.position;
-            status.active = slot.active;
+            // A land point order is cancellable during the pivot. Its dial
+            // stays empty until the first launch starts the timed slot.
+            status.active = slot.active || (land && ability.kind == AbilityKind::barrage && slot.position);
+            status.ended = slot.ended;
             status.ready = ability_ready(ability, slot, gate, tick);
+            if (land && status.ready && (ability.land_payload || ability.kind == AbilityKind::detonate_remote_bomb)) {
+                std::uint32_t bombs = 0;
+                bool armed = false;
+                const auto caster = unit.state.entity_id;
+                for (const auto& item : land->ongoing_effects) {
+                    if (const auto* charge = std::get_if<session_detail::LandCharge>(&item)) {
+                        if (charge->winding() && charge->kind == AbilityKind::place_remote_bomb && charge->owner == unit.state.owner) ++bombs;
+                        if (charge->trigger == session_detail::ChargeTrigger::remote && charge->owner == unit.state.owner) {
+                            ++bombs;
+                            armed |= charge->armed <= tick;
+                        }
+                        if (charge->caster == caster && charge->kind == ability.kind
+                            && (ability.kind == AbilityKind::summon || ability.kind == AbilityKind::deploy_troopers))
+                            status.ready = false;
+                    }
+                    if (const auto* summon = std::get_if<session_detail::LandSummon>(&item);
+                        summon && summon->caster == caster && ability.kind == AbilityKind::summon) status.ready = false;
+                }
+                const auto thrown = thrown_remote_bombs(unit.state.owner);
+                bombs += thrown;
+                armed |= thrown != 0;
+                if (ability.kind == AbilityKind::deploy_troopers && !land->can_deploy(caster, ability.land_payload->count))
+                    status.ready = false;
+                if (ability.kind == AbilityKind::detonate_remote_bomb) status.ready = armed;
+                if (ability.kind == AbilityKind::place_remote_bomb) status.ready = bombs < ability.land_payload->limit;
+            }
             const bool cloak = ability.kind == AbilityKind::stealth || ability.kind == AbilityKind::force_cloak;
             if (land && status.ready && !slot.active
                 && (ability.kind == AbilityKind::sprint || ability.kind == AbilityKind::jet_pack
@@ -1818,7 +1912,7 @@ std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(const LiveUni
                     status.laser_end_tick = handler.laser_end_tick;
                 }
             }
-            // AB-05: publication is one tick ahead of timer servicing. The final active
+            // CBA-05: publication is one tick ahead of timer servicing. The final active
             // snapshot still has a timed dial, even when its remaining duration is zero.
             if (slot.active && slot.expires_tick != 0) {
                 status.remaining_frames = slot.expires_tick > tick

@@ -1,5 +1,6 @@
 #include "eawr/data/ui/shell_anchors.hpp"
 
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "ui_internal.hpp"
 
 #include <algorithm>
@@ -192,7 +193,7 @@ ShellAnchorLoad shell_anchors(const assets::Model& model, const std::span<const 
 }
 
 core::Result<ShellAnchorLoad> load_shell_anchors(const vfs::Vfs& filesystem, const std::string_view model_name) {
-    auto model = assets::load_model(filesystem, "data/art/models/" + std::string(model_name));
+    auto model = assets::load_named_model(filesystem, model_name, "HUD shell");
     if (!model) return core::Result<ShellAnchorLoad>::failure(model.error());
     return core::Result<ShellAnchorLoad>::success(shell_anchors(model.value()));
 }

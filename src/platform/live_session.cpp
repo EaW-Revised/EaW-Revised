@@ -3,6 +3,7 @@
 #include "eawr/core/sha256.hpp"
 #include <stdexcept>
 #include "eawr/platform/live_session.hpp"
+#include "eawr/platform/collision_debug_overlay_build.hpp"
 #include "eawr/platform/degradation_summary.hpp"
 
 #include "eawr/platform/live_scripts.hpp"
@@ -406,16 +407,19 @@ public:
         options_.history = std::max<std::size_t>(options_.history, 2);
         // A lockstep driver reads each tick's hash for its per-tick rows and desync checks.
         if (options_.step_driver || options_.recorded_step_driver) options_.state_hash_policy = sim::StateHashPolicy::always;
+        service_driver_ = options_.step_driver && !options_.recorded_step_driver;
         // #637: each tick's state hash is computed off the simulation thread.
         auto hasher = std::make_shared<ThreadStateHasher>();
         if (session_) {
             session_->set_state_hasher(std::move(hasher));
             session_->set_state_hash_policy(options_.state_hash_policy);
+            session_->set_state_bytes_kept(static_cast<bool>(options_.step_driver));
         } else {
             scripted_->set_state_hasher(std::move(hasher));
             // #895: the live tick reads only the world's hash; the script hash is on request.
             scripted_->set_authoritative_hash(false);
             scripted_->set_state_hash_policy(options_.state_hash_policy);
+            scripted_->set_state_bytes_kept(static_cast<bool>(options_.step_driver));
             // #957: the AI step and the Lua service are timed apart (cost phases "ai" and "lua").
             scripted_->set_step_clock([] {
                 return static_cast<std::uint64_t>(
@@ -604,6 +608,7 @@ public:
         if (!movement) return {};
         LandSample result;
         result.tick = world().completed_tick();
+        result.troop_drops = world().land_troop_drops();
         std::vector<sim::EntityId> landing;
         if (options_.land_landing_player || options_.local_land_player) {
             for (const auto& row : world().land_landings()) {
@@ -664,7 +669,8 @@ public:
         for (std::size_t member_index = 0; member_index < movement->members().size(); ++member_index) {
             const auto& member = movement->members()[member_index];
             const auto& input = movement->member_motion_inputs()[member_index];
-            const bool turning = member.squad < movement->squads().size() && movement->squads()[member.squad].turning;
+            const bool turning = member.squad < movement->squads().size() && movement->squads()[member.squad].turning
+                && (!member.walker.pivot_ticks[0] || member.state != tactical::LandWalkState::stopped);
             sim::math::Vec2 target{};
             bool has_target = false;
             sim::math::Fixed team_speed{};
@@ -689,13 +695,17 @@ public:
                 if (has_squad) capture_hunt(member, movement->squads()[member.squad].object, *instance);
             }
             const auto variant = member.walker.variant;
-            const auto stop_step = variant ? member.walker.steps[variant] : sim::math::Fixed{};
+            const auto stop_step = variant || member.walker.pivot_rate.raw() > 0
+                ? member.walker.steps[variant] : sim::math::Fixed{};
+            const auto& pivot = member.walker.pivot;
+            const auto held = pivot.clip && pivot.exit_after_step && pivot.elapsed == member.walker.pivot_ticks[pivot.clip - 1U];
             result.members.push_back({member.object, member.state, member.speed, member.speed_limit(),
                 member.profile.turn_rate, member.facing, member.transition_frame, member.position, target,
                 has_target, turning, spread_out, variant != 0, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
                 team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{},
                 static_cast<std::uint64_t>(member.deployment_frame.raw() / sim::math::Fixed::scale),
-                variant, member.walker.cursor, stop_step});
+                variant, member.walker.cursor, stop_step, pivot.clip, held ? pivot.elapsed - 1U : pivot.elapsed,
+                world().land_duel_pose(member.object), input.recovering, input.recovery_started});
         }
         return result;
     }
@@ -736,12 +746,25 @@ public:
     }
 
     std::size_t land_motion_through(const std::uint64_t after, const std::uint64_t through,
-        std::vector<LiveLandMotion>& output) const {
+        std::vector<LiveLandMotion>& output, std::vector<sim::EntityId>* next_riders) const {
+        if (next_riders) next_riders->clear();
         const std::lock_guard lock(mutex_);
         std::size_t count = 0;
         for (auto it = land_motion_history_.rbegin(); it != land_motion_history_.rend(); ++it) {
             if (it->tick <= after) continue;
-            if (it->tick > through) break;
+            if (it->tick > through) {
+                // #12814. The service at 'through' creates a group in the next completed
+                // sample. Its rider IDs persist through landing, so only take the birth tick.
+                if (next_riders && it->tick - through == 1) {
+                    using Drop = tactical::LandTroopDrop;
+                    for (const auto& drop : it->troop_drops) {
+                        const auto elapsed = through - drop.started;
+                        if (elapsed != Drop::first && elapsed != Drop::second && elapsed != Drop::third) continue;
+                        for (const auto id : drop.riders) if (id) next_riders->push_back(id);
+                    }
+                }
+                break;
+            }
             if (count == output.size()) output.emplace_back();
             output[count++] = *it;
         }
@@ -749,6 +772,11 @@ public:
     }
 
     // Debug overlay (read-only): null when the lock is busy (the caller keeps its last copy) or the world is not land.
+    std::uint32_t land_light() const {
+        const std::lock_guard lock(session_mutex_);
+        return world().land_light();
+    }
+
     std::vector<sim::EntityId> land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
         const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
         const std::lock_guard lock(session_mutex_);
@@ -768,6 +796,32 @@ public:
         const auto* movement = world().land_movement();
         if (movement == nullptr) return nullptr;
         return std::make_shared<const tactical::LandOverlayData>(tactical::build_land_overlay(*movement));
+    }
+
+    std::shared_ptr<const tactical::CollisionOverlayData> collision_overlay(const tactical::CollisionOverlayFilter filter,
+        const std::optional<std::uint64_t> drawn_tick) const {
+        const std::unique_lock lock(session_mutex_, std::try_to_lock);
+        return lock.owns_lock() ? tactical::next_collision_overlay(world(), filter, drawn_tick) : nullptr;
+    }
+
+    std::shared_ptr<const tactical::LandNavOverlayData> land_nav_overlay(const tactical::LandNavLayer layer,
+        const std::optional<std::uint64_t> drawn_revision) const {
+        const std::unique_lock lock(session_mutex_, std::try_to_lock);
+        return lock.owns_lock() ? tactical::next_land_nav_overlay(world(), layer, drawn_revision) : nullptr;
+    }
+
+    std::optional<tactical::LandNavLayer> land_nav_layer(const sim::EntityId object) const {
+        const std::lock_guard lock(session_mutex_);
+        return tactical::land_nav_layer(world(), object);
+    }
+
+    bool follow_land_nav_layer(const std::span<const sim::EntityId> selection, const bool wait,
+        std::optional<tactical::LandNavLayer>& layer) const {
+        std::unique_lock lock(session_mutex_, std::defer_lock);
+        if (wait) lock.lock();
+        else if (!lock.try_lock()) return false;
+        tactical::follow_land_nav_layer(world(), selection, layer);
+        return true;
     }
 
     LiveFrame frame() const {
@@ -922,18 +976,13 @@ public:
         return script_report_;
     }
 
-    std::vector<LiveLetterboxRequest> take_letterbox_requests() {
-        const std::lock_guard lock(letterbox_mutex_);
-        return std::exchange(letterbox_requests_, {});
-    }
-
     std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests() {
         const std::lock_guard lock(sub_object_hide_mutex_);
         return sub_object_hide_requests_.take();
     }
 
     std::vector<LiveStoryRequest> take_story_requests() {
-        const std::lock_guard lock(letterbox_mutex_);
+        const std::lock_guard lock(story_mutex_);
         return std::exchange(story_requests_, {});
     }
 
@@ -1036,7 +1085,7 @@ private:
                     return false;
                 };
                 if (options_.pacing == Pacing::driven || holding()) {
-                    if (options_.step_driver) wake_.wait_for(lock, std::chrono::milliseconds(2), due);
+                    if (service_driver_) wake_.wait_for(lock, std::chrono::milliseconds(2), due);
                     // #10201: the command source is polled while paused, since a call-in given then runs at once.
                     else if (paused_ && options_.paused_command_source) wake_.wait_for(lock, std::chrono::milliseconds(16), due);
                     else wake_.wait(lock, due);
@@ -1045,7 +1094,7 @@ private:
                         frame_.latest->completed_tick() + 1U - clock_tick);
                     // Network service has its own bounded wake cadence. A healthy
                     // lockstep match must receive/send between simulation deadlines too.
-                    const auto service = options_.step_driver ? std::min(next, Clock::now() + std::chrono::milliseconds(2)) : next;
+                    const auto service = service_driver_ ? std::min(next, Clock::now() + std::chrono::milliseconds(2)) : next;
                     wake_.wait_until(lock, service, due);
                 }
                 if (stopping_ || failure_) return;
@@ -1082,7 +1131,7 @@ private:
             pacing_lag_ms_ = dropped_wall_ms_ = 0.0;
             clock_reset_ = false;
             if (held) {
-                if (options_.step_driver && !step(executor, false)) return;
+                if (service_driver_ && !step(executor, false)) return;
                 continue;
             }
 
@@ -1118,7 +1167,7 @@ private:
                 step_now = behind > 0U;
             }
             if (!step_now) {
-                if (options_.step_driver && options_.pacing == Pacing::real_time && !step(executor, false)) return;
+                if (service_driver_ && options_.pacing == Pacing::real_time && !step(executor, false)) return;
                 continue;
             }
             submit_due(world().completed_tick(), true);
@@ -1360,13 +1409,18 @@ private:
                         // Before advancement (including tick zero), preserve the current-state query.
                         auto hash = driver_tick ? driver_tick->state_hash.get() : world().state_sha256();
                         if (scripted_) {
-                            auto scripts = scripted_->script_state_hash();
+                            // The driver runs between two phases, so the step's workers are free to encode the scripts.
+                            auto scripts = scripted_->script_state_hash(step_executor);
                             if (!scripts) throw std::runtime_error(core::format_diagnostic(scripts.error()));
                             hash += scripts.value();
                         }
                         return core::sha256_hex({reinterpret_cast<const std::uint8_t*>(hash.data()), hash.size()});
                     },
-                    [&] { return world().canonical_state_bytes(); },
+                    [&] {
+                        // #7556: the desync check reads the encoding the completed tick's hash came from.
+                        return driver_tick && driver_tick->state_bytes ? *driver_tick->state_bytes
+                            : world().canonical_state_bytes(executor);
+                    },
                     [&](std::span<const tactical::PlayerCommand> commands) -> core::Result<void> {
                         for (const auto& command : commands) {
                             if (scripted_) input_.push_back(command);
@@ -1407,6 +1461,7 @@ private:
                 if (!driven) return core::Result<tactical::TacticalTick>::failure(driven.error());
                 if (driven.value() != driver_tick.has_value()) return core::Result<tactical::TacticalTick>::failure(driver_error("driver advancement result disagrees with completed step"));
                 if (!driver_tick) { held_tick = true; return core::Result<tactical::TacticalTick>::success({}); }
+                driver_tick->state_bytes.reset();
                 auto stepped = core::Result<tactical::TacticalTick>::success(std::move(*driver_tick));
                 if (!scripted_) hashes_.push_back(stepped.value().state_hash);
                 fog = capture_fog();
@@ -1466,11 +1521,16 @@ private:
                 event_log_.record(*tick.value().snapshot, tick.value().asteroid_impacts, options_.base_attack_types, tick.value().damage_changes);
                 // #558: presentation-only wall-clock cost, never read by the simulation.
                 // #957: a scripted tick's AI step and Lua service are their own phases; "step" is the rest.
-                LiveTickCost cost{tick.value().completed_tick, step_ms + fog_ms + land_motion_ms, {{"step", step_ms}, {"fog", fog_ms}}};
+                // Detailed callback rows are large; bound diagnostic retention independently of sim history.
+                LiveTickCost cost = next_tick_cost(costs_, options_.detailed_profile ? std::size_t{64} : tick_cost_history);
+                cost.tick = tick.value().completed_tick;
+                cost.total_ms = step_ms + fog_ms + land_motion_ms;
+                cost.phases.push_back({"step", scripted_ ? std::max(0.0, step_ms - ai_ms_ - lua_ms_) : step_ms});
                 if (scripted_) {
-                    cost.phases = {{"step", std::max(0.0, step_ms - ai_ms_ - lua_ms_)}, {"ai", ai_ms_}, {"lua", lua_ms_},
-                        {"fog", fog_ms}};
+                    cost.phases.push_back({"ai", ai_ms_});
+                    cost.phases.push_back({"lua", lua_ms_});
                 }
+                cost.phases.push_back({"fog", fog_ms});
                 // N5: only a land session carries this phase, so a space trace keeps exactly its existing columns.
                 if (land_motion_timed) cost.phases.push_back({"land-motion", land_motion_ms});
                 if (options_.cadence_profile) {
@@ -1504,9 +1564,6 @@ private:
                     }
                 }
                 costs_.push_back(std::move(cost));
-                // Detailed callback rows are large; bound diagnostic retention independently of sim history.
-                const auto cost_limit = options_.detailed_profile ? std::size_t{64} : tick_cost_history;
-                if (costs_.size() > cost_limit) costs_.pop_front();
             }
         }
         published_.notify_all();
@@ -1630,7 +1687,7 @@ private:
             return core::sha256_hex({reinterpret_cast<const std::uint8_t*>(hash.data()), hash.size()});
         };
         context->world_hash = [staged] { return staged->world().state_sha256(); };
-        context->canonical_state = [staged] { return staged->world().canonical_state_bytes(); };
+        context->canonical_state = [staged, &executor] { return staged->world().canonical_state_bytes(executor); };
         context->snapshot = [staged] { return staged->world().snapshot(); };
         context->departures = [staged] { const auto controls = staged->world().departure_controls();
             return std::vector<tactical::DepartureControl>{controls.begin(), controls.end()}; };
@@ -1668,6 +1725,9 @@ private:
         context->set_target_rate = [staged](std::uint32_t rate) { staged->options_.target_rate = rate; };
         context->activate = [this, staged, admission]() -> core::Result<void> {
             session_ = std::move(staged->session_); scripted_ = std::move(staged->scripted_);
+            // The catch-up owner had no driver; this one's desync checks read each tick's encoding again (#7556).
+            const bool kept = static_cast<bool>(options_.step_driver);
+            if (scripted_) scripted_->set_state_bytes_kept(kept); else session_->set_state_bytes_kept(kept);
             hashes_ = std::move(staged->hashes_); script_report_ = std::move(staged->script_report_);
             // Preserve a sealed next tick already installed on the staging owner.
             input_ = std::move(staged->input_); driver_input_.clear();
@@ -1717,7 +1777,6 @@ private:
             auto& sequence = sequences_[routed.key.player_id];
             sequence = std::max(sequence, routed.key.sequence + 1U);
         }
-        publish_letterbox(result.presentation, result.world.completed_tick);
         publish_sub_object_hide(result.presentation);
         publish_story(result.presentation, result.world.completed_tick);
         publish_story_presentation(result.presentation, result.world.completed_tick);
@@ -1746,7 +1805,7 @@ private:
                     script::authoritative::Value::text(std::string(seconds, written.ptr))};
                 injected.push_back(std::move(command));
             }
-            publish_letterbox(injected, result.world.completed_tick);
+            publish_story(injected, result.world.completed_tick);
         }
         if (!options_.debug_story.empty()) {
             std::vector<script::authoritative::ScriptCommand> injected;
@@ -1773,19 +1832,6 @@ private:
         return core::Result<tactical::TacticalTick>::success(std::move(result.world));
     }
 
-    // legacy #6634: the calls arrive as text the script host checked (finite, not negative); one that is not that is dropped.
-    void publish_letterbox(const std::vector<script::authoritative::ScriptCommand>& commands, const std::uint64_t tick) {
-        if (commands.empty()) return;
-        auto made = script_presentation::letterbox(commands, tick);
-        if (made.empty()) return;
-        const std::lock_guard lock(letterbox_mutex_);
-        letterbox_requests_.insert(letterbox_requests_.end(), made.begin(), made.end());
-        // A viewer that never takes them (headless runs) cannot grow the list without bound: the newest are the ones that count.
-        constexpr std::size_t keep = 256;
-        if (letterbox_requests_.size() > keep)
-            letterbox_requests_.erase(letterbox_requests_.begin(), letterbox_requests_.end() - static_cast<std::ptrdiff_t>(keep));
-    }
-
     void publish_sub_object_hide(const std::vector<script::authoritative::ScriptCommand>& commands) {
         std::vector<LiveSubObjectHideRequest> made;
         for (const auto& command : commands) {
@@ -1802,11 +1848,12 @@ private:
         for (auto& request : made) sub_object_hide_requests_.add(std::move(request));
     }
 
-    // The story cinematic, fade and environment calls (the three story verbs); one that does not read back is dropped.
+    // The story cinematic, fade and environment calls (the three story verbs) and the letterbox calls (legacy #6634); one that does
+    // not read back is dropped.
     void publish_story(const std::vector<script::authoritative::ScriptCommand>& commands, const std::uint64_t tick) {
         auto made = script_presentation::story(commands, tick);
         if (made.empty()) return;
-        const std::lock_guard lock(letterbox_mutex_);
+        const std::lock_guard lock(story_mutex_);
         story_requests_.insert(story_requests_.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
         // A viewer that never takes them (headless runs) cannot grow the list without bound: the newest are the ones that count.
         constexpr std::size_t keep = 256;
@@ -1851,11 +1898,10 @@ private:
     // Scripted mode: the commands for the next step, submitted by it; the scripts' report.
     std::vector<tactical::PlayerCommand> input_;
     LiveScriptReport script_report_;
-    std::mutex letterbox_mutex_; // legacy #6634: guards letterbox_requests_ only, so the UI never waits for a step
-    std::vector<LiveLetterboxRequest> letterbox_requests_;
     std::mutex sub_object_hide_mutex_;
     LiveScriptHideRequests sub_object_hide_requests_;
-    std::vector<LiveStoryRequest> story_requests_; // guarded by letterbox_mutex_ too
+    std::mutex story_mutex_; // guards story_requests_ only, so the UI never waits for a step
+    std::vector<LiveStoryRequest> story_requests_;
     std::mutex story_presentation_mutex_;
     std::vector<LiveStoryPresentationRequest> story_presentation_requests_;
     std::vector<LivePresentationCall> presentation_calls_; // guarded by story_presentation_mutex_ too
@@ -1865,6 +1911,9 @@ private:
     double world_ms_{};
     std::set<std::string> seen_diagnostics_;
     Options options_;
+    // A step driver with a transport behind it, serviced every 2 ms also between ticks and while held; a recorded journal
+    // (step_driver taken from recorded_step_driver) is called for due ticks only.
+    bool service_driver_{};
     std::shared_ptr<const tactical::TacticalReplay> land_recording_;
     // Guards session_ and hashes_ against record() and tick_hashes() from other threads.
     mutable std::mutex session_mutex_;
@@ -1972,7 +2021,7 @@ core::Result<std::unique_ptr<LiveSession>> LiveSession::start_impl(
         error.message = "A recorded session driver requires replay playback.";
         return StartResult::failure(std::move(error));
     }
-    if (replay) options.step_driver = std::move(options.recorded_step_driver);
+    if (replay) options.step_driver = options.recorded_step_driver; // both set: a journal, no transport to service
     // Retain the same initializer for recovery as for the original start. Replay
     // input is owned here, so a caller may release its parsed file after start().
     const auto recording = replay ? std::make_shared<const tactical::TacticalReplay>(*replay) : nullptr;
@@ -2143,6 +2192,21 @@ bool LiveSession::wait_for(const std::uint64_t tick, const std::chrono::millisec
 }
 LiveFrame LiveSession::frame() const { return impl_->frame(); }
 std::shared_ptr<const sim::tactical::LandOverlayData> LiveSession::land_overlay() const { return impl_->land_overlay(); }
+std::shared_ptr<const sim::tactical::CollisionOverlayData> LiveSession::collision_overlay(
+    const sim::tactical::CollisionOverlayFilter filter, const std::optional<std::uint64_t> drawn_tick) const {
+    return impl_->collision_overlay(filter, drawn_tick);
+}
+std::shared_ptr<const sim::tactical::LandNavOverlayData> LiveSession::land_nav_overlay(const sim::tactical::LandNavLayer layer,
+    const std::optional<std::uint64_t> drawn_revision) const {
+    return impl_->land_nav_overlay(layer, drawn_revision);
+}
+std::optional<sim::tactical::LandNavLayer> LiveSession::land_nav_layer(const sim::EntityId object) const {
+    return impl_->land_nav_layer(object);
+}
+bool LiveSession::follow_land_nav_layer(const std::span<const sim::EntityId> selection, const bool wait,
+    std::optional<sim::tactical::LandNavLayer>& layer) const {
+    return impl_->follow_land_nav_layer(selection, wait, layer);
+}
 std::vector<std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() const { return impl_->land_roster(); }
 std::vector<sim::EntityId> LiveSession::land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
     const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
@@ -2152,13 +2216,17 @@ std::optional<tactical::LandGarrisonPointer> LiveSession::land_garrison_pointer(
     const sim::EntityId host, const std::span<const sim::EntityId> selected) const {
     return impl_->land_garrison_pointer(player, host, selected);
 }
+std::uint32_t LiveSession::land_light() const { return impl_->land_light(); }
 std::optional<LiveLandMotion> LiveSession::land_motion() const { return impl_->land_motion(); }
 std::uint64_t LiveSession::land_reserved_population_at(const std::uint64_t tick, const tactical::PlayerId player,
     const tactical::LandSessionContent& content) const {
     return impl_->land_reserved_population_at(tick, player, content);
 }
 std::vector<LiveLandMotion> LiveSession::land_motion_after(const std::uint64_t tick) const { return impl_->land_motion_after(tick); }
-std::size_t LiveSession::land_motion_through(const std::uint64_t after, const std::uint64_t through, std::vector<LiveLandMotion>& output) const { return impl_->land_motion_through(after, through, output); }
+std::size_t LiveSession::land_motion_through(const std::uint64_t after, const std::uint64_t through,
+    std::vector<LiveLandMotion>& output, std::vector<sim::EntityId>* next_riders) const {
+    return impl_->land_motion_through(after, through, output, next_riders);
+}
 bool LiveSession::land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const {
     return impl_->land_deploy_allowed(tick, root, member);
 }
@@ -2214,7 +2282,6 @@ std::optional<std::vector<sim::tactical::DebugUseRecord>> LiveSession::debug_use
 }
 diagnostics::MemoryCapacity LiveSession::memory_capacity() const { return impl_->memory_capacity(); }
 LiveScriptReport LiveSession::script_report() const { return impl_->script_report(); }
-std::vector<LiveLetterboxRequest> LiveSession::take_letterbox_requests() { return impl_->take_letterbox_requests(); }
 std::vector<LiveSubObjectHideRequest> LiveSession::take_sub_object_hide_requests() { return impl_->take_sub_object_hide_requests(); }
 std::vector<LiveStoryRequest> LiveSession::take_story_requests() { return impl_->take_story_requests(); }
 

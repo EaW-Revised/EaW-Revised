@@ -6,6 +6,7 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
+#include "../../src/sim/galactic/checkpoint_fields_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -192,10 +194,11 @@ cp::GameLoadOptions load_options() {
     options.content = [](const campaign::ConflictRecord& record) { return eawr::core::Result<tactical::TacticalContent>::success(content(record)); };
     return options;
 }
-void roundtrip(campaign::GameSession& game, const eawr::sim::PartitionExecutor& executor) {
+void roundtrip(campaign::GameSession& game, const eawr::sim::PartitionExecutor& executor,
+    const cp::GameLoadOptions& options = load_options()) {
     const auto identities = cp::game_identities(game.galaxy().setup());
     const auto bytes = take(cp::save_game_checkpoint(game, identities));
-    auto restored = take(cp::load_game_checkpoint(bytes, identities, load_options(), executor));
+    auto restored = take(cp::load_game_checkpoint(bytes, identities, options, executor));
     expect(restored.session.state_sha256() == game.state_sha256(), "restore retains role/controller/lead hash");
     expect(take(cp::save_game_checkpoint(restored.session, identities)) == bytes, "checkpoint bytes are canonical after pending/active role restoration");
     expect(restored.session.galaxy().seat_control() == game.galaxy().seat_control(), "pending choice, controller state and leads retained");
@@ -391,6 +394,99 @@ void join_choice_and_checkpoint() {
             ++index;
         }
     }
+}
+// #8810: a save while the readiness window is open, after one seat joined a side and one fighter reported. The restored copy
+// holds the same rows, takes the remaining join and reports, starts the battle on the same tick and stays equal afterwards.
+void readiness_window_checkpoint() {
+    using Side = galactic::BattleJoinSide;
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto config = n_sides_setup(4, true, 3); config.networked_transport = true;
+        auto record = conflict(config, 2, true); campaign_accounts(record); // players 1 and 2 fight; seats 3 and 4 are uninvolved
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        check(game.submit({{game.completed_tick(), {3}, 1}, galactic::JoinBattleSide{record.id, Side::first}}));
+        check(game.submit({{game.completed_tick(), {1}, 1}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        const auto open = *game.galaxy().seat_control()->battle;
+        expect(open.resolved && !open.ready_resolved && open.joins.size() == 2 && open.joins.front().side == Side::first
+            && open.joins.back().side == Side::stay_out && open.ready.size() == 3 && open.ready.front().ready && !open.ready.back().ready
+            && game.battle()->completed_tick() == 0, "the save happens with one join and one report in, and the battle not started");
+        const auto identities = cp::game_identities(game.galaxy().setup());
+        const auto bytes = take(cp::save_game_checkpoint(game, identities));
+        auto loaded = take(cp::load_game_checkpoint(bytes, identities, load_options(), executor));
+        auto& copy = loaded.session;
+        expect(copy.state_sha256() == game.state_sha256() && copy.galaxy().seat_control()->battle == open
+            && *copy.conflict() == *game.conflict(), "the open window restores with its rows and seat bindings");
+        const auto step_both = [&] {
+            const auto original = take(game.step(executor)).state_hash.get();
+            expect(take(copy.step(executor)).state_hash.get() == original, "the restored copy agrees on every tick");
+        };
+        for (auto* peer : {&game, &copy}) {
+            check(peer->submit({{peer->completed_tick(), {4}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
+            for (const std::uint32_t seat : {2U, 3U})
+                check(peer->submit({{peer->completed_tick(), {seat}, 2}, galactic::BattleViewReady{record.id}}));
+        }
+        step_both();
+        expect(!copy.galaxy().seat_control()->battle->ready_resolved && copy.battle()->completed_tick() == 0,
+            "the seat that joined after the load still has to report");
+        for (auto* peer : {&game, &copy}) check(peer->submit({{peer->completed_tick(), {4}, 2}, galactic::BattleViewReady{record.id}}));
+        for (int tick = 0; tick < 8; ++tick) step_both();
+        for (auto* peer : {&game, &copy}) {
+            expect(peer->galaxy().seat_control()->battle->ready_resolved && peer->battle()->completed_tick() > 1, "the last report starts the battle");
+            for (const auto& [seat, player] : {std::pair{1U, 1U}, {2U, 2U}, {3U, 1U}, {4U, 2U}})
+                expect(take(peer->battle_view({seat})).perspective == player, "every seat fights for its side after the load");
+        }
+        const auto hash = copy.state_sha256();
+        if (workers == 1) reference = hash; else expect(hash == reference, "the continued battle has the same bytes on 1/2/4/8 workers");
+    }
+}
+// #8810: battle role rows no session writes are refused at the restore; every row state a session does write is accepted.
+void malformed_battle_roles_restore() {
+    using Side = galactic::BattleJoinSide;
+    namespace archive = galactic::checkpoint_detail;
+    const auto config = setup();
+    const auto restored = [&](const bool gate, const auto& mutate) -> std::string {
+        auto world = take(galactic::GalacticSession::create(config));
+        check(world.begin_battle_roles(42, 1, 3, 0, 100, gate ? std::optional<std::uint64_t>{1000} : std::nullopt));
+        auto state = world.seat_control();
+        archive::Writer original; original(state);
+        mutate(*state->battle);
+        archive::Writer replacement; replacement(state);
+        auto bytes = take(world.save_checkpoint_state());
+        const auto at = std::search(bytes.begin(), bytes.end(), original.bytes.begin(), original.bytes.end());
+        if (at == bytes.end()) return "seat control not found in the checkpoint owner";
+        const auto offset = at - bytes.begin();
+        bytes.erase(at, at + static_cast<std::ptrdiff_t>(original.bytes.size()));
+        bytes.insert(bytes.begin() + offset, replacement.bytes.begin(), replacement.bytes.end());
+        auto fresh = take(galactic::GalacticSession::create(config));
+        const auto result = fresh.load_checkpoint_state(bytes);
+        return result ? std::string{} : result.error().message;
+    };
+    using Roles = galactic::BattleRoleChoice;
+    for (const bool gate : {false, true}) {
+        const auto untouched = restored(gate, [](Roles&) {});
+        expect(untouched.empty(), "the rows a session writes restore: " + untouched);
+    }
+    for (const auto side : {Side::first, Side::second, Side::stay_out, Side::spectate})
+        expect(restored(true, [&](Roles& roles) { roles.joins.front().side = side; }).empty(), "every choice restores");
+    const auto refused = [&](const std::string& phrase, const std::string& label, const auto& mutate) {
+        const auto message = restored(true, mutate);
+        expect(message.find(phrase) != std::string::npos, label + " is refused: " + message);
+    };
+    refused("invalid conflict or side", "a battle without a conflict", [](Roles& roles) { roles.conflict = 0; });
+    refused("invalid conflict or side", "one player on both sides", [](Roles& roles) { roles.second_player = roles.first_player; });
+    refused("invalid conflict or side", "an unlisted player", [](Roles& roles) { roles.second_player = 99; });
+    refused("end before they started", "a join deadline before the start", [](Roles& roles) { roles.started_tick = 101; });
+    refused("end before they started", "a readiness deadline before the start", [](Roles& roles) {
+        roles.started_tick = 50; roles.ready_deadline_tick = 49; });
+    refused("rows are unordered", "a second row of one seat", [](Roles& roles) { roles.joins.push_back(roles.joins.back()); });
+    refused("rows are unordered", "swapped readiness rows", [](Roles& roles) { std::swap(roles.ready.front(), roles.ready.back()); });
+    refused("join row is invalid", "an unknown seat's join", [](Roles& roles) { roles.joins.back().seat = {99}; });
+    refused("join row is invalid", "an unknown side", [](Roles& roles) { roles.joins.back().side = static_cast<Side>(5); });
+    refused("readiness row is invalid", "a readiness row nobody can answer", [](Roles& roles) { roles.ready.back().seat = {99}; });
 }
 // #10375: two seats outside the battle watch it. The choice is session state: it survives a save, a seat that drops and
 // rejoins watches again, and the battle's end drops the rows.
@@ -1014,6 +1110,16 @@ void many_human_sides_lockstep() {
                     const auto found = expected.find(join.seat.value);
                     expect(found != expected.end() && found->second == join.side, "each joiner ends on the side it chose, the lazy seat on the named default");
                 }
+                // #8810: the battle player each seat really has on this peer, not only the row it chose.
+                const auto& bindings = peer.session.conflict()->seats;
+                for (std::uint32_t seat = 1; seat <= scenario.sides; ++seat) {
+                    const auto bound = std::find_if(bindings.begin(), bindings.end(), [&](const auto& row) { return row.seat.value == seat; });
+                    const bool first = std::find(first_seats.begin(), first_seats.end(), seat) != first_seats.end();
+                    const bool second = std::find(second_seats.begin(), second_seats.end(), seat) != second_seats.end();
+                    const std::uint32_t player = first ? 1U : second ? scenario.defender : 0U;
+                    expect(bound != bindings.end() && bound->player == player,
+                        "every peer binds seat " + std::to_string(seat) + " to battle player " + std::to_string(player));
+                }
             }
             const auto& game = peers.front().session;
             if (scenario.controllers) {
@@ -1273,12 +1379,15 @@ Create_Thread("main")
 }
 
 struct DepartureProvider final : eawr::script::authoritative::ScriptEngine {
-    bool supports_battle_ai(tactical::PlayerId player) const noexcept override { return player == 1; }
+    explicit DepartureProvider(const tactical::PlayerId supported = 1) : supported_(supported) {}
+    bool supports_battle_ai(tactical::PlayerId player) const noexcept override { return player == supported_; }
     eawr::core::Result<eawr::script::authoritative::ServiceOptions> before_service(
         const tactical::TacticalSession&, const tactical::TacticalTick&,
         eawr::script::authoritative::ScriptScheduler&) override {
         return eawr::core::Result<eawr::script::authoritative::ServiceOptions>::success({});
     }
+private:
+    tactical::PlayerId supported_;
 };
 void cooperative_departure_continuation() {
     namespace auth = eawr::script::authoritative;
@@ -1449,6 +1558,138 @@ void cooperative_departure_lockstep() {
         std::vector<Peer*> pointers; for (auto& peer : peers) pointers.push_back(&peer);
         lockstep::Options options; options.final_tick = 8; options.compare_every = 1; options.input_delay = 1;
         const auto report = lockstep::run<Adapter>(pointers, options); expect(report.agreed(), report.describe());
+    }
+}
+
+// #6165: a human who joined a battle side leaves the game while the battle runs. Players 1 (seat 1) and 5 (the AI, seat 5) fight;
+// seats 2 to 4 belong to factions outside the battle. Each case is saved and restored before and after the leave.
+void joiner_departure_mid_battle() {
+    using Side = galactic::BattleJoinSide;
+    static constexpr tactical::PlayerId ai_player = 5;
+    const auto configure = [](eawr::script::authoritative::ScriptedTacticalSession& host) {
+        return host.set_engine(std::make_shared<DepartureProvider>(ai_player));
+    };
+    auto options = load_options(); options.configure_child = configure;
+    using Seats = std::vector<std::uint32_t>;
+    struct Case {
+        const char* name;
+        std::vector<std::pair<std::uint32_t, Side>> choices;
+        std::uint32_t leaver;
+        std::array<Seats, 2> before, after; // the seats that command units of player 1 and of player 5
+        bool ai_returns;
+        bool gifts;
+    };
+    const std::vector<Case> cases{
+        {"a teammate's joiner leaves", {{2, Side::first}}, 2, {Seats{1, 2}, Seats{5}}, {Seats{1}, Seats{5}}, false, false},
+        {"the side's own human leaves its joiner", {{2, Side::first}}, 1, {Seats{1, 2}, Seats{5}}, {Seats{2}, Seats{5}}, false, false},
+        {"the only joiner of the AI side leaves", {{2, Side::second}}, 2, {Seats{1}, Seats{2}}, {Seats{1}, Seats{5}}, true, false},
+        {"one of two joiners of the AI side leaves", {{2, Side::second}, {3, Side::second}}, 2, {Seats{1}, Seats{2, 3}}, {Seats{1}, Seats{3}}, false, false},
+        {"a watcher leaves", {{2, Side::first}, {3, Side::spectate}}, 3, {Seats{1, 2}, Seats{5}}, {Seats{1, 2}, Seats{5}}, false, false},
+        {"a joiner leaves after gifts both ways", {{2, Side::first}}, 2, {Seats{1, 2}, Seats{5}}, {Seats{1}, Seats{5}}, false, true},
+    };
+    for (const auto& row : cases) {
+        const std::string label = std::string(row.name) + ": ";
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto config = n_sides_setup(4, true, 4);
+            auto record = conflict(config, ai_player, true); campaign_accounts(record);
+            auto game = take(campaign::GameSession::create(config)); game.set_child_configurator(configure);
+            check(game.stage_battle(record, content(record), campaign::ScriptRequirement::none));
+            (void)take(game.step(executor));
+            const auto commanders = [&](const tactical::PlayerId player) {
+                std::map<std::uint32_t, std::vector<eawr::sim::EntityId>> out;
+                const auto snapshot = game.battle()->snapshot();
+                for (const auto& unit : snapshot->instances())
+                    if (unit.owner == player) out[unit.controller_seat.value].push_back(unit.entity_id);
+                return out;
+            };
+            const auto commanding_seats = [&] {
+                std::array<Seats, 2> out;
+                for (const auto& entry : commanders(1)) out[0].push_back(entry.first);
+                for (const auto& entry : commanders(ai_player)) out[1].push_back(entry.first);
+                return out;
+            };
+            for (const auto& [seat, side] : row.choices)
+                check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, side}}));
+            for (int tick = 0; tick < 3; ++tick) (void)take(game.step(executor));
+            expect(commanding_seats() == row.before, label + "the joiners command their share of the side they joined");
+            const auto gift = [&](const std::uint32_t from, const std::uint32_t to, const eawr::sim::EntityId unit) {
+                tactical::PlayerCommand command{{0, 1, 2}, {unit}, tactical::GiftPayload{{to}}};
+                command.origin = tactical::CommandOrigin::seat; command.issuing_seat = {from};
+                auto body = take(tactical::encode_command_body(command, game.battle()->initial_setup()));
+                check(game.submit({{game.completed_tick(), {from}, 2}, galactic::TacticalLayerCommand{
+                    record.id, tactical::command_body_opcode(command), std::move(body)}}));
+                (void)take(game.step(executor));
+                const auto held = commanders(1)[to];
+                expect(std::find(held.begin(), held.end(), unit) != held.end(), label + "a gifted unit answers to its new commander");
+            };
+            if (row.gifts) {
+                const auto unit = commanders(1)[2].front();
+                gift(2, 1, unit);
+                gift(1, 2, unit);
+            }
+            roundtrip(game, executor, options);
+            const auto units_before = std::array{commanders(1), commanders(ai_player)};
+            const auto hand_overs = [&] {
+                const auto log = *game.battle_record();
+                return std::count_if(log.commands.begin(), log.commands.end(), [](const auto& command) {
+                    return std::holds_alternative<tactical::BattleControlPayload>(command.payload); });
+            };
+            const auto hand_overs_before = hand_overs();
+            check(game.submit({{game.completed_tick(), {row.leaver}, 9}, galactic::SeatLeave{}}));
+            const auto left = take(game.step(executor));
+            expect(left.diagnostics.empty(), label + "the leave is applied without a complaint");
+            (void)take(game.step(executor));
+            const bool watcher = row.before == row.after;
+            expect(commanding_seats() == row.after, label + "the units go to who is left on that side");
+            expect(hand_overs() == hand_overs_before + (watcher ? 0 : 1), label + "one hand-over for a side that lost a commander, none for a watcher");
+            if (watcher) expect(std::array{commanders(1), commanders(ai_player)} == units_before, label + "no unit changes hands");
+            const bool human_on_ai_side = !row.ai_returns && row.choices.front().second == Side::second;
+            expect(game.battle_controller(ai_player) == (human_on_ai_side ? galactic::FactionControl::human : galactic::FactionControl::ai),
+                label + "the AI commands its side only without a human on it");
+            const auto& seats = game.conflict()->seats;
+            expect(std::none_of(seats.begin(), seats.end(), [&](const auto& bound) { return bound.seat.value == row.leaver && bound.player != 0; })
+                && std::any_of(seats.begin(), seats.end(), [&](const auto& bound) { return bound.seat.value == 5 && bound.player == ai_player; })
+                    == !human_on_ai_side,
+                label + "the battle's seat list follows");
+            roundtrip(game, executor, options);
+            if (workers == 1) reference = game.state_sha256();
+            else expect(game.state_sha256() == reference, label + "the same bytes on 1/2/4/8 workers");
+        }
+    }
+    // The hand-back to the AI on two peers: every tick agrees.
+    using Adapter = lockstep::GameSessionAdapter; using Peer = lockstep::Peer<Adapter>;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto config = n_sides_setup(2, true, 4);
+        auto record = conflict(config, 3, true); campaign_accounts(record); const auto tables = content(record);
+        const std::vector<galactic::GameCommand> commands{
+            {{1, {2}, 1}, galactic::JoinBattleSide{record.id, Side::second}}, {{5, {2}, 2}, galactic::SeatLeave{}}};
+        auto split = lockstep::split_by_issuer<Adapter>(commands, 2);
+        std::vector<Peer> peers;
+        for (std::size_t index = 0; index < 2; ++index) {
+            auto game = take(campaign::GameSession::create(config));
+            game.set_child_configurator([](eawr::script::authoritative::ScriptedTacticalSession& host) {
+                return host.set_engine(std::make_shared<DepartureProvider>(3));
+            });
+            check(game.stage_battle(record, tables, campaign::ScriptRequirement::none));
+            peers.push_back({std::move(game), &executor, std::move(split[index]), {}, {}});
+            if (index) peers.back().before_step = [](auto& session, std::uint64_t) { session.scramble_storage_for_testing(); };
+        }
+        std::vector<Peer*> pointers; for (auto& peer : peers) pointers.push_back(&peer);
+        lockstep::Options run; run.final_tick = 12; run.compare_every = 1; run.input_delay = 1; run.hold_every = 3; run.hold_rounds = 2;
+        const auto report = lockstep::run<Adapter>(pointers, run); expect(report.agreed(), report.describe());
+        for (auto& peer : peers) {
+            const auto snapshot = peer.session.battle()->snapshot();
+            const auto& units = snapshot->instances();
+            const auto log = *peer.session.battle_record();
+            expect(peer.session.battle_controller(3) == galactic::FactionControl::ai
+                && std::any_of(log.commands.begin(), log.commands.end(), [](const auto& command) {
+                    return std::holds_alternative<tactical::BattleControlPayload>(command.payload); })
+                && std::all_of(units.begin(), units.end(), [](const auto& unit) { return unit.owner != 3 || unit.controller_seat.value == 3; }),
+                "both peers give the side of the joiner who left back to its AI");
+        }
     }
 }
 
@@ -2113,6 +2354,7 @@ int case_galactic_seat_roles_tests() {
         running = "cooperative_cross_path_corpus"; cooperative_cross_path_corpus();
         running = "cooperative_departure_continuation"; cooperative_departure_continuation();
         running = "cooperative_departure_lockstep"; cooperative_departure_lockstep();
+        running = "joiner_departure_mid_battle"; joiner_departure_mid_battle();
         running = "controller_provenance"; controller_provenance();
         running = "roster_and_dropout"; roster_and_dropout();
         running = "human_side_caps"; human_side_caps();
@@ -2140,6 +2382,8 @@ int case_galactic_seat_roles_tests() {
         running = "late_join_refused_after_deadline"; late_join_refused_after_deadline();
         running = "spectate_during_the_battle_after_the_timeout"; spectate_during_the_battle_after_the_timeout();
         running = "battle_ready_gate"; battle_ready_gate();
+        running = "readiness_window_checkpoint"; readiness_window_checkpoint();
+        running = "malformed_battle_roles_restore"; malformed_battle_roles_restore();
     }
     catch (const std::exception& error) { std::cerr << running << ": " << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;

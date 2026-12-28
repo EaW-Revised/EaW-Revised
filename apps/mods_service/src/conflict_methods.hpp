@@ -10,5 +10,6 @@ Reply method_copy_list(Service&, const mods::steam::JsonValue&);
 Reply method_copy_read(Service&, const mods::steam::JsonValue&);
 Reply method_copy_strings(Service&, const mods::steam::JsonValue&);
 Reply method_patch_copy(Service&, const mods::steam::JsonValue&);
+Reply method_patches_save(Service&, const mods::steam::JsonValue&); // docs/submod-patches.md, 1.20
 
 } // namespace eawr::mods_service

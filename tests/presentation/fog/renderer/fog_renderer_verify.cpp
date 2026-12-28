@@ -50,7 +50,7 @@ void EawrFogRendererProbe::verify(const Step& step, const PackedByteArray& pixel
                 ++compared;
             }
         }
-        check(max_error <= 2, step.name + ": alpha composite differs from same-pipeline linear-RGB control by "
+        check(max_error <= 2, step.name + ": alpha composite differs from same-pipeline control by "
             + std::to_string(max_error));
         if (step.control_byte == 0) {
             check(background[0] - mean[0] > 2 * compared,

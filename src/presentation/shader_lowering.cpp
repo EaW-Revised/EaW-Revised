@@ -14,6 +14,23 @@ namespace eawr::presentation::shader_lowering {
 namespace {
 using namespace diagnostic_codes;
 struct Failure final { std::string_view code; std::size_t offset; const char* message; };
+// S-40: a constant below this may reach the graphics card as zero, because the engine's shader compiler writes decimal constants
+// with 14 places. Such a constant is not taken as proof that a factor is nonzero.
+constexpr float smallest_written_constant = 1.0e-13F;
+constexpr std::uint32_t arithmetic_bit(Arithmetic operation, std::uint32_t width) {
+    return 1U << (static_cast<std::uint32_t>(operation) * 4U + width - 1U);
+}
+constexpr std::string_view arithmetic_name(Arithmetic operation) {
+    switch (operation) {
+    case Arithmetic::logarithm: return "eawr_log";
+    case Arithmetic::reciprocal: return "eawr_rcp";
+    case Arithmetic::reciprocal_root: return "eawr_rsq";
+    case Arithmetic::product: return "eawr_mul";
+    case Arithmetic::dot: return "eawr_dot";
+    case Arithmetic::power: return "eawr_pow";
+    }
+    return {};
+}
 [[noreturn]] void fail(std::string_view code, std::size_t offset, const char* message) {
     throw Failure{code, offset, message};
 }
@@ -276,6 +293,14 @@ private:
     void prove_outputs();
     void emit();
     void append(std::string& out, std::string_view text);
+    bool finite_operand(std::size_t node);
+    bool nonzero_literal(std::size_t node);
+    bool same_value(std::size_t left, std::size_t right);
+    bool plain_product(std::size_t left, std::size_t right);
+    std::string arithmetic(Arithmetic operation, std::uint32_t width);
+    void emit_widened(std::string& out, std::size_t node, std::uint32_t width, std::size_t depth);
+    void emit_product(std::string& out, std::size_t left, std::size_t right, Type result, std::size_t depth);
+    void emit_quotient(std::string& out, std::size_t left, std::size_t right, Type result, std::size_t depth);
     void emit_node(std::string& out, std::size_t node, std::size_t depth = 1U);
 };
 
@@ -966,6 +991,91 @@ void Parser::append(std::string& out, std::string_view text) {
     if (text.size() > budget_.limits.emitted_bytes - out.size()) fail(limit, emission_offset_, "lowering output byte budget exceeded");
     budget_.step(text.size(), emission_offset_); out.append(text);
 }
+// S-40. A product needs the zero rule only where a factor can be infinite (or already invalid). These values cannot be: a literal,
+// a uniform (the numeric update refuses a non-finite one), a vertex attribute and a texel of the 8-bit and block formats the
+// renderer uploads. A stage-to-stage varying and every computed value can.
+bool Parser::finite_operand(std::size_t index) {
+    const auto& node = nodes_[index]; budget_.step(1U, node.offset);
+    const auto children = [&](std::size_t first) {
+        return std::all_of(node.children.begin() + static_cast<std::ptrdiff_t>(first), node.children.end(),
+            [&](std::size_t child) { return finite_operand(child); });
+    };
+    switch (node.kind) {
+    case NodeKind::literal: return true;
+    case NodeKind::reference: {
+        const auto storage = symbols_[node.symbol].storage;
+        return storage == Storage::uniform || (storage == Storage::input && result_.stage == Stage::vertex);
+    }
+    case NodeKind::unary:
+    case NodeKind::swizzle: return children(0U);
+    case NodeKind::select: return children(1U);
+    case NodeKind::call: return node.text == "texture" || (named_type(node.text) && children(0U));
+    case NodeKind::binary: return false;
+    }
+    return false;
+}
+// A literal whose every component is certain to stay nonzero on the card: no factor can turn it into zero times infinity.
+bool Parser::nonzero_literal(std::size_t index) {
+    const auto& node = nodes_[index]; budget_.step(1U, node.offset);
+    if (node.kind == NodeKind::literal) {
+        auto text = node.text;
+        if (text.ends_with('u')) text.remove_suffix(1U);
+        float value{};
+        const auto parsed = eawr::core::from_chars(text.data(), text.data() + text.size(), value);
+        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && std::fabs(value) >= smallest_written_constant;
+    }
+    if (node.kind == NodeKind::unary || node.kind == NodeKind::swizzle) return nonzero_literal(node.children[0U]);
+    return node.kind == NodeKind::call && named_type(node.text)
+        && std::all_of(node.children.begin(), node.children.end(), [&](std::size_t child) { return nonzero_literal(child); });
+}
+// The same variable components on both sides: a square is never zero times infinity.
+bool Parser::same_value(std::size_t left, std::size_t right) {
+    const auto &a = nodes_[left], &b = nodes_[right]; budget_.step(1U, a.offset);
+    if (a.kind != b.kind || a.type != b.type) return false;
+    if (a.kind == NodeKind::reference) return a.symbol == b.symbol && a.element == b.element;
+    return a.kind == NodeKind::swizzle && a.text == b.text && same_value(a.children[0U], b.children[0U]);
+}
+bool Parser::plain_product(std::size_t left, std::size_t right) {
+    return nonzero_literal(left) || nonzero_literal(right) || same_value(left, right)
+        || (finite_operand(left) && finite_operand(right));
+}
+std::string Parser::arithmetic(Arithmetic operation, std::uint32_t width) {
+    result_.arithmetic |= arithmetic_bit(operation, width);
+    // The definitions of a product, a dot product and a power use these.
+    if (operation == Arithmetic::dot || operation == Arithmetic::power) result_.arithmetic |= arithmetic_bit(Arithmetic::product, width);
+    if (operation == Arithmetic::power) result_.arithmetic |= arithmetic_bit(Arithmetic::logarithm, width);
+    return std::string(arithmetic_name(operation)) + std::to_string(width);
+}
+void Parser::emit_widened(std::string& out, std::size_t index, std::uint32_t width, std::size_t depth) {
+    const bool widen = nodes_[index].type.width != width;
+    if (widen) { append(out, type_name({Scalar::floating, width})); append(out, "("); }
+    emit_node(out, index, depth);
+    if (widen) append(out, ")");
+}
+void Parser::emit_product(std::string& out, std::size_t left, std::size_t right, Type result, std::size_t depth) {
+    if (!floating(result) || plain_product(left, right)) {
+        append(out, "("); emit_node(out, left, depth); append(out, " * "); emit_node(out, right, depth); append(out, ")"); return;
+    }
+    append(out, arithmetic(Arithmetic::product, result.width)); append(out, "(");
+    emit_widened(out, left, result.width, depth); append(out, ", ");
+    emit_widened(out, right, result.width, depth); append(out, ")");
+}
+void Parser::emit_quotient(std::string& out, std::size_t left, std::size_t right, Type result, std::size_t depth) {
+    if (!floating(result) || nonzero_literal(right)) {
+        append(out, "("); emit_node(out, left, depth); append(out, " / "); emit_node(out, right, depth); append(out, ")"); return;
+    }
+    // The backend writes a reciprocal as one divided by the source; any other quotient is a product with that reciprocal.
+    bool unit = true;
+    const std::vector<std::uint32_t> unknown(symbols_.size());
+    for (std::uint32_t c = 0U; unit && c < nodes_[left].type.width; ++c) unit = one(left, c, unknown);
+    const auto reciprocal = [&] {
+        append(out, arithmetic(Arithmetic::reciprocal, result.width)); append(out, "(");
+        emit_widened(out, right, result.width, depth); append(out, ")");
+    };
+    if (unit) { reciprocal(); return; }
+    append(out, arithmetic(Arithmetic::product, result.width)); append(out, "(");
+    emit_widened(out, left, result.width, depth); append(out, ", "); reciprocal(); append(out, ")");
+}
 void Parser::emit_node(std::string& out, std::size_t index, std::size_t depth) {
     const auto& node = nodes_[index]; budget_.depth(depth, node.offset);
     struct Position final {
@@ -985,6 +1095,8 @@ void Parser::emit_node(std::string& out, std::size_t index, std::size_t depth) {
     case NodeKind::unary:
         append(out, "("); append(out, node.text); emit_node(out, node.children[0U], depth + 1U); append(out, ")"); return;
     case NodeKind::binary:
+        if (node.text == "*") { emit_product(out, node.children[0U], node.children[1U], node.type, depth + 1U); return; }
+        if (node.text == "/") { emit_quotient(out, node.children[0U], node.children[1U], node.type, depth + 1U); return; }
         append(out, "("); emit_node(out, node.children[0U], depth + 1U); append(out, " "); append(out, node.text);
         append(out, " "); emit_node(out, node.children[1U], depth + 1U); append(out, ")"); return;
     case NodeKind::select:
@@ -992,7 +1104,22 @@ void Parser::emit_node(std::string& out, std::size_t index, std::size_t depth) {
         emit_node(out, node.children[1U], depth + 1U); append(out, " : ");
         emit_node(out, node.children[2U], depth + 1U); append(out, ")"); return;
     case NodeKind::call:
-        append(out, node.text); append(out, "(");
+        if (node.text == "texture") {
+            const auto& sampler = nodes_[node.children[0U]];
+            if (sampler.kind != NodeKind::reference || symbols_[sampler.symbol].storage != Storage::uniform)
+                fail(unsupported, node.offset, "texture requires a sampler uniform");
+            const auto begin = out.size();
+            append(out, "texture("); emit_node(out, node.children[0U], depth + 1U); append(out, ", ");
+            result_.samples.push_back({symbols_[sampler.symbol].uniforms[sampler.element], begin, out.size()});
+            emit_node(out, node.children[1U], depth + 1U); append(out, ")"); return;
+        }
+        if (node.text == "log2") append(out, arithmetic(Arithmetic::logarithm, node.type.width));
+        else if (node.text == "inversesqrt") append(out, arithmetic(Arithmetic::reciprocal_root, node.type.width));
+        else if (node.text == "pow") append(out, arithmetic(Arithmetic::power, node.type.width));
+        else if (node.text == "dot" && !plain_product(node.children[0U], node.children[1U]))
+            append(out, arithmetic(Arithmetic::dot, nodes_[node.children[0U]].type.width));
+        else append(out, node.text);
+        append(out, "(");
         for (std::size_t i = 0U; i < node.children.size(); ++i) {
             if (i != 0U) append(out, ", ");
             emit_node(out, node.children[i], depth + 1U);
@@ -1028,6 +1155,11 @@ void Parser::emit() {
             const auto& declared = symbols_[statement.symbol];
             append(out, type_name(declared.type)); append(out, " "); append(out, declared.emitted);
             if (statement.initialized) { append(out, " = "); emit_node(out, statement.right); }
+        } else if ((statement.operation == "*=" || statement.operation == "/=") && floating(nodes_[statement.left].type)) {
+            emit_node(out, statement.left); append(out, " = ");
+            const auto result = nodes_[statement.left].type;
+            if (statement.operation == "*=") emit_product(out, statement.left, statement.right, result, 1U);
+            else emit_quotient(out, statement.left, statement.right, result, 1U);
         } else {
             emit_node(out, statement.left); append(out, " "); append(out, statement.operation); append(out, " "); emit_node(out, statement.right);
         }
@@ -1045,6 +1177,46 @@ LoweredStage Parser::run() {
 }
 
 } // namespace
+
+std::string arithmetic_source(std::uint32_t used) {
+    // $T is the value type and $W its width. A vector `mix` with a boolean vector selects per component, so the value of the
+    // component that is not selected (an undefined logarithm of zero, an invalid product) never reaches the result.
+    struct Definition final { Arithmetic operation; std::string_view scalar, vector; };
+    // The threshold is the smallest normal number, written as its bits: the engine writes a decimal constant with 14 places, so
+    // 1.2e-38 reached the card as 0.0 and the test for zero never held.
+    constexpr std::array definitions{
+        Definition{Arithmetic::logarithm,
+            "$T eawr_log$W($T v) { return abs(v) < uintBitsToFloat(0x00800000u) ? -3.4028234e+38 : log2(abs(v)); }\n",
+            "$T eawr_log$W($T v) { return mix(log2(abs(v)), $T(-3.4028234e+38), lessThan(abs(v), $T(uintBitsToFloat(0x00800000u)))); }\n"},
+        Definition{Arithmetic::reciprocal,
+            "$T eawr_rcp$W($T v) { return abs(v) < uintBitsToFloat(0x00800000u) ? 3.4028234e+38 : 1.0 / v; }\n",
+            "$T eawr_rcp$W($T v) { return mix($T(1.0) / v, $T(3.4028234e+38), lessThan(abs(v), $T(uintBitsToFloat(0x00800000u)))); }\n"},
+        Definition{Arithmetic::reciprocal_root,
+            "$T eawr_rsq$W($T v) { return abs(v) < uintBitsToFloat(0x00800000u) ? 3.4028234e+38 : inversesqrt(abs(v)); }\n",
+            "$T eawr_rsq$W($T v) { return mix(inversesqrt(abs(v)), $T(3.4028234e+38), lessThan(abs(v), $T(uintBitsToFloat(0x00800000u)))); }\n"},
+        Definition{Arithmetic::product,
+            "$T eawr_mul$W($T a, $T b) { return a == 0.0 || b == 0.0 ? 0.0 : a * b; }\n",
+            "$T eawr_mul$W($T a, $T b) { return mix(mix(a * b, $T(0.0), equal(a, $T(0.0))), $T(0.0), equal(b, $T(0.0))); }\n"},
+        Definition{Arithmetic::dot, {},
+            "float eawr_dot$W($T a, $T b) { $T p = eawr_mul$W(a, b); return $S; }\n"},
+        Definition{Arithmetic::power,
+            "$T eawr_pow$W($T a, $T b) { return exp2(eawr_mul$W(eawr_log$W(a), b)); }\n",
+            "$T eawr_pow$W($T a, $T b) { return exp2(eawr_mul$W(eawr_log$W(a), b)); }\n"}};
+    std::string out;
+    for (const auto& definition : definitions)
+        for (std::uint32_t width = 1U; width <= 4U; ++width) {
+            if ((used & arithmetic_bit(definition.operation, width)) == 0U) continue;
+            const auto text = width == 1U ? definition.scalar : definition.vector;
+            for (std::size_t at = 0U; at < text.size(); ++at) {
+                if (text[at] != '$') { out += text[at]; continue; }
+                const char key = text[++at];
+                if (key == 'T') out += type_name({Scalar::floating, width});
+                else if (key == 'W') out += std::to_string(width);
+                else for (std::uint32_t c = 0U; c < width; ++c) { if (c) out += " + "; out += "p."; out += "xyzw"[c]; }
+            }
+        }
+    return out;
+}
 
 core::Result<LoweredStage> lower_stage(std::string_view source, Stage stage, std::string_view logical_source, Limits limits) {
     try {

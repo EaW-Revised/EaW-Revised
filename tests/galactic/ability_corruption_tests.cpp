@@ -10,7 +10,9 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
+#include "workshop_mod_folder.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/story_plots.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/ability_host.hpp"
@@ -18,12 +20,16 @@
 #include "eawr/sim/galactic/corruption_actions.hpp"
 #include "eawr/sim/galactic/income.hpp"
 #include "eawr/sim/galactic/replay.hpp"
+#include "eawr/sim/galactic/scoring.hpp"
 #include "eawr/sim/tactical/admission.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "../../apps/viewer/src/galactic/ability_drop.hpp"
 
 #include <exception>
+#include <filesystem>
+#include <map>
 #include <utility>
 using eawr::testing::take;
 
@@ -858,21 +864,242 @@ void stale_owned_target(const eawr::sim::PartitionExecutor& pool, std::vector<st
         && state.increasing && game.galaxy().ability_state()->corruption_usage[1].uses[2] == 1,
         "a stale preparation against the actor's own planet takes the direct route: charged once, no mission, the transition runs");
 }
+// #7499: the target planet changes hands in the execution's own tick, before the execution. The live owner is then a side that
+// can defend, but the mission service still reads the published owner, here the acting player, so no battle can be built.
+// The choice takes the direct route before the debit (WGCH-199); it used to be charged and then refused.
+void same_tick_owner_change(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    auto config = setup(true);
+    // A capture by a side that benefits from corruption starts a transition of its own (WGM-195), which would refuse the choice.
+    config.economy_corruption->players[0].benefits = false;
+    const auto planet = config.planets[0].id;
+    auto game = take(campaign::GameSession::create(config));
+    game.set_conflict_service([](const auto&, const auto&, auto) {
+        return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success({});
+    }, [](const campaign::ConflictRecord&) { return eawr::core::Result<tactical::TacticalContent>::success(mission_content()); }, {}, eawr::campaign::ScriptRequirement::none);
+    // As the stock entry: the defender is the published owner, and a battle needs two different sides.
+    game.set_corruption_mission_service([](const gc::GalacticSnapshot& snapshot, const auto& mission, const auto& choice, auto next) {
+        using R = eawr::core::Result<std::optional<campaign::RecordedAdmission>>;
+        auto record = mission_conflict(mission, choice, next);
+        for (const auto& row : snapshot.planets()) if (row.id == mission.planet) record.defender = row.owner;
+        if (record.defender == record.invader) return R::success({});
+        campaign::Arbitration arbitration; arbitration.route = campaign::ConflictRoute::tactical; arbitration.forced_tactical = true;
+        return R::success(campaign::RecordedAdmission{0, std::move(record), arbitration});
+    });
+    const auto prepared = prepare(game, config, pool, hashes);
+    const auto owner = [&] {
+        const auto snapshot = game.galaxy().snapshot();
+        return std::find_if(snapshot->planets().begin(), snapshot->planets().end(), [&](const auto& row) { return row.id == planet; })->owner;
+    };
+    gc::PlayerId actor_owner{};
+    for (const auto& actor : game.galaxy().snapshot()->actor_records()) if (actor.id == prepared.actor) actor_owner = actor.owner;
+    order(game, 2, gc::DebugSetPlanetOwner{planet, actor_owner}); hashes.push_back(take(game.step(pool)).state_hash.get());
+    expect(owner() == actor_owner, "the acting player is the published owner");
+    const auto before = game.galaxy().snapshot()->player_economy()->players[1].credits;
+    order(game, 3, gc::DebugSetPlanetOwner{planet, 1});
+    order(game, 4, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+    expect(owner() == 1, "the planet changed hands in the execution's tick");
+    const auto state = game.galaxy().ability_state()->transitions[0].transition;
+    expect(before == f(1000), "nothing is charged before the execution");
+    expect(game.galaxy().snapshot()->player_economy()->players[1].credits == f(900),
+        "an owner change in the execution's own tick charges the choice once");
+    expect(game.galaxy().ability_state()->missions.empty() && !game.pending_conflict(), "no mission is queued");
+    expect(state.increasing, "the charged choice starts its transition instead of being refused");
+    expect(game.galaxy().ability_state()->corruption_usage[1].uses[2] == 1, "the direct route counts the choice's use");
+}
+// Player 2's hero stands at its own corrupted planet 0 and may remove the corruption for half of 100 credits in one second.
+gc::GalacticSetup removal_setup() {
+    auto config = setup();
+    config.planets[0].owner = 2;
+    config.control->planets[0].ground_base.owner = config.control->planets[0].starbase.owner = 2;
+    config.production->planets[0].target_owner = 2;
+    config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::black_market;
+    auto& profile = config.ability_host->profiles[0]; profile.corruption.reset();
+    profile.removal.emplace(); profile.removal->name = "MOD_REMOVE"; profile.removal->text_identity = "ModHero";
+    profile.removal->hero = true; profile.removal->cost_multiplier = Fixed::from_ratio(1, 2).value();
+    profile.removal->seconds = f(1); profile.removal->causes_despawn = false;
+    profile.ground_activated = {gc::AbilityKind::remove_corruption};
+    config.ability_host->activated_removal_abilities = {"MOD_REMOVE"};
+    config.ability_host->corruption_planets[0].removal_base_cost = f(100);
+    return config;
+}
+// WGCH-190 / WGCH-134: the landing of a hero that removes corruption reaches every player's plots.
+void removal_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto config = removal_setup(); const auto target = config.planets[0].id;
+    auto game = take(eawr::campaign::GameSession::create(config));
+    take(ability_fixture::install_landing_story(game, config, target, "MODHERO"));
+    order(game, 1, gc::DeployGroundAbility{buyer(config), target});
+    const auto stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+    std::vector<std::string> fired;
+    for (const auto& row : stepped.story_triggers) fired.push_back(row.event);
+    expect(ability_fixture::heard_landing(fired), "every player's plots hear a corruption-removing hero land, then deploy");
+}
+std::vector<std::string> fired_events(const eawr::campaign::GameTick& stepped) {
+    std::vector<std::string> fired;
+    for (const auto& row : stepped.story_triggers) fired.push_back(row.event);
+    return fired;
+}
+// WGCH-128 / WGCH-134: planting corruption on the direct route tells every player's plots that the hero landed, whoever plants
+// it. A lone human's choice that has a battle map is a mission in the original, which reports no landing. Ours reports none
+// either: not for the land mission a story game queues (WST-123), nor when a space map takes the timed route (WGCH-199).
+void planting_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    enum class Case { human, computer, human_space_map, human_land_map, computer_space_map, shared_campaign_map };
+    for (const auto scene : {Case::human, Case::computer, Case::human_space_map, Case::human_land_map, Case::computer_space_map,
+            Case::shared_campaign_map}) {
+        const bool map = scene != Case::human && scene != Case::computer;
+        const bool computer = scene == Case::computer || scene == Case::computer_space_map;
+        auto config = setup(map, scene == Case::human_land_map ? 1U : 2U);
+        config.economy_corruption->players[1].human = !computer;
+        config.ability_host->multiplayer = scene == Case::shared_campaign_map;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        take(ability_fixture::install_landing_story(game, config, config.planets[0].id, "BEARER"));
+        order(game, 1, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::corruption});
+        auto stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+        if (!computer) { // a computer player chooses and plants in the same step
+            expect(fired_events(stepped).empty(), "opening the corruption menu reports no landing");
+            const auto prepared = gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0);
+            order(game, 2, gc::ExecutePreparedAbility{prepared});
+            stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+        }
+        const auto name = "scene " + std::to_string(static_cast<int>(scene));
+        const bool mission = scene == Case::human_land_map;
+        expect(game.galaxy().ability_state()->transitions[0].transition.active() != mission
+            && game.galaxy().ability_state()->missions.size() == (mission ? 1U : 0U),
+            name + (mission ? ": the land mission waits for its Begin" : ": the corruption began on the timed route"));
+        const auto fired = fired_events(stepped);
+        if (scene == Case::human_space_map || scene == Case::human_land_map)
+            expect(fired.empty(), name + ": a choice that is a mission in the original reports no landing");
+        else expect(ability_fixture::heard_landing(fired), name + ": every player's plots hear the planting hero land, then deploy");
+    }
+}
+// A queued corruption mission reports no landing, neither when it is accepted nor when it is won.
+void mission_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto config = setup(true); auto world = take(gc::GalacticSession::create(config));
+    unsigned told{};
+    world.set_ability_story_handler([&](const gc::GalacticSession::AbilityStoryNotice&) { ++told; return eawr::core::Result<void>::success(); });
+    world.set_ability_consumption_handler([&](const gc::HeroDefeat& defeat) {
+        return world.apply_battle_losses(std::span<const eawr::sim::EntityId>(&defeat.id, 1));
+    });
+    world.set_corruption_mission_handler([](const auto&, const auto&) { return eawr::core::Result<bool>::success(true); });
+    take(world.submit({{0, {2}, 1}, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::corruption}}));
+    hashes.push_back(take(world.step(pool)).state_hash.get());
+    const auto prepared = gc::prepared_ability(world.ability_state()->preparations.at(0), 0);
+    take(world.submit({{1, {2}, 2}, gc::ExecutePreparedAbility{prepared}})); hashes.push_back(take(world.step(pool)).state_hash.get());
+    take(world.finish_corruption_mission(world.ability_state()->missions.at(0).request, gc::CorruptionMissionState::succeeded));
+    hashes.push_back(take(world.step(pool)).state_hash.get());
+    expect(world.ability_state()->transitions[0].transition.active() && told == 0, "a corruption mission reports no landing");
+}
+// A tutorial's STORY_DEPLOY steps, one planet each: a human's hero of the named type plants corruption on that step's planet, and
+// that step fires and no other. The steps are read without their prerequisites and rewards, so each can be tried on its own.
+void planting_steps(std::vector<gc::story::EventDef> steps, const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (auto& step : steps) {
+        step.prereqs.clear(); step.branch.clear(); step.reward_list.clear(); step.reward_params = {};
+        step.reward_type = "TRIGGER_AI"; step.reward_params[0] = {"Heard"};
+    }
+    for (const auto& step : steps) {
+        const auto config = setup(); auto game = take(eawr::campaign::GameSession::create(config));
+        std::map<gc::PlanetId, std::string> planets;
+        for (const auto& planet : config.planets) planets.emplace(planet.id, "Elsewhere_" + std::to_string(planet.id));
+        planets[config.planets[0].id] = step.params[1].at(0);
+        game.set_story_identities(std::move(planets), {{1, "Alpha"}, {2, "Beta"}}, {{1000, step.params[0].at(0)}}, {});
+        gc::story::SubPlotDef plot; plot.name = "Steps.xml"; plot.owner = 2; plot.events = steps;
+        gc::story::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}};
+        take(game.install_story(names, {{2, "steps.xml"}}, {plot}));
+        order(game, 2, gc::ExecutePreparedAbility{prepare(game, config, pool, hashes)});
+        const auto stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+        expect(fired_events(stepped) == std::vector<std::string>{step.name}, "planting corruption fires the step " + step.name);
+    }
+}
+void tutorial_steps(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    std::vector<gc::story::EventDef> steps;
+    for (const char* planet : {"First_World", "Second_World", "Third_World"}) {
+        gc::story::EventDef step; step.name = gc::story::upper(std::string("STEP_") + planet); step.type = "STORY_DEPLOY";
+        step.params[0] = {"Synthetic_Saboteur"}; step.params[1] = {planet};
+        steps.push_back(std::move(step));
+    }
+    planting_steps(std::move(steps), pool, hashes);
+}
+// The same with the STORY_DEPLOY steps an installed mod's own plot file authors for `hero`.
+int installed_steps(const std::string& id, const std::string& plot_file, const std::string& hero) {
+    namespace fs = std::filesystem;
+    const auto root = eawr::testing::game_root();
+    if (!root) return eawr::testing::skip_installed("SKIPPED: set EAWR_EAW_GAME_ROOT\n", 77, std::cout);
+    const fs::path game(*root);
+    const auto folder = galactic_test::workshop_mod_folder(id, game);
+    auto layers = folder.empty() ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(folder);
+    if (layers.empty()) return eawr::testing::skip_installed("SKIPPED: workshop mod " + id + " is not installed on this host\n", 77, std::cout);
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& layer : take(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    const auto files = take(eawr::vfs::Vfs::mount(mounts));
+    eawr::campaign::StoryPlots plots;
+    take(eawr::campaign::load_story_plot(files, 2, plot_file, plots));
+    std::map<std::string, gc::story::EventDef> steps; // a plot list may name one file twice
+    for (const auto& plot : plots.subplots) for (const auto& event : plot.events)
+        if (event.type == "STORY_DEPLOY" && !event.params[0].empty() && gc::story::upper(event.params[0].front()) == gc::story::upper(hero)
+            && !event.params[1].empty()) steps.emplace(event.name, event);
+    expect(!steps.empty(), "the installed plot waits for " + hero + " to deploy");
+    std::vector<gc::story::EventDef> rows;
+    for (const auto& [name, step] : steps) { rows.push_back(step); std::cout << "step " << name << " at " << step.params[1].front() << '\n'; }
+    std::vector<std::string> baseline;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes;
+        planting_steps(rows, pool, hashes);
+        if (workers == 1) baseline = hashes; else expect(hashes == baseline, "installed steps are equal on 1/2/4/8 workers");
+    }
+    return galactic_test::failures ? 1 : 0;
+}
+
+// #12524: movement links the fleet before the militia revolt evacuates the orbit in the same tick.
+void arrival_during_revolt(gc::GalacticSetup config, const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    using Game = eawr::campaign::GameSession;
+    const auto target = config.planets[0].id, source = config.planets[1].id, fleet = config.fleets[0].id;
+    config.fleets[0].orbit = source;
+    for (auto& object : config.census->objects) if (object.container == fleet) object.planet = source;
+    // One turn to face the target, then 30 advances at unit speed between the two planet bounds.
+    config.planets[1].position.x = f(33);
+    config.movement->access.front().potential_conflict = true;
+    const auto run = [&](Game& game) {
+        game.set_conflict_service([](const auto&, const auto&, auto) {
+            expect(false, "the evacuated fleet never reaches battle admission");
+            return eawr::core::Result<std::optional<eawr::campaign::RecordedAdmission>>::success({});
+        }, [](const auto&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); },
+            {}, eawr::campaign::ScriptRequirement::none);
+        bool arrived{};
+        std::vector<std::string> ticks;
+        for (unsigned tick = 0; tick < 32; ++tick) {
+            ticks.push_back(take(game.step(pool)).state_hash.get());
+            const auto snapshot = game.galaxy().snapshot();
+            for (const auto& event : snapshot->events()) {
+                if (event.kind != gc::GalacticEventKind::movement_finished || event.subject != fleet || event.value != target) continue;
+                arrived = true;
+                expect(std::any_of(snapshot->events().begin(), snapshot->events().end(), [&](const auto& row) {
+                    return row.kind == gc::GalacticEventKind::planet_owner_changed && row.subject == target
+                        && row.value == ability_fixture::neutral_player;
+                }), "arrival coincides with the revolt");
+                expect(std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& row) {
+                    return row.id == fleet && row.motion.transit && row.orbit == 0;
+                }), "the arriving fleet departs with the other fleets");
+            }
+        }
+        expect(arrived, "the enemy fleet completes its jump");
+        return ticks;
+    };
+    auto game = take(Game::create(config));
+    take(game.submit({{0, {1}, 1}, gc::MoveFleet{fleet, {source, target}, {}}}));
+    order(game, 1, gc::DeployGroundAbility{buyer(config), target});
+    const auto live = run(game);
+    auto replay = take(Game::from_replay(take(gc::parse_replay(take(gc::write_replay(game.record()))))));
+    expect(run(replay) == live, "arrival and revolt replay matches each live tick");
+    hashes.insert(hashes.end(), live.begin(), live.end());
+}
 void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     for (unsigned variant = 0; variant < 16; ++variant) {
-        auto config = setup(); const auto target = config.planets[0].id, actor = buyer(config);
-        config.planets[0].owner = 2;
-        config.control->planets[0].ground_base.owner = config.control->planets[0].starbase.owner = 2;
-        config.production->planets[0].target_owner = 2;
-        config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::black_market;
-        auto& profile = config.ability_host->profiles[0]; profile.corruption.reset();
-        profile.removal.emplace(); profile.removal->name = "MOD_REMOVE"; profile.removal->text_identity = "ModHero";
-        profile.removal->hero = true; profile.removal->cost_multiplier = variant == 1 ? f(2) : Fixed::from_ratio(1, 2).value();
-        profile.removal->seconds = variant == 2 ? f(2) : f(1);
+        auto config = removal_setup(); const auto target = config.planets[0].id, actor = buyer(config);
+        auto& profile = config.ability_host->profiles[0];
+        if (variant == 1) profile.removal->cost_multiplier = f(2);
+        if (variant == 2) profile.removal->seconds = f(2);
         profile.removal->causes_despawn = variant == 3;
-        profile.ground_activated = {gc::AbilityKind::remove_corruption};
-        config.ability_host->activated_removal_abilities = {"MOD_REMOVE"};
-        config.ability_host->corruption_planets[0].removal_base_cost = f(100);
         if (variant == 4) profile.removal->initially_enabled = false;
         if (variant == 5) profile.ground_activated.clear();
         if (variant == 6) config.ability_host->corruption_planets[0].removal_base_cost = f(3000);
@@ -899,6 +1126,7 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
             auto& presence = config.control->planets[0];
             presence.starbase = {2, 3}; presence.special_control = {f(1)};
             presence.transition_modifiers.push_back({7, 99, Fixed::from_ratio(1, 2).value(), 0});
+            arrival_during_revolt(config, pool, hashes);
         }
         // The viewer reads observer-local service rows, not the raw host state.
         ability_fixture::add_observer(config, 2, {1000, 3000});
@@ -912,12 +1140,11 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         game.set_story_notice_handler([&](const eawr::campaign::GameStoryNotice& notice) {
             if (const auto* travel = std::get_if<gc::story::TravelNotice>(&notice.payload);
                 travel && (travel->kind == gc::story::Travel::land || travel->kind == gc::story::Travel::deploy_hero)) {
-                expect(notice.player == gc::story::Player{2} && notice.observer_planet == target && travel->fleet.owner == gc::story::Player{2}
-                    && travel->fleet.types == std::vector<std::string>{"ModHero"}
-                    && travel->fleet.heroes == std::vector<std::string>{"ModHero"} && travel->hero == "ModHero",
-                    "removal emits exact actor-owner land and hero-deployment notices through GameSession");
-                if (travel->kind == gc::story::Travel::land) ++land_notices;
-                else ++deploy_notices;
+                const bool land = travel->kind == gc::story::Travel::land;
+                expect(!notice.player && notice.observer_planet == target && travel->fleet.absent && travel->fleet.types.empty()
+                    && travel->hero == (land ? std::optional<std::string>{} : std::optional<std::string>{"ModHero"}),
+                    "a removal's landing names no player and no fleet, and its deployment names the hero");
+                ++(land ? land_notices : deploy_notices);
             }
             return eawr::core::Result<void>::success();
         });
@@ -1009,6 +1236,102 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         }
     }
 }
+// #12279 / WGCH-70 / #8552: a hero who removes corruption, and a named hero spent as a corruption's requirement, take the company
+// transport they leave empty with them. The company is then one scoring death, told as the company (the ledger and the script's call are
+// written together, WGP-104). A transport with somebody else aboard stays and nothing is told of it. A hero who is his own requirement
+// passes both consumptions and is still one death.
+void consumed_company_transport(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    enum class Use { removal, requirement, own_requirement };
+    struct Case { Use use; bool escort; const char* what; };
+    constexpr gc::TypeId hero_type = 1000, required_type = 1001, transport_type = 2000, company_type = 2500;
+    constexpr eawr::sim::EntityId team = 54000, transport = 54001, hero = 54002, companion = 54003;
+    for (const auto& [use, escort, what] : {Case{Use::removal, false, "removal, alone: "}, Case{Use::removal, true, "removal, escorted: "},
+            Case{Use::requirement, false, "requirement, alone: "}, Case{Use::requirement, true, "requirement, escorted: "},
+            Case{Use::own_requirement, false, "own requirement: "}}) {
+        const std::string name = what;
+        auto config = setup(); const auto target = config.planets[0].id, outside = buyer(config);
+        auto& host = *config.ability_host;
+        const bool spent = use == Use::requirement; // the hero aboard is the requirement of the hero outside
+        const auto type = spent ? required_type : hero_type;
+        auto required = host.profiles[0]; required.type = required_type; host.profiles.push_back(required);
+        gc::CensusType company; company.type = company_type; company.company = true; company.transport = transport_type;
+        company.members = {hero_type, required_type, transport_type};
+        auto& types = config.census->types; // 1000 and 3000 until now
+        types.insert(types.begin() + 1, {gc::CensusType{required_type, f(1), 0}, gc::CensusType{transport_type, {}, 0}, company});
+        config.fleet_control->types.push_back({required_type, false, true, false});
+        config.fleet_control->types.push_back({transport_type, true, true, false});
+        config.control->types.push_back({required_type, 0, false, false});
+        config.control->types.push_back({transport_type, 0, false, false});
+        // The requirement waits at another planet; the acting hero stands at the target.
+        const auto place = spent ? config.planets[1].id : target;
+        config.fleets.push_back({team, 2, place, {{transport, transport_type}}});
+        auto vessel = ability_fixture::census_actor(transport, transport_type, 2, place, team);
+        vessel.original_type = company_type; vessel.combat_role = gc::ActorCombatRole::transport;
+        config.census->objects.push_back(vessel);
+        config.census->objects.push_back(ability_fixture::census_actor(hero, type, 2, place, transport));
+        auto& movement = ability_fixture::add_movement(config); movement.types.back().transport = true;
+        movement.contents = {{transport, {{hero, type}}}};
+        if (escort) {
+            config.census->objects.push_back(ability_fixture::census_actor(companion, hero_type, 2, place, transport));
+            movement.contents[0].children.push_back({companion, hero_type});
+        }
+        if (use == Use::removal) {
+            config.planets[0].owner = 2;
+            config.control->planets[0].ground_base.owner = config.control->planets[0].starbase.owner = 2;
+            config.production->planets[0].target_owner = 2;
+            config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::black_market;
+            auto& profile = host.profiles[0]; profile.corruption.reset();
+            profile.removal.emplace(); profile.removal->name = "MOD_REMOVE"; profile.removal->text_identity = "ModHero";
+            profile.removal->hero = true; profile.removal->cost_multiplier = f(1); profile.removal->seconds = f(1);
+            profile.removal->causes_despawn = true;
+            profile.ground_activated = {gc::AbilityKind::remove_corruption};
+            host.activated_removal_abilities = {"MOD_REMOVE"};
+            host.corruption_planets[0].removal_base_cost = f(100);
+        } else {
+            auto& choice = host.corruption_planets[0].slots[0];
+            choice.unit_types = {type}; choice.unit_count = 1; host.corruption_prerequisites = {{type, true, true}};
+            if (use == Use::own_requirement) { // the named requirement must be the only one of its type
+                config.fleets[1].members[0].type = required_type;
+                for (auto& row : config.census->objects) if (row.id == outside) row.original_type = row.current_type = required_type;
+            }
+        }
+        auto game = take(eawr::campaign::GameSession::create(config));
+        if (use == Use::removal) order(game, 1, gc::DeployGroundAbility{transport, target});
+        else {
+            order(game, 1, gc::PrepareGalacticAbility{spent ? outside : hero, target, gc::AbilityKind::corruption});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            const auto& open = game.galaxy().ability_state()->preparations;
+            expect(open.size() == 1, name + "the corruption menu opens");
+            if (open.size() != 1) continue;
+            order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(open[0], 0)});
+        }
+        expect(game.galaxy().score_ledger().deaths.empty(), name + "nobody is lost before the use");
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(game.galaxy().ability_state()->transitions[0].transition.active(), name + "the use succeeds");
+        const auto world = game.galaxy().snapshot();
+        const auto records = world->actor_records();
+        const auto has = [&](const eawr::sim::EntityId id) {
+            return std::any_of(records.begin(), records.end(), [&](const auto& row) { return row.id == id; });
+        };
+        expect(!has(hero) && has(outside) != spent, name + "the used heroes are gone and nobody else");
+        expect(has(transport) == escort && has(companion) == escort, name + "an emptied transport goes with its last passenger, an occupied one stays");
+        const auto fleets = world->fleets();
+        expect(std::any_of(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == team; }) == escort,
+            name + "no empty fleet stays on the map");
+        decltype(gc::CampaignScoreLedger::deaths) expected;
+        if (!escort) expected[{2, 0, company_type}] = 1;
+        if (spent) expected[{2, 0, hero_type}] = 1;
+        expect(game.galaxy().score_ledger().deaths == expected, name + "the lost company is one death, an occupied one is none");
+        const auto ids = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, ids));
+        auto fresh = take(cp::load_game_checkpoint(saved, ids, {}, pool));
+        expect(take(cp::save_game_checkpoint(fresh.session, ids)) == saved, name + "the loss restores byte for byte");
+        for (int i = 0; i < 3; ++i) {
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), name + "the restored game runs on equally");
+        }
+        expect(game.galaxy().score_ledger().deaths == expected, name + "the company is not told again");
+    }
+}
 // #8157: a market hero's drop on a planet that holds no market is refused with the reason the player can be told. The
 // setup authors the Black Market choice (slot 2) on every planet or on none, and the planet carries no corruption or a
 // different one: "cannot host" when nothing authors the choice, "other corruption" when it is authored but the planet
@@ -1040,6 +1363,56 @@ void market_refusals(const eawr::sim::PartitionExecutor& pool, std::vector<std::
         expect(game.galaxy().ability_state()->preparations.empty()
             && game.galaxy().snapshot()->player_economy()->players[1].credits == f(1000), "a refused market preparation opens nothing and costs nothing");
     }
+}
+// WGEP-139: RESTRICT_BLACK_MARKET refuses the drop and the preparation of that planet before anything opens, leaves a menu that is
+// already open alone, survives a save and the replay of the recording, and lifts again.
+void market_restriction(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    auto config = setup();
+    config.ability_host->profiles[0].has_market = true;
+    config.ability_host->profiles[0].market.causes_despawn = false; // no hero-consumption owner in this bare session
+    config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::black_market;
+    const auto planet = config.planets[0].id;
+    const auto actor = buyer(config);
+    constexpr auto flag = gc::CorruptionPlanetFlag::black_market_restricted;
+    const auto reason = [](const gc::GalacticSession& world) -> std::optional<gc::GalacticRejectReason> {
+        for (const auto& event : world.snapshot()->events())
+            if (event.kind == gc::GalacticEventKind::command_rejected) return event.reason;
+        return std::nullopt;
+    };
+    auto world = take(gc::GalacticSession::create(config));
+    const auto send = [&](gc::GalacticSession& session, std::uint64_t sequence, gc::CommandPayload payload) {
+        take(session.submit({{session.completed_tick(), {2}, sequence}, std::move(payload)}));
+        const auto hash = take(session.step(pool)).state_hash.get();
+        hashes.push_back(hash);
+        return hash;
+    };
+    expect(take(world.set_corruption_flag(planet, flag, true)), "the story closes a known planet's market");
+    expect(!take(world.set_corruption_flag(999999, flag, true)), "an unknown planet refuses without a change");
+    const auto closed = world.ability_state()->transitions[0];
+    expect(closed.black_market_restricted && !closed.restricted && !closed.hologram_enabled
+        && !world.ability_state()->transitions[1].black_market_restricted, "the restriction is its own flag on its own planet");
+    send(world, 1, gc::PrepareGalacticAbility{actor, planet, gc::AbilityKind::black_market});
+    expect(reason(world) == gc::GalacticRejectReason::ability_not_usable_here && world.ability_state()->preparations.empty(),
+        "a closed market refuses the preparation");
+    send(world, 2, gc::DeployGroundAbility{actor, planet});
+    expect(reason(world) == gc::GalacticRejectReason::ability_not_usable_here && world.ability_state()->preparations.empty(),
+        "a closed market refuses the hero's drop");
+    auto restored = take(gc::GalacticSession::from_replay(world.record()));
+    take(restored.load_checkpoint_state(take(world.save_checkpoint_state())));
+    expect(restored.ability_state()->transitions == world.ability_state()->transitions, "a save keeps the restriction");
+    auto replay = take(gc::GalacticSession::from_replay(world.record()));
+    std::string replayed;
+    while (replay.completed_tick() < world.completed_tick()) replayed = take(replay.step(pool)).state_hash.get();
+    expect(replayed == hashes.back() && replay.ability_state()->transitions == world.ability_state()->transitions,
+        "the recording replays the restriction");
+    for (auto* session : {&world, &restored}) expect(take(session->set_corruption_flag(planet, flag, false)), "zero opens the market again");
+    const auto open = [&](gc::GalacticSession& session) {
+        return send(session, 3, gc::PrepareGalacticAbility{actor, planet, gc::AbilityKind::black_market}); };
+    expect(open(world) == open(restored), "the restored session stays in step");
+    expect(!reason(world) && world.ability_state()->preparations.size() == 1, "an opened market prepares its menu");
+    expect(take(world.set_corruption_flag(planet, flag, true)), "the story closes the market under an open menu");
+    send(world, 4, gc::ExecutePreparedAbility{gc::prepared_ability(world.ability_state()->preparations[0], 0)});
+    expect(!reason(world) && world.snapshot()->player_economy()->players[1].credits == f(900), "an open menu still sells");
 }
 } // namespace
 // #7426: the corruption menu is published only for a planet the human player has discovered (WGUI-99), and a lone stealth hero
@@ -1090,12 +1463,16 @@ void undiscovered_target(const eawr::sim::PartitionExecutor& pool, std::vector<s
     }
     expect(ai_target[0] && ai_target[0] == ai_target[1], "an AI's corruption choice is the same with or without its discovery");
 }
-int case_galactic_ability_corruption_tests() {
+int case_galactic_ability_corruption_tests(int argc, char** argv) {
     ability_fixture::arm_watchdog();
+    if (argc == 5 && std::string(argv[1]) == "--installed-mod") {
+        try { return installed_steps(argv[2], argv[3], argv[4]); }
+        catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    }
     std::size_t phase_index = 0; // names the phase in a thrown failure
     try {
         using Phase = void (*)(const eawr::sim::PartitionExecutor&, std::vector<std::string>&);
-        const Phase phases[] = {information, information_admission, direct, direct_voice, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, missions, land_timed, stale_units, representative, mission_voice, unsuccessful_missions, accepted_space_mission, stale_owned_target, startup, removal};
+        const Phase phases[] = {information, information_admission, direct, direct_voice, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, market_restriction, missions, land_timed, stale_units, representative, mission_voice, unsuccessful_missions, accepted_space_mission, stale_owned_target, same_tick_owner_change, startup, removal, removal_landing_story, planting_landing_story, mission_landing_story, tutorial_steps, consumed_company_transport};
         std::vector<std::string> baseline;
         for (std::size_t count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;

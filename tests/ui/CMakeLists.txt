@@ -8,7 +8,7 @@ target_compile_features(ui_data_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_data_tests)
 add_test(NAME ui_data_contracts COMMAND ui_data_tests)
 
-add_executable(ui_model_tests model_main.cpp layout_tests.cpp font_tests.cpp hud_tests.cpp hud_shell_tests.cpp hud_shell_animation_tests.cpp theme_tests.cpp story_summary_tests.cpp project_hud_tests.cpp)
+add_executable(ui_model_tests model_main.cpp layout_tests.cpp font_tests.cpp hud_tests.cpp hud_shell_tests.cpp hud_shell_animation_tests.cpp theme_tests.cpp story_summary_tests.cpp text_crawl_tests.cpp project_hud_tests.cpp options_hub_tests.cpp)
 target_link_libraries(ui_model_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_model_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_model_tests)
@@ -61,7 +61,7 @@ add_test(NAME ui_movie_library_contracts
     COMMAND ui_movie_library_tests --contracts ${EAWR_MOVIE_FAKES} "${CMAKE_CURRENT_BINARY_DIR}/movie-library/scratch")
 add_test(NAME ui_movie_library_package COMMAND ui_movie_library_tests --package "${PROJECT_SOURCE_DIR}/out/ffmpeg/test-package")
 set_tests_properties(ui_movie_library_package PROPERTIES SKIP_RETURN_CODE 77)
-
+eawr_add_python_contract(ui_ffmpeg_package_contracts tests.ui.test_ffmpeg_package)
 eawr_add_game_data_test(NAME ui_movie_library_game_data
     COMMAND ui_movie_library_tests --game-data "${PROJECT_SOURCE_DIR}/out/ffmpeg/test-package")
 add_executable(ui_input_command_tests input_command_tests.cpp)
@@ -111,6 +111,12 @@ target_link_libraries(ui_battle_input_tests PRIVATE eawr::ui_model eawr::sim)
 target_compile_features(ui_battle_input_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_battle_input_tests)
 add_test(NAME ui_battle_input_contracts COMMAND ui_battle_input_tests)
+# The unit under the pointer: exactly the plain walk's answer, without its work.
+add_executable(ui_pick_tests pick_tests.cpp)
+target_link_libraries(ui_pick_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_pick_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_pick_tests)
+add_test(NAME ui_pick_contracts COMMAND ui_pick_tests)
 
 # #425 P2-20b: the command bar's unit cards (grouping, stacking, bars, borders, card clicks).
 add_executable(ui_unit_cards_tests unit_cards_tests.cpp)
@@ -246,6 +252,15 @@ target_link_libraries(ui_ability_buttons_tests PRIVATE eawr::ui_model eawr::sim)
 target_compile_features(ui_ability_buttons_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_ability_buttons_tests)
 add_test(NAME ui_ability_buttons_contracts COMMAND ui_ability_buttons_tests)
+add_test(NAME land_button_self_destruct COMMAND ui_ability_buttons_tests SELF_DESTRUCT)
+add_test(NAME land_button_untargeted_sticky_bomb COMMAND ui_ability_buttons_tests UNTARGETED_STICKY_BOMB)
+add_test(NAME land_button_sticky_bomb COMMAND ui_ability_buttons_tests STICKY_BOMB)
+add_test(NAME land_button_proximity_mines COMMAND ui_ability_buttons_tests PROXIMITY_MINES)
+add_test(NAME land_button_place_remote_bomb COMMAND ui_ability_buttons_tests PLACE_REMOTE_BOMB)
+add_test(NAME land_button_detonate_remote_bomb COMMAND ui_ability_buttons_tests DETONATE_REMOTE_BOMB)
+add_test(NAME land_button_radioactive_contaminate COMMAND ui_ability_buttons_tests RADIOACTIVE_CONTAMINATE)
+add_test(NAME land_button_summon COMMAND ui_ability_buttons_tests SUMMON)
+add_test(NAME land_button_deploy_troopers COMMAND ui_ability_buttons_tests DEPLOY_TROOPERS)
 add_test(NAME land_button_shield_flare COMMAND ui_ability_buttons_tests SHIELD_FLARE)
 add_test(NAME land_button_barrage COMMAND ui_ability_buttons_tests BARRAGE)
 add_test(NAME land_button_maximum_firepower COMMAND ui_ability_buttons_tests MAXIMUM_FIREPOWER)
@@ -267,6 +282,13 @@ target_link_libraries(ui_loading_screen_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_loading_screen_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_loading_screen_tests)
 add_test(NAME ui_loading_screen_contracts COMMAND ui_loading_screen_tests)
+
+# What the startup picture says while a mod's shaders are prepared for the first time.
+add_executable(ui_shader_first_run_tests shader_first_run_tests.cpp)
+target_link_libraries(ui_shader_first_run_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_shader_first_run_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_shader_first_run_tests)
+add_test(NAME ui_shader_first_run_contracts COMMAND ui_shader_first_run_tests)
 
 # The front end's navigation and enable-state model: the screen stack, Back and Escape, the
 # gadget rules of the three menu dialogs and the fallback for a mod's unknown buttons.
@@ -367,6 +389,14 @@ target_compile_features(ui_settings_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_settings_tests)
 add_test(NAME ui_settings_contracts COMMAND ui_settings_tests)
 
+# #3045: GraphicDetails.xml presets (MeshDetail, TextureMipLevel) and the texture floor the settings take from them.
+add_executable(ui_graphic_detail_tests graphic_detail_tests.cpp)
+target_include_directories(ui_graphic_detail_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(ui_graphic_detail_tests PRIVATE eawr::ui_model eawr::data)
+target_compile_features(ui_graphic_detail_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_graphic_detail_tests)
+add_test(NAME ui_graphic_detail_contracts COMMAND ui_graphic_detail_tests)
+
 # RevisedFeatures.xml: the loader, mod overrides and what the settings readers take from it.
 add_executable(ui_revised_features_tests revised_features_tests.cpp)
 target_link_libraries(ui_revised_features_tests PRIVATE eawr::ui_model)
@@ -375,7 +405,7 @@ eawr_target_project_warnings(ui_revised_features_tests)
 add_test(NAME ui_revised_features_contracts
     COMMAND ui_revised_features_tests "${PROJECT_SOURCE_DIR}/tools/revised_features/RevisedFeatures.xml")
 
-# #9031: the key map model (docs/ui/keyboard-map.md): the generated retail command table, the AB-10 cross-check,
+# #9031: the key map model (docs/ui/keyboard-map.md): the generated retail command table, the CBA-10 cross-check,
 # chords, effective keys, derived reservations and Restore. The table must match docs/ui/keyboard-map-table.json.
 add_executable(ui_key_map_tests key_map_tests.cpp)
 target_link_libraries(ui_key_map_tests PRIVATE eawr::ui_model)
@@ -452,6 +482,12 @@ target_compile_features(ui_planet_thumbnail_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_planet_thumbnail_tests)
 add_test(NAME ui_planet_thumbnail_contracts COMMAND ui_planet_thumbnail_tests)
 
+add_executable(ui_caption_fit_tests caption_fit_tests.cpp)
+target_link_libraries(ui_caption_fit_tests PRIVATE eawr::ui_data)
+target_compile_features(ui_caption_fit_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_caption_fit_tests)
+add_test(NAME ui_caption_fit_contracts COMMAND ui_caption_fit_tests)
+
 # GC cosmetic shell references are checked without a renderer for every campaign.
 add_executable(ui_gc_shell_texture_tests gc_shell_texture_tests.cpp)
 target_link_libraries(ui_gc_shell_texture_tests PRIVATE eawr::ui_model)
@@ -468,6 +504,13 @@ target_link_libraries(ui_height_stalks_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_height_stalks_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_height_stalks_tests)
 add_test(NAME ui_height_stalks_contracts COMMAND ui_height_stalks_tests)
+
+# The attached-sound silence of a battle script's Hide calls (TL-14, TL-17, WR-37), a viewer header without engine types.
+add_executable(ui_script_sound_silence_tests script_sound_silence_tests.cpp)
+target_link_libraries(ui_script_sound_silence_tests PRIVATE eawr::sim)
+target_compile_features(ui_script_sound_silence_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_script_sound_silence_tests)
+add_test(NAME ui_script_sound_silence_contracts COMMAND ui_script_sound_silence_tests)
 
 # Left out of the hosted macOS job (docs/macos-testing.md): these skip with exit code 77 where the host has no GameNetworkingSockets,
 # installed mod or game data, and the job requires every skip to print its reason in the form "skipped: <reason>".

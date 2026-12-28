@@ -13,10 +13,11 @@
 namespace eawr::vfs {
 class Vfs;
 struct ManifestResolution;
+struct PatchFeature;
 }
 namespace eawr::mods {
 
-inline constexpr std::uint32_t kFileIndexVersion = 2;
+inline constexpr std::uint32_t kFileIndexVersion = 3;
 
 struct FileCandidate {
     FileCandidate() = default;
@@ -38,6 +39,34 @@ struct FileCandidate {
     friend bool operator==(const FileCandidate&, const FileCandidate&) = default;
 };
 
+// A feature whose value a change took over, and that value (vfs::PatchTake).
+struct FileTake {
+    std::string layer, feature, before;
+    friend bool operator==(const FileTake&, const FileTake&) = default;
+};
+
+// One change of a submod patch in one file (vfs::PatchEdit).
+struct FileEdit {
+    std::string action, place, before, after;
+    std::vector<FileTake> replaces;
+    friend bool operator==(const FileEdit&, const FileEdit&) = default;
+};
+
+struct FilePatch {
+    std::string feature;
+    std::uint64_t changes{};     // all of them; 0: the file already said everything
+    std::vector<FileEdit> edits; // the first ones, those that took over a value before the others
+    friend bool operator==(const FilePatch&, const FilePatch&) = default;
+};
+
+// A file as the patches of one submod make it (docs/submod-patches.md): no file on disk, but the bytes the game reads.
+struct PatchedCopy {
+    std::size_t base{};              // the candidate it changes
+    FileCandidate copy;              // origin "patched"; offset: 1 + index into FileIndex::merged, 0 = too large to keep
+    std::vector<FilePatch> features; // in merge order
+    friend bool operator==(const PatchedCopy&, const PatchedCopy&) = default;
+};
+
 struct FileRow {
     FileRow() = default;
     FileRow(std::string logical_path, std::vector<FileCandidate> copies)
@@ -45,6 +74,7 @@ struct FileRow {
     std::string path;
     std::vector<FileCandidate> candidates; // Exact VFS precedence; first is the winner. Empty: only unmounted copies.
     std::vector<FileCandidate> unmounted;  // Copies in archives the game does not mount.
+    std::vector<PatchedCopy> patched;      // Strongest submod first; each stands over its base and the weaker patches of it.
     std::string list_cause; // set when the include list in use no longer names this file: the row with that list
     [[nodiscard]] bool identical() const;
     friend bool operator==(const FileRow&, const FileRow&) = default;
@@ -83,6 +113,7 @@ struct FileIndex {
     std::vector<std::string> containers; // UTF-8 native paths of the loose files and archives the copies are read from
     std::vector<PatchSlot> slots;        // strongest first
     std::vector<FileRow> rows; // Canonical path order, independent of filesystem enumeration order.
+    std::vector<std::string> merged; // the texts of the patched copies
     FileIndexStats stats;
     friend bool operator==(const FileIndex&, const FileIndex&) = default;
 };
@@ -109,12 +140,14 @@ protected:
 // result behind the mount) the roots are also walked for .meg files the game does not mount, and the patch slots are
 // described. `progress` is told, on the calling thread, after each copy hashed, with the bytes done so far and the bytes
 // to read in all; this is most of the time of a large mod chain.
+// `patches` are the features of the same chain mounted with its patches merged; `filesystem` shows the files themselves.
 // With `defer_unique_sizes` a copy whose size no other copy of its path has (it cannot be identical to one) is left
 // without a digest, for hash_remaining_copies to read.
 [[nodiscard]] core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
     std::span<const vfs::ManifestResolution> chain = {},
-    FileIndexProgress* progress = nullptr, bool defer_unique_sizes = false);
+    FileIndexProgress* progress = nullptr, bool defer_unique_sizes = false,
+    std::span<const vfs::PatchFeature> patches = {});
 // Reads what a deferring build left out, on the calling thread, so that the index equals one built without deferring.
 // It reads the files themselves, so it may run beside other work on the mount. False: a mounted copy could not be read,
 // and the index must be discarded.
@@ -122,6 +155,7 @@ protected:
 void summarize_file_index(FileIndex& index);
 [[nodiscard]] bool matches_file_filter(const FileRow& row, const FileFilter& filter);
 [[nodiscard]] std::string file_row_json(const FileRow& row);
+[[nodiscard]] std::string file_patches_json(std::span<const FilePatch> patches);
 [[nodiscard]] std::string file_layers_json(const FileIndex& index);
 
 // Versioned, length-framed cache in user data only. Invalid/truncated/version-mismatched

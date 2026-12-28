@@ -25,6 +25,8 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <set>
 #include <span>
 
 namespace {
@@ -132,8 +134,13 @@ void victory_contracts() {
         std::vector<std::string> hashes;
         bool restored = false;
         for (int frame = 0; frame < 300; ++frame) {
+            const bool kept = frame % 50 == 0;
+            session.set_state_bytes_kept(kept);
             const auto tick = take(session.step(executor));
             hashes.push_back(tick.state_sha256);
+            // #7556: a land tick hands out the encoding its hash came from, only when asked.
+            expect(kept == static_cast<bool>(tick.state_bytes) && (!kept || *tick.state_bytes == session.canonical_state_bytes()),
+                "a land tick's kept encoding is the canonical state");
             if (session.outcome() && !restored) {
                 const auto bytes = checkpoint_bytes(session);
                 auto loaded = take(checkpoint::load_tactical_checkpoint(bytes,
@@ -370,6 +377,11 @@ void land_quit_contracts() {
     const auto identities = checkpoint::tactical_identities(initial.content_identity);
     const auto run_quit = [&](const sim::PartitionExecutor& executor) {
         auto game = take(TacticalSession::create(initial, tables));
+        auto& state = checkpoint_detail::Access::state_for_testing(game);
+        // Summon, deployment and unhosted special attack all mature on the quit tick.
+        for (const auto kind : {AbilityKind::summon, AbilityKind::deploy_troopers, AbilityKind::none})
+            state.land->ongoing_effects.emplace_back(session_detail::LandCharge{
+                2, 21, {}, {}, session_detail::ChargeTrigger::timer, 0, 1, 1, {}, kind, 3});
         must(game.submit({{1, 2, 0}, {}, BeaconPayload{}}));
         must(game.submit(quit));
         must(game.submit({{1, 2, 2}, {}, QuitPayload{}}));
@@ -434,7 +446,7 @@ void land_quit_contracts() {
             live->stop();
             const auto final = live->frame().latest;
             const auto log = live->record();
-            if (local != 2) {
+            if (local != PlayerId{2}) {
                 expect(!live->failure() && live->rejected_orders().size() == 1 && log.commands.empty()
                     && !final->outcome() && final->quits().empty(), "a spectator or another human cannot quit for slot 2");
                 return;
@@ -593,6 +605,8 @@ Result run(const TacticalSetup& initial, const TacticalContent& tables, const si
             auto resumed = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(tables), executor));
             expect(resumed.work.resimulated_ticks == 0, "land checkpoint restores directly without replaying elapsed ticks");
             expect(checkpoint_bytes(resumed.session) == saved, "full land checkpoint bytes round trip at a barrier");
+            expect(resumed.session.land_movement()->checkpoint() == session.land_movement()->checkpoint(),
+                "immutable member and container grids rebind at every restore barrier");
             session = std::move(resumed.session);
         }
     }
@@ -672,6 +686,79 @@ void live_contracts() {
     expect(back && std::abs((*back)[0] - 15) < 0.01F, "negative land ray traverses grid boundaries");
 }
 
+// #6537 N4: a live session that rebuilds its world (LAN recovery) replays the earlier ticks on the staged world. The motion
+// history the presenter reads afterwards holds every tick once, in order, as the uninterrupted run captured it.
+void rebuilt_motion_contracts() {
+    auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    const auto tables = content(field.terrain);
+    const auto initial = setup();
+    constexpr std::uint64_t last = 60;
+    const std::vector<PlayerCommand> orders{
+        {{1, 1, 0}, {1}, MovePayload{{whole(620), whole(180), {}}}},
+        {{30, 2, 0}, {3}, MovePayload{{whole(620), whole(380), {}}}}};
+    // `rebuild_at` is the held tick; `last` or later never rebuilds.
+    const auto run = [&](const std::size_t workers, const std::uint64_t rebuild_at) {
+        platform::LiveSession* session = nullptr;
+        bool rebuilt = false;
+        platform::LiveSession::Options options;
+        options.workers = workers; options.pacing = platform::LiveSession::Pacing::driven;
+        options.command_source = [&](const std::uint64_t tick) {
+            std::vector<PlayerCommand> due;
+            for (const auto& order : orders) if (order.key.tick == tick) due.push_back(order);
+            return due;
+        };
+        options.step_driver = [&](platform::LiveStepContext& context, const std::span<const PlayerCommand> due, std::uint64_t) {
+            using Result = core::Result<bool>;
+            if (context.completed_tick() == rebuild_at && !rebuilt) {
+                auto staged = context.rebuild(); if (!staged) return Result::failure(staged.error());
+                std::vector<PlayerCommand> earlier;
+                for (const auto& order : orders) if (order.key.tick < rebuild_at) earlier.push_back(order);
+                auto installed = staged.value()->install(earlier); if (!installed) return Result::failure(installed.error());
+                while (staged.value()->completed_tick() < rebuild_at) {
+                    auto stepped = staged.value()->step(); if (!stepped) return Result::failure(stepped.error());
+                }
+                expect(staged.value()->state_hash() == context.state_hash(), "the replayed land world equals the held one");
+                auto activated = staged.value()->activate(); if (!activated) return Result::failure(activated.error());
+                rebuilt = true;
+                const auto held = session->land_motion();
+                expect(held && held->tick == rebuild_at && held->members.size() == 12,
+                    "#6537 N4: the held tick's motion is there right after activation, also when no tick was replayed");
+            }
+            auto installed = context.install(due); if (!installed) return Result::failure(installed.error());
+            auto stepped = context.step();
+            return stepped ? Result::success(true) : Result::failure(stepped.error());
+        };
+        auto live = take(platform::LiveSession::start(initial, tables, options));
+        session = live.get();
+        live->advance_to(last);
+        expect(live->wait_for(last, std::chrono::seconds(30)), "the rebuilt land session reaches its last tick");
+        live->stop();
+        expect(!live->failure() && live->rejected_orders().empty(), "the rebuilt land session runs without a refusal");
+        expect(rebuilt == (rebuild_at < last), "the fixture rebuilds exactly when it is told to");
+        return live->land_motion_after(0);
+    };
+    const auto same = [](const platform::LiveLandMotion& a, const platform::LiveLandMotion& b) {
+        return a.tick == b.tick && std::equal(a.members.begin(), a.members.end(), b.members.begin(), b.members.end(),
+            [](const auto& x, const auto& y) {
+                return x.entity == y.entity && x.squad_object == y.squad_object && x.state == y.state && x.position == y.position
+                    && x.facing == y.facing && x.speed == y.speed && x.team_speed == y.team_speed && x.turning == y.turning
+                    && x.has_path_target == y.has_path_target && x.path_target == y.path_target
+                    && x.has_motion_input == y.has_motion_input && x.heading_error == y.heading_error
+                    && x.has_turn_fraction == y.has_turn_fraction && x.turn_fraction == y.turn_fraction
+                    && x.transition_frame == y.transition_frame;
+            });
+    };
+    const auto reference = run(1, last);
+    expect(reference.size() == last && reference.front().tick == 1 && reference.back().tick == last
+        && reference.front().members[0].position != reference.back().members[0].position,
+        "the uninterrupted run keeps one motion frame per tick and its squad moves");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const std::uint64_t rebuild_at : {0U, 1U, 40U}) {
+        const auto history = run(workers, rebuild_at);
+        expect(std::equal(history.begin(), history.end(), reference.begin(), reference.end(), same),
+            "#6537 N4: the motion history after a rebuild equals the uninterrupted one on 1/2/4/8 workers");
+    }
+}
+
 void contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     auto tables = content(field.terrain);
@@ -745,7 +832,7 @@ void contracts() {
     const auto* section = parsed.find(checkpoint::SectionId::land_state);
     expect(section && section->version == checkpoint::land_state_section_version && !section->required,
         "land services use the optional allocated section");
-    for (const auto prior_version : {24, 27}) for (const bool embedded : {false, true}) {
+    for (const auto prior_version : {24, 27, 28, 30, 31, 32}) for (const bool embedded : {false, true}) {
         auto prior = parsed;
         for (auto& row : prior.sections) if (row.id == static_cast<std::uint16_t>(checkpoint::SectionId::land_state)) {
             if (embedded) row.bytes.at(2) = static_cast<std::uint8_t>(prior_version);
@@ -753,7 +840,7 @@ void contracts() {
         }
         expect(!checkpoint::load_tactical_checkpoint(take(checkpoint::write_checkpoint(prior)),
             checkpoint::tactical_identities(initial.content_identity), factory(tables), serial),
-            "LC-71 both the outer and embedded versions refuse land v24 and v27");
+            "LC-71 both the outer and embedded versions refuse land v24, v27, v28, v30, v31 and v32");
     }
 
     auto missing = parsed;
@@ -785,6 +872,8 @@ void contracts() {
             "a refused land move preserves the existing order, pending search and movement");
     }
 
+    tables.land.companies.front().company.container_occupation_width = 1;
+    for (auto& row : tables.land.companies.front().members) row.locomotion.occupation_width = 3;
     const auto baseline = run(initial, tables, serial, false);
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         platform::ThreadWorkerAdapter threads(workers);
@@ -997,11 +1086,13 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     std::map<sim::EntityId, session_detail::LandWalkingFormation> walking_formations; // version 15
     std::map<sim::EntityId, session_detail::LandGarrisonEntry> garrison_entries; // version 16: the garrison records follow the walking formations
     std::vector<session_detail::LandOngoingEffect> ongoing_effects;
+    std::vector<session_detail::LandDuel> duels;
     std::map<sim::EntityId, std::uint64_t> force_disable_stamps;
     std::map<sim::EntityId, session_detail::LandAbilityMotion> ability_motion; // version 19: the ability motion records follow the stamps (version 20: each ends with the projectile index)
     std::optional<session_detail::LandDominationHold> domination;
-    in(id, version, terrain, clear_bit, domination, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
-        next_landing, walking_formations, garrison_entries, ongoing_effects);
+    std::uint32_t light{}; // version 33
+    in(id, version, terrain, clear_bit, domination, light, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
+        next_landing, walking_formations, garrison_entries, ongoing_effects, duels);
     for (auto& member : movement.members) in(member.walker);
     for (auto& [object, entry] : garrison_entries)
         if (entry.detached) for (auto& member : entry.detached->members) in(member.walker);
@@ -1015,6 +1106,45 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
         searches.emplace(object, std::move(search));
     }
     return searches;
+}
+
+void grid_restore_contracts() {
+    std::vector<std::string> picture(60, std::string(150, '.'));
+    for (std::size_t row = 0; row + 5 < picture.size(); ++row) picture[row][75] = '#';
+    const auto field = make_field(picture);
+    auto tables = content(field.terrain);
+    auto& company = tables.land.companies.front();
+    company.company.max_squad_size = 2;
+    company.company.container_occupation_width = 3;
+    // Two aliases share a numeric type. The repeated source has no style (radius fallback).
+    company.company.members[1].type = "synthetic-alias";
+    company.members[1].locomotion.occupation_width = 2;
+    auto initial = setup();
+    initial.units.resize(1);
+    const sim::InlineExecutor serial;
+    auto session = take(TacticalSession::create(initial, tables));
+    const auto before = session.land_movement()->checkpoint();
+    expect(before.squads.size() == 2 && before.members.size() == 3
+        && before.squads[0].occupation_width == 3 && before.squads[1].occupation_width == 3
+        && before.members[0].profile.occupation_width == 0 && before.members[1].profile.occupation_width == 2,
+        "both wrappers retain the container grid while member aliases have independent widths");
+    must(session.submit({{0, 1, 1}, {1}, MovePayload{{whole(2600), whole(180), {}}}}));
+    take(session.step(serial));
+    const auto pending = archived_land_searches(session);
+    expect(pending.size() == 1 && pending.contains(1) && pending.at(1).stats.work > 0,
+        "one squad has an in-flight search while its sibling is idle");
+    auto loaded = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+        checkpoint::tactical_identities(initial.content_identity), factory(tables), serial));
+    expect(loaded.session.land_movement()->checkpoint() == session.land_movement()->checkpoint(),
+        "restore resolves every live member and idle wrapper after company expansion");
+    for (int tick = 0; tick < 32; ++tick) {
+        take(session.step(serial));
+        take(loaded.session.step(serial));
+    }
+    expect(checkpoint_bytes(loaded.session) == checkpoint_bytes(session),
+        "a three-cell search resumes with the same frontier beside a wall");
+    company.members.back().locomotion.occupation_width = 1;
+    expect(!TacticalSession::create(initial, tables), "indistinguishable repeated source rows cannot disagree on their grid");
 }
 
 void width_repair_checkpoint() {
@@ -1141,6 +1271,7 @@ MazeReorderResult maze_reorder(const sim::PartitionExecutor& executor, bool rest
 }
 
 void maze_reorder_contracts() {
+    grid_restore_contracts();
     const sim::InlineExecutor serial;
     const auto baseline = maze_reorder(serial, false);
     const auto restored = maze_reorder(serial, true);
@@ -1761,8 +1892,10 @@ void turret_loss_contract(const EconomyCase& input, const bool destroy_pad) {
             expect(!session.unit_state(5) && !session.pads().contains(5), "the linked pad and its record are gone");
         } else {
             const auto survivor = session.unit_state(5);
-            expect(survivor && survivor->owner == 3 && session.pads().contains(5)
-                && session.pads().at(5).constructed == 0, "the default pad survives unlinked and neutral");
+            const PlayerId holder = input.content.economy.pads.capture.front().captures ? 3 : 1;
+            expect(survivor && survivor->owner == holder && session.pads().contains(5)
+                && session.pads().at(5).constructed == 0, "the default pad survives unlinked, and only a capture point goes neutral");
+            expect(count_events(step, EventKind::pad_captured) == (holder == 3 ? 1U : 0U), "only a capture point reports a new owner");
         }
         expect(deaths == expected, "the turret destruction precedes any pad destruction on the same tick");
         expect(std::ranges::equal(step.snapshot->losses(), losses), "only the turret loss credits the shooter");
@@ -1890,12 +2023,45 @@ void research_holder_loss(EconomyCase input, const bool alternate, const bool in
     expect(checkpoint_bytes(resumed.session) == saved, "research after holder loss restores exactly");
 }
 
+// WBP-28: a stock base slot is no capture point. It stays with its owner, who builds there again after the cooldown.
+void base_slot_rebuild(EconomyCase input) {
+    const sim::InlineExecutor serial;
+    input.setup.units[2].position = {whole(900), whole(700), {}}; // no enemy near the slot
+    input.setup.units[3].position = {whole(900), whole(740), {}};
+    auto session = start_pad_battle(input);
+    while (session.completed_tick() < 31) take(session.step(serial));
+    const auto lost = session.pads().at(5).constructed;
+    testing::require(lost && session.unit_state(lost), "the base slot completed its building");
+    must(session.submit({{31, 2, 1}, {lost}, DamagePayload{whole(600)}}));
+    take(session.step(serial));
+    const auto& slot = session.pads().at(5);
+    expect(!session.unit_state(lost) && slot.constructed == 0 && session.unit_state(5)->owner == 1 && slot.target == 1,
+        "a base slot stays with its owner when its building is destroyed");
+    expect(slot.cooldown_until > session.completed_tick(), "the base slot starts its rebuild cooldown");
+    must(session.submit({{32, 1, 2}, {5}, PadBuildPayload{site_type}}));
+    expect(count_events(take(session.step(serial)), EventKind::order_rejected) == 1 && session.construction().empty(),
+        "nothing is built on the slot during the cooldown");
+    while (session.completed_tick() < session.pads().at(5).cooldown_until) take(session.step(serial));
+    must(session.submit({{session.completed_tick(), 1, 3}, {5}, PadBuildPayload{site_type}}));
+    for (int frame = 0; frame < 32; ++frame) take(session.step(serial));
+    const auto rebuilt = session.pads().at(5).constructed;
+    expect(rebuilt && rebuilt != lost && session.unit_state(rebuilt)->owner == 1, "the owner rebuilds on the same slot");
+    const auto saved = checkpoint_bytes(session);
+    expect(checkpoint_bytes(take(checkpoint::load_tactical_checkpoint(saved,
+        checkpoint::tactical_identities(input.setup.content_identity), factory(input.content), serial)).session) == saved,
+        "the rebuilt base slot restores exactly");
+}
+
 void battle_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const sim::InlineExecutor serial;
     // A turret killed on its pad: the pad goes to the neutral player and starts its rebuild cooldown (WBP-28).
     const auto turret = battle_case(field.terrain, 1, false);
     turret_loss_contract(turret, false);
+    auto base = turret;
+    base.content.economy.pads.capture.front().captures = false;
+    turret_loss_contract(base, false);
+    base_slot_rebuild(base);
     auto linked = turret;
     linked.content.economy.pads.capture.front().destroy_when_child_dies = true;
     turret_loss_contract(linked, true);
@@ -1918,7 +2084,7 @@ void battle_contracts() {
     const auto destroyed = economy_battle(pad, serial, true);
     expect(!destroyed.pad_present, "LC-55: the enemy squad kills the pad");
     expect(destroyed.clean, "LC-55: a killed pad takes its construction site with it");
-    for (const auto* input : {&turret, &site, &pad}) {
+    for (const auto* input : std::initializer_list<const EconomyCase*>{&turret, &base, &site, &pad}) {
         const auto baseline = economy_battle(*input, serial, false);
         expect(economy_battle(*input, serial, true).state == baseline.state,
             "a land pad battle with a save every third frame ends in the state of the straight run");
@@ -2002,13 +2168,13 @@ void land_console_pair(EconomyCase input) {
     hero.create_team = false;
     hero.unique_ground_unit = "Officer_Walker";
     const TypeId rider = core::object_type_crc(hero.type);
-    const TypeId walker = core::object_type_crc(hero.unique_ground_unit);
-    mounted.members.front().type = walker;
+    const TypeId walker_type = core::object_type_crc(hero.unique_ground_unit);
+    mounted.members.front().type = walker_type;
     land.companies.push_back(mounted);
     // Include all four types in the production census, even the non-spatial rider.
     auto gated = rules.economy.menus[1].options.front();
     gated.type = 51;
-    gated.requirements.prerequisites = {turret_type, mounted.type, walker, rider};
+    gated.requirements.prerequisites = {turret_type, mounted.type, walker_type, rider};
     std::sort(gated.requirements.prerequisites.begin(), gated.requirements.prerequisites.end());
     rules.economy.menus[1].options.push_back(gated);
     UpgradeProfile profile;
@@ -2016,7 +2182,7 @@ void land_console_pair(EconomyCase input) {
     rules.economy.upgrades.push_back(profile);
     const auto pad = input.setup.units.at(4).position;
     const sim::math::Vec3 clear_ground{whole(500), whole(400), {}};
-    for (const auto alias : {mounted.type, walker, rider}) {
+    for (const auto alias : {mounted.type, walker_type, rider}) {
         auto ambiguous = rules.economy;
         ambiguous.pads.construction.front().constructed = alias;
         auto health = rules.durability;
@@ -2048,8 +2214,9 @@ void land_console_pair(EconomyCase input) {
         console.facts.cursor = hidden;
         console.issue("su Officer_Team 1 p2");
         must(game.submit(console.scheduler.take(0).at(0)));
-        expect(count_events(take(game.step(serial)), EventKind::order_rejected) == 1 && game.script_references().empty(),
-            "a different owner cannot lend the issuer sight");
+        // Owner 12-22: the paid drop above keeps its fog rule; the console spawn has none (RCC-031).
+        expect(count_events(take(game.step(serial)), EventKind::order_rejected) == 0 && !game.script_references().empty(),
+            "the console spawns where the issuer cannot see");
     }
 
     for (const bool site_first : {false, true}) {
@@ -2074,7 +2241,7 @@ void land_console_pair(EconomyCase input) {
         const auto& state = checkpoint_detail::Access::state_for_testing(game);
         const auto ref = console_spawn_reference(orders.at(2).key.sequence);
         const auto refs = game.script_references();
-        expect(game.next_entity_id() == team + 3 && vehicle && vehicle->type_id == walker
+        expect(game.next_entity_id() == team + 3 && vehicle && vehicle->type_id == walker_type
             && vehicle->contained.size() == 1 && vehicle->contained.front().entity_id == team + 2
             && vehicle->contained.front().type_id == rider && !game.unit_state(team + 2)
             && !state.land->bindings.contains(team + 2) && !state.shares.contains(team + 2)
@@ -2083,7 +2250,7 @@ void land_console_pair(EconomyCase input) {
             && refs.back() == std::pair{ref + 1, team}, "the passenger consumes an id but no share or script reference");
         expect(game.pads().at(5).constructed == (site_first ? first : 0)
             && !game.production_counts(1, turret_type).current_player && !game.production_counts(1, mounted.type).current_player
-            && !game.production_counts(1, walker).current_player && !game.production_counts(1, rider).current_player
+            && !game.production_counts(1, walker_type).current_player && !game.production_counts(1, rider).current_player
             && game.ledgers()[0].queues[1].size() == 1 && game.ledgers()[0].queues[1].front().type == upgrade_type
             && game.ledgers()[0].credits == whole(801), "only the ordinary upgrade enters the queue and costs credits");
         if (!site_first) {
@@ -2192,7 +2359,13 @@ void land_console_site(EconomyCase input) {
     sensor.type_id = 12;
     sensor.reveal_range = whole(10);
     fogged_site.content.sensors.push_back(sensor);
-    refused(fogged_site, create);
+    {   // Owner 12-22: the console needs no sight of the pad.
+        auto session = take(TacticalSession::create(fogged_site.setup, fogged_site.content));
+        const auto id = session.next_entity_id();
+        must(session.submit(spawn));
+        take(session.step(serial));
+        expect(session.pads().at(5).constructed == id, "a fogged pad takes a console structure");
+    }
     // An earlier human pad order still owns the delayed build pass.
     auto paid = take(TacticalSession::create(input.setup, rules));
     auto later = spawn;
@@ -2693,6 +2866,11 @@ void land_script_reward(EconomyCase input) {
     forged = reward;
     forged.key.player_id = 3;
     refuse(forged);
+    // TL-27: Neutral has no account on land, so no reward names it; its own objects still take its orders.
+    const auto unpaid = guarded.submit(forged);
+    expect(!unpaid && unpaid.error().code == diagnostic_codes::invalid_issuer, "a land reward for Neutral is refused for its issuer");
+    const PlayerCommand halt{{0, 3, 0}, {5}, StopPayload{}};
+    expect(encode_command_body(halt, input.setup) && guarded.submit(halt), "Neutral's unit orders stay admitted on land");
     for (const auto amount : {whole(-1), whole(0), whole(battle_cheat_credit_cap + 1)}) {
         forged = reward;
         forged.payload = CreditGrantPayload{amount};
@@ -3433,14 +3611,14 @@ void domination_contracts() {
                 expect(fork == LandDominationHold{2, duration}, "LC-71 a sole point can change sides directly");
             }
         }
-        expect(service_domination(clock, true) == 3 && !clock && domination_control(rules.victory, players, points, 3),
+        expect(service_domination(clock, true) == PlayerId{3} && !clock && domination_control(rules.victory, players, points, 3),
             "LC-71 only the stored recipient reaches the final test");
         points.back().owner = 2;
     }
     transfer(3, 0);
     expect(clock == LandDominationHold{3, 0} && !service_domination(clock, false)
         && clock == LandDominationHold{3, -1}, "LC-71 zero arms, and a closed expiry gate retains the hold");
-    expect(service_domination(clock, true) == 3 && !clock && !domination_control(rules.victory, players, {}, 3),
+    expect(service_domination(clock, true) == PlayerId{3} && !clock && !domination_control(rules.victory, players, {}, 3),
         "LC-71 an empty expiry roster cannot win and the elapsed hold clears");
     points.back().owner = 4;
     expect(!domination_control(rules.victory, players, points, 3), "LC-71 expiry includes the switching point");
@@ -3637,6 +3815,53 @@ void secondary_capture_contract() {
     expect(visible() > before, "LC-86: the captured secondary reveals for its new owner");
 }
 
+// TL-29 on land: a script's Enable_Behavior(24, false) leaves a walking squad's circle where it was.
+void reveal_switch_contract() {
+    auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
+    auto initial = setup();
+    initial.units.resize(2);
+    initial.units[0].position = {whole(100), whole(100), {}};
+    initial.units[1].owner = 2;
+    initial.units[1].position = {whole(800), whole(800), {}};
+    const auto rules = fogged(field.terrain, 60);
+    const auto walk = [&](const bool off, const sim::PartitionExecutor& executor) {
+        auto session = take(TacticalSession::create(initial, rules));
+        std::vector<sim::EntityId> members;
+        for (const auto& member : session.land_movement()->members())
+            if (session.land_movement()->squads()[member.squad].object == 1) members.push_back(member.object);
+        std::uint64_t sequence = 1;
+        if (off) for (const auto member : members)
+            must(session.submit({{0, 1, sequence++}, {member}, ScriptEnableBehaviorPayload{script_behavior_reveal, false}}));
+        must(session.submit({{1, 1, sequence}, {1}, MovePayload{{whole(600), whole(100), {}}}}));
+        for (int tick = 0; tick < 700; ++tick) take(session.step(executor));
+        return std::pair{std::move(session), members};
+    };
+    const sim::InlineExecutor serial;
+    auto [moved, members] = walk(false, serial);
+    auto [held, same] = walk(true, serial);
+    expect(!members.empty() && members == same, "TL-29 land fixture: the squad has members");
+    if (members.empty()) return;
+    const sim::math::Vec3 start{whole(100), whole(100), {}};
+    const auto place = moved.unit_state(members.front())->position;
+    expect(place.x > whole(250), "TL-29 land fixture: the squad walks away from its first circle");
+    expect(!moved.fog_cells()->revealed(0, start) && moved.fog_cells()->revealed(0, place), "TL-29 land fixture: the circle walks along");
+    expect(held.unit_state(members.front())->position == place, "TL-29: the switch does not change the walk");
+    expect(held.fog_cells()->revealed(0, start) && !held.fog_cells()->revealed(0, place),
+        "TL-29: a switched-off land reveal keeps its circle and marks no other");
+    auto restored = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(held),
+        checkpoint::tactical_identities(held.record().setup.content_identity), factory(rules), serial));
+    auto& loaded = restored.session;
+    expect(loaded.canonical_state_bytes() == held.canonical_state_bytes(), "TL-29: a land save keeps the counter");
+    for (const auto member : members)
+        must(loaded.submit({{loaded.completed_tick(), 1, 100 + member}, {member}, ScriptEnableBehaviorPayload{script_behavior_reveal, true}}));
+    for (int tick = 0; tick < 2; ++tick) take(loaded.step(serial));
+    expect(loaded.fog_cells()->revealed(0, loaded.unit_state(members.front())->position), "TL-29: the switch on marks where the squad stands");
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        expect(walk(true, threads).first.canonical_state_bytes() == held.canonical_state_bytes(), "TL-29: land state equal on 1/2/4/8 workers");
+    }
+}
+
 void fog_contracts() {
     auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
     // 48 x 48 samples of 20: 960 units over 15 divides exactly into 64 square cells of 15.
@@ -3702,13 +3927,89 @@ void fog_contracts() {
 
 }
 
+// R-SEL-03..05: the light a land battle starts in.
+void light_contracts() {
+    const auto row = [](std::int32_t weather, bool cinematic = false) { return LandLight{weather, cinematic}; };
+    const auto count = [](const std::vector<LandLight>& lights, std::optional<std::int32_t> weather = {}) {
+        std::vector<int> seen(std::max<std::size_t>(lights.size(), 1));
+        for (std::uint64_t seed = 0; seed < 4000; ++seed) ++seen.at(land_start_light(seed, lights, weather));
+        return seen;
+    };
+    const auto even = [](int seen, int wanted) { return seen > wanted * 8 / 10 && seen < wanted * 12 / 10; };
+    expect(count({}) == std::vector{4000} && count({row(0)}) == std::vector{4000}
+        && count({row(0, true)}) == std::vector{4000}, "R-SEL-03 no light and one light are index 0, whatever the name");
+    const auto two = count({row(0), row(0)});
+    expect(even(two[0], 2000) && even(two[1], 2000), "R-SEL-03 two lights are drawn alike");
+    const std::vector<LandLight> naboo{row(0), row(0), row(1), row(1)};
+    const auto four = count(naboo);
+    expect(std::all_of(four.begin(), four.end(), [&](int n) { return even(n, 1000); }), "R-SEL-03 four lights are drawn alike");
+    const auto forty = count(std::vector<LandLight>(40, row(1)));
+    expect(std::all_of(forty.begin(), forty.end(), [](int n) { return n > 50 && n < 160; }), "R-SEL-03 all forty lights of a mod map come up");
+    const auto middle = count({row(0), row(0, true), row(0), row(0)});
+    expect(middle[1] == 0 && even(middle[2], 2000) && even(middle[0], 1000), "R-SEL-03 Cinematic gives its draw to the next light");
+    const auto last = count({row(0), row(0), row(0, true)});
+    expect(last[2] == 0 && even(last[0], 2667) && even(last[1], 1333), "R-SEL-03 the first light follows a Cinematic at the end");
+    const auto rain = count(naboo, 1);
+    expect(rain[0] == 0 && rain[1] == 0 && even(rain[2], 2000) && even(rain[3], 2000), "R-SEL-05 a category draws among its own lights");
+    expect(count({row(0), row(3), row(0)}, 3)[1] == 4000, "R-SEL-05 a single match is taken");
+    expect(count(naboo, 2) == four && count(naboo, 5) == four && count(naboo, -1) == four,
+        "R-SEL-05 no match and an unknown category are the ordinary draw");
+
+    auto field = make_field(std::vector<std::string>(40, std::string(64, '.')));
+    auto rules = content(field.terrain);
+    rules.land.lights = naboo;
+    std::set<std::uint32_t> starts;
+    for (std::uint64_t seed = 1; seed <= 40; ++seed) {
+        auto input = setup(); input.seed = seed;
+        const auto session = take(TacticalSession::create(input, rules));
+        expect(session.land_light() == land_start_light(seed, naboo), "the session and the view draw the same light");
+        starts.insert(session.land_light());
+    }
+    expect(starts.size() == 4, "battles of one map start in all its lights");
+
+    auto input = setup();
+    while (land_start_light(input.seed, naboo) == 0) ++input.seed; // a drawn light that a lost field would not give
+    const auto drawn = land_start_light(input.seed, naboo);
+    std::optional<Bytes> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        auto session = take(TacticalSession::create(input, rules));
+        auto peer = take(TacticalSession::create(input, rules)); // the other computer of a network game: same setup, own session
+        commands(session); commands(peer);
+        for (int tick = 0; tick < 30; ++tick) { take(session.step(threads)); take(peer.step(sim::InlineExecutor{})); }
+        const auto saved = checkpoint_bytes(session);
+        expect(checkpoint_bytes(peer) == saved && peer.land_light() == drawn && session.land_light() == drawn,
+            "two peers hold the same light and the same state");
+        const auto loaded = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(input.content_identity), factory(rules), threads));
+        expect(loaded.session.land_light() == drawn && checkpoint_bytes(loaded.session) == saved, "a loaded battle keeps its light");
+        auto playback = take(TacticalSession::from_replay(take(parse_replay(take(write_replay(session.record())))), rules));
+        expect(playback.land_light() == drawn, "a replay starts in the recorded battle's light");
+        if (!reference) reference = saved;
+        expect(*reference == saved, "the light and the state agree on 1/2/4/8 workers");
+    }
+
+    // The saved index follows the section head (id, version, terrain, clear bit) and the empty Domination hold.
+    auto session = take(TacticalSession::create(input, rules));
+    auto bytes = take(session.save_land_checkpoint_state());
+    checkpoint_detail::Writer head;
+    head(std::uint16_t{}, std::uint16_t{}, std::array<std::uint8_t, 32>{}, std::uint32_t{},
+        std::optional<session_detail::LandDominationHold>{});
+    expect(bytes.at(head.bytes.size()) == drawn, "the land section holds the light after the Domination hold");
+    bytes.at(head.bytes.size()) = 4;
+    auto fresh = take(TacticalSession::create(input, rules));
+    const auto refused = fresh.load_land_checkpoint_state(bytes);
+    expect(!refused && refused.error().message.find("light") != std::string::npos, "a saved light the map does not have is refused");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
+        light_contracts();
         width_repair_checkpoint();
         land_quit_contracts();
         end_battle_contracts();
         domination_contracts();
-        contracts(); live_contracts(); fog_contracts(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
+        contracts(); live_contracts(); rebuilt_motion_contracts(); fog_contracts(); reveal_switch_contract(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

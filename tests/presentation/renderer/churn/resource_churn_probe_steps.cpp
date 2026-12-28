@@ -1,5 +1,6 @@
 #include "renderer_internal.hpp"
 #include "resource_churn_probe.hpp"
+#include "../shader_material_fixture.hpp"
 #include "eawr/presentation/shader_material_activation.hpp"
 #include "eawr/presentation/hull_batching.hpp"
 #include <godot_cpp/classes/os.hpp>
@@ -8,6 +9,16 @@
 // production upload and Resource lifecycle without adding a runtime test API.
 namespace eawr::presentation::godot_backend::detail {
 struct ModelRecipeProbe final {
+    [[nodiscard]] static bool grouped(const GodotRenderer& renderer, sim::EntityId entity) {
+        const auto& instances = renderer.impl_->instances_;
+        const auto found = instances.find(entity);
+        return found != instances.end() && found->second.batch_hidden && found->second.batch_group != 0;
+    }
+    [[nodiscard]] static bool visible(const GodotRenderer& renderer, sim::EntityId entity) {
+        const auto& instances = renderer.impl_->instances_;
+        const auto found = instances.find(entity);
+        return found != instances.end() && (found->second.applied_visible || grouped(renderer, entity));
+    }
     [[nodiscard]] static std::int64_t collapsed(const GodotRenderer& renderer) {
         std::int64_t total{};
         for (const auto& [id, group] : renderer.impl_->batch_groups_) {
@@ -689,6 +700,152 @@ void EawrResourceChurnProbe::build_steps() {
         renderer_.reset();
     }, {}});
     if (model_recipes_only_) return;
+    // Two members, one scaled, share a slot buffer. A mirrored third member must keep
+    // its individual winding. The wall behind them receives the directional shadow.
+    for (const int centre : {0, 30000}) {
+        using Probe = presentation::godot_backend::detail::ModelRecipeProbe;
+        const auto reference = std::make_shared<std::array<Ref<Image>, 2>>();
+        const auto name = std::string("translated_hulls_") + std::to_string(centre);
+        const auto scene_at = [centre](bool moved, bool singular = false) {
+            using Fixed = sim::math::Fixed;
+            auto scaled = lane(centre);
+            scaled.rows[0][0] = Fixed::from_raw(Fixed::scale * 3 / 2);
+            scaled.rows[2][2] = Fixed::from_raw(Fixed::scale * 5 / 4);
+            if (singular) scaled.rows[1][1] = Fixed::from_raw(0);
+            if (moved) scaled.rows[2][3] = Fixed::from_raw(100 * Fixed::scale);
+            auto mirrored = lane(centre + 270);
+            mirrored.rows[0][0] = Fixed::from_raw(-Fixed::scale);
+            auto back = lane(centre);
+            back.rows[1][3] = Fixed::from_raw(180 * Fixed::scale);
+            std::vector<sim::RenderInstance> pieces{
+                {1, 810, lane(centre - 270)}, {2, 810, scaled}, {3, 810, mirrored}, {4, 811, back}};
+            return std::make_shared<const sim::RenderSnapshot>(moved ? 2 : 1, std::move(pieces));
+        };
+        for (const int arm : {0, 1, 2}) {
+            const auto capture = [this, reference, name, arm](bool moved) {
+                const auto image = viewport_->get_texture()->get_image();
+                if (moved || arm == 2) renderer_.reset();
+                if (image.is_null() || image->is_empty()) { check(false, "translated hull readback failed"); return; }
+                auto& baseline = (*reference)[moved ? 1 : 0];
+                if (!arm) {
+                    if (moved && (*reference)[0].is_valid()) {
+                        int motion{};
+                        for (int y = 0; y < view_height; ++y) for (int x = 124; x < 196; ++x) {
+                            const auto a = (*reference)[0]->get_pixel(x, y), b = image->get_pixel(x, y);
+                            if ((a.r > a.b + 0.2F) != (b.r > b.b + 0.2F)) ++motion;
+                        }
+                        check(motion > 100, "moving the scaled hull must change the reference picture");
+                    }
+                    baseline = image;
+                    return;
+                }
+                if (baseline.is_null()) return;
+                int changed{}, peak{}, total{};
+                std::array<int, 3> visible{};
+                for (int y = 0; y < view_height; ++y) for (int x = 0; x < view_width; ++x) {
+                    const auto a = baseline->get_pixel(x, y), b = image->get_pixel(x, y);
+                    if (a.r > a.b + 0.2F) ++visible[x < 124 ? 0 : x < 196 ? 1 : 2];
+                    const auto delta = [](const float u, const float v) { return static_cast<int>(std::lround(255 * std::abs(u-v))); };
+                    const int r = delta(a.r, b.r), g = delta(a.g, b.g), blue = delta(a.b, b.b);
+                    peak = std::max({peak, r, g, blue});
+                    total += r + g + blue;
+                    if (r || g || blue) ++changed;
+                }
+                check(*std::min_element(visible.begin(), visible.end()) > 100, "each translated hull must cover visible pixels");
+                const auto mean = static_cast<double>(total) / (3 * view_width * view_height);
+                evidence_.push_back("\"" + name + (moved ? "_left" : arm == 1 ? "_grouped" : "_no_cast") + "\":{\"changed\":"
+                    + std::to_string(changed) + ",\"peak\":" + std::to_string(peak) + ",\"mean\":" + std::to_string(mean) + "}");
+                if (arm == 1) check(changed <= 32 && mean <= 0.03, "grouped colour, depth or sun shadow changed");
+                else check(changed > 100 && peak > 20, "shadow negative control must change visible pixels");
+                if (moved || arm == 2) baseline.unref();
+            };
+            steps_.push_back({name + "_" + std::to_string(arm), [this, centre, arm, scene_at] {
+                renderer_ = std::make_unique<GodotRenderer>(*host_);
+                shader_fixture::Fixture fixture;
+                fixture.hull();
+                auto program = fixture.assemble();
+                if (!program) { check(false, program.error().message); return; }
+                check(program.value().batch == presentation::shader_material::BatchSupport::transform,
+                    "the reflected hull must use transform registers");
+                // Same compiled shader, with its default CPU register branch for the reference.
+                if (arm == 0) program.value().derive_transform = false;
+                auto resident = std::make_shared<presentation::shader_material::Resident>();
+                resident->program = std::move(program).value();
+                auto generation = std::make_shared<presentation::shader_activation::Generation>();
+                presentation::shader_activation::EffectResult effect;
+                effect.input.effect = "data/art/shaders/engine/invented";
+                effect.variants.push_back({{}, presentation::shader_report::Route::translated, std::move(resident), {}});
+                generation->effects.push_back(std::move(effect));
+                renderer_->set_shader_generation(generation, {});
+                presentation::FixedCamera camera;
+                camera.width = view_width;
+                camera.height = view_height;
+                camera.eye = {static_cast<float>(centre), 0.0F, 800.0F};
+                camera.target = {static_cast<float>(centre), 0.0F, 0.0F};
+                renderer_->set_camera(camera);
+                GodotRenderer::LightingState lighting;
+                lighting.shadows = true;
+                lighting.toward_light = {0.8F, 0.25F, 1.0F};
+                lighting.shadow_max_distance = 1600.0F;
+                lighting.shadow_atlas_size = 1024;
+                renderer_->set_lighting(lighting);
+                auto hull = plate(84.0F);
+                auto& mesh = hull.meshes.front().submeshes.front();
+                mesh.shader = "Engine/Invented.fx";
+                // Keep the original single winding so a wrong mirror flip loses visible pixels.
+                const auto loaded = renderer_->upload_shader_material(810, hull);
+                check(loaded && loaded.value(), "translated test hull must upload");
+                if (!loaded || !loaded.value()) return;
+                renderer_->set_casts_shadows(810, arm != 2);
+                auto wall = unshaded("1.0");
+                wall.program = "shader_type spatial; render_mode ambient_light_disabled, cull_disabled;"
+                    "void fragment(){ ALBEDO=vec3(0.7); }"
+                    "void light(){ DIFFUSE_LIGHT += mix(vec3(0.1),vec3(1.0),ATTENUATION); }";
+                check(renderer_->upload(811, plate(1500.0F), solid(255,255,255), wall).has_value(), "receiver must upload");
+                renderer_->set_casts_shadows(811, false);
+                const auto snapshot = scene_at(false);
+                const bool before = presentation::hull_batching::enabled;
+                presentation::hull_batching::enabled = arm != 0;
+                for (int i = 0; i < 4; ++i) renderer_->submit(snapshot);
+                const auto before_idle = renderer_->translation_work();
+                renderer_->submit(snapshot);
+                const auto after_idle = renderer_->translation_work();
+                check(after_idle.parameter_calls == before_idle.parameter_calls && after_idle.cached >= before_idle.cached + 3,
+                    "a retained unmoved hull must not resend shader parameters");
+                check(Probe::grouped(*renderer_, 1) == (arm != 0) && Probe::grouped(*renderer_, 2) == (arm != 0)
+                    && !Probe::grouped(*renderer_, 3) && batch_collapsed() == (arm == 0 ? 0 : 1),
+                    "only the two positive transforms may share a draw");
+                // The local eye and light have no inverse on this submit. Leaving
+                // the group must not reveal stale private shader parameters.
+                renderer_->submit(scene_at(false, true));
+                check(!Probe::grouped(*renderer_, 2) && !Probe::visible(*renderer_, 2) && Probe::visible(*renderer_, 1),
+                    "a singular hull must remain hidden on the first failed submit");
+                renderer_->submit(snapshot);
+                check(Probe::visible(*renderer_, 2), "a valid transform must restore the hull immediately");
+                for (int i = 0; i < 3; ++i) renderer_->submit(snapshot);
+                check(Probe::grouped(*renderer_, 2) == (arm != 0), "the recovered hull must be eligible again");
+                renderer_->set_distance_fade(2, 0.5F);
+                renderer_->submit(snapshot);
+                check(!Probe::grouped(*renderer_, 2) && Probe::visible(*renderer_, 2),
+                    "an individual distance fade takes the hull out of its group on the same submit");
+                renderer_->set_distance_fade(2, 1.0F);
+                for (int i = 0; i < 4; ++i) renderer_->submit(snapshot);
+                check(Probe::grouped(*renderer_, 2) == (arm != 0), "the full-strength hull can group again");
+                presentation::hull_batching::enabled = before;
+            }, [capture] { capture(false); }});
+            if (arm == 2) continue;
+            // A new colour key ejects the scaled hull. Its private registers must describe
+            // the new transform on this very submit, even after several hidden frames.
+            steps_.push_back({name + "_leave_" + std::to_string(arm), [this, arm, scene_at] {
+                const bool before = presentation::hull_batching::enabled;
+                presentation::hull_batching::enabled = arm != 0;
+                renderer_->set_unit_colorization(2, {0.25F, 0.5F, 0.75F});
+                renderer_->submit(scene_at(true));
+                check(!Probe::grouped(*renderer_, 2) && batch_collapsed() == 0, "the recoloured hull must leave immediately");
+                presentation::hull_batching::enabled = before;
+            }, [capture] { capture(true); }});
+        }
+    }
     steps_.push_back({"instanced-hull-lifecycle", [this] {
         renderer_ = std::make_unique<GodotRenderer>(*host_);
         const auto failures = presentation::godot_backend::detail::ModelRecipeProbe::verify_hulls(*renderer_);

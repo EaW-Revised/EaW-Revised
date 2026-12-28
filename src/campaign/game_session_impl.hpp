@@ -83,7 +83,35 @@ public:
     StoryBattleService story_battle_service;
     std::shared_ptr<StoryBattleRuntime> child_story; // the plot of the story battle child, made with the child
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
+    // WST-20: a replay repeats a reward's world effects before the story reaches that reward. The notices they raise wait here
+    // under the reward's trigger sequence, and the reward tells them when it runs in the same step.
+    struct HeldStoryNotice {
+        std::optional<GameStoryNotice> notice; // absent: `landing`, or `player`'s assigned tech level
+        galactic::PlayerId player{};
+        std::int64_t tech{};
+        std::optional<galactic::GalacticSession::LandingStoryNotice> landing{};
+    };
+    std::map<std::uint64_t, std::vector<HeldStoryNotice>> reward_notices;
+    std::map<galactic::PlayerId, std::int64_t> starting_tech; // a replay's levels before the rewards of the first story service
+    [[nodiscard]] std::optional<std::uint64_t> replayed_reward() const; // the reward whose world effect a replay is repeating now
+    core::Result<void> tell_reward_notices(std::uint64_t sequence);
+    // WST-57: a replay lands a script's Invade from the journal before its scripts run. The landing waits here, and the plots hear it
+    // at the script's own Invade, among its Story_Events. The order came at the frontier the landing carries: from the scripts that
+    // run at the end of the step reaching it, or from a resident script at the start of the next step (GFS-02). A landing that
+    // neither orders again is told once both have run.
+    struct HeldScriptLanding {
+        std::uint64_t frontier{};
+        galactic::PlanetId planet{};
+        std::vector<sim::EntityId> transports;
+        galactic::GalacticSession::LandingStoryNotice landing;
+    };
+    std::vector<HeldScriptLanding> script_landings;
+    core::Result<bool> repeat_script_landing(galactic::PlanetId planet, std::span<const sim::EntityId> transports); // false in a live step
+    core::Result<void> tell_script_landings(bool all); // those of an earlier frontier, or all
     core::Result<void> story_notice(GameStoryNotice notice);
+    core::Result<bool> story_landing(const galactic::GalacticSession::LandingStoryNotice& landing); // WST-118: true when a plot took it over or refused it
+    // WGCH-134: tells every plot that a hero action of `player` landed on the planet, then which type landed (none when empty).
+    core::Result<void> story_hero_landed(galactic::PlayerId player, galactic::PlanetId planet, std::string hero);
     // GuiClick and CorruptionDialogOpened commands share the per-seat/tick bound; never saved or hashed.
     std::uint64_t gui_click_tick{};
     // DC-3 #8377: set when a gated debug-console envelope is applied. Hashed and saved only once used (see hash(), section 23).
@@ -124,11 +152,24 @@ public:
     const sim::PartitionExecutor* executor{}; // the running step's, for rewards applied inside it
     std::set<std::string> story_reported;     // refusal texts already published (diagnostics only, never saved)
     core::Result<void> apply_story_rewards(unsigned depth = 0);
+    // Whether this step repeats a recording, its scripts and story included. The world itself ends its replay inside the recording's
+    // last step, once that step's effects ran; asking it later would pay that step's rewards a second time.
+    [[nodiscard]] bool repeats_recording() const { return world().repeats_recording(); }
+    // WST-31: one orbit link or bounce as the plots' notices. `drain`: the link belongs to a running reward, so what each
+    // notice triggers runs before the next one, `drain` deep.
+    core::Result<void> story_fleet_notice(const galactic::GalacticSession::FleetStoryNotice& arrival, std::optional<unsigned> drain);
+    core::Result<void> story_construct_notice(const galactic::GalacticSession::ConstructStoryNotice& built); // WST-33
+    // WST-31/33: either notice of a creation; `drain` as above.
+    core::Result<void> story_creation_notice(const galactic::GalacticSession::StoryCreationNotice& notice, std::optional<unsigned> drain);
+    std::vector<galactic::GalacticSession::StoryCreationNotice> story_start_notices; // told before the first story service, then empty
     core::Result<bool> story_speech_request(galactic::story::Triggered& record, bool replaying, unsigned depth); // WST-74/108
     core::Result<void> story_speech_done(const galactic::story::SpeechLine& line); // WST-109
-    bool story_full_movie_request(galactic::story::Triggered& record); // WST-73: START_MOVIE
-    core::Result<void> story_movie_done();                             // WST-39/73: STORY_MOVIE_DONE
-    bool pending_story_movie_end{}; // set and cleared within one story drain; never saved
+    bool story_full_movie_request(galactic::story::Triggered& record, bool replaying); // WST-73: START_MOVIE
+    core::Result<void> story_movie_done(std::uint64_t movie);          // WST-39/73: STORY_MOVIE_DONE
+    core::Result<void> end_unwatched_story_movie();                    // WST-73
+    // The triggers of a movie's end in this step (the `sequence` range after first..second): a movie one of them starts does not
+    // hold the galaxy (WST-73). Set by a report and cleared when the story's rewards are applied; never saved.
+    std::pair<std::uint64_t, std::uint64_t> movie_end_triggers{};
     bool force_click_request(galactic::story::Triggered& record);
     bool input_gate_request(galactic::story::Triggered& record);
     bool story_pause_request(galactic::story::Triggered& record, bool replaying); // #7826
@@ -154,7 +195,6 @@ public:
     // forced press among them presses that seat's screen only. Local presentation routing: never saved, hashed or replayed.
     struct ClickedTriggers {
         std::uint64_t after{}, through{};
-        sim::galactic::PlayerId player{};
         std::uint32_t seat{};
     };
     std::vector<ClickedTriggers> clicked_triggers;
@@ -167,8 +207,30 @@ public:
     core::Result<void> call_scoring_reset();
     [[nodiscard]] core::Result<void> call_scoring_neutralized(galactic::TypeId victim, galactic::PlayerId neutralizer,
         galactic::TypeId neutralizer_type);
-    core::Result<void> tech_assigned(galactic::PlayerId player, std::int64_t level);
-    core::Result<void> service_story();
+    // #7075 (WGEP-132): what the galaxy told the scoring script this step; finish_step queues the calls and empties it.
+    std::vector<galactic::GalacticSession::ScoringNotice> scoring_notices;
+    [[nodiscard]] core::Result<void> call_scoring_notices();
+    core::Result<void> tech_assigned(galactic::PlayerId player, std::int64_t level, std::int64_t previous);
+    // WST-33/34: the balances and starbases when a step began, kept only while a plot holds STORY_ACCUMULATE or
+    // STORY_DESTROY_BASE. Both events read the difference in the story service of the same step, so nothing of it is saved.
+    struct StoryStepStart {
+        std::map<galactic::PlayerId, sim::math::Fixed> credits;
+        struct Starbase { galactic::PlayerId owner{}; std::uint32_t level{}; };
+        std::map<galactic::PlanetId, Starbase> starbases;
+    };
+    struct StoryStepChanges {
+        std::vector<std::pair<galactic::PlanetId, galactic::PlayerId>> lost_starbases; // with the owner each had
+        std::vector<std::pair<galactic::PlayerId, std::int64_t>> balances;             // whole credits
+    };
+    std::map<std::pair<std::uint64_t, std::uint64_t>, StoryStepChanges> story_step_journal; // by tick and round; replay only
+    StoryStepStart* story_step{}; // the running story service's, for the rewards that change an account or a starbase inside it
+    static constexpr std::uint64_t reward_telling = std::uint64_t{1} << 63; // marks a reward's sequence as a telling's round
+    StoryStepStart story_step_start();
+    StoryStepChanges take_story_step_changes(StoryStepStart& start);
+    core::Result<void> tell_story_step_changes(const StoryStepChanges& changed);
+    core::Result<bool> story_step_changes(StoryStepStart& start, std::uint64_t round);
+    core::Result<void> replay_story_step_changes(std::span<const std::uint8_t> payload);
+    core::Result<void> service_story(StoryStepStart& start);
     static std::string with_story(const std::string& base, const std::string& story);
     core::Result<void> control_notices(std::span<const galactic::PoliticalControlEffect> effects,
         std::span<const galactic::Planet> planets);
@@ -177,9 +239,6 @@ public:
     GalacticAiServices native_ai;
     core::Result<void> battle_notice(GalacticAiBattleKind kind, const ConflictRecord& conflict,
         const BattleResult* result = nullptr, bool automatic = false);
-    // A2.1: notices the sim thread produced and the AI side has not applied yet, in production order.
-    std::vector<OwnedGalacticAiBattleNotice> battle_inbox;
-    core::Result<void> deliver_battle_inbox();
     mutable std::optional<std::uint64_t> native_oracle_session;
     core::Result<std::string> native_hash() const;
     static std::string with_native(const std::string& base, const std::string& native);
@@ -290,6 +349,7 @@ public:
     std::vector<RecordedConflict> conflicts;
     std::vector<galactic::GameCommand> load_fixups;
     std::multimap<std::uint64_t, galactic::GameCommand> replay_fixups;
+    std::vector<sim::galactic::PlayerId> manual_ability_players; // AB-45
     std::map<std::uint64_t, ConflictRecord> replay_conflicts;
     std::map<sim::EntityId, RecordedConflict> replay_selected;
     const galactic::Seat* seat(const galactic::SeatId id) const;

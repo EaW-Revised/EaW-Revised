@@ -86,6 +86,7 @@ struct GnsTransport::Impl {
     std::optional<std::size_t> closing_pending;
     std::deque<Outbound> outbound;
     std::size_t outbound_bytes{};
+    std::uint64_t reliable_bytes{};   // handed to the provider on this stream
     std::shared_ptr<GnsSignallingEndpoint> signalling;
     std::optional<GnsTurnCredentials> turn;
     // GNS wants one user and password per listed TURN server, comma separated.

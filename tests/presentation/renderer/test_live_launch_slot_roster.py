@@ -26,7 +26,10 @@ def extract_function(source, signature):
     return source[start:source.index('\n}', body) + 2]
 
 
-HARNESS = r'''
+HARNESS = f'''
+#include "{(ROOT / 'apps/viewer/src/ability_shells.hpp').as_posix()}"
+using eawr::presentation::godot_backend::mark_ability_shells;
+''' + r'''
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -97,7 +100,8 @@ struct TacticalInstance { EntityId entity_id{}; TypeId type_id{}; PlayerId owner
 struct QueueEntry { TypeId type{}; };
 struct EconomyState { PlayerId player{}; std::uint32_t tech_level{}; std::array<std::vector<QueueEntry>, 2> queues{};
                       std::vector<TypeId> pool{}; std::vector<CampaignReserve> reserves{}; };
-struct TacticalSnapshot { std::vector<TacticalInstance> rows; std::vector<EconomyState> states{};
+struct TacticalSnapshot { std::vector<TacticalInstance> rows; std::vector<EconomyState> states{}; std::uint64_t tick{};
+    std::uint64_t completed_tick() const { return tick; }
     const std::vector<TacticalInstance>& instances() const { return rows; }
     const std::vector<EconomyState>& economy() const { return states; } };
 struct FootprintProfile { math::Fixed layer_z; };
@@ -226,6 +230,7 @@ struct SpacePopulation { struct Options { struct PlacedShip {
     bool launch_slot = false, ability_proxy_owner = false, construction = false, placement_preview = false;
     std::string clip, alternate_clip; bool defend_shell = false, stealth_shell = false;
     std::optional<std::array<std::uint8_t, 3>> team_colour;
+    int duel_binds = 0;
 }; };
     std::size_t appended = 0; bool drawn = true;
     std::size_t proxy_calls{}, fail_proxy_at{};
@@ -260,7 +265,8 @@ struct SpacePopulation { struct Options { struct PlacedShip {
     void arrival_ahead_use(std::uint64_t, bool) {}
     void arrival_ahead_release(std::uint64_t ticket) { held.erase(ticket); }
     int arrival_ahead_stats() const { return 0; }
-    void prefetch_textures(GodotRenderer&, const std::set<std::string>&) const {}
+    mutable std::vector<std::set<std::string>> asked;
+    void prefetch_textures(GodotRenderer&, const std::set<std::string>& types) const { asked.push_back(types); }
     AppendState step_live_append(double) { return append_state; }
     void restore_live_ship(GodotRenderer&, std::size_t ship) { restored.push_back(ship); }
     void bind_live_identity(std::size_t, std::size_t) {}
@@ -286,7 +292,10 @@ public:
 private:
     GodotRenderer* renderer_{}; bool previous_{};
 };
-namespace live_session { struct SlotIdentity final { std::size_t ship{}; bool held{}; }; }
+namespace live_session {
+struct SlotIdentity final { std::size_t ship{}; bool held{}; };
+[[nodiscard]] bool is_attract(const auto& options) { return options.fixture == "attract"; }
+}
 
 struct LiveSessionView {
     struct { std::uint32_t purchase_slots = 10, warm_launches = 64, arrival_slot_budget = 8; bool land = false; std::string fixture = "skirmish"; } options_;
@@ -350,7 +359,11 @@ struct LiveSessionView {
     struct { bool note(tactical::PlayerId, tactical::TypeId, std::uint32_t) { return false; } } hangar_warm_seen_;
     void plan_hangar_warm_for(const units::UnitType&, tactical::PlayerId, std::uint32_t) {}
     void plan_field_hangar_warm(const tactical::TacticalSnapshot&) {}
-    void want_textures(tactical::PlayerId, const std::string&, std::uint32_t) {}
+    std::vector<std::string> test_wanted_;
+    void want_textures(tactical::PlayerId, const std::string& name, std::uint32_t) { test_wanted_.push_back(name); texture_wanted_.insert(name); }
+    void want_field_textures(const tactical::TacticalSnapshot&);
+    std::set<tactical::TypeId> texture_field_;
+    std::uint64_t texture_field_tick_{};
     std::set<std::string> texture_wanted_;
     std::pair<std::size_t, std::size_t> texture_asked_{};
     void pump_hangar_warm(BattleScene&, GodotRenderer&, const tactical::TacticalSnapshot&);
@@ -363,13 +376,15 @@ struct LiveSessionView {
         return it == test_squadrons_.end() ? nullptr : &it->second;
     }
     bool squadron_launched(sim::EntityId container) const { return test_launched_.contains(container); }
+    std::string launch_carrier(sim::EntityId) const { return "TEST_CARRIER"; }
     void add_launch_slot(const vfs::Vfs&, const data::Catalog&, const std::string&, const skirmish::StartUnit&,
         const std::optional<skirmish::LobbyColour>&, tactical::TypeId = 0, bool = false, std::string_view = "launch");
     void note_spawned(tactical::TypeId) const {}
     void bind_debris(sim::EntityId, std::size_t) {}
+    void bind_duel_clips(SpacePopulation::Options::PlacedShip& ship) const { ++ship.duel_binds; }
     void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
     void note_growth_failed(const std::string&, sim::EntityId) {}
-    void note_preload_fallback(tactical::PlayerId, const std::string&, std::string_view);
+    void note_preload_fallback(tactical::PlayerId, const std::string&, std::string_view, std::string_view = {});
     std::optional<std::size_t> grow_launch_slot(sim::EntityId, tactical::TypeId, tactical::PlayerId,
                                                 std::optional<std::uint64_t> stepped = std::nullopt);
     void prepare_launch_slots(const vfs::Vfs& filesystem, const data::Catalog& catalog,
@@ -420,6 +435,7 @@ __GROW__
 __BIND_IDENTITY__
 __SHIP_OF__
 __REUSE__
+__RESTART__
 template<class Jobs, class Release> void abandon_hangar_jobs(Jobs& jobs, Release&& release) {
     for (auto& job : jobs) if (job.ticket != 0) release(job.ticket);
     jobs.clear();
@@ -560,6 +576,8 @@ int main() {
         land.land_member_types_.insert(skirmish::type_id("Land_Prop"));
         const auto member = land.ship_of(703, skirmish::type_id("Land_Prop"), 1);
         if (!member || !land.placed_ships_[*member].land_motion) return 34;
+        // LR7-14: the landed member gets its melee duel clips once; the pad's structure has none.
+        if (land.placed_ships_[*member].duel_binds != 1 || land.placed_ships_[*ship].duel_binds != 0) return 35;
         auto space = make(false);
         if (space.ship_of(702, skirmish::type_id("Land_Barracks"), 1)) return 33;
     }
@@ -692,6 +710,14 @@ int main() {
         auto no_tables = session(false);
         no_tables.tables_.reset();
         if (selected_arrivals(no_tables)) return 34;
+        // #4303: a start with tables but no selected plan is logged; a battle without a start or tables is not.
+        const auto logs = godot::UtilityFunctions::logs;
+        no_start.prepare_launch_slots(filesystem, catalog, std::nullopt);
+        no_tables.prepare_launch_slots(filesystem, catalog, std::nullopt);
+        if (godot::UtilityFunctions::logs != logs) return 35;
+        auto unselected = session(false);
+        unselected.prepare_launch_slots(filesystem, catalog, std::nullopt);
+        if (godot::UtilityFunctions::logs != logs + 1 || !unselected.launch_slots_.empty()) return 36;
     }
     auto battle = session(true);
     battle.prepare_launch_slots(filesystem, catalog, selected_arrivals(battle));
@@ -1117,6 +1143,34 @@ int main() {
             if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || view.arrival_slots_.hangar_skipped != 1) return 136;
             if (!view.ship_of(10, type, 1) || scene.appended != 1) return 137;
         }
+        // #10110: a later job of the craft counted the slots of the one whose read-ahead failed: it reads the recipe itself
+        // and makes them all, once. With a craft that has no drawable model it is dropped as before.
+        {
+            SpacePopulation scene; GodotRenderer gpu;
+            auto view = make(scene, gpu);
+            view.presentation_types_.emplace(type, &view.tables_->units.front());
+            view.arrival_slots_.plan.add(1, "Venator", 3, battle::ArrivalSource::launch, 0);
+            view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Venator", .slots = 2});
+            view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Venator", .slots = 3, .have = 2});
+            scene.ahead_state = SpacePopulation::AheadState::failed;
+            view.pump_hangar_warm(scene, gpu, {});
+            if (view.hangar_warm_jobs_.size() != 1 || view.hangar_warm_jobs_.front().have != 0
+                || view.hangar_warm_jobs_.front().slots != 3 || !scene.held.empty()) return 144;
+            scene.ahead_state = SpacePopulation::AheadState::ready;
+            for (int frame = 0; frame < 8; ++frame) view.pump_hangar_warm(scene, gpu, {});
+            if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || view.launch_slots_.size() != 3
+                || view.arrival_slots_.hangar_skipped != 1) return 145;
+        }
+        {
+            SpacePopulation scene; GodotRenderer gpu;
+            auto view = make(scene, gpu);
+            view.presentation_types_.emplace(type, &view.tables_->units.front());
+            view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Venator", .slots = 2});
+            view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Venator", .slots = 3, .have = 2});
+            scene.ahead_state = SpacePopulation::AheadState::failed;
+            for (int frame = 0; frame < 4; ++frame) view.pump_hangar_warm(scene, gpu, {});
+            if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || view.arrival_slots_.hangar_skipped != 2) return 146;
+        }
         // A build that ends without a drawable model is reported once and nothing is bound to it.
         {
             SpacePopulation scene; GodotRenderer gpu;
@@ -1128,6 +1182,24 @@ int main() {
             if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || !view.arrival_slots_.failed.contains({1, type})
                 || view.ship_of(10, type, 1)) return 138;
         }
+    }
+    // Everything on the field gets its textures asked for once per type, a neutral structure nobody has seen yet and a type
+    // that joins later included: fog keeps it undrawn, so the frame that lifts it would otherwise load them.
+    {
+        SpacePopulation scene; GodotRenderer gpu;
+        LiveSessionView view;
+        view.start_.emplace(); view.setup_.emplace(); view.motion_.emplace(); view.tables_.emplace();
+        view.tables_->units = {{"Venator"}, {"Repair_Dock"}, {"Frigate"}};
+        view.phase_ = LiveSessionView::Phase::running;
+        view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+        const auto venator = skirmish::type_id("Venator"), dock = skirmish::type_id("Repair_Dock"), frigate = skirmish::type_id("Frigate");
+        view.pump_hangar_warm(scene, gpu, {{{10, venator, 1, 0}, {11, venator, 2, 0}, {12, dock, 9, 0}, {13, 424242, 9, 0}}, {}, 1});
+        if (view.test_wanted_ != std::vector<std::string>{"Venator", "Repair_Dock"} || scene.asked.size() != 1
+            || scene.asked.front() != std::set<std::string>{"Venator", "Repair_Dock"}) return 141;
+        view.pump_hangar_warm(scene, gpu, {{{10, venator, 1, 0}, {12, dock, 9, 0}}, {}, 2});
+        if (view.test_wanted_.size() != 2 || scene.asked.size() != 1) return 142;
+        view.pump_hangar_warm(scene, gpu, {{{12, dock, 9, 0}, {14, frigate, 1, 0}}, {}, 3});
+        if (view.test_wanted_.size() != 3 || scene.asked.size() != 2 || !scene.asked.back().contains("Frigate")) return 143;
     }
     if (!rest_contract()) return 139;
     if (!unload_contract()) return 140;
@@ -1210,10 +1282,14 @@ class LiveLaunchSlotRoster(unittest.TestCase):
             'bool LiveSessionView::hurry_hangar_job(',
             'void LiveSessionView::plan_console_warm('))
         view_header = (ROOT / 'apps/viewer/src/live_session_view.hpp').read_text(encoding='utf-8')
+        plan_header = (ROOT / 'apps/viewer/src/hangar_warm_plan.hpp').read_text(encoding='utf-8')
+        restart = plan_header[plan_header.index('template <class Jobs, class Job>'):]
+        restart = restart[:restart.index('\n}\n') + len('\n}\n')]
         job = view_header[view_header.index('struct HangarWarmJob final {'):]
         job = job[:job.index('\n    };') + len('\n    };')]
         limits = '\n'.join(re.findall(r'^constexpr [\w:]+ (?:hangar_\w+|console_step_budget_ms) = [^;]+;', source, re.M))
-        pump = 'namespace {\n' + limits + '\n}\n' + extract_function(source, 'void LiveSessionView::pump_hangar_warm(')
+        pump = 'namespace {\n' + limits + '\n}\n' + ''.join(extract_function(source, signature) for signature in (
+            'void LiveSessionView::want_field_textures(', 'void LiveSessionView::pump_hangar_warm('))
         p1_index = (extract_function(source, 'bool LiveSessionView::launch_demanded(')
                     + extract_function(source, 'bool LiveSessionView::container_without_slot('))
         bind_identity = extract_function(source, 'LiveSessionView::LaunchSlot& LiveSessionView::bind_slot_identity(')
@@ -1232,14 +1308,18 @@ struct PopulationStorage {
     std::map<int, int> model_mesh_names_;
     std::vector<int> live_mesh_names_, live_script_hidden_meshes_;
     std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_, live_clip_bindings_;
-    std::map<std::size_t, int> land_treads_;
+    std::vector<int> land_attacks_;
+    std::map<std::size_t, int> land_treads_, base_power_clips_;
     std::map<std::size_t, std::string> land_clip_stems_;
     std::vector<std::vector<int>> hull_surface_assets_, contact_bones_, hardpoint_states_;
     std::vector<std::map<std::uint32_t, int>> hardpoint_turret_bindings_;
     std::vector<std::map<std::uint32_t, int>> parent_hardpoint_turret_bindings_;
-    std::vector<bool> live_shown_, live_defend_, live_stealth_, live_blast_charging_, live_blast_charged_,
+    std::vector<bool> live_shown_, live_pieces_later_, live_defend_, live_stealth_, live_blast_charging_, live_blast_charged_,
         live_retired_, live_death_clone_, backdrop_ships_;
-    std::vector<int> live_alternates_, live_alternate_counts_;
+    std::vector<int> live_alternates_, live_alternate_counts_, live_damage_stages_, live_alternate_fell_, live_has_alternates_,
+        live_effect_alternates_;
+    std::vector<std::size_t> posed_ships_;
+    bool posed_known_{};
     std::vector<std::optional<int>> live_bounds_, live_hull_bounds_, live_transforms_;
     unsigned shadow_receiving_ = 3, shadow_variant_failures_ = 4;
     std::optional<std::uint32_t> pending_unit_sample_, last_unit_sample_, animation_sample_, effect_sample_;
@@ -1261,10 +1341,12 @@ bool storage_contract() {
     storage.options_.placed_ships.resize(3);
     storage.live_shown_ = {true, false};
     storage.live_defend_ = {true, false};
+    storage.posed_ships_ = {0}; storage.posed_known_ = true;
     storage.live_clips_ = {7, 9};
     storage.hardpoint_states_ = {{2}, {3}};
     storage.grow();
     if (storage.live_shown_ != std::vector<bool>({true, false, false})
+        || !storage.posed_known_ || storage.posed_ships_ != std::vector<std::size_t>({0}) // an append keeps the posed list
         || !storage.live_defend_[0] || storage.live_defend_[2]
         || storage.live_clips_[0] != 7 || storage.live_clips_[1] != 9 || storage.live_clips_[2]
         || storage.hardpoint_states_ != std::vector<std::vector<int>>({{2}, {3}})) return false;
@@ -1272,8 +1354,12 @@ bool storage_contract() {
     storage.land_clips_ = {7, 9, 3, 5};
     storage.land_idle_ = {1, 2, 3, 4};
     storage.land_treads_ = {{1, 9}, {3, 5}};
+    storage.land_attacks_ = {4, 5, 6, 7};
+    storage.base_power_clips_ = {{0, 8}, {3, 7}};
     storage.grow(); // Roll back an append past the last land slot.
     if (storage.land_treads_.size() != 1 || storage.land_treads_.at(1) != 9) return false;
+    if (storage.land_attacks_ != std::vector<int>({4, 5, 6})
+        || storage.base_power_clips_.size() != 1 || storage.base_power_clips_.at(0) != 8) return false;
     if (storage.land_clips_ != std::vector<std::optional<int>>({7, 9, 3})
         || storage.land_idle_ != std::vector<std::optional<int>>({1, 2, 3})) return false;
     storage.bind_players_.players = {5};
@@ -1281,8 +1367,10 @@ bool storage_contract() {
     if (storage.bind_players_.players.size() != 1) return false; // An append keeps the shared bind-pose Players.
     storage.composed_ = false;
     storage.grow();
-    return storage.land_treads_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
+    return storage.land_attacks_.empty() && storage.base_power_clips_.empty()
+        && storage.land_treads_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
         && storage.live_shown_ == std::vector<bool>({true, true, true})
+        && !storage.posed_known_ && storage.posed_ships_.empty() // a new composition has posed nothing yet
         && storage.live_defend_ == std::vector<bool>({false, false, false})
         && !storage.live_clips_[0] && storage.hardpoint_states_.empty();
 }
@@ -1342,7 +1430,7 @@ bool unload_contract() {
             directory = Path(temp)
             cpp = directory / 'launch_slots.cpp'
             exe = directory / ('launch_slots.exe' if os.name == 'nt' else 'launch_slots')
-            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__REUSE__', reuse).replace('__JOB__', job).replace('__PUMP__', pump).replace('__ROWS__', rows).replace('__SLOT_REUSE__', slot_reuse_classes()), encoding='utf-8')
+            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__REUSE__', reuse).replace('__JOB__', job).replace('__RESTART__', restart).replace('__PUMP__', pump).replace('__ROWS__', rows).replace('__SLOT_REUSE__', slot_reuse_classes()), encoding='utf-8')
             compile_fixture(toolchain, cpp, exe)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

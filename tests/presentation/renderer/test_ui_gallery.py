@@ -164,6 +164,14 @@ class UiGalleryGraphical(unittest.TestCase):
         title = next(gadget for gadget in gadgets if gadget["kind"] == "label")
         self.assertEqual(title["variation"], "EawrUi__IDC_STATIC_MEDIUM")
 
+    def test_a_group_box_draws_its_rim_only(self):
+        # UI-B2: the tutorial picker's description sits in a group box; the dialog's own shade shows inside it.
+        result = run_viewer(self, self.directory, "ui-dialog-select-tutorial", self.cache,
+                            "--eawr-ui-dialog", "IDD_SELECT_TUTORIAL_DIALOG", "--eawr-ui-rules", "retail")
+        groups = [gadget for gadget in result["dialog"]["gadgets"] if gadget["kind"] == "group"]
+        self.assertEqual(len(groups), 1, result["dialog"]["gadgets"])
+        self.assertTrue(groups[0]["rim_only"], groups[0])
+
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "set EAWR_REMAKE_MOD_ROOT to skin from a mod")
     def test_a_mod_skin_builds_over_foc(self):
         # The Remake re-skins this dialog with a loose JPEG frame background.

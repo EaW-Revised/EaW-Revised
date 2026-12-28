@@ -639,8 +639,14 @@ void InputRoutingMode::State::script() {
                 [this](const float x, const float y) { edge_adapter.sample_pointer(x, y); },
                 [this] { edge_adapter.clear_pointer_sample(); });
             const auto intent = edge_adapter.take_step(edge_constants);
-            if (!intent || intent.value().pan_x != static_cast<float>(edge.x)
-                || intent.value().pan_y != -static_cast<float>(edge.y)) return "polled tactical edge did not pan";
+            // The pan is the pointer's share of the maximum scroll speed at this depth into the edge, not a full step.
+            const auto speed = presentation::camera::edge_scroll_speed(edge_constants, point.x, point.y,
+                static_cast<float>(width), static_cast<float>(height), false);
+            const auto direction = [](const float value) { return (value > 0.0F) - (value < 0.0F); };
+            if (!intent || !speed || direction(intent.value().pan_x) != edge.x || direction(intent.value().pan_y) != -edge.y)
+                return "polled tactical edge did not pan";
+            if (intent.value().pan_x != speed.value().x || intent.value().pan_y != -speed.value().y)
+                return "polled tactical edge panned at the wrong speed";
             viewer::camera_input::TacticalPose pose{};
             const auto moved = viewer::camera_input::advance_pose(edge_constants, pose, intent.value(), 0.5F, 0.1F);
             if (!moved || moved.value().target == pose.target) return "tactical camera did not move";

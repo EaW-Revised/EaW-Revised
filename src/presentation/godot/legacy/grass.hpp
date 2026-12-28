@@ -20,22 +20,22 @@
 // LIGHT_SCALE.rgb + Emissive), alpha Diffuse.a x LIGHT_SCALE.a x distance
 // fade. Pixel stage: RGB = 2 x texel.rgb x fog-of-war.rgb x D.rgb, alpha =
 // texel.a x D.a, alpha test GREATER 8/255, SRCALPHA/INVSRCALPHA blending with
-// depth writes and LESSEQUAL, transparent render pass. The renderer binds the
+// LESSEQUAL and no depth write (G-08), transparent render pass. The renderer binds the
 // scene wind and clock (eawr_wind, eawr_scene_time) and the populated map the
-// surface's mesh frame (eawr_mesh_x/y: rows taking the render-basis model
+// surface's mesh frame (eawr_mesh_x/y/z: rows taking the render-basis model
 // VERTEX to source-basis mesh space); unbound, there is no wind and TIME is
 // 0 s. Project policy (not retail facts): the distance-fade and fog-of-war
-// inputs have no presentation source, so they are identity. The engine's grass
-// vertex processor billboards each clump about its centre; that centre is not
-// stored in the model and its rule is not established, so the cards draw as
-// authored with culling off. The base sampler is point-filtered within a level
-// and linear between levels; the colour arithmetic follows the linear policy
-// of the lit adapters.
+// inputs have no presentation source, so they are identity. Each card turns
+// about the vertical axis through the middle of its clump until it lies
+// parallel to the picture (G-03); the upload carries that point in UV2.
+// Culling is off. The base sampler is point-filtered within a level
+// and linear between levels; the colour arithmetic runs on stored texel
+// values (G-07, MGL-02).
 namespace eawr::presentation::godot_backend::legacy::grass {
 
 inline constexpr std::string_view shader_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, blend_mix, depth_draw_always, depth_test_default, cull_disabled;
+render_mode unshaded, fog_disabled, blend_mix, depth_draw_never, depth_test_default, cull_disabled;
 
 uniform sampler2D BaseTexture : filter_nearest_mipmap, repeat_enable;
 uniform vec3 eawr_emissive = vec3(0.0);
@@ -46,33 +46,28 @@ uniform vec3 eawr_wind = vec3(0.0);
 uniform float eawr_scene_time = 0.0;
 uniform vec4 eawr_mesh_x = vec4(1.0, 0.0, 0.0, 0.0);
 uniform vec4 eawr_mesh_y = vec4(0.0, 0.0, -1.0, 0.0);
+uniform vec4 eawr_mesh_z = vec4(0.0, 1.0, 0.0, 0.0);
 uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
 uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
 varying vec4 eawr_vertex_colour;
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec4 model_position = vec4(VERTEX, 1.0);
+    vec2 in_mesh = vec2(dot(eawr_mesh_x, model_position), dot(eawr_mesh_y, model_position));
+    mat3 mesh_to_model = inverse(transpose(mat3(eawr_mesh_x.xyz, eawr_mesh_y.xyz, eawr_mesh_z.xyz)));
+    vec3 to_camera = inverse(mat3(MODEL_MATRIX) * mesh_to_model) * INV_VIEW_MATRIX[2].xyz;
+    if (dot(to_camera.xy, to_camera.xy) > 1.0e-12) {
+        vec2 turn = normalize(vec2(-to_camera.y, to_camera.x));
+        vec2 arm = in_mesh - UV2;
+        VERTEX += mesh_to_model * vec3(turn.x * arm.x - turn.y * arm.y - arm.x, turn.y * arm.x + turn.x * arm.y - arm.y, 0.0);
+    }
     float wind_speed = length(eawr_wind);
     float normalized_speed = eawr_bend_scale * wind_speed / 10.0;
     float time_scale = 0.125 + 0.875 * normalized_speed;
     float wave = 0.5 + 0.5 * sin(6.28 * fract(time_scale * eawr_scene_time
-        + dot(eawr_mesh_x, model_position) / 20.0 + dot(eawr_mesh_y, model_position) / 20.0));
+        + in_mesh.x / 20.0 + in_mesh.y / 20.0));
     if (wind_speed > 0.0) {
         float bend = 10.0 * normalized_speed + (10.0 + 10.5 * normalized_speed) * wave;
         VERTEX += inverse(mat3(MODEL_MATRIX)) * ((1.0 - UV.y) * bend / wind_speed * eawr_wind);
@@ -95,9 +90,7 @@ void fragment() {
     if (alpha <= 8.0 / 255.0) {
         discard;
     }
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_colour.rgb * base_linear_rgb;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    ALBEDO = clamp(2.0 * eawr_vertex_colour.rgb * base_sample.rgb, 0.0, 1.0);
     ALPHA = alpha;
 }
 )GODOT";
@@ -136,15 +129,15 @@ struct ReferenceOutput final {
     bool drawn{};
 };
 
-// Engine-free reference for the pixel stage in linear light, given the
+// Engine-free reference for the pixel stage on stored values, given the
 // interpolated (already saturated) vertex colour and the texel.
 [[nodiscard]] constexpr ReferenceOutput reference_pixel(
-    const std::array<float, 4>& texel_linear, const std::array<float, 4>& colour) noexcept {
+    const std::array<float, 4>& texel, const std::array<float, 4>& colour) noexcept {
     ReferenceOutput result;
     for (std::size_t channel = 0; channel < 3; ++channel) {
-        result.rgb[channel] = 2.0F * colour[channel] * texel_linear[channel];
+        result.rgb[channel] = 2.0F * colour[channel] * texel[channel];
     }
-    result.alpha = texel_linear[3] * colour[3];
+    result.alpha = texel[3] * colour[3];
     result.drawn = result.alpha > 8.0F / 255.0F;
     return result;
 }
@@ -155,8 +148,9 @@ inline constexpr Family family{
     .pass_name = "sph_t0_p0",
     .opaque = false,
     .transparent = true,
-    .receives_shadows = true,
+    .receives_shadows = false, // drawn after the shadows in the original, like a tree (FOW-04)
     .reads_wind = true,
+    .clump_centres = true,
     .shader = &shader,
     .binding_problem = &binding_problem,
     .uniforms = &uniforms,

@@ -43,9 +43,9 @@ namespace skirmish_start_test_support {
 
 
 // The tick-zero state hash of the committed m2-start replay (FoC data, fixture seed 67).
-constexpr std::string_view m2_tick_zero_state = "2862df724c34e07eaa36dbd6b49e68f78b8f6706a85eb9db1281c69fcae1e354";
+constexpr std::string_view m2_tick_zero_state = "a9c594f83dbed3a3415d683dabc339f29a2f995d704260a5203bb7ce4e112392";
 // docs/unit-data.md: the FoC fleet's unit-table identity, the replay's content identity.
-constexpr std::string_view m2_content_identity = "0f8fb3801527e5d737c9793dc8612ca6c8828e39ddaca6ef9ba731cb6892874a";
+constexpr std::string_view m2_content_identity = "a14a3c7c6855b811a87f8492f4baafdfd249ea81ec236655dcb23650b26b909d";
 
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;

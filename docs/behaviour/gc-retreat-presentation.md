@@ -18,6 +18,7 @@ tactical retreat out; these rows apply to the campaign tactical battle.
 | RP-09 | At the station-wait boundary of FS-R06 each living owned station with a `Retreat_Self_Destruct_Explosion` creates that object at its z-adjusted target position, facing the station's facing, before it receives its lethal damage. The object is a projectile whose shooter is the station: its instant area blast (stock `Self_Destruct_Star_Base_Level_N_*`: range and damage 1200 + 200 per level, damage type `Damage_StarBase_Self_Destruct`) damages what is near, so the explosion is **gameplay**, not presentation only. The projectile's detonation particle and sound are the authored ones. | debug build; FS-R06 |
 | RP-10 | `Space_Surrender_SFXEvent` has a tag-table row but no accessor or reader in the debug build; it plays nothing (as does `Land_Surrender_SFXEvent`). | debug build (no reader found; unverified beyond a name search) |
 | RP-11 | From k=30 a departing ship's jump sound plays once where the ship is: the ship type's `SFXEvent_Retreat_Engines_Jump`, else its owner's faction `SFXEvent_Exit_Into_Hyperspace` (RC-08 of the retreat frame schedule). | debug build; FC-R05 |
+| RP-12 | While the retreat cinematic plays (FS-R08), every mouse and key event is dropped, so Escape, quick save and quick load do not reach the save layer; a menu that is already open keeps working. Battle camera focus is left alone. | project choice, matching the arrival cinematic (SK-ARR-06); the retail input during the retreat cinematic was not read: unverified |
 
 ## Remake
 
@@ -37,4 +38,6 @@ tactical retreat out; these rows apply to the campaign tactical battle.
 - A refusal by a mod that changes the opening lockout still plays the generic cue (the original's too-soon refusal does).
 - A cancel that comes from a newly active prevention ability (FD-R01) is not distinguishable from a player cancel in the
   published retreat state; the type cue (none in stock data) would play for the retreating local player in that case.
-- The line's font and exact baseline use the pause banner font; the original's countdowns font is not wired separately.
+- The line draws in `Game_Play_UI_Countdown_Font_Name` / `_Size` where a mod authors them (legacy EAWR-9082). The inventoried stock
+  data authors neither: what is not authored takes the pause banner's font. **Unverified:** that these two tags are the original's
+  countdowns font (matched by their names), its built-in default, its weight (drawn bold, like the banner) and the exact baseline.

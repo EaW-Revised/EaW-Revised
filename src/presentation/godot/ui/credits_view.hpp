@@ -89,11 +89,13 @@ private:
     void service_movie(double delta);
     void load_text(const CreditsContext& context);
     void load_logos(const CreditsContext& context);
+    void follow_viewport(double delta); // re-lays the running credits out when the window's size changes (#7356)
+    void lay_out();
     void on_draw();
     void on_movie_finished();
     void finish();
 
-    godot::Vector2 size_;
+    godot::Vector2 size_, viewport_size_; // laid out for; the viewport's own size then
     std::string failure_;
     std::vector<std::string> notes_;
     std::optional<data::ui::HudMovie> movie_;
@@ -101,6 +103,7 @@ private:
     godot::VideoStreamPlayer* movie_player_{};
     std::unique_ptr<BinkPicture> picture_;
     godot::Control* canvas_{};
+    godot::ColorRect* backdrop_{};
     godot::Control* text_layer_{}; // above the movie and the logos; the text items hang off it
     FontProvider* fonts_{};
     std::string face_;
@@ -110,10 +113,11 @@ private:
     std::optional<presentation::ui::CreditsStyle> style_;
     std::vector<presentation::ui::CreditsLine> lines_;
     std::array<godot::TextureRect*, presentation::ui::credits_logo_count> logos_{};
-    std::array<float, presentation::ui::credits_logo_count> logo_heights_{};
+    std::array<float, presentation::ui::credits_logo_count> logo_heights_{}, logo_aspects_{}; // height over width of each logo's picture
     std::optional<presentation::ui::CreditsRoll> roll_;
     std::map<std::size_t, std::unique_ptr<KitText>> text_;
     double elapsed_{};
+    std::optional<double> resized_for_; // seconds since the viewport last changed size, until the credits follow it
     bool finished_{};
     bool input_skips_{true};
 };

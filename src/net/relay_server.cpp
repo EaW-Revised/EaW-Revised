@@ -1,5 +1,6 @@
 #include "eawr/net/relay_server.hpp"
 #include "relay_tls.hpp"
+#include "relay_activity.hpp"
 #include "relay_prefix_budget.hpp"
 #include "relay_directory.hpp"
 #include "relay_room.hpp"
@@ -7,6 +8,7 @@
 #include "relay_hash_worker.hpp"
 #include "relay_cloudflare.hpp"
 #include "relay_renewal.hpp"
+#include "relay_stats.hpp"
 #include "relay_turn_refresh.hpp"
 
 #include <algorithm>
@@ -77,6 +79,19 @@ RoomOptions room_options(const RelayServerOptions& o) {
     r.unpaired_per_prefix = o.unpaired_sessions_per_ip; r.failed_guesses = o.failed_guesses_per_minute; r.aliases = o.room_aliases;
     return r;
 }
+// Why a session or room ended, for the operator's activity log.
+const char* close_reason(unsigned number) {
+    switch (number) {
+    case 0: return "client closed";
+    case 1522: return "invitation expired";
+    case 1523: return "invitation revoked";
+    case 1525: return "rate limit";
+    case 1526: return "queue full";
+    case 1528: return "idle timeout";
+    case lease_ended_at_maximum: case lease_not_renewed: return "lease ended";
+    default: return "protocol refusal";
+    }
+}
 // Default credential refresh: the same HMAC (coturn REST) scheme as pairing. It completes inside submit.
 class HmacTurnRefresh final : public TurnRefresh {
 public:
@@ -123,10 +138,15 @@ struct RelayServer::Impl {
         std::string ip, identity, session;
         Clock::time_point created{}, last_read{}, closing_at{};
         bool closing{};
+        unsigned failure{}; // the typed reason this service closed it with
         bool directory{}, hashing{}, room{}, menu{};
+        std::uint64_t counted{}; // statistics period this connection's address was marked in
         Bytes hash_request;
+        // Health probes and unfinished handshakes are not use.
+        bool in_use() const { return !closing && (directory || menu || room || !session.empty()); }
     };
     struct Session {
+        std::uint64_t number{}; // for the activity log
         std::array<std::uint64_t, 2> peers{};
         Clock::time_point expires{}, paired_at{};
         Budget budget;
@@ -147,6 +167,9 @@ struct RelayServer::Impl {
     };
     RelayServerOptions options;
     Now now;
+    ActivityLog activity;
+    std::uint64_t session_numbers{}, room_numbers{};
+    std::map<std::string, std::uint64_t> room_number;
     socket::Open listener;
     Context context;
     std::uint64_t sequence{}, refresh_sequence{};
@@ -183,18 +206,26 @@ struct RelayServer::Impl {
         void fail(std::uint64_t id, unsigned reason) override {
             if (const auto found = server.clients.find(id); found != server.clients.end()) server.fail(found->second, reason);
         }
-        bool request_turn(const std::string& key, std::chrono::seconds lifetime) override { return server.refresh->submit({key, lifetime}); }
+        bool request_turn(const std::string& key, std::chrono::seconds lifetime) override {
+            if (server.refresh->submit({key, lifetime})) return true;
+            server.activity.turn(TurnActivity::failed); return false;
+        }
         void revoke(const std::string& username) override { server.revoke_credentials(username); }
         std::optional<std::string> new_alias() override { return server.new_alias(); }
         void warn(core::Diagnostic diagnostic) override { server.warn(std::move(diagnostic)); }
         void directory_state(const std::string& room, bool locked, bool closed) override { server.directory.scope_state(room, locked, closed); }
+        void room_event(const std::string& room, RoomEvent event, std::uint32_t slot, unsigned reason) override { server.log_room(room, event, slot, reason); }
     } room_host{*this};
     RoomService rooms;
+    RelayTotals pair_totals; // the two-player invitation path; the room service counts its own
+    std::unique_ptr<RelayStatistics> statistics;
     Impl(RelayServerOptions o, Now clock, socket::Open open, Context ctx, RelayServer::PasswordHash hash, std::shared_ptr<TurnRefresh> turn_refresh)
-        : options(std::move(o)), now(clock), listener(open), context(std::move(ctx)), ips(options.max_connections),
+        : options(std::move(o)), now(clock), activity(options.activity, options.turn_provider == TurnProvider::cloudflare ? "cloudflare" : "coturn", clock()), listener(open), context(std::move(ctx)), ips(options.max_connections),
           directory(options.max_sessions, options.max_connections), menu(menu_options(options)), hashes(hash ? hash : password_hash),
           rooms(room_options(options), room_host, directory, ips) {
         directory.set_room_scope(&rooms);
+        if (!options.stats_directory.empty())
+            statistics = std::make_unique<RelayStatistics>(options.stats_directory, options.stats_clock, [this](const core::Diagnostic& d) { warn(d); }, now());
         directory.set_bridge_hooks({
             [this](const std::string& code, const std::string& owner, bool passworded, bool publishing) { return bridge_valid(code, owner, passworded, publishing); },
             [this](const std::string& code) { sessions.at(code).directory_bound = true; },
@@ -222,10 +253,34 @@ struct RelayServer::Impl {
         if (!turn_refresh) turn_refresh = std::make_shared<HmacTurnRefresh>(options.turn_uri, options.turn_secret);
         refresh = std::move(turn_refresh);
     }
-    ~Impl() { clients.clear(); socket::close(listener.handle); }
+    ~Impl() { activity.flush(); clients.clear(); socket::close(listener.handle); }
+    void log_session(const Session& s, const std::string& what) { activity.event("session " + std::to_string(s.number) + " " + what); }
+    void log_room(const std::string& id, RoomEvent event, std::uint32_t slot, unsigned reason) {
+        auto& number = room_number[id];
+        if (number == 0) number = ++room_numbers;
+        const auto room = "room " + std::to_string(number), seat = room + " seat " + std::to_string(slot);
+        switch (event) {
+        case RoomEvent::opened: activity.event(room + " opened"); break;
+        case RoomEvent::started: activity.event(room + " started"); break;
+        // 1528 is the room's own end here: its host left the staging room, or nobody is left in a started one.
+        case RoomEvent::closed: activity.event(room + " closed (" + (reason == 1528 ? "host or last member gone"
+            : reason == room_unknown ? "directory entry ended" : close_reason(reason)) + ")"); room_number.erase(id); break;
+        case RoomEvent::seat_attached: activity.event(seat + " attached"); break;
+        case RoomEvent::seat_reattached: activity.event(seat + " reattached"); break;
+        case RoomEvent::seat_lost: activity.event(seat + " lost"); break;
+        case RoomEvent::seat_left: activity.event(seat + " left"); break;
+        case RoomEvent::seat_removed: activity.event(seat + " removed by host"); break;
+        case RoomEvent::seat_expired: activity.event(seat + " hold expired"); break;
+        }
+    }
+    // One provider answer. An empty username is a pairing or attach without TURN configured, not a credential.
+    void count_turn(const std::optional<GnsTurnCredentials>& credentials, TurnActivity success) {
+        if (!credentials) activity.turn(TurnActivity::failed);
+        else if (!credentials->username.empty()) activity.turn(success);
+    }
     void fail(Connection& c, unsigned reason) {
         if (c.closing) return;
-        c.closing = true; c.closing_at = now() + std::chrono::milliseconds(250);
+        c.closing = true; c.failure = reason; c.closing_at = now() + std::chrono::milliseconds(250);
         // Before TLS readiness no authenticated error frame can be delivered.
         // Reclaim the handshake slot at its admission deadline immediately.
         if (!c.tls->ready()) { c.closing_at = now(); return; }
@@ -236,6 +291,11 @@ struct RelayServer::Impl {
         if (c.closing) return false;
         if (c.tls->queue(std::move(bytes))) return true;
         fail(c, 1526); return false;
+    }
+    // A seat reservation past the address's unpaired limit is refused in the directory's reply, not with a closed connection.
+    void count_refused_seat(const Bytes& reply) {
+        if (reply.size() == 6 && reply[1] == static_cast<std::uint8_t>(Kind::error) && Reader{std::span(reply).subspan(2)}.u32() == 1527)
+            activity.refused(Refusal::unpaired_sessions);
     }
     void warn(core::Diagnostic diagnostic) {
         diagnostic.severity = core::Severity::warning;
@@ -267,6 +327,9 @@ struct RelayServer::Impl {
             revoke_queue.pop_front();
         }
     }
+    std::size_t in_use() const {
+        return static_cast<std::size_t>(std::count_if(clients.begin(), clients.end(), [](const auto& entry) { return entry.second.in_use(); }));
+    }
     void remove(std::uint64_t id) {
         const auto found = clients.find(id);
         if (found == clients.end()) return;
@@ -275,6 +338,7 @@ struct RelayServer::Impl {
         menu.disconnect(id);
         const auto session = sessions.find(found->second.session);
         if (session != sessions.end()) {
+            log_session(session->second, "closed (" + std::string(close_reason(found->second.failure)) + ")");
             directory.invalidate_bridge(session->first);
             if (!session->second.alias.empty()) directory.invalidate_bridge(session->second.alias);
             if (!session->second.paired) --ips.at(found->second.ip).unpaired;
@@ -332,7 +396,7 @@ struct RelayServer::Impl {
             auto key = code + ":" + std::to_string(++refresh_sequence);
             s.refresh_keys[i] = key;
             refresh_jobs.emplace(key, std::pair{code, i});
-            if (!refresh->submit({std::move(key), lifetime})) { refuse_refresh(s, time); return; }
+            if (!refresh->submit({std::move(key), lifetime})) { activity.turn(TurnActivity::failed); refuse_refresh(s, time); return; }
         }
     }
     void settle_renewals(Clock::time_point time) {
@@ -340,6 +404,9 @@ struct RelayServer::Impl {
         for (auto& [code, s] : sessions)
             if (s.renewing && time >= s.renewal_deadline) refuse_refresh(s, time);
         while (auto done = refresh->take()) {
+            // Everything here is a renewal except the credential a room member attaches with ("room:<room>:<seat>:a:<n>").
+            const bool attach = done->session.starts_with("room:") && done->session.find(":a:") != std::string::npos;
+            count_turn(done->credentials, attach ? TurnActivity::issued : TurnActivity::renewed);
             if (rooms.owns_turn(done->session)) {
                 rooms.turn_done(done->session, std::move(done->credentials), std::move(done->failure), time); continue;
             }
@@ -458,6 +525,7 @@ struct RelayServer::Impl {
                 if (hashes.submit({id, std::move(*pending)})) { c.hashing = true; c.hash_request = bytes; return; }
                 reply = message(Kind::error); u32(reply, 1549);
             }
+            count_refused_seat(reply);
             if (kind == Kind::directory_open && reply[1] == static_cast<std::uint8_t>(Kind::directory_opened)) c.directory = true;
             if (!ips.at(c.ip).directory.add_bytes(reply.size(), options.directory_bytes_per_minute)) { fail(c, 1525); return; }
             output(c, std::move(reply)); return;
@@ -483,12 +551,13 @@ struct RelayServer::Impl {
             if (kind == Kind::publish) {
                 if (lifetime == 0 || lifetime > 86400000) { fail(c, 1521); return; }
                 if (sessions.size() >= options.max_sessions || ips.at(c.ip).unpaired >= options.unpaired_sessions_per_ip) {
+                    activity.refused(sessions.size() >= options.max_sessions ? Refusal::capacity : Refusal::unpaired_sessions);
                     fail(c, 1527); return;
                 }
                 auto generated = random_code(), owner = random_code();
                 if (!generated || !owner || owner.value() == generated.value() || sessions.contains(generated.value())) { fail(c, 1529); return; }
                 c.session = generated.value(); c.identity = std::move(identity);
-                Session s; s.publisher_ownership = owner.value(); s.peers[0] = id; s.expires = now() + std::min(std::chrono::milliseconds(lifetime), options.max_join_lifetime); s.budget.window = now();
+                Session s; s.number = ++session_numbers; s.publisher_ownership = owner.value(); s.peers[0] = id; s.expires = now() + std::min(std::chrono::milliseconds(lifetime), options.max_join_lifetime); s.budget.window = now();
                 if (options.room_aliases && public_alias != 0) {
                     auto alias = new_alias();
                     if (!alias) { c.session.clear(); fail(c, 1533); return; }
@@ -496,7 +565,8 @@ struct RelayServer::Impl {
                 }
                 const auto alias = s.alias;
                 const auto accepted = std::min(std::chrono::milliseconds(lifetime), options.max_join_lifetime);
-                sessions.emplace(c.session, std::move(s));
+                log_session(s, "opened");
+                sessions.emplace(c.session, std::move(s)); ++pair_totals.invitations;
                 ++ips.at(c.ip).unpaired;
                 auto response = message(Kind::published); string(response, c.session); string(response, c.identity); string(response, alias);
                 u32(response, static_cast<std::uint32_t>(accepted.count())); string(response, owner.value());
@@ -522,23 +592,28 @@ struct RelayServer::Impl {
             if (options.turn_provider == TurnProvider::cloudflare) {
                 c.session = code; c.identity = std::move(identity); s.peers[1] = id;
                 --ips.at(host.ip).unpaired;
-                s.paired = true; directory.close_bridge(code); s.paired_at = now();
+                s.paired = true; ++pair_totals.invitations_joined; directory.close_bridge(code); s.paired_at = now(); log_session(s, "paired");
                 // The Paired message follows the credential call, which runs off this thread.
                 const auto ttl = credential_lifetime;
                 if (turn_call_allowed() && turns->submit({CloudflareTurnWorker::Kind::generate, code, ttl, {}})) {
                     s.turn_pending = true; s.turn_deadline = now() + options.cloudflare_timeout + std::chrono::seconds(2);
                     return;
                 }
+                activity.turn(TurnActivity::failed);
                 warn(error(1559, "Cloudflare TURN call cap or queue reached; pairing continues without relay candidates"));
                 send_pairing(code, s, GnsTurnCredentials{});
                 return;
             }
             auto a = turn_credentials(options.turn_uri, options.turn_secret, credential_lifetime);
             auto b = turn_credentials(options.turn_uri, options.turn_secret, credential_lifetime);
+            for (const auto* made : {&a, &b}) {
+                if (!*made) activity.turn(TurnActivity::failed);
+                else if (!made->value().username.empty()) activity.turn(TurnActivity::issued);
+            }
             if (!a || !b) { fail(c, 1529); return; }
             c.session = code; c.identity = std::move(identity); s.peers[1] = id;
             --ips.at(host.ip).unpaired;
-            s.paired = true; directory.close_bridge(code); s.paired_at = now();
+            s.paired = true; ++pair_totals.invitations_joined; directory.close_bridge(code); s.paired_at = now(); log_session(s, "paired");
             output(host, pairing(code, host, c, a.value()));
             output(c, pairing(code, c, host, b.value())); return;
         }
@@ -552,6 +627,7 @@ struct RelayServer::Impl {
             s.invitation_revoked = true; // publisher gets its revoke acknowledgement, not a second failure
             directory.invalidate_bridge(found->first);
             if (!s.alias.empty()) directory.invalidate_bridge(s.alias);
+            log_session(s, "closed (revoked by host)");
             --ips.at(c.ip).unpaired; sessions.erase(found); c.session.clear();
             output(c, message(Kind::revoked)); c.closing = true;
             c.closing_at = now() + std::chrono::milliseconds(250); return;
@@ -568,10 +644,12 @@ struct RelayServer::Impl {
         auto& target = clients.at(peer);
         auto forwarded = message(Kind::forwarded); string(forwarded, c.identity);
         forwarded.insert(forwarded.end(), reader.bytes.begin(), reader.bytes.end());
-        if (!output(target, std::move(forwarded))) fail(c, 1526);
+        if (output(target, std::move(forwarded))) pair_totals.signal_bytes += reader.bytes.size();
+        else fail(c, 1526);
     }
     void poll() {
         const auto time = now();
+        activity.refresh(time);
         ips.refresh(time);
         directory.expire(time);
         settle_renewals(time);
@@ -583,6 +661,7 @@ struct RelayServer::Impl {
             auto& client = found->second; client.hashing = false;
             auto reply = directory.request(completed->job.client, client.ip, client.hash_request, time, ips, nullptr, &completed->output);
             client.hash_request.clear();
+            count_refused_seat(reply);
             if (!ips.at(client.ip).directory.add_bytes(reply.size(), options.directory_bytes_per_minute)) fail(client, 1525);
             else output(client, std::move(reply));
         }
@@ -590,10 +669,12 @@ struct RelayServer::Impl {
             auto done = turns->take();
             if (!done) break;
             if (done->job.kind == CloudflareTurnWorker::Kind::revoke) {
+                activity.turn(done->failure ? TurnActivity::failed : TurnActivity::revoked);
                 if (done->failure) warn(*done->failure);
                 continue;
             }
             const auto found = sessions.find(done->job.session);
+            count_turn(done->credentials, TurnActivity::issued);
             if (done->failure) warn(*done->failure);
             if (found == sessions.end() || !found->second.turn_pending) {
                 // The pairing ended or already continued without relay candidates.
@@ -615,9 +696,11 @@ struct RelayServer::Impl {
             const auto handle = socket::accept(listener.handle);
             if (handle == socket::invalid) break;
             const auto ip = address_prefix(socket::peer_address(handle));
-            if (ip.empty() || clients.size() >= options.max_connections) { socket::close(handle); continue; }
-            auto* admitted = ips.admit(ip, time, options.connections_per_ip, options.accepts_per_minute);
-            if (!admitted) { socket::close(handle); continue; }
+            if (ip.empty()) { socket::close(handle); continue; }
+            if (clients.size() >= options.max_connections) { activity.refused(Refusal::capacity); socket::close(handle); continue; }
+            auto why = Refusal::capacity;
+            auto* admitted = ips.admit(ip, time, options.connections_per_ip, options.accepts_per_minute, &why);
+            if (!admitted) { activity.refused(why); socket::close(handle); continue; }
             auto& budget = *admitted;
             Connection c;
             c.ip = ip; c.created = c.last_read = time;
@@ -664,8 +747,15 @@ struct RelayServer::Impl {
             if (!c.closing && paired && time >= lease_end(session->second))
                 fail(c, lease_end(session->second) >= lease_hard_end(session->second) ? lease_ended_at_maximum : lease_not_renewed);
             if (c.tls->failed() || (c.closing && time >= c.closing_at)) dead.push_back(id);
+            if (statistics && c.counted != statistics->period() && c.in_use()) { statistics->seen(c.ip); c.counted = statistics->period(); }
         }
         for (const auto id : dead) remove(id);
+        if (statistics) {
+            auto totals = rooms.totals();
+            totals.invitations = pair_totals.invitations; totals.invitations_joined = pair_totals.invitations_joined;
+            totals.signal_bytes += pair_totals.signal_bytes;
+            statistics->update(totals, in_use(), rooms.rooms(), time);
+        }
     }
 };
 RelayServer::RelayServer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -684,6 +774,7 @@ core::Result<std::unique_ptr<RelayServer>> RelayServer::listen(RelayServerOption
 void RelayServer::poll() { impl_->poll(); }
 std::uint16_t RelayServer::port() const { return impl_->listener.port; }
 std::size_t RelayServer::connections() const { return impl_->clients.size(); }
+std::size_t RelayServer::active_connections() const { return impl_->in_use(); }
 std::size_t RelayServer::sessions() const { return impl_->sessions.size(); }
 std::size_t RelayServer::rooms() const { return impl_->rooms.rooms(); }
 bool RelayServer::remove_chat_member(const std::string& room, std::uint32_t seat) {

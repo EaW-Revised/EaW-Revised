@@ -4,11 +4,29 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+
+def remove_tree(path: Path) -> None:
+    """shutil.rmtree that also removes read-only files, such as the git pack files under _deps on Windows.
+
+    The same rule as tools/offload/windows_cached_compile.py, which the public export does not carry."""
+    def writable_then_retry(function, name, error):
+        # Only a refused deletion is tried again. Anything else, such as a link in place of the tree, stays an error.
+        if function not in (os.unlink, os.rmdir):
+            raise error[1] if isinstance(error, tuple) else error
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable_then_retry)
+    else:
+        shutil.rmtree(path, onerror=writable_then_retry)
 
 
 def main() -> int:
@@ -25,7 +43,7 @@ def main() -> int:
         return 1
     binary = root / "out" / "warning-probe" / args.preset
     if binary.exists():
-        shutil.rmtree(binary)
+        remove_tree(binary)
 
     configure_command = (
         ["cmake", "-S", str(root), "-B", str(binary), "-G", "Ninja",

@@ -220,7 +220,7 @@ class GraphicalProbe(unittest.TestCase):
                 shutil.rmtree(target)
             shutil.copytree(output, target)
             (target / "godot.log").write_text(log, encoding="utf-8")
-        self.assertIsNotNone(HARNESS.engine_banner(result.stdout, HARNESS.PINNED_GODOT_IDENTITY), log)
+        self.assertIsNotNone(HARNESS.accepted_engine_banner(result.stdout), log)
         self.assertTrue(report_path.is_file(), log)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         errors, verdict = verify(report, output, label)

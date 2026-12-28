@@ -6,6 +6,7 @@
 namespace eawr::script::foc::ai {
 core::Result<void> GalacticWorld::publish_execution_routes(bool available, std::uint64_t revision,
     std::vector<GalacticExecutionRoute> routes) {
+    drop_step_memo();
     const auto invalid = [](std::string message) {
         core::Diagnostic error; error.code = std::string(authoritative::codes::invalid_request); error.message = std::move(message);
         return core::Result<void>::failure(std::move(error));
@@ -36,6 +37,7 @@ core::Result<void> GalacticWorld::publish_execution_routes(bool available, std::
 }
 core::Result<void> GalacticWorld::publish_execution_route_generations(bool available, std::uint64_t revision,
     std::map<tactical::PlayerId, std::shared_ptr<const std::vector<GalacticExecutionRoute>>> generations) {
+    drop_step_memo();
     const auto invalid = [](std::string message) {
         return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request, std::move(message)));
     };

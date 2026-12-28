@@ -1,10 +1,10 @@
 #pragma once
 
+#include "debug_draw_mesh.hpp"
 #include "eawr/platform/land_debug_overlay.hpp"
 #include "eawr/sim/tactical/land_terrain.hpp"
 
 #include <godot_cpp/classes/node3d.hpp>
-#include <godot_cpp/variant/rid.hpp>
 
 #include <cstdint>
 
@@ -19,7 +19,6 @@ class LiveSessionView;
 class LandOverlayView final {
 public:
     explicit LandOverlayView(godot::Node3D& host);
-    ~LandOverlayView();
     LandOverlayView(const LandOverlayView&) = delete;
     LandOverlayView& operator=(const LandOverlayView&) = delete;
 
@@ -28,10 +27,9 @@ public:
     // Rebuilds the line mesh from `data` (null keeps the previous lines; the same tick is not rebuilt).
     void frame(const sim::tactical::LandOverlayData* data, const sim::tactical::LandTerrain& terrain,
                const LiveSessionView& live);
-    void release();
 
 private:
-    godot::RID scenario_, shader_, material_, mesh_, instance_;
+    DebugDrawMesh mesh_;
     bool shown_{};
     std::uint64_t drawn_tick_{~std::uint64_t{0}};
 };

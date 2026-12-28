@@ -191,14 +191,17 @@ private:
     net::MessageTransport& transport_;
     bool hash_gap_{};
 };
+// The losses are judged on the simulated clock. The wall clock only ends a hang: each phase gets its own generous limit, because
+// a loaded host (or a coarse sleep) stretches every round.
+constexpr auto phase_watchdog = 60s;
 void mutual_loss_or_real_quit(unsigned workers, bool hash_gap, bool real_quit = false) {
     TestOptions options; options.build_identity = "mutual-loss-contract"; options.timeout = 10s;
     auto host = take(TestTransport::host("127.0.0.1", 0, options));
     auto client = take(TestTransport::connect("127.0.0.1", host->port(), options));
-    const auto deadline = Clock::now() + 10s;
+    auto deadline = Clock::now() + phase_watchdog;
     while (host->link(1) != net::LinkState::open || client->link(0) != net::LinkState::open) {
         (void)host->poll(); (void)client->poll();
-        expect(Clock::now() < deadline, "mutual-loss handshake deadline"); std::this_thread::sleep_for(1ms);
+        expect(Clock::now() < deadline, "mutual-loss handshake watchdog"); std::this_thread::sleep_for(1ms);
     }
     GapTransport left(*host, hash_gap), right(*client, hash_gap);
     tactical::TacticalSetup setup; setup.seed = 3794;
@@ -217,9 +220,10 @@ void mutual_loss_or_real_quit(unsigned workers, bool hash_gap, bool real_quit = 
     auto second = take(net::TacticalLockstepSession::create(setup, {}, right, executor, seats, policy, hash_gap ? &right_monitor : nullptr));
     std::array<net::TacticalLockstepSession*, 2> sessions{&first, &second};
     std::uint64_t now{};
+    deadline = Clock::now() + phase_watchdog;
     while (first.simulation().completed_tick() < 20 || second.simulation().completed_tick() < 20) {
         take(first.pump(now)); take(second.pump(now++));
-        expect(Clock::now() < deadline, "mutual-loss warmup deadline"); std::this_thread::sleep_for(1ms);
+        expect(Clock::now() < deadline, "mutual-loss warmup watchdog"); std::this_thread::sleep_for(1ms);
     }
     if (real_quit) take(first.submit({{}, tactical::QuitPayload{}}));
     else left.gap = right.gap = true;
@@ -228,6 +232,7 @@ void mutual_loss_or_real_quit(unsigned workers, bool hash_gap, bool real_quit = 
     for (unsigned peer = 0; peer < 2; ++peer)
         if (const auto& waiting = sessions[peer]->waiting_for()) wait_start[peer] = waiting->since_ms;
     std::array<bool, 2> lost{};
+    deadline = Clock::now() + phase_watchdog;
     while (!(real_quit ? first.simulation().outcome().has_value() && second.simulation().outcome().has_value() : lost[0] && lost[1])) {
         for (unsigned peer = 0; peer < 2; ++peer) if (!lost[peer]) {
             auto result = sessions[peer]->pump(now);
@@ -239,7 +244,8 @@ void mutual_loss_or_real_quit(unsigned workers, bool hash_gap, bool real_quit = 
             }
         }
         now += real_quit ? 1U : 100U;
-        expect(Clock::now() < deadline && now - gap_start < 40'000, "both loss decisions remain bounded");
+        expect(now - gap_start < 40'000, "both loss decisions remain bounded in simulated time");
+        expect(Clock::now() < deadline, "mutual-loss decision watchdog");
         std::this_thread::sleep_for(1ms);
     }
     if (real_quit) {
@@ -383,6 +389,8 @@ void long_step(LongStep kind) {
         expect(second.waiting_for().has_value(), "the client is waiting on the blocked host");
         const auto since = second.waiting_for()->since_ms;
         expect(muted + 28'000 - since > 30'000, "without notices this wait would already have expired");
+        // In steps below own_stall_ms: one long jump would be the client's own standstill, which restarts its wait (#4263).
+        for (auto at = drained + 2'000; at < muted + 28'000; at += 2'000) static_cast<void>(take(pump_client(at)));
         static_cast<void>(take(pump_client(muted + 28'000)));
         const auto late = pump_client(drained + 30'000);
         expect(!late && late.error().code == net::session_errors::stalled, "a dead peer times out 30 s after its last notice");

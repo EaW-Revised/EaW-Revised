@@ -160,10 +160,27 @@ GalacticAiRecordedBill decode_bill(Reader& in) {
 }
 } // namespace
 
-void GalacticAiLaneInbox::encode(std::vector<std::uint8_t>& bytes) const {
-    if (entries_.empty() && applied_types_.empty()) return;
+void GalacticAiLaneInbox::hold_restored_refusals() {
+    script::foc::galactic_ai_sim_trip();
+    std::vector<Entry> queued;
+    for (auto& entry : entries_) {
+        if (auto* refusal = std::get_if<Refusal>(&entry)) held_.push_back(std::move(*refusal));
+        else queued.push_back(std::move(entry));
+    }
+    entries_ = std::move(queued); ++generation_;
+}
+void GalacticAiLaneInbox::encode(std::vector<std::uint8_t>& bytes) const { encode_with(bytes, true); }
+void GalacticAiLaneInbox::encode_hashed(std::vector<std::uint8_t>& bytes) const { encode_with(bytes, false); }
+void GalacticAiLaneInbox::encode_with(std::vector<std::uint8_t>& bytes, const bool with_held) const {
+    const auto held = with_held ? std::span<const Refusal>(held_) : std::span<const Refusal>{};
+    if (entries_.empty() && held.empty() && applied_types_.empty()) return;
     put(bytes, block_tag.size()); bytes.insert(bytes.end(), block_tag.begin(), block_tag.end());
-    put(bytes, block_version); put(bytes, entries_.size());
+    put(bytes, block_version); put(bytes, entries_.size() + held.size());
+    const auto put_refusal = [&bytes](const Refusal& refusal) {
+        put(bytes, static_cast<std::uint64_t>(Kind::refusal)); put(bytes, static_cast<std::uint64_t>(refusal.kind));
+        put(bytes, refusal.player); put(bytes, refusal.id);
+        put(bytes, refusal.requests.size()); for (const auto request : refusal.requests) put(bytes, request);
+    };
     for (const auto& entry : entries_) {
         if (const auto* battle = std::get_if<GalacticAiBattleFacts>(&entry)) {
             put(bytes, static_cast<std::uint64_t>(Kind::battle)); encode_battle(bytes, *battle); continue;
@@ -174,12 +191,7 @@ void GalacticAiLaneInbox::encode(std::vector<std::uint8_t>& bytes) const {
         if (const auto* bill = std::get_if<GalacticAiRecordedBill>(&entry)) {
             put(bytes, static_cast<std::uint64_t>(Kind::bill)); encode_bill(bytes, *bill); continue;
         }
-        if (const auto* refusal = std::get_if<ga::refusal::Consequence>(&entry)) {
-            put(bytes, static_cast<std::uint64_t>(Kind::refusal)); put(bytes, static_cast<std::uint64_t>(refusal->kind));
-            put(bytes, refusal->player); put(bytes, refusal->id);
-            put(bytes, refusal->requests.size()); for (const auto request : refusal->requests) put(bytes, request);
-            continue;
-        }
+        if (const auto* refusal = std::get_if<Refusal>(&entry)) { put_refusal(*refusal); continue; }
         if (const auto* change = std::get_if<GalacticAiTypeSwitch>(&entry)) {
             put(bytes, static_cast<std::uint64_t>(Kind::type_switch)); put(bytes, change->player);
             put(bytes, change->type.size()); bytes.insert(bytes.end(), change->type.begin(), change->type.end()); continue;
@@ -205,6 +217,7 @@ void GalacticAiLaneInbox::encode(std::vector<std::uint8_t>& bytes) const {
             for (const auto& [actor, facts] : changes.facts) ga::encode_freestore_facts(bytes, actor, facts);
         }
     }
+    for (const auto& refusal : held) put_refusal(refusal);
     put(bytes, applied_types_.size());
     for (const auto& [player, type] : applied_types_) {
         put(bytes, player); put(bytes, type.size()); bytes.insert(bytes.end(), type.begin(), type.end());
@@ -219,7 +232,7 @@ core::Result<std::size_t> GalacticAiLaneInbox::restore_prefix(std::span<const st
         Reader probe{bytes};
         const bool ours = probe.word() == block_tag.size() && !probe.bad && bytes.size() - probe.at >= block_tag.size()
             && std::equal(block_tag.begin(), block_tag.end(), bytes.begin() + static_cast<std::ptrdiff_t>(probe.at));
-        if (!ours) { entries_.clear(); applied_types_.clear(); ++generation_; return core::Result<std::size_t>::success(0); }
+        if (!ours) { entries_.clear(); held_.clear(); applied_types_.clear(); ++generation_; return core::Result<std::size_t>::success(0); }
     }
     {
         Reader in{bytes};
@@ -308,7 +321,7 @@ core::Result<std::size_t> GalacticAiLaneInbox::restore_prefix(std::span<const st
         if (in.bad || (staged.empty() && applied.empty())) return fail<std::size_t>("entry framing is invalid");
         used = in.at;
     }
-    entries_ = std::move(staged); applied_types_ = std::move(applied); ++generation_;
+    entries_ = std::move(staged); held_.clear(); applied_types_ = std::move(applied); ++generation_;
     return core::Result<std::size_t>::success(used);
 }
 core::Result<void> GalacticAiLaneInbox::restore(std::span<const std::uint8_t> bytes) {
@@ -371,11 +384,13 @@ void put_global_writes(std::vector<std::uint8_t>& bytes, const std::vector<Galac
     }
 }
 bool read_global_writes(Reader& in, std::vector<GalacticStoryGlobals::Write>& writes) {
-    const auto count = in.count(24);
+    // The shortest row is a deletion of the empty key: a key length and the presence flag. Any string is a key (L-55), and a
+    // deletion is written for a key of any length, so the block alone bounds a key here; the merge applies the quotas.
+    const auto count = in.count(16);
     for (std::uint64_t i = 0; i < count && !in.bad; ++i) {
-        auto key = read_text(in, ga::native_state_max_text_bytes);
+        auto key = read_text(in, std::numeric_limits<std::size_t>::max());
         const auto present = in.word();
-        if (present > 1 || key.empty()) in.bad = true;
+        if (present > 1) in.bad = true;
         std::optional<GalacticStoryGlobals::Scalar> value;
         if (present == 1) value = read_scalar(in);
         writes.emplace_back(std::move(key), std::move(value));
@@ -799,7 +814,7 @@ core::Result<std::size_t> GalacticStoryGlobals::restore_prefix(std::span<const s
     for (std::uint64_t i = 0; i < count && !in.bad; ++i) {
         auto key = read_text(in, ga::native_state_max_text_bytes);
         auto scalar = read_scalar(in);
-        if (key.empty() || (!staged.empty() && key <= staged.rbegin()->first)) in.bad = true;
+        if (!staged.empty() && key <= staged.rbegin()->first) in.bad = true;
         staged.emplace_hint(staged.end(), std::move(key), std::move(scalar));
     }
     if (in.bad) return fail_globals("framing is invalid");

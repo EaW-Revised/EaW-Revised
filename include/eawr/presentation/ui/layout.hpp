@@ -120,6 +120,10 @@ struct ShellPlacement {
 [[nodiscard]] PixelRect shell_to_screen(const data::ui::ReferenceRect& rect, const ShellPlacement& shell,
                                         ReferencePoint shell_offset = {}) noexcept;
 
+// WSU-60: where a command-bar quad with `Pixel_Align` starts: its left edge floored and its top edge ceiled to whole
+// screen pixels, the scaled extent kept.
+[[nodiscard]] PixelRect pixel_aligned(const PixelRect& quad) noexcept;
+
 // GHUD-S63: a command-bar text sits on its bone origin plus its authored `Text_Offset` (shell units, y up). `x` is
 // that point's screen x; `y_shift` is the screen-pixel move (y down) the offset's y adds to a baseline placed from
 // the bone origin, so a positive authored y raises the text.

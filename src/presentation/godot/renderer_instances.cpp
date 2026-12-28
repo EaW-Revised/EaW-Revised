@@ -1,4 +1,6 @@
 #include "renderer_internal.hpp"
+#include "sort_box.hpp"
+#include "bone_placement.hpp"
 #include "eawr/presentation/skin_pose.hpp"
 #include "eawr/core/json_text.hpp"
 
@@ -7,6 +9,8 @@
 #include <limits>
 #include <new>
 #include <set>
+
+#include <godot_cpp/variant/callable_method_pointer.hpp>
 
 namespace eawr::presentation::godot_backend {
 
@@ -127,6 +131,7 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
             const auto& resource = impl_->resources_.at(proxy.asset);
             impl_->note_billboard_candidate(proxy.entity, proxy.asset);
             rendering->instance_set_base(instance.rid, resource.mesh);
+            impl_->note_bounds(instance, resource);
             rendering->instance_set_scenario(instance.rid, impl_->scenario_);
             rendering->instance_set_visible(instance.rid, false);
             instance.visible = false;
@@ -195,13 +200,31 @@ void GodotRenderer::Impl::prepare_shared_idle_surface(const std::uint64_t group,
 bool GodotRenderer::Impl::skeleton_free_piece(const sim::AssetId asset, const Resource& resource) const {
     return resource.skinned && resource.rigid_bone >= 0 && resource.bone_count > 0
         && static_cast<std::size_t>(resource.rigid_bone) < resource.bone_count && resource.billboard_modes.empty()
-        && !batch_translated_asset(asset);
+        && (!batch_translated_asset(asset) || translated_takes_bone(asset));
+}
+
+void GodotRenderer::Impl::give_skeleton(RenderingServer& rendering, Instance& instance, const std::vector<animation::Matrix>& palette) {
+    instance.skeleton = rendering.skeleton_create();
+    rendering.skeleton_allocate_data(instance.skeleton, static_cast<std::int32_t>(palette.size()), false);
+    for (std::size_t bone = 0; bone < palette.size(); ++bone)
+        rendering.skeleton_bone_set_transform(instance.skeleton, static_cast<std::int32_t>(bone), transform_from(palette[bone]));
+    rendering.instance_attach_skeleton(instance.rid, instance.skeleton);
+    instance.rigid_bone = -1;
+    instance.bone_transform = Transform3D();
+    // A group writes the place of a member that leaves it, and a posed piece leaves in this submit.
+    if (!instance.batch_group) send_place(rendering, instance);
 }
 
 void GodotRenderer::Impl::release_instance_skeleton(RenderingServer* rendering, Instance& instance) {
     if (instance.shared_idle_skeleton) instance.shared_idle_skeleton.reset();
     else if (rendering && instance.skeleton.is_valid()) rendering->free_rid(instance.skeleton);
     instance.skeleton = {};
+}
+
+void GodotRenderer::Impl::retire_replaced_skeleton(RenderingServer& rendering, Instance& instance) {
+    // The replacement may attach none (an unskinned or rigid asset), so the instance must let go before the free.
+    rendering.instance_attach_skeleton(instance.rid, RID());
+    release_instance_skeleton(&rendering, instance);
 }
 
 void GodotRenderer::Impl::detach_shared_idle(RenderingServer& rendering, Instance& instance) {
@@ -239,6 +262,8 @@ void GodotRenderer::Impl::copy_instance_pose(const sim::EntityId source, const s
                 detach_shared_idle(*rendering, instance->second);
                 static_cast<void>(apply_skin_pose(*rendering, instance->second, saved, {}, nullptr,
                     render_categories::enabled ? &skin_census_ : nullptr, 1));
+                if (const auto resource = resources_.find(saved.asset_id); translation_ && resource != resources_.end())
+                    follow_pose(target, resource->second);
             }
         }
     }
@@ -280,7 +305,9 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
     clear_occlusion_silhouette(entity_id);
     holograms_.erase(entity_id);
     opacities_.erase(entity_id);
+    fading_objects_.forget(entity_id);
     distance_fades_.erase(entity_id);
+    sort_places_.erase(entity_id);
 }
 
 void GodotRenderer::Impl::set_render_category(const sim::EntityId entity_id, const render_categories::Role role) {
@@ -403,7 +430,7 @@ void GodotRenderer::Impl::write_churn_census(std::ostream& output) const {
                 if (recipe.surface()) output << ",\"source_mesh\":" << recipe.surface()->mesh
                     << ",\"source_submesh\":" << recipe.surface()->submesh;
             }
-            output << ",\"program\":" << core::json_quote(r.description.program)
+            output << ",\"program\":" << core::json_quote(r.description.program_text())
                 << ",\"technique\":" << core::json_quote(r.description.technique)
                 << ",\"pass_name\":" << core::json_quote(r.description.pass_name)
                 << ",\"pass\":" << static_cast<unsigned>(r.pass)
@@ -519,11 +546,13 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose(const sim::EntityId entit
             note_idle_unbound(instance, IdleDisturbance::other_bind);
             note_idle_unposed(pending, IdleDisturbance::other_bind);
             if (!applied) return failure(diagnostic_codes::invalid_skin_pose, "Godot skeleton palette binding failed");
+            if (changed && translation_) follow_pose(entity_id, resource);
             return core::Result<void>::success();
         }
     }
     auto result = bind_skin_pose_body(entity_id, asset_id, resource, std::move(prepared), shared_idle_group);
     track_idle_binding(entity_id, asset_id, resource, shared_idle_group, static_cast<bool>(result));
+    if (result && translation_) follow_pose(entity_id, resource);
     return result;
 }
 
@@ -595,8 +624,8 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
                 && std::any_of(skin_changes_.begin(), skin_changes_.end(),
                     [](const std::uint8_t changed) { return changed != 0; });
         }
-        pending.asset_id = asset_id;
-        pending.prepared = prepared;
+        const auto previous_asset = std::exchange(pending.asset_id, asset_id);
+        auto previous_prepared = std::exchange(pending.prepared, prepared);
         auto shared = shared_idle_batch_.find(prepared.get());
         const bool first = shared == shared_idle_batch_.end();
         if (first) {
@@ -618,6 +647,9 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
                     render_categories::enabled ? &skin_census_ : nullptr, 0)) {
                 // The batch map must not point at a group whose palette was not written.
                 shared_idle_batch_.erase(shared);
+                // Nor may the retained pose claim a palette that was never shown.
+                pending.asset_id = previous_asset;
+                pending.prepared = std::move(previous_prepared);
                 return failure(diagnostic_codes::invalid_skin_pose, "shared idle skeleton binding failed");
             }
             if (group.palette.size() != prepared->palette.size()) group.palette.resize(prepared->palette.size());
@@ -785,8 +817,6 @@ void GodotRenderer::Impl::apply_beacon_style(RenderingServer& rendering, const s
 // Both passes sort by priority, so every unit's mark pass runs before any silhouette is drawn. Units that carry a
 // silhouette therefore do not hide one another's silhouettes (the retail model marks them non-occluding, OS-07).
 namespace {
-constexpr int silhouette_mark_priority = -3;
-constexpr int silhouette_draw_priority = -2;
 constexpr const char* silhouette_mark_code =
     "shader_type spatial; render_mode unshaded, depth_draw_never, cull_back, blend_mix; "
     "stencil_mode write, compare_always, 64; "
@@ -948,7 +978,82 @@ void GodotRenderer::Impl::set_unit_opacity(const sim::EntityId entity_id, const 
     const auto instance = instances_.find(entity_id);
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (instance != instances_.end() && rendering) apply_unit_opacity(*rendering, entity_id, instance->second);
+    if (alpha > 0.0F && !opaque) fading_part_returned(entity_id);
     batch_mark(entity_id);
+}
+
+void GodotRenderer::Impl::set_object_opacity(const std::span<const sim::EntityId> parts, const float alpha) {
+    if (parts.empty()) return;
+    for (const auto entity : parts) set_unit_opacity(entity, alpha);
+    fading_objects_.set(parts, alpha);
+    follow_fading_objects();
+}
+
+void GodotRenderer::Impl::order_fading_objects() {
+    auto* rendering = RenderingServer::get_singleton();
+    if (!rendering) return;
+    const auto numbers = [](const Vector3& value) { return std::array<float, 3>{static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)}; };
+    const auto eye = numbers(view_transform_.origin);
+    fading_objects_.order<Instance*>(
+        [&](const sim::EntityId entity) -> std::optional<detail::FadingObjects::Drawn<Instance*>> {
+            const auto found = instances_.find(entity);
+            if (found == instances_.end() || !found->second.visible || found->second.opacity <= 0.0F || found->second.opacity >= 1.0F) return {};
+            const auto resource = resources_.find(found->second.asset_id);
+            const bool solid = resource != resources_.end()
+                && (resource->second.second || resource->second.description.pass != RenderPass::transparent);
+            return {{detail::fade_part_depth(eye, numbers(world_transform(found->second).origin)), solid, &found->second}};
+        },
+        [&](Instance* const part, const std::optional<float> offset) {
+            if (offset == part->fade_offset) return;
+            part->fade_offset = offset;
+            rendering->instance_set_pivot_data(part->rid, offset.value_or(part->sort_offset), !offset);
+        });
+    follow_fading_objects();
+}
+
+void GodotRenderer::Impl::fading_part_returned(const sim::EntityId entity) {
+    fading_objects_.returned(entity);
+    follow_fading_objects();
+}
+
+void GodotRenderer::Impl::order_fading_thunk(const std::int64_t address) { reinterpret_cast<Impl*>(address)->order_fading_objects(); }
+
+void GodotRenderer::Impl::follow_fading_objects() {
+    auto* rendering = RenderingServer::get_singleton();
+    if (!rendering || following_fades_ == !fading_objects_.idle()) return;
+    following_fades_ = !following_fades_;
+    const auto order = callable_mp_static(&Impl::order_fading_thunk).bind(reinterpret_cast<std::int64_t>(this));
+    if (following_fades_) rendering->connect("frame_pre_draw", order);
+    else rendering->disconnect("frame_pre_draw", order);
+}
+
+// What the engine draws before or after all other see-through objects is not one of them, such as the grass of S-42.
+bool GodotRenderer::Impl::sorted_by_distance(const Resource& resource) const noexcept {
+    return resource.description.pass == RenderPass::transparent
+        && resource.priority.value_or(render_pass_priority(RenderPass::transparent)) == render_pass_priority(RenderPass::transparent);
+}
+
+void GodotRenderer::Impl::set_sort_place(const sim::EntityId entity_id, const std::array<float, 3>& middle, const std::uint32_t number) {
+    sort_places_.insert_or_assign(entity_id, std::pair{Vector3(middle[0], middle[1], middle[2]), static_cast<float>(number) * sort_box::step});
+    const auto instance = instances_.find(entity_id);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (instance == instances_.end() || !rendering) return;
+    const auto resource = resources_.find(instance->second.asset_id);
+    if (resource == resources_.end()) return;
+    note_sort_place(*rendering, entity_id, instance->second, resource->second);
+    send_place(*rendering, instance->second);
+}
+
+// The box itself goes with the place of the object (send_engine_box).
+void GodotRenderer::Impl::note_sort_place(
+    RenderingServer& rendering, const sim::EntityId entity_id, Instance& instance, const Resource& resource) const {
+    const auto place = sort_places_.find(entity_id);
+    const bool sorted = place != sort_places_.end() && sorted_by_distance(resource);
+    const float offset = sorted ? place->second.second : 0.0F;
+    instance.sort_middle = sorted ? std::optional(place->second.first) : std::nullopt;
+    if (offset == instance.sort_offset) return;
+    instance.sort_offset = offset;
+    if (!instance.fade_offset) rendering.instance_set_pivot_data(instance.rid, offset, true);
 }
 
 void GodotRenderer::Impl::set_distance_fade(const sim::EntityId entity_id, const float fade) {
@@ -960,6 +1065,7 @@ void GodotRenderer::Impl::set_distance_fade(const sim::EntityId entity_id, const
     const auto instance = instances_.find(entity_id);
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (instance != instances_.end() && rendering) apply_distance_fade(*rendering, entity_id, instance->second);
+    if (translation_ && instance != instances_.end() && batch_translated_asset(instance->second.asset_id)) batch_mark(entity_id);
 }
 
 GodotRenderer::UploadedInstanceParameters GodotRenderer::Impl::uploaded_instance_parameters(const sim::EntityId entity_id) const {
@@ -985,11 +1091,23 @@ void GodotRenderer::Impl::apply_distance_fade(
 }
 
 void GodotRenderer::Impl::apply_unit_opacity(
-    RenderingServer& rendering, const sim::EntityId entity_id, const Instance& instance) const {
+    RenderingServer& rendering, const sim::EntityId entity_id, Instance& instance) const {
     const auto opacity = opacities_.find(entity_id);
     const float alpha = opacity == opacities_.end() ? 1.0F : opacity->second;
     const float clamped = std::clamp(alpha, 0.0F, 1.0F);
-    rendering.instance_geometry_set_transparency(instance.rid, 1.0F - clamped);
+    // SAC-33: a translated effect takes the fade as its light scale's alpha and does with it what its file says. The engine's own
+    // transparency on top would count it twice.
+    const bool translated = batch_translated_asset(instance.asset_id);
+    const auto resource = resources_.find(instance.asset_id);
+    const bool solid = translated || (resource != resources_.end() && legacy::keeps_strength(resource->second.description));
+    instance.opacity = clamped;
+    instance.faded_out = clamped <= 0.0F;
+    if (clamped >= 1.0F && instance.fade_offset) {
+        rendering.instance_set_pivot_data(instance.rid, instance.sort_offset, true);
+        instance.fade_offset.reset();
+    }
+    apply_visibility(rendering, instance, instance.visible);
+    rendering.instance_geometry_set_transparency(instance.rid, solid ? 0.0F : 1.0F - clamped);
     rendering.instance_geometry_set_shader_parameter(instance.rid, StringName("eawr_unit_opacity"), clamped);
     // Geometry transparency does not attenuate a shadow. Suppress the opaque
     // silhouette while fading, then restore this asset's original policy.
@@ -1009,6 +1127,8 @@ core::Result<void> GodotRenderer::Impl::set_material_priority(const sim::AssetId
     if (priority < -128 || priority > 127) return failure(diagnostic_codes::invalid_material, "material priority exceeds the renderer range");
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return failure(diagnostic_codes::backend_unavailable, "RenderingServer is unavailable");
+    if (!separate_hull(*rendering, asset_id, resource->second))
+        return failure(diagnostic_codes::upload_failed, "could not copy the translated material pair");
     resource->second.priority = priority;
     rendering->material_set_render_priority(resource->second.material, priority);
     const auto consumer = fog_consumers_.find(asset_id);
@@ -1031,9 +1151,10 @@ void GodotRenderer::Impl::clear_skin_pose(const sim::EntityId entity_id) {
     if (instance != instances_.end() && rendering && instance->second.rigid_bone >= 0) {
         // Skeleton-free piece: the bone returns to rest and the instance to its object transform.
         instance->second.bone_transform = Transform3D();
-        if (!instance->second.batch_group)
-            rendering->instance_set_transform(instance->second.rid, world_transform(instance->second));
+        if (!instance->second.batch_group) send_place(*rendering, instance->second);
         else batch_write_transform(entity_id, instance->second);
+        if (const auto rested = resources_.find(instance->second.asset_id); translation_ && rested != resources_.end())
+            follow_pose(entity_id, rested->second);
         return;
     }
     if (instance == instances_.end() || !rendering || !instance->second.skeleton.is_valid()) return;
@@ -1076,6 +1197,8 @@ core::Result<void> GodotRenderer::Impl::set_material_scalar(const sim::AssetId a
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return failure(diagnostic_codes::backend_unavailable, "RenderingServer is unavailable");
     // The stored description configures a later fog variant, so it follows.
+    if (!separate_hull(*rendering, asset_id, resource->second))
+        return failure(diagnostic_codes::upload_failed, "could not copy the translated material pair");
     bound->value = value;
     const StringName name(bound->name.c_str());
     rendering->material_set_param(resource->second.material, name, value);
@@ -1102,6 +1225,8 @@ core::Result<void> GodotRenderer::Impl::set_material_vector3(const sim::AssetId 
     }
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) return failure(diagnostic_codes::backend_unavailable, "RenderingServer is unavailable");
+    if (!separate_hull(*rendering, asset_id, resource->second))
+        return failure(diagnostic_codes::upload_failed, "could not copy the translated material pair");
     bound->value = assets::Vec3f{value[0], value[1], value[2]};
     const StringName name(bound->name.c_str());
     const Vector3 vector(value[0], value[1], value[2]);
@@ -1200,7 +1325,7 @@ void GodotRenderer::Impl::set_instance_visible(const sim::EntityId entity, const
     const auto instance = instances_.find(entity);
     if (!rendering || instance == instances_.end() || instance->second.visible == visible) return;
     if (visible && instance->second.reserved_proxy) presence_.activate(instance->second.placement);
-    apply_visibility(*rendering, instance->second, visible);
+    request_visibility(*rendering, entity, instance->second, visible);
     batch_mark(entity);
 }
 
@@ -1554,6 +1679,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     // GM-04: once frames are drawn the device's counter is live; a battle that loaded over
     // budget steps its textures down here (measured every few frames, see the budget).
     enforce_texture_budget(*rendering);
+    if (!preparing_.empty()) service_second_materials(*rendering);
     // #888: only what changed reaches Godot. The pass order is kept while the
     // snapshot's (entity, asset) sequence and the uploads are unchanged, and a
     // piece is sent only when its fixed transform differs from the one it last
@@ -1561,6 +1687,18 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     // those pieces only.
     const std::span<const sim::RenderInstance> instances = snapshot->instances();
     if (residency_.active()) reconcile_residency(*rendering, instances);
+    const auto submit_fog = [&] {
+        const auto start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
+        // Keep the immutable set for a team switch without a new snapshot.
+        fog_->grids = snapshot->fog_grids();
+        fog_->submitted_tick = snapshot->completed_tick();
+        apply_fog();
+        if (measure_submit_) submit_timings_.fog_ms = elapsed(start);
+    };
+    // SAC-29. A rejected grid can leave the previous texture bound. Let
+    // the cache decide first, then evaluate the translated UV registers.
+    const bool early_fog = fog_ && translation_;
+    if (early_fog) submit_fog();
     ++work_.submits;
     work_.pieces += instances.size();
     // This is the project-owned submission dependency. It combines with
@@ -1593,6 +1731,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     billboard_applied_generation_ = billboard_generation_;
     presence_.begin(++submit_serial_);
     missing_waits_.begin();
+    stream_drawn_.clear();
     const auto category_frame = render_categories::enabled
         ? static_cast<std::uint64_t>(Engine::get_singleton()->get_process_frames()) : 0;
     const auto instances_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
@@ -1636,6 +1775,8 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             instance = instance_lookup_.remember(created);
             note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.created_casts = !non_casting_.contains(source.asset_id);
+            note_bounds(instance->second, *resource);
+            note_sort_place(*rendering, source.entity_id, instance->second, *resource);
             if (render_categories::enabled) {
                 const auto role = category_roles_.find(source.entity_id);
                 instance->second.category_role = role == category_roles_.end() ? render_categories::Role::unknown : role->second;
@@ -1652,6 +1793,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                     StringName("eawr_tread_offset"), Vector2(track->second[0], track->second[1]));
             if (opacities_.contains(source.entity_id)) {
                 apply_unit_opacity(*rendering, source.entity_id, instance->second);
+                fading_part_returned(source.entity_id);
             }
             if (distance_fades_.contains(source.entity_id)) apply_distance_fade(*rendering, source.entity_id, instance->second);
             apply_unit_colorization(*rendering, source.entity_id, instance->second);
@@ -1663,13 +1805,27 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             note_idle_unbound(instance->second, IdleDisturbance::replaced);
             if (instance->second.skeleton.is_valid()) {
                 render_churn::record(render_churn::owner(instance->second.category_role, true), render_churn::Event::freed);
-                release_instance_skeleton(rendering, instance->second);
+                retire_replaced_skeleton(*rendering, instance->second);
             }
             rendering->instance_set_base(instance->second.rid, resource->mesh);
             instance->second.asset_id = source.asset_id;
+            instance->second.translated_values.reset();
+            instance->second.translated_groupable = false;
+            if (instance->second.translation_failed) {
+                instance->second.translation_failed = false;
+                apply_visibility(*rendering, instance->second, instance->second.visible);
+            }
+            if (instance->second.second_material.is_valid()) { // of the asset it had
+                rendering->instance_geometry_set_material_override(instance->second.rid, RID());
+                instance->second.second_material = RID();
+            }
+            // Our own and a translated effect take the fade in different ways.
+            if (instance->second.opacity < 1.0F) apply_unit_opacity(*rendering, source.entity_id, instance->second);
             instance->second.rigid_bone = -1;
             note_billboard_candidate(source.entity_id, source.asset_id);
             instance->second.bone_transform = Transform3D();
+            note_bounds(instance->second, *resource);
+            note_sort_place(*rendering, source.entity_id, instance->second, *resource);
             const auto pending = skin_poses_.find(source.entity_id);
             // A replacement no longer has the reservation's projectile recipe.
             bind_instance_skin(*rendering, instance->second, *resource,
@@ -1678,8 +1834,9 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             batch_mark(source.entity_id);
         }
         presence_.retain(instance->second.placement);
+        if (resource->stream_pending) stream_drawn_.push_back(instance);
         if (instance->second.reserved_proxy && !instance->second.visible) {
-            apply_visibility(*rendering, instance->second, true);
+            request_visibility(*rendering, source.entity_id, instance->second, true);
             batch_mark(source.entity_id);
         }
         const bool rebound = transition != detail::InstanceTransition::retain;
@@ -1694,11 +1851,10 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             // A batched piece's hidden instance is resynced when it leaves its group.
             if (instance->second.batch_group) batch_write_transform(source.entity_id, instance->second);
             else if (fine_submit_) {
-                const auto transform = world_transform(instance->second);
                 const auto transform_start = SubmitClock::now();
-                rendering->instance_set_transform(instance->second.rid, transform);
+                send_place(*rendering, instance->second);
                 submit_timings_.transform_calls_ms += elapsed(transform_start);
-            } else rendering->instance_set_transform(instance->second.rid, world_transform(instance->second));
+            } else send_place(*rendering, instance->second);
             ++work_.transforms_sent;
         }
         if (!resource->billboard_modes.empty() && (moved || billboard_light_changed)) {
@@ -1718,10 +1874,11 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                     && (opacity == opacities_.end() || opacity->second >= 1.0F);
             }
         }
-        if (translation_) update_translation(*rendering, source.entity_id, instance->second, *resource);
+        if (translation_) update_translation(*rendering, source.entity_id, instance->second, *resource, moved);
     }
     if (measure_submit_) submit_timings_.instances_ms = elapsed(instances_start);
     const auto tail_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
+    if (translation_) translated_frame_ = Engine::get_singleton()->get_process_frames();
     missing_waits_.end();
     // Every live instance this snapshot carried is stamped; only when some
     // were not does the scan for the ones that left run.
@@ -1729,7 +1886,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     presence_.sweep(instances_, [&](const InstanceMap::iterator current) {
         if (current->second.reserved_proxy) {
             if (current->second.visible) {
-                apply_visibility(*rendering, current->second, false);
+                request_visibility(*rendering, current->first, current->second, false);
                 // A batched proxy draws through its group slot: leave the group in this submit's batch update.
                 batch_mark(current->first);
             }
@@ -1746,19 +1903,9 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     stream_service(*rendering, snapshot->completed_tick());
     if (measure_submit_) submit_timings_.batch_ms = elapsed(batch_start);
     if (render_categories::ablation != "off") update_diagnostic_instances(*rendering);
-    const auto fog_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
-    if (fog_) {
-        // Only the immutable grid set is kept (for a team switch without a
-        // new snapshot); camera, transform and tick changes with identical
-        // grids reach the cache as `unchanged` and upload nothing.
-        fog_->grids = snapshot->fog_grids();
-        fog_->submitted_tick = snapshot->completed_tick();
-        apply_fog();
-    }
-    if (measure_submit_) {
-        submit_timings_.fog_ms = elapsed(fog_start);
-        submit_timings_.tail_ms = elapsed(tail_start);
-    }
+    if (fog_ && !early_fog) submit_fog();
+    if (pipeline_trace_) trace_submitted_materials(snapshot->completed_tick());
+    if (measure_submit_) submit_timings_.tail_ms = elapsed(tail_start) + (early_fog ? submit_timings_.fog_ms : 0.0);
     // The shared_ptr dies here. The backend never stores a mutable simulation
     // object or a snapshot beyond this submission boundary.
 }
@@ -1790,6 +1937,7 @@ GodotRenderer::Impl::InstanceMap::iterator GodotRenderer::Impl::remove_instance(
     // An erase followed by an insertion could preserve size while replacing a missed ID.
     idle_misses_.clear();
     presence_.erase(instance->second.placement);
+    parked_.forget(instance->second);
     return instance_lookup_.erase(instances_, instance);
 }
 
@@ -1809,12 +1957,17 @@ GodotRenderer::Impl::InstanceMap::iterator GodotRenderer::Impl::remove_instance(
             ++census->rigid_binds[path];
             if (write) ++census->rigid_writes[path];
         }
+        // SAC-38 holds for a bone that turns and shifts. One that scales, mirrors or hides its piece poses the vertices again.
+        if (write && !detail::turns_and_shifts(palette[bone]) && batch_translated_asset(instance.asset_id)) {
+            give_skeleton(rendering, instance, palette);
+            return instance.skeleton.is_valid();
+        }
         if (write) {
             instance.bone_transform = transform;
             // A batched member's engine instance is hidden and its slot holds object x bone; leaving the group resyncs the
             // engine transform.
             if (instance.batch_group) batch_write_transform(0, instance);
-            else rendering.instance_set_transform(instance.rid, world_transform(instance));
+            else send_place(rendering, instance);
         }
         return true;
     }

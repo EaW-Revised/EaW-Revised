@@ -15,6 +15,7 @@ using J = steam::JsonValue;
 using steam::json_quote;
 constexpr std::string_view magic = "EAWR-FILES\n";
 constexpr std::size_t record_limit = 1024 * 1024; // A row must also fit the service's line framing.
+constexpr std::size_t merged_limit = 64 * 1024 * 1024; // The text of a patched copy.
 
 std::string lower(std::string text) {
     for (auto& c : text) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
@@ -44,15 +45,15 @@ std::optional<std::uint64_t> number(std::istream& input) {
     }
     return value;
 }
-bool text(std::ostream& output, const std::string& value) {
-    if (value.size() > record_limit) return false;
+bool text(std::ostream& output, const std::string& value, const std::size_t limit = record_limit) {
+    if (value.size() > limit) return false;
     number(output, value.size());
     output.write(value.data(), static_cast<std::streamsize>(value.size()));
     return static_cast<bool>(output);
 }
-std::optional<std::string> text(std::istream& input) {
+std::optional<std::string> text(std::istream& input, const std::size_t limit = record_limit) {
     const auto size = number(input);
-    if (!size || *size > record_limit) return {};
+    if (!size || *size > limit) return {};
     std::string value(static_cast<std::size_t>(*size), '\0');
     input.read(value.data(), static_cast<std::streamsize>(value.size()));
     if (!input) return {};
@@ -83,7 +84,14 @@ std::string cache_row_json(const FileRow& row) {
     };
     copies("candidates", row.candidates);
     copies("unmounted", row.unmounted);
-    return out + '}';
+    if (row.patched.empty()) return out + '}';
+    out += ",\"patched\":[";
+    for (const auto& patched : row.patched) {
+        if (out.back() != '[') out += ',';
+        out += "{\"base\":" + std::to_string(patched.base) + ",\"copy\":" + cache_copy_json(patched.copy)
+            + ",\"features\":" + file_patches_json(patched.features) + '}';
+    }
+    return out + "]}";
 }
 std::optional<FileCandidate> parse_copy(const J& entry, const std::set<std::string>& layers, std::size_t containers,
                                         bool unmounted) {
@@ -95,7 +103,7 @@ std::optional<FileCandidate> parse_copy(const J& entry, const std::set<std::stri
     const auto container = count(entry.member("container"));
     const auto offset = count(entry.member("offset"));
     const auto* sha = entry.member("sha256");
-    if (!layer || !layers.contains(*layer) || !origin || (*origin != "loose" && *origin != "archive") || !source || !name
+    if (!layer || !layers.contains(*layer) || !origin || (*origin != "loose" && *origin != "archive" && *origin != "patched") || !source || !name
         || !size || !container || *container > containers || !offset || !sha) return {};
     FileCandidate candidate{*layer, *origin, *source, *size, {}};
     candidate.name = *name;
@@ -114,6 +122,41 @@ std::optional<FileCandidate> parse_copy(const J& entry, const std::set<std::stri
     }
     return candidate;
 }
+std::optional<std::vector<FilePatch>> parse_patches(const J* list) {
+    if (!list || list->kind != J::Kind::array || list->array.empty()) return {};
+    std::vector<FilePatch> patches;
+    for (const auto& entry : list->array) {
+        const auto* feature = entry.string_member("feature");
+        const auto changes = count(entry.member("changes"));
+        const auto* edits = entry.member("edits");
+        if (!feature || !changes || !edits || edits->kind != J::Kind::array || edits->array.size() > *changes) return {};
+        FilePatch patch{*feature, *changes, {}};
+        for (const auto& one : edits->array) {
+            const auto* action = one.string_member("action");
+            const auto* place = one.string_member("place");
+            const auto* before = one.string_member("before");
+            const auto* after = one.string_member("after");
+            const auto* replaces = one.member("replaces");
+            if (!action || !place || !before || !after || !replaces) return {};
+            FileEdit edit{*action, *place, *before, *after, {}};
+            const auto take = [&](const J& from, const std::string* value) {
+                const auto* layer = from.string_member("layer");
+                const auto* name = from.string_member("feature");
+                if (!layer || !name || layer->empty() || !value) return false;
+                edit.replaces.push_back({*layer, *name, *value});
+                return true;
+            };
+            if (replaces->kind != J::Kind::null && !take(*replaces, before)) return {};
+            if (const auto* also = one.member("also_replaces")) {
+                if (also->kind != J::Kind::array || edit.replaces.empty()) return {};
+                for (const auto& from : also->array) if (!take(from, from.string_member("before"))) return {};
+            }
+            patch.edits.push_back(std::move(edit));
+        }
+        patches.push_back(std::move(patch));
+    }
+    return patches;
+}
 std::optional<FileRow> parse_row(const J& value, const std::set<std::string>& layers, std::size_t containers) {
     const auto* path = value.string_member("path");
     const auto* list_cause = value.string_member("list_cause");
@@ -127,8 +170,19 @@ std::optional<FileRow> parse_row(const J& value, const std::set<std::string>& la
     for (const bool other : {false, true}) {
         for (const auto& entry : (other ? unmounted : candidates)->array) {
             auto copy = parse_copy(entry, layers, containers, other);
-            if (!copy || (shared && !copy->sha256)) return {};
+            if (!copy || copy->origin == "patched" || (shared && !copy->sha256)) return {};
             (other ? row.unmounted : row.candidates).push_back(std::move(*copy));
+        }
+    }
+    if (const auto* patched = value.member("patched")) {
+        if (patched->kind != J::Kind::array) return {};
+        for (const auto& entry : patched->array) {
+            const auto base = count(entry.member("base"));
+            const auto* encoded = entry.member("copy");
+            auto copy = encoded ? parse_copy(*encoded, layers, containers, false) : std::nullopt;
+            auto features = parse_patches(entry.member("features"));
+            if (!base || *base >= row.candidates.size() || !copy || copy->origin != "patched" || !features) return {};
+            row.patched.push_back({static_cast<std::size_t>(*base), std::move(*copy), std::move(*features)});
         }
     }
     return row;
@@ -162,6 +216,29 @@ std::optional<PatchSlot> parse_slot(const J& value) {
     return slot;
 }
 } // namespace
+
+std::string file_patches_json(const std::span<const FilePatch> patches) {
+    std::string out = "[";
+    for (const auto& patch : patches) {
+        if (out.size() > 1) out += ',';
+        out += "{\"feature\":" + json_quote(patch.feature) + ",\"changes\":" + std::to_string(patch.changes) + ",\"edits\":[";
+        for (const auto& edit : patch.edits) {
+            if (out.back() != '[') out += ',';
+            const auto who = [](const FileTake& from) { return "{\"layer\":" + json_quote(from.layer) + ",\"feature\":" + json_quote(from.feature); };
+            out += "{\"action\":" + json_quote(edit.action) + ",\"place\":" + json_quote(edit.place) + ",\"before\":" + json_quote(edit.before)
+                + ",\"after\":" + json_quote(edit.after) + ",\"replaces\":" + (edit.replaces.empty() ? "null" : who(edit.replaces.front()) + '}');
+            if (edit.replaces.size() > 1) {
+                out += ",\"also_replaces\":[";
+                for (std::size_t i = 1; i < edit.replaces.size(); ++i)
+                    out += (i > 1 ? "," : "") + who(edit.replaces[i]) + ",\"before\":" + json_quote(edit.replaces[i].before) + '}';
+                out += ']';
+            }
+            out += '}';
+        }
+        out += "]}";
+    }
+    return out + ']';
+}
 
 bool FileRow::identical() const {
     return candidates.size() > 1 && candidates.front().sha256
@@ -248,6 +325,8 @@ bool write_file_index(std::ostream& output, const FileIndex& index) {
     for (const auto& slot : index.slots) if (!text(output, slot_json(slot))) return false;
     number(output, index.rows.size());
     for (const auto& row : index.rows) if (!text(output, cache_row_json(row))) return false;
+    number(output, index.merged.size());
+    for (const auto& merged : index.merged) if (!text(output, merged, merged_limit)) return false;
     return static_cast<bool>(output);
 }
 
@@ -297,6 +376,18 @@ std::optional<FileIndex> read_file_index(std::istream& input, std::string_view f
         }
         index.rows.push_back(std::move(*row));
     }
+    const auto merged_count = number(input);
+    if (!merged_count) return {};
+    for (std::uint64_t i = 0; i < *merged_count; ++i) {
+        auto merged = text(input, merged_limit);
+        if (!merged) return {};
+        index.merged.push_back(std::move(*merged));
+    }
+    for (const auto& row : index.rows)
+        for (const auto& patched : row.patched) {
+            const auto at = patched.copy.offset;
+            if (at > index.merged.size() || (at != 0 && index.merged[at - 1].size() != patched.copy.size)) return {};
+        }
     if (input.peek() != std::char_traits<char>::eof()) return {};
     index.stats.enumerations = 1;
     summarize_file_index(index);

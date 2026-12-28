@@ -203,6 +203,8 @@ struct DrapedSampleCache final {
 // Resolve the visible second texture of a named ShadowBlobMaterials material through the VFS.
 [[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material,
     std::string_view texture_tag = "Texture_Name_2");
+// WU-01: the stock ring of a space selection material, for a material whose own picture does not resolve.
+[[nodiscard]] std::string_view stock_space_ring_texture(std::string_view material) noexcept;
 
 
 // --- Shield and health bars (WU-10 to WU-19) -----------------------------------------------------
@@ -271,6 +273,18 @@ struct LandBarGroup {
     std::vector<std::size_t> slots;
 };
 [[nodiscard]] std::vector<LandBarGroup> land_bar_groups(std::span<const BattleUnit> visible, const Selection& selection);
+
+// WU-16/WSU-50: the units (never a land squad's groups) offered to the bar rules, one entry per
+// object: `hovered` (an index into `visible`) first, then the selection in pick order. A craft is
+// named by its part and is offered only under the pointer. A unit both hovered and selected is
+// offered once.
+struct BarCandidate {
+    std::size_t slot{};
+    sim::EntityId entity{};
+    friend constexpr bool operator==(const BarCandidate&, const BarCandidate&) noexcept = default;
+};
+[[nodiscard]] std::vector<BarCandidate> bar_candidates(std::span<const BattleUnit> visible, const Selection& selection,
+                                                       std::optional<std::size_t> hovered);
 
 // WU-18: where the bars sit, in the view: the unit's world-space bounds centre moved along the
 // camera's up axis by the bounds' largest extent along it (GUI_Bounds_Scale 1), or by the length

@@ -191,7 +191,9 @@ int main() {
 
     lp::Recording recording;
     lp::active = &recording;
-    auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::eaw);
+    eawr::data::LoadOptions one_thread; // the phases of a serial load; xml_read_ahead_tests covers the helper threads
+    one_thread.xml_threads = 1;
+    auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::eaw, one_thread);
     expect(static_cast<bool>(loaded), "fixture loads with a recorder");
     if (!loaded) return 1;
     const auto resolve_before = recording.costs[static_cast<std::size_t>(lp::Phase::catalog_resolve)].calls;

@@ -10,6 +10,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -54,6 +56,8 @@ struct LiveGameStepContext {
 // match that owns the per-save log line, which prints the two numbers once `done` is set. Observer only.
 struct SaveWriteTimes {
     std::atomic<std::uint64_t> publish_us{}, disk_us{};
+    // Why no file was written: set before `done` (the release store publishes it), empty for a written file.
+    std::string failure{};
     std::atomic<bool> done{};
 };
 
@@ -69,6 +73,9 @@ struct AgreedGameSave {
     // writes it once, instead of parsing `bytes` again; the bytes stay the agreed ones. Empty for a failure or a fake driver.
     std::shared_ptr<checkpoint::Checkpoint> container{};
     std::shared_ptr<SaveWriteTimes> write_times{};
+    // #8806: set on a peer that did not request the save: its own copy of the agreed prebattle autosave, for this local seat.
+    // `container` is always set then and `bytes` is empty.
+    std::optional<sim::SeatId> copy_for{};
 };
 
 class LiveGameStepDriver {
@@ -76,11 +83,22 @@ public:
     virtual ~LiveGameStepDriver() = default;
     [[nodiscard]] virtual bool may_save(sim::SeatId) const noexcept { return false; }
     [[nodiscard]] virtual std::optional<AgreedGameSave> take_agreed_save() { return {}; }
+    // The completed tick of the last agreed save this peer COMMITTED (every voter proved it and the leader released it), on every
+    // peer alike; nothing while none was. A refused or failed barrier never reports one, and a local disk-write result never
+    // does. The pre-battle autosave window (#8828 D) restarts on this and on nothing else.
+    [[nodiscard]] virtual std::optional<std::uint64_t> last_agreed_save_tick() const noexcept { return {}; }
+    // One save-log line from the session (the skipped pre-battle autosave, #8828 D). Observer only; the driver owns the sink.
+    virtual void save_log_line(std::string_view) {}
     // #8807: the match is over and can no longer run a save barrier. The live session settles every save still waiting
     // for one, instead of leaving the player's click pending for ever.
     [[nodiscard]] virtual bool saves_closed() const noexcept { return false; }
+    // #8954: a save barrier is open: the players are capturing or comparing the save. The match bounds that wait itself, so a
+    // save waiting for it is making progress. Read from any thread, also while the simulation thread is inside its capture.
+    [[nodiscard]] virtual bool save_barrier_open() const noexcept { return false; }
     // #8807: the match ended for a lost connection, so the other players cannot agree on a save, but this peer still
-    // holds the last agreed state. The live session may then write a local, non-agreed save of that state.
+    // holds the state it stopped at. The live session may then write a local, non-agreed save of that state. It is the last
+    // agreed state, or, after a link went silent, up to the input delay and one tick past it (#8954): this peer runs out the
+    // input it already had from the others, together with its own that they never got.
     [[nodiscard]] virtual bool local_save_open() const noexcept { return false; }
     // #8889: the local seat's SeatLeave has gone out to every other seat (its batch is sealed and sent), or the match no
     // longer sends anything (it ended). The viewer submits that SeatLeave, then waits for this, for a short bound, before it
@@ -94,9 +112,9 @@ public:
     // Called once on the simulation thread when the live loop exits, including on failure.
     // No further step calls belong to this live session; release borrowed session references.
     virtual void session_ended() noexcept {}
-    // Executing-tick clock refusals, borrowed until the next step (simulation-thread only).
+    // The seats whose pause the executing tick refused, borrowed until the next step (simulation-thread only).
     // The live owner releases local pending pause hints; this never decides simulation state.
-    [[nodiscard]] virtual std::span<const sim::SeatId> clock_refusals() const noexcept { return {}; }
+    [[nodiscard]] virtual std::span<const sim::SeatId> pause_refusals() const noexcept { return {}; }
     // The completed parent tick, or nothing while the frontier holds it. A failure ends the live session.
     virtual core::Result<std::optional<campaign::GameTick>> step(
         LiveGameStepContext& context, std::span<const LiveGameOrder> orders, std::uint64_t now_ms) = 0;

@@ -96,6 +96,11 @@ struct QueuePlace final {
 };
 [[nodiscard]] std::vector<presentation::ui::ShellRect> queue_authored_light_cells(std::span<const QueuePlace> centres, float card_top);
 
+// GBT-23: whether a control of the bar (`controls`, its buttons other than slots and queue places, shell units) stands in one
+// of a lane's cells. What the bar paints there is then the plate of those buttons, not lights of the queue.
+[[nodiscard]] bool light_cells_hold_controls(std::span<const presentation::ui::ShellRect> cells,
+    std::span<const presentation::ui::ShellRect> controls) noexcept;
+
 // How well one authored cell matches its own mirror image: what is left of the colour difference (relative to the lamp
 // window's brightness, 0 = identical) at the best small sideways shift, and that shift as a share of the cell width.
 struct QueueLightFit final {

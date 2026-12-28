@@ -20,6 +20,7 @@ const std::map<std::string, std::string> stock{
     {"TEXT_SLICE_FAILURE_CAPTURED", "captured"}, {"TEXT_SLICE_FAILURE_LOST_EFFORT", "lost"}, {"TEXT_SLICE_FAILURE_CHEATED", "cheated"},
     {"TEXT_SLICE_FAILURE_VIGILANCE", "slice-failed"}, {"TEXT_SLICE_PREVENTED_VIGILANCE", "slice-prevented"},
     {"TEXT_SIPHON_FAILURE_VIGILANCE", "siphon-failed"}, {"TEXT_SIPHON_PREVENTED_VIGILANCE", "siphon-prevented"},
+    {"TEXT_SABOTAGE_FAILURE_VIGILANCE", "sabotage-failed"}, {"TEXT_SABOTAGE_PREVENTED_VIGILANCE", "sabotage-prevented"},
     {"TEXT_NEUTRALIZE_HERO_FAILURE_VIGILANCE", "neutralize-failed"}, {"TEXT_NEUTRALIZE_HERO_PREVENTED_VIGILANCE", "neutralize-prevented"},
     {"TEXT_SIPHON_BEGIN", "Credits smuggling established at: %s "}, {"TEXT_REMOVE_CORRUPTION_BEGIN", "Corruption removal underway at: %s"},
     {"TEXT_PLANETARY_REVOLT", "Planetary revolt on %s!"},
@@ -47,6 +48,8 @@ void vigilance() {
         && line(input(Advisor::vigilance_prevented, Ability::technology_theft)) == "slice-prevented", "slice vigilance pair");
     expect(line(input(Advisor::vigilance_failure, Ability::credit_siphon)) == "siphon-failed"
         && line(input(Advisor::vigilance_prevented, Ability::credit_siphon)) == "siphon-prevented", "siphon vigilance pair");
+    expect(line(input(Advisor::vigilance_failure, Ability::structure_sabotage)) == "sabotage-failed"
+        && line(input(Advisor::vigilance_prevented, Ability::structure_sabotage)) == "sabotage-prevented", "sabotage vigilance pair");
     expect(line(input(Advisor::vigilance_failure, Ability::hero_neutralization)) == "neutralize-failed"
         && line(input(Advisor::vigilance_prevented, Ability::hero_neutralization)) == "neutralize-prevented", "neutralization vigilance pair");
     expect(line(input(Advisor::vigilance_failure, Ability::planet_destruction)) == "<none>", "an ability without a vigilance pair names no line");

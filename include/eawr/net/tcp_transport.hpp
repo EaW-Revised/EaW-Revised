@@ -38,6 +38,8 @@ struct TcpOptions {
     std::string mesh_listen{"0.0.0.0"};
     std::uint16_t mesh_port{}; // zero chooses an ephemeral per-client listener.
     std::string mesh_advertise; // optional numeric address override for routed networks.
+    // Source of the per-pair mesh secrets the host hands out: the OS random generator. Tests replace it to reach the refusal.
+    core::Result<RejoinNonce> (*pair_secret_source)(){&make_rejoin_nonce};
 };
 
 // Confidential local credential material, never part of the TCP roster/setup.
@@ -82,6 +84,7 @@ public:
     const std::optional<core::Diagnostic>& diagnostic() const;
     // Ordered close of one admitted edge; discard its application input. Vacant/closed is a no-op success.
     [[nodiscard]] core::Result<void> close_peer(PeerIndex peer);
+    void fail_repair(PeerIndex peer, unsigned) override { static_cast<void>(close_peer(peer)); }
     [[nodiscard]] std::uint64_t edge_identity(PeerIndex peer) const override; // Local generation, never a display name or credential.
     [[nodiscard]] bool staging_capacity() const;
     [[nodiscard]] bool staging_roster_ready(std::uint32_t active) const;

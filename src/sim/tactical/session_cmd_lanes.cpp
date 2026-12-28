@@ -215,7 +215,7 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
         std::vector<std::size_t> searching;
         for (std::size_t index = 0; index < count; ++index) {
             const auto& job = pending[round[index]];
-            searches[index] = !job.landing && (job.approach_centre || paths.remaining(job.layer) != 0) ? 1 : 0;
+            searches[index] = !job.landing && (job.approach || paths.remaining(job.layer) != 0) ? 1 : 0;
             if (searches[index] != 0) searching.push_back(index);
         }
         std::vector<CollisionWorld> worlds(count);
@@ -232,17 +232,28 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
             if (errors[index]) return;
             auto& job = pending[round[index]];
             core::tick_profile::JobScope path_job_scope("job.pending-search", job.unit, nullptr, units[index]->state.type_id);
-            if (job.approach_centre) {
+            if (job.approach) {
                 const auto& live = *units[index];
+                const auto& ring = *job.approach;
+                const auto& rules = *phase.impl_->motion.avoidance;
                 const auto* footprint = tracked_footprint(phase.impl_->motion, live.state.type_id);
-                auto slot = detail::open_approach_slot(job.destination, *job.approach_centre, live.state.position,
-                    *phase.impl_->motion.avoidance, *footprint, worlds[index], job.unit, frame,
-                    live.state.order.through_hazards);
+                const auto limits = phase.impl_->limits_of(live);
+                if (!limits) { errors[index] = limits.error(); return; }
+                auto slot = core::Result<std::optional<math::Vec3>>::success(std::nullopt);
+                if (limits.value().max_speed.raw() > 0) {
+                    const auto occupation = occupation_radius(
+                        *footprint, limits.value().max_speed, limits.value().rate_of_turn, rules);
+                    if (!occupation) { errors[index] = occupation.error(); return; }
+                    slot = detail::open_approach_slot(job.destination, ring.centre, ring.target, live.state.position,
+                        occupation.value(), rules, *footprint, worlds[index], job.unit, frame, live.state.order.through_hazards);
+                }
                 if (!slot) { errors[index] = slot.error(); return; }
-                // OR-28: an entirely occupied ring retains the existing planner's
-                // fallback, including guards whose range is smaller than either hull.
-                if (slot.value()) {
-                    auto& sighting = units[index]->sighting;
+                auto& sighting = units[index]->sighting;
+                if (!slot.value()) {
+                    // OR-28: no ring has room. The unit keeps the place it had, and plans to the target itself without one.
+                    if (sighting) sighting->offset = ring.previous;
+                    job.destination = ring.fallback;
+                } else {
                     if (sighting) {
                         const auto moved = detail::place_offset(*slot.value(), job.destination);
                         if (!moved) { errors[index] = moved.error(); return; }
@@ -252,7 +263,7 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
                     }
                     job.destination = *slot.value();
                 }
-                job.approach_centre.reset();
+                job.approach.reset();
             }
             if (paths.remaining(job.layer) == 0) return;
             auto result = phase.impl_->plan_path_within(*units[index], job.destination, frame, &worlds[index], job.max_speed,
@@ -445,9 +456,16 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_approach(const EntityId
     std::optional<std::size_t> layer;
     if (footprint != nullptr) layer = dynamic_layer_index(footprint->layer);
     live.approach = Approach{plan.prediction_frame};
+    const auto previous = live.sighting ? live.sighting->offset : math::Vec3{};
     if (live.sighting && plan.offset) live.sighting->offset = *plan.offset;
     if (tracking && layer) {
-        pending.push_back({unit_id, plan.slot, std::nullopt, layer.value_or(0), CommandKey{}, 0, false, plan.centre});
+        std::optional<ApproachRing> ring;
+        if (plan.centre) {
+            const auto fallback = detail::offset_place(plan.base, previous);
+            if (!fallback) return core::Result<void>::failure(fallback.error());
+            ring = ApproachRing{*plan.centre, plan.target, fallback.value(), previous};
+        }
+        pending.push_back({unit_id, plan.slot, std::nullopt, layer.value_or(0), CommandKey{}, 0, false, ring});
         return core::Result<void>::success();
     }
     if (auto planned = phase.impl_->plan_path(live, plan.slot, frame, nullptr, std::nullopt, nullptr); !planned) return planned;
@@ -753,6 +771,10 @@ core::Result<void> session_detail::Tick::PlanLanes::prepare_commands() {
                 prepared[*selected] = true;
             }
         }
+        if (tracking) {
+            auto& layers = phase.commands_->searched_layers.emplace(0U);
+            for (std::size_t layer = 0; layer < prepared.size(); ++layer) if (prepared[layer]) layers |= 1U << layer;
+        }
         const auto searched = phase.executor.execute_phase("reinforcement-search", tick_partition_count,
             [&](const std::size_t partition) {
                 const auto range = partition_range(partition, searches.size());
@@ -775,7 +797,7 @@ core::Result<void> session_detail::Tick::PlanLanes::prepare_commands() {
                         static_cast<void>(id);
                         if (share.owner == player) owned += share.share;
                     }
-                    const auto population = population_count(owned);
+                    const auto population = population_count(owned, phase.impl_->economy.population_allow_fraction);
                     if (population > account->population_cap
                         || phase.impl_->population_of(payload.type) > account->population_cap - population) continue;
                     const auto* footprint = table.footprint(payload.type);
@@ -833,6 +855,13 @@ core::Result<void> session_detail::Tick::PlanLanes::prepare_commands() {
             for (std::size_t gate = 0; gate < search.work.rejections.size(); ++gate) {
                 reinforcement_work.rejections[gate] += search.work.rejections[gate];
             }
+        }
+    }
+    // SAE-10: a replay does not search, but this tick's commands read the views as they stood when the recorded tick searched.
+    if (const auto* searched = phase.impl_->searched_tick(phase.tick); searches.empty() && searched != nullptr && tracking) {
+        for (std::size_t layer = 0; layer < search_worlds.size(); ++layer) {
+            if (((searched->layers >> layer) & 1U) == 0) continue;
+            if (auto built = world_for(layer, search_worlds[layer]); !built) return built;
         }
     }
     phase.commands_.value().diagnostics.emplace();
@@ -1031,7 +1060,7 @@ core::Result<void> session_detail::Tick::PlanLanes::finish() {
                 if (!lurer.abilities) continue;
                 const auto& profile = *phase.impl_->abilities.find(lurer.state.type_id);
                 const auto slot = ability_slot(profile, AbilityKind::lure);
-                if (!slot || !lurer.abilities->slots[*slot].active) continue;
+                if (!slot || !lurer.abilities->slots[*slot].active || !profile.abilities[*slot].lure) continue;
                 const auto& lure = *profile.abilities[*slot].lure;
                 if (!lure_pulses(lure, lurer.abilities->slots[*slot].started_tick, phase.tick)) continue;
                 auto& out = lured[index];
@@ -1097,7 +1126,8 @@ core::Result<void> session_detail::Tick::PlanLanes::finish() {
     return core::Result<void>::success();
 }
 
-core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const PlayerCommand& command, const DamagePayload* damage, const EntityId unit_id, const DurabilityProfile* profile) {
+core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const PlayerCommand& command, const DamagePayload* damage, const EntityId unit_id,
+    const DurabilityProfile* profile, const Hit* projectile, const DamageKind kind) {
     const auto& damage_rules = phase.flights_.value().damage_rules.value();
     auto& rebuilt = phase.tracked_.value().rebuilt.value();
     auto& tracking = phase.tracked_.value().tracking.value();
@@ -1110,7 +1140,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
     // With damage rules the shield absorbs scripted damage first (DG-20); without, it is raw.
     // WR-33/WHE-51: privileged Lua damage bypasses arrival immunity, but keeps the take mode.
     // WHE-64: LuaDebugDamage distributes raw shares first, then also damages the leader.
-    Hit routed_hit{damage->amount, no_type_index, false, true, true, hull_target};
+    Hit routed_hit = projectile ? *projectile : Hit{damage->amount, no_type_index, false, true, true, hull_target};
     const auto routed = phase.redirect_damage(unit_id, routed_hit, [&](const EntityId recipient_id, Hit hit) -> core::Result<void> {
         if (phase.damage_blocked()) return core::Result<void>::success();
         const auto recipient = staged.find(recipient_id);
@@ -1121,6 +1151,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         const auto hull_before = live.durability->hull;
         const auto shields_before = live.durability->shields;
         hit.take_damage_multiplier = live.take_damage_mode;
+        hit.ability_armor = live.ability_armor;
         DamageOutcome redirected;
         if (damage_rules) {
             const auto applied = apply_hit(*recipient_profile, *damage_rules, *live.durability, hit, phase.tick);
@@ -1138,6 +1169,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         phase.record_damage_change(live, hull_before);
         if (redirected.unit_destroyed) {
             events.push_back(phase.destruction_event(phase.tick, EventKind::unit_destroyed, live.state, 0, command.key.player_id));
+            events.back().damage_kind = kind;
             killed.push_back(live.state);
             if (const auto* footprint = table.avoidance ? tracked_footprint(table, live.state.type_id) : nullptr) {
                 if (const auto layer = dynamic_layer_index(footprint->layer)) {
@@ -1156,9 +1188,14 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
     auto outcome = DamageOutcome{};
     const auto hull_before = unit->second.durability->hull;
     const auto shields_before = unit->second.durability->shields;
+    // The console `kill` (the only debug damage) keeps its whole amount: a take mode other than one would cap it at
+    // max_hit_amount_whole, below a large hull (#9971). A unit that takes no damage at all (mode zero) still takes none.
+    const bool console_kill = command.debug && !projectile && unit->second.take_damage_mode.raw() > 0;
     if (damage_rules != nullptr) {
-        Hit hit{damage->amount, no_type_index, false, true, true, damage->hardpoint};
+        Hit hit = projectile ? *projectile : Hit{damage->amount, no_type_index, false, true, true, damage->hardpoint};
         hit.take_damage_multiplier = unit->second.take_damage_mode;
+        if (console_kill) hit.bypass_take_damage_mode = true;
+        hit.ability_armor = unit->second.ability_armor;
         hit.target_cannot_be_killed = unit->second.script_view && unit->second.script_view->cannot_be_killed; // SCK-01
         auto applied = apply_hit(*profile, *damage_rules, *unit->second.durability, hit, phase.tick);
         if (!applied) {
@@ -1172,7 +1209,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         outcome = applied.value().damage;
     } else {
         outcome = apply_damage(*profile, *unit->second.durability, damage->hardpoint,
-            scale_by_mode(damage->amount, unit->second.take_damage_mode));
+            console_kill ? damage->amount : scale_by_mode(damage->amount, unit->second.take_damage_mode));
         if (outcome.unit_destroyed && unit->second.script_view && unit->second.script_view->cannot_be_killed) {
             // SCK-01: the same rescue as apply_hit's, for a session without damage rules.
             unit->second.durability->hull = std::max(hull_before, math::Fixed::from_raw(math::Fixed::scale));
@@ -1191,6 +1228,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
     }
     if (outcome.unit_destroyed) {
         events.push_back(phase.destruction_event(phase.tick, EventKind::unit_destroyed, unit->second.state, 0, command.key.player_id));
+        events.back().damage_kind = kind;
         killed.push_back(unit->second.state);
         // A tracked unit leaving its layer rebuilds it (AV-03): a later order this tick
         // plans without it (AV-15).
@@ -1350,7 +1388,9 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport_position(c
     const auto old_position = found->second.state.position;
     const std::vector<EntityId> members = row->members;
     if (auto placed = place_scripted(unit_id, base.value(), facing, true); !placed) return placed;
+    std::optional<math::Vec3> leader_point;
     for (const auto member : members) {
+        if (member == unit_id) continue; // a lone fighter is its own container (WHE-SQ-02) and already stands on its point
         const auto craft = staged.find(member);
         if (craft == staged.end()) continue;
         const math::Vec3 offset{craft->second.state.position.x, craft->second.state.position.y, craft->second.state.position.z};
@@ -1363,6 +1403,19 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport_position(c
         const auto point = raised_by_own_height(economy, craft->second.state.type_id, math::Vec3{nx.value(), ny.value(), nz.value()});
         if (!point) return core::Result<void>::failure(point.error());
         if (auto placed = place_scripted(member, point.value(), nullptr, true); !placed) return placed;
+        if (!leader_point) leader_point = point.value();
+    }
+    // WSQ-58, TL-13: the teleported squadron stops where it lands. Its hold is its leader's own new point (FM-20), the
+    // formation base is the container's, and it gives up the idle and combat cells of the place it left.
+    auto& minds = phase.craft_prep_.value().minds.value();
+    if (minds.find(unit_id) != minds.end()) {
+        auto& mind = minds.at(unit_id);
+        const auto hold = leader_point.value_or(base.value());
+        apply_squadron_order(mind, StopPayload{}, hold, phase.impl_->motion.squadrons);
+        mind.anchor = hold;
+        if (mind.formation) mind.formation->base_position = base.value();
+        mind.cell.reset();
+        mind.joined = false;
     }
     return core::Result<void>::success();
 }
@@ -1381,6 +1434,7 @@ core::Result<void> session_detail::Tick::PlanLanes::place_scripted(const EntityI
     live.state.position = position;
     if (rotation != nullptr) live.state.rotation = *rotation;
     live.state.order = order_for(StopPayload{}, phase.tick);
+    live.waypoints.reset(); // as an ordinary Stop: no queued leg is flown from the new place
     live.speed = math::Fixed{};
     if (live.motion) {
         if (auto stopped = phase.impl_->plan_order(live, StopPayload{}, frame); !stopped) return stopped;
@@ -1430,6 +1484,11 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
     if (live.motion) {
         if (auto stopped = phase.impl_->plan_order(live, StopPayload{}, phase.tracked_.value().frame.value()); !stopped) return stopped;
     }
+    // WR-39, TL-29: the arrival switches the reveal service off once more, from the counter as it stands (never below zero).
+    if (live.script_view && live.script_view->reveal_disable_count < 0) {
+        live.script_view->reveal_disable_count = 0;
+        if (!live.script_view->any()) live.script_view.reset();
+    }
     arrivals.emplace(unit_id, arrival);
     return core::Result<void>::success();
 }
@@ -1462,8 +1521,8 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_away(con
 }
 
 // Lua Cancel_Hyperspace (TL-17): a unit in its hyperspace arrival sequence leaves it at once and stands, stopped, at the
-// sequence's exit point, shown (a script Hide(true) clears too). Any other unit, a dead one, a squadron container and a craft (which fly by their squadron) are
-// skipped, as for Cinematic_Hyperspace_In.
+// sequence's exit point, shown (a script Hide(true) clears too). Any other unit, a dead one, a squadron container and a craft
+// (which fly by their squadron) are skipped, as for Cinematic_Hyperspace_In.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_cancel_hyperspace(const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
     auto& arrivals = phase.staging_.value().arrivals.value();
@@ -1548,7 +1607,8 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_change_owner(const 
             for (std::size_t slot = 0; slot < live.abilities->slots.size() && slot < profile->abilities.size(); ++slot) {
                 auto& state = live.abilities->slots[slot];
                 if (state.target == invalid_entity_id) continue;
-                static_cast<void>(deactivate_ability(profile->abilities[slot], state, phase.tick));
+                static_cast<void>(deactivate_ability(profile->abilities[slot], state, phase.tick,
+                    AbilityEndCause::owner_changed));
                 state.target = invalid_entity_id;
             }
         // The named-ability locks and the special-weapon latch are per owner: publish this unit's hardpoint gates for the

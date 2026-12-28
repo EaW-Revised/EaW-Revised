@@ -50,6 +50,7 @@ struct LobbySlot final {
     std::vector<std::string> fleet; // SK-22, after the free starting units
     std::optional<std::uint32_t> colour_index{}; // WSS-20: absent retains the pinned slot palette.
     sim::tactical::AiLevel difficulty{}; // WTA-47: a lobby AI's level (#735); ignored for a human
+    bool abilities_autofire{true}; // AB-45: this player's profile preference for its new units
     friend bool operator==(const LobbySlot&, const LobbySlot&) = default;
 };
 
@@ -128,7 +129,7 @@ struct FixtureOptions final {
     // Space is the default and the only domain fixture_from_options starts.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
     // DC-7 #8374: the lobby host's "cheats permitted" setting, the ONE input for a multiplayer skirmish's debug-command
-    // permission. Off by default; carried to every peer in the staging options (LAN staging v4) and fixed at Start.
+    // permission. Off by default; carried to every peer in the staging options (LAN staging since v4) and fixed at Start.
     bool cheats_permitted{};
     friend bool operator==(const FixtureOptions&, const FixtureOptions&) = default;
 };
@@ -143,6 +144,9 @@ struct FixtureOptions final {
 // forces and base off, and `forces` as its placed-forces rules.
 [[nodiscard]] core::Result<Fixture> placed_fixture(std::string_view map, PlacedForces forces, std::uint64_t seed,
     const vfs::Vfs& filesystem, const data::Catalog& catalog);
+
+// WGT-121: campaign preparation and the actual placement read the same table.
+[[nodiscard]] std::vector<battle::MapSpawnChoice> map_load_spawns(const data::EffectiveObject& object);
 
 using battle::MarkerCandidate;
 using battle::MapPlacement;
@@ -192,6 +196,8 @@ struct MapBoundsBits final {
     std::optional<std::array<std::uint32_t, 4>> camera_box;
 };
 
+using SharedIdTechLevels = std::map<std::string, std::optional<std::int32_t>, std::less<>>;
+
 struct StartInputs final {
     std::string map{};
     std::string map_sha256{};
@@ -240,6 +246,11 @@ struct StartInputs final {
     std::shared_ptr<const script::foc::AiDifficultyTable> difficulty{};
     // RGC-112: registered names beyond the battle/render/production type closure.
     std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> catalog_types{};
+    // GA-20: every registered type's effective Tech_Level, one row per id, sorted by id; a type whose variant chain is a cycle
+    // has no row. Names that share an id: the first in catalog order, as for a placement.
+    std::shared_ptr<const std::vector<std::pair<sim::tactical::TypeId, std::int32_t>>> catalog_tech_levels{};
+    // The same by canonical name, only for names that share an id (none for a cycle): ai_setup takes the selected unit's.
+    std::shared_ptr<const SharedIdTechLevels> shared_id_tech_levels{};
     std::shared_ptr<const std::set<std::string>> sfx_event_names; // Frozen mounted sound-event names for tactical Lua.
     bool new_markers{true}; // WSS-19/54: authored map-header branch; synthetic team starts default to new.
     // SSU-02: explicit view seat for noninteractive fixtures; ordinary local starts use their human seat.
@@ -248,6 +259,12 @@ struct StartInputs final {
 
 // Sound-event names from the same registry candidates covered by the match identity.
 [[nodiscard]] std::set<std::string> identity_sfx_event_names(const vfs::Vfs& filesystem);
+
+// The options a recording's map and content are read with (#1705): the recorded map and the recorded seats, so a mod
+// without Rebel and Empire reopens its own battle. Without recorded skirmish seats, for a campaign battle, or when a
+// recorded faction is not in the catalog, the seats stay the default ones.
+[[nodiscard]] FixtureOptions recorded_fixture_options(const sim::tactical::TacticalSetup& setup, std::string map,
+    const data::Catalog& catalog);
 
 // Rebuild lobby/faction bindings from recorded players; human ownership remains
 // the caller's fixture contract, as for legacy replays.
@@ -284,6 +301,8 @@ struct DataIdentity {
 struct CampaignStartInputsCache {
     const assets::ObjectTypeCatalog* object_types{};
     std::optional<StartInputs> common{};
+    // The decoded `fixture.map` when the caller holds it (the same file read with `object_types`); null: decoded here.
+    const assets::Map* decoded_map{};
 };
 [[nodiscard]] core::Result<DataIdentity> read_data_identity(const vfs::Vfs& filesystem);
 // Optional preparation receipts from the same byte reads; existing identities and reader/refusal order are unchanged.
@@ -311,6 +330,14 @@ struct CampaignStartInputsCache {
     const data::Catalog& catalog,
     const units::UnitTables& tables,
     const DataIdentity& identity);
+// One start that reads its inputs more than once (a replay: the options' fixture, then the recorded one). The first call
+// reads the data identity into `identity`, the later ones reuse it. Keep `identity` to one start over one mounted view.
+[[nodiscard]] core::Result<StartInputs> read_start_inputs(
+    const Fixture& fixture,
+    const vfs::Vfs& filesystem,
+    const data::Catalog& catalog,
+    const units::UnitTables& tables,
+    std::optional<DataIdentity>& identity);
 
 [[nodiscard]] core::Result<StartInputs> read_start_inputs(
     const Fixture& fixture, const vfs::Vfs& filesystem, const data::Catalog& catalog,

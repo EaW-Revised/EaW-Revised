@@ -22,7 +22,9 @@ LC-27/29 and LC-31 through LC-33 use one eligibility check for new and held
 targets, before priority or stickiness. Within the leader's effective attack
 distance, an armed leader or standalone shooter needs one live automatic
 weapon that passes deployment, attack and ability modes, category, range
-and arc together. An unarmed leader can still select for armed squadmates.
+and arc together. A lone vehicle that stands still after a move is excused from
+the yaw arc of its object turret, because it turns to the target (LC-31, below).
+An unarmed leader can still select for armed squadmates.
 Ordered attacks bypass this reach check. Fog and the modal holder's form
 and category permissions still apply. The order can outlast a closed gate.
 The [LC-31 launcher exception](walks/land-combat.md) previews the deployed
@@ -35,8 +37,8 @@ boundaries are inclusive, with target radius added only at maximum.
 Mount fallback aim also uses the shared spatial search. A preview uses
 aligned turret geometry, so turning and recharge can finish while holding.
 Any reachable body target bone suffices. Actual aim selection, lead, scatter
-and release remain with shot service. These are unverified adapter choices
-while chase and hull turning remain open. Dropping an unsuitable hold
+and release remain with shot service. These are unverified adapter choices.
+Dropping an unsuitable hold
 does not advance the next scan (LC-30).
 ### Land object turrets
 
@@ -47,11 +49,43 @@ leaves pitch on the pivot. An unresolved pivot or missing drive speed leaves
 the existing body gun usable without a readiness gate. Turret diagnostics
 do not remove a building's obstacle geometry.
 
+A shot without an aimed hardpoint goes for one of the target's `Target_Bones`, drawn per shot (WWP-50), at the bone's
+bind position. Without such bones it goes for the target's position plus `Ranged_Target_Z_Adjust`. In stock land data only
+the AT-AT and Veers' AT-AT name bones, all three inside the body and head, 72 to 80 above the ground. The AT-AT's height
+adjustment of 50 lies between its legs, below the body that begins at 66: until the land loader read the bones, shots at
+it passed underneath.
+
 A land type with `POWERED` in `LandBehavior` or `Behavior` enters with a full
 `Energy_Capacity` pool ([EN-01](space-damage.md#energy-pool)), and its object
 gun draws the projectile's energy cost from it
 ([EN-05](space-damage.md#energy-pool)). Stock tanks and anti-vehicle turrets
-pay 5 to 10 a shot, so without the pool they never fire.
+pay 5 to 10 a shot, so without the pool they never fire. The pool refills by
+`Energy_Refresh_Rate` on the unit's own recharge frames, after the shot is
+paid for (EN-02, EN-03). Stock pools refill whole each time.
+
+A land type with `SHIELDED` recharges its shield by the space rules: it gains
+`Shield_Refresh_Rate` every `ShieldRechargeIntervalInSecs` on its own phase
+(DG-13), scaled by its live shield generators (DG-14) and its active modes
+(AB-22). It pays `EnergyToShieldExchangeRate` per point from its pool (EN-04).
+An emptied shield comes back only to `Depleted_Shield_Regen_Cap` until
+`Depleted_Shield_Disable_Time` has passed (DG-15), and an ion stun costs it the
+turns that fall inside the stun (IS-11). Being hit does not delay a turn. The
+debug build's service has no land case of its own. A type that needs base power
+and has none keeps its schedule, but its pool is empty (EN-02), so it gains
+nothing.
+
+`SHIELD_FLARE` (WLAB-11) spends the whole shield when its charge ends. The
+original reads the remaining shield share, empties the shield through the same
+setter as damage, then deals the damage. So the flare starts the depletion
+effect (DG-08): the shield is held at `Depleted_Shield_Regen_Cap` for
+`Depleted_Shield_Disable_Time`, then gains `Shield_Refresh_Rate` again. A flare
+during the effect empties the shield but does not restart the effect. Source:
+debug build; no recording of a flare exists.
+
+A recording of the original on Naboo (2026-12-25, twelve stock types) agrees:
+every gain is the authored `Shield_Refresh_Rate` on one fixed 90-frame schedule,
+an emptied shield is held at 0.25 up to 4.9 s and gains in full from 5.4 s, and a
+gun that cannot pay for its gain skips that turn. Ion stun was not recorded.
 
 A squad leader with only this gun skips autonomous targets below minimum
 range. Standalone buildings with only this gun use the shared immobile reach
@@ -59,8 +93,67 @@ test. Ordered attacks keep their requested target. Each gun tracks the live
 hostile during recharge, waits for alignment and launches from its rotated
 muzzle. A direct checkpoint restores current and desired angles, target,
 readiness and return-to-rest timing. The shared yaw and pitch limits default
-to 360 and 180 degrees (WSW-45). Limited-arc hull turning, deployed limits
-and lob-specific pitch remain open.
+to 360 and 180 degrees (WSW-45). A grenade gun, such as the SPMA-T's, raises
+its barrel to the lob angle and holds fire when no arc reaches the target
+(WPJ-43). Deployed limits remain open.
+
+**Limited arcs (LC-31).** A single vehicle ordered onto a target in reach that
+none of its turrets can turn to (an AT-AT turns its head 55 degrees either
+way, an AT-ST 90) turns its body on the spot until it faces the target, and
+fires as soon as the turret bears. A target type with
+`Should_Cause_Limited_Turrets_To_Turn` off never causes that. The original
+asks on every service. Here a standing squad with an order asks once a second.
+
+A target the vehicle found itself turns it too, while it stands still. The scan
+(LC-30) then also takes a target outside the turret's arc, and the body starts
+its turn on the next frame. Move, Attack and a completed Barrage allow this
+turn, even if the body stayed in place or the ordered target is gone. A vehicle
+that came off a transport can turn too. An explicit Stop withdraws that
+permission. While walking or without permission it drops such a target.
+At equal priority a target the turret
+already points at wins from a nearer one it does not (LC-29). A `BARRAGE` keeps
+the body on its point; when it expires the body turns back to its target. A
+walker's turn ends within ten degrees of the bearing, so it is not always exact.
+
+The original (debug build, Naboo, 2026-12-23 and 2026-12-26, orders from a
+script, AI suspended):
+
+| Scene | AT-ST | AT-AT |
+|---|---|---|
+| Walks past an enemy and stops; enemy behind | Took it 16 to 26 frames after the stop (7 runs), turned on the spot | The same, 17 frames |
+| Walks away from an enemy never in its arc, stops | Took it 15 frames after the stop, turned | The same, 30 frames |
+| Enemy beyond the attack distance after the stop | No turn, no walk | Not run |
+| Never moved since a script created it, enemy behind | Took and dropped it on every scan, no turn | The same, also when that enemy shot it |
+| Never moved, ordered to stop, enemy behind | No turn | Not run |
+| Never moved, attack order whose target was then removed, new enemy behind | Turned | Not run |
+| Landed by a transport, enemy then placed behind | Took it 6 frames later, turned | The same, 3 frames |
+| Placed by a script teleport, enemy behind | Turned | Turned |
+| One enemy in the arc, a nearer one behind | Kept the one in the arc | Not run |
+| `BARRAGE` behind it expires, enemy in front | Turned back 5 to 7 frames later, fired after 30 to 39 | - |
+
+Eight AT-ST turns fit one model: one frame at rest, the opening, then full and
+half steps of 7.5 and 3.75 degrees a frame until ten degrees or less remain. A
+turn of 152.3 degrees stopped at 142.5, one of 176.7 at 176.2.
+
+Further AT-ST trials on Naboo (debug build, 2026-12-28, AI suspended, fog off)
+placed the walker without a teleport. The enemy was a stationary tank.
+
+| First order | New enemy behind the body | With Stop before the new enemy |
+|---|---|---|
+| Move, 104 units travelled | Turned | Held its bearing |
+| Move, destination 12 units away, no travel observed | Turned | Held its bearing |
+| Attack, turned in place, first enemy removed | Turned back | Held its bearing |
+| Barrage to the rear, no travel | Turned back | Held its bearing |
+| Barrage straight ahead, no travel or initial pivot | Turned | Not measured |
+
+With the tank already in front during the rear Barrage, the walker fired at
+it 30 frames after expiry. Without a tank and with opportunity fire disabled
+it kept the rear bearing. Both trials had zero travel. The simulation uses
+the first shot time saved for the Barrage (WLAB-35) to distinguish the stop
+that plants the gun from a subsequent Stop order.
+
+Not matched: an AT-AT that found a target 70 behind it, inside its minimum range
+of 90, walked out by itself (70 to 120). Here only an ordered target does that.
 
 ### Land weapon mounts
 
@@ -171,9 +264,98 @@ The following choices remain unqualified retail questions. Their named constants
   target replacement and special-attack branches remain outside this slice.
 - Q2: LC-30 supplies a one-second scan interval plus keyed jitter up to half a second.
   Candidate ties use stable entity IDs; retail player/candidate order is unqualified.
-- Q3: idle units do not chase. Out-of-range Attack retains the order and emits a
-  diagnostic explaining that the player must move into range. No automatic path is
-  inferred from the space order service.
+- Q3: idle units do not chase on their own. An explicit Attack on a target beyond the squad's
+  attack distance walks the squad towards it (an approach slot at 0.9 of the reach from the target,
+  re-read once a second, re-planned when the target has moved by a quarter of the reach); the
+  squad stops 10 inside the edge of its reach (below), or earlier in reach when its walk brings it no nearer: at the plain
+  attack distance from a target squad, and at the attack distance less 10 from the wall of a building. A squad that already
+  reaches the target fires from where it stands. A packed launcher deploys on arrival, by the same
+  test as an order in reach: inside its minimum range, or with no gun that may fire at the target, it stays packed.
+  A squad ordered onto a target that is too close walks away from it (LC-31; debug build, the attack path's minimum range
+  adjustment and its clipping). Too close is its own `Targeting_Min_Attack_Distance` plus the target's half size. That is the
+  front half size. The side one counts only for a squad within 0.7 of exactly side on: the test compares the offset along the
+  target's facing itself, not its share of the distance. A building that blocks the ground (`LAND_OBSTACLE`) counts from its
+  centre, by the minimum alone, however large it is and whether it stood there at the start or was built during the battle.
+  The walk aims at the first open position at least the minimum plus a fifth of the way to the attack distance from the target
+  (LP-24), and stops as soon as the target is no longer too close. In the open that is straight back. Around a wall behind it
+  the squad takes the path to that position. A packed launcher does the same, and one that deploys on an order (the MPTL
+  and the SPMA-T) deploys there.
+  The original's goal leaves the half size out, so beside a vehicle whose front half size is more than that fifth a unit could
+  reach its goal and still be too close. Ours then aims beyond the larger half size, and its first ring is as much wider. That changes nothing for the stock AT-AT
+  as a target: its 49 is less than the fifth of an AT-AT (62), an SPMA-T (56) and an MPTL (60).
+
+  | Original (debug build, Naboo, 2026-12-24 and 25, orders from a script) | From | Too close up to | Stopped at |
+  |---|---|---|---|
+  | AT-AT onto an AT-AT, exactly side on | 80 | 90 + 17.5 = 107.5 | 107.5 |
+  | SPMA-T, the same | 120 | 220 + 17.5 = 237.5 | 237.5 |
+  | MPTL, the same | 100 | 200 + 17.5 = 217.5 | 220.6 |
+  | SPMA-T onto a Juggernaut (no facing set) | 150 | 220 + 30 = 250 | 250.4, deployed |
+  | MPTL, the same | 150 | 200 + 30 = 230 | 232.6, deployed |
+  | SPMA-T, an Empire barracks 110 behind it, the AT-AT's facing read | 120 | 220 + 49 = 269 | 270.3 |
+  | MPTL, the same | 100 | 200 + 49 = 249 | 251.6 |
+  | AT-AT, the same | 80 | 90 + 49 = 139 | 164.4 |
+  | MPTL onto a Rebel heavy vehicle factory | 250 | 200 | stayed and fired |
+  | MPTL, the same | 138 | 200 | 202.1, fired |
+
+  Four more walks past a barracks (SPMA-T 269.1 and 270.6, MPTL 251.8 and 250.7) fit the front half size as well. In the open
+  the units walked straight back, whichever way they faced; past the barracks they went around its near side, and the AT-AT
+  around its target. Unexplained: why that AT-AT went on for another 25; by the rule ours stops at 139.
+  The original takes the largest minimum in a group order. Ours decides per squad.
+  A lone crusher ordered onto a target it can crush drives onto the target's position instead, by the same too-close test
+  (debug build). LC-23..25 use the model's separate CRUSHER boxes and the enemy's world bounds.
+  While moving to a destination, a SQUASH body delivers one hit per overlapping victim per service. The hit uses
+  1,000,000 damage and Squash_Damage_Type (default Damage_Crush in the debug build). Either of the first two
+  active mode flags can veto a normal crusher. Supercrushers bypass that veto and also admit supercrusher-only
+  victims. Both Cache_Crusher_Boxes paths currently use the bind pose. Moving subobjects on uncached models
+  (the stock AT-AT authors `Cache_Crusher_Boxes` No) and exact contact timing remain unverified.
+  Capture of the original (debug build, Naboo, 2026-12-25, orders from a script, AI suspended). An AT-AT ordered onto a
+  Rebel trooper 60 away drove at it, killed it 5 to 8 s after the order and finished the walk where it had stood. A
+  trooper made invulnerable moved about 33 to the side while the AT-AT set off; the AT-AT followed and stopped on it. A
+  stormtrooper 45 away died the same way. Ordered onto an AT-ST 60 away, which only a supercrusher can squash, the AT-AT
+  first drove 33 towards it, the AT-ST died, and the walk ended 117 to the side of its first position. That reads as a
+  drive at a victim that moved off; the AT-ST's own path was not recorded, so this is unverified. In an earlier capture
+  (2026-12-23) of the same order the AT-AT walked over the AT-ST and stayed there.
+  An AT-ST, which has no minimum range, stood and shot a trooper 40 away. Infantry of a
+  faction with `Scatters_From_Crushers` gets out of the way of a crusher (LC-110..112).
+  A target fogged for the owner is not walked to (LC-90); a walk already under way is finished.
+  The original (debug build, Naboo, 2026-12-22, attack orders from a script) stops at the attack distance too and holds
+  there: stormtroopers (140) at 142 from the target, a T2-B (200) at 206, an AT-ST (240) at 229, an AT-AT (400) at 379.
+  A packed launcher deploys once it stands still with a player's attack order on a target it sees (debug build, the
+  targeting service). A script's order does not count as one: an MPTL (500) ordered by script from 400 and from 700
+  drove into the target without deploying. Unverified: where a launcher ordered by a click from beyond its
+  range stops, the slot fraction, the re-plan cadence and whether a deployed launcher packs up to follow.
+  Reach is one answer for the whole squad, as in the original (debug build, the targeting reach test and the weapon
+  service; its melee attackers, which measure to the nearest member, are not modelled). It runs from the attacking
+  squad's own position, or a lone vehicle's body. To a target squad that moves in formation it ends at that squad's own
+  position, the attack distance plus 10. To any other target it ends at the target's position plus the hard extent facing
+  the attacker, or at the hardpoint aimed at plus the target's soft radius. The order, the walk, the launcher's deploy
+  test and the soldiers' object weapons all read that answer: a soldier fires wherever it stands in its squad, so the rear
+  rows fire too, and so do the survivors of a squad whose front row died on the way in. The shot itself still runs out: it
+  flies the attack distance plus the soft radii of the target soldier and of its squad's ideal box, so a soldier far to the
+  rear can fire short. Hardpoint weapons keep their own range test (their range plus the target soldier's soft radius), as
+  in the original. That is why a walk goes on past the outer edge of the reach: a unit whose hardpoint guns reach no
+  farther than its attack distance would stand there without firing. The original ends its walk inside the edge too: it
+  shortens the path from its end in steps of 10 for as long as the reach test passes. That gave 4 to 31 units inside the
+  edge in the four cases above; a walk at a building is read, not measured. Such a unit that already stands within the last
+  10 of its reach when it gets the order neither moves nor fires; by its rules the original does the same (read, not
+  measured). A flying craft is measured at its body on both sides.
+  A body gun that throws grenades does not use its attack distance at all (debug build, the targeting reach test): it reaches
+  a target when an arc at its projectile's speed runs from the attacker's own position, not from its muzzle, to the point
+  aimed at plus `Ranged_Target_Z_Adjust` (WPJ-43). The turret and the shot then need an arc from the muzzle as well. The
+  same rule holds for all twelve mortar placements recorded on Naboo (2026-12-23): at a Juggernaut up the slope the Hutt
+  mortar fires at 130 and is silent at 140, the Empire mortar fires at 170 and is silent at 180; on level ground it fires at
+  200 and is silent at 215. Their authored 400 and 500 play no part. The arc can be shorter than the authored distance, so a
+  walk towards a target is planned to where an arc reaches it, in cuts of a tenth of the distance (ours). The walk goes on
+  until the first frame in which the arc reaches, and then a squad brakes at its slowest member's rate: over 11 for
+  mercenaries, at 1.55 per frame. Two captures of the original (debug build, Naboo, 2026-12-24, attack orders from a
+  script) gave that rule: ten mercenary walks on level ground stopped at 133.8 to 135.9, where the arc reaches 145.5 to
+  147.1; walks up the slope stopped at 86, 105, 116 and 128, each about 11 past the point where the arc
+  first reached. An SPMA-T stood at once, within about a unit of its arc's edge (478.5 of 479.5, and four more).
+  **Missing: base shields (legacy EAWR-11892).** The original does not count a target as in reach while an enemy base shield lies
+  between. That is why a squad ordered from 600 walked on to 81: Naboo's small generator at (4284, 2853) has a radius of
+  370, and the squad stopped 2 behind its edge. Land battles here have no base shields.
+  A strafing craft is left out: it flies at its target from any distance itself and its squad's anchor stays put
+  (LR6-18, [land-content-adapter](land-content-adapter.md)).
 - Q4: death frees movement/contact and occupancy state immediately. Surviving slots
   retain their offsets. Empty squad roots, requests and pending searches are removed.
   Corpse/death-clone selection and persistence belong to the presentation follow-up.
@@ -199,7 +381,7 @@ The following choices remain unqualified retail questions. Their named constants
   Bikes and independent mounts keep their own pose services. This planar rule does
   not delay fire during a turn or establish the original game's LC-31 firing gates.
 - Q6: terrain/water queries retain the explicit unqualified boundary policies in L1.
-- Q7: no cover/surface/high-ground combat modifiers, fog, LOS, crush, garrison, abilities,
+- Q7: no cover/surface/high-ground combat modifiers, fog, LOS, garrison, abilities,
   reinforcement, victory/retreat or AI were added in the initial slice.
   LC-21 and LC-22 later added material cover at damage delivery. A pending
   hit samples the recipient's current vertex on the delivery tick, including

@@ -65,9 +65,15 @@ std::string mounted_copy_row(const FileCandidate& copy) {
     return copy.layer;
 }
 
-std::size_t copy_count(const FileRow& row) { return row.candidates.size() + row.unmounted.size(); }
+std::size_t copy_count(const FileRow& row) { return row.candidates.size() + row.unmounted.size() + row.patched.size(); }
+
+const PatchedCopy* patched_at(const FileRow& row, const std::size_t copy) {
+    const auto others = row.candidates.size() + row.unmounted.size();
+    return copy < others ? nullptr : &row.patched[copy - others];
+}
 
 const FileCandidate& copy_at(const FileRow& row, const std::size_t copy) {
+    if (const auto* patched = patched_at(row, copy)) return patched->copy;
     return copy < row.candidates.size() ? row.candidates[copy] : row.unmounted[copy - row.candidates.size()];
 }
 
@@ -75,19 +81,69 @@ std::string copy_row(const FileRow& row, const std::size_t copy) {
     return copy < row.candidates.size() ? mounted_copy_row(row.candidates[copy]) : copy_at(row, copy).layer;
 }
 
+std::vector<std::size_t> search_order(const FileRow& row) {
+    std::vector<std::size_t> order;
+    const auto first_patched = row.candidates.size() + row.unmounted.size();
+    for (std::size_t i = 0; i < row.candidates.size(); ++i) {
+        for (std::size_t p = 0; p < row.patched.size(); ++p) if (row.patched[p].base == i) order.push_back(first_patched + p);
+        order.push_back(i);
+    }
+    return order;
+}
+
 PathView view_path(const FileRow& row) {
     PathView view;
     std::set<std::string> rows, layers;
-    for (std::size_t i = 0; i < row.candidates.size(); ++i) {
-        layers.insert(row.candidates[i].layer);
-        auto key = mounted_copy_row(row.candidates[i]);
-        if (!rows.insert(key).second) continue; // a row's further copies are no conflict with itself
-        view.chain.push_back(i);
+    // A full copy with the patched ones over it, strongest first.
+    struct Stack {
+        std::optional<std::size_t> full;
+        std::vector<std::size_t> patched;
+    };
+    std::vector<Stack> stacks(1);
+    for (const auto i : search_order(row)) {
+        const auto* patched = patched_at(row, i);
+        layers.insert(copy_at(row, i).layer);
+        const auto key = copy_row(row, i);
+        const bool fresh = rows.insert(key).second; // a row's further copies are no conflict with itself
+        if (fresh) view.chain.push_back(i);
+        auto& stack = stacks.back();
+        if (patched) {
+            // A mod that patches its own full copy: the two are one.
+            if (fresh && copy_row(row, patched->base) == key) stack.full = i;
+            else if (fresh) stack.patched.push_back(i);
+            continue;
+        }
+        if (fresh) stack.full = i;
+        if (stack.full || !stack.patched.empty()) stacks.emplace_back();
+    }
+    std::erase_if(stacks, [](const Stack& stack) { return !stack.full && stack.patched.empty(); });
+    const auto takes_over = [&](const std::size_t winner, const std::string& layer) {
+        for (const auto& patch : patched_at(row, winner)->features)
+            for (const auto& edit : patch.edits)
+                for (const auto& from : edit.replaces) if (from.layer == layer) return true;
+        return false;
+    };
+    for (std::size_t s = 0; s < stacks.size(); ++s) {
+        const auto& [full, patched] = stacks[s];
+        for (std::size_t p = 0; p < patched.size(); ++p) {
+            if (full) view.links.push_back({patched[p], *full, false});
+            for (std::size_t q = p + 1; q < patched.size(); ++q)
+                if (takes_over(patched[p], copy_at(row, patched[q]).layer)) view.links.push_back({patched[p], patched[q], true});
+        }
+        if (s + 1 == stacks.size()) break;
+        const auto winner = full ? *full : patched.front();
+        const auto& below = stacks[s + 1];
+        for (const auto loser : below.patched) view.links.push_back({winner, loser, false});
+        if (below.patched.empty()) view.links.push_back({winner, *below.full, false});
     }
     // A file the include list in use dropped: the copy that would be read is not. Weaker copies are overridden as usual.
     view.dropped = !row.list_cause.empty() && !view.chain.empty();
     if (view.dropped)
-        view.unread.push_back({view.chain.front(), mounted_copy_row(row.candidates[view.chain.front()]), "list", row.list_cause});
+        view.unread.push_back({view.chain.front(), copy_row(row, view.chain.front()), "list", row.list_cause});
+    else if (!stacks.empty()) {
+        view.used = stacks.front().patched;
+        if (stacks.front().full) view.used.push_back(*stacks.front().full);
+    }
     for (std::size_t i = 0; i < row.unmounted.size(); ++i) {
         const auto& copy = row.unmounted[i];
         // Dead for a folder only when the game mounts no other copy of the path from it.
@@ -103,44 +159,53 @@ std::vector<ConflictItem> conflict_items(const FileIndex& index, const std::stri
     for (std::size_t p = 0; p < index.rows.size(); ++p) {
         const auto& row = index.rows[p];
         const auto view = view_path(row);
-        ConflictItem item;
-        item.path = p;
-        bool found = false;
+        const auto add = [&](ConflictItem item) {
+            item.path = p;
+            if (item.other_copy) {
+                item.other = copy_row(row, *item.other_copy);
+                item.identical = !patched_at(row, item.copy) && !patched_at(row, *item.other_copy)
+                    && same_bytes(copy_at(row, item.copy), copy_at(row, *item.other_copy));
+            }
+            if (!against.empty() && (section == ConflictSection::never_read ? item.cause : item.other) != against) return;
+            if (hide_identical && item.identical) return;
+            items.push_back(std::move(item));
+        };
         if (section == ConflictSection::never_read) {
             for (const auto& unread : view.unread) {
                 if (unread.row != key) continue;
+                ConflictItem item;
                 item.copy = unread.copy;
                 item.reason = unread.reason;
                 item.cause = unread.cause;
                 // A dropped file has no copy that is used instead.
                 if (!view.chain.empty() && !view.dropped) item.other_copy = view.chain.front();
-                found = true;
+                add(std::move(item));
                 break;
+            }
+            continue;
+        }
+        const auto own = std::find_if(view.chain.begin(), view.chain.end(), [&](const auto copy) { return copy_row(row, copy) == key; });
+        if (own == view.chain.end()) continue;
+        ConflictItem item;
+        item.copy = *own;
+        if (section == ConflictSection::no_conflicts) {
+            if (view.chain.size() == 1 && !view.dropped) add(std::move(item));
+        } else if (section == ConflictSection::wins) {
+            for (const auto& link : view.links) {
+                if (link.winner != *own) continue;
+                item.other_copy = link.loser;
+                item.partial = link.partial;
+                add(item);
             }
         } else {
-            for (std::size_t i = 0; i < view.chain.size(); ++i) {
-                if (mounted_copy_row(row.candidates[view.chain[i]]) != key) continue;
-                item.copy = view.chain[i];
-                if (section == ConflictSection::wins) {
-                    found = i + 1 < view.chain.size();
-                    if (found) item.other_copy = view.chain[i + 1];
-                } else if (section == ConflictSection::loses) {
-                    found = i > 0;
-                    if (found) item.other_copy = view.chain[i - 1];
-                } else {
-                    found = view.chain.size() == 1 && !view.dropped;
-                }
-                break;
+            // The strongest comes last: a launcher from before patches keeps the last one it reads for a path.
+            for (auto link = view.links.rbegin(); link != view.links.rend(); ++link) {
+                if (link->loser != *own) continue;
+                item.other_copy = link->winner;
+                item.partial = link->partial;
+                add(item);
             }
         }
-        if (!found) continue;
-        if (item.other_copy) {
-            item.other = copy_row(row, *item.other_copy);
-            item.identical = same_bytes(copy_at(row, item.copy), copy_at(row, *item.other_copy));
-        }
-        if (!against.empty() && (section == ConflictSection::never_read ? item.cause : item.other) != against) continue;
-        if (hide_identical && item.identical) continue;
-        items.push_back(std::move(item));
     }
     return items;
 }
@@ -150,17 +215,18 @@ std::string conflict_overview_members(const FileIndex& index) {
     std::map<std::pair<std::string, std::string>, PairStats> pairs; // winner, loser
     for (const auto& row : index.rows) {
         const auto view = view_path(row);
-        for (std::size_t i = 0; i < view.chain.size(); ++i) {
-            const auto key = mounted_copy_row(row.candidates[view.chain[i]]);
-            auto& entry = stats[key];
+        for (const auto copy : view.chain) {
+            auto& entry = stats[copy_row(row, copy)];
             ++entry.files;
-            if (i == 0 && !view.dropped) ++entry.used;
             if (view.chain.size() == 1 && !view.dropped) ++entry.no_conflicts;
-            if (i > 0) ++entry.loses;
-            if (i + 1 < view.chain.size()) {
-                ++entry.wins;
-                ++pairs[{key, mounted_copy_row(row.candidates[view.chain[i + 1]])}].files;
-            }
+        }
+        for (const auto copy : view.used) ++stats[copy_row(row, copy)].used;
+        for (const auto& link : view.links) {
+            const auto winner = copy_row(row, link.winner);
+            const auto loser = copy_row(row, link.loser);
+            ++stats[winner].wins;
+            ++stats[loser].loses;
+            ++pairs[{winner, loser}].files;
         }
         for (const auto& unread : view.unread) {
             auto& entry = stats[unread.row];

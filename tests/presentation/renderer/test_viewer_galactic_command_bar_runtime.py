@@ -193,6 +193,53 @@ func _process(_delta):
         planet = next(c for c in bar["controls"] if c["name"] == "b_planet_tab")
         self.assertTrue(planet["enabled"])
 
+    def test_state_art_keeps_its_own_size_whatever_the_icon_and_blank_are(self):
+        """GCF-02: a layer with the stock bar in which the lit pause button's art is larger than its blank and icon (which stay
+        alike), and the fast-forward button has a 2 x 2 blank and no icon."""
+        import xml.etree.ElementTree as ET
+        from tools.inventory.corpus import Corpus
+        from tools.inventory.mtd_inventory import parse_mtd
+        corpus = Corpus(GAME_ROOT)
+        sizes = {entry.name.lower(): (entry.width, entry.height) for entry in parse_mtd(
+            corpus.read_effective("foc", "Data/Art/Textures/mt_commandbar.mtd").data)}
+        lit, small = "i_button_flash.tga", "i_dialogue_frame_small_top_left.tga"
+        tree = ET.fromstring(corpus.read_effective("foc", "Data/XML/CommandBarComponents.xml").data)
+        components = {node.get("Name"): node for node in tree}
+        pause, fast = components["b_play_pause"], components["b_fast_forward"]
+        blank = pause.findtext("Blank_Texture_Name").strip().lower()
+        self.assertEqual(blank, pause.findtext("Icon_Texture_Name").strip().lower())
+        self.assertNotEqual(sizes[lit], sizes[blank])
+        pause.find("Selected_Texture_Name").text = lit
+        fast.find("Blank_Texture_Name").text = small
+        fast.remove(fast.find("Icon_Texture_Name"))
+        dark = fast.findtext("Disabled_Texture_Name").strip().lower()
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-state-art-"))
+        target = directory / "mod/Data/XML/CommandBarComponents.xml"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(ET.tostring(tree, encoding="utf-8"))
+        report = directory / "report.json"
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-galactic", "synthetic",
+            "--eawr-galactic-seat", "1", "--eawr-game-root", GAME_ROOT, "--eawr-mod-root", str(directory / "mod"),
+            "--eawr-galactic-paused", "yes", "--eawr-galactic-hud-fixture", "accessible", "--eawr-report", str(report),
+            "--eawr-capture", str(directory / "capture.png")],
+            cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        controls = {row["name"]: row for row in json.loads(report.read_text(encoding="utf-8"))["command_bar"]["controls"]}
+        scale = controls["b_play_pause"]["rect"][2] / sizes[blank][0]
+        for name, state, layer, texture in (("b_play_pause", "selected", "state_rect", lit),
+                                            ("b_play_pause", "selected", "flash_rect", lit),
+                                            ("b_fast_forward", "disabled", "state_rect", dark)):
+            with self.subTest(button=name, layer=layer):
+                row = controls[name]
+                self.assertEqual(row["state"], state, row)
+                x, y, width, height = row[layer]
+                bx, by, bw, bh = row["rect"]
+                for now, wanted in ((width, sizes[texture][0] * scale), (height, sizes[texture][1] * scale),
+                                    (x + width / 2, bx + bw / 2), (y + height / 2, by + bh / 2)):
+                    self.assertAlmostEqual(now, wanted, delta=0.1, msg=row)
+
     def test_multiplayer_preview_disables_clock_controls(self):
         data, _ = self.capture(1)
         self.assertEqual(data["command_bar"]["cycle"], "")

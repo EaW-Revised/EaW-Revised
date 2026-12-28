@@ -103,13 +103,18 @@ void space_contracts() {
     expect(idle_tags(object({{"Behavior", "dummy_starship"}}), MapKind::space).dummy_starship
                && idle_tags(object({{"SpaceBehavior", "DUMMY_STARSHIP"}}), MapKind::space).dummy_starship,
            "space: DUMMY_STARSHIP is read from Behavior and SpaceBehavior");
-    for (const std::string_view yes : {"yes", "TRUE", "1", " Yes\n"}) {
+    for (const std::string_view yes : {"yes", "TRUE", "1", " Yes\n", "Y", "t", "yess"}) {
         expect(idle_tags(object({{"Loop_Idle_Anim_00", std::string(yes)}}), MapKind::space).loop,
                "space: '" + std::string(yes) + "' loops");
     }
-    for (const std::string_view no : {"no", "0", "", "yess"}) {
+    for (const std::string_view no : {"no", "0", "", "TBD", "10", "on"}) {
         expect(!idle_tags(object({{"Loop_Idle_Anim_00", std::string(no)}}), MapKind::space).loop,
                "space: '" + std::string(no) + "' does not loop");
+    }
+    // ML-24: a variant's blank or TBD flag keeps its parent's value.
+    for (const char* blank : {"", "TBD"}) {
+        expect(idle_tags(placeholder_over("Loop_Idle_Anim_00", blank, "Yes"), MapKind::space).loop,
+               "space: a placeholder keeps the inherited loop flag");
     }
 }
 

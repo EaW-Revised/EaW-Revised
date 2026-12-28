@@ -16,6 +16,13 @@
 // fills it from the galactic data (Is_Listed + Is_Multiplayer, WGP-65) and every peer builds its own copy.
 namespace eawr::sim::galactic {
 
+// Credits and tech as the custom settings carry them. Tech is the level players see (a faction's internal level plus its
+// Displayed_Tech_Level_Adjustment, WGP-190), the same number for every faction; the start takes the adjustment off again (WGS-13).
+struct MpLobbyCustomValues {
+    std::int64_t credits{}, starting_tech{}, maximum_tech{};
+    friend bool operator==(const MpLobbyCustomValues&, const MpLobbyCustomValues&) = default;
+};
+
 // One faction row of a campaign, the lobby's unit of choice. `player` and `faction_id` are the lobby's own
 // numbering (the 1-based position in the campaign's faction list); the galaxy derives its real identities
 // from the roster these rows become, so they only have to agree between peers.
@@ -30,6 +37,8 @@ struct MpLobbyFaction {
     // entry's AI_Player_Control pair (GCMP-AI-01/03). False for Neutral and for an ambient faction the entry assigns
     // nothing: its seat stays passive, as in the original's multiplayer campaigns, which author no pairs.
     bool ai_controller{};
+    // What the campaign authors for this faction: the custom settings' start values while they are off (WGP-70).
+    MpLobbyCustomValues authored{};
     friend bool operator==(const MpLobbyFaction&, const MpLobbyFaction&) = default;
 };
 
@@ -42,8 +51,9 @@ struct MpLobbyCampaign {
     bool supports_custom_settings{};
     // GameConstants AutoResolveVoteDefaultTimeOut in seconds (stock 15): the room's default battle-vote timeout.
     std::int64_t vote_timeout_seconds{};
-    // Campaign limits for the custom starting and maximum tech (WGP-69); absent means the data states none.
+    // The campaign's own limits for the custom settings (WGP-68/69); a limit the data leaves out has a default (lobby_custom_limits).
     std::optional<std::int64_t> minimum_custom_tech, maximum_custom_tech;
+    std::optional<std::int64_t> minimum_custom_credits, maximum_custom_credits;
     std::vector<MpLobbyFaction> factions; // ascending player ID
     // Co-op on a single-player campaign entry (design B2): the entry's authored single-player rules apply and its
     // only playable faction is the Starting_Active_Player, held by every human seat. False for multiplayer entries.
@@ -52,8 +62,38 @@ struct MpLobbyCampaign {
     // own AI player types map the level to. An empty name is a level none of them authors. All empty: the campaign states
     // no list (no AI types known), and any authored name is accepted as before.
     std::array<std::string, 3> difficulties;
+    // The row's place in the host's list (WGP-66), as authored; the default is the campaign constructor's (WGP-74).
+    std::int64_t sort_order{1000};
     friend bool operator==(const MpLobbyCampaign&, const MpLobbyCampaign&) = default;
 };
+
+// The limits the custom settings are held to: the authored ones, else the campaign constructor's (WGP-74: credits 0 to 10000,
+// tech 1 to 5). A setup takes no negative credits or tech, so an authored negative minimum counts as 0.
+struct MpLobbyCustomLimits {
+    std::int64_t minimum_credits{0}, maximum_credits{10000}, minimum_tech{1}, maximum_tech{5};
+    // Whether any value fits (a mod can author a minimum above the maximum).
+    [[nodiscard]] bool usable() const noexcept { return minimum_credits <= maximum_credits && minimum_tech <= maximum_tech; }
+    [[nodiscard]] bool admits(const MpLobbyCustomValues& values) const noexcept {
+        return values.credits >= minimum_credits && values.credits <= maximum_credits && values.starting_tech >= minimum_tech
+            && values.maximum_tech >= values.starting_tech && values.maximum_tech <= maximum_tech;
+    }
+    // WGP-68/69: credits and starting tech into their limits, maximum tech into starting tech..upper limit. Needs usable limits.
+    [[nodiscard]] MpLobbyCustomValues clamp(const MpLobbyCustomValues& values) const noexcept {
+        MpLobbyCustomValues out;
+        out.credits = std::clamp(values.credits, minimum_credits, maximum_credits);
+        out.starting_tech = std::clamp(values.starting_tech, minimum_tech, maximum_tech);
+        out.maximum_tech = std::clamp(values.maximum_tech, out.starting_tech, maximum_tech);
+        return out;
+    }
+};
+[[nodiscard]] inline MpLobbyCustomLimits lobby_custom_limits(const MpLobbyCampaign& campaign) noexcept {
+    MpLobbyCustomLimits out;
+    out.minimum_credits = std::max<std::int64_t>(0, campaign.minimum_custom_credits.value_or(out.minimum_credits));
+    out.maximum_credits = campaign.maximum_custom_credits.value_or(out.maximum_credits);
+    out.minimum_tech = std::max<std::int64_t>(0, campaign.minimum_custom_tech.value_or(out.minimum_tech));
+    out.maximum_tech = campaign.maximum_custom_tech.value_or(out.maximum_tech);
+    return out;
+}
 
 // Whether `difficulty` is one of the campaign's entries (any case, as the AI setup compares); true when it states none.
 [[nodiscard]] inline bool lobby_difficulty_offered(const MpLobbyCampaign& campaign, const std::string_view difficulty) noexcept {

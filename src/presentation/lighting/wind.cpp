@@ -68,13 +68,6 @@ float advance_clock(const float seconds, const float delta) noexcept {
     return advanced;
 }
 
-float clock_at(const double seconds) noexcept {
-    if (!std::isfinite(seconds) || !(seconds > 0.0)) return 0.0F;
-    const double wrap = static_cast<double>(clock_wrap_seconds);
-    const double wrapped = std::fmod(seconds, wrap);
-    return static_cast<float>(wrapped == 0.0 ? wrap : wrapped);
-}
-
 assets::Vec3f bend_vector(const assets::Vec3f& wind, const float centre_x, const float centre_y,
                           const float seconds) noexcept {
     const float phase = two_pi * std::sin(two_pi * centre_x / bend_phase_dimension)

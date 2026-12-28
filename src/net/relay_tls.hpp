@@ -3,7 +3,7 @@
 #include "relay_protocol.hpp"
 #include "platform_socket.hpp"
 
-#ifndef _WIN32
+#if !defined(EAWR_RELAY_TLS_MBEDTLS) || !EAWR_RELAY_TLS_MBEDTLS
 #include <openssl/ssl.h>
 #endif
 
@@ -13,20 +13,20 @@
 #include <memory>
 
 namespace eawr::net::relay {
-#ifdef _WIN32
+#if defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
 struct TlsContext;
 using Context = std::shared_ptr<TlsContext>;
 #else
 using Context = std::shared_ptr<SSL_CTX>;
 #endif
 core::Result<Context> server_context(const std::string& certificate, const std::string& key);
-// Windows relay system trust supplements ROOT with cached, untrusted CA
-// intermediates. The HTTPS channel instead requires a complete server chain
-// against ROOT only. System relay contexts must be used through TlsStream:
+// Mbed TLS system trust: on Windows the ROOT store, supplemented with cached,
+// untrusted CA intermediates; on macOS the system trust anchors only. The HTTPS
+// channel instead requires a complete server chain against the anchors only. System relay contexts must be used through TlsStream:
 // its handshake completes mandatory verification before admitting application data.
 core::Result<Context> client_context(const std::string& ca, const std::string& pin);
-#ifdef _WIN32
-// Private contract seam: successfully parsed ROOT anchors in a system context.
+#if defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
+// Private contract seam: successfully parsed system anchors in a system context.
 std::size_t system_root_count(const Context& context);
 #endif
 // Private generator: a short negative lifetime produces an already expired
@@ -57,7 +57,7 @@ public:
     bool finish_writes(); // half-close only after queued application frames drain
     std::size_t take_read_bytes() { const auto result = read_bytes_; read_bytes_ = 0; return result; }
 private:
-#ifdef _WIN32
+#if defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
     struct Native;
     std::unique_ptr<Native> native_;
 #else
@@ -67,7 +67,7 @@ private:
 #endif
     Context context_;
     socket::Handle handle_;
-#ifndef _WIN32
+#if !defined(EAWR_RELAY_TLS_MBEDTLS) || !EAWR_RELAY_TLS_MBEDTLS
     SSL* ssl_{};
 #endif
     std::string pin_;

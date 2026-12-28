@@ -80,6 +80,21 @@ void test_catalog_and_parser(){
     auto truncated=fixture;truncated.pop_back();const auto rejected=particles::load_alo(truncated,"truncated.alo");expect(!rejected&&rejected.error().code==particles::diagnostic_codes::structure,"enclosing bounds reject truncation");
 }
 
+// PS-24: the stored inward acceleration pushes away from the emitter when positive, on the ordinary and the simple path.
+void test_inward_acceleration_from_a_file(){
+    for(const float stored:{3.0F,-3.0F})for(const bool simple:{false,true}){
+        auto loaded=particles::load_alo(legacy_fixture(scalar(4),scalar(4),vector3(1,0,0),mini(0x0b,scalar(stored))),"radial.alo");
+        expect(bool(loaded),"radial fixture parses");
+        if(!loaded)return;
+        // The fixture's wind flag selects the ordinary path; without it the authored acceleration opens the simple one.
+        if(simple)loaded.value().emitters[0].wind_response=0;
+        particles::CpuSystem cpu(loaded.value(),7,8);
+        static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));static_cast<void>(cpu.advance(0.25F));
+        expect(!cpu.particles().empty()&&close(cpu.particles()[0].velocity.x,(1+stored)*0.25F),
+            "a positive inward acceleration moves a particle away from its emitter");
+    }
+}
+
 void test_malformed_numeric_inputs(){
     const auto short_scalar=particles::load_alo(legacy_fixture(Bytes{std::byte{0},std::byte{0},std::byte{0}}),"short-scalar.alo");
     expect(!short_scalar&&short_scalar.error().code==particles::diagnostic_codes::structure,"wrong-sized float property is rejected");
@@ -1716,6 +1731,55 @@ void test_independent_emitter_capacity() {
         "every-vertex burst exposes clamp-before-multiply admission and dropped count");
 }
 
+// #12302: what an attached map effect asks for. No minimum and no fallback: a light that keeps one particle alive needs two.
+void test_authored_request() {
+    auto light = base_emitter();
+    light.bursting = true; light.stop_time = 0; light.particles_per_interval = 1; light.spawn_interval = 1; light.lifetime = 1;
+    particles::SystemDefinition system; system.emitters = {light};
+    expect(particles::authored_request(system) == 2, "a blinking light asks for its one particle and one step of overlap");
+    particles::CpuSystem blinking(system, 5, particles::authored_request(system));
+    std::size_t spawned = 0;
+    for (int tick = 0; tick < 900; ++tick) {
+        const auto step = blinking.advance(1.0F / 30.0F);
+        spawned += step.spawned;
+        expect(step.dropped_at_capacity == 0, "the authored request holds every birth of the light");
+    }
+    expect(spawned > 25, "the light kept blinking");
+
+    auto smoke = base_emitter();
+    smoke.bursting = false; smoke.stop_time = 0; smoke.particles_per_interval = 200; smoke.spawn_interval = 1; smoke.lifetime = 4;
+    system.emitters = {smoke, light};
+    const auto request = particles::authored_request(system);
+    expect(request > 800 && request < 820, "independent emitters add up, each with its own rate and lifetime");
+    particles::CpuSystem dense(system, 9, request);
+    for (int tick = 0; tick < 600; ++tick)
+        expect(dense.advance(1.0F / 30.0F).dropped_at_capacity == 0, "the authored request holds a dense effect");
+
+    auto parent = base_emitter();
+    parent.bursting = true; parent.stop_time = 0; parent.particles_per_interval = 2; parent.spawn_interval = 20; parent.lifetime = 10;
+    auto child = parent; child.particles_per_interval = 100; child.spawn_interval = 0.1F;
+    child.creator_id = 39; child.parent_emitter = 1;
+    system.emitters = {child, parent};
+    expect(particles::authored_request(system) == 5003 * 2 + 2, "a child asks for its clamped base once per parent particle");
+
+    auto mesh = mesh_emitter(particles::MeshSpawnMode::every_vertex);
+    mesh.bursting = true; mesh.stop_time = 0; mesh.particles_per_interval = 3; mesh.spawn_interval = 20; mesh.lifetime = 1;
+    system.emitters = {mesh};
+    expect(particles::authored_request(system, 8) == 24, "an every-vertex effect asks once per vertex of its mesh");
+    expect(particles::authored_request(system) == 1, "without a mesh it is still admitted, so its own cause is reported");
+    system.emitters = {mesh, mesh};
+    expect(particles::authored_request(system, std::numeric_limits<std::size_t>::max())
+            == std::numeric_limits<std::size_t>::max(), "absurd multiplicities saturate instead of wrapping");
+    system.emitters = {light}; system.emitters[0].cpu_ready = false;
+    expect(particles::authored_request(system) == 1, "an effect that cannot run asks for one");
+
+    expect(particles::land_map_particles_left(0) == particles::land_map_particle_limit
+        && particles::land_map_particles_left(particles::land_map_particle_limit - 1) == 1
+        && particles::land_map_particles_left(particles::land_map_particle_limit) == 0
+        && particles::land_map_particles_left(std::numeric_limits<std::size_t>::max()) == 0,
+        "the protection total runs out without wrapping");
+}
+
 void test_dynamic_corruption_inputs(){
     auto emitter=base_emitter();emitter.bursting=true;emitter.particles_per_interval=16;
     emitter.spawn_interval=1;emitter.stop_time=0;emitter.lifetime=10;emitter.velocity.shape=particles::Shape::point;
@@ -1750,6 +1814,81 @@ void test_dynamic_corruption_inputs(){
         "PS-17 every-vertex energy truncates the scaled batch instead of applying random birth gates");
 }
 
+// Storage for what can live at once instead of the full reserve: every particle, slot and mask stays the same.
+void test_needed_storage(){
+    const auto twins=[](const particles::SystemDefinition& system,const std::size_t capacity){
+        return std::pair{particles::CpuSystem(system,99,capacity),
+            particles::CpuSystem(system,99,capacity,std::nullopt,particles::ParticleStorage::needed)};
+    };
+    const auto play=[](auto& pair,const int ticks,const char* message){
+        auto& [full,needed]=pair;std::size_t peak{};bool same=true;
+        for(int tick=0;tick<ticks;++tick){
+            const auto a=full.advance(1.0F/30.0F),b=needed.advance(1.0F/30.0F);
+            same=same&&a.spawned==b.spawned&&a.killed==b.killed&&a.dropped_at_capacity==b.dropped_at_capacity
+                &&a.instances_dropped_at_capacity==b.instances_dropped_at_capacity&&same_particles(full,needed);
+            for(std::size_t index=0;same&&index<full.particles().size();++index)
+                same=full.particles()[index].draw_slot==needed.particles()[index].draw_slot
+                    &&full.particles()[index].draw_eligible==needed.particles()[index].draw_eligible;
+            peak=std::max(peak,needed.particles().size());
+        }
+        expect(same,message);
+        return peak;
+    };
+    // The shape of a ship fire: one burst of long-lived sparks, each with a trail. The full reserve is made for a burst
+    // that repeats for ever, times the trail of every one.
+    auto sparks=base_emitter();sparks.bursting=true;sparks.particles_per_interval=4;sparks.spawn_interval=0.05F;
+    sparks.stop_time=0.05F;sparks.lifetime=6;sparks.velocity.shape=particles::Shape::sphere;sparks.velocity.radius_max=5;
+    auto trail=base_emitter();trail.creator_id=39;trail.parent_emitter=0;trail.particles_per_interval=20;
+    trail.spawn_interval=1;trail.stop_time=0;trail.lifetime=1;
+    particles::SystemDefinition fire;fire.emitters={sparks,trail};
+    auto fires=twins(fire,particles::authored_request(fire));
+    for(auto* cpu:{&fires.first,&fires.second})expect(bool(cpu->set_detail({0.4F,1,true})),"the draw mask is on");
+    const auto capacities=fires.second.emitter_capacities();
+    expect(capacities[0].reserved>400&&capacities[0].stored==12&&capacities[1].reserved>8000&&capacities[1].stored==12*22,
+        "a limited number of bursts bounds the storage, not the reserve");
+    const auto memory=fires.second.reserved_memory_bytes();
+    expect(memory*10<fires.first.reserved_memory_bytes(),"the storage follows what can live at once");
+    const auto peak=play(fires,300,"a fire keeps its particles, slots and draw mask");
+    expect(peak>30&&peak<=12+12*22&&fires.second.reserved_memory_bytes()==memory,"the storage is enough, nothing grows");
+
+    // Several bursts, also when the effect is prewarmed: every one of them fits, and nothing more is stored.
+    for(const float skip:{0.0F,1.5F}){
+        auto bursts=sparks;bursts.particles_per_interval=6;bursts.spawn_interval=0.2F;bursts.stop_time=3*0.2F;bursts.skip_time=skip;
+        particles::SystemDefinition several;several.emitters={bursts,trail};
+        auto pair=twins(several,particles::authored_request(several));
+        const auto plan=pair.second.emitter_capacities();
+        expect(plan[0].stored>=24&&plan[0].stored<=36&&plan[0].reserved>150,"a few bursts are stored, a repeating one is reserved");
+        const auto ready=pair.second.reserved_memory_bytes();
+        const auto alive=play(pair,300,"several bursts keep their particles");
+        expect(alive>=24&&pair.second.reserved_memory_bytes()==ready,"several bursts fit without growing");
+    }
+    // A burst without an end keeps its full reserve.
+    auto endless=sparks;endless.stop_time=0;endless.lifetime=2;
+    particles::SystemDefinition repeating;repeating.emitters={endless,trail};
+    auto repeats=twins(repeating,particles::authored_request(repeating));
+    for(const auto& capacity:repeats.second.emitter_capacities())
+        expect(capacity.stored==capacity.reserved,"endless bursts store what they reserve");
+    expect(repeats.second.reserved_memory_bytes()==repeats.first.reserved_memory_bytes(),"endless bursts take the same memory");
+    static_cast<void>(play(repeats,150,"endless bursts keep their particles"));
+
+    // Sparks that outlive their short-lived parents by far: more than the estimate, less than the reserve.
+    auto parents=base_emitter();parents.particles_per_interval=10;parents.spawn_interval=1;parents.stop_time=0;parents.lifetime=0.1F;
+    auto debris=base_emitter();debris.creator_id=40;debris.parent_emitter=0;debris.bursting=true;debris.particles_per_interval=5;
+    debris.spawn_interval=0.05F;debris.stop_time=0.05F;debris.lifetime=10;
+    particles::SystemDefinition shower;shower.emitters={parents,debris};
+    auto showers=twins(shower,particles::authored_request(shower));
+    const auto start=showers.second.reserved_memory_bytes();
+    const auto stored=showers.second.emitter_capacities()[1].stored;
+    const auto most=play(showers,360,"storage that grows changes no particle");
+    expect(most>stored&&showers.second.reserved_memory_bytes()>start
+        &&showers.second.reserved_memory_bytes()<showers.first.reserved_memory_bytes(),"births past the storage grow it");
+    // A new generation keeps the grown storage.
+    const auto grown=showers.second.reserved_memory_bytes();
+    showers.first.reset(5);showers.second.reset(5);
+    static_cast<void>(play(showers,360,"a reset system repeats in both"));
+    expect(showers.second.reserved_memory_bytes()==grown,"the second generation finds its storage ready");
+}
+
 } // namespace
 
 int main(const int argc,char** argv){
@@ -1767,6 +1906,7 @@ int main(const int argc,char** argv){
     test_walk_motion();
     test_mixed_emitter_elapsed_clock();
     test_independent_emitter_capacity();
+    test_needed_storage();
     if(argc==3&&std::string(argv[1])=="--inspect-alo"){
         std::ifstream input(argv[2],std::ios::binary);std::vector<char> raw((std::istreambuf_iterator<char>(input)),{});Bytes bytes(raw.size());
         for(std::size_t index=0;index<raw.size();++index)bytes[index]=static_cast<std::byte>(raw[index]);
@@ -1774,6 +1914,6 @@ int main(const int argc,char** argv){
         std::size_t ready{};for(const auto& emitter:loaded.value().emitters)if(emitter.cpu_ready)++ready;
         std::cout<<"emitters="<<loaded.value().emitters.size()<<" cpu_ready="<<ready<<'\n';return 0;
     }
-    test_catalog_and_parser();test_malformed_numeric_inputs();test_mesh_parser();test_mesh_cpu_sampling();test_mesh_frames_and_capacity();test_mesh_surface_size_offset();test_lifetime_variation();test_creator_killers_and_translation();test_emitter_translater_follows_rotation();test_emitter_translater_local_acceleration();test_modifier_families();test_uv_cell_is_integer_part();test_resource_bound();test_parent_lifecycle();test_parent_id_survives_live_compaction();test_parent_inward_speed_uses_system_origin();test_runtime_numeric_inputs();
-    test_detach_before_first_spawn_and_schedule_boundary();test_detach_after_births_drains();test_repeated_detach_is_stable();test_detach_keeps_parent_chains();test_detach_fixed_seed_schedule();test_skip_and_freeze_times();test_prewarm_boundaries();test_prewarmed_capacity();test_continuous_mesh_capacity();test_continuous_capacity();test_burst_capacity();std::cout<<"particle CPU contracts passed\n";
+    test_catalog_and_parser();test_inward_acceleration_from_a_file();test_malformed_numeric_inputs();test_mesh_parser();test_mesh_cpu_sampling();test_mesh_frames_and_capacity();test_mesh_surface_size_offset();test_lifetime_variation();test_creator_killers_and_translation();test_emitter_translater_follows_rotation();test_emitter_translater_local_acceleration();test_modifier_families();test_uv_cell_is_integer_part();test_resource_bound();test_parent_lifecycle();test_parent_id_survives_live_compaction();test_parent_inward_speed_uses_system_origin();test_runtime_numeric_inputs();
+    test_detach_before_first_spawn_and_schedule_boundary();test_detach_after_births_drains();test_repeated_detach_is_stable();test_detach_keeps_parent_chains();test_detach_fixed_seed_schedule();test_skip_and_freeze_times();test_prewarm_boundaries();test_prewarmed_capacity();test_continuous_mesh_capacity();test_continuous_capacity();test_burst_capacity();test_authored_request();std::cout<<"particle CPU contracts passed\n";
 }

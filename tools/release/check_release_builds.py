@@ -22,9 +22,11 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/common"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hidden_console  # noqa: E402
 
 hidden_console.install()
+import update_manifest  # noqa: E402
 
 # The build-identity text the CMake build puts into the binaries.
 IDENTITY = re.compile(rb"[0-9][A-Za-z0-9_.-]*\+[0-9a-f]{40}(?:\+dirty)?\+gcsync[0-9]+")
@@ -37,9 +39,11 @@ SQUASHFS_MAGIC = b"hsqs"
 # "Start EAWR from Steam" when the kit lacks it. The stand-in embeds no build identity, so only its presence and mark are checked.
 WINDOWS_PLAYER = re.compile(r"-windows-x64-player\.zip$")
 STAND_IN = "eawr_steam_start.exe"
-# The Mac app is built by the public repository's job from the public tag and has no online play, so it never meets a
-# player of another platform: its files must name one unchanged build, not the build of the other archives.
+# The Mac app is built by the public repository's job from the public tag, so its build identity is its own and it never
+# meets a player of another platform, online or on the LAN: its files must name one unchanged build, not the build of
+# the other archives.
 MAC_APP = re.compile(r"-macos-arm64\.zip$")
+MAC_MANIFEST = update_manifest.MACOS_MANIFEST_NAME
 STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
 
 
@@ -108,9 +112,31 @@ def stand_in_problem(path: Path) -> str | None:
     return None
 
 
+def mac_manifest_problems(release: Path, builds: dict[str, set[str]]) -> list[str]:
+    """Why the Mac app and its update manifest do not belong together. `builds`: the identities in each Mac app of the folder."""
+    file = release / MAC_MANIFEST
+    if not file.is_file():
+        return [f"{MAC_MANIFEST} is missing: Mac launchers would not see {name} (tools/release/update_manifest.py --mac-app)"
+                for name in sorted(builds)]
+    if not builds:
+        return [f"{MAC_MANIFEST} has no Mac app beside it"]
+    try:
+        manifest = json.loads(file.read_text(encoding="utf-8"))
+        update_manifest.validate_macos(manifest)
+        name = manifest["archive"]["name"]
+        if name not in builds:
+            return [f"{MAC_MANIFEST} names {name}, which is not in the folder"]
+        rebuilt = update_manifest.build_macos(release / name, manifest["version"], manifest["build_id"], manifest["channel"], manifest["notes"])
+    except ValueError as error:
+        return [f"{MAC_MANIFEST}: {error}"]
+    problems = [] if rebuilt == manifest else [f"{MAC_MANIFEST} does not describe {name}"]
+    return problems + [f"{MAC_MANIFEST}: build_id {manifest['build_id']} is not the build of {name} ({identity})"
+                       for identity in sorted(builds[name]) if identity.split("+")[1] != manifest["build_id"]]
+
+
 def check(release: Path) -> tuple[list[str], list[str]]:
     """(one line for each archive, problems). No problems means one build for the whole release."""
-    lines, problems, builds = [], [], {}
+    lines, problems, builds, mac_builds = [], [], {}, {}
     archives = sorted(path for path in release.iterdir() if path.suffix in (".zip", ".AppImage"))
     if not archives:
         problems.append(f"no release archives in {release}")
@@ -130,6 +156,8 @@ def check(release: Path) -> tuple[list[str], list[str]]:
             problems.append(f"{path.name}: no file with a build identity")
         lines.append(f"{path.name}: {', '.join(sorted(found)) or 'none'}")
         mac = MAC_APP.search(path.name)
+        if mac:
+            mac_builds[path.name] = found
         if mac and len(found) > 1:
             problems.append(f"{path.name}: its files are from different builds ({', '.join(sorted(found))})")
         for identity in found:
@@ -154,7 +182,7 @@ def check(release: Path) -> tuple[list[str], list[str]]:
         for identity, names in sorted(builds.items()):
             if identity.split("+")[1] != build_id:
                 problems.append(f"{name}: build_id {build_id} is not the build of {', '.join(names)} ({identity})")
-    return lines, problems
+    return lines, problems + mac_manifest_problems(release, mac_builds)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -18,6 +18,8 @@ import threading
 import time
 from pathlib import Path
 
+from gns_wan_proxy import receive
+
 
 def run(args, policy, interval, phase_lag, deferred="default"):
     arm = f"{policy}-i{interval}-phase{phase_lag}-deferred-{deferred}"
@@ -61,8 +63,9 @@ def run(args, policy, interval, phase_lag, deferred="default"):
                 rng = [random.Random(args.seed), random.Random(args.seed + 1)]
                 while not done.is_set():
                     now = time.monotonic()
-                    if select.select([proxy], [], [], .001)[0]:
-                        packet, source = proxy.recvfrom(65536)
+                    datagram = receive(proxy) if select.select([proxy], [], [], .001)[0] else None
+                    if datagram:
+                        packet, source = datagram
                         direction = int(source == target)
                         if direction == 0:
                             client = source

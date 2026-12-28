@@ -1,5 +1,5 @@
 // DC-4 #8372: the debug command over the tactical lockstep adapter. A peer's debug input is refused where the agreed setup
-// has no permission, and applied identically on both peers where it does.
+// has no permission, and applied identically on both peers where it does. #12483: also each seat's share of the order limit.
 #include "../support/check.hpp"
 #include "eawr/net/tactical_adapter.hpp"
 #include "eawr/sim/replay.hpp"
@@ -65,9 +65,73 @@ void cross_player(const std::vector<tactical::SeatBinding>& bindings, const std:
         name + ": the battle records " + std::to_string(applied) + " debug command(s)");
 }
 
+// #12483: one player floods a battle of three sides with a limit of 96 orders. Half of it is reserved, 16 orders for each side, so
+// the flood gets 64 and the other player still has all of its own 16, whether it orders before, between or after the flood.
+void order_limit_is_shared_fairly() {
+    static const sim::InlineExecutor executor;
+    const auto battle = [] {
+        auto session = tactical::TacticalSession::create(setup(false));
+        if (session) session.value().set_order_bound(96);
+        return session;
+    };
+    const auto order = [](tactical::TacticalSession& session, const std::uint64_t tick, const tactical::PlayerId player, const std::uint64_t sequence) {
+        return session.submit({{tick, player, sequence}, {player == 1 ? 10U : 11U}, tactical::StopPayload{}});
+    };
+    auto late = battle();
+    auto mixed = battle();
+    if (!late || !mixed) { expect(false, "the battles create"); return; }
+    std::size_t flood = 0;
+    for (std::uint64_t sequence = 0; sequence < 40; ++sequence) flood += order(late.value(), 0, 2, sequence) ? 1U : 0U;
+    expect(static_cast<bool>(late.value().step(executor)), "the flooded tick runs");
+    for (std::uint64_t sequence = 0; sequence < 40; ++sequence) flood += order(late.value(), 1, 2, sequence) ? 1U : 0U;
+    expect(flood == 64, "the flooding player gets the free half and its own part");
+    const auto refused = order(late.value(), 1, 2, 40);
+    expect(!refused && refused.error().code == tactical::diagnostic_codes::resource_limit, "its next order is refused as a limit");
+    std::size_t honest = 0;
+    for (std::uint64_t sequence = 0; sequence < 20; ++sequence) honest += order(late.value(), 1, 1, sequence) ? 1U : 0U;
+    expect(honest == 16, "the other player's first order comes after the flood and its whole part is there");
+    expect(static_cast<bool>(late.value().submit_object_turn({1, {10, 1, tactical::AbilityKind::defend, tactical::AbilityAction::activate, 0, {}}})),
+        "a full order record does not refuse an object's ability use");
+    // The same orders in another arrival order: all taken, as a restore that submits the recorded orders again needs.
+    std::size_t taken = 0;
+    for (std::uint64_t sequence = 0; sequence < 64; ++sequence) {
+        if (sequence < 16) taken += order(mixed.value(), 0, 1, sequence) ? 1U : 0U;
+        taken += order(mixed.value(), 0, 2, sequence) ? 1U : 0U;
+    }
+    expect(taken == 80, "the verdict does not depend on the arrival order");
+}
+
+// Past its share a seat's orders are dropped on every peer; the other seat's order and the session go on, and a quit counts.
+void adapter_drops_only_the_flooding_seat() {
+    const std::vector<tactical::SeatBinding> bindings{{{1}, 1}, {{2}, 2}};
+    const auto share = sim::seat_order_share(tactical::max_commands, bindings.size());
+    const auto input = [&](const std::uint32_t seat, const std::uint64_t sequence, const tactical::CommandPayload& payload) {
+        const sim::SeatCommandKey key{0, {seat}, sequence};
+        const bool quits = std::holds_alternative<tactical::QuitPayload>(payload);
+        auto bytes = net::encode_tactical_input(key, bindings[seat - 1],
+            {quits ? std::vector<sim::EntityId>{} : std::vector<sim::EntityId>{seat == 1 ? 10U : 11U}, payload});
+        expect(static_cast<bool>(bytes), "the input encodes");
+        return net::SeatInput{key, bytes ? std::move(bytes).value() : std::vector<std::uint8_t>{}};
+    };
+    const std::vector<net::SeatInput> turn{input(1, 0, tactical::StopPayload{}), input(2, share - 1, tactical::StopPayload{}),
+        input(2, share, tactical::StopPayload{}), input(2, share + 1, tactical::StopPayload{})};
+    auto first = adapter(false, bindings);
+    auto second = adapter(false, bindings);
+    auto leaving = adapter(false, bindings);
+    if (!first || !second || !leaving) { expect(false, "the adapters create"); return; }
+    for (auto* peer : {first.get(), second.get()})
+        expect(static_cast<bool>(peer->install(turn)) && static_cast<bool>(peer->step()), "the session goes on");
+    expect(first->simulation().executed_commands().size() == 2, "seat 1's order and seat 2's last one inside its share run");
+    expect(first->state_hash() == second->state_hash(), "both peers agree");
+    expect(static_cast<bool>(leaving->install(std::vector{input(2, share + 5, tactical::QuitPayload{})})) && static_cast<bool>(leaving->step())
+        && leaving->simulation().executed_commands().size() == 1, "a quit counts past the share");
+}
+
 } // namespace
 
 int main() {
+    order_limit_is_shared_fairly();
+    adapter_drops_only_the_flooding_seat();
     const std::vector<tactical::SeatBinding> bindings{{{1}, 1}, {{2}, 2}};
     const sim::SeatCommandKey key{0, {1}, 0};
     const net::LocalIntent debug{{10}, tactical::ScriptInvulnerablePayload{true}, true};

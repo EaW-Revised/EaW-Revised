@@ -7,6 +7,7 @@
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
 #include "eawr/data/ui/shell_anchors.hpp"
 #include "eawr/core/load_note.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/icon_fit.hpp"
 
 #include <algorithm>
@@ -70,6 +71,12 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     return false;
 }
 
+// GHUD-S91: the number of a production card, from its name `b_Create_NN` (at least two digits, no other spelling). A filter
+// button is never a card, whatever it is called: a mod names its unit filters b_Create_26 and up.
+[[nodiscard]] std::optional<std::size_t> production_slot_index(const data::ui::CommandBarComponent& component);
+// Whether the bar builds this component as one of its `slots` production cards (production_slot_count) or as a queue slot.
+[[nodiscard]] bool is_production_component(const data::ui::CommandBarComponent& component, std::size_t slots);
+
 [[nodiscard]] inline std::vector<std::string> command_filter_names(const data::ui::CommandBarCatalog& catalog) {
     std::vector<std::string> names;
     for (const auto& component : catalog.components())
@@ -84,6 +91,27 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     note.object = std::string(texture); note.tag = "Texture_Name"; note.authored_value = std::string(texture);
     note.action = core::LoadAction::runtime_degraded; note.phase = core::LoadPhase::runtime;
     note.message = "UI texture is in neither the mounted atlas nor a loose file; the control draws without it";
+    return note;
+}
+
+// The same note with the place that authored the name (#8880): the tag, file, line and layer of the first command-bar
+// component that lists the texture, so a mod's own bar is not reported as stock. `component` limits the search to that
+// component. A name no component lists (a shell mesh texture, a production icon) keeps the plain note.
+[[nodiscard]] inline core::LoadNote unresolved_ui_texture_note(const std::string_view texture,
+    const data::ui::CommandBarCatalog& catalog, const std::string_view component = {}) {
+    auto note = unresolved_ui_texture_note(texture);
+    for (const auto& row : catalog.components()) {
+        if (!component.empty() && !core::iequals(row.name, component)) continue;
+        for (const auto& entry : row.fields) {
+            if (!data::ui::to_string(entry.field).ends_with("_Texture_Name")) continue;
+            const auto names = row.list(entry.field);
+            if (std::none_of(names.begin(), names.end(), [&](const auto& name) { return core::iequals(name, texture); })) continue;
+            note.tag = std::string(data::ui::to_string(entry.field));
+            note.file = row.logical_path; note.line = entry.line;
+            if (!row.layer_id.empty()) note.layer.mod_id = row.layer_id;
+            return note;
+        }
+    }
     return note;
 }
 
@@ -122,6 +150,20 @@ struct CommandButtonGeometry final {
         composite_tab ? anchor.rect : hit, std::move(mesh)};
 }
 
+// HCB-66 for the radar (#11433): its mesh's triangles in fractions of the anchor's rectangle, whatever size it is drawn at.
+// A mod's radar is a disc whose rectangle also covers most of the buttons around its rim; stock's is the whole square.
+// Shell y points up, the control's y down: 0 is the top edge. Empty (no mesh): the whole rectangle.
+[[nodiscard]] inline std::vector<std::array<float, 2>> radar_hit_mesh(const data::ui::ShellAnchor& anchor) {
+    std::vector<std::array<float, 2>> mesh;
+    if (anchor.rect.width <= 0 || anchor.rect.height <= 0) return mesh;
+    mesh.reserve(anchor.triangles.size() * 3);
+    for (const auto& triangle : anchor.triangles)
+        for (const auto& vertex : triangle.vertices)
+            mesh.push_back({(vertex.position.x - anchor.rect.x) / anchor.rect.width,
+                (anchor.rect.y + anchor.rect.height - vertex.position.y) / anchor.rect.height});
+    return mesh;
+}
+
 // Each retained layer uses its own texture dimensions, centred on the button artwork (#8366: the one icon rule,
 // presentation::ui::fit_icon_rect, natural mode; EawrHudButton::set_icon_fit draws slots the same way).
 [[nodiscard]] inline data::ui::ReferenceRect command_layer_rect(float width, float height,
@@ -129,6 +171,13 @@ struct CommandButtonGeometry final {
     const auto rect = presentation::ui::fit_icon_rect(width, height, texture_width, texture_height, scale,
         presentation::ui::IconFitMode::natural);
     return {rect.x, rect.y, rect.width, rect.height};
+}
+
+// GHUD-S73/HCB-12g: a button that does not swap its textures draws its blank, icon and state art each at that texture's own
+// size, whatever the button is called: a mod may give a clock button a 1 x 1 blank and leave the picture to its icon.
+// The bar's `slots` production cards and its queue slots have their own icon rule (GHUD-S74, PU-63).
+[[nodiscard]] inline bool command_layers_keep_size(const data::ui::CommandBarComponent& component, const std::size_t slots) {
+    return !component.flag(data::ui::Field::swap_texture) && !is_production_component(component, slots);
 }
 
 // GHUD-R01..R03: nonnegative balances truncate; income previews still round.
@@ -379,6 +428,30 @@ struct PlanetHudView final {
     // everything keeps the tray's handle.
     bool has_choices{};
     friend bool operator==(const PlanetHudView&, const PlanetHudView&) = default;
+};
+
+// The space and ground production tabs of the command bar: one choice for the whole campaign, not one per planet.
+class ProductionTabs final {
+public:
+    [[nodiscard]] bool space() const noexcept { return space_; }
+    // Whether the ground tab takes a press.
+    [[nodiscard]] bool ground_enabled() const noexcept { return ground_enabled_; }
+    void press_space() noexcept { space_ = true; }
+    // False when the tab is disabled and the press did nothing.
+    bool press_ground() noexcept {
+        if (!ground_enabled_) return false;
+        space_ = false;
+        return true;
+    }
+    // The bar shows this planet, or none. A planet without a surface disables the ground tab and presses the space tab, so
+    // space stays on for the next planet too. No planet, or an undiscovered one, leaves both tabs as they were (WGUI-34).
+    void show(const PlanetHudFacts* selected) noexcept {
+        if (!selected || !selected->discovered) return;
+        ground_enabled_ = selected->surface_accessible;
+        if (!ground_enabled_) space_ = true;
+    }
+private:
+    bool space_{}, ground_enabled_{true};
 };
 
 struct ObjectNameComponent final {

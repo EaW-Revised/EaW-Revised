@@ -1,4 +1,7 @@
 #include "scene_test_support.hpp"
+#include "../support/compiled_effect.hpp"
+#include "eawr/scene/checked_effects.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/assets/asset_names.hpp"
 #include "eawr/presentation/ui/startup_splash.hpp"
 #include <bit>
@@ -287,6 +290,37 @@ void asset_name_contracts() {
         && surfaces[0].textures[0].resolved.empty()
         && surfaces[0].textures[0].declared == "Folder.With.Dots/HULL.PNG",
         "scene miss retains the authored diagnostic name and unresolved placeholder input");
+}
+
+void highest_alternate_contracts() {
+    eawr::assets::Model model;
+    model.meshes.resize(1);
+    model.meshes[0].name = "Turret";
+    expect(!eawr::scene::highest_alternate(model), "WBS-03: a model without a damage stage has no highest one");
+    model.proxies.resize(3);
+    model.proxies[0].name = "p_smoke_small01_ALT1";
+    model.proxies[1].name = "p_fire_small01_ALT2";
+    model.proxies[2].name = "p_steam00";
+    expect(eawr::scene::highest_alternate(model) == 2U,
+        "WBS-03: a turret's stages exist as effects alone, and those count");
+    model.meshes[0].name = "Hull_ALT3";
+    model.meshes[0].visible = false;
+    expect(eawr::scene::highest_alternate(model) == 3U, "WBS-03: every mesh counts, a hidden one as well");
+}
+
+void effect_detail_level_contracts() {
+    eawr::assets::Model model;
+    model.meshes.resize(1);
+    model.meshes[0].name = "Hull";
+    model.proxies.resize(1);
+    model.proxies[0].name = "p_lamp_ALT0";
+    expect(!eawr::scene::effect_detail_level(model, 1.0F), "a model without detail levels selects none for its effects");
+    model.meshes[0].name = "Hull_LOD2";
+    model.proxies[0].name = "p_lamp_ALT0_LOD1";
+    expect(eawr::scene::effect_detail_level(model, 1.0F) == 2U && eawr::scene::effect_detail_level(model, 0.5F) == 1U
+        && eawr::scene::effect_detail_level(model, 0.0F) == 0U, "the effects use the level the meshes are drawn in");
+    model.meshes[0].name = "Hull";
+    expect(eawr::scene::effect_detail_level(model, 1.0F) == 1U, "a level that only an effect names counts too");
 }
 
 void shared_model_cache_contracts() {
@@ -800,6 +834,12 @@ void missing_material_effect_contracts() {
     expect(!missing_material_effect(access, "INVENTEDMISSING.FXO"), "source presence also prevents the missing-file route");
     assets.files.insert("effects/with.dots/present.fxo");
     expect(!missing_material_effect(access, "Effects\\With.Dots\\Present.fx"), "lookup preserves directory dots");
+    expect(missing_material_effect(access, "InventedGround.fxo"), "an effect in no search directory is missing");
+    assets.files.insert("data/art/shaders/terrain/inventedground.fxo");
+    expect(!missing_material_effect(access, "Inventedground.fxo") && !missing_material_effect(access, "InventedGround.fx"),
+        "a model effect is also found in the terrain effect directory");
+    assets.files.insert("data/art/shaders/elsewhere/inventedelsewhere.fxo");
+    expect(missing_material_effect(access, "InventedElsewhere.fxo"), "any other folder is not searched");
     auto fixture = model({"MeshGloss.fx", "InventedAbsent.fx", "EawrUnlisted.fx"}, "absent_texture.dds", {});
     assets.models.emplace("data/art/models/missing_effect.alo", std::move(fixture));
     const auto surfaces = eawr::scene::construction_surfaces(access, "data/art/models/missing_effect.alo");
@@ -818,8 +858,8 @@ void missing_material_effect_contracts() {
 void planet_effect_contracts() {
     using eawr::scene::is_planet_effect;
     expect(is_planet_effect("Planet.fx") && is_planet_effect("PLANET.FX") && !is_planet_effect("Planet_Deathstar.fx")
-               && !is_planet_effect("Planet.fxo") && !is_planet_effect("Nebula.fx") && !is_planet_effect(""),
-        "only the exact stock planet name, ASCII case-insensitive, is the planet material");
+               && is_planet_effect("Planet.fxo") && !is_planet_effect("Planet") && !is_planet_effect("Nebula.fx") && !is_planet_effect(""),
+        "only the stock planet name, in its source or compiled spelling, is the planet material");
     Assets assets;
     assets.files.insert("data/art/shaders/planet.fxo");
     assets.models.emplace("data/art/models/eawr_planet_unit.alo",
@@ -836,11 +876,159 @@ void planet_effect_contracts() {
     expect(surfaces[1].supported && !surfaces[1].planet_effect && surfaces[1].technique == "sph_t0"
                && eawr::scene::material_selector(surfaces[1]) != nullptr,
         "a legacy surface beside it keeps its selector and no planet flag");
+    // CEM-12: under a mod whose Planet effect is the Planet_Deathstar family the same surfaces take that family's selector,
+    // though no Planet_Deathstar effect file is mounted. Without the presentation hook the scene keeps the authored program.
+    auto aliased_access = assets.access();
+    aliased_access.effect_alias = [](const std::string_view program) {
+        return is_planet_effect(program) ? std::string("Planet_Deathstar.fx") : std::string();
+    };
+    const auto aliased = eawr::scene::construction_surfaces(aliased_access, "data/art/models/eawr_planet_unit.alo");
+    expect(aliased.size() == 3 && aliased[0].supported && !aliased[0].planet_effect && !aliased[0].effect_missing
+               && aliased[0].shader == "Planet_Deathstar.fx" && aliased[0].technique == "sph_t3"
+               && eawr::scene::material_selector(aliased[0]) == eawr::scene::find_legacy_selector("Planet_Deathstar.fx")
+               && aliased[1].shader == "MeshGloss.fx",
+        "an aliased Planet.fx surface draws through the program its effect really is");
     assets.files.erase("data/art/shaders/planet.fxo");
+    const auto still_missing = eawr::scene::construction_surfaces(aliased_access, "data/art/models/eawr_planet_unit.alo");
+    expect(still_missing.size() == 3 && still_missing[0].effect_missing, "an absent Planet.fx effect file is never aliased");
     const auto missing = eawr::scene::construction_surfaces(assets.access(), "data/art/models/eawr_planet_unit.alo");
     expect(missing.size() == 3 && missing[0].effect_missing && !missing[0].planet_effect
                && eawr::scene::material_selector(missing[0]) == &eawr::scene::missing_effect_selector(),
         "an absent Planet.fx effect file takes the missing-effect route, not the planet material");
+}
+
+// The mounted compiled effect itself answers which program it is: a file with the family's seven float inputs, one without
+// them, one with an input of another type, and one that is not an effect.
+void mounted_planet_alias_contracts() {
+    using Words = std::vector<std::uint32_t>;
+    const auto effect = [](const std::vector<std::pair<std::string, std::uint32_t>>& parameters) {
+        Words pool{0U}, records{static_cast<std::uint32_t>(parameters.size()), 0U, 0U, 1U};
+        for (const auto& [name, kind] : parameters) {
+            const auto name_at = static_cast<std::uint32_t>(pool.size() * 4U);
+            pool.push_back(static_cast<std::uint32_t>(name.size() + 1U));
+            const std::size_t first = pool.size();
+            pool.resize(first + (name.size() + 4U) / 4U, 0U);
+            for (std::size_t i = 0; i < name.size(); ++i)
+                pool[first + i / 4U] |= static_cast<std::uint32_t>(static_cast<unsigned char>(name[i])) << (8U * (i % 4U));
+            const auto type_at = static_cast<std::uint32_t>(pool.size() * 4U);
+            pool.insert(pool.end(), {kind, 0U, name_at, 0U, 0U, 1U, 1U}); // a scalar
+            const auto value_at = static_cast<std::uint32_t>(pool.size() * 4U);
+            pool.push_back(0U);
+            records.insert(records.end(), {type_at, value_at, 0U, 0U});
+        }
+        Words words{0xfeff0901U, static_cast<std::uint32_t>(pool.size() * 4U)};
+        words.insert(words.end(), pool.begin(), pool.end());
+        words.insert(words.end(), records.begin(), records.end());
+        words.insert(words.end(), {0U, 0U});
+        std::string bytes;
+        for (const std::uint32_t word : words)
+            for (unsigned shift = 0U; shift < 32U; shift += 8U) bytes.push_back(static_cast<char>((word >> shift) & 255U));
+        return bytes;
+    };
+    constexpr std::uint32_t integer = 2U, floating = 3U;
+    std::vector<std::pair<std::string, std::uint32_t>> family;
+    for (const char* name : {"CityColor", "gamma", "pi", "light_factor", "ambient_factor", "fill_factor", "luminance_weights",
+             "saturation_factor"}) family.emplace_back(name, floating);
+    auto retyped = family;
+    retyped.back().second = integer;
+    const auto alias = [](const std::string& bytes) {
+        TempTree tree;
+        const auto folder = tree.root / "art/shaders";
+        std::filesystem::create_directories(folder);
+        std::ofstream(folder / "planet.fxo", std::ios::binary) << bytes;
+        const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        expect(bool(mounted), "planet effect fixture mounts");
+        if (!mounted) return std::string("no mount");
+        eawr::scene::VfsAssetCache cache(mounted.value());
+        const auto resolved = cache.access().effect_alias("PLANET.FX");
+        expect(cache.access().effect_alias("MeshGloss.fx").empty(), "an effect that has one form keeps its name");
+        expect(resolved == eawr::scene::mounted_effect_alias(mounted.value(), "Planet.fx"), "every cache asks the one shared function");
+        return resolved;
+    };
+    expect(alias(effect(family)) == "Planet_Deathstar.fx", "the family's code under the Planet name alone is recognised");
+    expect(alias(effect({{"CityColor", floating}, {"gamma", floating}})).empty(), "a Planet effect lacking the inputs is itself");
+    expect(alias(effect(retyped)).empty(), "an input of another type is not the family's");
+    expect(alias("not an effect").empty(), "an unreadable Planet effect is never aliased");
+    // CEM-32: the hull effect with light lobes, recognised the same way, unless the comparison switch turns it off.
+    const auto hull = [](const std::string& bytes, const bool drawn) {
+        TempTree tree;
+        const auto folder = tree.root / "art/shaders";
+        std::filesystem::create_directories(folder);
+        std::ofstream(folder / "meshbumpcolorize.fxo", std::ios::binary) << bytes;
+        const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        expect(bool(mounted), "hull effect fixture mounts");
+        if (!mounted) return std::string("no mount");
+        eawr::scene::set_lobe_hulls(drawn);
+        eawr::scene::VfsAssetCache cache(mounted.value());
+        expect(cache.access().effect_alias("RSkinBumpColorize.fx").empty(), "the skinned hull is never aliased");
+        const auto program = eawr::scene::drawn_program(cache.access(), "MeshBumpColorize.fx");
+        // The way of a surface that is drawn by itself (the unit view, an attachment, a flag) and of a placed or composed one.
+        const auto alone = eawr::scene::mounted_selector(mounted.value(), "meshbumpcolorize.FXO");
+        expect(alone.selector && !alone.effect_missing && alone.selector->program == program, "both ways give the same selector");
+        eawr::scene::set_lobe_hulls(true);
+        return program;
+    };
+    std::vector<std::pair<std::string, std::uint32_t>> lobes;
+    for (const char* name : {"Diffuse", "FillLobeScale", "KeyLobeScale", "EnvLobeScale", "RimLobeScale", "SkyLobeScale", "HorizonLobeScale",
+             "NadirLobeScale", "OppFillLobeScale", "OppDomLobeScale", "Azimuth60LobeScale", "AnisoLobeScale", "BentNormalReflectionStrength"})
+        lobes.emplace_back(name, floating);
+    expect(hull(effect(lobes), true) == "MeshBumpLobesColorize.fx", "a mounted hull effect with the lobe strengths is the lobe hull");
+    expect(hull(effect(lobes), false) == "MeshBumpColorize.fx", "it keeps the stock look where the lobe hull is not drawn");
+    lobes.pop_back();
+    expect(hull(effect(lobes), true) == "MeshBumpColorize.fx", "a hull effect without all of them is the stock hull");
+}
+
+// CEM-17: the two compiled forms of MeshAlphaScroll, told apart by the mounted file's fingerprint.
+void alpha_scroll_form_contracts() {
+    const auto form_of = [](const std::string& effect, const std::optional<std::uint64_t> content) {
+        eawr::scene::AssetAccess access;
+        std::string asked;
+        access.effect_content = [&](const std::string_view path) { asked = path; return content; };
+        const std::string alias = eawr::scene::compiled_effect_alias(access, effect + ".FXO");
+        expect(asked == "data/art/shaders/" + effect + ".fxo", "the compiled file is asked, whatever the spelling");
+        return alias;
+    };
+    const auto form = [&](const std::optional<std::uint64_t> content) { return form_of("meshalphascroll", content); };
+    // CEM-19: the version whose brightness is a parameter of its own.
+    expect(form_of("meshglow", 0xd235c20b692baf19U) == "MeshGlowBrightness.fx" && form_of("meshglow", 0x071c349cb7c82493U).empty(),
+           "each MeshGlow version is drawn by the form that takes its own parameter and default");
+    expect(form(0xcc8025d52eef873cU) == "MeshAlphaScrollLit.fx", "the version with a highlight is drawn with it");
+    expect(form(0x44467f6d9e3caa35U).empty(), "the stock version is drawn without one");
+    // CEV-11: the form follows the file the name means, also when only the terrain folder has it.
+    eawr::scene::AssetAccess below;
+    below.exists = [](const std::string_view path) { return path == "data/art/shaders/terrain/meshalphascroll.fxo"; };
+    below.effect_content = [](const std::string_view path) {
+        return path == "data/art/shaders/terrain/meshalphascroll.fxo" ? std::optional<std::uint64_t>(0xcc8025d52eef873cU) : std::nullopt;
+    };
+    expect(eawr::scene::compiled_effect_alias(below, "MeshAlphaScroll.fx") == "MeshAlphaScrollLit.fx", "the highlight of a file in the terrain folder");
+    expect(form(1U).empty() && form(std::nullopt).empty(), "a version nobody checked, or a file without one, keeps the stock form");
+    expect(eawr::scene::compiled_effect_alias({}, "MeshAlphaScroll.fx").empty(), "and so does a caller that cannot tell");
+    const auto* plain = eawr::scene::find_legacy_selector("MeshAlphaScroll.fx");
+    const auto* lit = eawr::scene::find_legacy_selector("MeshAlphaScrollLit.fx");
+    expect(plain && lit && plain->technique == "sph_t1" && lit->technique == "sph_t0" && plain->transparent && lit->transparent
+               && plain->stored_values && lit->stored_values, "both are transparent stored-value routes");
+    for (const auto& row : eawr::scene::checked_effects())
+        expect(row.drawn_as.empty() || eawr::scene::find_legacy_selector(row.drawn_as), "every form named in the table has a selector");
+    // Through the mounted content: a file that is no effect has no fingerprint, and the answer is kept.
+    TempTree tree;
+    const auto folder = tree.root / "art/shaders";
+    std::filesystem::create_directories(folder);
+    const auto bytes = eawr::testing::CompiledEffect{}.bytes();
+    std::ofstream(folder / "meshalphascroll.fxo", std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(bool(mounted), "the alpha scroll fixture mounts");
+    if (!mounted) return;
+    eawr::scene::VfsAssetCache cache(mounted.value());
+    expect(eawr::scene::drawn_program(cache.access(), "MeshAlphaScroll.fx") == "MeshAlphaScroll.fx", "an unknown version keeps its own name");
+    // The same through a mount: the planet file that is a copy of the other planet effect lies in the terrain folder only.
+    std::filesystem::create_directories(folder / "terrain");
+    for (const auto& file : {folder / "terrain/planet.fxo", folder / "planet_deathstar.fxo"})
+        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    auto second = eawr::vfs::Vfs::mount(mounts);
+    expect(second && eawr::scene::mounted_effect_alias(second.value(), "Planet.fx") == "Planet_Deathstar.fx", "a mounted file in the terrain folder decides the form");
 }
 
 // A placed prop whose layers name the source shield program (a sea plane of stacked additive layers over an opaque
@@ -869,9 +1057,11 @@ void shield_source_name_surface_contracts() {
 void selector_contracts() {
     translated_scene_contracts();
     planet_effect_contracts();
+    mounted_planet_alias_contracts();
     shield_source_name_surface_contracts();
+    alpha_scroll_form_contracts();
     asset_name_contracts();
-    expect(eawr::scene::legacy_selectors().size() == 32, "the selector table matches the accepted legacy list");
+    expect(eawr::scene::legacy_selectors().size() == 44, "the selector table matches the accepted legacy list");
     const auto* alpha = eawr::scene::find_legacy_selector("MeshAlpha.fx");
     expect(alpha != nullptr && alpha->transparent && alpha->technique == "sph_t1",
            "MeshAlpha is the fixed transparent-phase pass");
@@ -895,6 +1085,37 @@ void selector_contracts() {
                && glow->pass == "sph_t2_p0" && glow->stored_values
                && eawr::scene::colorizes("MeshBumpSpecGlowColorize.fx"),
            "specular/glow colorize uses the stored-value opaque DX9 scene route");
+    // CEM-26: a mod's capital ships carry their hulls on this program; without the selector only their lights draw.
+    const auto* spec = eawr::scene::find_legacy_selector("meshbumpspeccolorize.FX");
+    expect(spec != nullptr && !spec->transparent && spec->technique == "sph_t2"
+               && spec->pass == "sph_t2_p0" && spec->stored_values
+               && eawr::scene::colorizes("MeshBumpSpecColorize.fx"),
+           "specular-map colorize uses the stored-value opaque DX9 scene route");
+    // CEM-32: the project label of a mod's own hull effect, reached only through the alias.
+    const auto* lobes = eawr::scene::find_legacy_selector("MeshBumpLobesColorize.fx");
+    expect(lobes != nullptr && !lobes->transparent && lobes->technique == "sph_t2" && lobes->pass == "p0" && lobes->stored_values
+               && eawr::scene::colorizes("MeshBumpLobesColorize.fx"),
+           "the lobe hull is an opaque stored-value route with a team colour");
+    // TME-01: land mountains, rock formations and city paving; without the selectors these props are missing from the map.
+    const auto* rock = eawr::scene::find_legacy_selector("terrainmeshbump.FX");
+    const auto* ground = eawr::scene::find_legacy_selector("TerrainMeshGloss.fx");
+    expect(rock != nullptr && !rock->transparent && rock->technique == "sph_t2" && rock->pass == "sph_t2_p0" && rock->stored_values
+               && ground != nullptr && !ground->transparent && ground->technique == "sph_t1" && ground->pass == "sph_t1_p0"
+               && ground->stored_values && !eawr::scene::colorizes("TerrainMeshBump.fx"),
+           "the terrain mesh pair selects its opaque Highest techniques on stored values, without a team colour");
+    // CEM-27/28: a mod's station wrecks, mining girders and shipyard hull; without the selectors those parts are missing.
+    const auto* girder = eawr::scene::find_legacy_selector("meshbumpalphacolorize.FX");
+    const auto* yard = eawr::scene::find_legacy_selector("FSAMeshGlow.fx");
+    expect(girder != nullptr && !girder->transparent && girder->technique == "sph_t2" && girder->stored_values
+               && eawr::scene::colorizes("MeshBumpAlphaColorize.fx") && yard != nullptr && !yard->transparent
+               && yard->technique == "sph_t0" && yard->pass == "sph_t0_p0" && yard->stored_values
+               && !eawr::scene::colorizes("FSAMeshGlow.fx"),
+           "the alpha-map bump effect takes the team colour, the constant-glow hull effect does not; both draw opaque");
+    // CEM-29: the refinery glass adds a reflection of the sky.
+    const auto* glass = eawr::scene::find_legacy_selector("MeshAdditiveReflection.fxo");
+    expect(glass != nullptr && glass->transparent && glass->technique == "sph_t2" && glass->pass == "sph_t2_p0"
+               && !eawr::scene::colorizes("MeshAdditiveReflection.fx"),
+           "the additive reflection is a transparent pass without a team colour");
     const auto* skin_additive = eawr::scene::find_legacy_selector("rskinadditive.FX");
     const auto* skin_alpha = eawr::scene::find_legacy_selector("RSkinAlpha.fx");
     expect(skin_additive != nullptr && skin_additive->transparent && skin_additive->technique == "t0"
@@ -907,14 +1128,31 @@ void selector_contracts() {
     expect(shield != nullptr && shield->transparent && shield->technique == "t0"
                && farseer != nullptr && farseer->transparent && farseer->technique == "sph_t3",
            "qualified compiled shields select their own additive passes");
-    // The source name a model authors selects the same shield row; the Farseer program has no source name.
+    // The source name a model authors selects the same shield rows.
     for (const std::string_view alias : {"MeshShield.fx", "meshshield.FX"}) {
         expect(eawr::scene::find_legacy_selector(alias) == shield,
                "the authored source name selects the compiled shield selector and its additive pass");
     }
-    expect(eawr::scene::find_legacy_selector("MeshShieldFarseer.fx") == nullptr
+    expect(eawr::scene::find_legacy_selector("MeshShieldFarseer.fx") == farseer
                && eawr::scene::find_legacy_selector("MeshShield.fxx") == nullptr,
-           "only the shield source name joins the compiled shield selector");
+           "both shield programs accept their source name; another suffix is another name");
+    // CEM-05: one rule for every row, not a list. Each adapter answers to both spellings with the same row, and so does the
+    // team-colour list.
+    for (const auto& row : eawr::scene::legacy_selectors()) {
+        const std::string stem(eawr::assets::effect_stem(row.program));
+        expect(!stem.empty(), std::string(row.program) + " names an effect file");
+        for (const std::string& spelling : {stem + ".fx", stem + ".fxo", stem + ".FX", stem + ".FXO"}) {
+            expect(eawr::scene::find_legacy_selector(spelling) == &row, spelling + " selects the row of " + std::string(row.program));
+            expect(eawr::scene::colorizes(spelling) == eawr::scene::colorizes(row.program),
+                   spelling + " takes the team colour exactly when " + std::string(row.program) + " does");
+        }
+        for (const std::string& other : {stem, stem + ".fxoo", stem + ".fx.extra", stem + "X.fx"}) {
+            expect(eawr::scene::find_legacy_selector(other) == nullptr, other + " is a different name");
+        }
+    }
+    expect(eawr::assets::effect_stem(".fx").empty() && eawr::assets::effect_stem("").empty()
+               && !eawr::assets::same_effect("", "") && !eawr::assets::same_effect("MeshGloss", "MeshGloss"),
+           "a name with no stem or no effect suffix equals nothing");
     const auto* deathstar = eawr::scene::find_legacy_selector("planet_deathstar.FX");
     expect(deathstar != nullptr && !deathstar->transparent && deathstar->stored_values
                && deathstar->technique == "sph_t3", "Death Star is the stored-value opaque highest-detail family");
@@ -928,6 +1166,10 @@ void selector_contracts() {
     expect(vertex_additive != nullptr && vertex_additive->transparent && vertex_additive->technique == "t0"
                && vertex_additive->pass == "t0_p0",
            "vertex-colour additive is scene-admitted as its sourced t0 pass");
+    const auto* shell = eawr::scene::find_legacy_selector("nebula.FXO");
+    expect(shell != nullptr && shell->transparent && shell->technique == "t0" && shell->pass == "t0_p0"
+               && !eawr::scene::colorizes("Nebula.fx"),
+           "NBE-01: the nebula effect on an object is a see-through pass without a team colour");
     const auto* tree = eawr::scene::find_legacy_selector("Tree.fx");
     expect(tree != nullptr && !tree->transparent && tree->technique == "sph_t1" && tree->pass == "sph_t1_p0",
            "Tree is the alpha-tested sph_t1 pass, drawn with opaque work");
@@ -938,14 +1180,35 @@ void selector_contracts() {
            "the editor-marker family stays outside the scene route");
     const auto* gloss_colorize = eawr::scene::find_legacy_selector("MeshGlossColorize.fx");
     expect(gloss_colorize != nullptr && !gloss_colorize->transparent && gloss_colorize->technique == "sph_t0"
-               && gloss_colorize->pass == "sph_t0_p0" && !gloss_colorize->stored_values,
+               && gloss_colorize->pass == "sph_t0_p0" && gloss_colorize->stored_values,
            "MeshGlossColorize (the laser pads, #80) is scene-admitted as its opaque sph_t0 pass");
+    {
+        // BML-01: which models the original merges when a decoration uses them.
+        eawr::assets::Model model;
+        expect(!eawr::scene::merged_into_one_mesh(model), "a model without a mesh is not merged");
+        model.meshes.resize(2);
+        model.meshes[0].submeshes.emplace_back().shader = "BatchMeshGloss.fx";
+        model.meshes[1].submeshes.emplace_back().shader = "MeshShadowVolume.fx";
+        expect(eawr::scene::merged_into_one_mesh(model), "one material per mesh, the shadow mesh included, is merged");
+        auto other = model;
+        other.meshes[0].submeshes.emplace_back().shader = "MeshAlpha.fx";
+        expect(!eawr::scene::merged_into_one_mesh(other), "a mesh with two materials keeps the model whole");
+        other = model;
+        other.meshes[0].submeshes.front().shader = "tree.fxo";
+        expect(!eawr::scene::merged_into_one_mesh(other), "a tree is not merged");
+        other = model;
+        other.meshes[0].submeshes.front().skin_bones = {0U};
+        expect(!eawr::scene::merged_into_one_mesh(other), "a skinned mesh is not merged");
+        other = model;
+        other.proxies.emplace_back();
+        expect(!eawr::scene::merged_into_one_mesh(other), "a model that carries an effect point is not merged");
+    }
     expect(eawr::scene::colorizes("MeshBumpColorize.fx") && eawr::scene::colorizes("rskinglosscolorize.FX")
                && eawr::scene::colorizes("MeshAlphaGloss.fx") && !eawr::scene::colorizes("MeshGloss.fx")
                && !eawr::scene::colorizes("Tree.fx"), "colorizing effects are the ones declaring Colorization");
     const auto statuses = eawr::scene::team_colour_statuses();
-    expect(statuses.size() == 5 && statuses.front() == "faction_colour"
-               && std::set<std::string_view>(statuses.begin(), statuses.end()).size() == 5,
+    expect(statuses.size() == 6 && statuses.front() == "faction_colour"
+               && std::set<std::string_view>(statuses.begin(), statuses.end()).size() == 6,
            "team colour statuses are distinct");
     const auto binding = eawr::scene::colorization_binding({0, 255, 128});
     expect(binding.x == 0.0F && binding.y == 1.0F && std::fabs(binding.z - 0.2158605F) < 1.0e-6F && binding.w == 1.0F,
@@ -958,10 +1221,13 @@ void selector_contracts() {
     const auto stored = eawr::scene::colorization_binding("MeshBumpColorize.fx", {0, 255, 128});
     expect(stored.x == 0.0F && stored.y == 1.0F && stored.z == 128.0F / 255.0F && stored.w == 1.0F,
            "a stored-value selector binds the team colour as the stored value");
-    const auto linear = eawr::scene::colorization_binding("RSkinGlossColorize.fx", {0, 255, 128});
-    expect(linear.x == binding.x && linear.y == binding.y && linear.z == binding.z
-               && eawr::scene::colorization_binding("NoSuchEffect.fx", {0, 255, 128}).z == binding.z,
-           "linear adapters and unknown programs keep the linear binding");
+    for (const eawr::scene::LegacySelector& selector : eawr::scene::legacy_selectors()) {
+        expect(!eawr::scene::colorizes(selector.program)
+                   || eawr::scene::colorization_binding(selector.program, {0, 255, 128}).z == stored.z,
+               "every colorizing effect gets the team colour as stored (MGL-02)");
+    }
+    expect(eawr::scene::colorization_binding("NoSuchEffect.fx", {0, 255, 128}).z == binding.z,
+           "unknown programs keep the linear binding");
     const auto* gloss = eawr::scene::find_legacy_selector("meshgloss.FX");
     expect(gloss != nullptr && gloss->technique == "sph_t0", "selector lookup folds case");
     for (const std::string_view alias : {"MeshGloss.fxo", "meshgloss.FXO"}) {
@@ -995,6 +1261,8 @@ void selector_contracts() {
 }
 
 void static_mesh_state_contracts() {
+    highest_alternate_contracts();
+    effect_detail_level_contracts();
     shared_model_cache_contracts();
     model_cache_budget_contracts();
     missing_material_effect_contracts();
@@ -1016,6 +1284,10 @@ void static_mesh_state_contracts() {
                "malformed ALT suffix stays unresolved");
         expect(effects[3].resolved == "data/art/models/glow_alt0.alo" && !effects[3].alternate_suffix_removed,
                "literal attached effect wins over fallback");
+        attached.proxies = {{"Glow.max", 6, true, false}};
+        const auto renamed = eawr::scene::model_proxy_effects(access, attached);
+        expect(renamed.size() == 1 && renamed[0].resolved == "data/art/models/glow.alo" && !renamed[0].alternate_suffix_removed,
+               "ANR-02: a model name with a source-art extension finds the shipped .alo");
     }
     eawr::assets::Model construction;
     for (const std::string_view name : {

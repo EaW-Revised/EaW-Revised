@@ -6,6 +6,7 @@
 #include "eawr/sim/tactical/session.hpp"
 #include "../../src/sim/tactical/combat_algorithms.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,32 @@ public:
         return result;
     }
 };
+
+// #6138: a phase closure of any size reaches the partitions without a heap copy, on every standard library.
+void phase_closure_budget() {
+    std::vector<std::size_t> seen(eawr::sim::tick_partition_count);
+    std::size_t first = 1, second = 2, third = 3; // not const, so a closure must capture them
+    std::size_t calls{};
+    const auto body = [&seen, &first, &second, &third, &calls](const std::size_t partition) {
+        seen[partition] += first + second + third;
+        ++calls;
+    };
+    static_assert(sizeof(body) == 5 * sizeof(void*));
+    const AllocationExecutor inline_executor;
+    const eawr::sim::PartitionExecutor& executor = inline_executor;
+    const auto before = allocations.load();
+    const bool ran = executor.execute(seen.size(), body).has_value() && executor.execute_phase("closure", seen.size(), body).has_value()
+        && executor.execute_phase("closure", seen.size(), [&, twice = first + first](const std::size_t partition) mutable {
+            seen[partition] += twice + second + third;
+            ++calls;
+        }).has_value();
+    const auto made = allocations.load() - before;
+    expect(ran && calls == 3 * seen.size() && std::all_of(seen.begin(), seen.end(), [](const std::size_t sum) { return sum == 19; }),
+        "a phase closure runs once per partition");
+    expect(made == 0, "a phase closure with five captures allocates nothing");
+    const std::function<void(std::size_t)> function = body;
+    expect(executor.execute(seen.size(), function).has_value() && calls == 4 * seen.size(), "a function object still runs as itself");
+}
 
 void matrix_budget() {
     tactical::TacticalSetup setup;
@@ -193,6 +220,7 @@ int main() {
         std::cerr << "FAIL: shared check/require self-test\n";
         return 1;
     }
+    phase_closure_budget();
     matrix_budget();
     locomotor_budget();
     hardpoint_turret_budget();

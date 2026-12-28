@@ -38,12 +38,4 @@ inline EawrLoadingScreen::Options campaign_loading_options(
     options.campaign_preparation = std::move(view);
     return options;
 }
-
-inline std::string campaign_loading_error(const platform::CampaignLoadingDescriptor& descriptor,
-    const std::string& diagnostic) {
-    // WGP-167's fixed message is used only with a retained, known layer base.
-    if (!descriptor.base_level) return "Cannot prepare map '" + descriptor.selected_map + "': " + diagnostic;
-    return "Error: Could not find/load map named '" + descriptor.selected_map + "' for "
-        + std::to_string(*descriptor.base_level) + " level base.";
-}
 } // namespace eawr::presentation::godot_backend

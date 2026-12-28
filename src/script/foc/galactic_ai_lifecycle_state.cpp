@@ -52,6 +52,11 @@ std::string encoded(const LifecycleState& state) {
         text(bytes, "freestore-startup-window-v1"); word(bytes, state.startup_windows.size());
         for (const auto& [player, delivered] : state.startup_windows) { word(bytes, player); word(bytes, delivered); }
     }
+    // WGS-P10: only while a human holds a faction this AI plays; otherwise the bytes are unchanged.
+    if (!state.stood_down.empty()) {
+        text(bytes, "player-stood-down-v1"); word(bytes, state.stood_down.size());
+        for (const auto player : state.stood_down) word(bytes, player);
+    }
     return bytes;
 }
 std::string digest(std::string_view bytes) {
@@ -155,6 +160,19 @@ core::Result<LifecycleState> decoded(Reader& in) {
                 return Result::failure(lifecycle_error("invalid free-store startup window identity or state"));
             previous = player; state.startup_windows.emplace(player, delivered == 1);
         }
+        tail = !in.bad && !in.bytes.empty() ? in.text() : std::string{};
+    }
+    if (tail == "player-stood-down-v1") {
+        const auto rows = in.count(8);
+        if (!rows || rows > state.players.size()) return Result::failure(lifecycle_error("invalid stood-down AI player count"));
+        gc::PlayerId previous{};
+        for (std::size_t index = 0; index < rows && !in.bad; ++index) {
+            const auto player = in.identity();
+            if (!player || player <= previous
+                || std::none_of(state.players.begin(), state.players.end(), [&](const auto& row) { return row.selected.player == player; }))
+                return Result::failure(lifecycle_error("invalid stood-down AI player identity"));
+            previous = player; state.stood_down.insert(player);
+        }
         tail.clear();
     }
     if (!tail.empty()) return Result::failure(lifecycle_error("unknown lifecycle tail"));
@@ -170,7 +188,7 @@ std::vector<std::uint8_t> lifecycle_record(const LifecycleState& state, std::str
     if (!player) {
         record.version = state.version; record.clocks = state.clocks; record.admission = state.admission;
         record.service_periods = state.service_periods; record.retired_providers = state.retired_providers;
-        record.startup_windows = state.startup_windows; text(bytes, configuration);
+        record.startup_windows = state.startup_windows; record.stood_down = state.stood_down; text(bytes, configuration);
     } else {
         for (const auto& row : state.players) if (row.selected.player == player) { record.players.push_back(row); break; }
     }

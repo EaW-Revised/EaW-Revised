@@ -2,11 +2,13 @@
 #include "loadcheck.hpp"
 #include "records.hpp"
 #include "digest_pause.hpp"
+#include "file_edit.hpp"
 #include "profile_locks.hpp"
 #include "eawr/mods/chain.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/core/verified_folder.hpp"
 #include "eawr/mods/profile.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "install_discovery.hpp"
@@ -16,7 +18,6 @@
 #ifdef _WIN32
 #include "win_platform.hpp"
 #include <windows.h>
-#include <winternl.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -35,11 +36,6 @@
 namespace eawr::mods_service {
 #ifdef _WIN32
 namespace {
-struct FolderHandles {
-    std::vector<HANDLE> values;
-    ~FolderHandles() { for (auto handle : values) CloseHandle(handle); }
-};
-
 // Test synchronization only: the named events exist only in the contract test's process.
 void folder_test_pause() {
     wchar_t name[256]{};
@@ -54,83 +50,24 @@ void folder_test_pause() {
 }
 }
 #endif
+static std::optional<core::VerifiedFolder> verified_user_folder(const std::filesystem::path& root,
+                                                         std::initializer_list<const char*> parts) {
+    using core::VerifiedFolder;
+    std::error_code ec;
+    auto folder = VerifiedFolder::enter(root, {}, VerifiedFolder::Missing::create, ec);
+    for (const auto* part : parts) {
+        if (!folder) break;
+        folder = folder->child(part, VerifiedFolder::Missing::create, ec);
+#ifdef _WIN32
+        if (folder) folder_test_pause();
+#endif
+    }
+    return folder;
+}
 std::filesystem::path user_data_folder(const std::filesystem::path& root,
                                                std::initializer_list<const char*> parts) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (root.empty()) return {};
-    if (!fs::is_directory(root, ec)) {
-        ec.clear();
-        fs::create_directories(root, ec);
-        if (ec || !fs::is_directory(root, ec) || ec) return {};
-    }
-#ifdef _WIN32
-    // Holding every parent without delete sharing prevents it being moved out of the root while a child is created.
-    FolderHandles handles;
-    const auto base = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (base == INVALID_HANDLE_VALUE) return {};
-    handles.values.push_back(base);
-    const auto length = GetFinalPathNameByHandleW(base, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (!length) return {};
-    std::wstring resolved(length, L'\0');
-    const auto written = GetFinalPathNameByHandleW(base, resolved.data(), length, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (!written || written >= length) return {};
-    resolved.resize(written);
-    auto folder = fs::canonical(fs::path(resolved), ec);
-    if (ec) return {};
-    using NtCreate = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
-    const auto create = reinterpret_cast<NtCreate>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile")));
-    if (!create) return {};
-    for (const auto* part : parts) {
-        const auto component = fs::path(part).wstring();
-        UNICODE_STRING name{};
-        name.Buffer = const_cast<PWSTR>(component.c_str());
-        name.Length = static_cast<USHORT>(component.size() * sizeof(wchar_t));
-        name.MaximumLength = name.Length;
-        OBJECT_ATTRIBUTES attributes{};
-        attributes.Length = sizeof(attributes);
-        attributes.RootDirectory = handles.values.back();
-        attributes.ObjectName = &name;
-        attributes.Attributes = OBJ_CASE_INSENSITIVE;
-        IO_STATUS_BLOCK result{};
-        HANDLE child{};
-        constexpr ULONG open_if = 3;
-        constexpr ULONG directory_file = 0x00000001;
-        constexpr ULONG synchronous = 0x00000020;
-        constexpr ULONG open_reparse_point = 0x00200000;
-        if (create(&child, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                   &attributes, &result, nullptr, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                   open_if, directory_file | synchronous | open_reparse_point, nullptr, 0) < 0) return {};
-        handles.values.push_back(child);
-        FILE_ATTRIBUTE_TAG_INFO info{};
-        if (!GetFileInformationByHandleEx(child, FileAttributeTagInfo, &info, sizeof(info))
-            || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return {};
-        folder = fs::canonical(folder / part, ec);
-        if (ec) return {};
-        folder_test_pause();
-    }
-#else
-    auto folder = fs::canonical(root, ec);
-    if (ec) return {};
-    for (const auto* part : parts) {
-        const auto child = folder / part;
-        auto status = fs::symlink_status(child, ec);
-        if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) {
-            ec.clear();
-            fs::create_directory(child, ec);
-            if (ec) return {};
-            status = fs::symlink_status(child, ec);
-        }
-        if (ec || fs::is_symlink(status) || !fs::is_directory(status)) return {};
-        const auto resolved = fs::canonical(child, ec);
-        if (ec || resolved.parent_path() != folder) return {};
-        folder = resolved;
-    }
-#endif
-    return folder;
+    const auto folder = verified_user_folder(root, parts);
+    return folder ? folder->path() : std::filesystem::path{};
 }
 namespace {
 using mods::steam::JsonValue;
@@ -285,6 +222,9 @@ std::optional<mods::Catalog> load_startup_catalog(const ModelState& m, const std
     if (!stored_key || *stored_key != key || !value || value->kind != J::Kind::object) return std::nullopt;
     auto catalog = mods::catalog_from_json(encode(*value));
     if (!catalog || !complete_catalog(*catalog)) return std::nullopt;
+    // Saved before large modinfo files were shortened: a row that no page can carry. A fresh walk replaces it.
+    if (std::any_of(catalog->records.begin(), catalog->records.end(),
+            [](const auto& r) { return mods::record_to_json(r).size() + 2048 > kLineLimit; })) return std::nullopt;
     return catalog;
 }
 
@@ -384,16 +324,19 @@ Reply page(ModelState& m, const J& params, std::string method, std::string field
     } else out += "null";
     return Reply::ok(out + extra + '}');
 }
-std::optional<fs::path> profile_path(ModelState& m, const std::string& id) {
+// A saved profile's file name in the verified profile folder, which stays held while it is used.
+struct ProfileFile {
+    core::VerifiedFolder folder;
+    std::string name;
+};
+std::optional<ProfileFile> profile_file(const ModelState& m, const std::string& id) {
     mods::Profile p; p.id = id; p.name = "validation";
     if (mods::validate_profile(p) || m.user_data.empty()) return {};
+    auto folder = verified_user_folder(m.user_data, {"mods", "profiles"});
+    if (!folder) return {};
     std::error_code ec;
-    const auto folder = user_data_folder(m.user_data, {"mods", "profiles"});
-    if (folder.empty()) return {};
-    const auto target = folder / (id + ".json");
-    const auto status = fs::symlink_status(target, ec);
-    if (!ec && fs::is_symlink(status)) return {};
-    return target;
+    if (fs::is_symlink(fs::symlink_status(folder->path() / (id + ".json"), ec))) return {};
+    return ProfileFile{std::move(*folder), id + ".json"};
 }
 namespace ui = presentation::ui;
 ui::PlayerSettings revised_settings(const ModelState& m) {
@@ -426,14 +369,16 @@ bool strip_builtin_layers(mods::Profile& profile) {
     profile.accepted = {};
     return true;
 }
-mods::ProfileResult load_service_profile(const fs::path& file, bool& stripped) {
-    auto result = mods::load_profile(file);
+mods::ProfileResult load_service_profile(const ModelState& m, const std::string& id, bool& stripped) {
+    auto result = mods::load_profile(m.user_data, id);
     if (result.profile) {
         stripped = strip_builtin_layers(*result.profile);
         return result;
     }
     // Older rows may have a null/missing root. Remove built-ins before core validation.
-    const auto bytes = platform::read_text_file(file);
+    std::error_code ec;
+    const auto file = profile_file(m, id);
+    const auto bytes = file ? file->folder.read_text(file->name, ec) : std::nullopt;
     auto json = bytes ? mods::steam::parse_json(*bytes) : std::nullopt;
     if (!json || json->kind != J::Kind::object || !json->member("format") || !json->member("version")) return result;
     auto field = [&](std::string_view name) -> J* {
@@ -537,45 +482,45 @@ Reply method_settings_set_builtin_layer(Service& service, const J& params) {
         ec.clear();
     }
     if (staging.empty()) return Reply::fail(kInternalError, "cannot reserve settings temporary file");
-    // Read after reserving the temporary location to minimize the read-modify-write window.
-    const auto original = platform::read_text_file(target);
-    const bool exists = fs::exists(target, ec);
-    if (ec || (!original && exists)) { fs::remove(staging, ec); return Reply::fail(kInternalError, "cannot read settings"); }
-    const auto loaded = original ? ui::parse_settings(*original) : ui::SettingsLoad{};
-    if (original && (loaded.defaulted || std::any_of(loaded.notes.begin(), loaded.notes.end(), [](const auto& note) {
-            return !note.starts_with("unknown setting ignored:") && note != "unknown online setting ignored";
-        }))) {
-        fs::remove(staging, ec);
+    // The game writes this file too: the edit starts over when the file changed since it was read.
+    struct LayerSwitch final : TextEdit {
+        explicit LayerSwitch(const bool on) : on_(on) {}
+        std::optional<std::string> apply(const std::optional<std::string>& original) override {
+            const auto loaded = original ? ui::parse_settings(*original) : ui::SettingsLoad{};
+            if (original && (loaded.defaulted || std::any_of(loaded.notes.begin(), loaded.notes.end(), [](const auto& note) {
+                    return !note.starts_with("unknown setting ignored:") && note != "unknown online setting ignored";
+                }))) return std::nullopt;
+            const std::string text = original.value_or(ui::serialize_settings(ui::PlayerSettings{}));
+            std::string updated;
+            for (std::size_t pos = 0; pos < text.size();) {
+                const auto end = text.find('\n', pos);
+                const auto length = (end == std::string::npos ? text.size() : end + 1) - pos;
+                const std::string_view line(text.data() + pos, length);
+                const auto equals = line.find('=');
+                if (equals == std::string_view::npos || core::trim_view(line.substr(0, equals)) != "revised_layer_enabled")
+                    updated.append(line);
+                pos += length;
+            }
+            if (!updated.empty() && updated.back() != '\n') updated += '\n';
+            updated += std::string("revised_layer_enabled=") + (on_ ? "1\n" : "0\n");
+            return updated;
+        }
+
+    private:
+        bool on_;
+    };
+    LayerSwitch edit(enabled->boolean);
+    const auto result = edit_text_file(target, staging / "settings.cfg", edit);
+    fs::remove(staging, ec);
+    switch (result) {
+    case FileEditResult::saved: break;
+    case FileEditResult::unreadable: return Reply::fail(kInternalError, "cannot read settings");
+    case FileEditResult::refused:
         return Reply::fail("EAWR-MODS-SVC-0015", "settings file is invalid or unsupported; it was not changed");
+    case FileEditResult::contended:
+        return Reply::fail(kInternalError, "the settings file keeps changing; it was not changed, try again");
+    case FileEditResult::failed: return Reply::fail(kInternalError, "cannot save settings");
     }
-    std::string text = original.value_or(ui::serialize_settings(ui::PlayerSettings{}));
-    std::string updated;
-    for (std::size_t pos = 0; pos < text.size();) {
-        const auto end = text.find('\n', pos);
-        const auto length = (end == std::string::npos ? text.size() : end + 1) - pos;
-        const std::string_view line(text.data() + pos, length);
-        const auto equals = line.find('=');
-        if (equals == std::string_view::npos || core::trim_view(line.substr(0, equals)) != "revised_layer_enabled")
-            updated.append(line);
-        pos += length;
-    }
-    if (!updated.empty() && updated.back() != '\n') updated += '\n';
-    updated += std::string("revised_layer_enabled=") + (enabled->boolean ? "1\n" : "0\n");
-    const auto temporary = staging / "settings.cfg";
-    bool written = false;
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        output << updated;
-        output.close();
-        written = static_cast<bool>(output);
-    }
-    if (written) fs::rename(temporary, target, ec);
-    else ec = std::make_error_code(std::errc::io_error);
-    const bool saved = !ec;
-    std::error_code ignored;
-    fs::remove(temporary, ignored);
-    fs::remove(staging, ignored);
-    if (!saved) return Reply::fail(kInternalError, "cannot save settings");
     return Reply::ok("{\"key\":\"builtin:revised\",\"enabled\":" + std::string(enabled->boolean ? "true" : "false") + '}');
 }
 std::vector<fs::path> game_file_arguments(const ModelState& model, const mods::Profile& profile) {
@@ -881,11 +826,10 @@ Reply method_profile_save(Service& service, const J& params) {
                 return invalid("built-in layers cannot be saved in profiles");
     auto parsed = mods::profile_from_json(encode(*value));
     if (parsed.error) return failure(*parsed.error);
-    const auto file = profile_path(service.model, parsed.profile->id);
-    if (!file) return invalid("invalid profile id or unsafe profile folder");
+    if (!profile_file(service.model, parsed.profile->id)) return invalid("invalid profile id or unsafe profile folder");
     // A client that does not know game_data leaves it out: what the player chose elsewhere stays.
     if (const auto* launch = value->member("launch"); !launch || !launch->member("game_data"))
-        if (const auto stored = mods::load_profile(*file); stored.profile)
+        if (const auto stored = mods::load_profile(service.model.user_data, parsed.profile->id); stored.profile)
             parsed.profile->launch.game_data = stored.profile->launch.game_data;
     if (const auto locked = refuse_if_locked(service.model, parsed.profile->id)) return *locked;
     service.records().forget_profile(parsed.profile->id);
@@ -896,10 +840,9 @@ Reply method_profile_save(Service& service, const J& params) {
 Reply method_profile_load(Service& service, const J& params) {
     auto& m = service.model;
     const auto* id = params.string_member("id");
-    const auto file = id ? profile_path(m, *id) : std::nullopt;
-    if (!file) return invalid("invalid profile id or unsafe profile folder");
+    if (!id || !profile_file(m, *id)) return invalid("invalid profile id or unsafe profile folder");
     bool stripped = false;
-    auto p = load_service_profile(*file, stripped);
+    auto p = load_service_profile(m, *id, stripped);
     if (p.error) return failure(*p.error);
     if (p.profile->id != *id) return invalid("profile id differs from file name");
     if (!m.discovered) refresh(m);
@@ -915,15 +858,13 @@ Reply method_profile_load(Service& service, const J& params) {
 Reply method_profile_delete(Service& service, const J& params) {
     auto& m = service.model;
     const auto* id = params.string_member("id");
-    const auto file = id ? profile_path(m, *id) : std::nullopt;
+    const auto file = id ? profile_file(m, *id) : std::nullopt;
     if (!file) return invalid("invalid profile id or unsafe profile folder");
-    std::error_code ec;
-    if (!fs::is_regular_file(*file, ec)) return failure({std::string(mods::codes::profile_io), "Profile is not a file"});
+    if (!file->folder.regular_file(file->name)) return failure({std::string(mods::codes::profile_io), "Profile is not a file"});
     if (const auto locked = refuse_if_locked(m, *id)) return *locked;
     service.loadcheck().forget_profile(*id);
     service.records().forget_profile(*id);
-    const bool removed = fs::remove(*file, ec);
-    if (ec || !removed) return failure({std::string(mods::codes::profile_io), "Cannot delete profile"});
+    if (file->folder.erase(file->name)) return failure({std::string(mods::codes::profile_io), "Cannot delete profile"});
     m.pages.clear();
     return Reply::ok("{\"deleted\":true}");
 }
@@ -942,8 +883,7 @@ std::optional<mods::Profile> records_profile(Service& s, const J& params, Reply&
     auto parsed = json ? mods::profile_from_json(encode(*json)) : mods::ProfileResult{};
     if (!parsed.profile) { error = invalid("profile unavailable"); return {}; }
     // A read-only inspection must not silently follow a relocated saved layer.
-    const auto file = profile_path(s.model, *id);
-    const auto saved = file ? mods::load_profile(*file) : mods::ProfileResult{};
+    const auto saved = mods::load_profile(s.model.user_data, *id);
     if (!saved.profile || saved.profile->layers != parsed.profile->layers) { error = invalid("profile roots are stale"); return {}; }
     std::error_code ec;
     const auto folders = mods::game_folders(s.model.game_root);
@@ -955,18 +895,19 @@ Reply method_profile_list(Service& service, const J& params) {
     auto& m = service.model;
     if (!m.discovered) refresh(m);
     std::vector<fs::path> files;
-    std::error_code ec;
-    const auto probe = profile_path(m, "probe");
-    if (!probe) return invalid("unsafe profile folder or unavailable user data");
-    for (fs::directory_iterator it(probe->parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() == ".json") files.push_back(it->path());
+    const auto folder = m.user_data.empty() ? std::nullopt : verified_user_folder(m.user_data, {"mods", "profiles"});
+    if (!folder) return invalid("unsafe profile folder or unavailable user data");
+    std::vector<core::VerifiedFolder::Entry> entries;
+    static_cast<void>(folder->list(entries));
+    for (const auto& entry : entries) {
+        if (entry.name.extension() == ".json") files.push_back(entry.name);
     }
     std::sort(files.begin(), files.end());
     std::vector<std::string> rows;
     for (const auto& file : files) {
         const auto id = path_to_utf8(file.stem());
         bool stripped = false;
-        auto p = profile_path(m, id) ? load_service_profile(file, stripped) : mods::ProfileResult{};
+        auto p = profile_file(m, id) ? load_service_profile(m, id, stripped) : mods::ProfileResult{};
         const bool valid = p.profile.has_value() && p.profile->id == id;
         bool ok = valid;
         if (valid) (void)profile_rows(m, *p.profile, ok);

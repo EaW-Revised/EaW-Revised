@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -986,6 +988,15 @@ void external_redirect_contracts() {
     auto retargeted = d::redirect_projectile(original, profile, request);
     expect(retargeted && retargeted.value().target == 6 && retargeted.value().step.y > Fixed{}
         && retargeted.value().step.z > Fixed{}, "WPJ-42: replacement target uses extrapolated adjusted position");
+    // WPJ-08 (#714): an authored brake can stop a shot, which is still redirected, at its type's launch speed.
+    auto stopped = original; stopped.speed = {}; stopped.step = {};
+    const auto restarted = d::redirect_projectile(stopped, profile, request);
+    expect(restarted && restarted.value().target == 6 && restarted.value().speed == q(5)
+        && restarted.value().step.x > Fixed{} && restarted.value().step.y == Fixed{},
+        "WPJ-08/42: a stopped shot is redirected at its target's present position");
+    request.target = nullptr;
+    const auto turned = d::redirect_projectile(stopped, profile, request);
+    expect(turned && turned.value().speed == q(5), "WPJ-08/42: a stopped shot without a target is redirected too");
     profile.flight = rocket_profile(); request.target = nullptr; request.yaw_spread_draw = {}; request.add_pitch = false;
     auto rocket = d::redirect_projectile(original, profile, request);
     expect(rocket && rocket.value().flight && rocket.value().flight->aim == at(-280)
@@ -1132,6 +1143,425 @@ void unit_salvo_launch_axis() {
     }
 }
 
+// A square of 100 samples, 20 apart; `height` gives each sample's ground.
+t::LandTerrain ground(std::int64_t (*height)(std::int64_t x)) {
+    t::LandTerrainInput input;
+    input.width = input.height = 100;
+    input.spacing = q(20);
+    for (std::size_t sample = 0; sample < 100 * 100; ++sample) {
+        input.heights.push_back(q(height(static_cast<std::int64_t>(sample % 100) * 20)));
+        input.surfaces.push_back(0);
+        input.passability.push_back(0);
+    }
+    auto built = t::LandTerrain::build(std::move(input));
+    expect(static_cast<bool>(built), "fixture terrain builds");
+    return std::move(built).value();
+}
+struct LandShot {
+    m::Vec3 origin, aim, launch;
+    bool to_ground{true}, target_radius{true};
+    std::int64_t authored{720}, offset{};
+};
+t::Projectile land_launch(const LandShot& shot, const std::uint64_t id = 1) {
+    t::CombatEvent event; event.shooter = 1; event.target = 2;
+    event.origin = shot.origin; event.aim = shot.aim; event.launch = shot.launch;
+    t::ShotProfile profile; profile.speed = q(8); profile.max_travel = q(5000);
+    t::FlightProfile flight;
+    flight.kind = shot.to_ground ? t::FlightKind::land_rocket_to_ground : t::FlightKind::land_rocket;
+    flight.target_radius = shot.target_radius;
+    flight.authored_distance = q(shot.authored); flight.curve_distance = q(50);
+    flight.curve_offset = q(shot.offset); flight.straight_distance = q(100);
+    profile.flight = flight;
+    auto result = d::launch_projectile(event, profile, id, true, 1, {});
+    expect(static_cast<bool>(result), "RFL-17: launch accepts a land rocket");
+    return result ? result.value() : t::Projectile{};
+}
+std::vector<m::Vec3> controls(const t::Projectile& projectile) {
+    std::vector<m::Vec3> result;
+    for (const auto& segment : projectile.flight->path) result.push_back(segment.a);
+    if (!projectile.flight->path.empty()) {
+        const auto& last = projectile.flight->path.back();
+        result.push_back(plus(plus(last.a, last.b), plus(last.c, last.d)));
+    }
+    return result;
+}
+bool close(const Fixed a, const Fixed b, const Fixed by = Fixed::from_raw(Fixed::scale / 100)) {
+    const auto gap = a.raw() - b.raw();
+    return (gap < 0 ? -gap : gap) <= by.raw();
+}
+Fixed path_length(const t::Projectile& projectile) {
+    Fixed length{};
+    for (const auto& segment : projectile.flight->path) length = m::add(length, segment.length).value();
+    return length;
+}
+
+// WPJ-43. A Q24 gravity of 1.6363... and a speed of 30: the stock SPMA-T's shell.
+void grenade_contracts() {
+    t::FlightProfile shell;
+    shell.kind = t::FlightKind::grenade;
+    shell.curve_distance = Fixed::from_raw(Fixed::scale * 18 / 11);
+    const auto real = [](const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+    // The height of the arc over the target, which an exact arc makes the target's own.
+    const auto height_at = [&](const d::GrenadeLob& lob, const double x) {
+        const auto along = real(lob.speed) * real(lob.cosine);
+        return x * real(lob.sine) / real(lob.cosine) - real(shell.gravity()) * x * x / (2 * along * along);
+    };
+    const auto within = [](const double a, const double b, const double by) { return a - b < by && b - a < by; };
+    {
+        const auto lob = d::grenade_lob(shell, q(30), at(100, 50, 20), at(430, 50, 20));
+        expect(lob && lob->speed == q(30) && within(real(lob->cosine), 0.31623, 0.0001) && within(real(lob->sine), 0.94868, 0.0001),
+            "WPJ-43: at full speed the steeper of the two arcs is taken");
+        expect(!d::grenade_lob(shell, q(30), at(0), at(600)), "WPJ-43: a target past the longest arc has none");
+    }
+    shell.curve_offset = q(1);
+    {
+        // 30 and 24 reach 330, 19.2 does not.
+        const auto lob = d::grenade_lob(shell, q(30), at(0), at(330));
+        expect(lob && within(real(lob->speed), 24, 0.0001) && within(real(lob->cosine), 0.57097, 0.0002),
+            "WPJ-43: the throw is slowed by a fifth while the target stays in reach");
+        for (const auto& [distance, rise] : {std::pair{230, 0}, std::pair{330, 60}, std::pair{330, -60}, std::pair{490, 10}, std::pair{40, -200}}) {
+            const auto arc = d::grenade_lob(shell, q(30), at(0, 0, 200), at(0, distance, 200 + rise));
+            expect(arc && within(height_at(*arc, distance), rise, 0.05), "WPJ-43: the arc comes down on a target above or below the muzzle");
+        }
+        expect(d::grenade_lob(shell, q(30), at(0), at(0, 0, 50)).has_value(), "WPJ-43: a target straight above has an arc");
+    }
+    const auto thrown = [&](const std::optional<Fixed> lifetime) {
+        const auto lob = d::grenade_lob(shell, q(30), at(0, 0, 100), at(330, 0, 100)).value();
+        t::CombatEvent event; event.shooter = 1; event.target = 2;
+        event.origin = at(0, 0, 100); event.aim = at(330, 0, 100);
+        const auto share = m::divide(lob.speed, q(30)).value();
+        event.launch = {m::multiply(share, lob.cosine).value(), {}, m::multiply(share, lob.sine).value()};
+        t::ShotProfile profile; profile.speed = q(30); profile.max_travel = q(60); profile.turn_rate = q(1);
+        profile.flight = shell; profile.flight->lifetime = lifetime;
+        auto result = d::launch_projectile(event, profile, 1, true, 1, {});
+        expect(static_cast<bool>(result), "WPJ-43: launch accepts a grenade");
+        return result ? result.value() : t::Projectile{};
+    };
+    d::CollectionTrees collidables;
+    d::CombatWorld world; d::ProjectileScratch scratch;
+    world.projectile_collection = &collidables;
+    const auto fly = [&](t::Projectile shot, const int frames, const auto& each) {
+        for (int frame = 1; frame <= frames; ++frame) {
+            const auto step = d::step_projectile(world, shot, scratch);
+            expect(static_cast<bool>(step), "WPJ-43: a grenade steps");
+            if (!step) return t::ProjectileExpiryReason::none;
+            shot = step.value().projectile;
+            each(frame, shot);
+            if (step.value().expired) return step.value().expiry_reason;
+        }
+        return t::ProjectileExpiryReason::none;
+    };
+    {
+        double top{}, before{}, after{};
+        const auto shot = thrown(q(900));
+        const auto up = real(shot.speed);
+        expect(within(up, 24, 0.001) && shot.turn_rate == Fixed{}, "WPJ-43: the grenade keeps its slowed speed and never turns by rate");
+        const auto reason = fly(shot, 40, [&](const int frame, const t::Projectile& now) {
+            const auto x = real(now.position.x), z = real(now.position.z);
+            // The closed form from the launch: v n - g n^2 / 2.
+            expect(within(x, 24 * 0.57097 * frame, 0.05) && within(z, 100 + 24 * 0.82097 * frame - real(shell.gravity()) * frame * frame / 2, 0.05),
+                "WPJ-43: each frame lies on the ballistic arc");
+            top = std::max(top, z);
+            if (z >= 100) before = x; else if (after == 0) after = x;
+        });
+        expect(top > 216 && top < 220, "WPJ-43: the arc peaks near 118 above the muzzle");
+        expect(before <= 330 && after >= 330, "WPJ-43: the arc comes back to the target's height at the target");
+        expect(reason == t::ProjectileExpiryReason::none, "WPJ-33: a grenade with a lifetime does not end by its travel");
+    }
+    {
+        int last{};
+        expect(fly(thrown(q(1)), 60, [&](const int frame, const t::Projectile&) { last = frame; }) == t::ProjectileExpiryReason::lifetime
+            && last == 31, "WPJ-33: the lifetime ends it");
+        expect(fly(thrown(std::nullopt), 60, [](const int, const t::Projectile&) {}) == t::ProjectileExpiryReason::travel_limit,
+            "WPJ-33: without a lifetime the travel allowance does");
+    }
+}
+
+// WPJ-19: position after n frames is v n less the rate times 0 + 1 + ... + (n - 1).
+void falling_bomb_contracts() {
+    t::FlightProfile fall;
+    fall.kind = t::FlightKind::falling_bomb;
+    fall.curve_distance = q(2);
+    t::CombatEvent event; event.shooter = 1; event.target = 2; event.origin = at(0, 0, 500); event.aim = at(400, 0, 500);
+    t::ShotProfile profile; profile.speed = q(4); profile.max_travel = q(1000); profile.flight = fall;
+    auto bomb = d::launch_projectile(event, profile, 1, true, 1, {});
+    expect(static_cast<bool>(bomb), "WPJ-19: launch accepts a bomb");
+    if (!bomb) return;
+    d::CollectionTrees collidables;
+    d::CombatWorld world; d::ProjectileScratch scratch;
+    world.projectile_collection = &collidables;
+    for (std::int64_t frame = 1; frame <= 12; ++frame) {
+        const auto step = d::step_projectile(world, bomb.value(), scratch);
+        expect(static_cast<bool>(step), "WPJ-19: a bomb steps");
+        if (!step) return;
+        bomb = eawr::core::Result<t::Projectile>::success(step.value().projectile);
+        const auto& now = bomb.value().position;
+        expect(close(now.x, q(4 * frame)) && close(now.z, q(500 - frame * (frame - 1))), "WPJ-19: the bomb falls faster every frame");
+    }
+    fall.curve_distance = {};
+    expect(!t::flight_profile_error(fall).empty(), "WPJ-19: a bomb without a rate is no falling bomb");
+}
+
+// WPJ-44: a sticking grenade's contact, and the frames after it.
+void sticking_grenade_contracts() {
+    t::FlightProfile bomb;
+    bomb.kind = t::FlightKind::grenade;
+    bomb.curve_distance = q(1);
+    expect(!bomb.sticks(), "WPJ-44: a grenade ends on contact by default");
+    bomb.straight_distance = q(1);
+    expect(bomb.sticks(), "WPJ-44: Projectile_Grenade_Sticks_On_Collision makes it stick");
+    d::CombatWorld world;
+    // The host faces +y, so its own x axis is the world's y axis.
+    const auto stand = [&](const m::Vec3 position, const std::int64_t yaw) {
+        d::CombatUnit host;
+        host.id = 7; host.owner = 2; host.position = position;
+        host.transform = m::to_matrix(t::yaw_rotation(q(yaw)).value(), position).value();
+        world.units = {host};
+    };
+    const auto beside = [](const m::Vec3& a, const m::Vec3& b) {
+        const auto within = [](const Fixed x, const Fixed y) { return x.raw() - y.raw() < Fixed::scale / 100 && y.raw() - x.raw() < Fixed::scale / 100; };
+        return within(a.x, b.x) && within(a.y, b.y) && within(a.z, b.z);
+    };
+    stand(at(100, 50), 90);
+    d::ProjectileStep flight;
+    flight.projectile.id = 3; flight.projectile.speed = q(9); flight.projectile.step = at(3, 0, -8);
+    flight.projectile.position = at(103, 54, 1);
+    flight.contact = at(100, 54, 6);
+    {
+        const auto passed = d::stick_projectile(world, flight);
+        expect(passed && !passed.value().projectile.locked && passed.value().projectile.step == at(3, 0, -8),
+            "WPJ-44: a bomb that touched nothing flies on");
+    }
+    flight.hit = 7;
+    const auto stuck = d::stick_projectile(world, flight);
+    expect(static_cast<bool>(stuck), "WPJ-44: a bomb sticks to its host");
+    if (!stuck) return;
+    const auto& held = stuck.value();
+    expect(held.projectile.locked && held.projectile.target == 7 && held.projectile.position == at(100, 54, 6)
+        && held.projectile.step == m::Vec3{} && held.projectile.pitch.raw() > 0 && !held.hit && !held.expired, "WPJ-44: it stays alive at the contact point");
+    stand(at(200, 80, 5), 0);
+    const auto carried = d::hold_stuck_projectile(world, held.projectile);
+    expect(carried && beside(carried.value().projectile.position, at(204, 80, 11)), "WPJ-44: it moves and turns with its host");
+    world.units.clear();
+    const auto left = carried ? d::hold_stuck_projectile(world, carried.value().projectile) : carried;
+    expect(left && beside(left.value().projectile.position, at(204, 80, 11)) && !left.value().expired,
+        "WPJ-44: it stays where it was when the host is gone");
+    flight.hit.reset();
+    flight.expired = true; flight.expiry_reason = t::ProjectileExpiryReason::ground_contact;
+    flight.contact = at(60, 40, 2);
+    const auto grounded = d::stick_projectile(world, flight);
+    expect(grounded && !grounded.value().expired && grounded.value().projectile.locked
+        && grounded.value().projectile.target == eawr::sim::invalid_entity_id && grounded.value().projectile.position == at(60, 40, 2),
+        "WPJ-44: on the ground it stays where it fell");
+    flight.expiry_reason = t::ProjectileExpiryReason::lifetime;
+    const auto spent = d::stick_projectile(world, flight);
+    expect(spent && spent.value().expired && !spent.value().projectile.locked, "WPJ-44: a spent flight still ends");
+}
+
+void land_path_contracts() {
+    const auto flat = ground([](std::int64_t) -> std::int64_t { return 0; });
+    const auto rise = m::normalize(at(4, 0, 3)).value(); // up the +x axis, 0.6 of its length in height
+    {
+        // RFL-17: the straight leg is half the planar distance (200 here), not the authored 100.
+        auto rocket = land_launch({at(100, 1000, 20), at(500, 1000, 40), rise});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &flat)), "RFL-17: a land route builds");
+        const auto points = controls(rocket);
+        // ceil(200 / 55) = 4 controls on the leg, then the main segment from (260, 140) to the aim: ceil(260 / 55) = 5.
+        expect(points.size() == 10, "RFL-17: both legs subdivide at 1.1 times the curve distance");
+        if (points.size() == 10) {
+            expect(close(points[4].x, q(260)) && close(points[4].y, q(1000)) && close(points[4].z, q(140)),
+                "RFL-17: the first leg follows the launch axis for half the planar distance");
+            // The linear descent from 140 to 40 loses 20 a control, less than the 0.3 the rule allows.
+            expect(close(points[8].z, q(60)), "RFL-17: a gentle descent keeps its line");
+            expect(close(points.back().x, q(500)) && close(points.back().z, Fixed{}), "RFL-17: a terrain-target rocket ends on the ground");
+        }
+        expect(close(rocket.flight->profile.authored_distance, path_length(rocket)),
+            "RFL-17: a target-radius rocket's allowance is its built length");
+        d::CollectionTrees collidables;
+        d::CombatWorld world; d::ProjectileScratch scratch;
+        world.projectile_collection = &collidables;
+        world.land_terrain = &flat;
+        auto flying = land_launch({at(100, 1000, 20), at(500, 1000, 40), rise});
+        Fixed top{};
+        bool ended = false;
+        for (int frame = 0; frame < 200 && !ended; ++frame) {
+            const auto step = d::step_projectile(world, flying, scratch);
+            expect(static_cast<bool>(step), "RFL-17: a land rocket steps");
+            if (!step) return;
+            flying = step.value().projectile;
+            top = std::max(top, flying.position.z);
+            ended = step.value().expired;
+        }
+        expect(ended && flying.position.x > q(490) && flying.position.z < q(12), "RFL-17: the flight ends at its ground point");
+        expect(top > q(135), "RFL-17: the flight climbs along its launch axis first");
+    }
+    {
+        // A steep fall may lose at most 0.3 of the height per control, so it comes in above the straight line.
+        auto rocket = land_launch({at(100, 1000, 300), at(500, 1000, 0), at(1)});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &flat)), "RFL-17: a high route builds");
+        const auto points = controls(rocket);
+        // The clearance is the launch height itself: every control but the last keeps 300 over flat ground.
+        expect(points.size() > 4 && std::all_of(points.begin(), points.end() - 1,
+            [](const m::Vec3& point) { return close(point.z, q(300)); }) && close(points.back().z, Fixed{}),
+            "RFL-17: controls keep the launch clearance over the ground");
+    }
+    {
+        // Ground falling away from 200 at the launch: the clearance is 20, the line drops faster than the rule allows.
+        const auto cliff = ground([](const std::int64_t x) -> std::int64_t { return x <= 300 ? 200 : 0; });
+        auto rocket = land_launch({at(100, 1000, 220), at(500, 1000, 10), at(1)});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &cliff)), "RFL-17: a route off a cliff builds");
+        const auto points = controls(rocket);
+        bool limited = points.size() > 5;
+        for (std::size_t index = 1; index + 1 < points.size(); ++index) {
+            const auto floor = Fixed::from_raw(points[index - 1].z.raw() * 7 / 10);
+            limited = limited && points[index].z.raw() >= floor.raw() - Fixed::scale / 100;
+        }
+        expect(limited, "RFL-17: a control loses at most 0.3 of the height before it");
+        const auto ridge = ground([](const std::int64_t x) -> std::int64_t { return x >= 240 && x <= 360 ? 90 : 0; });
+        auto over = land_launch({at(100, 1000, 20), at(500, 1000, 0), at(1)});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(over, &ridge)), "RFL-17: a route over a ridge builds");
+        const auto crossing = controls(over);
+        expect(std::all_of(crossing.begin(), crossing.end() - 1, [&](const m::Vec3& point) {
+            return point.z.raw() >= ridge.height_at(point.x, point.y).value_or(Fixed{}).raw() + 20 * Fixed::scale - Fixed::scale / 100;
+        }) && std::any_of(crossing.begin(), crossing.end(), [](const m::Vec3& point) { return point.z >= q(109); }),
+            "RFL-17: controls climb over a ridge with the launch clearance");
+    }
+    {
+        // Without the terrain target the path runs on past the aim for the authored distance and lands there.
+        auto rocket = land_launch({at(100, 1000, 20), at(300, 1000, 20), at(1), false, false, 500});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &flat)), "RFL-17: an extended route builds");
+        const auto points = controls(rocket);
+        expect(std::any_of(points.begin(), points.end(), [](const m::Vec3& point) { return point.x == q(300) && point.z == q(20); }),
+            "RFL-17: the route passes its aim at the aim's own height");
+        expect(points.back().x > q(595) && points.back().x < q(601) && close(points.back().z, Fixed{}),
+            "RFL-17: the extension uses the rest of the authored distance and lands");
+        expect(rocket.flight->profile.authored_distance == q(500), "RFL-17: without target radius the allowance stays authored");
+        // A shorter allowance cuts the route where it runs out, and the cut end lands.
+        auto cut = land_launch({at(100, 1000, 20), at(300, 1000, 20), at(1), false, false, 150});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(cut, &flat)), "RFL-17: a cut route builds");
+        const auto ends = controls(cut);
+        expect(!ends.empty() && ends.back().x > q(230) && ends.back().x < q(260) && close(ends.back().z, Fixed{}),
+            "RFL-17: a route longer than the allowance is cut and lands");
+    }
+    {
+        // Controls off the terrain are left out; the offset widens the margin.
+        auto rocket = land_launch({at(1700, 1000, 20), at(1978, 1000, 20), at(1), false, false, 600});
+        expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &flat)), "RFL-17: a route at the map edge builds");
+        const auto points = controls(rocket);
+        expect(std::all_of(points.begin(), points.end(), [](const m::Vec3& point) { return point.x <= q(1979); }),
+            "RFL-17: no control leaves the terrain");
+    }
+    {
+        // Seeded offsets: the same shot gives the same route, another shot another one, and offset controls keep the clearance.
+        const LandShot wide{at(100, 1000, 20), at(900, 1000, 20), at(1), true, true, 720, 15};
+        const auto build = [&](const std::uint64_t id) {
+            auto rocket = land_launch(wide, id);
+            t::CombatRandom random(7, 3, id, t::rocket_path_slot);
+            expect(static_cast<bool>(d::prepare_land_rocket_path(rocket, &flat, &random)), "RFL-17: an offset route builds");
+            return controls(rocket);
+        };
+        const auto first = build(1);
+        expect(first == build(1) && first != build(2), "RFL-17: offsets are drawn per projectile");
+        expect(std::all_of(first.begin(), first.end() - 1, [](const m::Vec3& point) {
+            return point.z.raw() >= 20 * Fixed::scale - Fixed::scale / 100 && point.z <= q(36); })
+            && std::any_of(first.begin(), first.end(), [](const m::Vec3& point) { return !close(point.y, q(1000), q(1)); }),
+            "RFL-17: offsets spread the route sideways and never below the clearance");
+        auto unseeded = land_launch(wide);
+        expect(!d::prepare_land_rocket_path(unseeded, &flat) && !unseeded.flight->path_initialized,
+            "RFL-03: nonzero offsets need the synchronized draws");
+    }
+}
+
+// WPJ-08 / WWP-61: each eligible service adds the authored acceleration before the category's motion, never below zero.
+void acceleration_contract() {
+    const auto half = Fixed::from_raw(Fixed::scale / 2);
+    const auto fire = [&](t::ShotProfile shot, const m::Vec3 aim) {
+        t::CombatEvent event; event.tick = 100; event.shooter = 1; event.target = 2; event.aim = aim;
+        event.target_hardpoint = t::no_hardpoint;
+        auto launched = d::launch_projectile(event, shot, 1, true, 1, {});
+        expect(static_cast<bool>(launched), "WPJ-08: accelerating projectile launches");
+        return launched ? launched.value() : t::Projectile{};
+    };
+    const auto near = [](const Fixed left, const Fixed right) { return std::abs(left.raw() - right.raw()) <= 1024; };
+    d::CollectionTrees collidables;
+    d::CombatWorld world; d::ProjectileScratch scratch;
+    world.projectile_collection = &collidables;
+    world.frame = 101;
+    t::ShotProfile shot; shot.speed = q(10); shot.max_travel = q(1000); shot.acceleration = half;
+    // Speeds 10.5, 11, 11.5: the sum of the steps, along the launch direction, and the travel counts the same.
+    auto direct = fire(shot, at(300, 400));
+    const auto plain = [&] { auto still = shot; still.acceleration = {}; return fire(still, at(300, 400)); }();
+    for (int frame = 0; frame < 3; ++frame) {
+        auto step = d::step_projectile(world, direct, scratch);
+        expect(static_cast<bool>(step), "WPJ-08: direct step succeeds"); if (!step) return;
+        direct = step.value().projectile;
+    }
+    expect(direct.speed == Fixed::from_raw(q(23).raw() / 2) && direct.travelled == q(33)
+        && near(direct.position.x, Fixed::from_raw(q(99).raw() / 5)) && near(direct.position.y, Fixed::from_raw(q(132).raw() / 5)),
+        "WPJ-08: three services fly 10.5, 11 and 11.5 along the launch direction");
+    auto coasting = d::step_projectile(world, plain, scratch);
+    expect(coasting && coasting.value().projectile.speed == q(10) && coasting.value().projectile.step == plain.step,
+        "WPJ-08: a projectile without the tag keeps its launch speed and step exactly");
+    // The appearance delay holds the speed too: the deadline frame does not move it.
+    shot.appearance_delay_frames = 2;
+    auto delayed = fire(shot, at(300));
+    for (world.frame = 101; world.frame <= 102; ++world.frame) {
+        auto step = d::step_projectile(world, delayed, scratch);
+        expect(step && step.value().projectile.speed == q(10), "WPJ-07/08: a hidden projectile does not accelerate");
+        if (step) delayed = step.value().projectile;
+    }
+    auto released = d::step_projectile(world, delayed, scratch);
+    expect(released && released.value().projectile.speed == Fixed::from_raw(q(21).raw() / 2),
+        "WPJ-07/08: acceleration starts with the first moving service");
+    shot.appearance_delay_frames = 0;
+    // A braking projectile stops at zero and never flies backwards.
+    shot.acceleration = q(-4);
+    auto braking = fire(shot, at(300));
+    std::vector<std::int64_t> speeds;
+    for (int frame = 0; frame < 5; ++frame) {
+        auto step = d::step_projectile(world, braking, scratch);
+        expect(static_cast<bool>(step), "WPJ-08: braking step succeeds"); if (!step) return;
+        braking = step.value().projectile;
+        speeds.push_back(braking.speed.raw() / Fixed::scale);
+    }
+    expect(speeds == std::vector<std::int64_t>{6, 2, 0, 0, 0} && near(braking.position.x, q(8)) && braking.travelled == q(8),
+        "WPJ-08: speed clamps to zero");
+    // The upper bound is the segment test's, so a long flight stays representable.
+    shot.acceleration = q(t::max_mesh_extent); shot.max_travel = q(100000);
+    auto fast = fire(shot, at(300));
+    for (int frame = 0; frame < 2; ++frame) {
+        auto step = d::step_projectile(world, fast, scratch);
+        expect(static_cast<bool>(step), "WPJ-08: fast step succeeds"); if (!step) return;
+        fast = step.value().projectile;
+    }
+    expect(fast.speed == q(t::max_mesh_extent), "WPJ-08: speed is held at the segment test's bound");
+    // A missile accelerates along its steered facing.
+    shot.acceleration = q(1); shot.max_travel = q(1000); shot.homing = true; shot.turn_rate = q(5);
+    auto missile = fire(shot, at(300));
+    d::CombatUnit target; target.id = 2; target.position = at(0, 300); world.units.push_back(target);
+    auto steered = d::step_projectile(world, missile, scratch);
+    expect(steered && steered.value().projectile.yaw == q(5) && steered.value().projectile.speed == q(11)
+        && near(m::length(steered.value().projectile.step).value(), q(11)) && steered.value().projectile.travelled == q(11),
+        "WPJ-08/12: a missile's guided step has the new speed");
+    world.units.clear();
+    // A rocket covers its path by the new speed.
+    auto rocket = launch(rocket_profile()); rocket.acceleration = q(5);
+    auto along = d::step_projectile(world, rocket, scratch);
+    expect(along && along.value().projectile.speed == q(30) && along.value().projectile.flight->path_distance == q(30),
+        "WPJ-08/16: a rocket's path distance grows by the new speed");
+    // Even one that brakes to a stop at once still builds its path from the launch direction.
+    rocket.acceleration = q(-100);
+    auto stopped = d::step_projectile(world, rocket, scratch);
+    expect(stopped && stopped.value().projectile.flight->path_initialized && stopped.value().projectile.speed == Fixed{},
+        "WPJ-08/16: a rocket that stops at once keeps its path");
+    // Canonical state: absent and zero encode alike, a value extends the projectile.
+    std::vector<std::uint8_t> without, zero, with;
+    auto encoded = plain; d::append_projectile(without, encoded);
+    encoded.acceleration = Fixed{}; d::append_projectile(zero, encoded);
+    encoded.acceleration = half; d::append_projectile(with, encoded);
+    expect(without == zero && with.size() == without.size() + 8, "WPJ-08: only an authored acceleration extends canonical state");
+}
+
 int main() {
     const auto run = [](const char* name, void (*contract)()) {
         std::cout << "CASE " << name << std::endl;
@@ -1146,6 +1576,7 @@ int main() {
     run("rocket_defence_contracts", rocket_defence_contracts);
     run("impact_suppresses_expiry", impact_suppresses_expiry);
     run("appearance_delay_contract", appearance_delay_contract);
+    run("acceleration_contract", acceleration_contract);
     run("endpoint_and_retained_aim", endpoint_and_retained_aim);
     run("cubic_height_and_boundary", cubic_height_and_boundary);
     run("default_endpoints_and_lifetime", default_endpoints_and_lifetime);
@@ -1156,6 +1587,10 @@ int main() {
     run("extension_and_construction_states", extension_and_construction_states);
     run("seeded_worker_and_target_independence", seeded_worker_and_target_independence);
     run("unit_salvo_launch_axis", unit_salvo_launch_axis);
+    run("land_path_contracts", land_path_contracts);
+    run("grenade_contracts", grenade_contracts);
+    run("falling_bomb_contracts", falling_bomb_contracts);
+    run("sticking_grenade_contracts", sticking_grenade_contracts);
     if (failures) return 1;
     std::cout << "rocket endpoint contracts passed (WAD-04, RFL-01..09)\n";
     return 0;

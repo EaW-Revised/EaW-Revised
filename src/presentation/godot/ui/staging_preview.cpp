@@ -69,7 +69,7 @@ void StagingPreview::rebuild(TextureRect& preview, const skirmish::SetupMap& map
             if (faction.preview_icon.empty()) continue;
             const auto slot = model::resolve_ui_texture(faction.preview_icon, &atlas->directory, {});
             // WSS-63 resolves an atlas entry; a missing icon leaves the start number.
-            if (slot.origin != model::TextureOrigin::atlas) continue;
+            if (slot.origin == model::TextureOrigin::missing) continue;
             if (auto icon = textures->texture(slot, 1.0, 1.0); icon.is_valid())
                 icons_.emplace(faction.name, std::move(icon));
         }

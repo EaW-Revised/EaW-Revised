@@ -1,6 +1,9 @@
 #include "ability_ruins_support.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 
 // WGCH-57/66/109..112/139/148/176..181: live superweapon hacking on the ability host.
@@ -78,7 +81,7 @@ void paid(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& ha
         expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), "saved hack continuation equals the uninterrupted state");
     }
 }
-// WGP-204: a carried-out hack voices the owner faction's Hack_Success cue, to a local human owner only.
+// WGP-204: a carried-out hack voices the hacker's faction's Hack_Success cue to whichever human listens, hacker (2) or victim (1).
 void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     for (const gc::PlayerId local : {2U, 1U}) {
         auto config = hack_setup(); config.control->planets[0].ground_layout = {{ground_structure, 7}};
@@ -89,10 +92,14 @@ void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& 
         game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
         const auto prepared = prepare(game, config, pool, hashes);
         order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
-        const auto heard = std::count_if(notices.begin(), notices.end(), [](const auto& n) {
-            return n.kind == gc::GalacticFeedbackNotice::Kind::hack_success; });
+        const auto heard = std::count_if(notices.begin(), notices.end(), [&](const auto& n) {
+            return n.kind == gc::GalacticFeedbackNotice::Kind::hack_success && n.player == local && n.acting_player == 2; });
         expect(game.galaxy().ability_state()->results.at(0).outcome == gc::AbilityOutcome::purchased, "the hack was carried out");
-        expect(heard == (local == 2 ? 1 : 0), "a carried-out hack voices its cue to the local owner only");
+        expect(heard == 1, "a carried-out hack voices the hacker's cue once to the hacker's owner and to the weapon's owner");
+        // WGP-50 (legacy #3888): the effect of a human player's hack is not kept to the hacker's owner.
+        expect(std::count_if(notices.begin(), notices.end(), [&](const auto& n) {
+            return n.kind == gc::GalacticFeedbackNotice::Kind::ability_effect && n.ability == gc::AbilityKind::superweapon_hack
+                && n.player == local && n.planet == config.planets[0].id; }) == 1, "a carried-out hack asks every human's map for its effect once");
     }
 }
 void battle_loss_layout_projection() {
@@ -151,6 +158,32 @@ void refusals(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>
             "an unmatched required type opens no menu and records no preparation");
     }
 }
+// The one human seat of a scene; every other seat is an AI.
+void seat_one_human(gc::GalacticSetup& config, const gc::PlayerId player) {
+    for (auto& seat : config.seats) {
+        const bool human = seat.player == player;
+        seat.kind = human ? gc::SeatKind::human : gc::SeatKind::ai;
+        seat.human_side_id = human ? gc::HumanSideId{1} : gc::HumanSideId{};
+    }
+    // WGEP-28/50: the production and corruption rows carry the same human fact as the seats.
+    for (auto& row : config.production->players) {
+        row.human = row.player == player; row.uses_population_cap = true; row.pay_as_you_go = true;
+    }
+    for (auto& row : config.economy_corruption->players) row.human = row.player == player;
+    if (config.observer) { config.observer->human_observers = {player}; config.observer->solo_reference_human = player; }
+}
+// The hero return handler of a world: with it (and the ability host) an owner change destroys forces.
+auto losses(gc::GalacticSession& target, std::vector<gc::HeroReturnRecord>& records) {
+    return [&target, &records](const gc::HeroDefeat& defeat) {
+        auto scheduled = gc::schedule_hero_return(records, defeat, target.clock().galactic_frame, target.snapshot()->planets());
+        if (!scheduled) return eawr::core::Result<void>::failure(scheduled.error());
+        std::vector<eawr::sim::EntityId> removed = scheduled.value().destroyed_companions;
+        removed.insert(removed.end(), defeat.removed_objects.begin(), defeat.removed_objects.end());
+        removed.push_back(defeat.id); std::sort(removed.begin(), removed.end());
+        removed.erase(std::unique(removed.begin(), removed.end()), removed.end());
+        return target.apply_battle_losses(removed);
+    };
+}
 // WST-42: a forced faction change. An AI previous owner's planet keeps only the new owner's forces: every other fleet and
 // landed transport is destroyed, third parties included, and a named hero among them is scheduled to return. A human previous
 // owner only sends its own forces away. `scripted` takes the story script's path: a staged batch (GA-25) that reads the
@@ -160,32 +193,9 @@ void faction_change(std::vector<std::string>& hashes) {
         auto config = hack_setup();
         const auto planet = config.planets[0].id;
         const gc::PlayerId previous = config.planets[0].owner, other = previous == 1 ? 2 : 1;
-        for (auto& seat : config.seats) {
-            const bool human = seat.player == (scene == 2 ? previous : other);
-            seat.kind = human ? gc::SeatKind::human : gc::SeatKind::ai;
-            seat.human_side_id = human ? gc::HumanSideId{1} : gc::HumanSideId{};
-        }
-        // WGEP-28/50: the production and corruption rows carry the same human fact as the seats.
-        const auto is_human = [&](gc::PlayerId player) { return player == (scene == 2 ? previous : other); };
-        for (auto& row : config.production->players) {
-            row.human = is_human(row.player); row.uses_population_cap = true; row.pay_as_you_go = true;
-        }
-        for (auto& row : config.economy_corruption->players) row.human = is_human(row.player);
-        if (config.observer) { config.observer->human_observers = {scene == 2 ? previous : other};
-            config.observer->solo_reference_human = scene == 2 ? previous : other; }
+        seat_one_human(config, scene == 2 ? previous : other);
         const gc::PlayerId taker = scene == 0 ? other : neutral_player;
         auto world = take(gc::GalacticSession::create(config)); std::vector<gc::HeroReturnRecord> returns;
-        const auto losses = [](gc::GalacticSession& target, std::vector<gc::HeroReturnRecord>& records) {
-            return [&target, &records](const gc::HeroDefeat& defeat) {
-                auto scheduled = gc::schedule_hero_return(records, defeat, target.clock().galactic_frame, target.snapshot()->planets());
-                if (!scheduled) return eawr::core::Result<void>::failure(scheduled.error());
-                std::vector<eawr::sim::EntityId> removed = scheduled.value().destroyed_companions;
-                removed.insert(removed.end(), defeat.removed_objects.begin(), defeat.removed_objects.end());
-                removed.push_back(defeat.id); std::sort(removed.begin(), removed.end());
-                removed.erase(std::unique(removed.begin(), removed.end()), removed.end());
-                return target.apply_battle_losses(removed);
-            };
-        };
         world.set_ability_consumption_handler(losses(world, returns));
         std::map<eawr::sim::EntityId, gc::PlayerId> orbiting;
         for (const auto& fleet : world.snapshot()->fleets()) if (fleet.orbit == planet)
@@ -241,12 +251,160 @@ void faction_change(std::vector<std::string>& hashes) {
         hashes.push_back(world.state_sha256());
     }
 }
+// #10974, WST-42/GA-25: in one script batch, Find_All_Objects_Of_Type and Find_First_Object no longer return what a staged
+// planet owner change destroyed: the world's fleets and landed forces, and those the same batch created. Both are asked before
+// the change too, so an index kept from then would show. The answers after the change are those of the published world.
+void owner_change_queries(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    namespace foc = eawr::script::foc;
+    using Placement = gc::GalacticSession::NativeForcePlacement;
+    using Ids = std::vector<eawr::sim::EntityId>;
+    constexpr gc::TypeId fleet_type = 5000;
+    const auto handle = [](std::uint32_t kind, std::uint64_t id) { return auth::Value{auth::Handle{kind, id}}; };
+    const auto type = [&](gc::TypeId id) { return handle(foc::handle_type, id); };
+    const auto side = [&](gc::PlayerId id) { return handle(foc::handle_player, id); };
+    for (const gc::PlayerId taker : {gc::PlayerId{2}, neutral_player}) for (const bool spawns : {false, true}) {
+        const std::string scene = "taker " + std::to_string(taker) + (spawns ? ", after spawns: " : ", no spawns: ");
+        auto config = hack_setup();
+        const auto planet = config.planets[0].id;
+        const auto previous = config.planets[0].owner;
+        expect(previous == 1, "the planet's previous owner is the AI seat");
+        seat_one_human(config, 2);
+        register_type(config, fleet_type);
+        add_nested_creation(config, {1000, transport_type, weapon_type, fleet_type});
+        config.production->nested_creation->fleet_type = fleet_type;
+        const auto old_ship = weapon(config), new_ship = actor(config);
+        auto world = take(gc::GalacticSession::create(config)); std::vector<gc::HeroReturnRecord> returns;
+        world.set_ability_consumption_handler(losses(world, returns));
+        const auto catalog = std::make_shared<const campaign::GalacticObjectQueryCatalog>(take(campaign::make_galactic_object_query_catalog(
+            eawr::units::UnitTables{}, std::vector<std::pair<std::string, gc::TypeId>>{
+                {"Ship", 1000}, {"Transport", transport_type}, {"Weapon", weapon_type}, {"Fleet", fleet_type}})));
+        campaign::GalacticWorldImmediateRules rules;
+        // A transport lands with one passenger; any other type arrives as the one ship of a new fleet in orbit.
+        rules.placement = [planet](const auto& request, const auto& view, auto first) {
+            Placement made; made.next_id = first + 2; made.special_control = view.presence.special_control;
+            const auto row = [&](eawr::sim::EntityId id, gc::TypeId of, eawr::sim::EntityId container) {
+                made.originals.push_back(census_actor(id, of, request.player, planet, container));
+            };
+            if (request.type == transport_type) {
+                row(first, transport_type, planet); made.originals.back().combat_role = gc::ActorCombatRole::transport;
+                row(first + 1, 1000, first);
+                made.landed = {{first, transport_type, request.player}}; made.contents = {{first, {{first + 1, 1000}}}};
+            } else {
+                row(first, fleet_type, planet); made.originals.back().combat_role = gc::ActorCombatRole::fleet;
+                row(first + 1, request.type, first);
+                gc::Fleet fleet; fleet.id = first; fleet.owner = request.player; fleet.orbit = planet;
+                fleet.members = {{first + 1, request.type}}; made.fleets = {fleet};
+            }
+            return eawr::core::Result<Placement>::success(std::move(made));
+        };
+        campaign::add_galactic_object_world_rules(rules, catalog, pool);
+        campaign::add_galactic_owner_rule(rules);
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        const auto find_all = [&](const auto& batch, const auth::Value& filter) {
+            Ids found;
+            const auto answer = take(batch->query("galactic.object_find_all", {filter}));
+            for (const auto& row : std::get<std::vector<auth::Value>>(answer.front().data))
+                found.push_back(std::get<auth::Handle>(row.data).id);
+            std::sort(found.begin(), found.end());
+            return found;
+        };
+        const auto find_first = [&](const auto& batch, gc::TypeId of) {
+            const auto found = take(batch->query("galactic.first_object_of_type", {type(of)}));
+            return found.empty() ? eawr::sim::EntityId{} : std::get<auth::Handle>(found.front().data).id;
+        };
+        // The objects of the planet's scene, by the type and the side a script can name.
+        const auto check = [&](const auto& batch, const std::map<eawr::sim::EntityId, std::pair<gc::TypeId, gc::PlayerId>>& here,
+            const Ids& gone, const std::string& when) {
+            for (const gc::TypeId of : {gc::TypeId{1000}, transport_type, weapon_type}) {
+                Ids expected;
+                for (const auto& [id, facts] : here) if (facts.first == of && !std::binary_search(gone.begin(), gone.end(), id)) expected.push_back(id);
+                expect(find_all(batch, type(of)) == expected, scene + "find-all of type " + std::to_string(of) + " " + when);
+                expect(find_first(batch, of) == (expected.empty() ? 0 : expected.back()),
+                    scene + "the first object of type " + std::to_string(of) + " " + when);
+            }
+            for (const gc::PlayerId owner : {1U, 2U}) {
+                const auto found = find_all(batch, side(owner));
+                for (const auto& [id, facts] : here) if (facts.second == owner)
+                    expect(std::binary_search(found.begin(), found.end(), id) != std::binary_search(gone.begin(), gone.end(), id),
+                        scene + "find-all of side " + std::to_string(owner) + " " + when + ", object " + std::to_string(id));
+            }
+        };
+        std::map<eawr::sim::EntityId, std::pair<gc::TypeId, gc::PlayerId>> here{{old_ship, {weapon_type, 1}}, {new_ship, {1000, 2}},
+            {transport, {transport_type, 2}}, {hero, {1000, 2}}};
+        auto step = take(host->capture());
+        check(step, here, {}, "before the change");
+        if (spawns) for (const gc::PlayerId owner : {2U, 1U}) for (const gc::TypeId of : {weapon_type, transport_type}) {
+            const auto made = take(step->apply("galactic.spawn_unit", {side(owner), handle(foc::handle_game_object, planet), type(of)}));
+            const auto born = std::get<auth::Handle>(std::get<std::vector<auth::Value>>(made.front().data).front().data).id;
+            here[born] = {of, owner};
+            if (of == transport_type) here[born + 1] = {1000, owner};
+            check(step, here, {}, "after a spawn");
+        }
+        Ids gone;
+        for (const auto& [id, facts] : here) if (facts.second != taker) gone.push_back(id);
+        take(step->apply("galactic.story_change_owner", {handle(foc::handle_game_object, planet), side(taker)}));
+        check(step, here, gone, "after the change");
+        // What the script creates next is found, and brings nothing back.
+        const auto made = take(step->apply("galactic.spawn_unit", {side(taker), handle(foc::handle_game_object, planet), type(weapon_type)}));
+        here[std::get<auth::Handle>(std::get<std::vector<auth::Value>>(made.front().data).front().data).id] = {weapon_type, taker};
+        check(step, here, gone, "after the change and a spawn");
+        const auto published = host->publish(std::move(step));
+        expect(static_cast<bool>(published), scene + "the batch publishes" + (published ? std::string{} : ": " + published.error().message));
+        check(take(host->capture()), here, gone, "after publication");
+        hashes.push_back(world.state_sha256());
+    }
+}
+gc::GalacticSetup computer_hacker(const std::int64_t money) {
+    auto config = hack_setup(false); config.player_economy->players[1].credits = f(money);
+    config.ability_host->profiles[0].ground_activated = {gc::AbilityKind::superweapon_hack};
+    return config;
+}
 void ai_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
-    const auto config = hack_setup(false); auto game = take(eawr::campaign::GameSession::create(config));
-    const auto prepared = prepare(game, config, pool, hashes);
-    order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
-    expect(game.galaxy().snapshot()->player_economy()->players[1].credits == f(1000) && locked(game.galaxy(), 1, weapon_type)
-        && game.galaxy().snapshot()->control()->planets[0].destroyed, "the direct nonhuman route pays nothing and still applies every effect");
+    // WGCH-110: the hacker acts in the step it lands, with no menu; the price is neither checked nor paid.
+    for (const std::int64_t money : {1000, 0}) {
+        auto config = computer_hacker(money);
+        if (config.observer) { config.observer->human_observers = {1}; config.observer->solo_reference_human = 1; }
+        else ability_fixture::add_observer(config, 1, {1000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::size_t shown = 0;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            shown += notice.kind == gc::GalacticFeedbackNotice::Kind::ability_effect || notice.kind == gc::GalacticFeedbackNotice::Kind::hack_success; });
+        order(game, 1, gc::DeployGroundAbility{actor(config), config.planets[0].id});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto* state = game.galaxy().ability_state();
+        expect(game.galaxy().snapshot()->player_economy()->players[1].credits == f(money) && locked(game.galaxy(), 1, weapon_type)
+            && game.galaxy().snapshot()->control()->planets[0].destroyed && !present(game.galaxy(), actor(config)),
+            "the direct nonhuman route pays nothing and still applies every effect");
+        expect(state->results.size() == 1 && state->results[0].outcome == gc::AbilityOutcome::purchased
+            && std::none_of(state->preparations.begin(), state->preparations.end(), [](const auto& row) { return row.open; }), "no menu is left open");
+        expect(shown == 0, "WGCH-111: the direct nonhuman route has neither the hack's map effect nor its cue");
+    }
+    {   // Without the weapon in orbit it does nothing and the hacker stays.
+        auto config = computer_hacker(1000); config.ability_host->hack_required_type = 4999;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::DeployGroundAbility{actor(config), config.planets[0].id});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(present(game.galaxy(), actor(config)) && !game.galaxy().snapshot()->control()->planets[0].destroyed
+            && game.galaxy().ability_state()->preparations.empty(), "a computer player's hacker needs the weapon in orbit");
+    }
+}
+// WGCH-110 / WGCH-134: a computer player's hack tells every player's plots that the hero landed. A human's, paid through the
+// menu, does not, as in the original.
+void landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool human : {false, true}) {
+        const auto config = human ? hack_setup() : computer_hacker(1000); auto game = take(eawr::campaign::GameSession::create(config));
+        take(ability_fixture::install_landing_story(game, config, config.planets[0].id, "BEARER"));
+        if (human) order(game, 2, gc::ExecutePreparedAbility{prepare(game, config, pool, hashes)});
+        else order(game, 1, gc::DeployGroundAbility{actor(config), config.planets[0].id});
+        const auto stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+        std::vector<std::string> fired;
+        for (const auto& row : stepped.story_triggers) fired.push_back(row.event);
+        expect(game.galaxy().snapshot()->control()->planets[0].destroyed, "the hack was carried out");
+        if (human) expect(fired.empty(), "a human's paid hack reports no landing");
+        else expect(ability_fixture::heard_landing(fired), "every player's plots hear a computer player's hacker land, then deploy");
+    }
 }
 void spy_transfer(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     for (const auto range : {0, 10000}) {
@@ -281,10 +439,10 @@ int case_galactic_ability_hack_tests() {
     battle_loss_layout_projection();
     try {
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1);
-        paid(one, baseline); voiced(one, baseline); refusals(one, baseline); ai_route(one, baseline); spy_transfer(one, baseline); faction_change(baseline);
+        paid(one, baseline); voiced(one, baseline); refusals(one, baseline); ai_route(one, baseline); landing_story(one, baseline); spy_transfer(one, baseline); faction_change(baseline); owner_change_queries(one, baseline);
         for (std::size_t count : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;
-            paid(workers, hashes); voiced(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); spy_transfer(workers, hashes); faction_change(hashes);
+            paid(workers, hashes); voiced(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); landing_story(workers, hashes); spy_transfer(workers, hashes); faction_change(hashes); owner_change_queries(workers, hashes);
             expect(hashes == baseline, "hack command, lock, ruins and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

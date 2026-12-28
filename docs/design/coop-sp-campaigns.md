@@ -173,8 +173,10 @@ ADR-020 already makes co-op a project rule]. GHUD-C19 already lists the retail M
 - **Multiplayer prebattle autosave (deviation from WGS-33).** Retail writes no autosave in multiplayer; the project
   does (legacy EAWR-7852). When a space conflict prompt opens, the lowest active human seat issues the reserved autosave
   through the ordinary lockstep save command (same slot and rotation as single player), once per prompt even when
-  that seat leaves; quick-save stays refused. Only that seat writes the file for now; every human peer writing a local
-  copy follows the peer-save work (legacy EAWR-7853). Loading it from the multiplayer lobby is still the open part of the
+  that seat leaves; quick-save stays refused. A prompt within 20 minutes of play after the last agreed save writes none
+  (legacy EAWR-8828), by owner decision (see `docs/checkpoint-format.md`, "Pre-battle autosave window"). Every peer in the
+  barrier writes its own `Auto Save` of the agreed state (legacy EAWR-8806), so the campaign outlives the machine of the seat
+  that asked. Loading it from the multiplayer lobby is still the open part of the
   multiplayer save resume (legacy EAWR-5373): the lobby has no resume entry and the resume check must accept the rules
   flavour (B1), so today it is a recovery file, not a lobby-loadable campaign.
 - **Battle hand-off.** Unchanged: the ADR-020 seat split, caller-owned reinforcements, the D10 vote.

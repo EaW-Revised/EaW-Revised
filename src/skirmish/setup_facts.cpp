@@ -11,7 +11,7 @@ namespace eawr::skirmish {
 namespace {
 
 constexpr std::uint8_t header_format = 2;
-constexpr std::uint8_t entry_format = 1;
+constexpr std::uint8_t entry_format = 2; // 2: no stock map pin or stock faction slots in `unavailable` (#1705)
 constexpr std::string_view context_tag = "eawr-setup-facts-context/v2";
 
 // Little-endian writer/reader for the two records. A reader never trusts a length: it stops at the end of the span.
@@ -170,7 +170,7 @@ std::string setup_facts_context(const vfs::Vfs& filesystem, const data::Catalog&
         hash.text(root.input_sha256.value_or(std::string{}));
     }
     // The view hash holds a loose file by path and size; the files an entry is built from also by modification time.
-    for (const std::string_view prefix : {"data/xml/", "data/text/"}) {
+    for (const std::string_view prefix : {"data/xml/", "data/text/", "data/eawr/text/"}) {
         const auto records = filesystem.enumerate(prefix);
         if (!records) return {};
         hash.text(prefix);

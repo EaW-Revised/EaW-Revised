@@ -97,7 +97,11 @@ single/list selection still differs where this section says so.
   Other list-shaped tags (`Company_Units`,
   `Faction_Anim_Subindex`) also use the most-derived layer (unverified against the debug build).
   The string lists `Behavior` and `SpaceBehavior` append in a base type, and each occurrence in
-  a variant replaces the list (ML-27); no stock variant authors either twice.
+  a variant replaces the list (ML-27). No stock variant authors either twice. The catalog keeps the authored
+  nodes and their locations. Resolution and layered single-value reads use a separate list for repeated
+  base tags, rebuilt after overrides using the final parent. ML-24 single-value reads skip blank and `TBD`
+  entries. Raw `value()` can still return a trailing placeholder. `LandBehavior` follows by analogy.
+  Repeated names keep their order. How the original handles a name listed twice remains open (UFS-04).
 - List values split on commas and whitespace; `CategoryMask` also splits on `|`.
   A float tag read through `Object::fixed` takes the retail parse (AU-82, LSL-P1): the leading
   number counts, trailing text is ignored, text with no number reads 0 and a magnitude beyond Q24
@@ -323,7 +327,9 @@ uses, and sorted by it.
 
 `units::motion_table(tables)` gives the tactical session its movement content
 ([space movement](behaviour/space-movement.md) MV-01). It has one profile per ship with a
-`Max_Speed` and a `Max_Rate_Of_Turn`, keyed like the durability table. Stations do not move;
+`Max_Speed` and a `Max_Rate_Of_Turn`, keyed like the durability table. The loader gives a ship or
+craft with a space locomotor the type defaults 0.25 and 2.3 for the ones it omits; a type without a
+locomotor that omits one (a pad, a marker) has no profile. Stations do not move;
 craft fly with the squadron locomotor and have no profile.
 
 - `Max_Speed`, `OverrideAcceleration`, `OverrideDeceleration` and `Max_Rate_Of_Turn` (degrees
@@ -539,12 +545,14 @@ land unit types read authored income abilities. The land table encoding ends wit
 tables. `LandContentInputs::content_errors` defaults to `skip_object`: a type with a bad combat row is left
 out and named in the binding notes. The land step reads the tables: Attack orders, target choice, weapon fire,
 projectiles, damage and death run from them (docs/behaviour/land-combat-slice.md), so this is a behaviour
-change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v10` (the
+change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v13` (the
 formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, and start clip
-clock bind into it). The company record `land-companies-v7` adds WLPA-102 hover turn inputs to the existing landing transport and formation data.
+clock bind into it). The company record `land-companies-v8` adds the effective `OccupationStyle` dimensions for members and
+containers to the WLPA-102 hover turn inputs (v7), landing transport and formation data; the adapter includes them too.
 Land checkpoint section 18 version 24 interprets the transport group cursor using the next authored
 member's `Create_Team` and the company's optional `Max_Squad_Size` at each unload call (LR5-11).
 It retains the transport phase, timing, pending objects and cumulative work at the start of each
-pending path search's active pass. See `include/eawr/checkpoint/tactical.hpp` for the version history.
+pending path search's active pass, and restores the `OccupationStyle` dimensions from the bound types for live and
+garrisoned units and pending searches without adding checkpoint fields. See `include/eawr/checkpoint/tactical.hpp` for the version history.
 A caller that wants the map's statics in the combat tables passes their names in `LoadInput::obstacles`
 (`read_land_start_inputs` returns them in `static_tables`).

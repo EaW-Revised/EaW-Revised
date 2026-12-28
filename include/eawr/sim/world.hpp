@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace eawr::sim {
@@ -30,6 +31,10 @@ struct PartitionRange {
     return PartitionRange{partition * size / tick_partition_count, (partition + 1) * size / tick_partition_count};
 }
 
+template <class Body>
+concept PartitionBody = !std::is_same_v<std::remove_cvref_t<Body>, std::function<void(std::size_t)>>
+    && std::is_invocable_v<std::remove_reference_t<Body>&, std::size_t>;
+
 // Runs partition(0) .. partition(partition_count - 1), each exactly once, possibly
 // concurrently, and returns when all have finished. Partitions read copied inputs and write
 // disjoint outputs (ADR-009), so the order and the threads that run them never change a result.
@@ -48,6 +53,21 @@ public:
         const std::function<void(std::size_t)>& partition) const {
         static_cast<void>(phase);
         return execute(partition_count, partition);
+    }
+
+    // The same two calls for a plain closure. A `std::function` built from it copies the closure, and libstdc++ puts
+    // a copy of more than two pointers on the heap for every phase. Both calls return only when all partitions have
+    // finished, so the function object can refer to the caller's closure instead.
+    template <PartitionBody Body>
+    [[nodiscard]] core::Result<void> execute(const std::size_t partition_count, Body&& partition) const {
+        const std::function<void(std::size_t)> reference(std::ref(partition));
+        return execute(partition_count, reference);
+    }
+    template <PartitionBody Body>
+    [[nodiscard]] core::Result<void> execute_phase(
+        const std::string_view phase, const std::size_t partition_count, Body&& partition) const {
+        const std::function<void(std::size_t)> reference(std::ref(partition));
+        return execute_phase(phase, partition_count, reference);
     }
 };
 

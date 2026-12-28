@@ -112,7 +112,7 @@ struct EmitterDefinition final {
     // PL-01: raw V1 sampler values; post-load replaces nonconstant bounds.
     struct LifetimeRange { float minimum{}, maximum{}; bool constant_mode{}; };
     std::optional<LifetimeRange> lifetime_range;
-    float inward_speed{};
+    float inward_speed{};  // positive points away from the emitter; seen on a film of the original, not read (PS-24)
     Vec3 acceleration{};
     float gravity{}; // PS-25: world negative Z, independent of local acceleration.
     bool acceleration_local{};
@@ -242,6 +242,9 @@ struct EmitterCapacity final {
     std::size_t native_requested{};
     std::size_t requested{}; // includes the documented presentation scheduling allowance
     std::size_t reserved{};  // independent share of the caller's host safety budget
+    // Of `reserved`, what can live at once when a limited number of bursts is counted. Admission and the PS-35 mask use
+    // `reserved`; this only sizes storage (ParticleStorage::needed).
+    std::size_t stored{};
 };
 
 // PS-26: caller-owned scene samples copied at the presentation boundary.
@@ -250,11 +253,16 @@ struct WindDisturbance final {
     float radius{}, factor{}, angular_limit{};
 };
 
+// How much memory a system takes when it is made: room for its full reserve, or only for the particles that can live at
+// once (EmitterCapacity::stored). The particles are the same: a birth past the storage grows it, up to the reserve.
+enum class ParticleStorage : std::uint8_t { full, needed };
+
 class CpuSystem final {
 public:
     explicit CpuSystem(SystemDefinition definition, std::uint32_t seed = 0x00c0ffeeU,
                        std::size_t max_particles = 65536U,
-                       std::optional<MeshBinding> mesh_binding = std::nullopt);
+                       std::optional<MeshBinding> mesh_binding = std::nullopt,
+                       ParticleStorage storage = ParticleStorage::full);
 
     void set_origin(Vec3 origin);
     void set_basis(Basis3 basis);
@@ -287,6 +295,10 @@ public:
     // moves them only by what the frame changes after this call.
     // Returns how many particles it moved (zero when none lives in the emitter's frame).
     std::size_t follow_emitter();
+    // A box that held every particle with its radius before the next follow_emitter, moved or not: grown so that it holds
+    // them after it too, rounding included. Never smaller than their real box, usually a little larger. False when no
+    // such finite box can be given (the caller measures the particles then). Changes nothing here.
+    [[nodiscard]] bool grow_for_follow(Vec3& minimum, Vec3& maximum) const noexcept;
     // True when the last advance or follow already carried the particles to the emitter frame
     // as it stands now, so another follow_emitter would move nothing.
     [[nodiscard]] bool emitter_followed() const noexcept;
@@ -367,6 +379,9 @@ private:
     void spawn_batch(std::size_t emitter_index, float spawn_time, const Particle* parent,
                      AdvanceStats& stats, std::vector<ParentEvent>& events,
                      const MeshFrame* current_frame = nullptr);
+    // Storage for `count` births of one emitter, in steps of half as much again up to the reserve. False when there is no memory:
+    // those births are then turned away as at the full reserve. With ParticleStorage::full there is always room.
+    [[nodiscard]] bool make_room(std::size_t index, std::size_t count, std::vector<ParentEvent>& events) noexcept;
     void process_events(std::vector<ParentEvent>& events, AdvanceStats& stats);
     void schedule_emitter(std::size_t index, const Particle* parent, float segment_delta,
                           float before, AdvanceStats& stats, std::vector<ParentEvent>& events);
@@ -387,6 +402,7 @@ private:
     [[nodiscard]] bool draw_eligible(const Particle& particle) const noexcept;
 
     SystemDefinition definition_;
+    bool links_particles_{};  // some emitter keeps its particles in its own frame (translater 26)
     ParticleDetail detail_;
     float dynamic_size_{1.0F}, dynamic_energy_{1.0F};
     bool dynamic_settings_{};
@@ -405,6 +421,8 @@ private:
     std::uint32_t random_state_{};
     std::size_t max_particles_{};
     std::size_t max_child_instances_{};
+    std::size_t particle_limit_{}, event_limit_{}; // the full reserve, where growing storage stops
+    bool grows_{}; // ParticleStorage::needed
     std::size_t total_dropped_{};
     float time_{};
     bool detached_{};

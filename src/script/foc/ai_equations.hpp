@@ -30,6 +30,16 @@ using Real = numeric::LuaNumber;
 [[nodiscard]] inline Real game_age(std::uint64_t frame, std::uint32_t logical_fps) noexcept {
     return logical_fps ? to_single(real(static_cast<std::int64_t>(frame)) / real(logical_fps)) : Real{};
 }
+// GGL-02, WGA-513/518: the time since a planet's event, a very large value when it never happened. The inverse rate is binary32.
+[[nodiscard]] inline Real planet_event_age(const std::optional<std::uint64_t> frame, const std::uint64_t now, const std::uint32_t logical_fps) noexcept {
+    if (!frame) return to_single(real(1000000000000000000LL));
+    return (real(static_cast<std::int64_t>(now)) - real(static_cast<std::int64_t>(*frame))) * to_single(real(1) / real(logical_fps));
+}
+// WGA-517: the same for a player's own conflicts, divided by the rate in binary64.
+[[nodiscard]] inline Real player_event_age(const std::optional<std::uint64_t> frame, const std::uint64_t now, const std::uint32_t logical_fps) noexcept {
+    if (!frame) return to_single(real(1000000000000000000LL));
+    return (real(static_cast<std::int64_t>(now)) - real(static_cast<std::int64_t>(*frame))) / real(logical_fps);
+}
 // The binary32 encoding of to_single(value), and its exact binary64 value back.
 [[nodiscard]] std::uint32_t binary32_bits(Real value) noexcept;
 [[nodiscard]] Real binary32_value(std::uint32_t bits) noexcept;

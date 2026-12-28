@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <optional>
 #include <sstream>
 
@@ -89,25 +90,46 @@ core::Diagnostic warning(const Source& source, const std::string_view code,
 // Groups equal keys inside each equal-CRC run of the (crc, index) order.
 void report_duplicates(TextDatabase& database) {
     const auto& entries = database.entries;
-    const auto& order = database.crc_order;
+    const std::span<const std::uint32_t> order = database.crc_order;
+    const auto by_first_record = [](const TextDuplicate& left, const TextDuplicate& right) {
+        return left.records.front() < right.records.front();
+    };
+    std::vector<std::uint32_t> by_key;
     for (std::size_t begin = 0U; begin < order.size();) {
         std::size_t end = begin + 1U;
         while (end < order.size() && entries[order[end]].crc == entries[order[begin]].crc) ++end;
-        std::vector<bool> grouped(end - begin, false);
-        for (std::size_t first = begin; first < end; ++first) {
-            if (grouped[first - begin]) continue;
-            TextDuplicate duplicate;
-            duplicate.key = entries[order[first]].key;
-            duplicate.records.push_back(order[first]);
-            duplicate.values_equal = true;
-            for (std::size_t other = first + 1U; other < end; ++other) {
-                if (grouped[other - begin] || entries[order[other]].key != duplicate.key) continue;
-                grouped[other - begin] = true;
-                duplicate.records.push_back(order[other]);
-                duplicate.values_equal = duplicate.values_equal &&
-                    entries[order[other]].value == entries[order[first]].value;
+        const auto group = order.subspan(begin, end - begin);
+        begin = end;
+        if (group.size() == 1U) continue;
+
+        // A stored CRC can cover the entire table. Keep the lookup order intact.
+        by_key.assign(group.begin(), group.end());
+        std::sort(by_key.begin(), by_key.end(), [&entries](auto left, auto right) {
+            const int comparison = entries[left].key.compare(entries[right].key);
+            return comparison != 0 ? comparison < 0 : left < right;
+        });
+
+        const auto previous = database.duplicates.size();
+        for (auto first = by_key.begin(); first != by_key.end();) {
+            const auto& entry = entries[*first];
+            auto last = first + 1;
+            while (last != by_key.end() && entries[*last].key == entry.key) ++last;
+            if (last != first + 1) {
+                TextDuplicate duplicate;
+                duplicate.key = entry.key;
+                duplicate.records.assign(first, last);
+                duplicate.values_equal = std::all_of(first + 1, last, [&](auto record) {
+                    return entries[record].value == entry.value;
+                });
+                database.duplicates.push_back(std::move(duplicate));
             }
-            if (duplicate.records.size() < 2U) continue;
+            first = last;
+        }
+
+        // Warnings follow CRC order, then first record within this CRC.
+        auto added = std::span(database.duplicates).subspan(previous);
+        std::sort(added.begin(), added.end(), by_first_record);
+        for (const auto& duplicate : added) {
             std::ostringstream message;
             message << "text key '" << duplicate.key << "' is stored "
                     << duplicate.records.size() << " times (records";
@@ -116,14 +138,9 @@ void report_duplicates(TextDatabase& database) {
                     << "); the first record wins";
             database.diagnostics.push_back(warning(
                 database.source, diagnostic_codes::text_duplicate_key, message.str()));
-            database.duplicates.push_back(std::move(duplicate));
         }
-        begin = end;
     }
-    std::sort(database.duplicates.begin(), database.duplicates.end(),
-              [](const TextDuplicate& left, const TextDuplicate& right) {
-                  return left.records.front() < right.records.front();
-              });
+    std::sort(database.duplicates.begin(), database.duplicates.end(), by_first_record);
 }
 } // namespace
 
@@ -229,13 +246,23 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_ROLE_PASSIVE", u"passive"},
     {"TEXT_EAWR_CONSOLE_ROLE_TEAM", u"team"},
     {"TEXT_EAWR_CONSOLE_CREDITS_WORD", u"credits"},
+    {"TEXT_EAWR_CONSOLE_UNITS_WORD", u"units"},
     {"TEXT_EAWR_CONSOLE_SLOT_UNUSED", u"Unused slot"},
     {"TEXT_EAWR_CONSOLE_SELECTED", u"selected: list the selected units (id, name, faction, health)."},
     {"TEXT_EAWR_CONSOLE_DEBUG_IDS", u"debug_ids [on | off]: show the id of a hovered unit, fleet or planet on this screen (off until switched on)."},
     {"TEXT_EAWR_CONSOLE_DEBUG_IDS_ON", u"Debug ids on: hover to read an id, Ctrl+Shift+C copies it."},
     {"TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF", u"Debug ids off."},
+    {"TEXT_EAWR_CONSOLE_COLLISION", u"collision [hull | route | parking] [on | off]: draw what shots hit, what route planning avoids and (space) the parking circle."},
+    {"TEXT_EAWR_CONSOLE_COLLISION_ON", u"Collision shapes drawn (hull green, route blue, parking violet; structures orange):"},
+    {"TEXT_EAWR_CONSOLE_COLLISION_OFF", u"Collision shapes off."},
+    {"TEXT_EAWR_CONSOLE_NAVMESH", u"navmesh: switch the drawing of where the last selected unit can walk on or off; it follows your selection. navmesh on | off; navmesh sel: keep the unit selected now; navmesh <class> [radius]: one movement class (a wrong name lists them)."},
+    {"TEXT_EAWR_CONSOLE_NAVMESH_ON", u"Navmesh drawn (green open, yellow too tight, orange an object, red the map) for:"},
+    {"TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW", u"Navmesh on for the last selected unit (green open, yellow too tight, orange an object, red the map), movement class:"},
+    {"TEXT_EAWR_CONSOLE_NAVMESH_SELECT", u"Navmesh on, but no unit has been selected yet: select a unit to see where it can walk."},
+    {"TEXT_EAWR_CONSOLE_NAVMESH_OFF", u"Navmesh off."},
     {"TEXT_EAWR_CONSOLE_SELECTED_NONE", u"No units are selected."},
-    {"TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL", u"No model for this type in the loaded content, so it is simulated but not drawn:"},
+    {"TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL", u"No model for this type in the loaded content, so nothing is created"},
+    {"TEXT_EAWR_CONSOLE_SPAWN_NOT_DRAWN", u"This type is a variant of a type that is not in the loaded content, so it is simulated but not drawn:"},
     {"TEXT_EAWR_CONSOLE_SPEED_SET", u"Battle speed:"},
     {"TEXT_EAWR_CONSOLE_GC_MONEY", u"money <amount> [faction]: add credits to any faction, an opponent or AI included (a negative amount removes them)."},
     {"TEXT_EAWR_CONSOLE_GC_SPAWN", u"spawn <type> [count] [faction] [planet]: create up to 50 units at a planet (default: the selected one)."},
@@ -247,6 +274,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_GC_VICTORY", u"victory <faction>: force a galactic victory for the faction."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY_PENDING", u"Victory is already pending."},
     {"TEXT_EAWR_CONSOLE_GC_BALANCE", u"balance [faction]: list every player's credits (slot, name, human or AI); with a faction, only that one."},
+    {"TEXT_EAWR_CONSOLE_GC_SELECTED", u"selected: show the selected fleet (id, faction, planet, number of units)."},
+    {"TEXT_EAWR_CONSOLE_GC_SELECTED_NONE", u"No fleet is selected."},
     {"TEXT_EAWR_CONSOLE_GC_SPEED", u"speed <factor>: set the galaxy speed (the same order as the speed buttons)."},
     {"TEXT_EAWR_CONSOLE_REVEAL_LOCAL_ON", u"Reveal on (this screen only)."},
     {"TEXT_EAWR_CONSOLE_REVEAL_LOCAL_OFF", u"Reveal off."},
@@ -256,6 +285,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_GC_QUEUED", u"Sent to the galaxy:"},
     {"TEXT_EAWR_CONSOLE_GC_SPEED_SET", u"Galaxy speed set."},
     {"TEXT_EAWR_CHEATS_MARKER", u"CHEATS"},
+    {"TEXT_EAWR_THIS_PC_ONLY_MARKER", u"THIS PC ONLY"},
     {"TEXT_EAWR_CHEATS_RESULTS", u"Cheats were used in this battle."},
     {"TEXT_EAWR_CONSOLE_NO_ACTIVE_GAME", u"No active game."},
     {"TEXT_EAWR_CONSOLE_ERROR_SYNTAX", u"Invalid console syntax."},
@@ -276,7 +306,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_HELP_HEADER", u"Commands available here:"},
     {"TEXT_EAWR_CONSOLE_USAGE", u"Usage:"},
     {"TEXT_EAWR_CONSOLE_CLOSEST", u"Closest:"},
-    {"TEXT_EAWR_CONSOLE_ERROR_MULTIPLAYER", u"Console commands are off in multiplayer unless the host allows cheats."},
+    {"TEXT_EAWR_CONSOLE_ERROR_MULTIPLAYER", u"Console commands are off in multiplayer unless the host allows cheats. "
+        u"The host turns this on in the game room before Start: Advanced, then Allow cheats. A loaded game keeps the setting it was saved with."},
     {"TEXT_EAWR_CONSOLE_LIST_KINDS", u"Kinds:"},
     {"TEXT_EAWR_CONSOLE_LIST_NONE", u"Nothing to list here."},
     {"TEXT_EAWR_CONSOLE_LIST_MORE", u"more"},
@@ -359,7 +390,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_INCOME_BASE", u"Base income"},
     {"TEXT_EAWR_INCOME_BLACK_MARKET", u"Corruption and black market"},
     {"TEXT_EAWR_INCOME_OBJECT", u"%s"},
-    {"TEXT_EAWR_INCOME_GAMBLING", u"%s (gambling)"},
+    {"TEXT_EAWR_INCOME_GAMBLING", u"%s"},
     {"TEXT_EAWR_INCOME_ALIGNMENT", u"Alignment"},
     {"TEXT_EAWR_INCOME_POLITICAL", u"Political control"},
     {"TEXT_EAWR_INCOME_TRADE", u"Trade routes"},
@@ -514,11 +545,15 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_NET_CHAT", u"Chat"},
     {"TEXT_EAWR_NET_YOU_LOST", u"You lost connection"},
     {"TEXT_EAWR_NET_REJOIN", u"Rejoin"},
+    {"TEXT_EAWR_NET_CONTINUE_ALONE", u"Continue alone"},
     {"TEXT_EAWR_NET_KICK", u"Kick"},
     {"TEXT_EAWR_NET_KICK_NAMED", u"Kick %s"},
     {"TEXT_EAWR_NET_REMOVING", u"Removing the player: agreeing with the others..."},
     {"TEXT_EAWR_NET_REMOVED", u"%s was removed"},
     {"TEXT_EAWR_NET_YOU_REMOVED", u"You were removed from this game"},
+    // #8954: a multiplayer save that came to nothing, and the line under "saved" for a save written after the match ended.
+    {"TEXT_EAWR_SAVE_NO_ANSWER", u"Save failed: the other players did not answer in time."},
+    {"TEXT_EAWR_SAVE_THIS_PC_ONLY", u"The match ended, so this save is from this PC only. It loads as a single-player game."},
 });
 
 } // namespace
@@ -542,6 +577,103 @@ bool TextLookup::contains(const std::string_view key) const noexcept {
         if (builtin.key == key) return true;
     }
     return false;
+}
+
+namespace {
+bool blank(const char value) { return value == ' ' || value == '\t' || value == '\r'; }
+std::string_view trim(std::string_view text) {
+    while (!text.empty() && blank(text.front())) text.remove_prefix(1U);
+    while (!text.empty() && blank(text.back())) text.remove_suffix(1U);
+    return text;
+}
+
+// Strict UTF-8: no overlong forms, surrogates or values past U+10FFFF.
+std::optional<std::u16string> from_utf8(const std::string_view text) {
+    std::u16string result;
+    result.reserve(text.size());
+    for (std::size_t at = 0U; at < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        const std::size_t length = lead < 0x80U ? 1U : lead >= 0xc2U && lead < 0xe0U ? 2U : lead >= 0xe0U && lead < 0xf0U ? 3U
+            : lead >= 0xf0U && lead < 0xf5U ? 4U : 0U;
+        if (length == 0U || at + length > text.size()) return std::nullopt;
+        std::uint32_t value = length == 1U ? lead : lead & (0x7fU >> length);
+        for (std::size_t next = 1U; next < length; ++next) {
+            const auto byte = static_cast<unsigned char>(text[at + next]);
+            if ((byte & 0xc0U) != 0x80U) return std::nullopt;
+            value = (value << 6U) | (byte & 0x3fU);
+        }
+        if ((length == 3U && value < 0x800U) || (length == 4U && value < 0x10000U) || value > 0x10ffffU
+            || (value >= 0xd800U && value < 0xe000U)) return std::nullopt;
+        if (value >= 0x10000U) {
+            result.push_back(static_cast<char16_t>(0xd800U + ((value - 0x10000U) >> 10U)));
+            result.push_back(static_cast<char16_t>(0xdc00U + ((value - 0x10000U) & 0x3ffU)));
+        } else {
+            result.push_back(static_cast<char16_t>(value));
+        }
+        at += length;
+    }
+    return result;
+}
+
+void order_by_crc(TextDatabase& database) {
+    database.crc_order.resize(database.entries.size());
+    for (std::uint32_t index = 0U; index < database.crc_order.size(); ++index) database.crc_order[index] = index;
+    std::stable_sort(database.crc_order.begin(), database.crc_order.end(),
+                     [&entries = database.entries](const std::uint32_t left, const std::uint32_t right) {
+                         return entries[left].crc < entries[right].crc;
+                     });
+}
+} // namespace
+
+TextList read_text_list(std::string_view text, const assets::Source& source) {
+    TextList list;
+    if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3U);
+    std::uint64_t number = 0U;
+    const auto skip = [&](std::string why) {
+        auto diagnostic = warning(source, diagnostic_codes::text_list_line,
+                                  "line " + std::to_string(number) + " is skipped: " + std::move(why));
+        diagnostic.line = number;
+        list.diagnostics.push_back(std::move(diagnostic));
+    };
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        const auto line = trim(text.substr(0U, end));
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1U);
+        ++number;
+        if (line.empty() || line.front() == '#') continue;
+        const auto equals = line.find('=');
+        if (equals == std::string_view::npos) { skip("it has no '='"); continue; }
+        const std::string key(trim(line.substr(0U, equals)));
+        if (key.empty()) { skip("it has no name before the '='"); continue; }
+        std::string value;
+        const auto written = trim(line.substr(equals + 1U));
+        for (std::size_t at = 0U; at < written.size(); ++at) {
+            const char next = written[at] == '\\' && at + 1U < written.size() ? written[at + 1U] : '\0';
+            if (next == 'n' || next == '\\') ++at;
+            value.push_back(next == 'n' ? '\n' : written[at]);
+        }
+        auto wide = from_utf8(value);
+        if (!wide || !from_utf8(key)) { skip("it is not UTF-8 text"); continue; }
+        if (!list.texts.emplace(key, std::move(*wide)).second) skip("'" + key + "' is already in this list");
+    }
+    return list;
+}
+
+void apply_texts(TextDatabase& database, const std::map<std::string, std::u16string, std::less<>>& texts) {
+    std::vector<TextEntry> added;
+    for (const auto& [key, value] : texts) {
+        const auto* found = database.find(key);
+        if (!found) {
+            added.push_back(TextEntry{text_key_crc(key), key, value});
+            continue;
+        }
+        database.entries[static_cast<std::size_t>(found - database.entries.data())].value = value;
+        for (auto& duplicate : database.duplicates) if (duplicate.key == key)
+            for (const auto record : duplicate.records) database.entries[record].value = value;
+    }
+    if (added.empty()) return;
+    std::move(added.begin(), added.end(), std::back_inserter(database.entries));
+    order_by_crc(database);
 }
 
 core::Result<TextDatabase> load_text_database(const std::span<const std::byte> bytes,
@@ -644,15 +776,26 @@ core::Result<TextDatabase> load_text_database(const std::span<const std::byte> b
         result.diagnostics.push_back(warning(
             result.source, diagnostic_codes::text_database_record, message.str()));
     }
+    const auto over_limit = [](const RecordHeader& header) {
+        return header.value_units >= text_original_length_limit || header.key_bytes >= text_original_length_limit;
+    };
+    if (const auto first = std::find_if(headers.begin(), headers.end(), over_limit); first != headers.end()) {
+        const auto record = static_cast<std::size_t>(first - headers.begin());
+        std::ostringstream message;
+        message << "text database has " << std::count_if(first, headers.end(), over_limit)
+                << " record(s) with a text or key of 4096 units or more, which the original game is not known to accept;"
+                   " the records are kept (first record: " << record << ')';
+        result.diagnostics.push_back(warning(
+            result.source, diagnostic_codes::text_database_record, message.str()));
+    }
+    if (count == 0U) {
+        result.diagnostics.push_back(warning(result.source, diagnostic_codes::text_database_record,
+            "text database has no records, which the original game is not known to accept"));
+    }
     result.sorted_by_crc = std::is_sorted(
         result.entries.begin(), result.entries.end(),
         [](const TextEntry& left, const TextEntry& right) { return left.crc < right.crc; });
-    result.crc_order.resize(count);
-    for (std::uint32_t index = 0U; index < count; ++index) result.crc_order[index] = index;
-    std::stable_sort(result.crc_order.begin(), result.crc_order.end(),
-                     [&entries = result.entries](const std::uint32_t left, const std::uint32_t right) {
-                         return entries[left].crc < entries[right].crc;
-                     });
+    order_by_crc(result);
     report_duplicates(result);
     return core::Result<TextDatabase>::success(std::move(result));
 }

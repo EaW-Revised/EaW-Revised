@@ -49,7 +49,7 @@ void capture_galactic_memory(State& state, const char* phase, bool prepared) {
     diagnostics::GcMemory memory;
     memory.row("viewer.scene.models_metadata", state.models);
     memory.row("viewer.scene.instances", state.instances);
-    memory.row("viewer.scene.production_art", state.production_art);
+    memory.row("viewer.scene.production_art", state.production_art.map());
     memory.row("viewer.scene.setup", state.galaxy_setup);
     if (state.published_snapshot) {
         const auto& published = *state.published_snapshot;

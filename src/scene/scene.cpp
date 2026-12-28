@@ -2,6 +2,8 @@
 
 #include "scene_internal.hpp"
 
+#include "eawr/assets/effect_name.hpp"
+
 #include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
@@ -38,25 +40,26 @@ constexpr std::array<Cause, 18> cause_order{
 // draws at the Highest shader detail (#199); their fixed-function rows remain
 // renderer selectors, not scene selections. So do BatchMeshGloss,
 // MeshAlphaGloss and BatchMeshAlpha with their DX8 technique (#200).
-constexpr std::array<LegacySelector, 32> selector_table{{
-    {"MeshGloss.fx", "sph_t0", "sph_t0_p0", false},
+constexpr std::array<LegacySelector, 44> selector_table{{
+    {"MeshGloss.fx", "sph_t0", "sph_t0_p0", false, true},
     // The laser pads (#80): its GlossTexture is uploaded as its own binding (MULTITEX-01).
-    {"MeshGlossColorize.fx", "sph_t0", "sph_t0_p0", false},
+    {"MeshGlossColorize.fx", "sph_t0", "sph_t0_p0", false, true},
     {"MeshBumpColorize.fx", "sph_t2", "sph_t2_p0", false, true},
     {"RSkinBumpColorize.fx", "sph_t2", "sph_t2_p0", false, true},
-    {"RSkinGloss.fx", "sph_t1", "sph_t1_p0", false},
-    {"RSkinGlossColorize.fx", "sph_t0", "sph_t0_p0", false},
+    {"RSkinGloss.fx", "sph_t1", "sph_t1_p0", false, true},
+    {"RSkinGlossColorize.fx", "sph_t0", "sph_t0_p0", false, true},
     {"BatchMeshGloss.fx", "sph_t0", "sph_t0_p0", false, true},
-    {"MeshAlpha.fx", "sph_t1", "sph_t1_p0", true},
+    {"MeshAlpha.fx", "sph_t1", "sph_t1_p0", true, true},
     {"MeshAlphaGloss.fx", "sph_t0", "sph_t0_p0", true, true},
     {"BatchMeshAlpha.fx", "sph_t0", "sph_t0_p0", true, true},
     {"MeshAdditive.fx", "t0", "t0_p0", true},
     {"MeshAdditiveOffset.fx", "t0", "t0_p0", true},
     {"MeshAdditiveVColor.fx", "t0", "t0_p0", true},
-    {"Tree.fx", "sph_t1", "sph_t1_p0", false},
-    {"Grass.fx", "sph_t0", "sph_t0_p0", true},
+    {"Tree.fx", "sph_t1", "sph_t1_p0", false, true},
+    {"Grass.fx", "sph_t0", "sph_t0_p0", true, true},
     {"MeshAdditive2x.fx", "t0", "t0_p0", true},
     {"MeshBumpSpecGlowColorize.fx", "sph_t2", "sph_t2_p0", false, true},
+    {"MeshBumpSpecColorize.fx", "sph_t2", "sph_t2_p0", false, true}, // CEM-26
     {"RSkinAdditive.fx", "t0", "t0_p0", true},
     {"RSkinAlpha.fx", "sph_t0", "sph_t0_p0", true, true},
     {"MeshShield.fxo", "t0", "t0_p0", true},
@@ -64,7 +67,7 @@ constexpr std::array<LegacySelector, 32> selector_table{{
     {"Planet_Deathstar.fx", "sph_t3", "sph_t3_p0", false, true},
     {"Planet_Shim_Closeup.fx", "sph_t3", "sph_t3_p0", false, true},
     {"MeshAdditive_CityLights_Closeup.fx", "t0", "t0_p0", true, true},
-    {"MeshAlphaScroll.fx", "sph_t0", "sph_t0_p0", true, true},
+    {"MeshAlphaScroll.fx", "sph_t1", "sph_t1_p0", true, true},
     {"RSkinAlphaGloss.fx", "sph_t0", "sph_t0_p0", true, true},
     {"MeshGlow.fx", "sph_t0", "sph_t0_p0", false, true},
     {"MeshBumpLight.fx", "sph_t2", "sph_t2_p0", false, true},
@@ -73,12 +76,28 @@ constexpr std::array<LegacySelector, 32> selector_table{{
     // CEM-25 (legacy #10772): the reflective hull effect without the team colour, so not in colorizing_programs.
     {"MeshBumpReflectColorize1.fx", "sph_t2", "sph_t2_p0", false, true},
     {"MeshHeat.fx", "t0", "t0_p0", true},
+    // TME-01: land rocks, mountains and city paving.
+    {"TerrainMeshBump.fx", "sph_t2", "sph_t2_p0", false, true},
+    {"TerrainMeshGloss.fx", "sph_t1", "sph_t1_p0", false, true},
+    {"MeshBumpAlphaColorize.fx", "sph_t2", "sph_t2_p0", false, true}, // CEM-27
+    {"FSAMeshGlow.fx", "sph_t0", "sph_t0_p0", false, true}, // CEM-28
+    {"MeshAdditiveReflection.fx", "sph_t2", "sph_t2_p0", true}, // CEM-29
+    // CEM-30: only a mod that ships the file reaches this row; without one the missing-effect material is selected first.
+    {"alDefault.fx", "vertex_lit", "vertex_lit_p0", false, true},
+    {"stargate3.fx", "Complete", "ambient", false, true}, // CEM-31
+    {"Nebula.fx", "t0", "t0_p0", true}, // NBE-01: on an object; a space map's own nebulae stay with the environment
+    // CEM-32: a project label; compiled_effect_alias chooses it for a mod's own MeshBumpColorize of that kind.
+    {"MeshBumpLobesColorize.fx", "sph_t2", "p0", false, true},
+    // CEM-17: a project label; compiled_effect_alias chooses it for the checked MeshAlphaScroll versions with a highlight.
+    {"MeshAlphaScrollLit.fx", "sph_t0", "sph_t0_p0", true, true},
+    // CEM-19: likewise for the checked MeshGlow version whose brightness is a parameter of its own.
+    {"MeshGlowBrightness.fx", "sph_t0", "sph_t0_p0", false, true},
 }};
 
 // Effects whose P1-02 descriptor declares the engine-driven Colorization.
-constexpr std::array<std::string_view, 9> colorizing_programs{
-    "MeshAlphaGloss.fx", "MeshBumpColorize.fx", "MeshBumpReflectColorize.fx", "MeshGlossColorize.fx",
-    "MeshBumpSpecGlowColorize.fx", "RSkinAlphaGloss.fx", "RSkinBumpColorize.fx", "RSkinBumpReflectColorize.fx", "RSkinGlossColorize.fx",
+constexpr std::array<std::string_view, 12> colorizing_programs{
+    "MeshAlphaGloss.fx", "MeshBumpAlphaColorize.fx", "MeshBumpColorize.fx", "MeshBumpLobesColorize.fx", "MeshBumpReflectColorize.fx", "MeshGlossColorize.fx",
+    "MeshBumpSpecColorize.fx", "MeshBumpSpecGlowColorize.fx", "RSkinAlphaGloss.fx", "RSkinBumpColorize.fx", "RSkinBumpReflectColorize.fx", "RSkinGlossColorize.fx",
 };
 
 } // namespace
@@ -166,25 +185,27 @@ bool blocks_drawing(const Cause cause) noexcept {
 std::span<const LegacySelector> legacy_selectors() noexcept { return selector_table; }
 
 const LegacySelector* find_legacy_selector(const std::string_view program) noexcept {
-    // CEM-05: qualified compiled names select the same canonical descriptor.
-    std::string_view canonical = program;
-    if (ieq(program, "MeshGloss.fxo")) canonical = "MeshGloss.fx";
-    else if (ieq(program, "MeshAdditive.fxo")) canonical = "MeshAdditive.fx";
-    else if (ieq(program, "MeshAdditive2x.fxo")) canonical = "MeshAdditive2x.fx";
-    else if (ieq(program, "MeshAlpha.fxo")) canonical = "MeshAlpha.fx";
-    // A model names the shield program by its source name. The placed-surface route draws it with the same
-    // additive t0 pass as the compiled name: a static prop (a sea plane of stacked shield layers) is a visible
-    // surface, not an ability shell, which keeps its own viewer route and its hidden-mesh gate.
-    else if (ieq(program, "MeshShield.fx")) canonical = "MeshShield.fxo";
+    // CEM-05: a material's source and compiled spelling select the same row. A model that names the shield program by its
+    // source name is drawn by the placed-surface route with the row's additive t0 pass: a static prop (a sea plane of
+    // stacked shield layers) is a visible surface, not an ability shell, which keeps its own viewer route and its
+    // hidden-mesh gate.
     for (const LegacySelector& selector : selector_table) {
-        if (ieq(selector.program, canonical)) return &selector;
+        if (assets::same_effect(selector.program, program)) return &selector;
     }
     return nullptr;
 }
 
+bool merged_into_one_mesh(const assets::Model& model) noexcept {
+    return !model.meshes.empty() && model.proxies.empty() && model.lights.empty() && model.dazzles.empty()
+        && std::all_of(model.meshes.begin(), model.meshes.end(), [](const assets::Mesh& mesh) {
+               return mesh.submeshes.size() == 1 && mesh.submeshes.front().skin_bones.empty()
+                   && !assets::same_effect(mesh.submeshes.front().shader, "Tree.fx");
+           });
+}
+
 bool colorizes(const std::string_view program) noexcept {
     return std::any_of(colorizing_programs.begin(), colorizing_programs.end(),
-                       [program](const std::string_view name) { return ieq(name, program); });
+                       [program](const std::string_view name) { return assets::same_effect(name, program); });
 }
 
 assets::Vec4f colorization_binding(const std::string_view program, const std::array<std::uint8_t, 3>& rgb) noexcept {

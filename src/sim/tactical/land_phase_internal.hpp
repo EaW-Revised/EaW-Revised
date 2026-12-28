@@ -14,6 +14,8 @@ namespace eawr::sim::tactical {
 // 16 bytes (two pointers) and heap-allocates a larger one; the MSVC STL keeps 48 bytes inline. A land phase runs every
 // tick and the land step promises no heap use once warm, so its closure may hold two pointers at most: anything more
 // travels in a context struct that the closure points to (#6131). The static_assert fails the build on every compiler.
+// PartitionExecutor now passes a plain closure by reference (#6138); the bound still holds for a call through an executor
+// type that hides those overloads.
 template <class Body>
 inline constexpr bool land_phase_body_fits = sizeof(Body) <= 2 * sizeof(void*) && std::is_trivially_copyable_v<Body>;
 

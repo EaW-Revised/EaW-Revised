@@ -74,13 +74,32 @@ const Command* find_any(const ConsoleHost& host, const std::string_view name) {
     return find_command(host.mode_commands(), name);
 }
 
+// What the host says about the running mode, asked once for a whole pass over the commands: the viewer answers the cheat
+// question from the battle's full facts, which is too much work for every command of every keystroke (#9058).
+class Offer {
+public:
+    explicit Offer(const ConsoleHost& host) : context_(host.context()), multiplayer_(host.multiplayer()),
+        host_cheats_(host.host_cheats()), humans_(host.humans()) {}
+    [[nodiscard]] bool allows(const Command& command) const {
+        return permitted(command, context_, multiplayer_, host_cheats_, humans_);
+    }
+    [[nodiscard]] bool closed() const noexcept { return multiplayer_ && !host_cheats_; }
+
+private:
+    Context context_;
+    bool multiplayer_;
+    bool host_cheats_;
+    unsigned humans_;
+};
+
 // The commands this context offers, each name and alias a candidate.
 std::vector<Name> command_names(const ConsoleHost& host) {
+    const Offer offer(host);
     std::vector<Name> names;
     std::uint64_t id = 0;
     for (const Command* entry : all_commands(host)) {
         const Command& command = *entry;
-        if (!permitted(command, host.context(), host.multiplayer(), host.host_cheats(), host.humans())) continue;
+        if (!offer.allows(command)) continue;
         const std::string help = host.text(command.help_key);
         names.push_back({command.name, help, id});
         for (const auto& alias : command.aliases) names.push_back({alias, help, id});
@@ -190,7 +209,8 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
         emit(host, Level::error, text);
         finish();
     };
-    if (host.multiplayer() && !host.host_cheats()) return fail("TEXT_EAWR_CONSOLE_ERROR_MULTIPLAYER");
+    const Offer offer(host);
+    if (offer.closed()) return fail("TEXT_EAWR_CONSOLE_ERROR_MULTIPLAYER");
     const auto tokens = tokenize(line);
     if (!tokens.error.empty()) return fail("TEXT_EAWR_CONSOLE_ERROR_SYNTAX");
     if (tokens.values.empty()) return finish();
@@ -205,7 +225,7 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
         if (!list.empty()) emit(host, Level::info, host.text("TEXT_EAWR_CONSOLE_CLOSEST") + " " + list);
         return finish();
     }
-    if (!permitted(*command, host.context(), host.multiplayer(), host.host_cheats(), host.humans()))
+    if (!offer.allows(*command))
         return fail("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     if (find_command(core_commands(), tokens.values.front()) == nullptr) {
         // The mode parses and runs its own line (names, the permission, its command path) and says what happened.
@@ -231,7 +251,7 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
             emit(host, Level::info, host.text("TEXT_EAWR_CONSOLE_HELP_HEADER"));
             for (const Command* entry : all_commands(host)) {
                 const Command& item = *entry;
-                if (!permitted(item, host.context(), host.multiplayer(), host.host_cheats(), host.humans())) continue;
+                if (!offer.allows(item)) continue;
                 std::string row = "  " + item.name;
                 auto aliases = item.aliases;
                 for (const auto& alias : retail_aliases()) {
@@ -247,7 +267,7 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
             }
         } else {
             const Command* item = find_any(host, args.front());
-            if (item == nullptr || !permitted(*item, host.context(), host.multiplayer(), host.host_cheats(), host.humans())) {
+            if (item == nullptr || !offer.allows(*item)) {
                 emit(host, Level::error, host.text("TEXT_EAWR_CONSOLE_ERROR_UNKNOWN") + ": " + args.front());
             } else {
                 emit(host, Level::info, host.text("TEXT_EAWR_CONSOLE_USAGE") + " " + syntax_of(*item));
@@ -338,13 +358,14 @@ Completion Session::completion(const std::string_view line, const ConsoleHost& h
         // An empty line offers each command once, by its own name: the running mode's first (DC-6 #9035: a battle's
         // `money spawn kill reveal speed` lead the row), then the core set, in registry order.
         std::uint64_t id = 0;
-        const auto offer = [&](const std::vector<Command>& commands) {
+        const Offer offer(host);
+        const auto add = [&](const std::vector<Command>& commands) {
             for (const auto& command : commands)
-                if (permitted(command, host.context(), host.multiplayer(), host.host_cheats(), host.humans()))
+                if (offer.allows(command))
                     result.matches.push_back({command.name, host.text(command.help_key), id++});
         };
-        offer(host.mode_commands());
-        offer(core_commands());
+        add(host.mode_commands());
+        add(core_commands());
         return result;
     }
     const auto names = candidate_names(before.values, host);

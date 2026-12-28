@@ -166,6 +166,20 @@ void session(const Installed& installed) {
         must(cp::configure_live_campaign_conflicts(root, *installed.files, installed.loaded.catalog, installed.data, installed.types, space));
         auto* game = root.game();
         expect(game && game->story_engine() && game->story_engine()->plots().size() == 3, "the live campaign installs its three plots");
+        // WGM-134 (#11279): every authored starting ship and squadron stands in its planet's first orbit slot. A company in orbit
+        // (a transport fleet) may choose a guard slot (WGM-133).
+        const auto& start = game->galaxy().setup();
+        std::map<std::pair<gc::PlanetId, gc::PlayerId>, std::size_t> ships;
+        for (const auto& fleet : start.fleets) {
+            const auto member = std::find_if(start.movement->types.begin(), start.movement->types.end(),
+                [&](const auto& row) { return row.type == fleet.members.front().type; });
+            if (member != start.movement->types.end() && member->transport) continue;
+            ++ships[{fleet.orbit, fleet.owner}];
+            if (fleet.orbit_slot != 0) std::cerr << "starting fleet " << fleet.id << " slot " << int(fleet.orbit_slot) << '\n';
+            expect(fleet.orbit_slot == 0, "a stock starting ship stands in the first orbit slot");
+        }
+        expect(std::any_of(ships.begin(), ships.end(), [](const auto& row) { return row.second > 1; }),
+            "the stock start has a planet with several starting fleets of one owner");
         eawr::platform::ThreadWorkerAdapter executor(workers);
         std::vector<std::string> trail;
         std::uint64_t underworld_tick{};
@@ -288,12 +302,14 @@ void corruption_story_hooks(const Installed& installed) {
     st::SubPlotDef plot; plot.name = "CorruptionPolicy.xml"; plot.owner = player; plot.active = true;
     plot.events = {reward("RESTRICT", "RESTRICT_CORRUPTION", name_of(planet)),
         reward("LIFT", "RESTRICT_CORRUPTION", name_of(planet), {"0"}),
+        reward("CLOSE_MARKET", "RESTRICT_BLACK_MARKET", name_of(planet)),
+        reward("OPEN_MARKET", "RESTRICT_BLACK_MARKET", name_of(planet), {"0"}),
         reward("ENABLE", "ENABLE_GALACTIC_CORRUPTION_HOLOGRAM", name_of(planet)),
         reward("DISABLE", "ENABLE_GALACTIC_CORRUPTION_HOLOGRAM", name_of(planet), {"0"}),
         reward("REMOVE", "REMOVE_CORRUPTION", name_of(planet)),
         reward("SHORT", "REMOVE_CORRUPTION", name_of(other), {"2.5"}),
         reward("MISSING", "RESTRICT_CORRUPTION", "UNKNOWN_PLANET"),
-        reward("BAD_FLAG", "RESTRICT_CORRUPTION", name_of(planet), {"bad"}),
+        reward("LOOSE_FLAG", "RESTRICT_CORRUPTION", name_of(planet), {"1.5"}), // read as 1
         reward("BAD_TIME", "REMOVE_CORRUPTION", name_of(planet), {"-1"}),
         reward("REMOVE_AGAIN", "REMOVE_CORRUPTION", name_of(planet)),
         reward("REMOVE_CLEAN", "REMOVE_CORRUPTION", name_of(*clean))};
@@ -317,6 +333,10 @@ void corruption_story_hooks(const Installed& installed) {
         click("RESTRICT", true); click("ENABLE", true);
         expect(row(planet).restricted && row(planet).hologram_enabled && !row(other).restricted && !row(other).hologram_enabled,
             "stock story flags affect only the first named planet");
+        click("CLOSE_MARKET", true);
+        expect(row(planet).black_market_restricted && !row(other).black_market_restricted, "RESTRICT_BLACK_MARKET closes only the named planet's market");
+        click("OPEN_MARKET", true);
+        expect(!row(planet).black_market_restricted && row(planet).restricted, "zero opens the market and leaves the corruption restriction");
         const auto identities = eawr::checkpoint::game_identities(config);
         // A restored game reinstalls the plots and the live reward provider, like the session that saved it.
         eawr::checkpoint::GameLoadOptions load;
@@ -328,7 +348,7 @@ void corruption_story_hooks(const Installed& installed) {
         auto restored = must(eawr::checkpoint::load_game_checkpoint(saved, identities, load, executor));
         expect(restored.session.galaxy().ability_state()->transitions == game.galaxy().ability_state()->transitions,
             "stock checkpoint reconstructs restriction and hologram flags");
-        click("MISSING", false); click("BAD_FLAG", false); click("BAD_TIME", false);
+        click("MISSING", false); click("LOOSE_FLAG", true); click("BAD_TIME", false);
         click("REMOVE", true);
         expect(row(planet).transition.decreasing && row(planet).transition.end - row(planet).transition.start == 300,
             "actor-free REMOVE_CORRUPTION defaults to ten seconds despite actor restriction");
@@ -499,12 +519,14 @@ void story_invasion(const Installed& installed) {
     mission.reward_type = "LINK_TACTICAL";
     mission.reward_params[0] = {planet}; mission.reward_params[1] = {"LAND"}; mission.reward_params[2] = {faction};
     mission.reward_params[3] = {"Story_Map.ted"}; mission.reward_params[4] = {"Empire"};
+    // The original queues the invasion, so its landing is told after INVADE has woken the events that wait on it (WST-43).
+    st::EventDef woken; woken.name = "WOKEN_BY_INVADE"; woken.type = "STORY_LAND_ON"; woken.params[0] = {planet}; woken.prereqs = {{"INVADE"}};
     st::SubPlotDef plot; plot.name = "InvasionPolicy.xml"; plot.owner = player; plot.active = true;
     plot.events = {click_event("INVADE_OWN", "INVADE_PLANET", {own_name, company}),
         click_event("INVADE_NOBODY", "INVADE_PLANET", {planet, absent}),
         click_event("INVADE_MISSING", "INVADE_PLANET", {"Not_A_Planet_In_This_Galaxy", company}),
         click_event("INVADE", "INVADE_PLANET", {planet, company}),
-        click_event("INVADE_ANY", "INVADE_PLANET", {planet, ""}), mission};
+        click_event("INVADE_ANY", "INVADE_PLANET", {planet, ""}), mission, woken};
     const auto install_plot = [&](cp::GameSession& game, const st::SubPlotDef& policy, bool land_owner) -> eawr::core::Result<void> {
         // The target holds nothing that fights, so the land battle owner admits no battle.
         if (land_owner) game.set_native_conflict_service([](const auto&, const auto&, auto) {
@@ -515,10 +537,11 @@ void story_invasion(const Installed& installed) {
         return cp::bind_story_rewards(game, plan, installed.data);
     };
     const auto install = [&](cp::GameSession& game) { return install_plot(game, plot, true); };
-    const auto order_entry = [&](gc::PlayerId by) {
+    const auto order_entry = [&](gc::PlayerId by, bool taken_over = false) {
         std::vector<std::uint8_t> bytes{7};
         for (const auto& [value, size] : {std::pair<std::uint64_t, unsigned>{by, 4}, {*target, 8}, {transport, 8}})
             for (unsigned i = 0; i < size; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+        if (taken_over) bytes.push_back(1);
         return bytes;
     };
     const auto invasions = [](const cp::GameSession& game) {
@@ -564,8 +587,10 @@ void story_invasion(const Installed& installed) {
             "WST-43/118 the invasion is taken over by the planet's armed mission: the transport stays in orbit (" + taken + ")");
         expect(std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.event == "MISSION_AT_TARGET"; }),
             "WST-43/118 the mission event hears the landing in the same step");
+        expect(game.story_engine()->triggered(plot.name, "WOKEN_BY_INVADE"), "WST-43 an event that the invasion's own event wakes hears its landing");
         const auto first = invasions(game);
-        expect(first.size() == 1 && first.front() == order_entry(player), "WST-43 the invasion journals operation 7 with the player, the planet and the transport");
+        expect(first.size() == 1 && first.front() == order_entry(player, true),
+            "WST-43 the invasion journals operation 7 with the player, the planet, the transport and that a plot took it over");
         const auto plain = click("INVADE_ANY");
         const auto* queued = game.galaxy().pending_native_invasion();
         expect(plain == "applied" && in_orbit(game) && !landed(game) && invasions(game).size() == 2 && queued
@@ -585,6 +610,23 @@ void story_invasion(const Installed& installed) {
         expect(copy.galaxy().state_sha256() == game.galaxy().state_sha256() && landed(copy)
             && copy.story_engine()->digest() == game.story_engine()->digest(),
             "WST-43 a replay lands the same transport and fires the same mission event");
+        // A recording from before the answer and operation 20: its plots are asked when the replay queues the invasion.
+        auto older = recording;
+        std::erase_if(older.native_effects, [](const auto& effect) {
+            return effect.kind == gc::NativeEffectKind::story_reward && !effect.payload.empty() && effect.payload.front() == 20; });
+        std::uint64_t number{};
+        std::size_t answers{};
+        for (auto& effect : older.native_effects) {
+            effect.sequence = ++number;
+            if (effect.kind != gc::NativeEffectKind::story_reward || effect.payload.size() != order_entry(player, true).size() || effect.payload.front() != 7) continue;
+            effect.payload.pop_back(); ++answers;
+        }
+        expect(answers == 1 && older.native_effects.size() + 2 == recording.native_effects.size(), "WST-43 one answer and two reward marks make the difference");
+        auto old_copy = must(cp::GameSession::from_replay(older));
+        must(install(old_copy));
+        while (old_copy.completed_tick() < older.final_tick_count) must(old_copy.step(executor));
+        expect(landed(old_copy) && !in_orbit(old_copy) && !old_copy.galaxy().pending_native_invasion()
+            && old_copy.story_engine()->digest() == game.story_engine()->digest(), "WST-43 an older recording without the answer still replays to the same landing");
         auto corrupt = recording;
         for (auto& effect : corrupt.native_effects)
             if (effect.kind == gc::NativeEffectKind::story_reward && !effect.payload.empty() && effect.payload.front() == 7) { effect.payload.push_back(0); break; }
@@ -596,6 +638,100 @@ void story_invasion(const Installed& installed) {
         expect(refused, "WST-43 an operation 7 entry with a trailing byte is refused on replay");
         if (workers == 1) baseline = hashes;
         else expect(hashes == baseline, "WST-43 the invasions are equal on 1/2/4/8 workers");
+    }
+    // An earlier reward of the same step decides about the landing: its notice fires the event that orders the invasion, and that event
+    // arms the mission that takes it over. A replay repeats the step's world effects before its story has armed the mission, so the
+    // recorded answer has to decide. In the last row nothing takes the landing over and a later reward of the step hands the planet to
+    // the invader: the replay admits the invasion before that, as the live game did. Each recording ends on the step itself.
+    std::string ship; // a unit of the player that forms a fleet of its own
+    for (const auto& fleet : staged_world->fleets()) for (const auto& member : fleet.members) {
+        if (fleet.owner != player || !ship.empty()) continue;
+        const auto object = std::find_if(staged_records.begin(), staged_records.end(), [&](const auto& row) { return row.id == member.id; });
+        const auto trait = std::find_if(setup.fleet_control->types.begin(), setup.fleet_control->types.end(), [&](const auto& row) { return row.type == member.type; });
+        if (object == staged_records.end() || trait == setup.fleet_control->types.end() || trait->transport) continue;
+        const auto* type = plan.original_type(object->original_type);
+        if (type && !type->named_hero.value_or(false)) ship = type_names.at(object->original_type);
+    }
+    expect(!ship.empty(), "the Underworld has a ship to give");
+    auto by_tech = click_event("INVADE", "INVADE_PLANET", {planet, company}); by_tech.type = "STORY_TECH_LEVEL";
+    by_tech.params[0] = {"0"}; by_tech.prereqs = {{"ARM"}};
+    auto by_link = by_tech; by_link.type = "STORY_ENTER"; by_link.params[0].clear();
+    auto by_unit = by_tech; by_unit.type = "STORY_CONSTRUCT"; by_unit.params[0] = {ship}; // told beside the unit's orbit link (WST-33)
+    auto gated = mission; gated.prereqs = {{"INVADE"}};
+    struct Row { const char* what; std::vector<st::EventDef> events; bool taken; };
+    auto direct = click_event("INVADE", "INVADE_PLANET", {planet, company}); direct.params[0] = {"GO"};
+    auto give = click_event("GIVE", "PLANET_FACTION", {planet, faction}); // given right after INVADE's own reward
+    give.type = "STORY_TRIGGER"; give.params[0].clear(); give.prereqs = {{"INVADE"}};
+    const std::vector<Row> rows_of_step{
+        {"technology", {click_event("GO", "SET_TECH_LEVEL", {faction, "0"}), by_tech, gated, woken}, true},
+        {"orbit link", {click_event("GO", "UNIQUE_UNIT", {ship, own_name, "1"}), by_link, gated, woken}, true},
+        {"construction", {click_event("GO", "UNIQUE_UNIT", {ship, own_name, "1"}), by_unit, gated, woken}, true},
+        {"later reward", {direct, give, woken}, false},
+    };
+    for (const auto& row : rows_of_step) {
+        const std::string what = std::string("WST-43 ") + row.what + ": ";
+        auto nested = plot; nested.name = "InvasionInAReward.xml";
+        nested.events = row.events; nested.events.push_back(click_event("ARM", "", {}));
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto live = must(cp::GameSession::create(setup));
+            must(install_plot(live, nested, true));
+            std::uint64_t sequence{};
+            stage(live, *staging, sequence, executor);
+            std::string outcomes;
+            for (const auto* key : {"ARM", "GO"}) {
+                must(live.submit({{live.completed_tick(), seat->seat_id, ++sequence}, gc::GuiClick{key}}));
+                for (const auto& fired : must(live.step(executor)).story_triggers) outcomes += fired.event + "=" + fired.outcome + ";";
+            }
+            const auto orders = invasions(live);
+            expect(orders.size() == 1 && orders.front() == order_entry(player, row.taken), what + "one invasion is journaled with the plots' answer (" + outcomes + ")");
+            expect(live.story_engine()->triggered(nested.name, "WOKEN_BY_INVADE"), what + "the event the invasion wakes hears its landing");
+            if (row.taken) expect(live.story_engine()->triggered(nested.name, mission.name) && !live.galaxy().pending_native_invasion(),
+                what + "the mission armed in the same step takes the landing (" + outcomes + ")");
+            const auto recording = live.record();
+            auto copy = must(cp::GameSession::from_replay(recording));
+            must(install_plot(copy, nested, true));
+            while (copy.completed_tick() < recording.final_tick_count) must(copy.step(executor));
+            expect(bool(copy.galaxy().pending_native_invasion()) == bool(live.galaxy().pending_native_invasion()), what + "a replay admits the same invasion or none");
+            expect(copy.story_engine()->digest() == live.story_engine()->digest() && copy.galaxy().state_sha256() == live.galaxy().state_sha256()
+                && copy.galaxy().native_effects().size() == live.galaxy().native_effects().size(), what + "a replay ends in the live state");
+            if (row.taken) { must(live.step(executor)); must(copy.step(executor)); }
+            expect(copy.galaxy().state_sha256() == live.galaxy().state_sha256() && copy.story_engine()->digest() == live.story_engine()->digest(),
+                what + "and goes on like the live game");
+            if (workers == 1U) reference = live.galaxy().state_sha256();
+            expect(live.galaxy().state_sha256() == reference, what + "equal on 1/2/4/8 workers");
+        }
+    }
+    // WST-57: a story script's own Invade (operation 8). What arms or suspends the mission in the same frame, here a plan script's plot
+    // edit, is in no journal, so the plots of a replay would answer differently: the recorded answer decides.
+    for (const bool armed : {true, false}) {
+        const std::string what = armed ? "WST-57 a mission armed by a script: " : "WST-57 a mission suspended by a script: ";
+        auto scripted = plot; scripted.name = "ScriptedInvasion.xml"; scripted.active = !armed; scripted.events = {mission};
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto live = must(cp::GameSession::create(setup));
+            must(install_plot(live, scripted, true));
+            gc::GalacticSession* world{};
+            must(live.configure_native_replay_owners([&](gc::GalacticSession& owner) { world = &owner; return eawr::core::Result<void>::success(); }));
+            std::uint64_t sequence{};
+            stage(live, *staging, sequence, executor);
+            st::PlotCommand edit; edit.op = armed ? st::PlotCommand::Op::activate : st::PlotCommand::Op::suspend; edit.subplot = scripted.name;
+            must(live.apply_story_plot(edit));
+            const std::vector<eawr::sim::EntityId> landing{transport};
+            const bool queued = must(cp::land_scripted_invasion(*world, player, *target, landing));
+            expect(queued != armed && bool(live.galaxy().pending_native_invasion()) != armed && in_orbit(live),
+                what + "the live plots decide about the landing");
+            const auto recording = live.record();
+            auto copy = must(cp::GameSession::from_replay(must(gc::parse_replay(must(gc::write_replay(recording))))));
+            must(install_plot(copy, scripted, true));
+            while (copy.completed_tick() < recording.final_tick_count) must(copy.step(executor));
+            expect(bool(copy.galaxy().pending_native_invasion()) != armed && copy.galaxy().state_sha256() == live.galaxy().state_sha256(),
+                what + "a replay admits the same invasion or none");
+            if (workers == 1U) reference = live.galaxy().state_sha256();
+            expect(live.galaxy().state_sha256() == reference, what + "equal on 1/2/4/8 workers");
+        }
     }
     // A plot of another player, allied with the Underworld here, invades with the Underworld's transport.
     const auto friends = [&](gc::PlayerId a, gc::PlayerId b) {
@@ -792,7 +928,7 @@ void invasion_story_hooks(const Installed& installed) {
     };
     st::SubPlotDef plot; plot.name = "InvasionPolicy.xml"; plot.owner = player; plot.active = true;
     plot.events = {reward("LOCK", named->original_type, {"0"}), reward("UNLOCK", named->original_type),
-        reward("LOCK_AGAIN", named->original_type, {"0"}), reward("MISSING", "UNKNOWN_PLANET", {"0"}), reward("BAD_FLAG", named->original_type, {"bad"})};
+        reward("LOCK_AGAIN", named->original_type, {"0"}), reward("MISSING", "UNKNOWN_PLANET", {"0"}), reward("WORD_FLAG", named->original_type, {"bad"})};
     const auto configure = [&](cp::GameSession& fresh) -> eawr::core::Result<void> {
         if (auto story = fresh.install_story({}, {{player, "InvasionPolicy.xml"}}, {plot}); !story) return story;
         return cp::bind_story_rewards(fresh, plan, installed.data);
@@ -819,8 +955,10 @@ void invasion_story_hooks(const Installed& installed) {
     eawr::checkpoint::GameLoadOptions load; load.configure_session = configure;
     auto restored = must(eawr::checkpoint::load_game_checkpoint(must(eawr::checkpoint::save_game_checkpoint(game, identities)), identities, load, executor));
     expect(disabled(restored.session) == locked && restored.session.state_sha256() == game.state_sha256(), "a save keeps the disabled planet");
-    click(game, "MISSING", false); click(game, "BAD_FLAG", false);
+    click(game, "MISSING", false);
     expect(disabled(game) == locked, "a declined ENABLE_INVASION changes nothing");
+    click(game, "WORD_FLAG", true);
+    expect(disabled(game) == locked, "a flag without a number reads as 0 and keeps the planet closed");
     click(game, "UNLOCK", true);
     expect(disabled(game) == none, "ENABLE_INVASION without a flag enables invasion again");
     click(game, "LOCK_AGAIN", true);

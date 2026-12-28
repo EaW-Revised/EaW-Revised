@@ -11,6 +11,8 @@ namespace eawr::net {
 namespace {
 constexpr std::size_t hash_size = 64;
 constexpr std::uint64_t max_window = 4096;
+// A peer can repeat evidence without its rows for a whole match. The bundle lists this many per peer and counts the rest.
+constexpr std::uint64_t max_stale_evidence_notes = 8;
 
 core::Diagnostic diagnostic(std::string message) {
     core::Diagnostic result;
@@ -18,6 +20,11 @@ core::Diagnostic diagnostic(std::string message) {
     result.severity = core::Severity::error;
     result.message = std::move(message);
     return result;
+}
+// A bad envelope belongs to its sender. Leave the local hash gate intact
+// while lockstep resolves that link, including any genuine freeze in progress.
+core::Result<void> invalid_frame(std::string message) {
+    return core::Result<void>::failure(diagnostic(std::move(message)));
 }
 bool valid_hash(std::string_view hash) {
     return hash.size() == hash_size && std::all_of(hash.begin(), hash.end(), [](char c) {
@@ -96,7 +103,7 @@ core::Result<void> DesyncMonitor::fail(std::string message) {
     return core::Result<void>::failure(diagnostic(std::move(message)));
 }
 
-void DesyncMonitor::keep_encoding(std::uint64_t tick, std::span<const std::uint8_t> bytes) {
+void DesyncMonitor::keep_encoding(std::uint64_t tick, std::vector<std::uint8_t> bytes) {
     if (bytes.empty()) return;
     if (!checkpoints_.empty() && checkpoints_.back().tick == tick) return;
     std::size_t existing_encoding_bytes = 0;
@@ -110,12 +117,19 @@ void DesyncMonitor::keep_encoding(std::uint64_t tick, std::span<const std::uint8
         checkpoints_.pop_front();
     }
     if (bytes.size() > options_.max_retained_bytes - retained_bytes_) return;
-    checkpoints_.push_back({tick, {bytes.begin(), bytes.end()}});
+    // The budget counts sizes: a buffer that carries much spare capacity is copied to its size rather than kept.
+    if (bytes.capacity() - bytes.size() > bytes.size() / 8) bytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
     retained_bytes_ += bytes.size();
+    checkpoints_.push_back({tick, std::move(bytes)});
 }
 
 core::Result<void> DesyncMonitor::record(std::uint64_t tick, std::string_view hash,
     std::span<const std::uint8_t> encoding, std::span<const std::uint8_t> input, bool end) {
+    return record_owned(tick, hash, {encoding.begin(), encoding.end()}, input, end);
+}
+
+core::Result<void> DesyncMonitor::record_owned(std::uint64_t tick, std::string_view hash,
+    std::vector<std::uint8_t> encoding, std::span<const std::uint8_t> input, bool end) {
     if (!valid_) return fail("invalid desync options or peer roster");
     // LAN-6 notifies a local sealed quit before recording its completed frame.
     // This peer has left hash agreement; that final hook call is a harmless tail.
@@ -137,7 +151,7 @@ core::Result<void> DesyncMonitor::record(std::uint64_t tick, std::string_view ha
     rows_.push_back({tick, std::string(hash), core::sha256_hex(input)});
     inputs_[tick] = {input.begin(), input.end()};
     retained_bytes_ += input.size();
-    if (needs_encoding(tick, end)) return exchange(end, encoding);
+    if (needs_encoding(tick, end)) return exchange(end, std::move(encoding));
     return core::Result<void>::success();
 }
 
@@ -158,7 +172,7 @@ core::Result<void> DesyncMonitor::finish(std::span<const std::uint8_t> encoding,
         if (!valid_hash(full_state_hash)) return fail("state hash must be a canonical SHA-256 hex digest");
         if (rows_.back().tick == completed_) rows_.back().state = std::string(full_state_hash);
     }
-    return exchange(true, encoding);
+    return exchange(true, {encoding.begin(), encoding.end()});
 }
 
 bool DesyncMonitor::ready_for_resync() const {
@@ -221,7 +235,8 @@ core::Result<void> DesyncMonitor::on_reconnect(std::uint64_t tick, std::string_v
     waiting_ = false;
     rows_sent_ = false;
     rows_.clear(); inputs_.clear(); checkpoints_.clear(); retained_bytes_ = 0;
-    summaries_.clear(); remote_rows_.clear(); future_frames_.clear();
+    summaries_.clear(); remote_rows_.clear(); future_summaries_.clear(); future_rows_.clear();
+    early_ends_.clear(); early_end_rows_.clear();
     local_summary_.reset(); previous_.reset(); retired_summaries_.clear(); previous_frozen_ = false;
     inflight_.reset(); freeze_at_.reset(); deadline_ = 0; pending_end_ = false;
     next_first_ = tick + 1;
@@ -232,6 +247,33 @@ core::Result<void> DesyncMonitor::on_reconnect(std::uint64_t tick, std::string_v
 std::size_t DesyncMonitor::active_remote_count() const noexcept {
     const auto count = static_cast<std::size_t>(std::count(active_peers_.begin(), active_peers_.end(), true));
     return count - (active_peers_[transport_.self()] ? 1U : 0U);
+}
+
+std::uint64_t DesyncMonitor::hold_tick_without(PeerIndex peer) const noexcept {
+    if (!started_) return options_.initial_tick;
+    if (inflight_ && !inflight_->summaries.contains(peer)) return deadline_;
+    const bool open = waiting_ && !inflight_;
+    if (open && !summaries_.contains(peer)) return completed_;
+    // The peer has voted in every comparison open here, and perhaps already in the next one (a peer that is ahead of this one).
+    const bool ahead = open ? future_summaries_.contains(peer) : summaries_.contains(peer);
+    const auto every = options_.exchange_every;
+    const auto next = ((inflight_ ? inflight_->local.last : completed_) / every + (ahead ? 2U : 1U)) * every;
+    // As in exchange(): a deferred comparison lets the match run on by the input delay in force.
+    return options_.deferred_compare && comparison_input_delay_ < every ? next + comparison_input_delay_ : next;
+}
+
+std::vector<PeerIndex> DesyncMonitor::false_match_ends() const {
+    std::vector<PeerIndex> peers;
+    // A known mismatch explains a different end; its recovery starts both sides afresh.
+    if (!valid_ || failed_ || frozen_ || freeze_at_) return peers;
+    for (const auto& [peer, end] : early_ends_) {
+        if (!active_peers_[peer]) continue;
+        // Our own end adopts every equal one, and an exchange tick is never a separate end.
+        const bool contradicted = ended_ ? !pending_end_
+            : end.last < completed_ || (end.last == completed_ && needs_encoding(completed_));
+        if (contradicted) peers.push_back(peer);
+    }
+    return peers;
 }
 
 std::vector<PeerIndex> DesyncMonitor::waiting_for_peers() const {
@@ -283,7 +325,10 @@ core::Result<void> DesyncMonitor::on_departure(PeerIndex peer, std::uint64_t tic
     departure_ticks_[peer] = tick;
     active_peers_[peer] = false;
     // Retain evidence, but a departed peer no longer participates in agreement.
-    future_frames_.erase(peer);
+    future_summaries_.erase(peer);
+    future_rows_.erase(peer);
+    early_ends_.erase(peer);
+    early_end_rows_.erase(peer);
     if (report_) report_->departures.push_back({peer, tick});
     if (peer == transport_.self()) {
         ended_ = true;
@@ -342,8 +387,8 @@ core::Result<void> DesyncMonitor::broadcast(std::span<const std::uint8_t> frame)
     return core::Result<void>::success();
 }
 
-core::Result<void> DesyncMonitor::exchange(bool end, std::span<const std::uint8_t> encoding) {
-    keep_encoding(completed_, encoding);
+core::Result<void> DesyncMonitor::exchange(bool end, std::vector<std::uint8_t> encoding) {
+    keep_encoding(completed_, std::move(encoding));
     if (inflight_) {
         if (!end) return fail("overlapping deferred desync windows");
         // Preserve the final partial rows until the older sealed window agrees.
@@ -361,6 +406,11 @@ core::Result<void> DesyncMonitor::exchange(bool end, std::span<const std::uint8_
     local_summary_ = Summary{rows_.front().tick, completed_, core::sha256_hex(history), end};
     waiting_ = true;
     ended_ = end;
+    if (end) for (auto early = early_ends_.begin(); early != early_ends_.end();) {
+        if (early->second.first != local_summary_->first || early->second.last != local_summary_->last) { ++early; continue; }
+        if (auto rows = early_end_rows_.extract(early->first)) remote_rows_.insert(std::move(rows));
+        summaries_.insert(early_ends_.extract(early++));
+    }
     std::vector<std::uint8_t> frame{desync_combined_kind};
     append_u64(frame, local_summary_->first);
     append_u64(frame, completed_);
@@ -386,27 +436,27 @@ core::Result<void> DesyncMonitor::exchange(bool end, std::span<const std::uint8_
 core::Result<void> DesyncMonitor::receive(std::uint32_t from, std::span<const std::uint8_t> frame) {
     if (!valid_ || failed_) return fail("inactive desync monitor");
     if (from >= transport_.peer_count() || from == transport_.self() || frame.empty())
-        return fail("invalid desync sender or empty frame");
+        return invalid_frame("invalid desync sender or empty frame");
     if (frame[0] == desync_evidence_kind) return receive_evidence(from, frame);
-    if (frame[0] != desync_combined_kind && frame[0] != desync_rows_kind) return fail("unknown desync message kind");
+    if (frame[0] != desync_combined_kind && frame[0] != desync_rows_kind) return invalid_frame("unknown desync message kind");
     Reader reader{frame, 1};
     Summary summary;
     if (!reader.u64(summary.first) || !reader.u64(summary.last) || summary.last < summary.first
         || summary.last - summary.first >= options_.exchange_every
-        || (summary.first == options_.initial_tick && summary.last != options_.initial_tick)) return fail("malformed desync window");
+        || (summary.first == options_.initial_tick && summary.last != options_.initial_tick)) return invalid_frame("malformed desync window");
     std::vector<Row> decoded;
     if (frame[0] == desync_combined_kind) {
         if (!reader.hash(summary.hash) || reader.offset + 1 != frame.size() || frame[reader.offset] > 1)
-            return fail("malformed combined hash");
+            return invalid_frame("malformed combined hash");
         summary.end = frame[reader.offset] != 0;
         if (!summary.end && summary.last != options_.initial_tick && summary.last % options_.exchange_every != 0)
-            return fail("unexpected desync exchange point");
+            return invalid_frame("unexpected desync exchange point");
     } else {
         const auto count = summary.last - summary.first + 1;
-        if (frame.size() - reader.offset != count * (2 * hash_size)) return fail("malformed desync row count");
+        if (frame.size() - reader.offset != count * (2 * hash_size)) return invalid_frame("malformed desync row count");
         for (std::uint64_t tick = summary.first; ; ++tick) {
             Row row{tick, {}, {}};
-            if (!reader.hash(row.state) || !reader.hash(row.input)) return fail("malformed desync row hash");
+            if (!reader.hash(row.state) || !reader.hash(row.input)) return invalid_frame("malformed desync row hash");
             decoded.push_back(std::move(row));
             if (tick == summary.last) break;
         }
@@ -428,51 +478,56 @@ core::Result<void> DesyncMonitor::receive(std::uint32_t from, std::span<const st
         if (retired != retired_summaries_.end() && summary.first == retired->second.first) {
             if (summary.last != retired->second.last || summary.hash != retired->second.hash
                 || (frame[0] == desync_combined_kind && summary.end != retired->second.end))
-                return fail("replayed retired desync window contradicts agreed digest");
+                return invalid_frame("replayed retired desync window contradicts agreed digest");
             return core::Result<void>::success();
         }
     }
-    if (!inflight && !previous && summary.first != next_first_ && local_summary_
+    // Validate ahead-of-time frames on their own stream. Completing a window
+    // must never return another sender's error or discard another peer's vote.
+    const bool future = !inflight && !previous && summary.first != next_first_ && local_summary_ && !local_summary_->end
         && local_summary_->last != std::numeric_limits<std::uint64_t>::max()
-        && summary.first == local_summary_->last + 1) {
-        auto& queued = future_frames_[from];
-        if (repair_enabled_ && std::any_of(queued.begin(), queued.end(), [&](const auto& prior) {
-            return prior.size() == frame.size() && std::equal(prior.begin(), prior.end(), frame.begin());
-        })) return core::Result<void>::success();
-        if (queued.size() >= 2) return fail("future desync window exceeds its bound");
-        queued.emplace_back(frame.begin(), frame.end());
-        return core::Result<void>::success();
-    }
-    if (!inflight && !previous && summary.first != next_first_) return fail("out-of-window desync frame: peer=" + std::to_string(from)
+        && summary.first == local_summary_->last + 1;
+    if (!future && !inflight && !previous && summary.first != next_first_) return invalid_frame("out-of-window desync frame: peer=" + std::to_string(from)
         + " received=" + std::to_string(summary.first) + ".." + std::to_string(summary.last)
         + " next=" + std::to_string(next_first_) + " previous="
         + (previous_ ? std::to_string(previous_->local.first) + ".." + std::to_string(previous_->local.last) : "none"));
-    auto& summaries = inflight ? inflight_->summaries : (previous ? previous_->summaries : summaries_);
-    auto& remote = inflight ? inflight_->remote : (previous ? previous_->remote : remote_rows_);
+    const auto announced = early_ends_.find(from);
+    const bool early = !inflight && !previous && (future || !local_summary_) && (frame[0] == desync_combined_kind
+        ? summary.end : announced != early_ends_.end() && announced->second.first == summary.first);
+    auto& summaries = early ? early_ends_ : future ? future_summaries_ : inflight ? inflight_->summaries : previous ? previous_->summaries : summaries_;
+    auto& remote = early ? early_end_rows_ : future ? future_rows_ : inflight ? inflight_->remote : previous ? previous_->remote : remote_rows_;
     if (frame[0] == desync_combined_kind) {
+        const auto* local = inflight ? &inflight_->local : previous ? &previous_->local :
+            (!future && local_summary_ ? &*local_summary_ : nullptr);
+        if (summary.first != options_.initial_tick && (summary.first - 1) / options_.exchange_every
+            != (summary.last - 1) / options_.exchange_every)
+            return invalid_frame("desync window crosses an exchange point");
+        if (local && (summary.last != local->last || summary.end != local->end))
+            return invalid_frame("peers disagree on the desync exchange frontier or match end");
         const auto prior = summaries.find(from);
         if (prior != summaries.end()) {
             if (!repair_enabled_ || prior->second.first != summary.first || prior->second.last != summary.last
-                || prior->second.hash != summary.hash || prior->second.end != summary.end) return fail("duplicate combined hash");
+                || prior->second.hash != summary.hash || prior->second.end != summary.end) return invalid_frame("duplicate combined hash");
             return core::Result<void>::success();
         }
         summaries.emplace(from, std::move(summary));
     } else {
         if (!summaries.contains(from)) {
             if (!active_peers_[from]) return core::Result<void>::success();
-            return fail("unsolicited desync hash rows");
+            return invalid_frame("unsolicited desync hash rows");
         }
         if (summary.last != summaries.at(from).last || summary.hash != summaries.at(from).hash)
-            return fail("hash rows do not authenticate the combined hash");
+            return invalid_frame("hash rows do not authenticate the combined hash");
         const auto prior = remote.find(from);
         if (prior != remote.end()) {
             if (!repair_enabled_ || prior->second.size() != decoded.size() || !std::equal(prior->second.begin(), prior->second.end(), decoded.begin(),
                 [](const Row& a, const Row& b) { return a.tick == b.tick && a.state == b.state && a.input == b.input; }))
-                return fail("duplicate desync hash rows");
+                return invalid_frame("duplicate desync hash rows");
             return core::Result<void>::success();
         }
         remote.emplace(from, std::move(decoded));
     }
+    if (early || future) return core::Result<void>::success();
     if (previous) return evaluate_previous();
     if (inflight) return evaluate_inflight();
     return evaluate();
@@ -526,20 +581,13 @@ core::Result<void> DesyncMonitor::evaluate() {
         if (repair_enabled_ && previous_) retired_summaries_ = std::move(previous_->summaries);
         previous_ = AgreedWindow{*local_summary_, std::move(rows_), std::move(summaries_), std::move(remote_rows_), rows_sent_};
         rows_.clear();
-        remote_rows_.clear();
+        remote_rows_ = std::exchange(future_rows_, {});
         rows_sent_ = false;
         // Keep the two most recent input batches for context preceding the next window.
         while (inputs_.size() > 2) { retained_bytes_ -= inputs_.begin()->second.size(); inputs_.erase(inputs_.begin()); }
         local_summary_.reset();
-        summaries_.clear();
+        summaries_ = std::exchange(future_summaries_, {});
         waiting_ = false;
-        auto future = std::move(future_frames_);
-        future_frames_.clear();
-        for (auto& [peer, frames] : future) {
-            for (const auto& frame : frames) {
-                if (auto received = receive(peer, frame); !received) return received;
-            }
-        }
         return core::Result<void>::success();
     }
     if (report_ && !report_->diagnostic_only) return core::Result<void>::success();
@@ -723,7 +771,7 @@ core::Result<void> DesyncMonitor::receive_evidence(std::uint32_t from, std::span
     std::uint32_t count{};
     if (!reader.u64(first) || !reader.u64(last) || !reader.u32(count) || last < first
         || last - first >= options_.exchange_every || count > last - first + 1)
-        return fail("malformed desync evidence");
+        return invalid_frame("malformed desync evidence");
     if (!active_peers_[from] || !active_peers_[transport_.self()]) return core::Result<void>::success();
     // The window the evidence belongs to: the current one, else the retired one an incident can still name.
     const std::vector<Row>* remote_rows = nullptr;
@@ -737,11 +785,12 @@ core::Result<void> DesyncMonitor::receive_evidence(std::uint32_t from, std::span
     // Rows always precede evidence on the sender's ordered stream; anything else is a stale tail. Note it, so an
     // ordering change shows up in the bundle instead of silently dropping the evidence.
     if (!remote_rows || remote_rows->empty() || remote_rows->front().tick != first || remote_rows->back().tick != last) {
-        evidence_notes_ += "evidence from peer " + std::to_string(from) + " for window " + std::to_string(first) + ".."
-            + std::to_string(last) + " arrived without its rows and was ignored\n";
+        if (++stale_evidence_[from] <= max_stale_evidence_notes)
+            evidence_notes_ += "evidence from peer " + std::to_string(from) + " for window " + std::to_string(first) + ".."
+                + std::to_string(last) + " arrived without its rows and was ignored\n";
         return core::Result<void>::success();
     }
-    if (evidence_received_.contains(from)) return fail("duplicate desync evidence");
+    if (evidence_received_.contains(from)) return invalid_frame("duplicate desync evidence");
     std::map<std::uint64_t, std::vector<std::uint8_t>> accepted;
     std::uint64_t previous_tick = 0;
     bool any = false;
@@ -750,16 +799,16 @@ core::Result<void> DesyncMonitor::receive_evidence(std::uint32_t from, std::span
         std::uint32_t length{};
         if (!reader.u64(tick) || !reader.u32(length) || tick < first || tick > last || (any && tick <= previous_tick)
             || length > options_.max_evidence_bytes || frame.size() - reader.offset < length)
-            return fail("malformed desync evidence entry");
+            return invalid_frame("malformed desync evidence entry");
         any = true;
         previous_tick = tick;
         const std::span<const std::uint8_t> batch = frame.subspan(reader.offset, length);
         reader.offset += length;
         if (core::sha256_hex(batch) != (*remote_rows)[static_cast<std::size_t>(tick - first)].input)
-            return fail("desync evidence does not match the peer's authenticated input hash");
+            return invalid_frame("desync evidence does not match the peer's authenticated input hash");
         accepted.emplace(tick, std::vector<std::uint8_t>(batch.begin(), batch.end()));
     }
-    if (reader.offset != frame.size()) return fail("malformed desync evidence length");
+    if (reader.offset != frame.size()) return invalid_frame("malformed desync evidence length");
     remote_inputs_[from] = std::move(accepted);
     evidence_received_.insert(from);
     if (report_ && !report_->diagnostic_only) build_bundle();
@@ -779,7 +828,7 @@ void DesyncMonitor::build_bundle() {
     const auto& remote_rows = inflight ? inflight_->remote : (current ? remote_rows_ : (previous ? previous_->remote : remote_rows_));
     auto& report = *report_;
     if (available) report.bundle = {};
-    report.bundle_location.clear();
+    // A location stays until a newer one replaces it: when the sink refuses this rebuild, the earlier folder is still there.
     report.bundle_error.reset();
     report.bundle.id = "tick-" + std::to_string(report.first_divergent_tick) + "-peer-" + std::to_string(report.local_peer);
     const auto binary = [&](const char* name, std::span<const std::uint8_t> bytes) {
@@ -856,7 +905,12 @@ void DesyncMonitor::build_bundle() {
         binary(("remote-peer-" + std::to_string(peer) + "-inputs.bin").c_str(), remote_bytes);
     }
     if (!diff.empty()) text_file("input-diff.txt", diff);
-    if (!evidence_notes_.empty()) text_file("evidence-notes.txt", evidence_notes_);
+    std::string evidence_notes = evidence_notes_;
+    for (const auto& [peer, count] : stale_evidence_)
+        if (count > max_stale_evidence_notes)
+            evidence_notes += "peer " + std::to_string(peer) + " sent " + std::to_string(count - max_stale_evidence_notes)
+                + " more evidence messages without their rows; they were ignored and are not listed\n";
+    if (!evidence_notes.empty()) text_file("evidence-notes.txt", evidence_notes);
     if (options_.replay_journal) {
         if (!journal_cache_) journal_cache_ = options_.replay_journal();
         const auto& journal = *journal_cache_;

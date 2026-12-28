@@ -1,6 +1,7 @@
 #include "eawr/campaign/conflict_entry.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/core/gc_profile.hpp"
+#include "eawr/core/load_note.hpp"
 
 #include <algorithm>
 #include <map>
@@ -56,9 +57,16 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
     content.fog = std::move(fog).value();
     content.map_box = skirmish::map_box(inputs);
     // WGT-03, WBP-01..05: neutral pads need their capture service in the child too.
-    auto pads = skirmish::capture_rules(setup, inputs, *inputs.tables);
+    core::LoadNoteBuffer pad_notes;
+    auto pads = skirmish::capture_rules(setup, inputs, *inputs.tables, &pad_notes);
     if (!pads) return core::Result<tactical::TacticalContent>::failure(pads.error());
     content.economy.pads = std::move(pads).value();
+    core::LoadNoteCollector pad_collector;
+    pad_collector.merge(pad_notes);
+    for (auto& note : pad_collector.snapshot()) {
+        // The session content above already reports a type its name CRC leaves out (EAWR-LOAD-0251).
+        if (note.code != "EAWR-LOAD-0251") content.load_notes.push_back(std::move(note));
+    }
     content.victory = skirmish::victory_rules(setup, *inputs.tables, humans,
         static_cast<tactical::VictoryCondition>(setup.skirmish->victory_condition));
     return core::Result<tactical::TacticalContent>::success(std::move(content));

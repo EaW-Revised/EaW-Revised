@@ -1,4 +1,5 @@
 #include "scene_content.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/assets/asset_names.hpp"
@@ -14,6 +15,7 @@
 #include <numbers>
 #include <set>
 #include <limits>
+#include <mutex>
 #include <sstream>
 
 namespace eawr::viewer::galactic {
@@ -115,6 +117,13 @@ private:
 
 } // namespace
 
+const ProductionArt* find_production_art(const std::map<std::string, ProductionArt>& art, const std::string_view name) {
+    if (name.empty()) return nullptr;
+    if (const auto exact = art.find(std::string(name)); exact != art.end()) return &exact->second;
+    const auto found = std::find_if(art.begin(), art.end(), [&](const auto& row) { return core::iequals(row.first, name); });
+    return found == art.end() ? nullptr : &found->second;
+}
+
 std::map<std::string, ProductionArt> load_production_art(
     const data::Catalog& catalog, const data::ui::TextDatabase* text) {
     std::map<std::string, ProductionArt> result;
@@ -160,6 +169,7 @@ std::map<std::string, ProductionArt> load_production_art(
             else { income_block_names.push_back(block_name); art.income_source_texts.push_back(source_text); }
         }
         art.max_health = fields.number("Tactical_Health");
+        art.damage = fields.number("Damage");
         art.named_hero = fields.flag("Is_Named_Hero");
         if (const auto* rank = fields.node("Ranking_In_Category"))
             if (const auto value = data::retail::leading_number(rank->raw_text))
@@ -191,6 +201,25 @@ std::map<std::string, ProductionArt> load_production_art(
         result.emplace(definition.id, std::move(art));
     }
     return result;
+}
+
+ProductionArtTable shared_production_art(const vfs::Vfs& filesystem, const data::Catalog& catalog) {
+    struct Last {
+        std::uint64_t catalog{};
+        std::string view;
+        std::optional<ProductionArtTable> art;
+    };
+    static std::mutex mutex;
+    static Last last;
+    const auto view = data::tag_trace::enabled() ? std::nullopt : filesystem.view_identity();
+    // Held across the load: a second asker of the same pair waits for this one instead of loading it again.
+    const std::lock_guard lock(mutex);
+    if (view && last.art && last.catalog == catalog.generation() && last.view == *view) return *last.art;
+    const auto text = data::ui::shared_language_text_database(filesystem, "english");
+    ProductionArtTable art(std::make_shared<const ProductionArtTable::Map>(
+        load_production_art(catalog, text ? text.value().get() : nullptr)));
+    if (view) last = {catalog.generation(), *view, art};
+    return art;
 }
 
 presentation::ui::build_tray::TypeIndex build_tray_types(const std::map<std::string, ProductionArt>& art) {
@@ -406,6 +435,8 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
     result.animate_during_pause = settings.flag("Animate_During_Galactic_Mode_Pause");
     result.side_names = {settings.text("Good_Side_Name"), settings.text("Evil_Side_Name"),
         settings.text("Corrupt_Side_Name")};
+    // WGP-22/50: the one-shot particle types of a sabotage and a super weapon hack.
+    result.ability_effects = {settings.text("Sabotage_Particle_Effect"), settings.text("Hack_Super_Weapon_Particle_Effect")};
     // WGP-19: use the effective authored type and its galactic particle model.
     result.corruption_particle = settings.text("Corruption_Particle_Name");
     if (!result.corruption_particle.empty()) {
@@ -508,7 +539,7 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
     }
     std::map<std::string, ObjectId> ids;
     ObjectId next_object = 1;
-    auto language = data::ui::load_language_text_database(filesystem, "English");
+    const auto language = data::ui::shared_language_text_database(filesystem, "English");
     for (const std::string& location : campaign->locations) {
         const auto* planet = tables.planet(location);
         // WGS-01a: IDLE-only galaxy art is separate from conquerable locations.
@@ -533,12 +564,12 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         StubPlanet item;
         item.id = next_object++;
         item.name = location;
-        item.ability = planet_ability_metadata(*planet, language ? &language.value() : nullptr, result.diagnostics);
+        item.ability = planet_ability_metadata(*planet, language ? language.value().get() : nullptr, result.diagnostics);
         item.weather.icon = planet->planet_weather_icon;
-        item.info = planet_info_metadata(*planet, language ? &language.value() : nullptr);
+        item.info = planet_info_metadata(*planet, language ? language.value().get() : nullptr);
         if (language) {
             const auto localized = [&](const std::string& key) {
-                const auto* entry = key.empty() ? nullptr : language.value().find(key);
+                const auto* entry = key.empty() ? nullptr : language.value()->find(key);
                 return entry ? data::ui::to_utf8(entry->value) : std::string{};
             };
             item.weather.name = localized(planet->planet_weather_name);
@@ -580,9 +611,8 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         art.show_name = fields.flag("Show_Name");
         art.label = fields.text("Text_ID");
         if (language) {
-            if (const auto* entry = language.value().find(art.label)) art.label = data::ui::to_utf8(entry->value);
+            if (const auto* entry = language.value()->find(art.label)) art.label = data::ui::to_utf8(entry->value);
         }
-        if (const auto adjust = fields.components("Name_Adjust", xyz_components)) art.name_adjust = {(*adjust)[0], (*adjust)[1], (*adjust)[2]};
         art.pick_radius = fields.number("Mouse_Collide_Override_Sphere_Radius").value_or(0.0F);
         if (const auto index = fields.number("Zoomed_Terrain_Index"); index && *index >= 0.0F)
             art.terrain_index = static_cast<std::uint32_t>(*index);

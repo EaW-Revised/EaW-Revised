@@ -1,8 +1,11 @@
 #include "eawr/presentation/shader_activation.hpp"
 #include "eawr/core/sha256.hpp"
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <tuple>
 
@@ -27,9 +30,10 @@ bool same(const Input& a, const Input& b) {
 }
 }
 Job::Job(std::uint64_t id, std::string chain_identity, std::vector<Input> inputs,
-    Operations operations, Limits limits)
+    Operations operations, Limits limits, bool gaps_only, std::vector<std::string> unchecked)
     : generation_(std::make_shared<Generation>()), operations_(std::move(operations)), limits_(limits) {
-    generation_->id = id; generation_->chain_identity = std::move(chain_identity);
+    generation_->id = id; generation_->gaps_only = gaps_only; generation_->chain_identity = std::move(chain_identity);
+    std::sort(unchecked.begin(), unchecked.end()); generation_->unchecked = std::move(unchecked);
     if (id == 0 || generation_->chain_identity.size() > limits_.identifier_bytes || inputs.size() > limits_.effects) {
         progress_.state = State::failed; return;
     }
@@ -64,9 +68,14 @@ Job::Job(std::uint64_t id, std::string chain_identity, std::vector<Input> inputs
             continue;
         }
         const auto selected_fallback = fallback(input);
-        generation_->effects.push_back({std::move(input), {}, {}, selected_fallback});
+        generation_->effects.push_back({std::move(input), {}, {}, selected_fallback, {}});
     }
     progress_.effects = generation_->effects.size();
+    order_.resize(generation_->effects.size());
+    std::iota(order_.begin(), order_.end(), std::size_t{0});
+    std::stable_sort(order_.begin(), order_.end(), [&](const std::size_t x, const std::size_t y) {
+        return generation_->effects[x].input.layer < generation_->effects[y].input.layer;
+    });
     if (progress_.effects == 0) progress_.state = State::complete;
 }
 bool Job::retain(std::size_t count) {
@@ -76,18 +85,42 @@ bool Job::retain(std::size_t count) {
 void Job::advance() {
     // Published resources own their actual dependencies. Raw input/expanded
     // compiler text is transient and must not remain pinned by old generations.
-    std::vector<std::byte>().swap(generation_->effects[effect_].input.bytes);
-    generation_->effects[effect_].input.context.reset();
+    std::vector<std::byte>().swap(generation_->effects[order_[effect_]].input.bytes);
+    generation_->effects[order_[effect_]].input.context.reset();
     prepared_ = {}; preparing_ = true; variant_ = 0; ++effect_;
     if (effect_ == generation_->effects.size()) progress_.state = State::complete;
 }
+Operations background_prepare(Operations operations, const std::chrono::milliseconds wait) {
+    struct Work {
+        std::function<Prepared(const Input&, const Cancellation&)> prepare;
+        Cancellation cancellation; // its own: the job's may be gone before the thread is
+        std::future<Prepared> running;
+        ~Work() { cancellation.requested.store(true); if (running.valid()) running.wait(); }
+    };
+    if (!operations.prepare) return operations;
+    auto work = std::make_shared<Work>();
+    work->prepare = std::move(operations.prepare);
+    operations.prepare = [work, wait](const Input& input, const Cancellation& cancellation) {
+        if (!work->running.valid()) work->running = std::async(std::launch::async,
+            [&held = *work, &input] { return held.prepare(input, held.cancellation); });
+        if (cancellation.cancelled()) work->cancellation.requested.store(true);
+        else if (work->running.wait_for(wait) != std::future_status::ready) {
+            Prepared unfinished;
+            unfinished.pending = true;
+            return unfinished;
+        }
+        return work->running.get();
+    };
+    return operations;
+}
 void Job::cancel() noexcept { cancellation_.requested.store(true); }
 void Job::step(std::size_t work_budget) {
+    waiting_ = false; // whatever ends this step, only a pending answer sets it again
     if (progress_.state != State::running) return;
     if (cancellation_.cancelled()) { progress_.state = State::cancelled; return; }
     while (work_budget != 0 && progress_.state == State::running) {
         --work_budget;
-        auto& effect = generation_->effects[effect_];
+        auto& effect = generation_->effects[order_[effect_]];
         ++progress_.work;
         try {
             if (preparing_) {
@@ -105,12 +138,15 @@ void Job::step(std::size_t work_budget) {
                 } else {
                     if (!operations_.prepare) { progress_.state = State::failed; return; }
                     prepared_ = operations_.prepare(effect.input, cancellation_);
+                    waiting_ = prepared_.pending;
+                    if (waiting_) { --progress_.work; --progress_.prepared; return; }
                     if (cancellation_.cancelled()) { progress_.state = State::cancelled; return; }
                     if (std::any_of(prepared_.diagnostics.begin(), prepared_.diagnostics.end(), [](const Diagnostic& item) {
                         return item.reason == report::Reason::cancelled;
                     })) { progress_.state = State::cancelled; return; }
                     if (!retain(prepared_.diagnostics.size())) return;
                     effect.diagnostics = std::move(prepared_.diagnostics);
+                    effect.techniques = std::move(prepared_.techniques);
                     if (prepared_.variants.size() > limits_.variant_requests) { progress_.state = State::failed; return; }
                     std::sort(prepared_.variants.begin(), prepared_.variants.end());
                     prepared_.variants.erase(std::unique(prepared_.variants.begin(), prepared_.variants.end()), prepared_.variants.end());
@@ -174,6 +210,28 @@ bool Publisher::publish(const Job& job) {
 }
 std::shared_ptr<const Generation> Publisher::active() const {
     const std::lock_guard lock(mutex_); return active_;
+}
+TechniqueChoice technique_choice(const EffectResult& effect) {
+    TechniqueChoice choice;
+    for (const auto& technique : effect.techniques) {
+        if (technique.refusal) { choice.refused.push_back({&technique, *technique.refusal}); continue; }
+        // Prepared, so the renderer had the last word on it.
+        Diagnostic refusal{report::FailureStage::godot_admission, report::Reason::admission_failure};
+        for (const auto& variant : effect.variants) {
+            if (variant.variant.technique != technique.index) continue;
+            if (variant.route == report::Route::translated) { choice.taken = &technique; return choice; }
+            if (!variant.diagnostics.empty()) refusal = variant.diagnostics.front();
+        }
+        choice.refused.push_back({&technique, std::move(refusal)});
+    }
+    return choice;
+}
+std::string technique_label(const Technique& technique) {
+    return technique.name.empty() ? "number " + std::to_string(technique.index) : report::escaped(technique.name);
+}
+std::string technique_label(const EffectResult& effect, const std::uint64_t index) {
+    for (const auto& technique : effect.techniques) if (technique.index == index) return technique_label(technique);
+    return technique_label(Technique{index, {}});
 }
 report::Route route(const EffectResult& effect, Variant variant) noexcept {
     const auto found = std::lower_bound(effect.variants.begin(), effect.variants.end(), variant,

@@ -4,6 +4,7 @@ The viewer cannot run headless here, so each gate is pinned at the function that
 order entry point must test the view-only flag before it does anything. Dropping one gate fails the test of that entry point.
 """
 import pathlib
+import re
 import sys
 import unittest
 
@@ -76,7 +77,7 @@ class ViewOnlyGates(unittest.TestCase):
         self.assertIn("!live.view_only()", source_text(INPUT))
 
     def test_watched_input_tracks_hover_and_inspects_without_ordering(self):
-        opening = body(INPUT_COMMANDS, "bool BattleInput::input(", 2500)
+        opening = body(INPUT_COMMANDS, "bool BattleInput::input(", 4000)
         branch = opening[opening.index("if (live.view_only())"):opening.index("if (const auto* modified")]
         self.assertIn("InputEventMouseMotion", branch)
         self.assertIn("pointer_ =", branch)
@@ -117,6 +118,14 @@ class ViewOnlyGates(unittest.TestCase):
         self.assertIn("map.borrowed_view_only = spectating;", source_text(HANDOFF))
         self.assertIn("state.live_options.view_only = state.options.borrowed_view_only;", source_text(MAP_READY))
 
+
+class DrawnFrameWork(unittest.TestCase):
+    def test_no_drawn_frame_copies_the_whole_battle(self):
+        """#12687: the retreat camera copied every unit table of the battle on each drawn frame. Only the hand-off may."""
+        self.assertIn("LiveSessionView::prepared_battle() const", source_text("apps/viewer/src/live_session_prepare.cpp"))
+        callers = {path.name for path in (ROOT / "apps/viewer/src").rglob("*.cpp")
+                   if re.search(r"(?:->|\.)prepared_battle\(\)", path.read_text(encoding="utf-8"))}
+        self.assertEqual(callers, {"galactic_handoff.cpp"})
 
 if __name__ == "__main__":
     unittest.main()

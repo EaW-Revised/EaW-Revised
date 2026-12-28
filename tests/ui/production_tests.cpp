@@ -776,6 +776,25 @@ int main() {
         "WBP-55: a capture point's clip follows its owner and the faction taking it");
     expect(ui::pad_time_progress(50, 0, 100) == 0.5 && ui::construction_alternate(0.1, 3) == 3
         && ui::construction_alternate(0.8, 3) == 1, "WBP-17/37: hull regression is separate from elapsed time");
+    const std::vector<ui::DamageStage> stages{{1.0, 0}, {0.66, 1}, {0.33, 2}, {0.0, 3}};
+    expect(ui::damage_alternate(stages, 1.0) == 0U && ui::damage_alternate(stages, 0.67) == 0U
+        && ui::damage_alternate(stages, 0.66) == 1U && ui::damage_alternate(stages, 0.34) == 1U
+        && ui::damage_alternate(stages, 0.33) == 2U && ui::damage_alternate(stages, 0.01) == 2U
+        && ui::damage_alternate(stages, 0.0) == 3U, "WBS-03: the last threshold at or above the health picks the alternate");
+    const std::vector<ui::DamageStage> empty_pad{{1.0, 3}};
+    expect(ui::damage_alternate(empty_pad, 1.0) == 3U && ui::damage_alternate(empty_pad, 0.5) == 3U,
+        "WBS-04: an empty pad shows its destroyed alternate at full health");
+    expect(ui::admitted_alternate(2U, 2U) == 2U && ui::admitted_alternate(0U, 0U) == 0U,
+        "WBS-03: a stage the model has a part for is shown");
+    expect(!ui::admitted_alternate(3U, 2U) && !ui::admitted_alternate(1U, std::nullopt) && !ui::admitted_alternate(std::nullopt, 3U),
+        "WBS-03: a stage past the model's highest, or any stage of a model without one, changes nothing");
+    expect(!ui::damage_alternate(std::vector<ui::DamageStage>{}, 0.1), "WBS-02: a type without damage stages keeps its alternate");
+    expect(!ui::alternate_effect_held(true, true, false, false) && ui::alternate_effect_held(true, true, false, true),
+        "WBS-07: a marked effect shows when damage raises the alternate, not when repair lowers it");
+    expect(ui::alternate_effect_held(true, true, true, false) && ui::alternate_effect_held(true, false, true, false),
+        "WBS-07: a construction child never shows a marked effect");
+    expect(!ui::alternate_effect_held(false, true, true, true) && !ui::alternate_effect_held(true, false, false, true),
+        "WBS-07: unmarked effects and a finished building's untagged effects are not held");
     const auto pad = ui::layout_pad_buttons(menu(), credits(550), 100, 100);
     expect(pad.size() == 3 && pad[0].pad && pad[0].enabled && pad[1].enabled && !pad[2].enabled,
         "WBP-36: UC menu availability and exact affordable boundary");

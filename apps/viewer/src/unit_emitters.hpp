@@ -9,12 +9,15 @@
 #include "eawr/presentation/particles/particles.hpp"
 #include "eawr/presentation/particles/proxy_binding.hpp"
 #include "eawr/presentation/particles/render.hpp"
+#include "eawr/presentation/particles/slot_marks.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/space_population.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
+#include "ahead_job.hpp"
+#include "emitter_asset_inputs.hpp"
 #include "particle_adapter.hpp"
 #include "projectile_sample.hpp"
 #include "space_populate.hpp"
@@ -91,8 +94,18 @@ public:
     // CPU asset preparation only, before Begin: no particle instances, random
     // draws or lifecycle updates. Unknown later assets keep the lazy fallback.
     void prepare_assets(const SpacePopulation& population);
-    // The data stage reads and parses assets; the backend stage uses Godot.
-    void prepare_assets_data(const SpacePopulation& population);
+    // What that preparation reads of the population's live ships, copied.
+    [[nodiscard]] static EmitterAssetInputs asset_inputs(const SpacePopulation& population);
+    // The same in two parts. The data stage reads and parses the assets of `inputs` on a thread of its own, which keeps
+    // `filesystem` alive; until it is taken or dropped the caller uses no other member that reads prepared assets.
+    void start_prepare(EmitterAssetInputs inputs, std::shared_ptr<const vfs::Vfs> filesystem);
+    // Whether a data stage was started for exactly these inputs and not yet taken or dropped.
+    [[nodiscard]] bool preparing(const EmitterAssetInputs& inputs) const { return ahead_job_ && ahead_inputs_ == inputs; }
+    [[nodiscard]] bool prepare_done();
+    void take_prepare(); // after prepare_done(); throws what the data stage threw
+    // Stops a data stage nobody took and forgets what it prepared. A no-op otherwise.
+    void drop_prepare_ahead();
+    // The backend stage uses Godot: the calling thread, after take_prepare().
     void finish_prepare_assets();
 
     // What a unit's snapshot says about its engine and ability emitters: the engines online
@@ -166,6 +179,10 @@ public:
                              const ProjectileOpacity& projectile_opacity = {},
                              const BirthAt& clone_birth_at = {}, const ProjectileBirthAt& projectile_birth_at = {},
                              const EngineBrightness& engine_brightness = {});
+    // The slots with an active or retiring death clone (LiveSessionView::clone_ships, ascending), set before each
+    // frame(). A death clone outside this list that holds no emitter state has nothing to do and is not visited. Unset:
+    // every slot is looked at.
+    void set_clone_ships(std::vector<std::size_t> ships) noexcept { playing_clone_slots_ = std::move(ships); }
     // #638: the pool the particle systems step on (null: the main thread alone); it must outlive
     // this object's frames.
     // PF particle spread (E): the same pool also runs the pure part of the per-ship loops (ordered_spread.hpp).
@@ -343,6 +360,7 @@ private:
         // visibility governs the residual particles after the child leaves.
         std::vector<std::uint8_t> build_visibility;
         bool attack_clip{}; // BP-78: the plan was made on an attack clip's pose
+        std::optional<std::uint32_t> alternate; // WBS-05: the alternate the plan was made for
         sim::EntityId build_parent{};
         // True once update() has made `running` match `wanted`; cleared by every change that can break
         // the match (a replan, stop_all, a released emitter), so a quiet ship skips the walk.
@@ -379,7 +397,10 @@ private:
     [[nodiscard]] const core::Result<particles::ProxyMeshBinding>* planned_binding(const std::string& path,
                                                                                     std::size_t ordinal);
     [[nodiscard]] const EffectSystem& effect_system(const std::string& path);
-    [[nodiscard]] const ModelFrames* model_frames(const scene::Placement& placement, const assets::Model*& model);
+    [[nodiscard]] const ModelFrames* model_frames(const std::string& path, const assets::Model*& model);
+    void prepare_assets_data(const EmitterAssetInputs& inputs, const viewer::AheadControl& control);
+    // Of everything the data stage prepared, with the prewarm's order: equal digests mean equal emitters at Begin.
+    [[nodiscard]] std::uint64_t prepared_digest() const;
     void plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
               std::span<const scene::HardpointState> states, Modes modes);
     void plan_model(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
@@ -399,6 +420,7 @@ private:
     void pose_on_build_clip(Ship& ship, const SpacePopulation::LiveShipEmitterView& view);
     // The idle clip of a model projectile's model, bound once per (model, clip); null when it has none.
     [[nodiscard]] const animation::Player* projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view);
+    [[nodiscard]] const animation::Player* projectile_idle_clip(const std::string& model_path, const std::string& idle_animation);
     // Moves a model projectile's running emitters to their bones on its idle clip, `age_ticks` session
     // ticks after the projectile was created, where retail starts the clip (docs/asset-formats.md
     // #idle-clip-playback). Mutates each such emitter's `local`; place() then stands it there.
@@ -426,7 +448,8 @@ private:
         std::optional<sim::math::Mat3x4> pose;      // historical samples: the sample's model transform
         std::optional<ProjectileSample::Stamp> projectile;
         std::vector<particles::SystemDefinition> starts;  // fresh copies for a returning projectile slot
-        float opacity{1.0F};
+        float opacity{1.0F};       // that of a projectile, 1 for a unit
+        float model_opacity{1.0F}; // what the model of a unit is drawn with (FW-32), 1 for a projectile
         bool normal{};            // an ordinary ship the pure stage handled; false: the commit runs the full serial path
         bool noop{};              // update_is_noop for the (states, modes) above
         bool has_brightness{};
@@ -440,7 +463,7 @@ private:
         void reset() {
             view.reset(); now = nullptr; modes = {};
             states.clear(); pose.reset(); projectile.reset(); starts.clear();
-            opacity = 1.0F; normal = noop = has_brightness = false; brightness = 0;
+            opacity = model_opacity = 1.0F; normal = noop = has_brightness = false; brightness = 0;
             placed_count = 0; placed = false; compute_ms = 0;
         }
     };
@@ -477,6 +500,7 @@ private:
                     const std::optional<ClonePose>& pose, std::uint64_t tick, std::uint64_t born);
     // A clone's proxies that are still live go on draining where they last stood.
     void orphan_clone(Ship& ship);
+    void send_brightness(Ship& ship, float opacity, float model_opacity);
     // Prepares a clone sample; advance_sample batches and completes it in owner order.
     bool step_clone_proxy(CloneProxy& proxy, bool visible, const particles::EmitterFrame& frame,
                           const particles::MeshFrame* mesh, sim::EntityId entity, std::uint64_t tick,
@@ -527,6 +551,10 @@ private:
     GodotParticleBackend::EmitterPrewarmWork backend_warm_work_;
     std::vector<Ship> ships_;
     std::vector<std::size_t> visit_, sampled_slots_, projectile_slots_, clone_slots_;
+    std::optional<std::vector<std::size_t>> playing_clone_slots_;
+    particles::SlotMarks visit_marks_;
+    // Fills visit_ with the slots the frame's own sample has something to do for, ascending.
+    void collect_visits(const SpacePopulation& population, bool land);
     bool first_age_pending_{};
     // PF particle spread (E): the pure stage's results per ship of the running per-ship loop, and the placed frames.
     const particles::StepExecutor* workers_{};
@@ -566,6 +594,9 @@ private:
     std::vector<StartRow> start_log_;
     // #421: the death clones' emitters.
     std::vector<CloneProxy> clone_orphans_;
+    // BP-62: the emitters of finished shots, detached from their slot. They drain where the shot ended.
+    std::vector<Running> trails_;
+    std::uint64_t trails_started_{}, trails_finished_{}, trails_cut_short_{}, max_trails_{}, max_trail_quads_{}, trails_live_at_release_{};
     // By model path: the rest pose of the clones that have no death clip.
     std::map<std::string, std::vector<animation::BonePose>> clone_rest_bones_;
     std::uint64_t clone_ships_{};
@@ -602,12 +633,14 @@ private:
     std::map<sim::EntityId, double> engine_brightness_;
     std::string failure_;
     bool released_{};
+    EmitterAssetInputs ahead_inputs_; // read by the running data stage
     bool collect_axis_diagnostics_{};
     struct AxisStats final {
         std::uint64_t samples{}, reversed{};
         double max_sine_error{};
     };
     std::map<std::string, AxisStats> model_axis_;
+    std::unique_ptr<viewer::AheadJob<bool>> ahead_job_; // last: it ends before anything it writes
 };
 
 } // namespace eawr::presentation::godot_backend

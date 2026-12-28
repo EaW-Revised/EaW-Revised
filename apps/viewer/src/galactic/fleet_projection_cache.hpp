@@ -26,6 +26,8 @@ struct FleetProjectionInputs {
     std::function<std::optional<std::int64_t>(sim::galactic::TypeId)> hero_rank;
     std::span<const sim::EntityId> departing; // sorted, as observed_fleets requires
     std::uint64_t rank_key{};
+    // GHUD-S104: the look of a type the observer may not name. One fixed answer per type, so it is not part of `rank_key`.
+    sim::galactic::UnknownUnitLookup unknown_look{};
 };
 
 // The projection's cards, presence rows and presence planets; the work receipts are left out.
@@ -53,7 +55,7 @@ struct FleetProjectionInputs {
 [[nodiscard]] inline sim::galactic::FleetIntelligence project_observed_fleets(const sim::galactic::GalacticSnapshot& snapshot,
     const FleetProjectionInputs& inputs, std::span<const sim::galactic::FleetDisplayVisibility> visibility) {
     auto result = sim::galactic::observed_fleets(snapshot, inputs.local, inputs.traits, inputs.capacity, visibility,
-        inputs.icon_rank, inputs.indices, inputs.hero_rank, inputs.departing);
+        inputs.icon_rank, inputs.indices, inputs.hero_rank, inputs.departing, inputs.unknown_look);
     if (snapshot.fleet_control()) apply_local_transport_traits(result.cards, snapshot.fleets(), snapshot.fleet_control()->types);
     std::stable_sort(result.cards.begin(), result.cards.end(),
         [](const auto& a, const auto& b) { return a.planet < b.planet; });

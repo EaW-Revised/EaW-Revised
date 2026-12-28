@@ -35,7 +35,7 @@ namespace {
 using namespace eawr::net;
 using namespace eawr::net::relay;
 using namespace std::chrono_literals;
-void expect(bool condition, const char* reason) {
+void expect(bool condition, const std::string& reason) {
     if (!condition) eawr::testing::require(condition, reason);
 }
 using eawr::testing::result_code_colon::require;
@@ -420,12 +420,12 @@ void provider_contracts(const std::string& fake_certificate, const std::string& 
         FakeCloudflare fake(fake_certificate, fake_key);
         fake.push({201, ice_servers(good_urls)});
         auto config = config_for(fake, fake_certificate); config.ca_file.clear();
-#ifndef _WIN32
+#if !defined(EAWR_RELAY_TLS_MBEDTLS) || !EAWR_RELAY_TLS_MBEDTLS
         unsetenv("SSL_CERT_FILE");
 #endif
         code_is(cloudflare_generate(config, 600s, {}), "EAWR-NET-1556", "The default trust store refuses an unknown anchor");
         expect(fake.seen().empty(), "Nothing is sent over an unverified connection");
-#ifndef _WIN32
+#if !defined(EAWR_RELAY_TLS_MBEDTLS) || !EAWR_RELAY_TLS_MBEDTLS
         // OpenSSL's default verify paths honour SSL_CERT_FILE, which makes the system-store path testable.
         expect(setenv("SSL_CERT_FILE", fake_certificate.c_str(), 1) == 0, "Set SSL_CERT_FILE");
         const auto trusted = cloudflare_generate(config, 600s, {});
@@ -463,7 +463,15 @@ struct Diagnostics {
     }
     std::string all() { std::lock_guard lock(mutex); std::string text; for (const auto& l : lines) text += l + "\n"; return text; }
 };
+// #3738: the operator's activity lines. Shared, because the server writes its last counts while it is destroyed.
+struct Activity {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    std::string all() { std::lock_guard lock(mutex); std::string text; for (const auto& l : lines) text += l + "\n"; return text; }
+    bool has(const std::string& line) { std::lock_guard lock(mutex); return std::find(lines.begin(), lines.end(), line) != lines.end(); }
+};
 struct Fixture {
+    std::shared_ptr<Activity> activity{std::make_shared<Activity>()};
     std::unique_ptr<RelayServer> server;
     NetworkIntroductionOptions client;
     Diagnostics diagnostics;
@@ -480,6 +488,7 @@ struct Fixture {
         if (renewal_window.count() > 0) options.renewal_window = renewal_window;
         options.cloudflare_connect_address = "127.0.0.1"; options.cloudflare_port = fake.port(); options.cloudflare_ca_file = fake_certificate;
         options.diagnostics = [this](const eawr::core::Diagnostic& d) { diagnostics.add(d); };
+        options.activity = [log = activity](const std::string& line) { std::lock_guard lock(log->mutex); log->lines.push_back(line); };
         server = require(RelayServer::listen(std::move(options)));
         client.address = "127.0.0.1"; client.port = server->port(); client.certificate_name = "localhost";
         client.ca_file = certificate; client.timeout = 6s;
@@ -574,17 +583,22 @@ void pairing_contracts(const std::string& fake_certificate, const std::string& f
         {"EAWR-NET-1558", Reply{201, ice_servers("\"turns:h:5349?transport=tcp\""), {}, false}},
         {"EAWR-NET-1556", Reply{201, ice_servers(good_urls), 3s, false}}};
     for (const auto& scenario : failures) {
-        FakeCloudflare fake(fake_certificate, fake_key);
-        fake.push(scenario.second);
-        Fixture f(fake, fake_certificate, certificate, key, 30, 500ms);
-        auto pair = pair_up(f);
-        expect(!pair.host->turn_credentials() && !pair.guest->turn_credentials(), "A failed provider call pairs without relay candidates");
-        expect(pair.guest->rendezvous().remote_identity == "host-peer" && pair.host->rendezvous().remote_identity == "client-peer", "The rendezvous still completes");
-        until([&] { return f.diagnostics.has(scenario.first); }, "A typed warning is logged");
-        no_secret(f.diagnostics.all(), "Warnings never carry the key id or token");
-        expect(fake.count("/generate-ice-servers") == 1, "No retry storm after a failure");
-        std::this_thread::sleep_for(300ms);
-        expect(fake.count("/generate-ice-servers") == 1, "Still a single call");
+        std::shared_ptr<Activity> activity;
+        {
+            FakeCloudflare fake(fake_certificate, fake_key);
+            fake.push(scenario.second);
+            Fixture f(fake, fake_certificate, certificate, key, 30, 500ms);
+            activity = f.activity;
+            auto pair = pair_up(f);
+            expect(!pair.host->turn_credentials() && !pair.guest->turn_credentials(), "A failed provider call pairs without relay candidates");
+            expect(pair.guest->rendezvous().remote_identity == "host-peer" && pair.host->rendezvous().remote_identity == "client-peer", "The rendezvous still completes");
+            until([&] { return f.diagnostics.has(scenario.first); }, "A typed warning is logged");
+            no_secret(f.diagnostics.all(), "Warnings never carry the key id or token");
+            expect(fake.count("/generate-ice-servers") == 1, "No retry storm after a failure");
+            std::this_thread::sleep_for(300ms);
+            expect(fake.count("/generate-ice-servers") == 1, "Still a single call");
+        }
+        expect(activity->has("turn credentials issued=0 renewed=0 revoked=0 failed=1 (provider cloudflare)"), "A failed provider call is counted: " + activity->all());
     }
     {
         // Per-minute cap: the second pairing proceeds without relay candidates and without a call.
@@ -607,22 +621,34 @@ void renewal_contracts(const std::string& fake_certificate, const std::string& f
     fake.push({201, ice_servers(good_urls)});
     fake.push({201, ice_servers(good_urls, "renewed-user-01", "renewed-cred=")});
     fake.push({201, ice_servers(good_urls, "renewed-user-02", "guest-cred=")});
-    // A 4 s lease warns at its last 2 s; both peers then ask, and the service makes two provider calls.
-    Fixture f(fake, fake_certificate, certificate, key, 30, 2s, 4000ms, 10000ms, 3000ms);
-    auto pair = pair_up(f);
-    std::optional<GnsTurnCredentials> host, guest;
-    until([&] { if (!host) host = pair.host->take_refreshed_turn_credentials(); if (!guest) guest = pair.guest->take_refreshed_turn_credentials(); return host && guest; },
-        "Both peers receive the renewed credentials", 8s);
-    expect(host->username == "renewed-user-01" && host->password == "renewed-cred=" && host->uri == "turn:203.0.113.7:3478,turn:203.0.113.7:443",
-        "Renewed credentials come from the provider's second call");
-    expect(guest->username == "renewed-user-02" && guest->password == "guest-cred=" && host->lifetime == guest->lifetime && host->lifetime <= 70s && host->lifetime > 60s, "Each peer gets its own credential, sized to the new lease");
-    expect(fake.count("/generate-ice-servers") == 3, "Two provider calls per renewal, one per peer");
-    expect(fake.count("/revoke") == 0, "Renewal retains the pairing credential for the live allocation");
-    const auto lease = pair.host->lease();
-    expect(lease && lease->renewals == 1, "The endpoint counts the renewal");
-    no_secret(f.diagnostics.all(), "Renewal diagnostics carry no secrets");
-    pair.host.reset(); pair.guest.reset();
-    until([&] { return fake.count("/revoke") == 3; }, "Pairing and both renewed credentials are revoked at session end");
+    std::shared_ptr<Activity> activity;
+    {
+        // A 4 s lease warns at its last 2 s; both peers then ask, and the service makes two provider calls.
+        Fixture f(fake, fake_certificate, certificate, key, 30, 2s, 4000ms, 10000ms, 3000ms);
+        activity = f.activity;
+        auto pair = pair_up(f);
+        std::optional<GnsTurnCredentials> host, guest;
+        until([&] { if (!host) host = pair.host->take_refreshed_turn_credentials(); if (!guest) guest = pair.guest->take_refreshed_turn_credentials(); return host && guest; },
+            "Both peers receive the renewed credentials", 8s);
+        expect(host->username == "renewed-user-01" && host->password == "renewed-cred=" && host->uri == "turn:203.0.113.7:3478,turn:203.0.113.7:443",
+            "Renewed credentials come from the provider's second call");
+        expect(guest->username == "renewed-user-02" && guest->password == "guest-cred=" && host->lifetime == guest->lifetime && host->lifetime <= 70s && host->lifetime > 60s, "Each peer gets its own credential, sized to the new lease");
+        expect(fake.count("/generate-ice-servers") == 3, "Two provider calls per renewal, one per peer");
+        expect(fake.count("/revoke") == 0, "Renewal retains the pairing credential for the live allocation");
+        const auto lease = pair.host->lease();
+        expect(lease && lease->renewals == 1, "The endpoint counts the renewal");
+        no_secret(f.diagnostics.all(), "Renewal diagnostics carry no secrets");
+        pair.host.reset(); pair.guest.reset();
+        until([&] { return fake.count("/revoke") == 3; }, "Pairing and both renewed credentials are revoked at session end");
+        std::this_thread::sleep_for(500ms); // the last answer still has to reach the server's poll
+    }
+    // #3738: the operator's proof that Cloudflare made the credentials, on the last flush of the server.
+    expect(activity->has("turn credentials issued=1 renewed=2 revoked=3 failed=0 (provider cloudflare)"), "Issued, renewed and revoked credentials are counted: " + activity->all());
+    expect(activity->has("session 1 opened") && activity->has("session 1 paired") && activity->has("session 1 closed (client closed)"), "The session is followed from opening to its end");
+    const auto lines = activity->all();
+    no_secret(lines, "Activity lines carry no provider secrets");
+    for (const char* leaked : {"host-peer", "client-peer", "user0123456789", "renewed-user", "cred+/abc=", "-cred=", "203.0.113.7", "127.0.0.1"})
+        expect(lines.find(leaked) == std::string::npos, "Activity lines carry no identity, username, password or address");
 }
 
 // N-peer rooms (slice N3): one provider call per member, revoked as each seat ends; the member attaches without
@@ -653,6 +679,12 @@ void room_contracts(const std::string& fake_certificate, const std::string& fake
     host.reset();
     until([&] { return fake.count("/revoke") == 3; }, "Room end revokes every remaining member credential");
     until([&] { return !two->status() && !three->status(); }, "Members learn that the room ended");
+    for (const char* line : {"room 1 opened", "room 1 seat 0 attached", "room 1 seat 1 attached", "room 1 seat 2 attached", "room 1 seat 1 left",
+        "room 1 seat 0 lost", "room 1 closed (host or last member gone)"})
+        expect(f.activity->has(line), std::string("The activity log reports: ") + line + "\n" + f.activity->all());
+    const auto lines = f.activity->all();
+    for (const std::string& leaked : {publication.room, host_lobby.principal(), std::string("Cloud room"), std::string("guest-one"), std::string("room-user")})
+        expect(lines.find(leaked) == std::string::npos, "Room lines carry no room code, name, identity or username");
     no_secret(f.diagnostics.all(), "Room diagnostics carry no secrets");
 }
 void startup_contracts(const std::string& certificate, const std::string& key) {

@@ -71,7 +71,7 @@ struct Reader {
 
 std::optional<std::vector<std::uint8_t>> encode_description(const ModDescription& d) {
     if (!valid(d)) return std::nullopt;
-    std::vector<std::uint8_t> b{3, static_cast<std::uint8_t>(d.complete)};
+    std::vector<std::uint8_t> b{kDescriptionVersion, static_cast<std::uint8_t>(d.complete)};
     put_u32(b, static_cast<std::uint32_t>(d.entries.size()));
     for (const auto& e : d.entries) {
         b.push_back(static_cast<std::uint8_t>(e.kind)); put_string(b, e.key); put_string(b, e.name);
@@ -87,7 +87,7 @@ std::optional<std::vector<std::uint8_t>> encode_description(const ModDescription
 std::optional<ModDescription> decode_description(std::span<const std::uint8_t> bytes) {
     if (bytes.size() > kMaxDescriptionBytes) return std::nullopt;
     Reader r{bytes}; std::uint8_t version = 0, complete = 0; std::uint32_t count = 0;
-    if (!r.byte(version) || (version != 2 && version != 3) || !r.byte(complete) || complete > 1 || !r.u32(count) || count > kMaxDescriptionLayers) return std::nullopt;
+    if (!r.byte(version) || version < kOldestDescriptionVersion || version > kDescriptionVersion || !r.byte(complete) || complete > 1 || !r.u32(count) || count > kMaxDescriptionLayers) return std::nullopt;
     ModDescription d; d.complete = complete != 0; d.entries.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint8_t kind = 0, present = 0; DescriptionEntry e;
@@ -234,20 +234,20 @@ bool description_needs_confirmation(const ModDescription& saved, const ModDescri
                finding.kind == FindingKind::content_changed;
     });
 }
+std::string version_text(const std::string& version) { return version.empty() ? "(empty)" : version; }
 std::string describe_finding(const DescriptionFinding& f) {
     const auto& name = f.mod.name.empty() ? f.mod.key : f.mod.name;
     switch (f.kind) {
     case FindingKind::missing: return "Missing mod: " + name;
     case FindingKind::extra: return "Additional mod: " + name;
     case FindingKind::reordered: return "The common mods are in a different order.";
-    case FindingKind::version_changed: return name + " reports version " + f.current_detail + "; the save used " + f.saved_detail + ".";
+    case FindingKind::version_changed: return name + " reports version " + version_text(f.current_detail) + "; the save used " + version_text(f.saved_detail) + ".";
     case FindingKind::content_changed: return "The content checksum differs for mod: " + name;
     case FindingKind::checksum_unavailable: return "Could not compare the content checksum of mod: " + name;
     case FindingKind::unknown_identity: return "Could not compare the identity of mod: " + name;
     case FindingKind::unknown_version:
-        return name + ": " + (f.saved_detail.empty() && !f.current_detail.empty() ? "the save did not record a version"
-            : f.current_detail.empty() && !f.saved_detail.empty() ? "the installed mod reports no version" : "only one side reports a version")
-            + "; matched by id.";
+        // Exactly one side has a version and `mod` is the save's entry; a version that is present but empty still counts as one.
+        return name + ": " + (f.mod.version ? "the installed mod reports no version" : "the save did not record a version") + "; matched by id.";
     case FindingKind::incomplete: return "Mod details are incomplete.";
     }
     return {};

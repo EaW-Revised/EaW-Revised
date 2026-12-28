@@ -161,6 +161,8 @@ core::Result<Catalog> with_overrides(const Catalog& catalog, const std::span<con
     member_definitions.reserve(catalog.impl_->definitions.size());
     for (std::size_t index = 0; index < catalog.impl_->definitions.size(); ++index) {
         const auto replaced = overlay->replaced.find(index);
+        // The last edit can change the parent of a list from this or an earlier overlay.
+        if (replaced != overlay->replaced.end()) rebuild_behavior_lists(replaced->second);
         member_definitions.push_back(replaced == overlay->replaced.end()
             ? &catalog.impl_->definitions[index] : &replaced->second);
     }

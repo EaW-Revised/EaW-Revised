@@ -129,8 +129,8 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
         const auto stopped = apply_ability(holder, AbilityPayload{AbilityKind::hunt, AbilityAction::deactivate});
         if (!stopped) return core::Result<void>::failure(stopped.error());
         // WLK-04: an accepted Stop releases the holder's unspent target lock too.
-        if (const auto parent = staged.find(holder); parent != staged.end()) impl->end_lucky_shot(parent->second, command_tick);
-        if (holder != unit_id) impl->end_lucky_shot(live, command_tick);
+        if (const auto parent = staged.find(holder); parent != staged.end()) impl->end_lucky_shot(parent->second, command_tick, AbilityEndCause::new_order);
+        if (holder != unit_id) impl->end_lucky_shot(live, command_tick, AbilityEndCause::new_order);
     }
     // WSQ-59 (#741): a move given to one craft of a squadron changes nothing on the
     // craft (its order, targets and flight stay); only the cancellations below apply.
@@ -153,7 +153,8 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
             if (!holder.abilities) return;
             const auto* profile = impl->abilities.find(holder.state.type_id);
             const auto index = ability_slot(*profile, AbilityKind::hunt);
-            if (index) static_cast<void>(deactivate_ability(profile->abilities[*index], holder.abilities->slots[*index], command_tick));
+            if (index) static_cast<void>(deactivate_ability(profile->abilities[*index], holder.abilities->slots[*index],
+                command_tick, AbilityEndCause::new_order));
         };
         cancel_hunt(live);
         if (parent != staged.end()) cancel_hunt(parent->second);
@@ -162,8 +163,8 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
                 if (const auto holder = staged.find(member_id); holder != staged.end()) cancel_hunt(holder->second);
             }
         }
-        if (parent != staged.end()) impl->end_lucky_shot(parent->second, command_tick);
-        if (parent_id != unit_id) impl->end_lucky_shot(live, command_tick);
+        if (parent != staged.end()) impl->end_lucky_shot(parent->second, command_tick, AbilityEndCause::new_order);
+        if (parent_id != unit_id) impl->end_lucky_shot(live, command_tick, AbilityEndCause::new_order);
         auto* team = parent != staged.end() ? impl->ion_slot(parent->second) : nullptr;
         if (team != nullptr && team->active && minds.find(parent_id) != minds.end()) {
             const auto squadron = std::find_if(impl->squadrons.begin(), impl->squadrons.end(),
@@ -176,7 +177,9 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
                         craft.push_back(slot);
                     }
                 }
-                impl->finish_ion_shot(*team, craft, parent->second.state.type_id, command_tick);
+                impl->finish_ion_shot(*team, craft, parent->second.state.type_id, command_tick,
+                    AbilityEndCause::new_order);
+                owner.impacts_->events->push_back(ion_finished_event(parent->second.state, command_tick));
             }
         }
     }
@@ -297,6 +300,7 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
         }
         auto mapped = impl->approach_mapping(live, target, range, command_tick + 1, point);
         if (!mapped) return failed(mapped.error());
+        live.sighting->offset = {}; // OR-28: a new order has no place around the target yet, only the target itself
         if (auto planned = plan_approach(unit_id, live, mapped.value()); !planned) return failed(planned.error());
         return core::Result<void>::success();
     }

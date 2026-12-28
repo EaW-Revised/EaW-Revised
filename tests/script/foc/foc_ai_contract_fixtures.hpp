@@ -28,6 +28,8 @@ struct EngineContractAccess {
     static const PlayerAi& fixture_owner(const Engine& engine, tactical::PlayerId id = 2);
 
     static ThreatGrid& grid(Engine& engine);
+    // The barrier's producer index alone; what a turn needs before producer().
+    static void prepare_producers(Engine& engine);
     static void prepare_inputs(Engine& engine, const sim::PartitionExecutor& executor);
     static void prepare_pads(Engine& engine, const sim::PartitionExecutor& executor);
     static void request_open(Engine& engine, tactical::PlayerId player);
@@ -153,8 +155,11 @@ struct EngineContractAccess {
         const Goal& goal, const PlanDef& plan);
     static std::vector<authoritative::ScriptEvent> hazard_events(Engine& engine,
         authoritative::ScriptScheduler& scripts, std::uint64_t& sequence);
+    // One planning service of the player: the pump of every live plan (GS-01b).
+    static void pump_plans(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts);
     static void event_force(Engine& engine, authoritative::ScriptScheduler& scripts, std::vector<sim::EntityId> members);
     static std::vector<authoritative::ScriptEvent> run_events(Engine& engine);
+    static std::vector<authoritative::ScriptEvent> pending_events(const Engine& engine);
     static void seed(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts);
     static void service(Engine& engine, PlayerAi& player, std::int64_t frame);
     static PlayerAi& rejected_station_fixture(Engine& engine);
@@ -285,7 +290,7 @@ struct World {
 
 // This host has no tactical session or snapshot. It supplies a different goal
 // domain, target set and equation lookup while the shared engine owns the goals.
-class ModeWorld final : public ai::World {
+class ModeWorld : public ai::World {
 public:
     bool friendly_planet_fixture{};
     bool provide_account{};
@@ -351,6 +356,7 @@ void equations();
 void random_and_hash();
 void game_random_forms();
 void campaign_game_binding();
+void game_mode_binding();
 void plan_scan_is_charged();
 void capture_target_application();
 void forced_object_fog();
@@ -420,15 +426,19 @@ void stealth_blind_queries();
 void ai_ability_bound();
 void reinforcement_population_wait();
 void threat_grid();
+void most_defended_position();
+void threat_hardpoint_centre();
 void unit_ai_grid_admission();
 void shared_view_prepass();
 void shared_view_formation_join();
 void shared_input_prepasses();
 void threat_preparation();
+void threat_prepared_key_cap();
 void threat_unscoped_cache_equality();
 void threat_flat_storage();
 void plan_definition_paths();
 void mounted_ai_discovery();
+void network_match_mode_contract();
 void mode_selected_closure();
 void authored_goal_extension();
 void unit_concentration();
@@ -445,6 +455,7 @@ void taskforce_team_order();
 void plan_requires_production_sources();
 void optional_taskforce_startup();
 void hazard_plan_events();
+void refused_ability_plan_events();
 void squadron_target_in_range();
 void point_defence_stand_in();
 void corrupt_systems_stand_in();
@@ -464,6 +475,7 @@ void find_target_reach_contract();
 void reachable_target_contract();
 void retail_soft_error_contract();
 void script_error_thread_contract();
+void script_error_message_contract();
 void installed_galactic_freestore();
 void attack_positioning();
 void order_locks();
@@ -492,10 +504,20 @@ void native_object_script_ownership();
 void object_turn_cadence_pins();
 void order_block_ends();
 void order_block_wait();
+void neutral_ship_orders();
 void production_object_turns();
 void object_turn_wallet_contracts();
+void object_turn_tech_read_contracts();
 void object_script_contracts();
 void despawn_then_exit_contracts();
 void ai_difficulty_levels();
+void unprepared_producers();
+void service_cadence();
+void produce_force_tasks();
+void unit_damaged_signal();
+void deadly_enemy_choice();
+void good_against();
+void project_by_unit_range();
+void target_index();
 
 } // namespace foc_contract

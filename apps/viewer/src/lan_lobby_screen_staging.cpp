@@ -1,5 +1,6 @@
 #include "lan_lobby_screen_internal.hpp"
 #include "viewer_mounted_mods.hpp"
+#include "settings_store.hpp"
 
 #include "galactic_lobby_backend.hpp"
 #include "lobby_early_prepare.hpp"
@@ -16,9 +17,17 @@ void EawrLanLobby::fill_host_seats() {
         map = &resources_->maps[static_cast<std::size_t>(impl_->map_index)];
     if (!map || impl_->host_options.game_type != galactic_game_type) {
         // Reserve the largest loaded transport capacity; rows choose actual players.
-        for (const auto& candidate : resources_->maps) {
-            if (candidate.metadata.custom != impl_->custom_maps || !candidate.unavailable.empty()) continue;
-            if (!map || network_row_count(candidate) > network_row_count(*map)) map = &candidate;
+        const auto largest = [&](const bool custom) {
+            for (const auto& candidate : resources_->maps) {
+                if (candidate.metadata.custom != custom || !candidate.unavailable.empty()) continue;
+                if (!map || network_row_count(candidate) > network_row_count(*map)) map = &candidate;
+            }
+        };
+        largest(impl_->custom_maps);
+        // The map tab stays as the last room left it. If it lists no usable map, a new room opens on the other tab.
+        if (!map && page_ == Page::host_options) {
+            largest(!impl_->custom_maps);
+            if (map) impl_->custom_maps = !impl_->custom_maps;
         }
     }
     // Transport capacity is an upper bound. The staging rows choose actual players (LLB-18).
@@ -72,6 +81,13 @@ void EawrLanLobby::begin_hosting() {
         impl.host_password.clear(); impl.host_options.password.clear();
         show_failure(std::string(model::online_join_notice(model::OnlineJoinStatus::not_configured)));
         return;
+    }
+    if (impl.host_options.game_type != galactic_game_type) {
+        if (const auto refusal = model::skirmish_room_refusal(impl.human_owners.size()); !refusal.empty()) {
+            impl.host_password.clear(); impl.host_options.password.clear();
+            show_failure(std::string(refusal));
+            return;
+        }
     }
     // #5512: the campaign content loads on a worker thread. The Create button waits for it, so the UI thread keeps running.
     if (impl.host_options.game_type == galactic_game_type && !impl.galactic_backend && !(resources_ && resources_->content)) {
@@ -131,7 +147,7 @@ bool EawrLanLobby::publish_staging_selection() {
 void EawrLanLobby::configure_staging() {
     const auto content = resources_->content;
     std::vector<std::string> labels;
-    const auto profile = viewer_load_note_context(true).profile;
+    const auto profile = viewer_load_note_context().profile;
     if (const auto mods = mounted_mod_description()) for (std::size_t i = 0; i < mods->entries.size(); ++i) {
         const auto& entry = mods->entries[i];
         std::string label = entry.name.empty() ? profile.name : entry.name;
@@ -151,6 +167,7 @@ void EawrLanLobby::configure_staging() {
     match_->configure_map_resolver(resources_->resolve_map);
     const auto kept = std::make_shared<LobbyPreparation>();
     match_->keep_battle_preparation(kept);
+    match_->set_lobby_autofire(!local_manual_abilities()); // AB-45
     match_->configure_lobby(impl_->name, impl_->colour, resources_->maps,
         [content, kept, budget = skirmish_early_model_budget()](const skirmish::FixtureOptions& options)
             -> core::Result<sim::tactical::TacticalSetup> {
@@ -199,7 +216,6 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
     std::vector<std::string> ids;
     for (const BuiltGadget& gadget : dialog.gadgets) ids.push_back(gadget.id);
     state.dialog_rows = model::staging_row_count(ids);
-    impl.staging_dialog_rows = state.dialog_rows;
 
     if (auto* chat = EAWR_CONTROL(EawrUiEdit, "IDC_LAN_CHAT_EDIT")) {
         chat->set_max_length(static_cast<int>(model::lan_chat_max));
@@ -260,7 +276,8 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
         gadget.control->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(text(gadget.id)));
     }
     if (auto* load = EAWR_CONTROL(EawrUiButton, "IDC_LOAD_GAME")) {
-        load->set_visible(host);
+        // The host's Accept. A joiner accepts with the start button, and a campaign host's Start is its acceptance (#8887).
+        load->set_visible(host && !net::lobby_ready_rules(match_->galactic_room() ? net::LobbyGameMode::galactic : net::LobbyGameMode::skirmish).host_always_ready);
         load->set_text(resolved(resources.text, "TEXT_BUTTON_ACCEPT"));
         load->set_disabled(true);
     }
@@ -440,6 +457,7 @@ void EawrLanLobby::fill_map_list() {
 void EawrLanLobby::leave_staging() {
     impl_->deferred_mod_review.reset();
     impl_->host_mod_refresh_due = false;
+    impl_->host_mod_refresh_late = false;
     impl_->host_mod_notice.clear();
     ++impl_->checkpoint_request;
     impl_->checkpoint_store.reset();

@@ -28,12 +28,14 @@ class GalacticBackdropRoutes(unittest.TestCase):
         legacy = self.plan.index("find_legacy_selector(")
         self.assertLess(sky, legacy)
         branch = self.plan[sky:legacy]
+        # The galaxy keeps the plain unlit program, also for a surface that names a CloudTexture.
         self.assertIn("skydome_sky_shader", branch)
+        self.assertNotIn("bind_skydome", self.scene)
         self.assertIn('"eawr_diffuse"', branch)
         self.assertIn('declared.emplace_back("BaseTexture", surface.base_texture)', branch)
 
     def test_additive_emissive_uses_the_additive_adapter_and_stays_labelled(self):
-        self.assertRegex(self.plan, r'ieq\(surface\.shader, "MeshAdditiveEmissive\.fx"\)[^;]*"MeshAdditive\.fx"')
+        self.assertRegex(self.plan, r'assets::same_effect\(surface\.shader, "MeshAdditiveEmissive\.fx"\)[^;]*"MeshAdditive\.fx"')
         self.assertIn("Approximated, unverified", self.plan)
         self.assertIn("WGP-02a", self.plan)
 
@@ -55,6 +57,26 @@ class GalacticBackdropRoutes(unittest.TestCase):
         self.assertIn('#include "sky_dome_shader.hpp"', internal)
         self.assertNotIn("constexpr std::string_view skydome_sky_shader", internal)
         self.assertIn('#include "../sky_dome_shader.hpp"', self.scene)
+        self.assertIn("bind_skydome(material, surface)", text("space_environment_surfaces.cpp"))
+
+    def test_the_cloud_sky_follows_the_compiled_effect(self):
+        shared = text("sky_dome_shader.hpp")
+        plain, cloud = shared.split("skydome_cloud_shader = ", 1)
+        # A sky without a CloudTexture keeps its unlit program: no light, clock or second layer reaches it.
+        for name in ("eawr_sph_", "eawr_light_", "eawr_effect_time", "COLOR"):
+            self.assertNotIn(name, plain[plain.index("R\"GODOT("):plain.index(")GODOT\"")])
+        self.assertIn("-normalize(mat3(MODEL_MATRIX) * NORMAL)", cloud)
+        # SKD-02: sun and ambient reach the sky, the two fill lights do not.
+        self.assertIn("vec3 irradiance = eawr_light_ambient + vec3(", cloud)
+        for channel in "rgb":
+            self.assertIn(f"dot(facing, eawr_sph_{channel} * facing) - dot(facing, eawr_sph_fill_{channel} * facing)", cloud)
+        self.assertIn("clamp(irradiance * COLOR.rgb + Emissive.rgb, 0.0, 1.0) : vec3(0.5)", cloud)
+        self.assertIn("vec2(UV.x + eawr_effect_time * CloudScrollRate, UV.y) * CloudScale", cloud)
+        self.assertIn("cloud.a * eawr_cloud_weight", cloud)
+        self.assertIn("clamp(2.0 * layers * eawr_tint, 0.0, 1.0)", cloud)
+
+    def test_a_missing_cloud_file_keeps_the_sky(self):
+        self.assertIn("is_skydome_cloud(surface, binding)", text("space_environment_surfaces.cpp"))
 
 
 if __name__ == "__main__":

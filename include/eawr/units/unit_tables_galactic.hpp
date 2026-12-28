@@ -88,7 +88,8 @@ struct Production final {
     std::vector<BattlefieldBonus> battlefield_bonuses;
     std::vector<RetreatPrevention> retreat_prevention; // WRP-01: automatic tactical bearer sources
     std::vector<AbilityEnable> ability_enables; // WRB-05
-    // WSL-38: the space-active Garrison_Upgrade_Ability rows, in authored order; names may repeat.
+    bool weatherproof{}; // WLEN-21: a held land upgrade with a Ground_Automatic Weatherproof_Ability
+    // WSL-49: the space-active Garrison_Upgrade_Ability rows, in authored order; names may repeat.
     struct GarrisonUpgrade final {
         std::vector<std::string> units;
         bool all_allies{};

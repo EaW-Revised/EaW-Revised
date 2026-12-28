@@ -67,6 +67,9 @@ using AutoResolveTimeProvider = std::function<core::Result<sim::math::Fixed>(con
     std::span<const sim::galactic::CensusObject> originals = {}, AutoResolveTimeProvider time = {},
     std::pair<GameSession::AutoResolveStateWriter, GameSession::AutoResolveStateReader>* checkpoint = nullptr,
     std::shared_ptr<const AutoResolverInputs> prepared = {});
+// ControlOutcomeApplication: the stock `AutoResolveOutcomeServices::control` service. It reads only the live snapshot and
+// the application, so it needs no resolver inputs.
+[[nodiscard]] core::Result<void> apply_auto_resolve_control_return(sim::galactic::GalacticSession&, const AutoResolveOutcomeApplication&);
 [[nodiscard]] core::Result<AutoResolveRoster> collect_live_auto_resolve_roster(
     const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const CampaignSetupPlan&,
     const units::GalacticTypeTable&, std::span<const sim::galactic::CensusObject> originals = {});

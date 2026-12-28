@@ -26,12 +26,13 @@ public:
     static void replace_order(LiveUnit& live, const CommandPayload& payload, std::uint64_t tick);
     core::Result<void> land_combat(std::vector<LiveUnit>& live,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts,
-        const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
+        const std::vector<LandObjectCommand>& object_commands, std::vector<EntityId>& unloaded,
         std::vector<Event>& events, std::vector<CombatEvent>& combat_events, std::span<const EntityId> flares);
     // LC-91: one V-19 flash per weapon_fired event, from the combat view of this tick (session_land_combat.cpp).
     core::Result<void> land_fire_flashes(const SensorField& sensing, const std::vector<CombatEvent>& combat_events,
         std::vector<FogFlash>& flashes) const;
     core::Result<void> land_victory_census(const std::vector<LiveUnit>& live);
+    void land_track_owner_changes(); // after the census: the ability transfers of this tick, for the old owners' tests
     // G-04/G-09: the late pad commit has narrower authority than combat.
     struct LandPadRemovals {
         std::vector<EntityId> roots; // ascending static ids
@@ -114,11 +115,44 @@ private:
         std::map<EntityId, std::pair<std::size_t, EntityId>>& acquired, detail::MapStage<SquadronState>& minds,
         const detail::CombatWorld& view, std::vector<std::optional<detail::CombatStep>>& combat_steps,
         std::vector<std::optional<core::Diagnostic>>& combat_errors);
-    void scan_member_targets_partition(const std::size_t& partition, std::vector<std::size_t>& scan_indices,
-        const std::map<EntityId, EntityId>& craft_squadron, std::vector<LiveUnit>& moving,
-        const std::map<EntityId, ArrivalState>& arrivals, std::map<EntityId, SquadronFrame>& squadron_frames,
-        detail::MapStage<SquadronState>& minds, auto& scans, const detail::CombatWorld& view,
-        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records);
+    // What a squadron's craft search with: the team's part, read once when the searches fall due.
+    struct TeamSearch {
+        bool enabled{};       // the team scans this frame
+        bool player_attack{}; // WSQ-41/47: the craft take the team's ordered target
+        bool approach{};
+        EntityId target{};
+        std::uint32_t target_hardpoint{no_hardpoint};
+        EntityId destination{}; // the formation's attack target
+        detail::FormationAttackContext formation;
+        math::Fixed divert{};
+        math::Vec3 anchor{};
+    };
+    struct MemberSearch {
+        bool present{};
+        bool searched{}; // `scanned` answers `team` and `before`
+        // The craft's own fields a share writes.
+        struct PriorTarget {
+            EntityId attack_target{};
+            bool direct{};
+            std::uint32_t attack_hardpoint{no_hardpoint};
+        } before;
+        TeamSearch team;
+        CombatState scanned;
+        void due(const TeamSearch& inputs, const CombatState& own) {
+            before = {own.attack_target, own.direct, own.attack_hardpoint};
+            team = inputs;
+            searched = false;
+        }
+        [[nodiscard]] bool stale(const CombatState& own, const EntityId destination) const {
+            return own.attack_target != before.attack_target || own.direct != before.direct
+                || own.attack_hardpoint != before.attack_hardpoint || team.destination != destination;
+        }
+    };
+    [[nodiscard]] TeamSearch team_search(EntityId id, const SquadronFrame& frame, const SquadronState& state,
+        const std::vector<LiveUnit>& moving, const detail::CombatWorld& view,
+        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) const;
+    static void search_member_target(const detail::CombatWorld& view, const detail::CombatUnit& craft,
+        const CombatState& own, MemberSearch& search);
     core::Result<void> refresh_target_inputs(std::vector<LiveUnit>& moving,
         const std::map<EntityId, EntityId>& craft_squadron);
     core::Result<void> retry_buzz_targets(std::vector<LiveUnit>& moving, detail::MapStage<SquadronState>& minds,
@@ -145,7 +179,7 @@ private:
         const UnitStage::iterator& target, const Projectile& projectile,
         std::optional<detail::ProjectileStep>& flight, std::vector<Projectile>& launched,
         std::vector<CombatEvent>& combat_events, std::uint32_t& hardpoint, auto& deliver_blast,
-        std::size_t& flight_index);
+        std::size_t& flight_index, const Hit& hit);
     core::Result<void> apply_direct_impact(const UnitStage::iterator& target,
         const DamageRules* const& damage_rules, const DurabilityProfile& profile, const Projectile& projectile,
         Hit& hit, std::uint32_t& hardpoint, std::optional<detail::ProjectileStep>& flight,
@@ -178,7 +212,7 @@ private:
     struct CommandOrders;
     struct CommandHandlers;
     struct PlanLanes;
-    core::Result<void> land_object_commands(const std::vector<PlayerCommand>& object_commands);
+    core::Result<void> land_object_commands(const std::vector<LandObjectCommand>& object_commands);
     // WLEN-57: these grants live only until the reinforcement phase of this tick.
     struct LandReward {
         PlayerId owner;
@@ -210,6 +244,7 @@ private:
     [[nodiscard]] std::span<const Player> current_players(std::vector<Player>& scratch) const;
     void victory_unit_test(PlayerId owner, EntityId unit);
     void victory_leader_test(PlayerId owner, EntityId unit, TswDeferredKind kind);
+    void victory_obliteration_test(PlayerId winner);
     core::Result<void> tsw_command(const PlayerCommand& command, const TacticalSuperweaponPayload& payload, PlayerId issuer);
     core::Result<void> systems();
     void service_asteroid_contact(LiveUnit& unit, std::size_t& index, const std::size_t& partition,
@@ -457,6 +492,11 @@ private:
     std::vector<std::pair<PlayerId, math::Fixed>> object_turn_debits_; // SOS-T1: charged after this tick's commands
     std::vector<EntityId> created_static_defences_; // creation notifications within this frame
     std::vector<Event> manual_feedback_;
+    // WAB-34, AB-65: the ion shot of a team container ended.
+    [[nodiscard]] static Event ion_finished_event(const UnitState& container, const std::uint64_t tick) {
+        return Event{tick, EventKind::ability_finished, container.owner,
+            static_cast<std::uint64_t>(AbilityKind::ion_cannon_shot), container.entity_id};
+    }
     struct Metrics {
         std::optional<std::uint64_t> initial_emplacements;
     };
@@ -488,6 +528,7 @@ private:
         std::optional<detail::MapStage<CraftState>> crafts;
         std::optional<std::map<EntityId, ArrivalState>> arrivals;
         std::map<EntityId, DepartureState> departures;
+        std::map<EntityId, std::uint64_t> sensor_jams;
         std::optional<std::vector<EntityId>> unloaded;
         std::optional<std::vector<PlayerEconomy>> ledgers;
         std::optional<detail::MapStage<RespawnBatch>> respawns;
@@ -526,6 +567,8 @@ private:
         std::vector<std::vector<EntityId>> combat_mod_recipients; // aligned with flights; detonating shots only
         std::optional<const DamageRules*> damage_rules;
         std::optional<std::vector<std::optional<detail::ProjectileStep>>> flights;
+        // No initializer: Clang 18 then cannot emplace() the nested struct; emplace() value-initializes it to false.
+        bool path_diagnostics; // a flight carries a message (RFL-09)
         std::optional<std::uint64_t> projectile_candidates;
         std::optional<std::uint64_t> projectile_exact_tests;
         std::optional<std::vector<std::optional<detail::BlastStep>>> blasts;
@@ -566,6 +609,7 @@ private:
             std::optional<core::Diagnostic> error;
         };
         std::vector<Search> searches;
+        std::optional<std::uint32_t> searched_layers; // SAE-10: the layers the searches prepared, when the tick tracks ships
         std::optional<std::vector<core::Diagnostic>> diagnostics;
         std::optional<std::map<CommandKey, PlayerCommand>::iterator> due_end;
     };
@@ -589,6 +633,7 @@ private:
         std::optional<std::vector<Squadron>> squadrons;
         std::optional<detail::MapStage<SpawnerState>> spawners;
         std::optional<std::vector<Impl::FreeGarrisonState>> free_garrisons;
+        std::vector<std::pair<EntityId, EntityId>> launched; // #10110: object and its carrier, for Impl::launch_carriers
     };
     std::optional<Fighters> fighters_;
     struct Bonuses {

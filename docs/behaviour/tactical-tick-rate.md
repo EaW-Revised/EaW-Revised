@@ -34,6 +34,7 @@
 | TC-02 | The 10 s squadron delay in the M2 lock (SK-23) | 300 ticks |
 | TC-03 | The half-second opportunity rescan in [space targeting](space-targeting.md) R-04 | truncation of 30 × 0.5 = 15 frames, so a scan needs 16 elapsed frames (case C-05) |
 | TC-04 | `tests/replay/fixtures/tactical-v2-mutated-tick-rate.eawr-replay`, a replay-v2 header with a 1/60 tick | rejected with `EAWR-SIM-0302` |
+| TC-05 | 0.2 s, 0.4 s, 0.7 s and 2.1 s truncated (abilities AB-04, ion stun IS-01); 1.05 s and 2.05 s rounded (TR-04) | binary32 products: 6, 12, 21 and 62 frames; 31 and 62 frames. TR-04's evidence covers the rounding helper only; that the truncating conversions also take a binary32 product is an **inference** |
 
 ## Unknowns
 

@@ -66,13 +66,17 @@ class AttachedFixtureContract(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
                      "set EAWR_GODOT_VIEWER_RUNTIME_TEST for graphical MapMode checks")
 class AttachedGraphicalContract(unittest.TestCase):
-    def run_map(self, root, report, *args):
+    # Explicit controls: every effect asks for the whole budget, so the first one is admitted and the last one is refused.
+    # Without them a land map gives each effect what its own data needs: the mesh cases below, LandBudgetGraphicalContract.
+    ONE_EFFECT = ("--eawr-map-particle-capacity", "256", "--eawr-map-attached-capacity", "256")
+
+    def run_map(self, root, report, *args, budget=ONE_EFFECT):
         executable = os.environ["EAWR_GODOT_EXECUTABLE"]
         completed = subprocess.run(
             [executable, "--path", str(ROOT / "apps/viewer/project"), "--",
              "--eawr-map", fixture.MAP_LOGICAL_PATH,
              "--eawr-game-root", str(root), "--eawr-report", str(report),
-             "--eawr-populate", "--eawr-map-particle-capacity", "256", *args],
+             "--eawr-populate", *budget, *args],
             cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=120, check=False)
         self.assertTrue(report.is_file(), completed.stdout)
@@ -181,16 +185,21 @@ class AttachedGraphicalContract(unittest.TestCase):
             self.assertEqual(particles["fog_consumers_at_capture"], 1)
             self.assertTrue(particles["evidence_verified"])
 
-    def test_missing_selection_fails_closed(self):
+    def test_undamaged_object_shows_its_intact_effects(self):
+        """#12343, WBS-05: without a selection the map's objects run the effects of the state and detail they are drawn in."""
         with tempfile.TemporaryDirectory(prefix="eawr-map-attached-selector-") as temporary:
             directory = pathlib.Path(temporary)
             root = fixture.write_fixture_root(directory)
-            result = self.run_map(root, directory / "missing.json")
+            result = self.run_map(root, directory / "intact.json")
             records = result["map_attached_effects"]["records"]
-            self.assertEqual(records[0]["cause"], "missing_alt_selection")
-            self.assertEqual(records[1]["cause"], "missing_alt_selection")
-            self.assertEqual(records[2]["cause"], "missing_alt_selection")
+            # The fixture names detail levels 0 and 1; full mesh detail draws the highest.
+            self.assertEqual([entry["cause"] for entry in records[:3]], ["lod_mismatch", "alt_mismatch", "none"])
+            self.assertEqual(records[2]["runtime_status"], "drawn")
+            self.assertGreater(records[2]["changed_pixels"], 0)
             self.assertEqual(records[0]["runtime_status"], "not_spawned")
+            damaged = self.run_map(root, directory / "damaged.json", "--eawr-map-effect-alt", "1", "--eawr-map-effect-lod", "0")
+            self.assertEqual([entry["cause"] for entry in damaged["map_attached_effects"]["records"][:3]],
+                             ["alt_mismatch", "none", "alt_mismatch"])
 
     def test_fog_registration_returns_to_baseline(self):
         from test_map_fog import write_grid
@@ -218,8 +227,8 @@ class AttachedGraphicalContract(unittest.TestCase):
             directory = pathlib.Path(temporary)
             root = fixture.write_fixture_root(directory, mesh_effect=True)
             selected = ("--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0")
-            first = self.run_map(root, directory / "first.json", *selected)
-            repeat = self.run_map(root, directory / "repeat.json", *selected)
+            first = self.run_map(root, directory / "first.json", *selected, budget=())
+            repeat = self.run_map(root, directory / "repeat.json", *selected, budget=())
             attached = first["map_attached_effects"]["records"][0]
             self.assertEqual(attached["runtime_status"], "drawn")
             self.assertGreater(attached["changed_pixels"], 0)
@@ -233,7 +242,7 @@ class AttachedGraphicalContract(unittest.TestCase):
             directory = pathlib.Path(temporary)
             root = fixture.write_fixture_root(directory, mesh_effect=True, host_mesh=False)
             result = self.run_map(root, directory / "skipped.json",
-                                  "--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0")
+                                  "--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0", budget=())
             placement = result["map_particles"]["placements"][0]
             self.assertEqual(placement["status"], "skipped")
             self.assertEqual(len(placement["causes"]), 3)
@@ -247,7 +256,7 @@ class AttachedGraphicalContract(unittest.TestCase):
             directory = pathlib.Path(temporary)
             root = fixture.write_fixture_root(directory, mixed_effect=True, host_mesh=False)
             result = self.run_map(root, directory / "mixed.json",
-                                  "--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0")
+                                  "--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0", budget=())
             placement = result["map_particles"]["placements"][0]
             self.assertEqual(placement["status"], "drawn")
             self.assertGreater(placement["changed_pixels"], 0)
@@ -255,6 +264,94 @@ class AttachedGraphicalContract(unittest.TestCase):
             self.assertTrue(all("skipped: mesh binding" in cause for cause in placement["causes"]))
             self.assertEqual(len(placement["emitters"]), 1)
             self.assertEqual(result["map_particles"]["live_rids_after_release"], 0)
+
+
+@unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),
+                     "set EAWR_GODOT_VIEWER_RUNTIME_TEST for graphical MapMode checks")
+class LandBudgetGraphicalContract(unittest.TestCase):
+    """#12302: a land map reserves what its effects need, has no fixed total and never loses a point silently."""
+
+    # The host's first and last proxy are admitted; the other four are hidden, mismatched or unresolved.
+    POINTS_PER_HOST = 2
+
+    def launch(self, root, report, *args):
+        completed = subprocess.run(
+            [os.environ["EAWR_GODOT_EXECUTABLE"], "--path", str(ROOT / "apps/viewer/project"), "--",
+             "--eawr-map", fixture.MAP_LOGICAL_PATH, "--eawr-game-root", str(root), "--eawr-report", str(report),
+             "--eawr-populate", "--eawr-map-effect-alt", "0", "--eawr-map-effect-lod", "0", *args],
+            cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
+        self.assertTrue(report.is_file(), completed.stdout)
+        return completed.returncode, json.loads(report.read_text(encoding="utf-8")), completed.stdout
+
+    def notes(self, output):
+        return [line for line in output.splitlines() if "EAWR-LOAD-1242" in line]
+
+    def test_map_past_the_former_total_is_drawn_whole(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-land-budget-") as temporary:
+            directory = pathlib.Path(temporary)
+            hosts = tuple((fixture.HOST_NAME, (x, y, 0.0)) for y in (120.0, 340.0) for x in (120.0, 310.0, 500.0))
+            root = fixture.write_fixture_root(directory, effect_rate=200, hosts=hosts)
+            code, result, output = self.launch(root, directory / "whole.json")
+            self.assertEqual(code, 0, result.get("failure") or output)
+            plan = result["map_attached_effects"]
+            admitted = [entry for entry in plan["records"] if entry["status"] == "admitted"]
+            self.assertEqual(len(admitted), len(hosts) * self.POINTS_PER_HOST)
+            self.assertNotIn("capacity_exhausted", {entry["cause"] for entry in plan["records"]})
+            self.assertGreater(plan["allocated_capacity"], 8192)
+            particles = result["map_particles"]
+            self.assertEqual(particles["allocated_capacity"], plan["allocated_capacity"])
+            self.assertGreaterEqual(particles["total_capacity"], particles["allocated_capacity"])
+            for placement in particles["placements"]:
+                self.assertEqual(placement["status"], "drawn", placement)
+                # 200 births a second that live 4 s.
+                self.assertGreaterEqual(placement["capacity"], 800)
+                self.assertLess(placement["capacity"], 820)
+            self.assertEqual(self.notes(output), [])
+
+    def test_small_effects_reserve_their_need_only(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-land-need-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(directory, effect_rate=1)
+            code, result, output = self.launch(root, directory / "small.json", "--eawr-map-particle-frames", "90",
+                                               "--eawr-map-timed-frames", "120")
+            self.assertEqual(code, 0, result.get("failure") or output)
+            placements = result["map_particles"]["placements"]
+            self.assertEqual(len(placements), self.POINTS_PER_HOST)
+            for placement in placements:
+                self.assertGreater(placement["particles"], 0)
+                self.assertLess(placement["capacity"], 16)
+
+    def test_refused_points_are_reported(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-land-refused-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(directory)
+            code, result, output = self.launch(root, directory / "refused.json", "--eawr-map-particle-capacity", "256",
+                                               "--eawr-map-attached-capacity", "256")
+            self.assertEqual(code, 0, result.get("failure") or output)
+            notes = self.notes(output)
+            self.assertEqual(len(notes), 1, output)
+            self.assertIn("[warning]", notes[0])
+            self.assertIn("tag=particle-budget", notes[0])
+            self.assertIn("1 effect point of the map: not drawn", notes[0])
+            self.assertIn("(eawr_attached_capacity)", notes[0])
+
+    def test_effect_behind_scenery_needs_a_visible_twin(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-land-hidden-") as temporary:
+            directory = pathlib.Path(temporary)
+            buried = (fixture.BURIED_HOST_NAME, (440.0, 330.0, 0.0))
+            root = fixture.write_fixture_root(directory / "both", hosts=((fixture.HOST_NAME, fixture.HOST_POSITION), buried))
+            code, result, output = self.launch(root, directory / "both.json")
+            self.assertEqual(code, 0, result.get("failure") or output)
+            particles = result["map_particles"]
+            self.assertTrue(particles["evidence_verified"])
+            self.assertEqual(particles["hidden_placements_at_capture"], self.POINTS_PER_HOST)
+            hidden = [entry for entry in particles["placements"] if entry["changed_pixels"] == 0]
+            self.assertEqual({entry["record_ordinal"] for entry in hidden}, {1})
+            # The same hidden effect without a visible one proves nothing, so the run still fails.
+            root = fixture.write_fixture_root(directory / "alone", hosts=(buried,))
+            code, result, _ = self.launch(root, directory / "alone.json")
+            self.assertNotEqual(code, 0)
+            self.assertIn("changed no pixels in its projected bounds", result["failure"])
 
 
 @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"),

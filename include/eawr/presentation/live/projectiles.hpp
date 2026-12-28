@@ -3,6 +3,7 @@
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/damage.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,8 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 // Presentation of a live tactical session's projectiles beyond the laser batches (#456,
@@ -18,6 +21,67 @@
 // a target type's hit particles. It reads immutable snapshots and events only and never writes
 // sim state; no draw here touches the simulation's random streams.
 namespace eawr::presentation::live {
+
+// BP-01: the tag value a battle's projectiles and effect objects take their model from. Each battle reads
+// its own tag and never the other one: an object without it has no model there.
+[[nodiscard]] constexpr std::string_view battle_model_name(const std::string_view land_model,
+                                                           const std::string_view space_model, const bool land) noexcept {
+    return land ? land_model : space_model;
+}
+
+// What the presentation keeps per flight, one contiguous row each in ascending flight ID, with the part of std::map's
+// surface its users need. Every frame walks all rows, and a new flight has the highest ID so far, so it is appended.
+// A row moves when one before it comes or goes: no pointer or iterator survives try_emplace, emplace or retain.
+template <class State>
+class FlightTable final {
+public:
+    using value_type = std::pair<std::uint64_t, State>;
+    using iterator = typename std::vector<value_type>::iterator;
+    using const_iterator = typename std::vector<value_type>::const_iterator;
+
+    [[nodiscard]] iterator begin() noexcept { return rows_.begin(); }
+    [[nodiscard]] iterator end() noexcept { return rows_.end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return rows_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return rows_.end(); }
+    [[nodiscard]] const_iterator cbegin() const noexcept { return rows_.cbegin(); }
+    [[nodiscard]] const_iterator cend() const noexcept { return rows_.cend(); }
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+    [[nodiscard]] iterator find(const std::uint64_t id) noexcept {
+        const auto at = lower_bound(id);
+        return at != rows_.end() && at->first == id ? at : rows_.end();
+    }
+    [[nodiscard]] const_iterator find(const std::uint64_t id) const noexcept {
+        return const_cast<FlightTable*>(this)->find(id);
+    }
+    // `next` is the first row past `id`, as a walk in ID order meets it; `id` has no row yet.
+    iterator try_emplace(const const_iterator next, const std::uint64_t id) { return rows_.emplace(next, id, State{}); }
+    // Keeps the row `id` already has.
+    void emplace(const std::uint64_t id, State state) {
+        const auto at = lower_bound(id);
+        if (at == rows_.end() || at->first != id) rows_.emplace(at, id, std::move(state));
+    }
+    // Drops every row whose flight is not among `flights` (ascending); the others keep their record.
+    void retain(const std::span<const sim::tactical::Projectile> flights) {
+        auto flight = flights.begin();
+        std::erase_if(rows_, [&](const value_type& row) {
+            while (flight != flights.end() && flight->id < row.first) ++flight;
+            return flight == flights.end() || flight->id != row.first;
+        });
+    }
+
+private:
+    [[nodiscard]] iterator lower_bound(const std::uint64_t id) noexcept {
+        return std::lower_bound(rows_.begin(), rows_.end(), id,
+            [](const value_type& row, const std::uint64_t key) { return row.first < key; });
+    }
+    std::vector<value_type> rows_;
+};
+
+template <class State>
+void retain_flying_projectiles(FlightTable<State>& cache, const std::span<const sim::tactical::Projectile> flights) {
+    cache.retain(flights);
+}
 
 // Both the live caches and the snapshot are in ascending flight-ID order. Retire
 // absent flights in one walk without replacing the state of surviving flights.
@@ -32,11 +96,38 @@ void retain_flying_projectiles(std::map<std::uint64_t, State>& cache,
     }
 }
 
+// The flights and what each looks like change with the tick, not with the frame. When a pass over one snapshot pair
+// found every flight either hidden or posed as a model, and no hidden one that would draw anything else, later frames
+// of that pair have nothing to add as long as the same flights are posed: a hidden flight that appears then can only
+// appear as a model, which changes the posed list. It holds identities only and never reads the snapshots.
+class SettledFlights final {
+public:
+    struct Pass final {
+        std::uint64_t previous_tick{}, latest_tick{};
+        const void* flights{};       // the newer snapshot's flight storage: a restarted session can reach the same ticks again
+        std::size_t count{};
+        std::optional<std::uint64_t> noted_through{};  // ability shots noted so far can change an unkeyed flight's look
+        bool operator==(const Pass&) const = default;
+    };
+    void settle(const Pass& pass, const std::span<const std::uint64_t> posed) {
+        posed_.assign(posed.begin(), posed.end());
+        pass_ = pass;
+    }
+    void clear() noexcept { pass_.reset(); }
+    [[nodiscard]] bool holds(const Pass& pass, const std::span<const std::uint64_t> posed) const {
+        return pass_ && *pass_ == pass && std::ranges::equal(posed_, posed);
+    }
+
+private:
+    std::optional<Pass> pass_;
+    std::vector<std::uint64_t> posed_;
+};
+
 // Snapshots and the retained flight records ascend by ID. Fill gaps in the
 // previous snapshot for terminal events, then always observe the new snapshot.
-// The callback may update a record but must not remove entries from the map.
-template <class State, class Observe>
-void observe_flying_projectiles(std::map<std::uint64_t, State>& cache,
+// The callback may update a record but must not remove entries from the cache (a FlightTable or a map).
+template <class Cache, class Observe>
+void observe_flying_projectiles(Cache& cache,
                                 std::span<const sim::tactical::Projectile> previous,
                                 std::span<const sim::tactical::Projectile> latest,
                                 const Observe& observe) {
@@ -70,10 +161,27 @@ struct ProjectilePose {
     double pitch_degrees{};
 };
 
-// BP-61: a projectile's facing. A homing projectile carries its own (MS-02 to MS-05); any other
+// BP-61: a projectile's facing. A homing projectile (MS-02 to MS-05) and a stuck grenade (WPJ-44) carry their own; any other
 // flies along its step, so its facing is the step's heading and negated elevation. Nullopt for
 // a non-homing projectile with no step.
 [[nodiscard]] std::optional<std::array<double, 2>> projectile_facing(const sim::tactical::Projectile& projectile) noexcept;
+
+// Whether projectile_facing() has an answer.
+[[nodiscard]] inline bool projectile_faces(const sim::tactical::Projectile& projectile) noexcept {
+    return projectile.homing || projectile.step.x.raw() != 0 || projectile.step.y.raw() != 0 || projectile.step.z.raw() != 0;
+}
+
+// Whether `latest` faces the way its step points all along the way from `before` (null when it is new): a straight shot
+// that did not turn. Its facing then depends on the step alone, whatever the frame.
+[[nodiscard]] inline bool projectile_holds_course(const sim::tactical::Projectile* before,
+                                                  const sim::tactical::Projectile& latest) noexcept {
+    return !latest.homing && (before == nullptr || (!before->homing && before->step == latest.step));
+}
+
+// The position part of interpolate_projectile().
+[[nodiscard]] std::array<double, 3> interpolate_projectile_position(const sim::tactical::Projectile* before,
+                                                                    const sim::tactical::Projectile& latest,
+                                                                    double alpha) noexcept;
 
 // BP-61: the pose `alpha` (clamped to [0, 1]) of the way from `before` (the same projectile a
 // tick earlier, or null when it is new) to `latest`: the position straight between, the yaw the

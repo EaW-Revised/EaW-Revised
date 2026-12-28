@@ -1,5 +1,6 @@
 #include "viewer_host_internal.hpp"
 #include "render_profile_viewport.hpp"
+#include "eawr/vfs/patches.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace viewer_host_detail {
@@ -10,6 +11,16 @@ namespace viewer_host_detail {
     return eawr::viewer::camera_input::json_string_literal(value);
 }
 
+} // namespace
+
+namespace {
+// The submod features that do not fit the installed mods, for the launcher's "start without" question. By id: another submod may
+// have a feature of the same name that fits.
+std::string unfit_patches_json() {
+    std::string names;
+    for (const auto& feature : vfs::refused_patch_features()) names += (names.empty() ? "" : ", ") + json(feature.id());
+    return names.empty() ? std::string() : "  \"unfit_patches\": [" + names + "],\n";
+}
 } // namespace
 
 bool ViewerHost::write_report(const std::string_view status) {
@@ -41,7 +52,7 @@ bool ViewerHost::write_report(const std::string_view status) {
         : (snapshots_.empty() ? 0U : snapshots_.front()->completed_tick());
     output << "{\n  \"schema_version\": 1,\n"
         << "  \"status\": " << json(status) << ",\n"
-        << "  \"failure\": " << json(status_message_) << ",\n"
+        << "  \"failure\": " << json(status_message_) << ",\n" << unfit_patches_json()
         << "  \"backend\": {\"engine\": " << json(backend.engine)
         << ", \"rendering_method\": " << json(backend.rendering_method)
         << ", \"adapter_vendor\": " << json(backend.adapter_vendor)

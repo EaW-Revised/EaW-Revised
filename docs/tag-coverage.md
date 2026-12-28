@@ -396,6 +396,12 @@ affects only the M2 skirmish trace requirement, not galactic scene coverage,
 inventory coverage or source/rule validation. `trace: "unrecorded"` remains reserved
 for loaders running under `tag_trace::Unrecorded`.
 
+**Menu-only scene consumers.** `scene: "menu"` is the same exception, with the same requirements, for an applied row
+whose every consumer runs in the front end before a battle starts. Six `GameConstants` rows use it: the four attract
+settings (`Main_Menu_Demo_Attract_Mode`, `Demo_Attract_Maps`, `Demo_Attract_Map_Cycle_Delay_Seconds`,
+`Demo_Attract_Start_Timeout_Seconds`; MAT-01, MAT-03..05) and the staging credits slider's bounds
+(`Min_Skirmish_Credits`, `Max_Skirmish_Credits`; WSS-25).
+
 An applied row may declare `engine_default: "GameObjectType"` for a recognized
 object-definition tag absent from the effective FoC XML. The gate checks the tag
 and its evidence ID against `docs/tag-coverage/engine-tags.json`, and still checks

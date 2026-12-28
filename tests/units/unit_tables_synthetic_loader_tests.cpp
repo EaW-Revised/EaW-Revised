@@ -1,4 +1,5 @@
 #include "unit_tables_support.hpp"
+#include "eawr/core/load_profile.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -21,6 +22,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -62,6 +64,22 @@ void check_placement_index(eawr::units::LoadInput input, const eawr::units::Unit
     input.cancel = nullptr;
     input.space_map = "data/art/maps/absent.ted";
     expect(!eawr::units::load_space_placement_index(input), "an unreadable map does not produce a placement index");
+}
+
+// #7368: the loader looks at the catalog's own resolved objects; a copy per lookup was seconds of a battle load.
+void loads_without_object_copies() {
+    namespace profile = eawr::core::load_profile;
+    TempTree tree;
+    write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+    profile::Recording recording;
+    profile::active = &recording;
+    const auto loaded = load(tree.root, models(-40.0F));
+    profile::active = nullptr;
+    expect(loaded.tables.has_value(), "#7368: the fixture loads");
+    expect(recording.costs[static_cast<std::size_t>(profile::Phase::catalog_resolve)].calls > 0,
+        "#7368: the loader resolves catalog objects");
+    expect(recording.counters[static_cast<std::size_t>(profile::Counter::resolve_copies)] == 0,
+        "#7368: a unit table load copies no resolved object");
 }
 
 void dummy_freestore_metadata() {
@@ -597,7 +615,11 @@ static void space_ai_class_consumers() {
             const auto faction = eawr::skirmish::faction_id("Rebel");
             start.setup.players = {{1, 1, faction, t::player_flag_commandable}};
             start.setup.units = {{1, base_id, 1, {}, eawr::sim::math::identity_quat(), {}}};
-            const auto ai = eawr::skirmish::ai_setup(start, {}, *loaded.tables);
+            eawr::skirmish::StartInputs faction_inputs;
+            for (const auto* name : {"Rebel", "Hutts"}) faction_inputs.factions.emplace_back().name = name;
+            const auto ai = eawr::skirmish::ai_setup(start, faction_inputs, *loaded.tables);
+            expect(ai.players.size() <= 1 && ai.faction_names == std::set<std::string>{"HUTTS", "REBEL"},
+                "WST-92: the AI setup lists every defined faction, one without a player included");
             const auto type = std::find_if(ai.content.types.begin(), ai.content.types.end(), [&](const auto& entry) {
                 return entry.type_id == target_id;
             });
@@ -794,7 +816,66 @@ void duplicate_hangar_starting_counts() {
     }
 }
 
+// FL-24 (project choice): a negative starting count is noted and read as 0, so the type still loads and its other
+// rows launch; a negative reserve keeps its unlimited meaning (FL-02).
+void negative_hangar_starting_counts() {
+    namespace tactical = eawr::sim::tactical;
+    for (const unsigned tier : {0U, 3U}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const auto replace = [&](const std::string& from, const std::string& to) {
+            const auto at = xml.find(from);
+            if (at == std::string::npos) return false;
+            xml.replace(at, from.size(), to);
+            return true;
+        };
+        const std::string starting = "Starting_Spawned_Units_Tech_" + std::to_string(tier);
+        const std::string reserve = "Reserve_Spawned_Units_Tech_" + std::to_string(tier);
+        const auto row = [](const std::string& tag, const std::string& text) { return "<" + tag + ">" + text + "</" + tag + ">"; };
+        const bool authored = replace("<Space_Model_Name>TEST_FRIGATE.ALO</Space_Model_Name>",
+                "<Space_Model_Name>Test_Station.alo</Space_Model_Name>")
+            && replace("<SpaceBehavior>TARGETING,REVEAL , HIDE_WHEN_FOGGED, SIMPLE_SPACE_LOCOMOTOR</SpaceBehavior>",
+                "<SpaceBehavior>SPAWN_SQUADRON, SIMPLE_SPACE_LOCOMOTOR</SpaceBehavior>"
+                + row(starting, "Test_Squadron, -2") + row(starting, "Test_Squadron_Pair, 2")
+                + row(reserve, "Test_Squadron, -1") + row(reserve, "Test_Squadron_Pair, -2")
+                + "<Spawned_Squadron_Delay_Seconds>0</Spawned_Squadron_Delay_Seconds>")
+            && replace("<HardPoints> HP_Test_Laser, HP_Test_Engine, HP_Test_Missing </HardPoints>",
+                "<HardPoints>HP_Test_Bay</HardPoints>");
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        const auto* carrier = loaded.tables ? loaded.tables->find("Test_Frigate") : nullptr;
+        expect(authored && carrier && carrier->spawner && carrier->spawner->campaign_starting[tier].size() == 2
+            && carrier->spawner->campaign_starting[tier][0].count == 0
+            && carrier->spawner->campaign_starting[tier][1].count == 2
+            && carrier->spawner->campaign_reserves[tier].size() == 2
+            && carrier->spawner->campaign_reserves[tier][0].count == -1
+            && carrier->spawner->campaign_reserves[tier][1].count == -2,
+            "FL-24: only the negative starting count is read as 0");
+        if (!carrier || !carrier->spawner) continue;
+        expect(has_row(loaded.tables->notes, "Test_Frigate", starting)
+            && !has_row(loaded.tables->unresolved, "Test_Frigate", starting),
+            "FL-24: the negative starting count is noted, not refused");
+        const auto motion = eawr::units::motion_table(*loaded.tables);
+        expect(static_cast<bool>(motion), "FL-24: a negative starting count no longer refuses the whole table");
+        if (!motion) continue;
+        const auto* profile = motion.value().squadrons.find_spawner_at_tech(
+            eawr::assets::object_type_crc("Test_Frigate"), 1, tier);
+        expect(profile && profile->entries.size() == 2 && !profile->bays.empty(), "FL-24: both rows stay in the hangar");
+        if (!profile || profile->entries.size() != 2 || profile->bays.empty()) continue;
+        tactical::SpawnerState state;
+        const std::vector<bool> intact(profile->bays.size(), true);
+        unsigned launches = 0;
+        for (std::uint64_t frame = 0; frame < 600; frame += 30)
+            if (tactical::service_spawner(*profile, state, 73, frame, 1, intact)) ++launches;
+        expect(launches == 2 && state.entries.size() == 2 && state.entries[0].alive == 0 && state.entries[1].alive == 2,
+            "FL-24: the zeroed row launches nothing and its neighbour fills its cap");
+        if (state.entries.size() == 2) expect(state.entries[1].remaining == tactical::unlimited_reserve,
+            "FL-02: a negative reserve stays unlimited");
+    }
+}
+
 void synthetic_tables() {
+    loads_without_object_copies();
     dummy_freestore_metadata();
     space_body_collision_bound_tables();
     space_ai_class_consumers();
@@ -912,7 +993,7 @@ void synthetic_tables() {
                 "WBR-02: a neutral or nonpositive multiplier writes no entry");
             // WBR-02..04 sim path: each admitted style (Space, Skirmish, Global, Combat) reaches the live player
             // ledger of a standalone space battle through the real binding; a reversed handler adds nothing while
-            // its source stands and nothing when the source is removed; the owner alone gains the permission.
+            // its source stands and its entries once the source is removed; the owner alone gains the permission.
             namespace tactical = eawr::sim::tactical;
             for (const std::string name : {"Mod_Style_0", "Mod_Style_1", "Mod_Style_2", "Mod_Style_3", "Mod_Style_Reverse"}) {
                 const bool reversed = name == "Mod_Style_Reverse";
@@ -927,12 +1008,14 @@ void synthetic_tables() {
                 if (!compiled || !abilities) continue;
                 const auto ledger_rows = static_cast<std::size_t>(std::count_if(compiled.value().command_bonuses.begin(),
                     compiled.value().command_bonuses.end(), [&](const auto& row) { return row.battlefield && row.type == type; }));
-                expect(ledger_rows == (reversed ? 0U : 1U), "WBR-04: a reversed handler binds no ledger row");
+                expect(ledger_rows == 1U, "WBR-04: every admitted handler binds one ledger row, reversed or not");
                 for (const auto& row : compiled.value().command_bonuses) {
                     if (!row.battlefield || row.type != type) continue;
                     expect(row.stealth_delta == Fixed::from_raw(raw(1) / 2) && row.capture_delta == Fixed::from_raw(-raw(1) / 2)
                         && row.special_weapons && row.apply_to_self && !row.all_allies && row.bonus.stacking_category == 2,
                         "WBR-02/03: the bound row carries the authored deltas");
+                    expect(row.reverse == reversed && row.initially_enabled && row.ability_name == "mod_effect",
+                        "WBR-04/05: the bound row carries the authored direction, state and name");
                 }
                 compiled.value().players = {{1, {}, 100, false, {}}, {2, {}, 100, false, {}}};
                 auto created = tactical::TacticalSession::create(start.setup, {}, {}, {}, {}, {}, {}, abilities.value(), compiled.value());
@@ -945,8 +1028,34 @@ void synthetic_tables() {
                 const eawr::platform::ThreadWorkerAdapter executor(1);
                 expect(static_cast<bool>(world.stage_remove(1)) && static_cast<bool>(world.step(executor)),
                     "WBR-03: source removal commits");
-                expect(!permission(0) && !permission(1), "WBR-03/04: removal leaves no permission, reversed or not");
+                expect(permission(0) == reversed && !permission(1),
+                    "WBR-03/04: removal ends a modifier and applies a reversed one, for the owner alone");
             }
+            // A build that ignored reversal and switching must not accept this content's battles; other content keeps its bytes.
+            const auto marked = [](const eawr::units::UnitTables& tables) {
+                const auto bytes = eawr::units::canonical_encoding(tables);
+                constexpr std::string_view marker = "space-player-switches-v1";
+                return std::search(bytes.begin(), bytes.end(), marker.begin(), marker.end(),
+                    [](const auto byte, const char letter) { return byte == static_cast<std::uint8_t>(letter); }) != bytes.end();
+            };
+            auto plain = *loaded.tables;
+            const auto unit = [&](const std::string_view name) {
+                return std::find_if(plain.units.begin(), plain.units.end(), [&](const auto& row) { return row.id == name; });
+            };
+            expect(marked(plain), "WBR-04: a reversed handler marks the content");
+            unit("Mod_Style_Reverse")->production.battlefield_bonuses.front().reverse = false;
+            expect(!marked(plain), "WBR-04/05: plain automatic handlers leave the content unmarked");
+            unit("Mod_Style_0")->production.battlefield_bonuses.front().enabled = false;
+            expect(marked(plain), "WBR-05: a disabled handler marks the content");
+            unit("Mod_Style_0")->production.battlefield_bonuses.front().enabled = true;
+            eawr::units::Hardpoint point;
+            point.type = eawr::units::HardpointType::enable_special_ability; point.special_ability_name = "MOD_EFFECT";
+            unit("Mod_Style_0")->hardpoints = {point};
+            expect(marked(plain), "WBR-05: a handler a hardpoint names marks the content");
+            const auto switched = eawr::units::ability_table(plain);
+            const auto* handlers = switched ? switched.value().find(eawr::skirmish::type_id("Mod_Style_0")) : nullptr;
+            expect(handlers && handlers->modifier_names == std::vector<std::string>{"Mod_Effect"},
+                "WBR-05: the ability table keeps the name the hardpoint switches");
         }
     }
     subobject_list_tables();
@@ -954,6 +1063,7 @@ void synthetic_tables() {
     logical_type_tech_metadata();
     signed_weaken_reduction_tables();
     duplicate_hangar_starting_counts();
+    negative_hangar_starting_counts();
     redirect_carrier_class_tables();
     redirect_carrier_inheritance_tables();
     absorb_carrier_tables();
@@ -1034,7 +1144,9 @@ void synthetic_tables() {
             }
         }
     }
-    for (const bool structure : {false, true}) {
+    // DS-11: a space body of any class is a survivor source, a mod's own class label included.
+    for (const std::string source_class : {"SpaceUnit", "SpecialStructure", "UniqueUnit", "HeroUnit", "GenericHeroUnit",
+            "Template", "FlagshipTemplate", "Freighter", "Space_Indigenous_Unit", "DummyStructure", "SecondaryStructure"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");
         const std::string marker = "<SpaceUnit Name=\"Test_Frigate\">";
@@ -1045,24 +1157,27 @@ void synthetic_tables() {
             "<Maximum_Destruction_Survivor_Count>2</Maximum_Destruction_Survivor_Count>"
             "<Spawned_Squadron_Location_Bones>HP_E_BONE, Unused_Bone</Spawned_Squadron_Location_Bones>"
             "<Spawned_Squadron_Location_Flyout_Distances>123, 987</Spawned_Squadron_Location_Flyout_Distances>");
-        if (structure) {
-            const auto end = xml.find("</SpaceUnit>", start);
-            xml.replace(end, std::string_view{"</SpaceUnit>"}.size(), "</SpecialStructure>");
-            xml.replace(start, marker.size(), "<SpecialStructure Name=\"Test_Frigate\">");
-        }
+        const auto end = xml.find("</SpaceUnit>", start);
+        xml.replace(end, std::string_view{"</SpaceUnit>"}.size(), "</" + source_class + ">");
+        xml.replace(start, marker.size(), "<" + source_class + " Name=\"Test_Frigate\">");
         xml.insert(xml.find("</Objects>"),
             "<SpaceUnit Name=\"Survivor_Extra\"><Variant_Of_Existing_Type>Test_Fighter</Variant_Of_Existing_Type></SpaceUnit>"
             "<GroundInfantry Name=\"Survivor_Land_Only\"><Land_Model_Name>unused</Land_Model_Name></GroundInfantry>");
         write_fixture(tree.root, xml);
         const auto loaded = load(tree.root, models(-40.0F));
-        expect(loaded.tables.has_value(), "DS-01/05: space survivor dependency fixture loads");
+        expect(loaded.tables.has_value(), "DS-01/05: space survivor dependency fixture loads for " + source_class);
         if (!loaded.tables) continue;
         const auto* source = loaded.tables->find("Test_Frigate");
+        if (source_class == "SecondaryStructure") {
+            expect(source && source->destruction_survivors.empty() && !loaded.tables->find("Survivor_Extra"),
+                "DS-11: SecondaryStructure survivors stay a separate gap");
+            continue;
+        }
         const auto* extra = loaded.tables->find("Survivor_Extra");
         const auto combat = eawr::units::combat_table(*loaded.tables);
         const auto* profile = combat ? combat.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
         expect(source && extra && source->destruction_survivors.size() == 3 && profile && profile->destruction_survivors,
-            "DS-01: both assigned classes resolve survivor-only dependencies");
+            "DS-01/11: every admitted class resolves survivor-only dependencies, " + source_class);
         if (source && profile && profile->destruction_survivors) {
             const auto& survivors = *profile->destruction_survivors;
             expect(survivors.minimum == 4 && survivors.maximum == 2 && survivors.choices.size() == 3
@@ -1755,12 +1870,14 @@ void synthetic_tables() {
         const bool malformed = value == "<Health>1e99</Health>" || value == "<Health>broken</Health>"
             || value == "<Health>42junk</Health>" || value == "<Health>14500\xE2\x80\xAC.0</Health>"
             || value == "<Health>0.5x</Health>" || value == "<Health>14500.5x</Health>";
-        // AU-82: trailing text after a leading number keeps the number; every other malformed value is zero.
-        const bool keeps_number = value == "<Health>42junk</Health>" || value == "<Health>14500\xE2\x80\xAC.0</Health>"
+        // AU-82 / LSL-P1: trailing text after a leading number keeps the number, a huge number saturates; text is zero.
+        const bool keeps_number = value == "<Health>1e99</Health>" || value == "<Health>42junk</Health>" || value == "<Health>14500\xE2\x80\xAC.0</Health>"
             || value == "<Health>0.5x</Health>" || value == "<Health>14500.5x</Health>";
+        const std::string huge_text = eawr::units::fixed_decimal(Fixed::from_raw(std::numeric_limits<std::int64_t>::max()));
+        const std::string_view huge = huge_text;
         const std::string_view expected_effective = value == "<Health>0.5x</Health>" ? "0.5"
             : value == "<Health>14500.5x</Health>" ? "14500.5" : value.starts_with("<Health>42") ? "42"
-            : keeps_number ? "14500" : "0";
+            : value == "<Health>1e99</Health>" ? huge : keeps_number ? "14500" : "0";
         eawr::core::LoadNoteCollector collector;
         collector.merge(load_notes);
         const auto captured = collector.snapshot();
@@ -2041,7 +2158,27 @@ void synthetic_tables() {
                 && profile->weapons.front().cone_width == Fixed::from_raw(raw(360))
                 && profile->weapons.front().cone_height == Fixed::from_raw(raw(180)),
                 "WSW-21/45: shared projectile profile retains source cone defaults");
+            expect(profile && profile->weapons.size() == 1 && !profile->weapons.front().fires_forward,
+                "OW-01: a source without Fires_Forward aims at its target");
         }
+        // AU-80: an authored `TBD` on a required integer tag is a note, as it is for a float tag, not an unresolved row.
+        const std::string_view index = "<Special_Weapon_Index>0</Special_Weapon_Index>";
+        xml.replace(xml.find(index), index.size(), "<Special_Weapon_Index>TBD</Special_Weapon_Index>");
+        write_fixture(tree.root, xml);
+        write(tree.root / "XML" / "FactionFiles.xml", "<Faction_Files><File>test_factions.xml</File></Faction_Files>");
+        const auto placeholder = load(tree.root, models(1.0F));
+        expect(placeholder.tables && !has_row(placeholder.tables->unresolved, "Test_Planetary_Source", "Special_Weapon_Index")
+            && has_row(placeholder.tables->notes, "Test_Planetary_Source", "Special_Weapon_Index"),
+            "AU-80: a required integer tag written as TBD leaves a note");
+        // OW-04: a source that authors Fires_Forward takes the facing-only path of a space object weapon, without a cone.
+        const auto source = xml.find("<Projectile_Types>", xml.find("Test_Planetary_Source\">"));
+        xml.insert(source, "<Fires_Forward>Yes</Fires_Forward><Turret_Rotate_Extent_Degrees>45</Turret_Rotate_Extent_Degrees>");
+        write(tree.root / "XML" / "eawr_units.xml", xml);
+        const auto forward = load(tree.root, models(1.0F));
+        const auto* forward_unit = forward.tables ? forward.tables->find("Test_Planetary_Source") : nullptr;
+        expect(forward_unit && forward_unit->planetary_weapon && forward_unit->weapon && forward_unit->weapon->fires_forward
+            && !forward_unit->weapon->cone_width_degrees && !forward_unit->weapon->cone_height_degrees,
+            "OW-04/WSW-45: a planetary source keeps an authored Fires_Forward");
     }
     {
         // WPCM-02..04: every Projectile_Combat_Mod_* tag reaches the projectile's profile; the radius tag is ignored.
@@ -2080,6 +2217,34 @@ void synthetic_tables() {
             expect(eawr::units::content_identity(changed) != eawr::units::content_identity(*loaded.tables),
                 "WPCM-02: the modifier value changes replay content identity");
         }
+        // Without Projectile_Combat_Mod there is no modifier, whatever the companion tags say, and the content identity
+        // is the one of the same data without them.
+        std::vector<std::array<std::uint8_t, 32>> identities;
+        for (const bool companions : {false, true}) {
+            TempTree tree;
+            auto xml = units_xml("3600", "Unit_Select_Test");
+            const std::string opening = "<Projectile Name=\"Proj_Test_Turbo\">";
+            if (companions) xml.insert(xml.find(opening) + opening.size(),
+                "<Projectile_Combat_Mod_Duration>14</Projectile_Combat_Mod_Duration>"
+                "<Projectile_Combat_Mod_Value>-0.25</Projectile_Combat_Mod_Value>"
+                "<Projectile_Combat_Mod_Effect>fixture_burn</Projectile_Combat_Mod_Effect>"
+                "<Projectile_Combat_Mod_Category_Mask>Frigate</Projectile_Combat_Mod_Category_Mask>");
+            write_fixture(tree.root, xml);
+            const auto loaded = load(tree.root, models(-40.0F));
+            expect(loaded.tables && !loaded.tables->projectiles.empty(), "WPCM-02: projectiles without a modifier load");
+            if (!loaded.tables) continue;
+            expect(std::none_of(loaded.tables->projectiles.begin(), loaded.tables->projectiles.end(), [](const auto& entry) {
+                return entry.combat_mod.enabled || !entry.combat_mod_effect.empty(); }),
+                "WPCM-02: a projectile without Projectile_Combat_Mod carries no modifier");
+            const auto combat = eawr::units::combat_table(*loaded.tables);
+            const auto* profile = combat ? combat.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+            expect(profile && !profile->weapons.empty() && std::none_of(profile->weapons.begin(), profile->weapons.end(),
+                [](const auto& weapon) { return weapon.shot && weapon.shot->combat_mod.enabled; }),
+                "WPCM-02: a shot of a projectile without the tag carries no modifier");
+            identities.push_back(eawr::units::content_identity(*loaded.tables));
+        }
+        expect(identities.size() == 2 && identities.front() == identities.back(),
+            "WPCM-02: companion tags without Projectile_Combat_Mod leave the content identity unchanged");
     }
     {
         TempTree tree;
@@ -2341,14 +2506,17 @@ void synthetic_tables() {
     barrage_inputs();
     cluster_bomb_inputs();
     manual_weapon_loading();
+    projectile_acceleration_loading();
     randomized_fire_bone_loading();
     hardpoint_min_range_loading();
+    hardpoint_damage_precedence();
     hardpoint_turret_loading();
     special_weapon_classification();
     rocket_variant_inputs();
     unknown_inaccuracy_categories();
     unknown_restriction_categories();
     restriction_list_edges();
+    ability_mode_weapon_loading();
     ion_stun_content_errors();
     ability_limits();
     TempTree tree;
@@ -2839,6 +3007,66 @@ void synthetic_tables() {
         expect(craft && original && craft->thrust == original->thrust,
             "WMV-42: deceleration overrides do not replace craft flight thrust");
     }
+    // LSL-02 / MV-01: a ship or craft with a space locomotor that omits Max_Speed or Max_Rate_Of_Turn flies at the object
+    // type defaults, 0.25 and 2.3; an authored 0 stays 0, and a type without a space locomotor gets neither.
+    for (const auto& [speed, turn, locomotor] : {std::tuple{"", "", true}, std::tuple{"5", "", true}, std::tuple{"", "2", true},
+             std::tuple{"0", "0", true}, std::tuple{"", "", false}}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const auto swap = [&](const std::string_view opening, const std::string_view from, const std::string& to) {
+            const auto at = xml.find(from, xml.find(opening));
+            expect(at != std::string::npos, "LSL-02: the space default fixture has " + std::string(from));
+            if (at != std::string::npos) xml.replace(at, from.size(), to);
+        };
+        const auto tag = [](const std::string& name, const std::string& value) {
+            return value.empty() ? std::string{} : "<" + name + ">" + value + "</" + name + ">";
+        };
+        const std::string frigate = "<SpaceUnit Name=\"Test_Frigate\">";
+        const std::string fighter = "<SpaceUnit Name=\"Test_Fighter\">";
+        swap(frigate, "<Max_Speed>2.2</Max_Speed>", tag("Max_Speed", speed));
+        swap(frigate, "<Max_Rate_Of_Turn>0.7</Max_Rate_Of_Turn>", tag("Max_Rate_Of_Turn", turn));
+        if (!locomotor) swap(frigate, ", SIMPLE_SPACE_LOCOMOTOR", "");
+        swap(fighter, "<Max_Speed>4.0</Max_Speed>", tag("Max_Speed", speed)
+            + (locomotor ? "<SpaceBehavior>FIGHTER_LOCOMOTOR</SpaceBehavior>" : ""));
+        swap(fighter, "<Max_Rate_Of_Turn>3.0</Max_Rate_Of_Turn>", tag("Max_Rate_Of_Turn", turn));
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        const auto bound = loaded.tables ? std::optional(eawr::units::motion_table(*loaded.tables)) : std::nullopt;
+        const std::string label = "LSL-02: speed '" + std::string(speed) + "', turn '" + turn + "', "
+            + (locomotor ? "with" : "without") + " a space locomotor: ";
+        expect(bound && *bound, label + "the tables load and bind");
+        if (!bound || !*bound) continue;
+        const auto ship_id = eawr::assets::object_type_crc("Test_Frigate");
+        const auto craft_id = eawr::assets::object_type_crc("Test_Fighter");
+        const auto* ship = bound->value().find(ship_id);
+        const auto* craft = bound->value().squadrons.find_craft(craft_id);
+        const auto* squadron = bound->value().squadrons.find_squadron(eawr::assets::object_type_crc("Test_Squadron"));
+        const auto setup = eawr::skirmish::ai_setup({}, {}, *loaded.tables);
+        const auto entry = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+            [](const auto& type) { return type.name == "TEST_FRIGATE"; });
+        expect(entry != setup.content.types.end() && entry->locomotor == locomotor,
+            label + "the AI counts the ship as one that moves only with a locomotor");
+        if (!locomotor) {
+            expect(ship == nullptr && craft == nullptr && squadron == nullptr, label + "no flight profile");
+            continue;
+        }
+        const auto type_speed = Fixed::from_decimal(*speed ? speed : "0.25").value();
+        const auto type_turn = Fixed::from_decimal(*turn ? turn : "2.3").value();
+        for (const auto* id : {"Test_Frigate", "Test_Fighter"}) {
+            const auto* unit = loaded.tables->find(id);
+            expect(unit && unit->movement.max_speed == type_speed && unit->movement.max_rate_of_turn == type_turn,
+                label + id + " holds the authored values or the type defaults");
+        }
+        expect(ship && craft && squadron, label + "ship, craft and squadron have flight profiles");
+        if (!ship || !craft || type_speed == Fixed{}) continue; // a zero rate binds at the table's lower edge
+        const auto scaled = [](const Fixed value) {
+            return eawr::sim::math::multiply(value, Fixed::from_decimal("1.2").value()).value();
+        };
+        expect(ship->max_speed == scaled(type_speed) && ship->rate_of_turn == scaled(type_turn),
+            label + "the ship profile scales them by the space multiplier");
+        expect(craft->max_speed == scaled(type_speed) && craft->rate_of_turn == scaled(type_turn),
+            label + "the craft profile scales them by the space multiplier");
+    }
     // FA-01: a craft type without Strafe_Distance makes attack runs from 300 units; an authored 0 stays 0.
     for (const auto& [authored, expected] : {std::pair<std::optional<int>, int>{std::nullopt, 300},
              std::pair<std::optional<int>, int>{0, 0}, std::pair<std::optional<int>, int>{450, 450}}) {
@@ -3029,6 +3257,26 @@ void synthetic_tables() {
             && bound.value().avoidance->pathfind_frame_delay == expected_delay
             && bound.value().avoidance->static_obstacle_bonus == Fixed::from_decimal(expected_bonus).value(),
             "HC-01: authored or absent space constants bind the effective rules");
+    }
+    // FC-78: Sensor_Jamming_Time reaches the ability table as the count of stamp ages strictly less than it.
+    for (const auto& [text, frames] : {std::pair{"0.5", 15U}, std::pair{"0.1", 3U}, std::pair{"0.51", 16U}, std::pair{"2", 60U},
+             std::pair{"0", 0U}, std::pair{"-1", 0U}, std::pair{"", 1U}}) {
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = tree.root / "XML" / "GameConstants.xml";
+        std::ifstream in(path, std::ios::binary);
+        std::string xml{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        in.close();
+        expect(xml.find("Sensor_Jamming_Time") == std::string::npos, "FC-78: the fixture authors no jamming time");
+        const auto root_end = xml.rfind("</");
+        if (*text && root_end != std::string::npos)
+            xml.insert(root_end, std::string("<Sensor_Jamming_Time>") + text + "</Sensor_Jamming_Time>\n");
+        { std::ofstream out(path, std::ios::binary | std::ios::trunc); out << xml; }
+        const auto loaded = load(tree.root, models(-40.0F));
+        const auto bound = loaded.tables ? eawr::units::ability_table(*loaded.tables, std::vector<eawr::sim::tactical::PlayerId>{1})
+                                         : eawr::units::ability_table(eawr::units::UnitTables{}, std::vector<eawr::sim::tactical::PlayerId>{1});
+        expect(loaded.tables && bound && bound.value().sensor_jam_frames == frames,
+            std::string("FC-78: jamming time '") + text + "' binds " + std::to_string(frames) + " frames");
     }
     // HC-01: the land tags survive the XML loader, including a mod override.
     for (const auto& [overlap, angle] : {std::pair{".15", "180"}, std::pair{"1", "90"}}) {
@@ -3252,6 +3500,35 @@ void synthetic_tables() {
             expect(eawr::units::content_identity(*omitted.tables) != eawr::units::content_identity(*off.tables),
                 "PU-15: the billing rule is part of the content identity");
     }
+    // WHZ-40: only a campaign space load reads the capture countdown.
+    {
+        TempTree countdown_tree;
+        write_fixture(countdown_tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = countdown_tree.root / "XML" / "GameConstants.xml";
+        const auto campaign_load = [&](const bool campaign) {
+            return load(countdown_tree.root, models(-40.0F), "Normal_Default", eawr::sim::tactical::BattleDomain::space, {}, campaign);
+        };
+        const auto absent = campaign_load(true);
+        expect(absent.tables && !absent.tables->constants.space_capture_countdown, "WHZ-40: an absent countdown stays absent");
+        std::string authored;
+        {
+            std::ifstream in(path, std::ios::binary);
+            authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto end = authored.rfind("</GameConstants>");
+        if (end != std::string::npos)
+            authored.insert(end, "<Space_Capture_Allowed_Countdown_Seconds>12.5</Space_Capture_Allowed_Countdown_Seconds>\n");
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << authored;
+        }
+        const auto campaign = campaign_load(true);
+        const auto standalone = campaign_load(false);
+        expect(campaign.tables && campaign.tables->constants.space_capture_countdown == Fixed::from_decimal("12.5").value(),
+            "WHZ-40: a campaign space load reads the authored countdown");
+        expect(standalone.tables && !standalone.tables->constants.space_capture_countdown,
+            "WHZ-40: a skirmish load does not read it");
+    }
     // WSQ-05 (#8117): a ship-class unit with the fighter locomotor is its own one-member squadron, the teamless idle's
     // condition, with or without the escort tags: the BFC Raider shape (Is_Escort, Number_per_Squadron 1, Min_Speed 0)
     // and the BFC Hunter shape (neither tag, Min_Speed 0, no Max_Thrust). The authored SpaceIdleMovementSpeed 0.0
@@ -3393,6 +3670,25 @@ void synthetic_tables() {
                 && (missing ? note.retail == "LSA-P5" : note.object == "Test_Frigate");
         }), "motion family notes carry classification and source object");
         if (!recovered) continue;
+        if (!missing) {
+            // The same values on a type without a locomotor: clamped alike, but not reported.
+            auto still = changed;
+            for (auto& unit : still.units) if (unit.id == "Test_Frigate") unit.locomotion = false;
+            eawr::core::LoadNoteBuffer still_buffer;
+            const auto quiet = eawr::units::motion_table(still, {}, nullptr, &still_buffer);
+            eawr::core::LoadNoteCollector still_collector;
+            still_collector.merge(still_buffer);
+            const auto still_notes = still_collector.snapshot();
+            const auto rate_note = [](const auto& note) { return note.code == "EAWR-LOAD-0155" && note.object == "Test_Frigate"; };
+            const auto type = eawr::assets::object_type_crc("Test_Frigate");
+            expect(quiet && quiet.value().find(type) && *quiet.value().find(type) == *recovered.value().find(type),
+                "0155: a type without a locomotor keeps the clamped profile");
+            expect(std::none_of(still_notes.begin(), still_notes.end(), rate_note),
+                "0155: a type without a locomotor leaves no rate note");
+            expect(captured.size() - still_notes.size()
+                    == static_cast<std::size_t>(std::count_if(captured.begin(), captured.end(), rate_note)),
+                "0155: every other note stays");
+        }
         if (missing) {
             expect(recovered.value().rules.arc_degrees == Fixed::from_raw(15 * Fixed::scale),
                 "missing rotations use the stock default");

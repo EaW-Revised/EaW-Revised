@@ -44,6 +44,16 @@ int main() {
     guard.observe(false, sim::SeatId{1}, events, 20);
     assert(guard.begin(false, true, 21));
 
+    // HCB-73: the pause button is lit and flashes while paused; a disabled one stays lit without a flash.
+    {
+        using viewer::galactic::PauseButtonLook;
+        using viewer::galactic::pause_button_look;
+        assert((pause_button_look(true, true) == PauseButtonLook{true, true}));
+        assert((pause_button_look(true, false) == PauseButtonLook{true, false}));
+        assert((pause_button_look(false, true) == PauseButtonLook{false, false}));
+        assert((pause_button_look(false, false) == PauseButtonLook{false, false}));
+    }
+
     // #7973: a seat's own pause/resume latch never waits for another seat to flip the agreed state.
     {
         constexpr auto window = viewer::galactic::PauseToggleGuard::release_ticks;
@@ -123,7 +133,7 @@ int main() {
         speed.observe(two, local, answer, 18);
         assert(!speed.target()); // a sim refusal of this seat releases it
         assert(speed.begin(two, one, 20));
-        event.kind = Kind::speed_changed; event.tick = 22;
+        event.kind = Kind::speed_changed; event.value = static_cast<std::uint64_t>(one); event.tick = 22;
         speed.observe(two, local, answer, 22);
         assert(!speed.target()); // this seat's own speed event releases it even if another change followed
         assert(speed.begin(two, one, 30));
@@ -140,10 +150,30 @@ int main() {
         assert(requester.begin(one, two, 100) && requester.shown(one) == two);
         assert(requester.begin(one, one, 101) && requester.target() == one); // 1x replaces the 2x still in flight
         assert(!requester.begin(one, one, 102)); // the same 1x is not sent twice
+        requester.observe(one, local, {}, 102); // the viewer asks every frame: the 1x still published is not the answer (#7544)
+        assert(requester.target() == one);
         assert(!requester.begin(one, two, 103)); // a fast-forward press waits behind the 1x
-        requester.observe(two, local, {}, 104);
-        assert(requester.target() == one); // the earlier 2x landing does not answer the 1x
+        event.value = static_cast<std::uint64_t>(two); event.tick = 103;
+        requester.observe(two, local, answer, 104);
+        assert(requester.target() == one && requester.shown(two) == one); // the earlier 2x landing does not answer the 1x (#7544)
+        assert(!requester.begin(two, one, 105)); // so a press meanwhile sends no second 1x
         requester.observe(one, local, {}, 106);
         assert(!requester.target());
+
+        // The 1x also ends when the 2x it replaced never lands, or when both land between two frames.
+        using Guard = viewer::galactic::SpeedToggleGuard;
+        assert(requester.begin(one, two, 200) && requester.begin(one, one, 201));
+        event.kind = Kind::command_rejected; event.reason = sim::galactic::GalacticRejectReason::not_authorized; event.tick = 203;
+        requester.observe(one, local, answer, 204);
+        assert(!requester.target()); // the 2x was refused, so the published 1x is the answer
+        assert(requester.begin(one, two, 300) && requester.begin(one, one, 301));
+        requester.observe(one, local, {}, 300 + Guard::replaced_ticks - 1);
+        assert(requester.target() == one);
+        requester.observe(one, local, {}, 300 + Guard::replaced_ticks);
+        assert(!requester.target()); // the 2x never came
+        assert(requester.begin(one, two, 400) && requester.begin(one, one, 401));
+        event.kind = Kind::speed_changed; event.value = static_cast<std::uint64_t>(one); event.tick = 404;
+        requester.observe(one, local, answer, 405);
+        assert(!requester.target()); // the frame skipped the 2x: this seat's own 1x event answers
     }
 }

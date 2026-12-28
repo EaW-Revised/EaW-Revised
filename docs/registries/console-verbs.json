@@ -39,7 +39,7 @@
       "block": "battle",
       "name": "kill",
       "class": "S",
-      "note": "tactical debug command wrapping damage (inner opcode 4, normal death) or, with -silent, despawn (inner opcode 40)"
+      "note": "tactical debug command wrapping damage (inner opcode 4, normal death; also in single-player land skirmishes) or, with -silent, despawn (inner opcode 40, space only)"
     },
     {
       "id": 103,
@@ -131,7 +131,7 @@
       "block": "galactic",
       "name": "tech",
       "class": "S",
-      "note": "story technology write (native effect 12, maximum raised to the target): args player u32, level i64"
+      "note": "story technology write (native effect 12, clamped to the player's maximum): args player u32, level i64"
     },
     {
       "id": 206,
@@ -403,10 +403,10 @@
           "text": "Faction: `me`, `p<N>` or the faction's own name."
         }
       ],
-      "summary": "Sets a faction's tech level, raising its maximum when needed. With no level it adds one.",
+      "summary": "Sets a faction's tech level, at most its own maximum in this campaign. With no level it adds one.",
       "example": "tech 3",
       "record": "Journaled as a cheat command; replays and saves repeat it exactly.",
-      "limits": "A negative level is refused."
+      "limits": "A negative level, or one past the highest level the game supports, is refused."
     },
     {
       "scope": "galactic",
@@ -448,6 +448,17 @@
       "example": "balance",
       "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
       "limits": "Only where cheats are permitted, because it shows the other players' money."
+    },
+    {
+      "scope": "galactic",
+      "name": "selected",
+      "aliases": [],
+      "verb": null,
+      "args": [],
+      "summary": "Shows the selected fleet: id, faction, planet and number of units.",
+      "example": "selected",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "The selected fleet only. A fleet on the move shows no planet, and a count you do not know is left out."
     },
     {
       "scope": "galactic",
@@ -559,7 +570,7 @@
       "summary": "Destroys a unit so that it dies as in combat; `-silent` removes it with no death.",
       "example": "kill sel -silent",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. Only units you can see. The echo names each unit it took."
+      "limits": "Space battles and single-player land skirmishes. Only units you can see. On land a squad is one target and all its bodies die; the squad inside a building fares as when combat destroys the building. `-silent` is for space battles only. The echo names each unit it took."
     },
     {
       "scope": "battle",
@@ -825,6 +836,54 @@
       "example": "debug_ids on",
       "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
       "limits": "Only where cheats are permitted. Every battle starts with it off."
+    },
+    {
+      "scope": "battle",
+      "name": "collision",
+      "aliases": [],
+      "verb": null,
+      "args": [
+        {
+          "name": "shape",
+          "optional": true,
+          "default": "",
+          "text": "`hull` (what a shot hits), `route` (what the movement planner keeps clear of) or `parking` (space: the circle a group slot or an attack position keeps free); all three when left out."
+        },
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` or `off`; flips when left out."
+        }
+      ],
+      "summary": "Draws the collision shapes the simulation uses, each in its own colour: hull green (structures yellow, a hardpoint's own box pink), route blue (structures orange), parking violet.",
+      "example": "collision route on",
+      "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
+      "limits": "Only where cheats are permitted, and only for objects you can see. Every battle starts with it off."
+    },
+    {
+      "scope": "battle",
+      "name": "navmesh",
+      "aliases": [],
+      "verb": null,
+      "args": [
+        {
+          "name": "layer",
+          "optional": true,
+          "default": "",
+          "text": "Left out, the drawing is switched on or off (`on` and `off` do the same by name). It then shows the last selected unit's class and radius, changes with every selection and keeps the last unit when the selection is cleared; before the first selection it draws nothing and says so. `sel` keeps the unit selected now. A movement class of the map shows that class. An unknown name lists the classes."
+        },
+        {
+          "name": "radius",
+          "optional": true,
+          "default": "",
+          "text": "With a class: the mover's radius, 0 to 1000 world units. Left out, the bare cells show."
+        }
+      ],
+      "summary": "Draws where the last selected unit can walk, by the cells the land path search uses: green open, yellow too tight for the unit, orange closed by an object, red closed by the map. It follows your selection, and buildings as they come and go.",
+      "example": "navmesh",
+      "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
+      "limits": "Land battles only, where cheats are permitted. Every battle starts with it off."
     }
   ],
   "retail_aliases": [

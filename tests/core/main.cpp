@@ -194,6 +194,15 @@ int main() {
     expect(eawr::core::game_release("", "0.3.14") == "0.3.14", "empty identity");
     expect(eawr::core::game_release("0.3.14.1+" + sha + "+gcsync2", "0.3.14.1") == "0.3.14.1", "hotfix release");
     expect(eawr::core::game_release("0.3.14.1c+" + sha, "0.3.14.1") == "0.3.14.1", "hotfix kit label");
+    expect(eawr::core::game_release("0.3.14-preview.2+" + sha + "+dirty+gcsync2", "0.3.14") == "0.3.14-preview.2", "a dirty tree keeps its preview label");
+    expect(eawr::core::game_release("0.3.14-RC1+" + sha, "0.3.14") == "0.3.14", "uppercase candidate suffix");
+    expect(eawr::core::game_release("0.3.14-Preview.1+" + sha, "0.3.14") == "0.3.14", "uppercase preview suffix");
+    expect(eawr::core::game_release("v0.3.14-preview.1+" + sha, "0.3.14") == "0.3.14", "a tag's leading v is no label");
+    expect(eawr::core::game_release("0.3.14-rc0+" + sha, "0.3.14") == "0.3.14", "candidate number starts at 1");
+    expect(eawr::core::game_release("0.3.14-rc01+" + sha, "0.3.14") == "0.3.14", "candidate number with a leading zero");
+    expect(eawr::core::game_release("0.3.14-preview.01+" + sha, "0.3.14") == "0.3.14", "preview number with a leading zero");
+    expect(eawr::core::game_release("0.3.14.1-preview.1+" + sha, "0.3.14") == "0.3.14", "four-part preview of another version");
+    expect(eawr::core::game_release("0.3.14-preview.1+" + sha, "").empty(), "empty project version");
     expect(eawr::core::build_label("0.3.14.1+" + sha + "+gcsync2") == "0.3.14.1 (0123456)", "hotfix build label");
 
     if (failures == 0) {

@@ -13,7 +13,6 @@ from pathlib import Path
 
 
 TARGETS = (
-    "windows-clang",
     "linux-x64-gcc",
     "linux-x64-clang",
     "linux-arm64-gcc",
@@ -70,10 +69,10 @@ class ComparatorContracts(unittest.TestCase):
         result = self.compare(*extra)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_exact_four_target_set_passes(self) -> None:
+    def test_exact_three_target_set_passes(self) -> None:
         result = self.compare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("accepted 4 targets", result.stdout)
+        self.assertIn("accepted 3 targets", result.stdout)
 
     def test_missing_target_is_rejected(self) -> None:
         shutil.rmtree(self.evidence / "math-evidence-linux-arm64-gcc")
@@ -96,16 +95,16 @@ class ComparatorContracts(unittest.TestCase):
 
     def test_duplicate_alias_is_rejected(self) -> None:
         shutil.copytree(
-            self.evidence / "math-evidence-windows-clang",
-            self.evidence / "windows-clang",
+            self.evidence / "math-evidence-linux-x64-clang",
+            self.evidence / "linux-x64-clang",
         )
         self.assert_rejected()
 
     def test_nested_duplicate_payload_is_rejected(self) -> None:
-        nested = self.evidence / "math-evidence-windows-clang/duplicate"
+        nested = self.evidence / "math-evidence-linux-x64-clang/duplicate"
         nested.mkdir()
-        shutil.copy2(self.evidence / "math-evidence-windows-clang/digest.txt", nested)
-        shutil.copy2(self.evidence / "math-evidence-windows-clang/vectors.csv", nested)
+        shutil.copy2(self.evidence / "math-evidence-linux-x64-clang/digest.txt", nested)
+        shutil.copy2(self.evidence / "math-evidence-linux-x64-clang/vectors.csv", nested)
         self.assert_rejected()
 
     def test_digest_mismatch_is_rejected(self) -> None:
@@ -115,7 +114,7 @@ class ComparatorContracts(unittest.TestCase):
         self.assert_rejected()
 
     def test_cross_target_vector_mismatch_is_rejected(self) -> None:
-        path = self.evidence / "math-evidence-windows-clang/vectors.csv"
+        path = self.evidence / "math-evidence-linux-x64-clang/vectors.csv"
         path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         self.assert_rejected()
 

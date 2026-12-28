@@ -43,8 +43,10 @@ struct LobbyGame {
     std::string map;
     std::string game_type; // the host's game type key (TEXT_...), shown through the text lookup
     std::string address;   // where to join: "<ip>:<port>"; opaque to the model
-    std::uint32_t players{1};
-    std::uint32_t max_players{2};
+    std::uint32_t players{1};     // humans
+    std::uint32_t max_players{2}; // every seat of the room
+    // Seats that are not open: humans, AI and closed (#4576). 0 = the source knows the humans only (an online room).
+    std::uint32_t filled{};
     std::uint32_t ping_ms{};
     bool passworded{};
     bool version_matches{true};
@@ -52,6 +54,9 @@ struct LobbyGame {
     std::vector<std::string> player_names;
     // The source's id of the hosting player (0 when it has none), to find the host in players().
     std::uint64_t host{};
+
+    [[nodiscard]] std::uint32_t taken() const noexcept { return filled ? filled : players; }
+    [[nodiscard]] std::uint32_t open() const noexcept { return max_players > taken() ? max_players - taken() : 0; }
 
     friend bool operator==(const LobbyGame&, const LobbyGame&) = default;
 };
@@ -109,6 +114,7 @@ struct LobbyWaitInput {
     std::string restoring;                          // the host's own saved game restore line
     std::string restore_refused;                    // #8952: the saved game was refused: the plain sentence and what to do next
     std::string content_loading;                    // the content gate line (Create / Load Game waiting)
+    std::vector<std::string> answering_mods;        // players whose "Mods differ" prompt is open and unanswered (#9009)
     std::vector<std::string> checking_mods;         // players who have not finished checking the host's mods
     std::vector<std::string> loading_saved_game;    // players who have not restored the saved game yet
     std::string start_off;                          // the host's Start button is off and this is why (last: only when nothing above waits)
@@ -346,6 +352,8 @@ struct LobbyPresence {
     std::uint32_t max_players{2};
     // hosting only: the seats the host has admitted, itself included; 0 = not announced (#8853).
     std::uint32_t players{};
+    // hosting only: the seats that are not open (humans, AI, closed); 0 = not announced (#4576).
+    std::uint32_t filled{};
     bool passworded{};
     // The host left the staging for the battle: the game is no longer joinable.
     bool locked{};
@@ -448,6 +456,9 @@ struct HostOptions {
 // A host game needs a name (the dialog refocuses the name edit when it is empty); the name is cut
 // to the edit box's limit.
 [[nodiscard]] std::optional<std::string> clean_game_name(std::string_view typed);
+// Why a skirmish room cannot open, empty when it can. `seats`: the player rows of the largest usable map, 0 without one
+// (a mod can ship no usable map). A room needs two players.
+[[nodiscard]] std::string_view skirmish_room_refusal(std::size_t seats) noexcept;
 
 // ---- Staging (MNU-28) ----
 
@@ -482,6 +493,43 @@ struct GalacticRowStack final {
     std::vector<std::size_t> cells; // cells of each drawn row place
 };
 [[nodiscard]] GalacticRowStack galactic_row_stack(std::span<const float> authored_top, float box, std::span<const std::size_t> humans);
+// DEV-53: a galactic row hides its Colour and Team boxes. Name and Faction take the space, half each: Faction moves right as
+// Name grows, and ends where the Team box ends (`team_end`; no value: the dialog has no Team box, only the Colour width is
+// shared). All values are the loaded dialog's own, so a mod's layout is followed.
+struct RowBox final {
+    float x{};
+    float width{};
+};
+struct GalacticRowColumns final {
+    RowBox name;
+    RowBox faction;
+};
+[[nodiscard]] GalacticRowColumns galactic_row_columns(RowBox name, RowBox faction, float colour_width, std::optional<float> team_end) noexcept;
+// What a box of `room` width shows for a player name and the note behind it (`notes`: the same note from its longest to its
+// shortest form, at least one): the whole name with the longest note that fits, and only when none fits the name cut with an
+// ellipsis in front of the shortest note, so the note is never the part that is cut. `width` measures UTF-8 text in the box's
+// font. At least one character of the name stays, so a note wider than the box is still too wide.
+struct FittedName final {
+    std::string text;
+    bool whole{}; // the name was not cut
+};
+template <class Notes, class Width>
+[[nodiscard]] FittedName fit_name_and_note(const std::string& name, const Notes& notes, const float room, Width&& width) {
+    std::string shortest;
+    for (const std::string& note : notes) {
+        if (width(name + note) <= room) return {name + note, true};
+        shortest = note;
+    }
+    const std::string cut = "\xE2\x80\xA6" + shortest;
+    std::string head = name;
+    while (width(head + cut) > room) {
+        std::size_t last = head.size();
+        while (last > 0 && (static_cast<unsigned char>(head[--last]) & 0xC0U) == 0x80U) {} // the start of the last character
+        if (last == 0) break;
+        head.resize(last);
+    }
+    return {head + cut, false};
+}
 // The campaign row drawn on dialog row `slot` (an index into the rows `order` was made from), or nothing past the drawn rows.
 [[nodiscard]] std::optional<std::size_t> galactic_row_at(std::span<const std::size_t> order, std::size_t slot) noexcept;
 // The player ID of the campaign row drawn on dialog row `slot` (`players` holds each campaign row's ID): what a dialog

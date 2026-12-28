@@ -276,11 +276,13 @@ std::optional<script::authoritative::Value> GalacticScriptWorld::global_value(co
     return globals_ ? globals_->read(name) : std::nullopt;
 }
 
-void GalacticScriptWorld::use_evaluators(const script::foc::AiContent& content, script::ScriptModules modules) const {
+void GalacticScriptWorld::use_evaluators(const script::foc::AiContent& content, script::ScriptModules modules,
+    const bool multiplayer) const {
     // A host of its own, with no goal system: nothing in it reads an AI lane.
     auto host = std::make_shared<script::foc::detail::Host>();
     host->setup.seed = setup_->seed;
     host->setup.content = content;
+    host->setup.multiplayer = multiplayer;
     for (const auto& type : host->setup.content.types) {
         host->types.emplace(type.type_id, &type);
         host->types_by_name.emplace(ai::upper_case(type.name), &type);

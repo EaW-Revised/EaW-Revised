@@ -233,6 +233,9 @@ void salvage_contracts() {
         }
         expect(battle.ledgers()[0].collected_bounty == whole(31) && battle.ledgers()[2].collected_bounty == whole(20),
             "an allied source death pays nothing and removes only that source before the next payout");
+        const std::vector<campaign::ReturnedCredits> tallies{{1, whole(31)}, {2, {}}, {3, whole(20)}};
+        expect(campaign::collected_salvage(battle.ledgers()) == tallies && campaign::collected_salvage(restored.ledgers()) == tallies,
+            "the battle result keeps every player's own salvage, zero included, also after a restore");
         expect(battle.state_sha256() == restored.state_sha256(), "restored salvage continues identically without repeating payments");
         if (reference.empty()) reference = battle.state_sha256();
         else expect(reference == battle.state_sha256(), "salvage is deterministic on 1/2/4/8 workers");
@@ -355,7 +358,87 @@ void ai_module_refusal_contracts() {
     }
 }
 
+// WGT-121: a marker and an ordinary map object can both carry a distribution.
+static void map_spawn_contracts() {
+    auto tables = synthetic_tables();
+    auto& pad = tables.units.back();
+    pad.affiliation = "Absent, Empire, Rebel";
+    pad.movement.layer_z_adjust = whole(7);
+    auto inputs = synthetic_inputs(tables);
+    const auto choices = [](const std::string& text) {
+        data::EffectiveObject object;
+        data::EffectiveValue field;
+        field.value.name = "Map_Load_Spawn_Table";
+        field.value.raw_text = text;
+        object.values.push_back(std::move(field));
+        return skirmish::map_load_spawns(object);
+    };
+    expect(choices("Pad, 0, Ship, -2, Dangling").empty(), "nonpositive and incomplete pairs leave the source alone");
+    auto source = marker(5, "RenamedSource", 321);
+    source.owner_index = 2;
+    source.position->z = whole(12);
+    source.orientation_degrees = Vec3{whole(90), {}, whole(37)};
+    source.map_load_spawns = choices("Pad, 1,");
+    inputs.placements.push_back(source);
+    auto other = marker(6, "OtherSource", 456);
+    other.owner_index = 2; other.marker = false;
+    other.map_load_spawns = choices("Ship 1");
+    inputs.placements.push_back(other);
+    auto miss = marker(7, "MissingTarget", 777);
+    miss.owner_index = 2; miss.map_load_spawns = choices("Unresolved 1");
+    inputs.placements.push_back(miss);
+    auto filtered = source; filtered.record = 8; filtered.enable_at_level = 1;
+    inputs.placements.push_back(filtered);
+    auto ordinary = inputs.placements[3]; ordinary.record = 9; ordinary.position->x = whole(900);
+    inputs.placements.push_back(ordinary);
+    skirmish::Fixture fixture; fixture.map = inputs.map; fixture.map_sha256 = inputs.map_sha256;
+    fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, false, {}}};
+    const auto build = [&] {
+        return take(skirmish::build_selected_start(fixture, inputs, {}, true,
+            [](const auto& p, const auto&, auto) { return p.enable_at_level == 0; }));
+    };
+    const auto start = build();
+    expect(start.units.size() == 4 && start.units[0].record == 4 && start.units[1].record == 9
+        && start.units[2].record == 5 && start.units[3].record == 6, "deferred actors follow all ordinary records in source order");
+    expect(start.removed.size() == 4 && start.removed[2].reason == battle::Removal::map_load_spawn
+        && start.removed[3].reason == battle::Removal::campaign_branch, "unresolved hits consume the source and branch rejection comes first");
+    if (start.units.size() != 4) return;
+    const auto& station = start.units[2];
+    expect(station.type == "Pad" && station.state.owner == 2 && station.state.position == Vec3{whole(321), {}, whole(19)}
+        && station.yaw_degrees == whole(37) && station.state.rotation.x != Fixed{} && !station.dropped_orientation_degrees,
+        "the first present affiliation owns the replacement at the source pose with the new type's height");
+    expect(start.units[3].type == "Ship" && start.units[3].state.owner == start.units[0].state.owner,
+        "without an affiliated player the source owner remains");
+    {
+        // BHR-07: record 7 drew no object and carries no hint; its marker is gone for the battle scripts too.
+        const auto lists = [&](const bool campaign, const std::string& type) {
+            auto entered = start;
+            if (!entered.setup.skirmish) entered.setup.skirmish.emplace();
+            entered.setup.skirmish->campaign_origin = campaign;
+            const auto scripts = skirmish::ai_setup(entered, inputs, tables);
+            return std::any_of(scripts.map_objects.begin(), scripts.map_objects.end(),
+                [&](const auto& object) { return object.type == battle::type_id(type); });
+        };
+        expect(!lists(true, "MissingTarget"), "a consumed source without a hint is no script object of a campaign battle");
+        expect(lists(true, "AttackerPoint"), "a marker without a spawn table stays a script object of a campaign battle");
+        expect(lists(false, "MissingTarget"), "outside the campaign a spawn table does not hide its marker");
+    }
+    inputs.placements[4].map_load_spawns = choices("Pad 0.25, Ship 0.25");
+    bool saw_pad = false, saw_ship = false, saw_miss = false;
+    for (unsigned seed = 0; seed < 32; ++seed) {
+        fixture.seed = seed;
+        const auto rolled = build();
+        expect(rolled.removed.size() == 4 && !rolled.units.empty() && rolled.units.back().record == 6, "a miss also consumes its source");
+        const auto found = std::find_if(rolled.units.begin(), rolled.units.end(), [](const auto& u) { return u.record == 5; });
+        if (found == rolled.units.end()) saw_miss = true;
+        else if (found->type == "Pad") saw_pad = true;
+        else if (found->type == "Ship") saw_ship = true;
+    }
+    expect(saw_pad && saw_ship && saw_miss, "a partial table can miss or choose either target");
+}
+
 void nonparticipant_team_contracts() {
+    map_spawn_contracts();
     auto tables = tables_for_entry();
     auto modifier = tables.units.front(); modifier.id = "RenamedPlanetModifier";
     modifier.production.upgrade_object = true; modifier.victory_relevant = false;
@@ -431,6 +514,16 @@ void nonparticipant_team_contracts() {
         const auto projected = take(campaign::space_entry_presentation_start(mapped_entry.conflict, mapped.map));
         expect(!map_objects(mapped_entry.start).empty() && map_objects(projected) == map_objects(mapped_entry.start),
             "WGT-127: a carried map object keeps its map record in the projected presentation start");
+        // #12688: a refused scene names which of its three identities differs.
+        const auto refusal = [&](const auto& change) {
+            auto altered = mapped_entry.conflict; change(altered.tactical);
+            const auto refused = campaign::space_entry_presentation_start(altered, mapped.map);
+            return refused ? std::string{} : refused.error().message;
+        };
+        expect(refusal([](auto& setup) { setup.content_identity[0] ^= 1U; }).find("differs: unit tables ") != std::string::npos
+            && refusal([](auto& setup) { setup.skirmish->map += "x"; }).find("differs: map '") != std::string::npos
+            && refusal([](auto& setup) { setup.skirmish->map_sha256 += "0"; }).find("differs: map hash ") != std::string::npos,
+            "a scene refused for its identity says whether the map, the map hash or the unit tables differ");
     }
     auto filtered = mapped; filtered.map.factions[3].can_control_planets = true;
     filtered.map.placements.back().branched_discardable = true;
@@ -1082,6 +1175,18 @@ void preparation_contracts() {
             core::Diagnostic other; other.code = code;
             expect(!campaign::stock_name_skippable(other), "CGS-22 negative control: any other resolve failure still fails prepare");
         }
+    }
+    {   // #11248 (CGS-28): a campaign with a map per planet is prepared up to the planet limit; each limit names itself, its
+        // count and its bound.
+        expect(static_cast<bool>(campaign::space_entry_preparation_limit(200, 5000)), "200 space maps are within the limit");
+        expect(static_cast<bool>(campaign::space_entry_preparation_limit(campaign::campaign_max_planets, gc::galactic_max_objects)),
+            "a campaign at its planet limit, each planet with its own map, is within the limit");
+        const auto maps = campaign::space_entry_preparation_limit(campaign::space_entry_max_maps + 1, 0);
+        expect(!maps && maps.error().message.find("4097 space maps") != std::string::npos
+            && maps.error().message.find("limit of 4096") != std::string::npos, "the map limit names its count and bound");
+        const auto types = campaign::space_entry_preparation_limit(0, gc::galactic_max_objects + 1);
+        expect(!types && types.error().message.find("1000001 object types") != std::string::npos
+            && types.error().message.find("limit of 1000000") != std::string::npos, "the type limit names its count and bound");
     }
     const auto tables = tables_for_entry(); auto input = entry_inputs(tables);
     campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2;

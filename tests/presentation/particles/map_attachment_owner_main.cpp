@@ -740,10 +740,48 @@ void test_clock() {
            "the owed count does not overflow at the end of the tick range");
 }
 
+// A frame at 10 fps owes three samples: all of them step, the newest one alone is uploaded.
+void test_late_frame_uploads_once() {
+    RecordingBackend backend, reference_backend;
+    particles::EffectRegistry registry(backend), reference(reference_backend);
+    registry.set_stream_hashes(false);
+    const std::vector handles{registry.spawn(attached_spray(), 3, 64).value(), registry.spawn(attached_spray(), 4, 64).value()};
+    const std::vector same{reference.spawn(attached_spray(), 3, 64).value(), reference.spawn(attached_spray(), 4, 64).value()};
+    const auto camera = test_camera();
+    std::vector<particles::EffectFrameStats> stats, expected;
+    const std::vector<std::uint8_t> unread(handles.size(), std::uint8_t{1});
+    std::uint32_t frames = 0;
+    std::size_t newest = 0;
+    const auto frame = [&](const std::uint32_t tick) {
+        backend.record.clear();
+        return particles::map_owner_frame(registry, frames, tick, [&](const bool last) {
+            newest += last ? 1U : 0U;
+            const std::vector<float> deltas(handles.size(), particles::map_owner_delta(frames++));
+            const auto skip = last ? std::span<const std::uint8_t>{} : std::span<const std::uint8_t>{unread};
+            return bool(registry.advance_all(handles, deltas, camera, stats, skip, unread));
+        });
+    };
+    for (std::uint32_t tick = 0; tick < 12; ++tick)
+        expect(frame(tick) && frames == tick + 1, "a frame on time takes its one sample");
+    expect(backend.record.size() == 2, "a frame on time uploads each emitter once");
+    expect(frame(14) && frames == 15 && backend.record.size() == 2, "a late frame takes three samples and uploads each emitter once");
+    const auto late = backend.record;
+    for (std::uint32_t sample = 0; sample < 15; ++sample) {
+        reference_backend.record.clear();
+        expect(bool(reference.advance_all(same, particles::map_owner_delta(sample), camera, expected)), "the reference steps");
+    }
+    expect(late == reference_backend.record, "the late frame shows what fifteen frames on time would show");
+    expect(newest == 13, "each frame names its newest sample once");
+    expect(frame(14) && frames == 15 && backend.record.empty(), "a frame that owes nothing uploads nothing");
+    expect(frame(60) && frames == 45 && backend.record.size() == 2, "a stall uploads once per frame of its catch-up");
+    expect(!particles::map_owner_frame(registry, frames, 60, [](bool) { return false; }), "a failed sample ends the frame");
+}
+
 } // namespace
 
 int main() {
     test_clock();
+    test_late_frame_uploads_once();
     test_construction_pose();
     test_owner_transition();
     test_reference_release_without_drain();

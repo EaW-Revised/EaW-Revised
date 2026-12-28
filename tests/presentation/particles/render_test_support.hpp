@@ -98,6 +98,7 @@ struct LegacyEmitter final {
     std::uint32_t spawn_during_life{0xffffffffU};
     float parent_link_strength{};
     float velocity_x{};
+    float gravity{};
     std::uint32_t mesh_mode{};
 };
 inline Bytes legacy_emitter(const LegacyEmitter& spec) {
@@ -113,6 +114,7 @@ inline Bytes legacy_emitter(const LegacyEmitter& spec) {
     append(properties, mini(0x41, flag(spec.tail)));
     append(properties, mini(0x42, scalar(spec.tail_size)));
     append(properties, mini(0x46, flag(spec.no_depth)));
+    if (spec.gravity != 0) append(properties, mini(0x0c, scalar(spec.gravity)));
     if(spec.mesh_mode)append(properties,mini(0x34,integer(spec.mesh_mode)));
     if(spec.parent_link_strength!=0){
         append(properties, mini(0x28, scalar(spec.parent_link_strength)));
@@ -236,6 +238,13 @@ bool lane_twin_matches(const std::function<void(const std::function<void()>&)>& 
                        const particles::StepExecutor* executor);
 void test_authored_effect_capacity_and_reset();
 void test_offscreen_updates_and_bounds();
+void test_needed_storage();
+void test_needed_storage_matches_full_on_workers(const std::function<const particles::StepExecutor*(std::size_t)>& pool);
+void test_growth_without_memory_turns_births_away();
+void test_draw_growth_without_memory_keeps_the_last_frame();
+void test_growth_stops_at_the_reserve();
+void test_hidden_steps_spread();
+void test_spread_effect_enters_view_like_before();
 void test_empty_stream_residency();
 void test_clean_present_matches_rebuild();
 void test_unmoved_frame_keeps_streams();
@@ -243,12 +252,19 @@ void test_clean_present_resubmits_after_incomplete_update();
 void test_clean_present_resubmits_only_deferred_instance();
 void test_clean_present_matches_rebuild_for_every_input();
 void test_clean_present_resubmits_deferred_moved_instance();
+void test_camera_present_keeps_streams();
+void test_camera_present_resubmits_after_incomplete_update();
+void test_put_off_update_keeps_streams();
+void test_grown_outline_holds_followed_particles();
+void test_unseen_linked_effects_match_rebuild();
 void test_ordered_run_commits_in_order();
 void test_ordered_spread();
+void test_slot_marks();
 void test_diagnostic_switches();
 void test_pipelined_commit_matches_serial_batches();
 void test_pipelined_commit_off_when_backend_forbids_overlap();
 void test_async_advance_matches_advance_all();
+void test_async_advance_keeps_unseen_effects();
 void test_async_advance_falls_back_and_joins();
 void test_intermediate_geometry();
 void test_lazy_packing_matches_eager_commit();
@@ -258,6 +274,7 @@ void test_lazy_packing_keeps_merged_groups_current_after_failures();
 void test_pipelined_failure_keeps_a_prefix_and_recovers();
 void test_catchup_screen_space_decision();
 void test_hero_glow();
+void test_still_cloud();
 
 inline std::vector<std::uint64_t> run(RecordingBackend& backend, const std::uint32_t seed, const int frames) {
     particles::EffectRegistry registry(backend);
@@ -290,6 +307,7 @@ inline particles::SystemDefinition mesh_system(const particles::MeshSpawnMode mo
 void test_parser_retains_renderer_fields();
 void test_death_burst_ignores_parent_velocity();
 void test_parent_link_rejection();
+void test_unresolved_child_link();
 void test_plan_policy();
 void test_quad_geometry();
 // Instanced particles (render_instanced_tests.cpp).
@@ -313,6 +331,7 @@ void test_script_particle_spawn_slices();
 void test_emitter_glow_follows_turning_pose();
 void test_present_allocates_nothing();
 void test_legacy_moving_kite();
+void test_falling_kite_reference();
 void test_v1_kite_wins_over_xy_plane();
 void test_camera_and_attachment_frames();
 void test_mesh_registry_boundary();

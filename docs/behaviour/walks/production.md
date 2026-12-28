@@ -380,15 +380,19 @@ team, teammates share its start, and the team has one faction (WSS-17/18/54).
 An eligible allied station is therefore unreachable, including in the current
 1v1 setup: **only the no-eligible-holder branch can occur**. The remake destroys
 held upgrades on combat holder death or `stage_remove` and removes their
-bonuses. It implements no rehoming search. Staging updates held objects,
+bonuses. Staging updates held objects,
 cached profiles and existing durability before publishing, so a birth before
 the next tick uses the remaining sources immediately.
 
-The debug build's alternate-holder behavior remains a sourced note for GC or
-mods, outside this skirmish change and tracked as nice-to-have alternate-holder
-support (legacy EAWR-1016).
-Complete holder ownership-change propagation and original holder search order
-remain unverified within that deferred work; neither is pending capture work.
+A custom map or mod can give a side several stations. In space skirmish a held
+upgrade then moves to the first live unit of an allied player whose menu lists it
+for the upgrade owner's faction: `prune_upgrade_holders`, the upgrade transfer
+between allied stations (legacy EAWR-1016). A mining facility's own upgrades keep
+their U-BP-6 rule. Two project choices: a pending
+level-up (which WSL-31 consumes on the station that bought it) is lost with its
+station instead of moving, and the search runs in entity order. The original
+search order remains unverified, as does complete holder ownership-change propagation.
+Neither is pending capture work.
 Campaign persistence remains outside the skirmish scope.
 
 WPR-55 (project performance rule): production-count aggregation and bonus application use copied inputs and
@@ -446,7 +450,7 @@ ability subset. This does not disable its ordinary weapons or upgrade bonuses.
 | ID | Remaining question | Source boundary |
 |---|---|---|
 | WPR-53 | Station replacement lifetime of attack targets and other non-held references. Still unverified: Station upgrade explicitly transfers held upgrades and hardpoint state before destroying the old station. Arbitrary non-held attack/reference observers depend on later detach callbacks, which are not exhaustively traced by that replacement body. | EUS-25 |
-| WPR-57 | Arbitrary non-death holder deletion and holder-search order (mod/campaign boundary). Still unverified: The stock no-eligible-holder branch is already sourced. Arbitrary non-death deletion and alternate-holder search ordering require their deletion/search callers; these mod/campaign boundaries remain deferred outside stock M2. | EUS-25 |
+| WPR-57 | Arbitrary non-death holder deletion and holder-search order (mod/campaign boundary). Still unverified: The stock no-eligible-holder branch is already sourced. Arbitrary non-death deletion and alternate-holder search ordering require their deletion/search callers; the remake searches in entity order until they are read. | EUS-25 |
 
 ## WPR-78: Ground-only upgrade cards in space
 
@@ -491,6 +495,20 @@ Captures remain private.
 | WPR-76 | Hovering the completed armor icon opens the normal encyclopedia panel near the lower-left HUD, with the upgrade name, class and bonus description. A single left click and a single right click on that icon, after panning away from the selected station, leave the camera and selected station unchanged. | Retail capture, 2026-10-20. Double click and clicks on an in-progress entry remain unverified. |
 | WPR-77 | The dock is present in space 1v1 as well as 2v2, so a teammate is not required for it to appear. It is also present in land 1v1: Survival Training bought normally at the barracks appears at the same right-edge anchor with a 6% label, then remains without that label on completion. | Retail capture, 2026-10-20, space Coruscant and land Naboo, local Empire. Land 2v2 and other factions were not separately captured. |
 
+
+## WPR-87: Tech lost with a tech card
+
+**WPR-87 (debug build, WP-31).** When an object whose type authors
+`Tactical_Destruction_Decrements_Tech_Level` is destroyed in a standalone
+tactical battle, its **owner** loses one tech level. The result stays between
+zero and the owner's maximum. Allies keep theirs, although completing the same
+card raised every same-faction ally (WPR-22 step 5). A tactical battle inside a
+campaign does not lower tech, unless skirmish rules are forced there.
+
+If WPR-57 also holds for land producers, a card is destroyed only when no other
+allied producer can take it. That was read for stations only. Stock data authors
+the tag on the six land command tech cards. **Ours:** missing. A card that finds
+no new holder expires and leaves the tech level unchanged (legacy EAWR-654).
 
 ## WPR-85: Generic space purchase adapter coverage
 

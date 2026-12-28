@@ -27,6 +27,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace eawr::presentation::godot_backend::detail {
 
@@ -147,6 +148,52 @@ private:
     std::mutex mutex_;
     std::map<AtlasPageKey, std::weak_ptr<const Payload>> pages_;
     std::map<AtlasStampKey, std::weak_ptr<const Payload>> stamps_;
+};
+
+// The engine textures made of whole picture files, by file and drawn size, so screens that show the same picture at the
+// same size share one (a 3840 x 2160 skin picture is 32 MiB on the card, and every screen used to make its own). Weak: it
+// stores the textures' instance ids, and `alive(id)` says whether one still exists.
+class PictureIndex final {
+public:
+    struct Made final {
+        std::int32_t width{}, height{};
+        std::uint64_t id{};
+    };
+    struct File final {
+        std::int32_t texel_width{}, texel_height{};
+        std::vector<Made> made; // the living ones, oldest first; empty: nothing to share
+
+        // The texture drawn at this size, or 0.
+        [[nodiscard]] std::uint64_t sized(const std::int32_t width, const std::int32_t height) const {
+            for (const Made& one : made) {
+                if (one.width == width && one.height == height) return one.id;
+            }
+            return 0;
+        }
+    };
+
+    template <class Alive>
+    [[nodiscard]] File find(const AtlasStampKey& file, Alive&& alive) {
+        const std::lock_guard lock(mutex_);
+        const auto found = files_.find(file);
+        if (found == files_.end()) return {};
+        std::erase_if(found->second.made, [&](const Made& one) { return !alive(one.id); });
+        if (!found->second.made.empty()) return found->second;
+        files_.erase(found);
+        return {};
+    }
+
+    void add(const AtlasStampKey& file, const std::int32_t texel_width, const std::int32_t texel_height, const Made& made) {
+        const std::lock_guard lock(mutex_);
+        File& entry = files_[file];
+        entry.texel_width = texel_width;
+        entry.texel_height = texel_height;
+        entry.made.push_back(made);
+    }
+
+private:
+    std::mutex mutex_;
+    std::map<AtlasStampKey, File> files_;
 };
 
 } // namespace eawr::presentation::godot_backend::detail

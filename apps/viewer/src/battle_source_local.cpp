@@ -1,6 +1,7 @@
 #include "battle_source_internal.hpp"
 #include "battle_source_draw.hpp"
 #include "live_session_internal.hpp"
+#include "settings_store.hpp"
 #include "skirmish_prepare.hpp"
 #include "skirmish_early_prepare.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -123,17 +124,43 @@ void timeline_note(LoadSideChannel& channel, const char* kind, std::string text)
 } // namespace
 
 namespace {
+// Whether every volume the models come from reported no seek penalty (several readers help only there).
+[[nodiscard]] bool solid_state_volumes(const std::vector<std::filesystem::path>& volumes) {
+    std::vector<units::DiskKind> kinds;
+    for (const auto& root : volumes) {
+        std::error_code error;
+        const auto absolute = std::filesystem::absolute(root, error);
+        kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
+    }
+    return units::slowest_disk(kinds) == units::DiskKind::solid_state;
+}
+
+// Beside the preparation's scripts and the screen the player still looks at: fewer than the unit tables' readers.
+constexpr unsigned effect_model_readers = 4;
+
 // What the local preparation's stages hand to one another.
 struct LocalPrep final {
     skirmish::Fixture fixture = skirmish::m2_fixture();
     std::optional<PreparedSkirmish> prepared;
-    std::optional<units::UnitTables> tables;
+    // Published inputs stay at the same address through preparation, source and view.
+    // The effects thread holds its own references, including on failure or cancellation.
+    std::shared_ptr<const units::UnitTables> tables;
+    bool set_tables(std::optional<units::UnitTables> loaded) {
+        if (!loaded) return false;
+        tables = std::make_shared<const units::UnitTables>(std::move(*loaded));
+        return true;
+    }
     std::optional<skirmish::StartInputs> inputs;
     std::optional<battle::BattleStart> start;
     std::vector<core::Diagnostic> skipped;
-    std::optional<skirmish::SessionContent> content;
+    std::shared_ptr<const skirmish::SessionContent> content;
     std::optional<AttractInputs> attract; // attract only; stages 1-3 read these instead of the view's options
     bool head_done{}; // stages 1-3 ran ahead of Start (skirmish_early_prepare.hpp); stages 2 and 3 have nothing left to do
+    // Stage 4, here from the preparation ahead of Start or from the stages themselves. The source takes them.
+    std::shared_ptr<BattleScoring> scoring;
+    std::optional<platform::LiveAi> ai;
+    // Last so dropping a preparation stops and joins its effects first.
+    std::shared_ptr<BattleEffectsAhead> effects;
 };
 
 // What stages 1-3 read, copied on the main thread when the stages are built: they run on the load worker, or ahead of
@@ -151,6 +178,7 @@ struct HeadParams final {
     std::optional<std::int64_t> selected_credits;
     std::filesystem::path load_path;
     std::shared_ptr<SavedBattlePreparation> saved_preparation;
+    bool manual_abilities{}; // AB-45: a new solo battle of a player whose autofire default is off
     scene::VfsAssetCache::StoreHandle store; // the decoded-model store; null: the mount's
     [[nodiscard]] bool attract() const noexcept { return kind == LocalStartKind::attract; }
 };
@@ -217,22 +245,16 @@ bool head_tables(LocalPrep& prep, LoadSideChannel& channel, const vfs::Vfs& file
         if (auto plan = plan_attract(fixture, filesystem, catalog, prep.attract->placement_names, channel.cancel.get())) {
             // All dependencies have been planned. The temporary index has already been released.
             prep.inputs = std::move(plan->inputs);
-            prep.tables = load_attract_tables(*prep.attract, channel, filesystem, catalog, failure,
-                fixture.map, plan->missing, "tables");
-            return prep.tables.has_value();
+            return prep.set_tables(load_attract_tables(*prep.attract, channel, filesystem, catalog, failure,
+                fixture.map, plan->missing, "tables"));
         }
     }
+    if (params.manual_abilities) for (auto& slot : fixture.slots) if (slot.human) slot.abilities_autofire = false;
     if (params.kind == LocalStartKind::selected && !prep.prepared) {
         auto result = [&]() {
             if (!channel.defer) return prepare_skirmish(fixture, filesystem, catalog, params.use_model_facts);
-            std::vector<units::DiskKind> kinds;
-            for (const auto& root : params.model_volumes) {
-                std::error_code error;
-                const auto absolute = std::filesystem::absolute(root, error);
-                kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
-            }
             scene::ModelPrefetchOptions options;
-            options.solid_state = units::slowest_disk(kinds) == units::DiskKind::solid_state;
+            options.solid_state = solid_state_volumes(params.model_volumes);
             options.store = params.store;
             scene::ModelPrefetch prefetch(filesystem, options);
             return prepare_skirmish(fixture, filesystem, catalog, params.use_model_facts, &prefetch, channel.cancel.get(),
@@ -241,10 +263,9 @@ bool head_tables(LocalPrep& prep, LoadSideChannel& channel, const vfs::Vfs& file
         if (!result) { failure = result.error().message; return false; }
         prep.prepared.emplace(std::move(result).value());
     }
-    prep.tables = prep.prepared ? std::optional<units::UnitTables>(std::move(prep.prepared->tables))
+    return prep.set_tables(prep.prepared ? std::optional<units::UnitTables>(std::move(prep.prepared->tables))
         : params.attract() ? load_attract_tables(*prep.attract, channel, filesystem, catalog, failure, fixture.map, {}, "tables")
-                  : load_start_tables(filesystem, catalog, failure, fixture.map, params.use_model_facts);
-    return prep.tables.has_value();
+                  : load_start_tables(filesystem, catalog, failure, fixture.map, params.use_model_facts));
 }
 
 // 2: the start inputs (and, for a demo map, the tables of the types its placed forces name).
@@ -259,14 +280,14 @@ bool head_inputs(LocalPrep& prep, LoadSideChannel& channel, const vfs::Vfs& file
         if (!inputs) { failure = "live session start inputs: " + core::format_diagnostic(inputs.error()); return false; }
         prep.inputs = std::move(inputs).value();
     }
-    prep.inputs->tables = &*tables;
+    prep.inputs->tables = tables.get();
     if (params.destroyed_planet) prep.inputs->destroyed_planet_backdrop = true;
     if (params.attract() && !planned) {
         const auto missing = missing_placed_types(*prep.inputs, *tables);
         if (!missing.empty()) {
             auto extended = load_attract_tables(*prep.attract, channel, filesystem, catalog, failure, prep.fixture.map, missing, "placed");
-            if (!extended) return false;
-            tables = std::move(extended); prep.inputs->tables = &*tables;
+            if (!prep.set_tables(std::move(extended))) return false;
+            prep.inputs->tables = tables.get();
         }
     }
     return true;
@@ -339,12 +360,45 @@ bool head_session(LocalPrep& prep, LoadSideChannel& channel, const HeadParams& p
             + std::to_string(prep.tables->units.size()) + " start=" + hex(start.identity.sha256) + " skipped="
             + std::to_string(skipped.size()));
     }
-    prep.content = std::move(content).value();
+    prep.content = std::make_shared<const skirmish::SessionContent>(std::move(content).value());
+    return true;
+}
+
+// 4: the authoritative scoring, then the AI scripts (#79: the retail freestore of each AI player, from the mounted FoC
+// scripts). Nothing left to do for a part the preparation ahead of Start has built.
+bool head_scoring(LocalPrep& prep, const vfs::Vfs& filesystem, const data::Catalog& catalog, std::string& failure) {
+    if (prep.scoring) return true;
+    core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
+    std::map<tactical::PlayerId, std::string> factions;
+    std::set<tactical::PlayerId> humans;
+    for (const auto& player : prep.start->players) {
+        factions.emplace(player.player.player_id, player.faction);
+        if (player.human) humans.insert(player.player.player_id);
+    }
+    auto scoring = BattleScoring::create(filesystem, catalog, *prep.tables, std::move(factions), prep.fixture.map, std::nullopt, std::move(humans),
+        prep.start->setup.seed);
+    if (!scoring) {
+        failure = "authoritative scoring: " + core::format_diagnostic(scoring.error());
+        return false;
+    }
+    prep.scoring = std::move(scoring).value();
+    return true;
+}
+
+bool head_ai_scripts(LocalPrep& prep, const vfs::Vfs& filesystem, std::string& failure) {
+    if (prep.ai) return true;
+    core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
+    auto ai = platform::live_ai(*prep.start, *prep.inputs, *prep.tables, filesystem, prep.scoring);
+    if (!ai) {
+        failure = "live session AI scripts: " + core::format_diagnostic(ai.error());
+        return false;
+    }
+    prep.ai = std::move(ai).value();
     return true;
 }
 } // namespace
 
-// Stages 1-3 of a single-player skirmish, run ahead of Start (engine-free, any thread).
+// Stages 1-3 of a skirmish, and stage 4 of a single-player one, run ahead of Start (engine-free, any thread).
 struct SkirmishHead final {
     std::shared_ptr<const BattleContent> content; // keeps the Vfs and catalog the preparation names alive
     std::shared_ptr<LocalPrep> prep;
@@ -359,6 +413,7 @@ std::optional<SkirmishEarly> prepare_skirmish_head(const SkirmishEarlyRequest& r
     HeadParams params;
     params.selected_options = request.options;
     params.use_model_facts = !request.multiplayer;
+    params.manual_abilities = request.manual_abilities && !request.multiplayer;
     params.model_volumes = {request.content->game_root};
     for (const auto& layer : vfs::mod_chain_folders(request.content->mod_root)) params.model_volumes.push_back(layer);
     // Its own model store: the scene on screen (the menu's battle) keeps its cache and budget exactly as they are.
@@ -382,6 +437,28 @@ std::optional<SkirmishEarly> prepare_skirmish_head(const SkirmishEarlyRequest& r
         return early;
     }
     prep->head_done = true;
+    // Single player: the scripts too. A battle without AI leaves them unused; a part that fails here is built again by its own
+    // stage after Start, which reports it. A LAN/online battle builds them after Start, as before.
+    if (!request.multiplayer) {
+        // Beside the scripts, on a thread of its own: the battle effects' data, which the battle would otherwise wait for. It
+        // decodes into the preparation's model store, never the mount's, and keeps the content alive itself.
+        prep->effects = std::make_shared<BattleEffectsAhead>([content = request.content, store = params.store,
+                                                              tables = prep->tables, session = prep->content,
+                                                              readers = request.effect_models_ahead && solid_state_volumes(params.model_volumes)
+                                                                  ? effect_model_readers : 0U](
+                                                                 viewer::AheadControl& control) {
+            auto data = std::make_unique<BattleEffectsData>(*content->filesystem, *content->catalog);
+            data->prepare_data(*tables, session->combat, store, &control, readers);
+            return data;
+        });
+        std::string scripts_failure;
+        const bool scored = head_scoring(*prep, filesystem, catalog, scripts_failure);
+        if (cancelled.load()) return std::nullopt;
+        if (scored) static_cast<void>(head_ai_scripts(*prep, filesystem, scripts_failure));
+        if (cancelled.load()) return std::nullopt;
+        // A Start that comes first takes the effects while they are still made; a changed choice stops them.
+        if (!viewer::finish_or_hand_over(*prep->effects, cancelled, request.started.get())) return std::nullopt;
+    }
     early.head = std::make_shared<SkirmishHead>(SkirmishHead{request.content, std::move(prep)});
     return early;
 }
@@ -407,6 +484,10 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
     params.selected_credits = options_.skirmish_credits;
     params.load_path = options_.load_path;
     params.saved_preparation = options_.saved_preparation;
+    // AB-45: a new solo battle follows the local profile. A multiplayer battle's rows already hold each player's agreed
+    // preference, and a save keeps the one it was recorded with.
+    params.manual_abilities = kind == LocalStartKind::selected && !options_.lan && options_.load_path.empty()
+        && local_manual_abilities();
     // The stages 1-3 the setup screen or the lobby ran ahead for exactly this battle (skirmish_early_prepare.hpp), if any.
     // Taken only for a selected start with none of the inputs the early preparation leaves at their defaults.
     const bool multiplayer = static_cast<bool>(options_.lan);
@@ -425,6 +506,7 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
     stages.push_back([&filesystem, &catalog, holder, channel, params, early, multiplayer](std::string& failure) -> bool {
         if (early && !early->consumed && early->request.multiplayer == multiplayer
             && early->request.options == params.selected_options && early->request.content
+            && (multiplayer || early->request.manual_abilities == params.manual_abilities)
             && early->request.content->filesystem.get() == &filesystem && early->request.content->catalog.get() == &catalog) {
             early->consumed = true;
             // On the load worker: the main thread keeps polling while the early job finishes. A job that was cancelled or
@@ -447,40 +529,28 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         if ((*holder)->head_done) return true;
         return head_session(**holder, *channel, params, failure);
     });
-    // 4: the AI scripts and the authoritative scoring.
-    stages.push_back([this, &filesystem, &catalog, holder](std::string& failure) -> bool {
-        const auto local = *holder;
-        if (!options_.ai.value_or(true)) return true;
-        // #79: the retail freestore of each AI player, from the mounted FoC scripts.
-        core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
-        auto& start = *local->start;
-        std::map<tactical::PlayerId, std::string> factions;
-        std::set<tactical::PlayerId> humans;
-        for (const auto& player : start.players) {
-            factions.emplace(player.player.player_id, player.faction);
-            if (player.human) humans.insert(player.player.player_id);
-        }
-        auto scoring = BattleScoring::create(filesystem, catalog, *local->tables, std::move(factions), local->fixture.map, std::nullopt, std::move(humans));
-        if (!scoring) {
-            failure = "authoritative scoring: " + core::format_diagnostic(scoring.error());
-            return false;
-        }
-        scoring_ = std::move(scoring).value();
+    // 4: the AI scripts and the authoritative scoring. On the load worker too: a Lua state belongs to no thread, only to one at a time.
+    const bool with_ai = options_.ai.value_or(true); // read here, on the main thread
+    stages.push_back([this, &filesystem, &catalog, holder, with_ai](std::string& failure) -> bool {
+        if (!with_ai) return true;
+        if (!head_scoring(**holder, filesystem, catalog, failure)) return false;
+        scoring_ = (*holder)->scoring;
         return true;
     });
-    stages.push_back([this, &filesystem, holder](std::string& failure) -> bool {
-        const auto local = *holder;
-        if (!options_.ai.value_or(true)) return true;
-        core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
-        auto& start = *local->start;
-        auto ai = platform::live_ai(start, *local->inputs, *local->tables, filesystem, scoring_);
-        if (!ai) {
-            failure = "live session AI scripts: " + core::format_diagnostic(ai.error());
+    stages.push_back([this, &filesystem, holder, channel, with_ai](std::string& failure) -> bool {
+        // Only handles move. The battle can bind its slots, icons, input and fog while effects
+        // read the same immutable data. The join still precedes projectile slots and population.
+        if (channel->cancel->load()) {
+            if ((*holder)->effects) (*holder)->effects->stop();
+            failure = "load cancelled";
             return false;
         }
-        for (const auto& note : ai.value().load_notes) std::cerr << core::format_diagnostic(note) << std::endl;
-        ai_scripts_ = std::move(ai.value().scripts);
-        ai_players_ = std::move(ai.value().players);
+        if (!with_ai) return true;
+        if (!head_ai_scripts(**holder, filesystem, failure)) return false;
+        auto& ai = *(*holder)->ai;
+        for (const auto& note : ai.load_notes) std::cerr << core::format_diagnostic(note) << std::endl;
+        ai_scripts_ = std::move(ai.scripts);
+        ai_players_ = std::move(ai.players);
         return true;
     });
     // 5: the setup, the rules and the placed ships.
@@ -506,9 +576,9 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         if (!options_.lan && !attract) setup_->debug_permitted = true;
         setup_->queue_identities = true; // PU-17/63.
         content_ = std::move(local->content);
-        victory_ = skirmish::victory_rules(*start_, tables.value());
+        victory_ = skirmish::victory_rules(*start_, *tables);
         // #530: the skirmish economy (credits, the station build queues and hyperspace arrival).
-        auto economy = skirmish::economy_rules(*start_, inputs, tables.value());
+        auto economy = skirmish::economy_rules(*start_, inputs, *tables);
         if (!economy) {
             failure = "live session economy: " + core::format_diagnostic(economy.error());
             return false;
@@ -519,7 +589,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             skirmish::drop_skipped_menu_options(economy_, skirmish::skipped_type_ids(local->skipped), &dropped);
             for (const auto& line : dropped) std::cerr << "EAWR live session content: " << line << std::endl;
         }
-        tables_ = std::move(*tables);
+        tables_ = std::move(tables);
+        effects_ahead_ = std::move(local->effects);
         return true;
     });
     stages.push_back([this, &catalog, attract](std::string& failure) -> bool {

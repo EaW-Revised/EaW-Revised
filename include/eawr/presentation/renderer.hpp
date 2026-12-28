@@ -62,10 +62,32 @@ inline constexpr std::array<RenderPass, 4> render_pass_order{
     return 0;
 }
 
+// FOW-04: what a land map blends before its see-through objects, in the original's order: tracks lie in the ground, then
+// unit silhouettes, then the water plane, then the tracks on the water. Everything else see-through (priority 0) follows and
+// sorts by distance.
+inline constexpr std::int32_t ground_track_priority = -8;
+// S-42: then the solid objects whose pass blends. Full bodies first (a rock), then those with an alpha limit (grass), whose soft
+// edges lie over them.
+inline constexpr std::int32_t blended_solid_priority = -7;
+inline constexpr std::int32_t soft_solid_priority = -6;
+// LSD-09: the sky is blended here, but it lies behind all of that: first the domes, then what is added onto them (sun, moon).
+// Below the solid pass too: a hull that fades keeps that pass's priority while it is blended.
+inline constexpr std::int32_t sky_dome_priority = -20;
+inline constexpr std::int32_t sky_additive_priority = -19;
+inline constexpr std::int32_t silhouette_mark_priority = -5;
+inline constexpr std::int32_t silhouette_draw_priority = -4;
+inline constexpr std::int32_t water_priority = -3;
+inline constexpr std::int32_t water_track_priority = -2;
+
 enum class MaterialRoute : std::uint8_t {
     legacy_effect,
     modern_spatial,
 };
+
+// Godot Compatibility reserves units down to GL_MAX_TEXTURE_IMAGE_UNITS - 11.
+// GL 3.3 guarantees 16, leaving units 0..4 for each material. Assembly and
+// reflected admission must count against the same budget on every backend.
+inline constexpr std::size_t portable_material_samplers = 5U;
 
 [[nodiscard]] constexpr bool is_valid_material_route(const MaterialRoute route) noexcept {
     return route == MaterialRoute::legacy_effect || route == MaterialRoute::modern_spatial;
@@ -92,6 +114,34 @@ struct MaterialDescription final {
     // The program reads the authored binormal: the mesh upload carries it in CUSTOM0 as coefficients of the
     // tangent frame (legacy/family.hpp). A legacy family declares this itself; a translated program sets it here.
     bool authored_binormals{};
+    // The program reads the normal in the mesh's own space: the upload carries it in CUSTOM0 beside the placed one. Never together
+    // with authored_binormals. A legacy family declares this itself.
+    bool authored_normals{};
+    // The surface belongs to an object the original merges at map load: a family with stored_light_normals then lights it
+    // with the normal of its file (BML-01). Without it that family lights with the placed normal.
+    bool merged_object{};
+    // The caller made geometry, place or drawing order for exactly this program: a translated effect of the same surface
+    // must not take its place (legacy #12574).
+    bool own_program_only{};
+    // The program turns cards about the middle of their clump: the mesh upload carries it in UV2 (G-03). A legacy family declares
+    // this itself; a translated program sets it here.
+    bool clump_centres{};
+    float clump_bend{1.0F}; // the BendScale of such a translated program; a legacy family reads it from its bindings
+    // The effect does not read the strength of a fading object, so the surface keeps its full strength until the object is
+    // hidden (FW-31). A legacy family declares this itself.
+    bool keeps_strength{};
+    // Compiled translations share the immutable source with the admission and both
+    // renderer descriptions. Legacy selectors and caller-supplied shaders use program.
+    std::shared_ptr<const std::string> shared_program{};
+    [[nodiscard]] bool valid_program_storage() const noexcept {
+        return !shared_program || (program.empty() && route == MaterialRoute::modern_spatial);
+    }
+    [[nodiscard]] const std::string& program_text() const noexcept {
+        return shared_program ? *shared_program : program;
+    }
+    [[nodiscard]] bool same_program(const MaterialDescription& other) const noexcept {
+        return (shared_program && shared_program == other.shared_program) || program_text() == other.program_text();
+    }
 };
 
 struct PresentationTransform final {

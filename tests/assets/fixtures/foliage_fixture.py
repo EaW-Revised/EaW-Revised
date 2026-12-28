@@ -29,6 +29,7 @@ TREE_HEIGHT = 120.0
 TREE_BEND_SCALE = 1.0
 GRASS_HEIGHT = 40.0
 GRASS_BEND_SCALE = 0.5
+GRASS_OFFSET = 0.0  # of the box from the stored middle of its clump, along x
 
 OBJECTS = {
     "EAWR_FOLIAGE_TREE": "eawr_foliage_tree.alo",
@@ -108,21 +109,30 @@ def _prism(half_x: float, half_y: float, height: float):
     return vertices, indices
 
 
-def alo_bytes(shader: str, texture: str, bend_scale: float, half_x: float, half_y: float, height: float) -> bytes:
+def _clump_vertex(point, normal, uv) -> bytes:
+    """A vertex of a one-clump grass mesh: the clump's centre, (0, 0), in the first two of the four closing weights."""
+    return base._vertex(point, normal, uv)[:-16] + struct.pack("<4f", 0.0, 0.0, 0.0, 0.0)
+
+
+def alo_bytes(shader: str, texture: str, bend_scale: float, half_x: float, half_y: float, height: float,
+              offset: float = 0.0) -> bytes:
     bone_data = struct.pack("<iI", -1, 1) + struct.pack("<12f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0)
     bone = base._chunk(0x202, base._chunk(0x203, base._cstring("Root")) + base._chunk(0x205, bone_data), True)
     skeleton = base._chunk(0x200, base._chunk(0x201, struct.pack("<I", 1)) + bone, True)
     vertices, indices = _prism(half_x, half_y, height)
+    vertices = [((x + offset, y, z), normal, uv) for (x, y, z), normal, uv in vertices]
+    grass = shader == "Grass.fx"
+    encode = _clump_vertex if grass else base._vertex
     parameters = (base._chunk(0x10101, base._cstring(shader))
                   + base._chunk(0x10103, base._mini(1, base._cstring("BendScale"))
                                 + base._mini(2, struct.pack("<f", bend_scale)))
                   + base._chunk(0x10105, base._mini(1, base._cstring("BaseTexture"))
                                 + base._mini(2, base._cstring(texture))))
     geometry = (base._chunk(0x10001, struct.pack("<II", len(vertices), len(indices) // 3))
-                + base._chunk(0x10002, base._cstring("alD3dVertNU2"))
-                + base._chunk(0x10007, b"".join(base._vertex(*vertex) for vertex in vertices))
+                + base._chunk(0x10002, base._cstring("alD3dVertGrass" if grass else "alD3dVertNU2"))
+                + base._chunk(0x10007, b"".join(encode(*vertex) for vertex in vertices))
                 + base._chunk(0x10004, struct.pack(f"<{len(indices)}H", *indices)))
-    info = struct.pack("<I3f3fIII", 1, -half_x, -half_y, 0.0, half_x, half_y, height, 0, 0, 0)
+    info = struct.pack("<I3f3fIII", 1, offset - half_x, -half_y, 0.0, offset + half_x, half_y, height, 0, 0, 0)
     mesh = (base._chunk(0x401, base._cstring("Foliage")) + base._chunk(0x402, info)
             + base._chunk(0x10100, parameters, True) + base._chunk(0x10000, geometry, True))
     connections = base._chunk(0x601, base._mini(1, struct.pack("<I", 1)) + base._mini(4, struct.pack("<I", 0)))
@@ -149,7 +159,7 @@ def write_fixture_root(root: pathlib.Path) -> pathlib.Path:
     (models / OBJECTS["EAWR_FOLIAGE_TREE"]).write_bytes(
         alo_bytes("Tree.fx", "eawr_foliage_leaf.tga", TREE_BEND_SCALE, 8.0, 8.0, TREE_HEIGHT))
     (models / OBJECTS["EAWR_FOLIAGE_GRASS"]).write_bytes(
-        alo_bytes("Grass.fx", "eawr_foliage_blade.tga", GRASS_BEND_SCALE, 30.0, 10.0, GRASS_HEIGHT))
+        alo_bytes("Grass.fx", "eawr_foliage_blade.tga", GRASS_BEND_SCALE, 30.0, 10.0, GRASS_HEIGHT, GRASS_OFFSET))
     for name, rgba in TEXTURES.items():
         (data / "Art" / "Textures" / name).write_bytes(base.dds_bytes(rgba))
     (data / "XML" / "eawr_scene_objects.xml").write_text(objects_xml(), encoding="utf-8")

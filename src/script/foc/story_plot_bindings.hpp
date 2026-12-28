@@ -34,6 +34,10 @@ struct StoryPlotLink {
     std::vector<Plot> plots;
     std::map<std::string, std::uint32_t> by_name;        // exact file name -> index
     std::function<core::Result<void>(const sim::galactic::story::PlotCommand&)> apply;
+    // TL-S3: the TRIGGER_AI flags of a battle's own plot, for Check_Story_Flag: the read, and the clear of a reset check,
+    // which is committed in command order like the plot requests. Empty where the host keeps no such flags.
+    std::function<bool(sim::galactic::story::Player, std::string_view name)> flag;
+    std::function<void(sim::galactic::story::Player, std::string_view name)> clear_flag;
 
     [[nodiscard]] static std::shared_ptr<StoryPlotLink> from(std::span<const sim::galactic::story::SubPlotDef> definitions,
         std::function<core::Result<void>(const sim::galactic::story::PlotCommand&)> apply);
@@ -54,6 +58,9 @@ struct Host;
 void register_story_plot_bindings(authoritative::ScriptScheduler&, const std::shared_ptr<Host>&, std::vector<core::Diagnostic>& errors);
 // The same bindings for a host that is not the AI host (the galactic story scheduler's sub-plot scripts).
 void register_story_plot_bindings(authoritative::ScriptScheduler&, StoryPlotAccess, std::vector<core::Diagnostic>& errors, StoryTokenNames names = {});
+// TL-S3: whether the battle plot's flag `name` is set for `player`; `reset` stages its clear.
+[[nodiscard]] bool check_story_flag(authoritative::BindingContext&, const StoryPlotLink&, sim::galactic::story::Player player,
+    const std::string& name, bool reset);
 // The AI engine's commit of one staged request. Returns an empty string, or why the request was not applied.
 [[nodiscard]] std::string commit_story_plot(const Host&, const authoritative::ScriptCommand&);
 [[nodiscard]] std::string commit_story_plot(const StoryPlotLink*, const authoritative::ScriptCommand&);

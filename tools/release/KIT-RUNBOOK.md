@@ -64,13 +64,22 @@ dll, engine or launcher file (`--allow-binary-diff` names those explicitly); eve
 whose bytes differ is recorded in the `finish` section. Name-specific patterns are refused too: an `--allow-diff` pattern that matches any exe, dll, `.pck`/`.so`, engine, launcher, `project/bin` or
 `Revised` file in the kit or a reference is rejected (`--allow-binary-diff '*'` as well). Three rebuilt files cannot carry the build identity
 (`EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, the Bink helper); finish records their SHA-256 and whatever identities they embed under
-`identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. Pass
+`identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. The two helper
+programs (`project/common/`) may need only `kernel32.dll`; finish refuses one that needs more, such as
+the compiler's own runtime, one that loads libraries late, and one that is cut short. Pass
 `--expect-base <commit or ref>` to refuse a kit cut from anything else.
 
 `cut_kit.py --movie-decoder <folder>` puts the Windows movie decoder package (`third_party/ffmpeg/README.md`) into the kit. The first
 kit that has it, compared with a reference without it, needs `--allow-binary-diff 'project/bin/av*-eawr-6?.dll'
 --allow-binary-diff project/bin/eawr_movie.dll --allow-diff 'licenses/ffmpeg/*' --allow-diff 'sources/ffmpeg-*'` at finish. A release takes
 no such pattern, so its reference must already hold the decoder.
+
+`cut_kit.py` puts the shader translator package with its licence texts and sources (`docs/shader-runtime-package.md`) into the kit
+by itself, because the game translates by default. It takes the one that fits the commit's lock below the setting
+`shaderRuntimeRoot` and refuses the cut when there is none; `--shader-runtime <folder>` names one, `--no-shader-runtime` leaves it out.
+Finish then compares every file of it with
+`third_party/shader_runtime/lock.json` of the kit commit: a missing, extra or changed library, licence text or source is refused, and
+so is a package the cut did not name, or a kit without the helper program `project/common/eawr_shader_helper.exe`. No `--allow` pattern is needed for the first kit that has it.
 
 The delivered kit gets a sidecar `<kit>.zip.manifest.json` beside `.zip` and `.zip.sha256`; the kit folder itself is unchanged.
 Check a delivered kit with

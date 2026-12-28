@@ -233,7 +233,8 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
         if (const auto* value = std::get_if<LuaNumber>(&arguments[1].data)) hidden = *value > LuaNumber(0);
         else if (const auto* flag = std::get_if<bool>(&arguments[1].data)) hidden = *flag;
         else context.report(authoritative::codes::script_error, "Hide_Object: invalid parameter 2, expected a float.");
-        context.issue_command(std::string(verb_hide_sound), {arguments[0], boolean(hidden)});
+        // The viewer and the sounds know the battle's own ID, not the reference a script holds for a unit it created (SSU-12).
+        context.issue_command(std::string(verb_hide_sound), {handle(handle_game_object, unit->id), boolean(hidden)});
         context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], boolean(hidden)});
         return none();
     });
@@ -248,8 +249,10 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
         if (const auto* value = std::get_if<LuaNumber>(&arguments[1].data)) hidden = *value > LuaNumber(0);
         else if (const auto* flag = std::get_if<bool>(&arguments[1].data)) hidden = *flag;
         else context.report(authoritative::codes::script_error, "Hide_Sub_Object: invalid parameter 2, expected a float.");
-        if (live_object(*host, arguments[0]) != nullptr)
-            context.issue_command(std::string(verb_hide_sub_object), {arguments[0], boolean(hidden), Value::text(*name)});
+        // Named by the battle's own ID, as in Hide_Object.
+        if (const ViewUnit* unit = live_object(*host, arguments[0]); unit != nullptr)
+            context.issue_command(std::string(verb_hide_sub_object),
+                {handle(handle_game_object, unit->id), boolean(hidden), Value::text(*name)});
         return none();
     });
     // TSC-01..TSC-14: presentation requests of three verbs (authoritative/story_presentation.hpp); they never reach the world, the
@@ -276,6 +279,8 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
     add("Transition_Cinematic_Target_Key", authoritative::story_camera_key_binding("Transition_Cinematic_Target_Key", true, true, story_host));
     add("Start_Cinematic_Camera", authoritative::story_camera_start_binding("Start_Cinematic_Camera"));
     add("End_Cinematic_Camera", authoritative::story_camera_end_binding("End_Cinematic_Camera"));
+    add("Start_Cinematic_Mode", authoritative::story_cinematic_mode_binding(true));
+    add("End_Cinematic_Mode", authoritative::story_cinematic_mode_binding(false));
     add("Transition_To_Tactical_Camera", authoritative::story_to_tactical_binding("Transition_To_Tactical_Camera"));
     add("Fade_Screen_In", authoritative::story_fade_binding("Fade_Screen_In", authoritative::StoryRequestKind::fade_screen_in));
     add("Fade_Screen_Out", authoritative::story_fade_binding("Fade_Screen_Out", authoritative::StoryRequestKind::fade_screen_out));

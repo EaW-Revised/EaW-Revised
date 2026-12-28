@@ -12,6 +12,16 @@ namespace eawr::presentation::lighting {
 namespace {
 
 constexpr float start_cap = 10000.0F;
+constexpr float unset_start = 10000.0F, unset_end = 15000.0F; // the original's range before any environment is applied
+
+// Nothing for a range whose slope is not a finite number below zero.
+[[nodiscard]] std::optional<FogVals> range_vals(const float start, const float end) noexcept {
+    if (!(start < end)) return std::nullopt;
+    const float slope = 1.0F / (start - end);
+    const FogVals vals{slope, -(end * slope)};
+    if (!(vals.x < 0.0F) || !std::isfinite(vals.x) || !std::isfinite(vals.y)) return std::nullopt;
+    return vals;
+}
 
 [[nodiscard]] bool read_float(const std::span<const std::byte> bytes, const std::size_t offset, float& out) noexcept {
     if (bytes.size() < offset + 4U) return false; // a longer mini is read as its prefix (R-DEC-03)
@@ -23,18 +33,22 @@ constexpr float start_cap = 10000.0F;
 
 // Effects whose vertex stage writes the fog factor from FOG_VALS (measured on the installed effect files' vertex stages;
 // the other effects write a constant fog output).
-constexpr std::array<std::string_view, 23> fogged_programs{
-    "batchmeshalpha", "batchmeshgloss", "meshalpha", "meshalphagloss", "meshalphascroll", "meshbumpcolorize",
-    "meshbumpreflectcolorize", "meshcollision", "meshgloss", "meshglosscolorize", "meshoccludedunit", "planet",
-    "grass", "tree", "terrainmeshbump", "terrainmeshgloss", "rskinalpha", "rskinalphagloss", "rskinbumpcolorize",
+constexpr std::array<std::string_view, 38> fogged_programs{
+    "batchmeshalpha", "batchmeshgloss", "fsameshglow", "meshadditivereflection", "meshalpha", "meshalphagloss", "meshalphascroll", "meshbumpalphacolorize", "meshbumpcolorize",
+    "meshbumplight", "meshbumpreflectcolorize", "meshbumpreflectcolorize1", "meshbumpspeccolorize", "meshbumpspecglowcolorize", "meshglow", "meshshieldfarseer", "planet_shim_closeup",
+    "meshcollision", "meshgloss", "meshglosscolorize", "meshoccludedunit", "planet",
+    "grass", "tree", "terrainmeshbump", "terrainmeshgloss", "terrainrenderbump", "terrainfogofwar", "terrainwater", "terrainlava", "terrainice", "rskinalpha", "rskinalphagloss", "rskinbumpcolorize",
     "rskinbumpreflectcolorize", "rskingloss", "rskinglosscolorize", "rskinoccludedunit"};
 
 } // namespace
 
 FogVals fog_vals(const DistanceFog& fog) noexcept {
-    if (!fog.enabled || !std::isfinite(fog.start_distance) || !std::isfinite(fog.end_distance) || !(fog.start_distance < fog.end_distance)) return {};
-    const float slope = 1.0F / (fog.start_distance - fog.end_distance);
-    return {slope, -(fog.end_distance * slope)};
+    return fog.enabled ? range_vals(fog.start_distance, fog.end_distance).value_or(FogVals{}) : FogVals{};
+}
+
+FogVals effect_fog_vals(const std::optional<DistanceFog>& fog) noexcept {
+    const auto own = fog ? range_vals(fog->start_distance, fog->end_distance) : std::nullopt;
+    return own ? *own : range_vals(unset_start, unset_end).value_or(FogVals{});
 }
 
 FogGlobals fog_globals(const std::optional<DistanceFog>& fog) noexcept {
@@ -44,8 +58,35 @@ FogGlobals fog_globals(const std::optional<DistanceFog>& fog) noexcept {
     return {vals, fog->color, 1.0F};
 }
 
-float fog_factor(const FogVals& vals, const float distance) noexcept {
-    return std::clamp(vals.x * distance + vals.y, 0.0F, 1.0F);
+void SceneFogs::set(const void* scene, const FogGlobals& fog) {
+    const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) { return entry.scene == scene; });
+    if (found == entries_.end()) {
+        entries_.push_back({scene, fog, true});
+        return;
+    }
+    found->fog = fog;
+    std::rotate(found, found + 1, entries_.end());
+}
+
+void SceneFogs::leave(const void* scene) noexcept {
+    std::erase_if(entries_, [&](const Entry& entry) { return entry.scene == scene; });
+}
+
+void SceneFogs::show(const void* scene, const bool shown) noexcept {
+    for (Entry& entry : entries_) {
+        if (entry.scene == scene) entry.shown = shown;
+    }
+}
+
+FogGlobals SceneFogs::drawn() const noexcept {
+    return entries_.empty() || !entries_.back().shown ? FogGlobals{} : entries_.back().fog;
+}
+
+float fog_factor(const FogVals& vals, const float distance, const FogCurve& curve) noexcept {
+    const float line = vals.x * distance + vals.y;
+    if (!(curve.decay > 0.0F)) return std::clamp(line, 0.0F, 1.0F);
+    // 1 - line is (distance - near) / (far - near) and x is -1 / (far - near).
+    return std::min(std::exp(-curve.decay * (1.0F - line) / std::max(1.0F + curve.range_offset * vals.x, 1e-6F)), 1.0F);
 }
 
 std::array<float, 3> fogged_color(const std::array<float, 3>& color, const DistanceFog& fog, const float distance) noexcept {
@@ -89,11 +130,21 @@ std::optional<DistanceFog> distance_fog(const std::span<const RawField> fields) 
     return fog;
 }
 
-bool program_fades_to_fog(const std::string_view program) noexcept {
+std::string fog_program_key(const std::string_view program) {
     std::string name(program);
     if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) name.erase(0, slash + 1);
     if (const auto dot = name.find('.'); dot != std::string::npos) name.resize(dot);
     for (char& c : name) c = static_cast<char>(core::ascii_lower(static_cast<unsigned char>(c)));
+    // A project label for one form of a file stands for that file (CEM-17, CEM-19).
+    if (name == "meshalphascrolllit") name = "meshalphascroll";
+    if (name == "meshglowbrightness") name = "meshglow";
+    return name;
+}
+
+std::span<const std::string_view> fogged_program_names() noexcept { return fogged_programs; }
+
+bool program_fades_to_fog(const std::string_view program) noexcept {
+    const std::string name = fog_program_key(program);
     return std::find(fogged_programs.begin(), fogged_programs.end(), std::string_view(name)) != fogged_programs.end();
 }
 

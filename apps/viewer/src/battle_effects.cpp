@@ -23,7 +23,7 @@ using namespace battle_effects_detail;
 
 
 BattleEffects::BattleEffects(godot::Node3D& host, const vfs::Vfs& filesystem, const data::Catalog& catalog)
-    : host_(&host), filesystem_(&filesystem), catalog_(&catalog),
+    : BattleEffectsData(filesystem, catalog), host_(&host),
       backend_(std::make_unique<GodotParticleBackend>(
           host, [this](const std::string_view name) { return resolve_texture(name); })),
       registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {

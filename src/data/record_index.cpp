@@ -1,4 +1,5 @@
 #include "eawr/data/record_index.hpp"
+#include "eawr/data/variant_loop.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/sha256.hpp"
 
@@ -78,9 +79,15 @@ const RecordEntry* RecordIndex::find(std::string_view id, data::Category categor
     return nullptr;
 }
 core::Result<data::EffectiveObject> RecordIndex::effective(const RecordEntry& record) const {
+    if (auto loop = variant_loop(*profile_catalog, record.id, record.category))
+        return core::Result<data::EffectiveObject>::failure(std::move(*loop));
     return profile_catalog->resolve(record.id, record.category);
 }
 core::Result<std::vector<RecordTagRow>> RecordIndex::tags(const RecordEntry& record) const {
+    // The index reports mistakes in the data, also one the game goes on with.
+    for (const auto* catalog : {&*vanilla_catalog, &*profile_catalog})
+        if (auto loop = variant_loop(*catalog, record.id, record.category))
+            return core::Result<std::vector<RecordTagRow>>::failure(std::move(*loop));
     std::map<std::string, RecordTagRow> rows;
     if (vanilla_catalog->find(record.id, record.category)) {
         auto value = vanilla_catalog->resolve(record.id, record.category);

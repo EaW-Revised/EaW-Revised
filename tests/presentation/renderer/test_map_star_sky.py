@@ -19,6 +19,11 @@ not a sun bone (MeshAdditive.fx / .fxo). The land sky draws it through the
 space route's own additive policy (apps/viewer/src/sky_additive.hpp), not a
 copy: the structural half pins that sharing, the graphical half runs the
 additive fixture and expects the dome reported drawn with nothing skipped.
+
+A Skydome.fx dome (docs/behaviour/land-sky-dome.md) fades its clouds by the vertex alpha, takes the scene light and
+scrolls its cloud layer. Its fixture and cases are in cloud_sky_cases.py.
+
+The ground's texture seams (docs/behaviour/land-ground-layers.md) are in ground_layer_cases.py.
 """
 
 from __future__ import annotations
@@ -29,10 +34,13 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/presentation/renderer"))
 from horizon_cases import HorizonSkyDepth  # noqa: E402,F401
+from cloud_sky_cases import CloudSkyGraphical, CloudSkyStructure  # noqa: E402,F401
+from ground_layer_cases import GroundLayerGraphical, GroundLayerStructure  # noqa: E402,F401
 
 sys.path.insert(0, str(ROOT / "tests/assets/fixtures"))
 import star_sky_fixture as fixture  # noqa: E402
@@ -74,6 +82,7 @@ class StarSkyStructure(unittest.TestCase):
         self.assertNotIn(b"Emissive\0", model)
         # No billboard connection: the surface hangs off a plain root bone.
         self.assertNotIn(b"sun", model.lower())
+        self.assertLess(len(fixture.alo_bytes(additive=True, one_side=True)), len(model), "one wall of the box")
 
     def test_land_sky_shares_the_space_additive_policy(self):
         land = (ROOT / "apps/viewer/src/land_look.cpp").read_text(encoding="utf-8")
@@ -88,6 +97,8 @@ class StarSkyStructure(unittest.TestCase):
         # The land route holds no second copy of the arithmetic.
         self.assertNotIn("eawr_scrolled_uv", land)
         self.assertNotIn("UVScrollRate.xy", land)
+        # LWD-25: like dome_shader, only the cameras of the sky cube take the quarter turn back.
+        self.assertIn(f"if (CAMERA_VISIBLE_LAYERS == {1 << 19}u) VERTEX = vec3(-VERTEX.z, VERTEX.y, VERTEX.x);", land)
         # A classification the space route refuses, or a billboard bone, is not drawn as a dome.
         self.assertIn("surface.problem.empty() && surface.billboard == 0", land)
 
@@ -124,6 +135,29 @@ class StarSkyGraphical(unittest.TestCase):
             self.assertGreaterEqual(max(blue), 200, "the dome's light texels show above the terrain")
             self.assertLessEqual(min(blue), 90, "the dome's dark texels show above the terrain")
 
+    def test_dome_factor_multiplies_the_stored_texel(self):
+        """MGL-07: Emissive 0.3 shows every dome pixel at 0.6 of its stored value with Emissive 0.5 (factor 1)."""
+        from PIL import Image, ImageChops
+
+        bands = {}
+        with tempfile.TemporaryDirectory(prefix="eawr-map-star-factor-") as temporary:
+            for emissive in (0.5, 0.3):
+                path = pathlib.Path(temporary) / str(emissive)
+                path.mkdir()
+                with mock.patch.object(fixture, "EMISSIVE", (emissive, emissive, emissive, 1.0)):
+                    root = fixture.write_fixture_root(path / "game")
+                capture = path / "overview.png"
+                code, report, output = run_viewer(root, path / "overview.json", capture, "--eawr-map-view", "overview")
+                self.assertEqual(code, 0, report.get("failure") or output)
+                image = Image.open(capture).convert("RGB")
+                bands[emissive] = image.crop((0, 0, image.width, image.height // 8))
+        # The texture filter mixes light and dark texels, so the picture with factor 1 is the reference. In linear
+        # colour the factor would be about 0.79 and the light pixels more than 20 levels brighter.
+        self.assertGreaterEqual(min(high for _, high in bands[0.5].getextrema()), 150)
+        expected = bands[0.5].point([round(0.6 * value) for value in range(256)] * 3)
+        difference = ImageChops.difference(bands[0.3], expected)
+        self.assertLessEqual(max(high for _, high in difference.getextrema()), 2, difference.getextrema())
+
     def test_land_sky_cube_is_captured_from_the_dome(self):
         """#8643: the reflective hulls' sky cube is the dome seen from the origin, six 128-texel faces in a 3 x 2 atlas."""
         from PIL import Image
@@ -149,6 +183,30 @@ class StarSkyGraphical(unittest.TestCase):
             self.assertGreaterEqual(max(blue), 180, "light dome texels are in the cube")
             self.assertLessEqual(min(blue), 110, "dark dome texels are in the cube")
 
+    @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"), "requires installed FoC data")
+    def test_the_moon_stands_in_the_sky_cube_toward_the_light(self):
+        """LWD-25: the water of Kamino mirrors the moon, a surface added onto the dome in the direction of light 0."""
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="eawr-map-moon-cube-") as temporary:
+            path = pathlib.Path(temporary)
+            command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--path", str(ROOT / "apps/viewer/project"), "--",
+                       "--eawr-map", "data/art/maps/_land_planet_kamino_01.ted", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                       "--eawr-map-view", "tactical", "--eawr-map-target", "2900,500", "--eawr-map-zoom", "1",
+                       "--eawr-environment", "map", "--eawr-lighting", "sh",
+                       "--eawr-report", str(path / "moon.json"), "--eawr-capture", str(path / "moon.png")]
+            result = python_helpers.run_viewer(command, cwd=ROOT, timeout=300)
+            self.assertTrue((path / "moon.json").is_file(), result.stdout)
+            report = python_helpers.read_json(path / "moon.json")
+            self.assertEqual(report["skydome"]["sky_cube"], "captured", report["skydome"])
+            self.assertEqual(report["skydome"]["sun_surfaces"], 1)
+            x, y, z = report["lighting"]["toward_light_render_basis"]
+            self.assertGreater(y, max(abs(x), abs(z)), "the moon stands on the face that looks up")
+            # That face looks along +y with +z as its up, so its right is +x (legacy/sky_cube.hpp).
+            column, row = 256 + round(64 * (1 + x / y)), round(64 * (1 - z / y))
+            patch = Image.open(path / "moon.sky-cube.png").convert("RGB").crop((column - 2, row - 2, column + 2, row + 2)).tobytes()
+            self.assertGreaterEqual(min(patch), 180, "the middle of the moon")
+
     def test_additive_tile_dome_is_built_and_drawn(self):
         with tempfile.TemporaryDirectory(prefix="eawr-map-additive-sky-") as temporary:
             path = pathlib.Path(temporary)
@@ -164,6 +222,27 @@ class StarSkyGraphical(unittest.TestCase):
             self.assertEqual(sky["dome_surfaces"], 1)
             self.assertEqual(sky["sun_surfaces"], 0)
             self.assertEqual(sky["skipped"], [], "the additive surface is accounted for, not skipped")
+
+    def test_an_additive_dome_stands_unturned_in_the_sky_cube(self):
+        """LWD-25: an additive layer takes the same way into the cube as the dome below it, else the two are 90 degrees apart."""
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="eawr-map-additive-cube-") as temporary:
+            path = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(path / "game", additive=True, one_side=True)
+            # Most of this sky is empty, so the viewer's own check of the picture may refuse the run; the cube counts here.
+            _, report, output = run_viewer(root, path / "side.json", path / "side.png", "--eawr-map-view", "overview")
+            self.assertEqual(report["skydome"]["sky_cube"], "captured", output)
+            self.assertEqual(report["skydome"]["skipped"], [])
+            atlas = Image.open(path / "side.sky-cube.png").convert("RGB")
+            # The wall on the model's +X side: the face along render +x (0), not the one along -z (5) where the map draws it.
+            lit = {}
+            for face in range(6):
+                x, y = 128 * (face % 3), 128 * (face // 3)
+                lit[face] = max(atlas.crop((x + 24, y + 24, x + 104, y + 60)).tobytes()[2::3])
+            self.assertGreaterEqual(lit[0], 180, lit)
+            for face in (1, 2, 4, 5):
+                self.assertLessEqual(lit[face], 60, lit)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/units/unit_tables.hpp"
+#include "unit_internal.hpp"
 
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
@@ -299,6 +300,15 @@ void encode(Encoder& out, const UnitType& unit) {
         out.fixed(unit.ranged_target_z_adjust);
     }
     if (unit.target_stealth_units) out.text("target-stealth-v1");
+    if (unit.squashable || unit.squashable_by_supercrusher || !unit.squash_damage_type.empty()) {
+        out.text("land-crush-v1");
+        out.flag(unit.squashable);
+        out.flag(unit.squashable_by_supercrusher);
+        out.flag(unit.supercrusher);
+        out.text(unit.squash_damage_type);
+        out.each(unit.crusher_boxes, [&](const CollisionBounds& box) { out.vec3(box.min); out.vec3(box.max); });
+    }
+    if (!unit.turns_limited_turrets) out.text("limited-turrets-stay-v1");
     out.flag(unit.powered);
     out.flag(unit.ion_stun_effect);
     if (unit.damage_tracking) out.text("damage-tracking-v1");
@@ -360,6 +370,12 @@ void encode(Encoder& out, const UnitType& unit) {
         out.text("muzzle-bones-v1");
         out.each(unit.muzzle_bones, [&](const BonePoint& point) { encode(out, point); });
     }
+    if (unit.deployed_weapon) {
+        out.text("deployed-weapon-v1");
+        out.each(unit.deployed_weapon->muzzle_bones, [&](const BonePoint& point) { encode(out, point); });
+        encode(out, unit.deployed_weapon->turret);
+        encode(out, unit.deployed_weapon->barrel);
+    }
     if (unit.deploy_poses) {
         // WDP-01: derived from the DEPLOY/UNDEPLOY clips, so a different clip is a different content identity.
         out.text("deploy-poses-v1");
@@ -400,6 +416,25 @@ void encode(Encoder& out, const UnitType& unit) {
             out.each(ability.modifier_flags, [&](const ModFlag& flag) {
                 out.text(flag.modifier); out.flag(flag.value);
             });
+        }
+        if (ability.land_payload) {
+            const auto& p = *ability.land_payload;
+            out.text("land-payload-v1"); out.u32(static_cast<std::uint32_t>(p.object)); out.u64(p.categories);
+            out.fixed(p.min_range); out.fixed(p.max_range); out.fixed(p.trigger_radius);
+            out.fixed(p.radius); out.fixed(p.damage);
+            out.u32(p.count); out.u32(p.delay); out.u32(p.fuse); out.u32(p.interval);
+            if (p.ropes) {
+                out.text("land-troop-ropes-v1");
+                for (const auto& rope : *p.ropes) {
+                    out.fixed(rope.first.x); out.fixed(rope.first.y);
+                    out.fixed(rope.held.x); out.fixed(rope.held.y);
+                    out.vec3(rope.release);
+                }
+            }
+        }
+        if (ability.throw_point) {
+            out.text("land-throw-v1");
+            for (const auto part : {ability.throw_point->x, ability.throw_point->y, ability.throw_point->z}) out.fixed(part);
         }
         if (!ability.spawned_object.empty()) {
             out.text("hero-spawn-v1"); out.text(ability.spawned_object); out.u32(ability.spawned_projectile_index);
@@ -632,6 +667,9 @@ void encode_core_table_rows(Encoder& out, const UnitTables& tables) {
             out.text("projectile-combat-mod-v1"); out.u32(mod.stat); out.fixed(mod.value);
             out.u32(mod.duration_frames); out.u64(mod.categories); out.u32(mod.key); out.text(projectile.combat_mod_effect);
         }
+        if (projectile.acceleration_per_frame.value_or(Fixed{}).raw() != 0) { // WPJ-08: absent and zero encode alike
+            out.text("projectile-acceleration-v1"); out.fixed(projectile.acceleration_per_frame);
+        }
         // RFL-01..08: conditional extension leaves tables without flight inputs byte-identical.
         if (projectile.max_lifetime || projectile.explode_at_target_radius.value_or(false)
             || projectile.rocket_curve_distance || projectile.rocket_curve_offset || projectile.rocket_straight_distance) {
@@ -641,6 +679,18 @@ void encode_core_table_rows(Encoder& out, const UnitTables& tables) {
             out.fixed(projectile.rocket_curve_distance);
             out.fixed(projectile.rocket_curve_offset);
             out.fixed(projectile.rocket_straight_distance);
+        }
+        if (projectile.target_point_on_terrain) out.text("RFL2");
+        if (projectile.grenade_gravity || projectile.grenade_gravity_mod || projectile.grenade_lobs_slower) {
+            out.text("projectile-grenade-v1");
+            out.fixed(projectile.grenade_gravity);
+            out.fixed(projectile.grenade_gravity_mod);
+            out.flag(projectile.grenade_lobs_slower);
+        }
+        if (projectile.grenade_sticks) out.text("projectile-grenade-sticks-v1");
+        if (projectile.bomb_fall_rate) {
+            out.text("projectile-bomb-fall-v1");
+            out.fixed(projectile.bomb_fall_rate);
         }
     });
     out.each(tables.priority_sets, [&](const TargetingPrioritySet& set) {
@@ -1024,6 +1074,10 @@ void encode_special_ability_extensions(Encoder& out, const UnitTables& tables) {
 }
 
 void encode_production_campaign_extensions(Encoder& out, const UnitTables& tables) {
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.land_obstacle; })) {
+        out.text("land-obstacle-v1");
+        out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.flag(unit.land_obstacle); });
+    }
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return unit.requires_base_power || unit.provides_base_power;
         })) {
@@ -1031,6 +1085,10 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
         out.each(tables.units, [&](const UnitType& unit) {
             out.text(unit.id); out.flag(unit.requires_base_power); out.flag(unit.provides_base_power);
         });
+    }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.production.weatherproof; })) {
+        out.text("weatherproof-v1");
+        out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.flag(unit.production.weatherproof); });
     }
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return !unit.production.retreat_prevention.empty();
@@ -1075,7 +1133,7 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
             });
         });
     }
-    // WSL-38: bound only for closures with a garrison upgrade.
+    // WSL-49: bound only for closures with a garrison upgrade.
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return !unit.production.garrison_upgrades.empty();
         })) {
@@ -1208,6 +1266,13 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
             });
         });
     }
+    // WBR-04/05: the rows above already carry these fields. The marker separates content whose modifiers end or switch during
+    // a battle from recordings and saves made when they did not.
+    if (!tables.campaign_scene && tables.domain == sim::tactical::BattleDomain::space
+        && std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return std::any_of(unit.production.battlefield_bonuses.begin(), unit.production.battlefield_bonuses.end(),
+                [&](const BattlefieldBonus& bonus) { return bonus.reverse || !bonus.enabled || detail::hardpoint_switches(unit, bonus); });
+        })) out.text("space-player-switches-v1");
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return std::any_of(unit.production.battlefield_bonuses.begin(), unit.production.battlefield_bonuses.end(),
                 [](const BattlefieldBonus& bonus) { return bonus.deploy_delta != Fixed{}; });
@@ -1243,6 +1308,10 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
                 out.each(row.factions, [&](const auto& faction) { out.text(faction); });
             });
         });
+        if (!tables.campaign_multiplayer && tables.domain == sim::tactical::BattleDomain::space) {
+            out.text("campaign-capture-countdown-v1"); // WHZ-40: also marks battles that take the default
+            out.fixed(tables.constants.space_capture_countdown);
+        }
         out.text("campaign-space-scene-v2");
         out.each(tables.campaign_ability_locks, [&](const CampaignAbilityLock& lock) {
             out.u32(lock.player); out.text(lock.type); out.text(lock.name); out.flag(lock.enabled);
@@ -1301,8 +1370,14 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
         out.u32(static_cast<std::uint32_t>(tables.domain));
     }
     // L2a: land company profiles bind as a trailing record only when a land load produced some.
+    for (const auto& unit : tables.units) if (unit.spawn_attack) {
+        const auto& p = *unit.spawn_attack;
+        out.text("land-spawn-attack-v1"); out.text(unit.id); out.u32(static_cast<std::uint32_t>(p.object));
+        out.fixed(p.min_range); out.fixed(p.max_range); out.fixed(p.trigger_radius);
+        out.fixed(p.damage); out.fixed(p.radius); out.u32(p.delay); out.u32(p.interval);
+    }
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.land_companies.empty()) {
-        out.text("land-companies-v7");
+        out.text("land-companies-v8");
         out.text("land-tail-format-2");
         out.each(tables.land_companies, [&](const LandCompany& company) {
             out.text(company.id);
@@ -1322,11 +1397,12 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.text(company.team_locomotor); out.fixed(company.team_formation_spacing);
             out.fixed(company.team_max_speed);
             out.u8(static_cast<std::uint8_t>(company.team_collision_class)); out.fixed(company.team_max_jiggle);
+            out.u32(company.container_occupation_width);
             out.fixed(company.formation_spacing);
             out.each(company.locomotion, [&](const LandLocomotionData& value) {
                 out.fixed(value.acceleration); out.fixed(value.deceleration);
                 out.fixed(value.rate_of_turn); out.fixed(value.stopped_rate_of_turn);
-                out.fixed(value.scale_factor); out.fixed(value.soft_radius);
+                out.fixed(value.scale_factor); out.fixed(value.soft_radius); out.u32(value.occupation_width);
                 out.fixed(value.hard_x); out.fixed(value.hard_y);
                 out.fixed(value.collision_x); out.fixed(value.collision_y);
                 out.fixed(value.formation_spacing); out.u8(static_cast<std::uint8_t>(value.collision_class));
@@ -1339,6 +1415,11 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 out.u32(value.start_clip_frames); out.fixed(value.start_clip_fps);
                 if (value.stride_frames[1]) {
                     out.fixed(value.stopped_rate_of_turn);
+                    if (value.has_pre_turn_animation) {
+                        out.fixed(value.rotation_animation_speed);
+                        for (const auto frames : value.pivot_frames) out.u32(frames);
+                        for (const auto rate : value.pivot_fps) out.fixed(rate);
+                    }
                     for (const auto frames : value.stride_frames) out.u32(frames);
                     for (const auto rate : value.stride_fps) out.fixed(rate);
                 }
@@ -1381,15 +1462,31 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 out.each(company.locomotion, [&](const LandLocomotionData& row) { out.fixed(row.clearance); });
             });
         }
-        const auto has_loiter = [](const LandCompany& company) {
+        // PL-02: a console spawn is tried with the model's box where it lies, so its centre is simulation content.
+        const auto off_centre = [](const LandCompany& company) {
             return std::any_of(company.locomotion.begin(), company.locomotion.end(),
-                [](const LandLocomotionData& row) { return row.loiter_speed.has_value(); });
+                [](const LandLocomotionData& row) { return row.collision_centre_x != Fixed{} || row.collision_centre_y != Fixed{}; });
         };
-        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_loiter)) {
-            out.text("land-flyer-loiter-v1");
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), off_centre)) {
+            out.text("land-model-box-centre-v1");
             out.each(tables.land_companies, [&](const LandCompany& company) {
                 out.each(company.locomotion, [&](const LandLocomotionData& row) {
-                    out.fixed(row.loiter_speed); out.fixed(row.strafe_distance);
+                    out.fixed(row.collision_centre_x); out.fixed(row.collision_centre_y);
+                });
+            });
+        }
+        const auto has_loiter = [](const LandCompany& company) {
+            return std::any_of(company.locomotion.begin(), company.locomotion.end(),
+                [](const LandLocomotionData& row) { return row.strafe_distance.has_value() || row.loiter_speed.has_value(); });
+        };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_loiter)) {
+            out.text("land-flyer-loiter-v6");
+            out.each(tables.units, [&](const UnitType& unit) {
+                out.fixed(unit.ranged_target_z_adjust.value_or(Fixed::from_raw(6 * Fixed::scale)));
+            });
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.each(company.locomotion, [&](const LandLocomotionData& row) {
+                    out.fixed(row.loiter_speed); out.fixed(row.strafe_distance); out.fixed(row.prepare_strafe_height); out.fixed(row.flight_lift);
                 });
             });
         }
@@ -1446,6 +1543,10 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.text("land-garrison-structures-v1");
             out.each(structures, [&](std::uint32_t index) { out.u32(index); });
         }
+    }
+    if (!tables.land_scattering_factions.empty()) {
+        out.text("land-scatter-factions-v1");
+        out.each(tables.land_scattering_factions, [&](const std::uint64_t faction) { out.u64(faction); });
     }
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.land_movement_classes.empty()) {
         out.text("land-movement-classes-v1");
@@ -1547,6 +1648,24 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.text("land-ability-activation-damage-v1");
             const auto row = [&](const Ability& ability) { out.text(ability.type); out.fixed(ability.damage_percent_when_activated); };
             out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.each(unit.abilities, row); });
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.text(company.id); out.each(company.abilities, row); out.each(company.team_abilities, row);
+            });
+        }
+    }
+    // AB-73, WLAB-82: an ability's authored armor type, in either domain. Written only when some row authors one.
+    {
+        const auto authors = [](const Ability& ability) { return !ability.armor_type.empty(); };
+        const auto lists = [&](const auto& rows) { return std::any_of(rows.begin(), rows.end(), authors); };
+        if (std::any_of(tables.units.begin(), tables.units.end(),
+                [&](const UnitType& unit) { return lists(unit.abilities) || lists(unit.team_abilities); })
+            || std::any_of(tables.land_companies.begin(), tables.land_companies.end(),
+                [&](const LandCompany& company) { return lists(company.abilities) || lists(company.team_abilities); })) {
+            out.text("ability-armor-type-v1");
+            const auto row = [&](const Ability& ability) { out.text(ability.type); out.text(ability.armor_type); };
+            out.each(tables.units, [&](const UnitType& unit) {
+                out.text(unit.id); out.each(unit.abilities, row); out.each(unit.team_abilities, row);
+            });
             out.each(tables.land_companies, [&](const LandCompany& company) {
                 out.text(company.id); out.each(company.abilities, row); out.each(company.team_abilities, row);
             });

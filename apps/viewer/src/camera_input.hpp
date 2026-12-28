@@ -444,6 +444,8 @@ public:
         hold_.note_warp();
         return hold_.anchor();
     }
+    // Whether the host can warp the pointer back; the platform's own answer unless a test says otherwise.
+    void set_pointer_hold_supported(const bool supported) noexcept { hold_supported_ = supported; }
 
     // Routes one normalised event. Events that are unbound or arrive while the
     // adapter is ineligible are counted and ignored; malformed values fail
@@ -514,6 +516,7 @@ private:
     bool viewport_known_{};
     bool pointer_valid_{};
     PointerHold hold_;
+    bool hold_supported_{pointer_hold_supported};
     float pointer_x_{};
     float pointer_y_{};
     float zoom_detents_{};

@@ -1,5 +1,6 @@
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
 #include "eawr/sim/tactical/formation.hpp"
@@ -259,7 +260,11 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             for (const auto& lock : source.campaign->ability_locks)
                 if (const auto* handlers = abilities.find(lock.type))
                     static_cast<void>(set_named_ability_lock(named_ability_locks, lock.player, *handlers, lock.ability, lock.locked));
-        if (source.campaign) story_world.retreat_blocked = source.campaign->retreat_blocked; // WST-43
+        if (source.campaign) { // WST-42/43: what the campaign's story left switched
+            story_world.retreat_blocked = source.campaign->retreat_blocked;
+            story_world.reinforcement_blocked = source.campaign->reinforcement_blocked;
+            story_world.fog_off = source.campaign->fog_off;
+        }
         auto radar = publish_named_abilities(live, named_ability_locks, radar_roster, InlineExecutor{});
         if (!radar) initialization_error = radar.error();
         else snapshot_players = std::move(radar).value();
@@ -290,7 +295,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             UnitStage staged(std::move(live));
             detail::MapStage<CraftState> staged_crafts(crafts);
             detail::MapStage<SquadronState> staged_minds(minds);
-            auto staged_groups = squadrons;
+            auto staged_groups = squadrons.copy();
             std::vector<EntityId> born_spawners;
             std::vector<PlayerCommand> pad_requests;
             std::vector<BattleEconomyCue> cues;
@@ -343,6 +348,7 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             const auto field = SensorField::build(source.players, source.units, sensors, {}, command_ledger.reveal_multipliers,
                 squadrons).value();
             fog.emplace(*fog_rules, source.players);
+            fog->set_switched_off(story_world.fog_off); // WST-42
             // Land's expanded units and commanders will seed their own first circles.
             if (source.domain != BattleDomain::land || !tracks_player_reveal())
                 static_cast<void>(fog->advance(0, false, revealers(field, source.units), InlineExecutor{}));
@@ -631,6 +637,7 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
         }
     }
     for (const auto& key : replay.paused_frame) session.mark_paused_frame(key);
+    session.impl_->searched_ticks = replay.searched_ticks;
     for (const auto& record : replay.object_turns) {
         if (const auto submitted = session.submit_object_turn(record); !submitted)
             return core::Result<TacticalSession>::failure(submitted.error());
@@ -705,13 +712,20 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
 
 core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay& replay,
     const TacticalContent& content, core::LoadNoteBuffer* load_notes) {
-    if (replay.setup.domain == BattleDomain::land)
+    if (replay.setup.domain == BattleDomain::land) {
         if (auto valid = validate_replay(replay); !valid) return core::Result<TacticalSession>::failure(valid.error());
+        // validate_replay checks the record internally. Direct playback must also match the mounted adapter.
+        if ((content.land_content_identity || replay.setup.match_identity)
+            && content.land_content_identity != replay.setup.content_identity)
+            return core::Result<TacticalSession>::failure(detail::diagnostic(
+                sim::match_identity_mismatch_code, "match identity mismatch: land-content"));
+    }
     auto result = create(replay.setup, content, load_notes);
     if (!result) return result;
     for (const auto& command : replay.commands)
         if (auto submitted = result.value().submit(command); !submitted) return core::Result<TacticalSession>::failure(submitted.error());
     for (const auto& key : replay.paused_frame) result.value().mark_paused_frame(key);
+    result.value().impl_->searched_ticks = replay.searched_ticks;
     for (const auto& record : replay.object_turns) {
         if (record.tick >= replay.final_tick_count) {
             return core::Result<TacticalSession>::failure(detail::diagnostic(diagnostic_codes::malformed,
@@ -766,7 +780,7 @@ core::Result<EntityId> TacticalSession::stage_spawn(const UnitState& unit) {
         auto orders = impl_->minds;
         detail::MapStage<CraftState> staged_flights(flights);
         detail::MapStage<SquadronState> staged_orders(orders);
-        auto groups = impl_->squadrons;
+        auto groups = impl_->squadrons.copy();
         auto earners = impl_->earners;
         auto pads = impl_->pads;
         auto construction = impl_->construction;
@@ -786,9 +800,15 @@ core::Result<EntityId> TacticalSession::stage_spawn(const UnitState& unit) {
         impl_->earners = std::move(earners);
         live = staged.release();
     }
+    auto locks = impl_->named_ability_locks;
+    if (const auto* health = impl_->durability.find(state.type_id))
+        if (const auto* handlers = impl_->abilities.find(state.type_id))
+            for (const auto& point : health->hardpoints)
+                if (!point.special_ability_name.empty())
+                    static_cast<void>(set_named_ability_lock(locks, state.owner, *handlers, point.special_ability_name, false));
     std::optional<Impl::CommandLedger> command_ledger;
     if (!impl_->economy.command_bonuses.empty()) {
-        auto changed = impl_->update_command_ledger(live, state.entity_id, InlineExecutor{});
+        auto changed = impl_->update_command_ledger(live, state.entity_id, InlineExecutor{}, nullptr, {}, &locks);
         if (!changed) return core::Result<EntityId>::failure(changed.error());
         command_ledger.emplace(std::move(changed).value());
         const auto applied = impl_->apply_command_bonuses(live, *command_ledger, impl_->ledgers, 0, InlineExecutor{});
@@ -799,12 +819,6 @@ core::Result<EntityId> TacticalSession::stage_spawn(const UnitState& unit) {
         const auto applied = impl_->apply_bonuses(*holder, impl_->bonuses_for(*holder, true));
         if (!applied) return core::Result<EntityId>::failure(applied.error());
     }
-    auto locks = impl_->named_ability_locks;
-    if (const auto* health = impl_->durability.find(state.type_id))
-        if (const auto* handlers = impl_->abilities.find(state.type_id))
-            for (const auto& point : health->hardpoints)
-                if (!point.special_ability_name.empty())
-                    static_cast<void>(set_named_ability_lock(locks, state.owner, *handlers, point.special_ability_name, false));
     auto roster = impl_->radar_roster;
     auto slots = impl_->radar_slots(state.type_id);
     if (!slots.empty()) roster.emplace(state.entity_id, std::move(slots));
@@ -859,7 +873,8 @@ core::Result<void> TacticalSession::stage_remove(const EntityId unit) {
     const bool sources_changed = impl_->prune_upgrade_holders(ledgers, live);
     std::optional<Impl::CommandLedger> command_ledger;
     if (!impl_->economy.command_bonuses.empty()) {
-        auto changed = impl_->update_command_ledger(live, impl_->next_id, InlineExecutor{});
+        auto changed = impl_->update_command_ledger(live, impl_->next_id, InlineExecutor{}, &ledgers, {},
+            &impl_->named_ability_locks);
         if (!changed) return core::Result<void>::failure(changed.error());
         command_ledger.emplace(std::move(changed).value());
         const auto applied = impl_->apply_command_bonuses(live, *command_ledger, ledgers, 0, InlineExecutor{});

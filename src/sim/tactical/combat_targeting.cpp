@@ -1,4 +1,6 @@
 #include "combat_algorithms.hpp"
+#include "orders_internal.hpp"
+#include "rocket_internal.hpp"
 
 #include <cassert>
 #include <limits>
@@ -72,7 +74,8 @@ OpportunityOutcome service_opportunity(
             continue;
         }
         if (relation == PlayerRelation::hostile) {
-            for (const auto& candidate : world.candidates(index)) {
+            for (const auto id : world.candidates(index)) {
+                const auto candidate = world.candidate(id);
                 // R-08: suitability, then the turret's pointing test, then the rest, then priority.
                 if (!candidate.suitable || !candidate.pointable || !candidate.eligible || !candidate.priority) {
                     continue;
@@ -230,27 +233,42 @@ core::Result<math::Fixed> projectile_target_radius(const CombatWorld& world,
     return core::Result<math::Fixed>::success(radius);
 }
 
+namespace {
+// AT-10: the single-axis hard extents of a target: X along bow/stern, Y across. A model box's Y half is the ship's length.
+std::pair<math::Fixed, math::Fixed> hard_half_sizes(const MotionTable* motion, const CombatUnit& target) noexcept {
+    const auto* geometry = target.formation_footprint ? &*target.formation_footprint : target.footprint;
+    if (geometry != nullptr) return targeting_extents(*geometry);
+    if (const auto* footprint = motion != nullptr ? motion->footprint(target.type_id) : nullptr)
+        return {footprint->x_extent, footprint->y_extent};
+    if (target.profile == nullptr || !target.profile->collision) return {};
+    const auto& box = *target.profile->collision;
+    return {math::Fixed::from_raw((box.max.y.raw() - box.min.y.raw()) / 2),
+        math::Fixed::from_raw((box.max.x.raw() - box.min.x.raw()) / 2)};
+}
+} // namespace
+
+core::Result<TargetMinimumReach> target_minimum_reach(const MotionTable* motion, const CombatUnit& target,
+    const math::Vec3 from, const math::Fixed minimum) {
+    motion_detail::Calc calc;
+    const auto [front, side] = hard_half_sizes(motion, target);
+    auto fx = target.transform.rows[0][0];
+    const auto fy = target.transform.rows[1][0];
+    if (fx.raw() == 0 && fy.raw() == 0) fx = math::Fixed::from_raw(one_raw);
+    const auto facing = calc.length(fx, fy);
+    const auto along = calc.div(calc.dot(calc.sub(target.position.x, from.x), calc.sub(target.position.y, from.y), fx, fy), facing);
+    TargetMinimumReach reach;
+    reach.closest = calc.add(minimum, calc.abs(along).raw() > one_raw * 7071 / 10000 ? front : side);
+    reach.widest = calc.add(minimum, std::max(front, side));
+    if (!calc.ok()) return core::Result<TargetMinimumReach>::failure(calc.error("target minimum reach"));
+    return core::Result<TargetMinimumReach>::success(reach);
+}
+
 core::Result<math::Fixed> target_attack_distance(const MotionTable* motion, const CombatUnit& target,
     const math::Vec3 from, const math::Fixed distance, const bool hardpoint_aim) {
     motion_detail::Calc calc;
     auto extension = target_soft_radius(motion, target);
     if (!hardpoint_aim) {
-        const auto* footprint = motion != nullptr ? motion->footprint(target.type_id) : nullptr;
-        // AT-10: the single-axis hard extents: X along bow/stern, Y across. A model box's Y half is the ship's length.
-        math::Fixed x{}, y{};
-        const auto* geometry = target.formation_footprint ? &*target.formation_footprint : target.footprint;
-        if (geometry != nullptr) {
-            const auto extents = targeting_extents(*geometry);
-            x = extents.first;
-            y = extents.second;
-        } else if (footprint != nullptr) {
-            x = footprint->x_extent;
-            y = footprint->y_extent;
-        } else if (target.profile != nullptr && target.profile->collision) {
-            const auto& box = *target.profile->collision;
-            x = math::Fixed::from_raw((box.max.y.raw() - box.min.y.raw()) / 2);
-            y = math::Fixed::from_raw((box.max.x.raw() - box.min.x.raw()) / 2);
-        }
+        const auto [x, y] = hard_half_sizes(motion, target);
         const auto dx = calc.sub(target.position.x, from.x);
         const auto dy = calc.sub(target.position.y, from.y);
         auto fx = target.transform.rows[0][0];
@@ -268,6 +286,72 @@ core::Result<math::Fixed> target_attack_distance(const MotionTable* motion, cons
     const auto reach = calc.add(distance, extension);
     if (!calc.ok()) return core::Result<math::Fixed>::failure(calc.error("target attack distance"));
     return core::Result<math::Fixed>::success(reach);
+}
+
+namespace {
+// The attacker's own gun when it throws grenades: `gun`, or without one the first of its body.
+const WeaponProfile* grenade_gun(const CombatProfile* attacker, const WeaponProfile* gun) noexcept {
+    if (gun == nullptr && attacker != nullptr) {
+        const auto body = std::find_if(attacker->weapons.begin(), attacker->weapons.end(),
+            [](const WeaponProfile& weapon) { return weapon.hardpoint == object_weapon; });
+        if (body != attacker->weapons.end()) gun = &*body;
+    }
+    return gun != nullptr && gun->hardpoint == object_weapon && combat_detail::UnitCombat::is_grenade(*gun) ? gun : nullptr;
+}
+}
+
+core::Result<bool> land_in_reach(const CombatTable* table, const MotionTable* motion, const CombatProfile* attacker,
+    const CombatUnit& target, const math::Vec3& from, const math::Fixed distance, const std::uint32_t ordered_hardpoint,
+    const std::optional<std::uint32_t> priority_override, const WeaponProfile* gun) {
+    const auto* thrower = grenade_gun(attacker, gun);
+    auto point = target.squad_position.value_or(target.position);
+    auto reach = core::Result<math::Fixed>::success(distance);
+    if (target.squad_position) {
+        reach = math::add(distance, land_squad_reach_margin);
+        point.z = target.position.z;
+    } else {
+        const auto* part = standing_hardpoint(target, ordered_hardpoint);
+        if (part == nullptr && target.profile != nullptr && !target.profile->hardpoints.empty())
+            part = best_hardpoint(table, attacker, target, from, priority_override);
+        if (part != nullptr) {
+            const auto placed = math::transform_point(target.transform, part->position);
+            if (!placed) return core::Result<bool>::failure(placed.error());
+            point = placed.value();
+        }
+        if (thrower == nullptr) reach = target_attack_distance(motion, target, from, distance, part != nullptr);
+    }
+    if (thrower != nullptr) {
+        if (target.profile != nullptr && !math::try_add(point.z, target.profile->ranged_target_z_adjust, point.z))
+            return core::Result<bool>::success(false);
+        return core::Result<bool>::success(
+            grenade_lob(*thrower->shot->flight, thrower->shot->speed, from, point).has_value());
+    }
+    if (!reach) return core::Result<bool>::failure(reach.error());
+    return core::Result<bool>::success(within_range(from, point, reach.value(), RangeMetric::planar));
+}
+
+bool land_throws_grenades(const CombatProfile* attacker) noexcept { return grenade_gun(attacker, nullptr) != nullptr; }
+
+core::Result<math::Fixed> land_approach_distance(const CombatTable* table, const MotionTable* motion,
+    const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from, math::Fixed distance,
+    const std::uint32_t ordered_hardpoint, const std::optional<std::uint32_t> priority_override) {
+    using Result = core::Result<math::Fixed>;
+    if (grenade_gun(attacker, nullptr) == nullptr) return Result::success(distance);
+    const auto aim = target.squad_position.value_or(target.position);
+    constexpr int cuts = 32; // of a tenth each: down to a thirtieth of the authored range
+    for (int cut = 0; cut < cuts; ++cut) {
+        auto end = approach_slot(from, aim, distance);
+        if (!end) return Result::failure(end.error());
+        end.value().z = from.z;
+        const auto reached = land_in_reach(table, motion, attacker, target, end.value(), distance, ordered_hardpoint, priority_override);
+        if (!reached) return Result::failure(reached.error());
+        distance = math::Fixed::from_raw(distance.raw() / 10 * 9);
+        if (!reached.value()) continue;
+        // One more cut: the squad brakes from where the arc first reaches, so its path has to go on past that point.
+        distance = math::Fixed::from_raw(distance.raw() / 10 * 9);
+        break;
+    }
+    return Result::success(distance);
 }
 
 const CombatUnit* CombatWorld::find(const EntityId id) const noexcept {
@@ -362,8 +446,15 @@ const CombatUnit* CombatWorld::random_member(const CombatUnit* target, CombatRan
 }
 
 std::vector<EntityId> CombatWorld::candidates(const math::Vec3& centre, const math::Fixed half, const PlayerId owner) const {
-    if (collection == nullptr) return index.box(centre, math::Vec3{half, half, half}, owner);
-    if (half.raw() < 0) return {};
+    std::vector<EntityId> found;
+    candidates(centre, half, owner, found);
+    return found;
+}
+
+void CombatWorld::candidates(const math::Vec3& centre, const math::Fixed half, const PlayerId owner, std::vector<EntityId>& out) const {
+    if (collection == nullptr) return index.box(centre, math::Vec3{half, half, half}, owner, out);
+    out.clear();
+    if (half.raw() < 0) return;
     // Clip only internal cull endpoints to the representable coordinate domain.
     // The gameplay range itself remains the full authored scalar.
     const auto low = [&](const math::Fixed value) {
@@ -374,8 +465,8 @@ std::vector<EntityId> CombatWorld::candidates(const math::Vec3& centre, const ma
         constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
         return math::Fixed::from_raw(value.raw() > maximum - half.raw() ? maximum : value.raw() + half.raw());
     };
-    return collection->collect(owner, CullBox{{low(centre.x), low(centre.y), low(centre.z)},
-        {high(centre.x), high(centre.y), high(centre.z)}});
+    collection->collect(owner, CullBox{{low(centre.x), low(centre.y), low(centre.z)},
+        {high(centre.x), high(centre.y), high(centre.z)}}, out);
 }
 
 
@@ -488,21 +579,29 @@ void UnitCombat::point_object_turret_target(const BattleDomain domain) {
         turret.ready = false;
         // An inactive body turret must not reject the target of an active mount.
         if (!unit_.deployment_allows(weapon)) { turret.target = invalid_entity_id; continue; }
-        const auto* target = unit_.barrage_point ? unit_.barrage_point
-            : world_.resolve_target(world_.find(state_.attack_target), unit_.position);
+        const auto* held = unit_.barrage_point ? unit_.barrage_point : world_.find(state_.attack_target);
+        const auto* target = unit_.barrage_point ? held : world_.resolve_target(held, unit_.position);
         if (!target || (!unit_.barrage_point && !hostile(*target))) { turret.target = invalid_entity_id; continue; }
         turret.target = target->id;
         // FC-60: retained range loss holds the last pose; only target clear starts FC-61 idle.
         if (!unit_.attack_distance()) continue;
-        const auto reach = take(target_attack_distance(world_.motion, *target, unit_.position,
-            *unit_.targeting_range(), has_aim_hardpoint(*target)));
-        if (!within_range(unit_.position, target->position, reach, RangeMetric::planar)) continue;
-        if (domain == BattleDomain::land
+        // WDF-14: in space the reach and the minimum distance run to a held squadron's container; the turret points at a craft.
+        const bool squadron = domain != BattleDomain::land && target != held;
+        if (squadron) {
+            if (!okay_to_attack(*held, *unit_.targeting_range())) continue;
+        } else if (world_.squad_reach && !unit_.barrage_point) {
+            if (!in_squad_reach(*target, *unit_.targeting_range(), &weapon)) continue;
+        } else {
+            const auto reach = take(target_attack_distance(world_.motion, *target, unit_.position,
+                *unit_.targeting_range(), has_aim_hardpoint(*target)));
+            if (!within_range(unit_.position, target->position, reach, RangeMetric::planar)) continue;
+        }
+        if (!squadron && (domain == BattleDomain::land
                 ? strictly_within_range(unit_.position, target->position, profile_.min_attack_distance, RangeMetric::planar)
                 : profile_.min_attack_distance.raw() > 0 && within_range(unit_.position, target->position,
-                    math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar)) continue;
+                    math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar))) continue;
         // FS-33/FC-60/FD-51: geometry refusal clears; aiming keeps the target for later calls.
-        if (!point_object_turret(weapon, turret, *target)) {
+        if (!point_object_turret(static_cast<std::uint32_t>(slot), weapon, turret, *target)) {
             turret.target = invalid_entity_id;
             // LC-29/32: the land order or another gun can still own this target.
             if (domain == BattleDomain::land) continue;
@@ -517,8 +616,15 @@ void UnitCombat::point_object_turret_target(const BattleDomain domain) {
     return take(target_attack_distance(world_.motion, target, from, *unit_.targeting_range(), false));
 }
 
+bool UnitCombat::in_squad_reach(const CombatUnit& target, const math::Fixed distance, const WeaponProfile* gun) {
+    const auto ordered = state_.direct && target.id == state_.attack_target ? state_.attack_hardpoint : no_hardpoint;
+    return take(land_in_reach(world_.table, world_.motion, &profile_, target, unit_.squad_position.value_or(unit_.position),
+        distance, ordered, unit_.priority_override, gun));
+}
+
 [[nodiscard]] bool UnitCombat::in_attack_range(const CombatUnit& target) {
         if (!unit_.attack_distance()) return false;
+        if (world_.squad_reach) return in_squad_reach(target, *unit_.targeting_range());
         if (within_range(unit_.position, target.position, *unit_.targeting_range(), RangeMetric::planar)) return true;
         return within_range(unit_.position, target.position, member_attack_reach(target, unit_.position), RangeMetric::planar);
     }
@@ -636,8 +742,8 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
         if (*current_priority > *candidate_priority) return true;
         for (const auto& weapon : profile_.weapons) {
             if (weapon.hardpoint != object_weapon || !unit_.deployment_allows(weapon)) continue;
-            const bool current_hit = !restricted(weapon, *current);
-            if (current_hit != !restricted(weapon, candidate)) return !current_hit;
+            const bool current_hit = !restricted(weapon, *current) && land_turret_bears(weapon, *current);
+            if (current_hit != (!restricted(weapon, candidate) && land_turret_bears(weapon, candidate))) return !current_hit;
         }
         return math::detail::compare(squared(unit_.position, candidate.position, RangeMetric::planar),
                    squared(unit_.position, current->position, RangeMetric::planar)) < 0;
@@ -658,13 +764,15 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
         auto index = static_cast<std::size_t>(random.uniform(0, static_cast<std::uint32_t>(count - 1U)));
         const CombatUnit* found = nullptr;
         std::optional<math::Fixed> carried;
+        static thread_local std::vector<EntityId> found_ids; // one worker's query memory; the scan never nests
         for (std::size_t visit = 0; visit < count; ++visit) {
             const auto& player = world_.players[index];
             index = (index + 1U) % count;
             if (!world_.hostile(unit_.owner, player.player_id)) continue;
             const CombatUnit* best = nullptr;
             bool stop = false;
-            for (const auto id : world_.candidates(unit_.position, range, player.player_id)) {
+            world_.candidates(unit_.position, range, player.player_id, found_ids);
+            for (const auto id : found_ids) {
                 const auto* candidate = world_.find(id);
                 if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
                 const auto suitability = ship_suitable(*candidate, domain);

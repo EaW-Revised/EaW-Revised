@@ -94,10 +94,10 @@ GalacticMode::State::FleetDragSource GalacticMode::State::pathfinder_source(cons
 void GalacticMode::State::build_planet_info() {
     const auto* component = command_catalog.find("planet_info");
     if (!component || !fleet_anchors.find("planet_info") || !hud) return;
-    auto text = data::ui::load_language_text_database(*filesystem, "english");
+    const auto text = data::ui::shared_language_text_database(*filesystem, "english");
     const auto get = [&](const char* key) {
         if (!text) return std::string{};
-        const auto* entry = text.value().find(key);
+        const auto* entry = text.value()->find(key);
         return entry ? data::ui::to_utf8(entry->value) : std::string{};
     };
     planet_info_texts = {get("TEXT_BUTTON_PLANET_INFO"), get("TEXT_TACTICAL_INFORMATION"), get("TEXT_PLANETARY_ADVANTAGES"),
@@ -521,7 +521,7 @@ void GalacticMode::State::build_fleet_stack_popup() {
 
 // The hovered icon's encyclopedia content: the owner side's fleet name, the
 // stack with its best ship, the population of the listed units and one cell
-// per listed type. A count-only cell has no icon and names no type.
+// per listed type. A count-only cell shows the unknown-unit picture and names no type (GHUD-S104).
 presentation::ui::UnitCardLooks GalacticMode::State::fleet_stack_looks(const FleetStackBadge& badge) {
     presentation::ui::UnitCardLooks looks;
     const auto art_of = [this](const std::optional<sim::galactic::TypeId>& type) -> const galactic_view::ProductionArt* {
@@ -557,20 +557,19 @@ presentation::ui::UnitCardLooks GalacticMode::State::fleet_stack_looks(const Fle
         if (!stacks.empty()) looks.icon_back = stacks[std::min(badge.texture, stacks.size() - 1)];
         looks.icon_scale = style->vec2(data::ui::Field::size).value_or(data::ui::Vec2{}).x;
     }
-    // The population of the listed types; none when a cell's type is unknown,
-    // so count-only knowledge discloses nothing (shared content: negative usage).
-    std::int64_t usage = 0;
-    bool known = true;
     for (const auto& entry : badge.contents) {
         const auto* art = art_of(entry.type);
-        const std::string icon = art ? art->icon : std::string{};
+        const std::string icon = art ? art->icon : entry.unknown ? std::string(galactic_view::unknown_unit_art(entry.look)) : std::string{};
         // The original names the mark art itself (GHUD-S102); a blank cell carries none.
         looks.cells.push_back({icon, static_cast<std::uint32_t>(entry.count),
             entry.stealth && !icon.empty() ? std::string{"i_icon_stealth.tga"} : std::string{}});
-        if (!art) { known = false; continue; }
-        usage += static_cast<std::int64_t>(std::max(0, -art->population)) * static_cast<std::int64_t>(entry.count);
     }
-    if (known && usage > 0) looks.population = -static_cast<std::int32_t>(std::min<std::int64_t>(usage, std::numeric_limits<std::int32_t>::max()));
+    // The population of the listed units (shared content: negative usage).
+    const auto usage = galactic_view::stack_population(badge.contents, [&](const sim::galactic::TypeId type) -> std::optional<std::int64_t> {
+        const auto* art = art_of(type);
+        return art ? std::optional<std::int64_t>{-art->population} : std::nullopt;
+    });
+    if (usage > 0) looks.population = -static_cast<std::int32_t>(std::min<std::int64_t>(usage, std::numeric_limits<std::int32_t>::max()));
     // #10014: the debug ID viewer appends `#<id> Fleet (<faction>)` per fleet the stack names (observer-filtered cards only). The
     // gate comes first: with the viewer off nothing below runs. "Fleet" is the master text TEXT_FLEET (the key itself, or no text
     // source, falls back to the English word).
@@ -675,7 +674,7 @@ void GalacticMode::State::service_fleet_stack_popup() {
         if (fleet_publication->fleet_control())
             galactic_view::apply_fleet_transport_traits(display_traits, fleet_publication->fleet_control()->types);
         auto complete = sim::galactic::observed_fleets(*fleet_publication, galaxy->local.player,
-            display_traits, std::numeric_limits<std::size_t>::max(), visibility, {}, {}, {}, departing_transports);
+            display_traits, std::numeric_limits<std::size_t>::max(), visibility, {}, {}, {}, departing_transports, unknown_unit_lookup());
         if (fleet_publication->fleet_control())
             galactic_view::apply_local_transport_traits(complete.cards, fleet_publication->fleets(), fleet_publication->fleet_control()->types);
         std::vector<const sim::galactic::ObservedFleet*> cards;
@@ -744,11 +743,12 @@ void GalacticMode::State::rebuild_ground_badges() {
                 look.named_hero, look.generic_hero, !look.icon.empty(), look.hero_rank};
         });
     const auto roster_index = galactic_view::ground_roster_index(*displayed_snapshot, galaxy->local.player);
+    const auto unknown_look = unknown_unit_lookup();
     for (const auto& planet : galaxy->planets) {
         const bool surface_held = !dragged_ground_units.empty()
             || (ground_hud.pressed_object && map_input.box_end);
         const auto icon = galactic_view::ground_drop_stack(*displayed_snapshot, galaxy->local.player,
-            planet.id, stacks.size(), dragged_fleet, dragged_stack, surface_held, dragged_members, &roster_index);
+            planet.id, stacks.size(), dragged_fleet, dragged_stack, surface_held, dragged_members, &roster_index, unknown_look);
         if (!icon || stacks.empty()) continue;
         // GFDH-04 (#8553): while a ground stack is held, an allied empty surface is a receiver only where the stack's path reaches.
         const galactic_view::EmptyReceiverInput receiver{surface_held && dragged_fleet == 0 && icon->count == 0 && icon->texture == 0,
@@ -845,6 +845,26 @@ viewer::galactic::StackHeroPreference GalacticMode::State::fleet_hero_preference
     }};
 }
 
+sim::galactic::UnknownUnitLookup GalacticMode::State::unknown_unit_lookup() {
+    return [this](const sim::galactic::TypeId type) {
+        if (const auto cached = unknown_look_cache.find(type); cached != unknown_look_cache.end()) return cached->second;
+        sim::galactic::UnknownUnitLook look;
+        if (const auto name = production_names.find(type); name != production_names.end())
+            if (const auto art = production_art.find(name->second); art != production_art.end()) {
+                look.no_icon = art->second.icon.empty();
+                // WGUI-73: the original lays the list out from the type's own large picture before it hides it.
+                if (!look.no_icon) if (const auto big = command_texture_optional("big_" + art->second.icon); big.is_valid()) {
+                    const auto size = big->get_size();
+                    look.wide = size.x >= presentation::ui::double_cell_pixels;
+                    look.high = size.y >= presentation::ui::double_cell_pixels;
+                }
+                look.population = std::max(0, -art->second.population);
+            }
+        unknown_look_cache.emplace(type, look);
+        return look;
+    };
+}
+
 void GalacticMode::State::update_fleet_projection(const std::shared_ptr<const sim::galactic::GalacticSnapshot>& source) {
     const auto measured = measure_zoom(FramePhase::fleet_projection);
     if (fleet_visibility_for != source) {
@@ -871,7 +891,7 @@ void GalacticMode::State::update_fleet_projection(const std::shared_ptr<const si
     const galactic_view::FleetProjectionInputs inputs{galaxy->local.player, display_traits, fleet_group_buttons[0].size(),
         fleet_visibility,
         [&health](const sim::galactic::TypeId type) -> std::optional<std::uint32_t> { return galactic_view::stack_health_rank(health(type)); },
-        indices, hero_preference.rank, departing_transports, ground_hero_preference ? 1U : 0U};
+        indices, hero_preference.rank, departing_transports, ground_hero_preference ? 1U : 0U, unknown_unit_lookup()};
     fleet_projection_cache.update(source, inputs);
     if (fleet_projection_cache.last_full()) fleet_icons_all_dirty = true;
     for (const auto planet : fleet_projection_cache.last_changed()) fleet_icon_dirty.push_back(planet);
@@ -924,7 +944,7 @@ void GalacticMode::State::rebuild_fleet_projection() {
     for (const auto& card : fleet_intelligence.cards) if (!card.local) mixed_fleet_planets.insert(card.planet);
     split_fleet_planets.clear();
     for (const auto& [planet, cards] : by_planet)
-        if (viewer::galactic::foreign_card_owners(cards).size() >= 2) split_fleet_planets.insert(planet);
+        if (viewer::galactic::foreign_sides_split(cards)) split_fleet_planets.insert(planet);
     // #8428: a planet's icons read only its own cards and presence, so only the planets a projection update changed
     // since the last pass are recomputed (every planet after a full projection or another stack texture count).
     if (stacks.size() != fleet_icon_textures) { fleet_icon_textures = stacks.size(); fleet_icons_all_dirty = true; }
@@ -1095,6 +1115,12 @@ void GalacticMode::State::rebuild_fleet_cell_layouts(const presentation::ui::She
                         look.footprint.width = size.x; look.footprint.height = size.y;
                     }
                 }
+            // GHUD-S104: the one-cell picture stands in the first of the cells the hidden unit's own picture would fill.
+            if (group.unknown) {
+                look.icon = command_texture(galactic_view::unknown_unit_art(group.look));
+                if (group.look.wide) look.footprint.width = presentation::ui::double_cell_pixels;
+                if (group.look.high) look.footprint.height = presentation::ui::double_cell_pixels;
+            }
             // GHUD-S87: a split stack's remainder keeps its group identity
             // even when its representative changes. Scope the cached cell
             // to this orbit card, including its local placement index.
@@ -1239,9 +1265,10 @@ void GalacticMode::State::update_fleet_controls(const presentation::ui::ShellPla
             const auto& look = fleet_cell_looks[slot][index];
             const auto& resources = fleet_cell_resources.at(name);
             const auto icon_size = look.icon.is_valid() ? look.icon->get_size() : Vector2{};
-            const bool wide = !layout.compact && icon_size.x >= 52.0F;
-            const bool high = !layout.compact && icon_size.y >= 52.0F;
-            const float art_scale = layout.compact && icon_size.x >= 52.0F ? 0.5F : 1.0F;
+            // GHUD-S104: the unknown-unit picture is never doubled, shifted or halved, and takes no neighbour cell.
+            const bool wide = !group.unknown && !layout.compact && icon_size.x >= presentation::ui::double_cell_pixels;
+            const bool high = !group.unknown && !layout.compact && icon_size.y >= presentation::ui::double_cell_pixels;
+            const float art_scale = !group.unknown && layout.compact && icon_size.x >= presentation::ui::double_cell_pixels ? 0.5F : 1.0F;
             const Vector2 shift(wide ? 22.0F : 0.0F, high ? -22.0F : 0.0F);
             const auto origin = anchor->origin.value_or(assets::Vec2f{anchor->rect.x + anchor->rect.width / 2.0F,
                                                                      anchor->rect.y + anchor->rect.height / 2.0F});
@@ -1250,7 +1277,7 @@ void GalacticMode::State::update_fleet_controls(const presentation::ui::ShellPla
             Rect2 hit(Vector2(static_cast<float>(pixels.x), static_cast<float>(pixels.y)),
                       Vector2(static_cast<float>(pixels.width), static_cast<float>(pixels.height)));
             for (std::size_t neighbour = 0; neighbour < names.size(); ++neighbour) {
-                if (layout.owners[neighbour] != index) continue;
+                if (group.unknown || layout.owners[neighbour] != index) continue;
                 const auto* linked = fleet_anchors.find(names[neighbour]);
                 const auto box = presentation::ui::shell_to_screen(linked->rect, placement);
                 hit = hit.merge(Rect2(Vector2(static_cast<float>(box.x), static_cast<float>(box.y)),
@@ -1553,7 +1580,8 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
                 << ", \"representative\": " << (group.representative ? std::to_string(*group.representative) : "null")
                 << ", \"fleet\": " << (group.fleet ? std::to_string(*group.fleet) : "null")
                 << ", \"gui_index\": " << (group.gui_index ? std::to_string(*group.gui_index) : "null")
-                << ", \"count\": " << group.count << ", \"superweapon\": " << (group.superweapon ? "true" : "false")
+                << ", \"count\": " << group.count << ", \"unknown\": " << (group.unknown ? std::to_string(*group.unknown) : "null")
+                << ", \"superweapon\": " << (group.superweapon ? "true" : "false")
                 << ", \"hero\": " << (group.hero ? "true" : "false")
                 << ", \"stealth\": " << (group.stealth ? "true" : "false") << "}";
         }
@@ -1627,7 +1655,8 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
         for (std::size_t index = 0; index < badge.contents.size(); ++index) {
             const auto& entry = badge.contents[index];
             output << (index ? ", " : "") << "{\"type\": " << (entry.type ? std::to_string(*entry.type) : "null")
-                << ", \"count\": " << entry.count << ", \"stealth\": " << (entry.stealth ? "true" : "false") << "}";
+                << ", \"count\": " << entry.count << ", \"unknown\": " << (entry.unknown ? std::to_string(*entry.unknown) : "null")
+                << ", \"stealth\": " << (entry.stealth ? "true" : "false") << "}";
         }
         output << "]}";
     }

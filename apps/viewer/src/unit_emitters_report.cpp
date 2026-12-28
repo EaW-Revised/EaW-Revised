@@ -40,6 +40,7 @@ void counts(std::ostream& output, const char* name, const std::map<std::string, 
 } // namespace
 
 void UnitEmitters::release() {
+    drop_prepare_ahead();
     if (released_) return;
     // N1: an unfinished final batch must stop reading the instances before they are released.
     if (final_pending_) {
@@ -49,6 +50,7 @@ void UnitEmitters::release() {
     // Reports are written after teardown. Preserve the last live state before releasing handles.
     emitting_at_release_ = emitting_units();
     released_ = true;
+    backend_->set_emitter_reuse(false);
     for (Ship& ship : ships_) {
         for (const Running& running : ship.running) static_cast<void>(registry_->release(running.handle));
         ship.running.clear();
@@ -58,6 +60,9 @@ void UnitEmitters::release() {
         if (proxy.life) static_cast<void>(proxy.life->release_all());
     }
     clone_orphans_.clear();
+    for (const Running& trail : trails_) static_cast<void>(registry_->release(trail.handle));
+    trails_live_at_release_ = trails_.size();
+    trails_.clear();
     backend_->release_prewarm();
 }
 
@@ -109,6 +114,8 @@ void UnitEmitters::write_report(std::ostream& output) const {
            << ",\"texture_limit\":" << backend_warm_work_.refused_texture_limit
            << ",\"missing_texture\":" << backend_warm_work_.refused_missing_texture
            << ",\"backend_create\":" << backend_warm_work_.refused_backend << "}}";
+    output << ", \"backend_reuse\": ";
+    backend_->write_reuse(output);
     counts(output, "started", started_);
     output << ", \"model_axis\": {";
     bool first_axis = true;
@@ -144,6 +151,9 @@ void UnitEmitters::write_report(std::ostream& output) const {
     counts(output, "start_failed", start_failed_);
     output << ", \"engine_drains\": {\"started\": " << engine_drains_started_ << ", \"finished\": "
            << engine_drains_finished_ << ", \"cut_short\": " << engine_drains_cut_short_ << "}";
+    output << ", \"projectile_trails\": {\"started\": " << trails_started_ << ", \"finished\": " << trails_finished_
+           << ", \"cut_short\": " << trails_cut_short_ << ", \"live\": " << (released_ ? trails_live_at_release_ : trails_.size())
+           << ", \"max_live\": " << max_trails_ << ", \"max_visible_quads\": " << max_trail_quads_ << "}";
     output << ", \"ion_stun_drains\": {\"started\": " << ion_stun_drains_started_ << ", \"finished\": "
            << ion_stun_drains_finished_ << ", \"cut_short\": " << ion_stun_drains_cut_short_ << "}";
     output << ", \"ion_stun_population\": {\"max_particles\": " << ion_stun_max_particles_

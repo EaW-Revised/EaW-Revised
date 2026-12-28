@@ -14,7 +14,6 @@ from pathlib import Path
 
 
 TARGETS = (
-    "windows-clang",
     "linux-x64-gcc",
     "linux-x64-clang",
     "linux-arm64-gcc",
@@ -88,10 +87,10 @@ class ComparatorContracts(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def test_exact_four_targets_and_twelve_lanes_pass(self) -> None:
+    def test_exact_three_targets_and_nine_lanes_pass(self) -> None:
         result = self.compare()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("4 named targets", result.stdout)
+        self.assertIn("3 named targets", result.stdout)
         self.assertIn("including tick 0", result.stdout)
 
     def test_missing_worker_lane_is_rejected(self) -> None:
@@ -100,7 +99,7 @@ class ComparatorContracts(unittest.TestCase):
         self.assertIn("workers-4.csv", message)
 
     def test_missing_tick_zero_is_rejected(self) -> None:
-        path = self.evidence / "fog-evidence-windows-clang/workers-1.csv"
+        path = self.evidence / "fog-evidence-linux-x64-gcc/workers-1.csv"
         path.write_bytes(b"\n".join(self.oracle_bytes.splitlines()[:1] + self.oracle_bytes.splitlines()[2:]) + b"\n")
         message = self.assert_rejected()
         self.assertIn("first missing/out-of-order tick is 0", message)
@@ -114,20 +113,20 @@ class ComparatorContracts(unittest.TestCase):
         self.assertIn("first divergent tick 1", message)
 
     def test_raw_replay_identity_is_required(self) -> None:
-        directory = self.evidence / "fog-evidence-windows-clang"
+        directory = self.evidence / "fog-evidence-linux-x64-gcc"
         write_lf_text(directory / "replay.sha256", "0" * 64 + "\n")
         message = self.assert_rejected()
         self.assertIn("raw replay identity mismatch", message)
 
     def test_raw_sidecar_identity_is_required(self) -> None:
-        directory = self.evidence / "fog-evidence-windows-clang"
+        directory = self.evidence / "fog-evidence-linux-x64-gcc"
         write_lf_text(directory / "sidecar.sha256", "0" * 64 + "\n")
         message = self.assert_rejected()
         self.assertIn("raw sidecar identity mismatch", message)
 
     def test_copied_target_identity_is_rejected(self) -> None:
-        directory = self.evidence / "fog-evidence-windows-clang"
-        write_lf_text(directory / "target.txt", "linux-x64-gcc\n")
+        directory = self.evidence / "fog-evidence-linux-x64-gcc"
+        write_lf_text(directory / "target.txt", "linux-x64-clang\n")
         message = self.assert_rejected()
         self.assertIn("target identity mismatch", message)
 

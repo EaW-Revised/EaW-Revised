@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -145,7 +146,7 @@ void test_format() {
 struct TestLabels final : gib::Labels {
     std::string text(std::string_view key) const override {
         if (key == "TEXT_EAWR_INCOME_OBJECT") return "%s";
-        if (key == "TEXT_EAWR_INCOME_GAMBLING") return "%s (gambling)";
+        if (key == "TEXT_EAWR_INCOME_GAMBLING") return "%s";
         if (key == "TEXT_EAWR_INCOME_OTHER") return "Other";
         if (key == "TEXT_MINE") return "Mine";
         return {};
@@ -187,23 +188,23 @@ void test_rows() {
     if (!tooltip) return;
     // Unknown keys show as the key itself, so the test reads the rows by their fallback labels.
     const std::vector<gib::Row> expected{{"TEXT_EAWR_INCOME_BASE", "+40"}, {"Mining Facility x2", "+20"},
-        {"Casino (gambling)", "+5"}, {"TEXT_EAWR_INCOME_TRADE", "+15"}, {"Other", "+5"}};
+        {"Casino", "+5"}, {"TEXT_EAWR_INCOME_TRADE", "+15"}, {"Other", "+5"}};
     expect(tooltip->rows == expected, "rows in definition order; objects shown under one name merged; zero rows hidden; Other shown");
     expect(tooltip->header == "Current Planetary Income" && tooltip->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+85"},
         "no Header: the authored tooltip heads the rows; the total is the planet's actual income");
     expect(tooltip->footer == std::vector<gib::Row>{{"TEXT_EAWR_INCOME_MULTIPLIER", "x1.50"}, {"TEXT_EAWR_INCOME_SIPHON", "4"}},
         "the multiplier and the siphon are footer lines outside the sum");
-    expect(gib::tooltip_text(*tooltip).find("Mining Facility x2: +20\nCasino (gambling): +5") != std::string::npos,
+    expect(gib::tooltip_text(*tooltip).find("Mining Facility x2: +20\nCasino: +5") != std::string::npos,
         "plain text keeps one row per line");
 
-    // GIB-06: a mod that lists only Base still sees Other; Object_Label renames; no merge keeps two rows; zeros shown.
+    // GIB-06: the kinds a mod does not list (here gambling 5 and trade 15) count in Other; Object_Label renames; no merge keeps two rows; zeros shown.
     definition = *parse_text(with("<Line Source=\"Base\">B</Line><Line Source=\"Object\">TEXT_EAWR_INCOME_OBJECT</Line>"
         "<Object_Label Name=\"mining_facility\">TEXT_MINE</Object_Label><Merge_Same_Type>False</Merge_Same_Type>"
         "<Hide_Zero_Rows>False</Hide_Zero_Rows>")).value;
     inputs.credit_multiplier = f(1);
     const auto modded = gib::build_tooltip(definition, inputs);
-    expect(modded && modded->rows == std::vector<gib::Row>{{"B", "+40"}, {"Mine", "+10"}, {"Mining Facility", "+10"}, {"Other", "+5"}},
-        "unlisted kinds hide except Other; an object label overrides one type; no merge keeps rows apart");
+    expect(modded && modded->rows == std::vector<gib::Row>{{"B", "+40"}, {"Mine", "+10"}, {"Mining Facility", "+10"}, {"Other", "+25"}},
+        "unlisted kinds count in Other; an object label overrides one type; no merge keeps rows apart");
     expect(modded && modded->footer == std::vector<gib::Row>{{"TEXT_EAWR_INCOME_SIPHON", "4"}},
         "a 1x multiplier is not shown");
 
@@ -211,7 +212,7 @@ void test_rows() {
     auto drained = inputs;
     drained.siphon_loss = f(4);
     const auto smuggled = gib::build_tooltip(*parse_text(with("<Line Source=\"Base\">B</Line>")).value, drained);
-    expect(smuggled && smuggled->rows == std::vector<gib::Row>{{"B", "+40"}, {"Other", "+5"}, {"TEXT_INCOME_SMUGGLER", "-4"}}
+    expect(smuggled && smuggled->rows == std::vector<gib::Row>{{"B", "+40"}, {"Other", "+45"}, {"TEXT_INCOME_SMUGGLER", "-4"}}
         && smuggled->total.amount == "+81" && smuggled->footer.empty(), "the smuggler row precedes the reduced total");
 
     // WGUI-192: without the breakdown only the viewer's own corruption share and piracy income are listed.
@@ -286,9 +287,67 @@ void test_hover_order() {
         "a total group remains visible when nonzero sources cancel");
 }
 
+// GIB-02/GIB-06: whatever a mod's file leaves out, the rows of both hover panels add up to the total.
+void test_unlisted_kinds() {
+    sim::galactic::PlanetIncomeForecast planet;
+    planet.actual = f(62);
+    planet.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(40)}, {Line::Kind::source, 7, f(10)},
+        {Line::Kind::political, 0, f(-3)}, {Line::Kind::alignment, 0, f(0)}, {Line::Kind::trade, 0, f(15)}};
+    const auto only_base = *parse_text(with("<Line Source=\"Base\">B</Line><Hide_Zero_Rows>False</Hide_Zero_Rows>")).value;
+    const std::vector<gib::Row> expected{{"B", "+40"}, {"Other", "+22"}};
+    for (const bool hover : {true, false}) {
+        auto inputs = inputs_for(planet);
+        inputs.preserve_row_order = hover;
+        const auto tooltip = gib::build_tooltip(only_base, inputs);
+        expect(tooltip && tooltip->rows == expected, "unlisted kinds become one Other row");
+        inputs.sum_same_label = true;
+        const auto total = gib::build_tooltip(only_base, inputs);
+        expect(total && total->rows == expected, "the total panel folds them the same way");
+    }
+    // Unlisted kinds that earn nothing, or cancel out, add no row to the hover panel.
+    planet.actual = f(40);
+    planet.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(40)}, {Line::Kind::source, 7, f(3)}, {Line::Kind::political, 0, f(-3)}};
+    auto inputs = inputs_for(planet);
+    inputs.preserve_row_order = true;
+    const auto nothing = gib::build_tooltip(only_base, inputs);
+    expect(nothing && nothing->rows == std::vector<gib::Row>{{"B", "+40"}}, "no income left over, no Other row");
+}
+
 // #9399 (GC review): the total is the APPLIED income. An observer who holds income-breakdown intelligence on an enemy planet
 // still sees only the owned planets' rows, a corruption row, an adjustment row (positive multiplier / credit cap), and a
 // total that equals the credits the economy pays per month (EconomyForecast::adjusted_payment).
+// #11290: a planet that carries the gambling ability itself. Its type is not in the roster of buildable types, so the row is
+// named by the planet; a gambling row never takes an income block's source text (WGEP-178).
+void test_planet_carried_gambling() {
+    sim::galactic::PlanetIncomeForecast planet;
+    planet.planet = 3; planet.actual = f(56);
+    planet.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(40)}, {Line::Kind::gambling, 8773, f(12)}, {Line::Kind::gambling, 7, f(4)}};
+    (*planet.breakdown)[1].source = 3;  // the planet is its own income object
+    (*planet.breakdown)[2].source = 41; // an object in orbit
+    const std::vector<sim::galactic::PlanetIncomeForecast> forecast{planet};
+    const auto carried = gib::planet_source_types(forecast);
+    expect(carried == std::map<sim::galactic::TypeId, sim::galactic::PlanetId>{{8773, 3}}, "only a row whose source is the planet names a planet type");
+    struct Names final : gib::Labels {
+        const std::map<sim::galactic::TypeId, sim::galactic::PlanetId>& carried;
+        explicit Names(const std::map<sim::galactic::TypeId, sim::galactic::PlanetId>& types) : carried(types) {}
+        std::string text(const std::string_view key) const override { return test_labels.text(key); }
+        std::optional<std::pair<std::string, std::string>> object(const sim::galactic::TypeId type) const override { return object(type, 0); }
+        std::optional<std::pair<std::string, std::string>> object(const sim::galactic::TypeId type, const std::uint32_t block) const override {
+            if (block != gib::own_text) return std::pair<std::string, std::string>{"Any", "a block's source text"};
+            if (carried.contains(type)) return std::pair<std::string, std::string>{"Some_Planet", "Some Planet"};
+            return test_labels.object(type);
+        }
+    } const names{carried};
+    for (const bool hover : {true, false}) {
+        auto inputs = inputs_for(planet);
+        inputs.labels = &names;
+        inputs.preserve_row_order = hover;
+        const auto tooltip = gib::build_tooltip(*parse_text(with("")).value, inputs);
+        expect(tooltip && tooltip->rows == std::vector<gib::Row>{{"TEXT_EAWR_INCOME_BASE", "+40"}, {"Some Planet", "+12"}, {"Mining Facility", "+4"}},
+            "a gambling row shows the carrying planet's or object's own name alone");
+    }
+}
+
 void test_applied_total() {
     sim::galactic::PlanetIncomeForecast owned, enemy;
     owned.planet = 1; owned.actual = f(50);
@@ -354,6 +413,8 @@ int main() {
     test_rows();
     test_aggregate();
     test_hover_order();
+    test_unlisted_kinds();
+    test_planet_carried_gambling();
     test_applied_total();
     eawr::testing::remove_temp_directory(scratch_root());
     if (eawr::test::ui::failures() != 0) {

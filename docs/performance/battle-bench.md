@@ -868,7 +868,8 @@ main thread, and one callback queued with `RenderingServer::call_on_render_threa
 render CPU and GPU time ON the render thread and pushes them into a ring. The CPU measurement is joined to the previous draw by engine frame number. The GPU getter does not identify the source frame, so GPU measurements remain unassociated with individual frames; the report records their mean, maximum, sample count and repeated-value count, and marks the join unverified. Equal consecutive values do not prove a repeated frame. The map report gains a `frame_diag` object (frames,
 matched, stale frames, session-lock wait of `frame()` / `tick_costs_after()` and the other accessors, pipeline compilations, own
 cost). `--eawr-frame-diag-csv <path>` also writes the joined frames at the end of the run (and `<path>.render.csv`, the raw
-render samples); `--eawr-frame-diag-calibrate` additionally reads the old main-thread getters per frame (this stalls the render
+render samples). Each file keeps the last 200000 rows (about 23 minutes at 144 fps); the `EAWR frame diag csv:` line says how
+many earlier ones were dropped, if any. `--eawr-frame-diag-calibrate` additionally reads the old main-thread getters per frame (this stalls the render
 thread: this compares getters but does not establish GPU lag). Off (the default) is one bool test per frame. A same-host A/B over `--arm` of
 `tools/performance/remake_bench.py` (`--arm off= --arm on=--eawr-frame-diag`, table by `tools/performance/frame_ab_table.py`)
 compares frame time with and without.
@@ -919,6 +920,18 @@ A present whose only change is the emitter frame runs the follow on its worker; 
 lives in the emitter's frame (no Emitter translater 26 particle), the follow moves nothing, the
 streams of the last build still stand, and nothing is built or uploaded
 (`RegistryWorkCounts::presents_unmoved`). A moved particle builds the stream as before.
+
+A present where only the camera or the culling frame changed keeps the streams too, when nothing in
+them depends on what changed (`RegistryWorkCounts::presents_camera`): instanced rows and world-plane
+quads hold nothing of the camera, billboard quads its axes, a depth sort its position, a kite both.
+The culling test is repeated on the particle bounds the last build measured, and an effect that
+enters or leaves the view is built as before. The registry tells the backend the frame's camera
+(`RenderBackend::observe_camera`), so rows a present did not send again still turn with it.
+
+An update that PS-38 puts off (an effect outside the view, less than 0.1 s saved) keeps the streams by
+the same rule when no particle lives in the emitter's frame and the owner reads only the effect's
+life (`RegistryWorkCounts::updates_kept`, a part of `updates_deferred`). In a large battle that is
+most of the updates outside the view. `groups_visible` and `groups_prepared` count built groups only.
 
 `--eawr-particle-merge-additive on|off` (default ON since 2026-10-31, owner approval after the
 eye check, provisional until he has played with it; a bare flag is `on`, `off` restores one

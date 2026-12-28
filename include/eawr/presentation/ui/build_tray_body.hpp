@@ -86,8 +86,39 @@ public:
 protected:
     ~BarPicture() = default;
 };
+// With `beside_reach` above 0 (GBT-29) the row moves whole: when one control inside the tray's width has to ride, all of them
+// above the slots do, whatever their height; one that stands in a member's row but outside that width rides too when no more
+// than `beside_reach` lies between the two; and that band reaches to the plate's own ends, however wide it is.
 [[nodiscard]] RidingPlan plan_riding(std::span<const Box> candidates, const Box& grid, const Box& covered, float margin,
-    float view_top = 0.0F, const BarPicture* art = nullptr);
+    float view_top = 0.0F, const BarPicture* art = nullptr, float beside_reach = 0.0F);
+
+// GBT-28: a row of the bar's controls that the bar's own two queues stand on either side of.
+struct RowBetweenQueues final {
+    Box row;     // the box around the row's controls
+    float gap{}; // what the tray's queue strip leaves free in its middle, so that its two halves stand beside the row
+};
+// The least room for one of the strip's fourteen places beside such a row, reference units (a project value).
+inline constexpr float least_queue_pitch = 24.0F;
+
+// GBT-28: `candidates` as for plan_riding, `tray` the box the tray takes without rising above the slots; `space` and
+// `ground` the authored boxes of the bar's queue slots. The row is every control above the tray with its centre inside
+// the tray's width that reaches down past the top of the queue slots. None when there is no such control, when one of
+// them stands over, under or outside the queues instead of between the two, or when less than `least_pitch` pixels
+// would be left for each place of the strip. `margin` stays free at each side of the row and, with `art` (the bar's
+// picture), so do the ends of the plate it stands on, found as plan_riding finds them.
+[[nodiscard]] std::optional<RowBetweenQueues> row_between_queues(std::span<const Box> candidates, const Box& tray,
+    std::span<const Box> space, std::span<const Box> ground, float margin, float least_pitch,
+    const BarPicture* art = nullptr);
+
+// GBT-29: the row of controls that stands on the bar's own plate between the slot grid and the queue slots above it: every
+// control above the tray with its centre inside the tray's width. None when there is none, or when one of them reaches
+// up past the lower edge of the queue slots (`queues`, both lanes): then the row is not under the queues.
+[[nodiscard]] std::optional<Box> row_under_queues(std::span<const Box> candidates, const Box& tray, std::span<const Box> queues);
+
+// GBT-28, GBT-29: how far (0 or less) a row that keeps its place in the bar goes up for the tray's panel, whose top edge
+// is `panel_top`, and its handle, which reaches up to `handle_top` (`panel_top` without one). The handle may reach into
+// the `margin` of art under the row; a row that has to move clears the whole handle.
+[[nodiscard]] float row_rise(const Box& row, float panel_top, float handle_top, float margin) noexcept;
 
 // GBT-18: how far a single control (the planet info button) moves up (0 or more) to clear every box of `obstacles` it
 // meets, with `gap` kept between; never past `view_top`.

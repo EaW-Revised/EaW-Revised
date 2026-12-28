@@ -8,6 +8,7 @@
 #include "../support/env.hpp"
 
 #include "eawr/core/load_note.hpp"
+#include "eawr/core/load_profile.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/net/setup.hpp"
 #include "eawr/scene/model_prefetch.hpp"
@@ -18,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -178,6 +180,27 @@ int main() {
         expect(added > 0, "the extended case found a fleet type outside the default closure");
         if (added == 0) return 1;
         check_case("extended start", extended, vfs, catalog, floor_budget);
+
+        // 3. Both table loads of that start share one scan of the mounted scripts, and end in the tables a load that scans for
+        // itself gives.
+        namespace profile = eawr::core::load_profile;
+        profile::Recording recording;
+        profile::active = &recording;
+        auto shared = viewer::prepare_skirmish(extended, *vfs, catalog, true);
+        profile::active = nullptr;
+        const auto calls = [&](const profile::Phase phase) { return recording.costs[static_cast<std::size_t>(phase)].calls; };
+        expect(calls(profile::Phase::unit_tables) == 2, "the extended start loads the unit tables twice");
+        expect(calls(profile::Phase::script_type_scan) == 1, "both table loads share one script scan");
+        expect(static_cast<bool>(shared), "the extended start prepares with the shared scan");
+        if (!shared) return 1;
+        const auto missing = viewer::missing_start_types(extended, base.value().inputs, base.value().tables);
+        expect(!missing.empty(), "the extended start needs types outside the default closure");
+        std::string failure;
+        const auto own_scan = viewer::load_start_tables(*vfs, catalog, failure, extended.map, true, missing);
+        expect(own_scan.has_value(), "the tables load with the loader's own scan: " + failure);
+        if (!own_scan) return 1;
+        expect(eawr::units::content_identity(*own_scan) == eawr::units::content_identity(shared.value().tables),
+            "the shared scan gives the same unit tables");
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

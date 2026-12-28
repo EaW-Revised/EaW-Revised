@@ -5,12 +5,12 @@
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
-#include <godot_cpp/classes/texture2drd.hpp>
-#include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/variant/rid.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -20,8 +20,9 @@ namespace eawr::presentation::godot_backend {
 // change. request() keeps the image the viewport last drew (world, HUD and all, still the old level)
 // as a GPU-side copy; each later frame draws it over the whole view at the fixed step's opacity (0.9
 // down to 0.1 over nine drawn frames). The copy stays on the GPU: no readback, so a level change does
-// not stall the frame. Without a RenderingDevice backend (the Compatibility fallback) no image is kept
-// and the frames are only counted.
+// not stall the frame. The RenderingDevice answers only on the render thread, so the copy is queued
+// there, ahead of the frame that needs it, and the main thread waits for nothing. Without a
+// RenderingDevice backend (the Compatibility fallback) no image is kept and the frames are only counted.
 class OverviewFadeView final {
 public:
     explicit OverviewFadeView(godot::Node& host);
@@ -38,22 +39,22 @@ public:
     // The report's "overview_fade" object.
     [[nodiscard]] std::string report_json() const;
 
+    // What the queued render-thread work shares with the view; it can outlive the view.
+    struct Held;
+
 private:
-    [[nodiscard]] bool hold(godot::Viewport& viewport);
-    void release();
+    void lay_out();
 
     presentation::ui::OverviewFade fade_;
     godot::CanvasLayer* layer_{};
-    godot::TextureRect* rect_{};
+    // The full-view quad. A canvas item of our own, not a node: its texture changes on the render
+    // thread, and a node would be told about that on the wrong thread.
+    godot::RID item_;
+    godot::Vector2 size_;
+    bool shown_{};
     godot::Ref<godot::ShaderMaterial> material_;
-    godot::Ref<godot::Texture2DRD> texture_;
-    godot::RID held_;
-    std::int64_t held_format_{-1};
-    std::int32_t held_width_{};
-    std::int32_t held_height_{};
+    std::shared_ptr<Held> held_;
     std::optional<float> opacity_;
-    std::uint64_t held_images_{};
-    std::string capture_{"none"};
 };
 
 } // namespace eawr::presentation::godot_backend

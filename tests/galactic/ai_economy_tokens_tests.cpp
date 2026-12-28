@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <set>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -85,7 +86,8 @@ ai::GalacticPerceptionSetup setup() {
 
 std::shared_ptr<const gc::GalacticSnapshot> snapshot(std::uint64_t tick,
     std::shared_ptr<const gc::EconomyInputGeneration> generation, bool queued_tech = false, bool cap_block = false, bool own_planets = true,
-    const std::function<void(gc::ProductionSetup&)>& adjust_production = {}, bool interpolate_motion = false) {
+    const std::function<void(gc::ProductionSetup&)>& adjust_production = {}, bool interpolate_motion = false,
+    std::optional<gc::EconomyCorruptionState> corruption = {}) {
     gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = tick;
     gc::PlayerEconomySetup accounts; accounts.players = {{1, whole(100), whole(9999), 3, 5}, {2, {}, whole(9999), 1, 5}, {3, {}, whole(9999), 1, 5}};
     gc::ProductionSetup production; production.maximum_human_queue = 1;
@@ -130,7 +132,7 @@ std::shared_ptr<const gc::GalacticSnapshot> snapshot(std::uint64_t tick,
     }
     return std::shared_ptr<const gc::GalacticSnapshot>(new gc::GalacticSnapshot(tick, clock,
         {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}}, {{10, {}, 1}, {11, {}, 1}, {20, {}, 2}}, {}, {fleet}, {}, {}, {}, movement, {}, {}, accounts,
-        production, {}, {}, {}, observer, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 1, std::move(generation)));
+        production, {}, {}, {}, observer, {}, {}, {}, {}, {}, {}, {}, {}, std::move(corruption), {}, 1, std::move(generation)));
 }
 
 struct Host {
@@ -220,7 +222,12 @@ struct Host {
             {"HUMANNUMS", "Variable_Human.NumStarbaseOfLevel {Parameter_Level=3}"},
             {"HUMANHASG", "Variable_Human.HasGroundbaseOfLevel {Parameter_Level=6}"},
             {"HUMANMAINT", "Variable_Human.MaintenanceUnnormalized"},
-            {"LUAPLANET", "Script_CustomPlanet.Evaluate"},
+            {"LUAPLANET", "Script_CustomPlanet.Evaluate"}, {"SEVEN", "7"}, {"LUAASK", "Script_CustomAsk.Evaluate"},
+            {"LUAFACTION", "Script_CustomFaction.Evaluate"},
+            {"LUAALLPLANETS", "Script_CustomAllPlanets.Evaluate"}, {"LUACORRUPTED", "Script_CustomCorrupted.Evaluate"},
+            {"LUACORRUPTFLEET", "Script_CustomCorruptFleet.Evaluate"},
+            {"PLANETCORRUPTED", "Variable_Target.IsCorrupted"}, {"LUAFOREIGN", "Script_CustomForeign.Evaluate"},
+            {"LUAASKAGAIN", "Script_CustomAsk.Evaluate {Parameter_Script_Number=1}"},
             {"UNKNOWN", "Variable_Target.StructureCount"}};
         std::string xml = "<Equations>";
         for (const auto& [name, value] : expressions) xml += "<" + name + ">" + value + "</" + name + ">";
@@ -390,9 +397,43 @@ std::string ground_leaves(unsigned workers) {
             "  for i = 1, 60 do local v = d.Sample() if v ~= nil and not seen[v] then seen[v] = true count = count + 1 end end\n"
             "  return count end"},
         {"Data/Scripts/Evaluators/CustomPlanet.lua",
-            "function Evaluate() return (FindPlanet(\"Coruscant\") ~= nil and 1 or 0) + (FindPlanet(\"nowhere\") == nil and 2 or 0) end"}};
+            "function Evaluate() return (FindPlanet(\"Coruscant\") ~= nil and 1 or 0) + (FindPlanet(\"nowhere\") == nil and 2 or 0) end"},
+        // GA-08: the galaxy's planets as one number, a digit per planet in list order.
+        {"Data/Scripts/Evaluators/CustomAllPlanets.lua",
+            "function Evaluate() local value = 0\n"
+            "  for i, planet in ipairs(FindPlanet.Get_All_Planets()) do\n"
+            "    for j, name in ipairs({\"Coruscant\", \"Middle\", \"Far\"}) do\n"
+            "      if planet == FindPlanet(name) then value = value * 10 + j end end end\n"
+            "  return value end"},
+        // The shape of a mod's corruption count: walk the galaxy and count the corrupted planets.
+        {"Data/Scripts/Evaluators/CustomCorrupted.lua",
+            "function Evaluate() local count = 0\n"
+            "  for i, planet in pairs(FindPlanet.Get_All_Planets()) do if planet.Is_Corrupted() then count = count + 1 end end\n"
+            "  return count end"},
+        // The other calls a mod's galaxy walk makes on the listed planets: validity, owner, faction name and a perception. Ten per
+        // corrupted planet of another player, one per planet the perception finds corrupted.
+        {"Data/Scripts/Evaluators/CustomForeign.lua",
+            "function Evaluate() local value = 0\n"
+            "  for i, planet in pairs(FindPlanet.Get_All_Planets()) do if planet.Is_Valid() then\n"
+            "    if planet.Get_Owner().Get_Faction_Name() ~= PlayerObject.Get_Faction_Name() and planet.Is_Corrupted() then value = value + 10 end\n"
+            "    if EvaluatePerception(\"PlanetCorrupted\", PlayerObject, planet) == 1 then value = value + 1 end end end\n"
+            "  return value end"},
+        {"Data/Scripts/Evaluators/CustomCorruptFleet.lua",
+            "function Evaluate() if FindPlanet(\"Fleet\").Is_Corrupted() then return 1 end return 0 end"},
+        // The campaign's players carry their faction as authored ("Empire"); a script names it in any case and reads it in capitals.
+        {"Data/Scripts/Evaluators/CustomFaction.lua",
+            "function Evaluate() local value = 0\n"
+            "  for i, name in ipairs({\"Empire\", \"EMPIRE\", \"empire\"}) do local p = Find_Player(name)\n"
+            "    if p ~= nil and p.Get_ID() == PlayerObject.Get_ID() then value = value + 1 end end\n"
+            "  if PlayerObject.Get_Faction_Name() == \"EMPIRE\" then value = value + 10 end\n"
+            "  if Find_Player(\"Nobody\") == nil then value = value + 100 end return value end"},
+        // The shape of the stock ownership evaluators: ask for each player's perception and count a missing answer as 0.
+        {"Data/Scripts/Evaluators/CustomAsk.lua",
+            "function Evaluate() local own, other = Find_Player(\"Empire\"), Find_Player(\"Rebel\")\n"
+            "  local a, b = EvaluatePerception(\"Seven\", own), EvaluatePerception(\"Seven\", other)\n"
+            "  if a == nil then a = 0 end if b == nil then b = 0 end return a + 10 * b end"}};
     host.host->galactic_planets_by_name = std::make_shared<const std::map<std::string, std::uint64_t>>(
-        std::map<std::string, std::uint64_t>{{"CORUSCANT", 10}});
+        std::map<std::string, std::uint64_t>{{"CORUSCANT", 10}, {"MIDDLE", 11}, {"FAR", 20}, {"FLEET", 50}});
     auto evaluators = must(foc::tactical_ai_detail::ScriptEvaluators::create(host.host, modules));
     host.engine.attach_script_evaluators(evaluators);
     expect(host.query("LUASUM") == real(5), "generic Script_ dispatch preserves ordered string/number arguments");
@@ -409,6 +450,51 @@ std::string ground_leaves(unsigned workers) {
             "several weighted entries are drawn from the evaluator stream (more than one value in 60 draws)");
     }
     expect(host.query("LUAPLANET") == real(3), "the galactic evaluators host FindPlanet (case-insensitive hit, nil on a miss)");
+    expect(host.query("LUAFACTION") == real(113), "GA-10 the galactic AI scripts find an authored faction in any case and read it in capitals");
+    expect(host.query("LUAALLPLANETS") == real(321), "GA-08 a galactic evaluator lists every planet, newest first");
+    expect(!host.query("LUACORRUPTED"), "WGA-451 a galaxy that publishes no corruption leaves the count unavailable, not zero");
+    // WGA-451: the evaluator's Is_Corrupted reads the committed corruption of the completed galaxy it runs in.
+    {
+        gc::EconomyCorruptionState corruption;
+        for (const auto id : {10U, 11U, 20U}) {
+            gc::CorruptionEconomyPlanet row; row.planet = id;
+            if (id != 11) row.corruption = gc::corruption_fixture::Type::piracy;
+            corruption.planets.push_back(row);
+        }
+        Host corrupted;
+        must(corrupted.world->bind(snapshot(9, generation, false, false, true, {}, false, corruption), {}, executor, 90, 200));
+        std::uint64_t order{}; must(corrupted.engine.before_service(*corrupted.world, corrupted.scripts, order, &executor));
+        corrupted.host->galactic_planets_by_name = host.host->galactic_planets_by_name;
+        corrupted.host->view = corrupted.world->view();
+        auto readers = must(foc::tactical_ai_detail::ScriptEvaluators::create(corrupted.host, modules));
+        corrupted.engine.attach_script_evaluators(readers);
+        expect(corrupted.query("LUACORRUPTED") == real(2), "WGA-451 a galactic evaluator counts the corrupted planets");
+        expect(corrupted.query("LUAFOREIGN") == real(12), "a listed planet answers its validity, its owner and a perception");
+        expect(!corrupted.query("LUACORRUPTFLEET"), "Is_Corrupted on an object that is no planet fails the evaluator, as in the AI's plans");
+        // One planet is cleaned: the next completed galaxy answers, not the evaluator's kept result.
+        corruption.planets.back().corruption = gc::corruption_fixture::Type::none;
+        must(corrupted.world->bind(snapshot(10, std::make_shared<gc::EconomyInputGeneration>(), false, false, true, {}, false, corruption),
+            {}, executor, 91, 200));
+        corrupted.host->view = corrupted.world->view();
+        expect(corrupted.query("LUACORRUPTED") == real(1), "WGA-451 the count follows the committed corruption");
+        expect(corrupted.query("LUAFOREIGN") == real(1), "the planet of the other player is clean again");
+    }
+    // WGA-496: an evaluator gets no value for a player whose AI has not initialized yet, whichever player's equation runs it, and
+    // the answer is not kept once the AI has. All of it on one bound view, as the players initialize one after another.
+    {
+        std::set<gc::PlayerId> waiting{1, 2};
+        host.engine.set_pending_ai_reader({[&](auto player) { return waiting.contains(player); }, [&] { return waiting.size(); }});
+        expect(host.query("LUAASK") == real(0), "WGA-496 an evaluator reads 0 while every AI is still waiting");
+        waiting.erase(1);
+        expect(host.query("LUAASK") == real(7), "WGA-496 the initialized player answers, the waiting one does not");
+        waiting.erase(2);
+        expect(host.query("LUAASK") == real(77), "WGA-496 both answer on the same view once both are initialized");
+        host.engine.set_pending_ai_reader({});
+        // The free-store window is keyed by the free store's instance id; an evaluator's own id can equal a player's.
+        host.engine.set_startup_perception_reader([](auto, std::uint64_t) { return true; });
+        expect(host.query("LUAASKAGAIN") == real(77), "WGA-496 a free-store window is not an evaluator's window");
+        host.engine.set_startup_perception_reader({});
+    }
     std::vector<std::shared_ptr<foc::tactical_ai_detail::ScriptEvaluators>> chains;
     for (unsigned i = 0; i < 8; ++i) chains.push_back(must(foc::tactical_ai_detail::ScriptEvaluators::create(host.host, modules)));
     host.engine.set_script_evaluator_reader([&] { return chains.at(evaluator_chain).get(); });
@@ -754,6 +840,37 @@ void script_and_ai_agree_on_stealth(const eawr::campaign::GalacticObjectPercepti
         expect(of_ai == expected, "the AI counts a planet by its fleets that fight");
         expect(of_script == expected, "a script reads the AI's presence: " + why);
     }
+}
+
+// #6987: a malformed enum file costs the equations that need its names, never the load.
+void perception_survives_a_malformed_enum() {
+    const auto root = std::filesystem::temp_directory_path() / "eawr-galactic-perception-enum";
+    std::filesystem::remove_all(root);
+    const auto write = [&](std::string_view name, std::string_view text) {
+        const auto file = root / "xml" / name;
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream(file) << text;
+    };
+    write("enum/gameobjectcategorytype.xml", "<Categories><Fighter>many</Fighter></Categories>");
+    write("enum/gameobjectpropertiestype.xml", "<Properties><Shielded>0x2</Shielded></Properties>");
+    write("ai/perceptualequations/category.xml",
+        "<Equations><By_Category>Game.Age {Parameter_Category = GameObjectCategoryType[Fighter]}</By_Category></Equations>");
+    write("ai/perceptualequations/property.xml",
+        "<Equations><By_Property>Game.Age {Parameter_Property = GameObjectPropertiesType[Shielded]}</By_Property></Equations>");
+    write("ai/perceptualequations/plain.xml", "<Equations><Plain>Game.Age</Plain></Equations>");
+    eawr::vfs::MountSpec mount; mount.layer_id = "enum"; mount.data_root = root;
+    const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const auto loaded = eawr::campaign::GalacticObjectPerception::load(files);
+    expect(static_cast<bool>(loaded), "a malformed enum file does not refuse the perception equations");
+    if (!loaded) return;
+    const auto& notes = loaded.value()->notes();
+    expect(std::count_if(notes.begin(), notes.end(), [](const std::string& note) {
+        return note.starts_with("data/xml/enum/gameobjectcategorytype.xml: ");
+    }) == 1, "the malformed enum file is named once");
+    expect(loaded.value()->has_equation("Plain") && loaded.value()->has_equation("By_Property")
+        && !loaded.value()->has_equation("By_Category") && notes.size() == 2,
+        "only the equation file that needs the malformed names is skipped with it");
+    std::filesystem::remove_all(root);
 }
 
 // GOL-17: a script's lookup is the AI's own read, from a private store.
@@ -1288,6 +1405,16 @@ void orphan_company_member() {
     <Company_Units>Eawr_Orphan_Member, Eawr_Orphan_Member</Company_Units>
     <Max_Squad_Size> 2 </Max_Squad_Size>
   </Props_Story>
+  <Props_Story Name="Eawr_Cost_Authored">
+    <Tech_Level>0</Tech_Level>
+    <Build_Cost_Credits>250.9</Build_Cost_Credits>
+  </Props_Story>
+  <Props_Story Name="Eawr_Cost_Inherited">
+    <Variant_Of_Existing_Type>Eawr_Cost_Authored</Variant_Of_Existing_Type>
+  </Props_Story>
+  <Props_Story Name="Eawr_Cost_Omitted">
+    <Tech_Level>0</Tech_Level>
+  </Props_Story>
 </Props_Story>)xml");
     std::vector<eawr::vfs::MountSpec> mounts;
     mounts.push_back({"overlay", overlay, "data", {}});
@@ -1320,10 +1447,54 @@ void orphan_company_member() {
             [](const auto& entry) { return entry.second.name == "EAWR_ORPHAN_COMPANY"; });
         expect(row != content.value()->types.end() && row->second.company && row->second.survival_type == "EAWR_ORPHAN_COMPANY",
             "the company keeps its own row and survival type");
+        // #12238 / RGC-125: what Type.Get_Build_Cost answers in the campaign AI's scripts. Every type has a cost: its own or its
+        // variant parent's integer, and 0 without the tag (WGEP-92).
+        const auto& rows = content.value()->ai.types;
+        const auto cost = [&](std::string_view name) -> std::optional<std::int32_t> {
+            const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& entry) { return entry.name == name; });
+            return found == rows.end() ? std::nullopt : found->build_cost;
+        };
+        expect(cost("EAWR_COST_AUTHORED") == 250, "a campaign AI type answers its authored build cost as an integer");
+        expect(cost("EAWR_COST_INHERITED") == 250, "a campaign AI type answers the build cost of its variant parent");
+        expect(cost("EAWR_COST_OMITTED") == 0, "a campaign AI type without a build cost answers 0");
+        expect(!rows.empty() && std::all_of(rows.begin(), rows.end(), [](const auto& entry) { return entry.build_cost.has_value(); }),
+            "every campaign AI type has a build cost");
     }
     std::filesystem::remove_all(overlay);
 }
 }
+// The step memo answers a repeat as an evaluation would: the same values and the same saved state as with it off,
+// across repeats, a change of owner and a later frame.
+void step_memo() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto generation = std::make_shared<gc::EconomyInputGeneration>();
+    const auto view = snapshot(9, generation);
+    Host on, off;
+    off.world->enable_step_memo(false);
+    for (auto* host : {&on, &off}) {
+        must(host->world->bind(view, {}, executor, 90, 200));
+        std::uint64_t sequence{}; must(host->engine.before_service(*host->world, host->scripts, sequence, &executor));
+    }
+    const auto same = [&](std::string_view message) {
+        for (int round = 0; round < 3; ++round)
+            for (const auto* name : {"HEAD", "COUNTQ", "OPENRAW", "CONVERSIONAGE", "CONTROL", "ALLOC"})
+                for (const auto player : {1U, 2U}) for (const auto planet : {10U, 11U})
+                    expect(on.world->evaluate(on.engine, name, player, on.engine.target_of_object(planet))
+                        == off.world->evaluate(off.engine, name, player, off.engine.target_of_object(planet)), message);
+        expect(must(on.world->state_hash()) == must(off.world->state_hash()), message);
+    };
+    same("step memo: first frame");
+    const auto repeated = on.world->step_memo_work();
+    expect(repeated.hits > 0 && repeated.stored > 0, "step memo serves repeats of a structure read");
+    expect(off.world->step_memo_work().hits == 0, "a disabled step memo serves nothing");
+    on.world->planet_converted(10, 30); off.world->planet_converted(10, 30);
+    expect(on.query("CONVERSIONAGE") == real(60) * ai::to_single(real(1) / real(30)), "step memo forgets on a change of owner");
+    same("step memo: after a change of owner");
+    on.world->set_synchronized_frame(120); off.world->set_synchronized_frame(120);
+    expect(on.query("CONVERSIONAGE") == real(90) * ai::to_single(real(1) / real(30)), "step memo forgets at the next frame");
+    same("step memo: a later frame");
+}
+
 int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); orphan_company_member(); return galactic_test::failures ? 1 : 0; }
@@ -1344,6 +1515,7 @@ int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
         const auto human_counts = observed_human_counts(1);
         for (const auto workers : {2U, 4U, 8U}) expect(observed_human_counts(workers) == human_counts, "observed human counts 1/2/4/8 equality");
         script_world_lookups();
+        perception_survives_a_malformed_enum();
         const auto next_baseline = next_technology(1);
         for (const auto workers : {2U, 4U, 8U}) expect(next_technology(workers) == next_baseline, "next-tech identity and restored state 1/2/4/8 equality");
         const auto supplier_baseline = partitioned_supplier(1);
@@ -1356,6 +1528,7 @@ int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
         for (const auto workers : {1U, 2U, 4U, 8U}) cached_bases(workers);
         for (const auto workers : {1U, 2U, 4U, 8U}) generations(workers);
         type_name_index();
+        step_memo();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

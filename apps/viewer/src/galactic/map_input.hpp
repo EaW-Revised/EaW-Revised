@@ -91,7 +91,7 @@ struct SelectionEffects {
     bool sound{};
     ObjectId target{};
 };
-enum class Navigation { next, previous, next_own, next_other };
+enum class Navigation { next, previous, next_own, next_other, previous_own, previous_other };
 struct InputWidget {
     ObjectId id{}, object{}, planet{};
     float x{}, y{};
@@ -269,6 +269,24 @@ struct SurfaceOrbitTarget {
         if (fleet && fleet != intent.source && fleet != into) result.emplace_back(sim::galactic::MergeFleets{fleet, into});
     result.push_back(std::move(order));
     return result;
+}
+
+// WGM-84, #3072: the fleet those merges leave for the order: `lead`'s members, then each other stack fleet's members last to
+// first. MergeFleets takes a source's members from the back, and departure packing breaks equal-cost ties by member order.
+[[nodiscard]] inline std::optional<sim::galactic::Fleet> merged_stack_fleet(const sim::galactic::GalacticSnapshot& snapshot,
+    ObjectId lead, std::span<const ObjectId> stack) {
+    const auto fleets = snapshot.fleets();
+    const auto find = [&](const ObjectId id) {
+        return std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == id; });
+    };
+    const auto source = find(lead);
+    if (source == fleets.end()) return std::nullopt;
+    auto merged = *source;
+    for (const auto other : stack) if (other != lead) {
+        const auto row = find(other);
+        if (row != fleets.end()) merged.members.insert(merged.members.end(), row->members.rbegin(), row->members.rend());
+    }
+    return merged;
 }
 
 // WGM-217: what opening a planet does to the local player's fleets: the fleets that share its first orbit slot merge
@@ -499,6 +517,59 @@ struct ReachKey {
     return DropIntent{DropKind::move, selected_fleet, 0, destination, std::move(*path), 0, {}, std::nullopt};
 }
 
+// #7428: where a held hero stands and the one route search of its ability drop. The tile and the release both ask it, so a
+// planet shows an ability tile only where the release gives an order.
+struct AbilityDropRoute {
+    ObjectId from{};
+    bool surface{};
+    std::optional<DestinationSearch> search;
+};
+[[nodiscard]] inline AbilityDropRoute ability_drop_route(const sim::galactic::GalacticSnapshot& snapshot, PlayerId local,
+    ObjectId source, std::span<const InputPlanet> planets) {
+    AbilityDropRoute route;
+    const auto fleets = snapshot.fleets();
+    const auto fleet = std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == source; });
+    route.surface = fleet == fleets.end();
+    bool combat_skip = false;
+    if (route.surface) route.from = actor_containing_planet(snapshot, source);
+    else if (fleet->owner == local && !fleet->motion.transit) {
+        route.from = fleet->orbit;
+        const auto skip = snapshot.fleet_combat_skip(source);
+        combat_skip = skip && skip.value();
+    }
+    if (route.from) route.search = destination_search(snapshot, local, planets, combat_skip);
+    return route;
+}
+// The order a release on `drop`'s tile gives: deploy at the hero's own planet, else travel there with the bearer as the
+// destination actor (WGCH-154). None where the release is refused: an undiscovered planet (WGM-18) or no route.
+[[nodiscard]] inline std::optional<DropIntent> ability_drop_intent(const AbilityDropRoute& route, ObjectId source,
+    const AbilityDrop& drop, std::span<const InputPlanet> planets) {
+    const auto target = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == drop.planet; });
+    if (!route.from || target == planets.end() || !target->discovered) return std::nullopt;
+    DropIntent intent;
+    if (route.from == drop.planet) {
+        intent.kind = DropKind::ability; intent.source = drop.supplied; intent.planet = drop.planet;
+        intent.ability = ability_drop_order(drop);
+        return intent;
+    }
+    auto path = route.search ? destination_path(*route.search, route.from, drop.planet, planets) : std::nullopt;
+    if (!path) return std::nullopt;
+    intent.kind = route.surface ? DropKind::launch : DropKind::move;
+    intent.source = route.surface ? drop.supplied : source;
+    intent.planet = route.surface ? route.from : drop.planet;
+    intent.path = std::move(*path);
+    intent.destination_actor = drop.supplied;
+    return intent;
+}
+// The held hero's ability tiles: the candidates whose release gives an order.
+[[nodiscard]] inline std::vector<AbilityDrop> orderable_ability_drops(const sim::galactic::GalacticSnapshot& snapshot,
+    PlayerId local, ObjectId source, std::vector<AbilityDrop> drops, std::span<const InputPlanet> planets) {
+    if (drops.empty()) return drops;
+    const auto route = ability_drop_route(snapshot, local, source, planets);
+    std::erase_if(drops, [&](const auto& drop) { return !ability_drop_intent(route, source, drop, planets); });
+    return drops;
+}
+
 // WGM-84/85, the drag readout: the bribe the original shows beside a held stack, by the rule departure charges
 // (sim::galactic::quote_route_bribe), so the readout and the debit agree. `departing` holds the members that leave
 // (departing_members for a fleet). Whole credits; 0 shows nothing.
@@ -585,23 +656,35 @@ public:
             return select(planets, 0, camera);
         return {};
     }
-    // WGUI-49/75: own and other intentionally differ in lock and return testing.
+    // WGUI-146: the next/previous-unit commands walk the player's own planets while the current one is theirs, every other
+    // planet otherwise (nothing selected counts as not theirs).
+    [[nodiscard]] Navigation filtered_step(std::span<const InputPlanet> planets, PlayerId local, bool reverse) const {
+        const auto* current = planet(planets, selected);
+        const bool own = current && current->allegiance == local;
+        return reverse ? (own ? Navigation::previous_own : Navigation::previous_other)
+            : (own ? Navigation::next_own : Navigation::next_other);
+    }
+    // WGUI-49/75/147: own and other intentionally differ in lock and return testing.
     SelectionEffects navigate(std::span<const InputPlanet> planets, PlayerId local,
         Navigation direction, CameraState camera) {
-        if (planets.empty() || (direction == Navigation::next_own && gates.selection_locked)) return {};
+        const bool reverse = direction == Navigation::previous || direction == Navigation::previous_own
+            || direction == Navigation::previous_other;
+        const bool own = direction == Navigation::next_own || direction == Navigation::previous_own;
+        const bool other = direction == Navigation::next_other || direction == Navigation::previous_other;
+        if (planets.empty() || (own && gates.selection_locked)) return {};
         const auto current = std::find_if(planets.begin(), planets.end(), [&](const auto& p) { return p.id == selected; });
         const auto count = planets.size();
-        const auto start = current == planets.end() ? (direction == Navigation::previous ? 0 : count - 1)
+        const auto start = current == planets.end() ? (reverse ? 0 : count - 1)
             : static_cast<std::size_t>(current - planets.begin());
         for (std::size_t offset = 1; offset <= count; ++offset) {
-            const auto index = direction == Navigation::previous ? (start + count - offset) % count
+            const auto index = reverse ? (start + count - offset) % count
                 : (start + offset) % count;
             const auto& candidate = planets[index];
-            if (direction == Navigation::next_own && candidate.allegiance != local) continue;
-            if (direction == Navigation::next_other && candidate.allegiance == local) continue;
-            if ((direction == Navigation::next || direction == Navigation::previous) && !candidate.discovered) continue;
+            if (own && candidate.allegiance != local) continue;
+            if (other && candidate.allegiance == local) continue;
+            if (!own && !other && !candidate.discovered) continue;
             auto effect = select(planets, candidate.id, camera);
-            if (effect.accepted || direction == Navigation::next_own) {
+            if (effect.accepted || own) {
                 effect.position = effect.tutorial = true;
                 return effect;
             }

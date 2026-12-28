@@ -1,11 +1,11 @@
 #include "eawr/presentation/shader_translation_cache.hpp"
 #include "../support/check.hpp"
+#include "../support/links.hpp"
 
 #include <algorithm>
 #include <array>
 #include <barrier>
 #include <chrono>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -21,7 +21,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -32,6 +31,9 @@
 namespace {
 namespace cache = eawr::presentation::shader_cache;
 namespace fs = std::filesystem;
+using eawr::testing::is_link;
+using eawr::testing::make_link;
+using eawr::testing::remove_link;
 using Bytes = std::vector<std::uint8_t>;
 eawr::testing::Checker checks;
 void check(const bool condition, const std::string_view message) { checks.check(condition, message, std::cerr); }
@@ -43,11 +45,10 @@ cache::Identity identity() {
     i.compiler_abi = "owned-c-abi-1"; i.capability_manifest = std::string(64, 'e');
     i.options_manifest_sha256 = std::string(64, 'f');
     i.selection_policy = "selection-1"; i.resolver_policy = "vfs-1";
-    i.translator = "translator-1"; i.emitter = "emitter-1";
+    i.translator = "translator-1";
     i.binding_policy = "bindings-1"; i.state_policy = "states-1";
-    i.technique_policy = "techniques-1"; i.admission_policy = "admission-1";
-    i.godot_engine = "engine-content-identity"; i.shader_abi = "shader-abi-1";
-    i.language = "spatial"; i.renderer = "forward_plus"; i.backend = "vulkan";
+    i.admission_policy = "admission-1"; i.shader_abi = "shader-abi-1";
+    i.language = "spatial";
     i.platform = "invented-platform"; i.architecture = "invented-architecture";
     i.includes = {{"root", "common.fxh", std::string(64, 'c')}, {"common.fxh", "leaf.fxh", std::string(64, 'd')}};
     i.macros = {{"A", "1"}, {"A", "2"}};
@@ -94,10 +95,7 @@ void key_contracts() {
     const auto baseline = key(initial).sha256;
     check(baseline == key(initial).sha256, "same identity is stable");
     const std::vector<std::function<void(cache::Identity&)>> changes{
-        [](auto& i) { i.root_source = "new archive"; }, [](auto& i) { i.root_layer = "override"; },
-        [](auto& i) { i.root_origin = "archive"; }, [](auto& i) { ++i.parser_schema; },
-        [](auto& i) { i.includes[0].source_id = "new archive"; }, [](auto& i) { i.includes[0].layer_id = "override"; },
-        [](auto& i) { i.includes[0].origin = "archive"; },
+        [](auto& i) { ++i.parser_schema; },
         [](auto& i) { i.logical += "x"; }, [](auto& i) { i.root_sha256[0] = 'b'; },
         [](auto& i) { i.form = cache::Form::source; }, [](auto& i) { i.includes[0].parent += "x"; },
         [](auto& i) { i.includes[0].logical += "x"; }, [](auto& i) { i.includes[0].content_sha256[0] = 'e'; },
@@ -112,12 +110,10 @@ void key_contracts() {
         [](auto& i) { i.options_manifest_sha256[0] = 'a'; }, [](auto& i) { ++i.result_schema_version; },
         [](auto& i) { ++i.options_manifest_version; }, [](auto& i) { (*i.stages[0].input_sha256)[0] = 'b'; },
         [](auto& i) { i.selection_policy += "x"; }, [](auto& i) { i.resolver_policy += "x"; },
-        [](auto& i) { i.translator += "x"; }, [](auto& i) { i.emitter += "x"; },
+        [](auto& i) { i.translator += "x"; },
         [](auto& i) { i.binding_policy += "x"; }, [](auto& i) { i.state_policy += "x"; },
-        [](auto& i) { i.technique_policy += "x"; }, [](auto& i) { i.admission_policy += "x"; },
-        [](auto& i) { i.godot_engine += "x"; }, [](auto& i) { i.shader_abi += "x"; },
-        [](auto& i) { i.language += "x"; }, [](auto& i) { i.renderer += "x"; },
-        [](auto& i) { i.backend += "x"; }, [](auto& i) { i.platform += "x"; },
+        [](auto& i) { i.admission_policy += "x"; }, [](auto& i) { i.shader_abi += "x"; },
+        [](auto& i) { i.language += "x"; }, [](auto& i) { i.platform += "x"; },
         [](auto& i) { i.architecture += "x"; }, [](auto& i) { ++i.capabilities[0]; },
         [](auto& i) { std::reverse(i.variants.begin(), i.variants.end()); },
     };
@@ -125,6 +121,10 @@ void key_contracts() {
         auto changed = initial; change(changed);
         check(key(changed).sha256 != baseline, "every generation input changes the key");
     }
+    auto moved = initial; // the same files from another place in the chain
+    moved.root_source = "new archive"; moved.root_layer = "override"; moved.root_origin = "archive";
+    moved.includes[0].source_id = "new archive"; moved.includes[0].layer_id = "override"; moved.includes[0].origin = "archive";
+    check(key(moved).sha256 == baseline, "where a file comes from does not change the key");
     auto left = initial, right = initial;
     left.macros = {{"ab", "c"}}; right.macros = {{"a", "bc"}};
     check(key(left).sha256 != key(right).sha256, "key framing prevents concatenation ambiguity");
@@ -305,93 +305,6 @@ void concurrent_writers() {
     check(!fs::exists(root / ".pending"), "concurrent writers leave no partial publication");
 }
 
-#ifdef _WIN32
-// Same native fixture pattern as the runtime contracts. A mount-point junction
-// does not require the symbolic-link privilege of a Windows test account.
-bool make_junction(const fs::path& path, const fs::path& target, std::error_code& error) {
-    if (!CreateDirectoryW(path.c_str(), nullptr)) {
-        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-        return false;
-    }
-    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-        RemoveDirectoryW(path.c_str());
-        return false;
-    }
-    const auto substitute = L"\\??\\" + fs::absolute(target).wstring();
-    const auto print = fs::absolute(target).wstring();
-    struct Header {
-        std::uint32_t tag;
-        std::uint16_t length, reserved, substitute_offset, substitute_length, print_offset, print_length;
-    };
-    static_assert(sizeof(Header) == 16);
-    const auto path_bytes = (substitute.size() + print.size() + 2) * sizeof(wchar_t);
-    if (path_bytes > 16000) {
-        CloseHandle(handle); RemoveDirectoryW(path.c_str());
-        error = std::make_error_code(std::errc::filename_too_long);
-        return false;
-    }
-    const Header header{IO_REPARSE_TAG_MOUNT_POINT, static_cast<std::uint16_t>(path_bytes + 8), 0, 0,
-        static_cast<std::uint16_t>(substitute.size() * sizeof(wchar_t)),
-        static_cast<std::uint16_t>((substitute.size() + 1) * sizeof(wchar_t)),
-        static_cast<std::uint16_t>(print.size() * sizeof(wchar_t))};
-    std::vector<std::byte> buffer(sizeof(header) + path_bytes);
-    std::memcpy(buffer.data(), &header, sizeof(header));
-    std::memcpy(buffer.data() + sizeof(header), substitute.data(), substitute.size() * sizeof(wchar_t));
-    std::memcpy(buffer.data() + sizeof(header) + header.print_offset, print.data(), print.size() * sizeof(wchar_t));
-    DWORD returned{};
-    const auto result = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(), static_cast<DWORD>(buffer.size()),
-        nullptr, 0, &returned, nullptr);
-    if (!result) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    CloseHandle(handle);
-    if (!result) RemoveDirectoryW(path.c_str());
-    return result != FALSE;
-}
-#endif
-
-bool is_link(const fs::path& path) {
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-    return fs::is_symlink(fs::symlink_status(path));
-#endif
-}
-void remove_link(const fs::path& path) {
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-        (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        eawr::testing::require(RemoveDirectoryW(path.c_str()) != FALSE, "remove private directory link");
-        return;
-    }
-#endif
-    eawr::testing::require(fs::remove(path), "remove private file link");
-}
-
-bool link(const fs::path& target, const fs::path& path, const bool is_directory, const std::string_view guard) {
-    std::error_code error;
-    if (is_directory) fs::create_directory_symlink(target, path, error);
-    else fs::create_symlink(target, path, error);
-    if (!error) {
-        std::cout << "symlink guard " << guard << ": link created\n";
-        return true;
-    }
-#ifdef _WIN32
-    const auto symlink_error = error.message();
-    // File positions use a junction to the sentinel's private directory. They
-    // must refuse any reparse object there without traversing or removing it.
-    if (make_junction(path, is_directory ? target : target.parent_path(), error)) {
-        std::cout << "junction guard " << guard << ": created after symlink refusal: " << symlink_error << '\n';
-        return true;
-    }
-#endif
-    std::cout << "SKIP link guard " << guard << ": host refused link creation: " << error.message() << '\n';
-    return false;
-}
-
 void symlink_refusals() {
     Directory temporary;
     const cache::Limits limits{8192, 1024, 8, 32};
@@ -406,7 +319,7 @@ void symlink_refusals() {
         return read(target) == original && fs::last_write_time(target) == original_time;
     };
     const auto root_link = temporary.path / "root-link";
-    if (link(target_directory, root_link, true, "root")) {
+    if (make_link(target_directory, root_link, true, "root")) {
         cache::Cache disk(root_link, limits);
         check(disk.lookup(k, true, p1).status == cache::Status::io_error, "root link lookup refused");
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "root link store refused");
@@ -418,14 +331,14 @@ void symlink_refusals() {
     const auto root = temporary.path / "cache";
     fs::create_directory(root);
     cache::Cache disk(root, limits);
-    if (link(target, file(root, k), false, "entry")) {
+    if (make_link(target, file(root, k), false, "entry")) {
         check(disk.lookup(k, true, p1).status == cache::Status::io_error, "entry link lookup refused");
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "entry link store refused");
         check(disk.invalidate(k, true) == cache::Status::io_error, "entry link invalidation refused");
         check(untouched() && is_link(file(root, k)), "entry link target untouched");
         remove_link(file(root, k));
     }
-    if (link(target, root / ".pending", false, "pending")) {
+    if (make_link(target, root / ".pending", false, "pending")) {
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "pending link publication refused");
         check(untouched() && is_link(root / ".pending"), "pending link target untouched");
         check(disk.lookup(k, true, p1).status == cache::Status::miss, "pending link never admitted");
@@ -433,7 +346,7 @@ void symlink_refusals() {
     }
     check(disk.store(k, true, program, p1) == cache::Status::stored, "seed before writer link");
     fs::remove(root / ".writer");
-    if (link(target, root / ".writer", false, "writer")) {
+    if (make_link(target, root / ".writer", false, "writer")) {
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "writer link store refused");
         check(disk.invalidate(k, true) == cache::Status::io_error, "writer link invalidation refused");
         check(disk.lookup(k, true, p1).status == cache::Status::hit, "writer link does not hide complete records");

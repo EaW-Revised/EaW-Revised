@@ -44,6 +44,11 @@ std::string type_name(const GalaxyFacts& facts, const gc::TypeId id) {
     return found == facts.types.end() ? std::to_string(id) : found->name;
 }
 
+// A fleet as the player reads it: its owner's faction and the planet it orbits, `Rebel Alliance @ Kuat`.
+std::string fleet_label(const GalaxyFacts& facts, const GalaxyObject& fleet) {
+    return fleet.planet ? fleet.name + " @ " + planet_name(facts, *fleet.planet) : fleet.name;
+}
+
 GalaxyResult queued(std::string key, std::string text, std::vector<gc::CommandPayload> commands) {
     GalaxyResult result;
     result.key = std::move(key);
@@ -109,7 +114,9 @@ GalaxyResult run_tech(const ParseResult& parsed, const GalaxyFacts& facts) {
         refused.text = std::to_string(facts.maximum_tech);
         return refused;
     }
-    return queued("TEXT_EAWR_CONSOLE_GC_TECH", "tech " + std::to_string(level) + " " + player_name(facts, player),
+    // WGEP-42: the simulation clamps the level to the player's own maximum, so the line names the level that will be set.
+    const auto shown = row->maximum_tech ? std::min(level, *row->maximum_tech) : level;
+    return queued("TEXT_EAWR_CONSOLE_GC_TECH", "tech " + std::to_string(shown) + " " + player_name(facts, player),
         {gc::encode_debug_verb(gc::DebugTechArgs{player, level})});
 }
 
@@ -124,6 +131,21 @@ GalaxyResult run_balance(const ParseResult& parsed, const GalaxyFacts& facts) {
             + " " + facts.words.credits;
     }
     if (result.listing.empty()) return bad_argument();
+    return result;
+}
+
+// `selected`: one line per selected fleet, `id Faction @ Planet, 4 units`. Local; nothing is sent.
+GalaxyResult run_selected(const GalaxyFacts& facts) {
+    GalaxyResult result;
+    result.key = "TEXT_EAWR_CONSOLE_GC_SELECTED";
+    for (const auto id : facts.selection) {
+        const auto fleet = std::find_if(facts.objects.begin(), facts.objects.end(), [id](const auto& row) { return row.id == id; });
+        if (fleet == facts.objects.end()) continue; // no longer on the map this player sees
+        if (!result.listing.empty()) result.listing += '\n';
+        result.listing += std::to_string(id) + " " + fleet_label(facts, *fleet);
+        if (fleet->members != 0) result.listing += ", " + std::to_string(fleet->members) + " " + facts.words.units;
+    }
+    if (result.listing.empty()) return refuse("TEXT_EAWR_CONSOLE_GC_SELECTED_NONE");
     return result;
 }
 
@@ -160,6 +182,7 @@ const std::vector<Command>& galaxy_commands() {
             "TEXT_EAWR_CONSOLE_GC_TECH", galaxy_context, CommandKind::simulation, gc::debug_verbs::tech},
         {"balance", {"credits", "bal"}, {{"faction", ArgumentType::faction, true, ""}},
             "TEXT_EAWR_CONSOLE_GC_BALANCE", galaxy_context, CommandKind::local, {}},
+        {"selected", {}, {}, "TEXT_EAWR_CONSOLE_GC_SELECTED", galaxy_context, CommandKind::local, {}},
         {"complete", {}, {{"player", ArgumentType::faction, false, ""}},
             "TEXT_EAWR_CONSOLE_GC_COMPLETE", galaxy_context, CommandKind::simulation, gc::debug_verbs::complete},
         {"victory", {}, {{"faction", ArgumentType::faction, false, ""}},
@@ -193,7 +216,7 @@ std::vector<Name> GalaxyNames::names(const ArgumentType type) const {
         for (const auto& entry : facts_.types) names.push_back({entry.name, entry.name, entry.id});
         break;
     case ArgumentType::fleet:
-        for (const auto& object : facts_.objects) names.push_back({std::to_string(object.id), object.name, object.id});
+        for (const auto& object : facts_.objects) names.push_back({std::to_string(object.id), fleet_label(facts_, object), object.id});
         break;
     default:
         break;
@@ -240,6 +263,7 @@ GalaxyResult execute_galaxy_line(const std::string_view line, const GalaxyFacts&
         return queued(command->help_key, command->name + " " + player_name(facts, player), {payload});
     }
     if (command->name == "balance") return facts.permitted ? run_balance(parsed, facts) : refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    if (command->name == "selected") return run_selected(facts);
     if (command->name == "speed") return run_speed(parsed);
     if (command->name == "debug_ids") {
         // Sends nothing, but the viewer shows only where the console could run a command on the id.

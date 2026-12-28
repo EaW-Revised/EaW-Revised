@@ -98,6 +98,17 @@ void planner_contracts() {
     const auto edge_plans = formations_for(edge_field, {wide_team}, {}, edge_click);
     expect(edge_plans.size() == 1 && edge_plans.front().destination == edge_click,
         "a team keeps an open click with blocked ground under its outer box");
+    auto vehicle = object(12, 100, 240);
+    vehicle.radius = whole(15);
+    vehicle.occupation_width = 1;
+    const auto shore = formations_for(edge_field, {vehicle}, {}, edge_click);
+    expect(shore.size() == 1 && shore.front().destination == edge_click,
+        "LMF-04: an authored single cell keeps an open shore click inside the soft radius");
+    vehicle.radius = whole(1);
+    vehicle.occupation_width = 3;
+    const auto broad = formations_for(edge_field, {vehicle}, {}, edge_click);
+    expect(broad.size() == 1 && broad.front().destination != edge_click,
+        "LMF-04: a wide grid moves the origin away from the closed neighbour even with a small radius");
 
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto click = at(500, 400);
@@ -113,6 +124,26 @@ void planner_contracts() {
             distinct = distinct && slots[a].offset != slots[b].offset;
         expect(distinct, "every vehicle has its own slot");
         expect(distance(plans[0].destination, click) < whole(80), "a lone formation stands at the click");
+    }
+    // A wide vehicle and three narrow ones fit one row. The base box is
+    // 2 * 32 + 5 = 69 world units, leaving 13 for five equal gaps.
+    auto unequal = vehicles;
+    unequal.front().half_side = whole(14);
+    for (std::size_t i = 1; i < unequal.size(); ++i) unequal[i].half_side = whole(2);
+    const auto packed = formations_for(field, unequal, {}, at(500, 350));
+    expect(packed.size() == 1 && packed.front().slots.size() == 4, "four unequal footprints share a formation");
+    if (packed.size() == 1 && packed.front().slots.size() == 4) {
+        const auto& slots = packed.front().slots;
+        const double gap = 13.0 / 5.0;
+        double previous_edge = -69.0 / 2.0;
+        for (const auto& slot : slots) {
+            const double half_cell = slot.id == 1 ? 16.0 : 4.0;
+            const double lateral = static_cast<double>(slot.offset.y.raw()) / Fixed::scale;
+            expect(slot.offset.x == slots.front().offset.x, "row capacity follows width for unequal objects");
+            expect(std::abs(lateral - half_cell - previous_edge - gap) < 0.001, "row edge and internal gaps agree");
+            previous_edge = lateral + half_cell;
+        }
+        expect(std::abs(69.0 / 2.0 - previous_edge - gap) < 0.001, "the last row edge has the same gap");
     }
     // Team containers recruit like any object: two nearby squads and the vehicles are one formation; a Solo object and an
     // object out of recruitment reach stand alone.
@@ -506,6 +537,174 @@ void formation_prepass_contracts() {
     expect(land.formation_speeds.size() == 2 && !land.formation_speeds[1], "the released member takes no formation speed");
 }
 
+// LMF-07: four vehicles 32 apart are sent into a lane one cell wide. All four slots are narrowed into the lane, the
+// first and the last onto its middle. The last must end somewhere else (stock Naboo mixed choke: five squads were sent to one
+// point and the last tank ended 126 short of it).
+// On open ground every end is the slot itself.
+void member_ends_stay_apart() {
+    for (const bool lane : {true, false}) {
+        std::vector<std::string> picture(20, std::string(40, '.'));
+        if (lane) for (std::size_t row = 0; row < picture.size(); ++row) if (row != 10)
+            picture[row].replace(15, picture[row].size() - 15, picture[row].size() - 15, '#');
+        auto field = make_field(picture);
+        LandSessionContent content_input;
+        content_input.formation = settings;
+        session_detail::LandSession land(std::move(content_input), std::move(field.occupancy));
+        LandMovement::Checkpoint saved;
+        LandFormationOrder order;
+        order.lead = 100; order.heading = {Fixed::from_raw(Fixed::scale), {}};
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto side = 32 * static_cast<std::int64_t>(i) - 48;
+            LandMovingSquad squad;
+            squad.object = static_cast<sim::EntityId>(100 + i); squad.position = at(100, 200 + side);
+            squad.maximum_speed = whole(80); squad.has_formation = false; squad.formation = 100;
+            saved.squads.push_back(squad);
+            LandMovingMember member;
+            member.object = static_cast<sim::EntityId>(1 + i); member.squad = i; member.position = squad.position;
+            member.profile = {whole(80), whole(100), whole(100), whole(1), whole(4), false, units::LandCollisionGroup::vehicle};
+            member.hard_x = whole(6); member.hard_y = whole(6);
+            member.mask = walker;
+            saved.members.push_back(member);
+            LandPathRequest request;
+            request.entity = squad.object; request.mask = walker; request.radius = whole(4); request.start = squad.position;
+            land.requests[squad.object] = request;
+            order.slots.push_back({squad.object, at(0, side)});
+        }
+        land.movement = LandMovement::from_checkpoint(std::move(saved)).value();
+        LandPath centre;
+        centre.status = LandPathStatus::found; centre.nodes = {at(100, 200), at(280, 200), at(600, 200)};
+        const auto alone = session_detail::install_land_formation(land, order, centre, centre.nodes.back(), 1);
+        const auto squads = land.movement.squads();
+        expect(alone.empty() && land.walking_formations.size() == 1 && land.walking_formations.begin()->second.slots.size() == 4,
+            "every vehicle walks the shared route");
+        for (const auto& member : land.walking_formations.begin()->second.slots) {
+            const auto& squad = squads[static_cast<std::size_t>(member.slot.id - 100)];
+            expect(member.centre_segments.size() == squad.path.nodes.size(), "a moved end keeps the match with the shared route");
+        }
+        for (std::size_t a = 0; a < squads.size(); ++a) {
+            const auto end = squads[a].path.nodes.back();
+            if (!lane) { expect(end == at(600, 152 + 32 * static_cast<std::int64_t>(a)), "on open ground a vehicle ends on its slot"); continue; }
+            expect(land_segment_admitted(land.occupancy, squads[a].path.nodes[squads[a].path.nodes.size() - 2], end, whole(4), walker),
+                "the last step of a moved end is open ground");
+            expect(distance(end, at(600, 200)) < whole(120), "a moved end stays near the destination");
+            for (std::size_t b = a + 1; b < squads.size(); ++b)
+                expect(distance(end, squads[b].path.nodes.back()) >= Fixed::from_ratio(79, 10).value(), "two vehicles do not end on one place");
+        }
+        if (lane) {
+            expect(squads[0].path.nodes.back() == at(600, 200), "the first vehicle ends in the middle of the lane");
+            for (std::size_t a = 0; a < 3; ++a)
+                expect(distance(squads[3].path.nodes.back(), squads[a].path.nodes.back()) >= Fixed::from_ratio(159, 10).value(),
+                    "the last vehicle has the room of both boxes at its new place");
+        }
+    }
+}
+
+// #6504: a formation whose speeds cannot be computed (here its shared path ends in a zero-length segment, so no forward
+// distance exists on it) is dissolved. The tick does not fail, whatever its place in the order, and the others keep their speeds.
+void malformed_formation_contracts() {
+    for (const std::size_t broken : {0U, 1U, 2U}) {
+        std::optional<LandMovement::Checkpoint> reference;
+        std::vector<std::optional<Fixed>> reference_speeds;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool reversed : {false, true}) {
+            auto field = make_field(std::vector<std::string>(40, std::string(80, '.')));
+            LandSessionContent content_input;
+            content_input.formation = settings;
+            session_detail::LandSession land(std::move(content_input), std::move(field.occupancy));
+            LandMovement::Checkpoint saved;
+            for (std::size_t i = 0; i < 6; ++i) {
+                const auto y = 200 + 200 * static_cast<std::int64_t>(i / 2);
+                LandMovingSquad squad;
+                squad.object = static_cast<sim::EntityId>(100 + i); squad.position = at(i % 2 ? 140 : 100, y);
+                squad.maximum_speed = whole(i % 2 ? 40 : 80); squad.has_formation = false;
+                squad.order = LandMoveOrder::following; squad.next_node = 1;
+                squad.formation = static_cast<sim::EntityId>(100 + i / 2 * 2);
+                squad.path.status = LandPathStatus::found; squad.path.nodes = {squad.position, at(1400, y)};
+                saved.squads.push_back(squad);
+                LandMovingMember member;
+                member.object = static_cast<sim::EntityId>(1 + i); member.squad = i; member.position = squad.position;
+                member.profile.maximum_speed = squad.maximum_speed; member.profile.deceleration = whole(100);
+                member.profile.acceleration = whole(100); member.profile.collision_class = units::LandCollisionGroup::vehicle;
+                member.mask = walker;
+                saved.members.push_back(member);
+            }
+            land.movement = LandMovement::from_checkpoint(std::move(saved)).value();
+            for (std::size_t f = 0; f < 3; ++f) {
+                const auto y = 200 + 200 * static_cast<std::int64_t>(f);
+                const auto lead = static_cast<sim::EntityId>(100 + 2 * f);
+                session_detail::LandWalkingFormation formation;
+                formation.centre.status = LandPathStatus::found;
+                formation.centre.nodes = {at(f == broken ? 1400 : 100, y), at(1400, y)};
+                formation.slots = {{{lead, {}}, {0, 0}, 0}, {{lead + 1, {}}, {0, 0}, 0}};
+                land.walking_formations.emplace(lead, std::move(formation));
+            }
+            platform::ThreadWorkerAdapter threads(workers);
+            test_support::ReverseOrderExecutor reverse(workers);
+            const sim::PartitionExecutor& executor = reversed ? static_cast<const sim::PartitionExecutor&>(reverse) : threads;
+            const auto prepared = session_detail::prepare_land_formation_speeds(land, executor);
+            expect(static_cast<bool>(prepared), "#6504: a malformed formation does not fail the tick");
+            if (!prepared) return;
+            expect(land.walking_formations.size() == 2 && !land.walking_formations.contains(static_cast<sim::EntityId>(100 + 2 * broken)),
+                "#6504: only the malformed formation is dissolved");
+            bool members_match = land.formation_speeds.size() == 6;
+            for (std::size_t i = 0; members_match && i < 6; ++i) {
+                const bool released = i / 2 == broken;
+                members_match = (land.movement.squads()[i].formation == 0) == released && land.formation_speeds[i].has_value() != released
+                    && land.movement.squads()[i].order == LandMoveOrder::following;
+            }
+            expect(members_match, "#6504: its members walk on without a formation or a speed cap; the other members keep both");
+            const auto state = land.movement.checkpoint();
+            if (!reference) { reference = state; reference_speeds = land.formation_speeds; }
+            expect(state == *reference && land.formation_speeds == reference_speeds,
+                "#6504: the release is equal at 1/2/4/8 workers and with reverse partitions");
+            must(session_detail::prepare_land_formation_speeds(land, executor));
+            expect(land.walking_formations.size() == 2, "#6504: the next tick runs on the two remaining formations");
+        }
+    }
+}
+
+// LMF-09 / #6109: two hard vehicles of one formation, the leader at the slow member's speed and the follower catching up. The
+// swept guard finds them inside the summed radii during the step. The leader moves away from the follower, so it is not held;
+// only the follower is. Outside one formation the same pair holds both.
+void formation_leader_escape_contracts() {
+    const auto walk = [](const sim::PartitionExecutor& executor, const bool formed) {
+        auto field = make_field(std::vector<std::string>(20, std::string(40, '.')));
+        LandMovement::Checkpoint saved;
+        for (std::size_t i = 0; i < 2; ++i) {
+            LandMovingSquad squad;
+            squad.object = static_cast<sim::EntityId>(100 + i);
+            squad.position = {Fixed::from_raw(whole(i ? 200 : 212).raw() + (i ? 0 : Fixed::scale / 2)), whole(200)};
+            squad.maximum_speed = whole(i ? 80 : 40); squad.speed = squad.maximum_speed; squad.collision_speed = squad.maximum_speed;
+            squad.has_formation = false; squad.order = LandMoveOrder::following; squad.next_node = 1;
+            squad.formation = formed ? 100 : 0;
+            squad.path.status = LandPathStatus::found; squad.path.nodes = {squad.position, at(700, 200)};
+            saved.squads.push_back(squad);
+            LandMovingMember member;
+            member.object = static_cast<sim::EntityId>(1 + i); member.squad = i; member.position = squad.position;
+            member.speed = squad.speed; member.state = LandWalkState::moving;
+            member.profile = {squad.maximum_speed, whole(100), whole(100), whole(1), whole(6), false, units::LandCollisionGroup::vehicle};
+            member.mask = walker;
+            saved.members.push_back(member);
+        }
+        auto movement = LandMovement::from_checkpoint(std::move(saved)).value();
+        const std::vector<std::optional<Fixed>> speeds{whole(40), whole(80)};
+        must(movement.step(field.occupancy, executor, Fixed::from_ratio(1, 30).value(), false, speeds));
+        return movement.checkpoint();
+    };
+    sim::InlineExecutor serial;
+    const auto formed = walk(serial, true), apart = walk(serial, false);
+    const auto leader = Fixed::from_raw(whole(212).raw() + Fixed::scale / 2);
+    expect(formed.squads[0].position.x > leader, "the leader of a closing pair in one formation keeps moving");
+    expect(formed.squads[1].position.x == whole(200), "the follower of that pair is held by the swept guard");
+    expect(apart.squads[0].position.x == leader && apart.squads[1].position.x == whole(200),
+        "the same pair outside a formation holds both vehicles");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(walk(threads, true) == formed && walk(reverse, true) == formed,
+            "the formation leader's step is equal at 1/2/4/8 workers and with reverse partitions");
+    }
+}
+
 void mixed_speed_contracts() {
     auto field = make_field(std::vector<std::string>(50, std::string(90, '.')));
     auto rules = content(field.terrain);
@@ -877,6 +1076,24 @@ void pending_contracts() {
     auto restored = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.content_identity),
         factory(rules), executor));
     expect(checkpoint_bytes(restored.session) == saved, "a session saved while the formation waits restores to the same bytes");
+    {
+        auto grids = rules;
+        for (auto& member : grids.land.companies.back().members) member.locomotion.occupation_width = 2;
+        auto wide = take(TacticalSession::create(input, grids));
+        must(wide.submit({{0, 1, 1}, vehicles, MovePayload{{whole(2600), whole(100), {}}}}));
+        run(wide, executor, 2);
+        const auto centre = squad_of(wide, vehicles.front()).formation;
+        expect(centre && squad_of(wide, centre).occupation_width == 2
+            && squad_of(wide, centre).order != LandMoveOrder::following,
+            "a direct vehicle supplies the pending formation centre grid");
+        auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(wide),
+            checkpoint::tactical_identities(input.content_identity), factory(grids), executor));
+        expect(resumed.session.land_movement()->checkpoint() == wide.land_movement()->checkpoint(),
+            "all direct vehicle wrappers restore their own member grids");
+        run(wide, executor, 32); run(resumed.session, executor, 32);
+        expect(checkpoint_bytes(resumed.session) == checkpoint_bytes(wide),
+            "the pending lead and its centre search resume the same two-cell frontier");
+    }
     run(session, executor, 200); run(restored.session, executor, 200);
     describe(session, vehicles, "pending +202 ticks");
     // The centre path of this long, wide search takes several hundred ticks (twice, when the width is refused).
@@ -970,6 +1187,20 @@ void reorder_pending_contracts() {
         if (distance(squad_of(session, id).position, at(2600, 100)) < whole(300)) ++at_old;
     }
     expect(at_new >= 1 && at_old == 0, "the formation ends at the new click, not the old one");
+    // The late reading separates a slow group from one that stays stuck at the wall. Bodies are counted beside their roots.
+    run(session, executor, 1500);
+    describe(session, vehicles, "quick re-order +4003 ticks");
+    std::size_t late_roots = 0, late_bodies = 0;
+    const auto* land = session.land_movement();
+    for (std::size_t index = 0; index < land->squads().size(); ++index) {
+        const auto& squad = land->squads()[index];
+        if (std::find(vehicles.begin(), vehicles.end(), squad.object) == vehicles.end()) continue;
+        if (distance(squad.position, at(1900, 300)) < whole(150)) ++late_roots;
+        for (const auto& member : land->members())
+            if (member.squad == index && distance(member.position, at(1900, 300)) < whole(150)) ++late_bodies;
+    }
+    std::cerr << "quick re-order: near the new click at +2503 roots=" << at_new << ", at +4003 roots=" << late_roots
+              << " bodies=" << late_bodies << " of " << vehicles.size() << '\n';
 }
 
 // The same orders with formations on and off (the old per-squad rule): the arrivals are printed for the PR, so a jam that the
@@ -1057,7 +1288,7 @@ void digest_contracts() {
 
 int main() {
     try {
-        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
+        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); member_ends_stay_apart(); malformed_formation_contracts(); formation_leader_escape_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

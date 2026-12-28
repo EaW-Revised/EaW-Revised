@@ -1,4 +1,5 @@
 #include "eawr/presentation/space/environment_scene.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/assets/environment_shaders.hpp"
 #include "eawr/core/text.hpp"
 
@@ -156,7 +157,7 @@ using Rigid = std::array<float, 12>;
 }
 
 [[nodiscard]] SceneRoute route_of(const std::string_view shader) noexcept {
-    // CEM-01..03: explicit compiled names (one shared table, assets/environment_shaders.hpp); unknown suffixes stay
+    // CEM-01..03: one shared table (assets/environment_shaders.hpp) for the .fx and .fxo spellings; other suffixes stay
     // unsupported. The alpha companion of the planet model stays with that model's owner.
     switch (assets::environment_shader_kind(shader)) {
     case assets::EnvironmentShaderKind::meshgloss: return SceneRoute::meshgloss;
@@ -330,13 +331,35 @@ EnvironmentFamily environment_family(const assets::Model& model) noexcept {
     for (const assets::Mesh& mesh : model.meshes) {
         if (!mesh.visible) continue;
         for (const assets::Submesh& submesh : mesh.submeshes) {
-            if (ieq(submesh.shader, "Planet.fx") || ieq(submesh.shader, "Planet_Deathstar.fx")) {
+            if (assets::same_effect(submesh.shader, "Planet.fx") || assets::same_effect(submesh.shader, "Planet_Deathstar.fx")) {
                 return EnvironmentFamily::planet;
             }
-            if (ieq(submesh.shader, "Nebula.fx")) nebula = true;
+            if (assets::same_effect(submesh.shader, "Nebula.fx")) nebula = true;
         }
     }
     return nebula ? EnvironmentFamily::nebula : EnvironmentFamily::none;
+}
+
+assets::Model merged_decoration(const assets::Model& model, const Affine& placement) {
+    Affine turn = placement;
+    turn[3] = turn[7] = turn[11] = 0.0F;
+    assets::Model result = model;
+    result.bones.clear();
+    for (assets::Mesh& mesh : result.meshes) {
+        std::int32_t bone = mesh.bone;
+        if (bone >= 0 && static_cast<std::size_t>(bone) < model.bones.size() && model.bones[static_cast<std::size_t>(bone)].billboard != 0)
+            bone = model.bones[static_cast<std::size_t>(bone)].parent;
+        const Rigid moved = compose(turn, chain_transform(model, bone));
+        mesh.bone = -1;
+        for (assets::Submesh& submesh : mesh.submeshes) {
+            for (assets::Vertex& vertex : submesh.vertices) {
+                vertex.position = transform_point(moved, vertex.position);
+                vertex.bone_indices = {};
+                vertex.bone_weights = {};
+            }
+        }
+    }
+    return result;
 }
 
 std::string_view to_string(const SceneRoute route) noexcept {
@@ -355,6 +378,32 @@ std::string_view to_string(const SceneRoute route) noexcept {
     return "unknown";
 }
 bool has_environment_adapter(const std::string_view shader) noexcept { return route_of(shader) != SceneRoute::unsupported; }
+
+assets::Vec3f skydome_irradiance(const lighting::IrradianceMatrices& all, const lighting::IrradianceMatrices& fill,
+    const assets::Vec3f& ambient, const assets::Vec3f& outward) noexcept {
+    const lighting::Vec3 normal{outward.x, outward.y, outward.z};
+    const auto sun = [&](const std::size_t channel) {
+        return lighting::evaluate(all.rgb[channel], normal) - lighting::evaluate(fill.rgb[channel], normal);
+    };
+    return {ambient.x + sun(0), ambient.y + sun(1), ambient.z + sun(2)};
+}
+
+SkydomeVertex skydome_vertex(const SkydomeMaterial& material, const assets::Vec3f& irradiance, const assets::Vec4f& vertex_colour,
+    const std::array<float, 2>& uv, const float time_seconds) noexcept {
+    const auto tint = [](const float light, const float colour, const float emissive) { return std::clamp(light * colour + emissive, 0.0F, 1.0F); };
+    return {{tint(irradiance.x, vertex_colour.x, material.emissive.x), tint(irradiance.y, vertex_colour.y, material.emissive.y),
+                tint(irradiance.z, vertex_colour.z, material.emissive.z)},
+        std::clamp(vertex_colour.w, 0.0F, 1.0F),
+        {(uv[0] + time_seconds * material.cloud_scroll_rate) * material.cloud_scale, uv[1] * material.cloud_scale}};
+}
+
+assets::Vec3f skydome_fragment(const SkydomeVertex& vertex, const assets::Vec3f& base, const assets::Vec4f& cloud) noexcept {
+    const float weight = cloud.w * vertex.cloud_weight;
+    const auto channel = [weight](const float under, const float over, const float tint) {
+        return std::clamp(2.0F * (under * (1.0F - weight) + over * weight) * tint, 0.0F, 1.0F);
+    };
+    return {channel(base.x, cloud.x, vertex.tint.x), channel(base.y, cloud.y, vertex.tint.y), channel(base.z, cloud.z, vertex.tint.z)};
+}
 
 std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
                                        const std::function<bool(std::string_view)>& effect_missing,
@@ -445,16 +494,18 @@ std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
             }
             if (surface.route == SceneRoute::skydome) {
                 const auto* cloud = parameter(submesh, "CloudTexture");
-                const auto* scale = parameter(submesh, "CloudScale");
-                const auto* scroll = parameter(submesh, "CloudScrollRate");
-                const auto nonzero = [](const assets::MaterialParameter* item) {
-                    if (item == nullptr) return false;
-                    const auto* value = std::get_if<float>(&item->value);
-                    return value == nullptr || *value != 0.0F;
-                };
-                if (cloud != nullptr || nonzero(scale) || nonzero(scroll)) {
-                    surface.skipped = "Skydome.fx cloud layer (CloudTexture, CloudScale, CloudScrollRate) is not drawn; "
-                                      "only BaseTexture is";
+                const auto* name = cloud == nullptr ? nullptr : std::get_if<std::string>(&cloud->value);
+                if (name != nullptr && !name->empty()) {
+                    SkydomeMaterial values{.cloud_texture = *name};
+                    if (const auto emissive = vector4(parameter(submesh, "Emissive"))) values.emissive = {emissive->x, emissive->y, emissive->z};
+                    const auto scalar = [&](const std::string_view key, float& value) {
+                        const auto* item = parameter(submesh, key);
+                        const auto* authored = item == nullptr ? nullptr : std::get_if<float>(&item->value);
+                        if (authored != nullptr && std::isfinite(*authored)) value = *authored;
+                    };
+                    scalar("CloudScale", values.cloud_scale);
+                    scalar("CloudScrollRate", values.cloud_scroll_rate);
+                    surface.skydome = std::move(values);
                 }
             }
             assets::Submesh geometry_copy = submesh;
@@ -462,6 +513,7 @@ std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
             if (surface.problem.empty() || surface.native_geometry) {
                 if (surface.billboard == 0) {
                     const Rigid chain = chain_transform(model, mesh.bone);
+                    surface.bone_origin = {chain[3], chain[7], chain[11]};
                     for (assets::Vertex& vertex : geometry_copy.vertices) {
                         vertex.position = transform_point(chain, vertex.position);
                         vertex.normal = rotate(chain, vertex.normal);
@@ -611,6 +663,35 @@ std::optional<float> latch_sky_reach(const std::optional<float> latched, const f
     return sky_reach_factor(world_radius);
 }
 
+std::optional<std::string> placed_matrix_problem(const Affine& transform) {
+    double largest = 0.0;
+    for (const float value : transform) {
+        if (!std::isfinite(value)) return "the object transform holds a value that is not finite";
+        largest = std::max(largest, std::abs(static_cast<double>(value)));
+    }
+    if (largest <= placed_matrix_limit) return std::nullopt;
+    return "the object is too large or too far away: its transform holds " + std::to_string(std::llround(largest))
+        + ", over the limit of " + std::to_string(static_cast<long long>(placed_matrix_limit));
+}
+
+bool far_placement(const Affine& transform) noexcept {
+    return std::max({std::abs(transform[3]), std::abs(transform[7]), std::abs(transform[11])}) > far_placement_distance;
+}
+
+float far_draw_end(const float far_clip, const float object_fade_end) noexcept {
+    return object_fade_end > 0.0F ? std::min(far_clip, object_fade_end) : far_clip;
+}
+
+bool beyond_draw_end(const Affine& transform, const assets::Vec3f& eye, const assets::Vec3f& target,
+                     const float end) noexcept {
+    const assets::Vec3f axis{target.x - eye.x, target.y - eye.y, target.z - eye.z};
+    const float length = std::hypot(axis.x, axis.y, axis.z);
+    if (!(length > 0.0F)) return false;
+    const float depth = ((transform[3] - eye.x) * axis.x + (transform[7] - eye.y) * axis.y
+        + (transform[11] - eye.z) * axis.z) / length;
+    return depth > end;
+}
+
 FixedCamera environment_view_camera(FixedCamera camera) noexcept {
     camera.far_plane = std::max(camera.far_plane, environment_far_plane);
     return camera;
@@ -635,8 +716,7 @@ std::optional<Affine> safe_camera_relative_sky_transform(const Affine& original,
                                                            const assets::Vec3f& current_eye) noexcept {
     const auto result = camera_relative_sky_transform(original, original_eye, current_eye);
     for (const float value : result) {
-        const double fixed = static_cast<double>(value) * static_cast<double>(sim::math::Fixed::scale);
-        if (!std::isfinite(fixed) || std::abs(fixed) > 1.0e12) return std::nullopt;
+        if (!std::isfinite(value) || std::abs(static_cast<double>(value)) > placed_matrix_limit) return std::nullopt;
     }
     return result;
 }

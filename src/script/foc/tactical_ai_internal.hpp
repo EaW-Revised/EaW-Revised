@@ -61,8 +61,10 @@ authoritative::Binding noop();
 authoritative::Binding hull_query(const HostPtr& host);
 // tactical_world_queries=false leaves out the globals that read the tactical battle view (Find_First_Object); a galactic
 // scheduler passes false because the galactic freestore registers its own Find_First_Object there.
+// evaluator=true is the perception evaluators' own scheduler: its EvaluatePerception has no value for a player whose galactic AI
+// has not initialized yet (WGA-496), and its instance ids are module ranks, never a player's free store.
 void register_globals(authoritative::ScriptScheduler& scripts, const HostPtr& host,
-    std::vector<core::Diagnostic>& errors, bool install_type_lists = true, bool tactical_world_queries = true);
+    std::vector<core::Diagnostic>& errors, bool install_type_lists = true, bool tactical_world_queries = true, bool evaluator = false);
 void register_methods(authoritative::ScriptScheduler& scripts, const HostPtr& host,
     std::vector<core::Diagnostic>& errors, bool install_type_lists = true);
 bool battle_bindings_enabled(const HostPtr& host);

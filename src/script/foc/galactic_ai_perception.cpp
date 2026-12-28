@@ -93,6 +93,8 @@ struct GalacticWorld::Evaluator final : LookupResolver {
     ReadMode mode{ReadMode::ordinary};
     std::optional<int> timeline;
     std::string_view root_equation;
+    bool* unrepeatable{}; // set by a read whose value the step stamp does not cover
+    bool* reads_markup{}; // set by a read of the retained markup values
     Evaluator(const GalacticWorld& w, const Engine& e, const Context& c, unsigned nesting = 0, ReadMode selected = ReadMode::ordinary, std::optional<int> era = {})
         : world(w), engine(e), context(c), depth(nesting), mode(selected), timeline(era) {}
     std::optional<Real> resolve(const Lookup& lookup, const std::vector<Binding>& bindings) override {
@@ -103,6 +105,7 @@ struct GalacticWorld::Evaluator final : LookupResolver {
             const auto category = parameter_number(bindings, "PARAMETER_CATEGORY");
             const auto owner = head == "VARIABLE_SELF" ? std::optional{context.player}
                 : head == "VARIABLE_ENEMY" ? context.enemy : context.human;
+            if (unrepeatable) *unrepeatable = true; // the engine's live goals
             if (!category || !owner || std::count_if(bindings.begin(), bindings.end(),
                 [](const auto& binding) { return binding.parameter == "PARAMETER_CATEGORY"; }) != 1) return {};
             const auto count = engine.active_goal_count(*owner, static_cast<std::uint64_t>(*category));
@@ -111,6 +114,7 @@ struct GalacticWorld::Evaluator final : LookupResolver {
         if (lookup.tokens.size() == 2 && head == "GAME" && lookup.tokens[1] == "TIMELINE") {
             if (timeline) return real(*timeline);
             if (world.timeline_reader_) {
+                if (unrepeatable) *unrepeatable = true;
                 auto value = world.timeline_reader_();
                 return value && value.value() >= 0 && value.value() <= 5 ? std::optional{real(value.value())} : std::nullopt;
             }
@@ -122,17 +126,20 @@ struct GalacticWorld::Evaluator final : LookupResolver {
             random.set_seed(world.setup_.seed + (context.player + 1U) * 0x83U + 0x12345678U
                 + crc32(nested->name) + crc32(context.target ? context.target->name : "")); // PE-12
             Evaluator evaluator(world, engine, context, depth + 1, mode, timeline);
-            evaluator.root_equation = root_equation;
+            evaluator.root_equation = root_equation; evaluator.unrepeatable = unrepeatable; evaluator.reads_markup = reads_markup;
             return run(*nested, evaluator, random);
         }
         if (head.starts_with("SCRIPT_") && lookup.tokens.size() == 2 && lookup.tokens[1] == "EVALUATE") {
             // GGL-03/PE-29: resolve mounted modules through the current chain's Lua owner.
+            if (unrepeatable) *unrepeatable = true; // an evaluator call changes its Lua state
             auto* scripts = engine.script_evaluators();
             const auto value = scripts ? scripts->evaluate(head.substr(7), context.player, context.target, bindings).value : std::nullopt;
             if (!value) if (const auto observer = failure_observer.load(std::memory_order_relaxed))
                 observer(root_equation, context.player, context.target ? context.target->object : 0, lookup.tokens);
             return value;
         }
+        if (unrepeatable && lookup.tokens.size() > 1 && lookup.tokens[1].starts_with("BUDGET")) *unrepeatable = true;
+        if (reads_markup && lookup.tokens.size() == 2 && lookup.tokens[1] == "MARKUP") *reads_markup = true;
         const auto value = world.lookup(context, lookup, bindings, mode);
         if (!value) if (const auto observer = failure_observer.load(std::memory_order_relaxed))
             observer(root_equation, context.player, context.target ? context.target->object : 0, lookup.tokens);
@@ -161,8 +168,54 @@ std::optional<Real> GalacticWorld::perception(const Engine& engine, const Equati
     const auto reads = sequential_reads();
     const Engine::BuildBudgetReads budgets(engine, context.player);
     if (!bound().snapshot_ || !player(context.player) || !refresh_economy_runtime()) return {};
+    return step_read(engine, equation, context, random);
+}
+
+GalacticWorld::StepStamp GalacticWorld::step_stamp() const {
+    return {&bound(), bound().synchronized_frame_, step_memo_epoch_.load(std::memory_order_relaxed), markup_->revision(), bound().snapshot_,
+        bound().connectivity_, bound().economy_runtime_};
+}
+
+GalacticWorld::StepMemoWork GalacticWorld::step_memo_work() const {
+    const auto lock = query_lock();
+    StepMemoWork total;
+    for (const auto& [who, slice] : shards_) {
+        static_cast<void>(who);
+        total.hits += slice.step_memo.work.hits; total.stored += slice.step_memo.work.stored;
+        total.rejected += slice.step_memo.work.rejected;
+    }
+    return total;
+}
+
+// The free-store scripts score the same planets once per unit. A result is remembered only when evaluating it changed
+// no saved row, drew nothing from the caller's random and read nothing outside the stamp; a repeat then has no effect
+// left to reproduce. A Lua transaction reads its own uncommitted markup, which the stamp does not show: while it does,
+// a result that read markup is neither served nor remembered. Staged creations, proposal traces, traced reads and
+// equations the engine does not own bypass it.
+std::optional<Real> GalacticWorld::step_read(const Engine& engine, const Equation& equation, const Context& context,
+    AiRandom& random) const {
     Evaluator evaluator(*this, engine, context); evaluator.root_equation = equation.name;
-    return run(equation, evaluator, random);
+    auto& mine = shard(context.player);
+    if (!step_memo_enabled_ || mine.trace || !context.created.empty() || context.proposal_trace
+        || engine.data().equations.find(equation.name) != &equation) return run(equation, evaluator, random);
+    auto& memo = mine.step_memo;
+    const auto stamp = step_stamp();
+    if (!(memo.stamp == stamp)) { memo.values.clear(); memo.stamp = stamp; }
+    const StepKey key{&equation, context.enemy, context.human,
+        context.target ? std::optional{context.target->object} : std::nullopt, random.seed()};
+    const bool private_markup = markup_->private_query();
+    if (const auto found = memo.values.find(key); found != memo.values.end() && !(private_markup && found->second.reads_markup)) {
+        ++memo.work.hits; return found->second.value;
+    }
+    bool unrepeatable{}, reads_markup{};
+    evaluator.unrepeatable = &unrepeatable; evaluator.reads_markup = &reads_markup;
+    const auto writes = mine.writes;
+    const auto value = run(equation, evaluator, random);
+    if (value && !unrepeatable && !(private_markup && reads_markup) && random.seed() == key.seed
+        && mine.writes == writes && memo.stamp == step_stamp()) {
+        memo.values.emplace(key, StepValue{*value, reads_markup}); ++memo.work.stored;
+    } else ++memo.work.rejected;
+    return value;
 }
 
 std::optional<Real> GalacticWorld::ReadBatch::perception(const Engine& engine, const Equation& equation,
@@ -381,6 +434,7 @@ core::Result<void> GalacticWorld::PhaseSavepoint::rollback() {
     if (owner.partitioned_reads_.load() || owner.owner_reads_.load() || frontier_world_ == &owner)
         return fail("perception rollback requires joined callbacks and the serial root");
     owner.phase_ = nullptr;
+    owner.drop_step_memo();
     auto supplier = std::move(owner.economy_supplier_);
     struct Rebuilding {
         GalacticWorld& owner; EconomySupplier& supplier;
@@ -790,11 +844,9 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         const auto* who = id ? player(*id) : nullptr; if (!who) return {};
         if (token == "MARKUP") return markup_->value({key.player, true, *id}); // WGA-461.
         if (const auto role = conflict_role(token)) {
-            // WGA-517: unlike the planet leaves, this divides by the logical FPS in binary64.
             const auto& stamps = shard(*id).conflict_roles;
             const auto at = std::find_if(stamps.begin(), stamps.end(), [&](const auto& stamp) { return stamp.role == *role; });
-            if (at == stamps.end()) return to_single(real(1000000000000000000LL));
-            return (real(bound().synchronized_frame_) - real(at->frame)) / real(setup_.logical_fps);
+            return player_event_age(at == stamps.end() ? std::nullopt : std::optional{at->frame}, bound().synchronized_frame_, setup_.logical_fps);
         }
         static const std::set<std::string, std::less<>> economy_tokens{
             "MAXEDSTARBASES", "MAXEDGROUNDBASES", "AVERAGESTARBASE", "AVERAGEGROUNDBASE", "MAXSTARBASELEVEL", "MAXGROUNDBASELEVEL",
@@ -909,18 +961,17 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
             - real(static_cast<std::int64_t>(facts->landed_transports.size()))} : std::nullopt;
     }
     if (token == "TIMESINCESPACECONFLICT" || token == "TIMESINCEGROUNDCONFLICT" || token == "TIMESINCECONVERSION") {
-        // GGL-02 / WGA-513 / WGA-518: synchronization time, not elapsed galactic mode time. The inverse FPS is binary32.
+        // GGL-02 / WGA-513 / WGA-518: synchronization time, not elapsed galactic mode time.
         const auto& mine = shard(key.player);
         const auto& stamps = token == "TIMESINCECONVERSION" ? mine.conversions
             : token == "TIMESINCEGROUNDCONFLICT" ? mine.ground_conflicts : mine.space_conflicts;
         const auto at = std::find_if(stamps.begin(), stamps.end(), [&](const auto& stamp) { return stamp.planet == key.planet; });
-        if (at == stamps.end()) return to_single(real(1000000000000000000LL));
-        return (real(bound().synchronized_frame_) - real(at->frame)) * to_single(real(1) / real(setup_.logical_fps));
+        return planet_event_age(at == stamps.end() ? std::nullopt : std::optional{at->frame}, bound().synchronized_frame_, setup_.logical_fps);
     }
     if (token == "TYPE.TOKEN") return row->facts.type ? std::optional{real(static_cast<std::int64_t>(row->facts.type))} : std::nullopt;
     if (token == "TYPE.ISTYPE") { const auto match = type_is_one_of(row->facts.name, key.bindings); return match ? std::optional{boolean_value(*match)} : std::nullopt; }
     if (token == "ISFACTION") { const auto* who = player(row->planet.owner); return who ? std::optional{boolean_value(parameter_matches(key.bindings, "PARAMETER_FACTION", who->faction))} : std::nullopt; }
-    if (token == "ISHUMANCONTROLLED") { const auto* who = player(row->planet.owner); return who ? std::optional{boolean_value(who->human)} : std::nullopt; }
+    if (token == "ISHUMANCONTROLLED") { const auto* who = player(row->planet.owner); return boolean_value(who && who->human); } // WGA-477: an unowned planet is zero
     if (token == "BASEINCOME") return row->facts.base_income;
     if (token == "BASEINCOMENBTP") {
         if (!bound().economy_runtime_ || bound().economy_runtime_->completed_tick != bound().snapshot_->completed_tick()) return {};
@@ -1166,6 +1217,7 @@ Real GalacticWorld::force_cache_deadline(tactical::PlayerId owner, std::uint32_t
     return through;
 }
 core::Result<void> GalacticWorld::restore(GalacticPerceptionState state) {
+    drop_step_memo();
     if (phase_ || phase_abandoned_) return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request, "cannot restore an active or unsettled perception phase"));
     // F validates the whole container; reject duplicate component identities here.
     std::set<GalacticCacheKey> cache_keys;
@@ -1278,6 +1330,7 @@ void GalacticWorld::ground_conflict_ended(galactic::PlanetId id, std::uint64_t f
     stamp_planet(&Shard::ground_conflicts, 7, id, frame);
 }
 void GalacticWorld::conflict_began(tactical::PlayerId defender, tactical::PlayerId invader, bool ground, std::uint64_t frame) {
+    drop_step_memo();
     const auto lock = query_lock();
     const auto stamp = [&](tactical::PlayerId id, GalacticConflictRole role) {
         if (!player(id)) return;
@@ -1299,6 +1352,7 @@ void GalacticWorld::planet_converted(galactic::PlanetId id, std::uint64_t frame)
 }
 void GalacticWorld::stamp_planet(std::vector<GalacticPlanetStamp> Shard::*rows, std::uint32_t kind,
     galactic::PlanetId id, std::uint64_t frame) {
+    drop_step_memo();
     const auto lock = query_lock();
     if (!planet(id)) return;
     // One delivery to each pre-existing player evaluator, never a tick/entity scan.
@@ -1315,6 +1369,7 @@ void GalacticWorld::stamp_planet(std::vector<GalacticPlanetStamp> Shard::*rows, 
     mark_state_changed();
 }
 bool GalacticWorld::insert_hint(GalacticHint hint) {
+    drop_step_memo();
     hint.planet = upper_case(hint.planet); hint.name = upper_case(hint.name);
     const auto lock = query_lock();
     auto& owner = shard(hint.player);
@@ -1324,6 +1379,7 @@ bool GalacticWorld::insert_hint(GalacticHint hint) {
     owner.hints.push_back(std::move(hint)); update_record(holder, 4, owner.hints.size() - 1); return true;
 }
 void GalacticWorld::set_story_flag(tactical::PlayerId owner, galactic::PlanetId id, std::string name) {
+    drop_step_memo();
     // The shared equation parser canonicalizes text parameters. Retail trigger
     // case identity remains a qualification seam; all component paths agree.
     name = upper_case(name);
@@ -1334,6 +1390,7 @@ void GalacticWorld::set_story_flag(tactical::PlayerId owner, galactic::PlanetId 
     mine.flags.push_back({owner, id, std::move(name)}); update_record(owner, 3, mine.flags.size() - 1);
 }
 bool GalacticWorld::check_story_flag(tactical::PlayerId owner, galactic::PlanetId id, std::string_view name, bool clear) {
+    if (clear) drop_step_memo();
     const auto canonical = upper_case(name);
     const auto lock = query_lock();
     auto& mine = shard(owner);
@@ -1353,6 +1410,7 @@ bool GalacticWorld::check_story_flag(tactical::PlayerId owner, galactic::PlanetI
     return true;
 }
 void GalacticWorld::visibility_changed(tactical::PlayerId owner, galactic::PlanetId id, bool visible, std::uint32_t mask) {
+    drop_step_memo();
     const auto lock = query_lock();
     clear_economy_memos();
     ++bound().movement_input_revision_;

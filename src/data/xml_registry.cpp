@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/core/sha256.hpp"
 
@@ -10,11 +11,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -377,15 +381,35 @@ core::Result<ParsedDocument> parse_document(
             diagnostic_codes::malformed_xml, "XML document has no root element", &source));
     }
     if (numeric_root_name) parsed.root.set_name(numeric_root_name->c_str());
+    // Bound recursive catalog walks using pugixml's iterative traversal.
+    // The document element has walker depth zero. Text and comments add no element level.
+    constexpr int max_element_depth = 256;
+    struct ElementWalker final : pugi::xml_tree_walker {
+        std::uint64_t elements{};
+        std::ptrdiff_t excess_offset{};
+
+        bool for_each(pugi::xml_node& node) override {
+            if (node.type() != pugi::node_element) return true;
+            if (depth() >= max_element_depth) {
+                excess_offset = node.offset_debug();
+                return false;
+            }
+            ++elements;
+            return true;
+        }
+    } walker;
+    if (!parsed.document.traverse(walker)) {
+        const auto [line, column] = parsed.offsets.line_column(walker.excess_offset);
+        SourceLocation source{record.canonical_path, record.source_id, record.layer_id, line, column};
+        return core::Result<ParsedDocument>::failure(diagnostic(
+            diagnostic_codes::malformed_xml,
+            "XML element nesting exceeds " + std::to_string(max_element_depth) + " levels",
+            &source));
+    }
     if (profile::active) {
-        struct Counter final : pugi::xml_tree_walker {
-            std::uint64_t elements{};
-            bool for_each(pugi::xml_node& node) override { elements += node.type() == pugi::node_element; return true; }
-        } counter;
-        parsed.document.traverse(counter);
         profile::file_cost(record.canonical_path, [&](profile::FileCost& cost) {
             cost.bytes = bytes.size();
-            cost.tags = counter.elements;
+            cost.tags = walker.elements;
         });
     }
     return core::Result<ParsedDocument>::success(std::move(parsed));
@@ -443,7 +467,7 @@ void classify(
     }
     const auto schema = schema_value(profile, object_type, schema_path, "element", node.name);
     node.schema_status = schema.status;
-    if (!schema.schema_ref.empty()) node.schema_ref = std::string(schema.schema_ref);
+    node.schema_ref = schema.schema_ref;
     node.merge_mode = merge_mode(options, object_type, node.name);
     node.multiple_allowed = multiple_allowed(options, object_type, node.name);
     if (node.schema_status == SchemaStatus::unknown) {
@@ -463,7 +487,7 @@ void classify(
         const auto attribute_path = schema_path + "/@" + attribute.name;
         const auto value = schema_value(profile, object_type, attribute_path, "attribute", attribute.name);
         attribute.schema_status = value.status;
-        if (!value.schema_ref.empty()) attribute.schema_ref = std::string(value.schema_ref);
+        attribute.schema_ref = value.schema_ref;
         if (attribute.schema_status == SchemaStatus::unknown) {
             diagnostics.push_back(diagnostic(
                 diagnostic_codes::unknown_field,
@@ -489,10 +513,12 @@ void classify(
     }
 }
 
-XmlNode build_node(
+namespace {
+// `file` is the document's location with line/column unset: interned once per file, then copied per node and attribute.
+XmlNode build_node_in(
     const pugi::xml_node source,
     const std::span<const std::byte> bytes,
-    const vfs::AssetRecord& record,
+    const SourceLocation& file,
     const SourceOffsets& source_offsets
 ) {
     const auto [line, column] = source_offsets.line_column(source.offset_debug());
@@ -501,25 +527,31 @@ XmlNode build_node(
         .raw_text = {},
         .attributes = {},
         .children = {},
-        .source = SourceLocation{record.canonical_path, record.source_id, record.layer_id, line, column},
+        .source = SourceLocation{file.logical_path, file.source_id, file.layer_id, line, column},
         .schema_status = SchemaStatus::unknown,
-        .schema_ref = std::nullopt,
+        .schema_ref = {},
         .merge_mode = MergeMode::replace,
         .multiple_allowed = false,
     };
+    // The tree lives as long as the catalog: lists of the exact size, not the spare places a growing one keeps.
+    const auto attributes = source.attributes();
+    result.attributes.reserve(static_cast<std::size_t>(std::distance(attributes.begin(), attributes.end())));
+    std::size_t elements = 0;
+    for (const auto child : source.children()) elements += child.type() == pugi::node_element ? 1U : 0U;
+    result.children.reserve(elements);
     const auto offsets = attribute_offsets(bytes, source.offset_debug());
     std::size_t attribute_index = 0;
-    for (const auto attribute : source.attributes()) {
+    for (const auto attribute : attributes) {
         const auto attribute_offset = attribute_index < offsets.size()
             ? offsets[attribute_index] : source.offset_debug();
         const auto [attribute_line, attribute_column] = source_offsets.line_column(attribute_offset);
         result.attributes.push_back(XmlAttribute{
             .name = attribute.name(),
             .value = attribute.value(),
-            .source = SourceLocation{record.canonical_path, record.source_id, record.layer_id,
+            .source = SourceLocation{file.logical_path, file.source_id, file.layer_id,
                                      attribute_line, attribute_column},
             .schema_status = SchemaStatus::unknown,
-            .schema_ref = std::nullopt,
+            .schema_ref = {},
         });
         ++attribute_index;
     }
@@ -527,10 +559,21 @@ XmlNode build_node(
         if (child.type() == pugi::node_pcdata || child.type() == pugi::node_cdata) {
             result.raw_text += child.value();
         } else if (child.type() == pugi::node_element) {
-            result.children.push_back(build_node(child, bytes, record, source_offsets));
+            result.children.push_back(build_node_in(child, bytes, file, source_offsets));
         }
     }
     return result;
+}
+} // namespace
+
+XmlNode build_node(
+    const pugi::xml_node source,
+    const std::span<const std::byte> bytes,
+    const vfs::AssetRecord& record,
+    const SourceOffsets& source_offsets
+) {
+    const SourceLocation file{record.canonical_path, record.source_id, record.layer_id, 1, 1};
+    return build_node_in(source, bytes, file, source_offsets);
 }
 
 std::optional<std::string> attribute_value(const XmlNode& node, const std::string_view name) {
@@ -548,20 +591,26 @@ std::string included_path(const std::string_view registry_path, std::string valu
     return std::string(registry_path.substr(0, slash + 1)) + value;
 }
 
+// The number a layer key carries between `head` and `tail`; nullopt when the key has another form.
+std::optional<int> layer_number(const std::string_view key, const std::string_view head, const std::string_view tail) {
+    if (key.size() <= head.size() + tail.size() || !key.starts_with(head) || !key.ends_with(tail)) return std::nullopt;
+    const auto digits = key.substr(head.size(), key.size() - head.size() - tail.size());
+    int number = 0;
+    const auto [end, status] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+    if (status != std::errc{} || end != digits.data() + digits.size() || number < 0) return std::nullopt;
+    return number;
+}
+
+// DEV-6: the selected mod first, then its parent mods from nearest to farthest (`mod-parent-1`, `mod-parent-2`, ...:
+// vfs::resolve_manifest_chain), then the expansion, then the base game.
 int layer_rank(const std::string_view layer) {
+    constexpr int leaf = 100'000;
+    constexpr int expansion = 1'000;
     const auto key = ascii_lower(layer);
-    if (key == "mod") return 100'000;
-    if (key.starts_with("mod[") && key.ends_with(']')) {
-        int index = 0;
-        bool valid = key.size() > 5;
-        for (std::size_t i = 4; valid && i + 1 < key.size(); ++i) {
-            valid = key[i] >= '0' && key[i] <= '9';
-            if (valid) index = index * 10 + (key[i] - '0');
-        }
-        if (valid) return 99'999 - index;
-    }
-    if (key == "expansion") return 1'000;
-    if (key == "base") return 0;
+    if (key == "mod") return leaf;
+    if (const auto index = layer_number(key, "mod[", "]")) return std::max(leaf - 1 - std::min(*index, leaf), expansion + 1);
+    if (const auto depth = layer_number(key, "mod-parent-", "")) return std::max(leaf - std::min(*depth, leaf), expansion + 1);
+    if (key == "expansion") return expansion;
     return 0;
 }
 
@@ -608,6 +657,39 @@ const XmlNode* child_named(const XmlNode& node, const std::string_view name) {
 }
 
 std::atomic<std::uint64_t> next_generation{1};
+
+const Definition::JoinedBehaviorList* Definition::joined_behavior_list(const std::string_view tag) const noexcept {
+    for (const auto& list : joined_behavior_lists)
+        if (ascii_iequals(list.value.name, tag)) return &list;
+    return nullptr;
+}
+
+// ML-27: base occurrences append in document order, keeping repeated names.
+// Variants already replace the list on each occurrence, so discard any earlier base join.
+void rebuild_behavior_lists(Definition& definition) {
+    definition.joined_behavior_lists.clear();
+    if (definition.category != Category::game_object) return;
+    if (const auto* base = child_named(definition.root, "Variant_Of_Existing_Type");
+        base != nullptr && !retail::is_placeholder(base->raw_text)) return;
+    const auto& children = definition.root.children;
+    constexpr std::array<std::string_view, 3> lists{"Behavior", "LandBehavior", "SpaceBehavior"};
+    for (const auto tag : lists) {
+        std::size_t last = children.size();
+        std::string earlier;
+        for (std::size_t index = 0; index < children.size(); ++index) {
+            if (!ascii_iequals(children[index].name, tag) || retail::is_placeholder(children[index].raw_text)) continue;
+            if (last != children.size()) {
+                earlier += children[last].raw_text;
+                earlier += ',';
+            }
+            last = index;
+        }
+        if (earlier.empty()) continue;
+        auto joined = children[last];
+        joined.raw_text = token_merge(earlier, joined.raw_text);
+        definition.joined_behavior_lists.push_back({last, std::move(joined)});
+    }
+}
 
 void add_definition(
     Catalog::Impl& catalog,
@@ -676,8 +758,11 @@ void add_nested_abilities(
 
 void index_winners(Catalog::Impl& catalog, std::vector<core::Diagnostic>& diagnostics) {
     for (std::size_t i = 0; i < catalog.definitions.size(); ++i) {
+        // Game data rules have finished editing the active definitions.
+        rebuild_behavior_lists(catalog.definitions[i]);
         if (!catalog.definitions[i].id.empty()) catalog.by_id[ascii_lower(catalog.definitions[i].id)].push_back(i);
     }
+    std::vector<std::pair<std::string_view, std::size_t>> duplicated; // folded name, definition count
     for (auto& [id, indexes] : catalog.by_id) {
         // Layer precedence is unchanged (a stronger layer, i.e. a mod overriding vanilla, leads). Within one layer
         // retail registers every definition in load order and a name lookup keeps the FIRST registration (debug
@@ -713,14 +798,18 @@ void index_winners(Catalog::Impl& catalog, std::vector<core::Diagnostic>& diagno
             definition.namespace_winner = !seen;
             seen = true;
         }
-        if (indexes.size() > 1) {
-            const auto& winner = catalog.definitions[indexes.front()];
-            std::ostringstream message;
-            message << "duplicate object ID '" << winner.id << "' has " << indexes.size()
-                    << " active definitions; all are kept; name lookups answer the strongest layer's first registered one";
-            diagnostics.push_back(diagnostic(diagnostic_codes::duplicate_id, message.str(),
-                                             &winner.root.source, core::Severity::warning));
-        }
+        if (indexes.size() > 1) duplicated.emplace_back(id, indexes.size());
+    }
+    // by_id is unordered: its visiting order differs between standard libraries, so the reports go out by folded name.
+    std::sort(duplicated.begin(), duplicated.end());
+    for (const auto& [id, count] : duplicated) {
+        const auto& winner = catalog.definitions[catalog.winners.at(std::string(id))];
+        std::ostringstream message;
+        message << "duplicate object ID '" << winner.id << "' has " << count
+                << " active definitions; all are kept; name lookups answer the strongest layer's "
+                << (winner.category == Category::hardpoint ? "last" : "first") << " registered one";
+        diagnostics.push_back(diagnostic(diagnostic_codes::duplicate_id, message.str(),
+                                         &winner.root.source, core::Severity::warning));
     }
 }
 

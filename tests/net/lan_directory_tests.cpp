@@ -64,6 +64,22 @@ void codec() {
     auto line = net::decode_lan_message(net::encode_chat(chat));
     expect(line && line.value().chat && *line.value().chat == chat, "a chat line survives the round trip");
 
+    // #4576: humans, filled seats (AI and closed included) and all seats travel together, and counts that disagree are refused.
+    const auto counted = [](std::uint32_t humans, std::uint32_t filled, std::uint32_t total) {
+        auto value = hosting(7, "Alice", "Fleet night");
+        value.players = humans; value.filled = filled; value.max_players = total;
+        return value;
+    };
+    for (const auto& room : {counted(2, 4, 4), counted(2, 2, 4), counted(1, 3, 8), counted(0, 0, 4)}) {
+        const auto read = net::decode_lan_message(net::encode_presence(room));
+        expect(read && read.value().presence && *read.value().presence == room, "the three seat counts survive the round trip");
+    }
+    for (const auto& room : {counted(3, 2, 4), counted(2, 5, 4), counted(2, 0, 4), counted(0, 2, 4), counted(1, 1, 0)})
+        expect(!net::decode_lan_message(net::encode_presence(room)), "a presence with inconsistent seat counts is refused");
+    std::vector<std::uint8_t> previous = net::encode_presence(presence);
+    previous[4] = 2;
+    expect(!net::decode_lan_message(previous), "a presence of the wire version without the filled count is refused");
+
     expect(!net::decode_lan_message({}), "an empty datagram is refused");
     std::vector<std::uint8_t> foreign = net::encode_presence(presence);
     foreign[0] = 'X';
@@ -296,7 +312,7 @@ void flood() {
     // or abandoned join) no longer inflate it, and the count follows the host when a seat leaves.
     net::LanDirectory announced(viewer(1));
     auto host_presence = hosting(2, "Host", "Alpha");
-    host_presence.players = 2;
+    host_presence.players = host_presence.filled = 2;
     announced.receive(net::encode_presence(host_presence), "192.0.2.2", start);
     for (std::uint64_t sender = 10; sender < 14; ++sender) {
         net::LanPresence join = hosting(sender, "J" + std::to_string(sender), "Alpha");
@@ -306,12 +322,17 @@ void flood() {
     auto listed = announced.games();
     expect(listed.size() == 1 && listed[0].players == 2 && listed[0].announced_players && listed[0].player_names.size() == 2,
            "the host's announced seat count is the listed count, not the number of peers still saying they join");
-    host_presence.players = 1;
+    host_presence.players = host_presence.filled = 1;
     announced.receive(net::encode_presence(host_presence), "192.0.2.2", start);
     listed = announced.games();
     expect(listed.size() == 1 && listed[0].players == 1, "the listed count follows the host when a seat leaves");
     expect(net::decode_lan_message(net::encode_presence(host_presence)).value().presence->players == 1,
            "the seat count survives the wire");
+    host_presence.filled = 3; host_presence.max_players = 4;
+    announced.receive(net::encode_presence(host_presence), "192.0.2.2", start);
+    listed = announced.games();
+    expect(listed.size() == 1 && listed[0].players == 1 && listed[0].filled == 3 && listed[0].max_players == 4,
+           "the listed game carries the humans, the filled seats and all seats");
 }
 
 // Text from the network (#3014): whatever bytes a datagram carries, the decoder returns valid

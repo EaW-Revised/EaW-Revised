@@ -56,6 +56,7 @@
 | TP-05 | `--eawr-live-speed 0..4` sets the tactical speed setting (default 2), since the remake has no profile options page. |
 | TP-06 | A driven capture run advances its presentation tick by `--eawr-live-step` times target / 30 per frame, and not at all while paused, so a scripted pause or fast forward shows the same ticks on every host. |
 | TP-07 | The mounted pause shell is held at the final `IDLE_00` pose at the top centre, with the text at its authored bone and Resume Game in its authored button mesh. As in the original, the banner carries no Quit Game button (TM-09); a battle is quit from the Escape menu (MNU-19), which records the intentional departure (WBF-43/48). Missing shell/clip data retains the diagnostic text fallback. |
+| TP-08 | Unverified pacing choice: when a live session falls more than 5 steps behind its schedule (`max_catch_up`, the same value for the battle and the galaxy), it drops the missed wall time and goes on from now, instead of running every missed step. What the original does with a backlog, and whether it has a limit, was not established. It changes only how fast the clock on the wall is followed, never what a tick does (TP-02). |
 
 ## Cases
 

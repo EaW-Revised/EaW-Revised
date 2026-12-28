@@ -25,7 +25,7 @@ HARNESS = r"""
 
 namespace eawr::presentation::ui {
 std::optional<std::size_t> mesh;
-std::optional<std::size_t> pick_index(const PickRay&, std::span<const BattleUnit>) noexcept { return mesh; }
+std::optional<std::size_t> pick_index(const PickRay&, std::span<const BattleUnit>, PickWork*) noexcept { return mesh; }
 }
 
 using namespace eawr;

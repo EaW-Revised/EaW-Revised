@@ -4,6 +4,7 @@
 #include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/units/content_selection.hpp"
 #include "eawr/units/domain_tags.hpp"
+#include "eawr/units/type_defaults.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 
@@ -37,10 +38,11 @@ struct LandStaticGate {
 // unresolved row against the object, but it never refuses the object's obstacle geometry.
 [[nodiscard]] inline bool land_combat_field(const std::string_view field) {
     for (const auto tag : {"Tactical_Health", "Shield_Points", "Shield_Refresh_Rate", "Armor_Type", "Shield_Armor_Type",
+        "Is_Squashable", "Is_Squashable_By_Supercrusher", "Is_Supercrusher", "Squash_Damage_Type",
         "Damage_Type", "Targeting_Priority_Set", "Targeting_Max_Attack_Distance", "Targeting_Min_Attack_Distance",
         "Targeting_Stickiness_Time_Threshold", "Idle_Chase_Range", "Guard_Chase_Range", "Attack_Move_Response_Range",
         "CategoryMask", "Property_Flags", "Attack_Category_Restrictions", "Special_Weapon_Valid_Targets",
-        "Ranged_Target_Z_Adjust", "Projectile_Types", "Projectile_Damage", "Projectile_Fire_Recharge_Seconds",
+        "Ranged_Target_Z_Adjust", "Target_Bones", "Should_Cause_Limited_Turrets_To_Turn", "Projectile_Types", "Projectile_Damage", "Projectile_Fire_Recharge_Seconds",
         "Projectile_Fire_Pulse_Count", "Projectile_Fire_Pulse_Delay_Seconds", "Targeting_Fire_Inaccuracy", "Fires_Forward",
         "Turret_Rotate_Extent_Degrees", "Turret_Elevate_Extent_Degrees", "Turret_Bone_Name", "Barrel_Bone_Name",
         "Turret_Rotate_Speed", "Turret_Rotate_To_Rest_Delay_Sec", "Turret_XY_Only", "Turret_Rest_Angle",
@@ -68,9 +70,8 @@ struct LandContentInputs {
 };
 
 // Menu-started land battles have no bindings file: derive the gates from the loaded authored tables.
-// Explicit unverified assignment (R2/R3, LR3-10): Clear is bit 0, the other movement-class passabilities
-// take the next bits in sorted name order, collision classes are ranked in sorted name order. It does not
-// claim retail map-bit or collision-enum qualification; --eawr-land-bindings stays the override.
+// Terrain names use the engine bits (WLPA-01..11). Collision classes still use an unverified
+// sorted name order (LR3-10). --eawr-land-bindings stays the override.
 // Unverified service constants for menu-started battles (not measured retail values): the contact quota, reset
 // interval, prediction seconds and minimum distance, and the last-known capacity every seat starts with.
 inline constexpr std::uint32_t unverified_contact_quota = 4096;
@@ -78,10 +79,11 @@ inline constexpr std::uint32_t unverified_contact_reset_interval = 1;
 inline constexpr std::uint32_t unverified_last_known_capacity = 50;
 // LC-51, LR5-10: one unload hold is 2 s x (1 + deploy-time modifiers), a code constant of the debug build; no land modifier exists yet, so 2 s.
 inline constexpr std::uint32_t retail_unload_step_frames = 60;
-inline constexpr std::size_t max_passability_names = 32; // Clear plus the named bits must fit the uint32_t mask.
 // LSL-02: the debug build's object type defaults for a tag a land member does not author.
-inline constexpr sim::math::Fixed type_default_max_speed = sim::math::Fixed::from_raw(sim::math::Fixed::scale / 4); // 0.25
-inline constexpr sim::math::Fixed type_default_max_rate_of_turn = sim::math::Fixed::from_raw((sim::math::Fixed::scale * 23 + 5) / 10); // 2.3
+using units::type_default_max_speed;
+using units::type_default_max_rate_of_turn;
+// LR6-18: land expansion after the game constants reset, before XML overrides.
+inline constexpr sim::math::Fixed default_flight_expansion = sim::math::Fixed::from_raw(75 * sim::math::Fixed::scale);
 inline constexpr sim::math::Fixed type_default_scale_factor = sim::math::Fixed::from_raw(sim::math::Fixed::scale); // 1.0
 // LSL-13: a converted land physical value (speed, rate, turn, footprint or static extent) saturates at 2^24 world units
 // instead of overflowing; retail stores an infinity there. Far beyond any authored stock value or map.
@@ -94,19 +96,20 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     return std::clamp(product, sim::math::Fixed::from_raw(-land_physical_limit.raw()), land_physical_limit);
 }
 
+// WLAB-54: the land multiplier applies to the override too. On flat Naboo, Yoda moves
+// 1.56 units/frame normally and 7.8 during the rush (FoC debug capture, 2026-12-23).
+[[nodiscard]] inline sim::math::Fixed land_rush_speed(sim::math::Fixed speed, sim::math::Fixed multiplier) {
+    return land_saturated_product(land_saturated_product(speed, multiplier),
+        sim::math::Fixed::from_raw(sim::tactical::logical_frames_per_second * sim::math::Fixed::scale));
+}
+
 [[nodiscard]] inline core::Result<LandContentInputs> authored_land_content_inputs(const units::UnitTables& tables) {
     LandContentInputs result;
-    result.unverified_passability_bits.push_back({"Clear", 1});
-    std::set<std::string> passabilities, collisions;
-    for (const auto& row : tables.land_movement_classes) for (const auto& name : row.passabilities)
-        if (name != "Clear") passabilities.insert(name);
-    if (passabilities.size() + 1 > max_passability_names) {
-        core::Diagnostic error; error.code = units::diagnostic_codes::motion;
-        error.message = "authored land passability names exceed the 32-bit mask";
-        return core::Result<LandContentInputs>::failure(std::move(error));
-    }
-    std::uint32_t bit = 2;
-    for (const auto& name : passabilities) { result.unverified_passability_bits.push_back({name, bit}); bit <<= 1; }
+    // WLPA-01..11: TED cells encode fixed terrain bits. XML authors movement-class memberships.
+    result.unverified_passability_bits = {
+        {"Clear", 1}, {"Steep", 2}, {"Obstacle", 4}, {"RebelWall", 8}, {"EmpireWall", 16},
+        {"Water", 32}, {"Shield", 64}, {"InfantryOnly", 128}, {"Impassable", 256}};
+    std::set<std::string> collisions;
     for (const auto& company : tables.land_companies) for (const auto& member : company.locomotion)
         collisions.insert(std::string(units::to_string(member.collision_class)));
     std::uint32_t order{};
@@ -241,6 +244,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             for (const auto& value : tables.constants.scalars) if (equal(value.tag, tag)) found = value.value;
             return found;
         };
+        result.land.flight_expansion = constant("XYExpansionDistanceLand").value_or(default_flight_expansion);
         const auto area = constant("Max_Formation_Area"), vehicle = constant("VehicleFormationRecruitmentDistance"),
             infantry = constant("InfantryFormationRecruitmentDistance"), between = constant("BetweenFormationSpacing"),
             extension = constant("Destination_Collision_Query_Extension");
@@ -248,7 +252,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             && *infantry >= Fixed{} && *between >= Fixed{} && *extension >= Fixed{})
             result.land.formation = {true, *area, *vehicle, *infantry, *between, *extension, false, {}, {}};
         const auto side_min = constant("FormationMinimumSideError"), side_max = constant("FormationMaximumSideError");
-        // The authored side-error range gates speed availability; live lateral correction remains unwired.
+        // The authored side-error range also governs lone walkers returning to a direct leg.
         if (side_min && side_max && *side_min >= Fixed{} && *side_max > *side_min) {
             result.land.formation.speed_authored = true;
             result.land.formation.minimum_side_error = *side_min;
@@ -260,6 +264,10 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         // WLAB-13: a positive coefficient only; anything else leaves the spacing as authored.
         if (const auto spread = constant("Spread_Out_Spacing_Coefficient"); spread && *spread > Fixed{})
             result.land.spread_out_spacing = spread;
+        // LC-112: a factor on the speed limit, so nothing below zero.
+        if (const auto fleeing = constant("Fleeing_Infantry_Speed_Bonus"); fleeing && *fleeing >= Fixed{})
+            result.land.fleeing_speed = *fleeing;
+        result.land.crusher_prediction_distance = std::max(constant("MinLandPredictionDistance").value_or(Fixed{}), Fixed{});
     }
     result.land.occupations = inputs.occupations;
     // G-01: retain host and entrant rows independently of obstacle and company admission.
@@ -352,6 +360,12 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         else result.static_notes.push_back(object.id + ": pad has no authored hard extents or collision class: no collision body (LE-OCCUPY)");
         result.static_objects.push_back(std::move(binding));
     }
+    // LC-31: from the static rows, and from the unit rows of what a pad offers (a building raised during the battle).
+    auto& obstacles = result.land.obstacle_types;
+    for (const auto& object : tables.land_static_objects) if (object.land_obstacle) obstacles.push_back(type_id(object.id));
+    for (const auto& unit : tables.units) if (unit.land_obstacle) obstacles.push_back(type_id(unit.id));
+    std::sort(obstacles.begin(), obstacles.end());
+    obstacles.erase(std::unique(obstacles.begin(), obstacles.end()), obstacles.end());
     std::sort(result.land.pad_bodies.begin(), result.land.pad_bodies.end(),
         [](const auto& a, const auto& b) { return a.type < b.type; });
     std::vector<std::string> collision_names;
@@ -366,6 +380,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             return fail("MovementClassType", authored.name, "empty or duplicate class");
         std::uint32_t mask{};
         for (const auto& name : authored.passabilities) {
+            if (equal(name, "None")) continue;
             const auto bit = std::find_if(inputs.unverified_passability_bits.begin(), inputs.unverified_passability_bits.end(),
                 [&](const auto& value) { return equal(name, value.name); });
             if (bit == inputs.unverified_passability_bits.end())
@@ -419,6 +434,14 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         for (std::size_t i = 0; i < company->members.size(); ++i) {
             const auto& member = company->members[i];
             const auto& authored = company->locomotion[i];
+            // LR6-18/21. Like Max_Speed, Min_Speed uses the domain scalar. The
+            // movement pass consumes a distance per frame, not per second.
+            // LR6-15. Omission keeps the type default of 0.8 degrees per frame. Zero locks pitch.
+            if (equal(member.locomotor, "FLYING_LOCOMOTOR"))
+                binding.company.locomotion[i].flight_lift = land_saturated_product(
+                    authored.flight_lift.value_or(Fixed::from_ratio(4, 5).value()), *multiplier);
+            if (authored.loiter_speed)
+                binding.company.locomotion[i].loiter_speed = land_saturated_product(*authored.loiter_speed, *multiplier);
             if (member.type.empty() || !type_id(member.type)) return fail(name, "Company_Units", "empty or zero member identity");
             // Invalid authored optional values must not fall through to an absence default.
             for (const auto& row : tables.unresolved) {
@@ -428,6 +451,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                     return fail(row.owner, row.field, row.reason);
                 for (const auto tag : {"Max_Speed", "Max_Rate_Of_Turn", "OverrideAcceleration", "OverrideDeceleration",
                     "Scale_Factor", "Custom_Soft_Footprint_Radius", "Custom_Hard_XExtent", "Custom_Hard_YExtent",
+                    "OccupationStyle",
                     "FormationSpacing", "Walk_Transition", "Has_Pre_Turn_Anim", "Stopped_Rate_Of_Turn", "UnitCollisionClass",
                     "Hover_Height", "Hover_Offset", "Overall_Length", "Overall_Width"})
                     if (equal(row.field, tag)) return fail(row.owner, row.field, row.reason);
@@ -502,6 +526,14 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 return fail(member.type, "Custom_Hard_XExtent/Custom_Hard_YExtent", "hard footprint requires authored extents or model collision bounds");
             if (!scaled(*hard_x, output.hard_x) || !scaled(*hard_y, output.hard_y))
                 return fail(member.type, "Custom_Hard_XExtent/Custom_Hard_YExtent", "scaled hard footprint overflows");
+            if (authored.collision_x && authored.collision_y) {
+                output.model_half = {*authored.collision_x, *authored.collision_y};
+                scaled(*authored.collision_x, output.world_half.x); scaled(*authored.collision_y, output.world_half.y);
+                const auto size = scale < Fixed{} ? Fixed::from_raw(-scale.raw()) : scale; // LSL-10: the magnitude, as above
+                output.model_centre = {authored.collision_centre_x, authored.collision_centre_y};
+                output.world_centre = {land_saturated_product(authored.collision_centre_x, size),
+                    land_saturated_product(authored.collision_centre_y, size)};
+            }
             // WLPA-102: leave primary-only steering for incomplete profiles. No inferred mod coefficients.
             if (authored.secondary_angle && *authored.secondary_angle > Fixed{}
                 && authored.secondary_min && *authored.secondary_min >= Fixed{}
@@ -513,6 +545,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 p.secondary_max = *authored.secondary_max;
                 p.secondary_in_place = *authored.secondary_in_place;
             }
+            p.occupation_width = authored.occupation_width;
             p.walk_transition = authored.walk_transition;
             p.collision_class = authored.collision_class;
             // WLPA-90/91: a negative or unauthored fraction is the type default 0 (never stop to turn); one is the most. An
@@ -572,11 +605,43 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                     if (!convert(*authored.stopped_rate_of_turn, frame_rate, stopped_degrees)
                         || !sim::math::try_divide(stopped_degrees, Fixed::from_raw(360 * Fixed::scale), walker.pivot_rate))
                         return fail(member.type, "Stopped_Rate_Of_Turn", "pivot rate overflows");
+                    // A stride-driven departure uses the scaled movement clock through
+                    // the last start pose. MOVE begins at frame zero on the handoff.
+                    if (p.start_clock && authored.start_clip_frames > 2) {
+                        Fixed ticks;
+                        const auto fps = land_saturated_product(authored.start_clip_fps, ratio);
+                        const auto frames = Fixed::from_integer(authored.start_clip_frames - 1).value();
+                        if (!sim::math::try_divide(land_saturated_product(frames, frame_rate), fps, ticks)
+                            || ticks <= Fixed{} || (ticks.raw() - 1) / Fixed::scale >= std::numeric_limits<std::uint32_t>::max())
+                            return fail(member.type, "Movement_Animation_Speed", "walker start duration overflows");
+                        p.start_clip_ticks = static_cast<std::uint32_t>(1 + (ticks.raw() - 1) / Fixed::scale);
+                    }
                 }
-                for (std::size_t i = 0; i < walker.frames.size() && authored.stride_frames[i]; ++i) {
-                    walker.frames[i] = authored.stride_frames[i];
-                    if (!sim::math::try_divide(land_saturated_product(authored.stride_fps[i], ratio), frame_rate,
-                            walker.steps[i]) || walker.steps[i] <= Fixed{})
+                // LR13-15/16: all three phases use the rotation multiplier. The
+                // stopped turn rate is already in degrees per logical frame.
+                if (authored.has_pre_turn_animation && authored.stopped_rate_of_turn.value_or(Fixed{}) > Fixed{}
+                    && std::any_of(authored.pivot_frames.begin(), authored.pivot_frames.end(), [](auto n) { return n != 0; })) {
+                    Fixed playback = Fixed::from_integer(1).value();
+                    if (authored.rotation_animation_speed.value_or(Fixed{}) > Fixed{}
+                        && !sim::math::try_divide(*authored.stopped_rate_of_turn, *authored.rotation_animation_speed, playback))
+                        return fail(member.type, "Rotation_Animation_Speed", "turn playback overflows");
+                    const auto degrees = land_saturated_product(*authored.stopped_rate_of_turn, frame_rate);
+                    if (!sim::math::try_divide(degrees, Fixed::from_raw(360 * Fixed::scale), walker.pivot_rate))
+                        return fail(member.type, "Stopped_Rate_Of_Turn", "turn step overflows");
+                    for (std::size_t i = 0; i < walker.pivot_ticks.size(); ++i) {
+                        if (!authored.pivot_frames[i]) continue;
+                        const auto fps = land_saturated_product(authored.pivot_fps[i], playback);
+                        Fixed ticks;
+                        if (!sim::math::try_divide(land_saturated_product(Fixed::from_integer(authored.pivot_frames[i]).value(),
+                                frame_rate), fps, ticks) || ticks.raw() <= 0 || ticks.raw() / Fixed::scale >= UINT32_MAX)
+                            return fail(member.type, "Rotation_Animation_Speed", "turn duration overflows");
+                        walker.pivot_ticks[i] = static_cast<std::uint32_t>(1 + (ticks.raw() - 1) / Fixed::scale);
+                    }
+                }
+                for (std::size_t stride = 0; stride < walker.frames.size() && authored.stride_frames[stride]; ++stride) {
+                    walker.frames[stride] = authored.stride_frames[stride];
+                    if (!sim::math::try_divide(land_saturated_product(authored.stride_fps[stride], ratio), frame_rate,
+                            walker.steps[stride]) || walker.steps[stride] <= Fixed{})
                         return fail(member.type, "Movement_Animation_Speed", "invalid stride clock");
                 }
                 // The first stop variant supplies the path planner's braking horizon before a phase is chosen.
@@ -595,9 +660,24 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         result.land.companies.push_back(std::move(binding));
         return std::nullopt;
     };
+    for (const auto& duel : tables.land_duels) {
+        auto& bound = result.land.duels.emplace_back(duel.rule);
+        bound.types = {type_id(duel.heroes[0]), type_id(duel.heroes[1])};
+    }
     for (const auto& name : company_types)
         if (auto failed = bind_company(name)) return std::move(*failed);
-    for (const auto& name : optional_company_types) {
+    std::vector<std::string> optional_types(optional_company_types.begin(), optional_company_types.end());
+    for (const auto& unit : tables.units) for (const auto& ability : unit.abilities) {
+        if (!ability.land_payload || (ability.type != "DEPLOY_TROOPERS" && ability.type != "SUMMON")) continue;
+        for (const auto& child : tables.land_companies)
+            if (type_id(child.id) == ability.land_payload->object) optional_types.push_back(child.id);
+    }
+    for (const auto& unit : tables.units) if (unit.spawn_attack) {
+        result.land.spawn_attacks.emplace(type_id(unit.id), *unit.spawn_attack);
+        for (const auto& child : tables.land_companies)
+            if (type_id(child.id) == unit.spawn_attack->object) optional_types.push_back(child.id);
+    }
+    for (const auto& name : optional_types) {
         if (std::any_of(bound_types.begin(), bound_types.end(), [&](const auto& bound) { return equal(bound, name); })) continue;
         if (auto failed = bind_company(name)) {
             result.static_notes.push_back(name + " not offered: " + failed->error().message);
@@ -734,17 +814,39 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         }
         for (auto& item : rows) result.land.weapon_swaps.push_back(std::move(item.second));
     }
+    const auto land_damage_types = units::damage_type_index(tables);
     for (const auto& unit : tables.units) {
-        if (unit.land_attacks.empty() && !unit.telekinesis_target && !unit.stunnable && !unit.earthquake_target) continue;
+        if (unit.land_attacks.empty() && !unit.telekinesis_target && !unit.stunnable && !unit.earthquake_target
+            && !unit.destroy_stunned_over_water && !unit.burning) continue;
         const auto key = core::to_lower(unit.id);
         if (listed.contains(key) && !chosen.contains(key)) continue;
         const auto type = type_id(unit.id);
         if (unit.telekinesis_target) result.land.telekinesis_targets.push_back(type);
         if (unit.stunnable) result.land.stunnable_types.push_back(type);
+        if (unit.burning) result.land.burning.emplace(type, *unit.burning);
+        if (unit.destroy_stunned_over_water) result.land.destroy_stunned_over_water.push_back(type);
         if (unit.earthquake_target) result.land.earthquake_targets.push_back(type);
-        if (!unit.land_attacks.empty()) result.land.attacks.emplace(type, unit.land_attacks);
+        if (!unit.land_attacks.empty()) {
+            auto& attacks = result.land.attacks.emplace(type, unit.land_attacks).first->second;
+            for (auto& attack : attacks) {
+                if (attack.kind == AbilityKind::berserker) attack.speed = land_rush_speed(attack.speed, *multiplier);
+                if (attack.kind == AbilityKind::saber_throw || attack.kind == AbilityKind::infection)
+                    attack.damage_type = land_damage_types.damage(attack.projectile_damage);
+            }
+        }
     }
+    // LR11-25 requires a resolved model, including on collateral victims.
+    auto& models = result.land.flame_models;
+    for (const auto& unit : tables.units) {
+        if (unit.model_path.empty()) continue;
+        const auto key = core::to_lower(unit.id);
+        if (!listed.contains(key) || chosen.contains(key)) models.push_back(type_id(unit.id));
+    }
+    for (const auto& object : result.static_objects) if (object.model_present) models.push_back(object.type);
+    std::sort(models.begin(), models.end());
+    models.erase(std::unique(models.begin(), models.end()), models.end());
     std::sort(result.land.telekinesis_targets.begin(), result.land.telekinesis_targets.end());
+    std::sort(result.land.destroy_stunned_over_water.begin(), result.land.destroy_stunned_over_water.end());
     std::sort(result.land.stunnable_types.begin(), result.land.stunnable_types.end());
     std::sort(result.land.earthquake_targets.begin(), result.land.earthquake_targets.end());
     // WLAB-08 (#3238): the Force-disabling carriers of the same selection, ascending type, and the window. The constant is in
@@ -823,7 +925,9 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     const auto number = [&](std::uint64_t value) { for (unsigned shift = 0; shift < 64; shift += 8) bytes.push_back(static_cast<std::uint8_t>(value >> shift)); };
     const auto fixed = [&](Fixed value) { number(static_cast<std::uint64_t>(value.raw())); };
     const auto text = [&](const std::string& value) { number(value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); };
-    text("land-content-adapter-v10");
+    // v12: a human's new land units start on autofire (AB-45), so an older land replay is refused, not replayed differently.
+    // v13: land units test the ground with the occupation grid their type authors.
+    text("land-content-adapter-v13"); // coordinator-reserved
     if (!result.land.vehicle_thieves.empty() || !result.land.captured_vehicles.empty()) {
         text("vehicle-theft-v1");
         number(result.land.vehicle_thieves.size());
@@ -868,10 +972,21 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     number(result.land.force_disablers.size());
     for (const auto& row : result.land.force_disablers) { number(row.type); fixed(row.range); }
     number(result.land.force_disable_frames);
+    if (!result.land.burning.empty()) {
+        text("land-burning-v1");
+        number(result.land.burning.size());
+        for (const auto& [type, rule] : result.land.burning) {
+            number(type); fixed(rule.damage_per_second); fixed(rule.speed); number(rule.targeting); number(rule.can_stop); number(rule.walks);
+        }
+    }
     if (!result.land.attacks.empty() || !result.land.telekinesis_targets.empty()) {
-        text("land-attacks-v3");
+        text("land-attacks-v4");
+        number(result.land.flame_models.size());
+        for (const auto type : result.land.flame_models) number(type);
         number(result.land.earthquake_targets.size());
         for (const auto type : result.land.earthquake_targets) number(type);
+        number(result.land.destroy_stunned_over_water.size());
+        for (const auto type : result.land.destroy_stunned_over_water) number(type);
         number(result.land.stunnable_types.size());
         for (const auto type : result.land.stunnable_types) number(type);
         number(result.land.telekinesis_targets.size());
@@ -891,8 +1006,10 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 number(attack.interval); number(attack.travel); number(attack.terminate_on_move);
                 number(attack.duration); number(attack.max_victims); number(attack.heal); number(attack.charge_frames);
                 number(static_cast<std::uint8_t>(attack.style)); number(attack.attach_frame); number(attack.damage_frame);
+                if (attack.kind == AbilityKind::infection) number(attack.toss_release_frame);
                 fixed(attack.heal_amount); fixed(attack.arc_width); fixed(attack.arc_min); fixed(attack.arc_max);
-                number(attack.reverse_sweep);
+                number(attack.reverse_sweep); fixed(attack.speed); fixed(attack.catch_distance); fixed(attack.periodic_damage);
+                text(attack.projectile_damage); number(attack.damage_type); number(attack.shield_damage); number(attack.hitpoint_damage);
             }
         }
     }
@@ -910,6 +1027,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     for (const auto& row : result.movement_masks) { text(row.name); number(row.bits); }
     number(result.land.companies.size());
     for (const auto& row : result.land.companies) {
+        number(row.company.container_occupation_width);
         number(row.type); fixed(row.formation_spacing); number(row.effective_team_max_speed.has_value());
         if (row.effective_team_max_speed) fixed(*row.effective_team_max_speed);
         number(row.effective_team_type_max_speed.has_value());
@@ -922,11 +1040,12 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             const auto& p = member.locomotion;
             if (member.walker.frames[1]) {
                 fixed(member.walker.pivot_rate);
+                for (const auto ticks : member.walker.pivot_ticks) number(ticks);
                 for (const auto frames : member.walker.frames) number(frames);
                 for (const auto step : member.walker.steps) fixed(step);
             }
             fixed(p.secondary_angle); fixed(p.secondary_min); fixed(p.secondary_max); fixed(p.secondary_in_place);
-            fixed(p.maximum_speed); fixed(p.acceleration); fixed(p.deceleration); fixed(p.turn_rate); fixed(p.radius); fixed(p.min_speed_fraction_for_turn); fixed(p.close_enough_angle); number(p.start_clock); number(p.start_clip_ticks); number(p.walk_transition); number(static_cast<std::uint8_t>(p.collision_class));
+            fixed(p.maximum_speed); fixed(p.acceleration); fixed(p.deceleration); fixed(p.turn_rate); fixed(p.radius); number(p.occupation_width); fixed(p.min_speed_fraction_for_turn); fixed(p.close_enough_angle); number(p.start_clock); number(p.start_clip_ticks); number(p.walk_transition); number(static_cast<std::uint8_t>(p.collision_class));
         }
     }
     number(result.land.formation.authored);
@@ -945,6 +1064,11 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     }
     number(inputs.bounds.has_value());
     if (inputs.bounds) { fixed(inputs.bounds->min_x); fixed(inputs.bounds->min_y); fixed(inputs.bounds->max_x); fixed(inputs.bounds->max_y); }
+    if (!result.land.obstacle_types.empty()) {
+        text("land-obstacles-v1");
+        number(result.land.obstacle_types.size());
+        for (const auto type : result.land.obstacle_types) number(type);
+    }
     if (!result.land.cover_damage_factors.empty()) {
         text("land-material-cover-v1");
         number(result.land.cover_damage_factors.size());

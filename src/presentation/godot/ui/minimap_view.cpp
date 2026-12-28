@@ -2,6 +2,7 @@
 #include "minimap_view.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/animation/animation.hpp"
@@ -84,7 +85,9 @@ void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
     if (auto radar = data::load_document(filesystem, "data/xml/radarmap.xml")) {
         for (const auto& group : radar.value().root.children) {
             if (group.name == "RadarMapSettings") for (const auto& child : group.children) {
-                if (child.name == "Use_Event_System") order_events_enabled_ = text(child) == "Yes";
+                if (child.name == "Use_Event_System") {
+                    order_events_enabled_ = data::retail::boolean(text(child)).value_or(order_events_enabled_); // ML-25
+                }
             }
             if (group.name != "RadarMapEvents") continue;
             for (const auto& event : group.children) {
@@ -97,7 +100,9 @@ void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
                         if (child.name == "Event_Model_Name") art.model = text(child);
                         else if (child.name == "Event_Model_Scale") art.scale = number(child);
                         else if (child.name == "Event_Duration") art.duration = number(child);
-                        else if (child.name == "Event_Single_Instance") art.singleton = text(child) == "Yes";
+                        else if (child.name == "Event_Single_Instance") {
+                            art.singleton = data::retail::boolean(text(child)).value_or(art.singleton);
+                        }
                     }
                 }
             }

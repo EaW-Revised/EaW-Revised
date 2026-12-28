@@ -215,29 +215,30 @@ void WorldUiView::draw_path_lines(const Frame& frame) {
 }
 
 // #8454 debug aid, presentation only: a thin stalk from each unit to the battle plane (Z = 0), a small
-// cross where it meets the plane and a "Z +n" label for units off the plane. Cyan above, orange below,
-// grey on the plane. Reads the presented unit positions; nothing reaches the sim.
+// cross where it meets the plane and an id, type and "Z +n" label for units off the plane. Cyan above, orange below,
+// grey on the plane, magenta for a visible unit that has no drawn model (a script's Hide, or nothing to draw). Reads the
+// presented unit positions; nothing reaches the sim.
 void WorldUiView::draw_height_stalks(const Frame& frame, const RID canvas_item) {
     auto* rendering = RenderingServer::get_singleton();
     if (!rendering) return;
     const int pixels = tooltip_font_.is_valid()
         ? ui::font_pixels({tooltip_points_, false, 1.0}, static_cast<std::uint32_t>(frame.viewport[1])).em_height : 0;
     std::uint32_t stalks = 0, labels = 0;
-    for (const auto& unit : *frame.units) {
-        if (stalks >= ui::height_stalk_max) break;
-        const float z = unit.position[2];
-        const auto kind = ui::height_stalk_side(z);
-        const auto top = frame.project(unit.position);
-        const auto foot = frame.project(ui::Vec3f{unit.position[0], unit.position[1], 0.0F});
-        if (!top || !foot) continue;
-        const Color colour = kind == ui::HeightStalkSide::above ? Color(0.3F, 0.9F, 1.0F, 0.9F)
-            : kind == ui::HeightStalkSide::below ? Color(1.0F, 0.6F, 0.15F, 0.9F) : Color(0.7F, 0.7F, 0.7F, 0.35F);
+    const auto draw = [&](const ui::Vec3f& position, const sim::EntityId entity, const sim::tactical::TypeId type,
+                          const ui::HeightStalkMark mark) {
+        const auto stalk = ui::height_stalk(position);
+        const auto top = frame.project(stalk.top);
+        const auto foot = frame.project(stalk.foot);
+        if (!top || !foot) return;
+        const Color colour = mark != ui::HeightStalkMark::none ? Color(1.0F, 0.35F, 0.9F, 0.9F)
+            : stalk.side == ui::HeightStalkSide::above ? Color(0.3F, 0.9F, 1.0F, 0.9F)
+            : stalk.side == ui::HeightStalkSide::below ? Color(1.0F, 0.6F, 0.15F, 0.9F) : Color(0.7F, 0.7F, 0.7F, 0.35F);
         const Vector2 a((*top)[0], (*top)[1]), b((*foot)[0], (*foot)[1]);
         rendering->canvas_item_add_line(canvas_item, a, b, colour, 1.0F);
         rendering->canvas_item_add_line(canvas_item, b + Vector2(-3.0F, 0.0F), b + Vector2(3.0F, 0.0F), colour, 1.0F);
         rendering->canvas_item_add_line(canvas_item, b + Vector2(0.0F, -3.0F), b + Vector2(0.0F, 3.0F), colour, 1.0F);
         ++stalks;
-        if (kind == ui::HeightStalkSide::on_plane || pixels <= 0 || labels >= ui::height_stalk_max_labels) continue;
+        if (!ui::height_stalk_labelled(stalk.side, mark) || pixels <= 0 || labels >= ui::height_stalk_max_labels) return;
         if (stalk_labels_.size() <= labels) {
             Ref<TextLine> line;
             line.instantiate();
@@ -245,8 +246,30 @@ void WorldUiView::draw_height_stalks(const Frame& frame, const RID canvas_item) 
         }
         const auto& line = stalk_labels_[labels++];
         line->clear();
-        line->add_string(String::utf8(ui::height_stalk_label(z).c_str()), tooltip_font_, pixels);
+        const std::string name = frame.live ? frame.live->unit_type_name(type) : std::string{};
+        line->add_string(String::utf8(ui::height_stalk_label(position[2], entity, name, mark).c_str()), tooltip_font_, pixels);
         line->draw(canvas_item, a + Vector2(4.0F, -static_cast<float>(pixels) - 2.0F), colour);
+    };
+    // A craft row names its craft, not its squadron: the stalk stands at the craft.
+    for (const auto& unit : *frame.units) {
+        if (stalks >= ui::height_stalk_max) return;
+        const bool craft = unit.part != sim::invalid_entity_id;
+        draw(unit.position, craft ? unit.part : unit.entity, craft ? unit.part_type : unit.type, ui::HeightStalkMark::none);
+    }
+    // The unit list holds what the pointer can hit, so it leaves these out. A squadron container never has a model; its craft do.
+    if (!frame.live || !frame.scene) return;
+    const auto& index = frame.live->snapshot_index();
+    const auto& seen = index.visible();
+    const bool all = frame.live->reveal_all() && !frame.live->local_reveal();
+    for (const auto& [entity, pose] : frame.live->unit_frames()) {
+        if (stalks >= ui::height_stalk_max) return;
+        if ((!all && !std::binary_search(seen.begin(), seen.end(), entity)) || frame.live->squadron_members().contains(entity)) continue;
+        const auto ship = frame.live->composed_ship(entity);
+        const auto mark = index.is_script_hidden(entity) ? ui::HeightStalkMark::script_hidden
+            : !ship || !frame.scene->live_ship_drawn(*ship) ? ui::HeightStalkMark::not_drawn : ui::HeightStalkMark::none;
+        if (mark == ui::HeightStalkMark::none) continue;
+        draw({static_cast<float>(pose.position[0]), static_cast<float>(pose.position[1]), static_cast<float>(pose.position[2])},
+             entity, pose.type, mark);
     }
 }
 

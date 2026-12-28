@@ -49,6 +49,40 @@ fs::path default_user_data_dir() {
 #endif
 }
 
+namespace {
+fs::path environment_path(const char* name) {
+#ifdef _WIN32
+    const std::wstring wide = widen_ascii(name);
+    const DWORD size = GetEnvironmentVariableW(wide.c_str(), nullptr, 0);
+    if (size <= 1) return {};
+    std::wstring value(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(wide.c_str(), value.data(), size);
+    value.resize(length < size ? length : 0);
+    return fs::path(value);
+#else
+    const char* value = std::getenv(name);
+    return value == nullptr ? fs::path() : path_from_utf8(value);
+#endif
+}
+} // namespace
+
+#ifdef _WIN32
+fs::path home_folder() { return environment_path("USERPROFILE"); }
+std::string user_name() { return path_to_utf8(environment_path("USERNAME")); }
+fs::path short_form(const fs::path& path) {
+    const DWORD size = GetShortPathNameW(path.c_str(), nullptr, 0);
+    if (size == 0) return {};
+    std::wstring value(size, L'\0');
+    const DWORD length = GetShortPathNameW(path.c_str(), value.data(), size);
+    value.resize(length < size ? length : 0);
+    return fs::path(value);
+}
+#else
+fs::path home_folder() { return environment_path("HOME"); }
+std::string user_name() { return path_to_utf8(environment_path("USER")); }
+fs::path short_form(const fs::path&) { return {}; }
+#endif
+
 fs::path state_file(const fs::path& user_data) {
     return user_data / "launcher" / "launcher.json";
 }

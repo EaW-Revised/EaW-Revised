@@ -3,9 +3,12 @@
 #include "space_populate.hpp"
 
 #include "camera_input.hpp"
+#include "frame_timer.hpp"
+#include "hud_trace.hpp"
 #include "menu_timeline.hpp"
 #include "settings_store.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
@@ -250,7 +253,7 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         unit.type = visible.type;
         const auto pick_shape = pick_shapes_.find(visible.type);
         if (pick_shape != pick_shapes_.end()) {
-            unit.mesh = &pick_shape->second.mesh;
+            unit.mesh = pick_shape->second.mesh.get();
             unit.sphere_radius = pick_shape->second.sphere_radius;
             unit.selectable = pick_shape->second.selectable;
             unit.selection_denied = pick_shape->second.selection_denied;
@@ -343,23 +346,36 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
         // #665 (WSU-11, WSU-12): the collidable meshes projectiles hit (DG-36), in model space
         // before Scale_Factor like the pick box, and the override sphere.
         const units::FootprintTypeSelection selection(*live.tables());
+        std::map<std::vector<std::pair<const void*, const void*>>, std::shared_ptr<ui::PickMesh>> pick_meshes;
         for (const units::UnitType& type : live.tables()->units) {
             if (!selection.keeps(type)) continue;
-            std::vector<std::array<ui::Vec3f, 3>> triangles;
-            // OR-20: include attached hardpoint meshes in the unit pick; only a reticle names
-            // a hardpoint in the order. Mesh contacts always identify the owning unit.
+            // The unit tables hold a shape once for every variant that uses it, so its address names it.
+            std::vector<std::pair<const void*, const void*>> key;
+            std::size_t count = 0;
             for (const units::CollisionMesh& mesh : type.collision_meshes) {
-                for (const auto triangle : mesh.triangles) {
-                    std::array<ui::Vec3f, 3> corners{};
-                    for (std::size_t corner = 0; corner < 3; ++corner) {
-                        corners[corner] = {to_float(triangle[corner].x), to_float(triangle[corner].y),
-                                           to_float(triangle[corner].z)};
+                key.emplace_back(mesh.triangles.vertices().data(), mesh.triangles.indices().data());
+                count += mesh.triangles.size();
+            }
+            auto& pick_mesh = pick_meshes[std::move(key)];
+            if (!pick_mesh) {
+                std::vector<std::array<ui::Vec3f, 3>> triangles;
+                triangles.reserve(count);
+                // OR-20: include attached hardpoint meshes in the unit pick; only a reticle names
+                // a hardpoint in the order. Mesh contacts always identify the owning unit.
+                for (const units::CollisionMesh& mesh : type.collision_meshes) {
+                    for (const auto triangle : mesh.triangles) {
+                        std::array<ui::Vec3f, 3> corners{};
+                        for (std::size_t corner = 0; corner < 3; ++corner) {
+                            corners[corner] = {to_float(triangle[corner].x), to_float(triangle[corner].y),
+                                               to_float(triangle[corner].z)};
+                        }
+                        triangles.push_back(corners);
                     }
-                    triangles.push_back(corners);
                 }
+                pick_mesh = std::make_shared<ui::PickMesh>(ui::make_pick_mesh(std::move(triangles)));
             }
             PickShape shape;
-            shape.mesh = ui::make_pick_mesh(std::move(triangles));
+            shape.mesh = pick_mesh;
             shape.sphere_radius = to_float(type.mouse_collide_sphere_radius.value_or(sim::math::Fixed{}));
             shape.movable = type.movement.max_speed && type.movement.max_speed->raw() > 0;
             shape.selectable = type.selectable;
@@ -379,6 +395,11 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
             pick_shapes_.insert_or_assign(battle::type_id(type.id), std::move(shape));
         }
         pick_shapes_loaded_ = true;
+    }
+    // BVS-03: before the first ticks after the load are read, so their ownership and replacement events reach the groups too.
+    if (saved_groups_ && !live.alive_units().empty()) {
+        selection_.restore_groups(std::move(*saved_groups_));
+        saved_groups_.reset();
     }
     // WNO-23/42, WPR-52: consume reached ownership/replacement events before
     // deriving selection flags from the current frame's units. A pad capture
@@ -416,6 +437,11 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
             own_selection_ = true;
             const auto shape = pick_shapes_.find(unit.part != sim::invalid_entity_id ? unit.part_type : unit.type);
             movable_selection_ = movable_selection_ || (shape != pick_shapes_.end() && shape->second.movable);
+        }
+        // A mod has far more unit types than one battle shows: a mesh gets its boxes when its first unit can be pointed at.
+        if (unit.mesh != nullptr && !unit.mesh->indexed) {
+            const auto shape = pick_shapes_.find(unit.part != sim::invalid_entity_id ? unit.part_type : unit.type);
+            if (shape != pick_shapes_.end() && shape->second.mesh) ui::index_pick_mesh(*shape->second.mesh);
         }
         // WSU-15: box/type selection queries the model origin, not the bounds centre.
         unit.screen = project(unit.position);
@@ -479,6 +505,18 @@ bool BattleInput::gift_click(const sim::SeatId recipient, LiveSessionView& live)
     return issued;
 }
 
+bool BattleInput::beacon_enabled(const LiveSessionView& live) const noexcept {
+    bool available = live.beacon_available() && !live.view_only();
+    if (live.view_only()) {
+        if (const auto hub = net::ActiveMatchChat::current()) {
+            const auto snapshot = hub->snapshot();
+            available = live.spectator_ping_available() && snapshot && snapshot->attached
+                && !snapshot->local_only && snapshot->self_role == net::ChatRole::bystander;
+        }
+    }
+    return beacon_gate_.enabled(available);
+}
+
 bool BattleInput::beacon_click(LiveSessionView& live) {
     if (beacon_gate_.armed) {
         static_cast<void>(beacon_gate_.activate(live.beacon_available()));
@@ -492,7 +530,7 @@ bool BattleInput::beacon_click(LiveSessionView& live) {
     if (auto* orders = live.order_input()) orders->cancel_mode();
     left_.reset();
     ignore_left_release_ = false;
-    static_cast<void>(beacon_gate_.activate(live.beacon_available()));
+    static_cast<void>(beacon_gate_.activate(true));
     note("beacon: pick a position");
     return true;
 }
@@ -565,8 +603,11 @@ void BattleInput::observe_pointer(const Ref<InputEvent>& event) {
 }
 
 void BattleInput::frame(LiveSessionView& live, const BattleScene& population, BattleCamera& space, const bool controls_locked) {
+    SumLapTimer lap(trace_laps_);
     refresh(live, population, space, true);
+    lap.mark(hud_trace::refresh);
     refresh_cards(live);
+    lap.mark(hud_trace::card_model);
     // #848: the frame after a wheel or overview key gesture is sampled once it has drawn (below).
     if (special_target_source_) {
         const auto button = special_weapon_button(live);
@@ -784,9 +825,14 @@ void BattleInput::frame(LiveSessionView& live, const BattleScene& population, Ba
         replay(input, live);
         ++next_scripted_;
     }
+    lap.mark(hud_trace::gestures);
     update_hover();
+    // WSU-65. During a movie shot the world under a resting pointer is not the player's (as in cursor_frame): nothing lights.
+    live.set_hover_highlight(ui::hover_highlight_targets(units_, space.live_camera_movie() ? std::nullopt : hovered_));
+    lap.mark(hud_trace::hover);
     world_ui_->service();  // WU-42: one render service
     draw();
+    lap.mark(hud_trace::world_draw);
     if (overview_sample) {
         overview_samples_.push_back({*overview_sample, space.live_camera_overview(), world_ui_->drawn(),
                                      overview_probe_ ? overview_probe_() : std::string("null")});
@@ -830,7 +876,10 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     }
     if (ability_target_) {
         const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
-        const bool point_target = (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
+        const auto name = ui::ability_name(ability_target_->ability);
+        const bool land_point = name == "PROXIMITY_MINES"
+            || name == "RADIOACTIVE_CONTAMINATE";
+        const bool point_target = land_point || (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK"))
             || kind == sim::tactical::AbilityKind::barrage
             || kind == sim::tactical::AbilityKind::fow_reveal_ping
             || kind == sim::tactical::AbilityKind::weaken_enemy || kind == sim::tactical::AbilityKind::buzz_droids
@@ -839,7 +888,8 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
         input.ability = point_target ? ui::CursorTarget::space_position
             : friendly_target ? ui::CursorTarget::friendly : ui::CursorTarget::enemy;
         // CU-09: an object ability's pointer is valid over a hostile contact that the aimed ability's authored
-        // target filter admits (#7186, WHE-14); the rest of the order admission stays with the simulation.
+        // target filter and target state (nebula, shields, collision) admit, by the order path's own rule (#7186, WHE-14);
+        // range and the source's readiness stay with the simulation.
         const auto hover_target = hovered_ ? (units_[*hovered_].part != sim::invalid_entity_id
             ? units_[*hovered_].part : units_[*hovered_].entity) : sim::invalid_entity_id;
         const auto* hover_instance = friendly_target && hovered_ ? live.snapshot_index().instance(hover_target) : nullptr;
@@ -886,14 +936,23 @@ std::optional<sim::math::Vec3> BattleInput::ability_point(
     const auto x = scene::fixed_from_binary32((*plane)[0]);
     const auto y = scene::fixed_from_binary32((*plane)[1]);
     if (!x || !y) return std::nullopt;
-    const sim::math::Vec3 point{x.value(), y.value(), sim::math::Fixed{}};
+    sim::math::Vec3 point{x.value(), y.value(), sim::math::Fixed{}};
     const auto& frame = live.battle_frame();
     if (!frame.latest) return std::nullopt;
+    const auto name = ui::ability_name(ability_target_->ability);
+    if (name == "PROXIMITY_MINES" || name == "RADIOACTIVE_CONTAMINATE") return point; // The simulation checks each holder's authored range.
     const auto instances = frame.latest->instances();
     const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
     if (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK")) return point; // WLAB-16
     if (kind == sim::tactical::AbilityKind::fow_reveal_ping) return point; // WFP-02: no range or fog admission gate
     if (kind == sim::tactical::AbilityKind::barrage) {
+        // WLAB-35. Land aims at the terrain contact. A marker under the field
+        // can exceed the gun's depression limit or send shots into the near ground.
+        if (live.options().land) {
+            const auto height = scene::fixed_from_binary32((*plane)[2]);
+            if (!height) return std::nullopt;
+            point.z = height.value();
+        }
         // BARR-01, CU-12: logical visibility, independent of the presentation reveal switch.
         if (frame.fog) {
             const auto& rules = frame.fog->rules;

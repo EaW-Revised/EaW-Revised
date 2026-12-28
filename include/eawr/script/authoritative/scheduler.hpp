@@ -86,7 +86,7 @@ struct Handle {
     std::uint32_t kind{};
     std::uint64_t id{}; // full-width host identity; object attachment registries impose their own limits
     std::uint32_t aux{}; // third word: a position wrapper keeps its z here as binary32 bits, a story movement block its
-                         // destination planet (0 for every other kind)
+                         // destination planet and the retreat count it began with (0 for every other kind)
     friend bool operator==(const Handle&, const Handle&) = default;
 };
 
@@ -150,6 +150,7 @@ struct EventKey {
 // Producer systems below 16 belong to the scheduler.
 inline constexpr std::uint32_t producer_script_post = 1;
 inline constexpr std::uint32_t producer_script_timer = 2;
+inline constexpr std::uint32_t producer_script_question = 3; // ScriptScheduler::ask; never pending, never saved
 inline constexpr std::uint32_t first_simulation_producer = 16;
 
 struct ScriptEvent {
@@ -181,7 +182,7 @@ struct ScriptEvent {
     std::string name;
     std::int64_t thread{-1};
     ValueList arguments;              // dispatch
-    std::optional<Value> parameter;   // thread_signal; nullopt is a null parameter
+    std::optional<Value> parameter;   // thread_signal; nullopt is a null parameter. call: host facts, see BindingContext::call_facts
 };
 
 struct Quotas {
@@ -194,8 +195,9 @@ struct Quotas {
     // Logical bytes of Lua objects per instance (docs/lua-sandbox.md).
     std::uint64_t memory_bytes = std::uint64_t{64} << 20;
     // What one instance may stage on the host in one service (docs/lua-sandbox.md, host-side work): commands, posted
-    // events and diagnostics. Exceeding one is the logical-quota fault. Counts, not sizes: the bytes they carry are
-    // charged to the instruction budget. Fixed limits of the host, not saved with the session.
+    // events and diagnostics. Exceeding one is the logical-quota fault, except for diagnostics: the surplus lines are
+    // dropped and the script goes on. Counts, not sizes: the bytes they carry are charged to the instruction budget.
+    // Fixed limits of the host, not saved with the session.
     std::uint32_t staged_commands = 4'096;
     std::uint32_t staged_posts = 4'096;
     std::uint32_t staged_diagnostics = 1'024;
@@ -360,6 +362,9 @@ public:
         (void)name;
         return std::nullopt;
     }
+    // What the engine attached to the running Kind::call event (its `parameter`); null outside such a call. The script never sees
+    // it. The event waits for its service, so a binding can answer for the moment the engine raised it.
+    [[nodiscard]] virtual const Value* call_facts() const noexcept { return nullptr; }
     // Host-side work the binding did beyond the values it takes and returns (a scan of host records), in the same
     // deterministic units as the instruction budget; the budget fault is raised when the binding returns.
     virtual void charge_host_work(std::uint64_t units) noexcept = 0;
@@ -401,6 +406,11 @@ struct ScriptDiagnostic {
     std::uint64_t tick{};
     std::uint64_t instance{};
     std::int64_t thread{-1};
+    // An uncaught Lua error's place (L-16): the logical script and line of the innermost Lua frame, and the frames from there
+    // out, one per line. Empty (line 0) for any other diagnostic. For logs only: never hashed and not in a save.
+    std::string script{};
+    std::uint32_t line{};
+    std::string traceback{};
 };
 
 // Lua instructions one instance executed in one service: its script load.
@@ -425,6 +435,7 @@ struct ServiceReport {
     // rolled-back call or a faulted instance. Outside authoritative state: never saved, hashed or replayed.
     std::vector<ScriptDiagnostic> log;
     std::vector<std::uint64_t> removed_instances;
+    std::vector<std::uint64_t> exited_instances{}; // those of removed_instances that ended by their own exit, not a fault
     std::vector<InstanceLoad> loads; // every serviced instance, ascending ID
     ManagedHandleWork managed_handles{};
     std::vector<Handle> managed_releases{}; // ordered observation, never saved
@@ -432,6 +443,24 @@ struct ServiceReport {
     // Instances (ascending ID) a thread of which ended in an uncaught Lua error during this service, whether or not the
     // instance was retired. A host that ties state to a script thread (story control locks) releases it from here.
     std::vector<std::uint64_t> thread_failures{};
+};
+
+// ScriptScheduler::ask: one call of a global function whose result the host wants.
+struct ScriptQuestion {
+    std::string name;
+    ValueList arguments;
+};
+struct ScriptAnswers {
+    // In question order: the first result when it is nil, a boolean, a number, a string or a handle. Empty for another result, a
+    // function the script does not have, a call that failed, and every question after a fault ended the script.
+    std::vector<std::optional<Value>> values;
+    std::vector<ScriptDiagnostic> diagnostics; // what the script reported on the way, in order
+    // How the service of the questions left the instance. Not `running`: a service would have removed it, by its own exit or by a
+    // fault (the last diagnostic). The rollback brings it back, so only this tells; values given before or after the end stay above.
+    InstanceOutcome outcome{InstanceOutcome::running};
+    // `exited` by a _ScriptExit of the script's own. False when only a binding requested the exit with its report (L-61): the call
+    // that made the report ran on, and so did the ones after it.
+    bool exit_called{};
 };
 
 // Per-service choices of the host. They are inputs of the tick, like its events.
@@ -617,6 +646,11 @@ public:
     // its value when it is nil, a boolean, a number, a string or a handle;
     // nullopt otherwise. Reads only.
     [[nodiscard]] core::Result<std::optional<Value>> read_global(std::uint64_t instance, std::string_view name);
+    // Asks one instance at the tick barrier and puts the script state back (GC clock profile). The events due to it are delivered
+    // first, as its next service would, then the questions run in order; no thread is pumped. Nothing of it remains: commands,
+    // posts, native effects, random draws and changes of the script's own values are dropped, so the state hash, a save and the
+    // next service are what they would have been without the questions. Costs one rollback of the whole scheduler: not for a tick.
+    [[nodiscard]] core::Result<ScriptAnswers> ask(std::uint64_t instance, std::span<const ScriptQuestion> questions);
     // GC object-service tail: after a continuing pump, persist its service stamp and,
     // on the first pump, consume one synchronized draw from that instance.
     [[nodiscard]] core::Result<void> stamp_galactic_object_service(std::uint64_t instance, bool first,
@@ -713,8 +747,12 @@ using GlobalValueInstanceReader = std::function<std::optional<Value>(std::uint64
 inline constexpr std::string_view global_value_command = "foc.global-value";
 [[nodiscard]] core::Result<void> register_shared_global_values(ScriptScheduler&, GlobalValueReader,
     GlobalValueInstanceReader = {});
-// StringCompare(a, b): the case-insensitive string equality of the original (SC-01), for every host that has no
-// scoring-specific one.
+// StringCompare(a, b): the case-insensitive string equality of the original (SC-01, L-58), for every host.
 [[nodiscard]] core::Result<void> register_string_compare(ScriptScheduler&);
+// The two debug sinks the stock library's `ScriptError` needs (GOL-20), bound to one held-message store: `_ScriptMessage`
+// holds the calling instance's last text (never saved or hashed) and `DumpCallStack` answers a string and reports the held
+// text once, as "ScriptError: <text>": to `reported` when given (a host that services no reports), else to the instance's diagnostics.
+struct ScriptErrorSinks { Binding script_message, dump_call_stack; };
+[[nodiscard]] ScriptErrorSinks script_error_sinks(std::function<void(std::string)> reported = {});
 
 } // namespace eawr::script::authoritative

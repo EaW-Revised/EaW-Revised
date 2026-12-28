@@ -239,11 +239,45 @@ void save_log_line_contracts() {
             "release_wait_ms=", "commit_ms=", "total_ms=", "slowest_peer=2", "slowest_proof_ms=4200.0", "frames_out_per_peer=",
             "frames_in=", "publish_ms=1.5", "disk_ms=8.0", "peers=0:drain_ms=1.0:proof_ms=2.0:frames=3"})
         expect(line.find(field) != std::string::npos, std::string("the save line carries ") + field);
+    expect(line.find("write_failed") == std::string::npos, "a written file has no failure field");
+    eawr::platform::SaveWriteTimes failed; failed.publish_us = 1500; failed.disk_us = 8000;
+    failed.failure = "EAWR-SAVE-0101: no \"room\"\nleft"; failed.done = true;
+    const auto broken = eawr::platform::format_save_line(report, &failed);
+    expect(broken.find("publish_ms=none disk_ms=none write_failed=\"EAWR-SAVE-0101: no 'room' left\" peers=") != std::string::npos,
+        "#8806: a file that was not written names its error on the one line and shows no times");
     report.writer = false; report.barrier.agreed = false; report.barrier.refusal = "a roster or timing transition overlaps capture";
     const auto refused = eawr::platform::format_save_line(report, nullptr);
     expect(refused.rfind(std::string(eawr::platform::save_log::refused) + " ", 0) == 0 && refused.find("role=peer") != std::string::npos
         && refused.find("refusal=\"a roster") != std::string::npos && refused.find("publish_ms=none disk_ms=none") != std::string::npos,
         "a refused barrier prints its own code, the refusal reason and no disk fields");
+}
+// #8828 D: the pre-battle autosave window is one pure function of agreed ticks.
+void prebattle_autosave_window_contracts() {
+    namespace pf = eawr::platform;
+    constexpr std::uint64_t window = pf::default_prebattle_autosave_gap_ticks;
+    expect(window == 20ULL * 60ULL * 30ULL, "the default window is 20 minutes of play at the galactic tick rate");
+    expect(pf::prebattle_autosave_due(std::nullopt, 500, window), "the first prompt of a session (or after a load) always saves");
+    expect(!pf::prebattle_autosave_due(100, 100 + window - 1, window), "a prompt inside the window skips the autosave");
+    expect(pf::prebattle_autosave_due(100, 100 + window, window), "a prompt exactly one window after the last save saves again");
+    expect(pf::prebattle_autosave_due(100, 100 + 5 * window, window), "a prompt long after the last save saves");
+    expect(pf::prebattle_autosave_due(100, 101, 0), "window 0 saves before every prompt");
+    // The decision is a function of agreed numbers only: peers that executed the same save requests answer alike, including the
+    // successor writer after a host drop (it holds the same last-save tick as the leaver).
+    std::vector<std::optional<std::uint64_t>> peers(4);   // the last committed save, per peer, as each peer saw it
+    const auto all_equal = [&](const std::uint64_t tick) {
+        const auto first = pf::prebattle_autosave_due(peers.front(), tick, window);
+        for (const auto& last : peers) if (pf::prebattle_autosave_due(last, tick, window) != first) return std::optional<bool>{};
+        return std::optional<bool>{first};
+    };
+    expect(all_equal(300) == std::optional<bool>{true}, "no save yet: every peer saves before the first prompt");
+    for (auto& last : peers) last = 300;                     // the autosave executed on every peer at tick 300
+    expect(all_equal(300 + 6000) == std::optional<bool>{false}, "every peer skips the next prompt inside the window");
+    for (auto& last : peers) last = 20000;                   // a manual save restarts the window on every peer
+    expect(all_equal(300 + window) == std::optional<bool>{false}, "a manual save restarts the window: the old save's expiry no longer saves");
+    expect(all_equal(20000 + window) == std::optional<bool>{true}, "every peer saves again once a window passed since the manual save");
+    const auto line = pf::format_prebattle_skip_line(6300, 300, window);
+    expect(line == std::string(pf::save_log::prebattle_skipped) + " tick=6300 last_save_tick=300 since_ticks=6000 window_ticks=36000",
+        "the skip line carries the registered code and the agreed ticks");
 }
 void resume_metadata_contracts() {
     for (const unsigned workers : {1U, 2U, 4U, 8U}) {
@@ -352,10 +386,13 @@ void mod_description_contracts() {
     auto& section = *std::find_if(corrupt.sections.begin(), corrupt.sections.end(), [](const auto& value) {
         return value.id == static_cast<std::uint16_t>(cp::SectionId::mod_list);
     });
-    section.bytes[0] = 1;
-    const auto old_description = cp::inspect_game_mods(corrupt);
-    expect(!old_description && old_description.error().message.find("mod list version 1, this build needs version 2") != std::string::npos,
-        "old mod description gives a clear version diagnostic");
+    for (const std::uint8_t version : {std::uint8_t{1}, static_cast<std::uint8_t>(mods::kDescriptionVersion + 1)}) {
+        section.bytes[0] = version;
+        const auto other_version = cp::inspect_game_mods(corrupt);
+        expect(!other_version && other_version.error().message.find("mod list version " + std::to_string(version)
+            + ", this build reads versions 2 to 3") != std::string::npos,
+            "a mod description of another version gives a clear version diagnostic");
+    }
     section.bytes[0] = 99;
     expect(!cp::load_game_checkpoint(take(cp::write_checkpoint(corrupt)), ids, options, executor),
         "malformed description is rejected even in a valid container");
@@ -2534,12 +2571,24 @@ void child_casualty_return() {
         return game;
     };
     const eawr::sim::InlineExecutor serial; auto reference = make(); std::vector<std::string> hashes;
-    std::optional<campaign::BattleResult> expected_result;
+    std::optional<campaign::BattleResult> expected_result; std::uint64_t returned = 0;
     while (reference.completed_tick() < 24) {
         const auto tick = take(reference.step(serial)); hashes.push_back(tick.state_hash.get());
-        if (tick.result) expected_result = tick.result;
+        if (tick.result) { expected_result = tick.result; returned = tick.completed_tick; }
     }
     expect(expected_result.has_value(), "reference damaged child returns to its retained galaxy");
+    // GOL-17: this game has no AI, and its galaxy still keeps when the battle began for each side and when it ended.
+    const auto events_of = [](const campaign::GameSession& game) { return *game.galaxy().snapshot()->event_frames(); };
+    const auto expected_events = events_of(reference);
+    expect(expected_events.planets.size() == 1 && expected_events.planets.front().planet == conflict.planet
+        && expected_events.planets.front().space_conflict_end && *expected_events.planets.front().space_conflict_end < returned
+        && *expected_events.planets.front().space_conflict_end + 2 >= returned && !expected_events.planets.front().ground_conflict_end
+        && !expected_events.planets.front().owner_change, "the galaxy keeps the tick the space battle ended");
+    expect(expected_events.players.size() == 2 && expected_events.players[0].space_attacker && !expected_events.players[0].space_defender
+        && expected_events.players[1].space_defender && !expected_events.players[1].space_attacker
+        && expected_events.players[0].space_attacker == expected_events.players[1].space_defender
+        && *expected_events.players[0].space_attacker < *expected_events.planets.front().space_conflict_end,
+        "both sides keep the tick the battle began");
     // GHUD-S61 / WGP-98: the return's casualties are saved scoring deaths, credited to the final blow.
     const auto expected_ledger = reference.galaxy().score_ledger();
     std::uint64_t scored_deaths = 0;
@@ -2574,6 +2623,8 @@ void child_casualty_return() {
                 "post-return galaxy and retained child recording restore canonically");
             expect(reloaded.session.galaxy().score_ledger() == expected_ledger,
                 "a reload after the return restores the scoring ledger from its saved section");
+            expect(events_of(restored.session) == expected_events && events_of(reloaded.session) == expected_events,
+                "the battle's frames survive a save during it and a save after it, on 1/2/4/8 workers");
         }
     }
 }
@@ -2699,6 +2750,7 @@ void child_reinforcement_return() {
         bool operator==(const Placed&) const = default;
     };
     using PlacedList = std::shared_ptr<std::vector<Placed>>;
+    using Spawned = eawr::core::Result<campaign::GameSession::StorySpawn>;
     galactic::PlayerId unplaceable{}; // a player whose reinforcements the galaxy has no object for
     galactic::PlayerId refusing{}; // a player whose reinforcements' placement the galaxy refuses (a type it has no object for)
     galactic::PlayerId failing{}; // a player whose placement takes an identity and then fails (a later step of the placement)
@@ -2712,14 +2764,10 @@ void child_reinforcement_return() {
                 const auto next = world.next_entity_id();
                 expect(bool(world.reserve_native_identity_frontier(next, next + 1)), "the failing placement takes an identity first");
                 eawr::core::Diagnostic failed; failed.code = "EAWR-SIM-0501"; failed.message = "population refresh failed";
-                return eawr::core::Result<eawr::sim::EntityId>::failure(std::move(failed));
+                return Spawned::failure(std::move(failed));
             }
-            if (owner == refusing) {
-                eawr::core::Diagnostic refused; refused.code = "EAWR-SIM-0501";
-                refused.message = "WGS-80 starting placement: native placement original type is unbound";
-                return eawr::core::Result<eawr::sim::EntityId>::failure(std::move(refused));
-            }
-            return eawr::core::Result<eawr::sim::EntityId>::success(owner == unplaceable ? 0 : 900000 + placed->size());
+            if (owner == refusing) return Spawned::success({0, "WGS-80 starting placement: native placement original type is unbound"});
+            return Spawned::success({owner == unplaceable ? 0 : 900000 + placed->size(), {}});
         });
     };
     const auto make = [&](const PlacedList& placed) {
@@ -2762,7 +2810,8 @@ void child_reinforcement_return() {
     std::vector<std::string> warnings;
     while (refused.completed_tick() < 20) for (const auto& line : take(refused.step(serial)).diagnostics)
         if (line.code == "EAWR-RETURN-0001") warnings.push_back(line.message);
-    expect(warnings.size() == 1 && warnings.front().find("for player 3") != std::string::npos,
+    expect(warnings.size() == 1 && warnings.front().find("for player 3") != std::string::npos
+            && warnings.front().find("made no object and gave no reason") != std::string::npos,
         "TL-20: a kept reinforcement the galaxy has no object for leaves with the battle with a warning (a temporary one silently)");
     unplaceable = 0; refusing = 3;
     auto refusing_game = make(std::make_shared<std::vector<Placed>>());
@@ -2786,6 +2835,20 @@ void child_reinforcement_return() {
         if (auto tick = failing_game.step(serial); !tick) failure = tick.error();
     expect(failure && failure->message.find("population refresh failed") != std::string::npos && failing_placed->size() == 3,
         "TL-20: a placement that fails after the galaxy took an identity is a session error, not a battle-only reinforcement");
+    // #9627: a failure after the galaxy changed without taking an identity is one too; the unchanged identity frontier hides nothing.
+    auto changed_game = make(std::make_shared<std::vector<Placed>>());
+    changed_game.set_story_spawner([gone = config.fleets.back().members.back().id](galactic::GalacticSession& world, galactic::PlayerId,
+        galactic::PlanetId, galactic::TypeId, const auto&) {
+        const auto next = world.next_entity_id();
+        expect(bool(world.apply_battle_despawns(std::array{gone})) && world.next_entity_id() == next, "the spawner removes an object and takes no identity");
+        eawr::core::Diagnostic failed; failed.code = "EAWR-SIM-0501"; failed.message = "placement failed after a removal";
+        return Spawned::failure(std::move(failed));
+    });
+    failure.reset();
+    while (!failure && changed_game.completed_tick() < 20)
+        if (auto tick = changed_game.step(serial); !tick) failure = tick.error();
+    expect(failure && failure->message.find("failed after a removal") != std::string::npos,
+        "TL-20: a placement that fails after it changed the galaxy without an identity is a session error");
 }
 eawr::sim::math::Fixed f(std::int64_t value) { return take(eawr::sim::math::Fixed::from_integer(value)); }
 galactic::GalacticSetup tech_setup() {
@@ -2946,6 +3009,31 @@ void debug_console_tech_limit() {
         cp::GameLoadOptions options; options.configure_session = bind;
         auto loaded = take(cp::load_game_checkpoint(saved, identities, options, RestoreExecutor(serial)));
         expect(loaded.session.state_sha256() == game.state_sha256(), "the save at the maximum loads again");
+    }
+}
+
+// #10840: the tech cheat clamps to a campaign's lower maximum (WGEP-42) and does not raise it; live, replay and direct
+// restore agree for every worker count.
+void debug_console_tech_clamp() {
+    auto config = tech_setup();
+    config.player_economy->players.front().maximum_tech = 3;
+    const auto identities = cp::game_identities(config);
+    const auto bind = [](campaign::GameSession& game) { return campaign::bind_debug_console_verbs(game, {}); };
+    auto game = take(campaign::GameSession::create(config)); check(bind(game));
+    check(game.submit({{1, {1}, 1}, galactic::encode_debug_verb(galactic::DebugTechArgs{1, 5})}));
+    const eawr::sim::InlineExecutor serial;
+    for (int i = 0; i < 10; ++i) (void)take(game.step(serial));
+    const auto account = game.galaxy().snapshot()->player_economy()->players.front();
+    expect(account.current_tech == 3 && account.maximum_tech == 3, "WGEP-42 the tech cheat stops at the player's maximum");
+    const auto saved = take(cp::save_game_checkpoint(game, identities));
+    cp::GameLoadOptions options; options.configure_session = bind;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, identities, options, pool));
+        const RestoreExecutor restore_executor(pool);
+        auto direct = take(cp::load_game_checkpoint(saved, identities, options, restore_executor));
+        expect(replayed.session.state_sha256() == game.state_sha256() && direct.session.state_sha256() == game.state_sha256(),
+            "the clamped tech cheat: live, replay and direct restore agree");
     }
 }
 
@@ -3148,7 +3236,7 @@ void offer_pool_recording_contracts() {
     expect(galactic::OfferPool::decode(bytes).has_value(), "an intact pool decodes");
     auto truncated = bytes; truncated.pop_back();
     auto trailing = bytes; trailing.push_back(0);
-    auto outside = bytes; for (std::size_t i = 0; i < 4; ++i) outside[outside.size() - 1 - i] = 0xFF;
+    auto outside = bytes; for (std::size_t i = 0; i < 4; ++i) outside[outside.size() - 5 - i] = 0xFF; // before the empty income table count
     expect(!galactic::OfferPool::decode(truncated) && !galactic::OfferPool::decode(trailing) && !galactic::OfferPool::decode(outside),
         "a truncated pool, trailing bytes and a row index past the rows are refused");
 }
@@ -3173,11 +3261,73 @@ void offer_pool_live_input_contracts() {
     container.sections.push_back(inline_form);
     expect(take(save::decode_input(container)).orders.size() == 1, "the inline live input reads back without any pool");
 }
+// #9463: the income offer basis is stored once too, in the pool; the recording, the income state and the owner hold its index.
+galactic::GalacticSetup income_pool_setup(const std::size_t offers) {
+    auto config = offer_pool_setup(offers, false); auto& income = config.income.emplace();
+    std::vector<galactic::IncomeSetup::OfferBasis> basis;
+    for (const auto& planet : config.production->planets) {
+        income.planets.push_back({planet.planet, false, false, false});
+        for (const auto& offer : planet.offers) basis.push_back({planet.planet, offer.type, offer.price, offer.seconds});
+    }
+    income.offers = std::move(basis);
+    return config;
+}
+void income_pool_contracts() {
+    const eawr::sim::InlineExecutor executor;
+    const std::array<std::size_t, 2> offers{2, 302};
+    std::array<std::array<std::size_t, 3>, 2> sizes{}; std::array<std::size_t, 2> pools{};
+    for (std::size_t variant = 0; variant < 2; ++variant) {
+        const auto config = income_pool_setup(offers[variant]);
+        const auto identities = cp::game_identities(config);
+        auto game = take(campaign::GameSession::create(config));
+        (void)take(game.step(executor));
+        const auto bytes = take(cp::save_game_checkpoint(game, identities));
+        const auto saved = take(cp::parse_checkpoint(bytes));
+        sizes[variant] = {section_of(saved, cp::SectionId::session).bytes.size(), section_of(saved, cp::SectionId::production).bytes.size(),
+            section_of(saved, cp::SectionId::galactic_owner).bytes.size()};
+        const auto& section = section_of(saved, cp::SectionId::offer_pool).bytes; pools[variant] = section.size();
+        const auto pool = galactic::OfferPool::decode(section);
+        expect(pool && pool->income_table_count() == 1 && *pool->income_table(0) == config.income->offers, "the pool holds the one income offer basis");
+        auto restored = take(cp::load_game_checkpoint(bytes, identities, {}, executor));
+        expect(restored.session.state_sha256() == game.state_sha256(), "a save with a pooled income basis restores the same state");
+        expect(take(cp::save_game_checkpoint(restored.session, identities)) == bytes, "a save with a pooled income basis re-saves canonically");
+        const auto& galaxy = restored.session.galaxy();
+        expect(galaxy.snapshot()->income()->inputs.offers == config.income->offers
+            && galaxy.snapshot()->income()->inputs.offers.shares_storage_with(galaxy.setup().income->offers), "the restored setup and live state share the rows");
+    }
+    const auto added = 300 * income_pool_setup(1).production->planets.size() * 32;
+    expect(sizes[0] == sizes[1], "the session, production and owner sections do not grow with the income offer basis");
+    expect(pools[1] >= pools[0] + added && pools[1] < pools[0] + 2 * added, "the pool grows by the income rows once, beside the shared production table");
+    // The recording's two forms, written together: the standalone one keeps the rows, before and after the production table.
+    for (const bool production : {true, false}) {
+        galactic::GalacticReplay replay; replay.setup = income_pool_setup(5);
+        if (!production) replay.setup.production.reset();
+        galactic::OfferPool pool; Bytes standalone;
+        const auto pooled = take(galactic::write_replay(replay, &pool, &standalone)), inline_form = take(galactic::write_replay(replay));
+        expect(standalone == inline_form && pooled.size() < inline_form.size(), "one write gives the inline replay and the smaller pooled form");
+        expect(take(galactic::parse_replay(inline_form)).setup.income == replay.setup.income, "the inline replay reads back without a pool");
+        const auto parsed = take(galactic::parse_replay(pooled, {}, &pool));
+        expect(parsed.setup.income == replay.setup.income && take(galactic::write_replay(parsed, &pool)) == pooled, "the pooled recording reads back with its pool");
+        expect(!galactic::parse_replay(pooled) && !galactic::parse_replay(inline_form, {}, &pool), "each form needs its own reader");
+        // A pool without the income table: the recording names a table it lacks.
+        galactic::OfferPool lacking; galactic::GalacticReplay bare = replay; bare.setup.income.reset();
+        (void)take(galactic::write_replay(bare, &lacking));
+        expect(!galactic::parse_replay(pooled, {}, &lacking), "an income index past the pool is refused");
+        namespace save = eawr::platform::save_detail;
+        save::Input input; input.orders = {{{1}, galactic::ResumeGalaxy{}, 5}};
+        expect(take(save::encode_input(replay.setup, 4, input, &lacking)).version == 3, "a pool that lacks only the income basis keeps the live input inline");
+        auto bytes = pool.encode();
+        expect(galactic::OfferPool::decode(bytes).has_value(), "an intact income pool decodes");
+        auto trailing = bytes; trailing.push_back(0); auto truncated = bytes; truncated.pop_back();
+        expect(!galactic::OfferPool::decode(trailing) && !galactic::OfferPool::decode(truncated), "a damaged income pool is refused");
+    }
+}
 void offer_pool_contracts() {
     offer_pool_recording_contracts();
     offer_pool_live_input_contracts();
     offer_pool_size_contracts();
     offer_pool_live_differs_from_setup();
+    income_pool_contracts();
 }
 
 // WGA-375..384/GFSA-16..18: independent retained mode scalars and exact archive.
@@ -3787,6 +3937,47 @@ void other_build_battle_records(const std::filesystem::path& fixtures) {
             "a changed return state is refused by the recovery");
     }
 }
+// #4476, GHUD-S88: the battle summary keeps what every player salvaged, not only the first human's sum. Two humans on opposing
+// sides each find their own row after a save and a load, on every worker count, and the save round-trips to the same bytes.
+void battle_salvage_roundtrip() {
+    const auto config = setup(true); auto conflict = child(config);
+    conflict.forces.clear(); conflict.tactical.units.clear();
+    for (const auto& fleet : config.fleets) for (const auto& member : fleet.members) {
+        conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = fleet.owner;
+        conflict.tactical.units.push_back(unit);
+    }
+    const auto content = fight_content(conflict); const auto identities = cp::game_identities(config);
+    const auto credits = [](std::int64_t whole) { return eawr::sim::math::Fixed::from_integer(whole).value(); };
+    const std::vector<campaign::ReturnedCredits> salvage{{1, credits(450)}, {2, credits(125)}};
+    const auto kill = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::DamagePayload{credits(1000)}}); };
+    cp::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+    options.content = [content](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
+    std::optional<Bytes> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto game = take(campaign::GameSession::create(config));
+        campaign::GameSession::ConflictLayerServices services;
+        services.script_requirement = campaign::ScriptRequirement::none;
+        services.decorate = [&](const campaign::ConflictRecord&, const tactical::TacticalSession&, campaign::BattleResult& result) {
+            result.bounties = salvage; return eawr::core::Result<void>::success();
+        };
+        check(game.install_conflict_layer(campaign::BattleLayer::space, std::move(services)));
+        check(game.stage_battle(conflict, content, campaign::ScriptRequirement::none));
+        (void)take(game.step(pool));
+        check(game.submit({{2, {1}, 1}, kill(conflict.forces[2].id)})); check(game.submit({{12, {1}, 2}, kill(conflict.forces[3].id)}));
+        while (game.completed_tick() < 24) (void)take(game.step(pool));
+        expect(!game.battle() && game.latest_tactical_result() && game.latest_tactical_result()->bounties == salvage,
+            "the finished battle keeps one salvage row per player");
+        const auto saved = take(cp::save_game_checkpoint(game, identities));
+        if (!reference) reference = saved;
+        expect(saved == *reference, "the salvage rows save to the same bytes on " + std::to_string(workers) + " workers");
+        auto loaded = take(cp::load_game_checkpoint(saved, identities, options, pool));
+        expect(loaded.session.latest_tactical_result() && loaded.session.latest_tactical_result()->bounties == salvage,
+            "both players' salvage comes back from the save");
+        expect(take(cp::save_game_checkpoint(loaded.session, identities)) == saved, "the restored salvage saves to the same bytes");
+    }
+}
 // Only an admission (the pending battle prompt) holds the older setup: no history entry, no latest summary.
 void other_build_pending_record(const std::filesystem::path& fixtures) {
     const auto old_v6 = read_fixture(fixtures / "older-build-campaign-setup-v6.replay");
@@ -3860,8 +4051,8 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_console_tech_limit(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
-        admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
+        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); prebattle_autosave_window_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_console_tech_limit(); debug_console_tech_clamp(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
+        admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); battle_salvage_roundtrip(); observer_load_clock(); child_return_and_future_input();
         scripted_child_barriers(); child_casualty_return(); child_despawn_return(true); child_despawn_return(false); child_reinforcement_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");
         corpus(argv[1]);

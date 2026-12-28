@@ -23,6 +23,7 @@ struct Access {
     using State = TacticalSession::Impl;
     static State& state_for_testing(TacticalSession& session) { return *session.impl_; }
     using CommandSource = State::CommandSource;
+    using LastingModifier = State::LastingModifier;
     using ConcentrateEffect = State::ConcentrateEffect;
     using PendingBlastDamage = State::PendingBlastDamage;
     using FreeGarrisonState = State::FreeGarrisonState;
@@ -54,8 +55,22 @@ struct Access {
         state.current_snapshot = std::move(snapshot);
     }
 
+    // The wire form of a map from ID to link.
+    template <class A, class T> static void links(A& a, T& v) {
+        if constexpr (A::reading) {
+            std::map<EntityId, TreeLink> rows;
+            a(rows);
+            v = {};
+            for (const auto& [id, link] : rows) v.insert_or_assign(id, link);
+        } else {
+            a(static_cast<std::uint64_t>(v.size()));
+            for (const auto& entry : v) a(entry.id, entry.link);
+        }
+    }
     template <class A, class T> static void tree(A& a, T& v) {
-        a(v.nodes_, v.links_, v.moved_, v.last_service_frame_, v.need_rebuild_);
+        a(v.nodes_);
+        links(a, v.links_);
+        a(v.moved_, v.last_service_frame_, v.need_rebuild_);
         if constexpr (A::reading) {
             if (v.nodes_.empty() || v.nodes_[0].parent != -1) throw Invalid("collection tree has no root");
             std::set<EntityId> found;
@@ -78,9 +93,9 @@ struct Access {
                     if (depth[i] > 17U) throw Invalid("collection tree exceeds CO-09 split depth");
                 }
                 for (const auto id : node.links) {
-                    const auto link = v.links_.find(id);
-                    if (id == invalid_entity_id || !found.insert(id).second || link == v.links_.end()
-                        || link->second.node != static_cast<std::int32_t>(i)) throw Invalid("collection tree link disagrees with node");
+                    const auto* link = v.links_.find(id);
+                    if (id == invalid_entity_id || !found.insert(id).second || link == nullptr
+                        || link->node != static_cast<std::int32_t>(i)) throw Invalid("collection tree link disagrees with node");
                 }
             }
             if (found.size() != v.links_.size()) throw Invalid("collection tree has detached links");
@@ -93,10 +108,8 @@ struct Access {
             std::map<EntityId, PlayerId> owners;
             for (const auto& [owner, tree] : v.trees_) {
                 if (!tree) throw Invalid("missing collection tree");
-                for (const auto& [id, link] : tree->links_) {
-                    static_cast<void>(link);
-                    if (!owners.emplace(id, owner).second) throw Invalid("duplicate collection owner");
-                }
+                for (const auto& entry : tree->links_)
+                    if (!owners.emplace(entry.id, owner).second) throw Invalid("duplicate collection owner");
             }
             if (owners != *v.owners_) throw Invalid("collection owner index disagrees with trees");
         }
@@ -149,6 +162,8 @@ struct Access {
         else if constexpr (A::reading) v.pending_creations.clear();
         if (a.departures) a(v.departures);
         else if constexpr (A::reading) v.departures.clear();
+        if (a.sensor_jams) a(v.sensor_jams);
+        else if constexpr (A::reading) v.sensor_jams.clear();
         // WBR-01: retain the exact pre-refresh cache too, including a checkpoint
         // between a staged source event and the next fog service. Ordinary stock
         // closures without player reveal profiles gain no checkpoint fields.
@@ -156,6 +171,7 @@ struct Access {
             a(v.command_ledger.battlefield_defence, v.command_ledger.reveal_multipliers, v.last_fog_multipliers);
         if (v.tracks_player_effects())
             a(v.command_ledger.stealth_categories, v.command_ledger.capture_adjustments, v.command_ledger.special_weapon_players);
+        if (v.keeps_lasting_modifiers()) a(v.command_ledger.lasting); // WBR-04
         // TSW-02: the super weapon records ride the state only when the battle has a TSW setup, so a battle without one
         // saves the bytes it always did.
         if (v.setup.tsw) {
@@ -184,7 +200,7 @@ struct Access {
                 }
                 for (std::size_t index = 0; index < world.deferred.size(); ++index) {
                     const auto& test = world.deferred[index];
-                    if (test.kind < TswDeferredKind::unit || test.kind > TswDeferredKind::station || test.unit == invalid_entity_id)
+                    if (test.kind < TswDeferredKind::unit || test.kind > TswDeferredKind::obliteration || test.unit == invalid_entity_id)
                         throw Invalid("invalid deferred victory test");
                     // One unit entry per owner (the writer never records a second one).
                     if (test.kind == TswDeferredKind::unit)
@@ -203,7 +219,7 @@ struct Access {
                 if (world.victory_waits == 0 && !world.deferred.empty()) throw Invalid("invalid story battle state");
                 for (std::size_t index = 0; index < world.deferred.size(); ++index) {
                     const auto& test = world.deferred[index];
-                    if (test.kind < TswDeferredKind::unit || test.kind > TswDeferredKind::station || test.unit == invalid_entity_id)
+                    if (test.kind < TswDeferredKind::unit || test.kind > TswDeferredKind::obliteration || test.unit == invalid_entity_id)
                         throw Invalid("invalid held story victory test");
                     if (test.kind == TswDeferredKind::unit)
                         for (std::size_t earlier = 0; earlier < index; ++earlier)

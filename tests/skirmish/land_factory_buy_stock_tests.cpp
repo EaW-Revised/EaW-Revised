@@ -17,7 +17,9 @@
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
+#include "eawr/sim/tactical/land_placement.hpp"
 #include "eawr/sim/tactical/session.hpp"
+#include "eawr/sim/tactical/space.hpp"
 #include "eawr/scene/scene.hpp"
 #include "../support/check.hpp"
 #include "../support/env.hpp"
@@ -548,7 +550,205 @@ void stock_research(const Prepared& prepared, const auto& drop_points) {
     expect(menu && !menu->find(veers), "heroes-off still removes the command center's Veers option");
 }
 
-int installed() {
+// LC-43: the test's own oriented box, in floating point, apart from the session's fixed-point one.
+struct PlainBox { double x{}, y{}, cosine{1}, sine{}, half_x{}, half_y{}; };
+double plain(const sim::math::Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale); }
+// How deep two boxes meet along their shallowest axis; negative when they lie apart.
+double box_depth(const PlainBox& a, const PlainBox& b) {
+    double depth = 1e18;
+    for (const auto& [x, y] : {std::pair{a.cosine, a.sine}, std::pair{-a.sine, a.cosine}, std::pair{b.cosine, b.sine}, std::pair{-b.sine, b.cosine}}) {
+        double reach = -std::abs((b.x - a.x) * x + (b.y - a.y) * y);
+        for (const auto* box : {&a, &b})
+            reach += box->half_x * std::abs(box->cosine * x + box->sine * y) + box->half_y * std::abs(box->cosine * y - box->sine * x);
+        depth = std::min(depth, reach);
+    }
+    return depth;
+}
+
+// #10879, LC-42..44: the Rebel artillery company (two MPTLs, two spotters), bought and dropped on stock ground. A player drops it
+// anywhere inside an allied point's ring unless a slot lies in fog, meets the hard box of a unit or object, lies in an enemy's
+// prevention radius or leaves the map. Tight ground around a launcher is no reason to refuse. The map's neutral points start as the
+// Rebel player's, as after a capture. Returns whether the map had tight spots.
+bool stock_artillery_drop(const Prepared& prepared) {
+    constexpr PlayerId rebel = 2;
+    auto fixture = prepared.fixture;
+    fixture.match->credits = whole(15000);
+    fixture.match->free_starting_units = true;
+    fixture.match->start_tech = 1;
+    fixture.match->max_tech = 3;
+    const auto gates = take(skirmish::authored_land_content_inputs(prepared.tables));
+    auto land = take(skirmish::build_land_start(fixture, prepared.inputs, gates));
+    const auto& rules = land.content.land.reinforcement;
+    for (auto& unit : land.start.setup.units)
+        if (unit.owner == land.content.economy.pads.neutral && rules.point(unit.type_id)) unit.owner = rebel;
+    const auto producer = [&](const char* name) {
+        for (const auto& unit : land.start.setup.units)
+            if (unit.owner == rebel && unit.type_id == skirmish::type_id(name)) return unit.entity_id;
+        throw std::runtime_error(std::string("missing prebuilt producer ") + name);
+    };
+    const auto artillery = skirmish::type_id("Rebel_Artillery_Brigade");
+    const auto& companies = land.content.land.companies;
+    const auto binding = std::find_if(companies.begin(), companies.end(), [&](const auto& row) { return row.type == artillery; });
+    if (binding == companies.end()) throw std::runtime_error("the stock artillery company is not bound");
+    std::multiset<TypeId> expected;
+    for (const auto& member : binding->members) expected.insert(member.type);
+    expect(expected == std::multiset<TypeId>{skirmish::type_id("MPTL"), skirmish::type_id("MPTL"), skirmish::type_id("MPTL_Spotter"),
+        skirmish::type_id("MPTL_Spotter")}, "the stock artillery company holds two launchers and two spotters");
+
+    // The player's own route: technology two, then the company at the heavy factory.
+    const sim::InlineExecutor serial;
+    auto world = take(TacticalSession::create(land.start.setup, land.content));
+    const auto center = producer("Rebel_Command_Center"), factory = producer("R_Ground_Heavy_Vehicle_Factory");
+    must(world.submit({{0, rebel, 1}, {center}, BuyPayload{skirmish::type_id("RC_Level_Two_Tech_Upgrade")}}));
+    while (!world.build_allowed(rebel, factory, artillery) && world.completed_tick() < 3000) take(world.step(serial));
+    must(world.submit({{world.completed_tick(), rebel, 2}, {factory}, BuyPayload{artillery}}));
+    const auto deadline = world.completed_tick() + 1200;
+    while (ledger_of(world, rebel)->pool.empty() && world.completed_tick() < deadline) take(world.step(serial));
+    expect(ledger_of(world, rebel)->pool == std::vector<TypeId>{artillery}, "the bought artillery company waits in the pool");
+    if (ledger_of(world, rebel)->pool.empty()) return false;
+
+    const auto yaw = land.content.economy.player(rebel)->reinforcement_yaw;
+    const auto& grid = *world.land_occupancy();
+    const auto& terrain = grid.terrain();
+    const auto members = world.land_movement()->members();
+    const auto units = world.units();
+    const auto& players = land.start.setup.players;
+    const auto seat = static_cast<std::size_t>(std::find_if(players.begin(), players.end(),
+        [&](const auto& row) { return row.player_id == rebel; }) - players.begin());
+    // The test this replaced: a clear square around each member as wide as a padded move destination, and clear circles.
+    const auto roomy = [&](const std::vector<LandSpawnSlot>& slots) {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            LandPlacementQuery query;
+            query.mask = terrain.movement_mask(binding->company.members[i].movement_class).value();
+            query.from = query.desired = slots[i].position; query.radius = binding->members[i].locomotion.radius;
+            query.formation_spacing = binding->formation_spacing;
+            if (land_find_open_position(grid, query).status != LandPlacementStatus::exact) return false;
+            for (const auto& member : members)
+                if (std::hypot(plain(member.position.x) - plain(query.desired.x), plain(member.position.y) - plain(query.desired.y))
+                    < plain(member.profile.radius) + plain(query.radius)) return false;
+        }
+        return true;
+    };
+    // Why the original refuses the drop: a reason, "" for none, or "edge" for boxes that touch within a hundredth.
+    const auto refusal = [&](const sim::math::Vec3& site, const std::vector<LandSpawnSlot>& slots) -> std::string {
+        bool edge = false;
+        const auto pitch = plain(terrain.spacing());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto& at = slots[i].position;
+            const auto column = land_cell_of(at.x, terrain.spacing(), terrain.width()), row = land_cell_of(at.y, terrain.spacing(), terrain.height());
+            if (!column || !row || !terrain.playable_centre(at.x, at.y).value_or(true)) return "off the map";
+            const sim::math::Vec3 ground{at.x, at.y, terrain.height_at(at.x, at.y).value_or(sim::math::Fixed{})};
+            if (world.fog_cells() && !world.fog_cells()->revealed(seat, ground)) return "fog";
+            for (const auto& unit : units) {
+                const auto* prevention = rules.prevention(unit.type_id);
+                if (prevention && prevention->radius.raw() > 0 && unit.owner != rebel
+                    && strictly_within_range(unit.position, ground, prevention->radius, RangeMetric::planar)) return "enemy prevention";
+            }
+            const auto& body = binding->members[i];
+            const bool complete = body.hard_x.raw() > 0 && body.hard_y.raw() > 0;
+            PlainBox box{plain(at.x), plain(at.y), 1, 0, plain(complete ? body.hard_x : body.locomotion.radius),
+                plain(complete ? body.hard_y : body.locomotion.radius)};
+            const auto dx = box.x - plain(site.x), dy = box.y - plain(site.y), length = std::hypot(dx, dy);
+            if (length > 0) { box.cosine = dx / length; box.sine = dy / length; }
+            for (const auto& member : members) {
+                const bool sized = member.hard_x.raw() > 0 && member.hard_y.raw() > 0;
+                const auto turn = plain(member.hull_facing()) * 6.283185307179586;
+                const auto depth = box_depth(box, {plain(member.position.x), plain(member.position.y), std::cos(turn), std::sin(turn),
+                    plain(sized ? member.hard_x : member.profile.radius), plain(sized ? member.hard_y : member.profile.radius)});
+                if (depth > 0.01) return "unit";
+                edge |= depth > -0.01;
+            }
+            const auto mask = terrain.movement_mask(binding->company.members[i].movement_class).value();
+            for (const auto& object : grid.occupations())
+                for (const auto& [bits, cells] : {std::pair{object.primary_passability, &object.primary_cells},
+                         std::pair{object.secondary_passability, &object.secondary_cells}}) {
+                    if ((bits & mask) == bits) continue;
+                    for (const auto cell : *cells) {
+                        const auto x = plain(land_cell_centre(cell % terrain.width(), terrain.spacing()));
+                        const auto y = plain(land_cell_centre(cell / terrain.width(), terrain.spacing()));
+                        if (std::abs(x - box.x) + std::abs(y - box.y) > 2 * (box.half_x + box.half_y + pitch)) continue;
+                        const auto depth = box_depth(box, {x, y, 1, 0, pitch / 2, pitch / 2});
+                        if (depth > 0.01) return "object";
+                        edge |= depth > -0.01;
+                    }
+                }
+        }
+        return edge ? "edge" : "";
+    };
+    std::vector<sim::math::Vec3> open, tight;
+    std::map<std::string, std::size_t> refused;
+    std::size_t rings = 0, covered = 0, unexplained = 0, wrongly = 0;
+    for (const auto& unit : units) {
+        const auto* point = rules.point(unit.type_id);
+        if (unit.owner != rebel || !point || point->enabling_radius.raw() <= 0) continue;
+        ++rings;
+        const auto reach = point->enabling_radius.raw() / sim::math::Fixed::scale;
+        for (auto dy = -reach; dy <= reach; dy += 25) for (auto dx = -reach; dx <= reach; dx += 25) {
+            const sim::math::Vec3 site{sim::math::Fixed::from_raw(unit.position.x.raw() + whole(dx).raw()),
+                sim::math::Fixed::from_raw(unit.position.y.raw() + whole(dy).raw()), {}};
+            const auto slots = take(land_company_placement_slots(*binding, {site.x, site.y}, yaw));
+            if (!std::all_of(slots.begin(), slots.end(), [&](const auto& slot) {
+                return within_range(unit.position, {slot.position.x, slot.position.y, {}}, point->enabling_radius, RangeMetric::planar);
+            })) continue;
+            ++covered;
+            const auto why = refusal(site, slots);
+            if (take(world.reinforcement_point(rebel, artillery, site))) {
+                (roomy(slots) ? open : tight).push_back(site);
+                wrongly += !why.empty() && why != "edge";
+            } else {
+                ++refused[why.empty() ? "no reason" : why];
+                unexplained += why.empty();
+            }
+        }
+    }
+    std::cout << "artillery drop spots: " << rings << " rings, " << covered << " inside a ring, " << open.size() << " on open ground, "
+        << tight.size() << " only on tight ground; refused";
+    for (const auto& [why, count] : refused) std::cout << ", " << why << ' ' << count;
+    std::cout << "; wrongly accepted " << wrongly << '\n';
+    expect(!open.empty(), "the artillery company may be dropped on open ground inside the ring");
+    expect(unexplained == 0, "every refused artillery drop has one of the original's reasons");
+    expect(wrongly == 0, "no artillery drop is accepted that the original refuses");
+
+    // Land the same purchase on spots spread over both lists. Each must deliver the whole company on ground it can stand on.
+    const auto ids = checkpoint::tactical_identities(land.start.setup.content_identity);
+    const auto saved = take(checkpoint::save_tactical_checkpoint(world, world.pending_commands(),
+        checkpoint::default_seats(land.start.setup), ids));
+    std::set<sim::EntityId> before;
+    for (const auto& member : world.land_movement()->members()) before.insert(member.object);
+    std::vector<sim::math::Vec3> sites;
+    for (const auto* list : {&open, &tight})
+        for (std::size_t k = 0; k < 4 && k < list->size(); ++k) sites.push_back((*list)[k * list->size() / std::min<std::size_t>(4, list->size())]);
+    for (const auto& site : sites) {
+        auto game = take(checkpoint::load_tactical_checkpoint(saved, ids,
+            [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, land.content); }, serial)).session;
+        must(game.submit({{game.completed_tick(), rebel, 3}, {}, ReinforcePayload{artillery, site}}));
+        take(game.step(serial));
+        const auto name = std::to_string(site.x.raw() / sim::math::Fixed::scale) + "," + std::to_string(site.y.raw() / sim::math::Fixed::scale);
+        expect(game.land_landings().size() == 1 && ledger_of(game, rebel)->pool.empty(), "the order lands the artillery company at " + name);
+        // Taken as each member appears: what happens to it on the ground afterwards is not the drop's.
+        std::size_t unloads = 0;
+        std::multiset<TypeId> landed;
+        auto seen = before;
+        for (int tick = 0; tick < 900 && !game.land_landings().empty(); ++tick) {
+            const auto step = take(game.step(serial));
+            for (const auto& event : step.snapshot->events()) unloads += event.kind == EventKind::reinforcement_unloaded && event.player == rebel;
+            for (const auto& member : game.land_movement()->members()) {
+                if (!seen.insert(member.object).second) continue;
+                const auto unit = game.unit_state(member.object);
+                if (!unit || unit->owner != rebel) continue;
+                landed.insert(unit->type_id);
+                const auto column = land_cell_of(member.position.x, terrain.spacing(), terrain.width());
+                const auto row = land_cell_of(member.position.y, terrain.spacing(), terrain.height());
+                expect(column && row && grid.admits(*column, *row, member.mask), "each landed artillery member stands on passable ground at " + name);
+            }
+        }
+        expect(unloads == 1 && landed == expected && ledger_of(game, rebel)->pool.empty(),
+            "both launchers and both spotters land at " + name);
+    }
+    return !tight.empty();
+}
+
+int installed(const bool artillery_only) {
     const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
     if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
     std::vector<vfs::MountSpec> mounts;
@@ -604,10 +804,31 @@ int installed() {
     const auto naboo = [](const std::string& path) { return core::to_lower(path).find("naboo") != std::string::npos; };
     std::vector<const skirmish::SetupMap*> candidates;
     for (const auto& map : maps) {
-        if (!map.unavailable.empty() || map.metadata.capacity != 2 || map.teams.size() < 2) continue;
+        if (!map.unavailable.empty() || map.metadata.capacity != 2U || map.teams.size() < 2) continue;
         candidates.push_back(&map);
     }
     std::stable_partition(candidates.begin(), candidates.end(), [&](const auto* map) { return naboo(map->path); });
+    if (artillery_only) {
+        // Naboo first. A map whose rings hold open ground only says nothing about tight spots, so look at up to six maps.
+        bool tight = false;
+        std::size_t looked = 0;
+        for (const auto* map : candidates) {
+            if (tight || looked == 6) break;
+            const auto attempt = prepare(map->path);
+            if (!attempt) continue;
+            const auto starts = [&](const std::string_view name) {
+                return std::any_of(attempt->land.start.units.begin(), attempt->land.start.units.end(),
+                    [&](const auto& unit) { return unit.state.owner == 2 && core::iequals(unit.type, name); });
+            };
+            if (!starts("Rebel_Command_Center") || !starts("R_Ground_Heavy_Vehicle_Factory")) continue;
+            ++looked;
+            std::cout << "artillery map " << map->path << '\n';
+            tight = stock_artillery_drop(*attempt);
+        }
+        expect(looked > 0, "a stock two-player land map starts the Rebels with a command center and a heavy factory");
+        expect(tight, "a stock map accepts the artillery company on tight ground");
+        return checks.finish();
+    }
     std::unique_ptr<Prepared> prepared;
     const skirmish::SetupMap* chosen = nullptr;
     sim::EntityId factory = 0;
@@ -751,8 +972,30 @@ int installed() {
         auto models = prepared->tables;
         skirmish::merge_land_pad_types(models, prepared->inputs.pad_tables);
         skirmish::merge_land_console_types(models, extra);
+        // WPR-51, WHE-11/13/14/53: a held bonus reaches every allied unit of its category, also one created later, whatever
+        // created it. So recharge research may gain types only the console places; nothing else in the list may change.
+        std::set<TypeId> console_types;
+        for (const auto& row : extra.land_companies) {
+            console_types.insert(skirmish::type_id(row.id));
+            for (const auto& member : row.members) {
+                console_types.insert(skirmish::type_id(member.type));
+                console_types.insert(skirmish::type_id(member.body_type()));
+            }
+        }
+        auto console_upgrades = expanded.content.economy.upgrades;
+        const auto& ordinary_upgrades = ordinary.content.economy.upgrades;
+        std::size_t console_recipients = 0;
+        for (std::size_t i = 0; i < console_upgrades.size() && i < ordinary_upgrades.size(); ++i)
+            for (std::size_t slot = 0; slot < console_upgrades[i].bonuses.size() && slot < ordinary_upgrades[i].bonuses.size(); ++slot) {
+                if (!console_upgrades[i].bonuses[slot].ability_recharge.raw()) continue;
+                const auto& known = ordinary_upgrades[i].bonuses[slot].applicable;
+                console_recipients += std::erase_if(console_upgrades[i].bonuses[slot].applicable, [&](const TypeId type) {
+                    return console_types.contains(type) && !std::binary_search(known.begin(), known.end(), type);
+                });
+            }
+        expect(console_recipients > 0, "recharge research also reaches matching types only the console can place");
         expect(expanded.content.economy.menus == ordinary.content.economy.menus
-            && expanded.content.economy.upgrades == ordinary.content.economy.upgrades
+            && console_upgrades == ordinary_upgrades
             && expanded.start.setup.units == ordinary.start.setup.units
             && expanded.start.setup.content_identity != ordinary.start.setup.content_identity,
             "additional mounted content has its own identity without new purchases or start objects");
@@ -854,11 +1097,11 @@ int installed() {
             for (const auto& pad : expanded.start.setup.units) {
                 if (paid || pad.owner != 1 || !sites.pads().contains(pad.entity_id) || sites.pads().at(pad.entity_id).constructed)
                     continue;
-                const auto* menu = pad_rules.menu(pad.type_id, skirmish::faction_id(local.slots.front().faction));
-                if (!menu) continue;
-                for (const auto& option : menu->options) {
+                const auto* pad_menu = pad_rules.menu(pad.type_id, skirmish::faction_id(local.slots.front().faction));
+                if (!pad_menu) continue;
+                for (const auto& pad_option : pad_menu->options) {
                     auto probe = take(TacticalSession::create(expanded.start.setup, expanded.content));
-                    must(probe.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{option.type}}));
+                    must(probe.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{pad_option.type}}));
                     take(probe.step(serial));
                     const auto started = probe.pads().at(pad.entity_id).under_construction;
                     if (!started) continue;
@@ -872,7 +1115,7 @@ int installed() {
                         footprints.insert(at, {type, sim::math::Fixed::from_raw(10 * sim::math::Fixed::scale),
                             sim::math::Fixed::from_raw(10 * sim::math::Fixed::scale), units::LandCollisionGroup::high_obstacle});
                     auto game = take(TacticalSession::create(expanded.start.setup, content));
-                    must(game.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{option.type}}));
+                    must(game.submit({{0, 1, 1}, {pad.entity_id}, PadBuildPayload{pad_option.type}}));
                     take(game.step(serial));
                     take(game.step(serial));
                     const auto site = game.pads().at(pad.entity_id).under_construction;
@@ -1198,12 +1441,12 @@ int installed() {
             const auto roster_after = live->land_roster();
             const auto motion = live->land_motion();
             std::set<sim::EntityId> known;
-            for (const auto& [member, root] : roster_before) known.insert(member);
+            for (const auto& [member, squad_root] : roster_before) known.insert(member);
             std::size_t landed_members = 0, with_squad = 0;
-            for (const auto& [member, root] : roster_after) {
+            for (const auto& [member, squad_root] : roster_after) {
                 if (known.contains(member)) continue;
                 ++landed_members;
-                if (root != 0 && root != member) ++with_squad;
+                if (squad_root != 0 && squad_root != member) ++with_squad;
             }
             std::cout << "land roster " << roster_before.size() << " -> " << roster_after.size() << ", landed members " << landed_members
                 << ", with a squad root " << with_squad << '\n';
@@ -1335,7 +1578,8 @@ int installed() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
+        if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed(false);
+        if (argc == 2 && std::string_view(argv[1]) == "--artillery") return installed(true);
         std::cout << "SKIPPED: the stock land factory buy test needs --installed\n";
         return 77;
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

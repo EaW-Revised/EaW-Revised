@@ -12,6 +12,10 @@ Separate is the only render-thread mode (`rendering/driver/threads/thread_model=
 |---|---|
 | `EAWR-RENDER-0010` | the removed Safe render-thread request was ignored (the line says when the engine flag was involved) |
 
+## Missing base textures
+
+A unit, prop or structure surface whose named base texture is absent or unreadable draws our own magenta and dark purple squares and logs the name once (`apps/viewer/src/missing_texture.hpp`, owner decision 2026-11-23) (legacy EAWR-2614). A surface that names no texture keeps a neutral grey texel. Other texture slots (normal, gloss, distortion) keep their neutral fallbacks, and the stock cloak keeps its black distortion texel until its look is compared with the original (WST-12, EST-16).
+
 ## Colour policy
 
 The viewer renders with Forward+ (Vulkan by default, D3D12 as Godot's automatic
@@ -19,15 +23,28 @@ fallback). Retail Direct3D 9 works in gamma space: it samples texels without
 sRGB decode, computes on the stored 8-bit values and blends them in the
 backbuffer. The viewer keeps those stored-value semantics:
 - Shaders declare no `source_color` hint, so samplers return stored texels and
-  colour uniforms are not converted. `ALBEDO` is the stored value. Adapters with
-  a linear material equation (MeshGloss, the fixed-function mesh, RSKIN, tree and
-  grass adapters) decode their texels, compute, and encode the result themselves.
+  colour uniforms are not converted. `ALBEDO` is the stored value.
+- The lit adapters multiply twice the light with the stored texel, as the
+  original's effects do ([MGL-01 to MGL-07](behaviour/meshgloss-programmable.md)).
+  None of them decodes to linear colour. `MeshGloss` and `RSkinGlossColorize`
+  were measured against the original; the others were read from the installed
+  effect files.
 - One compositor pass after the transparent pass
   (`src/presentation/godot/stored_output.hpp`) clamps the colour buffer to
   [0, 1], as the 8-bit backbuffer saturates, and decodes it once. With MSAA it
   clamps each sample before averaging them (see [render profiles](#render-profiles)).
   The linear tonemapper at exposure 1 / white 1 then encodes the value back, so
-  the output pixel is the stored value.
+  the output pixel is the stored value. The driver can refuse a buffer,
+  a pipeline or a uniform set while the window changes size. The pass then sits
+  out that frame and looks again at the next one, never for the rest of the
+  battle (`src/presentation/godot/picture_gate.hpp`): without it the scene would
+  be encoded twice, far too bright, so such a frame stays dark (for at most five
+  seconds). Bloom runs only on a picture decoded in the same frame. A view that is
+  drawn once and kept (a galaxy layer, the sky picture for reflections) is drawn
+  again when that frame could not be decoded (`picture_marks.hpp`).
+  The engine makes the buffers only for a new size. If they are missing half a
+  second after the last size change, the viewer asks for them again, five times
+  with growing pauses (`apps/viewer/src/picture_retry.hpp`).
 - The environment enables no glow, adjustments, auto-exposure or debanding. Its
   clear colour is encoded once more, because the pass decodes it too. Retail
   bloom is a second pass after the decode ([bloom](#bloom)), not Godot's glow.
@@ -191,8 +208,9 @@ as well. This guard is a precaution, not a guarantee that a scene's textures, me
   filtering. Retail TerrainRenderBump samples linear, so the retail profile
   turns anisotropy off (Godot's project default was 4x). That changed land
   captures once: the Naboo tactical view moved by a mean of 3.5 levels, with
-  softer distant terrain. Unit, sky and foliage adapters keep their retail
-  sampler hints in both profiles, so 16x reaches the terrain only.
+  softer distant terrain. Unit and foliage adapters keep linear hints in both
+  profiles. The space backdrop follows the mounted effect's own declaration
+  ([texture-mip-upload.md](behaviour/texture-mip-upload.md), MT-07 and MT-09).
 - **MSAA and stored values.** Each MSAA sample stands for one sample of the
   retail 8-bit backbuffer, which saturates before the resolve. Godot resolves
   the unclamped half-float samples before the post-transparent callback, which
@@ -234,8 +252,12 @@ taps 0.0015 UV apart and multiplies the gamma backbuffer by
 lerp(colour, 1, lit) (`DESTBLEND=SRCCOLOR`), a multiply of stored values.
 
 The viewer draws Godot's directional shadow map instead:
-- **Casters.** Casters are the visible meshes. Terrain surfaces receive shadows
-  but never cast them, as in retail; grass, water and sky domes do not cast
+- **Casters.** Only a model that carries a shadow mesh (`MeshShadowVolume.fx` or
+  `RSkinShadowVolume.fx`, not hidden by the file) casts, as in retail: props, trees,
+  buildings, units and hardpoint models alike. Its visible meshes are drawn into the shadow map, not
+  the shadow mesh. A model without one casts nothing; the report lists such scenery
+  models under `lighting.shadows.models_without_shadow_mesh`. Terrain surfaces receive shadows
+  but never cast them, as in retail; water and sky domes do not cast
   either.
 - **Stable cascades.** Godot 4.7.2 already fits each directional split
   to its frustum's bounding sphere and snaps the light-space bounds to texels
@@ -280,7 +302,8 @@ The viewer draws Godot's directional shadow map instead:
   Without `--eawr-environment map` the alo-viewer default environment gives
   0.5 grey. Under the stored-value mode the floor multiplies stored values like
   the retail blend; the Compatibility fallback multiplies linear values.
-  `--eawr-environment-record` picks the record; the default is record 0.
+  `--eawr-environment-record` picks the record; the default is record 0, and the
+  battle's own draw in a land battle started from the menus (R-SEL-13).
 
 The floor space was decided against the owner's retail screenshot of FoC
 Naboo (`zoom_full.png`, kept under ignored `out/original/`). A building's crisp
@@ -376,8 +399,8 @@ shaders:
 - The combine encodes the frame, blends the scaled bloom on and decodes the
   result for the tonemapper.
 - Map mode turns it on for land and space maps (`--eawr-bloom on|off`, default
-  on) with the viewer's current environment's values (record 0 unless
-  `--eawr-environment-record` picks another), or the
+  on) with the viewer's current environment's values (the record a land skirmish
+  picked, else record 0, unless `--eawr-environment-record` picks another), or the
   loader defaults for a map without an environment record. Retail picks the
   current environment at random (R-SEL-03 in
   [the environment note](behaviour/p1-effective-environment.md)), so a rig
@@ -450,7 +473,7 @@ values like the retail ps_2_0:
   object space, `RSkinBumpColorize` in world space with a normalized normal and
   unnormalized tangent and binormal, as the retail vertex shaders do.
 - **Colour.** The team colour binds as its stored value (`scene::LegacySelector`
-  `stored_values`), not decoded to linear light as for the linear adapters.
+  `stored_values`), not decoded to linear light.
 - **Textures.** `NormalTexture` reaches the upload as a per-binding texture; the
   renderer refuses the material rather than sample the base texture in its
   place. A reference that does not resolve or decode gets a flat normal with
@@ -472,7 +495,9 @@ retail vs_1_1/ps_1_1 pair:
 - **Vertex.** D = `Diffuse` x `SPH_LIGHT_ALL` irradiance x `LIGHT_SCALE` +
   `Emissive` and S = `Specular` x max(N.H, 0)^16 x the sun's specular, both
   clamped to [0, 1] as vs_1_1 colour outputs. The half vector uses the real
-  camera position; `Shininess` is unread.
+  camera position; `Shininess` is unread. The two BatchMesh programs light a
+  merged decoration with N as the model file stores it (BML-01,
+  [merged decorations](behaviour/batch-mesh-light.md)), any other object with the placed normal.
 - **Pixel.** 2 D x base plus S masked by the base alpha (`BatchMeshGloss`),
   unmasked (`BatchMeshAlpha`) or by the `GlossTexture` red channel
   (`MeshAlphaGloss`), saturated before blending. The alpha programs blend on
@@ -604,6 +629,7 @@ this is not asserted to be the original lookup rule.
 | SKY-6358-06 | The BFC Coruscant skirmish map's sole environment selects `STARS_HIGH` and `STAR_BACKDROP_BLUE`, with both TED scales 1, primary angles (0, 0) and secondary angles approximately (21, 275) degrees. The latter uses `w_stars_nebula_blue.alo`, `Scale_Factor` 25 and the same three background tags in SKY-6358-01. Its additive vertex-colour mesh has RGB spanning 0 to 1 and radius about 1,248 before scaling, or about 31,198 after. Its base texture is BC1 without alpha. The primary radius is about 31,729. |
 | SKY-6358-07 | The BFC mod ships its sky textures as single-level images: the star texture `w_star_bkgnd_dense.dds` is 1024 px BC2 and the nebula `w_stars_nebula02.dds` 1024 px BC1, both with no mip chain, where the stock star texture is 512 px with a full chain. A paired capture of the same map on retail and on the viewer (GTX 970 rig, sky pixels only, same 1280x720) found retail with 30-80 star points per 100k sky pixels at luma 60 and above and the viewer with about 2900 (peak luma median 47 against 76, median sky luma 5-6 against 0). Forcing the sampled level (`textureLod` 0 to 3) and a level bias changed nothing in the viewer, i.e. the GPU texture had one level. Every environment texture now loads through one helper (`apps/viewer/src/environment_texture.hpp`: the default view, the evidence harness and the translated-shader texture loaders of the environment renderers) that completes a chain stopping above 1x1 with a plain box filter of the stored values (assets::extend_mip_chain, ChainKind::colour; the ship textures' loader requests a full chain the same way (legacy EAWR-5989) but gives additive ship materials the brightness-compensated chain: the sky's additive stars deliberately take the plain chain, which is what matches the retail statistics). The chain covers BC1 without 1-bit alpha, BC2, BC3 and the 24/32-bit formats (BFC's star, nebula, planet and city-light textures are BC2, BC1 and BC3, its atmosphere a TGA); other formats stay as decoded. Transparent and glow textures with an incomplete chain change too, which the ship policy leaves alone. A complete authored chain is never touched: all 184 stock `w_star*`, `w_nebula*`, `w_planet*` and `w_glow*` background textures have one, so stock skies are unchanged. The land map sky dome and its cloud layer (`apps/viewer/src/map_mode_ready.cpp`, a sky-only texture lookup passed to `compose_skydome`) load through the same helper (legacy EAWR-6722); the terrain and water lookup stays a plain load, and the one-time cost is the chain build on the decoded sky texture (a 8192x4096 DXT5 sky adds about a third of its base size in chain levels, built once at map load, before the battle starts). Unverified: that retail builds the chain for a sky texture rather than reaching the same look another way; the retail captures agree with a box chain by eye and by sky statistics. |
 | SKY-6358-08 | A sky object whose `Scale_Factor` is zero or negative is reported as an invalid sky (the sky is missing) instead of collapsing or mirroring it. Unverified: retail's handling of such a value has not been observed. The installed FoC sky-dome data and the installed workshop mods' sky-dome files (about 34 files) author no zero or negative factor, so there was nothing to capture; a mod that authored a negative factor used to see a mirrored sky and now sees none. |
+| SKY-12388-01 | The five stock star skies carry the attached point `p_stars_med` beside their meshes, and all but the Maw's (`w_stars_maw.alo`) a second one, `Lensflare0`. `p_stars_med` is a particle system: 300 births a second on the shell of a sphere of radius 30000 about the sky's own origin, one second of life, pre-simulated for one second and frozen after one, so 300 sprites that never move. Each is 400 units wide with 70 percent spread (about 0.8 degrees), additive, randomly turned, the particle atlas cell 39 in white with a small colour spread: the bright stars with four rays. Mods: 1770851727 ships eight models with the point, but none of its sky types uses one; 2794270450 and 3229239424 ship none; 2712013423 (6 sky types) and 1129810972 (7) use the stock models. Drawn: every additive, camera-facing emitter of a sky point that freezes becomes one more additive layer of that sky, centred on the eye like its meshes. Project policy: a fixed seed scatters the stars (the original scatters them anew in every battle), and a sprite faces the eye instead of the view plane. Any other sky point is listed under `space.surfaces` as not drawn, with the reason; `Lensflare0` names no file in the game data, and how the original draws its flare was not read. Evidence: the stock model and particle files and one stock capture of Saleucami. |
 | SKY-6760-01 | An environment model names its textures as authored, and a mod may name a source-art suffix it does not ship: the Remake's ground-sunset sky dome names `W_Skydome_Sunset.jpg` and ships `W_Skydome_Sunset.dds` (4096 x 2846, BC3, one level). The environment loaders (the default view and the evidence harness) used to probe the authored name and the `.tga`/`.dds` suffixes only, so that sky resolved to no texture, drew no surface and left the flat clear colour with only the sun glow: a space battle at the Remake's Brentaal showed no sky (rig look-up captures before and after, ignored `out/eyecheck/`). They now use the asset layer's texture rule, `assets::resolve_texture_name`: the authored name first, then the name cut at its first dot plus `.dds` (RGC-122). The synthetic `test_primary_sky_texture_named_with_source_art_suffix_uses_the_shipped_dds` ships `.jpg`/`.png` names with `.dds` files. A dotted name that is not a `.tga`/`.dds` name follows the same cut: `tex.01` loads `tex.dds`, not `tex.01.dds`; no asset of stock FoC, Remake 4.0/5.0, Republic at War, BFC or Fall of the Republic relies on the old suffix probe resolving a dotted stem (scan of every texture-looking string in their models against their texture lists: no name resolved before and fails now; every difference is a name the retail rule resolves and the old probe did not), and the synthetic `test_primary_sky_texture_dotted_name_follows_the_first_dot_token_rule` pins the retail rule. Not changed here (fidelity list): the same suffix-only probe still serves the map terrain and particle loaders (`apps/viewer/src/map_mode.cpp`, `map_mode_particles.cpp`, `map_mode_ready_terrain.cpp`) and the space population loaders (`space_populate_arrivals.cpp`, `space_populate_materials.cpp`), where no known mod needs the retail retry. |
 
 The opt-in eawr-space-sky-meshgloss-v1 route preserves authored MeshGloss
@@ -655,7 +681,7 @@ Fog is opt-in. Legacy selectors are BatchMeshGloss.fx and BatchMeshAlpha.fx
 sph_t1/sph_t1_p0; modern spatial consumers must reflect all five correctly typed
 uniforms, including an unambiguous sampler2D Texture2D. Attach saves overrides and
 forces unbound state; unbind clears texture/mapping; final detach restores previous
-overrides exactly. Legacy fog multiplies linear RGB once before output transfer,
+overrides exactly. Legacy fog multiplies the stored RGB once,
 preserving the original blend/depth/alpha route.
 
 ## Particle policy
@@ -752,8 +778,9 @@ rate, bounded by freeze time, plus one 30 Hz scheduling step and a time-zero
 birth per emitter. Cold effects and dependent/mesh/burst creators retain the
 fallback policy. Automatic allocation is capped at 65536 per system and
 131072 across the space attachment plan; explicit `--eawr-map-attached-capacity`
-and `--eawr-map-particle-capacity` remain hard controls. Land budgets retain
-their previous defaults.
+and `--eawr-map-particle-capacity` remain hard controls. Land maps have no such
+total: each effect reserves what its own data asks for
+([particle burst capacity](behaviour/particle-capacity.md#effects-attached-to-the-objects-of-a-land-map)).
 
 Placement still uses the attachment planner's seed derived from map path,
 TED record, scene and proxy ordinals, and the caller seed. Allocation changes

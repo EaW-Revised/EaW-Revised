@@ -55,7 +55,7 @@
   boundary. The hangar uses its internal unlimited sentinel when initializing live bookkeeping.
   The remake's replacement accounting uses this same sign test under WPR-56: an unlimited
   prior profile has no finite consumption to subtract from the replacement's budget.
-  Starting counts remain subject to their separate nonnegative validation. The first service may launch at once.
+  Starting counts remain subject to their separate nonnegative validation (FL-24). The first service may launch at once.
 - **FL-03** (research E75-03, EWSL-05/07; debug build E6234-01) A service launches only when the next-spawn frame has come and a
   fighter bay stands: a destroyed destroyable bay no longer launches, and a spawner without a
   standing bay launches nothing. The space eligibility check does not reject a disabled bay:
@@ -1243,6 +1243,10 @@ fixture's exact starting slots.
   the recorded deaths counted from that frame (573, 779 and 960). There the remake loses all four
   bombers, at 403, 620, 694 and 755, with 156 X-wing shots and 112 hits (recorded 162 and 98) and
   no live-target redirect; the fourth loss and the early first three are open (FD-13).
+- FM-06: the remake flips a craft at exactly 90 degrees of pitch, where WSQ-24 reads "past 90".
+  Whether FoC's comparison includes 90 itself is unverified; the `flight` test pins ours.
+- FO-07: "a third" of the distance is 0.33 in the remake; whether FoC's constant is 0.33 or 1/3 is
+  unverified, and the group-move test pins ours.
 - FO-07: the merge box uses the squadron's formation radius for the team container's world bounds;
   squadrons moved with ships are not handed an escort of a ship (space-movement FM-U5).
 - FO-09: the classes are ordered by the craft's attack distance and type ID, not the team
@@ -1331,3 +1335,12 @@ Reserve selection is independent and already uses its first matching type in
 its selected reserve tier. A missing matching type supplies zero; a negative
 first reserve remains unlimited. This assumption changes the load-time profiles used
 by the existing hangar service, without changing service phases or deadlines.
+
+## FL-24: Negative starting counts
+
+**FL-24 (project choice, not verified).** A negative count in a `Starting_Spawned_Units_Tech_*`
+row is read as 0 when the type loads, and a load note names the object, the tag and the authored
+row. The entry stays in the list with a live cap of 0, so it launches nothing; its reserve is read
+as authored but is never used. Other rows of the same hangar are not affected, and a negative
+reserve count still means unlimited (FL-02). What the original does with a negative starting count
+is not known. The simulation's own table check still refuses a negative count from any other source.

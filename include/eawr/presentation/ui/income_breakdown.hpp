@@ -4,6 +4,7 @@
 #include "eawr/sim/galactic/snapshot.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -46,7 +47,7 @@ struct ObjectLabel final {
 struct Definition final {
     bool enabled{true};
     std::string header;                  // empty: the income readout's own authored Tooltip_Text
-    std::vector<LineLabel> lines;        // document order is row order; a kind not listed is not shown (but see GIB-06)
+    std::vector<LineLabel> lines;        // document order is row order; a kind not listed counts in the Other row (GIB-06)
     std::string total{"TEXT_EAWR_INCOME_TOTAL"};
     std::string multiplier{"TEXT_EAWR_INCOME_MULTIPLIER"};
     std::string siphon{"TEXT_EAWR_INCOME_SIPHON"};
@@ -90,6 +91,10 @@ struct Tooltip final {
     std::vector<Row> footer;   // view-player facts outside the planet sum (GIB-07)
     friend bool operator==(const Tooltip&, const Tooltip&) = default;
 };
+
+// The block position that asks for the object's own Text_ID. A gambling row always takes it (WGEP-178): the gambling ability has
+// no source text of its own, whatever the object's income blocks author.
+inline constexpr std::uint32_t own_text = 0xFFFFFFFFU;
 
 // The caller's text database and object names.
 class Labels {
@@ -145,6 +150,11 @@ struct Inputs final {
 [[nodiscard]] std::optional<sim::galactic::PlanetIncomeForecast> aggregate_planets(
     std::span<const sim::galactic::PlanetIncomeForecast> planets,
     const std::vector<sim::galactic::PlanetId>* owned = nullptr);
+
+// The planets that carry an income ability themselves, by the type of their rows. A planet's type is not in the roster of
+// buildable types, so the caller names such a row by its planet.
+[[nodiscard]] std::map<sim::galactic::TypeId, sim::galactic::PlanetId> planet_source_types(
+    std::span<const sim::galactic::PlanetIncomeForecast> planets);
 
 // GIB-06/07: nullopt when the definition is disabled or the planet has no published breakdown.
 [[nodiscard]] std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs& inputs);

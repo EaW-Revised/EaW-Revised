@@ -92,6 +92,10 @@ std::array<std::string, 3> campaign_difficulties(const data::galactic::GalacticD
 } // namespace
 
 namespace {
+std::int64_t authored_number(const std::vector<data::galactic::FactionNumber>& rows, const std::string_view faction, const std::int64_t missing) {
+    const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return upper(row.faction) == upper(faction); });
+    return found == rows.end() ? missing : found->value;
+}
 // One campaign entry as a lobby row, without its difficulty list (that needs the playable check first).
 sim::galactic::MpLobbyCampaign make_row(const data::galactic::GalacticData& data, const data::galactic::Campaign& campaign,
     const bool multiplayer) {
@@ -103,6 +107,7 @@ sim::galactic::MpLobbyCampaign make_row(const data::galactic::GalacticData& data
     row.name = campaign.name;
     row.text_id = campaign.text_id;
     row.description_text = campaign.description_text;
+    row.sort_order = campaign.sort_order.value_or(row.sort_order); // WGP-74
     for (const auto& planet_name : campaign.planets) {
         const auto* planet = data.planet(planet_name);
         if (planet == nullptr || !planet->galactic_position) continue;
@@ -110,9 +115,13 @@ sim::galactic::MpLobbyCampaign make_row(const data::galactic::GalacticData& data
     }
     row.single_player_rules = !multiplayer;
     if (const auto* vote = data.constant("AutoResolveVoteDefaultTimeOut")) row.vote_timeout_seconds = data::retail::integer_constant(vote->text);
-    row.supports_custom_settings = campaign.supports_custom_settings.value_or(false);
     row.minimum_custom_tech = campaign.minimum_custom_tech;
     row.maximum_custom_tech = campaign.maximum_custom_tech;
+    row.minimum_custom_credits = campaign.minimum_custom_credits;
+    row.maximum_custom_credits = campaign.maximum_custom_credits;
+    // WGP-74: a campaign that leaves the tag out supports them. Limits nothing fits in offer no custom settings, as in the
+    // single-player dialog.
+    row.supports_custom_settings = campaign.supports_custom_settings.value_or(true) && sim::galactic::lobby_custom_limits(row).usable();
     sim::galactic::PlayerId next{};
     for (const auto& faction : data.factions) {
         const bool neutral = faction.is_neutral.value_or(false);
@@ -125,7 +134,12 @@ sim::galactic::MpLobbyCampaign make_row(const data::galactic::GalacticData& data
         const auto choice = ai_controller_choice(data, campaign,
             multiplayer ? CampaignRulesFlavour::multiplayer : CampaignRulesFlavour::single_player, faction.name);
         const bool ai_controller = !choice.type.empty() || !choice.missing.empty();
-        row.factions.push_back({next, next, 0, faction.name, playable, neutral, ai_controller});
+        // WGS-11/73: the faction's first record, without one credits 0, starting tech 0 and maximum tech 5.
+        const auto adjustment = faction.displayed_tech_level_adjustment.value_or(0);
+        const sim::galactic::MpLobbyCustomValues authored{authored_number(campaign.starting_credits, faction.name, 0),
+            authored_number(campaign.starting_tech_levels, faction.name, 0) + adjustment,
+            authored_number(campaign.max_tech_levels, faction.name, 5) + adjustment};
+        row.factions.push_back({next, next, 0, faction.name, playable, neutral, ai_controller, authored});
     }
     return row;
 }
@@ -242,6 +256,16 @@ std::string lobby_campaign_row_title(const sim::galactic::MpLobbyCampaign& campa
         return faction.name + " - " + out;
     }
     return out;
+}
+
+void sort_lobby_campaign_rows(std::vector<LobbyCampaignRow>& rows) {
+    // The fold is ASCII and to lower case, as the single-player list folds its titles.
+    const auto fold = [](const char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    std::stable_sort(rows.begin(), rows.end(), [&](const LobbyCampaignRow& a, const LobbyCampaignRow& b) {
+        if (a.campaign->sort_order != b.campaign->sort_order) return a.campaign->sort_order < b.campaign->sort_order;
+        return std::lexicographical_compare(a.title.begin(), a.title.end(), b.title.begin(), b.title.end(),
+            [&](const char x, const char y) { return fold(x) < fold(y); });
+    });
 }
 
 MpLobbyCampaignLabels label_mp_lobby_campaign(const sim::galactic::MpLobbyCampaign& campaign, const MpLobbyTextResolver& resolve) {

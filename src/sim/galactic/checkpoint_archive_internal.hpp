@@ -34,7 +34,7 @@ class Writer {
 public:
     static constexpr bool reading = false;
     std::vector<std::uint8_t> bytes;
-    // When set, production offer tables are written as one u32 index into this pool instead of their rows.
+    // When set, production offer tables and income offer bases are written as one u32 index into this pool instead of their rows.
     OfferPool* offers{nullptr};
     template <class... T> void operator()(const T&... values) { (value(values), ...); }
     template <std::integral T> void value(T input) {
@@ -60,7 +60,7 @@ public:
     void value(const std::vector<bool>& input) { value(static_cast<std::uint64_t>(input.size())); for (const bool v : input) value(v); }
     template <class T> void value(const std::vector<T>& input) { value(static_cast<std::uint64_t>(input.size())); for (const auto& v : input) value(v); }
     template <class T> void value(const SharedRows<T>& input) {
-        if constexpr (std::same_as<T, ProductionOffer>) {
+        if constexpr (std::same_as<T, ProductionOffer> || std::same_as<T, IncomeSetup::OfferBasis>) {
             if (offers) { value(offers->intern(input)); return; }
         }
         value(input.rows());
@@ -112,6 +112,15 @@ public:
                 std::uint32_t index{}; value(index);
                 const auto* table = offers_->table(index);
                 if (!table) throw Invalid("offer table is not in the pool");
+                output = *table;
+                return;
+            }
+        }
+        if constexpr (std::same_as<T, IncomeSetup::OfferBasis>) {
+            if (offers_) {
+                std::uint32_t index{}; value(index);
+                const auto* table = offers_->income_table(index);
+                if (!table) throw Invalid("income offer basis is not in the pool");
                 output = *table;
                 return;
             }

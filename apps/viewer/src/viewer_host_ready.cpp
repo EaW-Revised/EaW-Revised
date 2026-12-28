@@ -8,6 +8,7 @@
 #include "diagnostic_switch_hooks.hpp"
 #include "font_provision.hpp"
 #include "frame_diag.hpp"
+#include "idle_pose_switch.hpp"
 #include "gpu_memory_trace.hpp"
 #include "menu_timeline.hpp"
 #include "perf_context.hpp"
@@ -23,6 +24,7 @@
 #include "galactic/solo_preparation.hpp"
 #include "skirmish_early_prepare.hpp"
 #include "eawr/presentation/render_categories.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/presentation/hull_batching.hpp"
 #include "eawr/presentation/diagnostic_switches.hpp"
 #include "eawr/core/build_identity.hpp"
@@ -51,8 +53,8 @@ namespace {
 
 } // namespace
 
-// Opt-in, process-local experiments. Reassert only when another screen changes
-// the requested value; never write diagnostic overrides to the settings store.
+// Opt-in, process-local experiments. The settings pacing honours them through set_diagnostic_pacing (#4978);
+// reassert here only when another writer changes the requested value. Never write diagnostic overrides to the settings store.
 bool ViewerHost::configure_preview_render_overrides(const PackedStringArray& arguments) {
     for (int64_t index = 0; index < arguments.size(); ++index) {
         const bool vsync = arguments[index] == "--eawr-diagnostic-vsync";
@@ -64,6 +66,10 @@ bool ViewerHost::configure_preview_render_overrides(const PackedStringArray& arg
         else preview_max_fps_ = static_cast<int>(value);
     }
     if (preview_vsync_ || preview_max_fps_) {
+        presentation::ui::FramePacingOverride pacing;
+        pacing.max_fps = preview_max_fps_;
+        if (preview_vsync_) pacing.vsync = *preview_vsync_ != 0;
+        set_diagnostic_pacing(pacing);
         RenderingServer::get_singleton()->connect("frame_pre_draw",
             callable_mp(this, &ViewerHost::apply_preview_render_overrides));
         apply_preview_render_overrides();
@@ -200,6 +206,8 @@ void ViewerHost::apply_window_icon() {
 // Exceptions must not escape a GDExtension callback into the engine.
 void ViewerHost::_ready() try {
     if (!apply_engine_guard(*this)) return;  // engine guard (owner rule 11-03): engine_guard_startup.hpp
+    // The engine pin spans releases. Keep the game's complete release label and commit beside it.
+    UtilityFunctions::print("EAWR-BUILD ", String::utf8(core::build_identity().data()));
     install_gpu_reset_logger();
 #ifdef _WIN32
     pump_startup_messages();
@@ -213,6 +221,7 @@ void ViewerHost::_ready() try {
     }
 #endif
     mute_lane_audio_output();
+    scene::set_lobe_hulls(OS::get_singleton()->get_environment("EAWR_LOBE_HULLS") != String("0"));
     // K1202: every native hover tooltip outside the galactic HUD (menus, options, lobbies, tactical HUD) takes the owner's
     // tooltip text factor from the engine default theme, once, before the first screen builds.
     shrink_default_tooltip_theme();
@@ -287,6 +296,7 @@ void ViewerHost::_ready() try {
     hull_batching::enabled = hull_batching::launch_state(arguments.has(hull_batching::off_argument));
     hull_batching::cull = !arguments.has(hull_batching::no_cull_argument);
     hull_batching::cull_sweep = !arguments.has(hull_batching::no_sweep_argument);
+    idle_pose::pose_hidden = arguments.has(idle_pose::hidden_argument);
     UtilityFunctions::print(String("EAWR instanced hulls: ") + hull_batching::state_name(hull_batching::enabled));
     render_categories::enabled = arguments.has("--eawr-render-counters") || render_categories::ablation != "off";
     if (render_categories::enabled) RenderingServer::get_singleton()->connect("frame_post_draw",
@@ -392,6 +402,7 @@ void ViewerHost::_ready() try {
         ApplyReport applied;
         ApplyTargets targets;
         targets.texture_detail = !options_->texture_mip_drop_explicit;
+        if (targets.texture_detail) unpin_texture_detail(); // #3045: each load takes its own GraphicDetails.xml
         // ST-V5: missing, damaged and other-version files take the same FIFO-on defaults;
         // the shared apply checks current state and preserves launch geometry for a fallback.
         apply_startup_video(saved, store, targets, applied);
@@ -623,6 +634,7 @@ void ViewerHost::cancel_solo_preparation() {
 }
 
 void ViewerHost::cancel_early_preparations() {
+    if (skirmish_setup_) skirmish_setup_->cancel_land_preload();
     cancel_solo_preparation();
     cancel_skirmish_preparation();
 }
@@ -659,6 +671,17 @@ std::uint64_t skirmish_early_model_budget() {
     return budget;
 }
 
+static bool skirmish_early_effect_models() {
+    static const bool enabled = [] {
+        const auto arguments = viewer_profile_arguments();
+        bool on = true;
+        for (int64_t index = 0; index + 1 < arguments.size(); ++index)
+            if (arguments[index] == godot::String("--eawr-effect-models-ahead")) on = arguments[index + 1] != godot::String("off");
+        return on;
+    }();
+    return enabled;
+}
+
 void ViewerHost::offer_skirmish_preparation() {
     if (!skirmish_preparation_ || !skirmish_setup_) return;
     auto options = skirmish_early_allowed() && options_->cache_content && !skirmish_setup_->lan_match()
@@ -670,6 +693,8 @@ void ViewerHost::offer_skirmish_preparation() {
     }
     auto request = skirmish_early_request(content, std::move(*options));
     request.model_load_budget = skirmish_early_model_budget();
+    request.effect_models_ahead = skirmish_early_effect_models();
+    request.manual_abilities = local_manual_abilities();
     skirmish_preparation_->offer(std::move(request));
 }
 
@@ -701,6 +726,7 @@ void ViewerHost::ready_battle_setup() {
         const auto start_galactic = [this](GalacticMode::Options campaign_options) {
             // Only the campaign screen's Start takes the early preparation (in ready()); a saved game cancels it.
             cancel_skirmish_preparation();
+            skirmish_setup_->cancel_land_preload();
             if (!campaign_options.prepared_campaign) cancel_solo_preparation();
             register_gc_setup_memory(skirmish_setup_->content());
             campaign_options.game_root = options_->game_root;
@@ -720,12 +746,9 @@ void ViewerHost::ready_battle_setup() {
             return std::string{};
         };
         front_options.saved_game_launcher = [this, start_galactic](const presentation::ui::SavedGameRequest& request) {
-            const auto listed = platform::list_saved_games(request.directory);
-            if (!listed) return listed.error().message;
-            const auto slot = std::find_if(listed.value().begin(), listed.value().end(),
-                [&](const auto& entry) { return entry.name == request.name; });
-            if (slot == listed.value().end()) return std::string("The selected save no longer exists.");
-            if (slot->skirmish) return queue_saved_battle(request);
+            const auto slot = platform::read_save_slot(ViewerPath::utf8(request.directory), request.name);
+            if (!slot) return std::string("The selected save no longer exists.");
+            if (slot.value().skirmish) return queue_saved_battle(request);
             auto campaign_options = GalacticMode::from_command_line();
             campaign_options.restore_save = GalacticMode::Options::RestoreSave{request.directory, request.name};
             // #8577: the restore shares the menu's immutable content when the chain matches (mount() falls
@@ -869,7 +892,7 @@ bool ViewerHost::ready_requested_mode() {
                 ? std::optional<float>(options_->camera_zoom) : std::nullopt,
             .setup = {}, .content = {}, .shaders = options_->cache_shaders ? std::make_shared<GodotShaderCache>() : nullptr,
          .controller_names = {}, .observer_names = {}, .borrowed_battle = {}, .borrowed_feed = {}, .lan = {}, .replay_input = {},
-         .battle_save_input = {}, .battle_save_camera = {}, .battle_load = {}, .attract = {}});
+         .battle_save_input = {}, .battle_save_view = {}, .battle_load = {}, .attract = {}});
         if (!map_mode_->ready(*this)) {
             stop(2);
             return true;

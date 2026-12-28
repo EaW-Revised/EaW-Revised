@@ -3,6 +3,8 @@
 
 #include "../../support/check.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
+#include "eawr/core/degradation_ledger.hpp"
+#include "eawr/presentation/audio/audio_degradation.hpp"
 #include "eawr/presentation/audio/land_ambient.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/command_cues.hpp"
@@ -10,8 +12,10 @@
 #include "eawr/presentation/audio/unit_loss.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
 #include "eawr/presentation/audio/land_response.hpp"
+#include "eawr/presentation/audio/load_waits.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -20,6 +24,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -899,6 +904,33 @@ void stream_selection_cache_and_diagnostics() {
         "empty maps have no phantom totals");
 }
 
+// #9039: a sound the data names but does not hold is a row of the session's degradation summary.
+void missing_sounds_reach_the_ledger() {
+    namespace ledger = eawr::core::degradation;
+    ledger::reset_for_tests();
+    ledger::SessionInfo session;
+    session.mods = {"workshop:1"};
+    ledger::begin_session(session);
+    audio::record_undefined_event("Unit_Gone_Fire", "HP_B: Fire_SFXEvent");
+    audio::record_undefined_event("Unit_Gone_Fire", "HP_A: Fire_SFXEvent");
+    audio::record_undefined_event("Unit_Gone_Death", "speech");
+    audio::record_unusable_file("Data\\Audio\\gone.wav", "missing: EAWR-VFS-0002");
+    const auto snapshot = ledger::snapshot();
+    const auto row = [&](const std::string_view code) {
+        const auto found = std::find_if(snapshot.classes.begin(), snapshot.classes.end(), [&](const auto& entry) { return entry.code == code; });
+        return found == snapshot.classes.end() ? ledger::ClassEntry{} : *found;
+    };
+    expect(snapshot.classes.size() == 2, "two classes of missing sound");
+    const auto events = row(audio::undefined_event_code);
+    expect(events.source == "workshop:1" && events.objects == 2 && events.occurrences == 3,
+           "an event named in two places is one object, under the mounted mod");
+    expect(events.example_object == "Unit_Gone_Death" && events.example_detail == "speech", "the example names the event and the place");
+    const auto files = row(audio::unusable_file_code);
+    expect(files.source == "workshop:1" && files.objects == 1 && files.example_object == "Data\\Audio\\gone.wav"
+               && files.example_detail == "missing: EAWR-VFS-0002", "a missing file is named with its cause");
+    ledger::reset_for_tests();
+}
+
 void project_distance_floor() {
     // PA-01 / #5603: a stock 3D preset (saturation distance 1000) in stock space (1.5, 2.0): the law gives
     // 0.652 at 1900 u, 0.176 at 5000 u and 0.091 at 9000 u; a -9 dB floor (0.3548) only bites past
@@ -958,6 +990,58 @@ void falloff_and_listener() {
     // Straight down: the look-at point itself.
     const auto down = audio::listener_for_camera({5.0, 7.0, 500.0}, {0.0, 0.0, -1.0}, space);
     expect(near(down.position[0], 5.0) && near(down.position[1], 7.0) && near(down.position[2], 60.0), "straight down");
+}
+
+// BA-05: the active list is re-sorted in place on every service, and equally far 3D sounds never count as level, so
+// their order changes from service to service. The expected orders come from the original's comparison result fed to the
+// C runtime sort it uses, not from this code.
+void level_sound_order() {
+    {
+        const audio::Vec3 source{5.0, 0.0, 0.0};
+        // One flyer repeating its fly-by at the three-copy limit: the copy that ends is neither always the oldest nor
+        // always the newest. Services between two starts vary, as frames do.
+        LifecycleRig rig;
+        const auto flyby = event("Flyby", true, 3);
+        std::vector<audio::EventQueue::Handle> handles;
+        std::vector<std::size_t> ended;
+        const auto service = [&] {
+            rig.step();
+            for (std::size_t copy = 0; copy < handles.size(); ++copy) {
+                if (!rig.queue.active(handles[copy]) && std::ranges::find(ended, copy) == ended.end()) ended.push_back(copy);
+            }
+        };
+        for (const int services : {2, 3, 4, 2, 5, 3, 2, 4, 6, 3, 2, 5}) {
+            const auto admitted = rig.queue.admit({{&flyby, source}, 9}, rig.random);
+            expect(admitted.handle.has_value(), "BA-05: a finite fly-by of the same source is admitted");
+            if (!admitted.handle) return;
+            handles.push_back(*admitted.handle);
+            for (int count = 0; count < services; ++count) service();
+        }
+        service();
+        expect(ended == std::vector<std::size_t>{1, 0, 4, 2, 5, 3, 6, 7, 9}, "BA-05: equally far fly-bys end in the original's order");
+        expect(rig.voices.playing_count() == 3, "BA-05: three copies keep playing");
+    }
+    // More than eight active sounds take the sort's second path. All are admitted before the first service; the second
+    // service starts them in list order.
+    const auto started = [](const std::vector<double>& distances) {
+        LifecycleRig rig;
+        const auto sound = event("Level", true, 99);
+        std::vector<audio::EventQueue::Handle> handles;
+        for (const double distance : distances) {
+            const auto admitted = rig.queue.admit({{&sound, audio::Vec3{distance, 0.0, 0.0}}}, rig.random);
+            if (admitted.handle) handles.push_back(*admitted.handle);
+        }
+        rig.pump(2);
+        std::vector<std::size_t> order;
+        for (const auto& start : rig.starts) {
+            order.push_back(static_cast<std::size_t>(std::ranges::find(handles, start.handle) - handles.begin()));
+        }
+        return order;
+    };
+    expect(started(std::vector<double>(12, 5.0)) == std::vector<std::size_t>{2, 3, 4, 5, 6, 7, 0, 1, 8, 9, 10, 11},
+           "BA-05: twelve equally far sounds start in the original's order");
+    expect(started({5, 5, 9, 5, 1, 5, 9, 5, 5, 1, 5, 5}) == std::vector<std::size_t>{4, 9, 1, 5, 11, 7, 8, 3, 10, 0, 2, 6},
+           "BA-05: nearer sounds start first, level ones in the original's order");
 }
 
 audio::SfxEvent event(const std::string& name, const bool three_d, const int instances, const int priority) {
@@ -1354,7 +1438,11 @@ void music() {
            "music event fields");
     audio::Random random(3);
     audio::MusicDirector director({&ambient}, {&battle}, 450);
+    // next_file() names the file before the event is picked: that is the only track of an event worth keeping ready.
+    expect(director.next_file(ambient) == "Imperial_Attack_1.MP3" && director.next_file(battle) == "A.MP3", "first files");
+    expect(director.next_file(audio::MusicEvent{}).empty(), "an event without files has no next file");
     auto cue = director.begin(random);
+    expect(director.next_file(ambient) == "Beginning_The_Approach.MP3" && director.next_file(battle) == "A.MP3", "only the playing event moved");
     expect(cue && cue->file == "Imperial_Attack_1.MP3" && director.mode() == audio::MusicDirector::Mode::ambient, "ambient first");
     cue = director.tick(false, random);
     expect(!cue, "quiet tick");
@@ -1367,9 +1455,12 @@ void music() {
     // 348 quiet ticks since the attack at i = 100; 102 more reach the 450 of peace.
     for (int i = 0; i < 110; ++i) cue = director.tick(false, random);
     expect(director.mode() == audio::MusicDirector::Mode::ambient, "peace returns to ambient");
+    auto promised = director.next_file(ambient);
     cue = director.track_ended(random);
-    expect(cue && cue->file == "Imperial_Attack_1.MP3", "ambient continues with its next file");
+    expect(cue && cue->file == "Imperial_Attack_1.MP3" && cue->file == promised, "ambient continues with its next file");
+    promised = director.next_file(battle);
     cue = director.tick(true, random);
+    expect(cue && cue->file == promised, "a mode change plays the promised file");
     expect(cue && cue->file == "B.MP3", "battle resumes where it stopped");
 
     const std::vector<Field> outcome_fields{
@@ -1415,6 +1506,7 @@ void music() {
         auto next = sw.track_ended(sw_random);
         expect(next && next->file == "Yavin.MP3" && sw.mode() == audio::MusicDirector::Mode::superweapon,
                "the activation track's end starts the super weapon battle music");
+        expect(sw.next_file(deathstar) == "Trap.MP3", "the super weapon track after this one is known");
         next = sw.track_ended(sw_random);
         expect(next && next->file == "Trap.MP3", "a looping battle event loops through its files");
         expect(sw.result(true, &victory) && sw.mode() == audio::MusicDirector::Mode::victory, "a result still ends the mode");
@@ -1692,8 +1784,49 @@ void announcements() {
 
 } // namespace
 
+// #5243: a speech or a music cue whose file is still being loaded keeps its place and its choice.
+void load_waits() {
+    struct Speech { std::vector<std::string> files; };
+    const Speech slow{{"slow_a", "slow_b"}}, quick{{"quick"}};
+    std::set<std::string> loaded{"quick"};
+    std::vector<std::string> asked;
+    const auto ready = [&](const std::string& file) { asked.push_back(file); return loaded.contains(file); };
+    audio::SpeechQueue<Speech> speech;
+    expect(!audio::front_speech_ready(speech, ready) && asked.empty(), "an empty speech queue asks for nothing");
+    expect(speech.push(&slow, "first") && speech.push(&quick, "second"), "two speeches queued");
+    expect(!audio::front_speech_ready(speech, ready) && speech.front()->event == &slow && speech.size() == 2,
+           "a loaded speech does not overtake the front speech that still loads");
+    expect(asked == std::vector<std::string>{"slow_a", "slow_b"}, "every file of the front is requested, none of the next speech");
+    loaded.insert("slow_a");
+    expect(!audio::front_speech_ready(speech, ready), "one missing file keeps the speech waiting");
+    loaded.insert("slow_b");
+    expect(audio::front_speech_ready(speech, ready) && speech.front()->event == &slow, "the front plays once all its files are there");
+    speech.pop();
+    expect(audio::front_speech_ready(speech, ready) && speech.front()->event == &quick, "the next speech follows in order");
+
+    struct Cue { std::string file; int choice{}; };
+    audio::PendingMusic<Cue> music;
+    const auto is_loaded = [&](const Cue& cue) { return loaded.contains(cue.file); };
+    expect(!music.waiting() && !music.take(is_loaded), "no music waits at first");
+    expect(!music.admit({"battle", 1}, false) && music.waiting(), "a cue whose file still loads waits");
+    expect(!music.take(is_loaded) && music.waiting(), "it keeps waiting until the file is there");
+    expect(!music.admit({"victory", 2}, false), "a later cue waits too");
+    loaded.insert("battle");
+    expect(!music.take(is_loaded) && music.waiting(), "the later cue replaced the first one");
+    loaded.insert("victory");
+    const auto cue = music.take(is_loaded);
+    expect(cue && cue->file == "victory" && cue->choice == 2, "the selected cue comes back unchanged");
+    expect(!music.waiting() && !music.take(is_loaded), "and only once");
+    expect(!music.admit({"missing", 3}, false) && music.admit({"battle", 4}, true) && !music.waiting(),
+           "a cue that can play at once drops the waiting one");
+    expect(!music.admit({"missing", 5}, false), "a cue waits again");
+    music.reset();
+    expect(!music.waiting(), "stopping the music drops the waiting cue");
+}
+
 int main() {
     land_ambient();
+    load_waits();
     {
         std::vector<std::string> problems;
         const std::array stock{Field{"Audio_Space_3D_Saturation_Distance_Mod", "1.5"},
@@ -1743,6 +1876,24 @@ int main() {
         const auto delays = audio::ambient_moving_delays("2", "4", "unit", problems);
         expect(delays && *delays == std::array{60, 120} && problems.empty(), "SND-46: XML delays change reschedule bounds");
         expect(!audio::ambient_moving_delays("0", "4", "unit", problems), "SND-46: invalid delays do not silently default");
+        // FC-50: created on frame 100 with phase 7 and a 150-frame delay, the behavior runs on frames 107, 137, ... The
+        // cue is due on 250, between the turns 227 and 257, so it starts on 257 and is then drawn again from there.
+        auto service = audio::AmbientService::begin(100, 7, 150);
+        std::vector<std::uint64_t> turns, cues;
+        for (std::uint64_t now = 100; now < 420; ++now) {
+            if (!service.serviced(now)) continue;
+            turns.push_back(now);
+            if (!service.cue_due(now)) continue;
+            cues.push_back(now);
+            service.cue = now + 150;
+        }
+        expect(turns.size() == 11 && turns.front() == 107 && turns[1] == 137 && turns.back() == 407,
+            "FC-50: the ambient behavior runs every 30 frames from its own first turn");
+        expect(cues == std::vector<std::uint64_t>{257, 407}, "FC-50: a due cue waits for the behavior's next turn");
+        // The deadline of a turn that was missed (a held or skipped frame) is served on the next frame seen.
+        auto late = audio::AmbientService::begin(0, 0, 30);
+        expect(late.serviced(0) && !late.cue_due(0) && late.serviced(45) && late.cue_due(45) && !late.serviced(74) && late.serviced(75),
+            "FC-50: the next turn counts from the frame that was serviced");
     }
     for (const auto cue : {audio::CommandCue::attack, audio::CommandCue::attack_move,
                            audio::CommandCue::guard, audio::CommandCue::move}) {
@@ -1799,8 +1950,10 @@ int main() {
     sample_paths();
     stream_selection_cache_and_diagnostics();
     falloff_and_listener();
+    missing_sounds_reach_the_ledger();
     project_distance_floor();
     voice_rules();
+    level_sound_order();
     two_dimensional_pool();
     larger_three_d_pool();
     category_admission_and_gain();

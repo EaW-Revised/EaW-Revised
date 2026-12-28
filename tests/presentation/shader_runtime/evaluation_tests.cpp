@@ -1,10 +1,15 @@
+#include "eawr/presentation/lighting/distance_fog.hpp"
 #include "eawr/presentation/shader_evaluation.hpp"
+#include "eawr/presentation/shader_material_route.hpp"
 #include "../../support/check.hpp"
 #include "preshader_builder.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <iostream>
+#include <optional>
 
 namespace {
 using namespace eawr;
@@ -98,6 +103,12 @@ void dynamic_draws() {
     const auto partial = eval::update(prepared.value(), {parameters, std::span(engine).first(1U)}, output);
     check(!partial && partial.error().message == "required engine input is absent: DISTANCE_FADE_VALS, FOG_VALS; explicit fallback required",
         "an engine input the caller supplies is not named");
+    const std::array repeated_provider{engine[0], engine[1], engine[2], engine[0]};
+    check(!eval::update(prepared.value(), {parameters, repeated_provider}, output) && !output.valid,
+        "an engine provider repeated after other providers refuses");
+    auto bad_provider = engine;
+    bad_provider.back().input = static_cast<shader_bindings::EngineInput>(64);
+    check(!eval::update(prepared.value(), {parameters, bad_provider}, output), "an unknown engine identity cannot shift the provider mask");
     const std::array duplicate{parameters[0], parameters[0]};
     check(!eval::update(prepared.value(), {duplicate, engine}, output), "duplicate inputs refuse");
 }
@@ -366,5 +377,164 @@ void preshader_stage() {
     check(bool(eval::update(g_prepared.value(), {g_parameters, {}}, g_output)) && g_output.words[0] == bits(9.0F) && g_output.words[1] == bits(0.5F)
         && g_output.words[2] == bits(0.75F) && g_output.words[3] == bits(1.0F), "the result lands in the named constant");
 }
+// SH-PRE-09: zero and negative operands in the arithmetic the effect runtime does on the CPU. Its rules differ from the shader
+// model's (S-40): the logarithm of zero is zero, so a power of zero is one, and zero times infinity is not a number.
+void zero_arithmetic() {
+    namespace tb = tests::preshader;
+    constexpr std::uint32_t input = 2U, output_bank = 4U, scratch = 7U;
+    const auto run = [&](std::vector<tb::Instruction> code, float a, float b) -> std::optional<float> {
+        Fixture f;
+        const auto value = f.parameter("Value", "", 4U, bits(1.0F));
+        tb::Builder builder; builder.code = std::move(code);
+        EffectExpression expression = builder.build();
+        EffectConstantType vector_type; vector_type.kind = static_cast<std::uint16_t>(EffectValueKind::floating);
+        vector_type.value_class = static_cast<std::uint16_t>(EffectValueCategory::vector); vector_type.rows = 1U; vector_type.columns = 4U; vector_type.elements = 1U;
+        expression.constant_types = {vector_type};
+        EffectConstant constant; constant.name = "Value"; constant.parameter = value; constant.type = 0U;
+        constant.register_set = EffectRegisterSet::floating4; constant.register_index = 0U; constant.register_count = 1U;
+        expression.inputs = {constant};
+        f.program.preshaders.push_back(expression);
+        const auto prepared = eval::prepare(f.effect, f.program);
+        check(bool(prepared), "the zero case prepares"); if (!prepared) return std::nullopt;
+        auto result = eval::make_output(prepared.value());
+        const std::array words{bits(a), bits(b), bits(0.0F), bits(0.0F)};
+        const std::array parameters{eval::ParameterInput{value, {EffectValueKind::floating, words}}};
+        if (!eval::update(prepared.value(), {parameters, {}}, result)) { check(!result.valid, "a refused result is not usable"); return std::nullopt; }
+        return std::bit_cast<float>(result.words[prepared.value().uniforms.front().offset]);
+    };
+    const auto near = [](std::optional<float> actual, float expected) {
+        return actual && std::fabs(*actual - expected) <= 1.0e-5F * std::max(1.0F, std::fabs(expected));
+    };
+    const std::vector<tb::Instruction> logarithm{{0x10600001U, {{input, 0U}, {output_bank, 0U}}}};
+    check(run(logarithm, 0.0F, 0.0F) == 0.0F && run(logarithm, -0.0F, 0.0F) == 0.0F, "the logarithm of zero is zero");
+    check(near(run(logarithm, 4.0F, 0.0F), 2.0F) && near(run(logarithm, -2.2F, 0.0F), 1.1375035F), "the logarithm takes the magnitude");
+    const std::vector<tb::Instruction> power{{0x10600001U, {{input, 0U}, {scratch, 0U}}},
+        {0x20500001U, {{scratch, 0U}, {input, 1U}, {scratch, 0U}}}, {0x10500001U, {{scratch, 0U}, {output_bank, 0U}}}};
+    check(run(power, 0.0F, 2.2F) == 1.0F, "a power of zero is one");
+    check(near(run(power, -3.0F, 2.0F), 9.0F) && near(run(power, 3.0F, 2.0F), 9.0F), "a power takes the magnitude of its base");
+    const std::vector<tb::Instruction> reciprocal{{0x10300001U, {{input, 0U}, {output_bank, 0U}}}};
+    check(!run(reciprocal, 0.0F, 0.0F) && near(run(reciprocal, -4.0F, 0.0F), -0.25F), "the reciprocal of zero is infinite and refuses");
+    const std::vector<tb::Instruction> root{{0x10700001U, {{input, 0U}, {output_bank, 0U}}}};
+    check(!run(root, 0.0F, 0.0F) && near(run(root, -4.0F, 0.0F), 0.5F), "the reciprocal root of zero is infinite and refuses");
+    const std::vector<tb::Instruction> product{{0x10300001U, {{input, 0U}, {scratch, 0U}}},
+        {0x20500001U, {{scratch, 0U}, {input, 1U}, {output_bank, 0U}}}};
+    check(!run(product, 0.0F, 0.0F) && near(run(product, 2.0F, 0.0F), 0.0F), "zero times infinity is not a number here and refuses");
+}
+// R-FOG-10: an effect that calculates the fog range back from FOG_VALS before it draws. It leaves the near distance,
+// (1 - y) / x, and one over the range less 1, -x / (x + 1), in two registers of the vertex stage.
+void fog_range_from_the_pair() {
+    namespace tb = tests::preshader;
+    Fixture f;
+    const auto fog = f.parameter("Fog", "FOG_VALS", 2U);
+    // Values of the environment and the frame that an effect takes as they are, in the registers 10 to 13.
+    using Engine = shader_bindings::EngineInput;
+    constexpr std::array plain{Engine::ambient, Engine::sun_object_direction, Engine::fog_u, Engine::cloud_u};
+    constexpr std::array<std::string_view, 4U> semantics{"GLOBAL_AMBIENT", "DIR_LIGHT_OBJ_VEC_0", "FOW_TEX_U", "CLOUD_TEX_U"};
+    for (std::uint16_t item = 0U; item < plain.size(); ++item)
+        f.constant(f.parameter(semantics[item], semantics[item], 4U), static_cast<std::uint16_t>(10U + item));
+    constexpr std::uint32_t literal = 1U, input = 2U, output_bank = 4U, scratch = 7U;
+    tb::Builder builder;
+    builder.literals = {1.0};
+    builder.code = {{0x10100001U, {{input, 1U}, {scratch, 0U}}}, {0x20400001U, {{scratch, 0U}, {literal, 0U}, {scratch, 1U}}},
+        {0x10300001U, {{input, 0U}, {scratch, 2U}}}, {0x20500001U, {{scratch, 1U}, {scratch, 2U}, {output_bank, 24U}}},
+        {0x20400001U, {{input, 0U}, {literal, 0U}, {scratch, 3U}}}, {0x10300001U, {{scratch, 3U}, {scratch, 4U}}},
+        {0x10100001U, {{input, 0U}, {scratch, 5U}}}, {0x20500001U, {{scratch, 4U}, {scratch, 5U}, {output_bank, 28U}}}};
+    EffectExpression expression = builder.build();
+    EffectConstantType pair_type; pair_type.kind = static_cast<std::uint16_t>(EffectValueKind::floating);
+    pair_type.value_class = static_cast<std::uint16_t>(EffectValueCategory::vector); pair_type.rows = 1U; pair_type.columns = 2U; pair_type.elements = 1U;
+    expression.constant_types = {pair_type};
+    EffectConstant constant; constant.name = "Fog"; constant.parameter = fog; constant.type = 0U;
+    constant.register_set = EffectRegisterSet::floating4; constant.register_index = 0U; constant.register_count = 1U;
+    expression.inputs = {constant};
+    f.program.preshaders.push_back(expression);
+    const auto prepared = eval::prepare(f.effect, f.program);
+    check(bool(prepared), "an effect that calculates with the fog pair prepares"); if (!prepared) return;
+    using Row = std::array<float, 4U>;
+    using Rows = std::array<Row, 4U>;
+    const auto pair_of = [](const lighting::FogVals& vals) { return shader_material::routing::FogPair{bits(vals.x), bits(vals.y), 0U, 0U}; };
+    const auto update = [&](const shader_material::routing::FogPair& pair, const Rows& rows, eval::Output& output) {
+        std::array<std::array<std::uint32_t, 4U>, 4U> words{};
+        std::array<eval::EngineInput, 5U> engine{};
+        engine[4U] = {Engine::fog, {EffectValueKind::floating, pair}};
+        for (std::size_t item = 0U; item < rows.size(); ++item) {
+            for (std::size_t lane = 0U; lane < 4U; ++lane) words[item][lane] = bits(rows[item][lane]);
+            engine[item] = {plain[item], {EffectValueKind::floating, words[item]}};
+        }
+        return eval::update(prepared.value(), {{}, engine}, output);
+    };
+    // The near distance and the length of the range as the effect sees them, or nothing when it is refused.
+    const auto range = [&](const lighting::FogVals& vals) -> std::optional<std::array<float, 2U>> {
+        auto output = eval::make_output(prepared.value());
+        const auto updated = update(pair_of(vals), {}, output);
+        if (!updated) { check(updated.error().code == eval::diagnostic_codes::unsupported, "a value that is not finite is what refuses"); return std::nullopt; }
+        const auto word = [&](const std::uint32_t reg) {
+            for (const auto& uniform : prepared.value().uniforms)
+                if (reg >= uniform.binding.first_register && reg < uniform.binding.first_register + uniform.binding.register_count)
+                    return std::bit_cast<float>(output.words[uniform.offset + 4U * (reg - uniform.binding.first_register)]);
+            check(false, "both results have a register"); return 0.0F;
+        };
+        return std::array{word(6U), 1.0F / word(7U) + 1.0F};
+    };
+    const auto is = [](const std::optional<std::array<float, 2U>>& actual, const float start, const float length) {
+        return actual && std::fabs((*actual)[0] - start) < 0.001F * length && std::fabs((*actual)[1] - length) < 0.001F * length;
+    };
+    lighting::DistanceFog scene{true, {0.5F, 0.5F, 0.5F}, 400.0F, 2400.0F};
+    check(!range(lighting::FogVals{}), "the neutral pair (0, 1) of our own shaders has no range and refuses");
+    check(is(range(lighting::effect_fog_vals(scene)), 400.0F, 2000.0F), "with fog the effect finds the environment's range");
+    scene.enabled = false;
+    check(is(range(lighting::effect_fog_vals(scene)), 400.0F, 2000.0F), "with the fog off it finds the same range");
+    check(is(range(lighting::effect_fog_vals(std::nullopt)), 10000.0F, 5000.0F), "without an environment it finds the unset range");
+    scene.start_distance = scene.end_distance;
+    for (const bool enabled : {false, true}) {
+        scene.enabled = enabled;
+        check(is(range(lighting::effect_fog_vals(scene)), 10000.0F, 5000.0F), "a range without length can be calculated with, and is not refused");
+    }
+
+    // S-37: one live surface while environments come and go. Only the range has a way back; every other value is always the present one.
+    const auto length = [](const float start, const float end) {
+        return lighting::effect_fog_vals(lighting::DistanceFog{false, {0.5F, 0.5F, 0.5F}, start, end});
+    };
+    auto live = eval::make_output(prepared.value());
+    const auto lane = [&](const std::uint32_t reg, const std::size_t index) {
+        for (const auto& uniform : prepared.value().uniforms)
+            if (reg >= uniform.binding.first_register && reg < uniform.binding.first_register + uniform.binding.register_count)
+                return std::bit_cast<float>(live.words[uniform.offset + 4U * (reg - uniform.binding.first_register) + index]);
+        check(false, "every value has a register"); return 0.0F;
+    };
+    const auto shows = [&](const Rows& rows) {
+        for (std::uint32_t item = 0U; item < 4U; ++item)
+            for (std::size_t index = 0U; index < 4U; ++index) if (lane(10U + item, index) != rows[item][index]) return false;
+        return live.valid;
+    };
+    // Ambient light, the sun's direction on the object, a row of the fog of war and one of the clouds.
+    const auto frame = [](const float step, const Row& fog_of_war) {
+        return Rows{Row{0.1F * step, 0.2F, 0.3F, 1.0F}, Row{0.0F, step, 1.0F, 0.0F}, fog_of_war, Row{0.01F, 0.0F, 0.0F, 0.05F * step}};
+    };
+    // The rows of the accepted shift in tests/presentation/fog/fog_tests.cpp: the point x = -0.5 moves from u 0.25 to u 0.75.
+    constexpr Row before{0.5F, 0.0F, 0.0F, 0.5F}, shifted{0.5F, 0.0F, 0.0F, 1.0F};
+    auto usable = pair_of(length(400.0F, 2400.0F));
+    std::optional<core::Diagnostic> refused;
+    std::size_t evaluations{};
+    const auto draw = [&](const lighting::FogVals& present, const Rows& rows) {
+        evaluations = 0U;
+        const auto drawn = shader_material::routing::with_fog_pair(pair_of(present), usable,
+            [&](const shader_material::routing::FogPair& pair) { ++evaluations; return update(pair, rows, live); }, refused);
+        return bool(drawn) && shows(rows);
+    };
+    const auto starts_at = [&](const float start) { return std::fabs(lane(6U, 0U) - start) < 1.0F; };
+    const auto failing = length(700.0F, 701.0F);
+    check(draw(length(400.0F, 2400.0F), frame(1.0F, before)) && starts_at(400.0F) && evaluations == 1U && !refused, "a good environment is used as it is");
+    check(draw(failing, frame(2.0F, before)) && starts_at(400.0F) && refused && refused->code == eval::diagnostic_codes::unsupported,
+        "a range of exactly 1 leaves the surface visible with the range before it, and light and sun direction are the new ones");
+    check(draw(failing, frame(3.0F, shifted)) && starts_at(400.0F) && -0.5F * lane(12U, 0U) + lane(12U, 3U) == 0.75F,
+        "the shifted grid of the fog of war and the moving clouds are followed meanwhile");
+    check(draw(failing, frame(4.0F, shifted)) && evaluations == 2U, "the present range is tried first every time");
+    check(draw(length(1000.0F, 3000.0F), frame(5.0F, shifted)) && starts_at(1000.0F) && evaluations == 1U && !refused, "the next range that works is followed");
+    check(draw(failing, frame(6.0F, before)) && starts_at(1000.0F), "and is then the one to go back to");
+    usable = pair_of(failing);
+    check(!draw(failing, frame(7.0F, before)) && !live.valid && evaluations == 1U && !refused, "without another range the refusal stands");
+    usable = pair_of(length(700.0F, 701.0F)); usable[2U] = 1U;
+    check(!draw(failing, frame(8.0F, before)) && !live.valid && evaluations == 2U && !refused, "so it does when the other range does not help");
+}
 } // namespace
-int main() { preshader_stage(); dynamic_draws(); narrower_engine_vectors(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); state_expression(); palette_alias_refusal(); return checks.finish(); }
+int main() { fog_range_from_the_pair(); zero_arithmetic(); preshader_stage(); dynamic_draws(); narrower_engine_vectors(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); state_expression(); palette_alias_refusal(); return checks.finish(); }

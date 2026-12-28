@@ -95,6 +95,21 @@ public:
     }
 };
 
+class PayloadEffect final : public LandAbilityEffect {
+public:
+    bool admit(const AbilityUse& use) const override {
+        if (use.kind == AbilityKind::detonate_remote_bomb) return !use.position && !use.target;
+        if (!use.ability || !use.ability->land_payload) return false;
+        // WLAB-40/41: a bomb is thrown at a unit, never at bare ground.
+        if (thrown_bomb_kind(use.kind) || use.kind == AbilityKind::summon) return use.target && !use.position;
+        if (ability_kind_flags(use.kind).targeted) return use.position && !use.target;
+        return !use.position && !use.target;
+    }
+    AbilityTargetRule target_rule() const override {
+        return {true, true, AbilityTargetRelation::hostile};
+    }
+};
+
 // WLAB-18 (PR C): ROCKET_ATTACK is modal: the slot goes on or off and the expiration timer follows, both G1's. The effect has
 // nothing of its own: the mode is read by the weapon gate, which takes the active slot as rocket_attack in the combat world
 // (the same copy a space body gets). `Targeting_Max_Attack_Distance` of the ability has no consumer yet (U-LAB-7).
@@ -170,7 +185,18 @@ public:
 
 std::shared_ptr<const LandAbilityEffects> make_land_ability_effects() {
     auto effects = std::make_shared<LandAbilityEffects>();
+    const auto payload = std::make_shared<PayloadEffect>();
     effects->rows = {
+        {AbilityKind::self_destruct, payload},
+        {AbilityKind::untargeted_sticky_bomb, payload},
+        {AbilityKind::sticky_bomb, payload},
+        {AbilityKind::proximity_mines, payload},
+        {AbilityKind::place_remote_bomb, payload},
+        {AbilityKind::detonate_remote_bomb, payload},
+        {AbilityKind::radioactive_contaminate, payload},
+        {AbilityKind::summon, payload},
+        {AbilityKind::deploy_troopers, payload},
+
         // WLAB-33/34: roster changes need the session's ordered command commit.
         {AbilityKind::force_confuse, std::make_shared<ControlEffect>()},
         {AbilityKind::cable_attack, std::make_shared<ControlEffect>()},
@@ -182,11 +208,17 @@ std::shared_ptr<const LandAbilityEffects> make_land_ability_effects() {
         {AbilityKind::shield_flare, std::make_shared<UntargetedEffect>()},
         {AbilityKind::missile_shield, std::make_shared<UntargetedEffect>()},
         {AbilityKind::laser_defense, std::make_shared<UntargetedEffect>()},
+        {AbilityKind::flame_thrower, std::make_shared<LandAttackEffect>()},
+        {AbilityKind::berserker, std::make_shared<LandAttackEffect>()},
+        {AbilityKind::infection, std::make_shared<LandAttackEffect>()},
+        {AbilityKind::saber_throw, std::make_shared<LandAttackEffect>()},
         {AbilityKind::force_lightning, std::make_shared<LandAttackEffect>()},
         {AbilityKind::drain_life, std::make_shared<LandAttackEffect>()},
+        {AbilityKind::area_effect_stun, std::make_shared<LandAttackEffect>()},
         {AbilityKind::stun, std::make_shared<LandAttackEffect>()},
         {AbilityKind::force_telekinesis, std::make_shared<LandAttackEffect>()},
         {AbilityKind::force_whirlwind, std::make_shared<LandAttackEffect>()},
+        {AbilityKind::lure, std::make_shared<LandAbilityEffect>()},
         // WLAB-36: the shared slot supplies the mode multipliers and countdown.
         {AbilityKind::power_to_weapons, std::make_shared<LandAbilityEffect>()},
         {AbilityKind::stealth, std::make_shared<LandAbilityEffect>()},

@@ -280,6 +280,40 @@ void shared_preparation_lifetime() {
         expect(probe.model_stats().unique_loads == 4 && old.model_stats().unique_loads == 4,
             "later full consumers add no battle decode relative to the legacy trim");
     }
+    // #8465: a reader that claimed b.alo is held before it asks the store, until the ordered consumer has decoded b.alo
+    // itself and read on far enough to evict it (or has skipped it). The reader must not decode the file again.
+    for (const bool consumed : {true, false}) {
+        auto overtaken = eawr::vfs::Vfs::mount(mounts);
+        eawr::scene::VfsAssetCache probe(overtaken.value());
+        units::SharedModelPreparation preparation(overtaken.value(), catalog.value().catalog, size * 2);
+        std::atomic<bool> claimed{false}, passed{false};
+        eawr::scene::ModelPrefetchOptions options;
+        options.fixed_readers = 1;
+        options.decode_hook = [&](std::string_view) {
+            claimed.store(true);
+            claimed.notify_all();
+            passed.wait(false);
+        };
+        eawr::scene::ModelPrefetch ahead(overtaken.value(), options);
+        preparation.hint(ahead, "data/art/models/b.alo");
+        claimed.wait(false);
+        if (consumed) {
+            for (const auto name : {"a.alo", "b.alo", "c.alo", "d.alo"}) {
+                const std::string path = std::string("data/art/models/") + name;
+                expect(preparation.model(path) != nullptr, "the consumer decodes a file its reader has not started");
+                ahead.taken(path);
+            }
+            expect(probe.model_stats().successful_entries == 2, "the budget evicted b.alo before its reader went on");
+        } else {
+            ahead.skipped("data/art/models/b.alo");
+        }
+        passed.store(true);
+        passed.notify_all();
+        ahead.finish();
+        expect(probe.model_stats().unique_loads == (consumed ? 4U : 0U),
+            "a reader the consumer overtook does not decode the file");
+        expect(ahead.stats().decoded == 0 && ahead.held_count() == 0, "and counts and holds nothing");
+    }
     // The menu's existing full cache must not turn every actual Start into the legacy fallback.
     // The preceding comparison applied its final small budget; real Start reopens preparation before this scope.
     old.begin_galactic_preparation();
@@ -1257,6 +1291,63 @@ void prefetch_reader_policy() {
         && ModelPrefetch::policy_readers(true, 64) == 8, "solid state gets cores - 2, at most 8, so 8 hardware threads give 6");
 }
 
+// A loader that comes back to a model: with reoffer_taken a second offer is read ahead again, once it was asked for and no
+// reader is still on it; every hold and charge ends with its own request. Without the option a second offer does nothing.
+void prefetch_reads_a_taken_model_again() {
+    TempTree tree;
+    write_tiny_models(tree.root, {"a.alo", "b.alo"});
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "reoffer fixture mounts");
+    if (!mounted) return;
+    const std::string a = "data/art/models/a.alo", b = "data/art/models/b.alo";
+    for (const bool again : {false, true}) {
+        const std::string label = again ? " (reoffer)" : " (plain)";
+        eawr::scene::ModelPrefetchOptions options;
+        options.fixed_readers = 2;
+        options.reoffer_taken = again;
+        eawr::scene::ModelPrefetch prefetch(mounted.value(), options);
+        prefetch.offer(a);
+        expect(wait_until([&] { return prefetch.held_count() == 1; }), "the first offer is read" + label);
+        prefetch.offer(a);
+        expect(prefetch.stats().planned == 1, "an offer of a model still held is a repeat" + label);
+        for (int round = 0; round < 3; ++round) {
+            prefetch.taken(a);
+            expect(prefetch.held_count() == 0, "the request ends the hold" + label);
+            prefetch.offer(a);
+            if (again) expect(wait_until([&] { return prefetch.held_count() == 1; }), "the next offer is read again" + label);
+        }
+        prefetch.offer(b);
+        expect(wait_until([&] { return prefetch.stats().decoded == (again ? 5U : 2U); }), "each accepted offer is read once" + label);
+        expect(prefetch.stats().planned == (again ? 5U : 2U), "and counted" + label);
+        const auto one = std::filesystem::file_size(tree.root / "art" / "models" / "a.alo") * 22 / 10;
+        expect(prefetch.stats().held_bytes_peak <= 2 * one, "a repeated model is charged once at a time" + label);
+        prefetch.finish();
+        expect(prefetch.held_count() == 0, "a finished prefetch holds nothing" + label);
+    }
+    // Taken while a reader is on it: an offer meanwhile is refused, so no two readers charge one entry.
+    std::atomic<bool> open{false};
+    std::atomic<int> entered{0};
+    eawr::scene::ModelPrefetchOptions options;
+    options.fixed_readers = 2;
+    options.reoffer_taken = true;
+    options.decode_hook = [&](const std::string_view) {
+        ++entered;
+        static_cast<void>(wait_until([&] { return open.load(); }));
+    };
+    eawr::scene::ModelPrefetch prefetch(mounted.value(), options);
+    prefetch.offer(a);
+    expect(wait_until([&] { return entered.load() == 1; }), "a reader is on the model");
+    prefetch.taken(a);
+    prefetch.offer(a);
+    expect(prefetch.stats().planned == 1, "an offer of a model a reader is still on is refused");
+    open = true;
+    // #8465: the reader sees that the model was taken and does not decode it, so its end shows as an accepted offer.
+    expect(wait_until([&] { prefetch.offer(a); return prefetch.stats().planned == 2; }), "that reader ends, and the next offer is accepted");
+    expect(wait_until([&] { return prefetch.held_count() == 1; }), "and read");
+    expect(prefetch.stats().decoded == 1, "only the second reader decodes the model");
+}
+
 // finish() while every reader is blocked inside a decode: it waits for the current files only, drops the queue, and
 // returns once the decodes end. Nothing hangs and nothing is decoded after the stop.
 void prefetch_finish_joins_blocked_readers() {
@@ -1392,6 +1483,7 @@ int main(const int argc, char** argv) {
     disk_classification_rules();
     prefetch_reader_policy();
     prefetched_tables_equal_plain_tables();
+    prefetch_reads_a_taken_model_again();
     prefetch_finish_joins_blocked_readers();
     prefetch_window_and_holds();
     return failures == 0 ? 0 : 1;

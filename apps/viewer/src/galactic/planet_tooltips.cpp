@@ -111,7 +111,7 @@ void GalacticMode::State::service_planet_hover() {
         if (name.empty()) return Ref<Texture2D>{}; // An unauthored name is not a missing asset.
         const auto art = command_texture_optional(name);
         if (art.is_null() && planet_hover_missing.emplace(object, tag).second) {
-            auto note = galactic_view::unresolved_ui_texture_note(name);
+            auto note = galactic_view::unresolved_ui_texture_note(name, command_catalog, object);
             note.object = object; note.tag = tag; pending_texture_notes.push_back(std::move(note));
         }
         return art;

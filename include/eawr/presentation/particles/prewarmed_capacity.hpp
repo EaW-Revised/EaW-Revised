@@ -79,11 +79,20 @@ struct AuthoredCapacity final {
             auto& capacity = result[index];
             capacity.native_requested = static_cast<std::size_t>(std::clamp(native, 0.0, 5003.0));
             capacity.requested = static_cast<std::size_t>(std::clamp(std::max(native, scheduled), 0.0, 5003.0));
+            // An emitter with a stop time emits for the last time at the first event at or past it. One more event covers
+            // the rounding of the clock.
+            const double births = emitter.stop_time > 0
+                ? count * (std::ceil(static_cast<double>(emitter.stop_time) / interval) + 2.0)
+                : static_cast<double>(capacity.requested);
+            capacity.stored = births < static_cast<double>(capacity.requested)
+                ? static_cast<std::size_t>(births) : capacity.requested;
             if (parent != EmitterDefinition::no_parent) {
+                capacity.stored = multiply(capacity.stored, result[parent].stored);
                 capacity.native_requested = multiply(capacity.native_requested, result[parent].native_requested);
                 capacity.requested = multiply(capacity.requested, result[parent].requested);
             }
             if (emitter.creator_id == 35 && emitter.mesh_mode == MeshSpawnMode::every_vertex) {
+                capacity.stored = multiply(capacity.stored, vertices);
                 capacity.native_requested = multiply(capacity.native_requested, vertices);
                 capacity.requested = multiply(capacity.requested, vertices);
             }
@@ -105,6 +114,7 @@ struct AuthoredCapacity final {
     for (auto& capacity : result) {
         const auto extra = std::min(remaining, capacity.requested - capacity.reserved);
         capacity.reserved += extra; remaining -= extra;
+        capacity.stored = std::min(capacity.stored, capacity.reserved);
     }
     return result;
 }
@@ -140,8 +150,41 @@ struct AuthoredCapacity final {
     }
     // The budget-free pass above is only a request calculation; all reserves
     // are assigned after the checked sum succeeds.
-    for (auto& capacity : plan) capacity.reserved = capacity.requested;
+    for (auto& capacity : plan) capacity.reserved = capacity.stored = capacity.requested;
     return core::Result<AuthoredCapacity>::success({std::move(plan), total});
+}
+
+// PS-18: what one attached map effect asks for: every emitter's authored demand (rate, lifetime, burst count, parents and
+// bound vertices) with the scheduling step emitter_capacity_plan allows. There is no minimum, so a light that keeps one
+// particle alive asks for two. A definition none of whose emitters can run still asks for one, so that it is admitted and
+// its own cause is reported when it is prepared.
+[[nodiscard]] inline std::size_t authored_request(const SystemDefinition& system, const std::size_t vertices = 0) {
+    std::size_t total{};
+    for (const auto& capacity : emitter_capacity_plan(system, vertices, 0)) {
+        if (capacity.requested > std::numeric_limits<std::size_t>::max() - total)
+            return std::numeric_limits<std::size_t>::max();
+        total += capacity.requested;
+    }
+    return std::max<std::size_t>(total, 1);
+}
+
+// Project protection against absurd or hostile data, not a limit of the original: PS-18 bounds one emitter and PS-20 found
+// no scene-wide particle cap. An effect past the first limit runs with that much shared between its emitters. A point that
+// no longer fits under the second, the total of one land map, is left out. Both are reported (map_effect_budget_notes).
+// The heaviest land map surveyed for #12302 (stock and mods) asks for 765318 particles, the largest single effect 29975.
+inline constexpr std::size_t map_effect_particle_limit = 65536;
+inline constexpr std::size_t land_map_particle_limit = 1048576;
+// What a land map that already reserves `used` particles may still hand out.
+[[nodiscard]] constexpr std::size_t land_map_particles_left(const std::size_t used) noexcept {
+    return used < land_map_particle_limit ? land_map_particle_limit - used : 0;
+}
+// The budget of the effects attached to a land map's objects, beside the map's own `ordinary` particle placements, which
+// share `capacity`. An explicit total stays a hard control; otherwise only the protection limit bounds the plan, which adds
+// up what the points ask for.
+[[nodiscard]] constexpr std::size_t land_attached_budget(
+    const std::size_t capacity, const std::size_t ordinary, const bool explicit_total) noexcept {
+    if (explicit_total) return capacity > ordinary ? capacity - ordinary : 0;
+    return land_map_particles_left(std::max(capacity, ordinary));
 }
 
 // PL-02, PS-18: automatic production sizing for independent legacy emitters.

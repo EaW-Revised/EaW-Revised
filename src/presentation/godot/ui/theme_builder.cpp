@@ -4,6 +4,7 @@
 #include "eawr/core/diagnostic.hpp"
 
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/transform2d.hpp>
@@ -122,6 +123,27 @@ std::atomic<std::size_t> live_ui_textures{0};
 [[nodiscard]] detail::SharedPageCache<UiTextures::SharedPage>& page_cache() {
     static detail::SharedPageCache<UiTextures::SharedPage> cache;
     return cache;
+}
+
+// One engine texture per picture file and drawn size, for every screen.
+[[nodiscard]] detail::PictureIndex& picture_index() {
+    static detail::PictureIndex index;
+    return index;
+}
+
+[[nodiscard]] Ref<ImageTexture> living_picture(const std::uint64_t id) {
+    return id == 0 ? Ref<ImageTexture>() : Ref<ImageTexture>(Object::cast_to<ImageTexture>(ObjectDB::get_instance(id)));
+}
+
+// The picture file as it sits on disk; empty when the view cannot say (a patched file, a preparation view): not shared.
+[[nodiscard]] std::optional<detail::AtlasStampKey> picture_stamp(const vfs::Vfs& files, const std::string& path,
+                                                                const assets::LooseIcon* icon) {
+    const auto record = icon ? core::Result<vfs::AssetRecord>::success(icon->record) : files.stat(path);
+    if (!record) return std::nullopt;
+    const auto source = files.source_stamp(record.value());
+    if (!source) return std::nullopt;
+    return detail::AtlasStampKey{record.value().canonical_path, record.value().source_id, record.value().layer_id,
+        source->container, source->container_size, source->container_mtime, source->entry_offset, record.value().size};
 }
 
 // --eawr-memory-attribution (the same switch as the other memory diagnostics): one line per UiTextures.
@@ -248,21 +270,31 @@ core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesyst
     return core::Result<Loaded>::success(Loaded{std::move(bound.value()), std::move(textures)});
 }
 
+namespace {
+
+// Every image here is RGBA8 (texture_image converts), so its size is width * height * 4.
+[[nodiscard]] std::uint64_t image_bytes(const Ref<Image>& image) {
+    return static_cast<std::uint64_t>(image->get_width()) * static_cast<std::uint64_t>(image->get_height()) * 4U;
+}
+
+} // namespace
+
 std::uint64_t UiTextures::release_images() {
-    // Every image here is RGBA8 (texture_image converts), so its size is width * height * 4.
-    const auto size_of = [](const Ref<Image>& image) {
-        return static_cast<std::uint64_t>(image->get_width()) * static_cast<std::uint64_t>(image->get_height()) * 4U;
-    };
     std::uint64_t bytes = 0;
     // A private page (no atlas file to read it back from) stays.
     if (page_ && !mtd_path_.empty()) {
-        if (page_.use_count() == 1 && page_->image.is_valid()) bytes += size_of(page_->image);
+        if (page_.use_count() == 1 && page_->image.is_valid()) bytes += image_bytes(page_->image);
         page_.reset();
     }
+    return bytes + release_pictures();
+}
+
+std::uint64_t UiTextures::release_pictures() {
+    std::uint64_t bytes = 0;
     for (auto entry = standalone_.begin(); entry != standalone_.end();) {
         // A picture that failed stays recorded as failed, so it is not asked for again.
         if (entry->second.is_null()) { ++entry; continue; }
-        bytes += size_of(entry->second);
+        bytes += image_bytes(entry->second);
         entry = standalone_.erase(entry);
     }
     return bytes;
@@ -306,6 +338,12 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
     Ref<Image> source;
     Rect2i region;
     std::string key;
+    // A submod's own icon is read outside its merged view; the engine reads a mod's JPEG from the plain one.
+    const std::string file = lower(slot.logical_path);
+    const bool jpeg = file.ends_with(".jpg") || file.ends_with(".jpeg");
+    const bool icon_path = !jpeg && slot.logical_path.starts_with(assets::icon_folder);
+    const auto& files = icon_path ? filesystem_.display_files() : filesystem_;
+    const auto* icon = icon_path ? assets::loose_icons(files)->find(slot.logical_path) : nullptr;
     if (slot.origin == model::TextureOrigin::atlas) {
         const assets::AtlasRectangle& rect = slot.rectangle;
         if (rect.width == 0 || rect.height == 0) return missing_fallback_;
@@ -327,14 +365,31 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
         if (found == standalone_.end()) {
             // Released picture whose slot was cut before: answered from cache_ (its size was kept).
             if (const auto known = standalone_size_.find(slot.logical_path); known != standalone_size_.end()) {
-                if (const auto cached = cache_.find(sized_key("file:" + lower(slot.logical_path), known->second, scale_x, scale_y));
+                if (const auto cached = cache_.find(sized_key("file:" + file, known->second, scale_x, scale_y));
                     cached != cache_.end())
                     return cached->second;
             }
             Ref<Image> image;
+            // Another screen may show this file already: share its texture of this size, else take the pixels from it.
+            if (const auto stamp = picture_stamp(files, slot.logical_path, icon)) {
+                const auto shared = picture_index().find(*stamp, [](const std::uint64_t id) { return living_picture(id).is_valid(); });
+                const Vector2i texels(shared.texel_width, shared.texel_height);
+                const Vector2i wanted = scaled(static_cast<std::uint32_t>(texels.x), static_cast<std::uint32_t>(texels.y), scale_x, scale_y);
+                if (const Ref<ImageTexture> same = living_picture(shared.sized(wanted.x, wanted.y)); same.is_valid()) {
+                    standalone_size_[slot.logical_path] = texels;
+                    cache_.emplace(sized_key("file:" + file, texels, scale_x, scale_y), same);
+                    return same;
+                }
+                if (!shared.made.empty()) {
+                    // RGBA8 without mips: the card gives back exactly the pixels it was given.
+                    if (const Ref<ImageTexture> other = living_picture(shared.made.front().id); other.is_valid()) image = other->get_image();
+                    if (image.is_valid() && (image->get_format() != Image::FORMAT_RGBA8 || image->get_size() != texels)) image.unref();
+                }
+            }
             std::string failure;
-            const std::string path = lower(slot.logical_path);
-            if (path.ends_with(".jpg") || path.ends_with(".jpeg")) {
+            if (image.is_valid()) {
+                // no file is read
+            } else if (jpeg) {
                 // A mod's JPEG (the asset loader reads TGA and DDS): the engine decodes it.
                 auto bytes = filesystem_.open(slot.logical_path);
                 if (bytes && !model::jpeg_refusal(bytes.value()).empty()) {
@@ -353,7 +408,7 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
                 } else {
                     failure = core::format_diagnostic(bytes.error());
                 }
-            } else if (auto loaded = assets::load_texture(filesystem_, slot.logical_path)) {
+            } else if (auto loaded = icon ? icon->load(files) : assets::load_texture(files, slot.logical_path)) {
                 image = texture_image(loaded.value(), failure);
             } else {
                 failure = core::format_diagnostic(loaded.error());
@@ -365,7 +420,7 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
         if (found->second.is_null()) return missing_fallback_;
         source = found->second;
         region = Rect2i(0, 0, source->get_width(), source->get_height());
-        key = "file:" + lower(slot.logical_path);
+        key = "file:" + file;
     } else {
         return missing_fallback_;
     }
@@ -378,6 +433,10 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
     Ref<ImageTexture> texture = ImageTexture::create_from_image(source->get_region(region));
     texture->set_size_override(size);
     cache_.emplace(key, texture);
+    if (slot.origin == model::TextureOrigin::standalone) {
+        if (const auto stamp = picture_stamp(files, slot.logical_path, icon))
+            picture_index().add(*stamp, region.size.x, region.size.y, {size.x, size.y, texture->get_instance_id()});
+    }
     return texture;
 }
 
@@ -468,7 +527,9 @@ bool ThemeBuildTask::step() {
     texture_index_ = font_index_ = 0;
     style_started_ = false;
     counts_.font_variations = variations_.size();
-    return next_ > model_.variations.size();
+    if (next_ <= model_.variations.size()) return false;
+    textures_.release_pictures(); // every slot of this theme has its texture
+    return true;
 }
 
 Ref<Theme> build_theme(const model::ThemeModel& theme_model, UiTextures& textures, FontProvider& fonts,

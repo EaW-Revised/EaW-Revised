@@ -33,10 +33,11 @@
 
 namespace eawr::presentation::godot_backend {
 
-// Draws one variant of a hero frame's art (the shell's own triangles, repeating UVs) on `item`.
+// Draws one variant of a hero frame's art (the shell's own triangles, repeating UVs) on `item`, `effect_time` seconds into
+// its scroll clock (HCB-M1).
 void draw_hero_frame_art(godot::CanvasItem& item, const presentation::ui::HudHeroFrame& frame, std::size_t variant,
                          const presentation::ui::ShellPlacement& placement,
-                         const std::function<godot::Ref<godot::Texture2D>(const std::string& name)>& texture);
+                         const std::function<godot::Ref<godot::Texture2D>(const std::string& name)>& texture, double effect_time);
 
 // The galaxy hero bar's backdrop (WGUI-89): the good hero frame's art behind the bar's portraits, placed by the
 // caller like the frame the portraits sit on. It draws and takes no input.
@@ -58,11 +59,13 @@ public:
     [[nodiscard]] godot::Rect2 art_rect() const;
 
     void _draw() override;
+    void _notification(int what);
 
 protected:
     static void _bind_methods() {}
 
 private:
+    double effect_time_{}; // seconds on the art's scroll clock (HCB-M5)
     Texture texture_;
     const presentation::ui::HudHeroFrame* frame_{};
     std::size_t variant_{};
@@ -162,6 +165,7 @@ private:
     godot::Control* glow_mix_{};
     godot::Control* glow_add_{};
     bool glow_drawn_{};
+    double effect_time_{}; // seconds on the frame art's scroll clock (HCB-M5)
     std::array<std::vector<Icon>, 2> icons_;
     std::optional<std::pair<Tray, std::size_t>> hovered_;
     godot::Vector2 laid_out_{-1.0F, -1.0F};

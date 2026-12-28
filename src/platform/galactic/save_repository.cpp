@@ -63,7 +63,7 @@ core::Result<void> write(const std::string& directory, std::string_view name,
     if (!overwrite && fs::exists(target, error)) return fail<void>("Save already exists; confirm overwrite.");
     if (error) return fail<void>("Cannot inspect save slot: " + error.message());
     const auto report = publish_path_files({{"save", target, std::string(
-        reinterpret_cast<const char*>(bytes.data()), bytes.size())}});
+        reinterpret_cast<const char*>(bytes.data()), bytes.size()), true}});
     if (report.failure) return fail<void>(report.failure->message);
     return core::Result<void>::success();
 }
@@ -128,26 +128,41 @@ LiveSaveSlot describe(const std::string& directory, std::string_view name) {
     const std::lock_guard lock(repository_mutex);
     return describe_unlocked(directory, name);
 }
+namespace {
+core::Result<std::vector<std::string>> names_unlocked(const std::string& directory) {
+    using Names = std::vector<std::string>;
+    if (directory.empty()) return fail<Names>("Save directory is unavailable.");
+    std::error_code error;
+    if (!fs::exists(native_path(directory), error) && !error) return core::Result<Names>::success({});
+    fs::directory_iterator at(native_path(directory), error), end;
+    if (error) return fail<Names>("Cannot list saves: " + error.message());
+    Names names;
+    for (; at != end; at.increment(error)) {
+        if (error) return fail<Names>("Cannot list saves: " + error.message());
+        const auto path = at->path();
+        const auto encoded_name = path.stem().generic_u8string();
+        std::string name(encoded_name.begin(), encoded_name.end());
+        if (path.extension() != ".eawrsave" || !valid_name(name)) continue;
+        names.push_back(std::move(name));
+        if (names.size() > 1024) return fail<Names>("Save list exceeds the 1024-slot limit.");
+    }
+    if (error) return fail<Names>("Cannot list saves: " + error.message());
+    std::sort(names.begin(), names.end());
+    return core::Result<Names>::success(std::move(names));
+}
+} // namespace
+core::Result<std::vector<std::string>> list_names(const std::string& directory) {
+    const std::lock_guard lock(repository_mutex);
+    return names_unlocked(directory);
+}
 core::Result<std::vector<LiveSaveSlot>> list(const std::string& directory) {
     const std::lock_guard lock(repository_mutex);
     using Slots = std::vector<LiveSaveSlot>;
-    if (directory.empty()) return fail<Slots>("Save directory is unavailable.");
-    std::error_code error;
-    if (!fs::exists(native_path(directory), error) && !error) return core::Result<Slots>::success({});
-    fs::directory_iterator at(native_path(directory), error), end;
-    if (error) return fail<Slots>("Cannot list saves: " + error.message());
+    const auto names = names_unlocked(directory);
+    if (!names) return core::Result<Slots>::failure(names.error());
     Slots slots;
-    for (; at != end; at.increment(error)) {
-        if (error) return fail<Slots>("Cannot list saves: " + error.message());
-        const auto path = at->path();
-        const auto encoded_name = path.stem().generic_u8string();
-        const std::string name(encoded_name.begin(), encoded_name.end());
-        if (path.extension() != ".eawrsave" || !valid_name(name)) continue;
-        slots.push_back(describe_unlocked(directory, name));
-        if (slots.size() > 1024) return fail<Slots>("Save list exceeds the 1024-slot limit.");
-    }
-    if (error) return fail<Slots>("Cannot list saves: " + error.message());
-    std::sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    slots.reserve(names.value().size());
+    for (const auto& name : names.value()) slots.push_back(describe_unlocked(directory, name));
     return core::Result<Slots>::success(std::move(slots));
 }
 core::Result<void> erase(const std::string& directory, std::string_view name) {

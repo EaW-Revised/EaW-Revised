@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 // #5345: where a radio button or check box draws its art and caption (docs/behaviour/walks/dialog-toggles.md, DTG-1..4).
 // The original sizes the glyph from the OFF (unchecked) art alone, at the control's top-left corner: the authored rectangle
 // gives only the position. Every state's art (on, hover, disabled) is drawn into that one glyph box, so the glyph is the same
@@ -26,6 +28,12 @@ struct ToggleBox {
 // Viewer hit-area fallback for a push-style radio: a zero authored dimension uses the OFF art.
 // Positive authored dimensions keep their resource size (no minimum imposed on them).
 [[nodiscard]] ToggleSize toggle_minimum_size(ToggleSize authored, ToggleSize off_art) noexcept;
+
+// The minimum size of an ordinary radio or check box, from its OFF art and its one-line caption. The width always holds
+// both. A positive authored height adds no height minimum, so the row keeps its authored rectangle (DTG-4) and neighbouring
+// rows do not overlap; the glyph and caption may draw past it. `authored` is empty for a control with no dialog resource.
+[[nodiscard]] ToggleSize toggle_content_minimum_size(std::optional<ToggleSize> authored, ToggleSize off_art,
+                                                     ToggleSize caption) noexcept;
 
 // The caption's box. Push-style: the glyph box itself, the text centred on it (DTG-3). Otherwise: starts one gap after the
 // glyph, as high as the glyph, so the text is vertically centred on the glyph (DTG-2); it ends at `control_width`.

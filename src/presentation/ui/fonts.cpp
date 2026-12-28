@@ -169,34 +169,89 @@ ResolvedFont resolve_font(const FontRequest& request, const std::string_view lan
     return resolved;
 }
 
-std::vector<std::uint8_t> device_widths(const std::span<const std::byte> font_file, const std::int32_t pixels) {
-    const auto read = [&](const std::size_t at, const std::size_t count) {
-        std::uint32_t value = 0;
-        for (std::size_t index = 0; index < count; ++index)
-            value = (value << 8U) | std::to_integer<std::uint32_t>(font_file[at + index]);
-        return value;
-    };
-    if (pixels <= 0 || pixels > 255 || font_file.size() < 12U) return {};
-    const std::size_t tables = read(4U, 2U);
-    if (font_file.size() < 12U + tables * 16U) return {};
+namespace {
+
+std::uint32_t big_endian(const std::span<const std::byte> bytes, const std::size_t at, const std::size_t count) {
+    std::uint32_t value = 0;
+    for (std::size_t index = 0; index < count; ++index) value = (value << 8U) | std::to_integer<std::uint32_t>(bytes[at + index]);
+    return value;
+}
+
+std::int32_t signed_word(const std::span<const std::byte> bytes, const std::size_t at) {
+    return static_cast<std::int16_t>(big_endian(bytes, at, 2U));
+}
+
+// A table of a TrueType file, empty when the file has none of that tag or is malformed.
+std::span<const std::byte> font_table(const std::span<const std::byte> file, const std::uint32_t tag) {
+    if (file.size() < 12U) return {};
+    const std::size_t tables = big_endian(file, 4U, 2U);
+    if (file.size() < 12U + tables * 16U) return {};
     for (std::size_t table = 0; table < tables; ++table) {
         const std::size_t record = 12U + table * 16U;
-        if (read(record, 4U) != 0x68646D78U) continue; // 'hdmx'
-        const std::size_t offset = read(record + 8U, 4U), length = read(record + 12U, 4U);
-        if (offset > font_file.size() || length > font_file.size() - offset || length < 8U) return {};
-        const std::size_t records = read(offset + 2U, 2U), size = read(offset + 4U, 4U);
-        if (size < 3U || records > (length - 8U) / size) return {};
-        for (std::size_t index = 0; index < records; ++index) {
-            const std::size_t row = offset + 8U + index * size;
-            if (read(row, 1U) != static_cast<std::uint32_t>(pixels)) continue;
-            std::vector<std::uint8_t> widths(size - 2U); // one per glyph, then padding to four bytes
-            for (std::size_t glyph = 0; glyph < widths.size(); ++glyph)
-                widths[glyph] = static_cast<std::uint8_t>(read(row + 2U + glyph, 1U));
-            return widths;
-        }
-        return {};
+        if (big_endian(file, record, 4U) != tag) continue;
+        const std::size_t offset = big_endian(file, record + 8U, 4U), length = big_endian(file, record + 12U, 4U);
+        return offset > file.size() || length > file.size() - offset ? std::span<const std::byte>{} : file.subspan(offset, length);
     }
     return {};
+}
+
+} // namespace
+
+std::vector<std::uint8_t> device_widths(const std::span<const std::byte> font_file, const std::int32_t pixels) {
+    const auto table = font_table(font_file, 0x68646D78U); // 'hdmx'
+    if (pixels <= 0 || pixels > 255 || table.size() < 8U) return {};
+    const std::size_t records = big_endian(table, 2U, 2U), size = big_endian(table, 4U, 4U);
+    if (size < 3U || records > (table.size() - 8U) / size) return {};
+    for (std::size_t index = 0; index < records; ++index) {
+        const std::size_t row = 8U + index * size;
+        if (big_endian(table, row, 1U) != static_cast<std::uint32_t>(pixels)) continue;
+        std::vector<std::uint8_t> widths(size - 2U); // one per glyph, then padding to four bytes
+        for (std::size_t glyph = 0; glyph < widths.size(); ++glyph)
+            widths[glyph] = static_cast<std::uint8_t>(big_endian(table, row + 2U + glyph, 1U));
+        return widths;
+    }
+    return {};
+}
+
+std::optional<DeviceSize> device_size(const std::span<const std::byte> font_file, const std::int32_t cell_height, const std::int32_t average) {
+    const auto head = font_table(font_file, 0x68656164U), os2 = font_table(font_file, 0x4F532F32U); // 'head', 'OS/2'
+    if (cell_height <= 0 || average < 0 || head.size() < 20U || os2.size() < 78U) return std::nullopt;
+    const double em = big_endian(head, 18U, 2U), letter = signed_word(os2, 2U);
+    const double ascent = big_endian(os2, 74U, 2U), descent = big_endian(os2, 76U, 2U);
+    if (em <= 0 || letter <= 0 || ascent + descent <= 0) return std::nullopt;
+    const double proportion = cell_height * em / (ascent + descent);
+    DeviceSize out;
+    // The rows for square pixels: one per size in ascending order, with the cell's top and bottom in pixels.
+    const auto table = font_table(font_file, 0x56444D58U); // 'VDMX'
+    const std::size_t ratios = table.size() < 6U ? 0U : big_endian(table, 4U, 2U);
+    for (std::size_t index = 0; index < ratios && 6U + ratios * 6U <= table.size(); ++index) {
+        const std::size_t ratio = 6U + index * 4U;
+        const auto x = big_endian(table, ratio + 1U, 1U);
+        if (x != 0U && (big_endian(table, ratio + 2U, 1U) > x || x > big_endian(table, ratio + 3U, 1U))) continue;
+        const std::size_t group = big_endian(table, 6U + ratios * 4U + index * 2U, 2U);
+        if (group + 4U > table.size()) break;
+        const std::size_t rows = big_endian(table, group, 2U);
+        if (rows > (table.size() - group - 4U) / 6U) break;
+        for (std::size_t row = 0; row < rows; ++row) {
+            const std::size_t at = group + 4U + row * 6U;
+            const TextCell cell{signed_word(table, at + 2U), -signed_word(table, at + 4U)};
+            if (cell.ascent + cell.descent > cell_height) break;
+            // Higher than the whole table: its last row decides nothing.
+            if (row + 1U == rows && cell.ascent + cell.descent < cell_height) { out = {}; break; }
+            out.pixels = static_cast<std::int32_t>(big_endian(table, at, 2U));
+            out.cell = cell;
+        }
+        break;
+    }
+    if (out.pixels <= 0 || out.cell.ascent + out.cell.descent <= 0) {
+        out.pixels = std::max(1, static_cast<std::int32_t>(std::lround(proportion)));
+        out.cell = {static_cast<std::int32_t>(std::lround(ascent * out.pixels / em)),
+                    static_cast<std::int32_t>(std::lround(descent * out.pixels / em))};
+    }
+    // An asked width counts against the letters of the plain proportion, so it shrinks or grows with the size picked.
+    out.across = average == 0 ? out.pixels : average * em / letter * out.pixels / proportion;
+    out.average = static_cast<std::int32_t>(std::lround(letter * out.across / em));
+    return out;
 }
 
 TextCell gdi_text_cell(const FontCache& cache, const ResolvedFont& resolved, const std::int32_t glyph_height) noexcept {

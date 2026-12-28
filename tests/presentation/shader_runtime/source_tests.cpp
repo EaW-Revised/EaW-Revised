@@ -64,6 +64,7 @@ void setup(Fixture& f) {
     write(f.path / "leaf/art/shaders/cycle.fx", "#include \"cycle.fx\"\n");
     write(f.path / "leaf/art/shaders/escape.fx", "#include \"../../../outside.fxh\"\n");
     write(f.path / "leaf/art/shaders/missing.fx", "#include \"missing.fxh\"\n");
+    write(f.path / "leaf/art/shaders/unclosed.fx", std::string("#include \"\0\"\n", 13U));
     write(f.path / "leaf/art/shaders/repeat.fx", "#include \"empty.fxh\"\n#include \"empty.fxh\"\n");
     write(f.path / "leaf/art/shaders/empty.fxh", "");
     write(f.path / "leaf/art/shaders/sub/polarity.fx", "#include \"choice.fxh\"\n#include <choice.fxh>\n");
@@ -118,6 +119,7 @@ void package_tests(const std::filesystem::path& package) {
         check(!bad.source && bad.diagnostic && bad.diagnostic->reason == reason && bad.opened == bad.closed,
             "typed include failure and deterministic cleanup");
     }
+    check(!preprocess_source(compiler, provider, "data/art/shaders/unclosed.fx").source, "a file name without its end is refused");
     for (int mode = 0; mode < 5; ++mode) {
         SourceLimits limit;
         if (mode == 0) limit.depth = 1;
@@ -171,6 +173,20 @@ void package_tests(const std::filesystem::path& package) {
         check(!bad.stage && bad.diagnostic->reason == SourceFailure::compiler_failure, "failure output never transfers ownership");
         check(compile_source_stage(compiler, *m1.source, m1.source->expanded, "main", "vs_2_0").stage.has_value(), "success after failure cleanup");
     }
+    // Damaged text that ends with a message of the compiler.
+    for (const auto* text : {"float f(float4 c={1,2,3,4,5,6}){return c.x;} float4 main():COLOR{return f(0);}",
+             "float4 main():COLOR{switch(missing){case 0:break;}return 0;}", "texture x; float4 main():COLOR{return !x;}",
+             "texture x; float4 main():COLOR{return ~x;}", "texture x; float4 main():COLOR{return x>0;}",
+             "texture x; float4 main():COLOR{return x&1;}", "texture x; float4 main():COLOR{return x<<1;}",
+             "void nothing; float4 main():COLOR{return 0;}", "struct S{float4 a;void b;}; float4 main():COLOR{S s;s.a=0;return s.a;}",
+             "#define A B B\n#define B A A\nfloat4 main():COLOR{return A;}"}) {
+        const auto bad = compile_source_stage(compiler, *m1.source, bytes(text), "main", "ps_3_0");
+        check(!bad.stage && bad.diagnostic->reason == SourceFailure::compiler_failure, text);
+    }
+    // Valid text: a transposed number, and a macro that changes between the parts of its own call.
+    for (const auto* text : {"float a; float4 main():COLOR{float b=transpose(a*2.0);return b+transpose(a);}",
+             "#define F(x) x\nfloat4 main():COLOR{return F(\n#undef F\n1);}", "#define F(x) x\nfloat4 main():COLOR{return F(\n#define F(x) 2\n1);}"})
+        check(compile_source_stage(compiler, *m1.source, bytes(text), "main", "ps_3_0").stage.has_value(), text);
     check(compile_source_stage(compiler, *m1.source, m1.source->expanded, "absent", "vs_2_0").diagnostic->reason == SourceFailure::compiler_failure,
         "entry mismatch remains compile failure");
     check(compile_source_stage(compiler, *m1.source, m1.source->expanded, "main", "vs_9_9").diagnostic->reason == SourceFailure::unsupported_profile,

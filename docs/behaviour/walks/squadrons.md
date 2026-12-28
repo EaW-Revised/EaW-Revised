@@ -498,6 +498,10 @@ conversion; the retail rotation read-back remains unverified.
     cell coordinates. Space placement also applies that object's `Layer_Z_Adjust`.
     The member's degenerate-movement follow-up excludes members of a team; it does not
     replace their destination with the container's.
+    Ours (TL-13): the squadron stops on teleport, its hold is the leader's own new point, its
+    formation base the container's, and it gives up the idle and combat cells it held.
+    Queued move legs are dropped, as by an ordinary Stop. A lone fighter, its own container
+    (WHE-SQ-02), lands on the point once.
   - Lua `Face_Immediate` calls immediate facing. Its inspected space entry changes facing
     without writing desired position; the separate land position-adjustment branch does not
     apply. WSQ-06 consequently reads the leader's retained post-teleport destination.
@@ -585,7 +589,7 @@ Our code: `src/sim/tactical/fighters_motion.cpp` and `src/sim/tactical/fighters_
 | **WSQ-51** | `roster_offset`: the surviving roster | current roster order closes the slots after a death (FM-10) |
 | WSQ-52 | none | missing (part of the WSQ-18a gap) |
 | WSQ-54, WSQ-56 to WSQ-57 | squadron frame, FC-01 | same |
-| WSQ-58 | `bind_squadrons` initializes the hold of a squadron placed at the start from its leader's point (the staged teleport's destination; the container's point stays the formation base), `launch` from the bay or spawner point | hangar creation matches; placed squadrons match the teleported-leader destination at S-97 sample zero (`test_placed_idle_hold`); scripted teleport/immediate-facing consumers remain missing (legacy EAWR-2389); recorded pose replacement alone does not restore retained hold |
+| WSQ-58 | `bind_squadrons` initializes the hold of a squadron placed at the start from its leader's point (the staged teleport's destination; the container's point stays the formation base), `launch` from the bay or spawner point | hangar creation matches; placed squadrons match the teleported-leader destination at S-97 sample zero (`test_placed_idle_hold`); a scripted teleport resets the hold to the leader's landing point (`test_script_teleport_squadron_hold`); recorded pose replacement alone does not restore retained hold |
 | WSQ-59 | a move given to one craft is accepted, ends the team's ion shot and Hunt (abilities WAB-40, WAB-51) and changes nothing on the craft | same; an attack given to one craft still gives it its own target (not traced, fidelity list) |
 
 **The runaway note (dogfight craft dispersion, scatter and burst timing, and long-battle soak).** FoC's speed rules (WSQ-37) let a follower fly

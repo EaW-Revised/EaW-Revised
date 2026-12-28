@@ -13,7 +13,7 @@
 // reflection reconciliation, sampler policy, renderer wrappers and admission.
 namespace eawr::presentation::shader_lowering {
 
-inline constexpr std::uint32_t policy_version = 3U;
+inline constexpr std::uint32_t policy_version = 4U;
 enum class Stage { vertex, fragment };
 enum class Scalar { floating, signed_integer, unsigned_integer, boolean, sampler_2d };
 struct Type final {
@@ -56,15 +56,25 @@ struct Uniform final {
 struct Statistics final {
     std::size_t tokens{}, symbols{}, nodes{}, work{}, emitted_bytes{}, maximum_depth{};
 };
+// S-40: the operations whose result for zero, a negative or an infinite operand the original's shader model defines and
+// GLSL does not. A lowered function calls them by name; arithmetic_source() supplies the definitions.
+enum class Arithmetic : std::uint32_t { logarithm, reciprocal, reciprocal_root, product, dot, power };
 struct LoweredStage final {
     std::uint32_t version{policy_version};
     Stage stage{};
     std::string function_name, function_source;
+    // The definitions function_source calls; the caller emits arithmetic_source() of both stages' union once, before them.
+    std::uint32_t arithmetic{};
     // Ports are function parameters in this order. Uniforms must be declared
     // by the caller with exactly these types/names and qualified sampler policy.
     // Neither source spelling nor preliminary layout is a semantic association.
     std::vector<Port> ports;
     std::vector<Uniform> uniforms;
+    // Each direct sampler read names its flattened uniform and the emitted
+    // prefix up to the coordinate expression. Material assembly can supply
+    // a scene sampler without parsing shader text or guessing from a name.
+    struct Sample final { std::size_t uniform{}, begin{}, coordinates{}; };
+    std::vector<Sample> samples;
     Statistics statistics;
 };
 struct Limits final {
@@ -85,6 +95,9 @@ struct Limits final {
 // This is a function fragment, not a complete/admitted Godot material.
 [[nodiscard]] core::Result<LoweredStage> lower_stage(std::string_view source,
     Stage stage, std::string_view logical_source = {}, Limits limits = {});
+
+// The definitions named by a LoweredStage::arithmetic value (or the union of several), in an order that compiles.
+[[nodiscard]] std::string arithmetic_source(std::uint32_t used);
 
 namespace diagnostic_codes {
 inline constexpr std::string_view syntax = "EAWR-SHADER-LOWER-0001";

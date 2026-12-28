@@ -195,6 +195,13 @@ struct EngineContractAccess {
         e.host_->types.clear();
         for (const auto& row : e.host_->setup.content.types) e.host_->types.emplace(row.type_id, &row);
     }
+    // A second team that names another type with the same carrier; `minimum` is the number of units it insists on.
+    static void second_carried_team(Engine& e, std::int32_t minimum) {
+        auto& force = e.plans_.front().taskforces.front();
+        auto team = force.teams.front(); team.types = {101}; team.min_count = minimum; force.teams.push_back(team);
+    }
+    // Where the player's random stream stands: equal after equal draws.
+    static std::uint32_t stream_state(Engine& e) { return player(e).sync.seed(); }
     static void base_preference_fixture(Engine& e) {
         base_fixture(e, false);
         e.plans_.front().taskforces.front().teams.front().types = {200, 100};

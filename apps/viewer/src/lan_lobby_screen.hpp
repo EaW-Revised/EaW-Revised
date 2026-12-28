@@ -70,7 +70,7 @@ public:
         std::string language{"ENGLISH"};
         // The transport; null makes the real TCP one. A presentation fixture passes a fake.
         std::shared_ptr<LanMatch> match;
-        // Where the match's desync diagnostics go; empty uses the transport's default.
+        // Where the LAN and online matches' desync diagnostics go; empty uses lan-desync in the user-data folder.
         std::filesystem::path diagnostic_root;
         std::uint64_t input_delay{3};
         // Where the game list, the players and the chat come from, and where the lobby's own presence
@@ -362,6 +362,8 @@ private:
     void build_options_overlay();
     void build_galactic_options_overlay();
     void show_galactic_options_values();
+    [[nodiscard]] sim::galactic::MpLobbyCustomValues galactic_custom_values(const net::GalacticLobbyOptions& options) const;
+    void show_galactic_custom_values(const net::GalacticLobbyOptions& options);
     void close_galactic_options(bool accept);
     void reset_galactic_options();
     void open_options();
@@ -375,6 +377,7 @@ private:
     void join_address(const std::string& address, const std::string& game);
     void select_source(presentation::ui::LobbySourceKind source);
     std::shared_ptr<presentation::ui::LobbyGameSource> lan_source();
+    [[nodiscard]] std::filesystem::path diagnostic_root() const;
     bool configure_online_match();
     void cancel_join();
     void join_code(const std::string& code);

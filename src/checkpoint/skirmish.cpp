@@ -4,6 +4,7 @@
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -154,6 +155,23 @@ Identities skirmish_identities(const Digest& content, const Digest& scripts) {
     return result;
 }
 
+core::Result<void> check_skirmish_save_version(const Checkpoint& saved, const std::string_view path) {
+    constexpr std::array versions{std::pair{SectionId::seats, seats_section_version},
+        std::pair{SectionId::child_log, child_log_section_version}, std::pair{SectionId::child_state, child_state_section_version},
+        std::pair{SectionId::land_state, land_state_section_version}, std::pair{SectionId::tactical_host, tactical_host_section_version}};
+    for (const auto& [id, version] : versions) {
+        const auto* section = saved.find(id);
+        if (!section || section->version == version) continue;
+        const bool older = section->version < version;
+        auto refusal = detail::diagnostic(diagnostic_codes::version, std::string("save version too ") + (older ? "old" : "new") + ": section "
+            + std::string(section_name(section->id)) + " version " + std::to_string(section->version) + " (this build reads "
+            + std::to_string(version) + ")", path);
+        refusal.source_id = std::string(older ? source_older_build : source_newer_build);
+        return core::Result<void>::failure(std::move(refusal));
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<Bytes> save_skirmish_checkpoint(auth::ScriptedTacticalSession& session, const std::span<const Seat> seats,
     const Identities& build) {
     const auto& world = session.world();
@@ -191,9 +209,7 @@ core::Result<SkirmishRestore> load_skirmish_checkpoint(const std::span<const std
     const auto* host_section = parsed.value().find(SectionId::tactical_host);
     if (!host_section) return fail<SkirmishRestore>("a skirmish save needs the tactical-host section", path,
         diagnostic_codes::inconsistent);
-    if (host_section->version != tactical_host_section_version)
-        return fail<SkirmishRestore>("section tactical-host version " + std::to_string(host_section->version)
-            + " is not this build's version " + std::to_string(tactical_host_section_version), path, diagnostic_codes::version);
+    if (auto version = check_skirmish_save_version(parsed.value(), path); !version) return Restore::failure(version.error());
     auto host = decode_tactical_host(host_section->bytes, path);
     if (!host) return Restore::failure(host.error());
     auto battle = load_tactical_checkpoint(bytes, build, world_factory, executor, path);

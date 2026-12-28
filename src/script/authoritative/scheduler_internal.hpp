@@ -82,6 +82,7 @@ struct Staging {
     std::vector<ScriptEvent> posts;
     std::vector<ScriptEvent> timers;
     std::vector<ScriptDiagnostic> diagnostics;
+    std::set<std::string, std::less<>> overflow_codes; // the codes in `diagnostics` once it reached its bound this service; not saved
     std::vector<ScriptDiagnostic> log; // print output; rolled back with the call that wrote it
 };
 
@@ -128,9 +129,12 @@ struct Instance {
     std::vector<ThreadSlot> slots;
     std::int64_t current_thread{-1};
     bool exit_requested{};
+    bool exit_called{}; // the script itself called _ScriptExit (a binding may also request the exit); told by ask(), not saved or hashed
     InstanceOutcome outcome{InstanceOutcome::running};
     // Which logical quota the last raise hit (named in the fault diagnostic); invocation-local, not saved or hashed.
     const char* quota_kind{};
+    const Value* call_facts{}; // the running call event's parameter, in the inbox; null between calls; not saved or hashed
+    std::vector<std::optional<Value>>* answers{}; // ScriptScheduler::ask: where its questions' results go; null in every service
     bool rolled_back{}; // invocation-local; not saved or hashed
     // Bumped by every pump-level mark: an in-place presentation replacement saves the earlier value once per epoch (not saved or hashed).
     mutable std::uint64_t presentation_epoch{};
@@ -258,7 +262,8 @@ void install_bindings(Instance& instance);
 void push_value(lua_State* state, const Value& value);
 void add_diagnostic(Instance& instance, std::string_view code, std::string message);
 // An uncaught protected Lua call failed, rather than an API reporting a fallback.
-void add_lua_error(Instance& instance, std::string_view code, std::string message);
+// `place` (null: unknown) fills the diagnostic's script, line and traceback.
+void add_lua_error(Instance& instance, std::string_view code, std::string message, const sf::ScriptPlace* place);
 void end_slot(Instance& instance, std::size_t slot);
 
 // #9731 serial round (bindings.cpp): the host-side mirror of the binding wrapper for a suspended call. The binding of

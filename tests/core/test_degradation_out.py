@@ -89,7 +89,8 @@ def main() -> int:
                                       ("swapped", f"{second};{first}", ["workshop:222", "workshop:111"]),
                                       # An empty segment is flagged by name, never named after the working folder.
                                       ("empty", f"{first};;{second}", ["workshop:111", "unknown:empty-chain-segment-mod-parent-1",
-                                                                       "workshop:222"])):
+                                                                       "workshop:222"]),
+                                      ("leading", f";{first}", ["unknown:empty-chain-segment-mod", "workshop:111"])):
             mod_file = root / f"mods-{name}.json"
             completed = run(args.program, "--replay", str(missing), "--mod-root", chain, "--degradation-out", str(mod_file))
             if not mod_file.is_file():
@@ -109,6 +110,9 @@ def main() -> int:
                 ("campaign", ["--galactic", "Some_Campaign", "--game-root", str(root / "none")], "Some_Campaign"),
                 ("campaign-path", ["--galactic", str(root / "dir" / "Other.xml"), "--game-root", str(root / "none")], "Other"),
                 ("map", ["--skirmish", "m2", "--map", str(root / "maps" / "_mp_x.ted"), "--game-root", str(root / "none")], "_mp_x"),
+                # The extension goes in any letter case, as in tools/ci/degradation_sweep.py.
+                ("campaign-upper", ["--galactic", "Other.XML", "--game-root", str(root / "none")], "Other"),
+                ("map-upper", ["--skirmish", "m2", "--map", str(root / "maps" / "_MP_X.TED"), "--game-root", str(root / "none")], "_MP_X"),
                 ("setup", ["--skirmish", "m2", "--game-root", str(root / "none")], "m2"),
                 ("replay", ["--replay", str(missing), "--hash-out", str(root / "h.csv")], "")):
             run_file = root / f"run-{name}.json"

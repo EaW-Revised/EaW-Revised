@@ -24,15 +24,17 @@ GODOT = os.environ.get("EAWR_GODOT_EXECUTABLE")
 
 
 def write_scene(root: Path, draws: list[tuple[str, str, tuple[int, int, int, int], float, float]],
-                *, reverse_winding: bool = False) -> Path:
-    """Draw = (name, shader, texture RGBA, material alpha, source Z offset)."""
+                *, reverse_winding: bool = False, normal: tuple[float, float, float] = (0.0, 0.0, 1.0),
+                yaw: float = 0.0, decoration: bool = False) -> Path:
+    """Draw = (name, shader, texture RGBA, material alpha, source Z offset). ``normal`` is stored on every vertex, ``yaw``
+    turns every placement (degrees), ``decoration`` flags every type with Is_Decoration."""
     saved = (scene_fixture.OBJECTS, scene_fixture.PLACEMENTS, scene_fixture.MODELS,
              scene_fixture.TEXTURES, scene_fixture._box, scene_fixture._chunk)
 
     def quad(half_x: float, half_y: float, height: float):
         points = [(-half_x, -half_y, height), (half_x, -half_y, height),
                   (half_x, half_y, height), (-half_x, half_y, height)]
-        vertices = [(point, (0.0, 0.0, 1.0), uv) for point, uv in zip(
+        vertices = [(point, normal, uv) for point, uv in zip(
             points, ((0, 0), (1, 0), (1, 1), (0, 1)))]
         # ALO's outward order: counter-clockwise about the +Z normal.
         indices = [0, 1, 2, 0, 2, 3]
@@ -56,7 +58,7 @@ def write_scene(root: Path, draws: list[tuple[str, str, tuple[int, int, int, int
             for name, *_ in draws
         }
         scene_fixture.PLACEMENTS = [
-            (name, (320.0, 240.0, z), (0.0, 0.0, 0.0))
+            (name, (320.0, 240.0, z), (0.0, 0.0, yaw))
             for name, _, _, _, z in draws
         ]
         scene_fixture.MODELS = {
@@ -70,14 +72,20 @@ def write_scene(root: Path, draws: list[tuple[str, str, tuple[int, int, int, int
         })
         scene_fixture._box = quad
         scene_fixture._chunk = chunk
-        return scene_fixture.write_fixture_root(root)
+        written = scene_fixture.write_fixture_root(root)
+        if decoration:
+            objects = written / "GameData/Data/XML/eawr_scene_objects.xml"
+            text = objects.read_text(encoding="utf-8")
+            objects.write_text(text.replace("</Land_Model_Name>",
+                "</Land_Model_Name>\n    <Is_Decoration>Yes</Is_Decoration>"), encoding="utf-8")
+        return written
     finally:
         (scene_fixture.OBJECTS, scene_fixture.PLACEMENTS, scene_fixture.MODELS,
          scene_fixture.TEXTURES, scene_fixture._box, scene_fixture._chunk) = saved
 
 
 def run(root: Path, target: Path, *, populate: bool = True,
-        allow_unverified: bool = False) -> tuple[dict, Image.Image]:
+        allow_unverified: bool = False, extra: tuple[str, ...] = ()) -> tuple[dict, Image.Image]:
     report = target.with_suffix(".json")
     capture = target.with_suffix(".png")
     command = [GODOT, "--path", str(ROOT / "apps/viewer/project"), "--",
@@ -86,6 +94,7 @@ def run(root: Path, target: Path, *, populate: bool = True,
                "--eawr-capture", str(capture)]
     if populate:
         command.append("--eawr-populate")
+    command.extend(extra)
     completed = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, check=False, timeout=180)
     if not report.is_file():
@@ -179,6 +188,26 @@ class BatchMeshAlphaGraphical(unittest.TestCase):
                                 "near alpha placement must contribute to the overlap pixel")
             self.assertNotEqual(overlap, centre(near_image, near_report),
                                 "far alpha placement must contribute to the overlap pixel")
+
+    def test_a_merged_decoration_keeps_its_light_when_turned(self):
+        """BML-01: the original copies a merged decoration's normals unturned, so its turn does not change its light. The
+        same model without the flag is lit by its real facing."""
+        shown: dict[tuple[bool, float], tuple[int, int, int]] = {}
+        with tempfile.TemporaryDirectory(prefix="eawr-batch-merged-") as temporary:
+            path = Path(temporary)
+            for decoration in (False, True):
+                for yaw in (0.0, 90.0, 180.0, 270.0):
+                    label = f"{'merged' if decoration else 'plain'}_{int(yaw)}"
+                    # Texture alpha zero: no highlight, only the light on the normal.
+                    root = write_scene(path / label, [("EAWR_MERGED", "BatchMeshGloss.fx", (160, 160, 160, 0), 1.0, 0.0)],
+                                       normal=(1.0, 0.0, 0.0), yaw=yaw, decoration=decoration)
+                    report, image = run(root, path / label, extra=("--eawr-lighting", "sh"))
+                    self.assertEqual(report["populate"]["surfaces_failed"], 0)
+                    shown[decoration, yaw] = centre(image, report)
+        plain = [sum(shown[False, yaw]) for yaw in (0.0, 90.0, 180.0, 270.0)]
+        self.assertGreater(max(plain) - min(plain), 30, f"a turned plain object must change its light: {shown}")
+        merged = {shown[True, yaw] for yaw in (0.0, 90.0, 180.0, 270.0)}
+        self.assertEqual(len(merged), 1, f"a merged decoration has one light in every turn: {shown}")
 
 
 if __name__ == "__main__":

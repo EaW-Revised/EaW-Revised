@@ -173,9 +173,19 @@ public:
             view_.phase = LanPhase::running; view_.recovery = LanRecovery::recovered; view_.desync_tick = 120; view_.diagnostic_available = true;
         }
         else if (state == "barrier") { view_.phase = LanPhase::barrier; }
+        else if (state == "load_timeout") {
+            view_.phase = LanPhase::ended; view_.reason = LanReason::timeout;
+            failed_driver_ = view_.load_cancelled = true;
+            view_.peer_name = "Mira"; view_.diagnostic_code = "EAWR-NET-0306";
+            view_.message = lan_load_timeout_message(view_.peer_name, false) + "\n" + view_.diagnostic_code;
+        }
         else if (state == "peer_left" || state == "failed_peer") {
             view_.phase = LanPhase::ended; view_.reason = LanReason::peer_left;
             failed_driver_ = state == "failed_peer";
+            if (failed_driver_) {
+                view_.diagnostic_code = "EAWR-NET-0305";
+                view_.message = std::string(lan_setup_connection_message(view_.diagnostic_code)) + "\n" + view_.diagnostic_code;
+            }
         }
         else if (state == "desync") { view_.phase = LanPhase::ended; view_.reason = LanReason::desync; view_.desync_tick = 120; view_.bundle_path = "out/desync/match-120"; }
         else if (state == "result" || state == "result_join") {
@@ -276,10 +286,10 @@ public:
             return stepped ? core::Result<bool>::success(true) : core::Result<bool>::failure(stepped.error());
         };
         if (!failed_driver_) return {};
-        return [](platform::LiveStepContext&, std::span<const sim::tactical::PlayerCommand>, std::uint64_t) {
+        return [timeout = view_.load_cancelled](platform::LiveStepContext&, std::span<const sim::tactical::PlayerCommand>, std::uint64_t) {
             core::Diagnostic diagnostic;
-            diagnostic.code = "EAWR-NET-0305";
-            diagnostic.message = "Presentation fixture peer closed before tick zero.";
+            diagnostic.code = timeout ? "EAWR-NET-0306" : "EAWR-NET-0305";
+            diagnostic.message = timeout ? lan_load_timeout_message("Mira", false) : "Presentation fixture peer closed before tick zero.";
             return core::Result<bool>::failure(std::move(diagnostic));
         };
     }

@@ -477,6 +477,24 @@ def test_other_nebula_backdrops_move_in_lit_views(self):
 
 
 @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"),
+                     "set EAWR_EAW_GAME_ROOT for the stars of the stock sky")
+def test_stock_star_sky_draws_its_particle_point(self):
+    # SKY-12388-01: the bright stars are a particle point of the sky model, not one of its meshes. The other point names no
+    # file; the report says so instead of leaving it out in silence.
+    root = pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"])
+    with tempfile.TemporaryDirectory(prefix="eawr-star-points-") as temporary:
+        code, result, _ = self._run(root, "data/art/maps/_mp_space_saleucami.ted", pathlib.Path(temporary), "saleucami",
+                                    ("--eawr-populate", "--eawr-map-effects", "off"))
+        self.assertEqual(code, 0, result["failure"])
+    points = {item["mesh"].lower(): item for item in result["space"]["surfaces"]
+              if item["role"] == "primary_sky" and item["mesh"].lower() in ("p_stars_med", "lensflare0")}
+    self.assertEqual(points["p_stars_med"]["status"], "drawn", points)
+    self.assertEqual(points["p_stars_med"]["pass"], "transparent", points)
+    self.assertEqual(points["lensflare0"]["status"], "not_drawn", points)
+    self.assertIn("no model or particle file", points["lensflare0"]["cause"])
+
+
+@unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"),
                      "set EAWR_EAW_GAME_ROOT for the galactic planet map markers")
 def test_planet_map_marker_models_are_not_environment(self):
     # #3077: every galactic planet space map places a Death_Star_Position

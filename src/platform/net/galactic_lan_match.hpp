@@ -39,7 +39,10 @@ enum class GalacticLanReason { none, completed, local_left, link_lost, stalled, 
 // match is reconnecting to the others; the rest follow the recovery service (docs/galactic-mp-recovery.md).
 enum class GalacticLanRejoinStage : std::uint8_t { none, waiting, requesting, receiving, restoring, catching_up, syncing };
 struct GalacticLanRejoin {
-    bool offered{};               // the player lost the connection and may press Rejoin now (3+ seat match, base available)
+    bool offered{};               // the player lost the connection and may press Rejoin now (base available)
+    bool can_continue_alone{};    // the guest of a match that is down to two lost the host: continue_alone() works now
+    std::uint32_t holder{};       // who keeps the campaign then (the host is 0)
+    bool host_waits{};            // that guest's match still waits too: the online host holds the game for up to galactic_lan_drop_wait
     std::string unavailable;      // why a lost connection offers no Rejoin: two_player | divergent | quarantined | seat_released | no_base (empty: n/a)
     GalacticLanRejoinStage stage{};
     bool retrying{};              // online: an attempt failed for the network; the match keeps trying while the room holds the seat
@@ -73,9 +76,11 @@ struct GalacticLanDisconnect {
     bool removing{};                           // the host is removing a player: the players are agreeing
 };
 
+enum class GalacticLanClockRequest : std::uint8_t { pause, speed };
 struct GalacticLanClockRefusal {
     sim::SeatId seat{};
     std::uint64_t completed_tick{};
+    GalacticLanClockRequest request{};
 };
 struct GalacticLanView {
     GalacticLanPhase phase{GalacticLanPhase::connecting};
@@ -88,7 +93,7 @@ struct GalacticLanView {
     // link, a silent peer, a departure that timed out or a lost pair.
     std::vector<sim::SeatId> departed_quit, departed_lost;
     std::string diagnostic_code, message;
-    std::vector<GalacticLanClockRefusal> clock_refusals; // Latest refusal per seat; UI frames may skip ticks.
+    std::vector<GalacticLanClockRefusal> clock_refusals; // Latest refusal per seat and request; UI frames may skip ticks.
     std::optional<net::GalacticRecoveryAnchor> recovery_anchor;
     std::string recovery_refusal;
     GalacticLanRejoin rejoin;
@@ -96,6 +101,7 @@ struct GalacticLanView {
     // #11147: seats whose player the host removed, in the order this peer heard of them; they may not come back.
     std::vector<sim::SeatId> removed_by_host;
     bool may_remove{};     // this peer is the host of an online room of three or more: remove_player works
+    bool split{};          // this player continued alone: the campaign is separate from the other player's for good
     bool recovery_ended{}; // The match ended because recovery quarantined this peer (the refusal is why), not a plain quit.
     bool clock_paused{}; // Current agreed player pause, excluding the child-owned strategic hold.
     std::uint64_t clock_change_tick{};
@@ -109,6 +115,7 @@ struct GalacticLanView {
     std::uint64_t net_input_delay{}, net_lead_ticks{};
     double net_local_tick_ms{};
     double net_poll_gap_ms{};
+    double net_tick_ms{1000.0 / 30.0}; // one session tick at the agreed galaxy or battle speed
 };
 // #5355: a Q24 speed factor as the players read it ("2x", "0.5x", "1.25x"); presentation only.
 [[nodiscard]] inline std::string speed_factor_text(const std::int64_t raw) {
@@ -138,15 +145,17 @@ inline constexpr std::uint64_t galactic_lan_silent_ms = 30'000;
 // #11147 (owner 12-21): how long the disconnect dialog offers its choice before the match goes on by itself.
 inline constexpr std::chrono::seconds galactic_lan_drop_wait{60};
 
-// #11147: the pair-loss options of an online room of three or more, from the hooks the lobby filled in. A galactic match gives
+// #11147, #11358: the pair-loss options of an online room, from the hooks the lobby filled in. A galactic match gives
 // a missing player up 55 s after the loss, removes the seat when the 60 s window ends (the disconnect dialog's countdown) or at
 // once when a player chooses to keep the seat open, and leaves the room's seat for their Rejoin. Skirmish goes on waiting for
 // the room, as before.
+// While only two are left, from the start or later (#11439), the host alone decides: it waits as long, then plays on, and keeps the campaign.
 [[nodiscard]] inline net::MeshIncidentOptions online_room_mesh(net::MeshIncidentOptions mesh, const bool galactic) {
     if (galactic) {
         // The window is the repair grace and the agreement's 10 s decision window; the seat is given up 5 s before its end.
         mesh.repair_grace = galactic_lan_drop_wait - std::chrono::seconds{10};
         mesh.drop_after = galactic_lan_drop_wait - std::chrono::seconds{5};
+        mesh.host_decides_pair = true;
     }
     return mesh;
 }
@@ -262,8 +271,12 @@ public:
 
     // Hot join PR A: the Rejoin entry of a player whose connection was lost. It re-arms the automatic attempts, reconnects to
     // the other players and asks the lowest connected one for the agreed base; completion is the refusal or the publication, as
-    // request_recovery. A two-player match refuses (a link split of two players continues as two campaigns). Thread-safe.
+    // request_recovery. In a match of two only the guest can return: the host keeps the campaign. Thread-safe.
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_rejoin();
+    // "Continue alone" of the guest of a match of two whose host is gone (view().rejoin.can_continue_alone): a return under way
+    // is dropped, the match goes on from the tick it stopped at with the host's faction under its configured fallback, and the
+    // campaign is split from the host's for good. Thread-safe; nothing for any other player.
+    void continue_alone();
     // #11147: "Keep the seat open" on the disconnect dialog. Every player the online room has lost (nobody left reaches them,
     // view().disconnect) is given up at once and their seats stay free; the others agree on it and go on. A player somebody
     // still reaches keeps the seat. Thread-safe; nothing without a lost player.

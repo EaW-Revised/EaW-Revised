@@ -64,7 +64,8 @@ core::Result<void> credit(gc::GalacticSession& world, const gc::PlayerId player,
 // SAME orbit test an arriving fleet runs (the journaled native orbit recheck, WGM-154) queues the battle prompt. The first new
 // fleet carries the test; the rest of the spawn shares its orbit, so one battle covers them. Nothing is journaled or changed
 // when the owner has no potential conflict at the planet. The effect is journaled after the spawn entries, so replay repeats it.
-core::Result<void> recheck_spawned_orbit(gc::GalacticSession& world, const gc::DebugSpawnArgs& spawn, const sim::EntityId first_new_id) {
+core::Result<void> recheck_spawned_orbit(gc::GalacticSession& world, const gc::DebugSpawnArgs& spawn, const sim::EntityId first_new_id,
+    const sim::PartitionExecutor& executor) {
     const auto snapshot = world.snapshot();
     if (!snapshot->movement()) return core::Result<void>::success();
     const auto& access = snapshot->movement()->access;
@@ -78,7 +79,7 @@ core::Result<void> recheck_spawned_orbit(gc::GalacticSession& world, const gc::D
         if (!fleet || candidate.id < fleet) fleet = candidate.id;
     }
     if (!fleet) return core::Result<void>::success();
-    return world.recheck_native_orbit_before_step(spawn.player, fleet);
+    return world.recheck_native_orbit_for_next_step(spawn.player, fleet, executor);
 }
 
 struct Executor {
@@ -152,7 +153,7 @@ struct Executor {
                 // Staged but no primary (the commit's own validation): a live diagnostic; the journal entry replays the same.
                 if (!placed.value()) return refused<void>("the placement made no object");
             }
-            return recheck_spawned_orbit(world, *spawn, first_new_id);
+            return recheck_spawned_orbit(world, *spawn, first_new_id, executor);
         }
         if (const auto kill = gc::decode_debug_kill(command)) return world.despawn_script_object(kill->object);
         if (const auto tech = gc::decode_debug_tech(command)) {
@@ -162,7 +163,7 @@ struct Executor {
                     + std::to_string(supported));
             gc::GalacticSession::TechnologyWrite write;
             write.player = tech->player; write.target = tech->level;
-            write.maximum = gc::GalacticSession::TechnologyMaximum::raise_to_target;
+            write.maximum = gc::GalacticSession::TechnologyMaximum::keep; // WGEP-42: the level clamps to the player's maximum
             auto written = world.set_technology(write);
             return written ? core::Result<void>::success() : core::Result<void>::failure(written.error());
         }

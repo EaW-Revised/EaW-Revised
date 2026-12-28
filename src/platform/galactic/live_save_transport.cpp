@@ -60,12 +60,13 @@ core::Result<checkpoint::Section> encode_input(const gc::GalacticSetup& setup,
     std::uint64_t frontier, const Input& input, gc::OfferPool* pool) {
     auto windows = input_windows(frontier, input);
     if (!windows) return core::Result<checkpoint::Section>::failure(windows.error());
-    const auto tables = pool ? pool->table_count() : 0;
+    const auto held = [&] { return pool ? pool->table_count() + pool->income_table_count() : 0; };
+    const auto tables = held();
     for (auto& window : windows.value()) {
         auto bytes = gc::write_replay({setup, window.final_tick_count, window.commands}, pool);
         if (!bytes) return core::Result<checkpoint::Section>::failure(bytes.error());
         // A caller-supplied pool is sealed. A missing table requires both recordings to use inline offers.
-        if (pool && pool->table_count() != tables) return encode_input(setup, frontier, input, nullptr);
+        if (held() != tables) return encode_input(setup, frontier, input, nullptr);
         window.encoded = std::move(bytes).value();
     }
     return input_section_from(windows.value(), pool != nullptr);
@@ -133,7 +134,13 @@ std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& option
     return checkpoint::encode_seating_record(rows);
 }
 checkpoint::Section encode_campaign(const LiveSaveCampaign& campaign) {
-    checkpoint::Section result{static_cast<std::uint16_t>(checkpoint::SectionId::campaign_identity), 3, false, {}};
+    // Version 4 adds the auto-resolve option after the hero flag; it is written only for a campaign that chose it, so other
+    // saves keep their bytes and an older build refuses the one it would play differently. Version 5 is a save of one PC
+    // (#8876): the option whenever there are custom values, and the mark at the end.
+    const bool chose_auto_resolve = campaign.custom
+        && campaign.custom->auto_resolve != campaign::CampaignCustomOptions::auto_resolve_ask;
+    checkpoint::Section result{static_cast<std::uint16_t>(checkpoint::SectionId::campaign_identity),
+        static_cast<std::uint16_t>(campaign.this_pc_only ? 5 : chose_auto_resolve ? 4 : 3), false, {}};
     for (const auto* text : {&campaign.campaign, &campaign.campaign_set, &campaign.faction, &campaign.difficulty}) {
         length(result.bytes, static_cast<std::uint32_t>(text->size()));
         result.bytes.insert(result.bytes.end(), text->begin(), text->end());
@@ -147,12 +154,14 @@ checkpoint::Section encode_campaign(const LiveSaveCampaign& campaign) {
             for (unsigned b = 0; b < 8; ++b) result.bytes.push_back(static_cast<std::uint8_t>(bits >> (b * 8U)));
         }
         result.bytes.push_back(campaign.custom->allow_heroes ? 1 : 0);
+        if (chose_auto_resolve || campaign.this_pc_only) result.bytes.push_back(campaign.custom->auto_resolve);
     }
     length(result.bytes, static_cast<std::uint32_t>(campaign.player_names.size()));
     for (const auto& [id, name] : campaign.player_names) {
         length(result.bytes, id); length(result.bytes, static_cast<std::uint32_t>(name.size()));
         result.bytes.insert(result.bytes.end(), name.begin(), name.end());
     }
+    if (campaign.this_pc_only) result.bytes.push_back(1);
     return result;
 }
 core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::Checkpoint& saved) {
@@ -163,7 +172,7 @@ core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::
         core::Diagnostic d; d.code = std::string(checkpoint::diagnostic_codes::section_invalid);
         d.message = "campaign identity: " + std::move(message); return Result::failure(std::move(d));
     };
-    if (at->version != 2 && at->version != 3) return invalid("unsupported section version");
+    if (at->version < 2 || at->version > 5) return invalid("unsupported section version");
     std::size_t cursor{};
     const auto u32 = [&](std::uint32_t& value) {
         if (at->bytes.size() - cursor < 4) return false;
@@ -192,8 +201,15 @@ core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::
         }
         if (at->bytes[cursor] > 1) return invalid("invalid custom hero flag");
         campaign.custom->allow_heroes = at->bytes[cursor++] != 0;
-    }
-    if (at->version == 3) {
+        if (at->version >= 4) {
+            using Options = campaign::CampaignCustomOptions;
+            if (cursor == at->bytes.size() || (at->bytes[cursor] != Options::auto_resolve_always
+                    && (at->version == 4 || at->bytes[cursor] != Options::auto_resolve_ask)))
+                return invalid("invalid custom auto-resolve option");
+            campaign.custom->auto_resolve = at->bytes[cursor++];
+        }
+    } else if (at->version == 4) return invalid("auto-resolve option without custom options");
+    if (at->version >= 3) {
         std::uint32_t count{};
         if (!u32(count) || count > sim::galactic::galactic_max_players) return invalid("invalid player-name count");
         sim::galactic::PlayerId previous{};
@@ -205,6 +221,10 @@ core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::
                 at->bytes.begin() + static_cast<std::ptrdiff_t>(cursor + size)));
             cursor += size; previous = id;
         }
+    }
+    if (at->version == 5) {
+        if (cursor == at->bytes.size() || at->bytes[cursor] != 1) return invalid("invalid this-PC-only mark");
+        ++cursor; campaign.this_pc_only = true;
     }
     if (cursor != at->bytes.size()) return invalid("trailing bytes");
     if (campaign.campaign.empty() || campaign.faction.empty() || campaign.seat == 0) return invalid("empty campaign, faction or seat");

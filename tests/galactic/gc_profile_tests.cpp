@@ -7,9 +7,12 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "../support/check.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
+#include "eawr/core/gc_equation_profile.hpp"
 #include "eawr/core/gc_profile.hpp"
+#include "eawr/core/gc_tick_trace.hpp"
 #include "eawr/core/host_probe.hpp"
 
 #include <filesystem>
@@ -65,6 +68,10 @@ int main() {
             {gp::Phase::goal_alloc_plans, "goal_alloc_plans"}, {gp::Phase::goal_alloc_commit, "goal_alloc_commit"}}};
         for (const auto& [phase, name] : alloc_parts)
             expect(gp::names[static_cast<std::size_t>(phase)] == name, "goal_alloc part name matches its phase");
+        expect(gp::names[static_cast<std::size_t>(gp::Phase::prod_refresh)] == "prod_refresh"
+            && gp::names[static_cast<std::size_t>(gp::Phase::prod_shared)] == "prod_shared"
+            && static_cast<std::size_t>(gp::Phase::prod_shared) < static_cast<std::size_t>(gp::Phase::ai_adopt),
+            "producer refresh phases are named and sit in the serial wall group");
         expect(static_cast<std::size_t>(gp::Phase::goal_alloc_commit) < static_cast<std::size_t>(gp::Phase::ai_adopt)
             && static_cast<std::size_t>(gp::Phase::ai_lane_wait) < static_cast<std::size_t>(gp::Phase::perception),
             "goal_alloc parts sit in the serial wall group, before the per-thread CPU sums");
@@ -140,6 +147,68 @@ int main() {
         const auto off_after = gp::copy_snapshot();
         expect(off_after[0][static_cast<std::size_t>(gp::Copy::view_actors)].calls == off_before[0][static_cast<std::size_t>(gp::Copy::view_actors)].calls,
             "a disabled copy scope records nothing");
+    }
+    {
+        // #8542: per-equation and per-query-kind counters, interned ids, and the trace's name table. Nothing when the profile is off.
+        const std::vector<std::string> head_tokens{"VARIABLE_TARGET", "ENEMYFORCE"};
+        gp::enabled.store(false);
+        const auto names_off = gp::equation_names.size();
+        { const gp::EquationScope off_scope("OFF_EQUATION"); const gp::QueryScope off_query(head_tokens); }
+        expect(gp::equation_names.size() == names_off, "a disabled equation scope interns nothing");
+        gp::enabled.store(true);
+        const auto eq_before = gp::equation_snapshot();
+        const auto qk_before = gp::query_snapshot();
+        const auto outer_id = gp::equation_names.intern("TEST_OUTER_EQUATION");
+        const auto inner_id = gp::equation_names.intern("TEST_INNER_EQUATION");
+        expect(outer_id != 0 && inner_id != 0 && outer_id != inner_id && gp::equation_names.intern("TEST_OUTER_EQUATION") == outer_id,
+            "an equation name interns to one stable id");
+        {
+            const gp::EquationScope outer("TEST_OUTER_EQUATION");
+            { const gp::QueryScope query(head_tokens); }
+            { const gp::EquationScope inner("TEST_INNER_EQUATION"); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+        }
+        const auto eq_after = gp::equation_snapshot();
+        const auto qk_after = gp::query_snapshot();
+        const auto query_id = gp::query_names.intern("VARIABLE_TARGET.ENEMYFORCE");
+        expect(eq_after[outer_id].calls == eq_before[outer_id].calls + 1 && eq_after[inner_id].calls == eq_before[inner_id].calls + 1,
+            "each equation scope counts one call under its own id");
+        expect(eq_after[outer_id].inclusive_ns - eq_before[outer_id].inclusive_ns >= eq_after[inner_id].inclusive_ns - eq_before[inner_id].inclusive_ns
+            && eq_after[outer_id].exclusive_ns - eq_before[outer_id].exclusive_ns < eq_after[outer_id].inclusive_ns - eq_before[outer_id].inclusive_ns,
+            "a nested equation's time leaves the outer equation's exclusive time");
+        expect(qk_after[query_id].calls == qk_before[query_id].calls + 1, "a query scope counts under its joined token name");
+        // The trace lists each id's name once, in the first row where the id appears.
+        const auto path = (std::filesystem::temp_directory_path() / "eawr_gc_equation_trace_test.jsonl").string();
+        {
+            gp::TickTrace trace{gp::TickTrace::NoEnvironment{}};
+            expect(trace.open(path), "the scoped tick trace opens");
+            trace.record(1, 1.0, 0.5, 0.5); // the first row sets the baseline for the deltas
+            { const gp::EquationScope row_scope("TEST_ROW_EQUATION"); const gp::QueryScope row_query(std::vector<std::string>{"TEST_ROW", "QUERY"}); }
+            trace.record(2, 1.0, 0.5, 0.5);
+            { const gp::EquationScope again("TEST_ROW_EQUATION"); }
+            trace.record(3, 1.0, 0.5, 0.5);
+            trace.stop();
+        }
+        gp::enabled.store(false);
+        std::ifstream stream(path, std::ios::binary);
+        std::vector<std::string> rows;
+        for (std::string row; std::getline(stream, row);) rows.push_back(row);
+        stream.close();
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        const auto count_of = [&](const std::string& text, std::string_view needle) {
+            std::size_t count = 0;
+            for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++count;
+            return count;
+        };
+        std::string all;
+        for (const auto& row : rows) all += row + '\n';
+        if (rows.size() != 3) std::cerr << "trace rows: " << rows.size() << std::endl;
+        for (const auto& row : rows) std::cerr << "trace row: " << row.substr(0, 400) << std::endl;
+        expect(rows.size() == 3 && rows[1].find("\"eq\":{") != std::string::npos && rows[1].find("\"TEST_ROW_EQUATION\"") != std::string::npos
+            && rows[1].find("\"qk_names\":{") != std::string::npos && rows[1].find("TEST_ROW.QUERY") != std::string::npos,
+            "the row where an equation first runs carries its counters and the name table entry");
+        expect(count_of(all, "\"TEST_ROW_EQUATION\"") == 1 && rows.size() == 3 && rows[2].find("\"eq\":{") != std::string::npos,
+            "a name is listed once, and a later row carries counters by id only");
     }
     {
         // The script-engine scope counts only the outermost scope on a thread, and nothing while the profile is off.
@@ -369,6 +438,37 @@ int main() {
         expect(text.find(" tail 0.000/0.000") == std::string::npos && text.find(" tail ") != std::string::npos,
             "a tail chain with no instance still reports its census and publication time");
         expect(text.find("ai-faction 5:") == std::string::npos, "an owner's chain with no instance records nothing");
+        stats.reset();
+    }
+    {
+        // #8749 item 2: a retried attempt is not a second window: with one warm-up window skipped, its retry is skipped too and the next
+        // window is the first one counted.
+        auto& stats = gp::AiStats::instance();
+        stats.reset();
+        stats.set_skip_windows(1);
+        gp::enabled.store(true);
+        const std::array<std::uint64_t, gp::ai_service_slots> none{};
+        stats.window_begin(); stats.faction(2, none, 9000000, none, 0, 0); stats.window_end(9000000, 0); // window 1, first try
+        stats.window_begin(); stats.faction(2, none, 9000000, none, 0, 0); stats.window_end(9000000, 1); // window 1, its retry
+        stats.window_begin(); stats.faction(2, none, 1000000, none, 0, 0); stats.window_end(2000000, 0); // window 2: the first counted
+        gp::enabled.store(false);
+        std::string text;
+        for (const auto& line : stats.describe()) text += line + '\n';
+        expect(text.find("ai-window: 1 windows") != std::string::npos, "a retried warm-up window uses one skip, not two");
+        stats.reset();
+    }
+    {
+        // #8749 item 3: a join of a window started with the profile off (no start clock) is left out of the wait share whole.
+        auto& stats = gp::AiStats::instance();
+        stats.reset();
+        gp::enabled.store(true);
+        stats.join(true, 5000000, 0, 14);          // no start clock: not counted
+        stats.join(true, 3000000, 12000000, 14);   // counted
+        gp::enabled.store(false);
+        std::string text;
+        for (const auto& line : stats.describe()) text += line + '\n';
+        expect(text.find("join: 1 calls, 1 waited") != std::string::npos, "a join with no start clock is not counted");
+        expect(text.find("20.000%") != std::string::npos, "the wait share is wait / (available + wait) of the counted windows only (3 / 15)");
         stats.reset();
     }
     {

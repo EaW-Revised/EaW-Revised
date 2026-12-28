@@ -51,6 +51,17 @@ void TacticalSession::Impl::append_canonical_departures_state(std::vector<std::u
         }
 }
 
+void TacticalSession::Impl::append_canonical_sensor_jams_state(std::vector<std::uint8_t>& bytes) const {
+        // FC-78: the jamming stamps a later frame can still read, only while any is held.
+        if (sensor_jams.empty()) return;
+        bytes.insert(bytes.end(), sensor_jam_tag.begin(), sensor_jam_tag.end());
+        sim::detail::append_u64(bytes, sensor_jams.size());
+        for (const auto& [id, stamp] : sensor_jams) {
+            sim::detail::append_u64(bytes, id);
+            sim::detail::append_u64(bytes, stamp);
+        }
+}
+
 void TacticalSession::Impl::append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const {
         // TL-20: script reinforcements still waiting, only when any does.
         if (pending_creations.empty()) return;

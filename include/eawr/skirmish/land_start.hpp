@@ -5,6 +5,8 @@
 #include "eawr/sim/galactic/income.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 
+#include <array>
+#include <map>
 #include <set>
 
 namespace eawr::skirmish {
@@ -18,6 +20,12 @@ struct LandFactionStart {
     std::vector<std::string> vehicle_forces;
     std::vector<sim::galactic::IncomeCurvePoint> company_cap;
     bool company_cap_duplicate_x{};
+};
+// WLEN-16: the modifier tables of weathermodifiers.xml, one map of upper-case category to modifier per weather type.
+struct LandWeatherTables {
+    using Table = std::map<std::string, sim::math::Fixed, std::less<>>;
+    std::array<Table, sim::tactical::land_weather_type_count> sight, accuracy;
+    friend bool operator==(const LandWeatherTables&, const LandWeatherTables&) = default;
 };
 struct LandStartInputs {
     StartInputs common;
@@ -37,7 +45,12 @@ struct LandStartInputs {
     // LC-45 candidates only. The start checks the actual structure offers, bodies and static overrides.
     std::map<sim::tactical::TypeId, sim::math::Fixed> pad_prevention_radii;
     std::optional<sim::math::Fixed> domination_seconds{}; // LC-71
+    std::vector<sim::tactical::LandWeatherScenario> weather; // WLEN-06/07: the scenarios the map's environments name
+    LandWeatherTables weather_tables;                        // WLEN-16
+    std::vector<std::string> weather_notes;                  // what the weather data left out, carried into the start's notes
 };
+// R-SEL-03: the map's lights as the start's pick reads them, one row per decoded environment record in the map's order.
+[[nodiscard]] std::vector<sim::tactical::LandLight> land_lights(const assets::Map& map);
 // Decode isolated capture research from directly placed points.
 [[nodiscard]] core::Result<void> load_land_capture_menus(LandStartInputs& inputs, units::LoadInput load);
 // The pad types of `pads` that `tables` does not already hold, appended in `pads` order. Needed so the durability, combat and
@@ -103,6 +116,20 @@ struct LandStart {
     std::vector<std::string> notes;
 };
 
+// WLEN-01: the map's environment records as the simulation reads them (name, 0x13 category, 0x29 scenario); empty for a space map.
+[[nodiscard]] std::vector<sim::tactical::LandEnvironment> land_environments(const assets::Map& map);
+
+// WLEN-06/07: the scenarios of data/xml/weatherscenarios.xml that these environments name, in file order. A scenario without
+// patterns, or with one whose strength or duration cannot be read, is left out: the battle then has no weather. What was
+// left out or stood in for is added to `notes`.
+[[nodiscard]] std::vector<sim::tactical::LandWeatherScenario> read_land_weather(const data::XmlNode& root,
+    std::span<const sim::tactical::LandEnvironment> environments, std::vector<std::string>& notes);
+// WLEN-16: the sight and accuracy tables of data/xml/weathermodifiers.xml. Speed rows are not read: nothing uses them (U-LEN-01).
+[[nodiscard]] LandWeatherTables read_land_weather_modifiers(const data::XmlNode& root, std::vector<std::string>& notes);
+// WLEN-15..19: the tables resolved for the types of this battle. `categories` holds each type's authored Weather_Category.
+[[nodiscard]] sim::tactical::LandWeatherEffects land_weather_effects(const LandWeatherTables& tables,
+    std::span<const sim::tactical::SensorProfile> sensors, const std::map<sim::tactical::TypeId, std::string>& categories);
+
 // WLEN-55: discovery uses the map header and authored Team_NN_ spawn markers.
 [[nodiscard]] core::Result<std::vector<SetupMap>> land_setup_maps(
     const vfs::Vfs&, const data::Catalog&, SetupMapQuery query = {});
@@ -119,9 +146,10 @@ struct LandStart {
 [[nodiscard]] core::Result<std::vector<SetupMap>> land_setup_map_headers(
     const vfs::Vfs&, const data::Catalog&, SetupMapQuery query, unsigned requested_workers, SetupMapFactsStore* facts);
 // Reads pending land entries one at a time. It keeps the catalog-wide indexes and the resolved entries, never a decoded
-// map. Caller thread only.
+// map. `model_bytes`: how much collision geometry of the maps' models it may keep from one map to the next (maps share
+// most of them); a reader that lives on keeps none. Caller thread only.
 [[nodiscard]] std::shared_ptr<SetupMapResolver> land_setup_resolver(std::shared_ptr<const vfs::Vfs>,
-    std::shared_ptr<const data::Catalog>, std::shared_ptr<SetupMapFactsStore> facts);
+    std::shared_ptr<const data::Catalog>, std::shared_ptr<SetupMapFactsStore> facts, std::uint64_t model_bytes = 0);
 [[nodiscard]] core::Result<LandStartInputs> read_land_start_inputs(
     const Fixture&, const vfs::Vfs&, const data::Catalog&, const units::UnitTables&);
 // The same read for a caller that reads many land maps against one mounted view (the setup list): the map-independent

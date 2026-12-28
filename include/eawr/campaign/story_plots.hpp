@@ -7,11 +7,15 @@
 #include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <cstddef>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace eawr::data { class Catalog; }
 
 namespace eawr::campaign {
 
@@ -44,6 +48,16 @@ struct StoryMissions {
 };
 [[nodiscard]] StoryMissions load_story_missions(const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef> subplots,
     std::span<const std::string> files = {});
+
+// WST-45: the object types the scripts of `missions` name (a quoted name that is an object type), by plot, each script's in name
+// order. `load_types`, the names a campaign loads, gains every one it does not hold yet; a type it holds in another case keeps
+// that spelling (the first in name order), so no type is named twice.
+struct StoryScriptTypes {
+    std::map<std::string, std::vector<std::string>> by_plot;
+    std::size_t scripts{}, names{}; // load trace: scripts read, names found over all scripts
+};
+[[nodiscard]] StoryScriptTypes story_script_types(const vfs::Vfs&, const data::Catalog&, const StoryMissions& missions,
+    std::set<std::string>& load_types);
 
 // WST-50: the maps of the space story battles the plots link to (LINK_TACTICAL with parameter 2 SPACE, parameter 4), in
 // plot order without repeats.

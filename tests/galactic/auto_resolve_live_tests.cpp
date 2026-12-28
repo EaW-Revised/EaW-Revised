@@ -660,6 +660,24 @@ void vanished_force(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog&
             "a save taken with the conflict pending resumes into the same auto-resolve result and state");
         if (!reference) { reference = *result; hash = game.state_sha256(); }
         else expect(*reference == *result && *hash == game.state_sha256(), "vanished-force result and state equal on 1/2/4/8 workers");
+        // A second conflict admitted after a finished one: until its first resolver call the resolver still holds the finished
+        // battle. A save taken there loads, keeps its bytes and plays on like the running game.
+        auto second = admitted_conflict;
+        second.id = game.galaxy().next_entity_id(); second.tactical.first_free_entity_id = second.id + 1;
+        check(game.queue_conflict(second, {cp::ConflictRoute::instant_auto}));
+        (void)take(game.step(executor)); // the conflict becomes active at the end of this step, the resolver is called in the next
+        const auto held = game.auto_resolve_progress();
+        expect(held && held->conflict == admitted_conflict.id, "the resolver still holds the finished battle when the second is active");
+        const auto between = take(eawr::checkpoint::save_game_checkpoint(game, identities));
+        auto reloaded = eawr::checkpoint::load_game_checkpoint(between, identities, load, executor);
+        expect(reloaded.has_value(), "a save between a conflict's admission and its first resolver call loads after an earlier battle");
+        if (!reloaded) continue;
+        auto& loaded = reloaded.value().session;
+        expect(take(eawr::checkpoint::save_game_checkpoint(loaded, identities)) == between, "that save reloads to the same canonical bytes");
+        for (unsigned i = 0; i < 60; ++i) {
+            const auto left = take(game.step(executor)).result, right = take(loaded.step(executor)).result;
+            expect(left == right && game.state_sha256() == loaded.state_sha256(), "the loaded game settles the second conflict like the running one");
+        }
     }
 }
 // #9636 follow-up (WAR-18), the full live path (real admission, resolver and adapters, no stub): a battle needs a combatant on both

@@ -91,6 +91,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const StoryLandMissionBegin&) { return CommandLayer::session; },
                           [](const TrayRefresh&) { return CommandLayer::session; },
                           [](const SeatKick&) { return CommandLayer::session; },
+                          [](const StoryMovieDone&) { return CommandLayer::session; },
                           [](const ProductionCommand&) { return CommandLayer::galactic; },
                           [](const SellObject&) { return CommandLayer::galactic; },
                           [](const ObserverCommand&) { return CommandLayer::galactic; },
@@ -154,6 +155,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const StoryLandMissionBegin&) { return session_opcodes::story_land_mission_begin; },
                           [](const TrayRefresh&) { return session_opcodes::tray_refresh; },
                           [](const SeatKick&) { return session_opcodes::seat_kick; },
+                          [](const StoryMovieDone&) { return session_opcodes::story_movie_done; },
                           [](const ProductionCommand&) { return galactic_opcodes::production; },
                           [](const SellObject&) { return galactic_opcodes::sell_object; },
                           [](const ObserverCommand&) { return galactic_opcodes::observer_intelligence; },
@@ -214,6 +216,7 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                    [&](const StoryLandMissionBegin& command) { detail::put_u64(bytes, command.request); },
                    [](const TrayRefresh&) {},
                    [&](const SeatKick& command) { detail::put_u32(bytes, command.seat.value); },
+                   [&](const StoryMovieDone& command) { detail::put_u64(bytes, command.movie); },
                    [&](const GuiClick& command) {
                        if (command.component.empty() || command.component.size() > max_gui_component_name) return;
                        for (const unsigned char c : command.component) if (c <= 0x20 || c >= 0x7F) return;
@@ -286,6 +289,8 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                        if (command.destination_slot) detail::put_u8(bytes, *command.destination_slot);
                        detail::put_u8(bytes, command.raid ? 1 : 0);
                        detail::put_u64(bytes, command.destination_actor);
+                       // WGM-218: a canonical optional tail, present only for a straight order.
+                       if (command.straight) detail::put_u8(bytes, 1);
                    },
                    [&](const SaveRequest& command) {
                        detail::put_i64(bytes, command.slot);
@@ -297,7 +302,8 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                        detail::put_u32(bytes, command.pause_depth);
                        detail::put_u8(bytes, command.resume ? 1 : 0);
                        detail::put_u8(bytes, command.pending_battle ? 1 : 0);
-                       detail::put_u8(bytes, command.autosave ? 1 : 0);
+                       // Bit 0 the autosave, bit 1 the fog: a load that leaves the fog alone keeps its bytes.
+                       detail::put_u8(bytes, static_cast<std::uint8_t>((command.autosave ? 1U : 0U) | (command.fog_on ? 2U : 0U)));
                    },
                    [&](const SeatAdmit& command) {
                        detail::put_u32(bytes, command.player);
@@ -362,6 +368,11 @@ std::optional<CommandPayload> decode_payload(
         if (opcode == session_opcodes::story_speech_done) {
             StorySpeechDone command;
             if (!reader.read_u64(command.line) || !command.line || reader.remaining()) return std::nullopt;
+            return CommandPayload{command};
+        }
+        if (opcode == session_opcodes::story_movie_done) {
+            StoryMovieDone command;
+            if (!reader.read_u64(command.movie) || !command.movie || reader.remaining()) return std::nullopt;
             return CommandPayload{command};
         }
         if (opcode == session_opcodes::conflict_zoom_done) {
@@ -433,11 +444,12 @@ std::optional<CommandPayload> decode_payload(
             return CommandPayload{command};
         }
         if (opcode == session_opcodes::post_load_fixup) {
-            PostLoadFixup command; std::uint8_t resume{}, pending{}, autosave{};
+            PostLoadFixup command; std::uint8_t resume{}, pending{}, flags{};
             if (!reader.read_u32(command.pause_depth) || !reader.read_u8(resume) || !reader.read_u8(pending)
-                || !reader.read_u8(autosave) || reader.remaining() != 0 || resume > 1 || pending > 1 || autosave > 1
+                || !reader.read_u8(flags) || reader.remaining() != 0 || resume > 1 || pending > 1 || flags > 3
                 || command.pause_depth > 1 || (resume && command.pause_depth != 0)) return std::nullopt;
-            command.resume = resume != 0; command.pending_battle = pending != 0; command.autosave = autosave != 0;
+            command.resume = resume != 0; command.pending_battle = pending != 0;
+            command.autosave = (flags & 1U) != 0; command.fog_on = (flags & 2U) != 0;
             return CommandPayload{command};
         }
         if (opcode == session_opcodes::seat_admit) {
@@ -670,8 +682,13 @@ std::optional<CommandPayload> decode_payload(
             if (!reader.read_u8(present) || present > 1) return std::nullopt;
             if (present) { std::uint8_t slot{}; if (!reader.read_u8(slot) || slot > 2) return std::nullopt; c.destination_slot = slot; }
             std::uint8_t raid{};
-            if (!reader.read_u8(raid) || raid > 1 || !reader.read_u64(c.destination_actor) || reader.remaining()) return std::nullopt;
+            if (!reader.read_u8(raid) || raid > 1 || !reader.read_u64(c.destination_actor)) return std::nullopt;
             c.raid = raid != 0;
+            if (reader.remaining()) {
+                std::uint8_t straight{};
+                if (!reader.read_u8(straight) || straight != 1 || count != 2 || reader.remaining()) return std::nullopt;
+                c.straight = true;
+            }
             return CommandPayload{std::move(c)};
         }
         if (opcode == galactic_opcodes::create_fleet) {

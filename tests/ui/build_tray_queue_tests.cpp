@@ -166,6 +166,15 @@ void test_the_queue_lights() {
     expect(tray::queue_authored_light_cells(sloped, 110.0F).empty(), "a sloped queue frame is not copied");
     expect(tray::queue_authored_light_cells({}, 110.0F).empty(), "no queue places: no lights");
 
+    // A bar's button standing in a cell: what is painted there is the plate of the bar's buttons (GBT-23).
+    using Rects = std::vector<eawr::presentation::ui::ShellRect>;
+    std::vector<eawr::presentation::ui::ShellRect> areas(authored.begin(), authored.end());
+    expect(tray::light_cells_hold_controls(areas, Rects{{10, 0, 30, 20}, {200, 115, 236, 141}}), "a button among the cells");
+    expect(!tray::light_cells_hold_controls(areas, Rects{{200, 143, 236, 170}, {20, 115, 67, 141}, {200, 75, 236, 111}}),
+        "buttons above, beside and under the cells are not in them");
+    expect(!tray::light_cells_hold_controls(areas, {}) && !tray::light_cells_hold_controls({}, Rects{{200, 115, 236, 141}}),
+        "no buttons or no cells");
+
     // The sequence: 0 .. k, k mirrored, k, k+1 .. 4 (#10332). Cell k is the most symmetric of the middle three.
     const auto centre_of = [&](const tray::QueueLightCell& cell) { return 0.5F * (cell.rect.x0 + cell.rect.x1); };
     const auto check = [&](const std::array<tray::QueueLightFit, 5>& fits, const std::size_t k, const bool mirrored,

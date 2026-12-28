@@ -9,8 +9,6 @@ namespace {
 using math::Fixed;
 using math::Vec2;
 
-Fixed absolute_value(const Fixed value) { return value < Fixed{} ? Fixed::from_raw(-value.raw()) : value; }
-
 // The oriented box of a squad (WLPA-95): half the span of its members' slots widened by their hard extents, forward and
 // side, plus the container's jiggle for a formation team. A member that authors no hard extent contributes its radius.
 struct Extents {
@@ -20,17 +18,25 @@ struct Extents {
 Extents squad_extents(const LandMovement& movement, const std::size_t index) {
     Extents result;
     const auto& squad = movement.squads()[index];
+    Vec2 low{}, high{};
+    bool first = true;
     for (const auto& member : movement.members()) {
         if (member.squad != index) continue;
         const auto hard_x = member.hard_x > Fixed{} ? member.hard_x : member.profile.radius;
         const auto hard_y = member.hard_y > Fixed{} ? member.hard_y : member.profile.radius;
-        Fixed forward, side;
-        result.ok &= math::try_add(absolute_value(member.slot.x), hard_x, forward) && math::try_add(absolute_value(member.slot.y), hard_y, side);
-        result.forward = std::max(result.forward, forward);
-        result.side = std::max(result.side, side);
+        Vec2 min, max;
+        result.ok &= math::try_subtract(member.slot.x, hard_x, min.x) && math::try_add(member.slot.x, hard_x, max.x)
+            && math::try_subtract(member.slot.y, hard_y, min.y) && math::try_add(member.slot.y, hard_y, max.y);
+        low = first ? min : Vec2{std::min(low.x, min.x), std::min(low.y, min.y)};
+        high = first ? max : Vec2{std::max(high.x, max.x), std::max(high.y, max.y)};
+        first = false;
         result.spacing = std::max(result.spacing, member.gap);
         result.radius = std::max(result.radius, member.profile.radius);
     }
+    Fixed forward_span, side_span;
+    result.ok &= math::try_subtract(high.x, low.x, forward_span) && math::try_subtract(high.y, low.y, side_span);
+    result.forward = Fixed::from_raw(forward_span.raw() / 2);
+    result.side = Fixed::from_raw(side_span.raw() / 2);
     if (squad.has_formation && !squad.generic_team) {
         result.ok &= math::try_add(result.forward, squad.jiggle, result.forward) && math::try_add(result.side, squad.jiggle, result.side);
     }
@@ -53,10 +59,76 @@ Vec2 forward_of(const Fixed facing) {
     const auto direction = math::sin_cos_turn(facing);
     return {direction.cosine, direction.sine};
 }
+
+std::optional<Fixed> distance_of(const Vec2 a, const Vec2 b) {
+    Fixed dx, dy, length;
+    if (!math::try_subtract(a.x, b.x, dx) || !math::try_subtract(a.y, b.y, dy) || !math::try_length({dx, dy}, length)) return std::nullopt;
+    return length;
+}
+
+// Where a member of a formation ends: its slot, the disc round its box and the end of its route.
+struct MemberEnd {
+    Vec2 slot{}, at{};
+    Fixed radius{};
+};
+// The room two members need between their ends: both discs, but no more than the plan gave them. One unit less is still enough.
+std::optional<Fixed> room_between(const MemberEnd& a, const MemberEnd& b) {
+    const auto planned = distance_of(a.slot, b.slot);
+    Fixed discs, room;
+    if (!planned || !math::try_add(a.radius, b.radius, discs)
+        || !math::try_subtract(std::min(discs, *planned), Fixed::from_raw(Fixed::scale), room)) return std::nullopt;
+    return room;
+}
+bool too_close(const MemberEnd& a, const MemberEnd& b) {
+    const auto room = room_between(a, b), actual = distance_of(a.at, b.at);
+    return room && actual && *actual < *room;
+}
+
+// Rejects a place that another member ends on, and one the member cannot step to from its last two nodes.
+struct FreeEnd final : LandPlacementFilter {
+    const LandOccupancy& occupancy;
+    const LandPathRequest& request;
+    const std::vector<MemberEnd>& taken;
+    MemberEnd self;
+    Vec2 before{}, last{};
+    FreeEnd(const LandOccupancy& ground, const LandPathRequest& mover, const std::vector<MemberEnd>& others, const MemberEnd& own,
+        const Vec2 previous) : occupancy(ground), request(mover), taken(others), self(own), before(previous), last(own.at) {}
+    [[nodiscard]] bool steps_from(const Vec2 from, const Vec2 at) const {
+        return from != at && land_segment_admitted(occupancy, from, at, request.radius, request.mask, request.occupation_width);
+    }
+    [[nodiscard]] bool rejects(const Vec2 at) const override {
+        auto moved = self;
+        moved.at = at;
+        return std::any_of(taken.begin(), taken.end(), [&](const auto& other) { return too_close(moved, other); })
+            || (!steps_from(before, at) && !steps_from(last, at));
+    }
+};
+
+// A member whose slot lies on closed ground is narrowed towards the shared centre path (land_formation_member_path), and several
+// members of one order can be narrowed onto the same point. They then hold each other off it until they give up. Such a member
+// ends at the nearest free place it can step to instead, of two equally near ones at that on the side of the click. Without one the
+// route stays as it is.
+void separate_end(const LandOccupancy& occupancy, const LandPathRequest& request, const std::vector<MemberEnd>& taken, MemberEnd& self,
+    const Vec2 click, std::vector<Vec2>& nodes, std::vector<std::uint32_t>& segments) {
+    self.at = nodes.back();
+    if (std::none_of(taken.begin(), taken.end(), [&](const auto& other) { return too_close(self, other); })) return;
+    const FreeEnd filter(occupancy, request, taken, self, nodes[nodes.size() - 2]);
+    LandPlacementQuery query;
+    query.mask = request.mask; query.from = click; query.desired = self.at; query.radius = request.radius;
+    query.filter = &filter;
+    const auto place = land_find_open_position(occupancy, query);
+    if (place.status != LandPlacementStatus::adjusted) return;
+    if (filter.steps_from(filter.before, place.position)) nodes.back() = place.position;
+    else {
+        nodes.push_back(place.position);
+        segments.push_back(segments.back());
+    }
+    self.at = place.position;
+}
 } // namespace
 
 std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSession& land, const std::span<const EntityId> squads,
-    const Vec2 click, const std::map<EntityId, Fixed>& ranges) {
+    const Vec2 click, const std::map<EntityId, Fixed>& ranges, const std::uint32_t minimum_width) {
     const auto all = land.movement.squads();
     const auto members = land.movement.members();
     const auto& settings = land.content.formation;
@@ -79,7 +151,17 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
             object.id = squad.object; object.position = squad.position;
             object.half_forward = extents.forward; object.half_side = extents.side;
             object.radius = std::max(extents.radius, request->second.radius); object.spacing = extents.spacing;
+            if (team) {
+                const auto root = land.bindings.find(squad.object);
+                if (root == land.bindings.end()) return std::nullopt;
+                const auto company = std::find_if(land.content.companies.begin(), land.content.companies.end(),
+                    [&](const auto& item) { return item.type == root->second.first; });
+                if (company == land.content.companies.end()
+                    || !math::try_multiply(company->company.team_formation_spacing.value_or(Fixed{}),
+                        Fixed::from_raw(land_formation_spacing_scale * Fixed::scale), object.spacing)) return std::nullopt;
+            }
             object.speed = squad.speed_limit(); object.mask = request->second.mask;
+            object.occupation_width = std::max(request->second.occupation_width, minimum_width);
             const auto range = ranges.find(squad.object);
             object.range = range != ranges.end() ? range->second : Fixed{};
             object.infantry_class = bike_or_infantry(group); object.giant = group == units::LandCollisionGroup::giant_vehicle;
@@ -180,10 +262,11 @@ void release_land_formation_member(LandSession& land, const EntityId squad, cons
 }
 
 std::vector<std::pair<EntityId, Vec2>> install_land_formation(LandSession& land, const LandFormationOrder& order,
-    const LandPath& centre, const std::uint64_t tick) {
+    const LandPath& centre, const Vec2 click, const std::uint64_t tick) {
     std::vector<std::pair<EntityId, Vec2>> alone;
     LandWalkingFormation walking;
     walking.centre = centre;
+    std::vector<MemberEnd> ends;
     for (const auto& slot : order.slots) {
         const auto all = land.movement.squads();
         const auto at = std::find_if(all.begin(), all.end(), [&](const auto& row) { return row.object == slot.id; });
@@ -196,10 +279,15 @@ std::vector<std::pair<EntityId, Vec2>> install_land_formation(LandSession& land,
         const Vec2 variants[3] = {slot.offset, Vec2{Fixed{}, slot.offset.y}, Vec2{}};
         bool installed = false;
         std::vector<std::uint32_t> correspondence;
+        MemberEnd end;
+        end.slot = slot.offset;
+        if (const auto extents = squad_extents(land.movement, index);
+            !extents.ok || !math::try_length({extents.forward, extents.side}, end.radius)) end.radius = {};
         for (const auto& variant : variants) {
-            const auto nodes = land_formation_member_path(land.occupancy, centre.nodes, at->position, variant, request->second.mask,
-                request->second.radius, order.heading, &correspondence);
+            auto nodes = land_formation_member_path(land.occupancy, centre.nodes, at->position, variant, request->second.mask,
+                request->second.radius, order.heading, &correspondence, request->second.occupation_width);
             if (!nodes) continue;
+            separate_end(land.occupancy, request->second, ends, end, click, *nodes, correspondence);
             LandPath path;
             path.status = LandPathStatus::found; path.nodes = *nodes;
             bool measured = true;
@@ -214,7 +302,10 @@ std::vector<std::pair<EntityId, Vec2>> install_land_formation(LandSession& land,
             static_cast<void>(land.movement.set_formation(index, 0, {}));
             alone.emplace_back(slot.id, slot.offset);
         }
-        else walking.slots.push_back({slot, std::move(correspondence), 0});
+        else {
+            ends.push_back(end);
+            walking.slots.push_back({slot, std::move(correspondence), 0});
+        }
     }
     std::sort(walking.slots.begin(), walking.slots.end(), [](const auto& a, const auto& b) { return a.slot.id < b.slot.id; });
     if (!walking.slots.empty()) {
@@ -267,12 +358,15 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
     for (const auto& scratch : land.formation_scratch)
         land.formation_finished.insert(land.formation_finished.end(), scratch.finished.begin(), scratch.finished.end());
     // Only completed memberships are committed serially, in formation and slot order.
-    for (const auto id : land.formation_finished) {
-        release_land_formation_member(land, id);
-        squads = land.movement.squads();
-        const auto at = std::find_if(squads.begin(), squads.end(), [id](const auto& row) { return row.object == id; });
-        if (at != squads.end()) static_cast<void>(land.movement.set_formation(static_cast<std::size_t>(at - squads.begin()), 0, {}));
-    }
+    const auto release_finished = [&] {
+        for (const auto id : land.formation_finished) {
+            release_land_formation_member(land, id);
+            squads = land.movement.squads();
+            const auto at = std::find_if(squads.begin(), squads.end(), [id](const auto& row) { return row.object == id; });
+            if (at != squads.end()) static_cast<void>(land.movement.set_formation(static_cast<std::size_t>(at - squads.begin()), 0, {}));
+        }
+    };
+    release_finished();
     squads = land.movement.squads();
     land.formation_speeds.assign(squads.size(), std::nullopt);
     land.formation_work.clear();
@@ -354,15 +448,20 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
         }
     });
     if (!phase) return phase;
+    // Remake guard (#6504): a formation whose speeds cannot be computed is dissolved and its members walk on at their own
+    // speed. It does not fail the tick, and the other formations keep theirs.
+    land.formation_finished.clear();
     for (std::size_t f = 0; f < land.formation_scratch.size(); ++f) {
         const auto& scratch = land.formation_scratch[f];
-        if (!scratch.valid) return core::Result<void>::failure(core::Diagnostic{
-            std::string(math::diagnostic_codes::overflow), core::Severity::error,
-            "Land formation speed calculation failed.", {}, {}, {}, {}});
+        if (!scratch.valid) {
+            for (const auto& member : land.formation_work[f]->slots) land.formation_finished.push_back(member.slot.id);
+            continue;
+        }
         for (std::size_t i = 0; i < scratch.segments.size(); ++i)
             land.formation_work[f]->slots[i].current_segment = scratch.segments[i];
         for (const auto& [index, speed] : scratch.speeds) land.formation_speeds[index] = speed;
     }
+    release_finished();
     return core::Result<void>::success();
 }
 

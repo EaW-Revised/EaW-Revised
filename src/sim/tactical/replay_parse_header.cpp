@@ -245,15 +245,17 @@ core::Result<void> parse_extension_campaign(
     // pre-1.0 save compatibility); its own code lets a loader say exactly this and nothing else.
     if (version == 5 || version == 6)
         return fail<Parsed>(diagnostic_codes::older_campaign_setup,
-            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 70)",
+            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 262)",
             logical_path);
-    if (version < 7 || version > 70)
+    if (version < 7 || version > 262)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
     const bool has_reserve_order = ((version - 7U) & 1U) != 0U, has_heading = ((version - 7U) & 2U) != 0U,
         has_difficulty = ((version - 7U) & 4U) != 0U,
         has_ability_locks = ((version - 7U) & 8U) != 0U,
         has_retreat_blocks = ((version - 7U) & 16U) != 0U,
-        has_defender = ((version - 7U) & 32U) != 0U;
+        has_defender = ((version - 7U) & 32U) != 0U,
+        has_reinforcement_blocks = ((version - 7U) & 64U) != 0U;
+    binding.fog_off = ((version - 7U) & 128U) != 0U;
     if (!body.read_u32(corrupted) || corrupted > 3
         || !body.read_i64(price_multiplier) || !body.read_u32(count_players)
         || count_players == 0 || count_players > max_players)
@@ -378,6 +380,16 @@ core::Result<void> parse_extension_campaign(
         if (!body.read_u32(defender) || defender == 0 || defender > max_players)
             return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign defender", logical_path);
         binding.defender = defender;
+    }
+    if (has_reinforcement_blocks) {
+        std::uint32_t count_blocked{};
+        if (!body.read_u32(count_blocked) || count_blocked == 0 || count_blocked > max_players || count_blocked > body.remaining() / 4U)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign reinforcement block count", logical_path);
+        binding.reinforcement_blocked.resize(count_blocked);
+        for (std::size_t index = 0; index < binding.reinforcement_blocked.size(); ++index)
+            if (!body.read_u32(binding.reinforcement_blocked[index])
+                || (index != 0 && binding.reinforcement_blocked[index] <= binding.reinforcement_blocked[index - 1]))
+                return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign reinforcement block", logical_path);
     }
     if (body.remaining() != 0)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup length", logical_path);
@@ -715,13 +727,15 @@ core::Result<void> parse_header_extensions(
                     target.position = {math::Fixed::from_raw(x), math::Fixed::from_raw(y), math::Fixed::from_raw(z)};
                     target.yaw_degrees = math::Fixed::from_raw(yaw);
                 }
-                std::uint32_t conflict_flags{}, tsw_defender{};
+                std::uint32_t conflict_flags{}, tsw_defender{}, leader_kill_winner{};
                 if (!body.read_u32(conflict_flags) || !body.read_u32(tsw_defender)
-                    || conflict_flags > 7U || ((conflict_flags & 1U) == 0U && (conflict_flags != 0U || tsw_defender != 0U))
+                    || conflict_flags > 15U || ((conflict_flags & 1U) == 0U && (conflict_flags != 0U || tsw_defender != 0U))
+                    || ((conflict_flags & 8U) != 0U && (!body.read_u32(leader_kill_winner) || leader_kill_winner == 0U))
                     || body.remaining() != 0)
                     return fail<Parsed>(diagnostic_codes::malformed, "invalid super weapon conflict flags", logical_path);
                 if ((conflict_flags & 1U) != 0U)
-                    tsw.conflict = TswConflictSetup{tsw_defender, (conflict_flags & 2U) != 0U, (conflict_flags & 4U) != 0U};
+                    tsw.conflict = TswConflictSetup{tsw_defender, (conflict_flags & 2U) != 0U, (conflict_flags & 4U) != 0U,
+                        leader_kill_winner};
                 std::vector<std::uint8_t> consumed(length);
                 if (!reader.read_bytes(consumed))
                     return fail<Parsed>(diagnostic_codes::malformed, "truncated super weapon extension", logical_path);
@@ -777,6 +791,15 @@ core::Result<void> parse_header_extensions(
                 std::vector<std::uint8_t> consumed(length);
                 if (!reader.read_bytes(consumed))
                     return fail<Parsed>(diagnostic_codes::malformed, "truncated paused-frame extension", logical_path);
+                continue;
+            }
+            if (tag == replay_extension_searched_ticks) {
+                // SAE-10 (#11456): version 1 and the count; parse_searched_ticks reads the records after the object-turn uses.
+                std::uint32_t version{}, count{};
+                if (!replay.searched_ticks.empty() || length != 8 || !reader.read_u32(version) || version != 1 || !reader.read_u32(count)
+                    || count == 0 || count > reader.remaining() / replay_searched_tick_record_size)
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid or duplicate searched-ticks extension", logical_path);
+                replay.searched_ticks.resize(count);
                 continue;
             }
             if (tag == replay_extension_market_purchases) {
@@ -980,7 +1003,8 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty())) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty()
+                && replay.searched_ticks.empty())) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

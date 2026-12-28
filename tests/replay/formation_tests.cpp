@@ -173,6 +173,8 @@ int main(int argc, char** argv) {
     test_failed_path_retry();
     test_wait_replaced();
     test_disabled_engine_group_session();
+    test_lost_engine_single_move();
+    test_group_move_planned_once();
     test_block_slots();
     test_block_approach();
     test_published_plan();

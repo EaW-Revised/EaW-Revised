@@ -82,8 +82,8 @@ bool BattleSourceState::prepare_native(const live_session::PreparedBattle& battl
     player_ = local;
     setup_ = setup;
     replay_ = battle.replay;
-    tables_ = battle.tables;
-    content_ = battle.content;
+    tables_ = std::make_shared<const units::UnitTables>(battle.tables);
+    content_ = std::make_shared<const skirmish::SessionContent>(battle.content);
     victory_ = battle.victory;
     economy_ = battle.economy;
     start_ = battle.start;
@@ -106,6 +106,7 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
     }
     if (!tables) tables = load_start_tables(filesystem, catalog, failure, {}, true);
     if (!tables) return false;
+    std::optional<skirmish::DataIdentity> data_identity; // every mounted Lua and XML file: read once for this replay
     tactical::TacticalSetup& setup = replay->setup;
     // An allocator boundary also occurs in skirmishes with skipped placements;
     // only recorded campaign origin or campaign rules select campaign fog.
@@ -122,15 +123,14 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
     if (units::content_identity(*tables) != replay.value().setup.content_identity) {
         // SC-01: recordings of selected factions use the same starting-type closure
         // as live skirmishes, including station production and default fleet references.
-        skirmish::FixtureOptions fixture_options;
-        fixture_options.map = replay_map;
+        const auto fixture_options = skirmish::recorded_fixture_options(setup, replay_map, catalog);
         auto selected = skirmish::fixture_from_options(fixture_options, filesystem, catalog);
         if (!selected) { failure = core::format_diagnostic(selected.error()); return false; }
-        auto inputs = skirmish::read_start_inputs(selected.value(), filesystem, catalog, *tables);
+        auto inputs = skirmish::read_start_inputs(selected.value(), filesystem, catalog, *tables, data_identity);
         if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
         auto recorded = skirmish::replay_fixture(selected.value(), inputs.value(), replay->setup, false);
         if (!recorded) { failure = core::format_diagnostic(recorded.error()); return false; }
-        inputs = skirmish::read_start_inputs(recorded.value(), filesystem, catalog, *tables);
+        inputs = skirmish::read_start_inputs(recorded.value(), filesystem, catalog, *tables, data_identity);
         if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
         const auto missing = missing_start_types(recorded.value(), inputs.value(), *tables);
         if (!missing.empty()) {
@@ -140,11 +140,10 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
         }
     }
     if (setup.match_identity) {
-        skirmish::FixtureOptions options;
-        options.map = replay_map;
+        const auto options = skirmish::recorded_fixture_options(setup, replay_map, catalog);
         auto selected = skirmish::fixture_from_options(options, filesystem, catalog);
         if (!selected) { failure = core::format_diagnostic(selected.error()); return false; }
-        auto inputs = skirmish::read_start_inputs(selected.value(), filesystem, catalog, *tables);
+        auto inputs = skirmish::read_start_inputs(selected.value(), filesystem, catalog, *tables, data_identity);
         if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
         if (auto valid = skirmish::validate_replay_identity(setup, inputs.value()); !valid) {
             failure = core::format_diagnostic(valid.error());
@@ -180,7 +179,7 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
     std::map<tactical::FactionId, std::array<std::uint8_t, 3>> faction_colours;
     auto selected_victory = tactical::VictoryCondition::enemy_starbase_destroyed;
     if (!setup.skirmish) {
-        if (auto inputs = skirmish::read_start_inputs(skirmish::m2_fixture(), filesystem, catalog, *tables)) {
+        if (auto inputs = skirmish::read_start_inputs(skirmish::m2_fixture(), filesystem, catalog, *tables, data_identity)) {
             selected_victory = inputs.value().space_victory_condition;
             // Display reveal bypasses drawing only; replay targeting retains the map's fog grid.
             {
@@ -222,12 +221,11 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
     });
     const bool selected_map_replay = lower_path(map_path) != lower_path(skirmish::m2_fixture().map);
     if (pad_replay || setup.match_policy || selected_map_replay || setup.skirmish || setup.campaign) {
-        skirmish::FixtureOptions fixture_options;
-        fixture_options.map = replay_map;
+        const auto fixture_options = skirmish::recorded_fixture_options(setup, replay_map, catalog);
         auto selected = skirmish::fixture_from_options(fixture_options, filesystem, catalog);
         if (!selected) { failure = core::format_diagnostic(selected.error()); return false; }
         const auto& fixture = selected.value();
-        auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, *tables);
+        auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, *tables, data_identity);
         if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
         auto replay_fixture = fixture;
         replay_fixture.match = skirmish::replay_match_options(setup, inputs.value().match_defaults);
@@ -235,7 +233,7 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
             auto recorded = skirmish::replay_fixture(fixture, inputs.value(), setup);
             if (!recorded) { failure = core::format_diagnostic(recorded.error()); return false; }
             replay_fixture = std::move(recorded).value();
-            inputs = skirmish::read_start_inputs(replay_fixture, filesystem, catalog, *tables);
+            inputs = skirmish::read_start_inputs(replay_fixture, filesystem, catalog, *tables, data_identity);
             if (!inputs) { failure = core::format_diagnostic(inputs.error()); return false; }
             {
                 auto fog = skirmish::fog_rules(inputs.value(), fog_context.value());
@@ -379,8 +377,8 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
             : skirmish::victory_rules(setup, *tables, humans, options_.skirmish.victory_condition.value_or(selected_victory));
     }
     replay_ = std::move(replay).value();
-    content_ = std::move(content).value();
-    tables_ = std::move(*tables);
+    content_ = std::make_shared<const skirmish::SessionContent>(std::move(content).value());
+    tables_ = std::make_shared<const units::UnitTables>(std::move(*tables));
     select_arrivals();
     return true;
 }

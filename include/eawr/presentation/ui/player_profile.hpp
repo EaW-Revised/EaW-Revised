@@ -74,6 +74,8 @@ struct PlayerProfile final {
     SkirmishChoices skirmish;
     // The tutorials started, by the data's own tutorial name. Empty: none seen.
     std::vector<std::string> tutorials_played;
+    // PRF-08, WGP-66/67: the entry last chosen in the custom-campaign list, by its definition name. Empty: none yet.
+    std::string last_campaign;
 
     [[nodiscard]] bool tutorial_seen() const noexcept { return !tutorials_played.empty(); }
     [[nodiscard]] bool tutorial_played(std::string_view name) const;
@@ -101,6 +103,11 @@ void set_lobby_colour(PlayerProfile& profile, int colour);
 [[nodiscard]] std::string effective_network_name(const PlayerProfile& profile, std::string_view platform_name);
 // Write-back on Start (skirmish setup): the choices are clamped like a loaded file.
 void record_skirmish_choices(PlayerProfile& profile, const SkirmishChoices& choices);
+// WGP-67: choosing a row of the custom-campaign list stores it at once, not only on Start.
+void set_last_campaign(PlayerProfile& profile, std::string_view name);
+// The fields the front end writes on its own (the tutorial list, the last campaign), taken from the record in the file: for a
+// screen that saves a whole record it loaded earlier, so its older copy does not undo them.
+void keep_front_end_fields(PlayerProfile& profile, const PlayerProfile& in_file);
 // A tutorial that was started; each name is kept once.
 void mark_tutorial_played(PlayerProfile& profile, std::string_view name);
 // WGP-72: the entry New Campaign adds to the list the first time it asks whether to play a tutorial, so the question

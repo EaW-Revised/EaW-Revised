@@ -1,6 +1,5 @@
 #include "galactic_support.hpp"
 
-#include "eawr/core/sha256.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 #include "eawr/script/numeric/binary64.hpp"
@@ -262,7 +261,7 @@ void named_fault_and_guardrails() {
     auth::SessionConfig config;
     config.galactic_clock = true;
     const eawr::sim::InlineExecutor executor;
-    for (const std::string_view name : {"Find_Player", "Create_Generic_Object", "ThreadValue.Get"}) {
+    for (const std::string_view name : {"Find_Player", "Create_Generic_Object"}) {
         auth::ModuleManifest modules;
         expect(static_cast<bool>(modules.add("Main.lua", "function main() " + std::string(name) +
             "('Empire'); Emit(1) end Create_Thread('main')")), "fault module");
@@ -287,6 +286,8 @@ void named_fault_and_guardrails() {
     };
     auto gc_protected = auth::ScriptScheduler::create(config, {}).value();
     expect(!gc_protected.register_binding("Create_Thread.Kill", harmless), "GC extensions cannot replace built-in members");
+    expect(!gc_protected.register_binding("ThreadValue.Get", harmless), "L-28: ThreadValue.Get is a built-in member");
+    expect(gc_protected.register_binding("ThreadValue.Extra", harmless).has_value(), "GC extensions can add a member a built-in object lacks");
     expect(!gc_protected.register_binding("Create_Thread", harmless), "GC extensions cannot replace built-in calls");
     auto forbidden = gc_protected.register_binding("GameRandom.Free_Random", harmless);
     expect(!forbidden && forbidden.error().code == auth::codes::forbidden_capability,
@@ -1377,43 +1378,6 @@ void object_scheduler_barrier() {
 }
 
 // #8427: the per-tick script digest of the story and object schedulers is their sync digest under a new identity.
-// The legacy formula below is the pre-#8427 encoding, written out independently so the restore path stays byte-exact.
-void legacy_field(std::string& out, std::string_view text) { out += std::to_string(text.size()) + ":"; out += text; }
-void legacy_value(std::string& out, const auth::Value& item) {
-    std::visit([&](const auto& part) {
-        using T = std::decay_t<decltype(part)>;
-        if constexpr (std::is_same_v<T, std::monostate>) legacy_field(out, "nil");
-        else if constexpr (std::is_same_v<T, bool>) legacy_field(out, part ? "true" : "false");
-        else if constexpr (std::is_same_v<T, LuaNumber>) { legacy_field(out, "number"); legacy_field(out, std::to_string(part.repr)); }
-        else if constexpr (std::is_same_v<T, std::string>) { legacy_field(out, "string"); legacy_field(out, part); }
-        else if constexpr (std::is_same_v<T, auth::Handle>) {
-            legacy_field(out, "handle"); legacy_field(out, std::to_string(part.kind)); legacy_field(out, std::to_string(part.id));
-        } else {
-            legacy_field(out, "list"); legacy_field(out, std::to_string(part.size()));
-            for (const auto& child : part) legacy_value(out, child);
-        }
-    }, item.data);
-}
-std::string legacy_script_digest(auth::ScriptedGalacticSession& host, const auth::GalacticScriptSave& saved) {
-    std::string bytes;
-    legacy_field(bytes, "eawr-script-galactic-state-v1");
-    legacy_field(bytes, "ai"); legacy_field(bytes, host.ai_scheduler().state_hash().value());
-    legacy_field(bytes, "story"); legacy_field(bytes, host.story_scheduler().state_hash().value());
-    if (host.object_scheduler()) { legacy_field(bytes, "objects"); legacy_field(bytes, host.object_scheduler()->state_hash().value()); }
-    legacy_field(bytes, std::to_string(saved.next_sequence.size()));
-    for (const auto& [seat, sequence] : saved.next_sequence) {
-        legacy_field(bytes, std::to_string(seat.value)); legacy_field(bytes, std::to_string(sequence));
-    }
-    legacy_field(bytes, std::to_string(saved.exhausted_seats.size()));
-    for (const auto seat : saved.exhausted_seats) legacy_field(bytes, std::to_string(seat.value));
-    legacy_field(bytes, std::to_string(saved.pending.size()));
-    for (const auto& command : saved.pending) {
-        legacy_field(bytes, std::to_string(command.tick)); legacy_field(bytes, std::to_string(command.issuer));
-        legacy_field(bytes, std::to_string(command.sequence)); legacy_field(bytes, command.verb);
-        legacy_value(bytes, auth::Value{command.arguments});
-    }
-    return eawr::core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
-}
 
 struct DigestObjectEngine final : auth::GalacticObjectScriptEngine {
     eawr::core::Result<auth::ServiceReport> service(const eawr::sim::PartitionExecutor& executor,
@@ -1509,43 +1473,33 @@ void sync_digest_identity() {
         const eawr::platform::ThreadWorkerAdapter threads(workers);
         expect(run(threads) == baseline, "the script digest is identical on 1/2/4/8 workers");
     }
-    // (5) The new identity differs from the legacy full-archive one; a legacy save restores once, then moves on.
+    // (5) A save restores with its own digest; any other digest is refused.
     auto host = digest_host();
-    for (int tick = 0; tick < 6; ++tick) expect(bool(host.step(executor)), "legacy probe step");
+    for (int tick = 0; tick < 6; ++tick) expect(bool(host.step(executor)), "restore probe step");
     auto saved = host.save_scripts();
-    expect(saved && !saved.value().pending.empty(), "legacy probe saves with pending commands");
+    expect(saved && !saved.value().pending.empty(), "restore probe saves with pending commands");
     if (!saved) return;
-    const auto legacy = legacy_script_digest(host, saved.value());
-    expect(legacy != saved.value().scripts_sha256, "new saves carry the new script digest identity");
     const auto restore = [&](const auth::GalacticScriptSave& package) {
         auto world = galactic::GalacticSession::from_replay(host.record()).value();
-        while (world.completed_tick() < host.completed_tick()) expect(bool(world.step(executor)), "legacy probe world replay");
+        while (world.completed_tick() < host.completed_tick()) expect(bool(world.step(executor)), "restore probe world replay");
         return auth::ScriptedGalacticSession::restore(std::move(world), scheduler(1, std::string(loop)),
             scheduler(2, std::string(loop)), package, scheduler(3, std::string(loop)));
     };
-    auto current = restore(saved.value());
-    expect(bool(current) && current.value().script_state_hash().value() == saved.value().scripts_sha256,
-        "a current save restores with the current digest");
-    auto old = saved.value();
-    old.scripts_sha256 = legacy;
-    auto tampered = old;
+    auto restored = restore(saved.value());
+    expect(bool(restored) && restored.value().script_state_hash().value() == saved.value().scripts_sha256,
+        "a save restores with its own digest");
+    auto tampered = saved.value();
     tampered.scripts_sha256 = std::string(64, '0');
     const auto refused = restore(tampered);
     expect(!refused && refused.error().message.find("script barrier digest differs") != std::string::npos,
-        "a digest that is neither current nor legacy is refused");
-    auto restored = restore(old);
-    expect(bool(restored), "a save with the legacy full-archive digest restores");
+        "another digest is refused");
     if (!restored) return;
     auto& resumed = restored.value();
-    expect(resumed.script_state_hash().value() == legacy, "the restored barrier reports the legacy digest until it steps");
-    expect(resumed.script_hash_for_final_barrier(false).value() == legacy, "the legacy barrier never reuses a cached digest");
-    auto resaved = resumed.save_scripts();
-    expect(resaved && resaved.value().scripts_sha256 == legacy, "a save before the first step keeps the legacy barrier digest");
     wire(resumed);
-    expect(bool(resumed.set_object_engine(std::make_shared<DigestObjectEngine>())), "legacy restore object engine installed");
+    expect(bool(resumed.set_object_engine(std::make_shared<DigestObjectEngine>())), "restored object engine installed");
     const auto live = host.step(executor), next = resumed.step(executor);
     expect(live && next && live.value().state_hash.get() == next.value().state_hash.get(),
-        "after its first step the legacy restore uses the current digest and matches the live session");
+        "the restored session's next step matches the live session");
 }
 // #8946: a save made with another list of script bindings restores by binding name, and the saved digest still binds the saved bytes.
 void binding_upgrade_restore() {

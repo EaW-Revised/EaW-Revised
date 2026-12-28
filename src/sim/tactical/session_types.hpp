@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <type_traits>
 #include <utility>
@@ -145,7 +146,9 @@ struct LiveUnit {
     // Derived tick scratch: partitioned ability service prepares O(1) damage consumers.
     math::Fixed cause_damage_mode{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed take_damage_mode{math::Fixed::from_raw(math::Fixed::scale)};
+    std::optional<std::uint32_t> ability_armor{}; // AB-73, WLAB-82
     bool in_tractor_beam{}; // derived from live source/category entries, never hashed
+    bool unpowered{}; // BP-01: derived by combat_world() each tick, never hashed or saved
     std::optional<CorruptSystemsState> corrupt{};
     std::optional<WaypointRoute> waypoints{};
     std::optional<BankedPlacementCache> banked_placement_cache{}; // WWP-73: combat and snapshot share it
@@ -161,6 +164,27 @@ struct LiveUnit {
     // defaults; checkpointed and hashed (SVEW).
     std::optional<ScriptViewState> script_view{};
 };
+
+// TL-29, WR-39: whether the unit's reveal service is switched off: a script's switches plus the one a hyperspace arrival
+// holds until its reveal frame (`arriving`).
+[[nodiscard]] inline bool reveal_service_off(const LiveUnit& unit, const bool arriving) noexcept {
+    const std::int64_t script = unit.script_view ? unit.script_view->reveal_disable_count : 0;
+    return script + (arriving ? 1 : 0) > 0;
+}
+
+// TL-29: one Enable_Behavior on the reveal service: off adds one to its counter, on takes one off, and the counter (the
+// arrival's own one included) never goes below zero.
+inline void switch_reveal_service(LiveUnit& unit, const bool enabled, const bool arriving) {
+    auto view = unit.script_view.value_or(ScriptViewState{});
+    const std::int32_t least = arriving ? -1 : 0;
+    view.reveal_disable_count = std::max(view.reveal_disable_count, least);
+    if (!enabled) {
+        if (view.reveal_disable_count != std::numeric_limits<std::int32_t>::max()) ++view.reveal_disable_count;
+    } else if (view.reveal_disable_count > least) {
+        --view.reveal_disable_count;
+    }
+    unit.script_view = view.any() ? std::optional(view) : std::nullopt;
+}
 
 // TL-14, TL-17, WR-37: a hyperspace arrival's show (its show frame, or a Cancel_Hyperspace that ends it) shows the model a
 // script Hide(true) hid; the other script view flags stay.

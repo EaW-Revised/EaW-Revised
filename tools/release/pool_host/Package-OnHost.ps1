@@ -16,6 +16,7 @@
 # "EAWR-RELEASE FILE <path> <bytes> <sha256>" for every archive. The private symbol archive goes to <Base>\release-kit\symbols-<kind>.
 #   -NotesFile      release notes (the release body) for update-manifest.json: a path inside the source tree (host_package.py --notes-file).
 #   -MovieDecoder   optional: the unpacked Windows movie decoder package (third_party/ffmpeg/README.md), verified by the packager.
+#   -ShaderRuntime  optional: the unpacked shader translator package (docs/shader-runtime-package.md), verified by the packager.
 #   -NoSymbols      owner TEST kit: skip private symbol retention (package_release.py --no-symbols); refused with -Public.
 #   -BuildDir       defaults to out\build\windows-clang-ninja-relay, the preset the release tree is built with; -Kind debug needs
 #                   -BuildDir out\build\release-clang-debug (where Build-DebugOnHost.ps1 builds).
@@ -25,7 +26,7 @@ param(
     [string]$Slot = '0', [string]$ViewerZip = '', [string]$Tag = '',
     [string]$RevisedLayer = $env:EAWR_REVISED_LAYER_DIR, [switch]$AllowMissingRevisedLayer, [switch]$Public, [switch]$NoSymbols,
     [string]$BuildDir = 'out\build\windows-clang-ninja-relay', [string]$InputsDir = '', [string]$KitName = 'release-kit', [string]$ViewerTree = '', [string]$Tree = '',
-    [string]$PlanSha256 = '', [string]$InputDir = '', [string]$NotesFile = '', [string]$MovieDecoder = ''
+    [string]$PlanSha256 = '', [string]$InputDir = '', [string]$NotesFile = '', [string]$MovieDecoder = '', [string]$ShaderRuntime = ''
 )
 $ErrorActionPreference = 'Stop'
 function Say([string]$t) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() }
@@ -117,6 +118,7 @@ $args = @((Join-Path $src 'tools/release/host_package.py'), 'package', '--tree',
     '--godot', $Godot, '--launcher', $launcher, '--mods-service', $service, '--launcher-artifact', $LauncherArtifact)
 if ($RevisedLayer) { $args += @('--revised-layer', $RevisedLayer) }
 if ($MovieDecoder) { $args += @('--movie-decoder', $MovieDecoder) }
+if ($ShaderRuntime) { $args += @('--shader-runtime', $ShaderRuntime) }
 if ($AllowMissingRevisedLayer) { $args += '--allow-missing-revised-layer' }
 if ($Public) { $args += '--public' }
 if ($NoSymbols) { $args += '--no-symbols' }

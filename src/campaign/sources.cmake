@@ -43,6 +43,7 @@ set(EAWR_CAMPAIGN_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/conflict_entry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space_entry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space_entry_stock.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/space_maps.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/space_rules.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/conflict_policy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_strength.cpp"

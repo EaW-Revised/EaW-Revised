@@ -25,6 +25,11 @@ inline constexpr std::uint64_t net_perf_second_ms = 1000;
 inline constexpr std::uint64_t net_perf_blame_ms = 100;
 // A frame or tick slower than this (one 30 Hz tick plus half a millisecond) blames the game.
 inline constexpr double net_perf_game_ms = 1000.0 / 30.0 + 0.5;
+// legacy #7528: a wait is the peer's own pace, not the link, when its inputs advance at least this many times slower than
+// the match speed, our tick cost and the link can explain, over a link with no more jitter and loss than this.
+inline constexpr double net_perf_peer_slow_factor = 2.0;
+inline constexpr double net_perf_steady_jitter_ms = 20.0;
+inline constexpr double net_perf_steady_loss_pct = 1.0;
 // The godot.log summary line repeats this often while a match runs.
 inline constexpr double net_perf_log_seconds = 5.0;
 
@@ -106,13 +111,20 @@ struct NetPerfReport final {
     std::uint64_t input_delay_ticks{}, lead_ticks{};
     double local_tick_ms{}; // observed completed-tick cadence, stalls included
     double max_poll_gap_ms{};
+    double tick_ms{1000.0 / 30.0}; // one tick at the agreed match speed: 33.3 ms at 1x, 16.7 ms at 2x
 };
+// The sealed input delay as wall-clock time at the agreed match speed.
+[[nodiscard]] inline double net_input_delay_ms(const NetPerfReport& report) {
+    return static_cast<double>(report.input_delay_ticks) * report.tick_ms;
+}
 
-enum class NetBlame { ok, network, game };
+// peer: the waited-for player's PC runs the match too slowly while its link is fine.
+enum class NetBlame { ok, network, peer, game };
 
 struct NetVerdict final {
     NetBlame blame{NetBlame::ok};
-    std::string text;  // "network: waiting on peer 1 640 ms", "game: frame 48 ms, sim 31 ms" or "ok"
+    std::string text;  // "network: waiting on peer 1 640 ms", "peer slow: peer 1 at 300 ms per tick",
+                       // "game: frame 48 ms, sim 31 ms" or "ok"
 };
 
 [[nodiscard]] NetVerdict net_verdict(const NetPerfReport& report);

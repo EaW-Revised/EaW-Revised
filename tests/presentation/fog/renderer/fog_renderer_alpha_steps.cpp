@@ -46,7 +46,7 @@ void EawrFogRendererProbe::build_alpha_steps() {
         const auto consumers = renderer_->fog_consumers();
         check(consumers.size() == 1 && consumers[0].kind == GodotRenderer::FogConsumerKind::batch_mesh_alpha
             && !consumers[0].attached && consumers[0].default_shader_code
-                == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_alpha),
+                == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_alpha),
             "disabled BatchMeshAlpha keeps its exact default shader and material");
         record_stage("alpha-setup");
     }, .capture = Capture::none, .expected = {}, .control_byte = 0});
@@ -66,9 +66,9 @@ void EawrFogRendererProbe::build_alpha_steps() {
             && consumers[0].surfaces_with_fog_material == consumers[0].surfaces
             && consumers[0].surfaces_with_default_material == 0
             && consumers[0].default_shader_code
-                == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_alpha)
+                == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_alpha)
             && consumers[0].fog_shader_code
-                == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_alpha_fog),
+                == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_alpha_fog),
             "BatchMeshAlpha fog material replaces only the drawn surface");
         submit_scene(++tick_, alpha_background_asset, alpha_asset, {});
         record_stage("alpha-awaiting");
@@ -174,15 +174,15 @@ void EawrFogRendererProbe::build_alpha_steps() {
             upload(shadow_control_base + byte, alpha_mesh, alpha_texture,
                 batch_mesh_alpha(static_cast<float>(byte) / 255.0F));
         }
-        check(renderer_->shadow_receiving_materials() == 4 && renderer_->shadow_variant_failures() == 0,
-            "shadow-enabled alpha assets compile into receiving variants");
+        check(renderer_->shadow_receiving_materials() == 0 && renderer_->shadow_variant_failures() == 0,
+            "see-through assets take no shadow, also with shadows on (FOW-04)");
         check(renderer_->declare_fog_consumer(shadow_alpha_asset).has_value(),
-            "shadow-receiving BatchMeshAlpha declares as fog consumer");
+            "BatchMeshAlpha declares as fog consumer with shadows on");
         const auto consumers = renderer_->fog_consumers();
         const bool shadow_default = consumers.size() == 1 && !consumers[0].attached
-            && consumers[0].default_shader_code.find("render_mode ambient_light_disabled,") != std::string::npos
-            && consumers[0].default_shader_code.find("void light()") != std::string::npos;
-        check(shadow_default, "default shadow-receiving alpha shader is present before fog");
+            && consumers[0].default_shader_code.find("render_mode unshaded,") != std::string::npos
+            && consumers[0].default_shader_code.find("void light()") == std::string::npos;
+        check(shadow_default, "the default alpha shader stays unshaded with shadows on");
         evidence_.push_back(std::string("\"shadow_alpha_default_variant\":")
             + (shadow_default ? "true" : "false"));
         record_stage("shadow-alpha-setup");
@@ -193,18 +193,18 @@ void EawrFogRendererProbe::build_alpha_steps() {
         }, .capture = Capture::alpha_control, .expected = {}, .control_byte = byte});
     }
     steps_.push_back({.name = "shadow-alpha-enabled", .act = [this] {
-        check(renderer_->enable_fog({{4, 0}, 4}).has_value(), "enable fog with shadow-receiving alpha");
+        check(renderer_->enable_fog({{4, 0}, 4}).has_value(), "enable fog on alpha with shadows on");
         const auto consumers = renderer_->fog_consumers();
         const bool shadow_fog = consumers.size() == 1 && consumers[0].attached
             && consumers[0].surfaces_with_fog_material == consumers[0].surfaces
-            && consumers[0].default_shader_code.find("void light()") != std::string::npos
-            && consumers[0].fog_shader_code.find("render_mode ambient_light_disabled,") != std::string::npos
-            && consumers[0].fog_shader_code.find("void light()") != std::string::npos
-            && consumers[0].fog_shader_code.find("eawr_linear_rgb *= eawr_fog_attenuation();")
+            && consumers[0].default_shader_code.find("void light()") == std::string::npos
+            && consumers[0].fog_shader_code.find("render_mode unshaded,") != std::string::npos
+            && consumers[0].fog_shader_code.find("void light()") == std::string::npos
+            && consumers[0].fog_shader_code.find("eawr_stored_rgb *= eawr_fog_attenuation();")
                 != std::string::npos
             && consumers[0].fog_shader_code.find("ALPHA = base_sample.a * eawr_vertex_diffuse.a;")
                 != std::string::npos;
-        check(shadow_fog, "shadow-receiving alpha fog material compiles and preserves alpha and light functions");
+        check(shadow_fog, "the alpha fog material stays unshaded with shadows on and preserves alpha");
         evidence_.push_back(std::string("\"shadow_alpha_fog_variant\":")
             + (shadow_fog ? "true" : "false"));
         record_stage("shadow-alpha-enabled");

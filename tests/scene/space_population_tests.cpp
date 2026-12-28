@@ -139,6 +139,25 @@ void synthetic_contracts() {
 
     expect(eawr::scene::is_shadow_volume_shader("meshshadowvolume.FX"), "shadow volume match ignores case");
     expect(!eawr::scene::is_shadow_volume_shader("MeshGloss.fx"), "gloss is not a shadow volume");
+    const auto model = [](const std::vector<std::vector<std::string>>& meshes, const bool visible = true) {
+        eawr::assets::Model result;
+        for (const auto& shaders : meshes) {
+            eawr::assets::Mesh mesh;
+            mesh.visible = visible;
+            for (const std::string& shader : shaders) mesh.submeshes.emplace_back().shader = shader;
+            result.meshes.push_back(std::move(mesh));
+        }
+        return result;
+    };
+    using eawr::scene::model_casts_shadow;
+    expect(!model_casts_shadow(model({})), "an empty model casts no shadow");
+    expect(!model_casts_shadow(model({{"BatchMeshGloss.fx"}, {"Tree.fx"}})), "visible meshes alone cast no shadow");
+    expect(model_casts_shadow(model({{"Tree.fx"}, {"MeshShadowVolume.fx"}})), "a tree with a shadow mesh casts");
+    expect(model_casts_shadow(model({{"RSkinGloss.fx"}, {"RSkinShadowVolume.fxo"}})),
+           "a skinned shadow mesh counts, also under the compiled name a mod uses");
+    expect(model_casts_shadow(model({{"MeshGloss.fx", "meshshadowvolume.fx"}})), "a shadow submesh of a drawn mesh counts");
+    expect(!model_casts_shadow(model({{"MeshShadowVolume.fx"}}, false)), "a shadow mesh the file hides casts none");
+
     expect(eawr::scene::to_string(SpaceRole::not_drawable) == "not_drawable", "role names are stable");
 }
 
@@ -203,6 +222,12 @@ void tag_contracts() {
     eawr::scene::SpaceObjectTags tags = eawr::scene::space_object_tags(object);
     expect(tags.type_name == "SpaceProp", "type name read");
     expect(tags.nebula && tags.background && !tags.marker, "XML booleans read with whitespace and case");
+    // ML-25: true is 1 or a value starting with Y or T; anything else is false.
+    for (const auto& [text, truth] : {std::pair{"T", true}, std::pair{"y", true}, std::pair{"1", true}, std::pair{"on", false}, std::pair{"2", false}}) {
+        eawr::data::EffectiveObject flagged;
+        flagged.values.push_back(value("Is_Nebula", text));
+        expect(eawr::scene::space_object_tags(flagged).nebula == truth, "XML booleans follow the retail rule");
+    }
 
     eawr::data::EffectiveObject marker;
     marker.type_name = "Marker";
@@ -333,6 +358,32 @@ void hardpoint_state_contracts() {
            "a damaged hardpoint draws exactly the same art as an intact one");
     expect(!destroyed.attached_model && destroyed.damage_decal && destroyed.damage_particles,
            "a destroyed hardpoint loses its model and shows its decal and emitters");
+
+    // WST-12: the cloak looks for a hardpoint's model by its file name and hides the first one it finds. Of two hardpoints with the
+    // same file the second stays, until the first is destroyed and has no model any more.
+    std::vector<eawr::scene::HardpointAttachment> mounts(5);
+    const std::array<const char*, 5> files{"gun_l.alo", "turret.alo", "", "turret.alo", "gun_r.alo"};
+    for (std::size_t index = 0; index < mounts.size(); ++index) {
+        mounts[index].resolved = true;
+        mounts[index].model = index == 3 ? "TURRET" : "Turret.ALO";  // what the data says does not count
+        mounts[index].attached_model = files[index];
+    }
+    std::vector<HardpointState> mounted(5, HardpointState::intact);
+    const auto hidden = [&] {
+        std::string result;
+        for (std::size_t index = 0; index < mounts.size(); ++index)
+            result += eawr::scene::cloak_hides_hardpoint(mounts, mounted, index) ? '1' : '0';
+        return result;
+    };
+    expect(hidden() == "11001", "of two hardpoints with one model file the cloak hides only the first");
+    mounted[1] = HardpointState::damaged;
+    expect(hidden() == "11001", "a damaged hardpoint still has its model");
+    mounted[1] = HardpointState::destroyed;
+    expect(eawr::scene::cloak_hides_hardpoint(mounts, mounted, 3), "without the first the cloak finds the second");
+    mounted[1] = HardpointState::intact;
+    mounts[1].attached_model.clear();
+    expect(hidden() == "10011", "a first hardpoint without its bone or its file has no model, so the cloak finds the second");
+    expect(!eawr::scene::cloak_hides_hardpoint(mounts, mounted, 9), "no hardpoint, nothing to hide");
 
     // An ISD-shaped owner: the damage emitters hang below each hardpoint's
     // EmitDamage bone, the decals are meshes, the engine glow and a hidden

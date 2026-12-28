@@ -4,8 +4,9 @@
 needs a Mac with Apple Silicon (M1 or newer), macOS 14 or newer, and your own copy of Empire at War: Forces of
 Corruption. Nothing from the game is included.
 
-**This build has not been tested on a real Mac.** It is not signed, it has no online multiplayer and it does not update
-itself. Intel Macs and macOS 13 or older cannot run it.
+**This build has not been tested on a real Mac.** It is not signed by an Apple developer account and it does not update
+itself. Online games meet only players of the same build: the Mac app is built separately, so other Macs with this
+download, not Windows or Linux players. Intel Macs and macOS 13 or older cannot run it.
 
 ## Your copy of the game
 
@@ -14,9 +15,10 @@ it by itself. Copy the game folder (the one that holds `GameData` and `corruptio
 Windows files of app 32470 (Empire at War Gold Pack) with a Steam depot tool. The app looks in your Steam libraries and
 asks for the folder when it finds none; it remembers the answer.
 
-## First start: the app is not signed
+## First start: macOS does not know the app
 
-The app is not signed with an Apple Developer ID and not notarised, so macOS does not open it the first time.
+The app has only a free signature that names no developer: no Apple Developer ID, and Apple has not checked it
+(notarised). So macOS does not open it the first time.
 
 1. Move `EAWR.app` into your Applications folder.
 2. Double-click it. When macOS says it was not opened, close the message with **Done** (**OK** on macOS 14), not
@@ -37,3 +39,10 @@ Do either only for a copy you downloaded from the project's own pages.
 An app with Revised Launcher opens that first. Settings, saves and logs are in
 `~/Library/Application Support/Godot/app_userdata/EAWR Viewer`; `launcher/launcher.log` there says what the launcher did.
 The app has no in-app updater: to update, replace it with the new download and allow that copy the same way.
+Do not change files inside `EAWR.app`: that breaks its signature, and macOS may then refuse to open it.
+
+## LAN games
+
+The first time you host or join a LAN game, macOS asks whether EAWR may find and connect to devices on your local
+network. Click **Allow**: without it the other players cannot be found or reached. You can change the answer later in
+**System Settings > Privacy & Security > Local Network**.

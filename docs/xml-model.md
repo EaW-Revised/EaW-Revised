@@ -86,7 +86,8 @@ preserving original spelling for display/provenance.
 
 Definitions in stronger VFS layers override weaker-layer definitions. Within one
 layer, registry include order is authoritative: the first listed definition wins (as in
-the original), while all definitions and a duplicate diagnostic remain available. This
+the original), while all definitions and a duplicate diagnostic remain available. The
+duplicate diagnostics are listed by case-folded name, the same on every platform. This
 extends the LSP's evidenced rule (highest layer rank wins; same-rank duplicates are
 errors and the index retains all sites) with deterministic registry order required by
 the game's ordered file lists. VFS file precedence alone never selects between
@@ -97,16 +98,19 @@ returns the winner.
 For mod authors: in EAWR a mod object beats a same-named stock object regardless of the
 order of the object file lists; inside one mod, the first listed definition wins, as in
 the original. The first half is a deliberate deviation (DEV-6 in
-`docs/behaviour/deviations.md`). Fact, not a promise: D-01 ranks a parent mod's files
-below stock, so a parent mod's object does not beat a same-named stock object.
+`docs/behaviour/deviations.md`). In a mod chain the selected mod's object is strongest,
+then its parent mods' from nearest to farthest, then stock.
 
 ## Variant chain and merge rules
 
 `Variant_Of_Existing_Type` is metadata and is not emitted as an effective value. IDs
 are followed case-insensitively from derived to base, then applied base-first. The
 public chain remains derived-to-base, as in the LSP. A missing base fails resolution
-with the complete attempted chain. A cycle fails with the complete chain including the
-repeated ID. Resolved values are cached only inside a catalog and keyed by that
+with the complete attempted chain. A game object whose chain loops, leads into a loop or
+needs more than ten parse passes resolves with its own authored values and a chain of just
+itself (RGC-74); `variant_loop` gives the tools the complete chain including the repeated
+ID. In every other category, and for a type that names itself over an earlier type of the
+same name, a cycle fails with that chain. Resolved values are cached only inside a catalog and keyed by that
 catalog's monotonically assigned generation.
 
 The following cases come directly from the pinned resolver and original tests:
@@ -159,6 +163,12 @@ Overridden and merged values also retain the immediately displaced occurrence.
 Numeric values remain text. Optional conversion calls only
 `eawr::sim::math::Fixed::from_decimal`; malformed and overflow outcomes propagate the
 accepted math diagnostic and never produce a default, saturation, or infinity.
+
+The files a registry lists are read, hashed and parsed on several threads ahead of the merge
+(`src/data/xml_read_ahead.cpp`, `LoadOptions::xml_threads`), and their definitions are merged on the
+calling thread in registry order, so definitions, diagnostics, load notes and hashes do not depend on
+the thread count. The files are read one at a time in list order unless the caller says that the game
+data is on a solid-state disk (`LoadOptions::parallel_reads`).
 
 ## Physical inventory versus active data
 

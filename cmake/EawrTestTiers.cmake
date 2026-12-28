@@ -47,6 +47,8 @@ set(EAWR_SLOW_TESTS
     replay_hash_comparator_contracts
     roster_gate_game_data
     scene_inventory_contracts
+    scene_inventory_drift_eaw_game_data
+    scene_inventory_drift_foc_game_data
     sim_boundary_fixtures
     sim_boundary_supplemental
     tactical_formation_contracts

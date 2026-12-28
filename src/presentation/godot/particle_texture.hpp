@@ -119,8 +119,8 @@ struct ParticleTexturePreparation final {
 }
 
 // Only the declared chain is uploaded: the levels end at the first 1x1 level,
-// and a stray block some DDS files carry after it is ignored (the loader keeps
-// it as one more 1x1 mip). Anything else about the chain is still validated.
+// and any level after it (a header can declare too many) is ignored.
+// Anything else about the chain is still validated.
 [[nodiscard]] inline ParticleTexturePreparation prepare_particle_texture(const assets::Texture& source) {
     for (std::size_t index = 0; index + 1 < source.mips.size(); ++index) {
         if (source.mips[index].width == 1 && source.mips[index].height == 1) {

@@ -37,8 +37,13 @@ bool ground_ability_enabled(const GalacticAbilityProfile& p, const AbilityActorS
     }
     return false;
 }
+bool GalacticSession::Impl::market_restricted(const PlanetId planet) const {
+    const auto* policy = ability_host ? find(ability_host->transitions, planet, [](const auto& row) { return row.planet; }) : nullptr;
+    return policy && policy->black_market_restricted;
+}
 void GalacticSession::Impl::dispatch_ground_ability(EntityId supplied, PlanetId target, SeatId producer,
-    std::uint64_t sequence, std::uint64_t tick, std::vector<GalacticEvent>& events, const bool explicit_use) {
+    std::uint64_t sequence, std::uint64_t tick, std::vector<GalacticEvent>& events, const bool explicit_use,
+    const bool script) {
     if (!ability_host || !setup.ability_host || !planets.contains(target)) return;
     const auto* issuer = seat(producer);
     if (!issuer || !issuer->active) return;
@@ -83,6 +88,7 @@ void GalacticSession::Impl::dispatch_ground_ability(EntityId supplied, PlanetId 
                 const auto* policy = find(ability_host->transitions, target, [](const auto& row) { return row.planet; });
                 if (policy && policy->restricted) continue;
             }
+            if (kind == AbilityKind::black_market && market_restricted(target)) continue; // WGEP-139
             if (!ground_ability_enabled(*profile, *service, kind, (ai_slicer && kind == AbilityKind::technology_theft) || (human_market && kind == AbilityKind::black_market))) continue;
             // WGCH-187: neutralization is ground-activated for every seat. A human's drop or landing opens its menu, an AI's
             // chooses and executes in the same step (WGCH-24/93, ability_neutralize.cpp).
@@ -136,7 +142,7 @@ void GalacticSession::Impl::dispatch_ground_ability(EntityId supplied, PlanetId 
                 // Bind the qualified live bearer; re-scanning the transport could select another child.
                 PreparedAbility request; request.actor = id; request.planet = target; request.kind = kind;
                 execute_ability({key, ExecutePreparedAbility{request}}, tick, events);
-            } else execute_ability({key, PrepareGalacticAbility{id, target, kind}}, tick, events);
+            } else execute_ability({key, PrepareGalacticAbility{id, target, kind}}, tick, events, script);
             if (std::any_of(events.begin() + static_cast<std::ptrdiff_t>(begin), events.end(), [](const auto& e) {
                 return e.kind == GalacticEventKind::ability_prepared || e.kind == GalacticEventKind::ability_settled;
             })) {
@@ -168,7 +174,7 @@ core::Result<void> GalacticSession::deploy_script_ability(const PlayerId owner, 
     }
     if (seat == impl.seats.end()) return core::Result<void>::success();
     std::vector<GalacticEvent> events(impl.snapshot->events().begin(), impl.snapshot->events().end());
-    impl.dispatch_ground_ability(actor, planet, seat->seat_id, 0, impl.completed_tick, events, false);
+    impl.dispatch_ground_ability(actor, planet, seat->seat_id, 0, impl.completed_tick, events, false, true);
     impl.snapshot = impl.publish_native_snapshot(std::move(events));
     if (!impl.native_applying) return impl.deliver_actor_changes();
     return core::Result<void>::success();
@@ -388,6 +394,17 @@ void GalacticSession::Impl::voice_ability_result(const GalacticFeedbackNotice::K
     if (!feedback_notice_handler || !observer || !std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), owner)) return;
     feedback_notice_handler({kind, owner, planet, preceding_events});
 }
+void GalacticSession::Impl::show_ability_effect(const AbilityKind kind, const PlanetId planet, const std::size_t preceding_events,
+    const bool revealed_only) {
+    if (!feedback_notice_handler || !observer) return;
+    for (const auto human : observer->human_observers) {
+        if (revealed_only && std::none_of(observer->records.begin(), observer->records.end(), [&](const auto& row) {
+            return row.player == human && row.planet == planet && row.discovered; })) continue;
+        GalacticFeedbackNotice notice{}; notice.kind = GalacticFeedbackNotice::Kind::ability_effect; notice.player = human;
+        notice.planet = planet; notice.ability = kind; notice.preceding_events = preceding_events;
+        feedback_notice_handler(notice);
+    }
+}
 void GalacticSession::Impl::advise(const GalacticFeedbackNotice& request, const PlayerId recipient, const std::size_t preceding_events) {
     if (!feedback_notice_handler || !observer) return;
     for (const auto human : observer->human_observers) {
@@ -542,7 +559,7 @@ std::optional<HeroDefeat> GalacticSession::Impl::prepare_ability_defeat(const Ce
     return defeat;
 }
 void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uint64_t tick,
-    std::vector<GalacticEvent>& events) {
+    std::vector<GalacticEvent>& events, const bool script) {
     const auto* prepare = std::get_if<PrepareGalacticAbility>(&command.payload);
     const auto* execute = std::get_if<ExecutePreparedAbility>(&command.payload);
     const auto* cancel = std::get_if<CancelGalacticAbility>(&command.payload);
@@ -616,8 +633,10 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
     // (WGUI-99). A lone stealth hero does not discover the planet it orbits (WGUI-01), so a menu prepared there stayed open
     // with nothing shown to choose from or cancel. Refuse it with a reason the seat is told instead; the viewer's route gate
     // already refuses a move to an unrevealed planet. AI players choose without a published menu and are not gated.
+    // A neutralizer that a script activates is not gated (WGCH-223, #11418): mods build choice popups from a stealth
+    // neutralizer spawned over a planet the player never discovered, and their campaign loaders wait for the answer.
     if (prepare && (kind == AbilityKind::corruption || kind == AbilityKind::superweapon_hack || kind == AbilityKind::structure_sabotage
-            || kind == AbilityKind::hero_neutralization || kind == AbilityKind::technology_theft)
+            || (kind == AbilityKind::hero_neutralization && !script) || kind == AbilityKind::technology_theft)
         && observer && std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), actor_value.owner)
         && std::none_of(observer->records.begin(), observer->records.end(), [&](const auto& row) {
             return row.player == actor_value.owner && row.planet == prepare->planet && row.discovered; }))
@@ -653,6 +672,8 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
         const auto planet = prepare ? prepare->planet : old_prepare->planet;
         if ((prepare && prepare->kind != AbilityKind::black_market) || actor_value.planet != planet)
             return reject(GalacticRejectReason::incompatible_location);
+        // WGEP-139: a story's restriction refuses first. A menu that is already open keeps its prepared offers.
+        if (market_restricted(planet)) return reject(GalacticRejectReason::ability_not_usable_here);
         if (ability_host->preparations.size() >= galactic_max_objects && !retained)
             return reject(GalacticRejectReason::resource_limit);
         // WGCH-37/78: only preparation reads the current opposing-planet predicate.

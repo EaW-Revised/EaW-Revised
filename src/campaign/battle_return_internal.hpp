@@ -3,9 +3,11 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/campaign/tactical_return.hpp"
+#include "../sim/galactic/emptied_transports.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
@@ -19,16 +21,34 @@ namespace eawr::campaign {
 [[nodiscard]] core::Result<sim::galactic::PlanetId> retreat_destination(
     const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId, sim::galactic::PlayerId, bool surface);
 
+// WGM-56: what the galaxy no longer holds after a battle's return, ascending: `destroyed`, `despawned` (both ascending) and the
+// transports they leave with nobody aboard. The return's commits remove those too, so a fleet with nothing else is no fleet that can
+// still leave.
+[[nodiscard]] inline std::vector<sim::EntityId> gone_after_return(const sim::galactic::GalacticSnapshot& snapshot,
+    const std::span<const sim::EntityId> destroyed, const std::span<const sim::EntityId> despawned) {
+    std::vector<sim::EntityId> removed;
+    std::set_union(destroyed.begin(), destroyed.end(), despawned.begin(), despawned.end(), std::back_inserter(removed));
+    const auto actors = snapshot.actor_records();
+    const auto record = [&](const sim::EntityId id) -> const sim::galactic::CensusObject* {
+        const auto at = std::lower_bound(actors.begin(), actors.end(), id, [](const auto& row, const sim::EntityId key) { return row.id < key; });
+        return at == actors.end() || at->id != id ? nullptr : &*at;
+    };
+    const auto emptied = sim::galactic::session_detail::emptied_by_losses(removed, record, record,
+        [&](auto&& visit) { for (const auto& row : actors) visit(row); });
+    if (emptied.empty()) return removed;
+    std::vector<sim::EntityId> gone;
+    std::merge(removed.begin(), removed.end(), emptied.begin(), emptied.end(), std::back_inserter(gone));
+    return gone;
+}
+
 // WGM-58: whether `player` still holds a fleet at the planet once the battle's losses leave the galaxy. `destroyed` and
 // `despawned` are the return plan's sorted casualty lists, read before they are committed.
 [[nodiscard]] inline bool holds_live_fleet(const sim::galactic::GalacticSnapshot& snapshot, const sim::galactic::PlanetId planet,
     const std::optional<sim::galactic::PlayerId> player, const std::span<const sim::EntityId> destroyed,
     const std::span<const sim::EntityId> despawned) {
     if (!player) return false;
-    const auto live = [&](const auto& member) {
-        return !std::binary_search(destroyed.begin(), destroyed.end(), member.id)
-            && !std::binary_search(despawned.begin(), despawned.end(), member.id);
-    };
+    const auto gone = gone_after_return(snapshot, destroyed, despawned);
+    const auto live = [&](const auto& member) { return !std::binary_search(gone.begin(), gone.end(), member.id); };
     return std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(), [&](const auto& fleet) {
         return fleet.owner == *player && fleet.orbit == planet && !fleet.motion.transit
             && std::any_of(fleet.members.begin(), fleet.members.end(), live);
@@ -88,6 +108,7 @@ inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot,
     returned.station_owner = parties.station_owner;
     returned.winner = result.winner;
     returned.land = conflict.layer == BattleLayer::land;
+    if (!returned.land) returned.station_killer = parties.invader;
     // WGM-58 / WGM-188 (#9990, #10023): a departing space-side owner of the planet's starbase takes the starbase and the
     // planet's space specials (the yards) with it, at any station level and whether or not the battle placed each as a
     // stand-in. It acts through the owner's fleet (`retreating_fleet`, holds_live_fleet): a side with only its station keeps
@@ -97,6 +118,13 @@ inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot,
         && *result.retreat_player == (parties.station_owner ? parties.station_owner : parties.defender);
     returned.station_level = owner_departs ? 0 : station_level;
     returned.clear_space_structures = owner_departs;
+    // WGP-98: only a station the enemy shot down has a killer; one lost by its own side's retreat (WR-52) names nobody. Its
+    // disposition cannot tell: a stand-in always reads destroy_after_tactical, alive or dead.
+    if (!returned.land && conflict.station && !station_level) {
+        const auto station = std::find_if(result.forces.begin(), result.forces.end(), [&](const auto& row) { return row.id == conflict.station; });
+        const auto owner = parties.station_owner ? parties.station_owner : parties.defender;
+        if (station != result.forces.end() && station->final_blow_player != owner) returned.station_destroyer = station->final_blow_player;
+    }
     returned.destroyed = std::move(destroyed);
     return returned;
 }

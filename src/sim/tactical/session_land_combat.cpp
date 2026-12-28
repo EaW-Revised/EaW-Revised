@@ -1,8 +1,12 @@
+#include "../math/bounds.hpp"
+#include "eawr/sim/math/trig.hpp"
+#include "eawr/sim/tactical/space.hpp"
 #include "session_combat_phases.hpp"
 #include "session_cmd.hpp"
 #include "session_components.hpp"
 #include "session_land_formation.hpp"
 #include "session_land_garrison.hpp"
+#include "session_land_chase.hpp"
 #include "session_land_combat_internal.hpp"
 #include "tactical_internal.hpp"
 #include "combat_algorithms.hpp"
@@ -16,10 +20,75 @@ namespace eawr::sim::tactical::session_detail {
 namespace {
 using math::Fixed;
 
+// LC-23: the victim supplies a world-aligned box. Bring that box into the moving body's local frame.
+// The rigid inverse has the transposed axes and the negated projection of the origin on each axis.
+struct Crusher {
+    const detail::CombatUnit* unit{};
+    math::Mat3x4 inverse{};
+    detail::CullBox query{};
+};
+
+std::optional<Crusher> prepare_crusher(const detail::CombatUnit& source) {
+    math::Mat3x4 inverse;
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto& row = inverse.rows[i];
+        for (std::size_t j = 0; j < 3; ++j) row[j] = source.transform.rows[j][i];
+        const auto shift = math::dot(math::Vec3{row[0], row[1], row[2]}, source.position);
+        if (!shift || !math::try_subtract(Fixed{}, shift.value(), row[3])) return std::nullopt;
+    }
+    // Bound every rotated volume with a single cube about the unit origin for the enemy collection query.
+    Fixed reach;
+    for (const auto& box : source.profile->crusher_boxes) {
+        math::Vec3 corner;
+        const auto magnitude = [](Fixed lo, Fixed hi, Fixed& out) {
+            Fixed negative;
+            if (!math::try_subtract(Fixed{}, lo, negative)) return false;
+            out = std::max(negative, hi);
+            return true;
+        };
+        if (!magnitude(box.min.x, box.max.x, corner.x) || !magnitude(box.min.y, box.max.y, corner.y)
+            || !magnitude(box.min.z, box.max.z, corner.z)) return std::nullopt;
+        const auto length = math::length(corner);
+        if (!length) return std::nullopt;
+        reach = std::max(reach, length.value());
+    }
+    const auto& at = source.position;
+    detail::CullBox query;
+    if (!math::try_subtract(at.x, reach, query.min.x) || !math::try_add(at.x, reach, query.max.x)
+        || !math::try_subtract(at.y, reach, query.min.y) || !math::try_add(at.y, reach, query.max.y)
+        || !math::try_subtract(at.z, reach, query.min.z) || !math::try_add(at.z, reach, query.max.z)) return std::nullopt;
+    return Crusher{&source, inverse, query};
+}
+
+bool crush_overlap(const Crusher& crusher, const detail::CombatUnit& target) {
+    const auto& shape = *target.profile->collision;
+    const auto bounds = math::transform_bounds(target.transform, shape.min, shape.max);
+    if (!bounds) return false;
+    const auto local = math::transform_bounds(crusher.inverse, bounds.value().min, bounds.value().max);
+    if (!local) return false;
+    const auto& box = local.value();
+    for (const auto& volume : crusher.unit->profile->crusher_boxes) {
+        if (volume.min.x <= box.max.x && volume.max.x >= box.min.x
+            && volume.min.y <= box.max.y && volume.max.y >= box.min.y
+            && volume.min.z <= box.max.z && volume.max.z >= box.min.z) return true;
+    }
+    return false;
+}
+
+bool squash_permitted(const LiveUnit& unit, const AbilityTable& table) {
+    const auto* profile = unit.abilities ? table.find(unit.state.type_id) : nullptr;
+    if (!profile) return true;
+    for (std::size_t i = 0; i < unit.abilities->slots.size() && i < profile->abilities.size(); ++i) {
+        const auto flag = profile->abilities[i].modifiers.can_be_squashed;
+        if (flag && !*flag && unit.abilities->slots[i].active && counts_for_mode(*profile, i)) return false;
+    }
+    return true;
+}
+
 // LC-27/LC-103: a limbo object (an occupant inside a garrison structure) is never a target.
 bool target_alive(const detail::CombatWorld& world, const detail::CombatUnit& source,
     const detail::CombatUnit* target) {
-    return target && target->profile && !target->in_limbo && target->durability && target->durability->hull > Fixed{}
+    return target && target->profile && !target->in_duel && !target->in_limbo && target->durability && target->durability->hull > Fixed{}
         && target->profile->valid_target && target->profile->living_projectile_collision
         && world.hostile(source.owner, target->owner);
 }
@@ -56,6 +125,33 @@ core::Result<void> Tick::land_victory_census(const std::vector<LiveUnit>& live) 
         }
     }
     return core::Result<void>::success();
+}
+
+void Tick::land_track_owner_changes() {
+    auto changes = std::move(impl_->land->owner_changes);
+    impl_->land->owner_changes.clear();
+    // The census already counted these objects for their new owners. Count them back first, then report each change in
+    // commit order: a team's old owner reaches zero only with its last member.
+    if (impl_->victory.condition == VictoryCondition::all_enemy_units_destroyed) {
+        const auto& types = impl_->victory.relevant_types;
+        const auto& players = impl_->setup.players;
+        const auto relevant = [&](const UnitState& unit) { return std::binary_search(types.begin(), types.end(), unit.type_id); };
+        const auto count_of = [&](const UnitState& unit) -> std::uint64_t* {
+            const auto owner = std::lower_bound(players.begin(), players.end(), unit.owner,
+                [](const Player& row, PlayerId id) { return row.player_id < id; });
+            return owner != players.end() && owner->player_id == unit.owner
+                ? &victory_counts_[static_cast<std::size_t>(owner - players.begin())] : nullptr;
+        };
+        for (const auto& change : changes) {
+            auto* former = count_of(change.before);
+            auto* present = count_of(change.after);
+            // The report skips an object of someone outside the player list, so its census count has to stand.
+            if (!former || !present) continue;
+            if (relevant(change.after)) --*present;
+            if (relevant(change.before)) ++*former;
+        }
+    }
+    for (const auto& change : changes) track_victory_change(&change.before, &change.after, true);
 }
 
 core::Result<void> Tick::land_fire_flashes(const SensorField& sensing, const std::vector<CombatEvent>& combat_events,
@@ -143,11 +239,12 @@ bool land_fogged(const detail::CombatUnit& source, const detail::CombatUnit& tar
         || (target.stealth_invisible && (!source.profile || !source.profile->target_stealth)));
 }
 
-// LC-27/29/90: autonomous acquisition and retention share the weapon test. Until a chase is
-// hosted, the current pose must admit a shot. The priority set still supplies its own exclusions.
+// LC-27/29/90: autonomous acquisition and retention share the weapon test. The current pose must admit a shot,
+// unless the body stands free to turn its limited turret to the target (LC-31). The priority set still supplies
+// its own exclusions.
 bool land_target_admitted(const detail::CombatWorld& world, const detail::CombatUnit& source,
-    const detail::CombatUnit* target, Judge& judge) {
-    return target_alive(world, source, target) && !land_fogged(source, *target) && judge.land_can_engage(*target);
+    const detail::CombatUnit* target, Judge& judge, const bool body_turns) {
+    return target_alive(world, source, target) && !land_fogged(source, *target) && judge.land_can_engage(*target, body_turns);
 }
 
 // LC-29/31: an explicit order does not compete with candidates on range or bearing.
@@ -185,14 +282,17 @@ void arm_occupants(detail::CombatWorld& world, const LandOccupantFire& fire, con
 // against the best so far, stopping early on the held target at priority exactly 1.0. A later player's best
 // overwrites an earlier one's, as in the shared space scan (combat_targeting.cpp).
 LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& source, Judge& judge,
-    const EntityId held, const Fixed radius, CombatRandom& random) {
+    const EntityId held, const Fixed radius, CombatRandom& random, const bool body_turns) {
     LandScan result;
     const auto authored = source.attack_distance(); // WRA-03/LC-102: active mode or occupant multiplier
     if (!authored || world.players.empty()) return result;
     const auto range = *authored;
     // Expand the broad phase by loaded target geometry; the narrow phase retains WWP-20's planar range.
+    // LC-29: the squad's reach runs from its position to a target squad's, plus a margin; the index holds the soldiers.
+    const auto origin = source.squad_position.value_or(source.position);
     Fixed reach;
-    if (!math::try_add(range, radius, reach)) return result;
+    if (!math::try_add(range, radius, reach) || !math::try_add(reach, detail::land_squad_reach_margin, reach)
+        || !math::try_add(reach, world.squad_spread, reach)) return result;
     const auto count = world.players.size();
     auto index = static_cast<std::size_t>(random.uniform(0, static_cast<std::uint32_t>(count - 1U)));
     const detail::CombatUnit* found = nullptr;
@@ -205,11 +305,11 @@ LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& s
         bool stop = false;
         // Candidates are judged in ascending ID, so an exact tie keeps the lowest ID (LC-29: equal distance keeps
         // the first); the cull-tree order of the original has no counterpart here.
-        auto ids = world.index.range(source.position, reach, RangeMetric::planar, player.player_id);
+        auto ids = world.index.range(origin, reach, RangeMetric::planar, player.player_id);
         std::sort(ids.begin(), ids.end());
         for (const auto id : ids) {
             const auto* candidate = world.find(id);
-            if (!land_target_admitted(world, source, candidate, judge) || candidate->opportunity_fire_prevented) continue; // POF-02
+            if (!land_target_admitted(world, source, candidate, judge, body_turns) || candidate->opportunity_fire_prevented) continue; // POF-02
             // LC-28: a set exclusion leaves the candidate with no priority, so it is not a target.
             const auto priority = judge.priority(*candidate);
             if (!priority || !judge.better(*candidate, priority, best, carried)) continue;
@@ -232,12 +332,65 @@ const detail::CombatUnit* land_order_target(const detail::CombatWorld& world,
     return land_order_admitted(world, leader, physical) ? physical : nullptr;
 }
 
-bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target) {
+std::optional<math::Vec3> land_squad_position(const LandSession& land, const LandMovingSquad& squad, const TypeId type) {
+    if (!squad.has_formation || squad.generic_team) return std::nullopt;
+    const auto flight = land.member_clearance.find(type);
+    if (flight != land.member_clearance.end() && flight->second.flying) return std::nullopt;
+    // On the ground there: a grenade's reach depends on the height it is thrown from (LC-29).
+    return math::Vec3{squad.position.x, squad.position.y,
+        land.occupancy.terrain().height_at(squad.position.x, squad.position.y).value_or(Fixed{})};
+}
+
+core::Result<void> land_squad_reach(detail::CombatWorld& world, const LandSession& land) {
+    world.squad_reach = true;
+    const auto squads = land.movement.squads();
+    const auto unit_of = [&](const EntityId id) -> detail::CombatUnit* {
+        const auto found = std::lower_bound(world.units.begin(), world.units.end(), id,
+            [](const auto& row, const EntityId key) { return row.id < key; });
+        return found != world.units.end() && found->id == id ? &*found : nullptr;
+    };
+    struct Box { Fixed low_x{}, low_y{}, high_x{}, high_y{}; bool used{}; }; // from the origin, the squad position
+    std::vector<Box> boxes(squads.size());
+    motion_detail::Calc calc;
+    for (const auto& member : land.movement.members()) {
+        auto* unit = unit_of(member.object);
+        if (unit == nullptr) continue;
+        unit->in_duel = land.duel(member.object) != nullptr;
+        unit->squad_position = land_squad_position(land, squads[member.squad], unit->type_id);
+        if (!unit->squad_position) continue;
+        // The sum of both axes bounds the distance.
+        world.squad_spread = std::max(world.squad_spread, calc.add(calc.abs(calc.sub(unit->position.x, unit->squad_position->x)),
+            calc.abs(calc.sub(unit->position.y, unit->squad_position->y))));
+        auto& box = boxes[member.squad];
+        box.used = true;
+        box.low_x = std::min(box.low_x, calc.sub(member.slot.x, member.hard_x));
+        box.high_x = std::max(box.high_x, calc.add(member.slot.x, member.hard_x));
+        box.low_y = std::min(box.low_y, calc.sub(member.slot.y, member.hard_y));
+        box.high_y = std::max(box.high_y, calc.add(member.slot.y, member.hard_y));
+    }
+    for (std::size_t i = 0; i < squads.size(); ++i) {
+        auto* wrapper = boxes[i].used ? unit_of(squads[i].object) : nullptr;
+        if (wrapper == nullptr) continue;
+        const auto x = Fixed::from_raw(calc.sub(boxes[i].high_x, boxes[i].low_x).raw() / 2);
+        const auto y = Fixed::from_raw(calc.sub(boxes[i].high_y, boxes[i].low_y).raw() / 2);
+        wrapper->formation_footprint = TargetFootprint{wrapper->type_id, calc.length(x, y), x, y, std::nullopt, std::nullopt};
+    }
+    if (!calc.ok()) return core::Result<void>::failure(calc.error("land squad reach"));
+    return core::Result<void>::success();
+}
+
+bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target, const std::uint32_t hardpoint) {
     const auto* source = world.find(member);
     if (!source || !source->profile || !source->combat || !source->deployment) return false;
     auto preview = *source;
     preview.fire_form = detail::CombatUnit::FireForm::deployed;
     const auto* physical = world.resolve_target(world.find(target), preview.position);
+    // The order's own hardpoint decides its reach, as it will at the shot.
+    auto ordered = *source->combat;
+    ordered.attack_target = physical ? physical->id : invalid_entity_id;
+    ordered.attack_hardpoint = hardpoint;
+    ordered.direct = true;
+    preview.combat = &ordered;
     Judge judge(world, preview);
     return land_order_admitted(world, preview, physical) && judge.visible_to_me(*physical)
         && judge.in_immobile_reach(*physical) && judge.land_can_engage(*physical);
@@ -260,7 +413,27 @@ core::Result<detail::ProjectileStep> land_projectile_contact(const LandTerrain& 
     return core::Result<detail::ProjectileStep>::success(std::move(flight));
 }
 
-core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& object_commands) {
+namespace {
+// RCC-016: the console kills what the player selected or named. A squad's command root has no hull, so it stands for its bodies;
+// a body named beside its squad is hit once. A root without bodies stays, and is refused as it is for a script's order.
+std::vector<EntityId> land_console_targets(const LandSession& land, const std::vector<EntityId>& named) {
+    const auto squads = land.movement.squads();
+    std::vector<EntityId> targets;
+    for (const auto id : named) {
+        const auto squad = std::find_if(squads.begin(), squads.end(), [id](const auto& row) { return row.object == id; });
+        const auto before = targets.size();
+        if (squad != squads.end())
+            for (const auto& member : land.movement.members())
+                if (member.squad == static_cast<std::size_t>(squad - squads.begin())) targets.push_back(member.object);
+        if (targets.size() == before) targets.push_back(id);
+    }
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    return targets;
+}
+} // namespace
+
+core::Result<void> Tick::land_object_commands(const std::vector<LandObjectCommand>& object_commands) {
     auto& land = *impl_->land;
     tracked_->rebuilt.emplace();
     tracked_->tracking.emplace();
@@ -271,14 +444,63 @@ core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& 
         const auto target = targets.find(hit.target);
         if (target == targets.end() || !target->second.durability) continue;
         const auto* health = impl_->health_profile(target->second);
-        if (!health) continue;
+        // DG-40, TL-03: an ability's damage is ordinary damage. Protection blocks it whole.
+        if (!health || target->second.script_invulnerable || health->scenario_invulnerable) continue;
+        if (hit.flame && land.content.burning.contains(target->second.state.type_id)) {
+            // LR11-38: the igniting hit deals nothing and restores full health. A burning unit takes no more flame.
+            if (land.burning(hit.target, target->second.state.type_id, land.ongoing_effects)) continue;
+            target->second.durability->hull = health->max_hull;
+            CombatRandom random(impl_->setup.seed, tick, hit.target, land_burning_slot);
+            const auto burn = random.uniform(0, land_burn_interval - 1), run = random.uniform(0, land_burn_interval - 1);
+            land.ongoing_effects.emplace_back(LandBurning{hit.target, tick + burn, tick + run, false});
+            continue;
+        }
         const DamagePayload damage{hit.amount};
         const PlayerCommand source{{tick, hit.owner, 0}, {hit.target}, damage};
-        if (auto applied = lanes.scripted_damage(source, &damage, hit.target, health); !applied) return applied;
+        auto projectile = hit.projectile;
+        if (projectile) {
+            projectile->defense = impl_->concentrate_defense(target->second, targets, *staging_->ledgers);
+            const auto shooter = targets.find(projectile->source);
+            const auto mode = shooter == targets.end() ? math::Fixed::from_raw(math::Fixed::scale)
+                                                       : shooter->second.cause_damage_mode;
+            const auto caused = impl_->caused_damage(mode, hit.owner);
+            if (!caused) return core::Result<void>::failure(caused.error());
+            projectile->cause_damage_multiplier = caused.value();
+        }
+        if (auto applied = lanes.scripted_damage(source, &damage, hit.target, health,
+                projectile ? &*projectile : nullptr, hit.kind); !applied) return applied;
     }
     land.attack_hits.clear();
-    for (const auto& command : object_commands) {
-        for (const auto id : command.units) {
+    for (const auto& entry : object_commands) {
+        if (const auto* death = std::get_if<LandPayloadDeath>(&entry)) {
+            // WLAB-62/63, LR11-09: consume the body exactly once, even under damage
+            // protection. A projectile or earlier blast may already have removed it.
+            const auto victim = targets.find(death->target);
+            if (victim == targets.end()) continue;
+            const auto& state = victim->second.state;
+            impacts_->events->push_back(destruction_event(tick, EventKind::unit_destroyed, state, 0, death->owner));
+            impacts_->killed->push_back(state);
+            impl_->adjust_owned(state, false);
+            targets.erase(victim);
+            continue;
+        }
+        const auto& command = std::get<PlayerCommand>(entry);
+        if (const auto* protection = std::get_if<ScriptInvulnerablePayload>(&command.payload)) {
+            // TL-03: idempotent, no expiry. A squad passes the flag to each live member.
+            const auto apply = [&](EntityId id) {
+                const auto found = targets.find(id);
+                if (found != targets.end()) found->second.script_invulnerable = protection->enabled;
+            };
+            const auto squads = land.movement.squads();
+            for (const auto id : command.units) {
+                apply(id);
+                for (const auto& member : land.movement.members())
+                    if (squads[member.squad].object == id) apply(member.object);
+            }
+            continue;
+        }
+        const auto console = command.debug ? land_console_targets(land, command.units) : std::vector<EntityId>{};
+        for (const auto id : command.debug ? console : command.units) {
             const auto found = targets.find(id);
             if (const auto* damage = std::get_if<DamagePayload>(&command.payload)) {
                 const auto* health = found != targets.end() && found->second.durability
@@ -316,6 +538,8 @@ core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& 
                     --view.capture_disable_count;
                 }
                 unit.script_view = view.any() ? std::optional(view) : std::nullopt;
+            } else if (const auto* behavior = std::get_if<ScriptEnableBehaviorPayload>(&command.payload)) {
+                if (impl_->has_reveal_service(unit.state.type_id)) switch_reveal_service(unit, behavior->enabled, false);
             } else if (const auto* spawn = std::get_if<ScriptGarrisonSpawnPayload>(&command.payload)) {
                 const bool enable = spawn->enabled && !unit.state.garrison_enabled;
                 unit.state.garrison_enabled = spawn->enabled;
@@ -345,7 +569,7 @@ core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& 
 // CategoryMask flow through the copied combat world, shared weapon and shared damage driver.
 core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts,
-    const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
+    const std::vector<LandObjectCommand>& object_commands, std::vector<EntityId>& unloaded,
     std::vector<Event>& events, std::vector<CombatEvent>& combat_events, std::span<const EntityId> flares) {
     if (object_commands.empty() && impl_->land->attack_hits.empty() && impl_->combat.profiles.empty() && impl_->projectiles.empty()) return core::Result<void>::success();
     auto& land = *impl_->land;
@@ -357,6 +581,22 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     auto& built = targets_->world.emplace(impl_->combat_world(moving, starts, tick, executor, cease_fire_));
     if (!built) return core::Result<void>::failure(built.error());
     auto& world = built.value();
+    if (auto marked = land_squad_reach(world, land); !marked) return marked;
+    if (const auto weather = land_weather_in_force(land.environment.weather)) {
+        const auto& accuracy = land.content.weather_effects.accuracy;
+        std::array<Fixed, shot_category_count> scatter{};
+        bool changed = false;
+        for (std::size_t i = 0; i < scatter.size(); ++i) {
+            // base + base x (1 - m). A radius counts by its size: a modifier above two would only turn its sign.
+            const auto factor = 2 * Fixed::scale - accuracy[i][static_cast<std::size_t>(*weather)].raw();
+            scatter[i] = Fixed::from_raw(factor < 0 ? -factor : factor);
+            changed = changed || factor != Fixed::scale;
+        }
+        if (changed) {
+            world.weather_scatter = scatter;
+            world.weather_immune = impl_->weatherproof_players(moving);
+        }
+    }
     // WLAB-34: a thief in a vehicle neither shoots nor intercepts projectiles.
     for (const auto& effect : land.ongoing_effects) {
         const auto* theft = std::get_if<LandVehicleTheft>(&effect);
@@ -372,6 +612,8 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     // DG-30: projectile flight reads the persistent per-player collection, committed serially in ascending
     // ID from boxes the workers fill into their own slots. Land target scans use the spatial index
     // directly, so only the projectile collection (and its checkpointed history) is kept.
+    struct CrushContact { EntityId source, victim; Fixed facing; };
+    std::array<std::vector<CrushContact>, tick_partition_count> crush_contacts;
     auto& projectile_collection = targets_->projectile_collection.emplace(impl_->projectile_collection);
     if (impl_->durability.damage && !world.units.empty()) {
         std::vector<std::optional<detail::CollectionTrees::Member>> boxes(moving.size());
@@ -399,6 +641,38 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         collidables.reserve(moving.size());
         for (const auto& box : boxes) if (box) collidables.push_back(*box);
         projectile_collection.update(collidables, tick);
+        // LC-23..25. Partition by mover, then commit in member and player order. Even overlapping
+        // boxes on the same crusher give a victim only one hit in a service.
+        const auto movers = land.movement.members();
+        const auto found = executor.execute_phase("land-crush", tick_partition_count, [&](std::size_t partition) {
+            const auto range = partition_range(partition, movers.size());
+            for (auto m = range.begin; m < range.end; ++m) {
+                const auto& member = movers[m];
+                const auto& squad = land.movement.squads()[member.squad];
+                if (squad.order != LandMoveOrder::following && squad.order != LandMoveOrder::recovering) continue;
+                const auto* source = world.find(member.object);
+                if (!source || source->in_limbo || !source->profile || source->profile->crusher_boxes.empty()) continue;
+                const auto crusher = prepare_crusher(*source);
+                if (!crusher) continue;
+                for (const auto& player : world.players) {
+                    if (!world.hostile(source->owner, player.player_id)) continue;
+                    for (const auto id : projectile_collection.collect(player.player_id, crusher->query)) {
+                        const auto* target = world.find(id);
+                        if (!target || !target->durability || !target->profile || !target->profile->collision
+                            || !source->profile->can_crush(*target->profile)) continue;
+                        const auto i = static_cast<std::size_t>(target - world.units.data());
+                        if ((!source->profile->supercrusher && !squash_permitted(moving[i], impl_->abilities))
+                            || !crush_overlap(*crusher, *target)) continue;
+                        Fixed dx, dy;
+                        if (!math::try_subtract(source->position.x, target->position.x, dx)
+                            || !math::try_subtract(source->position.y, target->position.y, dy)) continue;
+                        const auto bearing = math::atan2_turn(dy, dx);
+                        crush_contacts[partition].push_back({source->id, id, bearing ? bearing.value() : Fixed{}});
+                    }
+                }
+            }
+        });
+        if (!found) return found;
     }
     world.projectile_collection = &projectile_collection;
     const auto squads = land.movement.squads();
@@ -408,6 +682,12 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     const auto groups = squads.size() + occupants.squads.size();
     std::vector<std::vector<EntityId>> rosters(groups);
     for (const auto& member : members) rosters[member.squad].push_back(member.object);
+    // LR11-41: a burner left behind neither leads the squad's targeting nor stands for it, while anyone else is left.
+    if (const auto burners = land.standing_burners(); !burners.empty())
+        for (std::size_t i = 0; i < squads.size(); ++i) {
+            const auto left = [&](EntityId id) { return std::binary_search(burners.begin(), burners.end(), id); };
+            if (!std::all_of(rosters[i].begin(), rosters[i].end(), left)) std::erase_if(rosters[i], left);
+        }
     for (std::size_t i = 0; i < occupants.squads.size(); ++i) rosters[squads.size() + i] = occupants.squads[i].roster;
     for (std::size_t i = 0; i < squads.size(); ++i) world.teams.emplace_back(squads[i].object, rosters[i]);
     std::sort(world.teams.begin(), world.teams.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -423,7 +703,9 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 const auto* root = contained ? nullptr : live_unit(moving, squads[i].object);
                 auto held = contained ? land.garrison_entries.at(occupants.squads[i - squads.size()].entrant).target
                                       : land.combat_state.targets.at(squads[i].object);
+                if (leader && leader->in_duel) { selected[i] = {invalid_entity_id, held.second}; continue; }
                 if (!leader || !leader->profile || (!root && !contained)) { selected[i] = held; continue; }
+                if (leader->unpowered) { selected[i] = {invalid_entity_id, held.second}; continue; } // BP-01
                 // LC-31: the launcher can track before its gun opens. Only targeting
                 // previews the stationary permission. The fire pass reads the real form.
                 std::optional<detail::CombatUnit> preview;
@@ -460,12 +742,17 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     if (!judge) { judge.emplace(world, *scanner); judge->land_release_direct(); }
                     return *judge;
                 };
+                const auto body = std::lower_bound(members.begin(), members.end(), scanner->id,
+                    [](const auto& row, EntityId id) { return row.object < id; });
+                const bool body_turns = !contained && body != members.end() && body->object == scanner->id
+                    && turret_only(*scanner->profile) && land_body_turns(land, i, *body, scanner->type_id,
+                        root->state.order, impl_->abilities, moving);
                 const auto* current = world.find(held.first);
                 std::optional<Fixed> current_priority;
-                // Deviation from retail, until a chase is hosted: a held target outside planar attack reach is
+                // Deviation from retail, until a chase of unordered targets is hosted: a held target outside planar attack reach is
                 // unsuitable (retail keeps it and walks to it). A held target that is fogged for the owner is
                 // dropped by land_target_admitted (LC-90).
-                if (current && land_target_admitted(world, *scanner, current, judged()))
+                if (current && land_target_admitted(world, *scanner, current, judged(), body_turns))
                     current_priority = detail::target_priority(world, *scanner->profile, *current, scanner->priority_override);
                 // An absent, dead, excluded or otherwise unsuitable held target is dropped; the scan below
                 // then runs as for a squad with no target (LC-29: a valid candidate beats an unsuitable one).
@@ -480,7 +767,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     CombatRandom random(world.seed, tick,
                         contained ? occupants.squads[i - squads.size()].entrant : squads[i].object, ship_slot);
                     held.second = tick + land_opportunity_scan_frames + random.uniform(0, land_opportunity_scan_jitter);
-                    const auto scan = land_scan(world, *scanner, judged(), held.first, land.target_query_margin, random);
+                    const auto scan = land_scan(world, *scanner, judged(), held.first, land.target_query_margin, random, body_turns);
                     if (current == nullptr) held.first = scan.found ? scan.found->id : invalid_entity_id;
                     else if (scan.found != nullptr && scan.found->id != current->id
                         && judged().better(*scan.found, scan.priority, current, current_priority))
@@ -505,8 +792,13 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 // unarmed victims and LC-101 shooter copies. Shared hits scale once at delivery.
                 auto& source = moving[i];
                 if (source.abilities) impl_->refresh_damage_modes(source);
-                if (!source.combat || world.units.empty() || land.held_by_attack(source.state.entity_id)) continue;
+                if (!source.combat || world.units.empty() || land.held_by_attack(source.state.entity_id)
+                    || std::binary_search(land.throw_holds.begin(), land.throw_holds.end(), source.state.entity_id)) continue;
+                // LR11-42: ignition switched this unit's targeting off.
+                if (const auto* fire = land.burning(source.state.entity_id, source.state.type_id, land.ongoing_effects);
+                    fire && !fire->targeting) continue;
                 auto unit = world.units[i];
+                if (unit.in_duel) continue;
                 if (const auto mode = land.ability_motion.find(unit.id); mode != land.ability_motion.end())
                     unit.alternate_projectile = mode->second.projectile == 1;
                 auto input = *source.combat;
@@ -535,15 +827,34 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     unit.immobile = true;
                 }
                 std::optional<detail::CombatUnit> point;
+                std::optional<CombatProfile> point_profile;
                 if (source.abilities) {
                     const auto* profile = impl_->abilities.find(source.state.type_id);
                     const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
-                    if (area && source.abilities->slots[*area].active && source.abilities->slots[*area].position) {
+                    if (area && source.abilities->slots[*area].position) {
+                        // A planted walker can sweep its turret across the point
+                        // before the legs finish. A moving stride still blocks fire.
+                        unit.barrage_turning = shares && (squads[member->squad].turning || member->walker.pivot.clip
+                            || member->walker.variant || member->speed > Fixed{});
+                        unit.barrage_pivot = shares && member->walker.pivot.clip && !member->walker.variant
+                            && member->speed == Fixed{};
+                        // The muzzle can cross into range before the body, even
+                        // during a turn at the beginning of a point approach.
+                        if (!source.abilities->slots[*area].active) {
+                            const auto reach = impl_->targeting_range(source);
+                            if (reach && !within_range(source.state.position, *source.abilities->slots[*area].position,
+                                    *reach, RangeMetric::planar)) {
+                                unit.barrage_turning = true;
+                                unit.barrage_pivot = false;
+                            }
+                        }
                         // WLAB-35: the slot owns the point. This stationary aim reference has no entity or collision.
-                        static const CombatProfile point_profile{};
                         const auto& row = profile->abilities[*area];
                         auto& marker = point.emplace();
-                        marker.profile = &point_profile;
+                        auto& shape = point_profile.emplace();
+                        if (const auto* type = impl_->combat.find(row.barrage_target_type))
+                            shape.category_bits = type->category_bits;
+                        marker.profile = &shape;
                         marker.type_id = row.barrage_target_type;
                         marker.position = *source.abilities->slots[*area].position;
                         if (!math::try_add(marker.position.z, row.target_z_offset, marker.position.z)) {
@@ -555,6 +866,8 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                         marker.previous_position = marker.position;
                         unit.barrage_point = &marker;
                         unit.fixed_inaccuracy = row.fixed_inaccuracy;
+                        if (!source.abilities->slots[*area].active)
+                            unit.object_fire_rate = ability_multiplier(*profile, *source.abilities, AbilityModifier::fire_rate, area);
                     }
                     const auto index = profile ? ability_slot(*profile, AbilityKind::maximum_firepower) : std::nullopt;
                     if (index && source.abilities->slots[*index].active) {
@@ -583,6 +896,23 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         if (errors[i]) return core::Result<void>::failure(*errors[i]);
         if (!shots[i]) continue;
         moving[i].combat = std::move(shots[i]->state);
+        // The first successful launch at the point, including a delayed
+        // turret shot, owns frame zero of the ability countdown.
+        if (moving[i].abilities && std::any_of(shots[i]->events.begin(), shots[i]->events.end(), [](const auto& event) {
+                return event.kind == CombatEventKind::weapon_fired && (event.outcome & fired_barrage_shot) != 0U;
+            })) {
+            const auto* profile = impl_->abilities.find(moving[i].state.type_id);
+            const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
+            if (area) {
+                auto& slot = moving[i].abilities->slots[*area];
+                const auto& row = profile->abilities[*area];
+                if (!slot.active && slot.position) {
+                    const auto switched = activate_ability(row, slot, AbilityGate{}, tick);
+                    if (switched.changed && row.recharge_at_activation)
+                        slot.ready_tick = tick + impl_->land_recharge(moving, moving[i], row);
+                }
+            }
+        }
         if (moving[i].abilities && moving[i].abilities->stealth_on
             && std::any_of(shots[i]->events.begin(), shots[i]->events.end(),
                 [](const auto& event) { return event.kind == CombatEventKind::weapon_fired; }))
@@ -591,6 +921,40 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         offsets.insert(offsets.end(), shots[i]->aim_offsets.begin(), shots[i]->aim_offsets.end());
         if (moving[i].durability && shots[i]->energy_spent > Fixed{})
             moving[i].durability->energy = Fixed::from_raw(moving[i].durability->energy.raw() - shots[i]->energy_spent.raw());
+    }
+    if (const auto& rules = impl_->durability.damage) {
+        // EN-02/03, DG-13: the pool, then the shield, recharge on the unit's own frames, after its gun has paid for this tick's shot.
+        core::tick_profile::Scope phase("land-recharge");
+        std::vector<std::optional<core::Diagnostic>> refused(moving.size());
+        const auto refilled = executor.execute_phase("land-recharge", tick_partition_count, [&](std::size_t partition) {
+            const auto range = partition_range(partition, moving.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                auto& unit = moving[i];
+                if (!unit.durability || unit.durability->hull.raw() <= 0) continue;
+                auto& state = *unit.durability;
+                const bool energy_due = tick >= state.next_energy_frame, shield_due = tick >= state.next_shield_frame;
+                if (!energy_due && !shield_due) continue;
+                const auto* health = impl_->health_profile(unit);
+                if (health == nullptr) continue;
+                const auto factor = [&](const AbilityModifier modifier) { return impl_->ability_factor(unit, modifier); };
+                if (energy_due && has_energy_pool(*health, *rules)) {
+                    state.next_energy_frame = tick + scaled_interval(rules->energy_recharge_frames, factor(AbilityModifier::energy_regen_interval));
+                    if (world.units[i].unpowered) state.energy = {}; // EN-02: without base power the pool is emptied instead
+                    else if (const auto filled = recharge_energy(*health, *rules, state, factor(AbilityModifier::energy_regen)); !filled) {
+                        refused[i] = filled.error();
+                        continue;
+                    }
+                }
+                if (!shield_due || health->max_shields.raw() <= 0) continue;
+                state.next_shield_frame = tick + scaled_interval(rules->shield_recharge_frames, factor(AbilityModifier::shield_regen_interval));
+                if (ion_stunned(unit.ion_stun, tick)) continue; // IS-11: this turn is lost, the next one stays on schedule
+                if (const auto raised = recharge_shields(*health, *rules, state, tick, factor(AbilityModifier::shield_regen)); !raised)
+                    refused[i] = raised.error();
+                else impl_->end_depleted_defend(unit, tick); // AB-17: a draining mode can empty the shield
+            }
+        });
+        if (!refilled) return refilled;
+        for (const auto& error : refused) if (error) return core::Result<void>::failure(*error);
     }
     CombatPhases driver(*this);
     {
@@ -606,6 +970,29 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     {
         core::tick_profile::Scope phase("land-impacts");
         if (auto hit = driver.impacts(); !hit) return hit;
+    }
+    for (const auto& part : crush_contacts) for (const auto& contact : part) {
+        auto& recipients = *tracked_->staged;
+        const auto victim = recipients.find(contact.victim);
+        const auto* source = world.find(contact.source);
+        if (!source || victim == recipients.end() || recipients.find(contact.source) == recipients.end()) continue;
+        Fixed degrees;
+        if (math::try_multiply(contact.facing, Fixed::from_raw(360 * Fixed::scale), degrees)) {
+            const auto rotation = yaw_rotation(degrees);
+            if (rotation) {
+                land.movement.face_crusher(contact.victim, contact.facing);
+                victim->second.state.rotation = rotation.value();
+            }
+        }
+        Hit hit;
+        hit.kind = HitKind::crush;
+        hit.source = contact.source;
+        hit.amount = Fixed::from_raw(1000000LL * Fixed::scale);
+        hit.damage_type = source->profile->squash_damage_type;
+        hit.damage_kind = source->profile->squash_damage_kind;
+        if (auto applied = deliver_redirected_impact(contact.victim, hit, source->owner, contact.source, recipients,
+                *staging_->arrivals, *moved_->craft_defense, flights_->damage_rules.value(), *impacts_->events,
+                *impacts_->killed); !applied) return applied;
     }
     // WLAB-11, Shield Flare: sample the remaining shield fraction at discharge, then empty it.
     // Only a due charge visits the world. The damage journal consumes recipients in entity order.
@@ -624,7 +1011,8 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         if (!math::try_divide(source.durability->shields, health->max_shields, fraction)
             || !math::try_multiply(flare.max_damage, std::min(fraction, Fixed::from_raw(Fixed::scale)), amount))
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid flare shield fraction"));
-        source.durability->shields = {};
+        empty_shields(*health, *rules, *source.durability, tick); // DG-08: the depletion effect starts here too
+        impl_->end_depleted_defend(source, tick); // AB-17
         std::vector<EntityId> targets(world.units.size());
         const auto found = executor.execute_phase("land-shield-flare", tick_partition_count, [&](std::size_t partition) {
             const auto range = partition_range(partition, world.units.size());

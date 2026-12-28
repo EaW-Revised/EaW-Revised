@@ -38,7 +38,10 @@ bool consumes(const TacticalIntent& pending, const TacticalIntent& request) {
     switch (request.verb) {
     case TacticalVerb::land_garrison:
         return pending.target == request.target && pending.units == request.units && pending.index == request.index;
-    case TacticalVerb::land_unload: return true;
+    // One occupant each may wait at once; the host-wide release covers them all.
+    case TacticalVerb::land_unload:
+        return pending.target == request.target || pending.target == sim::invalid_entity_id
+            || request.target == sim::invalid_entity_id;
     case TacticalVerb::ability: return pending.unit_ability == request.unit_ability;
     case TacticalVerb::repair_hardpoint: return pending.hardpoint == request.hardpoint;
     case TacticalVerb::special_fire:
@@ -200,9 +203,10 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
             return Payload::failure(failure(diagnostic_codes::invalid_intent, "boarding needs entrants and a separate host"));
         return Payload::success(tactical::LandGarrisonPayload{intent.target, intent.index});
     case TacticalVerb::land_unload:
-        if (intent.units.size() != 1 || intent.units.front() == sim::invalid_entity_id || intent.target != sim::invalid_entity_id)
-            return Payload::failure(failure(diagnostic_codes::invalid_intent, "unload all needs one host"));
-        return Payload::success(tactical::LandUnloadPayload{sim::invalid_entity_id, true});
+        if (intent.units.size() != 1 || intent.units.front() == sim::invalid_entity_id || intent.target == intent.units.front())
+            return Payload::failure(failure(diagnostic_codes::invalid_intent, "an unload needs one host"));
+        // LC-98: the target names the one occupant a card releases; none releases all.
+        return Payload::success(tactical::LandUnloadPayload{intent.target, intent.target == sim::invalid_entity_id});
     case TacticalVerb::beacon: return Payload::success(tactical::BeaconPayload{intent.destination});
     case TacticalVerb::move: return Payload::success(tactical::MovePayload{intent.destination, intent.through_hazards, intent.append, intent.final_yaw});
     case TacticalVerb::attack:
@@ -234,7 +238,9 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
             }
             tactical::AbilityPayload payload{intent.unit_ability, intent.ability_action};
             // WHE-61, WAB-70: WEAKEN_ENEMY and BUZZ_DROIDS switch on at the clicked world point.
-            if ((intent.unit_ability == tactical::AbilityKind::jet_pack
+            if ((intent.unit_ability == tactical::AbilityKind::proximity_mines
+                    || intent.unit_ability == tactical::AbilityKind::radioactive_contaminate
+                    || intent.unit_ability == tactical::AbilityKind::jet_pack
                     || intent.unit_ability == tactical::AbilityKind::weaken_enemy
                     || intent.unit_ability == tactical::AbilityKind::fow_reveal_ping
                     || intent.unit_ability == tactical::AbilityKind::buzz_droids
@@ -242,7 +248,14 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
                 && intent.ability_action == tactical::AbilityAction::activate) payload.position = intent.destination;
             // AB-61, WHE-24/57: targeted activations carry the world click's object identity.
             if ((intent.unit_ability == tactical::AbilityKind::maximum_firepower
+                || intent.unit_ability == tactical::AbilityKind::summon
+                || intent.unit_ability == tactical::AbilityKind::sticky_bomb
+                || intent.unit_ability == tactical::AbilityKind::place_remote_bomb
                 || intent.unit_ability == tactical::AbilityKind::force_lightning
+                || intent.unit_ability == tactical::AbilityKind::flame_thrower
+                || intent.unit_ability == tactical::AbilityKind::berserker
+                || intent.unit_ability == tactical::AbilityKind::infection
+                || intent.unit_ability == tactical::AbilityKind::saber_throw
                 || intent.unit_ability == tactical::AbilityKind::force_telekinesis
                 || intent.unit_ability == tactical::AbilityKind::ion_cannon_shot
                 || intent.unit_ability == tactical::AbilityKind::concentrate_fire
@@ -289,6 +302,12 @@ CommandScheduler::CommandScheduler(
     std::function<std::uint64_t()> intent_epoch, const sim::SeatId controller_seat)
     : player_(player), controller_seat_(controller_seat), next_sequence_(first_sequence), open_tick_(first_tick), intent_epoch_(std::move(intent_epoch)),
       epoch_state_(intent_epoch_ ? std::make_shared<EpochState>() : nullptr) {}
+
+void CommandScheduler::continue_from(const std::uint64_t first_sequence, const std::uint64_t first_tick) {
+    const std::lock_guard lock(mutex_);
+    next_sequence_ = std::max(next_sequence_, first_sequence);
+    open_tick_ = std::max(open_tick_, first_tick);
+}
 
 CommandScheduler::IntentEpochScope::IntentEpochScope(IntentEpochScope&& other) noexcept
     : state_(std::move(other.state_)), previous_(other.previous_), epoch_(other.epoch_) {}

@@ -72,7 +72,9 @@ the weather and bonus popups, as the debug build's single encyclopedia builder d
 The information hover card consumes observer-filtered `corruption_information(planet)` publications. Its copied
 unit/mission counts and representative icon identity are presentation facts, excluded from canonical state;
 hovering neither prepares an ability nor draws random numbers. The ordinary modal/tutorial/HUD gates and fade
-timer apply. The viewer retains the grid while its copied display values and placement remain unchanged.
+timer apply. The viewer retains the grid while its copied display values and placement remain unchanged. The card
+takes the one shared hover timer over from the card shown before it: whichever card that was (a unit card of the
+planet view included), the information card runs its own fade to full opacity.
 
 HC-E01 is the targeted debug-build corruption-choice encyclopedia inspection; HC-E02 covers its shared icon and
 text helpers. Both were repeated after the earlier private RD-08 evidence was lost. Retail pixel parity and the

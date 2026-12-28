@@ -9,5 +9,6 @@ set(EAWR_DATA_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/xml.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/xml_merge.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/xml_override.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/xml_read_ahead.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/xml_registry.cpp"
 )

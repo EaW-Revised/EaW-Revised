@@ -291,6 +291,7 @@ int main(int argc, char** argv) {
     trig_exact_tests();
     wide_fast_path_tests();
     fixed_fast_path_tests();
+    normalize_search_tests();
     wide_limb_tests();
     if (argc == 2) oracle_vectors(argv[1], {});
     else if (argc == 4 && std::string(argv[2]) == "--output") {

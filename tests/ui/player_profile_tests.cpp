@@ -101,6 +101,7 @@ ui::PlayerProfile changed_profile() {
     ui::record_skirmish_choices(profile, choices);
     ui::mark_tutorial_played(profile, "Tutorial_One");
     ui::mark_tutorial_played(profile, "Tutorial_Two");
+    ui::set_last_campaign(profile, "Campaign_Three_Raiders");
     return profile;
 }
 
@@ -114,6 +115,17 @@ void test_round_trip() {
     expect(load.profile.player_name == non_ascii_name, "the non-ASCII name is kept byte for byte");
     expect(load.profile.tutorial_seen() && load.profile.tutorial_played("Tutorial_Two"), "the tutorials are kept");
     expect(ui::serialize_profile(load.profile) == text, "a second write is identical");
+
+    // WGP-66/67: the last campaign survives a restart, and a record from before the field loads clean without one.
+    expect(load.profile.last_campaign == "Campaign_Three_Raiders", "WGP-67: the last campaign is kept");
+    const ui::ProfileLoad older = ui::parse_profile("eawr-profile 1\nplayer.name=Old\n");
+    expect(!older.defaulted && older.notes.empty() && older.profile.last_campaign.empty(), "a record without the field has no last campaign");
+    // A screen that saves the record it loaded at startup keeps what the front end wrote since.
+    ui::PlayerProfile stale;
+    ui::set_player_name(stale, "Stale");
+    ui::keep_front_end_fields(stale, load.profile);
+    expect(stale.player_name == "Stale" && stale.last_campaign == "Campaign_Three_Raiders" && stale.tutorial_played("Tutorial_Two"),
+           "the file's last campaign and tutorials win over an older copy, the screen's own fields stay");
 
     // WGP-72: New Campaign's once-only question is remembered by its own entry, which survives a save.
     ui::PlayerProfile fresh;

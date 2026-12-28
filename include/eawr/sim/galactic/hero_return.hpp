@@ -24,6 +24,9 @@ struct HeroDefeat {
     // WGCH-95: ability removal may also destroy an immediate transport and its
     // real carried identities; this list never schedules companion returns.
     std::vector<EntityId> removed_objects;
+    // WGCH-70 / #8552: only the defeated actor is consumed, but a transport it leaves with nobody alive aboard is
+    // destroyed with it, as its company's one death and no loss of the story's; an occupied transport stays.
+    bool takes_emptied_transport{};
 };
 struct HeroReturnRecord {
     EntityId defeated{};

@@ -9,6 +9,8 @@
 #include "../../apps/viewer/src/coop_campaign_tab.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <set>
 #include <iostream>
 #include <string>
@@ -116,6 +118,30 @@ void row_text() {
     expect(ui::lobby_row_text(value).ping == "?", "MNU-26: an unknown ping shows as a question mark");
 }
 
+// #4576: AI and closed seats are taken, the bracket counts the humans, and the open seats decide who can join.
+void open_seats() {
+    const auto seats = [](std::uint32_t humans, std::uint32_t filled, std::uint32_t total) {
+        ui::LobbyGame value = game("Room", "Endor", "TEXT_TYPE_A", humans, total, 10);
+        value.filled = filled;
+        return value;
+    };
+    const ui::LobbyGame full = seats(2, 4, 4), open = seats(2, 2, 4);
+    expect(ui::lobby_row_text(full).players == "4 (2P)/4" && full.open() == 0
+               && ui::check_join(&full, "Me").check == ui::JoinCheck::game_full,
+           "two humans and two AI of four show 4 (2P)/4 and the room is full");
+    expect(ui::lobby_row_text(open).players == "2 (2P)/4" && open.open() == 2 && ui::check_join(&open, "Me").ok(),
+           "two humans and two open seats show 2 (2P)/4 and the room is joinable");
+    ui::LobbyFilter filter;
+    filter.max_players = 3;
+    expect(!filter.matches(open) && !filter.matches(full), "the maximum players filter compares all seats");
+    filter.max_players = 4;
+    expect(filter.matches(open) && filter.matches(full), "the maximum players filter ignores how many seats are filled");
+    ui::LobbyGame more_ai = seats(1, 3, 4);
+    more_ai.name = "A";
+    expect((names(ui::arrange_games(std::vector<ui::LobbyGame>{more_ai, open}, {}, ui::LobbySort::players))
+               == std::vector<std::string>{"Room", "A"}), "the players column sorts by the filled seats it shows first");
+}
+
 void join_checks() {
     using Check = ui::JoinCheck;
     expect(ui::check_join(nullptr, "Me").check == Check::none_selected
@@ -170,6 +196,9 @@ void host_options() {
     expect(ui::clean_game_name(std::string(40, 'g'))->size() == ui::lan_game_name_max,
            "MNU-27: the game name is cut to 24 characters");
     expect(ui::clean_game_name(" Fleet night ") == std::optional<std::string>("Fleet night"), "the game name is trimmed");
+    for (const std::size_t seats : {0U, 1U})
+        expect(ui::skirmish_room_refusal(seats).starts_with("No map for two or more players"), "a room without a map for two players names the cause");
+    expect(ui::skirmish_room_refusal(2).empty() && ui::skirmish_room_refusal(8).empty(), "a map for two players opens the room");
 }
 
 std::vector<ui::StagingRow> rows(std::initializer_list<ui::StagingRow> value) { return value; }
@@ -750,6 +779,10 @@ void wait_line_names_what_the_lobby_waits_for() {
     expect(ui::lobby_wait_line(room) == "Waiting for Ann and Bob to finish checking mods...", "two players");
     room.checking_mods = {"Ann", "Bob", "Cy", "Di"};
     expect(ui::lobby_wait_line(room) == "Waiting for Ann, Bob and 2 more to finish checking mods...", "more than two are counted");
+    // #9009: a guest who has to answer a prompt is told apart from one whose files are still being compared, and comes first.
+    room.answering_mods = {"Fordo #2"};
+    expect(ui::lobby_wait_line(room) == "Waiting for Fordo #2 to answer the mod prompt...", "an open mod prompt is named");
+    room.answering_mods.clear();
     room.checking_mods = {""};
     expect(ui::lobby_wait_line(room) == "Waiting for a player to finish checking mods...", "a nameless seat is still named");
     room.loading_saved_game = {"Fordo #2"};
@@ -877,7 +910,47 @@ void galactic_row_stack() {
     }
 }
 
+// DEV-53: the hidden Colour and Team boxes' space goes half to Name and half to Faction, from the loaded rectangles.
+void galactic_row_columns() {
+    const auto same = [](const float a, const float b) { return std::abs(a - b) < 0.01F; };
+    const ui::RowBox name{100.0F, 200.0F};
+    const ui::RowBox faction{310.0F, 150.0F};
+    // Colour (40 wide) and Team (ends at 620) both sit right of Faction.
+    const auto row = ui::galactic_row_columns(name, faction, 40.0F, 620.0F);
+    expect(same(row.name.x, 100.0F), "Name keeps its left edge");
+    expect(same(row.faction.x + row.faction.width, 620.0F), "Faction ends where the Team box ends");
+    expect(same(row.name.width - name.width, row.faction.width - faction.width), "Name and Faction grow alike");
+    expect(same(row.faction.x - (row.name.x + row.name.width), 10.0F), "the gap between Name and Faction stays");
+    // A dialog without a Team box, or with one that ends before Faction does, shares the Colour width only.
+    for (const std::optional<float> team_end : {std::optional<float>{}, std::optional<float>{250.0F}}) {
+        const auto narrow = ui::galactic_row_columns(name, faction, 40.0F, team_end);
+        expect(same(narrow.name.width, 220.0F) && same(narrow.faction.x, 330.0F) && same(narrow.faction.width, 170.0F),
+               "only the Colour width is shared");
+    }
+}
+
+// #11367: a long player name gives way to the note behind it (the mods state, or the saved seat and faction), never the reverse.
+void long_name_gives_way_to_its_note() {
+    // One unit per character, whatever its byte count.
+    const auto width = [](const std::string& value) {
+        return static_cast<float>(std::count_if(value.begin(), value.end(), [](const char c) { return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U; }));
+    };
+    const std::string ellipsis = "\xE2\x80\xA6";
+    const std::vector<std::string> seat{" -> seat 1 / Rebellion (left, take it back)", " -> seat 1 / Rebellion"};
+    const auto shown = [&](const std::string& name, const float room) { return ui::fit_name_and_note(name, seat, room, width); };
+    expect(shown("Solo", 60.0F).text == "Solo" + seat[0] && shown("Solo", 60.0F).whole, "a short name keeps the full note");
+    expect(shown("Solo", 30.0F).text == "Solo" + seat[1] && shown("Solo", 30.0F).whole, "the note is shortened before the name is cut");
+    const auto cut = shown("Captain Rex of 501st", 32.0F);
+    expect(cut.text == "Captain R" + ellipsis + seat[1] && !cut.whole && width(cut.text) == 32.0F,
+           "a 20-character name is cut so the seat and faction stay readable");
+    // The cut falls between characters, never inside one.
+    expect(shown("\xC3\x89\xC3\xA9\xC3\xA8\xC3\xAA\xC3\xAB\xC3\xA0\xC3\xA2", 26.0F).text == "\xC3\x89\xC3\xA9\xC3\xA8" + ellipsis + seat[1],
+           "a multi-byte name is cut at a character");
+    expect(shown("\xC3\x89\xC3\xA9", 3.0F).text == "\xC3\x89" + ellipsis + seat[1], "at least one character of the name stays");
+}
+
 int main() {
+    long_name_gives_way_to_its_note();
     expect(eawr::viewer::campaign_in_tab(false, false) && !eawr::viewer::campaign_in_tab(true, false)
         && eawr::viewer::campaign_in_tab(true, true) && !eawr::viewer::campaign_in_tab(false, true),
         "campaign tabs separate multiplayer and single-player rules");
@@ -922,6 +995,7 @@ int main() {
     list_and_sort();
     filtering();
     row_text();
+    open_seats();
     join_checks();
     chat_and_names();
     host_options();
@@ -929,6 +1003,7 @@ int main() {
     staging_rows();
     galactic_row_order();
     galactic_row_stack();
+    galactic_row_columns();
     galactic_rows_for_every_faction();
     start_checks();
     start_enabled();

@@ -1,6 +1,6 @@
 #include "lan_match_internal.hpp"
+#include "desync_bundle_sink.hpp"
 #include "eawr/core/build_identity.hpp"
-#include "eawr/platform/publish_files.hpp"
 
 namespace eawr::presentation::godot_backend::lan_detail {
 
@@ -60,27 +60,9 @@ std::optional<DriverResult> TcpLanMatch::drive_prepare(const tactical::TacticalS
                 offer.seats.push_back({peer, sim::SeatId{peer + 1}, owners_[peer]});
             net::DesyncOptions options;
             if (online_options_) options.exchange_every = online_options_->hash_exchange_every;
-            options.diagnostic_sink = [root = diagnostic_root_](const net::DiagnosticBundle& bundle) -> core::Result<std::string> {
-                std::error_code error;
-                std::filesystem::create_directories(root, error);
-                if (error) return fail<std::string>("Cannot create the desync diagnostic folder: " + error.message());
-                std::filesystem::path location;
-                for (unsigned index = 0; index < 10000; ++index) {
-                    location = root / (bundle.id + "-" + std::to_string(index));
-                    if (std::filesystem::create_directory(location, error)) break;
-                    if (error || index == 9999) return fail<std::string>("Cannot create a unique desync diagnostic folder: " + error.message());
-                }
-                std::vector<platform::PublishedFile> files;
-                for (const auto& file : bundle.files) files.push_back({file.name, (location / file.name).string(), {file.bytes.begin(), file.bytes.end()}});
-                const auto published = platform::publish_files(files);
-                if (published.failure) {
-                    std::string message = published.failure->message;
-                    for (const auto& leftover : published.leftovers) message += "; " + leftover.message;
-                    return fail<std::string>(std::move(message));
-                }
-                return core::Result<std::string>::success(std::filesystem::absolute(location).string());
-            };
-            diagnostic_sink_ = options.diagnostic_sink;
+            // One sink per match, so its limits hold when recovery makes a new monitor; cancel() drops it.
+            if (!diagnostic_sink_) diagnostic_sink_ = desync_bundle_sink(diagnostic_root_);
+            options.diagnostic_sink = diagnostic_sink_;
             options.input_delay = offer.input_delay;
             // deferred_compare stays at the shared default; the agreed limit caps a window's deadline.
             options.final_tick = offer.final_tick_count;
@@ -165,7 +147,8 @@ std::optional<DriverResult> TcpLanMatch::drive_prepare(const tactical::TacticalS
             if (!bound_monitor) { set_failure(bound_monitor.error()); return DriverResult::failure(bound_monitor.error()); }
             providers.monitor = &gate_;
             providers.credentials_delivered = [this, enabled = offer.recovery.reconnect] {
-                return !enabled || !default_credentials_ || credential_state_->delivered();
+                // Direct matches have no outer room to withhold commitment while the host loads.
+                return gate_.advance_allowed && (!enabled || !default_credentials_ || credential_state_->delivered());
             };
             providers.tick_zero_agreed = [this] { return io_->monitor->setup_agreed(); };
             providers.tick_zero_mismatch = [this]() -> std::optional<net::TickZeroMismatch> {

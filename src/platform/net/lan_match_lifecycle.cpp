@@ -226,7 +226,7 @@ void TcpLanMatch::cancel()  {
         for (auto& frame : early_) net::erase_reconnect_secret(frame.frame);
         for (auto& frame : retained_rejoin_frames_) net::erase_reconnect_secret(frame.frame);
         io_->transport.pending.clear(); io_->transport.pending_bytes = 0; io_->transport.tcp.reset(); io_->deadline.reset(); io_->closing = false; handed_over_ = accepted_ = false; deferred_providers_ = {};
-        io_->transport.credential_error.reset();
+        io_->transport.credential_error.reset(); io_->transport.match_running = false;
         offered_.reset(); pending_.reset(); offered_delay_.reset(); waiting_since_.reset(); queued_.clear();
         early_.clear(); early_bytes_ = 0;
         retained_options_ = {}; retained_offer_ = {}; recovery_factory_ = {};

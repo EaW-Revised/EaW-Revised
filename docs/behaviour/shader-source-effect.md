@@ -33,7 +33,8 @@ qualification of installed mod effects. Activation remains off pending SOURCE-C.
   presence/refusal uses explicit omission or a same-name hand-adapter
   approximation, never the genuinely missing-resource material policy.
 - **SFX-05 — source cache closure.** P7 cache keys additionally bind root/include
-  source, layer and origin and an explicit native parser schema. The source
+  paths and contents and an explicit native parser schema; the source, layer and
+  origin of each are recorded beside the key, not in it (STC-08). The source
   identity hook records the ordered dependency ledger, macros, exact stages,
   stage-text digest, expanded digest, preprocess manifest and SOURCE-A compiler
   contract plus verified package/ABI/capability identity. P7 still owns payload
@@ -53,3 +54,11 @@ qualification of installed mod effects. Activation remains off pending SOURCE-C.
   mod writes, generated source redistribution, GPU qualification or activation
   switch is introduced. SOURCE-C owns installed and visible acceptance; the
   installed preferred PS1.1 capability gap remains unqualified.
+- **SFX-08 — own limits.** An effect past one of these is refused with a located
+  `budget` diagnostic before any stage is compiled. Beside each limit stands the
+  largest value in the stock game and 17 mods (2026-12-25, counted in the text
+  without preprocessing): 256 different stages (6), 256 characters for any
+  identifier or state name with its selector (36), and 65,536 descriptors, in
+  which every sampler state that a reference copies counts (160). All tokens and
+  graph nodes of one input file share one copy of its path, and a named shader
+  object is read once, however many states name it.

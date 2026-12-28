@@ -222,6 +222,21 @@ orders, as next-tick commands.
   again within 30 logical frames (strictly fewer than the logical frame rate) moves the camera to look at the mean
   X/Y position of those members; zoom, pitch and yaw stay.
 
+## Control groups and camera in a save
+
+What the original keeps was read in the FoC debug build (the player save and load, the battle camera save and load, and
+their callers). Runtime behaviour was not recorded.
+
+| Rule | Original | Remake |
+|---|---|---|
+| BVS-01 | A battle save holds the ten control groups of **every** player, and the state of the battle camera. A campaign battle and a skirmish use the same code, so both keep both. | The save's presentation hints hold the saving player's groups and camera. Other human players have their own screens; computer players have no groups. |
+| BVS-02 | Each group is a list of object IDs in recall order. A load empties all ten groups and then fills them from the save. Which group was selected last, and when, is not saved: the first press after a load only selects. The file format cuts a group off at 63 members. | Same, without the cut at 63. |
+| BVS-03 | A saved member that no longer exists is skipped when the group is recalled. | The restored groups wait for the first snapshot of the loaded battle; members that do not stand leave their group. In a campaign the view belongs to the seat and the battle it was saved in: another seat or a later battle starts normally. |
+| BVS-04 | The camera keeps its look-at point, yaw, pitch, distance and field of view (with where they were easing to), the overview state and the lock. It is loaded over the battle's normal opening view, whose defaults come from the camera data and are not in the save. | Look-at point, zoom, yaw and field of view are restored at their targets. The view resets still go to the opening view. A free tilt and an open overview are not kept: the pitch follows the zoom. |
+
+These are screen settings: they are outside the state hash and the command journal, and no other player receives them as
+orders. The bytes are described in [the checkpoint format](../checkpoint-format.md#battle-view-hints).
+
 ## Tactical overview
 
 - V-1 (CAM-1, CAM-2). With the camera within half a unit of `Distance_Max`, wheel clicks outward
@@ -359,13 +374,14 @@ behaviour, with FoC's values:
 | Win/lose message, end panel | unverified (not on the shell, no reader of the overview state; not seen in a capture); stays | V-5e |
 | F3 performance overlay | project dev tool with no FoC counterpart; stays | project |
 | Control-group numbers (not drawn by the remake yet) | hides | V-5d |
-| Space distance fog | off (the remake draws none in space: the legacy adapters disable it, so there is nothing to switch) | V-5f |
+| Distance fog | off (the remake switches the scene's fog off while the space battle's overview is on; no stock space map has fog, mods do) | V-5f |
 | Reinforcement shell | hides when open (the remake has no reinforcement shell yet) | V-5b |
 
 **The fade in the remake (V-5g).** On the frame the camera takes a new level, before that frame
 draws, the viewer copies the image the viewport last drew (still the old level, world and HUD) on the
 GPU and lays it over the whole view on this and the next eight drawn frames at 0.9, 0.8 ... 0.1; the
-tenth frame is clean. The copy never leaves the GPU, so a level change adds no readback stall. The
+tenth frame is clean. The copy never leaves the GPU, so a level change adds no readback stall; it is
+made on the render thread, in order before that frame, and the main thread does not wait for it. The
 system pointer is not in the image (it is not drawn by the game). Without a RenderingDevice backend
 (the Compatibility fallback) no image is kept. Project choices, both on the list below: the first faded
 frame already shows the new level (the debug-build delay of two camera updates is read as "the change

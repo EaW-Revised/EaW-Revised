@@ -1,15 +1,21 @@
 #include "eawr/scene/scene.hpp"
+#include "eawr/scene/checked_effects.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/core/sha256.hpp"
 #include "eawr/core/prepared_content.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 
 #include "scene_internal.hpp"
 #include "eawr/assets/asset_names.hpp"
+#include "eawr/assets/effect.hpp"
+#include "eawr/assets/effect_file.hpp"
+#include "eawr/assets/effect_name.hpp"
 
 #include "eawr/sim/replay.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -31,9 +37,8 @@
 
 namespace eawr::scene {
 
-// Authored names carry the source-art suffix where the shipped asset often
-// carries another, so a reference is probed as written and then by stem. This
-// is the asset layer's documented rule, returning the path it found.
+// The asset layer's shared name rules (ANR-01 textures, ANR-02 models), returning the path found. `suffixes` only
+// says which kind of name this is.
 [[nodiscard]] std::string probe(const AssetAccess& access, const std::string_view root,
                                 const std::string_view name,
                                 const std::span<const std::string_view> suffixes) {
@@ -41,22 +46,7 @@ namespace eawr::scene {
     if (std::find(suffixes.begin(), suffixes.end(), ".dds") != suffixes.end()) {
         return assets::resolve_texture_name(root, name, access.exists);
     }
-    const std::string folded = canonical(name);
-    if (folded.empty()) return {};
-    const std::string literal = std::string(root) + folded;
-    if (access.exists(literal)) return literal;
-    std::string stem = folded;
-    for (const std::string_view suffix : suffixes) {
-        if (stem.size() > suffix.size() && stem.ends_with(suffix)) {
-            stem.resize(stem.size() - suffix.size());
-            break;
-        }
-    }
-    for (const std::string_view suffix : suffixes) {
-        std::string candidate = std::string(root) + stem + std::string(suffix);
-        if (access.exists(candidate)) return candidate;
-    }
-    return {};
+    return assets::resolve_model_name(root, name, access.exists);
 }
 
 std::vector<AttachedEffect> model_proxy_effects(const AssetAccess& access, const assets::Model& model) {
@@ -88,25 +78,113 @@ std::vector<AttachedEffect> model_proxy_effects(const AssetAccess& access, const
 
 bool missing_material_effect(const AssetAccess& access, const std::string_view program) {
     if (!access.exists || program.empty()) return false;
-    std::string stem = canonical(program);
+    // ALDEFAULT-01: a VFS query over the places effect_file_candidates names, never a name allowlist.
+    const auto places = assets::effect_file_candidates(program);
+    if (std::any_of(places.begin(), places.end(), access.exists)) return false;
+    std::string stem = canonical(program); // and the supplied path itself
     const std::size_t slash = stem.find_last_of('/');
     const std::size_t extension = stem.find('.', slash == std::string::npos ? 0 : slash + 1);
     if (extension != std::string::npos) stem.resize(extension);
-    // ALDEFAULT-01: lookup checks the supplied path and the effect search
-    // directory for each extension. This is a VFS query, never a name allowlist.
-    for (const std::string_view suffix : {".fx", ".fxo"}) {
-        const std::string path = stem + std::string(suffix);
-        if (access.exists(path) || access.exists("data/art/shaders/" + path)) return false;
-    }
-    return true;
+    return !access.exists(stem + ".fx") && !access.exists(stem + ".fxo");
 }
 
+namespace {
+// The mounted file an effect name means; the first place it can have when `access` cannot tell.
+[[nodiscard]] std::string effect_file(const AssetAccess& access, const std::string_view program) {
+    const auto places = assets::effect_file_candidates(program);
+    if (access.exists)
+        if (const auto found = std::find_if(places.begin(), places.end(), access.exists); found != places.end()) return *found;
+    return places.empty() ? std::string() : places.front();
+}
+} // namespace
+
 std::string compiled_effect_alias(const AssetAccess& access, const std::string_view program) {
-    if (!access.sha256 || !is_planet_effect(program)) return {};
-    const std::string base = access.sha256("data/art/shaders/planet.fxo");
+    if (assets::same_effect(program, "MeshBumpColorize.fx")) {
+        // CEM-32: the strengths of its light lobes, which no other hull effect declares.
+        constexpr std::array<std::string_view, 12> lobe_inputs{
+            "FillLobeScale", "KeyLobeScale", "EnvLobeScale", "RimLobeScale", "SkyLobeScale", "HorizonLobeScale", "NadirLobeScale",
+            "OppFillLobeScale", "OppDomLobeScale", "Azimuth60LobeScale", "AnisoLobeScale", "BentNormalReflectionStrength"};
+        return access.effect_declares && access.effect_declares(effect_file(access, program), lobe_inputs)
+            ? std::string("MeshBumpLobesColorize.fx") : std::string();
+    }
+    if (has_checked_forms(program)) {
+        const auto content = access.effect_content ? access.effect_content(effect_file(access, program)) : std::nullopt;
+        const CheckedEffect* const checked = content ? find_checked_effect(program, *content) : nullptr;
+        return checked ? std::string(checked->drawn_as) : std::string();
+    }
+    // CEM-12F: the shading inputs of the Planet_Deathstar family that the stock Planet effect does not have.
+    constexpr std::array<std::string_view, 7> family_inputs{
+        "gamma", "pi", "light_factor", "ambient_factor", "fill_factor", "luminance_weights", "saturation_factor"};
+    if (!is_planet_effect(program)) return {};
+    const std::string planet = effect_file(access, program);
+    if (access.effect_declares && access.effect_declares(planet, family_inputs)) return "Planet_Deathstar.fx";
+    if (!access.sha256) return {};
+    const std::string base = access.sha256(planet);
     if (base.empty()) return {};
-    return access.sha256("data/art/shaders/planet_deathstar.fxo") == base ? std::string("Planet_Deathstar.fx")
+    return access.sha256(effect_file(access, "Planet_Deathstar.fx")) == base ? std::string("Planet_Deathstar.fx")
                                                                           : std::string();
+}
+
+std::string drawn_program(const AssetAccess& access, const std::string_view program) {
+    std::string alias = access.effect_alias ? access.effect_alias(program) : std::string();
+    return alias.empty() ? std::string(program) : alias;
+}
+
+namespace {
+
+std::atomic<bool> lobe_hulls{true};
+
+[[nodiscard]] bool declares_all(const vfs::Vfs& filesystem, const std::string_view path, const std::span<const std::string_view> names) {
+    if (names.empty() || !filesystem.stat(path)) return false;
+    const auto bytes = filesystem.open(path);
+    if (!bytes) return false;
+    const auto effect = assets::read_compiled_effect(bytes.value());
+    if (!effect) return false;
+    const assets::EffectView& view = effect.value();
+    return std::all_of(names.begin(), names.end(), [&view](const std::string_view name) {
+        return std::any_of(view.parameters.begin(), view.parameters.end(), [&](const assets::EffectParameter& parameter) {
+            const assets::EffectType& type = view.types[view.values[parameter.value].type];
+            return type.name == name && type.kind == assets::EffectValueKind::floating;
+        });
+    });
+}
+
+struct MountedAliases final {
+    std::mutex mutex;
+    std::map<std::string, std::string, std::less<>> found; // the effect's lower-case name -> its alias, also an empty one
+};
+
+} // namespace
+
+void set_lobe_hulls(const bool on) noexcept { lobe_hulls.store(on, std::memory_order_relaxed); }
+
+std::string mounted_effect_alias(const vfs::Vfs& filesystem, const std::string_view program) {
+    if (!is_planet_effect(program) && !has_checked_forms(program)
+        && !(lobe_hulls.load(std::memory_order_relaxed) && assets::same_effect(program, "MeshBumpColorize.fx"))) return {};
+    const std::string name = canonical(assets::effect_stem(program));
+    const auto aliases = filesystem.attachment<MountedAliases>();
+    {
+        const std::lock_guard lock(aliases->mutex);
+        if (const auto known = aliases->found.find(name); known != aliases->found.end()) return known->second;
+    }
+    const vfs::Vfs& files = filesystem.display_files();
+    AssetAccess access;
+    access.exists = [&files](const std::string_view path) { return static_cast<bool>(files.stat(path)); };
+    access.sha256 = [&files](const std::string_view path) {
+        const auto bytes = files.open(path);
+        return bytes ? core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size())) : std::string();
+    };
+    access.effect_declares = [&files](const std::string_view path, const std::span<const std::string_view> names) {
+        return declares_all(files, path, names);
+    };
+    access.effect_content = [&files](const std::string_view path) -> std::optional<std::uint64_t> {
+        const auto file = files.stat(path);
+        const auto version = file ? read_effect_version(files, file.value()) : std::nullopt;
+        return version ? std::optional(version->content) : std::nullopt;
+    };
+    std::string alias = compiled_effect_alias(access, program);
+    const std::lock_guard lock(aliases->mutex);
+    return aliases->found.try_emplace(name, std::move(alias)).first->second;
 }
 
 const LegacySelector& missing_effect_selector() noexcept {
@@ -114,10 +192,23 @@ const LegacySelector& missing_effect_selector() noexcept {
     return selector;
 }
 
-bool is_planet_effect(const std::string_view program) noexcept { return ieq(program, "Planet.fx"); }
+bool is_planet_effect(const std::string_view program) noexcept {
+    return assets::same_effect(program, "Planet.fx");
+}
 
-const LegacySelector* material_selector(const std::string_view program, const bool effect_missing) noexcept {
-    return effect_missing ? &missing_effect_selector() : find_legacy_selector(program);
+const LegacySelector* material_selector(const Surface& surface) noexcept {
+    if (surface.effect_missing) return &missing_effect_selector();
+    const LegacySelector* const own = find_legacy_selector(surface.shader);
+    return own ? own : surface.translated ? &translated_material_selector() : nullptr;
+}
+
+MountedSelector mounted_selector(const vfs::Vfs& filesystem, const std::string_view shader) {
+    const AssetAccess access{
+        .exists = [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); },
+        .model = {}, .sha256 = {}, .particle_system = {}};
+    if (missing_material_effect(access, shader)) return {&missing_effect_selector(), true};
+    const std::string alias = mounted_effect_alias(filesystem, shader);
+    return {find_legacy_selector(alias.empty() ? shader : std::string_view(alias)), false};
 }
 
 [[nodiscard]] ModelFacts model_facts(const AssetAccess& access, const std::string& path, const bool construction) {
@@ -144,14 +235,15 @@ const LegacySelector* material_selector(const std::string_view program, const bo
             surface.submesh_index = static_cast<std::uint32_t>(submesh_index);
             surface.mesh_name = mesh.name;
             surface.shader = submesh.shader;
+            // The file check is on the authored name: a mod may ship an aliased effect only under that name.
             surface.effect_missing = missing_material_effect(access, submesh.shader);
-            surface.translated = !material_selector(submesh.shader, surface.effect_missing)
-                && access.admitted_shader && access.admitted_shader(submesh);
-            if (const LegacySelector* selector = material_selector(submesh.shader, surface.effect_missing, surface.translated)) {
+            if (!surface.effect_missing) surface.shader = drawn_program(access, submesh.shader);
+            surface.translated = !material_selector(surface) && access.admitted_shader && access.admitted_shader(submesh);
+            if (const LegacySelector* selector = material_selector(surface)) {
                 surface.supported = true;
                 surface.technique = std::string(selector->technique);
                 surface.pass = std::string(selector->pass);
-            } else if (!surface.effect_missing && is_planet_effect(submesh.shader)) {
+            } else if (!surface.effect_missing && is_planet_effect(surface.shader)) {
                 // The environment planet adapter draws the stock planet material on a unit or prop as well; its only
                 // implemented technique is the explicitly selected t0 fallback.
                 surface.supported = true;
@@ -188,6 +280,24 @@ std::optional<std::uint32_t> mesh_alternate(const std::string_view name) noexcep
     const int alternate = mesh_levels(name, true).alt;
     if (alternate >= 0) return static_cast<std::uint32_t>(alternate);
     return std::nullopt;
+}
+
+std::optional<std::uint32_t> highest_alternate(const assets::Model& model) noexcept {
+    std::optional<std::uint32_t> highest;
+    const auto count = [&highest](const std::string_view name) {
+        if (const auto alternate = mesh_alternate(name)) highest = std::max(highest.value_or(0U), *alternate);
+    };
+    for (const auto& mesh : model.meshes) count(mesh.name);
+    for (const auto& proxy : model.proxies) count(proxy.name);
+    return highest;
+}
+
+std::optional<std::uint32_t> effect_detail_level(const assets::Model& model, const float detail) noexcept {
+    int highest = -1;
+    for (const auto& mesh : model.meshes) highest = std::max(highest, mesh_levels(mesh.name).lod);
+    for (const auto& proxy : model.proxies) highest = std::max(highest, mesh_levels(proxy.name).lod);
+    if (highest < 0) return std::nullopt;
+    return static_cast<std::uint32_t>(selected_mesh_lod(highest, detail));
 }
 
 bool static_mesh_visible(const assets::Model& model, const assets::Mesh& mesh) noexcept {
@@ -448,11 +558,12 @@ void VfsAssetCache::enable_owner_census(const vfs::Vfs& filesystem, const bool f
 
 AssetAccess VfsAssetCache::access() {
     return AssetAccess{
-        [this](const std::string_view path) { return exists(path); },
-        [this](const std::string_view path) { return model(path); },
-        [this](const std::string_view path) { return sha256(path); },
-        [this](const std::string_view path) { return particle_system(path); },
-        admitted_shader_,
+        .exists = [this](const std::string_view path) { return exists(path); },
+        .model = [this](const std::string_view path) { return model(path); },
+        .sha256 = [this](const std::string_view path) { return sha256(path); },
+        .particle_system = [this](const std::string_view path) { return particle_system(path); },
+        .admitted_shader = admitted_shader_,
+        .effect_alias = [this](const std::string_view program) { return mounted_effect_alias(*filesystem_, program); },
     };
 }
 
@@ -516,7 +627,7 @@ VfsAssetCache::ModelIdentity VfsAssetCache::model_identity(const std::string_vie
 }
 
 std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const std::string_view logical_path, const bool ahead,
-    const ModelPreparationScope* preparation) {
+    const ModelPreparationScope* preparation, const std::function<bool()>& wanted) {
     core::load_profile::Scope request_scope(core::load_profile::Phase::model_request);
     core::load_profile::model_cost(logical_path, [](core::load_profile::ModelCost& cost) { ++cost.requests; });
     const auto record = filesystem_->stat(logical_path);
@@ -550,6 +661,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
             }
         }
     }
+    if (wanted && !wanted()) return nullptr;
     // Different files decode concurrently. The once flag publishes a fully
     // initialized immutable result (including failures) to same-file waiters.
     const auto decode = [&] {
@@ -818,9 +930,11 @@ core::Result<std::shared_ptr<const assets::Model>> VfsAssetCache::shared_model(c
         : Result::failure(*loaded->error);
 }
 
-core::Result<std::shared_ptr<const assets::Model>> VfsAssetCache::shared_model_ahead(const std::string_view logical_path) {
-    const auto loaded = loaded_model(logical_path, true);
+core::Result<std::shared_ptr<const assets::Model>> VfsAssetCache::shared_model_ahead(const std::string_view logical_path,
+    const std::function<bool()>& wanted) {
+    const auto loaded = loaded_model(logical_path, true, nullptr, wanted);
     using Result = core::Result<std::shared_ptr<const assets::Model>>;
+    if (!loaded) return Result::success(nullptr);
     return loaded->model
         ? Result::success(std::shared_ptr<const assets::Model>(loaded, loaded->model.get()))
         : Result::failure(*loaded->error);

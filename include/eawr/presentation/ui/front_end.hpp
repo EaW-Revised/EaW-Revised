@@ -66,12 +66,14 @@ struct GadgetRule final {
     GadgetKind kind{GadgetKind::plain};
     FrontEndScreen target{FrontEndScreen::main_menu};
     std::string_view reason;
+    bool resume{}; // FES-05: `target` (Load Game) loads the autosave at once
 };
 
 // What the viewer knows about the data a gadget came from, so unknown gadgets of a mod's dialog
 // stay visible but inert instead of vanishing (mods add buttons; FES-10).
 struct GadgetFacts final {
     bool is_button{};
+    bool autosave_listed{}; // FES-05: the save list has a single-player [AutoSave]
 };
 
 // FES-06: build facts supplied by the viewer, never by game or replay state.
@@ -122,6 +124,8 @@ struct CampaignStartRequest final {
         std::int64_t credits{};
         std::int64_t starting_tech{};
         std::int64_t maximum_tech{};
+        bool always_auto_resolve{}; // WGP-71: Always instead of Ask
+        friend bool operator==(const Economy&, const Economy&) = default;
     };
     // `story` is the story campaign selection; `custom` is the custom-campaign staging list.
     enum class Kind : std::uint8_t { story, custom } kind{Kind::custom};

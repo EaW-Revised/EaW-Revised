@@ -16,6 +16,17 @@ The lifecycle and native envelope versions remain unchanged. When the retirement
 
 Unknown tags, invalid owners/reasons/counts, truncation and trailing bytes produce a normal load refusal. No raw exception message is persisted. The canonical native SHA and record hash both include retirement. Runtime LoadNotes are derived from the validated identity and reason after restore.
 
+## Stand-down tail
+
+A player whose faction the AI does not control now (WGS-P04, WGS-P10: a human took it over) is stood down, not retired: at the next window start its running plans are abandoned and it is served nothing until the faction's controller is the AI again, when the same AI player type starts over at the same level. Orders its AI had already decided for later ticks are refused at their apply. The payload is byte-identical while no player is stood down; otherwise this tail follows the retirement and free-store startup window tails.
+
+| Field | Encoding | Validation |
+| --- | --- | --- |
+| Tag length | 8-byte word | Length of the following tag |
+| Tag | UTF-8 bytes | Exactly `player-stood-down-v1` |
+| Count | 8-byte word | At least one, no more than selected player count |
+| Player, repeated Count times | 8-byte word | Nonzero uint32 selected owner, strictly ascending and unique |
+
 ## Published output limit
 
 A process-local phase latch records story_notice entry (including its retained notice and plot notification without an opaque handler), opaque story/control/technology/battle callbacks and direct live technology, production-lock and due-hero reward writes. A subsequent fault must preserve existing refusal behaviour, count one diagnostic fault for that phase, and avoid rollback/retry. The latch and diagnostic counter are neither saved nor hashed. Transactional staging of these outputs is follow-up work; successful callback and reward order remains unchanged.

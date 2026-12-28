@@ -19,6 +19,7 @@ set(EAWR_NET_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/gns_transport_impl.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gns_transport_mesh.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gns_transport_formation.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/gns_transport_handover.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gns_transport_signalling.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gns_signalling.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gns_room_fixture.cpp"

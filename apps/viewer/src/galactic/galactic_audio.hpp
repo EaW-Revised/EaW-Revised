@@ -37,7 +37,8 @@ public:
     ~GalacticAudio();
     void ambient(bool forced = false);
     void battle_pending(bool land);
-    void consume(const platform::LiveGalacticEvent&, std::uint32_t local_player);
+    // `cue_faction`: the faction whose own cue plays (WGP-204, galactic_cue_player); empty: the local faction's.
+    void consume(const platform::LiveGalacticEvent&, std::uint32_t local_player, std::string_view cue_faction = {});
     void battle_load();
     void tactical();
     // WGP-107: the campaign end's first movie continuation stops active music and speech; no strategic music follows.
@@ -70,6 +71,12 @@ public:
     // WST-108..110: follow the story's speech lines. A changed kill count stops every speech playing or queued here (story lines
     // and announcements alike, as the original's kill does); a line not seen before joins the end of the queue.
     void story_speech(const sim::galactic::story::SpeechQueue& queue);
+    // WST-137: a mission page's DIALOG line. Every speech playing or queued stops, then this one starts.
+    void page_speech(std::string_view event);
+    // Stops every speech playing or queued. A stopped story line counts as finished (WST-109).
+    void stop_speech();
+    // How many speech events have run out or failed to start; one that was stopped does not count.
+    [[nodiscard]] std::uint64_t speeches_ended() const noexcept { return speeches_ended_; }
     // The story lines that finished, could not start or have no speech event here since the last call, in queue order.
     [[nodiscard]] std::vector<std::uint64_t> take_finished_story_lines() { return std::exchange(finished_story_lines_, {}); }
     // An authored GUI SFX event by name (command-bar Click_SFX / Mouse_Over_SFX).
@@ -92,7 +99,8 @@ public:
     void hero_respawned(std::string_view scheduled_type);
     void outcome(bool exact_local_winner, bool participants_present,
         std::string_view winner_faction, std::string_view loser_faction);
-    void service(double delta, const FixedCamera& camera, bool paused);
+    // `speech_paused`: a mission page's own pause holds the galaxy but not the speech (WST-137).
+    void service(double delta, const FixedCamera& camera, bool paused, bool speech_paused);
     void write_report(std::ostream& output) const;
     void memory_inventory(diagnostics::GcMemory& memory) const;
 private:
@@ -103,6 +111,7 @@ private:
     const std::vector<audio::Field>& type_fields(std::string_view type);
     void update_speech(bool paused);
     void pop_speech();
+    void silence_speech(); // stops the line that plays and forgets the queued ones
     void record_start(std::string_view kind, std::string_view event,
         const godot::StringName& bus_name, float stream_db, double gain);
     const vfs::Vfs& filesystem_;
@@ -124,6 +133,7 @@ private:
     // and the stand-in for a story line this table cannot play (it keeps its place and then fails to start).
     std::uint64_t story_kills_{}, story_queued_{};
     std::vector<std::uint64_t> finished_story_lines_;
+    std::uint64_t speeches_ended_{};
     SpeechEvent missing_speech_;
     std::map<std::string, std::vector<audio::Field>> type_fields_;
     std::vector<std::string> speech_log_;

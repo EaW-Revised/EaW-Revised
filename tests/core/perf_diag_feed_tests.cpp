@@ -216,6 +216,54 @@ void feed_contracts() {
     expect(trace.find("\"otherData\":{\"schema\":1") != std::string::npos, "a capture names its schema");
 }
 
+// The once-per-second lines say the same as the in-game hub: the engine's share of the main thread is not measured, and a
+// pattern needs five hitches.
+void summary_lines_match_the_hub() {
+    const fs::path dir = fresh_directory("summary");
+    SimFeed feed;
+    FeedWriter writer(options_for(dir));
+    std::string error;
+    expect(writer.start(error), "the writer starts: " + error);
+    const auto text_so_far = [&] { return slurp(segments_in(dir).front()); };
+    const auto wait_for = [&](const std::string& needle) {
+        for (int wait = 0; wait < 1000 && text_so_far().find(needle) == std::string::npos; ++wait) std::this_thread::sleep_for(10ms);
+        return text_so_far();
+    };
+    const auto now = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    {
+        FeedAttachment attachment(feed, "tactical");
+        const PhaseId step = feed.intern_static("step");
+        const auto push = [&](const std::uint64_t n, const std::uint64_t wall_us, const bool slow) {
+            feed.push_phase(n, step, slow ? 40.0 : 4.0);
+            TickRecord tick;
+            tick.tick = n;
+            tick.wall_us = wall_us;
+            tick.total_ms = slow ? 41.0F : 5.0F;
+            tick.interval_ms = 33.3F;
+            tick.cpu_ratio = 0.9F;
+            tick.phase_count = 1;
+            feed.push_tick(tick);
+        };
+        // The last tick lies ahead of the clock, so the window stays live while the writer thread takes its time.
+        constexpr std::uint64_t ahead_us = 60'000'000;
+        const std::uint64_t begin = now() + ahead_us;
+        for (std::uint64_t n = 1; n <= 145; ++n) push(n, begin + n * 33'300, n == 60 || n == 80 || n == 100 || n == 120);
+        for (std::uint64_t frame = 1; frame <= 100; ++frame)
+            FeedWriter::push_frame_active(FrameRecord{frame, begin + frame * 25'000, 25.0F, 22.0F, 3.0F, 3.0F, 0.0F, 0, 0, 0});
+        const std::string four = wait_for("main thread");
+        expect(four.find("render-bound: main thread (viewer 22.0 ms, engine not measured)") != std::string::npos,
+               "the verdict line does not print a made-up engine time");
+        expect(count_of(four, "\"r\":\"hitch\"") == 4 && count_of(four, "{\"r\":\"pattern\"") == 0, "four hitches: no pattern record");
+        for (std::uint64_t n = 146; n <= 150; ++n) push(n, begin + n * 33'300, n == 146);
+        const std::string five = wait_for("{\"r\":\"pattern\"");
+        expect(count_of(five, "\"r\":\"hitch\"") == 5 && count_of(five, "{\"r\":\"pattern\"") == 1, "the fifth hitch brings the pattern record");
+    }
+    writer.stop();
+}
+
 void drop_and_rotation_contracts() {
     const fs::path dir = fresh_directory("drop");
     SimFeed feed;
@@ -373,6 +421,7 @@ void pc_contracts() {
 int main() {
     off_contracts();
     feed_contracts();
+    summary_lines_match_the_hub();
     drop_and_rotation_contracts();
     prior_run_retention_contracts();
     capture_does_not_block_attachment();

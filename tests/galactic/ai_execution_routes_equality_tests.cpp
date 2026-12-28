@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -371,10 +372,52 @@ void wide_contract() {
         expect(!refused && refused.error().message.find("edge") != std::string::npos, "distance edge beyond widened bound refuses");
     }
 }
+// Legacy #4436: the joins of a route refresh read each planet row once, whatever the size of the galaxy, and give the order
+// and the refusals of a search from the front of the list.
+void planet_index_contract() {
+    for (const std::size_t planets : {187U, 250U}) for (std::size_t player = 0; player < 12; ++player) {
+        std::vector<ga::ExecutionPlanet> rows;
+        std::vector<gc::PlanetId> order;
+        for (std::size_t at = 0; at < planets; ++at) {
+            ga::ExecutionPlanet row;
+            row.planet = (at * 7 + player) % 1009 + 1; // spread, unique identities in no order
+            row.enemy_space_power = Number(static_cast<std::int64_t>(at));
+            row.usable = at % 3 != 0;
+            rows.push_back(row);
+        }
+        for (std::size_t at = 0; at < planets; ++at) order.push_back(rows[(at * 13 + 5) % planets].planet);
+        std::size_t read = 0;
+        const auto index = ga::first_rows(std::span<const ga::ExecutionPlanet>(rows),
+            [&read](const auto& row) { ++read; return row.planet; });
+        expect(read == planets && index.size() == planets, "the index reads each planet row once");
+        const auto searched = [&rows](gc::PlanetId id) {
+            return std::find_if(rows.begin(), rows.end(), [id](const auto& row) { return row.planet == id; });
+        };
+        const auto ordered = ga::retained_execution_order(rows, order);
+        expect(ordered && ordered->size() == planets, "every retained node finds its planet");
+        if (!ordered) return;
+        bool same = true;
+        for (std::size_t at = 0; at < planets; ++at) {
+            const auto old = searched(order[at]); const auto& row = (*ordered)[at];
+            same = same && row.planet == order[at] && row.enemy_space_power.repr == old->enemy_space_power.repr && row.usable == old->usable;
+        }
+        expect(same, "the retained order equals the searched order");
+
+        auto repeated = rows;
+        repeated[planets - 1].planet = repeated[0].planet; // a repeated identity: the first row answers
+        const std::vector<gc::PlanetId> one{repeated[0].planet};
+        const auto first = ga::retained_execution_order(repeated, one);
+        expect(first && first->size() == 1 && first->front().enemy_space_power.repr == rows[0].enemy_space_power.repr,
+            "a repeated identity answers its first row");
+        expect(!ga::retained_execution_order(repeated, order), "a retained node without a planet is refused");
+    }
+    expect(ga::retained_execution_order({}, {}).has_value(), "an empty galaxy keeps an empty order");
+}
 } // namespace
 
 int case_galactic_ai_execution_routes_equality_tests(int, char**) {
     try {
+        planet_index_contract();
         memo_contract();
         wide_contract();
         Tally tally;

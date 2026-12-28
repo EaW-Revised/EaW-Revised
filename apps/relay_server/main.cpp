@@ -1,10 +1,12 @@
 #include "eawr/net/relay_server.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/net/network_introduction.hpp"
+#include "relay_stats.hpp"
 #include "relay_tls.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
@@ -16,6 +18,15 @@
 namespace {
 volatile std::sig_atomic_t stopping{};
 void stop(int) { stopping = 1; }
+std::string utc_now() {
+    const auto time = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const auto day = std::chrono::floor<std::chrono::days>(time);
+    const std::chrono::year_month_day date{day};
+    const std::chrono::hh_mm_ss clock{time - day};
+    const auto two = [](long long value) { return (value < 10 ? "0" : "") + std::to_string(value); };
+    return std::to_string(static_cast<int>(date.year())) + "-" + two(static_cast<unsigned>(date.month())) + "-" + two(static_cast<unsigned>(date.day()))
+        + "T" + two(clock.hours().count()) + ":" + two(clock.minutes().count()) + ":" + two(clock.seconds().count()) + "Z";
+}
 std::string trim(std::string value) {
     return eawr::core::trim(value, eawr::core::xml_whitespace);
 }
@@ -34,7 +45,7 @@ Config defaults() {
         {"session_lifetime_ms", "7200000"}, {"max_session_lifetime_ms", "86400000"}, {"renewal_window_ms", "600000"},
         {"room_operations_per_member_per_minute", "480"}, {"room_bytes_per_member_per_minute", "2097152"},
         {"room_reservation_timeout_ms", "30000"}, {"room_hold_timeout_ms", "300000"}, {"address", "127.0.0.1"}, {"certificate_name", "localhost"},
-        {"ca_file", ""}, {"certificate_sha256", ""}};
+        {"ca_file", ""}, {"certificate_sha256", ""}, {"stats_directory", ""}};
 }
 void put(Config& config, const std::string& key, std::string value) {
     const auto name = normalize(key);
@@ -74,6 +85,9 @@ eawr::net::RelayServerOptions options(const Config& c) {
     o.cloudflare_timeout = milliseconds(number(c, "cloudflare_turn_timeout_ms"));
     // Sanitized warnings only: codes and fixed texts, never credentials or response bodies.
     o.diagnostics = [](const eawr::core::Diagnostic& d) { std::cerr << d.code << ": " << d.message << std::endl; };
+    // Session, room and credential activity (#3738): fixed words and process-local numbers, stamped with the UTC time.
+    o.activity = [](const std::string& line) { std::cout << utc_now() << ' ' << line << std::endl; };
+    o.stats_directory = c.at("stats_directory");
     o.max_connections = number(c, "max_connections"); o.max_sessions = number(c, "max_sessions");
     o.connections_per_ip = number(c, "connections_per_ip"); o.accepts_per_minute = number(c, "accepts_per_minute");
     o.unpaired_sessions_per_ip = number(c, "unpaired_sessions_per_ip");
@@ -98,7 +112,7 @@ int main(int argc, char** argv) {
     try {
         Config config = defaults();
         std::string file;
-        bool health{}, generate{}, fingerprint{}, token{}, health_name_explicit{};
+        bool health{}, generate{}, fingerprint{}, token{}, health_name_explicit{}, stats{}, stats_line{};
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--certificate-name") health_name_explicit = true;
@@ -106,13 +120,16 @@ int main(int argc, char** argv) {
                 std::cout << "eawr_relay_server [--config file] [--key value]\n"
                     "--health: TLS health probe; --address, --port, --certificate-name (system CA), optional --ca-file, or --certificate-sha256\n"
                     "--generate-certificate: create --certificate-file and --key-file (refuses overwrite)\n"
-                    "--fingerprint: read --certificate-file PEM and print certificate DER SHA-256; --generate-token: print a random access token\n";
+                    "--fingerprint: read --certificate-file PEM and print certificate DER SHA-256; --generate-token: print a random access token\n"
+                    "--stats: print the last 14 days of --stats-directory and today so far; --stats-line: yesterday in one line. Both only read\n";
                 return 0;
             }
             if (arg == "--health") { health = true; continue; }
             if (arg == "--generate-certificate") { generate = true; continue; }
             if (arg == "--fingerprint") { fingerprint = true; continue; }
             if (arg == "--generate-token") { token = true; continue; }
+            if (arg == "--stats") { stats = true; continue; }
+            if (arg == "--stats-line") { stats_line = true; continue; }
             if (!arg.starts_with("--") || i + 1 == argc) throw std::runtime_error("Expected --key value");
             if (arg == "--config") file = argv[i + 1];
             ++i;
@@ -141,17 +158,26 @@ int main(int argc, char** argv) {
         }
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--health" || arg == "--generate-certificate" || arg == "--fingerprint" || arg == "--generate-token") continue;
+            if (arg == "--health" || arg == "--generate-certificate" || arg == "--fingerprint" || arg == "--generate-token"
+                || arg == "--stats" || arg == "--stats-line") continue;
             if (arg != "--config") {
                 // Secrets on argv show up in process listings and shell history.
                 const auto name = normalize(arg.substr(2));
-                if (name == "cloudflare_turn_key_id" || name == "cloudflare_turn_api_token" || name == "turn_fallback_secret")
+                if (name == "access_token" || name == "turn_secret" || name == "cloudflare_turn_key_id" || name == "cloudflare_turn_api_token"
+                    || name == "turn_fallback_secret")
                     throw ConfigError(1555, ("Set " + name + " in the environment or a protected config file, not on the command line").c_str());
                 put(config, arg.substr(2), argv[i + 1]);
             }
             ++i;
         }
         using namespace eawr::net;
+        if (stats || stats_line) {
+            const auto& directory = config.at("stats_directory");
+            if (directory.empty()) { std::cerr << "EAWR-NET-1560: Statistics are off; set stats_directory\n"; return 1; }
+            const auto now = std::chrono::system_clock::now();
+            std::cout << (stats ? relay::statistics_table(directory, now) : "") << (stats_line ? relay::statistics_line(directory, now) : "");
+            return 0;
+        }
         if (token) {
             const auto a = relay::random_code(), b = relay::random_code();
             if (!a) return diagnostic(a.error());
@@ -189,7 +215,20 @@ int main(int argc, char** argv) {
         if (!server) return diagnostic(server.error());
         std::signal(SIGINT, stop); std::signal(SIGTERM, stop);
         std::cout << "relay ready port=" << server.value()->port() << std::endl;
-        while (!stopping) { server.value()->poll(); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+        // Counts only, sampled every ten seconds and printed when they change: the last line says whether anybody uses the
+        // relay now (docs/deploy/relay-server.md, "Is anybody using it?").
+        std::string usage;
+        auto next_usage = std::chrono::steady_clock::now();
+        while (!stopping) {
+            server.value()->poll();
+            if (const auto now = std::chrono::steady_clock::now(); now >= next_usage) {
+                next_usage = now + std::chrono::seconds(10);
+                auto line = "relay usage connections=" + std::to_string(server.value()->active_connections())
+                    + " rooms=" + std::to_string(server.value()->rooms());
+                if (line != usage) { usage = std::move(line); std::cout << usage << std::endl; }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         std::cout << "relay stopped\n";
         return 0;
     } catch (const ConfigError& e) {

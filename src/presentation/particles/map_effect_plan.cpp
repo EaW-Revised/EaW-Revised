@@ -1,53 +1,12 @@
 #include "eawr/presentation/particles/map_effect_plan.hpp"
+#include "eawr/presentation/particles/effect_variant.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <limits>
 #include <string_view>
 #include <utility>
 
 namespace eawr::presentation::particles {
 namespace {
-
-struct Tags final {
-    std::optional<std::uint32_t> alt;
-    std::optional<std::uint32_t> lod;
-    bool malformed{};
-};
-
-// The pinned RenderObject.cpp recognizes uppercase _ALT and _LOD followed by
-// decimal digits. Reject malformed/duplicate selector text rather than using
-// strtoul's permissive partial parse or inventing a selected variant.
-Tags parse_tags(const std::string_view name) {
-    Tags tags;
-    const auto first_alt = name.find("_ALT");
-    const auto first_lod = name.find("_LOD");
-    std::size_t pos = std::min(first_alt, first_lod);
-    if (pos == std::string_view::npos) return tags;
-    while (pos < name.size()) {
-        const bool alt = name.substr(pos).starts_with("_ALT");
-        const bool lod = name.substr(pos).starts_with("_LOD");
-        if (!alt && !lod) { tags.malformed = true; break; }
-        pos += 4;
-        if (pos == name.size() || !std::isdigit(static_cast<unsigned char>(name[pos]))) {
-            tags.malformed = true; break;
-        }
-        std::uint32_t number = 0;
-        while (pos < name.size() && std::isdigit(static_cast<unsigned char>(name[pos]))) {
-            const auto digit = static_cast<std::uint32_t>(name[pos++] - '0');
-            if (number > (std::numeric_limits<std::uint32_t>::max() - digit) / 10) {
-                tags.malformed = true; return tags;
-            }
-            number = number * 10 + digit;
-        }
-        auto& target = alt ? tags.alt : tags.lod;
-        if (target) { tags.malformed = true; break; }
-        target = number;
-        if (pos == name.size()) break;
-        if (name[pos] != '_') { tags.malformed = true; break; }
-    }
-    return tags;
-}
 
 std::uint32_t effect_seed(const std::uint64_t seed, const MapEffectRecord& record) {
     std::uint64_t hash = 14695981039346656037ULL;
@@ -141,7 +100,7 @@ MapEffectPlan plan_map_effects(const std::span<const MapEffectPlacementInput> pl
                 finish(MapEffectStatus::unsupported, MapEffectCause::reference_mismatch,
                        "scene reference name or bone differs at proxy ordinal"); continue;
             }
-            const Tags tags = parse_tags(proxy.name);
+            const auto tags = parse_effect_tags(proxy.name);
             if (tags.malformed) {
                 finish(MapEffectStatus::unsupported, MapEffectCause::malformed_variant_tag,
                        "proxy ALT/LOD selector is malformed or unrecognized"); continue;
@@ -228,12 +187,59 @@ MapEffectPlan plan_map_effects(const std::span<const MapEffectPlacementInput> pl
                            + " remain in aggregate budget"); continue;
             }
             record.capacity = evidence.requested_capacity;
+            record.authored_capacity = evidence.authored_capacity;
             plan.allocated_capacity += record.capacity;
             finish(MapEffectStatus::admitted, MapEffectCause::none,
                    visibility.empty() ? "initial bind-pose proxy admitted" : "sampled proxy admitted");
         }
     }
     return plan;
+}
+
+std::optional<core::LoadNote> map_effect_points_note(const std::string_view map_path, const std::string_view layer_id,
+    const MapEffectPointsLoss& loss) {
+    if (loss.names.empty()) return std::nullopt;
+    // Different names only: 900 equal lights say less than the five effects a map loses.
+    constexpr std::size_t shown_names = 5;
+    std::vector<std::string_view> shown;
+    for (const std::string& name : loss.names) {
+        if (shown.size() == shown_names) break;
+        if (std::find(shown.begin(), shown.end(), name) == shown.end()) shown.push_back(name);
+    }
+    core::LoadNote note;
+    note.code = std::string(map_effect_points_code);
+    note.classification = core::LoadCategory::unknown_degrade;
+    if (!layer_id.empty()) note.layer.mod_id = std::string(layer_id);
+    note.file = std::string(map_path);
+    note.object = std::string(map_path);
+    note.tag = std::string(loss.reason);
+    const std::string points = std::to_string(loss.names.size()) + " " + std::string(loss.noun) + (loss.names.size() == 1 ? "" : "s");
+    note.authored_value = points;
+    note.action = loss.action;
+    note.phase = core::LoadPhase::load;
+    note.effective_value = std::string(loss.effect);
+    note.message = points + " of the map: " + std::string(loss.effect) + " (";
+    for (std::size_t index = 0; index < shown.size(); ++index) {
+        if (index != 0) note.message += ", ";
+        note.message += shown[index];
+    }
+    note.message += ")";
+    return note;
+}
+
+std::vector<core::LoadNote> map_effect_budget_notes(const MapEffectPlan& plan, const std::string_view map_path,
+    const std::string_view layer_id) {
+    MapEffectPointsLoss refused{"particle-budget", "not drawn, the map's particle budget is used up", {}};
+    MapEffectPointsLoss limited{"particle-limit", map_effect_limited, {}, core::LoadAction::clamped};
+    for (const MapEffectRecord& record : plan.records) {
+        if (record.cause == MapEffectCause::capacity_exhausted) refused.names.push_back(record.proxy_name);
+        else if (record.status == MapEffectStatus::admitted && record.authored_capacity > record.capacity)
+            limited.names.push_back(record.proxy_name);
+    }
+    std::vector<core::LoadNote> notes;
+    for (const auto* loss : {&refused, &limited})
+        if (auto note = map_effect_points_note(map_path, layer_id, *loss)) notes.push_back(std::move(*note));
+    return notes;
 }
 
 } // namespace eawr::presentation::particles

@@ -422,15 +422,9 @@ void GalacticMode::State::show_drag_bribe(const Vector2 point, const galactic_vi
         if (!intent || intent->kind != galactic_view::DropKind::move || !published_snapshot->movement()) return hide();
         path = intent->path;
         // The stack merges into the dragged fleet and departs as that one fleet (#3072).
-        const auto fleets = published_snapshot->fleets();
-        const auto source = std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == dragged_fleet; });
-        if (source == fleets.end()) return hide();
-        auto merged = *source;
-        for (const auto other : dragged_stack) if (other != dragged_fleet) {
-            const auto row = std::find_if(fleets.begin(), fleets.end(), [&](const auto& fleet) { return fleet.id == other; });
-            if (row != fleets.end()) merged.members.insert(merged.members.end(), row->members.begin(), row->members.end());
-        }
-        departing = galactic_view::departing_members(merged, *published_snapshot->movement());
+        const auto merged = galactic_view::merged_stack_fleet(*published_snapshot, dragged_fleet, dragged_stack);
+        if (!merged) return hide();
+        departing = galactic_view::departing_members(*merged, *published_snapshot->movement());
     } else if (dragged_ground_planet) {
         auto planned = galactic_view::destination_path(*published_snapshot, galaxy->local.player, dragged_ground_planet, planet, planets);
         if (!planned) return hide();
@@ -782,7 +776,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
     if (!intent) {
         for (std::size_t index = 0; index < radar_controls.size(); ++index) {
             const auto* radar = radar_controls[index];
-            if (!radar || !radar->is_visible_in_tree() || !radar->get_global_rect().has_point(point)) continue;
+            if (!radar || !radar->is_visible_in_tree() || !radar->covers(point)) continue;
             if (unit_cell) return false; // GHUD-S103
             for (const auto& [planet, blip] : radar_blips[index])
                 if (blip->is_visible_in_tree() && blip->get_global_rect().has_point(point)) { destination = planet; break; }

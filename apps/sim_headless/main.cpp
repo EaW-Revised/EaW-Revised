@@ -1,8 +1,11 @@
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/mods/discovery.hpp"
 #include "eawr/mods/profile.hpp"
 #include "eawr/platform/degradation_summary.hpp"
+#include "eawr/script/program_identity.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "cli_galactic.hpp"
 #include "cli_console.hpp"
@@ -52,7 +55,9 @@ std::string run_of(const std::vector<std::string>& args) {
     };
     const auto bare = [](const std::string& text) {
         auto name = std::filesystem::path(text).filename();
-        if (name.extension() == ".ted" || name.extension() == ".xml") name = name.stem();
+        // The extension in any letter case, as the sweep's own name for the run (tools/ci/degradation_sweep.py).
+        const auto extension = name.extension().string();
+        if (eawr::core::iequals(extension, ".ted") || eawr::core::iequals(extension, ".xml")) name = name.stem();
         return name.string();
     };
     if (!value_after("--galactic").empty()) return bare(value_after("--galactic"));
@@ -101,12 +106,21 @@ int main(const int raw_argc, const char* const raw_argv[]) {
     // writes the summary from this one funnel on success and on failure. The mode parsers never see it.
     // --steam-patches <Steam game root> and --shared-files likewise (docs/vfs.md SPA-01, SHF-01): they have to be set before
     // any mode mounts.
+    // So does --skip-patch <feature>, once per submod feature to leave out (docs/submod-patches.md).
+    eawr::vfs::refuse_unfit_patches(eawr::script::compile_problem);
+    std::vector<std::string> skipped_patches;
     std::vector<std::string> arguments;
     std::filesystem::path degradation_out;
     for (std::size_t i = 0; i < expanded.arguments.size(); ++i) {
         if (expanded.arguments[i] == "--shared-files") {
             const auto set = eawr::vfs::use_shared_files(true);
             if (!set) return report_argument_error("--shared-files: " + eawr::core::format_diagnostic(set.error()));
+            continue;
+        }
+        if (expanded.arguments[i] == "--skip-patch") {
+            if (i + 1 >= expanded.arguments.size() || expanded.arguments[i + 1].empty())
+                return report_argument_error("--skip-patch takes the name of a submod feature");
+            skipped_patches.push_back(expanded.arguments[++i]);
             continue;
         }
         if (expanded.arguments[i] == "--steam-patches") {
@@ -122,6 +136,7 @@ int main(const int raw_argc, const char* const raw_argv[]) {
             return report_argument_error("--degradation-out takes one file path and may be given once");
         degradation_out = std::filesystem::path(expanded.arguments[++i]);
     }
+    eawr::vfs::skip_patch_features(std::move(skipped_patches));
     std::vector<const char*> pointers;
     for (const auto& arg : arguments) pointers.push_back(arg.c_str());
     eawr::core::degradation::SessionInfo session;

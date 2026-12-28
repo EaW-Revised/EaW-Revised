@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <limits>
 #include <span>
@@ -202,6 +203,7 @@ struct Fleet {
     std::uint8_t orbit_slot{}; // WGM-15: logical 0/1/2, independent of travel
     FleetMotion motion{};
     std::optional<PlanetId> raid_destination{};
+    std::uint32_t retreats{}; // WST-132: orbital retreats so far; one ends the story movement blocks begun before it
     friend bool operator==(const Fleet&, const Fleet&) = default;
 };
 
@@ -473,11 +475,17 @@ struct ControlBattleReturn {
     PlanetId planet{};
     PlayerId invader{}, defender{}, winner{};
     PlayerId station_owner{}; // space return: the owner whose starbase fought; zero means the defender
+    // Space return: who gets the final blow on the planet, told with a lost star base and the structures it takes along (WAR-43a,
+    // WGP-104). A played battle names the invader whatever its outcome. Only for the live scoring script; not journaled.
+    PlayerId station_killer{};
     bool land{};
     std::uint32_t station_level{};
     // WAR-43: an auto-resolve space return that destroys the losing planet's base also clears the planet's space special
     // structures. A real battle return leaves them (WGM-57: only structures that died in the fight leave).
     bool clear_space_structures{};
+    // WGP-98 / WAR-43a: who destroyed the station in this space battle; zero when nobody did (it stands, or its owner gave it up). For the
+    // campaign score ledger; `station_killer` above names the invader also when the owner took the station along.
+    PlayerId station_destroyer{};
     std::vector<EntityId> destroyed;
     std::vector<SurfaceForce> surviving_invaders;
 };
@@ -632,6 +640,30 @@ struct ProductionPlayer {
     // already queued run on; ENABLE_BUILDABLE takes it off again. A lock or unlock does not touch it.
     std::vector<TypeId> disabled;
     friend bool operator==(const ProductionPlayer&, const ProductionPlayer&) = default;
+};
+// A space conflict raised outside the step, waiting for the next step: `invader` starts it, whichever fleet raised it.
+struct CarriedConflict {
+    PlanetId planet{};
+    PlayerId invader{};
+    friend bool operator==(const CarriedConflict&, const CarriedConflict&) = default;
+};
+// When the last battle at a planet ended and when it last changed owner (GGL-02, WGA-513, WGA-518), as completed session
+// ticks. Absent: it has not happened in this campaign. The initial ownership is not a change.
+struct PlanetEventFrames {
+    PlanetId planet{};
+    std::optional<std::uint64_t> space_conflict_end, ground_conflict_end, owner_change;
+    friend bool operator==(const PlanetEventFrames&, const PlanetEventFrames&) = default;
+};
+// WGA-517: when the player's last conflict of each layer and side began.
+struct PlayerConflictFrames {
+    PlayerId player{};
+    std::optional<std::uint64_t> space_defender, space_attacker, ground_defender, ground_attacker;
+    friend bool operator==(const PlayerConflictFrames&, const PlayerConflictFrames&) = default;
+};
+struct CampaignEventFrames {
+    std::vector<PlanetEventFrames> planets; // ascending planet, only planets with an event
+    std::vector<PlayerConflictFrames> players; // ascending player, only players with a conflict
+    friend bool operator==(const CampaignEventFrames&, const CampaignEventFrames&) = default;
 };
 // WGEP-24/38: explicit owning-service declarations, not inferred from diplomacy
 // or member templates. Orbit and owner are read from the live fleet identity.
@@ -1120,11 +1152,12 @@ struct PreparedCorruption {
     std::uint8_t slot{};
     friend bool operator==(const PreparedCorruption&, const PreparedCorruption&) = default;
 };
-enum class CorruptionPlanetFlag : std::uint8_t { restricted, hologram };
+enum class CorruptionPlanetFlag : std::uint8_t { restricted, hologram, black_market_restricted };
 struct LiveCorruptionTransition {
     PlanetId planet{};
     corruption_fixture::Transition transition;
     bool restricted{}, hologram_enabled{}; // WGCH-200/201: per-planet story policy
+    bool black_market_restricted{};        // WGEP-139: RESTRICT_BLACK_MARKET
     friend bool operator==(const LiveCorruptionTransition&, const LiveCorruptionTransition&) = default;
 };
 enum class CorruptionMissionState : std::uint8_t { queued, succeeded, failed, cancelled };
@@ -1404,6 +1437,10 @@ struct GalacticSetup {
     // Campaign planners always set transport explicitly. Standalone setup producers
     // may omit it to follow their existing victory/economy mode defaults.
     std::optional<bool> networked_transport{};
+    // CGS-10: the first identity the start did not hand out, when no surviving object shows it: a level-one base cleared the
+    // structure placed last. Zero otherwise (the frontier follows the highest object, and a recorded value that says only that is
+    // refused). Recorded at the end of extension tag 2.
+    EntityId first_free_entity_id{};
     [[nodiscard]] bool uses_network_transport() const noexcept {
         return networked_transport.value_or(victory ? victory->context.multiplayer
             : economy_corruption && economy_corruption->multiplayer);
@@ -1446,7 +1483,11 @@ static_assert(galactic_max_human_sides <= galactic_max_human_seats);
 inline constexpr std::uint64_t galactic_max_commands = 10'000'000;
 
 // Rejects, with a named EAWR-SIM-05xx diagnostic, any setup that breaks the rules above.
-[[nodiscard]] core::Result<void> validate_setup(const GalacticSetup& setup);
+// `type_name` (may be empty) adds the authored name of a type to an income refusal (validate_income).
+[[nodiscard]] core::Result<void> validate_setup(const GalacticSetup& setup, const std::function<std::string(TypeId)>& type_name = {});
+// The highest identity any object of the setup has, over every table that holds objects. Validation and session creation both
+// count from it, so they agree on `first_free_entity_id`.
+[[nodiscard]] EntityId highest_entity_id(const GalacticSetup& setup);
 
 // Galactic diagnostics (docs/galactic-architecture.md section 1): block EAWR-SIM-05xx.
 namespace diagnostic_codes {

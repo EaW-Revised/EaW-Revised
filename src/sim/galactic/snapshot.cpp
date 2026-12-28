@@ -127,6 +127,7 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
     black_market_menus_ = std::move(black_market_menus);
     ability_results_ = std::move(ability_results);
     ability_services_ = std::move(shared_sections.ability_services);
+    event_frames_ = std::move(shared_sections.event_frames);
     corruption_transitions_ = std::move(corruption_transitions);
     live_hero_action_menus_ = std::move(live_hero_action_menus);
     if (!black_market_menus_ && *economy_corruption_ && *player_economy_ && *observer_)
@@ -168,7 +169,10 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
             value.corruption_cut = row->corruption_cut; // WGUI-192: likewise the view player's own income
         }
         // The full rows move aside for the fog-off reveal view (no copy); the observer-filtered rows stay the published ones.
-        unfiltered_income_rows_ = std::make_shared<const std::vector<PlanetIncomeForecast>>(std::move(economy_forecast->planets));
+        auto rows = std::exchange(economy_forecast->planets, {});
+        auto unfiltered = *economy_forecast;
+        unfiltered.planets = std::move(rows);
+        unfiltered_economy_forecast_ = std::make_shared<const EconomyForecast>(std::move(unfiltered));
         economy_forecast->planets = std::move(admitted);
         economy_forecast_ = std::move(economy_forecast);
     }
@@ -294,7 +298,7 @@ std::string_view GalacticSnapshot::display_change_since(const GalacticSnapshot& 
     if (!equal_values(income(), shown.income())) return "income";
     // The observer and economy input generations are cache identities of the AI; no presenter reads them.
     if (!equal_values(economy_forecast(), shown.economy_forecast())) return "economy_forecast";
-    if (!equal_values(unfiltered_income_rows(), shown.unfiltered_income_rows())) return "unfiltered_income";
+    if (!equal_values(unfiltered_economy_forecast().get(), shown.unfiltered_economy_forecast().get())) return "unfiltered_income";
     if (!equal_values(&victory(), &shown.victory())) return "victory";
     if (!equal_values(economy_corruption(), shown.economy_corruption())) return "economy_corruption";
     if (!equal_values(native_root()->corruption_information_.get(), shown.native_root()->corruption_information_.get()))

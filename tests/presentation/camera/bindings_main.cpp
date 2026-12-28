@@ -225,6 +225,7 @@ int main() {
     test_right_button_scroll_option();
     test_both_buttons_rotate_option();
     test_absolute_scrolling_option();
+    test_absolute_scrolling_pointer_hold();
     test_galaxy_mouse_mapping();
     if (failures != 0) {
         std::cerr << failures << " camera binding contract failure(s)\n";

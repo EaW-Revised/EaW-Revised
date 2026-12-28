@@ -108,6 +108,11 @@ public:
         return rows_[ship].pieces;
     }
 
+    // pieces() without the visit count, for a reader beside the particle lane.
+    [[nodiscard]] std::span<const std::size_t> listed(const std::size_t ship) const noexcept {
+        return ship < rows_.size() ? std::span<const std::size_t>(rows_[ship].pieces) : std::span<const std::size_t>{};
+    }
+
     [[nodiscard]] std::span<const sim::EntityId> entities(const std::size_t ship, const bool hull = false) const {
         if (ship >= rows_.size()) return {};
         const auto& values = hull ? rows_[ship].hull : rows_[ship].entities;
@@ -124,6 +129,10 @@ public:
         rows_[ship].opacity = value;
         ++work_.opacity_changes;
         return true;
+    }
+    // The opacity last sent for a ship, 1 before the first.
+    [[nodiscard]] float opacity(const std::size_t ship) const noexcept {
+        return ship < rows_.size() ? rows_[ship].opacity.value_or(1.0F) : 1.0F;
     }
     // Explicit retirement forgets the renderer parameters while preserving the slot.
     void reset_opacity(const std::size_t ship) {

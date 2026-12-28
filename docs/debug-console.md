@@ -50,6 +50,10 @@ Pause, Scroll Lock or Print, and never the galactic build tray's key or a key an
 and End are camera keys, so they are not offered). An unusable stored key
 falls back to the default.
 
+The mod launcher can take the console away for one run: it starts the game with `--eawr-debug-console=off` (DC-11), and
+then the key does nothing whatever Options > Tweaks says. `--eawr-debug-console=on`, or no switch, leaves the Tweaks
+checkbox in charge.
+
 ## Galactic debug envelope and verb registry
 
 A galactic-conquest game carries every debug effect in one typed session payload, `DebugConsoleCommand {verb u16, version u8, args}`, session opcode 20. The wire carries numbers only (at most 256 argument bytes); names are resolved on the issuing machine. The permanent verb ids are in `docs/registries/console-verbs.json` (block 200-299 is galactic); an id is never reused.
@@ -61,7 +65,7 @@ A galactic-conquest game carries every debug effect in one typed session payload
 | 202 | money | S | player u32, amount i64 | adds whole credits to a faction (negative removes); journaled as native effect 24 |
 | 203 | spawn | S | player u32, planet u64, type u64, count u8 | creates 1 to 50 objects of a type at a planet's orbit (direct placement); one native effect 24 entry per object |
 | 204 | kill | S | object u64 | removes a fleet or object with no battle death (the script removal, native effect 23) |
-| 205 | tech | S | player u32, level i64 | sets a faction's tech level, raising its maximum when needed (the story technology write, native effect 12) |
+| 205 | tech | S | player u32, level i64 | sets a faction's tech level, clamped to its maximum (WGEP-42; the story technology write, native effect 12) |
 
 Classes: S is a simulation cheat; P is single-player only and is refused whenever more than one human seat exists.
 

@@ -139,11 +139,29 @@ private:
 // WST-12: a model-wide white-to-colour ease, retaining velocity when the cloak ends.
 class StealthBlend final {
 public:
-    void service(bool on, double transition_seconds);
+    void service(bool on, double transition_seconds, bool stun_revealed = false);
     [[nodiscard]] float value() const noexcept { return static_cast<float>(value_); }
 private:
     double value_{};
     double velocity_{};
+    bool stun_fade_{};
+};
+
+// WSU-65: the smoothed 0-to-1 mouse-over value of each unit. A unit under the pointer is at one at
+// once. When the pointer leaves, it eases back with a 0.075-second damping time on the UI clock.
+class HoverHighlight final {
+public:
+    // Hover targets may come from the previous pick. The current snapshot's alive list is sorted.
+    void advance(std::span<const sim::EntityId> hovered, std::span<const sim::EntityId> alive, double elapsed_seconds);
+    // What the unit's model light (RGB) is multiplied by; `scale` is Mouse_Over_Highlight_Scale.
+    [[nodiscard]] float multiplier(sim::EntityId entity, float scale) const noexcept;
+    [[nodiscard]] std::size_t active() const noexcept { return units_.size(); }
+private:
+    struct State {
+        double value{};
+        double velocity{};
+    };
+    std::map<sim::EntityId, State> units_; // only units above zero
 };
 
 } // namespace eawr::presentation::live

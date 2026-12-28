@@ -1,11 +1,15 @@
 #pragma once
 
+#include "eawr/sim/tactical/land_duel.hpp"
+
 #include "eawr/core/result.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/tactical/land_deployment.hpp"
+#include "eawr/sim/tactical/land_environment.hpp"
 #include "eawr/sim/tactical/land_formation.hpp"
+#include "eawr/sim/tactical/land_light.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/tactical/visibility.hpp"
 
@@ -29,6 +33,11 @@ struct LandMemberBinding {
     std::optional<math::Fixed> formation_spacing;
     math::Fixed hard_x{}, hard_y{};
     LandWalkerMotion walker{};
+    // PL-02, PL-05: the half extents of the model's own box, as modelled (the box a new object is tried with) and times
+    // Scale_Factor (the box a standing one blocks with). Zero without a model box. Derived from hashed unit data.
+    math::Vec2 model_half{}, world_half{};
+    // Where that box's centre lies from the body's own position, in the same two measures (model axes).
+    math::Vec2 model_centre{}, world_centre{};
 };
 // LC-51: immutable inputs for a protected flight. No target registration, sight, damage or ownership grant.
 // Keep armor names, since indices in a separate durability table are not session damage-rule indices.
@@ -53,11 +62,17 @@ struct LandCompanyBinding {
 
 // LC-43/80: transient geometry in Company_Units order, before any world checks.
 // Ignore indices without a bound creation type. Local axes are forward and side.
+// A turned squad member also keeps its slot before the turn (the company's own fit test) and the squad's bearing (turns).
 struct LandSpawnSlot {
     math::Vec2 position, local;
+    std::optional<math::Vec2> unturned;
+    math::Fixed bearing{};
 };
+// LC-80, LR5-12: the drop preview and admission lay a company out with one squad spacing, a landing transport's unload
+// spots with another.
+enum class LandSlotUse { preview, unload };
 [[nodiscard]] core::Result<std::vector<LandSpawnSlot>> land_company_placement_slots(
-    const LandCompanyBinding& binding, math::Vec2 origin, math::Fixed yaw_degrees);
+    const LandCompanyBinding& binding, math::Vec2 origin, math::Fixed yaw_degrees, LandSlotUse use = LandSlotUse::preview);
 
 // LR5-09/18 (#6219), code constants of the retail landing handler (docs/research/land/R5-transport-dropin.md): the landing phase
 // ends once its animation progress is strictly above 0.98, the departing dust ends strictly above 0.5 and the proxy is removed
@@ -110,6 +125,7 @@ struct LandReinforcementRules {
 };
 
 struct LandSessionContent {
+    std::vector<LandDuelRule> duels;
     // WLAB-17. Playback thresholds are elapsed logical frames, bound once from the mounted clips.
     struct Builder {
         using Clip = LandDeploymentClip;
@@ -157,17 +173,23 @@ struct LandSessionContent {
     // Initial parent/child links are derived from the land start and bound by its content identity.
     std::vector<std::pair<EntityId, EntityId>> initial_pad_children;
     std::uint32_t clear_bit{};
+    std::vector<LandLight> lights; // R-SEL-03: the map's lights in its order; the start draws one
     std::vector<LandCompanyBinding> companies;
     std::vector<GarrisonBinding> garrisons; // sorted by type
     std::vector<LandOccupation> occupations;
     LandContactSettings contacts;
     // LMF-02..LMF-05: the formation constants of the data (unauthored: group orders keep one destination per squad).
     LandFormationSettings formation;
+    math::Fixed flight_expansion{}; // LR6-18: resolved by the land binding
     // LC-102: `Garrisoned_Max_Attack_Distance_Multiplier` of the data; unauthored: occupants keep their ordinary range.
     std::optional<math::Fixed> garrisoned_range_multiplier;
     // WLAB-13: Spread_Out_Spacing_Coefficient, the row-spacing factor of a SPREAD_OUT container; unauthored: spacing is never
     // widened (the land_ability_inputs query then reports 1).
     std::optional<math::Fixed> spread_out_spacing;
+    math::Fixed fleeing_speed{math::Fixed::from_raw(math::Fixed::scale)}; // LC-112: Fleeing_Infantry_Speed_Bonus; unauthored: one
+    // LC-110: MinLandPredictionDistance, for crusher pairs only. The other contact rules keep `contacts`; an unauthored value
+    // leaves them for these pairs too.
+    math::Fixed crusher_prediction_distance{};
     // WLAB-16 (#3239): the land types that use more than one locomotor (a secondary one different from the primary), ascending.
     // JET_PACK switches such a unit to its secondary locomotor; one with a single locomotor keeps it.
     struct VehicleThief {
@@ -213,6 +235,7 @@ struct LandSessionContent {
         std::string market_ability{};
     };
     std::vector<WeaponSwap> weapon_swaps;
+    std::map<TypeId, LandPayloadProfile> spawn_attacks{};
     // WLAB-08 (#3238): the Force-disabling carriers: a type with the DISABLE_FORCE_ABILITIES behaviour and its authored
     // Disable_Force_Abilities_Range. Strictly increasing type. No row means no carrier, so a session without rows never
     // Force-disables anything.
@@ -222,6 +245,9 @@ struct LandSessionContent {
     std::uint32_t force_disable_frames{3};
     // Type admission only; instance occupations are rasterized by the start adapter.
     std::vector<TypeId> static_objects;
+    // LC-31: the types that block the ground (LAND_OBSTACLE), strictly increasing. A building raised during the battle has no
+    // instance occupation, so its type tells.
+    std::vector<TypeId> obstacle_types;
     // LE-OCCUPY (WLPA-66): a non-obstacle build pad's authored hard footprint as a dynamic collision body: the half extents
     // (the authored Custom_Hard_XExtent / Custom_Hard_YExtent, read like a member's) and the authored collision class. Strictly
     // increasing type; a row only matters for a static root of that type. A pad type with no positive authored extents has no row.
@@ -242,7 +268,9 @@ struct LandSessionContent {
     // identity and is not saved. Null (or a kind without a row) means that kind has no effect yet and fails closed.
     std::shared_ptr<const LandAbilityEffects> ability_effects;
     std::map<TypeId, std::vector<LandAttackProfile>> attacks;
-    std::vector<TypeId> telekinesis_targets, stunnable_types, earthquake_targets;
+    std::vector<TypeId> telekinesis_targets, stunnable_types, earthquake_targets, destroy_stunned_over_water;
+    std::map<TypeId, LandBurnRule> burning; // LR11-38: combustible physical types
+    std::vector<TypeId> flame_models; // LR11-25: resolved physical models, sorted by type
     [[nodiscard]] const LandAttackProfile* attack(TypeId type, AbilityKind kind, bool charged = false) const {
         const auto found = attacks.find(type);
         if (found != attacks.end())
@@ -254,6 +282,11 @@ struct LandSessionContent {
     }
     // LC-71: an authored zero arms a hold. An unbound start cannot arm one.
     std::optional<std::int64_t> domination_services{};
+    // WLEN-01/02: the map's environment records in map order. Empty: the battle has no environment and saves none.
+    std::vector<LandEnvironment> environments;
+    // WLEN-06/07: the weather scenarios those records name. A record naming none of them has no weather.
+    std::vector<LandWeatherScenario> weather;
+    LandWeatherEffects weather_effects; // WLEN-16..19
 };
 
 struct EconomyRules;

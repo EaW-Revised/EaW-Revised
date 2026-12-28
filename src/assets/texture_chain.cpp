@@ -6,7 +6,6 @@
 #include <cmath>
 #include <exception>
 #include <limits>
-#include <numeric>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -684,42 +683,97 @@ void renormalize_normals(const std::span<std::uint8_t> rgba) noexcept {
     return 0.2126F * p[0] + 0.7152F * p[1] + 0.0722F * p[2];
 }
 
-[[nodiscard]] std::vector<float> light_distribution(const PixelFormat format, const MipLevel& level) {
-    std::vector<std::uint8_t> pixels;
-    if (block_size_of(format) != 0U) pixels = decode_blocks(format, level.bytes, level.width, level.height);
-    else {
-        pixels.resize(static_cast<std::size_t>(level.width) * level.height * 4U);
-        for (std::uint32_t y = 0; y < level.height; ++y)
-            unpack_row(format, level, y, pixels.data() + static_cast<std::size_t>(y) * level.width * 4U);
+// The bits of a luminance. It is never negative, so the bits order the same way as the numbers.
+[[nodiscard]] std::uint32_t luma_key(const std::uint8_t* p) noexcept { return std::bit_cast<std::uint32_t>(light_luma(p)); }
+
+// Stable radix sort by a 32-bit key, three passes of 11 bits. Gives the order of std::stable_sort.
+template<class Item, class Key>
+void sort_by_key(std::vector<Item>& items, Key&& key) {
+    constexpr std::size_t buckets = 2048;
+    std::array<std::array<std::size_t, buckets>, 3> starts{};
+    const auto digit = [](const std::uint32_t value, const std::size_t pass) { return static_cast<std::size_t>(value >> (11U * pass)) % buckets; };
+    for (const Item& item : items)
+        for (std::size_t pass = 0; pass < 3; ++pass) ++starts[pass][digit(key(item), pass)];
+    std::vector<Item> other(items.size());
+    for (std::size_t pass = 0; pass < 3; ++pass) {
+        std::size_t next = 0;
+        for (std::size_t& start : starts[pass]) {
+            const std::size_t count = start;
+            start = next;
+            next += count;
+        }
+        for (const Item& item : items) other[starts[pass][digit(key(item), pass)]++] = item;
+        items.swap(other);
     }
-    std::vector<float> values(pixels.size() / 4U);
-    for (std::size_t i = 0; i < values.size(); ++i) values[i] = light_luma(pixels.data() + i * 4U);
-    std::sort(values.begin(), values.end());
-    return values;
 }
 
-void compensate_light(std::vector<std::uint8_t>& pixels, const std::vector<float>& top) {
+// The luminance keys of every texel of a level, in rising order. Read a block or a row at a time, without an RGBA image.
+[[nodiscard]] std::vector<std::uint32_t> light_distribution(const PixelFormat format, const MipLevel& level) {
+    const std::uint32_t width = level.width;
+    const std::uint32_t height = level.height;
+    std::vector<std::uint32_t> keys(static_cast<std::size_t>(width) * height);
+    if (const std::uint32_t block_bytes = block_size_of(format); block_bytes != 0U) {
+        const std::uint32_t columns = blocks_across(width);
+        const std::uint32_t rows = blocks_across(height);
+        // A block writes only the keys of its own texels.
+        for_row_ranges(rows, static_cast<std::size_t>(columns) * rows, [&](const std::uint32_t first_row, const std::uint32_t last_row) {
+            BlockTexels texels;
+            for (std::uint32_t block_row = first_row; block_row < last_row; ++block_row) {
+                for (std::uint32_t block_column = 0; block_column < columns; ++block_column) {
+                    decode_block(format, level.bytes.data() + (static_cast<std::size_t>(block_row) * columns + block_column) * block_bytes, texels);
+                    for (std::uint32_t i = 0; i < 16; ++i) {
+                        const std::uint32_t x = block_column * 4U + i % 4U;
+                        const std::uint32_t y = block_row * 4U + i / 4U;
+                        if (x < width && y < height) keys[static_cast<std::size_t>(y) * width + x] = luma_key(texels[i].channel.data());
+                    }
+                }
+            }
+        });
+    } else {
+        std::vector<std::uint8_t> row(static_cast<std::size_t>(width) * 4U);
+        for (std::uint32_t y = 0; y < height; ++y) {
+            unpack_row(format, level, y, row.data());
+            for (std::size_t x = 0; x < width; ++x) keys[static_cast<std::size_t>(y) * width + x] = luma_key(row.data() + x * 4U);
+        }
+    }
+    sort_by_key(keys, [](const std::uint32_t value) { return value; });
+    return keys;
+}
+
+void compensate_light(std::vector<std::uint8_t>& pixels, const std::vector<std::uint32_t>& top) {
+    struct Ranked final { std::uint32_t luma, texel; };
     const std::size_t count = pixels.size() / 4U;
-    std::vector<std::size_t> order(count);
-    std::iota(order.begin(), order.end(), 0U);
-    std::stable_sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) {
-        return light_luma(pixels.data() + 4U * a) < light_luma(pixels.data() + 4U * b);
-    });
+    std::vector<Ranked> order(count);
+    for (std::size_t i = 0; i < count; ++i) order[i] = {luma_key(pixels.data() + 4U * i), static_cast<std::uint32_t>(i)};
+    sort_by_key(order, [](const Ranked& item) { return item.luma; });
     for (std::size_t rank = 0; rank < count; ++rank) {
-        auto* const p = pixels.data() + 4U * order[rank];
-        const float gain = top[static_cast<std::size_t>((static_cast<double>(rank) + 0.5) * static_cast<double>(top.size()) / static_cast<double>(count))]
-            / std::max(light_luma(p), 0.001F);
+        auto* const p = pixels.data() + 4U * order[rank].texel;
+        const auto source = static_cast<std::size_t>((static_cast<double>(rank) + 0.5) * static_cast<double>(top.size()) / static_cast<double>(count));
+        const float gain = std::bit_cast<float>(top[source]) / std::max(std::bit_cast<float>(order[rank].luma), 0.001F);
         for (std::size_t c = 0; c < 3; ++c)
             p[c] = static_cast<std::uint8_t>(std::clamp(p[c] * gain + 0.5F, 0.0F, 255.0F));
     }
 }
 
+namespace {
+bool chain_applies(const Texture& texture, const ChainKind kind) noexcept {
+    return mip_chain_incomplete(texture) && (kind != ChainKind::compensated_light || texture.mips.size() == 1U);
+}
+} // namespace
+
+bool want_mip_chain(Texture& texture, const ChainKind kind) noexcept {
+    if (kind == ChainKind::power_of_two_colour || !chain_applies(texture, kind)) return false;
+    texture.source.generated_chain = kind;
+    texture.source.chain_wanted = true;
+    texture.content_digest.reset();
+    return true;
+}
+
 bool extend_mip_chain(Texture& texture, const ChainKind kind) {
-    if (!mip_chain_incomplete(texture)) return false;
-    if (kind == ChainKind::compensated_light && texture.mips.size() != 1U) return false;
+    if (!chain_applies(texture, kind)) return false;
     if (kind == ChainKind::power_of_two_colour) round_up_to_power_of_two(texture);
     const PixelFormat format = texture.format;
-    const auto distribution = kind == ChainKind::compensated_light ? light_distribution(format, texture.mips.front()) : std::vector<float>{};
+    const auto distribution = kind == ChainKind::compensated_light ? light_distribution(format, texture.mips.front()) : std::vector<std::uint32_t>{};
     std::uint32_t width = half_of(texture.mips.back().width);
     std::uint32_t height = half_of(texture.mips.back().height);
     std::vector<std::uint8_t> rgba = halve_stored_level(format, texture.mips.back());
@@ -738,6 +792,8 @@ bool extend_mip_chain(Texture& texture, const ChainKind kind) {
         height = half_of(height);
     }
     texture.source.authored_levels = static_cast<std::uint8_t>(texture.mips.size());
+    texture.source.generated_chain = kind;
+    texture.source.chain_wanted = false;
     texture.content_digest.reset();
     texture.mips.reserve(texture.mips.size() + added.size());
     for (MipLevel& level : added) texture.mips.push_back(std::move(level));

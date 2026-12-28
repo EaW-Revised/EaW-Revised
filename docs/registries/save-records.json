@@ -1,0 +1,2669 @@
+{
+ "schema": 1,
+ "about": "Every tagged or versioned record of a save, for tools/ci/save_record_guard.py. versions: the version words (code: a file and a pattern per place that writes or checks it; doc: what docs/checkpoint-format.md must also say). records: the functions that write a record, the versions of which one must move when its fields change, and one fingerprint per function. not_records: tags and version constants that are not the version of a saved record. value and fields are written by --update.",
+ "member_headers": [
+  "src/script/foc/ai_engine.hpp",
+  "include/eawr/script/foc/tactical_ai.hpp"
+ ],
+ "versions": {
+  "container": {
+   "holds": "the header and the section framing",
+   "code": [
+    [
+     "include/eawr/checkpoint/checkpoint.hpp",
+     "\\bformat_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "\\| format_version \\| (\\d+);"
+   ],
+   "value": "1"
+  },
+  "seats": {
+   "holds": "section 2",
+   "code": [
+    [
+     "include/eawr/checkpoint/tactical.hpp",
+     "\\bseats_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "### Seats \\(ID 2, version (\\d+)\\)",
+    "\\| 2 \\| seats \\|[^\\n]*\\| v(\\d+), below"
+   ],
+   "value": "1"
+  },
+  "child-log": {
+   "holds": "section 10",
+   "code": [
+    [
+     "include/eawr/checkpoint/tactical.hpp",
+     "\\bchild_log_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "### Child log \\(ID 10, version (\\d+)\\)",
+    "\\| 10 \\| child-log \\|[^\\n]*\\| v(\\d+), below"
+   ],
+   "value": "1"
+  },
+  "child-state": {
+   "holds": "section 11",
+   "code": [
+    [
+     "include/eawr/checkpoint/tactical.hpp",
+     "\\bchild_state_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "### Child state \\(ID 11, version (\\d+)\\)",
+    "\\| 11 \\| child-state \\|[^\\n]*\\| v(\\d+), below"
+   ],
+   "value": "12"
+  },
+  "child-state-layout": {
+   "holds": "the base layout number at the head of section 11; optional layouts add their bits",
+   "code": [
+    [
+     "src/sim/tactical/session_state.cpp",
+     "std::uint32_t\\{(\\d+)U \\+ \\(out\\.fire_range_bonuses"
+    ]
+   ],
+   "doc": [
+    "raw child-state domain (\\d+)"
+   ],
+   "value": "38"
+  },
+  "land-state": {
+   "holds": "section 18",
+   "code": [
+    [
+     "include/eawr/checkpoint/tactical.hpp",
+     "\\bland_state_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "### Land state \\(ID 18, version (\\d+)\\)",
+    "\\| 18 \\| land-state \\|[^\\n]*v(\\d+), absent for space",
+    "Both land version words must match version (\\d+)\\."
+   ],
+   "value": "44"
+  },
+  "tactical-host": {
+   "holds": "section 20",
+   "code": [
+    [
+     "include/eawr/checkpoint/skirmish.hpp",
+     "\\btactical_host_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "tactical host \\(ID 20, version (\\d+)\\)",
+    "\\| 20 \\| tactical-host \\|[^\\n]*skirmish saves, v(\\d+), below"
+   ],
+   "value": "2"
+  },
+  "battle-debug": {
+   "holds": "section 22",
+   "code": [
+    [
+     "include/eawr/checkpoint/tactical.hpp",
+     "\\bbattle_debug_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "galaxy": {
+   "holds": "sections 1 to 9, 15 to 17 and 21",
+   "code": [
+    [
+     "include/eawr/checkpoint/game.hpp",
+     "\\bgalaxy_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "The current galaxy section version is \\*\\*(\\d+)\\*\\*",
+    "Galaxy sections require version (\\d+) and GC state encoding"
+   ],
+   "value": "89"
+  },
+  "galaxy-state-encoding": {
+   "holds": "the galaxy's canonical state bytes",
+   "code": [
+    [
+     "src/sim/galactic/encoding.hpp",
+     "\\bstate_encoding_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "GC state encoding \\*\\*(\\d+)\\*\\* \\(domain",
+    "Galaxy sections require version \\d+ and GC state encoding (\\d+)\\."
+   ],
+   "value": "27"
+  },
+  "mod-list": {
+   "holds": "section 12",
+   "code": [
+    [
+     "include/eawr/checkpoint/game.hpp",
+     "\\bmod_list_section_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "\\| 12 \\| mod-list \\|[^\\n]*\\| v(\\d+)"
+   ],
+   "value": "1"
+  },
+  "mod-description": {
+   "holds": "the mod descriptions inside section 12",
+   "code": [
+    [
+     "include/eawr/mods/save_description.hpp",
+     "\\bkDescriptionVersion\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "`eawr::mods` description encoding: u8 codec version (\\d+)"
+   ],
+   "value": "3"
+  },
+  "campaign-owner": {
+   "holds": "the campaign owner bytes inside section 17",
+   "code": [
+    [
+     "src/campaign/game_session_lifecycle.cpp",
+     "out\\(std::uint32_t\\{(\\d+)\\}, world\\.value\\(\\)\\)"
+    ],
+    [
+     "src/campaign/game_session_lifecycle.cpp",
+     "version != (\\d+)\\)\\s*throw Invalid\\(\\\"unsupported campaign owner format"
+    ]
+   ],
+   "doc": [
+    "The campaign owner blob requires format (\\d+);",
+    "The campaign owner requires version (\\d+)\\."
+   ],
+   "value": "9"
+  },
+  "campaign-battle-host": {
+   "holds": "the running battle's host inside section 9",
+   "code": [
+    [
+     "src/checkpoint/game.cpp",
+     "detail::Writer out; out\\.u32\\((\\d+)\\); out\\.u32\\(static_cast<std::uint32_t>\\(saved\\.timeline\\)\\)"
+    ]
+   ],
+   "doc": [
+    "child-host version \\*\\*(\\d+)\\*\\*"
+   ],
+   "value": "5"
+  },
+  "tactical-return": {
+   "holds": "the hero returns, markers and upgrades at the head of section 13",
+   "code": [
+    [
+     "src/campaign/tactical_return.cpp",
+     "std::vector<std::uint8_t> bytes; put\\(bytes, (\\d+), 4\\);"
+    ],
+    [
+     "src/campaign/tactical_return.cpp",
+     "!version \\|\\| \\*version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "hero-returns": {
+   "holds": "the hero return rows",
+   "code": [
+    [
+     "src/sim/galactic/hero_return.cpp",
+     "std::vector<std::uint8_t> bytes; put\\(bytes, (\\d+), 4\\);"
+    ],
+    [
+     "src/sim/galactic/hero_return.cpp",
+     "!version \\|\\| \\*version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "2"
+  },
+  "multiplayer-resume": {
+   "holds": "section 19",
+   "code": [
+    [
+     "src/checkpoint/game.cpp",
+     "SectionId::multiplayer_resume\\), (\\d+), true"
+    ]
+   ],
+   "doc": [
+    "required section 19 \\(`multiplayer-resume`, version (\\d+)\\)"
+   ],
+   "value": "1"
+  },
+  "galactic-ai-section": {
+   "holds": "section 14",
+   "code": [
+    [
+     "src/checkpoint/game.cpp",
+     "!ai_section->required \\|\\| ai_section->version != (\\d+)"
+    ]
+   ],
+   "doc": [
+    "galactic-ai version (\\d+)"
+   ],
+   "value": "2"
+  },
+  "debug-console": {
+   "holds": "a debug verb, also the content of section 23",
+   "code": [
+    [
+     "include/eawr/sim/galactic/debug_console.hpp",
+     "\\bdebug_console_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "last verb u16 \\(version (\\d+)\\)"
+   ],
+   "value": "1"
+  },
+  "victory": {
+   "holds": "the victory section's payload",
+   "code": [
+    [
+     "include/eawr/sim/galactic/victory.hpp",
+     "\\bvictory_state_encoding_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "2"
+  },
+  "income": {
+   "holds": "the income state",
+   "code": [
+    [
+     "src/sim/galactic/encoding.hpp",
+     "\\bincome_encoding_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "population-census": {
+   "holds": "the population census",
+   "code": [
+    [
+     "src/sim/galactic/production_encoding.cpp",
+     "put_u8\\(bytes, (\\d+)\\); // WGP-191"
+    ],
+    [
+     "src/sim/galactic/production_encoding.cpp",
+     "census_version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "2"
+  },
+  "economy-corruption": {
+   "holds": "the corruption economy",
+   "code": [
+    [
+     "src/sim/galactic/economy_corruption_encoding.cpp",
+     "put_u8\\(bytes, (\\d+)\\);"
+    ],
+    [
+     "src/sim/galactic/economy_corruption_encoding.cpp",
+     "read_u8\\(version\\) \\|\\| version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "observer-setup": {
+   "holds": "the observer setup",
+   "code": [
+    [
+     "src/sim/galactic/observer_encoding.cpp",
+     "put_u16\\(bytes, (\\d+)\\)"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "ability-setup": {
+   "holds": "the galactic ability setup",
+   "code": [
+    [
+     "src/sim/galactic/ability_host_encoding.cpp",
+     "put_u32\\(out, (\\d+)\\); put_i64\\(out, setup\\."
+    ],
+    [
+     "src/sim/galactic/ability_host_encoding.cpp",
+     "read_u32\\(version\\) \\|\\| version != (\\d+) \\|\\| !in\\.read_i64"
+    ]
+   ],
+   "doc": [],
+   "value": "14"
+  },
+  "ability-state": {
+   "holds": "the galactic ability state",
+   "code": [
+    [
+     "src/sim/galactic/ability_host_encoding.cpp",
+     "put_u32\\(out, (\\d+)\\); put_u64\\(out, s\\.next_request\\)"
+    ]
+   ],
+   "doc": [],
+   "value": "11"
+  },
+  "retreat": {
+   "holds": "the battle's retreat state",
+   "code": [
+    [
+     "src/sim/tactical/retreat.cpp",
+     "put\\(out, (\\d+), 4\\); put\\(out, static_cast<std::uint8_t>\\(state\\.phase\\)"
+    ],
+    [
+     "src/sim/tactical/retreat.cpp",
+     "!version \\|\\| \\*version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "lua-battle": {
+   "holds": "a battle's Lua scheduler",
+   "code": [
+    [
+     "include/eawr/script/authoritative/scheduler.hpp",
+     "\\bsave_format_identity = \\\"eawr-script-save-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [],
+   "value": "v5"
+  },
+  "lua-campaign": {
+   "holds": "the campaign's Lua schedulers",
+   "code": [
+    [
+     "include/eawr/script/authoritative/scheduler.hpp",
+     "\\bgalactic_save_format_identity = \\\"eawr-script-galactic-save-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [
+    "`eawr-script-galactic-save-(v\\d+)`"
+   ],
+   "value": "v5"
+  },
+  "lua-query": {
+   "holds": "a query scheduler",
+   "code": [
+    [
+     "include/eawr/script/authoritative/scheduler.hpp",
+     "\\bquery_save_format_identity = \\\"eawr-script-query-save-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [],
+   "value": "v2"
+  },
+  "battle-ai": {
+   "holds": "the AI players of a battle",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_goal_state.cpp",
+     "\\\"eawr-tactical-ai-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [
+    "`eawr-tactical-ai-(v\\d+)`"
+   ],
+   "value": "v14"
+  },
+  "battle-ai-host": {
+   "holds": "the native part of a battle's script host",
+   "code": [
+    [
+     "src/script/foc/tactical_ai.cpp",
+     "\\\"tactical-host-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [
+    "tactical-host-(v\\d+) envelope"
+   ],
+   "value": "v4"
+  },
+  "battle-scoring": {
+   "holds": "the scoring script inside battle-ai-host",
+   "code": [
+    [
+     "src/platform/battle_scoring.cpp",
+     "out << \\\"scoring-(v\\d+) \\\""
+    ],
+    [
+     "src/platform/battle_scoring.cpp",
+     "version != \\\"scoring-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [],
+   "value": "v3"
+  },
+  "story-battle": {
+   "holds": "a story battle's plots around its script host",
+   "code": [
+    [
+     "src/campaign/story_battle.cpp",
+     "\\\"story-battle-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [],
+   "value": "v2"
+  },
+  "campaign-goals-domain": {
+   "holds": "the campaign AI goals",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_goal_state.cpp",
+     "\\\"eawr-galactic-goals-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [
+    "`eawr-galactic-goals-(v\\d+)`"
+   ],
+   "value": "v4"
+  },
+  "campaign-goals": {
+   "holds": "the campaign AI goals' payload",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_goal_state.cpp",
+     "std::uint32_t version\\{(\\d+)\\};"
+    ],
+    [
+     "src/script/foc/galactic_ai_goal_state.cpp",
+     "tag != domain \\|\\| version != (\\d+)"
+    ]
+   ],
+   "doc": [
+    "The galactic goal payload requires version \\*\\*(\\d+)\\*\\*"
+   ],
+   "value": "22"
+  },
+  "campaign-ai-lifecycle": {
+   "holds": "the campaign AI players",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_lifecycle_state.cpp",
+     "in\\.text\\(\\) != domain \\|\\| in\\.word\\(\\) != (\\d+)"
+    ],
+    [
+     "src/script/foc/galactic_ai.cpp",
+     "saved\\.version != (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "campaign-ai-lifecycle-domain": {
+   "holds": "the campaign AI players' domain",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_lifecycle_state.cpp",
+     "\\\"eawr-galactic-ai-lifecycle-(v\\d+)\\\""
+    ]
+   ],
+   "doc": [],
+   "value": "v2"
+  },
+  "campaign-ai-envelope": {
+   "holds": "the component list of section 14",
+   "code": [
+    [
+     "include/eawr/script/foc/galactic_ai.hpp",
+     "\\bnative_state_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "ASCII domain `eawr-galactic-ai-native`, u32 version (\\d+)"
+   ],
+   "value": "2"
+  },
+  "campaign-ai-funding": {
+   "holds": "component funding",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_state.cpp",
+     "out\\.text\\(funding_domain\\); out\\.word\\((\\d+), 4\\)"
+    ],
+    [
+     "src/script/foc/galactic_ai_state.cpp",
+     "!= funding_domain \\|\\| in\\.word\\(4\\) != (\\d+)"
+    ]
+   ],
+   "doc": [
+    "`eawr-galactic-ai-funding`, framed in the same way, followed\\s+by u32 version (\\d+)"
+   ],
+   "value": "5"
+  },
+  "campaign-ai-perception": {
+   "holds": "component GALACTIC_PERCEPTION",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_perception_state.cpp",
+     "out\\.text\\(domain\\); out\\.word\\((\\d+), 4\\)"
+    ],
+    [
+     "src/script/foc/galactic_ai_perception_state.cpp",
+     "in\\.text\\(\\) != domain \\|\\| in\\.word\\(4\\) != (\\d+)"
+    ]
+   ],
+   "doc": [
+    "`eawr-galactic-perception` and u32\\s+version \\*\\*(\\d+)\\*\\*"
+   ],
+   "value": "6"
+  },
+  "campaign-ai-markup": {
+   "holds": "the plan markup inside GALACTIC_PERCEPTION",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_markup_state.cpp",
+     "out\\.text\\(\\\"eawr-galactic-markup\\\"\\); out\\.word\\((\\d+), 4\\)"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "campaign-ai-usability": {
+   "holds": "component GALACTIC_USABILITY",
+   "code": [
+    [
+     "src/campaign/galactic_ai_usability.cpp",
+     "put\\((\\d+), 4\\); put\\(publication_revision_, 8\\)"
+    ],
+    [
+     "src/campaign/galactic_ai_usability.cpp",
+     "get\\(4\\) != (\\d+)\\) return refuse"
+    ]
+   ],
+   "doc": [
+    "`GALACTIC_USABILITY` component requires version (\\d+)"
+   ],
+   "value": "4"
+  },
+  "campaign-ai-production": {
+   "holds": "component galactic-production",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_actions.cpp",
+     "component\\.end\\(\\)\\); word\\(bytes, (\\d+)\\);"
+    ],
+    [
+     "src/script/foc/galactic_ai_actions.cpp",
+     "if \\(read\\(\\) != (\\d+)\\) valid = false"
+    ]
+   ],
+   "doc": [
+    "`galactic-production` payload requires version \\*\\*(\\d+)\\*\\*"
+   ],
+   "value": "11"
+  },
+  "campaign-ai-freestore": {
+   "holds": "the free store inside galactic-production",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_freestore.cpp",
+     "store_word\\(bytes, (\\d+)\\); store_word\\(bytes, facts_\\.size\\(\\)\\)"
+    ]
+   ],
+   "doc": [
+    "qualified freestore payload\\. That payload\\s+starts with u64 version (\\d+)"
+   ],
+   "value": "3"
+  },
+  "campaign-ai-execution": {
+   "holds": "component galactic-execution",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_execution_state.hpp",
+     "static constexpr std::uint32_t version = (\\d+);"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "campaign-ai-outbox": {
+   "holds": "component galactic-async",
+   "code": [
+    [
+     "src/script/foc/galactic_ai_outbox_state.hpp",
+     "\\boutbox_state_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "campaign-ai-inbox": {
+   "holds": "the world events the campaign AI has not received",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bblock_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "4"
+  },
+  "campaign-ai-billing": {
+   "holds": "the billing view of the asynchronous campaign AI",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bview_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "4"
+  },
+  "campaign-ai-globals": {
+   "holds": "the story globals of the asynchronous campaign AI",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bglobals_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "campaign-ai-stage-losses": {
+   "holds": "the actors lost by the asynchronous stage",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bstage_losses_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "campaign-ai-stage-losses-window": {
+   "holds": "the same with a finished window",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bstage_losses_version_window\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "2"
+  },
+  "campaign-ai-finished-window": {
+   "holds": "a finished window that is not adopted yet",
+   "code": [
+    [
+     "src/campaign/galactic_ai_lane_inbox.cpp",
+     "\\bfinished_window_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [],
+   "value": "1"
+  },
+  "live-input": {
+   "holds": "section 0x8001 with its own offer tables",
+   "code": [
+    [
+     "src/platform/galactic/live_save_transport.cpp",
+     "pooled \\? \\d+ : (\\d+)"
+    ]
+   ],
+   "doc": [],
+   "value": "3"
+  },
+  "live-input-pooled": {
+   "holds": "section 0x8001 with pooled offer tables",
+   "code": [
+    [
+     "src/platform/galactic/live_save_transport.cpp",
+     "pooled \\? (\\d+) : \\d+"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8001 \\| live-input \\|[^\\n]*v3; v(\\d+) when"
+   ],
+   "value": "4"
+  },
+  "campaign-identity": {
+   "holds": "section 0x8002",
+   "code": [
+    [
+     "src/platform/galactic/live_save_transport.cpp",
+     "chose_auto_resolve \\? \\d+ : (\\d+)"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8002 \\| campaign-identity \\|[^\\n]*, v(\\d+);",
+    "Optional section 0x8002 \\(legacy #3035\\) uses version (\\d+)"
+   ],
+   "value": "3"
+  },
+  "campaign-identity-auto-resolve": {
+   "holds": "section 0x8002 of a campaign that always auto-resolves",
+   "code": [
+    [
+     "src/platform/galactic/live_save_transport.cpp",
+     "chose_auto_resolve \\? (\\d+) : \\d+"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8002 \\| campaign-identity \\|[^\\n]*, v3; v(\\d+) only when"
+   ],
+   "value": "4"
+  },
+  "campaign-identity-one-pc": {
+   "holds": "section 0x8002 of a save one player made after the match ended",
+   "code": [
+    [
+     "src/platform/galactic/live_save_transport.cpp",
+     "this_pc_only \\? (\\d+) : chose_auto_resolve"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8002 \\| campaign-identity \\|[^\\n]*; v(\\d+) for a save of one PC"
+   ],
+   "value": "5"
+  },
+  "seating-record": {
+   "holds": "section 0x8004",
+   "code": [
+    [
+     "src/checkpoint/game.cpp",
+     "SectionId::seating_record\\), (\\d+), false"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8004 \\| seating-record \\|[^\\n]*live session, v(\\d+); absent"
+   ],
+   "value": "1"
+  },
+  "name-record": {
+   "holds": "section 0x8005",
+   "code": [
+    [
+     "include/eawr/checkpoint/name_record.hpp",
+     "\\bname_record_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "Optional section 0x8005 is the name record[^#]*?Version (\\d+), all integers"
+   ],
+   "value": "1"
+  },
+  "script-text-record": {
+   "holds": "section 0x8006",
+   "code": [
+    [
+     "include/eawr/checkpoint/script_text_record.hpp",
+     "\\bscript_text_record_version\\s*=\\s*(\\d+)\\s*;"
+    ]
+   ],
+   "doc": [
+    "\\| 0x8006 \\| script-text-record \\|[^\\n]*, v(\\d+);"
+   ],
+   "value": "1"
+  },
+  "skirmish-hints": {
+   "holds": "section 0x8000 of a skirmish save",
+   "code": [
+    [
+     "apps/viewer/src/skirmish_save_hints.hpp",
+     "'E', 'A', 'W', 'R', 'S', 'K', 'H', (\\d+)\\}"
+    ]
+   ],
+   "doc": [
+    "\\\"EAWRSKH\\\" v(\\d+)"
+   ],
+   "value": "4"
+  },
+  "campaign-hints": {
+   "holds": "section 0x8000 of a campaign save",
+   "code": [
+    [
+     "apps/viewer/src/galactic/galactic_save_hints.hpp",
+     "'E', 'A', 'W', 'R', 'U', 'I', 'S', (\\d+)\\}"
+    ]
+   ],
+   "doc": [
+    "hint payload is `EAWRUIS` and version byte (\\d+)"
+   ],
+   "value": "7"
+  }
+ },
+ "records": {
+  "battle-ai": {
+   "versions": [
+    "battle-ai"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_goal_state.cpp",
+     "functions": [
+      "Archive::record",
+      "Archive::map_records",
+      "Archive::goal_records",
+      "Archive::word",
+      "Archive::count",
+      "Archive::item",
+      "GoalStateCodec::player",
+      "GoalStateCodec::rows",
+      "GoalStateCodec::runtime_header",
+      "GoalStateCodec::runtime",
+      "global_scalar_tail",
+      "GoalStateCodec::grid",
+      "GoalStateCodec::order_locks",
+      "GoalStateCodec::positioning",
+      "Engine::save_tactical_native"
+     ],
+     "except_types": [
+      "PlanDef",
+      "GoalType",
+      "PlayerType",
+      "Template",
+      "AiWeapon",
+      "AiType",
+      "GoalFunction",
+      "Node",
+      "Lookup",
+      "Equation",
+      "TaskForceDef",
+      "TeamDef",
+      "detail::ContrastEntry"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_goal_state.cpp:Archive::count": "c4e2af3e1870cd84",
+    "galactic_ai_goal_state.cpp:Archive::goal_records": "7eadf2a2e48f86ce",
+    "galactic_ai_goal_state.cpp:Archive::item(AttackPositioning)": "6d0a6d8a2fe890ea",
+    "galactic_ai_goal_state.cpp:Archive::item(B>)": "8eeb3d97bfac9a8a",
+    "galactic_ai_goal_state.cpp:Archive::item(Block)": "ae4930899dcb08ee",
+    "galactic_ai_goal_state.cpp:Archive::item(BuildTask)": "5ea4416b9791ddd4",
+    "galactic_ai_goal_state.cpp:Archive::item(C>)": "d7f0b5202def61a2",
+    "galactic_ai_goal_state.cpp:Archive::item(Constants)": "f2ffabd6f5f454d6",
+    "galactic_ai_goal_state.cpp:Archive::item(Contrast)": "59ff119a634b305b",
+    "galactic_ai_goal_state.cpp:Archive::item(DesireRequest)": "18822c43f4c737ec",
+    "galactic_ai_goal_state.cpp:Archive::item(Difficulty)": "13119290022a70d8",
+    "galactic_ai_goal_state.cpp:Archive::item(Engine::GlobalScalar)": "00b62aba63c89b2b",
+    "galactic_ai_goal_state.cpp:Archive::item(Goal)": "621193e6e330e0f5",
+    "galactic_ai_goal_state.cpp:Archive::item(History)": "bdfa8cf0c9c6c564",
+    "galactic_ai_goal_state.cpp:Archive::item(OrderLock)": "2c066f6d0273c53c",
+    "galactic_ai_goal_state.cpp:Archive::item(PendingAttach)": "a891ad44f1772a86",
+    "galactic_ai_goal_state.cpp:Archive::item(Plan)": "43099b07dbf1245b",
+    "galactic_ai_goal_state.cpp:Archive::item(PotentialPlan)": "42a872d8f1bded08",
+    "galactic_ai_goal_state.cpp:Archive::item(Real)": "b9eedc5aabadf8ca",
+    "galactic_ai_goal_state.cpp:Archive::item(Rect)": "b5958741d07d03bb",
+    "galactic_ai_goal_state.cpp:Archive::item(T)": "911e372f8a18fbb9",
+    "galactic_ai_goal_state.cpp:Archive::item(Target)": "e39f78994765b302",
+    "galactic_ai_goal_state.cpp:Archive::item(TaskForce)": "a4923cc2e804e0f5",
+    "galactic_ai_goal_state.cpp:Archive::item(TaskForce::Purchase)": "08574074f39ad160",
+    "galactic_ai_goal_state.cpp:Archive::item(ThreatEntry)": "3f82530c2ec82e11",
+    "galactic_ai_goal_state.cpp:Archive::item(TickCost)": "d71c57fa58c1d7fa",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::EventKey)": "9116e37617d9a475",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::Handle)": "f9e6f08fa126ec8a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::ScriptCommand)": "72fd32e29908cf6a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::ScriptEvent)": "8c14c9fb92376a7a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::Value)": "466b91234fead9f3",
+    "galactic_ai_goal_state.cpp:Archive::item(bool)": "c1eab3b681dbdac7",
+    "galactic_ai_goal_state.cpp:Archive::item(galactic_ai::Setting<T>)": "299f03984d8f839c",
+    "galactic_ai_goal_state.cpp:Archive::item(galactic_ai::TemplatePolicy)": "78050214e4a6f11a",
+    "galactic_ai_goal_state.cpp:Archive::item(math::Fixed)": "e03ec160daee8d45",
+    "galactic_ai_goal_state.cpp:Archive::item(math::Quat)": "7cc3bfe682143509",
+    "galactic_ai_goal_state.cpp:Archive::item(math::Vec3)": "92d6519278302ccf",
+    "galactic_ai_goal_state.cpp:Archive::item(std::optional<T>)": "1fdf73e3b937eec6",
+    "galactic_ai_goal_state.cpp:Archive::item(std::string)": "24cdd3358270c49a",
+    "galactic_ai_goal_state.cpp:Archive::item(std::vector<T>)": "c6ff40e52c4c7d0f",
+    "galactic_ai_goal_state.cpp:Archive::map_records": "1ae3b7d19bd6ddf7",
+    "galactic_ai_goal_state.cpp:Archive::record": "572d218130deb83e",
+    "galactic_ai_goal_state.cpp:Archive::word": "d1790bea3ba96ce7",
+    "galactic_ai_goal_state.cpp:Engine::save_tactical_native": "44a9d3f567756180",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::grid": "c049958408a717cb",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::order_locks": "5e894307b4d80ba9",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::player": "856d4051eb2d7813",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::positioning": "f5902c333f221190",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::rows": "b01f6882ff391990",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::runtime": "b32b86b4abc5910c",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::runtime_header": "1ab08d49d903f661",
+    "galactic_ai_goal_state.cpp:global_scalar_tail": "f5e87dc206b85ced"
+   }
+  },
+  "battle-ai-host": {
+   "versions": [
+    "battle-ai-host"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/tactical_ai.cpp",
+     "functions": [
+      "FreestoreEngine::save_native"
+     ]
+    },
+    {
+     "file": "src/script/foc/order_blocks.cpp",
+     "functions": [
+      "write_order_blocks"
+     ]
+    }
+   ],
+   "fields": {
+    "order_blocks.cpp:write_order_blocks": "dbef3fecb5d1d056",
+    "tactical_ai.cpp:FreestoreEngine::save_native": "3cde7c9fd23ab754"
+   }
+  },
+  "battle-scoring": {
+   "versions": [
+    "battle-scoring"
+   ],
+   "encoders": [
+    {
+     "file": "src/platform/battle_scoring.cpp",
+     "functions": [
+      "BattleScoring::save"
+     ]
+    },
+    {
+     "file": "src/platform/scoring_environment.cpp",
+     "functions": [
+      "ScoringEnvironment::write"
+     ]
+    }
+   ],
+   "fields": {
+    "battle_scoring.cpp:BattleScoring::save": "d07cdc9569e28509",
+    "scoring_environment.cpp:ScoringEnvironment::write": "ed794162cb0bf72e"
+   }
+  },
+  "campaign-goals": {
+   "versions": [
+    "campaign-goals",
+    "campaign-goals-domain"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_goal_state.cpp",
+     "functions": [
+      "Archive::record",
+      "Archive::map_records",
+      "Archive::goal_records",
+      "Archive::word",
+      "Archive::count",
+      "Archive::item",
+      "GoalStateCodec::player",
+      "GoalStateCodec::rows",
+      "GoalStateCodec::runtime_header",
+      "GoalStateCodec::runtime",
+      "global_scalar_tail",
+      "GoalStateContributor::encode"
+     ],
+     "except_types": [
+      "PlanDef",
+      "GoalType",
+      "PlayerType",
+      "Template",
+      "AiWeapon",
+      "AiType",
+      "GoalFunction",
+      "Node",
+      "Lookup",
+      "Equation",
+      "TaskForceDef",
+      "TeamDef",
+      "detail::ContrastEntry",
+      "Constants",
+      "ThreatEntry",
+      "AttackPositioning",
+      "OrderLock",
+      "math::Quat"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_goal_state.cpp:Archive::count": "c4e2af3e1870cd84",
+    "galactic_ai_goal_state.cpp:Archive::goal_records": "7eadf2a2e48f86ce",
+    "galactic_ai_goal_state.cpp:Archive::item(B>)": "8eeb3d97bfac9a8a",
+    "galactic_ai_goal_state.cpp:Archive::item(Block)": "ae4930899dcb08ee",
+    "galactic_ai_goal_state.cpp:Archive::item(BuildTask)": "5ea4416b9791ddd4",
+    "galactic_ai_goal_state.cpp:Archive::item(C>)": "d7f0b5202def61a2",
+    "galactic_ai_goal_state.cpp:Archive::item(Contrast)": "59ff119a634b305b",
+    "galactic_ai_goal_state.cpp:Archive::item(DesireRequest)": "18822c43f4c737ec",
+    "galactic_ai_goal_state.cpp:Archive::item(Difficulty)": "13119290022a70d8",
+    "galactic_ai_goal_state.cpp:Archive::item(Engine::GlobalScalar)": "00b62aba63c89b2b",
+    "galactic_ai_goal_state.cpp:Archive::item(Goal)": "621193e6e330e0f5",
+    "galactic_ai_goal_state.cpp:Archive::item(History)": "bdfa8cf0c9c6c564",
+    "galactic_ai_goal_state.cpp:Archive::item(PendingAttach)": "a891ad44f1772a86",
+    "galactic_ai_goal_state.cpp:Archive::item(Plan)": "43099b07dbf1245b",
+    "galactic_ai_goal_state.cpp:Archive::item(PotentialPlan)": "42a872d8f1bded08",
+    "galactic_ai_goal_state.cpp:Archive::item(Real)": "b9eedc5aabadf8ca",
+    "galactic_ai_goal_state.cpp:Archive::item(Rect)": "b5958741d07d03bb",
+    "galactic_ai_goal_state.cpp:Archive::item(T)": "911e372f8a18fbb9",
+    "galactic_ai_goal_state.cpp:Archive::item(Target)": "e39f78994765b302",
+    "galactic_ai_goal_state.cpp:Archive::item(TaskForce)": "a4923cc2e804e0f5",
+    "galactic_ai_goal_state.cpp:Archive::item(TaskForce::Purchase)": "08574074f39ad160",
+    "galactic_ai_goal_state.cpp:Archive::item(TickCost)": "d71c57fa58c1d7fa",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::EventKey)": "9116e37617d9a475",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::Handle)": "f9e6f08fa126ec8a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::ScriptCommand)": "72fd32e29908cf6a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::ScriptEvent)": "8c14c9fb92376a7a",
+    "galactic_ai_goal_state.cpp:Archive::item(authoritative::Value)": "466b91234fead9f3",
+    "galactic_ai_goal_state.cpp:Archive::item(bool)": "c1eab3b681dbdac7",
+    "galactic_ai_goal_state.cpp:Archive::item(galactic_ai::Setting<T>)": "299f03984d8f839c",
+    "galactic_ai_goal_state.cpp:Archive::item(galactic_ai::TemplatePolicy)": "78050214e4a6f11a",
+    "galactic_ai_goal_state.cpp:Archive::item(math::Fixed)": "e03ec160daee8d45",
+    "galactic_ai_goal_state.cpp:Archive::item(math::Vec3)": "92d6519278302ccf",
+    "galactic_ai_goal_state.cpp:Archive::item(std::optional<T>)": "1fdf73e3b937eec6",
+    "galactic_ai_goal_state.cpp:Archive::item(std::string)": "24cdd3358270c49a",
+    "galactic_ai_goal_state.cpp:Archive::item(std::vector<T>)": "c6ff40e52c4c7d0f",
+    "galactic_ai_goal_state.cpp:Archive::map_records": "1ae3b7d19bd6ddf7",
+    "galactic_ai_goal_state.cpp:Archive::record": "572d218130deb83e",
+    "galactic_ai_goal_state.cpp:Archive::word": "d1790bea3ba96ce7",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::player": "856d4051eb2d7813",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::rows": "b01f6882ff391990",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::runtime": "b32b86b4abc5910c",
+    "galactic_ai_goal_state.cpp:GoalStateCodec::runtime_header": "1ab08d49d903f661",
+    "galactic_ai_goal_state.cpp:GoalStateContributor::encode": "f7c9c6d152b8720d",
+    "galactic_ai_goal_state.cpp:global_scalar_tail": "f5e87dc206b85ced"
+   },
+   "same_bytes": "the shared player writer saves the pending budget only for a switch side, which only a tactical setup names"
+  },
+  "campaign-ai-lifecycle": {
+   "versions": [
+    "campaign-ai-lifecycle",
+    "campaign-ai-lifecycle-domain"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_lifecycle_state.cpp",
+     "functions": [
+      "word",
+      "text",
+      "optional",
+      "settings",
+      "encoded"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lifecycle_state.cpp:encoded": "5b8b31d2cdd763ee",
+    "galactic_ai_lifecycle_state.cpp:optional": "851878ea3e8ccf0f",
+    "galactic_ai_lifecycle_state.cpp:settings": "d20c81a5f09d4ae1",
+    "galactic_ai_lifecycle_state.cpp:text": "d000d15cbfa186d7",
+    "galactic_ai_lifecycle_state.cpp:word": "ea6e1898105aed6f"
+   },
+   "same_bytes": "WGS-P04: the stood-down AI players are an optional tail, written only while a human holds an AI faction; a save without one keeps its bytes"
+  },
+  "campaign-ai-envelope": {
+   "versions": [
+    "campaign-ai-envelope"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_state.cpp",
+     "functions": [
+      "Writer::*",
+      "encode_native_state"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_state.cpp:Writer::amount": "02288683ef628fdc",
+    "galactic_ai_state.cpp:Writer::priority": "26a1a107e2b13580",
+    "galactic_ai_state.cpp:Writer::text": "f11dcd06f2bfbac6",
+    "galactic_ai_state.cpp:encode_native_state": "b8adbb4142411e91"
+   }
+  },
+  "campaign-ai-funding": {
+   "versions": [
+    "campaign-ai-funding"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_state.cpp",
+     "functions": [
+      "Writer::*",
+      "category",
+      "ledger",
+      "encode_funding_state"
+     ],
+     "except_types": [
+      "Reader"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_state.cpp:Writer::amount": "02288683ef628fdc",
+    "galactic_ai_state.cpp:Writer::priority": "26a1a107e2b13580",
+    "galactic_ai_state.cpp:Writer::text": "f11dcd06f2bfbac6",
+    "galactic_ai_state.cpp:category(const f::Category)": "af95d1f09f7e5780",
+    "galactic_ai_state.cpp:encode_funding_state": "c5bfe3464ca0c561",
+    "galactic_ai_state.cpp:ledger(const f::Ledger)": "cef9687c6802f056"
+   }
+  },
+  "campaign-ai-perception": {
+   "versions": [
+    "campaign-ai-perception"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_perception_state.cpp",
+     "functions": [
+      "Writer::*",
+      "encode_rows"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_perception_state.cpp:Writer::optional_player": "0f92142a77419129",
+    "galactic_ai_perception_state.cpp:Writer::text": "3526ddf49f75ab86",
+    "galactic_ai_perception_state.cpp:encode_rows": "350241f3aa91755d"
+   }
+  },
+  "campaign-ai-markup": {
+   "versions": [
+    "campaign-ai-markup",
+    "campaign-ai-perception"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_markup_state.cpp",
+     "functions": [
+      "Writer::*",
+      "encode_state"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_markup_state.cpp:Writer::hints": "771e0ba704cb4dc9",
+    "galactic_ai_markup_state.cpp:Writer::key": "64b502913e00f4de",
+    "galactic_ai_markup_state.cpp:Writer::text": "7ca3707ab35128c2",
+    "galactic_ai_markup_state.cpp:encode_state": "b45d9146a7354145"
+   }
+  },
+  "campaign-ai-usability": {
+   "versions": [
+    "campaign-ai-usability"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_usability.cpp",
+     "functions": [
+      "GalacticAiUsabilityProvider::capture"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_usability.cpp:GalacticAiUsabilityProvider::capture": "1bad63dc8c130f0e"
+   }
+  },
+  "campaign-ai-production": {
+   "versions": [
+    "campaign-ai-production"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_actions.cpp",
+     "functions": [
+      "word",
+      "write_purchase",
+      "write_movement",
+      "NativeActions::capture"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_actions.cpp:NativeActions::capture": "6b31180e10be8186",
+    "galactic_ai_actions.cpp:word": "8dc80b81004c48cc",
+    "galactic_ai_actions.cpp:write_movement": "dc374253a8943b92",
+    "galactic_ai_actions.cpp:write_purchase": "dc4ac283e011c669"
+   }
+  },
+  "campaign-ai-freestore": {
+   "versions": [
+    "campaign-ai-freestore",
+    "campaign-ai-production"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_freestore.cpp",
+     "functions": [
+      "store_word",
+      "encode_freestore_facts",
+      "QualifiedFreestore::encode"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_freestore.cpp:QualifiedFreestore::encode": "de7415714bfc8937",
+    "galactic_ai_freestore.cpp:encode_freestore_facts": "ef5733a2aecac470",
+    "galactic_ai_freestore.cpp:store_word": "7fc99a1fbcef281c"
+   }
+  },
+  "campaign-ai-execution": {
+   "versions": [
+    "campaign-ai-execution"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_execution_state.cpp",
+     "functions": [
+      "word",
+      "ExecutionStateContributor::capture"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_execution_state.cpp:ExecutionStateContributor::capture": "5ccaa4b6d1dc8eae",
+    "galactic_ai_execution_state.cpp:word": "5e8d53d05c41247e"
+   }
+  },
+  "campaign-ai-outbox": {
+   "versions": [
+    "campaign-ai-outbox"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/foc/galactic_ai_outbox_state.cpp",
+     "functions": [
+      "Writer::*",
+      "put_*",
+      "encode_outbox_state",
+      "encode_outbox_batch"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_outbox_state.cpp:Writer::blob": "63b9b0a7fe5667c9",
+    "galactic_ai_outbox_state.cpp:Writer::text": "97405d3cd0bc3886",
+    "galactic_ai_outbox_state.cpp:Writer::u16": "e6d9e9d46d3f8160",
+    "galactic_ai_outbox_state.cpp:Writer::u32": "2fc9ef9e4d6e2d3a",
+    "galactic_ai_outbox_state.cpp:Writer::u64": "57d39fe6333b2bfe",
+    "galactic_ai_outbox_state.cpp:Writer::u8": "d13005b1b50b59c0",
+    "galactic_ai_outbox_state.cpp:encode_outbox_batch": "ab4bf6049f74ea23",
+    "galactic_ai_outbox_state.cpp:encode_outbox_state": "d983924b77ba8ec8",
+    "galactic_ai_outbox_state.cpp:put_fleet_receipt": "8646f1fe192010b3",
+    "galactic_ai_outbox_state.cpp:put_production_request": "9493ce83b590f793",
+    "galactic_ai_outbox_state.cpp:put_record": "5c72fc8e789daa8b",
+    "galactic_ai_outbox_state.cpp:put_slices": "d3e5bb273f88f041",
+    "galactic_ai_outbox_state.cpp:put_value": "cbda033d0182c2bd"
+   }
+  },
+  "campaign-ai-inbox": {
+   "versions": [
+    "campaign-ai-inbox"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_lane_inbox.cpp",
+     "functions": [
+      "put",
+      "put_optional",
+      "encode_battle",
+      "encode_credit",
+      "encode_bill",
+      "GalacticAiLaneInbox::encode_with"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lane_inbox.cpp:GalacticAiLaneInbox::encode_with": "059839df95d313bd",
+    "galactic_ai_lane_inbox.cpp:encode_battle": "9b4043d90d15f56e",
+    "galactic_ai_lane_inbox.cpp:encode_bill": "1ad6b91e4b5c6f27",
+    "galactic_ai_lane_inbox.cpp:encode_credit": "aac17e83ee6e4151",
+    "galactic_ai_lane_inbox.cpp:put": "57d39fe6333b2bfe",
+    "galactic_ai_lane_inbox.cpp:put_optional": "1b29c4f7f0ccc765"
+   },
+   "same_bytes": "the writer moved into encode_with; the refusals held inside a window are written as the refusal entries they were, behind the queue"
+  },
+  "campaign-ai-billing": {
+   "versions": [
+    "campaign-ai-billing"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_lane_inbox.cpp",
+     "functions": [
+      "put_scalar",
+      "put_global_writes",
+      "encode_publication",
+      "GalacticAiBillingView::encode"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lane_inbox.cpp:GalacticAiBillingView::encode": "f2949ae32ad116ad",
+    "galactic_ai_lane_inbox.cpp:encode_publication": "432b73928e24ad71",
+    "galactic_ai_lane_inbox.cpp:put_global_writes": "c566c42541bf95e0",
+    "galactic_ai_lane_inbox.cpp:put_scalar": "faca011291c22aa0"
+   }
+  },
+  "campaign-ai-globals": {
+   "versions": [
+    "campaign-ai-globals"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_lane_inbox.cpp",
+     "functions": [
+      "put_scalar",
+      "GalacticStoryGlobals::encode"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lane_inbox.cpp:GalacticStoryGlobals::encode": "7b3bd10ae9dc5c2e",
+    "galactic_ai_lane_inbox.cpp:put_scalar": "faca011291c22aa0"
+   }
+  },
+  "campaign-ai-stage-losses": {
+   "versions": [
+    "campaign-ai-stage-losses",
+    "campaign-ai-stage-losses-window"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_lane_inbox.cpp",
+     "functions": [
+      "GalacticAiStageLosses::encode_with"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lane_inbox.cpp:GalacticAiStageLosses::encode_with": "de3cb7c4ff3c95b4"
+   }
+  },
+  "campaign-ai-finished-window": {
+   "versions": [
+    "campaign-ai-finished-window"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/galactic_ai_lane_inbox.cpp",
+     "functions": [
+      "encode_finished_window"
+     ]
+    }
+   ],
+   "fields": {
+    "galactic_ai_lane_inbox.cpp:encode_finished_window": "a8c1cc50a490b6ed"
+   }
+  },
+  "tactical-host": {
+   "versions": [
+    "tactical-host"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/skirmish.cpp",
+     "functions": [
+      "blob",
+      "text",
+      "script_value",
+      "encode_tactical_host"
+     ],
+     "except_types": [
+      "detail::Reader",
+      "int depth"
+     ]
+    }
+   ],
+   "fields": {
+    "skirmish.cpp:blob(std::span<const std::uint8_t>)": "c2669bfde2c4f24b",
+    "skirmish.cpp:encode_tactical_host": "17bd5c00e5319c3d",
+    "skirmish.cpp:script_value(int depth=)": "15135d9448dc112a",
+    "skirmish.cpp:text(const std::string)": "fd3c1e14642bb376"
+   }
+  },
+  "container": {
+   "versions": [
+    "container"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/checkpoint.cpp",
+     "functions": [
+      "write_identities",
+      "write_checkpoint"
+     ]
+    }
+   ],
+   "fields": {
+    "checkpoint.cpp:write_checkpoint": "fcab6df59522c63d",
+    "checkpoint.cpp:write_identities": "fe165c1a89ecbf56"
+   }
+  },
+  "seats": {
+   "versions": [
+    "seats"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/tactical.cpp",
+     "functions": [
+      "encode_seats"
+     ]
+    }
+   ],
+   "fields": {
+    "tactical.cpp:encode_seats": "8f3b7c3fdd977c8d"
+   }
+  },
+  "child-log": {
+   "versions": [
+    "child-log"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/tactical.cpp",
+     "functions": [
+      "encode_with_replay"
+     ]
+    }
+   ],
+   "fields": {
+    "tactical.cpp:encode_with_replay": "902d33632df23a93"
+   }
+  },
+  "battle-debug": {
+   "versions": [
+    "battle-debug"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/tactical.cpp",
+     "functions": [
+      "encode_battle_debug"
+     ]
+    }
+   ],
+   "fields": {
+    "tactical.cpp:encode_battle_debug": "18100c33460b2a18"
+   }
+  },
+  "child-state": {
+   "versions": [
+    "child-state",
+    "child-state-layout"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/tactical/session_state.cpp",
+     "functions": [
+      "TacticalSession::save_checkpoint_state"
+     ]
+    },
+    {
+     "file": "src/sim/tactical/checkpoint_archive_internal.hpp",
+     "functions": [
+      "Writer::value"
+     ]
+    },
+    {
+     "file": "src/sim/tactical/checkpoint_access_internal.hpp",
+     "functions": [
+      "Access::tree",
+      "Access::trees",
+      "Access::fog",
+      "Access::state",
+      "Fields<*"
+     ]
+    },
+    {
+     "file": "src/sim/tactical/checkpoint_fields_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    }
+   ],
+   "fields": {
+    "checkpoint_access_internal.hpp:Access::fog": "e7b8ef44f279f7ce",
+    "checkpoint_access_internal.hpp:Access::state": "34e1172d0c6731b1",
+    "checkpoint_access_internal.hpp:Access::tree": "ea8e3f3274f54836",
+    "checkpoint_access_internal.hpp:Access::trees": "a4f17ea16399044f",
+    "checkpoint_access_internal.hpp:Fields<Access::FogAnchor>::apply": "893c583b46a0d5ce",
+    "checkpoint_access_internal.hpp:Fields<Access::FogLocalReveal>::apply": "055ac189a889b8c0",
+    "checkpoint_access_internal.hpp:Fields<Access::TreeLink>::apply": "66d1f000c7a203b7",
+    "checkpoint_access_internal.hpp:Fields<Access::TreeNode>::apply": "963c77420f087fb8",
+    "checkpoint_access_internal.hpp:Fields<CommandKey>::apply": "2c9a5dc4c7c85a99",
+    "checkpoint_access_internal.hpp:Fields<PublishedVisibilityRow>::apply": "ac0579df19aa1ff2",
+    "checkpoint_access_internal.hpp:Fields<SlicedPathSearch::Checkpoint>::apply": "6d0c5de391fe7cd9",
+    "checkpoint_access_internal.hpp:Fields<detail::CullBox>::apply": "ae7a332e92523646",
+    "checkpoint_archive_internal.hpp:Writer::value(T)": "5aad80c0627a1074",
+    "checkpoint_fields_internal.hpp:Fields<AbilitySlot>::apply": "fe27dac1e3c69b52",
+    "checkpoint_fields_internal.hpp:Fields<AbilitySpawnState>::apply": "a37ccc5dcb0dc2ea",
+    "checkpoint_fields_internal.hpp:Fields<AbilityState>::apply": "e3eb41a78174e834",
+    "checkpoint_fields_internal.hpp:Fields<Access::CommandSource>::apply": "1c9c6d61bc8acae1",
+    "checkpoint_fields_internal.hpp:Fields<Access::ConcentrateEffect>::apply": "63fd384cf9633df6",
+    "checkpoint_fields_internal.hpp:Fields<Access::FreeGarrisonState>::apply": "fd92e54b6fc4d778",
+    "checkpoint_fields_internal.hpp:Fields<Access::LastingModifier>::apply": "578a484a0c0078a8",
+    "checkpoint_fields_internal.hpp:Fields<Access::PathInputs>::apply": "f9a3f9a766553cd8",
+    "checkpoint_fields_internal.hpp:Fields<Access::PendingBlastDamage>::apply": "31945a4d26c7b5b4",
+    "checkpoint_fields_internal.hpp:Fields<ArrivalState>::apply": "1e4ad8c9edb0b896",
+    "checkpoint_fields_internal.hpp:Fields<AttackerDamage>::apply": "89bc3498890c2537",
+    "checkpoint_fields_internal.hpp:Fields<BattleControllerPolicy>::apply": "cd12c68a0351f5c4",
+    "checkpoint_fields_internal.hpp:Fields<BattleEconomyCue>::apply": "eb874d7680e18bad",
+    "checkpoint_fields_internal.hpp:Fields<BattleLoss>::apply": "390232b569083ab6",
+    "checkpoint_fields_internal.hpp:Fields<BattleOutcome>::apply": "a35b905855122d23",
+    "checkpoint_fields_internal.hpp:Fields<BattleProduction>::apply": "3a5425a7e9c1cfd6",
+    "checkpoint_fields_internal.hpp:Fields<BeaconState>::apply": "0d2d9af5c78e3889",
+    "checkpoint_fields_internal.hpp:Fields<BlastProfile>::apply": "de2926896a2a3034",
+    "checkpoint_fields_internal.hpp:Fields<BuzzDroidState>::apply": "e334af7833885137",
+    "checkpoint_fields_internal.hpp:Fields<CarriedObject>::apply": "3edf08acc3eff233",
+    "checkpoint_fields_internal.hpp:Fields<ChargedBlastState>::apply": "065eec4715aed545",
+    "checkpoint_fields_internal.hpp:Fields<CombatCell>::apply": "975567db58ddc7d7",
+    "checkpoint_fields_internal.hpp:Fields<CombatModProfile>::apply": "a9f6288b6dceca6b",
+    "checkpoint_fields_internal.hpp:Fields<CombatState>::apply": "950abe4688037476",
+    "checkpoint_fields_internal.hpp:Fields<CompletedBuild>::apply": "4a03fa00e8afe8e6",
+    "checkpoint_fields_internal.hpp:Fields<ConstructionState>::apply": "def67bc3f0daa7cf",
+    "checkpoint_fields_internal.hpp:Fields<ControllerBinding>::apply": "9925d3f0718a9559",
+    "checkpoint_fields_internal.hpp:Fields<ControllerFaction>::apply": "2d37e1a73415ce38",
+    "checkpoint_fields_internal.hpp:Fields<CorruptSystemsState>::apply": "61a156cf06a62e89",
+    "checkpoint_fields_internal.hpp:Fields<CraftState>::apply": "ab27c48451966c77",
+    "checkpoint_fields_internal.hpp:Fields<DeathSpin>::apply": "088e4566bcef1ea3",
+    "checkpoint_fields_internal.hpp:Fields<DepartureControl>::apply": "0bbd77f3ab361279",
+    "checkpoint_fields_internal.hpp:Fields<DepartureState>::apply": "fa12f910921fc786",
+    "checkpoint_fields_internal.hpp:Fields<DeployPoseState>::apply": "9264867a28c991de",
+    "checkpoint_fields_internal.hpp:Fields<DurabilityProfile>::apply": "b71665d2d0ce50f5",
+    "checkpoint_fields_internal.hpp:Fields<DurabilityState>::apply": "c72255331a6636f1",
+    "checkpoint_fields_internal.hpp:Fields<FlightProfile>::apply": "c7aaabe97b58cc16",
+    "checkpoint_fields_internal.hpp:Fields<FlightState>::apply": "8108cd7fbd330baf",
+    "checkpoint_fields_internal.hpp:Fields<Footprint>::apply": "03b2dd4063ee8d9f",
+    "checkpoint_fields_internal.hpp:Fields<FreeGarrisonSetup>::apply": "cacc078b508c86df",
+    "checkpoint_fields_internal.hpp:Fields<HardpointProfile>::apply": "abc0bf0876390c9b",
+    "checkpoint_fields_internal.hpp:Fields<IncomeModifierState>::apply": "39c80b6a5eda3cb2",
+    "checkpoint_fields_internal.hpp:Fields<IonStunShot>::apply": "a6ef0ecfc871cb29",
+    "checkpoint_fields_internal.hpp:Fields<IonStunState>::apply": "ed0359fabb31b63b",
+    "checkpoint_fields_internal.hpp:Fields<ManualPlayerClock>::apply": "10c943206ba1e8cd",
+    "checkpoint_fields_internal.hpp:Fields<ManualWeaponState>::apply": "815a3e68682070a7",
+    "checkpoint_fields_internal.hpp:Fields<Mc30Script>::apply": "8badc2b10ec2516e",
+    "checkpoint_fields_internal.hpp:Fields<MotionProfile>::apply": "be6ee700cbf2b4ad",
+    "checkpoint_fields_internal.hpp:Fields<MotionState>::apply": "aaf8b07ef9c3c10d",
+    "checkpoint_fields_internal.hpp:Fields<MovePayload>::apply": "3583bcb4d706ef05",
+    "checkpoint_fields_internal.hpp:Fields<OpportunityState>::apply": "73899a41d2c9231b",
+    "checkpoint_fields_internal.hpp:Fields<Order>::apply": "1aacb97d0360ed03",
+    "checkpoint_fields_internal.hpp:Fields<PadState>::apply": "b793f989cf0eec76",
+    "checkpoint_fields_internal.hpp:Fields<PathNode>::apply": "75ea7fd1e790938b",
+    "checkpoint_fields_internal.hpp:Fields<PlayerEconomy>::apply": "95a72cb42dd92516",
+    "checkpoint_fields_internal.hpp:Fields<PlayerQuit>::apply": "7d7e1ad13cc72337",
+    "checkpoint_fields_internal.hpp:Fields<Projectile>::apply": "2adecf04950193f5",
+    "checkpoint_fields_internal.hpp:Fields<ProjectileProfileKey>::apply": "9d8f8aa15ae24b6a",
+    "checkpoint_fields_internal.hpp:Fields<QueueEntry>::apply": "c6e2657b5e5f1277",
+    "checkpoint_fields_internal.hpp:Fields<RespawnState>::apply": "e8b4011a24280bf8",
+    "checkpoint_fields_internal.hpp:Fields<RocketSegment>::apply": "c017c19b01ab4c3d",
+    "checkpoint_fields_internal.hpp:Fields<ScriptCreateObjectPayload>::apply": "b23ea1d80c14c7ae",
+    "checkpoint_fields_internal.hpp:Fields<ScriptViewState>::apply": "b788d86b8b375457",
+    "checkpoint_fields_internal.hpp:Fields<SelfDestructScript>::apply": "395fc99acb3b2887",
+    "checkpoint_fields_internal.hpp:Fields<SnapshotPlayer>::apply": "0ec2c3c0be580b0e",
+    "checkpoint_fields_internal.hpp:Fields<SpawnEntryState>::apply": "2dd399a0263d9f49",
+    "checkpoint_fields_internal.hpp:Fields<SpawnedShip>::apply": "e498311e41e2310a",
+    "checkpoint_fields_internal.hpp:Fields<SpawnerState>::apply": "67535e530d445f55",
+    "checkpoint_fields_internal.hpp:Fields<SpecialAbilitySlot>::apply": "7e5fae8b80e31c15",
+    "checkpoint_fields_internal.hpp:Fields<SpecialAbilityState>::apply": "0c1789f6862c96ac",
+    "checkpoint_fields_internal.hpp:Fields<SpecialActivationContext>::apply": "92320dd77729a888",
+    "checkpoint_fields_internal.hpp:Fields<SpecialWeaponState>::apply": "2d242416302083f5",
+    "checkpoint_fields_internal.hpp:Fields<Squadron>::apply": "547165cd5275674a",
+    "checkpoint_fields_internal.hpp:Fields<SquadronAttackPath>::apply": "802c853a021ce152",
+    "checkpoint_fields_internal.hpp:Fields<SquadronAttackRoute>::apply": "7c011c6916f74df4",
+    "checkpoint_fields_internal.hpp:Fields<SquadronFlight>::apply": "fc7fef5b715d8db2",
+    "checkpoint_fields_internal.hpp:Fields<SquadronFormationState>::apply": "28685f6f42c88dd9",
+    "checkpoint_fields_internal.hpp:Fields<SquadronGroupOrder>::apply": "c3497f13245a3bd6",
+    "checkpoint_fields_internal.hpp:Fields<SquadronLane>::apply": "02ca15788cc37b0b",
+    "checkpoint_fields_internal.hpp:Fields<SquadronPathTracker>::apply": "62d32e150ffeccec",
+    "checkpoint_fields_internal.hpp:Fields<SquadronReturnWait>::apply": "7e6cb9c1a69181c7",
+    "checkpoint_fields_internal.hpp:Fields<SquadronState>::apply": "a0c6188e0f6a2df7",
+    "checkpoint_fields_internal.hpp:Fields<StarbaseEntry>::apply": "cd63fa764e02eb00",
+    "checkpoint_fields_internal.hpp:Fields<StoryTeam>::apply": "2ae32695c6ff2b06",
+    "checkpoint_fields_internal.hpp:Fields<StoryWorld>::apply": "5364ab8d85281388",
+    "checkpoint_fields_internal.hpp:Fields<TacticalSession::ReinforcementSearch>::apply": "0ba55057b482a934",
+    "checkpoint_fields_internal.hpp:Fields<TacticalSession::ReinforcementSearchResult>::apply": "b9e9f4632ad229ff",
+    "checkpoint_fields_internal.hpp:Fields<TrackedLeaf>::apply": "5350f35714c7e7d1",
+    "checkpoint_fields_internal.hpp:Fields<TrackingLayerView>::apply": "12d344e26b419cd6",
+    "checkpoint_fields_internal.hpp:Fields<TswDeferredVictory>::apply": "291a892ca6085fb4",
+    "checkpoint_fields_internal.hpp:Fields<TswState>::apply": "76d57dd5bf70be35",
+    "checkpoint_fields_internal.hpp:Fields<TswWorld>::apply": "05ddfcddf451b6c0",
+    "checkpoint_fields_internal.hpp:Fields<UnitState>::apply": "32510021c7a812aa",
+    "checkpoint_fields_internal.hpp:Fields<WeakenRecipient>::apply": "0a4d5d074552e11c",
+    "checkpoint_fields_internal.hpp:Fields<WeaponState::TurretState>::apply": "2165930d932f0e5a",
+    "checkpoint_fields_internal.hpp:Fields<WeaponState>::apply": "0184a180a7c1d2b5",
+    "checkpoint_fields_internal.hpp:Fields<detail::BlastRecipient>::apply": "7f30f88f2b27c56d",
+    "checkpoint_fields_internal.hpp:Fields<math::Mat3x4>::apply": "bddaa325f96d78f5",
+    "checkpoint_fields_internal.hpp:Fields<math::Quat>::apply": "051d3411c8201ccb",
+    "checkpoint_fields_internal.hpp:Fields<math::Vec2>::apply": "7c1fa087d0039d87",
+    "checkpoint_fields_internal.hpp:Fields<math::Vec3>::apply": "0d0f68872e16ed94",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::Approach>::apply": "014b6d43dd3fca31",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::FormationWait>::apply": "3a182094cff2a6b0",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::LiveUnit>::apply": "17845c342199cba1",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::NebulaContact>::apply": "d072d2ecdafb11ea",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::PendingCreation>::apply": "c9e4be37b94a1d7e",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::PlacementCache>::apply": "47937b2191b07d2c",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::PopulationShare>::apply": "903b47c6491e0789",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::PositionHistory>::apply": "70c0bab6401e0a07",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::RespawnBatch>::apply": "8a80ba8bbc7d465b",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::Sighting>::apply": "b960b956f5e4ef60",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::Waypoint>::apply": "5b8fe7324fac24d0",
+    "checkpoint_fields_internal.hpp:Fields<session_detail::WaypointRoute>::apply": "bc38b0a8a40f8831",
+    "session_state.cpp:TacticalSession::save_checkpoint_state": "8ca9c72ca2c0890d"
+   },
+   "same_bytes": "TL-29, WPJ-08 and FC-78: the reveal disable counter, the projectile acceleration and the jamming stamps are written only under their own layout bits (+65536, +32768, +131072); WBR-04: the lasting modifiers are written only for content with a reversed battlefield modifier, which has its own identity; the collection tree's links keep their count and (ID, link) rows"
+  },
+  "retreat": {
+   "versions": [
+    "retreat",
+    "child-state"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/tactical/retreat.cpp",
+     "functions": [
+      "encode_retreat_state"
+     ]
+    }
+   ],
+   "fields": {
+    "retreat.cpp:encode_retreat_state": "dc0f94dfe086d5af"
+   }
+  },
+  "land-state": {
+   "versions": [
+    "land-state"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/tactical/session_land_checkpoint.cpp",
+     "functions": [
+      "encode_rows",
+      "append_parts",
+      "TacticalSession::Impl::encode_land_partition",
+      "TacticalSession::Impl::land_bytes"
+     ]
+    },
+    {
+     "file": "src/sim/tactical/land_checkpoint_fields_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    }
+   ],
+   "fields": {
+    "land_checkpoint_fields_internal.hpp:Fields<LandContact>::apply": "d019c12ed839b07f",
+    "land_checkpoint_fields_internal.hpp:Fields<LandContactSettings>::apply": "35901bea42df3a7e",
+    "land_checkpoint_fields_internal.hpp:Fields<LandFormationOrder>::apply": "911a337aa41f66a7",
+    "land_checkpoint_fields_internal.hpp:Fields<LandFormationSlot>::apply": "7e4d00cacbe023ef",
+    "land_checkpoint_fields_internal.hpp:Fields<LandLocomotionProfile>::apply": "3052ce95bd701964",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMotionGates>::apply": "7d45308f165b9625",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMovement::Checkpoint>::apply": "4d5080fd61c8d179",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMovement::DetachedSquad>::apply": "78b6d2f4d39e9da4",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMovingMember>::apply": "b931fc0de1f82ef6",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMovingMember>::stride": "fea1501a5cb818dc",
+    "land_checkpoint_fields_internal.hpp:Fields<LandMovingSquad>::apply": "58626b8f8fe64583",
+    "land_checkpoint_fields_internal.hpp:Fields<LandOccupancy::Checkpoint>::apply": "4135e5eb71bcf083",
+    "land_checkpoint_fields_internal.hpp:Fields<LandOccupation>::apply": "fd56cdb3e535a949",
+    "land_checkpoint_fields_internal.hpp:Fields<LandPath>::apply": "64e655c5851c28c0",
+    "land_checkpoint_fields_internal.hpp:Fields<LandPathRequest>::apply": "afba65d6cebd571e",
+    "land_checkpoint_fields_internal.hpp:Fields<LandPathStats>::apply": "ef119842d0c4e33f",
+    "land_checkpoint_fields_internal.hpp:Fields<LandPivotStep>::apply": "2d7b4de1b3fd2961",
+    "land_checkpoint_fields_internal.hpp:Fields<LandSearch::Checkpoint>::apply": "867505f6c0c0b251",
+    "land_checkpoint_fields_internal.hpp:Fields<LandSearch::Entry>::apply": "c61c7c501670759a",
+    "land_checkpoint_fields_internal.hpp:Fields<LandSearch::Node>::apply": "82b74fd8082525ee",
+    "land_checkpoint_fields_internal.hpp:Fields<LandTroopDrop>::apply": "577bf8bf92cc6f04",
+    "land_checkpoint_fields_internal.hpp:Fields<LandWalkerMotion>::apply": "5ce3cbafcdff4fac",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandAbilityMotion>::apply": "dc53d8eeae1aff58",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandAreaAttack>::apply": "3afb6e782d8bfcce",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBurning>::apply": "000c59b9eda5c1f6",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCable>::apply": "dea6586d740b8aba",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCharge>::apply": "ac84935172070952",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCombatState>::apply": "f94eec4a95b7e7a4",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandConfusion>::apply": "c022de05320e74e5",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandConversion>::apply": "cf12af971da4c8a5",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDeployment>::apply": "1f831e84f14d2f78",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDominationHold>::apply": "3a0178141b7138d1",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDrain>::apply": "92354360da5f9a1f",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDuel>::apply": "e6fedb6b96de604a",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandEarthquake>::apply": "8fcd4949e4e3b33a",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandGarrisonEntry>::apply": "d1b590c32f979c18",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandHack>::apply": "24ee71cf9f34fdea",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandInfected>::apply": "c63202d8e8ef7d53",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandLanding>::apply": "7f5ae6ee4e778e2a",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandMelee>::apply": "679b2768c58c63cf",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandSpawnClock>::apply": "3173520f1918fe44",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandStunBlast>::apply": "221fa8fa4414e23a",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandStunWave>::apply": "221fa8fa4414e23a",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandStunned>::apply": "3cd0f30d811a791f",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandSummon>::apply": "338ab8d935a3c8ae",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandTelekinesis>::apply": "1731072a59cde43e",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandThrow>::apply": "ac00350e28b9084b",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandVehicleTheft>::apply": "9aeb6ae2cd2d70c3",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandWalkingFormation>::apply": "35dae8f7c2b91e4d",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandWalkingMember>::apply": "4a16fb23dcf79475",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandWhirlwind>::apply": "21aae2b6a001793f",
+    "land_checkpoint_fields_internal.hpp:Fields<units::LandCompanyMember>::apply": "cddf7e0593144c22",
+    "session_land_checkpoint.cpp:TacticalSession::Impl::encode_land_partition": "e35b559bb2686272",
+    "session_land_checkpoint.cpp:TacticalSession::Impl::land_bytes": "073c428c541a2bc3",
+    "session_land_checkpoint.cpp:append_parts": "a7405004dc5dbd7e",
+    "session_land_checkpoint.cpp:encode_rows": "8a8c5d63e99ff2a2"
+   }
+  },
+  "campaign-owner": {
+   "versions": [
+    "galaxy",
+    "campaign-owner"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/session.cpp",
+     "functions": [
+      "checkpoint_owner",
+      "GalacticSession::save_checkpoint_state"
+     ]
+    },
+    {
+     "file": "src/campaign/game_session_lifecycle.cpp",
+     "functions": [
+      "checkpoint_game_owner",
+      "GameSession::save_checkpoint_state"
+     ]
+    },
+    {
+     "file": "src/campaign/checkpoint_owner_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    },
+    {
+     "file": "src/campaign/checkpoint_fields_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    },
+    {
+     "file": "src/sim/galactic/checkpoint_archive_internal.hpp",
+     "functions": [
+      "Writer::value"
+     ]
+    },
+    {
+     "file": "src/sim/galactic/checkpoint_fields_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    },
+    {
+     "file": "src/sim/galactic/checkpoint_commands_internal.hpp",
+     "functions": [
+      "Fields<*"
+     ]
+    }
+   ],
+   "fields": {
+    "checkpoint_archive_internal.hpp:Writer::value(T)": "bb7fb041acdeb7c6",
+    "checkpoint_commands_internal.hpp:Fields<GameCommand>::apply": "d3383841ae7d6231",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::Arbitration>::apply": "4a211e7a7c7e0294",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveAllocation>::apply": "d07cce691fad0a66",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveCategory>::apply": "1bdc0321fe214502",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveCombatant>::apply": "43c9131be6ee2103",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveFleet>::apply": "609faae3df31ece3",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveLearning>::apply": "218dffb115025468",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveObject>::apply": "c98c6f2f6a327ecd",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolvePlanet>::apply": "544e8fc3a40ca1f7",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveProgress::Combatant>::apply": "6da26cddc82bff65",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveProgress::SideRoster>::apply": "c7383026af88ab59",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveProgress>::apply": "3b2e384b9a22e8b5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveRoster>::apply": "a22d03b6da2159cd",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveRoundOutcome>::apply": "ee1d11024d11d892",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveRoundState>::apply": "0d5ead20a309c2b9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSide>::apply": "b40e82ec87b8aa18",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSideStrength>::apply": "730bd64156df6a21",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSides>::apply": "cd739e2cf8bf6c82",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveStrength>::apply": "3c8c456ca1d8408c",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveTech>::apply": "277e66a62290a874",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::BattleSeat>::apply": "8ce9ef62172e7c47",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::ConflictForce>::apply": "724d3198825fe271",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::ConflictRecord>::apply": "95dca71ae258fa9a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::GameSession::StoryBattleRequest>::apply": "69bb036514bc4332",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::HistoryBase>::apply": "e93099f492c00a1f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::HistoryBoundary>::apply": "36e8a9c2a26a965f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::PendingLandMission>::apply": "a57d507250ef591d",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::RecordedAdmission>::apply": "6a97a6c3a4db7c65",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::RecordedConflict>::apply": "f2b46581c6d1faa9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::ReturnedUpgrade>::apply": "0f52ce06447525dc",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::SeatId>::apply": "ef7648b8b83f9466",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::AbilityActorState>::apply": "03e0cf58f9aedb54",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::AbilityPreparation>::apply": "c96fc27c349cf7c5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::AbilityResult>::apply": "bc3f9fc200f5e037",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ActorAbilityState>::apply": "3d30c3aa65150271",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::BattleJoin>::apply": "53eb529098c42c3b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::BattleReady>::apply": "fa9bcc4c2a665704",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::BattleRoleChoice>::apply": "2f4569871e15f0c0",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::BlackMarketBuyer>::apply": "f8e26ddee2181adf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::BlackMarketMenu>::apply": "fe4eb817c6f0a32f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CampaignEventFrames>::apply": "cec14abcac67eb70",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CampaignScoreLedger::BuildKey>::apply": "63f98f001b885780",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CampaignScoreLedger::ChangeKey>::apply": "01e7f6a46b5e3f66",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CampaignScoreLedger::DeathKey>::apply": "132472dfc62390c7",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CampaignScoreLedger>::apply": "6aec083d2ee8b0a6",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CapturedPlanetType>::apply": "af1da05a9dfd29f2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CarriedConflict>::apply": "de2ae5d3c0f656e2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CensusObject>::apply": "f9fc3b5d869821d9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CommandOrderKey>::apply": "01fbfaa8c293b7a9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlAbility>::apply": "f30f8d66764cdfaf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlAbilitySource>::apply": "0771137fb10fa9bf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlAbilityType>::apply": "3f6f2b4ce1465d1c",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlAlignmentModifier>::apply": "b0cab86789a597ea",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlBase>::apply": "57efb75d4d63d347",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlCap>::apply": "891a2d1a1e408bfc",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlPlanet>::apply": "ebebea32301d1005",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlPlayer>::apply": "6f503f80a5e161d0",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlRelation>::apply": "2fe43532210a31c4",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlRoute>::apply": "a89f1b56ed34a7a2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlTransitionModifier>::apply": "f6484fa7d88417a0",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ControlType>::apply": "c0920372e3d6907a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CorruptionEconomyPlanet>::apply": "aa2ed10353768159",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CorruptionEconomyPlayer>::apply": "9a37d12e55f5e0c6",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CorruptionUsage>::apply": "1589b75863aa8c38",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::CreditHaltAbility>::apply": "14aedf91ced7de61",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::DetachedUnit>::apply": "202eb99269b82818",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomicMining>::apply": "0f62b2506062959f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomicPlanet>::apply": "5cbe01789e46373e",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomicReduction>::apply": "331c7b43390c0aae",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomicSource>::apply": "79291d1ca8528e84",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomicType>::apply": "e8decba42e78294c",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::EconomyCorruptionState>::apply": "e49b0b6e8f3810af",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::FactionController>::apply": "1fd1d0c4bf435c60",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::Fleet>::apply": "b06fb72a5e622ccb",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::FleetMember>::apply": "2baa9f1f5f63b0dd",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::FleetMotion>::apply": "d005791881268770",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::FleetProductionBlocker>::apply": "50c879eec7b81fd8",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::FleetTransit>::apply": "b0231e5d331eeacd",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticAbilityState>::apply": "36ec2e2dc64f75d8",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticClock>::apply": "a3689cc22463a167",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticEvent>::apply": "f4934228ee075a88",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticPlayerEconomy>::apply": "620ec407c21c5107",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticSession::NativeActorChange>::apply": "1ee3b280b7a04947",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GalacticVictoryCondition>::apply": "e71517ebbbd429e5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GamblingIncomeAbility>::apply": "357a16a4b23e9f94",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GamblingIncomeState>::apply": "8ff134e7f99dd33b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GroundCapabilityType>::apply": "81a8943fd7a7a168",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::GroundLayoutEntry>::apply": "38ddf4924aef5c1f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::HistorySample>::apply": "73597d2716b03cc3",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::HistoryValue>::apply": "14fd02c1a8cb8378",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeBlocker>::apply": "05c0312d799554d5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeModifierIdentity>::apply": "3ad652c5ec472c7f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeSetup::OfferBasis>::apply": "675faab58f49846d",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeSetup>::apply": "35917bfa3e08bb12",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeState>::apply": "e9e3b1e6acaddbdc",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IncomeWithdrawal>::apply": "a6d61e45c0c6782a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::IntelligenceSource>::apply": "50f187ef6bfb23b4",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::LiveCorruptionMission>::apply": "22257ac7649d8b39",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::LiveCorruptionTransition>::apply": "77c656c60dc0328b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementAccess>::apply": "79c5298d430ec0a5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementContents>::apply": "8126c0988d8c07c5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementPlanet>::apply": "f7cd09a1e75f36ce",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementPlayer>::apply": "d2ae6f051cdbded2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementSetup>::apply": "2e1b0077915d3865",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::MovementType>::apply": "78ac41eaa44271af",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NativeEffect>::apply": "85755e185c1d31c6",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NativeInvasion>::apply": "75d62636d5337cf2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NestedCreationRelation>::apply": "febf9b7305522917",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NestedCreationSetup>::apply": "98d8145ab6acfbaf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NestedCreationType>::apply": "7ddcb0a004e4622a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::NeutralizationHistory>::apply": "2b6851b581d78b66",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverLandedTransport>::apply": "0e8ffe1032a81b57",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverPlanet>::apply": "e69513a1591e3739",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverPlayer>::apply": "5ddc26a00ff4ba9f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverRecord>::apply": "dec137f45c00349e",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverSetup>::apply": "eb27e28779df322b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ObserverType>::apply": "8b301f2e9e5105ce",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::Planet>::apply": "61466f5cb02acbd3",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetAbilityEntitlements>::apply": "9f53c8578353aa3e",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetAccess>::apply": "368facb1bdf379f1",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetAccessState>::apply": "59a6c37449f31409",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetControl>::apply": "73a516c586d9ac5a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetEventFrames>::apply": "0f7bae50d771a195",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetIncomeAbility>::apply": "d18ecd519143bd5d",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetProduction>::apply": "23ada9dbe7a12a82",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlanetSpy>::apply": "0aeff30cc7477fdf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlayerConflictFrames>::apply": "2b92606aaeb90b6a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PlayerEconomySetup>::apply": "841f1c4ab213f0f3",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PoliticalControlEffect>::apply": "6b20bfec49364cb5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PoliticalControlSetup>::apply": "580fa18f8a9cf4fa",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PopulationTotal>::apply": "2fe6e4bbb6c934fa",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PreparedCorruption>::apply": "3eb48d68cdccf12b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PreparedTarget>::apply": "12ff25ba36250bbe",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::PreparedTheft>::apply": "07968d580a982a09",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionCount>::apply": "a5f6e18e3673c34d",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionEntry>::apply": "1aa465819c9c369b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionObject>::apply": "d805636884a18bfe",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionOffer>::apply": "22cf784ac6c36f36",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionPlayer>::apply": "e286569fe66cf083",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::ProductionSetup>::apply": "2054d4eba44bf372",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::RaidRules>::apply": "e7e91ff35ec449b7",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::RaidSetup>::apply": "746c480b0bec0ecc",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::RaidType>::apply": "0aa2fc6bd25daf86",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::Route>::apply": "e653ffbf6608cebd",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::SabotageHistory>::apply": "617305dd6a3bb072",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::Seat>::apply": "38c6f92b822054a9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::SeatControlSetup>::apply": "dfa2919c24a41a6a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::SeatControlState>::apply": "c2bd9e6ba5eb1389",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::SurfaceForce>::apply": "3870c7e085f3dce1",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::TacticalBuiltStructure>::apply": "a2677d42d8747a07",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::TeamLead>::apply": "cc394068d229eeb9",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::TechnologyPriceModifier>::apply": "b9b7664fa23780d6",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::TechnologyType>::apply": "b5fcb749283ce883",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryContext>::apply": "64d206fa4d95d2a0",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryLeader>::apply": "e4d1b622ef66b606",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryParameters>::apply": "11ec15f5a264ab78",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryPlanet>::apply": "9299f9f94d86ba01",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryPlayer>::apply": "65578ed0d3bf6b5b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryState>::apply": "cc6ce4fd56cb290b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryTest>::apply": "f03e842a441c0067",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::VictoryType>::apply": "5c71d729b86fb3ea",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::corruption_fixture::MarketItem>::apply": "d7f3ff77b6684867",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::corruption_fixture::Offer>::apply": "bd2b13455b3e54d2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::corruption_fixture::Siphon>::apply": "53555c95de8095cf",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::corruption_fixture::Transition>::apply": "5aeea85b710df0a5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::AbilityTypeLock>::apply": "6c43db5e75254301",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::AiFlag>::apply": "2550315c68ff5995",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::BattlePlot>::apply": "189fc9aaef8e1c36",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::EventCounter>::apply": "83a8702db11ab12e",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::EventEdit>::apply": "57276e25dff2945a",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::EventState>::apply": "d983015318f85526",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Goal>::apply": "747fef888c279409",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::GoalsState>::apply": "1056f55ab11c0720",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Objective>::apply": "ecb31a0e1228edf5",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::OwnerGoals>::apply": "84fce2405ff23614",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::ReinforcementBlock>::apply": "3a9de54767ca5527",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::ScriptCall>::apply": "3b7a74823b72ce0b",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::SpeechLine>::apply": "6fa89730bdc1ae70",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::SpeechQueue>::apply": "9e09b442cc92599c",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::State>::apply": "c5bff60c623c7299",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::SubPlotState>::apply": "7d54780a0b55582f",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Triggered>::apply": "1104ad6375c35d46",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Waiting::Place>::apply": "d32aa03796217656",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Waiting::Turn>::apply": "c8c93c0666bae59d",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Waiting>::apply": "9748f2245ade530c",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::sim::math::Vec3>::apply": "0d0f68872e16ed94",
+    "checkpoint_owner_internal.hpp:Fields<ChildOwner>::apply": "04b80f78a4c87bf2",
+    "checkpoint_owner_internal.hpp:Fields<campaign::ModeId>::apply": "f80626d45ed04fb0",
+    "checkpoint_owner_internal.hpp:Fields<campaign::ModeTimelineSnapshot>::apply": "313748a22beffba2",
+    "checkpoint_owner_internal.hpp:Fields<campaign::PendingBattleInput>::apply": "4feef630e776d054",
+    "checkpoint_owner_internal.hpp:Fields<campaign::StoryReinforcementObject>::apply": "cee199da52f9e642",
+    "checkpoint_owner_internal.hpp:Fields<script::authoritative::Handle>::apply": "187aa1595b8eca21",
+    "checkpoint_owner_internal.hpp:Fields<script::authoritative::ScriptCommand>::apply": "569fa804fb90b44b",
+    "checkpoint_owner_internal.hpp:Fields<script::authoritative::TacticalScriptSave>::apply": "19d6e86b0f1710df",
+    "checkpoint_owner_internal.hpp:Fields<script::authoritative::Value>::apply": "f1a08e17738453f1",
+    "checkpoint_owner_internal.hpp:Fields<script::numeric::LuaNumber>::apply": "bd7196d142582108",
+    "checkpoint_owner_internal.hpp:Fields<tactical::TacticalReplay>::apply": "5a2f4c7a3c0cced2",
+    "checkpoint_owner_internal.hpp:Fields<tactical::TacticalSetup>::apply": "da43f2e5e01a8c1a",
+    "game_session_lifecycle.cpp:GameSession::save_checkpoint_state": "c956d3d23a8b6d30",
+    "game_session_lifecycle.cpp:checkpoint_game_owner": "83d2cbb9d4af71c2",
+    "session.cpp:GalacticSession::save_checkpoint_state": "ef167d40b22c67e7",
+    "session.cpp:checkpoint_owner": "083824c2670b2f54"
+   }
+  },
+  "story-battle": {
+   "versions": [
+    "story-battle",
+    "galaxy"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/story_battle.cpp",
+     "functions": [
+      "StoryBattleEngine::save_native"
+     ]
+    }
+   ],
+   "fields": {
+    "story_battle.cpp:StoryBattleEngine::save_native": "69e1da101999b5ed"
+   }
+  },
+  "campaign-sections": {
+   "versions": [
+    "galaxy",
+    "debug-console"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/game.cpp",
+     "functions": [
+      "blob",
+      "text",
+      "script_value",
+      "encode_scripts",
+      "encode_conflict",
+      "encode_conflicts_section",
+      "encode_result",
+      "capture"
+     ],
+     "except_types": [
+      "detail::Reader",
+      "int depth"
+     ]
+    }
+   ],
+   "fields": {
+    "game.cpp:blob(std::span<const std::uint8_t>)": "c2669bfde2c4f24b",
+    "game.cpp:capture": "e816276a6dc82e9d",
+    "game.cpp:encode_conflict": "ca9c4dc983d42902",
+    "game.cpp:encode_conflicts_section": "7ddf250651efbf29",
+    "game.cpp:encode_result": "2773e93c1e0d6787",
+    "game.cpp:encode_scripts": "ff828dbb7a3d9a76",
+    "game.cpp:script_value(int depth=)": "15135d9448dc112a",
+    "game.cpp:text(const std::string)": "fd3c1e14642bb376"
+   }
+  },
+  "multiplayer-resume": {
+   "versions": [
+    "multiplayer-resume"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/game.cpp",
+     "functions": [
+      "resume_section"
+     ]
+    }
+   ],
+   "fields": {
+    "game.cpp:resume_section": "309c964f97c7dd5c"
+   }
+  },
+  "campaign-battle-host": {
+   "versions": [
+    "campaign-battle-host",
+    "galaxy"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/game.cpp",
+     "functions": [
+      "encode_child_host"
+     ]
+    }
+   ],
+   "fields": {
+    "game.cpp:encode_child_host": "49476876b59d4ff4"
+   }
+  },
+  "tactical-return": {
+   "versions": [
+    "tactical-return",
+    "galaxy"
+   ],
+   "encoders": [
+    {
+     "file": "src/campaign/tactical_return.cpp",
+     "functions": [
+      "put",
+      "encode_tactical_return_state"
+     ]
+    }
+   ],
+   "fields": {
+    "tactical_return.cpp:encode_tactical_return_state": "b3139e2714ec4e3c",
+    "tactical_return.cpp:put": "8331d5d32dd59c70"
+   }
+  },
+  "hero-returns": {
+   "versions": [
+    "hero-returns",
+    "galaxy"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/hero_return.cpp",
+     "functions": [
+      "put",
+      "encode_hero_returns"
+     ]
+    }
+   ],
+   "fields": {
+    "hero_return.cpp:encode_hero_returns": "04e7e6483506a87e",
+    "hero_return.cpp:put": "8331d5d32dd59c70"
+   }
+  },
+  "campaign-world": {
+   "versions": [
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/encoding.cpp",
+     "functions": [
+      "put_*",
+      "encode_*"
+     ],
+     "except": [
+      "encode_event"
+     ]
+    }
+   ],
+   "fields": {
+    "encoding.cpp:encode_fiscal": "4c69433b820283e3",
+    "encoding.cpp:encode_fleet": "0524c23cd5e83ddc",
+    "encoding.cpp:encode_fleet_control": "b2c8def0d5267c1d",
+    "encoding.cpp:encode_movement": "cec6c294dafb5dbc",
+    "encoding.cpp:encode_planet": "8cc54d3055df0217",
+    "encoding.cpp:encode_planet_access": "0ba1fdd4646715e6",
+    "encoding.cpp:encode_player_economy": "6d6c918b8c80b102",
+    "encoding.cpp:encode_players": "1b700daf1cbae016",
+    "encoding.cpp:encode_route": "b3c3dd06ecac167f",
+    "encoding.cpp:encode_seat_control": "3a33550700a1f880",
+    "encoding.cpp:encode_seat_control_state": "0b45df129dd0e7a9",
+    "encoding.cpp:put_bytes": "7fb6d29942e6d946",
+    "encoding.cpp:put_i64": "38a29341e7ff53d9",
+    "encoding.cpp:put_u16": "8aa18f33b1485a5b",
+    "encoding.cpp:put_u32": "183548f3794d43b5",
+    "encoding.cpp:put_u64": "28fb53ddf8a82144",
+    "encoding.cpp:put_u8": "d13005b1b50b59c0"
+   }
+  },
+  "campaign-production": {
+   "versions": [
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/production_encoding.cpp",
+     "functions": [
+      "encode_actor_ability",
+      "encode_row",
+      "rows",
+      "encode_planet_inputs",
+      "encode_production_rows",
+      "encode_population",
+      "encode_production_impl",
+      "encode_offer_pool"
+     ]
+    }
+   ],
+   "fields": {
+    "production_encoding.cpp:encode_actor_ability": "a252391dc468a89d",
+    "production_encoding.cpp:encode_offer_pool": "4cf9742b33fa3a99",
+    "production_encoding.cpp:encode_planet_inputs": "8c0804d88f5b4992",
+    "production_encoding.cpp:encode_population": "7d3d5cabfa124f1d",
+    "production_encoding.cpp:encode_production_impl": "999f7f06f92fda13",
+    "production_encoding.cpp:encode_production_rows": "40e1ddf6ba16cb2b",
+    "production_encoding.cpp:encode_row(const FleetProductionBlocker)": "b7f19643b51ba619",
+    "production_encoding.cpp:encode_row(const PlanetProduction)": "be9a1f6130a02c4c",
+    "production_encoding.cpp:encode_row(const ProductionCount)": "ada607051d217800",
+    "production_encoding.cpp:encode_row(const ProductionEntry)": "242a69abab5df197",
+    "production_encoding.cpp:encode_row(const ProductionObject)": "db15313f069fbbcf",
+    "production_encoding.cpp:encode_row(const ProductionOffer)": "78a38514ab5d201a",
+    "production_encoding.cpp:encode_row(const ProductionPlayer)": "96ef487742ace5af",
+    "production_encoding.cpp:rows(const std::vector<T>)": "2d98b95578cec076"
+   }
+  },
+  "population-census": {
+   "versions": [
+    "population-census",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/production_encoding.cpp",
+     "functions": [
+      "encode_census"
+     ]
+    }
+   ],
+   "fields": {
+    "production_encoding.cpp:encode_census(const PopulationCensus)": "c65ae2605c91061c",
+    "production_encoding.cpp:encode_census(const std::span<const CensusObject*const>)": "dd5033dfcbe8817f"
+   }
+  },
+  "income": {
+   "versions": [
+    "income",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/income_encoding.cpp",
+     "functions": [
+      "encode_income",
+      "encode_income_state"
+     ]
+    }
+   ],
+   "fields": {
+    "income_encoding.cpp:encode_income": "13f30084d1c121d7",
+    "income_encoding.cpp:encode_income_state": "60605bd9df08cd7f"
+   }
+  },
+  "victory": {
+   "versions": [
+    "victory",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/victory.cpp",
+     "functions": [
+      "encode_victory"
+     ]
+    }
+   ],
+   "fields": {
+    "victory.cpp:encode_victory": "f380aa2f11880e3b"
+   }
+  },
+  "economy-corruption": {
+   "versions": [
+    "economy-corruption",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/economy_corruption_encoding.cpp",
+     "functions": [
+      "numbers",
+      "encode_economy_corruption"
+     ],
+     "except_types": [
+      "Reader"
+     ]
+    }
+   ],
+   "fields": {
+    "economy_corruption_encoding.cpp:encode_economy_corruption": "6fa1c2f8377afe40",
+    "economy_corruption_encoding.cpp:numbers(std::span<const math::Fixed>)": "9ddbc7f62705eed1"
+   }
+  },
+  "observer-setup": {
+   "versions": [
+    "observer-setup",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/observer_encoding.cpp",
+     "functions": [
+      "encode",
+      "encode_observer"
+     ]
+    }
+   ],
+   "fields": {
+    "observer_encoding.cpp:encode": "76464190cbe20042",
+    "observer_encoding.cpp:encode_observer": "15169b74efcdbd41"
+   }
+  },
+  "ability-setup": {
+   "versions": [
+    "ability-setup",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/ability_host_encoding.cpp",
+     "functions": [
+      "encode_prepared_ability",
+      "encode_ability_setup",
+      "text_value",
+      "identities",
+      "corruption_choice",
+      "curve",
+      "target",
+      "theft"
+     ]
+    }
+   ],
+   "fields": {
+    "ability_host_encoding.cpp:corruption_choice(const CorruptionChoice)": "6ea466643b91ac02",
+    "ability_host_encoding.cpp:curve(const std::vector<AbilityCurvePoint>)": "45ef5855208d30d1",
+    "ability_host_encoding.cpp:encode_ability_setup": "34e5ceceb4e59b78",
+    "ability_host_encoding.cpp:encode_prepared_ability": "bf555291bc729528",
+    "ability_host_encoding.cpp:identities(const std::vector<TypeId>)": "978d896164a3bbc2",
+    "ability_host_encoding.cpp:target": "d0d0c42ebebadbf5",
+    "ability_host_encoding.cpp:text_value(const std::string)": "74f5dc48dbf3d515",
+    "ability_host_encoding.cpp:theft": "6d3c4f28be3622ce"
+   }
+  },
+  "ability-state": {
+   "versions": [
+    "ability-state",
+    "galaxy",
+    "galaxy-state-encoding"
+   ],
+   "encoders": [
+    {
+     "file": "src/sim/galactic/ability_host_encoding.cpp",
+     "functions": [
+      "encode_ability_state"
+     ]
+    }
+   ],
+   "fields": {
+    "ability_host_encoding.cpp:encode_ability_state": "137c39864d876618"
+   }
+  },
+  "mod-description": {
+   "versions": [
+    "mod-description",
+    "mod-list"
+   ],
+   "encoders": [
+    {
+     "file": "src/mods/save_description.cpp",
+     "functions": [
+      "put_u32",
+      "put_string",
+      "encode_description"
+     ]
+    }
+   ],
+   "fields": {
+    "save_description.cpp:encode_description": "172f515526ceb00a",
+    "save_description.cpp:put_string": "018539a077e4178d",
+    "save_description.cpp:put_u32": "cdd9da6edf0f2224"
+   }
+  },
+  "lua-scheduler": {
+   "versions": [
+    "lua-battle",
+    "lua-campaign",
+    "lua-query"
+   ],
+   "encoders": [
+    {
+     "file": "src/script/authoritative/persistence.cpp",
+     "functions": [
+      "write_*",
+      "ScriptScheduler::save_with"
+     ]
+    },
+    {
+     "file": "src/script/sflua/sflua_persist_encode.cpp",
+     "functions": [
+      "GraphSaver::*"
+     ]
+    }
+   ],
+   "fields": {
+    "persistence.cpp:ScriptScheduler::save_with": "b017b62e3360c0ec",
+    "persistence.cpp:write_bindings": "a04e51d16aa1669d",
+    "persistence.cpp:write_config": "f18340383fd35c7c",
+    "persistence.cpp:write_event": "beb629030f200fcf",
+    "persistence.cpp:write_identity": "3d974f321d9a0697",
+    "persistence.cpp:write_instance": "e0b1fa85fca5589a",
+    "persistence.cpp:write_value": "001485fee79b0261",
+    "persistence.cpp:write_values": "55b571f5b3b59cfe",
+    "sflua_persist_encode.cpp:GraphSaver::run": "6afcee169bdacca9",
+    "sflua_persist_encode.cpp:GraphSaver::write_id_list": "c3268bc0f3ac478a",
+    "sflua_persist_encode.cpp:GraphSaver::write_object": "6b8699810f2565dc",
+    "sflua_persist_encode.cpp:GraphSaver::write_value": "ddaf1f8c2a3ecce9"
+   }
+  },
+  "live-input": {
+   "versions": [
+    "live-input",
+    "live-input-pooled"
+   ],
+   "encoders": [
+    {
+     "file": "src/platform/galactic/live_save_transport.cpp",
+     "functions": [
+      "length",
+      "input_section_from",
+      "encode_input"
+     ]
+    }
+   ],
+   "fields": {
+    "live_save_transport.cpp:encode_input": "1c07fc506a33db18",
+    "live_save_transport.cpp:input_section_from": "081c7cc87fa4a08a",
+    "live_save_transport.cpp:length": "5e12329aef444400"
+   },
+   "same_bytes": "only the fallback check counts the pool's income tables too; the pooled recording form itself moves with the galaxy version of the same file"
+  },
+  "campaign-identity": {
+   "versions": [
+    "campaign-identity",
+    "campaign-identity-auto-resolve",
+    "campaign-identity-one-pc"
+   ],
+   "encoders": [
+    {
+     "file": "src/platform/galactic/live_save_transport.cpp",
+     "functions": [
+      "length",
+      "encode_campaign"
+     ]
+    }
+   ],
+   "fields": {
+    "live_save_transport.cpp:encode_campaign": "ada760d146824641",
+    "live_save_transport.cpp:length": "5e12329aef444400"
+   }
+  },
+  "seating-record": {
+   "versions": [
+    "seating-record"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/game.cpp",
+     "functions": [
+      "encode_seating_record"
+     ]
+    }
+   ],
+   "fields": {
+    "game.cpp:encode_seating_record": "e9126dc22184a21c"
+   }
+  },
+  "name-record": {
+   "versions": [
+    "name-record"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/name_record.cpp",
+     "functions": [
+      "text",
+      "encode_name_record"
+     ],
+     "except_types": [
+      "detail::Reader"
+     ]
+    }
+   ],
+   "fields": {
+    "name_record.cpp:encode_name_record": "b9ee902c0e83cfc4",
+    "name_record.cpp:text(const std::string_view)": "0bba0e4dbe9b9ce0"
+   }
+  },
+  "script-text-record": {
+   "versions": [
+    "script-text-record"
+   ],
+   "encoders": [
+    {
+     "file": "src/checkpoint/script_text_record.cpp",
+     "functions": [
+      "text",
+      "encode_script_text_record"
+     ],
+     "except_types": [
+      "detail::Reader"
+     ]
+    }
+   ],
+   "fields": {
+    "script_text_record.cpp:encode_script_text_record": "5a318bbff1a2c9ad",
+    "script_text_record.cpp:text(const std::string_view)": "0bba0e4dbe9b9ce0"
+   }
+  },
+  "skirmish-hints": {
+   "versions": [
+    "skirmish-hints"
+   ],
+   "encoders": [
+    {
+     "file": "apps/viewer/src/skirmish_save_hints.hpp",
+     "functions": [
+      "encode_skirmish_save_hints"
+     ]
+    },
+    {
+     "file": "apps/viewer/src/battle_view_hints.hpp",
+     "functions": [
+      "put",
+      "put_battle_camera",
+      "put_battle_groups"
+     ]
+    }
+   ],
+   "fields": {
+    "battle_view_hints.hpp:put": "7966e5c9b1ceaec7",
+    "battle_view_hints.hpp:put_battle_camera": "ace62fbf5e50bea3",
+    "battle_view_hints.hpp:put_battle_groups": "a65273377eb2f368",
+    "skirmish_save_hints.hpp:encode_skirmish_save_hints": "a6ca32978cb8a8a1"
+   }
+  },
+  "campaign-hints": {
+   "versions": [
+    "campaign-hints"
+   ],
+   "encoders": [
+    {
+     "file": "apps/viewer/src/galactic/galactic_save_hints.hpp",
+     "functions": [
+      "view_hints"
+     ]
+    },
+    {
+     "file": "apps/viewer/src/battle_view_hints.hpp",
+     "functions": [
+      "put",
+      "put_battle_camera",
+      "put_battle_groups"
+     ]
+    }
+   ],
+   "fields": {
+    "battle_view_hints.hpp:put": "7966e5c9b1ceaec7",
+    "battle_view_hints.hpp:put_battle_camera": "ace62fbf5e50bea3",
+    "battle_view_hints.hpp:put_battle_groups": "a65273377eb2f368",
+    "galactic_save_hints.hpp:view_hints(ViewHints)": "94030b9cfa28995b"
+   }
+  }
+ },
+ "not_records": {
+  "BOUNTY": "block of the tactical state hash, not saved bytes",
+  "ai-deny-hero-attach": "tag inside the AI configuration identity, never saved",
+  "ai-dummy-freestore": "tag inside the AI configuration identity, never saved",
+  "ai-hero-candidate": "tag inside the AI configuration identity, never saved",
+  "ai-never-fogged": "tag inside the AI configuration identity, never saved",
+  "eawr-ai-admission": "tag inside the AI configuration identity, never saved",
+  "eawr-authoritative-state": "state hash or digest domain, not saved bytes",
+  "eawr-campaign-galaxy-content": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-campaign-setup": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-conflict-service": "state hash or digest domain, not saved bytes",
+  "eawr-debug-used": "state hash or digest domain, not saved bytes",
+  "eawr-galactic-ai-lifecycle-configuration": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-galactic-ai-lifecycle-native": "state hash or digest domain, not saved bytes",
+  "eawr-galactic-ai-native-digest": "state hash or digest domain, not saved bytes",
+  "eawr-galactic-lan-clock": "state hash or digest domain, not saved bytes",
+  "eawr-galactic-object-scripts": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-galactic-runtime-content": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-galactic-state": "state hash or digest domain, not saved bytes",
+  "eawr-galactic-story-scripts": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-game-native-ai": "state hash or digest domain, not saved bytes",
+  "eawr-game-state": "state hash or digest domain, not saved bytes",
+  "eawr-game-story": "state hash or digest domain, not saved bytes",
+  "eawr-gc-ai-controller": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-ai-controllers": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-ai-data": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-capture": "state hash or digest domain, not saved bytes",
+  "eawr-gc-catalog-extra-inputs": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-map": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-mounted-content": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-prepare-inputs": "digest of what a room agreed on, not saved bytes",
+  "eawr-gc-prepared-layer": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-resolver": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-resume-terms": "digest of what a room agreed on, not saved bytes",
+  "eawr-gc-rules": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-sealed-provider": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-space-provider": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-story": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-gc-tick-zero": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-lua-sandbox": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-mod-content-xxh3": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-mode-timeline": "state hash or digest domain, not saved bytes",
+  "eawr-object-perception": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-pending-conflict": "state hash or digest domain, not saved bytes",
+  "eawr-prepared-content-layer": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-script-galactic-state": "state hash or digest domain, not saved bytes",
+  "eawr-script-galactic-sync-state": "state hash or digest domain, not saved bytes",
+  "eawr-script-rng": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-script-state": "state hash or digest domain, not saved bytes",
+  "eawr-script-sync-state": "state hash or digest domain, not saved bytes",
+  "eawr-skirmish-room-content": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-space-ai-fog": "tag inside the AI configuration identity, never saved",
+  "eawr-story-engine": "state hash or digest domain, not saved bytes",
+  "eawr-summary-hold": "state hash or digest domain, not saved bytes",
+  "eawr-synthetic-campaign": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-tactical-closure": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-tactical-closure-land": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-tactical-host": "state hash or digest domain, not saved bytes",
+  "evidence_version": "fog recording format of the validation tools, not part of a save",
+  "fog-stub": "diagnostic source name",
+  "freestore-startup-window": "tag of an optional tail, fingerprinted with the record that writes it",
+  "galactic-plan-contrast": "tag inside the AI configuration identity, never saved",
+  "galactic_replay_format_version": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "galactic_rules_version": "identity of immutable content or configuration, compared and never decoded",
+  "garrison_block_version": "block of the tactical state hash, not saved bytes",
+  "global-scalars": "tag of an optional tail, fingerprinted with the record that writes it",
+  "global-tables": "tag of an optional tail, fingerprinted with the record that writes it",
+  "grid_schema_version": "fog recording format of the validation tools, not part of a save",
+  "hold_fire_block_version": "block of the tactical state hash, not saved bytes",
+  "income_pooled_version": "the version of the record income with its high bit set: the pooled form of the same encoding inside galaxy sections",
+  "math_version": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "native-provider-retirement": "tag of an optional tail, fingerprinted with the record that writes it",
+  "native_sync_digest_version": "state hash or digest domain, not saved bytes",
+  "omitted-object-scripts": "identity of immutable content or configuration, compared and never decoded",
+  "online-room": "protocol tag of the online room list, not part of a save",
+  "path_retry_block_version": "block of the tactical state hash, not saved bytes",
+  "player-stood-down": "tag of an optional tail, fingerprinted with the record that writes it",
+  "qualified-freestore": "state hash or digest domain, not saved bytes",
+  "replay": "diagnostic source name",
+  "replay_format_version": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "replay_format_version_extensions": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "replay_format_version_native": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "replay_format_version_squadron_extensions": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "replay_format_version_squadron_native": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "replay_format_version_squadrons": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
+  "script_invulnerable_block_version": "block of the tactical state hash, not saved bytes",
+  "script_view_block_version": "block of the tactical state hash, not saved bytes",
+  "section_version": "version byte of the galactic state hash sections, not saved bytes; the land section's is land_state_section_version",
+  "sidecar_version": "fog recording format of the validation tools, not part of a save",
+  "simulation": "diagnostic source name",
+  "simulation_rules_version": "identity of immutable content or configuration, compared and never decoded",
+  "state_encoding_version": "state hash version of the synthetic simulation; the galaxy's is the version galaxy-state-encoding",
+  "story-gui-registry": "identity of immutable content or configuration, compared and never decoded",
+  "story-player-lookup": "identity of immutable content or configuration, compared and never decoded",
+  "suspended_locomotor_block_version": "block of the tactical state hash, not saved bytes",
+  "tactical": "diagnostic source name",
+  "tactical_rules_version": "identity of immutable content or configuration, compared and never decoded",
+  "tactical_snapshot_encoding_version": "state hash or digest domain, not saved bytes",
+  "tactical_state_encoding_version": "identity of immutable content or configuration, compared and never decoded",
+  "victory_block_version": "block of the tactical state hash, not saved bytes"
+ }
+}

@@ -4,6 +4,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/data/variant_loop.hpp"
 #include "eawr/data/xml.hpp"
 #include "galactic_report.hpp"
 #include "eawr/sim/replay.hpp"
@@ -276,9 +277,10 @@ void write_sample(
 ) {
     out << "{\"requested_id\":" << json(object_id);
     auto effective = catalog.resolve(object_id);
-    if (!effective) {
+    const auto loop = eawr::data::variant_loop(catalog, object_id);
+    if (!effective || loop) {
         out << ",\"error\":";
-        write_diagnostic(out, effective.error());
+        write_diagnostic(out, loop ? *loop : effective.error());
         out << '}';
         return;
     }
@@ -390,7 +392,8 @@ int main(const int argc, char** argv) {
         if (!definition.winner) continue;
         ++winner_counts[std::string(eawr::data::to_string(definition.category))];
         auto effective = catalog.resolve(definition.id);
-        if (!effective) unresolved.push_back(effective.error());
+        if (auto loop = eawr::data::variant_loop(catalog, definition.id)) unresolved.push_back(std::move(*loop));
+        else if (!effective) unresolved.push_back(effective.error());
     }
 
     std::filesystem::create_directories(args->report.parent_path().empty()

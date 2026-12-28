@@ -68,6 +68,18 @@ def flat_pixels(image):
                 yield x, y
 
 
+class GalacticLayersLeaveTheProfile(unittest.TestCase):
+    def test_registered_layers_unregister_before_the_galaxy_is_freed(self):
+        # #7391: a freed viewport left in the list keeps its share of the graphics memory budget until the next apply.
+        layers = (SOURCES / "galactic/galactic_layers.cpp").read_text(encoding="utf-8")
+        register = layers.index("register_render_viewport(*layer.viewport);")
+        self.assertIn("layer.takes_render_profile = true;", layers[register:register + 120])
+        handoff = (SOURCES / "galactic/galactic_handoff.cpp").read_text(encoding="utf-8")
+        teardown = handoff.split("GalacticMode::State::~State() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(teardown.index("unregister_render_viewport(*layer.viewport);"),
+                        teardown.index("memdelete(galaxy_container);"))
+
+
 class RenderProfileOwnsScreenSpaceAa(unittest.TestCase):
     """Only render_profile_viewport.hpp may set viewport SMAA; profile settings and run overrides
     stay consistent across scene changes and later Options applies."""

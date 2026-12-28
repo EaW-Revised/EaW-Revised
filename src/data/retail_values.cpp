@@ -72,19 +72,9 @@ bool is_placeholder(const std::string_view text) noexcept {
 }
 
 std::int32_t integer_constant(const std::string_view text) noexcept {
-    std::size_t index = 0;
-    while (index < text.size() && space(text[index])) ++index;
-    bool negative = false;
-    if (index < text.size() && (text[index] == '-' || text[index] == '+')) negative = text[index++] == '-';
-    std::int64_t magnitude = 0;
-    for (; index < text.size() && digit(text[index]); ++index) {
-        magnitude = magnitude * 10 + (text[index] - '0');
-        if (magnitude > (std::int64_t{1} << 32)) magnitude = std::int64_t{1} << 32; // saturates below
-    }
-    const std::int64_t value = negative ? -magnitude : magnitude;
-    if (value > INT32_MAX) return INT32_MAX;
-    if (value < INT32_MIN) return INT32_MIN;
-    return static_cast<std::int32_t>(value);
+    // The field's own parse (LSL-P2); its placeholders hold no digits, so here they read 0.
+    const auto value = integer_value(text);
+    return value ? value->value : 0;
 }
 
 std::optional<bool> boolean(const std::string_view text) noexcept {
@@ -140,10 +130,9 @@ std::optional<FloatValue> float_value(const std::string_view text) {
     const auto starts = [&](const std::string_view word) {
         return value.size() >= word.size() && ascii_iequals(value.substr(0, word.size()), word);
     };
-    bool digits = starts("inf");
-    for (std::size_t index = 0; !digits && index < value.size() && (digit(value[index]) || value[index] == '.'); ++index)
-        digits = digit(value[index]);
-    if (!digits) return FloatValue{sim::math::Fixed{}, false};
+    // A number starts with a digit, or with one point and a digit (`..5` holds no number and reads 0).
+    const std::size_t first = !value.empty() && value.front() == '.' ? 1 : 0;
+    if (!starts("inf") && (first >= value.size() || !digit(value[first]))) return FloatValue{sim::math::Fixed{}, false};
     const auto limit = std::numeric_limits<std::int64_t>::max();
     return FloatValue{sim::math::Fixed::from_raw(negative ? -limit : limit), false};
 }
@@ -187,6 +176,10 @@ const XmlNode* single(const Layers layers, const std::string_view tag) {
         if (layer == nullptr) continue;
         const auto found = occurrences(*layer, tag);
         if (found.empty()) continue;
+        if (const auto* joined = layer->joined_behavior_list(tag)) {
+            for (const auto* node : found) tag_trace::used(node);
+            return &joined->value;
+        }
         tag_trace::used(found.back());
         return found.back();
     }

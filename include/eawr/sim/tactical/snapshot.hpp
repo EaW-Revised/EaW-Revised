@@ -6,6 +6,7 @@
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/economy.hpp"
+#include "eawr/sim/tactical/shared_list.hpp"
 #include "eawr/sim/tactical/types.hpp"
 #include "eawr/sim/tactical/retreat.hpp"
 #include "eawr/sim/tactical/tsw.hpp"
@@ -97,12 +98,12 @@ struct BattleProduction {
 // WPR-30/31: accepted economy actions, retained for presentation across render stalls.
 // These notifications do not participate in canonical bytes or replay hashes.
 struct BattleEconomyCue {
-    enum class Kind : std::uint8_t { started, cancelled, unit_cap, arrival };
+    enum class Kind : std::uint8_t { started, cancelled, unit_cap, arrival, departure_jump };
     PlayerId owner{};
     TypeId type{};
     std::uint64_t tick{};
     Kind kind{};
-    math::Vec3 position{}; // frame-35 position/visibility for an arrival, even after a render stall
+    math::Vec3 position{}; // frame-35 position/visibility for an arrival, even after a render stall; a departure's start point
     std::uint64_t visible_to{};
     friend bool operator==(const BattleEconomyCue&, const BattleEconomyCue&) = default;
 };
@@ -115,6 +116,14 @@ struct GarrisonTimerView {
     bool operator==(const GarrisonTimerView&) const = default;
 };
 
+// WLAB-55: one row per victim of a running drain, in activation order. Presentation only, excluded from canonical bytes.
+struct LandBeamView {
+    EntityId caster{}, victim{};
+    std::uint64_t started{}; // the cast's first service
+    bool directed{};         // the attack form; false: the form of a command button
+    bool operator==(const LandBeamView&) const = default;
+};
+
 // Presentation only, excluded from canonical bytes. One row per committed squad.
 struct LandPassengerView {
     EntityId host{}, entrant{};
@@ -122,6 +131,7 @@ struct LandPassengerView {
     std::uint32_t slots{};
     struct Body { TypeId type{}; math::Fixed hull{}; };
     std::vector<Body> bodies;
+    PlayerId owner{};
 };
 
 class TacticalSnapshot final {
@@ -133,11 +143,11 @@ public:
         std::vector<TacticalInstance> instances,
         std::vector<Event> events,
         std::vector<CombatEvent> combat_events = {},
-        std::vector<Projectile> projectiles = {},
+        SharedList<Projectile> projectiles = {},
         std::optional<BattleOutcome> outcome = std::nullopt,
         std::vector<SpinningCraft> spinning = {},
         std::vector<SquadronTarget> squadron_targets = {},
-        std::vector<Squadron> squadrons = {},
+        SharedList<Squadron> squadrons = {},
         std::vector<EconomyView> economy = {},
         std::vector<PadView> pads = {},
         std::vector<PlayerQuit> quits = {},
@@ -153,9 +163,11 @@ public:
         std::vector<TswView> tsw_views = {},
         std::vector<SnapshotPredictedPath> predicted_paths = {},
         DebugUse debug_use = {},
-        std::vector<LandPassengerView> passengers = {});
+        std::vector<LandPassengerView> passengers = {},
+        std::vector<LandBeamView> land_beams = {});
 
     [[nodiscard]] std::span<const LandPassengerView> land_passengers() const noexcept { return passengers_; }
+    [[nodiscard]] std::span<const LandBeamView> land_beams() const noexcept { return land_beams_; }
 
     // DC-4 #8372: what the battle's debug commands amount to so far (count 0: a clean battle). Presentation only: not part
     // of canonical_bytes(), so it moves no snapshot hash.
@@ -213,16 +225,17 @@ private:
     std::vector<TacticalInstance> instances_;
     std::vector<Event> events_;
     std::vector<CombatEvent> combat_events_;
-    std::vector<Projectile> projectiles_;
+    SharedList<Projectile> projectiles_;
     std::vector<AbilitySpawnState> ability_spawns_;
     std::vector<BeaconState> beacons_;
     std::optional<BattleControllerPolicy> controllers_;
     std::vector<GarrisonTimerView> garrison_timers_;
     std::vector<LandPassengerView> passengers_;
+    std::vector<LandBeamView> land_beams_;
     std::optional<BattleOutcome> outcome_;
     std::vector<SpinningCraft> spinning_;
     std::vector<SquadronTarget> squadron_targets_;
-    std::vector<Squadron> squadrons_;
+    SharedList<Squadron> squadrons_;
     std::vector<EconomyView> economy_;
     std::vector<PadView> pads_;
     std::vector<PlayerQuit> quits_;

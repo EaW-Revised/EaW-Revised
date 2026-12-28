@@ -34,14 +34,7 @@ namespace {
 // per channel.
 const std::string terrain_surface_shader = land_look::terrain_shader(false);
 const std::string terrain_lit_shader = land_look::terrain_shader(true);
-
-// Fixed variants of the authored terrain shaders. Only the fog declarations,
-// world-position varying and one RGB multiply are inserted; render modes,
-// lighting, alpha and pass order remain those of the source adapters.
-[[nodiscard]] std::string fog_terrain_shader(const bool lit, const bool live) {
-    return land_look::with_map_fog(lit ? terrain_lit_shader : terrain_surface_shader, live);
-}
-
+const std::string terrain_relief_shader = land_look::terrain_shader(true, true);
 
 
 [[nodiscard]] sim::math::Mat3x4 identity_transform() {
@@ -57,8 +50,9 @@ const std::string terrain_lit_shader = land_look::terrain_shader(true);
 } // namespace
 
 std::string MapMode::State::terrain_material_program() const {
-    return (fog || land_fog) ? fog_terrain_shader(policy != lighting::Policy::off, land_fog.has_value())
-        : std::string(policy == lighting::Policy::off ? terrain_surface_shader : terrain_lit_shader);
+    return land_look::ground_with_fogs(*renderer, policy == lighting::Policy::off ? terrain_surface_shader
+            : draws_ground_relief() ? terrain_relief_shader : terrain_lit_shader,
+        fog || land_fog, land_fog.has_value());
 }
 
 void MapMode::State::record_terrain_slots(const terrain::Mesh& mesh) {
@@ -80,7 +74,9 @@ void MapMode::State::record_terrain_slots(const terrain::Mesh& mesh) {
             if (const auto resolved = probe_reference(*state.filesystem, "data/art/textures/",
                     *slot.primary_texture, texture_suffixes)) {
                 record.resolved_primary = *resolved;
-                record.texture_resolved = assets::load_texture(*state.filesystem, *resolved).has_value();
+                // Only the report asks for it, and the blend reads every file it draws itself.
+                record.texture_resolved = !state.options.report_path.empty()
+                    && assets::load_texture(*state.filesystem, *resolved).has_value();
             }
         }
         if (terrain::declared(slot.secondary_texture)) {
@@ -173,6 +169,9 @@ void MapMode::State::compose_skydome(const assets::Map& map, const assets::Objec
                         state.skydome_dome_surfaces = sky.value().dome_surfaces;
                         state.skydome_sun_surfaces = sky.value().sun_surfaces;
                         state.skydome_skipped = sky.value().skipped;
+                        const auto& scrolling = sky.value().scrolling_assets;
+                        state.skydome_scrolling_surfaces = scrolling.size();
+                        state.effect_clock_assets.insert(state.effect_clock_assets.end(), scrolling.begin(), scrolling.end());
                         state.skydome_status = state.skydome_drawn ? "drawn" : "no_dome_surface";
                         for (std::size_t index = sky_first; index < instances.size(); ++index) {
                             state.skydome_entities.push_back(instances[index].entity_id);

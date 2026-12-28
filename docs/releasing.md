@@ -23,9 +23,8 @@ Pool jobs retain compressed private symbol bundles for ten recent jobs, plus any
 job named by an active build-slot owner. They never enter the player artifact.
 The offload client verifies and imports available bundles into the coordinator's
 private store (`EAWR_SYMBOL_STORE` overrides the coordinator's configured location).
-CI retains matching compressed bundles on the persistent runner before workspace
-cleanup, with the same ten-job limit and protection for active runner slots.
-Ordinary pool builds and CI cleanup report retention failures as `EAWR-SYMBOLS ...
+CI keeps no symbols: it has had no native Windows build job since 2026-12-24.
+Ordinary pool builds report retention failures as `EAWR-SYMBOLS ...
 skipped: <reason>` without changing the build result. Pass `--require-symbols` to
 the Windows offload client when retention and import must pass; release packaging
 always requires its private symbols.
@@ -72,7 +71,7 @@ Keep a candidate local until the owner approves the public sync.
 
 A preview is an opt-in early release with fewer checks than a regular release. It may have rough edges. Saves may not carry over between previews; there is no backwards compatibility promise before 1.0.
 
-Use a distinct version and an annotated, unsigned tag such as `v0.3.13-preview.1`. Publish the GitHub release as a **pre-release**, with Latest explicitly false. Publish signed Windows player and other Windows archives, `update-manifest.json` with the preview channel and matching tag, and final `SHA256SUMS.txt`; Linux and macOS are outside the first preview unless available without extra work. Release builds have land skirmish OFF and release cuts refuse kit overlays. For the first preview, require the checks used to merge into main (main guards and merge cross build), plus signing and signature/hash verification. Do not add a fresh-user test, Debug-archive gate, Linux 17-case gate, or extra replays/finals for this preview. The release tooling's existing evidence validation still applies; any change to those gates must be handled before the cut. The owner must authorize the release; the `sign-release.yml` release-signing environment requires the owner's approval click. Never publish before the owner's word.
+Use a distinct version and an annotated, unsigned tag such as `v0.3.13-preview.1`. Publish the GitHub release as a **pre-release**, with Latest explicitly false. Publish signed Windows player and other Windows archives, `update-manifest.json` with the preview channel and matching tag, and final `SHA256SUMS.txt`; Linux was outside the first preview; since 12-28 every preview also carries the [Mac app](#the-mac-app). Release builds have land skirmish OFF and release cuts refuse kit overlays. For the first preview, require the checks used to merge into main (main guards and merge cross build), plus signing and signature/hash verification. Do not add a fresh-user test, Debug-archive gate, Linux 17-case gate, or extra replays/finals for this preview. The release tooling's existing evidence validation still applies; any change to those gates must be handled before the cut. The owner must authorize the release; the `sign-release.yml` release-signing environment requires the owner's approval click. Never publish before the owner's word.
 
 The launcher defaults to Stable, rejects drafts and rejects both GitHub prereleases and prerelease-shaped tags outside Preview. Preview can select a newer valid stable or preview release; selection is followed by manifest validation and requires exactly one update manifest. Stable users therefore do not need a launcher change to avoid this preview; mark it prerelease and use a prerelease tag, with a matching preview manifest. Publishing the manifest and archive correctly is required for Preview users to install it.
 
@@ -93,6 +92,7 @@ while the owner has paused release work.
 | --- | --- | --- |
 | 0–10 min | Delta re-export, all publish scans, review/update/merge the sync PR. Record private/public commit mapping; review the delta against pre-T0 qualification. | 10 / 30 min |
 | 10–15 min | Maintainer explicitly pushes the annotated tag (signing optional) on reviewed public main. Pool checks out this exact public tag; tagging does not dispatch hosted work. | 15 / 35 min |
+| Right after the tag push | Start the Mac app job for the tag, with EVERY release and preview cut (`gh workflow run release.yml --repo <public-repo> -f tag=<tag> -f mac_app=true`, see [The Mac app](#the-mac-app)); it was missed for v0.3.16-preview.1. Its zip goes into the release (owner 12-28); `upload_release.py` refuses a folder without it. | With the tag |
 | 15–40 min | Incremental pool Release/Debug tools and online-enabled viewers, package and hash. ARM/Apple hosted verification starts only after publication, outside this critical path. | 40 / 120 min |
 | As pool archives finish | Fresh-user harness on exact player and Debug bytes; prepare draft, upload tested archives, sums, notes and pool provenance. | 55 / 150 min |
 | After all gates below | Owner approves; maintainer publishes manually. | T0+60 / T0+180 min |
@@ -110,7 +110,11 @@ not the planned fast route. No gate is removed to meet a clock.
 
 Start the Linux build (native build, online viewer, AppImage, `update-manifest-linux.json`) at the moment the Windows cut starts, from the
 commit the Windows binaries name (the kit commit `cut_kit.py` prints as `kit_sha`, which carries `tools/release/kit-label.txt`), so
-publishing waits only for the signing approval. The remote build scripts pass that label to CMake themselves. The build host's lock can be
+publishing waits only for the signing approval. The remote build scripts pass that label to CMake themselves. Name every native binary
+the packaging reads with `linux_build.py --save-file <path below the build tree>` (the eleven tools as `apps/<tool>/<tool>`,
+`apps/launcher/eawr`, `apps/mods_service/eawr_mods_service` and `apps/mods_service/eawr_loadcheck`) and package from the job's `saved/<preset>` folder
+(`--build-dir`, `--eawr`, `--mods-service`), with a checkout of your own: the slot's tree belongs to the next job as soon as the build
+ends ([Linux builds](worker-offload.md#linux-builds-toolsoffloadlinux_buildpy)). The build host's lock can be
 held for hours by a queued GitHub CI run of an outside pull request: look at `build.owner` in its lock folder and at `gh run list --status
 queued` before starting, and cancel those runs (they are validated on our side). `upload_release.py` and `check_release_builds.py` read the
 AppImage with `unsquashfs`, or on Linux with the AppImage's own `--appimage-extract` when the tool is missing; on Windows install squashfs-tools
@@ -228,6 +232,12 @@ changes, known issues and feedback links alongside it. Do not carry sizes from a
 Standing line while the project is before 1.0 (no save compatibility) (legacy EAWR-8648): "Saves from earlier builds are not loadable."
 The game says so itself: a save from another version is refused with "made by an older (or newer) version of EAWR".
 
+Known issue for the first release that carries launcher 0.3.4, and again in the first stable release that does: launchers up to
+0.3.3 (v0.3.16-preview.1 and older) can close themselves when they offer an update while another program reads their window,
+and the fix only helps once a player has it (legacy EAWR-11207). Put this in the notes: "If the launcher closes by itself right after
+starting on v0.3.16-preview.1 or older, download this version by hand once and unzip it into a new, empty folder. The old launcher
+could close when it offered an update while another program was reading its window. This version fixes that."
+
 ### Which file do I need?
 
 **To play, download only the Windows player zip.** The developer zip is for modders
@@ -243,7 +253,7 @@ and developers. Every game download needs your own Forces of Corruption installa
 | `SHA256SUMS.txt` | Checksums of the Windows player and developer zips. |
 | `update-manifest-linux.json` | **Launcher updater (Linux).** The AppImage's name, size and SHA-256 for the launcher inside the AppImage; keep it beside the other release assets. |
 | `SHA256SUMS-linux-x64.txt` | Checksums of the Linux x64 developer zip and the AppImage. |
-| `eaw-revised-<version>-macos-arm64.zip` | **Mac players, at their own risk: not tested on a real Mac.** `EAWR.app` for Apple Silicon (M1 or newer) and macOS 14 or newer, with your own copy of the game (the Windows files). Not signed: allow it once with **Open Anyway** in System Settings > Privacy & Security. No online multiplayer. No in-app updater: replace the app to update. Listed in `SHA256SUMS.txt`. |
+| `eaw-revised-<version>-macos-arm64.zip` | **Mac players, at their own risk: not tested on a real Mac.** `EAWR.app` for Apple Silicon (M1 or newer) and macOS 14 or newer, with your own copy of the game (the Windows files). Not signed: allow it once with **Open Anyway** in System Settings > Privacy & Security. Online play with other Macs of this download. No in-app updater: replace the app to update. Listed in `SHA256SUMS.txt`. |
 
 To check a Windows download, open PowerShell in its folder and run
 `Get-FileHash .\eaw-revised-<version>-windows-x64-player.zip` (use your downloaded file's name).
@@ -260,8 +270,10 @@ There is no separate Linux player zip download (owner 12-07, from v0.3.13 and v0
 
 ## The Mac app
 
-The release also offers `eaw-revised-<version>-macos-arm64.zip` (owner 12-19): unsigned, not tested on a Mac, Apple
-Silicon and macOS 14 or newer, no updater, no online multiplayer. Do not wait for signing or a Mac. Its text is
+The release also offers `eaw-revised-<version>-macos-arm64.zip` (owner 12-19): no Apple Developer ID (ad hoc signature
+only), not tested on a Mac, Apple Silicon and macOS 14 or newer, no updater; online play with Macs of the same build. Do not wait for
+signing or a Mac. It holds only the arm64 part of the pinned universal engine: the Intel part is unsigned, and the app's
+signature could not verify with it. Its text is
 [readme-macos-app.md](../tools/release/readme-macos-app.md) (beside the app) and the row in the template above.
 
 1. Once the tag is in the public repository, start the job beside the other builds:
@@ -269,14 +281,26 @@ Silicon and macOS 14 or newer, no updater, no online multiplayer. Do not wait fo
    runner from the tag: the viewer extension, the launcher, the mods service, the movie decoder, and the Revised layer
    rebuilt from the newest published release's Windows player zip against the tag's layer manifest (`-f layer_tag=<tag>`
    picks another release). A layer file that no published release holds stops the job (`MISSING`).
-2. Before the signing drop, download the zip into the release folder and list it in the sums:
+   The job also stops when the unpacked app's signature does not verify. A tag from before the packager signed the app needs
+   its own workflow: add `--ref <tag>`.
+   When no hosted Mac runner is free within about 15 minutes, GitHub ends the job with "was not acquired by Runner" before any
+   step ran: start it again with `gh run rerun <run id> --repo <public-repo>`, as often as needed. The build itself took about an hour.
+2. Download the zip and its `update-manifest-macos.json` into the release folder and list both in the sums. Signing does not change
+   them, so they can go into the folder before the signing drop, or beside the signed files before the upload:
    `gh run download <run id> --repo <public-repo> -n macos-arm64-release -D <release folder>`, then
    `python tools/release/package_release.py --sums-only --out <release folder>`.
 
-Signing leaves the zip's bytes alone, `upload_release.py` uploads it with the other archives, and no update manifest
-names it. It is built from the public tag, which need not be the commit of the other archives, and it has no online
-play: `check_release_builds.py` asks only that its own files name one unchanged build, and `upload_release.py` that its
-name carries the tag. The job has no write access to releases.
+Signing leaves the zip's bytes alone and copies the manifest along; `upload_release.py` uploads both. The zip and its
+manifest go together: Revised Launcher on a Mac offers only releases that carry `update-manifest-macos.json` (name, size and SHA-256 of
+the zip), and `check_release_builds.py` refuses one without the other, or a manifest of other bytes. For a zip without one:
+`python tools/release/update_manifest.py --mac-app <zip> --out <release folder> --version <tag> --build-id <public tag commit>`.
+The launcher does not replace the app: it opens the release page (its `docs/design/updater.md`, "macOS").
+
+The zip is built from the public tag, which need not be the commit of the other archives, so online and on the LAN it meets
+only Macs of the same zip:
+`check_release_builds.py` asks only that its own files and its manifest name one unchanged build, and `upload_release.py`
+that its name carries the tag. A folder without the Mac app is refused too; `--without-mac` is for a release the owner lets go out
+without it, for example when no hosted Mac runner is free. The job has no write access to releases.
 
 ## What a release contains
 
@@ -320,7 +344,7 @@ The native launcher is required by the player CLI; the former option to omit it 
 The normal layout is `EAWR.exe` (the native launcher) (legacy EAWR-3962) at the root; `godot/` with the pinned patched
 GUI runtime (the patched EAWR fork build, see `third_party/godot/README.md`: its SHA-256 must equal
 `PINNED_GODOT_SHA256` in `tools/release/package_release.py` and its `--version` must
-report `4.7.2.stable.eawr.25ce7fc62` (Linux: `4.7.2.stable.eawr.5b733a90f`); the console companion is not
+report `4.7.2.stable.eawr.b6a872469` (Linux: `4.7.2.stable.eawr.5b733a90f`); the console companion is not
 shipped, so no console window opens); `project/` with the viewer project and its GDExtension; `licenses/`
 with the project, Godot and godot-cpp licence texts, plus `LICENSE` and `THIRD_PARTY_NOTICES.md`;
 `README.md` (this repository's `docs/player-guide.md`); and `runtime.json` (Godot identity and SHA-256, launcher
@@ -331,7 +355,7 @@ or other game file. `EAWR.exe` hashes that engine before starting it and compare
 mismatch or a missing hash logs `EAWR-ENGINE-UNPATCHED` and adds `--eawr-engine-unverified` to the viewer arguments
 (play is never blocked; see `apps/launcher/README.md`). The launcher starts `godot/Godot_v4.7.2-stable_win64.exe --path project -- <viewer args>`; the project selects the Separate render thread
 (`rendering/driver/threads/thread_model=2`). The Safe render thread is removed (owner decision 11-28): no start file, no Options entry, no preview option. No batch file ships in the player zip.
-An older launcher (0.1.37) that still passes the Safe request is tolerated for 0.3.9 only: the game ignores it and logs one line.
+The launcher ignores the old Safe options and never passes a render thread mode. The game still tolerates the request from an older launcher (0.1.37): it ignores it and logs one line.
 
 Nothing is written beside the program or the game (legacy EAWR-3963). The packager runs the pinned Godot once, headless,
 to generate the project's `.godot` metadata (`extension_list.cfg`, `global_script_class_cache.cfg`,
@@ -476,6 +500,8 @@ path relative to the host base is also supported.
 For the [movie decoder](../third_party/ffmpeg/README.md), add `local_inputs.movie_decoder` pointing to a zip of the Windows
 package folder (`cut_kit.py --movie-decoder <folder>` makes it). The host checks its hash and unpacks it; the packager verifies
 the content against `third_party/ffmpeg/lock.json`. A public package without it is made with a warning.
+The [shader translator package](shader-runtime-package.md) goes the same way as `local_inputs.shader_runtime`; `cut_kit.py`
+finds it by itself, for a release too, and refuses a cut without it unless `--no-shader-runtime` is given.
 
 For a Linux cross-build, `linux_cross_build.py --ref <sha> --host <cross-host> --kit --no-test` builds the kit targets,
 relay viewer and private symbols under the normal VM admission and slot queue. On the source checkout that owns those
@@ -497,6 +523,8 @@ Linux Godot editor's path relative to the host base (for example `tools/godot-4.
 tree, the plan and the staged input hashes (see `tools/release/KIT-RUNBOOK.md`), and produces a hash-verified
 `package.tar.gz` containing the release artifacts and private symbol store. `cut_kit.py --cross-host <host> --linux-godot
 <base-relative-path>` automates this route and prepares the work directory for `finish_kit.py`.
+The job checks that Linux Godot editor (`godot_linux_import.py verify`) and a configured host Revised layer folder before it
+builds, and stops at once with `EAWR-STATUS this host cannot package a kit: ...` when one is missing or is another version.
 
 The fresh-user gate exercises Windows process launch, user profiles and the installed graphics driver, so it runs on a
 Windows GPU host after packaging. Player crash-dump symbolization uses Windows DbgHelp and likewise stays on Windows;
@@ -666,7 +694,8 @@ What gets signed: `EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, `e
 and the headless tools, in the player, Debug, tools and viewer archives. **Not** the patched Godot exe: its SHA-256 is the
 engine pin (`tools/engine_pins.json`, `kit_engine.py verify`, `godot_sha256` in `runtime.json`), and signing it needs a pin
 change of its own. Run the clean-PC check below with Smart App Control on; if the unsigned engine is blocked there, that pin
-change comes first. Third-party files keep their own signatures.
+change comes first. Also **not** the FFmpeg libraries and the two libraries of the shader translator package: they are unmodified
+third-party builds, and the viewer loads the translator's only with their pinned SHA-256. Other third-party files keep their own signatures.
 
 ### How to verify a signed release
 

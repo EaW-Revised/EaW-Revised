@@ -1,24 +1,15 @@
 #include "internal.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/presentation/shader_activation_snapshot.hpp"
+#include "eawr/presentation/shader_effect_source.hpp"
 #include "eawr/presentation/shader_source.hpp"
 #include <algorithm>
 #include <map>
 #include <limits>
 
+// Only the tests link this file: the game leaves an effect that exists only as source to its own shaders (SAC-22).
 namespace eawr::presentation::shader_runtime {
 namespace {
-constexpr std::string_view contract =
-    "eawr-source/1;input=hlsl;target=d3d-bytecode;api=0;strip-debug=0;"
-    "preprocess=1;selection=fxo-first/1;parser=source-b-pending;descriptor=1;"
-    "profiles=vs_1_1,ps_1_1,vs_2_0,ps_2_0,vs_3_0,ps_3_0;"
-    "capability=invented-passthrough-only;installed-ps11-not-qualified;"
-    "public-hlsl-abi/1;windows-x64-cdecl;Macro(ptr64,ptr64);"
-    "Preprocess(i32,ptr64,ptr64,u32,open,close,ptr64)=56;"
-    "Hlsl(i32,ptr64,ptr64,Code,ptr64)=48;Code(ptr64,u64);"
-    "open=int(cstr,bool1,cstr,ptr64,Code*);close=void(const-Code*,ptr64);"
-    "preprocess=int(const-Compile*,Code*,char**);ownership=originating-dll;"
-    "callbacks=owned-until-close;failed-code-not-owned;headers=pinned-lock;"
-    "macros=ordered-once;stage-includes=refused;no-host-filesystem";
 struct Refusal { SourceFailure reason; };
 SourcePhase phase(SourceFailure reason, SourcePhase operation) noexcept {
     return reason == SourceFailure::unavailable || reason == SourceFailure::dependency_integrity ||
@@ -29,6 +20,7 @@ void checkpoint(detail::Session& s) {
     require(!s.limits.cancelled || !s.limits.cancelled(s.limits.cancellation_context), SourceFailure::cancelled);
 }
 void ready(detail::Session& s) {
+    require(!s.remote, SourceFailure::unavailable); // no library in this process
     if (s.unavailable) {
         if (s.unavailable->reason == DiagnosticReason::dependency_integrity) throw Refusal{SourceFailure::dependency_integrity};
         if (s.unavailable->reason == DiagnosticReason::dependency_abi) throw Refusal{SourceFailure::dependency_abi};
@@ -47,7 +39,7 @@ void field(std::string& out, std::string_view text) {
     out += std::to_string(text.size()); out += ':'; out += text;
 }
 std::string manifest(const detail::Session& s) {
-    std::string out(contract);
+    std::string out(source_compiler_contract());
     field(out, detail::hex(s.identity.package_lock_sha256));
     field(out, detail::hex(s.identity.public_c_abi.manifest_sha256));
     field(out, detail::hex(s.identity.capability_manifest_sha256));
@@ -133,7 +125,6 @@ struct Output {
 };
 using PreprocessFunction = int (*)(const abi::Compile*, abi::Code*, char**);
 }
-std::string_view source_compiler_contract() noexcept { return contract; }
 SourcePreparation preprocess_source(CompilerSession& session, const assets::ShaderSourceProvider& provider,
     std::string_view logical, std::span<const SourceMacro> macros, SourceLimits limits) {
     SourcePreparation result;
@@ -179,11 +170,11 @@ SourcePreparation preprocess_source(CompilerSession& session, const assets::Shad
         source.dependencies = std::move(includes.dependencies);
         source.macros.assign(macros.begin(), macros.end());
         source.compiler = s.identity;
+        source.compile_stage = &compile_source_stage;
         auto identity = manifest(s);
         for (const auto& d : source.dependencies) {
-            field(identity, d.source.logical_path); field(identity, d.source.layer_id);
-            field(identity, d.source.source_id); field(identity, vfs::to_string(d.source.origin));
-            field(identity, detail::hex(d.sha256));
+            // Content only: which layer or archive supplied it changes with the mod order and not the result (STC-08).
+            field(identity, d.source.logical_path); field(identity, detail::hex(d.sha256));
         }
         field(identity, "macros");
         for (const auto& m : macros) { field(identity, m.name); field(identity, m.value); }
@@ -249,7 +240,32 @@ SourceCompilation compile_source_stage(CompilerSession& session, const Preproces
       catch (const std::bad_alloc&) { fail(SourceFailure::budget_exceeded); }
     return result;
 }
-core::Result<assets::EffectProgram> view_source_program(const SourceStage& stage) {
-    return assets::read_shader_program(stage.bytecode, stage.source);
-}
 } // namespace eawr::presentation::shader_runtime
+namespace eawr::presentation::shader_source {
+Produced compile(shader_runtime::CompilerSession& session, const shader_runtime::PreprocessedSource& source,
+    Limits limits, shader_runtime::SourceLimits compiler_limits) {
+    if (source.dependencies.empty()) return {{}, Diagnostic{Failure::selection, {}, {}}};
+    std::vector<assets::Source> inputs;
+    for (const auto& dependency : source.dependencies) inputs.push_back(dependency.source);
+    auto parsed = parse(source.expanded, inputs.front(), inputs, limits);
+    if (!parsed.graph) return {{}, parsed.diagnostic};
+    return produce(std::move(*parsed.graph), [&](auto stage_text, auto entry, auto profile) {
+        return shader_runtime::compile_source_stage(session, source, stage_text, entry, profile, compiler_limits);
+    }, limits);
+}
+} // namespace eawr::presentation::shader_source
+namespace eawr::presentation::shader_activation {
+FreezeSource source_freezer(shader_runtime::CompilerSession& session, const vfs::Vfs& mounted,
+    std::string logical_root, std::vector<shader_runtime::SourceMacro> macros, shader_runtime::SourceLimits limits) {
+    return [&session, &mounted, root = std::move(logical_root), macros = std::move(macros), limits]
+        (const vfs::AssetRecord& record, const Cancellation& cancellation) {
+        if (cancellation.cancelled()) {
+            shader_runtime::SourcePreparation result;
+            result.diagnostic = shader_runtime::SourceDiagnostic{shader_runtime::SourcePhase::preprocess, shader_runtime::SourceFailure::cancelled, {}};
+            return result;
+        }
+        assets::ShaderSourceProvider provider(mounted, root);
+        return shader_runtime::preprocess_source(session, provider, record.canonical_path, macros, limits);
+    };
+}
+} // namespace eawr::presentation::shader_activation

@@ -208,6 +208,21 @@ void flow_controls() {
         check(depth && depth->initial == states::Literal{states::DepthMode::depth}, "one explicit baseline survives both passes");
         check(a.assignments.state_order == f.effect.techniques[0].passes[0].states, "cross-kind serialized order retained");
     }
+    // A cleanup may give texture stages their filters back; a draw pass may not set them this way, nor may a cleanup set a texture,
+    // an address or a colour conversion.
+    const auto kept = f.effect.techniques[0].passes[1].states;
+    for (const auto id : {169U, 170U, 171U}) for (const auto stage : {0U, 1U}) {
+        f.state(f.effect.techniques[0].passes[1], id, 2U); f.effect.states.back().selector = stage;
+    }
+    result = make_pass_flow(f.effect, 0U, {true});
+    check(result && result.value().passes[1].assignments.state_order == kept, "a cleanup's stage filters change nothing that is drawn");
+    for (const auto id : {164U, 165U, 175U}) {
+        f.state(f.effect.techniques[0].passes[1], id, 1U);
+        refuses(make_pass_flow(f.effect, 0U, {true}), states::diagnostic_codes::unsupported);
+        f.effect.techniques[0].passes[1].states.pop_back();
+    }
+    Fixture drawn; drawn.pair(drawn.effect.techniques[0].passes[0]); drawn.state(drawn.effect.techniques[0].passes[0], 170U, 2U);
+    refuses(make_pass_flow(drawn.effect, 0U, {true}), states::diagnostic_codes::unsupported);
     f.effect.techniques[0].passes[1].annotations.clear();
     refuses(make_pass_flow(f.effect, 0U, {true}), codes::unsupported);
     f.boolean(f.effect.techniques[0].passes[0].annotations, "AlamoCleanup", true);

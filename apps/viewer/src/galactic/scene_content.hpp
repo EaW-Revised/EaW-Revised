@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace eawr::viewer::galactic {
 
@@ -52,7 +53,6 @@ struct PlanetArt final {
     presentation::animation::RateMod idle_rate{};
     bool show_name{};
     std::string label;
-    Vec3 name_adjust;
     float pick_radius{};
     // Zoomed_Terrain_Index: the focused organize shell's alternate (GHUD-S rows); absent when not authored.
     std::optional<std::uint32_t> terrain_index;
@@ -115,6 +115,8 @@ struct ProductionArt final {
     std::vector<std::string> income_source_texts;
     // Tactical_Health: ranks the best ship of a fleet stack icon (GHUDL-16).
     std::optional<float> max_health;
+    // Damage: ranks the strongest ship of a fleet whose contents are hidden (WGUI-73). Squadrons author it, without a health.
+    std::optional<float> damage;
     // WGUI-72..74: what the fleet panels need to type an enemy group (hero masking); ordinary ships are not heroes.
     bool hero{}, named_hero{}, force_sensitive{}, generic_hero{};
     // The shared content's population (negative usage), for the fleet
@@ -149,6 +151,30 @@ template <typename Members, typename Lookup>
 // text. GC ordering and authoritative prices remain caller-owned.
 [[nodiscard]] std::map<std::string, ProductionArt> load_production_art(
     const data::Catalog& catalog, const data::ui::TextDatabase* text = nullptr);
+// The art of a type by its name, in any letter case (object names are case-insensitive); null for an unknown type.
+[[nodiscard]] const ProductionArt* find_production_art(const std::map<std::string, ProductionArt>& art, std::string_view name);
+// The production art of a view. It is fixed once loaded and shared with the next campaign on the same catalog, so it is
+// only ever read; the holder reads like the map it holds.
+class ProductionArtTable final {
+public:
+    using Map = std::map<std::string, ProductionArt>;
+    ProductionArtTable() : map_(std::make_shared<const Map>()) {}
+    explicit ProductionArtTable(std::shared_ptr<const Map> map) : map_(std::move(map)) {}
+    [[nodiscard]] const Map& map() const noexcept { return *map_; }
+    [[nodiscard]] Map::const_iterator begin() const noexcept { return map_->begin(); }
+    [[nodiscard]] Map::const_iterator end() const noexcept { return map_->end(); }
+    [[nodiscard]] Map::const_iterator find(const std::string& name) const { return map_->find(name); }
+    [[nodiscard]] const ProductionArt& at(const std::string& name) const { return map_->at(name); }
+    [[nodiscard]] std::size_t size() const noexcept { return map_->size(); }
+    [[nodiscard]] bool empty() const noexcept { return map_->empty(); }
+
+private:
+    std::shared_ptr<const Map> map_;
+};
+// load_production_art with the English texts, loaded once per catalog and mounted view: the last load is kept, keyed by
+// Catalog::generation() and Vfs::view_identity(), never by an address. A preparation view (no identity) and a recording
+// tag trace load afresh each time.
+[[nodiscard]] ProductionArtTable shared_production_art(const vfs::Vfs& filesystem, const data::Catalog& catalog);
 // GBT-04, GBT-05: the facts the build tray groups choices by, one entry per production type.
 [[nodiscard]] presentation::ui::build_tray::TypeIndex build_tray_types(const std::map<std::string, ProductionArt>& art);
 
@@ -188,6 +214,7 @@ struct SceneContent final {
     bool animate_during_pause{};
     std::string corruption_particle;
     std::optional<presentation::particles::SystemDefinition> corruption_system;
+    AbilityEffectTypes ability_effects;
     CorruptionParameters corruption_parameters;
     CorruptionStyle corruption_style;
     std::optional<presentation::particles::SystemDefinition> corruption_line_system;

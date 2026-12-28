@@ -22,7 +22,8 @@ struct CampaignEndInputs {
     std::string space_win_image, land_win_image, space_lose_image, land_lose_image;
     std::string generic_win_movie, superweapon_win_movie, finale_movie, second_finale_movie, post_credits_movie;
     bool victory_movies_enabled{}; // WGP-105: independently enabled, initially false.
-    // GHUD-S61: why the title/efficiencies are absent when a provider could not produce them.
+    // GHUD-S61: why the title/efficiencies are absent when a provider could not produce them, or what the scoring script
+    // reported on the way (L-60).
     std::string scoring_seam;
 };
 enum class CampaignEndRoute { score, multiplayer_quit };

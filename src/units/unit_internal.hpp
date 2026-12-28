@@ -4,7 +4,11 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/units/unit_tables.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -33,15 +37,24 @@ struct SpaceGeometry {
 // Scale_Factor (research E71-18). `attached` is the box of the hardpoints' attached models in model space
 // (add_attached_bounds): the original reads the extents from the same model box (#10434). +-1 without a
 // collidable mesh or an attached box. Converts the ALO's binary32 bounds here, in the units converter file.
+// The plan box of a model's collision meshes in model axes; without any, one unit either side of the position.
+struct CollisionPlanBox { Fixed half_x, half_y, centre_x, centre_y; };
+[[nodiscard]] std::optional<CollisionPlanBox> collision_plan_box(const assets::Model& model,
+    const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached = std::nullopt);
 [[nodiscard]] std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Model& model,
     const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached = std::nullopt);
 [[nodiscard]] std::optional<Fixed> clip_frames_per_second(const assets::Animation& clip);
 // WDP-01: where the wanted bones stand at each shown frame of a clip (model space); converts the clip's binary32 here.
 [[nodiscard]] std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Model& model,
     const assets::Animation& clip, const std::vector<std::uint32_t>& wanted);
+// WDP-07: the frames of every bone on the clip's last shown frame.
+[[nodiscard]] std::optional<std::vector<sim::math::Mat3x4>> clip_end_frames(const assets::Model& model,
+    const assets::Animation& clip);
 [[nodiscard]] std::string lower(std::string_view value);
 [[nodiscard]] std::string upper(std::string_view value);
 [[nodiscard]] bool iequals(std::string_view left, std::string_view right) noexcept;
+// WHD-05/WBR-05: an ENABLE_SPECIAL_ABILITY hardpoint of the type names this battlefield modifier.
+[[nodiscard]] bool hardpoint_switches(const UnitType& unit, const BattlefieldBonus& bonus) noexcept;
 
 // Tokens of a list-shaped value: split on commas and whitespace, empties dropped.
 [[nodiscard]] std::vector<std::string> tokens(std::string_view text);
@@ -89,6 +102,8 @@ struct Report final {
 // hardpoint tables): the leading number, text reads 0, a huge value saturates, one C float suffix is plain; every
 // other coercion leaves a note, never an unresolved row. nullopt only for an empty or `TBD` placeholder.
 [[nodiscard]] std::optional<Fixed> real(Report& report, std::string_view owner, std::string_view tag, std::string_view text);
+// One float token inside a list or row. `TBD` there is text, not a whole-tag placeholder: it reads 0 (LSL-P1), with a note.
+[[nodiscard]] Fixed row_real(Report& report, std::string_view owner, std::string_view tag, std::string_view token);
 
 // LSL-12, LSL-P1: a 3D vector tag read the retail way: each of the first three entries (commas and whitespace split
 // them) is a float parse, a missing entry keeps zero and an extra entry is ignored, both with a note. A stray `-`
@@ -101,6 +116,39 @@ struct Report final {
 // takes the smallest positive radius, which protects nothing, as a zero radius does).
 [[nodiscard]] Fixed ability_distance(Report& report, std::string_view owner, std::string_view tag, std::string_view text,
     Fixed value, bool positive = false);
+
+// AB-04, IS-01, TC-05: trunc(seconds x 30) with the seconds and the product in binary32, as the original computes it, so
+// 0.7 s is 21 frames although its Q24 value times 30 is just below. Integer steps only; capped at `limit`, and a negative
+// duration is 0.
+[[nodiscard]] constexpr std::uint32_t truncated_frames(const Fixed seconds, const std::uint32_t limit) noexcept {
+    if (seconds.raw() <= 0) return 0;
+    const auto raw = static_cast<std::uint64_t>(seconds.raw());
+    constexpr auto scale = static_cast<std::uint64_t>(Fixed::scale);
+    if (raw / scale > limit) return limit; // also keeps the product far inside 64 bits
+    // Below half a second a binary32 value holds more binary places than Q24 kept (0.2 s is stored just low), so half a Q24
+    // step is given back before the truncation; 0.2 s is 6 frames and 0.4 s is 12.
+    if (raw < scale / 2) {
+        constexpr std::uint64_t rate = sim::tactical::logical_frames_per_second;
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>((raw * rate + rate / 2) / scale, limit));
+    }
+    // Keeps the 24 leading bits a binary32 significand holds, ties to even.
+    const auto single = [](const std::uint64_t value) {
+        const auto bits = std::bit_width(value);
+        if (bits <= 24) return value;
+        const auto shift = bits - 24;
+        const auto kept = value >> shift, rest = value & ((std::uint64_t{1} << shift) - 1), half = std::uint64_t{1} << (shift - 1);
+        return (kept + (rest > half || (rest == half && (kept & 1U) != 0) ? 1U : 0U)) << shift;
+    };
+    const auto product = single(single(raw) * sim::tactical::logical_frames_per_second);
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(product / scale, limit));
+}
+
+// WPJ-08: Projectile_Acceleration_Per_Frame. The flight clamps speed to [0, max_mesh_extent], so a larger magnitude
+// acts like this bound; it is held there to keep the table valid.
+[[nodiscard]] inline Fixed held_acceleration(const Projectile& projectile) {
+    const auto bound = sim::tactical::max_mesh_extent * Fixed::scale;
+    return Fixed::from_raw(std::clamp(projectile.acceleration_per_frame.value_or(Fixed{}).raw(), -bound, bound));
+}
 
 // DEV-47: a reach (Fire_Range_Distance, Targeting_Max_Attack_Distance, Projectile_Max_Flight_Distance) or cone angle as a
 // sim table takes it. A large value passes as authored; one saturated by the retail parse, or within a footprint of the Q24
@@ -116,7 +164,7 @@ struct Report final {
 // A resolved object plus the raw variant layers (derived first). Single values follow ML-24;
 // list selection follows the per-tag rules in docs/unit-data.md.
 struct Object final {
-    data::EffectiveObject effective;
+    std::shared_ptr<const data::EffectiveObject> effective; // the catalog's own object, never null
     std::vector<const data::Definition*> layers;
     std::set<std::string> read_single; // lower-case tags read as one value
 
@@ -164,12 +212,18 @@ struct Object final {
 // Bone-name lookup, ASCII case-insensitive, first match in bone order.
 [[nodiscard]] std::optional<std::size_t> bone_index(const assets::Model& model, std::string_view bone);
 [[nodiscard]] Vec3 translation(const sim::math::Mat3x4& frame) noexcept;
+// A model point in the unit's frame: turned to the unit's x axis and scaled.
+[[nodiscard]] std::optional<Vec3> unit_frame_point(const Vec3& point, const std::optional<Fixed>& scale);
+// WLAB-40/41: the arc of a bomb a land unit throws; empty for a projectile that is no usable GRENADE.
+[[nodiscard]] std::optional<sim::tactical::FlightProfile> land_thrown_flight(const Projectile& projectile, core::LoadNoteBuffer* notes);
 // A frame's x, y and z axes: its rotation columns.
 [[nodiscard]] std::array<Vec3, 3> axes(const sim::math::Mat3x4& frame) noexcept;
 // The union of the model's collidable meshes, each placed by its bone's bind frame; nothing when
 // the model has no collidable mesh (#74).
 [[nodiscard]] std::optional<CollisionBounds> collision_bounds(
     const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, bool model_box = false);
+[[nodiscard]] std::vector<CollisionBounds> crusher_bounds(
+    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames);
 // #10434 (SSU-13): grows `box` by a hardpoint's attached model. The attached model is one collision-enabled sub-object
 // of the owner's model, whatever its meshes are: the box of all its meshes, placed at `base`, joins the box.
 void add_attached_bounds(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,

@@ -3,6 +3,7 @@
 // cases use the group sizes and header widths measured at 1920x1080 for the approved layout; no game data is read.
 
 #include "eawr/presentation/ui/build_tray_body.hpp"
+#include "eawr/presentation/ui/build_tray_queue.hpp"
 #include "eawr/presentation/ui/shell_art_edit.hpp"
 #include "ui_test_support.hpp"
 
@@ -449,6 +450,106 @@ void test_riding_takes_the_arts_ends() {
         "a plate that goes on past a band's height is not an end");
 }
 
+void test_the_row_between_the_queues() {
+    // 1920x1080, scale 1.40625. A mod's five filter buttons between its space queue and its ground queue.
+    const float ui = 1.40625F, margin = 4 * ui, least = tray::least_queue_pitch * ui;
+    const tray::Box grid{490.1F, 918.2F, 959.6F, 114.9F};
+    const std::vector<tray::Box> filters{{802.7F, 833.8F, 50.5F, 54.1F}, {875.6F, 833.3F, 50.2F, 53.5F},
+        {945.3F, 835.2F, 51.4F, 53.8F}, {1016.9F, 833.8F, 53.2F, 56.9F}, {1088.2F, 831.6F, 51.2F, 56.9F}};
+    const std::vector<tray::Box> space{{488, 804, 76, 76}, {660, 826, 75, 75}}, ground{{1197, 802, 76, 76}, {1378, 828, 76, 76}};
+    const auto found = tray::row_between_queues(filters, grid, space, ground, margin, least);
+    expect(found.has_value(), "the row stands between the bar's own queues");
+    if (!found) return;
+    const float middle = grid.x + grid.width * 0.5F;
+    expect(middle - found->gap * 0.5F <= 802.7F - margin + 0.01F && middle + found->gap * 0.5F >= 1139.4F + margin - 0.01F,
+        "the strip's halves leave the row and its margin free");
+    const auto strip = tray::queue_strip_row(grid.x, grid.right(), found->gap, 4 * ui, 3.5F * ui, 59);
+    expect(strip && strip->lane[0].second <= 802.7F && strip->lane[1].first >= 1139.4F, "seven places fit at each side");
+    struct Plate final : tray::BarPicture {
+        bool solid(const float x, const float) const override { return x >= 785.0F && x < 1162.0F; }
+    };
+    const Plate plate;
+    const auto plated = tray::row_between_queues(filters, grid, space, ground, margin, least, &plate);
+    expect(plated && middle - plated->gap * 0.5F <= 785.5F && middle + plated->gap * 0.5F >= 1161.5F,
+        "and the ends of the plate the row stands on");
+    // Nothing pushes it: the slot box with its handle (which may reach into the margin) ends below the row.
+    const float handle_top = grid.y - (20 * ui - margin);
+    expect(tray::plan_riding(filters, grid, {grid.x, handle_top, grid.width, grid.bottom() - handle_top}, margin).members.empty(),
+        "the row stays in the bar's frame");
+
+    // A mod with a filter block between the queues, but a status row under them across the bar: nothing is between.
+    auto status = filters;
+    status.push_back({460, 883, 139, 31});
+    expect(!tray::row_between_queues(status, grid, space, ground, margin, least), "a row under a queue is not between them");
+    const std::vector<tray::Box> tabs{{495, 825, 54, 56}, {549, 825, 54, 56}};
+    expect(!tray::row_between_queues(tabs, grid, {space.begin() + 1, 1}, ground, margin, least), "tabs outside the queues are not");
+    expect(!tray::row_between_queues({}, grid, space, ground, margin, least), "a bar with no such controls");
+    expect(!tray::row_between_queues(filters, grid, {}, ground, margin, least), "a bar with one queue");
+    expect(!tray::row_between_queues(filters, grid, space, ground, margin, 60 * ui), "no room beside the row for the strip");
+    // What stands higher than the queues is not in their row.
+    auto above = filters;
+    above.push_back({500, 700, 60, 60});
+    expect(tray::row_between_queues(above, grid, space, ground, margin, least).has_value(), "a control above the queues does not count");
+}
+
+void test_the_row_under_the_queues() {
+    // One pixel per reference unit, 500 high. A mod's bar: clock buttons, camera and eight filters on a plate between the
+    // slots and the queue places; the first clock button stands left of the slots.
+    const float margin = 4, reach = 12;
+    const tray::Box grid{329, 383, 699, 105};
+    const std::vector<tray::Box> row{{288, 336, 34, 35}, {328, 336, 23, 35}, {358, 336, 36, 36}, {522, 335, 36, 36},
+        {566, 335, 36, 36}, {836, 335, 36, 36}, {212, 255, 70, 17}, {292, 386, 36, 24}};
+    const std::vector<tray::Box> queues{{346, 274, 54, 54}, {611, 274, 54, 54}, {702, 274, 54, 54}, {963, 274, 54, 54}};
+    const auto under = tray::row_under_queues(row, grid, queues);
+    expect(under && near(under->x, 328) && near(under->right(), 872) && near(under->y, 335) && near(under->bottom(), 372),
+        "the row inside the tray's width lies under every queue place");
+    if (!under) return;
+    expect(!tray::row_under_queues(row, grid, {}), "a bar with no queue places");
+    expect(!tray::row_under_queues({}, grid, queues), "a bar with no such row");
+    auto status = row;
+    status.push_back({600, 300, 24, 25});
+    expect(!tray::row_under_queues(status, grid, queues), "a control as high as the queues: the row is not under them");
+
+    // A tray as tall as the slots leaves it alone; a taller one, or its handle, pushes it only as far as needed.
+    expect(near(tray::row_rise(*under, 383, 383, margin), 0), "nothing reaches the row");
+    expect(near(tray::row_rise(*under, 380, 369, margin), 0), "the handle may reach into the margin under the row");
+    expect(near(tray::row_rise(*under, 383, 363, margin), -9), "a row that has to move clears the whole handle");
+    expect(near(tray::row_rise(*under, 365, 365, margin), -7), "and the panel");
+
+    // The plate with bevelled ends beside the tray; other art starts further left.
+    struct Plate final : tray::BarPicture {
+        bool solid(const float x, const float y) const override {
+            const float bevel = std::max(0.0F, 345.0F - y);
+            return x < 227.0F || (y >= 331.0F && x >= 243.0F + bevel && x < 1073.0F - bevel);
+        }
+    };
+    const Plate plate;
+    const tray::Box covered{329, 363, 699, 125};
+    const auto whole = tray::plan_riding(row, grid, covered, margin, 0, &plate, reach);
+    expect(whole.members == std::vector<std::size_t>({0, 1, 2, 3, 4, 5}), "the button beside the tray rides with its row");
+    expect(near(whole.dy, -9), "by the row's own rise");
+    expect(whole.art.size() == 1 && near(whole.art[0].x, 243) && near(whole.art[0].right(), 1073), "with the plate's own ends");
+    // A filter that ends above the handle is in nothing's way, but it stands on the plate that moves.
+    auto mixed = row;
+    mixed[3].height = 27;
+    const auto shorter = tray::plan_riding(mixed, grid, covered, margin, 0, &plate, reach);
+    expect(shorter.members == whole.members && near(shorter.dy, whole.dy), "the shorter filter rides with its plate");
+    mixed[5].height = 20;
+    expect(tray::plan_riding(mixed, grid, covered, margin, 0, &plate, reach).members == whole.members, "so does one far from the others");
+    expect(tray::plan_riding(mixed, grid, {329, 373, 699, 115}, margin, 0, &plate, reach).members.empty(),
+        "a tray that reaches none of the row moves none of it");
+    expect(tray::plan_riding(mixed, grid, covered, margin, 0, &plate).members == std::vector<std::size_t>({1, 2, 4}),
+        "a tray that lifts only what is over it is as before (GBT-18)");
+    const auto split = tray::plan_riding(row, grid, covered, margin, 0, &plate);
+    expect(split.members == std::vector<std::size_t>({1, 2, 3, 4, 5}) && split.art.size() == 1
+            && near(split.art[0].x, 328) && near(split.art[0].right(), 1028),
+        "without that rule only what is over the tray moves");
+    auto apart = row;
+    apart[0].x = 270;
+    expect(tray::plan_riding(apart, grid, covered, margin, 0, &plate, reach).members
+            == std::vector<std::size_t>({1, 2, 3, 4, 5}), "a control further off is not of the row");
+}
+
 void test_lift_clear() {
     const tray::Box control{1380, 750, 190, 30};
     const std::vector<tray::Box> obstacles{{360, 760, 1060, 300}, {1300, 700, 200, 40}};
@@ -531,6 +632,8 @@ int main() {
     test_the_slot_grid();
     test_riding_controls();
     test_riding_takes_the_arts_ends();
+    test_the_row_between_the_queues();
+    test_the_row_under_the_queues();
     test_lift_clear();
     test_art_cuts();
     if (eawr::test::ui::failures() != 0) {

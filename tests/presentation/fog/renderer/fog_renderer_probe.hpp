@@ -5,6 +5,7 @@
 // fog_renderer_surface_probe.cpp, the step list in fog_renderer_instance_probe.cpp
 // and the verification/report writing in fog_renderer_evidence.cpp.
 
+#include "distance_fog_source.hpp"
 #include "shader_adapter.hpp"
 
 #include "eawr/presentation/fog/fog.hpp"
@@ -225,9 +226,12 @@ const sim::math::Mat3x4 unit_moved_transform = affine({{{0, 0, 1, 1.25}, {0, 1, 
 
 [[nodiscard]] eawr::assets::Texture solid_texture(const std::array<std::uint8_t, 4> rgba);
 
-[[nodiscard]] presentation::MaterialDescription batch_mesh_gloss(std::vector<presentation::MaterialBinding> bindings = {});
+[[nodiscard]] presentation::MaterialDescription batch_mesh_gloss(float rgb_scale = 1.0F);
 
 [[nodiscard]] presentation::MaterialDescription batch_mesh_alpha(const float rgb_scale = 1.0F);
+
+// The text the renderer uploads for a BatchMesh program: the adapter with the distance fog step (R-FOG-06), default curve.
+[[nodiscard]] std::string uploaded_batch_mesh(std::string_view adapter);
 
 [[nodiscard]] presentation::MaterialDescription modern(const std::string_view program,
     std::vector<presentation::MaterialBinding> bindings = {});

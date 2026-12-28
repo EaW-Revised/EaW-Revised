@@ -33,8 +33,19 @@ inline constexpr std::string_view lobby_connections_waiting = "Waiting for all p
 inline constexpr std::string_view lobby_connections_explanation = "Every pair must connect before Start; My connections shows only your own links.";
 enum class LanPhase { idle, connecting, handshake, setup, barrier, running, reconnecting, resyncing, ended };
 enum class LanReason { none, version, build, identity, refused, timeout, desync, peer_left, cancelled };
+[[nodiscard]] inline std::string_view lan_setup_connection_message(std::string_view code) {
+    if (code == "EAWR-NET-0305") return "Connection to another player was lost during game setup.";
+    if (code == "EAWR-NET-0306") return "Timed out waiting for all players to finish loading the game.";
+    return {};
+}
+[[nodiscard]] inline std::string lan_load_timeout_message(const std::string& names, bool local) {
+    if (names.empty()) return "The battle start was not confirmed in time.";
+    if (local) return "Your game did not finish loading in time. Players still loading: " + names + ".";
+    return "Timed out waiting for " + names + " to finish loading the battle.";
+}
 [[nodiscard]] inline bool lan_connection_loss(std::string_view code) {
-    return code == net::session_errors::stalled || code == net::session_errors::link_closed || code == net::departure_errors::timeout;
+    return code == net::session_errors::stalled || code == net::session_errors::link_closed || code == net::departure_errors::timeout
+        || !lan_setup_connection_message(code).empty();
 }
 enum class LanRecovery { none, waiting, held, catching_up, proving, rejoin_failed, desync, resyncing, recovered, failed };
 // One match seat as the in-match roster shows it (names and lobby choices from the room, link state from the session).
@@ -88,6 +99,7 @@ struct LanView {
     presentation::ui::NetStallSnapshot net_stall;
     std::uint64_t net_input_delay{}, net_lead_ticks{};
     double net_local_tick_ms{}, net_poll_gap_ms{};
+    double net_tick_ms{1000.0 / 30.0}; // one tick at the agreed battle speed
     net::MatchOptions options{};
     bool clock_paused{};
     std::uint64_t session_tick{}, world_tick{}, pause_change_tick{};
@@ -102,6 +114,7 @@ struct LanView {
     bool credential_provider_available{};
     std::string reconnect_unavailable{"Reconnect requires a confidential credential provider."};
     std::string diagnostic_code;
+    bool load_cancelled{}; // Leave the battle and show the room's timeout notice in the lobby.
     net::PeerIndex reconnect_seat{};
     std::uint64_t recovery_epoch{};
     LanRecovery recovery{LanRecovery::none};
@@ -217,6 +230,8 @@ private:
 // The detail logged beside a failure code: the message of lobby and setup codes, with paths cut and bounded;
 // empty for every other code, whose messages may name players or addresses.
 [[nodiscard]] std::string failure_log_detail(const core::Diagnostic& diagnostic);
+// The same for a refusal the lobby shows (#7533): longer, and also with the message of content and campaign codes.
+[[nodiscard]] std::string lobby_refusal_log_detail(const core::Diagnostic& diagnostic);
 // Start failures always reach lobby feedback; only OS entropy failure closes the room.
 void handle_online_start_failure(const core::Diagnostic& error,
     const std::function<void(const core::Diagnostic&)>& feedback,
@@ -322,9 +337,12 @@ struct LanLobbyState {
     // a guest preparing its own copy. Empty when nothing is being prepared. It changes once per minute.
     bool start_preparing{};
     std::string prepare_status;
+    // This guest has restored the host's saved game: it has nothing to accept and waits for the host's Start.
+    bool saved_game_restored{};
     // Campaign rooms: each player's check of the host's mods, in seat order (the host is always done). `known` is false on a guest
     // until the host has reported, so nothing is claimed that is not known.
-    struct ModCheck { net::PeerIndex peer{}; bool done{}; };
+    // `prompt_open` (host only, #9009): that player's check found a difference and waits for the player's own answer.
+    struct ModCheck { net::PeerIndex peer{}; bool done{}; bool prompt_open{}; };
     std::vector<ModCheck> mod_checks;
     bool mod_checks_known{};
 };
@@ -358,6 +376,8 @@ public:
     virtual void configure_lobby(std::string, std::uint32_t, std::vector<skirmish::SetupMap>, LanLobbyBuilder) {}
     // #10946: decodes a pending entry of the configured map list before the room reads its teams.
     virtual void configure_map_resolver(std::shared_ptr<skirmish::SetupMapResolver>) {}
+    // AB-45: this player's "abilities default to autofire" preference, agreed through its room seat.
+    virtual void set_lobby_autofire(bool) {}
     virtual void configure_skirmish_content(std::function<core::Result<core::PreparedContentIdentity>()>) {}
     virtual bool lobby_select(net::LobbySelection) { return false; }
     virtual bool lobby_assign(net::PeerIndex, net::LobbySelection) { return false; }
@@ -368,6 +388,9 @@ public:
     virtual void lobby_leave() {}
     virtual std::optional<LanLobbyState> lobby_state() const { return {}; }
     virtual void accept_mod_review() {}
+    // Guest, during its mod review: whether the "Mods differ" prompt is on screen, so the host can say what it waits for (#9009).
+    // Call it as often as wanted; only a change is sent.
+    virtual void report_mod_prompt(bool /*open*/) {}
     // Host, nonblocking: the mod description changed after the room was opened (its content digests finished). Guests compare it
     // when they can. Returns false when this match cannot send it. Never delays Start or any join.
     virtual bool refresh_host_mod_description(std::vector<std::uint8_t>) { return false; }

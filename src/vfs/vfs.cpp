@@ -1,5 +1,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "vfs_internal.hpp"
+#include "patch_merge.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/vfs/binary_file.hpp"
 
@@ -406,6 +408,15 @@ core::Result<ManifestResolution> resolve_manifest_mount(
         auto canonical_relative = canonicalize(relative);
         if (!canonical_relative) {
             auto diagnostic = canonical_relative.error();
+            // The launcher logs this diagnostic. Keep a short UTF-8 prefix of a rejected declaration.
+            constexpr std::size_t preview_bytes = 256;
+            if (diagnostic.logical_path && diagnostic.logical_path->size() > preview_bytes) {
+                auto& path = *diagnostic.logical_path;
+                std::size_t cut = preview_bytes;
+                while (cut > 0 && (static_cast<unsigned char>(path[cut]) & 0xC0u) == 0x80u) --cut;
+                path.resize(cut);
+                path += "...";
+            }
             diagnostic.code = std::string(diagnostic_codes::manifest_invalid);
             diagnostic.source_id = result.manifest_source_id;
             return core::Result<void>::failure(std::move(diagnostic));
@@ -537,9 +548,27 @@ core::Result<ManifestResolution> resolve_manifest_mount(
 }
 
 std::filesystem::path mod_data_root(const std::filesystem::path& root) {
-    // The non-throwing overload: a folder on a drive the host does not have is not a directory, never an exception.
+    if (root.empty()) return root;
+    // The non-throwing overloads: a folder on a drive the host does not have is not a directory, never an exception.
     std::error_code error;
-    return !root.empty() && std::filesystem::is_directory(root / "Data", error) ? root / "Data" : root;
+    if (auto exact = root / "Data"; std::filesystem::is_directory(exact, error)) return exact;
+    // Any other spelling counts too, as in mod discovery. Native characters: converting a name can throw on Windows.
+    const auto named_data = [](const std::filesystem::path& name) {
+        constexpr std::string_view wanted = "data";
+        const auto& text = name.native();
+        return std::equal(text.begin(), text.end(), wanted.begin(), wanted.end(), [](const auto have, const char want) {
+            return have == want || (have >= 'A' && have <= 'Z' && have + ('a' - 'A') == want);
+        });
+    };
+    // With several spellings the first in name order, because the disk lists them in no fixed order.
+    std::filesystem::path found;
+    error.clear();
+    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+        std::error_code type_error;
+        if (named_data(it->path().filename()) && it->is_directory(type_error) && (found.empty() || it->path() < found))
+            found = it->path();
+    }
+    return found.empty() ? root : found;
 }
 
 bool insert_revised_layer(std::vector<LayerRoot>& roots, const bool enabled,
@@ -813,7 +842,32 @@ struct Vfs::Impl {
         AssetRecord record;
         std::filesystem::path native_path;
         std::uint64_t offset{0};
+        std::shared_ptr<const std::string> merged{}; // the text after the submod patches; record.size is its size
+        std::uint64_t shipped_size{0};               // the size of its file, once merged
+
+        // The first `size` bytes.
+        [[nodiscard]] core::Result<std::vector<std::byte>> read(const std::uint64_t size) const {
+            using Bytes = core::Result<std::vector<std::byte>>;
+            if (record.size > max_asset_bytes || record.size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                return Bytes::failure(error(diagnostic_codes::archive_limit, "asset exceeds the bounded read limit",
+                    record.canonical_path, record.source_id));
+            std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+            if (merged) {
+                std::copy_n(reinterpret_cast<const std::byte*>(merged->data()), bytes.size(), bytes.data());
+                return Bytes::success(std::move(bytes));
+            }
+            BinaryFile input(native_path.c_str());
+            if (!input) return Bytes::failure(native_io_error(native_path, "cannot read asset source", record.canonical_path, record.source_id));
+            if (!input.seek(offset)) return Bytes::failure(error(diagnostic_codes::native_io, "cannot seek asset source",
+                record.canonical_path, record.source_id));
+            if (!input.read_exact(bytes.data(), bytes.size())) return Bytes::failure(error(diagnostic_codes::native_io,
+                "short read from asset source", record.canonical_path, record.source_id));
+            return Bytes::success(std::move(bytes));
+        }
     };
+    struct PatchSources;
+    void merge_patches();
+    std::vector<PatchFeature> features;
     std::vector<StoredAsset> assets;
     std::vector<std::string> layer_ids;
     std::unordered_map<std::string, std::vector<std::size_t>> by_path;
@@ -829,6 +883,195 @@ struct Vfs::Impl {
     mutable std::mutex archive_names_mutex;
     mutable std::map<std::filesystem::path, std::map<std::pair<std::uint64_t, std::uint64_t>, std::set<std::string>>> archive_names;
 };
+
+namespace {
+std::vector<std::string>& skipped_features() {
+    static std::vector<std::string> names;
+    return names;
+}
+ScriptCheck& script_check() {
+    static ScriptCheck check = nullptr;
+    return check;
+}
+bool& refuses_unfit() {
+    static bool refuses = false;
+    return refuses;
+}
+} // namespace
+
+void refuse_unfit_patches(const ScriptCheck check) {
+    script_check() = check;
+    refuses_unfit() = check != nullptr;
+}
+
+void check_patched_scripts(const ScriptCheck check) {
+    script_check() = check;
+    refuses_unfit() = false;
+}
+
+namespace {
+struct RefusedFeatures {
+    std::mutex mutex;
+    std::vector<PatchFeature> features;
+};
+RefusedFeatures& refused_features() {
+    static RefusedFeatures refused;
+    return refused;
+}
+} // namespace
+
+std::vector<PatchFeature> refused_patch_features() {
+    auto& refused = refused_features();
+    const std::lock_guard lock(refused.mutex);
+    return refused.features;
+}
+
+void skip_patch_features(std::vector<std::string> names) {
+    for (auto& name : names) name = ascii_lower(name);
+    skipped_features() = std::move(names);
+}
+
+// What one layer's patches see: its own files and those of the layers below it.
+struct Vfs::Impl::PatchSources final : patch::Sources {
+    Impl& files;
+    std::map<std::string, std::size_t> rank; // layer -> place in the mount list, 0 the strongest
+    std::string layer;
+    bool below{}; // without the files of `layer` itself
+    std::optional<std::map<std::string, std::vector<std::string>>> by_script; // file name without extension -> paths
+    std::map<const StoredAsset*, std::vector<std::size_t>> changed; // asset -> the features that changed it, in merge order
+    std::map<const StoredAsset*, std::vector<patch::Mark>> written; // asset -> which of them wrote what in it
+
+    explicit PatchSources(Impl& owner) : files(owner) {
+        for (std::size_t at = 0; at < owner.layer_ids.size(); ++at) rank.emplace(owner.layer_ids[at], at);
+    }
+    [[nodiscard]] StoredAsset* target(const std::string& path) const {
+        const auto found = files.by_path.find(path);
+        if (found == files.by_path.end()) return nullptr;
+        for (const auto index : found->second)
+            if (rank.at(files.assets[index].record.layer_id) >= rank.at(layer) + (below ? 1U : 0U)) return &files.assets[index];
+        return nullptr;
+    }
+    [[nodiscard]] static std::optional<std::string> shipped(const StoredAsset& asset) {
+        StoredAsset raw = asset;
+        raw.merged.reset();
+        if (asset.merged) raw.record.size = asset.shipped_size;
+        const auto bytes = raw.read(raw.record.size);
+        if (!bytes) return std::nullopt;
+        return std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+    }
+    std::optional<std::string> current(const std::string& path) override {
+        const auto* asset = target(path);
+        if (!asset) return std::nullopt;
+        return asset->merged ? std::optional(*asset->merged) : shipped(*asset);
+    }
+    std::optional<std::string> original(const std::string& path) override {
+        const auto* asset = target(path);
+        return asset ? shipped(*asset) : std::nullopt;
+    }
+    std::optional<std::string> side(const std::string& name) override {
+        const auto path = canonicalize(patch_folder + name);
+        if (!path || !path.value().starts_with(patch_folder)) return std::nullopt;
+        const auto found = files.by_path.find(path.value());
+        if (found == files.by_path.end()) return std::nullopt;
+        for (const auto index : found->second)
+            if (files.assets[index].record.layer_id == layer && files.assets[index].record.origin == AssetOrigin::loose)
+                return shipped(files.assets[index]);
+        return std::nullopt;
+    }
+    std::vector<patch::Earlier> earlier(const std::string& path) override {
+        std::vector<patch::Earlier> out;
+        const auto found = changed.find(target(path));
+        if (found == changed.end()) return out;
+        for (const auto at : found->second)
+            for (const auto& edit : files.features[at].edits) if (edit.path == path) out.push_back({files.features[at].id(), &edit});
+        return out;
+    }
+    std::vector<patch::Mark> marks(const std::string& path) override {
+        const auto found = written.find(target(path));
+        return found == written.end() ? std::vector<patch::Mark>{} : found->second;
+    }
+    std::string feature(const std::size_t writer) override { return files.features[writer].id(); }
+    std::vector<std::string> scripts(const std::string& name) override {
+        if (!by_script) {
+            by_script.emplace();
+            for (const auto& [path, unused] : files.by_path) {
+                static_cast<void>(unused);
+                if (!path.starts_with("data/scripts/") || !path.ends_with(".lua")) continue;
+                const auto begin = path.rfind('/') + 1;
+                (*by_script)[path.substr(begin, path.size() - begin - 4)].push_back(path);
+            }
+        }
+        std::vector<std::string> texts;
+        if (const auto found = by_script->find(name); found != by_script->end())
+            for (const auto& path : found->second) if (auto text = current(path)) texts.push_back(std::move(*text));
+        return texts;
+    }
+};
+
+// Weakest layer first, then by file name, so that a stronger submod sees and overrides the changes of a weaker one.
+void Vfs::Impl::merge_patches() {
+    std::vector<std::size_t> patches;
+    for (std::size_t at = 0; at < assets.size(); ++at) {
+        const auto& record = assets[at].record;
+        if (record.origin == AssetOrigin::loose && record.canonical_path.starts_with(patch_folder)
+            && record.canonical_path.ends_with(".eawpatch")) patches.push_back(at);
+    }
+    if (patches.empty()) return;
+    PatchSources sources(*this);
+    std::sort(patches.begin(), patches.end(), [&](const std::size_t a, const std::size_t b) {
+        const auto left = sources.rank.at(assets[a].record.layer_id), right = sources.rank.at(assets[b].record.layer_id);
+        return left != right ? left > right : assets[a].record.canonical_path < assets[b].record.canonical_path;
+    });
+    constexpr std::size_t prefix = std::string_view(patch_folder).size(), suffix = std::string_view(".eawpatch").size();
+    for (const auto at : patches) {
+        const auto& record = assets[at].record;
+        PatchFeature feature;
+        feature.name = record.canonical_path.substr(prefix, record.canonical_path.size() - prefix - suffix);
+        feature.layer_id = sources.layer = record.layer_id;
+        const auto& skipped = skipped_features();
+        if (std::any_of(skipped.begin(), skipped.end(), [&](const std::string& name) { return name == feature.name || name == ascii_lower(feature.id()); })) {
+            feature.state = PatchState::skipped;
+            features.push_back(std::move(feature));
+            continue;
+        }
+        const auto text = PatchSources::shipped(assets[at]);
+        patch::Outcome outcome;
+        if (text) outcome = patch::apply(*text, sources);
+        else outcome.problem = "the patch file cannot be read";
+        if (const auto check = script_check()) for (const auto& [path, merged] : outcome.files) {
+            if (!path.ends_with(".lua")) continue;
+            const auto wrong = check(path, merged);
+            if (wrong.empty()) continue;
+            patch::Outcome refused;
+            refused.problem = path.substr(5) + ": the merged script does not compile: " + wrong;
+            outcome = std::move(refused); // ends the life of `path`
+            break;
+        }
+        if (!outcome.problem.empty()) {
+            feature.state = PatchState::failed;
+            feature.problem = std::move(outcome.problem);
+        }
+        feature.notes = std::move(outcome.notes);
+        feature.edits = std::move(outcome.edits);
+        for (auto& [path, merged] : outcome.files) {
+            auto* asset = sources.target(path);
+            if (&assets[by_path.at(path).front()] != asset)
+                feature.notes.push_back(path.substr(5) + ": not used, a stronger mod has its own copy of this file");
+            if (!asset->merged) asset->shipped_size = asset->record.size;
+            asset->record.size = merged.size();
+            asset->merged = std::make_shared<const std::string>(std::move(merged));
+            auto& changed = sources.changed[asset];
+            for (const auto before : changed)
+                if (features[before].layer_id == feature.layer_id) features[before].merged.erase(path);
+            changed.push_back(features.size());
+            auto& marks = sources.written[asset] = std::move(outcome.marks.at(path));
+            for (auto& mark : marks) if (mark.writer == patch::this_feature) mark.writer = features.size();
+            feature.merged.emplace(path, asset->merged);
+            feature.files.push_back(path);
+        }
+        features.push_back(std::move(feature));
+    }
+}
 
 struct Vfs::ContentReads {
     mutable std::mutex mutex;
@@ -970,7 +1213,40 @@ std::span<const std::string> Vfs::layer_ids() const noexcept {
     return impl_ ? std::span<const std::string>(impl_->layer_ids) : std::span<const std::string>{};
 }
 
-core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
+std::span<const PatchFeature> Vfs::patch_features() const noexcept {
+    if (source_) return source_->patch_features();
+    return impl_ ? std::span<const PatchFeature>(impl_->features) : std::span<const PatchFeature>{};
+}
+
+PatchDraft Vfs::draft_patch(const std::string_view logical_path, const std::string& layer_id) const {
+    if (source_) return source_->draft_patch(logical_path, layer_id);
+    PatchDraft result;
+    const auto path = canonicalize(logical_path);
+    const auto refuse = [&](std::string why) { result.problem = std::move(why); return result; };
+    if (!impl_ || !path || !path.value().starts_with("data/") || path.value().starts_with("data/eawr/")) return refuse("not a path of a game file below Data");
+    Impl::PatchSources sources(*impl_);
+    if (!sources.rank.contains(layer_id)) return refuse("this submod is not mounted");
+    sources.layer = layer_id;
+    const auto* copy = sources.target(path.value());
+    if (!copy || copy->record.layer_id != layer_id) return refuse("the submod has no copy of this file");
+    for (const auto& feature : impl_->features)
+        if (feature.layer_id == layer_id && std::find(feature.files.begin(), feature.files.end(), path.value()) != feature.files.end())
+            return refuse("the submod already patches this file in \"" + feature.name + "\"");
+    const auto edited = Impl::PatchSources::shipped(*copy);
+    if (!edited) return refuse("the edited copy cannot be read");
+    const std::string shown = copy->record.original_path.size() == path.value().size() ? copy->record.original_path.substr(5) : path.value().substr(5);
+    sources.below = true;
+    const auto* base = sources.target(path.value());
+    if (base) result.base_layer = base->record.layer_id;
+    auto draft = patch::draft(path.value(), shown, *edited, sources);
+    result.problem = std::move(draft.problem);
+    result.text = std::move(draft.patch);
+    result.changes = draft.changes;
+    result.notes = std::move(draft.notes);
+    return result;
+}
+
+core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers, const bool merge_patches) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::vfs);
     if (ordered_layers.empty()) {
         return core::Result<Vfs>::failure(error(diagnostic_codes::mount_invalid, "at least one layer is required"));
@@ -1118,6 +1394,22 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
         auto indexed = step.archive ? index_archive(*step.layer, *step.archive) : index_loose(*step.layer);
         if (!indexed) return core::Result<Vfs>::failure(indexed.error());
     }
+    if (merge_patches) impl->merge_patches();
+    if (merge_patches && refuses_unfit()) {
+        std::string problems;
+        std::vector<PatchFeature> unfit;
+        for (const auto& feature : impl->features) if (feature.state == PatchState::failed) {
+            problems += "\n- \"" + feature.name + "\" of " + feature.layer_id + ": " + feature.problem;
+            unfit.push_back(feature);
+        }
+        {
+            auto& refused = refused_features();
+            const std::lock_guard lock(refused.mutex);
+            refused.features = std::move(unfit);
+        }
+        if (!problems.empty()) return core::Result<Vfs>::failure(error(diagnostic_codes::patch_unfit,
+            "these submod features do not fit the installed mods; switch them off by name or update the submod:" + problems));
+    }
     return core::Result<Vfs>::success(Vfs(std::move(impl)));
 }
 
@@ -1157,13 +1449,14 @@ std::optional<ReadLocation> Vfs::read_location(const AssetRecord& candidate) con
     if (found == impl_->by_path.end()) return std::nullopt;
     for (const auto index : found->second) {
         const auto& asset = impl_->assets[index];
-        if (asset.record == candidate) return ReadLocation{asset.native_path.generic_string(), asset.offset, asset.native_path};
+        if (asset.record == candidate && !asset.merged) return ReadLocation{asset.native_path.generic_string(), asset.offset, asset.native_path};
     }
     return std::nullopt;
 }
 
 struct RangeReader::State {
     BinaryFile stream;
+    std::string path; // the open file
     std::uint64_t base{0};
     std::uint64_t size{0};
 };
@@ -1178,12 +1471,19 @@ bool RangeReader::read(const std::uint64_t offset, const std::span<std::byte> ou
     return state_->stream.seek(state_->base + offset) && state_->stream.read_exact(out.data(), out.size());
 }
 
-std::optional<RangeReader> Vfs::open_range(const AssetRecord& candidate) const {
+std::optional<RangeReader> Vfs::open_range(const AssetRecord& candidate) const { return open_range(candidate, std::nullopt); }
+
+std::optional<RangeReader> Vfs::open_range(const AssetRecord& candidate, std::optional<RangeReader> previous) const {
     const auto where = read_location(candidate); // the same restriction: a view with a content contract has no native bytes
     if (!where) return std::nullopt;
-    auto state = std::make_unique<RangeReader::State>();
-    state->stream.open(std::filesystem::path(where->source).c_str());
-    if (!state->stream) return std::nullopt;
+    std::unique_ptr<RangeReader::State> state;
+    if (previous && previous->state_ && previous->state_->path == where->source) state = std::move(previous->state_);
+    else {
+        state = std::make_unique<RangeReader::State>();
+        state->stream.open(std::filesystem::path(where->source).c_str());
+        if (!state->stream) return std::nullopt;
+        state->path = where->source;
+    }
     state->base = where->offset;
     state->size = candidate.size;
     return RangeReader(std::move(state));
@@ -1195,7 +1495,7 @@ std::optional<SourceStamp> Vfs::source_stamp(const AssetRecord& candidate) const
     if (found == impl_->by_path.end()) return std::nullopt;
     for (const auto index : found->second) {
         const auto& asset = impl_->assets[index];
-        if (!(asset.record == candidate)) continue;
+        if (!(asset.record == candidate) || asset.merged) continue;
         std::optional<std::pair<std::uint64_t, std::int64_t>> container;
         {
             const std::lock_guard lock(impl_->stamps_mutex);
@@ -1243,6 +1543,10 @@ std::optional<std::string> Vfs::view_identity() const {
         number(asset.record.size);
         number(asset.offset);
         if (asset.record.origin == AssetOrigin::archive) archives.insert(asset.native_path);
+        if (asset.merged) {
+            text("merged");
+            text(*asset.merged);
+        }
     }
     for (const auto& archive : archives) {
         text(archive.generic_string());
@@ -1291,22 +1595,7 @@ core::Result<std::vector<std::byte>> Vfs::open(const std::string_view logical_pa
             diagnostic_codes::not_found, "asset is not present in the mounted view", canonical.value()));
     }
     const auto& asset = impl_->assets[found->second.front()];
-    if (asset.record.size > max_asset_bytes ||
-        asset.record.size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-        return core::Result<std::vector<std::byte>>::failure(error(
-            diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical.value(), asset.record.source_id));
-    }
-    BinaryFile input(asset.native_path.c_str());
-    if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
-        asset.native_path, "cannot read asset source", canonical.value(), asset.record.source_id));
-    if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
-        diagnostic_codes::native_io, "cannot seek asset source", canonical.value(), asset.record.source_id));
-    std::vector<std::byte> bytes(static_cast<std::size_t>(asset.record.size));
-    if (!input.read_exact(bytes.data(), bytes.size())) {
-        return core::Result<std::vector<std::byte>>::failure(error(
-            diagnostic_codes::native_io, "short read from asset source", canonical.value(), asset.record.source_id));
-    }
-    return core::Result<std::vector<std::byte>>::success(std::move(bytes));
+    return asset.read(asset.record.size);
 }
 
 core::Result<std::vector<std::byte>> Vfs::open_prefix(const std::string_view logical_path,
@@ -1326,22 +1615,7 @@ core::Result<std::vector<std::byte>> Vfs::open_prefix(const std::string_view log
             diagnostic_codes::not_found, "asset is not present in the mounted view", canonical.value()));
     }
     const auto& asset = impl_->assets[found->second.front()];
-    if (asset.record.size > max_asset_bytes ||
-        asset.record.size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-        return core::Result<std::vector<std::byte>>::failure(error(
-            diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical.value(), asset.record.source_id));
-    }
-    BinaryFile input(asset.native_path.c_str());
-    if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
-        asset.native_path, "cannot read asset source", canonical.value(), asset.record.source_id));
-    if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
-        diagnostic_codes::native_io, "cannot seek asset source", canonical.value(), asset.record.source_id));
-    std::vector<std::byte> bytes(static_cast<std::size_t>(std::min(asset.record.size, max_bytes)));
-    if (!input.read_exact(bytes.data(), bytes.size())) {
-        return core::Result<std::vector<std::byte>>::failure(error(
-            diagnostic_codes::native_io, "short read from asset source", canonical.value(), asset.record.source_id));
-    }
-    return core::Result<std::vector<std::byte>>::success(std::move(bytes));
+    return asset.read(std::min(asset.record.size, max_bytes));
 }
 
 core::Result<std::vector<std::byte>> Vfs::open(const AssetRecord& candidate, const std::string_view archive_name) const {
@@ -1365,8 +1639,8 @@ core::Result<std::vector<std::byte>> Vfs::open(const AssetRecord& candidate, con
     for (const auto index : found->second) {
         const auto& asset = impl_->assets[index];
         if (asset.record != candidate) continue;
-        const auto& canonical_path = candidate.canonical_path;
-        if (candidate.origin == AssetOrigin::archive && !archive_name.empty()) {
+        // A merged asset keeps the archive entry it came from; its size no longer names that entry.
+        if (candidate.origin == AssetOrigin::archive && !archive_name.empty() && !asset.merged) {
             std::lock_guard lock(impl_->archive_names_mutex);
             auto names = impl_->archive_names.find(asset.native_path);
             if (names == impl_->archive_names.end()) {
@@ -1383,22 +1657,7 @@ core::Result<std::vector<std::byte>> Vfs::open(const AssetRecord& candidate, con
             const auto name = names->second.find(std::pair{asset.offset, candidate.size});
             if (name == names->second.end() || !name->second.contains(std::string(archive_name))) continue;
         }
-        if (asset.record.size > max_asset_bytes ||
-            asset.record.size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-            return core::Result<std::vector<std::byte>>::failure(error(
-                diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", canonical_path, asset.record.source_id));
-        }
-        BinaryFile input(asset.native_path.c_str());
-        if (!input) return core::Result<std::vector<std::byte>>::failure(native_io_error(
-            asset.native_path, "cannot read asset source", canonical_path, asset.record.source_id));
-        if (!input.seek(asset.offset)) return core::Result<std::vector<std::byte>>::failure(error(
-            diagnostic_codes::native_io, "cannot seek asset source", canonical_path, asset.record.source_id));
-        std::vector<std::byte> bytes(static_cast<std::size_t>(asset.record.size));
-        if (!input.read_exact(bytes.data(), bytes.size())) {
-            return core::Result<std::vector<std::byte>>::failure(error(
-                diagnostic_codes::native_io, "short read from asset source", canonical_path, asset.record.source_id));
-        }
-        return core::Result<std::vector<std::byte>>::success(std::move(bytes));
+        return asset.read(asset.record.size);
     }
     return core::Result<std::vector<std::byte>>::failure(error(
         diagnostic_codes::not_found, "candidate is not present in the mounted view", candidate.canonical_path));
@@ -1427,6 +1686,15 @@ core::Result<void> Vfs::read_chunks(const AssetRecord& candidate, const std::spa
             if (asset.record != candidate) continue;
             if (candidate.size > max_asset_bytes) return core::Result<void>::failure(error(
                 diagnostic_codes::archive_limit, "asset exceeds the bounded read limit", candidate.canonical_path, candidate.source_id));
+            if (asset.merged) {
+                for (std::size_t at = 0; at < asset.merged->size();) {
+                    const auto count = std::min(buffer.size(), asset.merged->size() - at);
+                    std::copy_n(reinterpret_cast<const std::byte*>(asset.merged->data()) + at, count, buffer.data());
+                    consume(buffer.first(count));
+                    at += count;
+                }
+                return core::Result<void>::success();
+            }
             BinaryFile input(asset.native_path.c_str());
             if (!input) return core::Result<void>::failure(native_io_error(
                 asset.native_path, "cannot read asset source", candidate.canonical_path, candidate.source_id));

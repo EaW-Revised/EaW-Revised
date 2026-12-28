@@ -7,7 +7,9 @@
 #include "ui_test_support.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 
 namespace {
@@ -52,6 +54,64 @@ void test_reinforcement_during_movie() {
     expect(ui::reinforcement_available(true, true, false), "the tactical shell shows the pane, in space and on land");
 }
 
+// The panels under a camera shot: no update while the shot hides them, the current state on the first shown frame.
+void test_panels_during_a_camera_shot() {
+    expect(ui::command_panels_update(true, false), "the shown shell updates every frame");
+    expect(ui::command_panels_update(true, true), "a shot that leaves the shell shown keeps its panels current");
+    expect(!ui::command_panels_update(false, true), "a camera shot hides the shell: no panel update");
+    expect(ui::command_panels_update(false, false),
+           "overview or hidden interface: the player still commands, the reinforcement key reads the pane");
+    const ui::ReinforcementPaneEvents taken{true, false, 4};
+    expect(!ui::production_panel_update(false, true, taken, taken), "hidden by the shot and nothing happened: skipped");
+    expect(ui::production_panel_update(false, true, taken, {false, false, 4}), "lost permission reaches the hidden pane");
+    expect(ui::production_panel_update(false, true, taken, {true, true, 4}), "an emptied pool reaches the hidden pane");
+    expect(ui::production_panel_update(false, true, taken, {true, false, 5}), "an arrival reaches the hidden pane");
+
+    // The pane's own memory (EawrProductionPanel::show): open until permission is lost, flashing from the last arrival
+    // until it is opened, loses permission or runs empty. One copy takes every frame, the other what the gate lets through.
+    struct Pane {
+        bool open{true};
+        std::uint64_t arrivals{};
+        std::optional<int> flash_from;
+        int credits{};
+        void show(const ui::ReinforcementPaneEvents& now, const int arrival_frame, const int credits_now) {
+            if (now.arrivals != arrivals) flash_from = arrival_frame;
+            arrivals = now.arrivals;
+            if (!now.allowed) open = false;
+            if (open || !now.allowed || now.pool_empty) flash_from.reset();
+            credits = credits_now;
+        }
+        bool operator==(const Pane&) const = default;
+    };
+    // Every sequence of four hidden frames, each one of: nothing, permission off, permission on, pool empties, unit arrives.
+    int skipped = 0;
+    for (int code = 0; code < 5 * 5 * 5 * 5; ++code) for (const bool opened : {true, false}) {
+        Pane every, gated;
+        every.open = gated.open = opened;
+        ui::ReinforcementPaneEvents now{true, false, 0}, taken_events{};
+        int arrival_frame = 0;
+        const auto frame = [&](const int at, const bool shown) {
+            every.show(now, arrival_frame, at);
+            if (ui::production_panel_update(shown, !shown, taken_events, now)) {
+                gated.show(now, arrival_frame, at);
+                taken_events = now;
+            } else ++skipped;
+        };
+        frame(0, true);
+        int rest = code;
+        for (int at = 1; at <= 4; ++at, rest /= 5) {
+            if (rest % 5 == 1) now.allowed = false;
+            if (rest % 5 == 2) now.allowed = true;
+            if (rest % 5 == 3) now.pool_empty = true;
+            if (rest % 5 == 4) { now.pool_empty = false; ++now.arrivals; arrival_frame = at; }
+            frame(at, false);
+        }
+        frame(5, true);
+        expect(every == gated, "first shown frame equals the pane that took every frame, sequence " + std::to_string(code));
+    }
+    expect(skipped > 0, "the hidden frames were in fact skipped");
+}
+
 void test_fade() {
     ui::OverviewFade fade;
     expect(!fade.next_frame() && fade.drawn_frames() == 0, "no fade before a level change");
@@ -81,6 +141,7 @@ void test_fade() {
 int main() {
     test_visibility();
     test_reinforcement_during_movie();
+    test_panels_during_a_camera_shot();
     test_fade();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " overview UI check(s) failed\n";

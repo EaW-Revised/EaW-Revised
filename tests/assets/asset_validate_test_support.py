@@ -153,17 +153,17 @@ CANDIDATE_ENVIRONMENTS: list[list[tuple[int, bytes]] | bytes] = [
         (0x14, b"Faulty\x00"),
         (0x01, float1(1.0) * 2),                                    # wrong_size: 8 of 12
         (0x02, float3(0.0, float("nan"), 0.0)),                     # nonfinite
-        (0x03, float1(1.0)),                                        # malformed first ...
-        (0x03, float3(1.0, 1.0, 1.0)),                              # ... valid later
+        (0x03, float1(1.0)),                                        # a short float3 fails the field ...
+        (0x03, float3(1.0, 1.0, 1.0)),                              # ... beside a readable one
         (0x04, float3(0.2, 0.2, 0.2)),                              # valid first ...
         (0x04, float3(float("inf"), 0.0, 0.0)),                     # ... nonfinite later
         (0x05, float1(float("-inf"))),                              # nonfinite
         (0x06, b""),                                                # wrong_size: 0 of 4
-        (0x07, float3(1.0, 2.0, 3.0)),                              # wrong_size: float3 in a float slot
+        (0x07, float3(1.0, 2.0, 3.0)),                              # decoded: a float3 read as its prefix
         (0x20, float1(4.0)),                                        # unknown ID
         (0x08, float1(0.0)), (0x09, float1(0.0)), (0x0a, float1(0.0)),
         (0x0b, float1(0.1)), (0x0c, float1(0.2)), (0x0d, float1(0.3)),
-        (0x0b, float1(0.4)), (0x0b, b"\x00"),                       # repeated: first valid kept
+        (0x0b, float1(0.4)), (0x0b, b"\x00"),                       # repeated: last readable kept
     ],
     [(0x14, b"Empty\x00"), (0x19, b"NoSky\x00")],
 ]
@@ -195,7 +195,7 @@ def candidate_ledger_fixture() -> tuple[bytes, list[list[int]]]:
 
 
 def expected_candidate_rows(minis: list[tuple[int, bytes]], offsets: list[int]) -> list[dict]:
-    """First-occurrence, shape-only reading, derived here from the raw minis."""
+    """Last readable occurrence (R-DEC-02 to R-DEC-04), derived here from the raw minis."""
     rows = []
     for identifier in range(14):
         expected = 12 if identifier < 5 else 4
@@ -204,14 +204,17 @@ def expected_candidate_rows(minis: list[tuple[int, bytes]], offsets: list[int]) 
                "status": "missing", "observed_size": 0,
                "selected_field_ordinal": None, "selected_byte_offset": None}
         if ordinals:
-            selected = ordinals[0]
+            long_enough = [index for index in ordinals if len(minis[index][1]) >= expected]
+            too_short = [index for index in ordinals if len(minis[index][1]) < expected]
+            # A short scalar is skipped beside a readable one; a short float3 fails the field.
+            selected = (too_short if too_short and (expected == 12 or not long_enough) else long_enough)[-1]
             payload = minis[selected][1]
             row.update(selected_field_ordinal=selected, selected_byte_offset=offsets[selected],
                        observed_size=len(payload))
-            if len(payload) != expected:
+            if len(payload) < expected:
                 row["status"] = "wrong_size"
             elif any(value != value or value in (float("inf"), float("-inf"))
-                     for value in struct.unpack(f"<{expected // 4}f", payload)):
+                     for value in struct.unpack(f"<{expected // 4}f", payload[:expected])):
                 row["status"] = "nonfinite"
             else:
                 row["status"] = "decoded"
@@ -261,18 +264,18 @@ def check_environment_candidate_ledger(validator: Path, data: Path) -> None:
     if any(row["status"] != "decoded" or row["occurrence_count"] != 1 for row in complete):
         raise AssertionError("the complete record did not decode every candidate field once")
     if [row["status"] for row in faulty] != [
-            "missing", "wrong_size", "nonfinite", "wrong_size", "decoded", "nonfinite", "wrong_size",
-            "wrong_size", "decoded", "decoded", "decoded", "decoded", "decoded", "decoded"]:
+            "missing", "wrong_size", "nonfinite", "wrong_size", "nonfinite", "nonfinite", "wrong_size",
+            "decoded", "decoded", "decoded", "decoded", "decoded", "decoded", "decoded"]:
         raise AssertionError(f"faulty record statuses differ: {[row['status'] for row in faulty]}")
-    # Malformed first, valid later: the first occurrence is still the one judged.
+    # R-DEC-04: the short float3 is the one judged, though a readable one follows.
     if (faulty[3]["occurrence_count"], faulty[3]["observed_size"], faulty[3]["selected_field_ordinal"]) != (2, 4, 3):
-        raise AssertionError(f"malformed-first duplicate was not first-occurrence: {faulty[3]}")
+        raise AssertionError(f"a short float3 duplicate did not fail its field: {faulty[3]}")
     if faulty[3]["selected_byte_offset"] != ted.index(mini(0x03, float1(1.0))):
-        raise AssertionError("selected byte offset does not name the first TED mini header")
-    if (faulty[4]["occurrence_count"], faulty[4]["selected_field_ordinal"]) != (2, 5):
-        raise AssertionError(f"valid-first duplicate did not keep the first mini: {faulty[4]}")
-    if (faulty[11]["occurrence_count"], faulty[11]["selected_field_ordinal"]) != (3, 14):
-        raise AssertionError(f"thrice-repeated ID lost its count or first ordinal: {faulty[11]}")
+        raise AssertionError("selected byte offset does not name the short TED mini header")
+    if (faulty[4]["occurrence_count"], faulty[4]["selected_field_ordinal"]) != (2, 6):
+        raise AssertionError(f"a repeated float3 did not take the last mini: {faulty[4]}")
+    if (faulty[11]["occurrence_count"], faulty[11]["selected_field_ordinal"]) != (3, 17):
+        raise AssertionError(f"thrice-repeated ID lost its count or last readable ordinal: {faulty[11]}")
     if any(row != {"field_id": index, "expected_size": 12 if index < 5 else 4, "occurrence_count": 0,
                    "status": "missing", "observed_size": 0, "selected_field_ordinal": None,
                    "selected_byte_offset": None} for index, row in enumerate(empty)):

@@ -1,4 +1,6 @@
 #include "eawr/campaign/live_setup.hpp"
+#include "eawr/assets/asset_name_resolver.hpp"
+#include "eawr/assets/assets.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/diagnostics/gc_memory.hpp"
 #include "eawr/campaign/planet_economy.hpp"
@@ -94,7 +96,7 @@ bool behaves(const units::GalacticType& type, std::string_view token) {
     return std::find(type.behavior.begin(), type.behavior.end(), token) != type.behavior.end();
 }
 bool contains(std::span<const std::string> names, std::string_view name) {
-    return std::any_of(names.begin(), names.end(), [&](const auto& n) { return key(n) == key(name); });
+    return std::any_of(names.begin(), names.end(), [&](const auto& n) { return core::iequals(n, name); });
 }
 std::vector<const data::Definition*> layers(const data::Catalog& catalog, std::string_view name, data::Category category) {
     std::vector<const data::Definition*> result;
@@ -177,7 +179,7 @@ struct OfferMemo {
     std::map<const FleetTypeBinding*, const units::GalacticType*> types;
     std::map<const FleetTypeBinding*, gc::ProductionOffer> admissions;
     std::map<const units::GalacticType*, units::GalacticType> adjusted_types;
-    std::map<std::pair<std::string, std::string>, Fixed> corruption_factors;
+    std::map<std::pair<const CampaignPlayerBinding*, std::string_view>, Fixed> corruption_factors; // the tags are literals
     std::optional<bool> tutorial;
     const units::GalacticType* type(const Prepared& p, const FleetTypeBinding& binding) {
 #if defined(EAWR_TEST_LEGACY_OFFER)
@@ -217,11 +219,23 @@ struct OfferMemo {
 };
 // #8161: a type authored for a build tab (Build_Tab_*) that production never offers is reported, never dropped silently.
 // "Not offered" means one of: no cost of at least 1 (rule WGEP-158/159 price clause), neither the ground nor the space
-// build-domain gate (WGEP-158..160), or no production row at all. One code (EAWR-LOAD-1240), one note per type.
+// build-domain gate (WGEP-158..160), no production row at all, or a row that cannot be built directly (WGEP-18/20). One code
+// (EAWR-LOAD-1240), one note per type.
 bool built_in_space_gate(const units::GalacticType& type) {
     return type.build_cost_credits.value_or(Fixed{}).raw() >= Fixed::scale
         && (type.required_star_base_level.value_or(0) != 0
             || (behaves(type, "DUMMY_STAR_BASE") && type.base_level.value_or(0) == 1));
+}
+// Why a type's production row is never on a build list, or an empty reason when it is. `member`: a direct company or squadron
+// member of another type. The original refuses every case but the last, which no rule we have covers.
+struct RowBlock { const char* reason{}; core::LoadCategory category{core::LoadCategory::retail_accepts}; };
+RowBlock row_block(const units::GalacticType& type, const gc::ProductionOffer& row, const bool member) {
+    if (row.cinematic) return {"Cinematic_Object_Only keeps it off every build list (WGEP-18)"};
+    if (row.direct_build_allowed) return {};
+    if (behaves(type, "DUMMY_GROUND_BASE")) return {"a ground base type is never bought (WGEP-18)"};
+    if (member) return {"a company or squadron member is not built on its own (WGEP-20)"};
+    if (behaves(type, "TRANSPORT")) return {"a transport is not built on its own (WGEP-20)"};
+    return {"its Behavior names no role that production builds (DUMMY_*)", core::LoadCategory::unknown_degrade};
 }
 const char* unoffered_reason(const units::GalacticType& type, const bool has_row) {
     if (type.build_cost_credits.value_or(Fixed{}).raw() < Fixed::scale) return "Build_Cost_Credits is below 1";
@@ -230,8 +244,10 @@ const char* unoffered_reason(const units::GalacticType& type, const bool has_row
     if (!has_row) return "no production row was built for it";
     return nullptr;
 }
-void note_unoffered_build_tab(const Prepared& p, OfferMemo& memo, const units::GalacticType& type, const bool has_row) {
-    const char* reason = unoffered_reason(type, has_row);
+void note_unoffered_build_tab(const Prepared& p, OfferMemo& memo, const units::GalacticType& type, const RowBlock* row) {
+    const char* reason = unoffered_reason(type, row != nullptr);
+    auto category = core::LoadCategory::retail_accepts;
+    if (!reason && row) { reason = row->reason; category = row->category; }
     if (!reason) return;
     static constexpr const char* tabs[] = {"Build_Tab_Land_Units", "Build_Tab_Space_Units", "Build_Tab_Heroes",
         "Build_Tab_Special_Structures", "Build_Tab_Outpost", "Build_Tab_Space_Station"};
@@ -242,20 +258,13 @@ void note_unoffered_build_tab(const Prepared& p, OfferMemo& memo, const units::G
         data::tag_trace::used(node);
         const auto flag = data::retail::boolean(node->raw_text);
         if (!flag || !*flag) continue;
-        campaign_type_note(&p.load_buffer, "EAWR-LOAD-1240", type, node->name, node->raw_text, "not offered",
-            std::string("authored for a build tab but never offered: ") + reason,
-            core::LoadCategory::retail_accepts, core::LoadAction::skipped_object);
+        campaign_unoffered_type_note(&p.load_buffer, p.catalog, type, *node, reason, category);
         return;
     }
 }
-#if defined(EAWR_TEST_LEGACY_OFFER)
-#include "../../tests/galactic/offer_reference.inc"
-#else
-core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPlan& plan,
-    const gc::GalacticSetup& setup, const gc::PlanetProduction& location,
-    const FleetTypeBinding& binding, const units::GalacticType& type, OfferMemo& memo, Fixed* unrounded_price = nullptr) {
-    const auto* owner = memo.player(plan, location.target_owner);
-    if (!owner) return refuse<gc::ProductionOffer>("production owner is unbound");
+// The part of a type's production row that no planet, owner or price changes, resolved once.
+core::Result<const gc::ProductionOffer*> type_admission(const Prepared& p, const FleetTypeBinding& binding,
+    const units::GalacticType& type, OfferMemo& memo) {
     const bool station = behaves(type, "DUMMY_STAR_BASE");
     auto cached = memo.admissions.find(&binding);
     if (cached == memo.admissions.end()) {
@@ -281,12 +290,12 @@ core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPl
         const auto& original = memo.original(p, type);
         if (const auto* node = data::retail::single(original, "Cinematic_Object_Only")) {
             data::tag_trace::used(node); const auto flag = data::retail::boolean(node->raw_text);
-            if (!flag) return refuse<gc::ProductionOffer>("invalid cinematic flag");
+            if (!flag) return refuse<const gc::ProductionOffer*>("invalid cinematic flag");
             admission.cinematic = *flag;
         } // WGS-90: fresh false.
         if (const auto* node = data::retail::single(original, "Build_Can_Be_Unlocked_By_Slicer")) {
             data::tag_trace::used(node); const auto flag = data::retail::boolean(node->raw_text);
-            if (!flag) return refuse<gc::ProductionOffer>("invalid slicer flag");
+            if (!flag) return refuse<const gc::ProductionOffer*>("invalid slicer flag");
             admission.slicer_unlockable = *flag;
         }
         const auto* limit = data::retail::single(original, "Build_Max_Instances_Per_Planet");
@@ -303,37 +312,30 @@ core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPl
         }
         auto structures = resolve_structure_requirements(type.required_special_structures,
             [&](const std::string_view name) { return p.identity(name); });
-        if (!structures) return core::Result<gc::ProductionOffer>::failure(structures.error());
+        if (!structures) return core::Result<const gc::ProductionOffer*>::failure(structures.error());
         for (const auto& name : structures.value().ignored)
             p.note("campaign_unresolved_prerequisite", type.name + ": Required_Special_Structures names " + p.unresolved(name)
                 + "; the null entry follows the positional eligibility rule (CGS-07, RGC-09)");
         admission.required_structures = std::move(structures.value().groups);
         cached = memo.admissions.emplace(&binding, std::move(admission)).first;
     }
-    auto admission = cached->second;
-    admission.affiliated = contains(type.affiliation, owner->faction);
-    const auto* source = memo.planet(p, plan, location.planet);
-    if (!source) return refuse<gc::ProductionOffer>("unbound production planet");
-    if (!type.required_planets.empty() && !contains(type.required_planets, source->name)) admission.direct_build_allowed = false;
-    // WGEP-158..160: an authored positive cost never admits alone. Ground construction also needs a nonzero
-    // required ground-base level or the ground-structure role; space construction a nonzero required
-    // starbase level or the level-one starbase role. Heroes and variants follow their own resolved tags,
-    // so a mod that authors a level makes them buildable. Every reader of the offer table (human list,
-    // queue command, Lua production, AI producer options) sees this through the shared admission.
-    const bool positive_cost = type.build_cost_credits.value_or(Fixed{}).raw() >= Fixed::scale;
-    const bool built_on_ground = units::built_on_ground(type);
-    const bool built_in_space = positive_cost
-        && (type.required_star_base_level.value_or(0) != 0 || (station && type.base_level.value_or(0) == 1));
-    if (!built_on_ground && !built_in_space) admission.direct_build_allowed = false;
+    return core::Result<const gc::ProductionOffer*>::success(&cached->second);
+}
+#if defined(EAWR_TEST_LEGACY_OFFER)
+#include "../../tests/galactic/offer_reference.inc"
+#else
+// The price and time factors of one offer (WGEP-29/32..34).
+core::Result<ProductionPreparation> offer_quantities(const Prepared& p, const CampaignSetupPlan& plan,
+    const gc::GalacticSetup& setup, const gc::PlanetProduction& location, const CampaignPlayerBinding& owner,
+    const units::GalacticType& type, const gc::ProductionOffer& admission, const bool affiliated, OfferMemo& memo) {
     ProductionPreparation quantities;
     quantities.price_multiplier = quantities.time_multiplier = quantities.tech_purchase_multiplier = one;
     quantities.corruption_price_multiplier = quantities.corruption_time_multiplier = one;
-    const auto& faction = memo.faction(p, owner->faction);
-    const auto corruption_factor = [&](std::string_view tag) -> core::Result<Fixed> {
-        const auto cache_key = std::pair{owner->faction, std::string(tag)};
+    const auto corruption_factor = [&](const std::string_view tag) -> core::Result<Fixed> {
+        const auto cache_key = std::pair{&owner, tag};
         if (const auto at = memo.corruption_factors.find(cache_key); at != memo.corruption_factors.end())
             return core::Result<Fixed>::success(at->second);
-        const auto* node = data::retail::single(faction, tag);
+        const auto* node = data::retail::single(memo.faction(p, owner.faction), tag);
         auto factor = one; // WGS-94: empty fresh vector getter fallback.
         if (node) {
             data::tag_trace::used(node); const auto entries = words(node->raw_text);
@@ -346,13 +348,13 @@ core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPl
         memo.corruption_factors.emplace(cache_key, factor);
         return core::Result<Fixed>::success(factor); // Fresh uncorrupted planet, WGEP-29/32.
     };
-    const auto* faction_data = p.data.faction(owner->faction);
-    if (!faction_data || !faction_data->benefits_from_corruption) return refuse<gc::ProductionOffer>("unbound corruption eligibility");
-    if (!*faction_data->benefits_from_corruption && admission.affiliated) {
+    const auto* faction_data = p.data.faction(owner.faction);
+    if (!faction_data || !faction_data->benefits_from_corruption) return refuse<ProductionPreparation>("unbound corruption eligibility");
+    if (!*faction_data->benefits_from_corruption && affiliated) {
         auto price = corruption_factor("Corruption_Galactic_Production_Price_Multipliers");
         auto time = corruption_factor("Corruption_Galactic_Production_Time_Multipliers");
-        if (!price) return core::Result<gc::ProductionOffer>::failure(price.error());
-        if (!time) return core::Result<gc::ProductionOffer>::failure(time.error());
+        if (!price) return core::Result<ProductionPreparation>::failure(price.error());
+        if (!time) return core::Result<ProductionPreparation>::failure(time.error());
         quantities.corruption_price_multiplier = price.value(); quantities.corruption_time_multiplier = time.value();
     }
     quantities.ai_time_multiplier = human(setup, location.target_owner) ? one : p.ai_time;
@@ -373,13 +375,55 @@ core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPl
         memo.tutorial = campaign && campaign->tutorial.value_or(false);
     }
     quantities.tutorial = *memo.tutorial;
+    return core::Result<ProductionPreparation>::success(std::move(quantities));
+}
+core::Result<gc::ProductionOffer> offer(const Prepared& p, const CampaignSetupPlan& plan,
+    const gc::GalacticSetup& setup, const gc::PlanetProduction& location,
+    const FleetTypeBinding& binding, const units::GalacticType& type, OfferMemo& memo) {
+    const auto* owner = memo.player(plan, location.target_owner);
+    if (!owner) return refuse<gc::ProductionOffer>("production owner is unbound");
+    const auto shared = type_admission(p, binding, type, memo);
+    if (!shared) return core::Result<gc::ProductionOffer>::failure(shared.error());
+    auto admission = *shared.value();
+    admission.affiliated = contains(type.affiliation, owner->faction);
+    const auto* source = memo.planet(p, plan, location.planet);
+    if (!source) return refuse<gc::ProductionOffer>("unbound production planet");
+    if (!type.required_planets.empty() && !contains(type.required_planets, source->name)) admission.direct_build_allowed = false;
+    // WGEP-158..160: an authored positive cost never admits alone. Ground construction also needs a nonzero
+    // required ground-base level or the ground-structure role; space construction a nonzero required
+    // starbase level or the level-one starbase role. Heroes and variants follow their own resolved tags,
+    // so a mod that authors a level makes them buildable. Every reader of the offer table (human list,
+    // queue command, Lua production, AI producer options) sees this through the shared admission.
+    const bool positive_cost = type.build_cost_credits.value_or(Fixed{}).raw() >= Fixed::scale;
+    const bool built_on_ground = units::built_on_ground(type);
+    const bool built_in_space = positive_cost
+        && (type.required_star_base_level.value_or(0) != 0
+            || (type.base_level.value_or(0) == 1 && behaves(type, "DUMMY_STAR_BASE")));
+    if (!built_on_ground && !built_in_space) admission.direct_build_allowed = false;
+    auto quantities = offer_quantities(p, plan, setup, location, *owner, type, admission, admission.affiliated, memo);
+    if (!quantities) return core::Result<gc::ProductionOffer>::failure(quantities.error());
     // WGEP-92: consume constructor defaults without mutating original facts.
+    return prepare_production_offer(memo.adjusted(p, type), std::move(admission), quantities.value(), &p.load_buffer);
+}
+// The unrounded price and the time of one offer, for the income table: the two values offer() gives, without building the
+// offer again. The production step has already refused, reported and traced everything about the same planet and type.
+core::Result<std::pair<Fixed, Fixed>> offer_price_and_seconds(const Prepared& p, const CampaignSetupPlan& plan,
+    const gc::GalacticSetup& setup, const gc::PlanetProduction& location,
+    const FleetTypeBinding& binding, const units::GalacticType& type, OfferMemo& memo) {
+    using Basis = core::Result<std::pair<Fixed, Fixed>>;
+    const auto* owner = memo.player(plan, location.target_owner);
+    if (!owner) return refuse<std::pair<Fixed, Fixed>>("production owner is unbound");
+    const auto shared = type_admission(p, binding, type, memo);
+    if (!shared) return Basis::failure(shared.error());
+    if (!memo.planet(p, plan, location.planet)) return refuse<std::pair<Fixed, Fixed>>("unbound production planet");
+    const auto quantities = offer_quantities(p, plan, setup, location, *owner, type, *shared.value(),
+        contains(type.affiliation, owner->faction), memo);
+    if (!quantities) return Basis::failure(quantities.error());
     const auto& adjusted = memo.adjusted(p, type);
-    if (unrounded_price) {
-        *unrounded_price = gc::production_product(adjusted.build_cost_credits.value_or(Fixed{}),
-            *quantities.corruption_price_multiplier);
-    }
-    return prepare_production_offer(adjusted, std::move(admission), quantities, &p.load_buffer);
+    const auto seconds = production_seconds(adjusted, quantities.value());
+    if (!seconds) return refuse<std::pair<Fixed, Fixed>>("production time of " + type.name + " cannot be divided by its factories");
+    return Basis::success({gc::production_product(adjusted.build_cost_credits.value_or(Fixed{}),
+        *quantities.value().corruption_price_multiplier), *seconds});
 }
 #endif
 core::Result<bool> fleet_skips(const Prepared& p, const gc::GalacticSetup& setup, const gc::Fleet& fleet) {
@@ -444,7 +488,7 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
         for (const auto& name : type.squadron_units) direct_members.insert(p.identity(name));
     }
     OfferMemo memo;
-    std::set<gc::TypeId> rows_built;
+    std::map<gc::TypeId, RowBlock> rows_built; // from the type alone: Required_Planets also closes a row, but only on the other planets
     for (std::size_t i = 0; i < production.planets.size(); ++i) {
         auto& location = production.planets[i]; const auto& control = setup.control->planets[i]; const auto& state = setup.control->state[i];
         location.target_owner = state.target_player; location.starbase_owner = control.starbase.owner;
@@ -459,17 +503,26 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
             auto built = offer(p, plan, setup, location, binding, *type, memo);
             if (!built) return core::Result<gc::ProductionSetup>::failure(built.error());
             auto value = std::move(built).value();
-            if (direct_members.contains(binding.id) || behaves(*type, "TRANSPORT")) value.direct_build_allowed = false; // WGEP-20.
+            const bool member = direct_members.contains(binding.id);
+            if (member || behaves(*type, "TRANSPORT")) value.direct_build_allowed = false; // WGEP-20.
             const auto before = std::find_if(marked.begin(), marked.end(), [&](const auto& m) { return m.type == binding.id; });
             value.initially_placed = before != marked.end() && before->initially_placed;
-            rows_built.insert(binding.id);
+            if (!rows_built.contains(binding.id)) {
+                const auto own = type_admission(p, binding, *type, memo);
+                if (!own) return core::Result<gc::ProductionSetup>::failure(own.error());
+                auto alone = *own.value();
+                if (member || behaves(*type, "TRANSPORT")) alone.direct_build_allowed = false; // WGEP-20, as above.
+                rows_built.emplace(binding.id, row_block(*type, alone, member));
+            }
             location.offers.push_back(std::move(value));
         }
     }
     // #8161: every type authored for a build tab that is not offered is reported once, whatever the reason (EAWR-LOAD-1240).
     if (!production.planets.empty()) for (const auto& binding : p.starting.bindings) {
         const auto* type = memo.type(p, binding);
-        if (type) note_unoffered_build_tab(p, memo, *type, rows_built.contains(binding.id));
+        if (!type) continue;
+        const auto row = rows_built.find(binding.id);
+        note_unoffered_build_tab(p, memo, *type, row == rows_built.end() ? nullptr : &row->second);
     }
     for (auto& player : production.players) {
         const auto economy = std::find_if(setup.player_economy->players.begin(), setup.player_economy->players.end(),
@@ -501,7 +554,7 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
     context.movement.mode_modifier = movement.value().base_mode_modifier;
     std::vector<RaidFactionBinding> raid_factions;
     for (const auto& binding : plan.player_bindings()) raid_factions.push_back({binding.player.faction_id, binding.faction});
-    auto raid = build_raid_inputs(p.starting.types, p.data, p.starting.bindings, raid_factions);
+    auto raid = build_raid_inputs(p.starting.types, p.data, p.starting.bindings, raid_factions, &p.load_buffer);
     if (!raid) return core::Result<CampaignPlacementContext>::failure(raid.error());
     context.movement.raid = std::move(raid).value();
     context.control.relations = p.relations.control;
@@ -605,10 +658,8 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
         context.location_originals.push_back({control.planet, planet_type, location.initial_owner, control.planet, 0, false, false, 0, 0, gc::ActorCombatRole::unavailable, {}, {}});
         if (!p.identities.emplace(key(source->name), planet_type++).second)
             return refuse<CampaignPlacementContext>("planet and ordinary original identities overlap");
-        std::string model = source->galactic_model_name;
-        if (model.empty()) return refuse<CampaignPlacementContext>("campaign_planet_model_bounds: missing model " + source->name);
-        if (key(model).ends_with(".ALO")) model.resize(model.size() - 4);
-        auto geometry = assets::load_model(filesystem, "data/art/models/" + model + ".alo");
+        if (source->galactic_model_name.empty()) return refuse<CampaignPlacementContext>("campaign_planet_model_bounds: missing model " + source->name);
+        auto geometry = assets::load_named_model(filesystem, source->galactic_model_name, "campaign planet");
         if (!geometry) {
             // CGS-23: a galactic planet model that fails to load (any load_model error) is a logged load error, not a start
             // failure. The planet keeps a zero collision radius (EAWR recovery policy; the debug build's handling of a
@@ -783,9 +834,9 @@ core::Result<void> prepare_live_starting_forces(Prepared& p, const data::Catalog
     // CGS-08: a composite whose members cannot all be resolved is never created, so it takes no part in the census or
     // the production offers.
     for (auto at = wanted.begin(); at != wanted.end();) {
-        const auto binding = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(),
-            [&](const auto& b) { return b.id == *at; });
-        if (binding != plan.type_bindings().end() && !campaign_type_creatable(types, binding->original_type)) {
+        const auto binding = std::lower_bound(plan.type_bindings().begin(), plan.type_bindings().end(), *at,
+            [](const auto& b, gc::TypeId id) { return b.id < id; });
+        if (binding != plan.type_bindings().end() && binding->id == *at && !campaign_type_creatable(types, binding->original_type)) {
             p.note("campaign_type_not_creatable", binding->original_type
                 + " names a transport or member that resolves to no type; it is never created (CGS-08)");
             at = wanted.erase(at);
@@ -904,18 +955,24 @@ core::Result<void> prepare_live_resources(Prepared& p, const vfs::Vfs& filesyste
         p.human_queue_cap = cap.value();
     }
     auto adjustments = data::load_document(filesystem, "data/xml/difficultyadjustments.xml");
-    if (!adjustments) return core::Result<void>::failure(adjustments.error());
     std::optional<Fixed> ai_time;
-    for (const auto& adjustment : adjustments.value().root.children) {
+    if (adjustments) for (const auto& adjustment : adjustments.value().root.children) {
         const auto name = std::find_if(adjustment.attributes.begin(), adjustment.attributes.end(),
             [](const auto& attribute) { return key(attribute.name) == "NAME"; });
         if (name == adjustment.attributes.end() || key(name->value) != key(difficulty)) continue;
         for (const auto& node : adjustment.children) if (key(node.name) == "GALACTIC_BUILD_TIME_MULTIPLIER") {
-            auto value = number(&node); if (!value) return core::Result<void>::failure(value.error());
-            ai_time = value.value();
+            if (data::retail::is_placeholder(node.raw_text)) continue; // ML-24: an empty copy changes nothing
+            auto value = number(&node);
+            if (value) { ai_time = value.value(); continue; }
+            ai_time = Fixed::from_raw(Fixed::scale);
+            campaign_load_note(&p.load_buffer, "EAWR-LOAD-1022", &node, difficulty, "Galactic_Build_Time_Multiplier", "1");
         }
     }
-    if (!ai_time) return refuse<void>("missing selected AI build-time multiplier");
+    // A missing file, difficulty or tag is noted and takes the neutral factor one, as Credit_Multiplier does.
+    if (!ai_time) {
+        ai_time = Fixed::from_raw(Fixed::scale);
+        campaign_load_note(&p.load_buffer, "EAWR-LOAD-1022", nullptr, difficulty, "Galactic_Build_Time_Multiplier", "1");
+    }
     p.ai_time = *ai_time;
     auto context = prepare_context(filesystem, p, plan);
     if (!context) return core::Result<void>::failure(context.error());
@@ -929,6 +986,27 @@ core::Result<void> prepare_live_resources(Prepared& p, const vfs::Vfs& filesyste
     if (!market) return core::Result<void>::failure(market.error());
     p.market = std::move(market).value();
     return core::Result<void>::success();
+}
+
+// The numbers a save stores for abilities, with their names; ascending (type name, kind, number).
+std::vector<NumberedAbility> numbered_abilities(const Prepared& p) {
+    std::vector<NumberedAbility> rows;
+    for (const auto& binding : p.starting.bindings) {
+        const auto* type = p.starting.types.find(binding.original_type);
+        std::uint64_t position{};
+        if (type) for (const auto& ability : type->control_abilities)
+            if (control_ability_admitted(ability)) rows.push_back({binding.original_type, NumberedAbilityKind::control, position++, ability.name});
+    }
+    for (const auto& type : p.economics.types) {
+        for (std::size_t i = 0; i < type.mining_blocks.size(); ++i)
+            rows.push_back({type.name, NumberedAbilityKind::income, i, type.mining_blocks[i].name});
+        for (std::size_t i = 0; i < type.system_spies.size(); ++i)
+            rows.push_back({type.name, NumberedAbilityKind::spy, i + 1, type.system_spies[i].name});
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.type, a.kind, a.number) < std::tie(b.type, b.kind, b.number);
+    });
+    return rows;
 }
 
 void install_live_placement_services(CampaignSetupServices& services,
@@ -953,13 +1031,9 @@ void install_live_placement_services(CampaignSetupServices& services,
     };
     // Root retains home records; setup does not publish presentation/Lua pointers.
     services.home = [](const CampaignHome&) { return core::Result<void>::success(); };
-    // WGS-14 / WGS-01a: production behavior may come from either authored list.
-    std::set<gc::PlanetId> producing_homes;
-    for (const auto& home : plan.homes()) if (home.planet) {
-        const auto* source = planet_source(*owned, plan, *home.planet);
-        if (source && (contains(source->behaviors, "PRODUCTION") || contains(source->galactic_behaviors, "PRODUCTION")))
-            producing_homes.insert(*home.planet);
-    }
+    std::set<gc::PlanetId> producing_homes; // WGS-14
+    for (const auto& home : plan.homes())
+        if (home.planet && home_has_production(plan, owned->data, *home.planet)) producing_homes.insert(*home.planet);
     services.home_has_production = [homes = std::move(producing_homes)](gc::PlanetId home) {
         return core::Result<bool>::success(homes.contains(home));
     };
@@ -1436,24 +1510,8 @@ void install_live_ability_services(CampaignSetupServices& services,
                     if (!flag) return refuse<gc::GalacticAbilitySetup>("invalid theft enabled flag");
                     theft.initially_enabled = *flag;
                 }
-                const auto load_ranges = [&](std::string_view name, std::vector<Fixed>& values) {
-                    const auto* node = child(name); if (!node) return true;
-                    data::tag_trace::used(node);
-                    for (const auto& text : words(node->raw_text)) {
-                        auto value = Fixed::from_decimal(text); if (!value) return false; values.push_back(value.value());
-                    }
-                    return values.empty() || values.size() == 5;
-                };
-                bool valid_ranges = load_ranges("Min_Respawn_Time_Per_Tech_Level", theft.absence_min);
-                valid_ranges = load_ranges("Max_Respawn_Time_Per_Tech_Level", theft.absence_max) && valid_ranges;
-                valid_ranges = valid_ranges && theft.absence_min.size() == theft.absence_max.size();
-                if (valid_ranges) for (std::size_t i = 0; i < theft.absence_min.size(); ++i)
-                    if (theft.absence_min[i] < Fixed{} || theft.absence_min[i] > theft.absence_max[i]) valid_ranges = false;
-                if (!valid_ranges) {
-                    campaign_load_note(&owned->load_buffer, "EAWR-LOAD-1230", child("Min_Respawn_Time_Per_Tech_Level") ? child("Min_Respawn_Time_Per_Tech_Level") : slicer, binding.original_type,
-                        "Min_Respawn_Time_Per_Tech_Level/Max_Respawn_Time_Per_Tech_Level", "both arrays empty");
-                    theft.absence_min.clear(); theft.absence_max.clear();
-                }
+                auto absence = read_slicer_respawn_lists(*slicer, binding.original_type, &owned->load_buffer); // LSA-28
+                theft.absence_min = std::move(absence.low); theft.absence_max = std::move(absence.high);
             }
             const auto* type = input.original_type(binding.id);
             if (!type) return refuse<gc::GalacticAbilitySetup>("unbound ability original type");
@@ -1501,8 +1559,9 @@ void install_live_ability_services(CampaignSetupServices& services,
             }
         }
         const bool has_siphon = std::any_of(result.profiles.begin(), result.profiles.end(), [](const auto& p) { return p.siphon.has_value(); });
-        if (has_theft || has_neutralize || has_siphon) {
-            // The planet table also carries the auto-capture flag that neutralization reads (WGCH-25).
+        const bool has_sabotage = std::any_of(result.profiles.begin(), result.profiles.end(), [](const auto& p) { return p.sabotage.has_value(); });
+        if (has_theft || has_neutralize || has_siphon || has_sabotage) {
+            // The planet table also carries the auto-capture flag that neutralization, siphon and sabotage read (WGCH-25/31/39).
             for (const auto& planet : setup.planets) {
                 const auto* source = planet_source(*owned, input, planet.id);
                 if (!source) return refuse<gc::GalacticAbilitySetup>("missing theft planet");
@@ -1563,13 +1622,12 @@ void install_live_income_service(CampaignSetupServices& services,
         for (const auto& [name, id] : owned->identities) bindings.push_back({name, id});
         // CGS-21: selection reads original types, including those with no
         // startup creation or purchase. The creation table is only a subset.
-        units::GalacticTypeTable targets;
-        for (const auto& binding : input.type_bindings()) {
-            if (const auto* original = input.original_type(binding.id)) targets.types.push_back(*original);
-        }
-        targets.rebuild_name_index(); // the explicit Applicable_Unit_Types names below resolve through the index
+        std::vector<const units::GalacticType*> targets;
+        targets.reserve(input.type_bindings().size());
+        for (const auto& binding : input.type_bindings())
+            if (const auto* original = input.original_type(binding.id)) targets.push_back(original);
         // One lookup of the bindings and one category selection per reduction ability, shared by every player's call below.
-        EconomicTargetContext economic_targets(targets, bindings);
+        EconomicTargetContext economic_targets(std::move(targets), bindings);
         std::map<gc::TypeId, const units::GalacticEconomicType*> profiles;
         for (const auto& type : owned->economics.types) {
             const auto id = owned->identity(type.name);
@@ -1580,8 +1638,9 @@ void install_live_income_service(CampaignSetupServices& services,
             // owner. Compile each campaign player's selection, including players
             // with no starting source, rather than freezing the first owner's list.
             const bool planet_source = key(type.object_class) == "PLANET";
+            note_credit_halt(owned->economics, type.name, &owned->load_buffer);
             for (const auto& ability : type.reductions) for (const auto& name : ability.included_types)
-                if (!targets.find(name)) owned->note("campaign_unresolved_economic_target", type.name
+                if (!economic_targets.target(name)) owned->note("campaign_unresolved_economic_target", type.name
                     + ": Applicable_Unit_Types names " + owned->unresolved(name) + "; it is left out (CGS-21)");
             auto economic = prepare_economic_type(type, id, {}, economic_targets);
             if (!economic) return core::Result<gc::IncomeSetup>::failure(economic.error());
@@ -1630,10 +1689,17 @@ void install_live_income_service(CampaignSetupServices& services,
             if (found == offer_bindings.end()) return refuse<gc::IncomeSetup>("unbound income offer");
             const auto* binding = found->second;
 #endif
-            const auto* type = memo.type(*owned, *binding); Fixed price;
+            const auto* type = memo.type(*owned, *binding);
+#if defined(EAWR_TEST_LEGACY_OFFER)
+            Fixed price;
             auto basis = offer(*owned, input, setup, planet, *binding, *type, memo, &price);
             if (!basis) return core::Result<gc::IncomeSetup>::failure(basis.error());
             result.offers.push_back({planet.planet, value.type, price, basis.value().seconds});
+#else
+            const auto basis = offer_price_and_seconds(*owned, input, setup, planet, *binding, *type, memo);
+            if (!basis) return core::Result<gc::IncomeSetup>::failure(basis.error());
+            result.offers.push_back({planet.planet, value.type, basis.value().first, basis.value().second});
+#endif
         }
         return core::Result<gc::IncomeSetup>::success(std::move(result));
     };
@@ -1734,6 +1800,7 @@ core::Result<CampaignSetupServices> prepare_live_campaign_services(const vfs::Vf
     const std::shared_ptr<const Prepared> owned = prepared;
     CampaignSetupServices services;
     services.load_diagnostics = owned->diagnostics;
+    services.numbered_abilities = numbered_abilities(*owned);
     services.annotate_load_notes = [owned, campaign = std::string(plan.campaign_name())](std::span<core::LoadNote> notes) {
         for (auto& note : notes) if (note.code >= "EAWR-LOAD-1000" && note.code <= "EAWR-LOAD-1199") {
             if (note.object == "GameConstants") {

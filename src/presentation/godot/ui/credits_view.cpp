@@ -29,6 +29,7 @@ namespace model = presentation::ui;
 
 // The 768-unit-high reference screen the font sizes are authored for (UI-L1).
 constexpr float reference_height = 768.0F;
+constexpr double resize_settle_seconds = 0.2;
 constexpr std::string_view constants_path = "data/xml/gameconstants.xml";
 
 String godot_text(const std::string& value) {
@@ -63,13 +64,14 @@ bool EawrCreditsScreen::show(Node& parent, const CreditsContext& context) {
     canvas_->set_size(size_);
     canvas_->set_mouse_filter(Control::MOUSE_FILTER_STOP); // a click skips, and reaches nothing below
     add_child(canvas_);
-    auto* backdrop = memnew(ColorRect);
-    backdrop->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
-    backdrop->set_size(size_);
-    backdrop->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-    canvas_->add_child(backdrop);
+    backdrop_ = memnew(ColorRect);
+    backdrop_->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
+    backdrop_->set_size(size_);
+    backdrop_->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    canvas_->add_child(backdrop_);
     // In the tree before the movie attaches: a player only starts playing inside it.
     parent.add_child(this);
+    if (const Viewport* viewport = get_viewport()) viewport_size_ = viewport->get_visible_rect().size;
 
     load_movie(context);
     load_text(context);
@@ -192,8 +194,8 @@ void EawrCreditsScreen::load_logos(const CreditsContext& context) {
         }
         // The width is the data's fraction of the screen width; the height keeps the image's
         // proportions, scaled by the data's height value (CRD-07).
-        const float aspect = static_cast<float>(image->get_height()) / static_cast<float>(image->get_width());
-        logo_heights_[index] = logo.height * aspect * size_.x / size_.y;
+        logo_aspects_[index] = static_cast<float>(image->get_height()) / static_cast<float>(image->get_width());
+        logo_heights_[index] = logo.height * logo_aspects_[index] * size_.x / size_.y;
         auto* rect = memnew(TextureRect);
         rect->set_texture(ImageTexture::create_from_image(image));
         rect->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
@@ -203,6 +205,42 @@ void EawrCreditsScreen::load_logos(const CreditsContext& context) {
         rect->set_visible(false);
         canvas_->add_child(rect);
         logos_[index] = rect;
+    }
+}
+
+void EawrCreditsScreen::follow_viewport(const double delta) {
+    const Viewport* viewport = get_viewport();
+    if (viewport == nullptr) return;
+    const Vector2 now = viewport->get_visible_rect().size;
+    if (now != viewport_size_) {
+        viewport_size_ = now;
+        resized_for_ = 0.0;
+    }
+    if (!resized_for_ || now.x <= 0.0F || now.y <= 0.0F) return; // a minimised window keeps the last layout
+    // Once, when the size holds still: every font size a window drag passes through would be a font of its own.
+    *resized_for_ += delta;
+    if (*resized_for_ < resize_settle_seconds) return;
+    resized_for_.reset();
+    size_ = now;
+    lay_out();
+}
+
+void EawrCreditsScreen::lay_out() {
+    canvas_->set_size(size_);
+    backdrop_->set_size(size_);
+    if (movie_player_ != nullptr) movie_player_->set_size(size_);
+    if (picture_) if (TextureRect* node = picture_->node()) node->set_size(size_);
+    if (!roll_) return;
+    for (std::size_t index = 0; index < model::credits_logo_count; ++index) {
+        if (logos_[index] == nullptr) continue;
+        const model::CreditsLogoStyle& logo = style_->logos[index];
+        logo_heights_[index] = logo.height * logo_aspects_[index] * size_.x / size_.y;
+        logos_[index]->set_size(Vector2(logo.width * size_.x, logo_heights_[index] * size_.y));
+    }
+    roll_->resize(logo_heights_, size_.y);
+    if (text_layer_ != nullptr) {
+        text_layer_->set_size(size_);
+        text_layer_->queue_redraw(); // the font size follows the height there
     }
 }
 
@@ -273,6 +311,7 @@ void EawrCreditsScreen::service_movie(const double delta) {
 void EawrCreditsScreen::_process(const double delta) {
     if (finished_) return;
     elapsed_ += delta;
+    follow_viewport(delta);
     service_movie(delta);
     if (finished_ || !roll_) return;
     roll_->advance(delta);

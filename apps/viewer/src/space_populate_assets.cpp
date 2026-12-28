@@ -47,18 +47,4 @@ namespace eawr::presentation::godot_backend {
     return {};
 }
 
-[[nodiscard]] assets::Texture placeholder_texture() {
-    assets::MipLevel mip;
-    mip.width = 1;
-    mip.height = 1;
-    mip.row_pitch = 4;
-    mip.bytes = {std::byte{190}, std::byte{190}, std::byte{190}, std::byte{255}};
-    assets::Texture texture;
-    texture.width = 1;
-    texture.height = 1;
-    texture.format = assets::PixelFormat::rgba8;
-    texture.mips.push_back(std::move(mip));
-    return texture;
-}
-
 } // namespace eawr::presentation::godot_backend

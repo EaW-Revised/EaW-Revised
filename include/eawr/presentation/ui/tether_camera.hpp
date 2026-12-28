@@ -81,12 +81,6 @@ public:
         return object_;
     }
 
-    // The battle ended or restarted.
-    void reset() noexcept {
-        object_.reset();
-        last_end_ = TetherEnd::none;
-    }
-
 private:
     void end(const TetherEnd why) noexcept {
         object_.reset();

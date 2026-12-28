@@ -62,8 +62,10 @@ enum class SectionId : std::uint16_t {
     presentation_hints = 0x8000,
     // 0x8001: the live transport's queued input (platform-owned).
     campaign_identity = 0x8002, // #3035: authored campaign/faction a player save belongs to
-    build_identity = 0x8003, // #8648: the build that wrote a galaxy save (core::build_identity()), optional
+    build_identity = 0x8003, // #8648: the build that wrote a player save (core::build_identity()), optional
     seating_record = 0x8004, // #9796: who held each logical seat when a multiplayer galaxy save was written, optional
+    name_record = 0x8005, // the names behind the numbers of a galaxy save (checkpoint/name_record.hpp), optional
+    script_text_record = 0x8006, // the text of the mod scripts a galaxy save runs (checkpoint/script_text_record.hpp), optional
 };
 
 [[nodiscard]] std::string_view section_name(std::uint16_t id) noexcept;
@@ -140,6 +142,9 @@ inline constexpr std::string_view source_other_version = "checkpoint:other-versi
 // #8648: the build that wrote the checkpoint ("" when it carries no build section: made by a build before the section). write_checkpoint
 // appends the section to a galaxy checkpoint that lacks it.
 [[nodiscard]] std::string saved_build_identity(const Checkpoint& checkpoint);
+[[nodiscard]] Section encode_build_identity(std::string_view build);
+// A sentence for a refusal that names both builds when the save is not of the running one, "" when it is.
+[[nodiscard]] std::string saved_build_note(const Checkpoint& saved, std::string_view running_build);
 // Marks a restore refusal with the kind of build difference when the save's build is not the running one: source_older_build when the
 // save has no build section or a lower version, source_newer_build when higher, source_other_version for another build of the same
 // version (or an unreadable version). A save by the running build is left alone (the refusal is then about mods or settings).

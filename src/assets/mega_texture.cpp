@@ -229,7 +229,12 @@ core::Result<MegaTexture> load_mega_texture(const vfs::Vfs& filesystem,
     if (!record) return core::Result<MegaTexture>::failure(record.error());
     auto bytes = filesystem.open(logical_path);
     if (!bytes) return core::Result<MegaTexture>::failure(bytes.error());
-    return load_mega_texture(bytes.value(), source_from(record.value()));
+    auto directory = load_mega_texture(bytes.value(), source_from(record.value()));
+    if (directory) {
+        directory.value().loose = loose_icons(filesystem);
+        static_cast<void>(loose_icon_size_notes(directory.value())); // records them
+    }
+    return directory;
 }
 
 core::Result<MegaTextureAtlas> bind_mega_texture(MegaTexture directory,

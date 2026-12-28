@@ -1,4 +1,6 @@
 #include "eawr/campaign/auto_resolve_live.hpp"
+#include "eawr/campaign/ai_selection_content.hpp"
+#include "eawr/core/ascii.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/diagnostics/gc_memory.hpp"
@@ -22,7 +24,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <functional>
 #include <limits>
 #include <map>
@@ -511,7 +512,7 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
                 value = Fixed{};
                 std::string category;
                 const auto flush = [&]() { const auto row = bounty_defaults.find(key(category)); if (row != bounty_defaults.end()) value = std::max(value, row->second); category.clear(); };
-                for (const char c : text("CategoryMask")) { if (c == '|' || c == ',' || std::isspace(static_cast<unsigned char>(c))) { if (!category.empty()) flush(); } else category.push_back(c); }
+                for (const char c : text("CategoryMask")) { if (c == '|' || c == ',' || core::ascii_space(static_cast<unsigned char>(c))) { if (!category.empty()) flush(); } else category.push_back(c); }
                 if (!category.empty()) flush();
             }
             p.bounty[key(type.name)] = value;
@@ -578,8 +579,8 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
     step.emplace("prep.resolver_inputs.terrain");
     auto terrain = data::load_document(filesystem, "Data/XML/AITerrainEffectiveness.xml"); if (!terrain) return core::Result<void>::failure(terrain.error());
     for (const auto& row : terrain.value().root.children) for (const auto& cell : row.children) {
-        const auto value = data::retail::leading_number(cell.raw_text); if (!value || value->value.raw() < 0) return fail<void>("invalid terrain effectiveness");
-        data::tag_trace::used(cell); p.terrain[key(row.name)][key(cell.name)] = value->value;
+        data::tag_trace::used(cell);
+        p.terrain[key(row.name)][key(cell.name)] = terrain_effectiveness(cell.raw_text);
     }
     step.emplace("prep.resolver_inputs.planets");
     for (const auto& location : p.plan.locations()) if (location.planet) {
@@ -846,8 +847,10 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 gc::checkpoint_detail::Reader in(bytes);
                 in(restored.conflict, restored.round, restored.strength, restored.roster, restored.progress, random);
                 if (in.remaining()) { std::pair<sim::EntityId, std::uint64_t> delay; in(delay.first, delay.second); restored.delay = delay; }
+                // The owner may still hold the previous, finished conflict: a new one is admitted before its first resolver call,
+                // which starts afresh on a different id. The state is kept as saved, so the loaded game does the same.
                 if (in.remaining() || (restored.delay && (restored.delay->first != conflict.id
-                        || restored.delay->second > snapshot.completed_tick() + gc::galactic_max_ticks)) || (restored.conflict && restored.conflict != conflict.id)
+                        || restored.delay->second > snapshot.completed_tick() + gc::galactic_max_ticks))
                     || restored.strength.has_value() != random.has_value()
                     || restored.progress.has_value() != random.has_value()
                     || (restored.conflict != 0) != random.has_value()
@@ -1017,6 +1020,10 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
             }
             return false;
         };
+        // Every victim of the battle dies in the conflict planet's system.
+        auto corruption = gc::corruption_fixture::Type::none;
+        if (const auto* economy = snapshot->economy_corruption())
+            for (const auto& row : economy->planets) if (row.planet == a.planet) corruption = row.corruption;
         // WAR-87: each recipient death is its own event, in death-list order then container order. A death
         // that the lethal closure kept alive (immune) is absent from the casualty list and blocks its contents.
         std::set<sim::EntityId> casualties(a.destroyed.begin(), a.destroyed.end()), visited;
@@ -1036,40 +1043,16 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 // WAR-60: no payout to the victim's owner or ally.
                 if (killer == victim.owner || allied(victim.owner, killer)) continue;
                 auto killer_benefits = faction_benefits(killer); if (!killer_benefits) return core::Result<void>::failure(killer_benefits.error());
-                // Branch (a), a benefiting killer on a default-corruption system, stays a seam (legacy #4911): it pays nothing here.
-                if (killer_benefits.value()) continue;
                 auto victim_benefits = faction_benefits(victim.owner); if (!victim_benefits) return core::Result<void>::failure(victim_benefits.error());
-                if (!victim_benefits.value() || !owns_nalhutta(killer)) continue;
-                // Collection is treated as enabled here. The flag default is unqualified and the explicit
-                // ENABLE/DISABLE_BOUNTY_COLLECTION switch is not modelled (legacy #4911).
-                const auto credits = (value->second.raw() + Fixed::scale / 2) / Fixed::scale;
-                if (credits <= 0) continue;
-                auto amount = Fixed::from_integer(credits); if (!amount) return core::Result<void>::failure(amount.error());
-                auto added = galaxy.add_credits(killer, amount.value(), one);
-                if (!added) return core::Result<void>::failure(added.error());
+                if (!strategic_bounty_pays({true, killer_benefits.value(), victim_benefits.value(), owns_nalhutta(killer), corruption})) continue;
+                // WAR-127: collection starts enabled. The story rewards that switch it (ENABLE/DISABLE_BOUNTY_COLLECTION)
+                // are not modelled (legacy #4911).
+                if (auto paid = pay_strategic_bounty(galaxy, killer, value->second); !paid) return paid;
             }
         }
         return core::Result<void>::success();
     };
-    result.outcomes.control = [](gc::GalacticSession& galaxy, const AutoResolveOutcomeApplication& a) {
-        const auto snapshot = galaxy.snapshot();
-        // WGM-202: the station stands for the planet's own starbase, whoever fought as the defender.
-        ConflictRecord admitted; admitted.planet = a.planet; admitted.invader = a.invader; admitted.defender = a.defender;
-        const auto parties = resolve_conflict_parties(snapshot.get(), {.admitted = &admitted, .current_station_owner = true});
-        admitted.layer = a.land ? BattleLayer::land : BattleLayer::space;
-        auto returned = build_control_battle_return(admitted, a.result, parties, a.result.station_level, false, a.destroyed); // both set below
-        returned.station_level = a.result.station_level; // the solver's own base outcome (WAR-41..44), not the retreat rule
-        // WAR-43: the losing planet's destroyed base (never the winner's budget downgrade) also clears its space specials.
-        returned.clear_space_structures = auto_resolve_clears_space_structures(a, control_planet(*snapshot, a.planet));
-        for (const auto id : a.land_invaders) {
-            std::optional<gc::SurfaceForce> force;
-            if (const auto* planet = control_planet(*snapshot, a.planet)) for (const auto& row : planet->landed) if (row.id == id) force = row;
-            for (const auto& fleet : snapshot->fleets()) if (fleet.orbit == a.planet && fleet.owner == a.invader) for (const auto& member : fleet.members) if (member.id == id) force = gc::SurfaceForce{id, member.type, fleet.owner};
-            if (!force) { return fail<void>("missing surviving land transport"); }
-            returned.surviving_invaders.push_back(*force);
-        }
-        return galaxy.apply_control_battle(returned);
-    };
+    result.outcomes.control = apply_auto_resolve_control_return;
     result.outcomes.retreat = [](gc::GalacticSession& galaxy, const AutoResolveOutcomeApplication& a) {
         if (!a.result.retreat_player) return core::Result<void>::success();
         const auto snapshot = galaxy.snapshot();
@@ -1177,6 +1160,7 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         const auto* campaign = p->data.campaign(p->plan.campaign_name()); if (!campaign) return fail<std::optional<RecordedAdmission>>("missing campaign admission rules");
         inputs.tutorial_disables_auto = campaign->tutorial.value_or(false);
         inputs.story_restricts_auto = campaign->is_autoresolve_allowed == false; // WAR-03/75: the location list only gates UI.
+        inputs.custom_option = p->plan.auto_resolve(); // WAR-03/06, WGP-71
         // WAR-04: overrun is weighed only in single player with a nonzero authored multiple; the powers are read only then.
         inputs.overrun_multiple = p->overrun_multiple;
         if (!inputs.multiplayer && p->overrun_multiple.raw() != 0) {
@@ -1245,6 +1229,28 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         return R::success(std::move(built));
     };
     return core::Result<LiveConflictAdapters>::success(std::move(result));
+}
+
+core::Result<void> apply_auto_resolve_control_return(gc::GalacticSession& galaxy, const AutoResolveOutcomeApplication& a) {
+    const auto snapshot = galaxy.snapshot();
+    // WGM-202: the station stands for the planet's own starbase, whoever fought as the defender.
+    ConflictRecord admitted; admitted.planet = a.planet; admitted.invader = a.invader; admitted.defender = a.defender;
+    const auto parties = resolve_conflict_parties(snapshot.get(), {.admitted = &admitted, .current_station_owner = true});
+    admitted.layer = a.land ? BattleLayer::land : BattleLayer::space;
+    auto returned = build_control_battle_return(admitted, a.result, parties, a.result.station_level, false, a.destroyed); // both set below
+    returned.station_level = a.result.station_level; // the solver's own base outcome (WAR-41..44), not the retreat rule
+    if (!returned.land) returned.station_killer = parties.station_side == a.invader ? a.defender : a.invader; // WAR-43/44: the other side
+    // WAR-43: the losing planet's destroyed base (never the winner's budget downgrade) also clears its space specials.
+    returned.clear_space_structures = auto_resolve_clears_space_structures(a, control_planet(*snapshot, a.planet));
+    returned.station_destroyer = auto_resolve_station_killer(a, control_planet(*snapshot, a.planet));
+    for (const auto id : a.land_invaders) {
+        std::optional<gc::SurfaceForce> force;
+        if (const auto* planet = control_planet(*snapshot, a.planet)) for (const auto& row : planet->landed) if (row.id == id) force = row;
+        for (const auto& fleet : snapshot->fleets()) if (fleet.orbit == a.planet && fleet.owner == a.invader) for (const auto& member : fleet.members) if (member.id == id) force = gc::SurfaceForce{id, member.type, fleet.owner};
+        if (!force) { return fail<void>("missing surviving land transport"); }
+        returned.surviving_invaders.push_back(*force);
+    }
+    return galaxy.apply_control_battle(returned);
 }
 
 std::vector<BattleSeat> story_battle_seats(const std::span<const gc::Seat> seats, const gc::PlayerId invader,

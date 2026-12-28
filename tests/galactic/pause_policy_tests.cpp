@@ -10,6 +10,7 @@
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/galactic_pause.hpp"
 #include "eawr/presentation/ui/story_summary.hpp"
 #include "eawr/sim/galactic/replay.hpp"
 #include "../../src/sim/galactic/encoding.hpp"
@@ -264,6 +265,31 @@ void story_summary_pause() {
     }
 }
 
+// HCB-73: the pause button and the banner show the player's pause, not the level an open mission log or Escape menu holds.
+// The level arrives and leaves some ticks after the window does; nothing may flash in between.
+void window_hold_is_not_the_players_pause() {
+    struct Frame { std::uint32_t depth; bool window; bool shown; const char* what; };
+    const auto play = [](const std::vector<Frame>& frames) {
+        eawr::presentation::PlayerPauseView view;
+        std::uint64_t tick{100};
+        for (const auto& frame : frames) expect(view.observe(frame.depth, frame.window, ++tick) == frame.shown, frame.what);
+    };
+    play({{0, false, false, "a running galaxy shows no pause"}, {0, true, false, "the log opens"},
+        {1, true, false, "the log's own hold is not shown as the player's pause"}, {1, false, false, "the closed log's level is still there: no flash"},
+        {0, false, false, "the galaxy runs again"}, {1, false, true, "the player's own pause is shown"}});
+    play({{1, false, true, "the player paused"}, {1, true, true, "the log opens over the pause"}, {2, true, true, "both levels"},
+        {2, false, true, "the log closed"}, {1, false, true, "the player's pause outlasts the log"}, {0, false, false, "the player resumed"}});
+    play({{0, true, false, "a log that opens with the campaign"}, {1, true, false, "held"}, {0, true, false, "a plot took the level"},
+        {0, false, false, "closed over a running galaxy"}});
+    play({{1, true, false, "the first window"}, {1, false, false, "closed"}, {1, true, false, "a second one before the level left"},
+        {2, true, false, "its own level came first"}, {1, true, false, "the first level left"}, {1, false, false, "closed"}, {0, false, false, "running"}});
+    // A pause the player asked for while the released level was leaving is shown after one answer window at the latest.
+    eawr::presentation::PlayerPauseView view;
+    view.observe(1, true, 10); view.observe(1, false, 11);
+    expect(!view.observe(1, false, 11 + view.release_ticks - 1) && view.observe(1, false, 11 + view.release_ticks),
+        "the view never waits longer than one answer window");
+}
+
 // System holds refuse whatever the policy says; so does a non-human issuer and invasion from orbit.
 void holds_and_issuers_always_refuse() {
     eawr::platform::ThreadWorkerAdapter executor(1);
@@ -450,6 +476,7 @@ int main() {
         matrix();
         paused_admission_advances_no_time();
         story_summary_pause();
+        window_hold_is_not_the_players_pause();
         holds_and_issuers_always_refuse();
         combined_launch_is_atomic();
         wire_form();

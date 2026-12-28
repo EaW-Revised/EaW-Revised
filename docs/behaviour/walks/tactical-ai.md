@@ -211,6 +211,9 @@
 - **WTA-23** (debug build ETA-01, ETA-04; data) The TaskForce call `Enable_Attack_Positioning(on)`
   sets the members' attack-positioning flag. `destroyunit`, `destroyunitminimal` and `flankplan`
   switch it on; `turboattack` and `turboattacklocation` switch it off. The flag is read by WTA-26.
+  Only a land TaskForce's call does this: a space TaskForce's call changes nothing, and a unit that
+  joins or leaves a space TaskForce has the flag switched off, so the space plans' ships are never
+  attack-positioned (debug build).
 - **WTA-24** (debug build ETA-10; data `pgevents.lua`, `pgtaskforce.lua`) The unit call
   `Lock_Current_Orders()` works on AI-owned units only; any other owner draws a script error, and so
   does an immobile unit. It locks the movement of the unit (or its parent, or a squadron's craft) so
@@ -394,6 +397,11 @@ executed by our host as scripts. What matters for this walk is what the engine c
   - An equal cell replaces the best on a coin draw above 0.5.
   - With no cell it answers a far sentinel.
 
+  Project choices, unverified (U-04): every cell the square touches takes part, rows from the top and columns from the
+  left; the force counts each object at full health; the coin is the calling script's own random stream; and with no
+  cell the call answers nil, because the sentinel's value is not recorded. A land battle also answers nil: its region is
+  not recorded.
+
 ### Target picking at plan level
 
 - **WTA-40** (debug build; FT-01 to FT-03, FT-10, FT-11, FH-20) `FindTarget` scores the player's
@@ -511,7 +519,7 @@ Ours:
 | WTA-08 to WTA-20 | `ai_goals.cpp`, `ai_selection.cpp`, `ai_plans.cpp` | same |
 | WTA-21, WTA-22 | `Set_Targeting_Priorities(set[, filter])` stages one set order per matching member (`ai_service.cpp`), replay opcode 54 puts the set on the member and each craft of a squadron member (`ScriptViewState::targeting_set`), and target choice, the held-target priority, the fighter scan and the best-hardpoint rank read it before the type's set | same |
 | WTA-23, WTA-26 to WTA-28 | `Enable_Attack_Positioning` sets the members' flag (`plan_bindings.cpp`); `Engine::service_attack_positioning` (`ai_taskforces.cpp`) positions each flagged unit every 150 frames on the perception grid. Project choices below; `Keep_Moving_In_Battle` is not read (no M2 type sets it) | same, with the project choices of G-03 |
-| WTA-24 | `Lock_Current_Orders` (object, and TaskForce for its members) holds the unit in `PlayerAi::order_locks` until the locked order is over: the lock binds to the order the unit carries from two frames after the commit (the grace of the movement-finished signal, EX-31) and ends when that order is replaced or cancelled (another issue tick), when the movement is over, or when the unit is gone; `Engine::in_freestore` refuses a locked unit, so the free store and every plan selection skip it. The locks are part of the saved and hashed AI state (`eawr-tactical-ai-v11`). The L-57 refusals are script errors (an object whose player has no AI, an immobile object); a second lock on a locked object does not stack and warns (WTA-24, as the debug build's call reads). A craft locks its squadron's container. Not wired: the sim-side refusal of diverts for a locked unit (WMV-17) and of later direct script orders (U-03) | same for the free store and the plans (G-04 done); diverts open (U-03) |
+| WTA-24 | `Lock_Current_Orders` (object, and TaskForce for its members) holds the unit in `PlayerAi::order_locks` until the locked order is over: the lock binds to the order the unit carries from two frames after the commit (the grace of the movement-finished signal, EX-31) and ends when that order is replaced or cancelled (another issue tick), when the movement is over, or when the unit is gone; `Engine::in_freestore` refuses a locked unit, so the free store and every plan selection skip it. The locks are part of the saved and hashed AI state (`eawr-tactical-ai-v14`). The L-57 refusals are script errors (an object whose player has no AI, an immobile object); a second lock on a locked object does not stack and warns (WTA-24, as the debug build's call reads). A craft locks its squadron's container. Not wired: the sim-side refusal of diverts for a locked unit (WMV-17) and of later direct script orders (U-03) | same for the free store and the plans (G-04 done); diverts open (U-03) |
 | WTA-25 | FH-24, AB-44 | same |
 | WTA-29 | `session_step_combat.cpp` groups accepted damage notifications and evaluates retaliation in a partitioned phase: UNIT_AI admission, craft-to-team attacker normalization, team leader routing, non-direct target assignment, suitability/priority/direct-order and retained-formation gates. FD-04 remains the craft service. A moving escort's older threats come from WTA-30's record. | matches the ordinary space damage path |
 | WTA-30 | the AI engine keeps the threat lists (DT-01, DT-02); the simulation keeps the rate for every `DAMAGE_TRACKING` unit (WCC-82) (legacy EAWR-701) | same |
@@ -520,7 +528,7 @@ Ours:
 | WTA-33 | DT-03 | same |
 | WTA-34, WTA-35, WTA-37 | scripts run as data | same |
 | WTA-36 | runs, with the time-till-death test of WTA-32 | same |
-| WTA-38, WTA-39 | `Get_Most_Defended_Position` answers nil, so a kite goes towards the nearest friendly | **differs (G-06)** |
+| WTA-38, WTA-39 | `Get_Most_Defended_Position` (`plan_bindings.cpp`) reads `ThreatGrid::most_defended` (`ai_perception.cpp`), with the project choices of WTA-39 | same but for those choices |
 | WTA-40 | FT-01 to FT-11 | same |
 | WTA-41 to WTA-43 | data | same |
 | WTA-44 | `Get_Credits` answers 0; the build goals score 0 or fail | same for M2 |
@@ -528,8 +536,7 @@ Ours:
 | WTA-46 | the contrast multiplier and the goal-cycle sleep are read; the maximum hull, hardpoint health and shield and the damage dealt follow the owner's level (`DurabilityTable::difficulty`, scaled profiles per owner, the damage scale joins the cause-damage mode of the shooter's owner) | same for projectile, area and beam damage; delayed blast damage keeps WAD-26's no-multiplier route (G-07) |
 | WTA-47 | `Get_Difficulty` answers "Normal" | same for M2 |
 
-Counts over the 47 rules: **same 40**, **differs 2** (WTA-38,
-WTA-39), **missing 5** (WTA-21, WTA-22 and WTA-24, gaps G-01 and G-04; WTA-45 and WTA-46,
+Counts over the 47 rules: **same 42**, **missing 5** (WTA-21, WTA-22 and WTA-24, gaps G-01 and G-04; WTA-45 and WTA-46,
 which no M2 input reaches).
 
 ### The gaps, by impact on the M2 battle
@@ -540,7 +547,7 @@ which no M2 input reaches).
 | G-03 least-defended attack positioning (legacy EAWR-731) | WTA-23, WTA-26 to WTA-28 | **Done.** In `destroyunit`, `destroyunitminimal` and `flankplan`, each unit is sent every 150 frames to the least-defended quadrant square around its target when that square's centre is at its attack distance or farther, and otherwise keeps flying the move it has (WTA-27; 12-09 retail bench diag capture of M09: the Admonitor flies in to the square's centre). Project choices: (1) the distance WTA-27 compares is the unit's planar distance to the ideal position (debug build); (2) the first positioning runs at the first AI service after the flag is switched on; later eligible work follows FC-20: an eligible hostile target advances the deadline by 150 frames, while no hostile target leaves it untouched; (3) the quadrant boxes are tried +x+y, -x+y, -x-y, +x-y; (4) the target point is the target's position (the AI's view has no hardpoint positions); (5) the target's world-bounds extent is its collision box times `Scale_Factor` (the PL-02 placement box); (6) a team's attack distance is its first craft type's (an M2 squadron has one craft type), so no random draw; a type without `Targeting_Max_Attack_Distance` is not positioned; (7) the remake orders each unit separately, so the split from the formation is implicit; while a unit holds the point attack move of its last positioning, that positioning's target stays its attack target (the remake's point order keeps no object, U-05). | M |
 | G-04 locked fleeing-unit orders (legacy EAWR-732) | WTA-24 | **Done** (free store and plans). `Lock_Current_Orders`. A kiting unit keeps its flee move, and the free store does not take it back until the move ends or another order replaces it. The divert refusal stays open (U-03). | S |
 | G-05 damage-rate and time-to-death queries (legacy EAWR-733) | WTA-30, WTA-32, WTA-36 | **Done.** `Get_Time_Till_Dead` and `Get_Rate_Of_Damage_Taken` answer from the unit's damage tracking. A ship whose destroyable hardpoints are about to fall flees. | S |
-| G-06 best-defended kite position (legacy EAWR-734) | WTA-38, WTA-39 | `Get_Most_Defended_Position`: the kite point is the best-defended cell near the unit, not the nearest friendly. | S |
+| G-06 best-defended kite position (legacy EAWR-734) | WTA-38, WTA-39 | **Done.** `Get_Most_Defended_Position`: the kite point is the best-defended cell near the unit, not the nearest friendly. | S |
 | G-07 AI difficulty multipliers (legacy EAWR-735) | WTA-45, WTA-46 | Difficulty levels other than Normal: health, shield, damage, build-time and credit multipliers on the AI's objects, the 15 s Easy sleep, and AI production in skirmish context. | M (nice-to-have) |
 
 ### XML tags and data this subsystem reads
@@ -583,7 +590,7 @@ which no M2 input reaches).
   generator G-01, best-hardpoint priority and distance selection (legacy EAWR-702).
 - An idle UNIT_AI ship answers a suitable attacker on the damage frame, without turning or adding a destination. A ship with a retained move formation does not, including after move completion (WTA-29, WMV-17).
 - A badly damaged AI ship that does break off (G-05, done) was taken straight back by a plan before G-04 (done: the lock holds its flee move), or flees towards the nearest friendly rather than
-  the defended cell (G-06).
+  the defended cell (G-06, done).
 
 ## Settled questions from the unverified sweep
 
@@ -602,7 +609,7 @@ Question IDs are retained; these boundaries no longer require a new source read.
 |---|---|---|
 | U-02 | When a priority-set override (WTA-21) is cleared: on release to the free store, at plan end, or never. **Sweep:** Still unverified: Free-store removal and plan-build removal do not resolve a priority-set reset. The targeting override setter/reset query did not return the relevant body, so neither permanent retention nor clearing is asserted. | A debug-build read of the free store's release path. Retained sweep boundary: EUS-37. |
 | U-03 | What `Lock_Current_Orders` blocks beyond diverts (WMV-17): the free store's orders, retaliation, plan orders (WTA-24). **Sweep:** Still unverified: Non-direct retaliation has no ordinary movement destination in its wrapper; Lock_Current_Orders is checked by the diversion interface. Other free-store/plan order writers and lock enforcement remain unresolved and cannot be inferred from that check. | A debug-build read of the lock test in the order paths. Retained sweep boundary: EUS-23. |
-| U-04 | Whether the coin in WTA-39 is drawn on the synchronized stream, and which category the Lua call passes. **Sweep:** The public Get_Most_Defended_Position Lua binding passes all object categories for both tactical modes; space uses a square evaluator region centered on the input position. Still unverified: The binding does not expose the tie-coin generator; synchronized-stream identity remains unverified until the inner grid evaluator/random helper is traced. | A short debug-build read of the call's arguments and the random function. Retained sweep boundary: EUS-29. |
+| U-04 | Whether the coin in WTA-39 is drawn on the synchronized stream, and which category the Lua call passes. **Sweep:** The public Get_Most_Defended_Position Lua binding passes all object categories for both tactical modes; space uses a square evaluator region centered on the input position. Still unverified: The binding does not expose the tie-coin generator; synchronized-stream identity remains unverified until the inner grid evaluator/random helper is traced; until then the remake draws it on the calling script's stream (WTA-39). | A short debug-build read of the call's arguments and the random function. Retained sweep boundary: EUS-29. |
 
 ## Capture needs
 

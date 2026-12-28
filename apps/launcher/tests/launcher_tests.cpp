@@ -35,6 +35,8 @@
 
 using namespace eawr::launcher;
 
+int error_report_failures(const fs::path& scratch);   // error_report_cases.cpp
+
 namespace {
 
 int g_failures = 0;
@@ -163,14 +165,15 @@ void test_steam_launch_decisions() {
     CHECK(!steam::library_requested(L"", library));
     CHECK(!steam::library_requested(L"480", library));
     CHECK(!steam::library_requested(L"32470", L""));
-    CHECK(!steam::has_mod_arguments(L""));
-    CHECK(!steam::has_mod_arguments(L"-windowed notsteammod=1"));
-    CHECK(steam::has_mod_arguments(L"STEAMMOD=1"));
-    CHECK(steam::has_mod_arguments(L"-windowed \"ModPath=Mods\\x y\""));
-    CHECK(steam::choose_route(L"", true, true) == steam::Route::eawr);
-    CHECK(steam::choose_route(L"STEAMMOD=1", true, true) == steam::Route::original);
-    CHECK(steam::choose_route(L"", false, true) == steam::Route::original);
-    CHECK(steam::choose_route(L"", false, false) == steam::Route::nothing);
+    CHECK(!steam::is_mod_argument(L""));
+    CHECK(!steam::is_mod_argument(L"notsteammod=1"));
+    CHECK(!steam::is_mod_argument(L"STEAMMOD"));
+    CHECK(steam::is_mod_argument(L"STEAMMOD=1"));
+    CHECK(steam::is_mod_argument(L"ModPath=Mods\\x y"));
+    CHECK(steam::choose_route(true, true) == steam::Route::eawr);
+    CHECK(steam::choose_route(true, false) == steam::Route::eawr);
+    CHECK(steam::choose_route(false, true) == steam::Route::original);
+    CHECK(steam::choose_route(false, false) == steam::Route::nothing);
 }
 
 void test_steam_library_is_only_the_game_folders_own() {
@@ -672,6 +675,8 @@ void test_state() {
     CHECK(kViewerProjectName == std::string("EAWR Viewer"));
     const fs::path user_dir = default_user_data_dir();
     CHECK(!user_dir.empty() && user_dir.filename() == "EAWR Viewer" && user_dir.parent_path().filename() == "app_userdata");
+    CHECK(fs::is_directory(home_folder()) && !user_name().empty());
+    CHECK(fs::equivalent(short_form(home_folder()), home_folder()) && short_form("no such folder").empty());
 }
 
 // --- Godot command line -----------------------------------------------------------------------
@@ -736,6 +741,8 @@ void test_launch_plan() {
     CHECK(player_start_requested(inputs.extra));
     args = godot_arguments(inputs);
     CHECK(std::find(args.begin(), args.end(), L"--eawr-launcher-start") != args.end());
+    inputs.extra = {L"--eawr-skip-patch", L"tray"};
+    CHECK(player_start_requested(inputs.extra));   // leaving a submod feature out is still a player's start
     inputs.extra = {L"--eawr-frame-diag-calibrate"};
     CHECK(!player_start_requested(inputs.extra));
     inputs.extra = {L"--eawr-aa", L"ss=2"};
@@ -748,14 +755,6 @@ void test_launch_plan() {
     CHECK(!player_start_requested(inputs.extra));
     inputs.extra.clear();
     CHECK(player_start_requested(inputs.extra));
-    inputs.safe_render_thread = true;   // the opt-out puts the engine flag right after --path
-    args = godot_arguments(inputs);
-    CHECK(args[2] == L"--render-thread" && args[3] == L"safe" && args[4] == L"--");
-    inputs.render_thread = L"separate";
-    args = godot_arguments(inputs);
-    CHECK(args[2] == L"--render-thread" && args[3] == L"safe" && args[4] == L"--");
-    inputs.render_thread.reset();
-    inputs.safe_render_thread.reset();
     inputs.allow_unknown_build = true;
     inputs.quit_after = 30;
     inputs.extra = {L"--eawr-audio", L"off"};
@@ -793,7 +792,16 @@ public:
     std::vector<Pick> pick_answers;
     std::vector<std::optional<fs::path>> browse_answers;
     int browse_calls = 0;
+    std::vector<std::string> questions;
+    std::vector<std::optional<bool>> answers;   // none left: the question cannot be asked
 
+    std::optional<bool> ask(const std::string&, const std::string& message, const std::string& yes, const std::string& no) override {
+        questions.push_back(message + "|" + yes + "|" + no);
+        if (answers.empty()) return std::nullopt;
+        const auto answer = answers.front();
+        answers.erase(answers.begin());
+        return answer;
+    }
     void show_error(const std::string&, const std::string& message) override { errors.push_back(message); }
     Pick pick_install(const std::vector<Install>& installs, const std::string& heading) override {
         picks.emplace_back(installs.size(), heading);
@@ -922,47 +930,26 @@ void test_flow_explicit_game_root() {
     CHECK(f.ui.picks.empty());
 }
 
-void test_render_thread_precedence() {
-    FlowFixture f;
-    Options options = f.options(); options.game_root = f.game;
-    const auto mode = [&]() -> std::wstring {
+// The Safe render thread is gone (#5255): no saved key, old flag or old profile field reaches the engine.
+void test_render_thread_is_never_passed() {
+    for (const std::vector<std::wstring>& flags : std::vector<std::vector<std::wstring>>{
+             {}, {L"--safe-render-thread"}, {L"--render-thread", L"safe"}, {L"--render-thread", L"separate"},
+             {L"--render-thread", L"invalid"}, {L"--render-thread"}}) {
+        std::vector<std::wstring> command = flags;
+        command.push_back(L"--no-fog"); // the option after it is still read
+        const Options parsed = parse_command_line(command);
+        CHECK(parsed.error.empty());
+        CHECK(parsed.no_fog && parsed.extra.empty());
+        CHECK(parsed.render_thread_ignored == !flags.empty());
+        FlowFixture f;
+        Options options = f.options();
+        options.game_root = f.game;
+        options.render_thread_ignored = parsed.render_thread_ignored;
+        write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n");
         CHECK(f.run(options) == kExitOk);
-        const auto it = std::find(f.runner.args.begin(), f.runner.args.end(), L"--render-thread");
-        return it == f.runner.args.end() ? L"project" : *std::next(it);
-    };
-    CHECK(mode() == L"project");
-    write_file(f.user_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n");
-    CHECK(mode() == L"project"); // stale launcher-side file cannot supply a viewer preference
-    CHECK(f.user_data != f.viewer_data);
-    write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n");
-    write_file(f.user_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=0\n");
-    CHECK(mode() == L"safe");
-    options.safe_render_thread = false;
-    CHECK(mode() == L"separate"); // explicit CLI beats saved Safe
-    options.safe_render_thread.reset();
-    write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=0\n");
-    write_file(f.user_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n");
-    CHECK(mode() == L"separate");
-    options.safe_render_thread = true;
-    CHECK(mode() == L"safe"); // explicit Safe beats saved Separate
-    options.safe_render_thread.reset();
-    write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 999\nvideo.render_thread=1\n");
-    CHECK(mode() == L"project");
-    const auto alternate = f.scratch.path() / L"custom settings.cfg";
-    write_file(alternate, "eawr-settings 1\nvideo.render_thread=1\n");
-    options.extra = {L"--eawr-settings-file", alternate.wstring()};
-    CHECK(mode() == L"safe");
-    CHECK(fs::current_path() != f.package);
-    const fs::path relative = L"relative settings.cfg";
-    write_file(f.package / relative, "eawr-settings 1\nvideo.render_thread=1\n");
-    options.extra = {L"--eawr-settings-file", relative.wstring()};
-    CHECK(mode() == L"safe"); // same working directory as the Godot child
-    write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=0\n");
-    options.extra.insert(options.extra.end(), {L"--eawr-settings-file", L""});
-    CHECK(mode() == L"separate"); // an empty final override restores Godot's default user:// path
-    CHECK(parse_command_line({L"--render-thread", L"separate"}).safe_render_thread == false);
-    CHECK(!parse_command_line({L"--render-thread", L"invalid"}).error.empty());
-    CHECK(!parse_command_line({L"--render-thread"}).error.empty());
+        CHECK(std::count(f.runner.args.begin(), f.runner.args.end(), L"--render-thread") == 0);
+        CHECK((f.log_text().find("the render thread option is gone and is ignored") != std::string::npos) == !flags.empty());
+    }
 }
 
 void test_depth_prepass_precedence() {
@@ -983,8 +970,15 @@ void test_depth_prepass_precedence() {
     CHECK(flags().empty()); // On remains the project default, even after saving.
     write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.depth_prepass=0\n");
     CHECK(flags() == std::vector<std::wstring>{L"off"});
-    options.safe_render_thread = true;
+    // The settings file the game will read: a forwarded override, relative to the launcher folder like the child process.
+    write_file(f.user_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.depth_prepass=1\n"); // launcher side: never read
     CHECK(flags() == std::vector<std::wstring>{L"off"});
+    CHECK(fs::current_path() != f.package);
+    write_file(f.package / L"relative settings.cfg", "eawr-settings 1\nvideo.depth_prepass=1\n");
+    options.extra = {L"--eawr-settings-file", L"relative settings.cfg"};
+    CHECK(flags().empty());
+    options.extra.insert(options.extra.end(), {L"--eawr-settings-file", L""});
+    CHECK(flags() == std::vector<std::wstring>{L"off"}); // an empty final override restores the default user:// path
     for (const wchar_t* flag : {L"--eawr-capture", L"--eawr-report", L"--eawr-benchmark", L"--eawr-perf-trace"}) {
         options.extra = {flag, L"fixture"};
         CHECK(flags().empty()); // Evidence runs do not inherit the player preference.
@@ -1043,7 +1037,6 @@ void test_flow_launch_loop() {
         return "{\"format\":\"eawr-mod-profile\",\"version\":1,\"id\":\"sample\","
                "\"launch\":{\"render_thread\":\"" + render + "\"}}";
     };
-    write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n"); // profile Separate wins over saved Safe
     write_file(profile, profile_json("safe") + std::string(65536, ' '));
     LauncherState state;
     state.game_root = f.game;
@@ -1062,10 +1055,7 @@ void test_flow_launch_loop() {
             else CHECK(names == args.end());
             auto flag = std::find(args.begin(), args.end(), L"--eawr-mod-profile");
             CHECK(flag != args.end() && flag + 1 != args.end() && *(flag + 1) == profile.wstring());
-            auto render = std::find(args.begin(), args.end(), L"--render-thread");
-            const std::wstring expected = f.runner.calls == 2 ? L"safe" : L"separate";
-            CHECK(render != args.end() && render + 1 != args.end() && *(render + 1) == expected);
-            CHECK(render < std::find(args.begin(), args.end(), L"--"));
+            CHECK(std::count(args.begin(), args.end(), L"--render-thread") == 0); // the profile's old field is not read
             CHECK(load_state(f.user_data).last_profile == std::optional<std::string>("sample"));
             CHECK(load_state(f.user_data).game_root && same_location(*load_state(f.user_data).game_root, f.game));
             const auto depth = std::find(args.begin(), args.end(), L"--eawr-depth-prepass");
@@ -1587,6 +1577,102 @@ void test_flow_stay_open_failures() {
     }
 }
 
+// SMP-11: the game names submod features that do not fit; the player starts without them or cancels.
+void test_flow_start_without_unfit_features() {
+    const auto skipped = [](const std::vector<std::wstring>& args) {
+        std::vector<std::wstring> names;
+        for (std::size_t at = 0; at + 1 < args.size(); ++at) if (args[at] == L"--eawr-skip-patch") names.push_back(args[at + 1]);
+        return names;
+    };
+    const char* sample = R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"safe"}})";
+    const char* launch = R"({"action":"launch-profile","profile":"sample","stay_open":true})";
+    const char* tray = R"({"status":"failed","failure":"tray does not fit","unfit_patches":["mods:Low:tray"]})";
+    const char* more = "{\"status\":\"failed\",\"failure\":\"two do not fit\",\"unfit_patches\":[\"mods:Low:tray\",\"mods:High:tray\",\"caf\xc3\xa9\"]}";
+    using Names = std::vector<std::wstring>;
+    for (int way = 0; way < 3; ++way) {   // the game alone, an extra instance, a launch from the open manager
+        for (int scenario = 0; scenario < 4; ++scenario) {   // start without; again without; cancel; cannot be asked
+            FlowFixture f;
+            Options options = f.options();
+            options.game_root = f.game;
+            const fs::path state = way == 1 ? instance_launcher_dir(f.user_data, 2) : f.user_data / "launcher";
+            write_file(f.user_data / "mods/profiles/sample.json", sample);
+            if (way == 1) options.instance = 2;
+            if (way == 2) {
+                options.mods = true;
+                write_file(f.package / "launcher/project.godot", "manager");
+                write_file(f.package / kModsServiceName, "service");
+            } else {
+                options.profile = "sample";
+            }
+            if (scenario == 0) f.ui.answers = {true};
+            if (scenario == 1) f.ui.answers = {true, true};
+            if (scenario == 2) f.ui.answers = {false};
+            std::vector<Names> starts;
+            f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+                if (poll) {
+                    write_file(state / "next-action.json", launch);
+                    poll();
+                    f.runner.result = {};
+                    return;
+                }
+                starts.push_back(skipped(f.runner.args));
+                CHECK(!fs::exists(state / "front-end-report.json"));   // never the report of the start before
+                CHECK(started(1234));
+                f.runner.result = {};
+                f.runner.result.exit_code = 2;
+                f.runner.result.seconds = 0.5;
+                if (starts.size() == 1) write_file(state / "front-end-report.json", tray);
+                else if (starts.size() == 2 && scenario == 1) write_file(state / "front-end-report.json", more);
+                else f.runner.result.exit_code = 0;
+            };
+            const int code = f.run(options);
+            const bool played = scenario < 2;
+            CHECK(code == (played || way == 2 ? kExitOk : 2));
+            CHECK(starts.size() == (scenario == 0 ? 2U : scenario == 1 ? 3U : 1U));
+            CHECK(!starts.empty() && starts.front().empty());
+            if (scenario == 0) CHECK(starts.back() == Names{L"mods:Low:tray"});   // never the tray of another submod
+            if (scenario == 1) CHECK(starts.back() == (Names{L"mods:Low:tray", L"mods:High:tray", L"caf\u00e9"}));
+            CHECK(f.ui.questions.size() == (scenario == 1 ? 2U : 1U));
+            CHECK_CONTAINS(f.ui.questions.at(0), "tray does not fit");
+            CHECK_CONTAINS(f.ui.questions.at(0), "You can start without \"tray\" of mods:Low. Everything else");
+            if (scenario == 1) CHECK_CONTAINS(f.ui.questions.at(1), "You can start without \"tray\" of mods:High, \"caf\xc3\xa9\". Everything else");
+            CHECK_CONTAINS(f.ui.questions.at(0), "Saved games");
+            CHECK_CONTAINS(f.ui.questions.at(0), "|Start without this feature|Cancel");
+            CHECK(f.ui.errors.size() == (scenario == 3 ? 1U : 0U));   // a cancel is not followed by an error box
+            CHECK(!fs::exists(state / "launch-pending.json"));
+            CHECK(!fs::exists(state / "game-running.json"));
+        }
+    }
+    FlowFixture f;   // nothing is remembered: the next launch from the open manager starts with every feature
+    Options options = f.options();
+    options.game_root = f.game;
+    options.mods = true;
+    write_file(f.package / "launcher/project.godot", "manager");
+    write_file(f.package / kModsServiceName, "service");
+    write_file(f.user_data / "mods/profiles/sample.json", sample);
+    f.ui.answers = {true};
+    std::vector<Names> starts;
+    f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+        if (poll) {
+            for (int again = 0; again < 2; ++again) {
+                write_file(f.user_data / "launcher/next-action.json", launch);
+                poll();
+            }
+            f.runner.result = {};
+            return;
+        }
+        starts.push_back(skipped(f.runner.args));
+        CHECK(started(1234));
+        f.runner.result = {};
+        if (starts.size() == 1) {
+            f.runner.result.exit_code = 2;
+            write_file(f.user_data / "launcher/front-end-report.json", tray);
+        }
+    };
+    CHECK(f.run(options) == kExitOk);
+    CHECK(starts == (std::vector<Names>{{}, {L"mods:Low:tray"}, {}}));
+}
+
 // Ending a frozen mod manager is not an error: EAWR starts it again, bounded, and never asks the player.
 void test_flow_restarts_a_manager_ended_by_the_watchdog() {
     for (const int code : {kExitLauncherForceClosed, kExitLauncherAutoEnded}) {
@@ -1677,7 +1763,7 @@ void test_flow_launch_loop_invalid() {
     for (const std::string text : {"{", "{}",
             R"({"format":"eawr-mod-profile","version":1,"id":"other","launch":{"render_thread":"safe"}})",
             R"({"format":"eawr-mod-profile","version":2,"id":"sample","launch":{"render_thread":"safe"}})",
-            R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"invalid"}})"}) {
+            R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":"front-end"})"}) {
         FlowFixture f;
         auto options = f.options();
         options.game_root = f.game;
@@ -1723,60 +1809,22 @@ void test_flow_launch_loop_profile_traversal() {
     }
 }
 
-void test_flow_launch_loop_explicit_safe_render_thread() {
-    for (bool safe : {true, false}) {
-        FlowFixture f;
-        auto options = f.options();
-        options.game_root = f.game;
-        options.mods = true;
-        options.safe_render_thread = safe ? parse_command_line({L"--safe-render-thread"}).safe_render_thread
-                                          : parse_command_line({L"--render-thread", L"separate"}).safe_render_thread;
-        write_file(f.package / "launcher/project.godot", "manager");
-        write_file(f.package / "eawr_mods_service.exe", "service");
-        write_file(f.viewer_data / "eawr-settings.cfg", safe ? "eawr-settings 1\nvideo.render_thread=0\n"
-                                                           : "eawr-settings 1\nvideo.render_thread=1\n");
-        write_file(f.user_data / "mods/profiles/sample.json",
-            std::string(R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":")")
-            + (safe ? "separate" : "safe") + R"("}})");
-        f.runner.on_run = [&] {
-            if (f.runner.calls == 1) {
-                write_file(f.user_data / "launcher/next-action.json", R"({"action":"launch-profile","profile":"sample"})");
-            } else {
-                const auto& args = f.runner.args;
-                const auto render = std::find(args.begin(), args.end(), L"--render-thread");
-                CHECK(render != args.end() && render + 1 != args.end() && *(render + 1) == (safe ? L"safe" : L"separate"));
-                CHECK(std::count(args.begin(), args.end(), L"--render-thread") == 1);
-                CHECK(render < std::find(args.begin(), args.end(), L"--"));
-            }
-        };
-        CHECK(f.run(options) == kExitOk);
-        CHECK(f.runner.calls == 2);
-    }
-}
-
-void test_flow_launch_loop_profile_beats_saved_render_thread() {
-    for (bool profile_safe : {true, false}) {
+// A profile starts with any launch.render_thread an older manager wrote, or with none (#5255).
+void test_flow_launch_loop_profile_render_thread_is_ignored() {
+    for (const std::string launch : {R"({"render_thread":"safe"})", R"({"render_thread":"separate"})", R"({"render_thread":"other"})", "{}"}) {
         FlowFixture f;
         auto options = f.options();
         options.game_root = f.game;
         options.mods = true;
         write_file(f.package / "launcher/project.godot", "manager");
         write_file(f.package / "eawr_mods_service.exe", "service");
-        write_file(f.viewer_data / "eawr-settings.cfg", profile_safe ? "eawr-settings 1\nvideo.render_thread=0\n"
-                                                                   : "eawr-settings 1\nvideo.render_thread=1\n");
         write_file(f.user_data / "mods/profiles/sample.json",
-            std::string(R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":")")
-            + (profile_safe ? "safe" : "separate") + R"("}})");
+                   R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":)" + launch + "}");
         f.runner.on_run = [&] {
-            if (f.runner.calls == 1) {
+            if (f.runner.calls == 1)
                 write_file(f.user_data / "launcher/next-action.json", R"({"action":"launch-profile","profile":"sample"})");
-            } else {
-                const auto& args = f.runner.args;
-                const auto render = std::find(args.begin(), args.end(), L"--render-thread");
-                CHECK(render != args.end() && render + 1 != args.end() && *(render + 1) == (profile_safe ? L"safe" : L"separate"));
-                CHECK(std::count(args.begin(), args.end(), L"--render-thread") == 1);
-                CHECK_CONTAINS(f.log_text(), " (mod profile)");
-            }
+            else
+                CHECK(std::count(f.runner.args.begin(), f.runner.args.end(), L"--render-thread") == 0);
         };
         CHECK(f.run(options) == kExitOk);
         CHECK(f.runner.calls == 2);
@@ -1981,6 +2029,19 @@ void test_flow_godot_failures() {
         CHECK(f.ui.errors.size() == 1);
         CHECK_CONTAINS(f.ui.errors.at(0), "exit code 3");
         CHECK(f.ui.errors.at(0).find("stale") == std::string::npos);   // a previous run's report is removed
+    }
+    {
+        FlowFixture f;   // a crash is explained in words, with what to send
+        Options options = f.options();
+        options.game_root = f.game;
+        f.runner.result.exit_code = 3221225477u;
+        f.runner.result.seconds = 0.2;
+        CHECK(f.run(options) == static_cast<int>(3221225477u));
+        CHECK(f.ui.errors.size() == 1);
+        CHECK_CONTAINS(f.ui.errors.at(0), "exit code 3221225477");
+        CHECK_CONTAINS(f.ui.errors.at(0), "0xC0000005 (access violation): the game crashed.");
+        CHECK_CONTAINS(f.ui.errors.at(0), "What to send us");
+        CHECK_CONTAINS(f.ui.errors.at(0), path_to_utf8(f.log.file()));
     }
     {
         FlowFixture f;   // the viewer's report names a failure however late the game exits (slow first-run provisioning)
@@ -2195,6 +2256,54 @@ void test_flow_unknown_arguments_are_ignored_with_one_line() {
     CHECK(log.find("-x=a b off") == std::string::npos);
 }
 
+// Mods in Steam's launch options reach the manager, in order and once; they are not unknown arguments and never go to a game.
+void test_flow_launch_option_mods_reach_the_manager_once() {
+    const std::vector<std::wstring> sent = {L"--mods", L"-windowed", L"STEAMMOD=11", L"modpath=Mods\\my mod\"", L"SteamMod=22"};
+    const Options parsed = parse_command_line(sent);
+    CHECK((parsed.steam_mods == std::vector<std::wstring>{L"STEAMMOD=11", L"modpath=Mods\\my mod", L"SteamMod=22"}));
+    CHECK((parsed.extra == std::vector<std::wstring>{L"-windowed"}));
+    // "MODPATH=Mods\A\" STEAMMOD=2 : Windows takes the \" as a quote inside the argument, so the rest arrives with it.
+    using Words = std::vector<std::wstring>;
+    const Options joined = parse_command_line({L"--mods", L"MODPATH=Mods\\A\" STEAMMOD=2"});
+    CHECK((joined.steam_mods == Words{L"MODPATH=Mods\\A", L"STEAMMOD=2"}));
+    CHECK(joined.extra.empty());
+    // "MODPATH=Mods\A\" "MODPATH=Mods\B\" STEAMMOD=3
+    const Options twice = parse_command_line({L"--mods", L"MODPATH=Mods\\A\" MODPATH=Mods\\B\"", L"STEAMMOD=3"});
+    CHECK((twice.steam_mods == Words{L"MODPATH=Mods\\A", L"MODPATH=Mods\\B", L"STEAMMOD=3"}));
+    CHECK(twice.extra.empty());
+    // What is left there is an unknown argument, and so is what stands in front of a mod.
+    const Options left = parse_command_line({L"--mods", L"MODPATH=Mods\\A\" -windowed STEAMMOD=2 odd", L"-x=C:\\y\" STEAMMOD=4"});
+    CHECK((left.steam_mods == Words{L"MODPATH=Mods\\A", L"STEAMMOD=2", L"STEAMMOD=4"}));
+    CHECK((left.extra == Words{L"-windowed", L"odd", L"-x=C:\\y"}));
+    // An argument without a mod keeps its quotes and spaces.
+    CHECK((parse_command_line({L"--mods", L"-x=a\"b c"}).extra == Words{L"-x=a\"b c"}));
+    // Without the manager nobody reads them: they stay unknown arguments.
+    CHECK(parse_command_line({L"STEAMMOD=11"}).steam_mods.empty());
+
+    FlowFixture f;
+    Options options = f.options();
+    options.game_root = f.game;
+    options.mods = true;
+    options.steam_mods = parsed.steam_mods;
+    options.extra = left.extra;
+    write_file(f.package / "launcher" / "project.godot", "config_version=5\n");
+    write_file(f.package / "eawr_mods_service.exe", "service stand-in");
+    f.runner.result.exit_code = static_cast<unsigned>(kExitLauncherForceClosed);
+    f.runner.result.seconds = 120;
+    std::vector<bool> given;
+    f.runner.on_run = [&] {
+        const auto& args = f.runner.args;
+        const auto at = std::find(args.begin(), args.end(), L"--eawr-steam-mods");
+        given.push_back(at != args.end());
+        if (at != args.end()) CHECK(at + 1 != args.end() && *(at + 1) == L"STEAMMOD=11|modpath=Mods\\my mod|SteamMod=22");
+        if (f.runner.calls >= 2) f.runner.result.exit_code = 0;
+    };
+    CHECK(f.run(options) == kExitOk);
+    CHECK((given == std::vector<bool>{true, false}));
+    CHECK_CONTAINS(f.log_text(), "mods from the launch options: STEAMMOD=11|modpath=Mods\\my mod|SteamMod=22");
+    CHECK_CONTAINS(f.log_text(), "arguments EAWR does not know, ignored: -windowed odd -x=C:\\y\n");
+}
+
 void test_command_line_parsing() {
     const Options options = parse_command_line({L"--game-root", L"D:\\Games\\EaW", L"--godot-quit-after", L"30", L"--allow-unknown-build",
                                                 L"--choose-game", L"--no-dialogs", L"--safe-render-thread", L"--user-data", L"U:\\data", L"--godot", L"G.exe",
@@ -2203,7 +2312,7 @@ void test_command_line_parsing() {
     CHECK(options.game_root == fs::path(L"D:\\Games\\EaW"));
     CHECK(options.quit_after == 30);
     CHECK(options.allow_unknown_build && options.choose_game && options.no_dialogs);
-    CHECK(options.safe_render_thread && !parse_command_line({L"--game-root", L"G"}).safe_render_thread);
+    CHECK(options.render_thread_ignored && !parse_command_line({L"--game-root", L"G"}).render_thread_ignored);
     CHECK(options.user_data == fs::path(L"U:\\data") && options.godot == fs::path(L"G.exe") && options.project == fs::path(L"P"));
     CHECK((options.extra == std::vector<std::wstring>{L"--eawr-audio", L"off", L"--eawr-hud", L"off"}));
     CHECK(!parse_command_line({L"--godot-quit-after", L"soon"}).error.empty());
@@ -2651,15 +2760,16 @@ void test_launch_plan_instance_flags() {
     const auto missing = godot_arguments(inputs);
     CHECK(std::find(missing.begin(), missing.end(), L"--eawr-mod-names-file") == missing.end());
     inputs.mod_names_file.reset();
-    for (const wchar_t* flag : {L"--eawr-save-dir", L"--eawr-font-cache", L"--eawr-digest-cache", L"--eawr-lan-game-port"})
+    for (const wchar_t* flag : {L"--eawr-save-dir", L"--eawr-font-cache", L"--eawr-digest-cache", L"--eawr-shader-store", L"--eawr-lan-game-port"})
         CHECK(std::find(plain.begin(), plain.end(), std::wstring(flag)) == plain.end());   // instance 1 is unchanged
     inputs.mod_profile = fs::path(L"M\\p.json");
     inputs.save_dir = fs::path(L"S\\saves");
+    inputs.shader_store = fs::path(L"S");
     inputs.font_cache = fs::path(L"S\\fonts");
     inputs.lan_game_port = 47626;
     inputs.extra = {L"--x"};
     const auto args = godot_arguments(inputs);
-    const std::vector<std::wstring> tail = {L"--eawr-report", L"R", L"--eawr-mod-profile", L"M\\p.json", L"--eawr-save-dir", L"S\\saves",
+    const std::vector<std::wstring> tail = {L"--eawr-report", L"R", L"--eawr-mod-profile", L"M\\p.json", L"--eawr-save-dir", L"S\\saves", L"--eawr-shader-store", L"S",
                                             L"--eawr-font-cache", L"S\\fonts", L"--eawr-lan-game-port", L"47626", L"--x"};
     CHECK(args.size() > tail.size() && std::equal(tail.begin(), tail.end(), args.end() - static_cast<std::ptrdiff_t>(tail.size())));
 }
@@ -2713,6 +2823,11 @@ void test_flow_instance_two() {
     CHECK(flag_value(L"--eawr-save-dir") == (f.viewer_data / "saves").wstring());
     CHECK(flag_value(L"--eawr-font-cache") == (f.viewer_data / "fonts").wstring());
     CHECK(flag_value(L"--eawr-digest-cache") == (f.viewer_data / "mods" / "cache" / "content").wstring());
+    CHECK(flag_value(L"--eawr-shader-store") == f.viewer_data.wstring());
+    write_file(f.viewer_data / "shader-names" / "a.facts", "names");
+    write_file(f.viewer_data / "shader-cache" / "b.eawrshader", "stage");
+    CHECK(!fs::exists(instance_viewer_dir(f.user_data, 2) / "shader-names"));
+    CHECK(!fs::exists(instance_viewer_dir(f.user_data, 2) / "shader-cache"));
     CHECK(flag_value(L"--eawr-lan-game-port") == L"47626");
     CHECK(fs::path(flag_value(L"--eawr-mod-profile")) == f.user_data / "mods/profiles/sample.json");
     CHECK(fs::path(flag_value(L"--eawr-mod-names-file")) == names_file);
@@ -2735,6 +2850,10 @@ void test_flow_instance_two() {
     CHECK(read_file(primary_launcher / "game-running.json") == "{\"profile\":\"one\",\"pid\":4}");
     CHECK(read_file(primary_launcher / "launch-result.json") == "{\"status\":\"finished\"}");
     CHECK(load_state(f.user_data).last_profile == std::optional<std::string>("sample"));
+    // Removing the extra instance's folder leaves the shared one whole.
+    fs::remove_all(inst);
+    CHECK(read_file(f.viewer_data / "shader-names" / "a.facts") == "names");
+    CHECK(read_file(f.viewer_data / "shader-cache" / "b.eawrshader") == "stage");
 }
 
 void test_flow_instance_vanilla_and_crash() {
@@ -2767,7 +2886,7 @@ void test_flow_instance_one_is_unchanged() {
     options.instance = 1;
     f.runner.on_run = [&] {
         CHECK(!f.runner.current_appdata);
-        for (const wchar_t* flag : {L"--eawr-save-dir", L"--eawr-font-cache", L"--eawr-digest-cache", L"--eawr-lan-game-port"})
+        for (const wchar_t* flag : {L"--eawr-save-dir", L"--eawr-font-cache", L"--eawr-digest-cache", L"--eawr-shader-store", L"--eawr-lan-game-port"})
             CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), std::wstring(flag)) == f.runner.args.end());
     };
     CHECK(f.run(options) == kExitOk);
@@ -3125,6 +3244,7 @@ int main(int argc, char** argv) {
     test_steam_launch_decisions();
     test_steam_library_is_only_the_game_folders_own();
     test_flow_unknown_arguments_are_ignored_with_one_line();
+    test_flow_launch_option_mods_reach_the_manager_once();
 
     test_validation();
     test_engine_hash_cache();
@@ -3148,7 +3268,7 @@ int main(int argc, char** argv) {
     test_watchdog_status_is_rewritten_only_when_it_matters();
     test_launch_plan();
     test_flow_explicit_game_root();
-    test_render_thread_precedence();
+    test_render_thread_is_never_passed();
     test_depth_prepass_precedence();
     test_flow_render_driver();
     test_flow_mods();
@@ -3163,11 +3283,11 @@ int main(int argc, char** argv) {
     test_launch_pending_writers_use_own_temp_names();
     test_stale_launch_pending_at_start();
     test_flow_stay_open_failures();
+    test_flow_start_without_unfit_features();
     test_gpu_reset_and_update_handoff();
     test_flow_launch_loop_invalid();
     test_flow_launch_loop_profile_traversal();
-    test_flow_launch_loop_explicit_safe_render_thread();
-    test_flow_launch_loop_profile_beats_saved_render_thread();
+    test_flow_launch_loop_profile_render_thread_is_ignored();
     test_flow_launch_loop_guard_and_failure();
     test_flow_launch_loop_long_sessions_and_unclearable_request();
     test_flow_explicit_game_root_invalid();
@@ -3177,6 +3297,7 @@ int main(int argc, char** argv) {
     test_flow_browse_after_nothing_found();
     test_flow_missing_runtime_or_project();
     test_flow_godot_failures();
+    g_failures += error_report_failures(Scratch().path());
     test_flow_unknown_build_flag_and_the_viewers_explanation();
     test_flow_unwritable_user_data_and_bad_command_line();
     test_flow_no_fog_option();

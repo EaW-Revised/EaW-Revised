@@ -1,4 +1,5 @@
 #include "eawr/battle/start.hpp"
+#include "eawr/core/build_identity.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
 #include "eawr/presentation/ui/pads.hpp"
@@ -122,12 +123,13 @@ void LiveSessionView::save_failure_replay() {
         return false;
     };
     auto reason_path = path; reason_path += ".connection-loss.json";
+    const auto build = json(core::build_identity());
     bool saved = true;
     if (failure) {
         auto diagnostic_path = path; diagnostic_path += ".failure.json";
         const auto comparison = options_.lan ? options_.lan->view().setup_difference : std::string{};
         const auto diagnostic = "{\"code\":" + json(failure->code) + ",\"message\":" + json(failure->message)
-            + ",\"setup_difference\":" + json(comparison) + "}\n";
+            + ",\"setup_difference\":" + json(comparison) + ",\"build\":" + build + "}\n";
         saved = publish(diagnostic_path, diagnostic);
     }
     if (connection_loss) {
@@ -135,7 +137,8 @@ void LiveSessionView::save_failure_replay() {
         reason << "{\"end_reason\":\"connection-loss\",\"winner\":null,\"completed_tick\":" << replay.final_tick_count
             << ",\"local_player\":" << player_ << ",\"code\":" << json(failure->code)
             << ",\"reason\":" << json(failure->message)
-            << ",\"peer\":" << json(options_.lan ? options_.lan->view().peer_name : std::string{}) << "}\n";
+            << ",\"peer\":" << json(options_.lan ? options_.lan->view().peer_name : std::string{})
+            << ",\"build\":" << build << "}\n";
         saved = publish(reason_path, reason.str()) && saved;
     }
     if (saved) saved = publish(path, std::string_view(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()));
@@ -159,6 +162,25 @@ std::shared_ptr<const tactical::TacticalSnapshot> LiveSessionView::snapshot_at(c
 
 std::shared_ptr<const sim::tactical::LandOverlayData> LiveSessionView::land_overlay() const {
     return session_ ? session_->land_overlay() : nullptr;
+}
+
+std::shared_ptr<const tactical::CollisionOverlayData> LiveSessionView::collision_overlay(
+    const tactical::CollisionOverlayFilter filter, const std::optional<std::uint64_t> drawn_tick) const {
+    return session_ ? session_->collision_overlay(filter, drawn_tick) : nullptr;
+}
+
+std::shared_ptr<const tactical::LandNavOverlayData> LiveSessionView::land_nav_overlay(const tactical::LandNavLayer layer,
+    const std::optional<std::uint64_t> drawn_revision) const {
+    return session_ ? session_->land_nav_overlay(layer, drawn_revision) : nullptr;
+}
+
+std::optional<tactical::LandNavLayer> LiveSessionView::land_nav_layer(const sim::EntityId object) const {
+    return session_ ? session_->land_nav_layer(object) : std::nullopt;
+}
+
+bool LiveSessionView::follow_land_nav_layer(const std::span<const sim::EntityId> selection, const bool wait,
+    std::optional<tactical::LandNavLayer>& layer) const {
+    return !session_ || session_->follow_land_nav_layer(selection, wait, layer);
 }
 
 platform::LiveSession::SnapshotHistory LiveSessionView::history_copy() const {
@@ -259,6 +281,7 @@ void LiveSessionView::record_draw_digest(const std::vector<BattleScene::LivePose
         drawn_hash.add(static_cast<std::uint64_t>(clip.position.subdivisions));
         drawn_hash.add(hundredths(static_cast<double>(clip.blend_from)));
         drawn_hash.add(static_cast<std::uint64_t>(clip.alternate));
+        if (clip.power_type) drawn_hash.add(static_cast<std::uint64_t>(*clip.power_type));
         if (clip.land_type) {
             drawn_hash.add(static_cast<std::uint64_t>(*clip.land_type));
             drawn_hash.add(static_cast<std::uint64_t>(clip.outgoing_land_type.has_value()));
@@ -267,6 +290,12 @@ void LiveSessionView::record_draw_digest(const std::vector<BattleScene::LivePose
                 drawn_hash.add(clip.outgoing_position.position);
                 drawn_hash.add(static_cast<std::uint64_t>(clip.outgoing_position.subdivisions));
                 drawn_hash.add(hundredths(static_cast<double>(clip.land_blend)));
+            }
+            // Keep old scenes' digest bytes; append only while a firing layer plays.
+            if (clip.land_layer) {
+                drawn_hash.add(static_cast<std::uint64_t>(*clip.land_layer));
+                drawn_hash.add(clip.layer_position.position);
+                drawn_hash.add(static_cast<std::uint64_t>(clip.layer_position.subdivisions));
             }
         }
     }

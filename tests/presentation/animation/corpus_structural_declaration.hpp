@@ -468,7 +468,7 @@ inline void write_receipt(std::ostream& output, const Header& header, const Lead
         output << "{\"category\": " << json_string(data::to_string(file.category))
                << ", \"registry_path\": " << json_string(file.registry_path)
                << ", \"included_path\": " << json_string(file.included_path) << ", \"include_order\": " << file.include_order
-               << ", \"source_id\": " << json_string(file.source ? file.source->source_id : std::string{}) << '}';
+               << ", \"source_id\": " << json_string(file.source ? file.source->source_id.str() : std::string{}) << '}';
     });
     output << ",\n    \"xml_not_parsed\": ";
     write::write_list(output, result.exclusions.xml_not_parsed, [&output](const data::InventoryFile& file) {

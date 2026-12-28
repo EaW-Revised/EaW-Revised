@@ -418,6 +418,7 @@ struct EawrLanLobby::PageState final {
     std::optional<skirmish::SetupOptionsEdit> editing;
     std::optional<net::GalacticLobbyOptions> galactic_editing;
     EawrUiCheck* gc_custom{};
+    bool gc_custom_shown{}; // the custom switch the credits and tech boxes were last filled for
     EawrUiCheck* gc_heroes{};
     EawrUiEdit *gc_credits{}, *gc_start_tech{}, *gc_max_tech{}, *gc_vote_timeout{};
     EawrUiCombo* gc_difficulty{};
@@ -479,7 +480,6 @@ struct EawrLanLobby::Impl final {
     // #8497: the campaign the host last picked in staging; a room opened again (also after leaving) opens on it, so it keeps its mode.
     std::string galactic_host_campaign;
     std::uint32_t listed_capacity{};    // the seat count the host last announced to the room list
-    std::size_t staging_dialog_rows{};  // the staging dialog's player rows, once it was built (the stacked cells and the AI line follow it; no longer a room-size bound, #8853)
     bool host_port_mapping{};           // the router mapping the host asked for, kept for a re-opened room
     skirmish::SetupSelection selection;
     bool custom_maps{};
@@ -493,6 +493,8 @@ struct EawrLanLobby::Impl final {
     std::optional<mods::ModDescription> deferred_mod_review;
     // Host: the room opened before this process's mod digests finished, so its description still has to be refreshed once.
     bool host_mod_refresh_due{};
+    // Host (#8961): the wait for the digests was given up; the list still goes out if they finish while the room stages.
+    bool host_mod_refresh_late{};
     // Host: a message for the host when its settled mod list could not be sent to the guests.
     std::string host_mod_notice;
     // Host: pacing and cap for a refused refresh (see HostModRefreshRetry).
@@ -580,6 +582,7 @@ struct EawrLanLobby::Impl final {
     // #7858: what the host is busy with (reading the save, waiting for content, a cancelled restore), shown as a plain line: only
     // checkpoint_problem is a refusal. The restore's own elapsed-time line is derived each frame from the running job.
     std::string checkpoint_status;
+    std::uint64_t checkpoint_restore_epoch{};   // the selection epoch the host's running restore was submitted for (#8950)
     std::chrono::steady_clock::time_point checkpoint_wait_started{};   // the host's wait for the guests' restore: set at the commit
     std::string checkpoint_signature, checkpoint_status_signature;
     bool checkpoint_applied{};

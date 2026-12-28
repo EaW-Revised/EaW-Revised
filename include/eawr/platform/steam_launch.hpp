@@ -35,25 +35,22 @@ inline constexpr wchar_t kGameAppId[] = L"32470";
     return app_id == kGameAppId && !library.empty();
 }
 
-// Mod launch arguments of the original game. EAWR does not read them, so such a start stays the original game.
-[[nodiscard]] inline bool has_mod_arguments(std::wstring_view arguments) {
-    for (std::size_t start = 0; start < arguments.size(); ++start) {
-        // A token starts the line, or follows a space or an opening quote.
-        if (start != 0 && arguments[start - 1] != L' ' && arguments[start - 1] != L'\t' && arguments[start - 1] != L'"') continue;
-        for (const std::wstring_view key : {std::wstring_view{L"steammod="}, std::wstring_view{L"modpath="}}) {
-            const auto head = arguments.substr(start, key.size());
-            if (head.size() == key.size() && ends_with_ascii_nocase(head, key)) return true;
-        }
+// A mod launch argument of the original game: STEAMMOD=<Workshop id> or MODPATH=<folder>, the name in any case. A start
+// that carries some opens Revised Launcher all the same, which picks or makes the mod profile with those mods.
+[[nodiscard]] inline bool is_mod_argument(std::wstring_view argument) {
+    for (const std::wstring_view key : {std::wstring_view{L"steammod="}, std::wstring_view{L"modpath="}}) {
+        const auto head = argument.substr(0, key.size());
+        if (head.size() == key.size() && ends_with_ascii_nocase(head, key)) return true;
     }
     return false;
 }
 
 enum class Route { eawr, original, nothing };
 
-// EAWR when it is still where the launcher said and the start carries no mod arguments; else the kept original game, so
+// EAWR when it is still where the launcher said, whatever the start's arguments are; else the kept original game, so
 // Steam keeps working after EAWR was deleted.
-[[nodiscard]] inline Route choose_route(std::wstring_view arguments, bool eawr_present, bool original_present) {
-    if (eawr_present && !has_mod_arguments(arguments)) return Route::eawr;
+[[nodiscard]] inline Route choose_route(bool eawr_present, bool original_present) {
+    if (eawr_present) return Route::eawr;
     return original_present ? Route::original : Route::nothing;
 }
 

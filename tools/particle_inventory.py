@@ -122,6 +122,32 @@ def real(data: bytes, item, default=0.0):
     return struct.unpack_from("<f", data, item[1])[0] if item[2] - item[1] == 4 else default
 
 
+def triangle_kites(data: bytes) -> list[dict[str, int | bool]]:
+    """V1 emitters that combine the kite flag (0x41) with triangle primitives (0x05 = 0).
+
+    render_plan.cpp draws none of them: no triangle kite geometry is verified (PS-31). `heat` is the 0x3b flag.
+    """
+    found: list[dict[str, int | bool]] = []
+    roots = list(chunks(data))
+    if len(roots) != 1 or roots[0][0] != 0x900 or not roots[0][1]:
+        return found
+    index = 0
+    for chunk_type, is_group, begin, end in chunks(data, roots[0][2], roots[0][3]):
+        if chunk_type != 0x800 or not is_group:
+            continue
+        for emitter in chunks(data, begin, end):
+            if emitter[0] != 0x700 or not emitter[1]:
+                continue
+            props = {}
+            for child_type, child_group, child_begin, child_end in chunks(data, emitter[2], emitter[3]):
+                if child_type == 2 and not child_group:
+                    props = {item[0]: item for item in minis(data, child_begin, child_end)}
+            if scalar(data, props.get(0x41, (0, 0, 0))) and scalar(data, props.get(0x05, (0, 0, 0)), 1) == 0:
+                found.append({"emitter": index, "heat": bool(scalar(data, props.get(0x3B, (0, 0, 0))))})
+            index += 1
+    return found
+
+
 def infer_v1_plugins(data: bytes, begin: int, end: int) -> tuple[Counter[int], int, Counter[str]]:
     emitters = []
     for chunk_type, is_group, child_begin, child_end in chunks(data, begin, end):
@@ -270,24 +296,24 @@ def meg_members(path: Path):
 
 
 def scan_layer(root: Path, layer: str, counts: Counter[int], stats: Counter[str],
-               conversion_only: Counter[str], errors: list[dict[str, str]]):
+               conversion_only: Counter[str], errors: list[dict[str, str]], refused: list[dict]):
     for archive in sorted(root.rglob("*.meg"), key=lambda item: str(item).lower()):
         try:
             for name, data in meg_members(archive):
                 inspect_occurrence(data, f"{layer}:{archive.name}!/{name}", counts, stats,
-                                   conversion_only, errors)
+                                   conversion_only, errors, refused)
         except (OSError, ValueError, struct.error) as error:
             errors.append({"source": f"{layer}:{archive.name}", "reason": str(error)})
     for alo in sorted(root.rglob("*.alo"), key=lambda item: str(item).lower()):
         try:
             inspect_occurrence(alo.read_bytes(), f"{layer}:loose/{alo.relative_to(root).as_posix()}",
-                               counts, stats, conversion_only, errors)
+                               counts, stats, conversion_only, errors, refused)
         except (OSError, ValueError, struct.error) as error:
             errors.append({"source": f"{layer}:loose/{alo.name}", "reason": str(error)})
 
 
 def inspect_occurrence(data: bytes, source: str, counts: Counter[int], stats: Counter[str],
-                       conversion_only: Counter[str], errors: list[dict[str, str]]):
+                       conversion_only: Counter[str], errors: list[dict[str, str]], refused: list[dict]):
     try:
         version, plugins, emitters, inferred_only = inspect_alo(data)
         stats["alo_occurrences"] += 1
@@ -298,6 +324,7 @@ def inspect_occurrence(data: bytes, source: str, counts: Counter[int], stats: Co
         stats[f"particle_{version}_emitters"] += emitters
         counts.update(plugins)
         conversion_only.update(inferred_only)
+        refused.extend({"source": source, **row} for row in triangle_kites(data))
     except (ValueError, struct.error) as error:
         errors.append({"source": source, "reason": str(error)})
 
@@ -321,9 +348,10 @@ def main() -> int:
         stats[key] = 0
     conversion_only: Counter[str] = Counter()
     errors: list[dict[str, str]] = []
+    refused: list[dict] = []
     for root, layer in layers:
         if root.is_dir():
-            scan_layer(root, layer, counts, stats, conversion_only, errors)
+            scan_layer(root, layer, counts, stats, conversion_only, errors, refused)
     plugins = []
     status_occurrences: Counter[str] = Counter()
     for plugin_id in sorted(set(PLUGIN_NAMES) | set(counts)):
@@ -354,6 +382,8 @@ def main() -> int:
              "reason": "implemented during legacy V1 conversion; this helper has no encoded V2 plugin ID"}
             for name, count in sorted(conversion_only.items())
         ],
+        # Not drawn at all: a triangle kite has no verified geometry (PS-31).
+        "undrawn_triangle_kites": refused,
         "scan_errors": errors,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

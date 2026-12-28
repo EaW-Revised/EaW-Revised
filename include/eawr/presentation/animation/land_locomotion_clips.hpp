@@ -52,12 +52,13 @@ struct LandClipInputs {
     std::uint32_t stop_clip_count{};
     std::uint32_t stop_variant{}; // one based when the simulation has committed a stride region
     bool bike{}, walk_transition{}, pre_turn{}, spread_out{}, team{}, has_walk{}, has_crouch{}, has_turn{}, blending{}, stop_point{};
+    std::uint8_t pivot_clip{}; // LR13-16: committed step, or zero for the viewer fallback
     bool has_crouch_idle{}, turn_finished{}, aligning_start{};
     // UA-04 on land (presentation only): ticks since this member's weapon last fired (land_no_shot: never), whether its
     // ATTACK clip has played to its end, which attack clips its model has, and the blend into ATTACK and ATTACKIDLE.
     std::uint32_t ticks_since_shot{land_no_shot};
     float attack_blend{}, attack_idle_blend{};
-    bool attack_finished{}, has_attack{}, has_attack_idle{};
+    bool attack_finished{}, has_attack{}, has_attack_idle{}, barrage{};
 };
 struct LandClipChoice {
     LandClip kind{LandClip::idle};
@@ -75,8 +76,8 @@ struct LandClipChoice {
 [[nodiscard]] float land_clip_speed(float member_speed, float team_speed, bool has_team_speed) noexcept;
 [[nodiscard]] float land_bike_roll(float current, float rate, float limit, LandClip active) noexcept;
 // LR6-22: a land flyer's bank in degrees after one logical frame that turned by `turn_degrees` (positive: left). It rolls
-// into the turn, five degrees per degree turned up to `limit` (Bank_Turn_Angle), by at most `rate` (Max_Rate_Of_Roll).
-[[nodiscard]] float land_flyer_roll(float current, float rate, float limit, float turn_degrees) noexcept;
+// into the turn by the fraction of the available turn used, at most one roll step.
+[[nodiscard]] float land_flyer_roll(float current, float rate, float limit, float turn_degrees, float max_turn) noexcept;
 // D-9: a presentation estimate from committed turns per tick and maximum turns per second.
 [[nodiscard]] float land_turn_fraction(float facing_delta, float turn_rate_limit, float ticks_per_second) noexcept;
 } // namespace eawr::presentation::animation

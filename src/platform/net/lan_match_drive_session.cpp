@@ -46,10 +46,6 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
                 }
             }
         }
-        if (io_->transport.credential_error) {
-            const auto error = *io_->transport.credential_error; refuse_credentials(error);
-            return DriverResult::failure(error);
-        }
         if (const auto status = session.reconnect_status(); status.phase == net::ReconnectPhase::proving
             || status.phase == net::ReconnectPhase::playing) {
             // Prefix restoration made these immutable future batches admissible.
@@ -84,6 +80,10 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
             if (view_.clock_paused != adapter_->clock.paused && adapter_->clock.actor)
                 diagnostics_->emit("pause-applied", "agreed", diagnostics_->seat, std::string("state=") + (adapter_->clock.paused ? "paused" : "running")
                     + " session_tick=" + std::to_string(adapter_->clock.changed_at) + " actor_seat=" + std::to_string(adapter_->clock.actor->value));
+            for (const auto& [seat, dropped] : adapter_->orders_dropped)
+                if (adapter_->drops_logged.insert(seat).second)
+                    diagnostics_->emit("orders-dropped", "seat-share", diagnostics_->seat, "actor_seat=" + std::to_string(seat.value)
+                        + " count=" + std::to_string(dropped) + " session_tick=" + std::to_string(adapter_->clock.completed));
             view_.clock_paused = adapter_->clock.paused;
             view_.session_tick = adapter_->clock.completed; view_.world_tick = context.completed_tick();
             view_.pause_actor = adapter_->clock.actor; view_.pause_change_tick = adapter_->clock.changed_at;
@@ -126,6 +126,8 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
             const auto self = lobby_stream_ ? lobby_stream_->self() : io_->transport.self();
             view_.net_local_tick_ms = diagnostics_->input_tick_ms(self, adapter_->completed_tick(), now);
             view_.net_poll_gap_ms = session.max_poll_gap_ms();
+            view_.net_tick_ms = 1000.0 / static_cast<double>(presentation::ui::speed_step_rates[
+                std::min<std::size_t>(view_.options.tactical_speed, presentation::ui::speed_step_rates.size() - 1)]);
             // The ledger scan is bounded but the driver polls far more often than the overlay redraws.
             if (!net_stall_at_ || now < *net_stall_at_ || now - *net_stall_at_ >= 100) {
                 view_.net_stall = diagnostics_->ledger.snapshot(now);

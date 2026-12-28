@@ -55,7 +55,7 @@ std::vector<ui::CardUnit> start() {
     return nullptr;
 }
 
-// AB-01, AB-02, AB-04, AB-05, AB-06.
+// CBA-01, CBA-02, CBA-04, CBA-05, CBA-06.
 void test_buttons() {
     const std::vector<ui::CardUnit> units = start();
     const ui::CardLayout layout = ui::layout_unit_cards(units, 24);
@@ -66,10 +66,10 @@ void test_buttons() {
     const ui::AbilityButton* shield = find(bar, defend);
     const ui::AbilityButton* foils = find(bar, spoiler_lock);
     expect(shield != nullptr && shield->component == 0 && shield->icon == "i_sa_defend_mode.tga" && !shield->shifted,
-           "AB-01: a one-column group at column 0 takes special_button_00 with the engine icon");
+           "CBA-01: a one-column group at column 0 takes special_button_00 with the engine icon");
     expect(foils != nullptr && foils->component == 6 && foils->units.size() == 2, "the X-wing group's column 3 gives 3 + 3");
     expect(find(bar, ion_cannon_shot) != nullptr && find(bar, ion_cannon_shot)->icon == "i_sa_ion_cannon_shot.tga",
-           "AB-04: ION_CANNON_SHOT's icon");
+           "CBA-04: ION_CANNON_SHOT's icon");
     expect(shield != nullptr && !shield->disabled && shield->recharge == 1.0 && !shield->autofire,
            "a ready group: enabled, no dial, no autofire mark");
     expect(bar.marks.empty(), "ready units put no marks on their cards");
@@ -80,8 +80,8 @@ void test_buttons() {
                  {2, turbo, {ui::AbilityStatus::active, 1.0, false}}});
     const ui::AbilityBar staged = ui::ability_bar(layout, units, state, nullptr);
     foils = find(staged, spoiler_lock);
-    expect(foils != nullptr && foils->recharge == 0.5 && foils->autofire, "AB-05, AB-06: the largest completion, all on autofire");
-    expect(find(staged, defend) != nullptr && find(staged, defend)->disabled, "AB-02: every unit disabled disables the button");
+    expect(foils != nullptr && foils->recharge == 0.5 && foils->autofire, "CBA-05, CBA-06: the largest completion, all on autofire");
+    expect(find(staged, defend) != nullptr && find(staged, defend)->disabled, "CBA-02: every unit disabled disables the button");
     const auto mark = [&](const std::size_t slot) -> const ui::CardAbilityMark* {
         for (const ui::CardAbilityMark& candidate : staged.marks) {
             if (candidate.slot == slot) return &candidate;
@@ -94,23 +94,23 @@ void test_buttons() {
     }
     expect(corvette != nullptr && mark(corvette->slot) != nullptr && mark(corvette->slot)->icon == "i_sa_power_to_engines.tga"
                && !mark(corvette->slot)->dial,
-           "AB-08: an active unit's card shows its ability icon");
+           "CBA-08: an active unit's card shows its ability icon");
     std::size_t recharging = 0;
     for (const ui::CardAbilityMark& candidate : staged.marks) {
         if (candidate.dial && candidate.autofire && !candidate.icon.empty()) ++recharging;
     }
-    expect(recharging == 2, "AB-08: recharging cards show the icon, their dial and the autofire box");
+    expect(recharging == 2, "CBA-08: recharging cards show the icon, their dial and the autofire box");
 
-    // AB-02: a unit without state for the ability hides its group's button.
+    // CBA-02: a unit without state for the ability hides its group's button.
     ui::ReadyAbilities partial;
     std::vector<ui::CardUnit> known = units;
     known.pop_back();
     partial.set_units(known);
     const ui::AbilityBar hidden = ui::ability_bar(layout, units, partial, nullptr);
-    expect(find(hidden, spoiler_lock) == nullptr && hidden.buttons.size() == 3, "AB-02: a unit without state hides the button");
+    expect(find(hidden, spoiler_lock) == nullptr && hidden.buttons.size() == 3, "CBA-02: a unit without state hides the button");
 }
 
-// AB-08 (#521): every M2 roster ability's card mark resolves a real icon in each state that draws
+// CBA-08 (#521): every M2 roster ability's card mark resolves a real icon in each state that draws
 // one (active, recharging, and ready on autofire), never the bare autofire box the sheet-states eye
 // check caught on the X-wing's SPOILER_LOCK.
 void test_m2_roster_marks_resolve_icons() {
@@ -128,7 +128,7 @@ void test_m2_roster_marks_resolve_icons() {
             state.stage({{1, ability, drawn}});
             const ui::AbilityBar bar = ui::ability_bar(layout, units, state, nullptr);
             const std::string message =
-                "AB-08: " + std::string(ui::ability_name(ability)) + "'s card mark shows a real icon, not a bare box";
+                "CBA-08: " + std::string(ui::ability_name(ability)) + "'s card mark shows a real icon, not a bare box";
             expect(bar.marks.size() == 1 && !bar.marks.front().icon.empty(), message.c_str());
         }
     }
@@ -138,10 +138,10 @@ void test_m2_roster_marks_resolve_icons() {
     idle.set_units(units);
     idle.stage({{1, spoiler_lock, {ui::AbilityStatus::ready, 1.0, false}}});
     expect(ui::ability_bar(ui::layout_unit_cards(units, 24), units, idle, nullptr).marks.empty(),
-           "AB-08: a ready ability off autofire draws no card mark");
+           "CBA-08: a ready ability off autofire draws no card mark");
 }
 
-// AB-05, AB-08: a timed ability that is on draws its dial (the share of the duration left) on the
+// CBA-05, CBA-08: a timed ability that is on draws its dial (the share of the duration left) on the
 // button and the card; an untimed one does not.
 void test_active_dial() {
     const std::vector<ui::CardUnit> units{unit(1, "Corvette", turbo), unit(2, "X-wing", spoiler_lock)};
@@ -152,31 +152,31 @@ void test_active_dial() {
     const ui::AbilityBar bar = ui::ability_bar(layout, units, state, nullptr);
     const ui::AbilityButton* timed = find(bar, turbo);
     const ui::AbilityButton* untimed = find(bar, spoiler_lock);
-    expect(timed != nullptr && timed->recharge == 0.4, "AB-05: an active timed ability's button draws its dial");
-    expect(untimed != nullptr && untimed->recharge == 1.0, "AB-05: an active untimed ability's button draws no dial");
+    expect(timed != nullptr && timed->recharge == 0.4, "CBA-05: an active timed ability's button draws its dial");
+    expect(untimed != nullptr && untimed->recharge == 1.0, "CBA-05: an active untimed ability's button draws no dial");
     std::size_t dials = 0;
     for (const ui::CardAbilityMark& mark : bar.marks) {
         if (mark.dial && *mark.dial == 0.4 && !mark.icon.empty()) ++dials;
-        if (!mark.dial) expect(!mark.icon.empty(), "AB-08: the untimed active card shows its icon and no dial");
+        if (!mark.dial) expect(!mark.icon.empty(), "CBA-08: the untimed active card shows its icon and no dial");
     }
-    expect(dials == 1 && bar.marks.size() == 2, "AB-08: the timed active card shows its icon and its dial");
+    expect(dials == 1 && bar.marks.size() == 2, "CBA-08: the timed active card shows its icon and its dial");
 
-    // AB-05: zero completion is still a dial, both on the last active frame and
+    // CBA-05: zero completion is still a dial, both on the last active frame and
     // at the start of recharge. It must not become the ready-state sentinel.
     for (const ui::AbilityStatus status : {ui::AbilityStatus::active, ui::AbilityStatus::recharging}) {
         state.stage({{1, turbo, {status, 0.0, false}}});
         const ui::AbilityBar boundary = ui::ability_bar(layout, units, state, nullptr);
         const ui::AbilityButton* zero = find(boundary, turbo);
-        expect(zero != nullptr && zero->recharge == 0.0, "AB-05: zero completion keeps the button dial");
+        expect(zero != nullptr && zero->recharge == 0.0, "CBA-05: zero completion keeps the button dial");
         bool card_dial = false;
         for (const ui::CardAbilityMark& mark : boundary.marks) {
             if (mark.icon == "i_sa_power_to_engines.tga" && mark.dial && *mark.dial == 0.0) card_dial = true;
         }
-        expect(card_dial, "AB-08: zero completion keeps the card dial");
+        expect(card_dial, "CBA-08: zero completion keeps the card dial");
     }
 }
 
-// AB-01: a second ability shifts both buttons and takes the next component.
+// CBA-01: a second ability shifts both buttons and takes the next component.
 void test_second_ability() {
     const std::vector<ui::CardUnit> units{unit(7, "Acclamator", power_to_weapons, turbo), unit(8, "Acclamator", power_to_weapons, turbo)};
     const ui::CardLayout layout = ui::layout_unit_cards(units, 24);
@@ -191,7 +191,7 @@ void test_second_ability() {
                && bar.buttons[1].second,
            "the second ability takes the next component; both shift left");
     expect(bar.buttons[0].icon == "i_sa_power_to_weapons.tga" && bar.buttons[1].icon == "custom_second.tga",
-           "AB-04: Alternate_Icon_Name wins over the engine table");
+           "CBA-04: Alternate_Icon_Name wins over the engine table");
 }
 
 void test_shared_icon_order() {
@@ -207,14 +207,14 @@ void test_shared_icon_order() {
     const auto reversed = run();
     expect(first.buttons.size() == 1 && reversed.buttons.size() == 1
         && first.buttons[0].icon == "Beta" && reversed.buttons[0].icon == "Beta",
-        "AB-04: shared button uses stable last unit regardless of card order");
+        "CBA-04: shared button uses stable last unit regardless of card order");
     state.stage({{8, power_to_weapons, {ui::AbilityStatus::active, 1.0, false}}});
     const auto ready = run();
     expect(ready.buttons.size() == 1 && ready.buttons[0].icon == "Alpha",
-        "AB-04: the first ready unit supplies the shared button icon");
+        "CBA-04: the first ready unit supplies the shared button icon");
 }
 
-// AB-09.
+// CBA-09.
 void test_clicks() {
     const std::vector<ui::CardUnit> units = start();
     const ui::CardLayout layout = ui::layout_unit_cards(units, 24);
@@ -239,7 +239,7 @@ void test_clicks() {
     expect(!ui::ability_click(*find(staged, turbo), false, state), "nothing ready: no request");
 }
 
-// AB-10, #9031: the ability keys come from the key map.
+// CBA-10, #9031: the ability keys come from the key map.
 std::optional<std::uint32_t> hotkey(const ui::PlayerSettings& settings, const std::string_view chord) {
     const auto parsed = ui::parse_key_chord(chord);
     return parsed ? ui::ability_hotkey(settings, *parsed) : std::nullopt;
@@ -255,7 +255,7 @@ void test_hotkeys() {
     expect(hotkey(defaults, "Alt+]") == ui::ability_index("INVULNERABILITY"), "Alt+]: INVULNERABILITY");
     expect(!hotkey(defaults, "O") && !ui::ability_hotkey(defaults, {true, true, false, "O"}), "modifiers are exact");
     expect(!hotkey(defaults, "S"), "plain S stays the stop key");
-    expect(!hotkey(defaults, "Alt+Z") && !hotkey(defaults, "Ctrl+U"), "KM-T5: rows without an AB-10 ability press nothing");
+    expect(!hotkey(defaults, "Alt+Z") && !hotkey(defaults, "Ctrl+U"), "KM-T5: rows without an CBA-10 ability press nothing");
 
     // A rebound ability answers on the new chord and not on the old one.
     ui::PlayerSettings rebound;
@@ -285,11 +285,13 @@ void test_land_attacks() {
     const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {12, 10}};
     const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11, 12}}};
     const ui::LandAbilityCards cards{roots, members};
-    for (const auto name : {"FORCE_TELEKINESIS", "FORCE_WHIRLWIND", "DRAIN_LIFE", "STUN", "FORCE_LIGHTNING"}) {
+    for (const auto name : {"FORCE_TELEKINESIS", "FORCE_WHIRLWIND", "DRAIN_LIFE", "STUN", "FORCE_LIGHTNING", "FLAME_THROWER", "BERSERKER", "LURE", "AREA_EFFECT_STUN", "SABER_THROW", "INFECTION"}) {
         const auto button = ui::ability_index(name);
         const auto kind = ui::land_toggle_kind(button);
         expect(kind == tactical::land_ability_kind(name)
-            && ui::ability_targeted(button) == (kind == Kind::force_telekinesis || kind == Kind::force_lightning), "attack button and targeting mode");
+            && ui::ability_targeted(button) == (kind == Kind::force_telekinesis || kind == Kind::force_lightning
+                || kind == Kind::flame_thrower || kind == Kind::berserker
+                || kind == Kind::infection || kind == Kind::saber_throw), "attack button and targeting mode");
         std::map<sim::EntityId, tactical::TacticalInstance> live;
         for (const auto id : {10U, 11U, 12U}) {
             live[id].entity_id = id;
@@ -308,10 +310,24 @@ void test_land_attacks() {
             return cards.attack_state(id, kind, [&](auto unit) { return &live.at(unit); },
                 [](const auto&) { return true; }, land, abilities);
         };
-        expect(read(10).status == ui::AbilityStatus::disabled, "unbound attack stays disabled");
-        land.attacks[11].emplace_back().kind = kind;
+        if (kind == Kind::lure) {
+            // WLU-01: a LURE without pulse data (no listed type) still switches on.
+            expect(read(10).status == ui::AbilityStatus::ready, "a Lure that lists no type is ready");
+            auto& lure = profile.abilities.front().lure.emplace();
+            lure.max_pulses = 1;
+            lure.target_types = {12};
+        } else {
+            expect(read(10).status == ui::AbilityStatus::disabled, "unbound attack stays disabled");
+            land.attacks[11].emplace_back().kind = kind;
+        }
         expect(read(10).status == ui::AbilityStatus::ready && read(11).status == ui::AbilityStatus::ready
             && read(12).status == ui::AbilityStatus::disabled, "only the command root and carrier can cast");
+        if (kind == Kind::lure) {
+            slot.active = true;
+            expect(read(10).status == ui::AbilityStatus::active && read(11).status == ui::AbilityStatus::active,
+                "an active Lure can be switched off on the company or holder card");
+            slot.active = false;
+        }
         slot.ready = false;
         slot.remaining_frames = 3;
         slot.total_frames = 4;
@@ -324,7 +340,7 @@ void test_land_hunt() {
     namespace tactical = sim::tactical;
     using Kind = tactical::AbilityKind;
     using Status = ui::AbilityStatus;
-    expect(hotkey({}, "Shift+H") == hunt && !ui::ability_targeted(hunt), "AB-10: Hunt is an untargeted button");
+    expect(hotkey({}, "Shift+H") == hunt && !ui::ability_targeted(hunt), "CBA-10: Hunt is an untargeted button");
     ui::PlayerSettings rebound;
     rebound.keys["HUNT_ENEMIES"] = "F7";
     expect(hotkey(rebound, "F7") == hunt && !hotkey(rebound, "Shift+H"), "Hunt uses the rebound chord");
@@ -752,10 +768,72 @@ void test_land_member_button(std::string_view name, sim::tactical::AbilityKind k
     expect(read(10).status == Status::disabled, "stale owner vetoes the company");
 }
 
+void test_land_payload_button(std::string_view name, sim::tactical::AbilityKind kind) {
+    namespace tactical = sim::tactical;
+    using Kind = tactical::AbilityKind;
+    using Status = ui::AbilityStatus;
+    const auto ability = ui::ability_index(name);
+    const bool object = kind == Kind::sticky_bomb || kind == Kind::place_remote_bomb || kind == Kind::summon;
+    const bool point = kind == Kind::proximity_mines || kind == Kind::radioactive_contaminate;
+    expect(ui::land_toggle_kind(ability) == kind && ui::ability_targeted(ability) == (object || point), "payload route");
+    const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}};
+    const std::map<sim::EntityId, std::vector<sim::EntityId>> members{{10, {11}}};
+    const ui::LandAbilityCards cards{roots, members};
+    tactical::AbilityTable abilities;
+    auto& profile = abilities.profiles.emplace_back();
+    profile.type_id = 1;
+    auto& spec = profile.abilities.emplace_back();
+    spec.kind = kind;
+    if (kind != Kind::detonate_remote_bomb) spec.land_payload.emplace();
+    tactical::TacticalInstance company{}, member{};
+    company.entity_id = 10;
+    member.entity_id = 11;
+    member.type_id = 1;
+    const auto read = [&] {
+        return cards.state(10, [&](auto id) { return id == 10 ? &company : &member; },
+            [](const auto&) { return true; }, abilities, kind);
+    };
+    expect(read().status == Status::disabled, "no payload holder");
+    auto& slot = member.abilities.emplace_back();
+    slot.kind = kind;
+    slot.ready = true;
+    ui::ReadyAbilities states;
+    states.stage({{10, ability, read()}});
+    ui::AbilityButton button;
+    button.ability = ability;
+    button.units = {10};
+    auto click = ui::ability_click(button, false, states);
+    expect(click && click->kind == ui::AbilityRequest::Kind::activate, "ready payload holder");
+    if (!click) return;
+    if (object || point) expect(!cards.intent(*click, states), "wait for target");
+    if (object) click->target = 55;
+    if (point) click->position = sim::math::Vec3{sim::math::Fixed::from_raw(123), {}, {}};
+    const auto intent = cards.intent(*click, states);
+    ui::CommandScheduler scheduler(1);
+    scheduler.present_snapshot(0);
+    expect(intent && scheduler.issue(*intent), "issue payload order");
+    const auto commands = scheduler.take(0);
+    const auto* payload = commands.size() == 1 ? std::get_if<tactical::AbilityPayload>(&commands.front().payload) : nullptr;
+    expect(payload && payload->ability == kind && payload->target == click->target && payload->position == click->position,
+        "preserve payload target");
+    slot.ready = false;
+    slot.total_frames = 8;
+    slot.remaining_frames = 6;
+    states.stage({{10, ability, read()}});
+    expect(read().status == Status::recharging && read().recharge == 0.25 && !cards.intent(*click, states),
+        "recharging payload rejects a stale click");
+}
+
 void test_land_deploy() {
     namespace tactical = sim::tactical;
     using Kind = tactical::AbilityKind;
     using Status = ui::AbilityStatus;
+    for (const auto name : {"SELF_DESTRUCT", "UNTARGETED_STICKY_BOMB", "DEPLOY_TROOPERS", "DETONATE_REMOTE_BOMB"})
+        expect(ui::land_toggle_kind(ui::ability_index(name)) != Kind::none && !ui::ability_targeted(ui::ability_index(name)),
+            "untargeted land payload is routed by its button");
+    for (const auto name : {"STICKY_BOMB", "PLACE_REMOTE_BOMB", "PROXIMITY_MINES", "RADIOACTIVE_CONTAMINATE", "SUMMON"})
+        expect(ui::land_toggle_kind(ui::ability_index(name)) != Kind::none && ui::ability_targeted(ui::ability_index(name)),
+            "aimed land payload asks for a target");
     const auto deploy = ui::ability_index("DEPLOY");
     expect(hotkey({}, "Ctrl+D") == deploy && !ui::ability_targeted(deploy), "DEPLOY is an untargeted button");
     const std::map<sim::EntityId, sim::EntityId> roots{{11, 10}, {21, 20}, {31, 30}};
@@ -946,6 +1024,69 @@ void test_target_filter() {
     expect(ui::ability_target_admitted(two, energy_weapon, fighter_type, fighter), "any handler of the kind may admit");
 }
 
+// CU-09: beyond the filter, the pointer applies the order path's own target gates to the published instance.
+void test_target_state_gates() {
+    using Kind = sim::tactical::SpecialAbilityKind;
+    constexpr std::uint32_t tractor_beam = 30, energy_weapon = 31, lucky_shot = 34, concentrate_fire = 37, super_laser = 55, leech_shields = 58;
+    constexpr std::uint64_t frigate = 4;
+    constexpr sim::tactical::TypeId ship = 77;
+    const auto fixed = [](const std::int64_t value) { return sim::math::Fixed::from_raw(value * sim::math::Fixed::scale); };
+    sim::tactical::CombatTable combat;
+    sim::tactical::CombatProfile profile; profile.type_id = ship; profile.living_projectile_collision = true;
+    combat.profiles = {profile};
+    sim::tactical::MotionTable motion;
+    sim::tactical::MotionProfile mover; mover.type_id = ship;
+    motion.profiles = {mover};
+    sim::tactical::TacticalInstance victim;
+    victim.type_id = ship; victim.category_bits = frigate;
+    victim.durability.emplace();
+    victim.durability->hull = fixed(100); victim.durability->shields = fixed(50); victim.durability->shields_online = victim.durability->shield_generator_online = true;
+    struct Row { Kind kind; std::uint32_t ability; bool dead, nebula, shieldless, no_collision, immobile; };
+    // Whether each kind still admits the target in that condition (WHE-24/57, WLK-01, AB-70, U-09).
+    const std::vector<Row> rows{
+        {Kind::energy_weapon, energy_weapon, false, false, true, false, true},
+        {Kind::tractor_beam, tractor_beam, false, false, true, true, false},
+        {Kind::leech_shields, leech_shields, false, false, false, true, true},
+        {Kind::super_laser, super_laser, false, false, true, true, true},
+        {Kind::lucky_shot, lucky_shot, false, false, true, true, true},
+        {Kind::ion_cannon_shot, ion_cannon_shot, true, false, true, true, true},
+        {Kind::concentrate_fire, concentrate_fire, true, true, true, true, true},
+    };
+    for (const auto& row : rows) {
+        const std::vector<sim::tactical::SpecialAbilityProfile> handlers{handler(row.kind, frigate)};
+        const auto admits = [&](const sim::tactical::TacticalInstance& target, const sim::tactical::CombatTable& bodies,
+                                const sim::tactical::MotionTable& movers) {
+            return ui::ability_target_admitted(handlers, row.ability, ui::ability_target_state(target, &bodies, &movers));
+        };
+        expect(admits(victim, combat, motion), "CU-09: an ordinary listed ship is aimable");
+        auto dead = victim; dead.durability->hull = {};
+        expect(admits(dead, combat, motion) == row.dead, "CU-09: the living-target gate");
+        auto fogged = victim; fogged.in_nebula = true;
+        expect(admits(fogged, combat, motion) == row.nebula, "CU-09: the nebula gate");
+        auto drained = victim; drained.durability->shields = sim::math::Fixed{};
+        auto offline = victim; offline.durability->shields_online = offline.durability->shield_generator_online = false;
+        auto unshielded = victim; unshielded.durability->shields.reset();
+        expect(admits(drained, combat, motion) == row.shieldless && admits(offline, combat, motion) == row.shieldless
+            && admits(unshielded, combat, motion) == row.shieldless, "CU-09: the shields-up gate");
+        // An ion storm takes the published shield offline, not its generator: the order still accepts the ship.
+        auto stormy = victim; stormy.in_ion_storm = true; stormy.durability->shields_online = false;
+        expect(admits(stormy, combat, motion), "CU-09: an ion storm refuses no aimed ability");
+        auto ghost = combat; ghost.profiles.front().living_projectile_collision = false;
+        expect(admits(victim, ghost, motion) == row.no_collision, "CU-09: the living projectile collision gate");
+        expect(admits(victim, combat, {}) == row.immobile, "CU-09: the ship locomotor gate");
+        auto other = victim; other.category_bits = 1;
+        expect(!admits(other, combat, motion), "CU-09: the authored filter still applies");
+    }
+    // A running leech keeps its target when the shields fall; only a new activation needs them up (WLS-02).
+    sim::tactical::SpecialTargetState spent; spent.categories = frigate; spent.shields_up = false;
+    expect(!sim::tactical::special_target_admitted(handler(Kind::leech_shields, frigate), spent)
+        && sim::tactical::special_target_admitted(handler(Kind::leech_shields, frigate), spent, false),
+        "CU-09: the shields-up gate belongs to the activation");
+    // Unknown content leaves its gates open: the simulation stays the authority.
+    expect(ui::ability_target_admitted(std::vector{handler(Kind::tractor_beam, frigate)}, tractor_beam,
+        ui::ability_target_state(victim, nullptr, nullptr)), "CU-09: missing tables refuse nothing");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -965,10 +1106,20 @@ int main(int argc, char** argv) {
         else if (name == "ROCKET_ATTACK") test_land_member_button(name, Kind::rocket_attack);
         else if (name == "STIM_PACK") test_land_member_button(name, Kind::stim_pack);
         else if (name == "SWAP_WEAPONS") test_land_member_button(name, Kind::swap_weapons);
+        else if (name == "SELF_DESTRUCT") test_land_payload_button(name, Kind::self_destruct);
+        else if (name == "UNTARGETED_STICKY_BOMB") test_land_payload_button(name, Kind::untargeted_sticky_bomb);
+        else if (name == "STICKY_BOMB") test_land_payload_button(name, Kind::sticky_bomb);
+        else if (name == "PROXIMITY_MINES") test_land_payload_button(name, Kind::proximity_mines);
+        else if (name == "PLACE_REMOTE_BOMB") test_land_payload_button(name, Kind::place_remote_bomb);
+        else if (name == "DETONATE_REMOTE_BOMB") test_land_payload_button(name, Kind::detonate_remote_bomb);
+        else if (name == "RADIOACTIVE_CONTAMINATE") test_land_payload_button(name, Kind::radioactive_contaminate);
+        else if (name == "SUMMON") test_land_payload_button(name, Kind::summon);
+        else if (name == "DEPLOY_TROOPERS") test_land_payload_button(name, Kind::deploy_troopers);
         else return 2;
         return test::ui::failures() ? 1 : 0;
     }
     test_target_filter();
+    test_target_state_gates();
     test_buttons();
     test_m2_roster_marks_resolve_icons();
     test_active_dial();

@@ -64,6 +64,8 @@ struct Options {
     // --probe-carrier <type> (repeatable, #5559): add one carrier of this type for seat 1 to an AI battle run and
     // log the units that appear beside it (a launch diagnostic; seat 1 is the human seat, so no AI orders it).
     std::vector<std::string> probe_carriers;
+    std::string replay_check_path; // --replay-check-out: the AI battle against a headless run of its recording (#11456)
+    std::optional<std::uint32_t> credits; // --credits: the lobby's starting credits of an AI battle run
     std::string ai_trace_path;  // --ai-trace-out (#1702): proposal reasons, pad ownership, construction, credits
     std::string tag_trace_path; // --tag-trace-out (#628)
     // --scenario mode

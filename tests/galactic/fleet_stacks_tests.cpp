@@ -397,9 +397,13 @@ int case_galactic_fleet_stacks_tests() {
         one.planet = 101; one.owner = 2; two.planet = 101; two.owner = 3;
         std::vector<ObservedFleet> cards{mine, one, one};
         assert(foreign_card_owners(view(cards)) == std::vector<eawr::sim::galactic::PlayerId>{2});
+        assert(!foreign_sides_split(view(cards)) && !foreign_sides_split({})); // #8832: one owner, however many cards
         cards.push_back(two);
         assert((foreign_card_owners(view(cards)) == std::vector<eawr::sim::galactic::PlayerId>{2, 3}));
+        assert(foreign_sides_split(view(cards)));
         assert(foreign_card_owners({}).empty());
+        cards = {mine, two}; // a local card is no foreign side
+        assert(!foreign_sides_split(view(cards)));
     }
     {
         // One other owner with several fleets stays one left icon (the split applies to two or more owners only).
@@ -428,7 +432,7 @@ int case_galactic_fleet_stacks_tests() {
     {
         // Mixed layout: the right icon merges local slots 0 and 2 by type in
         // first-seen order; the left icon lists the enemies. A count-only
-        // enemy's groups stay anonymous cells (no type, never merged), its
+        // enemy's groups stay anonymous cells (no type, merged only by an equal number), its
         // strongest ship keeps its type.
         std::vector<ObservedFleet> cards;
         cards.push_back(local_card(601, 0, {group(3, 1000, 601), group(1, 1003, 601)}));
@@ -451,6 +455,32 @@ int case_galactic_fleet_stacks_tests() {
         cards.push_back(second);
         const auto merged = fleet_stack_icons(view(cards), health, textures);
         assert((merged[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4, false}, {4242, 6, false}, {std::nullopt, 2, false}}));
+    }
+    {
+        // GHUD-S104: unknown units of one number add up across the owner's fleets; two numbers stay two cells.
+        const auto unknown = [](const std::uint32_t number, const std::size_t count, const std::int32_t population) {
+            ObservedFleetGroup row; row.count = count; row.unknown = number; row.look.population = population;
+            return row;
+        };
+        std::vector<ObservedFleet> cards(2);
+        for (auto& card : cards) { card.planet = 101; card.owner = 2; card.count = 3; }
+        cards[0].groups = {unknown(0, 1, 3), unknown(1, 1, 1)};
+        cards[1].groups = {unknown(1, 2, 1), group(1, 4242, 0)};
+        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        assert(icons.size() == 1 && icons[0].contents.size() == 3);
+        const auto& contents = icons[0].contents;
+        assert(!contents[0].type && contents[0].unknown == 0U && contents[0].count == 1);
+        assert(!contents[1].type && contents[1].unknown == 1U && contents[1].count == 3 && !contents[1].stealth);
+        assert(contents[2].type == 4242U && !contents[2].unknown);
+        assert(unknown_unit_art(contents[0].look) == "i_button_unknown.tga");
+        eawr::sim::galactic::UnknownUnitLook iconless; iconless.no_icon = true;
+        assert(unknown_unit_art(iconless) == "i_button_temporary.tga");
+        // The population badge totals unknown and named units alike: 3 + 3 x 1 + 5.
+        const StackPopulation population = [](const auto) { return std::optional<std::int64_t>{5}; };
+        assert(stack_population(contents, population) == 11);
+        // A named type without an art row leaves the total unknown: no badge.
+        assert(stack_population(contents, [](const auto) { return std::optional<std::int64_t>{}; }) == 0);
+        assert(stack_population({}, population) == 0);
     }
     {
         // GHUD-S102: a popup row carries the stealth mark of its type's first listed unit, across fleets. A row that

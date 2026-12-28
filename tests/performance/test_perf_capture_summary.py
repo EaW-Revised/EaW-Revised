@@ -183,6 +183,42 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("hitch interval: ticks p50 20", text)
         self.assertIn("svc_perception", text.split("sum excl ms")[1])
 
+    def test_gc_trace_prints_thread_roles_and_the_ai_world_copy_by_table(self):
+        rows = []
+        for n in range(1, 5):
+            row = dict(tick=n, t_ms=n * 33.3, total_ms=5.0, source_ms=1.0, step_ms=4.0, phases={"svc_perception": [1, 3.0, 3.0]},
+                       cpu_summed={})
+            if n != 3:  # tick 3 ran on the game thread only and copied nothing: the trace leaves both blocks out
+                row["by_role"] = {"svc_perception": {"game": [1, 1.0], "lane_pool": [4, 2.0 * n]}, "svc_plans": {"lane": [2, 100.0]}}
+                row["copy"] = {"planets": {"lane": [2, 80, 4096, 0.5]}, "units": {"game": [1, 300, 10240, 1.5], "lane": [1, 100, 2048, 0.25]}}
+            rows.append(row)
+        path = write(self.tmp.name, "trace.jsonl", rows)
+
+        def section(skip, markdown, title):
+            lines = summary.report(summary.load([path], skip), None, markdown, 16.7)
+            begin = lines.index(title) + 1
+            return lines[begin:lines.index("", begin)]
+
+        roles, copies = "phases by thread role (ticks in which the phase ran off the game thread):", "AI world copy by table:"
+        # The phase with the most time over all its roles comes first; tick 1 is skipped, so ticks 2 and 4 count.
+        self.assertEqual(section(1, False, roles), ["phase  role  ticks seen  calls  p95 ms  sum ms",
+                                                   "svc_plans  lane  2  4  100.000  200.0",
+                                                   "svc_perception  game  2  2  1.000  2.0",
+                                                   "svc_perception  lane_pool  2  8  8.000  12.0"])
+        self.assertEqual(section(0, False, copies), ["table  role  ticks seen  calls  rows/call  KiB/call  p95 ms  sum ms",
+                                                    "units  game  3  3  300.0  10.0  1.500  4.5",
+                                                    "units  lane  3  3  100.0  2.0  0.250  0.8",
+                                                    "planets  lane  3  6  40.0  2.0  0.500  1.5"])
+        self.assertIn("| svc_plans | lane | 3 | 6 | 100.000 | 300.0 |", section(0, True, roles))
+
+        for row in rows:
+            row.pop("by_role", None)
+            row.pop("copy", None)
+        write(self.tmp.name, "trace.jsonl", rows)
+        text = "\n".join(summary.report(summary.load([path], 0), None, False, 16.7))
+        self.assertNotIn("thread role", text)
+        self.assertNotIn("world copy", text)
+
     def test_segments_are_joined_and_skip_ticks_applies(self):
         a = write(self.tmp.name, "a.jsonl", feed_lines(ticks=30))
         rows = [r for r in feed_lines(ticks=60) if r.get("n", 999) > 30 or r["r"] != "tick"]

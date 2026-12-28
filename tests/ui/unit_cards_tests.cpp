@@ -3,6 +3,7 @@
 // what a card click leaves selected. The Godot half (drawing, the pointer) runs in the viewer
 // (tests/presentation/renderer/test_tactical_hud.py and test_battle_input.py).
 
+#include "eawr/presentation/ui/land_card_team.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
@@ -49,6 +50,23 @@ ui::CardUnit squadron(const sim::EntityId id, std::string type, const std::uint3
 // #5162: a land squad is one card, like a fighter squadron. Two squads of five troopers each are selected
 // by their members; the cards are the two squads, health is the mean of the troopers still standing, and a
 // card selects its squad's members.
+void test_land_card_identity_follows_create_team() {
+    units::LandCompany company;
+    company.id = "Test_Pair_Company";
+    company.members.resize(2);
+    company.members[0].type = "Test_Member_A";
+    company.members[1].type = "Test_Member_B";
+    expect(!ui::land_card_team(company),
+           "L-2: a company whose members form no team has no team identity; each card is the member's own");
+    company.members[0].create_team = company.members[1].create_team = true;
+    expect(ui::land_card_team(company) == std::optional<std::string>{"Test_Pair_Company"},
+           "L-2: a formed team without an authored type is the company's");
+    company.team_type = "Test_Team";
+    company.team_type_authored = true;
+    expect(ui::land_card_team(company) == std::optional<std::string>{"Test_Team"},
+           "L-2: a formed team shows its authored team type");
+}
+
 void test_land_squads_are_one_card_each() {
     const std::vector<ui::TeamMember> first{{101, 1.0}, {102, 0.5}, {103, 1.0}, {104, 0.5}, {105, 0.9}};
     const std::vector<ui::TeamMember> second{{201, 0.25}, {202, 0.7}};
@@ -359,6 +377,7 @@ void test_battle_results() {
 
 int main() {
     test_ability_index();
+    test_land_card_identity_follows_create_team();
     test_land_squads_are_one_card_each();
     test_health_level();
     test_card_units_fold_squadrons();

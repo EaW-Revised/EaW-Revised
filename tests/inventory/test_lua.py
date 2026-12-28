@@ -120,6 +120,15 @@ class PGLuaTests(unittest.TestCase):
         unknown[65] = 1
         with self.assertRaises(LuaError): PGLuaDecoder(bytes(unknown)).decode()
 
+    def test_depth_limit_counts_the_levels_below_the_root(self) -> None:
+        def chunk(levels: int) -> bytes:
+            value = prototype(levels + 1, [], [instruction(27)])
+            for pid in range(levels, 0, -1): value = prototype(pid, [], [instruction(27)], [value])
+            return PGLUA_HEADER + value
+
+        self.assertEqual(analyze_pglua(chunk(128))[1]["prototype_count"], 129)
+        with self.assertRaisesRegex(LuaError, "depth limit"): PGLuaDecoder(chunk(129)).decode()
+
     def test_open_call_results_kill_every_possible_destination(self) -> None:
         chunk = PGLUA_HEADER + prototype(1, [b"Callee", b"Stale"], [
             instruction(5, 3, bx=1),

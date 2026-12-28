@@ -26,6 +26,7 @@ struct BlackMarketHudState {
     std::optional<std::array<std::uint64_t, 4>> activation;
     std::map<std::uint32_t, BlackMarketArt> art;
     std::vector<std::optional<sim::galactic::ObservedBlackMarketOffer>> bindings;
+    viewer::galactic::MenuSlots slots; // what each row of the drawn menu buys (#7456)
     std::uint32_t width{}, height{};
     bool closed{}, enabled{};
     std::uint64_t rebuilds{}, choices_accepted{}, closes{}, omitted{};

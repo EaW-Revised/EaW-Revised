@@ -75,6 +75,15 @@ int main() {
         assert(!galactic_event_sound(event, 2, {}, {}, false, {}, notice));
         assert(!galactic_event_sound(event, 0, {}, {}, false, {}, notice));
     }
+    // WGP-204: another player's sabotage or hack sounds for the local player, from the acting player's faction; every other
+    // notice, and an event without one, keeps the local faction.
+    for (const auto kind : {Notice::Kind::sabotage_success, Notice::Kind::hack_success}) {
+        Notice notice{kind, 3, 10}; notice.acting_player = 2;
+        assert(galactic_event_sound(event, 3, {}, {}, false, {}, notice).has_value());
+        assert(galactic_cue_player(notice, 3) == 2);
+        notice.acting_player = 3; assert(galactic_cue_player(notice, 3) == 3);
+    }
+    assert(galactic_cue_player(Notice{Notice::Kind::planet_corrupted, 3, 10}, 3) == 3 && galactic_cue_player({}, 3) == 3);
     // WGP-206: an accepted mission's commencing notice sounds the faction cue only for the local owner and only when the
     // chosen slot authors no commencing speech; the speech/hologram notice itself selects no sound.
     {
@@ -102,6 +111,24 @@ int main() {
         assert(battle_outcome_hud_tag(false, false, false) == "SFXEvent_HUD_Lost_Space_Battle");
         assert(battle_outcome_hud_tag(true, true, false) == "SFXEvent_HUD_Won_Land_Battle");
         assert(battle_outcome_hud_tag(false, true, false) == "SFXEvent_HUD_Lost_Land_Battle");
+        // TSW-W6: an enemy super weapon in the battle replaces the plain and the corruption cues; only a space win asks for
+        // the local player's killer.
+        for (const bool corruption : {false, true}) for (const bool killer : {false, true}) {
+            const OutcomeSuperweapon present{true, killer};
+            assert(battle_outcome_hud_tag(true, false, corruption, present)
+                == (killer ? "SFXEvent_HUD_Won_Space_Battle_Enemy_TSW_Present" : "Space_Forced_Retreat_Due_To_Superweapon"));
+            assert(battle_outcome_hud_tag(false, false, corruption, present) == "SFXEvent_HUD_Lost_Space_Battle_Enemy_TSW_Present");
+            assert(battle_outcome_hud_tag(true, true, corruption, present) == "SFXEvent_HUD_Won_Land_Battle_Enemy_TSW_Present");
+            assert(battle_outcome_hud_tag(false, true, corruption, present) == "SFXEvent_HUD_Lost_Land_Battle_Enemy_TSW_Present");
+            assert(battle_outcome_hud_tag(true, false, corruption, {false, killer}) == battle_outcome_hud_tag(true, false, corruption));
+        }
+        // The scan: an own or allied super weapon is none, and it stops at the first enemy owner in player order.
+        const OutcomePlayer local{true, false, false, true}, armed_local{true, false, true, true};
+        const OutcomePlayer ally{false, false, true, true}, enemy{false, true, true, true}, unarmed{false, true, false, true};
+        assert(outcome_superweapon({}) == OutcomeSuperweapon{});
+        assert((outcome_superweapon(std::array{armed_local, ally, unarmed}) == OutcomeSuperweapon{false, true}));
+        assert((outcome_superweapon(std::array{local, unarmed, enemy}) == OutcomeSuperweapon{true, true}));
+        assert((outcome_superweapon(std::array{enemy, local}) == OutcomeSuperweapon{true, false}));
     }
     assert(galactic_owner_sound(3, 2, 3, true) == GalacticSound::planet_gained);
     assert(galactic_owner_sound(3, 3, 2, true) == GalacticSound::planet_lost);
@@ -149,6 +176,66 @@ int main() {
     assert(!music.outcome(true, true, &win, &lose));
     assert(music.outcome(false, true, &win, &lose)->mode == Mode::strategic_lose);
     assert(!music.outcome(false, true, &win, &lose));
+
+    // WGEP-172: each completion plays one file. Both playlists advance and wrap independently.
+    const MusicEvent completion{"completion", {"intro.mp3", "finale.mp3"}};
+    const MusicEvent other_build{"other", {"other.mp3"}};
+    const MusicEvent script{"script", {"first.mp3", "second.mp3"}};
+    const auto matches = [](const std::optional<GalacticMusicDirector::Cue>& cue, const MusicEvent& expected,
+                            Mode mode, std::string_view file) {
+        return cue && cue->event == &expected && cue->mode == mode && cue->file == file;
+    };
+    constexpr auto build = Mode::constructed_super_unit;
+    GalacticMusicDirector construction;
+    assert(construction.ambient(&ambient, true));
+    assert(matches(construction.start(build, &completion), completion, build, "intro.mp3"));
+    assert(matches(construction.track_ended(), ambient, Mode::strategic_ambient, "b.mp3"));
+    assert(construction.mode() == Mode::strategic_ambient);
+    assert(matches(construction.start(build, &completion), completion, build, "finale.mp3"));
+    assert(matches(construction.track_ended(), ambient, Mode::strategic_ambient, "a.mp3"));
+    assert(matches(construction.start(build, &completion), completion, build, "intro.mp3"));
+
+    // Resume exactly what was interrupted, even when it was a script.
+    GalacticMusicDirector scripted;
+    assert(matches(scripted.start(Mode::scripted, &script), script, Mode::scripted, "first.mp3"));
+    assert(scripted.start(build, &other_build));
+    assert(matches(scripted.track_ended(), script, Mode::scripted, "second.mp3"));
+    assert(scripted.mode() == Mode::scripted);
+    assert(!scripted.track_ended());
+
+    // Silence before construction, including after an exhausted script, stays silent afterwards.
+    GalacticMusicDirector quiet;
+    assert(quiet.start(build, &completion));
+    assert(!quiet.track_ended() && quiet.mode() == Mode::none);
+    assert(quiet.start(Mode::scripted, &script));
+    assert(matches(quiet.track_ended(), script, Mode::scripted, "second.mp3"));
+    assert(!quiet.track_ended());
+    assert(quiet.start(build, &other_build));
+    assert(!quiet.track_ended() && quiet.mode() == Mode::none);
+
+    // A second construction replaces the single remembered event. Resuming the first saves nothing.
+    GalacticMusicDirector nested;
+    assert(nested.ambient(&ambient, true));
+    assert(nested.start(build, &completion));
+    assert(nested.start(build, &other_build));
+    assert(matches(nested.track_ended(), completion, build, "finale.mp3"));
+    assert(!nested.track_ended() && nested.mode() == Mode::none);
+
+    GalacticMusicDirector looping;
+    assert(looping.ambient(&ambient, true));
+    assert(looping.start(build, &loading));
+    assert(matches(looping.track_ended(), loading, build, "load.mp3"));
+
+    for (const auto replacement : {Mode::battle_pending, Mode::strategic_win, Mode::scripted}) {
+        GalacticMusicDirector replaced;
+        assert(replaced.ambient(&ambient, true));
+        assert(replaced.start(build, &completion));
+        assert(replaced.start(replacement, &script));
+        assert(matches(replaced.track_ended(), script, replacement, "second.mp3"));
+        assert(!replaced.track_ended());
+        assert(replaced.start(build, &other_build));
+        assert(!replaced.track_ended());
+    }
 
     // WGP-46: missing load music must preserve both the mode and playlist
     // cursor. Pending/load share the same stream without changing its mode.

@@ -50,7 +50,8 @@ inline std::string mod_mismatch_message(const mods::ModDescription& host, const 
             result += "\n" + mods::describe_finding(finding);
         if (finding.kind == Kind::version_changed) {
             const auto& name = finding.mod.name.empty() ? finding.mod.key : finding.mod.name;
-            result += "\n" + name + ": host version " + finding.saved_detail + ", your version " + finding.current_detail + ".";
+            result += "\n" + name + ": host version " + mods::version_text(finding.saved_detail)
+                + ", your version " + mods::version_text(finding.current_detail) + ".";
         }
         if (finding.kind == Kind::reordered) {
             const auto names = [&](const mods::ModDescription& description) {
@@ -92,16 +93,20 @@ struct HostModRefreshRetry {
     }
 };
 // #8914: the host's Start waits for its mod digests. What the room says while it waits, and when the wait is given up: the bound
-// counts from the LAST progress (files hashed went up), never from the start, so a big mod that keeps hashing is never cut off.
+// counts from the LAST progress (files or bytes hashed went up), never from the start, so a big mod that keeps hashing is never cut off,
+// not even inside one very large file (#8961).
 struct HostModDigestWait {
     static constexpr std::chrono::seconds stall_notice{30};
     static constexpr std::chrono::seconds no_progress_bound{120};
     struct Step { std::string status; bool give_up{}; std::string give_up_reason; };
     bool started{};
-    std::uint64_t last_done{};
+    std::uint64_t last_done{}, last_bytes{};
     std::chrono::steady_clock::time_point last_progress{};
-    Step step(const std::chrono::steady_clock::time_point now, const std::uint64_t files_done, const std::uint64_t files_total) {
-        if (!started || files_done != last_done) { started = true; last_done = files_done; last_progress = now; }
+    Step step(const std::chrono::steady_clock::time_point now, const std::uint64_t files_done, const std::uint64_t files_total,
+              const std::uint64_t bytes_done) {
+        if (!started || files_done != last_done || bytes_done != last_bytes) {
+            started = true; last_done = files_done; last_bytes = bytes_done; last_progress = now;
+        }
         const auto stalled = std::chrono::duration_cast<std::chrono::seconds>(now - last_progress);
         Step out;
         out.status = files_total == 0 ? std::string("Looking for the host's mod files.")
@@ -439,7 +444,8 @@ inline std::vector<net::SetupSeat> reconcile_checkpoint_bindings(const sim::gala
     for (std::size_t i = 0; i < now.size(); ++i) now[i] = static_cast<net::PeerIndex>(i);
     return reconcile_checkpoint_bindings(roster, current, before, now);
 }
-// #6128: when a restored save keeps the lobby's Start (host) and Accept (guest) buttons off. Only the host ever sees `agreed`: it is
+// #6128: when a restored save keeps the lobby's Start (host) and Accept (guest) buttons off (a guest's Accept has nothing to do once
+// its save is restored, the host counts it as ready: LobbyHooks::acceptance_settled). Only the host ever sees `agreed`: it is
 // set when the host has collected every guest's restore acknowledgement, and no message carries it back. A guest is done when its own
 // restore is `restored`; waiting for `agreed` on a guest kept Accept off for ever ("Waiting for restore agreement"), so no saved
 // co-op game could start.
@@ -496,6 +502,16 @@ template <class Text>
 // The one refusal that is the host's own choice (the Cancel restore button, or a changed seat), not a failure to explain.
 [[nodiscard]] inline bool checkpoint_refusal_is_cancel(const std::string_view message) noexcept {
     return message == "checkpoint transfer: selection_cleared";
+}
+// #8950: whether a refusal the transfer holds ends the host's own restore that still runs: nobody can use its result any more. Only a
+// refusal of the selection being restored counts (`restoring_epoch`), so one left from an earlier attempt never stops a new restore.
+// A lost link or a changed room is not one: the room drops that seat, and the restore's end then fits the seats again (#7878).
+[[nodiscard]] inline bool checkpoint_refusal_ends_host_restore(const bool restoring, const std::uint64_t restoring_epoch,
+                                                               const net::SaveTransferView& transfer) {
+    if (!restoring || !transfer.refusal || transfer.epoch != restoring_epoch || checkpoint_refusal_is_cancel(transfer.refusal->message)) return false;
+    static constexpr std::string_view room_causes[] = {"peer_disconnected", "room_changed_during_restore", "manifest_send_failed", "chunk_send_failed"};
+    return std::none_of(std::begin(room_causes), std::end(room_causes), [&](const std::string_view cause) {
+        return transfer.refusal->message == "checkpoint transfer: " + std::string(cause); });
 }
 // #9795: the transfer's idle refusal names the silent guests by peer number ("idle_progress_deadline: peers 1, 3 sent no progress
 // for 30 s"); the lobby adds the name each of them goes by in the room ("peer 1 (Marcus)"). Any other message comes back unchanged.
@@ -557,11 +573,12 @@ inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     // The model has no catalog: the screen passes the display-name lookup in (#6086). Without one the identity stays.
     CheckpointLobbyModel result;
     result.can_assign = host && staging;
-    result.can_accept = staging && (host ? transfer.agreed : transfer.restored) && problem.empty() && status.empty() && !transfer.refusal;
+    // Only the host has something to press: a guest never accepts a saved game.
+    result.can_accept = staging && host && transfer.agreed && problem.empty() && status.empty() && !transfer.refusal;
     // #7858: never "Transfer: 0 / 0 bytes". The host shows only the restore state (its own restore is the status line); a guest shows
     // real byte progress while the file arrives and nothing once it is all here (its restore is then the status line).
     result.progress = transfer.agreed ? "Save restored by every player"
-        : transfer.restored ? (host ? "Waiting for every player to restore the save" : "Save restored; accept when ready")
+        : transfer.restored ? (host ? "Waiting for every player to restore the save" : "Save restored; waiting for the host to start")
         : !host && transfer.total > 0 && transfer.received < transfer.total
             ? "Transfer: " + checkpoint_transfer_megabytes(transfer.received) + " / "
                 + (transfer.total < 50000 ? std::string("0.1") : checkpoint_transfer_megabytes(transfer.total)) + " MB"

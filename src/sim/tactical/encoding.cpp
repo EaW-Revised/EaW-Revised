@@ -1,6 +1,7 @@
 #include "tactical_internal.hpp"
 
 #include "../replay_internal.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 
@@ -25,6 +26,8 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_fog_reveal: return "script_fog_reveal";
     case OrderKind::script_poll_creations: return "script_poll_creations";
     case OrderKind::script_debit: return "script_debit";
+    case OrderKind::script_force_weather: return "script_force_weather";
+    case OrderKind::script_enable_behavior: return "script_enable_behavior";
     case OrderKind::script_hide: return "script_hide";
     case OrderKind::script_hyperspace_in: return "script_hyperspace_in";
     case OrderKind::script_selectable: return "script_selectable";
@@ -94,6 +97,24 @@ std::string_view to_string(const OrderKind kind) noexcept {
     return "unknown";
 }
 
+namespace {
+struct NamedDamage { DamageKind kind; std::string_view name; };
+constexpr NamedDamage damage_kinds[]{{DamageKind::fire, "Damage_Fire"}, {DamageKind::force_lightning, "Damage_Force_Lightning"},
+    {DamageKind::force_whirlwind, "Damage_Force_Whirlwind"}, {DamageKind::eat, "Damage_Eat"}, {DamageKind::crush, "Damage_Crush"},
+    {DamageKind::infection, "Damage_Infection"}};
+} // namespace
+
+std::string_view damage_kind_name(const DamageKind kind) noexcept {
+    for (const auto& row : damage_kinds) if (row.kind == kind) return row.name;
+    return {};
+}
+
+DamageKind damage_kind(const std::string_view name) noexcept {
+    const auto text = core::trim_view(name, core::xml_whitespace);
+    for (const auto& row : damage_kinds) if (core::iequals(row.name, text)) return row.kind;
+    return DamageKind::unspecified;
+}
+
 std::string_view to_string(const EventKind kind) noexcept {
     switch (kind) {
     case EventKind::controller_changed: return "controller_changed";
@@ -135,6 +156,7 @@ std::string_view to_string(const EventKind kind) noexcept {
     case EventKind::tsw_debris_created: return "tsw_debris_created";
     case EventKind::tsw_sequence_complete: return "tsw_sequence_complete";
     case EventKind::object_owner_changed: return "object_owner_changed";
+    case EventKind::ability_finished: return "ability_finished";
     }
     return "unknown";
 }
@@ -226,7 +248,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
         return 56;
     case 3:
         return 8;
-    case 4:
+    case opcode_damage:
         return 16;
     case 5:
         return 24;
@@ -256,12 +278,14 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_script_suspend_locomotor: // flag and zero reserved word
     case opcode_script_cannot_be_killed: // flag and zero reserved word
     case opcode_script_capture_disable: // flag and zero reserved word
+    case opcode_script_enable_behavior: // behaviour number | state << 8, zero reserved word
     case opcode_script_targeting_set: // set index and zero reserved word
     case opcode_script_cancel_hyperspace: // two zero reserved words
-    case opcode_script_story: // action | flag << 8, then the player
+    case opcode_script_story: // action | flag << 8 | placed << 9, then the player; an ability lock and an owner change append more
     case opcode_script_recharge: // ability | authored << 8, then the frames
     case opcode_script_poll_creations: // TL-20: rounds and zero reserved word
     case opcode_script_stance: // the player, then the other player | ally << 31
+    case opcode_script_force_weather: // WLEN-13: two zero reserved words
     case opcode_script_reset_ability_counter: // two zero reserved words
     case opcode_script_prevent_opportunity_fire: // flag and zero reserved word
     case opcode_script_teleport: // target unit
@@ -314,6 +338,8 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptFogRevealPayload>(command.payload)) return opcode_script_fog_reveal;
     if (std::holds_alternative<ScriptPollCreationsPayload>(command.payload)) return opcode_script_poll_creations;
     if (std::holds_alternative<ScriptDebitPayload>(command.payload)) return opcode_script_debit;
+    if (std::holds_alternative<ScriptForceWeatherPayload>(command.payload)) return opcode_script_force_weather;
+    if (std::holds_alternative<ScriptEnableBehaviorPayload>(command.payload)) return opcode_script_enable_behavior;
     if (std::holds_alternative<ScriptHidePayload>(command.payload)) return opcode_script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(command.payload)) return opcode_script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
@@ -485,6 +511,9 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, override_speed->set ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
         sim::detail::append_i64(bytes, override_speed->speed.raw());
+    } else if (const auto* behavior = std::get_if<ScriptEnableBehaviorPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, behavior->behavior | (behavior->enabled ? 256U : 0U));
+        sim::detail::append_u32(bytes, 0);
     } else if (const auto* capture_disable = std::get_if<ScriptCaptureDisablePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, capture_disable->disable ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
@@ -528,6 +557,7 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, cheat->value);
         sim::detail::append_u64(bytes, cheat->type);
     } else if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)
+               || std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
                || std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) {
         sim::detail::append_u32(bytes, 0);
         sim::detail::append_u32(bytes, 0);
@@ -542,12 +572,16 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_i64(bytes, detour->point.y.raw());
         sim::detail::append_i64(bytes, detour->point.z.raw());
     } else if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload)) {
-        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->action) | (story->flag ? 0x100U : 0U));
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->action) | (story->flag ? 0x100U : 0U)
+            | (story->placed ? 0x200U : 0U));
         sim::detail::append_u32(bytes, story->player);
         if (story->action == StoryCommand::ability_lock) {
             sim::detail::append_u64(bytes, story->type);
             sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->ability.size()));
             for (const char value : story->ability) bytes.push_back(static_cast<std::uint8_t>(value));
+        } else if (story->action == StoryCommand::change_owner) {
+            sim::detail::append_u64(bytes, story->type);
+            sim::detail::append_u32(bytes, story->count);
         }
     } else if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(recharge->ability) | (recharge->authored ? 0x100U : 0U));
@@ -722,7 +756,6 @@ core::Result<void> validate_command_shape(
     const std::string_view context,
     const std::string_view logical_path,
     const bool land_domain,
-    const bool story_battle,
     const bool shared_sides) {
     const auto issuer = std::find_if(players.begin(), players.end(),
         [&command](const Player& player) { return player.player_id == command.key.player_id; });
@@ -730,13 +763,15 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_issuer,
             std::string(context) + ": issuer is not a declared player", logical_path));
     }
-    // TL-27: a story battle's background player orders its own objects, as a script or its AI does; it has no seat and is
-    // no contender, so it neither leaves, retreats, hands over control, gives credits nor uses the battle console.
-    const bool background_order = story_battle && command.origin != CommandOrigin::seat && !command.debug
+    // TL-27: a background player (Neutral's map ships, a story battle's third side) orders its own objects, as a script or its
+    // AI does; it has no seat and is no contender, so it neither leaves, retreats, hands over control, gives credits nor uses the battle console.
+    // On land only a commandable (lobby) player has an account, so a land script reward names one; in space any player with an account is paid.
+    const bool background_order = command.origin != CommandOrigin::seat && !command.debug
         && !std::holds_alternative<QuitPayload>(command.payload) && !std::holds_alternative<RetreatPayload>(command.payload)
         && !std::holds_alternative<RetreatCinematicPayload>(command.payload)
         && !std::holds_alternative<BattleControlPayload>(command.payload) && !std::holds_alternative<GiftPayload>(command.payload)
-        && !std::holds_alternative<BattleCheatPayload>(command.payload);
+        && !std::holds_alternative<BattleCheatPayload>(command.payload)
+        && !(land_domain && std::holds_alternative<CreditGrantPayload>(command.payload));
     if (!issuer->commandable() && !background_order) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_issuer,
             std::string(context) + ": issuer is not a commandable player", logical_path));
@@ -840,6 +875,7 @@ core::Result<void> validate_command_shape(
             || std::holds_alternative<RetreatCinematicPayload>(command.payload) || std::holds_alternative<RevealAllPayload>(command.payload) || std::holds_alternative<BeaconPayload>(command.payload)
             || std::holds_alternative<ScriptStoryPayload>(command.payload)
             || std::holds_alternative<ScriptStancePayload>(command.payload)
+            || std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
             || std::holds_alternative<ScriptFogRevealPayload>(command.payload))
         && !command.units.empty()) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
@@ -850,6 +886,7 @@ core::Result<void> validate_command_shape(
         && !std::holds_alternative<RetreatCinematicPayload>(command.payload) && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<ScriptStoryPayload>(command.payload) && !std::holds_alternative<ScriptStancePayload>(command.payload)
         && !std::holds_alternative<ScriptFogRevealPayload>(command.payload)
+        && !std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
         && !std::holds_alternative<ScriptPollCreationsPayload>(command.payload)) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": unit list is empty", logical_path));
@@ -866,10 +903,12 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid stance change", logical_path));
     if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
-        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::fog
+        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::change_owner
             || (story->action == StoryCommand::ability_lock
                 ? story->type == 0 || story->ability.empty() || story->ability.size() > 256
-                : story->type != 0 || !story->ability.empty())
+                : (story->type != 0) != (story->action == StoryCommand::change_owner) || !story->ability.empty())
+            || (story->count != 0) != (story->action == StoryCommand::change_owner)
+            || (story->action == StoryCommand::change_owner && story->flag)
             || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat
                     || story->action == StoryCommand::ability_lock || story->action == StoryCommand::reinforcements)
                 && std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == story->player; }))
@@ -970,6 +1009,11 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": reservation debit must be positive", logical_path));
     }
+    if (const auto* behavior = std::get_if<ScriptEnableBehaviorPayload>(&command.payload);
+        behavior != nullptr && behavior->behavior != script_behavior_reveal) {
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": script behaviour has no switch", logical_path));
+    }
     if (const auto* debit = std::get_if<ScriptDebitPayload>(&command.payload);
         debit != nullptr && debit->amount.raw() <= 0) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
@@ -990,7 +1034,7 @@ core::Result<void> validate_command_shape(
                 std::string(context) + ": unknown ability or ability action", logical_path));
         }
         // WLAB-77: a land-only kind (the appended vocabulary) switches on at an object or at a point, exactly when the
-        // command bar asks for a target first (AB-09), never with both; the space kinds below keep their own rules.
+        // command bar asks for a target first (CBA-09), never with both; the space kinds below keep their own rules.
         if (kind > static_cast<std::uint8_t>(AbilityKind::lucky_shot)) {
             const bool aimed = ability_kind_flags(ability->ability).targeted && ability->action == AbilityAction::activate;
             const bool at_object = ability->target != invalid_entity_id;

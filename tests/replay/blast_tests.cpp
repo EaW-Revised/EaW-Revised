@@ -440,6 +440,54 @@ void test_rocket_blast_determinism() {
     }
 }
 
+// A step keeps the memory of its two projectile lists for the next one. A session that has just been restored starts with
+// empty lists, so its next steps must equal those of the session that ran on, while the lists grow, shrink and hold routes.
+void test_kept_projectile_lists() {
+    const eawr::sim::InlineExecutor inline_executor;
+    const eawr::platform::ThreadWorkerAdapter pool(4);
+    for (const bool rocket : {false, true}) {
+        Battle battle(false, true);
+        for (eawr::sim::EntityId id = 4; id < 10; ++id)
+            battle.replay.setup.units.insert(battle.replay.setup.units.begin() + static_cast<std::ptrdiff_t>(id - 1),
+                t::UnitState{id, 1, 1, at(0, static_cast<std::int64_t>(id - 3) * 40)});
+        battle.replay.commands = {{{0, 1, 0}, {1, 4, 5, 6, 7, 8, 9}, t::AttackPayload{2}}};
+        battle.replay.final_tick_count = 240;
+        battle.health.profiles[1].max_hull = q(1000000);
+        auto& weapon = battle.combat.profiles[0].weapons[0];
+        weapon.min_recharge_hundredths = weapon.max_recharge_hundredths = 20;
+        weapon.shot->speed = q(5);
+        if (rocket) {
+            t::FlightProfile flight; flight.kind = t::FlightKind::rocket; flight.target_radius = true;
+            flight.authored_distance = q(5000); flight.curve_distance = q(500); flight.straight_distance = q(500);
+            weapon.shot->flight = flight; weapon.shot->max_travel = q(5000);
+        }
+        auto live = battle.make();
+        std::optional<t::TacticalSession> fresh;
+        std::size_t most = 0, last = 0; std::uint64_t detonations = 0; bool equal = true;
+        for (std::uint64_t tick = 0; tick < 240 && equal; ++tick) {
+            if (tick % 4 == 0) {
+                fresh.emplace(battle.make());
+                const auto saved = live.save_checkpoint_state();
+                if (tick > 0 && (!saved || !fresh->load_checkpoint_state(saved.value()))) {
+                    expect(false, "projectile lists: the session restores"); return;
+                }
+            }
+            if (tick == 120) for (eawr::sim::EntityId id = 4; id < 10; ++id)
+                expect(live.stage_remove(id) && fresh->stage_remove(id), "projectile lists: most of the shooters leave");
+            const auto a = live.step(pool); const auto b = fresh->step(inline_executor);
+            if (!a || !b) { expect(false, "projectile lists: the battle steps"); return; }
+            const auto left = live.projectiles(), right = fresh->projectiles();
+            equal = a.value().state_sha256 == b.value().state_sha256 && std::equal(left.begin(), left.end(), right.begin(), right.end())
+                && a.value().projectile_candidates == b.value().projectile_candidates && a.value().blast_detonations == b.value().blast_detonations
+                && a.value().snapshot->combat_events().size() == b.value().snapshot->combat_events().size();
+            expect(equal, "projectile lists: a kept list changes nothing (tick " + std::to_string(tick) + ")");
+            most = std::max(most, left.size()); last = left.size(); detonations += a.value().blast_detonations;
+        }
+        expect(most >= 20 && last * 2 < most && detonations > 0, "projectile lists: the battle fills and drains them ("
+            + std::to_string(most) + ", " + std::to_string(last) + ", " + std::to_string(detonations) + ")");
+    }
+}
+
 std::vector<std::string> hardpoint_trace(const bool shield_damage, const bool delayed,
     const bool meshed, const eawr::sim::PartitionExecutor& executor) {
     Battle battle(false, false);
@@ -619,6 +667,50 @@ void test_random_hardpoint_checkpoint() {
             if (!a || !b) break;
         }
     }
+}
+
+// WPJ-08: the acceleration and the current speed are live projectile state. A battle with accelerating shots hashes the same
+// on 1/2/4/8 workers; a checkpoint taken in flight uses the wider layout (domain +32768) and continues alike.
+void test_accelerating_projectile_session() {
+    std::vector<std::string> reference, unaccelerated;
+    for (const std::size_t workers : {0U, 1U, 2U, 4U, 8U}) { // 0: the same battle without the tag
+        Battle battle(false, false);
+        battle.combat.profiles[0].weapons[0].shot->acceleration = workers == 0 ? Fixed{} : Fixed::from_raw(Fixed::scale / 4);
+        auto live = battle.make();
+        const eawr::platform::ThreadWorkerAdapter executor(workers == 0 ? 1 : workers);
+        std::vector<std::string> hashes;
+        std::optional<std::vector<std::uint8_t>> saved;
+        std::size_t saved_at = 0;
+        for (std::uint64_t tick = 0; tick < 80; ++tick) {
+            const auto step = live.step(executor);
+            expect(static_cast<bool>(step), "WPJ-08: accelerating battle steps"); if (!step) return;
+            hashes.push_back(step.value().state_sha256 + step.value().snapshot->sha256());
+            if (saved || live.projectiles().empty()) continue;
+            const auto bytes = live.save_checkpoint_state();
+            const auto domain = bytes && bytes.value().size() > 4 ? bytes.value()[0] + 256U * bytes.value()[1] - 38U : 0U;
+            expect(bytes && (domain >= 32768U) == (workers != 0),
+                "WPJ-08: only a live accelerating projectile selects the wider checkpoint domain");
+            if (!bytes) return;
+            saved = bytes.value(); saved_at = hashes.size();
+        }
+        expect(saved.has_value(), "WPJ-08: the checkpoint is taken with a projectile in flight");
+        if (!saved) return;
+        auto restored = battle.make();
+        const auto loaded = restored.load_checkpoint_state(*saved);
+        expect(static_cast<bool>(loaded), "WPJ-08: the checkpoint loads"); if (!loaded) return;
+        const auto resaved = restored.save_checkpoint_state();
+        expect(resaved && resaved.value() == *saved, "WPJ-08: the checkpoint round-trips byte for byte");
+        for (auto tick = saved_at; tick < hashes.size(); ++tick) {
+            const auto step = restored.step(executor);
+            expect(step && step.value().state_sha256 + step.value().snapshot->sha256() == hashes[tick],
+                "WPJ-08: the restored battle flies on alike");
+            if (!step) return;
+        }
+        if (workers == 0) unaccelerated = hashes;
+        else if (workers == 1) reference = hashes;
+        else expect(hashes == reference, "WPJ-08: accelerating shots agree on 1/2/4/8 workers");
+    }
+    expect(reference != unaccelerated, "WPJ-08: the acceleration changes the battle");
 }
 
 void test_shield_generator_split() {
@@ -1150,7 +1242,9 @@ int main() {
     test_shield_generator_split();
     test_random_hardpoint_delivery();
     test_random_hardpoint_checkpoint();
+    test_accelerating_projectile_session();
     test_rocket_blast_determinism();
+    test_kept_projectile_lists();
     test_death_payloads();
     test_delayed_metadata();
     test_delayed_value_routing();

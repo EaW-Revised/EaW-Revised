@@ -47,8 +47,8 @@ bool UiGalleryMode::State::load() {
         failure = "--eawr-ui-gallery requires --eawr-game-root";
         return false;
     }
-    // The project targets FoC: the expansion over the base game, and a mod
-    // (its folder or its Data folder) over both when one is given.
+    // The project targets FoC: the expansion over the base game, and the mod
+    // chain (each its folder or its Data folder) over both when one is given.
     const auto folders = mods::game_folders(options.game_root);
     const std::filesystem::path expansion = folders.expansion / "Data";
     const std::filesystem::path base = folders.base / "Data";
@@ -56,11 +56,9 @@ bool UiGalleryMode::State::load() {
         failure = "the game root needs corruption/Data and GameData/Data (FoC)";
         return false;
     }
-    std::vector<std::pair<std::string, std::filesystem::path>> roots;
-    if (!options.mod_root.empty()) {
-        const std::filesystem::path data = options.mod_root / "Data";
-        roots.emplace_back("mod", std::filesystem::is_directory(data) ? data : options.mod_root);
-    }
+    // ML-02: the option may name a leaf;parent;... chain, as in every other mode.
+    std::vector<vfs::LayerRoot> roots;
+    if (!options.mod_root.empty()) roots = vfs::mod_chain_roots(options.mod_root);
     roots.emplace_back("expansion", expansion);
     roots.emplace_back("base", base);
     mount_revised_layer(roots);

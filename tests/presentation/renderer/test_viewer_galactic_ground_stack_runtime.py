@@ -177,7 +177,7 @@ func _process(delta):
         self.assertTrue(width > 0 and height > 0 and 0 <= x and 0 <= y
                         and x + width <= 1280 and y + height <= 720, ground)
         self.assertEqual(ground[0]["display_type"], 1001, ground)
-        self.assertEqual(ground[0]["contents"], [{"type": None, "count": 2, "stealth": False}])
+        self.assertEqual(ground[0]["contents"], [{"type": None, "count": 2, "unknown": 0, "stealth": False}])
         self.assertIsNone(ground[0]["fleet"])
         self.assertTrue(capture.is_file())
 
@@ -323,5 +323,5 @@ func _process(delta):
             self.assertEqual(data["ground_hud"]["launch"]["path"], [101, 102])
             ground = [row for row in data["fleet_hud"]["presence"] if row["ground"] and row["visible"]]
             self.assertEqual([row["planet"] for row in ground], [102], ground)
-            self.assertEqual(ground[0]["contents"], [{"type": 1000, "count": 3, "stealth": False}])
+            self.assertEqual(ground[0]["contents"], [{"type": 1000, "count": 3, "unknown": None, "stealth": False}])
         self.assertTrue(before.is_file() and capture.is_file())

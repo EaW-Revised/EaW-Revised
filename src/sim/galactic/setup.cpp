@@ -58,8 +58,26 @@ void update_seat_control_policy(SeatControlState& state, const std::span<const S
     }
 }
 
-core::Result<void> validate_setup(const GalacticSetup& setup) {
+EntityId highest_entity_id(const GalacticSetup& setup) {
+    EntityId highest{};
+    const auto count = [&](const EntityId id) { highest = std::max(highest, id); };
+    for (const auto& planet : setup.planets) count(planet.id);
+    for (const auto& route : setup.routes) count(route.id);
+    for (const auto& fleet : setup.fleets) {
+        count(fleet.id);
+        for (const auto& member : fleet.members) count(member.id);
+    }
+    if (setup.fleet_control) for (const auto& unit : setup.fleet_control->detached_units) count(unit.member.id);
+    if (setup.production) for (const auto& planet : setup.production->planets) for (const auto& object : planet.objects) count(object.id);
+    if (setup.census) for (const auto& object : setup.census->objects) count(object.id);
+    if (setup.movement) for (const auto& row : setup.movement->contents) for (const auto& child : row.children) count(child.id);
+    if (setup.control) for (const auto& planet : setup.control->planets) for (const auto& force : planet.landed) count(force.id);
+    return highest;
+}
+
+core::Result<void> validate_setup(const GalacticSetup& setup, const std::function<std::string(TypeId)>& type_name) {
     if (setup.victory) { if (auto v = validate_victory(*setup.victory); !v) return v; }
+    if (setup.first_free_entity_id && !setup.fleet_control) return invalid("a recorded identity frontier needs the fleet services");
     std::set<EntityId> outcome_conflicts;
     std::uint64_t outcome_tick{};
     std::uint64_t outcome_bytes{};
@@ -119,8 +137,13 @@ core::Result<void> validate_setup(const GalacticSetup& setup) {
                 || !math::try_add(sum, f.planets[i].credits, sum)) return invalid("invalid or overflowing base income table");
         }
         math::Fixed largest_cap;
-        const auto count = math::Fixed::from_integer(static_cast<std::int64_t>(std::max(std::size_t{1}, setup.planets.size())));
-        if (!count || !math::try_multiply(count.value(), f.credit_cap_per_planet, largest_cap)) return invalid("overflowing fiscal credit cap");
+        const auto planets = static_cast<std::int64_t>(std::max(std::size_t{1}, setup.planets.size()));
+        const auto count = math::Fixed::from_integer(planets);
+        if (!count || !math::try_multiply(count.value(), f.credit_cap_per_planet, largest_cap))
+            // Whole credits: the value rounds up and the limit down, so the two never read the same.
+            return invalid("Credit_Cap_Per_Planet " + std::to_string(f.credit_cap_per_planet.ceil_to_integer())
+                + " is too high; the highest value allowed for " + std::to_string(planets) + " planets is "
+                + std::to_string(std::numeric_limits<std::int64_t>::max() / planets / math::Fixed::scale));
         for (std::size_t i = 0; i < f.players.size(); ++i) {
             math::Fixed adjusted;
             if (f.players[i].player != setup.players[i].player_id || f.players[i].positive_credit_multiplier.raw() < 0
@@ -279,11 +302,18 @@ core::Result<void> validate_setup(const GalacticSetup& setup) {
     if (auto valid = validate_movement_setup(setup); !valid) return valid;
     if (auto valid = validate_control_setup(setup); !valid) return valid;
     if (auto valid = validate_production(setup); !valid) return valid;
-    if (auto valid = validate_income(setup); !valid) return valid;
+    if (auto valid = validate_income(setup, type_name); !valid) return valid;
     if (auto valid = validate_economy_corruption(setup); !valid) return valid;
     if (auto valid = validate_ability_host(setup); !valid) return valid;
     if (auto valid = validate_planet_income_rules(setup); !valid) return valid;
     if (auto valid = validate_census(setup); !valid) return valid;
+    // CGS-10: a recorded frontier leaves at least one cleared identity between itself and the highest object.
+    if (setup.first_free_entity_id) {
+        const auto highest = highest_entity_id(setup);
+        if (setup.first_free_entity_id == std::numeric_limits<EntityId>::max() || setup.first_free_entity_id <= highest
+            || setup.first_free_entity_id - highest == 1)
+            return invalid("the recorded identity frontier must leave out an identity after the highest object");
+    }
     return validate_observer(setup);
 }
 

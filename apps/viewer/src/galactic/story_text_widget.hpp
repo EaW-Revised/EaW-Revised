@@ -3,23 +3,25 @@
 #include "story_text_layout.hpp"
 #include "story_text_state.hpp"
 #include "text_reveal.hpp"
+#include "ui/tactical_hud.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include <godot_cpp/variant/string.hpp>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
-namespace godot { class Control; class Label; class VBoxContainer; }
+namespace godot { class Control; class Label; }
 
 namespace eawr::presentation::godot_backend {
 
 // #236 PR B (WST-47, WST-48): the story's objective list and SCREEN_TEXT lines. It consumes only the session's unhashed
 // story presentation feed and the text database; it owns no campaign state. The screen text rows follow WGP-207 (the
 // screen's top-left corner, over the tutorial text backing, in the tutorial text component's font) and WGP-208 (the line
-// colours); they are laid out again when the window changes size. The objective list is still placeholder chrome (plain
-// labels in the top-right corner, scaled with the window). Text ids resolve through the English text database (a missing
-// id shows as itself); no speech and no text sounds.
+// colours); they are laid out again when the window changes size. The objective list is the command bar's objective panel
+// (WGP-209..212), drawn as in a battle. Text ids resolve through the English text database (a missing id shows as itself);
+// no speech and no text sounds.
 class StoryTextWidget final {
 public:
     void service(GalacticMode::State&);
@@ -47,7 +49,8 @@ private:
     godot::Control* root_{};
     godot::Control* back_{};
     godot::Control* rows_{};
-    godot::VBoxContainer* objectives_{};
+    godot::Control* objectives_{};
+    std::optional<TacticalHud::ObjectivePanelLook> objective_look_; // none: the data lacks the objective components
 };
 void service_story_text(GalacticMode::State&);
 } // namespace eawr::presentation::godot_backend

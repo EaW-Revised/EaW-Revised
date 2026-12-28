@@ -5,6 +5,7 @@
 // The session's side of the story presentation commands (docs/behaviour/tactical-story-cinematic.md): the request a staged command
 // reads back as, with real numbers. Outside the script library, which has no floating point.
 
+#include "eawr/script/authoritative/letter_box.hpp" // include-guard: keep (verb_tactical_letter_box)
 #include "eawr/script/authoritative/story_presentation.hpp"
 
 #include <algorithm>
@@ -37,7 +38,7 @@ struct StoryRequest {
     bool use_object_rotation{};
     bool bounds_center{};                   // the eighth value: aim at the object's drawn centre
     double seconds{};
-    bool flag{};                            // camera_start: story music; environment_cinematic: on
+    bool flag{};                            // camera_start: story music; environment_cinematic: on; letter_box: in
     std::int64_t index{};                   // environment_index
     friend bool operator==(const StoryRequest&, const StoryRequest&) = default;
 };
@@ -60,6 +61,15 @@ inline const std::string* text_of(const Value& value) { return std::get_if<std::
 [[nodiscard]] inline std::optional<StoryRequest> parse_story_command(const ScriptCommand& command) {
     const auto& a = command.arguments;
     StoryRequest request;
+    if (command.verb == script::authoritative::verb_tactical_letter_box) {
+        if (a.size() != 2 || story_detail::text_of(a[0]) == nullptr) return std::nullopt;
+        const auto seconds = story_detail::parse_number(a[1]);
+        if (!seconds || *seconds < 0.0) return std::nullopt;
+        request.kind = StoryRequestKind::letter_box;
+        request.flag = *story_detail::text_of(a[0]) == "in";
+        request.seconds = *seconds;
+        return request;
+    }
     if (command.verb == verb_story_fade) {
         if (a.size() != 2 || story_detail::text_of(a[0]) == nullptr) return std::nullopt;
         const auto seconds = story_detail::parse_number(a[1]);
@@ -96,6 +106,12 @@ inline const std::string* text_of(const Value& value) { return std::get_if<std::
     if (op == "end") {
         if (a.size() != 1) return std::nullopt;
         request.kind = StoryRequestKind::camera_end;
+        return request;
+    }
+    if (op == "mode") {
+        const auto* side = a.size() == 2 ? story_detail::text_of(a[1]) : nullptr;
+        if (side == nullptr || (*side != "start" && *side != "end")) return std::nullopt;
+        request.kind = *side == "start" ? StoryRequestKind::cinematic_mode_start : StoryRequestKind::cinematic_mode_end;
         return request;
     }
     if (op == "tactical") {

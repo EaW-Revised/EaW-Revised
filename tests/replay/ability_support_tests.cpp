@@ -218,6 +218,213 @@ void test_corrupt_systems() {
             }
         }
     }
+    // AB-51: corruption takes the leech's use away from its holder, whose target is still live and in range.
+    tactical::AbilityProfile leech;
+    leech.kind = Kind::leech_shields;
+    leech.expiration_frames = 300; leech.recharge_frames = 900;
+    leech.recharge_at_activation = true;
+    leech.gui_activated_ability_name = "leech";
+    tactical::SpecialAbilityProfile beam;
+    beam.name = "leech";
+    beam.kind = tactical::SpecialAbilityKind::leech_shields;
+    beam.style = tactical::SpecialActivationStyle::user_input;
+    beam.service_interval = 1;
+    beam.beam_min_range = units(5); beam.beam_max_range = units(300);
+    beam.damage_per_frame = units(1); beam.leech_damage_bonus = units(1);
+    beam.leech_duration_frames = leech.expiration_frames;
+    beam.filter.applicable_categories = 1;
+    auto leeching = table;
+    leeching.profiles[1] = {frigate_type, {leech}, false, {beam}};
+    auto pair = scene;
+    pair.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+        {2, frigate_type, 2, at(100, 0), math::identity_quat(), {}},
+        {3, corvette_type, 1, at(200, 0), math::identity_quat(), {}}};
+    const std::vector<tactical::SensorProfile> sight{{corvette_type, units(1000)}, {frigate_type, units(1000)}};
+    auto created = tactical::TacticalSession::create(pair, sight, health, movement, std::nullopt,
+        combat, {}, leeching);
+    expect(static_cast<bool>(created), "AB-51: the corrupted leech session creates" + (created ? std::string{} : ": " + created.error().message));
+    if (!created) return;
+    auto session = std::move(created).value();
+    expect(session.submit(command(0, 2, 0, 2, tactical::AbilityPayload{Kind::leech_shields, tactical::AbilityAction::activate, 3}))
+        && session.submit(command(3, 1, 0, 1, payload)), "AB-51: the leech and the corruption are accepted");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    for (int tick = 0; tick < 6; ++tick) {
+        expect(static_cast<bool>(session.step(executor)), "AB-51: the corrupted leech tick succeeds");
+        if (tick == 2) expect(session.ability_state(2)->slots[0].active, "AB-51: the leech runs before the corruption");
+    }
+    const auto slot = session.ability_state(2)->slots[0];
+    expect(!slot.active && slot.ended.cause == tactical::AbilityEndCause::unavailable,
+        "AB-51: a leech ended by corruption names its own lost use, not its target");
+}
+
+
+// AB-73: while an ability is on, its own Armor_Type replaces the unit's armor type in the shield and the hull stage; only
+// entries 0 and 1 of the list count and entry 0 wins; switching off restores the unit's own. The brace is AotR's: a LURE
+// that lists no type.
+void test_ability_armor() {
+    tactical::AbilityProfile brace;
+    brace.kind = tactical::AbilityKind::lure;
+    brace.expiration_frames = 30;
+    brace.recharge_frames = 60;
+    brace.modifiers.speed = decimal("0.25");
+    brace.modifiers.weapon_delay = units(4);
+    brace.armor_type = 1;
+    auto profile = unit_of(frigate_type, brace);
+    {
+        tactical::AbilityTable table;
+        table.profiles = {profile};
+        expect(static_cast<bool>(tactical::validate_abilities(table)), "AB-73: a brace LURE without pulse data validates");
+        auto state = tactical::initial_abilities(profile);
+        expect(!tactical::ability_armor_type(profile, state), "AB-73: an ability that is off changes no armor");
+        static_cast<void>(tactical::activate_ability(brace, state.slots[0], open_gate, 0));
+        expect(tactical::ability_armor_type(profile, state) == 1U, "AB-73: the active brace gives its armor type");
+        auto pair = profile;
+        auto second = brace;
+        second.kind = tactical::AbilityKind::turbo;
+        second.armor_type = 2;
+        pair.abilities.push_back(second);
+        auto both = tactical::initial_abilities(pair);
+        for (auto& slot : both.slots) slot.active = true;
+        expect(tactical::ability_armor_type(pair, both) == 1U, "AB-73: with entries 0 and 1 on, entry 0's armor wins");
+        both.slots[0].active = false;
+        expect(tactical::ability_armor_type(pair, both) == 2U, "AB-73: entry 1's armor applies alone");
+        auto third = pair;
+        third.abilities[0].armor_type.reset();
+        third.abilities[1].armor_type.reset();
+        third.abilities.push_back(second);
+        auto late = tactical::initial_abilities(third);
+        late.slots[2].active = true;
+        expect(!tactical::ability_armor_type(third, late), "AB-73: an entry after the second gives no armor");
+    }
+    // The stage rule: armor 0 is the unit's own (x1), armor 1 the brace's (x1/2).
+    tactical::DamageRules rules;
+    rules.damage_types = 1;
+    rules.armor_types = 2;
+    rules.armor_mods = {units(1), decimal("0.5")};
+    rules.shield_recharge_frames = 90;
+    rules.default_damage_type = 0;
+    tactical::DurabilityProfile hull;
+    hull.type_id = frigate_type;
+    hull.max_hull = units(1000);
+    hull.max_shields = units(100);
+    hull.armor_type = 0;
+    hull.shield_armor_type = 0;
+    for (const bool braced : {false, true}) {
+        auto health = tactical::full_durability(hull);
+        tactical::Hit shot{units(300), 0, true, true, true, tactical::hull_target};
+        shot.allow_diminishing_firepower = false;
+        if (braced) shot.ability_armor = 1;
+        const auto taken = tactical::apply_hit(hull, rules, health, shot, 0);
+        // 300 x m meets 100 shield points, the rest goes back by 1/m and the hull takes it x m: 200 at m = 1, 50 at m = 1/2.
+        expect(taken && health.shields == Fixed{} && health.hull == (braced ? units(950) : units(800)),
+            braced ? "AB-73: the brace armor scales the shield and the hull stage" : "AB-73: without it the unit's own armor applies");
+    }
+    {
+        auto health = tactical::full_durability(hull);
+        tactical::Hit shot{units(300), 0, true, true, true, tactical::hull_target};
+        shot.allow_diminishing_firepower = false;
+        shot.ability_armor = tactical::no_type_index;
+        expect(tactical::apply_hit(hull, rules, health, shot, 0) && health.hull == units(800),
+            "AB-73: an armor name the table lacks multiplies by 1");
+    }
+    // The session: scripted damage meets the shield stage with the default damage type; the brace halves what the shield
+    // takes while it is on, and not after its 30-frame expiry.
+    auto health = durability();
+    health.damage->armor_types = 2;
+    health.damage->armor_mods = {units(1), decimal("0.5")};
+    health.damage->default_damage_type = 0;
+    for (auto& row : health.profiles) row.shield_refresh = Fixed{};
+    for (const bool braced : {false, true}) {
+        tactical::AbilityTable table;
+        table.profiles = {profile};
+        table.humans = {1};
+        auto created = tactical::TacticalSession::create(setup(), {}, health, motion(), std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(created), "AB-73: the brace session is created");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        std::uint64_t sequence = 0;
+        if (braced) expect(static_cast<bool>(session.submit(command(0, 1, sequence++, 2,
+            tactical::AbilityPayload{tactical::AbilityKind::lure, tactical::AbilityAction::activate}))), "AB-73: the brace is ordered");
+        for (const std::uint64_t tick : {2U, 40U})
+            expect(static_cast<bool>(session.submit(command(tick, 1, sequence++, 2,
+                tactical::DamagePayload{units(100), tactical::hull_target}))), "AB-73: scripted damage is ordered");
+        const eawr::platform::ThreadWorkerAdapter executor(2);
+        std::vector<Fixed> shields;
+        for (std::uint64_t tick = 0; tick < 42; ++tick) {
+            expect(static_cast<bool>(session.step(executor)), "AB-73: the brace session steps");
+            if (tick == 3 || tick == 41) shields.push_back(session.durability_state(2)->shields);
+            if (braced && tick == 3) {
+                const auto state = session.ability_state(2);
+                expect(state && state->slots[0].active, "AB-73: a LURE that lists no type switches on");
+            }
+        }
+        expect(shields.size() == 2 && shields[0] == (braced ? units(650) : units(600))
+            && shields[1] == (braced ? units(550) : units(500)),
+            braced ? "AB-73: the brace's armor applies while on and ends with it" : "AB-73: without the brace each hit takes 100");
+    }
+    // #12595: a battle saved while the brace is on. The save holds the ability's slot, not the armor, which is derived from
+    // it. The first hit lands in the first frame after the load, the second goes through the shield to the hull, the third
+    // comes after the expiry.
+    constexpr std::uint64_t saved_at = 10;
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto label = " (" + std::to_string(workers) + " workers)";
+        tactical::AbilityTable table;
+        table.profiles = {profile};
+        table.humans = {1};
+        const auto make = [&] {
+            return tactical::TacticalSession::create(setup(), {}, health, motion(), std::nullopt, {}, {}, table);
+        };
+        auto created = make();
+        auto fresh = make();
+        expect(created && fresh, "AB-73: the sessions to save and to load are created" + label);
+        if (!created || !fresh) continue;
+        auto session = std::move(created).value();
+        auto loaded = std::move(fresh).value();
+        std::uint64_t sequence = 0;
+        expect(static_cast<bool>(session.submit(command(0, 1, sequence++, 2,
+            tactical::AbilityPayload{tactical::AbilityKind::lure, tactical::AbilityAction::activate}))),
+            "AB-73: the brace to save is ordered" + label);
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (std::uint64_t tick = 0; tick < saved_at; ++tick)
+            expect(static_cast<bool>(session.step(executor)), "AB-73: the battle to save steps" + label);
+        const auto saved = session.save_checkpoint_state();
+        expect(static_cast<bool>(saved), "AB-73: a battle with the brace on saves" + label);
+        if (!saved) continue;
+        const auto restore = loaded.load_checkpoint_state(saved.value());
+        expect(static_cast<bool>(restore), "AB-73: a battle with the brace on loads" + label
+            + (restore ? std::string{} : ": " + restore.error().message));
+        if (!restore) continue;
+        const auto state = loaded.ability_state(2);
+        expect(state && state->slots[0].active, "AB-73: the brace is still on after the load" + label);
+        // A save holds no order for a later tick, so both battles get the damage now.
+        for (const auto& [tick, amount] : {std::pair{saved_at, 100}, std::pair{saved_at + 1, 1400}, std::pair{std::uint64_t{40}, 100}}) {
+            const auto hit = command(tick, 1, sequence++, 2, tactical::DamagePayload{units(amount), tactical::hull_target});
+            expect(session.submit(hit) && loaded.submit(hit), "AB-73: damage after the save is ordered" + label);
+        }
+        std::vector<std::string> hashes;
+        for (std::uint64_t tick = saved_at; tick < 42; ++tick) {
+            const auto original = session.step(executor);
+            const auto restored = loaded.step(executor);
+            expect(original && restored, "AB-73: the saved and the loaded battle step" + label);
+            if (!original || !restored) break;
+            hashes.push_back(original.value().state_sha256);
+            expect(restored.value().state_sha256 == hashes.back(),
+                "AB-73: the loaded battle equals the saved one at tick " + std::to_string(tick) + label);
+            // Armor x1/2: 100 takes 50 of 700 shield points; 1400 is 700 against the other 650, the last 50 go
+            // back to 100 and reach the hull, where scripted damage meets no armor. The hit after the expiry takes 100.
+            const auto shields = tick == saved_at ? units(650) : Fixed{};
+            const auto hull_left = tick == saved_at ? units(3600) : tick < 40 ? units(3500) : units(3400);
+            for (const auto* battle : {&session, &loaded}) {
+                const auto now = battle->durability_state(2);
+                expect(now && now->shields == shields && now->hull == hull_left,
+                    std::string("AB-73: the brace armor takes the same damage in the ") + (battle == &session ? "saved" : "loaded")
+                        + " battle at tick " + std::to_string(tick) + label);
+            }
+        }
+        if (reference.empty()) reference = hashes;
+        expect(hashes.size() == 42 - saved_at && hashes == reference, "AB-73: every worker count gives the same battle" + label);
+    }
 }
 
 
@@ -252,7 +459,7 @@ void test_lure() {
     expect(!tactical::validate_abilities(broken), "WLU-01: target types are sorted and unique");
     broken = table;
     broken.profiles[0].abilities[0].lure.reset();
-    expect(!tactical::validate_abilities(broken), "WLU-01: LURE needs its pulse data");
+    expect(static_cast<bool>(tactical::validate_abilities(broken)), "WLU-01: a LURE that lists no type has no pulse data");
     {
         tactical::AbilityState state = tactical::initial_abilities(table.profiles[0]);
         static_cast<void>(tactical::activate_ability(lure, state.slots[0], open_gate, 0));

@@ -787,6 +787,7 @@ int main(int argc, char** argv) {
     test_recharge();
     test_recharge_limits();
     test_hit_saturation();
+    test_largest_hull();
     test_energy();
     test_segment();
     test_hostile_projectile_filter();
@@ -804,6 +805,7 @@ int main(int argc, char** argv) {
     test_object_weapon_scatter();
     test_object_burst_clock();
     test_aimed_routes();
+    test_aimed_route_exceptions();
     test_ordered_hardpoint_route();
     test_hit_threat_amount();
     test_out_of_range_miss();
@@ -815,6 +817,7 @@ int main(int argc, char** argv) {
     test_recharge_phase();
     test_overseer_regen_trace();
     test_missile_homing();
+    test_missile_offset();
     test_missile_lock_loss();
     test_difficulty();
     test_mass_driver_damage();

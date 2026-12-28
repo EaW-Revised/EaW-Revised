@@ -12,7 +12,8 @@ or appends its output to content identity.
 | `OverrideAcceleration`, `OverrideDeceleration` | Separate physical rates, multiplied by the same scalar and the square of the logical frame rate. An absent or negative override uses raw maximum speed. A transition walker with a usable start clip derives acceleration from that clip instead. | MV-01 shared accessor fallback; LR3-14; LR13-23/25; LSL-09 |
 | `Max_Rate_Of_Turn` | Degrees per frame become turns per second after the speed scalar and logical frame rate, then division by 360. Absent is the type default 2.3; zero never turns. | Shared MV-01 units; LR13-23; LSL-02/03 |
 | `Custom_Soft_Footprint_Radius`, `Land_Model_Name`, `Scale_Factor` | A positive authored custom radius, or otherwise the maximum collision-bound XY half extent, multiplied by the scale's magnitude (absent scale 1.0). Missing model geometry with no positive radius refuses the binding. This supplies WLPA-06/14's soft footprint, not a guessed unit-class radius. | WLPA-06/14; shared AV-05 geometry; LSL-02/04/10 |
-| `Min_Speed_Fraction_For_Turn`, `Close_Enough_Angle_For_Move_Start` | The fraction is carried clamped to 0..1 (absent or negative: 0, never stop to turn); the angle is degrees over 360 as turns, and an absent or non-positive value is the game constant, stock 180 degrees (hard-coded: the constants file is not read yet). Land movement reads both (WLPA-90/91). | WLPA-90/91 |
+| `OccupationStyle` | Selects the square terrain grid independently for the member and team container. Both widths enter land identity and are rebound when restoring a session. | WLPA-06, WLPA-14, LP-03 |
+| `Min_Speed_Fraction_For_Turn`, `Close_Enough_Angle_For_Move_Start` | The fraction is carried clamped to 0..1 (absent or negative: 0, never stop to turn); the angle is degrees over 360 as turns, and an absent or non-positive value uses the game constant (HC-01). Land movement reads both (WLPA-90/91). | WLPA-90/91 |
 | `FormationSpacing` | Absent spacing contributes zero additional spacing. Member hard extents remain in landing slots; absent hard geometry retains a named refusal instead of borrowing the soft radius; the first member's spacing is kept separately from team-type and per-member spacing. Session placement applies the code factor 20 once. | LC-79/80; WLPA-24/27 |
 | `MovementClass`, `MovementClassType/*` | Memberships are loaded from the engine's movement-class table through the VFS winner. Each named admitted passability resolves through the explicit raw-bit input; their union is the class mask. Member aliases differing only in case retain exact lookup names. | WLPA-01..11 |
 | `UnitCollisionClass` | The authored name decodes against the engine-fixed set of eleven class names (absent = None; an unknown name refuses the member). The decoded class is copied onto the member locomotion profile, and its ordering rank still resolves through an explicit independent input and is copied into the live member. It never supplies terrain bits. | WLPA-35, WLPA-73..75; LR3-10 |
@@ -44,7 +45,8 @@ identity. Absent and nonpositive values leave the member on the terrain.
 - LR6-15. An ordinary `FLYING_LOCOMOTOR` member uses positive `Hover_Offset`
   above the current terrain sample, with active water as a floor on the result.
   This implements one component of the [flight height calculation](../research/land/R6-air-over-land.md).
-  Prediction, obstacle avoidance, pitch limits and no-path recovery remain open.
+  The viewer and simulation share the published height. Projection along a
+  curved path, obstacle avoidance, pitch limits and full no-path recovery remain open.
 - LR13-13. A raised `WALK_LOCOMOTOR` member uses positive `Hover_Height`.
   [LR13-12/13](../research/land/R13-land-locomotion-animation.md) put the water
   floor **before** the addition, only when the movement class admits Water.
@@ -74,33 +76,72 @@ this clock when a missing movement clip falls back to idle.
 The stock Snowspeeder has no corresponding idle clip. Its idle motion is
 movement (legacy EAWR-10877):
 
-- LR6-21. A `FLYING_LOCOMOTOR` member whose move has ended (arrival or Stop) keeps
-  flying at `Min_Speed`, turning at `Max_Rate_Of_Turn`, around its place in the
-  squad. Beyond a keyed radius (45 to 85 world units) it turns toward that point,
-  at a keyed offset of up to 50 degrees; inside it flies straight. Both values
-  are redrawn every 128 logical frames. The draw uses only the object identity
-  and the movement tick, so checkpoints need no new field.
-- A member that has had no order stays where it arrived, on the ground. From
-  its first order it climbs to its LR6-15 height, at most 0.75 world units a
-  frame and easing in over 44 frames, and stays airborne.
-- LR6-22. The viewer banks a flyer into its turns: five degrees per degree
-  turned in a frame, up to `Bank_Turn_Angle`, changing by at most
-  `Max_Rate_Of_Roll`. The factor is the strike aircraft's (LR6-09) and the
-  direction the space ships' (BK-02); the recording shows a modest bank but
-  settles neither. The bank does not move the simulation.
-- LR6-18. A flyer with a living attack target in its squad's reach runs at it
-  instead of loitering: it turns toward the target, holds its heading inside
-  0.3 x `Strafe_Distance` (300 when omitted) plus the target's soft radius, and
-  turns back once past. Not covered: the climb by `Prepare_Strafe_Height`, the
-  speed of the run (ours keeps `Min_Speed`) and a target out of reach, which
-  stays retained as for other land squads.
+- LR6-21. An ordinary flyer waits at ground height until ordered. After arrival
+  or Stop it keeps flying independently about its formation slot (legacy EAWR-10877).
+- LR6-18. On path exhaustion choose a point at 1.1 times `XYExpansionDistanceLand`
+  from the base. Inside 30% of that radius use reverse facing. Otherwise use
+  the bearing back to base plus a synchronized draw from -90 to +90 degrees.
+  Here the draw uses object identity and leg start tick. The non-team flyer
+  keeps its waypoint in the existing terrain target until arrival. Use scaled
+  `Min_Speed` for recovery. The original advances past a node once its
+  frame is strictly behind the clock. Exhausting the last segment and
+  requesting a replacement each carry forward the incoming velocity.
+  For a clear route we integrate the turn circle at speed divided by
+  radians per frame, then spend the remaining frame on the tangent.
+  Close destinations inside the circle or behind within a turn diameter
+  reduce planning speed to fit 90% of the distance into a diameter, with
+  a 10% minimum. This approximates the timed path search and cubic interpolation.
+- LR6-18. A direct attack from rest accelerates toward travel speed even
+  when minimum speed is zero. The original departure shows increasing
+  displacement before the first pass. We approximate this with the ordinary
+  land acceleration per frame, retaining speed across attack legs and
+  starting from recovery speed when already circling. An explicit attack
+  on a visible target starts the approach outside weapon range. The
+  original turned in from over 400 units with a 300-unit attack range.
+  Weapon checks still apply at fire time. At a leg
+  boundary use the target with its ranged Z adjustment. Inside 0.3 times
+  `Strafe_Distance` plus target soft radius, add the strafe distance along
+  the heading and add `Prepare_Strafe_Height` to target Z. The original
+  follows the timed path until exhaustion. We approximate its last outbound
+  node by the point where the outer edge of the return circle reaches the
+  authored extent. The handoff continues straight for one frame.
+- LR6-15. Begin with destination Z. For predicted positions 0 through 59,
+  raise the goal toward the greater of terrain plus `Hover_Offset` and water,
+  using weight (60 - index) / 60 on each higher sample. We forecast the
+  current move with bounded yaw. A flyer that continues into recovery
+  projects its incoming velocity past the final node until a recovery path
+  is available. During recovery we follow subsequent idle waypoints within
+  the horizon. The original uses tracked
+  positions and also considers building avoidance, which remains unverified
+  here. Pitch down is positive. Clamp height error to +/-100 and multiply by
+  -0.3 degrees per unit. During descent, a positive depression angle to the
+  destination below 30 degrees replaces the 30 degree full-scale limit.
+  Slew by at most scaled `Max_Lift` per frame. Subtract horizontal step times
+  tangent of pitch from world Z, then floor it at terrain and water. The
+  committed hull rotation retains pitch across ticks and saves.
+- LR6-22. Divide signed yaw change by scaled `Max_Rate_Of_Turn` and clamp
+  to [-1, 1]. Subtract this fraction of scaled `Max_Rate_Of_Roll` from roll.
+  At 0.01 degrees or less, level by one roll step instead. Clamp the magnitude
+  at `Bank_Turn_Angle`. This applies to rigid hulls too.
+- LR6-15/18/22. Debug type initialization gives these absent-tag values
+  before applying the land speed multiplier to speeds, turn, lift and roll.
+  `Max_Speed` 0.25, `Min_Speed` 0, `Max_Rate_Of_Turn` 2.3, `Max_Lift` 0.8,
+  `Max_Rate_Of_Roll` 2, `Bank_Turn_Angle` 70, `Hover_Offset` 0,
+  `Strafe_Distance` 300 and `Prepare_Strafe_Height` 0. Game constant reset
+  gives `XYExpansionDistanceLand` 75. Explicit zero survives each read.
+  An omitted `Ranged_Target_Z_Adjust` adds 6 to the flight goal. Authored
+  zero adds nothing. Ordinary weapon aim keeps its existing default.
+  Evidence is the December
+  21 debug-build read of ordinary path, altitude, recovery, constructor and
+  game-constant reset branches.
 - SND-46. The original locomotor starts `SFXEvent_Ambient_Moving` on a new path,
   independently of the periodic moving service. In a Naboo recording a single
   speeder played both authored fly-by samples repeatedly as it turned back
   toward its destination, even after arrival. The other two remained grounded.
-  The viewer uses the start of a move and each turn through 90 degrees from
-  the incoming course in LR6-21 flight as the corresponding leg starts. This is
-  an approximation because our loiter has no discrete path trackers. Each
+  The viewer uses the start of a move and the tick on which LR6-18 requests
+  each replacement recovery waypoint. This transient signal precedes the
+  turn and survives presentation catch-up. Outside recovery the viewer still
+  approximates a return by a turn through 90 degrees from the incoming course. Each
   event follows the craft with its own 3D settings. The ambient timer still
   requires movement remaining on an order.
 - The loiter radius and offset and the climb are fits to one recording, not the
@@ -119,11 +160,12 @@ formation's terrain-contact stall remains a named unresolved case.
 
 ## Explicit inputs and remaining behaviour
 
-- **Unverified passability bits (R2/R3):** `unverified_passability_bits` must supply
-  unique named single bits, including Clear. Enum order and the walk's example
-  class table are never used to invent raw map bits. Installed adapter tests use
-  explicit test assignments; they prove wiring and deterministic starts, not the
-  unresolved retail bit assignment.
+- **Terrain bits (WLPA-01..11, R2/R3).** The engine defines None as zero and assigns Clear 1, Steep 2,
+  Obstacle 4, RebelWall 8, EmpireWall 16, Water 32, Shield 64, InfantryOnly 128 and Impassable 256.
+  A movement class takes the union of the names in its XML row. Names are case-insensitive.
+  Conversion fails on an unknown name and discards the partial union. Class names and memberships come
+  from the active stock or mod XML. Private FoC debug read, 3 December 2026,
+  `battery-1202/terrain-passability-bits.md`.
 - **Collision ordering:** the caller supplies named ordering values separately
   from terrain masks. The adapter preserves the authored collision name and
   refuses an unbound name; numeric enum qualification remains external.
@@ -188,7 +230,7 @@ Z extent, preserving equality (WLPA-09).
 Primary passability is the union of attached behavior defaults: ordinary None,
 obstacle Obstacle, wall EmpireWall. A non-None `OverridePassability` replaces
 each default before union. `SecondaryOccupationPassability` remains independent.
-The caller still qualifies raw enum bits through `unverified_passability_bits`;
+Authored starts use the engine terrain bits. Explicit bindings can supply their own raw bits through `unverified_passability_bits`.
 `LandStaticGate::primary_passability` is an explicit raw Obstacle-bit input for
 callers whose named enum qualification is incomplete. It supplies no geometry,
 refinement or endpoint witness.
@@ -196,7 +238,7 @@ refinement or endpoint witness.
 The installed audit prints each stock scene type as bound, census-only or a named
 refusal. The earlier authored-only audit bound two Alderaan types and one Dantooine
 type; absent width was the dominant refusal. Current receipts record the
-model-backed counts and retain raw-bit qualification as an explicit test input.
+model-backed counts and the source of the passability assignments.
 
 Companies resolve only their own `Create_Team_Type`, with schema type `Team` as
 the fallback (LC-81). Member references never substitute for that choice. The
@@ -223,7 +265,7 @@ contracts cover a custom prop, model fallbacks, strict endpoints and triangle re
 detouring around a structure, and checkpoint/replay equality. Installed starts
 audit named bound/gated/census-only/refused types on the 1v1 Alderaan and 4v4
 Dantooine maps, then compare 300 move ticks on 1/2/4/8 workers and reversed
-partitions. Raw-bit test assignments remain labelled as such in the audit.
+partitions. The audit labels the engine terrain-bit assignments.
 
 The land-only unit identity tail uses format 2 for model geometry and team roles.
 Space encoding and its installed identity pin are unchanged.

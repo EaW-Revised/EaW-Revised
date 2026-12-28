@@ -11,6 +11,7 @@
 #include "galactic_support.hpp"
 #include "raid_fixture.hpp"
 #include "eawr/core/gc_profile.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/sha256.hpp"
@@ -200,6 +201,37 @@ void blocked_invasion_overlap_contract() {
             && retained->state == galactic::GalacticSession::NativeInvasion::State::pending,
             "the invasion stays retained and pending behind the first conflict");
         expect(gate::invasion_blocked_by_conflict(game), "gate predicate observes the overlap");
+        // #7687: the stock campaign never reaches this overlap, so its save is proven here: a restore on every worker count holds
+        // the same two waiting admissions and steps with the original.
+        const auto identities = ck::game_identities(setup);
+        const auto bytes = must(ck::save_game_checkpoint(game, identities));
+        galactic_test::mark_saved(game);
+        ck::GameLoadOptions load; load.script_requirement = cp::ScriptRequirement::none;
+        load.configure_session = [&configure](cp::GameSession& restored) {
+            configure(restored); return eawr::core::Result<void>::success();
+        };
+        load.content = [](const auto&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); };
+        std::vector<ck::GameRestore> restored;
+        std::vector<std::unique_ptr<eawr::platform::ThreadWorkerAdapter>> executors;
+        for (const unsigned count : {1U, 2U, 4U, 8U}) {
+            executors.push_back(std::make_unique<eawr::platform::ThreadWorkerAdapter>(count));
+            restored.push_back(must(ck::load_game_checkpoint(bytes, identities, load, *executors.back())));
+            auto& loaded = restored.back().session;
+            const auto* waiting = loaded.galaxy().pending_native_invasion();
+            expect(waiting && waiting->request == request && waiting->fleet == 10 && waiting->planet == 2
+                && loaded.pending_conflict() && loaded.pending_conflict()->id == conflict.id && gate::invasion_blocked_by_conflict(loaded),
+                "a save at the overlap keeps the invasion and the conflict it waits behind");
+            expect(loaded.state_sha256() == game.state_sha256(), "a save at the overlap restores the same whole-game digest");
+        }
+        for (unsigned step = 0; step < 12; ++step) {
+            const auto tick = must(game.step(executor));
+            for (std::size_t i = 0; i < restored.size(); ++i) gate::compare(tick, must(restored[i].session.step(*executors[i])));
+        }
+        expect(gate::invasion_blocked_by_conflict(game), "the invasion still waits after the compared steps");
+        const auto continued = must(ck::save_game_checkpoint(game, identities));
+        for (auto& branch : restored)
+            expect(must(ck::save_game_checkpoint(branch.session, identities)) == continued,
+                "the restored overlaps save the same bytes as the original after the compared steps");
     }
 }
 void worker_verdict_contracts() {
@@ -1906,6 +1938,19 @@ int main(int argc, char** argv) {
             };
             timed_arm("off", false, off);
             timed_arm("on", true, on);
+            {
+                // #8749 item 1: the game ticks of a join come from a real lane run: K - 1 of the test schedule (the lane has the
+                // window's ticks except the one the join lands on), not the scheduler's step count.
+                std::string report;
+                for (const auto& line : eawr::gc_profile::AiStats::instance().describe()) report += line + '\n';
+                const auto marker = report.find("(the lane has ");
+                if (marker != std::string::npos) {
+                    const auto lane_ticks = std::stoull(report.substr(marker + 14));
+                    expect(lane_ticks + 1 == galactic_campaign_gate::test_schedule().batch_ticks,
+                        "the report's game ticks per lane window are the schedule's K - 1");
+                }
+                std::cout << "GC-AI-PROFILE-LANE " << (marker == std::string::npos ? "no lane join in this run" : "checked") << std::endl;
+            }
             check_path_table_prepass(on, frames >= 200);
             expect(off.hashes == on.hashes && !off.hashes.empty(), "profile off/on preserves every live tick hash at 1/2/4/8 workers");
             expect(off.galaxy_sha == on.galaxy_sha && !off.galaxy_sha.empty(), "profile off/on preserves canonical galaxy SHA at 1/2/4/8 workers");

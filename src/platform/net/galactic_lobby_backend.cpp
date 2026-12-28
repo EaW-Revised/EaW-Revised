@@ -87,7 +87,8 @@ std::string solo_campaign_difficulty(const vfs::Vfs& filesystem, const eawr::dat
 core::Result<GalacticLobbyContent> load_galactic_lobby_content(const vfs::Vfs& filesystem, const data::Catalog& catalog,
     std::shared_ptr<const void> keepalive, std::array<std::uint8_t, 32> checkpoint_mod_list) {
     using Result = core::Result<GalacticLobbyContent>;
-    auto data = data::galactic::load_galactic_data(filesystem, catalog);
+    // Shared with the galaxy screen, which mounts the same content: one load per catalog.
+    auto data = data::galactic::shared_galactic_data(filesystem, catalog);
     if (!data) return Result::failure(data.error());
     std::vector<units::InputFile> consumed;
     auto identity = skirmish::read_data_identity(filesystem, &consumed);
@@ -100,7 +101,7 @@ core::Result<GalacticLobbyContent> load_galactic_lobby_content(const vfs::Vfs& f
         content.mod_layer_count = static_cast<std::uint32_t>(filesystem.layer_ids().size());
         content.mod_layers_hash = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(layers.data()), layers.size()));
     }
-    content.data = std::make_shared<const data::galactic::GalacticData>(std::move(data).value());
+    content.data = std::move(data).value();
     content.types = std::make_shared<const units::GalacticTypeTable>(units::galactic_type_table(catalog));
     // The AI player types' own difficulty entries decide which difficulties the lobby offers for a campaign.
     if (const auto table = skirmish::load_difficulty_table(filesystem))
@@ -386,7 +387,7 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
     for (const auto& player : roster.players) {
         inputs.word(player.player); inputs.word(player.faction_id); inputs.word(player.flags); inputs.text(player.faction);
         inputs.text(player.display_name);
-        inputs.word(player.active); inputs.word(static_cast<std::uint8_t>(player.dropout));
+        inputs.word(player.active); inputs.word(static_cast<std::uint8_t>(player.dropout)); inputs.word(player.manual_abilities);
     }
     inputs.word(roster.seats.size());
     for (const auto& seat : roster.seats) {
@@ -800,7 +801,8 @@ bool same_resume_room(const net::LobbySnapshot& left, const net::LobbySnapshot& 
     if (left.room != right.room || left.game != right.game || left.host != right.host || left.seats.size() != right.seats.size()) return false;
     for (std::size_t i = 0; i < left.seats.size(); ++i)
         if (left.seats[i].peer != right.seats[i].peer || left.seats[i].seat != right.seats[i].seat
-            || left.seats[i].player != right.seats[i].player || left.seats[i].selection.slot != right.seats[i].selection.slot)
+            || left.seats[i].player != right.seats[i].player || left.seats[i].selection.slot != right.seats[i].selection.slot
+            || left.seats[i].selection.autofire != right.seats[i].selection.autofire)
             return false;
     return true;
 }
@@ -818,6 +820,7 @@ ResumeDigest resume_terms(const net::SaveManifest& manifest, const net::LobbySna
     for (std::size_t i = 0; i < manifest.offer.seats.size(); ++i) {
         const auto& seat = manifest.offer.seats[i];
         word(manifest.peers[i]); word(snapshot.seats[i].seat.value); word(seat.peer); word(seat.seat.value); word(seat.player);
+        word(snapshot.seats[i].selection.autofire); // AB-45: recheck the choice even during a guest's asynchronous restore.
     }
     return core::sha256(bytes);
 }
@@ -992,11 +995,13 @@ net::GalacticRecoveryWorker::Restore GalacticLobbyBackend::recovery_factory(cons
     // Capture immutable plan/content closures, never the live agreement/session.
     return [restore = local_.restore_session, plan = prepared->plan, difficulty = payload.value().roster.difficulty,
         workers, clock_policy, extras = std::move(extras), initial_tick = payload.value().initial_tick,
+        manual = sim::galactic::manual_ability_players(payload.value().roster),
         host_seat = offer.seats.empty() ? sim::SeatId{} : offer.seats.front().seat](const net::GalacticRecoveryPackage& package) -> core::Result<std::unique_ptr<net::SessionAdapter>> {
         if (!package.bytes) return resume_refusal<std::unique_ptr<net::SessionAdapter>>("checkpoint_unavailable");
         auto restored = restore(*plan, difficulty, *package.bytes);
         if (!restored) return core::Result<std::unique_ptr<net::SessionAdapter>>::failure(restored.error());
         auto owner = std::move(restored).value();
+        owner.session->set_manual_ability_players(manual); // AB-45: the next battle starts as on the peers that stayed
         // Only the agreed checkpoint itself needs the joiners seated; a base saved later already holds them (or, for a seat that
         // left again, must not be given back).
         if (owner.session->completed_tick() == initial_tick)
@@ -1057,6 +1062,16 @@ core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::pre
     for (std::size_t i = 0; i < extras.size(); ++i) {
         if (extras[i].peer >= bindings.size()) return resume_refusal<PreparedCheckpoint>("peer_mapping_mismatch");
         bindings[extras[i].peer].seat = extra_plan[i].seat;
+    }
+    // AB-45: a resumed game takes this room's preferences, not the save's: a faction's first seat decides.
+    {
+        std::set<sim::galactic::PlayerId> held;
+        for (auto& player : roster.players) player.manual_abilities = false;
+        for (std::size_t i = 0; i < bindings.size() && i < snapshot.seats.size(); ++i) {
+            if (!held.insert(bindings[i].player).second) continue;
+            for (auto& player : roster.players)
+                if (player.player == bindings[i].player) player.manual_abilities = !snapshot.seats[i].selection.autofire;
+        }
     }
     // The manifest of an agreement (restored, or only planned): everything the guests are told, none of it the session itself.
     const auto build_manifest = [&](campaign::MpAgreement& agreement) -> core::Result<net::SaveManifest> {
@@ -1127,7 +1142,11 @@ void GalacticLobbyBackend::abandon_early_offer(std::string cause) {
     { const std::lock_guard lock(mutex_); early_.reset(); }
     // #9659: a restore that ended in a refusal tells the guests the cause (the seat, faction and rows), not a bare selection_cleared:
     // a guest holds the host's reason as its own refusal and logs the same seat the host does.
-    if (early_selected_epoch_) { cancel_transfer_ = true; cancel_cause_ = std::move(cause); early_selected_epoch_ = 0; }
+    // The epoch the guests were offered is used up: a new Apply must get a higher one, or the transfer refuses it as stale (#8950).
+    if (early_selected_epoch_) {
+        cancel_transfer_ = true; cancel_cause_ = std::move(cause);
+        selection_epoch_ = std::max(selection_epoch_, early_selected_epoch_); early_selected_epoch_ = 0;
+    }
 }
 core::Result<checkpoint::RecoveredCheckpoint> GalacticLobbyBackend::recover_checkpoint_history(std::uint64_t seed,
     sim::galactic::MpRoster roster, std::shared_ptr<const std::vector<std::uint8_t>> bytes) const {
@@ -1169,6 +1188,10 @@ std::string GalacticLobbyBackend::describe_checkpoint_room_change(const net::Lob
     if (before.room != after.room) return "The room was reopened.";
     if (before.host != after.host) return "The host changed.";
     if (before.game != after.game) return "The campaign settings changed.";
+    for (const auto& seat : after.seats)
+        for (const auto& previous : before.seats)
+            if (previous.peer == seat.peer && previous.selection.autofire != seat.selection.autofire)
+                return named(seat) + " changed their autofire setting.";
     return "A player changed seat.";
 }
 core::Result<void> GalacticLobbyBackend::select_checkpoint(const net::LobbySnapshot& snapshot,
@@ -1191,8 +1214,8 @@ std::optional<GalacticLobbyBackend::CheckpointView> GalacticLobbyBackend::checkp
     return CheckpointView{std::move(roster), tick,
         manifest->offer.seats, manifest->peers};
 }
-void GalacticLobbyBackend::clear_checkpoint() {
-    resume_.reset(); abandon_restore_job(); cancel_transfer_ = true; cancel_cause_.clear(); ++selection_epoch_;
+void GalacticLobbyBackend::clear_checkpoint(std::string cause) {
+    resume_.reset(); abandon_restore_job(); cancel_transfer_ = true; cancel_cause_ = std::move(cause); ++selection_epoch_;
     early_selected_epoch_ = 0;
     { const std::lock_guard lock(mutex_); agreement_.reset(); early_.reset(); }
     { const std::lock_guard lock(preparation_mutex_); preparation_.reset(); }

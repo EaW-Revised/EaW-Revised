@@ -388,6 +388,12 @@ void TacticalHud::set_script_letterbox(const bool on, const double seconds) {
     refresh_cinematic();
     if (seconds == 0.0) advance_movie_bands(0.0); // at once: the anchors follow before the next frame
 }
+void TacticalHud::release_letterbox(const bool immediate) {
+    auto& state = *state_;
+    state.bands.release(immediate ? 0.0 : model::movie_letterbox_slide_seconds);
+    refresh_cinematic();
+    if (immediate) advance_movie_bands(0.0);
+}
 // TSC-11: a tactical script's screen fade over the whole battle picture (the HUD included, as the original's fade layer is a
 // screen effect). The layer keeps its state until the next call; the opacity is a pure function of the calls and the frames.
 void TacticalHud::set_script_fade(const std::string_view op, const double seconds) {

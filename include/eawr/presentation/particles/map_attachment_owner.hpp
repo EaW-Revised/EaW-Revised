@@ -101,6 +101,18 @@ inline constexpr std::uint32_t map_owner_catch_up_samples = 30;
         std::uint64_t{tick} + 1U - advanced, map_owner_catch_up_samples));
 }
 
+// One rendered frame of a clock that has advanced `advanced` samples: `step(last)` runs once per sample due, the newest
+// with `last` true, until one returns false. Only the newest sample is ever seen, so a frame that owes several uploads
+// every emitter of `registry` once, when it ends, like the battle's other particle owners.
+template <typename Step>
+[[nodiscard]] bool map_owner_frame(EffectRegistry& registry, const std::uint32_t advanced, const std::uint32_t tick, Step&& step) {
+    const std::uint32_t due = map_owner_samples_due(advanced, tick);
+    const auto uploads = registry.defer_uploads(EffectRegistry::defers_catchup_uploads(std::uint64_t{advanced} + due, advanced));
+    for (std::uint32_t left = due; left != 0; --left)
+        if (!step(left == 1)) return false;
+    return true;
+}
+
 // The pose an owner reads at sample n: the clip's frame position n * fps / 30
 // reduced modulo its playable frames in integers (Player::sample_tick), so a
 // loop whose duration is not exact in binary32 (for example 7 frames at

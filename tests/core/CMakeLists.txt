@@ -7,6 +7,11 @@ target_compile_features(core_from_chars_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(core_from_chars_tests)
 add_test(NAME core_from_chars_contracts COMMAND core_from_chars_tests)
 
+add_executable(core_trace_file_tests trace_file_tests.cpp)
+target_link_libraries(core_trace_file_tests PRIVATE eawr::core)
+eawr_target_project_warnings(core_trace_file_tests)
+add_test(NAME core_trace_file COMMAND core_trace_file_tests "${CMAKE_CURRENT_BINARY_DIR}/trace-file")
+
 add_executable(core_load_note_tests load_note_tests.cpp)
 target_link_libraries(core_load_note_tests PRIVATE eawr::core eawr::platform)
 eawr_target_project_warnings(core_load_note_tests)
@@ -56,6 +61,12 @@ target_compile_features(core_stop_thread_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(core_stop_thread_tests)
 add_test(NAME core_stop_thread_contracts COMMAND core_stop_thread_tests)
 
+add_executable(core_heap_optional_tests heap_optional_tests.cpp)
+target_link_libraries(core_heap_optional_tests PRIVATE eawr::core)
+target_compile_features(core_heap_optional_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(core_heap_optional_tests)
+add_test(NAME core_heap_optional_contracts COMMAND core_heap_optional_tests)
+
 add_executable(core_heap_compaction_tests heap_compaction_tests.cpp)
 target_link_libraries(core_heap_compaction_tests PRIVATE eawr::core Threads::Threads)
 target_compile_features(core_heap_compaction_tests PRIVATE cxx_std_20)
@@ -63,6 +74,18 @@ eawr_target_project_warnings(core_heap_compaction_tests)
 add_test(NAME core_heap_compaction_contracts COMMAND core_heap_compaction_tests)
 add_test(NAME core_heap_compaction_hook_contracts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_heap_compaction_hook.py")
+
+# One process per allocator: the choice is made once, at the first allocation.
+add_executable(core_game_heap_tests game_heap_tests.cpp)
+target_link_libraries(core_game_heap_tests PRIVATE eawr_game_heap Threads::Threads)
+target_compile_features(core_game_heap_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(core_game_heap_tests)
+foreach(heap mimalloc system)
+    add_test(NAME core_game_heap_${heap}_contracts COMMAND core_game_heap_tests ${heap})
+    set_tests_properties(core_game_heap_${heap}_contracts PROPERTIES ENVIRONMENT "EAWR_GAME_HEAP=${heap}")
+endforeach()
+add_test(NAME core_game_heap_wiring_contracts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_game_heap_wiring.py")
 
 add_executable(core_perf_diag_tests perf_diag_tests.cpp)
 target_link_libraries(core_perf_diag_tests PRIVATE eawr::core Threads::Threads)
@@ -282,7 +305,8 @@ if(EAWR_ENABLE_SIM_BOUNDARY_CHECK)
             --jobs 4
             ${_eawr_boundary_cache_args}
     )
-    set_tests_properties(sim_boundary_project PROPERTIES PROCESSORS 4)
+    # A run without its result cache parses every simulation source: 666 s alone on a build host, over CTest's default 1500 s on a shared one.
+    set_tests_properties(sim_boundary_project PROPERTIES PROCESSORS 4 TIMEOUT 3600)
     add_test(
         NAME sim_boundary_fixtures
         COMMAND
@@ -375,3 +399,10 @@ eawr_target_project_warnings(core_perf_diag_hub_tests)
 add_test(NAME core_perf_diag_hub_contracts COMMAND core_perf_diag_hub_tests)
 
 eawr_label_tests()
+
+if(EAWR_RANDOM_TIES)
+    add_executable(random_ties_probe random_ties_probe.cpp)
+    eawr_target_project_warnings(random_ties_probe)
+    add_test(NAME random_sort_ties COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_random_ties.py" "$<TARGET_FILE:random_ties_probe>")
+endif()

@@ -31,12 +31,12 @@
 // surface's mesh frame (eawr_mesh_z: the row taking the render-basis model
 // VERTEX to the source-basis mesh-space height). Unbound, the wind is zero and the box
 // empty, so nothing bends. The never-sampled NormalTexture is accepted unread.
-// The colour arithmetic follows the MeshGloss adapter's linear policy.
+// The colour arithmetic runs on stored texel values (T-04, MGL-02).
 namespace eawr::presentation::godot_backend::legacy::tree {
 
 inline constexpr std::string_view shader_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_nearest_mipmap, repeat_enable;
 uniform vec3 eawr_emissive = vec3(0.0);
@@ -46,7 +46,6 @@ uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
 uniform mat4 eawr_sph_b;
 uniform vec4 eawr_light_scale = vec4(1.0);
-uniform vec3 eawr_eye_position = vec3(0.0, 420.0, 1050.0);
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_specular = vec3(2.0, 1.88, 1.72);
 uniform float eawr_bend_scale = 1.0;
@@ -58,20 +57,6 @@ uniform vec4 eawr_mesh_z = vec4(0.0, 1.0, 0.0, 0.0);
 varying vec4 eawr_vertex_diffuse;
 varying vec3 eawr_vertex_specular;
 
-vec3 eawr_linear_to_srgb(vec3 linear_rgb) {
-    vec3 nonnegative = max(linear_rgb, vec3(0.0));
-    vec3 low = 12.92 * nonnegative;
-    vec3 high = 1.055 * pow(nonnegative, vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.0031308)));
-}
-
-vec3 eawr_srgb_to_linear(vec3 encoded_rgb) {
-    vec3 nonnegative = max(encoded_rgb, vec3(0.0));
-    vec3 low = nonnegative / 12.92;
-    vec3 high = pow((nonnegative + 0.055) / 1.055, vec3(2.4));
-    return mix(high, low, lessThanEqual(nonnegative, vec3(0.04045)));
-}
-
 void vertex() {
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     // WIND_BEND_VECTOR from the placed model's world box: the centre's source
@@ -79,7 +64,8 @@ void vertex() {
     vec3 box_centre = (MODEL_MATRIX * vec4(0.5 * (eawr_bend_box_min + eawr_bend_box_max), 1.0)).xyz;
     vec3 box_half = 0.5 * (eawr_bend_box_max - eawr_bend_box_min);
     float box_height = 2.0 * dot(abs(vec3(MODEL_MATRIX[0].y, MODEL_MATRIX[1].y, MODEL_MATRIX[2].y)), box_half);
-    if (box_height > 0.0) {
+    // T-09: the shadow of a plant stands still. The sun's shadow map has an orthographic projection.
+    if (box_height > 0.0 && abs(PROJECTION_MATRIX[2][3]) > 0.5) {
         float phase = 6.2831855 * sin(6.2831855 * box_centre.x / 1000.0) * sin(6.2831855 * -box_centre.z / 1000.0);
         vec3 bend = eawr_wind * (0.5 * (sin(6.2831855 * fract(eawr_scene_time / 3.0) + phase) + 1.0));
         float mesh_z = dot(eawr_mesh_z, vec4(VERTEX, 1.0));
@@ -93,7 +79,7 @@ void vertex() {
         dot(normal_h, eawr_sph_r * normal_h),
         dot(normal_h, eawr_sph_g * normal_h),
         dot(normal_h, eawr_sph_b * normal_h));
-    vec3 eye_direction = normalize(eawr_eye_position - position_world);
+    vec3 eye_direction = normalize(CAMERA_POSITION_WORLD - position_world);
     vec3 half_direction = normalize(eye_direction + eawr_light_direction);
     float specular_factor = pow(max(dot(normal_world, half_direction), 0.0), 16.0);
     eawr_vertex_diffuse = clamp(vec4(
@@ -104,10 +90,8 @@ void vertex() {
 
 void fragment() {
     vec4 base_sample = texture(BaseTexture, UV);
-    vec3 base_linear_rgb = eawr_srgb_to_linear(base_sample.rgb);
-    vec3 eawr_linear_rgb = 2.0 * eawr_vertex_diffuse.rgb * base_linear_rgb
-        + 2.0 * eawr_vertex_specular * base_sample.a;
-    ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);
+    ALBEDO = clamp(2.0 * eawr_vertex_diffuse.rgb * base_sample.rgb
+        + 2.0 * eawr_vertex_specular * base_sample.a, 0.0, 1.0);
     ALPHA = base_sample.a * eawr_vertex_diffuse.a;
     // AlphaFunc GREATER with AlphaRef 128: an 8-bit alpha passes from 129.
     ALPHA_SCISSOR_THRESHOLD = 128.5 / 255.0;
@@ -152,18 +136,18 @@ struct ReferenceOutput final {
     bool drawn{};
 };
 
-// Engine-free reference for the pixel stage in linear light, given the
+// Engine-free reference for the pixel stage on stored values, given the
 // interpolated (already saturated) diffuse and specular colours, the texel and
 // LIGHT_SCALE.a.
 [[nodiscard]] constexpr ReferenceOutput reference_pixel(
-    const std::array<float, 4>& texel_linear, const std::array<float, 3>& diffuse,
+    const std::array<float, 4>& texel, const std::array<float, 3>& diffuse,
     const std::array<float, 3>& specular, const float light_scale_alpha) noexcept {
     ReferenceOutput result;
     for (std::size_t channel = 0; channel < 3; ++channel) {
-        result.rgb[channel] = 2.0F * diffuse[channel] * texel_linear[channel]
-            + 2.0F * specular[channel] * texel_linear[3];
+        result.rgb[channel] = 2.0F * diffuse[channel] * texel[channel]
+            + 2.0F * specular[channel] * texel[3];
     }
-    result.alpha = texel_linear[3] * bindings::saturate(light_scale_alpha);
+    result.alpha = texel[3] * bindings::saturate(light_scale_alpha);
     result.drawn = result.alpha >= alpha_scissor;
     return result;
 }
@@ -174,7 +158,8 @@ inline constexpr Family family{
     .pass_name = "sph_t1_p0",
     .opaque = true,
     .transparent = false,
-    .receives_shadows = true,
+    .receives_shadows = false, // drawn after the shadows in the original (FOW-04); a tree still casts one
+    .fog_of_war_at_place = true,
     .reads_wind = true,
     .shader = &shader,
     .binding_problem = &binding_problem,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "galaxy_view.hpp"
+#include "eawr/sim/galactic/events.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,8 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace eawr::viewer::galactic {
@@ -73,6 +76,26 @@ struct GalacticEffectFact final {
     float scale{1};
     bool turned{}; // script particle on a world planet model, which is turned a quarter about +Z
 };
+// WGP-50: the GameConstants particle types a carried-out sabotage and super weapon hack leave on their planet; empty: none.
+struct AbilityEffectTypes final {
+    std::string sabotage, superweapon_hack;
+};
+struct AbilityEffect final {
+    GalacticEffectKind kind{};
+    std::string_view particle_type;
+};
+// The one-shot effect a notice asks the displayed player's map for. The simulation decides who sees it (WGP-50, WGCH-77/135).
+[[nodiscard]] inline std::optional<AbilityEffect> ability_effect(const sim::galactic::GalacticFeedbackNotice& notice,
+    const PlayerId local, const AbilityEffectTypes& types) {
+    using Kind = sim::galactic::GalacticFeedbackNotice::Kind;
+    using Ability = sim::galactic::AbilityKind;
+    if (notice.kind != Kind::ability_effect || notice.player != local || !notice.planet) return std::nullopt;
+    if (notice.ability == Ability::structure_sabotage && !types.sabotage.empty())
+        return AbilityEffect{GalacticEffectKind::sabotage, types.sabotage};
+    if (notice.ability == Ability::superweapon_hack && !types.superweapon_hack.empty())
+        return AbilityEffect{GalacticEffectKind::superweapon_hack, types.superweapon_hack};
+    return std::nullopt;
+}
 struct CorruptionPublication final {
     SeatId seat{};
     std::vector<CorruptionPlanetFact> planets;

@@ -127,6 +127,65 @@ func _process(delta):
                     self.assertGreaterEqual(reveal["visible"], 2)
                     self.assertLess(reveal["visible"], len(reveal["text"]))
 
+    def test_the_objective_list_is_the_command_bar_panel(self):
+        # WGP-209..211: on the galaxy map too the list is the objective panel, its header above the numbered rows and the
+        # panel in the lower right quarter (the battle's place), not a column in the top-right corner.
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-story-objectives-"))
+        mod = build_mod(directory, "in")
+        xml = mod / "Data" / "XML"
+        plots = ET.parse(xml / PLOTS)
+        ET.SubElement(plots.getroot(), "Active_Plot").text = "EAWR_Objectives.xml"
+        plots.write(xml / PLOTS, encoding="utf-8")
+        (xml / "EAWR_Objectives.xml").write_text('''<Story>
+<Event Name="EAWR_OBJECTIVE"><Event_Type>STORY_AI_NOTIFICATION</Event_Type><Event_Param2>EAWR_OBJECTIVE</Event_Param2>
+<Reward_Type>ADD_OBJECTIVE</Reward_Type><Reward_Param1>EAWR_objective</Reward_Param1></Event></Story>''', encoding="utf-8")
+        (mod / "Data" / "Scripts" / "Story" / (MODULE + ".lua")).write_text('''function Base_Definitions() end
+function main()
+    for i = 1, 5 do coroutine.yield(true) end
+    Story_Event("EAWR_OBJECTIVE")
+    while true do coroutine.yield(true) end
+end
+''', encoding="utf-8")
+        facts = directory / "objectives.json"
+        driver = directory / "driver.gd"
+        driver.write_text('''extends SceneTree
+var age = 0.0
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    age += delta
+    var panel = root.find_child("galactic_story_objectives", true, false)
+    var labels = []
+    if panel:
+        for node in panel.find_children("*", "Label", true, false):
+            var at = node.get_global_rect()
+            labels.append({"text": node.text, "rect": [at.position.x, at.position.y, at.size.x, at.size.y]})
+    if labels.size() >= 2 or age > 90.0:
+        var file = FileAccess.open(%s, FileAccess.WRITE)
+        file.store_string(JSON.stringify(labels))
+        file.close()
+        quit()
+    return false
+''' % json.dumps(str(facts).replace("\\", "/")), encoding="utf-8")
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", "1280x720",
+                   "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                   "--eawr-galactic", CAMPAIGN, "--eawr-game-root", GAME_ROOT, "--eawr-mod-root", str(mod),
+                   "--eawr-galactic-paused", "no", "--eawr-audio", "off"]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=180, check=False)
+        log = result.stdout + result.stderr
+        (directory / "viewer.log").write_text(log, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, log)
+        labels = json.loads(facts.read_text(encoding="utf-8"))
+        self.assertEqual(len(labels), 2, labels)
+        header, row = labels
+        self.assertEqual(row["text"], "1. EAWR_objective", labels)
+        self.assertNotEqual(header["text"], "TEXT_TEST_OBJECTIVE_HEADER", labels)
+        self.assertLess(header["rect"][1], row["rect"][1], labels)
+        self.assertGreater(row["rect"][0], 640, labels)
+        self.assertGreater(row["rect"][1], 360, labels)
+
     def view(self, scene):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-story-letterbox-"))
         mod = build_mod(directory, scene)

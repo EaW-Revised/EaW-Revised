@@ -596,22 +596,87 @@ void test_dispatch_by_cost() {
         expect(adapter.phase_counts().inline_phases == 2, "work below the budget returns inline");
     }
 
-    // Moderate pool work retries inline every 16 pool decisions. Each clock read advances
-    // 3 us: with two workers the measured pool work is 6..12 us, regardless of interleaving,
-    // at or above the 6 us budget and below four budgets. The inline trial exceeds it after 3 jobs.
+    // Moderate pool work retries inline every 16 pool decisions. Only partition 0 moves the clock, by 1.5 budgets:
+    // the thread that runs it measures them, the other thread too when their shares overlap, so the measured pool work
+    // is 1.5 or 3 budgets, whichever threads took part. The inline trial exceeds the budget after partition 0.
     {
-        std::atomic<std::int64_t> retry_ns{0};
-        const Adapter adapter(2, Adapter::Dispatch::by_cost, [&] {
-            return std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(retry_ns.fetch_add(3000, std::memory_order_relaxed))));
-        });
+        const Adapter adapter(2, Adapter::Dispatch::by_cost, clock);
+        const auto moderate = [&](const std::size_t partition) {
+            if (partition == 0) clock_ns.fetch_add(Adapter::inline_budget(2).count() * 3 / 2, std::memory_order_relaxed);
+        };
         for (int phase = 0; phase < 16; ++phase) {
-            expect(static_cast<bool>(adapter.execute_phase("retry", 64, [](const std::size_t) {})), "the retry phase runs");
+            expect(static_cast<bool>(adapter.execute_phase("retry", 64, moderate)), "the retry phase runs");
         }
         const auto before = adapter.phase_counts();
         expect(before.escalated_phases == 1 && before.pool_phases == 15, "the first 15 pool decisions do not retry inline");
-        expect(static_cast<bool>(adapter.execute_phase("retry", 64, [](const std::size_t) {})), "the retry trial runs");
+        expect(static_cast<bool>(adapter.execute_phase("retry", 64, moderate)), "the retry trial runs");
         expect(adapter.phase_counts().escalated_phases == 2, "the 16th pool decision retries inline and escalates");
+    }
+
+    // A phase ends with its partitions, not with its threads: threads that wake late find the phase over or join the next
+    // one. Short phases of changing size, one after the other, still run every partition once, with all their writes seen
+    // by the caller, and the pool stops while threads may still be waking.
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        bool complete = true;
+        const Adapter adapter(workers, Adapter::Dispatch::by_cost);
+        std::array<std::uint32_t, 64> runs{}; // plain values: the end of a phase publishes them
+        std::uint32_t expected = 0;
+        for (int phase = 0; phase < 20'000; ++phase) {
+            const std::size_t partitions = 2U + static_cast<std::size_t>(phase * 7 % 63);
+            runs.fill(0U);
+            ++expected;
+            complete = complete && static_cast<bool>(adapter.execute(partitions, [&, expected](const std::size_t partition) {
+                runs[partition] += expected;
+            }));
+            for (std::size_t partition = 0; partition < runs.size(); ++partition) {
+                complete = complete && runs[partition] == (partition < partitions ? expected : 0U);
+            }
+        }
+        expect(complete, "short phases in a row run each partition once on " + std::to_string(workers) + " workers");
+    }
+
+    // A phase that was just over the budget wakes two of the seven pool threads. When it then grows, the caller calls the
+    // rest: every thread's partition waits until all eight are in the phase (the caller's first one does not).
+    {
+        const Adapter adapter(8, Adapter::Dispatch::by_cost, clock);
+        const auto budget = Adapter::inline_budget(8).count();
+        const auto modest = [&](const std::size_t partition) {
+            if (partition == 0) clock_ns.fetch_add(budget + budget / 8, std::memory_order_relaxed);
+        };
+        expect(static_cast<bool>(adapter.execute_phase("growing", 64, modest)) && adapter.phase_counts().escalated_phases == 1,
+            "the growing phase starts just over the budget");
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::set<std::thread::id> threads;
+        const auto grown = adapter.execute_phase("growing", 64, [&](const std::size_t) {
+            std::unique_lock lock(mutex);
+            const bool first = threads.insert(std::this_thread::get_id()).second;
+            ready.notify_all();
+            if (std::this_thread::get_id() == caller && first) {
+                clock_ns.fetch_add(2 * budget, std::memory_order_relaxed); // its share is past the budget after this partition
+                return;
+            }
+            static_cast<void>(ready.wait_for(lock, std::chrono::seconds(20), [&] { return threads.size() == 8; }));
+        });
+        expect(static_cast<bool>(grown) && threads.size() == 8, "a grown phase calls every thread");
+    }
+
+    // A thread that claimed a partition is waited for, however long it takes.
+    {
+        const Adapter adapter(4, Adapter::Dispatch::by_cost);
+        std::atomic<bool> held{false};
+        std::atomic<bool> released{false};
+        std::atomic<int> finished{0};
+        const auto result = adapter.execute(64, [&](const std::size_t) {
+            if (std::this_thread::get_id() != caller && !held.exchange(true)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                released.store(true);
+            } else if (std::this_thread::get_id() == caller) {
+                while (!held.load()) std::this_thread::yield(); // a pool thread has a partition before the caller goes on
+            }
+            finished.fetch_add(1);
+        });
+        expect(static_cast<bool>(result) && released.load() && finished.load() == 64, "the phase waits for a slow thread's partition");
     }
 
     // Failures and nesting behave as on the pool: the lowest throwing partition, inline or not.

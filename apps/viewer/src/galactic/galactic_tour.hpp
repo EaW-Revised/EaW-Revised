@@ -68,21 +68,25 @@ struct GalaxyModals final {
             || hero_menu || black_market || weapon_menu || corruption_menu || action_menu;
     }
     // #8665: what takes the build tray key (Tab). The same set as the camera: a pending battle choice only freezes the galaxy, and
-    // the tray stays reachable under it as in the original; the prompt's own commands (start, skip) are not the tray's.
+    // the tray stays reachable under it, as the owner reports of the original (**unverified**: no retail capture shows it); the
+    // prompt's own commands (start, skip) are not the tray's.
     [[nodiscard]] constexpr bool blocks_build_tray() const noexcept { return blocks_camera(); }
 };
 static_assert(sizeof(GalaxyModals) == 12U, "a modal was added to GalaxyModals: update any() and the contract case");
 
-// GCT-01: when the tour may play. The original's start refuses while a battle is being resolved (a pending battle prompt);
-// the remake also refuses while the game is paused, because the bands hide the GUI and with it the pause banner and its
-// Resume Game button (**unverified**: the original's paused look under the cinematic GUI is not known).
+// GCT-01: when the tour may play. The original's start refuses while a battle is being resolved (a pending battle prompt).
+// A paused game does not refuse it.
 struct TourGates final {
     bool map_showing{}; // the galaxy map is the mode on screen (no battle, no loading screen)
-    bool paused{};
     bool prompt_up{};   // any galaxy modal is open (GalaxyModals::any)
 };
 [[nodiscard]] constexpr bool tour_may_play(const TourGates& gates) noexcept {
-    return gates.map_showing && !gates.paused && !gates.prompt_up;
+    return gates.map_showing && !gates.prompt_up;
+}
+// GCT-06: how far the tour's clock moves in a frame of `delta` seconds. It counts the game's frames, so it stands still while
+// the game is paused: the view is a still picture until the game runs again.
+[[nodiscard]] constexpr double tour_clock_step(const double delta, const bool paused) noexcept {
+    return paused || !(delta > 0.0) ? 0.0 : delta;
 }
 
 // DEV-13 (#6291 follow-up): the Space binding, the player's Options > Tweaks choice ("Space pauses the galactic game", on by

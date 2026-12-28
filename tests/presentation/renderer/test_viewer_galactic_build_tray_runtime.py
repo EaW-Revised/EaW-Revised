@@ -1,4 +1,4 @@
-"""GBT-01 to GBT-03, GBT-13, GBT-15, GBT-16: the galactic build tray in the galaxy view (docs/ui/galactic-build-tray.md).
+"""GBT-01 to GBT-03, GBT-13, GBT-15, GBT-16, GBT-27: the galactic build tray in the galaxy view (docs/ui/galactic-build-tray.md).
 
 A stock Empire sandbox staged at tech 5 with a level 5 star base offers more space choices than the bar has slots, so
 the handle reads +N; the stock start fits the bar, and its handle is there all the same, with no count, and the tray
@@ -928,6 +928,23 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
                          [row["build_id"] for row in queued[:-1]], "only the last entry went")
         self.assertEqual(int(cancelled["command_bar"]["account"]), int(bought["command_bar"]["account"]) + queued[-1]["price"])
         self.assertEqual(cancelled["build_tray"]["queue_strip"]["slots"][6]["more"], 3)
+
+    def test_the_replacing_tray_stays_when_no_planet_is_selected(self):
+        """GBT-27 (owner, 2026-12-23): a click on empty space clears the selection, and the stock bar's tray stays where it
+        was, empty: the same panel with its queue strip, no handle, and none of the bar's own queue slots."""
+        planet, _ = self.replaced("none-planet", overflow=True, space=True)
+        self.assertNotEqual(planet["map_input"]["selected"], 0, "the start selects the home planet")
+        data, log = self.replaced("none", overflow=True, space=True, clicks=[(-10000, -10000)])
+        self.assertNotIn("the bar has no shell art", log, "the tray waits until the bar has placed its slots")
+        self.assertEqual(data["map_input"]["selected"], 0, "a click that hits nothing clears the selection")
+        before, tray = planet["build_tray"], data["build_tray"]
+        self.assertTrue(tray["replacing"], ("the original bar came back", tray))
+        for now, was in zip(tray["panel_rect"], before["panel_rect"]):
+            self.assertAlmostEqual(now, was, delta=0.5, msg=(tray["panel_rect"], before["panel_rect"]))
+        self.assertEqual((tray["handle"], tray["shown_entries"], tray["hidden"]), (False, [], 0), tray)
+        self.assertTrue(tray["queue_strip"]["active"], tray["queue_strip"])
+        self.assertEqual([c for c in data["command_bar"]["controls"] if c["name"].startswith("queue") and c["visible"]], [],
+                         "the strip stands in for the bar's queue slots (GBT-19)")
 
     def test_the_replacing_tray_narrows_to_the_layers_normal_width_and_a_layout_error_keeps_the_bar(self):
         """GBT-16, GBT-15: a layer's Normal_Width narrows the tray and the bar plate stops there; an invalid layout file

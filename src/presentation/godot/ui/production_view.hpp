@@ -47,6 +47,11 @@ class EawrProductionPanel final : public godot::Control {
     GDCLASS(EawrProductionPanel, godot::Control)
 
 public:
+    // One component's text font and its GDI cell at a glyph height.
+    struct TextFont final {
+        godot::Ref<godot::Font> font;
+        std::function<presentation::ui::TextCell(std::int32_t glyph_height)> cell;
+    };
     struct Setup final {
         std::vector<presentation::ui::HudQueueSlot> queue;
         std::optional<presentation::ui::HudIconText> credits;
@@ -70,10 +75,8 @@ public:
         // icon i_icon_money_big.tga, which no FoC archive holds (PU-65).
         std::function<godot::Ref<godot::Texture2D>(const std::string& texture)> optional_texture;
         std::function<std::string(const std::string& type)> icon; // a type's Icon_Name
-        godot::Ref<godot::Font> font;
-        godot::Ref<godot::Font> close_font;
-        std::function<presentation::ui::TextCell(std::int32_t glyph_height)> close_cell;
-        std::function<presentation::ui::TextCell(std::int32_t glyph_height)> cell;
+        std::vector<TextFont> queue_fonts; // one per queue slot; empty for a slot without a text
+        TextFont pool_font, pane_population_font, close_font;
         std::function<presentation::ui::ShellPlacement()> placement;
         std::function<presentation::ui::ReferenceSpace()> space;
     };
@@ -168,14 +171,16 @@ private:
     [[nodiscard]] godot::Rect2 pane_screen(const data::ui::ReferenceRect& rect) const;
     [[nodiscard]] presentation::ui::ShellPlacement pane_placement() const;
     [[nodiscard]] data::ui::ReferenceRect close_rect() const;
+    // Whether the open pane's art has a MeshAlphaScroll mesh (HCB-M1), which is redrawn every frame.
+    [[nodiscard]] bool pane_scrolls() const;
     [[nodiscard]] std::optional<Target> target_at(const godot::Vector2& point) const;
     // WR-94: the open pane's art, which takes the pointer like any command bar part.
     [[nodiscard]] bool on_pane_art(const godot::Vector2& point) const;
     void refresh_hover();
     [[nodiscard]] godot::Ref<godot::Texture2D> icon_texture(const std::string& type, std::string* name = nullptr) const;
-    void draw_text(KitText& text, const godot::String& value, const godot::Rect2& box, godot::HorizontalAlignment align,
-                   const data::ui::Rgba8& colour, std::int32_t points, bool outline, bool emboss = false,
-                   bool close = false);
+    void draw_text(KitText& text, const TextFont& font, const godot::String& value, const godot::Rect2& box,
+                   godot::HorizontalAlignment align, const data::ui::Rgba8& colour, std::int32_t points, bool outline,
+                   bool emboss = false);
     void update_text();
     void prepare_art();
     void place_art();
@@ -187,6 +192,7 @@ private:
     Setup setup_;
     View view_;
     bool pane_open_{};
+    double effect_time_{}; // seconds on the pane art's scroll clock (HCB-M5)
     std::function<void(std::size_t, std::uint64_t)> cancel_;
     std::function<void(std::size_t)> pick_;
     std::function<void()> open_;

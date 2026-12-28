@@ -16,6 +16,7 @@
 #include "render_profile_viewport.hpp"
 #include "viewer_path.hpp"
 #include "land_battle_camera.hpp"
+#include "script_fog.hpp"
 #include "settings_store.hpp"
 #include "key_map_input.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
@@ -202,9 +203,11 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
             trace_frame.submit_ms = state.space->live_submit_ms();
             trace_frame.submit_stages = state.space->live_submit_stages();
             trace_frame.submit_counts = state.space->live_submit_counts();
+            trace_frame.translation = state.space->live_translation_counts();
             trace_frame.pieces = state.space->live_submit_pieces();
             trace_frame.sent = state.space->live_submit_sent();
         } else {
+            if (state.renderer) trace_frame.translation = state.renderer->translation_work().counters();
             trace_frame.submit_ms = state.land_submit_ms;
             trace_frame.pieces = state.land_submit_pieces;
             trace_frame.sent = state.land_submit_sent;
@@ -224,6 +227,8 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
         trace_frame.hud_ms = state.hud_ms;
         trace_frame.minimap_prepare_ms = state.minimap_prepare_ms;
         trace_frame.minimap_sync_ms = state.minimap_sync_ms;
+        trace_frame.hud_laps = state.hud_laps;
+        trace_frame.hud_hidden_panel_syncs = state.hidden_panel_syncs;
         trace_frame.audio_ms = state.audio_ms;
         if (state.battle_audio) {
             trace_frame.audio_laps = state.battle_audio->trace_laps();
@@ -312,26 +317,25 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
             // the camera is RENDER space (source (x, y) maps to render (x, -y) in the focus call): a projection must convert.
             thread_local std::vector<sim::EntityId> mover_ids;
             thread_local std::set<sim::EntityId> squadron_ids;
-            thread_local std::uint64_t last_live_frame = std::numeric_limits<std::uint64_t>::max();
-            thread_local const void* last_session = nullptr;
+            thread_local perf_movers::RowGate gate;
             thread_local long long last_written_tick = -1;
             // Unit type names, looked up once per type (empty names are looked up again until the type table is indexed).
             thread_local std::map<sim::tactical::TypeId, std::string> type_names;
+            const auto& frame = state.live_session->battle_frame();
+            const auto& battle_end = state.live_session->battle_end();
+            const auto rows = gate.step(state.live_session->serial(), frame.number, frame.presented_tick,
+                battle_end && battle_end->ended_frame.has_value());
             // Entity ids and types restart per session: forget the followed set, the tick step and the name cache when the live
             // session changes.
-            if (last_session != static_cast<const void*>(&*state.live_session)) {
-                last_session = static_cast<const void*>(&*state.live_session);
+            if (rows.new_session) {
                 mover_ids.clear();
                 squadron_ids.clear();
                 type_names.clear();
                 last_written_tick = -1;
-                last_live_frame = std::numeric_limits<std::uint64_t>::max();
             }
-            const auto& frame = state.live_session->battle_frame();
             const std::uint64_t shown = state.live_session->live_frames();
-            // Rows only for frames on which the live step ran: a completed battle would repeat its last positions.
-            if (frame.previous && frame.latest && shown != last_live_frame) {
-                last_live_frame = shown;
+            // No rows while a failed or ended battle holds its last picture: they would repeat the last positions.
+            if (rows.write && frame.previous && frame.latest) {
                 const auto camera = state.space ? state.space->live_camera_frame() : std::nullopt;
                 // Snapshot instances are ascending by entity id (snapshot.hpp), so one binary search per lookup.
                 const auto find = [](const auto& snapshot, sim::EntityId entity) -> const sim::tactical::TacticalInstance* {
@@ -531,11 +535,12 @@ void MapMode::State::update_attract_camera(const double delta, const std::option
     // second. Presentation only: nothing here reads or writes the simulation.
     if (!options.attract || finished || !space || !live_session
         || live_session->phase() != LiveSessionView::Phase::running) return;
-    if (space->live_camera_movie()) return;
+    if (space->live_camera_movie() || attract_tries.held()) return;
     attract_movie_wait -= delta;
     if (attract_movie_wait > 0.0) return;
     attract_movie_wait = 1.0;
     set_movie_mode(true);
+    attract_tries.tried(space->live_camera_movie());
 }
 
 bool MapMode::State::finalize_camera() {
@@ -551,16 +556,23 @@ bool MapMode::State::finalize_camera() {
     if (state.story_cinematic.camera.active()) return state.apply_story_pose();
     if (state.arrival_cinematic.active) return state.apply_arrival_pose();
     if (state.space->live_camera_movie()) return state.apply_movie_pose();
-    return state.update_follow_camera(std::nullopt);
+    const bool stepped = state.step_player_camera();
+    return state.update_follow_camera(std::nullopt) || stepped;
+}
+
+bool MapMode::State::step_player_camera() {
+    State& state = *this;
+    bool moved = false;
+    // TT-7 (#9832): the tether camera looks at the first selected unit where this frame drew it.
+    if (!state.story_controls_locked && state.battle && state.live_session && state.space) moved = state.battle->update_tether(*state.live_session, *state.space);
+    // OPC-20: a script's camera scroll takes its step, after the tether so that it starts from where the camera stands.
+    if (state.step_script_scroll()) moved = true;
+    return moved;
 }
 
 bool MapMode::State::update_follow_camera(const std::optional<int>& finished) {
     State& state = *this;
     bool moved = false;
-    // TT-7 (#9832): the tether camera looks at the first selected unit where this frame drew it.
-    if (!finished && !state.story_controls_locked && state.battle && state.live_session && state.space) moved = state.battle->update_tether(*state.live_session, *state.space);
-    // OPC-20: a script's camera scroll takes its step, after the tether so that it starts from where the camera stands.
-    if (!finished && state.step_script_scroll()) moved = true;
     // #447 --eawr-live-follow: the next frame looks at the unit where this one drew it.
     if (!finished && state.live_session && state.live_session->options().follow
         && !state.followed_projectile) {
@@ -743,20 +755,17 @@ std::optional<int> MapMode::State::draw_map_frame(double delta) {
         // takes those its real-time tick is due, as the space view does (#186).
         const auto camera_frame = particles::camera_frame_from_render(
             state.camera.eye, state.camera.target, state.camera.up);
-        for (std::uint32_t due = particles::map_owner_samples_due(state.particles->frames(), tick);
-             due != 0; --due) {
-            if (!state.particles->advance(particles::map_owner_delta(state.particles->frames()), camera_frame)) {
-                state.completed = true;
-                state.release_particles();
-                state.failure = "map particle advance failed; identities and causes are in map_particles";
-                static_cast<void>(state.write_report());
-                return 2;
-            }
+        if (!state.particles->advance_to(tick, camera_frame)) {
+            state.completed = true;
+            state.release_particles();
+            state.failure = "map particle advance failed; identities and causes are in map_particles";
+            static_cast<void>(state.write_report());
+            return 2;
         }
     }
     state.pose_units(tick);
-    // Foliage bends on the scene clock (#147), which follows the same clock.
-    state.advance_wind(delta);
+    // Foliage bends on the same clock (#147).
+    state.advance_wind(tick);
     if (state.perf_trace && state.land_population) {
         // The land counterpart of the space view's submit columns (#6475); no clock reads without the trace.
         const std::uint64_t sent_before = state.renderer->submit_work().transforms_sent;
@@ -779,6 +788,20 @@ std::optional<int> MapMode::State::draw_map_frame(double delta) {
         state.release_particles();
         static_cast<void>(state.write_report());
         return 2;
+    }
+    if (state.fog_conflict_snapshot) {
+        // Draw the rejected submit last, before the next readback. A subsequent
+        // good submit would otherwise hide a stale texture paired with new UVs.
+        state.renderer->submit(state.fog_conflict_snapshot);
+        const auto conflict = state.renderer->fog_status();
+        if (!conflict.binding_retained || !conflict.last_rejection
+            || conflict.last_rejection->code != eawr::presentation::fog::diagnostic_codes::revision_conflict) {
+            state.completed = true;
+            state.failure = "fog conflict test did not retain the binding on a revision conflict";
+            state.release_particles();
+            static_cast<void>(state.write_report());
+            return 2;
+        }
     }
     if (!state.fog_paint_evidence.empty() && (state.frame == 4 || state.frame == 8 || state.frame == 12)) {
         const std::string label = state.frame == 4 ? "source"
@@ -1093,6 +1116,8 @@ std::optional<int> MapMode::process(const double delta) {
     state.write_perf_screenshot();
     state.hud_ms = 0.0;
     state.minimap_prepare_ms = state.minimap_sync_ms = 0.0;
+    state.hud_laps.fill(0.0);
+    state.hidden_panel_syncs = 0;
     state.minimap_squadrons.invalidate();
     core::load_profile::Scope first_frame_scope(core::load_profile::Phase::session);
     // BLD-12: the loading screen's Begin button, pressed since the last frame.
@@ -1103,10 +1128,6 @@ std::optional<int> MapMode::process(const double delta) {
     state.sync_net_perf(delta);
     state.sync_perf_overlay();
     state.advance_movie(delta);
-    // legacy #6634 (HCB-75): a tactical script's Letter_Box_In / Letter_Box_Out reaches the same bands the battle camera draws
-    // (and hides the GUI the same way); applied in script order before the slide of this frame.
-    if (state.hud && state.live_session)
-        for (const auto& request : state.live_session->take_letterbox_requests()) state.hud->set_script_letterbox(request.in, request.seconds);
     if (state.live_session) {
         for (const auto& request : state.live_session->take_story_presentation_requests()) {
             if (request.kind == platform::LiveStoryPresentationRequest::Kind::lock_controls) {
@@ -1145,23 +1166,22 @@ std::optional<int> MapMode::process(const double delta) {
         }
         // BHR-04..06: a script's radar blip stays on the radar under its name until removed (OPC-11 words: name, x, y, z as
         // raw fixed point, object or "-").
-        state.script_blip_clock += delta;
+        state.script_blips.advance(delta);
         for (const auto& call : state.live_session->take_presentation_calls()) {
             // OPC-18: a script's highlight marker (words: the object, 1 or 0, the height as raw fixed point).
             if (state.battle && state.battle->script_highlight(call)) continue;
+            // OPC-14: valid in a land battle only, whose scene and distance fog are the map renderer's. It keeps the switch
+            // when the environment sets its fog again.
+            if (const auto fog = viewer::script_fog_flag(call)) {
+                if (state.live_options.land && state.renderer) state.renderer->show_distance_fog(*fog);
+                continue;
+            }
             // WGUI-115: a script's Game_Message is urgent advisor text.
             if (call.name == "Game_Message") {
                 if (state.hud && !call.arguments.empty()) state.hud->advisor_message(call.arguments[0]);
                 continue;
             }
-            const auto raw = [](const std::string& word) {
-                return static_cast<double>(std::strtoll(word.c_str(), nullptr, 10)) / static_cast<double>(sim::math::Fixed::scale);
-            };
-            if (call.name == "Remove_Radar_Blip" && !call.arguments.empty()) state.script_blips.erase(call.arguments[0]);
-            if (call.name != "Add_Radar_Blip" || call.arguments.size() < 5) continue;
-            state.script_blips[call.arguments[0]] = {raw(call.arguments[1]), raw(call.arguments[2]),
-                call.arguments[4] == "-" ? sim::EntityId{} : sim::EntityId{std::strtoull(call.arguments[4].c_str(), nullptr, 10)},
-                state.script_blip_clock};
+            state.script_blips.take(call);
         }
     }
     if (state.live_session && state.battle_audio && (!state.live_options.land
@@ -1212,10 +1232,10 @@ std::optional<int> MapMode::process(const double delta) {
     }
     if (state.space) state.space->camera_user_lock(state.story_controls_locked);
     if (state.map_camera) state.map_camera->set_user_locked(state.story_controls_locked);
-    if (state.hud) state.hud->advance_movie_bands(delta);
-    // TSC-01..TSC-14: a tactical script's story cinematic camera, fades, environment calls and Point_Camera_At, in script order,
-    // then this frame's fade step (render time).
+    // TSC-01..TSC-16, HCB-75: a tactical script's story cinematic camera, letterbox, fades, environment calls and Point_Camera_At,
+    // in script order, then this frame's step of the bands and the fade (render time).
     state.apply_story_requests();
+    if (state.hud) state.hud->advance_movie_bands(delta);
     if (state.hud) state.hud->advance_script_fade(delta);
     if (state.space) {
         if (!state.finalize_camera_installed) {
@@ -1237,15 +1257,21 @@ std::optional<int> MapMode::process(const double delta) {
         if (!finished) state.sync_overview_ui();
         if (!finished && state.battle && state.live_session && state.space_population) {
             FrameTimer timer(state.perf_trace ? &state.hud_ms : nullptr, true);
+            state.battle->set_trace_laps(state.hud_lap_slots());
             state.battle->frame(*state.live_session, *state.space_population, *state.space, state.story_controls_locked);
+            SumLapTimer lap(state.hud_lap_slots());
             gpu_memory_trace.at_tick(state.live_session->presented_tick());
+            state.sync_debug_draw();
             if (state.hud && state.hud->minimap()) {
                 state.hud->minimap()->order_frame(state.live_session->presented_tick() / 30.0);
             }
             state.live_session->placement_preview(state.battle->placing(), state.battle->placement_point());
             state.battle->cursor_frame(*state.live_session, *state.space, delta, !state.options.capture_path.empty());
+            lap.mark(hud_trace::cursor);
             state.sync_cards();
+            lap.restart(); // sync_cards times its own parts
             state.sync_production();
+            lap.mark(hud_trace::production);
             state.sync_minimap();
             if (state.hud) state.hud->refresh_gift_layout();
         }
@@ -1376,6 +1402,10 @@ struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
                                              : std::span<const sim::EntityId>{};
         if (!state_.live_session->console_facts(out, selection)) return false;
         out.debug_ids = state_.debug_ids_on;
+        out.collision = state_.collision_draw;
+        out.navmesh = state_.nav_draw.shown;
+        if (const auto terrain = state_.live_session->land_terrain())
+            for (const auto& layer : terrain->movement_masks()) out.navmesh_layers.push_back(layer.name);
         if (state_.battle) {
             out.cursor = state_.battle->cursor_point();
             out.camera = state_.battle->view_centre_point();
@@ -1396,6 +1426,8 @@ struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
         state_.debug_ids_on = shown;
         return true;
     }
+    bool set_collision_draw(const presentation::console::CollisionDraw& draw) override { return state_.set_collision_draw(draw); }
+    std::optional<std::string> set_navmesh_draw(const presentation::console::NavmeshDraw& draw) override { return state_.set_navmesh_draw(draw); }
     std::vector<std::string> take_refusals() override {
         return state_.live_session ? state_.live_session->console_refusals() : std::vector<std::string>{};
     }

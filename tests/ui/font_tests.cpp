@@ -22,6 +22,7 @@
 #include <iterator>
 #include <map>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -694,10 +695,60 @@ void device_width_contracts() {
     expect(fonts::device_widths(file, 11).empty(), "a truncated table has no device widths");
 }
 
+// TCR-07: a font asked for by its line cell. The numbers are Arial Bold's and what Windows gives for them.
+void device_size_contracts() {
+    std::vector<std::byte> head(20), os2(78), vdmx;
+    const auto word = [](std::vector<std::byte>& out, const std::size_t at, const int value) {
+        out[at] = static_cast<std::byte>(static_cast<unsigned>(value) >> 8U & 255U);
+        out[at + 1U] = static_cast<std::byte>(static_cast<unsigned>(value) & 255U);
+    };
+    word(head, 18, 2048);
+    word(os2, 2, 980); word(os2, 74, 1854); word(os2, 76, 434);
+    // Two ratios, wide pixels first; the second one's group holds the rows.
+    constexpr std::array<std::array<int, 3>, 5> rows{{{31, 29, -7}, {44, 40, -11}, {51, 48, -12}, {57, 53, -13}, {58, 54, -13}}};
+    vdmx.resize(18U + 4U + rows.size() * 6U);
+    word(vdmx, 4, 2);
+    word(vdmx, 6, 0x0102); word(vdmx, 8, 0x0101); // 2:1
+    word(vdmx, 10, 0x0101); word(vdmx, 12, 0x0101); // 1:1
+    word(vdmx, 14, 0); word(vdmx, 16, 18);
+    word(vdmx, 18, static_cast<int>(rows.size()));
+    for (std::size_t row = 0; row < rows.size(); ++row)
+        for (std::size_t part = 0; part < 3U; ++part) word(vdmx, 22U + row * 6U + part * 2U, rows[row][part]);
+    const auto file = [&](const bool with_rows) {
+        std::vector<std::byte> out(12U + 3U * 16U);
+        word(out, 4, with_rows ? 3 : 2);
+        std::size_t record = 12;
+        const auto add = [&](const int high, const int low, const std::vector<std::byte>& table) {
+            word(out, record, high); word(out, record + 2U, low);
+            word(out, record + 10U, static_cast<int>(out.size())); word(out, record + 14U, static_cast<int>(table.size()));
+            out.insert(out.end(), table.begin(), table.end());
+            record += 16U;
+        };
+        add(0x6865, 0x6164, head); add(0x4F53, 0x2F32, os2);
+        if (with_rows) add(0x5644, 0x4D58, vdmx);
+        return out;
+    };
+    const auto arial = file(true);
+    const auto plain = fonts::device_size(arial, 66);
+    expect(plain && plain->pixels == 57 && plain->across == 57.0 && plain->cell.ascent == 53 && plain->cell.descent == 13,
+           "a line cell of 66 pixels holds the 57 pixel size, not the 59 of the plain proportion");
+    const auto body = fonts::device_size(arial, 52);
+    expect(body && body->pixels == 44 && body->cell.ascent + body->cell.descent == 51 && body->average == 21,
+           "a cell that no size fills takes the next lower one");
+    const auto stretched = fonts::device_size(arial, 36, 21);
+    expect(stretched && stretched->pixels == 31 && std::abs(stretched->across - 42.22) < 0.01 && stretched->average == 20,
+           "an asked letter width widens the letters and leaves their height");
+    const auto tall = fonts::device_size(arial, 200), rowless = fonts::device_size(file(false), 66);
+    expect(tall && tall->pixels == 179 && rowless && rowless->pixels == 59, "without a row the size is the plain proportion");
+    expect(!fonts::device_size(arial, 0) && !fonts::device_size(std::span(arial).first(100), 66),
+           "no height and a damaged file have no size");
+}
+
 } // namespace
 
 void font_contracts() {
     device_width_contracts();
+    device_size_contracts();
     sfnt_contracts();
     cache_contracts();
     system_face_contracts();

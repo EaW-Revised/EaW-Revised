@@ -37,8 +37,8 @@ struct SetupMap final {
     // #3776 L3: land_setup_maps lists land maps; setup_maps lists space maps.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
     std::vector<std::string> legacy_factions{}; // WSS-19: complete authored faction order.
-    // #10946: listed from the map's header alone (a land map of setup_domain_maps). Teams, `unavailable` and the start
-    // positions are not read yet: a SetupMapResolver fills them before the map is shown selected or played.
+    // #10946: listed from the map's header alone (a land map of setup_domain_maps). Teams and `unavailable`
+    // are not read yet (provisional_land_teams shows teams meanwhile): a SetupMapResolver fills them before the map is played.
     bool pending{};
 };
 
@@ -80,6 +80,9 @@ struct SetupFaction final {
     bool neutral{};           // #7842: Is_Neutral; only the drop-down list reads it (setup_factions_for_map).
 };
 [[nodiscard]] std::vector<SetupFaction> setup_factions(const data::Catalog& catalog);
+// What a pending land entry (SetupMap::pending) shows until it is read: its header authors one start per team, and every
+// playable faction can take any of them. The read itself decides; setup_options refuses the entry until then.
+void provisional_land_teams(SetupMap& entry, std::span<const SetupFaction> factions);
 // #7842 (owner-approved deviation from the original's unfiltered WSS-13 list): the factions a skirmish setup offers
 // for one map. `factions` is setup_factions() (Is_Playable); a neutral one is dropped here, only from the list: start,
 // admission and removal still go by Is_Playable alone. A faction stays when the map can start
@@ -174,6 +177,10 @@ public:
     [[nodiscard]] const std::string& land_failure() const noexcept { return land_failure_; }
     // #10946: the listed map at `path`, decoded if it was still pending; null when the list has no such path.
     const SetupMap* resolve(std::string_view path);
+    // An entry read elsewhere (a read-ahead on another thread, handed over on the caller's): takes the pending entry's place.
+    void adopt(SetupMap entry);
+    [[nodiscard]] const std::vector<SetupMap>& maps() const noexcept { return maps_; }
+    [[nodiscard]] const std::shared_ptr<SetupMapFactsStore>& facts_store() const noexcept { return facts_; }
     // The resolver resolve() uses, for a screen that keeps its own copy of the list (empty before a load()).
     [[nodiscard]] const std::shared_ptr<SetupMapResolver>& resolver() const noexcept { return resolver_; }
     // The persistent facts store the next load() uses (nullptr: none). It is not part of what a list is keyed by: a list

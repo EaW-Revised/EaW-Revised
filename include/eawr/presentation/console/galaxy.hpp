@@ -20,7 +20,7 @@
 
 namespace eawr::presentation::console {
 
-// The commands `money spawn kill owner tech speed reveal debug_ids` (`conquer` is owner's alias).
+// The commands `money spawn kill owner tech selected speed reveal debug_ids` (`conquer` is owner's alias).
 [[nodiscard]] const std::vector<Command>& galaxy_commands();
 
 // `money` takes at most this many credits either way in one command.
@@ -34,6 +34,7 @@ struct GalaxyPlayer {
     std::int64_t tech{}; // the current tech level (`tech` with no level adds one)
     bool ai{};           // an AI plays the player (otherwise a human does)
     std::int64_t credits{-1}; // the player's whole credits now; -1 when the host cannot say
+    std::optional<std::int64_t> maximum_tech{}; // the player's own maximum tech level; empty when the host cannot say
 };
 struct GalaxyPlanet {
     sim::galactic::PlanetId id{};
@@ -45,7 +46,9 @@ struct GalaxyType {
 };
 struct GalaxyObject {
     sim::EntityId id{};
-    std::string name; // shown beside the numeric id; the id is what the console takes
+    std::string name; // shown beside the numeric id (the owner's faction); the id is what the console takes
+    std::optional<sim::galactic::PlanetId> planet{}; // the planet it orbits; none on the way between two
+    std::uint32_t members{};                         // its units; 0 when the local player does not know the count
 };
 
 // What the hosting galaxy lends. Objects must be what the local player can see (the fog-filtered snapshot).
@@ -80,7 +83,7 @@ private:
 struct GalaxyResult {
     std::string key;  // a TEXT_EAWR_CONSOLE_* key: the command's help key on success, an error key otherwise
     std::string text; // extra output (suggestions, a summary)
-    std::string listing; // `balance`: one line per player (local, nothing is sent)
+    std::string listing; // `balance`: one line per player; `selected`: one per fleet (local, nothing is sent)
     std::vector<sim::galactic::CommandPayload> commands; // galactic commands to submit, in order
     std::optional<sim::math::Fixed> speed;               // `speed`: the strategic factor (the shared speed order)
     std::optional<bool> reveal;                          // `reveal`: the draw-only reveal's new state

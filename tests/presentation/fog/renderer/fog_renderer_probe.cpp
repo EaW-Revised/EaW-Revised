@@ -213,7 +213,7 @@ void EawrFogRendererProbe::_ready() {
             upload(terrain_control_base + byte, terrain_mesh, white,
                 modern(terrain_control_program, {{"eawr_control_scale", scale}}));
             upload(unit_control_base + byte, unit_mesh, unit_texture,
-                batch_mesh_gloss({{"Diffuse", eawr::assets::Vec4f{scale, scale, scale, 1.0F}}}));
+                batch_mesh_gloss(scale));
         }
         presentation::MaterialDescription meshgloss;
         meshgloss.program = "MeshGloss.fx";

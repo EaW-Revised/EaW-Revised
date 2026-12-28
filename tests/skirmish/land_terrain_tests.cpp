@@ -1,4 +1,6 @@
+#include "eawr/skirmish/land_start.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
+#include "eawr/presentation/live/land_ground.hpp"
 #include "../support/check.hpp"
 #include "../support/env.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -66,7 +68,21 @@ assets::Map fixture() {
     }
     return map;
 }
+// R-SEL-03/05, R-DEC-09: what the start's pick reads of the map's environment records.
+void light_records() {
+    auto map = fixture();
+    expect(skirmish::land_lights(map).empty(), "a map without environment records has no lights");
+    for (const auto* name : {"Noon", "Cinematic", "cinematic"}) { map.environments.emplace_back(); map.environments.back().name = name; }
+    map.environments.emplace_back(); // no name, no fields
+    map.environments[0].fields = {field(0x13, 2), field(0x13, 3)};
+    map.environments[1].fields = {field(0x13, 0xffffffffU)};
+    map.environments[2].fields = {field(0x13, 4)};
+    map.environments[2].fields[0].bytes.resize(3);
+    const std::vector<sim::tactical::LandLight> expected{{3, false}, {0, true}, {1, false}, {1, false}};
+    expect(skirmish::land_lights(map) == expected, "the last weather wins, never below 0; a short one keeps the default; the name is exact");
+}
 void contracts() {
+    light_records();
     auto map = fixture();
     auto rectangular = fixture();
     rectangular.terrain->width = 3; rectangular.terrain->height = 2;
@@ -100,6 +116,20 @@ void contracts() {
     alternate.terrain->materials[0].fields[0] = field(0x14, 99);
     auto changed = skirmish::load_land_terrain(alternate);
     expect(changed && changed.value().identity() != terrain.identity(), "surface changes identity");
+    // LWD-24: a hole is left out of the picture only. The ground that is walked on, looked over and clicked stays as stored.
+    auto holed = map;
+    assets::RawField hole;
+    hole.id = 0x23;
+    hole.bytes.push_back(std::byte{1});
+    holed.terrain->materials[0].fields.push_back(hole);
+    const auto open = skirmish::load_land_terrain(holed, {{"custom", 0x80000004U}});
+    expect(open && open.value().identity() == terrain.identity(), "LWD-24: a hole changes nothing for movement and sight");
+    if (open) {
+        const presentation::ui::PickRay ray{{15, 5, 500}, {0, 0, -1}};
+        const auto solid_click = presentation::live::land_ground_point(terrain, ray);
+        const auto hole_click = presentation::live::land_ground_point(open.value(), ray);
+        expect(solid_click && hole_click && *solid_click == *hole_click, "LWD-24: a click over a hole meets the stored ground");
+    }
     alternate = map; alternate.raw_passability[0] = std::byte{2};
     changed = skirmish::load_land_terrain(alternate);
     auto plain = skirmish::load_land_terrain(map);

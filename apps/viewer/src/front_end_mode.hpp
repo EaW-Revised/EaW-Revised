@@ -107,6 +107,9 @@ public:
     // The host's input and window focus, for the attract's idle clock (MAT-06).
     void input(const godot::Ref<godot::InputEvent>& event);
     [[nodiscard]] bool startup_playing() const;
+    // The demo battle behind the menus is wanted and still loads (false once it shows, is held or could not start): work
+    // that can wait leaves the processors to it.
+    [[nodiscard]] bool backdrop_loading() const;
     void window_activated();
 
 private:

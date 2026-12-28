@@ -12,6 +12,10 @@ foreach(stack stock raw remake bfc)
     set_tests_properties(galactic_build_list_check_${stack} PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 SKIP_RETURN_CODE 77
         RUN_SERIAL TRUE ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")
 endforeach()
+# Legacy #11338: a building whose planets are spread over several Required_Planets tags (Workshop 3654918254).
+eawr_add_game_data_test(NAME galactic_build_list_required_planets COMMAND galactic_build_list_check_tests required-planets)
+set_tests_properties(galactic_build_list_required_planets PROPERTIES LABELS "game-data;mod-data" TIMEOUT 1800 SKIP_RETURN_CODE 77
+    ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")
 eawr_add_game_data_test(NAME galactic_base_power_remake_chain COMMAND galactic_build_list_check_tests base-power)
 set_tests_properties(galactic_base_power_remake_chain PROPERTIES LABELS "game-data;mod-data" TIMEOUT 1800 SKIP_RETURN_CODE 77
     ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")

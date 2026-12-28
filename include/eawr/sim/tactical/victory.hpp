@@ -29,12 +29,15 @@ enum class VictoryCondition : std::uint8_t {
     enemy_base_components_destroyed = 7, // LC-70
     enemy_hq_destroyed = 8, // LC-71
     control_point_domination = 9, // LC-71
-    story_forced = 10, // WST-45/WGS-130: a story plot's VICTORY reward; never a lobby selection
+    // WST-45/WGS-130: a story plot's VICTORY reward, or a super weapon's leader kill (TSW-17); never a lobby selection
+    story_forced = 10,
 };
 
 // The retail pending-victory countdown (VT-11): the battle ends 210 frames (7 s) after the
 // destruction that decided it.
 inline constexpr std::uint32_t victory_countdown_frames = 210;
+// TSW-17: the countdown of the victory a super weapon's leader kill installs.
+inline constexpr std::uint32_t obliteration_victory_frames = 30;
 
 // Content of the session's skirmish, like the sensor and durability tables: neither replay data
 // nor state. All lists are strictly ascending.

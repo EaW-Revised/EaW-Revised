@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <string>
 #include <utility>
@@ -106,6 +107,10 @@ core::Result<void> validate_combat(const CombatTable& table) {
         || std::adjacent_find(table.pad_neutral_factions.begin(), table.pad_neutral_factions.end())
             != table.pad_neutral_factions.end()) {
         return invalid("neutral capture factions must be strictly ascending");
+    }
+    if (std::adjacent_find(table.land_scattering_factions.begin(), table.land_scattering_factions.end(), std::greater_equal<>{})
+            != table.land_scattering_factions.end()) {
+        return invalid("factions that scatter from crushers must be strictly ascending");
     }
     const auto distance_ok = [](const math::Fixed value) {
         return value.raw() >= 0 && value.raw() <= max_combat_distance * one_raw;
@@ -232,6 +237,18 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 || !std::all_of(weapon.muzzle_axes.begin(), weapon.muzzle_axes.end(), launch_axis_ok)) {
                 return invalid(name + "invalid muzzle bones of weapon " + std::to_string(weapon.hardpoint));
             }
+            if (weapon.deployed) {
+                const auto& bones = *weapon.deployed;
+                if (weapon.hardpoint != object_weapon || bones.muzzles.size() != weapon.muzzles.size()
+                    || bones.object_turret.has_value() != weapon.object_turret.has_value()
+                    || (!bones.muzzle_axes.empty() && bones.muzzle_axes.size() != bones.muzzles.size())
+                    || !std::all_of(bones.muzzles.begin(), bones.muzzles.end(), point_in_bounds)
+                    || !std::all_of(bones.muzzle_axes.begin(), bones.muzzle_axes.end(), launch_axis_ok)
+                    || (bones.object_turret && (!point_in_bounds(bones.object_turret->pivot) || !axes_ok(bones.object_turret->axes)
+                        || (bones.object_turret->barrel && (!point_in_bounds(bones.object_turret->barrel_pivot)
+                            || !axes_ok(bones.object_turret->barrel_axes))))))
+                    return invalid(name + "invalid muzzle bones of deployed weapon " + std::to_string(weapon.hardpoint));
+            }
             if (weapon.object_turret) {
                 const auto& turret = *weapon.object_turret;
                 if (!weapon.object_turret_required || weapon.hardpoint != object_weapon
@@ -276,7 +293,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 if (shot.flight) {
                     if (const auto reason = flight_profile_error(*shot.flight); !reason.empty())
                         return invalid(name + "projectile of " + weapon_name + ": " + std::string(reason));
-                    if (shot.homing && shot.flight->kind == FlightKind::rocket)
+                    if (shot.homing && is_rocket(shot.flight->kind))
                         return invalid(name + "projectile of " + weapon_name + ": ROCKET cannot use homing guidance");
                 }
                 const auto damage_ok = shot.damage.raw() >= 0 && shot.damage.raw() <= max_hit_damage * one_raw;
@@ -287,7 +304,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 const auto inaccuracy_ok = std::all_of(shot.inaccuracy.begin(), shot.inaccuracy.end(),
                     [&](const InaccuracyRow& row) { return distance_ok(row.distance); });
                 if (shot.damage_delay.raw() > 3600 * one_raw || shot.appearance_delay_frames > 108000 || !damage_ok || !blast_ok || shot.speed.raw() <= 0 || !distance_ok(shot.speed) || !range_ok(shot.max_travel)
-                    || !cone_ok(shot.turn_rate)
+                    || !within_distance(shot.acceleration, max_combat_distance) || !cone_ok(shot.turn_rate)
                     || !inaccuracy_ok || (shot.ion_stun && !valid_ion_stun(*shot.ion_stun))) {
                     return invalid(name + "invalid projectile of " + weapon_name);
                 }

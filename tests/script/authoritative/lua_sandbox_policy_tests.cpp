@@ -172,6 +172,56 @@ void print_policy() {
     }
 }
 
+// What a binding reports is a log line: past the per-service bound lines are dropped, and the script keeps running and keeps
+// what it did. The first line of each code always arrives.
+void reported_lines_policy() {
+    auth::SessionConfig small = default_config();
+    small.quotas.staged_diagnostics = 8;
+    const auto run = [&](const eawr::sim::PartitionExecutor& executor, const std::string& body) {
+        Session session = make_session({{"Main.lua", "function Run() " + body + " end"}}, small);
+        expect(session.scheduler->register_binding("Warn", [](auth::BindingContext& context, const auth::ValueList& arguments) {
+            context.report(arguments.empty() ? auth::codes::script_warning : auth::codes::unsupported_api, "a warning");
+            return eawr::core::Result<auth::ValueList>::success({});
+        }).has_value(), "register the warning binding");
+        expect(session.scheduler->create_instance(1, "Main.lua").has_value(), "reported lines: create");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0};
+        event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call;
+        event.name = "Run";
+        expect(session.scheduler->submit_event(std::move(event)).has_value(), "reported lines: post");
+        auto report = session.scheduler->service(executor);
+        expect(report.has_value(), "reported lines: service");
+        std::vector<std::string> commands, lines;
+        std::vector<std::uint64_t> removed;
+        if (report) {
+            for (const auto& command : report.value().commands) commands.push_back(text(command));
+            for (const auto& row : report.value().diagnostics) lines.push_back(row.code + " " + row.message);
+            removed.assign(report.value().removed_instances.begin(), report.value().removed_instances.end());
+        }
+        return std::tuple{commands, lines, removed};
+    };
+    const std::string warning = std::string(auth::codes::script_warning) + " a warning";
+    const std::string dropped = std::string(auth::codes::script_warning) + " diagnostics beyond 8 were dropped this service";
+    for (const std::size_t workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto [exact_commands, exact, exact_removed] = run(executor, "for i = 1, 8 do Warn() end Test_Report('after')");
+        expect(exact == std::vector<std::string>(8, warning) && exact_commands.size() == 1 && exact_removed.empty(),
+               "a service at the bound reports every line\n" + joined(exact));
+        const auto [commands, lines, removed] =
+            run(executor, "Test_Report('before') for i = 1, 5000 do Warn() end Warn(1) Warn(1) Test_Report('after')");
+        std::vector<std::string> wanted(8, warning);
+        wanted.push_back(dropped);
+        wanted.push_back(std::string(auth::codes::unsupported_api) + " a warning");
+        expect(lines == wanted, "past the bound: one line about it and the first of a new code\n" + joined(lines));
+        expect(commands.size() == 2 && removed.empty(), "a script that warns past the bound runs on and keeps its work\n" + joined(commands));
+    }
+    // The lines still cost budget, so a loop that only warns ends.
+    const auto [commands, lines, removed] = run(eawr::sim::InlineExecutor{}, "while true do Warn() end");
+    expect(removed == std::vector<std::uint64_t>{1} && any_contains(lines, std::string(auth::codes::instruction_budget)),
+           "an endless warning loop ends at the instruction budget\n" + joined(lines));
+}
+
 // A valid chunk of 2 * 2^doublings bytes (one long comment), built by doubling so the script itself costs a few dozen steps.
 std::string doubled_source(int doublings) {
     return "function Compile() local s = '--' for i = 1, " + std::to_string(doublings) +
@@ -296,6 +346,7 @@ void policy_equality() {
 } // namespace
 
 void run_policy() {
+    reported_lines_policy();
     gcinfo_and_collectgarbage();
     print_policy();
     loadstring_policy();

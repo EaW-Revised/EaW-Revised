@@ -157,9 +157,17 @@ void resolution() {
     expect(resolve_reference(std::string("W_TempGrnd02.tga"), ReferenceKind::texture,
                              probe_over({"data/art/textures/w_tempgrnd02.dds"})) == ReferenceStatus::resolved,
            "an authored .tga name resolves to the shipped .dds through its stem");
-    expect(resolve_reference(std::string("my.odd.name"), ReferenceKind::model,
-                             probe_over({"data/art/models/my.odd.name.alo"})) == ReferenceStatus::resolved,
-           "an unknown suffix is never truncated away");
+    expect(resolve_reference(std::string("sky.jpg"), ReferenceKind::texture,
+                             probe_over({"data/art/textures/sky.dds"})) == ReferenceStatus::resolved,
+           "ANR-C1: an authored .jpg name resolves to the shipped .dds");
+    expect(resolve_reference(std::string("ship.x"), ReferenceKind::model,
+                             probe_over({"data/art/models/ship.alo"})) == ReferenceStatus::resolved,
+           "ANR-C9: a model name with another extension resolves to the shipped .alo");
+    expect(resolve_reference(std::string("my.odd.name.alo"), ReferenceKind::model,
+                             probe_over({"data/art/models/my.odd.name.alo"})) == ReferenceStatus::resolved
+               && resolve_reference(std::string("my.odd.name"), ReferenceKind::model,
+                             probe_over({"data/art/models/my.odd.name.alo"})) == ReferenceStatus::unresolved,
+           "ANR-02: a dotted model name resolves as written; the retry cuts at the first dot");
     expect(resolve_reference(std::string("absent_asset"), ReferenceKind::model, present) == ReferenceStatus::unresolved,
            "a declared-but-missing reference stays unresolved");
     expect(resolve_reference(std::string("fixture_prop"), ReferenceKind::model, {}) == ReferenceStatus::unresolved,

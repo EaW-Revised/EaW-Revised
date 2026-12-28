@@ -77,7 +77,7 @@ struct DesyncReport {
     std::string channel{"world/script"};
     std::uint64_t encoding_tick{};
     DiagnosticBundle bundle;
-    std::string bundle_location;
+    std::string bundle_location; // the last saved bundle; with bundle_error set, an earlier build of it
     std::optional<core::Diagnostic> bundle_error;
     std::vector<AgreedDeparture> departures;
     std::vector<DepartedDivergence> departed_divergences;
@@ -127,6 +127,9 @@ public:
     [[nodiscard]] core::Result<void> record(std::uint64_t completed_tick, std::string_view state_hash,
         std::span<const std::uint8_t> canonical_encoding = {},
         std::span<const std::uint8_t> canonical_inputs = {}, bool match_end = false) override;
+    [[nodiscard]] core::Result<void> record_owned(std::uint64_t completed_tick, std::string_view state_hash,
+        std::vector<std::uint8_t> canonical_encoding, std::span<const std::uint8_t> canonical_inputs,
+        bool match_end = false) override;
     // Flush the last partial window when a match ends after an already recorded tick.
     // full_state_hash (when given) replaces the last row's hash, which a world-only adapter left cheap.
     [[nodiscard]] core::Result<void> finish(std::span<const std::uint8_t> canonical_encoding = {},
@@ -139,6 +142,7 @@ public:
         std::span<const PeerIndex> inactive) override;
     std::optional<std::uint64_t> reconnect_floor_;
     [[nodiscard]] std::vector<PeerIndex> waiting_for_peers() const override;
+    [[nodiscard]] std::vector<PeerIndex> false_match_ends() const override;
     [[nodiscard]] core::Result<void> receive(std::uint32_t from, std::span<const std::uint8_t> frame);
     [[nodiscard]] core::Result<void> receive(const Received& received) override { return receive(received.from, received.frame); }
     [[nodiscard]] bool may_step() const noexcept override { return can_step(); }
@@ -162,6 +166,8 @@ public:
     }
     [[nodiscard]] bool waiting() const noexcept { return waiting_ || (inflight_ && completed_ >= deadline_); }
     [[nodiscard]] bool setup_agreed() const noexcept { return setup_agreed_; }
+    // #11593: the completed tick at which every peer stops while `peer` sends no further hash. A diagnosed freeze is not included.
+    [[nodiscard]] std::uint64_t hold_tick_without(PeerIndex peer) const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> peer_confirmed_tick() const noexcept {
         if (!previous_ || frozen_ || failed_ || previous_->summaries.empty()
             || previous_->summaries.size() + 1 != active_peers_.size()) return {};
@@ -216,7 +222,12 @@ private:
     // A faster peer can enter the next window while a different ordered stream
     // still holds our current agreement. At most one summary and one detail frame
     // per sender can get ahead: all-peer exchange gating bounds this queue.
-    std::map<std::uint32_t, std::deque<std::vector<std::uint8_t>>> future_frames_;
+    std::map<std::uint32_t, Summary> future_summaries_;
+    std::map<std::uint32_t, std::vector<Row>> future_rows_;
+    // A normal victory ends the match at a tick no peer knows in advance. A peer that gets there first announces its end
+    // before this one can check it, so that vote waits here, one per sender, until this peer ends too.
+    std::map<std::uint32_t, Summary> early_ends_;
+    std::map<std::uint32_t, std::vector<Row>> early_end_rows_;
     std::optional<DesyncReport> report_;
     std::optional<DesyncReport> recovered_report_;
     std::vector<bool> active_peers_;
@@ -228,16 +239,18 @@ private:
     std::map<std::uint32_t, std::map<std::uint64_t, std::vector<std::uint8_t>>> remote_inputs_;
     std::set<std::uint32_t> evidence_received_;
     bool evidence_sent_{};
-    std::string evidence_notes_; // what this peer could not ship, listed in the bundle
+    // What this peer could not ship, and the first few evidence messages per peer that came without their rows.
+    std::string evidence_notes_;
+    std::map<std::uint32_t, std::uint64_t> stale_evidence_; // per peer, how many came without their rows
     std::optional<std::vector<std::uint8_t>> journal_cache_; // one materialisation per incident
 
-    [[nodiscard]] core::Result<void> exchange(bool end, std::span<const std::uint8_t> encoding);
+    [[nodiscard]] core::Result<void> exchange(bool end, std::vector<std::uint8_t> encoding);
     [[nodiscard]] core::Result<void> evaluate();
     [[nodiscard]] core::Result<void> evaluate_inflight();
     [[nodiscard]] core::Result<void> broadcast(std::span<const std::uint8_t> frame);
     [[nodiscard]] core::Result<void> fail(std::string message);
     [[nodiscard]] std::size_t active_remote_count() const noexcept;
-    void keep_encoding(std::uint64_t tick, std::span<const std::uint8_t> bytes);
+    void keep_encoding(std::uint64_t tick, std::vector<std::uint8_t> bytes);
     void diagnose(const std::vector<Row>& rows, const std::map<std::uint32_t, std::vector<Row>>& remote, bool active = true);
     [[nodiscard]] core::Result<void> evaluate_previous();
     void build_bundle();

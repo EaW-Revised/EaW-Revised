@@ -468,11 +468,18 @@ void lua_plot_commands() {
     auto rows = e.take_triggered();
     expect(names(rows) == Names{"PAY"} && rows[0].reward_params[0] == std::vector<std::string>{"750"}
         && rows[0].dialog_text == std::vector<std::string>{"text:TEXT_X", "int:3"}, "the edited reward and dialog text are used");
+    // WST-68: the lines stay live after the event has fired: a goal shows what the script wrote last.
+    const auto lines_revision = e.extra_text_revision();
+    take(e.apply(command(Op::clear_dialog_text, "pay")));
+    expect(e.extra_texts().empty(), "cleared lines are gone");
+    take(e.apply(command(Op::add_dialog_text, "pay", 0, {"line:TEXT_Y", "int:4"})));
+    expect(e.extra_texts() == std::vector<st::ExtraText>{{"Intervention.xml", "PAY", {"line:TEXT_Y", "int:4"}}}
+        && e.extra_text_revision() == lines_revision + 2, "a script's later lines replace them although the event fired before");
     // Checkpoint: the state with edits restores into a fresh engine to the same digest and behaviour.
     const auto saved = e.state();
     auto again = build();
     take(again.restore(saved));
-    expect(again.digest() == e.digest() && again.state().edits == saved.edits, "edits round-trip through the saved state");
+    expect(again.digest() == e.digest() && again.state().edits == saved.edits && again.extra_texts() == e.extra_texts(), "edits round-trip through the saved state");
     take(again.apply(command(Op::reset)));
     take(again.apply(command(Op::suspend)));
     expect(!again.active("Intervention.xml", "PAY") && again.state().subplots[0].active == false, "suspend");
@@ -778,7 +785,7 @@ void loader(const std::filesystem::path& root) {
     expect(take(st::Engine::create({}, plots.plots, plots.subplots)).diagnostics().size() == 2, "loaded plots build an engine; the two unknown prerequisites are reported");
 
     // #10174: an event the engine never fires leaves one load note; an unknown reward on a running event leaves none.
-    write(data / "xml" / "never.xml", "<Story><Event Name=\"Hoard\"><Event_Type>STORY_ACCUMULATE</Event_Type>"
+    write(data / "xml" / "never.xml", "<Story><Event Name=\"Hoard\"><Event_Type>STORY_ZOOM_INTO_PLANET</Event_Type>"
         "<Reward_Type>NO_SUCH_REWARD</Reward_Type></Event>"
         "<Event Name=\"Ground\"><Event_Type>STORY_LAND_TACTICAL</Event_Type></Event>"
         "<Event Name=\"Runs\"><Event_Type>STORY_ELAPSED</Event_Type><Reward_Type>NO_SUCH_REWARD</Reward_Type></Event></Story>");
@@ -788,7 +795,7 @@ void loader(const std::filesystem::path& root) {
     take(cpn::load_story_plot(remounted, 1, "never-plots.xml", never));
     const auto never_engine = take(st::Engine::create({}, never.plots, never.subplots));
     const auto notes = cpn::story_load_notes(remounted, never_engine.unavailable());
-    expect(notes.size() == 2 && notes[0].object == "HOARD" && notes[0].authored_value == "STORY_ACCUMULATE"
+    expect(notes.size() == 2 && notes[0].object == "HOARD" && notes[0].authored_value == "STORY_ZOOM_INTO_PLANET"
         && notes[1].object == "GROUND" && notes[1].authored_value == "STORY_LAND_TACTICAL",
         "one note per event that never fires, in table order");
     for (const auto& note : notes)
@@ -1213,9 +1220,9 @@ void loss_events() {
         counting("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}, {"FILTER_ENEMY_ONLY"}}),
         counting("EMPTYLIST", "STORY_DESTROY", {{}, {}, {"1"}}),
     })}, config);
-    for (const auto& row : e.unavailable()) expect(row.event == "BASE" && row.reason.find("no starbase-loss notice") != std::string::npos,
-        "only the starbase loss lacks an emitter: battle losses are announced");
-    expect(e.unavailable().size() == 1, "the starbase-loss event is listed until the session emits the notice");
+    expect(e.unavailable().empty(), "every loss event is announced");
+    const auto ground = engine({sub("S.xml", 1, {counting("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"GROUND"}})})}, config);
+    expect(ground.unavailable().size() == 1 && ground.unavailable()[0].event == "BASE", "a ground base's loss is not announced: the event is listed");
     take(e.notify(std::nullopt, loss(st::Loss::destroy, "type_one", "Anywhere", 2)));
     expect(!e.triggered("S.xml", "TWO") && e.state().counters.size() == 1 && e.state().counters[0].values == (std::vector<std::int64_t>{1, 1}),
         "WST-34 the type matches case-insensitively and its own count (2) runs down");
@@ -1229,6 +1236,116 @@ void loss_events() {
     expect(!e.triggered("S.xml", "BASE"), "a ground base is not a space base");
     take(e.notify(std::nullopt, loss(st::Loss::destroy_base, "", "Alpha", 2, st::BaseKind::space)));
     expect(e.triggered("S.xml", "BASE") && e.state().counters.empty(), "WST-34 the enemy space base at Alpha fires, and no counter outlives a fired event");
+}
+
+// WST-33: STORY_ACCUMULATE compares the owning player's whole balance under the flag comparisons (WST-27).
+void accumulate_events() {
+    const auto credits = [](const std::int64_t balance) { st::EconomyNotice n; n.kind = st::Economy::credits; n.value = balance; return n; };
+    auto e = engine({sub("S.xml", 1, {
+        counting("OVER", "STORY_ACCUMULATE", {{"1000"}}), counting("LEAST", "STORY_ACCUMULATE", {{"1000"}, {"GREATER_THAN_EQUAL_TO"}}),
+        counting("UNDER", "STORY_ACCUMULATE", {{"100"}, {"LESS_THAN"}}), counting("NEVER", "STORY_ACCUMULATE", {{"100"}, {"NOT_EQUAL_TO"}}),
+    }), sub("P2.xml", 2, {counting("OTHER", "STORY_ACCUMULATE", {{"10"}})})});
+    expect(e.unavailable().empty(), "credit changes are announced");
+    take(e.notify(1, credits(999)));
+    expect(e.take_triggered().empty(), "no comparison is true yet");
+    take(e.notify(1, credits(1000)));
+    expect(names(e.take_triggered()) == Names{"LEAST"}, "a missing comparison is greater-than");
+    take(e.notify(1, credits(1001)));
+    expect(names(e.take_triggered()) == Names{"OVER"}, "the balance is compared, nothing is added up");
+    take(e.notify(1, credits(99)));
+    expect(names(e.take_triggered()) == Names{"UNDER"} && !e.triggered("P2.xml", "OTHER"), "spending counts too; only the owning player's plots hear it");
+}
+
+// WST-33/34 in a session: the credit change and the starbase loss of a reward reach the plots inside that reward (WST-20), so the
+// armed events hear them and those the reward's own event wakes do not, on any worker count.
+st::EventDef after(std::string prerequisite, st::EventDef event) {
+    event.prereqs = {{std::move(prerequisite)}}; return event;
+}
+void credit_and_base_loss_in_the_session() {
+    auto setup = session_setup();
+    setup.players.push_back({3, 3, 0}); // political control needs a neutral player
+    setup.player_economy->players.push_back({3, {}, Fixed::from_raw(10000 * Fixed::scale), 0, 5});
+    setup.fiscal->players.push_back({3, true, Fixed::from_raw(Fixed::scale)});
+    setup.production->players.push_back({3, false, true, false, {}, {}, {}, {}, {}, {}});
+    setup.control.emplace(); auto& control = *setup.control;
+    control.change_seconds = Fixed::from_raw(7 * Fixed::scale); control.max_ground_forces = 10;
+    for (const auto& player : setup.players) control.players.push_back({player.player_id, player.player_id == 3, player.player_id != 3, player.faction_id});
+    for (const auto& a : setup.players) for (const auto& b : setup.players) control.relations.push_back({a.player_id, b.player_id, a.player_id == b.player_id});
+    control.types = {{1000, 0, false, false}};
+    for (const auto& planet : setup.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 100; row.retains_residual = true;
+        if (planet.owner == 2) row.starbase = {2, 3};
+        control.planets.push_back(row);
+    }
+    for (const auto& route : setup.routes) control.routes.push_back({route.id, Fixed::from_raw(Fixed::scale)});
+    setup.player_economy->players[1].credits = Fixed::from_raw(5000 * Fixed::scale); // two planets hold them, one does not
+    const auto theirs = std::find_if(setup.planets.begin(), setup.planets.end(), [](const auto& row) { return row.owner == 2; });
+    expect(theirs != setup.planets.end(), "the second player owns a planet");
+    if (theirs == setup.planets.end()) return;
+    for (std::size_t i = 0; i < setup.planets.size(); ++i)
+        if (setup.planets[i].owner == 2) { setup.production->planets[i].space_level = 3; setup.production->planets[i].starbase_owner = 2; }
+    const auto plots = [] {
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {make("A", "STORY_ELAPSED", {"1"}), trig("PAY", {{"A"}}, "CREDITS", {"100"}),
+                counting("RICH", "STORY_ACCUMULATE", {{"300"}}), after("PAY", counting("LATE_RICH", "STORY_ACCUMULATE", {{"300"}})), counting("POOR", "STORY_ACCUMULATE", {{"300"}, {"LESS_THAN"}}),
+                make("B", "STORY_ELAPSED", {"2"}), trig("TAKE", {{"B"}}, "PLANET_FACTION", {"Alpha"}),
+                counting("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}),
+                after("TAKE", counting("LATE_BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}})), counting("ELSEWHERE", "STORY_DESTROY_BASE", {{"Beta"}})}),
+            sub("P2.xml", 2, {counting("QUIET", "STORY_ACCUMULATE", {{"250"}}), counting("CUT", "STORY_ACCUMULATE", {{"5000"}, {"LESS_THAN"}})})};
+    };
+    const auto pay = [](gc::GalacticSession& world) {
+        return world.add_credits(1, Fixed::from_raw(100 * Fixed::scale), Fixed::from_raw(Fixed::scale)); };
+    // The two rewards with a journal entry each, as the real reward owner writes them (story_rewards_live.cpp).
+    const auto bind = [&](eawr::campaign::GameSession& game) {
+        game.set_story_identities({{theirs->id, "Alpha"}}, {}, {}, {});
+        take(game.install_story({}, {{1, "s.xml"}, {2, "p2.xml"}}, plots()));
+        game.set_story_rewards([&](gc::GalacticSession& world, const st::Triggered& record, const eawr::sim::PartitionExecutor&) {
+            const std::uint8_t op = record.event == "PAY" ? 1 : record.event == "TAKE" ? 2 : 0;
+            if (op) take(world.append_native_effect(gc::NativeEffectKind::story_reward, {op}));
+            if (op == 1) take(pay(world));
+            if (op == 2) expect(take(world.set_planet_faction(theirs->id, 1)), "the planet changes hands");
+            return eawr::core::Result<eawr::campaign::GameSession::StoryRewardOutcome>::success({true, {}});
+        });
+        take(game.configure_native_replay_owners([&](gc::GalacticSession& owner) {
+            owner.set_native_effect_replayer(gc::NativeEffectKind::story_reward,
+                [&](gc::GalacticSession& world, const gc::NativeEffect& effect, const eawr::sim::PartitionExecutor&) {
+                    if (effect.payload.front() == 1) take(pay(world)); else take(world.set_planet_faction(theirs->id, 1));
+                    return eawr::core::Result<void>::success();
+                });
+            return eawr::core::Result<void>::success();
+        }));
+    };
+    std::vector<std::string> digests;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(eawr::campaign::GameSession::create(setup));
+        bind(game);
+        std::vector<Names> steps; std::vector<std::string> told, hashes;
+        for (int i = 0; i < 60; ++i) { // the last step takes the planet: a recording may end there
+            const auto tick = take(game.step(executor));
+            if (!tick.story_triggers.empty()) steps.push_back(names(tick.story_triggers));
+            std::string row; for (const auto& name : names(tick.story_triggers)) row += name + ' ';
+            told.push_back(std::move(row)); hashes.push_back(game.state_sha256());
+        }
+        expect(steps == (std::vector<Names>{{"RICH", "PAY"}, {"BASE", "TAKE"}}),
+            "WST-20/33/34 the payment and the lost starbase each trigger the armed event inside their reward, and nothing else fires");
+        expect(!game.story_engine()->triggered("S.xml", "LATE_RICH") && !game.story_engine()->triggered("S.xml", "LATE_BASE"),
+            "WST-20 an event the reward's own event wakes hears neither");
+        if (steps.size() != 2) for (std::size_t i = 0; i < told.size(); ++i) if (!told[i].empty()) std::cerr << "step " << i << ": " << told[i] << '\n';
+        expect(game.galaxy().snapshot()->player_economy()->players[1].credits == Fixed::from_raw(2500 * Fixed::scale),
+            "WGEP-126: the lost planet lowered the cap and cut the balance, which told no plot");
+        auto copy = take(eawr::campaign::GameSession::from_replay(game.record()));
+        bind(copy);
+        bool same = true;
+        for (std::size_t i = 0; i < told.size() && same; ++i) {
+            const auto tick = take(copy.step(executor));
+            std::string row; for (const auto& name : names(tick.story_triggers)) row += name + ' ';
+            same = row == told[i] && copy.state_sha256() == hashes[i];
+            if (!same) std::cerr << "replay step " << i << ": '" << row << "' for '" << told[i] << "'\n";
+        }
+        expect(same, "a replay tells the plots the same in the same order, with the same hash after every step");
+        digests.push_back(game.state_sha256());
+    }
+    for (const auto& digest : digests) expect(digest == digests.front(), "1/2/4/8 workers keep equal digests");
 }
 
 void counters_save_and_digest() {
@@ -1534,6 +1651,12 @@ void speech_in_the_session() {
         && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_land_mission_begin, begin_bytes) == std::optional(begin)
         && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_land_mission_begin, std::vector<std::uint8_t>(8)),
         "WST-123: StoryLandMissionBegin is a session command carrying the mission's request; request zero is malformed");
+    const gc::CommandPayload movie_done = gc::StoryMovieDone{9};
+    const auto movie_bytes = gc::encode_payload(movie_done);
+    expect(gc::layer_of(movie_done) == gc::CommandLayer::session && gc::opcode_of(movie_done) == 71 && movie_bytes.size() == 8
+        && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_movie_done, movie_bytes) == std::optional(movie_done)
+        && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_movie_done, std::vector<std::uint8_t>(8)),
+        "WST-73: StoryMovieDone is a session command carrying the movie's number; number zero is malformed");
     const auto setup = session_setup();
     const auto ids = cp::game_identities(setup);
     const std::vector<st::PlotRecord> records{{1, "p1.xml"}};
@@ -1623,8 +1746,8 @@ void travel_events() {
     auto e = engine({sub("S.xml", 1, {
         counting("ANY", "STORY_ENTER", {}),
         counting("HERE", "STORY_ENTER", {{"alpha"}}),
-        counting("MINE", "STORY_ENTER", {{}, {"FILTER_FRIENDLY_ONLY"}}),
-        counting("FOES", "STORY_ENTER", {{}, {"FILTER_ENEMY_ONLY"}}),
+        counting("MINE", "STORY_ENTER", {{"alpha", "zeta"}, {"FILTER_FRIENDLY_ONLY"}}),
+        counting("FOES", "STORY_ENTER", {{"alpha", "zeta"}, {"FILTER_ENEMY_ONLY"}}),
         counting("NEEDS", "STORY_ENTER", {{"beta"}, {}, {"Type_One", "Type_Two"}}),
         counting("ONLY", "STORY_ENTER", {{"gamma"}, {}, {"Type_One"}, {}, {}, {"1"}}),
         counting("SNEAK", "STORY_ENTER", {{"delta"}, {}, {}, {}, {"1"}}),
@@ -1666,6 +1789,69 @@ void travel_events() {
     expect(names(e.take_triggered()) == (Names{"NEEDS", "ONLY", "SNEAK", "NOSNEAK", "BOUNCE_SNEAK", "BOUNCE"}), "every fired event left one record, in order");
     take(e.notify(std::nullopt, arrival(st::Travel::deploy_hero, "Alpha", 1, {"Type_One"}, 1)));
     expect(e.take_triggered().empty(), "hero deployment waits for a later batch");
+}
+
+// WST-31 (#12407): without a planet list the shared test reads only stealth. The owner filter, the required types, the orbit list,
+// the exclusive flag and the raid flag are not read, so none of them can keep the event from firing or be reported as missing data.
+void planetless_travel_events() {
+    st::Config config;
+    config.relations[{1, 2}] = st::Config::Relation::enemy;
+    struct Case { const char* type; st::Travel kind; };
+    for (const auto& row : {Case{"STORY_ENTER", st::Travel::enter}, Case{"STORY_LAND_ON", st::Travel::land},
+             Case{"STORY_FLEET_BOUNCED", st::Travel::fleet_bounced}, Case{"STORY_INVASION_BOUNCED", st::Travel::invasion_bounced}}) {
+        const auto* const type = row.type;
+        const auto kind = row.kind;
+        const auto plots = [&] {
+            return std::vector<st::SubPlotDef>{sub("S.xml", 1, {
+                counting("FILTER", type, {{}, {"FILTER_FRIENDLY_ONLY"}}),
+                counting("TYPES", type, {{}, {}, {"Type_Two"}}),
+                counting("ORBIT", type, {{}, {}, {}, {"Type_Two"}}),
+                counting("EXCLUSIVE", type, {{}, {}, {"Type_One"}, {}, {}, {"1"}}),
+                counting("RAID", type, {{}, {}, {}, {}, {}, {}, {"1"}}),
+                counting("SPY", type, {{}, {}, {"Type_Two"}, {}, {"1"}}), // a mod's scouting event: a unit, stealth allowed
+                counting("LISTED", type, {{"alpha"}, {}, {"Type_Two"}, {}, {"1"}}),
+            })};
+        };
+        const auto fired = [](const st::Engine& e) {
+            std::string out;
+            for (const auto* name : {"FILTER", "TYPES", "ORBIT", "EXCLUSIVE", "RAID", "SPY", "LISTED"})
+                if (e.triggered("S.xml", name)) out += std::string(name) + ";";
+            return out;
+        };
+        auto e = engine(plots(), config);
+        take(e.notify(std::nullopt, arrival(kind, "Alpha", 2, {"Type_One"}, 2, true)));
+        expect(fired(e) == "SPY;", std::string(type) + ": a stealth fleet fires only the planet-less event that allows stealth");
+        take(e.notify(std::nullopt, arrival(kind, "Alpha", 2, {"Type_One"}, 2)));
+        if (fired(e) != "FILTER;TYPES;ORBIT;EXCLUSIVE;RAID;SPY;") std::cerr << type << ": " << fired(e) << '\n';
+        expect(fired(e) == "FILTER;TYPES;ORBIT;EXCLUSIVE;RAID;SPY;" && e.diagnostics().empty(),
+            std::string(type) + ": any other fleet fires every planet-less event, whatever its other parameters say");
+        auto empty = engine(plots(), config);
+        take(empty.notify(std::nullopt, arrival(kind, "Zeta", 2, {})));
+        expect(fired(empty) == "FILTER;TYPES;ORBIT;EXCLUSIVE;RAID;SPY;", std::string(type) + ": an empty fleet is not stealthy");
+    }
+}
+
+// WST-31: STORY_PLANET_DESTROYED tests the planet list only. The notice carries no fleet, so the fleet parameters it shares
+// with STORY_ENTER keep no event from firing.
+void planet_destroyed_events() {
+    auto e = engine({sub("S.xml", 1, {
+        counting("ANY", "STORY_PLANET_DESTROYED", {}),
+        counting("HERE", "STORY_PLANET_DESTROYED", {{"beta", "alpha"}}),
+        counting("ELSEWHERE", "STORY_PLANET_DESTROYED", {{"gamma"}}),
+        counting("FLEET", "STORY_PLANET_DESTROYED", {{"alpha"}, {"FILTER_FRIENDLY_ONLY"}, {"Type_One"}, {"Type_Two"}, {}, {"1"}, {"1"}}),
+        counting("ARRIVAL", "STORY_ENTER", {}),
+    }), sub("T.xml", 2, {counting("OTHER_SIDE", "STORY_PLANET_DESTROYED", {{"Alpha"}})})});
+    expect(e.unavailable().empty(), "WST-31: the destroyed-planet event has an evaluator and an emitter");
+    st::TravelNotice notice; notice.kind = st::Travel::planet_destroyed; notice.planet = "Alpha";
+    take(e.notify(std::nullopt, notice));
+    expect(e.triggered("S.xml", "ANY") && e.triggered("S.xml", "HERE") && !e.triggered("S.xml", "ELSEWHERE"),
+        "WST-31 an empty planet list takes any destroyed planet, a named one only its planets, case-insensitive");
+    expect(e.triggered("T.xml", "OTHER_SIDE"), "the notice names no player, so every side's plot hears it");
+    expect(e.triggered("S.xml", "FLEET") && e.diagnostics().empty(), "the fleet parameters are not tested");
+    expect(!e.triggered("S.xml", "ARRIVAL"), "a destroyed planet is no arrival");
+    expect(e.take_triggered().size() == 4, "each event fires once");
+    take(e.notify(std::nullopt, notice));
+    expect(e.take_triggered().empty(), "and stays fired");
 }
 
 // WST-35: STORY_DEFEAT_HERO counts the defeat of a listed hero type; the owner filter is relative to the plot's owner.
@@ -1888,13 +2074,84 @@ void hero_respawn_after_auto_resolve() {
     }
 }
 
-// WST-31: STORY_MOVE is sent once per named hero in an arriving fleet; hero list and planet list both match.
+// WST-31: STORY_MOVE is sent once per named hero in an arriving fleet; hero list and planet list both match, and an event that
+// leaves either list empty never fires.
 st::TravelNotice hero_move(std::string hero, std::string planet, st::Player owner = 1) {
     auto n = arrival(st::Travel::move_hero, std::move(planet), owner, {}, 0);
     n.hero = std::move(hero);
     return n;
 }
 
+// WST-20: a reward that waits longer than the reward whose notice caused it (a deep nest) still tells its notices inside its own
+// event: not to that event, nor to the events that this one or the outer reward's event wakes.
+void waiting_reward_keeps_its_place() {
+    st::Config config;
+    config.relations[{1, 2}] = st::Config::Relation::enemy;
+    struct Row { const char* type; std::vector<std::vector<std::string>> params; st::Payload notice; };
+    const std::vector<Row> rows{
+        {"STORY_ENTER", {{"alpha"}}, arrival(st::Travel::enter, "Alpha", 1, {"Type_One"}, 1)},
+        {"STORY_MOVE", {{"Hero_One"}, {"alpha"}}, hero_move("Hero_One", "Alpha")},
+    };
+    for (const auto& row : rows) {
+        const std::string what = std::string(row.type) + ": ";
+        auto go = make("GO", "STORY_CLICK_GUI", {"GO"}); go.reward_type = "CREDITS"; go.reward_params[0] = {"1"};
+        auto after = counting("AFTER", row.type, row.params); after.reward_type.clear(); after.prereqs = {{"GO"}};
+        auto next = after; next.name = "NEXT"; next.prereqs = {{"AGAIN"}};
+        auto e = engine({sub("S.xml", 1, {go, counting("AGAIN", row.type, row.params, true), after, next})}, config);
+        take(e.notify(std::nullopt, click("GO")));
+        const auto outer = e.take_triggered();
+        expect(names(outer) == Names{"GO"}, what + "the click triggers its event"); if (outer.size() != 1) continue;
+        e.begin_reward(outer[0].sequence);
+        take(e.notify(std::nullopt, row.notice));
+        const auto waiting = e.take_triggered();
+        expect(names(waiting) == Names{"AGAIN"}, what + "the perpetual event hears the outer reward"); if (waiting.size() != 1) continue;
+        e.end_reward(); // the outer reward ends here before the one it caused has run
+        e.begin_reward(waiting[0].sequence);
+        take(e.notify(std::nullopt, row.notice));
+        expect(e.take_triggered().empty(), what + "a waiting reward's notice does not reach its own event");
+        expect(!e.triggered("S.xml", "NEXT") && !e.triggered("S.xml", "AFTER"), what + "nor an event that waits for either event's end");
+        e.end_reward();
+        take(e.notify(std::nullopt, row.notice));
+        expect(names(e.take_triggered()) == Names{"AGAIN"} && e.triggered("S.xml", "NEXT") && e.triggered("S.xml", "AFTER"),
+            what + "the next notice reaches them all");
+    }
+}
+// WST-20: a save between a trigger and its reward keeps the reward, its script call and its place in the original's order.
+void waiting_reward_survives_a_save() {
+    const auto notice = arrival(st::Travel::enter, "Alpha", 1, {"Type_One"}, 1);
+    auto go = make("GO", "STORY_CLICK_GUI", {"GO"}); go.reward_type = "CREDITS"; go.reward_params[0] = {"1"};
+    auto after = counting("AFTER", "STORY_ENTER", {{"alpha"}}); after.prereqs = {{"GO"}};
+    auto plot = sub("S.xml", 1, {go, after, counting("BEFORE", "STORY_ENTER", {{"alpha"}})}); plot.script = "Example";
+    auto e = engine({plot});
+    expect(e.waiting().empty(), "nothing waits before the first trigger");
+    take(e.notify(std::nullopt, click("GO")));
+    const auto saved = e.waiting();
+    expect(saved.rewards.size() == 1 && saved.calls.size() == 1 && saved.places.size() == 1 && saved.turns.size() == 1 && saved.turns[0].woke,
+        "the reward, its script call, its place and the event it woke wait");
+    auto loaded = engine({plot});
+    take(loaded.restore(e.state(), saved));
+    expect(loaded.waiting() == saved && loaded.digest() == e.digest(), "a load brings all of it back");
+    for (auto* each : {&e, &loaded}) {
+        expect(each->take_script_calls() == saved.calls, "the script call is still asked for");
+        const auto rewards = each->take_triggered();
+        expect(rewards == saved.rewards, "the reward is still handed over"); if (rewards.size() != 1) continue;
+        each->begin_reward(rewards[0].sequence);
+        take(each->notify(std::nullopt, notice));
+        expect(names(each->take_triggered()) == Names{"BEFORE"}, "the woken event does not hear the waiting reward, also after a load");
+        each->end_reward();
+    }
+    const auto refused = [&](const char* what, const auto& change) {
+        auto broken = saved; change(broken);
+        auto fresh = engine({plot});
+        expect(!fresh.restore(e.state(), broken), std::string("a save is refused with ") + what);
+    };
+    refused("a waiting reward newer than its last trigger", [](st::Waiting& w) { w.rewards[0].sequence = w.places[0].sequence = 9; });
+    refused("a waiting reward of an unknown event", [](st::Waiting& w) { w.rewards[0].event = "NOWHERE"; });
+    refused("a waiting reward without a place", [](st::Waiting& w) { w.places.clear(); });
+    refused("a place past the order", [](st::Waiting& w) { w.order = 0; });
+    refused("a turn of an unknown event", [](st::Waiting& w) { w.turns[0].event = 7; });
+    refused("a script call of an unknown sub-plot", [](st::Waiting& w) { w.calls[0].subplot = 1; });
+}
 void move_events() {
     st::Config config;
     config.relations[{1, 2}] = st::Config::Relation::enemy;
@@ -1907,12 +2164,16 @@ void move_events() {
     })}, config);
     expect(e.unavailable().empty(), "STORY_MOVE has an evaluator and an emitter");
     take(e.notify(std::nullopt, hero_move("Hero_Three", "Gamma")));
-    expect(names(e.take_triggered()) == (Names{"ANY"}), "an empty hero and planet list match any hero anywhere");
+    expect(names(e.take_triggered()).empty(), "an event without a hero and planet list never fires");
     take(e.notify(std::nullopt, hero_move("HERO_TWO", "Gamma", 2)));
-    expect(names(e.take_triggered()) == (Names{"HERO_ONLY"}), "a hero list matches case-insensitively, and an enemy hero counts: there is no owner filter");
-    take(e.notify(std::nullopt, hero_move("Hero_One", "Alpha")));
-    // The sub-plot walks ENTERS, BOTH, ANY, HERO_ONLY, HERE_ONLY (WST-100).
-    expect(names(e.take_triggered()) == (Names{"BOTH", "HERE_ONLY"}), "hero and planet must both match");
+    expect(names(e.take_triggered()).empty(), "nor does one that lists the hero and no planet");
+    take(e.notify(std::nullopt, hero_move("Hero_Three", "Alpha")));
+    expect(names(e.take_triggered()).empty(), "nor one that lists the planet and no hero");
+    take(e.notify(std::nullopt, hero_move("Hero_One", "Gamma")));
+    expect(names(e.take_triggered()).empty(), "a listed hero at an unlisted planet does not fire");
+    take(e.notify(std::nullopt, hero_move("HERO_ONE", "ALPHA", 2)));
+    expect(names(e.take_triggered()) == (Names{"BOTH"}),
+        "hero and planet must both match, case-insensitively, and an enemy hero counts: there is no owner filter");
     take(e.notify(std::nullopt, arrival(st::Travel::enter, "Alpha", 1, {"Hero_One"}, 1)));
     expect(names(e.take_triggered()) == (Names{"ENTERS"}), "a plain arrival does not fire a move event by itself");
 }
@@ -1921,8 +2182,8 @@ void move_events() {
 // arriving together fire two events in that order, and an arrival without heroes sends none.
 void hero_moves_per_arrival() {
     auto e = engine({sub("S.xml", 1, {
-        counting("FIRST", "STORY_MOVE", {{"Hero_One"}}),
-        counting("SECOND", "STORY_MOVE", {{"Hero_Two"}}),
+        counting("FIRST", "STORY_MOVE", {{"Hero_One"}, {"Alpha"}}),
+        counting("SECOND", "STORY_MOVE", {{"Hero_Two"}, {"Alpha"}}),
         counting("WRONG_PLACE", "STORY_MOVE", {{"Hero_One"}, {"Beta"}}),
     })});
     const auto together = arrival(st::Travel::enter, "Alpha", 1, {"Hero_One", "Hero_Two", "Type_One"}, 2);
@@ -1981,6 +2242,90 @@ void construct_events() {
     expect(e.take_triggered().empty(), "a level notice that names a player never reaches another player's plots");
     take(e.notify(1, level(2, st::BaseKind::space, 1)));
     expect(names(e.take_triggered()) == (Names{"BASE2"}), "a level at or above the event's level at a listed planet fires it");
+}
+
+// WST-20 (#12408): the original gives a reward inside its event, before the event wakes its dependants or arms itself again. A
+// notice of any kind that the reward raises reaches the events that were alive then, never those two; the next notice does.
+void reward_notices_reach_only_live_events() {
+    st::Config config;
+    config.factions = {{"EMPIRE", 2}};
+    auto won = battle(st::Battle::victory, "", st::BaseKind::either); won.faction = "Empire";
+    st::EconomyNotice balance; balance.kind = st::Economy::credits; balance.value = 350;
+    struct Case { const char* type; std::vector<std::vector<std::string>> params; st::Payload notice; };
+    const std::vector<Case> cases{
+        {"STORY_TECH_LEVEL", {{"2"}}, tech(3)},
+        {"STORY_ACCUMULATE", {{"300"}}, balance},
+        {"STORY_DESTROY_BASE", {{"alpha"}, {"SPACE"}}, loss(st::Loss::destroy_base, "", "Alpha", 1, st::BaseKind::space)},
+        {"STORY_CONSTRUCT", {{"Type_One"}}, built("Type_One", 1)},
+        {"STORY_CONSTRUCT_LEVEL", {{"alpha"}, {"1"}}, level(1, st::BaseKind::space, 1)},
+        {"STORY_CONQUER", {{"alpha"}}, conquest("Alpha", 2, 1)},
+        {"STORY_CONQUER_COUNT", {{"1"}}, st::ConquestCountNotice{"Alpha", 0}},
+        {"STORY_DESTROY", {{"Type_One"}}, loss(st::Loss::destroy, "Type_One", "Alpha", 1)},
+        {"STORY_DEFEAT_HERO", {{"Type_One"}}, loss(st::Loss::hero_defeat, "Type_One", "Alpha", 1)},
+        {"STORY_TACTICAL_DESTROY", {{"Type_One"}}, st::tactical_destruction("Type_One", "Type_One", 1).front()},
+        {"STORY_GALACTIC_SABOTAGE", {{"Type_One"}}, st::TextNotice{st::Text::sabotage, "Type_One", std::nullopt}},
+        {"STORY_SPEECH_DONE", {{"Line"}}, st::TextNotice{st::Text::speech_done, "Line", std::nullopt}},
+        {"STORY_SELECT_PLANET", {{"alpha"}}, st::ViewNotice{st::View::select_planet, "Alpha"}},
+        {"STORY_VICTORY", {{"Empire"}}, won},
+        {"STORY_ENTER", {{"alpha"}}, arrival(st::Travel::enter, "Alpha", 1, {"Type_One"}, 1)},
+        {"STORY_MOVE", {{"Type_One"}, {"alpha"}}, hero_move("Type_One", "Alpha")},
+    };
+    for (const auto& row : cases) {
+        const std::string what = std::string(row.type) + ": ";
+        auto go = make("GO", "STORY_CLICK_GUI", {"GO"}); go.reward_type = "CREDITS"; go.reward_params[0] = {"1"};
+        auto armed = counting("ARMED", row.type, row.params); armed.reward_type.clear();
+        auto after = armed; after.name = "AFTER"; after.prereqs = {{"GO"}};
+        auto e = engine({sub("S.xml", 1, {go, armed, after, counting("AGAIN", row.type, row.params, true)})}, config);
+        take(e.notify(std::nullopt, click("GO")));
+        auto queued = e.take_triggered();
+        expect(names(queued) == Names{"GO"}, what + "the click triggers its event");
+        if (queued.size() != 1) continue;
+        e.begin_reward(queued[0].sequence);
+        take(e.notify(std::nullopt, row.notice));
+        expect(e.triggered("S.xml", "ARMED") && !e.triggered("S.xml", "AFTER"),
+            what + "a reward's notice reaches the armed event, not the one the reward's own event wakes");
+        queued = e.take_triggered();
+        expect(names(queued) == Names{"AGAIN"}, what + "the armed perpetual event fires once");
+        if (queued.size() == 1) { // its reward runs inside the first one
+            e.begin_reward(queued[0].sequence);
+            take(e.notify(std::nullopt, row.notice));
+            e.end_reward();
+            expect(!e.triggered("S.xml", "AFTER") && e.take_triggered().empty(),
+                what + "a reward inside a reward reaches neither event that waits for its end");
+        }
+        e.end_reward();
+        take(e.notify(std::nullopt, row.notice));
+        expect(e.triggered("S.xml", "AFTER") && names(e.take_triggered()) == Names{"AGAIN"}, what + "the next notice reaches both");
+        // One notice fires two perpetual events. The first one's reward finds the second still armed, and the second one's reward
+        // finds the first armed again, although both have fired and armed themselves again before either reward runs here.
+        auto pair = engine({sub("S.xml", 1, {counting("LEFT", row.type, row.params, true), counting("RIGHT", row.type, row.params, true)})}, config);
+        take(pair.notify(std::nullopt, row.notice));
+        const auto both = pair.take_triggered();
+        expect(both.size() == 2, what + "one notice fires both perpetual events");
+        if (both.size() != 2) continue;
+        for (std::size_t i = 0; i < 2; ++i) {
+            pair.begin_reward(both[i].sequence);
+            take(pair.notify(std::nullopt, row.notice));
+            expect(names(pair.take_triggered()) == Names{both[1 - i].event}, what + "a reward's notice reaches the perpetual neighbour, not its own event");
+            pair.end_reward();
+        }
+        // The perpetual event's reward waits until the outer reward has ended, as past the depth limit.
+        auto next = after; next.name = "NEXT"; next.prereqs = {{"AGAIN"}};
+        auto late = engine({sub("S.xml", 1, {go, counting("AGAIN", row.type, row.params, true), after, next})}, config);
+        take(late.notify(std::nullopt, click("GO")));
+        const auto outer = late.take_triggered();
+        expect(names(outer) == Names{"GO"}, what + "the outer reward waits"); if (outer.size() != 1) continue;
+        late.begin_reward(outer[0].sequence);
+        take(late.notify(std::nullopt, row.notice));
+        const auto waiting = late.take_triggered();
+        late.end_reward();
+        expect(names(waiting) == Names{"AGAIN"}, what + "the perpetual event's reward waits"); if (waiting.size() != 1) continue;
+        late.begin_reward(waiting[0].sequence);
+        take(late.notify(std::nullopt, row.notice));
+        expect(late.take_triggered().empty() && !late.triggered("S.xml", "NEXT") && !late.triggered("S.xml", "AFTER"),
+            what + "a waiting reward's notice reaches neither its own event nor those that wait for its end or the outer one's");
+        late.end_reward();
+    }
 }
 
 // #2044 / WST-58: the story dialog of a triggered event becomes a holocron goal of the plot's owner, once. The summary
@@ -2473,6 +2818,40 @@ void story_scripted_selection() {
     }
     for (const auto& digest : digests) expect(digest == digests.front(), "1/2/4/8 workers keep equal digests across a scripted selection");
 }
+// WST-20: each event's reward selects the next event's planet, so the rewards nest deeper than the session drains them. The last
+// one selects its own planet: its reward waits for the enclosing drain and still does not reach its own event.
+void story_selections_past_the_depth_limit() {
+    constexpr unsigned chain = 12;
+    const auto selects = [](st::EventDef event, const unsigned planet) {
+        event.reward_type = "SELECT_PLANET"; event.reward_params[0] = {"P" + std::to_string(planet)}; return event;
+    };
+    std::vector<st::EventDef> events{selects(make("GO", "STORY_CLICK_GUI", {"b_a"}), 1)};
+    std::map<gc::PlanetId, std::string> planets;
+    Names expected{"GO"};
+    for (unsigned i = 1; i <= chain; ++i) {
+        const auto name = std::to_string(i);
+        planets.emplace(i, "P" + name);
+        events.push_back(selects(make("E" + name, "STORY_SELECT_PLANET", {"P" + name}), std::min(i + 1, chain)));
+        events.back().perpetual = true;
+        expected.push_back("E" + name);
+    }
+    std::sort(expected.begin(), expected.end());
+    std::vector<std::string> digests;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(eawr::campaign::GameSession::create(session_setup()));
+        take(game.install_story({}, {{1, "p1.xml"}}, {sub("P1.xml", 1, events)}));
+        game.set_story_identities(planets, {}, {}, {});
+        static_cast<void>(take(game.step(executor)));
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, 1}, gc::GuiClick{"b_a"}}));
+        auto fired = names(take(game.step(executor)).story_triggers);
+        std::sort(fired.begin(), fired.end());
+        expect(fired == expected, "every event of a chain past the depth limit fires once");
+        expect(take(game.step(executor)).story_triggers.empty(), "and nothing is left for the next step");
+        digests.push_back(game.state_sha256());
+    }
+    for (const auto& digest : digests) expect(digest == digests.front(), "1/2/4/8 workers keep equal digests across a deep chain");
+}
 
 // WST-124: FLASH_PLANET_GUI, FLASH_PRODUCTION_CHOICE and HIDE_TUTORIAL_CURSOR become cursor requests for the plot owner's
 // seat with their positional parameters (trimmed, absent ones empty); one without its target is refused by name.
@@ -2700,6 +3079,41 @@ void planet_selection() {
     }
 }
 
+// WST-37/75 (#11433): a mod keeps its button handling in the plot of a faction nobody plays. A human's click reaches it, once,
+// and the press it forces is for the clicking seat. Another human's plot hears the click only when there is no other human.
+void click_reaches_unseated_plots() {
+    const auto forcing = [](const char* name, const char* target) {
+        auto e = make(name, "STORY_CLICK_GUI", {"b_all"}); e.perpetual = true;
+        e.reward_type = "FORCE_CLICK_GUI"; e.reward_params[0] = {target};
+        return e;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("P1.xml", 1, {forcing("OWN", "b_own")}), sub("P2.xml", 2, {forcing("OTHER", "b_other")}),
+        sub("P3.xml", 3, {forcing("LAYER_0", "b_layer0"), forcing("LAYER_1", "b_layer1")}), sub("P3B.xml", 3, {forcing("LAYER_2", "b_layer2")})};
+    for (const std::uint32_t humans : {1U, 2U}) {
+        std::vector<std::string> digests;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = take(eawr::campaign::GameSession::create(session_setup(humans)));
+            take(game.install_story({}, {{1, "p1.xml"}, {2, "p2.xml"}, {3, "p3.xml"}}, plots));
+            take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, 1}, gc::GuiClick{"b_all"}}));
+            const auto tick = take(game.step(executor));
+            Names forced;
+            for (const auto& row : tick.story_presentation) {
+                const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+                if (!request || request->reward_name != "FORCE_CLICK_GUI") continue;
+                forced.push_back(request->parameters.front());
+                expect(request->parameters.size() == 2 && request->parameters[1] == "1", "the forced press is for the clicking seat, whoever owns the plot");
+            }
+            std::sort(forced.begin(), forced.end());
+            expect(forced == (humans == 1 ? Names{"b_layer0", "b_layer1", "b_layer2", "b_other", "b_own"} : Names{"b_layer0", "b_layer1", "b_layer2", "b_own"}),
+                humans == 1 ? "with one human seat every plot hears the click once"
+                    : "with two human seats the clicking seat's plots and the plots nobody plays hear the click once, the other human's do not");
+            digests.push_back(game.state_sha256());
+        }
+        for (const auto& digest : digests) expect(digest == digests.front(), "1/2/4/8 workers keep equal digests across a click on a script faction's plot");
+    }
+}
+
 // WST-41: NEW_POWER_FOR_ALL unlocks and REMOVE_POWER_FROM_ALL locks a named ability of a type for the plot's owner. The list
 // is story state: one row per (player, type, ability), the latest reward wins, and it survives a restore.
 void ability_type_locks() {
@@ -2730,8 +3144,8 @@ void ability_type_locks() {
         "a returned lock replaces its row or joins the sorted list");
 }
 
-// WST-43: a galactic plot's DISABLE_RETREAT lists the faction's player until it runs again with 0; a missing parameter or an
-// unknown faction changes nothing.
+// WST-43: a galactic plot's DISABLE_RETREAT lists the faction's player until it runs again with 0 or a battle loads; an unknown
+// faction changes nothing.
 void retreat_blocks() {
     const auto retreat = [](std::string name, const char* level, const char* faction, const char* flag) {
         auto row = make(std::move(name), "STORY_TECH_LEVEL", {level});
@@ -2745,6 +3159,57 @@ void retreat_blocks() {
     expect(e.state().retreat_blocked == std::vector<st::Player>{1, 2}, "both factions are listed, ascending");
     take(e.notify(1, tech(2)));
     expect(e.state().retreat_blocked == std::vector<st::Player>{2}, "0 takes a faction off again");
+    e.clear_retreat_blocks();
+    expect(e.state().retreat_blocked.empty(), "a battle that loads empties the list");
+}
+
+// WST-42/43: DISABLE_REINFORCEMENTS and ENABLE_FOW stay in the story state, from a galactic or a battle plot, until a plot
+// changes them; a battle hands back only what its own plot changed.
+void battle_switches() {
+    const auto act = [](std::string name, const char* level, const char* reward, const char* first, const char* second) {
+        auto row = make(std::move(name), "STORY_TECH_LEVEL", {level});
+        row.reward_type = reward; row.reward_params[0] = {first}; row.reward_params[1] = {second};
+        return row;
+    };
+    st::Config config; config.factions = {{"REBEL", 1}, {"EMPIRE", 2}};
+    const std::vector<st::SubPlotDef> plots{sub("S.xml", 1, {
+        act("ALL", "1", "DISABLE_REINFORCEMENTS", "1", ""), act("ONE", "2", "DISABLE_REINFORCEMENTS", "0", "rebel"),
+        act("REVERSED", "2", "DISABLE_REINFORCEMENTS", "EMPIRE", "0"), act("EMPTY", "2", "DISABLE_REINFORCEMENTS", "", "Empire"),
+        act("DARK", "1", "ENABLE_FOW", "", ""), act("FREE", "3", "DISABLE_REINFORCEMENTS", "0", ""), act("LIT", "3", "ENABLE_FOW", "1", "")})};
+    auto e = engine(plots, config);
+    expect(!e.reinforcement_blocked(1) && !e.state().fog_off, "nothing is switched at the start");
+    take(e.notify(1, tech(1)));
+    expect(e.reinforcement_blocked(1) && e.reinforcement_blocked(2) && e.reinforcement_blocked(7),
+        "WST-43: no faction blocks every player");
+    expect(e.state().fog_off == std::optional<bool>(true), "WST-42: an empty flag switches the fog off");
+    take(e.notify(1, tech(2)));
+    expect(!e.reinforcement_blocked(1) && e.reinforcement_blocked(2) && e.reinforcement_blocked(7),
+        "WST-43: 0 with a faction allows that player; reversed or missing parameters change nothing");
+    auto restored = engine(plots, config);
+    take(restored.restore(st::State(e.state())));
+    expect(restored.state().reinforcement_blocks == e.state().reinforcement_blocks && restored.state().fog_off == e.state().fog_off
+            && restored.digest() == e.digest(), "both survive a restore");
+    auto unsorted = st::State(e.state());
+    unsorted.reinforcement_blocks = {{2, true}, {1, true}};
+    expect(!engine(plots, config).restore(std::move(unsorted)), "unsorted blocks are refused");
+
+    st::State battle;
+    restored.take_battle_switches(battle);
+    expect(restored.digest() == e.digest(), "a battle plot that changed nothing leaves both as they were");
+    battle.reinforcement_blocks = {{1, true}};
+    restored.take_battle_switches(battle);
+    expect(restored.reinforcement_blocked(1) && restored.reinforcement_blocked(7) && restored.state().fog_off == std::optional<bool>(true),
+        "a battle's block joins the campaign's, and the fog it did not touch stays off");
+    battle.reinforcement_blocks = {{0, false}, {2, true}}; battle.fog_off = false;
+    restored.take_battle_switches(battle);
+    expect(!restored.reinforcement_blocked(1) && restored.reinforcement_blocked(2) && !restored.reinforcement_blocked(7)
+            && restored.state().fog_off == std::optional<bool>(false), "a battle's change for every player replaces the campaign's rows");
+
+    e.turn_fog_on();
+    expect(e.state().fog_off == std::optional<bool>(false) && e.reinforcement_blocked(2),
+        "WST-42: a land battle that loads turns the fog on and leaves the reinforcement blocks");
+    take(e.notify(1, tech(3)));
+    expect(!e.reinforcement_blocked(2) && e.state().fog_off == std::optional<bool>(false), "a plot turns both back");
 }
 
 // WST-35: a starting space battle asks for the plots of the events whose planet list is empty or holds the planet.
@@ -2830,9 +3295,10 @@ void session_rewards() {
         std::vector<std::string> outcomes;
         for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
         if (bound) {
-            expect(names(tick.story_triggers) == Names{"GRANT", "CASH", "CASH2", "FINALE"} && order == names(tick.story_triggers),
-                "rewards apply in trigger order; the level a reward sets triggers the next event in the same step");
-            expect(outcomes == (std::vector<std::string>{"applied", "refused: no wallet", "refused: no wallet", "applied"}), "each record carries its outcome");
+            // WST-20: the level GRANT sets triggers T5 and its dependant FINALE inside GRANT's reward, before A wakes CASH.
+            expect(order == (Names{"GRANT", "FINALE", "CASH", "CASH2"}), "what a reward's notice triggers is rewarded before the next reward");
+            expect(names(tick.story_triggers) == (Names{"FINALE", "GRANT", "CASH", "CASH2"}), "a record is published when its reward and all it caused are done");
+            expect(outcomes == (std::vector<std::string>{"applied", "applied", "refused: no wallet", "refused: no wallet"}), "each record carries its outcome");
             expect(note_count(tick.diagnostics, "CREDITS not applied: no wallet") == 1, "a refusal is published once per reward type and reason, not per event");
         } else {
             expect(names(tick.story_triggers) == Names{"GRANT", "CASH", "CASH2"}, "without a provider the records are still published");
@@ -2862,8 +3328,8 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         land_battle_seam(); cycles_and_tactical_triggers(); digest_covers_clocks(); multiplayer_gate(); multiplayer_untagged_events(); hero_unlock_flavour_probe(); construction_refusals(); save_and_restore();
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
-        check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_camera_requests(); story_scripted_selection(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); accumulate_events(); credit_and_base_loss_in_the_session(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); planet_destroyed_events(); planetless_travel_events(); reward_notices_reach_only_live_events(); waiting_reward_keeps_its_place(); waiting_reward_survives_a_save(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_reaches_unseated_plots(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_camera_requests(); story_scripted_selection(); story_selections_past_the_depth_limit(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); battle_switches(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

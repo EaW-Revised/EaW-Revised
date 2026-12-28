@@ -313,7 +313,7 @@ public:
     // WGA-438: the player-independent planetary predicate behind Lua Get_Is_Planet_AI_Usable.
     using PlanetUsability = std::function<core::Result<bool>(const gc::GalacticSnapshot&, gc::PlanetId)>;
     void bind_planet_usability(PlanetUsability reader) { planet_usability_ = std::move(reader); }
-    // WGA-450/451 (#7188): the planet's committed corruption, behind the object method Is_Corrupted that the stock sabotage plan calls
+    // WGA-451 (#7188): the planet's committed corruption, behind the object method Is_Corrupted that the stock sabotage plan calls
     // on its target. The reader sees the completed snapshot this shadow was captured from, like the usability predicate.
     using PlanetCorruption = std::function<core::Result<bool>(const gc::GalacticSnapshot&, gc::PlanetId)>;
     void bind_planet_corruption(PlanetCorruption reader) { planet_corruption_ = std::move(reader); }

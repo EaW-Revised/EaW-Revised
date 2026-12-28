@@ -42,6 +42,13 @@ class EffectModeStructure(unittest.TestCase):
         self.assertTrue(build_proxy_animation().startswith(struct.pack("<I", 0x1000)))
         self.assertTrue(build_visibility_animation().startswith(struct.pack("<I", 0x1000)))
 
+    def test_clips_have_one_track_for_every_bone_after_the_root(self):
+        # UA-14: a clip with another track count is dropped, and the viewer then refuses the run.
+        bones = build_proxy_host().count(struct.pack("<I", 0x203))
+        for name, clip in (("proxy", build_proxy_animation()), ("visibility", build_visibility_animation())):
+            with self.subTest(name):
+                self.assertEqual(clip.count(struct.pack("<I", 0x1003)) + 1, bones)
+
     def test_visibility_clip_hides_reappears_and_hides(self):
         clip = build_visibility_animation()
         # The track ends with the 0x1007 visibility bitset: one bit per stored frame.

@@ -121,20 +121,18 @@ void GalacticMode::State::update_orbit_hud() {
     const bool changed = shown != orbit_hud.shown || model != orbit_hud.model || selected_planet != orbit_hud.planet;
     orbit_hud.shown = shown; orbit_hud.model = model; orbit_hud.position = position; orbit_hud.planet = selected_planet;
     orbit_hud.station_type = shown ? producer->starbase_type : 0;
-    // GHUD-S101: the card is named from the planet's owner and station level, as the original names it. Looked up only
-    // when either changes.
+    // GHUD-S101: the card is named from the planet's owner and station level, as the original names it, and
+    // describes the drawn station when no type has that name (DEV-57). Looked up only when one of these changes.
     const auto* owned = shown ? &*std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
         [this](const auto& row) { return row.id == selected_planet; }) : nullptr;
     const std::int64_t level = owned ? producer->space_level : 0;
     const std::string faction = owned ? owned->owner_faction : std::string{};
-    if (level != orbit_hud.card_level || faction != orbit_hud.card_faction) {
+    if (level != orbit_hud.card_level || faction != orbit_hud.card_faction || orbit_hud.station_type != orbit_hud.card_station) {
         orbit_hud.card_level = level;
         orbit_hud.card_faction = faction;
-        const auto wanted = galactic_view::station_card_type(faction,
-            content ? content->side_names : presentation::ui::SideNames{}, level);
-        const auto named = std::find_if(production_names.begin(), production_names.end(),
-            [&](const auto& row) { return viewer::model_preview::iequals(row.second, wanted); });
-        orbit_hud.card_type = !wanted.empty() && named != production_names.end() ? named->first : 0;
+        orbit_hud.card_station = orbit_hud.station_type;
+        orbit_hud.card_type = galactic_view::station_card(production_names, galactic_view::station_card_type(faction,
+            content ? content->side_names : presentation::ui::SideNames{}, level), orbit_hud.station_type);
     }
     if (changed) {
         // The display ID is stable; remap its cached asset when a station upgrade changes the model.

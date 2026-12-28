@@ -47,6 +47,7 @@ void test_free_garrison_replay();
 void test_garrison_replay_extension();
 void test_staged_source_removal();
 void test_upgrade_holder_loss();
+void test_skirmish_upgrade_rehoming();
 void test_respawn_inherits_upgrade();
 void test_census_recount();
 void test_production_work();

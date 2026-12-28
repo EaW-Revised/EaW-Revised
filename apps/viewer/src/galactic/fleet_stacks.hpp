@@ -26,15 +26,40 @@ inline std::pair<std::size_t, std::size_t> fleet_drag_counts(const std::size_t c
 }
 
 // WGUI-166: one cell of the stack icon's hover encyclopedia, one per unit type
-// with its count. A count-only group has no type: its cell is a blank icon
+// with its count. A count-only group has no type: its cell is the unknown-unit picture (GHUD-S104)
 // with the count and never names the units (WGUI-73/74).
 struct FleetStackEntry final {
     std::optional<sim::galactic::TypeId> type;
     std::size_t count{};
     // GHUD-S102: the type's first listed unit skips space combat, so its popup cell carries the stealth mark.
     bool stealth{};
+    // GHUD-S104: the unknown unit's number at this planet and the look its type leaves behind.
+    std::optional<std::uint32_t> unknown{};
+    sim::galactic::UnknownUnitLook look{};
     friend bool operator==(const FleetStackEntry&, const FleetStackEntry&) = default;
 };
+
+// GHUD-S104: the picture of a unit whose type the observer may not know. The original names both files itself; a type
+// that authors no icon shows the missing-icon picture here too.
+[[nodiscard]] inline std::string_view unknown_unit_art(const sim::galactic::UnknownUnitLook& look) noexcept {
+    return look.no_icon ? "i_button_temporary.tga" : "i_button_unknown.tga";
+}
+
+// The population badge of a hover card: the total of the listed units, 0 for no badge. `population` answers the
+// per-unit value of a named type, or nothing when it has no art row (then the total is unknown). Unknown units count
+// too: the original shows the total of a fleet or ground force whose contents are hidden (GHUD-S104, owner 2026-12-22).
+using StackPopulation = std::function<std::optional<std::int64_t>(sim::galactic::TypeId)>;
+[[nodiscard]] inline std::int64_t stack_population(const std::span<const FleetStackEntry> contents,
+    const StackPopulation& population) {
+    std::int64_t total = 0;
+    for (const auto& entry : contents) {
+        const auto unit = entry.type ? population(*entry.type)
+            : entry.unknown ? std::optional<std::int64_t>{entry.look.population} : std::nullopt;
+        if (!unit) return 0;
+        total += std::max<std::int64_t>(0, *unit) * static_cast<std::int64_t>(entry.count);
+    }
+    return total;
+}
 
 // GHUD-S65 / GHUDL-16: the planet's per-fleet presence icons. Each of the three
 // orbit icons (left, centre, right) is one stack ellipse chosen by ship count
@@ -58,15 +83,15 @@ struct FleetStackIcon final {
 
 // WGUI-166: the hover encyclopedia lists every fleet of the icon's orbit
 // slots, also where the icon itself shows only the first fleet. Typed groups
-// of the same type merge across fleets in first-seen order; count-only groups
-// carry no type and stay separate cells.
+// of the same type merge across fleets in first-seen order, and so do unknown
+// units of one number (GHUD-S104).
 inline void add_stack_contents(std::vector<FleetStackEntry>& contents, const sim::galactic::ObservedFleet& card) {
     for (const auto& group : card.groups) {
         if (group.count == 0) continue;
-        const auto same = group.type ? std::find_if(contents.begin(), contents.end(),
-            [&](const FleetStackEntry& entry) { return entry.type == group.type; }) : contents.end();
+        const auto same = group.type || group.unknown ? std::find_if(contents.begin(), contents.end(),
+            [&](const FleetStackEntry& entry) { return entry.type == group.type && entry.unknown == group.unknown; }) : contents.end();
         if (same != contents.end()) same->count += group.count;
-        else contents.push_back({group.type, group.count, group.type.has_value() && group.stealth});
+        else contents.push_back({group.type, group.count, group.type.has_value() && group.stealth, group.unknown, group.look});
     }
 }
 
@@ -161,7 +186,8 @@ struct StackAccumulator final {
 } // namespace detail
 
 // The distinct non-local owners that have a card at one planet, ascending. Two or more split the foreign side of the
-// planet's stack icons into one icon per owner (see fleet_stack_icons); the HUD uses the same test for its drag mapping.
+// planet's stack icons into one icon per owner (see fleet_stack_icons); foreign_sides_split is the same test for the HUD's
+// drag mapping.
 [[nodiscard]] inline std::vector<sim::galactic::PlayerId> foreign_card_owners(
     std::span<const sim::galactic::ObservedFleet* const> cards) {
     std::vector<sim::galactic::PlayerId> owners;
@@ -169,6 +195,18 @@ struct StackAccumulator final {
     std::sort(owners.begin(), owners.end());
     owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
     return owners;
+}
+
+// Whether foreign_card_owners would name two or more owners, without building the list: the HUD asks this for every planet
+// with cards on each rebuild (#8832).
+[[nodiscard]] inline bool foreign_sides_split(const std::span<const sim::galactic::ObservedFleet* const> cards) {
+    const sim::galactic::ObservedFleet* first{};
+    for (const auto* card : cards) {
+        if (!card || card->local) continue;
+        if (!first) first = card;
+        else if (card->owner != first->owner) return true;
+    }
+    return false;
 }
 
 // #3072: the local orbit slots whose fleets a drag from stack icon `icon` carries. `mixed`: another owner is present

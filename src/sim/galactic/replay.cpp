@@ -62,7 +62,8 @@ template <typename T>
 namespace {
 struct ReplaySetupSize { std::uint64_t prefix, total; };
 
-ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::uint8_t>* inline_production = nullptr) {
+ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::uint8_t>* inline_production = nullptr,
+    std::vector<std::uint8_t>* inline_income = nullptr) {
     // Check the final encoded size before building a potentially oversized byte vector.
     std::uint64_t encoded_size = 128 + setup.players.size() * 12 + setup.seats.size() * 18
         + setup.planets.size() * 36 + setup.routes.size() * 24 + setup.fleets.size() * 24;
@@ -72,7 +73,7 @@ ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::u
         for (const auto& entry : setup.outcomes) encoded_size += 20 + entry.payload.size();
     }
     if (setup.fleet_control) encoded_size += 23 + setup.fleet_control->types.size() * 12
-        + setup.fleet_control->detached_units.size() * 29 + setup.fleets.size() * 9;
+        + setup.fleet_control->detached_units.size() * 29 + setup.fleets.size() * 9 + (setup.first_free_entity_id ? 8 : 0);
     if (setup.fiscal) {
         std::vector<std::uint8_t> payload; detail::encode_fiscal(payload, *setup.fiscal);
         encoded_size += 6 + payload.size();
@@ -115,13 +116,14 @@ ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::u
     if (setup.income) {
         std::vector<std::uint8_t> payload; detail::encode_income(payload, *setup.income);
         encoded_size += 6 + payload.size();
+        if (inline_income) *inline_income = std::move(payload);
     }
     const auto prefix = encoded_size;
     if (setup.control) {
         std::vector<std::uint8_t> payload; detail::encode_control(payload, *setup.control);
         encoded_size += 6 + payload.size();
     }
-    for (const auto& fleet : setup.fleets) encoded_size += fleet.members.size() * 17 + 1 + (fleet.raid_destination ? 8 : 0);
+    for (const auto& fleet : setup.fleets) encoded_size += fleet.members.size() * 17 + 1 + (fleet.raid_destination ? 8 : 0) + (fleet.retreats ? 4 : 0);
     return {prefix, encoded_size};
 }
 
@@ -267,8 +269,9 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     using Bytes = std::vector<std::uint8_t>;
     const auto& setup = replay.setup;
     if (auto valid = validate_setup(setup); !valid) return core::Result<Bytes>::failure(valid.error());
-    Bytes inline_production;
-    const auto size = replay_setup_size(setup, (!pool || standalone_copy) ? &inline_production : nullptr);
+    Bytes inline_production, inline_income;
+    const bool keep_inline = !pool || standalone_copy;
+    const auto size = replay_setup_size(setup, keep_inline ? &inline_production : nullptr, keep_inline ? &inline_income : nullptr);
     if (auto valid = validate_window(setup, setup.interactive_seat, size, replay.final_tick_count, replay.commands,
         replay.native_effects); !valid) return core::Result<Bytes>::failure(valid.error());
     auto bytes = replay_header(setup, setup.interactive_seat, replay.final_tick_count, !replay.native_effects.empty());
@@ -285,6 +288,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     }
     if (setup.fleet_control) {
         Bytes payload; detail::encode_fleet_control(payload, *setup.fleet_control, setup.fleets);
+        if (setup.first_free_entity_id) detail::put_u64(payload, setup.first_free_entity_id); // absent: it follows the highest object
         detail::put_u16(bytes, fleet_control_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
@@ -308,26 +312,26 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u16(bytes, fiscal_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
-    // The pooled and standalone encodings differ only in this extension. All validation,
+    // The pooled and standalone encodings differ only in the production and income extensions. All validation,
     // command encoding and other setup extensions can be shared when a capture needs both.
     Bytes standalone_prefix;
-    std::size_t common_suffix = 0;
-    if (setup.production) {
-        Bytes payload;
-        if (pool && standalone_copy) {
-            standalone_prefix = bytes;
-            payload = std::move(inline_production);
-            detail::put_u16(standalone_prefix, production_tag);
-            detail::put_u32(standalone_prefix, static_cast<std::uint32_t>(payload.size()));
-            detail::put_bytes(standalone_prefix, payload);
-            payload.clear();
+    std::size_t common_begin = 0; // the bytes from here on are not in standalone_prefix yet
+    const auto offer_extension = [&](const std::uint16_t tag, Bytes inline_payload, const auto& encode_pooled) {
+        const auto extension = [tag](Bytes& out, const Bytes& payload) {
+            detail::put_u16(out, tag); detail::put_u32(out, static_cast<std::uint32_t>(payload.size()));
+            detail::put_bytes(out, payload);
+        };
+        if (!pool) return extension(bytes, inline_payload);
+        if (standalone_copy) {
+            detail::put_bytes(standalone_prefix, std::span<const std::uint8_t>(bytes).subspan(common_begin));
+            extension(standalone_prefix, inline_payload);
         }
-        if (pool) detail::encode_production_pooled(payload, *setup.production, *pool);
-        else payload = std::move(inline_production);
-        detail::put_u16(bytes, production_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
-        detail::put_bytes(bytes, payload);
-        if (pool && standalone_copy) common_suffix = bytes.size();
-    }
+        Bytes payload; encode_pooled(payload);
+        extension(bytes, payload);
+        common_begin = bytes.size();
+    };
+    if (setup.production) offer_extension(production_tag, std::move(inline_production),
+        [&](Bytes& payload) { detail::encode_production_pooled(payload, *setup.production, *pool); });
     if (setup.control) {
         Bytes payload; detail::encode_control(payload, *setup.control);
         detail::put_u16(bytes, control_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
@@ -352,11 +356,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u16(bytes, observer_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
-    if (setup.income) {
-        Bytes payload; detail::encode_income(payload, *setup.income);
-        detail::put_u16(bytes, income_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
-        detail::put_bytes(bytes, payload);
-    }
+    if (setup.income) offer_extension(income_tag, std::move(inline_income),
+        [&](Bytes& payload) { detail::encode_income(payload, *setup.income, pool); });
     if (setup.victory) {
         Bytes payload; detail::encode_victory(payload, *setup.victory);
         detail::put_u16(bytes, victory_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
@@ -416,10 +417,10 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
     }
     if (standalone_copy) {
-        const auto suffix_size = bytes.size() - common_suffix;
+        const auto suffix_size = bytes.size() - common_begin;
         if (standalone_prefix.size() > galactic_replay_max_bytes - suffix_size)
             return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
-        standalone_prefix.insert(standalone_prefix.end(), bytes.begin() + static_cast<std::ptrdiff_t>(common_suffix), bytes.end());
+        standalone_prefix.insert(standalone_prefix.end(), bytes.begin() + static_cast<std::ptrdiff_t>(common_begin), bytes.end());
         *standalone_copy = std::move(standalone_prefix);
     }
     // These ranges are taken at encoder boundaries. Each additional window supplies its own
@@ -578,6 +579,8 @@ core::Result<void> parse_fleet_control_extension(sim::detail::Reader& input, Gal
         if (!input.read_u64(id) || !input.read_u8(slot) || slot > 2) return malformed("bad fleet slot");
         fleet_slots.emplace_back(id, slot);
     }
+    if (input.remaining() && (!input.read_u64(setup.first_free_entity_id) || !setup.first_free_entity_id))
+        return malformed("bad identity frontier");
     return core::Result<void>::success();
 }
 
@@ -721,7 +724,7 @@ core::Result<void> parse_replay_extensions(sim::detail::Reader& reader, Galactic
             if (!payload.empty() && payload.front() < detail::income_encoding_version)
                 return malformed("income setup version " + std::to_string(payload.front())
                     + " was written by an older build (this build reads " + std::to_string(detail::income_encoding_version) + ")");
-            auto decoded = detail::decode_income(payload);
+            auto decoded = detail::decode_income(payload, pool);
             if (!decoded) return malformed("invalid income extension");
             setup.income = std::move(*decoded);
             continue;
@@ -881,12 +884,13 @@ core::Result<void> parse_replay_objects(sim::detail::Reader& reader, GalacticSet
             fleet.members.push_back(row);
         }
         std::uint8_t raid{};
-        if (!reader.read_u8(raid) || raid > 1) return malformed("invalid fleet raid destination");
-        if (raid) {
+        if (!reader.read_u8(raid) || raid > 3) return malformed("invalid fleet raid destination");
+        if (raid & 1) {
             PlanetId destination{};
             if (!reader.read_u64(destination) || !destination) return malformed("invalid fleet raid target");
             fleet.raid_destination = destination;
         }
+        if ((raid & 2) && (!reader.read_u32(fleet.retreats) || !fleet.retreats)) return malformed("invalid fleet retreat count");
         setup.fleets.push_back(std::move(fleet));
     }
     if (setup.fleet_control) {

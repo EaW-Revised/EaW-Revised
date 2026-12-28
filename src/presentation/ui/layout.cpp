@@ -121,6 +121,12 @@ TextAnchor text_anchor(const data::ui::ReferenceRect& bone_origin, const Referen
     return TextAnchor{at.x, at.y - base.y};
 }
 
+PixelRect pixel_aligned(const PixelRect& quad) noexcept {
+    // Positions arrive through single-precision screen maths: an edge already on a pixel stays there.
+    constexpr double on_pixel = 0.001;
+    return {std::floor(quad.x + on_pixel), std::ceil(quad.y - on_pixel), quad.width, quad.height};
+}
+
 PixelRect scale_rc(const RcRect& rect, const ReferenceSpace& space) noexcept {
     const RcScale scale = rc_scale(space);
     return PixelRect{rect.x * scale.x, rect.y * scale.y, rect.width * scale.x, rect.height * scale.y};

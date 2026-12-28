@@ -1,5 +1,6 @@
 #pragma once
 
+#include "battle_effects_data.hpp"
 #include "battle_source.hpp"
 #include "live_session_options.hpp"
 #include "eawr/battle/arrival_plan.hpp"
@@ -52,14 +53,15 @@ struct BattleSourceState final {
     ~BattleSourceState();
     const live_session::Options& options_;
     std::optional<battle::BattleStart> start_;
-    // The plan the source selected (T11); empty when the battle has no start or tables.
+    // The plan the source selected; unset when the battle has no start or tables.
     std::optional<battle::ArrivalPlan> arrivals_;
     std::shared_ptr<const platform::LiveScripts> ai_scripts_;
     std::vector<sim::tactical::PlayerId> ai_players_;
     std::optional<sim::tactical::TacticalSetup> setup_;
     std::optional<sim::tactical::TacticalReplay> replay_;
-    std::optional<units::UnitTables> tables_;
-    std::optional<skirmish::SessionContent> content_;
+    std::shared_ptr<const units::UnitTables> tables_;
+    std::shared_ptr<const skirmish::SessionContent> content_;
+    std::shared_ptr<BattleEffectsAhead> effects_ahead_; // made ahead of Start for exactly this battle, perhaps still running
     sim::tactical::VictoryRules victory_;
     sim::tactical::EconomyRules economy_;
     std::unique_ptr<BattleDrawBindings> draw_bindings_;
@@ -74,7 +76,8 @@ struct BattleSourceState final {
     sim::tactical::PlayerId player_{};
     bool colorization_enabled_{true};
 
-    // Called last by every source: start_, tables_, economy_ and setup_ are final here.
+    // Called last by the local stages, prepare_native and bind_replay, one of which ends every source:
+    // start_, tables_, economy_ and setup_ are final here.
     void select_arrivals();
     [[nodiscard]] bool prepare_local(const vfs::Vfs&, const data::Catalog&, std::string&, LocalStartKind);
     [[nodiscard]] std::vector<std::function<bool(std::string&)>> local_stages(const vfs::Vfs&, const data::Catalog&, LocalStartKind);
@@ -87,11 +90,16 @@ struct BattleSourceState final {
         std::optional<sim::tactical::TacticalReplay>, std::optional<units::UnitTables>, std::string&);
 };
 
+// The first local stages, which run on the load worker: fixture + unit tables, start inputs, start + content, the scoring
+// script and the AI scripts. All are data and script work whose results only the joined load reads. The setup and the placed
+// ships after them stay on the main thread.
+inline constexpr std::size_t local_worker_stages = 5;
+
 class LocalSkirmishSource final : public BattleSource {
 public:
     explicit LocalSkirmishSource(LocalStartKind kind);
     [[nodiscard]] std::size_t offloaded_stages() const noexcept override {
-        return kind_ == LocalStartKind::selected ? 3 : 0;
+        return kind_ == LocalStartKind::selected ? local_worker_stages : 0;
     }
     [[nodiscard]] BattleAiCapability ai_capability() const noexcept override;
     [[nodiscard]] bool prepare(BattlePreparation&, const vfs::Vfs&, const data::Catalog&,
@@ -104,9 +112,7 @@ private:
 
 class AttractSource final : public BattleSource {
 public:
-    // Stages 1-3 (fixture + unit tables, start inputs, start + content) are pure data work; 4 (Lua) and 5 (members the
-    // frame loop reads) stay on the main thread.
-    [[nodiscard]] std::size_t offloaded_stages() const noexcept override { return 3; }
+    [[nodiscard]] std::size_t offloaded_stages() const noexcept override { return local_worker_stages; }
     [[nodiscard]] BattleAiCapability ai_capability() const noexcept override;
     [[nodiscard]] bool prepare(BattlePreparation&, const vfs::Vfs&, const data::Catalog&,
         std::string_view, std::string&) const override;

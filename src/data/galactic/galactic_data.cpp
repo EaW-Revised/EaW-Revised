@@ -1,9 +1,12 @@
 #include "galactic_internal.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/data/tag_trace.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "../xml_internal.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <span>
 #include <utility>
 
@@ -169,7 +172,7 @@ void Record::unknown_tags() const {
 void Record::issue(const IssueKind kind, const XmlNode* at, std::string tag, std::string value, std::string reason) const {
     Issue row;
     row.kind = kind;
-    row.file = at != nullptr ? at->source.logical_path : file_;
+    row.file = at != nullptr ? at->source.logical_path.str() : file_;
     row.line = at != nullptr ? at->source.line : 0;
     row.owner = owner_;
     row.tag = std::move(tag);
@@ -180,7 +183,7 @@ void Record::issue(const IssueKind kind, const XmlNode* at, std::string tag, std
 
 std::vector<const Definition*> layers_of(const Catalog& catalog, const Definition& definition,
     std::vector<Issue>& issues) {
-    auto resolved = catalog.resolve(definition.id, definition.category);
+    auto resolved = catalog.resolve_shared(definition.id, definition.category);
     if (!resolved) {
         Issue row;
         row.kind = IssueKind::dangling_reference;
@@ -193,7 +196,7 @@ std::vector<const Definition*> layers_of(const Catalog& catalog, const Definitio
         return {&definition};
     }
     std::vector<const Definition*> layers;
-    for (const auto& name : resolved.value().chain) {
+    for (const auto& name : resolved.value()->chain) {
         const auto* layer = catalog.find(name, definition.category);
         if (layer != nullptr) layers.push_back(layer);
     }
@@ -326,6 +329,26 @@ const Constant* GalacticData::constant(const std::string_view tag) const noexcep
         if (ascii_iequals(value.tag, tag)) return &value;
     }
     return nullptr;
+}
+
+core::Result<std::shared_ptr<const GalacticData>> shared_galactic_data(const vfs::Vfs& filesystem, const Catalog& catalog) {
+    using Result = core::Result<std::shared_ptr<const GalacticData>>;
+    struct Last {
+        std::uint64_t catalog{};
+        std::string view;
+        std::shared_ptr<const GalacticData> data;
+    };
+    static std::mutex mutex;
+    static Last last;
+    const auto view = tag_trace::enabled() ? std::nullopt : filesystem.view_identity();
+    // Held across the load: a second asker of the same pair waits for this one instead of loading it again.
+    const std::lock_guard lock(mutex);
+    if (view && last.data && last.catalog == catalog.generation() && last.view == *view) return Result::success(last.data);
+    auto loaded = load_galactic_data(filesystem, catalog);
+    if (!loaded) return Result::failure(loaded.error());
+    auto data = std::make_shared<const GalacticData>(std::move(loaded).value());
+    if (view) last = {catalog.generation(), *view, data};
+    return Result::success(std::move(data));
 }
 
 core::Result<GalacticData> load_galactic_data(const vfs::Vfs& filesystem, const Catalog& catalog) {

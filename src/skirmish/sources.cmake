@@ -5,6 +5,7 @@ set(EAWR_SKIRMISH_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/land_fog.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_start.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_terrain.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/land_weather.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ai.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/attract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/census.cpp"

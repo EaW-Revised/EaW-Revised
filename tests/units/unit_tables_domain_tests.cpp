@@ -217,7 +217,7 @@ void domain_tags() {
         // after the 1.5 space multiplier (AaW's Arc_Hammer at 960000 stays inside) is held at the bound with one warning.
         auto edited = *space.tables;
         edited.units[0].hull = eawr::sim::math::Fixed{};
-        edited.units[1].hull = eawr::sim::math::Fixed::from_raw(eawr::sim::tactical::max_durability_health * eawr::sim::math::Fixed::scale);
+        edited.units[1].hull = eawr::sim::math::Fixed::from_raw(eawr::sim::tactical::max_hull_health * eawr::sim::math::Fixed::scale);
         std::vector<eawr::core::Diagnostic> notes;
         const auto bounded = eawr::units::durability_table(edited, &notes);
         const auto profile_of = [&](const std::string& id) -> const eawr::sim::tactical::DurabilityProfile* {
@@ -228,10 +228,25 @@ void domain_tags() {
         };
         const auto* over = profile_of(edited.units[1].id);
         expect(bounded && !profile_of(edited.units[0].id) && over
-                && over->max_hull.raw() == eawr::sim::tactical::max_durability_health * eawr::sim::math::Fixed::scale
+                && over->max_hull.raw() == eawr::sim::tactical::max_hull_health * eawr::sim::math::Fixed::scale
                 && notes.size() == 1 && notes[0].severity == eawr::core::Severity::warning
                 && notes[0].message.find(edited.units[1].id) != std::string::npos,
             "SKI-25: no row for a zero hull; SKI-64: an over-bound hull is held at the bound and reported");
+        // #9971: the largest hull Alliance Rebellion's load check reported is 3,000,000,000. The warning names the hull after
+        // the multiplier, here 2,000,000,000 x 1.5; it is kept without a note.
+        edited.units[1].hull = eawr::sim::math::Fixed::from_raw(2'000'000'000 * eawr::sim::math::Fixed::scale);
+        notes.clear();
+        const auto large = eawr::units::durability_table(edited, &notes);
+        const auto* kept = large ? large.value().find(eawr::assets::object_type_crc(edited.units[1].id)) : nullptr;
+        expect(kept && kept->max_hull.raw() == 3'000'000'000 * eawr::sim::math::Fixed::scale && notes.empty(),
+            "SKI-64: a hull of 3,000,000,000 after the multiplier keeps its value");
+        // An authored 3,000,000,000 x 1.5 passes 2^32 and is still held there, with the warning.
+        edited.units[1].hull = eawr::sim::math::Fixed::from_raw(3'000'000'000 * eawr::sim::math::Fixed::scale);
+        notes.clear();
+        const auto clamped = eawr::units::durability_table(edited, &notes);
+        const auto* held = clamped ? clamped.value().find(eawr::assets::object_type_crc(edited.units[1].id)) : nullptr;
+        expect(held && held->max_hull.raw() == eawr::sim::tactical::max_hull_health * eawr::sim::math::Fixed::scale && notes.size() == 1,
+            "SKI-64: an authored 3,000,000,000 with the 1.5 multiplier is held at 2^32 and reported");
     }
 }
 

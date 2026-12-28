@@ -713,7 +713,7 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
     // WGT-121: an admitted authored structure needs its original owner binding
     // before the shared map builder can resolve ownership by faction.
     for (const auto& placement : input.map.placements) {
-        if (!skirmish::is_map_object_placement(placement) || !placement.owner_index || *placement.owner_index < 0
+        if ((!skirmish::is_map_object_placement(placement) && placement.map_load_spawns.empty()) || !placement.owner_index || *placement.owner_index < 0
             || static_cast<std::size_t>(*placement.owner_index) >= input.map.factions.size()
             || static_cast<std::int64_t>(placement.enable_at_level) > static_cast<std::int64_t>(record.station_level)) continue;
         const auto& faction = input.map.factions[static_cast<std::size_t>(*placement.owner_index)];
@@ -1162,7 +1162,8 @@ core::Result<std::vector<tt::CampaignUpgrade>> space_entry_upgrades(const Confli
         return false;
     };
     const auto preforce = [&](const auto& unit) {
-        return unit.role == battle::UnitRole::map_object || unit.state.entity_id == plan.conflict.station
+        return unit.role == battle::UnitRole::map_object || unit.role == battle::UnitRole::placed
+            || unit.state.entity_id == plan.conflict.station
             || std::any_of(plan.fixed_poses.begin(), plan.fixed_poses.end(), [&](const auto& pose) { return pose.first == unit.state.entity_id; });
     };
     std::vector<battle::StartUnit> frozen;
@@ -1173,8 +1174,9 @@ core::Result<std::vector<tt::CampaignUpgrade>> space_entry_upgrades(const Confli
     std::stable_sort(existing.begin(), existing.end(), [&](const auto* a, const auto* b) {
         const auto order = [&](const auto* u) {
             if (u->role == battle::UnitRole::map_object) return std::pair{0U, u->record};
+            if (u->role == battle::UnitRole::placed) return std::pair{1U, u->record};
             const auto at = std::find_if(plan.placements.begin(), plan.placements.end(), [&](const auto& p) { return p.force == u->state.entity_id; });
-            return std::pair{1U, at == plan.placements.end() ? 0U : at->creation_order};
+            return std::pair{2U, at == plan.placements.end() ? 0U : at->creation_order};
         };
         return order(a) < order(b);
     });

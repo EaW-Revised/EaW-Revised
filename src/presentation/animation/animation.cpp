@@ -211,6 +211,7 @@ struct Player::Track final {
     std::vector<std::uint8_t> visible;
     std::size_t translation_stride{1}, scale_stride{1}, rotation_stride{1}, visible_stride{1};
     std::string bone_name;
+    bool rests_in_base_pose{};
 };
 
 namespace {
@@ -383,7 +384,7 @@ core::Result<Player> Player::create(const assets::Model& model, const assets::An
         for (const auto& sample : source.samples) if (!finite(sample.translation) || !finite(sample.scale) || !finite(sample.rotation))
             return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation, "animation track has non-finite sample", animation->source.logical_path));
         Track track{by_name ? static_cast<std::size_t>(source.bone_index) : position, source.translation_interpolation, source.scale_interpolation,
-            source.rotation_interpolation, {}, {}, {}, {}, 1, 1, 1, 1, source.bone_name};
+            source.rotation_interpolation, {}, {}, {}, {}, 1, 1, 1, 1, source.bone_name, source.rests_in_base_pose};
         track.translation.reserve(source.samples.size());
         track.scale.reserve(source.samples.size());
         track.rotation.reserve(source.samples.size());
@@ -573,6 +574,35 @@ core::Result<void> Player::sample_transition(const std::uint64_t position, const
         const auto parent = bones_[index].parent;
         bone.model_asset = parent < 0 ? bone.local_asset
             : multiply(output.bones[static_cast<std::size_t>(parent)].model_asset, bone.local_asset);
+        bone.skin_asset = multiply(bone.model_asset, bones_[index].inverse_bind);
+    }
+    return core::Result<void>::success();
+}
+
+core::Result<void> Player::layer_position(const std::uint64_t position, const std::uint32_t subdivisions, Pose& pose) const {
+    if (pose.bones.size() != bones_.size())
+        return core::Result<void>::failure(failure(diagnostic_codes::invalid_request, "clip layer models differ"));
+    // Reuse the pose's second bone array, as sample_blend does.
+    Pose layer;
+    layer.bones.swap(pose.blend_scratch_);
+    auto sampled = sample_position(position, subdivisions, layer);
+    layer.bones.swap(pose.blend_scratch_);
+    if (!sampled) return sampled;
+    std::size_t first = bones_.size();
+    for (const Track& track : tracks_) {
+        auto& bone = pose.bones[track.bone];
+        const auto& over = pose.blend_scratch_[track.bone];
+        if (over.visible != bones_[track.bone].visible) bone.visible = over.visible;
+        if (track.rests_in_base_pose) continue;
+        bone.local_asset = over.local_asset;
+        first = std::min(first, track.bone);
+    }
+    // Parents precede children, so one pass from the first changed bone carries every descendant.
+    for (std::size_t index = first; index < bones_.size(); ++index) {
+        auto& bone = pose.bones[index];
+        const Matrix parent = bones_[index].parent < 0 ? identity_matrix()
+            : pose.bones[static_cast<std::size_t>(bones_[index].parent)].model_asset;
+        bone.model_asset = multiply(parent, bone.local_asset);
         bone.skin_asset = multiply(bone.model_asset, bones_[index].inverse_bind);
     }
     return core::Result<void>::success();

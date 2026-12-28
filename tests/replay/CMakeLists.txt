@@ -264,7 +264,7 @@ add_test(
 )
 # Skirmish battle saves in a live session: save at a tick, load it, continue with equal hashes (1 and 8 workers).
 add_executable(live_save_tests live_save_tests.cpp)
-target_link_libraries(live_save_tests PRIVATE eawr::checkpoint eawr::platform)
+target_link_libraries(live_save_tests PRIVATE eawr::checkpoint eawr::platform eawr::ui_model)
 target_compile_features(live_save_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(live_save_tests)
 add_test(NAME live_save_contracts COMMAND live_save_tests "${EAWR_REPLAY_FIXTURES}")
@@ -313,6 +313,8 @@ add_test(
         "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_compare_replay_hashes.py"
         --tool "${CMAKE_CURRENT_LIST_DIR}/../../tools/compare_replay_hashes.py"
 )
+add_test(NAME replay_compiler_matrix_contracts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_replay_compiler_matrix.py")
 
 set(EAWR_REPLAY_EVIDENCE_DIR "${CMAKE_BINARY_DIR}/replay-evidence")
 # The skirmish fixture carries a match identity, so its evidence run needs a game root (EAWR-MATCH-0002).
@@ -419,6 +421,7 @@ add_executable(tactical_combat_tests
     combat_targeting_tests.cpp
     combat_aim_tests.cpp
     combat_orders_tests.cpp
+    combat_rules_tests.cpp
 )
 target_link_libraries(tactical_combat_tests PRIVATE eawr::sim eawr::platform)
 target_compile_features(tactical_combat_tests PRIVATE cxx_std_20)

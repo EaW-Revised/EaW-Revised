@@ -795,7 +795,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
         map_input.selected = fact.planet;
         if (options.hud_fixture == "production" || options.hud_fixture == "production-unlocks") {
             // The chosen panel is what the HUD refresh restores on each selection (#6937); set both so the fixture's tab sticks.
-            state.space_tab_choice = true;
+            state.production_tabs.press_space();
             selected_hud.space_tab = true;
         }
         base_levels_visible = options.hud_fixture == "known" || options.hud_fixture == "masked"
@@ -849,6 +849,13 @@ void CaptureHudFixture::update_hud(GalacticMode::State& state) {
         if (hud_updates == 32) audio->sound(audio::GalacticSound::hack_success);
         if (hud_updates == 34) audio->sound(audio::GalacticSound::sabotage_success);
         if (hud_updates == 36) audio->sound(audio::GalacticSound::corruption_commencing);
+        // WGP-204: another player's sabotage plays that player's faction cue, whichever faction the seat plays.
+        if (hud_updates == 38) {
+            platform::LiveGalacticEvent published{};
+            published.feedback.emplace().kind = sim::galactic::GalacticFeedbackNotice::Kind::sabotage_success;
+            published.feedback->player = 1; published.feedback->acting_player = 2;
+            audio->consume(published, 1, "Underworld");
+        }
     }
     if (options.campaign == galactic_view::synthetic_campaign && options.hud_fixture == "objectives-audio" && audio) {
         if (const auto* icon = command_catalog.find("objective_icon"); icon && hud_updates == 5) {
@@ -989,7 +996,7 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             platform::LiveGameFrame frame;
             campaign::BattleResult result;
             result.conflict = view.conflict;
-            result.bounty = sim::math::Fixed::from_raw((corruption ? 0 : 42) * sim::math::Fixed::scale);
+            result.bounties = {{1, sim::math::Fixed::from_raw((corruption ? 0 : 42) * sim::math::Fixed::scale)}};
             frame.result = std::move(result);
             view.bounty = galactic_view::live_campaign_bounty(frame, view.conflict, 1, battle_text);
             if (corruption && view.bounty) view.bounty->benefits_from_corruption = true;

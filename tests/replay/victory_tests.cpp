@@ -758,17 +758,17 @@ void test_story_held_victory_order() {
     }
 }
 
-// TL-27: a story battle's background player (Pirates, no command flag) orders its own objects, as the original's scripts and
-// its AI do: the order is admitted, executed for its owner and kept by the replay. It still cannot leave the battle or issue a
-// debug command, and outside a story battle the same order is refused as before.
-void test_story_background_orders() {
+// TL-27: a background player (Neutral or Pirates, no command flag) orders its own objects in any battle, as the original's
+// scripts and its AI do: the order is admitted, executed for its owner and kept by the replay. It still cannot leave the
+// battle or issue a debug command.
+void test_background_orders(const bool story_battle) {
     const eawr::sim::InlineExecutor executor;
     const tactical::PlayerCommand stop{{0, 3, 0}, {6}, tactical::StopPayload{}};
-    auto story = setup();
-    story.story = tactical::StoryBattleSetup{};
-    story.debug_permitted = true;
-    auto created = tactical::TacticalSession::create(story, {}, durability(), {}, std::nullopt, {}, m2_rules());
-    expect(static_cast<bool>(created), "the story battle with a background player creates");
+    auto battle = setup();
+    if (story_battle) battle.story = tactical::StoryBattleSetup{};
+    battle.debug_permitted = true;
+    auto created = tactical::TacticalSession::create(battle, {}, durability(), {}, std::nullopt, {}, m2_rules());
+    expect(static_cast<bool>(created), "the battle with a background player creates");
     if (created) {
         auto session = std::move(created).value();
         expect(static_cast<bool>(session.submit(stop)), "TL-27: the background player's order on its own object is admitted");
@@ -786,20 +786,39 @@ void test_story_background_orders() {
                        return event.kind == tactical::EventKind::order_accepted && event.player == 3 && event.unit == 6;
                    }),
             "TL-27: the order is carried out for the object's owner");
-        const tactical::TacticalReplay replay{story, 2, {stop}};
+        const tactical::TacticalReplay replay{battle, 2, {stop}};
         const auto written = tactical::write_replay(replay);
         const auto parsed = written ? tactical::parse_replay(written.value())
             : eawr::core::Result<tactical::TacticalReplay>::failure(written.error());
-        expect(parsed && parsed.value().commands == replay.commands, "TL-27: a story replay keeps the background player's order");
+        expect(parsed && parsed.value().commands == replay.commands, "TL-27: the replay keeps the background player's order");
     }
-    auto skirmish = tactical::TacticalSession::create(setup(), {}, durability(), {}, std::nullopt, {}, m2_rules());
-    expect(static_cast<bool>(skirmish), "the battle without a story creates");
-    if (skirmish) {
-        const auto refused = skirmish.value().submit(stop);
-        expect(!refused && refused.error().code == tactical::diagnostic_codes::invalid_issuer,
-            "outside a story battle a player without the command flag issues no order");
+}
+
+// WGA-100, TL-27: a script's Give_Money pays any player that has an account in a space battle, a background one too. A
+// background player without an account gets an ordinary refusal; the battle goes on.
+void test_background_credits() {
+    const eawr::sim::InlineExecutor executor;
+    const tactical::PlayerCommand grant{{0, 3, 0}, {}, tactical::CreditGrantPayload{units(37)}};
+    for (const bool account : {true, false}) {
+        tactical::EconomyRules economy;
+        economy.players = {{1, units(1000), 0}, {2, units(1000), 0}};
+        if (account) economy.players.push_back({3, units(1000), 0});
+        auto created = tactical::TacticalSession::create(setup(), {}, durability(), {}, {}, {}, m2_rules(), {}, economy);
+        expect(static_cast<bool>(created), "the space battle with accounts creates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        expect(static_cast<bool>(session.submit(grant)), "TL-27: a background player's credit grant is admitted in space");
+        const auto stepped = session.step(executor);
+        expect(stepped && std::any_of(stepped.value().snapshot->events().begin(), stepped.value().snapshot->events().end(),
+                   [&](const tactical::Event& event) {
+                       return event.player == 3 && event.order == tactical::OrderKind::credit_grant
+                           && event.kind == (account ? tactical::EventKind::order_accepted : tactical::EventKind::order_rejected)
+                           && event.reason == (account ? tactical::RejectReason::none : tactical::RejectReason::no_economy);
+                   }),
+            "WGA-100: the grant is carried out only for a player with an account");
+        for (const auto& ledger : session.ledgers())
+            expect(ledger.credits == units(ledger.player == 3 ? 1037 : 1000), "WGA-100: only the named player is paid");
     }
-    expect(!tactical::write_replay({setup(), 2, {stop}}), "outside a story battle the replay refuses the order");
 }
 
 void test_conversion() {
@@ -1112,7 +1131,9 @@ int main(int argc, char** argv) {
     test_story_alliance_victory();
     test_story_alliance_hq_victory();
     test_story_held_victory_order();
-    test_story_background_orders();
+    test_background_orders(true);
+    test_background_orders(false);
+    test_background_credits();
     test_conversion();
     test_elimination_rollback();
     test_intentional_quit();

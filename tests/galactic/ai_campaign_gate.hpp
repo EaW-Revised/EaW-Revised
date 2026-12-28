@@ -450,6 +450,7 @@ inline Report run(cp::GameSession& game, const cp::GalacticAiRuntimeSetup& setup
     // the run only repeated comparisons the live run's canonical hash already covers.
     std::map<std::string, std::map<std::uint32_t, std::uint64_t>> retired;
     std::set<std::string> captured;
+    std::uint64_t refusals_seen{};
     const auto identities = ck::game_identities(game.galaxy().setup());
     std::map<gc::PlanetId, gc::PlayerId> ownership;
     std::map<eawr::sim::EntityId, gc::PlayerId> production_owners;
@@ -467,6 +468,12 @@ inline Report run(cp::GameSession& game, const cp::GalacticAiRuntimeSetup& setup
             }
             const auto tick = required(game.step(*setup.executor));
             tick_trace << tick.completed_tick << ' ' << tick.state_hash.get() << "\n";
+            // The ticks on which the consequence of a refused order was raised: they differ between the early and the late schedule, the
+            // hashes above must not (#12990).
+            if (view.apply_tally && view.apply_tally->refusals_queued != refusals_seen) {
+                std::cout << "GCAI-REFUSALS tick=" << tick.completed_tick << " raised=" << view.apply_tally->refusals_queued - refusals_seen << '\n';
+                refusals_seen = view.apply_tally->refusals_queued;
+            }
             check(interactive.value || !game.battle_summary_hold(),
                 "noninteractive campaign harness acquired a summary hold");
             for (auto& branch : branches) {

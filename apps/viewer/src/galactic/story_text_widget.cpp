@@ -1,4 +1,5 @@
 #include "story_text_widget.hpp"
+#include "battle_story_text.hpp"
 #include "galactic_mode_internal.hpp"
 #include "ui/font_provider.hpp"
 #include "eawr/presentation/ui/layout.hpp"
@@ -10,16 +11,13 @@
 #include <godot_cpp/classes/text_server.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/classes/time.hpp>
-#include <godot_cpp/classes/v_box_container.hpp>
+
+#include <functional>
 
 namespace eawr::presentation::godot_backend {
 namespace story = sim::galactic::story;
 
 namespace {
-// The objective list's placeholder column, in reference units (UI-L1) so it keeps its place as the window changes size.
-constexpr float column_units = 420.0F;
-constexpr float margin_units = 24.0F;
-
 godot::Label* add_label(godot::Control& parent, const godot::String& text, const godot::Color& colour) {
     auto* label = memnew(godot::Label);
     label->set_text(text);
@@ -75,8 +73,13 @@ void StoryTextWidget::build(GalacticMode::State& state) {
     rows_ = memnew(godot::Control);
     rows_->set_anchors_and_offsets_preset(godot::Control::PRESET_FULL_RECT);
     rows_->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
-    objectives_ = memnew(godot::VBoxContainer);
+    objectives_ = memnew(godot::Control);
+    objectives_->set_name("galactic_story_objectives");
+    objectives_->set_anchors_and_offsets_preset(godot::Control::PRESET_FULL_RECT);
     objectives_->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+    if (state.hud_fonts)
+        objective_look_ = objective_panel_look(state.command_catalog, *state.hud_fonts, "english",
+            [&state](const std::string& name, const char*) { return state.command_texture(name); });
     root_->add_child(rows_); root_->add_child(objectives_);
     state.hud->add_child(root_);
 }
@@ -106,7 +109,9 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
     // The signature of what would be drawn: the rows are rebuilt only when it changes.
     const std::string layout = std::to_string(width) + "x" + std::to_string(height) + (cinematic ? "c" : "");
     std::string signature = layout + ";";
-    if (model_.objectives_visible()) for (const auto& row : model_.objectives())
+    // WGP-212: the objective list is not drawn while a cinematic hides the command bar.
+    const bool objectives = objective_look_ && model_.objectives_visible() && !cinematic;
+    if (objectives) for (const auto& row : model_.objectives())
         signature += "O" + std::to_string(row.number) + ":" + std::to_string(static_cast<int>(row.status)) + ":" + row.text_id + ";";
     for (const auto& line : model_.lines()) signature += "L" + std::to_string(line.identity) + ";";
     const float wall_now = static_cast<float>(godot::Time::get_singleton()->get_ticks_msec()) / 1000.0F;
@@ -114,20 +119,11 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
         const bool resized = drawn_.substr(0, drawn_.find(';')) != layout;
         drawn_ = std::move(signature);
         clear(*objectives_); clear(*rows_);
-        // The objective list: placeholder chrome in the top-right corner.
-        const auto objective_pixels = std::max(1, presentation::ui::font_pixel_height(8, height));
-        const auto column = static_cast<float>(column_units * space.scale), margin = static_cast<float>(margin_units * space.scale);
-        objectives_->set_position({static_cast<float>(width) - column - margin, 4.0F * margin});
-        objectives_->set_size({column, 0.0F});
-        if (model_.objectives_visible()) for (const auto& row : model_.objectives()) {
-            using Status = story::ObjectiveStatus;
-            const auto colour = row.status == Status::complete ? godot::Color(0.5F, 0.5F, 0.5F)
-                : row.status == Status::failed ? godot::Color(1.0F, 0.0F, 0.0F) : godot::Color(1, 1, 1);
-            auto* label = add_label(*objectives_, godot::String::utf8((std::to_string(row.number) + ". " + resolve(row.text_id)).c_str()), colour);
-            label->set_custom_minimum_size({column, 0});
-            label->set_autowrap_mode(godot::TextServer::AUTOWRAP_WORD_SMART);
-            label->add_theme_font_size_override("font_size", objective_pixels);
-        }
+        // WGP-209..211: the command bar's objective panel, as in a battle (the debug build's objective display has no mode
+        // gate).
+        if (objectives)
+            draw_objective_panel(*objectives_, *objective_look_, model_.objectives(),
+                std::function<std::string(const std::string&)>(resolve), space);
         auto previous = std::move(revealed_);
         revealed_.clear();
         if (rows_drawn) {

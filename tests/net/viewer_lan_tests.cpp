@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -84,9 +85,67 @@ void pause_departure_contracts() {
     expect(!adapter.clock.paused, "no human left: the hold is cleared so AI fallback can run");
 }
 
+// #12483: orders that wait while the match is paused have a byte budget per seat. A seat that fills its own loses only its own
+// further orders: the match goes on, and the other seat's order and every order that fitted run on resume.
+void paused_order_budget_is_per_seat() {
+    stage = "paused order budget per seat";
+    using Adapter = viewer::lan_detail::LiveAdapter;
+    const std::vector<net::SetupSeat> roster{{0, {1}, 1}, {1, {2}, 2}};
+    std::vector<std::string> hashes;
+    for (int peer = 0; peer < 2; ++peer) {
+        Adapter adapter(human_setup(2), roster, nullptr);
+        eawr::platform::LiveStepContext context;
+        context.advance_allowed = true;
+        std::uint64_t world = 0, sequence = 0;
+        std::map<tactical::PlayerId, std::size_t> ran;
+        context.completed_tick = [&] { return world; };
+        context.state_hash = [&] { return std::to_string(world); };
+        context.install = [&](std::span<const tactical::PlayerCommand> commands) {
+            for (const auto& command : commands) ++ran[command.key.player_id];
+            return eawr::core::Result<void>::success();
+        };
+        context.step = [&] { ++world; return eawr::core::Result<void>::success(); };
+        adapter.context = &context;
+        const auto tick = [&](std::vector<net::SeatInput> inputs) { require(adapter.install(inputs)); require(adapter.step()); };
+        const auto pause = [&](bool paused) {
+            const sim::SeatCommandKey key{adapter.completed_tick(), {2}, sequence++};
+            return net::SeatInput{key, require(net::encode_match_pause(paused))};
+        };
+        const auto move = [&](std::uint32_t seat, std::uint64_t at) {
+            net::LocalIntent intent; intent.payload = tactical::MovePayload{};
+            for (std::uint32_t unit = 1; unit <= 1000; ++unit) intent.units.push_back(unit);
+            const sim::SeatCommandKey key{adapter.completed_tick(), {seat}, at};
+            return net::SeatInput{key, require(net::encode_tactical_input(key, {{seat}, seat, true, false}, intent))};
+        };
+        tick({pause(true)});
+        std::size_t order_bytes = 0;
+        for (int round = 0; round < 2; ++round) {
+            std::vector<net::SeatInput> turn;
+            for (int count = 0; count < 100; ++count) turn.push_back(move(2, sequence++));
+            order_bytes = turn.front().bytes.size();
+            tick(std::move(turn));
+            if (round == 0) expect(adapter.orders_dropped.empty(), "an honest burst of 100 large orders while paused all waits");
+        }
+        tick({move(1, 0)});
+        const auto fitted = net::max_batch_bytes / order_bytes;
+        expect(fitted < 200 && adapter.orders_dropped.size() == 1 && adapter.orders_dropped.contains(sim::SeatId{2})
+            && adapter.orders_dropped.at(sim::SeatId{2}) == 200 - fitted, "only the flooding seat loses orders");
+        tick({pause(false)});
+        expect(!adapter.clock.paused && world == 1 && ran[1] == 1 && ran[2] == fitted, "on resume every order that fitted runs");
+        tick({move(2, sequence++)});
+        expect(ran[2] == fitted + 1, "the budget is free again after the resume");
+        const auto share = sim::seat_order_share(tactical::max_commands, roster.size());
+        tick({move(1, 1), move(2, share)});
+        expect(ran[1] == 2 && ran[2] == fitted + 1, "past its share of the battle's orders a seat's order is dropped, the other's runs");
+        hashes.push_back(adapter.state_hash());
+    }
+    expect(hashes[0] == hashes[1], "both peers agree on the queue and the clock");
+}
+
 void multiplayer_pause_contracts() {
     stage = "multiplayer pause, journal and liveness";
     pause_departure_contracts();
+    paused_order_budget_is_per_seat();
     using Adapter = viewer::lan_detail::LiveAdapter;
     using Change = net::MatchPauseClock::Change;
     net::MatchPauseClock limiter;
@@ -220,6 +279,31 @@ void multiplayer_pause_contracts() {
             expect(!live->failure() && playback->complete() && live->record() == world_recording,
                 "viewer playback reconstructs every control boundary using the unchanged world recording");
         }
+        if (count == 2) {
+            // legacy #7472: a journal has no transport, so real-time playback calls its driver for due ticks only, paused or not.
+            auto playback = std::make_shared<viewer::lan_detail::LivePauseReplay>(initial, roster, journal);
+            auto idle_calls = std::make_shared<std::atomic<unsigned>>(0);
+            eawr::platform::LiveSession::Options playback_options;
+            playback_options.workers = workers;
+            playback_options.pacing = eawr::platform::LiveSession::Pacing::real_time;
+            playback_options.target_rate = 60;
+            playback_options.initially_paused = true;
+            playback_options.recorded_step_driver = [playback, idle_calls](eawr::platform::LiveStepContext& context,
+                std::span<const tactical::PlayerCommand> recorded, std::uint64_t) {
+                if (!context.advance_allowed) ++*idle_calls;
+                return playback->step(context, recorded);
+            };
+            const auto world_recording = worlds[0].record();
+            auto live = require(eawr::platform::LiveSession::start(world_recording, tables, playback_options));
+            live->halt_at(world_recording.final_tick_count);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            live->set_paused(false);
+            expect(live->wait_for(world_recording.final_tick_count, std::chrono::seconds(30)), "real-time playback reaches the recording's end");
+            live->stop();
+            expect(idle_calls->load() == 0, "playback is not serviced between ticks: " + std::to_string(idle_calls->load()) + " idle calls");
+            expect(!live->failure() && playback->complete() && live->record() == world_recording,
+                "real-time playback reproduces the recording and every journalled digest");
+        }
         auto truncated = encoded; truncated.pop_back();
         expect(!net::parse_match_pause_replay(truncated), "truncated journal refused");
         // Physical loss still terminates a paused session; no pause exemption hides it.
@@ -234,6 +318,34 @@ void multiplayer_pause_contracts() {
         }
         expect(lost && adapters[0]->clock.paused, "real drop while paused is still detected");
     }
+}
+
+// A live transport driver is serviced between two ticks and while the battle is held (legacy #7472 keeps this for live matches).
+void live_driver_service_contract() {
+    stage = "live driver service cadence";
+    auto idle = std::make_shared<std::atomic<unsigned>>(0);
+    eawr::platform::LiveSession::Options options;
+    options.workers = 1;
+    options.pacing = eawr::platform::LiveSession::Pacing::real_time;
+    options.target_rate = 10;
+    options.initially_paused = true;
+    options.step_driver = [idle](eawr::platform::LiveStepContext& context, std::span<const tactical::PlayerCommand>, std::uint64_t) {
+        using Advanced = eawr::core::Result<bool>;
+        if (!context.advance_allowed) { ++*idle; return Advanced::success(false); }
+        auto stepped = context.step();
+        return stepped ? Advanced::success(true) : Advanced::failure(stepped.error());
+    };
+    auto live = require(eawr::platform::LiveSession::start(human_setup(2), content(), options));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (idle->load() < 3 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    expect(idle->load() >= 3 && live->completed_tick() == 0, "a held live match still services its transport");
+    live->set_paused(false);
+    expect(live->wait_for(1, std::chrono::seconds(10)), "the resumed live match runs");
+    const auto before = idle->load();
+    expect(live->wait_for(4, std::chrono::seconds(10)) && idle->load() >= before + 3,
+        "a healthy live match services its transport between ticks");
+    live->stop();
+    expect(!live->failure(), "the live driver ran cleanly");
 }
 
 void diagnostic_contract() {
@@ -283,6 +395,11 @@ void diagnostic_contract() {
     loss.diagnostic_code = "EAWR-NET-0106"; loss.message = "Connection lost: the match could not continue.\nNamed opponent\nEAWR-NET-0106";
     expect(viewer::lan_message(loss) == loss.message && !loss.victory,
         "terminal timeout keeps named connection-loss text instead of generic timeout or victory copy");
+    const auto setup_loss = viewer::make_fake_lan_match("failed_peer")->view();
+    expect(viewer::lan_connection_loss(setup_loss.diagnostic_code)
+        && viewer::lan_message(setup_loss).find("lost during game setup") != std::string::npos
+        && viewer::lan_message(setup_loss).find("EAWR-NET-0305") != std::string::npos,
+        "a dropped setup link is reported as a connection loss with its code");
     for (const auto code : {net::mesh_errors::no_majority, net::mesh_errors::no_decision, net::mesh_errors::overlap}) {
         expect(!viewer::lan_connection_loss(code), "mesh decisions retain their own curated failure text");
     }
@@ -295,6 +412,8 @@ void input_timing_wiring_contract() {
     stage = "input timing wiring";
     {
         viewer::OnlineMatchOptions options; options.build_identity = "local-build";
+        expect(options.hash_exchange_every == net::default_hash_exchange_every,
+            "an online match exchanges desync hashes at the shared default interval unless a caller asks for another");
         auto online = viewer::make_online_match(options);
         net::OnlineRoomAdmission admission; admission.room = std::string(32, 'a');
         admission.build_identity = "foreign-build";
@@ -1100,8 +1219,7 @@ static void admission_content_contracts() {
         "mod content/order differs at layer 1: Build version mod; host abcdef01 vs you abcdef02; update the Workshop item 123 on both PCs");
     expect(viewer::online_start_failure_text(refused, viewer::LanReason::refused, false) == refused.message,
         "online skirmish content refusal retains both values and Workshop hint in player text");
-    const auto missing_map = net::lobby_diagnostic(net::LobbyReason::invalid_choice,
-        "The selected map is unavailable. Install the same map on both computers.");
+    const auto missing_map = net::lobby_missing_map_diagnostic("data/art/maps/test.ted");
     expect(viewer::online_start_failure_text(missing_map, viewer::LanReason::refused, false) == missing_map.message,
         "online skirmish retains the selected-map refusal");
     const auto root = std::filesystem::temp_directory_path() / ("eawr-room-content-"
@@ -1169,10 +1287,14 @@ static void admission_content_contracts() {
         {"Host", "Empire", 0, 1, 1}, 1, {"data/art/maps/test.ted", {0}}, host_hooks));
     auto missing_room_guest = require(net::LobbySession::join(missing_guest, "missing-map", 0, missing_hooks));
     require(missing_room_host.admit(1, "guest", {"Guest", "Rebel", 1, 2, 2}, 2, missing_room_host.snapshot().revision));
+    require(missing_room_guest.pump(++missing_network.round));
+    require(missing_room_host.pump(++missing_network.round));
     const auto missing_result = missing_room_guest.pump(++missing_network.round);
     expect(!missing_result && missing_result.error().message == missing_map.message
         && missing_result.error().code != "EAWR-NET-1609" && missing_result.error().code != "EAWR-NET-1760",
         "a missing selected map returns its own refusal at admission");
+    expect(missing_room_host.notice() && missing_room_host.notice()->message == "Guest: " + missing_map.message
+        && missing_room_host.snapshot().seats.size() == 1, "the host is told which player lacks which map");
     std::filesystem::remove(root / "guest/art/maps/test.ted");
     expect(identify("guest", "Fixture", {}).digest == host.digest, "a different local map list does not affect room admission");
     deferred_content_start_contract();
@@ -1183,23 +1305,64 @@ static void load_transport_pump_contracts() {
     using namespace std::chrono_literals;
     struct Pair {
         viewer::lan_detail::BufferedTransport host;
-        std::unique_ptr<net::TcpTransport> peer;
-        Pair() {
+        std::unique_ptr<net::TcpTransport> peer, extra;
+        explicit Pair(bool three_seats = false) {
             net::TcpOptions options; options.build_identity = "load-pump-test";
+            if (three_seats) options.peers = 3;
             options.keepalive = 50ms; options.timeout = 1000ms;
             auto listener = require(net::TcpTransport::host("127.0.0.1", 0, options));
             const auto port = listener->port();
             host.tcp = std::make_unique<viewer::MatchTransport>(std::move(listener));
-            peer = require(net::TcpTransport::connect("127.0.0.1", port, options));
+            const auto connect = [&](net::PeerIndex seat) {
+                options.seat = seat;
+                return require(net::TcpTransport::connect("127.0.0.1", port, options));
+            };
+            peer = connect(1);
+            if (three_seats) extra = connect(2);
             const auto deadline = Clock::now() + 5s;
             do {
                 (void)host.tcp->poll(); (void)peer->poll();
-                if (host.tcp->link(1) == net::LinkState::open && peer->link(0) == net::LinkState::open) return;
+                if (extra) (void)extra->poll();
+                if (host.tcp->link(1) == net::LinkState::open && peer->link(0) == net::LinkState::open
+                    && (!extra || (host.tcp->link(2) == net::LinkState::open && extra->link(0) == net::LinkState::open))) return;
                 expect(Clock::now() < deadline, "load pump pair connects");
                 std::this_thread::sleep_for(1ms);
             } while (true);
         }
     };
+    {
+        Pair room(true);
+        // Seed the handover just below one sender's share so the native receive queue
+        // never has to overflow. Interleave another seat's reports with that backlog.
+        const std::vector<std::uint8_t> payload(1024 * 1024, 7);
+        std::vector<std::vector<std::uint8_t>> reports;
+        for (unsigned i = 0; i < 7; ++i) {
+            room.host.pending.push_back({2, payload});
+            net::MeshLinkReport report;
+            report.revision = i;
+            reports.push_back(require(net::encode_mesh_report(report, 0, 3)));
+            room.host.pending.push_back({1, reports.back()});
+            room.host.pending_bytes += payload.size() + reports.back().size();
+        }
+        viewer::lan_detail::LoadTransportPump pump(room.host);
+        expect(static_cast<bool>(room.extra->send(0, payload)), "queue the frame crossing the sender's loading budget");
+        const auto deadline = Clock::now() + 5s;
+        while (room.extra->link(0) == net::LinkState::open && Clock::now() < deadline) {
+            (void)room.peer->poll(); (void)room.extra->poll();
+            std::this_thread::sleep_for(1ms);
+        }
+        pump.stop();
+        expect(!pump.failure(), "one sender cannot fail the loading handover");
+        expect(room.host.link(2) == net::LinkState::closed && room.extra->link(0) == net::LinkState::closed,
+            "exceeding the loading budget closes the sender's link");
+        expect(room.host.link(1) == net::LinkState::open && room.peer->link(0) == net::LinkState::open,
+            "the other seat stays connected");
+        for (const auto& report : reports) {
+            const auto received = room.host.poll();
+            expect(received && received->from == 1 && received->frame == report, "other seat's reports retain their order");
+        }
+        expect(room.host.pending_bytes == 0 && !room.host.poll(), "discarded frames leave no backlog or byte charge");
+    }
     {
         Pair pair;
         viewer::lan_detail::LoadTransportPump pump(pair.host);
@@ -1299,13 +1462,109 @@ static void load_transport_pump_contracts() {
     }
 }
 
+// #12492: credential messages reach the match transport before the lobby or the lockstep session sees them, from any peer.
+static void stray_credential_contracts() {
+    using namespace std::chrono_literals;
+    struct Room {
+        std::array<viewer::lan_detail::BufferedTransport, 3> seat; // By dialling order; seat[0] is the host.
+        Room() {
+            net::TcpOptions options; options.build_identity = "stray-credential-test"; options.peers = 3;
+            auto listener = require(net::TcpTransport::host("127.0.0.1", 0, options));
+            const auto port = listener->port();
+            seat[0].tcp = std::make_unique<viewer::MatchTransport>(std::move(listener));
+            for (unsigned guest = 1; guest < 3; ++guest)
+                seat[guest].tcp = std::make_unique<viewer::MatchTransport>(require(net::TcpTransport::connect("127.0.0.1", port, options)));
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            const auto open = [&] {
+                for (auto& peer : seat) for (net::PeerIndex other = 0; other < 3; ++other)
+                    if (other != peer.self() && peer.link(other) != net::LinkState::open) return false;
+                return true;
+            };
+            while (!open()) {
+                expect(std::chrono::steady_clock::now() < deadline, "stray credential room connects");
+                for (auto& peer : seat) (void)peer.tcp->poll();
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        // Sends the frames, then an ordinary message on the same stream. True when that message arrives behind them.
+        bool passes(unsigned from, unsigned to, const std::vector<Bytes>& frames) {
+            for (const auto& frame : frames) require(seat[from].send(seat[to].self(), frame));
+            const Bytes ordinary{net::sealed_batch_kind, 1, 2, 3};
+            require(seat[from].send(seat[to].self(), ordinary));
+            for (unsigned round = 0; round < 500; ++round) {
+                (void)seat[from].tcp->poll();
+                if (const auto received = seat[to].poll()) return received->from == seat[from].self() && received->frame == ordinary;
+                std::this_thread::sleep_for(1ms);
+            }
+            return false;
+        }
+    };
+    const Bytes delivery{net::lan_credentials_kind}, acknowledgement{net::lan_credentials_ack_kind};
+    for (const bool provider : {false, true}) {
+        Room room;
+        if (provider) for (auto& peer : room.seat) peer.credentials = std::make_shared<net::LanReconnectCredentials>();
+        const std::string with = provider ? " with a provider" : " without a provider";
+        const auto quiet = [&](unsigned from, unsigned to, const std::vector<Bytes>& frames, const std::string& what) {
+            expect(room.passes(from, to, frames), what + with + ": the next message of that seat still arrives");
+            expect(!room.seat[to].credential_error, what + with + " is dropped");
+        };
+        quiet(1, 0, {acknowledgement, delivery}, "a guest's credential message at the host");
+        quiet(1, 2, {delivery, acknowledgement}, "a guest's credential message at another guest");
+        quiet(0, 1, {acknowledgement}, "an acknowledgement at a guest");
+        quiet(1, 0, std::vector<Bytes>(300, acknowledgement), "a long run of acknowledgements");
+        // The host does have the authority to deliver: what a guest cannot use refuses the setup, with the same codes as before.
+        expect(room.passes(0, 1, {delivery}), "the host's delivery does not block its stream");
+        expect(room.seat[1].credential_error && room.seat[1].credential_error->code == (provider ? "EAWR-NET-1024" : "EAWR-NET-1025"),
+            "an unusable delivery from the host" + with + " refuses the setup");
+        // Once the match runs, that is over: nothing is carried in, and not even the host can end it this way.
+        for (auto& peer : room.seat) peer.start_match();
+        expect(!room.seat[1].credential_error, "a refusal from the lobby is not carried into the match");
+        quiet(0, 1, {delivery, acknowledgement}, "the host's credential message during the match");
+        quiet(2, 0, {acknowledgement, delivery}, "a guest's credential message during the match");
+    }
+}
+
+// #11178: the match plays through BufferedTransport over MatchTransport; an online link's send-rate control and statistics reach
+// GNS through both (the mid-match recovery transfer is paced through them).
+static void send_rate_forwarding_contract() {
+    using namespace std::chrono_literals;
+    net::GnsOptions options; options.build_identity = "rate-forwarding";
+    auto hosted = require(net::GnsTransport::host("127.0.0.1", 0, options));
+    auto peer = require(net::GnsTransport::connect("127.0.0.1", hosted->port(), options));
+    viewer::lan_detail::BufferedTransport host;
+    expect(!host.set_send_rate_limits(1, 65'536, 65'536).controlled, "no stream means no send-rate control");
+    host.tcp = std::make_unique<viewer::MatchTransport>(std::move(hosted));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (host.tcp->link(1) != net::LinkState::open || peer->link(0) != net::LinkState::open) {
+        (void)host.tcp->poll(); (void)peer->poll();
+        expect(std::chrono::steady_clock::now() < deadline, "the GNS pair connects");
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto limited = host.set_send_rate_limits(1, 524'288, 524'288);
+    expect(limited.controlled, "send-rate limits reach the GNS connection");
+    expect(host.link_stats(1).has_value() == host.tcp->link_stats(1).has_value(), "link statistics are the GNS connection's");
+    expect(host.set_send_rate_limits(1, 65'536, 64U * 1024U * 1024U).controlled, "the bounds can be put back");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--send-rate-forwarding") {
+            if (!net::GnsTransport::available()) { std::cout << "skipped: GNS disabled\n"; return 77; }
+            send_rate_forwarding_contract(); viewer::shutdown_lan_drains(); return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--room-content") {
             admission_content_contracts(); viewer::shutdown_lan_drains(); return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--load-pump") {
             load_transport_pump_contracts(); viewer::shutdown_lan_drains(); return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--stray-credentials") {
+            stray_credential_contracts();
+            authoritative_staging(true);
+            for (const auto disagreement : {1, 2, 3, 4, 5, 6, 7, 8, 9}) loopback(false, false, false, 6, false, {}, {}, 1, false, disagreement);
+            viewer::shutdown_lan_drains();
+            std::cout << "stray credential contracts passed\n";
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pause") {
             multiplayer_pause_contracts(); viewer::shutdown_lan_drains(); return 0;
@@ -1324,7 +1583,7 @@ int main(int argc, char** argv) {
             std::cout << "transient-repair loop passed\n";
             return 0;
         }
-        admission_content_contracts(); load_transport_pump_contracts();
+        admission_content_contracts(); load_transport_pump_contracts(); stray_credential_contracts();
         long_session_contracts();
         viewer::LanView measured;
         measured.connected = true; measured.remote_endpoint = "127.0.0.1:47624";
@@ -1382,14 +1641,21 @@ int main(int argc, char** argv) {
             invalid->view().message.find("hostname") != std::string::npos, "invalid endpoint has clear corrective error text");
         recovery_presentation_contract();
         lan_ai_defaults_follow_authored_constraints(); lan_overflow_human_keeps_its_seat(); lobby_refusal_and_placeholder_contracts(); shared_builder_matches_former_live_encoding(); terminal_lobby_commands_are_inert();
-        close_one_mesh_edge(); editable_staging_team_rules(); ready_reaches_host_before_prepare(); advanced_options_three_peers(); cheats_flag_two_peers(); ai_difficulty_two_peers(); seat_controls_three_peers(); seat_controls_three_peers(true); authoritative_staging(false); authoritative_staging(true);
+        close_one_mesh_edge(); editable_staging_team_rules(); ready_reaches_host_before_prepare(); left_room_prepare_failure_is_silent(); advanced_options_three_peers(); cheats_flag_two_peers(); ai_difficulty_two_peers(); seat_controls_three_peers(); seat_controls_three_peers(true); lowest_vacant_row_admission_and_refill(); refusal_before_the_first_snapshot(); authoritative_staging(false); authoritative_staging(true);
         authoritative_staging(true, net::LobbyReason::kicked); authoritative_staging(true, net::LobbyReason::host_closed);
+        for (const auto load : {LoadCase::slow_guest, LoadCase::slow_host}) {
+            authoritative_staging(true, {}, load);
+            loopback(false, false, false, 0, false, {}, {}, 1, false, 0, false, load);
+        }
+        authoritative_staging(true, {}, LoadCase::silent_host);
+        seat_controls_three_peers(false, LoadCase::slow_guest);
         capacity_does_not_create_players();
+        arrival_during_a_departure();
         nine_seat_staging({1, 2, 3, 4, 5, 6, 7, 8, 9});
         nine_seat_staging({1, 2});
         staging_ingress_bounds();
         multiplayer_pause_contracts();
-        diagnostic_contract(); input_timing_wiring_contract(); player_row_parser(); refused_rosters(); edition_hint_contract();
+        diagnostic_contract(); live_driver_service_contract(); input_timing_wiring_contract(); player_row_parser(); refused_rosters(); edition_hint_contract();
         for (const auto count : {3U, 4U, 9U}) separate_mesh(count, false);
         for (const auto workers : {1U, 2U, 4U, 8U}) separate_mesh(8, false, false, workers);
         separate_mesh(4, true);
@@ -1412,7 +1678,7 @@ int main(int argc, char** argv) {
         }
         for (const auto workers : {1U, 2U, 4U, 8U})
             for (const auto recovery : {5, 6, 7}) loopback(false, false, false, recovery, false, {}, {}, workers);
-        for (const auto disagreement : {1, 2, 3, 4, 5, 6}) loopback(false, false, false, 6, false, {}, {}, 1, false, disagreement);
+        for (const auto disagreement : {1, 2, 3, 4, 5, 6, 7, 8, 9}) loopback(false, false, false, 6, false, {}, {}, 1, false, disagreement);
         for (const auto recovery : {8, 9}) loopback(false, false, false, recovery);
         for (const auto workers : {1U, 2U, 4U, 8U}) loopback(false, false, false, 5, false, {}, {}, workers, true);
         loopback(false, false, true);

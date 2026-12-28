@@ -14,6 +14,8 @@
 // there and decodes the combined pixel again. With MSAA it therefore sees the
 // decode's per-sample-saturated resolve.
 
+#include "picture_pass.hpp"
+
 #include "eawr/presentation/lighting/scene_bloom.hpp"
 
 #include <godot_cpp/classes/rd_shader_source.hpp>
@@ -135,7 +137,9 @@ enum Program : std::size_t { bright, blur, combine, program_count };
 struct Pipelines final {
     std::array<godot::RID, program_count> shaders;
     std::array<godot::RID, program_count> pipelines;
-    bool failed{};
+    BuildGate build;
+    PictureSets targets;
+    PictureGates gates;
 };
 
 inline Pipelines& pipelines() {
@@ -143,13 +147,20 @@ inline Pipelines& pipelines() {
     return value;
 }
 
-inline void disable(Pipelines& current, const char* reason) {
-    current.failed = true;
-    godot::UtilityFunctions::push_error("eawr scene bloom disabled: ", reason);
+inline void free_shaders(godot::RenderingDevice& device, Pipelines& current) {
+    // Freeing a shader also frees its pipeline and cached uniform sets.
+    for (const godot::RID& shader : current.shaders) {
+        if (shader.is_valid()) device.free_rid(shader);
+    }
+    current.shaders = {};
+    current.pipelines = {};
 }
 
+// The three programs, all or none.
 [[nodiscard]] inline bool build(godot::RenderingDevice& device, Pipelines& current) {
     using namespace godot;
+    if (current.pipelines[combine].is_valid()) return true;
+    if (!current.build.may_try(picture_pass::now_ms())) return false;
     const std::array<std::string_view, program_count> bodies{bright_glsl, blur_glsl, combine_glsl};
     for (std::size_t program = 0; program < program_count; ++program) {
         const String text = String::utf8(common_glsl.data(), static_cast<int64_t>(common_glsl.size()))
@@ -160,7 +171,9 @@ inline void disable(Pipelines& current, const char* reason) {
         source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, text);
         const Ref<RDShaderSPIRV> spirv = device.shader_compile_spirv_from_source(source);
         if (spirv.is_null() || !spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE).is_empty()) {
-            disable(current, "a bloom shader did not compile");
+            current.build.not_compiled();
+            UtilityFunctions::push_error("eawr scene bloom disabled: a bloom shader did not compile");
+            free_shaders(device, current);
             return false;
         }
         current.shaders[program] = device.shader_create_from_spirv(spirv);
@@ -168,7 +181,8 @@ inline void disable(Pipelines& current, const char* reason) {
             current.pipelines[program] = device.compute_pipeline_create(current.shaders[program]);
         }
         if (!current.pipelines[program].is_valid()) {
-            disable(current, "a bloom pipeline was not created");
+            current.build.refused(picture_pass::now_ms());
+            free_shaders(device, current);
             return false;
         }
     }
@@ -184,20 +198,23 @@ inline void disable(Pipelines& current, const char* reason) {
     return uniform;
 }
 
-template <typename Push>
-inline void dispatch(godot::RenderingDevice& device, const Program program, const godot::RID& input,
-                     const godot::RID& output, const Push& push, const godot::Vector2i& size) {
-    using namespace godot;
-    const Pipelines& current = pipelines();
-    TypedArray<RDUniform> uniforms;
+[[nodiscard]] inline godot::RID bind(godot::RenderingDevice& device, const Program program, const godot::RID& input,
+                                     const godot::RID& output) {
+    godot::TypedArray<godot::RDUniform> uniforms;
     uniforms.push_back(image_uniform(0, input));
     uniforms.push_back(image_uniform(1, output));
-    const RID set = UniformSetCacheRD::get_cache(current.shaders[program], 0, uniforms);
+    return picture_pass::uniform_set(device, pipelines().shaders[program], uniforms);
+}
+
+template <typename Push>
+inline void dispatch(godot::RenderingDevice& device, const Program program, const godot::RID& set, const Push& push,
+                     const godot::Vector2i& size) {
+    using namespace godot;
     PackedByteArray constants;
     constants.resize(sizeof(push));
     std::memcpy(constants.ptrw(), &push, sizeof(push));
     const int64_t list = device.compute_list_begin();
-    device.compute_list_bind_compute_pipeline(list, current.pipelines[program]);
+    device.compute_list_bind_compute_pipeline(list, pipelines().pipelines[program]);
     device.compute_list_bind_uniform_set(list, set, 0);
     device.compute_list_set_push_constant(list, constants, static_cast<uint32_t>(constants.size()));
     device.compute_list_dispatch(list, static_cast<uint32_t>((size.x + 7) / 8), static_cast<uint32_t>((size.y + 7) / 8), 1);
@@ -216,26 +233,60 @@ struct BlurPush final {
     float pad;
 };
 
-// The two bloom targets of these render buffers, (re)created at `size`.
-[[nodiscard]] inline std::array<godot::RID, 2> targets(godot::RenderSceneBuffersRD& buffers,
-                                                       godot::RenderingDevice& device, const godot::Vector2i& size) {
+// The two bloom targets of these render buffers at `size`, both or none (picture_gate.hpp).
+[[nodiscard]] inline std::optional<std::array<godot::RID, 2>> targets(godot::RenderSceneBuffersRD& buffers,
+    godot::RenderingDevice& device, Pipelines& current, const godot::Vector2i& size) {
     using namespace godot;
     const StringName context("eawr_scene_bloom");
     const std::array<StringName, 2> names{StringName("target_a"), StringName("target_b")};
-    if (buffers.has_texture(context, names[0])) {
-        const Ref<RDTextureFormat> format = device.texture_get_format(buffers.get_texture(context, names[0]));
-        if (format.is_valid() && static_cast<int32_t>(format->get_width()) == size.x
-            && static_cast<int32_t>(format->get_height()) == size.y) {
-            return {buffers.get_texture(context, names[0]), buffers.get_texture(context, names[1])};
+    const picture_pass::Image wanted{.format = RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM,
+        .usage = RenderingDevice::TEXTURE_USAGE_STORAGE_BIT};
+    const auto ready = [&](const std::size_t index) {
+        return buffers.has_texture(context, names[index])
+            && picture_pass::fits(device, buffers.get_texture(context, names[index]), size, wanted);
+    };
+    const auto drop = [&] { buffers.clear_context(context); };
+    const auto make = [&](const std::size_t index) {
+        static_cast<void>(buffers.create_texture(context, names[index], wanted.format, wanted.usage, wanted.samples, size,
+            1, 1, true, false));
+    };
+    if (!current.targets.ensure(picture_pass::id_of(buffers.get_render_target()), size.x, size.y, names.size(),
+            picture_pass::now_ms(), ready, drop, make)) return std::nullopt;
+    return std::array<RID, 2>{buffers.get_texture(context, names[0]), buffers.get_texture(context, names[1])};
+}
+
+// Bloom over every view of the decoded picture. Nothing is drawn unless every picture and uniform set of it exists; the
+// picture then simply keeps its decoded colours.
+[[nodiscard]] inline bool draw(godot::RenderingDevice& device, godot::RenderSceneBuffersRD& buffers, Pipelines& current,
+                               const godot::Vector2i& scene, const godot::Vector2i& extent, const float strength,
+                               const float cutoff, const float size) {
+    using namespace godot;
+    namespace bloom = lighting::bloom;
+    if (!build(device, current)) return false;
+    const std::optional<std::array<RID, 2>> made = targets(buffers, device, current, extent);
+    if (!made) return false;
+    const std::array<RID, 2>& ping_pong = *made;
+    const std::array<int32_t, 2> scene_size{scene.x, scene.y};
+    const std::array<int32_t, 2> bloom_size{extent.x, extent.y};
+    for (uint32_t view = 0; view < buffers.get_view_count(); ++view) {
+        const RID color = buffers.get_color_layer(view, false);
+        if (!picture_pass::fits(device, color, scene, {.format = RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT,
+                .usage = RenderingDevice::TEXTURE_USAGE_STORAGE_BIT})) return false;
+        const RID bright_set = bind(device, bright, color, ping_pong[0]);
+        const std::array<RID, 2> blur_sets{bind(device, blur, ping_pong[0], ping_pong[1]),
+            bind(device, blur, ping_pong[1], ping_pong[0])};
+        const RID combine_set = bind(device, combine, color, ping_pong[bloom::blur_iterations % 2U]);
+        if (!bright_set.is_valid() || !blur_sets[0].is_valid() || !blur_sets[1].is_valid() || !combine_set.is_valid()) {
+            return false;
         }
-        buffers.clear_context(context);
+        dispatch(device, bright, bright_set, ScenePush{scene_size, bloom_size, cutoff, {}}, extent);
+        for (uint32_t iteration = 0; iteration < bloom::blur_iterations; ++iteration) {
+            dispatch(device, blur, blur_sets[iteration % 2U],
+                     BlurPush{bloom_size, bloom::blur_offset(size, iteration), 0.0F}, extent);
+        }
+        dispatch(device, combine, combine_set, ScenePush{scene_size, bloom_size, strength, {}}, scene);
     }
-    std::array<RID, 2> result;
-    for (std::size_t index = 0; index < names.size(); ++index) {
-        result[index] = buffers.create_texture(context, names[index], RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM,
-            RenderingDevice::TEXTURE_USAGE_STORAGE_BIT, RenderingDevice::TEXTURE_SAMPLES_1, size, 1, 1, true, false);
-    }
-    return result;
+    return true;
 }
 
 // The compositor callback, on the render thread after the stored-value decode;
@@ -243,41 +294,20 @@ struct BlurPush final {
 inline void render(const int32_t, godot::RenderData* data, const float strength, const float cutoff,
                    const float size) {
     using namespace godot;
-    namespace bloom = lighting::bloom;
     RenderingDevice* device = RenderingServer::get_singleton()->get_rendering_device();
-    Pipelines& current = pipelines();
-    if (!device || !data || current.failed) return;
-    if (!current.pipelines[combine].is_valid() && !build(*device, current)) return;
+    if (!device || !data) return;
     const Ref<RenderSceneBuffers> generic = data->get_render_scene_buffers();
     auto* buffers = Object::cast_to<RenderSceneBuffersRD>(generic.ptr());
     if (!buffers) return;
+    // Only on colours the decode of this very frame has written.
+    const RID target = buffers->get_render_target();
+    if (!picture_pass::decoded().take(picture_pass::id_of(target))) return;
     const Vector2i scene = buffers->get_internal_size();
-    const Vector2i extent(bloom::target_extent(scene.x), bloom::target_extent(scene.y));
+    const Vector2i extent(lighting::bloom::target_extent(scene.x), lighting::bloom::target_extent(scene.y));
     if (extent.x <= 0 || extent.y <= 0) return;
-    const std::array<RID, 2> ping_pong = targets(*buffers, *device, extent);
-    if (!ping_pong[0].is_valid() || !ping_pong[1].is_valid()) {
-        disable(current, "the bloom targets were not created");
-        return;
-    }
-    const std::array<int32_t, 2> scene_size{scene.x, scene.y};
-    const std::array<int32_t, 2> bloom_size{extent.x, extent.y};
-    for (uint32_t view = 0; view < buffers->get_view_count(); ++view) {
-        const RID color = buffers->get_color_layer(view, false);
-        const Ref<RDTextureFormat> format = device->texture_get_format(color);
-        if (format.is_null() || format->get_format() != RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT
-            || (format->get_usage_bits() & RenderingDevice::TEXTURE_USAGE_STORAGE_BIT) == 0) {
-            disable(current, "the colour buffer is not a storable RGBA16F texture");
-            return;
-        }
-        dispatch(*device, bright, color, ping_pong[0], ScenePush{scene_size, bloom_size, cutoff, {}}, extent);
-        std::size_t source = 0;
-        for (uint32_t iteration = 0; iteration < bloom::blur_iterations; ++iteration) {
-            dispatch(*device, blur, ping_pong[source], ping_pong[1 - source],
-                     BlurPush{bloom_size, bloom::blur_offset(size, iteration), 0.0F}, extent);
-            source = 1 - source;
-        }
-        dispatch(*device, combine, color, ping_pong[source], ScenePush{scene_size, bloom_size, strength, {}}, scene);
-    }
+    Pipelines& current = pipelines();
+    const bool drawn = draw(*device, *buffers, current, scene, extent, strength, cutoff, size);
+    static_cast<void>(picture_pass::report(current.gates, target, drawn, "eawr scene bloom"));
 }
 
 // Frees the pipelines on the render thread; a later frame rebuilds them.
@@ -286,12 +316,7 @@ inline void free_pipelines() {
     Pipelines& current = pipelines();
     RenderingServer* rendering = RenderingServer::get_singleton();
     RenderingDevice* device = rendering ? rendering->get_rendering_device() : nullptr;
-    // Freeing a shader also frees its pipeline and cached uniform sets.
-    if (device) {
-        for (const RID& shader : current.shaders) {
-            if (shader.is_valid()) device->free_rid(shader);
-        }
-    }
+    if (device) free_shaders(*device, current);
     current = {};
 }
 

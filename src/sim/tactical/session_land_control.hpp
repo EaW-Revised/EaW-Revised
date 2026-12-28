@@ -247,12 +247,14 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
     static_cast<void>(land->movement.drop_order(target.squad));
     land->combat_state.targets.at(target.root->state.entity_id) = {};
     const auto original = vehicle.state.type_id;
+    std::array before{target.root->state, vehicle.state};
     vehicle.state.type_id = clone;
     land->ability_motion.erase(vehicle.state.entity_id);
     for (auto* object : {target.root, target.body}) {
         auto& state = object->state;
         state.owner = source.state.owner;
         state.controller_seat = source.state.controller_seat;
+        state.purchase_token = 0; // WLAI-24: a token counts purchases of the former owner only
         state.order = {};
         auto& binding = land->bindings.at(state.entity_id);
         binding.first = state.type_id;
@@ -264,13 +266,22 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
             if (prior && prior->object == state.entity_id) prior->owner = state.owner;
         }
     }
-    vehicle.abilities = initial_abilities(profile, abilities.autofire_default(source.state.owner));
+    if (target.root != target.body) land_owner_changed(std::move(before[0]), target.root->state);
+    land_owner_changed(std::move(before[1]), vehicle.state);
+    vehicle.abilities = initial_abilities(profile, autofire_default(source.state.owner));
     vehicle.abilities->slots[eject].ready_tick = completed_tick + land_recharge(live, vehicle, profile.abilities[eject]);
     auto view = source.script_view.value_or(ScriptViewState{});
     view.hidden = view.unselectable = true;
     source.script_view = view;
     land->ongoing_effects.emplace_back(session_detail::LandVehicleTheft{
         source.state.entity_id, vehicle.state.entity_id, original, completed_tick});
+}
+
+// The bookkeeping of one object that changed sides: its population share (LC-48) moves now, its victory test (WLAB-67/69)
+// waits for the census of this tick.
+inline void TacticalSession::Impl::land_owner_changed(UnitState before, const UnitState& after) {
+    if (const auto share = shares.find(after.entity_id); share != shares.end()) share->second.owner = after.owner;
+    land->owner_changes.push_back({std::move(before), after});
 }
 
 // Sparse ability commits run in command order. All members change ownership together.
@@ -284,18 +295,20 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
         auto& state = object.state;
         if (state.owner == source.state.owner) return;
         auto& binding = land->bindings.at(state.entity_id);
+        auto before = state;
         const auto original = state.type_id;
         const auto replacement = land->content.conversion_replacements.find(original);
         if (change_type && replacement != land->content.conversion_replacements.end()
             && combat.find(replacement->second) && durability.find(replacement->second)) {
             state.type_id = replacement->second;
             const auto* profile = abilities.find(state.type_id);
-            object.abilities = profile ? std::optional(initial_abilities(*profile, abilities.autofire_default(source.state.owner)))
+            object.abilities = profile ? std::optional(initial_abilities(*profile, autofire_default(source.state.owner)))
                                        : std::nullopt;
             land->ability_motion.erase(state.entity_id);
         }
         state.owner = source.state.owner;
         state.controller_seat = source.state.controller_seat;
+        state.purchase_token = 0; // WLAI-24: a token counts purchases of the former owner only
         state.order = {};
         if (object.combat) {
             object.combat->attack_target = invalid_entity_id;
@@ -304,6 +317,7 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
         }
         binding.first = state.type_id;
         binding.second = state.owner;
+        land_owner_changed(std::move(before), state);
         if (auto entry = land->static_roots.find(state.entity_id); entry != land->static_roots.end())
             entry->second.owner = state.owner;
         if (!land->garrison_entries.empty()) {
@@ -347,15 +361,45 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
     }
 }
 
-inline void TacticalSession::Impl::land_control_service(std::vector<LiveUnit>& live, std::vector<PlayerCommand>& damage) {
+namespace session_detail {
+// A forced walk (WLAB-53, LR11-41): replaces the squad's order with a move the game itself chose.
+inline bool send_land_squad(LandSession& land, std::vector<LiveUnit>& live, const std::size_t index, const math::Vec2 end,
+    const std::uint64_t now) {
+    const auto squad = land.movement.squads()[index];
+    auto* root = land_live_unit(live, squad.object);
+    const auto held = land.requests.find(squad.object);
+    if (!root || held == land.requests.end()) return false;
+    auto request = held->second;
+    request.start = squad.position;
+    request.end = end;
+    if (!place_land_move(land, request, squad.generic_team, false)) return false;
+    release_land_formation_member(land, squad.object);
+    static_cast<void>(land.movement.drop_order(index));
+    static_cast<void>(land.movement.set_formation(index, 0, {}));
+    land.searches.erase(squad.object);
+    held->second = request;
+    land.searches.emplace(squad.object, LandPathService::begin(land.occupancy, land.arena, request));
+    root->state.order = {};
+    root->state.order.kind = OrderKind::move;
+    root->state.order.issued_tick = now;
+    root->state.order.destination = {request.end.x, request.end.y, {}};
+    for (const auto& member : land.movement.members()) if (member.squad == index)
+        if (auto* child = land_live_unit(live, member.object)) child->state.order = root->state.order;
+    return true;
+}
+[[nodiscard]] inline LandBounds land_walk_bounds(const LandTerrain& terrain) {
+    return terrain.map_bounds().value_or(terrain.playable_bounds().value_or(LandBounds{
+        {}, {}, math::Fixed::from_raw(terrain.spacing().raw() * (terrain.width() - 1)),
+        math::Fixed::from_raw(terrain.spacing().raw() * (terrain.height() - 1))}));
+}
+} // namespace session_detail
+
+inline void TacticalSession::Impl::land_control_service(std::vector<LiveUnit>& live, std::vector<session_detail::LandObjectCommand>& damage) {
     if (land->ongoing_effects.empty()) return;
     using math::Fixed;
     const auto now = completed_tick;
     const auto squads = land->movement.squads();
-    const auto& terrain = land->occupancy.terrain();
-    const auto bounds = terrain.map_bounds().value_or(terrain.playable_bounds().value_or(LandBounds{
-        {}, {}, Fixed::from_raw(terrain.spacing().raw() * (terrain.width() - 1)),
-        Fixed::from_raw(terrain.spacing().raw() * (terrain.height() - 1))}));
+    const auto bounds = session_detail::land_walk_bounds(land->occupancy.terrain());
     // The path arena and order commits are shared. Visit only outstanding effects, in cast order.
     std::set<EntityId> confused;
     for (const auto& effect : land->ongoing_effects)
@@ -379,23 +423,8 @@ inline void TacticalSession::Impl::land_control_service(std::vector<LiveUnit>& l
                     || !math::try_add(low, offset, result)) return low;
                 return result;
             };
-            auto request = land->requests.at(wave->root);
-            request.start = group->position;
-            request.end = {draw(bounds.min_x, bounds.max_x), draw(bounds.min_y, bounds.max_y)};
-            if (!session_detail::place_land_move(*land, request, group->generic_team, false)) return true;
-            session_detail::release_land_formation_member(*land, wave->root);
-            const auto index = static_cast<std::size_t>(group - squads.begin());
-            static_cast<void>(land->movement.drop_order(index));
-            static_cast<void>(land->movement.set_formation(index, 0, {}));
-            land->searches.erase(wave->root);
-            land->requests.at(wave->root) = request;
-            land->searches.emplace(wave->root, LandPathService::begin(land->occupancy, land->arena, request));
-            root->state.order = {};
-            root->state.order.kind = OrderKind::move;
-            root->state.order.issued_tick = now;
-            root->state.order.destination = {request.end.x, request.end.y, {}};
-            for (const auto& member : land->movement.members()) if (member.squad == index)
-                if (auto* child = session_detail::land_live_unit(live, member.object)) child->state.order = root->state.order;
+            const math::Vec2 end{draw(bounds.min_x, bounds.max_x), draw(bounds.min_y, bounds.max_y)};
+            if (!session_detail::send_land_squad(*land, live, static_cast<std::size_t>(group - squads.begin()), end, now)) return true;
             wave->applied = true;
             return false;
         }
@@ -459,7 +488,7 @@ inline void TacticalSession::Impl::land_control_after_combat(std::vector<LiveUni
         if (slot && thief->abilities) {
             const auto& ability = profile->abilities[*slot];
             auto& capture = thief->abilities->slots[*slot];
-            static_cast<void>(deactivate_ability(ability, capture, completed_tick));
+            static_cast<void>(deactivate_ability(ability, capture, completed_tick, AbilityEndCause::target_lost));
             // WLAB-33 overrides the ordinary untimed modal switch (AB-12).
             capture.ready_tick = completed_tick + land_recharge(live, *thief, ability);
         }

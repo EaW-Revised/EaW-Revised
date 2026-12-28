@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/galactic/session.hpp"
 
 #include <atomic>
@@ -117,6 +118,9 @@ struct IntentCommitOptions {
     // The same for native invasion handles. Non-zero also means the lane's invasion block is reserved in the world, so an
     // invasion intent is readmitted with the world's invasion counter rewound to its own handle.
     std::uint64_t invasion_floor{};
+    // WGS-P10: players the AI no longer plays (a human took the faction over). What their AI decided before is refused; its cash,
+    // journal and release records keep their rules, so nothing the world already took is left open.
+    std::vector<sim::galactic::PlayerId> stood_down;
 };
 
 struct IntentCommitReport {
@@ -139,6 +143,8 @@ struct PlannedIntent {
 // Whether the apply refuses `record` wholesale as stale (identity floor). Judged at the step, against the session as it is then,
 // by the commit and the overlay alike, so the overlay never admits a record the apply refuses.
 [[nodiscard]] bool slice_step_stale(const sim::galactic::GalacticSession&, const IntentRecord&, const IntentCommitOptions&);
+// Whether the apply refuses this step without readmitting it: stale, or an order of a player in `stood_down`.
+[[nodiscard]] bool slice_step_refused(const sim::galactic::GalacticSession&, const PlayerIntent&, const IntentCommitOptions&);
 // The plan over `intents` in the order of order_slice_intents; it points into `intents`, which stay as they are.
 [[nodiscard]] std::vector<PlannedIntent> plan_slice(const std::vector<PlayerIntent>& intents);
 
@@ -149,5 +155,11 @@ struct PlannedIntent {
     std::vector<PlayerIntent> intents, const sim::PartitionExecutor&, const IntentCommitOptions& = {});
 [[nodiscard]] core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticSession&,
     IntentLedger&, const sim::PartitionExecutor&, const IntentCommitOptions& = {});
+
+// The Despawn calls among a slice's script commands, in call order: each removes its object from the world, journalled as a story
+// script's Despawn is. A target that is gone by then, or is not an object of the galaxy a script may remove (a planet), is
+// skipped. Call it after the slice's intents. A Despawn before a Spawn_Unit in one script call therefore takes effect after it,
+// on the same tick.
+[[nodiscard]] core::Result<void> apply_script_despawns(sim::galactic::GalacticSession&, std::span<const authoritative::ScriptCommand> commands);
 
 } // namespace eawr::script::foc::galactic_ai

@@ -57,6 +57,7 @@ struct HardpointAttachment final {
     std::string damage_particles;  // Damage_Particles bone name, empty when none
     std::string engine_particles;  // Engine_Particles bone name, empty when none
     bool hide_engine_particles_on_death{};  // Engine_Death_Hide_Engine_Particles
+    std::string attached_model{};  // the model file that composing the object attached, empty when nothing was
 };
 
 // A hardpoint's presentation state. A spawned object has every hardpoint
@@ -75,6 +76,12 @@ struct HardpointArt final {
     bool damage_particles{};
 };
 [[nodiscard]] HardpointArt hardpoint_art(HardpointState state) noexcept;
+
+// WST-12: whether a cloak hides the attached model of `hardpoint`. The original looks for it by its file name and hides the first
+// one it finds, so of several hardpoints with the same file only the first that still has its model disappears. Files are
+// compared as they were attached: `Turret` and `TURRET.ALO` are one, and a hardpoint whose model could not be attached has none.
+[[nodiscard]] bool cloak_hides_hardpoint(std::span<const HardpointAttachment> hardpoints, std::span<const HardpointState> states,
+                                         std::size_t hardpoint) noexcept;
 
 // Which hardpoint owns each mesh and proxy of the owner's model, by the
 // names the hardpoints declare (ASCII case-insensitive): a mesh named as a
@@ -138,6 +145,11 @@ enum class SpaceRole : std::uint8_t {
 // MeshShadowVolume and RSkinShadowVolume (.fx or .fxo) surfaces are stencil-shadow
 // geometry, never drawn in colour; the renderer's shadow map stands in for them.
 [[nodiscard]] bool is_shadow_volume_shader(std::string_view shader) noexcept;
+
+// A model casts a shadow only when it carries a shadow mesh, rigid or skinned (docs/rendering.md, Shadows). The viewer casts
+// from the visible meshes, so the surfaces of a model without one must be uploaded as not casting. A shadow mesh the file
+// hides casts none: the original submits no hidden mesh, to any pass.
+[[nodiscard]] bool model_casts_shadow(const assets::Model& model) noexcept;
 
 struct SpacePlacementDecision final {
     std::uint64_t scene_ordinal{};

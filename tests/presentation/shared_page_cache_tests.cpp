@@ -1,6 +1,7 @@
 // The shared decoded UI atlas page (#8579, src/presentation/godot/ui/shared_page_cache.hpp): engine-free contracts.
 #include "ui/shared_page_cache.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -150,6 +151,31 @@ int main() {
         auto broken = cache.acquire(key_of(stored_page("broken.tga", "m", "l")), [] { return Page(2, false); });
         cache.remember(stamp, broken);
         check(!cache.find(stamp), "a failed decode is never remembered");
+    }
+
+    {   // Whole pictures: one texture per file and drawn size, while something draws it.
+        detail::PictureIndex index;
+        std::vector<std::uint64_t> living{11, 12, 13};
+        const auto alive = [&](const std::uint64_t id) { return std::find(living.begin(), living.end(), id) != living.end(); };
+        const detail::AtlasStampKey file{"data/art/textures/back.tga", "m", "l", "C:/mod/back.tga", 64, 5, 0, 64};
+        check(index.find(file, alive).made.empty() && index.find(file, alive).sized(1920, 1080) == 0, "nothing made: nothing shared");
+        index.add(file, 3840, 2160, {1920, 1080, 11});
+        const auto found = index.find(file, alive);
+        check(found.sized(1920, 1080) == 11, "same file, same size: the texture that exists");
+        check(found.sized(1280, 720) == 0 && found.made.size() == 1, "another size is not that texture");
+        check(found.texel_width == 3840 && found.texel_height == 2160, "the picture's own size is known without its pixels");
+        index.add(file, 3840, 2160, {1280, 720, 12});
+        check(index.find(file, alive).sized(1920, 1080) == 11 && index.find(file, alive).sized(1280, 720) == 12, "one per size");
+        living = {12, 13};
+        check(index.find(file, alive).sized(1920, 1080) == 0 && index.find(file, alive).made.front().id == 12,
+            "a freed texture is never handed out; the other size still is");
+        auto edited = file;
+        edited.container_mtime = 6;
+        auto other_mod = file;
+        other_mod.source_id = "n";
+        check(index.find(edited, alive).made.empty() && index.find(other_mod, alive).made.empty(), "an edited file or another mod's file: nothing");
+        living = {};
+        check(index.find(file, alive).made.empty(), "nobody draws it: nothing to share");
     }
 
     check(Page::alive == 0, "nothing leaks at the end");

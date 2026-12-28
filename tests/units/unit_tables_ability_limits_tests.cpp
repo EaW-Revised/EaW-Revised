@@ -13,12 +13,15 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace unit_tables_test_support {
@@ -307,6 +310,36 @@ void three_abilities_are_kept() {
     auto twice = *profile;
     twice.abilities.push_back(twice.abilities.front());
     expect(!t::validate_ability_profile(twice), "#4666: two abilities of one kind are refused");
+}
+
+// UA-06: the drawn S-foils read Deployment_Anim_Rate of a type with SPOILER_LOCK, clips or not; presentation only.
+void deployment_rate_is_read() {
+    const auto rate_of = [](const std::string_view ability, const std::string_view tag) -> std::optional<Fixed> {
+        TempTree tree;
+        auto xml = with_second_frigate(layer_xml("15", "0.8"));
+        expect(replace_once(xml, "<Supports_Autofire>True</Supports_Autofire>",
+                   "<Supports_Autofire>True</Supports_Autofire></Unit_Ability><Unit_Ability><Type>" + std::string(ability)
+                       + "</Type><Recharge_Seconds>45</Recharge_Seconds>"), "UA-06: the fixture frigate gains an ability");
+        const auto ship = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        xml.insert(xml.find('>', ship) + 1, tag);
+        write_fixture(tree.root, xml);
+        auto tables = load_layers({tree.root});
+        if (!tables) return std::nullopt;
+        const auto* unit = tables->find("Test_Frigate");
+        const auto* variant = tables->find("Test_Frigate_Two");
+        expect(unit != nullptr && variant != nullptr && variant->deployment_anim_rate == unit->deployment_anim_rate,
+            "UA-06: a variant inherits the rate");
+        if (unit == nullptr) return std::nullopt;
+        const auto rate = unit->deployment_anim_rate;
+        const auto identity = eawr::units::content_identity(*tables);
+        for (auto& entry : tables->units) entry.deployment_anim_rate = Fixed::from_raw(raw(7));
+        expect(eawr::units::content_identity(*tables) == identity, "UA-06: the drawn rate is outside the content identity");
+        return rate;
+    };
+    constexpr std::string_view twice = "<Deployment_Anim_Rate>2.0</Deployment_Anim_Rate>";
+    expect(rate_of("SPOILER_LOCK", twice) == Fixed::from_raw(raw(2)), "UA-06: the authored rate reaches the type");
+    expect(rate_of("SPOILER_LOCK", "") == Fixed::from_raw(raw(1)), "UA-06: the rate defaults to 1");
+    expect(rate_of("TURBO", twice) == Fixed::from_raw(raw(1)), "UA-06: a type without S-foils keeps the default");
 }
 
 bool has_warning(const std::vector<eawr::core::Diagnostic>& rows, const std::string_view text) {
@@ -1112,6 +1145,108 @@ void marker_ability_source() {
         "BHR-10: other markers stay out of the unit rows");
 }
 
+// WHZ-01a: a placed field whose hardpoints carry a weapon loads as a live row with that weapon and its hazard, although it
+// authors no health and nothing can hit it. A field without a weapon stays an obstacle row.
+void armed_field() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const auto at = xml.find("<Squadron Name=\"Test_Squadron\">");
+    expect(at != std::string::npos, "WHZ-01a: the fixture places a squadron after the frigate");
+    if (at == std::string::npos) return;
+    const auto field = [](const std::string_view name, const std::string_view hardpoints) {
+        return "<SpaceProp_Obstacle Name=\"" + std::string(name) + "\"><Space_Model_Name>Test_Frigate.alo</Space_Model_Name>"
+            "<SpaceBehavior>SPACE_OBSTACLE, TARGETING, IDLE</SpaceBehavior><Space_Layer>StaticObject</Space_Layer>"
+            "<Targeting_Max_Attack_Distance>2000</Targeting_Max_Attack_Distance>"
+            "<Collidable_By_Projectile_Living>No</Collidable_By_Projectile_Living><Is_Valid_Target>False</Is_Valid_Target>"
+            "<Is_Asteroid_Field>Yes</Is_Asteroid_Field><Space_Obstacle_Radius>400</Space_Obstacle_Radius>"
+            "<HardPoints>" + std::string(hardpoints) + "</HardPoints></SpaceProp_Obstacle>\n";
+    };
+    xml.insert(at, field("Test_Armed_Field", "HP_Test_Engine, HP_Test_Laser") + field("Test_Engine_Field", "HP_Test_Engine")
+        + field("Test_Plain_Field", ""));
+    write_fixture(tree.root, xml);
+    const std::vector<eawr::vfs::MountSpec> mounts{{"layer0", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "WHZ-01a: fixture mounts"); if (!mounted) return;
+    auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "WHZ-01a: catalog loads"); if (!catalog) return;
+    const auto assets = models(-40.0F);
+    eawr::units::LoadInput input;
+    input.catalog = &catalog.value().catalog;
+    input.filesystem = &mounted.value();
+    input.model = [&](const std::string_view path) -> const eawr::assets::Model* {
+        const auto found = assets.find(std::string(path));
+        return found == assets.end() ? nullptr : &found->second;
+    };
+    input.types = {"Test_Frigate"};
+    input.obstacles = {"Test_Armed_Field", "Test_Engine_Field", "Test_Plain_Field"};
+    const auto tables = eawr::units::load_unit_tables(input);
+    expect(static_cast<bool>(tables), "WHZ-01a: tables load"); if (!tables) return;
+    const auto* armed = tables.value().find("Test_Armed_Field");
+    expect(armed != nullptr && !armed->hull && armed->footprint.hazard.asteroid_field && armed->footprint.space_obstacle
+        && armed->movement.space_layer == "StaticObject" && std::any_of(armed->hardpoints.begin(), armed->hardpoints.end(),
+            [](const auto& point) { return point.weapon && point.weapon->projectile == "Proj_Test_Turbo"; }),
+        "WHZ-01a: an armed field without health is a live row that keeps its weapon and its hazard");
+    const auto obstacle = [&](const std::string_view name) {
+        return std::any_of(tables.value().obstacles.begin(), tables.value().obstacles.end(),
+            [&](const auto& row) { return row.id == name; });
+    };
+    for (const auto* name : {"Test_Engine_Field", "Test_Plain_Field"})
+        expect(tables.value().find(name) == nullptr && obstacle(name), "WHZ-01a: a field without a weapon stays an obstacle row");
+    // The fixture models carry no mesh, and only a type with a collision box can be hit.
+    auto boxed = tables.value();
+    for (auto& unit : boxed.units)
+        if (unit.id == "Test_Frigate")
+            unit.collision = eawr::units::CollisionBounds{point(raw(-60), raw(-60), raw(-60)), point(raw(60), raw(60), raw(60))};
+    const auto combat = eawr::units::combat_table(boxed);
+    expect(static_cast<bool>(combat), "WHZ-01a: the combat table builds"); if (!combat) return;
+    const auto* profile = combat.value().find(eawr::assets::object_type_crc("Test_Armed_Field"));
+    expect(profile != nullptr && profile->weapons.size() == 1, "WHZ-01a: the field's weapon reaches the combat table");
+    if (profile == nullptr) return;
+    // The field has no hull row, yet it shoots a hostile ship and takes its health; its neutral owner's field never fires.
+    const auto health = eawr::units::durability_table(tables.value());
+    expect(static_cast<bool>(health), "WHZ-01a: the durability table builds"); if (!health) return;
+    const auto field_type = eawr::assets::object_type_crc("Test_Armed_Field");
+    const auto ship_type = eawr::assets::object_type_crc("Test_Frigate");
+    const auto at_xy = [](const int x, const int y) {
+        using eawr::units::Fixed;
+        return eawr::sim::math::Vec3{Fixed::from_raw(x * Fixed::scale), Fixed::from_raw(y * Fixed::scale), Fixed{}};
+    };
+    for (const bool neutral : {false, true}) {
+        auto fighting = combat.value();
+        fighting.pad_neutral_factions.clear();
+        if (neutral) fighting.pad_neutral_factions.push_back(3);
+        t::TacticalSetup setup; setup.seed = 11302;
+        setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 3, 0}};
+        // The fixture weapon has a fixed cone: one ship on each side of the field.
+        setup.units = {{1, field_type, 2, {}, eawr::sim::math::identity_quat(), {}}};
+        const std::array<std::array<int, 2>, 4> sides{{{300, 0}, {-300, 0}, {0, 300}, {0, -300}}};
+        for (std::size_t side = 0; side < sides.size(); ++side)
+            setup.units.push_back({side + 2, ship_type, 1, at_xy(sides[side][0], sides[side][1]), eawr::sim::math::identity_quat(), {}});
+        const auto reach = at_xy(2000, 0).x;
+        const std::vector<t::SensorProfile> sensors{{std::min(field_type, ship_type), reach}, {std::max(field_type, ship_type), reach}};
+        auto created = t::TacticalSession::create(setup, sensors, health.value(), {}, std::nullopt, fighting);
+        expect(static_cast<bool>(created), "WHZ-01a: the field session creates");
+        if (!created) { std::cerr << created.error().message << '\n'; continue; }
+        auto session = std::move(created).value();
+        expect(!session.durability_state(1), "WHZ-01a: the field has no hull");
+        const eawr::platform::ThreadWorkerAdapter executor(2);
+        std::size_t fired = 0, landed = 0;
+        for (unsigned frame = 0; frame < 300; ++frame) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "WHZ-01a: the field session advances");
+            if (!stepped) break;
+            for (const auto& event : stepped.value().snapshot->combat_events()) {
+                if (event.shooter != 1) continue;
+                fired += event.kind == t::CombatEventKind::weapon_fired ? 1U : 0U;
+                landed += event.kind == t::CombatEventKind::projectile_hit ? 1U : 0U;
+            }
+        }
+        if (!neutral && (fired == 0 || landed == 0)) std::cerr << "field fired=" << fired << " landed=" << landed << '\n';
+        expect(neutral ? fired == 0 && landed == 0 : fired > 0 && landed > 0,
+            neutral ? "WHZ-51: a neutral player's field shoots no one" : "WHZ-01a: a hostile player's field shoots and hits a ship");
+    }
+}
+
 // WSH-10: XML perturbations must reach health, not merely survive parsing.
 void healing_automatic_modes() {
     using eawr::units::Fixed;
@@ -1528,6 +1663,20 @@ void unit_type_policy_combat() {
             && run.frigate->weapons.front().shot->ion_stun
             && run.frigate->weapons.front().shot->ion_stun->frames == t::max_ion_stun_frames,
         "SKP-17: the stun lasts the supported hour");
+    // TC-05 (IS-01): the stun's frames are the truncated binary32 product.
+    for (const auto& [seconds, frames] : {std::pair{"0.2", 6U}, std::pair{"0.4", 12U}, std::pair{"0.7", 21U}, std::pair{"1.0", 30U}, std::pair{"1.2", 36U}, std::pair{"2.1", 62U}}) {
+        run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+            for (auto& projectile : tables.projectiles) {
+                if (projectile.id != "Proj_Test_Turbo") continue;
+                projectile.ion_stun = true;
+                projectile.ion_stun_duration = Fixed::from_decimal(seconds).value();
+            }
+        });
+        expect(run.frigate != nullptr && !run.frigate->weapons.empty() && run.frigate->weapons.front().shot
+                && run.frigate->weapons.front().shot->ion_stun
+                && run.frigate->weapons.front().shot->ion_stun->frames == frames,
+            std::string("TC-05: an ion stun of ") + seconds + " s");
+    }
     run = policy_run(*base, [](eawr::units::UnitTables& tables) {
         for (auto& projectile : tables.projectiles)
             if (projectile.id == "Proj_Test_Turbo") projectile.ion_stun = true; // no duration: a stun of no frame
@@ -1561,11 +1710,28 @@ void unit_type_policy_combat() {
         "SKP: the other types stay");
 }
 
-// SKP-01, SKP-07, SKP-08, SKP-09 (owner 11-26): geometry and weapon parts this build cannot place degrade that part only
+std::array<Vec3, 3> identity_axes() {
+    return {point(raw(1), 0, 0), point(0, raw(1), 0), point(0, 0, raw(1))};
+}
+
+// A one-triangle hull mesh inside a small box; `corner` is the triangle's third vertex.
+void author_hull_mesh(eawr::units::UnitType& unit, const Vec3& corner) {
+    unit.collision = eawr::units::CollisionBounds{point(raw(-10), raw(-10), raw(-10)), point(raw(10), raw(10), raw(10))};
+    unit.collision_meshes = {{"hull", eawr::units::no_index,
+        eawr::units::IndexedCollisionTriangles{
+            {point(raw(1), raw(2), raw(3)), point(raw(4), raw(2), raw(3)), corner}, {{0, 1, 2}}}}};
+}
+
+void author_manual_turret(eawr::units::Hardpoint& hardpoint) {
+    hardpoint.manual_is_turret = true;
+    for (auto* bone : {&hardpoint.attachment, &hardpoint.manual_turret}) {
+        bone->position = point(0, 0, 0);
+        bone->axes = identity_axes();
+    }
+}
+
+// SKP-01, SKP-06..11 (owner 11-26): geometry and weapon parts this build cannot place degrade that part only
 // and the type stays. `overflow_scale` makes the placement of a point at the largest coordinate overflow the Q24 range.
-// Not seeded here: SKP-06 (manual turret frame), SKP-10 (deploy poses), SKP-11 (survivor bay axis) and the SKP-09
-// Collision_Box_Modifier clamp. They go through the same lenient gate but their fixtures need animation clips, bone
-// frames or indexed collision meshes the synthetic tables do not author.
 void unit_type_policy_geometry() {
     TempTree tree;
     write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
@@ -1668,6 +1834,285 @@ void unit_type_policy_geometry() {
     expect(!has_type_skip(run.notes) && has_warning(run.notes, "target bone this build cannot place"),
         "SKP-09: a note names the dropped target bone");
     expect(run.frigate != nullptr && run.frigate->target_bones.size() == 1, "SKP-09: the placeable target bone stays");
+    // SKP-09: a Collision_Box_Modifier above the limit clamps and the geometry stays.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        if (unit == nullptr) return;
+        author_hull_mesh(*unit, point(raw(1), raw(5), raw(3)));
+        unit->collision_box_modifier = Fixed::from_raw(raw(300));
+    });
+    expect(run.strict_refuses, "SKP-09: strict still refuses a Collision_Box_Modifier above the limit");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "Collision_Box_Modifier above"), "SKP-09: a note names the clamp");
+    expect(run.frigate != nullptr && run.frigate->meshes.size() == 1 && run.frigate->sphere_modifier
+            && run.frigate->sphere_modifier->raw() == raw(t::max_sphere_modifier),
+        "SKP-09: the type keeps its geometry with the clamped modifier");
+    // SKP-06 (HPT-09): a manual turret frame with two parallel axes cannot be made orthonormal.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (hardpoint == nullptr) return;
+        author_manual_turret(*hardpoint);
+        (*hardpoint->manual_turret.axes)[1] = (*hardpoint->manual_turret.axes)[0];
+    });
+    expect(run.strict_refuses, "SKP-06: strict still refuses a manual turret frame with parallel axes");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-06"), "SKP-06: a note names the dropped turret geometry");
+    expect(run.frigate != nullptr && run.frigate->weapons.size() == 1 && !run.frigate->weapons.front().manual_turret
+            && run.frigate->weapons.front().shot,
+        "SKP-06: the weapon stays with no manual turret");
+    // SKP-10 (WDP-01): a deploy pose that overflows drops the pose table, the weapon keeps its bind point.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (unit == nullptr || hardpoint == nullptr) return;
+        unit->scale_factor = overflow_scale;
+        for (auto* bone : {&hardpoint->attachment, &hardpoint->fire_a}) {
+            bone->position = point(0, 0, 0);
+            bone->from_attached_model = false;
+            bone->owner_bone_index = 7;
+        }
+        auto& poses = unit->deploy_poses.emplace();
+        poses.bones = {7};
+        poses.deploy.frames = 1;
+        poses.deploy.frames_per_tick = Fixed::from_raw(raw(1));
+        poses.deploy.segments.push_back({0, {huge}});
+        poses.undeploy = poses.deploy;
+    });
+    expect(run.strict_refuses, "SKP-10: strict still refuses a deploy pose that overflows");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-10"), "SKP-10: a note names the dropped pose table");
+    expect(run.frigate != nullptr && !run.frigate->deploy_poses && run.frigate->weapons.size() == 1
+            && run.frigate->weapons.front().fire_a == point(0, 0, 0),
+        "SKP-10: the type stays and its weapon keeps the bind point");
+    // SKP-11: a survivor bay axis that cannot be turned leaves the survivors without a bay direction.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        if (unit == nullptr) return;
+        unit->destruction_survivors.push_back({"Test_Frigate_Two", Fixed::from_raw(raw(1)), eawr::units::no_index});
+        unit->survivor_bay.axes = std::array<Vec3, 3>{
+            point(0, std::numeric_limits<std::int64_t>::min(), 0), point(0, 0, 0), point(0, 0, 0)};
+    });
+    expect(run.strict_refuses, "SKP-11: strict still refuses a survivor bay axis it cannot turn");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-11"), "SKP-11: a note names the lost bay direction");
+    expect(run.frigate != nullptr && run.frigate->destruction_survivors && !run.frigate->destruction_survivors->bay_direction
+            && run.frigate->destruction_survivors->choices.size() == 1,
+        "SKP-11: the survivors stay without a bay direction");
+}
+
+// SKP-16: neutralise_combat_profile picks its fix by the text of the combat table's refusal, so a reworded refusal would
+// fall back to skipping the type. Each refusal a unit table can reach is fed once. Not reachable from unit tables, because
+// the build sorts, bounds or clamps the value first: the collision box and sphere refusals, the mesh bounds and tree, the
+// aimed routes, the fixed inaccuracy radius and the death-projectile height. Not fed: more than 65535 weapons, for its size.
+void unit_type_policy_refusals() {
+    TempTree tree;
+    write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
+    const auto base = load_layers({tree.root});
+    expect(base.has_value(), "SKP-16 refusals: the policy fixture loads");
+    if (!base) return;
+    using Tables = eawr::units::UnitTables;
+    using Unit = eawr::units::UnitType;
+    using Point = eawr::units::Hardpoint;
+    using Profile = t::CombatProfile;
+    const auto beyond = raw(4000000); // past the combat domain (2^18 units) at any fixture scale, far inside the Q24 range
+    const auto add_projectile = [](Tables& tables, const std::int64_t speed) -> eawr::units::Projectile& {
+        eawr::units::Projectile projectile;
+        projectile.id = "Proj_Policy";
+        if (speed > 0) projectile.max_speed = Fixed::from_raw(raw(speed));
+        tables.projectiles.push_back(projectile);
+        return tables.projectiles.back();
+    };
+    const auto last_projectile = [](const Tables& tables) { return static_cast<std::uint32_t>(tables.projectiles.size() - 1); };
+    struct Case {
+        std::string_view name;
+        std::string_view refusal; // part of the refusal text
+        std::string_view effect;  // the note's own words
+        std::function<void(Tables&, Unit&, Point&)> edit;
+        std::function<bool(const Profile&)> kept;
+    };
+    const auto weapons = [](const std::size_t count) {
+        return [count](const Profile& profile) { return profile.weapons.size() == count; };
+    };
+    const std::vector<Case> cases{
+        {"survivor weight", "invalid destruction survivor weights", "the destruction survivors are dropped",
+            [](Tables&, Unit& unit, Point&) {
+                unit.destruction_survivors.push_back({"Test_Frigate_Two", Fixed::from_raw(raw(-1)), eawr::units::no_index});
+            },
+            [](const Profile& profile) { return !profile.destruction_survivors && profile.weapons.size() == 1; }},
+        {"missile shield radius", "projectile defence radius or height", "are clamped",
+            [beyond](Tables&, Unit& unit, Point&) {
+                unit.passive_missile_shield_radius = Fixed::from_raw(beyond);
+                unit.ranged_target_z_adjust = Fixed::from_raw(-beyond);
+            },
+            [](const Profile& profile) {
+                return profile.passive_missile_shield_radius.raw() == raw(t::max_combat_distance)
+                    && profile.ranged_target_z_adjust.raw() == raw(-t::max_combat_distance);
+            }},
+        {"planetary weapon", "invalid planetary weapon profile", "the planetary weapon is dropped",
+            [](Tables&, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                for (auto& row : unit.hardpoints) row.weapon.reset();
+                unit.special_weapon = true;
+                unit.planetary_weapon = Unit::PlanetaryWeapon{2, 0, 1};
+            },
+            [](const Profile& profile) { return !profile.planetary_weapon && profile.weapons.size() == 1; }},
+        {"tactical super weapon", "invalid tactical super weapon profile", "the tactical super weapon is dropped",
+            [](Tables&, Unit& unit, Point&) { unit.tactical_super_weapon.emplace().attack_distance = Fixed::from_raw(raw(-1)); },
+            [](const Profile& profile) { return !profile.tactical_super_weapon && profile.weapons.size() == 1; }},
+        {"holder override", "invalid holder projectile override", "the lucky-shot projectile overrides are dropped",
+            [&](Tables& tables, Unit& unit, Point&) {
+                add_projectile(tables, 0); // no speed: the override holds no shot
+                eawr::units::Ability lucky;
+                lucky.type = lucky.authored_type = "LUCKY_SHOT";
+                lucky.projectile_index = last_projectile(tables);
+                unit.abilities.insert(unit.abilities.begin(), lucky);
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 1 && profile.weapons.front().lucky_shots.empty(); }},
+        {"object turret", "invalid object turret", "the turret geometry is dropped",
+            [](Tables&, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                auto& turret = unit.object_turret.emplace();
+                turret.turret.position = point(0, 0, 0);
+                turret.turret.axes = identity_axes();
+                turret.speed = Fixed::from_raw(raw(1000));
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 2 && !profile.weapons.back().object_turret; }},
+        {"manual turret", "invalid manual turret of weapon", "the turret geometry is dropped",
+            [](Tables&, Unit&, Point& hardpoint) {
+                author_manual_turret(hardpoint);
+                hardpoint.manual_rotate_speed = Fixed::from_raw(raw(1000));
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 1 && !profile.weapons.front().manual_turret; }},
+        {"muzzle bones", "invalid muzzle bones of weapon", "the muzzle bones are dropped",
+            [](Tables&, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                eawr::units::BonePoint muzzle;
+                muzzle.position = point(0, 0, 0);
+                unit.muzzle_bones.assign(101, muzzle);
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 2 && profile.weapons.back().muzzles.empty(); }},
+        {"deployed bones", "invalid muzzle bones of deployed weapon", "the deployed weapon bones are dropped",
+            [](Tables&, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                eawr::units::BonePoint muzzle;
+                muzzle.position = point(0, 0, 0);
+                unit.muzzle_bones.assign(1, muzzle);
+                unit.deployed_weapon.emplace(); // no muzzle bone on the deployed side
+            },
+            [](const Profile& profile) {
+                return profile.weapons.size() == 2 && !profile.weapons.back().deployed && profile.weapons.back().muzzles.size() == 1;
+            }},
+        {"mesh vertex", "exceeds cap", "the collision geometry is dropped",
+            [beyond](Tables&, Unit& unit, Point&) { author_hull_mesh(unit, point(beyond, 0, 0)); },
+            [](const Profile& profile) { return profile.meshes.empty() && !profile.collision && profile.weapons.size() == 1; }},
+        {"fast shot", "units a frame with collision meshes", "the collision geometry is dropped",
+            [&](Tables& tables, Unit& unit, Point& hardpoint) {
+                author_hull_mesh(unit, point(raw(1), raw(5), raw(3)));
+                add_projectile(tables, 5000);
+                hardpoint.weapon->projectile_index = last_projectile(tables);
+            },
+            [](const Profile& profile) { return profile.meshes.empty() && profile.weapons.size() == 1; }},
+        {"hardpoint projectile", "invalid projectile of hardpoint 0", "the weapon is dropped",
+            [&](Tables& tables, Unit&, Point& hardpoint) {
+                add_projectile(tables, 10).blast.tiers = 2000;
+                hardpoint.weapon->projectile_index = last_projectile(tables);
+            },
+            weapons(0)},
+        {"object projectile", "invalid projectile of object weapon", "the weapon is dropped",
+            [&](Tables& tables, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                add_projectile(tables, 10).blast.tiers = 2000;
+                unit.weapon->projectile_index = last_projectile(tables);
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 1 && profile.weapons.front().hardpoint == 0; }},
+        // The payload refusal reads "projectile of object weapon" too; the type's own object weapon is not at fault.
+        {"death projectile", "invalid projectile of object weapon", "the death and retreat projectiles are dropped",
+            [&](Tables& tables, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                add_projectile(tables, 10).blast.tiers = 2000;
+                unit.death_projectile_indices = {last_projectile(tables)};
+            },
+            [](const Profile& profile) { return profile.weapons.size() == 2 && profile.death_projectiles.empty(); }},
+        {"death projectile speed", "death projectile speed exceeds", "the death and retreat projectiles are dropped",
+            [&](Tables& tables, Unit& unit, Point&) {
+                author_hull_mesh(unit, point(raw(1), raw(5), raw(3)));
+                add_projectile(tables, 5000);
+                unit.death_projectile_indices = {last_projectile(tables)};
+            },
+            [](const Profile& profile) {
+                return profile.death_projectiles.empty() && profile.meshes.size() == 1 && profile.weapons.size() == 1;
+            }},
+        {"target bone", "target bone out of range", "the target bones are dropped",
+            [beyond](Tables&, Unit& unit, Point&) {
+                eawr::units::BonePoint bone;
+                bone.position = point(beyond, 0, 0);
+                unit.target_bones = {bone};
+            },
+            [](const Profile& profile) { return profile.target_bones.empty() && profile.weapons.size() == 1; }},
+        {"target hardpoint", "invalid target hardpoint", "target points outside the supported range are dropped",
+            [beyond](Tables&, Unit& unit, Point&) {
+                Point bay;
+                bay.id = "HP_Policy_Far";
+                bay.attachment.position = point(beyond, 0, 0);
+                unit.hardpoints.push_back(bay);
+            },
+            [](const Profile& profile) {
+                return profile.weapons.size() == 1 && !profile.hardpoints.empty()
+                    && std::none_of(profile.hardpoints.begin(), profile.hardpoints.end(), [](const auto& hardpoint) {
+                           return std::llabs(hardpoint.position.x.raw()) > raw(t::max_combat_distance)
+                               || std::llabs(hardpoint.position.y.raw()) > raw(t::max_combat_distance);
+                       });
+            }},
+    };
+    for (const auto& row : cases) {
+        const auto run = policy_run(*base, [&](Tables& tables) {
+            auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+            for (auto& unit : tables.units)
+                if (unit.id == "Test_Frigate" && hardpoint != nullptr) row.edit(tables, unit, *hardpoint);
+        });
+        const auto label = "SKP-16 " + std::string(row.name) + ": ";
+        expect(run.strict_refuses, label + "strict still refuses it");
+        expect(!has_type_skip(run.notes), label + "no type is skipped");
+        expect(std::any_of(run.notes.begin(), run.notes.end(), [&](const eawr::core::Diagnostic& note) {
+            return note.message.find(row.refusal) != std::string::npos && note.message.find(row.effect) != std::string::npos
+                && note.message.find("(SKP-16)") != std::string::npos;
+        }), label + "a note names the refusal and the dropped part");
+        expect(run.frigate != nullptr && row.kept(*run.frigate), label + "only that part of the type changes");
+    }
+    // A shot_profile refusal is not neutralised (it would skip the type), so a lenient load must repair every one of them.
+    using Projectile = eawr::units::Projectile;
+    const std::vector<std::pair<std::string_view, std::function<void(Projectile&)>>> shots{
+        {"negative flight distance", [](Projectile& shot) { shot.max_flight_distance = Fixed::from_raw(raw(-1)); }},
+        {"curve distance outside the domain", [beyond](Projectile& shot) { shot.rocket_curve_distance = Fixed::from_raw(beyond); }},
+        {"no curve distance", [](Projectile& shot) { shot.rocket_curve_distance = Fixed{}; }},
+        {"straight distance outside the domain", [beyond](Projectile& shot) { shot.rocket_straight_distance = Fixed::from_raw(beyond); }},
+        {"curve offset outside the domain", [beyond](Projectile& shot) { shot.rocket_curve_offset = Fixed::from_raw(beyond); }},
+        {"negative lifetime", [](Projectile& shot) { shot.max_lifetime = Fixed::from_raw(raw(-1)); }},
+        {"lifetime above the limit", [beyond](Projectile& shot) { shot.max_lifetime = Fixed::from_raw(beyond); }},
+        {"engine disable above the frame storage", [](Projectile& shot) {
+            shot.disables_engines_when_power_drained = true;
+            shot.disable_engines_duration = Fixed::from_raw(raw(200000000));
+        }},
+        {"stun of no frame", [](Projectile& shot) { shot.ion_stun = true; }},
+        {"stun above an hour", [](Projectile& shot) {
+            shot.ion_stun = true;
+            shot.ion_stun_duration = Fixed::from_raw(raw(4000));
+        }},
+    };
+    for (const auto& row : shots) {
+        const auto run = policy_run(*base, [&](Tables& tables) {
+            auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+            if (hardpoint == nullptr) return;
+            auto& projectile = add_projectile(tables, 10);
+            projectile.category = "ROCKET";
+            row.second(projectile);
+            hardpoint->weapon->projectile_index = last_projectile(tables);
+            for (auto& unit : tables.units)
+                if (unit.id == "Test_Frigate") unit.weapon = *hardpoint->weapon;
+        });
+        const auto label = "SKP-01 shot refusal, " + std::string(row.first) + ": ";
+        expect(run.strict_refuses, label + "strict still refuses it");
+        expect(!has_type_skip(run.notes), label + "no type is skipped");
+        expect(run.frigate != nullptr && run.frigate->weapons.size() == 2 && run.frigate->weapons.front().shot
+                && run.frigate->weapons.back().shot,
+            label + "the hardpoint weapon and the object weapon both keep their shot");
+    }
 }
 
 // SKP-12, SKP-13 (owner 11-26): the ability table degrades the offending part instead of skipping the type.
@@ -1714,41 +2159,99 @@ void unit_type_policy_abilities() {
     expect(lenient && ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::defend) != nullptr
             && ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::buzz_droids) == nullptr,
         "SKP-13: the type keeps its other abilities and holds no buzz-droid row");
+    // TC-05 (AB-04): an ability's seconds become the truncated binary32 product.
+    for (const auto& [seconds, frames] : {std::pair{"0.2", 6U}, std::pair{"0.4", 12U}, std::pair{"0.7", 21U}, std::pair{"1.2", 36U}, std::pair{"2.1", 62U}, std::pair{"15", 450U}}) {
+        tables = *base;
+        tables.constants.scalars.push_back({"Object_Max_Speed_Multiplier_Space", Fixed::from_decimal("1").value(), {}});
+        for (auto& unit : tables.units) {
+            if (unit.id != "Test_Frigate") continue;
+            for (auto& ability : unit.abilities)
+                if (ability.type == "DEFEND") ability.recharge_seconds = ability.expiration_seconds = Fixed::from_decimal(seconds).value();
+        }
+        const auto timed = eawr::units::ability_table(tables, std::vector<t::PlayerId>{1});
+        const auto* defend = timed ? ability_of(timed.value(), "Test_Frigate", t::AbilityKind::defend) : nullptr;
+        expect(defend != nullptr && defend->recharge_frames == frames && defend->expiration_frames == frames,
+            std::string("TC-05: an ability timer of ") + seconds + " s");
+    }
+    // SKP-14 (WHE-61): an inconsistent spawned projectile index creates nothing, and the note names the index.
+    tables = *base;
+    for (auto& unit : tables.units) {
+        if (unit.id != "Test_Frigate") continue;
+        eawr::units::Ability bomb;
+        bomb.type = bomb.authored_type = "HARMONIC_BOMB";
+        bomb.recharge_seconds = Fixed::from_raw(raw(20));
+        bomb.spawned_object = "Proj_Gone";
+        bomb.spawned_projectile_index = 4242;
+        unit.abilities.push_back(bomb);
+    }
+    expect(!eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}),
+        "SKP-14: strict still refuses an inconsistent spawned projectile index");
+    notes.clear();
+    lenient = eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}, nullptr, true,
+        eawr::units::ContentErrors::skip_object, &notes);
+    expect(static_cast<bool>(lenient) && has_warning(notes, "inconsistent Spawned_Object_Type index 4242 ('Proj_Gone')")
+            && !has_type_skip(notes),
+        "SKP-14: the note names the inconsistent index and no type is skipped");
+    const auto* bomb = lenient ? ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::harmonic_bomb) : nullptr;
+    expect(bomb != nullptr && !bomb->spawned && bomb->unresolved_spawn, "SKP-14: the ability stays and creates nothing");
 }
 
 } // namespace
 
-// WRB-01: the element name does not decide who carries a Redirect_Blaster handler. A GenericHeroUnit with a space body
-// keeps it; the same type without a model (a carried hero) has none.
+// WRB-01: the element name does not decide who carries a Redirect_Blaster handler. An object with a space body keeps it
+// with every value it authors; the same type without a model (a carried hero) has none.
 void redirect_carriers() {
-    for (const bool body : {true, false}) {
+    for (const std::string spelling : {"GenericHeroUnit", "StarBase", "Generic_Structure"}) for (const bool body : {true, false}) {
+        // A station and a structure are placed objects: only a hero is carried without a body.
+        if (!body && spelling != "GenericHeroUnit") continue;
         TempTree tree;
         auto xml = with_second_frigate(layer_xml("15", "0.8"));
         const auto first = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
-        xml.replace(xml.find("</SpaceUnit>", first), std::string_view("</SpaceUnit>").size(), "</GenericHeroUnit>");
-        xml.replace(first, std::string_view("<SpaceUnit").size(), "<GenericHeroUnit");
+        xml.replace(xml.find("</SpaceUnit>", first), std::string_view("</SpaceUnit>").size(), "</" + spelling + ">");
+        xml.replace(first, std::string_view("<SpaceUnit").size(), "<" + spelling);
         expect(replace_once(xml, "<Lua_Script>ObjectScript_Test</Lua_Script>",
             "<Abilities SubObjectList=\"Yes\"><Redirect_Blaster_Ability Name=\"Test_Shield\">"
             "<Activation_Style>Take_Damage</Activation_Style><Initially_Enabled>No</Initially_Enabled>"
+            "<Applicable_Unit_Types>Test_Fighter</Applicable_Unit_Types>"
+            "<Applicable_Unit_Categories>Frigate</Applicable_Unit_Categories>"
+            "<Excluded_Unit_Categories>Fighter</Excluded_Unit_Categories>"
+            "<Redirect_Chance>0.25</Redirect_Chance><Block_Chance>0.5</Block_Chance>"
+            "<Reaction_Arc_In_Degrees>270</Reaction_Arc_In_Degrees>"
+            "<Max_Projectile_Redirection_Angle_In_Degrees>30</Max_Projectile_Redirection_Angle_In_Degrees>"
+            "<SFXEvent_Activate>Test_Block</SFXEvent_Activate>"
             "</Redirect_Blaster_Ability></Abilities><Lua_Script>ObjectScript_Test</Lua_Script>"),
-            "WRB-01: the fixture authors a redirect handler on a GenericHeroUnit");
+            "WRB-01: the fixture authors a redirect handler on a " + spelling);
         if (!body) expect(replace_once(xml, "TARGETING,REVEAL , HIDE_WHEN_FOGGED, SIMPLE_SPACE_LOCOMOTOR",
             "TARGETING,REVEAL , HIDE_WHEN_FOGGED"), "WRB-01: the carried hero has no space locomotor");
         write_fixture(tree.root, xml);
         const auto tables = load_layers({tree.root});
         if (!tables) continue;
         const auto* unit = tables->find("Test_Frigate");
-        const auto handlers = unit == nullptr ? 0 : std::count_if(unit->special_abilities.begin(), unit->special_abilities.end(),
-            [](const auto& special) { return special.kind == t::SpecialAbilityKind::redirect_blaster; });
-        expect(unit && unit->xml_type == "GenericHeroUnit" && handlers == (body ? 1 : 0),
-            body ? "WRB-01: a GenericHeroUnit ship loads its redirect handler"
+        const auto redirects = [](const auto& special) { return special.kind == t::SpecialAbilityKind::redirect_blaster; };
+        const auto handlers = unit == nullptr ? 0
+            : std::count_if(unit->special_abilities.begin(), unit->special_abilities.end(), redirects);
+        expect(unit && unit->xml_type == spelling && handlers == (body ? 1 : 0),
+            body ? "WRB-01: a " + spelling + " with a space body loads its redirect handler"
                  : "WRB-01: a carried hero loads no redirect handler");
+        if (!body || handlers != 1) continue;
+        const auto& handler = *std::find_if(unit->special_abilities.begin(), unit->special_abilities.end(), redirects);
+        expect(handler.name == "Test_Shield" && handler.initially_enabled == false && handler.redirect_activate_sfx == "Test_Block"
+                && handler.redirect_chance == Fixed::from_decimal("0.25").value()
+                && handler.block_chance == Fixed::from_decimal("0.5").value()
+                && handler.reaction_arc == Fixed::from_integer(270).value()
+                && handler.max_redirect_angle == Fixed::from_integer(30).value(),
+            "WRB-04/05/12: the handler of a " + spelling + " keeps its name, state, chances, arc, angle and sound");
+        expect(handler.filter.applicable_types == std::vector<t::TypeId>{eawr::assets::object_type_crc("Test_Fighter")}
+                && handler.filter.applicable_categories != 0 && handler.filter.excluded_categories != 0
+                && handler.filter.applicable_categories != handler.filter.excluded_categories,
+            "WRB-06: the handler of a " + spelling + " keeps its shooter filter");
     }
 }
 
 void ability_limits() {
     unit_type_policy_combat();
     unit_type_policy_geometry();
+    unit_type_policy_refusals();
     unit_type_policy_abilities();
     solo_buzz_entries();
     area_decal_distance_is_authored();
@@ -1953,6 +2456,7 @@ void ability_limits() {
     }
     super_laser_loading();
     leaf_values_reach_the_table();
+    deployment_rate_is_read();
     three_abilities_are_kept();
     bad_entry_skips_only_its_type();
     bare_stub_rows_are_dropped();
@@ -1978,6 +2482,7 @@ void ability_limits() {
     oversized_projectile_damage_saturates();
     sub_frame_expiration_is_one_frame();
     marker_ability_source();
+    armed_field();
 }
 
 } // namespace unit_tables_test_support

@@ -2,7 +2,7 @@
 # the Linux discovery (linux_launcher_tests.cpp, on macOS too); the Windows tests use Windows file locks, processes and
 # dialogs.
 if(NOT WIN32)
-    add_executable(linux_launcher_tests linux_launcher_tests.cpp)
+    add_executable(linux_launcher_tests linux_launcher_tests.cpp error_report_cases.cpp)
     target_link_libraries(linux_launcher_tests PRIVATE eawr_launcher_core)
     eawr_target_project_warnings(linux_launcher_tests)
     add_test(NAME launcher_linux_contracts COMMAND linux_launcher_tests)
@@ -31,7 +31,7 @@ eawr_target_project_warnings(edition_install_tests)
 add_test(NAME launcher_editions_contracts COMMAND edition_install_tests)
 
 # The Steam library path check is shared with the viewer (src/platform/steam_library_path.cpp).
-add_executable(launcher_tests launcher_tests.cpp "${PROJECT_SOURCE_DIR}/src/platform/steam_library_path.cpp")
+add_executable(launcher_tests launcher_tests.cpp error_report_cases.cpp "${PROJECT_SOURCE_DIR}/src/platform/steam_library_path.cpp")
 target_link_libraries(launcher_tests PRIVATE eawr_launcher_core)
 set_target_properties(launcher_tests PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
 eawr_target_project_warnings(launcher_tests)

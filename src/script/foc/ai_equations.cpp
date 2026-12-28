@@ -4,6 +4,7 @@
 #include "ai_equations.hpp"
 
 #include "eawr/core/ascii.hpp"
+#include "eawr/core/gc_equation_profile.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/script/numeric/binary64.hpp"
 #include "eawr/script/numeric/decimal.hpp"
@@ -580,6 +581,7 @@ private:
 } // namespace
 
 std::optional<Real> run(const Equation& equation, LookupResolver& resolver, AiRandom& random) {
+    const gc_profile::EquationScope equation_profile(equation.name); // #8542, trace only
     EvaluationScratchLease lease;
     auto& scratch = lease.get();
     scratch.reset();
@@ -619,7 +621,12 @@ std::optional<Real> run(const Equation& equation, LookupResolver& resolver, AiRa
                 if (text) bindings[index].value = texts[static_cast<std::size_t>(truncate(value))];
                 else bindings[index].value = value;
             }
+            // #8542: a lookup that runs another equation is that equation's own scope, not a query kind.
+            std::optional<gc_profile::QueryScope> query_profile;
+            if (gc_profile::enabled.load(std::memory_order_relaxed)
+                && !(!lookup.tokens.empty() && lookup.tokens.front().starts_with("FUNCTION_"))) query_profile.emplace(lookup.tokens);
             const auto resolved = resolver.resolve(lookup, bindings);
+            query_profile.reset();
             if (!resolved) return std::nullopt;
             push(*resolved, false);
             break;

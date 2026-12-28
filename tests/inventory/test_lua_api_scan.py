@@ -155,13 +155,23 @@ class CommittedBaselineTests(unittest.TestCase):
             self.assertTrue(read[host].knows_member("Face_Immediate"), host)
         self.assertFalse(read["galactic_object"].knows_member("Face_Immediate"))
 
-    def test_campaign_game_is_tactical_only_in_shared_binding_table(self):
+    def test_campaign_game_is_bound_in_battles_and_in_the_galactic_ai(self):
         config = scan.load_config(CONFIG)
         read = bindings.read_all(ROOT, config["hosts"], config["follow"])
-        for host in ("tactical_object", "tactical_story", "tactical_plan_space", "tactical_evaluators"):
+        for host in ("tactical_object", "tactical_story", "tactical_plan_space", "tactical_evaluators", "galactic_ai", "galactic_evaluators"):
             self.assertTrue(read[host].knows_global("Is_Campaign_Game"), host)
-        for host in ("galactic_ai", "galactic_evaluators"):
-            self.assertFalse(read[host].knows_global("Is_Campaign_Game"), host)
+
+    def test_galactic_ai_plans_spawn_units(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])
+        self.assertTrue(read["galactic_ai"].knows_global("Spawn_Unit"))
+        self.assertFalse(read["galactic_evaluators"].knows_global("Spawn_Unit"))
+
+    def test_galactic_evaluators_list_planets_and_read_corruption(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])["galactic_evaluators"]
+        self.assertTrue(read.knows_global("FindPlanet.Get_All_Planets"))
+        self.assertTrue(read.knows_member("Is_Corrupted"))
 
     def test_committed_baseline_is_well_formed_and_current_with_the_config(self):
         data = json.loads((ROOT / "tools/lua_api_scan/baseline.json").read_text(encoding="utf-8"))

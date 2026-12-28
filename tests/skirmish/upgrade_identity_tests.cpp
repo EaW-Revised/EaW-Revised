@@ -132,7 +132,7 @@ static int mode_ineligible_upgrades() {
         {"Mixed_Defence", bonus("Ground_Automatic") + bonus("Space_Automatic")},
         {"Two_Ineligible", bonus("Ground_Automatic") + unknown("Galactic_Automatic")},
         {"Two_Ground", bonus("Ground_Automatic") + unknown("Ground_Automatic")},
-        // WSL-38: a space garrison addition is an effect; a ground one and a scripted upgrade stay unavailable.
+        // WSL-49: a space garrison addition is an effect; a ground one and a scripted upgrade stay unavailable.
         {"Space_Garrison", "<Garrison_Upgrade_Ability Name=\"G\"><Activation_Style>Space_Automatic</Activation_Style>"
             "<Apply_To_All_Allies>Yes</Apply_To_All_Allies>"
             "<Additional_Garrison_Units>Probe_Receiver, Probe_Receiver</Additional_Garrison_Units></Garrison_Upgrade_Ability>"},
@@ -473,6 +473,85 @@ static int cloaking() {
     return ok?0:1;
 }
 
+// A synthetic space station that sells the given cards: name, nested abilities, other fields.
+using ResearchCard = std::array<std::string, 3>;
+static std::optional<eawr::units::UnitTables> research_tables(const std::vector<ResearchCard>& cards) {
+    const auto dir=std::filesystem::temp_directory_path() / ("eawr-research-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    write(dir/"XML/GameObjectFiles.xml","<Game_Object_Files><File>probe.xml</File></Game_Object_Files>");
+    write(dir/"XML/FactionFiles.xml","<Faction_Files><File>factions.xml</File></Faction_Files>");
+    write(dir/"XML/factions.xml","<Factions><Faction Name=\"Underworld\"/></Factions>");
+    std::string menu="Underworld", objects;
+    for(const auto& [name,abilities,extra]: cards) {
+        menu+=","+name;
+        objects+="<UpgradeObject Name=\""+name+"\"><Behavior>DUMMY_UPGRADE</Behavior><Affiliation>Underworld</Affiliation>"
+            "<Tactical_Build_Cost_Multiplayer>1000</Tactical_Build_Cost_Multiplayer><Tactical_Build_Time_Seconds>30</Tactical_Build_Time_Seconds>"
+            "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue>"+extra+"<Abilities SubObjectList=\"Yes\">"
+            +abilities+"</Abilities></UpgradeObject>";
+    }
+    write(dir/"XML/probe.xml","<Objects><StarBase Name=\"Probe_Station\"><Affiliation>Underworld</Affiliation>"
+        "<Tactical_Buildable_Objects_Multiplayer>"+menu+"</Tactical_Buildable_Objects_Multiplayer></StarBase>"+objects+"</Objects>");
+    std::optional<eawr::units::UnitTables> result;
+    const std::array mounts{eawr::vfs::MountSpec{"synthetic",dir,"data",{}}};
+    if(auto vfs=eawr::vfs::Vfs::mount(mounts)) if(auto loaded=eawr::data::load_catalog(vfs.value(),eawr::data::Profile::foc)) {
+        eawr::units::LoadInput input; input.catalog=&loaded.value().catalog; input.filesystem=&vfs.value();
+        input.types={"Probe_Station"};
+        if(auto tables=eawr::units::load_unit_tables(input)) result=std::move(tables).value();
+    }
+    eawr::testing::remove_temp_directory(dir);
+    return result;
+}
+
+// WBR-01, WST-03 (#10845): a space upgrade whose whole effect is one enabled, forward reveal multiplier is
+// buyable and binds a held row; a card with any second effect stays greyed with the reason.
+static int sensor_research() {
+    namespace sk = eawr::skirmish;
+    const auto handler=[](const std::string& fields,const std::string& style="Space_Automatic") {
+        return "<Battlefield_Modifier_Ability Name=\"Mod_Sensors\"><Activation_Style>"+style+"</Activation_Style>"
+            "<Stacking_Category>4</Stacking_Category>"+fields+"</Battlefield_Modifier_Ability>";
+    };
+    const std::string reveal="<FOW_Reveal_Range_Multiplier>1.5</FOW_Reveal_Range_Multiplier>";
+    const std::vector<ResearchCard> cards{
+        {"Sensors",handler(reveal),""},
+        {"Sensors_Allied",handler(reveal+"<Apply_To_All_Allies>Yes</Apply_To_All_Allies>"),""},
+        {"Sensors_L2",handler(reveal),"<Previous_Upgrade_Level_Type>Sensors</Previous_Upgrade_Level_Type>"},
+        {"Sensors_Neutral",handler("<FOW_Reveal_Range_Multiplier>1.0</FOW_Reveal_Range_Multiplier>"),""},
+        {"Sensors_Reversed",handler(reveal+"<Reverse_Application_Logic>Yes</Reverse_Application_Logic>"),""},
+        {"Sensors_Disabled",handler(reveal+"<Initially_Enabled>No</Initially_Enabled>"),""},
+        {"Sensors_Bombing",handler(reveal+"<Enable_Bombing_Runs>Yes</Enable_Bombing_Runs>"),""},
+        {"Sensors_Twice",handler(reveal)+handler(reveal),""},
+        {"Sensors_Unknown",handler(reveal)+"<Unimplemented_Ability><Activation_Style>Space_Automatic</Activation_Style></Unimplemented_Ability>",""},
+        {"Sensors_Scripted",handler(reveal),"<Lua_Script>Probe_Script</Lua_Script>"},
+        {"Sensors_Ground",handler(reveal,"Ground_Automatic"),""},
+    };
+    const auto loaded=research_tables(cards); if(!loaded) return 2;
+    const auto& tables=*loaded;
+    const auto rules=sk::economy_rules({}, {}, tables); if(!rules) {std::cerr<<rules.error().message<<'\n'; return 2;}
+    const auto* menu=rules.value().menu(sk::type_id("Probe_Station"),sk::faction_id("Underworld"));
+    bool ok=menu!=nullptr;
+    for(const auto& card: cards) {
+        const auto& name=card[0];
+        const bool sold=name=="Sensors"||name=="Sensors_Allied"||name=="Sensors_L2";
+        const auto id=sk::type_id(name);
+        const auto* option=menu?menu->find(id):nullptr;
+        const auto* row=rules.value().reveal_upgrade(id);
+        bool good=option&&option->available==sold&&option->disabled_reason.empty()==sold&&(row!=nullptr)==sold;
+        if(good&&sold) good=row->reveal_delta==Fixed::from_raw(Fixed::scale/2)&&row->bonus.stacking_category==4
+            &&row->all_allies==(name=="Sensors_Allied")&&row->enabled_players.empty()
+            &&rules.value().upgrade(id)->removes_previous==(name=="Sensors_L2"?sk::type_id("Sensors"):0);
+        if(!good) std::cerr<<"sensor card "<<name<<" failed\n";
+        ok=ok&&good;
+    }
+    ok=ok&&rules.value().command_bonuses.size()==3;
+    const auto campaign=sk::economy_rules({}, {}, tables, true);
+    ok=ok&&campaign&&campaign.value().command_bonuses.empty();
+    auto variant=tables;
+    for(auto& unit:variant.units) if(unit.id=="Sensors"&&!unit.production.battlefield_bonuses.empty())
+        unit.production.battlefield_bonuses.front().reveal_delta=Fixed::from_raw(Fixed::scale);
+    ok=ok&&eawr::units::content_identity(variant)!=eawr::units::content_identity(tables);
+    std::cout<<"sensor research "<<(ok?"ok":"FAILED")<<'\n';
+    return ok?0:1;
+}
+
 namespace {
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;
@@ -699,6 +778,20 @@ static int economy_defaults_contract() {
     tables.units.push_back(type);
     tables.pad_ai_build_multiplier = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
     auto degraded = eawr::skirmish::economy_rules({}, {}, tables);
+    // #5382: a clamped tag names the node that authored it; a type without recorded nodes names nothing.
+    const auto respawn_source = [&](const eawr::units::UnitTables& from) {
+        const auto rules = eawr::skirmish::economy_rules({}, {}, from);
+        if (!rules) return std::string("no rules");
+        for (const auto& note : rules.value().load_notes.pending)
+            if (note.tag == "Tactical_Respawn_Time_In_Secs")
+                return note.layer.mod_id + "|" + note.file + "|" + std::to_string(note.line.value_or(0));
+        return std::string("no note");
+    };
+    if (respawn_source(tables) != "stock||0") { std::cerr << "unstamped: " << respawn_source(tables) << '\n'; return 1; }
+    auto sourced = tables;
+    sourced.units.back().source = {"data/xml/base.xml", "base", 3};
+    sourced.units.back().economy_sources = {{"Tactical_Respawn_Time_In_Secs", {"data/xml/mod.xml", "mod", 7}}};
+    if (respawn_source(sourced) != "mod|data/xml/mod.xml|7") { std::cerr << "stamped: " << respawn_source(sourced) << '\n'; return 1; }
     if (!degraded || degraded.value().pads.respawn.size() != 1
         || degraded.value().pads.respawn[0].frames != 86400U * 30U
         || degraded.value().pads.construction.size() != 1
@@ -924,8 +1017,13 @@ static int battlefield_reveal_binding_contract() {
     const auto made = sk::economy_rules(start, {}, tables);
     if (!made) { std::cerr << made.error().message << '\n'; return 1; }
     const auto& profiles = made.value().command_bonuses;
-    if (profiles.size() != 1) return 1;
-    const auto& row = profiles.front();
+    // WBR-05: a disabled handler binds too, switched off, because an upgrade or a hardpoint can switch it on later.
+    if (profiles.size() != 2) return 1;
+    const bool live_first = profiles.front().type == sk::type_id(body.id);
+    const auto& row = profiles[live_first ? 0 : 1];
+    const auto& off = profiles[live_first ? 1 : 0];
+    if (off.type != sk::type_id(disabled.id) || off.initially_enabled || !row.initially_enabled
+        || row.ability_name != "mod_reveal") return 1;
     if (row.type != sk::type_id(body.id) || row.slot != 1 || !row.battlefield || !row.apply_to_self
         || !row.all_allies || row.reveal_delta != bonus.reveal_delta || row.bonus.stacking_category != 4
         || row.enabled_players != std::vector<t::PlayerId>{1, 2, 3}
@@ -934,13 +1032,62 @@ static int battlefield_reveal_binding_contract() {
     return campaign && campaign.value().command_bonuses.empty() ? 0 : 1;
 }
 
+// RG-04 (legacy #10859, #6884): an offer the project cannot sell stays listed and says why.
+static int unsellable_offer_reasons_contract() {
+    namespace sk = eawr::skirmish;
+    const auto value = [](int n) { return Fixed::from_raw(n * Fixed::scale); };
+    const auto offer = [&](const char* id, int price, int seconds) {
+        eawr::units::UnitType type; type.id = id;
+        if (price != 0) type.production.build_cost_multiplayer = value(price);
+        if (seconds != 0) type.production.build_time_seconds = value(seconds);
+        return type;
+    };
+    auto sellable = offer("Mod_Sellable", 1, 1); sellable.hull = value(10);
+    auto unpriced = offer("Mod_Unpriced", 0, 1); unpriced.hull = value(10);
+    auto untimed = offer("Mod_Untimed", 1, 0); untimed.hull = value(10);
+    auto token = offer("Mod_Token", 1, 1); token.production.upgrade_object = true;
+    auto unpriced_token = offer("Mod_Unpriced_Token", 0, 1); unpriced_token.production.upgrade_object = true;
+    auto untimed_token = offer("Mod_Untimed_Token", 1, 0); untimed_token.production.upgrade_object = true;
+    // A more specific reason keeps its text.
+    auto unsupported = offer("Mod_Unsupported", 0, 1); unsupported.production.upgrade_object = true;
+    unsupported.inactive_abilities = {"Unimplemented_Ability"};
+    const std::string no_purchase = "Not available yet: this entry has no purchase price or build time in the game data.";
+    const std::string no_body = "Not available yet: this entry has no hull or members in the game data.";
+    const std::vector<std::pair<eawr::units::UnitType, std::string>> cases{
+        {sellable, ""}, {token, ""}, {offer("Mod_Hull_Less_Pad", 1, 1), no_body}, {unpriced, no_purchase}, {untimed, no_purchase},
+        {unpriced_token, no_purchase}, {untimed_token, no_purchase},
+        {unsupported, "Not available yet: this upgrade's effect is not supported in this version."}};
+    eawr::units::UnitType station; station.id = "SyntheticStation";
+    station.production.buildable.push_back({"Faction", {}});
+    eawr::units::UnitTables tables;
+    for (const auto& [type, reason] : cases) {
+        station.production.buildable.front().types.push_back(type.id);
+        tables.units.push_back(type);
+    }
+    tables.units.push_back(station);
+    const auto made = sk::economy_rules({}, {}, tables);
+    if (!made) { std::cerr << made.error().message << '\n'; return 1; }
+    const auto* menu = made.value().menu(sk::type_id(station.id), sk::faction_id("Faction"));
+    int failures = 0;
+    for (const auto& [type, reason] : cases) {
+        const auto* option = menu ? menu->find(sk::type_id(type.id)) : nullptr;
+        if (option && option->available == reason.empty() && option->disabled_reason == reason) continue;
+        std::cerr << type.id << " available=" << (option && option->available) << " reason=\""
+            << (option ? option->disabled_reason : "unlisted") << "\"\n";
+        ++failures;
+    }
+    return failures;
+}
+
 int main(int argc,char** argv) {
     if (battlefield_reveal_binding_contract() != 0) { std::cerr << "WBR-01 binding failed\n"; return 1; }
     if(argc>1&&std::string_view(argv[1])=="--stock") return stock_contract();
     if (mode_ineligible_upgrades() != 0) return 1;
+    if (unsellable_offer_reasons_contract() != 0) { std::cerr << "unsellable offer reasons contract failed\n"; return 1; }
     if (collision_projection_contract() != 0) { std::cerr << "collision projection contract failed\n"; return 1; }
     if (economy_builder_rows_contract() != 0) return 1;
     if (economy_defaults_contract() != 0) { std::cerr << "economy defaults contract failed\n"; return 1; }
     const auto control=paired(false); const auto duplicate=paired(true); const auto cloak=cloaking();
-    return control==0&&duplicate==0&&cloak==0?0:1;
+    const auto sensors=sensor_research();
+    return control==0&&duplicate==0&&cloak==0&&sensors==0?0:1;
 }

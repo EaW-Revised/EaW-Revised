@@ -400,6 +400,12 @@ data::ui::Rgba8 neutral_faction_colour(const MinimapSettings& settings) {
     return faction_colour(settings, "Neutral").value_or(data::ui::Rgba8{100, 100, 100, 255});
 }
 
+std::optional<std::array<float, 3>> neutral_fog_colour(const MinimapSettings& settings) {
+    const auto neutral = faction_colour(settings, "Neutral");
+    if (!neutral) return std::nullopt;
+    return std::array<float, 3>{neutral->r / 255.0F, neutral->g / 255.0F, neutral->b / 255.0F};
+}
+
 std::optional<data::ui::Rgba8> resolved_faction_colour(const MinimapSettings& settings, const std::string_view faction,
                                                        const std::string_view local_faction, const bool simplified_or_tutorial) {
     const auto own = faction_colour(settings, faction);
@@ -430,18 +436,19 @@ std::span<const data::ui::Rgba8> faction_coop_colours(const MinimapSettings& set
 MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Catalog* objects) {
     MinimapTypeLooks looks;
     if (objects == nullptr || objects->find(type, data::Category::game_object) == nullptr) return looks;
-    auto resolved = objects->resolve(type, data::Category::game_object);
+    const auto resolved = objects->resolve_shared(type, data::Category::game_object);
     if (!resolved) return looks;
     const auto text = [&](const std::string_view tag) -> std::optional<std::string_view> {
-        const data::EffectiveValue* value = resolved.value().value(tag);
+        const data::EffectiveValue* value = resolved.value()->value(tag);
         if (value == nullptr) return std::nullopt;
         return trim(value->value.raw_text);
     };
     // ML-24 (#3631): a blank or TBD variant colour inherits from its parent.
-    const auto inherited_colour = resolved.value().single("No_Colorization_Color");
+    const auto inherited_colour = resolved.value()->single("No_Colorization_Color");
     if (const auto value = text("Is_Visible_On_Radar")) looks.visible = boolean(*value).value_or(looks.visible);
     if (const auto value = text("In_Background")) looks.background = boolean(*value).value_or(false);
     if (const auto value = text("Radar_Register_As_Foreground_Object")) looks.register_foreground = boolean(*value).value_or(false);
+    if (const auto value = text("Radar_Clip_To_Visible_Region")) looks.clip_to_visible_region = boolean(*value).value_or(false);
     if (const auto value = text("Visible_On_Radar_When_Fogged")) looks.visible_when_fogged = boolean(*value).value_or(false);
     if (inherited_colour) looks.no_colorization = colour(trim(inherited_colour->value.raw_text));
     if (const auto value = text("Is_Visible_On_Enemy_Radar")) {
@@ -466,17 +473,19 @@ MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Cat
     if (const auto value = text("Radar_Icon_Scale_Space")) looks.space_scale = number(*value).value_or(looks.space_scale);
     if (const auto value = text("Radar_Icon_Scale_Land")) looks.land_scale = number(*value);
     // MM-21: the behaviour is what makes an object fog at all; initial knowledge is a separate flag.
-    for (const auto tag : {"Behavior", "LandBehavior"}) {
+    for (const std::string_view tag : {"Behavior", "LandBehavior", "SpaceBehavior"}) {
         if (const auto value = text(tag)) {
+            const bool land = tag != "SpaceBehavior", space = tag != "LandBehavior";
             // Match complete behaviour names. A similarly named mod behaviour
             // must not make an otherwise fogged unit a live radar contact.
             auto remaining = *value;
             while (!remaining.empty()) {
                 const auto end = remaining.find_first_of(", \t\n\r");
                 const auto behaviour = remaining.substr(0, end);
-                looks.hides_when_fogged |= same_name(behaviour, "HIDE_WHEN_FOGGED");
-                looks.reinforcement_point |= same_name(behaviour, "REINFORCEMENT_POINT");
-                looks.base_shield |= same_name(behaviour, "BASE_SHIELD");
+                looks.hides_when_fogged |= land && same_name(behaviour, "HIDE_WHEN_FOGGED");
+                looks.reinforcement_point |= land && same_name(behaviour, "REINFORCEMENT_POINT");
+                looks.base_shield |= land && same_name(behaviour, "BASE_SHIELD");
+                looks.space_obstacle |= space && same_name(behaviour, "SPACE_OBSTACLE");
                 if (end == std::string_view::npos) break;
                 remaining.remove_prefix(end + 1);
             }
@@ -596,6 +605,14 @@ std::optional<MinimapSquadronPose> minimap_squadron_pose(
     return pose;
 }
 
+std::array<double, 2> radar_clipped_position(const MinimapExtents& extents, const double x, const double y) noexcept {
+    const auto clip = [](const double value, const double low, const double high) {
+        const double margin = std::min(radar_clip_margin, (high - low) * 0.5);
+        return std::clamp(value, low + margin, std::max(low + margin, high - margin));
+    };
+    return {clip(x, extents.playable_min_x, extents.playable_max_x), clip(y, extents.playable_min_y, extents.playable_max_y)};
+}
+
 std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
     const std::function<const MinimapTypeLooks&(std::string_view)>& looks, const MinimapExtents& extents,
     const MinimapSettings& settings, const std::span<const MinimapMemory> memories) {
@@ -604,7 +621,10 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
     const auto neutral = neutral_faction_colour(settings);
     const auto append = [&](const MinimapUnit* unit, const bool remembered) {
         const MinimapTypeLooks& type = looks(unit->type);
-        const MinimapPoint centre = minimap_point(extents, unit->x, unit->y);
+        // WHP-6: the live pass keeps a flagged obstacle's icon inside the playable bounds; admission is unchanged.
+        const bool clip = !settings.land && !remembered && type.space_obstacle && type.clip_to_visible_region;
+        const auto at = clip ? radar_clipped_position(extents, unit->x, unit->y) : std::array<double, 2>{unit->x, unit->y};
+        const MinimapPoint centre = minimap_point(extents, at[0], at[1]);
         if (!std::isfinite(centre.x) || !std::isfinite(centre.y)
             || std::abs(centre.x) > 1.0 || std::abs(centre.y) > 1.0) return;
         MinimapBlip blip;

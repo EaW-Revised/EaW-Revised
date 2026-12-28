@@ -4,8 +4,10 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/skirmish/start.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
+#include "ability_shells.hpp"
 #include "load_quit.hpp"
 #include "laser_clip.hpp"
 #include "perf_trace.hpp"
@@ -89,6 +91,7 @@ void LiveSessionView::end_source(BattlePreparation& prepared, std::optional<batt
     replay_ = std::move(state.replay_);
     tables_ = std::move(state.tables_);
     content_ = std::move(state.content_);
+    effects_ahead_ = std::move(state.effects_ahead_);
     victory_ = std::move(state.victory_);
     economy_ = std::move(state.economy_);
     placed_ships_ = std::move(state.draw_bindings_->placed_ships);
@@ -117,6 +120,7 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
                                    std::string& failure, const BattleSource*& source) {
     shield_flash_constants_ = presentation_constants::load_flash(filesystem);
     order_flash_constants_ = presentation_constants::load_order_flash(filesystem);
+    hover_highlight_scale_ = presentation_constants::load_hover_highlight(filesystem);
     auto preview_colours = ui::reinforcement_colours(filesystem);
     // Missing mod presentation constants keep the model's ordinary light multiplier.
     preview_colours_ = preview_colours ? preview_colours.value()
@@ -128,9 +132,7 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
     core::load_profile::Scope load_scope(core::load_profile::Phase::session);
     const auto minimap_settings = ui::minimap_settings(filesystem);
     nebula_colour_ = minimap_settings.nebula;
-    if (const auto neutral = ui::faction_colour(minimap_settings, "Neutral")) {
-        neutral_fog_colour_ = std::array<float, 3>{neutral->r / 255.0F, neutral->g / 255.0F, neutral->b / 255.0F};
-    }
+    neutral_fog_colour_ = ui::neutral_fog_colour(minimap_settings);
     faction_colours_ = minimap_settings;
     lobby_palette_.clear();
     if (const auto palette = skirmish::read_lobby_colours(filesystem)) // a mod without the palette keeps shades for the mates
@@ -151,7 +153,7 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
             gc_colour_toggle_ = {std::strtod(toggle.c_str(), nullptr), toggle[colon + 1] == '1' ? 1 : 0};
     }
     // #3076: FoC enables unit colorization for the skirmish game mode only; a campaign battle runs without it.
-    colorization_enabled_ = ui::battle_colorization_enabled(static_cast<bool>(options_.borrowed_battle), options_.fixture == "attract");
+    colorization_enabled_ = ui::battle_colorization_enabled(static_cast<bool>(options_.borrowed_battle), live_session::is_attract(options_));
     const skirmish::Fixture& fixture = skirmish::m2_fixture();
     if (!options_.borrowed_battle && (options_.fixture == "replay") != !options_.replay_input.empty()) {
         failure = "--eawr-live-replay goes with --eawr-live-session replay, which needs it";
@@ -161,7 +163,7 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
         failure = "--eawr-live-session " + options_.fixture + " runs on " + fixture.map;
         return false;
     }
-    const bool demo = options_.fixture == "attract";
+    const bool demo = live_session::is_attract(options_);
     if (options_.fixture != "skirmish" && !demo
         && (options_.skirmish.map || options_.skirmish.slots || options_.skirmish.seed || options_.skirmish_credits)) {
         failure = "--eawr-skirmish-* options require --eawr-live-session skirmish";
@@ -233,8 +235,8 @@ void LiveSessionView::prepare_occlusion_silhouettes(const data::Catalog& catalog
     // OS-02: with the game constant off no type shows one, so the per-frame pass has nothing to look at.
     if (!tables_ || !settings.occlusion_silhouettes) return;
     for (const auto& type : tables_->units) {
-        const auto resolved = catalog.resolve(type.id, data::Category::game_object);
-        if (resolved && ui::occlusion_silhouette_type_enabled(resolved.value())) silhouette_types_.insert(battle::type_id(type.id));
+        const auto resolved = catalog.resolve_shared(type.id, data::Category::game_object);
+        if (resolved && ui::occlusion_silhouette_type_enabled(*resolved.value())) silhouette_types_.insert(battle::type_id(type.id));
     }
 }
 
@@ -262,64 +264,26 @@ private:
     std::coroutine_handle<promise_type> handle_;
 };
 
-LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                                   const std::string map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
-                                   std::string& failure) {
-    prepare_console_names(filesystem, catalog);
-    prepare_occlusion_silhouettes(catalog, faction_colours_);
-    co_await std::suspend_always{};
-    // WGT-120 / WHZ-51: use the same authored faction neutrality as combat.
-    // Preparation only: neither a literal faction name nor a per-frame scan.
-    neutral_model_owners_.clear();
-    for (const auto& player : setup_->players) {
-        if (std::binary_search(tables_->pad_neutral_factions.begin(), tables_->pad_neutral_factions.end(),
-                               player.faction_id)) neutral_model_owners_.insert(player.player_id);
-    }
-    if (!colorization_enabled_ || !neutral_model_owners_.empty()) {
-        // #3076: a type's own nonzero No_Colorization_Color wins over its owner faction's.
-        const auto read_type = [&](const std::string& id) {
-            if (type_no_colorization_.contains(id)) return;
-            const auto colour = ui::minimap_type_looks(id, &catalog).no_colorization;
-            if (colour && *colour != data::ui::Rgba8{0, 0, 0, 0}) type_no_colorization_.emplace(id, std::array<std::uint8_t, 3>{colour->r, colour->g, colour->b});
-        };
-        for (const auto& type : tables_->units) read_type(type.id);
-        for (auto& ship : placed_ships_) {
-            read_type(ship.object_id);
-            const auto owner = owner_of_entity_.find(ship.live_entity);
-            if (owner != owner_of_entity_.end() && !model_uses_player_colour(owner->second))
-                ship.team_colour = model_colour(owner->second, ship.object_id);
-        }
-    }
-    // WBF-54: standalone space results use the local faction, independently of the winning faction.
-    result_pictures_ = {};
-    if (tables_->domain == sim::tactical::BattleDomain::space) {
-        if (const auto faction = catalog.resolve(local_faction(), data::Category::faction)) {
-            result_pictures_[0] = faction.value().single_text("Space_Win_Image");
-            result_pictures_[1] = faction.value().single_text("Space_Lose_Image");
-        }
-    }
-    // #427: a type with a DEFEND ability composes its SHIELD sub-object as its shield shell.
-    std::map<tactical::PlayerId, std::string> scoring_factions;
-    for (const auto& player : setup_->players) scoring_factions.emplace(player.player_id, player_faction(player.player_id));
-    if (!scoring_) {
-        auto scoring = BattleScoring::create(filesystem, catalog, *tables_, std::move(scoring_factions), std::string(map_path), player_,
-            std::set<tactical::PlayerId>{player_});
-        if (scoring) scoring_ = std::move(scoring).value();
-        else scoring_failure_ = core::format_diagnostic(scoring.error());
-    }
-    if (!scoring_failure_.empty()) godot::UtilityFunctions::printerr(godot::String(scoring_failure_.c_str()));
-    co_await std::suspend_always{};
-    // #76 AB-31 (UA-06): a type with SPOILER_LOCK plays its DEPLOY clip when the ability switches
-    // on and UNDEPLOY when it switches off. Retail draws among several variants; the X-wing has one.
+// FW-30: the capture-point behaviour decides, whether or not the type is a build pad. A land structure without a pad or a
+// script has it in the static rows only.
+bool LiveSessionView::fog_capture_point(const units::UnitType& type) const {
+    return type.capture_point || (land_content_ && land_capture_models_.contains(battle::type_id(type.id)));
+}
+
+bool LiveSessionView::prepare_neutral_fog_poses(const vfs::Vfs& filesystem, const data::Catalog& catalog, std::string& failure) {
     const auto exists = [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); };
     // FW-30: capture-point copies use neutral IDLE art, independent of their live owner.
     animation::DegradedClips degraded; // ASD-01
     for (const auto& type : tables_->units) {
-        if (!type.capture_point || !type.last_state_visible_under_fow) continue;
-        if (!neutral_fog_colour_) { failure = "fog capture-point copy: neutral faction colour is unavailable"; co_return false; }
+        if (!fog_capture_point(type) || !type.last_state_visible_under_fow) continue;
+        // A land copy without the neutral colour keeps the colour it had.
+        if (!neutral_fog_colour_ && !options_.land) { failure = "fog capture-point copy: neutral faction colour is unavailable"; return false; }
+        // The original starts no clip on the copy of a type without a mapping: a land copy keeps the pose it had.
+        if (options_.land && !type.neutral_fog_animation_index) continue;
         auto object = catalog.resolve(type.id, data::Category::game_object);
         const auto clips = animation::model_clip_paths(type.model_path, animation::clip_types::idle, exists,
-            object ? tag_text(object.value(), "Space_Model_Anim_Override_Name") : std::string{});
+            object ? tag_text(object.value(), options_.land ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name")
+                   : std::string{});
         const auto index = animation::death_clip_variant(clips.size(), type.neutral_fog_animation_index, 0);
         if (!index) continue; // No matching native clip: preserve the copied pose.
         // ASD-01: an unreadable or non-binding neutral clip keeps the copied pose (as a type without a clip does) and
@@ -349,6 +313,72 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
         neutral_fog_poses_.emplace(battle::type_id(type.id), std::move(pose.value().bones));
     }
     if (!degraded.empty()) publish_viewer_load_notes(degraded.drain(), {}, true);
+    return true;
+}
+
+void LiveSessionView::prepare_no_colorization(const data::Catalog& catalog) {
+    // WGT-120 / WHZ-51: use the same authored faction neutrality as combat.
+    // Preparation only: neither a literal faction name nor a per-frame scan.
+    neutral_model_owners_.clear();
+    for (const auto& player : setup_->players) {
+        if (std::binary_search(tables_->pad_neutral_factions.begin(), tables_->pad_neutral_factions.end(),
+                               player.faction_id)) neutral_model_owners_.insert(player.player_id);
+    }
+    if (colorization_enabled_ && neutral_model_owners_.empty()) return;
+    // #3076: a type's own nonzero No_Colorization_Color wins over its owner faction's.
+    const auto read_type = [&](const std::string& id) {
+        if (type_no_colorization_.contains(id)) return;
+        const auto colour = ui::minimap_type_looks(id, &catalog).no_colorization;
+        if (colour && *colour != data::ui::Rgba8{0, 0, 0, 0}) type_no_colorization_.emplace(id, std::array<std::uint8_t, 3>{colour->r, colour->g, colour->b});
+    };
+    for (const auto& type : tables_->units) read_type(type.id);
+    for (const auto& ship : placed_ships_) read_type(ship.object_id);
+    for (const auto& [type, id] : land_object_names_) read_type(id); // land points without a unit row
+}
+
+LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                                   const std::string map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
+                                   std::string& failure) {
+    faction_names_ = battle::faction_names(catalog.definitions()); // before the first player_faction of a replay
+    ping_palette_.clear();
+    if (const auto colours = skirmish::read_lobby_colours(filesystem))
+        for (const auto& colour : colours.value()) ping_palette_.push_back(colour.rgb);
+    prepare_console_names(filesystem, catalog);
+    prepare_occlusion_silhouettes(catalog, faction_colours_);
+    co_await std::suspend_always{};
+    prepare_no_colorization(catalog);
+    if (!colorization_enabled_ || !neutral_model_owners_.empty()) {
+        for (auto& ship : placed_ships_) {
+            const auto owner = owner_of_entity_.find(ship.live_entity);
+            if (owner != owner_of_entity_.end() && !model_uses_player_colour(owner->second))
+                ship.team_colour = model_colour(owner->second, ship.object_id);
+        }
+    }
+    // WBF-54: standalone space results use the local faction, independently of the winning faction.
+    result_pictures_ = {};
+    if (tables_->domain == sim::tactical::BattleDomain::space) {
+        if (const auto faction = catalog.resolve(local_faction(), data::Category::faction)) {
+            result_pictures_[0] = faction.value().single_text("Space_Win_Image");
+            result_pictures_[1] = faction.value().single_text("Space_Lose_Image");
+        }
+    }
+    // #427: a type with a DEFEND ability composes its SHIELD sub-object as its shield shell.
+    std::map<tactical::PlayerId, std::string> scoring_factions;
+    for (const auto& player : setup_->players) scoring_factions.emplace(player.player_id, player_faction(player.player_id));
+    if (!scoring_) {
+        // This scorer only fills the results screen: its human set is this machine's seat, a per-peer value. Never hand it to
+        // live_ai, whose copy is part of the hashed state and needs the match's human seats.
+        auto scoring = BattleScoring::create(filesystem, catalog, *tables_, std::move(scoring_factions), std::string(map_path), player_,
+            std::set<tactical::PlayerId>{player_}, setup_->seed);
+        if (scoring) scoring_ = std::move(scoring).value();
+        else scoring_failure_ = core::format_diagnostic(scoring.error());
+    }
+    if (!scoring_failure_.empty()) godot::UtilityFunctions::printerr(godot::String(scoring_failure_.c_str()));
+    co_await std::suspend_always{};
+    // #76 AB-31 (UA-06): a type with SPOILER_LOCK plays its DEPLOY clip when the ability switches
+    // on and UNDEPLOY when it switches off. Retail draws among several variants; the X-wing has one.
+    const auto exists = [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); };
+    if (!prepare_neutral_fog_poses(filesystem, catalog, failure)) co_return false;
     co_await std::suspend_always{};
     const auto prepare_sfoil_clips = [&] {
         for (BattleScene::PlacedUnit& ship : placed_ships_) {
@@ -396,13 +426,7 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
     // BP-22: purchased reinforcements need the same shell as starting ships, including
     // heroes with DEFEND in their second slot. Include their newly prepared arrival slots.
     for (BattleScene::PlacedUnit& ship : placed_ships_) {
-        const auto* type = tables_->find(ship.object_id);
-        ship.defend_shell = type != nullptr && !ship.placement_preview
-            && std::any_of(type->abilities.begin(), type->abilities.end(),
-                           [](const units::Ability& ability) { return ability.type == "DEFEND"; });
-        ship.stealth_shell = type != nullptr && !ship.placement_preview
-            && std::any_of(type->abilities.begin(), type->abilities.end(),
-                           [](const units::Ability& ability) { return ability.type == "STEALTH"; });
+        mark_ability_shells(ship, tables_->find(ship.object_id));
     }
     // #614: a squadron a hangar launches later flies in a launch slot, which the first pass
     // did not see; without the clips the slot's craft never plays DEPLOY or UNDEPLOY.
@@ -756,8 +780,10 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
         intent_epoch = [feed = std::weak_ptr(options_.borrowed_feed)] {
             const auto source = feed.lock(); return source ? source->completed_tick() : 0U;
         };
+    // A loaded battle has its scheduler before its session too: the session starts paused and its simulation thread polls
+    // the paused hooks below at once, before finish_start tells the scheduler where the save continues.
+    scheduler_ = std::make_shared<ui::CommandScheduler>(player_, 0, 0, std::move(intent_epoch), setup_->controllers ? options_.controller_seat : sim::SeatId{});
     if (!loading) {
-        scheduler_ = std::make_shared<ui::CommandScheduler>(player_, 0, 0, std::move(intent_epoch), setup_->controllers ? options_.controller_seat : sim::SeatId{});
         if (options_.lan) options_.lan->set_input_epoch_provider([scheduler = std::weak_ptr(scheduler_)] {
             const auto producer = scheduler.lock();
             return producer ? producer->pending_intent_epoch() : std::nullopt;
@@ -936,14 +962,14 @@ bool LiveSessionView::finish_start(std::string& failure) {
         // --eawr-live-ticks (which counts from here) start there, and the first frame composes every arrival.
         loaded_tick_ = live.value()->completed_tick();
         godot::UtilityFunctions::print("EAWR skirmish save loaded at tick ", static_cast<int64_t>(loaded_tick_));
-        scheduler_ = std::make_shared<ui::CommandScheduler>(player_, live.value()->next_sequence(player_), loaded_tick_,
-            std::function<std::uint64_t()>{}, setup_->controllers ? options_.controller_seat : sim::SeatId{});
+        scheduler_->continue_from(live.value()->next_sequence(player_), loaded_tick_);
         order_input_ = std::make_unique<ui::OrderInput>(*scheduler_);
         presented_tick_ = driven_origin_tick_ = driven_base_ = static_cast<double>(loaded_tick_);
         if (options_.end_tick) options_.end_tick = *options_.end_tick + loaded_tick_;
         unbounded_arrivals_ = true;
     }
     if (land_content_) {
+        land_light_ = live.value()->land_light();
         bind_land_roster(*live.value());
         if (!options_.lan && !replay_ && !view_only() && !observer_multiplayer())
             standalone_land_session_ = live.value().get();

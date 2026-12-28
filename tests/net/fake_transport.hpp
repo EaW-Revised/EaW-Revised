@@ -2,6 +2,8 @@
 
 #include "eawr/net/transport.hpp"
 #include <algorithm>
+#include <array>
+#include <vector>
 #include <functional>
 #include <optional>
 
@@ -44,10 +46,15 @@ public:
     std::vector<bool> open;
     // A peer whose edge reports `connecting` (still deliverable) instead of `open`.
     std::optional<net::PeerIndex> connecting_peer;
+    // One seat's own view of a pair: true reports it closed there while the other seats still see that peer open.
+    std::function<bool(net::PeerIndex self, net::PeerIndex peer)> pair_closed;
     std::function<FakeDelivery(net::PeerIndex, net::PeerIndex, std::span<const std::uint8_t>)> fault;
     std::function<void(net::PeerIndex, net::PeerIndex, std::span<const std::uint8_t>)> before_send;
     std::function<bool(net::PeerIndex, net::PeerIndex, std::span<const std::uint8_t>)> fail_send;
     std::function<void(net::PeerIndex)> before_poll;
+    // With `rate_control` the streams can be paced; each call is kept as {from, to, min, max}.
+    bool rate_control{};
+    std::vector<std::array<std::uint32_t, 4>> rate_calls;
 
     void emulate(WanProfile profile) {
         wan_ = profile;
@@ -82,7 +89,7 @@ private:
 
 class FakeTransport final : public net::MessageTransport {
 public:
-    FakeTransport(FakeNetwork& network, net::PeerIndex index) : network_(&network), self_(index) {}
+    FakeTransport(FakeNetwork& network, net::PeerIndex index) : rejected_(network.inbox.size()), network_(&network), self_(index) {}
     core::Result<void> send(net::PeerIndex to, std::span<const std::uint8_t> bytes) override {
         if (network_->before_send) network_->before_send(self_, to, bytes);
         if (network_->fail_send && network_->fail_send(self_, to, bytes)) {
@@ -91,7 +98,7 @@ public:
             error.message = "injected fake send failure";
             return core::Result<void>::failure(std::move(error));
         }
-        if (!network_->open[to]) {
+        if (link(to) == net::LinkState::closed) {
             core::Diagnostic error;
             error.code = "EAWR-TEST-FAKE-CLOSED";
             error.message = "fake destination stream is closed";
@@ -110,13 +117,32 @@ public:
         inbox.erase(entry);
         return received;
     }
+    void fail_repair(net::PeerIndex peer, unsigned) override { rejected_.at(peer) = true; }
+    // A new connection of that peer.
+    void reopen(net::PeerIndex peer) { rejected_.at(peer) = false; ++edge_; }
+    std::uint64_t edge_identity(net::PeerIndex) const override { return edge_; }
     net::LinkState link(net::PeerIndex peer) const override {
+        if (rejected_.at(peer)) return net::LinkState::closed;
+        if (network_->pair_closed && network_->pair_closed(self_, peer)) return net::LinkState::closed;
         if (network_->connecting_peer == peer && network_->open[peer]) return net::LinkState::connecting;
         return network_->open[peer] ? net::LinkState::open : net::LinkState::closed;
+    }
+    std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override {
+        if (!network_->rate_control) return std::nullopt;
+        net::LinkStats stats; stats.sample_count = peer + 1U;
+        return stats;
+    }
+    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        if (!network_->rate_control) return {};
+        network_->rate_calls.push_back({self_, peer, min_bps, max_bps});
+        net::SendRateReport report; report.controlled = true;
+        return report;
     }
     net::PeerIndex self() const override { return self_; }
     std::uint32_t peer_count() const override { return static_cast<std::uint32_t>(network_->inbox.size()); }
 private:
+    std::vector<bool> rejected_;
+    std::uint64_t edge_{};
     FakeNetwork* network_{};
     net::PeerIndex self_{};
 };

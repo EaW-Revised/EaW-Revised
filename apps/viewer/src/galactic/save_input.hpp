@@ -16,4 +16,9 @@ enum class SaveInputAction { none, quick_save, quick_load };
     if (chord == profile.quick_load) return SaveInputAction::quick_load;
     return SaveInputAction::none;
 }
+// Whether a battle cinematic takes this input before the save layer sees it (Escape, quick save, quick load). SK-ARR-06: the
+// arrival ignores every input; the retreat does the same (RP-12). A menu that is already open keeps working.
+[[nodiscard]] constexpr bool cinematic_drops_input(bool arrival, bool retreat, bool menu_open) {
+    return (arrival || retreat) && !menu_open;
+}
 } // namespace eawr::viewer::galactic

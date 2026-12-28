@@ -1,12 +1,15 @@
 #include "eawr/units/content_selection.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "eawr/skirmish/setup.hpp"
 #include "eawr/core/text.hpp"
 
 #include "eawr/assets/map.hpp"
 #include "eawr/skirmish/placement.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
 #include "eawr/sim/math/trig.hpp"
+#include "eawr/script/authoritative/clock_rng.hpp"
+#include "eawr/script/numeric/lua_number.hpp"
 #include "skirmish_internal.hpp"
 
 #include <algorithm>
@@ -15,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -223,6 +227,22 @@ using sim::tactical::PlayerId;
         && (placement.orientation_degrees->x != Fixed{} || placement.orientation_degrees->y != Fixed{});
 }
 
+// WGT-121: a miss consumes only the gate draw. Keep the two single-precision roundings
+// on the weighted draw, including the closed upper endpoint of each interval.
+[[nodiscard]] const battle::MapSpawnChoice* map_spawn_choice(const MapPlacement& placement,
+    script::authoritative::RandomStream& random) {
+    using namespace script::numeric;
+    const auto uniform = [&] { return round_to_single(LuaNumber(random.next_word() >> 49U) / 32767); };
+    const auto& choices = placement.map_load_spawns;
+    const auto total = LuaNumber::from_repr(choices.back().cumulative_weight_bits);
+    if (uniform() < round_to_single(1 - total)) return nullptr;
+    const auto draw = round_to_single(uniform() * total);
+    const auto selected = std::lower_bound(choices.begin(), choices.end(), draw, [](const auto& choice, LuaNumber value) {
+        return LuaNumber::from_repr(choice.cumulative_weight_bits) < value;
+    });
+    return selected == choices.end() ? &choices.back() : &*selected;
+}
+
 class Builder final {
 public:
     Builder(const Fixture& fixture, const StartInputs& inputs,
@@ -336,7 +356,10 @@ public:
             if (!binding.templates.empty()) start_.setup.free_garrisons.push_back(std::move(binding));
         }
         std::sort(start_.markers.begin(), start_.markers.end(),
-            [](const StartMarker& left, const StartMarker& right) { return left.record < right.record; });
+            [](const StartMarker& left, const StartMarker& right) {
+                // One map object can serve two uses: its rows keep one order whatever the library's sort does with equal records.
+                return std::tuple{left.record, left.player, left.use} < std::tuple{right.record, right.player, right.use};
+            });
         core::LoadNoteCollector collected_notes;
         collected_notes.merge(power_notes_);
         start_.load_notes = collected_notes.snapshot();
@@ -363,7 +386,8 @@ private:
         const std::string prefix = team_prefix(slot.team);
 
         StartPlayer player;
-        player.player = {slot.slot, slot.team, faction_id(slot.faction), sim::tactical::player_flag_commandable};
+        player.player = {slot.slot, slot.team, faction_id(slot.faction), sim::tactical::player_flag_commandable
+            | (slot.human && !slot.abilities_autofire ? sim::tactical::player_flag_manual_abilities : 0U)};
         player.faction = slot.faction;
         player.lobby = true;
         player.human = slot.human;
@@ -613,7 +637,8 @@ private:
         if (!where) return Void::failure(where.error());
         // SK-20: a station replaces its marker with the marker's whole facing, as the
         // campaign station does (WGT-09); a company keeps the marker's yaw (SK-21).
-        const bool whole_facing = role == UnitRole::station && tilted(marker);
+        const bool whole_facing = (role == UnitRole::station
+            || (role == UnitRole::placed && !own_record && !marker.map_load_spawns.empty())) && tilted(marker);
         auto rotation = whole_facing ? facing_rotation(*marker.orientation_degrees) : yaw_rotation(where.value().second);
         if (!rotation) return Void::failure(rotation.error());
         // SK-05: raised by its type's height; a squadron company is its team container, which is not (LZ-02).
@@ -790,9 +815,15 @@ private:
             }
         }
 
+        // WGT-121: campaign entry has prepared all the possible types. Resolve in record order
+        // after source admission, then create in that same order after ordinary map objects.
+        struct Spawn { PlayerId owner; const units::UnitType* type; const MapPlacement* source; };
+        std::vector<Spawn> pending;
+        script::authoritative::RandomStream random(fixture_.seed, 0, 0);
         for (const auto& placement : inputs_.placements) {
             if (destroyed_backdrop && placement.record == *destroyed_backdrop) continue;
-            if (!is_map_object_placement(placement) || invalid_squadron(placement.type)) continue;
+            const bool spawn = map_filter_ && !placement.map_load_spawns.empty();
+            if (!spawn && (!is_map_object_placement(placement) || invalid_squadron(placement.type))) continue;
             if (!placement.owner_index || *placement.owner_index < 0) {
                 return Void::failure(fixture_error("map object record " + std::to_string(placement.record) + " ("
                     + placement.type + ") has no owner index"));
@@ -830,6 +861,22 @@ private:
                 start_.removed.push_back({placement.record, placement.type, faction.name, Removal::campaign_branch});
                 continue;
             }
+            if (spawn) {
+                start_.removed.push_back({placement.record, placement.type, faction.name, Removal::map_load_spawn});
+                const auto* choice = map_spawn_choice(placement, random);
+                if (!choice) continue;
+                const auto* type = type_selection_->find(choice->type);
+                if (!type) continue; // An unresolved name consumes its probability and creates nothing.
+                for (const auto& name : detail::tokens(type->affiliation)) {
+                    const auto player = std::find_if(start_.players.begin(), start_.players.end(),
+                        [&](const auto& p) { return detail::iequals(p.faction, name); });
+                    if (player == start_.players.end()) continue;
+                    owner = player->player.player_id;
+                    break;
+                }
+                pending.push_back({*owner, type, &placement});
+                continue;
+            }
             if (!selected_ && !inputs_.new_markers) {
                 if (const auto* type = type_selection_->find(placement.type)) {
                     // WSS-50: retain the authored force as a live unit of its mapped faction.
@@ -860,6 +907,8 @@ private:
             unit.hull = placement.hull;
             start_.units.push_back(std::move(unit));
         }
+        for (const auto& spawn : pending)
+            if (auto added = add_unit(spawn.owner, spawn.type->id, UnitRole::placed, *spawn.source); !added) return added;
         return Void::success();
     }
 
@@ -1374,6 +1423,29 @@ core::Result<void> validate_replay_identity(const sim::tactical::TacticalSetup& 
     return core::Result<void>::success();
 }
 
+FixtureOptions recorded_fixture_options(const sim::tactical::TacticalSetup& setup, std::string map,
+    const data::Catalog& catalog) {
+    FixtureOptions options;
+    options.map = std::move(map);
+    if (!setup.skirmish || setup.skirmish->campaign_origin || setup.campaign) return options;
+    const auto playable = setup_factions(catalog);
+    std::vector<LobbySlot> seats;
+    for (const auto& player : setup.players) {
+        if (!player.commandable()) continue;
+        const auto faction = std::find_if(playable.begin(), playable.end(),
+            [&](const auto& entry) { return faction_id(entry.name) == player.faction_id; });
+        if (faction == playable.end()) return options;
+        const auto recorded = std::find_if(setup.skirmish->slots.begin(), setup.skirmish->slots.end(),
+            [&](const auto& entry) { return entry.player == player.player_id; });
+        if (recorded == setup.skirmish->slots.end()) return options;
+        LobbySlot seat{player.player_id, faction->name, player.team_id, recorded->human, recorded->fleet, recorded->colour_index};
+        seat.difficulty = recorded->difficulty;
+        seats.push_back(std::move(seat));
+    }
+    if (seats.size() >= 2) options.slots = std::move(seats);
+    return options;
+}
+
 core::Result<Fixture> replay_fixture(const Fixture& base, const StartInputs& inputs,
     const sim::tactical::TacticalSetup& setup, const bool check_identity) {
     if (check_identity) if (auto valid = validate_replay_identity(setup, inputs); !valid)
@@ -1410,6 +1482,7 @@ core::Result<Fixture> replay_fixture(const Fixture& base, const StartInputs& inp
             slot.colour_index = recorded->colour_index;
             slot.fleet = recorded->fleet;
         }
+        slot.abilities_autofire = (player.flags & sim::tactical::player_flag_manual_abilities) == 0U;
         fixture.slots.push_back(std::move(slot));
     }
     return core::Result<Fixture>::success(std::move(fixture));

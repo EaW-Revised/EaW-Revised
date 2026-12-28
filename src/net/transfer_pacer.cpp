@@ -33,6 +33,15 @@ std::uint64_t TransferPacer::window_bytes() const noexcept {
 void TransferPacer::on_send(std::uint64_t end_offset, std::uint64_t now_ms) {
     if (!started_) { started_ = true; interval_start_ = now_ms; last_ack_ms_ = now_ms; }
     sent_.emplace_back(end_offset, now_ms);
+    sent_end_ = std::max(sent_end_, end_offset);
+}
+
+void TransferPacer::on_queue(std::uint64_t queued_bytes, std::uint64_t now_ms) {
+    const auto left = sent_end_ - std::min(sent_end_, queued_bytes);
+    for (auto chunk = sent_.rbegin(); chunk != sent_.rend() && chunk->first > departed_; ++chunk)
+        chunk->second = chunk->first <= left ? std::min(chunk->second, now_ms)
+                                             : now_ms + (chunk->first - left) * 1000 / std::max<std::uint32_t>(rate_, 1);
+    departed_ = std::max(departed_, left);
 }
 
 bool TransferPacer::set_rate(double value, PacerAction action) {
@@ -76,7 +85,7 @@ bool TransferPacer::decide(std::uint64_t now_ms) {
     if (intervals_ < 2) { action_ = PacerAction::hold; return false; }   // the first interval is the window filling
     queue_standing_ = rtt > 1.5 * minimum;
     const double rate = static_cast<double>(rate_);
-    if (rtt > 2.0 * minimum && previous > 0 && sample < 0.9 * previous) {
+    if (rtt > 2.0 * minimum && previous > 0 && sample < 0.9 * previous && sample < 0.9 * rate) {
         slow_start_ = false; return set_rate(0.7 * goodput_, PacerAction::cut);
     }
     if (rtt > 1.5 * minimum && sample < 0.9 * rate) {
@@ -95,6 +104,91 @@ bool TransferPacer::on_tick(std::uint64_t now_ms) {
     last_ack_ms_ = now_ms;   // one reduction per silent period
     slow_start_ = false;
     return set_rate(0.7 * goodput_, PacerAction::stall);
+}
+
+namespace {
+constexpr std::uint32_t queue_ping_ms = 8;
+constexpr double step_queue_ms = 16.0, ping_filter_ms = 300.0;
+constexpr std::uint64_t retry_ms = 4000, longer_path_ms = 8000;
+}
+
+MatchTransferPacer::MatchTransferPacer(std::uint32_t start_rate, TransferPacerConfig config)
+    : config_(config), rate_(std::clamp(start_rate, config.base_rate, config.max_rate)) {}
+
+std::uint64_t MatchTransferPacer::queue_target() const noexcept {
+    return static_cast<std::uint64_t>(static_cast<double>(rate_) * 1.5 * (gap_ms_ + 250.0) / 1000.0);
+}
+
+bool MatchTransferPacer::set_rate(double value, PacerAction action) {
+    const auto next = static_cast<std::uint32_t>(std::clamp(value, static_cast<double>(config_.base_rate), static_cast<double>(config_.max_rate)));
+    const bool changed = next != rate_;
+    action_ = changed ? action : PacerAction::hold; rate_ = next;
+    return changed;
+}
+
+bool MatchTransferPacer::observe(const Sample& sample, std::uint64_t now_ms) {
+    // The caller's clock is monotonic (the transfer's pump clock), so the unsigned differences below cannot wrap.
+    const auto delivered = sample.delivered_bytes;
+    if (started_ && now_ms - last_ms_ < 10) return false;   // the same service: only its first reading is from before the refill
+    action_ = PacerAction::hold;
+    if (started_) {
+        const auto gap = now_ms - last_ms_;
+        gap_ms_ = std::max(0.75 * gap_ms_ + 0.25 * static_cast<double>(std::min<std::uint64_t>(gap, 1000)), 33.0);
+        silent_ms_ = delivered != last_delivered_ || sample.queued_bytes + sample.unacked_bytes == 0 ? 0
+            : silent_ms_ + std::min<std::uint64_t>(gap, 250);
+    }
+    started_ = true; last_ms_ = now_ms; last_delivered_ = delivered;
+    while (!pings_.empty() && pings_.back().second >= sample.ping_ms) pings_.pop_back();
+    pings_.emplace_back(now_ms, sample.ping_ms);
+    while (pings_.front().first + rtt_window_ms < now_ms) pings_.pop_front();
+    const auto queue = sample.ping_ms - min_ping_ms();
+
+    if (silent_ms_ >= stall_ms) {
+        silent_ms_ = 0; measure_from(delivered, now_ms);
+        return set_rate(0.5 * static_cast<double>(rate_), PacerAction::stall);
+    }
+    if (sample.queued_bytes == 0) {   // ran dry: says nothing about the link until a round trip after the next data
+        measuring_ = false; wait_until_ = now_ms + sample.ping_ms + 60;
+        return false;
+    }
+    if (!measuring_) {
+        if (now_ms >= wait_until_) measure_from(delivered, now_ms);
+        return false;
+    }
+    const auto elapsed = now_ms - mark_ms_;
+    if (elapsed < 100 || delivered < mark_bytes_) return false;
+    const double arriving = static_cast<double>(delivered - mark_bytes_) * 1000.0 / static_cast<double>(elapsed);
+    const double rate = static_cast<double>(rate_);
+    if (now_ms < wait_until_) {       // the last cut is still emptying the queue
+        measure_from(delivered, now_ms);
+        return false;
+    }
+    // Acknowledgements come up to 50 ms late, so a shorter interval says too little about what arrives.
+    // Nothing at all is the silent link's case above, not a measured rate.
+    const bool missing = elapsed >= 150 && arriving > 0.0 && arriving < 0.6 * rate;
+    if (queue >= queue_ping_ms || missing) {
+        if (elapsed < 150) return false;
+        goodput_ = static_cast<std::uint32_t>(arriving);
+        if (!queued_) { queued_ = true; queue_since_ = now_ms; }
+        wait_until_ = now_ms + sample.ping_ms + 250 + std::min<std::uint64_t>(2 * queue, 1500);
+        measure_from(delivered, now_ms);
+        if (queue >= queue_ping_ms && now_ms - queue_since_ > longer_path_ms && arriving > 0.85 * rate) {
+            // Everything arrives and the cuts did not bring the ping back: the path itself got longer.
+            pings_.clear(); pings_.emplace_back(now_ms, sample.ping_ms); queued_ = false;
+            return false;
+        }
+        const double measured = std::min(arriving, rate);
+        limit_ = 0.8 * measured; limited_at_ = now_ms;
+        return set_rate((queue < 60 && !missing ? 0.8 : 0.4) * measured, PacerAction::cut);
+    }
+    queued_ = false;
+    const double reaction = ping_filter_ms + sample.ping_ms + gap_ms_;
+    if (static_cast<double>(elapsed) < reaction) return false;
+    goodput_ = static_cast<std::uint32_t>(arriving);
+    measure_from(delivered, now_ms);
+    double next = rate * (1.0 + step_queue_ms / reaction);
+    if (limit_ > 0.0 && now_ms - limited_at_ < retry_ms) next = std::min(next, limit_);
+    return set_rate(next, PacerAction::up);
 }
 
 } // namespace eawr::net

@@ -131,7 +131,7 @@ struct NativeSnapshotChanges {
     std::optional<VictoryState> victory{};
     std::optional<std::vector<ObservedProductionOffer>> production_offers{};
     std::shared_ptr<const std::vector<ObservedPlanet>> observations{};
-    std::optional<EconomyForecast> economy_forecast{};
+    std::shared_ptr<const EconomyForecast> economy_forecast{};
     std::shared_ptr<const std::vector<CensusObject>> originals{}, actors{};
     std::optional<std::uint64_t> observer_generation{};
     std::shared_ptr<const EconomyInputGeneration> economy_generation{};
@@ -174,6 +174,7 @@ struct SharedSnapshotSections {
     std::shared_ptr<const std::optional<IncomeState>> income{};
     std::shared_ptr<const std::optional<VictoryState>> victory{};
     std::shared_ptr<const std::optional<EconomyCorruptionState>> economy_corruption{};
+    std::shared_ptr<const CampaignEventFrames> event_frames{};
     std::shared_ptr<const std::vector<CorruptionMenu>> corruption_information{};
     // The lazily evaluated production-offer rows of this publication; replaces `production_offers`/`shared_production_offers`.
     std::shared_ptr<const ProductionOfferBook> production_offers{};
@@ -349,16 +350,17 @@ public:
     }
     [[nodiscard]] const EconomyForecast* economy_forecast() const noexcept {
         if (native_base_) {
-            if (const auto* changes = native_column(NativeColumn::economy_forecast)) return &*changes->economy_forecast;
+            if (const auto* changes = native_column(NativeColumn::economy_forecast)) return changes->economy_forecast.get();
             return native_base_->economy_forecast();
         }
         return economy_forecast_ ? &*economy_forecast_ : nullptr;
     }
-    // Draw-only read for the fog-off reveal view (a documented deviation): the per-planet rows the observer filter
-    // withheld (actual income and its breakdown for planets without income knowledge). Never consulted by the sim or the AI.
-    [[nodiscard]] const std::vector<PlanetIncomeForecast>* unfiltered_income_rows() const noexcept {
-        if (native_base_) return native_base_->unfiltered_income_rows();
-        return unfiltered_income_rows_ ? unfiltered_income_rows_.get() : nullptr;
+    // Draw-only read for the fog-off reveal view (a documented deviation, DEV-31): the same forecast with the per-planet rows
+    // the observer filter withheld (actual income and its breakdown for planets without income knowledge). Never consulted by
+    // the sim or the AI. Every publication keeps it, reveal on or off: the console can switch the reveal on over a publication
+    // that already exists (also while the game is paused, when no new one comes), and the rows are moved here, not copied.
+    [[nodiscard]] const std::shared_ptr<const EconomyForecast>& unfiltered_economy_forecast() const noexcept {
+        return native_base_ ? native_base_->unfiltered_economy_forecast() : unfiltered_economy_forecast_;
     }
     [[nodiscard]] const PoliticalControlSetup* control() const noexcept {
         if (native_base_) {
@@ -367,6 +369,8 @@ public:
         }
         return *control_ ? &**control_ : nullptr;
     }
+    // Null in a hand-built publication that names none: its battles and owner changes are unknown, not absent.
+    [[nodiscard]] const CampaignEventFrames* event_frames() const noexcept { return native_root()->event_frames_.get(); }
     [[nodiscard]] std::span<const PoliticalControlEffect> control_effects() const noexcept {
         if (native_base_) return native_base_->control_effects();
         return control_effects_;
@@ -505,7 +509,7 @@ private:
     std::shared_ptr<const std::vector<ObservedProductionOffer>> production_offers_;
     std::shared_ptr<const ProductionOfferBook> offer_book_;
     std::optional<EconomyForecast> economy_forecast_;
-    std::shared_ptr<const std::vector<PlanetIncomeForecast>> unfiltered_income_rows_;
+    std::shared_ptr<const EconomyForecast> unfiltered_economy_forecast_;
     // Derived observer-local prepared facts; the campaign host remains a seam.
     std::optional<HeroActionMenus> hero_action_menus_;
     std::shared_ptr<const HeroActionMenus> live_hero_action_menus_;
@@ -514,6 +518,7 @@ private:
     std::optional<CorruptionMenu> corruption_menu_;
     std::shared_ptr<const CorruptionMenu> live_corruption_menu_;
     std::shared_ptr<const std::vector<CorruptionMenu>> corruption_information_;
+    std::shared_ptr<const CampaignEventFrames> event_frames_; // excluded from canonical bytes, like the state hash
     std::shared_ptr<const PlanetAccessState> planet_access_;
     std::uint64_t observer_input_generation_{};
     std::shared_ptr<const EconomyInputGeneration> economy_input_generation_;

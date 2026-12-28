@@ -7,7 +7,7 @@ namespace eawr::net {
 namespace {
 
 constexpr std::uint8_t magic[4] = {'E', 'W', 'L', 'N'};
-constexpr std::uint8_t wire_version = 2;
+constexpr std::uint8_t wire_version = 3;
 constexpr std::uint8_t kind_presence = 1;
 constexpr std::uint8_t kind_chat = 2;
 
@@ -184,6 +184,7 @@ std::vector<std::uint8_t> encode_presence(const LanPresence& presence) {
     out.u16(presence.tcp_port);
     out.u8(static_cast<std::uint8_t>(std::min<std::uint32_t>(presence.max_players, 0xFF)));
     out.u8(static_cast<std::uint8_t>(std::min<std::uint32_t>(presence.players, 0xFF)));
+    out.u8(static_cast<std::uint8_t>(std::min<std::uint32_t>(presence.filled, 0xFF)));
     out.text(presence.build);
     out.text(presence.name);
     out.text(presence.game);
@@ -218,14 +219,17 @@ core::Result<LanMessage> decode_lan_message(const std::span<const std::uint8_t> 
     if (kind == kind_presence) {
         LanPresence presence;
         presence.sender = sender;
-        std::uint8_t location{}, colour{}, flags{}, max_players{}, players{};
+        std::uint8_t location{}, colour{}, flags{}, max_players{}, players{}, filled{};
         if (!in.u32(presence.protocol) || !in.u8(location) || !in.u8(colour) || !in.u8(flags)
-            || !in.u16(presence.tcp_port) || !in.u8(max_players) || !in.u8(players) || !in.text(presence.build, lan_max_text) || !in.text(presence.name, lan_max_text)
+            || !in.u16(presence.tcp_port) || !in.u8(max_players) || !in.u8(players) || !in.u8(filled) || !in.text(presence.build, lan_max_text) || !in.text(presence.name, lan_max_text)
             || !in.text(presence.game, lan_max_text) || !in.text(presence.map, lan_max_text) || !in.text(presence.game_type, lan_max_text) || !in.finished()) {
             return Failure::failure(bad("LAN presence is truncated or malformed."));
         }
         if (location > static_cast<std::uint8_t>(LanLocation::joining)) {
             return Failure::failure(bad("LAN presence has an unknown location."));
+        }
+        if (players > filled || filled > max_players || (players == 0) != (filled == 0)) {
+            return Failure::failure(bad("LAN presence has inconsistent seat counts."));
         }
         presence.location = static_cast<LanLocation>(location);
         presence.colour = colour;
@@ -233,6 +237,7 @@ core::Result<LanMessage> decode_lan_message(const std::span<const std::uint8_t> 
         presence.locked = (flags & 2U) != 0;
         presence.max_players = max_players;
         presence.players = players;
+        presence.filled = filled;
         message.presence = std::move(presence);
         return Failure::success(std::move(message));
     }
@@ -346,6 +351,7 @@ std::vector<LanHostedGame> LanDirectory::games() const {
         game.max_players = host.max_players;
         if (host.players > 0) game.players = host.players;   // #8853: the host's own seat count
         game.announced_players = host.players > 0;
+        game.filled = host.filled;
         game.passworded = host.passworded;
         game.locked = host.locked;
         game.version_matches = host.protocol == options_.protocol && host.build == options_.build;

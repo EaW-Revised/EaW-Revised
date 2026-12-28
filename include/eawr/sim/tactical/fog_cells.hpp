@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <set>
+#include <utility>
 #include <vector>
 
 // Retail space fog cells (#274; docs/behaviour/space-visibility.md V-11 to V-17): the logical
@@ -59,6 +60,7 @@ struct FogRevealer {
     math::Vec3 position{};
     math::Fixed range{};
     math::Fixed dense_multiplier{math::Fixed::from_raw(math::Fixed::scale / 2)};
+    bool switched_off{}; // V-24, TL-29: keeps the circle it has; only a first mark or a new owner marks
 };
 
 // V-19: a unit that fired this tick while it reveals shows itself to the player it fired at: the
@@ -82,13 +84,55 @@ struct FogRevealChange {
     math::Fixed inner{}, outer{}; // V-25: open cells within the larger radius, dense cells within `outer`
 };
 
+// Everything of FogCells but its row tables: copied member by member. A new member belongs here.
+struct FogCellState {
+protected:
+    struct Anchor {
+        std::int32_t column{};
+        std::int32_t row{};
+        std::int32_t radius{};
+        math::Fixed x{};
+        math::Fixed y{};
+        PlayerId owner{};
+        std::int32_t dense_radius{};
+        friend constexpr bool operator==(const Anchor&, const Anchor&) noexcept = default;
+    };
+
+    // V-25: a script reveal's circle in one player's grid, from which its held cells are found again at its undo.
+    struct LocalReveal {
+        PlayerId player{};
+        std::int32_t column{};
+        std::int32_t row{};
+        std::int32_t radius{};       // open cells
+        std::int32_t dense_radius{}; // dense cells
+        friend constexpr bool operator==(const LocalReveal&, const LocalReveal&) noexcept = default;
+    };
+
+    FogRules rules_{};
+    std::vector<Player> players_;
+    std::shared_ptr<const std::map<EntityId, Anchor>> anchors_ = std::make_shared<const std::map<EntityId, Anchor>>();
+    mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> flat_values_;
+    std::size_t copied_grid_bytes_{};
+    std::set<PlayerId> full_reveals_; // V-20; canonical only when nonempty
+    bool switched_off_{};
+    std::map<std::uint64_t, LocalReveal> local_reveals_; // V-25, by handle; canonical only when nonempty
+    std::shared_ptr<const std::vector<std::uint8_t>> dense_;
+    std::shared_ptr<const std::vector<std::uint8_t>> lit_row_; // presented_rows while switched off
+};
+
 // Per-player cell grids, the value copy retail keeps per player, plus each revealer's
 // last marked circle. Copies share immutable row buffers; advance stages only rows that
 // change, then commits them after every partition succeeds.
-class FogCells final {
+class FogCells final : private FogCellState {
     friend struct checkpoint_detail::Access;
 public:
     FogCells() = default;
+    FogCells(const FogCells&) = default;
+    FogCells(FogCells&&) = default;
+    // The same result as a new copy; between grids that share most rows it writes the row pointers that differ only.
+    FogCells& operator=(const FogCells& from);
+    FogCells& operator=(FogCells&&) = default;
+    ~FogCells() = default;
     // players in strictly increasing ID order (validated by the session setup).
     FogCells(const FogRules& rules, std::span<const Player> players);
 
@@ -137,6 +181,22 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> values(std::size_t player_index) const;
     // Immutable presentation rows: retaining them never copies cell bytes.
     [[nodiscard]] std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> value_rows(std::size_t player_index) const;
+    // Brings `rows`, an earlier value_rows() of this player, up to date: changed(row, before, now) for each row that was
+    // replaced since, in ascending order, then takes the new row; the others are not touched. False, with nothing done, when
+    // `rows` is no full set of rows.
+    template <typename Changed>
+    [[nodiscard]] bool follow_rows(const std::size_t player_index, std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>& rows,
+        const Changed& changed) const {
+        const auto& present = values_[player_index];
+        if (rows.size() != present.size()) return false;
+        for (std::size_t row = 0; row < present.size(); ++row) {
+            if (rows[row] == present[row]) continue;
+            std::shared_ptr<const std::vector<std::uint8_t>> now = present[row];
+            changed(row, rows[row], now);
+            rows[row] = std::move(now);
+        }
+        return true;
+    }
     // The rows a screen draws (world fog, minimap, deploy overlay, point queries): value_rows, or every cell lit while
     // the fog is switched off (WST-42), with the same buffers from tick to tick.
     [[nodiscard]] std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> presented_rows(std::size_t player_index) const;
@@ -154,43 +214,13 @@ public:
     void append_state(std::vector<std::uint8_t>& bytes) const;
 
 private:
-    struct Anchor {
-        std::int32_t column{};
-        std::int32_t row{};
-        std::int32_t radius{};
-        math::Fixed x{};
-        math::Fixed y{};
-        PlayerId owner{};
-        std::int32_t dense_radius{};
-        friend constexpr bool operator==(const Anchor&, const Anchor&) noexcept = default;
-    };
-
-    // V-25: a script reveal's circle in one player's grid, from which its held cells are found again at its undo.
-    struct LocalReveal {
-        PlayerId player{};
-        std::int32_t column{};
-        std::int32_t row{};
-        std::int32_t radius{};       // open cells
-        std::int32_t dense_radius{}; // dense cells
-        friend constexpr bool operator==(const LocalReveal&, const LocalReveal&) noexcept = default;
-    };
     // Adds (`hold`) or removes one hold on each cell of the circle in that player's grid; a new hold also shows the cell.
     void hold_circle(std::size_t player_index, const LocalReveal& reveal, bool hold);
 
-    FogRules rules_{};
-    std::vector<Player> players_;
-    std::shared_ptr<const std::map<EntityId, Anchor>> anchors_ = std::make_shared<const std::map<EntityId, Anchor>>();
     using ValueRow = std::shared_ptr<std::vector<std::uint8_t>>;
     using HoldRow = std::shared_ptr<std::vector<std::uint32_t>>;
     std::vector<std::vector<ValueRow>> values_; // player, row, column
     std::vector<std::vector<HoldRow>> holds_; // revealers holding each cell
-    mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> flat_values_;
-    std::size_t copied_grid_bytes_{};
-    std::set<PlayerId> full_reveals_; // V-20; canonical only when nonempty
-    bool switched_off_{};
-    std::map<std::uint64_t, LocalReveal> local_reveals_; // V-25, by handle; canonical only when nonempty
-    std::shared_ptr<const std::vector<std::uint8_t>> dense_;
-    std::shared_ptr<const std::vector<std::uint8_t>> lit_row_; // presented_rows while switched off
 };
 
 } // namespace eawr::sim::tactical

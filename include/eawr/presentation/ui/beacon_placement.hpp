@@ -7,11 +7,14 @@
 #include <limits>
 #include <vector>
 #include "eawr/sim/math/fixed.hpp"
+#include "eawr/sim/tactical/types.hpp"
 
 namespace eawr::presentation::ui {
 
-// Project visibility extension; the authored scale remains the input.
-inline constexpr std::int64_t beacon_model_scale = 3;
+// Project visibility extension; the authored scale remains the input. Owner choice: 3 reads too big in
+// a land battle, which takes 70% of it (2.1).
+inline constexpr sim::math::Fixed beacon_space_model_scale = sim::math::Fixed::from_raw(3 * sim::math::Fixed::scale);
+inline constexpr sim::math::Fixed beacon_land_model_scale = sim::math::Fixed::from_raw(21 * sim::math::Fixed::scale / 10);
 [[nodiscard]] inline std::optional<std::int64_t> beacon_cooldown_label(double remaining) noexcept {
     if (!std::isfinite(remaining) || remaining <= 0.0) return std::nullopt;
     const double rounded = std::ceil(remaining);
@@ -19,11 +22,12 @@ inline constexpr std::int64_t beacon_model_scale = 3;
         return std::numeric_limits<std::int64_t>::max();
     return static_cast<std::int64_t>(rounded);
 }
-[[nodiscard]] inline std::optional<sim::math::Fixed> beacon_display_scale(sim::math::Fixed authored, bool beacon) noexcept {
+[[nodiscard]] inline std::optional<sim::math::Fixed> beacon_display_scale(sim::math::Fixed authored, bool beacon,
+                                                                         sim::tactical::BattleDomain domain) noexcept {
     if (!beacon) return authored;
+    const auto factor = domain == sim::tactical::BattleDomain::land ? beacon_land_model_scale : beacon_space_model_scale;
     sim::math::Fixed result;
-    if (!sim::math::try_multiply(authored, sim::math::Fixed::from_raw(beacon_model_scale * sim::math::Fixed::scale), result))
-        return std::nullopt;
+    if (!sim::math::try_multiply(authored, factor, result)) return std::nullopt;
     return result;
 }
 

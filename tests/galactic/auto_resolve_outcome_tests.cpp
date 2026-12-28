@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <exception>
 #include <ios>
+#include <memory>
 #include <span>
 #include <variant>
 #include <vector>
@@ -64,11 +65,26 @@ Fixture fixture() {
 }
 // WAR-43: only the LOSING planet's destroyed space base clears its space specials; real battles never ask.
 void space_structure_clear_rule() {
-    AutoResolveOutcomeApplication a; a.base_changed = true; a.result.winner = 1; a.result.station_level = 0;
+    AutoResolveOutcomeApplication a; a.invader = 1; a.defender = 2; a.base_changed = true; a.result.winner = 1; a.result.station_level = 0;
     gc::ControlPlanet loser; loser.starbase = {2, 2};
     expect(auto_resolve_clears_space_structures(a, &loser), "WAR-43 the loser's destroyed space base clears the planet's space specials");
     gc::ControlPlanet winner; winner.starbase = {1, 2};
     expect(!auto_resolve_clears_space_structures(a, &winner), "WAR-44 the winner's own base lost to its budget clears nothing");
+    auto fought = a; fought.invader = 1; fought.defender = 2;
+    expect(auto_resolve_station_killer(fought, &loser) == 1, "WAR-43 the winner destroyed the loser's base");
+    expect(auto_resolve_station_killer(fought, &winner) == 2, "WAR-44 the loser destroyed the base the winner's budget could not keep");
+    gc::ControlPlanet allied; allied.starbase = {3, 2};
+    fought.result.winner = 2;
+    expect(auto_resolve_station_killer(fought, &allied) == 1, "WAR-44 a third player's base with the winning defender falls to the invader");
+    fought.result.winner = 1;
+    expect(auto_resolve_station_killer(fought, &allied) == 1, "WAR-43 a third player's base with the losing defender falls to the winner");
+    fought.result.station_level = 1;
+    expect(!auto_resolve_station_killer(fought, &winner) && !auto_resolve_station_killer(fought, &loser), "a lowered base has no killer");
+    // WGM-202: a third party's station (player 3) fights for the defender (player 2), so the defender's result decides.
+    gc::ControlPlanet third; third.starbase = {3, 2};
+    expect(auto_resolve_clears_space_structures(a, &third), "WAR-43 a third party's station lost with the defender clears the space specials");
+    auto held = a; held.result.winner = 2;
+    expect(!auto_resolve_clears_space_structures(held, &third), "WAR-44 a third party's station lost to the winning defender's budget clears nothing");
     auto lowered = a; lowered.result.station_level = 1;
     expect(!auto_resolve_clears_space_structures(lowered, &loser), "a lowered (not destroyed) base clears nothing");
     auto unchanged = a; unchanged.base_changed = false;
@@ -82,7 +98,7 @@ void space_structure_clear_rule() {
 // WAR-43a (#8509): the structures WAR-43 clears are the results screen's losses; nothing else lists them.
 void structure_loss_rule() {
     using gc::ProductionDomain; using gc::ProductionKind;
-    AutoResolveOutcomeApplication a; a.base_changed = true; a.result.winner = 1; a.result.station_level = 0;
+    AutoResolveOutcomeApplication a; a.invader = 1; a.defender = 2; a.base_changed = true; a.result.winner = 1; a.result.station_level = 0;
     gc::ControlPlanet loser; loser.starbase = {2, 2};
     const auto object = [](eawr::sim::EntityId id, gc::TypeId type, gc::PlayerId owner, ProductionDomain domain, ProductionKind kind) {
         gc::ProductionObject row; row.id = id; row.type = type; row.owner = owner; row.domain = domain; row.kind = kind; return row;
@@ -249,6 +265,48 @@ void container_record_and_land() {
     a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
     expect(a.land_invaders == f.roster.invader_entries, "WAR-56 raid destination keeps invasion-list landing order");
 }
+// WAR-60/127, WGCH-166/168: every combination of the facts, against the rule written as its two paying cases.
+void strategic_bounty_rule() {
+    using Type = gc::corruption_fixture::Type;
+    for (int bits = 0; bits < 16; ++bits) for (int kind = 0; kind <= static_cast<int>(Type::bonded_citizens); ++kind) {
+        const StrategicBountyFacts facts{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, static_cast<Type>(kind)};
+        const bool corrupt_killer = facts.killer_benefits && facts.corruption == Type::racketeering;
+        const bool nalhutta = !facts.killer_benefits && facts.victim_benefits && facts.killer_owns_nalhutta;
+        expect(strategic_bounty_pays(facts) == (facts.hostile && (corrupt_killer || nalhutta)), "WAR-127 bounty branches");
+    }
+    expect(strategic_bounty_pays({true, true, false, false, Type::racketeering}),
+        "WGCH-166 a corruption faction is paid for a kill in a racketeering system");
+    expect(!strategic_bounty_pays({true, true, true, true, Type::piracy}),
+        "WAR-127 a corruption faction never falls through to the Nal Hutta branch");
+    expect(!strategic_bounty_pays({false, true, true, true, Type::racketeering}), "WAR-60 the victim's owner and allies are never paid");
+}
+// WAR-127, WGEP-16, WGA-168: the value is rounded to whole credits, then an AI killer's difficulty multiplier applies.
+void strategic_bounty_payment() {
+    using eawr::sim::math::Fixed;
+    const auto whole = [](std::int64_t value) { return Fixed::from_integer(value).value(); };
+    const auto tenths = [](std::int64_t value) { return Fixed::from_ratio(value, 10).value(); };
+    gc::SyntheticGalaxyOptions options; options.players = 3; options.planets = 3; options.fleets_per_player = 1; options.members_per_fleet = 1;
+    auto config = gc::synthetic_galaxy(options); config.rules.fiscal_cycle_frames = 1000;
+    config.player_economy.emplace(); config.fiscal.emplace(); config.fiscal->credit_cap_per_planet = whole(10000);
+    for (const auto& planet : config.planets) config.fiscal->planets.push_back({planet.id, {}});
+    const std::vector<Fixed> multipliers{whole(1), Fixed::from_ratio(1, 2).value(), Fixed::from_ratio(6, 5).value()}; // human, Easy, Hard
+    for (std::size_t i = 0; i < config.players.size(); ++i) {
+        const auto player = config.players[i].player_id;
+        config.player_economy->players.push_back({player, whole(100), whole(10000), 0, 5});
+        config.fiscal->players.push_back({player, true, multipliers.at(i)});
+    }
+    for (std::size_t i = 0; i < config.players.size(); ++i) {
+        auto world = take(gc::GalacticSession::create(config)); const auto killer = config.players[i].player_id;
+        const auto gained = [&](Fixed value) {
+            const auto credits = [&] { return world.snapshot()->player_economy()->players.at(i).credits.raw(); };
+            const auto before = credits(); check(pay_strategic_bounty(world, killer, value)); return Fixed::from_raw(credits() - before);
+        };
+        const auto scaled = [&](std::int64_t credits) { return eawr::sim::math::multiply(whole(credits), multipliers[i]).value(); };
+        expect(gained(whole(50)) == scaled(50), "WGA-168 a bounty takes the killer's own credit multiplier");
+        expect(gained(tenths(74)) == scaled(7) && gained(tenths(75)) == scaled(8), "WAR-127 the value is rounded before the multiplier");
+        expect(gained(tenths(4)) == Fixed{} && gained(Fixed{}) == Fixed{}, "WAR-127 a value that rounds to zero pays nothing");
+    }
+}
 // WAR-60/87: the bounty service sees the application once, after lethal delivery and before the ownership return.
 void bounty_service_order() {
     const auto f = fixture(); const auto a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
@@ -301,6 +359,67 @@ void structure_losses_replay() {
         else expect(hashes.front() == tick.state_sha256 && *corpus == replay, "WAR-43a structure-loss outcome equals on 1/2/4/8 workers");
     }
 }
+// GOL-17: automatic battles begin and end on the same session tick, even without an AI listener.
+void expect_battle_frames(const GameSession& game, const ConflictRecord& conflict, std::uint64_t tick) {
+    const auto frames = *game.galaxy().snapshot()->event_frames();
+    const bool land = conflict.layer == BattleLayer::land;
+    expect(frames.planets.size() == 1 && frames.planets.front().planet == conflict.planet
+        && (land ? frames.planets.front().ground_conflict_end : frames.planets.front().space_conflict_end) == tick
+        && !(land ? frames.planets.front().space_conflict_end : frames.planets.front().ground_conflict_end),
+        "the planet records the auto-resolved battle on its layer");
+    gc::PlayerConflictFrames defender{}, attacker{};
+    defender.player = conflict.defender;
+    attacker.player = conflict.invader;
+    (land ? defender.ground_defender : defender.space_defender) = tick;
+    (land ? attacker.ground_attacker : attacker.space_attacker) = tick;
+    expect(frames.players == std::vector<gc::PlayerConflictFrames>{defender, attacker},
+        "the defending and attacking players record the auto-resolve tick");
+}
+namespace ai = eawr::script::foc::galactic_ai;
+struct EmptyAiState final : ai::StateContributor {
+    eawr::core::Result<ai::NativeState> capture() const override { return eawr::core::Result<ai::NativeState>::success({}); }
+    eawr::core::Result<void> restore(const ai::NativeState&) override { return eawr::core::Result<void>::success(); }
+    eawr::core::Result<std::string> state_hash() const override { return ai::native_state_hash({}); }
+};
+void admitted_battle_frames(bool with_ai) {
+    auto f = fixture();
+    f.conflict.tactical.first_free_entity_id = f.conflict.id + 1;
+    f.conflict.tactical.content_identity = f.setup.content_identity;
+    auto game = take(GameSession::create(f.setup));
+    unsigned notices = 0;
+    GalacticAiServices listener{std::make_shared<EmptyAiState>(), [&](const GalacticAiBattleNotice& notice) {
+        ++notices;
+        expect(notice.kind == GalacticAiBattleKind::returned && notice.auto_resolve
+            && notice.conflict == f.conflict && notice.result && notice.result->winner == f.outcome.winner,
+            "the AI receives the full admitted conflict and automatic result");
+        return eawr::core::Result<void>::success();
+    }};
+    if (with_ai) check(game.set_galactic_ai_services(listener));
+    game.set_conflict_service([](const auto&, const auto&, auto) {
+        return eawr::core::Result<std::optional<RecordedAdmission>>::success({});
+    }, [](const auto&) {
+        return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({});
+    }, {}, ScriptRequirement::none);
+    game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
+        return eawr::core::Result<std::optional<AutoResolveOutcomeApplication>>::success(
+            take(plan_auto_resolve_outcome(record, f.roster, f.outcome, f.inputs)));
+    });
+    check(game.queue_conflict(f.conflict, {ConflictRoute::instant_auto}));
+    eawr::platform::ThreadWorkerAdapter workers(1);
+    (void)take(game.step(workers));
+    const auto returned = take(game.step(workers));
+    expect(returned.result && returned.result->conflict == f.conflict.id, "the admitted battle auto-resolves");
+    expect_battle_frames(game, f.conflict, returned.completed_tick - 1);
+    if (with_ai) {
+        expect(notices == 1, "the admitted auto-resolve notifies the AI once");
+        auto staged = take(GameSession::create(f.setup));
+        check(staged.set_galactic_ai_services(listener));
+        check(staged.stage_auto_resolve_outcome(take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs))));
+        const auto missing = staged.step(workers);
+        expect(!missing && missing.error().message == "native AI auto-resolve return needs its admitted conflict context"
+            && notices == 1, "an AI listener still requires an admission");
+    }
+}
 void session_replay_checkpoint(const std::string& corpus_path) {
     const auto f = fixture(); const auto application = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
     std::ifstream input(corpus_path, std::ios::binary);
@@ -322,6 +441,7 @@ void session_replay_checkpoint(const std::string& corpus_path) {
         expect(untouched == game.galaxy().state_sha256(), "future outcome input does not change the current galaxy hash");
         expect(!game.stage_auto_resolve_outcome(application), "same conflict result cannot be scheduled twice");
         auto tick = take(game.step(workers));
+        expect_battle_frames(game, f.conflict, 0);
         expect(tick.state_hash.get() == game.state_sha256() && tick.state_sha256 == tick.state_hash.get(),
             "outcome return publishes the committed state hash rather than the pre-application step hash");
         expect(game.galaxy().cached_state_hash().get() == game.galaxy().state_sha256(),
@@ -352,6 +472,7 @@ void session_replay_checkpoint(const std::string& corpus_path) {
         const auto checkpoint = take(cp::save_game_checkpoint(game, identities));
         cp::GameLoadOptions options; options.auto_resolve_outcomes = services;
         auto restored = take(cp::load_game_checkpoint(checkpoint, identities, options, workers));
+        expect_battle_frames(restored.session, f.conflict, 0);
         expect(restored.session.state_sha256() == game.state_sha256() && restored.session.auto_resolve_history().empty(),
             "checkpoint restores applied section 12 while WAR-63 drops the runtime record ring");
         for (std::size_t i = 0; i < 3; ++i) {
@@ -444,11 +565,13 @@ void surface_retreat_before_cleanup() {
             services.effects = [&](auto&, const auto&) { order.push_back("effects"); return eawr::core::Result<void>::success(); };
             game.set_auto_resolve_outcome_services(services); check(game.stage_auto_resolve_outcome(application));
             const auto tick = take(game.step(workers));
+            expect_battle_frames(game, conflict, 0);
             expect(order == std::vector<std::string>{"damage", "retreat", "control", "effects"}, "land callback order follows WGM-186");
             expect(tick.galaxy->control()->planets[0].landed == std::vector<gc::SurfaceForce>{{20, 2, 2}},
                 "only winning transports land after survivor retreat and casualty cleanup");
             const auto identities = cp::game_identities(setup); cp::GameLoadOptions options; options.auto_resolve_outcomes = services;
             auto restored = take(cp::load_game_checkpoint(take(cp::save_game_checkpoint(game, identities)), identities, options, workers));
+            expect_battle_frames(restored.session, conflict, 0);
             const auto next = take(game.step(workers)); const auto resumed = take(restored.session.step(workers));
             expect(next.state_sha256 == resumed.state_sha256, "fresh restore retains retreat identity and return ordering");
             const std::vector<std::string> hashes{tick.state_sha256, next.state_sha256};
@@ -485,7 +608,8 @@ int case_galactic_auto_resolve_outcome_tests(int argc, char** argv) {
             return 0;
         }
         if (argc != 2) throw std::runtime_error("expected outcome corpus path");
-        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); vanished_force_is_despawned(); structure_losses_replay(); container_record_and_land(); bounty_service_order(); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); surface_retreat_before_cleanup();
+        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); vanished_force_is_despawned(); structure_losses_replay(); container_record_and_land(); strategic_bounty_rule(); strategic_bounty_payment(); bounty_service_order();
+        admitted_battle_frames(false); admitted_battle_frames(true); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); surface_retreat_before_cleanup();
     }
     catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;

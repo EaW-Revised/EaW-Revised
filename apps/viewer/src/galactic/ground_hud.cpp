@@ -187,9 +187,9 @@ bool GalacticMode::State::build_ground_hud() {
     // The focused shell's "Base Layout" text: TEXT_BASE_LAYOUT as the first text, TEXT_UNKNOWN as the second (debug
     // build Update_Organization_Display). Retail shows no landed-force count here.
     {
-        const auto database = data::ui::load_language_text_database(*filesystem, "english");
+        const auto database = data::ui::shared_language_text_database(*filesystem, "english");
         const auto get = [&](const char* key) {
-            const auto* entry = database ? database.value().find(key) : nullptr;
+            const auto* entry = database ? database.value()->find(key) : nullptr;
             return entry ? data::ui::to_utf8(entry->value) : std::string{};
         };
         ground_hud.caption_text = get("TEXT_BASE_LAYOUT");
@@ -276,9 +276,9 @@ bool GalacticMode::State::build_ground_hud() {
         const auto tint = component->color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255,255,255,255});
         label->add_theme_color_override("font_color", Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,1.0F));
         label->add_theme_constant_override("outline_size", component->flag(data::ui::Field::text_outline) ? 1 : 0);
-        auto text = data::ui::load_language_text_database(*filesystem, "english");
+        const auto text = data::ui::shared_language_text_database(*filesystem, "english");
         const auto localized = [&](std::string_view key) {
-            const auto* entry = text ? text.value().find(key) : nullptr;
+            const auto* entry = text ? text.value()->find(key) : nullptr;
             return entry ? data::ui::to_utf8(entry->value) : std::string(key);
         };
         ground_hud.sale_text = localized("TEXT_BUTTON_SELL");
@@ -433,7 +433,8 @@ namespace {
 using RosterMap = std::map<galactic_view::ObjectId, galactic_view::GroundRoster>;
 // The roster of one planet of `snapshot`, built on first use; the end of `cache` when the snapshot has no such planet.
 RosterMap::const_iterator lazy_roster(RosterMap& cache, const sim::galactic::GalacticSnapshot* snapshot,
-    const galactic_view::PlayerId local, const galactic_view::ObjectId planet) {
+    const galactic_view::PlayerId local, const galactic_view::ObjectId planet,
+    const sim::galactic::UnknownUnitLookup& unknown_look = {}) {
     if (const auto found = cache.find(planet); found != cache.end()) return found;
     if (!snapshot) return cache.end();
     const auto planets = snapshot->planets();
@@ -443,7 +444,7 @@ RosterMap::const_iterator lazy_roster(RosterMap& cache, const sim::galactic::Gal
     if (row == planets.end() || row->id != planet)
         row = std::find_if(planets.begin(), planets.end(), [planet](const auto& value) { return value.id == planet; });
     if (row == planets.end()) return cache.end();
-    return cache.emplace(planet, galactic_view::ground_roster(*snapshot, local, planet)).first;
+    return cache.emplace(planet, galactic_view::ground_roster(*snapshot, local, planet, nullptr, unknown_look)).first;
 }
 }
 
@@ -461,7 +462,14 @@ const galactic_view::GroundRoster* GalacticMode::State::command_roster(galactic_
 std::map<galactic_view::ObjectId, galactic_view::GroundRoster>::const_iterator
 GalacticMode::State::ground_roster_find(galactic_view::ObjectId planet) const {
     if (!galaxy) return ground_hud.rosters.end();
-    return lazy_roster(ground_hud.rosters, ground_hud.publication.get(), galaxy->local.player, planet);
+    // GHUD-S104: a pad picture needs only whether the type authors an icon.
+    return lazy_roster(ground_hud.rosters, ground_hud.publication.get(), galaxy->local.player, planet,
+        [this](const sim::galactic::TypeId type) {
+            sim::galactic::UnknownUnitLook look;
+            if (const auto name = production_names.find(type); name != production_names.end())
+                if (const auto art = production_art.find(name->second); art != production_art.end()) look.no_icon = art->second.icon.empty();
+            return look;
+        });
 }
 
 bool GalacticMode::State::request_ground_land(bool submit, galactic_view::ObjectId id) {
@@ -748,6 +756,9 @@ void GalacticMode::State::update_ground_hud() {
                         const auto art = production_art.find(type->second);
                         if (art != production_art.end()) icon = command_texture(art->second.icon);
                     }
+                } else if (index < roster.unknown.size()) {
+                    // GHUD-S104: a company known by the force's size alone, one per pad and never a count.
+                    icon = command_texture(galactic_view::unknown_unit_art(roster.unknown[index].look));
                 }
                 button->set_icon_texture(icon);
                 place_unit_stealth_mark(*button, company && company->stealth, button->get_size() * 0.5F,
@@ -833,7 +844,8 @@ void GalacticMode::State::write_ground_report(std::ostream& output) const {
     const auto landed = ground_roster_find(selected_planet);
     const auto landed_count = landed != ground_hud.rosters.end() && landed->second.count
         ? std::to_string(*landed->second.count) : std::string{};
-    output << "{\"count\":" << json(landed_count) << ",\"caption\":" << text_json(ground_hud.caption)
+    output << "{\"count\":" << json(landed_count)
+        << ",\"unknown_companies\":" << (landed != ground_hud.rosters.end() ? landed->second.unknown.size() : 0) << ",\"caption\":" << text_json(ground_hud.caption)
         << ",\"unknown\":" << text_json(ground_hud.unknown)
         << ",\"opener\":{\"visible\":" << (advanced_open_button && advanced_open_button->is_visible_in_tree() ? "true" : "false") << "}"
         << ",\"projection_rebuilds\":" << ground_hud.rebuilds << ",\"clicks\":" << ground_hud.clicks

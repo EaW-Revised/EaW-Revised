@@ -29,4 +29,14 @@ namespace eawr::presentation::godot_backend {
     return loaded;
 }
 
+// The space renderer's loader: reads a texture it has drawn again, exactly as it was handed over. Ships and sky share that
+// renderer, and their smaller levels are not made the same way (above), so the kind recorded in the source decides. A
+// texture nothing was generated for comes back as its file has it.
+[[nodiscard]] inline core::Result<assets::Texture> reload_space_texture(const vfs::Vfs& filesystem, const assets::Source& source) {
+    auto loaded = assets::load_texture(filesystem, source.logical_path);
+    if (loaded && source.authored_levels != 0) assets::extend_mip_chain(loaded.value(), source.generated_chain);
+    if (loaded && source.chain_wanted) assets::want_mip_chain(loaded.value(), source.generated_chain);
+    return loaded;
+}
+
 } // namespace eawr::presentation::godot_backend

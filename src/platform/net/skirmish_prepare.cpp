@@ -9,10 +9,12 @@
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/platform/model_facts.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include <algorithm>
 #include <charconv>
 #include <future>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 namespace eawr::presentation::godot_backend {
@@ -93,7 +95,8 @@ PrepareBuildCounts prepare_build_counts() noexcept {
                                                            const std::set<std::string>& additional_types,
                                                            scene::ModelPrefetch* prefetch,
                                                            const std::atomic<bool>* cancel,
-                                                           scene::VfsAssetCache::StoreHandle store) {
+                                                           scene::VfsAssetCache::StoreHandle store,
+                                                           std::optional<units::ScriptTypeNames>* script_names) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::unit_tables);
     (additional_types.empty() ? default_table_builds : extended_table_builds).fetch_add(1, std::memory_order_relaxed);
     scene::VfsAssetCache cache(filesystem, std::move(store));
@@ -119,6 +122,12 @@ PrepareBuildCounts prepare_build_counts() noexcept {
         input.types.insert(input.types.end(), additional_types.begin(), additional_types.end());
         for (const auto type : units::pinned_m2_obstacles()) input.obstacles.emplace_back(type);
     }
+    if (script_names != nullptr && !*script_names && !(cancel != nullptr && cancel->load())) {
+        core::load_profile::Scope scan_scope(core::load_profile::Phase::script_type_scan);
+        // On a failure the loader scans again and reports it as a missing input.
+        if (auto scanned = units::script_type_names(filesystem, false)) script_names->emplace(std::move(scanned).value());
+    }
+    if (script_names != nullptr && *script_names) input.scanned_script_names = &**script_names;
     auto tables = units::load_unit_tables(input);
     facts.finish();
     if (!tables) {
@@ -136,6 +145,28 @@ core::Result<skirmish::DataIdentity> read_counted_identity(const vfs::Vfs& files
 core::Result<PreparedSkirmish> tables_failure(const std::string& failure) {
     core::Diagnostic error; error.code = "EAWR-NET-0600"; error.message = failure;
     return core::Result<PreparedSkirmish>::failure(std::move(error));
+}
+// From the default tables to the start; `script_names`: the scan of the default table load, for the second one.
+core::Result<PreparedSkirmish> finish_preparation(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
+    const data::Catalog& catalog, units::UnitTables tables, const skirmish::DataIdentity& identity,
+    const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel,
+    scene::VfsAssetCache::StoreHandle store, std::optional<units::ScriptTypeNames>* script_names) {
+    std::string failure;
+    auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables, identity);
+    if (!inputs) {
+        auto error = inputs.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
+        return core::Result<PreparedSkirmish>::failure(std::move(error));
+    }
+    // SC-01: follow the selected starting types' craft, hangar, hardpoint and projectile references.
+    // Keep the existing closure when every selected type is already loaded.
+    const auto missing = missing_start_types(fixture, inputs.value(), tables);
+    if (!missing.empty()) {
+        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel,
+            std::move(store), script_names);
+        if (!extended) return tables_failure(failure);
+        tables = std::move(*extended);
+    }
+    return prepare_skirmish(fixture, std::move(tables), std::move(inputs).value());
 }
 } // namespace
 
@@ -160,7 +191,8 @@ core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture
         } const recorder(target);
         return read_counted_identity(filesystem);
     });
-    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel, store);
+    std::optional<units::ScriptTypeNames> script_names; // one scan for both table loads: the same files, the same names
+    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel, store, &script_names);
     auto identity = identity_job.get();
     if (side) core::load_profile::merge(*recording, *side);
     if (!tables) return tables_failure(failure);
@@ -168,29 +200,15 @@ core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture
         auto error = identity.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
         return core::Result<PreparedSkirmish>::failure(std::move(error));
     }
-    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel,
-        std::move(store));
+    return finish_preparation(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel,
+        std::move(store), &script_names);
 }
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, units::UnitTables tables, const skirmish::DataIdentity& identity,
     const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel,
     scene::VfsAssetCache::StoreHandle store) {
-    std::string failure;
-    auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables, identity);
-    if (!inputs) {
-        auto error = inputs.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
-        return core::Result<PreparedSkirmish>::failure(std::move(error));
-    }
-    // SC-01: follow the selected starting types' craft, hangar, hardpoint and projectile references.
-    // Keep the existing closure when every selected type is already loaded.
-    const auto missing = missing_start_types(fixture, inputs.value(), tables);
-    if (!missing.empty()) {
-        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel,
-            std::move(store));
-        if (!extended) return tables_failure(failure);
-        tables = std::move(*extended);
-    }
-    return prepare_skirmish(fixture, std::move(tables), std::move(inputs).value());
+    return finish_preparation(fixture, filesystem, catalog, std::move(tables), identity, use_model_facts, prefetch, cancel,
+        std::move(store), nullptr);
 }
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture, units::UnitTables tables, skirmish::StartInputs inputs) {
     inputs.tables = &tables;
@@ -214,8 +232,7 @@ core::Result<SavedBattlePreparation> prepare_saved_battle(std::shared_ptr<const 
         core::Diagnostic error; error.code = "EAWR-SAVE-0101"; error.message = "The save has no skirmish setup.";
         return Result::failure(std::move(error));
     }
-    skirmish::FixtureOptions options;
-    options.map = setup.skirmish->map;
+    const auto options = skirmish::recorded_fixture_options(setup, setup.skirmish->map, catalog);
     auto fixture = skirmish::fixture_from_options(options, filesystem, catalog);
     if (!fixture) return Result::failure(fixture.error());
     // The default tables and the data identity are built once here and shared by both reads of the start inputs: the first
@@ -345,7 +362,7 @@ core::Result<net::LobbyGame> encode_lan_lobby_game(const skirmish::FixtureOption
     }
     std::ostringstream out; out.imbue(std::locale::classic());
     const auto& m = *options.match;
-    out << 4 << ' ' << input_delay << ' ' << options.cheats_permitted << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
+    out << 5 << ' ' << input_delay << ' ' << options.cheats_permitted << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
         << ' ' << options.victory_condition.has_value() << ' ' << static_cast<unsigned>(options.victory_condition.value_or(sim::tactical::VictoryCondition::none))
         << ' ' << m.allow_heroes << ' ' << m.allow_superweapons << ' ' << m.free_starting_units << ' ' << m.pre_built_base
         << ' ' << m.allow_random_events << ' ' << m.credits.raw() << ' ' << m.start_tech << ' ' << m.max_tech
@@ -359,7 +376,7 @@ core::Result<net::LobbyGame> encode_lan_lobby_game(const skirmish::FixtureOption
             || (slot.human && slot.difficulty != sim::tactical::AiLevel::normal))
             return core::Result<net::LobbyGame>::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice, "Invalid AI level."));
         out << ' ' << slot.slot << ' ' << std::quoted(slot.faction) << ' ' << slot.team << ' ' << static_cast<unsigned>(lan_seat_kind(options, slot.slot))
-            << ' ' << static_cast<unsigned>(slot.difficulty) << ' ' << slot.colour_index.value_or(slot.slot - 1) << ' ' << slot.fleet.size();
+            << ' ' << static_cast<unsigned>(slot.difficulty) << ' ' << slot.colour_index.value_or(slot.slot - 1) << ' ' << slot.abilities_autofire << ' ' << slot.fleet.size();
         for (const auto& type : slot.fleet) out << ' ' << std::quoted(type);
         previous = slot.slot;
     }
@@ -386,7 +403,7 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
     skirmish::FixtureOptions result; result.map = snapshot.game.map; result.match.emplace();
     auto& m = *result.match;
     if (!(in >> version)) return bad();
-    if (version != 4) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
+    if (version != 5) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
         "Unsupported skirmish staging options version; all peers must use the same build."));
     if (!(in >> delay >> result.cheats_permitted >> seed_given >> seed >> victory_given >> victory >> m.allow_heroes >> m.allow_superweapons >> m.free_starting_units >> m.pre_built_base
         >> m.allow_random_events >> credits >> m.start_tech >> m.max_tech >> m.game_timer >> m.win_integer >> m.auto_resolve >> win
@@ -399,7 +416,7 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
     result.slots.emplace();
     for (std::size_t index = 0; index < count; ++index) {
         skirmish::LobbySlot slot; std::uint32_t colour{}; std::size_t fleet{}; unsigned level{}, kind{};
-        if (!(in >> slot.slot >> std::quoted(slot.faction) >> slot.team >> kind >> level >> colour >> fleet)
+        if (!(in >> slot.slot >> std::quoted(slot.faction) >> slot.team >> kind >> level >> colour >> slot.abilities_autofire >> fleet)
             || (kind != static_cast<unsigned>(LanSeatKind::human) && kind != static_cast<unsigned>(LanSeatKind::ai))
             || level > static_cast<unsigned>(sim::tactical::AiLevel::hard) || fleet > 4096) return bad();
         slot.human = kind == static_cast<unsigned>(LanSeatKind::human);
@@ -424,6 +441,7 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
         });
     }
     // Seat requests override their owner row; shared humans must agree, checked by the loaded validator.
+    std::set<std::uint32_t> preferred; // AB-45: a shared row takes its first seat's preference (the host's order).
     for (const auto& seat : snapshot.seats) {
         auto row = std::find_if(result.slots->begin(), result.slots->end(), [&](const auto& value) { return value.slot == seat.selection.slot; });
         if (row == result.slots->end()) {
@@ -434,11 +452,23 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
         std::erase(result.open_slots, seat.selection.slot);
         row->faction = seat.selection.faction; row->team = seat.selection.team; row->colour_index = seat.selection.colour; row->human = true;
         row->difficulty = sim::tactical::AiLevel::normal;
+        if (preferred.insert(seat.selection.slot).second) row->abilities_autofire = seat.selection.autofire;
     }
     std::sort(result.slots->begin(), result.slots->end(), [](const auto& a, const auto& b) { return a.slot < b.slot; });
     std::sort(result.open_slots.begin(), result.open_slots.end());
     if (input_delay) *input_delay = delay;
     return Result::success(std::move(result));
+}
+
+LanSeatCounts lan_seat_counts(const net::LobbySnapshot& room, const std::uint32_t seats) {
+    // Only a skirmish room has AI and closed rows; the skirmish codec refuses a campaign room's options.
+    if (const auto choices = decode_lan_lobby_game(room)) {
+        const auto open = static_cast<std::uint32_t>(choices.value().open_slots.size());
+        const auto total = std::max(seats, static_cast<std::uint32_t>(choices.value().slots->size()) + open);
+        return {total - open, total};
+    }
+    const auto humans = static_cast<std::uint32_t>(room.seats.size());
+    return {humans, std::max(seats, humans)};
 }
 
 }

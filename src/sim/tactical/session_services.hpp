@@ -27,6 +27,26 @@ void apply_squadron_order(SquadronState& state, const CommandPayload& payload, c
     const MotionState& plan, const std::uint64_t start, const std::uint32_t interval, const std::uint32_t windows,
     const math::Vec3 position, const math::Fixed yaw);
 
+// PC-09: until landing, a completed sliced search is visible only while its unit still waits for it.
+[[nodiscard]] inline const SessionStorePaths::SlicedSearch* published_search(const SessionStorePaths& paths,
+    const LiveUnit& unit) {
+    if (!unit.formation || !unit.formation->sliced) return nullptr;
+    const auto found = paths.searches.find(unit.state.entity_id);
+    return found != paths.searches.end() && found->second.plan ? &found->second : nullptr;
+}
+
+// The caller has either active motion or a published search. FM-10 clips ordinary waits at the plan frame.
+[[nodiscard]] inline core::Result<std::vector<Prediction>> sample_tracking(const LiveUnit& unit,
+    const SessionStorePaths::SlicedSearch* ahead, const math::Fixed yaw, const std::uint64_t start,
+    const std::uint32_t interval, const std::uint32_t windows) {
+    if (ahead) {
+        const auto* current = unit.motion && unit.motion->kind != MotionKind::none ? &*unit.motion : nullptr;
+        return sample_ahead(current, ahead->frame, *ahead->plan, start, interval, windows, unit.state.position, yaw);
+    }
+    const auto clip = unit.formation ? std::optional(unit.formation->frame) : std::nullopt;
+    return sample_windows(*unit.motion, start, interval, windows, unit.state.position, yaw, clip);
+}
+
 [[nodiscard]] core::Result<void> ensure_view(Tracking& tracking, const MotionTable& table,
     const UnitStage& staged, const std::array<bool, 4>& rebuilt, const std::size_t index);
 

@@ -1,3 +1,4 @@
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/core/from_chars.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -14,6 +15,7 @@
 #include "eawr/sim/tactical/abilities.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -22,12 +24,14 @@
 #include <cstdlib>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <sstream>
 #include <set>
 #include <utility>
 
 #include "battle_effects_internal.hpp"
 #include "particle_prewarm.hpp"
+#include "particle_workers.hpp"
 
 namespace eawr::presentation::godot_backend {
 using namespace godot;
@@ -48,24 +52,6 @@ namespace {
     for (const char character : text) {
         result.push_back(character == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
     }
-    return result;
-}
-
-[[nodiscard]] std::vector<float> numbers(std::string_view text) {
-    std::vector<float> result;
-    std::string token;
-    const auto flush = [&] {
-        if (token.empty()) return;
-        char* end = nullptr;
-        const float value = std::strtof(token.c_str(), &end);
-        if (end == token.c_str() + token.size() && std::isfinite(value)) result.push_back(value);
-        token.clear();
-    };
-    for (const char character : text) {
-        if (character == ',' || std::isspace(static_cast<unsigned char>(character))) flush();
-        else token.push_back(character);
-    }
-    flush();
     return result;
 }
 
@@ -92,10 +78,20 @@ namespace {
 [[nodiscard]] std::vector<space::ShieldTriangle> collision_triangles(const assets::Model& model,
     const bool shield_only = false, std::vector<std::uint32_t>* bones = nullptr) {
     std::vector<space::ShieldTriangle> result;
+    const auto wanted = [&](const assets::Mesh& mesh) {
+        const bool shield = lower(mesh.name) == "shield";
+        return shield || (mesh.collidable && !shield_only);
+    };
+    std::size_t count = 0;
+    for (const assets::Mesh& mesh : model.meshes) {
+        if (!wanted(mesh)) continue;
+        for (const assets::Submesh& submesh : mesh.submeshes) count += submesh.indices.size() / 3;
+    }
+    result.reserve(count); // kept for the whole battle: no spare room
+    if (bones != nullptr) bones->reserve(count);
     const auto frames = units::bind_frames(model);
     for (const assets::Mesh& mesh : model.meshes) {
-        if (shield_only && lower(mesh.name) != "shield") continue;
-        if (!mesh.collidable && lower(mesh.name) != "shield") continue;
+        if (!wanted(mesh)) continue;
         std::array<std::array<double, 4>, 3> frame{{{1.0, 0.0, 0.0, 0.0}, {0.0, 1.0, 0.0, 0.0}, {0.0, 0.0, 1.0, 0.0}}};
         if (frames && mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < frames.value().size()) {
             const sim::math::Mat3x4& bone = frames.value()[static_cast<std::size_t>(mesh.bone)];
@@ -163,7 +159,7 @@ float particle_detail_threshold(const data::EffectiveObject& object) {
     return static_cast<float>(wide);
 }
 
-const assets::Texture* BattleEffects::resolve_texture(const std::string_view authored) {
+const assets::Texture* BattleEffectsData::resolve_texture(const std::string_view authored) {
     const std::size_t slash = authored.find_last_of("/\\");
     const std::string name = lower(slash == std::string_view::npos ? authored : authored.substr(slash + 1));
     auto found = textures_.find(name);
@@ -180,20 +176,11 @@ const assets::Texture* BattleEffects::resolve_texture(const std::string_view aut
     return found->second ? &*found->second : nullptr;
 }
 
-std::optional<assets::Texture> BattleEffects::decode_particle_texture(const std::string& name) const {
-    std::string stem = name;
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
-    }
-    for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
-                                         "data/art/textures/" + stem + ".dds"}) {
-        if (!filesystem_->stat(candidate)) continue;
-        if (auto loaded = load_particle_texture(*filesystem_, candidate)) return std::move(loaded.value());
-    }
-    return std::nullopt;
+std::optional<assets::Texture> BattleEffectsData::decode_particle_texture(const std::string& name) const {
+    return load_authored_particle_texture(*filesystem_, name, "battle effect");
 }
 
-void BattleEffects::prepare_effect_constants() {
+void BattleEffectsData::prepare_effect_constants() {
     laser_scales_ = presentation_constants::load_lasers(*filesystem_);
     if (auto constants = data::load_document(*filesystem_, "data/xml/gameconstants.xml")) {
         // OF-01/02: retain the authored effects and space scale, including mod overrides.
@@ -250,9 +237,25 @@ void BattleEffects::prepare_effect_constants() {
 }
 
 template <typename LookOf>
-void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, LookOf& look_of) {
-    scene::VfsAssetCache model_cache(*filesystem_);
-    heal_target_bones_.clear();
+void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, LookOf& look_of,
+                                           const scene::VfsAssetCache::StoreHandle& store, const viewer::AheadControl* control,
+                                           const unsigned model_readers) {
+    scene::VfsAssetCache model_cache(*filesystem_, store);
+    // Reading, parsing and building the models is nearly all of this job's time. The readers do it into the same store, in
+    // the order the loop below asks and inside ModelPrefetch's window; a model none of them has yet is this thread's own.
+    models_ahead_ = {};
+    std::unique_ptr<scene::ModelPrefetch> readers;
+    if (model_readers != 0) {
+        scene::ModelPrefetchOptions options;
+        options.fixed_readers = model_readers;
+        options.store = store;
+        try {
+            readers = std::make_unique<scene::ModelPrefetch>(*filesystem_, options);
+            for (const units::UnitType& type : tables.units) readers->offer(type.model_path);
+        } catch (const std::exception&) {
+            readers.reset(); // no reader threads: this one reads every model
+        }
+    }
     std::map<std::string, std::map<tactical::TypeId, std::string>> lucky_projectiles;
     for (const auto& holder : tables.units) {
         const auto& abilities = holder.kind == units::UnitKind::squadron ? holder.team_abilities : holder.abilities;
@@ -275,9 +278,22 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
             }
         }
     }
+    // One hit shape per model, and per model's SHIELD mesh alone: many unit types are variants of one model.
+    std::map<std::pair<std::string, bool>, std::shared_ptr<const CollisionLook>> collision_looks;
+    const auto collision_look = [&](const std::string& path, const assets::Model& model, const bool shield_only) {
+        auto& entry = collision_looks[{path, shield_only}];
+        if (!entry) {
+            auto built = std::make_shared<CollisionLook>();
+            auto triangles = collision_triangles(model, shield_only, &built->bones);
+            built->mesh = space::make_shield_collision_mesh(std::move(triangles));
+            entry = std::move(built);
+        }
+        return entry;
+    };
     for (const units::UnitType& type : tables.units) {
+        if (control && control->stopped()) return;
         TypeLooks looks;
-        if (land_muzzle_lookup_) {
+        if (land_muzzles_) {
             // The simulation skips unresolved positions when building its muzzle list.
             for (const auto& muzzle : type.muzzle_bones)
                 if (muzzle.position) looks.land_muzzle_bones.push_back(muzzle.owner_bone_index);
@@ -319,6 +335,14 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
                 look.start = colour("Color_Start"); look.end = colour("Color_End");
                 healing_lightning_.emplace(handler.heal_lightning, std::move(look));
             }
+        }
+        if (type.ranged_target_z_adjust) looks.target_height = to_float(*type.ranged_target_z_adjust);
+        for (const auto& attack : type.land_attacks) {
+            if (attack.kind != tactical::AbilityKind::drain_life || attack.beam_effect.empty()) continue;
+            auto& beam = looks.land_beams[attack.charge_frames != 0 ? 1U : 0U];
+            if (!beam.effect.empty()) continue; // the session uses a type's first handler of each form
+            beam = {attack.beam_effect, lower(attack.source_bone), lower(attack.target_bone)};
+            load_lightning(attack.beam_effect, land_beams_[attack.beam_effect]);
         }
         for (const auto& special : type.special_abilities) {
             if (special.kind != tactical::SpecialAbilityKind::corrupt_systems) continue;
@@ -433,7 +457,7 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
                 for (std::size_t bone = 0; bone < model.value()->bones.size(); ++bone)
                     looks.named_bones.emplace(lower(model.value()->bones[bone].name), static_cast<std::uint32_t>(bone));
                 if (type.shielded || !looks.asteroid_hits.empty()) {
-                    looks.collision = space::make_shield_collision_mesh(collision_triangles(*model.value(), false, &looks.collision_bones));
+                    looks.collision = collision_look(type.model_path, *model.value(), false);
                 }
                 // PS-02: the event's damaged hardpoint names the contact mesh; absent mesh uses bone 0.
                 for (const units::Hardpoint& hardpoint : type.hardpoints) {
@@ -442,12 +466,13 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
                     looks.hardpoint_contact_bones.push_back(mesh == model.value()->meshes.end() || mesh->bone < 0
                         ? 0U : static_cast<std::uint32_t>(mesh->bone));
                 }
-                if (!looks.asteroid_hits.empty() || !looks.shield_hits.empty()) looks.asteroid_collision = space::make_shield_collision_mesh(
-                    collision_triangles(*model.value(), looks.shield_mesh));
+                if (!looks.asteroid_hits.empty() || !looks.shield_hits.empty()) looks.asteroid_collision =
+                    collision_look(type.model_path, *model.value(), looks.shield_mesh);
             } else {
                 unresolved_.push_back("model " + type.model_path + ": " + core::format_diagnostic(model.error()));
             }
-            shield_meshes_[type.id] = {looks.shield_mesh, looks.collision.triangles.size()};
+            if (readers) readers->taken(type.model_path);
+            shield_meshes_[type.id] = {looks.shield_mesh, looks.collision ? looks.collision->mesh.triangles.size() : 0U};
         }
         looks.hardpoint_points.assign(type.hardpoints.size(), sim::math::Vec3{});
         if (profile != nullptr) {
@@ -522,51 +547,7 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
             if (beam != 0) {
                 auto& lightning = (beam == 2 ? leech_beams_[id] : hero_beams_[beam]).lightning;
                 const std::string effect_name = beam == 1 ? "Tractor_Beam" : nested.leech_lightning;
-                if (effect_name.empty() || !lightning.name.empty()) continue;
-                const auto document = data::load_document(*filesystem_, "data/xml/lightningeffecttypes.xml");
-                if (!document) continue;
-                for (const auto& effect : document.value().root.children) {
-                    const auto name = std::find_if(effect.attributes.begin(), effect.attributes.end(), [](const auto& attribute) {
-                        return lower(attribute.name) == "name";
-                    });
-                    if (name == effect.attributes.end() || lower(name->value) != lower(effect_name)) continue;
-                    lightning.name = effect_name;
-                    const auto text = [&](const std::string_view key) {
-                        for (const auto& child : effect.children) if (lower(child.name) == lower(key)) {
-                            data::tag_trace::used(child); return trim(child.raw_text);
-                        }
-                        return std::string{};
-                    };
-                    const auto scalar = [&](const std::string_view key, const float fallback) {
-                        const auto values = numbers(text(key)); return values.empty() ? fallback : values.front();
-                    };
-                    // TBF-07: defaults are engine defaults, not bounds inferred from retail data.
-                    // TBF-09: the definition is read, but the retail draw resolves this
-                    // conventional texture through the active data stack for every bolt.
-                    static_cast<void>(text("Texture_Name"));
-                    lightning.texture = "lightning_default.tga";
-                    lightning.width_min = scalar("Width_Min", 20.0F); lightning.width_max = scalar("Width_Max", 5.0F);
-                    lightning.fade_min = scalar("Fadeout_Time_Min", 3.0F); lightning.fade_max = scalar("Fadeout_Time_Max", 1.0F);
-                    lightning.interval_min = scalar("Bolt_Creation_Interval_Min", 0.05F);
-                    lightning.interval_max = scalar("Bolt_Creation_Interval_Max", 0.3F);
-                    lightning.detail = scalar("Detail", 10.0F);
-                    lightning.count = static_cast<std::uint32_t>(std::clamp(static_cast<double>(scalar("Number_Bolts", 10.0F)),
-                        0.0, static_cast<double>(std::numeric_limits<std::uint32_t>::max())));
-                    lightning.cycles = scalar("Cycles_Per_Distance", 0.0F);
-                    lightning.rotations = scalar("Rotations_Per_Second", 0.0F);
-                    lightning.repeat = scalar("Texture_Repeat", 0.0F); lightning.scroll = scalar("Texture_Scroll", 0.0F);
-                    lightning.update_all = truthy(text("Update_All")); lightning.replace_faded = truthy(text("Replace_Faded"));
-                    const auto displacement = numbers(text("Displace"));
-                    for (std::size_t axis = 0; axis < 3; ++axis)
-                        lightning.displacement[axis] = std::clamp(axis < displacement.size() ? displacement[axis] : 0.4F, 0.0F, 1.0F);
-                    const auto colour = [&](const std::string_view key, const particles::Color fallback) {
-                        const auto v = numbers(text(key));
-                        return v.size() >= 4 ? particles::Color{v[0] / 255.0F, v[1] / 255.0F, v[2] / 255.0F, v[3] / 255.0F} : fallback;
-                    };
-                    lightning.start = colour("Color_Start", {100.0F / 255.0F, 100.0F / 255.0F, 1.0F, 1.0F});
-                    lightning.end = colour("Color_End", {0.0F, 0.0F, 0.0F, 0.0F});
-                    break;
-                }
+                load_lightning(effect_name, lightning);
             }
         }
         // ABG-19: ROOT is a name, not a fixed bone index; resolve once for this model.
@@ -590,11 +571,17 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
         }
         types_.emplace(id, std::move(looks));
     }
+    if (readers) {
+        readers->finish();
+        models_ahead_ = readers->stats();
+    }
 }
 
-void BattleEffects::for_each_prewarm_reference(const std::function<void(const std::string&)>& warm) const {
+std::vector<const std::string*> BattleEffectsData::prewarm_references() const {
+    std::vector<const std::string*> result;
+    const auto warm = [&result](const std::string& name) { result.push_back(&name); };
     for (const auto& name : move_particles_) warm(name);
-    for (const auto& entry : weaken_particles_) warm(entry.second);
+    for (const auto& entry : status_particles_) { warm(entry.second.weaken); warm(entry.second.attached); }
     for (const auto& entry : combat_mod_particles_) warm(entry.second);
     for (const auto& entry : types_) {
         const auto& looks = entry.second;
@@ -621,9 +608,10 @@ void BattleEffects::for_each_prewarm_reference(const std::function<void(const st
             warm(handler.heal_owner_particle);
         }
     }
+    return result;
 }
 
-void BattleEffects::decode_prewarm_textures() {
+void BattleEffectsData::decode_prewarm_textures(const viewer::AheadControl* control) {
     // The texture half of prewarm_effect_programs, for the data thread: the same references, the same textures, decoded
     // into the side table instead of the backend's cache. Definitions loaded only for this pass are dropped again.
     // The prewarm skips every reference once the backend holds its program limit; this pass keeps the same count (the
@@ -631,13 +619,16 @@ void BattleEffects::decode_prewarm_textures() {
     // never ask for. This backend has no fog callbacks, which is the fog state material_for is asked with.
     std::set<std::string> seen;
     detail::ParticleProgramWarmBudget programs;
-    for_each_prewarm_reference([&](const std::string& name) {
-        if (name.empty() || !seen.insert(name).second) return;
-        if (programs.full()) return;
+    for (const std::string* const reference : prewarm_references()) {
+        if (control && control->stopped()) return;
+        const std::string& name = *reference;
+        if (name.empty() || !seen.insert(name).second) continue;
+        if (programs.full()) break;
         const bool cached = particle_types_.contains(name);
         const auto* type = particle_type(name);
         if (type != nullptr && type->system) {
-            const auto ahead = [this](const std::string& authored) {
+            const auto ahead = [this, control](const std::string& authored) {
+                if (control && control->stopped()) return;
                 const std::size_t slash = authored.find_last_of("/\\");
                 const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
                 if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
@@ -652,7 +643,7 @@ void BattleEffects::decode_prewarm_textures() {
             }
         }
         if (!cached) particle_types_.erase(name);
-    });
+    }
 }
 
 void BattleEffects::prewarm_effect_programs() {
@@ -682,7 +673,7 @@ void BattleEffects::prewarm_effect_programs() {
         }
         if (!cached) particle_types_.erase(name);
     };
-    for_each_prewarm_reference(warm);
+    for (const std::string* const reference : prewarm_references()) warm(*reference);
     backend_->finish_program_prewarm(std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - warm_start).count());
 }
@@ -692,7 +683,42 @@ void BattleEffects::prepare(const units::UnitTables& tables, const tactical::Com
     finish_prepare();
 }
 
-void BattleEffects::prepare_data(const units::UnitTables& tables, const tactical::CombatTable& combat) {
+bool BattleEffects::prepare_death_effects(const std::set<tactical::TypeId>& types, const ParticleWorkers& workers) {
+    // The general program pass drops its temporary definitions. Keep just the
+    // explosions on the placed structures themselves. Separate death clones
+    // have their own models and are outside this pass.
+    std::vector<particles::EmitterRenderPlan> plans;
+    const auto collect = [&] {
+        std::set<std::string_view> seen;
+        for (const auto id : types) {
+            const auto found = types_.find(id);
+            if (found == types_.end()) continue;
+            const auto& name = found->second.death_explosion;
+            if (name.empty() || !seen.insert(name).second) continue;
+            const auto* type = particle_type(name);
+            if (!type || !type->system) continue;
+            for (auto& plan : particles::plan_system(*type->system)) {
+                if (!plan.drawable) continue;
+                static_cast<void>(resolve_texture(plan.texture));
+                if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty())
+                    static_cast<void>(resolve_texture(plan.normal_texture));
+                plans.push_back(std::move(plan));
+            }
+        }
+        return true;
+    };
+    if (workers.start_job(collect)) {
+        if (!workers.join_job()) return false;
+    } else collect();
+    for (const auto& plan : plans) {
+        if (!backend_->prewarm_resources(plan)) static_cast<void>(backend_->prewarm_program(plan));
+    }
+    return true;
+}
+
+void BattleEffectsData::prepare_data(const units::UnitTables& tables, const tactical::CombatTable& combat,
+                                     const scene::VfsAssetCache::StoreHandle& store, viewer::AheadControl* control,
+                                     const unsigned model_readers) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::particles);
     prepare_effect_constants();
     const auto look_of = [&](const std::string& projectile) {
@@ -711,10 +737,11 @@ void BattleEffects::prepare_data(const units::UnitTables& tables, const tactical
         const auto visible_to_enemy = tag(value, "Model_Visible_To_Enemy");
         look.visible_to_enemy = visible_to_enemy.empty() || truthy(visible_to_enemy);
         // BP-01: Projectile_Custom_Render 1 is the laser beam, 2 the laser kite; anything else
-        // draws Space_Model_Name.
+        // draws the battle domain's model tag.
         const int custom = presentation_constants::custom_render(tag(value, "Projectile_Custom_Render"));
         look.render = custom == 1 ? Render::beam : custom == 2 ? Render::kite
-            : tag(value, "Space_Model_Name").empty() ? Render::none : Render::model;
+            : live::battle_model_name(tag(value, "Land_Model_Name"), tag(value, "Space_Model_Name"), land_).empty()
+                ? Render::none : Render::model;
         const auto width = numbers(tag(value, "Projectile_Width"));
         const auto length_value = numbers(tag(value, "Projectile_Length"));
         const auto slot = numbers(tag(value, "Projectile_Texture_Slot"));
@@ -739,8 +766,10 @@ void BattleEffects::prepare_data(const units::UnitTables& tables, const tactical
         if (ability.spawned_object.empty()) continue;
         const auto id = battle::type_id(ability.spawned_object);
         types_[id].weapons.emplace(tactical::object_weapon, look_of(ability.spawned_object));
-        if (ability.spawned_projectile_index < tables.projectiles.size())
-            weaken_particles_[id] = tables.projectiles[ability.spawned_projectile_index].weaken.status_effect;
+        if (ability.spawned_projectile_index < tables.projectiles.size()) {
+            const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+            status_particles_[id] = live::status_particle_names(projectile.weaken, projectile.invulnerability, projectile.heal);
+        }
     }
     // #862 (space-abilities AB-60, AB-66): the craft of a squadron whose team holds
     // ION_CANNON_SHOT fire its Projectile_Types_Override while it is on; craft type -> projectile.
@@ -753,17 +782,123 @@ void BattleEffects::prepare_data(const units::UnitTables& tables, const tactical
         types_[battle::type_id(type.cluster_bomb->bomb_type)].weapons.emplace(tactical::object_weapon,
             std::move(look));
     }
-    prepare_unit_looks(tables, combat, look_of);
+    const auto looks_began = std::chrono::steady_clock::now();
+    prepare_unit_looks(tables, combat, look_of, store, control, model_readers);
+    model_looks_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - looks_began).count();
+    model_looks_digest_ = model_looks_digest();
+    if (control) control->inputs_read();
     // The prewarm's texture decodes (and mip chains) happen here, on the data thread; finish_prepare only takes them.
-    decode_prewarm_textures();
+    decode_prewarm_textures(control);
 }
 
+void BattleEffectsData::load_lightning(const std::string& effect_name, HeroBeamLook::Lightning& lightning) const {
+    if (effect_name.empty() || !lightning.name.empty()) return;
+    const auto document = data::load_document(*filesystem_, "data/xml/lightningeffecttypes.xml");
+    if (!document) return;
+    for (const auto& effect : document.value().root.children) {
+        const auto name = std::find_if(effect.attributes.begin(), effect.attributes.end(), [](const auto& attribute) {
+            return lower(attribute.name) == "name";
+        });
+        if (name == effect.attributes.end() || lower(name->value) != lower(effect_name)) continue;
+        lightning.name = effect_name;
+        const auto text = [&](const std::string_view key) {
+            for (const auto& child : effect.children) if (lower(child.name) == lower(key)) {
+                data::tag_trace::used(child); return trim(child.raw_text);
+            }
+            return std::string{};
+        };
+        const auto scalar = [&](const std::string_view key, const float fallback) {
+            const auto values = numbers(text(key)); return values.empty() ? fallback : values.front();
+        };
+        // TBF-07: defaults are engine defaults, not bounds inferred from retail data.
+        // TBF-09: the definition is read, but the retail draw resolves this
+        // conventional texture through the active data stack for every bolt.
+        static_cast<void>(text("Texture_Name"));
+        lightning.texture = "lightning_default.tga";
+        lightning.width_min = scalar("Width_Min", 20.0F); lightning.width_max = scalar("Width_Max", 5.0F);
+        lightning.fade_min = scalar("Fadeout_Time_Min", 3.0F); lightning.fade_max = scalar("Fadeout_Time_Max", 1.0F);
+        lightning.interval_min = scalar("Bolt_Creation_Interval_Min", 0.05F);
+        lightning.interval_max = scalar("Bolt_Creation_Interval_Max", 0.3F);
+        lightning.detail = scalar("Detail", 10.0F);
+        lightning.count = static_cast<std::uint32_t>(std::clamp(static_cast<double>(scalar("Number_Bolts", 10.0F)),
+            0.0, static_cast<double>(std::numeric_limits<std::uint32_t>::max())));
+        lightning.cycles = scalar("Cycles_Per_Distance", 0.0F);
+        lightning.rotations = scalar("Rotations_Per_Second", 0.0F);
+        lightning.radius = scalar("Radius", 0.0F);
+        lightning.repeat = scalar("Texture_Repeat", 0.0F); lightning.scroll = scalar("Texture_Scroll", 0.0F);
+        lightning.update_all = truthy(text("Update_All")); lightning.replace_faded = truthy(text("Replace_Faded"));
+        const auto displacement = numbers(text("Displace"));
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            lightning.displacement[axis] = std::clamp(axis < displacement.size() ? displacement[axis] : 0.4F, 0.0F, 1.0F);
+        const auto colour = [&](const std::string_view key, const particles::Color fallback) {
+            const auto v = numbers(text(key));
+            return v.size() >= 4 ? particles::Color{v[0] / 255.0F, v[1] / 255.0F, v[2] / 255.0F, v[3] / 255.0F} : fallback;
+        };
+        lightning.start = colour("Color_Start", {100.0F / 255.0F, 100.0F / 255.0F, 1.0F, 1.0F});
+        lightning.end = colour("Color_End", {0.0F, 0.0F, 0.0F, 0.0F});
+        break;
+    }
+}
+
+std::uint64_t BattleEffectsData::model_looks_digest() const {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto number = [&hash](const std::uint64_t value) {
+        hash = (hash ^ value) * 1099511628211ULL;
+        hash ^= hash >> 32U;
+    };
+    const auto text = [&](const std::string_view value) {
+        number(value.size());
+        for (const char character : value) number(static_cast<std::uint8_t>(character));
+    };
+    const auto real = [&](const double value) { number(std::bit_cast<std::uint64_t>(value)); };
+    const auto point = [&](const space::Vec3d& value) { for (const double axis : value) real(axis); };
+    const auto collision = [&](const std::shared_ptr<const CollisionLook>& look) {
+        number(look ? 1U : 0U);
+        if (!look) return;
+        number(look->mesh.triangles.size());
+        for (const auto& triangle : look->mesh.triangles) { point(triangle.a); point(triangle.b); point(triangle.c); }
+        number(look->mesh.chunks.size());
+        point(look->mesh.centre);
+        real(look->mesh.radius);
+        number(look->bones.size());
+        for (const std::uint32_t bone : look->bones) number(bone);
+    };
+    number(types_.size());
+    for (const auto& [id, looks] : types_) {
+        number(static_cast<std::uint64_t>(id));
+        number(looks.shield_mesh ? 1U : 0U);
+        number(looks.named_bones.size());
+        for (const auto& [name, bone] : looks.named_bones) { text(name); number(bone); }
+        number(looks.hardpoint_contact_bones.size());
+        for (const std::uint32_t bone : looks.hardpoint_contact_bones) number(bone);
+        collision(looks.collision);
+        collision(looks.asteroid_collision);
+    }
+    number(shield_meshes_.size());
+    for (const auto& [id, shield] : shield_meshes_) { text(id); number(shield.first ? 1U : 0U); number(shield.second); }
+    number(unresolved_.size());
+    for (const std::string& row : unresolved_) text(row);
+    return hash;
+}
+
+std::string BattleEffectsData::model_looks_line() const {
+    std::ostringstream out;
+    out << "digest=" << std::hex << model_looks_digest_ << std::dec << " types=" << types_.size() << " unresolved=" << unresolved_.size()
+        << " looks_ms=" << model_looks_ms_ << " readers=" << models_ahead_.readers << " planned=" << models_ahead_.planned
+        << " served_ready=" << models_ahead_.served_ready << " served_inflight=" << models_ahead_.served_inflight
+        << " served_unstarted=" << models_ahead_.served_unstarted << " held_bytes_peak=" << models_ahead_.held_bytes_peak;
+    return out.str();
+}
+
+void BattleEffects::adopt(BattleEffectsData&& prepared) { static_cast<BattleEffectsData&>(*this) = std::move(prepared); }
+
 void BattleEffects::finish_prepare() {
+    heal_target_bones_.clear();
     prewarm_effect_programs();
     ahead_textures_.clear(); // what the prewarm did not ask for is decoded again on demand, as before
 }
 
-const BattleEffects::ParticleType* BattleEffects::particle_type(const std::string& name) {
+const BattleEffectsData::ParticleType* BattleEffectsData::particle_type(const std::string& name) {
     if (name.empty()) return nullptr;
     auto found = particle_types_.find(name);
     if (found != particle_types_.end()) return &found->second;
@@ -772,18 +907,20 @@ const BattleEffects::ParticleType* BattleEffects::particle_type(const std::strin
     if (!object) {
         type.cause = "not in the XML catalog";
     } else {
-        const std::string model = tag(object.value(), "Space_Model_Name");
-        const auto lifetime = numbers(tag(object.value(), "Particle_Lifetime_Frames"));
+        const std::string land_model = tag(object.value(), "Land_Model_Name");
+        const std::string space_model = tag(object.value(), "Space_Model_Name");
+        const std::string_view model = live::battle_model_name(land_model, space_model, land_);
+        type.lifetime_frames = particle_lifetime_frames(object.value());
         type.minimum_detail = particle_detail_threshold(object.value());
-        type.lifetime_frames = lifetime.empty() ? 0U : static_cast<std::uint32_t>(std::max(0.0F, lifetime.front()));
         type.attached_to_collision = truthy(tag(object.value(), "Particle_Attach_To_Collision"));
         type.decoration = truthy(tag(object.value(), "Is_Decoration"));
         if (model.empty()) {
-            type.cause = "no Space_Model_Name";
+            type.cause = "no model name";
         } else {
-            type.model_path = "data/art/models/" + lower(model);
-            auto bytes = filesystem_->open(type.model_path);
-            if (!bytes) {
+            type.model_path = assets::resolve_model(*filesystem_, model, "battle effect particle");
+            if (type.model_path.empty()) {
+                type.cause = "model file not found";
+            } else if (auto bytes = filesystem_->open(type.model_path); !bytes) {
                 type.cause = core::format_diagnostic(bytes.error());
             } else if (auto system = particles::load_alo(bytes.value(), type.model_path); !system) {
                 type.cause = core::format_diagnostic(system.error());

@@ -237,6 +237,8 @@ public:
             if (op == 31U) {
                 if (operands != 2U) fail(diagnostic_codes::structure, "shader declaration has invalid token count", base_ + at);
                 const auto usage = word(at + 4U), reg = word(at + 8U);
+                // EFX-08: Direct3D 9 names usages 0 to 13. The largest one in the stock game and 17 checked mods is 11.
+                if ((usage & 15U) > 13U) fail(diagnostic_codes::unsupported, "shader declaration usage is unknown", base_ + at + 4U);
                 allocate<EffectDeclaration>(1U, base_ + at);
                 result_.declarations.push_back({usage & 15U, (usage >> 16U) & 15U,
                     ((reg >> 28U) & 7U) | ((reg >> 8U) & 24U), reg & 0x7ffU,

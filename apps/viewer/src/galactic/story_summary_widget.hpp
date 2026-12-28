@@ -24,7 +24,8 @@ class EawrOverlayButton;
 // built on the authored story summary dialog: the Active and Completed tabs, the goal list, the chapter's "incoming
 // transmission" header and recap, the hint and the Close button. It consumes only the session's unhashed story
 // presentation feed (goal rows and summary requests) and the dialog file's text; it owns no campaign state. Which goals
-// are viewed is local state (not saved): HCB-71. No sound, speech, movie or teletype.
+// are viewed is local state (not saved): HCB-71. The chapter plays in steps with its sounds, its speech and the speaker's hologram,
+// which plays in the command bar's movie slot beside the window (WST-83/137).
 class StorySummaryWidget final {
 public:
     void service(GalacticMode::State&);
@@ -32,19 +33,20 @@ public:
     // WGUI-36: the story button has something to open.
     [[nodiscard]] bool has_goals() const noexcept { return model_.has_goals(); }
     [[nodiscard]] bool visible() const noexcept { return model_.visible(); } // the window is open (a modal layer)
+    [[nodiscard]] bool holds_galactic_pause() const noexcept { return model_.holds_galactic_pause(); }
     [[nodiscard]] const presentation::ui::StorySummary& model() const noexcept { return model_; }
     [[nodiscard]] std::string report_json() const;
     // A new or loaded session: forget the goals, the viewed marks and the feed position; the window itself stays built.
     void reset();
 
 private:
-    struct Recap { // what the dialog shows for the selected goal: resolved text, ready to put in the lists
-        std::string header;
-        std::vector<std::pair<std::string, std::optional<std::array<std::uint8_t, 4>>>> lines; // unwrapped, one per TEXT/NEWLINE
-    };
     void feed(GalacticMode::State&);
     void rebuild(GalacticMode::State&);
     void refresh(GalacticMode::State&);
+    void refresh_recap(); // the header and the recap list from the playback
+    // Runs the shown goal's chapter up to now; true when the header or the recap list changed.
+    bool play(GalacticMode::State&);
+    [[nodiscard]] std::vector<std::string> extra_lines(GalacticMode::State&, const presentation::ui::StoryGoalRow&);
     void close();
     void choose(std::int64_t index);
     [[nodiscard]] std::string resolve(GalacticMode::State&, const std::string& key);
@@ -68,8 +70,13 @@ private:
     std::size_t build_failures_{};
     std::vector<std::string> arial_families_; std::size_t system_family_count_{}; // report only: what the host offers
     std::vector<std::string> list_tags_; // the goal list's rows, in order, for selection
-    Recap recap_;
+    presentation::ui::StoryPlayback playback_;
+    // What playback_ runs: it starts over when another goal is shown or the window or tab opens.
+    struct Playing { std::string tag, dialog; std::int64_t chapter{}; std::uint64_t showing{}; bool operator==(const Playing&) const = default; };
+    std::optional<Playing> playing_;
+    std::optional<presentation::ui::StoryChapterText> playing_chapter_;
     std::size_t rebuilds_{};
+    std::uint64_t speeches_ended_{}; // of the galaxy's audio, as last seen
 };
 void service_story_summary(GalacticMode::State&);
 } // namespace eawr::presentation::godot_backend

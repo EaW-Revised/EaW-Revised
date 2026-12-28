@@ -16,9 +16,10 @@ namespace eawr::platform {
 // The simulation's persistent worker pool behind sim::PartitionExecutor (ADR-009,
 // docs/simulation.md). The constructor starts worker_count - 1 threads once; the thread that
 // calls execute() is worker 0. Between phases the threads park on an atomic wait. execute()
-// takes any partition count: worker w runs partition w first, then every worker claims the
-// next unrun partition until none is left. Which thread runs a partition never changes a
-// result, because partitions read copied inputs and write disjoint outputs.
+// takes any partition count: every worker claims the next unrun partition until none is left, and
+// the caller waits for the claimed partitions, not for threads that woke too late to claim one.
+// Which thread runs a partition never changes a result, because partitions read copied inputs and
+// write disjoint outputs.
 //
 // One phase runs at a time; a call from inside a running partition runs its partitions inline.
 // A partition that throws fails the phase with EAWR-SIM-0109 naming the lowest partition that
@@ -29,11 +30,13 @@ namespace eawr::platform {
 // thread costs more than a small phase's work. A named phase whose last run's work (the time its
 // partitions took, added up over the threads) was under inline_budget(worker_count) runs on the
 // calling thread in partition order; once it has run longer than that budget, the pool takes
-// the partitions left. Bigger phases go to the pool at once; one under four budgets tries the
+// the partitions left. Bigger phases go to the pool at once, with one thread woken per budget of
+// that work begun and the rest when the phase turns out bigger; one under four budgets tries the
 // calling thread again every 16th run, since work timed on the pool includes the threads'
 // contention. Only which thread runs a partition
 // changes, never a result. Dispatch::always_pool wakes the pool for every phase of more than one
-// partition; the determinism tests use it, so they keep exercising the threads.
+// partition, worker w runs partition w first and the caller waits for every thread; the determinism
+// tests use it, so they keep exercising the threads.
 class ThreadWorkerAdapter final : public sim::PartitionExecutor {
 public:
     static constexpr std::size_t max_worker_count = 256;
@@ -98,7 +101,8 @@ public:
     ThreadStateHasher(ThreadStateHasher&&) = delete;
     ThreadStateHasher& operator=(ThreadStateHasher&&) = delete;
 
-    [[nodiscard]] sim::StateHash hash(std::vector<std::uint8_t> canonical_bytes) override;
+    using sim::StateHasher::hash;
+    [[nodiscard]] sim::StateHash hash(std::shared_ptr<const std::vector<std::uint8_t>> canonical_bytes) override;
     [[nodiscard]] sim::StateHash derive(sim::StateHash base, Derivation derivation) override;
 
 private:

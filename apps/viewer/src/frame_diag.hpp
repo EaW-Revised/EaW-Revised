@@ -16,6 +16,7 @@
 
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "eawr/core/perf_diag/frame.hpp"
+#include "eawr/core/perf_diag/history.hpp"
 #include "eawr/core/perf_diag/marker.hpp"
 #include "eawr/core/perf_diag/thread_cpu.hpp"
 #include "eawr/core/tick_profile.hpp"
@@ -84,7 +85,8 @@ public:
     [[nodiscard]] const Summary& summary() const noexcept { return summary_; }
     // The "frame_diag" object of a map report ("null" while off).
     [[nodiscard]] std::string report_json() const;
-    // Writes the CSV files named by --eawr-frame-diag-csv; called when the run ends.
+    // Writes the CSV files named by --eawr-frame-diag-csv; called when the run ends. A long run keeps its last
+    // history_cap rows per file; the printed line says how many earlier ones were dropped.
     void write_files();
 
 private:
@@ -116,9 +118,10 @@ private:
     Summary summary_{};
     float previous_gpu_ms_{};
     bool have_previous_gpu_{};
-    std::vector<core::perf_diag::FrameSample> history_;     // capped; only kept with a csv path
+    static constexpr std::size_t history_cap = 200000;
+    core::perf_diag::RunHistory<core::perf_diag::FrameSample> history_{history_cap};   // csv path only
     struct Old final { std::uint64_t frame{}; double cpu{}, gpu{}; };
-    std::vector<core::perf_diag::RenderSample> raw_;   // csv path only
+    core::perf_diag::RunHistory<core::perf_diag::RenderSample> raw_{history_cap};      // csv path only
     std::vector<Old> old_;                             // calibration only
     core::perf_diag::FrameRings rings_{1024};
     // The telemetry feed side: per-frame extras joined to the matched frame by number, the phase name ids and the main
@@ -134,7 +137,6 @@ private:
     std::optional<core::perf_diag::ThreadLabel> main_label_;
     float latest_gpu_ms_{-1.0F};
     bool feed_{};                      // a telemetry feed runs: frames and phases go to it
-    static constexpr std::size_t history_cap = 200000;
 };
 
 } // namespace eawr::presentation::godot_backend

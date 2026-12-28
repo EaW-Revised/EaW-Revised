@@ -74,6 +74,8 @@ EAWR_PAYLOAD_POLICY(TacticalSuperweaponPayload, human_wire);
 EAWR_PAYLOAD_POLICY(RepairHardpointPayload, human_wire);
 EAWR_PAYLOAD_POLICY(AiReservationDebitPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptDebitPayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptForceWeatherPayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptEnableBehaviorPayload, engine_only);
 EAWR_PAYLOAD_POLICY(SpecialFirePayload, human_wire);
 EAWR_PAYLOAD_POLICY(RetreatPayload, human_wire);
 EAWR_PAYLOAD_POLICY(RetreatCinematicPayload, human_wire);

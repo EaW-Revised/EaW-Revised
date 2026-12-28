@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -407,6 +408,9 @@ struct LifecycleState {
     // WGA-496: players whose fresh free store's starting units have not yet been through its added hook (false) or whose starting
     // batch is submitted but not yet run (true); their perception has no value meanwhile. Optional compatible tail, sorted owner.
     std::map<gc::PlayerId, bool> startup_windows;
+    // WGS-P10: players whose faction the AI does not control now (a human took it over); the AI does nothing for them. Optional
+    // compatible tail, ascending owner.
+    std::set<gc::PlayerId> stood_down;
     bool operator==(const LifecycleState&) const = default;
 };
 // Process-local work counters for the immutable per-player policy snapshots that
@@ -478,6 +482,10 @@ public:
     // True when this barrier will run `service` for `player`: the player is initialized, processing is admitted
     // in galactic mode and the service deadline has passed (the same test service() applies).
     [[nodiscard]] bool service_due(gc::PlayerId player, Service service, std::uint64_t synchronization) const noexcept;
+    // WGA-496: the player has an AI here that has not initialized yet (its first service does it, one player after another), so an
+    // evaluator script asking for its perception gets no value. The count tells when any answer of that kind can change.
+    [[nodiscard]] bool ai_pending(gc::PlayerId) const noexcept;
+    [[nodiscard]] std::size_t ai_pending_count() const noexcept;
     [[nodiscard]] ServicePeriods service_periods() const noexcept;
     [[nodiscard]] core::Result<void> after_service(authoritative::ServiceReport&) override;
     void set_admission(Admission) noexcept;
@@ -486,6 +494,12 @@ public:
     [[nodiscard]] Admission admission() const noexcept;
     [[nodiscard]] LifecycleState lifecycle() const;
     [[nodiscard]] bool provider_retired(gc::PlayerId) const noexcept;
+    // WGS-P10: the faction's controller is not the AI (a human took it over). Unlike a retirement this ends when the last human leaves.
+    [[nodiscard]] bool player_stood_down(gc::PlayerId) const noexcept;
+    // Whether the AI serves this player at all: neither retired nor stood down.
+    [[nodiscard]] bool player_served(gc::PlayerId) const noexcept;
+    // Only between windows, never while serving or in a phase. Refuses a player the manager does not run.
+    [[nodiscard]] core::Result<void> set_stood_down(gc::PlayerId, bool);
     [[nodiscard]] std::optional<gc::PlayerId> faulted_provider() const noexcept;
     [[nodiscard]] bool provider_threw() const noexcept;
     [[nodiscard]] core::Result<void> retire_provider(gc::PlayerId, NativeProviderFault);

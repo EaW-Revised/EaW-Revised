@@ -10,6 +10,8 @@
 #include <iterator>
 #include <list>
 #include <limits>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace eawr::sim::tactical {
@@ -26,8 +28,12 @@ std::string_view flight_profile_error(const FlightProfile& profile) noexcept {
     // a retail rule (no retail bound was found; retail parses the value with atof). A mod's 5000 s lifetime loads as authored.
     if (profile.lifetime && (profile.lifetime->raw() < 0 || profile.lifetime->raw() > (std::int64_t{1} << 18) * math::Fixed::scale))
         return "Projectile_Max_Lifetime outside supported [0, 262144] seconds";
-    if (profile.kind == FlightKind::rocket && profile.curve_distance.raw() == 0)
+    if (is_rocket(profile.kind) && profile.curve_distance.raw() == 0)
         return "Projectile_Rocket_Curve_Distance must be positive for ROCKET subdivision (RFL-09)";
+    if (profile.kind == FlightKind::grenade && profile.curve_distance.raw() == 0)
+        return "Projectile_Grenade_Gravity must be positive for a GRENADE (WPJ-43)";
+    if (profile.kind == FlightKind::falling_bomb && profile.curve_distance.raw() == 0)
+        return "Projectile_Bomb_Fall_Accel_Rate must be positive for a falling BOMB (WPJ-19)";
     return {};
 }
 } // namespace eawr::sim::tactical
@@ -278,6 +284,28 @@ Vec3 offset_normal(Vec3 anchor, Vec3 backward) {
     }
 }
 
+// RFL-03: the two spatial axes of a segment's offsets. They depend on its midpoint as well as its direction.
+struct OffsetAxes {
+    Vec3 first{}, second{};
+    OffsetAxes(Calc& q, const Vec3& from, const Vec3& to) {
+        const auto backward = sub(q, from, to);
+        const auto anchor = add(q, scale(q, add(q, from, to), Fixed::from_raw(Fixed::scale / 2)),
+            Vec3{whole(1), whole(1), whole(1)});
+        if (!q.ok()) return;
+        first = offset_normal(anchor, backward);
+        // A positive scale on the first cross product cancels when the second axis is
+        // normalized. Use its unit vector to bound Q24 intermediates.
+        second = offset_axis(q, cross(q, first, backward));
+    }
+    // Draws the angle, then the radius.
+    [[nodiscard]] Vec3 moved(Calc& q, const Vec3& point, const Fixed offset, CombatRandom& random) const {
+        const auto turn = Fixed::from_raw(random.uniform(0, static_cast<std::uint32_t>(Fixed::scale - 1)));
+        const auto radius = q.mul(offset, Fixed::from_raw(random.uniform(0, static_cast<std::uint32_t>(Fixed::scale))));
+        const auto direction = add(q, scale(q, first, math::cos_turn(turn)), scale(q, second, math::sin_turn(turn)));
+        return add(q, point, scale(q, direction, radius));
+    }
+};
+
 bool append_offset_segment(Calc& q, std::vector<Vec3>& points, const Vec3& from,
     const Vec3& to, const FlightProfile& profile, const Fixed offset_scale,
     CombatRandom* random, RocketPathWork& work, const RocketPathPolicy& policy) {
@@ -286,22 +314,60 @@ bool append_offset_segment(Calc& q, std::vector<Vec3>& points, const Vec3& from,
     work.control_points = std::max(work.control_points, points.size());
     const auto offset = q.mul(profile.curve_offset, offset_scale);
     if (offset.raw() == 0 || points.size() <= begin + 1) return q.ok();
-    // RFL-03: the spatial axes depend on the segment midpoint as well as its direction.
-    const auto backward = sub(q, from, to);
-    const auto anchor = add(q, scale(q, add(q, from, to), Fixed::from_raw(Fixed::scale / 2)),
-        Vec3{whole(1), whole(1), whole(1)});
-    if (!q.ok()) return false;
-    const auto first = offset_normal(anchor, backward);
-    // RFL-03: a positive scale on the first cross product cancels when the
-    // second axis is normalized. Use its unit vector to bound Q24 intermediates.
-    const auto second = offset_axis(q, cross(q, first, backward));
+    const OffsetAxes axes(q, from, to);
     if (!random || !q.ok()) return false;
-    for (auto index = begin; index + 1 < points.size(); ++index) {
-        const auto turn = Fixed::from_raw(random->uniform(0, static_cast<std::uint32_t>(Fixed::scale - 1)));
-        const auto radius = q.mul(offset, Fixed::from_raw(random->uniform(0, static_cast<std::uint32_t>(Fixed::scale))));
-        const auto direction = add(q, scale(q, first, math::cos_turn(turn)), scale(q, second, math::sin_turn(turn)));
-        points[index] = add(q, points[index], scale(q, direction, radius));
+    for (auto index = begin; index + 1 < points.size(); ++index)
+        points[index] = axes.moved(q, points[index], offset, *random);
+    return q.ok();
+}
+
+// RFL-17: the ground a land path is fitted to.
+struct LandPathGround {
+    const LandTerrain* terrain{};
+    Fixed clearance{}; // the shot's origin above the ground there
+    [[nodiscard]] Fixed height(const Vec3& point) const {
+        return terrain ? terrain->height_at(point.x, point.y).value_or(Fixed{}) : Fixed{};
     }
+    [[nodiscard]] bool holds(const Vec3& point, const Fixed margin) const {
+        if (!terrain) return true;
+        const auto inside = [&](const Fixed value, const std::uint32_t count) {
+            return value >= margin && value.raw() <= terrain->spacing().raw() * (count - 1) - margin.raw();
+        };
+        return inside(point.x, terrain->width()) && inside(point.y, terrain->height());
+    }
+};
+enum class LandSegmentEnd { offset, exact, on_ground };
+
+// RFL-17: controls keep the launch clearance over the ground and lose at most 0.3 of the height before them.
+bool append_land_segment(Calc& q, std::vector<Vec3>& points, const Vec3& from, const Vec3& to,
+    const FlightProfile& profile, const Fixed offset_scale, const LandPathGround& ground, const LandSegmentEnd end,
+    CombatRandom* random, RocketPathWork& work, const RocketPathPolicy& policy) {
+    constexpr Fixed kept_height = Fixed::from_raw(Fixed::scale * 7 / 10);
+    const auto begin = points.size();
+    auto previous = points.back();
+    if (!append_segment(q, points, from, to, profile.curve_distance, work, policy)) return false;
+    const auto offset = q.mul(profile.curve_offset, offset_scale);
+    const auto axes = offset.raw() != 0 ? std::optional<OffsetAxes>(std::in_place, q, from, to) : std::nullopt;
+    const auto margin = q.add(offset, whole(1));
+    auto kept = begin;
+    for (auto index = begin; index < points.size() && q.ok(); ++index) {
+        auto point = points[index];
+        if (ground.holds(point, margin)) {
+            if (index + 1 == points.size() && end != LandSegmentEnd::offset) {
+                if (end == LandSegmentEnd::on_ground) point.z = ground.height(point);
+            } else {
+                if (axes) {
+                    if (!random) return false;
+                    point = axes->moved(q, point, offset, *random);
+                }
+                point.z = std::max({point.z, q.add(ground.height(point), ground.clearance), q.mul(previous.z, kept_height)});
+            }
+            points[kept++] = point;
+        }
+        // A point off the terrain adds no control, but the next one still descends from it.
+        previous = point;
+    }
+    points.resize(kept);
     return q.ok();
 }
 
@@ -389,6 +455,106 @@ core::Result<void> prepare_rocket_path(Projectile& projectile, CombatRandom* ran
         if (!built) return core::Result<void>::failure(refusal(projectile, work, built.error().message));
     }
     if (!q.ok()) return core::Result<void>::failure(refusal(projectile, work, q.error("rocket path construction").message));
+    flight = std::move(route);
+    return core::Result<void>::success();
+}
+
+std::optional<GrenadeLob> grenade_lob(const FlightProfile& flight, const Fixed max_speed, const Vec3& muzzle,
+    const Vec3& target) {
+    constexpr Fixed slower = Fixed::from_raw(Fixed::scale * 4 / 5);
+    constexpr Fixed shortest = Fixed::from_raw(Fixed::scale / 10000); // straight above or below
+    constexpr int throws = 256; // each is 0.8 of the last, so the speed has long reached zero
+    Calc planar;
+    const auto distance = std::max(planar.length(planar.sub(target.x, muzzle.x), planar.sub(target.y, muzzle.y)), shortest);
+    const auto rise = planar.sub(target.z, muzzle.z);
+    if (!planar.ok() || flight.gravity().raw() <= 0 || max_speed.raw() <= 0) return std::nullopt;
+    std::optional<GrenadeLob> lob;
+    auto speed = max_speed;
+    for (int count = 0; count < throws; ++count) {
+        // The lengths are taken over speed^2 / gravity, which keeps every term near 1:
+        // cos^2 = u^2 / (2 (1 - w + sqrt(1 - 2w - u^2))) is the steeper root without its cancellation.
+        Calc q;
+        const auto span = q.div(q.mul(speed, speed), flight.gravity());
+        if (!q.ok() || span.raw() <= 0) break;
+        const auto u = q.div(distance, span), w = q.div(rise, span);
+        const auto inside = q.sub(q.sub(whole(1), q.mul(whole(2), w)), q.mul(u, u));
+        if (!q.ok() || inside.raw() < 0) break;
+        const auto base = q.add(q.sub(whole(1), w), q.sqrt(inside));
+        if (!q.ok() || base.raw() <= 0) break;
+        const auto cosine = std::min(q.div(u, q.sqrt(q.mul(whole(2), base))), whole(1));
+        const auto sine = q.sqrt(std::max(q.sub(whole(1), q.mul(cosine, cosine)), Fixed{}));
+        if (!q.ok()) break;
+        lob = GrenadeLob{speed, sine, cosine};
+        if (!flight.lobs_slower()) break;
+        speed = q.mul(speed, slower);
+    }
+    return lob;
+}
+
+core::Result<void> prepare_land_rocket_path(Projectile& projectile, const LandTerrain* const terrain, CombatRandom* random,
+    RocketPathWork* diagnostics, const RocketPathPolicy& policy) {
+    auto& flight = *projectile.flight;
+    if (flight.path_initialized) return core::Result<void>::success();
+    if (!valid_flight(flight.profile)) return core::Result<void>::failure(
+        diagnostic(diagnostic_codes::invalid_setup, "invalid rocket path profile (RFL-03/05)"));
+    if (flight.profile.curve_offset.raw() > 0 && !random) return core::Result<void>::failure(
+        diagnostic(diagnostic_codes::invalid_setup, "nonzero rocket offset requires synchronized draws (RFL-03)"));
+    RocketPathWork local_work;
+    auto& work = diagnostics ? *diagnostics : local_work;
+    work = {};
+    auto route = flight;
+    Calc q;
+    const auto refused = [&](const std::string& reason) {
+        return core::Result<void>::failure(refusal(projectile, work, reason));
+    };
+    LandPathGround ground{terrain, {}};
+    ground.clearance = q.sub(flight.origin.z, ground.height(flight.origin));
+    const auto path_length = [&] {
+        Fixed length{};
+        for (const auto& segment : route.path) length = q.add(length, segment.length);
+        return length;
+    };
+    const auto delta = sub(q, flight.aim, projectile.position);
+    // Unlike RFL-02, the land constructor does not use the authored straight distance.
+    const auto initial = q.div(q.length(delta.x, delta.y), whole(2));
+    std::vector<Vec3> points{projectile.position};
+    work.control_points = 1;
+    Vec3 start = projectile.position;
+    bool bounded = true;
+    if (initial.raw() != 0) {
+        start = add(q, start, scale(q, scale(q, projectile.step, q.div(whole(1), projectile.speed)), initial));
+        bounded = append_land_segment(q, points, projectile.position, start, flight.profile,
+            Fixed::from_raw(Fixed::scale / 10), ground, LandSegmentEnd::offset, random, work, policy);
+    }
+    const bool to_ground = flight.profile.kind == FlightKind::land_rocket_to_ground;
+    bounded = bounded && append_land_segment(q, points, start, flight.aim, flight.profile, whole(1), ground,
+        to_ground ? LandSegmentEnd::on_ground : LandSegmentEnd::exact, random, work, policy);
+    if (!q.ok()) return refused(q.error("land rocket path construction").message);
+    if (!bounded) return refused("control storage refused");
+    auto built = build_path(q, route, points, &work);
+    if (!built) return refused(built.error().message);
+    const auto to_aim = path_length();
+    if (!to_ground) {
+        // Past the aim the path keeps the planar heading of the main leg for the authored distance that is left.
+        auto heading = sub(q, flight.aim, start);
+        heading.z = {};
+        const auto endpoint = add(q, flight.aim, scale(q, normalized(q, heading), q.sub(flight.profile.authored_distance, to_aim)));
+        bounded = append_land_segment(q, points, flight.aim, endpoint, flight.profile, Fixed::from_raw(Fixed::scale * 3 / 10),
+            ground, LandSegmentEnd::on_ground, random, work, policy);
+        if (!q.ok()) return refused(q.error("land rocket extension construction").message);
+        if (!bounded) return refused("extension storage refused");
+        built = build_path(q, route, points, &work);
+        if (built && path_length() > flight.profile.authored_distance) {
+            built = trim_path(q, route, points, work);
+            if (built) {
+                points.back().z = ground.height(points.back()); // the cut end lands
+                built = build_path(q, route, points, &work);
+            }
+        }
+        if (!built) return refused(built.error().message);
+    }
+    if (flight.profile.target_radius) route.profile.authored_distance = to_aim;
+    if (!q.ok()) return refused(q.error("land rocket path construction").message);
     flight = std::move(route);
     return core::Result<void>::success();
 }

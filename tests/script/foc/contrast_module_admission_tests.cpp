@@ -69,10 +69,12 @@ struct Outcome {
     eawr::script::ScriptModules modules;
     std::size_t rows{};
     bool weight_is_three{};
+    std::vector<std::string> notes;
 };
 
 // `files` maps a path below the mounted `data` root to its text. The loader's own PGAICommands is among them.
-Outcome load(const std::map<std::string, std::string>& files) {
+// With `noted` a faulting loader is a note, as in a battle, instead of a refusal.
+Outcome load(const std::map<std::string, std::string>& files, const bool noted = false) {
     Tree tree;
     for (const auto& [path, text] : files) write(tree.root / path, text);
     write(tree.root / "Scripts" / "Library" / "placeholder.lua", "-- the library directory exists in every installation\n");
@@ -84,7 +86,7 @@ Outcome load(const std::map<std::string, std::string>& files) {
     outcome.modules = std::move(modules).value();
     foc::detail::Host host;
     host.setup.content.categories.emplace("FIGHTER", 1);
-    outcome.loaded = foc::tactical_ai_detail::load_contrast(host, outcome.modules);
+    outcome.loaded = foc::tactical_ai_detail::load_contrast(host, outcome.modules, noted ? &outcome.notes : nullptr);
     const auto row = host.contrast.find(1);
     if (row != host.contrast.end()) {
         outcome.rows = row->second.size();
@@ -189,6 +191,17 @@ void parse_lengths_follow_the_names() {
     expect(missing.weight_is_three, "the pair before the unweighted name is kept");
 }
 
+// GOL-20: a contrast library that reports through the stock ScriptError sequence gets text back from DumpCallStack, so the
+// script goes on, and the message is noted once instead of lost.
+void script_error_message_is_noted() {
+    const auto outcome = load({{"Scripts/Library/PGAICommands.lua", base_script({"Weight"})
+        + "_ScriptMessage(\"Contrast table is empty\")\nlocal stack = DumpCallStack()\n_ScriptMessage(stack .. \"\")\nDumpCallStack()\n"},
+        {"Scripts/Library/Weight.lua", std::string(weight_module)}}, true);
+    expect(static_cast<bool>(outcome.loaded) && outcome.weight_is_three, "the script goes on after DumpCallStack");
+    expect(outcome.notes == std::vector<std::string>{"AI contrast definitions: ScriptError: Contrast table is empty"},
+        "the ScriptError message is noted once");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +217,7 @@ int main() {
         absent_module_refuses();
         module_map_is_deterministic();
         parse_lengths_follow_the_names();
+        script_error_message_is_noted();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

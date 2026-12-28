@@ -154,7 +154,8 @@ struct Heading {
 
 [[nodiscard]] Heading heading(Calc& calc, math::Fixed yaw);
 
-// Adds the end-of-move speed and the braking or acceleration helper nodes (MV-18, MV-19);
+// Adds the end-of-move speed and the braking or acceleration helper nodes (MV-18, MV-19) and
+// cuts straight legs that take too many frames for the exact sample (MV-30);
 // `theta` is the search's arc angle, the straightness bound of a helper leg.
 void finish_path(Calc& calc, const MotionProfile& profile, math::Fixed theta, std::vector<PathNode>& nodes);
 // MV-19 (and MV-18's braking node) alone: the helper nodes of straight speed-change legs.

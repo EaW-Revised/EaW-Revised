@@ -424,10 +424,10 @@ void end_hung_exit(const int exit_code, const char* last_step) noexcept {
     end_process_now(exit_code);
 }
 }
-#else
+#elif !defined(__linux__) // crash_handler_linux.cpp
 namespace eawr::presentation::godot_backend {
-// TODO: reserve a signal-safe handoff and platform dump writer for Linux/macOS.
-bool install_crash_handler(const wchar_t*, const char*) noexcept { return false; }
+// TODO: reserve a signal-safe handoff and platform dump writer for macOS.
+bool install_crash_handler(const NativePathChar*, const char*) noexcept { return false; }
 void uninstall_crash_handler() noexcept {}
 void deliberate_test_crash() noexcept {}
 void end_process_now(const int exit_code) noexcept { std::_Exit(exit_code); }

@@ -212,8 +212,9 @@ core::Result<void> validate_fog_rules(const FogRules& rules) {
     return core::Result<void>::success();
 }
 
-FogCells::FogCells(const FogRules& rules, const std::span<const Player> players)
-    : rules_(rules), players_(players.begin(), players.end()) {
+FogCells::FogCells(const FogRules& rules, const std::span<const Player> players) {
+    rules_ = rules;
+    players_.assign(players.begin(), players.end());
     const auto value_row = std::make_shared<std::vector<std::uint8_t>>(rules.cells_wide, std::uint8_t{0});
     const auto hold_row = std::make_shared<std::vector<std::uint32_t>>(rules.cells_wide, 0U);
     values_.assign(players_.size(), std::vector<ValueRow>(rules.cells_tall, value_row));
@@ -266,8 +267,8 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
                 auto moved = math::detail::multiply_u64(dx, dx);
                 static_cast<void>(math::detail::add_magnitude(moved, math::detail::multiply_u64(dy, dy)));
                 // V-23: ownership transfer refreshes even a stationary reveal source.
-                if (found->second.owner == revealer.owner && math::detail::compare(moved, one_cell) < 0
-                    && !std::binary_search(force_players.begin(), force_players.end(), revealer.owner)) {
+                if (found->second.owner == revealer.owner && (revealer.switched_off || (math::detail::compare(moved, one_cell) < 0
+                    && !std::binary_search(force_players.begin(), force_players.end(), revealer.owner)))) {
                     continue;
                 }
             }
@@ -396,47 +397,46 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
 
     // Cells, by row bands: each worker owns whole rows of every grid. The service runs first
     // (V-15), then each change in ascending revealer ID releases and marks its circle (V-11).
-    auto values = values_;
-    auto holds = holds_;
     const auto wide = static_cast<std::size_t>(rules_.cells_wide);
     const auto step = rules_.ramp_down_step;
     // Row buffers are immutable inputs; each partition stages only its own changed rows.
     std::vector<std::size_t> copied(tick_partition_count);
-    // Disjoint row flags share one allocation per grid, including empty partition bands.
-    std::vector<std::uint8_t> value_staged(players_.size() * rules_.cells_tall);
-    std::vector<std::uint8_t> hold_staged(players_.size() * rules_.cells_tall);
+    // The staged rows of every grid, empty where a row does not change; disjoint slots share one allocation per grid.
+    std::vector<ValueRow> staged_values(players_.size() * rules_.cells_tall);
+    std::vector<HoldRow> staged_holds(players_.size() * rules_.cells_tall);
     const auto applied = executor.execute_phase("fog-cells", tick_partition_count, [&](const std::size_t partition) {
         const auto band = partition_range(partition, rules_.cells_tall);
         const auto in_band = [&](const Span& span) {
             return static_cast<std::size_t>(span.row) >= band.begin && static_cast<std::size_t>(span.row) < band.end;
         };
         const auto write_value = [&](const std::size_t player, const std::size_t row, const std::size_t column, const std::uint8_t value) {
-            if ((*values[player][row])[column] == value) return;
-            auto& staged = value_staged[player * rules_.cells_tall + row];
-            if (staged == 0U) {
-                values[player][row] = std::make_shared<std::vector<std::uint8_t>>(*values[player][row]);
+            auto& staged = staged_values[player * rules_.cells_tall + row];
+            if (!staged) {
+                if ((*values_[player][row])[column] == value) return;
+                staged = std::make_shared<std::vector<std::uint8_t>>(*values_[player][row]);
                 copied[partition] += wide * sizeof(std::uint8_t);
-                staged = 1U;
             }
-            (*values[player][row])[column] = value;
+            (*staged)[column] = value;
         };
         const auto write_hold = [&](const std::size_t player, const std::size_t row, const std::size_t column, const bool add) {
-            auto& staged = hold_staged[player * rules_.cells_tall + row];
-            if (staged == 0U) {
-                holds[player][row] = std::make_shared<std::vector<std::uint32_t>>(*holds[player][row]);
+            auto& staged = staged_holds[player * rules_.cells_tall + row];
+            if (!staged) {
+                staged = std::make_shared<std::vector<std::uint32_t>>(*holds_[player][row]);
                 copied[partition] += wide * sizeof(std::uint32_t);
-                staged = 1U;
             }
-            auto& hold = (*holds[player][row])[column];
+            auto& hold = (*staged)[column];
             if (add) ++hold; else --hold;
         };
         // Keep service, releases, marks and flashes in their original order (V-11, V-15, V-19).
         for (std::size_t player = 0; player < players_.size(); ++player) {
             if (!serviced[player]) continue;
             for (auto row = band.begin; row < band.end; ++row) {
+                // The service runs first, one column after the other: a cell it reads still has its value from before the tick.
+                const auto& old_values = *values_[player][row];
+                const auto& old_holds = *holds_[player][row];
                 for (std::size_t column = 0; column < wide; ++column) {
-                    const auto value = (*values[player][row])[column];
-                    const auto held = (*holds[player][row])[column];
+                    const auto value = old_values[column];
+                    const auto held = old_holds[column];
                     write_value(player, row, column, held != 0U ? held_value : value > first_ramp_value ? first_ramp_value
                         : value > step ? static_cast<std::uint8_t>(value - step) : 0U);
                 }
@@ -474,10 +474,33 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
     copied_grid_bytes_ = 0;
     for (const auto bytes : copied) copied_grid_bytes_ += bytes;
     for (auto& cached : flat_values_) cached.reset();
-    values_ = std::move(values);
-    holds_ = std::move(holds);
+    for (std::size_t player = 0; player < players_.size(); ++player) {
+        for (std::size_t row = 0; row < rules_.cells_tall; ++row) {
+            const auto slot = player * rules_.cells_tall + row;
+            if (staged_values[slot]) values_[player][row] = std::move(staged_values[slot]);
+            if (staged_holds[slot]) holds_[player][row] = std::move(staged_holds[slot]);
+        }
+    }
     players_ = std::move(marking);
     return core::Result<void>::success();
+}
+
+FogCells& FogCells::operator=(const FogCells& from) {
+    if (this == &from) return *this;
+    FogCellState::operator=(from);
+    // Both grids of a running session share nearly every row: only the pointers that differ are written, so the shared
+    // rows' reference counts are not touched.
+    const auto take = [](auto& mine, const auto& theirs) {
+        mine.resize(theirs.size());
+        for (std::size_t player = 0; player < theirs.size(); ++player) {
+            mine[player].resize(theirs[player].size());
+            for (std::size_t row = 0; row < theirs[player].size(); ++row)
+                if (mine[player][row] != theirs[player][row]) mine[player][row] = theirs[player][row];
+        }
+    };
+    take(values_, from.values_);
+    take(holds_, from.holds_);
+    return *this;
 }
 
 void FogCells::set_teams(const std::span<const Player> teams) noexcept {

@@ -214,15 +214,20 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
 }
 
 // FH-22 EvaluatePerception: the equations the freestore evaluates.
-core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& context, const ValueList& arguments) {
+core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& context, const ValueList& arguments, bool evaluator) {
     if (arguments.size() < 2 || as_text(arguments[0]) == nullptr) return fail("EvaluatePerception expects a name and a player");
     const Handle* player = as_handle(arguments[1], handle_player);
     if (player == nullptr) return fail("EvaluatePerception: parameter 2 is not a player");
     // A galactic player's starting free-store units reach the added hook before its AI is initialized: no value then, which the
     // stock free-store helpers read as 'no destination'. Only a galactic engine arms this window, and only for the player's own
     // free-store instance: tactical calls, plans and other scripts never see it.
-    if (host.engine != nullptr && host.engine->startup_perception_pending(static_cast<tactical::PlayerId>(player->id), context.instance()))
-        return none();
+    // An evaluator asks for any player: no value while that player's AI has not initialized (the stock evaluators count it as 0).
+    // Its instance id is a module rank that can equal a player id, so the free-store window is not its question.
+    if (host.engine != nullptr) {
+        const auto asked = static_cast<tactical::PlayerId>(player->id);
+        if (evaluator ? host.engine->ai_pending(asked) : host.engine->startup_perception_pending(asked, context.instance()))
+            return none();
+    }
     if (host.world_reads != nullptr) {
         // GOL-22: an evaluator a world script reached asks back; a failed evaluation is its script error, never 0.
         const Handle* object = arguments.size() > 2 ? as_handle(arguments[2], handle_game_object) : nullptr;
@@ -390,7 +395,7 @@ core::Result<ValueList> first_object_of_type(Host& host, BindingContext& context
 }
 
 void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists,
-    bool tactical_world_queries) {
+    bool tactical_world_queries, bool evaluator) {
     const auto add = [&](std::string_view name, Binding binding) {
         // Dynamic manager/parent queries still depend on a completed barrier.
         // Fail before entering their transitive world/snapshot readers in a turn.
@@ -473,14 +478,22 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return none();
     });
     // TL-S3: the original takes exactly (player, flag, object or nil, reset Boolean) and reads the battle's own AI flag store,
-    // never the galactic story state. No battle plot sets a flag here, so the answer is false, reported with a note.
-    add("Check_Story_Flag", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    // never the galactic story state. A story battle's plot sets those flags (its TRIGGER_AI rewards, WST-49), and `reset` clears
+    // the one it reads. A battle without a plot has none, so the answer is false, reported with a note.
+    add("Check_Story_Flag", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 4) return script_error_exit(context, "Check_AI_Story_Flag -- invalid number of parameters.  Expected between 4, got " + std::to_string(arguments.size()) + ".");
         if (as_handle(arguments[0], handle_player) == nullptr) return script_error_exit(context, "Check_AI_Story_Flag -- invalid type for parameter 1.  Expected player");
         if (as_text(arguments[1]) == nullptr) return script_error_exit(context, "Check_AI_Story_Flag -- invalid type for parameter 2.  Expected string");
         if (!std::holds_alternative<std::monostate>(arguments[2].data) && as_handle(arguments[2], handle_game_object) == nullptr)
             return script_error_exit(context, "Check_AI_Story_Flag -- target is not a game object; unable to check story flag.");
         if (!std::holds_alternative<bool>(arguments[3].data)) return script_error_exit(context, "Check_AI_Story_Flag -- invalid type for parameter 4; expected boolean.");
+        if (host->story_plots && host->story_plots->flag) {
+            // A flag set for a planet is keyed by a galactic object, which no object of the battle is.
+            const bool set = std::holds_alternative<std::monostate>(arguments[2].data)
+                && check_story_flag(context, *host->story_plots, static_cast<sim::galactic::story::Player>(as_handle(arguments[0], handle_player)->id),
+                    *as_text(arguments[1]), std::get<bool>(arguments[3].data));
+            return one(boolean(set));
+        }
         context.report(authoritative::codes::unsupported_api, "Check_Story_Flag(" + *as_text(arguments[1]) + ") answers false: this battle hosts no story plot to set it");
         return one(boolean(false));
     });
@@ -516,16 +529,15 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return none();
     });
     if (auto added = authoritative::register_string_compare(scripts); !added) errors.push_back(added.error());
+    // L-51: the active mode's name. The galactic AI host shares these globals and has no battle.
     add("Get_Game_Mode", [host](BindingContext&, const ValueList&) {
+        if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") return one(Value::text("Galactic"));
         const auto domain = host->world != nullptr ? host->world->domain() : tactical::BattleDomain::space;
         return one(Value::text(domain == tactical::BattleDomain::land ? "Land" : "Space"));
     });
-    // L-51: a tactical battle is a campaign game only when it has a galactic parent.
-    const auto add_tactical = [&](std::string_view name, Binding binding) {
-        if (tactical_world_queries) add(name, std::move(binding));
-    };
-    add_tactical("Is_Campaign_Game", [host](BindingContext&, const ValueList&) {
-        return one(boolean(host->setup.perception.campaign_game));
+    // L-51: the galactic mode is always a campaign game; a tactical battle is one only when it has a galactic parent.
+    add("Is_Campaign_Game", [host, galactic = !tactical_world_queries](BindingContext&, const ValueList&) {
+        return one(boolean(galactic || host->setup.perception.campaign_game));
     });
     // A player filter reads raw fog, which only the completed view holds: in an object turn the thread suspends and the
     // search runs in the turn's serial round, like EvaluatePerception (SOS-48).
@@ -552,8 +564,8 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (name == nullptr) return script_error_exit(context, "FindPlanet -- Parameter 1 is not a valid string");
         return first_object_of_type(*host, context, *name);
     });
-    add("EvaluatePerception", [host](BindingContext& context, const ValueList& arguments) {
-        return evaluate_perception(*host, context, arguments);
+    add("EvaluatePerception", [host, evaluator](BindingContext& context, const ValueList& arguments) {
+        return evaluate_perception(*host, context, arguments, evaluator);
     });
     // WGA-80/81: preserve skirmish bindings when no real parent was supplied.
     if (tactical_world_queries || host->setup.evaluate_in_galactic_context) {
@@ -596,8 +608,14 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return one(handle(handle_game_object, identity.value()));
     });
     add("Script.Debug_Should_Issue_Event_Alert", [](BindingContext&, const ValueList&) { return one(boolean(false)); });
-    // Debug output only (PGDebug): no effect on the game.
-    for (const char* name : {"_OuputDebug", "_ScriptMessage", "_CustomScriptMessage", "_MessagePopup", "DumpCallStack"}) add(name, noop());
+    // Debug output only (PGDebug): no effect on the game. The message of a script that ends itself with the library's
+    // ScriptError is reported once (GOL-20).
+    auto error_sinks = authoritative::script_error_sinks();
+    add("_OuputDebug", noop());
+    add("_ScriptMessage", std::move(error_sinks.script_message));
+    add("_CustomScriptMessage", noop());
+    add("_MessagePopup", noop());
+    add("DumpCallStack", std::move(error_sinks.dump_call_stack));
     add("FogOfWar.Reveal_All", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         // V-20: tactical only, at least one argument, a player, and no returned value.
         if (!host->view) return fail("FogOfWar.Reveal_All: command only valid in a tactical game");
@@ -687,6 +705,14 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 return none();
             }); !added)
         errors.push_back(added.error());
+    // WLEN-13: Force_Weather() puts the land battle's weather on its next pattern at once. A space battle has no weather.
+    add("Force_Weather", [host, fog_issuer](BindingContext& context, const ValueList&) -> core::Result<ValueList> {
+        if (host->setup.domain != tactical::BattleDomain::land) return none();
+        const auto issuer = fog_issuer(context, std::nullopt);
+        if (!issuer) return fail("Force_Weather: tactical game has no command issuer");
+        context.issue_command(std::string(verb_force_weather), {number(LuaNumber(static_cast<std::int64_t>(*issuer)))});
+        return none();
+    });
     // Cancel_Fast_Forward(): ends the player's fast-forward of a cinematic; the battle has no cinematic fast-forward, so there
     // is nothing to end.
     add("Cancel_Fast_Forward", [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); });
@@ -857,7 +883,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         };
     };
     const auto object = [&](std::string_view name, Binding binding) {
-        if (name == "Fire_Special_Weapon" || name == "Get_Build_Pad_Contents" || name == "Can_Move" || name == "Build")
+        if (name == "Fire_Special_Weapon" || name == "Can_Move" || name == "Build")
             binding = guard_dynamic_read(name, std::move(binding));
         // Lookups inside the call see the caller's own staged creations.
         binding = [call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
@@ -1058,8 +1084,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
-    // MAT-23: Set_Importance(number) ranks the object for the original's presentation and AI. This host keeps no such rank,
-    // so a well-formed call changes nothing; without the name the calling thread of a mod's menu script would end here.
+    // MAT-23: Set_Importance(number) sets a rank for which no reader was found in the original, so a well-formed call changes nothing here;
+    // without the name the calling thread of a mod's menu script would end here.
     // L-61 (debug build): the count is checked first, a dead object then answers nothing, and only then is the type checked.
     object("Set_Importance", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const std::size_t count = arguments.size() - 1;
@@ -1222,7 +1248,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (unit == nullptr) return none();
         if (arguments.size() < 2) return script_error_exit(context, "Hide: Missing required boolean parameter.");
         if (!std::holds_alternative<bool>(arguments[1].data)) return script_error_exit(context, "Hide: Expected bool parameter.");
-        context.issue_command(std::string(verb_hide_sound), {arguments[0], arguments[1]});
+        // The sounds know the battle's own ID, not the reference a script holds for a unit it created (SSU-12).
+        context.issue_command(std::string(verb_hide_sound), {handle(handle_game_object, unit->id), arguments[1]});
         context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
@@ -1494,10 +1521,71 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         context.report(authoritative::codes::unsupported_api, "Should_Switch_Weapons returned false: armour tests are not modelled");
         return one(boolean(false));
     });
-    // FH-26: no M2 unit has a garrison (m2-skirmish.md, Q1 notes).
-    object("Get_Garrisoned_Units", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        if (live_object(*host, arguments[0]) == nullptr) return none();
-        return one(Value{std::vector<Value>{}});
+    // FH-26: the squads inside a land garrison host, the last boarded first (LC-98); empty for everything else.
+    const auto garrisoned_units = [](const Host& scripts_host, const ViewUnit& unit) {
+        std::vector<const ViewUnit*> rows;
+        if (scripts_host.world == nullptr || scripts_host.setup.domain != tactical::BattleDomain::land) return rows;
+        const auto holder = scripts_host.world->land_garrison_host(unit.id);
+        for (const auto& passenger : scripts_host.view->passengers)
+            if (passenger.garrisoned && passenger.carrier == holder) rows.push_back(&passenger);
+        std::sort(rows.begin(), rows.end(), [](const ViewUnit* left, const ViewUnit* right) {
+            return left->carried_order > right->carried_order; });
+        return rows;
+    };
+    object("Get_Garrisoned_Units", [host, garrisoned_units](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        std::vector<Value> squads;
+        for (const ViewUnit* row : garrisoned_units(*host, *unit)) squads.push_back(handle(handle_game_object, row->id));
+        return one(Value{std::move(squads)});
+    });
+    // FH-26a: Can_Garrison(host) is the strict query, not the order's admission (LR8-18).
+    object("Can_Garrison", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const ViewUnit* target = arguments.size() >= 2 ? destination_object(*host, arguments[1]) : nullptr;
+        return one(boolean(target != nullptr && can_garrison(*host, *unit, *target)));
+    });
+    // LR8-27: whether the host type has any garrison bones; no question about its occupants or a target.
+    object("Can_Garrison_Fire", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const auto holder = host->world != nullptr ? host->world->land_garrison_host(unit->id) : sim::invalid_entity_id;
+        const ViewUnit* physical = holder != sim::invalid_entity_id ? host->view->find(holder) : nullptr;
+        const auto* rule = physical != nullptr ? host->world->land_garrison_rule(physical->type) : nullptr;
+        return one(boolean(rule != nullptr && !rule->bones.empty()));
+    });
+    // FH-26b: Garrison(host) issues the ordinary approach. It asks for a current ally, a host and matching categories, not
+    // for a free slot (LR8-19: that is Can_Garrison's question, and the entry service's when the squad arrives).
+    object("Garrison", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const ViewUnit* target = arguments.size() >= 2 ? destination_object(*host, arguments[1]) : nullptr;
+        if (target == nullptr) return fail("Garrison: the host is not a live object");
+        if (unit->carrier != 0 || !host->allied(unit->owner, target->owner)) return none();
+        const auto holder = garrison_holder(*host, *unit, *target);
+        if (holder == sim::invalid_entity_id) return none();
+        context.issue_command(std::string(verb_garrison_enter), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))),
+            handle(handle_game_object, unit->id), handle(handle_game_object, holder)});
+        new_orders(context, *unit);
+        return none();
+    });
+    // FH-26c, LR8-24: both request the ordinary exit; the unload button's space check is not theirs.
+    object("Leave_Garrison", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr || !unit->garrisoned) return none();
+        context.issue_command(std::string(verb_garrison_leave), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))),
+            handle(handle_game_object, unit->carrier), handle(handle_game_object, unit->id)});
+        return none();
+    });
+    object("Eject_Garrison", [host, garrisoned_units](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const auto rows = garrisoned_units(*host, *unit);
+        if (rows.empty()) return none();
+        context.issue_command(std::string(verb_garrison_leave), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))),
+            handle(handle_game_object, rows.front()->carrier), boolean(true)});
+        return none();
     });
     // Orders (FH-40): the next tick's replay commands.
     const auto move_like = [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
@@ -1626,7 +1714,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             if (unit == nullptr) return none();
             if (arguments.size() < 2 || as_text(arguments[1]) == nullptr) return fail(name + " expects an ability name");
             const std::string ability = upper(*as_text(arguments[1]));
-            const auto kind = script_ability_kind(*host, ability);
+            const auto kind = unit_ability_kind(*host, *unit, ability);
             if (kind == tactical::AbilityKind::none) {
                 const bool has = authored_ability(*host, *unit, ability);
                 if (has && field != 0) {
@@ -1659,7 +1747,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return one(boolean(true));
     });
     // Diversions and weather are not simulated in M2 (fidelity list): nothing is in a field.
-    for (const char* name : {"Is_On_Diversion", "Is_In_Asteroid_Field", "Is_In_Ion_Storm", "Is_In_Nebula", "Can_Garrison"}) {
+    for (const char* name : {"Is_On_Diversion", "Is_In_Asteroid_Field", "Is_In_Ion_Storm", "Is_In_Nebula"}) {
         object(name, [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
             if (live_object(*host, arguments[0]) == nullptr) return none();
             return one(boolean(false));
@@ -1735,7 +1823,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 if (passenger.company == 0) carried[passenger.carrier].push_back(&passenger);
             for (auto& entry : carried)
                 std::sort(entry.second.begin(), entry.second.end(), [](const ViewUnit* left, const ViewUnit* right) {
-                    return left->carried_order > right->carried_order; });
+                    // FH-26: a garrisoned squad and its members are numbered apart, so equal numbers fall back to the id.
+                    return left->carried_order != right->carried_order ? left->carried_order > right->carried_order : left->id < right->id; });
             // L-33 project policy: stable entity order over the immutable completed world view, battle objects and carried
             // objects together (L-32a: a carried object is collected on its own where it is held). FC-58/UFS-27 names its
             // post-movement sampling seam.
@@ -1886,7 +1975,15 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         issue_tsw_request(context, *unit, tactical::TswStage::start_power_up);
         return one(boolean(true));
     });
-    object("Get_Build_Pad_Contents", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    // WBP-42. The pads are completed-world state: in an object script's turn the thread suspends and the read runs in the
+    // turn's serial round, like EvaluatePerception (SOS-48); a call that cannot be suspended keeps the tripwire.
+    object("Get_Build_Pad_Contents", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (host->in_object_turn && !host->object_turn_serial_round) {
+            if (!context.serial_continuation_eligible())
+                return fail_turn_read("object turn dynamic-read tripwire: Get_Build_Pad_Contents (not at a suspendable call)");
+            context.request_serial();
+            return none();
+        }
         const auto* unit = live_object(*host, arguments[0]);
         if (unit == nullptr || host->world == nullptr) return none();
         const auto pad = host->world->pads().find(unit->id);
@@ -1961,9 +2058,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return one(handle(handle_game_object, unit->squadron));
     });
     // Type.Get_Combat_Rating is the type method below, not this object namesake.
-    for (const char* name : {"Garrison", "Leave_Garrison", "Get_Combat_Rating"}) {
-        object(name, missing(std::string("GameObject.") + name));
-    }
+    object("Get_Combat_Rating", missing("GameObject.Get_Combat_Rating"));
 
     // TL-24: player.Make_Ally(other) / Make_Enemy(other) take exactly one player (script errors otherwise) and set this player's
     // stance toward the other; the next tick's stance order, issued by a commandable player.
@@ -1988,6 +2083,14 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     player("Get_ID", [](BindingContext&, const ValueList& arguments) {
         return one(number(LuaNumber(static_cast<std::int64_t>(std::get<Handle>(arguments[0].data).id))));
     });
+    // GOL-15: the data Lua TestValid calls it before a script uses the player it looked up. A player of the battle is valid, and
+    // so is a campaign player that holds no side in it (SSU-11).
+    player("Is_Valid", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto id = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
+        const auto& campaign = host->setup.campaign_players;
+        return one(boolean(host->players.contains(id)
+            || std::any_of(campaign.begin(), campaign.end(), [&](const auto& entry) { return entry.second == id; })));
+    });
     // RGC-126: the stored player name is a string, including when it is empty.
     player("Get_Name", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const auto found = host->players.find(static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id));
@@ -1997,7 +2100,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     player("Get_Faction_Name", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const auto found = host->players.find(static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id));
         if (found == host->players.end()) return none();
-        return one(Value::text(found->second->faction));
+        return one(Value::text(upper(found->second->faction))); // GA-10
     });
     // RGC-210: Player.Get_Team answers the player's team number, or -1 for a player the match does not know
     // (debug build: the player wrapper returns the player's team, and -1 without a player). Allies share it (Is_Ally).
@@ -2072,8 +2175,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     player("Get_Tech_Level", [host](BindingContext&, const ValueList& arguments) {
         const auto id = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
         if (host->in_object_turn) {
-            // SOS-T1: the tick-start level. Build queues complete later in the frame (FS-17), so it is the live value
-            // unless a tech source was lost earlier in the same object pass. Unverified until a frame row (legacy #9571).
+            // SOS-T1, FD-87: the tick-start level. Build queues complete later in the frame, so it is the live value unless a
+            // tech source was lost earlier in the same object pass (unverified).
             const ViewPlayer* row = nullptr;
             for (const auto& player : host->view->players) if (player.id == id) row = &player;
             return one(number(LuaNumber(static_cast<std::int64_t>(row != nullptr ? row->turn_tech_level : 0U))));
@@ -2117,6 +2220,22 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const auto* found = host->type(std::get<Handle>(arguments[0].data).id);
         return found == nullptr ? none() : one(number(LuaNumber(static_cast<std::int64_t>(found->base_level))));
     });
+    type("Get_Tech_Level", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        // GA-20: the authored Tech_Level (0 without the tag), signed as the galactic hosts answer it; no parameter is checked.
+        // A battle's setup holds the level of every registered type: a projectile or a map prop has no AiType row.
+        const auto id = std::get<Handle>(arguments[0].data).id;
+        if (const auto& levels = host->setup.content.catalog_tech_levels) {
+            const auto level = std::lower_bound(levels->begin(), levels->end(), id,
+                [](const auto& entry, const tactical::TypeId wanted) { return entry.first < wanted; });
+            if (level != levels->end() && level->first == id) return one(number(LuaNumber(static_cast<std::int64_t>(level->second))));
+        }
+        // A host without that table (the galactic AI) answers from its rows. A type it holds no level for is a named script
+        // error, never a guessed 0; the row of a ground type in a land battle says 0 without having read the tag.
+        const auto* found = host->type(id);
+        if (found == nullptr || host->setup.domain == tactical::BattleDomain::land)
+            return fail("Type.Get_Tech_Level: tech level metadata unavailable");
+        return one(number(LuaNumber(static_cast<std::int64_t>(static_cast<std::int32_t>(found->tech_level)))));
+    });
     type("Get_Build_Cost", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);
         if (found == nullptr) return none();
@@ -2150,7 +2269,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 if (campaign == id) { faction = &name; break; }
         if (faction == nullptr) return one(Value{false});
         const auto& list = *found->affiliations;
-        return one(Value{std::find(list.begin(), list.end(), *faction) != list.end()});
+        return one(Value{std::find(list.begin(), list.end(), upper(*faction)) != list.end()});
     });
     type("Get_Max_Range", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);

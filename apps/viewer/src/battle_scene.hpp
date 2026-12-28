@@ -60,6 +60,7 @@ public:
         // whenever the attack clip is not posed), unlike a death or S-foil clip that replaces it.
         bool clip_over_idle{};
         bool land_motion{};
+        std::vector<std::pair<std::string, std::uint32_t>> duel_clips{};
         // #81: a death clone (counted apart from the session's units), with
         // or without a clip.
         bool death_clone{};
@@ -98,12 +99,17 @@ public:
         bool blast_charging{};
         bool blast_charged{};
         std::optional<double> construction_hull{};
+        // WBS-03: the alternate the type's damage stages pick at this health (land buildings and empty pads).
+        std::optional<std::uint32_t> damage_alternate{};
         // Reusable launch slots bind to the simulation unit currently occupying them.
         sim::EntityId entity{};
         struct TurretPose { sim::math::Fixed yaw{}, pitch{}; bool xy_only{}, barrel{}; };
         std::optional<TurretPose> turret{};
         struct HardpointTurretPose { std::uint32_t hardpoint{}; TurretPose angles{}; };
         std::vector<HardpointTurretPose> hardpoint_turrets{};
+        // The slot is posed for what follows it, but instances() leaves its pieces out: the caller lists them itself once
+        // the frame's camera is final.
+        bool pieces_later{};
     };
 
     struct LiveClipPose final {
@@ -115,8 +121,13 @@ public:
         std::optional<std::size_t> outgoing_land_type{};
         animation::ClipPosition outgoing_position{};
         float land_blend{};
+        // UA-15: the firing clip played as a layer over the land clip above, blend included.
+        std::optional<std::size_t> land_layer{};
+        animation::ClipPosition layer_position{};
         // BP-78: an attack clip that also runs the model's proxies on the bones it shows.
         bool effects{};
+        // UA-05: clip_types::power_down or power_up of an object that needs base power, instead of the clips above.
+        std::optional<std::size_t> power_type{};
         // Borrowed from the active infantry clone until the joined clip pass returns.
         std::span<const animation::BonePose> last_stance{};
     };
@@ -217,17 +228,29 @@ public:
                          std::vector<sim::RenderInstance>& output) = 0;
     [[nodiscard]] virtual const std::string& failure() const noexcept = 0;
     [[nodiscard]] virtual std::size_t fog_model_pieces(sim::EntityId entity) const noexcept = 0;
+    // Report only: the damage stage the copy in the fog shows; empty when none of its pieces belongs to one.
+    [[nodiscard]] virtual std::optional<std::uint32_t> fog_model_alternate(sim::EntityId) const noexcept { return {}; }
+    // FW-30: the neutral colour the copy was given, or nothing for a copy that keeps the colour it had.
+    [[nodiscard]] virtual std::optional<std::array<float, 3>> fog_model_neutral_colour(sim::EntityId) const noexcept { return {}; }
     [[nodiscard]] virtual const std::vector<sim::RenderInstance>& instances() const noexcept = 0;
     [[nodiscard]] virtual const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept = 0;
     // WBP-55: points a capture point's ship at its faction's idle or transition clip and returns the looping position
     // to pose it at; none for a ship without such clips. A variant the model does not have leaves the current clip.
     [[nodiscard]] virtual std::optional<animation::ClipPosition> capture_point_clip(std::size_t, bool /*transition*/,
         std::string_view /*faction*/, std::uint32_t /*pick*/, double /*tick*/) { return std::nullopt; }
+    // UA-05: the ship's power-down or power-up clip (clip_types); null for a ship without base-power clips.
+    [[nodiscard]] virtual const animation::Player* base_power_clip(std::size_t, std::size_t) const noexcept { return nullptr; }
     // Report only: a capture point ship's clip length and the bones its last pose shows.
     [[nodiscard]] virtual std::string capture_point_state(std::size_t) const { return {}; }
+    // The second number is a clip type, or a clip_variant() of one (live/land_attack_clips.hpp).
     [[nodiscard]] virtual const animation::Player* land_clip(std::size_t, std::size_t) const noexcept { return nullptr; }
+    // UA-16: how many ATTACK clips the ship's model bound, and UA-15: whether its type plays them as a layer.
+    [[nodiscard]] virtual std::size_t land_attack_clips(std::size_t) const noexcept { return 0; }
+    [[nodiscard]] virtual bool land_attack_layered(std::size_t) const noexcept { return false; }
     // The lowercase .ala stem of a bound land clip (the key of AnimationSFXMaps.txt).
     [[nodiscard]] virtual const std::string* land_clip_stem(std::size_t, std::size_t) const noexcept { return nullptr; }
+    // WBS-03: the highest alternate the ship's model has any part for; empty when it has none or is not composed.
+    [[nodiscard]] virtual std::optional<std::uint32_t> live_highest_alternate(std::size_t) const noexcept { return {}; }
     // Both are standing loops. Never manufacture a shot, stride or death to fill a missing idle.
     [[nodiscard]] std::optional<std::size_t> land_stance(const std::size_t ship) const noexcept {
         for (const auto type : {animation::clip_types::idle, animation::clip_types::attack_idle})
@@ -254,19 +277,21 @@ public:
     [[nodiscard]] virtual bool pose_live_turrets(GodotRenderer& renderer, std::span<const LivePose> poses,
         std::span<const LiveClipPose> clips, const particles::StepExecutor* workers = nullptr) = 0;
     virtual void pose_pending_units(GodotRenderer& renderer, const particles::StepExecutor* workers = nullptr) = 0;
+    // Poses the ships of this frame's list whose idle pose was left behind while they were hidden. Call it with the
+    // complete list, before pose_live().
+    virtual void pose_shown_units(GodotRenderer&, std::span<const LivePose>, const particles::StepExecutor* = nullptr) {}
     virtual void prepare_fog_model_capture() = 0;
     [[nodiscard]] virtual bool remember_fog_model(GodotRenderer& renderer, sim::EntityId entity, std::size_t ship,
         std::span<const animation::BonePose> neutral_pose = {},
         std::optional<std::array<float, 3>> neutral_colour = {},
-        // FW-25: first knowledge uses the immutable composed start placement,
-        // including intact art, before the object has ever been submitted.
-        bool initial = false) = 0;
+        // FW-25: first knowledge uses the immutable composed start placement with
+        // the art of this damage stage, before the object has ever been submitted.
+        std::optional<std::uint32_t> initial_stage = {}) = 0;
     virtual void restore_live_ship(GodotRenderer& renderer, std::size_t ship) = 0;
     virtual void retire_live_ship(GodotRenderer& renderer, std::size_t ship, bool reusable = false) = 0;
     virtual void set_live_opacity(GodotRenderer& renderer, std::size_t ship, float opacity) = 0;
     virtual void set_live_colour(GodotRenderer& renderer, std::size_t ship,
         const std::optional<std::array<std::uint8_t, 3>>& colour) = 0;
-    virtual void set_shield_time(GodotRenderer& renderer, float seconds) = 0;
     virtual void trace_frames(bool enabled) noexcept = 0;
 };
 

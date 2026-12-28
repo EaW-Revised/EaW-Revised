@@ -2,6 +2,7 @@
 #include "galactic_support.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/galactic/story_engine.hpp"
@@ -25,6 +26,7 @@ namespace st = eawr::sim::galactic::story;
 namespace gc = eawr::sim::galactic;
 namespace auth = eawr::script::authoritative;
 namespace cpn = eawr::campaign;
+namespace cp = eawr::checkpoint;
 using eawr::testing::take;
 using galactic_test::expect;
 
@@ -260,6 +262,134 @@ void scoring_reset_applied(const std::filesystem::path& root) {
     expect(applied == std::vector<std::string>{"SET_TECH_LEVEL|1|Alpha"},
         "the reset on the resident scoring instance runs once and its story effect is applied through the session's commit");
 }
+
+// #7075, #12096 (WGEP-132, WGP-104): the live scoring script hears of a begun, a cancelled and a finished production entry and of a
+// planet's change of hands, once each, in the order the galaxy committed them, in the story service after the step. A save taken while calls wait
+// brings them back once.
+std::string scoring_galaxy_events(const std::size_t workers, const std::filesystem::path& root) {
+    const auto whole = [](std::int64_t n) { return take(eawr::sim::math::Fixed::from_integer(n)); };
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    auto setup = gc::synthetic_galaxy(shape); // planets 1 and 3 are player 1's
+    setup.player_economy = gc::PlayerEconomySetup{{{1, whole(1000), whole(10000), 2, 5}, {2, whole(1000), whole(10000), 2, 5}}};
+    setup.rules.fiscal_cycle_frames = 100000; setup.rules.maximum_fleet_movement_distance = whole(10000);
+    setup.fiscal = gc::FiscalSetup{whole(2500), {{1, true, whole(1)}, {2, true, whole(1)}}, {}};
+    setup.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}, {1001, false, true, false}, {1002, false, true, false}}, {}};
+    setup.production = gc::ProductionSetup{5, {{1, true, false, true, whole(50), whole(0), {}, {}, {}, {}},
+        {2, true, false, true, whole(50), whole(0), {}, {}, {}, {}}}, {}};
+    for (const auto& planet : setup.planets) {
+        setup.fiscal->planets.push_back({planet.id, whole(10)});
+        gc::PlanetProduction row;
+        row.planet = planet.id; row.target_owner = row.starbase_owner = row.ground_occupier = planet.owner;
+        row.space_level = 1; row.maximum_space_level = 5; row.ground_slots = row.space_slots = 3; row.maximum_ground_forces = 10;
+        row.enabled = row.surface_accessible = true;
+        gc::ProductionOffer offer;
+        offer.type = 1000; offer.price = offer.authored_price = whole(100); offer.seconds = whole(1000); offer.tech = 2;
+        offer.population = whole(1); offer.affiliated = offer.direct_build_allowed = true;
+        row.offers.push_back(offer);
+        offer.type = 1004; offer.seconds = whole(1);
+        row.offers.push_back(offer);
+        setup.production->planets.push_back(std::move(row));
+    }
+
+    const auto folder = root / ("scoring-events-" + std::to_string(workers));
+    std::filesystem::remove_all(folder);
+    write(folder / "loose" / "xml" / "gameconstants.xml",
+        "<GameConstants><Game_Scoring_Script_Name>MyScoring</Game_Scoring_Script_Name></GameConstants>");
+    write(folder / "loose" / "scripts" / "miscellaneous" / "MyScoring.lua",
+        "Log = ''\n"
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n"
+        "function Note(kind, planet, rest) Log = Log .. kind .. ' ' .. planet.Get_Type().Get_Name() .. ' ' .. rest .. ';' end\n"
+        "function Galactic_Production_Begin_Event(planet, type) Note('begin', planet, type.Get_Name()) end\n"
+        "function Galactic_Production_Canceled_Event(planet, type) Note('cancel', planet, type.Get_Name()) end\n"
+        "function Galactic_Production_End_Event(planet, object) Note('end', planet, object.Get_Type().Get_Name() .. ' ' .. "
+        "object.Get_Owner().Get_Faction_Name() .. ' ' .. planet.Get_Owner().Get_Faction_Name()) end\n"
+        "function Galactic_Planet_Faction_Change(planet, new, old) Note('change', planet, old.Get_Faction_Name() .. '>' .. new.Get_Faction_Name()) end\n");
+    eawr::vfs::MountSpec mount; mount.layer_id = "scoring-events-" + std::to_string(workers); mount.data_root = folder / "loose";
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    st::SubPlotDef plain; plain.name = "Plain.xml"; plain.owner = 1;
+    const std::vector<st::SubPlotDef> subs{plain};
+    const auto content = take(cpn::GalacticStoryScripts::load(files, subs));
+    st::Config config;
+    config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+    cpn::GalacticStoryPlayers players;
+    players.factions = {"Alpha", "Beta"};
+    players.players = {{1, "Alpha"}, {2, "Beta"}};
+    players.types = {{"PROBE_UNIT", 1000}, {"PROBE_QUICK", 1004}, {"WORLD_ONE", 71}, {"WORLD_THREE", 73}};
+    players.planet_types = {{1, {"WORLD_ONE", 71}}, {3, {"WORLD_THREE", 73}}};
+    players.campaign_name = "Test_Campaign";
+    auth::SessionConfig scheduler_config;
+    scheduler_config.seed = setup.seed; scheduler_config.galactic_clock = true; scheduler_config.tick_duration = {1, 30};
+    const auto published = take(gc::GalacticSession::create(setup)).snapshot();
+    const auto schedulers = [&](const std::shared_ptr<cpn::GalacticStoryLink>& link) {
+        return std::pair{take(auth::ScriptScheduler::create(scheduler_config, {})), take(cpn::create_galactic_story_scheduler(
+            *content, scheduler_config, false, players, [published] { return published; }, {}, link))};
+    };
+
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    auto [ai, story] = schedulers(link);
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(story, *content, notes, players.campaign_name));
+    expect(notes.empty(), "the scoring script starts");
+    auto game = take(cpn::GameSession::create(setup));
+    take(game.install_story(config, {{1, "plot.xml"}}, subs));
+    take(game.install_galactic_scripts(std::move(ai), std::move(story)));
+    game.galactic_scripts()->set_story_resident_instances({content->scoring_instance()});
+    game.bind_story_scripts(content);
+    take(game.connect_story_link(link));
+
+    const auto log = [&](cpn::GameSession& from) {
+        const auto value = take(from.galactic_scripts()->story_scheduler().read_global(content->scoring_instance(), "Log"));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        return text ? *text : std::string("no log");
+    };
+    const auto step = [&](cpn::GameSession& on) { take(on.step(executor)); };
+    std::uint64_t sequence{};
+    const auto order = [&](const gc::PlanetId planet, const gc::ProductionAction action, const gc::TypeId type = 1000) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence},
+            gc::ProductionCommand{planet, type, action, gc::ProductionDomain::ground, 0}}));
+    };
+    step(game);
+    order(1, gc::ProductionAction::buy);
+    order(3, gc::ProductionAction::buy);
+    order(1, gc::ProductionAction::cancel_index);
+    step(game);
+    expect(log(game).empty(), "the calls wait for the next story service");
+
+    const auto identities = cp::game_identities(setup);
+    const auto saved = take(cp::save_game_checkpoint(game, identities));
+    const auto fresh_link = std::make_shared<cpn::GalacticStoryLink>();
+    cp::GameLoadOptions load;
+    load.script_requirement = cpn::ScriptRequirement::none;
+    load.configure_session = [&](cpn::GameSession& fresh) {
+        auto installed = fresh.install_story(config, {{1, "plot.xml"}}, subs);
+        if (installed) fresh.bind_story_scripts(content);
+        return installed;
+    };
+    load.galactic_scripts = [&] { return eawr::core::Result<cp::GameLoadOptions::GalacticSchedulers>::success(schedulers(fresh_link)); };
+    load.configure_native_ai = [&](cpn::GameSession& fresh) {
+        fresh.galactic_scripts()->set_story_resident_instances({content->scoring_instance()});
+        return fresh.connect_story_link(fresh_link);
+    };
+    auto loaded = take(cp::load_game_checkpoint(saved, identities, load, executor));
+
+    const std::string built = "begin WORLD_ONE PROBE_UNIT;begin WORLD_THREE PROBE_UNIT;cancel WORLD_ONE PROBE_UNIT;";
+    for (int i = 0; i < 3; ++i) { step(game); step(loaded.session); }
+    expect(log(game) == built, "each begin and cancel is told once, in commit order, with its planet and type: " + log(game));
+    expect(log(loaded.session) == built, "calls that waited in the save run once after the load: " + log(loaded.session));
+    expect(loaded.session.state_sha256() == game.state_sha256(), "the loaded game equals the one that kept running");
+
+    take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::DebugSetPlanetOwner{3, 2}}));
+    for (int i = 0; i < 3; ++i) step(game);
+    expect(log(game) == built + "change WORLD_THREE ALPHA>BETA;", "a planet's change of hands names the new and the old owner: " + log(game));
+    // The script reads the galaxy it started with here, which never held the built object: the call itself says what it is.
+    order(1, gc::ProductionAction::buy, 1004);
+    for (int i = 0; i < 40; ++i) step(game);
+    expect(log(game) == built + "change WORLD_THREE ALPHA>BETA;begin WORLD_ONE PROBE_QUICK;end WORLD_ONE PROBE_QUICK ALPHA ALPHA;",
+        "a finished entry passes the created object: " + log(game));
+    return game.state_sha256() + log(game);
+}
 } // namespace
 
 int case_galactic_story_player_effects_tests(int argc, char** argv) {
@@ -268,6 +398,12 @@ int case_galactic_story_player_effects_tests(int argc, char** argv) {
         Outcome reference;
         bool first = true;
         scoring_reset_applied(root);
+        std::string told;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const auto result = scoring_galaxy_events(workers, root);
+            if (told.empty()) told = result;
+            expect(result == told, "the scoring script hears the same on " + std::to_string(workers) + " workers");
+        }
         comments_name_nothing(root);
         run(1, root, true);
         run(1, root, false, true);

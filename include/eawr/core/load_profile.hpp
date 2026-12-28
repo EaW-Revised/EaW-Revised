@@ -92,7 +92,9 @@ enum class Phase : std::size_t {
     surface_texture_planet,
     // Inside upload_verify: the kept textures' verification (submit to the verify pool, which may wait for admission, and
     // applying the finished verdicts) and the model's digest, taken on the calling thread.
-    upload_verify_texture, upload_verify_model, count
+    upload_verify_texture, upload_verify_model,
+    // The viewer's load-note output on the calling thread: one log line and one ledger record per note.
+    load_note_output, count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::count)> names{
     "vfs_mount_index", "xml_catalog", "unit_tables", "map_decode", "session_setup_first_frame",
@@ -117,18 +119,20 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "data_identity", "live_ai_validate", "model_projection", "script_type_scan", "texture_chain_environment",
     "texture_chain_particle", "texture_chain_placement", "texture_chain_water", "texture_chain_fallback",
     "surface_texture_base", "surface_texture_bindings", "surface_texture_planet", "upload_verify_texture",
-    "upload_verify_model"};
+    "upload_verify_model", "load_note_output"};
 // Work counters (scan steps, sizes) for the load-check report: added to, never read, by the load path.
 enum class Counter : std::size_t {
     bone_lookups, bone_scan_steps, unit_index_scans, unit_index_steps, projectile_index_scans, projectile_index_steps,
     priority_set_steps, definition_scan_steps, resolve_chain_layers, queue_initial, queue_final, sha_bytes, model_read_bytes, sha_reused_bytes,
-    texture_read_bytes, texture_files, facts_hits, facts_misses, facts_puts, facts_hints_skipped, file_hash_hits, file_hash_puts, map_decodes, map_list_read_bytes, count
+    texture_read_bytes, texture_files, facts_hits, facts_misses, facts_puts, facts_hints_skipped, file_hash_hits, file_hash_puts, map_decodes, map_list_read_bytes,
+    resolve_copies, // deep copies handed out by Catalog::resolve (resolve_shared makes none)
+    count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Counter::count)> counter_names{
     "bone_lookups", "bone_scan_steps", "unit_index_scans", "unit_index_steps", "projectile_index_scans",
     "projectile_index_steps", "priority_set_steps", "definition_scan_steps", "resolve_chain_layers", "queue_initial",
     "queue_final", "sha_bytes", "model_read_bytes", "sha_reused_bytes", "texture_read_bytes", "texture_files", "facts_hits", "facts_misses", "facts_puts",
-    "facts_hints_skipped", "file_hash_hits", "file_hash_puts", "map_decodes", "map_list_read_bytes"};
+    "facts_hints_skipped", "file_hash_hits", "file_hash_puts", "map_decodes", "map_list_read_bytes", "resolve_copies"};
 struct Cost final { double exclusive_ms{}, inclusive_ms{}; std::uint64_t calls{}; double max_ms{}; };
 // One mounted layer's share of the load: the loose-tree walk and MEG header parse of the mount, and the XML parsed
 // from it (registry files with their definitions, then the physical inventory pass).
@@ -268,7 +272,9 @@ inline void merge(Recording& into, const Recording& from) {
         auto& file = into.file(other.path);
         if (file.layer.empty()) file.layer = other.layer;
         file.read_ms += other.read_ms; file.parse_ms += other.parse_ms; file.merge_ms += other.merge_ms;
-        file.bytes += other.bytes; file.tags += other.tags; file.includes += other.includes; file.requests += other.requests;
+        // Facts of the file, set by every parse of it: a repeated include may have been parsed on both threads.
+        file.bytes = std::max(file.bytes, other.bytes); file.tags = std::max(file.tags, other.tags);
+        file.includes += other.includes; file.requests += other.requests;
     }
     for (const auto& other : from.models) {
         auto& model = into.model(other.path);
@@ -526,7 +532,9 @@ private:
 
 // Which XML pass of a layer a LayerScope adds to. The clock and the millisecond fields stay in this header: the
 // simulation boundary check reads src/data/xml.cpp, which only names the scope.
-enum class LayerKind { registry, inventory };
+// `registry_ahead` is work on a registry file before its merge (possibly on another thread): time only, because the
+// merge's own `registry` scope counts the file.
+enum class LayerKind { registry, registry_ahead, inventory };
 
 // Adds the time from construction to the end of the scope, one file and its bytes to the layer's XML cost (#5197).
 class LayerScope final {
@@ -542,6 +550,7 @@ public:
         layer_cost(layer_, [&](LayerCost& cost) {
             const double elapsed = since_ms(start_);
             if (kind_ == LayerKind::registry) { cost.xml_registry_ms += elapsed; ++cost.xml_registry_files; }
+            else if (kind_ == LayerKind::registry_ahead) cost.xml_registry_ms += elapsed;
             else { cost.xml_inventory_ms += elapsed; ++cost.xml_inventory_files; }
             cost.xml_bytes += bytes_;
         });

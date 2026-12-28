@@ -1,10 +1,13 @@
-"""Two native GNS/LockstepSession processes through a bounded WAN UDP shaper.
+"""Native GNS/LockstepSession processes through a bounded WAN UDP shaper.
 
-Each direction has independent seeded loss, propagation delay, a wire MTU and
+One host and one guest, or several with --guests. Every guest has its own proxy
+socket and uplink; everything the host sends leaves through one shared uplink.
+Each uplink has independent seeded loss, propagation delay, a wire MTU and
 a byte-paced tail-drop queue. No host network settings or elevated rights.
 """
 import argparse
 import collections
+import contextlib
 import json
 import queue
 import random
@@ -15,6 +18,8 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+
+from gns_wan_proxy import receive
 
 
 def main():
@@ -37,18 +42,24 @@ def main():
     # #11139: run a real checkpoint transfer (net_galactic_setup_tests --wan-save) of this many bytes through the shaper.
     parser.add_argument("--save-bytes", type=int, default=0)
     parser.add_argument("--max-save-ms", type=int, default=0)
+    # #9004: the number of guests that receive the save at the same time, over the host's one uplink.
+    parser.add_argument("--guests", type=int, default=1)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.guests < 1 or (args.guests > 1 and not args.save_bytes):
+        parser.error("--guests needs --save-bytes")
     processes = []
     outputs = {}
     threads = []
     done = threading.Event()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    def start(name, role, port):
+    def start(name, role, port, seat=1):
         command = [args.executable, "--wan-rate-probe" if args.rate_probe else "--wan", role, str(port), str(args.ticks)]
         if args.save_bytes:
             command = [args.executable, "--wan-save", role, str(port), str(args.save_bytes)]
+            if args.guests > 1:
+                command += [str(seat), str(args.guests)]
         elif args.bulk_bytes:
             command.append(str(args.bulk_bytes))
             if args.bulk_floor:
@@ -69,11 +80,13 @@ def main():
         threads.append(thread)
         return process, first
 
-    # One proxy socket preserves the address GNS authenticates in its direct
+    # One proxy socket per guest preserves the address GNS authenticates in its direct
     # handshake. Real encrypted UDP datagrams, ACKs and retries all cross it.
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as proxy:
-        proxy.bind(("127.0.0.1", 0))
-        proxy.setblocking(False)
+    with contextlib.ExitStack() as sockets:
+        proxies = [sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(args.guests)]
+        for proxy in proxies:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.setblocking(False)
         try:
             host, first = start("host", "host", 0)
             line = first.get(timeout=30)
@@ -83,30 +96,40 @@ def main():
                 return 77
             if not line.startswith("PORT "):
                 raise RuntimeError("host did not publish its port: " + line)
-            target = ("127.0.0.1", int(line.split()[1]))
-            client, _ = start("client", "client", proxy.getsockname()[1])
-            rng = [random.Random(args.seed), random.Random(args.seed + 1)]
-            stats = [collections.Counter(), collections.Counter()]
-            wire = [collections.deque(), collections.deque()]
-            propagation = [collections.deque(), collections.deque()]
-            client_address = None
+            targets = [("127.0.0.1", int(port)) for port in line.split()[1:]]
+            if len(targets) != args.guests:
+                raise RuntimeError("the host needs one port per guest: " + line)
+            for guest, proxy in enumerate(proxies):
+                start("client" if args.guests == 1 else f"client{guest + 1}", "client", proxy.getsockname()[1], guest + 1)
+            # Directions 0 to guests - 1 are the guests' own uplinks; the last one is the host's, shared by all guests.
+            uplink = args.guests
+            directions = range(args.guests + 1)
+            rng = [random.Random(args.seed + direction) for direction in directions]
+            stats = [collections.Counter() for _ in directions]
+            wire = [collections.deque() for _ in directions]
+            propagation = [collections.deque() for _ in directions]
+            client_addresses = [None] * args.guests
 
             def shape():
-                nonlocal client_address
                 while not done.is_set():
                     now = time.monotonic()
                     # Release serialized packets before admitting a new one;
                     # an already elapsed service interval cannot fill the queue.
-                    for direction in (0, 1):
+                    for direction in directions:
                         while wire[direction] and wire[direction][0][0] <= now:
                             finish, packet, peer = wire[direction].popleft()
                             propagation[direction].append((finish + args.rtt_ms / 2000, packet, peer))
-                    if select.select([proxy], [], [], 0.001)[0]:
-                        packet, source = proxy.recvfrom(65536)
-                        direction = 1 if source == target else 0
-                        if direction == 0:
-                            client_address = source
-                        peer = target if direction == 0 else client_address
+                    for proxy in select.select(proxies, [], [], 0.001)[0]:
+                        guest = proxies.index(proxy)
+                        datagram = receive(proxy)
+                        if not datagram:
+                            continue
+                        packet, source = datagram
+                        direction = uplink if source == targets[guest] else guest
+                        if direction != uplink:
+                            client_addresses[guest] = source
+                        address = targets[guest] if direction != uplink else client_addresses[guest]
+                        peer = address and (proxy, address)
                         counts = stats[direction]
                         counts["packets"] += 1
                         counts["bytes"] += len(packet)
@@ -123,13 +146,13 @@ def main():
                             finish = max(now, wire[direction][-1][0] if wire[direction] else now)
                             finish += (len(packet) + 28) / args.bytes_per_second
                             wire[direction].append((finish, packet, peer))
-                    for direction in (0, 1):
+                    for direction in directions:
                         while wire[direction] and wire[direction][0][0] <= now:
                             finish, packet, peer = wire[direction].popleft()
                             propagation[direction].append((finish + args.rtt_ms / 2000, packet, peer))
                         while propagation[direction] and propagation[direction][0][0] <= now:
-                            _, packet, peer = propagation[direction].popleft()
-                            proxy.sendto(packet, peer)
+                            _, packet, (proxy, address) = propagation[direction].popleft()
+                            proxy.sendto(packet, address)
                             stats[direction]["delivered"] += 1
 
             shaper = threading.Thread(target=shape, daemon=True)
@@ -166,7 +189,7 @@ def main():
                 (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
                 for name, lines in outputs.items():
                     (args.out / f"{name}.log").write_text("".join(lines))
-            if any(process.returncode for process in processes) or len(results) != 2:
+            if any(process.returncode for process in processes) or len(results) != args.guests + 1:
                 return 1
             if args.bulk_floor:
                 rows = report.get("floor", {})
@@ -189,7 +212,7 @@ def main():
                         raise RuntimeError(f"WAN save transfer slower than {args.max_save_ms} ms on {name}: {save[2]} ms")
                     if name == "host" and args.max_save_ms and not (first and first[1] == "yes"):
                         raise RuntimeError("the save transfer pacer did not control the link (controlled=no)")
-            if results["host"]["hash"] != results["client"]["hash"]:
+            if len({row["hash"] for row in results.values()}) != 1:
                 raise RuntimeError("WAN canonical input hashes differ")
             return 0
         finally:

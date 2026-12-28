@@ -45,7 +45,7 @@ enum class TacticalVerb : std::uint8_t {
     gift = 16, // ADR-020: selected mobile controller transfer.
     tactical_superweapon = 17, // HCB-47: the Death Star switch; one unit, `tsw_stage`.
     land_garrison, // LC-97: entrant roots in units, host in target, entrance bone in index.
-    land_unload,   // LC-98: one host in units, all residents.
+    land_unload,   // LC-98: one host in units; target is one resident, or none for all.
 };
 
 // Where an intent came from. Presentation-only: it never enters a command, so a HUD button and
@@ -174,6 +174,10 @@ public:
     // it must be thread-safe and must not call back into this scheduler.
     explicit CommandScheduler(sim::tactical::PlayerId player, std::uint64_t first_sequence = 0,
         std::uint64_t first_tick = 0, std::function<std::uint64_t()> intent_epoch = {}, sim::SeatId controller_seat = {});
+
+    // A battle loaded from a save: the first order issued after this takes `first_sequence` and is stamped for `first_tick`
+    // or later. The session may already hold this scheduler and poll it from its own thread; neither value goes back.
+    void continue_from(std::uint64_t first_sequence, std::uint64_t first_tick);
 
     // Sample and reserve under the same lock observed by LAN sealing. Decoding
     // callbacks must not block: a held epoch can prevent simulation progress.

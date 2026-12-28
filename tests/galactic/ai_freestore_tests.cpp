@@ -22,6 +22,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -793,15 +794,16 @@ void movement(eawr::platform::ThreadWorkerAdapter& executor, std::string& baseli
         expect(ghost < world.next_entity_id(), "the movement fixture has an id with no actor record");
         const auto word = [](std::uint64_t value) { std::array<std::uint8_t, 8> bytes{}; for (unsigned i = 0; i < 8; ++i) bytes[i] = static_cast<std::uint8_t>(value >> (8 * i)); return bytes; };
         const auto from = word(20), to = word(ghost);
-        auto patched = saved; std::size_t hits{};
+        auto patched = saved; std::map<std::string, std::size_t> hits;
         for (auto& [name, bytes] : patched.components) {
-            static_cast<void>(name);
             for (std::size_t at = 0; at + 8 <= bytes.size(); ++at)
                 if (std::equal(from.begin(), from.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at))) {
-                    std::copy(to.begin(), to.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at)); ++hits; at += 7;
+                    std::copy(to.begin(), to.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at)); ++hits[name]; at += 7;
                 }
         }
-        expect(hits >= 3, "the tracked actor is named by its freestore row, its membership and its movement");
+        // Exact per component, so another field that happens to hold the same number, or a new layout, fails here first.
+        std::string named; for (const auto& [name, count] : hits) named += (named.empty() ? "" : ", ") + name + " x" + std::to_string(count);
+        expect(named == "galactic-production x5", "the saved components name the tracked actor exactly where expected, got: " + named);
         ga::NativeActions refusing(world, funding, {}, {});
         refusing.bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
         refusing.bind_freestore_reconcile();
@@ -1140,8 +1142,18 @@ void stale_actor_reconciled() {
     // With no note sink bound the note goes to the world (the lobby's restore path) and the restore still succeeds.
     ga::NativeActions unsunk(world, funding, {}, {});
     unsunk.bind_freestore_validation(accepts); unsunk.bind_freestore_reconcile();
+    const auto world_notes = [&] {
+        auto rows = world.load_notes();
+        std::erase_if(rows, [](const auto& note) { return note.code != "EAWR-LOAD-1241"; });
+        return rows;
+    };
+    expect(world_notes().empty(), "a bound note sink keeps the stale-actor notes out of the world");
     done(unsunk.restore(saved));
-    expect(!unsunk.qualified_freestore().facts(stale.object.id), "without a note sink the stale actor is dropped and the note goes to the world");
+    expect(!unsunk.qualified_freestore().facts(stale.object.id), "without a note sink the stale actor is dropped");
+    const auto noted = world_notes();
+    expect(noted.size() == 1 && noted.front().object == std::to_string(stale.object.id)
+            && noted.front().action == eawr::core::LoadAction::runtime_degraded,
+        "without a note sink the session's load notes name the dropped actor once");
 }
 void lua(eawr::platform::ThreadWorkerAdapter& executor) {
     gc::SyntheticGalaxyOptions options; options.players = 2; options.planets = 4; options.fleets_per_player = 1; options.members_per_fleet = 20;

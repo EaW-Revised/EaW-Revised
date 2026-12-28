@@ -1,4 +1,5 @@
 #include "eawr/sim/tactical/land_placement.hpp"
+#include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
@@ -23,27 +24,52 @@ bool land_is_authored_class(const LandTerrain& terrain, const std::uint32_t mask
     return false;
 }
 
-LandZones LandZones::build(const LandOccupancy& occupancy, const std::uint32_t mask) {
+LandZones LandZones::build(const LandOccupancy& occupancy, const std::uint32_t mask, const std::uint32_t width) {
     LandZones zones;
-    zones.rebuild(occupancy, mask);
+    zones.rebuild(occupancy, mask, width);
     return zones;
 }
 
-void LandZones::rebuild(const LandOccupancy& occupancy, const std::uint32_t mask) {
+void LandZones::rebuild(const LandOccupancy& occupancy, const std::uint32_t mask, const std::uint32_t width) {
     const auto& terrain = occupancy.terrain();
     columns_ = terrain.width();
     const auto rows = terrain.height();
     const auto grid = occupancy.cells();
     mask_ = mask;
+    width_ = width;
     revision_ = occupancy.revision();
     count_ = 0;
     zones_.assign(grid.size(), 0);
+    // Classify each centre once. A one-cell neck connects point zones but can split the
+    // occupation grid. Use the same even-width offset and corner rule as the search.
+    std::vector<bool> admitted;
+    if (width > 1) {
+        admitted.resize(grid.size());
+        // Largest open square ending at each bottom-right corner. Keep one row
+        // so even very wide authored footprints take linear time and space.
+        const auto high = static_cast<std::uint32_t>(land_terrain_footprint(width, {}, terrain.spacing()).high);
+        std::vector<std::uint32_t> squares(columns_);
+        for (std::uint32_t y = 0; y < rows; ++y) {
+            std::uint32_t diagonal = 0, left = 0;
+            for (std::uint32_t x = 0; x < columns_; ++x) {
+                const auto above = squares[x];
+                left = (grid[static_cast<std::size_t>(y) * columns_ + x] & ~mask) == 0
+                    ? 1 + std::min({above, left, diagonal}) : 0;
+                squares[x] = left;
+                diagonal = above;
+                if (left >= width) admitted[static_cast<std::size_t>(y - high) * columns_ + x - high] = true;
+            }
+        }
+    }
+    const auto allowed = [&](std::size_t cell) {
+        return width > 1 ? admitted[cell] : (grid[cell] & ~mask) == 0;
+    };
     const auto open = [&](const std::int64_t x, const std::int64_t y) {
         return x >= 0 && y >= 0 && x < columns_ && y < rows
-            && (grid[static_cast<std::size_t>(y) * columns_ + static_cast<std::size_t>(x)] & ~mask) == 0;
+            && allowed(static_cast<std::size_t>(y * columns_ + x));
     };
     for (std::size_t first = 0; first < grid.size(); ++first) {
-        if (zones_[first] != 0 || (grid[first] & ~mask) != 0) continue;
+        if (zones_[first] != 0 || !allowed(first)) continue;
         const auto label = ++count_;
         queue_.clear();
         queue_.push_back(static_cast<std::uint32_t>(first));
@@ -64,16 +90,16 @@ void LandZones::rebuild(const LandOccupancy& occupancy, const std::uint32_t mask
     }
 }
 
-void LandZoneCache::prepare(const LandOccupancy& occupancy, const std::span<const std::uint32_t> masks) {
+void LandZoneCache::prepare(const LandOccupancy& occupancy, const std::span<const std::uint32_t> masks, const std::uint32_t width) {
     for (const auto mask : masks) {
-        auto found = std::find_if(zones_.begin(), zones_.end(), [mask](const LandZones& zones) { return zones.mask() == mask; });
-        if (found == zones_.end()) zones_.push_back(LandZones::build(occupancy, mask));
-        else if (found->revision() != occupancy.revision() || found->cell_count() != occupancy.cells().size()) found->rebuild(occupancy, mask);
+        auto found = std::find_if(zones_.begin(), zones_.end(), [mask, width](const LandZones& zones) { return zones.mask() == mask && zones.width() == width; });
+        if (found == zones_.end()) zones_.push_back(LandZones::build(occupancy, mask, width));
+        else if (found->revision() != occupancy.revision() || found->cell_count() != occupancy.cells().size()) found->rebuild(occupancy, mask, width);
     }
 }
 
-const LandZones* LandZoneCache::find(const std::uint32_t mask) const noexcept {
-    const auto found = std::find_if(zones_.begin(), zones_.end(), [mask](const LandZones& zones) { return zones.mask() == mask; });
+const LandZones* LandZoneCache::find(const std::uint32_t mask, const std::uint32_t width) const noexcept {
+    const auto found = std::find_if(zones_.begin(), zones_.end(), [mask, width](const LandZones& zones) { return zones.mask() == mask && zones.width() == width; });
     return found == zones_.end() ? nullptr : &*found;
 }
 
@@ -82,6 +108,17 @@ Fixed land_placement_padding(const Fixed radius, const Fixed formation_spacing) 
     const auto quarter = std::max<std::int64_t>(radius.raw(), 0) / 4;
     const auto spaced = std::max<std::int64_t>(formation_spacing.raw(), 0) * 6;
     return Fixed::from_raw(std::max(quarter, spaced));
+}
+
+LandCreationRings land_creation_rings(const Fixed half_x, const Fixed half_y, const Fixed facing) noexcept {
+    const auto half = std::max(half_x, half_y);
+    LandCreationRings rings{{}, facing};
+    if (half <= Fixed{}) return rings;
+    // 1.2 times a side of twice the half extent. At least one unit (ours), so a sliver of an object cannot ask for
+    // thousands of rings.
+    if (!math::try_multiply(half, Fixed::from_ratio(12, 5).value(), rings.step)) rings.step = {};
+    else rings.step = std::max(rings.step, Fixed::from_raw(Fixed::scale));
+    return rings;
 }
 
 LandPlacement land_find_open_position(const LandOccupancy& occupancy, const LandPlacementQuery& query) {
@@ -114,6 +151,39 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
         return query.filter == nullptr || !query.filter->rejects(at);
     };
 
+    const auto at_ring = [&](const Fixed radius, const Fixed turn) -> std::optional<math::Vec2> {
+        const auto direction = math::sin_cos_turn(turn);
+        Fixed along_x, along_y;
+        math::Vec2 at;
+        if (!math::try_multiply(radius, direction.cosine, along_x) || !math::try_multiply(radius, direction.sine, along_y)
+            || !math::try_add(query.desired.x, along_x, at.x) || !math::try_add(query.desired.y, along_y, at.y)
+            || !legal(at)) return std::nullopt;
+        return at;
+    };
+    if (query.creation) {
+        placement.tries = 1;
+        if (legal(query.desired)) {
+            placement.status = LandPlacementStatus::exact;
+            return placement;
+        }
+        const auto step = query.creation->step;
+        if (step <= Fixed{}) return placement;
+        const auto reach = Fixed::from_raw(land_creation_reach * Fixed::scale);
+        for (auto radius = step; radius < reach; radius = Fixed::from_raw(radius.raw() + step.raw())) {
+            ++placement.tries;
+            for (std::int64_t bearing = 0; bearing < 16; ++bearing) {
+                Fixed turn;
+                if (!math::try_add(query.creation->facing, Fixed::from_raw((bearing - 2) * Fixed::scale / 16), turn)) continue;
+                if (const auto at = at_ring(radius, math::wrap_turn(turn))) {
+                    placement.status = LandPlacementStatus::adjusted;
+                    placement.position = *at;
+                    return placement;
+                }
+            }
+        }
+        return placement;
+    }
+
     // WLPA-25: the ring increment grows by 0.8 per try and is capped by the smaller of 10 and 1.5 hard radii
     // (5 for a zero radius).
     const std::int64_t unit = Fixed::scale;
@@ -143,18 +213,126 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
             const std::int64_t offset = sample == 0 ? 0 : (sample & 1) != 0 ? (sample + 1) / 2 : -(sample / 2);
             Fixed angle;
             if (!math::try_add(base_angle, Fixed::from_raw(offset * unit / samples), angle)) continue;
-            const auto direction = math::sin_cos_turn(angle);
-            Fixed along_x, along_y, x, y;
-            if (!math::try_multiply(Fixed::from_raw(ring), direction.cosine, along_x)
-                || !math::try_multiply(Fixed::from_raw(ring), direction.sine, along_y)
-                || !math::try_add(query.desired.x, along_x, x) || !math::try_add(query.desired.y, along_y, y)) continue;
-            if (legal({x, y})) {
+            if (const auto at = at_ring(Fixed::from_raw(ring), angle)) {
                 placement.status = LandPlacementStatus::adjusted;
-                placement.position = {x, y};
+                placement.position = *at;
                 return placement;
             }
         }
     }
+    return placement;
+}
+
+std::optional<math::Vec2> land_find_standoff_position(const LandOccupancy& occupancy, const LandStandoffQuery& query) {
+    const auto& terrain = occupancy.terrain();
+    const auto spacing = terrain.spacing();
+    const auto columns = terrain.width(), rows = terrain.height();
+    const auto zone_at = [&](const math::Vec2 at) -> std::optional<std::uint32_t> {
+        const auto column = land_cell_of(at.x, spacing, columns), row = land_cell_of(at.y, spacing, rows);
+        if (!column || !row) return std::nullopt;
+        return query.zones != nullptr ? query.zones->zone_of(*row * columns + *column) : 0U;
+    };
+    const auto apart = [&](const math::Vec2 at) -> std::optional<Fixed> {
+        math::Vec2 delta;
+        if (!math::try_subtract(at.x, query.target.x, delta.x) || !math::try_subtract(at.y, query.target.y, delta.y)) return std::nullopt;
+        const auto length = math::length(delta);
+        return length ? std::optional(length.value()) : std::nullopt;
+    };
+    const auto origin = zone_at(query.from);
+    const auto gap = apart(query.from);
+    if (!origin || !gap) return std::nullopt;
+    Fixed away;
+    if (gap->raw() > 0) {
+        const auto angle = math::atan2_turn(Fixed::from_raw(query.from.y.raw() - query.target.y.raw()),
+            Fixed::from_raw(query.from.x.raw() - query.target.x.raw()));
+        if (!angle) return std::nullopt;
+        away = angle.value();
+    }
+    const std::int64_t unit = Fixed::scale;
+    const std::int64_t cap = query.radius.raw() > 0 ? std::min(10 * unit, query.radius.raw() * 3 / 2) : 5 * unit;
+    std::int64_t ring = std::max<std::int64_t>(query.minimum.raw() - gap->raw(), 0), increment = unit;
+    for (std::uint32_t attempt = 0; attempt < land_placement_tries; ++attempt) {
+        // The circumference over the radius, plus one: 710 / 113 is a full turn in radians.
+        std::int64_t samples = query.radius.raw() > 0 ? ring * 710 / 113 / query.radius.raw() + 1 : 4;
+        if (attempt != 0) samples = std::max<std::int64_t>(samples, 4);
+        for (std::int64_t sample = 0; sample < samples; ++sample) {
+            const auto direction = math::sin_cos_turn(math::wrap_turn(Fixed::from_raw(away.raw() + sample * unit / samples)));
+            Fixed along_x, along_y;
+            math::Vec2 at;
+            if (!math::try_multiply(Fixed::from_raw(ring), direction.cosine, along_x)
+                || !math::try_multiply(Fixed::from_raw(ring), direction.sine, along_y)
+                || !math::try_add(query.from.x, along_x, at.x) || !math::try_add(query.from.y, along_y, at.y)) continue;
+            const auto distance = apart(at);
+            if (!distance || *distance < query.distance) continue;
+            const auto playable = terrain.playable_centre(at.x, at.y);
+            if (playable && !*playable) continue;
+            const auto zone = zone_at(at);
+            if (!zone || (*origin != 0 && *zone != *origin)) continue;
+            return at;
+        }
+        ring += increment;
+        increment = std::min(cap, increment + unit * 4 / 5);
+    }
+    return std::nullopt;
+}
+
+LandPlacement land_find_flee_position(const LandOccupancy& occupancy, const LandFleeQuery& query) {
+    const auto& terrain = occupancy.terrain();
+    LandPlacement placement;
+    placement.position = query.from;
+    bool valid = true;
+    const auto sub = [&](Fixed a, Fixed b) { Fixed r; valid &= math::try_subtract(a, b, r); return r; };
+    const auto add = [&](Fixed a, Fixed b) { Fixed r; valid &= math::try_add(a, b, r); return r; };
+    const auto mul = [&](Fixed a, Fixed b) { Fixed r; valid &= math::try_multiply(a, b, r); return r; };
+    const math::Vec2 leg{sub(query.leg_end.x, query.leg_start.x), sub(query.leg_end.y, query.leg_start.y)};
+    Fixed length;
+    if (!valid || !math::try_length(leg, length) || length <= Fixed{}) return placement;
+    math::Vec2 axis;
+    if (!math::try_divide(leg.x, length, axis.x) || !math::try_divide(leg.y, length, axis.y)) return placement;
+    const auto clear = [&](const math::Vec2 at) {
+        const math::Vec2 offset{sub(at.x, query.leg_start.x), sub(at.y, query.leg_start.y)};
+        const auto along = std::clamp(add(mul(offset.x, axis.x), mul(offset.y, axis.y)), Fixed{}, length);
+        Fixed gap;
+        return math::try_length(math::Vec2{sub(offset.x, mul(axis.x, along)), sub(offset.y, mul(axis.y, along))}, gap)
+            && valid && gap >= query.clearance;
+    };
+    if (clear(query.from)) { placement.status = LandPlacementStatus::exact; return placement; }
+    if (!valid) return placement;
+    const auto open = [&](const math::Vec2 at) {
+        const auto playable = terrain.playable_centre(at.x, at.y);
+        return (!playable || *playable) && land_segment_admitted(occupancy, at, at, query.footprint, query.mask)
+            && (query.filter == nullptr || !query.filter->rejects(at));
+    };
+    const auto lateral = sub(mul(sub(query.from.y, query.leg_start.y), axis.x), mul(sub(query.from.x, query.leg_start.x), axis.y));
+    const auto heading = math::atan2_turn(leg.y, leg.x);
+    if (!heading || !valid) return placement;
+    const std::int64_t unit = Fixed::scale;
+    const std::int64_t cap = query.radius.raw() > 0 ? std::min(10 * unit, query.radius.raw() * 3 / 2) : 5 * unit;
+    const auto search = [&](const bool sweep) {
+        std::int64_t ring = 0, increment = unit;
+        for (std::uint32_t attempt = 1; attempt < land_placement_tries; ++attempt) {
+            ring += increment;
+            increment = std::min(cap, increment + unit * 4 / 5);
+            ++placement.tries;
+            // The circumference over the radius, plus one: 710 / 113 is a full turn in radians.
+            const std::int64_t samples = query.radius.raw() > 0
+                ? std::max<std::int64_t>(ring * 710 / 113 / query.radius.raw() + 1, 4) : 4;
+            for (std::int64_t sample = 0; sample == 0 || (sweep && 2 * sample <= samples); ++sample) {
+                const auto turn = math::wrap_turn(Fixed::from_raw(heading.value().raw() - unit / 8 + sample * unit / samples));
+                const auto direction = math::sin_cos_turn(turn);
+                valid = true;
+                const math::Vec2 at{add(query.from.x, mul(Fixed::from_raw(ring), direction.cosine)),
+                    add(query.from.y, mul(Fixed::from_raw(ring), direction.sine))};
+                if (!valid || !clear(at) || !open(at)) continue;
+                placement.status = LandPlacementStatus::adjusted;
+                placement.position = at;
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool left = lateral > Fixed{};
+    if (!search(left) && !left) static_cast<void>(search(true));
     return placement;
 }
 

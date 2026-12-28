@@ -104,6 +104,9 @@ struct MinimapSettings {
 // The neutral faction's own colour (Factions.xml `Color` of the Neutral faction), the engine's gray when the table has none
 // (#9390: also the colour a neutral capture point shows once a capture has touched it).
 [[nodiscard]] data::ui::Rgba8 neutral_faction_colour(const MinimapSettings& settings);
+// FW-30: the colour (0..1) of a capture point's fog copy, in space and on land: the neutral faction's authored colour, or
+// nothing when the data has none.
+[[nodiscard]] std::optional<std::array<float, 3>> neutral_fog_colour(const MinimapSettings& settings);
 
 // WGUI-187 (legacy #9305): the colour the faction colour resolver returns for `faction` (any case) when the local
 // player's faction is `local_faction` (empty: no controllable local player). With the profile option or the tutorial
@@ -153,6 +156,8 @@ struct MinimapTypeLooks {
     bool reinforcement_point{};
     bool base_shield{};
     double shield_radius{};
+    bool space_obstacle{};              // SPACE_OBSTACLE in Behavior or SpaceBehavior
+    bool clip_to_visible_region{};      // WHP-6: Radar_Clip_To_Visible_Region (default No)
     bool initially_known{};             // MM-21: Initial_State_Visible_Under_FOW
 };
 [[nodiscard]] MinimapTypeLooks minimap_type_looks(std::string_view type, const data::Catalog* objects);
@@ -302,6 +307,11 @@ struct MinimapSquadronPose {
     std::span<const MinimapSquadronMember> members) noexcept;
 
 // One textured quad or empty-icon point of the minimap (MM-06, MM-07, MM-08, MM-16).
+// WHP-6: the playable bounds an obstacle's clipped icon centre stays in, shrunk by this many world units on each side.
+inline constexpr double radar_clip_margin = 400.0;
+// The clipped position. Bounds narrower than twice the margin leave their centre line.
+[[nodiscard]] std::array<double, 2> radar_clipped_position(const MinimapExtents& extents, double x, double y) noexcept;
+
 struct MinimapBlip {
     sim::EntityId id{};
     std::string icon;

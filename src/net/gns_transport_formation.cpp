@@ -2,7 +2,6 @@
 #include "gns_deferred_signals.hpp"
 
 #include <algorithm>
-#include <random>
 #include <utility>
 
 #if EAWR_HAS_GNS
@@ -22,10 +21,12 @@ ISteamNetworkingConnectionSignaling* GnsTransport::Mesh::Receive::OnConnectReque
 
 void GnsTransport::Mesh::Receive::SendRejectionSignal(const SteamNetworkingIdentity&, const void*, int) {}
 
-std::array<std::uint8_t, gns_pair_secret_size> GnsTransport::Mesh::random_secret() {
-    std::random_device random;
+std::optional<std::array<std::uint8_t, gns_pair_secret_size>> GnsTransport::Mesh::random_secret() {
+    auto random = options.pair_secret_source();
+    if (!random) return {};
     std::array<std::uint8_t, gns_pair_secret_size> value{};
-    for (auto& byte : value) byte = static_cast<std::uint8_t>(random());
+    std::copy_n(random.value().begin(), value.size(), value.begin());
+    erase_reconnect_secret(random.value());
     return value;
 }
 
@@ -48,7 +49,9 @@ bool GnsTransport::Mesh::later(PeerIndex a, PeerIndex b) const {
 }
 
 void GnsTransport::Mesh::grant_pair(PeerIndex a, PeerIndex b) {
-    const auto secret = random_secret();
+    const auto generated = random_secret();
+    if (!generated) { fatal(1308, "OS mesh pair secret generation failed"); return; }
+    const auto& secret = *generated;
     grants[a][b] = grants[b][a] = secret;
     const auto dialer = later(a, b) ? a : b, other = dialer == a ? b : a;
     introduced[a] = static_cast<MeshSeats>(introduced[a] | bit(b)); introduced[b] = static_cast<MeshSeats>(introduced[b] | bit(a));
@@ -110,10 +113,7 @@ void GnsTransport::Mesh::sync_roster() {
         const auto& now = roster.slots[seat];
         const bool attached = now.state == GnsRoomSlotState::attached;
         if (locked) {
-            if (!now.identity.empty() && !s.identity.empty() && now.identity != s.identity) {
-                fatal(1790, "Repair roster identity changed"); return;
-            }
-            s.state = now.state;
+            sync_locked_slot(seat, now);
             continue;
         }
         if (!attached) s.ignored.clear();
@@ -144,7 +144,12 @@ ISteamNetworkingConnectionSignaling* GnsTransport::Mesh::accept_request(HSteamNe
     // The SDK dispatches maintenance for existing connections without this
     // callback. Defer only a genuinely new repair request until its keys and
     // fresh attachment are ready; do not gate the live connection's signals.
-    if (locked && (!repair_auth || !attachment_ready)) { deferred = true; return nullptr; }
+    // A pair of a newcomer is a first dial and needs no fresh attachment. The dialer repeats its request, so one that comes
+    // too early (this newcomer has no keys yet) is dropped, not kept. The host takes a newcomer's keyless link once, in time.
+    if (locked && s.entering) {
+        if (host() ? !s.keyless || !s.entry_deadline || Clock::now() >= *s.entry_deadline : !repair_auth) return nullptr;
+    } else if (locked && entered && !repair_auth) return nullptr;
+    else if (locked && (!repair_auth || !attachment_ready)) { deferred = true; return nullptr; }
     if (links[from]) {
         // A regrant can reach the dialer before it reaches us: replace a pair link that is already ending.
         const auto& old = *links[from];
@@ -155,6 +160,7 @@ ISteamNetworkingConnectionSignaling* GnsTransport::Mesh::accept_request(HSteamNe
     } else if (!host() && parked_count() >= gns_pending_pair_limit) return nullptr;
     if (locked) { s.repair_attempted = true; s.reported = false; }
     auto link = make_link(from, true);
+    if (locked && host()) s.keyless = false; // spent, whatever becomes of this attempt
     if (!link) return nullptr;
     if (!host() && s.have_grant && s.role == Slot::Role::accept) { link->secret = s.secret; link->granted = true; }
     auto* raw = link.get();

@@ -217,8 +217,20 @@ jobs:
           # --build-dir is required by the CLI; the macOS app reads the viewer extension from apps/viewer/project/bin.
           python tools/release/package_release.py --build-dir out/build/macos-viewer --platform macos-arm64 --version 0.0.0-preview --out out/macos-preview/artifacts --godot out/macos-preview/godot --launcher out/build/macos-app/apps/launcher/eawr --expect-identity "$GITHUB_SHA"
           ditto -x -k out/macos-preview/artifacts/*-preview.zip out/macos-preview/extracted
-          app=out/macos-preview/extracted/EAWR.app/Contents
-          "$app/MacOS/EAWR" --help > /dev/null
+          # The ad hoc signature has to survive the zip. Gatekeeper refuses an app without a Developer ID: printed only.
+          sealed=out/macos-preview/extracted/EAWR.app
+          codesign --verify --deep --strict --verbose=2 "$sealed"
+          codesign --display --verbose=2 "$sealed"
+          spctl --assess --type execute --verbose=4 "$sealed" || true
+          # The editor start below writes into its project, which a player's start must not: it gets a copy of its own.
+          mkdir -p out/macos-preview/smoke
+          ditto "$sealed" out/macos-preview/smoke/EAWR.app
+          "$sealed/Contents/MacOS/EAWR" --help > /dev/null
+          codesign --verify --deep --strict "$sealed"
+          # Without game data this start only shows whether the app writes into itself, so it warns and never fails.
+          perl -e 'alarm shift; exec @ARGV' 120 "$sealed/Contents/MacOS/godot" --headless --path "$sealed/Contents/Resources/project" --quit-after 60 > out/macos-preview/start.log 2>&1 || true
+          codesign --verify --deep --strict --verbose=2 "$sealed" || echo "::warning::The Mac app changed its own files when it started, which breaks its signature"
+          app=out/macos-preview/smoke/EAWR.app/Contents
           "$app/MacOS/godot" --headless --path "$app/Resources/project" --editor --quit > out/macos-preview/smoke.log 2>&1 || { cat out/macos-preview/smoke.log; exit 1; }
           cat out/macos-preview/smoke.log
           if grep -F 'ERROR:' out/macos-preview/smoke.log; then exit 1; fi

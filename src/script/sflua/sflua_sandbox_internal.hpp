@@ -88,7 +88,7 @@ struct Sandbox::Impl {
     // For the host's logs only (CS-05): the line tables taken from the session modules' prototypes when they load, and
     // where the last Lua error was raised. No script, save or hash sees them.
     ::std::unordered_map<const Proto*, ::std::vector<int>> prototype_lines;
-    ::std::string error_site;
+    ScriptPlace error_place;
     const void* error_message{};
     const lua_State* error_thread{};
     // Logical memory: the last measurement and the bytes charged since.

@@ -37,7 +37,7 @@ namespace viewer_lan_test {
 void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int final_window,
     bool speed_during_departure, std::shared_ptr<viewer::LanMatch> existing_host,
     std::shared_ptr<viewer::LanMatch> existing_join, unsigned workers, bool fail_recovery,
-    int policy_disagreement, bool script_only) {
+    int policy_disagreement, bool script_only, LoadCase load) {
         // Names every scenario in the timing log (#4291); output only, no assertion depends on it.
         struct ScenarioTimer {
             std::string name; std::chrono::steady_clock::time_point began{std::chrono::steady_clock::now()};
@@ -106,6 +106,7 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             for (unsigned i = 0; i < 256; ++i) {
                 auto a = relay_join->poll(), b = relay_host->poll();
                 if (b && !b->frame.empty() && b->frame[0] == net::lan_credentials_ack_kind) credential_ack = b->frame;
+                if (policy_disagreement == 8 && b && b->frame.size() == 37 && b->frame[0] == net::lan_credentials_ack_kind) b->frame[10] ^= 1U;
                 if (a && !a->frame.empty() && a->frame.front() == net::lan_credentials_kind) {
                     credential_delivery = a->frame;
                     // The transparent trusted-LAN relay retains the real provider's
@@ -152,6 +153,24 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
         expect(!join->offered_setup() && !join->take_start() && !join->view().accept_enabled,
             "connected joiner waits without presenting local defaults as an offer");
         expect(viewer::lan_message(join->view()) == "Connected - waiting for host setup", "explicit waiting state");
+        // #12492: 4, 6 and 7 are stray credential messages, which no match may notice; 7 sends them before the setup starts,
+        // each kind to the seat that never takes it, and an acknowledgement without a body to the host. 9 sends them while the host
+        // waits for the real acknowledgement. In 5 that one never arrives and in 8 it is damaged: both refuse the setup at once.
+        const bool stray_credentials = policy_disagreement == 4 || policy_disagreement == 6 || policy_disagreement == 7 || policy_disagreement == 9;
+        if (policy_disagreement == 7) {
+            while (relay_join->link(0) != net::LinkState::open || relay_host->link(1) != net::LinkState::open) {
+                expect(std::chrono::steady_clock::now() < deadline, "stray credential relay deadline");
+                relay(); host->pump_setup(selected); join->pump_setup(selected);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            require(relay_join->send(0, Bytes{net::lan_credentials_ack_kind}));
+            require(relay_join->send(0, Bytes{net::lan_credentials_kind}));
+            require(relay_host->send(1, Bytes{net::lan_credentials_ack_kind}));
+            for (unsigned round = 0; round < 50; ++round) {
+                relay(); host->pump_setup(selected); join->pump_setup(selected);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         host->start(selected);
         const auto host_start = host->take_start();
         expect(host_start && host_start->slots->at(1).human && !host_start->slots->at(2).human,
@@ -262,11 +281,12 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             return eawr::core::Result<std::shared_ptr<Context>>::success(std::move(next));
         };
         std::array<eawr::platform::LiveStepDriver, 2> drivers;
+        if (load != LoadCase::play) contexts[load == LoadCase::slow_host ? 0 : 1].advance_allowed = false;
         drivers[0] = host->driver(initial);
         std::uint64_t clock = 0;
         if (policy_disagreement) {
-            bool injected{}, accepted{};
-            unsigned rounds{};
+            bool injected{policy_disagreement == 7}, accepted{};
+            std::uint64_t injected_tick{};
             while (host->view().phase != viewer::LanPhase::ended || join->view().phase != viewer::LanPhase::ended) {
                 expect(std::chrono::steady_clock::now() < deadline, "bilateral policy refusal deadline");
                 relay();
@@ -274,7 +294,18 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                 if (drivers[1]) (void)drivers[1](contexts[1], {}, clock++);
                 else {
                     join->pump_setup(selected);
-                    if (join->view().accept_enabled) { join->accept(); accepted = true; }
+                    if (join->view().accept_enabled) {
+                        if (policy_disagreement == 9 && !injected) {
+                            // Strays inside the setup window: the host has sent its delivery and waits for the real acknowledgement.
+                            require(relay_join->send(0, Bytes{net::lan_credentials_kind}));
+                            Bytes forged(37, 0x5a); forged[0] = net::lan_credentials_ack_kind;
+                            require(relay_join->send(0, forged));
+                            for (unsigned frame = 0; frame < 300; ++frame) require(relay_join->send(0, Bytes{net::lan_credentials_ack_kind}));
+                            require(relay_host->send(1, Bytes{net::lan_credentials_ack_kind}));
+                            injected = true;
+                        }
+                        join->accept(); accepted = true;
+                    }
                     if (join->take_start()) drivers[1] = join->driver(initial);
                 }
                 if ((policy_disagreement == 4 || policy_disagreement == 6) && !injected && host->view().phase == viewer::LanPhase::running
@@ -287,24 +318,26 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                         // whole consecutive burst on the stream before its owner polls.
                         for (unsigned flush = 0; flush < 4; ++flush) (void)relay_join->poll();
                     }
-                    injected = true;
+                    injected = true; injected_tick = std::max(worlds[0].completed_tick(), worlds[1].completed_tick());
                 }
-                if (policy_disagreement == 5 && ++rounds == 100) {
-                    expect(accepted && accept_forwarded && static_cast<bool>(drivers[1]), "missing-ack fixture reached real setup acceptance");
-                    expect(host->view().phase != viewer::LanPhase::running && join->view().phase != viewer::LanPhase::running
-                        && worlds[0].completed_tick() == 0 && worlds[1].completed_tick() == 0,
-                        "missing real delivery ack prevents Start despite setup acceptance");
-                    host->cancel(); join->cancel(); return;
+                if (stray_credentials) {
+                    expect(host->view().phase != viewer::LanPhase::ended && join->view().phase != viewer::LanPhase::ended,
+                        "a stray credential message does not end the match: " + host->view().diagnostic_code + join->view().diagnostic_code);
+                    if (injected && std::min(worlds[0].completed_tick(), worlds[1].completed_tick()) >= injected_tick + 40) {
+                        expect(host->view().phase == viewer::LanPhase::running && join->view().phase == viewer::LanPhase::running
+                            && host->view().diagnostic_code.empty() && join->view().diagnostic_code.empty(),
+                            "both seats play on after stray credential messages");
+                        host->cancel(); join->cancel(); return;
+                    }
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            if (policy_disagreement != 4 && policy_disagreement != 6) expect(worlds[0].completed_tick() == 0 && worlds[1].completed_tick() == 0,
-                "policy disagreement never advances either world");
-            else expect(injected, "stray credential frame was sent during a live match");
+            expect(worlds[0].completed_tick() == 0 && worlds[1].completed_tick() == 0, "policy disagreement never advances either world");
+            if (policy_disagreement == 5 || policy_disagreement == 8) expect(accepted && accept_forwarded, "the guest had accepted");
             expect(!host->view().rejoin_enabled && !join->view().rejoin_enabled, "refused seats cannot rejoin");
             for (const auto& view : {host->view(), join->view()}) {
-                const auto expected = policy_disagreement == 3 ? "EAWR-NET-1023" : policy_disagreement == 4 ? "EAWR-NET-1024"
-                    : policy_disagreement == 6 ? "EAWR-NET-1026" : "EAWR-NET-1025";
+                const auto expected = policy_disagreement == 3 ? "EAWR-NET-1023"
+                    : policy_disagreement == 5 || policy_disagreement == 8 ? "EAWR-NET-1024" : "EAWR-NET-1025";
                 expect(view.diagnostic_code == expected, "both peers retain the typed credential refusal");
                 expect(view.message.find("credential") != std::string::npos || view.message.find("provider") != std::string::npos || view.message.find("policy") != std::string::npos,
                     "both players see the credential or policy refusal reason");
@@ -349,6 +382,32 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                 drivers[1] = join->driver(initial);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (load != LoadCase::play) {
+            stage = "direct loading deadline after manual review";
+            for (unsigned round = 0; round < 80; ++round) {
+                for (std::size_t peer = 0; peer < 2; ++peer) require(drivers[peer](contexts[peer], {}, clock++));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            clock += 180'001;
+            auto expired = drivers[1](contexts[1], {}, clock++);
+            expect(!expired && expired.error().code == "EAWR-NET-0306", "direct guest ends the post-review load wait");
+            for (;;) {
+                auto result = drivers[0](contexts[0], {}, clock++);
+                if (!result) {
+                    expect(result.error().code == "EAWR-NET-0306", "direct host receives the guest's timeout refusal");
+                    break;
+                }
+                expect(std::chrono::steady_clock::now() < deadline, "direct timeout reaches host");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            for (const auto& match : {host, join}) {
+                expect(match->view().reason == viewer::LanReason::timeout
+                    && viewer::lan_message(match->view()).find("finish loading") != std::string::npos, "direct timeout is readable on both sides");
+                match->cancel();
+            }
+            expect(!worlds[0].completed_tick() && !worlds[1].completed_tick(), "direct deadline holds tick zero");
+            return;
         }
         stage = "running to tick 150";
         std::array<bool, 2> sent{};
@@ -531,6 +590,8 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             expect(speed_sent, "the recovery cases change the shared speed before the recovery");
             const auto agreed = eawr::presentation::ui::speed_step_rates[host->view().options.tactical_speed];
             expect(host->view().options == join->view().options, "a restored peer's view shows the same agreed speed as the survivor");
+            for (const auto& match : {host, join})
+                expect(match->view().net_tick_ms == 1000.0 / agreed, "the network section's tick length follows the agreed speed");
             expect(!staged_rates[returning].empty() && staged_rates[returning].back().second == agreed,
                 "the staged replay gives the restored peer the agreed rate");
             expect(activated_rate[returning] == agreed, "the restored peer goes live at the agreed rate its staging context holds");

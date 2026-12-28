@@ -24,7 +24,8 @@ using InputWindows = std::array<sim::galactic::ReplayCommandWindow, 2>;
 // The offer pool of a galaxy checkpoint container (its required section 21).
 [[nodiscard]] core::Result<sim::galactic::OfferPool> read_offer_pool(const checkpoint::Checkpoint&);
 [[nodiscard]] core::Result<Input> decode_input(const checkpoint::Checkpoint&);
-// WGP-190 section 0x8002 v2: authored identity and accepted custom startup values (never hashed).
+// WGP-190 section 0x8002: authored identity and accepted custom startup values (never hashed). Version 3; version 4 only for a
+// campaign that always auto-resolves, version 5 only for a save of one PC (#8876), so every other save keeps its bytes.
 // Null when the session has no authored campaign or the seat's player has no faction name.
 [[nodiscard]] std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions&,
     const sim::galactic::GalacticSetup&, sim::galactic::SeatId);

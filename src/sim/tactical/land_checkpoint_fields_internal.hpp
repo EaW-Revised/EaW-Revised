@@ -11,6 +11,13 @@ template <> struct Fields<session_detail::LandDominationHold> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.remaining); }
 };
 
+template <> struct Fields<session_detail::LandDuel> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.rule, v.bodies, v.roots, v.health, v.goals, v.starts, v.facings, v.travel, v.advanced,
+            v.settled, v.correcting, v.outcome, v.variant, v.elapsed, v.hit);
+    }
+};
+
 template <> struct Fields<session_detail::LandCombatState> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.targets); }
 };
@@ -22,6 +29,17 @@ template <> struct Fields<session_detail::LandWhirlwind> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.started, v.damaged); }
 };
 
+template <> struct Fields<session_detail::LandThrow> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.flight, v.target, v.kind, v.position, v.destination, v.returning);
+    }
+};
+template <> struct Fields<session_detail::LandInfected> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.victim, v.source, v.remaining, v.exposure, v.observed); }
+};
+template <> struct Fields<session_detail::LandAreaAttack> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.target, v.started, v.kind); }
+};
 template <> struct Fields<session_detail::LandMelee> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.caster, v.target, v.handler, v.started, v.facing, v.attached);
@@ -33,11 +51,20 @@ template <> struct Fields<session_detail::LandEarthquake> {
 template <> struct Fields<session_detail::LandStunWave> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.wave); }
 };
+template <> struct Fields<session_detail::LandStunBlast> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.wave); }
+};
+template <> struct Fields<LandTroopDrop> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.carrier, v.squad, v.company, v.started, v.riders); }
+};
+template <> struct Fields<session_detail::LandBurning> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.next_burn, v.next_run, v.every_frame); }
+};
 template <> struct Fields<session_detail::LandStunned> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.until); }
 };
 template <> struct Fields<session_detail::LandDrain> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.victims, v.charged); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.victims, v.charged, v.ready); }
 };
 template <> struct Fields<session_detail::LandVehicleTheft> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.thief, v.vehicle, v.original, v.started); }
@@ -55,6 +82,21 @@ template <> struct Fields<session_detail::LandConfusion> {
 };
 template <> struct Fields<session_detail::LandCable> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.target, v.root, v.started, v.release); }
+};
+
+template <> struct Fields<session_detail::LandCharge> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.owner, v.type, v.host, v.point, v.trigger, v.placed, v.armed, v.deadline, v.radius, v.kind, v.caster);
+    }
+};
+template <> struct Fields<session_detail::LandSummon> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.squad); }
+};
+template <> struct Fields<session_detail::LandSpawnClock> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.ready); }
+};
+template <> struct Fields<session_detail::LandDeployment> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.carrier, v.squad); }
 };
 
 template <> struct Fields<session_detail::LandAbilityMotion> {
@@ -133,8 +175,15 @@ template <> struct Fields<LandMotionGates> {
             v.animation_prevents_movement, v.deployment_almost_finished, v.turret_aligned);
     }
 };
+template <> struct Fields<LandPivotStep> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.clip, v.elapsed, v.rate, v.exit_after_step); }
+};
+inline bool stores_braking_step(const LandWalkerMotion& motion) { return motion.pivot_ticks[0] != 0; }
 template <> struct Fields<LandWalkerMotion> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.frames, v.steps, v.pivot_rate, v.cursor, v.variant); }
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.frames, v.steps, v.pivot_rate, v.pivot_ticks, v.pivot, v.cursor, v.variant, v.turn_only);
+        if (stores_braking_step(v)) a(v.prior_step);
+    }
 };
 template <> struct Fields<LandMovingMember> {
     // Section 28 keeps the base row intact and writes the stride after the ongoing effects.

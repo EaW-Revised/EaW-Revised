@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INFRASTRUCTURE = {
     "Create_Thread", "Create_Thread.Kill", "Create_Thread.Kill_All", "Create_Thread.Is_Thread_Active", "Thread", "Thread.Create", "Thread.Kill",
     "Thread.Kill_All", "Thread.Get_Current_ID", "GetThreadID",
-    "GetEvent", "GetEvent.Params", "GetEvent.Reset", "ThreadValue", "ThreadValue.Set",
+    "GetEvent", "GetEvent.Params", "GetEvent.Reset", "ThreadValue", "ThreadValue.Get", "ThreadValue.Set",
     "ThreadValue.Reset", "_ScriptExit", "GetCurrentTime", "GetCurrentTime.Frame", "GetCurrentTime.Galactic_Time",
     "Register_Event", "Cancel_Event", "require",
 }
@@ -183,7 +183,7 @@ def generate(effective: Path, manifest: dict, registrations: dict) -> dict:
                             "Static dynamic calls and ambiguous requires remain unresolved.",
                             "Standard library calls are partial until checked against sandbox policy; script helpers require their stock modules.",
                             "Tactical world bindings do not count as galactic bindings."],
-            "rules": ["WGA-32", "WGA-37..47", "WGA-450..451", "WST-53..57", "GAR-01..03"],
+            "rules": ["WGA-32", "WGA-37..47", "WGA-451", "WST-53..57", "GAR-01..03"],
             "counts": {"roots": len(seeds), "scripts": len(selected), "calls": sum(r["call_count"] for r in rows),
                        "unresolved": len(unresolved), "statuses": dict(sorted(Counter(r["status"] for r in rows).items()))},
             "scripts": [selected[p] for p in sorted(selected)], "rows": rows,

@@ -1,6 +1,7 @@
 #include "eawr/platform/live_game_session.hpp"
 #include "ai_plan_load_notes.hpp"
 #include "eawr/campaign/joiner_retreat.hpp"
+#include "eawr/core/beside.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/degradation_summary.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -9,9 +10,11 @@
 #include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
+#include "eawr/platform/save_agreement_log.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/tactical_feed.hpp"
+#include "eawr/platform/collision_debug_overlay_build.hpp"
 #include "../live_script_hide_requests.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
@@ -48,6 +51,7 @@
 #include "save_repository.hpp"
 #include "../script_presentation.hpp"
 #include "live_save_transport.hpp"
+#include "save_names.hpp"
 #include "../../campaign/galactic_ai_runtime.hpp"
 #include "../../campaign/galactic_ai_usability.hpp"
 
@@ -464,10 +468,13 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     // Tag tracing is process-wide, while its suppression scope is thread-local.
     // Retain the serial path when recording.
     const bool overlap = !data::tag_trace::enabled();
-    auto space_work = std::async(overlap ? std::launch::async : std::launch::deferred, [&] {
+    // A helper that cannot be started (core::run_beside) does its work where the result is taken, so a start never fails for
+    // want of a thread.
+    const auto prepare_space = [&] {
         core::gc_load::Scope space_step("prep.space_entry");
         return campaign::prepare_stock_space_entry(filesystem, catalog, data, types, plan, difficulty, ahead); // WGT-128: solo too
-    });
+    };
+    auto space_work = overlap ? core::run_beside(prepare_space) : std::async(std::launch::deferred, prepare_space);
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.services");
     auto services = campaign::prepare_live_campaign_services(filesystem, catalog, data, types, plan, difficulty);
     if (!services) return Result::failure(services.error());
@@ -476,11 +483,73 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     // The shared unit load reads only the mounted inputs and the immutable
     // plan. Overlap it with fresh root construction, then consume its result
     // at the original point. With tag tracing the deferred task is never run.
-    const auto policy = overlap && exact_checkpoint.empty() ? std::launch::async | std::launch::deferred : std::launch::deferred;
-    auto unit_work = std::async(policy, [&filesystem, &catalog, &plan] {
+    const auto load_tables = [&filesystem, &catalog, &plan] {
         core::gc_load::Scope load("prep.shared_unit_tables");
         return campaign::prepare_shared_unit_tables(filesystem, catalog, plan);
-    });
+    };
+    auto unit_work = (overlap && exact_checkpoint.empty() ? core::run_beside(load_tables)
+                                                          : std::async(std::launch::deferred, load_tables)).share();
+    // The helpers below wait for that load themselves; a refused load leaves them without shared tables, as it does this thread.
+    const auto tables_of = [](const auto& work) -> std::shared_ptr<const campaign::SharedUnitTables> {
+        const auto& loaded = work.get();
+        return loaded ? loaded.value() : nullptr;
+    };
+    // The galactic AI runtime preparation reads only the files, catalog, data, types, plan and the shared unit tables (never the
+    // space provider, the services, the root or the session), and it publishes nothing until its result is consumed at its
+    // original point below. A fresh start therefore starts it as soon as the shared tables are there, beside the root, the
+    // resolver inputs and the wait for the space preparation, instead of after them. Its inputs and arguments are the ones the consuming
+    // step would pass; only the thread differs. A campaign without a native AI seat first loads its story scripts here, as the
+    // consuming step does: they decide whether it gets the story-only runtime. With tag tracing, a checkpoint restore or a reseed
+    // beside a running campaign it stays where it was.
+    using AiRuntimeResult = core::Result<std::shared_ptr<const campaign::GalacticAiRuntimeSetup>>;
+    using StoryScriptsResult = core::Result<std::shared_ptr<const campaign::GalacticStoryScripts>>;
+    struct AiRuntimeWork final {
+        std::optional<StoryScriptsResult> story_scripts; // only without a native AI seat
+        std::optional<AiRuntimeResult> runtime;          // absent when no story script runs either
+    };
+    const auto load_story_scripts = [&filesystem, &data, &plan]() -> StoryScriptsResult {
+        auto plots = campaign::load_story_plots(filesystem, data, plan);
+        const std::vector<galactic::story::SubPlotDef> none;
+        return campaign::GalacticStoryScripts::load(filesystem,
+            plots ? std::span<const galactic::story::SubPlotDef>(plots.value().subplots)
+                  : std::span<const galactic::story::SubPlotDef>(none));
+    };
+    std::future<AiRuntimeWork> ai_runtime_work;
+    if (overlap && exact_checkpoint.empty() && services_only == nullptr && install_native_ai) {
+        const auto* fog = data.constant("AIUsesFogOfWarGalactic");
+        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::optional<bool>{false};
+        if (uses_fog) {
+            const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
+            ai_runtime_work = core::run_beside([&filesystem, &catalog, &data, &types, &plan, difficulty = std::string(difficulty),
+                ai_service_periods, classic_schedule, uses_fog = *uses_fog, unit_work, tables_of, stopped, load_story_scripts,
+                story_only = !campaign::galactic_ai_selects_any_player(data, plan)]() -> AiRuntimeWork {
+                const auto tables = tables_of(unit_work);
+                core::gc_load::Scope scope("prep.ai_runtime.overlapped");
+                AiRuntimeWork work;
+                if (stopped()) return work; // the consuming steps check it before they read the work
+                if (story_only) {
+                    work.story_scripts.emplace(load_story_scripts());
+                    if (!*work.story_scripts || !work.story_scripts->value()->runs_scripts() || stopped()) return work;
+                }
+                work.runtime.emplace(campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, plan, {},
+                    std::make_shared<sim::InlineExecutor>(), uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
+                    ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
+                    tables, story_only));
+                return work;
+            });
+        }
+    }
+    // The auto-resolver's inputs depend on the files, catalog, data, types and plan only (not on the space provider or the
+    // session), so a fresh start builds them beside the root too.
+    using ResolverInputsResult = core::Result<std::shared_ptr<const campaign::AutoResolverInputs>>;
+    std::future<std::optional<ResolverInputsResult>> resolver_work;
+    if (overlap && exact_checkpoint.empty())
+        resolver_work = core::run_beside([&filesystem, &catalog, &data, &types, &plan, unit_work, tables_of, stopped]() -> std::optional<ResolverInputsResult> {
+            const auto tables = tables_of(unit_work);
+            if (stopped()) return std::nullopt;
+            core::gc_load::Scope scope("prep.resolver_inputs");
+            return campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, tables);
+        });
     // Fresh root construction does not consume the space provider. Keep it on
     // this thread, and defer its refusal until all earlier stages have passed.
     // Checkpoint restore uses the provider and remains after the join.
@@ -489,9 +558,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         step.emplace("prep.root");
         fresh_root.emplace(campaign::CampaignRoot::create(campaign::CampaignSetupPlan(plan), services.value()));
     }
-    // The main thread would now wait for the space preparation. The auto-resolver's inputs depend on the files, catalog,
-    // data, types and plan only (not on the space provider or the session), so they are built in that wait and shared,
-    // immutable, by the fresh conflict setup below and by every checkpoint restore. A refusal here is not raised: the
+    // The auto-resolver's inputs are shared, immutable, by the fresh conflict setup below and by every checkpoint restore
+    // (which builds them here, in the wait for the space preparation). A refusal here is not raised: the
     // later setup rebuilds the inputs itself and refuses at its usual point with its usual error. With tag tracing the
     // serial path stays (the setup builds them inline).
     // The unit-table load behind the resolver inputs, the AI selection content and the object-query catalog is one load of
@@ -501,37 +569,27 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     std::shared_ptr<const campaign::SharedUnitTables> shared_tables;
     if (overlap) {
         step.reset();
-        if (auto loaded = unit_work.get(); loaded) shared_tables = std::move(loaded).value();
+        shared_tables = tables_of(unit_work);
+        unit_work = {}; // the tables are released with their last user, not with this function
     }
     if (stopped()) return cancelled();
-    // The galactic AI runtime preparation reads only the files, catalog, data, types, plan and the shared unit tables (never the
-    // space provider, the services, the root or the session), and it publishes nothing until its result is consumed at its
-    // original point below. A fresh start therefore starts it as soon as the shared tables are there, beside the resolver
-    // inputs and the wait for the space preparation, instead of after them. Its inputs and arguments are the ones the consuming
-    // step would pass; only the thread differs. With tag tracing, a checkpoint restore, a reseed beside a running campaign or a
-    // campaign without a native AI seat it stays where it was.
-    using AiRuntimeResult = core::Result<std::shared_ptr<const campaign::GalacticAiRuntimeSetup>>;
-    std::future<AiRuntimeResult> ai_runtime_work;
-    if (overlap && exact_checkpoint.empty() && services_only == nullptr && install_native_ai
-        && campaign::galactic_ai_selects_any_player(data, plan)) {
-        const auto* fog = data.constant("AIUsesFogOfWarGalactic");
-        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::optional<bool>{false};
-        if (uses_fog) {
-            const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
-            ai_runtime_work = std::async(std::launch::async, [&filesystem, &catalog, &data, &types, &plan, difficulty = std::string(difficulty),
-                ai_service_periods, classic_schedule, uses_fog = *uses_fog, tables = shared_tables, stopped]() -> AiRuntimeResult {
-                core::gc_load::Scope scope("prep.ai_runtime.overlapped");
-                if (stopped()) return AiRuntimeResult::failure(diagnostic("EAWR-SAVE-0104", "Campaign preparation cancelled."));
-                return campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, plan, {},
-                    std::make_shared<sim::InlineExecutor>(), uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
-                    ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
-                    tables, false);
-            });
-        }
-    }
+    // A campaign without a native AI seat installs its object scripts itself. Reading them needs the files, catalog and plan
+    // only, so a fresh start reads them here, beside the rest, and the installing step below takes the result.
+    std::future<core::Result<std::shared_ptr<const campaign::GalacticObjectScripts>>> world_scripts_work;
+    if (overlap && exact_checkpoint.empty() && services_only == nullptr
+        && (!install_native_ai || !campaign::galactic_ai_selects_any_player(data, plan)))
+        world_scripts_work = core::run_beside([&filesystem, &catalog, &plan] {
+            core::gc_load::Scope scope("prep.world_scripts.overlapped");
+            return campaign::load_world_object_scripts(filesystem, catalog, plan);
+        });
     if (overlap) {
-        step.emplace("prep.resolver_inputs");
-        if (auto built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables); built) resolver_inputs = std::move(built).value();
+        std::optional<ResolverInputsResult> built;
+        if (resolver_work.valid()) built = resolver_work.get();
+        else {
+            step.emplace("prep.resolver_inputs");
+            built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables);
+        }
+        if (built && *built) resolver_inputs = std::move(*built).value();
     }
     step.reset();
     if (stopped()) return cancelled();
@@ -637,7 +695,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     // Resolve effective mod-authored flags once, outside the publication loop.
     std::map<galactic::TypeId, bool> prevented_types;
     for (const auto& type : types.types) {
-        auto effective = catalog.resolve(type.name, data::Category::game_object);
+        auto effective = catalog.resolve_shared(type.name, data::Category::game_object);
         if (!effective) {
             // CGS-07: a variant whose base resolves to no object keeps its own authored tags (the type table lists the
             // unresolved base as an issue).
@@ -650,7 +708,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             continue;
         }
         bool prevents = false;
-        if (const auto* value = effective.value().value("Prevents_Story_Campaign_Autoresolve")) {
+        if (const auto* value = effective.value()->value("Prevents_Story_Campaign_Autoresolve")) {
             data::tag_trace::used(value->value);
             prevents = data::retail::boolean(value->value.raw_text).value_or(false);
         }
@@ -670,6 +728,12 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     bool story_only = false;
     bool old_without_native = false;
     std::vector<std::string> optional_runtime_notes;
+    AiRuntimeWork ai_work;
+    if (ai_runtime_work.valid()) {
+        step.emplace("prep.ai_runtime.wait");
+        ai_work = ai_runtime_work.get(); // also releases the work's own hold on the shared tables
+    }
+    if (stopped()) return cancelled();
     if (install_native_ai && !has_ai) {
         if (!exact_checkpoint.empty()) {
             auto parsed_checkpoint = checkpoint::parse_checkpoint(exact_checkpoint);
@@ -680,11 +744,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             if (!saved_ai) return Result::failure(saved_ai.error());
             old_without_native = !saved_ai.value().state.has_value();
         }
-        auto plots = campaign::load_story_plots(filesystem, data, campaign_plan);
-        const std::vector<galactic::story::SubPlotDef> none;
-        auto scripts = campaign::GalacticStoryScripts::load(filesystem,
-            plots ? std::span<const galactic::story::SubPlotDef>(plots.value().subplots)
-                  : std::span<const galactic::story::SubPlotDef>(none));
+        auto scripts = ai_work.story_scripts ? std::move(*ai_work.story_scripts) : load_story_scripts();
         if (!scripts) {
             // A campaign with no AI controller started before the scripts were hosted for it: a legacy save did not need
             // them and a fresh start never required them. A script file the host cannot take must not turn that start or
@@ -700,9 +760,10 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     std::shared_ptr<const campaign::GalacticAiRuntimeSetup> installed_runtime;
     const auto observed_view = std::make_shared<campaign::GalacticAiRuntimeView>();
     std::function<core::Result<void>(campaign::GameSession&)> install_world_objects;
+    SaveNames::Source save_names;
     const auto base_restore = configuration->restore;
     if (!install_native_ai || !has_ai) {
-        auto content = campaign::load_world_object_scripts(filesystem, catalog, campaign_plan);
+        auto content = world_scripts_work.valid() ? world_scripts_work.get() : campaign::load_world_object_scripts(filesystem, catalog, campaign_plan);
         if (!content) return Result::failure(content.error());
         if (!content.value()->types().empty()) {
             campaign::GalacticStoryPlayers players;
@@ -712,6 +773,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
                     campaign::story_player_human(campaign_plan, binding.player.player_id), false, binding.display_name}); // #7102
             players.local_player = campaign_plan.solo_reference_human();
             players.shared_local_player = campaign::shared_story_local_player(campaign_plan);
+            players.multiplayer = campaign_plan.mode() == campaign::CampaignSetupMode::multiplayer;
             auto next = galactic::TypeId{};
             for (const auto& binding : campaign_plan.type_bindings()) {
                 players.types.emplace_back(binding.original_type, binding.id);
@@ -727,7 +789,10 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
                 players.types.emplace_back(location.original_type, ++next);
                 players.planets.emplace_back(location.original_type, location.planet->id);
             }
-            campaign::assign_unplaced_object_types(catalog, next, players);
+            if (campaign::assign_unplaced_object_types(catalog, next, players, campaign_plan.type_bindings()))
+                return Result::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Unplaced type identity exhausted."));
+            save_names.script_types = players.types; save_names.unused_types = players.unplaced_types;
+            save_names.scripts.push_back({checkpoint::script_host_object, {content.value(), &content.value()->modules()}});
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &filesystem;
             input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
             for (const auto& [name, id] : players.types) { (void)id; input.types.push_back(name); }
@@ -816,7 +881,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             // A reseed prepares beside a running campaign, whose preparation registered the process-wide lane pool.
             if (!services_only) configure_galactic_ai_lane_executor();
             // Started beside the space preparation above when its inputs allowed it (same arguments; only the thread differs).
-            auto runtime = ai_runtime_work.valid() ? ai_runtime_work.get() : campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
+            auto runtime = ai_work.runtime ? std::move(*ai_work.runtime) : campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
                 std::make_shared<sim::InlineExecutor>(), *uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
                 ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
                 shared_tables, story_only);
@@ -876,12 +941,29 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         }
     }
     shared_tables.reset(); // also when no native AI was prepared: the shared load is never kept past the runtime preparation
+    if (installed_runtime) {
+        // The runtime hosts every script of the campaign, and its type identities are the ones the scripts hold.
+        const auto& runtime = *installed_runtime;
+        save_names.script_types = runtime.story_players.types; save_names.unused_types = runtime.story_players.unplaced_types;
+        for (const auto& [planet, type] : runtime.story_players.planet_types) { (void)planet; save_names.planet_types.push_back(type); }
+        save_names.scripts.clear();
+        save_names.scripts.push_back({checkpoint::script_host_ai, {installed_runtime, &runtime.modules}});
+        if (runtime.story_scripts) for (const auto* modules : {&runtime.story_scripts->modules(), &runtime.story_scripts->scoring_modules()})
+            save_names.scripts.push_back({checkpoint::script_host_story, {installed_runtime, modules}});
+        if (runtime.object_scripts) save_names.scripts.push_back({checkpoint::script_host_object, {installed_runtime, &runtime.object_scripts->modules()}});
+    }
+    save_names.catalog = kept_catalog;
+    save_names.files = scoring_files;
+    save_names.abilities = services.value().numbered_abilities;
+    configuration->save_names = std::make_shared<const SaveNames>(std::move(save_names), campaign_plan);
     if (services_only) {
         configuration->configure_native_ai = {}; // as below: a restore installs through `restore`
         *services_only = std::move(configuration);
         return Result::success(nullptr);
     }
     if (stopped()) return cancelled();
+    // A restore installs through `restore`: drop the fresh runtime the configuration check prepared before the save is decoded.
+    if (!exact_checkpoint.empty()) configuration->configure_native_ai = {};
     // Restore prepares fresh mounted services without startup placement or AI decisions.
     std::vector<core::LoadNote> restore_notes; // #8946: script bindings of the save mapped by name
     auto root = [&]() -> core::Result<campaign::CampaignRoot> {
@@ -1046,7 +1128,9 @@ public:
         initialize();
     }
     void initialize(bool recovering = false) {
+        story_feed_.play_movies(options_.story_movies && !options_.step_driver);
         script_faults_ = ScriptFaultLedger(options_.fault_files);
+        if (!options_.manual_ability_players.empty()) session_->set_manual_ability_players(options_.manual_ability_players);
         debug_used_.store(session_->debug_used().used(), std::memory_order_relaxed);
         debug_permitted_.store(galactic::debug_console_permitted(session_->galaxy().setup()), std::memory_order_relaxed);
         maximum_tech_.store(galactic::supported_tech_level(session_->galaxy().setup()), std::memory_order_relaxed);
@@ -1065,6 +1149,8 @@ public:
         // A recovery may follow reverted Lua edits, which do not bump the engine's listener revision: rebuild from scratch.
         click_listeners_.reset();
         refresh_click_listeners();
+        story_extra_texts_.reset(); // likewise
+        refresh_story_extra_texts();
         refresh_story_speech();
         const auto snapshot = session_->galaxy().snapshot();
         frame_ = {snapshot, snapshot, Clock::now(), session_->completed_tick(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}};
@@ -1129,6 +1215,7 @@ public:
             // WGP-53's ownership notice stays before its credited reward cue.
             pending_feedback_.push_back(notice);
         });
+        settle_story_movie(); // the movie of a loaded game is not played again
         publish_view_frames();
         if (!recovering) publish_preparation();
     }
@@ -1219,6 +1306,25 @@ public:
         view_frames_ = std::move(next);
         multiplayer_arbitration_ = session_->galaxy().multiplayer();
     }
+    // WAR-08/10/75: a story campaign's excluded planet or prevention unit leaves the prompt with Begin only. A presentation
+    // fact: the recorded arbitration is untouched. A battle that cannot be fought here, or whose start was refused, keeps
+    // Auto-Resolve, or the prompt would have no way out.
+    void publish_auto_resolve_exclusion(const CampaignServiceConfiguration& services) {
+        if (!frame_.pending_conflict || !frame_.tactical_available || !services.retreat_policy
+            || refused_choice_ == frame_.pending_conflict->conflict.id) return;
+        const auto policy = services.retreat_policy(frame_.pending_conflict->conflict);
+        // An unknown prevention scan (the flattened force list omits an outer container) does not take the button away.
+        if (!policy || policy->multiplayer || !(policy->planet_excluded || policy->story_prevented.value_or(false))) return;
+        const auto begin_only = [](std::shared_ptr<const campaign::PendingConflictView>& published) {
+            if (!published) return;
+            auto view = std::make_shared<campaign::PendingConflictView>(*published);
+            view->arbitration.forced_tactical = true;
+            if (view->alert) { view->alert->single_button = true; view->alert->resolve_admitted = false; }
+            published = std::move(view);
+        };
+        begin_only(frame_.pending_conflict);
+        for (auto& [seat, view] : view_frames_) { (void)seat; begin_only(view.pending_conflict); }
+    }
     void publish_preparation(std::unique_lock<std::mutex>* publication_lock = nullptr) {
         if (!frame_.conflict) { loading_.clear(); prepared_battle_.reset(); prepared_conflict_ = 0; }
         if (!options_.services) return;
@@ -1236,6 +1342,7 @@ public:
                 frame_.tactical_refusal_code = capability.error().code;
             }
         }
+        publish_auto_resolve_exclusion(services);
         if (frame_.conflict && (services.presentation || services.loading_presentation)) {
             if (prepared_conflict_ != frame_.conflict->id) {
                 const auto conflict = frame_.conflict;
@@ -1299,6 +1406,9 @@ public:
         stop_locked();
     }
     void stop_locked() {
+        // Once: the destructor's call after a stop() must not write the diagnostics again (it may run on another thread).
+        if (stopped_) return;
+        stopped_ = true;
         {
             const std::lock_guard lock(mutex_);
             stopping_ = true;
@@ -1326,6 +1436,12 @@ public:
         // A bounded wait: a stuck trace file never holds the session end.
         if (auto& trace = gc_profile::TickTrace::instance(); trace.active()) static_cast<void>(trace.flush());
         gc_profile::write_ai_stats_report_from_environment(); // diagnostics only: the AI counters of a live run (EAWR_PROFILE_GALACTIC_AI_REPORT)
+    }
+
+    void stop_for_retirement() {
+        stop();
+        const std::lock_guard state_lock(state_mutex_);
+        if (session_) session_->settle_scripts();
     }
 
     core::Result<std::shared_ptr<const CampaignEndView>> consume_campaign_result(
@@ -1425,30 +1541,46 @@ public:
     }
 
     // Observer only: the disk phase of the agreed save's log line (#8828). The write itself is unchanged.
-    static void finish_write_times(const std::shared_ptr<SaveWriteTimes>& times, const Clock::time_point from) {
+    static void finish_write_times(const std::shared_ptr<SaveWriteTimes>& times, const Clock::time_point from,
+        const core::Diagnostic* failure = nullptr) {
         if (!times) return;
+        if (failure) times->failure = failure->code + ": " + failure->message;
         times->disk_us.store(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             Clock::now() - from).count()), std::memory_order_relaxed);
         times->done.store(true, std::memory_order_release);
     }
-    void write_disk_save(const auto& job) {
+    // Caller holds mutex_. The names belong to the campaign that was captured, also when a campaign switch follows.
+    void queue_disk_save(const std::uint64_t token, LiveSaveRequest request, checkpoint::Checkpoint snapshot,
+        std::shared_ptr<SaveWriteTimes> times = {}) {
+        disk_saves_.push_back({token, std::move(request), std::move(snapshot), std::move(times),
+            options_.services ? options_.services->save_names : nullptr});
+        disk_wake_.notify_one();
+    }
+    void write_disk_save(auto& job) {
         const auto disk_from = Clock::now();
         try {
             const auto publisher = std::this_thread::get_id();
+            // The highest section ids, so they go last. Made here: the first save's hashing never holds the simulation.
+            if (job.names) for (const auto& section : {job.names->section(), job.names->script_texts()})
+                if (section) job.snapshot.sections.push_back(*section);
             const auto bytes = checkpoint::write_save_file(job.snapshot);
             const auto written = bytes ? save_detail::write(options_.saves.directory, job.request.name, bytes.value(), job.request.overwrite)
                                        : core::Result<void>::failure(bytes.error());
-            finish_write_times(job.times, disk_from);
+            finish_write_times(job.times, disk_from, written ? nullptr : &written.error());
             const std::lock_guard lock(mutex_);
+            if (!job.token) { if (!written) rejected_.push_back(written.error()); return; } // #8806: a copy nobody waits for
             auto& outcome = save_outcomes_.at(job.token);
             outcome.published_off_capture_thread = written && publisher != job.capture_thread;
             outcome.phase = written ? LiveSavePhase::completed : LiveSavePhase::failed;
             if (!written) outcome.diagnostic = written.error();
         } catch (const std::exception& error) {
-            finish_write_times(job.times, disk_from);
+            auto failure = diagnostic("EAWR-SAVE-0101", error.what());
+            // The write may have settled the line already: a reader can hold the times from then on.
+            if (job.times && !job.times->done.load(std::memory_order_acquire)) finish_write_times(job.times, disk_from, &failure);
             const std::lock_guard lock(mutex_);
+            if (!job.token) { rejected_.push_back(std::move(failure)); return; }
             auto& outcome = save_outcomes_.at(job.token); outcome.phase = LiveSavePhase::failed;
-            outcome.diagnostic = diagnostic("EAWR-SAVE-0101", error.what());
+            outcome.diagnostic = std::move(failure);
         }
         published_.notify_all();
     }
@@ -1525,6 +1657,14 @@ public:
         click_revision_ = revision;
         click_listeners_ = std::make_shared<const std::vector<std::string>>(engine ? engine->click_listeners() : std::vector<std::string>{});
     }
+    // WST-56/68: the events' extra dialog lines, copied only after a Lua edit changed them. Caller holds mutex_.
+    void refresh_story_extra_texts() {
+        const auto* engine = session_ ? session_->story_engine() : nullptr;
+        const auto revision = engine ? engine->extra_text_revision() : 0;
+        if (story_extra_texts_ && revision == story_extra_text_revision_) return;
+        story_extra_text_revision_ = revision;
+        story_extra_texts_ = engine ? engine->extra_texts() : std::vector<sim::galactic::story::ExtraText>{};
+    }
     // WST-108..110: the story's speech lines for the presentation, which plays them and reports each one finished
     // (StorySpeechDone). Caller holds mutex_.
     void refresh_story_speech() {
@@ -1549,8 +1689,29 @@ public:
             story_speech_ = std::make_shared<const sim::galactic::story::SpeechQueue>(engine->speech());
     }
 
+    // WST-73: the story waits for its full-screen movie's end. A host that plays movies reports it (story_movie_finished). One that
+    // plays none, a movie without a name and the movie of a loaded game end at once: the report goes into the next step, on this
+    // thread, so a run without a viewer gives the same orders at the same ticks every time. Caller holds mutex_.
+    void settle_story_movie() {
+        const auto* engine = session_ ? session_->story_engine() : nullptr;
+        story_movie_ = engine ? engine->movie() : 0;
+        if (story_movie_reported_ != story_movie_) story_movie_reported_ = 0; // the reported end arrived
+        if (!story_feed_.plays(story_movie_)) report_story_movie();
+    }
+    // One report per movie, by the first human seat: the end has no owner. Caller holds mutex_.
+    void report_story_movie() {
+        if (story_movie_ == 0 || story_movie_ == story_movie_reported_ || !frame_.latest) return;
+        for (const auto& seat : frame_.latest->seats()) {
+            if (seat.kind != galactic::SeatKind::human || !seat.active) continue;
+            story_movie_reported_ = story_movie_;
+            order_inbox_.push_back(LiveGameOrder{seat.seat_id, galactic::StoryMovieDone{story_movie_}, {}});
+            return;
+        }
+    }
+
     void publish_story_notices(core::Result<campaign::GameTick>& stepped, const galactic::PlayerId observer) {
         refresh_click_listeners();
+        refresh_story_extra_texts();
         refresh_story_speech();
         for (auto& attach : stepped.value().particle_attaches) {
             particle_feed_.emplace_back(++particle_cursor_, std::move(attach));
@@ -1560,6 +1721,7 @@ public:
         story_feed_.publish(stepped.value().story_presentation, [this](sim::galactic::story::Player owner) {
             return session_ ? session_->story_goals(owner) : nullptr;
         });
+        settle_story_movie();
         story_notice_publications_.clear();
         frame_.story_notices.reset();
         if (!stepped.value().story_notices.empty()) {
@@ -1742,15 +1904,17 @@ public:
             const auto ms = [](const Clock::time_point from, const Clock::time_point to) {
                 return std::chrono::duration<double, std::milli>(to - from).count();
             };
-            LiveTickCost cost{stepped.value().completed_tick, ms(step_started, step_done),
-                {{"command-source", ms(step_started, source_done)}, {"session-step", ms(source_done, step_done)}}};
+            LiveTickCost cost = next_tick_cost(costs_, tick_cost_history);
+            cost.tick = stepped.value().completed_tick;
+            cost.total_ms = ms(step_started, step_done);
+            cost.phases.push_back({"command-source", ms(step_started, source_done)});
+            cost.phases.push_back({"session-step", ms(source_done, step_done)});
             // #6933: the opt-in per-tick series (EAWR_GC_TICK_TRACE); one bool test when off.
             if (auto& trace = gc_profile::TickTrace::instance(); trace.active())
                 trace.record(cost.tick, cost.total_ms, cost.phases[0].ms, cost.phases[1].ms);
             if (feed_.enabled()) publish_diag(stepped.value(), cost.total_ms, cost.phases[0].ms, cost.phases[1].ms);
             else if (gc_profile_owned_) { release_gc_feed(); gc_profile_owned_ = false; }
             costs_.push_back(std::move(cost));
-            if (costs_.size() > tick_cost_history) costs_.pop_front();
         }
         // Stage new diagnostics after the deterministic owner commit. Normal
         // ticks read only the cached count; the presentation caller owns sink I/O.
@@ -1768,6 +1932,7 @@ public:
             capture_saves(stepped.value(), orders, commands);
         }
         hashes_.push_back(std::move(stepped.value().state_hash));
+        if (options_.tick_hash_history != 0 && hashes_.size() > options_.tick_hash_history) hashes_.pop_front();
         const auto previous_result = frame_.result;
         const auto previous_result_context = frame_.result_conflict;
         const auto previous_hero_returns = frame_.hero_returns;
@@ -1820,8 +1985,10 @@ public:
             published_outcome_view_ = outcome ? outcome_view(*outcome) : nullptr;
         }
         frame_.auto_resolve_outcome = published_outcome_view_;
-        for (const auto& response : stepped.value().battle_choice_responses)
+        for (const auto& response : stepped.value().battle_choice_responses) {
             choice_responses.push_back({response.conflict, 0, response.seat, response.refusal});
+            if (!response.refusal.empty()) refused_choice_ = response.conflict;
+        }
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
         {
@@ -1987,12 +2154,31 @@ public:
         }
     }
 
+    // Both sides of the startup barrier use the same publication, under mutex_.
+    bool opening_boundary() const {
+        return frame_.session_tick >= opening_ticks || story_feed_.movie() || opening_movie_finished_ || frame_.conflict
+            || frame_.pending_conflict || frame_.battle || frame_.summary_hold != 0 || frame_.campaign_switch;
+    }
+
     bool await_tick_input(const std::uint64_t tick, const bool in_battle, bool& paused,
         const auto& due_order, const auto& due_command, std::vector<LiveGameOrder>& orders,
         std::vector<galactic::GameCommand>& commands, LivePaceSchedule& schedule,
         std::uint32_t& battle_rate, bool& commanded, bool& paced) {
         {
             std::unique_lock lock(mutex_);
+            if (opening_ && opening_boundary()) {
+                wake_.wait(lock, [&] { return stopping_ || presentation_ready_; });
+                if (stopping_) return false;
+                // Time spent building the view must not become catch-up ticks.
+                schedule.rebase(Clock::now(), schedule.interval());
+            }
+            // WST-73: a full-screen story movie holds the next step, unless it follows another movie's end. The time it took is
+            // no backlog.
+            if (story_feed_.movie_holds()) {
+                wake_.wait(lock, [&] { return stopping_ || !story_feed_.movie_holds(); });
+                if (stopping_) return false;
+                schedule.rebase(Clock::now(), schedule.interval());
+            }
             // ADR-019: creation publishes tick zero, but presentation may still
             // be loading. This wait belongs only to the live pacer.
             if (in_battle) {
@@ -2111,16 +2297,61 @@ public:
         const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
         auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted);
         if (!saved) return saved;
-        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
+        if (auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat)) {
+            identity->this_pc_only = true; // #8876: the list tells it apart from a save every player agreed to
             saved.value().sections.push_back(save_detail::encode_campaign(*identity));
-        const auto build = core::build_identity();
-        saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
-            std::vector<std::uint8_t>(build.begin(), build.end())});
+        }
+        saved.value().sections.push_back(checkpoint::encode_build_identity(core::build_identity()));
         if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
         return saved;
     }
 
+    // The agreed container with this peer's own optional sections, ready for the disk.
+    core::Result<checkpoint::Checkpoint> agreed_save_file(AgreedGameSave& saved, const galactic::SeatId seat,
+        const std::vector<std::uint8_t>& presentation_hints) const {
+        // The agreed capture already holds the parsed container: edit its sections here instead of parsing the bytes again.
+        auto container = saved.container ? core::Result<checkpoint::Checkpoint>::success(std::move(*saved.container))
+                                         : checkpoint::parse_checkpoint(saved.bytes);
+        if (!container) return container;
+        const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
+        auto description = mods::encode_description(mounted);
+        if (!description) return core::Result<checkpoint::Checkpoint>::failure(
+            diagnostic("EAWR-SAVE-0103", "Mounted mod description is invalid or too large."));
+        for (auto& section : container.value().sections)
+            if (section.id == static_cast<std::uint16_t>(checkpoint::SectionId::mod_list)) section.bytes = std::move(*description);
+        if (!presentation_hints.empty()) container.value().sections.push_back({
+            static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, presentation_hints});
+        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), seat))
+            container.value().sections.push_back(save_detail::encode_campaign(*identity));
+        if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
+        return container;
+    }
+
+    // #8806: this peer's own file of a prebattle autosave another peer requested. The player asked for nothing here, so it has no
+    // token and no outcome: it neither blocks nor retries a save of this peer. A failed write is named in the save log line and in
+    // rejected_orders().
+    void publish_save_copy(AgreedGameSave saved) {
+        const auto publish_from = Clock::now();
+        const auto drop = [&](core::Diagnostic failure) {
+            finish_write_times(saved.write_times, publish_from, &failure);
+            rejected_.push_back(std::move(failure));
+        };
+        if (options_.saves.directory.empty()) { // set up without saves: the log line says so, and nothing was refused
+            const auto none = diagnostic("EAWR-SAVE-0101", "this peer has no save directory");
+            return finish_write_times(saved.write_times, publish_from, &none);
+        }
+        LiveSaveRequest request;
+        request.seat = *saved.copy_for; request.name = "Auto Save"; request.overwrite = true;
+        request.autosave = true; request.prebattle = true;
+        auto container = agreed_save_file(saved, request.seat, request.presentation_hints);
+        if (!container) return drop(container.error());
+        if (saved.write_times) saved.write_times->publish_us.store(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - publish_from).count()), std::memory_order_relaxed);
+        queue_disk_save(0, std::move(request), std::move(container).value(), std::move(saved.write_times));
+    }
+
     void publish_agreed_save(AgreedGameSave saved) {
+        if (saved.copy_for) return publish_save_copy(std::move(saved));
         const auto found = save_requests_.find(saved.event.value);
         if (found == save_requests_.end() || found->second.seat != saved.event.producer) return;
         const auto token = found->first; auto request = std::move(found->second); save_requests_.erase(found);
@@ -2148,34 +2379,19 @@ public:
         const auto publish_from = Clock::now();
         // The log line's publish and disk fields (#8828): settled here on every exit that never reaches the disk thread.
         const auto times = saved.write_times;
-        const auto settle_times = [&](const bool queued) {
+        const auto settle_times = [&](const bool queued, const core::Diagnostic* failure = nullptr) {
             if (!times) return;
+            if (failure) times->failure = failure->code + ": " + failure->message;
             times->publish_us.store(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - publish_from).count()), std::memory_order_relaxed);
             if (!queued) times->done.store(true, std::memory_order_release);
         };
-        if (saved.failure) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = std::move(saved.failure); return; }
-        // The agreed capture already holds the parsed container: edit its sections here instead of parsing the bytes again.
-        auto container = saved.container ? core::Result<checkpoint::Checkpoint>::success(std::move(*saved.container))
-                                         : checkpoint::parse_checkpoint(saved.bytes);
-        if (!container) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = container.error(); return; }
-        const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
-        auto description = mods::encode_description(mounted);
-        if (!description) {
-            settle_times(false);
-            outcome.phase = LiveSavePhase::failed;
-            outcome.diagnostic = diagnostic("EAWR-SAVE-0103", "Mounted mod description is invalid or too large."); return;
-        }
-        for (auto& section : container.value().sections)
-            if (section.id == static_cast<std::uint16_t>(checkpoint::SectionId::mod_list)) section.bytes = std::move(*description);
-        if (!request.presentation_hints.empty()) container.value().sections.push_back({
-            static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, request.presentation_hints});
-        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
-            container.value().sections.push_back(save_detail::encode_campaign(*identity));
-        if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
+        if (saved.failure) { settle_times(false, &*saved.failure); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = std::move(saved.failure); return; }
+        auto container = agreed_save_file(saved, request.seat, request.presentation_hints);
+        if (!container) { settle_times(false, &container.error()); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = container.error(); return; }
         outcome.phase = LiveSavePhase::captured;
         settle_times(true);
-        disk_saves_.push_back({token, std::move(request), std::move(container).value(), times}); disk_wake_.notify_one();
+        queue_disk_save(token, std::move(request), std::move(container).value(), times);
     }
 
     // Called under both session and publication locks, after the admitted save tick.
@@ -2193,7 +2409,10 @@ public:
                     tick.completed_tick);
             if (event.kind == galactic::GalacticEventKind::save_rejected) {
                 outcome.phase = LiveSavePhase::rejected;
-                outcome.diagnostic = diagnostic("EAWR-SAVE-0103", "Save request refused by session admission.");
+                // #11344: the player reads this text. WGS-33: a quick save is never written in a multiplayer game; the ordinary save is.
+                outcome.diagnostic = diagnostic("EAWR-SAVE-0103", request.quick && session_->galaxy().multiplayer()
+                    ? "Quick save is not available in a multiplayer game. To save, press Esc and choose Save Game."
+                    : "The game cannot be saved at this moment. Try again in a few seconds.");
                 continue;
             }
             auto identities = checkpoint::game_identities(session_->galaxy().setup());
@@ -2232,13 +2451,10 @@ public:
             }
             if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
                 saved.value().sections.push_back(save_detail::encode_campaign(*identity));
-            const auto build = core::build_identity();
-            saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
-                std::vector<std::uint8_t>(build.begin(), build.end())});
+            saved.value().sections.push_back(checkpoint::encode_build_identity(core::build_identity()));
             if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
             outcome.phase = LiveSavePhase::captured;
-            disk_saves_.push_back({token, std::move(request), std::move(saved).value()});
-            disk_wake_.notify_one();
+            queue_disk_save(token, std::move(request), std::move(saved).value());
         }
     }
 
@@ -2282,7 +2498,8 @@ public:
         const auto& seats = session_->galaxy().setup().seats;
         // Multiplayer deviation from retail (WGS-33, owner #7852): the lowest active human seat writes the reserved
         // autosave when the conflict prompt opens. The request is a lockstep command, so every peer captures the
-        // same barrier state; no choice order is delayed (remote seats may choose at any agreed tick).
+        // same barrier state. While that barrier is open the session takes no input: the driver holds the choices given in the
+        // meantime and submits them once it clears (#8802), so none is lost and remote seats choose at any agreed tick after it.
         if (session_->galaxy().multiplayer()) {
             if (!options_.step_driver) return;
             // One agreed writer on every peer: the lowest active human seat of the live roster. After a host drop it
@@ -2290,6 +2507,18 @@ public:
             const auto live_seats = session_->galaxy().seats();
             const auto host = std::find_if(live_seats.begin(), live_seats.end(), [](const auto& seat) {
                 return seat.kind == galactic::SeatKind::human && seat.active; });
+            // #8828 D: the skip decision is agreed state only (the completed tick and the tick of the last COMMITTED agreed save, both
+            // identical on every peer), and EVERY peer takes it when the prompt first shows, so a successor writer after a host drop
+            // holds the same answer and the prompt stays unsaved. The first prompt of a session or after a load always saves.
+            if (prebattle_skip_checked_ != pending->id) {
+                prebattle_skip_checked_ = pending->id;
+                const auto gap = options_.saves.prebattle_autosave_gap_ticks;
+                if (!platform::prebattle_autosave_due(last_agreed_save_tick_, tick, gap) && prebattle_saved_ != pending->id) {
+                    prebattle_saved_ = pending->id;
+                    options_.step_driver->save_log_line(platform::format_prebattle_skip_line(tick, *last_agreed_save_tick_, gap));
+                    return;
+                }
+            }
             if (host == live_seats.end() || !options_.step_driver->may_save(host->seat_id) || prebattle_saved_ == pending->id) return;
             prebattle_saved_ = pending->id;
             if (std::exchange(skip_next_prebattle_autosave_, false)) return;
@@ -2490,6 +2719,9 @@ public:
                 if (auto saved = options_.step_driver->take_agreed_save()) {
                     const std::lock_guard lock(mutex_); publish_agreed_save(std::move(*saved));
                 }
+                // #8828 D: the pre-battle autosave window restarts when an agreed save COMMITTED (any kind: manual, quick, autosave,
+                // pre-battle), the same tick on every peer. A request that was refused or failed commits nothing, so it restarts nothing.
+                if (const auto committed = options_.step_driver->last_agreed_save_tick()) last_agreed_save_tick_ = committed;
                 // #8807: a match that ended can run no barrier; a save click waiting for one settles now.
                 if (options_.step_driver->saves_closed()) {
                     const std::lock_guard lock(mutex_);
@@ -2512,7 +2744,7 @@ public:
                         PublicationTiming publish_timing("publish", options_.publication_timing_log);
                         std::unique_lock lock(mutex_);
                         publish_timing.acquired();
-                        for (const auto seat : options_.step_driver->clock_refusals()) battle_pause_requests_.erase(seat);
+                        for (const auto seat : options_.step_driver->pause_refusals()) battle_pause_requests_.erase(seat);
                         publish_completed_tick(stepped, step_started, step_started + source_time, step_done,
                             no_orders, no_commands, choice_responses, lock, staged_views);
                         for (const auto& execution : stepped.value().tactical_input_executions) {
@@ -2547,7 +2779,7 @@ public:
         }
         {
             std::unique_lock lock(mutex_);
-            wake_.wait(lock, [&] { return stopping_ || !options_.await_presentation || presentation_ready_; });
+            wake_.wait(lock, [&] { return stopping_ || !options_.await_presentation || opening_ || presentation_ready_; });
             if (stopping_) return;
         }
         if (options_.step_driver) { lockstep_loop(); return; }
@@ -2728,8 +2960,13 @@ public:
     std::shared_ptr<const campaign::AutoResolveOutcomeApplication> published_outcome_;
     std::shared_ptr<const LiveAutoResolveOutcome> published_outcome_view_;
     std::map<sim::SeatId, LiveBattleChoiceResponse> choice_responses_;
+    sim::EntityId refused_choice_{}; // the last conflict whose battle choice the session refused
     sim::EntityId prebattle_saved_{};            // simulation thread only (WGS-142)
     bool skip_next_prebattle_autosave_{};        // restored from the autosave itself (WGS-142)
+    sim::EntityId prebattle_skip_checked_{};     // simulation thread only: the prompt whose #8828 D window check already ran
+    // Simulation thread only: tick of the last COMMITTED agreed save of this session (#8828 D). Deliberately not in the checkpoint:
+    // the first battle prompt after a load (or a new session) finds none and always saves, so a loaded game never skips its first save.
+    std::optional<std::uint64_t> last_agreed_save_tick_{};
     std::uint64_t choice_response_revision_{};
     LiveFrame battle_frame_;
     std::shared_ptr<const campaign::ConflictRecord> active_conflict_;
@@ -2742,10 +2979,9 @@ public:
     LiveScriptHideRequests battle_sub_object_hides_;
     std::deque<LivePresentationCall> battle_sound_calls_;
     std::uint64_t battle_sound_drops_{};
-    // The child battle's script presentation since the viewer last took it (letterbox, story camera and fade, lock controls,
+    // The child battle's script presentation since the viewer last took it (story camera, letterbox and fade, lock controls,
     // the story battle's objectives and text, presentation calls); local presentation only, never saved or hashed.
     struct BattleScriptPresentation {
-        std::vector<LiveLetterboxRequest> letterbox;
         std::vector<LiveStoryRequest> story;
         std::vector<LiveStoryPresentationRequest> story_presentation;
         std::vector<LivePresentationCall> calls;
@@ -2761,7 +2997,6 @@ public:
             constexpr std::size_t bound = 256;
             if (list.size() > bound) list.erase(list.begin(), list.end() - static_cast<std::ptrdiff_t>(bound));
         };
-        keep(out.letterbox, script_presentation::letterbox(commands, tick));
         keep(out.story, script_presentation::story(commands, tick));
         keep(out.story_presentation, script_presentation::lock_controls(commands, tick));
         // The audio calls have their own queue (battle_sound_calls_), so a burst of sounds cannot push radar blips out of this one.
@@ -2773,12 +3008,16 @@ public:
     std::uint64_t galactic_cursor_{};
     std::deque<LiveGalacticEvent> galactic_events_;
     LiveStoryFeed story_feed_;
+    // WST-73: the movie the story waited for after the last step, and the one whose end is on its way to it; guarded by mutex_.
+    std::uint64_t story_movie_{}, story_movie_reported_{};
     static constexpr std::size_t particle_retention = 4096;
     std::uint64_t particle_cursor_{};
     std::deque<std::pair<std::uint64_t, campaign::GameParticleAttach>> particle_feed_;
     std::uint64_t click_revision_{};
     std::uint64_t session_starts_{};
     std::atomic<std::uint64_t> tray_refresh_epoch_{};
+    std::optional<std::vector<sim::galactic::story::ExtraText>> story_extra_texts_; // guarded by mutex_
+    std::uint64_t story_extra_text_revision_{};
     std::shared_ptr<const std::vector<std::string>> click_listeners_; // upper-cased, sorted; guarded by mutex_
     // WST-108..110: the story's speech lines as of the last step, replaced only when they change; guarded by mutex_.
     std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_;
@@ -2821,12 +3060,15 @@ public:
     std::vector<LiveGameOrder> order_inbox_;
     std::vector<galactic::GameCommand> command_inbox_;
     std::map<galactic::SeatId, std::uint64_t> sequences_;
-    std::vector<sim::StateHash> hashes_;
+    std::deque<sim::StateHash> hashes_; // the newest Options::tick_hash_history ticks (0: every tick)
     std::vector<core::Diagnostic> rejected_;
     std::optional<core::Diagnostic> failure_;
     std::uint64_t target_{};
     bool stopping_{};
+    bool stopped_{}; // join_mutex_
     bool ended_{};
+    bool opening_{};
+    bool opening_movie_finished_{};
     bool presentation_ready_{};
     bool settle_switch_{};                                                 // the host refused a campaign switch (WST-95)
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch_pub_; // the request frame() publishes until settled
@@ -2836,6 +3078,7 @@ public:
         LiveSaveRequest request;
         checkpoint::Checkpoint snapshot;
         std::shared_ptr<SaveWriteTimes> times{};
+        std::shared_ptr<const SaveNames> names{};
         std::thread::id capture_thread{std::this_thread::get_id()};
     };
     std::thread disk_thread_;
@@ -2897,10 +3140,6 @@ public:
     std::uint64_t take_presentation_drops() override {
         const std::lock_guard lock(owner_->mutex_);
         return current() ? std::exchange(owner_->battle_sound_drops_, 0) : 0;
-    }
-    std::vector<LiveLetterboxRequest> take_letterbox_requests() override {
-        const std::lock_guard lock(owner_->mutex_);
-        return current() ? std::exchange(owner_->battle_script_presentation_.letterbox, {}) : std::vector<LiveLetterboxRequest>{};
     }
     std::vector<LiveStoryRequest> take_story_requests() override {
         const std::lock_guard lock(owner_->mutex_);
@@ -3086,6 +3325,15 @@ public:
         if (!world || player != player_ || player_ == 0) return false;
         const auto result = world->reinforcement_point(player, type, point, nullptr, facing);
         return result ? std::optional(result.value()) : std::optional(false);
+    }
+    // #12420: a campaign battle's collision overlay, copied like the point verdict above.
+    std::shared_ptr<const sim::tactical::CollisionOverlayData> collision_overlay(
+        const sim::tactical::CollisionOverlayFilter filter, const std::optional<std::uint64_t> drawn_tick) const override {
+        const std::unique_lock state_lock(owner_->state_mutex_, std::try_to_lock);
+        if (!state_lock.owns_lock()) return nullptr;
+        const std::lock_guard lock(owner_->mutex_);
+        const auto* world = running() ? owner_->session_->battle() : nullptr;
+        return world == nullptr ? nullptr : sim::tactical::next_collision_overlay(*world, filter, drawn_tick);
     }
     // #10000: the drop of a reinforcement waits for the simulation (one event), like production_view below.
     bool reinforcement_point_wait(sim::tactical::PlayerId player, sim::tactical::TypeId type,
@@ -3331,8 +3579,21 @@ void LiveGameSession::reconcile_battle_summary(galactic::SeatId observer, sim::E
         || impl_->frame_.summary_hold != acknowledged) return;
     impl_->order_inbox_.push_back({observer, galactic::BattleSummaryAcknowledge{acknowledged}, {}});
 }
+void LiveGameSession::begin_opening() {
+    {
+        const std::lock_guard lock(impl_->mutex_);
+        if (!impl_->options_.await_presentation || impl_->presentation_ready_ || impl_->options_.pacing != Pacing::real_time) return;
+        impl_->opening_ = true;
+    }
+    impl_->wake_.notify_all();
+}
 void LiveGameSession::presentation_ready() {
-    { const std::lock_guard lock(impl_->mutex_); impl_->presentation_ready_ = true; }
+    {
+        const std::lock_guard lock(impl_->mutex_);
+        impl_->opening_ = false;
+        impl_->opening_movie_finished_ = false;
+        impl_->presentation_ready_ = true;
+    }
     impl_->wake_.notify_all();
 }
 LiveGameSession::~LiveGameSession() { stop(); }
@@ -3368,8 +3629,7 @@ std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
             if (!*local) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = local->error(); }
             else {
                 outcome.phase = LiveSavePhase::captured;
-                impl_->disk_saves_.push_back({token, std::move(request), std::move(*local).value()});
-                impl_->disk_wake_.notify_one();
+                impl_->queue_disk_save(token, std::move(request), std::move(*local).value());
             }
         } else {
             outcome.phase = LiveSavePhase::rejected;
@@ -3377,7 +3637,9 @@ std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
         }
     } else if (impl_->stopping_ || impl_->ended_ || busy || impl_->options_.saves.directory.empty() || !save_detail::valid_name(request.name)) {
         outcome.phase = LiveSavePhase::rejected;
-        outcome.diagnostic = diagnostic("EAWR-SAVE-0103", "Save unavailable, already in progress, or name invalid.");
+        outcome.diagnostic = diagnostic("EAWR-SAVE-0103", busy && !impl_->stopping_ && !impl_->ended_
+            ? "Another save is still running. Wait until it has finished, then try again."
+            : "Save unavailable: the game has ended, there is no save folder, or the name is not valid.");
     } else {
         impl_->order_inbox_.push_back({request.seat, galactic::SaveRequest{static_cast<std::int64_t>(token),
             request.quick, request.autosave, request.prebattle}, {}});
@@ -3402,6 +3664,10 @@ bool LiveGameSession::cancel_save(const std::uint64_t token, std::string reason)
     impl_->save_requests_.erase(token);
     impl_->published_.notify_all();
     return true;
+}
+bool LiveGameSession::save_barrier_open() const {
+    const auto& driver = impl_->options_.step_driver; // set once at construction; the driver answers from any thread
+    return driver && driver->save_barrier_open();
 }
 bool LiveGameSession::leave_settled() const {
     const auto driver = impl_->options_.step_driver; // set once at construction; the driver's own state is mutex-guarded
@@ -3445,10 +3711,12 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
         checkpoint::Identities identities;
         std::shared_ptr<const CampaignServiceConfiguration> services;
         std::vector<Options::Entry> entries;
+        bool fog_off{};
         { const std::lock_guard lock(impl_->state_mutex_);
             if (!impl_->session_) return Result::failure(diagnostic("EAWR-SAVE-0104", "Ended campaign has no live load owner."));
             identities = checkpoint::game_identities(impl_->session_->galaxy().setup());
-            services = impl_->options_.services; entries = impl_->options_.entries; }
+            services = impl_->options_.services; entries = impl_->options_.entries;
+            fog_off = impl_->session_->fog_switched_off(); }
         // #10153: a save of this campaign started from another seed restores with services for the saved seed; they
         // become the loaded game's own. A different campaign keeps these and is refused by identity below.
         if (const auto& header = container.value().header; services && services->for_seed && header.seed != services->seed
@@ -3485,6 +3753,9 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
         }
         options.player_load = player_load;
         options.reserved_autosave = player_load && name == "Auto Save"; // WGS-64/142: marks the restore prologue
+        // WST-42: the original keeps its fog switch out of the save, in the running program. A game that has it off keeps the
+        // saved switch; one that has it on, as the campaign the menu starts for a load always has, turns it on.
+        options.fog_on = player_load && !fog_off;
         const ThreadWorkerAdapter executor(impl_->options_.workers);
         auto restored = checkpoint::load_game_checkpoint(bytes, identities, options, executor, name);
         if (!restored) {
@@ -3650,6 +3921,17 @@ bool LiveGameSession::wait_for(const std::uint64_t tick, const std::chrono::mill
     impl_->published_.wait_for(lock, timeout, [&] { return impl_->frame_.session_tick >= tick || impl_->ended_ || impl_->stopping_ || impl_->failure_; });
     return impl_->frame_.session_tick >= tick;
 }
+bool LiveGameSession::wait_for_opening(const std::chrono::milliseconds limit) const {
+    std::unique_lock lock(impl_->mutex_);
+    const auto& frame = impl_->frame_;
+    const auto over = [&] { return frame.session_tick >= opening_ticks; };
+    if (impl_->options_.pacing == Pacing::driven || impl_->options_.step_driver
+        || (impl_->options_.await_presentation && !impl_->opening_ && !impl_->presentation_ready_)) return over();
+    impl_->published_.wait_for(lock, limit, [&] {
+        return impl_->opening_boundary() || impl_->ended_ || impl_->stopping_ || impl_->failure_;
+    });
+    return over();
+}
 LiveGameFrame LiveGameSession::frame() const {
     impl_->publish_load_notes();
     const std::lock_guard lock(impl_->mutex_);
@@ -3747,6 +4029,23 @@ LiveStoryPresentations LiveGameSession::story_presentation_after(const std::uint
     for (const auto& [seat_id, frame] : impl_->view_frames_) if (frame.latest) humans.insert(frame.latest->view_player());
     return impl_->story_feed_.after(cursor, view->second.latest->view_player(), humans);
 }
+std::optional<LiveStoryMovie> LiveGameSession::story_movie() const {
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->story_feed_.movie();
+}
+void LiveGameSession::story_movie_finished(const std::uint64_t cursor) {
+    { const std::lock_guard lock(impl_->mutex_);
+      const auto movie = impl_->story_feed_.movie();
+      if (!impl_->story_feed_.finish_movie(cursor)) return;
+      // The host can finish the movie before the pacer reaches its presentation wait.
+      impl_->opening_movie_finished_ = impl_->opening_;
+      if (movie->movie == impl_->story_movie_) impl_->report_story_movie(); } // one that a newer movie replaced ends without a report
+    impl_->wake_.notify_all();
+}
+bool LiveGameSession::story_movie_settling() const {
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->story_movie_reported_ != 0 && !impl_->stopping_ && !impl_->ended_;
+}
 LiveParticleAttaches LiveGameSession::particle_attaches_after(const std::uint64_t cursor) const {
     const std::lock_guard lock(impl_->mutex_);
     LiveParticleAttaches result{impl_->particle_cursor_, {}};
@@ -3763,6 +4062,12 @@ bool LiveGameSession::story_listens_for_click(const std::string_view component) 
     const std::lock_guard lock(impl_->mutex_);
     if (!impl_->click_listeners_) return false;
     return std::binary_search(impl_->click_listeners_->begin(), impl_->click_listeners_->end(), wanted);
+}
+std::vector<std::string> LiveGameSession::story_extra_text(const std::string_view subplot, const std::string_view event) const {
+    const std::lock_guard lock(impl_->mutex_);
+    if (impl_->story_extra_texts_)
+        for (const auto& row : *impl_->story_extra_texts_) if (row.subplot == subplot && row.event == event) return row.tokens;
+    return {};
 }
 std::shared_ptr<const sim::galactic::story::SpeechQueue> LiveGameSession::story_speech() const {
     const std::lock_guard lock(impl_->mutex_);
@@ -3794,6 +4099,7 @@ std::vector<core::Diagnostic> LiveGameSession::rejected_orders() const { const s
 std::size_t LiveGameSession::worker_count() const noexcept { return impl_->options_.workers; }
 std::weak_ptr<const void> LiveGameSession::lifetime() const noexcept { return impl_; }
 void LiveGameSession::stop() { impl_->stop(); }
+void LiveGameSession::stop_for_retirement() { impl_->stop_for_retirement(); }
 core::Result<std::shared_ptr<const CampaignEndView>> LiveGameSession::consume_campaign_result(
     galactic::SeatId observer, bool dialog_active, bool movie_playing) {
     try { return impl_->consume_campaign_result(observer, dialog_active, movie_playing); }

@@ -25,6 +25,9 @@ inline constexpr std::string_view missing_code = "EAWR-UI-0911";
 // Our own limits for a picture offered as a window icon, checked before anything is decoded.
 inline constexpr std::uintmax_t max_file_bytes = 8U * 1024U * 1024U;
 inline constexpr std::uint32_t max_side = 4096;
+// The most pictures an ICO file may list; a longer list is refused. Every entry is decoded (`native` needs all of
+// them sound) and entries may share bytes, so the file size alone does not bound the work.
+inline constexpr std::uint32_t max_ico_entries = 256;
 
 enum class Format { png, jpeg, bmp, webp };
 

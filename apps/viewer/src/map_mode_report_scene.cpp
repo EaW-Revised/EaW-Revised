@@ -1,5 +1,6 @@
 #include "viewer_path.hpp"
 #include "map_mode_internal.hpp"
+#include "shader_activation_owner.hpp"
 #include "startup_trace.hpp"
 #include "render_profile_viewport.hpp"
 
@@ -8,6 +9,7 @@
 namespace eawr::presentation::godot_backend {
 
 void MapMode::State::write_report_scene(std::ostream& output) const {
+    write_distance_fog_report(output);
     const lighting::bloom::SceneBloom bloom_values = scene_bloom.value_or(lighting::bloom::SceneBloom{});
     output << "  \"scene_bloom\": {\"status\": "
         << json(!scene_bloom ? (bloom_skipped_unlit ? "lighting_off" : "off") : !renderer ? "renderer_not_created"
@@ -23,7 +25,12 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"blend\": {\"adapter\": " << json(land_look::terrain_adapter_id)
         << ", \"layers\": " << terrain_blend.layers
         << ", \"layer_edge\": " << terrain_blend.layer_edge
-        << ", \"unresolved_layers\": " << terrain_blend.unresolved_layers << "}},\n"
+        << ", \"unresolved_layers\": " << terrain_blend.unresolved_layers
+        << ", \"relief\": {\"drawn\": " << (terrain_blend.reliefs != 0 ? "true" : "false")
+        << ", \"textures\": " << terrain_blend.reliefs << ", \"edge\": " << terrain_blend.relief_edge
+        << ", \"flat_layers\": " << terrain_blend.flat_reliefs
+        << ", \"compressed\": " << (terrain_blend.relief_blocks ? "true" : "false")
+        << ", \"refused\": " << json(terrain_blend.relief_refused) << "}}},\n"
         << "  \"material_slots\": [";
     for (std::size_t index = 0; index < slots.size(); ++index) {
         const SlotRecord& slot = slots[index];
@@ -52,6 +59,7 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"drawn\": " << (skydome_drawn ? "true" : "false")
         << ", \"dome_surfaces\": " << skydome_dome_surfaces
         << ", \"sun_surfaces\": " << skydome_sun_surfaces
+        << ", \"scrolling_surfaces\": " << skydome_scrolling_surfaces
         << ", \"sky_cube\": " << json(sky_cube_status)
         << ", \"sky_cube_capture_ms\": " << sky_cube_capture_ms
         << ", \"sky_cube_face_means\": " << [this] {
@@ -78,6 +86,7 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"cause\": " << json(water_cause)
         << ", \"plane_family\": " << (water.plane ? water.plane->family : 0U)
         << ", \"plane_height\": " << (water.plane ? water.plane->height : 0.0F)
+        << ", \"plane_look\": " << json(std::string(land_look::water_look_name(water.look)))
         << ", \"plane_drawn\": " << (water.plane_drawn ? "true" : "false")
         << ", \"rivers_drawn\": " << water.rivers_drawn
         << ", \"water_decoration_tracks_drawn\": " << water.water_decoration_tracks_drawn
@@ -97,6 +106,7 @@ void MapMode::State::write_report_lighting(std::ostream& output) const {
         output << "  \"lighting\": {\"policy\": " << json(lighting::to_string(policy))
             << ", \"environment\": {\"requested\": " << json(environment_choice)
             << ", \"record\": " << environment_record << ", \"record_name\": " << json(environment_record_name)
+            << ", \"drawn_by_battle\": " << (battle_light ? "true" : "false") << ", \"changes\": " << light_changes
             << ", \"source\": " << json(lighting::to_string(environment.source)) << ", \"lights\": [";
         for (std::size_t index = 0; index < 3; ++index) {
             const auto& light = environment.lights[index];
@@ -151,7 +161,10 @@ void MapMode::State::write_report_lighting(std::ostream& output) const {
         write_vector(configured_lighting.shadow_floor);
         output << ", \"terrain_casts_shadows\": false"
             << ", \"skydome_casts_shadows\": " << (skydome_drawn ? (skydome_casts_shadows ? "true" : "false") : "null")
-            << ", \"shadow_receiving_legacy_materials\": "
+            << ", \"models_without_shadow_mesh\": [";
+        for (std::size_t index = 0; index < models_without_shadow_mesh.size(); ++index)
+            output << (index ? ", " : "") << json(models_without_shadow_mesh[index]);
+        output << "], \"shadow_receiving_legacy_materials\": "
             << (renderer ? renderer->shadow_receiving_materials() : 0U)
             << ", \"shadow_variant_failures\": " << (renderer ? renderer->shadow_variant_failures() : 0U)
             << ", \"evidence\": {\"status\": " << json(shadow_evidence_status)

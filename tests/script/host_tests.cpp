@@ -236,4 +236,63 @@ function FailFunction() error("synthetic function failure") end
 }
 
 
+// L-03, L-03a and L-25 on this host.
+void test_host_threads_and_modules() {
+    TempTree tree;
+    write_text(tree.root / "Scripts" / "main.lua", R"lua(
+_REQUIREDNAME = "outer"
+queued = 0
+function Named() return {require("named"), _REQUIREDNAME} end
+function Broken() require("broken") end
+function CurrentName() return _REQUIREDNAME end
+function Path() return LUA_PATH end
+function Worker() local event = GetEvent(); if event then event() end; return true end
+function Count() queued = queued + 1 end
+function Queued() return queued end
+function Start() return Create_Thread("Worker") end
+function KillOdd() Create_Thread.Kill(0/0); Create_Thread.Kill(1/0); Create_Thread.Kill(-1/0); Create_Thread.Kill(1.5); Create_Thread.Kill(0.5) end
+function QueueOdd() Queue_Event(0/0, Count); Queue_Event(1/0, Count); Queue_Event(1.5, Count); Queue_Event(0.5, Count) end
+function KillWhole() Create_Thread.Kill(1) end
+    )lua");
+    write_text(tree.root / "Scripts" / "lib" / "named.lua", "return _REQUIREDNAME\n");
+    write_text(tree.root / "Scripts" / "lib" / "broken.lua", "seen = _REQUIREDNAME\nerror('module boom')\n");
+    const std::array mounts{eawr::vfs::MountSpec{"synthetic", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "thread and module VFS mounts");
+    if (!mounted) return;
+    eawr::script::ScriptHost host(mounted.value());
+    auto loaded = host.load("data/scripts/main.lua",
+        {"data/scripts/lib", "data/scripts/lib/", "other\\", "data/scripts/lib", "Data/scripts/lib"});
+    expect(static_cast<bool>(loaded), "thread and module script loads");
+    if (!loaded) return;
+    const auto id = loaded.value();
+    const auto text = [&](const std::string_view function) {
+        const auto outcome = host.start(id, function);
+        const auto* value = outcome.result ? std::get_if<std::string>(&outcome.result->storage()) : nullptr;
+        return value ? *value : std::string("(no text)");
+    };
+    expect(text("Path") == "./?.lua;./?.lc;data/scripts/lib/?.lua;data/scripts/lib/?.lc;other\\?.lua;other\\?.lc;"
+                           "Data/scripts/lib/?.lua;Data/scripts/lib/?.lc",
+        "L-03: LUA_PATH lists each directory once, with a slash, in order: " + text("Path"));
+
+    const auto named = host.start(id, "Named");
+    const auto* names = named.result ? as_sequence(*named.result) : nullptr;
+    const auto name_at = [&](const std::size_t index) {
+        const auto* value = names && names->size() == 2 ? std::get_if<std::string>(&(*names)[index].storage()) : nullptr;
+        return value ? *value : std::string();
+    };
+    expect(name_at(0) == "named" && name_at(1) == "outer", "L-03a: _REQUIREDNAME holds the request while the module runs");
+    const auto broken = host.start(id, "Broken");
+    expect(!broken.succeeded() && broken.error->diagnostic.message.find("module boom") != std::string::npos
+            && text("CurrentName") == "broken", "L-03a: a failing module reports its error and leaves its own _REQUIREDNAME, as Lua 5.0.2 does");
+
+    for (int slot = 0; slot < 2; ++slot) expect(host.start(id, "Start").succeeded(), "worker thread starts");
+    const auto live = [&](const std::uint32_t slot) { return host.resume({id, slot}).state == eawr::script::ResumeState::live; };
+    expect(host.start(id, "KillOdd").succeeded() && live(0) && live(1), "Kill ignores a NaN, infinite or fractional id (project policy)");
+    expect(host.start(id, "QueueOdd").succeeded() && live(0) && live(1), "Queue_Event ignores a NaN, infinite or fractional id");
+    const auto queued = host.start(id, "Queued");
+    expect(queued.result && as_number(*queued.result) && *as_number(*queued.result) == 0.0F, "no odd id queued an event");
+    expect(host.start(id, "KillWhole").succeeded() && live(0) && !live(1), "L-25: Kill still ends the slot a whole id names");
+}
+
 } // namespace host_test_support

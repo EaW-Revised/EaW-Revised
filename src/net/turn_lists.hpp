@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,6 +72,23 @@ inline std::vector<TurnEntry> for_provider(std::vector<TurnEntry> entries, GnsTu
         return cloudflare_server(entry.uri) != (provider == GnsTurnProvider::cloudflare);
     }), entries.end());
     return entries;
+}
+
+// The "turn-list" log line at link start: the TURN servers in the order GNS tries them (it allocates on the first and moves to
+// the next only when one does not answer), each named by provider, never by address or credential. `own` holds the operator's
+// own numeric entries (nullopt: the endpoint does not classify, so every entry is "unclassified"); any other listed entry is
+// Cloudflare's. The GNS allocation lines name the same positions ("server <addr> (2 of 3) ...").
+inline std::string turn_list_text(const std::optional<GnsTurnCredentials>& turn, const std::optional<std::string>& own, bool turn_only) {
+    const auto uris = !turn || turn->uri.empty() ? std::vector<std::string>{} : split_commas(turn->uri);
+    const auto owned = own ? split_commas(*own) : std::vector<std::string>{};
+    std::string text = "TURN servers at link start:";
+    if (uris.empty()) text += " none";
+    for (std::size_t i = 0; i < uris.size(); ++i) {
+        const char* provider = !own ? "unclassified"
+            : std::find(owned.begin(), owned.end(), uris[i]) != owned.end() ? "own" : "cloudflare";
+        text += (i ? ", " : " ") + std::to_string(i + 1) + "=" + provider;
+    }
+    return text + (turn_only ? " (relay only)" : " (direct allowed)");
 }
 
 // The GNS user and password lists for credentials whose lists fit their servers (turn_invalid_check says so).

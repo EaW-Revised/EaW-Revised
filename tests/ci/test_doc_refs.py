@@ -121,6 +121,24 @@ class ReferenceTests(unittest.TestCase):
             for number in ('ADR-012', 'SK-99', 'WSU-99'):
                 self.assertTrue(any('README.md:2: ' + number in hit for hit in hits))
 
+    def test_station_lifecycle_rule_ids_are_unique(self):
+        walk = ROOT / "docs/behaviour/walks/station-lifecycle.md"
+        seen = {}
+        # The gap audit cites the rules again under a separate "Rules" header.
+        definitions = False
+        for number, line in enumerate(walk.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.startswith("|"):
+                definitions = False
+                continue
+            key = line.split("|", 2)[1].strip()
+            if key == "Rule":
+                definitions = True
+            if definitions and key.startswith("WSL-"):
+                if key in seen:
+                    self.fail(f"{key} defined on lines {seen[key]} and {number}")
+                seen[key] = number
+        self.assertTrue(seen, "No station rules found")
+
     def test_remake_summary_row_cannot_replace_rule_definition(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

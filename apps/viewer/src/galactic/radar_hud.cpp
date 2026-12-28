@@ -1,4 +1,5 @@
 #include "radar_hud.hpp"
+#include "eawr/presentation/ui/mesh_hit.hpp"
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 
 using namespace godot;
@@ -8,6 +9,14 @@ EawrGalacticRadar::EawrGalacticRadar() {
 }
 void EawrGalacticRadar::set_actions(Click click, std::function<void(bool)> wheel, std::function<void(bool)> release) {
     click_ = std::move(click); wheel_ = std::move(wheel); release_ = std::move(release);
+}
+bool EawrGalacticRadar::_has_point(const Vector2& point) const {
+    const auto size = get_size();
+    return Rect2(Vector2(), size).has_point(point) && (hit_mesh_.empty()
+        || presentation::ui::triangle_list_contains(hit_mesh_, point.x / size.x, point.y / size.y));
+}
+bool EawrGalacticRadar::covers(const Vector2& point) const {
+    return _has_point(get_global_transform_with_canvas().affine_inverse().xform(point));
 }
 void EawrGalacticRadar::_gui_input(const Ref<InputEvent>& event) {
     // WGUI-51/56: blocked actions still belong to the HUD and cannot leak into

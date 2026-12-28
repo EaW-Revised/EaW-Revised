@@ -308,6 +308,15 @@ def engine_banner(stdout: str, identity: str) -> Optional[str]:
     return banners[0]
 
 
+def accepted_engine_banner(stdout: str) -> Optional[str]:
+    """Return the single engine banner of any accepted engine, or None.
+
+    The graphics hosts run the pinned build of our engine fork; the official build is accepted beside it.
+    """
+    found = (engine_banner(stdout, identity) for identity in export_package.ACCEPTED_GODOT_IDENTITIES)
+    return next((banner for banner in found if banner is not None), None)
+
+
 def parse_backend_banner(stdout: str, rendering_driver: str) -> Optional[Dict[str, str]]:
     pattern = RENDERING_DRIVERS[rendering_driver]["banner"]
     matches = [pattern.match(line.strip()) for line in stdout.splitlines()]

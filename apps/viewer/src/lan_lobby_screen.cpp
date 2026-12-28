@@ -195,10 +195,7 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
     match_ = options_.match;
     if (match_) match_->configure_factions(scene::faction_order(*resources_->content->catalog));
     if (!match_) {
-        const std::filesystem::path diagnostics = options_.diagnostic_root.empty()
-            ? ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync"
-            : options_.diagnostic_root;
-        match_ = make_lan_match(diagnostics, options_.input_delay);
+        match_ = make_lan_match(diagnostic_root(), options_.input_delay);
         match_->configure_factions(scene::faction_order(*resources_->content->catalog));
     }
     built_ = true;
@@ -210,6 +207,11 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
 }
 
 // ---- Showing and closing ----------------------------------------------------------------------
+
+std::filesystem::path EawrLanLobby::diagnostic_root() const {
+    return options_.diagnostic_root.empty()
+        ? ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync" : options_.diagnostic_root;
+}
 
 void EawrLanLobby::show(Node& parent, std::optional<model::LobbySourceKind> initial_source) {
     if (!built_ || shown_) return;

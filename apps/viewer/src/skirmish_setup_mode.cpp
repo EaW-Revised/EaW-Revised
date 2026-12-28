@@ -20,13 +20,16 @@
 #include "lan_broadcast_source.hpp"
 #include "battle_content.hpp"
 #include "shader_activation_owner.hpp"
+#include "shader_first_run_view.hpp"
 #include "lan_match.hpp"
+#include "online_service_settings.hpp"
 #include "lobby_retry.hpp"
 #include "galactic_lobby_backend.hpp"
 #include "checkpoint_lobby_model.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include "profile_store.hpp"
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/ip.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/scroll_container.hpp>
@@ -39,6 +42,9 @@
 #include "ui/message_box_view.hpp"
 #include "ui/theme_builder.hpp"
 #include "ui/staging_preview.hpp"
+#include "land_map_preload.hpp"
+#include <map>
+#include "eawr/skirmish/land_flag.hpp"
 #include "eawr/data/ui/dialog_catalog.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/ui/text_database.hpp"
@@ -73,6 +79,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -165,9 +172,19 @@ struct SkirmishSetupMode::State final {
     EawrUiCheck* lan_port_mapping{};
     EawrUiEdit* endpoint{};
     EawrUiLabel *lan_status{}, *lan_addresses{};
+    // The host's directory source owns a worker: declared before `lan`, so the match is gone before the source closes, as the online test tool does.
+    struct OnlineRooms { std::shared_ptr<net::OnlineRoomSource> source; ~OnlineRooms() { if (source) source->close(); } } gc_online_rooms;
     std::shared_ptr<LanMatch> lan;
     std::string lan_test, lan_join_endpoint;
     std::optional<std::uint16_t> lan_host_port;
+    // Hot join online harness: the scripted GC peers meet in an online room of a given (private) relay instead of on a LAN
+    // address. --eawr-gc-online-service <address:port> with --eawr-gc-online-pin <sha256> selects the service; the host passes
+    // --eawr-gc-online-host (its room code is written to <out>/online-code.txt), a joiner --eawr-gc-online-code-file <file>.
+    std::string gc_online_service, gc_online_pin;
+    std::filesystem::path gc_online_code_file;
+    bool gc_online_host{};
+    bool gc_online_code_written{}, gc_online_joined{};
+    [[nodiscard]] bool gc_acceptance_host() const { return lan_host_port.has_value() || gc_online_host; }
     bool lan_smoke{};
     bool lan_acceptance{};
     std::string gc_acceptance_campaign;
@@ -245,6 +262,7 @@ struct SkirmishSetupMode::State final {
     std::shared_ptr<const BattleContent> content;
     std::shared_ptr<GodotShaderCache> shaders;
     std::unique_ptr<ShaderActivationOwner> shader_owner;
+    std::unique_ptr<ShaderFirstRun> shader_first_run; // the `gaps` work a start did in its frames before load()
     std::vector<vfs::LayerRoot> mounted_roots;
     std::optional<data::ui::DialogCatalog> dialogs;
     std::optional<assets::MegaTextureAtlas> atlas;
@@ -256,6 +274,18 @@ struct SkirmishSetupMode::State final {
     bool options_escape_was_down{}, win_list_was_open{};
     std::vector<skirmish::SetupMap> maps;
     skirmish::SetupMapCache all_maps;
+    // #3776: land entries read ahead of the lobby, and their decoded pictures by path.
+    LandMapPreload land_preload;
+    std::size_t land_main_reads{}; // maps read on the main thread, for the timeline
+    std::map<std::string, assets::Texture> land_pictures;
+    void take_land_preload();
+    bool offer_land_preload(); // false: switched off (diagnostic only)
+    // A chosen land map that is not read yet: the entry the worker has delivered meanwhile, or null while it still reads.
+    // Without a worker (it is off, or done) the map is read here.
+    const skirmish::SetupMap* land_entry(const std::string& path);
+    void settle_land_choice();
+    bool picture_awaited{}; // the shown map's picture comes from the worker; the preview is empty until then
+    void show_picture(const skirmish::SetupMap& map);
     std::vector<battle::LobbyColour> palette;
     bool custom_maps{};
     // #3776 L3: the Land game type lists land maps; Space (the default and the only type without the build option) space maps.
@@ -266,6 +296,9 @@ struct SkirmishSetupMode::State final {
     std::uint32_t frames{};
     std::string benchmark_map;
     bool benchmark{};
+    // --eawr-load-bench-hold: how long the bench stays on this screen before it presses Start (a player choosing options).
+    std::chrono::milliseconds bench_hold{};
+    std::optional<std::chrono::steady_clock::time_point> bench_shown;
     bool three_players{};
     bool nine_players{};
     std::uint32_t test_players{9};
@@ -566,12 +599,15 @@ bool SkirmishSetupMode::State::load() {
     MenuTimeline::mark("catalog_loaded");
     std::shared_ptr<const shader_activation::Generation> shader_generation;
     std::shared_ptr<const ShaderActivationReceipt> shader_receipt;
-    if (OS::get_singleton()->get_cmdline_user_args().has("--eawr-shader-translation")) {
-        // Explicit experimental opt-in only. No extra inventory, mod metadata,
-        // package, cache or renderer work is done on the ordinary OFF path.
+    if (shader_first_run) {
+        shader_generation = shader_first_run->owner().generation();
+        shader_receipt = shader_first_run->owner().receipt();
+    } else if (const auto policy = requested_shader_policy(); policy != scene::TranslationPolicy::off) {
+        // With `off` no extra inventory, mod metadata, package, cache or renderer work is done.
+        const auto shader_selection = read_with_startup_messages([&] { return select_mod_shaders(policy, *filesystem); });
         if (!shaders) shaders = std::make_shared<GodotShaderCache>();
         if (!shader_owner) shader_owner = std::make_unique<ShaderActivationOwner>();
-        auto started = begin_mod_shaders(*shader_owner, *filesystem, mounted_roots, mounted_profile, *host, shaders);
+        auto started = begin_mod_shaders(*shader_owner, *filesystem, mounted_roots, mounted_profile, *host, shaders, shader_selection);
         if (!started) UtilityFunctions::printerr(text(core::format_diagnostic(started.error())));
         else {
             while (!shader_owner->step(1U)) {}
@@ -581,7 +617,7 @@ bool SkirmishSetupMode::State::load() {
                 UtilityFunctions::printerr(text(report->note->text));
         }
     }
-    content = std::make_shared<const BattleContent>(BattleContent{filesystem, catalog, mounted_profile, std::move(mounted_layers), options.game_root, options.mod_root, std::move(shader_generation), std::move(shader_receipt)});
+    content = std::make_shared<const BattleContent>(BattleContent{filesystem, catalog, mounted_profile, std::move(mounted_layers), options.game_root, options.mod_root, std::move(shader_generation), std::move(shader_receipt), true});
     if (!startup_constants) { failure = startup_constants_failure; return false; }
     auto colours = skirmish::read_lobby_colours(startup_constants->root);
     if (!colours) { failure = colours.error().message; return false; }
@@ -715,6 +751,10 @@ bool SkirmishSetupMode::State::load() {
             lan_host_port = static_cast<std::uint16_t>(port);
         }
         if (args[i] == "--eawr-lan-join" && i + 1 < args.size()) lan_join_endpoint = utf8(args[++i]);
+        if (args[i] == "--eawr-gc-online-service" && i + 1 < args.size()) gc_online_service = utf8(args[++i]);
+        if (args[i] == "--eawr-gc-online-pin" && i + 1 < args.size()) gc_online_pin = utf8(args[++i]);
+        if (args[i] == "--eawr-gc-online-host") gc_online_host = true;
+        if (args[i] == "--eawr-gc-online-code-file" && i + 1 < args.size()) gc_online_code_file = ViewerPath{utf8(args[++i])}.native();
         if (args[i] == "--eawr-setup-test") test = true;
         if (args[i] == "--eawr-setup-nine-player-test") nine_players = true;
         if (args[i] == "--eawr-setup-eight-player-test") { nine_players = true; test_players = 8; }
@@ -736,8 +776,25 @@ bool SkirmishSetupMode::State::load() {
             benchmark_map = utf8(args[++i]);
             benchmark = true;
         }
+        if (args[i] == "--eawr-load-bench-hold" && i + 1 < args.size()) {
+            const auto text = utf8(args[++i]);
+            std::uint32_t value{};
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value > 60000U) {
+                failure = "--eawr-load-bench-hold expects 0 to 60000 ms"; return false;
+            }
+            bench_hold = std::chrono::milliseconds(value);
+        }
     }
-    if (!gc_acceptance_load.empty() && (!lan_acceptance || gc_acceptance_campaign.empty() || !lan_host_port)) {
+    if (!gc_online_service.empty() && (!lan_acceptance || gc_acceptance_campaign.empty() || lan_host_port || !lan_join_endpoint.empty()
+            || gc_online_pin.empty() || (gc_online_host == !gc_online_code_file.empty()))) {
+        failure = "--eawr-gc-online-service needs the GC acceptance mode, a certificate pin and exactly one of --eawr-gc-online-host or --eawr-gc-online-code-file (and no LAN address)";
+        return false;
+    }
+    if (gc_online_service.empty() && (gc_online_host || !gc_online_code_file.empty() || !gc_online_pin.empty())) {
+        failure = "the --eawr-gc-online-* options need --eawr-gc-online-service"; return false;
+    }
+    if (!gc_acceptance_load.empty() && (!lan_acceptance || gc_acceptance_campaign.empty() || !gc_acceptance_host())) {
         failure = "--eawr-gc-lan-load needs the GC acceptance mode on the host (--eawr-lan-host)"; return false;
     }
     if ((!gc_acceptance_campaign.empty() || gc_acceptance_ticks || !gc_acceptance_out.empty() || gc_acceptance_difficulty || gc_acceptance_vote_timeout)
@@ -746,7 +803,7 @@ bool SkirmishSetupMode::State::load() {
     }
     // The launcher always requests a report; that does not make its interactive front end a fixture.
     const bool synthetic_profile = options.front_end_fixture || test || two_vs_two || three_players || policy_test || layout_test || benchmark
-        || !lan_test.empty() || lan_smoke || lan_host_port.has_value() || !lan_join_endpoint.empty();
+        || !lan_test.empty() || lan_smoke || lan_host_port.has_value() || !lan_join_endpoint.empty() || !gc_online_service.empty();
     profile_live = setup_uses_player_profile(profile_named, options.live_front_end, !options.report_path.empty(),
                                              !options.capture_path.empty(), synthetic_profile);
     if (profile_live) {
@@ -1213,9 +1270,9 @@ void SkirmishSetupMode::State::record_profile() {
     const auto picked = game_types->get_selected_items();
     choices.game_type = picked.is_empty() ? model::game_type_default : static_cast<int>(picked[0]);
     model::record_skirmish_choices(player_profile, choices);
-    // The front end writes the tutorial list (WGP-72) while this screen holds the record it loaded at startup: keep the
-    // file's list rather than the stale copy.
-    player_profile.tutorials_played = profile_store.load().profile.tutorials_played;
+    // The front end writes the tutorial list (WGP-72) and the last campaign (WGP-67) while this screen holds the record it
+    // loaded at startup: keep the file's fields rather than the stale copy.
+    model::keep_front_end_fields(player_profile, profile_store.load().profile);
     std::string error;
     if (!profile_store.save(player_profile, error))
         UtilityFunctions::printerr(text("EAWR setup profile not saved: " + error));
@@ -1250,17 +1307,32 @@ void SkirmishSetupMode::State::filter_maps() {
 void SkirmishSetupMode::State::refresh_map(const int index) {
     if (index < 0 || static_cast<std::size_t>(index) >= maps.size()) return;
     selected = index;
+    // `--eawr-menu-timeline`: what one choice costs the main thread, part by part.
+    const bool timed = MenuTimeline::enabled();
+    auto part_began = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::string parts;
+    const auto part = [&](const char* const name) {
+        if (!timed) return;
+        const auto now = std::chrono::steady_clock::now();
+        parts += std::string(" ") + name + "_ms=" + std::to_string(std::chrono::duration<double, std::milli>(now - part_began).count());
+        part_began = now;
+    };
+    const bool was_pending = maps[static_cast<std::size_t>(index)].pending;
     // #10946: a land map is listed from its header; this one map is decoded now that it is shown.
     if (auto& listed = maps[static_cast<std::size_t>(index)]; listed.pending) {
-        if (const auto* decoded = all_maps.resolve(listed.path)) listed = *decoded;
+        // The worker reads the chosen map next; until then its header fills the screen and Start waits (settle_land_choice).
+        if (const auto* entry = land_entry(listed.path)) listed = *entry;
+        else skirmish::provisional_land_teams(listed, skirmish::setup_factions(*catalog));
         if (!listed.unavailable.empty()) {
             list->set_item_text(index, text(listed.name) + String(" (") + caption(model::SetupText::unavailable) + String(")"));
             list->set_item_tooltip(index, text(listed.unavailable));
         }
     }
+    part("read");
     const auto& map = maps[static_cast<std::size_t>(index)];
     skirmish::repair_setup_selection(selection, map);
     list_factions(&map);
+    part("factions");
     notice.clear();
     const auto rows = skirmish::setup_row_count(map);
     // Keep the status/footer space. Only maps needing generated controls change row pitch;
@@ -1309,8 +1381,27 @@ void SkirmishSetupMode::State::refresh_map(const int index) {
             colour[slot]->select(static_cast<int>(std::min(slot, palette.size() - 1)));
         }
     }
+    part("rows");
+    picture_awaited = map.pending && !map.preview_path.empty() && !land_pictures.contains(map.preview_path);
+    if (picture_awaited) preview->set_texture(Ref<ImageTexture>());
+    else show_picture(map);
+    part("picture");
+    start_icons.rebuild(*preview, map, *filesystem, skirmish::setup_factions(*catalog),
+        atlas ? &*atlas : nullptr, textures.get(), preview_role, preview_variation);
+    part("icons");
+    validate();
+    part("validate");
+    if (timed) MenuTimeline::note("setup_choice", std::string("domain=")
+        + (map.domain == sim::tactical::BattleDomain::land ? "land" : "space") + " pending=" + (was_pending ? "1" : "0")
+        + " main_reads=" + std::to_string(land_main_reads)
+        + parts + " map=" + map.path);
+}
+
+void SkirmishSetupMode::State::show_picture(const skirmish::SetupMap& map) {
     Ref<Image> image;
-    if (!map.preview_path.empty()) {
+    if (const auto held = land_pictures.find(map.preview_path); held != land_pictures.end()) {
+        image = texture_image(held->second, failure);
+    } else if (!map.preview_path.empty()) {
         if (auto texture = assets::load_texture(*filesystem, map.preview_path)) image = texture_image(texture.value(), failure);
     } else if (!map.embedded_preview.empty()) {
         if (auto texture = assets::load_texture(map.embedded_preview, assets::Source{})) image = texture_image(texture.value(), failure);
@@ -1321,9 +1412,6 @@ void SkirmishSetupMode::State::refresh_map(const int index) {
         if (auto texture = assets::load_texture(*filesystem, generic)) image = texture_image(texture.value(), failure);
     }
     preview->set_texture(image.is_valid() ? ImageTexture::create_from_image(image) : Ref<ImageTexture>());
-    start_icons.rebuild(*preview, map, *filesystem, skirmish::setup_factions(*catalog),
-        atlas ? &*atlas : nullptr, textures.get(), preview_role, preview_variation);
-    validate();
 }
 
 void SkirmishSetupMode::State::validate() {
@@ -1476,11 +1564,37 @@ void SkirmishSetupMode::State::process_lan() {
         if (!failure.empty()) { fail_setup(failure); return; }
         if (!lan) {
             connection->select(1);
-            lan = make_lan_match(ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
+            if (gc_online_service.empty()) {
+                lan = make_lan_match(ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
+                lan->configure_factions(scene::faction_order(*catalog));
+            } else {
+                // The same production path the lobby screen takes from the saved network settings: online_match_options.
+                const auto colon = gc_online_service.rfind(':');
+                unsigned service_port{};
+                const auto parsed_port = colon == std::string::npos ? std::from_chars_result{nullptr, std::errc::invalid_argument}
+                    : std::from_chars(gc_online_service.data() + colon + 1, gc_online_service.data() + gc_online_service.size(), service_port);
+                if (colon == std::string::npos || parsed_port.ec != std::errc{} || parsed_port.ptr != gc_online_service.data() + gc_online_service.size()) {
+                    failure = "--eawr-gc-online-service expects <address>:<port>"; return;
+                }
+                presentation::ui::NetworkSettings online_network;
+                online_network.online_host = gc_online_service.substr(0, colon);
+                online_network.online_port = static_cast<int>(service_port);
+                online_network.online_trust = "pin";
+                online_network.online_pin = gc_online_pin;
+                auto online_result = online_match_options(online_network);
+                if (!online_result) { failure = online_result.error().code + " " + online_result.error().message; return; }
+                auto online_options = std::move(online_result).value();
+                online_options.require_short_code = true; // the scripted joiners enter the room by its four-character code
+                if (gc_online_host) {
+                    gc_online_rooms.source = host_standalone_room(online_options, "GC acceptance", static_cast<std::uint32_t>(gc_acceptance_peers));
+                    if (!gc_online_rooms.source) { failure = "GC acceptance online room could not be configured"; return; }
+                }
+                lan = make_online_match(std::move(online_options), ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
+                lan->configure_factions(scene::faction_order(*catalog));
+            }
             lan->set_diagnostic_logger([](std::string_view line) {
                 UtilityFunctions::print(String::utf8(line.data(), static_cast<int64_t>(line.size())));
             });
-            lan->configure_factions(scene::faction_order(*catalog));
             // The transport's peer count follows the human seats, on the host and on every joiner (the lobby screen sets
             // it from the room's human count); without this a room stays at two peers and a third joiner never connects.
             std::vector<sim::tactical::PlayerId> owners(gc_acceptance_peers);
@@ -1488,7 +1602,7 @@ void SkirmishSetupMode::State::process_lan() {
             lan->configure_seats(std::move(owners));
             // The two-peer room keeps its names. From three peers on, a room refuses two guests with one name (and names over 20
             // characters), so each joiner is then named by its process.
-            const std::string lobby_name = lan_host_port ? std::string("Acceptance host")
+            const std::string lobby_name = gc_acceptance_host() ? std::string("Acceptance host")
                 : gc_acceptance_peers > 2 ? "Join " + std::to_string(OS::get_singleton()->get_process_id())
                                           : std::string("Acceptance join");
             lan->configure_lobby(lobby_name, 0, maps,
@@ -1502,8 +1616,8 @@ void SkirmishSetupMode::State::process_lan() {
             backend->acceptance_final_tick(gc_acceptance_ticks);
             lan->configure_galactic(backend);
             gc_acceptance_backend = backend;
-            if (lan_host_port) {
-                lan->host(*lan_host_port);
+            if (gc_acceptance_host()) {
+                lan->host(lan_host_port.value_or(0));
                 const auto& campaigns = backend->campaigns();
                 const auto* hostable = eawr::campaign::first_hostable_lobby_campaign(campaigns);
                 if (gc_acceptance_campaign == "auto" && hostable == nullptr) {
@@ -1540,7 +1654,28 @@ void SkirmishSetupMode::State::process_lan() {
                 // A short battle vote timeout puts the bystander's join deadline inside the fighters' loading time (#9966).
                 if (game && gc_acceptance_vote_timeout) game.value().vote_timeout = *gc_acceptance_vote_timeout;
                 if (!game || !lan->set_galactic_game(game.value())) { failure = "GC acceptance room could not open"; return; }
-            } else lan->join(lan_join_endpoint);
+            } else if (gc_online_service.empty()) lan->join(lan_join_endpoint);
+        }
+        if (!gc_online_service.empty()) {
+            // The host publishes the room's four-character code for the other peers; a joiner waits for its code file, then joins.
+            if (gc_online_host && !gc_online_code_written) {
+                if (const auto code = lan->view().invitation_code; !code.empty()) {
+                    std::error_code error;
+                    std::filesystem::create_directories(gc_acceptance_out, error);
+                    const auto path = gc_acceptance_out / "online-code.txt";
+                    auto temporary = path; temporary += ".tmp";
+                    { std::ofstream output(temporary, std::ios::binary); output << code; }
+                    std::filesystem::rename(temporary, path, error);
+                    gc_online_code_written = !error;
+                    UtilityFunctions::print("EAWR GC acceptance online room code written");
+                }
+            } else if (!gc_online_host && !gc_online_joined) {
+                std::ifstream input(gc_online_code_file, std::ios::binary);
+                std::string code;
+                if (input) std::getline(input, code);
+                while (!code.empty() && std::isspace(static_cast<unsigned char>(code.back()))) code.pop_back();
+                if (!code.empty()) { gc_online_joined = true; lan->join(code); }
+            }
         }
         lan->pump_setup({});
         if (lan->view().mod_review_pending) lan->accept_mod_review(); // The scripted guest has no one to answer the prompt.
@@ -1550,7 +1685,7 @@ void SkirmishSetupMode::State::process_lan() {
         if (log) {
             gc_acceptance_next_log = now + std::chrono::seconds(5);
             std::ostringstream state;
-            state << "EAWR GC acceptance lobby role=" << (lan_host_port ? "host" : "join")
+            state << "EAWR GC acceptance lobby role=" << (gc_acceptance_host() ? "host" : "join")
                   << " transport_phase=" << static_cast<int>(view.phase) << " connected=" << view.connected
                   << " message=" << view.message;
             if (room) {
@@ -1565,9 +1700,9 @@ void SkirmishSetupMode::State::process_lan() {
             } else state << " room=none";
             UtilityFunctions::print(text(state.str()));
         }
-        // Every scripted peer readies its own seat once all N have joined; the host starts when the room says Start is
+        // Every scripted guest readies its own seat once all N have joined (the host's always is); the host starts when the room says Start is
         // enabled (all seats ready). A peer's id follows its connection order, so none is assumed here.
-        if (lan_host_port && !gc_acceptance_load.empty() && !gc_acceptance_load_done && room
+        if (gc_acceptance_host() && !gc_acceptance_load.empty() && !gc_acceptance_load_done && room
             && room->snapshot.seats.size() == gc_acceptance_peers && room->snapshot.phase == net::LobbyPhase::staging
             && gc_acceptance_backend && gc_acceptance_backend->content_ready()) {
             if (const auto outcome = acceptance_load_step(room->snapshot)) {
@@ -1580,13 +1715,16 @@ void SkirmishSetupMode::State::process_lan() {
                 const bool accepted = lan->lobby_ready(true);
                 if (log) UtilityFunctions::print("EAWR GC acceptance ready request accepted=", accepted);
             }
-            if (lan_host_port && room->start_enabled
+            if (gc_acceptance_host() && room->start_enabled
                 && gc_acceptance_start_retry.attempt(room->snapshot.revision, now)) lan->start({});
         }
         lan_status->set_text(text(lan->view().message));
         if (view.phase == LanPhase::ended) { fail_setup(view.message); return; }
-        if (now - *gc_acceptance_setup_started >= std::chrono::seconds(300)) {
-            fail_setup("Lobby did not launch within 300 seconds; see acceptance lobby diagnostics.");
+        // A large mod on a slow disk needs longer than the default: the rig run raises it (EAWR_GC_ACCEPTANCE_SETUP_SECONDS).
+        const auto setup_text = OS::get_singleton()->get_environment("EAWR_GC_ACCEPTANCE_SETUP_SECONDS").to_int();
+        const auto setup_limit = std::chrono::seconds(setup_text > 0 ? setup_text : 300);
+        if (now - *gc_acceptance_setup_started >= setup_limit) {
+            fail_setup("Lobby did not launch in time; see acceptance lobby diagnostics.");
         }
         return;
     }
@@ -1881,6 +2019,19 @@ bool SkirmishSetupMode::prepare_startup(Node3D& host) {
     return true;
 }
 
+bool SkirmishSetupMode::preparing_shaders() {
+    State& state = *state_;
+    if (!state.shader_first_run) {
+        if (!state.startup_layer || requested_shader_policy() != scene::TranslationPolicy::gaps) return false;
+        if (!state.shaders) state.shaders = std::make_shared<GodotShaderCache>();
+        state.shader_first_run = std::make_unique<ShaderFirstRun>(*state.host, *state.startup_layer, state.filesystem, state.mounted_roots,
+            state.mounted_profile, state.shaders);
+    }
+    return state.shader_first_run->step();
+}
+
+void SkirmishSetupMode::stop_preparing_shaders() { state_->shader_first_run.reset(); }
+
 void SkirmishSetupMode::dismiss_startup() {
     if (state_->startup_layer) {
         state_->startup_layer->queue_free();
@@ -1918,6 +2069,7 @@ void SkirmishSetupMode::State::record_online_profile() {
     const auto colour = online_screen->player_colour();
     if (record_online_lobby_profile(player_profile, name, colour, online_saved_name, online_saved_colour)) {
         std::string error;
+        if (profile_live) model::keep_front_end_fields(player_profile, profile_store.load().profile); // as in record_profile
         if (!profile_live || profile_store.save(player_profile, error)) {
             online_saved_name = name;
             online_saved_colour = colour;
@@ -1927,13 +2079,93 @@ void SkirmishSetupMode::State::record_online_profile() {
     }
 }
 
+void SkirmishSetupMode::State::take_land_preload() {
+    auto entries = land_preload.drain();
+    if (entries.empty()) return;
+    for (auto& entry : entries) {
+        if (entry.picture) land_pictures.insert_or_assign(entry.map.preview_path, std::move(*entry.picture));
+        if (!entry.map.pending) all_maps.adopt(std::move(entry.map));
+    }
+    if (MenuTimeline::enabled() && std::none_of(all_maps.maps().begin(), all_maps.maps().end(),
+            [](const skirmish::SetupMap& map) { return map.pending; })) {
+        std::size_t bytes = 0;
+        for (const auto& [path, picture] : land_pictures)
+            for (const auto& mip : picture.mips) bytes += mip.bytes.size();
+        MenuTimeline::note("land_preload", "complete pictures=" + std::to_string(land_pictures.size())
+            + " picture_bytes=" + std::to_string(bytes));
+    }
+}
+
+bool SkirmishSetupMode::State::offer_land_preload() {
+    // One build measures the lobby with and without the read-ahead.
+    static const bool off = OS::get_singleton()->get_cmdline_user_args().has("--eawr-no-land-preload");
+    if (!off) land_preload.offer(content, all_maps.facts_store(), all_maps.maps());
+    return !off;
+}
+
+const skirmish::SetupMap* SkirmishSetupMode::State::land_entry(const std::string& path) {
+    const auto delivered = [&]() -> const skirmish::SetupMap* {
+        const auto& listed = all_maps.maps();
+        const auto known = std::find_if(listed.begin(), listed.end(), [&](const auto& map) { return map.path == path; });
+        return known != listed.end() && !known->pending ? &*known : nullptr;
+    };
+    if (const auto* const entry = delivered()) return entry;
+    if (offer_land_preload() && land_preload.reading()) { // also a choice made before the frame's own offer
+        land_preload.want(path);
+        return nullptr;
+    }
+    take_land_preload(); // what the worker delivered just before it ended
+    if (const auto* const entry = delivered()) return entry;
+    ++land_main_reads;
+    return all_maps.resolve(path);
+}
+
+void SkirmishSetupMode::State::settle_land_choice() {
+    if (!visible || selected < 0 || static_cast<std::size_t>(selected) >= maps.size()) return;
+    auto& shown = maps[static_cast<std::size_t>(selected)];
+    if (!shown.pending) return;
+    if (picture_awaited && land_pictures.contains(shown.preview_path)) {
+        picture_awaited = false;
+        show_picture(shown);
+        if (MenuTimeline::enabled()) MenuTimeline::note("setup_choice_picture", "map=" + shown.path);
+    }
+    const auto* const entry = land_entry(shown.path);
+    if (!entry) return;
+    if (MenuTimeline::enabled()) MenuTimeline::note("setup_choice_read", "map=" + shown.path);
+    const auto starts = [](const skirmish::SetupMap& map) { return map.metadata.start_positions ? map.metadata.start_positions->size() : 0; };
+    // A picture still awaited now did not decode: refresh_map then shows the generic one.
+    const bool as_shown = !picture_awaited && entry->unavailable.empty() && entry->embedded_preview.empty() && starts(*entry) == starts(shown)
+        && std::equal(entry->teams.begin(), entry->teams.end(),
+        shown.teams.begin(), shown.teams.end(), [](const auto& a, const auto& b) { return a.team == b.team && a.factions == b.factions; });
+    // Nothing on the screen changes but Start: an open drop-down list stays open.
+    if (as_shown) shown = *entry; // validate() runs every frame
+    else refresh_map(selected);
+}
+
+void SkirmishSetupMode::preload_land_maps() {
+    if constexpr (skirmish::land_skirmish_enabled) {
+        if (!state_->offer_land_preload()) return;
+        state_->take_land_preload();
+        state_->settle_land_choice();
+        if (MenuTimeline::enabled()) // a test waits for 0 instead of for a time
+            Engine::get_singleton()->set_meta("eawr_land_maps_unread", static_cast<int64_t>(std::count_if(
+                state_->all_maps.maps().begin(), state_->all_maps.maps().end(),
+                [](const skirmish::SetupMap& map) { return map.pending; })));
+    }
+}
+
+void SkirmishSetupMode::cancel_land_preload() {
+    state_->take_land_preload();
+    state_->land_preload.cancel();
+}
+
 void SkirmishSetupMode::process() {
     auto& state = *state_;
     if (!state.visible) return;
     if (state.online_mode) {
         state.record_online_profile();
         state.lan = state.online_screen->lan_match();
-        if (auto selected = state.online_screen->take_start()) { state.lan = state.online_screen->lan_match(); state.pending = std::move(selected); }
+        if (auto selected = state.online_screen->take_start()) state.pending = std::move(selected);
         else if (!state.online_screen->shown()) state.cancel_requested = true;
         return;
     }
@@ -2198,7 +2430,10 @@ void SkirmishSetupMode::process() {
         }
         if (state.benchmark) {
             // A requested setup capture must finish before the bench leaves this screen.
-            if (!state.bench_started && state.frames >= 60 && (state.options.capture_path.empty() || state.captured)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!state.bench_shown) state.bench_shown = now;
+            if (!state.bench_started && state.frames >= 60 && now - *state.bench_shown >= state.bench_hold
+                && (state.options.capture_path.empty() || state.captured)) {
                 state.bench_started = true;
                 click(state.start->get_global_rect().get_center());
             }
@@ -2290,6 +2525,10 @@ void SkirmishSetupMode::request_start() {
         if (!state_->pending && (!state_->options.report_path.empty() || state_->startup_metrics))
             startup_trace.begin(true, pressed);
         state_->record_profile();
+        // WLEN-02: a player's land battle draws its environment from a seed of its own. A scripted setup test keeps the
+        // fixture's seed, so its captures repeat.
+        if (options.value().domain == sim::tactical::BattleDomain::land && !options.value().seed && !state_->test)
+            options.value().seed = net::draw_galactic_session_seed();
         state_->pending = std::move(options).value();
     }
 }
@@ -2333,6 +2572,7 @@ void SkirmishSetupMode::show(std::string message) {
     state_->test = state_->benchmark;
     state_->frames = 0;
     state_->bench_started = false;
+    state_->bench_shown.reset();
     state_->capture_error_reported = false;
     if (!state_->options.capture_path.empty()) {
         state_->options.capture_path = state_->options.capture_path.parent_path()

@@ -2,8 +2,9 @@
 #include "relay_https.hpp"
 #include "eawr/platform/relay_credentials.hpp"
 
-#ifdef _WIN32
+#if defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -13,6 +14,13 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#include <stdlib.h>
+#else
+#error "The Mbed TLS relay backend supports Windows and macOS; other systems use the OpenSSL backend"
+#endif
 #include <mbedtls/base64.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -69,12 +77,14 @@ struct TlsContext {
     }
 };
 namespace {
+constexpr std::size_t max_system_certificates = 2048, max_system_bytes = 8 * 1024 * 1024;
+#ifdef _WIN32
 // Both account and machine stores are read once by the context-creation caller.
 // Relay callers must perform this work on their background I/O worker.
 // CA holds cached intermediates, not trust anchors. Never promote them to ROOT.
 // No URL retrieval or revocation fetch occurs. Bounds cap enumeration and parsing.
 std::size_t load_system_store(mbedtls_x509_crt* chain, const wchar_t* name) {
-    constexpr std::size_t max_certificates = 2048, max_bytes = 8 * 1024 * 1024;
+    constexpr std::size_t max_certificates = max_system_certificates, max_bytes = max_system_bytes;
     std::size_t visited{}, bytes{}, loaded{};
     for (const DWORD location : {CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE}) {
         HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
@@ -134,6 +144,43 @@ void order_intermediates(mbedtls_x509_crt* chain) {
     for (std::size_t i = 1; i < ordered.size(); ++i) ordered[i - 1]->next = ordered[i];
     ordered.back()->next = nullptr;
 }
+std::size_t load_system_roots(mbedtls_x509_crt* chain) { return load_system_store(chain, L"ROOT"); }
+void load_system_intermediates(mbedtls_x509_crt* chain) {
+    load_system_store(chain, L"CA");
+    order_intermediates(chain);
+}
+void utc_time(std::time_t time, std::tm& utc) { gmtime_s(&utc, &time); }
+bool system_random(unsigned char* bytes, std::size_t size) {
+    return BCryptGenRandom(nullptr, bytes, static_cast<ULONG>(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+#else
+// macOS: the system's trust anchors, read once by the context-creation caller on its I/O worker. The anchors are the
+// only trust; there is no cached-intermediate store, so a server must send its complete chain. Bounds as on Windows.
+std::size_t load_system_roots(mbedtls_x509_crt* chain) {
+    CFArrayRef anchors = nullptr;
+    if (SecTrustCopyAnchorCertificates(&anchors) != errSecSuccess || !anchors) return 0;
+    std::size_t bytes{}, loaded{};
+    const auto count = std::min<std::size_t>(static_cast<std::size_t>(CFArrayGetCount(anchors)), max_system_certificates);
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* certificate = static_cast<SecCertificateRef>(const_cast<void*>(CFArrayGetValueAtIndex(anchors, static_cast<CFIndex>(i))));
+        CFDataRef der = certificate ? SecCertificateCopyData(certificate) : nullptr;
+        if (!der) continue;
+        const auto size = static_cast<std::size_t>(CFDataGetLength(der));
+        const bool fits = size <= max_system_bytes - bytes;
+        if (fits) {
+            bytes += size;
+            if (mbedtls_x509_crt_parse_der(chain, CFDataGetBytePtr(der), size) == 0) ++loaded;
+        }
+        CFRelease(der);
+        if (!fits) break;
+    }
+    CFRelease(anchors);
+    return loaded;
+}
+void load_system_intermediates(mbedtls_x509_crt*) {}
+void utc_time(std::time_t time, std::tm& utc) { gmtime_r(&time, &utc); }
+bool system_random(unsigned char* bytes, std::size_t size) { arc4random_buf(bytes, size); return true; }
+#endif
 std::string fingerprint(const mbedtls_x509_crt* certificate) {
     if (!certificate) return {};
     std::array<unsigned char, 32> hash{};
@@ -163,11 +210,10 @@ core::Result<Context> client_context(const std::string& ca, const std::string& p
     if (pin.empty()) {
         if (ca.empty()) {
             ctx->system_trust = true;
-            ctx->root_count = load_system_store(&ctx->certificate, L"ROOT");
+            ctx->root_count = load_system_roots(&ctx->certificate);
             if (ctx->root_count == 0)
                 return core::Result<Context>::failure(error(1742, "Relay system certificate trust is unavailable"));
-            load_system_store(&ctx->intermediates, L"CA");
-            order_intermediates(&ctx->intermediates);
+            load_system_intermediates(&ctx->intermediates);
         } else if (platform::relay_credentials::read_certificate(&ctx->certificate, ca.c_str()) != 0)
             return core::Result<Context>::failure(error(1519, "Cannot configure relay certificate trust"));
         mbedtls_ssl_conf_ca_chain(&ctx->config, &ctx->certificate, nullptr);
@@ -207,7 +253,7 @@ core::Result<void> create_certificate(const std::string& certificate, const std:
     mbedtls_x509write_crt_set_md_alg(&cert, MBEDTLS_MD_SHA256);
     mbedtls_x509write_crt_set_subject_key(&cert, &ctx.key); mbedtls_x509write_crt_set_issuer_key(&cert, &ctx.key);
     auto date = [](std::time_t time) {
-        std::tm utc{}; gmtime_s(&utc, &time); std::array<char, 16> value{};
+        std::tm utc{}; utc_time(time, utc); std::array<char, 16> value{};
         std::strftime(value.data(), value.size(), "%Y%m%d%H%M%S", &utc); return std::string(value.data());
     };
     const auto now = std::time(nullptr);
@@ -235,7 +281,7 @@ core::Result<void> create_certificate(const std::string& certificate, const std:
 }
 core::Result<std::string> random_code() {
     std::array<unsigned char, 16> bytes{};
-    if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+    if (!system_random(bytes.data(), bytes.size()))
         return core::Result<std::string>::failure(error(1529, "Relay secure random generation failed"));
     constexpr char hex[] = "0123456789abcdef";
     std::string result;
@@ -430,7 +476,7 @@ std::unique_ptr<TlsChannel> open_tls_channel(socket::Handle handle, const TlsCha
     } else {
         std::lock_guard lock(tls_mutex());
         ctx = std::make_shared<TlsContext>();
-        if (!ctx->setup(false) || (ctx->root_count = load_system_store(&ctx->certificate, L"ROOT")) == 0) return {};
+        if (!ctx->setup(false) || (ctx->root_count = load_system_roots(&ctx->certificate)) == 0) return {};
         mbedtls_ssl_conf_authmode(&ctx->config, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&ctx->config, &ctx->certificate, nullptr);
     }

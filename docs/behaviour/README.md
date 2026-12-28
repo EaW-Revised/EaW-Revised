@@ -38,6 +38,9 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Retail console commands](retail-console-commands.md): RCC-001 to RCC-159, every command of the FoC debug build's console (arguments, mode, observable behaviour) and its status in our console; RCC-M01 to RCC-M08, how the console matches and runs a line
 - [Loader numeric strictness, galactic tags](loader-strictness-galactic.md): retail parse rules per parser type and where our GC loaders reject values retail accepts (legacy EAWR-4994)
 - [Loader numeric strictness, land tags](loader-strictness-land.md): how the land loader and content adapter read and apply every value retail accepts (legacy EAWR-4994)
+- [Land ground layers](land-ground-layers.md): which textures a ground cell shows, their order and weights, and hard-edged ones
+- [Land ground relief](land-ground-relief.md): the relief textures and the sun's highlight of the ground
+- [Land sky dome](land-sky-dome.md): cloud fade, light and scroll of the land sky
 - [TED environments](p1-effective-environment.md) and [terrain-water selection](terrainwater-technique-selection.md)
 - [Tactical story cinematic camera, screen fades and environment calls](tactical-story-cinematic.md): the Lua key calls, the return to the player's camera, the fades and the environment calls of a battle script, all presentation only
 - [Tactical camera input](tactical-camera-input.md) and [battle selection, orders and the tactical overview](foc-battle-selection.md) (battle camera, selection and orders)
@@ -70,6 +73,15 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Unit cards in the tactical command bar](foc-unit-cards.md): card grouping, stacking, bars and card clicks (selected-unit command-bar cards)
 - [Battle mouse pointers](foc-cursors.md): install art, animation, hot spots and input-state priority
 - [Vegetation effects](vegetation-effects.md) (Tree.fx, Grass.fx)
+- [Sky dome effect](skydome-effect.md) (Skydome.fx: SKD-01 to SKD-07, base and cloud layer, light, scroll)
+- [Nebula effect](nebula-effect.md) (Nebula.fx: NBE-01 to NBE-07, wave, rim, scroll; on skies and on land objects)
+- [Checked versions of an effect file](checked-effects.md): CEV-01 to CEV-09, how a version is recognised by its content, the table, how a version is checked, and what draws the others
+- [Stock effects that stay undrawn](undrawn-effects.md): UDE-01 to UDE-04, why map markers, collision meshes and the light visualiser are left out, and what is unknown
+- [Merged decorations](batch-mesh-light.md) (BML-01 to BML-07: which map objects the original merges at load and in which groups, the light on them, their place in the drawing order, grass on slopes)
+- [Terrain mesh effects](terrain-mesh-effects.md) (TerrainMeshBump.fx, TerrainMeshGloss.fx: land rocks, mountains and city paving)
+- [Land fog of war: drawing](land-fog-of-war-draw.md) (what it darkens, and the order of a land frame)
+- [Open water, ice and lava on land maps](land-water-draw.md) (LWD-01 to LWD-26: mesh, soft shore, waves, colour, mirror and below pictures, holes, sky cube)
+- [Map cloud layer](map-cloud-layer.md) (the moving cloud shadows of land maps: which effects read them and how)
 - [MeshAdditive shader and reference billboard](meshadditive-sun-billboard.md), with [retail mode-7 placement](meshadditive-sun-mode7-retail.md)
 - [Map effect admission](map-effect-admission.md), [mesh emission](particle-mesh-emission.md), [parent lifecycle](particle-parent-lifecycle.md), [attachment visibility](particle-attachment-visibility.md), and [system detach](particle-system-detach.md)
 

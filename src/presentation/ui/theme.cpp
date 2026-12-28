@@ -487,6 +487,13 @@ ThemeTexture resolve_ui_texture(const std::string_view texture, const assets::Me
         result.has_alpha = entry->has_alpha;
         return true;
     };
+    if (const auto* icon = atlas ? atlas->loose_icon(texture) : nullptr) {
+        result.origin = TextureOrigin::standalone;
+        result.logical_path = icon->path;
+        result.rectangle = {0, 0, icon->width, icon->height};
+        result.has_alpha = icon->has_alpha;
+        return result;
+    }
     if (standalone_first && loose()) return result;
     if (atlas && region(atlas->find(texture))) return result;
     if (!standalone_first && loose()) return result;

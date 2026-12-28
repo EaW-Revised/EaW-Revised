@@ -62,11 +62,11 @@ namespace data = eawr::data::ui;
 [[nodiscard]] model::FrameBorder frame_border(const model::ThemeModel& theme, const std::string& style) {
     model::FrameBorder border;
     if (const model::ThemeTexture* left = theme.texture(style, "Frame_Left");
-        left != nullptr && left->origin == model::TextureOrigin::atlas) {
+        left != nullptr && left->rectangle.width != 0U) {
         border.left = left->rectangle.width * theme.scale_x;
     }
     if (const model::ThemeTexture* top = theme.texture(style, "Frame_Top");
-        top != nullptr && top->origin == model::TextureOrigin::atlas) {
+        top != nullptr && top->rectangle.height != 0U) {
         border.top = top->rectangle.height * theme.scale_y;
     }
     return border;
@@ -111,7 +111,7 @@ BuiltDialog build_dialog(const data::Dialog& dialog, const model::ThemeModel& th
             // A combo's `.rc` height includes its drop-down list; closed, it is
             // as high as its text box texture.
             const model::ThemeTexture* box = theme.texture(gadget.variation, "Combo_Box_Text_Box");
-            if (box != nullptr && box->origin == model::TextureOrigin::atlas) {
+            if (box != nullptr && box->rectangle.height != 0U) {
                 gadget.rect.height = box->rectangle.height * theme.scale_y;
             }
         }
@@ -139,8 +139,10 @@ BuiltDialog build_dialog(const data::Dialog& dialog, const model::ThemeModel& th
                                                                 : HORIZONTAL_ALIGNMENT_LEFT);
             made = label;
         } else if (gadget.kind == "group") {
+            // UI-B2: a group box draws its eight rim pieces and no background, so the dialog shows inside it.
             auto* group = memnew(EawrUiFrame);
             group->set_small(true);
+            group->set_rim_only(true);
             made = group;
         } else if (gadget.kind == "edit") {
             auto* edit = memnew(EawrUiEdit);
@@ -176,11 +178,14 @@ BuiltDialog build_dialog(const data::Dialog& dialog, const model::ThemeModel& th
         if (made != nullptr) {
             made->set_name(godot_text(control.id_name));
             made->set_theme_type_variation(godot_text(gadget.variation));
+            const Vector2 authored_size(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height));
+            // Before set_position: that call makes Godot cache the minimum size, and outside the tree the cache is not
+            // renewed, so a check box would keep its taller content height (DTG-6).
+            auto* check = Object::cast_to<EawrUiCheck>(made);
+            if (check != nullptr) check->set_authored_size(authored_size);
             made->set_position(Vector2(static_cast<float>(gadget.rect.x - frame_rect.x),
                                        static_cast<float>(gadget.rect.y - frame_rect.y)));
-            const Vector2 authored_size(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height));
-            if (auto* check = Object::cast_to<EawrUiCheck>(made)) check->set_authored_size(authored_size);
-            else made->set_size(authored_size);
+            if (check == nullptr) made->set_size(authored_size);
             if (has_style(control, "NOT WS_VISIBLE")) made->set_visible(false);
             if (has_style(control, "WS_DISABLED")) {
                 if (auto* button = Object::cast_to<BaseButton>(made)) button->set_disabled(true);

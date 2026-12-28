@@ -30,7 +30,7 @@ accessor is by the accessor's meaning and the parser's table order; the parser h
 | ID | Rule | Evidence |
 |---|---|---|
 | WHP-5 | `Radar_Register_As_Foreground_Object`: the static radar pass puts each background-scene object that has a radar icon into the static background icon set, except objects with this flag, which it skips. The per-frame icon pass treats a background-scene object with this flag differently from an ordinary one: its main icon branch is not taken. Which pass finally draws such an object was not traced (not verified). Only Death_Star and the Executor-class Eclipse author it. Stays `todo` (SK). | debug build, BK5031-RD1 |
-| WHP-6 | `Radar_Clip_To_Visible_Region`: in the per-frame icon pass, an obstacle-type radar icon with this flag has its centre clamped to the playable bounds shrunk by 400 world units on each side, so a very large object stays visible on the radar. Without the flag the icon sits at the object's position. Stays `todo` (SK). | debug build, BK5031-RD2 |
+| WHP-6 | `Radar_Clip_To_Visible_Region`: in the per-frame icon pass, an obstacle-type radar icon with this flag has its centre clamped to the playable bounds shrunk by 400 world units on each side, so a very large object stays visible on the radar. Without the flag the icon sits at the object's position. Applied to space radar icons (`ui::radar_clipped_position`): the remake reads "obstacle-type" as a type with the `SPACE_OBSTACLE` behaviour (inferred, not traced), clamps after the ordinary admission checks (WNO-41), and leaves remembered icons (WNO-44) unclamped. | debug build, BK5031-RD2 |
 | WHP-7 | `Radar_Map_Event/Event_Persistent`: activating a radar event copies this flag into the active event. A persistent event is also stored on the source object's radar data (replacing the one it had) and is re-evaluated on every radar tick until the object removes it, the data is cleared or a new event replaces it; the interdict ability starts the only stock event that authors it. Non-persistent events end by their own timer. Stays `todo` (SK). | debug build, BK5031-RD3 |
 
 ## Command-bar component flags
@@ -53,7 +53,7 @@ These flags are read by the generic component code that every command-bar compon
 
 ## Needs code (SK)
 
-WHP-2, WHP-5, WHP-6, WHP-7 and WHP-8..WHP-18 describe presentation behaviour that the remake does not implement (tactical scope not verified); each needs
+WHP-2, WHP-5, WHP-7 and WHP-8..WHP-18 describe presentation behaviour that the remake does not implement (tactical scope not verified); each needs
 a presentation change in the HUD or radar. WHP-3 and WHP-4 need a recorded re-search (rig-free, interactive tool). Nothing here needs a rig.
 
 ## Not verified

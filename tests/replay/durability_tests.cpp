@@ -167,11 +167,13 @@ void test_validation() {
     no_hull.profiles[0].max_hull = Fixed{};
     expect(!tactical::validate_durability(no_hull), "a hull must be positive");
     auto huge = foc_table();
-    huge.profiles[0].max_hull = Fixed::from_raw(tactical::max_durability_health * one + 1);
+    huge.profiles[0].max_hull = Fixed::from_raw(tactical::max_hull_health * one + 1);
     expect(!tactical::validate_durability(huge), "a hull above the bound fails");
     // SKI-64 (#4992): FoC has no health cap; mod hulls after the space health multiplier
-    // (AaW Arc_Hammer 960000 x 1.5, Stargate's 9,999,999 x 1.5) and the bound itself validate.
-    for (const std::int64_t whole_hull : {std::int64_t{1'440'000}, std::int64_t{14'999'999}, tactical::max_durability_health}) {
+    // (AaW Arc_Hammer 960000 x 1.5, Stargate's 9,999,999 x 1.5, Alliance Rebellion's 3,000,000,000, #9971) and the
+    // bound itself validate.
+    for (const std::int64_t whole_hull : {std::int64_t{1'440'000}, std::int64_t{14'999'999}, std::int64_t{3'000'000'000},
+             tactical::max_hull_health}) {
         auto modded = foc_table();
         modded.profiles[0].max_hull = units(whole_hull);
         expect(static_cast<bool>(tactical::validate_durability(modded)),
@@ -347,6 +349,57 @@ void test_service() {
            "HS-02: two of five hardpoints left caps the hull at 0.4 + 0.2");
 }
 
+// WCC-52 (HD-21, HD-22): the hit that takes the last destroyable hardpoint kills a type that dies with its
+// hardpoints; a type that authors no keeps its hull and stays in the battle, and only hull damage kills it.
+void test_last_hardpoint() {
+    for (const bool dies : {true, false}) {
+        tactical::DurabilityTable table;
+        table.rules = foc_table().rules;
+        table.profiles = {{10, units(1000), std::nullopt, dies,
+            {hardpoint(tactical::HardpointRole::weapon, 100), hardpoint(tactical::HardpointRole::weapon, 100),
+                hardpoint(tactical::HardpointRole::weapon, 0)}}};
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            tactical::TacticalSetup setup;
+            setup.seed = 746;
+            setup.players = {{1, 1, 1, tactical::player_flag_commandable}};
+            setup.units = {{1, 10, 1, {}, math::identity_quat(), {}}};
+            auto created = tactical::TacticalSession::create(setup, {}, table);
+            expect(static_cast<bool>(created), "WCC-52: the hardpoint session is created");
+            if (!created) return;
+            auto session = std::move(created).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            const auto damage = [&](const std::uint64_t tick, const std::int64_t amount, const std::uint32_t target) {
+                expect(static_cast<bool>(session.submit({{tick, 1, tick}, {1}, tactical::DamagePayload{units(amount), target}})),
+                    "WCC-52: the damage submits");
+                const auto stepped = session.step(executor);
+                expect(static_cast<bool>(stepped), "WCC-52: the damage step succeeds");
+                if (stepped) hashes.push_back(stepped.value().state_sha256);
+            };
+            damage(0, 100, 0);
+            auto state = session.durability_state(1);
+            expect(state && state->hull.raw() > 0, "WCC-52: a unit with a hardpoint left lives");
+            damage(1, 100, 1);
+            state = session.durability_state(1);
+            if (dies) {
+                expect(!state || state->hull.raw() == 0, "WCC-52: the last destroyable hardpoint takes the unit with it");
+            } else {
+                expect(state && state->hardpoints[0] == Fixed{} && state->hardpoints[1] == Fixed{} && state->hull == units(1000),
+                    "WCC-52: a type that authors no keeps its whole hull");
+                for (std::uint64_t tick = 2; tick < 40; ++tick) damage(tick, 0, tactical::hull_target);
+                state = session.durability_state(1);
+                expect(state && state->hull == units(1000), "WCC-52: and stays in the battle");
+                damage(40, 1000, tactical::hull_target);
+                state = session.durability_state(1);
+                expect(!state || state->hull.raw() == 0, "WCC-52: hull damage still kills it");
+            }
+            if (reference.empty()) reference = hashes;
+            else expect(hashes == reference, "WCC-52: the last hardpoint hashes alike on 1/2/4/8 workers");
+        }
+    }
+}
+
 void test_repair() {
     const auto table = foc_table();
     const auto& station = table.profiles[3];
@@ -399,6 +452,48 @@ void test_repair() {
     }
     const double expected = 1200.0 * (1.0 + current / total - 0.5);
     expect(frame && std::abs(real(hulled.hull) - expected) < 1.0e-5, "HR-04: the hull rises by the fraction gap");
+}
+
+// SKI-64 (#9971): the service and repair products at the largest hull with saturated hardpoint totals (2^61 raw). The
+// expected raw values are exact rationals rounded half to even, worked out with big integers outside this code.
+void test_largest_health() {
+    const tactical::DurabilityRules rules{decimal("0.2"), decimal("0.4"), decimal("0.33")};
+    tactical::DurabilityProfile profile{10, units(tactical::max_hull_health), decimal("2.2"), false, {}};
+    profile.hardpoints.assign(1000, hardpoint(tactical::HardpointRole::weapon, tactical::max_durability_health, ".50", "1.3"));
+
+    // HS-04: the largest numerator (excess x current) has 193 bits, one more than the exact integers hold.
+    auto state = tactical::full_durability(profile);
+    state.hull = Fixed::from_raw(12'345);
+    state.hardpoints[1] = Fixed::from_raw(state.hardpoints[1].raw() - 987'654'321);
+    const auto served = tactical::service_durability(profile, rules, state);
+    expect(served && served.value().destroyed_hardpoints.empty(), "HS-04: the largest hull services");
+    expect(state.hardpoints[0].raw() == 900'719'871'787'780 && state.hardpoints[1].raw() == 900'719'674'256'927
+            && state.hardpoints[999] == state.hardpoints[0],
+        "HS-04: each hardpoint loses its exact share at the largest hull");
+
+    // HR-04 at the same totals: the hull rises by the exact fraction gap.
+    auto repaired = tactical::full_durability(profile);
+    repaired.hull = Fixed::from_raw((std::int64_t{1} << 55) + 777);
+    repaired.hardpoints[0] = units(tactical::max_durability_health / 2);
+    const auto frame = tactical::repair_frame(profile, repaired, 0, units(10));
+    expect(frame && frame.value().paid && repaired.hardpoints[0].raw() == 2'251'799'822'073'856
+            && repaired.hull.raw() == 54'043'195'528'446'729,
+        "HR-04: a repair raises the largest hull by the exact gap");
+
+    // HS-02: a constraint far above 1 is no cap, whatever the hull.
+    auto linked = profile;
+    linked.destroyed_with_hardpoints = true;
+    auto shell = tactical::full_durability(linked);
+    const tactical::DurabilityRules loose{units(tactical::max_durability_health), decimal("0.4"), decimal("0.33")};
+    expect(tactical::service_durability(linked, loose, shell) && shell.hull == linked.max_hull,
+        "HS-02: a hull share above 1 leaves the largest hull full");
+
+    // WSH-04: a share of the maximum beyond int64 heals to the maximum.
+    auto raised = tactical::DurabilityProfile{10, Fixed::from_raw(tactical::max_raised_health_raw), decimal("2.2"), false, {}};
+    auto hurt = tactical::full_durability(raised);
+    hurt.hull = units(1);
+    expect(tactical::heal_health(raised, hurt, units(64), units(1)) && hurt.hull == raised.max_hull,
+        "WSH-04: the largest heal share fills the largest hull");
 }
 
 // --- Oracle fixture -------------------------------------------------------------------------
@@ -718,7 +813,9 @@ int main(const int argc, char** argv) {
     test_rules();
     test_zero_health_recovery();
     test_service();
+    test_last_hardpoint();
     test_repair();
+    test_largest_health();
     test_zero_health_weapon();
     test_fixture(argv[1]);
     if (failures != 0) {

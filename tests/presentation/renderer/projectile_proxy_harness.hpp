@@ -84,6 +84,8 @@ public:
         struct SkinWriteCensus {};
         std::set<sim::AssetId> translated;
         bool batch_translated_asset(sim::AssetId asset) const { return translated.contains(asset); }
+        std::set<sim::AssetId> bone_placed; // translated, and the bone may place it (SAC-38)
+        bool translated_takes_bone(sim::AssetId asset) const { return bone_placed.contains(asset); }
         bool skeleton_free_piece(sim::AssetId, const Resource&) const;
         void bind_instance_skin(RenderingServer&, Instance&, const Resource&, const PendingPose*,
                                 SkinWriteCensus* = nullptr, bool = false);
@@ -96,7 +98,8 @@ public:
         std::map<sim::EntityId, Pending> skin_poses_;
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
-        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_;
+        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_, sort_places_;
+        struct { std::set<sim::EntityId> forgotten; void forget(sim::EntityId entity) { forgotten.insert(entity); } } fading_objects_;
         std::map<sim::EntityId, int> tread_offsets_;
         std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
         std::set<sim::AssetId> non_casting_;
@@ -119,6 +122,7 @@ public:
             colorizations_[target] = 1;
             opacities_[target] = 1;
             distance_fades_[target] = 1;
+            sort_places_[target] = 1; // a removed object leaves no place in the order behind (BML-06)
         }
         static bool apply_skin_pose(RenderingServer&, Instance& instance, const PendingPose& pose,
                                     std::span<const std::uint8_t>, void*, SkinWriteCensus*, std::size_t) {
@@ -126,6 +130,8 @@ public:
             return true;
         }
         void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Batching is not exercised by this harness.
+        struct { void forget(Instance&) {} } parked_; // Nor is waiting out of view.
+        void note_bounds(Instance&, const Resource&) {}
         void note_idle_unbound(Instance& instance, IdleDisturbance) { instance.idle_group = 0; } // Proxies are never idle-bound.
         void note_idle_unposed(Pending&, IdleDisturbance) {}
         void clear_occlusion_silhouette(sim::EntityId entity) { silhouettes_.erase(entity); }
@@ -172,6 +178,7 @@ int main() {
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
     assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());
+    assert(renderer.impl_->sort_places_.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
     // A backend RID failure (separate from budget pressure) rolls back too.
     server->fail_on = server->serial + 4; // second proxy's skeleton
@@ -238,6 +245,12 @@ int main() {
     impl.resources_[4].billboard_modes = {1};
     impl.resources_[5].rigid_bone = 3; // out of range
     impl.translated.insert(6);
+    impl.resources_[7] = impl.resources_.at(3);
+    impl.translated.insert(7);
+    assert(impl.skeleton_free_piece(3, impl.resources_.at(3)) && !impl.skeleton_free_piece(6, impl.resources_.at(6))
+        && !impl.skeleton_free_piece(7, impl.resources_.at(7)));
+    impl.bone_placed.insert(7);
+    assert(impl.skeleton_free_piece(7, impl.resources_.at(7)));
     auto& source = impl.skin_poses_[100];
     source.asset_id = 3;
     source.palette.resize(3);

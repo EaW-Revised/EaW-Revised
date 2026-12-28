@@ -1108,6 +1108,111 @@ void test_battlefield_reveal_sources() {
     }
 }
 
+void test_held_reveal_upgrades() {
+    // WBR-01, WST-03, WBR-05 (#10845): a purchased sensor card changes its buyer's reveal range (its allies' too when
+    // authored) from the tick it completes, until a successor replaces it or its station dies.
+    constexpr tactical::TypeId viewer = 20, first_card = 90, second_card = 91, allied_card = 92;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto initial = setup();
+        initial.players.push_back({3, 0, rebel, tactical::player_flag_commandable});
+        initial.units.push_back({10, viewer, human, at(0, 0)});
+        initial.units.push_back({11, viewer, 3, at(1000, 0)});
+        initial.units.push_back({12, viewer, ai, at(2000, 0)});
+        tactical::TacticalContent content;
+        content.sensors = {{viewer, units(100)}, {station_type, units(200)}};
+        tactical::DurabilityProfile station; station.type_id = station_type; station.max_hull = units(100);
+        content.durability.profiles = {station};
+        tactical::FogRules fog;
+        fog.map_left = units(-100); fog.map_top = units(100); fog.cell_size = units(10);
+        fog.cells_wide = 256; fog.cells_tall = 32; fog.service_period = 1; fog.ramp_down_step = 238;
+        content.fog = fog;
+        content.economy = rules();
+        content.economy.income.clear();
+        content.economy.players.push_back({3, units(6000), 20, false, Fixed{}});
+        for (auto& menu : content.economy.menus) {
+            menu.options.clear();
+            for (const auto type : {first_card, second_card, allied_card})
+                menu.options.push_back({type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, units(100), 5, 5, 0, true});
+        }
+        for (const auto type : {first_card, second_card, allied_card}) {
+            tactical::CommandBonusProfile row;
+            row.type = type; row.battlefield = true; row.all_allies = type == allied_card;
+            row.bonus.stacking_category = type == allied_card ? 1U : 0U;
+            row.reveal_delta = Fixed::from_raw(type == first_card ? one / 2 : type == second_card ? one : -one / 4);
+            content.economy.command_bonuses.push_back(row);
+            tactical::UpgradeProfile card; card.type = type;
+            if (type == second_card) card.removes_previous = first_card;
+            content.economy.upgrades.push_back(card);
+        }
+        auto made = tactical::TacticalSession::create(initial, content);
+        expect(static_cast<bool>(made), "WBR-01 held: session creates");
+        if (!made) continue;
+        auto world = std::move(made).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        std::vector<tactical::PlayerCommand> sealed; // the command log a restored battle is given first
+        const auto submit = [&](const tactical::PlayerCommand& command) {
+            sealed.push_back(command);
+            return static_cast<bool>(world.submit(command));
+        };
+        // Every tick also runs from a checkpoint of the tick before it.
+        const auto advance = [&](const unsigned ticks) {
+            for (unsigned tick = 0; tick < ticks; ++tick) {
+                const auto saved = world.save_checkpoint_state();
+                auto fresh = tactical::TacticalSession::create(initial, content);
+                bool loaded = saved && fresh;
+                if (loaded) for (const auto& command : sealed) loaded = loaded && static_cast<bool>(fresh.value().submit(command));
+                loaded = loaded && static_cast<bool>(fresh.value().load_checkpoint_state(saved.value()));
+                expect(loaded, "WBR-01 held: every tick saves and loads");
+                const bool stepped = static_cast<bool>(world.step(executor));
+                expect(stepped, "WBR-01 held: tick commits");
+                if (!loaded || !stepped) return false;
+                expect(static_cast<bool>(fresh.value().step(executor)) && fresh.value().state_sha256() == world.state_sha256()
+                    && fresh.value().snapshot()->sha256() == world.snapshot()->sha256(),
+                    "WBR-01 held: a restored battle continues like the uninterrupted one");
+                hashes.push_back(world.state_sha256()); hashes.push_back(world.snapshot()->sha256());
+            }
+            return true;
+        };
+        const auto ranges = [&](const std::int64_t buyer, const std::int64_t ally) {
+            const auto view = world.snapshot();
+            const auto range = [&](const sim::EntityId id) { return instance(*view, id)->reveal_range; };
+            return range(10) == units(buyer) && range(11) == units(ally) && range(12) == units(100);
+        };
+        const auto seen = [&](const std::int64_t x) {
+            return world.fog_cells()->values(0)[10 * 256 + static_cast<std::size_t>((x + 100) / 10)] == 255;
+        };
+        const auto purchase = [&](const std::uint64_t sequence, const tactical::TypeId type) {
+            expect(submit(buy(world.completed_tick(), human, sequence, human_station, type)),
+                "WBR-01 held: card purchase submits");
+        };
+        purchase(0, first_card);
+        if (!advance(3)) continue;
+        expect(ranges(100, 100) && !seen(140), "WBR-01 held: a queued card has no effect");
+        if (!advance(7)) continue;
+        expect(ranges(150, 100), "WBR-01 held: the completed card serves its buyer alone");
+        expect(seen(140) && !seen(180), "WBR-01 held: the stationary viewer's fog circle grows with the card");
+        purchase(1, allied_card);
+        if (!advance(10)) continue;
+        expect(ranges(125, 75), "WBR-01 held: categories add and Apply_To_All_Allies reaches the ally, not the enemy");
+        purchase(2, second_card);
+        if (!advance(10)) continue;
+        expect(ledger(world, human)->completed.size() == 2, "WPR-22: the second level replaces the first");
+        expect(ranges(175, 75), "WBR-01 held: the successor's contribution replaces its predecessor's");
+        expect(seen(160), "WBR-01 held: the successor widens the fog circle");
+        expect(submit({{world.completed_tick(), ai, 0}, {human_station},
+            tactical::DamagePayload{units(200), tactical::no_hardpoint}}), "WBR-05 held: lethal station damage submits");
+        if (!advance(10)) continue;
+        expect(instance(*world.snapshot(), human_station) == nullptr && ledger(world, human)->completed.empty(),
+            "WBR-05 held: the station and its cards are gone");
+        expect(ranges(100, 100), "WBR-05 held: losing the holder removes every contribution");
+        expect(!seen(140) && !seen(160), "WBR-05 held: the wider circle is released");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "WBR-01 held: the card lifecycle is equal on 1/2/4/8 workers");
+    }
+}
+
 void test_neutral_reveal_content_resumes_like_uninterrupted() {
     // WBR-01 review: content with a command ledger but no nonzero player reveal row keeps no reveal cache, so a
     // battle resumed from a checkpoint and an uninterrupted one stay equal through later source events.
@@ -1220,6 +1325,176 @@ void test_battlefield_special_weapon_sources() {
     }
 }
 
+void test_reversed_battlefield_modifier() {
+    // WBR-04: a reversed modifier adds nothing while its source stands and leaves its entries, for its owner or the
+    // owner's allies, once the source is gone. The entries stay, also across a save.
+    for (const bool all_allies : {false, true}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            tactical::TacticalSetup initial;
+            initial.players = {{1, 0, 1, 1}, {2, 1, 2, 1}, {3, 0, 1, 1}};
+            initial.units = {{1, 10, 1, at(5000, 0)}, {2, 10, 1, at(6000, 0)}, {10, 20, 1, at(0, 0)}, {11, 20, 3, at(1000, 0)},
+                {12, 20, 2, at(2000, 0)}};
+            tactical::TacticalContent content;
+            content.sensors = {{20, units(100)}};
+            content.economy.players = {{1, units(100), 20}, {2, units(100), 20}, {3, units(100), 20}};
+            tactical::CommandBonusProfile row;
+            row.type = 10; row.bonus.applicable = {10}; row.battlefield = true; row.apply_to_self = true;
+            row.all_allies = all_allies; row.enabled_players = {1, 2, 3}; row.special_weapons = true;
+            row.reveal_delta = Fixed::from_raw(one / 2); row.ability_name = "farewell"; row.reverse = true;
+            content.economy.command_bonuses = {row};
+            auto made = tactical::TacticalSession::create(initial, content);
+            expect(static_cast<bool>(made), "WBR-04: reversed-source session creates");
+            if (!made) continue;
+            auto world = std::move(made).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto effect = [&](const tactical::TacticalSession& battle, const bool applied) {
+                const auto view = battle.snapshot();
+                const auto range = [&](const sim::EntityId id) { return instance(*view, id)->reveal_range; };
+                const auto boosted = units(150), plain = units(100);
+                return view->economy()[0].special_weapons_enabled == applied && !view->economy()[1].special_weapons_enabled
+                    && view->economy()[2].special_weapons_enabled == (applied && all_allies)
+                    && range(10) == (applied ? boosted : plain) && range(11) == (applied && all_allies ? boosted : plain)
+                    && range(12) == plain;
+            };
+            std::vector<std::string> hashes;
+            const auto advance = [&] {
+                expect(static_cast<bool>(world.step(executor)), "WBR-04: reversed-source tick commits");
+                hashes.push_back(world.state_sha256()); hashes.push_back(world.snapshot()->sha256());
+            };
+            advance();
+            expect(effect(world, false), "WBR-04: a standing reversed source adds nothing");
+            expect(static_cast<bool>(world.stage_remove(1)), "WBR-04: source removal stages");
+            advance();
+            expect(effect(world, true), "WBR-04: the entries appear when the source is removed");
+            const auto saved = world.save_checkpoint_state();
+            auto fresh = tactical::TacticalSession::create(initial, content);
+            expect(saved && fresh, "WBR-04: checkpoint saves and the factory creates");
+            if (!saved || !fresh) continue;
+            auto restored = std::move(fresh).value();
+            expect(static_cast<bool>(restored.load_checkpoint_state(saved.value())), "WBR-04: checkpoint loads");
+            expect(effect(restored, true) && restored.state_sha256() == world.state_sha256()
+                && restored.snapshot()->sha256() == world.snapshot()->sha256(), "WBR-04: the entries survive a save");
+            // The second source's entry has the same category and size, so the effect does not grow.
+            expect(static_cast<bool>(world.stage_remove(2)) && static_cast<bool>(restored.stage_remove(2)),
+                "WBR-04: the last source's removal stages on both");
+            for (unsigned tick = 0; tick < 3; ++tick) {
+                advance();
+                expect(static_cast<bool>(restored.step(executor)) && restored.state_sha256() == world.state_sha256(),
+                    "WBR-04: the resumed battle equals the uninterrupted one");
+            }
+            expect(effect(world, true) && effect(restored, true), "WBR-04: the entries never expire, and one category keeps one winner");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "WBR-04: the reversed lifecycle is equal on 1/2/4/8 workers");
+        }
+    }
+}
+
+void test_switched_battlefield_modifier() {
+    // WBR-05 with WHD-05: the hardpoint a modifier is named by switches it for the type and owner when it is destroyed. A
+    // reversed one has its effect while it is switched off. A modifier no hardpoint names keeps running.
+    for (const auto scenario : {0U, 1U, 2U}) {
+        const bool named = scenario != 2, reversed = scenario == 1;
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            tactical::TacticalSetup initial;
+            initial.players = {{1, 0, 1, 1}, {2, 1, 2, 1}};
+            initial.units = {{1, 10, 1, at(5000, 0)}, {10, 20, 1, at(0, 0)}};
+            tactical::TacticalContent content;
+            content.sensors = {{20, units(100)}};
+            content.economy.players = {{1, units(100), 20}, {2, units(100), 20}};
+            tactical::CommandBonusProfile row;
+            row.type = 10; row.bonus.applicable = {10}; row.battlefield = true; row.apply_to_self = true;
+            row.enabled_players = {1, 2}; row.special_weapons = true; row.reveal_delta = Fixed::from_raw(one / 2);
+            row.ability_name = "scanner"; row.reverse = reversed;
+            content.economy.command_bonuses = {row};
+            tactical::DurabilityProfile health; health.type_id = 10; health.max_hull = units(1000);
+            tactical::HardpointProfile point;
+            point.destroyable = true; point.max_health = units(50); point.special_ability_name = "Scanner";
+            health.hardpoints = {point};
+            content.durability.profiles = {health};
+            if (named) {
+                tactical::UnitAbilityProfile handlers; handlers.type_id = 10; handlers.modifier_names = {"Scanner"};
+                content.abilities.profiles = {handlers};
+            }
+            auto made = tactical::TacticalSession::create(initial, content);
+            expect(static_cast<bool>(made), "WBR-05: switched-source session creates");
+            if (!made) { std::cerr << made.error().message << '\n'; continue; }
+            auto world = std::move(made).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto active = [&](const tactical::TacticalSession& battle, const bool on) {
+                const auto view = battle.snapshot();
+                return view->economy()[0].special_weapons_enabled == on && !view->economy()[1].special_weapons_enabled
+                    && instance(*view, 10)->reveal_range == (on ? units(150) : units(100));
+            };
+            std::vector<std::string> hashes;
+            const auto advance = [&] {
+                expect(static_cast<bool>(world.step(executor)), "WBR-05: switched-source tick commits");
+                hashes.push_back(world.state_sha256()); hashes.push_back(world.snapshot()->sha256());
+            };
+            advance();
+            expect(active(world, !reversed), "WBR-05: the modifier runs while its hardpoint stands");
+            expect(static_cast<bool>(world.submit({{world.completed_tick(), 1, 0}, {1}, tactical::DamagePayload{units(50), 0}})),
+                "WBR-05: hardpoint damage submits");
+            advance();
+            expect(active(world, scenario != 0), "WBR-05: destroying the named hardpoint switches the modifier in the same tick");
+            const auto saved = world.save_checkpoint_state();
+            auto fresh = tactical::TacticalSession::create(initial, content);
+            expect(saved && fresh && static_cast<bool>(fresh.value().load_checkpoint_state(saved.value())),
+                "WBR-05: switched checkpoint loads");
+            if (!saved || !fresh) continue;
+            expect(active(fresh.value(), scenario != 0) && fresh.value().state_sha256() == world.state_sha256(),
+                "WBR-05: the switched state survives a save");
+            // WHD-05: the birth of a type with the named hardpoint unlocks it for the owner; both sources run again.
+            expect(static_cast<bool>(world.stage_spawn({0, 10, 1, at(6000, 0)}))
+                && static_cast<bool>(fresh.value().stage_spawn({0, 10, 1, at(6000, 0)})), "WBR-05: a new source stages");
+            advance();
+            expect(static_cast<bool>(fresh.value().step(executor)) && fresh.value().state_sha256() == world.state_sha256(),
+                "WBR-05: the resumed battle equals the uninterrupted one");
+            expect(active(world, !reversed), "WBR-05: running again puts the modifier back, and takes a reversed one's entries out");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "WBR-05: the switched lifecycle is equal on 1/2/4/8 workers");
+        }
+    }
+}
+
+void test_upgrade_enables_battlefield_modifier() {
+    // WBR-05 with WRB-05: a modifier that starts off does nothing until a completed upgrade enables it for its type.
+    for (const bool applicable : {true, false}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto economy = rules(5000, 20);
+            tactical::CommandBonusProfile row;
+            row.type = station_type; row.bonus.applicable = {station_type}; row.battlefield = true; row.apply_to_self = true;
+            row.enabled_players = {human, ai}; row.special_weapons = true; row.ability_name = "scanner"; row.initially_enabled = false;
+            economy.command_bonuses = {row};
+            tactical::UpgradeProfile upgrade; upgrade.type = upgrade_type;
+            upgrade.ability_enables = {{"scanner", {applicable ? station_type : ship_type}, false}};
+            economy.upgrades = {upgrade};
+            for (auto& menu : economy.menus)
+                menu.options.back() = {upgrade_type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, units(100), 5, 5, 0, true};
+            auto made = session(economy, motion());
+            if (!made) continue;
+            auto world = std::move(*made);
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto permission = [&](const std::size_t index) { return world.snapshot()->economy()[index].special_weapons_enabled; };
+            expect(!permission(0) && !permission(1), "WBR-05: a modifier that starts off adds nothing");
+            expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, upgrade_type))), "WBR-05: the enabling upgrade is bought");
+            std::vector<std::string> hashes;
+            for (unsigned tick = 0; tick < 10; ++tick) {
+                expect(static_cast<bool>(world.step(executor)), "WBR-05: upgrade tick commits");
+                hashes.push_back(world.state_sha256()); hashes.push_back(world.snapshot()->sha256());
+                const auto& held = world.ledgers().front().completed;
+                expect(permission(0) == (applicable && !held.empty()) && !permission(1),
+                    "WBR-05: the upgrade switches the modifier on in the tick it completes, for its holder and type alone");
+            }
+            expect(!world.ledgers().front().completed.empty(), "WBR-05: the enabling upgrade completed");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "WBR-05: the upgrade path is equal on 1/2/4/8 workers");
+        }
+    }
+}
+
 } // namespace
 
 using namespace economy_test_support;
@@ -1239,7 +1514,11 @@ int main(const int argc, char** argv) {
     expect(tactical::reinforcement_inside_bounds(bounds, at(-10, 20)), "WR-23: playable bounds include equality");
     expect(!tactical::reinforcement_inside_bounds(bounds, at(11, 0)), "WR-23: outside playable bounds is refused");
     test_battlefield_reveal_sources();
+    test_held_reveal_upgrades();
     test_battlefield_special_weapon_sources();
+    test_reversed_battlefield_modifier();
+    test_switched_battlefield_modifier();
+    test_upgrade_enables_battlefield_modifier();
     test_neutral_reveal_content_resumes_like_uninterrupted();
     test_controller_respawn_attribution();
     test_controller_output_attribution();
@@ -1249,10 +1528,13 @@ int main(const int argc, char** argv) {
     test_opening_arrival();
     test_income();
     test_upgrade_income();
+    test_upgrade_income_sharing();
+    test_upgrade_income_locks();
     test_upgrade_replacement();
     test_credit_adjustments();
     test_team_production();
     test_buy();
+    test_free_forces_population();
     test_credit_grant();
     test_refusals();
     test_cancel();
@@ -1271,10 +1553,12 @@ int main(const int argc, char** argv) {
     test_paused_frame_reveal_follows_story_ally();
     test_story_reinforcement_block();
     test_arrival_widens_drop_area();
+    test_script_reveal_switch();
     test_pending_victory_reinforcement();
     test_arrival_lane_sweep();
     test_arrival_tracking_frames();
     test_fixed_spot_verdict_is_stable();
+    test_reinforce_population_allowance();
     test_reinforce_refusals();
     test_obey_rules_creation();
     test_obey_rules_cap_wait();

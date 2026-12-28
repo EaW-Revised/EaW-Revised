@@ -46,6 +46,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(EawrRandomTies)
 include(EawrWarnings)
 include(EawrMsvcMp)
 # Debug configurations use the static release runtime unless EAWR_DEBUG_CRT is ON (cmake/EawrMsvcRuntime.cmake).
@@ -56,6 +57,9 @@ include(EawrReserveGuard)
 include(EawrMsvcGuard)
 
 include(EawrSymbols)
+# Opt-in link-time optimisation of everything below (cmake/EawrLinkTime.cmake).
+include(EawrLinkTime)
+include(EawrThreadSanitizer)
 
 add_subdirectory(src/core)
 add_subdirectory(src/sim)
@@ -67,6 +71,7 @@ add_subdirectory(src/assets)
 add_subdirectory(src/data/ui)
 add_subdirectory(src/script)
 add_subdirectory(src/platform)
+add_subdirectory(src/platform/game_heap)
 add_subdirectory(src/presentation)
 add_subdirectory(src/presentation/ui)
 add_subdirectory(src/scene)

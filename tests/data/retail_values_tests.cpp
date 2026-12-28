@@ -174,6 +174,9 @@ void float_contracts() {
     expect_float("1e30", top, false);
     expect_float("-1e30", Fixed::from_raw(-std::numeric_limits<std::int64_t>::max()), false);
     expect_float("inf", top, false);
+    expect_float("..5", Fixed{}, false);
+    expect_float(".", Fixed{}, false);
+    expect_float("-..5", Fixed{}, false);
     expect_float("1e-30", Fixed{}, true);
     expect(!retail::float_value("") && !retail::float_value("  ") && !retail::float_value("TBD"),
         "LSL-P1: a placeholder keeps the earlier or default value");

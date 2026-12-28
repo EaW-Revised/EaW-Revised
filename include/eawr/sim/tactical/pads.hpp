@@ -64,6 +64,9 @@ struct PadRules {
         friend bool operator==(const RespawnProfile&, const RespawnProfile&) = default;
     };
     std::vector<RespawnProfile> respawn;
+    // WHZ-40: until this frame only neutral points run their capture service. Single-player campaign space battles set it;
+    // zero (skirmish, multiplayer) is no delay. Land has its own countdown (LandReinforcementRules).
+    std::uint32_t capture_countdown_frames{};
     [[nodiscard]] const CaptureProfile* point(TypeId type) const noexcept;
     [[nodiscard]] const ConstructionProfile* child(TypeId type) const noexcept;
     [[nodiscard]] const CaptureInfluence* candidate(TypeId type) const noexcept;

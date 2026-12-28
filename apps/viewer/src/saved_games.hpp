@@ -45,6 +45,7 @@ struct SavedGameFile final {
     bool child{};            // saved during a tactical battle
     bool skirmish{};         // #3989: a skirmish battle save
     bool cheated{};          // DC-4 #8372 / DC-3 #8377: the save used debug commands (battle or galaxy)
+    bool this_pc_only{};     // #8876: a multiplayer save the other players did not agree to
     std::string problem;     // why the file cannot be read; empty when it parses
 };
 
@@ -59,6 +60,11 @@ struct SavedGameClock final {
 
 // The retail load list scans the first 100 slots of the repository (WGS-161).
 inline constexpr std::size_t saved_game_list_limit = 100;
+
+// FES-05: the stored name of the autosave slot, and whether the single-player list has it as a readable save. Reads that one
+// file, not the directory.
+inline constexpr std::string_view autosave_name = "Auto Save";
+[[nodiscard]] bool autosave_listed(const std::filesystem::path& directory);
 
 enum class SavedGameFilter { single_player, multiplayer, all };
 
@@ -189,7 +195,7 @@ public:
     [[nodiscard]] std::string details(std::string_view name, const mods::ModDescription& mounted,
         const InstalledModNames& installed = {}) const {
         const auto found = details_.find(std::string(name));
-        return found == details_.end() ? std::string("Mods: unavailable") : saved_game_mod_details(found->second, mounted, installed);
+        return found == details_.end() ? std::string("Mods: unavailable (the save file could not be read)") : saved_game_mod_details(found->second, mounted, installed);
     }
 private:
     std::shared_ptr<DirectorySavedGameStore> source_;

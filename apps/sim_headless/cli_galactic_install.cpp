@@ -1,6 +1,7 @@
 #include "cli_galactic_install.hpp"
 #include "cli_galactic_install_report.hpp"
 #include "cli_galactic_save_loop.hpp"
+#include "cli_memory_checkpoint.hpp"
 #include "galactic_lobby_backend.hpp"
 
 #include "eawr/campaign/live_setup.hpp"
@@ -555,12 +556,17 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             if (human == seats.end()) { report.note("save-loop", false, "no active human seat"); return finish(3); }
             return finish(run_save_loop(request, report, *live.value(), live_options, human->seat_id) ? 0 : 3);
         }
-        const auto memory_checkpoint = [&](std::uint64_t tick) {
-            if (!eawr::diagnostics::GcMemory::enabled()) return;
+        // What stopped the checkpoint, or nothing: the run then ends with that line in its report (#8426).
+        const auto memory_checkpoint = [&](std::uint64_t tick) -> std::optional<std::string> {
+            if (!eawr::diagnostics::GcMemory::enabled()) return std::nullopt;
             constexpr std::array<std::uint64_t, 6> ticks{0, 600, 1800, 3600, 7200, 14400};
-            if (std::find(ticks.begin(), ticks.end(), tick) == ticks.end()) return;
+            if (std::find(ticks.begin(), ticks.end(), tick) == ticks.end()) return std::nullopt;
             const std::filesystem::path directory(eawr::diagnostics::GcMemory::directory());
-            std::filesystem::create_directories(directory);
+            const auto unwritten = [&] {
+                return "the memory checkpoint of tick " + std::to_string(tick) + " could not be written to " + directory.string();
+            };
+            std::error_code error;
+            std::filesystem::create_directories(directory, error);
             const auto stem = std::to_string(tick);
             const auto pending = directory / (stem + ".pending");
             {
@@ -577,18 +583,19 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
                 } else output << "null";
                 output << '}';
                 output.flush();
-                if (!output) throw std::runtime_error("memory checkpoint write failed");
+                if (!output) return unwritten();
             }
-            std::filesystem::rename(pending, directory / (stem + ".json"));
-            // The external sampler observes the exact stopped tick, then releases
-            // it. The bounded handshake is diagnostic only, never simulation state.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
-            while (!std::filesystem::exists(directory / (stem + ".release"))) {
-                if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("memory sampler handshake timed out");
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
+            std::filesystem::rename(pending, directory / (stem + ".json"), error);
+            if (error) return unwritten();
+            // The external sampler observes the exact stopped tick, then releases it.
+            return await_memory_release(directory, tick, std::chrono::minutes(2));
         };
-        memory_checkpoint(0);
+        const auto memory_failure = [&](const std::string& reason) {
+            live.value()->stop();
+            report.note("memory-sampler", false, reason);
+            return finish(3);
+        };
+        if (const auto stopped = memory_checkpoint(0)) return memory_failure(*stopped);
         // Advance in short chunks and note every fleet seen travelling, so the report shows movement the final frame no longer has.
         std::set<gc::FleetId> ever_travelling;
         std::map<gc::PlayerId, std::size_t> travelling_by_owner;
@@ -660,7 +667,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             stalled = advanced.stalled;
             if (advanced.battle_over_limit) over_limit = battles.rows.back().conflict;
             if (!reached) break;
-            memory_checkpoint(target);
+            if (const auto stopped = memory_checkpoint(target)) return memory_failure(*stopped);
             const auto sampled = live.value()->frame();
             if (!victory_reported && sampled.latest && sampled.latest->victory() && sampled.latest->victory()->pending) {
                 report.victory("live-first-victory", sampled.latest->completed_tick(), sampled.latest->victory());
@@ -707,6 +714,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             report.victory("live-end-victory", frame.latest->completed_tick(), frame.latest->victory());
             report.fact("live_clock", "{\"galactic_frame\":" + std::to_string(frame.latest->clock().galactic_frame)
                 + ",\"tactical_frame\":" + std::to_string(frame.latest->clock().tactical_frame) + '}');
+            report.holdings(*frame.latest);
         }
         {
             const std::lock_guard lock(script_mutex);

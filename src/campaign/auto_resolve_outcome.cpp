@@ -195,8 +195,18 @@ core::Result<AutoResolveOutcomeApplication> plan_auto_resolve_outcome(const Conf
 
 bool auto_resolve_clears_space_structures(const AutoResolveOutcomeApplication& a,
     const sim::galactic::ControlPlanet* presence) noexcept {
-    return !a.land && a.base_changed && !a.result.station_level && presence && presence->starbase.level
-        && presence->starbase.owner != a.result.winner;
+    if (a.land || !a.base_changed || a.result.station_level || !presence || !presence->starbase.level) return false;
+    // WGM-202: a third party's station fights for the defender, so its side, not its owner, tells who lost the base.
+    ConflictRecord admitted; admitted.invader = a.invader; admitted.defender = a.defender;
+    admitted.station_owner = presence->starbase.owner;
+    return station_side(admitted) != a.result.winner;
+}
+
+sim::galactic::PlayerId auto_resolve_station_killer(const AutoResolveOutcomeApplication& a,
+    const sim::galactic::ControlPlanet* presence) noexcept {
+    if (a.land || !a.base_changed || a.result.station_level || !presence || !presence->starbase.level) return 0;
+    // The base fights for the invader only when it is the invader's own; a third player's base stands with the defender.
+    return presence->starbase.owner == a.invader ? a.defender : a.invader;
 }
 
 core::Result<std::vector<AutoResolveRecordEntry>> auto_resolve_structure_losses(const AutoResolveOutcomeApplication& a,
@@ -211,6 +221,23 @@ core::Result<std::vector<AutoResolveRecordEntry>> auto_resolve_structure_losses(
         losses.push_back({std::move(*name), object.owner});
     }
     return core::Result<std::vector<AutoResolveRecordEntry>>::success(std::move(losses));
+}
+
+bool strategic_bounty_pays(const StrategicBountyFacts& facts) noexcept {
+    if (!facts.hostile) return false;
+    if (facts.killer_benefits) return facts.corruption == sim::galactic::corruption_fixture::Type::racketeering;
+    return facts.victim_benefits && facts.killer_owns_nalhutta;
+}
+
+core::Result<void> pay_strategic_bounty(sim::galactic::GalacticSession& galaxy, const sim::galactic::PlayerId killer,
+    const sim::math::Fixed value) {
+    using sim::math::Fixed;
+    const auto credits = (value.raw() + Fixed::scale / 2) / Fixed::scale;
+    if (credits <= 0) return core::Result<void>::success();
+    const auto amount = Fixed::from_integer(credits);
+    if (!amount) return core::Result<void>::failure(amount.error());
+    const auto paid = galaxy.add_credits(killer, amount.value(), galaxy.credit_multiplier(killer));
+    return paid ? core::Result<void>::success() : core::Result<void>::failure(paid.error());
 }
 
 core::Result<void> apply_auto_resolve_outcome(sim::galactic::GalacticSession& galaxy,

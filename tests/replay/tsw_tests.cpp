@@ -1029,6 +1029,89 @@ std::vector<Tick> run_fed(tactical::TacticalSession& session, const std::uint64_
     return result;
 }
 
+// TSW-17: the obliteration that kills the planet's leader wins the battle for the super weapon's owner, once the hold is
+// released and with its own 30-frame countdown.
+void test_leader_kill_victory() {
+    const auto profile = short_profile();
+    constexpr std::uint64_t request_tick = 3;
+    const auto line = timeline(request_tick, profile);
+    const std::uint64_t horizon = line.finish + 5;
+    auto value = victory_scenario(profile);
+    const std::vector<tactical::PlayerCommand> fire{request(request_tick, 1, 1, tactical::TswStage::start_power_up)};
+
+    // Control: no leader dies, so the battle goes on after the planet is gone (TSW-C5). So does a kill credited to another
+    // player than the object's owner.
+    for (const tactical::PlayerId other : {0U, 2U}) {
+        auto control = value;
+        control.setup.tsw->conflict->leader_kill_winner = other;
+        auto session = make_with_victory(control);
+        run_fed(session, horizon, fire);
+        expect(session.tsw_planet_destroyed() && !session.outcome() && session.tsw_world().deferred.empty(),
+            "TSW-17: without the owner's leader kill the battle continues");
+    }
+
+    value.setup.tsw->conflict->leader_kill_winner = 1;
+    auto reference = make_with_victory(value);
+    const auto straight = run_fed(reference, horizon, fire);
+    expect(event_ticks(straight, tactical::EventKind::victory) == std::vector<std::uint64_t>({line.finish}),
+        "TSW-17: the victory is published when the hold is released, not at the destruction");
+    expect(reference.outcome() && reference.outcome()->winner == 1 && reference.outcome()->decided_tick == line.finish
+            && reference.outcome()->condition == tactical::VictoryCondition::story_forced
+            && reference.outcome()->end_tick == line.finish + 30,
+        "TSW-17: the super weapon's owner wins with a 30-frame countdown");
+
+    // An earlier recorded test that finds a winner comes first (WGS-32).
+    auto earlier = make_with_victory(value);
+    run_fed(earlier, horizon, {fire[0], destroy_command(request_tick + 2, 2, 1, station_owner_two)});
+    expect(earlier.outcome() && earlier.outcome()->condition == tactical::VictoryCondition::enemy_starbase_destroyed,
+        "TSW-17: the recorded tests run in the order they were recorded");
+
+    // The answer is setup: it survives the replay bytes, and a battle without it keeps the bytes it had.
+    tactical::TacticalReplay replay;
+    replay.setup = value.setup;
+    replay.final_tick_count = horizon;
+    replay.commands = fire;
+    const auto bytes = tactical::write_replay(replay);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure({});
+    expect(parsed && parsed.value() == replay, "TSW-17: the leader kill winner round-trips in the replay");
+    auto plain = replay;
+    plain.setup.tsw->conflict->leader_kill_winner = 0;
+    const auto plain_bytes = tactical::write_replay(plain);
+    expect(bytes && plain_bytes && bytes.value().size() == plain_bytes.value().size() + 4,
+        "TSW-17: only a leader kill adds bytes to the super weapon setup");
+    auto stranger = value;
+    stranger.setup.tsw->conflict->leader_kill_winner = 9;
+    expect(!tactical::TacticalSession::create(stranger.setup, sensors(), {}, {}, std::nullopt, combat_table(profile)),
+        "TSW-17: a winner outside the battle is refused");
+
+    // Saved while the test is held, and at every worker count: the same hashes and outcome.
+    auto live = make_with_victory(value);
+    run_fed(live, line.destroyed + 1, fire);
+    expect(live.tsw_world().deferred.size() == 1 && live.tsw_world().deferred.front().kind == tactical::TswDeferredKind::obliteration
+            && !live.outcome(), "TSW-17: the destruction records the test and decides nothing yet");
+    const auto saved = live.save_checkpoint_state();
+    expect(static_cast<bool>(saved), "TSW-17: the checkpoint saves");
+    if (!saved) return;
+    std::vector<tactical::SensorProfile> profiles = sensors();
+    profiles.push_back({station_type, units(2000)});
+    auto created = tactical::TacticalSession::from_replay(live.record(), profiles, durability_table(), {}, std::nullopt,
+        combat_table(profile), victory_rules());
+    expect(static_cast<bool>(created), "TSW-17: the resume session is created");
+    if (!created) return;
+    auto resumed = std::move(created).value();
+    expect(static_cast<bool>(resumed.load_checkpoint_state(saved.value())), "TSW-17: the checkpoint loads");
+    run_fed(resumed, horizon, fire);
+    expect(resumed.outcome() == reference.outcome() && resumed.state_sha256() == reference.state_sha256(),
+        "TSW-17: the resumed battle ends like the uninterrupted one");
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        auto session = make_with_victory(value);
+        const auto ticks = run_fed(session, horizon, fire, workers);
+        bool equal = ticks.size() == straight.size();
+        for (std::size_t index = 0; equal && index < ticks.size(); ++index) equal = ticks[index].hash == straight[index].hash;
+        expect(equal && session.outcome() == reference.outcome(), "TSW-17: equal hashes at workers " + std::to_string(workers));
+    }
+}
+
 void test_sequence_save_and_workers() {
     const auto profile = short_profile();
     constexpr std::uint64_t request_tick = 3;
@@ -1210,6 +1293,7 @@ int main() {
     test_two_objects_one_planet_event();
     test_many_kills_during_the_hold();
     test_sequence_save_and_workers();
+    test_leader_kill_victory();
     test_snapshot_view();
     test_presented_events();
     if (checker.finish() == 0) std::cout << "tsw tests passed\n";

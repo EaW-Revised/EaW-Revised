@@ -264,7 +264,7 @@ right-button compass/cancel classification (selection S-2/O-2).
   ability's icon only in the active second state; if that slot is not active, it takes the active
   second slot instead. Enemies show no ability overlay. Ready, recharging, disabled and autofire
   without activation show none. The icon uses the same ability art lookup as the unit cards
-  ([ability buttons](foc-ability-buttons.md) AB-04), for example `SPOILER_LOCK`
+  ([ability buttons](foc-ability-buttons.md) CBA-04), for example `SPOILER_LOCK`
   `i_sa_s_foil_mode.tga`, at native texture size and scale 1 in the frame's lower-effect slot.
   Its separate quad uses `st_grab_bar`'s `Lower_Effect_Offset`, authored as 0 30: centred
   30 reference pixels above the squadron identity, with +Y up, independent of the frame's
@@ -488,9 +488,9 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
   the scaled health-bar width plus half the flag's width: flush to the bar's right end. Fog, a point behind
   the camera or off screen hides it with the rest of the bracket. The remake draws it with the same
   candidate list as the bars; it does not yet draw it for a bracket whose bars are all hidden (debug-build
-  layout code shows the icon whenever the bracket exists; deviation, unverified in a capture). The faction's
-  garrison selection-ring material for marked units is not drawn yet (tag
-  `Space_Mode_Garrison_Selection_Blob_Material_Name`, `todo`) (legacy EAWR-3776).
+  layout code shows the icon whenever the bracket exists; deviation, unverified in a capture). A marked unit's
+  space selection ring stays the ordinary one: the original never draws the faction's space garrison ring
+  material (WU-01g).
 - WU-40. The flag is unrelated to the command bar's garrison respawn counter, which reuses the same
   component name in land mode (debug build: a separate grab bar shown at the top left of the screen).
 
@@ -673,3 +673,8 @@ is 2 reference pixels; these are project presentation choices.
 The tail reaches 70% of the half-length behind the centre and the notch 35%; the caption is
 14 reference pixels and the clickable half-extent 30. A target behind the camera projects four
 viewport widths in its view direction. These are project presentation choices.
+
+# Spectator ping marker
+
+The spectator-only world ring uses `ping_spectator_ring_segments` (24 segments), with the same reference width as the edge arrow.
+Its wall-clock lifetime uses the viewed player's authored beacon lifetime (or the first available battle beacon rule when the spectator has no player).

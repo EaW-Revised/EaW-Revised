@@ -33,7 +33,8 @@ namespace sim_headless::cli {
              || argument == "--scenario" || argument == "--combat-out" || argument == "--tag-trace-out" || argument == "--ai-report-out" || argument == "--ai-trace-out"
              || argument == "--seat1-faction" || argument == "--seat2-faction" || argument == "--setup-inventory-out"
              || argument == "--seat1-team" || argument == "--seat2-team" || argument == "--slot" || argument == "--seed"
-             || argument == "--commands-out" || argument == "--probe-carrier")
+             || argument == "--commands-out" || argument == "--probe-carrier"
+             || argument == "--replay-check-out" || argument == "--credits")
             && index + 1 >= argc) {
             return std::nullopt;
         }
@@ -177,6 +178,15 @@ namespace sim_headless::cli {
         } else if (argument == "--ai-trace-out" && options.ai_trace_path.empty()) {
             options.ai_trace_path = argv[++index];
             if (options.ai_trace_path.empty()) return std::nullopt;
+        } else if (argument == "--replay-check-out" && options.replay_check_path.empty()) {
+            options.replay_check_path = argv[++index];
+            if (options.replay_check_path.empty()) return std::nullopt;
+        } else if (argument == "--credits" && !options.credits) {
+            const std::string_view value(argv[++index]);
+            std::uint32_t credits{};
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), credits);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) return std::nullopt;
+            options.credits = credits;
         } else if (argument == "--probe-carrier") {
             options.probe_carriers.emplace_back(argv[++index]);
             if (options.probe_carriers.back().empty()) return std::nullopt;
@@ -197,7 +207,7 @@ namespace sim_headless::cli {
     if (!options.slots.empty() && (!options.seat1_faction.empty() || !options.seat2_faction.empty() || options.both_ai
             || options.seat1_team || options.seat2_team || !saw_skirmish)) return std::nullopt;
     if (!options.probe_carriers.empty() && (!saw_skirmish || options.ai_report_path.empty() || options.mod_root.empty())) return std::nullopt;
-    if ((options.seed || !options.commands_path.empty()) && (!saw_skirmish || options.ai_report_path.empty())) return std::nullopt;
+    if ((options.seed || options.credits || !options.commands_path.empty() || !options.replay_check_path.empty()) && (!saw_skirmish || options.ai_report_path.empty())) return std::nullopt;
     if (!options.setup_inventory_path.empty()) {
         if (!saw_skirmish || !saw_game_root || saw_replay || saw_hash || saw_trace || saw_workers || saw_events
             || saw_snapshot || saw_census || saw_replay_out || saw_ticks || saw_tag_trace || saw_scenario || saw_combat
@@ -210,8 +220,8 @@ namespace sim_headless::cli {
         || (!options.ai_trace_path.empty() && options.ai_report_path.empty())) {
         return std::nullopt;
     }
-    if (!options.map_path.empty() && (!saw_skirmish || options.mod_root.empty())) {
-        return std::nullopt; // a map other than the pinned M2 map is a mod start
+    if (!options.map_path.empty() && (!saw_skirmish || (options.mod_root.empty() && options.ai_report_path.empty()))) {
+        return std::nullopt; // a tick-zero start on a map other than the pinned M2 map is a mod start; an AI battle takes any
     }
     if (saw_scenario) {
         // A scenario run writes a trace, and optionally its tick hashes, replay and combat log.
@@ -284,7 +294,7 @@ namespace sim_headless::cli {
     }
     for (const auto* output : {&options.events_path, &options.snapshot_path, &options.census_path,
              &options.replay_out_path, &options.combat_path, &options.tag_trace_path, &options.ai_report_path, &options.ai_trace_path,
-             &options.setup_inventory_path}) {
+             &options.setup_inventory_path, &options.replay_check_path}) {
         if (!output->empty()) {
             paths.emplace_back(*output);
         }

@@ -270,11 +270,11 @@ TacticalSnapshot::TacticalSnapshot(
     std::vector<TacticalInstance> instances,
     std::vector<Event> events,
     std::vector<CombatEvent> combat_events,
-    std::vector<Projectile> projectiles,
+    SharedList<Projectile> projectiles,
     std::optional<BattleOutcome> outcome,
     std::vector<SpinningCraft> spinning,
     std::vector<SquadronTarget> squadron_targets,
-    std::vector<Squadron> squadrons,
+    SharedList<Squadron> squadrons,
     std::vector<EconomyView> economy,
     std::vector<PadView> pads,
     std::vector<PlayerQuit> quits,
@@ -289,7 +289,7 @@ TacticalSnapshot::TacticalSnapshot(
     std::optional<BattleControllerPolicy> controllers,
     std::vector<TswView> tsw_views,
     std::vector<SnapshotPredictedPath> predicted_paths,
-    DebugUse debug_use, std::vector<LandPassengerView> passengers)
+    DebugUse debug_use, std::vector<LandPassengerView> passengers, std::vector<LandBeamView> land_beams)
     : debug_use_(debug_use), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick), players_(std::move(players)), instances_(std::move(instances)),
       events_(std::move(events)), combat_events_(std::move(combat_events)), projectiles_(std::move(projectiles)),
       outcome_(outcome), spinning_(std::move(spinning)), squadron_targets_(std::move(squadron_targets)),
@@ -300,6 +300,7 @@ TacticalSnapshot::TacticalSnapshot(
     tsw_views_ = std::move(tsw_views);
     ability_spawns_ = std::move(ability_spawns);
     passengers_ = std::move(passengers);
+    land_beams_ = std::move(land_beams);
     garrison_timers_ = std::move(garrison_timers);
     beacons_ = std::move(beacons);
     controllers_ = std::move(controllers);

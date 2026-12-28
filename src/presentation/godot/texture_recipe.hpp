@@ -1,13 +1,17 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/assets/texture_digest.hpp"
 #include "upload_identity.hpp"
 #include "gpu_memory_ledger.hpp"
 #include "upload_identity_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <vector>
@@ -21,10 +25,13 @@ namespace eawr::presentation::godot_backend::detail {
 
 // The loader's captured content owner must outlive this recipe. A generated or
 // transformed texture keeps its snapshot unless the loader reproduces it exactly.
-// One exception: a texture whose mip chain was generated after loading (assets::Source::authored_levels, #5989) is
-// verified against its file's authored levels alone and then released like any other. A later read gives those authored
-// levels back, never the generated ones: regenerating a chain costs tens of milliseconds a texture on the thread that
-// asks, which a re-admission during play must not pay. The generated levels return with the next load.
+// A texture whose mip chain was generated after loading (assets::Source::authored_levels, #5989) is released too. What the
+// loader gives back decides how it is verified:
+//  - the file's authored levels alone: those must match. A later read gives them back, never the generated ones, so a
+//    re-admission during play does not pay for a new chain (tens of milliseconds a texture on the thread that asks). The
+//    generated levels return with the next load.
+//  - as many levels as were uploaded (the space renderer's loader completes the chain): every level must match, and a later
+//    read gives exactly the uploaded pixels. A chain the loader makes in another way keeps the snapshot.
 using TextureLoader = std::function<std::optional<assets::Texture>(const assets::Source&)>;
 
 class TextureRecipe final {
@@ -35,6 +42,10 @@ class TextureRecipe final {
         UploadIdentity identity{};
         std::shared_future<UploadIdentity> verify;
         std::shared_ptr<std::atomic<bool>> verdict;
+        bool keep{};                                  // keep_generated()
+        std::shared_future<UploadIdentity> restore;   // valid while a released snapshot is on its way back
+        std::shared_ptr<std::shared_ptr<const assets::Texture>> restored;
+        [[nodiscard]] bool generated() const { return (retained ? retained->source : source).authored_levels != 0; }
     };
 public:
     TextureRecipe(const assets::Texture& texture, TextureLoader loader, const GpuItem item,
@@ -83,6 +94,7 @@ public:
     // the decoded control, then release every mip allocation of the snapshot.
     void uploaded(UploadIdentityPool* pool = nullptr) {
         if (verified_ || !state_->retained) return;
+        if (state_->keep && state_->generated()) return;
         verified_ = true;
         if (!state_->loader || state_->retained->source.logical_path.empty()) { state_->loader = {}; return; }
         if (pool != nullptr && async_verify_enabled()) {
@@ -91,17 +103,43 @@ public:
             return;
         }
         auto decoded = state_->loader(state_->retained->source);
-        const std::size_t levels = state_->retained->source.authored_levels != 0 ? state_->retained->source.authored_levels : state_->retained->mips.size();
-        if (!decoded || !same_content(*state_->retained, *decoded, levels)) { state_->loader = {}; return; }
+        if (!decoded || !same_content(*state_->retained, *decoded)) { state_->loader = {}; return; }
         state_->source = state_->retained->source;
         state_->identity = identity(*decoded);
         state_->retained.reset();
+    }
+
+    // Frame thread. While the resources of a scene do not fit the card they leave it and come back during play
+    // (ResourceResidency), and what comes back is read in that frame. Making the smaller levels of a texture again takes far
+    // too long for that, so from here on this texture keeps its snapshot. One already released is read back on `pool`:
+    // restored() turns true when it is here, and nothing may leave the card before that.
+    void keep_generated(UploadIdentityPool& pool) {
+        std::lock_guard lock(registry_mutex());
+        if (state_->keep) return;
+        state_->keep = true; // a verification still under way then ends without the release
+        if (state_->retained || !state_->loader || !state_->generated()) return;
+        state_->restored = std::make_shared<std::shared_ptr<const assets::Texture>>();
+        state_->restore = pool.submit_job([loader = state_->loader, source = state_->source, expected = state_->identity,
+                                              restored = state_->restored] {
+            auto decoded = loader(source);
+            if (!decoded) return UploadIdentity{};
+            const UploadIdentity found = identity(*decoded);
+            if (found == expected) *restored = std::make_shared<const assets::Texture>(std::move(*decoded));
+            return found;
+        }, 0U, false);
+    }
+    [[nodiscard]] bool restored() const {
+        if (!state_->restore.valid()) return true;
+        if (state_->restore.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        take_restored();
+        return true;
     }
 
     // Frame thread: what a worker needs to read this texture, after any pending verification; empty when it can no
     // longer be read. The reader touches only its own copies.
     [[nodiscard]] std::function<std::shared_ptr<const assets::Texture>()> reader() const {
         settle_through(this);
+        take_restored();
         if (state_->retained) return [kept = state_->retained] { return kept; };
         if (!state_->loader) return {};
         return [loader = state_->loader, source = state_->source, expected = state_->identity]()
@@ -114,6 +152,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<const assets::Texture> read() const {
         settle_through(this);
+        take_restored();
         if (state_->retained) return state_->retained;
         if (!state_->loader) return {};
         auto decoded = state_->loader(state_->source);
@@ -128,6 +167,14 @@ public:
     static void settle_all() { settle_ordered({}, true); }
 
 private:
+    // Waits for a snapshot that is on its way back. A file that changed meanwhile gives none: the read then refuses it.
+    void take_restored() const {
+        if (!state_->restore.valid()) return;
+        const auto coming = std::exchange(state_->restore, {});
+        const auto back = std::exchange(state_->restored, {});
+        static_cast<void>(coming.get());
+        state_->retained = *back;
+    }
     static std::mutex& registry_mutex() { static std::mutex m; return m; }
     static std::vector<std::shared_ptr<State>>& registry() { static std::vector<std::shared_ptr<State>> r; return r; }
     static void settle_through(const TextureRecipe* target) { settle_ordered(target->state_, true); }
@@ -145,15 +192,14 @@ private:
         }
     }
     void submit_verify(UploadIdentityPool& pool) {
-        const std::size_t levels = state_->retained->source.authored_levels != 0 ? state_->retained->source.authored_levels : state_->retained->mips.size();
         std::size_t cost = 0;
         for (const auto& mip : state_->retained->mips) cost += mip.bytes.size();
         state_->verdict = std::make_shared<std::atomic<bool>>(false);
         // Serialize admission and registration so concurrent submissions have the same order in both queues.
         std::lock_guard lock(registry_mutex());
-        state_->verify = pool.submit_job([loader = state_->loader, snap = state_->retained, verdict = state_->verdict, levels] {
+        state_->verify = pool.submit_job([loader = state_->loader, snap = state_->retained, verdict = state_->verdict] {
             auto decoded = loader(snap->source);
-            if (!decoded || !same_content(*snap, *decoded, levels)) return UploadIdentity{};
+            if (!decoded || !same_content(*snap, *decoded)) return UploadIdentity{};
             verdict->store(true, std::memory_order_release);
             return identity(*decoded);
         }, cost, true);
@@ -165,24 +211,36 @@ private:
         const auto verdict = std::move(state.verdict);
         const auto id = future.get();
         if (!verdict->load(std::memory_order_acquire)) { state.loader = {}; return; }
+        if (state.keep && state.generated()) return;
         state.source = state.retained->source;
         state.identity = id;
         state.retained.reset();
     }
+    // What a later read must still match (loose content can change on disk). The digest pair that already keys the shared GPU
+    // textures, over every stored byte, plus the fields it leaves out. Not cryptographic: it notices a changed file, it does
+    // not resist a forged one, and nothing outside this process reads it. A SHA-256 here took nearly half of the pool's
+    // time in a battle load. Always from the pixels: a digest the texture carries is what this must be able to refute.
     [[nodiscard]] static UploadIdentity identity(const assets::Texture& texture) {
-        UploadIdentityWriter writer;
-        write_texture(writer, texture);
-        writer.scalar(texture.has_alpha);
-        writer.scalar(texture.source_origin);
+        const assets::TextureDigest pixels = assets::compute_texture_digest(texture);
+        assets::ContentDigest layout;
+        layout.scalar(texture.has_alpha);
+        layout.scalar(texture.source_origin);
         for (const auto& mip : texture.mips) {
-            writer.scalar(mip.width);
-            writer.scalar(mip.height);
-            writer.scalar(mip.row_pitch);
+            layout.scalar(mip.width);
+            layout.scalar(mip.height);
+            layout.scalar(mip.row_pitch);
         }
-        return writer.digest();
+        const std::array<std::uint64_t, 4> words{pixels.key, pixels.check, layout.value(), texture.mips.size()};
+        UploadIdentity result{};
+        static_assert(sizeof(words) == sizeof(result));
+        std::memcpy(result.data(), words.data(), sizeof(words));
+        return result;
     }
-    // The first `levels` levels of `a` against all of `b`, which must hold exactly that many.
-    [[nodiscard]] static bool same_content(const assets::Texture& a, const assets::Texture& b, const std::size_t levels) {
+    // The uploaded texture `a` against the re-read `b`, which must hold either all of a's levels or, when a's chain was
+    // generated, exactly the file's authored ones.
+    [[nodiscard]] static bool same_content(const assets::Texture& a, const assets::Texture& b) {
+        const std::size_t levels = a.source.authored_levels != 0 && b.mips.size() != a.mips.size()
+            ? a.source.authored_levels : a.mips.size();
         if (a.width != b.width || a.height != b.height || a.format != b.format
             || a.has_alpha != b.has_alpha || a.source_origin != b.source_origin
             || a.mips.size() < levels || b.mips.size() != levels) return false;

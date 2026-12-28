@@ -1,6 +1,7 @@
 #include "revised_layer.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "options_screen.hpp"
+#include "caption_fit.hpp"
 #include "root_resize_settle.hpp"
 #include "eawr/presentation/ui/build_tray_files.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
@@ -26,6 +27,7 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
+#include "eawr/presentation/ui/options_hub.hpp"
 #include "eawr/presentation/ui/theme.hpp"
 
 #include <godot_cpp/classes/color_rect.hpp>
@@ -54,6 +56,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <optional>
 #include <utility>
@@ -249,6 +252,22 @@ void choose_row(model::PlayerSettings& draft, const std::string_view id, const i
         || id == "IDC_ANTI_ALIAS_SLIDER";
 }
 
+// One unwrapped line in the label's authored rectangle: smaller where it is too wide or, with `by_height`, too tall.
+void fit_caption(EawrUiLabel& label, const std::string& role, const bool by_height) {
+    const KitTextStyle style = kit_text_style(label, role);
+    if (!style.font.is_valid() || style.size <= 0) return;
+    const Vector2 bounds = label.get_size();
+    // The role's own line height is scaled: a stretched role's extra line spacing is a fixed number of pixels and would not
+    // shrink with the size (UI-F2).
+    const int size = viewer::fitted_caption_size(style.size, static_cast<float>(style.font->get_height(style.size)),
+        bounds.x, by_height ? bounds.y : std::numeric_limits<float>::infinity(), [&](const int at) {
+            return style.font->get_string_size(label.get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1, at).x;
+        });
+    label.add_theme_font_size_override(text(role), size);
+    label.add_theme_constant_override(text(role + "_cell_ascent"), style.cell_ascent * size / style.size);
+    label.add_theme_constant_override(text(role + "_cell_descent"), style.cell_descent * size / style.size);
+}
+
 } // namespace
 
 struct EawrOptionsScreen::Resources final {
@@ -348,11 +367,8 @@ EawrOptionsScreen::BuildProgress EawrOptionsScreen::advance_build() {
                 failure_ = "the game root needs corruption/Data and GameData/Data (FoC)";
                 return BuildProgress::failed;
             }
-            std::vector<std::pair<std::string, std::filesystem::path>> roots;
-            if (!options_.mod_root.empty()) {
-                const std::filesystem::path data_folder = options_.mod_root / "Data";
-                roots.emplace_back("mod", std::filesystem::is_directory(data_folder) ? data_folder : options_.mod_root);
-            }
+            std::vector<vfs::LayerRoot> roots;
+            if (!options_.mod_root.empty()) roots = vfs::mod_chain_roots(options_.mod_root); // ML-02
             roots.emplace_back("expansion", expansion);
             roots.emplace_back("base", base);
             mount_revised_layer(roots);
@@ -687,41 +703,9 @@ void EawrOptionsScreen::rebuild_page() {
         return;
     }
     data::Dialog service = *found;
-    if (page_ == Page::hub && options_.context == Context::main_menu) {
-        const auto back = std::find_if(service.controls.begin(), service.controls.end(),
-                                      [](const auto& c) { return c.id_name == "IDC_OK_MAIN"; });
-        if (back != service.controls.end()) {
-            // ST-N2: the owner-requested entry belongs immediately before Back.
-            // Clone the loaded button so mod skins and resource styles still apply.
-            data::DialogControl network = *back;
-            network.id_name = "IDC_MAIN_OPTIONS_NETWORK";
-            network.id.reset();
-            network.text = "Network";
-            service.controls.insert(back, std::move(network));
-        }
-    }
     if (page_ == Page::hub) {
-        const bool main = options_.context == Context::main_menu;
-        const auto back = std::find_if(service.controls.begin(), service.controls.end(), [main](const auto& control) {
-            return control.id_name == (main ? "IDC_OK_MAIN" : "IDC_OK_IN_GAME");
-        });
-        if (back != service.controls.end()) {
-            data::DialogControl performance = *back;
-            performance.id_name = main ? "IDC_MAIN_OPTIONS_PERFORMANCE" : "IDC_IN_GAME_OPTIONS_PERFORMANCE";
-            performance.id.reset();
-            performance.text = "Performance";
-            if (!main) {
-                const int step = std::max(24, back->rect.height + 8);
-                back->rect.y += step;
-                service.rect.height += step;
-            }
-            data::DialogControl tweaks = performance;
-            tweaks.id_name = main ? "IDC_MAIN_OPTIONS_TWEAKS" : "IDC_IN_GAME_OPTIONS_TWEAKS";
-            tweaks.text = "TEXT_EAWR_TWEAKS";
-            if (!main) { back->rect.y += std::max(24, back->rect.height + 8); service.rect.height += std::max(24, back->rect.height + 8); }
-            const auto position = service.controls.insert(back, std::move(performance));
-            service.controls.insert(position + 1, std::move(tweaks));
-        }
+        model::add_options_hub_entries(service, options_.context == Context::main_menu ? model::OptionsHub::main_menu
+                                                                                       : model::OptionsHub::in_game);
     }
     if (page_ == Page::audio) {
         // Add a row immediately above the authored footer and move that footer down.
@@ -1068,6 +1052,10 @@ void EawrOptionsScreen::rebuild_page() {
     }
     state.dialog.emplace(build_dialog(service, *resources.theme_model, resources.text ? &*resources.text : nullptr, placement, page_ == Page::network || page_ == Page::video || page_ == Page::performance || page_ == Page::tweaks || page_ == Page::keyboard));
     root->add_child(state.dialog->frame);
+    const auto authored_role = [&](const BuiltGadget& gadget) {
+        const auto index = static_cast<std::size_t>(&gadget - state.dialog->gadgets.data());
+        return std::string(data::to_string(data::font_role(service.controls[index])));
+    };
     for (BuiltGadget& gadget : state.dialog->gadgets) {
         if (gadget.control == nullptr) continue;
         state.controls[gadget.id] = gadget.control;
@@ -1077,28 +1065,20 @@ void EawrOptionsScreen::rebuild_page() {
             if (auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) {
                 const bool multiline = gadget.id == "IDC_ONLINE_SERVICE_ERROR";
                 label->set_wrap(multiline);
-                if (!multiline) {
-                    const auto index = static_cast<std::size_t>(&gadget - state.dialog->gadgets.data());
-                    const std::string role(data::to_string(data::font_role(service.controls[index])));
-                    const KitTextStyle style = kit_text_style(*label, role);
-                    if (style.font.is_valid() && style.size > 0) {
-                        const Vector2 bounds = label->get_size();
-                        int caption_size = style.size;
-                        while (caption_size > 1) {
-                            const Vector2 measured = style.font->get_string_size(label->get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1, caption_size);
-                            // Scale the role's own line height: a stretched role's extra line spacing is a fixed
-                            // number of pixels and would not shrink with the size (UI-F2).
-                            const float height = style.font->get_height(style.size) * static_cast<float>(caption_size)
-                                / static_cast<float>(style.size);
-                            if (measured.x <= bounds.x && height <= bounds.y) break;
-                            --caption_size;
-                        }
-                        label->add_theme_font_size_override(text(role), caption_size);
-                        label->add_theme_constant_override(text(role + "_cell_ascent"), style.cell_ascent * caption_size / style.size);
-                        label->add_theme_constant_override(text(role + "_cell_descent"), style.cell_descent * caption_size / style.size);
-                    }
-                }
+                if (!multiline) fit_caption(*label, authored_role(gadget), true);
                 label->set_clip_contents(true);
+            }
+        }
+        // #7382: an authored caption that wraps onto the next slider's row is drawn on one line instead, only as much
+        // smaller as its width needs.
+        if (page_ == Page::advanced_video && gadget.kind == "label") {
+            if (auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) {
+                const KitTextStyle style = kit_text_style(*label, authored_role(gadget));
+                if (style.font.is_valid() && style.size > 0
+                    && viewer::caption_leaves_row(label->drawn_lines(), style.font->get_height(style.size), label->get_size().y)) {
+                    label->set_wrap(false);
+                    fit_caption(*label, authored_role(gadget), false);
+                }
             }
         }
         if (page_ == Page::network && gadget.kind == "edit") {
@@ -1588,7 +1568,7 @@ void EawrOptionsScreen::wire_page() {
     case Page::advanced_video: {
         const model::VideoSettings& video = draft_.video;
         const std::array<std::pair<const char*, std::size_t>, 7> sliders{{
-            {"IDC_TEXTURE_MIP_DETAIL_SLIDER", 0},
+            {"IDC_TEXTURE_MIP_DETAIL_SLIDER", model::detail_slot_texture},
             {"IDC_SHADER_DETAIL_SLIDER", 1},
             {"IDC_WATER_DETAIL_SLIDER", 2},
             {"IDC_SHADOW_DETAIL_SLIDER", 9},
@@ -1989,7 +1969,9 @@ void EawrOptionsScreen::apply_committed(const model::VideoSettings& previous_vid
     }
     targets.window = options_.apply_window && window_changed;
     targets.vsync = video.vsync != previous_video.vsync;
-    targets.texture_detail = video.texture_mip_drop != previous_video.texture_mip_drop;
+    targets.texture_detail = video.texture_mip_drop != previous_video.texture_mip_drop
+        || video.detail_level != previous_video.detail_level
+        || video.detail[model::detail_slot_texture] != previous_video.detail[model::detail_slot_texture];
     // ST-V5: an unchanged Accept must not reset the window or renderer. Compare with the
     // last committed values, advancing the baseline after Apply as well as Accept.
     if (window_changed || targets.vsync || targets.texture_detail) apply_video(video, targets, report);
@@ -2078,6 +2060,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
         if (const auto v = value("IDC_STRATEGIC_GAME_SPEED_SLIDER")) draft_.gameplay.strategic_speed = static_cast<int>(*v + 0.5);
         if (const auto v = value("IDC_SIMPLIFIED_FACTION_COLORS")) draft_.gameplay.simplified_faction_colours = *v > 0.5;
         if (const auto v = value("IDC_DELAY_TOOLTIPS")) draft_.gameplay.delay_tooltips = *v > 0.5;
+        if (const auto v = value("IDC_ABILITIES_DEFAULT_TO_AUTOFIRE")) draft_.gameplay.abilities_autofire = *v > 0.5;
         break;
     case Page::network: {
         const auto edit = [&](const char* id) { const auto found = state.controls.find(id); return found != state.controls.end()
@@ -2192,6 +2175,7 @@ void EawrOptionsScreen::defaults_page() {
         draft_.gameplay.strategic_speed = defaults.gameplay.strategic_speed;
         draft_.gameplay.simplified_faction_colours = defaults.gameplay.simplified_faction_colours;
         draft_.gameplay.delay_tooltips = defaults.gameplay.delay_tooltips;
+        draft_.gameplay.abilities_autofire = defaults.gameplay.abilities_autofire;
         break;
     case Page::network:
         draft_.network.online_host = defaults.network.online_host;

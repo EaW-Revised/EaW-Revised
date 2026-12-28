@@ -1,6 +1,8 @@
 #include "eawr/scene/space_population.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/scene/mesh_levels.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/data/retail_values.hpp"
 
 #include <algorithm>
 
@@ -25,10 +27,7 @@ namespace {
 }
 
 [[nodiscard]] bool flag(const data::EffectiveObject& object, const std::string_view tag) {
-    const data::EffectiveValue* value = object.value(tag);
-    if (value == nullptr) return false;
-    const std::string_view text = trimmed(value->value.raw_text);
-    return ieq(text, "yes") || ieq(text, "true") || text == "1";
+    return data::retail::boolean(object.single_text(tag)).value_or(false); // ML-24, ML-25
 }
 
 [[nodiscard]] std::string text_of(const data::EffectiveObject& object, const std::string_view tag) {
@@ -141,6 +140,17 @@ HardpointArt hardpoint_art(const HardpointState state) noexcept {
     return {};
 }
 
+bool cloak_hides_hardpoint(const std::span<const HardpointAttachment> hardpoints, const std::span<const HardpointState> states,
+                           const std::size_t hardpoint) noexcept {
+    if (hardpoint >= hardpoints.size() || hardpoints[hardpoint].attached_model.empty()) return false;
+    for (std::size_t earlier = 0; earlier < hardpoint; ++earlier) {
+        const HardpointState state = earlier < states.size() ? states[earlier] : HardpointState::intact;
+        if (hardpoint_art(state).attached_model && ieq(hardpoints[earlier].attached_model, hardpoints[hardpoint].attached_model))
+            return false;
+    }
+    return true;
+}
+
 HardpointOwnerArt hardpoint_owner_art(const assets::Model& owner, const std::span<const HardpointAttachment> hardpoints) {
     HardpointOwnerArt art;
     art.mesh_hardpoint.assign(owner.meshes.size(), HardpointOwnerArt::none);
@@ -221,13 +231,15 @@ std::string_view to_string(const SpaceRole role) noexcept {
 }
 
 bool is_shadow_volume_shader(const std::string_view shader) noexcept {
-    // The rigid and the skinned stencil volume, source or compiled spelling: the same geometry class for a shadow pass.
-    for (const std::string_view stem : {std::string_view{"MeshShadowVolume"}, std::string_view{"RSkinShadowVolume"}}) {
-        if (shader.size() <= stem.size() || !ieq(shader.substr(0, stem.size()), stem)) continue;
-        const std::string_view ext = shader.substr(stem.size());
-        if (ieq(ext, ".fx") || ieq(ext, ".fxo")) return true;
-    }
-    return false;
+    // The rigid and the skinned stencil volume: the same geometry class for a shadow pass.
+    return assets::same_effect(shader, "MeshShadowVolume.fx") || assets::same_effect(shader, "RSkinShadowVolume.fx");
+}
+
+bool model_casts_shadow(const assets::Model& model) noexcept {
+    return std::any_of(model.meshes.begin(), model.meshes.end(), [](const assets::Mesh& mesh) {
+        return mesh.visible && std::any_of(mesh.submeshes.begin(), mesh.submeshes.end(),
+            [](const assets::Submesh& submesh) { return is_shadow_volume_shader(submesh.shader); });
+    });
 }
 
 bool drawable_projectile_effects(const Placement& placement) noexcept {

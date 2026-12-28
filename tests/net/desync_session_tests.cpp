@@ -4,7 +4,7 @@
 #include "eawr/net/tactical_adapter.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "fake_transport.hpp"
-#include "diagnostic_sink.hpp"
+#include "../../src/platform/net/desync_bundle_sink.hpp"
 #include "setup_test_support.hpp"
 
 #include <cstddef>
@@ -23,6 +23,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -223,7 +224,7 @@ std::string run_case(const std::filesystem::path& directory, std::uint64_t final
         transports[peer] = std::make_unique<eawr::testing::FakeTransport>(network, peer);
 #endif
         net::DesyncOptions options;
-        options.diagnostic_sink = eawr::testing::platform_diagnostic_sink(directory);
+        options.diagnostic_sink = eawr::presentation::godot_backend::desync_bundle_sink(directory);
         options.match_identity = "scripted-battle";
         options.match_setup = require(tactical::write_replay({initial, 0, {}}));
         options.build_identity = "contract-test-build";
@@ -338,6 +339,58 @@ std::string run_case(const std::filesystem::path& directory, std::uint64_t final
     for (const auto& adapter : adapters) expect(adapter->completed_tick() == detected, "frozen session resumed stepping");
     return adapters[0]->state_hash();
 }
+// #7556: the exchange moves the adapter's buffer into the monitor, and the tactical adapter encodes it on the executor.
+void exchange_hands_over_encoding() {
+    struct CountingExecutor final : sim::PartitionExecutor {
+        std::size_t worker_count() const noexcept override { return 4; }
+        eawr::core::Result<void> execute(std::size_t count, const std::function<void(std::size_t)>& partition) const override {
+            return sim::InlineExecutor{}.execute(count, partition);
+        }
+        eawr::core::Result<void> execute_phase(std::string_view phase, std::size_t count,
+            const std::function<void(std::size_t)>& partition) const override {
+            if (phase == "canonical-records") ++encodes;
+            return execute(count, partition);
+        }
+        mutable unsigned encodes{};
+    } executor;
+    net::TacticalSessionAdapter tactical_adapter(require(tactical::TacticalSession::create(setup(), content())), executor, {});
+    for (unsigned tick = 0; tick < 3; ++tick) {
+        require(tactical_adapter.step());
+        const auto before = executor.encodes;
+        const auto bytes = tactical_adapter.canonical_state();
+        expect(executor.encodes == before + 1, "the exchange encode did not use the executor");
+        expect(bytes == tactical_adapter.simulation().canonical_state_bytes(), "the exchange encode differs from the serial encoder");
+    }
+
+    struct Source final : net::SessionAdapter {
+        std::uint64_t completed_tick() const override { return 0; }
+        std::string state_hash() const override { return eawr::core::sha256_hex(Bytes{1}); }
+        Bytes canonical_state() const override { Bytes bytes(4096, 7); handed = bytes.data(); return bytes; }
+        eawr::core::Result<void> validate(const net::SeatInput&) const override { return eawr::core::Result<void>::success(); }
+        eawr::core::Result<void> install(std::span<const net::SeatInput>) override { return eawr::core::Result<void>::success(); }
+        eawr::core::Result<Bytes> canonical_input() const override { return eawr::core::Result<Bytes>::success({}); }
+        eawr::core::Result<net::CompletedTick> step() override { return eawr::core::Result<net::CompletedTick>::success({}); }
+        bool is_departure(const net::SeatInput&) const override { return false; }
+        mutable const std::uint8_t* handed{};
+    } source;
+    struct Sink final : net::SessionMonitor {
+        bool needs_encoding(std::uint64_t, bool) const override { return true; }
+        eawr::core::Result<void> record(std::uint64_t, std::string_view, std::span<const std::uint8_t>,
+            std::span<const std::uint8_t>, bool) override { return eawr::core::Result<void>::success(); }
+        eawr::core::Result<void> record_owned(std::uint64_t, std::string_view, Bytes state,
+            std::span<const std::uint8_t>, bool) override { kept = std::move(state); return eawr::core::Result<void>::success(); }
+        eawr::core::Result<void> receive(const net::Received&) override { return eawr::core::Result<void>::success(); }
+        bool may_step() const override { return false; }
+        Bytes kept;
+    } sink;
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport transport(network, 0);
+    net::SessionOptions options; options.final_tick_count = 10;
+    auto session = require(net::LockstepSession::create(source, transport, {{sim::SeatId{1}, true}, {sim::SeatId{2}, true}}, options, &sink));
+    require(session.pump(0));
+    expect(sink.kept == Bytes(4096, 7) && sink.kept.data() == source.handed, "the exchange copied the encoding on its way to the monitor");
+}
+
 struct ResyncMatch {
     ResyncMatch(std::size_t workers, std::uint32_t peers, std::optional<std::uint64_t> fault,
         net::PeerIndex minority, bool persistent = false, bool conflicting_log = false,
@@ -599,6 +652,67 @@ void resync_hold_overlap() {
         && match.rebuilds == 0, "reconnect/departure overlap attempted resync");
 }
 
+// #7516: three peers, C diverges at tick 7. A is held one tick short of the recovery frontier, so it keeps an early vote
+// while C leaves. Every survivor must end with the same overlap refusal, with the deferred comparison off and on.
+enum class EarlyVoter { survivor, diverged };
+void departure_meets_early_vote(EarlyVoter voter, bool deferred) {
+    constexpr net::PeerIndex a = 0, b = 1, c = 2;
+    const auto label = std::string(voter == EarlyVoter::survivor ? "survivor" : "diverged") + " vote, deferred=" + (deferred ? "on" : "off");
+    ResyncMatch match(2, 3, 7, c, false, false, {}, false, deferred);
+    for (auto& session : match.sessions) session.enable_departures([&](sim::SeatCommandKey key) {
+        const auto found = std::find_if(match.roster.begin(), match.roster.end(), [&](const auto& binding) { return binding.seat == key.seat; });
+        return net::encode_tactical_input(key, *found, {{}, tactical::QuitPayload{}});
+    });
+    const net::PeerIndex early = voter == EarlyVoter::survivor ? b : c;
+    const std::uint64_t frontier = deferred ? 13 : 10;
+    bool voted = false;
+    match.network.before_send = [&](auto from, auto to, auto bytes) {
+        if (from == early && to == a && bytes.front() == net::resync_vote_kind) voted = true;
+    };
+    // C dies while its vote is still under way to B, so only A keeps it.
+    match.network.fault = [voter](auto from, auto to, auto bytes) {
+        eawr::testing::FakeDelivery delivery;
+        delivery.drop = voter == EarlyVoter::diverged && from == c && to == b && bytes.front() == net::resync_vote_kind;
+        return delivery;
+    };
+    const auto pump = [&](net::PeerIndex peer) {
+        if (!match.sessions[peer].failure()) static_cast<void>(match.sessions[peer].pump(match.now));
+    };
+    const auto round = [&](std::initializer_list<net::PeerIndex> peers) {
+        match.network.round = match.now;
+        for (const auto peer : peers) pump(peer);
+        ++match.now;
+    };
+    // The seats that must not vote yet stop one tick short; only the early voter goes on to the frontier.
+    const auto at = [&](net::PeerIndex peer) { return match.sessions[peer].active_adapter().completed_tick(); };
+    for (unsigned count = 0; count < 200 && at(a) + 1 < frontier; ++count) round({a, b, c});
+    expect(at(a) + 1 == frontier, label + ": A did not stop one tick short of the frontier");
+    for (unsigned count = 0; count < 200 && !voted; ++count) {
+        if (deferred) {
+            match.network.round = match.now;
+            for (const net::PeerIndex peer : {a, b, c}) if (peer == early || at(peer) + 1 < frontier) pump(peer);
+            ++match.now;
+        } else round({a, b, c}); // The synchronous barrier needs every peer at the exchange point first.
+    }
+    expect(voted, label + ": the early vote was not sent");
+    expect(!deferred || at(a) + 1 == frontier, label + ": A reached the frontier before the vote");
+    if (voter == EarlyVoter::survivor) match.network.open[c] = false; // Both survivors see C's streams close.
+    else {
+        // B sees the closed stream first and proposes the departure; A next runs once that proposal has arrived.
+        match.network.pair_closed = [](auto self, auto peer) { return self == b && peer == c; };
+        round({b});
+    }
+    for (unsigned count = 0; count < 20 && !(match.sessions[a].failure() && match.sessions[b].failure()); ++count) round({a, b});
+    for (const auto peer : {a, b}) {
+        const auto& failure = match.sessions[peer].failure();
+        expect(failure && failure->code == net::resync_errors::overlap, label + ": a survivor did not end with the overlap refusal: "
+            + (failure ? std::string(failure->code) + " " + failure->message : "still running"));
+        expect(&match.sessions[peer].active_adapter() == match.adapters[peer].get(), label + ": the refused recovery published an adapter");
+        expect(match.monitors[peer]->report().has_value(), label + ": the divergence left no report");
+    }
+    expect(match.rebuilds == 0, label + ": the refused recovery rebuilt a world");
+}
+
 void deferred_lagging_vote() {
     ResyncMatch match(2, 2, 7, 1, false, false, {}, true, true);
     for (unsigned round = 0; round < 1000 && match.sessions[1].active_adapter().completed_tick() < 12; ++round) match.pump();
@@ -750,6 +864,9 @@ int main(int argc, char** argv) {
 #endif
         expect(argc == 2, "usage: desync_session_tests artifact-directory");
         monitor_frame_identity();
+        for (const auto voter : {EarlyVoter::survivor, EarlyVoter::diverged}) for (const bool deferred : {false, true})
+            departure_meets_early_vote(voter, deferred);
+        exchange_hands_over_encoding();
         deferred_lagging_vote();
         deferred_vote_timeout();
         deferred_pending_timing_proposal();

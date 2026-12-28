@@ -80,6 +80,55 @@ specialized confusion cleanup deadline or mine invocation phase.
 | LR11-31 | The negative-healing damage pass requires positive `Heal_Range` and selects enemy objects, using the defending player as the relation reference when the emitter is neutral. It skips team containers, type-filter failures, missing models, nonpositive health and limbo. `Single_Target_Heal` selects the lowest positive health fraction **strictly below 1.0**; otherwise every eligible candidate is damaged. Each request is **Force-corruption damage of `-Heal_Amount`**, sourced to the emitter, with ordinary damage routing; this helper does not use `Heal_Percent` or divide by the interval. This consumer has no self-damage/whole-map branch, so WLAB-73's nonpositive-range data example is not certified by this pass. | debug build R11-E25; WLAB-72/73 | U-LAB-9: closes the positive-range hazard pass, amount, kind and source; nonpositive-range authoring and runtime filters remain C11-16. | P5 G8 (legacy EAWR-3245) and shared damage: separate healing and hazard recipient predicates; retain neutral relation context separately from source credit. |
 | LR11-32 | Self-destruct initialization disables its service. Ordinary default-ability setup activates a slot only when `Active_By_Default` is true. The radioactive spray's own service explicitly creates the authored contamination object at its marker position after the attack animation ends, enables that object's self-destruct behavior when present and makes a separate countdown-start request. Thus tag presence alone is not proof of automatic activation for an arbitrary spawned contamination object. The complete timer handoff and plasma-grenade creation path remain C11-02. | debug build R11-E09; XML R11-D01 | U-LAB-2: closes the radioactive activation caller; retains precise timer/plasma uncertainty. | P5 G3/G6/G8: creation, lifetime activation and hazard service are distinct responsibilities. |
 
+## Burning and direct flame damage on land
+
+FoC debug build on Naboo, session `20261223T185923Z-c560c9`, 23 December 2026.
+The observer suspended AI and sampled time, separation and both hull fractions at
+30 Hz. The logs contain frame windows and sparse samples. A negative hull marker
+means an invalid object reference. No direct burning flag was available.
+
+| Rule | Observation | Evidence and limits |
+|---|---|---|
+| LR11-34 | In the effective stock XML, 33 distinct named definitions directly specify all three burn settings. Both the Hutt civilian and Ewok hunter specify 0.1 damage per second, a 1.2 speed multiplier and no targeting while burning. The stormtrooper lacks this set. The Hutt civilian has the indigenous behaviour in WLEN-46. The hunter lacks that behaviour. | Counting direct children named `Burning_Damage_Per_Second`, `On_Fire_Speed_Modifier` and `Targeting_Allowed_When_Burning` gives 21 definitions in `GroundIndigenous.xml`, seven in `Corruption_Special_Units.xml`, two in the Ewok bomber file and one each in the infantry, Hutt and Nightsister files. Only `Ewok_Suicide_Bomber_For_Handler` uses 0.2 damage per second. The other 32 use 0.1. The tags alone do not establish the ignition predicate. |
+| LR11-35 | From 75 units the flame caster reduces a stormtrooper from full to 0.9506579 at 647.900 s, then by about 0.0493421 every frame until loss at 648.567 s. A hunter at the same separation first falls to 0.9994444, then holds through the rest of the initial frame window. A Hutt civilian first falls to 0.9997917. | Session log `06.log`. These distinguish ordinary repeated spray from the small initial changes. Other combat in this area prevents attributing later losses solely to burning. |
+| LR11-36 | With opportunity fire disabled on both actors, flame activation at 38.453 units is followed by a civilian hull change from 1 to 0.9937500 at 970.633 s, then 0.9935417 at 970.833 s. Removing the caster on sample 38 leaves the victim losing hull. From 973.900 to 1005.900 s the fraction falls from 0.9616675 to 0.5616813, about 0.0125 per second. It is still falling at 1008.567 s. | Session log `09.log`. In the out-of-range control with opportunity fire disabled, separation grew from 152.899 to 164.425 units by 858.200 s and reached 165.014 on the last sample before caster removal. The victim retained full hull through 943.967 s (`08.log`). Caster removal did not end damage in the in-range trial. The measured fraction is not a universal damage constant. |
+| LR11-37 | A melee clash and a burn are distinct exclusions in LR11-25. The stock duel converges at or within the authored range and persists through multiple exchanges. | LR7-28/29. Distance alone does not establish membership. |
+
+A separate Naboo run on the GTX rig (FoC debug session
+`20261224T024308Z-7cfa6d`, `turn-1224-b/01.log`) measured
+Boba Fett's facing with opportunity fire disabled and both actors invulnerable.
+The right thigh minus left thigh vector began at (−1.510, 1.011) in every
+trial. It stayed there in the idle control. With activation on sample 61 and
+a stationary target 75 units west, east or north, the respective vectors on
+sample 401 were (−0.079, 1.821), (0.079, −1.821) and (1.821, 0.079).
+They remained within 0.001 per component of those values at sample 521.
+The chest relative to the backpack pointed west, east and north respectively.
+The lone caster thus kept facing the target after the spray. These samples
+do not establish the exact animation transition or behavior in a formation.
+
+### How burning works
+
+Read in the debug build on 23 December 2026 and checked against the LR11-35/36 samples. The
+civilian's 84 burn units by 972.567 s give a hull of 0.98250; the log reads 0.9825003.
+
+| Rule | Retail rule | Evidence | Remake |
+|---|---|---|---|
+| LR11-38 | **Ignition.** Damage of the internal fire kind sets a unit on fire when its type has `Is_Combustible` and it is not burning yet. The flame thrower uses that kind by default. A projectile does so only through `Internal_Damage_Type`; no stock projectile does, and a `Damage_Type` of `Damage_Fire` is not enough. The igniting hit deals nothing, health returns to its maximum, and a team member leaves its team. | debug build; stock projectile XML; capture below | Implemented for the flame thrower. Team infantry drops out of its squad's walking, waiting, rows and targeting, but stays in its roster. A unit that walks alone stays with a larger squad. A fire-kind projectile is open. |
+| LR11-39 | **First damage service.** `Burning_Damage_Per_Second` in full every 30 frames (code value), first 0 to 29 frames after ignition (synchronized draw). Fire kind, no source. | debug build; LR11-36 | Implemented |
+| LR11-40 | **Second damage service.** The wandering service (WLEN-46) is added when the type lacks it. It deals the rate divided by the logical FPS. Its first visit falls 0 to 29 frames after ignition, the next 30 frames later, then every frame. A stock unit therefore loses about twice its authored rate. | debug build; LR11-35/36 | Implemented. A visit during a forced move is not skipped. |
+| LR11-41 | **Running.** Maximum speed is multiplied by `On_Fire_Speed_Modifier`. When it is not moving, the second service sends the unit toward a random map point, at a random 60 to 150 units if the point is nearer or farther (code values). `Can_Indigenous_Unit_Stop` lets nine visits in ten pass. **A type with `LAND_TEAM_INFANTRY_LOCOMOTOR` never moves again**: only its team moved it, and ignition took it out. Most stock combustible types have that locomotor. | debug build; capture below | Implemented: team infantry stands still and the rest of its squad goes on without it; other types run when they are alone in their squad. A squad that left a burner behind cannot board a garrison; in the original the others can. The spawner's leash is open. |
+| LR11-42 | **Targeting.** Without `Targeting_Allowed_When_Burning` ignition disables the unit's targeting. | debug build | Implemented from the code reading. **Never captured:** in the capture runs the unit under test did not fire in the control either, so they say nothing about a burning unit's target. UNVERIFIED: the value of an absent tag (read as yes). Every stock combustible type authors no. |
+| LR11-43 | **Extinction.** Nothing clears the state. Only death ends it. | debug build: one writer, which sets it | Implemented |
+
+Captured on Naboo in the debug build on 24 December 2026, one sample per frame, frames counted from ignition.
+An igniting hit on a hurt unit showed full health and no loss.
+
+| Unit | First full service | Later full services | First 1/30 service | Next ones | Movement |
+|---|---|---|---|---|---|
+| Ewok hunter (team infantry) | 29 | every 30 | 1 | 31, then every frame | none until death 929 frames later |
+| Hutt civilian (walks alone) | 12 | every 30 | 7 | 37, then every frame | runs from frame 38 to 48 on (sampled every 10) |
+| Imperial elite guard (team infantry) | 13 after its first 1/30 service | every 30 | not measured | 30 later, then every frame | none in 277 frames |
+
 ## Interaction and implementation boundary
 
 | Rule | Retail rule | Evidence summary | Open item closed | Planned decision |

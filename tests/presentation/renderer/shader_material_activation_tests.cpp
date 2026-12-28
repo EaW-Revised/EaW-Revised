@@ -11,6 +11,9 @@
 #include <fstream>
 #include <iostream>
 #include <chrono>
+#include <iterator>
+#include <map>
+#include <tuple>
 #include <algorithm>
 #include <utility>
 
@@ -24,7 +27,7 @@ void check(bool condition, std::string_view message) { checks.check(condition, m
 struct Device final : activation::Artifact {};
 // Synthetic recognized PCI vendor; this is not the build host's adapter.
 constexpr presentation::shader_techniques::Settings desktop_settings{3U, 2U, 0x10deU, false};
-std::vector<std::byte> refusal_effect() {
+std::vector<std::byte> refusal_effect(const bool translatable = false) {
     // EFX-02/08: authored object slots and shader words, independent of game data.
     using Bytes = std::vector<std::byte>;
     const auto append = [](Bytes& bytes, const std::initializer_list<std::uint32_t> words) {
@@ -45,11 +48,12 @@ std::vector<std::byte> refusal_effect() {
     bytes.insert(bytes.end(), pool.begin(), pool.end());
     append(bytes, {0U, 1U, 0U, 3U, 0U, 0U, 1U, 0U, 0U, 2U,
         146U, 0U, vertex, one, 147U, 0U, pixel, two, 2U, 0U});
-    // Same late semantic refusal used by the public stage-wrapper contracts:
-    // valid bytecode framing/scan, followed by an invalid constant destination.
+    // Same late refusal used by the public stage-wrapper contracts: our own check and the library's scan accept it, the
+    // library's translation does not know its instruction (expp).
     Bytes late;
-    append(late, {0xfffe0200U, 0x0200001fU, 0x80000000U, 0x900f0000U,
-        0x02000001U, 0xa00f0000U, 0x90e40000U, 0xffffU});
+    if (translatable) append(late, {0xfffe0101U, 0x1fU, 0x80000000U, 0x900f0000U, 0x01U, 0xc00f0000U, 0x90e40000U, 0xffffU}); // hands its position on
+    else append(late, {0xfffe0101U, 0x1fU, 0x80000000U, 0x900f0000U,
+        0x4eU, 0x800f0000U, 0x90000000U, 0xffffU});
     append(bytes, {1U, static_cast<std::uint32_t>(late.size())});
     bytes.insert(bytes.end(), late.begin(), late.end());
     Bytes color;
@@ -62,6 +66,18 @@ std::vector<std::byte> refusal_effect() {
 }
 int forced_compile_status{};
 int fail_compile(const runtime::abi::Compile*, runtime::abi::Code*, char**) { return forced_compile_status; }
+int fail_scan(const runtime::abi::Compile*, char**) { return forced_compile_status; }
+// Every library call of a stage begins with one of these three; the other functions are taken away, so that a call of one
+// that slipped through ends the test.
+unsigned library_calls{};
+void count_library_calls(runtime::abi::Api& api) {
+    api = {};
+    library_calls = 0U;
+    api.vkd3d_shader_scan = [](const runtime::abi::Compile*, char**) { ++library_calls; return -1; };
+    api.vkd3d_shader_compile = [](const runtime::abi::Compile*, runtime::abi::Code*, char**) { ++library_calls; return -1; };
+    api.spvc_context_create = [](runtime::abi::H*) { ++library_calls; return -1; };
+    api.vkd3d_shader_free_messages = [](char*) {};
+}
 void refusal_reuse(const std::filesystem::path& directory, const std::filesystem::path& root) {
     activation::Input input;
     input.effect = "invented-refusal"; input.logical = "data/art/shaders/invented-refusal.fxo";
@@ -72,7 +88,9 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
     const auto parsed = assets::read_compiled_effect(input.bytes);
     check(parsed && parsed.value().programs.size() == 2U, "refusal effect has two authored stage descriptors");
     if (!parsed) return;
-    const auto run = [&](const char* label, std::optional<int> status = {}, unsigned identity_field = 5U) {
+    enum class Library { real, counted, scan_fails };
+    const auto run = [&](const char* label, std::optional<int> status = {}, unsigned identity_field = 5U,
+                         Library functions = Library::real, std::uint32_t checks_version = runtime::stage_check_version) {
         runtime::Runtime library;
         check(library.open(directory) == runtime::Status::ready, "refusal regression opens the verified package");
         // Each launch uses a fresh session and cache object; only disk survives.
@@ -82,7 +100,13 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
         // Deliberately perturb only this test session's private identity/status.
         // Production still verifies the complete package before every lookup.
         auto& internal = runtime::StageSessionAccess::get(session);
-        if (status) { forced_compile_status = *status; internal.api.vkd3d_shader_compile = fail_compile; }
+        if (status) {
+            forced_compile_status = *status;
+            if (functions == Library::scan_fails) internal.api.vkd3d_shader_scan = fail_scan;
+            else internal.api.vkd3d_shader_compile = fail_compile;
+        }
+        if (functions == Library::counted) count_library_calls(internal.api);
+        internal.check_version = checks_version;
         if (identity_field == 0U) internal.identity.package_lock_sha256[0U] ^= std::byte{1U};
         if (identity_field == 1U) internal.identity.capability_manifest_sha256[0U] ^= std::byte{1U};
         if (identity_field == 2U) internal.identity.public_c_abi.manifest_sha256[0U] ^= std::byte{1U};
@@ -100,8 +124,10 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
                 "cached refusal retains the established omission");
             diagnostics = result->effects.front().diagnostics;
         }
-        check(std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
-            return diagnostic.stage == presentation::shader_report::FailureStage::stage_compile
+        const auto stage = functions == Library::scan_fails ? presentation::shader_report::FailureStage::descriptor_scan
+            : presentation::shader_report::FailureStage::stage_compile;
+        check(functions == Library::counted || std::any_of(diagnostics.begin(), diagnostics.end(), [&](const auto& diagnostic) {
+            return diagnostic.stage == stage
                 && diagnostic.reason == presentation::shader_report::Reason::compile_failure;
         }), "late failure retains its typed compile refusal");
         return std::pair{compiler.work(), diagnostics};
@@ -116,6 +142,49 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
     check(cold.second.size() == warm.second.size()
         && std::equal(cold.second.begin(), cold.second.end(), warm.second.begin(), same),
         "warm refusal preserves every typed diagnostic in order");
+    // The effect holds a stage with a stored result and one with a stored refusal.
+    const auto silent = run("full-cache", {}, 5U, Library::counted);
+    check(library_calls == 0U && silent.first.translations == 0U && silent.first.cache_hits == 2U,
+        "a start with everything stored calls no library function, neither for the result nor for the refusal");
+    check(cold.second.size() == silent.second.size()
+        && std::equal(cold.second.begin(), cold.second.end(), silent.second.begin(), same),
+        "without the library the stored refusal gives the same typed diagnostics");
+    // The same with the libraries in another process: this one only verified the package, and `elsewhere` is never asked.
+    struct Elsewhere final : runtime::RemoteTranslator {
+        std::size_t calls{};
+        runtime::StageResult translate(const assets::EffectProgram&, const runtime::PreparedStageRequest&, const std::atomic<bool>* flag) override {
+            ++calls;
+            check(flag != nullptr, "a skip reaches the other process");
+            return {{}, {{runtime::DiagnosticPhase::stage_compile, runtime::DiagnosticReason::translator_stopped, runtime::Severity::error, {}, {}}}};
+        }
+    };
+    std::size_t elsewhere_calls{};
+    const auto elsewhere = [&](const activation::Input& effect) {
+        runtime::Runtime checked;
+        check(checked.verify(directory) == runtime::Status::verified, "the package is verified without loading it");
+        auto cache = std::make_shared<presentation::shader_cache::Cache>(root / "refusal-cache",
+            presentation::shader_cache::Limits{16U * 1024U * 1024U, 4U * 1024U * 1024U, 64U, 128U});
+        const auto remote = std::make_shared<Elsewhere>();
+        material::Compiler compiler(runtime::CompilerSession(std::move(checked), remote), cache, {}, desktop_settings);
+        activation::Cancellation token;
+        auto prepared = compiler.prepare(effect, token);
+        elsewhere_calls = remote->calls;
+        return std::pair{std::move(prepared), compiler.work()};
+    };
+    const auto stored = elsewhere(input);
+    check(elsewhere_calls == 0U && stored.second.cache_hits == 2U && stored.second.translations == 0U && !stored.first.artifact,
+        "a start with everything stored asks no other process");
+    auto unknown = input;
+    unknown.cache_key = presentation::shader_cache::Key{std::string(64U, 'e')};
+    for (int start = 0; start < 2; ++start) {
+        const auto left = elsewhere(unknown);
+        check(elsewhere_calls == 1U && left.first.diagnostics.size() == 1U
+            && left.first.diagnostics.front().reason == presentation::shader_report::Reason::translator_stopped,
+            "an effect that stops the other process is left after that stage, and the failure is not stored as a refusal");
+    }
+    const auto newer = run("other-checks", {}, 5U, Library::real, runtime::stage_check_version + 1U);
+    check(newer.first.translations == 1U && newer.first.cache_hits == 1U,
+        "another version of our checks asks the library again for the refused stage and keeps the stored result");
     std::cout << "refusal work cold_translate=" << cold.first.translations
         << " warm_translate=" << warm.first.translations << " warm_cache_hits=" << warm.first.cache_hits << '\n';
     auto warm_disk = std::make_shared<presentation::shader_cache::Cache>(root / "refusal-cache",
@@ -147,7 +216,7 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
         "the current outer input identity partitions negative reuse");
     input.cache_key = outer;
     const auto program_offset = static_cast<std::size_t>(parsed.value().programs.front().bytes.data() - input.bytes.data());
-    input.bytes[program_offset + 26U] = std::byte{0xe0U}; // different source swizzle, still an invalid destination
+    input.bytes[program_offset + 26U] = std::byte{0x55U}; // different source swizzle, still an unknown instruction
     input.sha256 = core::sha256_hex({reinterpret_cast<const std::uint8_t*>(input.bytes.data()), input.bytes.size()});
     check(run("changed-stage").first.translations == 1U,
         "fresh stage bytes partition refusals even with the same outer cache key");
@@ -161,7 +230,7 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
         if (entry.path().extension() != ".eawrshader") continue;
         presentation::shader_cache::Key candidate{entry.path().stem().string()};
         const auto cached = disk.lookup(candidate, true, any);
-        constexpr std::string_view marker = "eawr-stage-refusal/1:stage_compile:invalid_shader:error";
+        constexpr std::string_view marker = "eawr-stage-refusal/2:stage_compile:invalid_shader:error";
         if (cached.payload.size() == marker.size()
             && std::equal(cached.payload.begin(), cached.payload.end(), marker.begin())) {
             // Invalidate every negative record; rebuilding the current one
@@ -199,6 +268,60 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
         check(failed.first.translations == 2U && retried.first.translations == 2U && retried.first.cache_hits == 0U,
             "resource, unknown and other non-qualified compiler failures retry in a fresh session");
     }
+    for (const auto status : {-4, -2, -1, -3, -5, -999, 1}) {
+        const auto name = "scan" + std::to_string(status);
+        input.cache_key = presentation::shader_cache::Key{core::sha256_hex(
+            {reinterpret_cast<const std::uint8_t*>(name.data()), name.size()})};
+        const auto failed = run("scan-cold", status, 5U, Library::scan_fails);
+        const auto again = run("scan-warm", {}, 5U, Library::counted);
+        check(failed.first.translations == 2U && again.first.cache_hits == (status == -4 ? 2U : 0U)
+            && library_calls == (status == -4 ? 0U : 2U),
+            "a program the scan calls invalid is not scanned again; every other status of the scan is tried again");
+    }
+}
+// SAC-41: three helpers are lost in a row. Nothing new is translated after that, but an effect with everything stored is drawn.
+void stored_after_failures(const std::filesystem::path& directory, const std::filesystem::path& root) {
+    struct Remote final : runtime::RemoteTranslator {
+        runtime::CompilerSession inside;
+        std::size_t good, calls{};
+        Remote(runtime::Runtime library, const std::size_t count) : inside(std::move(library)), good(count) {}
+        runtime::StageResult translate(const assets::EffectProgram& program, const runtime::PreparedStageRequest& asked, const std::atomic<bool>*) override {
+            if (++calls <= good) return runtime::translate_stage(inside, program, asked.resolved_options);
+            if (calls <= good + 3U) return {{}, {{runtime::DiagnosticPhase::stage_compile, runtime::DiagnosticReason::translator_stopped, runtime::Severity::error, {}, {}}}};
+            return {{}, {{runtime::DiagnosticPhase::package_load, runtime::DiagnosticReason::dependency_unavailable, runtime::Severity::error, {}, {}}}};
+        }
+    };
+    const auto load = [&](const std::string_view names, const std::size_t good) {
+        std::vector<activation::Input> inputs;
+        for (const char name : names) {
+            activation::Input input;
+            input.effect = std::string("invented-") + name; input.adapter = input.effect;
+            input.logical = "data/art/shaders/" + input.effect + ".fxo";
+            input.form = presentation::shader_report::SelectedForm::compiled;
+            input.bytes = refusal_effect(true);
+            input.sha256 = core::sha256_hex({reinterpret_cast<const std::uint8_t*>(input.bytes.data()), input.bytes.size()});
+            input.cache_key = presentation::shader_cache::Key{std::string(64U, name)};
+            inputs.push_back(std::move(input));
+        }
+        runtime::Runtime checked, library;
+        check(checked.verify(directory) == runtime::Status::verified && library.open(directory) == runtime::Status::ready, "the package opens on both sides");
+        const auto remote = std::make_shared<Remote>(std::move(library), good);
+        auto cache = std::make_shared<presentation::shader_cache::Cache>(root / "lost-cache",
+            presentation::shader_cache::Limits{16U * 1024U * 1024U, 4U * 1024U * 1024U, 64U, 128U});
+        material::Compiler compiler(runtime::CompilerSession(std::move(checked), remote), cache,
+            [](const material::Program&) -> std::shared_ptr<const activation::Artifact> { return std::make_shared<Device>(); }, desktop_settings);
+        activation::Job job(1U, "lost", std::move(inputs), compiler.operations());
+        job.step(64U);
+        std::string drawn;
+        if (const auto result = job.result()) for (const char name : names)
+            if (material::find(*result, std::string("invented-") + name)) drawn += name;
+        return std::pair{std::move(drawn), remote->calls};
+    };
+    check(load("e", 2U) == std::pair{std::string("e"), std::size_t{2U}}, "an earlier start stored both programs of the last effect");
+    check(load("abcde", 2U) == std::pair{std::string("ae"), std::size_t{5U}},
+        "the first effect stays, three lose the translator, and the stored one is drawn without asking it");
+    // One call for each of the three that lose it, then both programs of the last one: only a lost helper ends an effect early.
+    check(load("abcdef", 0U) == std::pair{std::string("ae"), std::size_t{3U + 2U}}, "an effect that is not stored is not translated after that");
 }
 void offline() {
     std::string refusal_details;
@@ -265,6 +388,7 @@ void package(const std::filesystem::path& directory) {
     struct Cleanup { std::filesystem::path path; ~Cleanup() { testing::remove_temp_directory(path); } } cleanup{root};
     std::filesystem::create_directories(root / "mod/art/shaders");
     refusal_reuse(directory, root);
+    stored_after_failures(directory, root);
     constexpr std::string_view text =
         "float4 Tint=float4(1.0,1.0,1.0,1.0);\n"
         "float4 VertexEntry(float4 p:POSITION):POSITION{return p*Tint;}\n"
@@ -278,6 +402,17 @@ void package(const std::filesystem::path& directory) {
         "technique main {pass draw {VertexShader=compile vs_3_0 VertexEntry();PixelShader=compile ps_3_0 PixelEntry();}}\n";
     { std::ofstream output(root / "mod/art/shaders/invented.fx", std::ios::binary); output << text; }
     { std::ofstream output(root / "mod/art/shaders/route.fx", std::ios::binary); output << route_text; }
+    // SAC-37: two passes, then a screen derivative (which the lowering refuses), then the technique above.
+    constexpr std::string_view lower_text =
+        "float4 VertexRamp(float4 p:POSITION,out float4 c:TEXCOORD0):POSITION{c=p;return p;}\n"
+        "float4 PixelRamp(float4 c:TEXCOORD0):COLOR0{return ddx(c);}\n"
+        "float4 VertexEntry(float4 p:POSITION):POSITION{return p;}\n"
+        "float4 PixelEntry():COLOR0{return float4(0.25,0.5,0.75,1.0);}\n"
+        "technique two {pass a {VertexShader=compile vs_3_0 VertexEntry();PixelShader=compile ps_3_0 PixelEntry();}"
+        "pass b {VertexShader=compile vs_3_0 VertexEntry();PixelShader=compile ps_3_0 PixelEntry();}}\n"
+        "technique ramp {pass draw {VertexShader=compile vs_3_0 VertexRamp();PixelShader=compile ps_3_0 PixelRamp();}}\n"
+        "technique main {pass draw {VertexShader=compile vs_3_0 VertexEntry();PixelShader=compile ps_3_0 PixelEntry();}}\n";
+    { std::ofstream output(root / "mod/art/shaders/lower.fx", std::ios::binary); output << lower_text; }
     auto unsupported_profile = std::string(text);
     unsupported_profile.replace(unsupported_profile.find("vs_3_0"), 6U, "vs_4_0");
     auto unsupported_semantic = std::string(text);
@@ -351,6 +486,56 @@ void package(const std::filesystem::path& directory) {
         "mod-generation handover retains old admitted readers");
     check(compiler.resident_bytes() == 2U * cold_bytes,
         "old and current generation payloads both remain charged during handover");
+    // STC-08: another graphics card, other detail settings and an engine that refuses the shader leave the same stored files.
+    using Stored = std::map<std::string, std::string>;
+    const auto stored_files = [](const std::filesystem::path& folder) {
+        Stored files;
+        for (const auto& entry : std::filesystem::directory_iterator(folder)) if (entry.path().extension() == ".eawrshader") {
+            std::ifstream in(entry.path(), std::ios::binary);
+            files[entry.path().filename().string()] = std::string(std::istreambuf_iterator<char>(in), {});
+        }
+        return files;
+    };
+    const auto launch = [&](const std::filesystem::path& folder, const presentation::shader_techniques::Settings& settings, const bool accepts) {
+        runtime::Runtime loaded;
+        check(loaded.open(directory) == runtime::Status::ready, "stored-output control opens the verified package");
+        auto disk = std::make_shared<presentation::shader_cache::Cache>(folder,
+            presentation::shader_cache::Limits{16U * 1024U * 1024U, 4U * 1024U * 1024U, 64U, 128U});
+        std::size_t asked{};
+        material::Compiler fresh(runtime::CompilerSession(std::move(loaded)), disk,
+            [&](const material::Program&) -> std::shared_ptr<const activation::Artifact> {
+                ++asked;
+                return accepts ? std::make_shared<Device>() : nullptr;
+            }, settings);
+        activation::Job job(1U, "stored-output", {input}, fresh.operations()); job.step(16U);
+        return std::tuple{job.progress().admitted, fresh.work().translations, asked};
+    };
+    constexpr presentation::shader_techniques::Settings other_card{0U, 0U, 0x1002U, false};
+    check(launch(root / "card-one", desktop_settings, true) == std::tuple{std::size_t{1U}, std::size_t{2U}, std::size_t{1U}}, "one card translates and draws");
+    check(std::get<1>(launch(root / "card-two", other_card, false)) == 2U, "another card translates the same two stages");
+    const auto card_one = stored_files(root / "card-one");
+    check(!card_one.empty() && card_one == stored_files(root / "card-two"), "both store the same files with the same bytes");
+    // The engine's answer is asked for at every start and never stored, neither yes nor no.
+    check(launch(root / "card-one", desktop_settings, false) == std::tuple{std::size_t{0U}, std::size_t{0U}, std::size_t{1U}}, "a stored shader the engine refuses today is not drawn");
+    // The choice of a technique is made anew too: at detail 0 none fits, so nothing is asked, drawn or translated.
+    check(launch(root / "card-one", other_card, true) == std::tuple{std::size_t{0U}, std::size_t{0U}, std::size_t{0U}}, "a stored shader does not answer for another choice");
+    check(launch(root / "card-one", desktop_settings, true) == std::tuple{std::size_t{1U}, std::size_t{0U}, std::size_t{1U}}, "and is asked for again at the next start");
+    check(launch(root / "card-two", desktop_settings, true) == std::tuple{std::size_t{1U}, std::size_t{0U}, std::size_t{1U}}, "a refusal at the first start does not stick");
+    check(card_one == stored_files(root / "card-one"), "no answer of the engine changes a stored file");
+    // The same files one place lower in the chain: the frozen source, and with it every key and stored byte, is the same.
+    std::filesystem::create_directories(root / "top");
+    const std::array lower_layers{vfs::MountSpec{"mod", root / "top", "data", {}}, vfs::MountSpec{"mod-parent-1", root / "mod", "data", {}}};
+    auto lower_mounted = vfs::Vfs::mount(lower_layers);
+    check(bool(lower_mounted), "the same source mounts one place lower");
+    if (lower_mounted) {
+        assets::ShaderSourceProvider lower_provider(lower_mounted.value(), "data/art/shaders");
+        runtime::Runtime lower_library;
+        check(lower_library.open(directory) == runtime::Status::ready, "mod order control opens the verified package");
+        runtime::CompilerSession lower_session(std::move(lower_library));
+        const auto lower = runtime::preprocess_source(lower_session, lower_provider, "data/art/shaders/invented.fx");
+        check(lower.source && lower.source->dependencies.front().source.layer_id == "mod-parent-1"
+            && lower.source->manifest_sha256 == context->source.manifest_sha256, "a mod order that changes no file changes no source identity");
+    }
     // Seed only source entries produced under another verified-identity partition.
     // If the production key becomes constant, these become hits and the measured
     // source compilation assertion fails, even though bytecode is otherwise valid.
@@ -376,6 +561,34 @@ void package(const std::filesystem::path& directory) {
         return runtime::CompilerSession(std::move(loaded));
     };
     const auto device = [](const material::Program&) { return std::make_shared<Device>(); };
+    {
+        auto lower_session = open_session();
+        auto lower_source = runtime::preprocess_source(lower_session, provider, "data/art/shaders/lower.fx");
+        check(lower_source.source.has_value(), "the effect with two refused techniques is preprocessed");
+        if (lower_source.source) {
+            auto lower_context = std::make_shared<activation::SourceSnapshot>(); lower_context->source = std::move(*lower_source.source);
+            auto lower_input = input;
+            lower_input.effect = "lower"; lower_input.logical = "data/art/shaders/lower.fx"; lower_input.context = lower_context;
+            lower_input.bytes.assign(reinterpret_cast<const std::byte*>(lower_text.data()), reinterpret_cast<const std::byte*>(lower_text.data()) + lower_text.size());
+            lower_input.sha256 = core::sha256_hex({reinterpret_cast<const std::uint8_t*>(lower_text.data()), lower_text.size()});
+            lower_input.cache_key = presentation::shader_cache::Key{std::string(64U, '8')};
+            material::Compiler lower_compiler(std::move(lower_session), cache, device, desktop_settings);
+            activation::Job lower_job(1U, "lower", {lower_input}, lower_compiler.operations()); lower_job.step(16U);
+            const auto generation = lower_job.result();
+            check(generation && lower_job.progress().admitted == 1U, "the lowest technique is admitted");
+            if (generation) {
+                const auto choice = activation::technique_choice(generation->effects[0U]);
+                check(choice.taken && choice.taken->name == "main" && choice.refused.size() == 2U, "the record names the technique taken and both better ones");
+                if (choice.refused.size() == 2U) {
+                    check(choice.refused[0U].technique->name == "two"
+                        && choice.refused[0U].diagnostic.reason == presentation::shader_report::Reason::unsupported_technique
+                        && !choice.refused[0U].technique->detail.empty(), "a technique with two draw passes is refused as such");
+                    check(choice.refused[1U].technique->name == "ramp" && !choice.refused[1U].technique->detail.empty(), "a refused program keeps its reason");
+                }
+                for (const auto& line : activation::technique_notes(*generation)) std::cerr << line << '\n';
+            }
+        }
+    }
     material::Compiler replaced(open_session(), foreign_cache, device, desktop_settings);
     activation::Cancellation replacement_token;
     const auto replacement = replaced.prepare(input, replacement_token);

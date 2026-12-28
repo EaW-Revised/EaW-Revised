@@ -663,16 +663,22 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
     std::size_t instances = 0;
     std::optional<std::size_t> farthest;
     double farthest_distance = -1.0;
-    for (std::size_t index = 0; index < voices_.size(); ++index) {
-        if (voices_[index].event != event || voices_[index].fading) continue;
-        ++instances;
-        if (in_3d_pool(index)) {
-            const double distance = squared(voices_[index].position, listener);
-            if (!farthest || farthest_distance < distance) {
-                farthest = index;
-                farthest_distance = distance;
-            }
+    const auto instance = [&](const std::size_t index) {
+        return index < voices_.size() && voices_[index].event == event && !voices_[index].fading;
+    };
+    // BA-05: the first of the farthest instances in the active list's order.
+    const auto consider = [&](const std::size_t index) {
+        if (!instance(index) || !in_3d_pool(index)) return;
+        const double distance = squared(voices_[index].position, listener);
+        if (!farthest || farthest_distance < distance) {
+            farthest = index;
+            farthest_distance = distance;
         }
+    };
+    for (const std::size_t index : request.active_order) consider(index);
+    for (std::size_t index = 0; index < voices_.size(); ++index) {
+        if (instance(index)) ++instances;
+        consider(index);
     }
     const double started_at = request.started_at.value_or(static_cast<double>(starts_++));
     if (!three_d) {
@@ -824,21 +830,87 @@ EventQueue::Accepted EventQueue::admit(const Request& request, Random& random, c
     return {Start::Result::playing, handle};
 }
 
+namespace {
+
+// BA-05: the original orders its active sounds with an unstable sort whose comparison never calls two 3D sounds equal.
+// Which of several equally far sounds comes first therefore changes from service to service, and the instance limit
+// stops that one. The steps below reproduce that order exactly, so a library sort cannot replace them.
+struct Ranked final {
+    double distance{};
+    bool spatial{};
+    std::size_t entry{};
+};
+
+// Positive when `a` belongs behind `b`: 2D before 3D and level with each other, 3D by distance, never level.
+int compare_active(const Ranked& a, const Ranked& b) noexcept {
+    if (!a.spatial || !b.spatial) return static_cast<int>(a.spatial) - static_cast<int>(b.spatial);
+    return b.distance < a.distance ? 1 : -1;
+}
+
+void sort_ranked(std::vector<Ranked>& items) {
+    constexpr std::size_t short_run = 8;
+    const auto behind = [&items](const std::size_t a, const std::size_t b) { return compare_active(items[a], items[b]) > 0; };
+    std::vector<std::pair<std::size_t, std::size_t>> runs; // half-open ranges still to order
+    runs.emplace_back(std::size_t{0}, items.size());
+    while (!runs.empty()) {
+        const auto [first, end] = runs.back();
+        runs.pop_back();
+        if (end - first <= short_run) {
+            // Short run: move the last-ranked item to the back, then shorten the run.
+            for (std::size_t back = end; back > first + 1; --back) {
+                std::size_t last_ranked = first;
+                for (std::size_t index = first + 1; index < back; ++index) {
+                    if (behind(index, last_ranked)) last_ranked = index;
+                }
+                std::swap(items[last_ranked], items[back - 1]);
+            }
+            continue;
+        }
+        // Long run: split around the middle one of the first, central and last items.
+        const std::size_t last = end - 1;
+        std::size_t pivot = first + (end - first) / 2;
+        if (behind(first, pivot)) std::swap(items[first], items[pivot]);
+        if (behind(first, last)) std::swap(items[first], items[last]);
+        if (behind(pivot, last)) std::swap(items[pivot], items[last]);
+        std::size_t low = first;
+        std::size_t high = last;
+        while (true) {
+            do ++low; while (low < end && (low == pivot || !behind(low, pivot)));
+            do --high; while (high > pivot && behind(high, pivot));
+            if (high < low) break;
+            std::swap(items[low], items[high]);
+            if (pivot == high) pivot = low; // the pivot moved with the exchange
+        }
+        // Items level with the pivot next to the split need no further ordering.
+        while (high > first && (high == pivot || compare_active(items[high], items[pivot]) == 0)) --high;
+        if (first < high) runs.emplace_back(first, high + 1);
+        if (low < last) runs.emplace_back(low, end);
+    }
+}
+
+} // namespace
+
+void EventQueue::sort_active(const Vec3& listener) {
+    if (entries_.size() < 2) return;
+    std::vector<Ranked> ranked;
+    std::vector<std::list<Entry>::iterator> entries;
+    ranked.reserve(entries_.size());
+    entries.reserve(entries_.size());
+    for (auto entry = entries_.begin(); entry != entries_.end(); ++entry) {
+        const auto& voice = entry->request.voice;
+        const bool spatial = voice.event->is_3d && voice.position;
+        ranked.push_back({spatial ? squared(*voice.position, listener) : 0.0, spatial, entries.size()});
+        entries.push_back(entry);
+    }
+    sort_ranked(ranked);
+    for (const auto& item : ranked) entries_.splice(entries_.end(), entries_, entries[item.entry]);
+}
+
 std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, const bool paused,
     const Vec3& listener, Random& random, const SfxRegistry& registry, const Backend& backend) {
-    std::vector<Entry*> order;
-    order.reserve(entries_.size());
-    for (auto& entry : entries_) order.push_back(&entry);
-    std::stable_sort(order.begin(), order.end(), [&listener](const Entry* a, const Entry* b) {
-        const auto distance = [&listener](const Entry* entry) {
-            return entry->request.voice.event->is_3d && entry->request.voice.position
-                ? squared(*entry->request.voice.position, listener) : -1.0;
-        };
-        return distance(a) < distance(b);
-    });
+    sort_active(listener);
     std::vector<Chain> chains;
-    for (auto* pointer : order) {
-        auto& entry = *pointer;
+    for (auto& entry : entries_) {
         const auto* event = entry.request.voice.event;
         const bool spatial = event->is_3d && entry.request.voice.position;
         if (entry.stage == Stage::done || (paused && pauses_with_game(*event, spatial))) continue;
@@ -898,9 +970,14 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
                 entry.sample_pending = true;
             }
             const bool continuous = entry.stage == Stage::main && (event->play_count == -1 || entry.request.continuous_main);
-            const Sample selected{entry.handle, entry.request, entry.values, entry.stage, continuous};
+            Sample selected{entry.handle, entry.request, entry.values, entry.stage, continuous};
             if (backend.ready && !backend.ready(selected)) break;
             entry.sample_pending = false;
+            active_order_.clear();
+            for (const auto& active : entries_) {
+                if (active.voice) active_order_.push_back(*active.voice);
+            }
+            selected.request.voice.active_order = active_order_;
             const auto start = backend.start(selected);
             if (start.stopped) {
                 // SND-08/18: release the stolen slot, then complete its former event loop.
@@ -1145,6 +1222,12 @@ std::optional<MusicDirector::Cue> MusicDirector::start(const Mode mode, Random& 
     const std::size_t index = next % chosen->files.size();
     next = (index + 1) % chosen->files.size();
     return Cue{chosen, chosen->files[index], mode};
+}
+
+std::string MusicDirector::next_file(const MusicEvent& event) const {
+    if (event.files.empty()) return {};
+    const auto next = next_file_.find(&event);
+    return event.files[next == next_file_.end() ? 0U : next->second % event.files.size()];
 }
 
 std::optional<MusicDirector::Cue> MusicDirector::begin(Random& random) {

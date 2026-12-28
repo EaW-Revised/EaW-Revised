@@ -315,11 +315,19 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
                 budget.step();
                 if (inputs.parameters[i].parameter == inputs.parameters[j].parameter) fail(descriptor, "duplicate parameter input");
             }
-        for (std::size_t i = 0U; i < inputs.engine.size(); ++i)
-            for (std::size_t j = 0U; j < i; ++j) {
-                budget.step();
-                if (inputs.engine[i].input == inputs.engine[j].input) fail(descriptor, "duplicate engine input");
-            }
+        // Engine identities are a closed set. Preserve the plan's conservative work charge
+        // without comparing every scene provider with all the preceding ones in both stages.
+        constexpr auto last_input = static_cast<unsigned>(shader_bindings::EngineInput::wind_grass);
+        static_assert(last_input < 64U);
+        std::uint64_t providers{};
+        for (std::size_t i = 0U; i < inputs.engine.size(); ++i) {
+            budget.step(i);
+            const auto index = static_cast<unsigned>(inputs.engine[i].input);
+            if (index > last_input) fail(descriptor, "unknown engine input");
+            const auto bit = std::uint64_t{1} << index;
+            if (providers & bit) fail(descriptor, "duplicate engine input");
+            providers |= bit;
+        }
         const auto fill = [&](const Uniform& uniform, std::vector<std::uint32_t>& target) {
             const auto& binding = uniform.binding;
             budget.step(uniform.words);

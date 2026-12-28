@@ -3,11 +3,10 @@
 #include "eawr/diagnostics/memory_capacity.hpp"
 #include "eawr/core/flat_id_map.hpp"
 
+#include "battle_effects_data.hpp"
 #include "laser_point.hpp"
 #include "projectile_sample.hpp"
-#include "presentation_constants.hpp"
 
-#include "eawr/assets/assets.hpp"
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "particle_adapter.hpp"
@@ -43,6 +42,8 @@
 
 namespace eawr::presentation::godot_backend {
 
+class ParticleWorkers;
+
 // The live battle's presentation (#80, docs/behaviour/battle-presentation.md): what FoC draws for
 // the authoritative tactical session's shots, hits, shield hits and deaths. It only reads the
 // published snapshots (TacticalSnapshot projectiles, combat events and destruction events) and
@@ -52,7 +53,7 @@ namespace eawr::presentation::godot_backend {
 //   (p_particle_master.tga, Projectile_Laser_Color) and laser beams (W_Laser_Pill.tga), batched
 //   per texture as additive quads/triangles through the particle backend (PrimAdditive), with
 //   FoC's camera-facing geometry (BP-02 to BP-09).
-// - Projectiles whose type draws its Space_Model_Name (BP-01; the concussion missile) are drawn
+// - Projectiles whose type draws its model (BP-01; the concussion missile) are drawn
 //   as that model (BP-60 to BP-62): each flies on a reusable placed ship grown from visible
 //   demand, posed along the projectile's
 //   facing every frame, and its model's particle proxies run through UnitEmitters like a unit's.
@@ -60,9 +61,8 @@ namespace eawr::presentation::godot_backend {
 //   it, else the armor-reduced or the plain detonation particle (BP-10, BP-11), at the contact
 //   point the hit event carries, also for the lethal hit whose target left the session that tick.
 //   A shield hit moves to where the projectile's flight, cast from its frame-step start, first
-//   meets the target's collision meshes (the SHIELD mesh among them) and faces that triangle's
-//   normal when the model has a SHIELD sub-object; without one it faces back along the flight
-//   (BP-17 to BP-19).
+//   meets the target's collision meshes (the SHIELD mesh among them) and faces back along the
+//   flight (BP-18, BP-19, DEV-58).
 // - A hit also spawns one entry of the target type's Damage_Hit_Particles (a shield hit: of its
 //   Shield_Hit_Particles), drawn by the presentation from the projectile's ID (BP-63, BP-64).
 // - A destroyed unit spawns its Death_Explosions particle, a destroyed hardpoint its
@@ -73,17 +73,10 @@ namespace eawr::presentation::godot_backend {
 // effect is aged only by the samples after its own tick. The clock starts at the first frame,
 // or at the oldest event that frame reaches when the session ran ahead of it (#370 re-review 2);
 // an effect whose lifetime is already over by the frame that reaches its tick is not spawned.
-class BattleEffects final {
+class BattleEffects final : private BattleEffectsData {
 public:
-    // Where a unit the local player sees stands this frame: the session's pose interpolated for
-    // the frame (source units; facing yaw in degrees about +Z, forward +X).
-    struct UnitFrame final {
-        std::array<double, 3> position{};
-        double yaw_degrees{};
-        sim::tactical::TypeId type{};
-        double roll_degrees{};  // bank about the forward axis (#351)
-        double pitch_degrees{};  // a squadron craft's pitch (#506); zero for other units
-    };
+    using BattleEffectsData::UnitFrame;
+    using BattleEffectsData::model_looks_line;
     using UnitLookup = std::function<std::optional<UnitFrame>(sim::EntityId)>;
     struct ContactBoneFrame final { particles::EmitterFrame frame; bool visible{}; };
     using BoneLookup = std::function<std::optional<ContactBoneFrame>(sim::EntityId, std::uint32_t)>;
@@ -98,7 +91,12 @@ public:
     }
     using MuzzleLookup = std::function<std::optional<particles::Vec3>(sim::EntityId, std::uint32_t,
         const sim::tactical::TacticalSnapshot* birth_pose)>;
-    void set_land_muzzle_lookup(MuzzleLookup lookup) { land_muzzle_lookup_ = std::move(lookup); }
+    // BP-01: set before prepare; a land battle's projectiles and effects name Land_Model_Name.
+    void set_land_battle() { land_ = true; }
+    void set_land_muzzle_lookup(MuzzleLookup lookup) {
+        land_muzzle_lookup_ = std::move(lookup);
+        land_muzzles_ = static_cast<bool>(land_muzzle_lookup_);
+    }
     using ProjectileObserver = std::function<bool(sim::tactical::PlayerId, const sim::math::Vec3&, std::uint64_t, bool)>;
     void observe_projectiles(const sim::tactical::TacticalSnapshot& previous,
                              const sim::tactical::TacticalSnapshot& latest, double presented_tick,
@@ -106,7 +104,8 @@ public:
     [[nodiscard]] bool projectile_terminal_admitted(const sim::tactical::CombatEvent& event) const;
     [[nodiscard]] float projectile_model_opacity(std::size_t ship) const;
     [[nodiscard]] bool is_projectile_model(std::size_t ship) const { return model_ship_slot_.contains(ship); }
-    // Successful poses only, in the order appended to the live scene this frame.
+    // The successful poses of this frame whose slot shows another opacity than the last time it was named here, in pose
+    // order. Nothing but these shots sets the opacity of a projectile slot.
     struct PosedModel final { std::size_t ship; float opacity; };
     [[nodiscard]] std::span<const PosedModel> posed_model_ships() const noexcept { return posed_ships_; }
 
@@ -118,8 +117,11 @@ public:
     // Resolves each unit type's weapon slots to a projectile look and its death explosion from
     // the tables and the XML catalog. Never fails the view: what does not resolve is reported.
     void prepare(const units::UnitTables& tables, const sim::tactical::CombatTable& combat);
-    // Data preparation performs no engine calls; the engine prewarm remains on the main thread.
-    void prepare_data(const units::UnitTables& tables, const sim::tactical::CombatTable& combat);
+    [[nodiscard]] bool prepare_death_effects(const std::set<sim::tactical::TypeId>& types, const ParticleWorkers& workers);
+    // The same in two halves: the data (BattleEffectsData::prepare_data: any thread, no engine call), made here or taken from
+    // the preparation ahead of Start, then the engine's prewarm on the main thread.
+    using BattleEffectsData::prepare_data;
+    void adopt(BattleEffectsData&& prepared);
     void finish_prepare();
     void move_feedback(const sim::math::Vec3& point, ui::OrderMode mode, bool double_click, std::uint64_t tick);
 
@@ -133,6 +135,13 @@ public:
                                 const sim::tactical::TacticalSnapshot& latest, double alpha, const UnitLookup& units,
                                 std::vector<SpacePopulation::LivePose>& live,
                                 BattleScene* population = nullptr, GodotRenderer* renderer = nullptr);
+    // A shot whose model's surfaces need a place and nothing else (SpacePopulation::plain_surfaces) can wait for the
+    // frame's final camera: with this on, pose_projectile_models binds and records it like any other shot but leaves it
+    // out of `live`, or only its surfaces when effects follow it, and place_late_shots adds the instances of those in the
+    // camera's view. The view that turns it on calls place_late_shots in every frame that posed projectiles, on the main
+    // thread, before the frame's snapshots go.
+    void set_late_shots(const SpacePopulation* population) noexcept { late_population_ = population; }
+    void place_late_shots(const GodotRenderer& renderer, std::vector<sim::RenderInstance>& instances);
     using SnapshotAt = std::function<std::shared_ptr<const sim::tactical::TacticalSnapshot>(std::uint64_t)>;
     // Birth of the currently bound projectile, independent of the previous-frame pose binding.
     [[nodiscard]] std::optional<std::pair<double, std::uint64_t>> projectile_model_birth(std::size_t ship,
@@ -197,15 +206,7 @@ public:
     [[nodiscard]] std::uint64_t particles() const noexcept { return particles_; }
 
 private:
-    void prepare_effect_constants();
-    template <typename LookOf>
-    void prepare_unit_looks(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, LookOf& look_of);
     void prewarm_effect_programs();
-    // Calls `warm` with every particle reference the prewarm pass asks about, in its order (names may repeat).
-    void for_each_prewarm_reference(const std::function<void(const std::string&)>& warm) const;
-    // The data thread's share of the prewarm: decodes (and chains) the textures the references draw into `ahead_textures_`,
-    // which resolve_texture takes from, so the main thread's prewarm finds them decoded. Touches no engine object.
-    void decode_prewarm_textures();
     template <typename SampleOf>
     bool update_corrupt_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of);
     bool update_concentrate_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units);
@@ -222,9 +223,15 @@ private:
     bool draw_healing_lightning(const UnitLookup& units, const ViewFrame& view, Random& random);
     template <typename ViewFrame>
     bool draw_flying_projectiles(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest, const double alpha, const ViewFrame& view);
+    // The status particles of weaken, invulnerability and heal deliveries.
     bool update_weaken_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units);
     template <typename ViewFrame>
     bool draw_defence_beams(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view);
+    template <typename ViewFrame, typename Random>
+    bool draw_lightning(HeroBeamLook::Lightning& lightning, sim::EntityId source, sim::EntityId target,
+        const particles::Vec3& start, const particles::Vec3& end, const ViewFrame& view, Random& random);
+    template <typename ViewFrame, typename Random>
+    bool draw_land_beams(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view, Random& random);
     template <typename ViewFrame, typename Random>
     bool draw_ability_beams(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view, Random& random);
     bool measure_owner_{};
@@ -232,25 +239,6 @@ private:
     std::array<std::uint64_t, 3> owner_counts_{};
     bool measure_preparation_{};
     double projectile_prepare_ms_{};
-    enum class Render : std::uint8_t { none, model, beam, kite };
-    struct ProjectileLook final {
-        std::string projectile;
-        Render render{Render::none};
-        float width{};
-        float length{};
-        std::array<float, 2> slot{};
-        std::array<float, 4> colour{1.0F, 1.0F, 1.0F, 1.0F};
-        std::string detonation;        // Projectile_Object_Detonation_Particle
-        std::string lifetime_detonation; // Projectile_Lifetime_Detonation_Particle
-        std::string ground_detonation;   // Projectile_Ground_Detonation_Particle (land shots meeting the terrain)
-        std::string death_explosion;    // Death_Explosions for countdown death (BP-70)
-        std::string armor_reduced;     // Projectile_Object_Armor_Reduced_Detonation_Particle
-        std::string shield_absorbed;   // Projectile_Absorbed_By_Shields_Particle
-        double step_length{};          // the shot's Max_Speed: its frame step (0: unknown)
-        bool hide_when_fogged{};
-        bool immediate_fog{};
-        bool visible_to_enemy{true}; // WFP-01: Model_Visible_To_Enemy
-    };
     // #491: each model projectile's last posed tick (this frame's own draw or a catch-up sample,
     // whichever is later): a regression check that a trail runs to its projectile's true last
     // tick whatever --eawr-live-step paces the session at (BP-62).
@@ -267,73 +255,24 @@ private:
         // insert-only and its nodes outlive all visibility rows.
         std::uint64_t* last_model_tick{};
     };
-    std::map<std::uint64_t, ProjectileVisibility> projectile_visibility_;
+    live::FlightTable<ProjectileVisibility> projectile_visibility_;
     ProjectileObserver projectile_observer_;
+    // A pair of snapshots by identity only: every frame between two ticks brings the same pair, with the same rows.
+    struct SnapshotPair final {
+        const void* previous{};
+        const void* latest{};
+        std::uint64_t previous_tick{}, latest_tick{};
+        bool operator==(const SnapshotPair&) const = default;
+        [[nodiscard]] static SnapshotPair of(const sim::tactical::TacticalSnapshot& previous,
+                                             const sim::tactical::TacticalSnapshot& latest) {
+            return {&previous, &latest, previous.completed_tick(), latest.completed_tick()};
+        }
+    };
+    std::optional<SnapshotPair> observed_pair_;  // the last observe_projectiles
+    std::optional<SnapshotPair> noted_pair_;     // the last note_types, until something else touches what it notes
     MuzzleLookup land_muzzle_lookup_;
     [[nodiscard]] std::optional<particles::Vec3> posed_land_launch(const sim::tactical::Projectile& projectile,
         sim::tactical::TypeId shooter_type, const sim::tactical::TacticalSnapshot& birth, bool skipped_birth) const;
-    struct TypeLooks final {
-        std::vector<sim::tactical::SpecialAbilityProfile> healing;
-        std::vector<std::uint32_t> healing_owner_bones;
-        std::vector<std::optional<std::uint32_t>> land_muzzle_bones;
-        std::map<std::string, std::uint32_t> named_bones;
-        std::uint32_t root_bone{};
-        std::array<space::Vec3d, 3> beam_origins{};
-        std::array<std::optional<std::uint32_t>, 3> beam_bones{};
-        std::string leech_effect;
-        std::string laser_owner_particle;  // WSPL-14: attached anew on every frame of the beam
-        // WLD-12: LASER_DEFENSE's beam: texture, width, colour, how many logical frames it stays, and the
-        // model-space bind points of its Bone_Names (the beam starts at the one nearest the shot).
-        struct DefenceLook final {
-            std::string texture;
-            float width{};
-            particles::Color colour{1.0F, 1.0F, 1.0F, 1.0F};
-            std::uint32_t frames{5};
-            std::vector<space::Vec3d> bones;
-        } defence;
-        std::string energy_owner_particle;
-        std::string replenish_particle;
-        std::string concentrate_particle;
-        float concentrate_scale{1.0F};
-        std::string corrupt_target_particle, corrupt_owner_particle;
-        std::string lure_particle; // WLU-09: the LURE craft's Particle_Effect
-        std::string blast_charging_particle, blast_charged_particle;
-        std::map<std::uint32_t, ProjectileLook> weapons; // by weapon slot key (HardPoints index or object_weapon)
-        // #862 (space-abilities AB-66): the weapon's ability shot, the squadron's
-        // ION_CANNON_SHOT override projectile, by weapon slot key.
-        std::map<std::uint32_t, ProjectileLook> ability_weapons;
-        std::map<sim::tactical::TypeId, std::map<std::uint32_t, ProjectileLook>> lucky_weapons;
-        // WAD-38: BARRAGE retains its own override beside ordinary and ion shots.
-        std::map<std::uint32_t, ProjectileLook> barrage_weapons;
-        std::map<std::uint32_t, ProjectileLook> maximum_firepower_weapons;
-        std::map<std::uint32_t, ProjectileLook> charged_weapons;
-        std::string death_explosion;                     // Death_Explosions
-        std::string spin_explosion;                      // Spin_Away_On_Death_Explosion (#447)
-        std::vector<std::string> hardpoint_explosions;   // Death_Explosion_Particles, HardPoints order
-        std::vector<sim::math::Vec3> hardpoint_points;   // combat points, HardPoints order (none: origin)
-        // BP-63: Damage_Hit_Particles and Shield_Hit_Particles, in XML order.
-        std::vector<std::string> damage_hits;
-        std::vector<std::string> shield_hits;
-        std::vector<std::string> asteroid_hits;
-        space::ShieldCollisionMesh asteroid_collision;
-        // Whether the model has a SHIELD sub-object (BP-17); what a projectile can hit (its
-        // collidable meshes and the SHIELD mesh, BP-19) in model space (bind pose), built once
-        // per type and cast against in model space; the type's Scale_Factor.
-        bool shield_mesh{};
-        space::ShieldCollisionMesh collision;
-        std::vector<std::uint32_t> collision_bones;
-        std::vector<std::uint32_t> hardpoint_contact_bones;
-        double scale{1.0};
-    };
-    struct ParticleType final {
-        std::string model_path;   // logical ALO path, empty when unresolved
-        float minimum_detail{};  // PS-45: global detail must exceed this at object creation.
-        std::uint32_t lifetime_frames{};
-        bool attached_to_collision{};  // Particle_Attach_To_Collision (BP-18)
-        bool decoration{};            // WPJ-40: only decorations use terminal culls.
-        std::shared_ptr<const particles::SystemDefinition> system;
-        std::string cause;
-    };
     struct LiveEffect final {
         particles::EffectHandle handle{};
         std::string particle;
@@ -369,56 +308,6 @@ private:
         sim::EntityId owner{};
         std::uint32_t bone{};
     };
-    struct Batch final {
-        std::uint64_t resource{};
-        particles::VertexStream stream;
-    };
-    struct HeroBeamLook {
-        Batch batch;
-        Batch sparks;
-        // TBF-06..08: a separate authored lightning layer, on the presentation clock.
-        struct Lightning {
-            Batch batch;
-            std::string name, texture;
-            float width_min{}, width_max{}, fade_min{}, fade_max{}, interval_min{}, interval_max{};
-            float detail{}, cycles{}, rotations{}, repeat{}, scroll{};
-            std::array<float, 3> displacement{};
-            particles::Color start{}, end{};
-            std::uint32_t count{};
-            bool update_all{}, replace_faded{};
-            struct Bolt {
-                double born{}, lifetime{};
-                float width{}, phase{};
-                particles::Vec3 start{}, end{}, side{}, normal{};
-                std::vector<particles::Vec3> points;
-            };
-            struct Source {
-                sim::EntityId target{};
-                double next{}, sampled{-1.0};
-                std::uint32_t created{};
-                std::vector<Bolt> bolts;
-            };
-            std::map<sim::EntityId, Source> sources;
-            std::uint64_t segments_drawn{}, bolts_created{}, active_at_release{};
-            std::array<float, 3> last_start{}, last_end{};
-            std::array<float, 6> last_uv_ends{};
-        } lightning;
-        std::string texture;
-        float width{};
-        std::int32_t frames{};
-        particles::Color colour{1.0F, 1.0F, 1.0F, 1.0F};
-        std::map<sim::EntityId, std::pair<sim::EntityId, std::uint64_t>> births;
-        std::array<particles::ParticleVertex, 4> last_quad{};
-        UnitFrame last_source{};
-        space::Vec3d last_bind_origin{};
-        bool last_origin_from_pose{};
-        std::uint64_t active_at_release{};
-        std::uint64_t sparks_drawn{};
-        std::uint64_t moving_samples{};
-        float last_spark_fraction{};
-    };
-    std::array<HeroBeamLook, 2> hero_beams_;
-    std::map<sim::tactical::TypeId, HeroBeamLook> leech_beams_;
     std::map<sim::EntityId, particles::EffectHandle> leech_effects_;
     std::map<sim::EntityId, std::uint64_t> laser_particle_ticks_; // the last tick a beam attached its particle (WSPL-14)
     // #6554 (WSPL-06, WSPL-09): the point a SUPER_LASER beam keeps for use after its target is gone, twice the
@@ -430,15 +319,11 @@ private:
     std::set<std::uint64_t> laser_continuation_ticks_; // the distinct sim ticks a continuing beam was drawn on
     std::uint64_t laser_beams_before_fire_{};   // SUPER_LASER beams drawn while aiming or playing the clip: stays zero (WSPL-04)
     std::uint64_t leech_beams_drawn_{};
+    std::uint64_t land_beams_drawn_{};
     std::uint64_t laser_beam_tiles_{}, laser_particles_{};
-    std::array<std::string, 4> move_particles_; // move, double click, attack move, guard
-    float move_scale_{1.0F};
     std::map<sim::EntityId, particles::EffectHandle> energy_owner_effects_;
     std::map<std::uint64_t, sim::tactical::TypeId> spawned_projectile_types_;
-    std::map<sim::tactical::TypeId, std::string> weaken_particles_;
-    // Projectile_Combat_Mod_Effect by the projectile type key (its name CRC): the status particle attached to a recipient.
-    std::map<std::uint32_t, std::string> combat_mod_particles_;
-    std::map<std::pair<std::uint64_t, sim::EntityId>, particles::EffectHandle> weaken_effects_;
+    std::map<live::StatusParticle::Key, particles::EffectHandle> status_effects_;
     std::uint64_t energy_beams_drawn_{}, tractor_beams_drawn_{};
     // WLD-12: point-defence zaps still inside their beam frames, and one additive batch per beam texture.
     struct DefenceZap final {
@@ -456,22 +341,11 @@ private:
         double birth{};
         std::uint32_t source_bone{}, target_bone{};
     };
-    struct HealLightning {
-        Batch batch;
-        std::string texture;
-        float width_min{}, width_max{}, fade_min{}, fade_max{}, interval_min{}, interval_max{};
-        std::array<float, 3> displacement{};
-        particles::Color start{}, end{};
-        std::uint32_t detail{}, bolts{};
-    };
-    std::map<std::string, HealLightning> healing_lightning_;
     std::vector<HealBolt> healing_bolts_;
+    std::size_t healing_bolts_peak_{}; // the most live bolts at once, for the report
     std::uint64_t healing_pulses_{}, healing_particles_{}, healing_bolt_samples_{};
     double healing_presented_tick_{};
 
-    [[nodiscard]] const ParticleType* particle_type(const std::string& name);
-    [[nodiscard]] const assets::Texture* resolve_texture(std::string_view name);
-    [[nodiscard]] std::optional<assets::Texture> decode_particle_texture(const std::string& lowered_name) const;
     enum class SpawnState : std::uint8_t { spawned, skipped, refused, fatal };
     struct SpawnOutcome final {
         SpawnState state{SpawnState::skipped};
@@ -518,20 +392,12 @@ private:
         const sim::tactical::CombatEvent& event, std::optional<std::uint64_t> projectile);
 
     godot::Node3D* host_;
-    const vfs::Vfs* filesystem_;
-    presentation_constants::Lasers laser_scales_;
     float max_kite_width_{}, max_beam_width_{};
-    const data::Catalog* catalog_;
-    std::map<std::string, std::optional<assets::Texture>, std::less<>> textures_;
-    // Textures decoded ahead by decode_prewarm_textures and not yet asked for; resolve_texture moves them into textures_.
-    std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
     std::unique_ptr<GodotParticleBackend> backend_;
     std::unique_ptr<particles::EffectRegistry> registry_;
     // #638: the handles of one batched advance or present and their statistics, reused.
     std::vector<particles::EffectHandle> batch_handles_;
     std::vector<particles::EffectFrameStats> batch_stats_;
-    std::map<sim::tactical::TypeId, TypeLooks> types_;
-    std::map<std::string, ParticleType> particle_types_;
     std::vector<LiveEffect> effects_;
     BoneLookup contact_bones_;
     std::uint64_t contact_attached_{}, contact_missing_{}, contact_hidden_{}, contact_removed_{};
@@ -571,9 +437,29 @@ private:
     std::map<std::string, std::uint64_t> ability_shots_fired_;
     std::map<std::string, std::uint64_t> ability_shots_drawn_;
     std::map<std::string, std::uint64_t> reflected_shots_drawn_;
+    // One model projectile in flight this frame. The rows point into the two snapshots and projectile_visibility_ and
+    // are read within pose_projectile_models only.
+    struct ModelFlight final {
+        const sim::tactical::Projectile* current;
+        const sim::tactical::Projectile* before;
+        ProjectileVisibility* visibility;
+        std::optional<double> birth;
+    };
+    // What a late shot's slot last placed: a straight shot keeps its facing, so the next frame only moves it.
+    struct LatePlace final {
+        SpacePopulation::PlainModel model;
+        sim::math::Vec3 course{};   // the step the facing came from, when `straight`
+        bool straight{};
+        bool placed{};
+    };
     // #456 BP-62: one slot pool per model projectile type, its placed ships, and which pool and
     // slot each of those ships is; the projectiles drawn as models this frame.
-    struct ModelPool final {
+    struct ModelPool final : ModelPoolBase {
+        std::vector<ModelFlight> flights;
+        std::optional<SpacePopulation::PlainSurfaces> plain;  // of the type's model, read at the first demand
+        bool plain_read{};
+        std::vector<LatePlace> late;       // by slot, for a plain model
+        std::vector<std::optional<float>> opacities;  // by slot, as last named to posed_model_ships()
         live::ProjectileModelSlots slots{1};
         std::vector<std::size_t> ships;
         std::uint64_t unique_denied_flights{};
@@ -592,7 +478,19 @@ private:
         std::size_t index;
     };
     std::map<std::size_t, ModelSlot> model_ship_slot_;
-    std::map<std::uint64_t, double> model_births_;
+    // The late shots of this frame: rows of the two snapshots the frame holds, never of the owners' state (the particle
+    // lane may run while they are placed).
+    struct LateShot final {
+        const sim::tactical::Projectile* current;
+        const sim::tactical::Projectile* before;
+        ModelPool* pool;
+        std::size_t slot;
+    };
+    std::vector<LateShot> late_shots_;
+    double late_alpha_{};
+    const SpacePopulation* late_population_{};
+    std::uint64_t late_placed_{}, late_out_of_view_{};
+    live::FlightTable<double> model_births_;
     // Current poses only. Read by the particle workers (opacity) and the
     // owner (birth) until the next observation. Historical poses use bound_before.
     struct EmitterSample final {
@@ -602,6 +500,7 @@ private:
     };
     core::FlatIdMap<EmitterSample> model_emitter_samples_;
     std::vector<std::uint64_t> modelled_now_;  // ascending
+    live::SettledFlights settled_flights_;     // the last pass that found nothing but models
     std::vector<PosedModel> posed_ships_;
     std::uint64_t models_drawn_{};
     Batch kites_;
@@ -642,9 +541,8 @@ private:
     // BP-64: hit particle draws keyed by the hit's projectile ID, and by the event (no match).
     std::uint64_t hit_picks_by_projectile_{};
     std::uint64_t hit_picks_by_event_{};
-    // Shield hits by the rule that faced them (BP-17): the normal of the collision triangle met,
-    // back along the flight because the model has no SHIELD sub-object, or back along the flight
-    // because the line met none of the model's collision triangles. Of the casts that met one,
+    // Shield hits by what the flight met (BP-17, BP-19): a collision triangle of a model with a SHIELD
+    // sub-object, a model without that sub-object, or none of such a model's collision triangles. Of the casts that met one,
     // those that met it within the projectile's frame step and those that went on past it
     // (BP-19); and what the casts cost.
     std::uint64_t shield_on_mesh_{};
@@ -663,13 +561,10 @@ private:
         space::Vec3d direction{};
     };
     std::vector<ShieldSample> shield_samples_;
-    // Shielded unit type -> whether its model has a SHIELD sub-object, its collision triangles.
-    std::map<std::string, std::pair<bool, std::size_t>> shield_meshes_;
     std::vector<SpawnRow> spawn_log_;
     std::uint64_t effects_dropped_{};
     std::uint64_t max_live_effects_{};
     std::uint64_t move_feedback_at_release_{};
-    std::vector<std::string> unresolved_;
     std::string failure_;
     bool released_{};
 };

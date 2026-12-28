@@ -1,5 +1,6 @@
 #pragma once
 
+#include "battle_view_hints.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
 #include "eawr/presentation/ui/mp_roster.hpp"
@@ -10,6 +11,7 @@
 #include <godot_cpp/classes/input_event.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -67,6 +69,8 @@ public:
     void stop_story_movie();
     [[nodiscard]] bool command_bar_movie_playing() const;
     [[nodiscard]] bool battlecam_active() const;
+    // BVS-01: what a save keeps of this battle's screen: its camera and control groups.
+    [[nodiscard]] eawr::viewer::BattleSaveView save_view() const;
     [[nodiscard]] bool battlecam_preview() const;
     void write_command_bar_movie_report(std::ostream&) const;
     // The live battle's command bar, for a campaign parent's controls (HCB-15); null without one.
@@ -86,6 +90,9 @@ public:
     void update_retreat_cinematic(const sim::tactical::RetreatState& state, std::uint64_t tick);
     void end_retreat_cinematic();
     [[nodiscard]] bool retreat_cinematic_active() const noexcept;
+    // The retreat's playback runs: the shot plays, or a script ended it early (TSC-16) while the escape goes on. What the
+    // simulation is told follows this, so an ended shot does not shorten the retreat (FS-R05, FS-R06).
+    [[nodiscard]] bool retreat_playback_running() const noexcept;
     // SK-ARR-01..SK-ARR-14: the campaign parent plays the arrival cinematic (the attacker's fleet leaving hyperspace, or
     // the defender's view) through this battle's camera at the start of a campaign space battle.
     struct ArrivalRequest final {
@@ -125,6 +132,8 @@ public:
         // HCB-61: a campaign battle's Text_Tactical_Tech value, the highest displayed technology (adjustment included)
         // among the local player's allies, prepared by the campaign host. Absent: a skirmish, which hides the label.
         std::optional<std::int64_t> campaign_displayed_tech{};
+        // HCB-61: the campaign's local faction is the Consortium, which hides that label (presentation::ui::hides_technology).
+        bool campaign_hides_tech{};
         // #9404: a campaign battle (space or land) shows the Mission Objectives panel: whether it is a space battle and
         // whether the local player is the conflict's defender (the debug build's primary-objective rule). Absent: a
         // skirmish or a fixture, which has no sandbox objectives.
@@ -216,8 +225,8 @@ public:
         // `--eawr-live-session replay --eawr-live-replay <path>` does.
         std::filesystem::path replay_input;
         std::filesystem::path battle_save_input;
-        // Camera target x/y/z, zoom and yaw from optional presentation hints.
-        std::optional<std::array<float, 6>> battle_save_camera;
+        // BVS-01..BVS-04: a loaded battle's camera and control groups, from its save's optional presentation hints.
+        eawr::viewer::BattleSaveView battle_save_view{};
         std::function<std::string(const presentation::ui::SavedGameRequest&)> battle_load;
         bool battle_save_keep_inputs{};
         std::shared_ptr<SavedBattlePreparation> saved_preparation{}; // see live_session::Options::saved_preparation
@@ -291,6 +300,10 @@ public:
     // Quit Game was confirmed in a multiplayer battle's menu: after the results the host shows the
     // main menu instead of the screen the battle came from. Valid once process() has returned.
     [[nodiscard]] bool leave_to_menu() const noexcept;
+    // Makes the resolved XML objects this battle gave back after its load again, so the next battle's load finds them:
+    // for a worker, any time before or after this mode goes; ends early once the flag is set. Empty when it gave none back
+    // or loaded a catalog of its own.
+    [[nodiscard]] std::function<void(const std::atomic<bool>&)> resolved_xml_rebuild();
 
     // The demo attract (Options::attract): what the runner and its test read from the battle.
     struct AttractStatus final {
@@ -335,5 +348,10 @@ private:
     struct State;
     std::unique_ptr<State> state_;
 };
+
+// Makes a left battle's resolved XML objects again on a worker, for the next battle's load. Its end stops and joins it.
+struct XmlRebuild;
+// Before `left` goes: ends the rebuild that runs and starts the one for `left`, if it gave objects back.
+void start_xml_rebuild(std::shared_ptr<XmlRebuild>& running, MapMode& left);
 
 } // namespace eawr::presentation::godot_backend

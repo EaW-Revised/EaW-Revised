@@ -132,14 +132,25 @@ void fragment() {
     return texture;
 }
 
-[[nodiscard]] presentation::MaterialDescription batch_mesh_gloss(std::vector<presentation::MaterialBinding> bindings) {
+// The default rig gives an up-facing plate a light of about 1.8. The light and its product with the texel both hold at most 1
+// (MGL-02); above that a control with a scaled Diffuse would not be the fogged product. Half diffuse keeps the light below 1,
+// a quarter also the product with the alpha plate's bright red.
+constexpr float gloss_diffuse = 0.5F;
+constexpr float alpha_diffuse = 0.25F;
+
+[[nodiscard]] std::string uploaded_batch_mesh(const std::string_view adapter) {
+    return eawr::presentation::godot_backend::distance_fog_source::fogged(adapter).value_or(std::string());
+}
+
+[[nodiscard]] presentation::MaterialDescription batch_mesh_gloss(const float rgb_scale) {
     presentation::MaterialDescription material;
     material.route = presentation::MaterialRoute::legacy_effect;
     material.pass = presentation::RenderPass::opaque;
     material.program = "BatchMeshGloss.fx";
     material.technique = "sph_t1";
     material.pass_name = "sph_t1_p0";
-    material.bindings = std::move(bindings);
+    const float diffuse = gloss_diffuse * rgb_scale;
+    material.bindings = {{"Diffuse", eawr::assets::Vec4f{diffuse, diffuse, diffuse, 1.0F}}};
     return material;
 }
 
@@ -150,7 +161,8 @@ void fragment() {
     material.program = "BatchMeshAlpha.fx";
     material.technique = "sph_t1";
     material.pass_name = "sph_t1_p0";
-    material.bindings = {{"Diffuse", eawr::assets::Vec4f{rgb_scale, rgb_scale, rgb_scale, 0.6F}}};
+    const float diffuse = alpha_diffuse * rgb_scale;
+    material.bindings = {{"Diffuse", eawr::assets::Vec4f{diffuse, diffuse, diffuse, 0.6F}}};
     return material;
 }
 

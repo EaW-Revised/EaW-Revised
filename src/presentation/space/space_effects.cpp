@@ -2,6 +2,8 @@
 
 #include "space_internal.hpp"
 
+#include "eawr/assets/effect_name.hpp"
+
 #include "eawr/presentation/terrain/terrain.hpp"
 
 #include <algorithm>
@@ -110,8 +112,8 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
     }
     const assets::Mesh& mesh = model.meshes[mesh_index];
     const assets::Submesh& submesh = mesh.submeshes[submesh_index];
-    const bool planet = ieq(submesh.shader, "Planet.fx");
-    const bool nebula = ieq(submesh.shader, "Nebula.fx");
+    const bool planet = assets::same_effect(submesh.shader, "Planet.fx");
+    const bool nebula = assets::same_effect(submesh.shader, "Nebula.fx");
     if (!planet && !nebula) return plan;
     const bool galaxy_planet = planet && technique == "galaxy_scroll";
     plan.route_id = std::string(galaxy_planet ? galaxy_planet_route_id : planet ? planet_route_id : nebula_route_id);
@@ -178,15 +180,15 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
             return plan;
         }
         const std::string canonical_name(field->name);
-        // Both planet materials read the atmosphere rim inputs (GPR-01); only the galaxy one reads the cloud rate, and only the
-        // plain one the city colour (GPR-03).
+        // Both planet materials read the atmosphere rim inputs (GPR-01) and the cloud rate (GPR-05); only the plain one reads
+        // the city colour (GPR-03).
         // GPR-04: the plain planet's normal maps are optional, so they are listed apart and bound by the caller when they load.
         if (planet && !galaxy_planet && (ieq(field->name, "NormalTexture") || ieq(field->name, "CloudNormalTexture"))) {
             plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)), "consumed", "selected t0 pass"});
             plan.normal_maps.emplace_back(canonical_name, std::get<std::string>(parameter.value));
             continue;
         }
-        const bool used = field->used || (galaxy_planet && ieq(field->name, "CloudScrollRate"))
+        const bool used = field->used || (planet && ieq(field->name, "CloudScrollRate"))
             || (planet && !galaxy_planet && ieq(field->name, "CityColor"))
             || (planet && (ieq(field->name, "Atmosphere") || ieq(field->name, "AtmospherePower")));
         plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)),
@@ -324,6 +326,7 @@ uniform vec3 Specular;
 uniform vec4 Atmosphere;
 uniform float AtmospherePower;
 uniform vec3 CityColor;
+uniform float CloudScrollRate;
 uniform float eawr_effect_time;
 uniform vec4 eawr_effect_light_scale;
 uniform vec3 eawr_effect_light_direction;
@@ -336,6 +339,7 @@ varying vec3 eawr_tangent_light;
 varying vec3 eawr_tangent_half;
 varying float eawr_atmosphere_rim;
 varying float eawr_night;
+varying vec2 eawr_cloud_uv;
 void vertex() {
     mat3 model_basis = mat3(MODEL_MATRIX);
     vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -359,12 +363,13 @@ void vertex() {
     eawr_fill = Emissive + Diffuse * eawr_effect_ambient;
     eawr_atmosphere_rim = 2.0 * Atmosphere.a * pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower);
     eawr_night = clamp(-32.0 * dot(world_normal, toward_light), 0.0, 1.0);
+    eawr_cloud_uv = UV + vec2(eawr_effect_time * CloudScrollRate, 0.0);  // GPR-05: the clouds drift, the surface does not
 }
 void fragment() {
     vec4 base = texture(BaseTexture, UV);
-    vec4 cloud = texture(CloudTexture, UV);
+    vec4 cloud = texture(CloudTexture, eawr_cloud_uv);
     vec4 surface_map = texture(NormalTexture, UV);
-    vec3 cloud_map = texture(CloudNormalTexture, UV).rgb;
+    vec3 cloud_map = texture(CloudNormalTexture, eawr_cloud_uv).rgb;
     vec3 surface_normal = 2.0 * surface_map.rgb - 1.0;
     vec3 sun = eawr_effect_light_scale.rgb * eawr_effect_diffuse;
     float facing = clamp(dot(surface_normal, eawr_tangent_light), 0.0, 1.0);

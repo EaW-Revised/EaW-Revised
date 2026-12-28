@@ -337,7 +337,7 @@ void UiGalleryMode::State::build_hud_page(Node3D& parent) {
         if (auto* panel = hud->production()) {
             EawrProductionPanel::View view;
             view.tactical_population = "7/25";
-            view.tactical_tech = model::TacticalTechView{4, *faction, options.hud_readouts != "campaign", true};
+            view.tactical_tech = model::TacticalTechView{4, *faction == model::HudFaction::underworld, options.hud_readouts != "campaign", true};
             view.garrison_progress = model::hud_timer_progress(options.hud_readouts == "expired" ? 600 : 300, 600, 600);
             view.reinforcement_progress = model::hud_timer_progress(options.hud_readouts == "expired" ? 600 : 150, 600, 600);
             panel->show(view);

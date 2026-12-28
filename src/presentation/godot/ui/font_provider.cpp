@@ -183,21 +183,33 @@ RetailText FontProvider::retail_text(const model::ResolvedFont& resolved, const 
     return result;
 }
 
+PackedByteArray FontProvider::bold_file(const model::ResolvedFont& resolved) const {
+    const auto match = model::match_system_face(resolved.face, system_families_);
+    if (!match) return {};
+    const String path = OS::get_singleton()->get_system_font_path(String::utf8(match->family.c_str()), 700);
+    return path.is_empty() ? PackedByteArray() : FileAccess::get_file_as_bytes(path);
+}
+
+std::optional<model::DeviceSize> FontProvider::device_size(
+    const model::ResolvedFont& resolved, const int cell_height, const int average) const {
+    if (resolved.source == model::FaceSource::cache) {
+        const auto* cached = cache_.find(resolved.face);
+        return cached ? model::device_size(cached->bytes, cell_height, average) : std::nullopt;
+    }
+    if (resolved.source != model::FaceSource::system) return std::nullopt;
+    const PackedByteArray file = bold_file(resolved);
+    return model::device_size(std::as_bytes(std::span(file.ptr(), static_cast<std::size_t>(file.size()))), cell_height, average);
+}
+
 std::shared_ptr<const std::vector<std::uint8_t>> FontProvider::device_widths(const model::ResolvedFont& resolved,
                                                                          const int pixels) {
     if (resolved.source != model::FaceSource::system) return nullptr;
     const auto key = resolved.face + ":" + std::to_string(pixels);
     if (const auto found = device_widths_.find(key); found != device_widths_.end()) return found->second;
     std::shared_ptr<const std::vector<std::uint8_t>> result;
-    if (const auto match = model::match_system_face(resolved.face, system_families_)) {
-        const String path = OS::get_singleton()->get_system_font_path(String::utf8(match->family.c_str()), 700);
-        if (!path.is_empty()) {
-            const PackedByteArray file = FileAccess::get_file_as_bytes(path);
-            auto widths = model::device_widths(
-                std::as_bytes(std::span(file.ptr(), static_cast<std::size_t>(file.size()))), pixels);
-            if (!widths.empty()) result = std::make_shared<const std::vector<std::uint8_t>>(std::move(widths));
-        }
-    }
+    const PackedByteArray file = bold_file(resolved);
+    auto widths = model::device_widths(std::as_bytes(std::span(file.ptr(), static_cast<std::size_t>(file.size()))), pixels);
+    if (!widths.empty()) result = std::make_shared<const std::vector<std::uint8_t>>(std::move(widths));
     device_widths_.emplace(key, result);
     return result;
 }

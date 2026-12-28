@@ -16,13 +16,6 @@ namespace {
 // Compatibility fallback (rendering_device/fallback_to_opengl3, kept until
 // FP-5 decides it).
 
-// Godot's Compatibility renderer binds its own samplers at
-// GL_MAX_TEXTURE_IMAGE_UNITS - 2 down to - 11 (drivers/gles3/shaders/
-// scene.glsl) and a material's samplers from unit 0 upward. GL 3.3
-// guarantees 16 units, so five material samplers are the most that cannot
-// collide with an engine sampler or exceed the unit count on any conforming
-// driver. Forward+ alone would admit more.
-constexpr std::size_t portable_material_samplers = 5;
 // Every non-sampler material uniform is packed into one std140 block
 // (MaterialUniforms). Vulkan guarantees maxUniformBufferRange >= 16384 and
 // GL 3.3 GL_MAX_UNIFORM_BLOCK_SIZE >= 16384.
@@ -199,7 +192,7 @@ struct UniformDeclaration final {
         if (uniform.name == GodotFogBackend::texture_parameter) continue;
         if (legacy_route && uniform.name == "BaseTexture") continue;
         // The renderer binds the scene's sky cube itself (apply_sky_cube_params); no material binding names it.
-        if (legacy_route && uniform.name == "eawr_sky_cube") continue;
+        if (uniform.name == "eawr_sky_cube") continue;
         // A sampler of a family with a retail rule for an unset texture reads the rule's texel (bound in configure_material).
         if (legacy_route && legacy::unbound_sampler(source, uniform.name) != legacy::UnboundSampler::refused
             && legacy::bindings::count(source, uniform.name) == 0) continue;

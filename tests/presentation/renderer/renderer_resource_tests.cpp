@@ -3,14 +3,21 @@
 #include "upload_identity_pool.hpp"
 #include "lighting_propagation.hpp"
 #include "gpu_memory_ledger.hpp"
+#include "block_layers.hpp"
+#include "eawr/assets/texture_chain.hpp"
 #include "texture_budget.hpp"
+#include "texture_stream.hpp"
+#include "particle_prewarm.hpp"
 #include "device_memory_probe.hpp"
 #include "resource_residency.hpp"
 #include "mesh_rest_pose.hpp"
+#include <algorithm>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 
@@ -305,6 +312,16 @@ void upload_identity_contracts() {
     material.bindings.push_back({"eawr_scale", 0.5F});
     const auto base = upload_identity(model, texture, material);
     check(upload_identity(model, texture, material) == base, "equal uploads must share one identity");
+    {
+        auto shared = material;
+        shared.shared_program = std::make_shared<const std::string>(shared.program);
+        check(!presentation::validate_material(shared), "a second source cannot override a selector");
+        shared.program.clear();
+        check(presentation::validate_material(shared) && upload_identity(model, texture, shared) == base,
+            "shared and plain spatial sources validate and hash identically");
+        shared.shared_program = std::make_shared<const std::string>(material.program + " ");
+        check(upload_identity(model, texture, shared) != base, "changed shared source bytes still change upload identity");
+    }
 
     assets::Model relocated = model;
     relocated.source.logical_path = "data/art/models/other_layer.alo";
@@ -352,6 +369,9 @@ void upload_identity_contracts() {
     presentation::MaterialDescription repassed = material;
     repassed.pass = presentation::RenderPass::transparent;
     differs(model, texture, repassed, "a changed render pass must be a different asset");
+    presentation::MaterialDescription solid = material;
+    solid.keeps_strength = true;
+    differs(model, texture, solid, "a surface that keeps its strength in a fade must be a different asset");
     presentation::MaterialDescription rebound = material;
     rebound.bindings[0].value = 0.75F;
     differs(model, texture, rebound, "a changed binding value must be a different asset");
@@ -555,6 +575,7 @@ void upload_identity_job_failure_contracts() {
     using presentation::godot_backend::detail::UploadIdentityPool;
     UploadIdentityPool pool(1, 4096, 8);
     auto shared = std::make_shared<int>(5);
+    const std::weak_ptr<int> captured = shared;
     auto failing = pool.submit_job([held = shared]() -> UploadIdentity { throw std::runtime_error("identity job failed"); }, 512U);
     shared.reset();
     bool thrown = false;
@@ -564,6 +585,7 @@ void upload_identity_job_failure_contracts() {
         thrown = std::string_view(error.what()) == "identity job failed";
     }
     check(thrown, "a failing identity job delivers its exception through the future, it does not end the worker");
+    check(captured.expired(), "a failed job drops what it captured before its exception is observable");
     const auto after = pool.stats();
     check(after.pending == 0 && after.input_capacity == 0, "a failed job releases its admission size and its queue slot");
     UploadIdentity expected{};
@@ -572,6 +594,13 @@ void upload_identity_job_failure_contracts() {
     check(later.get() == expected, "the pool keeps serving after a job failed");
     auto bytes = pool.submit(std::vector<std::uint8_t>{1, 2, 3});
     check(bytes.get() == core::sha256(std::vector<std::uint8_t>{1, 2, 3}), "the byte path is unchanged");
+    bool refused = false;
+    try {
+        static_cast<void>(pool.submit(std::shared_ptr<const presentation::godot_backend::detail::UploadIdentityInputs>{}));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused && pool.stats().pending == 0, "missing identity inputs are refused at the submit, before a job is queued");
 }
 
 void lighting_propagation_contracts() {
@@ -812,9 +841,90 @@ void gpu_memory_ledger_contracts() {
     rgb.mips[0].bytes.assign(48, std::byte{1});
     check(detail::texture_item(rgb).bytes == 64 && !detail::texture_item(rgb).compressed,
         "three-channel textures are padded to four channels on the GPU");
-    const std::array<assets::Texture, 2> layers{texture, other};
-    check(detail::texture_array_item(layers, 16).bytes == 2U * (16U * 16U * 4U * 4U / 3U),
+    const std::array<std::uint64_t, 2> layers{detail::texture_item(texture).key, detail::texture_item(other).key};
+    const auto unpacked = detail::texture_array_item(layers, 16, false), packed = detail::texture_array_item(layers, 16, true);
+    check(unpacked.bytes == 2U * (16U * 16U * 4U * 4U / 3U) && !unpacked.compressed,
         "texture array layers are RGBA8 at the array edge with a full mip chain");
+    check(packed.bytes == 2U * (16U + 4U + 1U + 1U + 1U) * 16U && packed.compressed && packed.key != unpacked.key,
+        "compressed layers are counted in whole blocks and are another texture");
+}
+
+void block_layer_contracts() {
+    using namespace eawr;
+    namespace detail = eawr::presentation::godot_backend::detail;
+    using detail::BlockFit;
+    // A smooth picture whose colours lie on one line, as a compressed block stores them.
+    const auto picture = [](const std::uint32_t edge) {
+        std::vector<std::uint8_t> rgba;
+        for (std::uint32_t y = 0; y < edge; ++y) for (std::uint32_t x = 0; x < edge; ++x)
+            for (const std::uint32_t value : {64U + (x + y) * 64U / edge, 32U + (x + y) * 64U / edge, 230U, 255U}) rgba.push_back(static_cast<std::uint8_t>(value));
+        return rgba;
+    };
+    const auto file = [&](const std::uint32_t edge, const std::size_t levels, const assets::PixelFormat format) {
+        assets::Texture texture;
+        texture.width = texture.height = edge;
+        texture.format = format;
+        auto rgba = picture(edge);
+        for (std::uint32_t size = edge; texture.mips.size() < levels; size /= 2U) {
+            assets::MipLevel level;
+            level.width = level.height = size;
+            level.row_pitch = (size + 3U) / 4U * (format == assets::PixelFormat::bc1 ? 8U : 16U);
+            level.bytes = assets::encode_blocks(format, rgba, size, size);
+            texture.mips.push_back(std::move(level));
+            if (size == 1U) break;
+            rgba = assets::box_halve_rgba(rgba, size, size);
+        }
+        return texture;
+    };
+    constexpr auto bc1 = assets::PixelFormat::bc1, bc3 = assets::PixelFormat::bc3;
+    const std::size_t bytes = 16U * (64U + 16U + 4U + 1U + 1U + 1U); // the blocks of 32, 16, 8, 4, 2 and 1 texels
+    const auto whole = file(64, 7, bc3), single = file(64, 1, bc3), exact = file(32, 1, bc3);
+    check(detail::block_fit(whole, 32) == BlockFit::ready && detail::block_fit(whole, 64) == BlockFit::ready
+            && detail::block_fit(single, 32) == BlockFit::made && detail::block_fit(exact, 32) == BlockFit::made
+            && detail::block_fit(file(64, 7, bc1), 32) == BlockFit::made && detail::block_fit(file(64, 3, bc3), 32) == BlockFit::made,
+        "a file with all its levels is copied, one of another block format or without levels is compressed again");
+    auto torn = whole;
+    torn.mips[2].bytes.pop_back();
+    auto plain = whole;
+    plain.format = assets::PixelFormat::rgba8;
+    check(detail::block_fit(file(16, 5, bc3), 32) == BlockFit::redone && detail::block_fit(torn, 32) == BlockFit::redone
+            && detail::block_fit(plain, 32) == BlockFit::redone && detail::block_chain(plain, 32).empty(),
+        "a smaller, a damaged and an uncompressed file go the unpacked way first");
+    const auto copied = detail::block_chain(whole, 32);
+    std::vector<std::byte> stored;
+    for (std::size_t level = 1; level < whole.mips.size(); ++level)
+        stored.insert(stored.end(), whole.mips[level].bytes.begin(), whole.mips[level].bytes.end());
+    check(copied.size() == bytes && copied == stored, "the levels of the file reach the card byte for byte");
+    const std::array<std::uint64_t, 1> one{1};
+    check(detail::texture_array_item(one, 32, true).bytes == copied.size(), "the ledger counts what a compressed layer holds");
+    const auto kept = detail::block_chain(exact, 32);
+    check(kept.size() == bytes && std::equal(exact.mips[0].bytes.begin(), exact.mips[0].bytes.end(), kept.begin()),
+        "the largest level of a file of the right size is not compressed a second time");
+    for (const auto& made : {detail::block_chain(single, 32), detail::block_chain(file(128, 1, bc3), 32), detail::block_chain(file(64, 7, bc1), 32)}) {
+        check(made.size() == bytes, "a chain that is made has every level");
+        if (made.size() != bytes) continue;
+        auto wanted = picture(64);
+        wanted = assets::box_halve_rgba(wanted, 64, 64);
+        std::size_t at{};
+        bool close = true;
+        for (std::uint32_t size = 32; size >= 4; size /= 2U) {
+            const std::size_t length = static_cast<std::size_t>(size / 4U) * (size / 4U) * 16U;
+            const auto seen = assets::decode_blocks(bc3, std::span(made).subspan(at, length), size, size);
+            // A block of a smaller level spans more of the gradient with its four colours.
+            const int allowed = 6 + static_cast<int>(64U / size);
+            close &= seen.size() == wanted.size();
+            for (std::size_t texel = 0; close && texel < seen.size(); ++texel)
+                close = std::abs(static_cast<int>(seen[texel]) - static_cast<int>(wanted[texel])) <= allowed;
+            at += length;
+            wanted = assets::box_halve_rgba(wanted, size, size);
+        }
+        check(close, "every made level shows the average of the picture");
+    }
+    using Fits = std::vector<BlockFit>;
+    check(detail::blocks_pay(Fits(17, BlockFit::ready)) && detail::blocks_pay(Fits{BlockFit::ready, BlockFit::made})
+            && !detail::blocks_pay(Fits(3, BlockFit::made)) && !detail::blocks_pay(Fits(3, BlockFit::redone))
+            && !detail::blocks_pay(Fits{BlockFit::ready, BlockFit::redone}) && detail::blocks_pay(Fits{}),
+        "a set stays unpacked when compressing it would load slower");
 }
 
 namespace {
@@ -878,6 +988,115 @@ void device_memory_route_contracts() {
 void texture_budget_contracts() {
     using namespace eawr;
     namespace detail = presentation::godot_backend::detail;
+    {
+        constexpr std::uint64_t mib = 1024U * 1024U;
+        detail::TextureBudget budget;
+        budget.set_override(100 * mib);
+        const auto limit = budget.state().texture_budget;
+        budget.add(limit - 2 * mib);
+        detail::ParticleWarmBudget explosions, proxies(512, 96 * mib);
+        const detail::ParticleWarmPolicy fire{"fire", "bump", "program", 1};
+        const std::array charges{detail::ParticleWarmBudget::TextureCharge{"fire", 4 * mib},
+            detail::ParticleWarmBudget::TextureCharge{"bump", mib}};
+        const auto fits = [&](std::uint64_t bytes) { return budget.fits_optional(bytes, 0, 1); };
+        check(explosions.admits(fire, charges) && proxies.admits(fire, charges)
+            && !explosions.admits(fire, charges, fits) && !proxies.admits(fire, charges, fits),
+            "two MiB free on the card refuses a five MiB effect despite both backend allowances");
+        budget.remove(4 * mib, 1);
+        check(explosions.admits(fire, charges, fits), "optional textures fit after space becomes available");
+        unsigned colour_refs = 1, normal_refs = 2; // another draw shares the normal
+        detail::ParticleTextureHolds holds(budget, [&](const std::string& name) {
+            if (name == "fire" && !--colour_refs) budget.remove(4 * mib, 2);
+            if (name == "bump" && !--normal_refs) budget.remove(mib, 2);
+        });
+        budget.add(5 * mib);
+        explosions.commit(fire, charges);
+        holds.hold("fire", "bump");
+        budget.add(4 * mib); // newly visible surface
+        detail::TextureDropProgress progress;
+        progress.at_upload(budget, 2, [](std::size_t) { return true; });
+        check(holds.evicted() && colour_refs == 0 && normal_refs == 1 && budget.drop() == 0
+            && budget.state().resident_bytes == limit - mib,
+            "a late visible arrival sheds only optional particle references before lowering mip detail");
+        holds.clear();
+        check(normal_refs == 1, "teardown does not release a shared texture twice after pressure");
+    }
+    {
+        using Stream = detail::TextureStream<unsigned*, std::function<std::optional<unsigned*>()>>;
+        detail::TextureBudget budget;
+        budget.set_override(1000);
+        budget.add(830); // 70 bytes left in the usable share
+        unsigned freed{};
+        Stream stream(1);
+        const auto size = [](unsigned* const&) { return std::uint64_t{40}; };
+        const auto release = [](unsigned* const& counter) { ++*counter; };
+        const auto frame = [] { return std::uint64_t{1}; };
+        const auto warm = [&](Stream::Batch batch) {
+            return stream.prewarm(std::move(batch), budget, 830, 1, size, release, frame);
+        };
+        const Stream::Candidate shared{40, [&] { return &freed; }, {1, 2}};
+        const Stream::Key first{1, 1}, second{2, 2};
+        check(!warm({{first, shared}, {second, shared}}) && !stream.warming(),
+            "two alternates fitting individually but exceeding the remaining budget queue nothing");
+        check(warm({{first, shared}}) && budget.fits_optional(30, 0, 1) && !budget.fits_optional(31, 0, 1),
+            "two wrecks sharing a texture reserve its cost once before installation");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stream.finished() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        check(stream.finished() == 1 && stream.find(first) == Stream::Found::absent,
+            "a finished speculative result stays reclaimable until requested by a draw");
+        budget.measure(870, 1);
+        check(budget.state().other_bytes == 0, "a ready result is not charged twice from the device counter");
+        detail::TextureWaiters waiters;
+        waiters.add(first);
+        waiters.add(first);
+        check(!waiters.last(first) && stream.warming(), "one pending wreck still owns the shared result");
+        if (waiters.last(first)) {
+            if (const auto unused = stream.discard(first)) release(*unused);
+        }
+        check(freed == 1 && !stream.warming() && budget.fits_optional(70, 0, 1) && stream.stop().empty(),
+            "evicting the last pending wreck frees its result and reservation before shutdown");
+        enum class Outcome { abandoned, taken, failed };
+        for (const auto outcome : {Outcome::abandoned, Outcome::taken, Outcome::failed}) {
+            std::atomic<bool> started{}, proceed{};
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            Stream running(1);
+            const auto job = [&]() -> std::optional<unsigned*> {
+                started = true;
+                while (!proceed && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+                if (outcome == Outcome::failed) return {};
+                return &freed;
+            };
+            const bool admitted = running.prewarm({{first, {40, job, {1}}}}, budget, 830, 1, size, release, frame);
+            while (admitted && !started && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            check(started && !running.discard(first) && !budget.fits_optional(31, 0, 1),
+                "discard returns without waiting and the running job retains its charge");
+            if (outcome == Outcome::taken) running.request(first, [] { return std::nullopt; }, true);
+            proceed = true;
+            while (!running.finished() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            if (outcome == Outcome::taken) {
+                check(running.take(first, [] { return std::nullopt; }) == &freed && running.take_unwanted().empty(),
+                    "a new visible request takes over the running texture and its charge");
+            } else {
+                const auto unused = running.take_unwanted();
+                check(unused.size() == (outcome == Outcome::failed ? 0U : 1U) && running.take_unwanted().empty(),
+                    "a late abandoned result is returned exactly once and a failed read returns none");
+            }
+            check(running.stop().empty() && budget.fits_optional(70, 0, 1),
+                "the taken, abandoned or failed result leaves no charge for the next batch");
+        }
+        Stream queued(0);
+        const auto enqueue = [&] {
+            return queued.prewarm({{first, shared}}, budget, 830, 1, size, release, frame);
+        };
+        check(enqueue() && queued.demand(2) && queued.take(first, [] { return std::nullopt; }) == &freed
+            && budget.fits_optional(70, 0, 1), "demand takes the job and retires the reservation");
+        check(enqueue(), "a second speculative job fits before a visible arrival");
+        budget.add(50);
+        detail::TextureDropProgress progress;
+        progress.at_upload(budget, 1, [](std::size_t) { return true; });
+        check(!queued.warming() && budget.drop() == 0 && freed == 1 && !enqueue(),
+            "late visible texture cancels queued work without creating a texture or lowering detail");
+    }
     {
         detail::DeviceMemoryProbe probe;
         detail::TextureBudget budget;
@@ -1120,7 +1339,7 @@ void texture_budget_contracts() {
     check(pool.calls == 1 && static_cast<std::size_t>(std::ranges::count(pool.dropped, Budget::max_drop)) == Budget::rebuilds_per_frame
             && progress.behind(Budget::max_drop),
         "a drop raised elsewhere reaches the renderer's textures a few per frame");
-    progress.at_upload(shared, pool);
+    progress.at_upload(shared, 1, pool);
     check(pool.at(Budget::max_drop) && !progress.behind(Budget::max_drop),
         "an upload at the deepest drop finishes an unfinished in-frame rebuild before marking it reached");
     const std::size_t calls = pool.calls;
@@ -1145,9 +1364,30 @@ void texture_budget_contracts() {
     loading.add(2000);
     FakePool loaded{.budget = loading};
     detail::TextureDropProgress fresh;
-    fresh.at_upload(loading, loaded);
+    fresh.at_upload(loading, 1, loaded);
     check(loaded.at(Budget::max_drop) && !fresh.behind(Budget::max_drop) && loading.state().over_budget == 1,
         "an upload over budget rises to the deepest drop with every texture rebuilt");
+
+    // One renderer waits to take resources off the card: no renderer lowers the detail meanwhile.
+    Budget waiting;
+    waiting.set_device(1000, "test device");
+    waiting.add(2000);
+    FakePool battle{.budget = waiting}, compass{.budget = waiting};
+    detail::TextureDropProgress battle_progress, compass_progress;
+    waiting.hold(10);
+    check(!battle_progress.at_frame(waiting, 11, in_use, battle) && !compass_progress.at_frame(waiting, 11, in_use, compass)
+            && waiting.drop() == 0 && battle.calls + compass.calls == 0,
+        "while a renderer waits for snapshots no renderer raises the drop");
+    compass_progress.at_upload(waiting, 11, compass);
+    check(waiting.drop() == 0 && compass.calls == 0, "nor does an upload");
+    waiting.remove(1950, 11);
+    check(!compass_progress.at_frame(waiting, 10 + Budget::measure_frames, [] { return std::uint64_t{50}; }, compass)
+            && waiting.drop() == 0 && compass.calls == 0,
+        "the room those resources gave keeps the detail");
+    waiting.add(1950);
+    waiting.hold(50);
+    static_cast<void>(compass_progress.at_frame(waiting, 50 + Budget::measure_frames, in_use, compass));
+    check(waiting.drop() == 1 && compass.calls == 1, "a renderer that no longer waits holds nothing back");
 
     // The counter is read once per measure_frames frames for the whole process.
     Budget cadence;

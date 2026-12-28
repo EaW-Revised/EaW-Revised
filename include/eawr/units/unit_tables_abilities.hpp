@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eawr::units {
@@ -46,6 +47,10 @@ struct Ability final {
     // WFP-02 (#10210): FOW_REVEAL_PING only: the named type is a game object (not a Projectile class); it is loaded as a unit
     // type and created as an owned object at the ping point.
     bool spawned_game_object{};
+    std::optional<sim::tactical::LandPayloadProfile> land_payload{};
+    std::vector<std::string> drop_attachments{};
+    // WLAB-66: where a thrown bomb leaves the hand, in the unit's frame: the spawn bone at the toss clip's spawn frame.
+    std::optional<Vec3> throw_point{};
     std::optional<Fixed> bomb_countdown_seconds, target_position_z_offset;
     std::string replenish_particle;
     // WHE-78: presentation only; not part of the simulation content identity.
@@ -61,10 +66,16 @@ struct Ability final {
     bool stop_when_activated{true}; // WSD-02: self-destruct's authored stop and lock
     std::optional<Fixed> targeting_max_attack_distance; // WRA-03: active targeting reach
     std::optional<Fixed> damage_percent_when_activated; // WLAB-15: STIM_PACK's self-damage, a share of the maximum health
+    std::string armor_type; // AB-73, WLAB-82: Armor_Type as authored; empty when absent
     bool market_purchase_required{}; // WGEP-145
     std::optional<sim::tactical::ShieldFlareProfile> shield_flare{};
     bool operator==(const Ability&) const = default;
 };
+
+// AB-73, WLAB-82: the armor type an ability puts in place of the unit's own; empty for none or Armor_Default.
+[[nodiscard]] inline std::string_view ability_armor_name(const Ability& ability) noexcept {
+    return ability.armor_type == "Armor_Default" ? std::string_view{} : std::string_view{ability.armor_type};
+}
 
 // WAB-70/71: a nested Buzz_Droids_Ability as authored (the droid object it creates at a point,
 // that object's arming delay, chase and damage radii and per-second damage).

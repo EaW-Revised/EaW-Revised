@@ -507,6 +507,72 @@ void test_battle_cheat_shape_and_replay() {
         "opcode 57 round-trips through the replay writer and parser");
 }
 
+// #9058: with host cheats on, two players can spawn at the same tick and the same sequence, because sequences count per player.
+// Both creations have to be made, on any number of workers, and the journal has to play back the same.
+void test_two_players_spawn_at_the_same_sequence() {
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto fixture = battle(true);
+        if (!fixture) return;
+        auto& game = *fixture;
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto ships = game.session.units().size();
+        std::vector<std::uint64_t> identities;
+        for (const tactical::PlayerId player : {1U, 2U}) {
+            auto facts = game.facts();
+            facts.me = player;
+            facts.multiplayer = true;
+            facts.local_permitted = true;
+            const auto result = console::execute_battle_line("spawn CORVETTE 2 me 900 900", facts);
+            expect(result.commands.size() == 2 && result.commands.front().key.sequence == 0, "both players spawn from sequence 0");
+            for (const auto& command : result.commands) {
+                expect(static_cast<bool>(game.session.submit(command)), "a player's spawn submits");
+                identities.push_back(std::get<tactical::ScriptCreateObjectPayload>(command.payload).identity);
+            }
+        }
+        expect(std::all_of(identities.begin(), identities.end(), [](const auto id) { return console::is_console_spawn_identity(id); }),
+            "every player's reference is marked as the console's");
+        const auto play = [&](tactical::TacticalSession& session) {
+            std::vector<std::string> hashes;
+            for (int tick = 0; tick < 3; ++tick) {
+                auto stepped = session.step(executor);
+                if (!stepped) { hashes.push_back("error:" + stepped.error().message); break; }
+                hashes.push_back(stepped.value().state_sha256);
+            }
+            return hashes;
+        };
+        const auto hashes = play(game.session);
+        const auto units = game.session.units();
+        expect(units.size() == ships + 4 && std::count_if(units.begin(), units.end(), [](const auto& unit) { return unit.owner == 2; }) == 3,
+            "both players' spawns are made: " + std::to_string(units.size() - ships) + " of 4");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same battle");
+        const auto bytes = tactical::write_replay(game.session.record());
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : tactical::parse_replay({});
+        expect(static_cast<bool>(parsed), "the recording parses");
+        if (!parsed) return;
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value(), {}, durability(), content_motion(), std::nullopt, {}, {}, {},
+            economy_rules(true));
+        expect(replayed && play(replayed.value()) == hashes, "live == replay");
+    }
+
+    // Two controllers of one shared side have the same player number: their seats tell them apart.
+    auto fixture = battle(true);
+    if (!fixture) return;
+    const auto identity = [&](const std::uint32_t seat, const bool multiplayer) {
+        Counter counter;
+        auto facts = fixture->facts();
+        facts.sequences = &counter;
+        facts.seat = seat;
+        facts.multiplayer = multiplayer;
+        facts.local_permitted = true;
+        const auto result = console::execute_battle_line("spawn CORVETTE 1 me 900 900", facts);
+        return result.commands.size() == 1 ? std::get<tactical::ScriptCreateObjectPayload>(result.commands.front().payload).identity : 0U;
+    };
+    expect(identity(3, true) != identity(4, true) && identity(3, true) != 0, "two seats of one side have separate references");
+    expect(identity(0, false) == tactical::console_spawn_reference(0), "a battle with one console keeps its references");
+}
+
 } // namespace
 
 int main() {
@@ -518,5 +584,6 @@ int main() {
     test_switches_flip_in_the_session();
     test_switches_in_combat();
     test_battle_cheat_shape_and_replay();
+    test_two_players_spawn_at_the_same_sequence();
     return ability_tests::local_checker.finish();
 }

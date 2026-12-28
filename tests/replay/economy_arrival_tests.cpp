@@ -70,9 +70,11 @@ static void reinforced_carrier_contract(const bool hero) {
             for (const auto& squadron : world.squadrons()) {
                 const auto state = world.squadron_state(squadron.container);
                 if (!state || (state->spawner != 3 && state->spawner != carrier)) continue;
+                const auto* container = instance(*world.snapshot(), squadron.container);
+                expect(container == nullptr || container->launched_by == state->spawner,
+                    "#10110: the snapshot names the carrier that launched the squadron, from the launch tick on");
                 if (!seen_containers.insert(squadron.container).second) continue;
                 auto& seen = counts[state->spawner];
-                const auto* container = instance(*world.snapshot(), squadron.container);
                 expect(container != nullptr, "launched squadron has its container");
                 if (container == nullptr) return;
                 ++seen[state->squadron_type];
@@ -146,6 +148,24 @@ void test_arrival_table() {
             && tactical::population_count(tactical::population_share_scale + 1) == 2,
         "PU-21: a fraction rounds up");
     expect(3 * tactical::population_share(1, 3) == tactical::population_share_scale, "PU-21: three craft share one exactly");
+    // #753: a squadron too large for exact shares still counts its own value, and a partial one its rounded-up fraction.
+    for (const std::uint32_t members : {17U, 19U, 34U, 186U, 1000U}) for (const std::uint32_t value : {1U, 2U, 5U}) {
+        const auto share = tactical::population_share(value, members);
+        bool exact = true;
+        for (std::uint32_t left = 0; left <= members; ++left)
+            exact = exact && tactical::population_count(left * share) == (left * value + members - 1) / members;
+        expect(exact, "WPR-41: every surviving part of a large squadron counts its exact fraction, rounded up");
+        expect(tactical::population_count(members * share, units(1)) == value
+                && tactical::population_count(3 * tactical::population_share_scale + members * share) == value + 3,
+            "WPR-41: a whole large squadron counts whole under any allowance and beside other units");
+    }
+    // WR-04: only a fraction strictly above the authored allowance rounds up.
+    const auto half = Fixed::from_raw(Fixed::scale / 2);
+    expect(tactical::population_count(tactical::population_share(1, 2), half) == 0
+            && tactical::population_count(tactical::population_share(1, 2) + 1, half) == 1
+            && tactical::population_count(tactical::population_share_scale + 2 * tactical::population_share(1, 3), half) == 2
+            && tactical::population_count(tactical::population_share_scale + tactical::population_share(1, 3), half) == 1,
+        "WR-04: a fraction at the allowance stays down, one above it rounds up");
 }
 void hero_deployment() {
     // WHE-06/07: both containment branches, parent validation and team-member setup.
@@ -980,6 +1000,151 @@ void test_arrival_widens_drop_area() {
     expect(lone->arrivals().empty() && lone->fog_cells()->revealed(0, chained_point), "WR-49/40: the circle follows the landed ship");
 }
 
+// TL-29: Lua Enable_Behavior(24, state) switches one object's reveal service through a counter (V-24: a service that is off
+// keeps the circle it holds and marks no other).
+void test_script_reveal_switch() {
+    constexpr sim::EntityId scout = 3;
+    auto initial = setup();
+    initial.units.push_back({scout, ship_type, human, at(0, 0), math::identity_quat(), {}});
+    const std::vector<tactical::SensorProfile> reveal{{ship_type, units(1100)}, {station_type, units(500)}};
+    const tactical::FogRules fog{units(-6500), units(6500), units(100), 130, 130, 16, 21};
+    const auto old_place = at(0, 0), new_place = at(0, 4000);
+    constexpr std::uint64_t faded = 420; // a released cell regrows within 13 services of 16 ticks
+    const auto make = [&](const std::vector<tactical::SensorProfile>& table) -> std::optional<tactical::TacticalSession> {
+        auto created = tactical::TacticalSession::create(initial, table, {}, motion(), fog, {}, {}, {}, rules());
+        expect(static_cast<bool>(created), "TL-29: create the reveal-switch fixture");
+        if (!created) return std::nullopt;
+        return std::move(created).value();
+    };
+    const auto turn = [&](const std::uint64_t tick, const std::uint64_t sequence, const bool on,
+                          const std::optional<sim::EntityId> unit = std::nullopt) {
+        return tactical::PlayerCommand{{tick, human, sequence}, {unit.value_or(scout)},
+            tactical::ScriptEnableBehaviorPayload{tactical::script_behavior_reveal, on}};
+    };
+    const auto jump = [&](const std::uint64_t tick, const std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, human, sequence}, {scout}, tactical::ScriptTeleportPositionPayload{new_place}};
+    };
+    const auto run = [&](const std::vector<tactical::PlayerCommand>& commands, const std::uint64_t until,
+                         const std::vector<tactical::SensorProfile>& table) {
+        auto world = make(table);
+        if (!world) return world;
+        for (const auto& command : commands) expect(static_cast<bool>(world->submit(command)), "TL-29: the command submits");
+        step_to(*world, until);
+        return world;
+    };
+    const auto sees = [](const tactical::TacticalSession& world, const std::size_t player, const math::Vec3& point) {
+        return world.fog_cells()->revealed(player, point);
+    };
+
+    const auto control = run({jump(3, 0)}, faded, reveal);
+    const auto off = run({turn(2, 0, false), jump(3, 1)}, faded, reveal);
+    if (!control || !off) return;
+    expect(!sees(*control, 0, old_place) && sees(*control, 0, new_place), "TL-29 fixture: an unswitched ship takes its circle along");
+    expect(sees(*off, 0, old_place) && !sees(*off, 0, new_place), "TL-29: a switched-off reveal keeps its circle and marks no other");
+    expect(!instance(*off->snapshot(), scout)->reveal_range && instance(*control->snapshot(), scout)->reveal_range == units(1100),
+        "TL-29: the snapshot shows no sensor while the service is off");
+    expect(off->canonical_state_bytes() != control->canonical_state_bytes(), "TL-29: the counter is part of the canonical state");
+
+    const auto nested = run({turn(2, 0, false), turn(2, 1, false), jump(3, 2), turn(10, 3, true)}, faded, reveal);
+    expect(nested && sees(*nested, 0, old_place) && !sees(*nested, 0, new_place), "TL-29: two switches off need two on");
+    const auto back = run({turn(2, 0, false), turn(2, 1, false), jump(3, 2), turn(10, 3, true), turn(11, 4, true)}, faded, reveal);
+    expect(back && !sees(*back, 0, old_place) && sees(*back, 0, new_place), "TL-29: the second on marks from where the ship is");
+    const auto floored = run({turn(1, 0, true), turn(1, 1, true), turn(2, 2, false), jump(3, 3)}, faded, reveal);
+    expect(floored && sees(*floored, 0, old_place) && !sees(*floored, 0, new_place), "TL-29: an on at zero banks nothing");
+    const auto idle = run({turn(1, 0, true)}, 20, reveal), untouched = run({}, 20, reveal);
+    expect(idle && untouched && idle->canonical_state_bytes() == untouched->canonical_state_bytes(),
+        "TL-29: an on at zero changes nothing, state bytes included");
+    const std::vector<tactical::SensorProfile> without{{station_type, units(500)}};
+    const auto lacking = run({turn(1, 0, false)}, 20, without), plain = run({}, 20, without);
+    expect(lacking && plain && lacking->canonical_state_bytes() == plain->canonical_state_bytes(),
+        "TL-29: an object without the behaviour is left alone");
+
+    // V-23: a new owner's allies get the circle at once and the former ones lose it, switched off or not.
+    const auto traded = run({turn(2, 0, false), {{3, human, 1}, {scout}, tactical::ScriptChangeOwnerPayload{ai}}}, faded, reveal);
+    expect(traded && !sees(*traded, 0, old_place) && sees(*traded, 1, old_place), "TL-29: a new owner takes over the circle of a switched-off reveal");
+
+    // WR-39: an arrival holds one disable of its own until frame 120; the script's switches count with it.
+    const auto arrive = [&](const std::vector<std::pair<std::uint64_t, bool>>& switches) {
+        auto world = make(reveal);
+        if (!world) return std::pair{std::move(world), sim::EntityId{}};
+        expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, ship_type))), "TL-29: buy the arriving ship");
+        step_to(*world, 451);
+        const auto id = world->next_entity_id();
+        expect(static_cast<bool>(world->submit(reinforce(451, human, 1, ship_type, at(-2600, 0)))), "TL-29: call it in");
+        std::uint64_t sequence = 2;
+        for (const auto& [tick, on] : switches) {
+            step_to(*world, tick);
+            expect(static_cast<bool>(world->submit(turn(tick, sequence++, on, id))), "TL-29: switch the arriving ship");
+        }
+        return std::pair{std::move(world), id};
+    };
+    const auto sensor_at = [&](std::pair<std::optional<tactical::TacticalSession>, sim::EntityId>& arrival, const std::uint64_t tick) {
+        if (!arrival.first) return false;
+        step_to(*arrival.first, tick);
+        const auto* view = instance(*arrival.first->snapshot(), arrival.second);
+        return view != nullptr && view->reveal_range.has_value();
+    };
+    auto held = arrive({{460, false}});
+    expect(!sensor_at(held, 500) && !sensor_at(held, 620), "TL-29: a switch off during the arrival outlasts it");
+    auto freed = arrive({{460, false}, {461, true}});
+    expect(!sensor_at(freed, 571) && sensor_at(freed, 572), "TL-29: a pair of switches leaves the arrival's own one until frame 120");
+    auto early = arrive({{460, true}, {461, true}});
+    expect(sensor_at(early, 463), "TL-29: a switch on during the arrival takes the arrival's own one");
+    if (early.first) {
+        step_to(*early.first, 620);
+        expect(static_cast<bool>(early.first->submit(turn(620, 4, false, early.second))), "TL-29: switch off after landing");
+        expect(!sensor_at(early, 622), "TL-29: the early switch on banks nothing after the landing");
+    }
+
+    // The counter survives a save, equal on every worker count, and the recording replays it.
+    const std::vector<tactical::PlayerCommand> script{turn(2, 0, false), turn(2, 1, false), jump(3, 2), turn(60, 3, true), turn(200, 4, true)};
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto world = make(reveal);
+        if (!world) return;
+        for (const auto& command : script) expect(static_cast<bool>(world->submit(command)), "TL-29: the worker run submits");
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        while (world->completed_tick() < 230) {
+            auto stepped = world->step(executor);
+            expect(static_cast<bool>(stepped), "TL-29: the worker run steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+        }
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "TL-29: equal state hashes on 1/2/4/8 workers");
+        if (workers != 1) continue;
+        const auto written = tactical::write_replay(world->record());
+        expect(static_cast<bool>(written), "TL-29: the recording writes");
+        if (!written) return;
+        const auto parsed = tactical::parse_replay(written.value());
+        expect(parsed && parsed.value() == world->record(), "TL-29: opcode 72 round-trips");
+        auto forged = world->record();
+        for (auto& command : forged.commands)
+            if (auto* behavior = std::get_if<tactical::ScriptEnableBehaviorPayload>(&command.payload)) behavior->behavior = 78;
+        expect(!tactical::write_replay(forged), "TL-29: a behaviour without a switch has no recorded form");
+    }
+    auto saving = make(reveal), loading = make(reveal);
+    if (!saving || !loading) return;
+    for (const auto& command : {turn(2, 0, false), turn(2, 1, false), jump(3, 2)})
+        expect(static_cast<bool>(saving->submit(command)), "TL-29: the save fixture submits");
+    step_to(*saving, 50);
+    const auto saved = saving->save_checkpoint_state();
+    expect(static_cast<bool>(saved), "TL-29: a switched-off ship saves");
+    if (!saved) return;
+    expect(static_cast<bool>(loading->load_checkpoint_state(saved.value())), "TL-29: the save loads");
+    expect(loading->canonical_state_bytes() == saving->canonical_state_bytes(), "TL-29: the save keeps the counter and the held circle");
+    for (auto* world : {&*saving, &*loading}) {
+        expect(static_cast<bool>(world->submit(turn(50, 3, true))), "TL-29: one on after the save");
+        step_to(*world, faded);
+        expect(sees(*world, 0, old_place) && !sees(*world, 0, new_place), "TL-29: one of two switches is still held after the save");
+        expect(static_cast<bool>(world->submit(turn(faded, 4, true))), "TL-29: the second on after the save");
+        step_to(*world, faded + 2);
+        expect(sees(*world, 0, new_place), "TL-29: the second on after the save marks again");
+    }
+    expect(loading->state_sha256() == saving->state_sha256(), "TL-29: the loaded battle goes on like the saved one");
+}
+
 // WR-33/36/39/40: privileged script damage bypasses immunity; reveal and visibility differ.
 void test_arrival_services() {
     auto initial = setup();
@@ -1753,6 +1918,52 @@ void test_reinforce_unit_poll_refusals() {
             && std::none_of(later.begin(), later.end(), [](const tactical::Event& event) {
                    return event.order == tactical::OrderKind::script_poll_creations || event.kind == tactical::EventKind::order_rejected; }),
         "TL-20: a poll of a creation that has arrived does nothing");
+}
+
+// WR-04, PU-33: a squadron that lost one of its three craft counts 2/3. Under a cap of 1 the stock allowance of 0 refuses the
+// next call-in; an authored allowance of 0.7 leaves the room, on every worker count, and the view shows the same count.
+void test_reinforce_population_allowance() {
+    for (const bool allowed : {false, true}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto content = rules(6000, 1);
+            if (allowed) content.population_allow_fraction = Fixed::from_raw(Fixed::scale * 7 / 10);
+            tactical::DurabilityTable health;
+            health.profiles = {{craft_type, units(100), std::nullopt, false, {}}};
+            auto made = tactical::TacticalSession::create(setup(), {}, health, motion(), std::nullopt, {}, {}, {}, content);
+            expect(static_cast<bool>(made), "WR-04: the battle is created");
+            if (!made) return;
+            auto world = std::optional<tactical::TacticalSession>{std::move(made).value()};
+            expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, squadron_type))), "WR-04: buy a squadron");
+            expect(static_cast<bool>(world->submit(buy(0, human, 1, human_station, squadron_type))), "WR-04: buy a second");
+            step_to(*world, 1021);
+            expect(ledger(*world, human)->pool.size() == 2, "WR-04: both squadrons are pooled");
+            expect(static_cast<bool>(world->submit(reinforce(1021, human, 2, squadron_type, at(-2000, 0)))), "WR-04: first call-in");
+            step_to(*world, 1200);
+            const auto squadrons = world->snapshot()->squadrons();
+            expect(!squadrons.empty() && squadrons.back().members.size() == 3, "WR-04: the squadron arrived");
+            if (squadrons.empty()) return;
+            const auto lost = squadrons.back().members.back();
+            expect(static_cast<bool>(world->submit({{1200, human, 3}, {lost}, tactical::DamagePayload{units(100000)}})), "WR-04: one craft dies");
+            step_to(*world, 1202);
+            const auto economy = world->snapshot()->economy();
+            const auto view = std::find_if(economy.begin(), economy.end(), [](const auto& row) { return row.player == human; });
+            expect(view != economy.end() && view->population == (allowed ? 0U : 1U), "WR-04: the published count uses the allowance");
+            expect(static_cast<bool>(world->submit(reinforce(1202, human, 4, squadron_type, at(-2000, 0)))), "WR-04: second call-in");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto step = world->step(executor);
+            expect(static_cast<bool>(step), "WR-04: the call-in tick steps");
+            if (!step) return;
+            const auto events = step.value().snapshot->events();
+            const auto answer = std::find_if(events.begin(), events.end(),
+                [](const tactical::Event& event) { return event.order == tactical::OrderKind::reinforce; });
+            expect(answer != events.end() && answer->reason == (allowed ? tactical::RejectReason::none
+                : tactical::RejectReason::no_population_room), "WR-04: the allowance decides the room for a call-in");
+            const std::vector<std::string> hashes{step.value().state_sha256};
+            if (workers == 1) reference = hashes;
+            else expect(hashes == reference, "WR-04: the call-in agrees on 1/2/4/8 workers");
+        }
+    }
 }
 
 // PU-31 to PU-33.

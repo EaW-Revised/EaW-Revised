@@ -420,6 +420,74 @@ int workshop_chain_regression() {
 }
 } // namespace
 
+// Legacy #11338: a mod lists a building's planets in one Required_Planets tag per galaxy. In one campaign, every planet that any
+// occurrence names must offer the building, and no other planet may. The expected planets come from the authored tags.
+int required_planets(const std::string& chain, const std::string& campaign, const std::vector<std::string>& buildings,
+    const std::string& reported_planet) {
+    const auto mounts = mount_stack(chain);
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts)));
+    const auto loaded = take(eawr::data::load_catalog(*files, eawr::data::Profile::remake));
+    const auto data = take(eawr::data::galactic::load_galactic_data(*files, loaded.catalog));
+    const auto types = eawr::units::galactic_type_table(loaded.catalog);
+    const auto source = std::find_if(data.campaigns.begin(), data.campaigns.end(),
+        [&](const auto& row) { return eawr::core::iequals(row.name, campaign); });
+    expect(source != data.campaigns.end(), "the campaign is authored: " + campaign);
+    if (source == data.campaigns.end()) return 0;
+    eawr::campaign::CampaignSetupOptions options;
+    options.seed = 42;
+    for (const auto& row : data.factions) {
+        const auto id = static_cast<gc::PlayerId>(options.players.size() + 1);
+        options.players.push_back({{id, id, 0}, row.name, true});
+        const bool human = row.name == source->starting_active_player;
+        if (human) options.solo_reference_human = id;
+        if (!row.is_neutral.value_or(false)) options.seats.push_back({gc::SeatId{id}, id,
+            human ? gc::SeatKind::human : gc::SeatKind::ai, id, true, human ? id : 0});
+    }
+    std::vector<std::string> names;
+    for (const auto& type : types.types) names.push_back(type.name);
+    std::sort(names.begin(), names.end());
+    std::map<std::string, gc::TypeId> ids;
+    for (const auto& name : names) {
+        options.types.push_back({options.types.size() + 1, name});
+        ids[name] = static_cast<gc::TypeId>(options.types.size());
+    }
+    const auto prepared = take(eawr::platform::PreparedLiveCampaign::create(files, loaded.catalog, data, types, source->name,
+        options, "Normal_Default", false));
+    expect(prepared->layout().production.has_value(), "the campaign has production");
+    if (!prepared->layout().production) return 0;
+    std::map<gc::PlanetId, std::string> planets;
+    for (const auto& location : prepared->plan().locations())
+        if (location.planet) planets[location.planet->id] = eawr::core::to_lower(location.original_type);
+    for (const auto& building : buildings) {
+        const auto* definition = loaded.catalog.find(building, eawr::data::Category::game_object);
+        expect(definition && ids.contains(building), "the building is authored: " + building);
+        if (!definition || !ids.contains(building)) continue;
+        std::set<std::string> authored, expected, offered;
+        std::size_t occurrences = 0;
+        for (const auto& child : definition->root.children) {
+            if (!eawr::core::iequals(child.name, "Required_Planets")) continue;
+            ++occurrences;
+            auto text = eawr::core::to_lower(child.raw_text);
+            std::replace(text.begin(), text.end(), ',', ' ');
+            std::istringstream words(text);
+            for (std::string word; words >> word;) authored.insert(word);
+        }
+        for (const auto& [id, name] : planets) if (authored.contains(name)) expected.insert(name);
+        for (const auto& planet : prepared->layout().production->planets)
+            for (const auto& offer : planet.offers)
+                if (offer.type == ids.at(building) && offer.direct_build_allowed) offered.insert(planets.at(planet.planet));
+        std::cout << "required-planets " << campaign << ' ' << building << ": tags=" << occurrences << " authored=" << authored.size()
+            << " in_campaign=" << expected.size() << " offered=" << offered.size() << " :";
+        for (const auto& name : offered) std::cout << ' ' << name;
+        std::cout << '\n';
+        expect(occurrences > 1 && !expected.empty(), building + " lists planets of this campaign in several tags");
+        expect(offered == expected, building + " is offered on exactly the campaign planets its tags name");
+        if (building == buildings.front())
+            expect(offered.contains(eawr::core::to_lower(reported_planet)), building + " is offered on " + reported_planet);
+    }
+    return 0;
+}
+
 // Legacy #10534: what the engine loads for the Remake chain's space defence objects. The orbital cannon needs base
 // power and is not victory relevant; the command relay provides it and, like the ore refinery, keeps its side fighting.
 int base_power() {
@@ -707,6 +775,9 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
         if (mode == "workshop-chain") return workshop_chain_regression();
+        if (mode == "required-planets") return required_planets("3654918254", "Sandbox_Large_Stargate_Universe_Tauri",
+            {"U_Space_Asgard_Shipyard", "Goauld_Large_Shipyard", "Wraith_Large_Shipyard"}, "Universe_L_Cimmeria")
+            + galactic_test::checker.finish();
         if (mode == "base-power") return base_power();
         if (mode == "base-power-stock") return base_power_stock();
         if (mode == "battle-end") return battle_end_remake();
@@ -716,7 +787,7 @@ int main(int argc, char** argv) {
         if (mode == "bfc") return check("bfc", "2712013423", {}) + galactic_test::checker.finish();
         if (mode.rfind("mod:", 0) == 0) return check(std::string(mode), std::string(mode.substr(4)), {}) + galactic_test::checker.finish();
         if (mode.rfind("gap:", 0) == 0) return gap(std::string(mode.substr(4))) + galactic_test::checker.finish();
-        std::cerr << "usage: galactic_build_list_check_tests stock|raw|remake|bfc|mod:<workshop id>|gap:<stack>[,<stack>] (a stack is ids joined by '+', leaf first)\n";
+        std::cerr << "usage: galactic_build_list_check_tests stock|raw|remake|bfc|required-planets|mod:<workshop id>|gap:<stack>[,<stack>] (a stack is ids joined by '+', leaf first)\n";
         return 2;
     } catch (const MissingMod& missing) {
         std::cout << "SKIPPED: " << missing.what() << '\n';

@@ -121,6 +121,17 @@ void command_bar_offset_contracts() {
     }
 }
 
+// WSU-60: a quad's left edge floors and its top edge ceils; the extent is kept. The values are selector state art
+// of 340x72 texels at 1280x720, whose rows only match the original's from the whole-pixel origin (SGC-18).
+void pixel_align_contracts() {
+    const auto aligned = layout::pixel_aligned({195.5, 221.03, 111.5625, 23.625});
+    expect(rect_near(aligned, {195.0, 222.0, 111.5625, 23.625}, 1e-9), "WSU-60: floor left, ceil top, keep the size");
+    expect(rect_near(layout::pixel_aligned({-0.25, -0.25, 1.5, 1.5}), {-1.0, 0.0, 1.5, 1.5}, 1e-9),
+           "WSU-60: the same directions left of and above the origin");
+    expect(rect_near(layout::pixel_aligned({218.99999, 219.00001, 4.0, 4.0}), {219.0, 219.0, 4.0, 4.0}, 1e-9),
+           "WSU-60: single-precision noise on a whole pixel does not move the quad");
+}
+
 void reference_space_table() {
     struct Row {
         Viewport viewport;
@@ -867,6 +878,7 @@ void layout_contracts() {
     }
     button_art_contracts();
     command_bar_offset_contracts();
+    pixel_align_contracts();
     reference_space_table();
     aspect_correct_table();
     wide_shell_contracts();

@@ -10,6 +10,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/EawrBuildIdentity.cmake")
 set(EAWR_MODS_SERVICE_SOURCES
     src/conflict_methods.cpp
     src/digest_pause.cpp
+    src/file_edit.cpp
     src/line_framer.cpp
     src/file_methods.cpp
     src/loadcheck.cpp
@@ -29,6 +30,7 @@ set(EAWR_MODS_SERVICE_SOURCES
     "${PROJECT_SOURCE_DIR}/src/data/ui/text_database.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/sha256.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/json_text.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/verified_folder.cpp"
     "${EAWR_BUILD_IDENTITY_CPP}"
 )
 

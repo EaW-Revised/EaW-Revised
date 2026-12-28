@@ -158,18 +158,13 @@ void test_pglua() {
     expect(nested.has_value() && nested.value().prototypes.size() == 2,
         "independent nested prototype survives conversion");
 
-    auto unsupported = valid_chunk();
-    const auto supported_but_unimplemented_jump = (131071U << 6U) | 28U;
+    auto loop = valid_chunk();
+    const auto loop_jump = (131071U << 6U) | 28U;
     for (unsigned shift = 0; shift != 32; shift += 8) {
-        unsupported[70 + shift / 8] = static_cast<std::byte>(
-            (supported_but_unimplemented_jump >> shift) & 0xffU);
+        loop[70 + shift / 8] = static_cast<std::byte>((loop_jump >> shift) & 0xffU);
     }
-    auto unsupported_result = eawr::script::convert_pglua(
-        unsupported, "synthetic/unsupported.pglua");
-    expect(unsupported_result.has_value() &&
-        unsupported_result.value().unsupported_execution.size() == 1 &&
-        unsupported_result.value().unsupported_execution.front().pc == 0,
-        "retail-only unsupported opcode is reported with source PC");
+    auto loop_result = eawr::script::convert_pglua(loop, "synthetic/loop.pglua");
+    expect(loop_result.has_value(), "FORLOOP needs no special support (PG-G02)");
 
     const std::array<std::pair<std::size_t, std::byte>, 5> mutations{{
         {3, std::byte{0x61}}, {4, std::byte{0x52}}, {5, std::byte{0}},

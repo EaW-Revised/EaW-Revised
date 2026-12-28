@@ -347,8 +347,8 @@ def scene_report(rows: dict[str, Row], registry: dict[str, Any], problems: list[
         if row["status"] in ("applied", "partial") and row.get("trace") != "unrecorded":
             unread: set[str] = set()
             for target in row.get("applied", []):
-                # Campaign child battles load these values; the standalone M2 start cannot.
-                if mode == "tactical" and tag_registry.reviewed_campaign_scene(row):
+                # Campaign child battles or the menus load these values; the standalone M2 start cannot.
+                if mode == "tactical" and tag_registry.reviewed_other_scene(row):
                     continue
                 # Galactic targets share the registry but are outside the M2 scene trace.
                 # Keep them required by the galactic scene's own coverage check.

@@ -58,6 +58,8 @@ bool library_snapshot(const fs::path& library, std::string& out) {
             if (directory) {
                 std::string entry;
                 if (!metadata(iterator->path(), entry, true)) return false;
+                // Discovery's state depends on it, and Steam need not touch the ACF when a download starts or stops.
+                field(entry, download_unfinished(workshop, name) ? "unfinished" : "");
                 entries.push_back(std::move(entry));
             }
         }
@@ -78,7 +80,7 @@ bool library_snapshot(const fs::path& library, std::string& out) {
 
 WorkshopSnapshot workshop_snapshot(const DiscoveryInput& input) {
     std::vector<fs::path> libraries;
-    std::string signature = "workshop-metadata-1";
+    std::string signature = "workshop-metadata-2";
     for (const auto& root : input.steam_roots) {
         steam::add_library(libraries, root);
         for (const auto& file : {root / "steamapps" / "libraryfolders.vdf", root / "config" / "libraryfolders.vdf"}) {

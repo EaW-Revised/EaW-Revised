@@ -400,6 +400,19 @@ std::string contracts(unsigned workers) {
             retained = Apply_Markup(p, b, 4, retained)
             score = EvaluatePerception("Markup", p, a)
         end
+        function Repeat(p, a)
+            before_mark = EvaluatePerception("Markup", p, a)
+            before_mark = EvaluatePerception("Markup", p, a)
+            retained = Apply_Markup(p, a, 6, retained)
+            after_mark = EvaluatePerception("Markup", p, a)
+            retained = Apply_Markup(p, a, 9, retained)
+            after_second = EvaluatePerception("Markup", p, a)
+        end
+        function RepeatFail(p, a)
+            retained = Apply_Markup(p, a, 50, retained)
+            EvaluatePerception("Markup", p, a)
+            error("rollback markup")
+        end
         function PlayerMark(p, other)
             player_handle = Apply_Markup(p, other, 3)
             score = EvaluatePerception("EnemyMarkup", p)
@@ -464,6 +477,17 @@ std::string contracts(unsigned workers) {
     expect(score && std::get<ai::Real>(score->data) == ai::parse_real("2.5").value(), "same Lua transaction reads its private markup writes");
     report = call("Replace", {player, a, b});
     expect(report.diagnostics.empty() && query("Markup", 10) == ai::Real{} && query("Markup", 20) == ai::real(4), "handle reuse removes all old records before applying the new target/value");
+    // Repeated reads in one step, before and between private writes: each sees the writes made so far.
+    report = call("Repeat", {player, a});
+    const auto number = [&](std::string_view name) {
+        const auto value = must(scripts.read_global(7, std::string(name)));
+        return value && std::get_if<ai::Real>(&value->data) ? std::optional{std::get<ai::Real>(value->data)} : std::nullopt;
+    };
+    expect(report.diagnostics.empty() && number("before_mark") == ai::Real{} && number("after_mark") == ai::real(6)
+        && number("after_second") == ai::real(9), "a remembered read never hides the transaction's own markup writes");
+    expect(query("Markup", 10) == ai::real(9) && query("Markup", 20) == ai::Real{}, "published markup is read after the transaction commits");
+    report = call("Replace", {player, a, b});
+    expect(report.diagnostics.empty() && query("Markup", 10) == ai::Real{} && query("Markup", 20) == ai::real(4), "a repeated read follows the next replacement");
     report = call("PlayerMark", {player, foc::detail::handle(foc::handle_player, 2)});
     expect(report.diagnostics.empty() && query("EnemyMarkup", 10) == ai::real(3)
         && query("PlayerMarkup", 10) == ai::Real{}, "Lua player targets have independent retained roots and perception reads");
@@ -505,6 +529,9 @@ std::string contracts(unsigned workers) {
         "unavailable target root refuses replacement without silently removing its previous contribution");
     report = fault_call("Fail", {player, a});
     expect(!report.diagnostics.empty() && world->markup()->encode() == retained, "failed Lua resume rolls back replacement and handle allocation");
+    report = fault_call("RepeatFail", {player, a});
+    expect(!report.diagnostics.empty() && query("Markup", 10) == ai::Real{} && world->markup()->encode() == retained,
+        "a value read inside a rolled back transaction is not remembered");
     const auto saved = must(world->capture()); const auto digest = must(world->state_hash());
     expect(saved.components.size() == 1 && saved.components.contains("GALACTIC_PERCEPTION"), "perception owns one composed native component including markup");
     ai::GalacticWorld resumed(setup()); must(resumed.bind(snapshot(), connectivity, executor, 0, 1000));

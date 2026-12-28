@@ -132,7 +132,7 @@ private:
     void prepare_waypoints(const vfs::Vfs& filesystem, const std::shared_ptr<GodotShaderCache>& shaders);
     void draw_waypoints(const Frame& frame, godot::RID canvas_item);
     void draw_path_lines(const Frame& frame);
-    // #8454 debug aid: `--eawr-debug-height-stalks` draws a stalk from each unit to Z = 0 with a Z label.
+    // #8454 debug aid: `--eawr-debug-height-stalks` draws a stalk from each unit to Z = 0 with an id, type and Z label.
     void draw_height_stalks(const Frame& frame, godot::RID canvas_item);
     void draw_owner_name(const Frame& frame);
     // #8872: (re)build the owner rows from the live controller policy, for the battle side every seat fights for.
@@ -240,14 +240,14 @@ private:
         std::uint32_t services{};
     };
     static constexpr std::uint32_t flash_frames = 60;
-    [[nodiscard]] godot::Ref<godot::ImageTexture> standalone(const vfs::Vfs& filesystem, const std::string& stem);
+    [[nodiscard]] godot::Ref<godot::ImageTexture> standalone(const vfs::Vfs& filesystem, const std::string& name);
     // The unit types' icon files are decoded on reader threads while the type steps run; standalone() takes what a reader
     // has finished (the same texture assets::load_texture returns) and decodes the rest itself. Load steps, main thread.
-    // `extra_stems` names more standalone textures a type's step will ask for (its hardpoints' reticles), offered after the
+    // `extra_textures` names more standalone textures a type's step will ask for (its hardpoints' reticles), offered after the
     // type's icon; it runs on the offering worker and must only read data nothing writes during the type steps.
-    using TypeStems = std::function<std::vector<std::string>(const units::UnitType&)>;
+    using TypeTextures = std::function<std::vector<std::string>(const units::UnitType&)>;
     void start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                               TypeStems extra_stems = {});
+                               TypeTextures extra_textures = {});
     void finish_icon_read_ahead();
     [[nodiscard]] std::optional<godot::Rect2> atlas_region(const std::string& name) const;
     void place_circles(const Frame& frame);

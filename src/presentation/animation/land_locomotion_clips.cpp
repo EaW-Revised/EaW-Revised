@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <numbers>
 
 namespace eawr::presentation::animation {
@@ -101,8 +102,9 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
             (desired == LandClip::turn_right && i.active == LandClip::turn_left) ? LandClip::move : desired;
         return result;
     }
-    const bool aligning = i.motion == LandMotion::stopped && i.aligning_start
-        && !tracking.value_or(false) && i.ticks_since_shot > land_attack_hold_ticks;
+    // UA-15: a shot that replaces no clip cannot hold the opening stride back.
+    const bool aligning = i.motion == LandMotion::stopped && i.aligning_start && !tracking.value_or(false)
+        && (i.ticks_since_shot > land_attack_hold_ticks || (!i.has_attack && !i.has_attack_idle));
     if (i.walk_transition && (i.motion == LandMotion::starting || aligning))
         return {LandClip::start, i.move_speed != 0 ? i.maximum_speed / i.move_speed : 1, 0.2F, LandStartFrame::zero, false};
     if (i.walk_transition && i.motion == LandMotion::stopping && i.stop_point && i.stop_clip_count != 0) {
@@ -112,6 +114,19 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
         return {LandClip::stop, movement_rate(i, i.move_speed), 0.2F, LandStartFrame::carried, false, index};
     }
     if (i.motion == LandMotion::turning && i.has_turn) {
+        const float rate = i.stopped_turn_rate > 0 && i.rotation_speed > 0 ? i.stopped_turn_rate / i.rotation_speed : 1;
+        // LR13-15/16: a sampled heading delta can be zero for both the opening
+        // and the exit. The simulation owns the step across those samples.
+        if (i.pre_turn && i.pivot_clip) {
+            constexpr LandClip turns[]{LandClip::turn_left_begin, LandClip::turn_left, LandClip::turn_left_half,
+                LandClip::turn_left_quarter, LandClip::turn_left_end, LandClip::turn_right_begin, LandClip::turn_right,
+                LandClip::turn_right_half, LandClip::turn_right_quarter, LandClip::turn_right_end};
+            if (i.pivot_clip <= std::size(turns)) {
+                const auto phase = (i.pivot_clip - 1U) % 5U;
+                return {turns[i.pivot_clip - 1U], rate, phase == 0U || phase == 4U ? 0.2F : 4.0F / 30.0F,
+                    LandStartFrame::zero, false};
+            }
+        }
         const bool left = i.heading_degrees < 0 || (i.pre_turn && i.heading_degrees == 0
             && land_turn_end(i.active) == LandClip::turn_left_end);
         LandClip clip = left ? LandClip::turn_left : LandClip::turn_right;
@@ -120,7 +135,7 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
                 clip = i.turn_phase == LandTurnPhase::begin ?
                     (left ? LandClip::turn_left_begin : LandClip::turn_right_begin) :
                     land_turn_end(i.active);
-                return {clip, 1, 0.2F, LandStartFrame::zero, false};
+                return {clip, rate, 0.2F, LandStartFrame::zero, false};
             }
             const float angle = std::abs(i.heading_degrees);
             if (angle < 22.5F) clip = left ? LandClip::turn_left_quarter : LandClip::turn_right_quarter;
@@ -131,7 +146,6 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
                 || i.active == (left ? LandClip::turn_left_half : LandClip::turn_right_half)
                 || i.active == (left ? LandClip::turn_left_quarter : LandClip::turn_right_quarter)))
                 clip = i.active;
-            const float rate = i.stopped_turn_rate > 0 && i.rotation_speed > 0 ? i.stopped_turn_rate / i.rotation_speed : 1;
             return {clip, rate, 4.0F / 30.0F, LandStartFrame::zero, false};
         }
         return {clip, 1, std::min(i.infantry_turn_blend, i.turn_duration), LandStartFrame::zero, false};
@@ -140,12 +154,17 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
     // sim publishes that gate, settle when neither translation nor turning supplies stride.
     const bool standing = i.motion == LandMotion::stopped || (i.walk_transition && i.motion == LandMotion::stopping
         && i.speed <= 0.0F && i.turn_fraction <= 0.0F);
+    if (standing && i.barrage && i.has_attack)
+        return {LandClip::attack, 1, i.attack_blend,
+            i.active == LandClip::attack ? LandStartFrame::carried : LandStartFrame::zero, true};
     // UA-04: a member standing still that fired lately plays ATTACK once per shot (0.1 s blend from an attack clip) and
     // otherwise holds ATTACKIDLE (looped); a model without ATTACKIDLE returns to idle when ATTACK has ended.
     if (standing && (tracking.has_value() || i.ticks_since_shot <= land_attack_hold_ticks)) {
         const bool in_attack = i.active == LandClip::attack, in_stance = i.active == LandClip::attack_idle;
         if (i.has_attack && (i.ticks_since_shot == 0 || (in_attack && !i.attack_finished)))
-            return {LandClip::attack, 1, in_attack || in_stance ? 0.1F : i.attack_blend, LandStartFrame::zero, false};
+            // The short blend needs a settled stance or a finished ATTACK. A shot into a running one takes the long blend.
+            return {LandClip::attack, 1, !i.blending && (in_stance || (in_attack && i.attack_finished)) ? 0.1F : i.attack_blend,
+                LandStartFrame::zero, false};
         if (i.has_attack_idle && tracking.value_or(true))
             return {LandClip::attack_idle, 1, in_attack ? 0.1F : i.attack_idle_blend, LandStartFrame::random, true};
     }
@@ -159,7 +178,8 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
         // on a stationary toggle, including the last step into a wider row.
         if (result.kind == LandClip::crouch_idle && (i.active == LandClip::idle || i.active == LandClip::crouch))
             result.blend_seconds = i.crouch_idle_walk_blend;
-        else if (result.kind == LandClip::idle && i.active == LandClip::crouch_idle)
+        else if (result.kind == LandClip::idle && (i.active == LandClip::crouch_idle
+            || (i.walk_transition && i.active == LandClip::stop)))
             result.blend_seconds = i.idle_walk_blend;
         return result;
     }
@@ -188,12 +208,13 @@ float land_bike_roll(float current, float rate, float limit, LandClip active) no
     const float target = active == LandClip::turn_left ? -limit : active == LandClip::turn_right ? limit : 0;
     return std::clamp(current + std::clamp(target - current, -rate, rate), -limit, limit);
 }
-float land_flyer_roll(float current, float rate, float limit, float turn_degrees) noexcept {
+float land_flyer_roll(float current, float rate, float limit, float turn_degrees, float max_turn) noexcept {
     rate = std::max(rate, 0.0F);
     limit = std::max(limit, 0.0F);
     if (!std::isfinite(turn_degrees)) turn_degrees = 0.0F;
-    const float target = std::clamp(-5.0F * turn_degrees, -limit, limit);
-    return std::clamp(current + std::clamp(target - current, -rate, rate), -limit, limit);
+    if (std::abs(turn_degrees) <= 0.01F || !(max_turn > 0.0F))
+        return std::clamp(current - std::clamp(current, -rate, rate), -limit, limit);
+    return std::clamp(current - rate * std::clamp(turn_degrees / max_turn, -1.0F, 1.0F), -limit, limit);
 }
 float land_turn_fraction(const float facing_delta, const float turn_rate_limit, const float ticks_per_second) noexcept {
     if (!std::isfinite(facing_delta) || !std::isfinite(turn_rate_limit) || !std::isfinite(ticks_per_second)

@@ -8,10 +8,12 @@ namespace eawr::units::unit_tables_detail {
 
 void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::string& name, const AbilityFields& child_text) {
     const auto& node = child_text.node;
-    // BP-01: an automatic ability on a space object; land keeps LR-POWER.
-    if (input_.domain == sim::tactical::BattleDomain::space && iequals(node.name, "Base_Power_Ability")
+    // BP-01: an automatic ability of the battle's own domain. On land a skirmish also runs the Skirmish_Automatic ones, as in
+    // WBR-02 (the stock Underworld palace has one).
+    if (iequals(node.name, "Base_Power_Ability")
         && sim::tactical::automatic_ability_style(
-            sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain, false)) {
+            sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain,
+            input_.domain == sim::tactical::BattleDomain::land && !input_.campaign_scene)) {
         unit.provides_base_power = true;
     }
     if (input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::space
@@ -68,6 +70,23 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 return boolean(trim(field.raw_text)).has_value();
             return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier") && number(field.raw_text).has_value();
         });
+    // WLEN-21: the held immunity card. LR12-05: allies get nothing from it, whatever Apply_To_All_Allies says.
+    if (!input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Weatherproof_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && complete_handler([](const auto& field) {
+            if (iequals(field.name, "Apply_To_All_Allies")) return boolean(trim(field.raw_text)).has_value();
+            // The immunity is the player's and covers every unit, so a unit filter changes nothing.
+            return iequals(field.name, "Applicable_Unit_Categories") || iequals(field.name, "Applicable_Unit_Types");
+        })) unit.production.weatherproof = true;
+    // WBR-01, WST-03: a held space upgrade whose whole handler is the reveal multiplier.
+    const bool space_held_reveal = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::space
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && complete_handler([](const auto& field) {
+            if (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Reverse_Application_Logic"))
+                return boolean(trim(field.raw_text)).has_value();
+            return iequals(field.name, "FOW_Reveal_Range_Multiplier") && number(field.raw_text).has_value();
+        });
     const bool land_commander = input_.domain == sim::tactical::BattleDomain::land
         && !iequals(unit.xml_type, "UpgradeObject") && !has_behavior(object, "DUMMY_UPGRADE")
         && (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
@@ -75,7 +94,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : (space_reveal || land_capture || land_deploy || land_commander) && !battlefield_style.empty()
+        : (space_reveal || space_held_reveal || land_capture || land_deploy || land_commander) && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
     if (admitted) {
         BattlefieldBonus bonus; bonus.name = name;

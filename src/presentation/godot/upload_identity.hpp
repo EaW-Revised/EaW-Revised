@@ -60,14 +60,6 @@ public:
         scalar(value.x); scalar(value.y); scalar(value.z); scalar(value.w);
     }
 
-    void raw(const std::span<const std::byte> value) {
-        size(value.size());
-        if (value.empty()) return;
-        const auto* begin = reinterpret_cast<const std::uint8_t*>(value.data());
-        bytes_.insert(bytes_.end(), begin, begin + value.size());
-        flush_if_full();
-    }
-
     [[nodiscard]] UploadIdentity digest() {
         if (!sink_) return core::sha256(bytes_);
         flush();
@@ -93,14 +85,6 @@ struct NamedTexture final {
     std::string_view binding;
     const assets::Texture* texture{};
 };
-
-inline void write_texture(UploadIdentityWriter& out, const assets::Texture& texture) {
-    out.scalar(texture.format);
-    out.scalar(texture.width);
-    out.scalar(texture.height);
-    out.size(texture.mips.size());
-    for (const assets::MipLevel& mip : texture.mips) out.raw(mip.bytes);
-}
 
 // The identity reads a texture through its content digest (format, size, level count and every stored mip byte; the pair
 // that already keys the shared GPU texture), so the pixels are hashed once per texture, not once per surface using it.
@@ -158,9 +142,10 @@ inline void write_upload_identity(
     out.scalar(material.schema_version);
     out.scalar(material.route);
     out.scalar(material.pass);
-    out.text(material.program);
+    out.text(material.program_text());
     out.text(material.technique);
     out.text(material.pass_name);
+    out.scalar(material.keeps_strength); // the fade asks the uploaded description
     out.size(material.bindings.size());
     for (const MaterialBinding& binding : material.bindings) {
         out.text(binding.name);

@@ -1,10 +1,14 @@
 #include "map_mode_internal.hpp"
 #include "land_battle_camera.hpp"
 #include "land_battle_scene.hpp"
+#include "land_damage_assets.hpp"
+#include "emitter_asset_inputs.hpp"
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
+#include "eawr/presentation/live/land_attack_clips.hpp"
 #include "eawr/presentation/live/live_units.hpp"
+#include "eawr/presentation/space/snapshot_index.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/land_flag.hpp"
 #include "eawr/presentation/ui/placement_verdict.hpp"
@@ -13,10 +17,12 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <map>
+#include <set>
 
 namespace eawr::presentation::godot_backend {
 
@@ -122,17 +128,19 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     }
     particle_workers = std::make_unique<ParticleWorkers>(live_options.particle_workers.value_or(
         ParticleWorkers::default_count(platform::ThreadWorkerAdapter::hardware_worker_count())));
+    if (particles) particles->set_workers(particle_workers.get());
     live_session->set_pose_workers(particle_workers.get());
     live_session->prepare_land_models(*filesystem, *catalog);
     // #5835 PR1: the land shots, hits and ground impacts. Presentation only: it reads the published snapshots
     // (combat events and projectiles), including the launch position chosen by the weapon service.
     battle_effects = std::make_unique<BattleEffects>(host, *filesystem, *catalog);
     battle_effects->set_workers(particle_workers.get());
+    battle_effects->set_land_battle();
     if (auto detail = battle_effects->set_particle_detail(live_options.particle_detail); !detail)
         return fail_ready(core::format_diagnostic(detail.error()));
     battle_effects->collect_axis_diagnostics(!options.report_path.empty());
-    // BP-77: land only visits construction slots. They arrive during play, so
-    // let the owner load their proxies on demand without warming the armies.
+    // BP-60, BP-77: projectile and construction slots still load on demand.
+    // Only the starting structures' damage stages are prepared here.
     if (options.map_effects) {
         unit_emitters = std::make_unique<UnitEmitters>(host, *filesystem, live_session->durability()->profiles);
         unit_emitters->set_workers(particle_workers.get());
@@ -178,6 +186,40 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     members.source = map.source; members.kind = assets::MapKind::land;
     if (!land_population->compose(*renderer, members, *filesystem, camera, {}, next_asset, next_entity))
         return fail_ready(land_population->failure());
+    bool preparing_damage = false;
+    if (const auto* start = live_session->start_data()) {
+        LandDamageAssets damage;
+        std::set<sim::tactical::TypeId> structures;
+        for (const auto& unit : start->units) {
+            // Both the prebuilt structure and its hidden parent pad have their own slot.
+            if (unit.role != eawr::battle::UnitRole::station && unit.role != eawr::battle::UnitRole::map_object
+                && unit.role != eawr::battle::UnitRole::placed) continue;
+            const auto ship = live_session->composed_ship(unit.state.entity_id);
+            if (!ship) continue;
+            const auto* type = live_session->tables()->find(unit.type);
+            if (!type || type->under_construction) continue;
+            structures.insert(unit.state.type_id);
+            damage.add(*ship, type->damage_stages, land_population->live_highest_alternate(*ship));
+        }
+        land_population->prefetch_damage_textures(*renderer, damage);
+        if (unit_emitters) {
+            EmitterAssetInputs inputs;
+            for (const auto& [ship, alternates] : damage.alternates()) {
+                const auto view = land_population->live_ship_emitter_assets(ship);
+                if (view && view->placement) inputs.add_damage(*view->placement, alternates);
+            }
+            if (!inputs.recipes().empty()) {
+                try {
+                    unit_emitters->start_prepare(std::move(inputs), filesystem);
+                    preparing_damage = true;
+                } catch (const std::exception& problem) {
+                    return fail_ready(std::string("land damage worker failed: ") + problem.what());
+                }
+            }
+        }
+        if (!structures.empty() && !battle_effects->prepare_death_effects(structures, *particle_workers))
+            return fail_ready("land death effect preparation failed");
+    }
     load_report(presentation::ui::load_stage_scene, 1, 1);
     land_static_instances = instances;
     // The composed roster has both armies. Wait for the first filtered frame before submitting it.
@@ -187,6 +229,14 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     install_land_move_trace_log();
     battle = std::make_unique<BattleInput>(host);
     battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
+    if (preparing_damage) {
+        try {
+            unit_emitters->take_prepare();
+            unit_emitters->finish_prepare_assets();
+        } catch (const std::exception& problem) {
+            return fail_ready(std::string("land damage preparation failed: ") + problem.what());
+        }
+    }
     // Both loading paths finish the cue scan and publish the streams before Begin.
     prepare_battle_audio(host, enqueue ? *enqueue : EnqueueLoadStep{}, &map);
     battle_audio->trace_frames(perf_trace.has_value());
@@ -232,6 +282,8 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     presentation::ui::discard_stale_placement(land_preview_type, battle->placing(), [this] {
         live_session->placement_preview(battle->placing(), std::nullopt);
     });
+    // The trace's particle counts start over with every frame, as in the space view.
+    if (perf_trace) GodotParticleBackend::begin_frame_measurement(true);
     auto update = live_session->frame(*land_population, *renderer, delta);
     if (!update) {
         failure = core::format_diagnostic(update.error()); completed = true;
@@ -255,22 +307,32 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     if (battle_effects) {
         const auto& battle_data = live_session->battle_frame();
         if (!state.error && battle_data.latest && battle_data.previous) {
-            const bool shown = battle_effects->frame(battle_data.reached, *battle_data.previous, *battle_data.latest,
-                battle_data.alpha,
-                [this](const sim::EntityId entity) { return live_session->unit_frame(entity); },
-                camera, battle_data.presented_tick,
-                [this](const std::uint64_t at) { return live_session->snapshot_at(at); });
-            if (shown && unit_emitters) {
+            const auto snapshot_at = [this](const std::uint64_t at) { return live_session->snapshot_at(at); };
+            // Emitters run before the effects, as in space: the effects' frame forgets the flights that
+            // ended, and a trail's last samples still read them.
+            if (unit_emitters) {
                 unit_emitters->follow_lighting(*renderer);
-                if (!unit_emitters->frame(*land_population, battle_data.reached,
-                        [this](const std::uint64_t at) { return live_session->snapshot_at(at); },
-                        live_session->local_player(), *battle_data.previous, *battle_data.latest,
-                        {}, {}, {}, camera, battle_data.presented_tick, live_session->reveal_all(),
-                        [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); })) {
+                if (!unit_emitters->frame(*land_population, battle_data.reached, snapshot_at,
+                        live_session->local_player(), *battle_data.previous, *battle_data.latest, {},
+                        // BP-60: a model projectile's flame and smoke ride its flight.
+                        [this, &snapshot_at](const std::size_t ship, const double at) {
+                            return battle_effects->projectile_model_pose_at(*land_population, ship, snapshot_at, at);
+                        },
+                        [this](const ProjectileSample::Stamp posed) { battle_effects->record_projectile_pose(posed); },
+                        camera, battle_data.presented_tick, live_session->reveal_all(),
+                        [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); }, {},
+                        [this](const std::size_t ship) { return battle_effects->projectile_model_opacity(ship); }, {},
+                        [this, &battle_data, &snapshot_at](const std::size_t ship) {
+                            return battle_effects->projectile_model_birth(ship, *battle_data.latest, snapshot_at);
+                        })) {
                     failure = unit_emitters->failure(); completed = true;
                     live_session->finish(); status = "failed"; (void)write_report(); return 2;
                 }
             }
+            const bool shown = battle_effects->frame(battle_data.reached, *battle_data.previous, *battle_data.latest,
+                battle_data.alpha,
+                [this](const sim::EntityId entity) { return live_session->unit_frame(entity); },
+                camera, battle_data.presented_tick, snapshot_at);
             if (shown && debris_props && !debris_props->effects(camera, battle_data.presented_tick)) {
                 failure = debris_props->failure(); completed = true;
                 live_session->finish(); status = "failed"; (void)write_report(); return 2;
@@ -351,7 +413,8 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         for (const auto& unit : live_session->visible_units()) {
             const auto clip = live_session->land_animation_sample(unit.entity);
             if (!clip) continue;
-            if (clip->type == eawr::presentation::animation::clip_types::attack) ++land_attack_samples;
+            if (eawr::presentation::live::clip_variant_type(clip->type) == eawr::presentation::animation::clip_types::attack)
+                ++land_attack_samples;
             else if (clip->type == eawr::presentation::animation::clip_types::attack_idle) ++land_attack_idle_samples;
         }
     }
@@ -362,6 +425,16 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         if (firing) for (const auto& bolt : firing->projectiles())
             if (bolt.weapon == sim::tactical::object_weapon && bolt.travelled.raw() == 0 && !bolt.muzzle_delay_until)
                 launches.try_emplace(bolt.shooter, &bolt);
+        // A presented frame can span several simulation ticks. Keep the retained
+        // snapshots together so each local member uses the same terrain samples.
+        std::vector<std::shared_ptr<const sim::tactical::TacticalSnapshot>> samples;
+        if (firing) samples.push_back(firing);
+        const auto previous_tick = land_trace_tick.value_or(tick);
+        for (auto t = tick; t > 0 && t - 1 > previous_tick; ) {
+            const auto prior = live_session->snapshot_at(--t);
+            if (!prior) break;
+            samples.push_back(prior);
+        }
         land_trace_tick = tick;
         // The procedural turret uses the latest snapshot. Keep the first body shot per
         // shooter in that sample with its own event tick (distinct from presented time).
@@ -396,9 +469,14 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 << unit.position[0] << ',' << unit.position[1] << ',' << unit.position[2] << "],\"yaw\":" << unit.yaw
                 << ",\"drawn\":" << (land_population->live_ship_drawn(unit.ship) ? "true" : "false")
                 << ",\"clip_type\":";
-            if (const auto clip = live_session->land_animation_sample(unit.entity))
-                row << clip->type << ",\"clip_rate\":" << clip->rate << ",\"clip_position_1024\":" << clip->position;
-            else row << "null";
+            if (const auto clip = live_session->land_animation_sample(unit.entity)) {
+                namespace live = eawr::presentation::live;
+                row << live::clip_variant_type(clip->type) << ",\"clip_index\":" << live::clip_variant_index(clip->type)
+                    << ",\"clip_rate\":" << clip->rate << ",\"clip_position_1024\":" << clip->position;
+                // UA-15: the shot playing on top of that clip.
+                if (clip->layer) row << ",\"firing_layer\":{\"clip_index\":" << live::clip_variant_index(*clip->layer)
+                    << ",\"position_1024\":" << clip->layer_position << '}';
+            } else row << "null";
             if (const auto* aim = live_session->infantry_aim(unit.entity, tick)) {
                 const auto view = land_population->live_ship_emitter_view(unit.ship);
                 if (view && view->model_to_world && !live_session->snapshot_index().is_script_hidden(unit.entity)) {
@@ -427,9 +505,30 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                     row << '}';
                 }
             }
+            if (const auto view = land_population->live_ship_emitter_view(unit.ship); view && view->model_to_world) {
+                const auto& axes = view->model_to_world->rows;
+                row << ",\"wing_z\":" << static_cast<double>(axes[2][0].raw()) / sim::math::Fixed::scale;
+            }
             row << ",\"ground_height\":";
             if (height) row << static_cast<double>(height->raw()) / static_cast<double>(sim::math::Fixed::scale);
             else row << "null";
+            if (unit.owner == live_session->local_player()) {
+                row << ",\"center_clearance_by_tick\":[";
+                bool first = true;
+                for (auto it = samples.rbegin(); it != samples.rend(); ++it) {
+                    const auto* member = eawr::presentation::space::find_instance(**it, unit.entity);
+                    if (!member || member->owner != unit.owner) continue;
+                    const auto& pose = member->fixed_transform.rows;
+                    const auto ground = field->height_at(pose[0][3], pose[1][3]);
+                    if (!ground) continue;
+                    if (!first) row << ',';
+                    first = false;
+                    row << '[' << (*it)->completed_tick() << ','
+                        << (static_cast<double>(pose[2][3].raw()) - static_cast<double>(ground->raw()))
+                            / sim::math::Fixed::scale << ']';
+                }
+                row << ']';
+            }
             const auto* instance = live_session->snapshot_index().instance(unit.entity);
             if (instance && instance->object_turret) {
                 const auto& turret = *instance->object_turret;
@@ -437,9 +536,22 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                     << ",\"ready\":" << (turret.ready ? "true" : "false")
                     << ",\"yaw\":" << static_cast<double>(turret.yaw.raw()) / sim::math::Fixed::scale << '}';
             }
-            if (const auto shot = body_shots.find(unit.entity); shot != body_shots.end())
+            if (const auto shot = body_shots.find(unit.entity); shot != body_shots.end()) {
                 row << ",\"body_shot\":{\"tick\":" << shot->second->tick
-                    << ",\"target\":" << visible_target(shot->second->target) << '}';
+                    << ",\"target\":" << visible_target(shot->second->target);
+                // Compare actual land point launches, independent of flight time and impact effects.
+                if ((shot->second->outcome & sim::tactical::fired_barrage_shot) != 0U) {
+                    const auto write_point = [&](const sim::math::Vec3& v) {
+                        const auto world = [](sim::math::Fixed n) { return static_cast<double>(n.raw()) / sim::math::Fixed::scale; };
+                        row << '[' << world(v.x) << ',' << world(v.y) << ',' << world(v.z) << ']';
+                    };
+                    row << ",\"origin\":";
+                    write_point(shot->second->origin);
+                    row << ",\"aim\":";
+                    write_point(shot->second->aim);
+                }
+                row << '}';
+            }
             row << '}';
             land_pose_trace.push_back(row.str());
         }
@@ -483,6 +595,7 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         const auto data = live_session->land_overlay();
         if (data) land_overlay->frame(data.get(), *live_session->land_terrain(), *live_session);
     }
+    sync_debug_draw();
     LandBattleCamera view(camera, map_camera.get());
     battle->frame(*live_session, *land_population, view, story_controls_locked);
     if (!story_controls_locked) static_cast<void>(battle->update_tether(*live_session, view)); // TT-7 (#9832)

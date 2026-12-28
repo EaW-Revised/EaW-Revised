@@ -5,11 +5,11 @@
 // (docs/behaviour/foc-ability-buttons.md); this draws it over the shell and the cards and turns the
 // pointer on a button into a click:
 //
-// - AB-07: per button its base, the ability icon, the mouse-over art, the fading press flash, the
+// - CBA-07: per button its base, the ability icon, the mouse-over art, the fading press flash, the
 //   disabled art and the autofire outline frames, each at its texture's size around the button's
 //   bone (14 shell units left when the group has two buttons), then the recharge dial additively;
-// - AB-08: on a card the ability icon at 0.75 scale, its dial and the autofire box;
-// - AB-09: a left or right release over a shown button's mesh is its click. Only those meshes take
+// - CBA-08: on a card the ability icon at 0.75 scale, its dial and the autofire box;
+// - CBA-09: a left or right release over a shown button's mesh is its click. Only those meshes take
 //   the pointer.
 
 #include "eawr/presentation/ui/ability_buttons.hpp"
@@ -74,7 +74,7 @@ private:
     // A quad of the texture's size times `scale` centred on `centre` (shell units), on the screen.
     void draw_centred(const godot::Ref<godot::Texture2D>& texture, assets::Vec2f centre, float scale,
                       const godot::Color& modulate = godot::Color(1, 1, 1, 1));
-    // AB-05: the texture cut to the clock sweep from `completion` to the full turn, additively.
+    // CBA-05: the texture cut to the clock sweep from `completion` to the full turn, additively.
     void draw_dial(const godot::Ref<godot::Texture2D>& texture, assets::Vec2f centre, float scale, double completion);
 
     Setup setup_;

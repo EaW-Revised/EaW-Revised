@@ -23,6 +23,11 @@ struct LandStartInputs;
 [[nodiscard]] script::foc::AiSetup ai_setup(
     const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables);
 
+// MP-37: with three or more human sides the battle goes on when one human leaves, and a side without an ally gets basic AI
+// control. Prepares that AI for every human lobby side whose faction names a Basic_AI (AiSetup::departure_players, at Normal);
+// it holds still until its human has left. Fewer human sides change nothing: the battle ends with the departure (MP-38).
+void prepare_departure_ai(script::foc::AiSetup& setup, const SkirmishStart& start, const StartInputs& inputs);
+
 // #3207 G1-b: the same host inputs for a land start. The domain is land (goal mode, templates, plan directory and
 // freestore come from the mode table), the players and levels are the lobby's, and the perception bounds are the
 // land terrain's playable rectangle when it has one.

@@ -168,7 +168,10 @@ inline bool target_admitted(const sim::galactic::GalacticSnapshot& snapshot,
         if (!current || !current->playable) return false;
         // WGCH-55/103: appropriateness is the opposing, playable planet; an existing siphon refuses on arrival, not here.
         if (kind == AbilityKind::credit_siphon) return true;
-        if (kind == AbilityKind::black_market) return economic->corruption == corruption_fixture::Type::black_market;
+        if (kind == AbilityKind::black_market) { // WGEP-139: a story may close the planet's market
+            const auto* policy = find(snapshot.corruption_transitions(), target, [](const auto& row) { return row.planet; });
+            return (!policy || !policy->black_market_restricted) && economic->corruption == corruption_fixture::Type::black_market;
+        }
         if (!find(host.theft_planets, target, [](const auto& row) { return row.planet; })) return false;
         if (!snapshot.production() || !snapshot.player_economy()) return false;
         const auto& production = *snapshot.production();

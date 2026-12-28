@@ -85,6 +85,55 @@ void refusals() {
     auto unknown = parse("#line 41 \"unverified.fx\"\ntechnique x {pass p{Unknown=1;}}");
     check(!unknown.graph->techniques[0].passes[0].states[0].location.line, "unknown coordinates remain absent");
 }
+// SFX-08: the parser's own limits, each just met and just passed.
+void own_limits() {
+    const auto stages = [](std::size_t count) {
+        std::string text = "technique t {";
+        for (std::size_t i = 0; i < count; ++i) text += " pass p" + std::to_string(i) + " { PixelShader = compile ps_2_0 entry" + std::to_string(i) + "(); }";
+        return text + " }";
+    };
+    const fx::Limits defaults;
+    check(parse(stages(defaults.stages)).graph.has_value(), "as many stages as the limit");
+    const auto many = parse(stages(defaults.stages + 1U));
+    check(many.diagnostic && many.diagnostic->reason == fx::Failure::budget && many.diagnostic->location.line == 1U, "one stage more is refused by the parser");
+    fx::Limits wide; wide.stages = 4096U;
+    auto unchecked = parse(stages(defaults.stages + 1U), wide);
+    std::size_t compiled{};
+    const auto refused = fx::produce(std::move(*unchecked.graph), [&](auto, auto, auto) { ++compiled; return runtime::SourceCompilation{}; });
+    check(refused.diagnostic && refused.diagnostic->reason == fx::Failure::budget && compiled == 0U, "too many stages are refused before the first is compiled");
+
+    const std::string longest(defaults.name, 'n');
+    check(parse("float " + longest + "; technique t {pass p{}}").graph.has_value(), "the longest name");
+    for (const auto& text : {"float " + longest + "n; technique t {pass p{}}", "float f() { return " + longest + "n; } technique t {pass p{}}",
+             "technique t {pass p{ Texture[" + longest + "] = 1; }}"})
+        check(parse(text).diagnostic->reason == fx::Failure::budget, "a longer name is refused wherever it stands");
+
+    const auto shared = parse("float a; float b; technique t {pass p{ ZEnable = true; }}");
+    const auto& path = shared.graph->declarations[0].location.path;
+    check(path && path == shared.graph->declarations[1].location.path && path == shared.graph->techniques[0].passes[0].states[0].location.path
+        && shared.graph->declarations[0].location.logical() == "data/art/shaders/invented.fx", "every place in one file shares one copy of its path");
+
+    // One named object behind many states is one stage.
+    std::string named = "pixelshader object = compile ps_2_0 entry(); technique t {";
+    for (std::size_t i = 0; i < 2000U; ++i) named += " pass p { PixelShader = object; }";
+    const auto once = parse(named + " }");
+    check(once.graph && once.graph->stages.size() == 1U && once.graph->techniques[0].passes.back().states[0].program == 0U, "a named object is resolved for every state");
+    check(parse("pixelshader object = compile ps_2_0 entry(); technique t {pass p { VertexShader = object; }}").diagnostic->reason == fx::Failure::unsupported,
+        "and still checked against the state that names it");
+
+    const auto references = [](std::string_view target) {
+        std::string text = "bool flag = true; sampler2D surface = sampler_state {";
+        for (std::size_t i = 0; i < 100U; ++i) text += " MinFilter = LINEAR;";
+        text += " }; technique t { pass p {";
+        for (std::size_t i = 0; i < 100U; ++i) text += " ZEnable = " + std::string(target) + ";";
+        return text + " } }";
+    };
+    fx::Limits nodes; nodes.nodes = 5000U; // 100 references to 100 states: 10,000 copies
+    auto plain = parse(references("flag")), copied = parse(references("surface"));
+    check(fx::produce(std::move(*plain.graph), {}, nodes).effect.has_value(), "references to a plain value stay within the budget");
+    const auto over = fx::produce(std::move(*copied.graph), {}, nodes);
+    check(over.diagnostic && over.diagnostic->reason == fx::Failure::budget, "copied sampler states count against it");
+}
 void selection_and_identity() {
     const auto folder = std::filesystem::temp_directory_path() / ("eawr-effect-source-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     struct Cleanup { std::filesystem::path path; ~Cleanup() { testing::remove_temp_directory(path); } } cleanup{folder};
@@ -117,7 +166,7 @@ void selection_and_identity() {
 }
 } // namespace
 int main() {
-    try { graph_and_descriptors(); refusals(); selection_and_identity(); }
+    try { graph_and_descriptors(); refusals(); own_limits(); selection_and_identity(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;
 }

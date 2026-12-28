@@ -8,17 +8,22 @@
 #include <cstddef>
 #include <exception>
 #include <string_view>
+#include <stdexcept>
 #include <string>
 #include <optional>
 #include "../support/env.hpp"
+#include "../support/process_cpu.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/setup.hpp"
+#include "eawr/campaign/load_notes.hpp"
 #include "eawr/campaign/load_setup.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/control.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/core/degradation_ledger.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/sim/galactic/graph.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -30,6 +35,7 @@
 #include "../support/temp_dir.hpp"
 #include "../../src/sim/galactic/observer_internal.hpp"
 #include <map>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -279,6 +285,221 @@ void numeric_campaign_load() {
     if (planned) expect(planned.value().original_type(1)->squadron_capacity == 4294967295LL
         && planned.value().original_type(1)->build_advances_tech_level == 4294967295LL,
         "campaign retains wrapped unsigned authoring rather than defaulting or rejecting");
+}
+// #12702: a campaign with `count` planets and a planet ability with `count` applicable and excluded unit types.
+// Returns the processor milliseconds of one load, from the files to the campaign plan and the compiled ability, without
+// the planet graph: that measures every pair of planets, whatever the length of the list, and has its own planet limit.
+// One measurement covers all `repeats`, so a short load stays far above the 16 ms steps of the Windows process clock.
+double long_authored_lists(const std::size_t count, const std::size_t repeats) {
+    struct Tree {
+        std::filesystem::path root = std::filesystem::temp_directory_path() /
+            ("eawr-long-lists-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ~Tree() { eawr::testing::remove_temp_directory(root); }
+    } tree;
+    std::filesystem::create_directories(tree.root / "XML");
+    const auto write = [&](const char* name, const std::string_view xml) { std::ofstream out(tree.root / "XML" / name); out << xml; };
+    std::vector<std::string> planets, units;
+    std::string planet_list, unit_list, excluded_list, objects = "<Types>";
+    for (std::size_t i = 0; i < count; ++i) {
+        planets.push_back("Long_List_Planet_" + std::to_string(10000 + i));
+        units.push_back("Long_List_Unit_" + std::to_string(10000 + i));
+        planet_list += planets.back() + ", ";
+        unit_list += units.back() + ", ";
+        if (i + 1 < count) excluded_list += units.back() + ", ";
+        objects += "<Planet Name=\"" + planets.back() + "\"><Behavior>PLANET</Behavior><Galactic_Position>" + std::to_string(i)
+            + ",0,0</Galactic_Position></Planet><SpaceUnit Name=\"" + units.back()
+            + "\"><CategoryMask>Capital</CategoryMask><Build_Cost_Credits>10</Build_Cost_Credits></SpaceUnit>";
+    }
+    objects += "<Planet Name=\"Source\"><Behavior>PLANET</Behavior><Abilities>"
+        "<Reduce_Production_Price_Ability Name=\"Price\"><Applicable_Unit_Types>" + unit_list + "</Applicable_Unit_Types>"
+        "<Price_Reduction_Percentage>0.25</Price_Reduction_Percentage></Reduce_Production_Price_Ability>"
+        "<Reduce_Production_Time_Ability Name=\"Time\"><Applicable_Unit_Categories>Capital</Applicable_Unit_Categories>"
+        "<Excluded_Unit_Types>" + excluded_list + "</Excluded_Unit_Types>"
+        "<Time_Reduction_Percentage>0.25</Time_Reduction_Percentage></Reduce_Production_Time_Ability></Abilities></Planet></Types>";
+    expect(planet_list.size() > 10000 && unit_list.size() > 10000 && excluded_list.size() > 10000,
+        "every authored list is longer than 10,000 characters");
+    write("GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write("FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write("CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
+    write("HardpointDataFiles.xml", "<Hard_Point_Files/>");
+    write("SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write("Objects.xml", objects);
+    write("Factions.xml", R"xml(<Factions><Faction Name="Side"><Is_Playable>Yes</Is_Playable></Faction>
+        <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)xml");
+    write("Campaigns.xml", "<Campaigns><Campaign Name=\"Long\"><Locations>" + planet_list + "</Locations></Campaign></Campaigns>");
+    write("GameConstants.xml", "<GameConstants/>");
+
+    std::vector<cp::EconomicTypeBinding> bindings;
+    for (std::size_t i = 0; i < count; ++i) bindings.push_back({units[i], i + 1});
+    const auto load = [&] {
+        const std::vector<eawr::vfs::MountSpec> mounts{{"long", tree.root, "data", {}}};
+        const auto files = eawr::vfs::Vfs::mount(mounts).value();
+        const auto catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value();
+        auto loaded = dg::load_galactic_data(files, catalog.catalog).value();
+        const auto parsed = eawr::units::galactic_type_table(catalog.catalog);
+        const auto economics = eawr::units::galactic_economic_table(catalog.catalog);
+        cp::CampaignSetupOptions opts;
+        opts.players = {{{1, 1, 0}, "Side", true}, {{2, 2, 0}, "Neutral", true}};
+        auto planned = cp::plan_campaign_setup(loaded, parsed, "Long", opts);
+        cp::EconomicTargetContext targets(parsed, bindings);
+        const auto found = std::find_if(economics.types.begin(), economics.types.end(), [](const auto& row) { return row.name == "Source"; });
+        if (found == economics.types.end() || found->reductions.size() != 2) throw std::runtime_error("long unit list abilities did not load");
+        auto compiled = cp::prepare_economic_type(*found, count + 1, {}, targets);
+        return std::tuple(std::move(loaded), std::move(planned), *found, std::move(compiled));
+    };
+    std::optional<decltype(load())> last;
+    const auto load_start = eawr::testing::process_cpu_ms();
+    for (std::size_t i = 0; i < repeats; ++i) last.emplace(load());
+    const auto load_ms = eawr::testing::process_cpu_ms() - load_start;
+    const auto& [loaded, planned, source, compiled] = *last;
+
+    const auto* campaign = loaded.campaign("Long");
+    expect(campaign && campaign->locations == planets && campaign->planets == planets, "a long Locations list keeps every planet in order");
+    expect(static_cast<bool>(planned), "a campaign with a long Locations list plans");
+    if (planned) {
+        const auto& locations = planned.value().locations();
+        expect(planned.value().galaxy().planets.size() == count && locations.size() == count, "the plan keeps every long-list planet");
+        bool same = locations.size() == count;
+        for (std::size_t i = 0; same && i < count; ++i) same = locations[i].original_type == planets[i] && locations[i].planet;
+        expect(same, "every long-list location resolves to its planet");
+    }
+    expect(source.reductions[0].included_types == units, "a long Applicable_Unit_Types list keeps every type");
+    expect(source.reductions[1].excluded_types == std::vector<std::string>(units.begin(), units.end() - 1),
+        "a long Excluded_Unit_Types list keeps every type");
+    expect(static_cast<bool>(compiled), "the long-list abilities compile");
+    if (compiled) {
+        const auto& rows = compiled.value().reductions;
+        expect(std::count_if(rows.begin(), rows.end(), [](const auto& row) { return row.price; }) == static_cast<std::ptrdiff_t>(count),
+            "every applicable unit type gets its price reduction");
+        expect(std::count_if(rows.begin(), rows.end(), [](const auto& row) { return !row.price; }) == 1
+            && std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return !row.price && row.type == count; }),
+            "only the one type missing from the exclusions gets the time reduction");
+    }
+    if (!planned) throw std::runtime_error("the long-list campaign did not plan");
+    const auto& galaxy = planned.value().galaxy();
+    bool graphs = true;
+    const auto graph_start = eawr::testing::process_cpu_ms();
+    for (std::size_t i = 0; i < repeats; ++i)
+        graphs = graphs && gc::PlanetGraph::build(galaxy.planets, galaxy.routes, *galaxy.rules.maximum_fleet_movement_distance).has_value();
+    const auto graph_ms = eawr::testing::process_cpu_ms() - graph_start;
+    expect(graphs, "the planet graph of a long list builds");
+    std::cout << "long lists " << count << " x" << repeats << ": load " << load_ms << " ms, of which planet graph " << graph_ms << " ms\n";
+    return (load_ms - graph_ms) / static_cast<double>(repeats);
+}
+void long_lists_load_whole() {
+    // Eight times the entries takes about eight times as long; a scan of the list per entry took over forty times.
+    // Processor time, the best of three runs and a limit between the two keep a busy machine from failing this.
+    const auto best = [](const std::size_t count, const std::size_t repeats) {
+        return std::min({long_authored_lists(count, repeats), long_authored_lists(count, repeats), long_authored_lists(count, repeats)});
+    };
+    const auto small = best(500, 16), large = best(4000, 1);
+    std::cout << "long lists: 500 entries " << small << " ms, 4000 entries " << large << " ms, ratio " << large / small << '\n';
+    expect(large < small * 20, "long lists load in linear time");
+}
+// #12702: the message for a cap that is too high names the tag, the value, the planets and the highest value allowed.
+void credit_cap_message() {
+    constexpr std::size_t planets = 800;
+    auto large = data(); auto& campaign = large.campaigns.front();
+    campaign.planets.clear(); campaign.locations.clear(); campaign.trade_routes.clear();
+    campaign.starting_forces.clear(); campaign.special_case_production.clear(); campaign.home_locations.clear();
+    large.planets.clear();
+    for (std::size_t i = 0; i < planets; ++i) {
+        dg::Planet planet; planet.name = "P" + std::to_string(i); planet.behaviors = {"PLANET"};
+        planet.galactic_position = dg::Position{f(static_cast<std::int64_t>(i)), {}, {}};
+        campaign.planets.push_back(planet.name); campaign.locations.push_back(planet.name);
+        large.planets.push_back(std::move(planet));
+    }
+    auto opts = options();
+    opts.fiscal_players = std::vector<gc::FiscalPlayer>{{1, true, f(1)}, {2, true, f(1)}, {3, true, f(1)}, {4, false, f(1)}};
+    const auto cap_note = [](const cp::CampaignSetupPlan& plan) -> const eawr::core::LoadNote* {
+        for (const auto& note : plan.load_notes()) if (note.code == "EAWR-LOAD-1021") return &note;
+        return nullptr;
+    };
+    large.constants.push_back({"Credit_Cap_Per_Planet", "100000000", f(100'000'000)});
+    const auto fits = cp::plan_campaign_setup(large, types(), "Ordinary", opts);
+    expect(fits && fits.value().fiscal()->credit_cap_per_planet == f(100'000'000) && !cap_note(fits.value()),
+        "a cap of 100 million on 800 planets is used as authored");
+    large.constants.back() = {"Credit_Cap_Per_Planet", "1000000000", f(1'000'000'000)};
+    const auto highest = std::to_string(std::numeric_limits<std::int64_t>::max() / static_cast<std::int64_t>(planets) / Fixed::scale);
+    const auto names_all = [&](const std::string_view text) {
+        for (const std::string& part : {std::string("Credit_Cap_Per_Planet"), std::string("1000000000"), std::string("800 planets"), highest})
+            if (text.find(part) == std::string_view::npos) return false;
+        return true;
+    };
+    const auto lowered = cp::plan_campaign_setup(large, types(), "Ordinary", opts);
+    expect(static_cast<bool>(lowered), "a cap that is too high is lowered, not refused");
+    if (!lowered) return;
+    const auto* note = cap_note(lowered.value());
+    expect(note && note->tag == "Credit_Cap_Per_Planet" && note->authored_value == "1000000000"
+        && note->effective_value.starts_with(highest) && names_all(note->message),
+        "the load note names the tag, the value, the planets and the highest value allowed");
+    // A setup that does not come from the campaign loader is still refused, with the same facts.
+    auto direct = lowered.value().galaxy();
+    direct.fiscal = lowered.value().fiscal();
+    direct.fiscal->credit_cap_per_planet = f(1'000'000'000);
+    direct.player_economy.emplace();
+    for (const auto& player : direct.players) direct.player_economy->players.push_back({player.player_id, {}, {}, 0, 0});
+    const auto refused = gc::validate_setup(direct);
+    expect(!refused && names_all(refused.error().message), "the refusal names the tag, the value, the planets and the highest value allowed");
+}
+// #8687: a type that production never offers is booked to the layer and file that define it, not to the stock game.
+void unoffered_types_name_their_layer() {
+    struct Tree {
+        std::filesystem::path root = std::filesystem::temp_directory_path() /
+            ("eawr-unoffered-types-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ~Tree() { eawr::testing::remove_temp_directory(root); }
+    } tree;
+    const auto write = [&](const char* layer, const char* name, const std::string_view xml) {
+        std::filesystem::create_directories(tree.root / layer / "XML");
+        std::ofstream out(tree.root / layer / "XML" / name); out << xml;
+    };
+    write("stock", "GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write("stock", "FactionFiles.xml", "<Faction_Files/>");
+    write("stock", "CampaignFiles.xml", "<Campaign_Files/>");
+    write("stock", "HardpointDataFiles.xml", "<Hard_Point_Files/>");
+    write("stock", "SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("stock", "Objects.xml", R"xml(<Types><SpaceUnit Name="StockShip"><Behavior>DUMMY_STARSHIP</Behavior>
+        <Build_Tab_Space_Units>Yes</Build_Tab_Space_Units></SpaceUnit></Types>)xml");
+    write("mod", "GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File><File>ModObjects.xml</File></Game_Object_Files>");
+    write("mod", "ModObjects.xml", R"xml(<Types>
+        <SpaceUnit Name="ModShip"><Behavior>DUMMY_STARSHIP</Behavior><Build_Tab_Space_Units>Yes</Build_Tab_Space_Units></SpaceUnit>
+        <SpaceUnit Name="ModVariant"><Variant_Of_Existing_Type>StockShip</Variant_Of_Existing_Type></SpaceUnit></Types>)xml");
+    const std::vector<eawr::vfs::MountSpec> mounts{{"mod", tree.root / "mod", "data", {}}, {"stock", tree.root / "stock", "data", {}}};
+    const auto files = eawr::vfs::Vfs::mount(mounts).value();
+    const auto loaded = eawr::data::load_catalog(files, eawr::data::Profile::foc).value();
+    const auto types = eawr::units::galactic_type_table(loaded.catalog);
+    eawr::core::LoadNoteBuffer buffer;
+    for (const auto* name : {"StockShip", "ModShip", "ModVariant"}) {
+        const auto* type = types.find(name);
+        const auto resolved = loaded.catalog.resolve(name, eawr::data::Category::game_object);
+        const auto* tab = resolved ? resolved.value().value("Build_Tab_Space_Units") : nullptr;
+        expect(type && tab, "the unoffered-type fixture loads its three types with a build tab");
+        if (type && tab) cp::campaign_unoffered_type_note(&buffer, loaded.catalog, *type, tab->value, "Build_Cost_Credits is below 1");
+    }
+    eawr::core::LoadNoteCollector collector;
+    collector.merge(buffer);
+    const auto notes = collector.snapshot();
+    const auto booked = [&](const std::string_view object, const std::string_view layer, const std::string_view file) {
+        return std::count_if(notes.begin(), notes.end(), [&](const auto& note) {
+            return note.code == "EAWR-LOAD-1240" && note.object == object && note.layer.mod_id == layer && note.file == file
+                && note.line && note.action == eawr::core::LoadAction::skipped_object; }) == 1;
+    };
+    expect(notes.size() == 3, "one note per unoffered type");
+    expect(booked("StockShip", "stock", "data/xml/objects.xml"), "a stock type is booked to the stock file");
+    expect(booked("ModShip", "mod", "data/xml/modobjects.xml"), "a mod type is booked to the mod file");
+    expect(booked("ModVariant", "mod", "data/xml/modobjects.xml"),
+        "a mod variant that inherits its build tab from stock is booked to the mod file that defines it");
+    eawr::core::degradation::reset_for_tests();
+    eawr::core::degradation::SessionInfo session;
+    session.mods = {"1125571106"}; session.mod_layers = {"mod"};
+    eawr::core::degradation::begin_session(std::move(session));
+    eawr::core::degradation::record_load_notes(notes);
+    std::uint64_t mod_rows{}, stock_rows{};
+    for (const auto& row : eawr::core::degradation::snapshot().classes) if (row.code == "EAWR-LOAD-1240")
+        (row.source == "1125571106" ? mod_rows : stock_rows) += row.objects;
+    expect(mod_rows == 2 && stock_rows == 1, "the degradation ledger counts the mod's skipped types under the mod");
+    eawr::core::degradation::reset_for_tests();
 }
 void signed_loader_campaign() {
     expect(gc::observer_detail::nearby({}, {f(4), {}, {}}, f(-5))
@@ -1171,10 +1392,7 @@ void installed() {
                   << " clean_publications=" << clean_publications << " projection_us=" << us << " step_us=" << step_us << '\n';
     }
 }
-// #10793: a story SET_TECH_LEVEL (and SET_MAX_TECH_LEVEL) past the supported level is declined with a note in the trail;
-// the campaign runs on with the account as it was.
-void story_tech_limit() {
-    namespace story = gc::story;
+gc::GalacticSetup story_reward_config() {
     auto config = gc::synthetic_galaxy({7, 4, 2, 1, 1, false});
     config.debug_commands = false;
     config.player_economy = gc::PlayerEconomySetup{{{1, f(0), f(100), 2, 5}, {2, f(0), f(100), 2, 5}}};
@@ -1190,6 +1408,13 @@ void story_tech_limit() {
         production.target_owner = 1; production.starbase_owner = 1; production.ground_occupier = 1;
         config.production->planets.push_back(production);
     }
+    return config;
+}
+// #10793: a story SET_TECH_LEVEL (and SET_MAX_TECH_LEVEL) past the supported level is declined with a note in the trail;
+// the campaign runs on with the account as it was.
+void story_tech_limit() {
+    namespace story = gc::story;
+    const auto config = story_reward_config();
     for (const auto workers : {1U, 8U}) {
         auto created = cp::GameSession::create(config);
         if (!created) std::cerr << created.error().message << '\n';
@@ -1216,9 +1441,226 @@ void story_tech_limit() {
         expect(account.current_tech == 2 && account.maximum_tech == 5, "both rewards are declined and change nothing");
     }
 }
+// WST-20/41 (#12408): the original gives a reward inside its event. The level a story sets therefore reaches the events that are
+// alive then, and what they trigger runs at once; an event that the reward's own event wakes, or that event armed again, waits
+// for the next change. A replay repeats a step's world effects before the story runs and still tells them at the same moments.
+// Equal on 1/2/4/8 workers, after a load and in a replay.
+void story_tech_reaches_only_live_events() {
+    namespace story = gc::story;
+    namespace ck = eawr::checkpoint;
+    constexpr const char* file = "tech.xml";
+    const auto config = story_reward_config();
+    story::SubPlotDef plot; plot.name = file; plot.owner = 1;
+    const auto add = [&](const char* name, const char* type, const char* first, const char* sets) -> story::EventDef& {
+        story::EventDef event; event.name = name; event.type = type; event.params[0] = {first};
+        if (sets) { event.reward_type = "SET_TECH_LEVEL"; event.reward_params[0] = {"Rebel"}; event.reward_params[1] = {sets}; }
+        plot.events.push_back(std::move(event)); return plot.events.back();
+    };
+    add("GO", "STORY_CLICK_GUI", "GO", "3");
+    add("AFTER_GO", "STORY_TECH_LEVEL", "3", nullptr).prereqs = {{"GO"}};
+    add("ARMED", "STORY_TECH_LEVEL", "3", "4");
+    // Level 4, the one ARMED sets: at 3 it would still hear GO's level, whose walk reaches it after ARMED has woken it.
+    add("AFTER_ARMED", "STORY_TECH_LEVEL", "4", nullptr).prereqs = {{"ARMED"}};
+    add("AGAIN", "STORY_TECH_LEVEL", "4", "4").perpetual = true;
+    add("LATER", "STORY_CLICK_GUI", "LATER", "4");
+    const auto configure = [&](cp::GameSession& game) -> Result<void> {
+        if (auto installed = game.install_story({}, {{1, file}}, {plot}); !installed) return installed;
+        return cp::bind_story_rewards(game, ::plan(), data());
+    };
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto created = cp::GameSession::create(config);
+        expect(bool(created), "the story tech campaign is created"); if (!created) return;
+        auto game = std::move(created).value();
+        expect(bool(configure(game)), "the tech story and its rewards install");
+        std::uint64_t sequence{};
+        const auto step = [&](cp::GameSession& owner, const char* click) {
+            if (click) expect(bool(owner.submit({{owner.completed_tick(), {1}, ++sequence}, gc::GuiClick{click}})), "the story click is accepted");
+            const auto stepped = owner.step(executor);
+            if (!stepped) std::cerr << stepped.error().message << '\n';
+            expect(bool(stepped), "the story tech step completes");
+            std::string trail;
+            if (stepped) for (const auto& row : stepped.value().story_triggers) trail += row.event + ":" + row.outcome + ";";
+            return trail;
+        };
+        const auto fired = [&](const cp::GameSession& owner, const char* name) { return owner.story_engine()->triggered(file, name); };
+        const auto live = [](const cp::GameSession& owner) { return owner.state_sha256() + owner.story_engine()->digest(); };
+        // The recording so far, stepped to its end: the same events in the same order, and nothing given a second time.
+        const auto replays = [&](const cp::GameSession& source, const std::string& expected, const std::string& what) {
+            const auto recording = source.record();
+            auto copy = cp::GameSession::from_replay(recording);
+            expect(copy && bool(configure(copy.value())), what + " rebuilds"); if (!copy) return;
+            std::string replayed;
+            while (copy.value().completed_tick() < recording.final_tick_count) {
+                const auto stepped = copy.value().step(executor);
+                if (!stepped) std::cerr << what << ": " << stepped.error().message << '\n';
+                expect(bool(stepped), what + " steps"); if (!stepped) return;
+                for (const auto& row : stepped.value().story_triggers) replayed += row.event + ";";
+            }
+            if (replayed != expected) std::cerr << what << " triggers " << replayed << '\n';
+            expect(replayed == expected, what + " triggers the same events in the same order");
+            expect(copy.value().galaxy().native_effects().size() == source.galaxy().native_effects().size(), what + " adds nothing to the journal");
+            expect(!copy.value().galaxy().replaying_native_effects() && live(copy.value()) == live(source), what + " ends in the live state");
+        };
+        { // GO in the first step: the plots start from the level before its reward, also in a replay, which has already repeated it.
+            auto early = cp::GameSession::create(config);
+            expect(early && bool(configure(early.value())), "the first-step story installs"); if (!early) return;
+            const auto trail = step(early.value(), "GO");
+            if (trail != "AGAIN:applied;ARMED:applied;GO:applied;") std::cerr << "first step triggers " << trail << '\n';
+            expect(trail == "AGAIN:applied;ARMED:applied;GO:applied;" && !fired(early.value(), "AFTER_GO") && !fired(early.value(), "AFTER_ARMED"),
+                "a reward of the first step reaches the events alive then");
+            replays(early.value(), "AGAIN;ARMED;GO;", "a recording of the first step");
+            expect(step(early.value(), nullptr).empty(), "the step after it triggers nothing");
+            replays(early.value(), "AGAIN;ARMED;GO;", "a recording that goes on after a first-step reward");
+            sequence = 0;
+        }
+        expect(step(game, nullptr).empty(), "the starting level triggers nothing");
+        const auto first = step(game, "GO");
+        if (first != "AGAIN:applied;ARMED:applied;GO:applied;") std::cerr << "story tech triggers " << first << '\n';
+        expect(first == "AGAIN:applied;ARMED:applied;GO:applied;", "each new level triggers the armed events inside the reward that set it");
+        expect(!fired(game, "AFTER_GO") && !fired(game, "AFTER_ARMED"), "a level a reward sets does not reach the event that reward's event wakes");
+        replays(game, "AGAIN;ARMED;GO;", "a recording that ends on GO");
+
+        const auto identities = ck::game_identities(config);
+        ck::GameLoadOptions options; options.script_requirement = cp::ScriptRequirement::none; options.configure_session = configure;
+        const auto saved = ck::save_game_checkpoint(game, identities);
+        expect(bool(saved), "the story tech campaign saves"); if (!saved) return;
+        auto loaded = ck::load_game_checkpoint(saved.value(), identities, options, executor);
+        if (!loaded) std::cerr << loaded.error().message << '\n';
+        expect(bool(loaded), "the story tech save loads"); if (!loaded) return;
+        const auto finish = [&](cp::GameSession& owner) {
+            const auto trail = step(owner, "LATER");
+            if (&owner == &game) replays(owner, "AGAIN;ARMED;GO;AGAIN;LATER;", "a recording that ends on LATER");
+            return trail + step(owner, nullptr);
+        };
+        const auto before = sequence;
+        const auto last = finish(game);
+        expect(last == "AGAIN:applied;LATER:applied;", "the next change reaches the perpetual event once");
+        expect(fired(game, "AFTER_GO") && fired(game, "AFTER_ARMED"), "and the events that the earlier rewards woke");
+        sequence = before;
+        expect(finish(loaded.value().session) == last && live(loaded.value().session) == live(game), "the loaded campaign tells the same levels");
+
+        const auto later = ck::save_game_checkpoint(game, identities);
+        expect(bool(later), "the finished story tech campaign saves"); if (!later) return;
+        auto rebuilt = ck::replay_game_checkpoint_for_testing(later.value(), identities, options, executor);
+        if (!rebuilt) std::cerr << rebuilt.error().message << '\n';
+        expect(rebuilt && live(rebuilt.value().session) == live(game), "a save rebuilt from its journal tells the levels at the same moments");
+        const auto recording = game.record();
+        auto copy = cp::GameSession::from_replay(recording);
+        expect(copy && bool(configure(copy.value())), "the story tech recording rebuilds"); if (!copy) return;
+        std::string replayed;
+        while (copy.value().completed_tick() < recording.final_tick_count) {
+            const auto stepped = copy.value().step(executor);
+            if (!stepped) std::cerr << stepped.error().message << '\n';
+            expect(bool(stepped), "the story tech recording steps"); if (!stepped) return;
+            for (const auto& row : stepped.value().story_triggers) replayed += row.event + ";";
+            if (copy.value().completed_tick() == 2)
+                expect(!fired(copy.value(), "AFTER_GO") && !fired(copy.value(), "AFTER_ARMED"), "the replay holds a reward's level back from the events it wakes");
+        }
+        if (replayed != "AGAIN;ARMED;GO;AGAIN;LATER;") std::cerr << "replayed story tech triggers " << replayed << '\n';
+        expect(replayed == "AGAIN;ARMED;GO;AGAIN;LATER;" && live(copy.value()) == live(game), "the replay triggers the same events in the same order");
+        const auto result = first + last + live(game);
+        if (workers == 1U) reference = result;
+        expect(result == reference, "story tech levels are equal on 1/2/4/8 workers");
+    }
+}
+// WST-20/33: a CREDITS reward is told inside the reward: the armed event hears it, an event that waits for the paying one hears the
+// next payment only. A replay, which applies the journaled payment before the step's story service, tells the plots the same. Also
+// when the recording ends with the paying step.
+void story_credits_replay() {
+    namespace story = gc::story;
+    auto config = gc::synthetic_galaxy({7, 4, 2, 1, 1, false});
+    config.player_economy = gc::PlayerEconomySetup{{{1, f(250), f(10000), 2, 5}, {2, f(250), f(10000), 2, 5}}};
+    config.rules.maximum_fleet_movement_distance = f(10000);
+    config.rules.fiscal_cycle_frames = 1000;
+    config.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
+    config.fiscal = gc::FiscalSetup{f(2500), {{1, true, f(1)}, {2, true, f(1)}}, {}};
+    for (const auto& planet : config.planets) config.fiscal->planets.push_back({planet.id, f(10)});
+    const eawr::platform::ThreadWorkerAdapter executor(2U);
+    const auto bind = [](cp::GameSession& game) {
+        story::SubPlotDef plot; plot.name = "pay.xml"; plot.owner = 1;
+        const auto add = [&](const char* name, const char* type, std::vector<std::string> first, const char* after, const char* pays) {
+            story::EventDef event; event.name = name; event.type = type; event.params[0] = std::move(first);
+            if (after) event.prereqs = {{after}};
+            event.reward_type = "CREDITS"; event.reward_params[0] = {pays};
+            plot.events.push_back(std::move(event));
+        };
+        add("PAY", "STORY_ELAPSED", {"1"}, nullptr, "100");
+        add("RICH", "STORY_ACCUMULATE", {"300"}, nullptr, "7"); // its own payment is told inside PAY's, so LATE does not hear that either
+        add("LATE", "STORY_ACCUMULATE", {"300"}, "PAY", "5");
+        add("AGAIN", "STORY_ELAPSED", {"2"}, nullptr, "10");
+        return bool(game.install_story({}, {{1, "pay.xml"}}, {plot})) && bool(cp::bind_story_rewards(game, plan(), data()));
+    };
+    std::size_t paid_at{};
+    for (const bool ends_with_payment : {false, true}) {
+        auto created = cp::GameSession::create(config);
+        expect(created && bind(created.value()), "the paying story installs"); if (!created) return;
+        auto game = std::move(created).value();
+        std::vector<std::pair<std::string, std::string>> live;
+        const auto run = [&](cp::GameSession& session) {
+            const auto step = session.step(executor);
+            if (!step) std::cerr << step.error().message << '\n';
+            expect(bool(step), "the paying story's step completes");
+            std::string fired; if (step) for (const auto& row : step.value().story_triggers) fired += row.event + ' ';
+            return std::pair{fired, session.state_sha256()};
+        };
+        const std::size_t steps = ends_with_payment ? paid_at + 1 : 75;
+        std::string order;
+        for (std::size_t i = 0; i < steps; ++i) {
+            live.push_back(run(game));
+            order += live.back().first;
+            if (live.back().first == "RICH PAY ") paid_at = i;
+        }
+        if (order != "RICH PAY LATE AGAIN " && !ends_with_payment) std::cerr << "payments in order " << order << '\n';
+        expect(order == (ends_with_payment ? "RICH PAY " : "RICH PAY LATE AGAIN "),
+            "WST-20 the armed event hears the payment inside its reward, the event the payer wakes hears only the next one");
+        expect(paid_at && game.galaxy().snapshot()->player_economy()->players.front().credits == f(ends_with_payment ? 357 : 372),
+            "every reward pays once");
+        auto copy = cp::GameSession::from_replay(game.record());
+        expect(copy && bind(copy.value()), "the recording rebuilds with the reward owner"); if (!copy) return;
+        for (std::size_t i = 0; i < steps; ++i) {
+            const auto again = run(copy.value());
+            if (again == live[i]) continue;
+            std::cerr << "step " << i << " of " << steps << ": '" << again.first << "' for '" << live[i].first << "'\n";
+            expect(false, "the replay repeats the story step"); break;
+        }
+    }
+}
+// LSA-48: a SET_TECH_LEVEL level is an integer field held at 0 from below, a CREDITS amount a float field.
+void story_reward_numbers() {
+    namespace story = gc::story;
+    auto config = story_reward_config();
+    for (auto& row : config.player_economy->players) row.credit_cap = f(1000000); // no payment is cut
+    struct Row { const char* reward; const char* text; std::int64_t tech; Fixed credits; };
+    const Row rows[] = {{"SET_TECH_LEVEL", "3.7", 3, f(0)}, {"SET_TECH_LEVEL", "-2", 0, f(0)}, {"SET_TECH_LEVEL", "4th", 4, f(0)},
+        {"SET_TECH_LEVEL", "three", 0, f(0)}, {"CREDITS", "2.5", 2, Fixed::from_raw(5 * Fixed::scale / 2)}, {"CREDITS", "7 credits", 2, f(7)},
+        {"CREDITS", "some", 2, f(0)}, {"CREDITS", "1e30", 2, f(0)}};
+    for (const auto& row : rows) {
+        const auto paid = [&](const bool with_reward) {
+            auto game = cp::GameSession::create(config).value();
+            story::SubPlotDef plot; plot.name = "pay.xml"; plot.owner = 1;
+            story::EventDef event; event.name = "PAY"; event.type = "STORY_CLICK_GUI"; event.params[0] = {"pay"};
+            const bool tech = std::string_view(row.reward) == "SET_TECH_LEVEL";
+            event.reward_type = row.reward; event.reward_params[0] = {tech ? "Rebel" : row.text};
+            if (tech) event.reward_params[1] = {row.text};
+            plot.events.push_back(std::move(event));
+            expect(bool(game.install_story({}, {{1, "pay.xml"}}, {plot})), "the reward story installs");
+            expect(bool(cp::bind_story_rewards(game, plan(), data())), "the stock reward provider binds");
+            if (with_reward) expect(bool(game.submit({{0, {1}, 1}, gc::GuiClick{"pay"}})), "the story click is accepted");
+            const eawr::sim::InlineExecutor executor;
+            for (int i = 0; i < 10; ++i) expect(bool(game.step(executor)), "an odd reward number never stops the session");
+            return game.galaxy().snapshot()->player_economy()->players.front();
+        };
+        const auto before = paid(false), after = paid(true);
+        const std::string label = std::string(row.reward) + " '" + row.text + "'";
+        expect(after.current_tech == row.tech, "LSA-48: tech level after " + label);
+        expect(after.credits.raw() - before.credits.raw() == row.credits.raw(), "LSA-48: credits paid by " + label);
+    }
+}
 } // namespace
 int case_galactic_campaign_setup_tests(int argc, const char* const[]) try {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); }
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); long_lists_load_whole(); credit_cap_message(); unoffered_types_name_their_layer(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); story_tech_reaches_only_live_events(); story_credits_replay(); story_reward_numbers(); }
     return galactic_test::failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {
     std::cerr << "FAIL: uncaught: " << error.what() << '\n';

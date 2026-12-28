@@ -1,17 +1,22 @@
 #include "render_test_support.hpp"
+#include "eawr/presentation/particles/prewarmed_capacity.hpp"
 #include "eawr/presentation/particles/catchup_screen_space.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
 #include "particle_adapter.hpp"
 #include "particle_latch.hpp"
 #include "particle_reuse.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -167,9 +172,11 @@ struct AttachmentScript final {
     std::size_t created{}, destroyed{};
 };
 
-AttachmentScript play_attachments(const bool batched, const particles::StepExecutor* executor) {
+AttachmentScript play_attachments(const bool batched, const particles::StepExecutor* executor,
+                                  const particles::ParticleStorage storage = particles::ParticleStorage::full) {
     RecordingBackend backend;
     particles::EffectRegistry registry(backend);
+    registry.set_storage(storage);
     registry.set_executor(executor);
     std::vector<particles::AttachmentLifecycle> lives;
     constexpr std::size_t count = 24;
@@ -183,6 +190,13 @@ AttachmentScript play_attachments(const bool batched, const particles::StepExecu
             system.emitters[1].creator_id = 40;
             system.emitters[1].parent_emitter = 0;
             system.emitters[1].bursting = true;
+        }
+        if (index % 5 == 2) {
+            // Two bursts and no more, again in every generation.
+            for (auto& emitter : system.emitters) {
+                emitter.bursting = true; emitter.particles_per_interval = 6;
+                emitter.spawn_interval = 0.1F; emitter.stop_time = 0.2F;
+            }
         }
         system.leave_particles = index % 4 != 0;
         for (std::size_t emitter = 0; emitter < system.emitters.size(); ++emitter)
@@ -938,6 +952,142 @@ void test_offscreen_updates_and_bounds() {
     }
 }
 
+void test_needed_storage() {
+    const ThreadExecutor one(1), two(2), four(4), eight(8);
+    test_needed_storage_matches_full_on_workers([&](const std::size_t workers) -> const particles::StepExecutor* {
+        return workers == 1 ? &one : workers == 2 ? &two : workers == 4 ? &four : &eight;
+    });
+    // An effect that is hidden and comes back starts again, with each of the three reappearance policies.
+    const auto full = play_attachments(false, nullptr);
+    expect(same_attachments(full, play_attachments(false, nullptr, particles::ParticleStorage::needed)),
+        "an effect that comes back is the same with both storages");
+    for (const particles::StepExecutor* executor : std::array<const particles::StepExecutor*, 4>{&one, &two, &four, &eight})
+        expect(same_attachments(full, play_attachments(true, executor, particles::ParticleStorage::needed)),
+            "an effect that comes back is the same on 1, 2, 4 and 8 workers");
+    // Out of the camera's view it saves up time and steps with it when it returns.
+    const auto pan = [](const particles::ParticleStorage storage) {
+        CullingBackend backend;
+        particles::EffectRegistry registry(backend);
+        registry.set_storage(storage);
+        std::vector<particles::EffectHandle> handles;
+        for (std::uint32_t index = 0; index < 6; ++index) {
+            auto system = culling_system();
+            system.emitters.front().spawn_interval = 0.1F;
+            system.emitters.front().stop_time = index % 2 == 0 ? 0.2F : 0.0F;
+            system.emitters.front().lifetime = 3;
+            handles.push_back(registry.spawn(system, 60 + index, particles::authored_request(system)).value());
+        }
+        std::vector<particles::EffectFrameStats> stats, all;
+        for (int frame = 0; frame < 90; ++frame) {
+            backend.view = box_view(frame / 10 % 2 == 0 ? 0.0F : 100.0F);
+            expect(bool(registry.advance_all(handles, 1.0F / 30.0F, test_camera(), stats))
+                && bool(registry.present_all(handles, test_camera())), "the panned batch runs");
+            all.insert(all.end(), stats.begin(), stats.end());
+        }
+        return std::pair{all, backend.recording.record};
+    };
+    const auto wide = pan(particles::ParticleStorage::full), tight = pan(particles::ParticleStorage::needed);
+    bool same = wide.second == tight.second && wide.first.size() == tight.first.size();
+    for (std::size_t index = 0; same && index < wide.first.size(); ++index) same = same_stats(wide.first[index], tight.first[index]);
+    expect(same, "an effect that leaves the view and returns is the same with both storages");
+}
+
+namespace {
+// Map effects as a battle runs them: all start together, one 30 Hz sample at a time. They stand outside the view up to
+// sample `enter`, then inside it, and outside again from sample `leave`.
+struct HiddenRun final {
+    std::vector<std::uint64_t> steps;                             // effects advanced, per sample
+    std::vector<std::vector<particles::EffectFrameStats>> stats;  // per sample
+    std::vector<std::uint64_t> uploads;
+};
+HiddenRun play_hidden(const bool spread, const particles::StepExecutor* executor, const std::size_t count,
+                      const int samples, const int enter, const int leave) {
+    CullingBackend backend;
+    particles::EffectRegistry registry(backend);
+    registry.set_executor(executor);
+    registry.set_spread_hidden_steps(spread);
+    std::vector<particles::EffectHandle> handles;
+    auto system = culling_system();
+    system.emitters.front().stop_time = 0.0F;         // emits for good
+    system.emitters.front().spawn_interval = 0.07F;   // never due exactly on a sample
+    for (std::size_t index = 0; index < count; ++index)
+        handles.push_back(registry.spawn(system, 70U + static_cast<std::uint32_t>(index), 128).value());
+    HiddenRun run;
+    std::vector<particles::EffectFrameStats> stats;
+    const auto camera = test_camera();
+    for (int sample = 0; sample < samples; ++sample) {
+        backend.view = box_view(sample >= enter && sample < leave ? 0.0F : 100.0F);
+        const auto before = registry.work().steps;
+        expect(bool(registry.advance_all(handles, 1.0F / 30.0F, camera, stats))
+            && bool(registry.present_all(handles, camera)), "hidden batch runs");
+        run.steps.push_back(registry.work().steps - before);
+        run.stats.push_back(stats);
+    }
+    run.uploads = backend.recording.record;
+    return run;
+}
+}
+
+// Effects out of view that started or left the view together share their steps out over the samples (PS-38, our rule).
+void test_hidden_steps_spread() {
+    constexpr std::size_t count = 602;
+    constexpr int samples = 31;
+    const auto together = play_hidden(false, nullptr, count, samples, samples, samples);
+    const auto spread = play_hidden(true, nullptr, count, samples, samples, samples);
+    // The first sample starts every effect either way.
+    expect(together.steps[0] == count && spread.steps[0] == count, "every effect starts in the first sample");
+    std::uint64_t together_total = 0, spread_total = 0;
+    for (std::size_t sample = 1; sample < static_cast<std::size_t>(samples); ++sample) {
+        expect(together.steps[sample] == (sample % 3 == 0 ? count : 0U), "unspread, all hidden effects step in one sample of three");
+        expect(spread.steps[sample] == count / 3 || spread.steps[sample] == count / 3 + 1, "spread, a sample steps its third");
+        together_total += together.steps[sample];
+        spread_total += spread.steps[sample];
+        for (const auto& stats : spread.stats[sample])
+            expect(stats.deferred_seconds < 0.1F, "no hidden effect saves up more than the original's limit");
+    }
+    expect(together_total == spread_total, "spreading adds no steps");
+    // In view for five samples, then out again together: the shares come back.
+    const auto left = play_hidden(true, nullptr, count, samples, 10, 15);
+    for (std::size_t sample = 11; sample <= 15; ++sample)
+        expect(left.steps[sample] == count, "an effect in view steps in every sample");
+    for (std::size_t sample = 16; sample < static_cast<std::size_t>(samples); ++sample)
+        expect(left.steps[sample] == count / 3 || left.steps[sample] == count / 3 + 1, "effects that left the view together are spread again");
+
+    const auto serial = play_hidden(true, nullptr, 40, samples, 10, 15);
+    const ThreadExecutor one(1), two(2), four(4), eight(8);
+    for (const particles::StepExecutor* executor : std::array<const particles::StepExecutor*, 4>{&one, &two, &four, &eight}) {
+        const auto other = play_hidden(true, executor, 40, samples, 10, 15);
+        bool same = serial.steps == other.steps && serial.uploads == other.uploads;
+        for (std::size_t sample = 0; same && sample < serial.stats.size(); ++sample)
+            for (std::size_t index = 0; index < serial.stats[sample].size(); ++index)
+                same = same && same_stats(serial.stats[sample][index], other.stats[sample][index])
+                    && serial.stats[sample][index].deferred_seconds == other.stats[sample][index].deferred_seconds;
+        expect(same, "spread steps are the same on 1, 2, 4 and 8 workers");
+    }
+}
+
+// Coming into view an effect takes all its saved time at once, spread or not, whatever it had saved by then.
+void test_spread_effect_enters_view_like_before() {
+    constexpr std::size_t count = 6;
+    for (int enter = 1; enter <= 9; ++enter) {
+        const auto before = play_hidden(false, nullptr, count, enter + 2, enter, enter + 2);
+        const auto spread = play_hidden(true, nullptr, count, enter + 2, enter, enter + 2);
+        const auto entered = static_cast<std::size_t>(enter) + 1;
+        const float elapsed = static_cast<float>(enter + 2) / 30.0F;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& old = before.stats[entered][index];
+            const auto& now = spread.stats[entered][index];
+            expect(old.deferred_seconds == 0 && now.deferred_seconds == 0 && close(old.elapsed_seconds, elapsed)
+                && close(now.elapsed_seconds, elapsed), "the first update in view takes all the saved time");
+            expect(now.particles == old.particles && now.particles > 0, "an effect comes into view with the particles it had before");
+            // The registry numbers effects from 1, so every third one waits the full limit and keeps its old steps.
+            if (index % 3 == 1) expect(same_stats(old, now) && old.hash == now.hash, "an effect on the original's timing is unchanged bit for bit");
+        }
+    }
+    const auto before = play_hidden(false, nullptr, count, 12, 0, 12), spread = play_hidden(true, nullptr, count, 12, 0, 12);
+    expect(before.steps == spread.steps && before.uploads == spread.uploads, "effects in view are not touched");
+}
+
 // L1.2 gate (a): a latched culling frame gives the group counts and streams of the live path, whatever the live source
 // does between the kick and the owner's reads (a lane thread would see an empty camera map there: fail open).
 void test_culling_latch_matches_live() {
@@ -1671,6 +1821,427 @@ void test_clean_present_resubmits_deferred_moved_instance() {
         "then the frame is clean again");
 }
 
+// What reaches the screen from a backend that draws additive billboards as instanced rows, as the Godot backend does: the
+// held streams, which of them are shown, and the one camera every row is expanded with.
+class ScreenBackend final : public particles::RenderBackend {
+public:
+    std::uint64_t create_emitter(const particles::EmitterRenderPlan&) override { return next_++; }
+    std::uint64_t create_row_emitter(const particles::EmitterRenderPlan& plan) override {
+        if (particles::instanceable_plan(plan)) rows_.insert(next_);
+        return next_++;
+    }
+    [[nodiscard]] bool instanced(const std::uint64_t id) const noexcept override { return rows_.contains(id); }
+    void update_emitter(const std::uint64_t id, const particles::VertexStream& stream) override {
+        ++uploads;
+        held[id] = particles::stream_hash(stream);
+        if (stream.instanced_rows != 0) row_camera = stream.row_camera;
+    }
+    void empty_emitter(const std::uint64_t id, bool) override { held.erase(id); }
+    void destroy_emitter(const std::uint64_t id) override { held.erase(id); shown.erase(id); }
+    void set_emitter_visible(const std::uint64_t id, const bool value) override { shown[id] = value; }
+    void observe_camera(const particles::CameraFrame& camera) override { row_camera = camera; }
+    [[nodiscard]] particles::CullingFrame culling_frame() const override { return view; }
+    [[nodiscard]] bool overlapped_commit_safe() const noexcept override { return true; }
+    [[nodiscard]] bool same_screen(const ScreenBackend& other) const {
+        const auto same = [](const particles::Vec3 a, const particles::Vec3 b) {
+            return std::bit_cast<std::array<std::uint32_t, 3>>(a) == std::bit_cast<std::array<std::uint32_t, 3>>(b);
+        };
+        // An emitter shows from its first upload until it is hidden.
+        const auto drawn = [](const ScreenBackend& backend, const std::uint64_t id) {
+            const auto found = backend.shown.find(id);
+            return found == backend.shown.end() || found->second;
+        };
+        for (const auto& [id, hash] : held) {
+            if (drawn(*this, id) != drawn(other, id)) return false;
+            // A hidden emitter may hold older geometry: it is built again before it is shown.
+            if (drawn(*this, id) && (!other.held.contains(id) || other.held.at(id) != hash)) return false;
+        }
+        return held.size() == other.held.size()
+            && same(row_camera.right, other.row_camera.right) && same(row_camera.up, other.row_camera.up);
+    }
+    particles::CullingFrame view{};
+    particles::CameraFrame row_camera{};
+    std::map<std::uint64_t, std::uint64_t> held;
+    std::map<std::uint64_t, bool> shown;
+    std::size_t uploads{};
+private:
+    std::set<std::uint64_t> rows_;
+    std::uint64_t next_{1};
+};
+
+// A present where only the camera or the culling frame changed keeps the streams that hold nothing of either: instanced
+// rows and world-plane quads whatever the camera does, billboard quads while it only pans, a depth-sorted emitter while
+// it only turns, a kite never. The rebuilding twin must show the same screen after every present, on 1 to 8 workers.
+void test_camera_present_keeps_streams() {
+    const particles::Basis3 identity{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}};
+    const auto system = [](const std::uint32_t renderer, const std::uint32_t blend, const bool sorted, const bool linked) {
+        particles::SystemDefinition made;
+        auto emitter = spray_emitter();
+        emitter.renderer_id = renderer;
+        emitter.blend_mode = blend;
+        emitter.depth_sort = sorted;
+        if (renderer == 52) emitter.tail_size = 3;
+        if (linked) emitter.translater_id = 26;
+        made.emitters.push_back(emitter);
+        return made;
+    };
+    enum Kind : std::size_t { rows, flat, billboard, flat_sorted, kite, linked_rows, count };
+    const std::array<particles::SystemDefinition, count> systems{system(22, 1, false, false), system(28, 2, false, false),
+        system(22, 2, false, false), system(28, 2, true, false), system(52, 1, false, false), system(22, 1, false, true)};
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const ThreadExecutor executor(threads);
+        TwinRegistries<ScreenBackend> twin;
+        twin.rebuilt->set_executor(&executor);
+        twin.clean->set_executor(&executor);
+        std::array<particles::EffectHandle, count> handles;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto seed = 70U + static_cast<std::uint32_t>(index);
+            const auto a = twin.rebuilt->spawn(systems[index], seed, 128);
+            const auto b = twin.clean->spawn(systems[index], seed, 128);
+            expect(bool(a) && bool(b) && a.value() == b.value(), "twin registries spawn alike");
+            if (!a || !b) return;
+            handles[index] = a.value();
+            twin.both("twin frames", [&](particles::EffectRegistry& registry) {
+                return registry.set_frame(handles[index], {{static_cast<float>(index) * 0.25F, 0.0F, 0.0F}, identity});
+            });
+        }
+        auto camera = test_camera();
+        std::vector<particles::EffectFrameStats> stats_a, stats_b;
+        const auto advance = [&](const float delta) {
+            expect(bool(twin.rebuilt->advance_all(handles, delta, camera, stats_a))
+                && bool(twin.clean->advance_all(handles, delta, camera, stats_b)), "twin advances");
+        };
+        // Which effects the clean twin built in one present of all of them, read from its work counts.
+        const auto present = [&](const std::uint64_t kept, const char* when) {
+            const auto before = twin.clean->work();
+            expect(bool(twin.rebuilt->present_all(handles, camera)) && bool(twin.clean->present_all(handles, camera)), "twin presents");
+            const auto after = twin.clean->work();
+            expect(twin.rebuilt_backend.same_screen(twin.clean_backend) && twin.clean_backend.same_screen(twin.rebuilt_backend), when);
+            expect(after.presents_camera - before.presents_camera == kept && after.presents - before.presents == count - kept, when);
+        };
+        for (int frame = 0; frame < 6; ++frame) advance(1.0F / 30.0F);
+        // Both twins open on the same view, so the first present after a step has nothing to do.
+        expect(bool(twin.rebuilt->present_all(handles, camera)) && bool(twin.clean->present_all(handles, camera)), "settling present");
+
+        camera.position.x += 3.0F;
+        present(4, "a panned camera rebuilds the depth sort and the kite only");
+        camera.right = {0.8F, 0.6F, 0.0F};
+        present(4, "a turned camera rebuilds the billboard quads and the kite only");
+        camera.right.y = std::numeric_limits<float>::quiet_NaN();
+        present(0, "nothing is kept for a nonfinite camera");
+        camera = test_camera();
+        present(0, "nor from one");
+
+        // The linked emitter moves with its frame, whatever its stream holds of the camera.
+        camera.position.y += 1.0F;
+        twin.both("twin move", [&](particles::EffectRegistry& registry) {
+            return registry.set_frame(handles[linked_rows], {{1.0F, 1.0F, 0.0F}, identity});
+        });
+        twin.both("twin move", [&](particles::EffectRegistry& registry) {
+            return registry.set_frame(handles[rows], {{1.0F, 2.0F, 0.0F}, identity});
+        });
+        present(3, "a moved emitter with a linked particle is built, one without is kept");
+
+        // Culling: a frame that leaves an effect where it was keeps its streams, one that hides or shows it does not.
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view();
+        present(count, "a culling frame that hides nothing keeps every stream");
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view(1);
+        camera.position.z += 1.0F;
+        present(4, "a moved culling frame with every effect still inside");
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view(100);
+        present(0, "every effect leaves the view");
+        camera.position.z += 1.0F;
+        camera.up = {0.0F, 0.6F, 0.8F};
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view(101);
+        const auto uploads = twin.clean_backend.uploads;
+        present(count, "outside the view a new camera touches nothing");
+        expect(twin.clean_backend.uploads == uploads, "and uploads nothing");
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view();
+        present(0, "back in view every stream is built for the camera of now");
+
+        // The kept streams admit the next update exactly as a rebuild does (PS-38), and the ages stay equal.
+        for (int frame = 0; frame < 4; ++frame) {
+            camera.position.x += 0.5F;
+            present(4, "a pan between two steps");
+            advance(1.0F / 30.0F);
+            expect(twin.rebuilt_backend.same_screen(twin.clean_backend), "a step after kept presents shows the rebuilt screen");
+            bool same = stats_a.size() == stats_b.size();
+            for (std::size_t index = 0; same && index < stats_a.size(); ++index)
+                same = same_stats(stats_a[index], stats_b[index]) && stats_a[index].elapsed_seconds == stats_b[index].elapsed_seconds
+                    && stats_a[index].deferred_seconds == stats_b[index].deferred_seconds;
+            expect(same, "and steps the same particles");
+        }
+
+        // Brightness is no camera change, and the scalar present follows the same rule as the batch.
+        twin.both("twin brightness", [&](particles::EffectRegistry& registry) { return registry.set_brightness(handles[rows], 0.5F); });
+        camera.position.x += 1.0F;
+        present(3, "a dimmed effect is built under a moved camera");
+        camera.position.x += 1.0F;
+        const auto before = twin.clean->work();
+        for (const auto handle : handles)
+            twin.both("twin scalar present", [&](particles::EffectRegistry& registry) { return registry.present(handle, camera); });
+        expect(twin.clean->work().presents_camera - before.presents_camera == 4
+            && twin.rebuilt_backend.same_screen(twin.clean_backend), "a scalar present keeps the same streams");
+    }
+}
+
+// A backend that left an upload undone asks for every stream again, also when the camera moved in that very frame.
+void test_camera_present_resubmits_after_incomplete_update() {
+    IncompleteBackend backend;
+    particles::EffectRegistry registry(backend);
+    particles::SystemDefinition flat;
+    auto emitter = spray_emitter();
+    emitter.renderer_id = 28;
+    flat.emitters.push_back(emitter);
+    const auto handle = registry.spawn(flat, 3, 64);
+    expect(bool(handle), "incomplete-update fixture spawns");
+    if (!handle) return;
+    auto camera = test_camera();
+    std::vector<particles::EffectFrameStats> stats;
+    const std::array<particles::EffectHandle, 1> one{handle.value()};
+    expect(bool(registry.advance_all(one, 0.1F, camera, stats)) && bool(registry.present_all(one, camera)), "first frame");
+    const auto settled = backend.uploads;
+    camera.position.x += 1.0F;
+    expect(bool(registry.present_all(one, camera)) && backend.uploads == settled, "a pan alone uploads nothing");
+    backend.incomplete = 1;
+    camera.position.x += 1.0F;
+    expect(bool(registry.present_all(one, camera)) && backend.uploads > settled, "an undone upload gets the stream again");
+    const auto resubmitted = backend.uploads;
+    camera.position.x += 1.0F;
+    expect(bool(registry.present_all(one, camera)) && backend.uploads == resubmitted, "and only once");
+}
+
+// PS-38 puts an update outside the view off until 0.1 s are saved. One that brings no particle into the view keeps the
+// streams of the last build, whether or not linked particles moved with it; the rebuilding twin must hold the same screen, ages and later steps, on 1 to 8 workers.
+void test_put_off_update_keeps_streams() {
+    const particles::Basis3 identity{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}};
+    enum class Kind { world, linked, waiting };
+    for (const Kind kind : {Kind::world, Kind::linked, Kind::waiting}) {
+        particles::SystemDefinition system;
+        auto emitter = spray_emitter();
+        if (kind == Kind::linked) emitter.translater_id = 26;
+        if (kind == Kind::waiting) emitter.start_delay = 1000.0F;  // no particle in this test
+        system.emitters.push_back(emitter);
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const ThreadExecutor executor(threads);
+            TwinRegistries<ScreenBackend> twin;
+            twin.rebuilt->set_executor(&executor);
+            twin.clean->set_executor(&executor);
+            twin.rebuilt->set_stream_hashes(false);  // as the viewer's owners run; hashing asks for the full build
+            twin.clean->set_stream_hashes(false);
+            std::vector<particles::EffectHandle> handles;
+            for (std::uint32_t index = 0; index < 5; ++index) {
+                const auto a = twin.rebuilt->spawn(system, 90U + index, 128);
+                const auto b = twin.clean->spawn(system, 90U + index, 128);
+                expect(bool(a) && bool(b) && a.value() == b.value(), "put-off twins spawn alike");
+                if (!a || !b) return;
+                handles.push_back(a.value());
+            }
+            auto camera = test_camera();
+            const std::vector<std::uint8_t> lifecycle(handles.size(), 1U);
+            std::vector<particles::EffectFrameStats> stats_a, stats_b;
+            float travelled = 0.0F;
+            struct Count final { std::uint64_t deferred, kept; };
+            const auto frame = [&](const float delta) {
+                travelled += 0.02F;
+                camera.position.x += 0.25F;
+                for (std::size_t index = 0; index < handles.size(); ++index) {
+                    twin.both("put-off twin frame", [&](particles::EffectRegistry& registry) {
+                        return registry.set_frame(handles[index], {{static_cast<float>(index) * 0.1F + travelled, 0.0F, 0.0F}, identity});
+                    });
+                }
+                const std::vector<float> deltas(handles.size(), delta);
+                const auto before = twin.clean->work();
+                const auto before_rebuilt = twin.rebuilt->work();
+                expect(bool(twin.rebuilt->advance_all(handles, deltas, camera, stats_a, {}, lifecycle))
+                    && bool(twin.clean->advance_all(handles, deltas, camera, stats_b, {}, lifecycle)), "put-off twins advance");
+                bool same = stats_a.size() == handles.size() && stats_b.size() == handles.size();
+                for (std::size_t index = 0; same && index < stats_a.size(); ++index)
+                    same = same_stats(stats_a[index], stats_b[index]) && stats_a[index].elapsed_seconds == stats_b[index].elapsed_seconds
+                        && stats_a[index].deferred_seconds == stats_b[index].deferred_seconds;
+                expect(same, "a put-off update reports what a rebuild reports");
+                expect(twin.rebuilt_backend.same_screen(twin.clean_backend) && twin.clean_backend.same_screen(twin.rebuilt_backend),
+                    "a put-off update leaves the rebuilt screen");
+                const auto after = twin.clean->work();
+                const auto after_rebuilt = twin.rebuilt->work();
+                expect(after.updates_deferred - before.updates_deferred == after_rebuilt.updates_deferred - before_rebuilt.updates_deferred
+                    && after.steps - before.steps == after_rebuilt.steps - before_rebuilt.steps && after_rebuilt.updates_kept == 0,
+                    "the twins step and put off alike");
+                return Count{after.updates_deferred - before.updates_deferred, after.updates_kept - before.updates_kept};
+            };
+            for (int warm = 0; warm < 6; ++warm) static_cast<void>(frame(1.0F / 30.0F));
+            twin.rebuilt_backend.view = twin.clean_backend.view = box_view(100);
+            for (int leave = 0; leave < 2; ++leave) static_cast<void>(frame(0.03F));  // out of view, and past the last drawn update
+            std::uint64_t deferred = 0;
+            for (int away = 0; away < 12; ++away) {
+                const Count count = frame(0.03F);
+                deferred += count.deferred;
+                expect(count.kept == count.deferred, "a put-off update far outside the view is kept, linked particles or not");
+                expect((kind == Kind::waiting) == (stats_b.front().particles == 0), "the fixtures hold the particles they are named for");
+            }
+            expect(deferred >= 5U * 6U, "most updates outside the view are put off");
+            // A changed input is built, also while the update waits.
+            for (int dim = 0; dim < 4; ++dim) {
+                twin.both("put-off brightness", [&](particles::EffectRegistry& registry) {
+                    return registry.set_brightness(handles.front(), 0.5F - 0.1F * static_cast<float>(dim));
+                });
+                const Count count = frame(0.03F);
+                const std::uint64_t others = count.deferred == 0 ? 0 : count.deferred - 1;
+                expect(count.kept == others, "a dimmed effect is built");
+            }
+            // Back in view: the retained ages step on, and every stream is drawn again.
+            twin.rebuilt_backend.view = twin.clean_backend.view = particles::CullingFrame{};
+            for (int back = 0; back < 6; ++back) static_cast<void>(frame(1.0F / 30.0F));
+            expect((kind == Kind::waiting) == twin.clean_backend.held.empty(), "the effects draw again");
+        }
+    }
+}
+
+// The outline grown before a follow holds every particle after it: turned, stretched, shrunk and mirrored emitters, near
+// and far from the origin, with particles in and out of the emitter's frame.
+void test_grown_outline_holds_followed_particles() {
+    std::mt19937 random(7);
+    std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
+    const auto around = [&](const particles::Vec3 center, const float size) {
+        const float x = unit(random), y = unit(random), z = unit(random);
+        return particles::Vec3{center.x + x * size, center.y + y * size, center.z + z * size};
+    };
+    std::size_t checked = 0;
+    for (const float reach : {1.0F, 300.0F, 2.0e4F, 3.0e6F}) {
+        for (std::uint32_t seed = 0; seed < 24; ++seed) {
+            particles::SystemDefinition system;
+            for (int index = 0; index < 3; ++index) {
+                auto emitter = spray_emitter();
+                if (index != 0) emitter.translater_id = 26;
+                system.emitters.push_back(emitter);
+            }
+            const auto plans = particles::plan_system(system);
+            particles::CpuSystem cpu(system, seed, 256);
+            particles::Vec3 origin = around({}, reach);
+            cpu.set_origin(origin);
+            for (int step = 0; step < 4; ++step) static_cast<void>(cpu.advance(0.05F));
+            auto outline = particles::particle_bounds(plans, cpu.particles());
+            expect(outline.valid, "the outline fixture holds particles");
+            for (int move = 0; move < 12; ++move) {
+                origin = around(origin, reach * 0.05F);
+                cpu.set_origin(origin);
+                const float scale = move % 4 == 1 ? 0.3F : move % 4 == 2 ? 2.5F : 1.0F;
+                const float side = move % 5 == 4 ? -scale : scale;
+                // Turned, sheared, stretched and mirrored axes: follow_emitter carries the particles through each of them.
+                if (move % 3 != 0)
+                    cpu.set_basis({around({0.0F, side, 0.0F}, 0.4F * scale), around({-scale, 0.0F, 0.0F}, 0.4F * scale), around({0.0F, 0.0F, scale}, 0.4F * scale)});
+                if (!cpu.grow_for_follow(outline.minimum, outline.maximum)) {
+                    // Allowed (the registry measures again), but a plain move near the origin must not need it.
+                    expect(false, "an ordinary move has an outline");
+                    break;
+                }
+                expect(cpu.follow_emitter() > 0, "linked particles follow");
+                const auto exact = particles::particle_bounds(plans, cpu.particles());
+                expect(exact.valid && outline.minimum.x <= exact.minimum.x && outline.minimum.y <= exact.minimum.y
+                    && outline.minimum.z <= exact.minimum.z && outline.maximum.x >= exact.maximum.x
+                    && outline.maximum.y >= exact.maximum.y && outline.maximum.z >= exact.maximum.z,
+                    "the grown outline holds every followed particle");
+                ++checked;
+                // The next build measures again; chains of up to three follows stay between two builds.
+                if (move % 3 == 2) outline = exact;
+            }
+        }
+    }
+    expect(checked == 4U * 24U * 12U, "every move was checked");
+    // A plain shift grows the outline by the shift and no more than rounding.
+    particles::SystemDefinition system;
+    system.emitters.push_back(spray_emitter());
+    system.emitters.back().translater_id = 26;
+    const auto plans = particles::plan_system(system);
+    particles::CpuSystem cpu(system, 3, 256);
+    for (int step = 0; step < 4; ++step) static_cast<void>(cpu.advance(0.05F));
+    const auto before = particles::particle_bounds(plans, cpu.particles());
+    auto grown = before;
+    cpu.set_origin({2.0F, 0.0F, 0.0F});
+    expect(cpu.grow_for_follow(grown.minimum, grown.maximum) && grown.maximum.x - before.maximum.x < 2.01F
+        && before.minimum.x - grown.minimum.x < 0.01F && grown.maximum.y - before.maximum.y < 0.01F, "a shift grows the outline by the shift");
+    grown = before;
+    cpu.set_origin({1.0e30F, 0.0F, 0.0F});
+    expect(!cpu.grow_for_follow(grown.minimum, grown.maximum), "a move near the float range asks for a measurement");
+}
+
+// Linked effects wander, turn and stretch across the edge of the view between updates and between presents. The twin that
+// grows their outline while they are unseen shows what the rebuilding twin shows after every call, on 1 to 8 workers.
+void test_unseen_linked_effects_match_rebuild() {
+    particles::SystemDefinition system;
+    system.emitters.push_back(spray_emitter());
+    system.emitters.push_back(spray_emitter());
+    system.emitters.back().translater_id = 26;
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const ThreadExecutor executor(threads);
+        TwinRegistries<ScreenBackend> twin;
+        twin.rebuilt->set_executor(&executor);
+        twin.clean->set_executor(&executor);
+        twin.rebuilt->set_stream_hashes(false);
+        twin.clean->set_stream_hashes(false);
+        twin.rebuilt_backend.view = twin.clean_backend.view = box_view();
+        std::vector<particles::EffectHandle> handles;
+        std::vector<particles::Vec3> places;
+        for (std::uint32_t index = 0; index < 12; ++index) {
+            const auto a = twin.rebuilt->spawn(system, 40U + index, 128);
+            const auto b = twin.clean->spawn(system, 40U + index, 128);
+            expect(bool(a) && bool(b) && a.value() == b.value(), "unseen twins spawn alike");
+            if (!a || !b) return;
+            handles.push_back(a.value());
+            places.push_back({static_cast<float>(index) * 8.0F - 44.0F, 0.0F, 0.0F});
+        }
+        const auto camera = test_camera();
+        const std::vector<std::uint8_t> lifecycle(handles.size(), 1U);
+        std::vector<particles::EffectFrameStats> stats_a, stats_b;
+        std::mt19937 random(11);
+        std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
+        const auto wander = [&](const float size) {
+            for (std::size_t index = 0; index < handles.size(); ++index) {
+                auto& place = places[index];
+                // The particles fly up to 9 units out and the view ends at 5: most effects cross its edge at times.
+                place.x = std::clamp(place.x + unit(random) * size, -45.0F, 45.0F);
+                place.y = std::clamp(place.y + unit(random) * size, -25.0F, 25.0F);
+                const float angle = unit(random) * (index % 3 == 2 ? 3.0F : 0.4F);
+                const float scale = index % 4 == 3 ? 1.5F + unit(random) : 1.0F;
+                const particles::Basis3 basis{{std::cos(angle) * scale, std::sin(angle) * scale, 0.0F},
+                    {-std::sin(angle) * scale, std::cos(angle) * scale, 0.0F}, {0.0F, 0.0F, scale}};
+                twin.both("unseen twin frame", [&](particles::EffectRegistry& registry) {
+                    return registry.set_frame(handles[index], {place, basis});
+                });
+            }
+        };
+        const auto same_screens = [&] {
+            return twin.rebuilt_backend.same_screen(twin.clean_backend) && twin.clean_backend.same_screen(twin.rebuilt_backend);
+        };
+        for (int frame = 0; frame < 160; ++frame) {
+            wander(2.0F);
+            const std::vector<float> deltas(handles.size(), 0.02F);
+            expect(bool(twin.rebuilt->advance_all(handles, deltas, camera, stats_a, {}, lifecycle))
+                && bool(twin.clean->advance_all(handles, deltas, camera, stats_b, {}, lifecycle)), "unseen twins advance");
+            bool same = stats_a.size() == handles.size() && stats_b.size() == handles.size();
+            for (std::size_t index = 0; same && index < stats_a.size(); ++index)
+                same = same_stats(stats_a[index], stats_b[index]) && stats_a[index].elapsed_seconds == stats_b[index].elapsed_seconds
+                    && stats_a[index].deferred_seconds == stats_b[index].deferred_seconds;
+            expect(same, "an update of an unseen effect reports what a rebuild reports");
+            expect(same_screens(), "an update near the edge of the view shows the rebuilt screen");
+            for (int present = 0; present < 2; ++present) {
+                wander(1.0F);
+                expect(bool(twin.rebuilt->present_all(handles, camera)) && bool(twin.clean->present_all(handles, camera)), "unseen twins present");
+                expect(same_screens(), "a present near the edge of the view shows the rebuilt screen");
+            }
+        }
+        const auto work = twin.clean->work();
+        const auto rebuilt = twin.rebuilt->work();
+        expect(work.steps == rebuilt.steps && work.updates_deferred == rebuilt.updates_deferred && work.uploads == rebuilt.uploads,
+            "the unseen twins step and draw alike");
+        const bool both = work.uploads > 200U && work.updates_kept > 200U && work.presents_unseen > 500U;
+        if (!both) std::cerr << "uploads " << work.uploads << ", updates kept " << work.updates_kept << " of " << work.updates_deferred
+                             << ", presents kept unseen " << work.presents_unseen << '\n';
+        expect(both, "the fixture draws effects and keeps unseen ones");
+        expect(rebuilt.updates_kept == 0 && rebuilt.presents_unseen == 0, "the rebuilding twin keeps none");
+    }
+}
+
 // Runs every job on helper threads only: the calling thread is given none, so an ordered run
 // must finish its commits after the helpers return.
 class HelpersOnlyExecutor final : public particles::StepExecutor {
@@ -1904,6 +2475,60 @@ void test_async_advance_matches_advance_all() {
                 && async_registry.work().groups_prepared == sync_registry.work().groups_prepared,
             "the async batch counts the inline batch's work");
     }
+    }
+}
+
+// The lifecycle mask reaches the async batch: unseen effects keep their streams there as in the inline batch, and the
+// commit after the join tells the kept from the built.
+void test_async_advance_keeps_unseen_effects() {
+    particles::SystemDefinition system;
+    system.emitters.push_back(spray_emitter());
+    system.emitters.back().translater_id = 26;
+    const auto camera = test_camera();
+    for (const std::size_t threads : {std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const ThreadExecutor inline_pool(threads);
+        AsyncExecutor async_pool(threads);
+        ScreenBackend inline_backend, async_backend;
+        inline_backend.view = async_backend.view = box_view();
+        particles::EffectRegistry inline_registry(inline_backend), async_registry(async_backend);
+        inline_registry.set_executor(&inline_pool);
+        async_registry.set_executor(&async_pool);
+        inline_registry.set_stream_hashes(false);
+        async_registry.set_stream_hashes(false);
+        std::vector<particles::EffectHandle> handles;
+        for (std::uint32_t index = 0; index < 10; ++index) {
+            const auto a = inline_registry.spawn(system, 70U + index, 128);
+            const auto b = async_registry.spawn(system, 70U + index, 128);
+            expect(bool(a) && bool(b) && a.value() == b.value(), "mask twins spawn alike");
+            if (!a || !b) return;
+            handles.push_back(a.value());
+        }
+        const std::vector<float> deltas(handles.size(), 0.02F);
+        std::vector<std::uint8_t> lifecycle(handles.size(), 1U);
+        lifecycle.back() = 0U;  // one asks for the full statistics and is always built
+        std::vector<particles::EffectFrameStats> inline_stats, async_stats;
+        for (int frame = 0; frame < 40; ++frame) {
+            for (std::size_t index = 0; index < handles.size(); ++index) {
+                // The even ones stay in view, the odd ones far outside.
+                const particles::EmitterFrame placed{{(index % 2 == 0 ? 0.0F : 60.0F) + 0.01F * static_cast<float>(frame), 0.0F, 0.0F},
+                    {{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}};
+                expect(bool(inline_registry.set_frame(handles[index], placed)) && bool(async_registry.set_frame(handles[index], placed)),
+                    "mask twins move");
+            }
+            expect(bool(inline_registry.advance_all(handles, deltas, camera, inline_stats, {}, lifecycle)), "the inline masked batch");
+            const auto begun = async_registry.begin_advance_all(handles, deltas, camera, async_stats, lifecycle);
+            expect(bool(begun) && begun.value() && bool(async_registry.finish_advance_all()), "the async masked batch");
+            bool same = inline_stats.size() == handles.size() && async_stats.size() == handles.size();
+            for (std::size_t index = 0; same && index < handles.size(); ++index) same = same_stats(inline_stats[index], async_stats[index]);
+            expect(same, "the async masked batch reports what the inline one reports");
+            expect(inline_backend.same_screen(async_backend) && async_backend.same_screen(inline_backend)
+                && inline_backend.uploads == async_backend.uploads, "the async masked batch shows the inline screen");
+        }
+        expect(async_registry.work().updates_kept == inline_registry.work().updates_kept && async_registry.work().updates_kept > 80U,
+            "the async batch keeps the unseen effects the inline batch keeps");
+        const std::vector<std::uint8_t> short_mask(handles.size() - 1U, 1U);
+        const auto refused = async_registry.begin_advance_all(handles, deltas, camera, async_stats, short_mask);
+        expect(!refused && !async_registry.advance_pending(), "one mask entry per handle");
     }
 }
 

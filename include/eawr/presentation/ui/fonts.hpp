@@ -156,4 +156,16 @@ struct TextPass final {
 // Empty when the file has no table for that size or is malformed.
 [[nodiscard]] std::vector<std::uint8_t> device_widths(std::span<const std::byte> font_file, std::int32_t pixels);
 
+// TCR-07: the size a TrueType file gets when a font is asked for by the height of its line cell, as Windows picks it: the
+// largest size whose cell in the file's `VDMX` table is not higher, or the plain proportion without a row that decides it.
+struct DeviceSize final {
+    std::int32_t pixels{}; // the em's height
+    double across{};       // the em's width: `pixels`, unless an average letter width was asked for
+    TextCell cell;
+    std::int32_t average{}; // the average letter width in whole pixels
+};
+// `average` 0 keeps the letters' proportions. Empty when the file lacks the metrics or is malformed.
+[[nodiscard]] std::optional<DeviceSize> device_size(
+    std::span<const std::byte> font_file, std::int32_t cell_height, std::int32_t average = 0);
+
 } // namespace eawr::presentation::ui

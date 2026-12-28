@@ -128,11 +128,13 @@ inline void configure_weapon_action_live_fixture(sim::galactic::GalacticSetup& s
         for (const auto& planet : setup.planets) movement.planets.push_back({planet.id, whole(1), false});
     } else if (sabotage) {
         profile.named = true;
+        profile.ground_activated = {gc::AbilityKind::structure_sabotage}; // as the stock loader fills it: a drop opens the menu
         profile.sabotage = gc::SabotageAbilityProfile{"SYNTHETIC_SABOTAGE", true, whole(2)};
         host.activated_sabotage_abilities = {"SYNTHETIC_SABOTAGE"};
         host.sabotage_costs = {{2001, whole(100)}, {2002, whole(60)}};
     } else if (neutralize) {
         profile.named = true;
+        profile.ground_activated = {gc::AbilityKind::hero_neutralization};
         auto& ability = profile.neutralize.emplace(); ability.name = "SYNTHETIC_NEUTRALIZE"; ability.initially_enabled = true;
         ability.minor_modifier = ability.major_modifier = whole(1); ability.can_minor = ability.can_major = true;
         host.activated_neutralize_abilities = {"SYNTHETIC_NEUTRALIZE"};

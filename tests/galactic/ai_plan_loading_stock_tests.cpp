@@ -151,6 +151,31 @@ void admission_contracts(const std::string& script) {
             [&](const auto& line) { return line.starts_with(path + ": "); }),
             "every skipped item diagnostic retains its source plan path");
     }
+    // GOL-18: the names drive a weighted list. Surplus weights are ignored without a note; a name without a weight ends the list
+    // with the pairs before it; an entry without a text name and a number is skipped. The plan loads each time.
+    {
+        using List = std::vector<std::pair<std::string, ai::Real>>;
+        const auto parsed = [&](const std::string& arguments) {
+            return must(g::load_plan_catalog({}, {{path, with_override(script, "FriendlyContrastTypes[1].Parse(" + arguments + ")")}}));
+        };
+        const auto holds = [&](const g::PlanCatalog& kept, const List& list) {
+            return kept.plans.size() == 1 && kept.skipped_plans.empty() && kept.plans.front().contrast.size() == 1
+                && kept.plans.front().contrast.front().second == list;
+        };
+        const auto surplus = parsed("{'A', 'B', 'C', 'D'}, {1, 2, 3, 4, 5, 6, 7}");
+        expect(holds(surplus, {{"A", ai::real(1)}, {"B", ai::real(2)}, {"C", ai::real(3)}, {"D", ai::real(4)}})
+            && surplus.item_diagnostics.empty(), "weights beyond the last name are ignored without a note (GOL-18)");
+        const auto missing = parsed("{'A', 'B', 'C', 'D'}, {1, 2}");
+        expect(holds(missing, {{"A", ai::real(1)}, {"B", ai::real(2)}}) && missing.item_diagnostics.size() == 1
+            && missing.item_diagnostics.front().starts_with(path + ": ") && mentions(missing.item_diagnostics, "types and weights are mismatched"),
+            "names without a weight get one note for the list and keep the pairs before them (GOL-18)");
+        const auto invalid = parsed("{'A', 'B', 7, 'D'}, {1, 'heavy', 3, 4}");
+        expect(holds(invalid, {{"A", ai::real(1)}, {"D", ai::real(4)}}) && invalid.item_diagnostics.size() == 2
+            && mentions(invalid.item_diagnostics, "invalid entry 2") && mentions(invalid.item_diagnostics, "invalid entry 3"),
+            "an entry without a text name and a number is noted and skipped, the entries after it stay (GOL-18)");
+        const auto no_table = parsed("'A', {1}");
+        expect(no_table.plans.empty() && no_table.skipped_plans.size() == 1, "a list call without two tables still refuses the file alone");
+    }
     // Gate 6: no usable task force refuses the file only.
     {
         std::map<std::string, std::string> two{{path, script}, {"data/scripts/ai/hollow.lua", with_override(script, "TaskForce = {'notatable', {}}")}};

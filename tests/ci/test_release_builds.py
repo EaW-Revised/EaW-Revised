@@ -97,7 +97,7 @@ class ReleaseBuildsTest(unittest.TestCase):
         self.assertTrue(any("cannot join each other" in problem for problem in problems))
 
     def test_the_mac_app_is_its_own_build(self):
-        """The public job builds it from the public tag, another commit than the pool's (no online play on a Mac)."""
+        """The public job builds it from the public tag, another commit than the pool's (it meets only Macs of that zip)."""
         folder = self.release(binary(ONE), binary(ONE))
         app = folder / "eaw-revised-v1.2.3-macos-arm64.zip"
         service = "top/EAWR.app/Contents/Resources/eawr_mods_service"
@@ -110,7 +110,32 @@ class ReleaseBuildsTest(unittest.TestCase):
                 with zipfile.ZipFile(app, "w") as archive:
                     for member, data in members.items():
                         archive.writestr(member, data)
+                builds.update_manifest.write_macos(app, folder, "v1.2.3", OTHER)
                 self.assertEqual(bool(builds.check(folder)[1]), bool(code), builds.check(folder)[1])
+
+    def test_the_mac_app_and_its_manifest_come_together(self):
+        folder = self.release(binary(ONE), binary(ONE))
+        app = folder / "eaw-revised-v1.2.3-macos-arm64.zip"
+        sidecar = folder / builds.MAC_MANIFEST
+
+        def pack(note: bytes = b"") -> None:
+            with zipfile.ZipFile(app, "w") as archive:
+                archive.writestr("top/eawr_mods_service", binary(OTHER))
+                archive.writestr("top/note", note)
+
+        pack()
+        self.assertIn("is missing", builds.check(folder)[1][0])
+        builds.update_manifest.write_macos(app, folder, "v1.2.3", OTHER)
+        self.assertEqual(builds.check(folder)[1], [])
+        pack(b"packed again")
+        self.assertEqual(builds.check(folder)[1], [f"{sidecar.name} does not describe {app.name}"])
+        builds.update_manifest.write_macos(app, folder, "v1.2.3", ONE)
+        self.assertIn(f"build_id {ONE} is not the build of {app.name}", builds.check(folder)[1][0])
+        app.unlink()
+        self.assertEqual(builds.check(folder)[1], [f"{sidecar.name} has no Mac app beside it"])
+        pack()
+        sidecar.write_text("[]", encoding="utf-8")
+        self.assertEqual(len(builds.check(folder)[1]), 1)
 
     def test_a_manifest_of_another_commit_fails(self):
         _, problems = builds.check(self.release(binary(ONE), binary(ONE), OTHER))

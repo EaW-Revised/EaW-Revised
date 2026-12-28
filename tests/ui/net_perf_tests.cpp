@@ -101,6 +101,52 @@ void test_verdict() {
     expect(ui::net_verdict(report).text == "network: waiting on peer 2 60 ms", "many short waits blame the network too");
 }
 
+// legacy #7528: the owner's log of 2026-11-17: every wait misses the peer's input, RTT 85-94 ms, jitter 1-6 ms, no loss.
+void test_slow_peer_is_not_the_network() {
+    ui::NetPerfReport report;
+    report.frame_ms = 8.0;
+    report.sim_ms = 5.0;
+    report.input_delay_ticks = 4;
+    report.stall.waiting = true;
+    report.stall.wait_peer = 1;
+    report.stall.wait_ms = 640;
+    report.stall.stalled_ms_last_second = 640;
+    report.stall.ms_by_kind[0] = 640;
+    report.stall.longest_ms_last_second = 640;
+    report.stall.longest_peer_last_second = 1;
+    report.peers.push_back({2, true, 20.0, 1.0, 0.0});
+    report.peers.push_back({1, true, 90.0, 3.0, 0.0});
+    report.peers[1].input_tick_ms = 300.0;
+    const ui::NetVerdict verdict = ui::net_verdict(report);
+    expect(verdict.blame == ui::NetBlame::peer && verdict.text == "peer slow: peer 1 at 300 ms per tick",
+           "a slow peer over a steady link is named: " + verdict.text);
+    expect(ui::net_summary_line(report).find("verdict=peer-slow wait_peer=1") != std::string::npos
+               && ui::net_report_json(report).find("\"verdict\": \"peer-slow\"") != std::string::npos,
+           "the summary line and the report carry the verdict");
+    const auto blame = [&](const auto& change) {
+        ui::NetPerfReport changed = report;
+        change(changed);
+        return ui::net_verdict(changed).blame;
+    };
+    using Blame = ui::NetBlame;
+    expect(blame([](auto& r) { r.peers[1].input_tick_ms = 68.0; }) == Blame::peer, "the log's fastest slow tick counts");
+    expect(blame([](auto& r) { r.peers[1].input_tick_ms = 60.0; }) == Blame::network, "a pace near the match speed does not");
+    expect(blame([](auto& r) { r.peers[1].input_tick_ms = 0.0; }) == Blame::network, "a peer that stopped stays a network wait");
+    expect(blame([](auto& r) { r.peers[1].loss_pct = 5.0; }) == Blame::network, "loss blames the network");
+    expect(blame([](auto& r) { r.peers[1].jitter_ms = 40.0; }) == Blame::network, "jitter blames the network");
+    expect(blame([](auto& r) { r.peers[1].route_lossy = true; }) == Blame::network, "a degraded route blames the network");
+    expect(blame([](auto& r) { r.peers[1].measured = false; }) == Blame::network, "an unmeasured link proves nothing");
+    expect(blame([](auto& r) { r.peers.pop_back(); }) == Blame::network, "a peer without a link row proves nothing");
+    expect(blame([](auto& r) { r.sim_ms = 200.0; }) == Blame::network, "our own tick cost explains the pace");
+    expect(blame([](auto& r) { r.stall.ms_by_kind = {100, 540, 0, 0, 0}; }) == Blame::network, "our own backlog is not the peer");
+    // A round trip longer than the input delay throttles both sides: 1400 / 2 ms over 4 ticks is 175 ms per tick.
+    expect(blame([](auto& r) { r.peers[1].rtt_ms = 1400.0; }) == Blame::network, "a long steady link explains the pace");
+    expect(blame([](auto& r) { r.tick_ms = 100.0; r.peers[1].input_tick_ms = 110.0; }) == Blame::network,
+           "a slow agreed match speed is not a slow peer");
+    expect(blame([](auto& r) { r.tick_ms = 1000.0 / 60.0; r.peers[1].input_tick_ms = 50.0; }) == Blame::peer,
+           "a peer that cannot follow 2x is slow");
+}
+
 void test_summary_line_is_stable() {
     ui::NetPerfReport report;
     report.seat = 0;
@@ -139,6 +185,10 @@ void test_summary_line_is_stable() {
         && timed.find("input_tick_ms=45.0") != std::string::npos, "summary exposes actual lead, delay and input cadence");
     expect(ui::net_report_json(report).find("\"input_tick_ms\": 45.000") != std::string::npos,
         "structured diagnostics preserve peer cadence");
+    // legacy #7472: the delay is sealed in ticks, so its wall-clock length follows the agreed speed.
+    report.tick_ms = 1000.0 / 60.0;
+    expect(ui::net_summary_line(report).find("input_delay_ms=66.7 ") != std::string::npos
+        && ui::net_report_json(report).find("\"input_delay_ms\": 66.667") != std::string::npos, "four ticks at 2x are 66.7 ms");
 }
 
 // The degraded-route hint (observation only): named for the lossiest flagged relayed link, empty when none is flagged.
@@ -167,6 +217,7 @@ int main() {
     test_per_second_window_and_history();
     test_running_wait();
     test_verdict();
+    test_slow_peer_is_not_the_network();
     test_summary_line_is_stable();
     test_degraded_route_hint();
     if (test::ui::failures() != 0) {

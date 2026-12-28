@@ -8,13 +8,17 @@
 namespace eawr::sim::tactical {
 
 inline constexpr std::uint8_t land_contact_retry_visits = 30; // WLPA-92
+// WLPA-97: search passes a pair may spend without real progress before its failed attempts are no longer forgotten. A crowd
+// that thins out needs few (stock group orders: six tries or fewer for nearly every pair); a pair that never parts goes on.
+inline constexpr std::uint64_t land_contact_search_budget = 12;
 
 enum class LandContactKind : std::uint8_t { terrain, stopped_stopped, moving_stopped, moving_moving };
 // LR3-08 / WLPA-56: state dispatch is retained independently of geometry and path outcomes.
 enum class LandContactState : std::uint8_t {
     initial, resolving, resolved, unresolvable, retry_later, path_around, repulsion,
     existing_path, no_action, attack, pass, follower_speed, infantry_push,
-    same_direction_speed, offset_exchange, deadlocked, recovery
+    same_direction_speed, offset_exchange, deadlocked, recovery,
+    fleeing // LC-110: idle infantry runs clear of an approaching crusher
 };
 enum class LandContactSearch : std::uint8_t { none, quota_denied, no_route, found, install_rejected, installed };
 enum class LandContactRoute : std::uint8_t { ordinary, pass, escape_aligned, escape_opposed };

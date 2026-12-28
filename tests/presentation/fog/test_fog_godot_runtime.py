@@ -212,7 +212,7 @@ class GodotFogProbe(unittest.TestCase):
                 if report_path.is_file():
                     shutil.copy2(report_path, target / "fog-probe-report.json")
             self.assertEqual(completed.returncode, 0, output)
-            self.assertIsNotNone(HARNESS.engine_banner(completed.stdout, HARNESS.PINNED_GODOT_IDENTITY), output)
+            self.assertIsNotNone(HARNESS.accepted_engine_banner(completed.stdout), output)
             self.assertEqual(unexpected_engine_lines(output), [], output)
             self.assertEqual([line for line in completed.stdout.splitlines() if line.startswith("EAWR fog probe ")],
                              [line for line in completed.stdout.splitlines() if line.startswith("EAWR fog probe passed")])
@@ -230,7 +230,7 @@ class GodotFogProbe(unittest.TestCase):
                 timeout=TIMEOUT_SECONDS)
             early_output = early.stdout + "\n" + early.stderr
             self.assertEqual(early.returncode, 1, early_output)
-            self.assertIsNotNone(HARNESS.engine_banner(early.stdout, HARNESS.PINNED_GODOT_IDENTITY), early_output)
+            self.assertIsNotNone(HARNESS.accepted_engine_banner(early.stdout), early_output)
             self.assertEqual(unexpected_engine_lines(early_output), [], early_output)
             early_report = json.loads(early_report_path.read_text(encoding="utf-8"))
             self.assertEqual(early_report.get("status"), "fog_godot_probe_failed")

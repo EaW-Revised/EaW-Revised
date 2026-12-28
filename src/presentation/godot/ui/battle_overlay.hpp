@@ -23,6 +23,7 @@
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/input_event.hpp>
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -75,6 +76,7 @@ public:
         godot::Color win;    // Win_Message_Color
         godot::Color lose;   // Lose_Message_Color
         Font banner;         // TM-09: the pause text's component font
+        Font countdown;      // RP-06, WGEP-173: the countdown lines' font (countdown_font)
         godot::Color paused; // Battle_Pending_Message_Color
         Font button;         // the Resume Game button and the end panel's button
         Font native_button;
@@ -84,6 +86,7 @@ public:
             presentation::ui::ShellBlend blend{};
             godot::Ref<godot::Texture2D> texture;
             std::vector<data::ui::ShellTriangle> triangles;
+            std::array<float, 2> uv_scroll_rate{0.0F, 0.0F}; // HCB-M1; (0, 0) is a static mesh
         };
         std::vector<Mesh> pause_meshes;
         std::optional<data::ui::ReferenceRect> pause_text;
@@ -207,7 +210,11 @@ private:
     std::array<std::size_t, 2> result_scroll_{};
     godot::Vector2 laid_out_{-1.0F, -1.0F};
     godot::Vector2 result_built_size_{};
+    // Draws the pause shell's meshes at `pause_shell_at_`, or hides them without one.
+    void draw_pause_shell();
     std::vector<godot::RID> pause_items_;
+    std::optional<presentation::ui::ShellPlacement> pause_shell_at_;
+    double pause_effect_time_{}; // seconds on the shell's scroll clock (HCB-M5)
     godot::Ref<godot::CanvasItemMaterial> pause_additive_;
 };
 

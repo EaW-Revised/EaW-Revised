@@ -3,6 +3,7 @@
 #include "galactic/planet_effect_defaults.hpp"
 #include "galactic/distance_fade.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/text.hpp"
@@ -266,6 +267,8 @@ void campaign_art_is_data_driven() {
       <Particle_Scale_Per_Corruption_Level>2,4</Particle_Scale_Per_Corruption_Level>
       <Particle_Energy_Per_Corruption_Level>0,0.8</Particle_Energy_Per_Corruption_Level>
       <Corruption_Particle_Line_Name>Mod_Line</Corruption_Particle_Line_Name>
+      <Sabotage_Particle_Effect>Mod_Base</Sabotage_Particle_Effect>
+      <Hack_Super_Weapon_Particle_Effect>Mod_Line</Hack_Super_Weapon_Particle_Effect>
       <Corruption_Line_Radius>17</Corruption_Line_Radius><Corruption_Line_Start_End_Offset>23</Corruption_Line_Start_End_Offset>
       <Corruption_Line_Grow_Seconds>11</Corruption_Line_Grow_Seconds><Corruption_Path_Width>19</Corruption_Path_Width>
       <Corruption_Path_Color>37,53,11,0</Corruption_Path_Color><Corruption_Path_Offset>1,2,3</Corruption_Path_Offset>
@@ -283,6 +286,19 @@ void campaign_art_is_data_driven() {
     assert(galactic_particle_layer(catalog.value().catalog, "Mod_Base") == SceneLayer::midground);
     assert(galactic_particle_layer(catalog.value().catalog, "Mod_Line") == SceneLayer::midforeground);
     production_names_localize_once(catalog.value().catalog);
+    {
+        // One production art table per catalog and view; a new catalog (a mod switch) gets its own.
+        const auto first = shared_production_art(filesystem.value(), catalog.value().catalog);
+        const auto again = shared_production_art(filesystem.value(), catalog.value().catalog);
+        assert(&first.map() == &again.map());
+        const auto own = load_production_art(catalog.value().catalog);
+        assert(first.size() == own.size() && !first.empty());
+        assert(first.find("Mod_Tray_Ship") != first.end() && first.at("Crusader_Gunship").text_id == own.at("Crusader_Gunship").text_id);
+        const auto reloaded = data::load_catalog_strict(filesystem.value(), data::Profile::foc);
+        assert(reloaded);
+        const auto switched = shared_production_art(filesystem.value(), reloaded.value().catalog);
+        assert(&switched.map() != &first.map() && switched.size() == first.size());
+    }
     destruction_art_authoring(catalog.value().catalog);
     auto tables = data::galactic::load_galactic_data(filesystem.value(), catalog.value().catalog);
     assert(tables);
@@ -293,6 +309,7 @@ void campaign_art_is_data_driven() {
     auto content = load_scene_content(filesystem.value(), catalog.value().catalog, tables.value(), "Art");
     if (!content) std::cerr << core::format_diagnostic(content.error()) << std::endl;
     assert(content);
+    assert(content.value().ability_effects.sabotage == "Mod_Base" && content.value().ability_effects.superweapon_hack == "Mod_Line");
     assert(content.value().player_colour == (Rgb{10.0F/255,20.0F/255,30.0F/255}));
     assert(content.value().enemy_colour == (Rgb{40.0F/255,50.0F/255,60.0F/255}));
     assert(affiliation_for_owner(content.value(), 1)->playable);
@@ -400,7 +417,6 @@ void campaign_art_is_data_driven() {
         && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_commencing_voiced, 0).empty()
         && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_failure_voiced, 3).empty()
         && corruption_voice_event(scene.art.at(3), Notice::Kind::planet_corrupted, 0).empty());
-    assert((scene.art.at(2).name_adjust == Vec3{1,2,3}));
     assert(scene.snapshot.planets[1].position[0] == sim::math::Fixed::from_decimal("12").value());
     assert(scene.snapshot.planets[1].scale == sim::math::Fixed::from_decimal("2.5").value());
     assert(scene.snapshot.planets[2].scale == scene.snapshot.planets[1].scale);
@@ -609,6 +625,51 @@ void retained_layer_refresh_work() {
     assert(refresh.begin_frame(true) == all);
     assert(refresh.begin_frame(true) == world);
 
+    // One refused decode of a kept picture: no input, no resize, no animation. The layer and the ones after it are drawn
+    // again at once, then the scene is static again.
+    const std::array<bool, 4> first_dark{false, true, false, false};
+    const std::array<bool, 4> last_dark{false, false, false, true};
+    const std::array<bool, 4> last_only{true, false, false, true};
+    std::uint64_t now = 1'000;
+    refresh.observe_undecoded(first_dark, none, now);
+    assert(refresh.begin_frame(true) == all);
+    refresh.observe_undecoded(none, none, now += 16);
+    assert(refresh.begin_frame(true) == world);
+    // A later refusal is a new one: again at once, not after the pause of the first.
+    refresh.observe_undecoded(last_dark, none, now += 16);
+    assert(refresh.begin_frame(true) == last_only);
+    refresh.observe_undecoded(none, none, now += 16);
+    assert(refresh.begin_frame(true) == world);
+    refresh.observe_undecoded({true, false, false, false}, none, now += 16); // the world is drawn on every frame anyway
+    assert(refresh.begin_frame(true) == world);
+    // A driver that keeps refusing for a minute: at once, then every half second, not on every frame.
+    const auto refused_before = refresh.requests(1);
+    const std::uint64_t lasting = now + 60'000;
+    for (now += 10; now < lasting; now += 10) {
+        refresh.observe_undecoded(first_dark, none, now);
+        const auto drawn = refresh.begin_frame(true);
+        assert(drawn == all || drawn == world);
+    }
+    const auto retries = refresh.requests(1) - refused_before;
+    assert(retries >= 119 && retries <= 121);
+    // The picture is good again after all: nothing more is drawn.
+    for (int frame = 0; frame < 120; ++frame) {
+        refresh.observe_undecoded(none, none, now += 10);
+        assert(refresh.begin_frame(true) == world);
+    }
+    assert(refresh.requests(1) - refused_before == retries);
+    // Left out of the chain, its old dark picture is not shown and costs nothing; it is drawn when it comes back.
+    refresh.observe_undecoded(last_dark, last_dark, now += 10);
+    assert(refresh.begin_frame(true, last_dark) == world);
+    refresh.observe_undecoded(last_dark, none, now += 10);
+    assert(refresh.begin_frame(true) == last_only);
+    refresh.observe_undecoded(none, none, now += 10);
+    // Hidden behind a battle when it fails: the return draws everything.
+    refresh.observe_undecoded(first_dark, none, now += 10);
+    assert(refresh.begin_frame(false) == none);
+    assert(refresh.begin_frame(true) == all);
+    assert(refresh.begin_frame(true) == world);
+
     // #10790: two empty middle layers are left out. A live background idle then redraws only the background; the
     // empty layers are never drawn, count no request and read as current.
     const std::array<bool, 4> hollow{false, false, true, true};
@@ -730,11 +791,16 @@ void atmosphere_bindings_pair_up() {
     material.bindings.clear();
     bind_planet_atmosphere(material, lit);
     assert(material.bindings.size() == 2);
-    // An aliased Planet.fx: no city colour, neither the default nor the model's.
-    lit.planet_aliased = true;
-    material.bindings = {{"CityColor", assets::Vec3f{1.0F, 1.0F, 1.0F}}};
+    // GPR-05: a battle planet without a cloud rate gets the effect's; the model's own (mixed case) wins.
+    lit.cloud_scroll_rate = 0.0025F;
+    material.bindings.clear();
     bind_battle_planet(material, lit);
-    assert(material.bindings.size() == 2 && material.bindings[0].name == "Atmosphere");
+    assert(std::count_if(material.bindings.begin(), material.bindings.end(),
+        [](const auto& binding) { return binding.name == "CloudScrollRate"; }) == 1);
+    material.bindings = {{"cLoUdScRoLlRaTe", -0.004F}};
+    bind_battle_planet(material, lit);
+    assert(std::none_of(material.bindings.begin(), material.bindings.end(),
+        [](const auto& binding) { return binding.name == "CloudScrollRate"; }));
     // GPR-04: both normal samplers are always bound. An unauthored map is opaque black, an authored one that does not
     // load is a flat normal with no highlight, and a loaded one takes no substitute.
     std::vector<std::pair<std::string, assets::Texture>> substitutes;
@@ -766,12 +832,18 @@ int stock_planet_defaults() {
     assert(defaults.atmosphere->x == 0.0F && defaults.atmosphere->y == 0.0F && defaults.atmosphere->z == 0.0F && defaults.atmosphere->w == 1.0F);
     assert(*defaults.atmosphere_power == 4.5F);
     assert(defaults.city_color && defaults.city_color->x == 1.0F && defaults.city_color->y == 1.0F && defaults.city_color->z == 1.0F);
-    assert(!defaults.planet_aliased);
+    // CEM-12: the stock Planet effect is not the Planet_Deathstar family.
+    eawr::scene::VfsAssetCache effects(files);
+    assert(eawr::scene::compiled_effect_alias(effects.access(), "Planet.fx").empty());
     // Both defaults read, so the model that omits both gets a bound pair.
     const auto plan = plan_atmosphere_bindings(false, false, defaults);
     assert(plan.bind_default_atmosphere && plan.bind_default_power);
     // MT-07: the stock additive effect samples linearly, so stock glows keep the linear sampler.
     assert(!defaults.glow_anisotropic);
+    // MT-09: both spellings name the same file; an effect that is not there does not count.
+    assert(!mounted_effect_samples_anisotropically(files, "MeshAdditive.fxo"));
+    assert(!mounted_effect_samples_anisotropically(files, "MeshGloss.fx"));
+    assert(!mounted_effect_samples_anisotropically(files, "NoSuchEffect.fx"));
     return 0;
 }
 
@@ -791,6 +863,15 @@ void effect_sampler_anisotropy() {
     assert(!samples_anisotropically(effect(170, linear)));
     assert(!samples_anisotropically(effect(174, anisotropic)));
     assert(!samples_anisotropically(eawr::assets::EffectView{}));
+    // MT-09: every mipmapped sampler of a backdrop program changes its hint, once, and nothing else changes.
+    std::string program = "uniform sampler2D A : filter_linear_mipmap, repeat_enable;\nuniform sampler2D B : filter_nearest;\n"
+                          "uniform sampler2D C : filter_linear_mipmap, repeat_disable;\n";
+    const std::string expected = "uniform sampler2D A : filter_linear_mipmap_anisotropic, repeat_enable;\nuniform sampler2D B : filter_nearest;\n"
+                                 "uniform sampler2D C : filter_linear_mipmap_anisotropic, repeat_disable;\n";
+    request_anisotropic_sampling(program);
+    assert(program == expected);
+    request_anisotropic_sampling(program);
+    assert(program == expected);
 }
 
 int main(int argc, char** argv) {

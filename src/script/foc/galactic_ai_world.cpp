@@ -224,14 +224,78 @@ core::Result<std::vector<galactic_ai::ProducerInput>> GalacticWorld::read_produc
     return Result::success(std::move(rows));
 }
 
+// #8542 step B. Do the job inputs of two snapshots match? Job structure only (the price inputs are compared by value in the builder):
+// the income inputs, the planet identities and owners (the price reductions read both), the production player identities, every location's offers, the account and planet rows a job needs.
+// Value comparisons; a pointer or shared-storage match only shortcuts to "equal", it never decides "different" on its own.
+bool GalacticWorld::producer_inputs_equal(const galactic::GalacticSnapshot& now, const galactic::GalacticSnapshot& old) {
+    if (!now.production() || !old.production() || !now.player_economy() || !old.player_economy()) return false;
+    const auto* income = now.income() ? &now.income()->inputs : nullptr;
+    const auto* old_income = old.income() ? &old.income()->inputs : nullptr;
+    if (bool(income) != bool(old_income) || (income && income != old_income && !(*income == *old_income))) return false;
+    const auto& production = *now.production();
+    const auto& before = *old.production();
+    if (production.players.size() != before.players.size() || production.planets.size() != before.planets.size()) return false;
+    for (std::size_t index = 0; index < production.players.size(); ++index)
+        if (production.players[index].player != before.players[index].player) return false;
+    for (std::size_t index = 0; index < production.planets.size(); ++index) {
+        const auto& at = production.planets[index];
+        const auto& was = before.planets[index];
+        if (at.planet != was.planet || !(at.offers.shares_storage_with(was.offers) || at.offers == was.offers)) return false;
+    }
+    const auto& accounts = now.player_economy()->players;
+    const auto& old_accounts = old.player_economy()->players;
+    if (accounts.size() != old_accounts.size()) return false;
+    for (std::size_t index = 0; index < accounts.size(); ++index)
+        if (accounts[index].player != old_accounts[index].player) return false;
+    const auto& planets = now.planets();
+    const auto& old_planets = old.planets();
+    if (planets.size() != old_planets.size()) return false;
+    for (std::size_t index = 0; index < planets.size(); ++index)
+        if (planets[index].id != old_planets[index].id || planets[index].owner != old_planets[index].owner) return false; // all the reductions read
+    return true;
+}
+
+// Test hook: 0 off; 1 every refresh (shared or rebuilt) is checked against a whole rebuild that trusts no proof (an
+// unequal catalog fails the bind); 2 is the negative control, which shares whenever a previous catalog exists so check 1 must refuse it.
+std::atomic<int> GalacticWorld::producer_share_check_{0};
+std::atomic<std::uint64_t> GalacticWorld::producer_refresh_shared_{0};
+std::atomic<std::uint64_t> GalacticWorld::producer_refresh_rebuilt_{0};
+void GalacticWorld::set_producer_share_check_for_test(int mode) noexcept { producer_share_check_.store(mode, std::memory_order_relaxed); }
+std::pair<std::uint64_t, std::uint64_t> GalacticWorld::producer_refresh_counts_for_test() noexcept {
+    return {producer_refresh_shared_.load(std::memory_order_relaxed), producer_refresh_rebuilt_.load(std::memory_order_relaxed)};
+}
+
 core::Result<void> GalacticWorld::refresh_live_producers(
     std::shared_ptr<const galactic::GalacticSnapshot> snapshot, sim::EntityId frontier, std::size_t objects,
     bool inputs_unchanged) {
+    const gc_profile::Scope profile(gc_profile::Phase::prod_refresh);
     bound().build_options_.clear();
-    if (!snapshot->production() || !snapshot->player_economy()) {
-        bound().prepared_producer_offers_.reset();
-        return core::Result<void>::success();
+    const int check = producer_share_check_.load(std::memory_order_relaxed);
+    auto built = build_producer_offers(snapshot, frontier, objects, inputs_unchanged, true, check == 2);
+    if (!built) return core::Result<void>::failure(built.error());
+    const auto* previous = bound().prepared_producer_offers_.get();
+    const bool shared = built.value() && previous && built.value()->live_jobs && built.value()->live_jobs == previous->live_jobs;
+    if (check != 0 && built.value()) {
+        auto whole = build_producer_offers(snapshot, frontier, objects, false, false, false);
+        if (!whole) return core::Result<void>::failure(whole.error());
+        const char* difference = whole.value() ? producer_offers_difference(*built.value(), *whole.value()) : "no whole catalog";
+        if (difference)
+            return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request,
+                std::string("producer refresh catalog differs from a whole rebuild at ") + difference));
     }
+    if (shared) { gc_profile::record(gc_profile::Phase::prod_shared); producer_refresh_shared_.fetch_add(1, std::memory_order_relaxed); }
+    else producer_refresh_rebuilt_.fetch_add(1, std::memory_order_relaxed);
+    bound().prepared_producer_offers_ = std::move(built.value());
+    return core::Result<void>::success();
+}
+
+// The catalog's job list for one snapshot. `value_proof`: when the caller did not prove the inputs equal, compare them by value against the
+// retained source. `force_share` is the test hook's negative control only. Nothing here reads a pointer value to decide a difference.
+core::Result<std::shared_ptr<GalacticWorld::PreparedProducerOffers>> GalacticWorld::build_producer_offers(
+    std::shared_ptr<const galactic::GalacticSnapshot> snapshot, sim::EntityId frontier, std::size_t objects,
+    bool inputs_unchanged, bool value_proof, bool force_share) {
+    using Built = core::Result<std::shared_ptr<PreparedProducerOffers>>;
+    if (!snapshot->production() || !snapshot->player_economy()) return Built::success(nullptr);
     const auto& production = *snapshot->production();
     const auto* income = snapshot->income() ? &snapshot->income()->inputs : nullptr;
     auto next = std::make_shared<PreparedProducerOffers>();
@@ -239,8 +303,11 @@ core::Result<void> GalacticWorld::refresh_live_producers(
     const auto* previous = bound().prepared_producer_offers_.get();
     const auto* old_income = previous && previous->source->income() ? &previous->source->income()->inputs : nullptr;
     const bool previous_usable = previous && previous->unique_jobs && previous->price_reductions && previous->source->production();
-    // The caller proves the price inputs equal (same income inputs and planets) relative to the retained source.
-    bool same_prices = previous_usable && inputs_unchanged && bool(income) == bool(old_income);
+    // The job and price inputs equal the retained source's: the caller's proof, or the proof computed here from the two snapshots' values.
+    bool proven = inputs_unchanged && value_proof;
+    if (!proven && value_proof && previous_usable && producer_inputs_equal(*snapshot, *previous->source)) proven = true;
+    if (force_share && previous_usable) proven = true;
+    bool same_prices = previous_usable && proven && bool(income) == bool(old_income);
     if (same_prices) next->price_reductions = previous->price_reductions;
     else {
         auto fresh = income ? galactic::production_reduction_sources(*income, snapshot->planets())
@@ -258,7 +325,7 @@ core::Result<void> GalacticWorld::refresh_live_producers(
     }
     // One record per owner. An equal record keeps the previous publication's identity.
     next->owner_reservations.reserve(production.players.size());
-    bool reservations_equal = same_prices && inputs_unchanged
+    bool reservations_equal = same_prices && proven
         && previous->owner_reservations.size() == production.players.size();
     for (std::size_t owner_index = 0; owner_index < production.players.size(); ++owner_index) {
         auto fresh = galactic::production_reservations(production, production.players[owner_index].player);
@@ -289,15 +356,14 @@ core::Result<void> GalacticWorld::refresh_live_producers(
         }
         return core::Result<void>::success();
     };
-    const bool share_jobs = reservations_equal && inputs_unchanged
+    const bool share_jobs = reservations_equal && proven
         && previous->job_list().size() == production.players.size() * production.planets.size();
     if (share_jobs) {
         // Players, planets, offers and prices equal: only queue clocks, credits and the frontier moved.
-        for (const auto& location : production.planets) if (auto checked = check_queues(location); !checked) return checked;
+        for (const auto& location : production.planets) if (auto checked = check_queues(location); !checked) return Built::failure(checked.error());
         next->live_jobs = previous->live_jobs;
         next->unique_jobs = previous->unique_jobs;
-        bound().prepared_producer_offers_ = std::move(next);
-        return core::Result<void>::success();
+        return Built::success(std::move(next));
     }
     // Offer lists are owner-independent: compare each location once.
     std::vector<signed char> offers_same(production.planets.size(), -1);
@@ -329,7 +395,7 @@ core::Result<void> GalacticWorld::refresh_live_producers(
                 // when no service requests this producer on the current frame.
                 if (!queues_checked[location_index]) {
                     queues_checked[location_index] = 1;
-                    if (auto checked = check_queues(location); !checked) return checked;
+                    if (auto checked = check_queues(location); !checked) return Built::failure(checked.error());
                 }
                 if (same_prices && old_jobs && planet_offers_same(location_index)) {
                     const auto* old_job = find_row(*old_jobs, std::pair{owner.player, location.planet},
@@ -348,14 +414,14 @@ core::Result<void> GalacticWorld::refresh_live_producers(
                     job.prices->count = location.offers.size();
                     // Reuse is admitted only for equal offers and price inputs. Read the
                     // querying catalog so a retained memo never pins an obsolete snapshot.
-                    job.prices->prepare = [reductions = next->price_reductions,
+                    job.prices->prepare = [reductions = next->price_reductions, refused = refused_offers_,
                         selected = owner.player](const galactic::GalacticSnapshot& source, std::size_t source_location, std::size_t index) -> core::Result<PreparedProducerOffers::Offer> {
                         using Result = core::Result<PreparedProducerOffers::Offer>;
                         const auto& at = source.production()->planets[source_location];
                         const auto* inputs = source.income() ? &source.income()->inputs : nullptr;
                         auto effective = galactic::prepared_production_offer(at.offers[index], inputs, *reductions, at.planet, selected);
                         if (!effective) return Result::failure(effective.error());
-                        auto frames = galactic::production_frames(effective.value().seconds);
+                        auto frames = offer_frames(effective.value(), *refused);
                         if (!frames) return Result::failure(frames.error());
                         return Result::success({std::move(effective).value(), frames.value()});
                     };
@@ -371,8 +437,71 @@ core::Result<void> GalacticWorld::refresh_live_producers(
         return a.player == b.player && a.planet == b.planet;
     }) == jobs.end();
     next->live_jobs = std::make_shared<const std::vector<PreparedProducerOffers::Job>>(std::move(jobs));
-    bound().prepared_producer_offers_ = std::move(next);
-    return core::Result<void>::success();
+    return Built::success(std::move(next));
+}
+
+// Structural equality of two catalogs built from the same snapshot, for the test hook: reductions, reservations, and every job's identity,
+// reservation, price index and every offer's effective price (value compare).
+const char* GalacticWorld::producer_offers_difference(const PreparedProducerOffers& a, const PreparedProducerOffers& b) {
+    if (a.next_id != b.next_id || a.live_objects != b.live_objects || a.unique_jobs != b.unique_jobs) return "site 0";
+    if (bool(a.price_reductions) != bool(b.price_reductions)) return "site 1";
+    const auto key = [](const auto& row) {
+        return std::tie(row.type, row.price, row.id, row.planet, row.planet_owner, row.planet_source,
+            row.intimidation, row.galaxy_wide, row.category, row.reduction);
+    };
+    if (a.price_reductions && !std::equal(a.price_reductions->begin(), a.price_reductions->end(), b.price_reductions->begin(), b.price_reductions->end(),
+            [&](const auto& x, const auto& y) { return key(x) == key(y); })) return "site 2";
+    const auto same_reservation = [](const auto& x, const auto& y) {
+        return bool(x) == bool(y) && (!x || (x->population == y->population && x->counts == y->counts));
+    };
+    if (a.owner_reservations.size() != b.owner_reservations.size()) return "site 3";
+    for (std::size_t index = 0; index < a.owner_reservations.size(); ++index)
+        if (!same_reservation(a.owner_reservations[index], b.owner_reservations[index])) return "site 4";
+    const auto& left = a.job_list();
+    const auto& right = b.job_list();
+    if (left.size() != right.size()) return "site 5";
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        const auto& x = left[index];
+        const auto& y = right[index];
+        if (x.player != y.player || x.planet != y.planet || x.source_owner != y.source_owner || x.source_location != y.source_location
+            || !same_reservation(x.owner_reservation, y.owner_reservation) || bool(x.prices) != bool(y.prices)) return "site 6";
+        if (!x.prices) continue;
+        if (x.prices->count != y.prices->count || bool(x.prices->by_type) != bool(y.prices->by_type)
+            || (x.prices->by_type && !(x.prices->by_type == y.prices->by_type || *x.prices->by_type == *y.prices->by_type))) return "site 7";
+        // The prices a consumer would read: every offer's effective row and frames, from the catalog's own snapshot.
+        for (std::size_t offer = 0; offer < x.prices->count; ++offer) {
+            const auto left_price = x.prices->get(*a.source, x.source_location, offer);
+            const auto right_price = y.prices->get(*b.source, y.source_location, offer);
+            if (bool(left_price) != bool(right_price)) return "site 8";
+            if (left_price && (left_price.value().frames != right_price.value().frames
+                || !(left_price.value().effective == right_price.value().effective))) return "site 9";
+        }
+    }
+    return nullptr;
+}
+
+// WGEP-18: stacked time reductions can take an offer's build time below zero (WGEP-31 has no clamp). That offer
+// is not buildable, which production admission reports; it is no fault of the campaign (#10363).
+core::Result<std::uint64_t> GalacticWorld::offer_frames(const galactic::ProductionOffer& offer, RefusedOffers& refused) {
+    if (offer.seconds.raw() >= 0) return galactic::production_frames(offer.seconds);
+    std::scoped_lock lock(refused.mutex);
+    if (refused.seen.insert(offer.type).second) refused.pending.insert(offer.type);
+    return core::Result<std::uint64_t>::success(0);
+}
+
+std::vector<std::string> GalacticWorld::take_refused_offers() {
+    std::set<tactical::TypeId> types;
+    {
+        std::scoped_lock lock(refused_offers_->mutex);
+        types.swap(refused_offers_->pending);
+    }
+    std::vector<std::string> names;
+    for (const auto type : types) {
+        const auto at = std::lower_bound(setup_.types.begin(), setup_.types.end(), type,
+            [](const auto& row, auto id) { return row.type_id < id; });
+        names.push_back(at != setup_.types.end() && at->type_id == type ? at->name : "type " + std::to_string(type));
+    }
+    return names;
 }
 
 galactic_ai::ProducerInputs::Query GalacticWorld::producer_query() const {
@@ -588,6 +717,7 @@ core::Result<void> GalacticWorld::bind_native_frontier(tactical::PlayerId player
 core::Result<void> GalacticWorld::bind_publication(std::shared_ptr<const galactic::GalacticSnapshot> snapshot,
     std::shared_ptr<const GalacticConnectivity> publication, const sim::PartitionExecutor& executor,
     std::uint64_t synchronized_frame, sim::EntityId next_entity_id, bool perception_due) {
+    release_step_memos();
     auto rebound = bind_publication_impl(std::move(snapshot), std::move(publication), executor, synchronized_frame,
         next_entity_id, perception_due, false);
     if (!rebound || !path_coefficients_.empty()) return rebound;
@@ -597,6 +727,7 @@ core::Result<void> GalacticWorld::bind_publication(std::shared_ptr<const galacti
 core::Result<void> GalacticWorld::bind_publication_impl(std::shared_ptr<const galactic::GalacticSnapshot> snapshot,
     std::shared_ptr<const GalacticConnectivity> publication, const sim::PartitionExecutor& executor,
     std::uint64_t synchronized_frame, sim::EntityId next_entity_id, bool perception_due, bool native_sparse) {
+    drop_step_memo();
     if (!publication) return core::Result<void>::failure(detail::make_error(
         authoritative::codes::invalid_request, "galactic perception needs an immutable connectivity publication"));
     const auto& connectivity = *publication;
@@ -1038,7 +1169,7 @@ core::Result<void> GalacticWorld::bind_publication_impl(std::shared_ptr<const ga
                         auto effective = galactic::prepared_production_offer(offer,
                             income_inputs, reductions, location.planet, owner.player);
                         if (!effective) { errors[index] = effective.error(); break; }
-                        const auto frames = galactic::production_frames(effective.value().seconds);
+                        const auto frames = offer_frames(effective.value(), *refused_offers_);
                         if (!frames) { errors[index] = frames.error(); break; }
                         offers->push_back({std::move(effective).value(), frames.value()});
                         ++preparations[index];
@@ -1206,6 +1337,7 @@ core::Result<void> GalacticWorld::bind_publication_impl(std::shared_ptr<const ga
 }
 
 void GalacticWorld::bind_connectivity(std::shared_ptr<const GalacticConnectivity> connectivity) {
+    drop_step_memo();
     if (!phase_rebuilding_ && connectivity->revision != bound().connectivity_->revision) {
         const auto lock = query_lock();
         mark_state_changed();
@@ -1243,6 +1375,7 @@ void GalacticWorld::bind_connectivity(std::shared_ptr<const GalacticConnectivity
     bound().connectivity_ = std::move(connectivity);
 }
 void GalacticWorld::adopt_restored_connectivity_revision(std::uint64_t revision) {
+    drop_step_memo();
     if (bound().connectivity_->revision == revision) return;
     auto adopted = std::make_shared<GalacticConnectivity>(*bound().connectivity_);
     adopted->revision = revision;

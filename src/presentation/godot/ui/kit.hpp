@@ -35,11 +35,15 @@
 #include <godot_cpp/classes/range.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/string.hpp>
 
+#include <optional>
 #include <string_view>
 #include <functional>
+#include <memory>
+#include <vector>
 
 namespace eawr::presentation::godot_backend {
 
@@ -78,8 +82,12 @@ public:
 
     void draw(godot::CanvasItem& owner, const KitTextStyle& style, const godot::String& text, const godot::Rect2& box,
               godot::HorizontalAlignment horizontal, bool centre_vertically, bool wrap, float scale, float alpha);
+    // The text's place among its owner's other items and child nodes (a node has its child index). 0 unless set, before
+    // the first draw: only an owner whose other items could cover the text needs it.
+    void set_draw_index(int index) { draw_index_ = index; }
 
 private:
+    int draw_index_{};
     godot::RID item_;
     godot::Ref<godot::ShaderMaterial> material_;
 };
@@ -95,6 +103,7 @@ public:
     [[nodiscard]] bool is_small() const { return small_; }
     // A small frame without its background fill: the rim alone, as a group box draws.
     void set_rim_only(bool rim_only);
+    [[nodiscard]] bool is_rim_only() const { return rim_only_; }
     void _draw() override;
 
 protected:
@@ -193,7 +202,8 @@ public:
     EawrUiCheck();
     void set_text(const godot::String& text);
     void set_radio(bool radio);
-    // Remember zero resource dimensions so a radio can receive clicks on its visible OFF-art glyph.
+    // The resource rectangle: it sets the row height (DTG-4), and a zero dimension lets a push-style radio
+    // receive clicks on its visible OFF-art glyph (DTG-5).
     void set_authored_size(const godot::Vector2& size);
     // BS_PUSHLIKE: a radio centres its caption on its native glyph; a check fills its rectangle.
     void set_pushlike(bool pushlike);
@@ -210,7 +220,7 @@ private:
     [[nodiscard]] presentation::ui::ToggleBox glyph_box() const;
     godot::String text_;
     bool radio_{};
-    presentation::ui::ToggleSize authored_size_{1.0F, 1.0F};
+    std::optional<presentation::ui::ToggleSize> authored_size_; // empty: made by a screen, not by a dialog resource
     bool pushlike_{};
     KitState forced_{KitState::automatic};
     KitText caption_;
@@ -274,6 +284,12 @@ class EawrUiList final : public godot::ItemList {
 
 public:
     EawrUiList();
+    // Draws every row's text here, each in its own vertical gradient, selected or not: a row keeps its colours under the
+    // selection bar (the engine's list has one flat colour per row and replaces it while the row is selected).
+    void set_row_gradients(bool enabled);
+    // The row's gradient, kept with the row; a row without one takes the List_Box role's.
+    void set_item_gradient(int index, const godot::Color& top, const godot::Color& bottom);
+    [[nodiscard]] godot::PackedColorArray get_item_gradient(int index) const; // top and bottom, or empty
     void _draw() override;
     void _notification(int what);
 
@@ -283,7 +299,10 @@ protected:
 private:
     void apply_skin();
     void draw_scroll_tab();
+    void draw_rows();
     bool applying_{};
+    bool row_gradients_{};
+    std::vector<std::unique_ptr<KitText>> rows_; // one per visible row
 };
 
 // Combo box: OptionButton on Combo_Box_Text_Box with Combo_Box_Left_Cap and the

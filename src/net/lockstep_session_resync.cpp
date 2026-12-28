@@ -2,6 +2,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include <algorithm>
+#include <iterator>
 #include <limits>
 
 namespace eawr::net {
@@ -34,76 +35,78 @@ core::Result<void> LockstepSession::start_resync(std::uint64_t epoch, std::uint6
 }
 
 core::Result<void> LockstepSession::receive_resync(const Received& received) {
+    if (rejected_[received.from]) return core::Result<void>::success();
     if (!options_.resync || departed_[received.from])
-        return refused<void>(resync_errors::options, "resync message outside the agreed roster");
+        return reject_frame(received.from, resync_errors::options, "resync message outside the agreed roster");
     auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1);
     const auto kind = received.frame.front();
     std::uint64_t epoch{};
     if (!read(bytes, epoch, 8) || epoch == 0)
-        return refused<void>(resync_errors::malformed, "invalid resync epoch");
+        return reject_frame(received.from, resync_errors::malformed, "invalid resync epoch");
     if (epoch <= std::max(resync_epoch_, completed_reconnect_epoch_)) return core::Result<void>::success();
     if (kind == resync_abort_kind) {
         if (bytes.size() != 1 || static_cast<std::size_t>(bytes.front()) >= resync_codes.size())
-            return refused<void>(resync_errors::malformed, "invalid resync abort reason");
+            return reject_frame(received.from, resync_errors::malformed, "invalid resync abort reason");
         if ((resync_ && epoch != resync_->epoch) || (!resync_ && epoch > std::max(resync_epoch_, reconnect_epoch_) + 1))
-            return refused<void>(resync_errors::agreement, "abort outside the current or next incident");
+            return reject_frame(received.from, resync_errors::agreement, "abort outside the current or next incident");
         refused_resync_epoch_ = epoch;
         return refused<void>(resync_codes[bytes.front()], "peer refused its single recovery attempt");
     }
     if (kind == resync_vote_kind) {
         std::uint64_t tick{};
         if (!read(bytes, tick, 8) || bytes.size() != 128)
-            return refused<void>(resync_errors::malformed, "invalid resync vote");
+            return reject_frame(received.from, resync_errors::malformed, "invalid resync vote");
         const auto valid_hex = [](auto data) {
             return std::all_of(data.begin(), data.end(), [](auto value) {
                 return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
             });
         };
-        if (!valid_hex(bytes)) return refused<void>(resync_errors::malformed, "invalid resync hash encoding");
-        if (!resync_ && monitor_ && tick > adapter_->completed_tick()) {
+        if (!valid_hex(bytes)) return reject_frame(received.from, resync_errors::malformed, "invalid resync hash encoding");
+        if (!resync_ && !monitor_->frozen()) {
+            // A vote can beat the last hash, even at the current tick. It is
+            // not evidence of divergence and must not stop simulation or arm
+            // a room-wide recovery abort. Only a local freeze starts recovery.
             const auto frontier = monitor_->deferred_resync_frontier();
-            if (frontier && tick == *frontier) {
-                if (held_ || agreement_ || (options_.reconnect && options_.reconnect->rejoin_source))
-                    return refused<void>(resync_errors::overlap, "early desync recovery overlaps a membership incident");
-                if (!reconnect_available_ || adapter_->completed_tick() < initial_tick_
-                    || reconnect_log_.size() != adapter_->completed_tick() - initial_tick_)
-                    return refused<void>(resync_errors::unavailable, "complete recovery history is unavailable");
-                if (epoch != std::max(reconnect_epoch_, resync_epoch_) + 1)
-                    return refused<void>(resync_errors::agreement, "early resync epoch differs");
-                const auto [at, inserted] = deferred_resync_votes_.emplace(received.from, received);
-                if (!inserted && at->second.frame != received.frame)
-                    return refused<void>(resync_errors::agreement, "peer changed its early resync vote");
-                if (!deferred_resync_since_) deferred_resync_since_ = last_now_.value_or(0);
-                return core::Result<void>::success();
-            }
+            if (epoch != std::max(reconnect_epoch_, resync_epoch_) + 1
+                || (tick != adapter_->completed_tick() && (!frontier || tick != *frontier)))
+                return reject_frame(received.from, resync_errors::agreement, "early resync epoch or frontier differs");
+            if (held_ || agreement_ || options_.reconnect->rejoin_source)
+                return refused<void>(resync_errors::overlap, "early desync recovery overlaps a membership incident");
+            const auto [at, inserted] = deferred_resync_votes_.emplace(received.from,
+                DeferredVote{received, tick, last_now_.value_or(0), tick > adapter_->completed_tick()});
+            if (!inserted && at->second.message.frame != received.frame)
+                return reject_frame(received.from, resync_errors::agreement, "peer changed its early resync vote");
+            return core::Result<void>::success();
         }
+        // A bad frontier must not arm a refusal for broadcast to the room.
+        if (!resync_ && (tick != adapter_->completed_tick() || epoch != std::max(reconnect_epoch_, resync_epoch_) + 1))
+            return reject_frame(received.from, resync_errors::agreement, "resync epoch or completed barrier differs");
         if (!resync_) { if (auto begun = start_resync(epoch, tick); !begun) return begun; }
         if (resync_->epoch != epoch || resync_->tick != tick)
-            return refused<void>(resync_errors::agreement, "conflicting resync frontier");
+            return reject_frame(received.from, resync_errors::agreement, "conflicting resync frontier");
         ResyncVote vote{std::string(bytes.begin(), bytes.begin() + 64), std::string(bytes.begin() + 64, bytes.end())};
         const auto [at, inserted] = resync_->votes.emplace(received.from, vote);
         if (!inserted && at->second != vote)
-            return refused<void>(resync_errors::agreement, "peer changed its resync vote");
+            return reject_frame(received.from, resync_errors::agreement, "peer changed its resync vote");
         return core::Result<void>::success();
     }
     if (!resync_ || epoch != resync_->epoch)
-        return refused<void>(resync_errors::agreement, "message outside the active resync incident");
+        return reject_frame(received.from, resync_errors::agreement, "message outside the active resync incident");
     auto& state = *resync_;
     // Independent ordered streams can deliver the source before the last vote.
     // Bound this tail by the same transfer budget, then interpret after agreement.
     if (!state.source) {
         const auto limit = options_.reconnect->max_log_bytes;
-        if (received.frame.size() > limit - state.deferred_bytes
-            || state.deferred.size() >= limit / (64U * 1024U) + 4 * seats_.size() + 4)
-            return refused<void>(resync_errors::malformed, "early resync traffic exceeds its bound");
-        state.deferred.push_back(received); state.deferred_bytes += received.frame.size();
+        if (!state.deferred_usage[received.from].reserve(received.frame.size(), limit / (64U * 1024U) + 8, limit))
+            return reject_frame(received.from, resync_errors::malformed, "early resync traffic exceeds its bound");
+        state.deferred.push_back(received);
         return core::Result<void>::success();
     }
     if (kind == resync_offer_kind) {
         std::uint64_t tick{}, size{};
         if (received.from != *state.source || state.offered || !read(bytes, tick, 8) || tick != state.tick
             || !read(bytes, size, 8) || size == 0 || size > options_.reconnect->max_log_bytes || bytes.size() != 32)
-            return refused<void>(resync_errors::malformed, "invalid resync source offer");
+            return reject_frame(received.from, resync_errors::malformed, "invalid resync source offer");
         state.size = static_cast<std::size_t>(size); std::copy(bytes.begin(), bytes.end(), state.digest.begin());
         state.offered = true;
         state.receiving = state.votes.at(self_).state != state.hash;
@@ -114,7 +117,7 @@ core::Result<void> LockstepSession::receive_resync(const Received& received) {
         if (received.from != *state.source || !state.offered || !state.receiving || state.adapter
             || !read(bytes, offset, 8) || offset != state.package.size() || bytes.empty()
             || bytes.size() > 64U * 1024U || bytes.size() > state.size - state.package.size())
-            return refused<void>(resync_errors::malformed, "invalid resync chunk prefix");
+            return reject_frame(received.from, resync_errors::malformed, "invalid resync chunk prefix");
         state.package.insert(state.package.end(), bytes.begin(), bytes.end());
         return core::Result<void>::success();
     }
@@ -126,11 +129,11 @@ core::Result<void> LockstepSession::receive_resync(const Received& received) {
     }
     if (kind == resync_ready_kind) {
         if (!bytes.empty() || !state.proofs[received.from])
-            return refused<void>(resync_errors::agreement, "resync ready precedes peer proof");
+            return reject_frame(received.from, resync_errors::agreement, "resync ready precedes peer proof");
         state.ready[received.from] = true;
         return core::Result<void>::success();
     }
-    return refused<void>(resync_errors::malformed, "unknown resync envelope");
+    return reject_frame(received.from, resync_errors::malformed, "unknown resync envelope");
 }
 
 core::Result<void> LockstepSession::stage_resync() {
@@ -167,24 +170,32 @@ core::Result<void> LockstepSession::stage_resync() {
 }
 
 core::Result<void> LockstepSession::service_deferred_resync() {
-    if (deferred_resync_votes_.empty()) return core::Result<void>::success();
-    const auto frontier = monitor_ ? monitor_->deferred_resync_frontier() : std::nullopt;
-    if (!frontier || adapter_->completed_tick() > *frontier)
-        return refused<void>(resync_errors::agreement, "early resync lost its monitor frontier");
-    const auto now = last_now_.value_or(0);
-    if (now - *deferred_resync_since_ >= options_.resync->timeout_ms)
-        return refused<void>(resync_errors::timeout, "single resync attempt expired before the recovery frontier");
+    // An agreed departure can retire the deferred comparison frontier before we
+    // reach it (#7516). Check its voters first, excluding locally rejected links
+    // and speculative current-tick votes with no matching freeze (#12404).
     for (const auto& [peer, vote] : deferred_resync_votes_) {
-        static_cast<void>(vote);
-        if (departed_[peer] || transport_->link(peer) == LinkState::closed)
+        if (rejected_[peer] || (!vote.ahead && !monitor_->frozen())) continue;
+        if (departed_[peer] || agreed_departures_.contains(peer) || transport_->link(peer) == LinkState::closed)
             return refused<void>(resync_errors::overlap, "early resync lost an active voter");
     }
-    if (adapter_->completed_tick() < *frontier || !monitor_->frozen()) return core::Result<void>::success();
-    auto votes = std::move(deferred_resync_votes_);
-    deferred_resync_votes_.clear(); deferred_resync_since_.reset();
-    for (const auto& [peer, vote] : votes) {
-        static_cast<void>(peer);
-        if (auto accepted = receive_resync(vote); !accepted) return accepted;
+    const auto now = last_now_.value_or(0);
+    for (auto it = deferred_resync_votes_.begin(); it != deferred_resync_votes_.end();) {
+        const auto peer = it->first;
+        const auto& vote = it->second;
+        if (!rejected_[peer] && !departed_[peer] && !agreed_departures_.contains(peer) && transport_->link(peer) != LinkState::closed) {
+            if (monitor_->frozen() && adapter_->completed_tick() == vote.tick) {
+                if (auto accepted = receive_resync(vote.message); !accepted) return accepted;
+            } else {
+                const bool expired = now - vote.since_ms >= options_.resync->timeout_ms;
+                if (!expired && !monitor_->frozen() && adapter_->completed_tick() <= vote.tick) {
+                    ++it;
+                    continue;
+                }
+                if (auto rejected = reject_frame(peer, expired ? resync_errors::timeout : resync_errors::agreement,
+                        "early vote had no matching local desync"); !rejected) return rejected;
+            }
+        }
+        it = deferred_resync_votes_.erase(it);
     }
     return core::Result<void>::success();
 }
@@ -239,7 +250,7 @@ core::Result<bool> LockstepSession::service_resync() {
             if (auto sent = resync_broadcast(offer); !sent) return core::Result<bool>::failure(sent.error());
             state.offered = true;
         }
-        auto deferred = std::move(state.deferred); state.deferred.clear(); state.deferred_bytes = 0;
+        auto deferred = std::move(state.deferred); state.deferred.clear(); state.deferred_usage = {};
         for (const auto& received : deferred)
             if (auto accepted = receive_resync(received); !accepted) return core::Result<bool>::failure(accepted.error());
     }
@@ -275,7 +286,7 @@ core::Result<bool> LockstepSession::service_resync() {
         if (auto reset = monitor_->on_resync(state.tick, state.hash); !reset) return core::Result<bool>::failure(reset.error());
         // Validate the buffered next-window traffic before publishing staging.
         for (const auto& received : state.monitor_frames)
-            if (auto accepted = monitor_->receive(received); !accepted) return core::Result<bool>::failure(accepted.error());
+            if (auto accepted = receive_monitor(received); !accepted) return core::Result<bool>::failure(accepted.error());
         if (state.adapter) { owned_adapter_ = std::move(state.adapter); adapter_ = owned_adapter_.get(); }
         resync_epoch_ = state.epoch; reconnect_epoch_ = state.epoch;
         completed_reconnect_epoch_ = std::max(completed_reconnect_epoch_, state.epoch);
@@ -400,11 +411,34 @@ GalacticRecoveryRefusal GalacticRecoveryLog::package(PeerIndex peer,
             : ticks_[static_cast<std::size_t>(request.anchor.completed_tick - checkpoint_.completed_tick - 1)].state;
         if (expected != request.anchor.state) return GalacticRecoveryRefusal::anchor_hash;
     }
-    result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}, rebases_history_};
+    result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}, rebases_history_, {}, {}};
     return GalacticRecoveryRefusal::none;
 }
 void GalacticRecoveryLog::invalidate() noexcept {
     bytes_.reset(); ticks_.clear(); seats_.clear(); retained_ = 0; expired_ = true;
+}
+
+std::uint64_t GalacticCatchUpJudge::hold_ms(const std::uint64_t gap, const std::uint64_t replayed, const std::uint64_t round_ms,
+    const std::uint64_t margin) noexcept {
+    if (!replayed) return 0;
+    const auto caught_up = gap ? margin * replayed / gap : margin; // what it replays while the match plays the margin
+    const auto left = std::max(smallest_round_ticks, gap + margin - std::min(gap + margin, caught_up));
+    return left * round_ms / replayed;
+}
+bool GalacticCatchUpJudge::another_round(const std::uint64_t gap, const std::uint64_t replayed, const std::uint64_t round_ms,
+    const std::uint64_t margin, const std::uint64_t hold_limit_ms, const std::uint64_t remaining_ms, const bool crossed_save) noexcept {
+    if (!replayed) { best_ = gap; return gap > first_gap_ticks; }
+    const auto hold = hold_ms(gap, replayed, round_ms, margin);
+    const auto best = best_;
+    if (crossed_save || gap < best) { best_ = gap; misses_ = 0; }
+    else ++misses_;
+    if (hold <= hold_target_ms) return false;
+    if (hold > hold_limit_ms) return true;
+    // The hold is allowed now. After another round there must still be time for a fence and its hold.
+    if (remaining_ms < 2 * (round_ms + hold_limit_ms)) return false;
+    if (crossed_save || gap < best) return true;
+    // No better gap. If it grows once more by as much, is the hold still allowed?
+    return misses_ < 3 && gap * 4 <= best * 5 && hold * gap <= hold_limit_ms * best;
 }
 
 GalacticRecoveryWorker::~GalacticRecoveryWorker() { cancel(); }
@@ -415,7 +449,7 @@ void GalacticRecoveryWorker::cancel() noexcept {
     // Keep the future until the cancelled job exits: repeated cancel/start
     // requests cannot accumulate private workers or checkpoint allocations.
 }
-GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage package, Restore restore) {
+GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage package, Restore restore, TakeBase take_base) {
     if (busy()) return GalacticRecoveryRefusal::busy;
     if (!restore || !package.bytes || package.bytes->empty() || package.bytes->size() > save_transfer_limit
         || !package.checkpoint.epoch || package.checkpoint.epoch != package.frontier.epoch
@@ -424,7 +458,7 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
         || package.frontier.completed_tick < package.checkpoint.completed_tick
         || package.frontier.completed_tick > sim::galactic::galactic_max_ticks
         || package.ticks.size() != package.frontier.completed_tick - package.checkpoint.completed_tick
-        || package.seats.size() < 2 || package.seats.size() > max_match_seats)
+        || package.seats.size() < 2 || package.seats.size() > max_match_seats || !package.lead.empty() || (!package.bases.empty() && !take_base))
         return GalacticRecoveryRefusal::malformed;
     if (package.session_frontier && (package.session_frontier->split
         || package.session_frontier->completed_tick != package.frontier.completed_tick))
@@ -443,11 +477,12 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
     }
     cancelled_ = std::make_shared<std::atomic_bool>(false);
     progress_ = std::make_shared<std::atomic<std::uint64_t>>(0);
+    restoring_ = std::make_shared<std::atomic_bool>(true);
     std::promise<Result> promise;
     result_ = promise.get_future();
     try {
-        std::thread([package = std::move(package), restore = std::move(restore),
-            cancelled = cancelled_, progress = progress_, promise = std::move(promise)]() mutable {
+        std::thread([package = std::move(package), restore = std::move(restore), take_base = std::move(take_base),
+            cancelled = cancelled_, progress = progress_, restoring = restoring_, promise = std::move(promise)]() mutable {
             Result result; result.frontier = package.frontier;
             try {
                 const auto replay = [&]() -> GalacticRecoveryRefusal {
@@ -461,6 +496,22 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
                         || owner->state_hash() != recovery_hex(package.checkpoint.state))
                         return GalacticRecoveryRefusal::state_hash;
                     progress->store(owner->completed_tick(), std::memory_order_relaxed);
+                    restoring->store(false, std::memory_order_relaxed);
+                    std::size_t taken{};
+                    const auto pass_bases = [&]() -> GalacticRecoveryRefusal {
+                        for (; taken < package.bases.size() && package.bases[taken].anchor.completed_tick == owner->completed_tick(); ++taken) {
+                            const auto& base = package.bases[taken];
+                            if (owner->state_hash() != recovery_hex(base.anchor.state)) return GalacticRecoveryRefusal::state_hash;
+                            const bool last = taken + 1 == package.bases.size();
+                            auto bytes = take_base(*owner, base, last);
+                            if (!bytes) return GalacticRecoveryRefusal::restore;
+                            if (!last) continue;
+                            if (!bytes.value() || core::sha256(*bytes.value()) != base.digest) return GalacticRecoveryRefusal::anchor_hash;
+                            result.base = std::move(bytes).value();
+                        }
+                        return GalacticRecoveryRefusal::none;
+                    };
+                    if (const auto refusal = pass_bases(); refusal != GalacticRecoveryRefusal::none) return refusal;
                     for (const auto& row : package.ticks) {
                         if (cancelled->load(std::memory_order_relaxed)) return GalacticRecoveryRefusal::cancelled;
                         if (row.tick != owner->completed_tick()) return GalacticRecoveryRefusal::malformed;
@@ -478,9 +529,13 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
                         auto tick = owner->step();
                         if (!tick || tick.value().completed_tick != row.tick + 1 || owner->completed_tick() != row.tick + 1)
                             return GalacticRecoveryRefusal::replay;
-                        if (owner->state_hash() != recovery_hex(row.state)) return GalacticRecoveryRefusal::state_hash;
+                        // The row holds the hash the live step returned; the replayed step has just computed the same one (hashing a big
+                        // campaign a second time per tick would halve the pace of the catch-up). The frontier is checked in full below.
+                        if (tick.value().state_sha256 != recovery_hex(row.state)) return GalacticRecoveryRefusal::state_hash;
                         progress->store(owner->completed_tick(), std::memory_order_relaxed);
+                        if (const auto refusal = pass_bases(); refusal != GalacticRecoveryRefusal::none) return refusal;
                     }
+                    if (taken != package.bases.size()) return GalacticRecoveryRefusal::malformed;
                     if (owner->completed_tick() != package.frontier.completed_tick
                         || owner->state_hash() != recovery_hex(package.frontier.state))
                         return GalacticRecoveryRefusal::state_hash;
@@ -489,10 +544,11 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
                 };
                 result.refusal = replay();
             } catch (...) { result.refusal = GalacticRecoveryRefusal::restore; }
+            restoring->store(false, std::memory_order_relaxed);
             promise.set_value(std::move(result));
         }).detach();
     } catch (...) {
-        cancel(); result_ = {}; cancelled_.reset(); progress_.reset(); return GalacticRecoveryRefusal::restore;
+        cancel(); result_ = {}; cancelled_.reset(); progress_.reset(); restoring_.reset(); return GalacticRecoveryRefusal::restore;
     }
     return GalacticRecoveryRefusal::none;
 }
@@ -577,6 +633,39 @@ core::Result<void> recovery_encode_trailer(RecoveryBytes& bytes, const GalacticR
     return core::Result<void>::success();
 }
 // `count` rows whose first tick is `first_tick`, appended to the package.
+constexpr std::uint64_t recovery_base_limit = 4096; // agreed saves within one delta
+bool recovery_encode_bases(RecoveryBytes& bytes, const GalacticRecoveryPackage& package) {
+    if (package.bases.size() > recovery_base_limit) return false;
+    lockstep_detail::append(bytes, package.bases.size(), 4);
+    for (const auto& base : package.bases) {
+        if (base.sequences.size() > max_match_seats) return false;
+        recovery_anchor_bytes(bytes, base.anchor);
+        bytes.insert(bytes.end(), base.digest.begin(), base.digest.end());
+        lockstep_detail::append(bytes, base.sequences.size(), 1);
+        for (const auto& [seat, sequence] : base.sequences) { lockstep_detail::append(bytes, seat.value, 4); lockstep_detail::append(bytes, sequence, 8); }
+    }
+    return true;
+}
+// Every base lies between the staged frontier and the new one, in the order it was taken, in the one lineage and epoch.
+bool recovery_decode_bases(std::span<const std::uint8_t>& bytes, GalacticRecoveryPackage& package, const std::uint64_t from) {
+    std::uint64_t count{};
+    if (!lockstep_detail::read(bytes, count, 4) || count > recovery_base_limit || count > bytes.size() / 113) return false;
+    for (std::uint64_t index = 0; index < count; ++index) {
+        GalacticRecoveryBase base; std::uint64_t sequences{};
+        if (!recovery_read_anchor(bytes, base.anchor) || base.anchor.epoch != package.frontier.epoch || base.anchor.lineage != package.frontier.lineage
+            || base.anchor.completed_tick < from || base.anchor.completed_tick > package.frontier.completed_tick
+            || (index && base.anchor.completed_tick <= package.bases.back().anchor.completed_tick)
+            || !recovery_read_digest(bytes, base.digest) || !lockstep_detail::read(bytes, sequences, 1) || sequences > max_match_seats) return false;
+        for (std::uint64_t row = 0; row < sequences; ++row) {
+            std::uint64_t seat{}, sequence{};
+            if (!lockstep_detail::read(bytes, seat, 4) || !seat || !lockstep_detail::read(bytes, sequence, 8)
+                || (row && base.sequences.back().first.value >= seat)) return false;
+            base.sequences.emplace_back(sim::SeatId{static_cast<std::uint32_t>(seat)}, sequence);
+        }
+        package.bases.push_back(std::move(base));
+    }
+    return true;
+}
 bool recovery_decode_rows(std::span<const std::uint8_t>& bytes, GalacticRecoveryPackage& package, const std::uint64_t first_tick,
     const std::uint64_t count) {
     for (std::uint64_t index = 0; index < count; ++index) {
@@ -659,7 +748,7 @@ core::Result<GalacticRecoveryRequest> decode_galactic_recovery_request(std::span
 core::Result<RecoveryBytes> encode_galactic_recovery_control(const GalacticRecoveryControl& control) {
     if (!control.transfer_epoch || control.source == control.target || control.source >= max_match_seats
         || control.target >= max_match_seats || control.barrier > sim::galactic::galactic_max_ticks
-        || control.stage > GalacticRecoveryStage::progress || (control.removed && control.stage != GalacticRecoveryStage::release)
+        || control.stage > GalacticRecoveryStage::follow || (control.removed && control.stage != GalacticRecoveryStage::release)
         || !control.frontier.epoch
         || control.frontier.completed_tick > sim::galactic::galactic_max_ticks || !recovery_nonzero(control.frontier.lineage)
         || !recovery_nonzero(control.frontier.state)) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
@@ -710,17 +799,26 @@ core::Result<RecoveryBytes> encode_galactic_recovery_log(const GalacticRecoveryP
 }
 // Hot join PR B (G7): the new frontier, the ticks after `from_tick` and the session frontier (see the header).
 core::Result<RecoveryBytes> encode_galactic_recovery_delta(const GalacticRecoveryPackage& package, const std::uint64_t from_tick) {
+    const bool crosses = !package.bases.empty(); // the package's base was taken after the returner staged
+    if (crosses ? (package.bases.back().anchor != package.checkpoint || package.bases.back().digest != package.checkpoint_digest
+                || !package.rebases_history || from_tick > package.bases.front().anchor.completed_tick
+                || package.lead.size() != package.checkpoint.completed_tick - from_tick
+                || (!package.lead.empty() && package.lead.front().tick != from_tick))
+            : (!package.lead.empty() || from_tick < package.checkpoint.completed_tick))
+        return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
     if (!package.checkpoint.epoch || package.checkpoint.epoch != package.frontier.epoch
-        || package.checkpoint.lineage != package.frontier.lineage || from_tick < package.checkpoint.completed_tick
+        || package.checkpoint.lineage != package.frontier.lineage
         || from_tick > package.frontier.completed_tick || package.frontier.completed_tick > sim::galactic::galactic_max_ticks
         || package.ticks.size() != package.frontier.completed_tick - package.checkpoint.completed_tick
         || package.seats.size() < 2 || package.seats.size() > max_match_seats)
         return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
     RecoveryBytes bytes; recovery_anchor_bytes(bytes, package.frontier);
     lockstep_detail::append(bytes, from_tick, 8);
-    const auto skipped = static_cast<std::ptrdiff_t>(from_tick - package.checkpoint.completed_tick);
-    lockstep_detail::append(bytes, package.ticks.size() - static_cast<std::size_t>(skipped), 8);
-    if (!recovery_encode_rows(bytes, package.ticks.begin() + skipped, package.ticks.end())) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
+    if (!recovery_encode_bases(bytes, package)) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
+    const auto skipped = crosses ? std::ptrdiff_t{} : static_cast<std::ptrdiff_t>(from_tick - package.checkpoint.completed_tick);
+    lockstep_detail::append(bytes, package.frontier.completed_tick - from_tick, 8);
+    if (!recovery_encode_rows(bytes, package.lead.begin(), package.lead.end())
+        || !recovery_encode_rows(bytes, package.ticks.begin() + skipped, package.ticks.end())) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
     if (const auto trailer = recovery_encode_trailer(bytes, package); !trailer) return core::Result<RecoveryBytes>::failure(trailer.error());
     return core::Result<RecoveryBytes>::success(std::move(bytes));
 }
@@ -759,9 +857,20 @@ core::Result<GalacticRecoveryPackage> decode_galactic_recovery_delta(std::span<c
     std::uint64_t from{}, count{};
     if (!recovery_read_anchor(bytes, package.frontier) || package.checkpoint.epoch != package.frontier.epoch
         || package.checkpoint.lineage != package.frontier.lineage || !lockstep_detail::read(bytes, from, 8)
-        || from != staged.frontier.completed_tick || package.frontier.completed_tick < from
+        || from != staged.frontier.completed_tick || package.frontier.completed_tick < from || !recovery_decode_bases(bytes, package, from)
         || !lockstep_detail::read(bytes, count, 8) || count != package.frontier.completed_tick - from || count > bytes.size() / 44) return bad();
+    if (!package.bases.empty()) package.ticks.clear(); // what was staged lies before the new base
     if (!recovery_decode_rows(bytes, package, from, count) || !recovery_decode_trailer(bytes, package) || !bytes.empty()) return bad();
+    if (!package.bases.empty()) {
+        for (const auto& base : package.bases)
+            if (base.anchor.state != (base.anchor.completed_tick == from ? staged.frontier.state
+                    : package.ticks[static_cast<std::size_t>(base.anchor.completed_tick - from - 1)].state)) return bad();
+        package.checkpoint = package.bases.back().anchor; package.checkpoint_digest = package.bases.back().digest;
+        package.rebases_history = true; package.bytes.reset();
+        const auto split = package.ticks.begin() + static_cast<std::ptrdiff_t>(package.checkpoint.completed_tick - from);
+        package.lead.assign(std::make_move_iterator(package.ticks.begin()), std::make_move_iterator(split));
+        package.ticks.erase(package.ticks.begin(), split);
+    }
     return core::Result<GalacticRecoveryPackage>::success(std::move(package));
 }
 core::Result<RecoveryBytes> GalacticRecoveryStream::chunk(std::uint64_t epoch,
@@ -895,13 +1004,13 @@ core::Result<void> LockstepSession::restore_recovery_frontier(const RecoverySess
         departed_[peer] = row.departed && returning != peer;
         received_through_[peer] = row.departed ? tick : row.next_seal;
         command_cursors_[peer] = row.producer_sequence;
-        accepted_[peer].resize(static_cast<std::size_t>(received_through_[peer] - tick));
+        accepted_[peer].restart(tick, received_through_[peer]);
         if (departed_[peer]) inactive.push_back(peer);
     }
     if (returning) command_cursors_[*returning] = rejoin->key.sequence;
     for (const auto& [at, batches] : ready_) for (const auto& [peer, batch] : batches) {
         const auto encoded = encode_batch(batch);
-        accepted_[peer][static_cast<std::size_t>(at - tick)] = core::sha256(encoded.value());
+        accepted_[peer].set(at, core::sha256(encoded.value()));
         recovery_[peer].emplace(at, batch);
     }
     next_seal_ = received_through_[self_];
@@ -909,7 +1018,7 @@ core::Result<void> LockstepSession::restore_recovery_frontier(const RecoverySess
     next_sequence_ = command_cursors_[self_] ? *command_cursors_[self_] + 1 : 0;
     if (mesh_) {
         if (!mesh_->restore_counter(frontier.mesh_incident)) return bad("recovery_mesh_counter");
-        mesh_->set_active(mesh_active());
+        mesh_->set_active(mesh_active(), pair().applies);
     }
     if (monitor_) if (auto reset = monitor_->on_reconnect(tick, adapter_->state_hash(), inactive); !reset) return reset;
     recorded_zero_ = true; recovery_rejoin_ = std::move(rejoin);

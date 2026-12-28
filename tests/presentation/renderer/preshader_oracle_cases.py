@@ -174,6 +174,8 @@ EXPRESSIONS = [
     "c * length(v)", "c * normalize(a)", "c * frac(s)", "c * floor(s)", "c * exp2(s)", "c * exp(s)", "c * log2(abs(s) + 1.0)",
     "c * pow(abs(s) + 0.5, t)", "c * sin(s)", "c * cos(s)", "c * saturate(s)", "c * min(s, t)", "c * max(s, t)",
     "c * ((s > t) ? a : b)", "c * abs(s)", "c * (a * s + b * t)", "c * lerp(a, b, saturate(s))", "c * smoothstep(0.0, 1.0, s)",
+    # SH-PRE-09: the logarithm and the power of zero and of a negative.
+    "c * log2(s)", "c * log2(a)", "c * pow(s, t)", "c * pow(a, 2.2)", "c * pow(s, 2.2)", "s * (1.0 / t)",
 ]
 # Effect-level render state expressions: the value left in AlphaBlendEnable is recorded per parameter set.
 STATE_EXPRESSIONS = ["s < t", "s >= t", "s > t", "s <= t", "s == t", "s != t", "a.x < t", "s < 1.0", "s", "s * t", "c.x < b.x"]

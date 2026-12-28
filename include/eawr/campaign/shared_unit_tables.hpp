@@ -1,11 +1,11 @@
 #pragma once
 
 #include "eawr/campaign/setup_plan.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <memory>
 #include <span>
 #include <string>
@@ -43,23 +43,18 @@ public:
     // category enum equal those of an own load of any list holding the type; the row's index fields into the load's
     // tables (UnitType indices) differ between a superset load and an own load, so a consumer that reads them must
     // require requested_exactly instead.
-    [[nodiscard]] bool covers(std::string_view name) const { return covered_.contains(lower(name)); }
+    [[nodiscard]] bool covers(std::string_view name) const { return covered_.contains(core::to_lower(name)); }
     // Lower-case names in first-occurrence order.
     [[nodiscard]] static std::vector<std::string> fold(std::span<const std::string> names) {
         std::vector<std::string> out;
         std::unordered_set<std::string> seen;
         for (const auto& name : names) {
-            auto folded = lower(name);
+            auto folded = core::to_lower(name);
             if (seen.insert(folded).second) out.push_back(std::move(folded));
         }
         return out;
     }
 private:
-    [[nodiscard]] static std::string lower(std::string_view name) {
-        std::string out(name);
-        for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return out;
-    }
     units::UnitTables tables_;
     std::vector<std::string> requested_;
     std::unordered_set<std::string> covered_;

@@ -646,9 +646,15 @@ def acquire_lease(args, host: str, chain: str) -> str:
 
 
 def extract_build(source: pathlib.Path, destination: pathlib.Path) -> list[str]:
-    """Our executables out of a cross job folder (outputs.tar.gz, digest checked) into `destination`."""
-    archive = source / "outputs.tar.gz"
-    expected = (source / "outputs.sha256").read_text(encoding="ascii").split()[0]
+    """Extract the sweep executables from either kind of cross job folder."""
+    sys.path.insert(0, str(ROOT / "tools/offload"))
+    import cross_chunks
+    with tempfile.TemporaryDirectory(prefix=".mod-extract-", dir=source) as scratch:
+        archive, expected = cross_chunks.program_archive(source, pathlib.Path(scratch), {*PROGRAMS, SERVICE})
+        return extract_programs(archive, expected, destination)
+
+
+def extract_programs(archive: pathlib.Path, expected: str, destination: pathlib.Path) -> list[str]:
     digest = hashlib.sha256()
     with archive.open("rb") as stream:
         for block in iter(lambda: stream.read(1 << 20), b""):

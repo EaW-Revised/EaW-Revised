@@ -184,7 +184,10 @@ bool UiGalleryMode::State::write_report() const {
                    << json(gadget.statement) << ", \"kind\": " << json(gadget.kind) << ", \"variation\": "
                    << json(gadget.variation) << ", \"caption\": " << json(gadget.caption) << ", \"rect\": ["
                    << gadget.rect.x << ", " << gadget.rect.y << ", " << gadget.rect.width << ", "
-                   << gadget.rect.height << "]}";
+                   << gadget.rect.height << "]";
+            if (const auto* frame = Object::cast_to<EawrUiFrame>(gadget.control))
+                output << ", \"rim_only\": " << (frame->is_rim_only() ? "true" : "false");
+            output << "}";
         }
         output << "]}";
     }

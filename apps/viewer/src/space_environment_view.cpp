@@ -1,4 +1,5 @@
 #include "eawr/scene/scene.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "space_environment_internal.hpp"
@@ -296,11 +297,18 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
             return true;
         });
         enqueue([this, source = &map, enqueue] { return populate_ready(*source, enqueue); });
+        enqueue([this, enqueue] {
+            refresh_render_viewport_sizes();
+            renderer_->prepare_battle_pipelines(enqueue, battle_aa);
+            return true;
+        });
         enqueue([this] { return finish_ready(); });
         return true;
     }
     if (!prepare_ready(host, map, filesystem, catalog, catalog_loaded, catalog_failure)) return false;
     if (!populate_ready(map, {})) return false;
+    refresh_render_viewport_sizes();
+    renderer_->prepare_battle_pipelines({}, battle_aa);
     return finish_ready();
 }
 
@@ -513,8 +521,9 @@ bool EnvironmentView::prepare_head(Node3D& host, const assets::Map& map, const v
 void EnvironmentView::prepare_renderer(Node3D& host, const vfs::Vfs& filesystem) {
     renderer_ = std::make_unique<GodotRenderer>(host, options_.shaders);
     install_mod_shaders(*renderer_, options_.shader_generation, options_.shader_filesystem, true);
+    install_fog_curves(*renderer_, filesystem);
     renderer_->set_texture_loader([&filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
-        auto loaded = load_environment_texture(filesystem, source.logical_path);
+        auto loaded = reload_space_texture(filesystem, source);
         if (!loaded) return std::nullopt;
         return std::move(loaded.value());
     });
@@ -533,16 +542,6 @@ void EnvironmentView::prepare_renderer(Node3D& host, const vfs::Vfs& filesystem)
     else not_rendered_.push_back("independent material ambient unavailable: environment 0 has no complete finite light record");
     renderer_->set_distance_fog(fog_);
 
-}
-
-std::string EnvironmentView::effect_alias(const std::string_view program) {
-    if (!filesystem_ || !scene::is_planet_effect(program)) return {};
-    if (!planet_alias_) {
-        scene::VfsAssetCache cache(*filesystem_);
-        const scene::AssetAccess access = cache.access();
-        planet_alias_ = scene::compiled_effect_alias(access, "Planet.fx");
-    }
-    return *planet_alias_;
 }
 
 void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, const vfs::Vfs& filesystem,
@@ -589,7 +588,7 @@ void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, 
             }, renderer_->shader_translation_enabled()
                 ? std::function<bool(const assets::Submesh&)>{[this](const assets::Submesh& value) { return renderer_->usable_shader(value); }}
                 : std::function<bool(const assets::Submesh&)>{},
-            [this](const std::string_view program) { return effect_alias(program); });
+            [this](const std::string_view program) { return scene::mounted_effect_alias(*filesystem_, program); });
         if (options_.catalog == nullptr) {
             missing.cause = "sky object scale: effective catalog unavailable";
             items_.push_back(std::move(missing));
@@ -687,9 +686,12 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
     {
             // #3077: a catalog marker is never drawn in game, whatever model it names
             // (Death_Star_Position authors a planet-shader Death Star for the editor).
+            bool background = false;
             if (!placement.object_id.empty()) {
                 const auto object = options_.catalog->resolve(placement.object_id, data::Category::game_object);
-                if (object && scene::space_object_tags(object.value()).marker) return true;
+                const auto tags = object ? scene::space_object_tags(object.value()) : scene::SpaceObjectTags{};
+                if (tags.marker) return true;
+                background = tags.background;
             }
             const assets::Model* model = cache.model(placement.model_path);
             if (model == nullptr) return true;
@@ -736,7 +738,19 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
                         / static_cast<double>(sim::math::Fixed::scale));
                 }
             }
-            const std::vector<space::SceneSurface> surfaces = space::scene_surfaces(*model,
+            // BML-01: a decoration stands still, keeps the normals of its file and its glow in the authored plane.
+            const bool merged = placement.decoration && scene::merged_into_one_mesh(*model)
+                && !space::placed_matrix_problem(placed.transform);
+            assets::Model still;
+            if (merged) {
+                still = space::merged_decoration(*model, placed.transform);
+                model = &still;
+                placed.model = model;
+                placed.scale = 1.0F; // the vertices carry it
+                placed.transform = {1.0F, 0.0F, 0.0F, placed.transform[3], 0.0F, 1.0F, 0.0F, placed.transform[7],
+                                    0.0F, 0.0F, 1.0F, placed.transform[11]};
+            }
+            std::vector<space::SceneSurface> surfaces = space::scene_surfaces(*model,
                 [this](const std::string_view program) {
                     const scene::AssetAccess access{.exists = [this](const std::string_view path) {
                         return static_cast<bool>(filesystem_->stat(path)); }, .model = {}, .sha256 = {}, .particle_system = {}};
@@ -744,10 +758,17 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
                 }, renderer_->shader_translation_enabled()
                     ? std::function<bool(const assets::Submesh&)>{[this](const assets::Submesh& value) { return renderer_->usable_shader(value); }}
                     : std::function<bool(const assets::Submesh&)>{},
-                [this](const std::string_view program) { return effect_alias(program); });
+                [this](const std::string_view program) { return scene::mounted_effect_alias(*filesystem_, program); });
+            for (space::SceneSurface& surface : surfaces) surface.one_sided = merged;
             placed.radius = space::surface_radius(surfaces) * placed.scale;
-            if (!bind_idle(placement, *model, filesystem, placed)) return false;
+            if (!merged && !bind_idle(placement, *model, filesystem, placed)) return false;
             compose_object(placed, surfaces);
+            // Only an object that got a surface counts: a refused one must not end the view of the others.
+            if (space::far_placement(placed.transform) && record_instances_.contains(placement.record_ordinal)) {
+                if (background) background_range_ = true;
+                else if (tactical_.constants) far_records_.push_back({placement.record_ordinal, placed.transform,
+                    space::far_draw_end(tactical_.constants->far_clip, tactical_.constants->object_fade_end), false});
+            }
     }
 
     return true;
@@ -777,8 +798,39 @@ bool EnvironmentView::populate_ready(const assets::Map& map, const EnqueueLoadSt
 std::shared_ptr<const sim::RenderSnapshot> EnvironmentView::make_snapshot() const {
     const std::span<const sim::RenderInstance> population = populate_result_
         ? std::span<const sim::RenderInstance>(populate_result_->instances) : std::span<const sim::RenderInstance>{};
-    return std::make_shared<const sim::RenderSnapshot>(0,
-        space::frame_instances(instances_, hidden_instances_, population));
+    if (beyond_instances_.empty()) {
+        return std::make_shared<const sim::RenderSnapshot>(0,
+            space::frame_instances(instances_, hidden_instances_, population));
+    }
+    std::set<std::size_t> hidden = hidden_instances_;
+    hidden.insert(beyond_instances_.begin(), beyond_instances_.end());
+    return std::make_shared<const sim::RenderSnapshot>(0, space::frame_instances(instances_, hidden, population));
+}
+
+FixedCamera EnvironmentView::view_camera(const FixedCamera& camera) const {
+    FixedCamera result = space::environment_view_camera(camera);
+    if (background_range_) result.far_plane = space::environment_far_plane;
+    return result;
+}
+
+bool EnvironmentView::refresh_far_records() {
+    if (far_records_.empty()) return false;
+    const assets::Vec3f eye = space::source_from_render(camera_.eye);
+    const assets::Vec3f target = space::source_from_render(camera_.target);
+    bool changed = false;
+    for (FarRecord& placed : far_records_) {
+        const bool beyond = space::beyond_draw_end(placed.transform, eye, target, placed.end);
+        if (beyond == placed.beyond) continue;
+        placed.beyond = beyond;
+        const auto found = record_instances_.find(placed.record);
+        if (found == record_instances_.end()) continue;
+        changed = true;
+        for (const std::size_t index : found->second) {
+            if (beyond) beyond_instances_.insert(index);
+            else beyond_instances_.erase(index);
+        }
+    }
+    return changed;
 }
 
 bool EnvironmentView::hide_records(const std::span<const std::uint32_t> records) {
@@ -806,6 +858,12 @@ bool EnvironmentView::finish_ready() {
         not_rendered_.push_back("primary sky drew no surface; continuing without a primary sky");
         UtilityFunctions::push_warning("the primary sky drew no surface; continuing without a primary sky");
     }
+    if (background_range_) {
+        camera_ = view_camera(camera_); // the placements were read after the first camera
+        renderer_->set_camera(camera_);
+        if (sweep_) sweep_->base = camera_;
+    }
+    static_cast<void>(refresh_far_records());
     snapshot_ = make_snapshot();
     if (!initialize_idle()) return false;
     return true;
@@ -869,6 +927,7 @@ bool EnvironmentView::write_report() const {
         << "  \"terrain\": {\"chunks\": 0, \"status\": \"not_applicable\", \"cause\": \"a kind-2 map has no terrain\"},\n";
     if (options_.write_hud_report) options_.write_hud_report(output);
     write_shader_activation_report(output, options_.shader_receipt.get());
+    output << "  \"filtered_battle_surfaces\":" << filtered_battle_surfaces_.value_or(0) << ",\n";
     write_shader_route_report(output, renderer_.get());
     output << "  \"cpu_recipe_memory\":{\"phase\":\"report\",\"scope\":\"vector_capacity_excluding_strings_allocator_gpu\",\"retained\":";
     assets::write_retained_payload(output, renderer_ ? renderer_->recipe_memory() : assets::RetainedPayload{});
@@ -880,6 +939,7 @@ bool EnvironmentView::write_report() const {
         << ", \"source\": " << json(environment_count_ > 0 ? "environment 0" : "loader defaults")
         << ", \"strength\": " << number(bloom.strength) << ", \"cutoff\": " << number(bloom.cutoff)
         << ", \"size\": " << number(bloom.size) << ", \"rule\": \"docs/rendering.md#bloom\"},\n";
+    write_distance_fog_report(output);
     if (populate_result_ && populate_result_->write_report) populate_result_->write_report(output);
     else output << "  \"populate\": {\"requested\": " << (options_.populate ? "true" : "false")
                 << ", \"composed\": " << (populate_result_ ? populate_result_->instances.size() : 0U) << "},\n";
@@ -1029,6 +1089,10 @@ std::optional<tactical::TacticalFrame> EnvironmentView::hand_back_frame() {
         return std::nullopt;
     }
     return bridge_->controller().tactical_frame();
+}
+
+std::optional<viewer::BattleSaveCamera> EnvironmentView::camera_save_view() const {
+    return bridge_ ? bridge_->save_view() : std::nullopt;
 }
 
 std::optional<std::array<float, 3>> EnvironmentView::camera_pivot() const {
@@ -1225,7 +1289,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
             }
             if (movie_clip_) { frame.near_plane = movie_clip_->first; frame.far_plane = movie_clip_->second; }
         }
-        update_camera_and_sky(space::environment_view_camera(fixed_camera(frame)));
+        update_camera_and_sky(view_camera(fixed_camera(frame)));
         // The sky moved with the eye: the snapshot is rebuilt once, right before the submit (#8472).
         if (rebuild_snapshot) snapshot_stale_ = true;
         return std::nullopt;
@@ -1251,7 +1315,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
         // so they follow the eye as a map camera's do.
         attract_pose_pending_ = false;
         snapshot_stale_ = true;
-        update_camera_and_sky(space::environment_view_camera(fixed_camera(locked_frame_)));
+        update_camera_and_sky(view_camera(fixed_camera(locked_frame_)));
     }
     const bool admitted_clock = populate_result_ && populate_result_->render_clock;
     std::uint32_t tick = admitted_clock ? 0U
@@ -1314,6 +1378,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
             // Keep the frame's owned vector for camera-only refreshes and stopped
             // sessions. Avoid copying it into the environment before snapshotting.
             populate_result_->instances = std::move(*live.instances);
+            if (populate_result_->late) populate_result_->late(*renderer_, populate_result_->instances);
             submit_since(instances_start);
             snapshot_stale_ = true;
         }
@@ -1326,6 +1391,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
     ++frame_;
     const auto submit_start = SubmitClock::now();
     // #8472: one snapshot per frame, after the camera passes and the live step have changed what it holds.
+    if (refresh_far_records()) snapshot_stale_ = true;
     if (snapshot_stale_) {
         const auto snapshot_start = renderer_->submit_timing_enabled() ? SubmitClock::now() : SubmitClock::time_point{};
         snapshot_ = make_snapshot();
@@ -1525,6 +1591,10 @@ bool SpaceEnvironment::set_live_finalize_camera(std::function<bool()> hook) {
     return true;
 }
 
+std::optional<viewer::BattleSaveCamera> SpaceEnvironment::live_camera_save_view() const {
+    return state_->view ? state_->view->camera_save_view() : std::nullopt;
+}
+
 std::optional<std::array<float, 3>> SpaceEnvironment::live_camera_pivot() const {
     return state_->view ? state_->view->camera_pivot() : std::nullopt;
 }
@@ -1536,6 +1606,9 @@ std::optional<presentation::camera::SourceTargetBounds> SpaceEnvironment::live_c
 double SpaceEnvironment::live_submit_ms() const { return state_->view ? state_->view->submit_ms() : 0.0; }
 std::array<double, 9> SpaceEnvironment::live_submit_stages() const {
     return state_->view ? state_->view->submit_stages() : std::array<double, 9>{};
+}
+TranslationCounters SpaceEnvironment::live_translation_counts() const {
+    return state_->view ? state_->view->translation_counts() : TranslationCounters{};
 }
 std::array<std::uint64_t, 3> SpaceEnvironment::live_submit_counts() const {
     return state_->view ? state_->view->submit_counts() : std::array<std::uint64_t, 3>{};
@@ -1549,6 +1622,10 @@ std::uint64_t SpaceEnvironment::live_submit_sent() const { return state_->view ?
 
 void SpaceEnvironment::live_camera_overview_key() {
     if (state_->view) state_->view->overview_key();
+}
+
+void SpaceEnvironment::show_distance_fog(const bool shown) {
+    if (state_->view) state_->view->show_distance_fog(shown);
 }
 
 void SpaceEnvironment::live_camera_movie(const bool on, const std::array<float, 3>& target) {

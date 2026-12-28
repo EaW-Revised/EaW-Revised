@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/core/load_note.hpp"
 #include "eawr/scene/scene.hpp"
 
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eawr::presentation::particles {
@@ -18,7 +20,14 @@ enum class EffectKind : std::uint8_t { unknown, particle, non_particle };
 struct EffectEvidence final {
     EffectKind kind{EffectKind::unknown};
     std::size_t requested_capacity{};
+    // What the effect's own data asks for when the caller requests less (its protection limit); 0: nothing was cut.
+    std::size_t authored_capacity{};
 };
+// The evidence of an effect that asks for `requested` particles while its caller grants at most `limit`.
+[[nodiscard]] constexpr EffectEvidence limited_effect_evidence(
+    const EffectKind kind, const std::size_t requested, const std::size_t limit) noexcept {
+    return requested > limit ? EffectEvidence{kind, limit, requested} : EffectEvidence{kind, requested, 0};
+}
 
 enum class VisibilityEvidence : std::uint8_t { unknown, bind_pose };
 struct MapEffectPlacementInput final {
@@ -76,6 +85,7 @@ struct MapEffectRecord final {
     std::int64_t scale_raw{};
     std::uint32_t seed{};
     std::size_t capacity{};
+    std::size_t authored_capacity{}; // EffectEvidence::authored_capacity
 };
 
 struct MapEffectPlan final {
@@ -89,5 +99,25 @@ struct MapEffectPlan final {
 [[nodiscard]] MapEffectPlan plan_map_effects(
     std::span<const MapEffectPlacementInput> placements,
     std::uint64_t seed, std::size_t aggregate_capacity);
+
+// The load notes for effect points of a map that are not drawn as authored: never a silent loss (#12302). One note per map
+// and reason, with how many points it concerns and the first names; the load report and the degradation ledger show it as
+// a warning. `layer_id` is the mount layer that supplies the map.
+inline constexpr std::string_view map_effect_points_code = "EAWR-LOAD-1242";
+inline constexpr std::string_view map_effect_limited = "drawn with fewer particles than the effect asks for";
+struct MapEffectPointsLoss final {
+    // The note's tag, one per reason because a report keeps one note per map and tag: "particle-budget", "particle-limit",
+    // "placement-limit" (the map's own particle placements), "unprepared", "incomplete" or "missing-model".
+    std::string_view reason;
+    std::string_view effect; // what the player gets instead
+    std::vector<std::string> names; // one per point, in map order
+    core::LoadAction action{core::LoadAction::skipped_placement};
+    std::string_view noun{"effect point"}; // what `names` counts, in the singular
+};
+[[nodiscard]] std::optional<core::LoadNote> map_effect_points_note(
+    std::string_view map_path, std::string_view layer_id, const MapEffectPointsLoss& loss);
+// The points of `plan` that got no budget ("particle-budget") and those that got less than they ask ("particle-limit").
+[[nodiscard]] std::vector<core::LoadNote> map_effect_budget_notes(
+    const MapEffectPlan& plan, std::string_view map_path, std::string_view layer_id);
 
 } // namespace eawr::presentation::particles

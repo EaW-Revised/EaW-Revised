@@ -71,8 +71,9 @@
             }
 
             auto resolved = catalog->resolve(winner->id);
-            if (!resolved) {
-                const auto& error = resolved.error();
+            const auto loop = data::variant_loop(*catalog, winner->id); // evidence stays fail-closed on a looping chain
+            if (!resolved || loop) {
+                const auto& error = loop ? *loop : resolved.error();
                 ++audit.catalog.unresolved_by_code[error.code];
                 // Unresolved objects that name a pinned model or set anywhere
                 // on the part of their chain that exists.

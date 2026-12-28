@@ -109,6 +109,7 @@ struct LegacySelector final {
     bool stored_values{};
 };
 [[nodiscard]] std::span<const LegacySelector> legacy_selectors() noexcept;
+// ASCII case-insensitive; the .fx and .fxo spellings of a program are the same effect (CEM-05, assets/effect_name.hpp).
 [[nodiscard]] const LegacySelector* find_legacy_selector(std::string_view program) noexcept;
 
 // Static placements select ALT0 and hide girder meshes when a model has an
@@ -127,23 +128,31 @@ struct LegacySelector final {
 // Team colour (P1-11 #32). A placement's owner is the signed 32-bit TED
 // 1100/1113/1200 mini 2 (last valid occurrence). On an editor-authored map
 // player index i is the i-th faction the catalog loads, in registry order
-// (docs/asset-formats.md), and the team colour is that faction's <Color>
-// (its first three 0..255 components). Status of a placement's colour:
-//   faction_colour     resolved
+// (docs/asset-formats.md). WGT-120: without team colours, and for a neutral
+// owner always, the colour is the type's nonzero <No_Colorization_Color>, else
+// that faction's; with team colours (BuildInput::player_colours) it is the
+// faction's <Color>. The first three 0..255 components count. Status:
+//   faction_colour     resolved from the faction (the provenance names the tag)
+//   type_colour        resolved from the object's type
 //   owner_absent       no valid mini 2
 //   owner_unmapped     the index names no loaded faction
-//   colour_undeclared  the faction declares no <Color>
-//   colour_invalid     <Color> is not three or four integers in 0..255
+//   colour_undeclared  neither type nor faction declares a colour
+//   colour_invalid     the faction's colour is not three or four integers in 0..255
 [[nodiscard]] std::span<const std::string_view> team_colour_statuses() noexcept;
 
 // Whether an effect declares the engine-driven Colorization parameter (the
 // P1-02 descriptor corpus), so a consumer binds the owner's team colour to it.
-// Exact program names, ASCII case-insensitive like find_legacy_selector.
+// The program is matched like find_legacy_selector.
 [[nodiscard]] bool colorizes(std::string_view program) noexcept;
 
-// The Colorization binding for a team colour: each 0..255 sRGB-encoded
-// channel decoded to linear light (the colorize adapters compute in linear
-// light, so the colour then reads back as authored), alpha 1.
+// Whether the original, at map load, merges every decoration (Is_Decoration) of this model into one mesh per group of
+// neighbours: each mesh has one material, none is a tree or skinned, and nothing but meshes hangs on the model. The merge
+// moves the positions only, so such an object is lit with the normals of its file (BML-01, docs/behaviour/batch-mesh-light.md).
+[[nodiscard]] bool merged_into_one_mesh(const assets::Model& model) noexcept;
+
+// The Colorization binding for a program without a legacy selector: each
+// 0..255 sRGB-encoded channel decoded to linear light, alpha 1. Every
+// colorizing selector computes on stored values and takes the overload below.
 [[nodiscard]] assets::Vec4f colorization_binding(const std::array<std::uint8_t, 3>& rgb) noexcept;
 
 // The Colorization binding for a team colour on `program`'s selected
@@ -166,6 +175,7 @@ struct Surface final {
     std::uint32_t mesh_index{};
     std::uint32_t submesh_index{};
     std::string mesh_name;
+    // The authored effect name, or the program it really is in the mounted content (AssetAccess::effect_alias).
     std::string shader;
     // The scene has a material for it: a legacy selector, the missing-effect fallback, a native translation or the
     // planet material (`planet_effect`, which has no selector). A consumer that must build the material itself asks
@@ -183,7 +193,7 @@ struct Surface final {
     bool planet_effect{};
 };
 
-// Whether `program` names the stock planet material (exact name, ASCII case-insensitive).
+// Whether `program` names the stock planet material (matched like find_legacy_selector).
 [[nodiscard]] bool is_planet_effect(std::string_view program) noexcept;
 
 // Whether the space compose can build a material for the surface: a supported surface with a legacy selector (or its
@@ -193,19 +203,21 @@ struct Surface final {
 // The renderer-owned selector used only after mounted-file lookup establishes
 // absence. The authored effect name remains on Surface for evidence.
 [[nodiscard]] const LegacySelector& missing_effect_selector() noexcept;
-[[nodiscard]] const LegacySelector* material_selector(std::string_view program, bool effect_missing) noexcept;
 // Admission marker only: its empty program cannot validate as a legacy
 // material. A failed native upload therefore omits an unknown effect.
 [[nodiscard]] inline const LegacySelector& translated_material_selector() noexcept {
     static constexpr LegacySelector selector{}; return selector;
 }
-[[nodiscard]] inline const LegacySelector* material_selector(std::string_view program, bool effect_missing, bool translated) noexcept {
-    const auto* adapter = material_selector(program, effect_missing);
-    return adapter ? adapter : translated ? &translated_material_selector() : nullptr;
-}
-[[nodiscard]] inline const LegacySelector* material_selector(const Surface& surface) noexcept {
-    return material_selector(surface.shader, surface.effect_missing, surface.translated);
-}
+[[nodiscard]] const LegacySelector* material_selector(const Surface& surface) noexcept;
+
+// The one way from a shader name in a model to the selector of ours that draws it in a mounted view. A surface of a static scene
+// has gone this way already (material_selector above); whatever draws a model's surface by itself asks here and never looks the
+// name up on its own, because a mod's file may be another form of the effect (compiled_effect_alias).
+struct MountedSelector final {
+    const LegacySelector* selector{}; // null: none of ours draws it
+    bool effect_missing{};            // no effect file: `selector` is the built-in material
+};
+[[nodiscard]] MountedSelector mounted_selector(const vfs::Vfs& filesystem, std::string_view shader);
 
 inline bool draws_in_space(const Surface& surface) noexcept {
     return surface.supported && (surface.planet_effect || material_selector(surface) != nullptr);
@@ -243,6 +255,13 @@ struct AssetAccess final {
     std::function<std::string(std::string_view logical_path)> sha256;
     std::function<bool(std::string_view logical_path)> particle_system;
     std::function<bool(const assets::Submesh& surface)> admitted_shader{};
+    // Whether the compiled effect at a path declares every named floating-point parameter.
+    std::function<bool(std::string_view logical_path, std::span<const std::string_view> names)> effect_declares{};
+    // CEM-12: the program an authored effect name really is in the mounted content, or empty (mounted_effect_alias). An access
+    // that no mount stands behind has none: the scene then lists the authored program.
+    std::function<std::string(std::string_view program)> effect_alias{};
+    // The content fingerprint of the compiled effect at a path (assets::effect_version); none when it has none.
+    std::function<std::optional<std::uint64_t>(std::string_view logical_path)> effect_content{};
 };
 
 // ALDEFAULT-01: only absence of both source and compiled effects selects the
@@ -250,11 +269,22 @@ struct AssetAccess final {
 // With no existence provider, absence has not been established.
 [[nodiscard]] bool missing_material_effect(const AssetAccess& access, std::string_view program);
 
-// CEM-12: a mod may ship its own compiled `Planet` effect as a byte-identical copy of its `Planet_Deathstar` effect; the
-// engine then runs that family for every model that names Planet.fx. Returns "Planet_Deathstar.fx" when `program` is
-// Planet.fx and both compiled effects are mounted with the same content hash, and an empty string otherwise (stock
-// content has no Planet_Deathstar effect, so it keeps the stock Planet.fx route). Data-driven: nothing names a mod.
+// CEM-12: a mod may ship the `Planet_Deathstar` family's code as its own compiled `Planet` effect; the engine then runs that
+// family for every model that names Planet.fx. Returns "Planet_Deathstar.fx" when `program` is Planet.fx and the mounted
+// Planet effect is that family: it declares every shading input only that family has, or it has the content hash of the
+// mounted Planet_Deathstar effect (a mod need not ship that file). Otherwise an empty string: the stock Planet effect
+// declares none of those inputs and keeps the stock route. Data-driven: nothing names a mod.
+// CEM-32: likewise "MeshBumpLobesColorize.fx", a project label, when `program` is MeshBumpColorize.fx and the mounted effect
+// declares the light lobe strengths only that hull effect has.
+// CEM-17, CEM-19: likewise the selector that the mounted version's line in the table of checked effects names.
 [[nodiscard]] std::string compiled_effect_alias(const AssetAccess& access, std::string_view program);
+// The program a surface naming `program` is drawn with: its alias where the caller resolves them, else the name itself.
+[[nodiscard]] std::string drawn_program(const AssetAccess& access, std::string_view program);
+// compiled_effect_alias for the mounted files, found once per mount; safe on any thread. It reads the files a player sees
+// (Vfs::display_files), never as a part of a match's content agreement.
+[[nodiscard]] std::string mounted_effect_alias(const vfs::Vfs& filesystem, std::string_view program);
+// CEM-32: whether a mod's lobe hull effect is drawn with its own selector (the default). Off, for a comparison: it has the stock look.
+void set_lobe_hulls(bool on) noexcept;
 
 // Resolve each model proxy in ordinal order, including the documented ALT-number fallback.
 // Shared by scene construction and runtime hardpoint attachments (BP-67).
@@ -263,6 +293,17 @@ struct AssetAccess final {
 // WBP-17: runtime construction keeps authored alternate meshes available.
 [[nodiscard]] std::vector<Surface> construction_surfaces(const AssetAccess& access, const std::string& path);
 [[nodiscard]] std::optional<std::uint32_t> mesh_alternate(std::string_view name) noexcept;
+
+// WBS-03: the highest alternate any part of the model names, meshes and effect proxies alike; empty when none does.
+[[nodiscard]] std::optional<std::uint32_t> highest_alternate(const assets::Model& model) noexcept;
+
+// WBS-02, WBS-05: the alternate a placement drawn from the map itself shows its effects in. Its meshes are those of the
+// intact state (static_mesh_visible), and an object that takes damage in a battle is drawn by the session instead.
+inline constexpr std::uint32_t static_effect_alternate = 0;
+// The `_LOD<n>` level whose effects show at mesh detail `detail`: the level selected_mesh_lod picks, counted over every
+// part of the model like highest_alternate (project choice: no scanned model tags an effect with a level). Empty when no
+// part names one.
+[[nodiscard]] std::optional<std::uint32_t> effect_detail_level(const assets::Model& model, float detail) noexcept;
 
 // Fixed transform in the TED source basis (right-handed, X-right, Y-forward,
 // Z-up), already in the simulation's Q24 representation.
@@ -295,14 +336,16 @@ struct Placement final {
     Provenance scale_provenance;
 
     // Team colour (see team_colour_statuses). The owner is the TED record's
-    // player index; the colour is its faction's <Color>, with provenance.
+    // player index; the colour is its type's or faction's, with provenance.
     std::optional<std::int32_t> owner_player;
     std::string owner_faction;
     enum class CaptureState : std::uint8_t { uncaptured, controlled };
     // A gameplay owner can later select the corresponding idle clip. TED's
     // editor owner_player remains separate from this runtime capture state.
     bool capture_point{};
+    bool decoration{};  // Is_Decoration; see merged_into_one_mesh
     bool reinforcement_point{};  // A station may have a faction model without capture behaviour.
+    bool marker{};               // UDE-05: a land object with the MARKER behaviour; the scene gives it no model.
     CaptureState capture_state{CaptureState::uncaptured};
     std::string capture_owner_faction;
     std::optional<std::array<std::uint8_t, 3>> team_colour;
@@ -381,6 +424,8 @@ struct BuildInput final {
     // BP-70: a live-session object placed past the map's records (not a map record). A particle-system
     // root model is such an object's effect; the same model on a map record stays on the map particle route.
     bool live_objects{};
+    // WGT-120: the battle runs with team colours (a skirmish). Off: a campaign battle, a demo map, a map opened alone.
+    bool player_colours{};
     // WGT-57/101: props the battle adds to the map's records (replacements of a destroyed planet backdrop), taken in
     // order after the map's own placements; their record ordinals lie past the map's.
     const std::vector<assets::Placement>* extra_placements{};
@@ -524,7 +569,11 @@ public:
     // For successful results the caller's shared_ptr is the only owner, so a model nobody
     // asks for is freed when the caller drops it. The first ordinary request for the path admits it, as if it had
     // decoded it itself.
-    [[nodiscard]] core::Result<std::shared_ptr<const assets::Model>> shared_model_ahead(std::string_view logical_path);
+    // `wanted` (may be empty) is asked once, when this request already holds the store's entry and has not decoded yet. When
+    // it says no, nothing is decoded and the result is a success holding null. The entry comes first because an ordinary
+    // request that arrives after the answer then shares it, instead of both decoding the file.
+    [[nodiscard]] core::Result<std::shared_ptr<const assets::Model>> shared_model_ahead(std::string_view logical_path,
+        const std::function<bool()>& wanted = {});
     // Drops this wrapper's pins from model(): every pointer model() returned earlier becomes invalid, and a model
     // nothing else owns (no renderer recipe, no strong-LRU entry) is freed, so the load budget can bound it. For a
     // load that composes many models one at a time, called between them. Allowed only while a battle load is open
@@ -602,7 +651,7 @@ public:
 private:
     struct Loaded;
     [[nodiscard]] std::shared_ptr<const Loaded> loaded_model(std::string_view logical_path, bool ahead = false,
-        const ModelPreparationScope* preparation = nullptr);
+        const ModelPreparationScope* preparation = nullptr, const std::function<bool()>& wanted = {}); // null when not wanted
     void remember_loaded_hash(std::string_view logical_path, const Loaded& loaded);
     const vfs::Vfs* filesystem_;
     std::function<bool(const assets::Submesh&)> admitted_shader_;

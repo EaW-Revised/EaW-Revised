@@ -96,7 +96,7 @@ page::ReferenceFacts ReferencePages::facts(GalacticMode::State& state) {
     return result;
 }
 void ReferencePages::service(GalacticMode::State& state) {
-    if (!state.hud || !state.galaxy || !state.displayed_snapshot || !state.filesystem || !state.hud_fonts) return;
+    if (!state.hud || !state.galaxy || !state.displayed_snapshot || !state.filesystem || !state.audio_catalog || !state.hud_fonts) return;
     if (!root_) {
         auto loaded = data::ui::load_dialog_catalog(*state.filesystem);
         auto database = data::ui::load_language_text_database(*state.filesystem, "english");
@@ -107,10 +107,9 @@ void ReferencePages::service(GalacticMode::State& state) {
             const auto* value = text->find(key);
             return value ? data::ui::to_utf8(value->value) : std::string(key);
         };
-        auto types = data::load_catalog_strict(*state.filesystem, state.profile == "remake" ? data::Profile::remake
-            : (state.profile == "foc" ? data::Profile::foc : data::Profile::eaw));
-        if (!types) return;
-        reference_catalog_.emplace(std::move(types).value().catalog, text_);
+        // The campaign's catalog (a copy shares its definitions): a second load took ~0.7 s of every campaign start and
+        // held a whole catalog until the campaign closed.
+        reference_catalog_.emplace(*state.audio_catalog, text_);
         auto loaded_atlas = UiTextures::load_atlas(*state.filesystem,
             "data/art/textures/" + catalog_->skin.texture_file + ".mtd");
         if (!loaded_atlas) return;

@@ -17,6 +17,7 @@
 #include "unit_mode.hpp"
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/core/stop_thread.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/camera/camera.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
@@ -37,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace eawr::presentation::godot_backend {
@@ -183,7 +185,7 @@ private:
     struct PendingBattleSave final {
         std::filesystem::path path;
         std::string map;
-        std::optional<std::array<float, 6>> camera;
+        viewer::BattleSaveView view;
         bool from_front_end{};
         bool fresh_front_end{};
         // What the queue step built for this save, for the battle's first load stage (skirmish_prepare.hpp).
@@ -215,6 +217,10 @@ private:
     // `--eawr-map` is a self-contained mode that owns its own renderer and
     // frame loop; this host only parses the option and hands over.
     std::unique_ptr<MapMode> map_mode_;
+    // Makes the left battle's resolved XML objects again beside its teardown and the setup screen, for the next Start.
+    // The next one, or the host's end, stops and joins it.
+    std::shared_ptr<struct XmlRebuild> xml_rebuild_;
+    void remake_battle_xml(); // before the battle goes
     std::unique_ptr<SkirmishSetupMode> skirmish_setup_;
     // `--eawr-front-end`: the menus in front of skirmish_setup_ (which it shares its load with).
     std::unique_ptr<FrontEndMode> front_end_;
@@ -242,6 +248,8 @@ private:
     std::unique_ptr<LanLobbyMode> lan_lobby_mode_;
     // `--eawr-galactic` (the galactic mode skeleton) is self-contained too.
     std::unique_ptr<GalacticMode> galactic_mode_;
+    // The last switched-away campaign's session being destroyed beside the next load; the next switch or exit joins it.
+    core::jthread retired_campaign_;
     // The front end's campaign start puts the mode under this node; it goes with the mode.
     godot::Node3D* galactic_host_{};
     // `--eawr-options` (the options screen, #2927) is self-contained too.

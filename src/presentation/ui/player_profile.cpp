@@ -14,6 +14,7 @@ namespace {
 constexpr std::size_t map_name_max_chars = 128;
 constexpr std::size_t faction_name_max_chars = 64;
 constexpr std::size_t tutorial_name_max_chars = 64;
+constexpr std::size_t campaign_name_max_chars = 128;
 constexpr std::string_view utf8_bom = "\xEF\xBB\xBF";
 
 [[nodiscard]] std::optional<int> parse_int(const std::string_view text) {
@@ -184,6 +185,15 @@ void record_skirmish_choices(PlayerProfile& profile, const SkirmishChoices& choi
     profile.skirmish = std::move(probe.skirmish);
 }
 
+void set_last_campaign(PlayerProfile& profile, const std::string_view name) {
+    profile.last_campaign = clean_text(name, campaign_name_max_chars);
+}
+
+void keep_front_end_fields(PlayerProfile& profile, const PlayerProfile& in_file) {
+    profile.tutorials_played = in_file.tutorials_played;
+    profile.last_campaign = in_file.last_campaign;
+}
+
 void mark_tutorial_played(PlayerProfile& profile, const std::string_view name) {
     const std::string cleaned = clean_text(name, tutorial_name_max_chars);
     if (cleaned.empty() || profile.tutorial_played(cleaned)) return;
@@ -207,6 +217,7 @@ std::vector<std::string> clamp_profile(PlayerProfile& profile) {
         repaired.emplace_back("skirmish.credits");
     }
     if (clamp_int(skirmish.timer_minutes, 0, timer_minutes_maximum)) repaired.emplace_back("skirmish.timer_minutes");
+    if (clean_field(profile.last_campaign, campaign_name_max_chars)) repaired.emplace_back("campaign.last");
 
     std::vector<std::string> tutorials;
     for (const std::string& name : profile.tutorials_played) {
@@ -234,6 +245,7 @@ std::string serialize_profile(const PlayerProfile& profile) {
     append(text, "skirmish.credits", profile.skirmish.credits);
     append(text, "skirmish.timer_minutes", profile.skirmish.timer_minutes);
     append(text, "skirmish.game_name", clean_text(profile.skirmish.game_name, player_name_max_chars));
+    append(text, "campaign.last", clean_text(profile.last_campaign, campaign_name_max_chars));
     for (const std::string& name : profile.tutorials_played) {
         const std::string cleaned = clean_text(name, tutorial_name_max_chars);
         if (!cleaned.empty()) append(text, "tutorial.played", cleaned);
@@ -295,7 +307,8 @@ ProfileLoad parse_profile(std::string_view text) {
             else if (key == "skirmish.game_type") profile.skirmish.game_type = *number;
             else if (key == "skirmish.credits") profile.skirmish.credits = *number;
             else profile.skirmish.timer_minutes = *number;
-        } else if (key == "tutorial.played") profile.tutorials_played.emplace_back(value);
+        } else if (key == "campaign.last") profile.last_campaign = std::string(value);
+        else if (key == "tutorial.played") profile.tutorials_played.emplace_back(value);
         else known = false;
         if (!known) load.notes.push_back("unknown profile key ignored: " + clean_text(key.substr(0, 40), 40));
     }

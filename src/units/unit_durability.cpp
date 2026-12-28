@@ -6,6 +6,7 @@
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/sim/tactical/damage.hpp"
+#include "eawr/units/note_source.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -76,7 +77,7 @@ namespace tactical = sim::tactical;
 // (LSL-P1: leading number, text 0, huge saturates); an entry read that way, or dropped as a placeholder, leaves an
 // EAWR-LOAD-0126 note (one trailing `f`/`F`, which stock authors, is the ordinary C float form and stays quiet).
 [[nodiscard]] std::vector<Fixed> decimals(const std::string_view text, core::LoadNoteBuffer& load,
-                                          const std::string_view tag) {
+                                          const std::string_view tag, const AuthoredSource& source) {
     std::vector<Fixed> values;
     std::string token;
     const auto flush = [&] {
@@ -98,6 +99,7 @@ namespace tactical = sim::tactical;
             note.diagnostic_code = "EAWR-UNITS-0003";
             note.message = value ? tag_message(tag, "a list entry is read as the retail float parse does")
                                  : tag_message(tag, "an empty or TBD list entry is dropped, so the pairs after it shift");
+            stamp_note(note, source);
             load.append(std::move(note));
         }
         token.clear();
@@ -125,17 +127,24 @@ std::uint32_t DamageTypeIndex::armor(const std::string_view name) const {
 
 DamageTypeIndex damage_type_index(const UnitTables& tables) {
     DamageTypeIndex index;
-    const auto add = [](std::vector<std::string>& names, const std::string& name) {
+    const auto add = [](std::vector<std::string>& names, const std::string_view name) {
         if (!name.empty()) names.push_back(lower(name));
     };
+    const auto add_abilities = [&](const auto& owner) {
+        for (const auto* rows : {&owner.abilities, &owner.team_abilities})
+            for (const auto& ability : *rows) add(index.armor_types, ability_armor_name(ability));
+    };
+    for (const auto& company : tables.land_companies) add_abilities(company);
     for (const auto& row : tables.constants.damage_to_armor) {
         add(index.damage_types, row.damage_type);
         add(index.armor_types, row.armor_type);
     }
     index.damage_types.emplace_back("damage_default");
     for (const auto& unit : tables.units) {
+        add(index.damage_types, unit.squash_damage_type);
         add(index.armor_types, unit.armor_type);
         add(index.armor_types, unit.shield_armor_type);
+        add_abilities(unit);
         for (const auto& hardpoint : unit.hardpoints) {
             if (hardpoint.weapon) add(index.damage_types, hardpoint.weapon->damage_type);
         }
@@ -191,7 +200,8 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.diagnostic_code = "EAWR-LOAD-0125";
         note.message = !source.keeps_number
             ? "malformed hardpoint Health uses zero; the slot starts destroyed and cannot fire (HD-06)"
-            : "trailing text after the hardpoint Health number is ignored; the leading number is used (HD-06, AU-82)";
+            : "hardpoint Health is read as the retail float parse does: trailing text after the number is ignored and a "
+              "number beyond the fixed range saturates (HD-06, AU-82, LSL-P1)";
         load.append(std::move(note));
     }
     const auto fallback = [&](std::string_view tag, Fixed value, const char* message, const char* rule = "LSA-P5") {
@@ -203,6 +213,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.retail = rule;
         note.diagnostic_code = "EAWR-UNITS-0003";
         note.message = message;
+        stamp_note(note, constant_source(tables, tag));
         core::LoadNoteBuffer temporary;
         const auto effective = core::default_note<std::int64_t>(std::nullopt, value.raw(), std::move(note), temporary);
         core::LoadNoteCollector collector;
@@ -240,12 +251,14 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.action = core::LoadAction::clamped;
         note.diagnostic_code = "EAWR-UNITS-0003";
         note.message = "health multiplier is outside the supported range";
+        stamp_note(note, constant_source(tables, multiplier_tag));
         load.append(std::move(note));
     }
     const auto constraint = fallback("Hull_Vs_Hard_Points_Health_Constraint", raw(1,5), durability_message);
     const auto engines = fallback("Engines_Disabled_Speed_Modifier", raw(2,5), durability_message);
     const auto damaged = fallback("Health_Low_Percent_Threshold", raw(33,100), durability_message);
-    const auto scaled = [&](const Fixed value, const std::string& what, const std::string& tag) -> core::Result<Fixed> {
+    const auto scaled = [&](const Fixed value, const std::string& what, const std::string& tag,
+                            const AuthoredSource& source) -> core::Result<Fixed> {
         auto product = sim::math::multiply(value, multiplier);
         if (product) return product;
         const auto saturated = (value.raw() < 0) != (multiplier.raw() < 0) ? std::numeric_limits<std::int64_t>::min()
@@ -259,6 +272,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.effective_value = fixed_decimal(Fixed::from_raw(saturated));
         note.diagnostic_code = "EAWR-UNITS-0003";
         note.message = what + ": " + product.error().message;
+        stamp_note(note, source);
         load.append(std::move(note));
         return core::Result<Fixed>::success(Fixed::from_raw(saturated));
     };
@@ -319,6 +333,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.authored_value = source == tables.constants.scalars.end() ? fixed_decimal(seconds) : source->text;
         note.diagnostic_code = "EAWR-UNITS-0003";
         note.message = tag + ": service interval out of range";
+        stamp_note(note, constant_source(tables, tag));
         if (frames < 1) {
             return static_cast<std::uint32_t>(
                 core::clamp_note<std::int64_t>(frames, 1, UINT32_MAX, std::move(note), load));
@@ -331,7 +346,8 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
     damage.depleted_disable_seconds = disable;
     damage.depleted_increment_seconds = increment;
     damage.depleted_regen_cap = cap;
-    const auto curve = decimals(text("Diminishing_Firepower"), load, "Diminishing_Firepower");
+    const auto curve = decimals(text("Diminishing_Firepower"), load, "Diminishing_Firepower",
+                                constant_source(tables, "Diminishing_Firepower"));
     for (std::size_t index = 0; index + 1 < curve.size(); index += 2) {
         damage.diminishing.push_back({curve[index], curve[index + 1]});
     }
@@ -350,6 +366,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.diagnostic_code = "EAWR-SIM-0305";
         note.message = "damage rules: the armor table must be damage types x armor types, each at most " +
                        std::to_string(tactical::max_damage_types);
+        stamp_note(note, constant_source(tables, "Damage_To_Armor_Mod"));
         load.append(std::move(note));
     }
     // DG-12: a pair without a row multiplies by 1, as FoC fills its table before the rows; a
@@ -373,17 +390,17 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         if (unit.hull->raw() <= 0) continue;
         tactical::DurabilityProfile profile;
         profile.type_id = assets::object_type_crc(unit.id);
-        auto hull = scaled(*unit.hull, unit.id + " hull", "Tactical_Health");
+        auto hull = scaled(*unit.hull, unit.id + " hull", "Tactical_Health", unit.source);
         if (!hull) return Result::failure(hull.error());
         profile.max_hull = hull.value();
         // SKI-64: FoC has no health cap; hold a hull above the simulation bound at the bound.
-        const auto bound = Fixed::from_raw(tactical::max_durability_health * Fixed::scale);
+        const auto bound = Fixed::from_raw(tactical::max_hull_health * Fixed::scale);
         if (profile.max_hull > bound) {
             if (notes != nullptr) {
                 auto note =
                     failure("unit type '" + unit.id + "': " + unit.id + " hull " +
                             std::to_string(profile.max_hull.trunc_to_integer()) + " is above the simulation bound " +
-                            std::to_string(tactical::max_durability_health) + "; the bound is used (SKI-64)");
+                            std::to_string(tactical::max_hull_health) + "; the bound is used (SKI-64)");
                 note.severity = core::Severity::warning;
                 notes->push_back(std::move(note));
             }
@@ -426,7 +443,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
                 }
                 const auto authored = *hardpoint.health;
                 zero_health_hardpoint = zero_health_hardpoint || authored.raw() == 0;
-                auto health = scaled(authored, unit.id + " hardpoint " + hardpoint.id, "Health");
+                auto health = scaled(authored, unit.id + " hardpoint " + hardpoint.id, "Health", unit.source);
                 if (!health) return Result::failure(health.error());
                 entry.max_health = health.value();
             }
@@ -461,6 +478,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
             note.message = "two unit types share type ID " + std::to_string(right.type_id);
             note.diagnostic_code = "EAWR-UNITS-0003";
             note.effective_value = "first type retained";
+            if (source != tables.units.end()) stamp_note(note, source->source);
             load.append(std::move(note));
             return true;
         });
@@ -480,9 +498,12 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
             const auto position = note.object.find(key);
             if (position != std::string::npos) {
                 note.object.replace(position, key.size(), unit.id);
+                stamp_note(note, unit.source);
                 break;
+            }
         }
-    }
+        // A rule or damage-table note: the GameConstants node, or the file that holds the rules.
+        stamp_note(note, constant_source(tables, note.tag));
         load.append(std::move(note));
     }
     auto valid = tactical::validate_durability(table);

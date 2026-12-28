@@ -52,14 +52,25 @@ void degrade_note(std::vector<core::Diagnostic>* const notes, std::string messag
     return detail::held_extent(*authored, tactical::max_combat_distance, notes, unit, "Targeting_Max_Attack_Distance");
 }
 
-// AB-04: seconds to whole frames, truncated.
+// AB-04, TC-05: seconds to whole frames, truncated after a binary32 product.
 [[nodiscard]] std::uint32_t frames(const std::optional<Fixed>& seconds) {
     if (!seconds || seconds->raw() <= 0) return 0;
-    // A saturated or huge authored value (LSL-P1) caps at the frame limit before the product could wrap.
-    if (static_cast<std::uint64_t>(seconds->raw()) > std::numeric_limits<std::uint64_t>::max() / tactical::logical_frames_per_second)
-        return tactical::max_ability_frames;
-    const auto product = static_cast<std::uint64_t>(seconds->raw()) * tactical::logical_frames_per_second;
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(product / Fixed::scale, tactical::max_ability_frames));
+    return detail::truncated_frames(*seconds, tactical::max_ability_frames);
+}
+
+// WLU-01..04: both domains use the exact authored list and pulse clock.
+tactical::LureProfile lure_profile(const Ability& ability) {
+    tactical::LureProfile lure;
+    lure.radius = ability.effective_radius.value_or(Fixed{});
+    lure.pulse_frames = frames(ability.pulse_frequency_seconds);
+    // ABG-07: this is a signed authored count, not a frame duration; negative counts never pulse.
+    const auto count = *ability.max_pulses;
+    lure.max_pulses = count <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ? count : 0;
+    for (const auto& name : ability.target_types) lure.target_types.push_back(assets::object_type_crc(name));
+    std::sort(lure.target_types.begin(), lure.target_types.end());
+    lure.target_types.erase(std::unique(lure.target_types.begin(), lure.target_types.end()), lure.target_types.end());
+    lure.particle = ability.lure_particle;
+    return lure;
 }
 
 // WAB-70..73: the nested Buzz_Droids_Ability data and the droid type it creates. Speed is the
@@ -163,6 +174,11 @@ void apply_modifiers(tactical::AbilityProfile& entry, const Ability& ability) {
     }
 }
 
+// AB-73, WLAB-82: the name resolves like the object's own.
+void apply_armor(tactical::AbilityProfile& entry, const Ability& ability, const DamageTypeIndex& types) {
+    if (const auto name = ability_armor_name(ability); !name.empty()) entry.armor_type = types.armor(name);
+}
+
 tactical::SpawnedAbilityProfile projectile_ability_profile(const Projectile& projectile, const Ability& ability,
     const tactical::AbilityKind kind, const std::uint32_t damage_type, core::LoadNoteBuffer* notes, const std::string& owner) {
     tactical::SpawnedAbilityProfile spawned;
@@ -184,6 +200,7 @@ tactical::SpawnedAbilityProfile projectile_ability_profile(const Projectile& pro
     spawned.z_offset = ability.target_position_z_offset.value_or(Fixed{});
     if (kind == tactical::AbilityKind::cluster_bomb || kind == tactical::AbilityKind::fow_reveal_ping) {
         spawned.speed = projectile.max_speed.value_or(Fixed{});
+        spawned.acceleration = detail::held_acceleration(projectile);
         spawned.max_travel = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}), 65536, // U-10 bound
             notes, owner, "Projectile_Max_Flight_Distance");
         spawned.lifetime = projectile.max_lifetime;
@@ -275,6 +292,14 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
     if (default_autofire) table.autofire_defaults = table.humans;
     std::uint32_t detection_frames = 30; // WST-09: default 1.0 s, trunc(seconds x 30).
     for (const auto& constant : tables.constants.scalars) {
+        // FC-78: a stamp counts while its age in seconds is strictly less than the authored time.
+        if (constant.tag == "Sensor_Jamming_Time" && constant.value) {
+            const auto time = std::clamp<std::int64_t>(constant.value->raw(), 0, 3600 * Fixed::scale);
+            auto frames = (time * 30 + Fixed::scale - 1) / Fixed::scale;
+            // 0.1 s is 3 frames, although its nearest fixed-point value lies a little above 3/30.
+            if (frames > 0 && ((frames - 1) * Fixed::scale + 15) / 30 >= time) --frames;
+            table.sensor_jam_frames = static_cast<std::uint32_t>(frames);
+        }
         if (constant.tag != "Stealth_Detection_Time") continue;
         if (!constant.value || constant.value->raw() < 0 || constant.value->raw() > 3600 * Fixed::scale) {
             if (policy == ContentErrors::strict)
@@ -365,6 +390,9 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
             profile.income_defaults.emplace(stream.name, stream.initially_enabled);
         for (const auto& bonus : unit.production.income_bonuses)
             profile.income_defaults.emplace(bonus.name, bonus.initially_enabled);
+        if (tables.domain == tactical::BattleDomain::space && !tables.campaign_scene)
+            for (const auto& bonus : unit.production.battlefield_bonuses)
+                if (detail::hardpoint_switches(unit, bonus)) profile.modifier_names.push_back(bonus.name);
         profile.force_sensitive = unit.force_sensitive;
         for (std::size_t index = 0; index < unit.hardpoints.size(); ++index) {
             if (unit.hardpoints[index].type == HardpointType::gravity_well)
@@ -461,20 +489,10 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 entry.buzz = buzz.value();
             }
             if (kind == tactical::AbilityKind::lure) {
-                // WLU-01: the craft authors the pulse; without listed types it lures nothing and
-                // stays out of the table (AB-26). The squadron's own entry names no data (AB-15).
-                if (unit.kind == UnitKind::squadron || ability.target_types.empty() || !ability.max_pulses) continue;
-                tactical::LureProfile lure;
-                lure.radius = ability.effective_radius.value_or(Fixed{});
-                lure.pulse_frames = frames(ability.pulse_frequency_seconds);
-                // ABG-07: this is a signed authored count, not a frame duration; negative counts never pulse.
-                const auto count = *ability.max_pulses;
-                lure.max_pulses = count <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ? count : 0;
-                for (const auto& name : ability.target_types) lure.target_types.push_back(assets::object_type_crc(name));
-                std::sort(lure.target_types.begin(), lure.target_types.end());
-                lure.target_types.erase(std::unique(lure.target_types.begin(), lure.target_types.end()), lure.target_types.end());
-                lure.particle = ability.lure_particle;
-                entry.lure = std::move(lure);
+                // WLU-01: the craft authors the pulse; without listed types it pulses nothing but still switches
+                // on and off. The squadron's own entry names no data (AB-15).
+                if (unit.kind == UnitKind::squadron) continue;
+                if (!ability.target_types.empty() && ability.max_pulses) entry.lure = lure_profile(ability);
             }
             if (kind == tactical::AbilityKind::replenish_wingmen) {
                 if (unit.replenish_team.empty()) {
@@ -531,7 +549,9 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                         // SKP-14 (WHE-61): an empty or unresolved name skips that creation only, never the type.
                         const auto tag = std::string(kind == tactical::AbilityKind::cluster_bomb ? "Bomb_Type" : "Spawned_Object_Type");
                         auto warning = failure("unit '" + unit.id + "' ability '" + ability.type
-                            + (entry.unresolved_spawn->empty() ? "' authors an empty " + tag
+                            + (projectile_index != no_index ? "' has an inconsistent " + tag + " index "
+                                        + std::to_string(projectile_index) + " ('" + *entry.unresolved_spawn + "')"
+                                : entry.unresolved_spawn->empty() ? "' authors an empty " + tag
                                                                : "' unresolved " + tag + " '" + *entry.unresolved_spawn + "'")
                             + ": creation skipped; ability retained (WHE-61)");
                         warning.severity = core::Severity::warning;
@@ -634,6 +654,7 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 entry.recharge_at_activation = true;
             }
             apply_modifiers(entry, ability);
+            apply_armor(entry, ability, damage_types);
             // WSD-01 (#5696): retail's SELF_DESTRUCT behaviour refuses to start without an authored Expiration_Seconds
             // above 0 (a company's bare stub row), so such a row is inert: drop the row, load the type.
             // BARR-05 (legacy #5704): a bare BARRAGE row loads in retail and, once activated, runs without a time
@@ -660,7 +681,8 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
         std::stable_partition(profile.abilities.begin(), profile.abilities.end(),
             [](const auto& entry) { return !entry.solo_only; });
         if (profile.abilities.empty() && profile.special.empty() && !profile.force_sensitive
-            && profile.income_defaults.empty() && profile.default_member_abilities.empty()) return std::nullopt;
+            && profile.income_defaults.empty() && profile.default_member_abilities.empty()
+            && profile.modifier_names.empty()) return std::nullopt;
         // AB-41: the DEFEND stand-in of the PowerToShields object script, for a type with DEFEND.
         profile.defend_script = runs_defend_script(unit)
             && tactical::ability_slot(profile, tactical::AbilityKind::defend).has_value();
@@ -795,12 +817,31 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
             entry.kind = kind;
             entry.list_entry = listed[row];
             entry.team = flags.team;
+            entry.land_payload = ability.land_payload;
+            if (entry.land_payload && kind == tactical::AbilityKind::place_remote_bomb) {
+                for (const auto& scalar : tables.constants.scalars)
+                    if (core::iequals(scalar.tag, "Max_Remote_Bombs_Per_Player") && scalar.value)
+                        entry.land_payload->limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                            scalar.value->raw() / Fixed::scale, 0, std::numeric_limits<std::uint32_t>::max()));
+            }
+            // LR11-09, WHE-61: missing or non-blast objects suppress only the optional explosion.
+            if (kind == tactical::AbilityKind::self_destruct && !entry.land_payload) {
+                entry.land_payload.emplace();
+                entry.unresolved_spawn = ability.spawned_object;
+            } else if (entry.land_payload && kind == tactical::AbilityKind::self_destruct) {
+                auto& blast = entry.spawned.emplace();
+                blast.type = entry.land_payload->object;
+                blast.blast.damage = entry.land_payload->damage;
+                blast.blast.radius = entry.land_payload->radius;
+            }
             entry.gui_activated_ability_name = ability.gui_activated_ability_name;
             entry.supports_autofire = ability.supports_autofire;
             entry.market_purchase_required = ability.market_purchase_required;
             entry.targeting_max_attack_distance = held_reach(ability.targeting_max_attack_distance, nullptr, owner);
             entry.disable_movement = ability.disable_movement;
             entry.stop_when_activated = ability.stop_when_activated;
+            if (kind == tactical::AbilityKind::lure && !ability.target_types.empty() && ability.max_pulses)
+                entry.lure = lure_profile(ability);
             // WLAB-16: JET_PACK's Effective_Radius (a negative value is unlimited); an unauthored one is read as unlimited too.
             if (kind == tactical::AbilityKind::jet_pack) entry.effective_radius = ability.effective_radius.value_or(Fixed::from_raw(-Fixed::scale));
             if (kind == tactical::AbilityKind::stim_pack) entry.activation_damage = ability.damage_percent_when_activated.value_or(Fixed{}); // WLAB-15
@@ -827,7 +868,29 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
                 entry.spawned = projectile_ability_profile(projectile, ability, kind,
                     damage_types.damage(projectile.damage_type), nullptr, owner);
             }
+            // WLAB-40/41: a bomb whose projectile has no arc of its own is set down at its target instead.
+            if (tactical::thrown_bomb_kind(kind) && entry.land_payload && ability.throw_point
+                && ability.spawned_projectile_index < tables.projectiles.size()) {
+                const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+                if (const auto flight = detail::land_thrown_flight(projectile, nullptr); flight && projectile.max_speed) {
+                    auto thrown = projectile_ability_profile(projectile, ability, kind, damage_types.damage(projectile.damage_type),
+                        nullptr, owner);
+                    thrown.speed = *projectile.max_speed;
+                    thrown.acceleration = detail::held_acceleration(projectile);
+                    thrown.max_travel = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}), 65536, // U-10 bound
+                        nullptr, owner, "Projectile_Max_Flight_Distance");
+                    thrown.flight = flight;
+                    thrown.hand = *ability.throw_point;
+                    // The remote bomb's blast is its Death_Explosions object's.
+                    if (!thrown.blast.enabled()) {
+                        thrown.blast.damage = entry.land_payload->damage;
+                        thrown.blast.radius = entry.land_payload->radius;
+                    }
+                    entry.spawned = std::move(thrown);
+                }
+            }
             apply_modifiers(entry, ability);
+            apply_armor(entry, ability, damage_types);
             tactical::UnitAbilityProfile single;
             single.type_id = profile.type_id;
             if (kind == tactical::AbilityKind::barrage) {

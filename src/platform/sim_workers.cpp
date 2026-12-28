@@ -89,7 +89,7 @@ void run_one(const std::function<void(std::size_t)>& job, const std::size_t part
 class ThreadWorkerAdapter::Pool final {
 public:
     Pool(const std::size_t workers, const Dispatch dispatch, ClockRead clock, const std::string_view label)
-        : workers_(workers), dispatch_(dispatch), budget_(ThreadWorkerAdapter::inline_budget(workers)), clock_(std::move(clock)),
+        : workers_(workers), dispatch_(dispatch), pinned_(dispatch == Dispatch::always_pool), budget_(ThreadWorkerAdapter::inline_budget(workers)), clock_(std::move(clock)),
           label_(label.empty() ? std::string_view("pool") : label) {
         try {
             threads_.reserve(workers - 1);
@@ -124,7 +124,7 @@ public:
         }
         auto* const cost = dispatch_ == Dispatch::by_cost && !phase.empty() ? &cost_of(phase) : nullptr;
         if (cost == nullptr || !starts_inline(*cost)) {
-            const auto work = dispatch(partitions, job, 0, true);
+            const auto work = dispatch(partitions, job, 0, cost != nullptr ? helpers_for(cost->work) : threads_.size());
             if (cost != nullptr) {
                 cost->work = work;
             }
@@ -154,7 +154,7 @@ public:
             inline_phases_.fetch_add(1, std::memory_order_relaxed);
             return failure_.take();
         }
-        cost->work = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed) + dispatch(partitions, job, next, false);
+        cost->work = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed) + dispatch(partitions, job, next, threads_.size());
         escalated_phases_.fetch_add(1, std::memory_order_relaxed);
         return failure_.take();
     }
@@ -214,29 +214,42 @@ private:
         return false;
     }
 
-    // Wakes every pool thread for partitions `first` .. partitions - 1 and runs a share on this
-    // thread; `pinned` gives worker w partition w first. Returns the phase's work: each thread's
-    // time in its share, added up. Under phase_mutex_.
+    // How many pool threads a phase with this much work last time is worth: one per inline budget begun. Each wake-up is a
+    // system call on the calling thread and a scheduling of the woken one, wasted when the work is gone by then.
+    [[nodiscard]] std::size_t helpers_for(const std::chrono::nanoseconds work) const noexcept {
+        return std::min(threads_.size(), static_cast<std::size_t>(work / budget_) + 1);
+    }
+
+    // Wakes `helpers` pool threads for partitions `first` .. partitions - 1 and runs a share on this thread. Returns the
+    // phase's work: each thread's time in its share, added up. Under phase_mutex_.
+    // A partition is run by the thread that claims it, and this thread waits for the claimed ones only: a pool thread that
+    // wakes after the last claim has no part in the phase, so its wake-up is not waited for. It may still be on its way when
+    // the next phase is published; a claim always belongs to the phase published last, and `job_` and `partitions_` are read
+    // only under a claim, which keeps that phase open.
     [[nodiscard]] std::chrono::nanoseconds dispatch(const std::size_t partitions,
-        const std::function<void(std::size_t)>& job, const std::size_t first, const bool pinned) {
+        const std::function<void(std::size_t)>& job, const std::size_t first, const std::size_t helpers) {
+        const auto shared = pinned_ ? partitions - std::min(partitions, workers_) : partitions - first;
         job_ = &job;
         partitions_ = partitions;
-        pinned_ = pinned;
-        next_.store(pinned ? workers_ : first, std::memory_order_relaxed);
         work_ns_.store(0, std::memory_order_relaxed);
-        busy_.store(static_cast<std::uint32_t>(threads_.size()), std::memory_order_relaxed);
+        unfinished_.store(static_cast<std::uint32_t>(partitions - first + (pinned_ ? threads_.size() : 0)), std::memory_order_relaxed);
+        unclaimed_.store(static_cast<std::uint32_t>(shared), std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
-        generation_.notify_all();
+        const bool all = helpers >= threads_.size();
+        if (all) {
+            generation_.notify_all();
+        } else {
+            for (std::size_t helper = 0; helper < helpers; ++helper) generation_.notify_one();
+        }
 
         const auto* const outer = running_pool;
         running_pool = this;
-        run_share(0);
+        run_share(0, !all);
         running_pool = outer;
-        for (auto left = busy_.load(std::memory_order_acquire); left != 0;
-             left = busy_.load(std::memory_order_acquire)) {
-            static_cast<void>(await_change(busy_, left));
+        for (auto left = unfinished_.load(std::memory_order_acquire); left != 0;
+             left = unfinished_.load(std::memory_order_acquire)) {
+            static_cast<void>(await_change(unfinished_, left));
         }
-        job_ = nullptr;
         return std::chrono::nanoseconds(work_ns_.load(std::memory_order_relaxed));
     }
 
@@ -251,25 +264,43 @@ private:
                 return;
             }
             run_share(worker);
-            if (busy_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                busy_.notify_one();
-            }
         }
     }
 
-    // Worker w's pinned partition w, then partitions claimed in turn.
-    void run_share(const std::size_t worker) {
-        const auto began = now();
-        const auto& job = *job_;
+    // Partitions claimed in turn, ascending; with `pinned_`, worker w's partition w first. `more_threads`: some are still
+    // parked; they are called when this share runs past the inline budget with partitions left (the phase grew).
+    void run_share(const std::size_t worker, bool more_threads = false) {
+        // A pinned pool waits for every thread, also for one without a partition of its own.
+        std::uint32_t finished = pinned_ && worker != 0 ? 1U : 0U;
+        std::optional<Clock::time_point> began;
+        const auto run = [&](const std::size_t partition) {
+            if (!began) {
+                began = now();
+            }
+            run_one(*job_, partition, failure_);
+            ++finished;
+        };
         if (pinned_ && worker < partitions_) {
-            run_one(job, worker, failure_);
+            run(worker);
         }
-        for (auto partition = next_.fetch_add(1, std::memory_order_relaxed); partition < partitions_;
-             partition = next_.fetch_add(1, std::memory_order_relaxed)) {
-            run_one(job, partition, failure_);
+        for (auto left = unclaimed_.load(std::memory_order_acquire); left != 0;) {
+            if (!unclaimed_.compare_exchange_weak(left, left - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                continue;
+            }
+            run(partitions_ - left);
+            left = unclaimed_.load(std::memory_order_acquire);
+            if (more_threads && left != 0 && now() - *began > budget_) {
+                generation_.notify_all();
+                more_threads = false;
+            }
         }
-        const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - began);
-        work_ns_.fetch_add(static_cast<std::uint64_t>(spent.count()), std::memory_order_relaxed);
+        if (began) {
+            const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - *began);
+            work_ns_.fetch_add(static_cast<std::uint64_t>(spent.count()), std::memory_order_relaxed);
+        }
+        if (finished != 0 && unfinished_.fetch_sub(finished, std::memory_order_acq_rel) == finished && worker != 0) {
+            unfinished_.notify_one();
+        }
     }
 
     void stop() noexcept {
@@ -286,6 +317,7 @@ private:
 
     std::size_t workers_;
     Dispatch dispatch_;
+    bool pinned_; // Dispatch::always_pool: every thread takes part in every phase
     Clock::duration budget_;
     ClockRead clock_;
     std::string label_;
@@ -294,14 +326,13 @@ private:
     std::mutex phase_mutex_; // one phase at a time
     std::vector<PhaseCost> costs_; // by_cost only
 
-    // The phase: written before generation_ is released, read by workers after they acquire it.
+    // The phase: written before unclaimed_ is released, read by a thread that claimed one of its partitions.
     const std::function<void(std::size_t)>* job_ = nullptr;
     std::size_t partitions_ = 0;
-    bool pinned_ = true;
-    std::atomic<std::size_t> next_{0};
+    std::atomic<std::uint32_t> unclaimed_{0}; // the last `unclaimed_` partitions have no thread yet
+    std::atomic<std::uint32_t> unfinished_{0}; // partitions not finished yet (and with pinned_, threads still in the phase)
     std::atomic<std::uint64_t> work_ns_{0};
     std::atomic<std::uint32_t> generation_{0};
-    std::atomic<std::uint32_t> busy_{0}; // pool threads still inside the phase
     std::atomic<bool> stopping_{false};
     PhaseFailure failure_;
     std::atomic<std::uint64_t> inline_phases_{0};
@@ -409,7 +440,7 @@ public:
     Thread(Thread&&) = delete;
     Thread& operator=(Thread&&) = delete;
 
-    [[nodiscard]] sim::StateHash queue(std::vector<std::uint8_t> bytes, sim::StateHash base, Derivation derivation) {
+    [[nodiscard]] sim::StateHash queue(std::shared_ptr<const std::vector<std::uint8_t>> bytes, sim::StateHash base, Derivation derivation) {
         auto pending = std::make_shared<PendingHash>();
         {
             std::unique_lock lock(mutex_);
@@ -423,7 +454,7 @@ public:
 private:
     // The SHA-256 of `bytes`, or with a derivation that of `base`'s digest.
     struct Job {
-        std::vector<std::uint8_t> bytes;
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
         sim::StateHash base;
         Derivation derivation;
         std::shared_ptr<PendingHash> result;
@@ -445,7 +476,7 @@ private:
             room_.notify_one();
             std::string hex;
             try {
-                hex = job.derivation ? job.derivation(job.base.get()) : sim::sha256_hex(job.bytes);
+                hex = job.derivation ? job.derivation(job.base.get()) : sim::sha256_hex(*job.bytes);
             } catch (...) {
                 hex.clear(); // an empty hash never equals a real one, so a check that reads it fails
             }
@@ -472,9 +503,9 @@ ThreadStateHasher::ThreadStateHasher(const std::size_t backlog) {
 
 ThreadStateHasher::~ThreadStateHasher() = default;
 
-sim::StateHash ThreadStateHasher::hash(std::vector<std::uint8_t> canonical_bytes) {
+sim::StateHash ThreadStateHasher::hash(std::shared_ptr<const std::vector<std::uint8_t>> canonical_bytes) {
     if (!thread_) {
-        return sim::StateHash(sim::sha256_hex(canonical_bytes));
+        return sim::StateHash(sim::sha256_hex(*canonical_bytes));
     }
     return thread_->queue(std::move(canonical_bytes), {}, {});
 }

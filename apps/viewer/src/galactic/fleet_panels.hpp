@@ -28,7 +28,7 @@ struct FleetPanels final {
 };
 
 // Folds `source` into `target` the way the original's unique-object list does: typed groups of one type
-// become one group with the summed count; count-only groups stay separate. The merged card names a fleet
+// become one group with the summed count, and so do unknown units of one number (GHUD-S104). The merged card names a fleet
 // and an orbit slot only while every contributor agrees, so a drag from it never moves another slot's ships.
 inline void merge_fleet_card(sim::galactic::ObservedFleet& target, const sim::galactic::ObservedFleet& source,
     const std::size_t group_capacity, const bool first) {
@@ -44,8 +44,8 @@ inline void merge_fleet_card(sim::galactic::ObservedFleet& target, const sim::ga
     if (target.owner != source.owner) { target.local = target.local && source.local; }
     if (!target.overview_type) target.overview_type = source.overview_type;
     for (const auto& group : source.groups) {
-        const auto same = group.type ? std::find_if(target.groups.begin(), target.groups.end(),
-            [&](const auto& row) { return row.type == group.type; }) : target.groups.end();
+        const auto same = group.type || group.unknown ? std::find_if(target.groups.begin(), target.groups.end(),
+            [&](const auto& row) { return row.type == group.type && row.unknown == group.unknown; }) : target.groups.end();
         if (same != target.groups.end()) {
             same->count += group.count;
             same->superweapon = same->superweapon || group.superweapon;

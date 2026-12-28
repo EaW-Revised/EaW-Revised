@@ -1,7 +1,9 @@
 #include "compose_texture_cache.hpp"
 #include "family_textures.hpp"
+#include "missing_texture.hpp"
 
 #include "bc3_fixture.hpp"
+#include "environment_texture.hpp"
 #include "texture_prefetch_policy.hpp"
 #include "eawr/assets/texture_chain.hpp"
 #include "eawr/scene/scene.hpp"
@@ -9,6 +11,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "texture_mip_tail.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -125,6 +128,33 @@ void menu_releases_completed_holds_before_the_budget_fills() {
     fetch(ordinary, "ordinary", 128, calls);
     ordinary.begin_decision(8);
     expect(ordinary.stats().held_bytes == 128, "the release pass requires a menu plan");
+}
+
+void failed_base_does_not_replace_a_flat_normal() {
+    using namespace eawr::presentation::godot_backend;
+    using eawr::scene::TextureProcessing;
+    ComposeTextureCache cache; // an ordinary arrival without read-ahead or translation
+    const std::string path = "data/art/textures/broken.dds";
+    const auto base = cache.get(cache.adapter_key(path, TextureProcessing::colour_mip_chain),
+        [] { return std::optional{missing_texture()}; });
+    expect(base && base->width > 1, "an unreadable base uses the checkerboard");
+
+    eawr::presentation::MaterialDescription material{};
+    material.bindings.push_back({"NormalTexture", path});
+    constexpr auto flat = legacy::TexturePlaceholder::flat_normal;
+    const std::array sampled{legacy::TextureBinding{"NormalTexture", flat}};
+    bool attempted = false;
+    const auto bound = family_binding_textures(material, sampled, [&](std::string_view name) {
+        return cache.get(cache.adapter_key(std::string(name), TextureProcessing::normal_mip_chain),
+            [&]() -> std::optional<eawr::assets::Texture> {
+                attempted = true;
+                return std::nullopt;
+            });
+    });
+    const auto normal = family_placeholder_texture(flat);
+    expect(attempted && bound.size() == 1 && !bound.front().cached
+        && bound.front().image().mips.front().bytes == normal.mips.front().bytes,
+        "an unreadable normal at the same path uses its own flat normal");
 }
 
 void shared_binding_survives_eviction() {
@@ -322,6 +352,14 @@ void other_bindings_and_alpha_blended_textures_choose_their_chain() {
         }
     }
     expect(blended > 0, "the selector table has alpha-blended materials");
+    // A row without a shader would leave its surfaces undrawn. The three oldest programs have theirs in the renderer itself.
+    for (const auto& selector : eawr::scene::legacy_selectors()) {
+        const bool older = selector.program == "MeshGloss.fx" || selector.program == "RSkinGloss.fx" || selector.program == "MeshAlpha.fx";
+        const auto* family = eawr::presentation::godot_backend::legacy::find_family(selector.program, selector.technique);
+        expect((family != nullptr) != older, "a shader of ours stands behind the row: " + std::string(selector.program));
+        expect(family == nullptr || (family->pass_name == selector.pass && (selector.transparent ? family->transparent : family->opaque)),
+               "and draws the row's pass: " + std::string(selector.program));
+    }
     expect(binding_processing_for(true) == TextureProcessing::normal_mip_chain, "a normal map gets the normal chain");
     expect(binding_processing_for(false) == TextureProcessing::colour_mip_chain, "any other sampled texture gets the plain chain");
     std::size_t gloss_like = 0, normals = 0;
@@ -363,7 +401,7 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
 
     // The same calls upload_surface makes, with the read-ahead the initial compose starts.
     const auto upload_texture = [&](ComposeTextureCache& cache, const std::string& path, const TextureProcessing processing) {
-        return cache.get(ComposeTextureCache::key(path, processing), [&]() -> std::optional<eawr::assets::Texture> {
+        return cache.get(cache.adapter_key(path, processing), [&]() -> std::optional<eawr::assets::Texture> {
             auto decoded = cache.decode(vfs, path, processing);
             return decoded ? std::optional<eawr::assets::Texture>(std::move(decoded.value())) : std::nullopt;
         });
@@ -381,6 +419,9 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
         expect(prefetch.stats().decoded == 3, "the reader decodes all three entries before the compose asks");
         const auto base = upload_texture(cache, base_path, texture_processing_for(*hull));
         expect(base && base->mips.size() == 9, "the single-level base texture of an opaque material reaches the upload with all nine levels");
+        expect(cache.for_mount(vfs) == &cache && cache.shader_texture(vfs, base_path) == base,
+               "a translated sampler shares the adapter's immutable colour chain");
+        expect(cache.stats().decodes == 1, "the shared sampler does not decode twice");
         if (base && base->mips.size() == 9) {
             expect(base->mips[0].bytes == colour.mips[0].bytes, "its top level is the file's, byte for byte");
             expect(eawr::presentation::godot_backend::detail::texture_mip_tail_bytes(*base) == 0, "the renderer has no tail left to fill in");
@@ -415,6 +456,92 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
         ComposeTextureCache cache;
         const auto base = upload_texture(cache, base_path, texture_processing_for(*hull));
         expect(base && base->mips.size() == 1, "without a read-ahead the texture is returned as decoded");
+        // #12680: it names the chain it is to get, and a worker that makes it later gets the read-ahead's texture exactly.
+        const auto kind_of = [&](const TextureProcessing processing, const std::string& path) {
+            eawr::scene::TexturePrefetchOptions options;
+            options.fixed_readers = 1;
+            eawr::scene::TexturePrefetch prefetch(vfs, options);
+            ComposeTextureCache ahead, cold;
+            ahead.set_prefetch(&prefetch);
+            const auto prepared = upload_texture(ahead, path, processing);
+            const auto arrival = upload_texture(cold, path, processing);
+            prefetch.finish();
+            expect(prepared && arrival, "both ships get the texture");
+            if (!prepared || !arrival) return eawr::assets::TextureDigest{};
+            expect(prepared->mips.size() == 9 && arrival->mips.size() == 1, "only the read-ahead has made the chain before the upload");
+            expect(arrival->source.chain_wanted && arrival->source.authored_levels == 0 && !prepared->source.chain_wanted,
+                   "the arrival still wants its chain");
+            const auto same = [](const eawr::assets::Texture& a, const eawr::assets::Texture& b) {
+                return a.mips.size() == b.mips.size() && std::ranges::equal(a.mips, b.mips, [](const auto& x, const auto& y) {
+                    return x.width == y.width && x.height == y.height && x.row_pitch == y.row_pitch && x.bytes == y.bytes;
+                });
+            };
+            // What the renderer reads again later still names the chain, and is the same texture to it.
+            const auto again = eawr::presentation::godot_backend::reload_space_texture(vfs, arrival->source);
+            expect(again && again.value().source.chain_wanted && same(again.value(), *arrival)
+                && eawr::assets::compute_texture_digest(again.value()) == eawr::assets::compute_texture_digest(*arrival),
+                "reading the file again changes nothing");
+            auto whole = *arrival;
+            std::thread worker([&] { eawr::assets::extend_mip_chain(whole, arrival->source.generated_chain); });
+            worker.join();
+            expect(same(whole, *prepared) && !whole.source.chain_wanted, "the worker's chain is the read-ahead's, level by level");
+            expect(eawr::assets::compute_texture_digest(whole) == eawr::assets::compute_texture_digest(*prepared),
+                   "and is the same texture to the renderer");
+            return eawr::assets::compute_texture_digest(*arrival);
+        };
+        const auto as_hull = kind_of(texture_processing_for(*hull), base_path);
+        const auto as_light = kind_of(texture_processing_for(*light), base_path);
+        static_cast<void>(kind_of(TextureProcessing::normal_mip_chain, normal_path));
+        expect(!(as_hull == as_light) && on_disk && !(as_hull == eawr::assets::compute_texture_digest(on_disk.value())),
+               "one file with two chains to come, or none, is kept apart");
+        const auto plain = cache.decode(vfs, base_path, TextureProcessing::none);
+        expect(plain && !plain.value().source.chain_wanted, "a surface without a chain wants none");
+        auto finished = *base;
+        expect(eawr::assets::extend_mip_chain(finished, eawr::assets::ChainKind::colour)
+            && !eawr::assets::want_mip_chain(finished, eawr::assets::ChainKind::colour) && !finished.source.chain_wanted,
+            "a complete texture wants nothing");
+        expect(cache.for_mount(vfs) == &cache, "the composition borrows its own mount");
+        const auto shader = cache.shader_texture(vfs, base_path);
+        expect(shader && shader->mips.size() == 1 && shader->source.chain_wanted
+                && shader->source.generated_chain == eawr::assets::ChainKind::colour,
+            "a translated shader makes no chain on the calling thread during play and still gets one");
+        expect(shader == base && cache.stats().decodes == 1, "it shares the texture of the ordinary arrival");
+        expect(cache.shader_texture(vfs, base_path) == shader && upload_texture(cache, base_path, texture_processing_for(*hull)) == base,
+               "whichever asks again");
+
+        // --eawr-texture-stream off and --eawr-texture-share off: no worker completes a chain, so each route does what it did
+        // before there was one. The shader has the whole chain made here, the ordinary arrival keeps the file's levels.
+        for (const bool stream : {false, true}) {
+            auto& enabled = eawr::presentation::godot_backend::texture_stream_enabled();
+            auto& shared = eawr::presentation::godot_backend::detail::texture_sharing();
+            (stream ? shared = false : static_cast<bool>(enabled = false));
+            ComposeTextureCache alone;
+            expect(alone.for_mount(vfs) == &alone, "the composition borrows its own mount");
+            const auto arrival = upload_texture(alone, base_path, texture_processing_for(*hull));
+            const auto whole = alone.shader_texture(vfs, base_path);
+            ComposeTextureCache elsewhere;
+            const auto unheld = elsewhere.shader_texture(vfs, base_path); // a cache of no mount
+            enabled = true;
+            shared = true;
+            expect(arrival && arrival->mips.size() == 1 && !arrival->source.chain_wanted, "nobody is asked for a chain that nobody makes");
+            expect(whole && whole->mips.size() == 9 && !whole->source.chain_wanted && unheld && unheld->mips.size() == 9,
+                   stream ? "without shared textures a translated shader still gets its whole chain"
+                          : "without the stream a translated shader still gets its whole chain");
+        }
+
+        LightTree replacement;
+        replacement.write("hull.dds", eawr::testing::dds_bc3_bytes(normal));
+        const std::array patched{eawr::vfs::MountSpec{"patch", replacement.root, "data", {}}, mounts.front()};
+        auto remounted = eawr::vfs::Vfs::mount(patched);
+        expect(static_cast<bool>(remounted), "the submod mounts over the same base path");
+        if (remounted) {
+            const auto& other = remounted.value();
+            expect(!cache.for_mount(other), "a different mount cannot borrow this cache");
+            const auto changed = cache.shader_texture(other, base_path);
+            expect(changed && changed->mips.size() == 1 && changed->source.chain_wanted && changed->mips.front().bytes == normal.mips.front().bytes
+                && changed != shader, "the replacement supplies its own pixels at the same path");
+            expect(cache.shader_texture(vfs, base_path) == shader, "the original batch still has its original pixels");
+        }
     }
     {
         // #6725 shield and cloak shells: nobody offered the texture, so the read-ahead's loader builds the chain.
@@ -448,7 +575,155 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
     }
 }
 
+// MT-04 on land: grass and bushes are see-through effects, and many mods ship their textures as one level.
+void a_see_through_land_texture_gets_only_its_missing_levels() {
+    using eawr::presentation::godot_backend::load_texture_chained;
+    using eawr::presentation::godot_backend::space_base_processing_for;
+    constexpr std::uint32_t side = 256;
+    const auto single = eawr::testing::single_level_bc3(side);
+    // A full chain whose lower levels are not what a chain made here would hold, so that a replaced level shows.
+    auto full = single;
+    for (std::uint32_t edge = side / 2; edge > 0; edge /= 2) {
+        eawr::assets::MipLevel level;
+        level.width = level.height = edge;
+        const std::size_t blocks = static_cast<std::size_t>((edge + 3) / 4) * ((edge + 3) / 4);
+        level.bytes.assign(blocks * 16, static_cast<std::byte>(edge % 251 + 1));
+        full.mips.push_back(std::move(level));
+    }
+    LightTree tree;
+    tree.write("one.dds", eawr::testing::dds_bc3_bytes(single));
+    tree.write("all.dds", eawr::testing::dds_bc3_bytes(full));
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "the fixture mounts");
+    if (!mounted) return;
+    const auto vfs = std::move(mounted).value();
+    for (const std::string_view effect : {"Grass.fx", "BatchMeshAlpha.fx"}) {
+        const auto* selector = eawr::scene::find_legacy_selector(effect);
+        expect(selector != nullptr && selector->transparent, "a see-through effect of the land map: " + std::string(effect));
+        if (selector == nullptr) continue;
+        const auto processing = space_base_processing_for(*selector);
+        const auto one = load_texture_chained(vfs, "data/art/textures/one.dds", processing);
+        expect(one && one.value().mips.size() == 9 && one.value().mips[0].bytes == single.mips[0].bytes,
+               "one level becomes a full chain, the authored one byte for byte: " + std::string(effect));
+        const auto all = load_texture_chained(vfs, "data/art/textures/all.dds", processing);
+        bool same = all && all.value().mips.size() == full.mips.size();
+        for (std::size_t level = 0; same && level < full.mips.size(); ++level)
+            same = all.value().mips[level].bytes == full.mips[level].bytes;
+        expect(same, "a full chain stays as its file has it, every level byte for byte: " + std::string(effect));
+    }
+}
+
 } // namespace
+
+void budget_evicts_the_texture_needed_furthest_ahead() {
+    using Processing = eawr::scene::TextureProcessing;
+    constexpr auto colour = Processing::colour_mip_chain;
+    const auto key = [](const std::string& path) { return ComposeTextureCache::key(path, colour); };
+    ComposeTextureCache cache(128);
+    cache.plan_use("a.dds", colour, 0);
+    cache.plan_use("b.dds", colour, 1);
+    cache.plan_use("c.dds", colour, 2);
+    cache.plan_use("a.dds", colour, 3);
+    cache.plan_use("b.dds", colour, 9);
+    std::uint64_t calls = 0;
+    cache.begin_decision(0);
+    const auto a = fetch(cache, key("a.dds"), 64, calls);
+    cache.begin_decision(1);
+    fetch(cache, key("b.dds"), 64, calls);
+    cache.begin_decision(2);
+    fetch(cache, key("c.dds"), 64, calls); // over the budget: both held textures have a later use, b.dds is needed last
+    cache.begin_decision(3);
+    expect(fetch(cache, key("a.dds"), 64, calls) == a && calls == 3, "the texture needed next stays, although it is the oldest");
+    fetch(cache, key("b.dds"), 64, calls);
+    expect(calls == 4 && cache.stats().redecodes == 1, "the one needed furthest ahead was the one evicted");
+}
+
+// The surfaces, damage decals and attached weapon models of one placement name its hull textures again and again; only the
+// first ask is in the plan's order. Evicting them as finished while their own placement is composed decodes them twice.
+void budget_keeps_what_the_current_decision_draws() {
+    constexpr auto raw = eawr::scene::TextureProcessing::none;
+    ComposeTextureCache cache(256);
+    cache.plan_use("later.dds", raw, 5);
+    cache.plan_use("hull.dds", raw, 1);
+    cache.plan_use("wing.dds", raw, 1);
+    std::uint64_t calls = 0;
+    cache.begin_decision(0);
+    fetch(cache, "later.dds", 64, calls);
+    cache.begin_decision(1);
+    const auto kept = fetch(cache, "hull.dds", 64, calls);
+    fetch(cache, "wing.dds", 64, calls);
+    fetch(cache, "turret.dds", 64, calls);
+    fetch(cache, "turret-normal.dds", 64, calls); // over the budget: "later.dds" leaves, not the current placement's
+    expect(fetch(cache, "hull.dds", 64, calls) == kept && calls == 5 && cache.stats().redecodes == 0,
+        "the current placement's textures stay, a later placement's texture leaves");
+}
+
+// The shield textures: named by most ship types, listed by the plan for none of them.
+void texture_shared_outside_the_plan_outlives_a_finished_one() {
+    constexpr auto raw = eawr::scene::TextureProcessing::none;
+    ComposeTextureCache cache(192);
+    for (std::size_t decision = 0; decision < 6; ++decision) cache.plan_use("hull" + std::to_string(decision) + ".dds", raw, decision);
+    std::uint64_t calls = 0;
+    std::shared_ptr<const eawr::assets::Texture> shield;
+    for (std::size_t decision = 0; decision < 6; ++decision) {
+        cache.begin_decision(decision, false);
+        const auto hull = "hull" + std::to_string(decision) + ".dds";
+        for (int surface = 0; surface < 3; ++surface) fetch(cache, hull, 64, calls); // many surfaces, one use
+        const auto now = fetch(cache, "shield.dds", 64, calls);
+        expect(!shield || now == shield, "the shared shield texture is decoded once");
+        shield = now;
+    }
+    expect(calls == 7 && cache.stats().redecodes == 0, "one decode per texture: the finished hulls left instead");
+}
+
+// A skirmish load (no early release): death clones and other later placements name hull textures again after the budget
+// dropped them. The readers decode them before the step asks, so the compose thread decodes nothing twice.
+void evicted_texture_with_a_later_planned_use_goes_back_to_the_readers() {
+    using eawr::scene::TextureProcessing;
+    constexpr auto colour = TextureProcessing::colour_mip_chain;
+    constexpr std::size_t count = 40;
+    const auto pixels = eawr::testing::single_level_bc3(64);
+    LightTree tree;
+    std::vector<std::string> paths;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::string name = "hull" + std::to_string(i) + ".dds";
+        tree.write(name, eawr::testing::dds_bc3_bytes(pixels));
+        paths.push_back("data/art/textures/" + name);
+    }
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "the fixture mounts");
+    if (!mounted) return;
+    const auto vfs = std::move(mounted).value();
+    eawr::scene::TexturePrefetchOptions options;
+    options.fixed_readers = 1;
+    options.reoffer_taken = true;
+    eawr::scene::TexturePrefetch prefetch(vfs, options);
+    ComposeTextureCache cache(1); // only the newest texture stays
+    cache.set_prefetch(&prefetch);
+    // Decisions 0..39 draw the hulls, 40..79 their clones.
+    for (std::size_t decision = 0; decision < 2 * count; ++decision) {
+        cache.plan_use(paths[decision % count], colour, decision);
+        prefetch.offer(paths[decision % count], decision, colour);
+    }
+    for (std::size_t decision = 0; decision < 2 * count; ++decision) {
+        cache.begin_decision(decision, false);
+        prefetch.advance(decision);
+        const auto& path = paths[decision % count];
+        for (int i = 0; i < 1000 && !prefetch.ready(path, colour); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto got = cache.get(ComposeTextureCache::key(path, colour), [&]() -> std::optional<eawr::assets::Texture> {
+            auto decoded = cache.decode(vfs, path, colour);
+            return decoded ? std::optional<eawr::assets::Texture>(std::move(decoded.value())) : std::nullopt;
+        });
+        expect(got != nullptr && got->mips.size() == 7, "every ask gets the texture with its full chain");
+    }
+    prefetch.finish();
+    const auto read = prefetch.stats();
+    expect(cache.stats().redecodes == count && cache.stats().reoffered == count, "each clone texture went back to the readers once");
+    expect(read.unplanned == 0 && read.served_unstarted == 0 && read.served_ready == 2 * count,
+        "the compose thread decoded nothing itself");
+}
 
 // The read-ahead (and so the chains) must not be wired for the attract demo only: the choice takes no attract input, so a
 // skirmish or replay battle gets it on the Separate render thread, and the A/B override can only switch it off.
@@ -471,6 +746,13 @@ void every_live_session_gets_the_read_ahead_on_the_separate_render_thread() {
     expect(choose_texture_prefetch(true, negative).readers == 0U, "a negative reader count means automatic");
     const std::vector<std::string> trailing{"--eawr-texture-prefetch"};
     expect(choose_texture_prefetch(true, trailing).enabled, "a trailing flag without a value changes nothing");
+    using eawr::presentation::godot_backend::choose_ship_models_ahead;
+    const std::vector<std::string> models_off{"--eawr-ship-models-ahead", "off"}, models_on{"--eawr-ship-models-ahead", "on"};
+    expect(choose_ship_models_ahead(true, false, none), "a battle reads its ship models ahead");
+    expect(!choose_ship_models_ahead(true, true, none), "the menu's demo battle keeps its own plan");
+    expect(!choose_ship_models_ahead(true, false, models_off), "off turns the ship models' read-ahead off");
+    expect(choose_ship_models_ahead(true, false, models_on), "on keeps it on");
+    expect(!choose_ship_models_ahead(false, false, models_on), "and never beats the Safe render thread");
     expect(population_uses_texture_prefetch(true, true), "a live session's population runs the read-ahead");
     expect(!population_uses_texture_prefetch(false, true), "a static populate map keeps plain textures");
     expect(!population_uses_texture_prefetch(true, false), "and nothing runs when the choice is off");
@@ -481,8 +763,14 @@ int main() {
     ship_materials_choose_their_chain();
     other_bindings_and_alpha_blended_textures_choose_their_chain();
     hull_textures_reach_the_renderer_with_a_full_chain();
+    a_see_through_land_texture_gets_only_its_missing_levels();
     menu_plan_preserves_needed_pixels_within_budget();
+    budget_evicts_the_texture_needed_furthest_ahead();
+    budget_keeps_what_the_current_decision_draws();
+    texture_shared_outside_the_plan_outlives_a_finished_one();
+    evicted_texture_with_a_later_planned_use_goes_back_to_the_readers();
     menu_releases_completed_holds_before_the_budget_fills();
+    failed_base_does_not_replace_a_flat_normal();
     shared_binding_survives_eviction();
     unbounded_holds_everything();
     bounded_release_keeps_the_budget();

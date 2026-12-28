@@ -1,6 +1,7 @@
 #include "front_end_mode.hpp"
 #include "render_profile_viewport.hpp"
 #include "letterbox_resize.hpp"
+#include "list_row_click.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/core/build_label.hpp"
 #include "eawr/core/gc_load_trace.hpp"
@@ -26,9 +27,8 @@
 #include "skirmish_setup_mode.hpp"
 #include "viewer_path.hpp"
 #include "bink_child.hpp"
+#include "full_screen_movie.hpp"
 #include "movie_library.hpp"
-#include <godot_cpp/classes/video_stream_player.hpp>
-#include "ui/movie_player.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "viewer_exit_watchdog.hpp"
 #include "ui/dialog_builder.hpp"
@@ -52,8 +52,6 @@
 #include "eawr/presentation/ui/theme.hpp"
 
 #include <godot_cpp/classes/audio_server.hpp>
-#include <godot_cpp/classes/audio_stream_generator.hpp>
-#include <godot_cpp/classes/audio_stream_generator_playback.hpp>
 #include <godot_cpp/classes/audio_stream_mp3.hpp>
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/audio_stream_player.hpp>
@@ -78,7 +76,6 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
-#include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
@@ -88,7 +85,6 @@
 #include <cstring>
 #include <deque>
 #include <memory>
-#include <mutex>
 #include <fstream>
 #include <map>
 #include <set>
@@ -290,128 +286,6 @@ private:
     std::vector<std::string> problems_;
 };
 
-// #9022: a startup movie's own sound (Bink track 0), on its own bus (the rig meters it). Owner 12-09
-// (#10059): the movie is heard at the main (master) volume, so the bus sends into the master-slider
-// bus (audio_buses::open_movie_bus, audio::movie_gain). The static debug-build read of 12-01
-// (out/pw/9022-movie-audio/volume-query.md) found no slider reaching Bink's driver, so this is the owner's
-// observed rule, not a verified retail mixer path (FES-16).
-constexpr const char* startup_movie_bus = audio_buses::movie_bus_name;
-// FES-16: the decoded sound of one startup movie, shared by the movie's decoder thread (which adds each frame's samples as
-// it decodes and tops the output up) and the main thread (which starts the output with the first picture and stops it).
-// Every step holds the mutex, so the output has one writer at a time; close() ends the decoder's part for good.
-class StartupSoundFeed final {
-public:
-    void add(const BinkFrame& frame) {
-        std::lock_guard lock(mutex_);
-        if (closed_) return;
-        (void)movie_audio::append_stereo(frame.pcm, frame.audio_channels, pending_);
-        peak_ = std::max(peak_, movie_audio::peak(frame.pcm));
-        push_locked();
-    }
-    void pump() { std::lock_guard lock(mutex_); push_locked(); }
-    void start(Ref<AudioStreamGeneratorPlayback> playback) { std::lock_guard lock(mutex_); if (!closed_) { playback_ = playback; push_locked(); } }
-    void close() { std::lock_guard lock(mutex_); closed_ = true; playback_.unref(); }
-    [[nodiscard]] bool empty() const { std::lock_guard lock(mutex_); return pending_.size() == read_; }
-    [[nodiscard]] std::uint64_t pushed() const { std::lock_guard lock(mutex_); return pushed_; }
-    [[nodiscard]] std::uint32_t peak() const { std::lock_guard lock(mutex_); return peak_; }
-private:
-    void push_locked() {
-        if (closed_ || playback_.is_null()) return;
-        const std::size_t waiting = (pending_.size() - read_) / 2;
-        const auto room = static_cast<std::size_t>(std::max<int32_t>(0, playback_->get_frames_available()));
-        const std::size_t count = std::min(waiting, room);
-        if (count != 0) {
-            PackedVector2Array buffer;
-            buffer.resize(static_cast<int64_t>(count));
-            Vector2* out = buffer.ptrw();
-            for (std::size_t i = 0; i < count; ++i, read_ += 2) out[i] = Vector2(pending_[read_], pending_[read_ + 1]);
-            (void)playback_->push_buffer(buffer);
-            pushed_ += count;
-        }
-        if (read_ == pending_.size()) { pending_.clear(); read_ = 0; }
-        else if (read_ > pending_.size() / 2) { pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(read_)); read_ = 0; }
-    }
-    mutable std::mutex mutex_;
-    Ref<AudioStreamGeneratorPlayback> playback_;
-    std::vector<float> pending_;
-    std::size_t read_{};
-    std::uint64_t pushed_{};
-    std::uint32_t peak_{};
-    bool closed_{};
-};
-
-// FES-16: how far a startup movie's decoder runs ahead of its picture (about 1 s of 800x600 frames), on top of the sound
-// Bink itself puts in the first frame.
-constexpr std::size_t startup_read_ahead_frames = 48;
-constexpr std::size_t startup_read_ahead_bytes = std::size_t{64} << 20;
-
-class StartupMovieAudio final {
-public:
-    StartupMovieAudio(Node& parent, std::string name, const std::uint32_t rate, const std::uint32_t channels,
-                      std::shared_ptr<StartupSoundFeed> feed)
-        : name_(std::move(name)), rate_(rate), channels_(channels), feed_(std::move(feed)) {
-        // The saved levels reach the buses before the startup sequence (viewer_host_ready), so the first
-        // frame already plays at the configured master; a run without them uses the default levels.
-        (void)audio_buses::open_movie_bus();
-        generator_.instantiate();
-        generator_->set_mix_rate(static_cast<float>(rate));
-        // Room for all the sound decoded ahead: Bink's own lead and the decoder's read-ahead (startup_read_ahead).
-        generator_->set_buffer_length(2.0F);
-        player_ = memnew(AudioStreamPlayer);
-        player_->set_bus(startup_movie_bus);
-        player_->set_stream(generator_);
-        parent.add_child(player_);
-    }
-    ~StartupMovieAudio() {
-        UtilityFunctions::print("EAWR startup movie audio: ", text(name_), " rate=", static_cast<int64_t>(rate_),
-                                " channels=", static_cast<int64_t>(channels_),
-                                " pushed_seconds=", static_cast<double>(feed_->pushed()) / static_cast<double>(rate_),
-                                " peak=", static_cast<int64_t>(feed_->peak()), " skips=", static_cast<int64_t>(skips_),
-                                " complete=", complete_);
-        // The decoder thread stops feeding before the output stops. Skip, end and mode exit all come here: the sound stops
-        // with the picture.
-        feed_->close();
-        player_->stop();
-        player_->queue_free();
-    }
-    StartupMovieAudio(const StartupMovieAudio&) = delete;
-    StartupMovieAudio& operator=(const StartupMovieAudio&) = delete;
-    // Starts the output with the first picture; from then on the decoder thread keeps it topped up.
-    void start() {
-        if (playback_.is_valid()) return;
-        player_->play();
-        playback_ = player_->get_stream_playback();
-        if (playback_.is_null()) return;
-        // The engine's playback keeps only a plain pointer to its generator, and the sound thread still reads it while
-        // it fades the sound out after stop(). Without this reference the generator could be gone by then, and a
-        // garbage sample rate there makes the sound thread loop for ever and freezes the game at its next sound.
-        playback_->set_meta("generator", generator_);
-        capacity_ = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
-        feed_->start(playback_);
-    }
-    void pump() { if (playback_.is_valid()) feed_->pump(); }
-    [[nodiscard]] std::uint64_t queued() const {
-        if (playback_.is_null()) return 0;
-        const auto room = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
-        return capacity_ > room ? capacity_ - room : 0;
-    }
-    [[nodiscard]] double seconds() const {
-        return movie_audio::audio_seconds(feed_->pushed(), queued(), rate_, AudioServer::get_singleton()->get_output_latency());
-    }
-    [[nodiscard]] bool drained() const { return feed_->empty() && queued() == 0; }
-    // Underruns while the movie was still delivering samples (the tail after it is silence by design).
-    void last_frame_shown() { if (playback_.is_valid()) skips_ = playback_->get_skips(); complete_ = true; }
-private:
-    std::string name_;
-    std::uint32_t rate_{}, channels_{};
-    std::shared_ptr<StartupSoundFeed> feed_;
-    Ref<AudioStreamGenerator> generator_;
-    Ref<AudioStreamGeneratorPlayback> playback_;
-    AudioStreamPlayer* player_{};
-    std::uint64_t capacity_{}, skips_{};
-    bool complete_{};
-};
-
 void click(Vector2 position) {
     for (bool pressed : {true, false}) {
         Ref<InputEventMouseButton> event;
@@ -541,31 +415,14 @@ struct FrontEndMode::State final {
     Control* root{};
     ColorRect* fade{};
     data::ui::StartupMovieSequence startup_sequence;
-    CanvasLayer* startup_layer{};
-    ColorRect* startup_black{};
-    TextureRect* startup_picture{};
-    Ref<ImageTexture> startup_texture;
-    std::unique_ptr<BinkWorker> startup_worker;
-    std::unique_ptr<StartupMovieAudio> startup_audio;
-    std::shared_ptr<StartupSoundFeed> startup_feed;
-    BinkFrame startup_held;
-    std::uint32_t startup_frames{}, startup_total{}, startup_taken{}, startup_numerator{}, startup_denominator{};
-    double startup_elapsed{};
-    bool startup_has_held{}, startup_audio_noted{};
-    bool startup_active{};
+    // The full-screen player while the startup movies run, else null.
+    std::unique_ptr<FullScreenMovie> startup_movie;
     // One log line per decoded startup movie: its longest main-thread frame and the longest step of the menu battle's
     // load behind it (FES-16: a frame longer than the sound decoded ahead leaves a gap).
     std::string startup_stats_name;
     std::uint64_t startup_last_usec{}, startup_longest_usec{};
     double startup_longest_preload{};
-    // FES-16: skips a decoded movie that never shows a picture; when it started, for the first-picture log line.
-    data::ui::StartupMovieWait startup_wait;
-    std::uint64_t startup_opened_usec{};
-    // When no decoder plays the movie (HMV-03), the movie cache's converted entry plays instead, silently.
-    VideoStreamPlayer* startup_cached{};
-    [[nodiscard]] bool startup_play_cached(std::string_view name);
     void startup_next();
-    void startup_process(double delta);
     void startup_finish();
     std::optional<data::ui::TextDatabase> text_database;
     std::optional<data::ui::TextLookup> text_lookup;
@@ -582,6 +439,7 @@ struct FrontEndMode::State final {
     bool options_prewarm_failed{};
     EawrLoadGameScreen* load_screen{};
     int64_t load_id{};
+    bool resume_autosave{}; // FES-05: the Load Game screen was opened by Resume Game
     // FES-08: the credits screen the crest button opens (freed by the engine when it closes).
     EawrCreditsScreen* credits_screen{};
     int64_t credits_id{};
@@ -667,6 +525,7 @@ struct FrontEndMode::State final {
     bool prepare_options(bool finish, bool data_only = false);
     void build_campaign_screen();
     void refresh_single_player();
+    void refresh_resume();
     void refresh_main_menu();
     void build_tutorial_screen();
     std::filesystem::path save_directory() const;
@@ -718,168 +577,32 @@ struct FrontEndMode::State final {
 };
 
 void FrontEndMode::State::startup_finish() {
-    startup_audio.reset();
-    if (startup_feed) { startup_feed->close(); startup_feed.reset(); }
-    startup_worker.reset();
-    startup_cached = nullptr; // freed with the startup layer
-    startup_active = false;
-    if (startup_layer) { startup_layer->queue_free(); startup_layer = nullptr; }
-    startup_black = nullptr; startup_picture = nullptr;
+    startup_movie.reset();
     fade_started_ms = Time::get_singleton()->get_ticks_msec();
     show_screen();
 }
 
-// A startup movie's converted entry in the player's movie cache (EAWR_MOVIE_CACHE, else user://hud-movies; the HUD movies'
-// cache and converter, docs/ui/hud-movies.md), played under the startup layer. The cache keeps no sound.
-bool FrontEndMode::State::startup_play_cached(const std::string_view name) {
-    auto movie = data::ui::resolve_hud_movie(*resources.filesystem, name);
-    if (!movie) return false;
-    String cache = OS::get_singleton()->get_environment("EAWR_MOVIE_CACHE");
-    if (cache.is_empty()) cache = "user://hud-movies";
-    auto player = attach_hud_movie(*startup_black, movie.value(), cache, Rect2(Vector2(), startup_black->get_size()), false);
-    if (!player) return false;
-    startup_cached = player.value();
-    return true;
-}
-
 void FrontEndMode::State::startup_next() {
     if (!startup_stats_name.empty())
-        UtilityFunctions::print("EAWR startup movie frames: ", text(startup_stats_name), " shown=", static_cast<int64_t>(startup_frames),
+        UtilityFunctions::print("EAWR startup movie frames: ", text(startup_stats_name), " shown=", static_cast<int64_t>(startup_movie->frames()),
                                 " longest_frame_ms=", static_cast<int64_t>(startup_longest_usec / 1000),
                                 " longest_battle_load_ms=", static_cast<int64_t>(startup_longest_preload * 1000.0));
     startup_stats_name.clear(); startup_longest_usec = 0; startup_longest_preload = 0;
-    if (startup_cached) { startup_cached->queue_free(); startup_cached = nullptr; }
-    startup_audio.reset();
-    if (startup_feed) { startup_feed->close(); startup_feed.reset(); }
-    startup_worker.reset(); startup_texture.unref(); startup_frames = 0; startup_total = 0; startup_taken = 0;
-    startup_numerator = 0; startup_denominator = 0; startup_elapsed = 0;
-    startup_held = {}; startup_has_held = false; startup_audio_noted = false;
-    if (startup_picture) startup_picture->set_texture({});
+    startup_movie->close();
     while (!startup_sequence.current().empty()) {
         const auto name = startup_sequence.current();
         auto definition = data::ui::resolve_startup_movie(*resources.filesystem, name);
-        if (!definition) {
-            UtilityFunctions::printerr("EAWR startup movie: ", text(core::format_diagnostic(definition.error())));
-            startup_sequence.advance(); continue;
-        }
-        if (definition.value().file.empty()) { startup_sequence.advance(); continue; }
-        auto source = resources.filesystem->open(definition.value().file);
-        if (!source || data::ui::movie_format(source.value()) != data::ui::MovieFormat::bink1) {
-            UtilityFunctions::printerr("EAWR startup movie unavailable: ", text(name));
-            startup_sequence.advance(); continue;
-        }
-        startup_sequence.set_cannot_skip(definition.value().cannot_skip);
-        auto decoder = hud_bink_factory(options.game_root);
-        if (!decoder) {
-            if (startup_play_cached(name)) return;
-            UtilityFunctions::printerr("EAWR startup movie unavailable without a movie decoder or a movie cache entry: ", text(name));
-            startup_sequence.advance(); continue;
-        }
-        // The decoder thread feeds the sound itself, so a busy main thread (the menu battle loads behind the movies)
-        // cannot starve it; the picture follows the sound as before.
-        startup_feed = std::make_shared<StartupSoundFeed>();
-        BinkWorker::ReadAhead ahead;
-        ahead.frames = startup_read_ahead_frames;
-        ahead.bytes = startup_read_ahead_bytes;
-        ahead.decoded = [feed = startup_feed](const BinkFrame& frame) { feed->add(frame); };
-        ahead.idle = [feed = startup_feed] { feed->pump(); };
-        startup_worker = std::make_unique<BinkWorker>([decoder = std::move(decoder), bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
-            return decoder(std::move(bytes), std::move(cancelled));
-        }, std::move(ahead));
-        startup_stats_name = std::string(name);
-        startup_wait.reset();
-        startup_opened_usec = Time::get_singleton()->get_ticks_usec();
-        return;
-    }
-    startup_finish();
-}
-
-void FrontEndMode::State::startup_process(const double delta) {
-    const Vector2 size = host->get_viewport()->get_visible_rect().size;
-    startup_black->set_size(size);
-    if (startup_cached) {
-        const Ref<Texture2D> picture = startup_cached->get_video_texture();
-        if (picture.is_valid() && picture->get_width() > 0 && picture->get_height() > 0) {
-            const auto rect = model::fit_content({static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))},
-                {static_cast<std::uint32_t>(picture->get_width()), static_cast<std::uint32_t>(picture->get_height())});
-            startup_cached->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
-            startup_cached->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
-        }
-        if (!startup_cached->is_playing()) { startup_sequence.advance(); startup_next(); }
-        return;
-    }
-    if (startup_texture.is_valid()) {
-        const auto rect = model::fit_content({static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))},
-            {static_cast<std::uint32_t>(startup_texture->get_width()), static_cast<std::uint32_t>(startup_texture->get_height())});
-        startup_picture->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
-        startup_picture->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
-    }
-    // #9022, FES-16: one decoded frame waits here while the worker decodes ahead on its own and queues each frame's sound
-    // as soon as it is decoded (Bink front-loads part of a second into the first frame); the picture follows the audio
-    // clock.
-    if (!startup_has_held) {
-        BinkFrame frame;
-        if (startup_worker->take(frame)) {
-            if (frame.audio_unavailable && !startup_audio_noted) {
-                UtilityFunctions::printerr("EAWR startup movie audio unavailable: ", text(startup_sequence.current()));
-                startup_audio_noted = true;
-            }
-            if (frame.audio_rate != 0 && !startup_audio)
-                startup_audio = std::make_unique<StartupMovieAudio>(*startup_layer, std::string(startup_sequence.current()),
-                                                                    frame.audio_rate, frame.audio_channels, startup_feed);
-            startup_total = frame.total_frames;
-            startup_numerator = frame.rate_numerator; startup_denominator = frame.rate_denominator;
-            startup_held = std::move(frame); startup_has_held = true;
-            ++startup_taken;
-        } else if (startup_worker->failed()) {
-            if (startup_taken == 0 && startup_play_cached(startup_sequence.current())) { startup_worker.reset(); return; }
-            UtilityFunctions::printerr("EAWR startup movie could not be decoded: ", text(startup_sequence.current()));
-            startup_sequence.advance(); startup_next();
+        if (!definition) UtilityFunctions::printerr("EAWR startup movie: ", text(core::format_diagnostic(definition.error())));
+        else if (!definition.value().file.empty()
+            && startup_movie->open(*resources.filesystem, definition.value(), hud_bink_factory(options.game_root),
+                {resources.fonts, options.language, text_lookup ? &*text_lookup : nullptr})) {
+            startup_sequence.set_cannot_skip(definition.value().cannot_skip);
+            if (startup_movie->decoding()) startup_stats_name = std::string(name);
             return;
         }
+        startup_sequence.advance();
     }
-    if (startup_frames != 0) startup_elapsed += delta;
-    if (startup_audio && startup_frames != 0) startup_audio->pump();
-    const double clock = movie_audio::clock(startup_audio != nullptr, startup_audio ? startup_audio->seconds() : 0.0,
-                                            startup_elapsed);
-    // After a stall of the main thread the picture goes straight to the frame that is due; the frames in between were heard.
-    if (startup_has_held && startup_frames != 0) {
-        const auto due = movie_audio::due_frames(clock, startup_numerator, startup_denominator, startup_total);
-        BinkFrame next;
-        while (due > startup_frames + 1 && startup_worker->take(next)) { startup_held = std::move(next); ++startup_frames; ++startup_taken; }
-    }
-    if (startup_has_held && (startup_frames == 0
-            || movie_audio::due_frames(clock, startup_numerator, startup_denominator, startup_total) > startup_frames)) {
-        const BinkFrame& frame = startup_held;
-        PackedByteArray pixels; pixels.resize(static_cast<int64_t>(frame.rgba.size()));
-        std::memcpy(pixels.ptrw(), frame.rgba.data(), frame.rgba.size());
-        auto image = Image::create_from_data(static_cast<int32_t>(frame.width), static_cast<int32_t>(frame.height), false, Image::FORMAT_RGBA8, pixels);
-        if (startup_texture.is_null()) { startup_texture = ImageTexture::create_from_image(image); startup_picture->set_texture(startup_texture); }
-        else startup_texture->update(image);
-        startup_held = {}; startup_has_held = false;
-        // The sound starts with the first picture.
-        if (++startup_frames == 1) {
-            if (startup_audio) startup_audio->start();
-            UtilityFunctions::print("EAWR startup movie first picture: ", text(startup_sequence.current()), " after_ms=",
-                static_cast<int64_t>((Time::get_singleton()->get_ticks_usec() - startup_opened_usec) / 1000));
-        }
-        if (startup_frames == startup_total && startup_audio) startup_audio->last_frame_shown();
-    }
-    // FES-16: a decoder that delivers nothing and reports nothing must not hold the menu; handled as a failed decode.
-    if (startup_wait.overdue(delta, startup_frames != 0)) {
-        UtilityFunctions::printerr("EAWR startup movie showed no picture in time and is skipped: ",
-                                   text(startup_sequence.current()));
-        if (startup_play_cached(startup_sequence.current())) { startup_worker.reset(); return; }
-        startup_sequence.advance(); startup_next();
-        return;
-    }
-    if (startup_total != 0 && startup_frames == startup_total
-        && movie_audio::finished(clock, startup_numerator, startup_denominator, startup_total)
-        && (!startup_audio || startup_audio->drained()
-            // the sound's tail plays out, but a stalled output never holds the menu back
-            || movie_audio::finished(startup_elapsed - movie_audio::wall_grace, startup_numerator, startup_denominator, startup_total))) {
-        startup_sequence.advance(); startup_next();
-    }
+    startup_finish();
 }
 
 bool FrontEndMode::State::write_report() const {
@@ -1295,6 +1018,9 @@ void FrontEndMode::State::show_screen() {
     case model::FrontEndScreen::online_setup:
         setup->enter_online(ActiveSettings::get() ? ActiveSettings::get()->network : SettingsStore{options.settings_file}.load().settings.network);
         break;
+    case model::FrontEndScreen::main_menu:
+        refresh_resume();
+        break;
     case model::FrontEndScreen::single_player:
         refresh_single_player();
         break;
@@ -1303,7 +1029,7 @@ void FrontEndMode::State::show_screen() {
         else static_cast<void>(nav.back());
         break;
     case model::FrontEndScreen::campaign_setup:
-        if (campaign_screen) campaign_screen->open();
+        if (campaign_screen) campaign_screen->open(read_profile().last_campaign);
         else static_cast<void>(nav.back());
         break;
     case model::FrontEndScreen::story_selection:
@@ -1316,6 +1042,7 @@ void FrontEndMode::State::show_screen() {
         context.store = ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "replays";
         context.saves = std::make_shared<viewer::ProgressiveDirectorySavedGameStore>(save_directory());
         context.launcher = [this](const model::SavedGameRequest& request) { return restore_saved(request); };
+        if (std::exchange(resume_autosave, false)) context.resume = viewer::autosave_name;
         // #9023: the same mods block the multiplayer dialog shows, read once off the UI thread.
         context.save_details = [block = std::make_shared<viewer::SavedGameModBlock>(save_directory())](std::string_view name) {
             return block->text(name, mounted_mod_description().value_or(mods::ModDescription{}), installed_mod_name);
@@ -1659,6 +1386,18 @@ void FrontEndMode::State::refresh_main_menu() {
     if (!reason.empty()) UtilityFunctions::print("EAWR front end: ", text(entry->id), " disabled: ", text(reason));
 }
 
+// FES-05: the original looks for the autosave each time the main menu opens. Only a mod's dialog has the button.
+void FrontEndMode::State::refresh_resume() {
+    Entry* resume = find_entry(menus[menu_index(model::FrontEndScreen::main_menu)], "IDC_MAIN_MENU_RESUME_GAME");
+    if (resume == nullptr || resume->button == nullptr) return;
+    model::GadgetFacts facts{true};
+    facts.autosave_listed = viewer::autosave_listed(save_directory());
+    resume->rule = model::gadget_rule(model::FrontEndScreen::main_menu, resume->id, facts, front_end_build);
+    resume->button->set_disabled(false);
+    resume->control->set_tooltip_text(String());
+    apply_rule(*resume, model::dialog_name(model::FrontEndScreen::main_menu));
+}
+
 // FES-13: Custom Campaign is off while the data lists no campaign.
 void FrontEndMode::State::refresh_single_player() {
     Menu& menu = menus[menu_index(model::FrontEndScreen::single_player)];
@@ -1679,7 +1418,14 @@ void FrontEndMode::State::refresh_single_player() {
 
 std::optional<int> FrontEndMode::State::poll_campaign() {
     if (!campaign_screen) return std::nullopt;
-    switch (campaign_screen->poll()) {
+    const auto action = campaign_screen->poll();
+    // WGP-67: the profile remembers the row as soon as it is chosen.
+    if (const auto chosen = campaign_screen->take_chosen_campaign()) {
+        auto profile = read_profile();
+        model::set_last_campaign(profile, *chosen);
+        write_profile(profile);
+    }
+    switch (action) {
     case CampaignSetupScreen::Action::back:
         if (audio) audio->play(press_event);
         static_cast<void>(nav.back());
@@ -1769,6 +1515,7 @@ std::optional<int> FrontEndMode::State::poll_menu(Menu& menu) {
             ask_tutorial_question();
             return std::nullopt;
         }
+        resume_autosave = pressed->resume;
         if (const auto result = step(model::press(nav, *pressed)); result) return result;
     }
     return std::nullopt;
@@ -2162,15 +1909,22 @@ std::optional<int> FrontEndMode::State::run_campaign_test() {
             if (target) {
                 const auto* facts = campaign_screen->model();
                 bool found{};
+                // A campaign without a set is a row of its own, by its name (as the model lists it).
+                const auto key = [](const auto& entry) -> const std::string& {
+                    return entry.campaign_set.empty() ? entry.name : entry.campaign_set;
+                };
                 for (std::size_t i = 0; i < facts->rows().size(); ++i)
-                    if (facts->campaigns()[facts->rows()[i].campaign].campaign_set == target->campaign_set) {
+                    if (key(facts->campaigns()[facts->rows()[i].campaign]) == key(*target)) {
                         choice = static_cast<int32_t>(i); found = true;
                     }
                 if (!found) return 2;
-                list->select(choice); list->ensure_current_is_visible();
             }
+            // Bring the row into view without selecting it, so the click is what picks it.
             const Rect2 item = list->get_item_rect(choice, true);
-            click(list->get_global_position() + item.get_center());
+            auto* bar = list->get_v_scroll_bar();
+            bar->set_value(list_row_scroll(item.position.y, item.size.y, list->get_size().y));
+            click(list->get_global_position() + Vector2(item.get_center().x,
+                list_row_click_y(item.position.y, item.size.y, static_cast<float>(bar->get_value()))));
         } else {
             UtilityFunctions::printerr("EAWR front end test: the campaign list has no row");
         }
@@ -2185,13 +1939,25 @@ std::optional<int> FrontEndMode::State::run_campaign_test() {
                     if (target && choices[i].name == target->faction) {
                         combo->select(static_cast<int32_t>(i)); found = true;
                     }
-                if (!found) return 2;
+                if (!found) {
+                    UtilityFunctions::printerr("EAWR front end test: the selected campaign has no side for ", text(target ? target->name : std::string()));
+                    return 2;
+                }
             }
         }
         break;
     case 32:
         summary("selected");
         capture("campaign_selected");
+        if (target) {
+            // #11012: never start another campaign than the one asked for.
+            const auto* picked = campaign_screen->model()->variant();
+            if (picked == nullptr || picked->name != target->name) {
+                UtilityFunctions::printerr("EAWR front end test: asked for campaign ", text(target->name), ", the screen has ",
+                                           text(picked ? picked->name : std::string("none")));
+                return 2;
+            }
+        }
         press_control(tech_test ? "IDC_SELECT_OPTIONS" : "IDC_PLAY_BUTTON");
         break;
     case 34:
@@ -2272,7 +2038,8 @@ std::optional<int> FrontEndMode::State::run_tutorial_test() {
         capture("tutorial_picker");
         auto* list = Object::cast_to<ItemList>(tutorial_screen->gadget("IDC_STAGING_MAP_LIST"));
         if (list == nullptr || list->get_item_count() == 0) return 2;
-        click(list->get_global_position() + list->get_item_rect(0, true).get_center());
+        // The last row: the Underworld set in stock data (FES-15 sorts by title), a mod's only set otherwise.
+        click(list->get_global_position() + list->get_item_rect(list->get_item_count() - 1, true).get_center());
         break;
     }
     case 32:
@@ -2558,10 +2325,12 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
     if (!state.build()) return false;
     MenuTimeline::mark("fe_built");
     state.build_campaign_screen();
-    state.build_tutorial_screen();
-    state.build_story_screen();
-    state.refresh_main_menu();
     MenuTimeline::mark("fe_campaign_screen");
+    state.build_tutorial_screen();
+    MenuTimeline::mark("fe_tutorial_screen");
+    state.build_story_screen();
+    MenuTimeline::mark("fe_story_screen");
+    state.refresh_main_menu();
     static_cast<void>(state.prepare_options(true, true));
     if (state.live_options()) static_cast<void>(state.options_screen->prewarm_theme(host, false, true));
     setup.enable_back(state.caption("TEXT_BUTTON_BACK"));
@@ -2583,20 +2352,7 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
     state.layout();
     state.startup_sequence = data::ui::StartupMovieSequence{state.options.skip_intros};
     if (!state.options.test && state.options.capture_path.empty() && !state.startup_sequence.current().empty()) {
-        state.startup_active = true;
-        state.startup_layer = memnew(CanvasLayer);
-        state.startup_layer->set_layer(100);
-        host.add_child(state.startup_layer);
-        state.startup_black = memnew(ColorRect);
-        state.startup_black->set_color(Color(0, 0, 0));
-        state.startup_black->set_mouse_filter(Control::MOUSE_FILTER_STOP);
-        state.startup_layer->add_child(state.startup_black);
-        state.startup_picture = memnew(TextureRect);
-        state.startup_picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-        state.startup_picture->set_stretch_mode(TextureRect::STRETCH_SCALE);
-        state.startup_picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        state.startup_black->add_child(state.startup_picture);
-        state.startup_black->set_size(host.get_viewport()->get_visible_rect().size);
+        state.startup_movie = std::make_unique<FullScreenMovie>(host, "startup", 100);
         state.startup_next();
     } else state.show_screen();
     state.front_end_ready = true;
@@ -2607,7 +2363,7 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
 
 void FrontEndMode::input(const Ref<InputEvent>& event) {
     State& state = *state_;
-    if (state.startup_active) {
+    if (state.startup_movie) {
         const auto* key = Object::cast_to<InputEventKey>(event.ptr());
         if (key && key->is_pressed() && !key->is_echo()) {
             const auto input = key->get_keycode() == KEY_ESCAPE ? data::ui::StartupMovieInput::escape
@@ -2621,7 +2377,14 @@ void FrontEndMode::input(const Ref<InputEvent>& event) {
     if (state.attract && state.attract->running()) state.attract->input(event);
 }
 
-bool FrontEndMode::startup_playing() const { return state_->startup_active; }
+bool FrontEndMode::startup_playing() const { return state_->startup_movie != nullptr; }
+
+bool FrontEndMode::backdrop_loading() const {
+    const State& state = *state_;
+    if (!state.attract_wanted()) return false;
+    if (!state.attract_tried) return true;
+    return state.attract->running() && !state.attract->visible() && !state.attract->held();
+}
 
 void FrontEndMode::window_activated() {
     State& state = *state_;
@@ -2678,16 +2441,19 @@ bool FrontEndMode::owns_frame() const {
 
 std::optional<int> FrontEndMode::process() {
     State& state = *state_;
-    if (state.startup_active) {
+    if (state.startup_movie) {
         // The longest frame by the wall clock (the engine caps the frame time it reports).
         const auto preload_start = Time::get_singleton()->get_ticks_usec();
-        if (state.startup_frames != 0 && state.startup_last_usec != 0)
+        if (state.startup_movie->frames() != 0 && state.startup_last_usec != 0)
             state.startup_longest_usec = std::max(state.startup_longest_usec, preload_start - state.startup_last_usec);
         state.startup_last_usec = preload_start;
         state.preload_attract();
         state.startup_longest_preload = std::max(state.startup_longest_preload,
             static_cast<double>(Time::get_singleton()->get_ticks_usec() - preload_start) / 1e6);
-        state.startup_process(state.host->get_process_delta_time());
+        if (!state.startup_movie->service(state.host->get_process_delta_time())) {
+            state.startup_sequence.advance();
+            state.startup_next();
+        }
         return std::nullopt;
     }
     if (state.quit_confirm_open()) {

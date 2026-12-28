@@ -7,10 +7,10 @@
 param([string]$Out = "out/godot-runtime", [switch]$Console)
 
 $ErrorActionPreference = "Stop"
-$release = "https://github.com/Thom-Ernst/godot/releases/download/eawr-4.7.2-25ce7fc62"
+$release = "https://github.com/Thom-Ernst/godot/releases/download/eawr-4.7.2-b6a872469"
 $name = "Godot_v4.7.2-stable_win64.exe"      # the exe inside the zip, and the name the player folder keeps
-$asset = "Godot_v4.7.2-stable-eawr-25ce7fc62_win64.exe.zip"
-$sha512 = "475aa5c4629f6605b2a480e1dd36957b4ae8b2fd91b190194372ccbc56a707a65844fd6dbb42e9ce11647c69c8d1ef95bbfe9d880c7626d41cc537cd5ddaac0f"
+$asset = "Godot_v4.7.2-stable-eawr-b6a872469_win64.exe.zip"
+$sha512 = "1f14afc0feb42cd9e623647281113113e550ea4ce274c8a221eb209a2285dacbf8e92b6650d4d4ecfaa124a324ac33abf746c39b49fad386a80fb552a75b173f"
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 function Get-PinnedAsset([string]$asset, [string]$sha512, [string]$name) {
@@ -28,6 +28,6 @@ function Get-PinnedAsset([string]$asset, [string]$sha512, [string]$name) {
 }
 $gui = Get-PinnedAsset $asset $sha512 $name
 if ($Console) {
-    $null = Get-PinnedAsset "Godot_v4.7.2-stable-eawr-25ce7fc62_win64_console.exe.zip" "023022b31e6fd287f377d735a993c3f6be07b9324ceaad9ac31d932b6e6edeb3a9e7753fc3ca3c64240e906cbccb2ee7cd0f407027a54a90f4bb9fee003423f0" "Godot_v4.7.2-stable_win64_console.exe"
+    $null = Get-PinnedAsset "Godot_v4.7.2-stable-eawr-b6a872469_win64_console.exe.zip" "7e4c761a1d2f1c9d66d8c230c0caa7f3b0010681178a7bacf82ee6ab8a88fca3fd4453ba4090572da30d4e0fe4e0f2ea2a7981cc931628611d0a8899c8a2d59f" "Godot_v4.7.2-stable_win64_console.exe"
 }
 $gui

@@ -241,7 +241,7 @@ core::Result<void> register_planet_usability_method(auth::ScriptScheduler& scrip
 core::Result<void> register_planet_corruption_method(auth::ScriptScheduler& scripts) {
     return scripts.register_method(handle_game_object, "Is_Corrupted", [](auth::BindingContext& context, const auth::ValueList& args)
         -> core::Result<auth::ValueList> {
-        // WGA-450/GA-06: the planet's committed corruption; the native owner validates the receiver.
+        // WGA-451/GA-06: the planet's committed corruption; the native owner validates the receiver.
         if (args.empty() || !detail::as_handle(args[0], handle_game_object))
             return detail::fail("Is_Corrupted requires a game object");
         const auto answered = context.query_immediate("galactic.planet_corrupted", {args[0]});
@@ -250,6 +250,24 @@ core::Result<void> register_planet_corruption_method(auth::ScriptScheduler& scri
         if (answered.value().size() != 1 || !std::get_if<bool>(&answered.value().front().data))
             return detail::fail("Is_Corrupted native predicate returned an invalid answer");
         return detail::one(answered.value().front());
+    });
+}
+core::Result<void> register_spawn_unit_binding(auth::ScriptScheduler& scripts) {
+    return scripts.register_binding("Spawn_Unit", [](auth::BindingContext& context, const auth::ValueList& args) -> core::Result<auth::ValueList> {
+        // RGC-176: three arguments (extra ones are ignored), each checked in order; a refusal creates nothing and ends the script.
+        if (args.size() < 3) return detail::script_error_exit(context, "Spawn_Unit requires a type, a planet and a player");
+        const auto* type = detail::as_handle(args[0], handle_type);
+        if (!type || !type->id) return detail::script_error_exit(context, "Spawn_Unit: parameter 1 is not an object type");
+        if (!detail::as_handle(args[1], handle_game_object)) return detail::script_error_exit(context, "Spawn_Unit: parameter 2 is not a planet");
+        if (!detail::as_handle(args[2], handle_player)) return detail::script_error_exit(context, "Spawn_Unit: parameter 3 is not a player");
+        auto made = context.apply_immediate("galactic.spawn_unit", {args[2], args[1], args[0]});
+        if (!made) return made;
+        if (made.value().empty()) {
+            // RGC-178: a null creation is a script warning and no table.
+            context.report(auth::codes::script_warning, "Spawn_Unit: type #" + std::to_string(type->id) + " created no object");
+            return detail::none();
+        }
+        return detail::one(auth::Value{std::vector<auth::Value>{made.value().front()}});
     });
 }
 core::Result<void> register_freestore_bindings(auth::ScriptScheduler& scripts, std::shared_ptr<const FreestoreInput> input, bool unqualified_fixture) {
@@ -308,6 +326,7 @@ core::Result<void> register_freestore_bindings(auth::ScriptScheduler& scripts, s
     if (auto registered = register_freestore_object_methods(scripts, input, unqualified_fixture); !registered) return registered;
     if (auto registered = register_planet_usability_method(scripts); !registered) return registered;
     if (auto registered = register_planet_corruption_method(scripts); !registered) return registered;
+    if (auto registered = register_spawn_unit_binding(scripts); !registered) return registered;
     return bind("Move_Object", [](auth::BindingContext& context, const auth::ValueList& args) {
         // WGA-309/313: preflight reads the completed native owner/private pool.
         // Stock callbacks have no post-call moved-state reader; native writes

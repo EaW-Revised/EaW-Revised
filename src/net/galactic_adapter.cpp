@@ -43,6 +43,7 @@ EAWR_GALACTIC_POLICY(ProductionCommand, human_wire);
 EAWR_GALACTIC_POLICY(SellObject, human_wire);
 EAWR_GALACTIC_POLICY(SeatLeave, human_wire); // a seat leaves itself; the session service synthesizes the rest
 EAWR_GALACTIC_POLICY(SeatRejoin, engine_only); // trusted session service only (held-seat rejoin is GCMP-15)
+EAWR_GALACTIC_POLICY(StoryMovieDone, human_wire); // a seat's presentation reports the story's full-screen movie ended (WST-73)
 EAWR_GALACTIC_POLICY(SeatKick, human_wire); // the host alone (checked in authorize)
 EAWR_GALACTIC_POLICY(JoinBattleSide, human_wire);
 EAWR_GALACTIC_POLICY(BattleViewReady, human_wire); // #8449: a human seat reports its own loaded battle view
@@ -359,13 +360,17 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
     tick_commands_.clear();
     tick_refusal_begin_ = refused_.size();
     clock_limiter_.expire(tick);
-    clock_refusals_.clear();
+    pause_refusals_.clear();
+    speed_refusals_.clear();
     bool predicted_pause = game_->battle() ? game_->child_paused()
         : game_->galaxy().clock().pause_depth > (game_->pending_conflict() || game_->battle_summary_hold() ? 1U : 0U);
     for (auto& command : decoded) {
-        const bool pause_request = std::holds_alternative<galactic::PauseGalaxy>(command.payload);
-        const bool resume_request = std::holds_alternative<galactic::ResumeGalaxy>(command.payload);
-        const bool speed_request = std::holds_alternative<galactic::SetSpeed>(command.payload);
+        // #9223: a seat outside the running battle has no say in its clock. The step refuses such an order by name; here it must
+        // not spend a budget, start a debounce or count as the pause a fighter gives in the same tick.
+        const bool outside = game_->outside_battle_clock(command);
+        const bool pause_request = !outside && std::holds_alternative<galactic::PauseGalaxy>(command.payload);
+        const bool resume_request = !outside && std::holds_alternative<galactic::ResumeGalaxy>(command.payload);
+        const bool speed_request = !outside && std::holds_alternative<galactic::SetSpeed>(command.payload);
         const auto live_seats = game_->galaxy().seats();
         const auto issuer = std::find_if(live_seats.begin(), live_seats.end(),
             [&](const auto& row) { return row.seat_id == command.key.seat; });
@@ -382,8 +387,9 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
             std::string text = "Pause repeated too quickly; try again in a second.";
             // Either refusal is reported to the issuing seat, so its in-flight pause or speed request is released at once
             // instead of waiting for an agreed state that will never come (#7973). Presentation only.
-            if (std::find(clock_refusals_.begin(), clock_refusals_.end(), command.key.seat) == clock_refusals_.end())
-                clock_refusals_.push_back(command.key.seat);
+            auto& refusals = speed_limited ? speed_refusals_ : pause_refusals_;
+            if (std::find(refusals.begin(), refusals.end(), command.key.seat) == refusals.end())
+                refusals.push_back(command.key.seat);
             if (speed_limited) {
                 text = "Shared clock limit: speed changes are limited to " + std::to_string(ClockThrottle::speed_changes_per_window)
                     + " per " + std::to_string(ClockThrottle::window_seconds) + " session seconds per seat; the next is allowed in "
@@ -436,6 +442,14 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
         if (auto submitted = game_->submit(command); !submitted) {
             // Installation is the executing sealed tick. An input that outlived its conflict is a shared
             // gameplay refusal, not a failed network session; retain it in the canonical input and report it.
+            // So is a command past a session limit (#12483): one report per tick, however many a flooding seat sent.
+            if (submitted.error().code == galactic::diagnostic_codes::resource_limit) {
+                const auto told = std::any_of(refused_.begin() + static_cast<std::ptrdiff_t>(tick_refusal_begin_), refused_.end(),
+                    [&](const auto& earlier) { return earlier.code == submitted.error().code && earlier.message == submitted.error().message; });
+                if (!told) refused_.push_back(submitted.error());
+                tick_commands_.push_back(std::move(command));
+                continue;
+            }
             if (std::holds_alternative<galactic::BattleChoice>(command.payload)
                 || (options_.child_battle_commands && std::holds_alternative<galactic::TacticalLayerCommand>(command.payload))) {
                 refused_.push_back(submitted.error());

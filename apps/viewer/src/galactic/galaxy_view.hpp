@@ -128,6 +128,8 @@ struct Bounds final {
 struct ShownFleet final {
     ObjectId fleet{};
     PlayerId owner{};
+    std::optional<ObjectId> orbit{}; // none in transit
+    std::uint32_t members{};         // 0 where the map does not know the count (StubFleet::members)
     friend bool operator==(const ShownFleet&, const ShownFleet&) = default;
 };
 

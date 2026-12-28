@@ -66,6 +66,7 @@ void BroadcastLobbySource::announce(const model::LobbyPresence& presence) {
     announced.tcp_port = presence.tcp_port;
     announced.max_players = presence.max_players;
     announced.players = presence.players;
+    announced.filled = presence.filled;
     announced.passworded = presence.passworded;
     announced.locked = presence.locked;
     broadcaster_->set_presence(std::move(announced));
@@ -95,6 +96,7 @@ std::vector<model::LobbyGame> BroadcastLobbySource::games() const {
         game.address = hosted.address;
         game.players = hosted.players;
         game.max_players = hosted.max_players;
+        game.filled = hosted.filled;
         game.passworded = hosted.passworded;
         game.version_matches = hosted.version_matches;
         game.player_names = hosted.player_names;

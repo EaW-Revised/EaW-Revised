@@ -637,7 +637,10 @@ class FinishManifestTests(unittest.TestCase):
     def test_finish_refuses_a_kit_without_the_steam_stand_in(self):
         self.finish_with_updated_changes(stand_in=False)
 
-    def finish_with_updated_changes(self, stand_in):
+    def test_finish_refuses_a_kit_with_a_damaged_helper(self):
+        self.finish_with_updated_changes(stand_in=True, damaged_helper=True)
+
+    def finish_with_updated_changes(self, stand_in, damaged_helper=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             (root / 'repo').mkdir()
@@ -654,6 +657,8 @@ class FinishManifestTests(unittest.TestCase):
                 z.writestr('kit/launcher/a', 'launcher')
                 if stand_in:
                     z.writestr('kit/eawr_steam_start.exe', 'MZ EAWR-STEAM-STANDIN-1')
+                if damaged_helper:
+                    z.writestr('kit/project/common/eawr_shader_helper.exe', 'MZ cut short')
             manifest = kit_manifest.new_manifest(repo.plan(changes_sha256=kit_manifest.sha256_file(changes)))
             kit_manifest.add_host(manifest, {'host': 'h', 'received_from': 'log', 'outputs': [
                 {'name': player.name, 'size': player.stat().st_size, 'sha256': kit_manifest.sha256_file(player)}]})
@@ -665,6 +670,9 @@ class FinishManifestTests(unittest.TestCase):
             (payload / 'tools/release').mkdir(parents=True)
             (payload / 'tools/release/kit-readme.template.md').write_text('@CHANGES@\n', encoding='utf-8')
             (payload / 'tools/release/revised-layer-manifest.json').write_text(json.dumps({'files': {'a': {}}}), encoding='utf-8')
+            reader = 'tools/shader_runtime_package/package.py'
+            (payload / reader).parent.mkdir()
+            (payload / reader).write_bytes((ROOT / reader).read_bytes())
             layer = root / 'layer'
             layer.mkdir()
             reference = root / 'reference'
@@ -692,6 +700,12 @@ class FinishManifestTests(unittest.TestCase):
                      'reference_unlisted': [], 'reference_missing': [], 'pinned_binaries_changed': []}), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 (work / 'pkg.json').write_text(json.dumps({'local_inputs': {'launcher_artifact': 'unused'}}))
+                if damaged_helper:
+                    self.assertEqual(finish_kit.main(), 4, output.getvalue())
+                    self.assertIn('helper program: project/common/eawr_shader_helper.exe is refused: it is cut short or malformed',
+                                  (work / 'finish-report.txt').read_text(encoding='utf-8'))
+                    self.assertFalse((root / 'out/kit.zip').exists())
+                    return
                 if not stand_in:
                     self.assertEqual(finish_kit.main(), 4, output.getvalue())
                     self.assertIn('stand-in: the Steam stand-in eawr_steam_start.exe is missing from the kit',

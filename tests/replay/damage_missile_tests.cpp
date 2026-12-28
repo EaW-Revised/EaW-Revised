@@ -1,4 +1,5 @@
 #include "damage_support.hpp"
+#include "../../src/sim/tactical/combat_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -113,6 +115,60 @@ void test_missile_homing() {
             + std::to_string(steered.shots) + ")");
     expect(flown.hits * 2 < steered.hits, "MS-06: projectiles that do not home miss a turning corvette ("
             + std::to_string(flown.hits) + " hits)");
+}
+
+// WWP-64 (MS-03): a missile steers at its hardpoint, or the target's position, plus the scatter it keeps in the
+// target's frame, and it adds that scatter only when all three of its parts are nonzero.
+void test_missile_offset() {
+    namespace detail = tactical::detail;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    tactical::CombatProfile victim;
+    victim.hardpoints = {{0, at(40, 0), true}};
+    detail::CollectionTrees none;
+    detail::CombatWorld world;
+    world.players = owners;
+    world.relationships = relationships;
+    world.projectile_collection = &none;
+    detail::CombatUnit target;
+    target.id = 2;
+    target.owner = target.team = 2;
+    target.visible_to = 1;
+    target.profile = &victim;
+    target.position = target.previous_position = at(500, 100);
+    // A quarter turn to the left: the target's x axis lies along the world's y, its y along the world's -x.
+    target.transform = math::identity_matrix();
+    target.transform.rows[0] = {Fixed{}, units(-1), Fixed{}, units(500)};
+    target.transform.rows[1] = {units(1), Fixed{}, Fixed{}, units(100)};
+    world.units = {target};
+    tactical::ShotProfile shot;
+    shot.homing = true;
+    shot.turn_rate = units(360);
+    shot.speed = units(1);
+    shot.max_travel = units(1000);
+    const auto check = [&](const std::uint32_t hardpoint, const math::Vec3& offset, const math::Vec3& wanted,
+                           const std::string_view label) {
+        tactical::CombatEvent event;
+        event.target = 2;
+        event.target_hardpoint = hardpoint;
+        event.aim = at(0, -300); // launched away from the target, so the facing comes from the steering
+        const auto missile = detail::launch_projectile(event, shot, 1, false, 1, offset);
+        event.aim = wanted;
+        const auto expected = detail::launch_projectile(event, shot, 1, false, 2, {});
+        expect(missile && expected, "WWP-64: the missiles launch");
+        if (!missile || !expected) return;
+        detail::ProjectileScratch scratch;
+        const auto steered = detail::step_projectile(world, missile.value(), scratch);
+        expect(steered && steered.value().projectile.yaw == expected.value().yaw
+                && steered.value().projectile.pitch == expected.value().pitch, label);
+    };
+    check(tactical::no_hardpoint, at(10, 20, 30), at(480, 110, 30), "WWP-64: the scatter turns with the target");
+    check(0, at(10, 20, 30), at(480, 150, 30), "WWP-64: at a hardpoint the scatter adds to its position");
+    for (const auto& partial : {at(0, 20, 30), at(10, 0, 30), at(10, 20, 0)}) {
+        check(tactical::no_hardpoint, partial, at(500, 100), "WWP-64: a scatter with a zero part is not added");
+        check(0, partial, at(500, 140), "WWP-64: nor at a hardpoint");
+    }
 }
 
 // MS-05: when the target leaves, a missile keeps its facing and never takes another target, even

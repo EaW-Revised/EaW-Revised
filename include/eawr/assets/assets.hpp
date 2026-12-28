@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <span>
 #include <optional>
 #include <string>
@@ -14,6 +16,8 @@
 #include <vector>
 
 namespace eawr::assets {
+
+enum class ChainKind : std::uint8_t; // texture_chain.hpp
 
 struct Source final {
     std::string logical_path;
@@ -24,6 +28,10 @@ struct Source final {
     // Non-zero when the texture carries mip levels generated after loading (assets::extend_mip_chain): the number of levels
     // the file itself holds. A reader of `logical_path` gets those levels only.
     std::uint8_t authored_levels{0};
+    // How those levels were generated; says nothing while authored_levels is 0 and no chain is wanted.
+    ChainKind generated_chain{};
+    // The texture holds the file's levels only, and the missing ones are still to be made that way (assets::want_mip_chain).
+    bool chain_wanted{};
 };
 
 [[nodiscard]] Source source_from(const vfs::AssetRecord& record);
@@ -140,6 +148,9 @@ struct AnimationTrack final {
     Interpolation scale_interpolation{Interpolation::linear};
     Interpolation rotation_interpolation{Interpolation::spherical};
     Interpolation visibility_interpolation{Interpolation::step};
+    // UA-15: the exporter marked this bone as resting in its base pose for the whole clip. Playing the clip on its own
+    // ignores the mark; a clip played as a layer leaves such a bone to the clip below. Version 2 clips only.
+    bool rests_in_base_pose{};
     std::vector<AnimationSample> samples;
 };
 struct Animation final {
@@ -213,12 +224,36 @@ struct MegaTextureEntry final {
     bool flip_y{};
 };
 
+// Where a submod keeps its own interface icons, as a canonical path (docs/submod-patches.md).
+inline constexpr std::string_view icon_folder = "data/eawr/icons/";
+
+struct LooseIcon final {
+    std::string path; // canonical path below icon_folder
+    std::string layer_id;
+    std::uint32_t width{}, height{};
+    bool has_alpha{};
+    vfs::AssetRecord record{}; // The selected copy can be hidden by an unreadable file at the same path.
+
+    [[nodiscard]] core::Result<Texture> load(const vfs::Vfs& filesystem) const;
+};
+
+// The submods' own icons by name: a name replaces the icon of the sheet, a new name adds one.
+struct LooseIcons final {
+    std::map<std::string, LooseIcon, std::less<>> by_name;
+    std::vector<std::string> notes; // files that are skipped or replaced by a stronger submod
+    // Any case, with or without folder and image extension.
+    [[nodiscard]] const LooseIcon* find(std::string_view name) const;
+};
+
 struct MegaTexture final {
     Source source;
     // Extension-free logical path shared by the .mtd and its .dds/.tga page.
     std::string backing_page_stem;
     std::vector<MegaTextureEntry> entries;
+    // The icons that go before this sheet; null for a directory that was not loaded by its path in a mount.
+    std::shared_ptr<const LooseIcons> loose{};
 
+    [[nodiscard]] const LooseIcon* loose_icon(const std::string_view name) const { return loose ? loose->find(name) : nullptr; }
     // ASCII case-insensitive exact name; the final duplicate wins.
     [[nodiscard]] const MegaTextureEntry* find(std::string_view name) const noexcept;
     // Texture sibling tolerance deviation; excludes the authored name. May allocate.
@@ -257,6 +292,7 @@ inline constexpr std::string_view mega_texture_header = "EAWR-ASSET-0011";
 inline constexpr std::string_view mega_texture_entry = "EAWR-ASSET-0012";
 inline constexpr std::string_view mega_texture_page = "EAWR-ASSET-0013";
 inline constexpr std::string_view mega_texture_rectangle = "EAWR-ASSET-0014";
+inline constexpr std::string_view loose_icon = "EAWR-ASSET-0015";
 } // namespace diagnostic_codes
 
 [[nodiscard]] core::Result<Model> load_model(std::span<const std::byte> bytes, Source source);
@@ -272,6 +308,10 @@ inline constexpr std::string_view mega_texture_rectangle = "EAWR-ASSET-0014";
 [[nodiscard]] core::Result<Texture> load_texture(const vfs::Vfs& filesystem, std::string_view logical_path);
 [[nodiscard]] core::Result<MegaTexture> load_mega_texture(
     const vfs::Vfs& filesystem, std::string_view logical_path);
+// Found and decoded once per mount. Display only: these files never enter a match's content agreement.
+[[nodiscard]] std::shared_ptr<const LooseIcons> loose_icons(const vfs::Vfs& filesystem);
+// Loose icons whose size is not the size of the sheet icon they replace.
+[[nodiscard]] std::vector<std::string> loose_icon_size_notes(const MegaTexture& directory);
 // Automatic lookup accepts exactly one sibling page named <stem>.dds or
 // <stem>.tga. If both exist, callers must use the explicit page-path overload.
 // Find an entry in shadowed directories, keeping each directory paired with its own page.

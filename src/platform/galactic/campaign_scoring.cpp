@@ -23,7 +23,7 @@ using Fixed = sim::math::Fixed;
 using Void = core::Result<void>;
 using Values = core::Result<lua::ValueList>;
 
-constexpr std::uint32_t player_handle = 1, type_handle = 2, death_handle = 3, planet_handle = 4, planet_type_handle = 5;
+constexpr std::uint32_t player_handle = 1, type_handle = 2, object_handle = 3, planet_handle = 4, planet_type_handle = 5;
 constexpr std::uint64_t scoring_instance = 1;
 // Bounded events per scheduler service, so a long campaign never meets the per-service
 // instruction quota in one slice.
@@ -51,7 +51,8 @@ struct TypeFacts {
     Fixed score, build, tactical;
     Number power;
 };
-struct DeathFacts { sim::galactic::PlayerId owner{}; sim::galactic::TypeId type{}; };
+// An object of a replayed event: a lost one, or the one a finished build made.
+struct ObjectFacts { sim::galactic::PlayerId owner{}; sim::galactic::TypeId type{}; };
 struct PlanetFacts { sim::galactic::PlanetId planet{}; sim::galactic::PlayerId owner{}; };
 
 bool authored_boolean(const data::EffectiveObject& object, std::string_view tag, bool fallback) {
@@ -108,10 +109,12 @@ struct Host final : ScoringLookups {
     std::map<std::string, std::uint64_t> declared;
     std::map<std::uint64_t, std::string> declared_names;
     ScoringEnvironment environment; // GlobalValue registry and the shared scoring names
-    std::vector<DeathFacts> deaths;
+    std::vector<ObjectFacts> objects;
     std::vector<PlanetFacts> planets;
     std::uint64_t sequence{};
     std::size_t queued{};
+    std::string first_report; // what the script itself reported (L-60), for the owner of the outcome
+    std::uint64_t report_count{};
 
     std::optional<std::uint64_t> object_type(const std::string& upper) const override {
         const auto found = declared.find(upper);
@@ -128,14 +131,20 @@ struct Host final : ScoringLookups {
         return scheduler->submit_event({.key = {tick, lua::first_simulation_producer, 1, sequence++}, .target = scoring_instance,
             .kind = kind, .name = std::move(name), .arguments = std::move(args), .parameter = {}});
     }
-    Void service() {
+    // L-60: a report of the script's own stops the failing handler call or thread and the script stays, as in a battle; any
+    // other code is the host's failure. `call_failed`, when given, tells whether a handler call failed in this service.
+    Void service(bool* call_failed = nullptr) {
         sim::InlineExecutor executor;
         lua::ServiceOptions options; options.host_paced = [](std::uint64_t) { return true; };
         const auto result = scheduler->service(executor, options);
         if (!result) return Void::failure(result.error());
-        if (!result.value().diagnostics.empty()) {
-            const auto& diagnostic = result.value().diagnostics.front();
-            return Void::failure(error(diagnostic.code + ": " + diagnostic.message));
+        for (const auto& diagnostic : result.value().diagnostics) {
+            const auto text = diagnostic.code + ": " + diagnostic.message;
+            if (!is_scoring_script_report(diagnostic.code)) return Void::failure(error(text));
+            if (report_count++ == 0) first_report = text;
+            // thread < 0: a handler call, not a thread of the script. After a warning or a stand-in answer the call goes on.
+            if (call_failed && diagnostic.thread < 0 && diagnostic.code != lua::codes::script_warning
+                && diagnostic.code != lua::codes::unsupported_api) *call_failed = true;
         }
         for (const auto& command : result.value().commands) {
             // The scoring phase's one side effect is the GlobalValue registry, which the environment keeps
@@ -145,7 +154,8 @@ struct Host final : ScoringLookups {
                 return Void::failure(error("unsupported scoring-host side effect: " + command.verb));
             if (auto stored = environment.apply(command); !stored) return Void::failure(stored.error());
         }
-        if (!result.value().removed_instances.empty()) return Void::failure(error("mounted scoring instance stopped"));
+        if (!result.value().removed_instances.empty())
+            return Void::failure(error("the scoring script has ended" + (first_report.empty() ? std::string() : ": " + first_report)));
         return Void::success();
     }
     Void post(std::string name, lua::ValueList args) {
@@ -174,16 +184,11 @@ Void bind_host(Host& host) {
     handles.lookups = state;
     if (host.local_player && host.factions.contains(*host.local_player)) handles.local_player = *host.local_player;
     if (auto bound = host.environment.bind(scheduler, std::move(handles)); !bound) return bound;
-    if (auto bound = bind("StringCompare", [](lua::BindingContext&, const lua::ValueList& args) {
-        if (args.size() != 2) return Values::failure(error("StringCompare expects two strings"));
-        const auto* left = std::get_if<std::string>(&args[0].data);
-        const auto* right = std::get_if<std::string>(&args[1].data);
-        return one(lua::Value{left && right && *left == *right});
-    }); !bound) return bound;
+    if (auto bound = lua::register_string_compare(scheduler); !bound) return bound; // L-58
     const auto method = [&](const std::uint32_t kind, std::string_view name, lua::Binding binding) {
         return scheduler.register_method(kind, name, std::move(binding));
     };
-    for (const auto kind : {player_handle, type_handle, death_handle, planet_handle, planet_type_handle}) {
+    for (const auto kind : {player_handle, type_handle, object_handle, planet_handle, planet_type_handle}) {
         if (auto bound = method(kind, "Is_Valid", [](lua::BindingContext&, const lua::ValueList&) { return one(lua::Value{true}); }); !bound)
             return bound;
     }
@@ -217,11 +222,11 @@ Void bind_host(Host& host) {
         return one(lua::Value::text(found == state->planet_types.end() ? "Unknown" : found->second));
     }); !bound) return bound;
     for (const auto name : {"Get_Owner", "Get_Game_Scoring_Type", "Get_Type"}) {
-        if (auto bound = method(death_handle, name, [state, name](lua::BindingContext&, const lua::ValueList& args) {
+        if (auto bound = method(object_handle, name, [state, name](lua::BindingContext&, const lua::ValueList& args) {
             const auto index = id(args);
-            if (index == 0 || index > state->deaths.size()) return Values::failure(error("invalid scoring death handle"));
-            const auto& death = state->deaths[static_cast<std::size_t>(index - 1)];
-            return one(std::string_view(name) == "Get_Owner" ? handle(player_handle, death.owner) : handle(type_handle, death.type));
+            if (index == 0 || index > state->objects.size()) return Values::failure(error("invalid scoring object handle"));
+            const auto& object = state->objects[static_cast<std::size_t>(index - 1)];
+            return one(std::string_view(name) == "Get_Owner" ? handle(player_handle, object.owner) : handle(type_handle, object.type));
         }); !bound) return bound;
     }
     for (const auto name : {"Get_Owner", "Get_Type"}) {
@@ -239,7 +244,8 @@ Void bind_host(Host& host) {
 
 core::Result<std::optional<CampaignScoringOutcome>> evaluate_campaign_scoring(
     const CampaignScoringSource& source, const sim::galactic::CampaignScoreLedger& ledger,
-    const std::span<const CampaignScoringPlayer> players, const sim::galactic::PlayerId local) {
+    const std::span<const CampaignScoringPlayer> players, const sim::galactic::PlayerId local, const std::uint64_t seed,
+    const std::set<sim::galactic::TypeId>& built_without_object) {
     using Result = core::Result<std::optional<CampaignScoringOutcome>>;
     using Absent = std::optional<CampaignScoringOutcome>;
     if (!source.files || !source.catalog || !source.types)
@@ -271,7 +277,8 @@ core::Result<std::optional<CampaignScoringOutcome>> evaluate_campaign_scoring(
         "function EAWR_Query_Result(player, control)\n"
         "  EAWR_Result_Value = Get_Game_Stat_For_Control_ID(player, control, false)\nend\n";
     if (auto added = manifest.add("eawr/campaign_scoring_adapter.lua", adapter); !added) return Result::failure(added.error());
-    auto created = lua::ScriptScheduler::create({.script_directories = lua::scoring_script_directories()}, std::move(manifest));
+    auto created = lua::ScriptScheduler::create(
+        {.seed = scoring_stream_seed(seed), .script_directories = lua::scoring_script_directories()}, std::move(manifest));
     if (!created) return Result::failure(created.error());
 
     Host host;
@@ -306,17 +313,24 @@ core::Result<std::optional<CampaignScoringOutcome>> evaluate_campaign_scoring(
 
     // WGP-99/98/101/102: replay the counters through the authored galactic event handlers.
     // The neutral player (id zero) stands in for the missing-id sentinel (WGP-104).
+    // WGEP-132, WGP-104: a finished build passes the object it made, and its type only when it made none. The ledger counts
+    // builds by the planet's owner (WGP-99), so that player is also the object's owner here.
     for (const auto& [key, count] : ledger.builds) {
         host.planets.push_back({key.planet, key.owner});
         const auto planet = handle(planet_handle, host.planets.size());
+        auto built = handle(type_handle, key.type);
+        if (!built_without_object.contains(key.type)) {
+            host.objects.push_back({key.owner, key.type});
+            built = handle(object_handle, host.objects.size());
+        }
         for (std::uint64_t i = 0; i < count; ++i) {
-            if (auto posted = host.post("Galactic_Production_End_Event", {planet, handle(type_handle, key.type)}); !posted)
+            if (auto posted = host.post("Galactic_Production_End_Event", {planet, built}); !posted)
                 return Result::failure(posted.error());
         }
     }
     for (const auto& [key, count] : ledger.deaths) {
-        host.deaths.push_back({key.owner, key.type});
-        const auto victim = handle(death_handle, host.deaths.size());
+        host.objects.push_back({key.owner, key.type});
+        const auto victim = handle(object_handle, host.objects.size());
         for (std::uint64_t i = 0; i < count; ++i) {
             if (auto posted = host.post("Galactic_Unit_Destroyed_Event", {victim, handle(player_handle, key.killer)}); !posted)
                 return Result::failure(posted.error());
@@ -336,34 +350,38 @@ core::Result<std::optional<CampaignScoringOutcome>> evaluate_campaign_scoring(
     }
     if (auto flushed = host.flush(); !flushed) return Result::failure(flushed.error());
 
-    const auto query = [&](std::string_view control) -> core::Result<lua::Value> {
-        using Out = core::Result<lua::Value>;
+    // A control the script gives nothing for, or whose own call fails, has no value: never the previous control's.
+    const auto query = [&](std::string_view control) -> core::Result<std::optional<lua::Value>> {
+        using Out = core::Result<std::optional<lua::Value>>;
         if (auto posted = host.event(host.scheduler->completed_tick() + 1U, "EAWR_Query_Result",
             {handle(player_handle, local), lua::Value::text(std::string(control))}); !posted) return Out::failure(posted.error());
-        if (auto serviced = host.service(); !serviced) return Out::failure(serviced.error());
-        const auto value = host.scheduler->read_global(scoring_instance, "EAWR_Result_Value");
-        if (!value) return Out::failure(value.error());
-        if (!value.value()) return Out::failure(error("mounted scoring query returned no value"));
-        return Out::success(*value.value());
+        bool failed = false;
+        if (auto serviced = host.service(&failed); !serviced) return Out::failure(serviced.error());
+        if (failed) return Out::success(std::nullopt);
+        return host.scheduler->read_global(scoring_instance, "EAWR_Result_Value");
     };
     // WGP-97: a string title is a key; an absent or non-numeric efficiency stays absent.
     const auto efficiency = [&](std::string_view control) -> core::Result<std::optional<double>> {
         auto value = query(control);
         if (!value) return core::Result<std::optional<double>>::failure(value.error());
-        if (const auto* numeric_value = std::get_if<Number>(&value.value().data))
+        if (const auto* numeric_value = value.value() ? std::get_if<Number>(&value.value()->data) : nullptr)
             return core::Result<std::optional<double>>::success(std::bit_cast<double>(numeric_value->repr));
         return core::Result<std::optional<double>>::success(std::nullopt);
     };
     CampaignScoringOutcome outcome;
-    const std::array controls{"IDC_MILITARY_EFFICIENCY_STATIC", "IDC_CONQUEST_EFFICIENCY_STATIC", "IDC_KILL_EFFICIENCY_STATIC"};
-    for (std::size_t index = 0; index < controls.size(); ++index) {
-        auto value = efficiency(controls[index]);
+    for (std::size_t index = 0; index < outcome.efficiencies.size(); ++index) {
+        auto value = efficiency(campaign_scoring_controls[index]);
         if (!value) return Result::failure(value.error());
         outcome.efficiencies[index] = value.value();
     }
-    auto title = query("IDC_TITLE_STATIC");
+    auto title = query(campaign_scoring_controls.back());
     if (!title) return Result::failure(title.error());
-    if (const auto* text = std::get_if<std::string>(&title.value().data)) outcome.title_key = *text;
+    if (const auto* text = title.value() ? std::get_if<std::string>(&title.value()->data) : nullptr) outcome.title_key = *text;
+    const bool answered = !outcome.title_key.empty()
+        || std::any_of(outcome.efficiencies.begin(), outcome.efficiencies.end(), [](const auto& value) { return value.has_value(); });
+    if (!answered && host.report_count != 0) return Result::failure(error(host.first_report));
+    outcome.first_report = std::move(host.first_report);
+    outcome.report_count = host.report_count;
     return Result::success(Absent{std::move(outcome)});
 }
 

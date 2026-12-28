@@ -31,7 +31,8 @@ template <class Text>
     return shown == key ? std::string{} : shown;
 }
 // The vigilance pairs of the abilities the remake captures a generic hero for (an auto-captured generic hero): the acting owner is told
-// it failed, the other side that it was prevented. The sabotage pair is not here: the remake's sabotage has no capture branch.
+// it failed, the other side that it was prevented. The two sabotage keys follow the naming of the other pairs and are unverified until
+// the stock text test (galactic_ability_advisor) has run on game data; a key the text lacks queues no line.
 [[nodiscard]] inline std::string_view vigilance_key(const sim::galactic::AbilityKind ability, const bool prevented) noexcept {
     using sim::galactic::AbilityKind;
     switch (ability) {
@@ -39,6 +40,8 @@ template <class Text>
         return prevented ? "TEXT_SLICE_PREVENTED_VIGILANCE" : "TEXT_SLICE_FAILURE_VIGILANCE";
     case AbilityKind::credit_siphon:
         return prevented ? "TEXT_SIPHON_PREVENTED_VIGILANCE" : "TEXT_SIPHON_FAILURE_VIGILANCE";
+    case AbilityKind::structure_sabotage:
+        return prevented ? "TEXT_SABOTAGE_PREVENTED_VIGILANCE" : "TEXT_SABOTAGE_FAILURE_VIGILANCE";
     case AbilityKind::hero_neutralization:
         return prevented ? "TEXT_NEUTRALIZE_HERO_PREVENTED_VIGILANCE" : "TEXT_NEUTRALIZE_HERO_FAILURE_VIGILANCE";
     default: return {};

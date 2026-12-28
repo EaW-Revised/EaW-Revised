@@ -25,6 +25,25 @@ public:
         dynamic_owners_ = owners;
     }
 
+    // A layer whose latest picture could not be decoded is dark. It is drawn again, for a kept picture has no other frame
+    // to put it right: at once, then every half second, so a driver that keeps refusing does not cost a redraw of the
+    // chain on every frame. Once per visible frame with a monotonic millisecond clock. A bypassed layer shows nothing and
+    // waits until it is drawn.
+    void observe_undecoded(const std::array<bool, 4>& undecoded, const std::array<bool, 4>& bypassed,
+                           const std::uint64_t now_ms) noexcept {
+        for (std::size_t layer = 1; layer < undecoded.size(); ++layer) {
+            if (!undecoded[layer] || bypassed[layer]) {
+                undecoded_[layer] = false;
+                continue;
+            }
+            if (undecoded_[layer] && now_ms < retry_ms_[layer]) continue;
+            undecoded_[layer] = true;
+            retry_ms_[layer] = now_ms + undecoded_pause_ms;
+            invalidate(layer);
+        }
+    }
+    static constexpr std::uint64_t undecoded_pause_ms = 500;
+
     // Called once just before a rendered frame. Hidden owners retain pending
     // work; returning to the galaxy refreshes every cached texture before use.
     // A bypassed layer holds nothing and its successor reads its predecessor's picture directly (#10790): it is
@@ -62,6 +81,8 @@ private:
     std::array<bool, 4> valid_{};
     std::array<std::uint64_t, 4> requests_{};
     std::array<bool, 4> dynamic_owners_{};
+    std::array<bool, 4> undecoded_{};
+    std::array<std::uint64_t, 4> retry_ms_{};
 };
 
 } // namespace eawr::viewer::galactic

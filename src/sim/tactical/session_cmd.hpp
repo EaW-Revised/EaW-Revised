@@ -1,5 +1,7 @@
 #pragma once
 
+#include "eawr/sim/tactical/damage.hpp"
+
 #include "session_tick.hpp"
 
 #include <algorithm>
@@ -124,6 +126,13 @@ struct Tick::PlanLanes final {
         : phase(owner), paths(owner.impl_->motion.avoidance ? owner.impl_->motion.avoidance->search_budget : 0) {}
 
     Tick& phase;
+    // OR-28: what the slot search of an approach reads beside its nominal slot, and where the unit goes without one.
+    struct ApproachRing {
+        math::Vec3 centre{};   // the aimed point's predicted position, the centre of the rings
+        math::Vec3 target{};   // the aimed point now
+        math::Vec3 fallback{}; // the place the unit already had around the target, the target itself on the first mapping
+        math::Vec3 previous{}; // that place as an offset from the target
+    };
     struct PlanJob {
         EntityId unit{};
         math::Vec3 destination{};
@@ -132,7 +141,7 @@ struct Tick::PlanLanes final {
         CommandKey order{};
         std::uint32_t rank{};
         bool landing{};
-        std::optional<math::Vec3> approach_centre{}; // OR-28; absent for ordinary moves and landed searches.
+        std::optional<ApproachRing> approach{}; // OR-28; absent for ordinary moves and landed searches.
     };
     std::vector<PlanJob> pending;
     SpacePathService::Lanes<4> paths;
@@ -158,7 +167,8 @@ struct Tick::PlanLanes final {
     core::Result<void> prepare_paths();
     core::Result<void> prepare_commands();
     core::Result<void> finish();
-    core::Result<void> scripted_damage(const PlayerCommand& command, const DamagePayload* damage, const EntityId unit_id, const DurabilityProfile* profile);
+    core::Result<void> scripted_damage(const PlayerCommand& command, const DamagePayload* damage, const EntityId unit_id,
+        const DurabilityProfile* profile, const Hit* projectile = nullptr, DamageKind kind = DamageKind::unspecified);
     core::Result<void> scripted_teleport(const ScriptTeleportPayload& teleport, const EntityId unit_id);
     core::Result<void> scripted_teleport_position(const ScriptTeleportPositionPayload& teleport, const EntityId unit_id);
     core::Result<void> scripted_hyperspace_in(const ScriptHyperspaceInPayload& hyperspace, const EntityId unit_id);

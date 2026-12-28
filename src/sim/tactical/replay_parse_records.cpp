@@ -177,6 +177,11 @@ core::Result<void> parse_commands(
                 || (set == 0 && speed != 0) || speed < 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-max-speed-override payload" + at, logical_path);
             command.payload = ScriptMaxSpeedOverridePayload{set != 0, math::Fixed::from_raw(speed)};
+        } else if (opcode == detail::opcode_script_enable_behavior) {
+            std::uint32_t word{}, reserved{};
+            if (!reader.read_u32(word) || !reader.read_u32(reserved) || (word & 0xffU) != script_behavior_reveal || word > 511U || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-enable-behavior payload" + at, logical_path);
+            command.payload = ScriptEnableBehaviorPayload{word & 0xffU, word > 255U};
         } else if (opcode == detail::opcode_script_capture_disable) {
             std::uint32_t disable{}, reserved{};
             if (!reader.read_u32(disable) || !reader.read_u32(reserved) || disable > 1 || reserved != 0)
@@ -271,9 +276,10 @@ core::Result<void> parse_commands(
             command.payload = ScriptCancelHyperspacePayload{};
         } else if (opcode == detail::opcode_script_story) {
             std::uint32_t word{}, player{};
-            if (!reader.read_u32(word) || !reader.read_u32(player) || (word & ~0x1FFU) != 0)
+            if (!reader.read_u32(word) || !reader.read_u32(player) || (word & ~0x3FFU) != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-story payload" + at, logical_path);
             ScriptStoryPayload story{static_cast<StoryCommand>(word & 0xFFU), player, (word & 0x100U) != 0, 0, {}};
+            story.placed = (word & 0x200U) != 0;
             if (story.action == StoryCommand::ability_lock) {
                 std::uint32_t size{};
                 if (!reader.read_u64(story.type) || !reader.read_u32(size) || size == 0 || size > 256)
@@ -282,6 +288,8 @@ core::Result<void> parse_commands(
                 if (!reader.read_bytes(name))
                     return fail<Parsed>(diagnostic_codes::invalid_command, "truncated script-story lock payload" + at, logical_path);
                 story.ability.assign(name.begin(), name.end());
+            } else if (story.action == StoryCommand::change_owner && (!reader.read_u64(story.type) || !reader.read_u32(story.count))) {
+                return fail<Parsed>(diagnostic_codes::invalid_command, "truncated script-story owner payload" + at, logical_path);
             }
             command.payload = std::move(story);
         } else if (opcode == detail::opcode_script_recharge) {
@@ -505,6 +513,11 @@ core::Result<void> parse_commands(
             std::int64_t amount{};
             if (!reader.read_i64(amount)) return fail<Parsed>(diagnostic_codes::malformed, "truncated reservation debit" + at, logical_path);
             command.payload = AiReservationDebitPayload{math::Fixed::from_raw(amount)};
+        } else if (opcode == detail::opcode_script_force_weather) {
+            std::uint32_t first{}, second{};
+            if (!reader.read_u32(first) || !reader.read_u32(second) || first != 0 || second != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-force-weather payload" + at, logical_path);
+            command.payload = ScriptForceWeatherPayload{};
         } else if (opcode == detail::opcode_script_debit) {
             std::int64_t amount{};
             if (!reader.read_i64(amount)) return fail<Parsed>(diagnostic_codes::malformed, "truncated script debit" + at, logical_path);
@@ -540,7 +553,7 @@ core::Result<void> parse_commands(
                 reinforce.facing_yaw = math::Fixed::from_raw(yaw);
             }
             command.payload = reinforce;
-        } else if (opcode == 4) {
+        } else if (opcode == detail::opcode_damage) {
             DamagePayload damage;
             std::int64_t amount{};
             std::uint32_t damage_reserved{};
@@ -655,6 +668,14 @@ core::Result<void> parse_object_turns(
     return core::Result<void>::success();
 }
 
+// The header extension sized the table; validate_replay checks the order, the ticks and the layers.
+core::Result<void> parse_searched_ticks(Reader& reader, const std::string_view logical_path, TacticalReplay& replay) {
+    for (auto& entry : replay.searched_ticks)
+        if (!reader.read_u64(entry.tick) || !reader.read_u32(entry.layers))
+            return fail<void>(diagnostic_codes::malformed, "truncated searched-ticks table", logical_path);
+    return core::Result<void>::success();
+}
+
 } // namespace eawr::sim::tactical::replay_parse_detail
 
 namespace eawr::sim::tactical {
@@ -682,7 +703,7 @@ core::Result<PlayerCommand> decode_command_body(const std::span<const std::uint8
     if (std::holds_alternative<GiftPayload>(command.payload) && !setup.controllers)
         return fail<PlayerCommand>(diagnostic_codes::invalid_command, "gift requires a controller policy", {});
     if (auto shape = detail::validate_command_shape(command, setup.players, "command body", {},
-            setup.domain == BattleDomain::land, setup.story.has_value(), setup.controllers.has_value()); !shape)
+            setup.domain == BattleDomain::land, setup.controllers.has_value()); !shape)
         return core::Result<PlayerCommand>::failure(shape.error());
     if (command.origin != CommandOrigin::ordinary || std::holds_alternative<GiftPayload>(command.payload) || command.debug) {
         if (auto valid = validate_command_provenance(command, setup); !valid)
@@ -695,7 +716,7 @@ core::Result<PlayerCommand> decode_command_body(const std::span<const std::uint8
 }
 core::Result<std::vector<std::uint8_t>> encode_command_body(const PlayerCommand& command, const TacticalSetup& setup) {
     if (auto shape = detail::validate_command_shape(command, setup.players, "command body", {},
-            setup.domain == BattleDomain::land, setup.story.has_value(), setup.controllers.has_value()); !shape)
+            setup.domain == BattleDomain::land, setup.controllers.has_value()); !shape)
         return core::Result<std::vector<std::uint8_t>>::failure(shape.error());
     if (auto provenance = validate_command_provenance(command, setup); !provenance)
         return core::Result<std::vector<std::uint8_t>>::failure(provenance.error());

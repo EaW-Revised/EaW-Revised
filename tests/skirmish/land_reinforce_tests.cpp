@@ -6,6 +6,7 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/live/land_transport.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
+#include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/fog_cells.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/skirmish/land_fog.hpp"
@@ -195,6 +196,11 @@ Run run(const Scene& scene, const std::vector<Reinforce>& script, const std::uin
             if (event.kind == EventKind::reinforcement_unloaded && result.landed == 0) {
                 result.unloaded_frame = event.tick; result.landed = event.unit;
                 result.objects_after_landing = session.units().size();
+                // LC-31: a landed body counts as moved, so it may turn to a target it finds.
+                bool walked = false;
+                for (const auto& member : session.land_movement()->members())
+                    if (session.land_movement()->squads()[member.squad].object == event.unit) walked = member.progress > 0;
+                expect(walked, "a body that came off a transport has moved");
             }
         }
         const auto completed = tick + 1;
@@ -212,6 +218,8 @@ Run run(const Scene& scene, const std::vector<Reinforce>& script, const std::uin
                 || (completed == 150 && !session.land_landings().empty());
             expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == saved,
                 "a land checkpoint before, inside and after a landing restores byte for byte");
+            expect(resumed.session.land_movement()->checkpoint() == session.land_movement()->checkpoint(),
+                "start and landed companies sharing a member type retain their own grids");
             session = std::move(resumed.session);
         }
     }
@@ -575,7 +583,7 @@ void console_company_contracts() {
     const auto root = world.next_entity_id();
     const auto before = world.units().size();
     must(world.submit(first));
-    must(world.submit(spawn(0, 11, 450))); // same slots
+    must(world.submit(spawn(0, 11, 450))); // same slots: RCC-031a moves it to free ground
     must(world.submit(spawn(0, 12, 550)));
     must(world.submit(spawn(0, 13, 650))); // both companies already count
     const auto queued = checkpoint_bytes(world);
@@ -588,11 +596,11 @@ void console_company_contracts() {
         expect(event.sequence == 10 + reasons.size() && event.player == 1, "spawn result retains issuer and order");
         reasons.push_back(event.reason);
     }
-    expect(reasons == std::vector<RejectReason>{RejectReason::none, RejectReason::invalid_position, RejectReason::none,
+    expect(reasons == std::vector<RejectReason>{RejectReason::none, RejectReason::none, RejectReason::no_population_room,
         RejectReason::no_population_room}, "same-tick placement and population see earlier creations");
     const auto log = world.debug_use_records(0);
-    expect(log.size() == 4 && log[0].verb == "spawn" && log[0].accepted && !log[1].accepted
-        && log[2].accepted && !log[3].accepted, "spawn debug results follow individual order events");
+    expect(log.size() == 4 && log[0].verb == "spawn" && log[0].accepted && log[1].accepted
+        && !log[2].accepted && !log[3].accepted, "spawn debug results follow individual order events");
     const auto& state = checkpoint_detail::Access::state_for_testing(world);
     expect(world.units().size() == before + 12 && world.next_entity_id() == root + 12 && state.land->landed.size() == 12
         && state.shares.size() == 8 && world.land_reinforcement_room(1) == 4 && world.land_reinforcement_room(2) == 0
@@ -602,13 +610,24 @@ void console_company_contracts() {
         if (id < root) continue;
         const auto offset = (id - root) % 6;
         const bool wrapper = offset == 0 || offset == 5;
-        const auto reference = console_spawn_reference(id < root + 6 ? 10 : 12);
+        const auto reference = console_spawn_reference(id < root + 6 ? 10 : 11);
         expect(instance.owner == 2 && instance.type_id == (wrapper ? company_type : member_type)
             && instance.script_identity == reference + (offset == 0 ? 4 : offset == 5 ? 5 : offset - 1)
             && state.land->bindings.contains(id) && state.land->requests.contains(id) == wrapper
             && state.land->combat_state.targets.contains(id) == wrapper && state.shares.contains(id) != wrapper,
             "members and wrappers have distinct script references, path rows and shares");
     }
+    // The second company found free ground near the point: no body of it stands inside a body of the first.
+    const auto radius = scene.content.land.companies.front().members.front().locomotion.radius;
+    const auto apart = take(sim::math::add(radius, radius));
+    for (const auto first_member : {root + 1, root + 2, root + 3, root + 4})
+        for (const auto second_member : {root + 7, root + 8, root + 9, root + 10}) {
+            const auto a = world.unit_state(first_member), b = world.unit_state(second_member);
+            testing::require(a && b, "both companies have their members");
+            const auto distance = take(sim::math::length(sim::math::Vec2{take(sim::math::subtract(a->position.x, b->position.x)),
+                take(sim::math::subtract(a->position.y, b->position.y))}));
+            expect(distance >= apart, "an occupied point gives the nearest free spot, not an overlap");
+        }
     const auto saved = checkpoint_bytes(world);
     auto restored = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(scene.content), serial));
     expect(checkpoint_bytes(restored.session) == saved, "live spawn checkpoint round trips byte for byte");
@@ -666,13 +685,135 @@ void console_company_contracts() {
     bad = scene;
     bad.content.land.companies.front().company.members.back().kind = units::LandObjectKind::structure;
     refuses(bad);
-    bad = scene;
-    bad.content.fog = take(skirmish::land_fog_rules(field.terrain->width(), field.terrain->height(),
-        field.terrain->spacing(), field.terrain->spacing(), whole(6)));
-    SensorProfile sensor;
-    sensor.type_id = member_type; sensor.reveal_range = whole(50);
-    bad.content.sensors.push_back(sensor);
-    refuses(bad);
+
+    // Owner 12-22: neither the typist nor the new owner has to see the point (the original's spawn has no fog test).
+    for (const PlayerId owner : {1U, 2U}) {
+        auto fogged = scene;
+        fogged.content.fog = take(skirmish::land_fog_rules(field.terrain->width(), field.terrain->height(),
+            field.terrain->spacing(), field.terrain->spacing(), whole(6)));
+        SensorProfile sensor;
+        sensor.type_id = member_type; sensor.reveal_range = whole(50);
+        fogged.content.sensors.push_back(sensor);
+        auto game = take(TacticalSession::create(fogged.setup, fogged.content));
+        const auto id = game.next_entity_id();
+        must(game.submit(spawn(0, 1, 450, owner)));
+        take(game.step(serial));
+        const auto created = game.unit_state(id);
+        expect(created && created->owner == owner, "a console company spawns under fog for either player");
+    }
+
+    // Owner 12-22, Naboo: nothing near the point is free (there an AT-AT, here a blocked patch 480 wide). The original's
+    // creation search reaches 2500 (PL-03, SSU-13), far past the 132 of a move destination's search (LP-21).
+    {
+        auto picture = std::vector<std::string>(80, std::string(48, '.'));
+        for (std::size_t row = 49; row < 73; ++row) picture[row].replace(10, 24, std::string(24, '#'));
+        const auto walled = make_field(picture);
+        auto wide = make_two_group_scene(walled.terrain, false);
+        wide.setup.debug_permitted = true;
+        wide.content.land.reinforcement.base_capacity = 4;
+        wide.content.land.reinforcement.use_points = false;
+        auto game = take(TacticalSession::create(wide.setup, wide.content));
+        const auto id = game.next_entity_id();
+        auto order = spawn(0, 1, 440);
+        std::get<ScriptCreateObjectPayload>(order.payload).position.y = whole(1220);
+        must(game.submit(order));
+        take(game.step(serial));
+        const auto created = game.unit_state(id + 1);
+        expect(created && created->owner == 2, "a console company finds free ground beyond a wide blocked patch");
+        if (created) {
+            const auto column = land_cell_of(created->position.x, whole(20), walled.columns);
+            const auto row = land_cell_of(created->position.y, whole(20), walled.rows);
+            expect(column && row && walled.occupancy.admits(*column, *row, walker), "it stands on open ground");
+        }
+    }
+
+    // The original's free-spot test (RCC-031a), with one wide body whose authored hard extents differ from its scaled model.
+    {
+        const auto lone = [](const std::vector<std::string>& picture, const std::string& movement) {
+            auto input = make_two_group_scene(make_field(picture).terrain, false);
+            input.setup.debug_permitted = true;
+            input.content.land.reinforcement.base_capacity = 4;
+            input.content.land.reinforcement.use_points = false;
+            auto& binding = input.content.land.companies.front();
+            binding.company.members.resize(1); binding.members.resize(1);
+            binding.company.max_squad_size = 1;
+            binding.company.members.front().movement_class = movement;
+            auto& body = binding.members.front();
+            body.type = 15; // no starting unit shares it
+            body.hard_x = body.hard_y = whole(28);
+            body.locomotion.radius = whole(35);
+            body.model_half = {whole(20), whole(30)};
+            body.world_half = {whole(35), Fixed::from_ratio(105, 2).value()}; // Scale_Factor 1.75
+            return input;
+        };
+        const auto place = [&](const Scene& input, const std::int64_t x, const std::int64_t y, const std::size_t count) {
+            auto game = take(TacticalSession::create(input.setup, input.content));
+            const auto id = game.next_entity_id();
+            for (std::size_t i = 0; i < count; ++i) {
+                auto order = spawn(0, i + 1, x);
+                std::get<ScriptCreateObjectPayload>(order.payload).position.y = whole(y);
+                must(game.submit(order));
+            }
+            take(game.step(serial));
+            std::vector<sim::math::Vec3> positions;
+            for (std::size_t i = 0; i < count; ++i)
+                if (const auto state = game.unit_state(id + i * 2 + 1)) positions.push_back(state->position);
+            return positions;
+        };
+        const auto open = std::vector<std::string>(80, std::string(48, '.'));
+        // Facing 0. The first body blocks +/-(52.5, 35): its box after the model's quarter turn. The second is tried with
+        // +/-(20, 30), so it needs 72.5 along x or 65 along y. Rings are 1.2 * 60 = 72 apart: of the first ring's bearings
+        // from -45 degrees on, 67.5 is the first that reaches 65.
+        const auto pair = place(lone(open, "walker"), 450, 1210, 2);
+        testing::require(pair.size() == 2, "both wide bodies are placed");
+        expect(pair[0].x == whole(450) && pair[0].y == whole(1210), "the first body stands on the point");
+        const auto turn = sim::math::sin_cos_turn(Fixed::from_ratio(3, 16).value());
+        const auto step = land_creation_rings(whole(20), whole(30), {}).step;
+        const auto close = [](const Fixed a, const Fixed b) { const auto d = a.raw() - b.raw(); return d > -Fixed::scale / 100 && d < Fixed::scale / 100; };
+        expect(close(step, whole(72)), "the ring step is 1.2 times the larger side of the unscaled model box");
+        expect(close(pair[1].x, take(sim::math::add(whole(450), take(sim::math::multiply(step, turn.cosine)))))
+            && close(pair[1].y, take(sim::math::add(whole(1210), take(sim::math::multiply(step, turn.sine))))),
+            "the second stands on the first ring, at the first bearing whose box is free");
+
+        // A model box that is not centred on its body (PL-02): an AT-AT's, 40 long ahead of its position and 21 behind,
+        // 16 wide, at Scale_Factor 1.75. The original (stock Naboo, 2026-12-23) set three on one open point: the first on
+        // it, the second at the first bearing, the third at the seventh, with the facing toward the map origin.
+        for (const auto& row : {std::pair{std::int64_t{-135}, std::int64_t{6}}, std::pair{std::int64_t{0}, std::int64_t{5}}}) {
+            const auto yaw = row.first;
+            auto input = lone(open, "walker");
+            input.content.economy.players.back().reinforcement_yaw = whole(yaw); // the owner of the spawned bodies
+            input.content.land.companies.front().company.population_value = 1; // three fit under the cap of 4
+            auto& body = input.content.land.companies.front().members.front();
+            body.model_half = {whole(8), Fixed::from_ratio(61, 2).value()}; body.model_centre = {{}, Fixed::from_ratio(-19, 2).value()};
+            body.world_half = {whole(14), Fixed::from_ratio(427, 8).value()}; body.world_centre = {{}, Fixed::from_ratio(-133, 8).value()};
+            const auto three = place(input, 450, 1210, 3);
+            testing::require(three.size() == 3, "three AT-AT boxes are placed");
+            const auto at = [&](const std::int64_t sixteenth) {
+                const auto turned = sim::math::sin_cos_turn(take(sim::math::add(Fixed::from_ratio(yaw, 360).value(), Fixed::from_ratio(sixteenth - 2, 16).value())));
+                const auto reach = land_creation_rings(body.model_half.x, body.model_half.y, {}).step;
+                return sim::math::Vec2{take(sim::math::add(whole(450), take(sim::math::multiply(reach, turned.cosine)))),
+                    take(sim::math::add(whole(1210), take(sim::math::multiply(reach, turned.sine))))};
+            };
+            const auto first = at(0), last = at(row.second);
+            expect(three[0].x == whole(450) && three[0].y == whole(1210), "the first AT-AT stands on the point");
+            expect(close(three[1].x, first.x) && close(three[1].y, first.y), "the second AT-AT takes the first bearing");
+            expect(close(three[2].x, last.x) && close(three[2].y, last.y),
+                yaw ? "the third AT-AT takes the bearing the original gives it" : "facing along x, the third AT-AT clears the long front of the first");
+        }
+
+        // Ground: only the cell under the centre counts. One open cell inside a wall takes a body far wider than it.
+        auto hole = open;
+        for (std::size_t row = 49; row < 73; ++row) hole[row].replace(10, 24, std::string(24, '#'));
+        hole[60][22] = '.'; // its centre is (440, 1200)
+        const auto tight = place(lone(hole, "walker"), 440, 1200, 1);
+        expect(tight.size() == 1 && tight[0].x == whole(440) && tight[0].y == whole(1200), "one Clear cell under the centre is enough");
+        // It must be Clear: a cell only the body's own movement class may enter is not.
+        auto rough = open;
+        for (std::size_t row = 58; row < 63; ++row) rough[row].replace(20, 5, "iiiii");
+        const auto moved = place(lone(rough, "infantry"), 440, 1200, 1);
+        testing::require(moved.size() == 1, "a body on rough ground is placed beside it");
+        expect(moved[0].x != whole(440) || moved[0].y != whole(1200), "ground that is not Clear is not free for a new object");
+    }
 
     // #10887: one formerly refused hero company with two squads. Its real
     // purchase is the only one that counts, even when both orders share a tick.
@@ -918,9 +1059,17 @@ void bind_output_policy(TacticalSession& session) {
     setup.campaign.emplace();
     setup.campaign->players = state.economy.players;
     for (auto& account : setup.campaign->players) account.credit_cap = account.credits;
-    setup.controllers = BattleControllerPolicy{
-        {{{1}, 1, sim::SeatKind::human, true}, {{2}, 1, sim::SeatKind::human, true}, {{3}, 2, sim::SeatKind::ai, true}},
-        {{1, FactionController::humans}, {2, FactionController::ai}}};
+    // Keep seat 1 on the purchaser. In the AI case the two human seats
+    // required by the policy belong to the opposing faction.
+    if (state.economy.players.front().ai) {
+        setup.controllers = BattleControllerPolicy{
+            {{{1}, 1, sim::SeatKind::ai, true}, {{2}, 2, sim::SeatKind::human, true}, {{3}, 2, sim::SeatKind::human, true}},
+            {{1, FactionController::ai}, {2, FactionController::humans}}};
+    } else {
+        setup.controllers = BattleControllerPolicy{
+            {{{1}, 1, sim::SeatKind::human, true}, {{2}, 1, sim::SeatKind::human, true}, {{3}, 2, sim::SeatKind::ai, true}},
+            {{1, FactionController::humans}, {2, FactionController::ai}}};
+    }
     must(split_initial_controllers(setup, state.economy));
     must(validate_setup(setup));
     state.setup = std::move(setup);
@@ -971,8 +1120,9 @@ void check_decision_control(TacticalSession& session, const std::vector<sim::Ent
                 == (finalized ? RejectReason::none : RejectReason::unit_not_controlled),
             "LR5-17: the issuing seat gains authority only at completion");
         order.issuing_seat = {2};
+        order.key.player_id = setup.controllers->seats[1].player;
         expect(session_detail::controller_admission(setup, order, *unit) == RejectReason::unit_not_controlled,
-            "LR5-17: the other active seat of the same player cannot control either survivor");
+            "LR5-17: the other active seat cannot control either survivor");
     }
 }
 
@@ -1080,17 +1230,28 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
                 && std::equal(deployed.begin(), deployed.end(), row.deployed.begin())
                 && pending_locked(session, row.deployed) && state.shares.empty(),
             "LR5-14: earlier group IDs stay locked alongside each new group");
-        const auto preview = take(land_company_placement_slots(binding, {row.position.x, row.position.y}, row.yaw));
-        testing::require(preview.size() == order.size(), "LC-80: one preview position per purchased member");
+        const auto spots = take(land_company_placement_slots(binding, {row.position.x, row.position.y}, row.yaw,
+            LandSlotUse::unload));
+        testing::require(spots.size() == order.size(), "LR5-12: one unload position per purchased member");
         const auto root = row.deployed[deployed.size()];
         const auto members = session.land_movement()->members();
         const auto squads = session.land_movement()->squads();
+        // LR5-12: the group faces its squad's bearing from the drop point (the transport's heading without a turn).
+        const auto heading = sim::math::wrap_turn(Fixed::from_raw(take(sim::math::divide(row.yaw, whole(360))).raw()
+            + spots[begin].bearing.raw()));
+        const auto faces = [&](Fixed facing) {
+            const auto error = sim::math::wrap_turn(Fixed::from_raw(facing.raw() - heading.raw())).raw();
+            return error <= Fixed::scale / 100000 && error >= -Fixed::scale / 100000;
+        };
         for (auto i = begin; i < ends[call]; ++i) {
             const auto id = row.deployed[i + call + 1];
             const auto member = std::find_if(members.begin(), members.end(), [id](const auto& m) { return m.object == id; });
             const auto unit = session.unit_state(id);
-            expect(unit && unit->position.x == preview[i].position.x && unit->position.y == preview[i].position.y,
-                "LC-80: each timed unload keeps its source member's whole-company preview position");
+            expect(unit && unit->position.x == spots[i].position.x && unit->position.y == spots[i].position.y,
+                "LR5-12: each timed unload keeps its source member's whole-company unload position");
+            expect(member != members.end() && faces(member->facing) && member->squad < squads.size()
+                    && faces(squads[member->squad].facing),
+                "LR5-12: every member of a group and its squad face the group's bearing");
             expect(unit && unit->type_id == binding.members[i].type && member != members.end()
                     && member->source == binding.company.members[i] && member->squad < squads.size()
                     && squads[member->squad].object == root && squads[member->squad].has_formation == (order[begin] == 'A'),
@@ -1184,6 +1345,15 @@ void deploy_card_unload(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(seen == 2, "the drop reaches two shortened waits");
 }
 
+bool near(const sim::math::Vec3& position, const std::int64_t x, const std::int64_t y) {
+    constexpr std::int64_t tolerance = Fixed::scale / 50;
+    const auto close = [&](const Fixed value, const std::int64_t expected) {
+        const auto difference = value.raw() - expected * Fixed::scale;
+        return (difference < 0 ? -difference : difference) <= tolerance;
+    };
+    return close(position.x, x) && close(position.y, y);
+}
+
 void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     // LR5-12: two launchers and two smaller spotters use the first launcher's footprint.
     // The front launchers' soft circles overlap even with clear hard boxes.
@@ -1271,21 +1441,121 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
         auto game = take(TacticalSession::create(scene.setup, scene.content));
         return take(game.reinforcement_point(1, company_type, clear_site));
     };
+    // The rear spotter's slot is on impassable ground: the drop is accepted (LC-43) and that member stays at the
+    // transport (LR5-14). No member is lost.
     std::vector<std::string> ground(40, std::string(48, '.'));
-    ground[15][21] = '#'; // only the final spotter's padded footprint reaches this cell
-    scene.content.land_terrain = make_field(ground).terrain;
-    expect(!preview(), "LC-43: a blocked rear footprint cannot search for a different position");
-    scene.content.land_terrain = terrain;
+    ground[15][21] = '#';
+    auto cliff = scene;
+    cliff.content.land_terrain = make_field(ground).terrain;
+    {
+        auto game = begin_mixed_drop(cliff);
+        while (game.completed_tick() < 72) take(game.step(serial));
+        expect(take(game.reinforcement_point(1, company_type, clear_site)), "LC-43: impassable ground under a slot refuses nothing");
+        while (game.completed_tick() < 292) take(game.step(serial));
+        const auto slots = take(land_company_placement_slots(binding, {clear_site.x, clear_site.y}, {}));
+        std::vector<LandMovingMember> landed;
+        for (const auto& member : game.land_movement()->members())
+            if (member.source.type == "synthetic-launcher" || member.source.type == "synthetic-spotter") landed.push_back(member);
+        testing::require(landed.size() == 4, "LR5-14: every member lands although one slot is impassable");
+        for (std::size_t i = 0; i < 3; ++i)
+            expect(landed[i].position == slots[i].position, "LR5-14: the members on open ground keep their slots");
+        expect(landed[3].position == sim::math::Vec2{clear_site.x, clear_site.y},
+            "LR5-14: the member without a reachable slot stays at the transport");
+    }
+    // Blocked ground around the drop point, wider than the search for room near a slot (132 units): 18 by 19 cells of 20.
+    auto wide = std::vector<std::string>(40, std::string(48, '.'));
+    for (std::size_t y = 6; y <= 24; ++y) for (std::size_t x = 16; x <= 33; ++x) wide[y][x] = '#';
+    const auto drop_on = [&](const Scene& source, const std::vector<std::string>& field, const bool search) {
+        auto blocked = source;
+        blocked.content.land_terrain = make_field(field).terrain;
+        // The search tries its ring only where points are required. Without them it offers the requested place itself.
+        if (search) blocked.content.land.reinforcement.use_points = true;
+        auto game = take(TacticalSession::create(blocked.setup, blocked.content));
+        const auto first_id = game.next_entity_id();
+        must(game.submit({{0, 1, 1}, {4}, BuyPayload{company_type}}));
+        const PlayerCommand drop{{72, 1, 103}, {}, ReinforcePayload{company_type, clear_site}};
+        if (search) must(game.submit_reinforcement_search(drop, {7, 0}));
+        else must(game.submit(drop));
+        std::size_t refused = 0;
+        while (game.completed_tick() < 340) {
+            const auto step = take(game.step(serial));
+            for (const auto& event : step.snapshot->events())
+                refused += event.kind == EventKind::order_rejected && event.player == 1;
+        }
+        expect(refused == 0 && game.ledgers().front().pool.empty() && game.land_landings().empty(),
+            "LR5-14: a drop on blocked ground finishes and refunds nothing");
+        if (search) {
+            // The first ring position, (425,300), lies on the blocked ground. The original's check accepts it too.
+            const auto result = game.reinforcement_search_result(1, 7);
+            expect(result && result->valid && result->candidates == 1 && near(result->position, 425, 300),
+                "WLAI-23: the first ring position is offered although its ground is blocked");
+        }
+        const auto saved = checkpoint_bytes(game);
+        const auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(blocked.setup.content_identity), factory(blocked.content), serial));
+        expect(checkpoint_bytes(resumed.session) == saved, "members on blocked ground restore byte for byte");
+        std::vector<LandMovingMember> landed;
+        for (const auto& member : game.land_movement()->members()) if (member.object >= first_id) landed.push_back(member);
+        return landed;
+    };
+    const auto all_at = [](const std::vector<LandMovingMember>& landed, const std::size_t count, const std::int64_t x) {
+        return landed.size() == count && std::all_of(landed.begin(), landed.end(), [&](const auto& member) {
+            return near({member.position.x, member.position.y, {}}, x, 300) && member.position == landed.front().position; });
+    };
+    expect(all_at(drop_on(scene, wide, false), 4, 480), "LR5-14: a drop on blocked ground leaves all four members at the transport");
+    expect(all_at(drop_on(scene, wide, true), 4, 425), "WLAI-23: an AI company offered blocked ground lands once, at the transport");
+    // An open pocket of 5 by 5 cells, 80 below the drop point, has room for a launcher. The original does not look for it.
+    auto pocket = wide;
+    for (std::size_t y = 17; y <= 21; ++y) for (std::size_t x = 22; x <= 26; ++x) pocket[y][x] = '.';
+    expect(all_at(drop_on(scene, pocket, false), 4, 480), "LR5-14: nobody moves from the transport to open ground close by");
+    {
+        // One open row of cells leads to the second launcher's and the rear spotter's slots, too narrow for their padded bodies.
+        auto lane = wide;
+        for (std::size_t x = 16; x <= 33; ++x) lane[15][x] = '.';
+        const auto landed = drop_on(scene, lane, false);
+        const auto slots = take(land_company_placement_slots(binding, {clear_site.x, clear_site.y}, {}));
+        testing::require(landed.size() == 4, "LR5-14: a reachable slot without room loses nobody");
+        const sim::math::Vec2 transport{clear_site.x, clear_site.y};
+        expect(landed[0].position == transport && landed[2].position == transport,
+            "LR5-14: the members beside the lane stay at the transport");
+        expect(landed[1].position == slots[1].position && landed[3].position == slots[3].position,
+            "LR5-14: a member that finds no room near a reachable slot stands on the slot");
+    }
+    // An object on the same cell does refuse, by the member's hard box.
+    constexpr TypeId object_type = 62;
+    const auto with_object = [&](const std::uint32_t cell) {
+        auto changed = scene;
+        UnitState object; object.entity_id = 10; object.type_id = object_type; object.owner = neutral_player;
+        object.position = {whole(cell % 48 * 20), whole(cell / 48 * 20), {}};
+        changed.setup.units.push_back(object);
+        changed.content.land.static_objects = {object_type};
+        LandOccupation occupation;
+        occupation.object = object.entity_id; occupation.primary_passability = wall; occupation.primary_cells = {cell};
+        changed.content.land.occupations = {occupation};
+        auto game = take(TacticalSession::create(changed.setup, changed.content));
+        return take(game.reinforcement_point(1, company_type, clear_site));
+    };
+    expect(!with_object(15 * 48 + 21), "LC-43: an object under the rear spotter's box refuses the company");
+    // (580,300) lies 49.5 ahead of the middle launcher: outside its box (33 + 10), inside the padded radius it no longer needs.
+    expect(with_object(15 * 48 + 29), "LC-43: an object beside a launcher's box refuses nothing");
+    // The first launcher's slot is (530.5, 227.6) and its box points away from the drop point. A soldier 30 away along that
+    // line is inside the box (33 long); one 30 away across it is clear of it (16.5 wide), although inside the soft radius.
+    const auto with_soldier = [&](const std::int64_t x, const std::int64_t y) {
+        auto changed = scene;
+        UnitState soldier; soldier.entity_id = 10; soldier.type_id = start_company_type; soldier.owner = 1;
+        soldier.position = {whole(x), whole(y), {}};
+        changed.setup.units.push_back(soldier);
+        auto game = take(TacticalSession::create(changed.setup, changed.content));
+        return take(game.reinforcement_point(1, company_type, clear_site));
+    };
+    expect(!with_soldier(548, 203), "LC-43: a unit inside a launcher's hard box refuses the company");
+    expect(with_soldier(555, 245), "LC-43: a unit beside a launcher's hard box refuses nothing");
     scene.content.economy.players.front().reinforcement_yaw = whole(45);
     for (auto& body : binding.members) body.formation_spacing = Fixed{};
     expect(preview(), "zero-gap hard edges may touch at an oblique heading");
-    binding.members.front().hard_x = Fixed{};
-    expect(!preview(), "an incomplete hard box keeps the soft clearance test");
-    binding.members.front().hard_x = whole(33);
-    // Deliberately malformed binding. An overlap is still illegal even with tiny soft radii.
+    // The second launcher is wider than the cell the first one sets. The original compares no member with its own company.
     binding.members[1].hard_y = whole(45);
-    for (auto& body : binding.members) body.locomotion.radius = whole(1);
-    expect(!preview(), "hard overlap between two planned slots refuses the company");
+    expect(preview(), "LC-43: an overlap inside the company refuses nothing");
 
     // WLPA-84: ordinary infantry keep their rows and unload in three groups of five.
     const std::string troop_order(15, 'A');
@@ -1299,6 +1569,7 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
         body.locomotion.radius = Fixed::from_ratio(9, 2).value();
     }
     check_unload(troops, troop_order, {5, 10, 15});
+    expect(all_at(drop_on(troops, wide, false), 15, 480), "LR5-14: three squads on blocked ground keep every soldier at the transport");
 
     // A one-unit shift takes the two forward corners outside the ring.
     // Remove the independent hostile prevention disc centred just beyond that edge.
@@ -1307,25 +1578,43 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     while (edge.completed_tick() < 60) take(edge.step(serial)); // capture (300,300)
     const auto rows = take(land_company_placement_slots(squad, {}, {}));
     const auto turned = take(land_company_placement_slots(squad, at(300, 450), whole(90)));
-    testing::require(rows.size() == 15 && turned.size() == 15, "LC-80: three five-member squads");
+    const auto unload = take(land_company_placement_slots(squad, {}, {}, LandSlotUse::unload));
+    testing::require(rows.size() == 15 && turned.size() == 15 && unload.size() == 15, "LC-80: three five-member squads");
+    // LC-80: squad centres 2.5 squad half boxes apart (27.5); the rear squad turns by its bearing (half a turn).
+    const auto point = [](std::int64_t twice_x, std::int64_t y) {
+        return sim::math::Vec2{Fixed::from_ratio(twice_x, 2).value(), whole(y)};
+    };
     const std::vector<sim::math::Vec2> expected{
-        at(41, -16), at(41, 0), at(41, 16), at(25, -8), at(25, 8),
+        point(71, -16), point(71, 0), point(71, 16), point(39, -8), point(39, 8),
         at(8, -16), at(8, 0), at(8, 16), at(-8, -8), at(-8, 8),
-        at(-25, -16), at(-25, 0), at(-25, 16), at(-41, -8), at(-41, 8)};
+        point(-71, 16), point(-71, 0), point(-71, -16), point(-39, 8), point(-39, -8)};
+    const auto half_turn = Fixed::from_ratio(-1, 2).value();
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto [x, y] = expected[i];
         expect(rows[i].local == expected[i] && turned[i].local == expected[i]
             && turned[i].position.x.raw() == whole(300).raw() - y.raw()
             && turned[i].position.y.raw() == whole(450).raw() + x.raw(), "LC-80: rotate each squad around the hit once");
+        expect(rows[i].bearing == (i >= 10 ? half_turn : Fixed{}) && rows[i].unturned.has_value() == (i >= 10),
+            "LC-80: only the rear squad turns, by half a turn");
     }
-    expect(take(edge.reinforcement_point(1, company_type, {whole(508), whole(300), {}}))
-        && !take(edge.reinforcement_point(1, company_type, {whole(509), whole(300), {}})),
+    // LR5-12: the transport's unload spots keep 3 squad half boxes (33); squads turn by the same bearings.
+    const std::vector<sim::math::Vec2> spots{
+        at(41, -16), at(41, 0), at(41, 16), at(25, -8), at(25, 8),
+        at(8, -16), at(8, 0), at(8, 16), at(-8, -8), at(-8, 8),
+        at(-41, 16), at(-41, 0), at(-41, -16), at(-25, 8), at(-25, -8)};
+    for (std::size_t i = 0; i < spots.size(); ++i)
+        expect(unload[i].local == spots[i] && unload[i].bearing == rows[i].bearing,
+            "LR5-12: unload spots three squad half boxes apart, turned like the preview");
+    expect(take(edge.reinforcement_point(1, company_type, {whole(513), whole(300), {}}))
+        && !take(edge.reinforcement_point(1, company_type, {whole(514), whole(300), {}})),
         "LC-44: the forward corners cross the ring while the cursor is still inside");
 
     squad.company.max_squad_size = 6;
     const auto regrouped = take(land_company_placement_slots(squad, {}, {}));
-    expect(regrouped.size() == 15 && regrouped[5].local == at(25, 16) && regrouped[6].local == at(8, -16)
-        && regrouped.back().local == at(-25, 16), "LC-80: two six-member squads and a partial final squad");
+    expect(regrouped.size() == 15 && regrouped[5].local == sim::math::Vec2{Fixed::from_ratio(39, 2).value(), whole(16)}
+        && regrouped[6].local == at(8, -16)
+        && regrouped.back().local == sim::math::Vec2{Fixed::from_ratio(-71, 2).value(), whole(-16)},
+        "LC-80: two six-member squads and a partial final squad");
     squad.members.back().formation_spacing = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
     expect(!land_company_placement_slots(squad, {}, {}), "LC-80: overflow in the last squad yields no preview layout");
 }
@@ -1360,8 +1649,9 @@ void partial_mixed_unload(const std::shared_ptr<const LandTerrain>& terrain) {
 
 // LR-OUTCOME: group one is the only friendly squad in firing range of the last enemy. It cannot shoot until the
 // combat phase AFTER its creation. Save on that boundary, then continue past both remaining holds.
-void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, bool refill) {
+void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, bool refill, bool ai = false) {
     auto scene = make_two_group_scene(terrain, true, true);
+    scene.content.economy.players.front().ai = ai;
     scene.content.land.reinforcement.unload_frames = 60;
     // The defender's first shot reaches the group before its return fire, and the defender needs a full
     // recharge for a second shot. This leaves one member alive when the enemy squad is destroyed.
@@ -1414,6 +1704,7 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
     const auto& pending = landings.front();
     must(initial.submit({{first + 1, 2, 1}, {2}, AttackPayload{pending.deployed[1]}}));
     const auto& before = checkpoint_detail::Access::state_for_testing(initial);
+    const auto token = before.land->landings.front().pool_token;
     const auto next_id = before.next_id;
     const auto additions = initial.ledgers().front().pool_additions;
     expect(!initial.outcome() && pending.phase == 2 && pending.groups_done == 1 && pending.hold_until == first + 60
@@ -1490,6 +1781,12 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
     const auto finish = [&](TacticalSession session, const sim::PartitionExecutor& executor, Continuation mode) {
         const bool controlled = mode == Continuation::with_policy;
         expect(pending_locked(session, pending.deployed), "LR5-14: the first group waits without a controller");
+        expect(token && session.land_purchase_pending(1, token), "WLAI-24: the landing retains the consumed token");
+        for (const auto id : pending.deployed) {
+            const auto unit = session.unit_state(id);
+            expect(unit && !unit->purchase_token,
+                "WLAI-24: group creation transfers no ownership");
+        }
         std::size_t completions = 0, victories = 0;
         bool detached = false;
         while (session.completed_tick() <= first + 120) {
@@ -1498,7 +1795,15 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
                 const auto records = session.land_landings();
                 detached = records.size() == 1 && records.front().groups_done == 1
                     && records.front().deployed == std::vector<sim::EntityId>{pending.deployed[0], pending.deployed[2]};
-                if (detached && mode == Continuation::resumed) session = restore(checkpoint_bytes(session), executor);
+                if (detached && (mode == Continuation::resumed || (controlled && ai))) {
+                    session = restore(checkpoint_bytes(session), executor);
+                    const auto survivors = session.land_landings();
+                    expect(survivors.size() == 1 && survivors.front().owner == 1
+                            && survivors.front().deployed == records.front().deployed
+                            && pending_locked(session, survivors.front().deployed) && session.land_purchase_pending(1, token)
+                            && !session.unit_state(pending.deployed[1]),
+                        "LR5-19: restored survivors retain the pending purchaser and exclude the casualty");
+                }
                 if (detached && controlled) {
                     bind_output_policy(session);
                     check_decision_control(session, pending.deployed, false);
@@ -1506,7 +1811,10 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
             }
             for (const auto& event : stepped.snapshot->events()) {
                 expect(event.kind != EventKind::order_rejected, "LR-OUTCOME: no partial refund rejection");
-                if (event.kind == EventKind::victory) ++victories;
+                if (event.kind == EventKind::victory) {
+                    expect(completions == 1, "LR-OUTCOME: survivor handoff precedes the victory event");
+                    ++victories;
+                }
                 if (event.kind != EventKind::reinforcement_unloaded) continue;
                 ++completions;
                 expect(session.outcome() && session.outcome()->decided_tick == event.tick && event.tick > first
@@ -1514,6 +1822,13 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
                         && event.unit == pending.deployed.front() && session.land_landings().empty(),
                     "LR-OUTCOME: the decision itself completes the pending squad and clears the landing");
                 check_handoff(session, pending.deployed);
+                expect(!session.land_purchase_pending(1, token) && !session.unit_state(pending.deployed[1]),
+                    "WLAI-24: decision retires the landing without restoring a casualty");
+                for (const auto id : {pending.deployed.front(), pending.deployed.back()}) {
+                    const auto unit = session.unit_state(id);
+                    expect(unit && unit->purchase_token == (ai ? token : 0),
+                        "WLAI-24: only AI survivors carry the purchase on the unload frame");
+                }
                 if (controlled) check_decision_control(session, pending.deployed, true);
             }
         }
@@ -1548,6 +1863,49 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
         test_support::ReverseOrderExecutor reverse(workers);
         expect(resumed(reverse) == straight, "LR-OUTCOME: reversed partitions agree after restore");
     }
+}
+
+void landing_pool_tokens(const std::shared_ptr<const LandTerrain>& terrain) {
+    Mode mode; mode.fight = true; mode.population = 1;
+    const auto scene = make_scene(terrain, mode);
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    const sim::InlineExecutor serial;
+    for (std::uint64_t sequence = 1; sequence <= 2; ++sequence) {
+        must(session.submit({{0, 1, sequence}, {4}, BuyPayload{company_type}}));
+        must(session.submit({{0, 2, sequence}, {8}, BuyPayload{company_type}}));
+    }
+    must(session.submit({{40, 1, 3}, {4}, BuyPayload{company_type}}));
+    must(session.submit({{72, 1, 100}, {}, ReinforcePayload{company_type, {whole(480), whole(270), {}}}}));
+    must(session.submit({{73, 1, 101}, {}, ReinforcePayload{company_type, {whole(420), whole(300), {}}}}));
+    must(session.submit({{74, 2, 100}, {}, ReinforcePayload{company_type, {whole(640), whole(300), {}}}}));
+    for (int tick = 0; tick <= 74; ++tick) take(session.step(serial));
+
+    const auto saved = checkpoint_bytes(session);
+    auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(scene.setup.content_identity),
+        factory(scene.content), serial));
+    auto& state = checkpoint_detail::Access::state_for_testing(loaded.session);
+    auto& rows = state.land->landings;
+    const auto& account = state.ledgers.at(0);
+    if (rows.size() != 3 || rows[0].owner != 1 || rows[1].owner != 1 || rows[2].owner != 2
+        || !rows[0].pool_token || !rows[1].pool_token || rows[0].pool_token == rows[1].pool_token
+        || rows[0].pool_token != rows[2].pool_token || account.pool_tokens.size() != 1
+        || state.ledgers.at(1).pool_tokens.at(0) != rows[1].pool_token)
+        throw std::runtime_error("WLAI-24: expected overlapping player token numbers in flight and in reserve");
+    expect(checkpoint_bytes(loaded.session) == saved, "WLAI-24: consumed tokens are local to each player on restore");
+
+    const auto reject = [&](std::uint64_t token, const char* message) {
+        rows[0].pool_token = token;
+        expect(!session.load_land_checkpoint_state(take(loaded.session.save_land_checkpoint_state())), message);
+        expect(checkpoint_bytes(session) == saved, "WLAI-24: rejected token leaves the target unchanged");
+    };
+    reject(account.next_pool_token, "WLAI-24: the next token has not been issued");
+    reject(account.next_pool_token + 1, "WLAI-24: a future token cannot be in flight");
+    reject(account.pool_tokens.front(), "WLAI-24: a landing cannot consume a token still in its owner's pool");
+    reject(rows[1].pool_token, "WLAI-24: two landings cannot claim the same purchase");
+    rows[0].pool_token = rows[1].pool_token = 0;
+    const auto untracked = take(loaded.session.save_land_checkpoint_state());
+    must(session.load_land_checkpoint_state(untracked));
+    expect(take(session.save_land_checkpoint_state()) == untracked, "WLAI-24: zero carries no purchase identity");
 }
 
 // WLEN-57: a captured point releases the same company type as a paid transport.
@@ -2236,15 +2594,15 @@ void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain,
     });
     testing::require(found != members.end() && world.land_landings().empty(), "the walker survives through handoff");
     const auto root = world.land_movement()->squads()[found->squad].object;
-    const auto walker = found->object;
-    const auto unit = world.unit_state(walker);
+    const auto walker_id = found->object;
+    const auto unit = world.unit_state(walker_id);
     testing::require(unit && unit->contained.size() == 1 && unit->contained.front().type_id == hero,
         "the live walker carries the officer");
     const auto rider = unit->contained.front().entity_id;
     expect(!world.build_allowed(1, 4, company_type), "the deployed company blocks a second purchase");
     const auto extra = world.next_entity_id();
     if (with_console) must(world.submit(mounted_spawn(world.completed_tick(), 3, 1, 300, 390)));
-    must(world.submit({{world.completed_tick(), 2, 1}, {2}, AttackPayload{walker}}));
+    must(world.submit({{world.completed_tick(), 2, 1}, {2}, AttackPayload{walker_id}}));
     const auto attack = take(world.step(serial));
     if (with_console) {
         const auto copy = world.unit_state(extra + 1);
@@ -2260,14 +2618,14 @@ void unique_ground_repurchase(const std::shared_ptr<const LandTerrain>& terrain,
         world = std::move(loaded.session);
     }
     const auto enemy = world.unit_state(2);
-    expect(attack.diagnostics.empty() && enemy && enemy->order.kind == OrderKind::attack && enemy->order.target == walker,
+    expect(attack.diagnostics.empty() && enemy && enemy->order.kind == OrderKind::attack && enemy->order.target == walker_id,
         "the enemy squad can target the physical walker");
-    while (world.completed_tick() < 360 && world.unit_state(walker)) take(world.step(serial));
+    while (world.completed_tick() < 360 && world.unit_state(walker_id)) take(world.step(serial));
     const auto death = world.snapshot();
     expect(std::any_of(death->combat_events().begin(), death->combat_events().end(), [&](const CombatEvent& event) {
-        return event.kind == CombatEventKind::projectile_hit && event.target == walker;
+        return event.kind == CombatEventKind::projectile_hit && event.target == walker_id;
     }), "a projectile hits the walker on the casualty tick");
-    for (const auto id : {walker, rider, root}) {
+    for (const auto id : {walker_id, rider, root}) {
         expect(!world.unit_state(id) && std::count_if(death->events().begin(), death->events().end(), [&](const Event& event) {
             return event.kind == EventKind::unit_destroyed && event.player == 1 && event.unit == id;
         }) == 1, "the hit destroys the walker, passenger and company once on the same tick");
@@ -2792,6 +3150,7 @@ void contracts() {
     console_site_checks();
     console_ground_contracts();
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    landing_pool_tokens(field.terrain);
     live_landing_contracts(field.terrain);
     const sim::InlineExecutor serial;
     research_and_arrivals(field.terrain);
@@ -2811,7 +3170,10 @@ void contracts() {
             "LC-53: a non-influencing enemy member and its command wrapper do not contest capture");
     }
     // LC-46: multiplayer, curve 3, captured capacity 4 -> room for one company of population 2.
-    const auto mp = make_scene(field.terrain, Mode{});
+    auto mp = make_scene(field.terrain, Mode{});
+    // Both companies bind the same numeric member and source name. Only the reinforcement has a grid.
+    mp.content.land.companies.front().company.container_occupation_width = 1;
+    mp.content.land.companies.front().members.front().locomotion.occupation_width = 2;
     garrison_handoff(mp);
     pool_transfer_contracts(field.terrain);
     unique_ground_landing(field.terrain);
@@ -3259,6 +3621,7 @@ void contracts() {
     }
     decision_between_groups(field.terrain, false);
     decision_between_groups(field.terrain, true);
+    decision_between_groups(field.terrain, false, true);
     for (const auto scenario : {RewardCase::delivered, RewardCase::no_room, RewardCase::no_member_id,
              RewardCase::decision, RewardCase::no_survivors})
         reward_during_unload(field.terrain, scenario);
@@ -3433,15 +3796,6 @@ bool replays_alike(const Scene& scene, const std::uint64_t tick, const sim::math
     for (std::uint64_t step = 0; step < replay.final_tick_count; ++step) take(playback.step(serial));
     return playback.canonical_state_bytes() == session.canonical_state_bytes()
         && session.land_landings().empty() != expect_landing && playback.land_landings().empty() != expect_landing;
-}
-
-bool near(const sim::math::Vec3& position, const std::int64_t x, const std::int64_t y) {
-    constexpr std::int64_t tolerance = Fixed::scale / 50;
-    const auto close = [&](const Fixed value, const std::int64_t expected) {
-        const auto difference = value.raw() - expected * Fixed::scale;
-        return (difference < 0 ? -difference : difference) <= tolerance;
-    };
-    return close(position.x, x) && close(position.y, y);
 }
 
 void landing_search() {

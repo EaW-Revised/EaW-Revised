@@ -68,12 +68,27 @@ struct UnitBox {
 // #665 (WSU-11): a type's collidable triangles in the model space of its UnitBox frame, with
 // their bounds, which a ray must enter before the triangles are tested.
 struct PickMesh {
+    // A box over a run of triangles. The nodes stand in depth-first order: a ray that misses the box goes on at `next`,
+    // one that meets it goes on at the following node, after the run's own triangles when it is a leaf (`count` > 0).
+    struct Node {
+        Vec3f low{};
+        Vec3f high{};
+        std::uint32_t next{};
+        std::uint32_t first{};
+        std::uint32_t count{};
+    };
     std::vector<std::array<Vec3f, 3>> triangles;
     Vec3f low{};
     Vec3f high{};
+    std::vector<Node> nodes;     // over the triangles from `loose` on; empty: every triangle is tested
+    bool indexed{};              // index_pick_mesh has run (a mesh of only loose triangles has no nodes either)
+    std::uint32_t loose{};       // the first triangles, in no node: without a usable area, so always tested
 };
 // The mesh with its bounds filled in; empty triangles give an empty mesh.
 [[nodiscard]] PickMesh make_pick_mesh(std::vector<std::array<Vec3f, 3>> triangles);
+// Adds the nodes (triangles without a usable area move to the front). A pick gives the same answer without them, only slower,
+// so a mesh is worth this once something with it can be pointed at.
+void index_pick_mesh(PickMesh& mesh);
 
 // One unit the local player sees this frame. A squadron is one unit (#424, FoC's team container):
 // each of its craft is a pick volume whose `entity` and `type` are the squadron's container and
@@ -150,7 +165,18 @@ enum class SelectionDrag { none, preview, box };
 // lower ID (then the lower craft of a squadron), project policy for FoC's first collected.
 [[nodiscard]] std::optional<sim::EntityId> pick_unit(const PickRay& ray, std::span<const BattleUnit> units) noexcept;
 // The same pick as an index into `units`, which also tells the craft of a squadron (#424 hover).
-[[nodiscard]] std::optional<std::size_t> pick_index(const PickRay& ray, std::span<const BattleUnit> units) noexcept;
+// `work`, when given, adds up what the pick had to test.
+struct PickWork {
+    std::uint64_t volumes{};   // units whose mesh or box the ray was taken into
+    std::uint64_t triangles{}; // triangles tested
+};
+[[nodiscard]] std::optional<std::size_t> pick_index(const PickRay& ray, std::span<const BattleUnit> units,
+                                                    PickWork* work = nullptr) noexcept;
+
+// WSU-65: the bodies a hover brightens: the selectable unit under the pointer, or for a member of a
+// team or squadron every selectable member of it that is on the pick list. `hovered` indexes `units`.
+[[nodiscard]] std::vector<sim::EntityId> hover_highlight_targets(std::span<const BattleUnit> units,
+                                                                 std::optional<std::size_t> hovered);
 
 // Where the ray meets the battle plane Z = 0 (FoC's order point in space); nothing when parallel.
 [[nodiscard]] std::optional<Vec3f> battle_plane_point(const PickRay& ray) noexcept;
@@ -295,6 +321,11 @@ public:
     std::optional<Vec3f> recall_group(std::size_t group, bool add, double logical_frame,
                                       std::span<const BattleUnit> alive);
     std::optional<Vec3f> add_to_group(std::size_t group, double logical_frame, std::span<const BattleUnit> alive);
+    // BVS-02: a loaded battle's groups replace these, in their saved order; the selection stays. A damaged list cannot put
+    // a unit in two groups: its first place counts.
+    using Groups = std::array<std::vector<sim::EntityId>, control_group_count>;
+    void restore_groups(Groups saved);
+    [[nodiscard]] const Groups& groups() const noexcept { return groups_; }
     [[nodiscard]] const std::vector<sim::EntityId>& group(std::size_t index) const { return groups_.at(index); }
     // WSU-33, WSU-55: maintained on group edits, so drawing never scans group members.
     [[nodiscard]] std::optional<std::size_t> group_of(sim::EntityId entity) const noexcept;
@@ -311,7 +342,7 @@ private:
     std::vector<sim::EntityId> selected_;
     std::unordered_set<sim::EntityId> members_; // exactly the entries of selected_
     std::uint64_t membership_operations_{};
-    std::array<std::vector<sim::EntityId>, control_group_count> groups_{};
+    Groups groups_{};
     std::map<sim::EntityId, std::size_t> group_numbers_;
     std::optional<std::size_t> last_group_;
     double last_group_frame_{};

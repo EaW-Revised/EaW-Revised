@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -80,7 +81,10 @@ namespace {
 // A Death_* seconds tag of the clone type; `fallback` when absent or not a number.
 } // namespace
 
-LiveSessionView::LiveSessionView(Options options) : options_(std::move(options)), time_(options_.lan ? ui::default_speed_step : options_.speed_step) {}
+LiveSessionView::LiveSessionView(Options options) : options_(std::move(options)), time_(options_.lan ? ui::default_speed_step : options_.speed_step) {
+    static std::atomic<std::uint64_t> last_serial{};
+    serial_ = ++last_serial;
+}
 
 LiveSessionView::~LiveSessionView() {
     shutdown_trace::mark("live session view: stop begins");

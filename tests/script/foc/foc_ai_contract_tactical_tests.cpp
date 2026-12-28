@@ -6,6 +6,7 @@
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/space.hpp"
+#include "eawr/sim/math/geometry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1099,6 +1100,146 @@ void threat_grid() {
         "PG-02: a zone covers only the cells within its radius");
 }
 
+// WTA-39: Get_Most_Defended_Position answers the centre, at height 0, of the cell with the most force of the player's own
+// side in the evaluator region (a square of 2000 here) around the position; an equal cell replaces it on the coin.
+void most_defended_position() {
+    const auto q = [](int value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    World world;
+    foc::AiType fighter, station;
+    fighter.type_id = 2; fighter.unit_ai = true; fighter.category_bits = 1;
+    fighter.combat_power = ai::real(10); fighter.max_attack_distance = ai::real(300);
+    station.type_id = 3; station.unit_ai = true; station.category_bits = 4;
+    station.combat_power = ai::real(20000); station.max_attack_distance = ai::real(1000);
+    world.host->types.emplace(2, &fighter);
+    world.host->types.emplace(3, &station);
+    const auto frigate = world.view->units.front(); // unit 10 of player 2 at the origin
+    const auto add = [&](eawr::sim::EntityId id, tactical::TypeId type, tactical::PlayerId owner, int x) {
+        auto unit = frigate;
+        unit.id = id; unit.type = type; unit.owner = owner; unit.position = {q(x), q(0), q(50)};
+        world.view->units.push_back(unit);
+    };
+    add(11, 2, 2, -300);  // the nearest friendly
+    add(12, 3, 2, 1500);  // the own station: its zone starts at x 500
+    add(13, 3, 1, -1500); // an equal enemy station on the other side
+    ai::Engine engine(world.host, {}, {});
+    world.host->engine = &engine;
+    auto& grid = ai::EngineContractAccess::grid(engine);
+    grid.partition(foc::AiBounds{ai::real(-2000), ai::real(2000), ai::real(2000), ai::real(-2000)}, 10, 10, ai::Constants{});
+    grid.service(*world.view, *world.host, 0);
+
+    // Cells of 400: column 6 (centre 600) holds the frigate's zone and the station's, in rows 3 to 6 (centres 600 to -600).
+    const ai::Rect region{ai::real(-1000), ai::real(-1000), ai::real(2000), ai::real(2000)};
+    int coins = 0;
+    const auto first = grid.most_defended(*world.host, *world.view, region, 2, [&] { ++coins; return false; });
+    expect(first && first->x == ai::real(600) && first->y == ai::real(600), "WTA-39: the first of equal cells stays without the coin");
+    expect(coins >= 3, "WTA-39: every equal cell asks the coin");
+    const auto last = grid.most_defended(*world.host, *world.view, region, 2, [] { return true; });
+    expect(last && last->x == ai::real(600) && last->y == ai::real(-600), "WTA-39: an equal cell replaces the best on the coin");
+    const auto enemy = grid.most_defended(*world.host, *world.view, region, 1, [] { return false; });
+    expect(enemy && enemy->x < Real{}, "WTA-39: only the player's own side counts");
+    expect(!grid.most_defended(*world.host, *world.view, ai::Rect{ai::real(5000), ai::real(5000), ai::real(100), ai::real(100)}, 2,
+        [] { return true; }), "WTA-39: a region that touches no cell has no answer");
+
+    std::optional<std::vector<auth::Value>> baseline;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auth::ModuleManifest manifest;
+        expect(manifest.add("KITE.LUA", "function Run(unit, player, attacker)\n"
+            "  local point = Get_Most_Defended_Position(unit, player)\n"
+            "  Record(point) Record(Project_By_Unit_Range(attacker, point))\n"
+            "end\n"
+            "function Land(unit, player) Record(Get_Most_Defended_Position(unit, player) == nil) end\n"
+            "function Few(unit) Record(Get_Most_Defended_Position(unit)) end\n"
+            "function Swapped(unit, player) Record(Get_Most_Defended_Position(player, unit)) end\n").has_value(), "WTA-39: kite module loads");
+        auth::SessionConfig config;
+        config.seed = 7340;
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        if (!scripts) { expect(false, "WTA-39: kite scheduler starts"); return; }
+        std::vector<auth::Value> results;
+        expect(scripts.value().register_binding("Record", [&](auth::BindingContext&, const auth::ValueList& values) {
+            results.push_back(values.empty() ? auth::Value{} : values.front());
+            return eawr::core::Result<auth::ValueList>::success({});
+        }).has_value(), "WTA-39: recorder registers");
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::detail::register_plan_bindings(scripts.value(), world.host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "KITE.LUA").has_value()
+            && scripts.value().create_instance(2, "KITE.LUA").has_value(), "WTA-39: plan bindings register");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (const std::string name : {"Run", "Land", "Few", "Swapped"}) {
+            results.clear();
+            auth::ScriptEvent event;
+            // L-61: a script error ends its script, so the last case runs in an instance of its own.
+            const std::uint64_t instance = name == "Swapped" ? 2 : 1;
+            event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, instance, 0};
+            event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = name;
+            event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_player, 2}},
+                auth::Value{auth::Handle{foc::handle_game_object, 13}}};
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "WTA-39: kite call queues");
+            world.host->setup.domain = name == "Land" ? tactical::BattleDomain::land : tactical::BattleDomain::space;
+            const auto report = scripts.value().service(executor);
+            if (!report) { expect(false, "WTA-39: kite service runs"); return; }
+            if (name == "Land") {
+                const auto* absent = results.size() == 1 ? std::get_if<bool>(&results[0].data) : nullptr;
+                expect(report.value().diagnostics.empty() && absent && *absent, "WTA-39: a land battle keeps the nil answer");
+                continue;
+            }
+            if (name != "Run") { expect(!report.value().diagnostics.empty(), "WTA-39: wrong arguments are a script error: " + name); continue; }
+            expect(report.value().diagnostics.empty() && results.size() == 2, "WTA-39: the kite point answers");
+            if (results.size() != 2) return;
+            const auto point = foc::detail::position_of(*world.host, results[0]);
+            const auto kite = foc::detail::position_of(*world.host, results[1]);
+            expect(point && point->x == q(600) && point->z == q(0), "WTA-39: the point is the own station's best cell at height 0");
+            expect(kite && kite->x > q(600), "WTA-38: the attacker's reach carries on past it, away from the nearest friendly");
+            if (!baseline) baseline = results;
+            else expect(results.size() == baseline->size() && point == foc::detail::position_of(*world.host, baseline->front()),
+                "WTA-39: the coin agrees across worker counts");
+        }
+    }
+}
+
+// PG-02/PG-03: a destroyable hardpoint's zone centres on the hardpoint, turned with the unit; a turn alone rebuilds the
+// zones at the next service.
+void threat_hardpoint_centre() {
+    const auto q = [](int value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    const ai::Rect left_column{ai::real(-550), ai::real(-1000), ai::real(100), ai::real(2000)};
+    const ai::Rect right_column{ai::real(650), ai::real(-1000), ai::real(100), ai::real(2000)};
+    const ai::Rect top_row{ai::real(-1000), ai::real(700), ai::real(2000), ai::real(100)};
+    for (const bool destroyable : {true, false}) {
+        World world;
+        auto& type = world.host->setup.content.types.front();
+        type.weapons = {{0, ai::real(1000), ai::real(500), true, destroyable, eawr::sim::math::Vec3{q(350), q(0), q(0)}}};
+        ai::ThreatGrid grid;
+        grid.partition(foc::AiBounds{ai::real(-1000), ai::real(1000), ai::real(1000), ai::real(-1000)}, 5, 5, ai::Constants{});
+        grid.service(*world.view, *world.host, 0);
+        const auto column = [&](const ai::Rect& rect) {
+            return grid.force(*world.host, *world.view, rect, ~std::uint64_t{0}, 1, false, Real{}, 0);
+        };
+        // Radius 500 over cells of 400 x 400: each covered cell holds 160, three rows and columns of them.
+        // No zone edge falls on a cell edge, so rounding in the turn cannot move one.
+        if (!destroyable) {
+            expect(column(left_column) == ai::real(480) && column(right_column) == Real{},
+                "PG-02: a hardpoint that cannot be destroyed keeps its zone on the object");
+            continue;
+        }
+        expect(column(left_column) == Real{} && column(right_column) == ai::real(480) && column(top_row) == Real{},
+            "PG-02: a destroyable hardpoint's zone centres 350 ahead of the object");
+        // A quarter turn about Z puts the hardpoint 350 north: columns 1 to 3, rows 0 to 2.
+        auto& unit = world.view->units.front();
+        using eawr::sim::math::Fixed;
+        const auto turned = eawr::sim::math::normalize(
+            {Fixed{}, Fixed{}, Fixed::from_raw(Fixed::scale * 7071 / 10000), Fixed::from_raw(Fixed::scale * 7071 / 10000)});
+        expect(static_cast<bool>(turned), "PG-02: the quarter turn is a unit quaternion");
+        if (!turned) continue;
+        unit.rotation = turned.value();
+        ++world.view->tick;
+        grid.service(*world.view, *world.host, 1);
+        expect(column(right_column) == ai::real(480) && column(top_row) == Real{},
+            "PG-03: the zones keep their place until the next service");
+        ++world.view->tick;
+        grid.service(*world.view, *world.host, 300);
+        expect(column(top_row) == ai::real(480) && column(right_column) == Real{},
+            "PG-03: a turn alone rebuilds the zones at the next service, the hardpoint turned with the unit");
+    }
+}
 
 void unit_ai_grid_admission() {
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -1688,6 +1829,81 @@ void threat_preparation() {
         expect(grid.total_force(*world.host, *world.view, all, 0, true, ai::real(1)).repr == current.repr
             && grid.query_counts().warm == 1, "PG-06: warm contributions read the current completed view");
     }
+    // The same key stays warm while a unit's owner, and then its company's category, changes (#3681).
+    const auto warm_equals_fresh = [&](const char* message) {
+        ++world.view->tick;
+        const auto fresh = grid.total_force(*world.host, *world.view, all, 1, true, ai::real(1));
+        const auto fresh_category = grid.total_force(*world.host, *world.view, 2, 0, true, ai::real(1));
+        const auto preparation = grid.prepare(&executor, *world.host, *world.view);
+        grid.prepare_contributions();
+        const auto warm = grid.total_force(*world.host, *world.view, all, 1, true, ai::real(1));
+        const auto warm_category = grid.total_force(*world.host, *world.view, 2, 0, true, ai::real(1));
+        expect(warm.repr == fresh.repr && warm_category.repr == fresh_category.repr
+            && grid.query_counts().warm == 2 && grid.query_counts().cold == 0, message);
+        return std::pair{warm.repr, warm_category.repr};
+    };
+    {
+        // Seed the demand of both keys, so every pass below prepares them.
+        const auto preparation = grid.prepare(&executor, *world.host, *world.view);
+        static_cast<void>(grid.total_force(*world.host, *world.view, all, 1, true, ai::real(1)));
+        static_cast<void>(grid.total_force(*world.host, *world.view, 2, 0, true, ai::real(1)));
+    }
+    const auto before = warm_equals_fresh("PG-06: warm keys equal the unprepared answer before any change");
+    auto& changed_unit = world.view->units[3]; // a large LARGE-type contribution, so rounding cannot hide it
+    expect(changed_unit.owner == 4, "PG-06: the owner fixture starts allied to player 1");
+    changed_unit.owner = 2;
+    const auto moved = warm_equals_fresh("PG-06: a warm key reads a unit's current owner");
+    expect(moved.first != before.first, "PG-06: the owner fixture changes the allied total");
+    changed_unit.type = 3; // the type whose category bit is 1, not 2
+    const auto recategorized = warm_equals_fresh("PG-06: a warm key reads a unit's current category");
+    expect(recategorized.second != moved.second, "PG-06: the category fixture changes the category's total");
+}
+
+
+// #3681: a pass prepares at most max_prepared_keys keys, the first ones in key order; the others stay on the cold path with
+// the same bits, at every worker count.
+void threat_prepared_key_cap() {
+    World world;
+    auto second = world.view->units.front();
+    world.view->units.clear();
+    for (unsigned id = 1; id <= 3; ++id) {
+        second.id = id; second.owner = id % 2 + 1; second.health = ai::real(1) / ai::real(id + 1);
+        world.view->units.push_back(second);
+    }
+    world.host->setup.content.types.front().combat_power = ai::real(73);
+    ai::ThreatGrid grid;
+    grid.partition(foc::AiBounds{ai::real(-1000), ai::real(1000), ai::real(1000), ai::real(-1000)}, 5, 5, ai::Constants{});
+    grid.service(*world.view, *world.host, 0);
+    const auto all = ~std::uint64_t{};
+    const ai::Rect area{ai::real(-1000), ai::real(-1000), ai::real(2000), ai::real(2000)};
+    constexpr std::size_t cap = ai::ThreatGrid::max_prepared_keys;
+    const auto read = [&](const std::size_t keys) {
+        std::vector<std::uint64_t> values;
+        for (std::size_t key = 0; key < keys; ++key) {
+            const Real attenuator = ai::real(1) / ai::real(static_cast<std::int64_t>(key) + 1);
+            values.push_back(grid.total_force(*world.host, *world.view, all, 0, true, attenuator).repr);
+            values.push_back(grid.force(*world.host, *world.view, area, all, 1, true, attenuator, 0).repr);
+        }
+        return values;
+    };
+    for (const std::size_t keys : {cap, cap + 9}) {
+        const auto expected = read(keys);
+        expect(std::set<std::uint64_t>(expected.begin(), expected.end()).size() > cap / 2, "key cap: the keys give distinct answers");
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            QueryExecutor executor(workers);
+            {
+                const auto preparation = grid.prepare(&executor, *world.host, *world.view);
+                static_cast<void>(read(keys));
+            }
+            const auto preparation = grid.prepare(&executor, *world.host, *world.view);
+            grid.prepare_contributions();
+            expect(grid.query_counts().prepared_keys == cap && grid.query_counts().capped_keys == keys - cap,
+                "key cap: a pass prepares at most the cap and counts the rest");
+            expect(read(keys) == expected, "key cap: answers are bit-equal below and above the cap");
+            expect(grid.query_counts().warm == 2 * cap && grid.query_counts().cold == 2 * (keys - cap),
+                "key cap: only the keys above the cap take the cold path");
+        }
+    }
 }
 
 
@@ -1919,6 +2135,7 @@ void threat_flat_storage() {
         const auto preparation = copied.prepare(&executor, *world.host, *world.view);
         bool refused = false;
         try { copied.prepare_contributions(); } catch (const std::runtime_error&) { refused = true; }
+        expect(copied.query_counts().prepared_keys == 0, "PG-05/06: a failed prepass counts no prepared key");
         expect(refused && copied.total_force(*world.host, *world.view, all, 0, true, Real{}).repr == expected.repr
             && copied.query_counts().warm == 0 && copied.query_counts().cold == 1,
             "PG-05/06: a partially executed prepass publishes no rows even when failure is caught inside preparation");
@@ -2957,7 +3174,8 @@ void laser_target_is_attack_target() {
         " busy = unit.Has_Attack_Target()\n"
         " target = unit.Get_Attack_Target()\n"
         " if seen == false and unit.Has_Attack_Target() == true then seen = true end\n"
-        "end\n").has_value(), "WSPL-10: fixture loads");
+        "end\n"
+        "function Fire(unit, target) unit.Activate_Ability('SUPER_LASER', target) end\n").has_value(), "WSPL-10: fixture loads");
     auth::SessionConfig config;
     config.tick_duration = {1, 30};
     auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
@@ -2993,9 +3211,29 @@ void laser_target_is_attack_target() {
     const auto answered = scripts.value().read_global(1, "busy");
     expect(answered && answered.value() && std::holds_alternative<bool>(answered.value()->data), "WSPL-10 control: the question answers");
     expect(!flag("busy") && target() == 0 && !flag("seen"), "WSPL-10 control: no laser order, no attack target");
-    expect(world.submit({{world.completed_tick(), 1, 0}, {10},
-        tactical::AbilityPayload{tactical::AbilityKind::super_laser, tactical::AbilityAction::activate, 20}}).has_value(),
-        "WSPL-10: the laser order submits");
+    // The script's order: Activate_Ability with the ship to fire at. Without one it is reported and not issued.
+    const auto fire = [&](std::vector<auth::Value> arguments) {
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, ++sequence, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Fire";
+        event.arguments = std::move(arguments);
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "WSPL-10: the script's order queues");
+        auto served = scripts.value().service(executor);
+        expect(served.has_value(), "WSPL-10: the script's order runs");
+        return served ? std::move(served).value() : auth::ServiceReport{};
+    };
+    const auth::Value ship_handle{auth::Handle{foc::handle_game_object, 10}};
+    const auto aimless = fire({ship_handle});
+    expect(aimless.commands.empty() && aimless.diagnostics.size() == 1, "WSPL-10: a laser order without a target is reported, not issued");
+    const auto ordered = fire({ship_handle, auth::Value{auth::Handle{foc::handle_game_object, 20}}});
+    expect(ordered.commands.size() == 1 && ordered.diagnostics.empty(), "WSPL-10: the script's laser order issues one command");
+    if (ordered.commands.size() != 1) return;
+    const auto order = foc::tactical_ai_detail::translate_order(ordered.commands.front());
+    const auto* payload = order ? std::get_if<tactical::AbilityPayload>(&order.value().payload) : nullptr;
+    expect(payload != nullptr && *payload == tactical::AbilityPayload{tactical::AbilityKind::super_laser, tactical::AbilityAction::activate, 20},
+        "WSPL-10: the script's order is the command a click issues");
+    if (payload == nullptr) return;
+    expect(world.submit({{world.completed_tick(), 1, 0}, {10}, *payload}).has_value(), "WSPL-10: the laser order submits");
     expect(world.step(executor).has_value(), "WSPL-10: the order's tick steps");
     expect(active() && hull() == fixed(1000), "WSPL-10 control: the laser charges and has not fired");
     ask();
@@ -3291,6 +3529,25 @@ void attack_positioning() {
         expect(ai::EngineContractAccess::point_defence_orders(flyer) == 1, "WTA-27: a lone flyer attacking a team is positioned");
         host->view = view;
     }
+
+    // WTA-23: a space TaskForce's Enable_Attack_Positioning(true) leaves the flag off; a land TaskForce's sets it.
+    for (const char* mode : {"SPACE", "LAND"}) {
+        auto world = std::make_shared<ModeWorld>();
+        world->mode = mode;
+        host->ai_world = world;
+        ai::Engine moded(host, {}, {});
+        ai::EngineContractAccess::positioning_fixture(moded);
+        ai::EngineContractAccess::enable_positioning(moded, 10, true);
+        const bool space = std::string_view(mode) == "SPACE";
+        expect(ai::EngineContractAccess::positioning_on(moded, 30) != space,
+            space ? "WTA-23: a space TaskForce's Enable_Attack_Positioning(true) leaves the flag off"
+                  : "WTA-23: a land TaskForce's Enable_Attack_Positioning(true) flags the members");
+        ai::EngineContractAccess::positioning_service(moded, 11);
+        ai::EngineContractAccess::positioning_service(moded, 161);
+        if (space) expect(ai::EngineContractAccess::point_defence_orders(moded) == 0,
+            "WTA-23: a space TaskForce member is never attack-positioned");
+    }
+    host->ai_world = nullptr;
 
     ai::EngineContractAccess::positioning_service(engine, 5);
     expect(orders() == 0, "WTA-23: a unit without the flag is not positioned");
@@ -3851,6 +4108,29 @@ void threat_decay_constant() {
     expect(misspelled && misspelled.value().constants.threat_decay_step == ai::real(1),
         "DT-02: the engine default is 1 when the tag is absent");
 
+    // #2894 (D-12): the constants are XML values, not the first text match in the file.
+    const auto cap = [&](const std::string& body) {
+        const auto loaded = load("<?xml version=\"1.0\"?><GameConstants>" + body + "</GameConstants>");
+        return loaded ? std::optional(loaded.value().constants.threat_range_cap) : std::nullopt;
+    };
+    const std::string plain = "<AI_SpaceThreatRangeCap>1500</AI_SpaceThreatRangeCap>";
+    expect(cap(plain) == ai::real(1500), "an ordinary constant is read");
+    expect(cap("<!-- <AI_SpaceThreatRangeCap>900</AI_SpaceThreatRangeCap> -->" + plain) == ai::real(1500),
+        "a commented-out older value is not read");
+    expect(cap("<AI_SpaceThreatRangeCap> <!-- was 900 --> 1500 </AI_SpaceThreatRangeCap>") == ai::real(1500),
+        "a comment inside the value is not part of it");
+    expect(cap("<ai_spacethreatrangecap >\n 1500\n</ai_spacethreatrangecap>") == ai::real(1500),
+        "the tag name is read in any case and with white space");
+    expect(cap("<AI_SpaceThreatRangeCap Note=\"a > b\">1500</AI_SpaceThreatRangeCap>") == ai::real(1500),
+        "attributes do not hide the value");
+    expect(cap("<AI_SpaceThreatRangeCap>900</AI_SpaceThreatRangeCap>" + plain) == ai::real(1500), "ML-23: the last occurrence wins");
+    for (const char* blank : {"<AI_SpaceThreatRangeCap/>", "<AI_SpaceThreatRangeCap>TBD</AI_SpaceThreatRangeCap>",
+             "<AI_SpaceThreatRangeCap></AI_SpaceThreatRangeCap>"})
+        expect(cap(plain + blank) == ai::real(1500), "ML-24: an empty or TBD value changes nothing");
+    expect(cap("<Other><AI_SpaceThreatRangeCap>900</AI_SpaceThreatRangeCap></Other>") == ai::real(1000),
+        "a tag nested in another constant is not this constant");
+    expect(cap("<Broken a=b>x</Wrong>" + plain) == ai::real(1500), "a mistake in another constant does not cost this one");
+
     // TCFA-11 / SK-45: load the authored policy, then exercise the qualified object query.
     for (const auto* flag : {"False", "True", "0", "1", "TBD"}) {
         const auto loaded = load(std::string("<Root><AIUsesFogOfWarSpace>") + flag
@@ -3902,6 +4182,23 @@ void threat_decay_constant() {
         ai::Engine mismatched(world.host, std::move(opposite), {});
         expect(!mismatched.restore_tactical_native(saved.value(), identity, scripts.value()),
             "TCFA-11: a continuation refuses the opposite effective fog configuration");
+        // A refusal names its cause: another record version, other scripts or data, other settings.
+        const auto refusal = [&](ai::Engine& engine_, const std::vector<std::uint8_t>& bytes, const std::string& closure) {
+            const auto refused = engine_.restore_tactical_native(bytes, closure, scripts.value());
+            return refused ? std::string("accepted") : refused.error().message;
+        };
+        const std::string current(saved.value().begin() + 8, saved.value().begin() + 8 + static_cast<std::ptrdiff_t>(saved.value().front()));
+        auto older = saved.value();
+        expect(current.starts_with("eawr-tactical-ai-v") && current.size() == 20, "the battle AI record starts with its tag");
+        older[8 + current.size() - 2] = static_cast<std::uint8_t>('1');
+        older[8 + current.size() - 1] = static_cast<std::uint8_t>('1'); // the tag the threat grid's rotation was first written under
+        const auto version = refusal(restored, older, identity);
+        expect(version.find("eawr-tactical-ai-v11") != std::string::npos && version.find(current) != std::string::npos
+            && version.find("another EAWR version") != std::string::npos, "a record of another version is refused by both tags");
+        expect(refusal(restored, saved.value(), std::string(64, 'b')).find("AI scripts or AI data") != std::string::npos,
+            "a record of another closure is refused for its scripts or data");
+        expect(refusal(mismatched, saved.value(), identity).find("battle settings") != std::string::npos,
+            "a record of another configuration is refused for its settings");
     }
     expect(misspelled && !misspelled.value().constants.uses_fog_space,
         "TCFA-11: omitted space AI fog retains the stock False fallback");

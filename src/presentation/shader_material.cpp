@@ -1,5 +1,9 @@
 #include "eawr/presentation/shader_material.hpp"
+#include "eawr/presentation/shader_object_space.hpp"
+#include "eawr/presentation/translated_camera.hpp"
+#include "eawr/core/text.hpp"
 #include "shader_diagnostic.hpp"
+#include "godot/land_fog_shader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,8 +54,8 @@ std::size_t plan_bytes(const shader_evaluation::Plan& plan) {
     return bytes;
 }
 std::size_t program_bytes(const Program& program) {
-    std::size_t bytes = sizeof(program) + program.material.program.capacity() + program.material.technique.capacity()
-        + program.material.pass_name.capacity() + program.blend_on_program.capacity() + plan_bytes(program.vertex.updates) + plan_bytes(program.fragment.updates)
+    std::size_t bytes = sizeof(program) + sizeof(std::string) + program.material.program_text().capacity() + program.material.technique.capacity()
+        + program.material.pass_name.capacity() + (program.blend_on_program ? sizeof(std::string) + program.blend_on_program->capacity() : 0U) + plan_bytes(program.vertex.updates) + plan_bytes(program.fragment.updates)
         + (program.vertex.uniforms.capacity() + program.fragment.uniforms.capacity()) * sizeof(Uniform)
         + program.textures.capacity() * sizeof(Texture) + program.parameters.capacity() * sizeof(ParameterRecipe);
     for (const auto& parameter : program.parameters) bytes += parameter.name.capacity();
@@ -102,11 +106,16 @@ const runtime::ReflectedInterface& interface_port(const runtime::StageArtifact& 
     require(interpolation == port.interpolation && found->centroid == port.centroid, "interpolation disagrees with reflection");
     return *found;
 }
-std::string vertex_input(const runtime::ReflectedInterface& item, const lower::Port& port, std::uint32_t& semantics) {
+std::string vertex_input(const runtime::ReflectedInterface& item, const lower::Port& port, std::uint32_t& semantics, bool packed_uv, bool grass) {
     const auto type = port.type;
     require(item.source.availability == runtime::AssociationAvailability::public_backend_metadata
         && item.source.semantic.has_value(), "vertex input lacks a qualified source semantic association", diagnostic_codes::semantic);
     const auto& semantic = *item.source.semantic;
+    // SAC-27. The packed layout has ordinary position and normal XYZ.
+    // Posing has consumed normal W. There is only one two-component UV.
+    if (packed_uv && port.read_mask)
+        require(!semantic.index && (semantic.usage == 0U || semantic.usage == 3U || semantic.usage == 5U),
+            "vertex input absent from packed layout", diagnostic_codes::semantic);
     if (port.read_mask && semantic.usage < 16U && semantic.index < 2U) semantics |= vertex_semantic_bit(semantic.usage, semantic.index);
     require(semantic.index == 0U || (semantic.usage == 5U && semantic.index == 1U), "unsupported vertex semantic index", diagnostic_codes::semantic);
     require(type.scalar == lower::Scalar::floating, "unsupported vertex input scalar");
@@ -121,16 +130,16 @@ std::string vertex_input(const runtime::ReflectedInterface& item, const lower::P
     };
     switch (semantic.usage) {
     case 0U:
-        if (type.width == 4U) return "vec4(VERTEX.x, -VERTEX.z, VERTEX.y, 1.0)";
-        return vector("eawr_asset_vector(VERTEX)", 3U);
+        if (type.width == 4U) return "eawr_mesh_point(VERTEX, MODEL_MATRIX)";
+        return vector("eawr_mesh_point(VERTEX, MODEL_MATRIX).xyz", 3U);
     case 3U:
-        return vector("eawr_asset_vector(NORMAL)", 3U);
+        return vector("eawr_mesh_vector(NORMAL)", 3U);
     case 5U:
-        return vector(semantic.index ? "UV2" : "UV", 2U);
+        return vector(semantic.index ? "UV2" : packed_uv || grass ? "(UV * 4096.0)" : "UV", 2U);
     case 6U:
-        return vector("eawr_asset_vector(TANGENT)", 3U);
+        return vector("eawr_mesh_vector(TANGENT)", 3U);
     case 7U:
-        return vector("eawr_asset_vector(CUSTOM0.x * TANGENT + CUSTOM0.y * NORMAL + CUSTOM0.z * cross(NORMAL, TANGENT))", 3U);
+        return vector("eawr_mesh_vector(CUSTOM0.x * TANGENT + CUSTOM0.y * NORMAL + CUSTOM0.z * cross(NORMAL, TANGENT))", 3U);
     case 10U:
         require(type.width == 4U, "color input must be float4"); return "COLOR";
     default: throw Failure{"unsupported vertex input semantic", diagnostic_codes::semantic};
@@ -188,6 +197,7 @@ struct RenderVariant final {
     bool alpha_one{};   // the stage's alpha plays no part (blend_add and blend_mul must see alpha 1)
     bool depth_write{true};
     shader_states::Cull cull{shader_states::Cull::counter_clockwise};
+    bool fog{true};     // false: the pass switches the distance fog off (S-37)
     std::optional<std::pair<shader_states::Compare, std::uint32_t>> alpha_test; // compare and reference (0..255)
     [[nodiscard]] bool writes_alpha() const noexcept { return blend != Blend::none || alpha_test.has_value(); }
     [[nodiscard]] RenderPass pass() const noexcept {
@@ -256,7 +266,7 @@ RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::o
     // Every field outside the realized set must stay at its baseline.
     constexpr std::array realized{Field::depth_write, Field::cull, Field::alpha_test, Field::alpha_compare, Field::alpha_reference,
         Field::blend_enabled, Field::blend_source, Field::blend_destination, Field::blend_operation, Field::separate_alpha,
-        Field::alpha_source, Field::alpha_destination, Field::alpha_operation};
+        Field::alpha_source, Field::alpha_destination, Field::alpha_operation, Field::fog_enabled};
     std::string refused;
     for (const auto& [field, literal] : value) {
         if (std::ranges::find(realized, field) != realized.end() || literal == baseline_of(field)) continue;
@@ -266,6 +276,7 @@ RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::o
     using shader_states::BlendFactor;
     RenderVariant variant;
     variant.depth_write = std::get<bool>(value.at(Field::depth_write));
+    variant.fog = std::get<bool>(value.at(Field::fog_enabled));
     variant.cull = std::get<shader_states::Cull>(value.at(Field::cull));
     if (std::get<bool>(value.at(Field::alpha_test))) {
         const auto* reference = std::get_if<std::uint32_t>(&value.at(Field::alpha_reference));
@@ -296,22 +307,38 @@ RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::o
     }
     return variant;
 }
-std::string render_mode(const RenderVariant& variant) {
+bool scene_light(shader_bindings::EngineInput input) {
+    using E = shader_bindings::EngineInput;
+    return input == E::sh_all || input == E::sh_fill || input == E::sun_diffuse || input == E::sun_specular;
+}
+std::string render_mode(const RenderVariant& variant, const bool receiver, const bool alpha_depth_prepass, const bool engine_vertex) {
     using shader_states::Cull;
-    std::string mode = "unshaded";
+    std::string mode = receiver ? "ambient_light_disabled, specular_disabled" : "unshaded";
     if (variant.blend != RenderVariant::Blend::none) {
         mode += variant.blend == RenderVariant::Blend::add ? ", blend_add" : variant.blend == RenderVariant::Blend::multiply ? ", blend_mul" : ", blend_mix";
     }
     // Godot draws depth for opaque materials only by default; a blended one needs an explicit choice either way.
     if (!variant.depth_write) mode += ", depth_draw_never";
     else if (variant.pass() == RenderPass::transparent) mode += ", depth_draw_always";
+    // Godot gives a see-through surface no shadow. A pass like BatchMeshGloss.fx blends always, draws at full opacity and writes
+    // depth: with this mode its opaque pixels cast like those of a solid surface (S-30).
+    if (alpha_depth_prepass) mode += ", depth_prepass_alpha";
     // The mesh upload swaps winding for the hand adapters' Godot back culling, which is the source's baseline
     // counter-clockwise culling (the retail default keeps the faces that wind clockwise): the translated materials draw the
     // same uploaded meshes, so counter-clockwise culling is Godot back culling and source clockwise culling is front
     // culling. The opposite mapping drew a hull inside-out and dropped a planet entirely (rig capture, legacy #3824).
     mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_front" : ", cull_back";
-    return mode + ", skip_vertex_transform";
+    return engine_vertex ? mode : mode + ", skip_vertex_transform";
 }
+// SAC-39. A program that puts the vertex where the engine would leaves it to the engine. The solid variant then writes no
+// position at all, so the engine can draw its depth and its shadow like those of any plain surface, many at a time. A
+// see-through one cannot be left out of the depth passes that way, but it takes the same formula, so that a layer over a
+// solid hull lies exactly on it.
+bool engine_vertex(const Program& program, const RenderVariant& variant) {
+    return program.engine_position && variant.blend == RenderVariant::Blend::none && variant.depth_write;
+}
+constexpr std::string_view engine_formula = "PROJECTION_MATRIX * vec4((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)";
+constexpr std::string_view sky_mark = "    // sky\n";
 // The fragment tail after ALBEDO: alpha for a blended or tested pass, and the alpha test itself.
 std::string alpha_epilogue(const RenderVariant& variant, const std::string& local) {
     std::string out;
@@ -336,20 +363,60 @@ std::string alpha_epilogue(const RenderVariant& variant, const std::string& loca
 // opaque or alpha-mixed pass is blended; an additive or multiplied pass keeps its colour (the installed additive effects
 // write a constant factor, S-37).
 // `eawr_distance_fog_enabled` is 1 while the environment's fog-enable byte is set (R-FOG-01), else 0, and the blend factor is
-// forced to 1 (no blend) without it: the generic D3D9 rule with the device fog state off; that the engine turns that state
-// off with the environment's fog is unverified (G-FOG-01, S-37). A computed factor is already 1 with fog off, but an
-// effect that writes a constant factor other than 1 (the solid-colour effect writes 0) would otherwise draw the fog colour.
+// forced to 1 (no blend) without it, as the original turns the device's fog state off with the environment's fog (R-FOG-08).
+// The factor itself does not say that the fog is off: an effect gets the real range then too (R-FOG-10), and one that writes
+// a constant factor other than 1 (the solid-colour effect writes 0) would draw the fog colour.
 inline constexpr std::string_view fog_factor_varying = "eawr_fog_factor", fog_color_uniform = "eawr_distance_fog_color",
     fog_enabled_uniform = "eawr_distance_fog_enabled";
 inline constexpr std::uint32_t usage_fog = 11U;
 bool fog_blends(const RenderVariant& variant) noexcept {
-    return variant.blend == RenderVariant::Blend::none || variant.blend == RenderVariant::Blend::mix;
+    return variant.fog && (variant.blend == RenderVariant::Blend::none || variant.blend == RenderVariant::Blend::mix);
+}
+// SAC-28: our fog of war stage in every translated program that does not read the fog of war itself, so that one admitted
+// program serves space and land. It multiplies the finished stored colour, before the distance fog, as our own shaders do
+// (FOW-01, R-FOG-06). `eawr_fog_of_war` is 0 until the renderer declares the surface a consumer: 1 takes the exact cell the
+// pixel stands in, 2 the ground's soft edge and its colour out of sight (LC-87). `eawr_fog_at_place` reads both at the
+// object's own place (FOW-06).
+constexpr std::string_view fog_of_war_vertex =
+    "    eawr_fog_world_position = eawr_fog_at_place ? MODEL_MATRIX[3].xyz : (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n";
+constexpr std::string_view fog_of_war_fragment = "    if (eawr_fog_of_war != 0) ALBEDO *= eawr_translated_fog();\n";
+// SAC-30. Keep one admitted program per blend choice. Without a shadowing
+// sun (including the prewarm viewport) the effect's colour goes straight to
+// emission. With one, light() supplies only the same factor as our adapters.
+constexpr std::string_view shadow_declarations = R"GODOT(
+uniform bool eawr_receive_shadows = false;
+uniform vec3 eawr_shadow_floor = vec3(0.5);
+void light() {
+    if (LIGHT_IS_DIRECTIONAL && eawr_receive_shadows) {
+        DIFFUSE_LIGHT += mix(eawr_shadow_floor, vec3(1.0), ATTENUATION);
+    }
+}
+)GODOT";
+constexpr std::string_view shadow_fragment = R"GODOT(
+    if (!eawr_receive_shadows) {
+        EMISSION = ALBEDO;
+        ALBEDO = vec3(0.0);
+    }
+)GODOT";
+// SAC-29. A sampled pass keeps its own coordinate calculation, result
+// swizzle and arithmetic. Replace only the typed texture call prefix.
+std::string sampled_source(const lower::LoweredStage& stage, const std::set<std::string>& fog_samplers) {
+    std::string source;
+    std::size_t next{};
+    for (const auto& sample : stage.samples) {
+        if (!fog_samplers.contains(stage.uniforms[sample.uniform].emitted_name)) continue;
+        source.append(stage.function_source, next, sample.begin - next);
+        source += "eawr_sample_fog(";
+        next = sample.coordinates;
+    }
+    source.append(stage.function_source, next);
+    return source;
 }
 // `fogged` is written by the vertex stage (it writes a FOG output) and read by the fragment stage of the same material.
 void reconcile_ports(const runtime::StageArtifact& artifact, const lower::LoweredStage& stage,
     std::string& declarations, std::string& body, bool vertex, std::uint32_t& semantics, const RenderVariant& variant,
-    const LinkWidths& widths, bool& fogged) {
-    std::string arguments;
+    const LinkWidths& widths, bool& fogged, const bool fog_of_war, bool packed_uv = false,
+    std::string arguments = {}, const bool like_engine = false, const bool by_engine = false, const bool grass = false) {
     bool position{}, color{};
     std::set<std::tuple<lower::Direction, std::optional<std::uint32_t>, std::uint32_t>> locations;
     std::size_t index{};
@@ -366,7 +433,7 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
                 : LinkKey{port.layout.location.value_or(0U), port.layout.component.value_or(0U)};
             require(locations.emplace(port.direction, std::optional<std::uint32_t>(key.first), key.second).second,
                 "duplicate stage port location");
-            if (vertex && input) body += " = " + vertex_input(reflected, port, semantics);
+            if (vertex && input) body += " = " + vertex_input(reflected, port, semantics, packed_uv, grass);
             else if (vertex || input) {
                 const auto name = varying(artifact, port);
                 const auto found = widths.find(link_key(artifact, port));
@@ -422,11 +489,19 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         // Compatibility switches triangle draws to points when POINT_SIZE is used.
         // The qualified producer default stays local to the translated stage.
         if (port.builtin == lower::Builtin::point_size) continue;
-        if (port.builtin == lower::Builtin::position) body += std::string(shadow_position_guard)
+        if (port.builtin == lower::Builtin::position && by_engine) continue;
+        if (port.builtin == lower::Builtin::position && like_engine) body += "    POSITION = " + std::string(engine_formula) + ";\n"
+            "    if (" + std::string(background_uniform) + " > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n";
+        else if (port.builtin == lower::Builtin::position) body += std::string(shadow_position_guard)
             + "    } else {\n"
             "        POSITION = " + local + ";\n"
             "        POSITION.y *= sign(PROJECTION_MATRIX[1][1]);\n"
             "        POSITION.z = CLIP_SPACE_FAR < 0.0 ? " + depth_expression(true) + " : " + depth_expression(false) + ";\n"
+            // S-41: that difference of two large numbers loses about a unit of depth far away. The engine's own depth for the same
+            // distance does not; it takes its place unless the effect moved the depth by more than such an error.
+            "        float eawr_depth = PROJECTION_MATRIX[3][2] - PROJECTION_MATRIX[2][2] * POSITION.w;\n"
+            "        if (abs(POSITION.z - eawr_depth) <= 1.0e-6 * abs(POSITION.w)) POSITION.z = eawr_depth;\n"
+            "        if (" + std::string(background_uniform) + " > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n"
             "    }\n";
         else if (vertex) {
             const auto found = widths.find(link_key(artifact, port));
@@ -443,8 +518,11 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         }
         else {
             body += "    ALBEDO = " + (variant.blend == RenderVariant::Blend::multiply ? "clamp(" + local + ".rgb, vec3(0.0), vec3(1.0))" : local + ".rgb") + ";\n";
+            // A multiplied pass takes its colour from behind it, which is darkened already.
+            if (fog_of_war && variant.blend != RenderVariant::Blend::multiply) body += fog_of_war_fragment;
             if (fogged && fog_blends(variant)) body += "    ALBEDO = mix(" + std::string(fog_color_uniform) + ", ALBEDO, mix(1.0, "
-                + std::string(fog_factor_varying) + ", " + std::string(fog_enabled_uniform) + "));\n";
+                + std::string(fog_factor_varying) + ", " + std::string(fog_enabled_uniform) + " * step("
+                + std::string(background_uniform) + ", 0.5)));\n";
             body += alpha_epilogue(variant, local);
         }
     }
@@ -482,7 +560,7 @@ LinkWidths link(const runtime::StageArtifact& vertex_artifact, const lower::Lowe
     }
     return widths;
 }
-std::string sampler_hints(const assets::EffectView& effect, const shader_bindings::SamplerBinding& binding) {
+std::string sampler_hints(const assets::EffectView& effect, const shader_bindings::SamplerBinding& binding, std::string& note) {
     require(binding.elements.size() == 1U && binding.value < effect.values.size()
         && effect.values[binding.value].sampler_elements.size() == 1U, "unsupported sampler array");
     const auto normalized = shader_states::normalize_sampler(effect, effect.values[binding.value].sampler_elements[0U]);
@@ -499,6 +577,11 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
         throw Failure{std::move(detail)};
     }
     auto states = shader_states::sampler_defaults();
+    // An effect leaves what its sampler does not name to the engine, and that filters linearly with mipmaps (MCL-06). So do our own
+    // shaders. The files of the ground meshes, for one, name only their textures.
+    for (auto& state : states)
+        if (state.field == shader_states::Field::min_filter || state.field == shader_states::Field::mag_filter
+            || state.field == shader_states::Field::mip_filter) state.literal = shader_states::Filter::linear;
     for (const auto& assignment : normalized.value().assignments) {
         require(assignment.literal.has_value(), "unresolved sampler state");
         const auto found = std::find_if(states.begin(), states.end(), [&](const auto& item) { return item.field == assignment.field; });
@@ -510,8 +593,9 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
     using namespace shader_states;
     const auto* address = std::get_if<Address>(&value(Field::address_u));
     const auto* minimum = std::get_if<Filter>(&value(Field::min_filter));
+    const auto* magnified = std::get_if<Filter>(&value(Field::mag_filter));
     const auto* mipmap = std::get_if<Filter>(&value(Field::mip_filter));
-    require(address && minimum && mipmap, "sampler state literal type is incompatible", diagnostic_codes::resource);
+    require(address && minimum && magnified && mipmap, "sampler state literal type is incompatible", diagnostic_codes::resource);
     const auto u = *address;
     require(value(Field::address_u) == value(Field::address_v) && (u == Address::wrap || u == Address::clamp),
         "sampler addressing is not representable");
@@ -522,25 +606,97 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
     // viewer's anisotropic sampling (its level is the viewport render profile's, as for the hand adapters); the effect's own
     // MaxAnisotropy is that profile's job. The original hands the effect's sampler states to the Direct3D 9 device unchanged,
     // and the viewer's anisotropic sampling magnifies linearly whichever of the two the effect names.
-    const bool anisotropic = min == Filter::anisotropic
-        && (value(Field::mag_filter) == Literal{Filter::anisotropic} || value(Field::mag_filter) == Literal{Filter::linear})
-        && (mip == Filter::anisotropic || mip == Filter::linear);
-    require(anisotropic || (value(Field::min_filter) == value(Field::mag_filter) && (min == Filter::point || min == Filter::linear)
-        && (mip == Filter::none || mip == Filter::linear)), "sampler filtering is not representable: " + text(Field::min_filter) + ","
-            + text(Field::mag_filter) + "," + text(Field::mip_filter) + "," + text(Field::anisotropy));
+    const auto mag = *magnified;
+    const bool exact = (min == Filter::anisotropic && (mag == Filter::anisotropic || mag == Filter::linear)
+            && (mip == Filter::anisotropic || mip == Filter::linear))
+        || (min == mag && (min == Filter::point || min == Filter::linear) && (mip == Filter::none || mip == Filter::linear));
+    // The viewer has one filter for both directions. Any other mix takes the one for minification, which most of a picture is, and
+    // is named in the log; an effect is not refused for it.
+    if (!exact) note = "its texture filter is drawn as the nearest one there is (" + text(Field::min_filter) + ", "
+        + text(Field::mag_filter) + ", " + text(Field::mip_filter) + ")";
     require(value(Field::lod_bias) == Literal{0.0F} && value(Field::max_mip) == Literal{std::uint32_t{0U}}
-        && (anisotropic || value(Field::anisotropy) == Literal{std::uint32_t{1U}}) && value(Field::srgb_texture) == Literal{false},
-        "sampler LOD or color conversion is not qualified: " + text(Field::lod_bias) + "," + text(Field::max_mip) + ","
-            + text(Field::anisotropy) + "," + text(Field::srgb_texture));
-    if (anisotropic) return std::string("filter_linear_mipmap_anisotropic") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
-    return std::string(min == Filter::point ? "filter_nearest" : "filter_linear")
-        + (mip == Filter::none ? "" : "_mipmap") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
+        && value(Field::srgb_texture) == Literal{false}, "sampler LOD or color conversion is not qualified: " + text(Field::lod_bias) + ","
+            + text(Field::max_mip) + "," + text(Field::srgb_texture));
+    return std::string(min == Filter::point ? "filter_nearest" : "filter_linear") + (mip == Filter::none ? "" : "_mipmap")
+        + (min == Filter::anisotropic && mip != Filter::none ? "_anisotropic" : "") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
 }
 // Whether the effect parameter at `index` is the engine-fed team colour (see Program::colorization).
+// The text of the effect's first parameter with this name, empty when there is none.
+std::string_view parameter_text(const assets::EffectView& effect, const std::string_view name) {
+    for (const auto& parameter : effect.parameters) {
+        if (parameter.value >= effect.values.size()) continue;
+        const auto& value = effect.values[parameter.value];
+        if (value.type >= effect.types.size() || effect.types[value.type].name != name || value.object_slots.size() != 1U) continue;
+        const auto slot = value.object_slots.front();
+        if (!slot || slot >= effect.objects.size() || effect.objects[slot].kind != assets::EffectValueKind::text) return {};
+        const auto& bytes = effect.objects[slot].bytes;
+        const auto end = std::ranges::find(bytes, std::byte{});
+        return {reinterpret_cast<const char*>(bytes.data()), static_cast<std::size_t>(end - bytes.begin())};
+    }
+    return {};
+}
+// S-42. The original knows eight phase words, in any case. An effect with another word, or with none, stays among the solid objects.
+bool solid_phase(const assets::EffectView& effect) {
+    constexpr std::array<std::string_view, 7> other_phases{
+        "TerrainMesh", "Fissure", "Occluded", "Shadow", "Water", "Transparent", "Heat"};
+    const auto phase = parameter_text(effect, "_ALAMO_RENDER_PHASE");
+    return std::ranges::none_of(other_phases, [phase](const auto word) { return core::iequals(phase, word); });
+}
+// FOW-04. The shadows of the units darken the finished picture between two phases; what is drawn later keeps its light.
+bool before_unit_shadows(const assets::EffectView& effect) {
+    constexpr std::array<std::string_view, 4> later{"Shadow", "Water", "Transparent", "Heat"};
+    const auto phase = parameter_text(effect, "_ALAMO_RENDER_PHASE");
+    return std::ranges::none_of(later, [phase](const auto word) { return core::iequals(phase, word); });
+}
+// The value of the effect's first parameter with this name when it is one number, else `fallback`.
+float parameter_number(const assets::EffectView& effect, const std::string_view name, const float fallback) {
+    for (const auto& parameter : effect.parameters) {
+        if (parameter.value >= effect.values.size()) continue;
+        const auto& value = effect.values[parameter.value];
+        if (value.type >= effect.types.size() || effect.types[value.type].name != name) continue;
+        if (effect.types[value.type].kind != assets::EffectValueKind::floating || value.bytes.size() != sizeof(float)) return fallback;
+        std::array<std::byte, sizeof(float)> bytes{};
+        std::ranges::copy(value.bytes, bytes.begin());
+        return std::bit_cast<float>(bytes);
+    }
+    return fallback;
+}
 bool is_colorization(const assets::EffectView& effect, std::size_t index) {
     if (index >= effect.parameters.size() || effect.parameters[index].value >= effect.values.size()) return false;
     const auto& value = effect.values[effect.parameters[index].value];
     return value.type < effect.types.size() && effect.types[value.type].name == colorization_parameter;
+}
+// A preshader can produce both an object-space vector and a shared clock.
+// Follow the same lanes as shader_preshader::evaluate once at binding time.
+template<class Sources>
+void collect_writes(const shader_evaluation::Preshader& run, const Sources& sources, std::map<std::size_t, unsigned>& writes) {
+    using namespace shader_preshader;
+    std::vector<unsigned> input(run.program.input_floats), scratch(run.program.scratch_floats), output(run.program.output_floats);
+    for (const auto& reg : run.inputs) {
+        if (reg.binding.register_set != assets::EffectRegisterSet::floating4) continue;
+        const auto mask = sources(reg);
+        const auto start = std::size_t{reg.binding.first_register} * 4U;
+        const auto end = std::min(input.size(), start + std::size_t{reg.binding.register_count} * 4U);
+        for (auto i = start; i < end; ++i) input[i] = mask;
+    }
+    // The parser bounds each operand against its file. Read every source
+    // before writing a destination that may overlap it.
+    for (const auto& op : run.program.instructions) {
+        std::array<unsigned, 4> lanes{};
+        for (std::size_t k = 0; k < op.source_count; ++k) {
+            const auto& src = op.sources[k];
+            if (src.bank == Bank::literal) continue;
+            const auto& file = src.bank == Bank::input ? input : src.bank == Bank::output ? output : scratch;
+            for (std::size_t lane = 0; lane < op.width; ++lane)
+                lanes[lane] |= file[src.index + (k == 0U && op.scalar_first ? 0U : lane)];
+        }
+        auto& dst = op.destination.bank == Bank::output ? output : scratch;
+        if (op.operation == Operation::dot)
+            dst[op.destination.index] = lanes[0] | lanes[1] | lanes[2] | lanes[3];
+        else
+            std::copy_n(lanes.begin(), op.width, dst.begin() + op.destination.index);
+    }
+    for (const auto& target : run.targets) writes[target.word] = output[target.element] | changes::first_upload;
 }
 Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& program,
     const runtime::StageArtifact& artifact, const lower::LoweredStage& lowered,
@@ -549,6 +705,24 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
     const auto bindings = shader_bindings::make_program_bindings(effect, program);
     require(bool(bindings), "stage has no typed binding plan");
     Stage out; out.updates = std::move(updates);
+    // Bind once, before choosing storage. A preshader may overwrite only one
+    // component of a named register, or several runs may write different lanes.
+    const auto sources = [&](const shader_evaluation::Uniform& input) {
+        unsigned mask = changes::first_upload;
+        const auto include = [&](shader_bindings::EngineInput engine) {
+            const auto group = changes::dependency(engine);
+            require(group != 0U, "numeric shader input has no update group");
+            mask |= group;
+        };
+        if (input.binding.engine_input) include(*input.binding.engine_input);
+        for (const auto& item : input.operand.parameters) {
+            if (item.engine_input) include(*item.engine_input);
+            else if (is_colorization(effect, item.parameter)) mask |= changes::object;
+        }
+        return mask;
+    };
+    std::map<std::size_t, unsigned> writes;
+    for (const auto& run : out.updates.preshaders) collect_writes(run, sources, writes);
     for (const auto& uniform : lowered.uniforms) {
         if (uniform.read_mask == 0U) continue;
         if (uniform.type.scalar == lower::Scalar::sampler_2d) {
@@ -595,7 +769,7 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
                 && selected->elements[0U].texture.has_value(), "sampler has no typed texture binding");
             const auto& texture = *selected->elements[0U].texture;
             // A texture the effect leaves without a default is supplied by the material's parameter of that name at draw
-            // (the route refuses the surface if the material names none); only a texture with neither is unbound here.
+            // (the route binds the unset texel of UMT-03 if the material names none); only a texture with neither is unbound here.
             require(texture.engine_input || !texture.default_name.empty() || texture.parameter,
                 "sampler texture resource is unbound", diagnostic_codes::resource);
             require(texture.kind == assets::EffectValueKind::texture || texture.kind == assets::EffectValueKind::texture_2d,
@@ -607,8 +781,11 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
                 require(value < effect.values.size() && effect.values[value].type < effect.types.size(), "texture parameter type is invalid");
                 parameter = effect.types[effect.values[value].type].name;
             }
-            declarations += "uniform sampler2D " + uniform.emitted_name + " : " + sampler_hints(effect, *selected) + ";\n";
-            output.textures.push_back({uniform.emitted_name, std::move(parameter), texture.default_name, texture.engine_input});
+            output.textures.push_back({uniform.emitted_name, std::move(parameter), texture.default_name, texture.engine_input,
+                artifact.stage == assets::EffectProgramStage::pixel ? unset_texel(artifact.source_major) : UnsetTexel::refused});
+            const auto hints = sampler_hints(effect, *selected, output.filter_note);
+            if (texture.engine_input == shader_bindings::EngineInput::fog_texture) continue;
+            declarations += "uniform sampler2D " + uniform.emitted_name + " : " + hints + ";\n";
             material.bindings.push_back({uniform.emitted_name, texture.default_name});
             continue;
         }
@@ -662,24 +839,23 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
         require(word <= out.updates.words && uniform.type.width <= out.updates.words - word
             && word >= binding->offset && word - binding->offset + uniform.type.width <= binding->words,
             "uniform register exceeds update plan");
-        const auto instance_engine = [](shader_bindings::EngineInput input) {
-            using E = shader_bindings::EngineInput;
-            return input == E::world || input == E::world_view || input == E::world_view_projection
-                || input == E::world_inverse || input == E::world_view_inverse || input == E::eye_object_position
-                || input == E::sun_object_direction || input == E::light_scale || input == E::distance_fade
-                || input == E::skin_palette;
-        };
-        // The team colour differs per entity, so what reads it is written per instance, never into the shared material.
-        const bool per_instance = binding->binding.update == shader_bindings::UpdateDomain::instance
-            || std::any_of(binding->operand.parameters.begin(), binding->operand.parameters.end(),
-                [&](const auto& item) {
-                    return item.engine_input ? instance_engine(*item.engine_input) : is_colorization(effect, item.parameter);
-                });
+        // Hidden registers start at zero. Their operand list inventories
+        // the entire expression, including inputs used only by other outputs.
+        unsigned reads = binding->binding.source == shader_bindings::ConstantSource::preshader
+            ? changes::first_upload : sources(*binding);
+        bool computed{};
+        for (std::size_t lane = 0; lane < uniform.type.width; ++lane) {
+            if (const auto found = writes.find(word + lane); found != writes.end()) {
+                reads |= found->second;
+                computed = true;
+            }
+        }
+        // A single object-dependent lane makes the entire register private.
+        const bool per_instance = (reads & (changes::motion | changes::object)) != 0U;
         auto& values = per_instance ? output.instance_defaults : material.bindings;
         require(!per_instance || values.size() < 16U, "instance uniform slot budget exceeded", diagnostic_codes::limit);
-        declarations += std::string(per_instance ? "instance uniform " : "uniform ") + type_name(uniform.type) + " "
-            + uniform.emitted_name + (per_instance ? " : instance_index(" + std::to_string(values.size()) + ")" : "") + ";\n";
-        out.uniforms.push_back({uniform.emitted_name, uniform.type, word, values.size(), per_instance});
+        if (!per_instance) declarations += "uniform " + type_name(uniform.type) + " " + uniform.emitted_name + ";\n";
+        out.uniforms.push_back({uniform.emitted_name, uniform.type, word, values.size(), per_instance, reads, computed});
         assets::ParameterValue initial = std::int32_t{0};
         if (uniform.type.scalar == lower::Scalar::floating) {
             if (uniform.type.width == 1U) initial = 0.0F;
@@ -689,6 +865,113 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
         values.push_back({uniform.emitted_name, initial});
     }
     return out;
+}
+// Bind only direct register reads. The vertex wrapper gets the per-slot model matrix even in
+// the depth and shadow draws. Camera and sun are scene inputs, independent of the current pass.
+struct BatchVertex {
+    std::string parameters, arguments, setup;
+    std::array<bool, 16> derived{};
+    bool ready{};
+};
+BatchSupport plan_batch(const Program& program, BatchVertex& batch) {
+    using E = shader_bindings::EngineInput;
+    // A computed output can stay on the CPU alongside GPU placement if it only
+    // needs light scale, time or team colour. It still prevents grouping.
+    bool computed{}, palette{};
+    if (program.instance_defaults.size() == 16U) return BatchSupport::slots;
+    bool world{}, view{}, projection{}, inverse{}, eye{}, sun{}, inverse_view{};
+    std::string assignments;
+    for (const auto* stage : {&program.vertex, &program.fragment}) for (const auto& reg : stage->uniforms) {
+        if (!reg.instance) continue;
+        // A computed lane can vary independently of the direct binding's name.
+        // Never bake it into the group, even for an otherwise keyed light or colour.
+        if (reg.computed) {
+            if (reg.reads & changes::motion) return BatchSupport::preshader;
+            computed = true;
+            continue;
+        }
+        const auto& bindings = stage->updates.uniforms;
+        const auto it = std::find_if(bindings.begin(), bindings.end(), [&](const auto& u) {
+            return reg.word >= u.offset && reg.word - u.offset < u.words;
+        });
+        if (it == bindings.end()) return BatchSupport::unsupported;
+        const auto& binding = it->binding;
+        // Exact colour and light scale are already part of the grouping key. Aliases may
+        // resolve to different providers and must keep the evaluator on the individual RID.
+        if (binding.engine_input == E::light_scale || (!binding.engine_input && program.colorization
+            && binding.parameter == program.colorization && it->operand.parameters.size() == 1U)) continue;
+        // Every plant bends by its own value, so it stays out of a group (SAC-40).
+        if (binding.engine_input == E::wind_bend) { computed = true; continue; }
+        const bool bones = binding.engine_input == E::skin_palette;
+        if (!binding.engine_input || stage != &program.vertex || reg.type.scalar != lower::Scalar::floating
+            || binding.register_set != assets::EffectRegisterSet::floating4 || (!bones && binding.shape.elements != 1U))
+            return BatchSupport::unsupported;
+        std::string value;
+        switch (*binding.engine_input) {
+        case E::skin_palette: world = palette = true; value = "eawr_world"; break;
+        case E::world: world = true; value = "eawr_world"; break;
+        case E::world_inverse: inverse = true; value = "eawr_inv"; break;
+        case E::world_view: view = true; value = "eawr_wv"; break;
+        case E::world_view_inverse: inverse_view = true; value = "eawr_wvi"; break;
+        case E::world_view_projection: projection = true; value = "eawr_wvp"; break;
+        case E::eye_object_position: eye = inverse = true; value = "eawr_local_eye"; break;
+        case E::sun_object_direction: sun = inverse = true; value = "eawr_local_sun"; break;
+        default: return BatchSupport::unsupported;
+        }
+        const auto& shape = binding.shape;
+        if (bones) {
+            // SAC-27 poses vertices before the effect. All 24 entries are the same
+            // source-basis 4x3, with the last component removed from each row.
+            if (shape.rows != 4U || shape.columns != 3U || shape.elements != 24U) return BatchSupport::palette;
+            const auto row = (reg.word - it->offset) / 4U;
+            value = shape.value_class == assets::EffectValueCategory::column_matrix
+                ? "transpose(eawr_world)[" + std::to_string(row % 3U) + "]"
+                : "vec4(eawr_world[" + std::to_string(row % 4U) + "].xyz, 0.0)";
+        } else if (shape.rows == 4U && shape.columns == 4U) {
+            // current() provides a column-major matrix as logical row-order words.
+            // Reproduce shader_evaluation::update's CTAB packing including truncated banks.
+            if (shape.value_class == assets::EffectValueCategory::column_matrix) value = "transpose(" + value + ")";
+            value += "[" + std::to_string((reg.word - it->offset) / 4U) + "]";
+        } else if (shape.rows != 1U || shape.columns == 0U || shape.columns > 4U) {
+            return BatchSupport::unsupported;
+        } else if (shape.value_class == assets::EffectValueCategory::column_matrix) {
+            // A 1 x N column matrix has one component in each register's x lane.
+            // Retain CPU packing instead of broadcasting the eye or sun to every register.
+            return BatchSupport::one_row_column_matrix;
+        } else if (shape.columns < 4U) {
+            value = "vec4(" + truncated(value, 4U, shape.columns);
+            for (auto lane = shape.columns; lane < 4U; ++lane) value += ", 0.0";
+            value += ")";
+        }
+        batch.derived[reg.binding] = true;
+        if (!batch.arguments.empty()) batch.arguments += ", ";
+        batch.parameters += "in " + type_name(reg.type) + " " + reg.name + ", ";
+        batch.arguments += "eawr_slot_" + reg.name;
+        batch.setup += "    " + type_name(reg.type) + " eawr_slot_" + reg.name + " = eawr_single_" + reg.name + ";\n";
+        assignments += "        eawr_slot_" + reg.name + " = " + truncated(value, 4U, reg.type.width) + ";\n";
+    }
+    if (!projection && !world && !view) return BatchSupport::unsupported;
+    batch.setup +=
+        "    if (eawr_from_model) {\n"
+        "        mat4 eawr_scene_view = eawr_private_camera ? eawr_private_view : mat4(eawr_shared_view_0, eawr_shared_view_1, eawr_shared_view_2, eawr_shared_view_3);\n"
+        "        mat4 eawr_scene_projection = eawr_private_camera ? eawr_private_projection : mat4(eawr_shared_projection_0, eawr_shared_projection_1, eawr_shared_projection_2, eawr_shared_projection_3);\n"
+        "        vec4 eawr_scene_eye = eawr_private_camera ? eawr_private_eye : eawr_shared_eye;\n"
+        "        vec4 eawr_scene_sun = eawr_private_camera ? eawr_private_sun : eawr_shared_sun;\n"
+        "        mat4 eawr_world = eawr_effect_world(MODEL_MATRIX);\n";
+    if (inverse) batch.setup += "        mat4 eawr_inv = inverse(eawr_world);\n";
+    if (view || projection || inverse_view) batch.setup += "        mat4 eawr_wv = eawr_scene_view * eawr_world;\n";
+    if (inverse_view) batch.setup += "        mat4 eawr_wvi = inverse(eawr_wv);\n";
+    if (projection) batch.setup += "        mat4 eawr_wvp = eawr_scene_projection * eawr_wv;\n";
+    if (eye) batch.setup += "        vec4 eawr_local_eye = vec4((eawr_inv * eawr_scene_eye).xyz, 1.0);\n";
+    if (sun) batch.setup += "        vec4 eawr_local_sun = eawr_inv * eawr_scene_sun;\n"
+        "        float eawr_length = length(eawr_local_sun);\n"
+        "        eawr_local_sun = eawr_length > 0.0 ? eawr_local_sun / eawr_length : vec4(0.0);\n";
+    batch.setup += assignments + "    }\n";
+    batch.ready = true;
+    if (palette) return BatchSupport::palette;
+    if (computed) return BatchSupport::preshader;
+    if (program.material.pass != RenderPass::opaque) return BatchSupport::pass;
+    return BatchSupport::transform;
 }
 void write(const Stage& stage, const shader_evaluation::Output& output, MaterialDescription& material,
     std::vector<MaterialBinding>& parameters) {
@@ -712,10 +995,33 @@ void write(const Stage& stage, const shader_evaluation::Output& output, Material
         }
     }
 }
+// What a surface keeps for its life: literals and the values of the effect or the material. An engine value and the owner's
+// colour can differ from one frame to the next.
+bool is_fixed(const Program& program, const shader_evaluation::Operand& operand) noexcept {
+    return std::none_of(operand.parameters.begin(), operand.parameters.end(), [&](const auto& item) {
+        return item.engine_input || item.parameter == program.colorization; });
+}
+bool reads_light_scale(const shader_evaluation::Uniform& input) noexcept {
+    const auto is_light_scale = [](const auto& item) { return item.engine_input == shader_bindings::EngineInput::light_scale; };
+    return input.binding.engine_input ? is_light_scale(input.binding) : std::ranges::any_of(input.operand.parameters, is_light_scale);
+}
+// An input of an effect expression names its engine value itself, or reaches it through a parameter. The one engine value that
+// is allowed is the light scale's alpha: the renderer gives it the object's own fade and follows the switch (SAC-33).
+bool is_fixed(const Program& program, const shader_evaluation::ExpressionRun& run, const shader_evaluation::Uniform& input) noexcept {
+    const auto& binding = input.binding;
+    if (binding.source == shader_bindings::ConstantSource::preshader) return false;
+    if (!reads_light_scale(input)) return !binding.engine_input && is_fixed(program, input.operand);
+    if (binding.register_set != assets::EffectRegisterSet::floating4
+        || std::any_of(input.operand.parameters.begin(), input.operand.parameters.end(), [&](const auto& item) {
+            return (item.engine_input && item.engine_input != shader_bindings::EngineInput::light_scale) || item.parameter == program.colorization; })) return false;
+    return std::none_of(run.program.read.begin(), run.program.read.end(), [&](const std::uint32_t element) {
+        const auto place = element / 4U;
+        return place >= binding.first_register && place - binding.first_register < binding.register_count && element % 4U != 3U; });
+}
 } // namespace
 
 Result<Program> assemble(const assets::EffectView& effect, const runtime::StageArtifact& vertex,
-    const runtime::StageArtifact& fragment, const shader_techniques::PassBoundary& pass, Limits limits) {
+    const runtime::StageArtifact& fragment, const shader_techniques::PassBoundary& pass, Limits limits, bool packed_uv) {
     try {
         require(vertex.stage == assets::EffectProgramStage::vertex && fragment.stage == assets::EffectProgramStage::pixel,
             "material stage kinds disagree");
@@ -752,14 +1058,73 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
         if (!fu) return Result<Program>::failure(fu.error());
         Program out;
         out.material.route = MaterialRoute::modern_spatial;
-        std::string declarations = "vec3 eawr_asset_vector(vec3 value) { return vec3(value.x, -value.z, value.y); }\n";
+        std::string declarations = "vec3 eawr_asset_vector(vec3 value) { return vec3(value.x, -value.z, value.y); }\n"
+            "uniform mat4 " + std::string(mesh_frame_uniform) + " = mat4(1.0);\n"
+            "uniform mat4 " + std::string(mesh_place_uniform) + " = mat4(1.0);\nuniform bool " + std::string(merged_uniform) + " = false;\n"
+            "mat4 eawr_placed(mat4 model) {\n"
+            "    mat4 axes = mat4(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, -1.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0));\n"
+            "    return transpose(axes) * model * axes * " + std::string(mesh_place_uniform) + ";\n}\n"
+            // BML-01: the original moved the vertices of a merged object to their place at map load, and nothing else of them. So the
+            // effect sees placed points, the normals of the file, and a world that turns nothing.
+            "mat4 eawr_effect_world(mat4 model) { return " + std::string(merged_uniform) + " ? mat4(1.0) : eawr_placed(model); }\n"
+            "vec4 eawr_mesh_point(vec3 value, mat4 model) {\n"
+            "    vec4 point = " + std::string(mesh_frame_uniform) + " * vec4(eawr_asset_vector(value), 1.0);\n"
+            "    return " + std::string(merged_uniform) + " ? eawr_placed(model) * point : point;\n}\n"
+            // A bone that scales its mesh changes no direction and no length of one.
+            "vec3 eawr_mesh_vector(vec3 value) { return mat3(" + std::string(mesh_frame_uniform) + ") * eawr_asset_vector(value) / length("
+            + std::string(mesh_frame_uniform) + "[0].xyz); }\n";
         std::string vbody, fbody;
         out.vertex = uniforms(effect, vp, vertex, vs.value(), std::move(vu).value(), declarations, out);
         out.fragment = uniforms(effect, fp, fragment, fs.value(), std::move(fu).value(), declarations, out);
+        std::set<std::string> fog_samplers;
+        for (const auto& texture : out.textures)
+            if (texture.engine == shader_bindings::EngineInput::fog_texture) fog_samplers.insert(texture.uniform);
+        // A direct reader replaces its own sampler with the grid. For the
+        // extra stage reserve a unit only when the material has one free.
+        const bool extra_stage = fog_samplers.empty() && out.textures.size() < portable_material_samplers;
+        if (!fog_samplers.empty()) out.fog_of_war = Program::FogOfWar::sampled;
+        else if (extra_stage) out.fog_of_war = Program::FogOfWar::stage;
+        auto vertex_source = sampled_source(vs.value(), fog_samplers);
+        const auto fragment_source = sampled_source(fs.value(), fog_samplers);
+        bool lit{};
         std::set<std::size_t> parameters;
-        for (const auto* stage : {&out.vertex, &out.fragment}) for (const auto& uniform : stage->updates.uniforms)
-            for (const auto& dependency : uniform.operand.parameters)
+        // Everything that is evaluated for a surface can take a value of its material: constants, the inputs of a stage preshader,
+        // and what a state reads, directly or in an effect expression (S-35).
+        // The owner's colour is written per object, so only a uniform can carry it: a state is chosen once, at the upload.
+        for (const auto* stage : {&out.vertex, &out.fragment}) for (const auto& uniform : stage->updates.uniforms) {
+            if (uniform.binding.engine_input && scene_light(*uniform.binding.engine_input)) lit = true;
+            for (const auto& dependency : uniform.operand.parameters) {
                 if (!dependency.engine_input) parameters.insert(dependency.parameter);
+                else if (scene_light(*dependency.engine_input)) lit = true;
+            }
+        }
+        const auto stage_reads = [](const Stage& stage, const shader_bindings::EngineInput input) {
+            const auto operand = [&](const shader_evaluation::Operand& read) {
+                return std::ranges::any_of(read.parameters, [&](const auto& dependency) { return dependency.engine_input == input; });
+            };
+            const auto uniform = [&](const auto& read) { return read.binding.engine_input == input || operand(read.operand); };
+            return std::ranges::any_of(stage.updates.uniforms, uniform)
+                || std::ranges::any_of(stage.updates.preshaders, [&](const auto& run) { return std::ranges::any_of(run.inputs, uniform); })
+                || std::ranges::any_of(stage.updates.states, [&](const auto& state) {
+                       return operand(state.operand) || (state.operand.expression && std::ranges::any_of(state.operand.expression->inputs, uniform)); });
+        };
+        using shader_bindings::EngineInput;
+        out.bends = stage_reads(out.vertex, EngineInput::wind_bend) || stage_reads(out.vertex, EngineInput::wind_grass);
+        out.reads_bend = stage_reads(out.vertex, EngineInput::wind_bend) || stage_reads(out.fragment, EngineInput::wind_bend);
+        const auto collect = [&](const shader_evaluation::Operand& operand, const bool state) {
+            for (const auto& dependency : operand.parameters) {
+                if (dependency.engine_input) continue;
+                if (!is_colorization(effect, dependency.parameter)) parameters.insert(dependency.parameter);
+                else if (state || !parameters.contains(dependency.parameter)) out.changing_state = true;
+            }
+        };
+        for (const auto* stage : {&out.vertex, &out.fragment}) {
+            for (const auto& run : stage->updates.preshaders) for (const auto& input : run.inputs) collect(input.operand, false);
+            for (const auto& state : stage->updates.states) {
+                collect(state.operand, true);
+                if (state.operand.expression) for (const auto& input : state.operand.expression->inputs) collect(input.operand, true);
+            }
+        }
         require(parameters.size() <= limits.uniforms, "surface parameter recipe budget exceeded", diagnostic_codes::limit);
         for (const auto index : parameters) {
             require(index < effect.parameters.size() && effect.parameters[index].value < effect.values.size(), "surface parameter is invalid");
@@ -770,29 +1135,92 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
                 type.rows, type.columns, std::max(1U, type.array_count)}});
             if (is_colorization(effect, index)) out.colorization = index;
         }
-        const auto build = [&](const RenderVariant& chosen, MaterialDescription& material) {
-            auto text = declarations; std::string vertex_body, fragment_body;
+        BatchVertex batch;
+        out.material.pass = variant.pass();
+        out.batch = plan_batch(out, batch);
+        out.clump_centres = parameter_text(effect, "_ALAMO_VERTEX_TYPE") == "alD3dVertGrass";
+        if (out.clump_centres) out.clump_bend = parameter_number(effect, "BendScale", 1.0F);
+        if (out.batch == BatchSupport::transform && (out.clump_centres || stage_reads(out.vertex, EngineInput::wind_grass)))
+            out.batch = BatchSupport::wind;
+        out.derive_transform = batch.ready;
+        if (batch.ready) {
+            declarations += "instance uniform bool eawr_from_model : instance_index(" + std::to_string(out.instance_defaults.size())
+                + ") = false;\nuniform bool eawr_private_camera = false;\n"
+                  "uniform mat4 eawr_private_view;\nuniform mat4 eawr_private_projection;\n"
+                  "uniform vec4 eawr_private_eye;\nuniform vec4 eawr_private_sun;\n";
+            for (const char* name : camera_columns) declarations += "global uniform vec4 " + std::string(name) + ";\n";
+            vertex_source.insert(vertex_source.find('(') + 1U, batch.parameters);
+        } else batch = {};
+        for (auto* stage : {&out.vertex, &out.fragment}) for (auto& reg : stage->uniforms) if (reg.instance) {
+            if (batch.derived[reg.binding]) {
+                reg.derived = true;
+                reg.name = "eawr_single_" + reg.name;
+                out.instance_defaults[reg.binding].name = reg.name;
+            }
+            declarations += "instance uniform " + type_name(reg.type) + " " + reg.name + " : instance_index("
+                + std::to_string(reg.binding) + ");\n";
+        }
+        out.engine_position = shader_object_space::places_like_engine(vp, out.vertex.updates);
+        const auto build = [&](const RenderVariant& chosen, MaterialDescription& material, bool& receiver) {
+            const bool by_engine = engine_vertex(out, chosen);
+            auto text = declarations + "uniform float " + std::string(background_uniform) + " = 0.0;\n"; std::string vertex_body, fragment_body;
+            if (out.fog_of_war != Program::FogOfWar::unavailable) {
+                text += godot_backend::land_fog_declarations;
+                text += godot_backend::translated_fog_declarations;
+            }
+            if (extra_stage) vertex_body = fog_of_war_vertex;
+            vertex_body += batch.setup;
             bool fogged{};
-            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.vertex_semantics, chosen, widths, fogged);
-            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.vertex_semantics, chosen, widths, fogged);
+            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.vertex_semantics, chosen, widths, fogged, extra_stage, packed_uv, batch.arguments,
+                out.engine_position, by_engine, out.clump_centres);
+            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.vertex_semantics, chosen, widths, fogged, extra_stage);
             out.fogged = out.fogged || (fogged && fog_blends(chosen));
+            receiver = lit && chosen.blend != RenderVariant::Blend::multiply;
+            if (receiver) {
+                text += shadow_declarations;
+                // skip_vertex_transform leaves VERTEX in model space. The lighting pass needs
+                // a view-space position, after all reads of the model-space inputs and POSITION.
+                if (!by_engine) vertex_body += "    VERTEX = (MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
+                               "    NORMAL = MODELVIEW_NORMAL_MATRIX * NORMAL;\n";
+                fragment_body += shadow_fragment;
+            }
+            if (by_engine) vertex_body += sky_mark;
             // The mesh upload swaps winding, and native clip positions apply the
             // target Y correction. Baseline source CCW culling therefore maps to
             // Godot front culling rather than its implicit back-cull default.
             material.pass = chosen.pass();
-            material.program = "shader_type spatial;\nrender_mode " + render_mode(chosen) + ";\n" + text
-                + vs.value().function_source + fs.value().function_source
+            auto source = "shader_type spatial;\nrender_mode " + render_mode(chosen, receiver, out.alpha_depth_prepass, by_engine) + ";\n" + text
+                + lower::arithmetic_source(vs.value().arithmetic | fs.value().arithmetic)
+                + vertex_source + fragment_source
                 + "void vertex() {\n" + vertex_body + "}\nvoid fragment() {\n" + fragment_body + "}\n";
-            require(material.program.size() <= limits.source_bytes, "assembled material exceeds source byte budget");
+            require(source.size() <= limits.source_bytes, "assembled material exceeds source byte budget");
+            material.shared_program = std::make_shared<const std::string>(std::move(source));
             material.authored_binormals = (out.vertex_semantics & vertex_semantic_bit(usage_binormal, 0U)) != 0U;
+            material.clump_centres = out.clump_centres && (out.vertex_semantics & vertex_semantic_bit(usage_texcoord, 1U)) != 0U;
+            material.clump_bend = out.clump_bend;
         };
-        build(variant, out.material);
+        // The pass always blends at full strength. A switch on the object's opacity never qualifies. Nor does a pass with an
+        // alpha limit: it has soft edges. The early depth of a blade's middle takes away the ground behind it. The soft edge of
+        // a blade before it, drawn first, would then mix with the empty background and hide that middle.
+        out.alpha_depth_prepass = !blend_state && variant.depth_write && variant.blend == RenderVariant::Blend::mix && !variant.alpha_test;
+        build(variant, out.material, out.shadow_receiver);
+        out.writes_depth = variant.depth_write;
+        out.alpha_limit = variant.alpha_test.has_value();
+        out.opaque_phase = solid_phase(effect);
+        out.before_unit_shadows = before_unit_shadows(effect);
         if (blend_state) {
             // The fragment stage's evaluated state list carries every pass assignment, in plan order.
             out.blend_state = *blend_state;
             MaterialDescription on;
-            build(qualify_states(pass, true), on);
-            out.blend_on_pass = on.pass; out.blend_on_program = std::move(on.program);
+            build(qualify_states(pass, true), on, out.blend_on_shadow_receiver);
+            out.blend_on_pass = on.pass; out.blend_on_program = std::move(on.shared_program);
+            // The renderer takes the pass of the upload, so nothing that comes later may decide between the two.
+            const auto& states = out.fragment.updates.states;
+            require(*blend_state < states.size(), "blend state index is invalid", diagnostic_codes::state);
+            const auto& operand = states[*blend_state].operand;
+            if (operand.expression ? !std::ranges::all_of(operand.expression->inputs, [&](const auto& input) { return is_fixed(out, *operand.expression, input); })
+                    : !is_fixed(out, operand)) out.changing_state = true;
+            out.blend_follows_alpha = operand.expression && std::ranges::any_of(operand.expression->inputs, reads_light_scale);
         }
         out.retained_bytes = program_bytes(out);
         return Result<Program>::success(std::move(out));
@@ -812,6 +1240,25 @@ Instance make_instance(const Program& program) {
     return {program.material, shader_evaluation::make_output(program.vertex.updates),
         shader_evaluation::make_output(program.fragment.updates), program.instance_defaults, false, false};
 }
+std::shared_ptr<const std::string> sky_program(const std::shared_ptr<const std::string>& program) {
+    // The mark stands once, at the end of the vertex stage, where VERTEX is still the untouched one.
+    const auto at = program ? program->find(sky_mark) : std::string::npos;
+    if (at == std::string::npos) return program;
+    auto text = *program;
+    text.replace(at, sky_mark.size(), "    POSITION = " + std::string(engine_formula) + ";\n    POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n");
+    return std::make_shared<const std::string>(std::move(text));
+}
+MaterialDescription drawn_material(const Program& program, const Instance& instance) {
+    auto material = instance.material;
+    if (instance.blend_on) material.shared_program = program.blend_on_program;
+    return material;
+}
+std::int32_t solid_phase_priority(const Program& program) noexcept {
+    return program.alpha_limit ? soft_solid_priority : blended_solid_priority;
+}
+bool blends_with_depth(const Program& program, const Instance& instance) noexcept {
+    return program.writes_depth && instance.material.pass == RenderPass::transparent;
+}
 Result<void> update(const Program& program, shader_evaluation::Inputs inputs, Instance& instance) {
     instance.valid = false;
     if (instance.material.bindings.size() != program.material.bindings.size() || instance.parameters.size() != program.instance_defaults.size())
@@ -829,7 +1276,6 @@ Result<void> update(const Program& program, shader_evaluation::Inputs inputs, In
             if (*enabled != instance.blend_on) {
                 instance.blend_on = *enabled;
                 instance.material.pass = *enabled ? program.blend_on_pass : program.material.pass;
-                instance.material.program = *enabled ? program.blend_on_program : program.material.program;
             }
         }
         write(program.vertex, instance.vertex, instance.material, instance.parameters);

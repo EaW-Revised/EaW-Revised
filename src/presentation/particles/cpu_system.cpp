@@ -5,6 +5,8 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <new>
+#include <stdexcept>
 
 // CPU behavior is ported from the MIT-licensed alo-viewer revision
 // 9bb0053919cc5df8377610d4f91b11d956d6c2f4. DirectX matrices and renderer
@@ -224,7 +226,7 @@ core::Result<void> validate_mesh_binding(const MeshBinding& binding,const MeshSp
 }
 
 CpuSystem::CpuSystem(SystemDefinition definition,const std::uint32_t seed,const std::size_t max_particles,
-                     std::optional<MeshBinding> mesh_binding)
+                     std::optional<MeshBinding> mesh_binding,const ParticleStorage storage)
     :definition_(std::move(definition)),random_state_(seed?seed:1U),max_particles_(max_particles),
      mesh_binding_(std::move(mesh_binding)){
     // PL-01, PS-47: keep raw decode separate from the legacy post-load runtime.
@@ -309,27 +311,34 @@ CpuSystem::CpuSystem(SystemDefinition definition,const std::uint32_t seed,const 
             children_[parent].push_back(child);
     }
     for (const auto& emitter : emitters_) initial_active_.push_back(static_cast<std::uint8_t>(emitter.active));
+    links_particles_=std::any_of(definition_.emitters.begin(),definition_.emitters.end(),
+        [](const auto& emitter){return emitter.translater_id==26;});
     capacities_=emitter_capacity_plan(definition_,mesh_vertex_count_,max_particles_);
-    std::size_t reserved{};
+    std::size_t reserved{},stored{};
     for(std::size_t index=0;index<capacities_.size();++index){
-        if(!emitters_[index].active)capacities_[index].reserved=0;
-        emitters_[index].free_slots.reserve(capacities_[index].reserved);
-        reserved+=capacities_[index].reserved;
+        auto& capacity=capacities_[index];
+        if(!emitters_[index].active)capacity.reserved=0;
+        capacity.stored=storage==ParticleStorage::full?capacity.reserved:std::min(capacity.stored,capacity.reserved);
+        emitters_[index].free_slots.reserve(capacity.stored);
+        reserved+=capacity.reserved;stored+=capacity.stored;
     }
     // PS-19: packed storage is shared, admission and reusable slots are not.
-    particles_.reserve(reserved);
-    std::size_t parent_slots{},links{};
+    particles_.reserve(stored);
+    grows_=storage==ParticleStorage::needed;particle_limit_=reserved;
+    std::size_t parent_slots{},links{},stored_links{};
     const auto link_budget=std::min<std::size_t>(reserved,65536U);
     for(std::size_t index=0;index<children_.size();++index){
-        if(!children_[index].empty())parent_slots+=capacities_[index].reserved;
+        if(!children_[index].empty()){
+            parent_slots+=capacities_[index].stored;event_limit_+=capacities_[index].reserved*2U;
+        }
         for(const auto child:children_[index])if(definition_.emitters[child].creator_id==39){
             const auto extra=std::min(link_budget-links,capacities_[index].reserved);
-            links+=extra;
+            links+=extra;stored_links+=std::min(extra,capacities_[index].stored);
         }
     }
     events_.reserve(parent_slots*2U);
     max_child_instances_=links;
-    child_instances_.reserve(links);
+    child_instances_.reserve(stored_links);
     emitter_start_.assign(definition_.emitters.size(),0.0F);
     schedules_before_.resize(definition_.emitters.size());
     enabled_.assign(definition_.emitters.size(),1U);
@@ -726,6 +735,31 @@ std::size_t CpuSystem::live_child_instances() const{
         [](const ChildInstance& instance){return instance.active;}));
 }
 
+namespace {
+template<class T> void grow(std::vector<T>& values,const std::size_t wanted,const std::size_t limit){
+    if(wanted>values.capacity())values.reserve(std::max(wanted,std::min(values.capacity()+values.capacity()/2,limit)));
+}
+}
+
+bool CpuSystem::make_room(const std::size_t index,const std::size_t count,std::vector<ParentEvent>& events) noexcept{
+    if(!grows_)return true;
+    auto& state=emitters_[index];
+    try{
+        grow(particles_,particles_.size()+count,particle_limit_);
+        // Every slot ever handed out fits, so a death never allocates.
+        grow(state.free_slots,state.next_slot+count-std::min(count,state.free_slots.size()),capacities_[index].reserved);
+        if(!children_[index].empty()){
+            std::size_t parents=count;
+            for(std::size_t emitter=0;emitter<emitters_.size();++emitter)
+                if(!children_[emitter].empty())parents+=emitters_[emitter].live;
+            // This birth's own events, and the deaths of all parents in a later update.
+            grow(events,std::max(events.size()+count,parents),event_limit_);
+        }
+    }catch(const std::bad_alloc&){return false;}
+    catch(const std::length_error&){return false;}
+    return true;
+}
+
 void CpuSystem::spawn_batch(const std::size_t index,const float spawn_time,const Particle* parent,
                             AdvanceStats& stats,std::vector<ParentEvent>& events,const MeshFrame* current_frame){
     const auto& emitter=definition_.emitters[index];
@@ -746,7 +780,8 @@ void CpuSystem::spawn_batch(const std::size_t index,const float spawn_time,const
     }
     auto& state=emitters_[index];
     const std::size_t available=capacities_[index].reserved-state.live;
-    const std::size_t spawn_count=std::min(count,available);
+    std::size_t spawn_count=std::min(count,available);
+    if(spawn_count!=0&&!make_room(index,spawn_count,events))spawn_count=0;
     saturating_add(stats.requested,count);
     if(spawn_count>0&&emitter.creator_id==35&&emitter.mesh_mode==MeshSpawnMode::every_vertex){
         // PS-14: shuffle the complete bound vertex set, then admit/cycle its prefix.
@@ -806,6 +841,8 @@ void CpuSystem::process_events(std::vector<ParentEvent>& events,AdvanceStats& st
                 if(active_instances>=max_child_instances_){
                     ++stats.instances_dropped_at_capacity;continue;
                 }
+                try{grow(child_instances_,child_instances_.size()+1,max_child_instances_);}
+                catch(const std::bad_alloc&){++stats.instances_dropped_at_capacity;continue;}
                 // Retain the per-parent link while its birth gate is closed: a later
                 // detail increase can resume trails without recreating the parent.
                 ChildInstance instance;
@@ -935,9 +972,9 @@ void CpuSystem::follow(Particle& particle,const EmitterMotion& motion) const{
 
 std::size_t CpuSystem::follow_emitter(){
     PhaseTimer timer(measure_phases_ ? &phase_ms_[1] : nullptr);
-    const EmitterMotion motion=emitter_motion();
     std::size_t moved{};
-    for(Particle& particle:particles_){
+    const EmitterMotion motion=links_particles_&&!particles_.empty()?emitter_motion():EmitterMotion{};
+    if(links_particles_)for(Particle& particle:particles_){
         if(definition_.emitters[particle.emitter_index].translater_id!=26||frozen(particle.emitter_index))continue;
         follow(particle,motion);
         ++moved;
@@ -945,6 +982,39 @@ std::size_t CpuSystem::follow_emitter(){
     previous_origin_=origin_;
     previous_basis_=basis_;
     return moved;
+}
+
+bool CpuSystem::grow_for_follow(Vec3& minimum,Vec3& maximum) const noexcept{
+    if(!links_particles_||particles_.empty())return true;
+    const EmitterMotion motion=emitter_motion();
+    const Vec3 center=(minimum+maximum)*0.5F,half=(maximum-minimum)*0.5F;
+    Vec3 moved_center=center+motion.translation,moved_half=half;
+    if(motion.rotation){
+        const Basis3& turn=*motion.rotation;
+        moved_center=origin_+transformed(turn,center-previous_origin_);
+        // follow() turns positions about the emitter, never the radius around them. The box half reaches
+        // |turn|*half; where a row's weights sum to less than one (a shrinking basis) that no longer
+        // covers the radius, which is at most the smallest half.
+        const float radius=std::min({half.x,half.y,half.z});
+        const auto reach=[&half,radius](const float x,const float y,const float z){
+            const float weight=std::abs(x)+std::abs(y)+std::abs(z);
+            return std::abs(x)*half.x+std::abs(y)*half.y+std::abs(z)*half.z+std::max(0.0F,1.0F-weight)*radius;
+        };
+        moved_half={reach(turn.x.x,turn.y.x,turn.z.x),reach(turn.x.y,turn.y.y,turn.z.y),reach(turn.x.z,turn.y.z,turn.z.z)};
+    }
+    // Every value either path rounds is below this sum, a few operations deep; 32 epsilons of it cover both.
+    const auto size=[](const Vec3 value){return std::abs(value.x)+std::abs(value.y)+std::abs(value.z);};
+    float weight=1.0F;
+    if(motion.rotation)weight+=size(motion.rotation->x)+size(motion.rotation->y)+size(motion.rotation->z);
+    const float slack=32.0F*std::numeric_limits<float>::epsilon()*weight
+        *(size(center)+size(half)+size(moved_center)+size(moved_half)+size(origin_)+size(previous_origin_));
+    // Far below the float range, so no particle inside the box can overflow where the box did not.
+    if(!(slack<1.0e24F))return false;
+    // Particles outside the emitter's frame stay where they were: the box holds both places.
+    const Vec3 low=moved_center-moved_half,high=moved_center+moved_half;
+    minimum={std::min(minimum.x,low.x)-slack,std::min(minimum.y,low.y)-slack,std::min(minimum.z,low.z)-slack};
+    maximum={std::max(maximum.x,high.x)+slack,std::max(maximum.y,high.y)+slack,std::max(maximum.z,high.z)+slack};
+    return finite(minimum)&&finite(maximum);
 }
 
 bool CpuSystem::emitter_followed() const noexcept{

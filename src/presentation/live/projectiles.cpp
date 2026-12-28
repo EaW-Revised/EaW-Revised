@@ -61,7 +61,9 @@ std::optional<std::array<double, 3>> projectile_screen_axis(
 }
 
 std::optional<std::array<double, 2>> projectile_facing(const sim::tactical::Projectile& projectile) noexcept {
-    if (projectile.homing) return std::array<double, 2>{wrap(to_double(projectile.yaw)), to_double(projectile.pitch)};
+    // WPJ-44: a grenade that stuck where it landed has no step either.
+    const bool stuck = projectile.locked && projectile.step == sim::math::Vec3{};
+    if (projectile.homing || stuck) return std::array<double, 2>{wrap(to_double(projectile.yaw)), to_double(projectile.pitch)};
     const auto step = vec(projectile.step);
     const double across = std::hypot(step[0], step[1]);
     if (across == 0.0 && step[2] == 0.0) return std::nullopt;
@@ -69,19 +71,27 @@ std::optional<std::array<double, 2>> projectile_facing(const sim::tactical::Proj
     return std::array<double, 2>{yaw, -degrees(std::atan2(step[2], across))};
 }
 
+std::array<double, 3> interpolate_projectile_position(const sim::tactical::Projectile* before,
+                                                      const sim::tactical::Projectile& latest, const double alpha) noexcept {
+    auto position = vec(latest.position);
+    if (before == nullptr) return position;
+    const double t = std::clamp(alpha, 0.0, 1.0);
+    const auto from = vec(before->position);
+    for (std::size_t axis = 0; axis < 3; ++axis) position[axis] = from[axis] + (position[axis] - from[axis]) * t;
+    return position;
+}
+
 std::optional<ProjectilePose> interpolate_projectile(const sim::tactical::Projectile* before,
                                                      const sim::tactical::Projectile& latest, const double alpha) noexcept {
     const auto facing = projectile_facing(latest);
     if (!facing) return std::nullopt;
-    ProjectilePose pose{vec(latest.position), (*facing)[0], (*facing)[1]};
+    ProjectilePose pose{interpolate_projectile_position(before, latest, alpha), (*facing)[0], (*facing)[1]};
     if (before == nullptr) return pose;
     // A straight shot with the same exact displacement has the same facing.
     // Keep all interpolation arithmetic, including wrapping and signed zero.
     const auto start = !before->homing && !latest.homing && before->step == latest.step
         ? facing : projectile_facing(*before);
     const double t = std::clamp(alpha, 0.0, 1.0);
-    const auto from = vec(before->position);
-    for (std::size_t axis = 0; axis < 3; ++axis) pose.position[axis] = from[axis] + (pose.position[axis] - from[axis]) * t;
     if (start) {
         double turn = std::fmod(pose.yaw_degrees - (*start)[0], 360.0);
         if (turn > 180.0) turn -= 360.0;

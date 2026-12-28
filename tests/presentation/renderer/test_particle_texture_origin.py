@@ -177,7 +177,9 @@ class ParticleTextureChainStructure(unittest.TestCase):
         for name in resolvers:
             text = (ROOT / "apps/viewer/src" / name).read_text(encoding="utf-8")
             self.assertNotIn("assets::load_texture(", text, f"{name} loads a particle texture without the chain")
-            self.assertEqual(text.count("load_particle_texture("), 1, name)
+            # Either the authored-name helper (the shared name rule, then this loader) or the loader on a resolved path.
+            loads = text.count("load_particle_texture(") + text.count("load_authored_particle_texture(")
+            self.assertEqual(loads, 1, name)
         # The battle effects resolve (decode and chain) every texture of every effect their looks reference at load,
         # so the first detonation or hit never builds a chain on a battle frame.
         effects = (ROOT / "apps/viewer/src/battle_effects_prepare.cpp").read_text(encoding="utf-8")

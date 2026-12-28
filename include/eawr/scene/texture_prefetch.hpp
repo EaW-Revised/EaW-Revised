@@ -42,9 +42,10 @@ struct TexturePrefetchOptions final {
     std::uint64_t window_bytes{};
     // Called on a reader thread before it decodes a path; tests use it to block or count decodes.
     std::function<void(std::string_view)> decode_hook;
-    // A path the loader already took may be offered again and is decoded again for the next request. Off (the load's
-    // one-shot read-ahead) keeps the first offer for good; a session-long read-ahead (arrivals during a battle, where
-    // every append asks for the textures of the shared hull art once more) turns it on.
+    // A path the loader already took may be offered again and is decoded again for the next request, ahead of queued
+    // paths of later steps. Off keeps the first offer for good. On for the space compose (its cache evicts within a byte
+    // budget and may need a texture again) and for a session-long read-ahead (arrivals during a battle, where every
+    // append asks for the textures of the shared hull art once more).
     bool reoffer_taken{};
 };
 
@@ -68,6 +69,7 @@ struct TexturePrefetchStats final {
     std::uint64_t chain_added_bytes{};// bytes those chains added
     std::uint64_t chain_ms{};         // summed wall time of the readers' chain generation (inside reader_decode_ms)
     std::uint64_t chained_by_loader{};// chains the loader had to generate itself (hint dropped, never offered or not yet started)
+    std::uint64_t unplanned_taken{};  // part of `unplanned`: the path was offered and already served (asked a second time)
 };
 
 // Decode-ahead for the textures a load asks for in a known order. The loader keeps its own order and its own cache; this
@@ -127,7 +129,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::map<std::string, Entry> entries_; // key: lower-case path
-    std::deque<std::string> queue_;        // keys, FIFO
+    std::deque<std::string> queue_;        // keys, in offer order; a repeated offer goes before later steps
     std::uint64_t charged_{};              // bytes held or (estimated) decoding
     unsigned decoding_{};
     bool stopping_{};

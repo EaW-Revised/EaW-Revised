@@ -65,7 +65,9 @@ land play, if the holder disappears or becomes hostile, the simulation looks
 for an eligible allied producer offering the same card to the research
 owner's faction. It moves the completed object there if possible. Otherwise
 the object expires and no longer satisfies prerequisites. Neither path lowers
-any player's numeric tech level.
+any player's numeric tech level. In the debug build the owner, but not the
+allies, loses one level when the object is destroyed
+([WPR-87](../../behaviour/walks/production.md)).
 
 If play continues and a suitable producer becomes available later, the
 current allied limit can allow another paid purchase of the expired tier.
@@ -73,8 +75,8 @@ Completion can raise tech again up to each same-faction ally's cap. This
 requires a new order. Loss alone charges nothing. The stock command centres,
 palace and their pads are not capture points. The default victory condition
 counts all relevant enemy base components. Under the HQ condition, losing
-the last HQ can end the match. A stock repurchase sequence and retail tech
-behaviour on loss or transfer remain unverified.
+the last HQ can end the match. A stock repurchase sequence and tech behaviour
+on an ownership transfer remain unverified.
 
 ## Effect families
 

@@ -82,6 +82,7 @@ struct TempTree final {
     TempTree& operator=(const TempTree&) = delete;
 };
 
+void write(const std::filesystem::path& path, std::string_view value);
 void write_catalog(const std::filesystem::path& root);
 
 eawr::assets::Model model(const std::vector<std::string>& shaders, const std::string& texture,
@@ -127,6 +128,7 @@ bool has(const eawr::scene::Placement& placement, Cause cause, std::string_view 
 // scene_build_tests.cpp
 void conversion_contracts();
 void scene_contracts();
+void no_colorization_contracts();
 
 // scene_issue_tests.cpp
 void scene_issue_contracts(const TempTree& tree, const eawr::data::Catalog& catalog, const std::vector<Record>& records,

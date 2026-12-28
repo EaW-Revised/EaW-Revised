@@ -107,7 +107,8 @@ The factor itself is data: WGM-210 (4x), `galactic::fast_forward_factor_raw`.
 
 ## Network section (legacy EAWR-4043)
 
-The network line also shows sealed lead ticks and input delay in milliseconds at the logical 30 Hz rate.
+The network line also shows sealed lead ticks and input delay in milliseconds at the agreed match speed
+(four ticks are 133 ms at 1x and 67 ms at 2x).
 Per-seat tick time is observed input-frontier cadence, including stalls and packet batching; it is not remote CPU cost.
 The `recv avg/max` figures measure local native-ready-to-consume age for accepted sealed batches when the transport
 provides receipt timestamps. GNS timestamps refer to the native message that made an ordered application frame ready,
@@ -132,8 +133,13 @@ route. The skirmish match and the co-op campaign share the row, the hint and the
 The co-op campaign driver (galaxy and its retained child battles) feeds the same section, and logs `stall-start` and
 `stall-end` lines with the waiting peer and duration, plus one `route` line per peer when its route becomes known. Every wait counts, however short: the `stall-start` log line
 only fires after a second. The verdict reads `network: waiting on peer 1 640 ms` when waits add up to 100 ms or
-more in the last second (or one runs that long now), `game: frame 48 ms, sim 31 ms` when the frame or tick average
-is over one 30 Hz tick, otherwise `ok`. "network" means this machine waited for that peer's inputs: a slow link and a slow peer PC look the same.
+more in the last second (or one runs that long now), `peer slow: peer 1 at 300 ms per tick` when that player's PC and not the
+link explains the wait (legacy EAWR-7528), `game: frame 48 ms, sim 31 ms` when the frame or tick average
+is over one 30 Hz tick, otherwise `ok`. "peer slow" (`verdict=peer-slow` in the log) needs all of: most of the wait is a missing input batch,
+the link is measured and steady (jitter at most 20 ms, loss at most 1 %, route not degraded), and the peer's input tick is at least
+twice what the match speed, our own tick cost and the link's one-way time over the input delay can explain. These limits are ours,
+picked from one owner log (peer ticks of 68 to 504 ms at RTT 85 to 94 ms). Any other wait reads "network", also one for a peer
+whose inputs stopped altogether.
 
 While a match runs, godot.log gets one line every 5 s whether or not the overlay is shown:
 `EAWR net summary seat=0 verdict=ok wait_peer=- wait_ms=0 stalls_per_s=0 stalled_ms_1s=0 longest_ms_10s=0 frame_ms=8.0 sim_ms=5.0 peers=1:route=direct,rtt_ms=80,jitter_ms=5,loss_pct=0.0`.

@@ -418,6 +418,98 @@ void missing_and_faults() {
         expect(session.simulation().completed_tick() == 1 && !session.waiting_for(), "explicit empty batches complete");
 }
 
+// MP-13 (G2, legacy #1434): FoC rounds a command's world position to its encoder's grid. The remake's wire
+// carries every Q24 bit instead, so the issuer and each peer execute the same coordinates.
+void command_coordinates_are_exact() {
+    const auto binding = bindings(2)[0];
+    const auto raw = [](std::int64_t value) { return Fixed::from_raw(value); };
+    const std::vector<sim::math::Vec3> points{
+        {raw(1), raw(-1), raw(0)}, // the smallest step, far under FoC's
+        {raw(12345 * Fixed::scale + 7'654'321), raw(-9'999 * Fixed::scale - 16'777'215), raw(3)},
+        {units(-10'000), units(10'000), raw(1 - Fixed::scale)}};
+    for (const auto& point : points) {
+        for (const tactical::CommandPayload& payload : {tactical::CommandPayload{tactical::MovePayload{point}},
+                 tactical::CommandPayload{tactical::FacePayload{point}}}) {
+            const sim::SeatCommandKey key{5, binding.seat, 0};
+            const net::SeatInput sent{key, require(net::encode_tactical_input(key, binding, {{1}, payload}))};
+            const auto received = require(net::decode_batch(require(net::encode_batch({0, 5, 5, {sent}}))));
+            const auto command = require(net::decode_tactical_input(received.commands.front(), binding));
+            expect(command.payload == payload && command.units == std::vector<sim::EntityId>{1},
+                "MP-13: a decoded command holds the issuer's exact coordinates and units");
+        }
+    }
+}
+
+// #3771: a session keeps the digests of a sender's newest accepted batches only, however long it runs. Inside that window a
+// repeated batch is harmless and a changed one is refused; a batch older than the window is never accepted unverified.
+void batch_digest_window() {
+    constexpr auto window = net::BatchDigests::minimum_window;
+    constexpr std::uint64_t ticks = window + 200;
+    struct Pair {
+        Pair() {
+            for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+                transports.push_back(std::make_unique<FakeTransport>(network, peer));
+                adapters.push_back(std::make_unique<net::TacticalSessionAdapter>(
+                    require(tactical::TacticalSession::create(setup(), content())), executor, bindings(2)));
+                net::SessionOptions options;
+                options.input_delay = 3;
+                options.final_tick_count = ticks + 100;
+                sessions.push_back(require(net::LockstepSession::create(*adapters.back(), *transports.back(),
+                    {{bindings(2)[0].seat, true}, {bindings(2)[1].seat, true}}, options)));
+            }
+        }
+        FakeNetwork network{2};
+        eawr::platform::ThreadWorkerAdapter executor{1};
+        std::vector<std::unique_ptr<FakeTransport>> transports;
+        std::vector<std::unique_ptr<net::TacticalSessionAdapter>> adapters;
+        std::vector<net::LockstepSession> sessions;
+    };
+    const auto run = [&] {
+        auto match = std::make_unique<Pair>();
+        for (std::uint64_t round = 0; round < 4 * ticks && match->sessions[1].received_through(0) < ticks; ++round) {
+            match->network.round = round;
+            for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+                static_cast<void>(require(match->sessions[peer].pump(round)));
+                static_cast<void>(match->adapters[peer]->take_tick());
+            }
+        }
+        expect(match->sessions[1].received_through(0) >= ticks, "the long match reaches its target");
+        return match;
+    };
+    const auto repeat = [&](Pair& match, const std::uint64_t tick, const bool changed) {
+        net::SealedBatch batch{0, tick, tick, {}};
+        if (changed) {
+            const auto binding = bindings(2)[0];
+            const sim::SeatCommandKey key{tick, binding.seat, 0};
+            batch.commands.push_back({key, require(net::encode_tactical_input(key, binding, {{1}, tactical::StopPayload{}}))});
+        }
+        match.network.inbox[1].push_back({0, {0, require(net::encode_batch(batch))}});
+        return match.sessions[1].pump(4 * ticks);
+    };
+    auto match = run();
+    const auto accepted = match->sessions[1].received_through(0);
+    expect(match->sessions[1].retained_batch_digests(0) == window, "a long match retains one window of digests");
+    expect(static_cast<bool>(repeat(*match, accepted - 1, false)), "a repeat of the newest batch is harmless");
+    expect(static_cast<bool>(repeat(*match, accepted - window, false)), "a repeat of the oldest retained batch is harmless");
+    const auto old = repeat(*match, accepted - window - 1, false);
+    expect(!old && old.error().code == net::session_errors::conflicting_duplicate, "a batch older than the window is refused");
+    match = run();
+    const auto changed = repeat(*match, match->sessions[1].received_through(0) - window, true);
+    expect(!changed && changed.error().code == net::session_errors::conflicting_duplicate,
+        "a changed repeat of the oldest retained batch is refused");
+
+    net::BatchDigests digests;
+    net::BatchDigests::Digest row{}; row[0] = 7;
+    digests.restart(100, 103);
+    digests.set(101, row);
+    expect(digests.holds(100) && digests.holds(102) && !digests.holds(99) && !digests.holds(103) && digests.matches(101, row)
+        && !digests.matches(102, row), "restart holds exactly the restored rows");
+    for (std::size_t tick = 0; tick < 3 * window; ++tick) digests.push(row, window / 2);
+    expect(digests.size() == 2 * window, "the window covers four input horizons");
+    digests.push(row, 1);
+    expect(digests.size() == 2 * window, "the window does not shrink with the horizon");
+}
+
 void strict_codec_and_admission() {
     const auto binding = bindings(2)[0];
     const auto input = [&](std::uint64_t tick, std::uint64_t sequence, net::LocalIntent intent) {

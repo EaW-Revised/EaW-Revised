@@ -13,11 +13,13 @@
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/system_font.hpp>
 #include <godot_cpp/variant/color.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,6 +61,9 @@ public:
     // SGC-17: the device widths of a system face's bold request at `pixels`, or null (a cached face, no such table).
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> device_widths(
         const presentation::ui::ResolvedFont& resolved, int pixels);
+    // TCR-07: the size Windows gives the bold request of a face for a line cell of that height (presentation::ui::device_size).
+    [[nodiscard]] std::optional<presentation::ui::DeviceSize> device_size(
+        const presentation::ui::ResolvedFont& resolved, int cell_height, int average = 0) const;
     // The FontFile of a cached face, or null.
     [[nodiscard]] godot::Ref<godot::FontFile> cached_font(std::string_view face) const;
 
@@ -71,6 +76,8 @@ private:
     std::map<std::string, godot::Ref<godot::Font>> gdi_fonts_;
     std::map<std::string, RetailText> retail_texts_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> device_widths_;
+    // The file of a system face's bold request; empty when there is none.
+    [[nodiscard]] godot::PackedByteArray bold_file(const presentation::ui::ResolvedFont& resolved) const;
     [[nodiscard]] godot::Ref<godot::FontFile> command_file(const presentation::ui::CachedFace& cached) const;
 };
 

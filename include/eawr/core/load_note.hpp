@@ -61,6 +61,8 @@ inline constexpr std::string_view duplicate_object_name = "EAWR-LOAD-0005";
 // #9998: an element of a game-object file with no Name attribute (a stray element of a broken mod file). It is left out of
 // the object table; the load goes on and every other object keeps its flags.
 inline constexpr std::string_view nameless_object = "EAWR-LOAD-0006";
+// ML-29: an object, hardpoint or tag name at or past the length FoC's debug build asserts.
+inline constexpr std::string_view long_name = "EAWR-LOAD-0019";
 // #9998: a variant the ten-pass object load left incomplete (a cycle or a long reverse-ordered chain). It stays registered and
 // keeps its own parsed state, as in retail (RGC-74); the load goes on.
 inline constexpr std::string_view incomplete_variant = "EAWR-LOAD-0007";

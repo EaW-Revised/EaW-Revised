@@ -3,6 +3,7 @@
 #include "render_test_support.hpp"
 
 #include "eawr/presentation/particles/ordered_spread.hpp"
+#include "eawr/presentation/particles/slot_marks.hpp"
 
 #include <array>
 #include <chrono>
@@ -148,6 +149,34 @@ void test_ordered_spread() {
     spread_matches_the_serial_loop();
     spread_failure_keeps_a_prefix();
     spread_commit_chain_sees_earlier_commits();
+}
+
+// The slots of a sparse walk come back once each, ascending, whatever order and however often they were marked.
+void test_slot_marks() {
+    particles::SlotMarks marks;
+    const auto read = [&] {
+        std::vector<std::size_t> slots;
+        marks.each([&](const std::size_t slot) { slots.push_back(slot); });
+        return slots;
+    };
+    expect(read().empty(), "a new set has no marks");
+    marks.mark(3);
+    expect(read().empty(), "and takes none before it has slots");
+    marks.reset(200);
+    const std::vector<std::size_t> some{199, 0, 63, 64, 127, 64, 0, 128};
+    marks.mark(some);
+    marks.mark(5);
+    marks.mark(200);
+    marks.mark(100000);
+    expect(read() == std::vector<std::size_t>{0, 5, 63, 64, 127, 128, 199}, "marks come back in slot order, once each, none out of range");
+    marks.reset(65);
+    expect(read().empty(), "a reset forgets every mark");
+    marks.mark(64);
+    marks.mark(65);
+    expect(read() == std::vector<std::size_t>{64}, "and takes the new range");
+    marks.reset(0);
+    marks.mark(0);
+    expect(read().empty(), "no slots, no marks");
 }
 
 } // namespace particle_render_contracts

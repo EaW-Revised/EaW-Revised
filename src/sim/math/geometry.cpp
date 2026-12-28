@@ -3,6 +3,7 @@
 #include "bounds.hpp"
 #include "wide.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -156,7 +157,13 @@ core::Result<Fixed> length_from(const std::int64_t* values, std::size_t count) {
     return core::Result<Fixed>::success(Fixed::from_raw(raw));
 }
 
-std::int64_t normalized_component(std::int64_t component, detail::UInt192 norm_square) {
+// The floor of the square root of a nonzero squared length below 2^128; zero for a longer one (no bracket below).
+std::uint64_t norm_root(const detail::UInt192 norm_square) noexcept {
+    return norm_square.limb[2] == 0 ? detail::floor_sqrt_128(norm_square.limb[1], norm_square.limb[0]) : 0U;
+}
+
+// component / sqrt(norm_square), rounded to nearest, ties to even. `root` is norm_root(norm_square).
+std::int64_t normalized_component(std::int64_t component, detail::UInt192 norm_square, const std::uint64_t root) {
     if (component == 0) {
         return 0;
     }
@@ -165,9 +172,21 @@ std::int64_t normalized_component(std::int64_t component, detail::UInt192 norm_s
     detail::UInt192 numerator_square{};
     static_cast<void>(detail::multiply(numerator, numerator, numerator_square));
 
+    // The search finds the largest value whose square times norm_square is at most numerator^2: floor(numerator / length).
+    // With root <= length < root + 1 it lies between numerator / (root + 1) and numerator / root, one or two values for a
+    // length near one, so the search over the whole range (25 steps) is left for lengths without a root.
     std::uint64_t low = 0;
     std::uint64_t high = static_cast<std::uint64_t>(Fixed::scale);
-    std::uint64_t floor_value = 0;
+    if (root != 0 && root != std::numeric_limits<std::uint64_t>::max()) {
+        // The component is at most the length, so the root is at least its magnitude and both quotients fit.
+        const std::uint64_t magnitude = detail::unsigned_magnitude(component);
+        const std::uint64_t numerator_high = magnitude >> (64U - Fixed::fractional_bits);
+        const std::uint64_t numerator_low = magnitude << Fixed::fractional_bits;
+        std::uint64_t remainder = 0;
+        low = detail::divide_128(numerator_high, numerator_low, root + 1U, remainder);
+        high = std::min(high, detail::divide_128(numerator_high, numerator_low, root, remainder));
+    }
+    std::uint64_t floor_value = low;
     while (low <= high) {
         const std::uint64_t middle = low + (high - low) / 2U;
         detail::UInt192 product{};
@@ -206,9 +225,10 @@ core::Result<Vec2> normalize_impl(Vec2 value) {
         return core::Result<Vec2>::failure(error(
             diagnostic_codes::zero_normalization, "cannot normalize the zero vector"));
     }
+    const std::uint64_t root = norm_root(square);
     return core::Result<Vec2>::success({
-        Fixed::from_raw(normalized_component(raw[0], square)),
-        Fixed::from_raw(normalized_component(raw[1], square)),
+        Fixed::from_raw(normalized_component(raw[0], square, root)),
+        Fixed::from_raw(normalized_component(raw[1], square, root)),
     });
 }
 
@@ -219,10 +239,11 @@ core::Result<Vec3> normalize_impl(Vec3 value) {
         return core::Result<Vec3>::failure(error(
             diagnostic_codes::zero_normalization, "cannot normalize the zero vector"));
     }
+    const std::uint64_t root = norm_root(square);
     return core::Result<Vec3>::success({
-        Fixed::from_raw(normalized_component(raw[0], square)),
-        Fixed::from_raw(normalized_component(raw[1], square)),
-        Fixed::from_raw(normalized_component(raw[2], square)),
+        Fixed::from_raw(normalized_component(raw[0], square, root)),
+        Fixed::from_raw(normalized_component(raw[1], square, root)),
+        Fixed::from_raw(normalized_component(raw[2], square, root)),
     });
 }
 
@@ -234,11 +255,12 @@ core::Result<Quat> normalize_impl(Quat value) {
         return core::Result<Quat>::failure(error(
             diagnostic_codes::zero_normalization, "cannot normalize the zero quaternion"));
     }
+    const std::uint64_t root = norm_root(square);
     return core::Result<Quat>::success({
-        Fixed::from_raw(normalized_component(raw[0], square)),
-        Fixed::from_raw(normalized_component(raw[1], square)),
-        Fixed::from_raw(normalized_component(raw[2], square)),
-        Fixed::from_raw(normalized_component(raw[3], square)),
+        Fixed::from_raw(normalized_component(raw[0], square, root)),
+        Fixed::from_raw(normalized_component(raw[1], square, root)),
+        Fixed::from_raw(normalized_component(raw[2], square, root)),
+        Fixed::from_raw(normalized_component(raw[3], square, root)),
     });
 }
 

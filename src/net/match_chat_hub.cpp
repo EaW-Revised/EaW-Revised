@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -27,13 +28,19 @@ std::string cause_of(const ChatPostResult result, const MatchChatService& servic
     }
     return {};
 }
+
+std::uint64_t ping_wall_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 } // namespace
 
 class MatchChatHub::Impl {
 public:
     explicit Impl(Options options)
         : self(options.self), host(options.host), roles(options.roles), seats(std::move(options.seats)),
-          service(MatchChatOptions{options.self, options.host, std::move(options.roles), nullptr}) {
+          service(MatchChatOptions{options.self, options.host, std::move(options.roles), nullptr}),
+          ping(MatchPingService::Options{options.self, options.host, {}, nullptr}) {
         departed.assign(std::max(seats.size(), roles.size()), false);
         publish_locked();
     }
@@ -59,7 +66,10 @@ public:
         // Chat never ends a match: the service already counts peer-caused refusals and returns success; anything else
         // (a local bug, no transport) is counted here and swallowed.
         service.elect(departed);
-        if (!service.receive(received, total)) ++extra_refused;
+        ping.set_host(service.host()); // one orderer for the chat and the pings
+        if (!received.frame.empty() && MatchPingService::handles(received.frame.front())) {
+            if (!ping.receive(received, ping_wall_ms())) ++extra_refused;
+        } else if (!service.receive(received, total)) ++extra_refused;
         dirty = true;
         publish_locked();
         return core::Result<void>::success();
@@ -73,6 +83,7 @@ public:
         next->lost_lines = service.lost_lines();
         next->refused_frames = service.refused_requests() + extra_refused;
         next->attached = attached;
+        next->local_only = local_only;
         auto role_of = [&](PeerIndex peer) { return peer < roles.size() ? roles[peer] : ChatRole::bystander; };
         auto system_it = system.begin();
         auto cheat_it = cheats.begin();
@@ -107,6 +118,7 @@ public:
     std::vector<ChatRole> roles;
     std::vector<ChatSeatLabel> seats;
     MatchChatService service;
+    MatchPingService ping;
     std::shared_ptr<const ChatAllianceTable> alliance; // owned here: the service only borrows the raw pointer
     std::vector<bool> departed;
     struct SystemLine { std::uint64_t after{}; PeerIndex seat{}; };
@@ -114,6 +126,7 @@ public:
     struct CheatLine { std::uint64_t after{}; PeerIndex seat{}; std::uint64_t id{}; std::string verb; };
     std::deque<CheatLine> cheats;
     std::deque<std::pair<std::string, ChatChannel>> outbox;
+    std::deque<MatchPingPayload> ping_outbox;
     std::vector<ChatPostResult> notices;
     std::vector<std::string> refusals;
     void refused(std::string cause) { if (!cause.empty() && refusals.size() < outbox_limit) refusals.push_back(std::move(cause)); }
@@ -136,6 +149,7 @@ void MatchChatHub::attach(MessageTransport& transport, const std::uint64_t now_m
     const std::lock_guard lock(impl_->mutex);
     impl_->rebase(now_ms);
     impl_->service.bind(transport);
+    impl_->ping.bind(transport);
     impl_->attached = true;
     ++impl_->generation;
     impl_->last_catch_up = impl_->total;
@@ -164,6 +178,7 @@ void MatchChatHub::attach(LockstepSession& session, MessageTransport& transport,
         const std::lock_guard lock(impl_->mutex);
         impl_->rebase(now_ms);
         impl_->service.bind(transport);
+        impl_->ping.bind(transport);
         impl_->attached = true;
         generation = ++impl_->generation;
         // A guest asks for everything it missed while it had no session (the handoff, a recovery).
@@ -172,7 +187,7 @@ void MatchChatHub::attach(LockstepSession& session, MessageTransport& transport,
         impl_->dirty = true;
         impl_->publish_locked();
     }
-    session.chain_message_handler([](std::uint8_t kind) { return MatchChatService::handles(kind); },
+    session.chain_message_handler([](std::uint8_t kind) { return MatchChatService::handles(kind) || MatchPingService::handles(kind); },
         [impl = impl_, generation](Received received) { return impl->on_receive(generation, std::move(received)); });
 }
 
@@ -182,6 +197,7 @@ void MatchChatHub::detach() {
     const std::lock_guard lock(impl_->mutex);
     if (!impl_->attached) return;
     impl_->service.unbind();
+    impl_->ping.unbind();
     impl_->attached = false;
     ++impl_->generation; // the chained handler on the old session now drops chat
     impl_->dirty = true;
@@ -195,6 +211,12 @@ void MatchChatHub::pump(const std::uint64_t now_ms) {
         const auto orderer = impl_->service.host();
         impl_->service.elect(impl_->departed); // no-op without a transport (a local-only hub)
         impl_->dirty = impl_->dirty || impl_->service.host() != orderer; // it may have published kept lines
+        impl_->ping.set_host(impl_->service.host());
+        while (!impl_->ping_outbox.empty()) {
+            auto payload = std::move(impl_->ping_outbox.front());
+            impl_->ping_outbox.pop_front();
+            if (!impl_->ping.post(payload, ping_wall_ms())) ++impl_->extra_refused;
+        }
         while (!impl_->outbox.empty()) {
             auto [text, channel] = std::move(impl_->outbox.front());
             impl_->outbox.pop_front();
@@ -218,6 +240,7 @@ void MatchChatHub::set_alliance(ChatAllianceTable table) {
     if (impl_->alliance && *impl_->alliance == table) return;
     auto next = std::make_shared<const ChatAllianceTable>(std::move(table));
     impl_->service.set_alliance(next.get());
+    impl_->ping.set_alliances(next.get());
     impl_->alliance = std::move(next);
     impl_->dirty = true;
     impl_->publish_locked();
@@ -241,12 +264,20 @@ void MatchChatHub::set_seat_labels(std::vector<ChatSeatLabel> seats) {
     impl_->publish_locked();
 }
 
+void MatchChatHub::set_ping_roster(std::vector<MatchPingService::Seat> seats) {
+    const std::lock_guard lock(impl_->mutex);
+    for (std::size_t i = 0; i < seats.size() && i < impl_->departed.size(); ++i)
+        if (impl_->departed[i]) seats[i].active = false;
+    impl_->ping.set_seats(std::move(seats));
+}
+
 void MatchChatHub::depart(const PeerIndex seat) {
     const std::lock_guard lock(impl_->mutex);
     if (seat == impl_->self) return;
     if (impl_->departed.size() <= seat) impl_->departed.resize(static_cast<std::size_t>(seat) + 1, false);
     if (impl_->departed[seat]) return;
     impl_->departed[seat] = true;
+    impl_->ping.depart(seat);
     const auto seen = impl_->service.next_expected_sequence();
     impl_->system.push_back({seen > 0 ? seen - 1 : 0, seat});
     while (impl_->system.size() > system_line_limit) impl_->system.pop_front();
@@ -273,6 +304,18 @@ bool MatchChatHub::submit(std::string text, const ChatChannel channel) {
     }
     impl_->outbox.emplace_back(std::move(text), channel);
     return true;
+}
+
+bool MatchChatHub::submit_ping(MatchPingPayload payload) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->local_only || impl_->ping_outbox.size() >= outbox_limit) return false;
+    impl_->ping_outbox.push_back(std::move(payload));
+    return true;
+}
+
+std::vector<MatchPingReceived> MatchChatHub::ping_snapshot() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->ping.latest();
 }
 
 std::shared_ptr<const ChatSnapshot> MatchChatHub::snapshot() const {

@@ -593,6 +593,11 @@ void test_buzz_ship_spawner() {
                         [](const auto& unit) { return unit.type_id == frigate_type; });
                     expect(newest != live.rend() && newest->position == at(300, 0),
                         "WSL-16a: ship placed at beacon bay plus 200 flyout");
+                    const auto shown = step.value().snapshot->instances();
+                    const auto ship = std::find_if(shown.begin(), shown.end(),
+                        [&](const auto& row) { return newest != live.rend() && row.entity_id == newest->entity_id; });
+                    expect(beacon_id && ship != shown.end() && ship->launched_by == *beacon_id,
+                        "#10110: a launched single ship names its carrier");
                     launches.push_back(frame); ship_count = count;
                 }
                 if (beacon_id) {

@@ -66,6 +66,18 @@ void write(const fs::path& path, const std::string& bytes) {
     out << bytes;
 }
 
+// Waits until the job has finished, however loaded the host is (#9284): ctest's TIMEOUT is the real limit, this one only
+// turns a job that never ends into a message that names it.
+ContentDigest finished(ContentDigests& digests, const ModRecord& record) {
+    ContentDigest out = digests.wait(record, 8min);
+    if (out.state == ContentDigestState::pending) {
+        const ContentJobStats stats = digests.stats(record.key);
+        std::cerr << "the digest of " << record.key << " never finished: note '" << out.note << "', " << stats.files_hashed
+                  << " files hashed, " << stats.bytes_read << " bytes read" << (stats.paused ? ", paused" : "") << '\n';
+    }
+    return out;
+}
+
 ModRecord record_for(const fs::path& root, const std::string& key = "mods:T", std::uint64_t cap = kDefaultTreeEntryCap) {
     ModRecord record;
     record.key = key;
@@ -120,7 +132,7 @@ void test_canonical_and_cache() {
         const ContentDigest first = digests.lookup(record, true);
         CHECK(first.state == ContentDigestState::pending);
         CHECK(digests.lookup(record, true).state != ContentDigestState::unavailable);   // idempotent
-        const ContentDigest done = digests.wait(record, 30s);
+        const ContentDigest done = finished(digests, record);
         CHECK(done.state == ContentDigestState::ready);
         CHECK(done.sha256 == kTinyDigest);
         CHECK(done.files == 3 && done.bytes == 3 + 5 + 30);
@@ -165,7 +177,7 @@ void test_two_live_instances_share_cache() {
     const auto record = record_for(mod);
     ContentDigests first(fast(cache));
     (void)first.lookup(record, true);
-    CHECK(first.wait(record, 30s).state == ContentDigestState::ready);
+    CHECK(finished(first, record).state == ContentDigestState::ready);
     int opens = 0;
     auto options = fast(cache);
     options.on_open = [&](std::string_view) { ++opens; };
@@ -183,7 +195,7 @@ void test_invalidation() {
         ContentDigests digests(fast(cache));
         const ModRecord record = record_for(mod);
         (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).state == ContentDigestState::ready);
+        CHECK(finished(digests, record).state == ContentDigestState::ready);
     }
     write(mod / "a.txt", "alphX");   // same size, new mtime may tie on coarse clocks; force it
     fs::last_write_time(mod / "a.txt", fs::last_write_time(mod / "a.txt") + 5s);
@@ -192,7 +204,7 @@ void test_invalidation() {
         const ModRecord record = record_for(mod);
         CHECK(digests.lookup(record, false).state == ContentDigestState::unavailable);
         (void)digests.lookup(record, true);
-        const ContentDigest done = digests.wait(record, 30s);
+        const ContentDigest done = finished(digests, record);
         CHECK(done.state == ContentDigestState::ready && done.sha256 != kTinyDigest);
         CHECK(digests.stats(record.key).files_reused == 2);
         CHECK(digests.stats(record.key).files_hashed == 1);
@@ -214,13 +226,13 @@ void test_corrupt_cache() {
     {
         ContentDigests digests(fast(cache));
         (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).state == ContentDigestState::ready);
+        CHECK(finished(digests, record).state == ContentDigestState::ready);
     }
     for (const auto& entry : fs::directory_iterator(cache)) write(entry.path(), "{ not json");
     ContentDigests digests(fast(cache));
     CHECK(digests.lookup(record, false).state == ContentDigestState::unavailable);
     (void)digests.lookup(record, true);
-    CHECK(digests.wait(record, 30s).sha256 == kTinyDigest);
+    CHECK(finished(digests, record).sha256 == kTinyDigest);
     CHECK(digests.stats(record.key).files_hashed == 3);
 }
 
@@ -233,7 +245,7 @@ void test_valid_looking_cache_corruption() {
     {
         ContentDigests digests(fast(cache));
         (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).state == ContentDigestState::ready);
+        CHECK(finished(digests, record).state == ContentDigestState::ready);
     }
     for (const auto& entry : fs::directory_iterator(cache)) {
         if (entry.path().filename().string().find(".partial.") != std::string::npos) continue;
@@ -247,7 +259,7 @@ void test_valid_looking_cache_corruption() {
     }
     ContentDigests digests(fast(cache));
     (void)digests.lookup(record, true);
-    CHECK(digests.wait(record, 30s).sha256 == kTinyDigest);
+    CHECK(finished(digests, record).sha256 == kTinyDigest);
     CHECK(digests.stats(record.key).files_hashed == 3);
 }
 
@@ -258,7 +270,7 @@ void test_forged_cache_and_metadata_change() {
     const auto record = record_for(mod);
     {
         ContentDigests digests(fast(cache)); (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).sha256 == kTinyDigest);
+        CHECK(finished(digests, record).sha256 == kTinyDigest);
     }
     const std::string forged(64, '0');
     for (const auto& entry : fs::directory_iterator(cache)) {
@@ -286,7 +298,7 @@ void test_forged_cache_and_metadata_change() {
     const auto changed = record_for(mod);
     ContentDigests digests(fast(cache));
     (void)digests.lookup(changed, true);
-    const auto result = digests.wait(changed, 30s);
+    const auto result = finished(digests, changed);
     CHECK(result.state == ContentDigestState::ready && result.sha256 != forged);
     CHECK(result.sha256 == ContentDigests::compute_now(mod).sha256);
 }
@@ -362,7 +374,7 @@ void test_failures() {
         };
         ContentDigests digests(options);
         (void)digests.lookup(record, true);
-        const ContentDigest out = digests.wait(record, 30s);
+        const ContentDigest out = finished(digests, record);
         CHECK(out.state == ContentDigestState::unavailable);
         CHECK(out.note == "unreadable file a.txt");
     }
@@ -373,7 +385,7 @@ void test_failures() {
         write(mod / "new.txt", "n");
         ContentDigests digests(fast({}));
         (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).note == "folder changed since it was scanned");
+        CHECK(finished(digests, record).note == "folder changed since it was scanned");
     }
 }
 
@@ -402,7 +414,7 @@ void test_resume_and_cancel() {
     {
         ContentDigests digests(fast({}));
         (void)digests.lookup(record, true);
-        reference = digests.wait(record, 60s).sha256;
+        reference = finished(digests, record).sha256;
         CHECK(reference.size() == 64);
     }
     // Cancel after the third file has been opened.
@@ -411,16 +423,15 @@ void test_resume_and_cancel() {
         int opens = 0;
         auto options = fast(cache);
         options.on_open = [&](std::string_view) {
-            if (++opens == 4 && self != nullptr) self->cancel("mods:T");
+            // Also stops the job restarted below at its first file: finished, it would leave nothing for the resume to do.
+            if (++opens >= 4 && self != nullptr) self->cancel("mods:T");
         };
         ContentDigests digests(options);
         self = &digests;
         (void)digests.lookup(record, true);
-        const auto begin = std::chrono::steady_clock::now();
-        const ContentDigest out = digests.wait(record, 60s);
+        const ContentDigest out = finished(digests, record);
         CHECK(out.state == ContentDigestState::unavailable && out.note == "cancelled");
-        CHECK(std::chrono::steady_clock::now() - begin < 10s);   // cancel latency: between chunks
-        CHECK(digests.stats("mods:T").files_hashed >= 3);
+        CHECK(digests.stats("mods:T").files_hashed == 3 && opens == 4);   // cancelled between chunks: the open file is not finished
         // A new request after a cancel restarts the job.
         CHECK(digests.lookup(record, true).state == ContentDigestState::pending);
         digests.cancel_all();
@@ -429,7 +440,7 @@ void test_resume_and_cancel() {
     {
         ContentDigests digests(fast(cache));
         (void)digests.lookup(record, true);
-        const ContentDigest out = digests.wait(record, 60s);
+        const ContentDigest out = finished(digests, record);
         CHECK(out.state == ContentDigestState::ready && out.sha256 == reference);
         const ContentJobStats stats = digests.stats(record.key);
         CHECK(stats.files_reused >= 3);
@@ -448,14 +459,14 @@ void test_resume_and_cancel() {
             ContentDigests digests(options);
             self = &digests;
             (void)digests.lookup(record, true);
-            (void)digests.wait(record, 60s);
+            (void)finished(digests, record);
         }
         write(mod / "f0.dat", std::string(3 * 1024 * 1024 + 0, 'q'));   // same size, other bytes
         fs::last_write_time(mod / "f0.dat", fs::last_write_time(mod / "f0.dat") + 7s);
         const ModRecord changed = record_for(mod);
         ContentDigests digests(fast(cache));
         (void)digests.lookup(changed, true);
-        const ContentDigest out = digests.wait(changed, 60s);
+        const ContentDigest out = finished(digests, changed);
         CHECK(out.state == ContentDigestState::ready && out.sha256 != reference);
         CHECK(digests.stats(changed.key).files_hashed >= 1);
     }
@@ -480,7 +491,7 @@ void test_big_file_chunks() {
     ContentDigests digests(options);
     const ModRecord record = record_for(mod);
     (void)digests.lookup(record, true);
-    const ContentDigest out = digests.wait(record, 120s);
+    const ContentDigest out = finished(digests, record);
     CHECK(out.state == ContentDigestState::ready);
     CHECK(out.bytes == static_cast<std::uint64_t>(kMiB) * 1024 * 1024);
     CHECK(biggest == kContentChunkBytes);   // never more than one 1 MiB chunk in flight (the only large buffer)
@@ -506,7 +517,7 @@ void test_listing_order_independent() {
         ContentDigests digests(options);
         const auto record = record_for(second);
         (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).sha256 == kTinyDigest);
+        CHECK(finished(digests, record).sha256 == kTinyDigest);
     }
 }
 
@@ -521,7 +532,7 @@ void test_parallel_worker_counts() {
         options.worker_count = workers;
         ContentDigests digests(options);
         (void)digests.lookup(record, true);
-        const auto result = digests.wait(record, 30s);
+        const auto result = finished(digests, record);
         CHECK(result.state == ContentDigestState::ready);
         if (reference.empty()) reference = result.sha256;
         CHECK(result.sha256 == reference);
@@ -542,7 +553,7 @@ void test_reader_selection_by_media() {
         options.is_rotational = probe;
         ContentDigests digests(options);
         (void)digests.lookup(record, true);
-        const auto result = digests.wait(record, 30s);
+        const auto result = finished(digests, record);
         CHECK(result.state == ContentDigestState::ready);
         return std::make_pair(result.sha256, digests.stats(record.key));
     };
@@ -574,7 +585,7 @@ void test_reader_selection_by_media() {
         options.on_open = [&](std::string_view name) { opened.emplace_back(name); };
         ContentDigests digests(options);
         (void)digests.lookup(record, true);
-        const auto result = digests.wait(record, 30s);
+        const auto result = finished(digests, record);
         CHECK(result.state == ContentDigestState::ready);
         CHECK(result.sha256 == on_hdd.first);
         return opened;
@@ -594,7 +605,7 @@ void test_reader_selection_by_media() {
     options.worker_count = 3;
     ContentDigests platform_probe(options);
     (void)platform_probe.lookup(record, true);
-    CHECK(platform_probe.wait(record, 30s).sha256 == on_hdd.first);
+    CHECK(finished(platform_probe, record).sha256 == on_hdd.first);
     const auto stats = platform_probe.stats(record.key);
     CHECK(stats.workers == (media == eawr::platform::StorageMedia::rotational ? 1u : 3u));
 }
@@ -619,7 +630,7 @@ void test_disk_order_pass_obeys_pause() {
     CHECK(position_queries == 0 && opens == 0);   // started under pause: no file touched, not even for its position
     CHECK(digests.stats(record.key).paused);
     pause = false;
-    const ContentDigest done = digests.wait(record, 30s);
+    const ContentDigest done = finished(digests, record);
     CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
     CHECK(position_queries == 3 && opens == 3);
     // A digest another process finishes while this one is paused makes the order unnecessary: still no file is touched.
@@ -639,8 +650,8 @@ void test_disk_order_pass_obeys_pause() {
     std::this_thread::sleep_for(200ms);
     ContentDigests game(fast(other_cache));
     (void)game.lookup(other_record, true);
-    CHECK(game.wait(other_record, 30s).sha256 == kTinyDigest);
-    const ContentDigest adopted = paused.wait(other_record, 30s);
+    CHECK(finished(game, other_record).sha256 == kTinyDigest);
+    const ContentDigest adopted = finished(paused, other_record);
     CHECK(adopted.state == ContentDigestState::ready && adopted.sha256 == kTinyDigest);
     CHECK(queries2 == 0 && opens2 == 0 && paused.stats(other_record.key).adopted);
 }
@@ -651,7 +662,7 @@ void test_old_cache_versions() {
     make_tiny(mod); const auto record = record_for(mod);
     {
         ContentDigests digests(fast(cache)); (void)digests.lookup(record, true);
-        CHECK(digests.wait(record, 30s).state == ContentDigestState::ready);
+        CHECK(finished(digests, record).state == ContentDigestState::ready);
     }
     // Change both cache bodies to the old version, retaining a valid envelope.
     for (const auto& entry : fs::directory_iterator(cache)) {
@@ -674,7 +685,7 @@ void test_old_cache_versions() {
     ContentDigests digests(fast(cache));
     CHECK(digests.lookup(record, false).state == ContentDigestState::unavailable);
     (void)digests.lookup(record, true);
-    CHECK(digests.wait(record, 30s).sha256 == kTinyDigest);
+    CHECK(finished(digests, record).sha256 == kTinyDigest);
     CHECK(digests.stats(record.key).files_hashed == 3);
 }
 
@@ -689,7 +700,7 @@ void test_parallel_failure_and_cancel() {
         options.on_read = [](std::size_t) { throw std::runtime_error("injected worker exception"); };
         ContentDigests digests(options);
         (void)digests.lookup(record, true);
-        const auto result = digests.wait(record, 30s);
+        const auto result = finished(digests, record);
         CHECK(result.state == ContentDigestState::unavailable);
         CHECK(result.note.find("injected worker exception") != std::string::npos);
     }
@@ -700,7 +711,7 @@ void test_parallel_failure_and_cancel() {
         options.on_read = [&](std::size_t) { self->cancel(record.key); };
         ContentDigests digests(options); self = &digests;
         (void)digests.lookup(record, true);
-        const auto result = digests.wait(record, 30s);
+        const auto result = finished(digests, record);
         CHECK(result.state == ContentDigestState::unavailable && result.note == "cancelled");
     }
     CHECK(ContentDigests::screen_waiter_count() == 0);
@@ -724,7 +735,7 @@ void test_shared_pool_cap() {
         jobs.push_back(std::make_unique<ContentDigests>(options));
     }
     for (std::size_t i = 0; i < jobs.size(); ++i) (void)jobs[i]->lookup(records[i], true);
-    for (std::size_t i = 0; i < jobs.size(); ++i) CHECK(jobs[i]->wait(records[i], 30s).state == ContentDigestState::ready);
+    for (std::size_t i = 0; i < jobs.size(); ++i) CHECK(finished(*jobs[i], records[i]).state == ContentDigestState::ready);
     CHECK(!ids.empty() && ids.size() <= 8); // shared pool, including concurrent ContentDigests instances
 }
 
@@ -737,7 +748,7 @@ void test_case_and_same_mtime_risk() {
     std::string original;
     {
         ContentDigests digests(fast(cache)); (void)digests.lookup(before, true);
-        original = digests.wait(before, 30s).sha256;
+        original = finished(digests, before).sha256;
     }
     const auto path = one / "Data" / "A.txt";
     const auto time = fs::last_write_time(path);
@@ -761,7 +772,7 @@ void test_periodic_partial() {
     };
     ContentDigests digests(options); const auto record = record_for(mod);
     (void)digests.lookup(record, true);
-    CHECK(digests.wait(record, 30s).state == ContentDigestState::ready);
+    CHECK(finished(digests, record).state == ContentDigestState::ready);
     CHECK(seen);
 }
 
@@ -786,7 +797,7 @@ void test_pause_and_adopt() {
         CHECK(digests.stats(record.key).paused);
         CHECK(digests.lookup(record, false).state == ContentDigestState::pending);
         pause = false;
-        const ContentDigest done = digests.wait(record, 30s);
+        const ContentDigest done = finished(digests, record);
         CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
         CHECK(opens == 3);
         CHECK(!digests.stats(record.key).paused && !digests.stats(record.key).adopted);
@@ -806,8 +817,8 @@ void test_pause_and_adopt() {
         std::this_thread::sleep_for(200ms);
         ContentDigests other(fast(cache));   // the game's own digest in the same cache folder
         (void)other.lookup(record, true);
-        CHECK(other.wait(record, 30s).sha256 == kTinyDigest);
-        const ContentDigest done = paused.wait(record, 30s);
+        CHECK(finished(other, record).sha256 == kTinyDigest);
+        const ContentDigest done = finished(paused, record);
         CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
         CHECK(done.files == 3 && done.bytes == 38);
         CHECK(opens == 0);
@@ -825,12 +836,12 @@ void test_pause_and_adopt() {
         ContentDigests digests(options);
         const auto lease = ContentDigests::screen_wait_lease();   // a screen is waiting: the pause does not apply
         (void)digests.lookup(record, true);
-        const ContentDigest done = digests.wait(record, 30s);
+        const ContentDigest done = finished(digests, record);
         CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
         CHECK(digests.stats(record.key).files_hashed == 3);
     }
     {
-        // Cancel and teardown reach a paused job quickly.
+        // Cancel and teardown reach a paused job.
         Scratch scratch;
         const auto mod = scratch.path() / "mod";
         make_tiny(mod);
@@ -838,16 +849,13 @@ void test_pause_and_adopt() {
         auto options = fast(scratch.path() / "cache");
         options.pause_while = [] { return true; };
         options.pause_poll = 20ms;
-        const auto begin = std::chrono::steady_clock::now();
-        {
-            ContentDigests digests(options);
-            (void)digests.lookup(record, true);
-            std::this_thread::sleep_for(100ms);
-            digests.cancel(record.key);
-            const ContentDigest out = digests.wait(record, 30s);
-            CHECK(out.note == "cancelled");
-        }
-        CHECK(std::chrono::steady_clock::now() - begin < 10s);
+        // The pause never ends, so a cancel or teardown that did not reach the job would hang here until ctest stops the test.
+        ContentDigests digests(options);
+        (void)digests.lookup(record, true);
+        std::this_thread::sleep_for(100ms);
+        digests.cancel(record.key);
+        const ContentDigest out = finished(digests, record);
+        CHECK(out.note == "cancelled");
     }
 }
 
@@ -872,11 +880,11 @@ void test_shared_partial_between_processes() {
         {
             ContentDigests other(fast(cache));
             (void)other.lookup(record, true);
-            CHECK(other.wait(record, 30s).sha256 == kTinyDigest);
+            CHECK(finished(other, record).sha256 == kTinyDigest);
             CHECK(other.stats(record.key).files_hashed == 3);
         }
         release = true;
-        const ContentDigest done = first.wait(record, 30s);
+        const ContentDigest done = finished(first, record);
         const ContentJobStats stats = first.stats(record.key);
         CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
         CHECK(done.sha256 == ContentDigests::compute_now(mod).sha256);
@@ -893,13 +901,13 @@ void test_shared_partial_between_processes() {
             const auto record = record_for(mod);
             ContentDigests seed(fast(cache));
             (void)seed.lookup(record, true);
-            CHECK(seed.wait(record, 30s).state == ContentDigestState::ready);
+            CHECK(finished(seed, record).state == ContentDigestState::ready);
         }
         write(mod / "a.txt", "alpha, longer now");
         const auto changed = record_for(mod);
         ContentDigests next(fast(cache));
         (void)next.lookup(changed, true);
-        const ContentDigest done = next.wait(changed, 30s);
+        const ContentDigest done = finished(next, changed);
         CHECK(done.state == ContentDigestState::ready && done.sha256 == ContentDigests::compute_now(mod).sha256);
         CHECK(next.stats(changed.key).files_hashed == 1 && next.stats(changed.key).files_reused == 2);
     }
@@ -922,9 +930,9 @@ void test_shared_partial_between_processes() {
             (void)a.lookup(record, true);
             (void)b.lookup(record, true);
             (void)c.lookup(record, true);
-            CHECK(a.wait(record, 60s).sha256 == expected);
-            CHECK(b.wait(record, 60s).sha256 == expected);
-            CHECK(c.wait(record, 60s).sha256 == expected);
+            CHECK(finished(a, record).sha256 == expected);
+            CHECK(finished(b, record).sha256 == expected);
+            CHECK(finished(c, record).sha256 == expected);
             hashed_total = a.stats(record.key).files_hashed + b.stats(record.key).files_hashed + c.stats(record.key).files_hashed;
         }
         CHECK(hashed_total >= 60 && hashed_total <= 180);
@@ -936,7 +944,7 @@ void test_shared_partial_between_processes() {
             if (entry.path().extension() == ".json" && entry.path().string().find(".partial.") == std::string::npos) fs::remove(entry.path());
         ContentDigests third(fast(cache));
         (void)third.lookup(record, true);
-        CHECK(third.wait(record, 30s).sha256 == expected);
+        CHECK(finished(third, record).sha256 == expected);
         CHECK(third.stats(record.key).files_hashed + third.stats(record.key).files_reused == 60 && third.stats(record.key).files_reused > 0);
     }
 }
@@ -951,7 +959,7 @@ void test_background_io_off_same_digest() {
     options.background_io = false;   // the mods service: below-normal CPU, normal I/O priority
     ContentDigests digests(options);
     (void)digests.lookup(record, true);
-    const ContentDigest done = digests.wait(record, 30s);
+    const ContentDigest done = finished(digests, record);
     CHECK(done.state == ContentDigestState::ready && done.sha256 == kTinyDigest);
 }
 
@@ -986,19 +994,18 @@ void test_quit_leaves_a_stuck_job_running() {
     auto digests = std::make_shared<ContentDigests>(options);
     CHECK(digests->cancel_and_wait(0ms));   // nothing requested: nothing to wait for
     (void)digests->lookup(record, true);
-    for (int i = 0; i < 3000 && !reading; ++i) std::this_thread::sleep_for(10ms);
-    CHECK(reading.load());
+    while (!reading) std::this_thread::sleep_for(10ms);
 
     ContentDigests* const kept = digests.get();   // stays valid: the object is never destroyed
     const auto started = std::chrono::steady_clock::now();
     CHECK(!kept->cancel_and_wait(200ms));
     eawr::core::AbandonedWork::keep(std::move(digests));
     const auto waited = std::chrono::steady_clock::now() - started;
-    CHECK(waited >= 190ms && waited < 10s);
+    CHECK(waited >= 190ms);   // the read is still stuck, so coming back at all is the bounded wait
     CHECK(digests == nullptr && eawr::core::AbandonedWork::any());
 
     disk.set_value();
-    CHECK(kept->cancel_and_wait(30s));
+    CHECK(kept->cancel_and_wait(8min));
     CHECK(kept->wait(record, 0ms).note == "cancelled");
 }
 

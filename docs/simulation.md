@@ -151,8 +151,9 @@ partition. `InlineExecutor` runs every partition on the calling thread.
 `eawr::platform::ThreadWorkerAdapter(n)` is the worker pool. It starts n - 1 threads once;
 the thread that steps the simulation is worker 0. Between phases the threads park on an
 atomic wait, without polling (polling workers slowed the working ones on SMT cores);
-nothing starts a thread per phase or per tick. Worker w runs
-partition w first, then the workers claim the remaining partitions in turn. One phase runs at
+nothing starts a thread per phase or per tick. The workers claim the partitions in turn, and a
+phase ends when the claimed partitions are done: a thread that wakes after the last claim is not
+waited for. One phase runs at
 a time per pool, and a phase started from inside a partition runs inline. A partition that
 throws fails the step with `EAWR-SIM-0109` naming the lowest partition that threw, and the
 step commits nothing. `sim_headless --workers` takes 1 to 256 or `hardware`
@@ -167,13 +168,14 @@ under `inline_budget(workers)` (3 us per worker) on the stepping thread, in part
 When such a phase runs past the budget (a burst: the first projectiles, a round of path
 searches), the pool takes the partitions not started yet; a phase that was bigger than the
 budget goes to the pool at once. The phase's work is the time its partitions took, added up
-over the threads that ran them. Work timed on the pool includes the threads' contention (SMT
+over the threads that ran them. The pool wakes one thread per budget of that work begun, and the
+rest when the calling thread's own share runs past the budget with partitions left. Work timed on the pool includes the threads' contention (SMT
 siblings, memory, a loaded host), so a phase under four budgets tries the stepping thread again
 every 16th run. The timer is checked after each indivisible partition, so the try can cost
 the budget plus the last partition's work; the budget supplies no hard wall-clock bound.
 This changes only which thread runs a partition, never a
 result. `Dispatch::always_pool`, the default, wakes the pool for every phase of more than one
-partition; the determinism tests and `sim_headless` use it, so they keep exercising the
+partition, gives worker w partition w first and waits for every thread; the determinism tests and `sim_headless` use it, so they keep exercising the
 threads. `tactical_contract_tests` also runs its golden replay with `by_cost` and the hashing
 thread at every worker count.
 
@@ -220,7 +222,7 @@ For space sessions, `TacticalSession::step` runs in order:
 | Team cloak commit and squadron weapon overrides | serial | Applies the prepared container flags in team ID order, then the existing squadron weapon overrides. Snapshot publication folds completed member flags into the same existing container fields; the publication fold also covers initial/restored snapshots and never services abilities. |
 | `collection-boxes`: each unit's world box | partitioned | Per unit with a combat profile: reads its own moved transform and appends its box (and, for a projectile collidable, its second box) to its range's lists, each with how it differs from the committed trees (new or owner changed, moved, unchanged: read-only lookups against the trees as they stand before the update). The 64 ascending range lists are concatenated in range order ([CO-11](behaviour/space-targeting.md#candidate-collection-order-469)). |
 | Collection tree update | serial | The per-player trees that order target scans take the boxes in ascending ID and are serviced (CO-04 to CO-07). The tree's order is its history, so the edits are one ordered pass in ascending ID (departures first, then entries and moves, then the due rebuilds), each depending on the ones before it, as in FoC. The lookups that decide which edit a member needs (new or owner changed, moved, unchanged) ran in `collection-boxes` against the trees as they stood before the update, so the pass does a short tree walk only for the changed boxes. |
-| `projectiles`: one flight step per projectile in flight | partitioned | Per projectile, with damage rules and only while one flies: reads the prepared moved-world view, writes its own outcome and error slot ([DP-01](behaviour/space-damage.md#project-choices)). Its broad phase takes the units in the step's box grown by the largest collision reach from the space index into its partition's reused buffer, and passes to the exact tests only the hostile units whose own reach (the furthest corner of their boxes, sqrt(3) times the collision box's for a DG-37 sphere, whose hit needs the step to meet that box turned into the world, with a margin for the Q24 rounding) meets the step: a conservative reject that never changes a hit. `TacticalTick` counts both (`projectile_candidates`, `projectile_exact_tests`). |
+| `projectiles`: one flight step per projectile in flight | partitioned | Per projectile, with damage rules and only while one flies: reads the prepared moved-world view, writes its own outcome slot; the range keeps its first error ([DP-01](behaviour/space-damage.md#project-choices)). Its broad phase takes the units in the step's box grown by the largest collision reach from the space index into its partition's reused buffer, and passes to the exact tests only the hostile units whose own reach (the furthest corner of their boxes, sqrt(3) times the collision box's for a DG-37 sphere, whose hit needs the step to meet that box turned into the world, with a margin for the Q24 rounding) meets the step: a conservative reject that never changes a hit. `TacticalTick` counts both (`projectile_candidates`, `projectile_exact_tests`). |
 | Hit commit | serial | Applies queued blast damage and existing projectile hits in ascending projectile ID before targeting (WFO-12/14, WCC-25). Cross-unit damage is an ordered commit of partitioned flight outputs. |
 | `hull-service`: hull cap and hardpoint drag | partitioned | WFO-23/WCC-30/31: post-hit health is serviced once before hardpoint weapons. Each unit writes its own health and outcome; losses commit in ascending ID. |
 | `combat-input-refresh` | partitioned | Refreshes immutable health and combat inputs after hit losses and hull service; keeps the prepared geometry and collection tree history. |
@@ -233,7 +235,7 @@ For space sessions, `TacticalSession::step` runs in order:
 | Later damage commit | serial | Beam, leech, buzz-droid and self-destruct work retains its later boundary (WFO-21). Ordinary shots remain fired when these later handlers destroy their source. |
 | `plan-searches`: sliced path searches | partitioned | Only while a sliced search runs ([PC-08](behaviour/space-movement.md#planning-cost-503)). Per search: one slice (`search_slice` expansions; in its landing frame to its end) over its own copied layer views and scratch. Its plan lands later as a job of its lane ([path searches](#path-searches-503)). |
 | Approach plans | serial | Ascending unit ID, after the attack turns and before the commands: each approach plans its path against the predictions submitted before it (AV-15, [OP-03](behaviour/space-orders.md#project-choices)). |
-| Commands | serial | Canonical (tick, player, sequence) order, and each command sees the ones before it: scripted damage can kill a unit that a later command names. The work is per command, not per entity. A move's path search is queued here and planned in per-layer lanes of the `plan-searches` phase (AV-15, PC-07, [path searches](#path-searches-503)): FoC plans orders one ship at a time and each plan submits its prediction before the next ship plans, so a later order in the same layer must see the earlier plans. The layer views are assembled from the `tracking` samples once per layer and after each plan in that layer; the only per-unit work left here is sampling the planned unit's own new prediction. Group moves (formation slot assignment) map their slots here as well: each slot depends on the slots mapped before it (FM-05), so the mapping is sequential; waiting group members and deferred searches due this frame are queued first (FM-12). |
+| Commands | serial | Canonical (tick, player, sequence) order, split in a story battle at each placed story command (WST-55), and each command sees the ones before it: scripted damage can kill a unit that a later command names. The work is per command, not per entity. A move's path search is queued here and planned in per-layer lanes of the `plan-searches` phase (AV-15, PC-07, [path searches](#path-searches-503)): FoC plans orders one ship at a time and each plan submits its prediction before the next ship plans, so a later order in the same layer must see the earlier plans. The layer views are assembled from the `tracking` samples once per layer and after each plan in that layer; the only per-unit work left here is sampling the planned unit's own new prediction. Group moves (formation slot assignment) map their slots here as well: each slot depends on the slots mapped before it (FM-05), so the mapping is sequential; waiting group members and deferred searches due this frame are queued first (FM-12). |
 | `unit-systems`: construction healing, energy and shield recharge on the unit's own phase, snapshot instance | partitioned | Per unit, from its own copy into its own slot. Construction healing retains its post-command boundary so damage can destroy an unfinished unit before healing (WBP-16). |
 | Destruction events, survivors | serial | Appends the events in ascending ID; moves only. |
 | `spins`: service each killed craft spinning away | partitioned | Per spin, from its own copy into its own slot; only while any spins ([SP-04 to SP-08](behaviour/space-fighter-deaths.md)). |
@@ -251,7 +253,7 @@ For space sessions, `TacticalSession::step` runs in order:
 | `canonical-records`: gather records, sparse counts and large encoder ranges | partitioned | After ordered commit, read the frozen registry into disjoint stable-ID slots, encode unit and ability records, and accumulate sparse component counts in one pass per range. The same jobs encode craft, squadron-mind and projectile ranges and player collection trees into disjoint buffers. Map boundaries retain canonical key order, including empty retained trees. After this single barrier, reduce the integer counts and let the ordered block helpers consume the staged records directly; fog stays serial. Public state-byte queries retain the serial oracle, which also finishes the already committed tick if the read-only worker pass fails. No worker changes authoritative state or the SHA-256 chain. |
 | State hash | serial, or on the hashing thread | SHA-256 is one sequential chain over the frozen canonical encoding. With a state hasher the stepping thread only encodes the state; the digest is computed on the hasher's thread while the next tick runs. |
 | Snapshot | serial | Moves the staged instances and events. |
-| `teardown`: free the tick's per-unit heap memory | partitioned | After the result is built, the survivors' owned memory (weapons, paths, histories) is released in the fixed 64 index ranges, one range per partition, and the serial destructor then only walks empty elements. Destruction has no ordered effect, so no thread order matters. Below 256 units the tick frees them inline and issues no phase. |
+| `teardown`: free the tick's per-unit heap memory | partitioned | The tick's last unit list keeps its owned memory (weapons, paths, abilities) for the next gather, which copies the stored components over it. Units left in the tick's other list release theirs in the fixed 64 index ranges, one range per partition, and the serial destructor then only walks empty elements. Destruction has no ordered effect, so no thread order matters. Below 256 units the tick frees them inline and issues no phase. |
 
 `World::step` (replay v1) runs its commands serially, `movement` partitioned, and its commit
 and hash serially.
@@ -387,6 +389,12 @@ The viewer picks `on_demand` only for real-time play with no `--eawr-live-verify
 `--eawr-live-replay-out` or lockstep match. Every other consumer (replay verification, the hash CSV, desync checks, saves,
 headless digests, the tests) runs `always`. The galactic session is not covered.
 
+A lockstep battle's desync check needs the state bytes as well as the hash, every 150 ticks. A live session with a step driver
+sets `TacticalSession::set_state_bytes_kept(true)`: the tick then returns the encoding its hash comes from
+(`TacticalTick::state_bytes`, shared with the hashing thread), so the check copies it instead of encoding the state a second
+time. A query with no completed step behind it (tick zero, a rebuilt world) encodes on the workers. The bytes are the same
+in each case, and the desync monitor takes the buffer over without another copy.
+
 <a id="path-searches-503"></a>
 
 ### Path searches
@@ -511,4 +519,31 @@ reports the first missing or divergent tick and rejects absent or misidentified 
 directories. The contract tests compare 1, 2, 4, 8 and the hardware worker count
 (`platform::determinism_worker_counts()`) and an odd count against the same goldens.
 
+The iteration order of `std::unordered_*` and the value of `std::hash` differ between standard libraries, so
+`tools/ci/unordered_guard.py` (part of `tools/ci/main_guards.py`) refuses new uses in the simulation, setup, script
+service and netcode directories. `tools/ci/unordered_allowlist.json` lists each reviewed use and why its order cannot
+reach state, a save or a message. Prefer an ordered container; the script's header says how to list a use.
+
 Benchmark options: `sim_bench --fog on` uses a synthetic 240 x 240 fog grid with 100-unit cells; `--fog off` (default) selects the exact-range fallback used in the [Browser Edition study](studies/browser-edition/performance-sim.md). `sim_bench --hash off` and `path_bench --melee xl --hash off` skip per-tick hashing as in solo live play; `--hash on` is the default and checks worker equality. XL has 396 ships per side and 40 squadrons per side; existing S, M and L layouts are unchanged. Both benchmarks report serial microseconds per unit: sim_bench divides by the initial unit count, while melee averages the per-tick ratio over ticks with live units. Hash-off runs cannot verify worker equality.
+
+## Random sort ties
+
+Replays only catch an order that depends on a sort tie when a recorded tick contains such a tie on two standard
+libraries. The preset `linux-x64-clang-random-ties` (`cmake/EawrRandomTies.cmake`) looks for them on purpose: libc++
+shuffles the input of `std::sort`, `std::partial_sort` and `std::nth_element`, with another seed in each process, so a
+result that depends on the order of equal elements differs between two runs and from the committed hashes. It needs
+`libc++-18-dev` and `libc++abi-18-dev`, never ships, and is meant for a release or nightly run, twice:
+
+```sh
+cmake --preset linux-x64-clang-random-ties
+cmake --build --preset linux-x64-clang-random-ties
+ctest --test-dir out/build/linux-x64-clang-random-ties -R random_sort_ties
+ctest --test-dir out/build/linux-x64-clang-random-ties --repeat until-fail:2 \
+  -L "^(sim|tactical|galactic|skirmish|replay|checkpoint|save|ai|script|land|fidelity)$" \
+  -LE "batch-only|game-data|installed-required|rig-only|gpu"
+```
+
+The first test proves that this build really orders equal elements differently from process to process; without it, a pass
+of the others says nothing.
+
+`setarch -R <program>` gives every run of a program the same seed, to reproduce a failure in a debugger.

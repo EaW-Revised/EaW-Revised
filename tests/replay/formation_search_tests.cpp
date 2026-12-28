@@ -534,6 +534,82 @@ void test_disabled_engine_group_session() {
     }
 }
 
+// MV-33 (HD-11): a ship plans with the speed factor it has when it plans. With engines out at 0.4 it reaches
+// 0.4 of its speed in the same 62 frames, over 0.4 of the distance.
+void test_lost_engine_single_move() {
+    tactical::DurabilityTable durability;
+    durability.rules.engines_disabled_speed = decimal("0.4");
+    tactical::HardpointProfile engine;
+    engine.role = tactical::HardpointRole::engine;
+    engine.destroyable = true;
+    engine.max_health = units(100);
+    durability.profiles.push_back({corvette_type, units(1000), decimal("3.72"), false, {engine}});
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        auto created = tactical::TacticalSession::create(
+            setup({{1, corvette_type, 1, at(-1800, 0, 0), yaw(0), {}}}), {}, durability, foc_table());
+        expect(static_cast<bool>(created), "MV-33: the session starts");
+        if (!created) return;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        const auto step = [&] {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "MV-33: a step succeeds");
+            if (stepped) hashes.push_back(stepped.value().state_sha256);
+        };
+        const auto planned = [&](const Fixed speed, const Fixed distance, const std::string& label) {
+            const auto motion = session.motion_state(1);
+            expect(motion && motion->kind == tactical::MotionKind::path && motion->nodes.size() >= 2, "MV-33: " + label + " plans");
+            if (!motion || motion->nodes.size() < 2) return;
+            const auto run = math::subtract(motion->nodes[1].position.x, motion->nodes[0].position.x).value();
+            expect(math::length(math::Vec2{math::subtract(motion->nodes[1].speed, speed).value(), Fixed{}}).value() < decimal("0.0001")
+                    && math::length(math::Vec2{math::subtract(run, distance).value(), Fixed{}}).value() < decimal("0.01"),
+                "MV-33: " + label + " speeds up over its own distance to its own speed");
+        };
+        expect(static_cast<bool>(session.submit({{0, 1, 0}, {1}, tactical::MovePayload{at(1800, 0, 0)}})), "MV-33: the move submits");
+        step();
+        planned(decimal("3.72"), decimal("115.32"), "a ship with its engines");
+        expect(static_cast<bool>(session.submit({{1, 1, 1}, {1}, tactical::StopPayload{}})), "MV-33: the stop submits");
+        for (int tick = 0; tick < 200; ++tick) step();
+        expect(static_cast<bool>(session.submit({{201, 1, 2}, {1}, tactical::DamagePayload{units(100), 0}})), "MV-33: the damage submits");
+        step();
+        expect(static_cast<bool>(session.submit({{202, 1, 3}, {1}, tactical::MovePayload{at(1800, 0, 0)}})), "MV-33: the second move submits");
+        step();
+        planned(decimal("1.488"), decimal("46.128"), "a ship without them");
+        for (int tick = 0; tick < 60; ++tick) step();
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "MV-33: the move hashes alike on " + std::to_string(workers) + " workers");
+    }
+}
+
+// FM-11: a group move to a position is mapped and planned once; the reevaluation interval, which re-paths a
+// move onto a target object, leaves it alone.
+void test_group_move_planned_once() {
+    auto table = foc_table();
+    table.rules.reevaluation_frames = 10;
+    auto created = tactical::TacticalSession::create(setup({
+        {1, corvette_type, 1, at(-1000, 100, 0), yaw(0), {}},
+        {2, corvette_type, 1, at(-1000, -100, 0), yaw(0), {}},
+    }), {}, {}, table);
+    expect(static_cast<bool>(created), "FM-11: the session starts");
+    if (!created) return;
+    auto session = std::move(created).value();
+    expect(static_cast<bool>(session.submit({{0, 1, 0}, {1, 2}, tactical::MovePayload{at(1000, 0, 0)}})), "FM-11: the group move submits");
+    const eawr::sim::InlineExecutor executor;
+    std::array<std::vector<tactical::MotionState>, 2> plans;
+    for (int tick = 0; tick < 300; ++tick) {
+        expect(static_cast<bool>(session.step(executor)), "FM-11: a step succeeds");
+        for (std::size_t index = 0; index < plans.size(); ++index) {
+            const auto motion = session.motion_state(index + 1);
+            if (motion && motion->kind == tactical::MotionKind::path && (plans[index].empty() || plans[index].back() != *motion)) {
+                plans[index].push_back(*motion);
+            }
+        }
+    }
+    expect(plans[0].size() == 1 && plans[1].size() == 1, "FM-11: each ship of the group flies the one path it was given");
+}
+
 // --- A block of 16 (#613) -----------------------------------------------------------------------
 
 // The owner's eye-check order in small: a block of four columns by four rows, 400 apart, the

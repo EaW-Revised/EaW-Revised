@@ -1,7 +1,11 @@
 #include "eawr/core/load_profile.hpp"
+#include "eawr/assets/texture_chain.hpp"
 #include "eawr/presentation/godot/adapter_memory.hpp"
+#include "eawr/presentation/godot/missing_texture.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 #include "renderer_upload_internal.hpp"
+#include "legacy/battle_filters.hpp"
+#include "shader_parameter_list.hpp"
 #include "vram_probe.hpp"
 
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -217,7 +221,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const assets::Texture& texture,
     const MaterialDescription& description,
     const std::span<const GodotRenderer::BindingTexture> binding_textures,
-    ModelUpload retained_model, const std::shared_ptr<const assets::Texture>& cached) {
+    ModelUpload retained_model, const std::shared_ptr<const assets::Texture>& cached, const bool streamable) {
     settle_model_digests(); // geometry whose digest a worker finished since the last upload is released now
     // Each per-binding texture names a distinct texture-valued binding.
     std::vector<detail::NamedTexture> named;
@@ -238,6 +242,13 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (const auto existing = resources_.find(asset_id); existing != resources_.end()) {
         // Different content under a live asset ID would silently keep the
         // old RIDs; replacing an asset is an explicit release then upload.
+        // Compare the shared source first. Independent equal programs still match by content.
+        // Keep the full digest below for all other inputs, including the authored bindings.
+        if (!description.valid_program_storage() || !description.same_program(existing->second.description)) {
+            return failure(diagnostic_codes::duplicate_asset,
+                "renderer asset " + std::to_string(asset_id)
+                    + " is already uploaded with different model, texture or material content");
+        }
         const detail::UploadIdentity identity = detail::upload_identity(model, texture, description, named);
         // The earlier upload's identity may have been built on a pool worker; if that job failed (an allocation, say) its
         // exception comes out here. Refuse this upload with a diagnostic rather than compare against nothing.
@@ -294,6 +305,13 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     }
 
     Resource resource;
+    if (description.route == MaterialRoute::legacy_effect && !battle_filters_.empty()) {
+        for (const auto& mesh : model.meshes) {
+            if (!mesh.visible || mesh.submeshes.empty()) continue;
+            resource.filter_program = legacy::battle_filter_program(mesh.submeshes.front().shader, battle_filters_);
+            break;
+        }
+    }
     auto recipe = std::make_shared<Resource::Recipe>();
     const bool authoritative = retained_model.model != nullptr; // loader/cache model, not a derived copy
     recipe->model = detail::ModelRecipe(authoritative ? std::move(retained_model)
@@ -341,7 +359,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         if (!mesh.visible) continue;
         for (const auto& surface : mesh.submeshes) incoming += detail::surface_gpu_bytes(
             surface.vertices.size(), surface.indices.size(), mesh.bone >= 0 || !surface.skin_bones.empty(),
-            legacy::carries_custom0(description));
+            legacy::carries_custom0(description), legacy::clump_centres(description));
     }
     std::uint64_t held{};
     for (const auto& category : detail::gpu_memory_ledger().totals()) held += category.live_bytes;
@@ -352,16 +370,12 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const auto usable = state.device_bytes / detail::TextureBudget::usable_denominator
         * detail::TextureBudget::usable_numerator;
     const bool resident = residency_.eager(held, incoming, usable);
-    // Stream a unit's textures when they are worth it and can be read again exactly: a chain generated after loading
-    // would come back without its generated levels, so it stays eager.
-    bool streamed = stream_uploads_ && resident && texture_stream_enabled() && detail::texture_sharing()
-        && !translation_ && texture.source.authored_levels == 0;
-    std::uint64_t streamed_bytes = texture_gpu_item->bytes;
+    detail::UnitTextures images;
+    images.add(texture_gpu_item->bytes, texture.source.authored_levels != 0);
     for (std::size_t index = 0; index < binding_textures.size(); ++index) {
-        streamed = streamed && binding_textures[index].image().source.authored_levels == 0;
-        streamed_bytes += binding_items[index].bytes;
+        images.add(binding_items[index].bytes, binding_textures[index].image().source.authored_levels != 0);
     }
-    streamed = streamed && streamed_bytes >= (std::uint64_t{1} << 20U);
+    const bool streamed = images.stream(stream_uploads_ && streamable && !detail::turns_with_camera(model), resident, texture_stream_enabled(), detail::texture_sharing());
     const bool textures_now = resident && !streamed;
     static_cast<void>(identity_pool());
     // `model` is the view of the very snapshot the recipe keeps (the ModelUpload overload); any other view (a derived copy)
@@ -425,10 +439,11 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         material_uploaded = upload_material(*rendering, description, resource, refusal);
     }
     bool mesh_uploaded = false;
+    StreamPlaces::Shape places;
     if (texture_uploaded && material_uploaded == MaterialUpload::success) {
         core::load_profile::DetailScope mesh_scope(core::load_profile::Phase::upload_mesh);
         mesh_uploaded = upload_mesh(*rendering, model, resource, legacy::authored_binormals(description), resident,
-            legacy::bone_space_normals(description));
+            legacy::authored_normal(description), legacy::clump_centres(description), streamed ? &places : nullptr);
     }
     if (!texture_uploaded || material_uploaded != MaterialUpload::success || !mesh_uploaded) {
         free_resource(*rendering, resource);
@@ -450,22 +465,22 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (resource.shadow_variant_failed) ++shadow_variant_failures_;
     resource.pass = description.pass;
     resource.description = description;
+    bind_clump_frame(*rendering, resource);
+    if (textures_now) chain_start(*rendering, resource); // before the snapshots go: a worker then reads no file
     if (resident && !play_uploads_) {
         // Verification of the kept CPU snapshots against their sources, then their release (texture re-decode, model digest).
         core::load_profile::DetailScope verify(core::load_profile::Phase::upload_verify);
         {
             core::load_profile::DetailScope textures(core::load_profile::Phase::upload_verify_texture);
-            resource.recipe->texture->uploaded(verify_pool());
-            for (const auto& binding : resource.recipe->bindings) binding.second->uploaded(verify_pool());
+            textures_uploaded(resource);
         }
         core::load_profile::DetailScope model_digest_scope(core::load_profile::Phase::upload_verify_model);
         release_model_geometry(*resource.recipe, resource.recipe);
     }
     if (streamed) {
         // The decoded pixels go now; a worker reads them again when the asset is asked for.
-        resource.recipe->texture->uploaded(verify_pool());
-        for (const auto& binding : resource.recipe->bindings) binding.second->uploaded(verify_pool());
-        stream_pending_.insert(asset_id);
+        textures_uploaded(resource);
+        stream_wait(asset_id, resource, std::move(places));
     }
     resources_.emplace(asset_id, std::move(resource));
     residency_.add(asset_id, resident);
@@ -520,10 +535,11 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     });
     if (found->second.shadow_receiving) --shadow_receiving_;
     if (found->second.shadow_variant_failed) --shadow_variant_failures_;
+    if (rendering) drop_prepared(*rendering, asset_id);
+    stream_leave(rendering, asset_id, found->second);
     if (rendering) free_resource(*rendering, found->second);
     static_cast<void>(skin_resource_lookup_.erase(resources_, found));
     residency_.remove(asset_id);
-    stream_pending_.erase(asset_id);
     ++upload_generation_;
     return core::Result<void>::success();
 }
@@ -583,6 +599,23 @@ bool GodotRenderer::Impl::acquire_texture(RenderingServer& rendering, const deta
     return texture && acquire_texture(rendering, *texture, target, items, recipe.item_for(texture.get()));
 }
 
+void GodotRenderer::Impl::bind_clump_frame(RenderingServer& rendering, Resource& resource) {
+    auto& description = resource.description;
+    const auto* family = legacy::find_family(description);
+    if (family == nullptr || !family->clump_centres || resource.rigid_bone < 0 || resource.rigid_rest.basis.determinant() == 0.0F
+        || std::any_of(description.bindings.begin(), description.bindings.end(), [](const auto& item) { return item.name == "eawr_mesh_x"; })) return;
+    const Transform3D mesh = resource.rigid_rest.affine_inverse();
+    const auto row = [&mesh](const int axis, const float sign) {
+        const Vector3 part = mesh.basis[axis] * sign;
+        return assets::Vec4f{static_cast<float>(part.x), static_cast<float>(part.y), static_cast<float>(part.z), static_cast<float>(mesh.origin[axis]) * sign};
+    };
+    // Source (x, y, z) = render (x, -z, y).
+    for (auto& [name, value] : std::array{std::pair{"eawr_mesh_x", row(0, 1.0F)}, std::pair{"eawr_mesh_y", row(2, -1.0F)}, std::pair{"eawr_mesh_z", row(1, 1.0F)}}) {
+        rendering.material_set_param(resource.material, StringName(name), Vector4(value.x, value.y, value.z, value.w));
+        description.bindings.push_back({name, value});
+    }
+}
+
 bool GodotRenderer::Impl::admit_resource(RenderingServer& rendering, const sim::AssetId asset, Resource& resource) {
     if (resource.mesh.is_valid()) return true;
     auto& recipe = *resource.recipe;
@@ -603,7 +636,7 @@ bool GodotRenderer::Impl::admit_resource(RenderingServer& rendering, const sim::
         }
         ready = model.has_value()
             && upload_mesh(rendering, model->view(), resource, legacy::authored_binormals(resource.description), true,
-                   legacy::bone_space_normals(resource.description));
+                   legacy::authored_normal(resource.description), legacy::clump_centres(resource.description));
     }
     if (!ready) {
         evict_resource(rendering, asset, resource);
@@ -611,13 +644,25 @@ bool GodotRenderer::Impl::admit_resource(RenderingServer& rendering, const sim::
         fail(diagnostic_codes::upload_failed, "Godot rejected demanded renderer asset " + std::to_string(asset));
         return false;
     }
-    configure_material(rendering, resource.description, resource.material, resource.texture, resource.binding_textures);
-    if (resource.priority) rendering.material_set_render_priority(resource.material, *resource.priority);
+    resource.acquire_pair_samplers();
+    if (resource.second && resource.second->owners > 1U) {
+        // Peers can already be visible. Only restore their common texture slots.
+        detail::bind_streamed_samplers(resource.material, &resource.second->material, resource.binding_textures,
+            [&](const RID& material, const std::string& name, const RID& texture) {
+                rendering.material_set_param(material, StringName(name.c_str()), texture);
+            });
+    } else {
+        configure_material(rendering, resource.description, resource.material, resource.texture, resource.binding_textures);
+        if (resource.priority) rendering.material_set_render_priority(resource.material, *resource.priority);
+        configure_second_material(rendering, resource);
+        if (translation_) reset_translation_material(asset);
+    }
+    if (translation_) prepare_second_material(rendering, asset, resource);
     if (const auto fog = fog_consumers_.find(asset); fog != fog_consumers_.end()) {
         if (const auto problem = attach_fog_consumer(asset, fog->second)) diagnostics_.push(*problem);
     }
-    recipe.texture->uploaded(verify_pool());
-    for (const auto& binding : recipe.bindings) binding.second->uploaded(verify_pool());
+    chain_start(rendering, resource);
+    textures_uploaded(resource);
     recipe.model.uploaded(model_stats_, [this](const auto& model) { return model_digest(model); });
     residency_.resident(asset, true);
     ++upload_generation_;
@@ -630,23 +675,62 @@ void GodotRenderer::Impl::evict_resource(RenderingServer& rendering, const sim::
         if (instance->second.asset_id == asset) instance = remove_instance(&rendering, instance);
         else ++instance;
     }
+    drop_prepared(rendering, asset);
     if (resource.mesh.is_valid()) {
         render_churn::record(render_churn::Owner::model_resource, render_churn::Event::freed);
         rendering.free_rid(resource.mesh);
     }
     resource.mesh = {};
     resource.surface_count = 0;
+    release_pair_samplers(rendering, resource);
+    resource.sampler_user = false;
     for (const auto& item : resource.gpu_items) {
         if (item.category == detail::GpuCategory::texture) release_texture(rendering, item);
         else detail::gpu_memory_ledger().remove(item);
     }
     resource.gpu_items.clear();
-    stream_pending_.erase(asset); // the demand path owns it from here
+    stream_leave(&rendering, asset, resource); // the demand path owns it from here
     resource.texture = {};
     resource.binding_textures.clear();
-    configure_material(rendering, resource.description, resource.material, {}, {});
+    if (!resource.second || resource.second->owners == 1U) {
+        configure_material(rendering, resource.description, resource.material, {}, {});
+        configure_second_material(rendering, resource);
+        if (translation_) reset_translation_material(asset);
+    }
     residency_.resident(asset, false);
     ++upload_generation_;
+}
+
+void GodotRenderer::Impl::textures_uploaded(Resource& resource) {
+    const bool keep = residency_.active();
+    if (keep) static_cast<void>(snapshots_kept());
+    else {
+        snapshots_requested_ = false;
+        snapshots_returning_.clear();
+    }
+    const auto one = [&](detail::TextureRecipe& recipe) {
+        if (keep) recipe.keep_generated(identity_pool());
+        recipe.uploaded(verify_pool());
+    };
+    one(*resource.recipe->texture);
+    for (const auto& binding : resource.recipe->bindings) one(*binding.second);
+}
+
+bool GodotRenderer::Impl::snapshots_kept() {
+    if (!snapshots_requested_) {
+        snapshots_requested_ = true;
+        const auto one = [&](const std::shared_ptr<detail::TextureRecipe>& recipe) {
+            recipe->keep_generated(identity_pool());
+            if (!recipe->restored()) snapshots_returning_.push_back(recipe);
+        };
+        for (const auto& [asset, resource] : resources_) {
+            static_cast<void>(asset);
+            one(resource.recipe->texture);
+            for (const auto& binding : resource.recipe->bindings) one(binding.second);
+        }
+    }
+    std::erase_if(snapshots_returning_, [](const auto& recipe) { return recipe->restored(); });
+    return snapshots_returning_.empty();
 }
 
 void GodotRenderer::Impl::reconcile_residency(RenderingServer& rendering,
@@ -657,8 +741,15 @@ void GodotRenderer::Impl::reconcile_residency(RenderingServer& rendering,
     const auto budget = detail::texture_budget().state();
     residency_.budget(budget.device_bytes, budget.drop);
     const auto changes = residency_.plan(demand);
-    // Release unused resources before admitting the newly visible slots.
-    for (const auto asset : changes.evict) evict_resource(rendering, asset, resources_.at(asset));
+    // Release unused resources before admitting the newly visible slots. What leaves may be back in the next frame, so a
+    // resource leaves once its own snapshots are here. Until all are (once per battle), the texture detail is not lowered.
+    if (!snapshots_kept()) detail::texture_budget().hold(drawn_frame());
+    for (const auto asset : changes.evict) {
+        Resource& resource = resources_.at(asset);
+        if (resource.recipe->texture->restored()
+            && std::ranges::all_of(resource.recipe->bindings, [](const auto& binding) { return binding.second->restored(); }))
+            evict_resource(rendering, asset, resource);
+    }
     for (const auto asset : changes.admit) static_cast<void>(admit_resource(rendering, asset, resources_.at(asset)));
     admission_model_.clear(); // sibling surfaces share one transient decode only within this batch
 }
@@ -666,12 +757,88 @@ void GodotRenderer::Impl::reconcile_residency(RenderingServer& rendering,
 
 GodotRenderer::Impl::Stream::Job GodotRenderer::Impl::stream_job(RenderingServer& rendering,
     const detail::TextureRecipe& recipe) {
-    return [server = &rendering, read = recipe.reader(), item = recipe.item(),
-               drop = detail::texture_budget().drop()]() -> std::optional<PooledTexture> {
+    // The file is read first: the drop counts from when the texture is made.
+    return [server = &rendering, read = recipe.reader(), item = recipe.item()]() -> std::optional<PooledTexture> {
         const auto texture = read ? read() : nullptr;
         if (!texture) return std::nullopt;
-        return make_pooled(*server, *texture, item, drop);
+        return detail::at_current_drop(detail::texture_budget(), [&](const std::uint32_t drop) {
+            return make_pooled(*server, *texture, item, drop);
+        })();
     };
+}
+
+void GodotRenderer::Impl::stream_wait(const sim::AssetId asset, Resource& resource, StreamPlaces::Shape shape) {
+    stream_pending_.insert(asset);
+    stream_places_.wait(asset, std::move(shape));
+    stream_gate_.note();
+    resource.stream_pending = true;
+    const auto one = [&](const detail::TextureRecipe& recipe) { stream_waiters_.add({recipe.item().key, recipe.item().check}); };
+    one(*resource.recipe->texture);
+    for (const auto& binding : resource.recipe->bindings) one(*binding.second);
+}
+
+void GodotRenderer::Impl::stream_leave(RenderingServer* rendering, const sim::AssetId asset, Resource& resource) {
+    if (stream_pending_.erase(asset) == 0) return;
+    stream_places_.ready(asset);
+    resource.stream_pending = false;
+    const auto one = [&](const detail::TextureRecipe& recipe) {
+        const Stream::Key key{recipe.item().key, recipe.item().check};
+        if (stream_waiters_.last(key)) stream_discard(rendering, key);
+    };
+    one(*resource.recipe->texture);
+    for (const auto& binding : resource.recipe->bindings) one(*binding.second);
+}
+
+void GodotRenderer::Impl::stream_discard(RenderingServer* rendering, const Stream::Key& key) {
+    if (!stream_ || !rendering) return;
+    if (const auto unused = stream_->discard(key)) rendering->free_rid(unused->rid);
+}
+
+void GodotRenderer::Impl::chain_start(RenderingServer& rendering, const detail::TextureRecipe& recipe) {
+    if (!recipe.source().chain_wanted || !detail::worker_makes_chains()) return;
+    const Stream::Key key{recipe.item().key, recipe.item().check};
+    const auto pooled = texture_pool_.find(key);
+    if (pooled == texture_pool_.end() || pooled->second.chained || !chains_.start(key)) return;
+    if (!stream_) stream_ = std::make_unique<Stream>();
+    stream_->request(detail::WantedChains::job(key), [server = &rendering, read = recipe.reader(), item = recipe.item(),
+                         kind = recipe.source().generated_chain]() -> std::optional<PooledTexture> {
+        const auto authored = read ? read() : nullptr;
+        if (!authored) return std::nullopt;
+        auto whole = *authored;
+        if (!assets::extend_mip_chain(whole, kind)) return std::nullopt;
+        return detail::at_current_drop(detail::texture_budget(), [&](const std::uint32_t drop) {
+            return make_pooled(*server, whole, item, drop);
+        })();
+    }, false);
+}
+
+void GodotRenderer::Impl::chain_start(RenderingServer& rendering, const Resource& resource) {
+    chain_start(rendering, *resource.recipe->texture);
+    for (const auto& binding : resource.recipe->bindings) chain_start(rendering, *binding.second);
+}
+
+void GodotRenderer::Impl::chain_install(RenderingServer& rendering) {
+    detail::TextureBudget& budget = detail::texture_budget();
+    for (const auto& key : chains_.take([this](const Stream::Key& job) { return stream_->find(job) == Stream::Found::ready; })) {
+        PooledTexture& pooled = texture_pool_.at(key); // a texture that leaves the pool takes its job along
+        pooled.chained = true;
+        auto made = stream_->discard(detail::WantedChains::job(key));
+        if (!made) continue; // its file changed or the engine refused it: the authored levels stay
+        // Every material keeps sampling the same RID; Godot frees the old contents and the RID of the new ones.
+        rendering.texture_replace(pooled.rid, made->rid);
+        const auto before = pooled.item.bytes, after = made->item.bytes;
+        detail::gpu_memory_ledger().resize(pooled.item, after);
+        if (after < before) budget.downsized(before, after, drawn_frame());
+        else budget.add(after - before);
+        pooled.item.bytes = after;
+        pooled.item.mips = static_cast<std::uint32_t>(made->mip_edges.size());
+        pooled.dropped = made->dropped;
+        pooled.mip_edges = std::move(made->mip_edges);
+        pooled.mip_bytes = std::move(made->mip_bytes);
+        pooled.rebuild_failed = false;
+        // Over the budget now, or behind a drop that came meanwhile: the rebuild of a few textures per frame sees to it.
+        texture_drop_.arrived(budget, pooled.mip_edges, pooled.dropped);
+    }
 }
 
 void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resource& resource, const bool urgent) {
@@ -694,6 +861,7 @@ void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resou
 void GodotRenderer::Impl::stream_install(RenderingServer& rendering, const sim::AssetId asset) {
     Resource& resource = resources_.at(asset);
     if (!stream_) stream_ = std::make_unique<Stream>();
+    const auto first_texture = resource.gpu_items.size();
     const auto one = [&](const detail::TextureRecipe& recipe, RID& target) {
         const auto& item = recipe.item();
         const Stream::Key key{item.key, item.check};
@@ -701,14 +869,21 @@ void GodotRenderer::Impl::stream_install(RenderingServer& rendering, const sim::
             ++found->second.references;
             detail::gpu_memory_ledger().reuse(item);
             target = found->second.rid;
-        } else {
-            auto made = stream_->take(key, stream_job(rendering, recipe));
-            if (!made) return false;
-            target = made->rid;
-            commit_pooled(rendering, std::move(*made));
+            resource.gpu_items.push_back(item);
+            return true;
         }
-        resource.gpu_items.push_back(item);
-        return true;
+        const auto job = stream_job(rendering, recipe);
+        return detail::deliver_streamed_texture(stream_->take(key, job), job, [&](PooledTexture made) {
+            target = made.rid;
+            commit_pooled(rendering, std::move(made));
+            resource.gpu_items.push_back(item);
+        }, [&] {
+            fail(diagnostic_codes::upload_failed, "streamed texture " + recipe.source().logical_path
+                + " failed for asset " + std::to_string(asset) + ", using the missing texture");
+            if (!separate_hull(rendering, asset, resource)) return false;
+            // Acquire under the checkerboard's own content key, never the missing image's key.
+            return acquire_texture(rendering, missing_texture(), target, resource.gpu_items);
+        });
     };
     bool ready = one(*resource.recipe->texture, resource.texture);
     for (const auto& [name, recipe] : resource.recipe->bindings) {
@@ -717,17 +892,41 @@ void GodotRenderer::Impl::stream_install(RenderingServer& rendering, const sim::
         ready = one(*recipe, bound);
         if (ready) resource.binding_textures.emplace_back(name, bound);
     }
-    stream_pending_.erase(asset);
-    ++stream_installed_;
+    stream_leave(&rendering, asset, resource);
     if (!ready) {
-        fail(diagnostic_codes::upload_failed, "streamed textures of renderer asset " + std::to_string(asset)
-            + " no longer read to their uploaded content");
+        // Even the stand-in could not be allocated. Leave the complete default material visible.
+        while (resource.gpu_items.size() > first_texture) {
+            release_texture(rendering, resource.gpu_items.back());
+            resource.gpu_items.pop_back();
+        }
+        resource.texture = {};
+        resource.binding_textures.clear();
+        fail(diagnostic_codes::upload_failed, "could not allocate fallback textures for asset " + std::to_string(asset));
+        return;
+    }
+    resource.acquire_pair_samplers();
+    ++stream_installed_;
+    chain_start(rendering, resource);
+    if (batch_translated_asset(asset)) {
+        // This runs after update_translation. Replaying upload-time constants would undo this frame's
+        // lighting and camera. Each local sampler has its own binding, and fog uses these same materials.
+        const RID* second = resource.second && resource.second->material.is_valid() ? &resource.second->material : nullptr;
+        detail::bind_streamed_samplers(resource.material, second, resource.binding_textures,
+            [&](const RID& material, const std::string& name, const RID& texture) {
+                rendering.material_set_param(material, StringName(name.c_str()), texture);
+            });
+        return;
     }
     configure_material(rendering, resource.description, resource.material, resource.texture, resource.binding_textures);
+    // Configuring sets the pass's own priority, so an order given at the upload is set again.
+    if (resource.priority) rendering.material_set_render_priority(resource.material, *resource.priority);
     if (const auto fog = fog_consumers_.find(asset); fog != fog_consumers_.end() && fog->second.material.is_valid()) {
         configure_material(rendering, resource.description, fog->second.material, resource.texture,
             resource.binding_textures);
+        if (resource.priority) rendering.material_set_render_priority(fog->second.material, *resource.priority);
     }
+    configure_second_material(rendering, resource);
+    if (translation_) reset_translation_material(asset);
 }
 
 void GodotRenderer::Impl::stream_service(RenderingServer& rendering, const std::uint64_t tick) {
@@ -735,34 +934,58 @@ void GodotRenderer::Impl::stream_service(RenderingServer& rendering, const std::
     const auto since = [](const Clock::time_point from) {
         return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
     };
+    // What a worker finished after its last user had left. These never entered the pool, so no budget counts them.
+    if (stream_) for (const PooledTexture& unused : stream_->take_unwanted()) rendering.free_rid(unused.rid);
+    if (!chains_.empty()) chain_install(rendering);
     if (!texture_stream_enabled()) return;
     const auto from = Clock::now();
     const bool report = ++stream_frames_ % 600U == 0;
     if (!stream_pending_.empty()) {
         // 0: drawn somewhere; 1: near the view; 2: in the view.
         std::map<sim::AssetId, int> drawn;
-        for (const auto& [entity, instance] : instances_) {
-            if (!instance.visible || !stream_pending_.contains(instance.asset_id)) continue;
+        bool in_view = false;
+        // Every visible instance is one of this submit's pieces: the sweep removed or hid the others.
+        for (const auto* const piece : stream_drawn_) {
+            const Instance& instance = piece->second;
+            if (!instance.visible) continue;
             int& level = drawn[instance.asset_id];
             if (level == 2) continue;
             const auto found = resources_.find(instance.asset_id);
             if (found == resources_.end()) continue;
-            std::array<float, 3> centre{};
-            float radius = 0.0F;
-            const Transform3D& transform = instance.object_transform;
-            if (const auto& bounds = found->second.batch_bounds) {
-                const Vector3 at = transform.xform(bounds->get_center());
-                centre = {static_cast<float>(at.x), static_cast<float>(at.y), static_cast<float>(at.z)};
-                const Vector3 scale = transform.basis.get_scale().abs();
-                radius = static_cast<float>(bounds->size.length() * 0.5F * std::max({scale.x, scale.y, scale.z}));
+            if (!view_cull_) level = 2;
+            else {
+                // Where its bones put it: in the instance's own place without an engine skeleton, else in the last pose set.
+                const std::vector<animation::Matrix>* palette = nullptr;
+                if (instance.rigid_bone < 0 && found->second.skinned) {
+                    const auto pose = skin_poses_.find(piece->first);
+                    if (pose != skin_poses_.end() && pose->second.asset_id == instance.asset_id
+                        && pose->second.active_palette().size() == found->second.bone_count) palette = &pose->second.active_palette();
+                }
+                const auto place = [&](const std::uint32_t bone, const AABB& box) {
+                    const AABB there = palette == nullptr || bone >= palette->size() ? world_transform(instance).xform(box)
+                        : (instance.object_transform * transform_from((*palette)[bone])).xform(box);
+                    return instance.wind_push > 0.0F ? there.grow(instance.wind_push) : there;
+                };
+                const auto& second = found->second.second;
+                const detail::PieceNow now{shown(instance, instance.visible),
+                    instance.created_casts && render_categories::engine_casts(true), instance.opacity,
+                    instance.second_material.is_valid() && second ? second->cutout : found->second.cutout};
+                const auto need = stream_places_.need(instance.asset_id, now, place,
+                    [this](const std::array<float, 3>& centre, const float radius, const bool shadow) {
+                        return view_cull_->visible(centre, radius, shadow ? sweep_ : std::array<float, 3>{});
+                    },
+                    [this](const std::array<float, 3>& centre, const float radius) {
+                        return stream_wide_ && stream_wide_->visible(centre, radius, {});
+                    });
+                level = std::max(level, need == detail::TextureNeed::now ? 2 : need == detail::TextureNeed::soon ? 1 : 0);
             }
-            if (!view_cull_ || !found->second.batch_bounds || view_cull_->visible(centre, radius, {})) level = 2;
-            else if (stream_wide_ && stream_wide_->visible(centre, radius, {})) level = std::max(level, 1);
+            in_view = in_view || level == 2;
         }
         for (const auto& [asset, level] : drawn) {
             if (level < 2) stream_request(rendering, resources_.at(asset), level == 1);
         }
-        const std::vector<sim::AssetId> pending(stream_pending_.begin(), stream_pending_.end());
+        std::vector<sim::AssetId> pending;
+        if (stream_gate_.due(stream_ ? stream_->finished() : 0U, in_view)) pending.assign(stream_pending_.begin(), stream_pending_.end());
         for (const sim::AssetId asset : pending) {
             const Resource& resource = resources_.at(asset);
             const auto state = [&](const detail::TextureRecipe& recipe) {
@@ -811,13 +1034,37 @@ void GodotRenderer::Impl::stream_service(RenderingServer& rendering, const std::
     }
 }
 
+// Evicted assets keep their materials for re-admission, but their pool
+// references expire now. A partial read never acquired a sampler user.
+void GodotRenderer::Impl::release_pair_samplers(RenderingServer& rendering, const Resource& resource) const {
+    if (!resource.sampler_user || --resource.second->sampler_users != 0U) return;
+    for (const auto& binding : resource.binding_textures) {
+        const StringName name(binding.first.c_str());
+        rendering.material_set_param(resource.material, name, Variant{});
+        if (resource.second->material.is_valid())
+            rendering.material_set_param(resource.second->material, name, Variant{});
+    }
+}
+
 void GodotRenderer::Impl::free_resource(RenderingServer& rendering, const Resource& resource) {
     render_churn::record(render_churn::Owner::model_resource, render_churn::Event::freed,
         static_cast<std::uint64_t>(resource.mesh.is_valid()) + static_cast<std::uint64_t>(resource.material.is_valid())
         + static_cast<std::uint64_t>(resource.shader.is_valid() && !resource.shared_shader));
     if (resource.mesh.is_valid()) rendering.free_rid(resource.mesh);
-    if (resource.material.is_valid()) rendering.free_rid(resource.material);
-    if (resource.shader.is_valid() && !resource.shared_shader) rendering.free_rid(resource.shader);
+    release_pair_samplers(rendering, resource);
+    const bool last_pair = !resource.second || --resource.second->owners == 0U;
+    if (last_pair && resource.material.is_valid()) rendering.free_rid(resource.material);
+    if (resource.shader.is_valid() && !resource.shared_shader) {
+        forget_shader_parameter_list(resource.shader);
+        rendering.free_rid(resource.shader);
+    }
+    if (last_pair && resource.second) {
+        if (resource.second->material.is_valid()) rendering.free_rid(resource.second->material);
+        if (resource.second->shader.is_valid() && !resource.second->shared_shader) {
+            forget_shader_parameter_list(resource.second->shader);
+            rendering.free_rid(resource.second->shader);
+        }
+    }
     // The texture RIDs are borrowed from the pool; the resource's texture
     // items hold its references.
     for (const detail::GpuItem& item : resource.gpu_items) {

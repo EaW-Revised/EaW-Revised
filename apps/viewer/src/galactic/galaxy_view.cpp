@@ -164,7 +164,10 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
     for (const auto& fleet : snapshot.fleets()) {
         if (!fleet.id) continue;
         const auto traits = traits_for(fleet);
-        if (!fleet.motion.transit) {
+        const bool unobserved = visibility.unobserved_fixture && !observer;
+        if (unobserved) {
+            // Synthetic fixture galaxy: no observer exists, every fleet is drawn.
+        } else if (!fleet.motion.transit) {
             // WGUI-28: the same presence admission as the cards, then choose
             // a visible representative so an all-stealth sibling cannot leak.
             if (!visibility.reveal_orbit && (!presence.contains({fleet.orbit, fleet.owner})
@@ -188,7 +191,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
         StubFleet row;
         row.id = fleet.id; row.owner = fleet.owner;
         // Presence alone must not expose member counts in map reports.
-        row.members = fleet.owner == local || visibility.reveal_orbit || counted.contains(fleet.id)
+        row.members = fleet.owner == local || visibility.reveal_orbit || unobserved || counted.contains(fleet.id)
             ? static_cast<std::uint32_t>(fleet.members.size()) : 0;
         if (fleet.motion.transit) {
             const auto& transit = *fleet.motion.transit;
@@ -202,8 +205,8 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
         } else {
             row.orbit = fleet.orbit; row.from = row.to = fleet.orbit;
         }
+        if (!fleet.members.empty()) shown.push_back({fleet.id, fleet.owner, row.orbit, row.members});
         display.fleets.push_back(std::move(row));
-        if (!fleet.members.empty()) shown.push_back({fleet.id, fleet.owner});
     }
     auto result = build_view(std::move(display), seat);
     if (result.view) {

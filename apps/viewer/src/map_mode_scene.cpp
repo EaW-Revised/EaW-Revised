@@ -457,6 +457,7 @@ void MapMode::State::measure_shadows() {
     // the hull of base and translated face is excluded from the control.
     if (travel[1] < -0.05F) {
         for (const Bounds& bounds : unit_bounds) {
+            if (!bounds.casts_shadow) continue;
             const float base = bounds.minimum[1];
             const float height_above = bounds.maximum[1] - base;
             if (height_above <= 0.0F) continue;

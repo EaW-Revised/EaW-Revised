@@ -67,8 +67,17 @@ inline constexpr std::size_t attack_idle = 6;
 inline constexpr std::size_t die = 7;
 inline constexpr std::size_t deploy = 25;
 inline constexpr std::size_t undeploy = 26;
+inline constexpr std::size_t troopdrop = 94;
+inline constexpr std::size_t ropeslide = 95;
+inline constexpr std::size_t ropeland = 96;
+inline constexpr std::size_t rope_drop = 97;
+inline constexpr std::size_t rope_lift = 98;
 inline constexpr std::size_t transition = 75; // a capture point changing hands
+inline constexpr std::size_t power_down = 102;
+inline constexpr std::size_t power_up = 103;
 } // namespace clip_types
+static_assert(clip_type_names[clip_types::troopdrop] == "TROOPDROP" && clip_type_names[clip_types::rope_drop] == "ROPE_DROP"
+    && clip_type_names[clip_types::rope_lift] == "ROPE_LIFT");
 static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_names[clip_types::turn_right] == "TURNR"
     && clip_type_names[clip_types::turn_left_begin] == "TURNL_BEGIN" && clip_type_names[clip_types::turn_left_end] == "TURNL_END"
     && clip_type_names[clip_types::turn_right_begin] == "TURNR_BEGIN" && clip_type_names[clip_types::turn_right_end] == "TURNR_END"
@@ -78,7 +87,8 @@ static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_nam
     && clip_type_names[clip_types::turn_right_quarter] == "TURNR_QUARTER" && clip_type_names[clip_types::walk_move] == "WALKMOVE"
     && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE" && clip_type_names[clip_types::crouch_idle] == "CROUCHIDLE",
     "the land clip type constants name the table's types");
-static_assert(clip_type_names[clip_types::transition] == "TRANS");
+static_assert(clip_type_names[clip_types::transition] == "TRANS" && clip_type_names[clip_types::power_down] == "POWERDOWN"
+    && clip_type_names[clip_types::power_up] == "POWERUP");
 
 // The logical ALA paths of `model_path`'s clips of `type`: the model's
 // directory and stem (or `anim_override`'s stem, the *_Model_Anim_Override_Name
@@ -106,10 +116,12 @@ struct ClipName final {
 
 // The Death_Clone entry a destroyed unit uses. Retail picks the entry for the
 // killing blow's damage type, then the Damage_Misc entry, then the unit's own
-// type. The tactical snapshot carries no damage type, so this picks the
-// Damage_Normal entry, then Damage_Misc; nullopt when neither is listed.
+// type. `damage` is the blow's kind as a Death_Clone entry names it
+// ("Damage_Fire"). Empty when the simulation does not know the kind (UA-P1):
+// the Damage_Normal entry stands in. Nullopt when neither entry is listed.
 // `entries` are the Death_Clone values, "<damage type>, <object type>".
-[[nodiscard]] std::optional<std::string> death_clone_type(std::span<const std::string> entries);
+[[nodiscard]] std::optional<std::string> death_clone_type(std::span<const std::string> entries,
+                                                          std::string_view damage = {});
 
 // The object type a destroyed unit leaves behind (UA-07, UA-13): its
 // death_clone_type entry, else its own type. Land infantry always leave their
@@ -120,7 +132,7 @@ struct ClipName final {
 [[nodiscard]] std::optional<std::string> death_leftover_type(std::span<const std::string> entries,
                                                              std::string_view own_type, bool infantry,
                                                              bool remove_upon_death, bool has_model,
-                                                             bool super_weapon);
+                                                             bool super_weapon, std::string_view damage = {});
 
 // A clip type name's index in clip_type_names (ASCII case-insensitive,
 // surrounding blanks ignored), as Specific_Death_Anim_Type names one; nullopt
@@ -162,7 +174,7 @@ struct DeathPlayback final {
     friend bool operator==(const DeathPlayback&, const DeathPlayback&) = default;
 };
 
-// Seconds as whole ticks of a `ticks_per_second` clock, rounded to nearest;
+// Seconds as whole ticks of a `ticks_per_second` clock, rounded to nearest in binary32 (TR-04);
 // nullopt for a negative, non-finite or out-of-range value.
 [[nodiscard]] std::optional<std::uint64_t> seconds_to_ticks(double seconds, std::uint32_t ticks_per_second) noexcept;
 

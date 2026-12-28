@@ -36,6 +36,11 @@ inline constexpr std::uint16_t tactical_host_section_version = 2;
 // The digest a hex SHA-256 string names (the AI closure); zero when malformed.
 [[nodiscard]] Digest script_closure_digest(std::string_view closure_sha256_hex);
 
+// Refuses a skirmish save with a section of another version than this build's, naming both numbers and which side is older
+// (source_older_build or source_newer_build). Callers ask this before they compare data or settings, so that a save of another
+// version is not refused for its mods.
+[[nodiscard]] core::Result<void> check_skirmish_save_version(const Checkpoint& saved, std::string_view logical_path = {});
+
 // Saves `session` between two ticks. The world's own pending queue becomes the child log's
 // queued commands. Fails without output when the script host cannot save.
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_skirmish_checkpoint(

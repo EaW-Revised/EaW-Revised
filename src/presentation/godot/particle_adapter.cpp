@@ -55,6 +55,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <string>
 #include <utility>
@@ -224,6 +225,14 @@ public:
         bool bump{};
         bool owns_textures{true};
         bool reuse_allowed{};
+        bool had_draw{};  // false until the first material, mesh and instance (deferred creation)
+        // The material has its shader and parameters. An opaque emitter takes only the three ids at spawn: the engine
+        // builds a material's buffer and resource set when it gets a shader, and many emitters never draw.
+        bool filled{};
+        // What the material holds. A pooled draw keeps its binding without a texture reference, so taking it for
+        // the same texture sends nothing: the engine rebuilds a material's resource set on every texture change.
+        RID bound_texture, bound_normal;
+        std::uint64_t lighting_version{};
         std::vector<std::pair<float, float>> source_points;
         detail::ParticleSurfaceShape shape;
         detail::ParticleSurfaceShape prepared_shape;
@@ -312,7 +321,8 @@ public:
     }
 
     std::optional<Emitter> allocate(const particles::EmitterRenderPlan& plan, const std::uint64_t resource,
-        const Emitter* const shared = nullptr) {
+        const Emitter* const shared = nullptr, const particles::VertexStream* const stream = nullptr,
+        const bool resources_only = false) {
         detail::ParticleSpawnTrace trace(spawn_journal_.enabled() ? &spawn_journal_ : nullptr,
             shared != nullptr ? shared->trace_effect : spawn_effect_,
             shared != nullptr ? shared->trace_tick : spawn_tick_, plan.texture, plan.emitter_index);
@@ -414,21 +424,38 @@ public:
         // Opaque draws may sort by resource identity. Keep their ordinary fresh
         // resources; transparent draws use the same priority and current depth.
         const bool reuse_allowed = plan.blend != particles::Blend::opaque;
-        if (reuse_enabled_ && reuse_allowed) {
-            if (auto retained = reuse_.take({plan.texture, normal_key, shader_key, priority})) {
-                // The retained emitter holds its program, but releases texture
-                // residency on retirement. Texture refs are newly acquired for
-                // a create, or transferred from the dormant owner for a restore.
+        if (resources_only || (shared == nullptr && detail::ParticleResidencyPolicy::defer_draw(
+                plan.blend == particles::Blend::opaque, static_cast<bool>(fog_.register_material)))) {
+            // Everything that can refuse the plan has run and the shared references are held.
+            Emitter emitter;
+            emitter.diagnostic_fighter = spawn_fighter_;
+            emitter.texture_key = plan.texture;
+            emitter.normal_key = normal_key;
+            emitter.shader_key = shader_key;
+            emitter.emitter_index = plan.emitter_index;
+            emitter.priority = priority;
+            emitter.bump = bump;
+            emitter.plan = plan;
+            if (spawn_journal_.enabled()) {
+                emitter.trace_effect = spawn_effect_;
+                emitter.trace_tick = spawn_tick_;
+            }
+            return emitter;
+        }
+        if (reuse_enabled_ && reuse_allowed && shared != nullptr) {
+            if (auto retained = reuse_.take({plan.texture, normal_key, shader_key, priority},
+                    [&](const Emitter& entry) { return stream != nullptr && entry.shape.reusable_for(*stream); })) {
+                // The retained draw holds its own program reference, but no texture
+                // reference: those are transferred from the dormant owner.
                 release_shader(*rendering, shader_key);
                 Emitter emitter = std::move(*retained);
                 emitter.diagnostic_fighter = shared ? shared->diagnostic_fighter : spawn_fighter_;
                 render_churn::record(churn_owner_, render_churn::Event::restored, 3);
+                if (measure_uploads) ++upload_work.draws_reused;
                 emitter.submission.reset(); // new owner/scenario attachment
                 emitter.band_hidden = false;
                 emitter.owns_textures = true;
-                rendering->material_set_param(emitter.material, StringName("eawr_particle_texture"), *texture_rid);
-                if (normal_rid) rendering->material_set_param(emitter.material,
-                    StringName("eawr_particle_normal"), *normal_rid);
+                bind_textures(*rendering, emitter, *texture_rid, normal_rid.value_or(RID{}));
                 emitter.emitter_index = plan.emitter_index;
                 emitter.quads = 0;
                 emitter.prepared = emitter.replace_surface = emitter.changed_indices = false;
@@ -439,7 +466,7 @@ public:
                 emitter.bounds = AABB{};
                 rendering->instance_set_scenario(emitter.instance, scenario_);
                 // Cached bump materials missed intervening lighting updates.
-                if (emitter.bump) apply_lighting(*rendering, emitter.material);
+                refresh_lighting(*rendering, emitter);
                 emitter.plan = plan;
                 if (spawn_journal_.enabled()) {
                     emitter.trace_effect = shared != nullptr ? shared->trace_effect : spawn_effect_;
@@ -464,19 +491,10 @@ public:
             failure_ = "Godot rejected the particle material RID";
             return std::nullopt;
         }
-        rendering->material_set_shader(emitter.material, *shader);
-        // Emitters are ordered inside the public pass range; the spacing of
-        // eight between pass priorities keeps them from crossing a boundary.
-        rendering->material_set_render_priority(emitter.material, priority);
-        rendering->material_set_param(emitter.material, StringName("eawr_particle_texture"), *texture_rid);
-        if (bump) {
-            if (normal_rid) {
-                rendering->material_set_param(emitter.material, StringName("eawr_particle_normal"), *normal_rid);
-                rendering->material_set_param(emitter.material, StringName("eawr_particle_has_normal"), true);
-            }
-            apply_lighting(*rendering, emitter.material);
-            emitter.bump = true;
-        }
+        emitter.bump = bump;
+        // Fog registration reads the finished material; any other spawn waits for the first surface.
+        if (stream != nullptr || fog_.register_material)
+            fill_material(*rendering, emitter, *shader, *texture_rid, normal_rid.value_or(RID{}));
         trace.lap(detail::ParticleSpawnTrace::material_setup);
         emitter.mesh = rendering->mesh_create();
         emitter.instance = rendering->instance_create();
@@ -490,6 +508,8 @@ public:
             failure_ = "Godot rejected a particle mesh or instance RID";
             return std::nullopt;
         }
+        ++draw_creations_;
+        if (measure_uploads) ++upload_work.draws_created;
         rendering->instance_set_base(emitter.instance, emitter.mesh);
         rendering->instance_set_scenario(emitter.instance, scenario_);
         rendering->instance_geometry_set_cast_shadows_setting(
@@ -602,6 +622,7 @@ public:
             rendering->material_set_shader(group->material, *shader);
             rendering->material_set_render_priority(group->material, priority);
             rendering->material_set_param(group->material, StringName("eawr_particle_texture"), *texture_rid);
+            if (measure_uploads) ++upload_work.group_draws_created;
             rendering->instance_set_base(group->instance, group->mesh);
             rendering->instance_set_scenario(group->instance, scenario_);
             rendering->instance_geometry_set_cast_shadows_setting(
@@ -888,6 +909,7 @@ public:
             rendering->material_set_render_priority(group->material, priority);
             rendering->material_set_param(group->material, StringName("eawr_particle_texture"), *texture_rid);
             rendering->multimesh_set_mesh(group->multimesh, quad);
+            if (measure_uploads) ++upload_work.group_draws_created;
             rendering->instance_set_base(group->instance, group->multimesh);
             rendering->instance_set_scenario(group->instance, scenario_);
             rendering->instance_geometry_set_material_override(group->instance, group->material);
@@ -1110,7 +1132,7 @@ public:
         if (!emitter) return 0;
         const auto id = next_id_++;
         auto& stored = emitters_.insert(id, std::move(*emitter));
-        activate(stored);
+        if (stored.material.is_valid()) activate(stored);
         return id;
     }
 
@@ -1133,6 +1155,7 @@ public:
 
     void activate(Emitter& emitter) {
         assert(emitter.active_index == inactive_index);
+        emitter.had_draw = true;
         // Activation is on the owner thread. A packing worker must not read
         // active_index while a different emitter's retirement swaps active slots.
         emitter.quad_state.activate(emitter.plan, emitter.shader_key,
@@ -1149,6 +1172,47 @@ public:
         active_[index]->active_index = index;
         active_.pop_back();
         emitter.active_index = inactive_index;
+    }
+
+    // Moves a retired emitter's draw into the bounded cache: hidden, out of the scenario, with its own program
+    // reference and no texture reference (the texture budget follows live demand only). False leaves the emitter
+    // as it is: a full cache uses ordinary destruction instead of adding an eviction to a successful admission.
+    // Refusals are reported, so persistent policy starvation is visible.
+    bool park(Emitter& emitter, RenderingServer& rendering) {
+        if (!reuse_enabled_ || !emitter.reuse_allowed || !emitter.filled) return false;
+        Emitter draw;
+        draw.material = emitter.material;
+        draw.mesh = emitter.mesh;
+        draw.instance = emitter.instance;
+        draw.texture_key = emitter.texture_key;
+        draw.normal_key = emitter.normal_key;
+        draw.shader_key = emitter.shader_key;
+        draw.priority = emitter.priority;
+        draw.bump = emitter.bump;
+        draw.reuse_allowed = true;
+        draw.owns_textures = false;
+        draw.filled = emitter.filled;
+        draw.bound_texture = emitter.bound_texture;
+        draw.bound_normal = emitter.bound_normal;
+        draw.lighting_version = emitter.lighting_version;
+        // The GPU surface and its layout survive. The CPU packing shadows do not: the empty topology forces an
+        // index upload (including zeroing its unused tail) before the next owner is visible.
+        draw.shape = emitter.shape;
+        draw.vertex_stride = emitter.vertex_stride;
+        draw.attribute_stride = emitter.attribute_stride;
+        draw.colour_offset = emitter.colour_offset;
+        draw.uv_offset = emitter.uv_offset;
+        draw.index_stride = emitter.index_stride;
+        const auto bytes = detail::particle_reuse_charge(emitter.shape.vertices, emitter.vertex_stride,
+            emitter.attribute_stride, emitter.shape.indices, emitter.index_stride, 0, 0);
+        // Most recent caller-thread frame; cache age never affects CPU clocks.
+        if (!reuse_.retain({emitter.texture_key, emitter.normal_key, emitter.shader_key, emitter.priority},
+                bytes, draw, reuse_frame_)) return false;
+        ++shaders_.at(emitter.shader_key).references;
+        submit_visible(rendering, emitter, false);
+        rendering.instance_set_scenario(emitter.instance, RID{});
+        render_churn::record(churn_owner_, render_churn::Event::retained, 3);
+        return true;
     }
 
     // Empty geometry is independent of camera/fog admission. Keep the public
@@ -1179,11 +1243,16 @@ public:
             dormant.material = emitter.material;
             dormant.mesh = emitter.mesh;
             dormant.instance = emitter.instance;
+            dormant.bound_texture = emitter.bound_texture;
+            dormant.bound_normal = emitter.bound_normal;
+            dormant.lighting_version = emitter.lighting_version;
+            dormant.filled = emitter.filled;
             ++retained_identities_;
             render_churn::record(churn_owner_, render_churn::Event::retained, 3);
-        } else {
+        } else if (rendering == nullptr || !park(emitter, *rendering)) {
             release_draw(emitter, rendering);
         }
+        dormant.had_draw = true;
         dormant.plan = std::move(emitter.plan);
         dormant.texture_key = std::move(emitter.texture_key);
         dormant.normal_key = std::move(emitter.normal_key);
@@ -1242,11 +1311,8 @@ public:
         }
         if (!emitter.material.is_valid()) return;
         auto* rendering = RenderingServer::get_singleton();
-        // Configured transparent reuse owners commonly release a completed
-        // drain in this same frame. Give that existing cache path the ordinary
-        // bounded dwell, avoiding a free/recreate cycle before owner release.
-        // Unreleased terminal resources still retire after the dwell/budget.
-        if (detail::ParticleResidencyPolicy::immediate(terminal, reuse_enabled_, emitter.reuse_allowed)) {
+        // A finished emitter never draws again: its draw goes to the reuse cache, or is freed, at once.
+        if (terminal) {
             cancel_empty(id, emitter);
             suspend(emitter, rendering, true);
             return;
@@ -1306,7 +1372,32 @@ public:
         const bool resolved = warm_charges(policy, charges);
         warm_demand_.observe(policy, charges, resolved);
     }
-    bool prewarm(const particles::EmitterRenderPlan& plan){
+    bool hold_plan(const particles::EmitterRenderPlan& plan, const bool resources_only) {
+        if (resources_only) {
+            // Even opaque plans stop before draw creation. The first real spawn
+            // still owns its ordinary resource identity and draw order.
+            auto refs = allocate(plan, 0, nullptr, nullptr, true);
+            if (!refs) return false;
+            if (refs->owns_textures)
+                optional_textures_.hold(std::move(refs->texture_key), std::move(refs->normal_key));
+            pinned_resources_.push_back({{}, {}, std::move(refs->shader_key), false});
+            return true;
+        }
+        const auto id = create(plan, false);
+        if (id == 0) return false;
+        auto& emitter = emitters_.at(id);
+        // A deferred emitter has no draw yet.
+        if (emitter.material.is_valid()) {
+            submit_visible(*RenderingServer::get_singleton(), emitter, false);
+            RenderingServer::get_singleton()->instance_set_scenario(emitter.instance, RID{});
+            emitter.submission.reset();
+            suspend(emitter, RenderingServer::get_singleton(), true);
+        }
+        warm_ids_.push_back(id);
+        return true;
+    }
+    bool prewarm(const particles::EmitterRenderPlan& plan, const bool resources_only = false){
+        if (resources_only && optional_textures_.evicted()) return false;
         const auto policy = warm_policy(plan);
         if(warm_budget_.contains(policy))return true;
         if(warm_budget_.emitters()>=warm_budget_.policy_limit()) {
@@ -1318,23 +1409,26 @@ public:
             ++warm_emitter_work_.refused_missing_texture;
             return false;
         }
-        if(!warm_budget_.admits(policy,charges)) {
+        const auto fits = [resources_only](const std::uint64_t extra) {
+            if (!resources_only) return true;
+            auto* rendering = RenderingServer::get_singleton();
+            if (!rendering) return false;
+            const auto used = static_cast<std::uint64_t>(
+                rendering->get_rendering_info(RenderingServer::RENDERING_INFO_VIDEO_MEM_USED));
+            std::uint64_t ledger{};
+            for (const auto& category : detail::gpu_memory_ledger().totals()) ledger += category.live_bytes;
+            auto* const engine = Engine::get_singleton();
+            const auto frame = engine ? static_cast<std::uint64_t>(engine->get_frames_drawn()) : 0U;
+            return detail::texture_budget().fits_optional(extra, std::max(used, ledger), frame);
+        };
+        if (!warm_budget_.admits(policy, charges, fits)) {
             ++warm_emitter_work_.refused_texture_limit;
             return false;
         }
-        const auto id=create(plan, false);
-        if(id==0) {
+        if (!hold_plan(plan, resources_only)) {
             ++warm_emitter_work_.refused_backend;
             return false;
         }
-        auto& emitter=emitters_.at(id);
-        submit_visible(*RenderingServer::get_singleton(), emitter, false);
-        RenderingServer::get_singleton()->instance_set_scenario(emitter.instance,RID{});
-        emitter.submission.reset();
-        // Keep shared shader/texture refs only. Even an empty detached instance
-        // must not remain active or retain draw RIDs throughout gameplay.
-        suspend(emitter, RenderingServer::get_singleton(), true);
-        warm_ids_.push_back(id);
         warm_budget_.commit(policy,charges);
         // A registry spawn of an instanceable plan draws with the instanced program and the shared quad.
         if (instanceable(plan)) {
@@ -1342,12 +1436,12 @@ public:
             static_cast<void>(ensure_quad_mesh(*rendering));
             const std::string program = instanced_program(policy.program);
             if (!program.empty() && acquire_shader(*rendering, program))
-                warm_cache_refs_.push_back({std::string{}, std::string{}, program, false});
+                pinned_resources_.push_back({std::string{}, std::string{}, program, false});
         }
         return true;
     }
     void retain_warm_cache_only() {
-        warm_cache_refs_.reserve(warm_cache_refs_.size() + warm_ids_.size());
+        pinned_resources_.reserve(pinned_resources_.size() + warm_ids_.size());
         for (const auto id : warm_ids_) {
             const auto found = emitters_.find(id);
             if (found == emitters_.end()) continue;
@@ -1355,7 +1449,7 @@ public:
             assert(!emitter.material.is_valid() && emitter.active_index == inactive_index);
             // Copy before erasing: an allocation failure leaves either the
             // original owner or the cache ledger responsible for each ref.
-            warm_cache_refs_.push_back({emitter.texture_key, emitter.normal_key,
+            pinned_resources_.push_back({emitter.texture_key, emitter.normal_key,
                 emitter.shader_key, emitter.owns_textures});
             emitters_.erase(found);
         }
@@ -1390,10 +1484,11 @@ public:
         return instanced.empty() || warm(instanced);
     }
     void release_warm() {
+        optional_textures_.clear();
         for (const auto id : warm_ids_) destroy(id);
         warm_ids_.clear();
         if (RenderingServer* const rendering = RenderingServer::get_singleton()) {
-            for (const auto& refs : warm_cache_refs_) {
+            for (const auto& refs : pinned_resources_) {
                 release_shader(*rendering, refs.shader);
                 if (refs.owns_textures) {
                     release_texture(*rendering, refs.texture);
@@ -1401,7 +1496,7 @@ public:
                 }
             }
         }
-        warm_cache_refs_.clear();
+        pinned_resources_.clear();
         warm_budget_.clear();
         warm_demand_.clear();
         warm_texture_charges_.clear();
@@ -1410,6 +1505,35 @@ public:
             for (const auto& program : warm_program_budget_.programs()) release_shader(*rendering, program);
         }
         warm_program_budget_.clear();
+    }
+
+    // The bytes of a stream for the emitter's existing surface: its vertices, and its indices when they changed.
+    static void pack_regions(Emitter& emitter, const particles::VertexStream& stream) {
+        const auto vertex_stride = emitter.vertex_stride;
+        const auto attribute_stride = emitter.attribute_stride;
+        emitter.vertex_bytes.resize(static_cast<int64_t>(stream.vertices.size() * vertex_stride));
+        emitter.attribute_bytes.resize(static_cast<int64_t>(stream.vertices.size() * attribute_stride));
+        auto* const vertex_out = emitter.vertex_bytes.ptrw();
+        auto* const attribute_out = emitter.attribute_bytes.ptrw();
+        for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
+            detail::pack_particle_vertex(stream.vertices[index], vertex_out + index * vertex_stride,
+                attribute_out + index * attribute_stride + emitter.colour_offset,
+                attribute_out + index * attribute_stride + emitter.uv_offset);
+        }
+        if (!emitter.changed_indices) return;
+        const auto stride = emitter.index_stride;
+        emitter.index_bytes.resize(static_cast<int64_t>(emitter.shape.indices * stride));
+        auto* const output = emitter.index_bytes.ptrw();
+        // Clear the complete retained tail when the live stream shrinks.
+        std::memset(output, 0, emitter.shape.indices * stride);
+        for (std::size_t index = 0; index < stream.indices.size(); ++index) {
+            if (stride == sizeof(std::uint16_t)) {
+                const auto value = static_cast<std::uint16_t>(stream.indices[index]);
+                std::memcpy(output + index * stride, &value, sizeof(value));
+            } else {
+                std::memcpy(output + index * stride, &stream.indices[index], sizeof(std::uint32_t));
+            }
+        }
     }
 
     void prepare(const std::uint64_t id, const particles::VertexStream& stream) {
@@ -1464,35 +1588,12 @@ public:
         emitter.replace_surface = !emitter.shape.matches(stream);
         emitter.changed_indices = emitter.topology != stream.indices;
         if (!emitter.replace_surface) {
-            const auto vertex_stride = emitter.vertex_stride;
-            const auto attribute_stride = emitter.attribute_stride;
-            emitter.vertex_bytes.resize(static_cast<int64_t>(stream.vertices.size() * vertex_stride));
-            emitter.attribute_bytes.resize(static_cast<int64_t>(stream.vertices.size() * attribute_stride));
-            auto* const vertex_out = emitter.vertex_bytes.ptrw();
-            auto* const attribute_out = emitter.attribute_bytes.ptrw();
-            for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
-                const auto& vertex = stream.vertices[index];
-                detail::pack_particle_vertex(vertex, vertex_out + index * vertex_stride,
-                    attribute_out + index * attribute_stride + emitter.colour_offset,
-                    attribute_out + index * attribute_stride + emitter.uv_offset);
-                if (!known_bounds) emitter.bounds.expand_to(axis_convert(vertex.position));
-                if (fog_.attenuation_at_source_xy) emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
-            }
-            if (emitter.changed_indices) {
-                const auto stride = emitter.index_stride;
-                emitter.index_bytes.resize(static_cast<int64_t>(emitter.shape.indices * stride));
-                auto* const output = emitter.index_bytes.ptrw();
-                // Clear the complete retained tail when the live stream shrinks.
-                std::memset(output, 0, emitter.shape.indices * stride);
-                for (std::size_t index = 0; index < stream.indices.size(); ++index) {
-                    if (stride == sizeof(std::uint16_t)) {
-                        const auto value = static_cast<std::uint16_t>(stream.indices[index]);
-                        std::memcpy(output + index * stride, &value, sizeof(value));
-                    } else {
-                        std::memcpy(output + index * stride, &stream.indices[index], sizeof(std::uint32_t));
-                    }
-                }
-            }
+            pack_regions(emitter, stream);
+            if (!known_bounds)
+                for (const auto& vertex : stream.vertices) emitter.bounds.expand_to(axis_convert(vertex.position));
+            if (fog_.attenuation_at_source_xy)
+                for (const auto& vertex : stream.vertices)
+                    emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
         } else {
             emitter.prepared_shape.assign(stream);
             PackedVector3Array vertices;
@@ -1574,7 +1675,7 @@ public:
             }
             auto restored = [&] {
                 [[maybe_unused]] const auto scope = asset_work_.restoring();
-                return allocate(emitter.plan, id, &emitter);
+                return allocate(emitter.plan, id, &emitter, &stream);
             }();
             if (!restored) {
                 ++incomplete_;
@@ -1582,19 +1683,25 @@ public:
                 return;
             }
             restored->retry.succeeded();
-            // A cache hit has a different retained surface than the worker saw.
-            // Empty handles always prepare full arrays; discard any reused surface.
-            restored->shape = {};
+            // The worker saw no surface and prepared full arrays. A cache hit may bring one that
+            // holds this stream: write into it. Otherwise the arrays make a new surface.
+            const bool fits = restored->shape.reusable_for(stream);
+            const bool had_draw = emitter.had_draw;
             restored->topology.clear();
-            restored->prepared_shape = emitter.prepared_shape;
-            restored->arrays = std::move(emitter.arrays);
+            if (!fits) {
+                restored->shape = {};
+                restored->prepared_shape = emitter.prepared_shape;
+                restored->arrays = std::move(emitter.arrays);
+            }
             restored->bounds = emitter.bounds;
             restored->source_points = std::move(emitter.source_points);
             emitter = std::move(*restored);
             emitter.submission.reset(); // restored resource identity
-            emitter.replace_surface = true;
+            emitter.replace_surface = !fits;
+            emitter.changed_indices = true;
+            if (fits) pack_regions(emitter, stream);
             activate(emitter);
-            ++recreations_;
+            if (had_draw) ++recreations_; // the first draw of a deferred emitter is its creation
         }
         if (emitter.active_index == inactive_index) {
             assert(emitter.plan.blend == particles::Blend::opaque || emitter.fog_handle != 0);
@@ -1617,7 +1724,7 @@ public:
                 emitter.fog_handle = registered.value();
             }
             // Dormant bump materials missed any intervening lighting updates.
-            if (emitter.bump) apply_lighting(*rendering, emitter.material);
+            refresh_lighting(*rendering, emitter);
             emitter.retry.succeeded();
             assert(retained_identities_ != 0);
             --retained_identities_;
@@ -1648,6 +1755,9 @@ public:
                 rendering->mesh_surface_update_index_region(emitter.mesh, 0, 0, emitter.index_bytes);
         } else {
             emitter.submission.reset(); // replacement surface
+            if (!emitter.filled)
+                fill_material(*rendering, emitter, shaders_.at(emitter.shader_key).rid, textures_.at(emitter.texture_key).rid,
+                    emitter.normal_key.empty() ? RID{} : textures_.at(emitter.normal_key).rid);
             rendering->mesh_clear(emitter.mesh);
             rendering->mesh_add_surface_from_arrays(emitter.mesh, RenderingServer::PRIMITIVE_TRIANGLES, emitter.arrays,
                 Array(), Dictionary(), RenderingServer::ARRAY_FLAG_USE_DYNAMIC_UPDATE);
@@ -1708,41 +1818,10 @@ public:
             --retained_identities_;
         }
         deactivate(found->second);
-        if (reuse_enabled_ && found->second.reuse_allowed && rendering != nullptr) {
-            Emitter& emitter = found->second;
-            const auto bytes = detail::particle_reuse_charge(emitter.shape.vertices, emitter.vertex_stride,
-                emitter.attribute_stride, emitter.shape.indices, emitter.index_stride, 0, 0);
-            submit_visible(*rendering, emitter, false);
-            rendering->instance_set_scenario(emitter.instance, RID{});
-            emitter.submission.reset();
-            // Cached RIDs keep geometry, not texture residency. Unbind before
-            // releasing refs so the adaptive texture budget follows live demand.
-            rendering->material_set_param(emitter.material, StringName("eawr_particle_texture"), Variant{});
-            if (!emitter.normal_key.empty()) rendering->material_set_param(emitter.material,
-                StringName("eawr_particle_normal"), Variant{});
-            release_texture(*rendering, emitter.texture_key);
-            if (!emitter.normal_key.empty()) release_texture(*rendering, emitter.normal_key);
-            emitter.owns_textures = false;
-            // CPU packing shadows are rebuilt from the new owner's stream. The
-            // GPU surface/strides survive, and the empty topology forces index
-            // upload (including zeroing its unused tail) before visibility.
-            emitter.vertex_bytes = PackedByteArray{};
-            emitter.attribute_bytes = PackedByteArray{};
-            emitter.index_bytes = PackedByteArray{};
-            std::vector<std::uint32_t>{}.swap(emitter.topology);
-            std::vector<std::pair<float, float>>{}.swap(emitter.source_points);
-            emitter.arrays.clear();
-            // No eviction: a full cache uses ordinary destruction instead of
-            // adding another synchronous free to a successful cache admission.
-            // Refusals are reported, so persistent policy starvation is visible.
-            if (reuse_.retain({emitter.texture_key, emitter.normal_key, emitter.shader_key, emitter.priority},
-                // Most recent caller-thread frame; cache age never affects CPU clocks.
-                bytes, emitter, reuse_frame_)) {
-                render_churn::record(churn_owner_, render_churn::Event::retained, 3);
-                if (measure_uploads) ++upload_work.retire_destroys_reused;
-                emitters_.erase(found);
-                return;
-            }
+        if (rendering != nullptr && park(found->second, *rendering)) {
+            if (measure_uploads) ++upload_work.retire_destroys_reused;
+            // The cache holds the draw; only the shared references are left to release.
+            found->second.material = found->second.mesh = found->second.instance = RID{};
         }
         release_emitter(found->second, rendering);
         emitters_.erase(found);
@@ -1821,11 +1900,10 @@ public:
     void set_lighting(const GodotParticleBackend::BumpLighting& lighting) {
         if (lighting == lighting_) return;
         lighting_ = lighting;
+        ++lighting_version_;
         RenderingServer* rendering = RenderingServer::get_singleton();
         if (rendering == nullptr) return;
-        for (const auto* emitter : active_) {
-            if (emitter->bump) apply_lighting(*rendering, emitter->material);
-        }
+        for (auto* const emitter : active_) refresh_lighting(*rendering, *emitter);
     }
 
     [[nodiscard]] std::size_t live_rids() const noexcept {
@@ -1836,7 +1914,9 @@ public:
     [[nodiscard]] std::vector<GodotParticleBackend::FogEmitterEvidence> fog_emitter_evidence() const {
         std::vector<GodotParticleBackend::FogEmitterEvidence> result;
         for (const auto& [resource, emitter] : emitters_) {
-            if (!emitter.material.is_valid()) continue;
+            // An emitter that has not drawn yet is listed: map mode learns an effect's emitter ids at its spawn.
+            const bool undrawn = !emitter.had_draw && emitter.group == nullptr && emitter.igroup == nullptr;
+            if (!emitter.material.is_valid() && !undrawn) continue;
             std::uint8_t minimum = fog_.attenuation_at_source_xy ? 0 : 255;
             std::uint8_t maximum = minimum;
             if (fog_.attenuation_at_source_xy && !emitter.source_points.empty()) {
@@ -1905,7 +1985,12 @@ private:
     void release_texture(RenderingServer& rendering, const std::string& key) {
         const auto found = textures_.find(key);
         if (found == textures_.end() || --found->second.references != 0) return;
-        free_rid(rendering, found->second.rid);
+        const RID freed = found->second.rid;
+        reuse_.for_each([&](Emitter& pooled) {
+            bind_textures(rendering, pooled, pooled.bound_texture == freed ? RID{} : pooled.bound_texture,
+                pooled.bound_normal == freed ? RID{} : pooled.bound_normal);
+        });
+        free_rid(rendering, freed);
         detail::gpu_memory_ledger().remove(found->second.item);
         detail::TextureCensusRegistry::instance().remove(nullptr, detail::TextureOwnerKind::particle, key, found->second.item);
         Engine* const engine=Engine::get_singleton();
@@ -1935,6 +2020,7 @@ private:
             if (static_cast<StringName>(parameter.get("name", StringName())) == marker) compiled = true;
         }
         if (!compiled) {
+            forget_shader_parameter_list(shader);
             free_rid(rendering, shader);
             return std::nullopt;
         }
@@ -1945,8 +2031,45 @@ private:
     void release_shader(RenderingServer& rendering, const std::string& program) {
         const auto found = shaders_.find(program);
         if (found == shaders_.end() || --found->second.references != 0) return;
+        forget_shader_parameter_list(found->second.rid);
         free_rid(rendering, found->second.rid);
         shaders_.erase(found);
+    }
+
+    void fill_material(RenderingServer& rendering, Emitter& emitter, const RID& shader, const RID& texture,
+                       const RID& normal) {
+        ++material_fills_;
+        if (measure_uploads) ++upload_work.draws_filled;
+        rendering.material_set_shader(emitter.material, shader);
+        // Emitters are ordered inside the public pass range; the spacing of
+        // eight between pass priorities keeps them from crossing a boundary.
+        rendering.material_set_render_priority(emitter.material, emitter.priority);
+        bind_textures(rendering, emitter, texture, normal);
+        if (emitter.bump) {
+            if (normal.is_valid()) rendering.material_set_param(emitter.material, StringName("eawr_particle_has_normal"), true);
+            refresh_lighting(rendering, emitter);
+        }
+        emitter.filled = true;
+    }
+
+    // Sends only what the material does not already hold.
+    static void bind_textures(RenderingServer& rendering, Emitter& emitter, const RID& texture, const RID& normal) {
+        if (emitter.bound_texture != texture) {
+            rendering.material_set_param(emitter.material, StringName("eawr_particle_texture"),
+                texture.is_valid() ? Variant(texture) : Variant{});
+            emitter.bound_texture = texture;
+        }
+        if (emitter.bound_normal != normal) {
+            rendering.material_set_param(emitter.material, StringName("eawr_particle_normal"),
+                normal.is_valid() ? Variant(normal) : Variant{});
+            emitter.bound_normal = normal;
+        }
+    }
+
+    void refresh_lighting(RenderingServer& rendering, Emitter& emitter) const {
+        if (!emitter.bump || emitter.lighting_version == lighting_version_) return;
+        apply_lighting(rendering, emitter.material);
+        emitter.lighting_version = lighting_version_;
     }
 
     void apply_lighting(RenderingServer& rendering, const RID& material) const {
@@ -1964,6 +2087,7 @@ private:
     }
 
     GodotParticleBackend::BumpLighting lighting_{GodotParticleBackend::default_bump_lighting()};
+    std::uint64_t lighting_version_{1};  // of lighting_; an emitter's material starts at 0
     detail::ParticleBatchCensus census_;
     // Uploads that failed to restore a resource: the registry resubmits after the count moves.
     std::uint64_t incomplete_{};
@@ -1999,7 +2123,7 @@ private:
         std::string texture, normal, shader;
         bool owns_textures{};
     };
-    std::vector<WarmCacheRefs> warm_cache_refs_;
+    std::vector<WarmCacheRefs> pinned_resources_;
     detail::ParticleWarmBudget warm_budget_;
     detail::ParticleWarmDemand warm_demand_;
     std::map<std::string, std::optional<std::uint64_t>> warm_texture_charges_;
@@ -2007,6 +2131,9 @@ private:
     detail::ParticleProgramWarmBudget warm_program_budget_;
     ProgramPrewarmWork warm_program_work_;
     std::map<std::string, Shared> textures_;
+    detail::ParticleTextureHolds optional_textures_{detail::texture_budget(), [this](const std::string& name) {
+        if (auto* rendering = RenderingServer::get_singleton()) release_texture(*rendering, name);
+    }};
     bool spawn_fighter_{};
     // The last refusal was a resource the engine would not give (not the emitter's data); test hook
     // makes every create refuse that way.
@@ -2017,7 +2144,7 @@ private:
     detail::ParticleSpawnJournal spawn_journal_;
     std::map<std::string, Shared> shaders_;
     std::uint64_t next_id_{1};
-    std::uint64_t suspensions_{}, recreations_{};
+    std::uint64_t suspensions_{}, recreations_{}, draw_creations_{}, material_fills_{};
     std::size_t retained_identities_{};
     detail::ParticleAssetWork asset_work_;
     bool trace_residency_{};
@@ -2068,6 +2195,7 @@ void GodotParticleBackend::set_spawn_context(const std::string_view effect, cons
     impl_->spawn_tick_ = tick;
 }
 bool GodotParticleBackend::prewarm_emitter(const particles::EmitterRenderPlan& plan){return impl_->prewarm(plan);}
+bool GodotParticleBackend::prewarm_resources(const particles::EmitterRenderPlan& plan) { return impl_->prewarm(plan, true); }
 void GodotParticleBackend::retain_prewarm_cache_only() { impl_->retain_warm_cache_only(); }
 void GodotParticleBackend::inventory_prewarm_emitter(const particles::EmitterRenderPlan& plan) {
     impl_->inventory_prewarm(plan);
@@ -2083,7 +2211,7 @@ GodotParticleBackend::EmitterPrewarmWork GodotParticleBackend::emitter_prewarm_w
     work.policy_limit = impl_->warm_budget_.policy_limit();
     work.texture_limit = impl_->warm_budget_.texture_limit();
     work.retained_holders = impl_->warm_ids_.size();
-    work.cache_only_policies = impl_->warm_cache_refs_.size();
+    work.cache_only_policies = impl_->pinned_resources_.size();
     return work;
 }
 bool GodotParticleBackend::prewarm_program(const particles::EmitterRenderPlan& plan) { return impl_->prewarm_program(plan); }
@@ -2123,6 +2251,14 @@ GodotParticleBackend::ReuseWork GodotParticleBackend::reuse_work() const noexcep
     const auto& cache = impl_->reuse_;
     return {cache.size(), cache.bytes(), cache.peak_emitters(), cache.peak_bytes(),
         cache.hits(), cache.misses(), cache.refusals(), impl_->live_rids()};
+}
+void GodotParticleBackend::write_reuse(std::ostream& output) const {
+    const auto reuse = reuse_work();
+    output << "{\"retained_emitters\": " << reuse.retained_emitters
+           << ", \"retained_bytes\": " << reuse.retained_bytes << ", \"peak_emitters\": " << reuse.peak_emitters
+           << ", \"peak_bytes\": " << reuse.peak_bytes << ", \"hits\": " << reuse.hits
+           << ", \"misses\": " << reuse.misses << ", \"refusals\": " << reuse.refusals
+           << ", \"live_rids\": " << reuse.live_rids << '}';
 }
 std::string GodotParticleBackend::failure_cause() const { return impl_->failure(); }
 bool GodotParticleBackend::failure_is_resource() const { return impl_->failure_resource(); }
@@ -2193,6 +2329,7 @@ std::uint64_t GodotParticleBackend::deferred_updates() const noexcept { return i
 // buffers are written by flush_merged after every batch has joined. So the commit may overlap
 // the packing of other emitters, merged or not.
 bool GodotParticleBackend::overlapped_commit_safe() const noexcept { return true; }
+void GodotParticleBackend::observe_camera(const particles::CameraFrame& camera) { impl_->frame_camera_ = camera; }
 
 namespace {
 std::atomic<bool> merge_additive_default_value{true};
@@ -2254,6 +2391,8 @@ std::size_t GodotParticleBackend::live_rids() const noexcept { return impl_->liv
 std::size_t GodotParticleBackend::live_emitters() const noexcept { return impl_->live_emitters(); }
 std::uint64_t GodotParticleBackend::suspensions() const noexcept { return impl_->suspensions_; }
 std::uint64_t GodotParticleBackend::recreations() const noexcept { return impl_->recreations_; }
+std::uint64_t GodotParticleBackend::draw_creations() const noexcept { return impl_->draw_creations_; }
+std::uint64_t GodotParticleBackend::material_fills() const noexcept { return impl_->material_fills_; }
 std::uint64_t GodotParticleBackend::restore_asset_acquisitions() const noexcept { return impl_->asset_work_.restores(); }
 std::uint64_t GodotParticleBackend::asset_acquisitions() const noexcept { return impl_->asset_work_.total(); }
 std::vector<GodotParticleBackend::FogEmitterEvidence> GodotParticleBackend::fog_emitter_evidence() const {

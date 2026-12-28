@@ -101,17 +101,23 @@ void TexturePrefetch::offer(const std::string_view logical_path, const std::uint
         std::lock_guard lock(mutex_);
         if (stopping_) return;
         const auto [found, inserted] = entries_.try_emplace(key);
+        auto place = queue_.end();
         if (!inserted) {
             // A taken path starts over for its next consumer. A decode still running for the old request simply
             // finishes into the fresh entry (the same path and processing: the same texture).
             if (!options_.reoffer_taken || found->second.state != State::taken) return;
             found->second = Entry{};
+            // Before the queued paths of later steps, so a path offered again for a near step is not read last.
+            place = std::find_if(queue_.begin(), queue_.end(), [&](const std::string& queued) {
+                const auto& entry = entries_.at(queued);
+                return entry.state == State::queued && queued != key && entry.step > step;
+            });
         }
         found->second.path = std::string(logical_path);
         found->second.processing = processing;
         found->second.step = step;
         found->second.cost = std::max<std::uint64_t>(record.value().size, 1U) * 2U;
-        queue_.push_back(key);
+        queue_.insert(place, key);
         ++stats_.planned;
     }
     changed_.notify_all();
@@ -125,6 +131,7 @@ core::Result<assets::Texture> TexturePrefetch::acquire(const std::string_view lo
         const auto found = entries_.find(key);
         if (found == entries_.end() || found->second.state == State::taken) {
             ++stats_.unplanned;
+            if (found != entries_.end()) ++stats_.unplanned_taken;
         } else {
             auto& entry = found->second;
             if (entry.state == State::decoding) {

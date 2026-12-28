@@ -437,9 +437,9 @@
       "frames": 60,
       "seed": 20260922,
       "attach": "",
-      "final_stream_hash": "58ca8db5e2e01dfa",
-      "capture_sha256": "4367ebf6e516d5faf921ca2eab4c6cad62dab1e04820d51285dd8b36811cb83c",
-      "inside_coverage": 0.435728,
+      "final_stream_hash": "06b1688107481cce",
+      "capture_sha256": "bdb9f45becb6aa9500f267a6fc873cf100104f19d47b2addc19eb59e216c5207",
+      "inside_coverage": 0.429496,
       "milliseconds_per_frame": 30.5629,
       "live_rids_before_release": 5,
       "live_rids_after_release": 0
@@ -453,9 +453,9 @@
       "frames": 60,
       "seed": 20260922,
       "attach": "",
-      "final_stream_hash": "9d9e3b7f729332de",
-      "capture_sha256": "a69c384fbd75b4ca15f01546885e5cfb4e323e794e3d5cae64437ef40ab2d10c",
-      "inside_coverage": 0.101256,
+      "final_stream_hash": "578907f0567708ce",
+      "capture_sha256": "525c00c924f4bd0b9c01ccabe8e6e303d81e17e48a2be01778cd3b9e76031f08",
+      "inside_coverage": 0.136089,
       "milliseconds_per_frame": 30.5552,
       "live_rids_before_release": 5,
       "live_rids_after_release": 0
@@ -481,18 +481,18 @@
     "profile": "foc",
     "logical_path": "data/art/models/p_smoke_big00.alo",
     "sha256": "9e5fc0d0b8f57bb636465121e1451810b5fa5e44232406b54fc466f6893ac383",
-    "attach": "data/art/models/rv_corvette_leia.alo:HP_E_MainEngines",
-    "host_sha256": "e4e2692ef923f480c6718b457182aeace166caebeff802f6254502e32660649d",
+    "attach": "data/art/models/rv_corvette.alo:PE_Corvetteengines",
+    "host_sha256": "74013e17c050281223802a8c0b4e8624e543d327e89647b03170f8a975c599dc",
     "animation_logical_path": "data/art/models/rv_corvette_cinematic_00.ala",
     "animation_sha256": "5f27625fc51f92f813b7367de48f9fb0e1e0cbbfdf6a20affc1747355b732235",
     "origin_alo": [
-      0.451587,
-      57.2487,
-      -2.89168
+      -0.805926,
+      10087.2,
+      13.9666
     ],
-    "origin_constant_over_run": true,
-    "final_stream_hash": "60ada0ce4bd610a2",
-    "capture_sha256": "b575943fc0cc052888491b9511e396e995ee568df3e92a87dd5d773be3a6b8c9",
+    "origin_constant_over_run": false,
+    "final_stream_hash": "1e448be94b02e09a",
+    "capture_sha256": "f2fb0ecf3bd4461607878cd7c96cec2cc6845ebb0754fc48e9e3f7aaad546435",
     "status": "effect_render_passed"
   },
   "visual_comparisons": [

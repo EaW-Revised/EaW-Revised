@@ -168,8 +168,9 @@ def alo_bytes(surfaces) -> bytes:
     for index, (shader, texture, half_x, half_y, height) in enumerate(surfaces):
         vertices, indices = _box(half_x, half_y, height)
         parameters = _chunk(0x10101, _cstring(shader))
-        if texture:
-            parameters += _chunk(0x10105, _mini(1, _cstring("BaseTexture")) + _mini(2, _cstring(texture)))
+        textures = texture if isinstance(texture, dict) else ({"BaseTexture": texture} if texture else {})
+        for name, image in textures.items():
+            parameters += _chunk(0x10105, _mini(1, _cstring(name)) + _mini(2, _cstring(image)))
         geometry = (_chunk(0x10001, struct.pack("<II", len(vertices), len(indices) // 3))
                     + _chunk(0x10002, _cstring("alD3dVertNU2"))
                     + _chunk(0x10007, b"".join(_vertex(*vertex) for vertex in vertices))

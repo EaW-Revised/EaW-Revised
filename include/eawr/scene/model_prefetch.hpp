@@ -27,13 +27,16 @@ struct ModelPrefetchOptions final {
     // Cap on the estimated bytes (file size x 2.2) of models decoded ahead and not yet asked for, plus those being decoded.
     // 0 = min(64 MiB, physical memory / 64). One file larger than the cap still runs, alone.
     std::uint64_t window_bytes{};
+    // A path offered again after the loader asked for it is read ahead again: for a loader that comes back to a model the
+    // store may have evicted since (a store that still has it answers without decoding).
+    bool reoffer_taken{};
     // Called on a reader thread before it decodes a path; tests use it to block or count decodes.
     std::function<void(std::string_view)> decode_hook;
     VfsAssetCache::StoreHandle store; // the store the readers decode into; null: the mount's
 };
 
 struct ModelPrefetchStats final {
-    std::uint64_t planned{};          // distinct paths offered
+    std::uint64_t planned{};          // distinct paths offered, and paths offered again (reoffer_taken)
     std::uint64_t decoded{};          // paths a reader decoded (or found already decoded)
     std::uint64_t served_ready{};     // loader asked after the reader had finished
     std::uint64_t served_inflight{};  // loader asked while a reader was decoding it
@@ -86,6 +89,7 @@ private:
         State state{State::queued};
         std::string path; // as first offered
         std::uint64_t cost{};
+        bool busy{};              // a reader is on it, also after the loader took it
         std::shared_ptr<const assets::Model> held;
     };
     void reader();

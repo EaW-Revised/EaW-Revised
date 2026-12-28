@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import queue
@@ -74,6 +75,22 @@ def working_set(pid):
     return total
 
 
+def complete_report(report, timeout=5):
+    """The bytes of a report that parses as a whole. The viewer rewrites the file in place just after it
+    prints the setup-return line, so a read can find it empty or cut off."""
+    deadline = time.monotonic() + timeout
+    while True:
+        content = report.read_bytes()
+        try:
+            json.loads(content)
+            return content
+        except ValueError as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{report} is still no complete JSON after {timeout} s "
+                                   f"({len(content)} bytes): {error}") from error
+        time.sleep(0.025)
+
+
 def run_battles(argv, root, report, capture, hashes, replay, timeout=360):
     messages = queue.Queue()
     lines = []
@@ -109,7 +126,11 @@ def run_battles(argv, root, report, capture, hashes, replay, timeout=360):
                         destination = source.with_name(f"{source.stem}.battle-{number}.{key}."
                                                        + ("png" if key == "capture" else
                                                           "json" if key == "report" else "txt"))
-                        shutil.copyfile(source, destination)
+                        if key == "report":
+                            # Write the bytes that were checked; a second read could find another state.
+                            destination.write_bytes(complete_report(source))
+                        else:
+                            shutil.copyfile(source, destination)
                         paths[key] = str(destination)
                     evidence.append(paths)
             if pending and time.monotonic() >= pending[1]:

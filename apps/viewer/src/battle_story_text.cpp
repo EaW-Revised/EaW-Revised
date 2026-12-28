@@ -59,8 +59,9 @@ godot::TextureRect* add_picture(godot::Control& parent, const godot::Ref<godot::
     return picture;
 }
 
-// WGP-209..212: the objective list as the command bar's objective panel.
-void draw_objectives(godot::Control& parent, const TacticalHud::ObjectivePanelLook& look,
+} // namespace
+
+void draw_objective_panel(godot::Control& parent, const TacticalHud::ObjectivePanelLook& look,
                      const std::vector<sim::galactic::story::Objective>& objectives,
                      const std::function<std::string(const std::string&)>& resolve, const presentation::ui::ReferenceSpace& space) {
     namespace vg = viewer::galactic;
@@ -124,7 +125,6 @@ void draw_objectives(godot::Control& parent, const TacticalHud::ObjectivePanelLo
         label->set_size({static_cast<float>(look.width * space.scale), row});
     }
 }
-} // namespace
 
 void BattleStoryText::apply(const sim::galactic::story::PresentationEvent& event) { static_cast<void>(model_.apply(event)); }
 
@@ -178,7 +178,7 @@ void BattleStoryText::service(godot::Node& host, const TacticalHud& hud, const d
     auto previous = std::move(revealed_);
     revealed_.clear();
     const auto font_height = presentation::ui::font_screen_height(frame.space);
-    if (objectives) draw_objectives(*objectives_, *frame.objectives, model_.objectives(), resolve, frame.space);
+    if (objectives) draw_objective_panel(*objectives_, *frame.objectives, model_.objectives(), resolve, frame.space);
     if (!frame.look || !(frame.space.scale > 0.0)) {
         if (back_) back_->hide();
         return;

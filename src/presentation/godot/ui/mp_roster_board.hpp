@@ -103,8 +103,7 @@ private:
     std::vector<Row> rows_;
     std::vector<presentation::ui::CompactPlayerRow> drawn_;
     std::map<std::string, godot::Ref<godot::Texture2D>, std::less<>> icons_;
-    godot::Vector2 viewport_;
-    std::vector<godot::Rect2> drawn_anchors_;
+    presentation::ui::mp_roster::PlacementInputs drawn_placement_;
     godot::String drawn_header_;
     Kind drawn_kind_{Kind::strip};
     std::string candidate_;

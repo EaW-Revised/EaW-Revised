@@ -37,6 +37,8 @@ void synthetic() {
   <Movie Name="Later"><Movie_File>Data\Art\Movies\Binked\absent.bik</Movie_File></Movie>
   <Movie Name="later"><Movie_File>Data\Art\Movies\Binked\plain.bik</Movie_File></Movie>
   <Movie Name="Empty"><Movie_File></Movie_File></Movie>
+  <Movie Name="Crawl"><Movie_File>Data\Art\Movies\Binked\plain.bik</Movie_File><Text_Crawl_Name> Opening </Text_Crawl_Name>
+    <Text_Crawl_Start_Frame>250</Text_Crawl_Start_Frame><Text_Crawl_End_Frame>900</Text_Crawl_End_Frame></Movie>
   <Movie Name="Missing"><Movie_File>Data\Art\Movies\Binked\absent.bik</Movie_File></Movie>
   <Movie Name="Bink2"><Movie_File>Data\Art\Movies\Binked\two.bk2</Movie_File></Movie>
   <Movie Name="Theora"><Movie_File>Data\Art\Movies\Binked\named.bik</Movie_File></Movie>
@@ -44,6 +46,8 @@ void synthetic() {
   <Movie Name="Roll"><Movie_File>Data\Art\Movies\Binked\absent.bik</Movie_File><Has_Credits> true </Has_Credits></Movie>
   <Movie Name="Locked"><Movie_File>Data\Art\Movies\Binked\plain.bik</Movie_File><Cannot_Skip>Yes</Cannot_Skip>
     <Has_Credits>false</Has_Credits></Movie>
+  <Movie Name="Short"><Movie_File>Data\Art\Movies\Binked\plain.bik</Movie_File><Cannot_Skip>Y</Cannot_Skip>
+    <Has_Credits>on</Has_Credits></Movie>
 </Movies>)");
     test::ui::write_text(tree.root / "parent/art/movies/binked/portrait.bik", "BIKi parent bytes");
     test::ui::write_text(tree.root / "leaf/art/movies/binked/portrait.bik", "BIKi leaf bytes");
@@ -122,9 +126,17 @@ void synthetic() {
         "a padded Has_Credits reads true; the declaration does not need the file");
     const auto locked = ui::resolve_movie_definition(chain.value(), "Locked");
     expect(locked && locked.value().cannot_skip && !locked.value().has_credits, "Cannot_Skip Yes reads true");
+    const auto brief = ui::resolve_movie_definition(chain.value(), "Short");
+    expect(brief && brief.value().cannot_skip && !brief.value().has_credits, "ML-25: Y reads true, on reads false");
     const auto plain_definition = ui::resolve_movie_definition(chain.value(), "Plain");
     expect(plain_definition && !plain_definition.value().cannot_skip && !plain_definition.value().has_credits,
         "absent flags are false");
+    // TCR-01: the text crawl a movie names, and its frames.
+    expect(plain_definition && plain_definition.value().text_crawl.empty() && plain_definition.value().text_crawl_start == 0
+            && plain_definition.value().text_crawl_end == -1, "a movie without a crawl names none");
+    const auto crawl = ui::resolve_movie_definition(chain.value(), "Crawl");
+    expect(crawl && crawl.value().text_crawl == "Opening" && crawl.value().text_crawl_start == 250
+            && crawl.value().text_crawl_end == 900, "a movie names its text crawl, its start and its end frame");
     const auto undeclared = ui::resolve_movie_definition(chain.value(), "Unknown");
     expect(!undeclared && undeclared.error().code == ui::diagnostic_codes::movie_unknown, "an undeclared name is EAWR-UI-0702");
     const auto empty_definition = ui::resolve_movie_definition(chain.value(), "Empty");

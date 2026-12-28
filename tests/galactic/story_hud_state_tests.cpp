@@ -1,3 +1,4 @@
+#include "galactic/command_control_state.hpp"
 #include "galactic/story_hud_state.hpp"
 #include "galactic/story_click_gate.hpp"
 #include "galactic/story_gui_properties.hpp"
@@ -10,6 +11,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cmath>
 #include <set>
 #include <string>
 #include <utility>
@@ -47,6 +49,36 @@ int case_galactic_story_hud_state_tests() {
         applied = 0;
         properties.for_each([&](const auto&) { ++applied; });
         assert(applied == 0); // a newly loaded timeline starts without the old presentation cache
+    }
+    {
+        // SGC-19: what a save keeps of a selector. Its calls, run again on an empty screen, give the same state.
+        StoryGuiProperties properties;
+        properties.record({st::Consumer::gui, "GUI_Component_Text", {"Title", "TEXT_ERA"}});
+        properties.record({st::Consumer::gui, "GUI_Component_Enable", {"Start", "0"}});
+        properties.record_shell({st::Consumer::gui, "GUI_Component_Visibility", {"Main", "1"}});
+        properties.record_shell({st::Consumer::gui, "GUI_Component_Visibility", {"Submenu", "1"}});
+        properties.record_shell({st::Consumer::gui, "GUI_Component_Enable", {"SUBMENU", "0"}}); // hides
+        properties.record_shell({st::Consumer::gui, "GUI_Component_Enable", {"submenu", "1"}}); // does not show again
+        properties.record_shell({st::Consumer::gui, "GUI_Component_Enable", {"Plain", "1"}});   // only built
+        const auto kept = properties.requests();
+        assert(kept.size() == 5);
+        assert(kept[0].parameters == (std::vector<std::string>{"Main", "1"}) && story_shell_visibility_effect(kept[0]) == true);
+        assert(kept[1].parameters == (std::vector<std::string>{"Submenu", "0"}) && story_shell_visibility_effect(kept[1]) == false);
+        assert(kept[2].parameters.front() == "Plain" && !story_shell_visibility_effect(kept[2]));
+        StoryGuiProperties restored;
+        for (std::size_t i = 0; i < kept.size(); ++i) i < 3 ? restored.record_shell(kept[i]) : restored.record(kept[i]);
+        std::vector<std::uint8_t> bytes, again;
+        encode_story_gui(bytes, {kept, {"Map_01"}});
+        encode_story_gui(again, {restored.requests(), {"Map_01"}});
+        assert(bytes == again);
+        const auto decoded = decode_story_gui(bytes, 0);
+        assert(decoded && *decoded == (StoryGuiState{kept, {"Map_01"}}));
+        bytes.pop_back();
+        assert(!decode_story_gui(bytes, 0));
+        ControlStates controls;
+        controls.add("Map_01", {}, true, false); controls.add("Map_02", {}, true, false); controls.add("Start", {}, false, false);
+        for (const auto& name : decoded->selected) controls.set_selected(name, true);
+        assert(controls.selected_names() == std::vector<std::string>{"Map_01"});
     }
     {
         // WGP-197 / GFC-40: independent authored rate, ordered wrapped lines,
@@ -96,19 +128,52 @@ int case_galactic_story_hud_state_tests() {
         assert(reveal.visible(1) == 1 && reveal.visible(2) == 1);
     }
     {
-        // A flash pulses for three 0.5 s periods, peaks half-way through each, then leaves and is reported finished once.
+        // WST-75: FLASH_GUI is three pulses of 0.5 s, each full at its start and fading to dark, then it leaves and is
+        // reported finished once.
         StoryHudState hud;
         assert(hud.apply(flash("b_synthetic")));
-        assert(hud.flashes().size() == 1 && hud.intensity(hud.flashes().front()) < 1e-9);
+        assert(hud.flashes().size() == 1 && hud.intensity(hud.flashes().front()) > 0.999);
         hud.advance(0.25);
+        assert(std::abs(hud.intensity(hud.flashes().front()) - 0.5) < 1e-9);
+        hud.advance(0.125);
+        assert(std::abs(hud.intensity(hud.flashes().front()) - 0.25) < 1e-9);
+        hud.advance(0.125);
         assert(hud.intensity(hud.flashes().front()) > 0.999);
-        hud.advance(0.25);
-        assert(hud.intensity(hud.flashes().front()) < 1e-9);
         hud.advance(0.99);
         assert(hud.flashes().size() == 1 && hud.take_finished().empty());
         hud.advance(0.02);
         assert(hud.flashes().empty());
         assert((hud.take_finished() == std::vector<std::string>{"b_synthetic"}) && hud.take_finished().empty());
+    }
+    {
+        // WST-144: a quiet mission's flash has no end of its own; the button's press ends it, once, whatever the case.
+        StoryHudState hud;
+        hud.flash_until_pressed("b_mission");
+        hud.advance(600.0);
+        assert(hud.flashes().size() == 1 && hud.take_finished().empty());
+        hud.advance(0.25);
+        assert(std::abs(hud.intensity(hud.flashes().front()) - 0.5) < 1e-6);
+        hud.flash_until_pressed("B_Mission"); // a second mission neither stacks nor restarts the running pulse
+        assert(hud.flashes().size() == 1 && std::abs(hud.intensity(hud.flashes().front()) - 0.5) < 1e-6);
+        hud.stop_flash("b_other");
+        assert(hud.flashes().size() == 1);
+        hud.stop_flash("B_MISSION");
+        assert(hud.flashes().empty() && (hud.take_finished() == std::vector<std::string>{"b_mission"}));
+        hud.stop_flash("b_mission");
+        assert(hud.take_finished().empty());
+        // A FLASH_GUI for the same button makes the flash a finite one again.
+        hud.flash_until_pressed("b_mission");
+        hud.advance(5.0);
+        assert(hud.apply(flash("b_mission")) && hud.flashes().size() == 1);
+        hud.advance(1.51);
+        assert(hud.flashes().empty());
+        // A new session ends the flash too, and the HUD hears of it.
+        static_cast<void>(hud.take_finished());
+        hud.flash_until_pressed("b_mission");
+        hud.apply(control("LOCK_CONTROLS", "1"));
+        hud.reset();
+        assert(hud.flashes().empty() && !hud.controls_locked()
+            && (hud.take_finished() == std::vector<std::string>{"b_mission"}));
     }
     {
         // The same component (any case) restarts its pulse instead of stacking; another component runs beside it; a
@@ -136,6 +201,25 @@ int case_galactic_story_hud_state_tests() {
         assert(hud.apply(control("SCROLL_LOCK", "1")) && hud.scroll_locked());
         assert(hud.apply(control("LOCK_CONTROLS", "0")) && !hud.controls_locked() && hud.scroll_locked());
         assert(hud.apply(control("SCROLL_LOCK", "0")) && !hud.scroll_locked());
+    }
+    {
+        // HCB-69: a lock reports its start once, so the drag in progress is dropped once; a repeated lock is no new start.
+        StoryHudState hud;
+        assert(!hud.take_lock_started());
+        assert(hud.apply(control("LOCK_CONTROLS", "1")) && hud.apply(control("LOCK_CONTROLS", "1")));
+        assert(hud.take_lock_started() && !hud.take_lock_started());
+        assert(hud.apply(control("LOCK_CONTROLS", "1")) && !hud.take_lock_started());
+        assert(hud.apply(control("LOCK_CONTROLS", "0")) && !hud.take_lock_started());
+        assert(hud.apply(control("LOCK_CONTROLS", "1")) && hud.apply(control("LOCK_CONTROLS", "0")) && !hud.take_lock_started());
+    }
+    {
+        // HCB-69: the lock drops the presses on the map, not releases or wheel turns, and leaves windows and battles alone.
+        using eawr::viewer::galactic::StoryLockGate;
+        constexpr StoryLockGate locked{true, true, false};
+        static_assert(locked.drops_button(true, false) && !locked.drops_button(false, false) && !locked.drops_button(true, true));
+        static_assert(!StoryLockGate{false, true, false}.drops_button(true, false)); // no lock
+        static_assert(!StoryLockGate{true, false, false}.drops_button(true, false)); // a battle or a loading screen
+        static_assert(!StoryLockGate{true, true, true}.drops_button(true, false));   // a menu or the battle prompt is open
     }
     {
         // Requests that are not this class's are left alone, never an abort.
@@ -213,6 +297,24 @@ int case_galactic_story_hud_state_tests() {
         assert(feed.after(0, 2, {1, 2}).events.size() == 2);
     }
     {
+        // WST-75 (#11433): so does a forced press, in the window and after it overran. Another human's stays off this screen.
+        const auto none = [](st::Player) -> const st::GoalsState* { return nullptr; };
+        const auto press = [](st::Player owner, const char* name) {
+            return st::PresentationEvent{owner, st::ConsumerRequest{st::Consumer::gui, "FORCE_CLICK_GUI", {name}}};
+        };
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch{press(3, "script"), press(2, "partner")};
+        feed.publish(batch, none);
+        const auto got = feed.after(0, 1, {1, 2});
+        assert(got.events.size() == 1 && got.events.front().event.owner == 3);
+        assert(feed.after(0, 2, {1, 2}).events.size() == 2);
+        for (int i = 0; i < 300; ++i) batch.push_back({1, flash("filler")});
+        feed.publish(batch, none);
+        const auto late = feed.after(0, 1, {1, 2});
+        assert(late.incomplete && late.forced_clicks.size() == 1 && late.forced_clicks.front().event.owner == 3);
+        assert(feed.after(0, 2, {1, 2}).forced_clicks.size() == 2);
+    }
+    {
         // A single GUI burst can overrun the event window before a viewer reads it.
         // A late reader needs each property's latest value, scoped to its plot owner.
         eawr::platform::LiveStoryFeed feed;
@@ -270,7 +372,7 @@ int case_galactic_story_hud_state_tests() {
         StoryClickGate gate;
         assert(read(0, gate) == 4);
         assert(!gate.allows("locked") && gate.allows("reopened") && gate.allows("open"));
-        assert(feed.after(0, 2).forced_clicks.empty());
+        assert(feed.after(0, 2, {1, 2}).forced_clicks.empty());
         // Everything off, then one component on again: the earlier switches are gone.
         const auto before = feed.through();
         gate_request("DISABLE_EVENT", "TUTORIAL_ALL", "");
@@ -282,6 +384,49 @@ int case_galactic_story_hud_state_tests() {
         StoryClickGate fresh;
         assert(read(0, fresh) == 3); // the one forced press and the two switches that still count
         assert(fresh.allows("open") && !fresh.allows("locked"));
+    }
+    {
+        // #6706 (WST-75): a lock and its release survive a reader falling behind, whichever of the two left the window.
+        const auto none = [](st::Player) -> const st::GoalsState* { return nullptr; };
+        eawr::platform::LiveStoryFeed feed;
+        StoryHudState hud;
+        std::uint64_t cursor{};
+        std::vector<st::PresentationEvent> batch;
+        const auto letterbox = [](const char* name) { return st::ConsumerRequest{st::Consumer::camera, name, {"0"}}; };
+        const auto publish = [&](const int fillers) {
+            for (int i = 0; i < fillers; ++i) batch.push_back({1, flash("filler")});
+            feed.publish(batch, none);
+        };
+        const auto read = [&](const bool incomplete) {
+            const auto got = feed.after(cursor, 1);
+            assert(got.incomplete == incomplete);
+            for (const auto& row : got.events) {
+                assert(row.cursor > cursor); // in order, and never a row the reader already had
+                cursor = row.cursor;
+                hud.apply(std::get<st::ConsumerRequest>(row.event.payload));
+            }
+            cursor = got.through;
+            return got.events.size();
+        };
+        batch = {{1, control("LOCK_CONTROLS", "1")}, {1, control("SCROLL_LOCK", "1")}, {1, letterbox("LETTER_BOX_IN")}};
+        publish(0);
+        assert(read(false) == 3 && hud.controls_locked() && hud.scroll_locked() && hud.letterbox_on());
+        // The releases fall out of the window; another owner's lock is not this reader's.
+        batch = {{1, control("LOCK_CONTROLS", "0")}, {1, control("SCROLL_LOCK", "0")}, {1, letterbox("LETTER_BOX_OUT")},
+            {2, control("LOCK_CONTROLS", "1")}};
+        publish(300);
+        assert(read(true) == eawr::platform::LiveStoryFeed::retention + 3);
+        assert(!hud.controls_locked() && !hud.scroll_locked() && !hud.letterbox_on() && !hud.letterbox_visible());
+        // A lost lock; only the latest request of each kind counts. The older releases are not repeated.
+        batch = {{1, control("LOCK_CONTROLS", "0")}, {1, control("LOCK_CONTROLS", "1")}};
+        publish(300);
+        assert(read(true) == eawr::platform::LiveStoryFeed::retention + 1);
+        assert(hud.controls_locked() && !hud.scroll_locked());
+        // A request still inside the window is delivered once.
+        publish(300);
+        batch = {{1, control("LOCK_CONTROLS", "0")}};
+        publish(0);
+        assert(read(true) == eawr::platform::LiveStoryFeed::retention && !hud.controls_locked());
     }
     {
         // A disabled shell is hidden; re-enabling does not show it. A later
@@ -327,8 +472,59 @@ int case_galactic_story_hud_state_tests() {
         const auto got = feed.after(0, 1);
         assert(got.incomplete && got.objectives && got.objectives->goals == goals.state().goals && got.objectives->goals.size() == 300);
         assert(got.objectives->goals.front().tag == "tag_299"); // newest first, as the session keeps them
-        // An owner with only objective-free, goal-free events has no snapshot to hand out.
-        assert(feed.after(0, 2).objectives && feed.after(0, 2).objectives->goals.empty());
+        // A second human does not inherit the first human's goals.
+        const auto other = feed.after(0, 2, {1, 2});
+        assert(other.objectives && other.objectives->goals.empty());
+    }
+    {
+        // #12454: both humans see an unseated plot's missions, but never each other's.
+        eawr::platform::LiveStoryFeed feed;
+        st::Goals first(1), second(2), shared(3);
+        st::FakePresentationSink sink;
+        st::LocalPresentation local;
+        local.defer_summary_state = true;
+        const auto dialog = [&](st::Goals& goals, const std::string& tag, bool popup = true) {
+            assert(goals.dialog(st::Dialog{"dialog", "", tag, 1, popup, false, std::nullopt}, local, sink));
+        };
+        const auto publish = [&] {
+            feed.publish(sink.events, [&](st::Player owner) {
+                return owner == 1 ? &first.state() : owner == 2 ? &second.state() : &shared.state();
+            });
+        };
+        const auto burst = [&] {
+            for (std::size_t i = 0; i <= feed.retention; ++i) sink.events.push_back({1, flash("panel")});
+        };
+        const auto opens = [](const eawr::platform::LiveStoryPresentations& got) {
+            std::vector<std::string> tags;
+            for (const auto& row : got.events)
+                if (const auto* ask = std::get_if<st::SummaryRequest>(&row.event.payload);
+                    ask && ask->action == st::SummaryAction::open) tags.push_back(ask->tag);
+            return tags;
+        };
+        const auto goals = [](const eawr::platform::LiveStoryPresentations& got) {
+            assert(got.incomplete && got.objectives);
+            std::set<std::string> tags;
+            for (const auto& goal : got.objectives->goals) assert(tags.insert(goal.tag).second);
+            return tags;
+        };
+        dialog(shared, "intro");
+        dialog(first, "one");
+        dialog(second, "two");
+        dialog(first, "quiet", false); // a quiet update must not cancel an open
+        publish();
+        burst();
+        dialog(second, "recent"); // still in the window
+        publish();
+        const auto one = feed.after(0, 1, {1, 2});
+        const auto two = feed.after(0, 2, {1, 2});
+        assert((goals(one) == std::set<std::string>{"intro", "one", "quiet"}));
+        assert((goals(two) == std::set<std::string>{"intro", "two", "recent"}));
+        assert((opens(one) == std::vector<std::string>{"intro", "one"}));
+        assert((opens(two) == std::vector<std::string>{"intro", "recent"}));
+        burst();
+        publish();
+        const auto again = feed.after(one.through, 1, {1, 2});
+        assert(goals(again) == goals(one) && opens(again).empty());
     }
     {
         // legacy #6634: Letter_Box_In / Letter_Box_Out. The seconds are the slide; 0 is at once; the target and the slid fraction
@@ -394,6 +590,61 @@ int case_galactic_story_hud_state_tests() {
         // Two humans: player 7 is seated, so its dialog stays off seat 1; player 7 still gets its own.
         const std::set<st::Player> humans{1, 7};
         assert(feed.after(later.through, 1, humans).events.empty() && feed.after(later.through, 7, humans).events.size() == 2);
+    }
+    {
+        // WST-73: a full-screen movie waits for its host, and what the story asked for after it waits for the movie.
+        using st::Consumer;
+        const auto none = [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); };
+        const auto text = [](const std::string& id) { return st::PresentationEvent{1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {id}}}; };
+        const auto movie = [](const std::string& name) {
+            return st::PresentationEvent{7, st::ConsumerRequest{Consumer::movie, std::string(st::full_movie_request), {name}}};
+        };
+        const auto ids = [](const eawr::platform::LiveStoryPresentations& got) {
+            std::string all;
+            for (const auto& row : got.events) all += std::get<st::ConsumerRequest>(row.event.payload).parameters.front() + " ";
+            return all;
+        };
+        const std::vector<st::PresentationEvent> rows{text("before"), movie("one"), text("between"), movie("two"), text("after")};
+        eawr::platform::LiveStoryFeed plain;
+        auto batch = rows;
+        plain.publish(batch, none);
+        assert(!plain.movie() && ids(plain.after(0, 1)) == "before one between two after " && plain.after(0, 1).through == 5);
+
+        eawr::platform::LiveStoryFeed feed;
+        feed.play_movies(true);
+        batch = rows;
+        feed.publish(batch, none);
+        assert((feed.movie() == eawr::platform::LiveStoryMovie{2, "one"}));
+        auto got = feed.after(0, 1);
+        assert(ids(got) == "before one " && got.through == 2 && !got.incomplete);
+        assert(feed.after(got.through, 1).events.empty() && feed.after(got.through, 1).through == 2);
+        assert(feed.after(0, std::nullopt).through == 2); // an unknown owner's reader does not run past the movie either
+        assert(!feed.finish_movie(4) && !feed.finish_movie(0) && feed.finish_movie(2) && !feed.finish_movie(2));
+        got = feed.after(got.through, 1);
+        assert((feed.movie() == eawr::platform::LiveStoryMovie{4, "two"}) && ids(got) == "between two " && got.through == 4);
+        assert(feed.finish_movie(4) && !feed.movie());
+        assert(ids(feed.after(got.through, 1)) == "after " && feed.after(5, 1).events.empty());
+
+        // #11397: a movie that follows another one's end does not hold the galaxy, whatever plays before it.
+        const auto numbered = [](const std::string& name, const std::string& number, const std::string& holds) {
+            return st::PresentationEvent{7, st::ConsumerRequest{Consumer::movie, std::string(st::full_movie_request), {name, number, holds}}};
+        };
+        eawr::platform::LiveStoryFeed chain;
+        chain.play_movies(true);
+        assert(!chain.movie_holds() && !chain.plays(5));
+        batch = {numbered("first", "5", "1"), numbered("second", "9", "0")};
+        chain.publish(batch, none);
+        assert((chain.movie() == eawr::platform::LiveStoryMovie{1, "first", 5, true}) && chain.movie_holds() && chain.plays(9));
+        assert(chain.finish_movie(1) && (chain.movie() == eawr::platform::LiveStoryMovie{2, "second", 9, false}) && !chain.movie_holds());
+        assert(chain.finish_movie(2) && !chain.plays(9));
+
+        // A burst longer than the window behind a movie loses neither the movie nor the reader's resync.
+        batch.push_back(movie("three"));
+        for (std::size_t i = 0; i < eawr::platform::LiveStoryFeed::retention + 10; ++i) batch.push_back(text("burst"));
+        feed.publish(batch, none);
+        got = feed.after(5, 1);
+        assert((feed.movie() == eawr::platform::LiveStoryMovie{6, "three"}) && !got.incomplete && got.events.empty() && got.through == 5);
+        assert(feed.finish_movie(6) && feed.after(5, 1).incomplete && feed.after(5, 1).through == feed.through());
     }
     {
         // SCREEN_TEXT: defaults, until-removed, the removal form, colour and style, and the bound.

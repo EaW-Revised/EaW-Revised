@@ -84,7 +84,16 @@ inline constexpr std::uint16_t child_state_section_version = 12; // Combined cam
 // Version 26 (WLPA-102): hover hull heading and independent turning coefficients.
 // Version 27 (WLAB-44..46): tagged ongoing land effects in activation order.
 // Version 28 (LR13-18): authored walker stride, stop selection and playback cursor.
-inline constexpr std::uint16_t land_state_section_version = 28;
+// Version 29: walker pivot timing, committed turn step and turn-only chase orders.
+// Version 30 (LDU-02): active melee duels and paired animation clocks.
+// Version 31: the timed trooper drop from a walker (effect tag 21) and the riders of its current wave.
+// Version 32: the committed walker displacement used by the next braking step.
+// Version 40 (R-SEL-03; 33 to 39 are reserved for other changes): the light the battle started in, after the Domination hold.
+// Version 41 (WLEN-04, #3224; WLEN-06..14, #3225): on a map with environment records, the weather's random stream (u64) ends the
+// section, then the running weather: loaded flag, pattern, easing flag, timer, frames served, type, strength and number of changes.
+// The record it runs in is version 40's light.
+// Version 44 (WLAB-55; 42 and 43 are reserved for other changes): a drain effect ends with the tick its caster may drain again (u64).
+inline constexpr std::uint16_t land_state_section_version = 44;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

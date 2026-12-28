@@ -382,6 +382,16 @@ std::string ScriptHost::Impl::substitute_module(std::string pattern, const std::
     return pattern;
 }
 
+namespace {
+
+// A thread slot from a Lua number; none for a NaN, an infinity, a fraction or a number no slot can have.
+[[nodiscard]] std::optional<std::uint32_t> slot_argument(const lua_Number raw) noexcept {
+    if (!(raw >= 0 && raw <= std::numeric_limits<std::uint32_t>::max()) || raw != std::floor(raw)) return std::nullopt;
+    return static_cast<std::uint32_t>(raw);
+}
+
+} // namespace
+
 int ScriptHost::Impl::vfs_require(lua_State* state) {
     auto* instance = context(state);
     if (instance == nullptr || instance->closing || lua_type(state, 1) != LUA_TSTRING) {
@@ -444,8 +454,16 @@ int ScriptHost::Impl::vfs_require(lua_State* state) {
             state
         ));
     }
+    // _REQUIREDNAME holds the request while the module runs (L-03a); the caller's value comes back when it succeeds.
+    // As in Lua 5.0.2, a module that fails leaves its own name there.
+    lua_getglobal(state, "_REQUIREDNAME");
+    lua_insert(state, -2);
+    lua_pushlstring(state, name.data(), name.size());
+    lua_setglobal(state, "_REQUIREDNAME");
     const int status = protected_call(*instance, state, 0, 1, "require");
     if (status != 0) return lua_error(state);
+    lua_insert(state, -2);
+    lua_setglobal(state, "_REQUIREDNAME");
     if (lua_isnil(state, -1)) {
         lua_pop(state, 1);
         lua_pushboolean(state, 1);
@@ -495,11 +513,9 @@ int ScriptHost::Impl::create_thread_lua(lua_State* state) {
 int ScriptHost::Impl::kill_thread(lua_State* state) {
     auto* instance = context(state);
     if (instance == nullptr || lua_type(state, 1) != LUA_TNUMBER) return 0;
-    const auto raw = lua_tonumber(state, 1);
-    if (raw < 0 || raw > std::numeric_limits<std::uint32_t>::max()) return 0;
-    const auto slot = static_cast<std::uint32_t>(raw);
-    if (slot >= instance->threads.size() || instance->current_coroutine == slot) return 0;
-    instance->owner->release_thread(*instance, instance->threads[slot]);
+    const auto slot = slot_argument(lua_tonumber(state, 1));
+    if (!slot || *slot >= instance->threads.size() || instance->current_coroutine == *slot) return 0;
+    instance->owner->release_thread(*instance, instance->threads[*slot]);
     return 0;
 }
 
@@ -588,11 +604,9 @@ int ScriptHost::Impl::queue_event(lua_State* state) {
         lua_pushliteral(state, "Queue_Event expects coroutine slot, callback, and optional parameter");
         return lua_error(state);
     }
-    const auto raw = lua_tonumber(state, 1);
-    if (raw < 0 || raw > std::numeric_limits<std::uint32_t>::max()) return 0;
-    const auto slot_index = static_cast<std::uint32_t>(raw);
-    if (slot_index >= instance->threads.size() || !instance->threads[slot_index].live) return 0;
-    auto& slot = instance->threads[slot_index];
+    const auto slot_index = slot_argument(lua_tonumber(state, 1));
+    if (!slot_index || *slot_index >= instance->threads.size() || !instance->threads[*slot_index].live) return 0;
+    auto& slot = instance->threads[*slot_index];
     if (slot.callbacks.size() >= max_queue_entries || slot.parameters.size() >= max_queue_entries) {
         return raise_pending(state, *instance, make_script_diagnostic(
             *instance, diagnostic_codes::resource_limit, "Queue_Event",

@@ -3,6 +3,7 @@
 #include "eawr/core/json_text.hpp"
 #include "attract_runner.hpp"
 
+#include "texture_volumes.hpp"
 #include "viewer_path.hpp"
 #include "viewer_load_notes.hpp"
 #include "menu_timeline.hpp"
@@ -124,6 +125,8 @@ constexpr std::size_t attract_note_limit = 64;
         : profile == "foc" ? data::Profile::foc : data::Profile::eaw;
     data::LoadOptions load_options;
     load_options.parse_unregistered_xml = false;
+    load_options.parallel_reads = game_data_volumes_solid_state(ViewerPath::utf8(options.game_root),
+        ViewerPath::utf8(options.mod_root));
     auto loaded = data::load_catalog(*content->filesystem, data_profile, load_options);
     if (loaded) publish_viewer_load_notes(std::move(loaded.value().notes), content->layers);
     if (!loaded) { failure = core::format_diagnostic(loaded.error()); return nullptr; }

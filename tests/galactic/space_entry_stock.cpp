@@ -1,11 +1,14 @@
 #include "../support/env.hpp"
+#include "workshop_mod_folder.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
+#include "../support/temp_dir.hpp"
 #include "space_entry_private.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/space_entry.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/live_conflict.hpp"
@@ -30,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -789,7 +793,18 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
             expect(hard != scales.end() && near(hard->health, 3, 4) && near(hard->shield, 1, 2) && near(hard->damage, 9, 5),
                 "WGT-128: the AI side's Hard health, shield and damage scales are recorded");
             expect(entry.content.durability.difficulty == scales, "WGT-128: the battle content binds the recorded scales");
-            (void)take(provider->prepare_ai(entry.conflict));
+            {
+                // #12688: the AI of a battle just entered takes the entry's own unit tables and their identity. Deriving and
+                // hashing them again cost a second and compared two results of one computation, which refused the battle.
+                const bool profiled = gc_profile::enabled.exchange(true, std::memory_order_relaxed);
+                const auto before = gc_profile::snapshot();
+                const auto prepared = provider->prepare_ai(entry.conflict);
+                const auto work = gc_profile::difference(before, gc_profile::snapshot());
+                gc_profile::enabled.store(profiled, std::memory_order_relaxed);
+                expect(static_cast<bool>(prepared), "a battle just entered prepares its AI");
+                expect(work[static_cast<std::size_t>(gc_profile::Phase::id_encode)].calls == 0,
+                    "a battle just entered prepares its AI without hashing its unit tables again");
+            }
             const auto view = take(provider->presentation(entry.conflict, entry.content));
             const auto prepared_ai = std::find_if(view->start->players.begin(), view->start->players.end(),
                 [](const auto& player) { return player.player.player_id == 2; });
@@ -1564,6 +1579,165 @@ void installed_facts(const vfs::Vfs& files, const data::Catalog& catalog, const 
     const auto mp_stats = platform::model_facts_store()->stats();
     expect(mp_stats.lookups == 0 && mp_stats.puts == 0 && mp_stats.hits == 0, "a multiplayer Start never reads or writes the facts store");
     platform::shutdown_model_facts_cache();
+}
+
+// #12192: exercise both the campaign's map type closure and the saved battle view on the reported map.
+void installed_map_spawn(const std::string& id) {
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: set EAWR_EAW_GAME_ROOT\n"; return; }
+    const std::filesystem::path game(*root);
+    const auto folder = galactic_test::workshop_mod_folder(id, game);
+    if (folder.empty()) { std::cout << "SKIPPED: missing workshop item " << id << '\n'; return; }
+    auto layers = vfs::mod_chain_roots(folder);
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
+    std::vector<vfs::MountSpec> mounts;
+    for (auto& layer : take(vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    const auto files = take(vfs::Vfs::mount(mounts));
+    const auto catalog = take(data::load_catalog(files, data::Profile::remake));
+    auto authored = take(data::galactic::load_galactic_data(files, catalog.catalog));
+    const auto types = units::galactic_type_table(catalog.catalog);
+    data::galactic::Campaign fixture; fixture.name = "MapSpawnFixture";
+    fixture.locations = {"Christophsis_Big", "Ryloth_Big"}; fixture.planets = fixture.locations;
+    fixture.starting_active_player = "Underworld";
+    fixture.starting_tech_levels = {{"Underworld", 0}, {"Empire", 0}};
+    fixture.max_tech_levels = {{"Underworld", 5}, {"Empire", 5}};
+    authored.campaigns.push_back(fixture);
+    campaign::CampaignSetupOptions options; options.seed = 17; options.solo_reference_human = 1;
+    options.players = {{{1, 1, 0}, "Underworld", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Neutral", true}};
+    options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    for (const auto& type : types.types) options.types.push_back({assets::object_type_crc(type.name), type.name});
+    std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto plan = take(campaign::plan_campaign_setup(authored, types, fixture.name, options));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan));
+    gc::GalacticSetup initial; initial.seed = options.seed; initial.content_identity = plan.galaxy().content_identity;
+    initial.players = plan.galaxy().players; initial.seats = options.seats; initial.planets = plan.galaxy().planets;
+    const auto location = std::find_if(plan.locations().begin(), plan.locations().end(),
+        [](const auto& row) { return row.planet && row.original_type == "Christophsis_Big"; });
+    if (location == plan.locations().end()) throw std::runtime_error("missing campaign planet");
+    const auto planet = location->planet->id;
+    for (auto& row : initial.planets) if (row.id == planet) row.owner = 1;
+    initial.fleets = {{10, 1, planet, {{100, assets::object_type_crc("U_Kandosii_Dreadnaught")}}},
+        {11, 2, planet, {{200, assets::object_type_crc("E_Victory_Star_Destroyer_1")}}}};
+    initial.player_economy = gc::PlayerEconomySetup{{{1, whole(10000), whole(100000), 0, 5},
+        {2, whole(10000), whole(100000), 0, 5}, {3, {}, whole(100000), 0, 5}}};
+    auto galaxy = take(gc::GalacticSession::create(initial));
+    campaign::ConflictRecord conflict; conflict.id = 900; conflict.planet = planet;
+    conflict.invader = 2; conflict.defender = 1; conflict.seats = {{{1}, 1}, {{2}, 2}};
+    conflict.map_identity = authored.planet(location->original_type)->space_tactical_map;
+    for (const auto& fleet : initial.fleets) for (const auto& member : fleet.members)
+        conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+    const auto entry = take(provider->resolve(conflict, *galaxy.snapshot(), 901));
+    const auto view = take(provider->presentation(entry.conflict, entry.content));
+    skirmish::Fixture control; control.map = entry.conflict.tactical.skirmish->map;
+    control.slots = {{1, "Underworld", 0, true, {}}, {2, "Empire", 1, false, {}}};
+    const auto inputs = take(skirmish::read_start_inputs(control, files, catalog.catalog, view->tables));
+    const auto restored = take(campaign::space_entry_presentation_start(entry.conflict, inputs));
+    int markers{};
+    for (const auto& p : inputs.placements) {
+        if (p.type != "Marker_Event_Trade_Station" && p.type != "Marker_Event_Sensor_Gravity_Well") continue;
+        ++markers;
+        for (const auto* start : {&*view->start, &restored}) {
+            expect(std::none_of(start->units.begin(), start->units.end(), [&](const auto& u) {
+                return u.type == p.type;
+            }), "no original event marker remains in the battle");
+            expect(std::any_of(start->units.begin(), start->units.end(), [&](const auto& u) {
+                if (u.record != p.record) return false;
+                const auto* type = view->tables.find(u.type);
+                if (!type) return false;
+                if (p.type == "Marker_Event_Trade_Station" && u.type.starts_with("Secondary_Hostile_Trade_Station_")) return true;
+                return u.type.starts_with("Secondary_Captureable_") && type->capture_point;
+            }), "a live station owns the event marker's map record");
+        }
+    }
+    std::cout << "Campaign map " << control.map << " checked " << markers << " station markers\n";
+    expect(markers > 0, "the campaign map has station markers");
+}
+
+// #11248 (CGS-28): a mod's campaign with 200 planets, each naming its own space map, and one planet with a space corruption
+// mission. The original opens no planet map at campaign start, so the number of maps never refuses the campaign, and the
+// mission map after them is prepared as well.
+void installed_many_maps() {
+    const auto root = eawr::testing::game_root(eawr::testing::EmptyEnvironment::present);
+    if (!root || root->empty()) { std::cout << "SKIPPED: stock entry needs EAWR_EAW_GAME_ROOT\n"; return; }
+    std::vector<vfs::MountSpec> mounts;
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(take(vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
+    struct Folder {
+        std::filesystem::path path;
+        ~Folder() { eawr::testing::remove_temp_directory(path); }
+    } const folder{std::filesystem::current_path()
+        / ("many-maps-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(folder.path / "xml");
+    std::filesystem::create_directories(folder.path / "art" / "maps");
+    const auto write = [&](const std::filesystem::path& name, const std::string& bytes) {
+        std::ofstream out(folder.path / name, std::ios::binary);
+        out << bytes;
+        if (!out) throw std::runtime_error("overlay write failed: " + name.string());
+    };
+    constexpr std::size_t planet_count = 200;
+    data::galactic::Campaign fixture; fixture.name = "ManyMapsFixture";
+    fixture.locations = {"Corellia"};
+    {
+        const auto stock = take(vfs::Vfs::mount(mounts));
+        const auto text = [&](std::string_view path) {
+            const auto bytes = take(stock.open(path));
+            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        };
+        auto files = text("data/xml/gameobjectfiles.xml");
+        const std::string planets_row = "<File>Planets.xml</File>";
+        const auto at = files.find(planets_row);
+        if (at == std::string::npos) throw std::runtime_error("the stock object file list names no Planets.xml");
+        files.insert(at + planets_row.size(), "\n\t<File>Many_Maps_Planets.xml</File>");
+        write(std::filesystem::path("xml") / "gameobjectfiles.xml", files);
+        const auto map = text("data/art/maps/_space_planet_byss_01.ted");
+        std::string planets = "<?xml version=\"1.0\" ?>\n<Planets>\n";
+        for (std::size_t i = 0; i < planet_count; ++i) {
+            const auto number = std::to_string(i);
+            planets += "\t<Planet Name=\"Many_Maps_" + number + "\">\n"
+                "\t\t<Variant_Of_Existing_Type>Byss</Variant_Of_Existing_Type>\n"
+                "\t\t<Galactic_Position>" + std::to_string(20 * (i % 20)) + ".0, " + std::to_string(20 * (i / 20)) + ".0, 10.0</Galactic_Position>\n"
+                "\t\t<Space_Tactical_Map>_space_many_maps_" + number + ".ted</Space_Tactical_Map>\n\t</Planet>\n";
+            write(std::filesystem::path("art") / "maps" / ("_space_many_maps_" + number + ".ted"), map);
+            fixture.locations.push_back("Many_Maps_" + number);
+        }
+        write(std::filesystem::path("xml") / "many_maps_planets.xml", planets + "</Planets>\n");
+    }
+    mounts.insert(mounts.begin(), {"many-maps", folder.path, "data", {}});
+    const auto files = take(vfs::Vfs::mount(mounts));
+    const auto catalog = take(data::load_catalog(files, data::Profile::foc));
+    auto authored = take(data::galactic::load_galactic_data(files, catalog.catalog));
+    const auto types = units::galactic_type_table(catalog.catalog);
+    fixture.planets = fixture.locations; fixture.starting_active_player = "Underworld";
+    fixture.starting_tech_levels = {{"Underworld", 0}, {"Empire", 0}}; fixture.max_tech_levels = {{"Underworld", 5}, {"Empire", 5}};
+    fixture.ai_player_control = {{"Empire", "BasicEmpire"}};
+    authored.campaigns.push_back(fixture);
+    campaign::CampaignSetupOptions options; options.seed = 17; options.solo_reference_human = 3;
+    options.players = {{{1, 1, 0}, "Rebel", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Underworld", true},
+        {{4, 4, 0}, "Neutral", true}};
+    options.seats = {{{2}, 2, gc::SeatKind::ai, 1, true, 0}, {{3}, 3, gc::SeatKind::human, 0, true, 3}};
+    for (const auto& type : types.types) options.types.push_back({assets::object_type_crc(type.name), type.name});
+    std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto plan = take(campaign::plan_campaign_setup(authored, types, fixture.name, options));
+    const auto started = std::chrono::steady_clock::now();
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan));
+    std::cout << "MANY_MAPS prepared in " << std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count() << " ms\n";
+    std::set<std::string> prepared;
+    for (const auto& location : plan.locations()) if (location.planet) {
+        campaign::ConflictRecord record; record.id = 900; record.planet = location.planet->id;
+        record.invader = 3; record.defender = 2; record.seats = {{{2}, 2}, {{3}, 3}};
+        record.map_identity = authored.planet(location.original_type)->space_tactical_map;
+        const auto admitted = provider->availability(record);
+        expect(static_cast<bool>(admitted), location.original_type + ": its own space map is prepared"
+            + (admitted ? std::string{} : ": " + admitted.error().message));
+        if (admitted) prepared.insert(record.map_identity);
+    }
+    expect(prepared.size() == planet_count + 1, "every planet's own space map is prepared, past 128: " + std::to_string(prepared.size()));
+    const auto notes = provider->load_notes();
+    expect(std::none_of(notes.begin(), notes.end(), [](const auto& note) {
+        return note.code == "campaign_corruption_mission_map_skipped" || note.code == "campaign_planet_map_missing";
+    }), "no map is left out, the corruption mission's own map included");
 }
 
 void installed(bool garrison_only, bool population_only, bool commander_only, bool superweapon_only, bool layers_only, bool multiplayer_difficulty, bool orphan_only, bool facts_only, int departed_only) {

@@ -4,6 +4,7 @@
 #include "battle_content.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
+#include "missing_texture.hpp"
 #include "battle_audio_internal.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "render_profile_viewport.hpp"
@@ -12,6 +13,7 @@
 #include "load_quit.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <cctype>
 #include <cmath>
@@ -68,21 +70,15 @@ namespace map_mode_detail {
     return std::nullopt;
 }
 
-[[nodiscard]] assets::Texture placeholder_texture() {
-    assets::MipLevel mip;
-    mip.width = 1;
-    mip.height = 1;
-    mip.row_pitch = 4;
-    mip.bytes = {std::byte{190}, std::byte{190}, std::byte{190}, std::byte{255}};
-    assets::Texture texture;
-    texture.width = 1;
-    texture.height = 1;
-    texture.format = assets::PixelFormat::rgba8;
-    texture.mips.push_back(std::move(mip));
-    return texture;
-}
-
 } // namespace map_mode_detail
+
+assets::Texture report_missing_texture(const std::string_view name) {
+    if (first_missing_texture(name)) {
+        const std::string line = "EAWR load note: texture " + std::string(name) + " is missing or unreadable; its surfaces draw the magenta squares";
+        godot::UtilityFunctions::printerr(godot::String::utf8(line.c_str()));
+    }
+    return missing_texture();
+}
 
 MapMode::MapMode(Options options) : state_(std::make_unique<State>(std::move(options))) {}
 MapMode::~MapMode() {
@@ -107,6 +103,7 @@ bool MapMode::campaign_briefing(const std::string_view event_name) {
 }
 bool MapMode::command_bar_movie_playing() const { return state_->hud && state_->hud->command_bar_movie_playing(); }
 bool MapMode::battlecam_active() const { return state_->space && state_->space->live_camera_movie(); }
+eawr::viewer::BattleSaveView MapMode::save_view() const { return state_->save_view(); }
 bool MapMode::battlecam_preview() const { return battlecam_active() && state_->movie_preview; }
 void MapMode::write_command_bar_movie_report(std::ostream& output) const {
     if (state_->hud) state_->hud->write_command_bar_movie_report(output); else output << "null";
@@ -141,6 +138,7 @@ void MapMode::update_retreat_cinematic(const sim::tactical::RetreatState& state,
 }
 void MapMode::end_retreat_cinematic() { state_->end_retreat_cinematic(); }
 bool MapMode::retreat_cinematic_active() const noexcept { return state_->retreat_cinematic.active; }
+bool MapMode::retreat_playback_running() const noexcept { return state_->retreat_cinematic.active || state_->retreat_cinematic.ended_by_script; }
 bool MapMode::arrival_cinematic_ready() { return state_->arrival_cinematic_ready(); }
 void MapMode::update_arrival_cinematic(const ArrivalRequest& request, const std::uint64_t tick) {
     state_->update_arrival_cinematic(request, tick);

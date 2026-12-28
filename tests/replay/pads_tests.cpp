@@ -422,6 +422,38 @@ void test_capture() {
             [](const auto& event) { return event.kind == t::EventKind::pad_captured; }),
         "U-BP-1 live-pad policy: lethal damage prevents same-frame capture");
 }
+// WHZ-40: a countdown holds back an owned point, not a neutral one, and does not stop the service afterwards.
+void test_capture_countdown() {
+    auto owned = setup();
+    owned.units[2].owner = 2;
+    auto neutral_rules = rules();
+    neutral_rules.pads.capture_countdown_frames = 60;
+    std::vector<std::string> reference;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto value = session(owned, neutral_rules);
+        std::vector<std::string> hashes;
+        while (value.completed_tick() < 72) {
+            const auto result = value.step(executor);
+            expect(static_cast<bool>(result), "WHZ-40 countdown step succeeds");
+            if (!result) return;
+            hashes.push_back(result.value().state_hash.get());
+            if (value.completed_tick() == 60)
+                expect(value.pads().at(3) == t::PadState{2}, "WHZ-40 an owned point runs no service before the countdown");
+        }
+        expect(value.pads().at(3).progress.raw() > 0 && value.pads().at(3).target == 4,
+            "WHZ-40 the owned point is serviced once the countdown has passed");
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "WHZ-40 the countdown is the same for 1/2/4/8 workers");
+    }
+    eawr::sim::InlineExecutor executor;
+    auto free = session(setup(), neutral_rules);
+    steps(free, 4, executor);
+    expect(free.pads().at(3).progress.raw() > 0, "WHZ-40 a neutral point bypasses the countdown");
+    auto none = session(owned, rules());
+    steps(none, 4, executor);
+    expect(none.pads().at(3).progress.raw() > 0, "WHZ-40 without a countdown an owned point is serviced from the first frames");
+}
 // WBR-02: the capture-time player ledger scales the transition of the player the point moves toward.
 // A bonus row on type 11 binds to a standing player-1 body far from the point (unit 5); `remove_at` retires it
 // when that many frames have completed (0 keeps it), so the ledger loses its contribution mid-capture.
@@ -856,7 +888,6 @@ void test_construction() {
 
     auto ai_rules = rules();
     ai_rules.players.front().ai = true;
-    ai_rules.pads.construction.front().ai_seconds = 2;
     ai_rules.players.front().ai_build_time_multiplier = q(2);
     auto ai = session(start, ai_rules);
     expect(ai.submit({{0, 1, 0}, {3}, t::PadBuildPayload{30}}).has_value(), "AI direct construction delivers");
@@ -874,7 +905,6 @@ void test_construction() {
         auto slow_rules = rules();
         slow_rules.players.front().ai = true;
         slow_rules.pads.construction.front().seconds = 2;
-        slow_rules.pads.construction.front().ai_seconds = 2;
         slow_rules.players.front().ai_build_time_multiplier = Fixed::from_raw(one * 3 / 2);
         auto slow = session(start, slow_rules);
         expect(slow.submit({{0, 1, 0}, {3}, t::PadBuildPayload{30}}).has_value(), "scaled AI construction delivers");
@@ -890,10 +920,17 @@ void test_construction() {
                 && t::scaled_ai_frames(1, Fixed::from_raw(one * 2 / 5)) == 1 && t::scaled_ai_seconds(7, Fixed::from_raw(one)) == 7
                 && t::scaled_ai_seconds(7, Fixed::from_raw(one * 9 / 10)) == 6,
             "WTA-45: frames round to nearest and stay at least 1; seconds truncate; 1 is the identity");
+        // The largest multiplier the rules admit on a long build time: the product does not fit the number format (#4134).
+        const auto largest = Fixed::from_raw((std::int64_t{1} << 32) * one);
+        expect(t::scaled_ai_frames(50000 * 30, largest) == 86400 * 30 && t::scaled_ai_seconds(50000, largest) == 86400
+                && t::scaled_ai_frames(30, largest) == 86400 * 30 && t::scaled_ai_seconds(2, largest) == 86400,
+            "WTA-45: an overflowing multiplier gives the longest build time, not the unscaled one");
+        expect(t::scaled_ai_frames(128, Fixed::from_raw(largest.raw() - 1)) == 86400 * 30,
+            "WTA-45: a product just below the number format's limit does not overflow on rounding");
 
         auto normal_rules = rules();
         normal_rules.players.front().ai = true;
-        normal_rules.pads.construction.front().ai_seconds = 9;
+        normal_rules.pads.construction.front().ai_seconds = 9; // metadata only: nothing may time the pad by it
         auto normal = session(start, normal_rules);
         expect(normal.submit({{0, 1, 0}, {3}, t::PadBuildPayload{30}}).has_value(), "Normal AI construction delivers");
         steps(normal, 1, executor);
@@ -1908,6 +1945,7 @@ int main() {
     test_transfer_boundary();
     test_transfer_state();
     test_capture();
+    test_capture_countdown();
     test_script_capture_disable();
     test_capture_time_ledger();
     test_ship_class_capture();

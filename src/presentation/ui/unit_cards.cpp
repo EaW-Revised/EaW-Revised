@@ -192,6 +192,38 @@ CardLayout layout_unit_cards(const std::span<const CardUnit> units, const std::s
     return out;
 }
 
+void add_passenger_cards(CardLayout& layout, std::vector<CardUnit>& display,
+    const std::span<const CardUnit> passengers, const std::size_t slots, const std::int32_t max_bar_level) {
+    const std::size_t first_column = layout.borders.size();
+    std::size_t slot = first_column * 2;
+    for (const CardUnit& passenger : passengers) {
+        if (slot >= slots) break;
+        UnitCard card;
+        card.slot = slot;
+        card.unit = display.size();
+        card.passenger = true;
+        card.health_level = health_level(passenger.health, max_bar_level);
+        layout.cards.push_back(card);
+        display.push_back(passenger);
+        ++slot;
+    }
+    const std::size_t columns = (slot + 1) / 2;
+    for (std::size_t column = first_column; column < columns; ++column) {
+        BorderPiece piece = BorderPiece::centre;
+        if (columns - first_column == 1) piece = BorderPiece::full;
+        else if (column == first_column) piece = BorderPiece::left;
+        else if (column + 1 == columns) piece = BorderPiece::right;
+        layout.borders.push_back({column, piece});
+    }
+}
+
+std::optional<sim::EntityId> passenger_click(const CardLayout& layout, const std::span<const CardUnit> display,
+    const std::size_t slot) noexcept {
+    const UnitCard* card = layout.at(slot);
+    if (card == nullptr || !card->passenger || card->unit >= display.size()) return std::nullopt;
+    return display[card->unit].id;
+}
+
 std::optional<std::vector<sim::EntityId>> card_click(const CardLayout& layout, const std::span<const CardUnit> units,
                                                      const std::size_t slot, const bool shift,
                                                      const std::span<const sim::EntityId> selection) {

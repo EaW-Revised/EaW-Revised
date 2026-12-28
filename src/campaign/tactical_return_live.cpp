@@ -97,19 +97,38 @@ core::Result<void> bind_stock_hero_returns(GameSession& game, std::shared_ptr<co
     if (!inputs || !snapshot->production() || !snapshot->production()->nested_creation
         || !snapshot->control() || !snapshot->movement() || !game.galaxy().setup().census)
         return fail<void>("due hero placement requires rebuilt authored production and census inputs");
-    // TL-20: a story battle reinforcement's galactic object, made the way a due hero is placed.
+    // TL-20: a story battle reinforcement's galactic object, made the way a due hero is placed. It tells the plots nothing (WST-U18):
+    // the original's notice waits for the galaxy with a type name that is gone by then. A loaded battle makes the object again.
     game.set_story_spawner([inputs](gc::GalacticSession& world, gc::PlayerId player, gc::PlanetId planet, gc::TypeId type,
-        const sim::PartitionExecutor& executor) -> core::Result<sim::EntityId> {
+        const sim::PartitionExecutor& executor) -> core::Result<GameSession::StorySpawn> {
+        using Result = core::Result<GameSession::StorySpawn>;
         const gc::GalacticSession::NativeProductionRequest request{player, planet, type, {}};
-        auto placed = world.place_due_hero(request, stock_native_force_builder(inputs, request), executor);
-        if (!placed) return core::Result<sim::EntityId>::failure(placed.error());
-        return core::Result<sim::EntityId>::success(placed.value().primary);
+        // A due hero's placement commits its other changes even without an object of its own (WGM-135; a star base type raises the
+        // planet's level). A reinforcement is its object, so such a placement is refused before the galaxy changes.
+        const auto builder = [stock = stock_native_force_builder(inputs, request)](const gc::GalacticSnapshot& snapshot, sim::EntityId first)
+            -> core::Result<gc::GalacticSession::NativeForcePlacement> {
+            auto staged = stock(snapshot, first);
+            if (staged && !staged.value().primary)
+                return fail<gc::GalacticSession::NativeForcePlacement>("a placement of the type makes no galactic object of its own");
+            return staged;
+        };
+        bool refused = false;
+        auto placed = world.place_due_hero(request, builder, executor, &refused);
+        if (!placed) return refused ? Result::success({{}, placed.error().message}) : Result::failure(placed.error());
+        if (!placed.value().primary) return Result::success({{}, "the live campaign has no such type, planet or player"}); // WGM-132
+        return Result::success({placed.value().primary, {}});
     });
     GameSession::LiveHeroReturns services;
     services.place = [inputs = std::move(inputs)](gc::GalacticSession& world, const gc::HeroReturnRecord& record,
         gc::PlanetId planet, const sim::PartitionExecutor& executor) -> core::Result<bool> {
         const gc::GalacticSession::NativeProductionRequest request{record.owner, planet, record.type, {}};
-        auto placed = world.place_due_hero(request, stock_native_force_builder(inputs, request), executor);
+        // WST-33: the original makes a due hero through the creation that every unit takes, so the plots hear a construction.
+        const auto stock = stock_native_force_builder(inputs, request);
+        auto placed = world.place_due_hero(request, [&](const gc::GalacticSnapshot& view, const sim::EntityId first) {
+            auto made = stock(view, first);
+            if (made) made.value().announce_construction = true;
+            return made;
+        }, executor);
         if (!placed) return core::Result<bool>::failure(placed.error());
         return core::Result<bool>::success(placed.value().primary != 0);
     };

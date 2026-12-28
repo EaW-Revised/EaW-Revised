@@ -1,7 +1,10 @@
 #include "eawr/net/mesh_incident.hpp"
+#include "eawr/net/reconnect.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace eawr::net {
@@ -72,6 +75,40 @@ bool get_decision(std::span<const std::uint8_t>& bytes, MeshLossDecision& decisi
     }
     return true;
 }
+bool put_seals(Bytes& bytes, const MeshSeals& seals, MeshSeats allowed) {
+    MeshSeats sealed{};
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) if (seals[seat]) sealed = static_cast<MeshSeats>(sealed | mesh_seat(seat));
+    if (sealed & ~allowed) return false;
+    put(bytes, sealed, 2);
+    for (const auto& seal : seals) if (seal) bytes.insert(bytes.end(), seal->begin(), seal->end());
+    return true;
+}
+bool get_seals(std::span<const std::uint8_t>& bytes, MeshSeals& seals, MeshSeats allowed) {
+    std::uint64_t sealed{};
+    if (!get(bytes, sealed, 2) || (sealed & ~static_cast<std::uint64_t>(allowed))
+        || bytes.size() < static_cast<std::size_t>(std::popcount(sealed)) * std::tuple_size_v<MeshSeal>) return false;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (!(sealed & mesh_seat(seat))) continue;
+        auto& seal = seals[seat].emplace();
+        std::copy_n(bytes.begin(), seal.size(), seal.begin());
+        bytes = bytes.subspan(seal.size());
+    }
+    return true;
+}
+// What a seal covers: the frame without the seals and their mask.
+Bytes pledge_statement(const MeshLossDecision& decision, MeshSeats present) {
+    Bytes bytes{mesh_pledge_kind};
+    put_decision(bytes, decision); put(bytes, present, 2);
+    return bytes;
+}
+Bytes confirmation_statement(const MeshLossConfirmation& confirmation) {
+    Bytes bytes{mesh_confirm_kind};
+    put_decision(bytes, confirmation.proposal);
+    put(bytes, confirmation.pledges, 2); put(bytes, confirmation.survivors, 2);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+        if (confirmation.pledges & mesh_seat(seat)) put(bytes, confirmation.present[seat], 2);
+    return bytes;
+}
 std::uint32_t round_up_ms(std::chrono::microseconds value) {
     if (value.count() < 0) return 0;
     const auto micros = static_cast<std::uint64_t>(value.count());
@@ -114,37 +151,80 @@ core::Result<MeshReportFrame> decode_mesh_report(std::span<const std::uint8_t> f
     }
     return core::Result<MeshReportFrame>::success(std::move(result));
 }
-core::Result<Bytes> encode_mesh_decision(std::uint8_t kind, const MeshLossDecision& decision) {
-    if ((kind != mesh_proposal_kind && kind != mesh_pledge_kind) || (decision.active & ~all_seats) || decision.decider >= max_match_seats)
-        return refused<Bytes>("invalid pair-loss decision");
-    Bytes frame{kind};
+core::Result<Bytes> encode_mesh_proposal(const MeshLossDecision& decision) {
+    if ((decision.active & ~all_seats) || decision.decider >= max_match_seats) return refused<Bytes>("invalid pair-loss proposal");
+    Bytes frame{mesh_proposal_kind};
     put_decision(frame, decision);
     return core::Result<Bytes>::success(std::move(frame));
 }
-core::Result<MeshLossDecision> decode_mesh_decision(std::uint8_t kind, std::span<const std::uint8_t> frame) {
+core::Result<MeshLossDecision> decode_mesh_proposal(std::span<const std::uint8_t> frame) {
     MeshLossDecision decision;
-    if (frame.empty() || frame.front() != kind || (kind != mesh_proposal_kind && kind != mesh_pledge_kind))
-        return refused<MeshLossDecision>("pair-loss decision has an invalid kind");
+    if (frame.empty() || frame.front() != mesh_proposal_kind) return refused<MeshLossDecision>("pair-loss proposal has an invalid kind");
     frame = frame.subspan(1);
-    if (!get_decision(frame, decision) || !frame.empty()) return refused<MeshLossDecision>("invalid pair-loss decision");
+    if (!get_decision(frame, decision) || !frame.empty()) return refused<MeshLossDecision>("invalid pair-loss proposal");
     return core::Result<MeshLossDecision>::success(std::move(decision));
 }
-core::Result<Bytes> encode_mesh_confirmation(const MeshLossConfirmation& confirmation) {
-    if ((confirmation.pledges & ~all_seats) || (confirmation.survivors & ~all_seats)) return refused<Bytes>("invalid pair-loss confirmation");
-    Bytes frame{mesh_confirm_kind};
-    put_decision(frame, confirmation.proposal);
-    put(frame, confirmation.pledges, 2); put(frame, confirmation.survivors, 2);
+core::Result<Bytes> encode_mesh_pledge(const MeshPledge& pledge) {
+    const auto active = pledge.decision.active;
+    if ((active & ~all_seats) || pledge.decision.decider >= max_match_seats || (pledge.present & ~active)) return refused<Bytes>("invalid pair-loss pledge");
+    auto frame = pledge_statement(pledge.decision, pledge.present);
+    if (!put_seals(frame, pledge.seals, active)) return refused<Bytes>("invalid pair-loss pledge");
     return core::Result<Bytes>::success(std::move(frame));
 }
-core::Result<MeshLossConfirmation> decode_mesh_confirmation(std::span<const std::uint8_t> frame) {
-    MeshLossConfirmation result;
-    std::uint64_t pledges{}, survivors{};
-    if (frame.empty() || frame.front() != mesh_confirm_kind) return refused<MeshLossConfirmation>("pair-loss confirmation has an invalid kind");
+core::Result<MeshPledge> decode_mesh_pledge(std::span<const std::uint8_t> frame) {
+    MeshPledge pledge;
+    std::uint64_t present{};
+    if (frame.empty() || frame.front() != mesh_pledge_kind) return refused<MeshPledge>("pair-loss pledge has an invalid kind");
     frame = frame.subspan(1);
-    if (!get_decision(frame, result.proposal) || !get(frame, pledges, 2) || !get(frame, survivors, 2) || !frame.empty()
-        || (pledges & ~all_seats) || (survivors & ~all_seats)) return refused<MeshLossConfirmation>("invalid pair-loss confirmation");
-    result.pledges = static_cast<MeshSeats>(pledges); result.survivors = static_cast<MeshSeats>(survivors);
-    return core::Result<MeshLossConfirmation>::success(std::move(result));
+    if (!get_decision(frame, pledge.decision) || !get(frame, present, 2) || (present & ~static_cast<std::uint64_t>(pledge.decision.active))
+        || !get_seals(frame, pledge.seals, pledge.decision.active) || !frame.empty()) return refused<MeshPledge>("invalid pair-loss pledge");
+    pledge.present = static_cast<MeshSeats>(present);
+    return core::Result<MeshPledge>::success(std::move(pledge));
+}
+core::Result<Bytes> encode_mesh_confirmation(const MeshLossConfirmation& confirmation, const MeshSealRows& seals) {
+    const auto active = confirmation.proposal.active;
+    if ((confirmation.pledges & ~active) || (confirmation.survivors & ~active)) return refused<Bytes>("invalid pair-loss confirmation");
+    auto frame = confirmation_statement(confirmation);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        const bool pledged = (confirmation.pledges & mesh_seat(seat)) != 0;
+        if ((confirmation.present[seat] & ~(pledged ? active : MeshSeats{}))
+            || (!pledged && std::any_of(seals[seat].begin(), seals[seat].end(), [](const auto& seal) { return seal.has_value(); }))
+            || (pledged && !put_seals(frame, seals[seat], static_cast<MeshSeats>(active & ~mesh_seat(seat)))))
+            return refused<Bytes>("invalid pair-loss confirmation");
+    }
+    return core::Result<Bytes>::success(std::move(frame));
+}
+core::Result<MeshConfirmationFrame> decode_mesh_confirmation(std::span<const std::uint8_t> frame) {
+    MeshConfirmationFrame result;
+    auto& confirmation = result.confirmation;
+    std::uint64_t pledges{}, survivors{};
+    if (frame.empty() || frame.front() != mesh_confirm_kind) return refused<MeshConfirmationFrame>("pair-loss confirmation has an invalid kind");
+    frame = frame.subspan(1);
+    if (!get_decision(frame, confirmation.proposal) || !get(frame, pledges, 2) || !get(frame, survivors, 2))
+        return refused<MeshConfirmationFrame>("invalid pair-loss confirmation");
+    const std::uint64_t active = confirmation.proposal.active;
+    if ((pledges & ~active) || (survivors & ~active)) return refused<MeshConfirmationFrame>("invalid pair-loss confirmation");
+    confirmation.pledges = static_cast<MeshSeats>(pledges); confirmation.survivors = static_cast<MeshSeats>(survivors);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        std::uint64_t present{};
+        if (!(pledges & mesh_seat(seat))) continue;
+        if (!get(frame, present, 2) || (present & ~active)) return refused<MeshConfirmationFrame>("invalid pair-loss confirmation");
+        confirmation.present[seat] = static_cast<MeshSeats>(present);
+    }
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+        if ((pledges & mesh_seat(seat)) && !get_seals(frame, result.seals[seat], static_cast<MeshSeats>(active & ~std::uint64_t{mesh_seat(seat)})))
+            return refused<MeshConfirmationFrame>("invalid pair-loss confirmation");
+    if (!frame.empty()) return refused<MeshConfirmationFrame>("invalid pair-loss confirmation");
+    return core::Result<MeshConfirmationFrame>::success(std::move(result));
+}
+MeshSeal mesh_seal(const std::array<std::uint8_t, 32>& pair_key, const std::array<std::uint8_t, 32>& match,
+    const PeerIndex by, const PeerIndex to, const std::uint64_t incident, const std::span<const std::uint8_t> statement) {
+    // Its own domain: a seal is never a proof of a replaced link (RejoinLinkProof) made with the same key, nor the reverse.
+    constexpr std::string_view domain = "EAWR-mesh-agreement-v1";
+    Bytes text(domain.begin(), domain.end());
+    text.insert(text.end(), match.begin(), match.end());
+    put(text, by, 4); put(text, to, 4);
+    return rejoin_authenticator(pair_key, core::sha256(text), to + 1, incident, core::sha256(statement), false);
 }
 
 MeshIncident::MeshIncident(MessageTransport& transport, MeshSeats active, MeshIncidentOptions options)
@@ -165,9 +245,10 @@ void MeshIncident::next_round() {
     // gave up ten seconds later, which is what the caller waited for.
     round_offset_ += round_deadline() + decision_window + mesh_receiver_tolerance;
     ++round_;
-    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline());
+    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline(), pair_decider());
     have_report_ = false; sent_confirmation_ = false; confirmed_ = false;
     proposal_.reset(); frozen_.reset(); extend_.reset();
+    seals_ = {}; pledged_.reset(); pledged_present_.clear();
     last_report_ = last_resend_ = Time{0};
 }
 
@@ -204,7 +285,7 @@ bool MeshIncident::return_possible(Time now) const {
 MeshLossState MeshIncident::state() const { return policy_ ? policy_->state() : MeshLossState::settled; }
 
 bool MeshIncident::owns_closed_link(PeerIndex seat) const {
-    return std::popcount(active_) >= 3 && seat < max_match_seats && (active_ & mesh_seat(seat)) != 0;
+    return enough_active() && seat < max_match_seats && (active_ & mesh_seat(seat)) != 0;
 }
 
 bool MeshIncident::removal_confirmed(PeerIndex seat) const {
@@ -215,28 +296,45 @@ bool MeshIncident::restore_counter(std::uint64_t counter) {
     if (!counter || phase_ != Phase::quiet || incident_ != 1 || revision_ || have_report_) return false;
     incident_ = counter; return true;
 }
-void MeshIncident::set_active(MeshSeats active) {
+void MeshIncident::keep_removals(const MeshIncident& replaced) {
+    departed_ = replaced.departed_;
+    for (auto& departed : departed_) {
+        departed.seats = static_cast<MeshSeats>(departed.seats & ~active_);
+        departed.last_sent = Time{0};
+    }
+    std::erase_if(departed_, [](const Departed& departed) { return departed.seats == 0; });
+}
+void MeshIncident::set_active(MeshSeats active, const bool pair_rule) {
     active = static_cast<MeshSeats>(active & all_seats);
-    if (active == active_) return;
+    if (active == active_ && (pair_rule == pair_rule_ || std::popcount(active) != 2)) { pair_rule_ = pair_rule; return; }
     if (phase_ == Phase::quiet) {
-        active_ = active;
+        active_ = active; pair_rule_ = pair_rule;
         was_open_ &= active_;
         flapping_ &= active_;
         return;
     }
     if (phase_ != Phase::running || proposal_ || !policy_ || policy_->decision()) return;
-    active_ = active;
+    active_ = active; pair_rule_ = pair_rule;
     was_open_ &= active_;
     flapping_ &= active_;
     chosen_ &= active_; let_go_ &= active_; out_ &= active_;
     for (PeerIndex seat = 0; seat < max_match_seats; ++seat) if (!(active_ & mesh_seat(seat))) heard_[seat].reset();
-    if (std::popcount(active_) < 3) {
+    if (!enough_active()) {
         phase_ = Phase::quiet; policy_.reset(); have_report_ = false;
         return;
     }
-    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline());
+    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline(), pair_decider());
     // The revision stays monotonic across the restart: peers that kept their policy reject an older revision of this seat.
     have_report_ = false; sent_confirmation_ = false;
+    seals_ = {}; pledged_.reset(); pledged_present_.clear();
+}
+
+void MeshIncident::abandon_pair() {
+    if (phase_ == Phase::settling || !options_.host_decides_pair) return;
+    phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); extend_.reset(); result_.reset();
+    have_report_ = false; confirmed_ = false; chosen_ = let_go_ = choice_ = 0;
+    tails_.clear(); // a restoration the other seat never took says nothing any more
+    active_ = mesh_seat(self_); was_open_ = flapping_ = 0;
 }
 
 MeshLinkReport MeshIncident::local_row(Time now) {
@@ -281,7 +379,7 @@ void MeshIncident::give_up_missing(MeshLinkReport& row, Time now) {
         else heard_all = false;
     }
     // Only the side that can still decide gives a seat up.
-    const bool majority = 2 * (std::popcount(row.open) + 1) > std::popcount(active_);
+    const bool majority = decides(static_cast<MeshSeats>(row.open | mesh_seat(self_)));
     let_go_ = 0;
     for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
         if (seat == self_ || !(active_ & mesh_seat(seat))) continue;
@@ -294,6 +392,67 @@ void MeshIncident::give_up_missing(MeshLinkReport& row, Time now) {
                 row.relay_failed = static_cast<MeshSeats>(row.relay_failed | mesh_seat(seat));
         }
     }
+}
+
+MeshSeals MeshIncident::seal_for_others(const std::uint64_t incident, const std::span<const std::uint8_t> statement) const {
+    MeshSeals seals{};
+    if (options_.seal)
+        for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+            if (seat != self_ && (active_ & mesh_seat(seat))) seals[seat] = options_.seal(self_, seat, incident, statement);
+    return seals;
+}
+
+MeshSeats MeshIncident::present_seats(const Time now) const {
+    MeshSeats present = mesh_seat(self_);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+        if (seat != self_ && (active_ & mesh_seat(seat)) && heard_[seat] && now - heard_[seat]->at <= 3 * options_.report_interval
+            && transport_->link(seat) == LinkState::open) present = static_cast<MeshSeats>(present | mesh_seat(seat));
+    return present;
+}
+
+// A proposal removes every seat whose report it leaves out, so it may only leave out a seat that this one no longer hears, or one that
+// says itself that it lost a seat that stays. A lost pair is lost at both ends: a staying seat that calls its pair to the left-out one
+// lost, while that one reads it open, is not believed either (legacy #12368).
+bool MeshIncident::leaves_out_a_heard_seat(const MeshLossDecision& decision, const Time now) const {
+    // The policy refuses a proposal without this seat's own report. A seat the host removes is let go whatever it still says.
+    const auto left_out = static_cast<MeshSeats>(present_seats(now) & decision.active & ~decision.reported & ~out_ & ~mesh_seat(self_));
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (!(left_out & mesh_seat(seat))) continue;
+        const auto& own = heard_[seat]->report;
+        if (!(own.relay_failed & decision.survivors)) return true;
+        for (PeerIndex other = 0; other < max_match_seats; ++other)
+            if ((own.open & decision.survivors & mesh_seat(other)) && !(decision.reports[other].open & mesh_seat(seat))) return true;
+    }
+    return false;
+}
+
+bool MeshIncident::proven(const MeshConfirmationFrame& frame) const {
+    const auto& value = frame.confirmation;
+    const auto& proposal = value.proposal;
+    // The decider's seal covers all of it, so whoever passes it on can change nothing.
+    if (proposal.decider == self_ || !sealed_by(proposal.decider, proposal.incident, confirmation_statement(value), frame.seals[proposal.decider][self_]))
+        return false;
+    // The room holds a seat that did not agree to a restoration: the decider waits for it (service), so nobody confirms one without it.
+    if (options_.relay_holds && proposal.outcome == MeshLossOutcome::restored && value.pledges != proposal.active) return false;
+    MeshSeats verified = mesh_seat(proposal.decider);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (seat == proposal.decider || !(value.pledges & mesh_seat(seat))) continue;
+        const bool believed = seat == self_
+            ? pledged_ == proposal && std::find(pledged_present_.begin(), pledged_present_.end(), value.present[seat]) != pledged_present_.end()
+            : sealed_by(seat, proposal.incident, pledge_statement(proposal, value.present[seat]), frame.seals[seat][self_]);
+        if (believed) verified = static_cast<MeshSeats>(verified | mesh_seat(seat));
+    }
+    return mesh_confirmation_proven(value, verified, pair_decider());
+}
+
+bool MeshIncident::sealed_by(const PeerIndex by, const std::uint64_t incident, const std::span<const std::uint8_t> statement,
+    const std::optional<MeshSeal>& seal) const {
+    if (!options_.seal || !seal) return false;
+    const auto expected = options_.seal(by, self_, incident, statement);
+    if (!expected) return false;
+    std::uint8_t difference{};
+    for (std::size_t index = 0; index < seal->size(); ++index) difference = static_cast<std::uint8_t>(difference | ((*seal)[index] ^ (*expected)[index]));
+    return difference == 0;
 }
 
 core::Result<void> MeshIncident::send(PeerIndex to, const Bytes& frame) {
@@ -328,18 +487,31 @@ void MeshIncident::note_losses(Time now) {
 }
 
 core::Result<void> MeshIncident::begin(Time now, Time elapsed) {
-    if (phase_ != Phase::quiet || std::popcount(active_) < 3) return core::Result<void>::success();
+    if (phase_ != Phase::quiet || !enough_active()) return core::Result<void>::success();
     base_ = now - std::min(elapsed, Time{max_elapsed_ms});
     round_ = 0; round_offset_ = Time{0};
-    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline());
+    policy_.emplace(self_, active_, incident_, Time{0}, round_deadline(), pair_decider());
     phase_ = Phase::running;
     revision_ = 0; have_report_ = false; proposal_.reset(); frozen_.reset(); sent_confirmation_ = false; confirmed_ = false;
     send_failed_ = 0; extend_.reset(); release_round_ = {};
+    seals_ = {}; pledged_.reset(); pledged_present_.clear();
     reached_.fill(base_);
     chosen_ = 0; let_go_ = 0;
     out_ = static_cast<MeshSeats>(ejected_ & active_);
     last_report_ = last_resend_ = Time{0};
     return core::Result<void>::success();
+}
+
+MeshIncident::Time MeshIncident::heard_start(const Time now) const {
+    Time earliest = now, second = now;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (seat == self_ || !(active_ & mesh_seat(seat)) || claims_[seat].incident != incident_) continue;
+        const auto start = claims_[seat].start;
+        if (start < earliest) { second = earliest; earliest = start; }
+        else second = std::min(second, start);
+    }
+    if (std::popcount(active_) == 2) return earliest; // nobody else can say it
+    return std::max(earliest, std::min(second, now - (options_.repair_grace + decision_window / 2)));
 }
 
 void MeshIncident::release(const MeshSeats seats) {
@@ -348,7 +520,7 @@ void MeshIncident::release(const MeshSeats seats) {
 
 void MeshIncident::take_release(const MeshSeats seats) {
     const auto next = static_cast<MeshSeats>(chosen_ | (seats & active_ & ~mesh_seat(self_)));
-    if (2 * std::popcount(static_cast<MeshSeats>(active_ & ~next)) > std::popcount(active_)) chosen_ = next;
+    if (decides(static_cast<MeshSeats>(active_ & ~next))) chosen_ = next;
 }
 
 void MeshIncident::eject(const MeshSeats seats) {
@@ -391,7 +563,7 @@ std::optional<MeshWaitStatus> MeshIncident::wait_status(const Time now) const {
     const auto end = round_offset_ + round_deadline();
     status.remaining = end > status.elapsed ? end - status.elapsed : Time{0};
     // Not known before every seat this one reaches has said what it reaches.
-    status.majority = heard_all && 2 * std::popcount(static_cast<MeshSeats>(active_ & ~status.missing)) > std::popcount(active_);
+    status.majority = heard_all && decides(static_cast<MeshSeats>(active_ & ~status.missing));
     return status;
 }
 
@@ -441,7 +613,10 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         // A seat that pledged a restoration and missed its confirmation is still in that incident while the others closed it and
         // count a later one. The same active set means that nobody was removed in between (a departure changes the set), so
         // this seat takes their number and starts over in it. Otherwise neither side ever hears the other again.
-        if (phase_ == Phase::running && report.incident > incident_ && decoded.value().active == active_) {
+        // A seat that pledged a removal stays with it: the others may confirm it at any moment, and one report with an invented number
+        // must not take this seat out of it (legacy #12368).
+        const bool pledged_removal = policy_ && policy_->decision() && policy_->decision()->outcome == MeshLossOutcome::departure;
+        if (phase_ == Phase::running && !pledged_removal && report.incident > incident_ && decoded.value().active == active_) {
             incident_ = report.incident; phase_ = Phase::quiet; policy_.reset();
         }
         if (report.incident == 0 || report.incident != incident_) return core::Result<void>::success();
@@ -449,12 +624,14 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         // it has not learned of yet, or one the sender has not) neither begins nor feeds this seat's policy. Both sides
         // converge through the ordinary departure agreement and restart over the same set; the sender resends every second.
         if (decoded.value().active != active_) return core::Result<void>::success();
-        if (phase_ == Phase::quiet) {
-            if (auto begun = begin(now, Time{decoded.value().elapsed_ms}); !begun) return begun;
-        }
-        if (phase_ == Phase::quiet) return core::Result<void>::success(); // fewer than three active seats
         const Time claimed = now - Time{decoded.value().elapsed_ms};
-        if (claimed < base_) base_ = claimed; // the incident began earlier than this seat noticed
+        if (auto& claim = claims_[sender]; claim.incident != incident_ || claimed < claim.start) claim = {incident_, claimed};
+        const auto start = heard_start(now);
+        if (phase_ == Phase::quiet) {
+            if (auto begun = begin(now, now - start); !begun) return begun;
+        }
+        if (phase_ == Phase::quiet) return core::Result<void>::success(); // not enough active seats
+        if (start < base_) base_ = start; // the incident began earlier than this seat noticed
         // The host's removal holds from this report on, unless a decision is already pending (it waits for the next one).
         if (phase_ == Phase::running && policy_ && !proposal_ && !policy_->decision()) {
             out_ = static_cast<MeshSeats>(ejected_ & active_);
@@ -472,13 +649,29 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         auto decoded = decode_mesh_confirmation(frame.frame);
         if (!decoded) return core::Result<void>::failure(decoded.error());
         if (sender >= max_match_seats || sender == self_ || !(active_ & mesh_seat(sender)) || !policy_
-            || decoded.value().proposal.incident != incident_) return core::Result<void>::success();
-        if (policy_->commit(sender, decoded.value(), policy_time(now))) confirmed_ = true;
+            || decoded.value().confirmation.proposal.incident != incident_) return core::Result<void>::success();
+        const auto& notice = decoded.value();
+        const auto decider = notice.confirmation.proposal.decider;
+        // With pair keys the seals count and not who delivers: no seat alone, the decider included, removes anybody.
+        if (options_.seal ? !proven(notice) : sender != decider) return core::Result<void>::success();
+        if (!policy_->commit(decider, notice.confirmation, policy_time(now)) || confirmed_) return core::Result<void>::success();
+        confirmed_ = true; seals_ = notice.seals;
+        // Passed on once, so a decider cannot keep it from one seat that then leaves without a decision.
+        if (options_.seal && (notice.confirmation.survivors & mesh_seat(self_)))
+            return broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(sender) & ~mesh_seat(decider)), frame.frame);
         return core::Result<void>::success();
     }
-    auto decoded = decode_mesh_decision(kind, frame.frame);
-    if (!decoded) return core::Result<void>::failure(decoded.error());
-    const auto& decision = decoded.value();
+    MeshPledge pledge;
+    if (kind == mesh_pledge_kind) {
+        auto decoded = decode_mesh_pledge(frame.frame);
+        if (!decoded) return core::Result<void>::failure(decoded.error());
+        pledge = std::move(decoded).value();
+    } else {
+        auto decoded = decode_mesh_proposal(frame.frame);
+        if (!decoded) return core::Result<void>::failure(decoded.error());
+        pledge.decision = decoded.value();
+    }
+    const auto& decision = pledge.decision;
     if (sender >= max_match_seats || sender == self_ || !(active_ & mesh_seat(sender)) || decision.incident != incident_
         || phase_ == Phase::settling) return core::Result<void>::success();
     if (phase_ == Phase::quiet) {
@@ -488,13 +681,25 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
     }
     if (kind == mesh_pledge_kind) {
         // A pledge that is not the exact proposal is ignored: one bad pledge must not end the decider's incident.
-        if (policy_->decision() && decision == *policy_->decision()) policy_->acknowledge(sender, decision, policy_time(now));
+        if (!policy_->decision() || decision != *policy_->decision()) return core::Result<void>::success();
+        if (options_.seal && !sealed_by(sender, decision.incident, pledge_statement(decision, pledge.present), pledge.seals[self_]))
+            return core::Result<void>::success();
+        if (policy_->acknowledge(sender, decision, policy_time(now), pledge.present)) {
+            seals_[sender] = pledge.seals; seals_[sender][sender].reset();
+        }
         return core::Result<void>::success();
     }
+    if (leaves_out_a_heard_seat(decision, now)) return core::Result<void>::success();
     if (policy_->accept(sender, decision, policy_time(now))) {
-        auto pledge = encode_mesh_decision(mesh_pledge_kind, decision);
-        if (!pledge) return core::Result<void>::failure(pledge.error());
-        return send(decision.decider, pledge.value());
+        // The decider repeats its proposal once a second, so it always holds a fresh list of the seats this one still hears.
+        pledge.present = present_seats(now);
+        pledge.seals = seal_for_others(decision.incident, pledge_statement(decision, pledge.present));
+        if (pledged_ != decision) { pledged_ = decision; pledged_present_.clear(); }
+        if (std::find(pledged_present_.begin(), pledged_present_.end(), pledge.present) == pledged_present_.end())
+            pledged_present_.push_back(pledge.present);
+        auto encoded = encode_mesh_pledge(pledge);
+        if (!encoded) return core::Result<void>::failure(encoded.error());
+        return send(decision.decider, encoded.value());
     }
     return core::Result<void>::success();
 }
@@ -505,7 +710,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
     std::erase_if(tails_, [now](const Tail& tail) { return now >= tail.until; });
     for (auto& tail : tails_) {
         if (now - tail.last_sent >= options_.report_interval) {
-            auto frame = encode_mesh_confirmation(tail.confirmation);
+            auto frame = encode_mesh_confirmation(tail.confirmation, tail.seals);
             if (!frame) return core::Result<void>::failure(frame.error());
             tail.last_sent = now;
             if (auto sent = broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(self_)), frame.value()); !sent) return sent;
@@ -513,7 +718,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
     }
     for (auto& departed : departed_) {
         if (departed.last_sent != Time{0} && now - departed.last_sent < options_.report_interval) continue;
-        auto frame = encode_mesh_confirmation(departed.confirmation);
+        auto frame = encode_mesh_confirmation(departed.confirmation, departed.seals);
         if (!frame) return core::Result<void>::failure(frame.error());
         bool open = false;
         for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
@@ -528,7 +733,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         if (self_ == options_.host && (ejected_ & active_) && std::popcount(active_) >= 3)
             if (auto begun = begin(now, Time{0}); !begun) return begun;
         // A closed stream is conclusive only after the available queue drained (an ordinary quit's batch may still be queued).
-        if (receive_drained && std::popcount(active_) >= 3)
+        if (receive_drained && enough_active())
             for (PeerIndex seat = 0; seat < max_match_seats && phase_ == Phase::quiet; ++seat)
                 if (seat != self_ && (active_ & mesh_seat(seat)) && transport_->link(seat) == LinkState::closed)
                     if (auto begun = begin(now, Time{0}); !begun) return begun;
@@ -580,12 +785,14 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
     if (phase_ == Phase::running) {
         if (auto decision = policy_->decide(rel)) {
             proposal_ = *decision;
-            auto frame = encode_mesh_decision(mesh_proposal_kind, *decision);
+            auto frame = encode_mesh_proposal(*decision);
             if (!frame) return core::Result<void>::failure(frame.error());
             last_resend_ = now;
             if (auto sent = broadcast(static_cast<MeshSeats>(decision->reported & ~mesh_seat(self_)), frame.value()); !sent) return sent;
-        } else if (proposal_ && !frozen_ && proposal_->decider == self_ && rel < deadline && now - last_resend_ >= options_.report_interval) {
-            auto frame = encode_mesh_decision(mesh_proposal_kind, *proposal_);
+        } else if (proposal_ && !frozen_ && proposal_->decider == self_ && now - last_resend_ >= options_.report_interval
+            // A departure that still waits for proof that a seat without a pledge is gone keeps asking for fresh pledges.
+            && rel < deadline + (proposal_->outcome == MeshLossOutcome::departure || !options_.relay_holds ? mesh_absence_wait : Time{0})) {
+            auto frame = encode_mesh_proposal(*proposal_);
             if (!frame) return core::Result<void>::failure(frame.error());
             last_resend_ = now;
             if (auto sent = broadcast(static_cast<MeshSeats>(proposal_->reported & ~mesh_seat(self_)), frame.value()); !sent) return sent;
@@ -595,24 +802,25 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         const bool unpledged_restoration = options_.relay_holds && proposal_ && proposal_->outcome == MeshLossOutcome::restored
             && rel >= deadline;
         if (!frozen_ && proposal_ && proposal_->decider == self_ && !unpledged_restoration) {
-            if (auto confirmation = policy_->confirmation(rel)) {
+            if (auto confirmation = policy_->confirmation(rel, present_seats(now))) {
                 frozen_ = *confirmation;
                 if (!policy_->commit(self_, *confirmation, rel)) { leave(mesh_errors::no_decision, "The agreement could not be committed."); return core::Result<void>::success(); }
                 confirmed_ = true;
-                auto frame = encode_mesh_confirmation(*frozen_);
+                seals_[self_] = seal_for_others(incident_, confirmation_statement(*frozen_));
+                auto frame = encode_mesh_confirmation(*frozen_, seals_);
                 if (!frame) return core::Result<void>::failure(frame.error());
                 last_resend_ = now;
                 // Everyone, including a seat that will leave, must learn the frozen result.
                 if (auto sent = broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(self_)), frame.value()); !sent) return sent;
             }
         } else if (frozen_ && rel <= deadline + decision_window && now - last_resend_ >= options_.report_interval) {
-            auto frame = encode_mesh_confirmation(*frozen_);
+            auto frame = encode_mesh_confirmation(*frozen_, seals_);
             if (!frame) return core::Result<void>::failure(frame.error());
             last_resend_ = now;
             if (auto sent = broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(self_)), frame.value()); !sent) return sent;
         }
     } else if (frozen_ && rel <= deadline + decision_window && now - last_resend_ >= options_.report_interval) {
-        auto frame = encode_mesh_confirmation(*frozen_);
+        auto frame = encode_mesh_confirmation(*frozen_, seals_);
         if (!frame) return core::Result<void>::failure(frame.error());
         last_resend_ = now;
         if (auto sent = broadcast(static_cast<MeshSeats>(active_ & ~mesh_seat(self_)), frame.value()); !sent) return sent;
@@ -624,7 +832,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         finish(std::move(result));
         ++incident_;
         // The decider keeps resending the frozen confirmation until the pledge window closes (a late seat may still need it).
-        if (frozen_) tails_.push_back({*frozen_, base_ + round_offset_ + deadline + decision_window, now});
+        if (frozen_) tails_.push_back({*frozen_, base_ + round_offset_ + deadline + decision_window, now, seals_});
         phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); confirmed_ = false;
         break;
     }
@@ -678,7 +886,7 @@ void MeshIncident::settled() {
     if (phase_ != Phase::settling || !policy_) return;
     policy_->settled();
     if (const auto& taken = policy_->confirmation_taken(); taken && (taken->proposal.active & ~taken->survivors) != 0 && departed_.size() < max_match_seats)
-        departed_.push_back({*taken, static_cast<MeshSeats>(taken->proposal.active & ~taken->survivors), Time{0}});
+        departed_.push_back({*taken, static_cast<MeshSeats>(taken->proposal.active & ~taken->survivors), Time{0}, seals_});
     const auto survivors = policy_->decision() ? policy_->decision()->survivors : active_;
     ++incident_;
     phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); removed_ = 0; confirmed_ = false;

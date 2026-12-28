@@ -196,13 +196,21 @@ bool MapMode::State::write_report() const {
             for (const auto& piece : renderer->submission_evidence())
                 if (piece.pass == RenderPass::opaque) opaque.insert(piece.asset_id);
             std::map<std::string, std::size_t> prop_tints;
+            std::size_t translated_scenery{}, translated_receivers{};
             for (const auto& consumer : renderer->fog_consumers()) {
                 if (!opaque.contains(consumer.asset_id) || !consumer.attached || !consumer.surfaces
-                    || consumer.surfaces_with_fog_material != consumer.surfaces
-                    || consumer.fog_shader_code.find("eawr_land_fog_rgb") == std::string::npos) continue;
-                for (const auto& [key, value] : consumer.fog_parameters)
-                    if (key == "eawr_land_fog_rgb") ++prop_tints[value];
+                    || consumer.surfaces_with_fog_material != consumer.surfaces) continue;
+                const bool translated = renderer->translated_asset(consumer.asset_id);
+                if (translated && consumer.translated_shadow_receiver) ++translated_receivers;
+                if (!translated && consumer.fog_shader_code.find("eawr_land_fog_rgb") == std::string::npos) continue;
+                for (const auto& [key, value] : consumer.fog_parameters) {
+                    if (key != "eawr_land_fog_rgb") continue;
+                    ++prop_tints[value];
+                    if (translated) ++translated_scenery;
+                }
             }
+            if (renderer->shader_translation_enabled()) output << ",\"translated_opaque_prop_tints\":" << translated_scenery
+                << ",\"translated_opaque_shadow_receivers\":" << translated_receivers;
             output << ",\"opaque_prop_fog_tints\":{";
             bool first = true;
             for (const auto& [tint, count] : prop_tints) {
@@ -228,6 +236,7 @@ bool MapMode::State::write_report() const {
     gpu_memory_trace.write(output);
     if (hud) output << "  \"hud\": " << hud->report_json() << ",\n";
     output << "  \"perf_overlay\": " << perf_report_json() << ",\n";
+    output << "  \"debug_draw\": " << debug_draw_json() << ",\n";
     output << "  \"frame_diag\": " << FrameDiag::instance().report_json() << ",\n";
     output << "  \"diag_hub\": " << DiagHubHost::instance().report_json() << ",\n";
     output << "  \"net_perf\": " << net_perf_json() << ",\n";

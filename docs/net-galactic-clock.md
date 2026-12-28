@@ -26,9 +26,8 @@ an additional local speed reset. The single-player nested pause and fast-forward
 
 The HUD displays the driver's waiting peers after its stall threshold and clears that line on progress. It
 resolves peer and seat identities through lobby display data. Departures describe the configured faction fallback,
-which may be AI, passive control, or another co-op human; names never decide control. A two-player split is
-explained as separate campaigns and says that a two-player match cannot be rejoined; in a match of three or more the notice says a
-player who lost the connection can rejoin. Ended and desynchronized
+which may be AI, passive control, or another co-op human; names never decide control. The notice says that
+a player who lost the connection can rejoin; a guest who continued alone reads that the two games are separate campaigns now. Ended and desynchronized
 matches retain their reason. Notices pass pointer input through to the galaxy; clock controls occupy their own row.
 
 Clock action and refusal lines expire after five seconds on the presentation clock, including when the shared frontier

@@ -246,6 +246,7 @@ void test_workshop_manifest() {
 // --- discovery --------------------------------------------------------------------------------------------------
 
 fs::path workshop_content(const fs::path& library) { return library / "steamapps" / "workshop" / "content" / "32470"; }
+fs::path workshop_staging(const fs::path& library) { return library / "steamapps" / "workshop" / "downloads" / "32470"; }
 fs::path workshop_acf_path(const fs::path& library) { return library / "steamapps" / "workshop" / "appworkshop_32470.acf"; }
 
 void make_mod(const fs::path& root, bool data = true) {
@@ -263,7 +264,7 @@ void test_workshop_states() {
     make_mod(workshop_content(steam) / "1001");                    // installed, also in library 2
     make_mod(workshop_content(steam) / "1002");                    // needs-update (newer manifest)
     make_mod(workshop_content(steam) / "1003");                    // needs-update (newer time only)
-    make_mod(workshop_content(steam) / "1005");                    // folder only in WorkshopItemDetails: downloading
+    make_mod(workshop_content(steam) / "1005");                    // subscribed, not in the installed list, folder complete
     make_mod(workshop_content(steam) / "1006", false);             // folder Steam does not list
     fs::create_directories(workshop_content(steam) / "not-an-id"); // not a Workshop folder
     write_file(workshop_content(steam) / "1234", "a file, not a folder");
@@ -313,7 +314,8 @@ void test_workshop_states() {
     CHECK(listed_no_folder && listed_no_folder->state == ModState::downloading && listed_no_folder->has_warning(codes::downloading));
     CHECK(listed_no_folder && listed_no_folder->fingerprint.tree.empty() && !listed_no_folder->has_data);
     const ModRecord* subscribed_folder = find(catalog, "workshop:1005");
-    CHECK(subscribed_folder && subscribed_folder->state == ModState::downloading);
+    CHECK(subscribed_folder && subscribed_folder->state == ModState::installed
+          && subscribed_folder->has_warning(codes::installed_list_incomplete) && !subscribed_folder->has_warning(codes::folder_not_listed));
     const ModRecord* subscribed_only = find(catalog, "workshop:1007");
     CHECK(subscribed_only && subscribed_only->state == ModState::downloading);
 
@@ -352,6 +354,78 @@ void test_workshop_states() {
           && too_big.records[0].has_warning(codes::folder_not_listed));
     CHECK(moved.records.size() == 1 && moved.records[0].state == ModState::installed
           && same_location(path_from_utf8(moved.records[0].root), workshop_content(later) / "42"));
+}
+
+// Steam can lose its list of installed items while the subscriptions and the mods' files stay (#11176).
+void test_workshop_lost_installed_list() {
+    Scratch scratch;
+    const fs::path library = scratch.path() / "library";
+    const fs::path item = workshop_content(library) / "77";
+    make_mod(item);
+    make_mod(workshop_content(library) / "78");
+    DiscoveryInput input;
+    input.steam_libraries = {library};
+    auto record = [&](const std::string& id) {
+        const Catalog catalog = discover(input);
+        const ModRecord* found = find(catalog, "workshop:" + id);
+        CHECK(found != nullptr);
+        return found == nullptr ? ModRecord{} : *found;
+    };
+    const std::string subscribed = details_entry("77", "m77", "m77", 1000) + details_entry("78", "m78", "m78", 1000);
+    // NeedsDownload is app-wide and stays set after the loss, so it says nothing about one item's files.
+    for (const bool needs_download : {false, true}) {
+        write_file(workshop_acf_path(library), workshop_acf("", subscribed, needs_download, false));
+        for (const std::string id : {"77", "78"}) {
+            const ModRecord usable = record(id);
+            CHECK(usable.state == ModState::installed && usable.has_data);
+            CHECK(usable.has_warning(codes::installed_list_incomplete) && !usable.has_warning(codes::downloading));
+        }
+    }
+    // An unfinished download of one item: Steam's staging folder, or its resume file, names that item only. The snapshot
+    // follows each start and stop although the ACF and the content folder stay as they are.
+    const std::string idle = workshop_snapshot(input).revision;
+    CHECK(!idle.empty());
+    fs::create_directories(workshop_staging(library) / "77");
+    CHECK(workshop_snapshot(input).complete && workshop_snapshot(input).revision != idle);
+    CHECK(record("77").state == ModState::downloading && record("77").has_warning(codes::downloading));
+    CHECK(record("78").state == ModState::installed);
+    fs::remove_all(workshop_staging(library));
+    CHECK(workshop_snapshot(input).revision == idle);
+    fs::create_directories(workshop_staging(library) / "999");     // an item without a content folder
+    CHECK(workshop_snapshot(input).revision == idle);
+    fs::remove_all(workshop_staging(library));
+    const fs::path resume = workshop_staging(library).parent_path() / "state_32470_32470_77.patch";
+    write_file(resume, "synthetic");
+    CHECK(workshop_snapshot(input).complete && workshop_snapshot(input).revision != idle);
+    CHECK(record("77").state == ModState::downloading);
+    CHECK(record("78").state == ModState::installed);
+    fs::remove(resume);
+    CHECK(record("77").state == ModState::installed);
+    // A leftover folder without game data is not a finished mod: no Data folder, an empty one, or only empty folders in it.
+    fs::remove_all(item);
+    make_mod(item, false);
+    CHECK(record("77").state == ModState::downloading);
+    fs::create_directories(item / "Data");
+    CHECK(record("77").state == ModState::downloading);
+    fs::create_directories(item / "Data" / "XML");
+    CHECK(record("77").state == ModState::downloading);
+    write_file(item / "Data" / "XML" / "GameObjectFiles.xml", "<synthetic/>");
+    CHECK(record("77").state == ModState::installed);
+    fs::remove(item / "Data" / "XML" / "GameObjectFiles.xml");
+
+    // The game was moved: the old library keeps a leftover, the new one has the finished copy.
+    const fs::path moved = scratch.path() / "moved";
+    make_mod(workshop_content(moved) / "77");
+    write_file(workshop_acf_path(moved), workshop_acf(installed_entry("77", "m77", 1000), details_entry("77", "m77", "m77", 1000)));
+    input.steam_libraries = {library, moved};
+    const ModRecord finished = record("77");
+    CHECK(finished.state == ModState::installed && same_location(path_from_utf8(finished.root), workshop_content(moved) / "77"));
+    CHECK(!finished.has_warning(codes::duplicate_workshop_item));
+    // Both copies are complete: the one Steam lists as installed is used, and the other is named.
+    make_mod(item);
+    const ModRecord listed = record("77");
+    CHECK(listed.state == ModState::installed && same_location(path_from_utf8(listed.root), workshop_content(moved) / "77"));
+    CHECK(listed.has_warning(codes::duplicate_workshop_item) && !listed.has_warning(codes::installed_list_incomplete));
 }
 
 void test_workshop_transitions_and_snapshot() {
@@ -395,6 +469,7 @@ void test_workshop_transitions_and_snapshot() {
     // Time-only updates and an item not yet installed are also service-owned states.
     write_acf(installed_entry("77", "new", 500), details_entry("77", "new", "", 0), false, true);
     CHECK(state() == ModState::needs_update);
+    fs::create_directories(workshop_staging(library) / "77");
     write_acf("", details_entry("77", "new", "", 0), true, true);
     CHECK(state() == ModState::downloading);
     baseline = workshop_snapshot(input);
@@ -502,6 +577,22 @@ void test_manual_folders() {
 }
 
 // --- fingerprints -----------------------------------------------------------------------------------------------
+
+// Viewer load notes index these layers by chain position, so every folder of the chain keeps its place (legacy #7074).
+void test_chain_profile_layers() {
+    Scratch scratch;
+    const fs::path first = scratch.path() / "First", third = scratch.path() / "Third";
+    make_mod(first);
+    const auto layers = chain_profile_layers({first, {}, third, {}});
+    CHECK(layers.size() == 4);
+    if (layers.size() != 4) return;
+    CHECK(layers[0].key == manual_key(first) && steam::path_from_utf8(layers[0].root) == first);
+    CHECK(layers[1].key == "unknown:empty-chain-segment-mod-parent-1" && layers[1].root.empty());
+    CHECK(layers[2].key == manual_key(third)); // a folder that does not exist keeps its place too
+    CHECK(layers[3].key == "unknown:empty-chain-segment-mod-parent-3");
+    CHECK(chain_profile_layers({{}})[0].key == "unknown:empty-chain-segment-mod");
+    CHECK(chain_profile_layers({}).empty());
+}
 
 void test_fingerprints() {
     Scratch scratch;
@@ -695,9 +786,11 @@ int main() {
     test_library_folders();
     test_workshop_manifest();
     test_workshop_states();
+    test_workshop_lost_installed_list();
     test_workshop_transitions_and_snapshot();
     test_mods_folder();
     test_manual_folders();
+    test_chain_profile_layers();
     test_fingerprints();
     test_catalog_json();
     test_read_only();

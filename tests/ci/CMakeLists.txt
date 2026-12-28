@@ -10,6 +10,7 @@ if(MSVC)
         "${CMAKE_CURRENT_SOURCE_DIR}/check_windows_symbol_scope.py" ${symbol_checks})
 endif()
 add_test(NAME ci_python_helpers COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_python_helpers.py")
+add_test(NAME ci_tool_facades COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_tool_facades.py")
 
 # Public documentation describes work; tracker numbers are explicit legacy references.
 add_test(NAME ci_doc_refs COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/publish_scan/doc_refs.py"
@@ -57,6 +58,7 @@ add_test(
     NAME ci_msvc_guard
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_msvc_guard.py"
 )
+set_property(TEST ci_msvc_guard APPEND PROPERTY LABELS needs-compiler)
 
 # #527: the shared evidence-read retry guard, and that every tools/compare_*.py comparator uses it.
 add_test(
@@ -82,6 +84,10 @@ add_test(
 # The asset-name guard: new hand-rolled texture/model name resolution fails, the allowlist only shrinks.
 
 
+# ML-02: every viewer mode mounts a mod's whole folder chain, never one hand-made mod layer.
+add_test(NAME ci_mod_root_chain
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_mod_root_chain.py")
+
 # The degradation gate (tools/ci/degradation_gate.py): a count that rises or a new class fails, one that falls is an
 # improvement, --update is deterministic, malformed input is refused.
 
@@ -97,13 +103,19 @@ add_test(
 # The release packager (tools/release, docs/releasing.md) on a stand-in build tree.
 
 
+# About 1,030 s on a full Windows run (config/test-durations.json); it once sat idle for two hours (#9457). CTest's own limit of
+# 1500 s (include(CTest)) leaves a slow host little room.
+
 
 
 add_test(
     NAME ci_release_builds
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_release_builds.py"
 )
-
+add_test(
+    NAME ci_upload_release
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_upload_release.py"
+)
 add_test(
     NAME ci_linux_appimage_recovery
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_linux_appimage_recovery.py"
@@ -111,6 +123,10 @@ add_test(
 add_test(
     NAME ci_macos_app
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_macos_app.py"
+)
+add_test(
+    NAME ci_publish_kit
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_publish_kit.py"
 )
 add_test(
     NAME ci_release_version
@@ -124,6 +140,7 @@ eawr_add_python_contract(python_performance_melee_staging tests.performance.test
 eawr_add_python_contract(python_presentation_renderer_menu_mod_layouts tests.presentation.renderer.test_menu_mod_layouts)
 
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_fleet_stack_popup_runtime tests.presentation.renderer.test_viewer_galactic_fleet_stack_popup_runtime)
+eawr_add_python_contract(python_presentation_renderer_viewer_galactic_unknown_units_runtime tests.presentation.renderer.test_viewer_galactic_unknown_units_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_transit_fleet_card_runtime tests.presentation.renderer.test_viewer_galactic_transit_fleet_card_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_planet_tooltips_runtime tests.presentation.renderer.test_viewer_galactic_planet_tooltips_runtime)
 
@@ -141,6 +158,8 @@ eawr_add_python_contract(python_performance_hull_drill tests.performance.test_hu
 eawr_add_python_contract(python_performance_load_frame_watchdog tests.performance.test_load_frame_watchdog)
 eawr_add_python_contract(python_performance_gc_quality tests.performance.test_gc_quality)
 eawr_add_python_contract(python_performance_perf_capture_summary tests.performance.test_perf_capture_summary)
+
+
 
 
 
@@ -167,6 +186,7 @@ add_test(NAME ci_kit_engine COMMAND "${Python3_EXECUTABLE}"
          "${CMAKE_CURRENT_SOURCE_DIR}/test_kit_engine.py")
 add_test(NAME ci_engine_signature_pins COMMAND "${Python3_EXECUTABLE}"
          "${CMAKE_CURRENT_SOURCE_DIR}/test_engine_signature_pins.py")
+
 
 
 

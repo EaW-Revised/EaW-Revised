@@ -327,15 +327,25 @@ void test_timers() {
     const auto shield = defend();
     tactical::AbilitySlot early;
     static_cast<void>(tactical::activate_ability(shield, early, open_gate, 1000));
-    static_cast<void>(tactical::deactivate_ability(shield, early, 1150));
+    static_cast<void>(tactical::deactivate_ability(shield, early, 1150, tactical::AbilityEndCause::switched_off));
     expect(early.ready_tick == 1150 + 600, "150 of 450 frames: a third of 1800 (600 frames)");
     tactical::AbilitySlot odd;
     static_cast<void>(tactical::activate_ability(shield, odd, open_gate, 0));
-    static_cast<void>(tactical::deactivate_ability(shield, odd, 1));
+    static_cast<void>(tactical::deactivate_ability(shield, odd, 1, tactical::AbilityEndCause::switched_off));
     expect(odd.ready_tick == 1 + 4, "1 of 450 frames: 1800 / 450 = 4 frames");
+    // AB-51: the timer and each explicit end leave their cause and tick; a refused switch-off leaves the last one.
+    expect(state.slots[0].ended.cause == tactical::AbilityEndCause::expired && state.slots[0].ended.tick == 700,
+        "AB-51: the timer's end reads expired at tick 700");
+    expect(odd.ended.cause == tactical::AbilityEndCause::switched_off && odd.ended.tick == 1,
+        "AB-51: an early end keeps the caller's cause");
+    static_cast<void>(tactical::deactivate_ability(shield, odd, 9, tactical::AbilityEndCause::stunned));
+    expect(odd.ended.cause == tactical::AbilityEndCause::switched_off && odd.ended.tick == 1,
+        "AB-51: switching off an ability that is off records nothing");
+    for (std::uint8_t cause = 0; cause <= static_cast<std::uint8_t>(tactical::AbilityEndCause::unavailable); ++cause)
+        expect(tactical::to_string(static_cast<tactical::AbilityEndCause>(cause)) != "unknown", "AB-51: every cause has a name");
     tactical::AbilitySlot instant;
     static_cast<void>(tactical::activate_ability(shield, instant, open_gate, 50));
-    static_cast<void>(tactical::deactivate_ability(shield, instant, 50));
+    static_cast<void>(tactical::deactivate_ability(shield, instant, 50, tactical::AbilityEndCause::switched_off));
     expect(instant.ready_tick == 50, "ended in its first frame: no recharge");
 
     // SPOILER_LOCK has no time limit and no recharge: a free toggle (the owner's S-foil note).
@@ -344,7 +354,7 @@ void test_timers() {
     for (std::uint64_t tick = 10; tick < 20; tick += 2) {
         expect(tactical::activate_ability(foils, lock, open_gate, tick).changed && lock.expires_tick == 0,
             "the S-foils lock at once");
-        expect(tactical::deactivate_ability(foils, lock, tick + 1).changed && lock.ready_tick <= tick + 1,
+        expect(tactical::deactivate_ability(foils, lock, tick + 1, tactical::AbilityEndCause::switched_off).changed && lock.ready_tick <= tick + 1,
             "and open again at once");
     }
 
@@ -832,7 +842,7 @@ void test_turbo_session() {
     std::vector<std::string> large_speed_hashes;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         auto limits = motion();
-        // The authored maximum speed must sit at or above the motion table's 1/16 floor, which
+        // The authored maximum speed must sit at or above the motion table's 1/128 floor, which
         // the session would otherwise raise before the ability scales it.
         limits.profiles.front().max_speed = decimal("0.0625");
         limits.profiles.front().acceleration = limits.profiles.front().deceleration = decimal("0.0125");
@@ -992,7 +1002,7 @@ void test_expiry_snapshot_keeps_timed_duration() {
             const auto& status = instance->abilities.front();
             if (completed <= 3) {
                 expect(status.active && status.total_frames == 3 && status.remaining_frames == 3 - completed,
-                    "AB-05: every active snapshot retains its duration, including zero remaining");
+                    "CBA-05: every active snapshot retains its duration, including zero remaining");
             } else {
                 expect(!status.active && status.total_frames == 7 && status.remaining_frames == 6,
                     "the next snapshot publishes the recharge countdown");
@@ -1001,6 +1011,133 @@ void test_expiry_snapshot_keeps_timed_duration() {
         if (baseline.empty()) baseline = hashes;
         else expect(hashes == baseline, "the expiry boundary hashes agree for 1/2/4/8 workers");
     }
+}
+
+
+// AB-51: each way an ability goes off leaves its cause and tick in the published status, and in nothing that is hashed.
+void test_end_causes() {
+    using Cause = tactical::AbilityEndCause;
+    using Kind = tactical::AbilityKind;
+    const auto use = [](const std::uint64_t tick, const std::uint64_t sequence, const eawr::sim::EntityId unit, const Kind kind,
+                         const tactical::AbilityAction action) {
+        return command(tick, 1, sequence, unit, tactical::AbilityPayload{kind, action});
+    };
+    // DEFEND without its object script, so nothing switches it on again; the corvette has one destroyable engine.
+    auto table = abilities({1});
+    table.profiles[1].defend_script = false;
+    auto health = durability();
+    tactical::HardpointProfile engine;
+    engine.role = tactical::HardpointRole::engine;
+    engine.destroyable = true;
+    engine.max_health = units(100);
+    health.profiles[0].hardpoints = {engine};
+
+    struct Case {
+        std::string_view name;
+        std::vector<tactical::PlayerCommand> commands;
+        eawr::sim::EntityId unit;
+        std::uint64_t ticks;
+        Cause cause;
+        std::uint64_t ended;
+    };
+    const auto on = tactical::AbilityAction::activate;
+    const std::vector<Case> cases{
+        {"still on", {use(5, 0, 2, Kind::defend, on)}, 2, 40, Cause::none, 0},
+        {"timer", {use(5, 0, 2, Kind::defend, on)}, 2, 460, Cause::expired, 455},
+        {"empty shield", {use(5, 0, 2, Kind::defend, on), command(20, 2, 0, 2, tactical::DamagePayload{units(700)})}, 2, 40,
+            Cause::shield_depleted, 20},
+        {"second click", {use(5, 0, 2, Kind::defend, on), use(30, 1, 2, Kind::defend, tactical::AbilityAction::deactivate)}, 2, 40,
+            Cause::switched_off, 30},
+        // Enough for the shield and the engine. The command stage follows the ability phase, so the next tick sees the loss.
+        {"lost engine", {use(5, 0, 1, Kind::turbo, on), command(20, 2, 0, 1, tactical::DamagePayload{units(900), 0})}, 1, 40,
+            Cause::engines_lost, 21},
+    };
+    for (const auto& entry : cases) {
+        std::vector<std::string> baseline;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const std::string label = "AB-51: " + std::string(entry.name) + ", " + std::to_string(workers) + " worker(s)";
+            auto created = tactical::TacticalSession::create(setup(), {}, health, motion(), std::nullopt, {}, {}, table);
+            expect(static_cast<bool>(created), label + ": the session is created");
+            if (!created) continue;
+            auto session = std::move(created).value();
+            for (const auto& order : entry.commands) expect(static_cast<bool>(session.submit(order)), label + ": a command submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            for (std::uint64_t tick = 0; tick < entry.ticks; ++tick) {
+                const auto stepped = session.step(executor);
+                expect(static_cast<bool>(stepped), label + ": a step succeeds");
+                if (!stepped) break;
+                hashes.push_back(stepped.value().state_sha256);
+            }
+            const auto snapshot = session.snapshot();
+            const auto instance = std::find_if(snapshot->instances().begin(), snapshot->instances().end(),
+                [&](const auto& value) { return value.entity_id == entry.unit; });
+            expect(instance != snapshot->instances().end() && instance->abilities.size() == 1, label + ": the status is published");
+            if (instance == snapshot->instances().end() || instance->abilities.size() != 1) continue;
+            const auto& status = instance->abilities.front();
+            expect(status.active == (entry.cause == Cause::none), label + ": it is off once it ended");
+            expect(status.ended.cause == entry.cause && status.ended.tick == entry.ended,
+                label + ": reads " + std::string(tactical::to_string(status.ended.cause)) + " at tick " + std::to_string(status.ended.tick));
+            if (baseline.empty()) baseline = hashes;
+            else expect(hashes == baseline, label + ": hashes match one worker");
+        }
+    }
+    // A diagnostic never makes two states differ.
+    tactical::AbilitySlot plain, marked;
+    marked.ended = {Cause::stunned, 12};
+    expect(plain == marked, "AB-51: the cause takes no part in state equality");
+}
+
+// WAB-34: a time limit that runs out and a recharge that ends signal the unit's plan; an early switch-off signals only its
+// recharge's end, and one in the ability's first frame, which recharges 0 frames, signals nothing.
+void test_plan_signals() {
+    using Signals = std::vector<std::pair<std::uint64_t, tactical::EventKind>>;
+    const auto on = tactical::AbilityAction::activate;
+    const auto off = tactical::AbilityAction::deactivate;
+    const auto play = [](const std::vector<std::pair<std::uint64_t, tactical::AbilityAction>>& switches, const std::size_t workers) {
+        std::pair<Signals, std::vector<std::string>> result;
+        auto table = abilities({1});
+        table.profiles.front().abilities.front().expiration_frames = 4;
+        table.profiles.front().abilities.front().recharge_frames = 8;
+        auto created = tactical::TacticalSession::create(
+            setup(), {}, durability(), motion(), std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(created), "WAB-34: the signal session is created");
+        if (!created) return result;
+        auto session = std::move(created).value();
+        std::uint32_t sequence = 0;
+        for (const auto& [tick, action] : switches) {
+            expect(static_cast<bool>(session.submit(command(tick, 1, sequence++, 1,
+                tactical::AbilityPayload{tactical::AbilityKind::turbo, action}))), "WAB-34: the switch is accepted");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (int tick = 0; tick < 40; ++tick) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "WAB-34: the signal step succeeds");
+            if (!stepped) break;
+            result.second.push_back(stepped.value().snapshot->sha256());
+            for (const auto& event : stepped.value().snapshot->events()) {
+                if (event.kind != tactical::EventKind::ability_ready && event.kind != tactical::EventKind::ability_finished) continue;
+                expect(event.unit == 1 && event.player == 1
+                    && event.sequence == static_cast<std::uint64_t>(tactical::AbilityKind::turbo),
+                    "WAB-34: the signal names the unit, its owner and the ability");
+                result.first.emplace_back(event.tick, event.kind);
+            }
+        }
+        return result;
+    };
+    const auto finished = tactical::EventKind::ability_finished;
+    const auto ready = tactical::EventKind::ability_ready;
+    // The second switch-on is the one a plan makes on the ready signal of tick 14.
+    const std::vector<std::pair<std::uint64_t, tactical::AbilityAction>> twice{{2, on}, {15, on}};
+    const auto timed = play(twice, 1);
+    expect(timed.first == Signals{{6, finished}, {14, ready}, {19, finished}, {27, ready}},
+        "WAB-34: finished when the time runs out, ready when the recharge ends, and again after the next use");
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        expect(play(twice, workers) == timed, "WAB-34: the signals and snapshots agree with " + std::to_string(workers) + " workers");
+    }
+    expect(play({{2, on}, {4, off}}, 1).first == Signals{{8, ready}},
+        "WAB-34: an early switch-off sends no finished signal, and ready after its share of the recharge");
+    expect(play({{2, on}, {2, off}}, 1).first.empty(), "WAB-34: a switch-off in the first frame signals nothing");
 }
 
 
@@ -1043,6 +1180,134 @@ void test_defend_stand_in() {
         expect(run(hit, {}, workers, 560).hashes == ai.hashes, "DEFEND hashes with " + std::to_string(workers) + " workers");
         expect(run(hit, {1}, workers, 560).hashes == human_default.hashes,
             "human default autofire hashes with " + std::to_string(workers) + " workers");
+    }
+}
+
+
+// Legacy #809: the ends an ability meets inside a session. `types` are the frigate's (DEFEND, no script)
+// and the corvette's (TURBO or SPOILER_LOCK) with an engine; the commands run on one worker count.
+struct EarlyEnd {
+    std::vector<std::string> hashes;
+    std::vector<tactical::AbilityState> states; // the watched unit's, index i after the step that ran tick i
+    std::vector<Fixed> cruise;                  // the speed its plan cruises at, zero without a path
+};
+
+[[nodiscard]] EarlyEnd run_early_end(const std::vector<tactical::PlayerCommand>& commands, const tactical::AbilityTable& table,
+    const eawr::sim::EntityId watched, const std::size_t workers, const std::uint64_t ticks) {
+    EarlyEnd result;
+    auto health = durability();
+    auto& corvette = health.profiles.front();
+    corvette.max_speed = motion().profiles.front().max_speed;
+    tactical::HardpointProfile engine;
+    engine.role = tactical::HardpointRole::engine;
+    engine.destroyable = true;
+    engine.max_health = units(100);
+    corvette.hardpoints = {engine};
+    corvette.max_shields = Fixed{}; // so that the damage reaches the engine
+    corvette.shield_refresh = Fixed{};
+    auto created = tactical::TacticalSession::create(setup(), {}, health, motion(), std::nullopt, {}, {}, table);
+    expect(static_cast<bool>(created), "WAB-60/62: the early-end session is created");
+    if (!created) return result;
+    auto session = std::move(created).value();
+    for (const auto& entry : commands) expect(static_cast<bool>(session.submit(entry)), "WAB-60/62: a command is accepted");
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+        const auto stepped = session.step(executor);
+        expect(static_cast<bool>(stepped), "WAB-60/62: an early-end step succeeds");
+        if (!stepped) break;
+        result.hashes.push_back(stepped.value().state_sha256);
+        const auto state = session.ability_state(watched);
+        expect(state.has_value(), "WAB-60/62: the watched unit keeps its abilities");
+        if (!state) break;
+        result.states.push_back(*state);
+        // The node before the last is where the plan starts to brake.
+        const auto plan = session.motion_state(watched);
+        const bool moving = plan && plan->kind == tactical::MotionKind::path && plan->nodes.size() >= 2;
+        result.cruise.push_back(moving ? plan->nodes[plan->nodes.size() - 2].speed : Fixed{});
+    }
+    return result;
+}
+
+[[nodiscard]] bool early_end_ran(const EarlyEnd& run, const std::uint64_t ticks) {
+    expect(run.states.size() == ticks, "WAB-60/62: every tick ran");
+    return run.states.size() == ticks;
+}
+
+// WAB-60 (AB-17): a hit that takes the shield to 0 ends DEFEND in that tick, early, so it recharges for the
+// share it ran (AB-12); the speed plan follows a tick later (AB-U5). A shield left above 0 keeps it.
+void test_defend_ends_without_shield() {
+    constexpr std::uint64_t ticks = 560;
+    const auto commands = [](const std::int64_t damage) {
+        return std::vector<tactical::PlayerCommand>{
+            command(20, 1, 0, 2, tactical::MovePayload{at(3000, 2000)}),
+            command(100, 1, 1, 2, tactical::AbilityPayload{tactical::AbilityKind::defend, tactical::AbilityAction::activate}),
+            command(150, 2, 0, 2, tactical::DamagePayload{units(damage)})};
+    };
+    auto table = abilities({1});
+    table.profiles.back().defend_script = false; // the stand-in would switch it on again (AB-41)
+    const auto emptied = run_early_end(commands(700), table, 2, 1, ticks);
+    if (early_end_ran(emptied, ticks)) {
+        expect(emptied.states[149].slots[0].active, "WAB-60: DEFEND runs until the hit");
+        const auto& slot = emptied.states[150].slots[0];
+        expect(!slot.active, "WAB-60: the hit that empties the shield ends DEFEND in its own tick");
+        // round(50 / 450 x 1800) = 200 frames.
+        expect(slot.ready_tick == 150 + 200, "WAB-60, AB-12: it recharges for the 50 of 450 frames it ran, ready at "
+            + std::to_string(slot.ready_tick));
+        const auto slowed = math::multiply(decimal("2.64"), decimal("0.8")).value();
+        expect(emptied.states[150].replan_due && emptied.cruise[150] == slowed,
+            "AB-U5: the tick of the end still flies the slowed plan");
+        expect(!emptied.states[151].replan_due && emptied.cruise[151] == decimal("2.64"),
+            "AB-U5: the next tick plans at full speed again");
+    }
+    const auto held = run_early_end(commands(699), table, 2, 1, ticks);
+    if (early_end_ran(held, ticks)) {
+        expect(held.states[150].slots[0].active && held.states[549].slots[0].active && !held.states[550].slots[0].active,
+            "WAB-60: a shield left above 0 keeps DEFEND to its 450 frames");
+    }
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        expect(run_early_end(commands(700), table, 2, workers, ticks).hashes == emptied.hashes,
+            "WAB-60: the emptied shield hashes alike on " + std::to_string(workers) + " workers");
+    }
+}
+
+// WAB-62, WCC-61 (AB-16, HD-11): losing the last engine ends a running TURBO or SPOILER_LOCK at the next
+// ability service, which runs before a tick's damage and so a tick after the loss. TURBO recharges for its share; SPOILER_LOCK, without a limit, never recharges.
+void test_engine_loss_ends_speed_modes() {
+    constexpr std::uint64_t ticks = 200;
+    for (const bool spoiler : {false, true}) {
+        const auto kind = spoiler ? tactical::AbilityKind::spoiler_lock : tactical::AbilityKind::turbo;
+        auto table = abilities({1});
+        if (spoiler) {
+            auto& ability = table.profiles.front().abilities.front();
+            ability = tactical::AbilityProfile{};
+            ability.kind = tactical::AbilityKind::spoiler_lock;
+            ability.modifiers.speed = decimal("1.5");
+        }
+        const auto commands = [&](const std::int64_t damage) {
+            return std::vector<tactical::PlayerCommand>{
+                command(20, 1, 0, 1, tactical::MovePayload{at(3000, -1500)}),
+                command(100, 1, 1, 1, tactical::AbilityPayload{kind, tactical::AbilityAction::activate}),
+                command(150, 2, 0, 1, tactical::DamagePayload{units(damage), 0})};
+        };
+        const auto lost = run_early_end(commands(100), table, 1, 1, ticks);
+        if (early_end_ran(lost, ticks)) {
+            const auto& slot = lost.states[151].slots[0];
+            expect(lost.states[150].slots[0].active && !slot.active,
+                "WAB-62: the last engine's loss ends the mode at the next ability service");
+            // TURBO: 51 / 600 x 1500 = 127.5 frames, rounded half up.
+            if (!spoiler) expect(slot.ready_tick == 151 + 128, "WAB-62, AB-12: TURBO recharges for the 51 of 600 frames it ran, ready at "
+                + std::to_string(slot.ready_tick));
+            expect(lost.cruise[151] < lost.cruise[150], "WAB-62: the move is planned again without the mode's speed");
+            expect(!lost.states[199].slots[0].active, "WAB-62: the mode stays off without engines");
+        }
+        const auto standing = run_early_end(commands(99), table, 1, 1, ticks);
+        if (early_end_ran(standing, ticks)) {
+            expect(standing.states[199].slots[0].active, "WAB-62: a damaged engine that stands keeps the mode");
+        }
+        for (const std::size_t workers : {2U, 4U, 8U}) {
+            expect(run_early_end(commands(100), table, 1, workers, ticks).hashes == lost.hashes,
+                "WAB-62: the engine loss hashes alike on " + std::to_string(workers) + " workers");
+        }
     }
 }
 
@@ -1241,6 +1506,66 @@ void test_created_squadron_autofire() {
 }
 
 
+void test_player_autofire_preference() {
+    // AB-45: two human players with different settings. The content arms both; player 2's setup flag turns it off for
+    // its own units only, and the recorded setup carries the flag into the replay.
+    auto battle = setup();
+    battle.players[1].flags |= tactical::player_flag_manual_abilities;
+    battle.units.push_back({4, frigate_type, 2, at(0, -2000), math::identity_quat(), {}});
+    const auto table = abilities({1, 2});
+    auto created = tactical::TacticalSession::create(battle, {}, durability(), motion(), std::nullopt, {}, {}, table);
+    expect(static_cast<bool>(created), "AB-45: a setup with the manual-abilities flag is accepted");
+    if (!created) return;
+    auto session = std::move(created).value();
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    std::vector<std::string> hashes;
+    for (std::size_t tick = 0; tick < 30; ++tick) hashes.push_back(session.step(executor).value().state_sha256);
+    const auto armed = session.ability_state(2);
+    const auto manual = session.ability_state(4);
+    expect(armed && armed->slots[0].autofire, "AB-45: the player who keeps the default starts armed");
+    expect(manual && !manual->slots[0].autofire, "AB-45: the player who turned it off starts on manual");
+    // The right-click toggle works from both starting states, and a saved state keeps what it set.
+    const auto toggle = [&](const tactical::PlayerId player, const eawr::sim::EntityId unit, const tactical::AbilityAction action) {
+        expect(static_cast<bool>(session.submit(command(session.completed_tick(), player, 0, unit,
+            tactical::AbilityPayload{tactical::AbilityKind::defend, action}))), "AB-40: the toggle is accepted");
+    };
+    toggle(1, 2, tactical::AbilityAction::autofire_off);
+    toggle(2, 4, tactical::AbilityAction::autofire_on);
+    hashes.push_back(session.step(executor).value().state_sha256);
+    const auto flipped = [](const tactical::TacticalSession& value) {
+        const auto first = value.ability_state(2), second = value.ability_state(4);
+        return first && !first->slots[0].autofire && second && second->slots[0].autofire;
+    };
+    expect(flipped(session), "AB-40: the toggle switches an armed unit off and a manual unit on");
+    // A save loads into a fresh session built from the sealed record, never into the running one.
+    const auto saved = session.save_checkpoint_state();
+    auto loaded = tactical::TacticalSession::from_replay(session.record(), {}, durability(), motion(), std::nullopt, {}, {}, table);
+    expect(saved && loaded && loaded.value().load_checkpoint_state(saved.value()) && flipped(loaded.value()),
+        "AB-45: save and load keep each unit's autofire");
+    toggle(1, 2, tactical::AbilityAction::autofire_on);
+    toggle(2, 4, tactical::AbilityAction::autofire_off);
+    for (std::size_t tick = 0; tick < 5; ++tick) hashes.push_back(session.step(executor).value().state_sha256);
+    const auto replay = session.record();
+    const auto bytes = tactical::write_replay(replay);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value())
+        : eawr::core::Result<tactical::TacticalReplay>::failure(bytes.error());
+    expect(parsed && parsed.value().setup.players == battle.players, "AB-45: the replay keeps each player's preference");
+    if (!parsed) return;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto again = tactical::TacticalSession::from_replay(parsed.value(), {}, durability(), motion(), std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(again), "AB-45: the replay session is created");
+        if (!again) return;
+        const eawr::platform::ThreadWorkerAdapter playback(workers);
+        std::vector<std::string> repeated;
+        while (again.value().completed_tick() < replay.final_tick_count)
+            repeated.push_back(again.value().step(playback).value().state_sha256);
+        const auto state = again.value().ability_state(4);
+        expect(repeated == hashes && state && !state->slots[0].autofire,
+            "AB-45: the replay repeats the preference with " + std::to_string(workers) + " workers");
+    }
+}
+
+
 void test_hunt_destinations() {
     const std::optional<std::array<Fixed, 4>> area = std::array{units(-2000), units(-2000), units(2000), units(2000)};
     const std::vector<tactical::HuntEnemy> enemies = {{at(600, 700, 20), true, false}, {at(-700, -800, 30), false, true}};
@@ -1313,6 +1638,8 @@ void test_hunt_ship_order() {
                 const auto state = session.ability_state(1);
                 expect(state && !state->slots[0].active && state->slots[0].ready_tick == 0,
                     "WAB-51: attack cancels a lone hunter without recharge");
+                expect(state && state->slots[0].ended.cause == tactical::AbilityEndCause::new_order && state->slots[0].ended.tick == 32,
+                    "AB-51: the attack order is the reason");
             }
             if (tick == 33) {
                 const auto events = stepped.value().snapshot->events();
@@ -1818,7 +2145,8 @@ void test_stealth_duration_modifiers() {
         std::vector<std::string> reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             auto abilities = stealth_abilities(90);
-            abilities.profiles[0].abilities[0].expiration_seconds = seconds(3);
+            // Scenario 0's seconds are one Q24 step short: the slot's 90 frames still time the plain cloak (TC-05).
+            abilities.profiles[0].abilities[0].expiration_seconds = scenario == 0 ? Fixed::from_raw(3 * Fixed::scale - 1) : seconds(3);
             constexpr tactical::TypeId station = 98;
             auto initial = setup();
             initial.units = {{1, frigate_type, 1, at(0, 0), math::identity_quat(), {}},

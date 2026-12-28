@@ -189,6 +189,23 @@ core::Result<std::shared_ptr<GnsRoomEndpoint>> InProcessGnsRoom::attach(PeerInde
     room->turn[slot] = std::move(turn); ++room->generation[slot]; ++room->roster.revision;
     return core::Result<std::shared_ptr<GnsRoomEndpoint>>::success(std::make_shared<Endpoint>(std::move(room), slot));
 }
+core::Result<std::shared_ptr<GnsRoomEndpoint>> InProcessGnsRoom::hand_over(PeerIndex slot, std::string identity) {
+    using Result = core::Result<std::shared_ptr<GnsRoomEndpoint>>;
+    auto room = impl_->room;
+    std::lock_guard guard(room->mutex);
+    if (!room->healthy() || room->roster.state != GnsRoomState::locked)
+        return Result::failure(room_error("EAWR-NET-1760", "Only a locked room hands a seat over."));
+    if (slot == 0 || slot >= room->roster.capacity || !identity_valid(identity) || room->banned.contains(identity)
+        || room->roster.slots[slot].state == GnsRoomSlotState::attached || room->roster.slots[slot].state == GnsRoomSlotState::reserved)
+        return Result::failure(room_error("EAWR-NET-1761", "Room seat cannot be handed over."));
+    for (PeerIndex p = 0; p < room->roster.capacity; ++p)
+        if (room->roster.slots[p].identity == identity)
+            return Result::failure(room_error("EAWR-NET-1761", "Room identity is duplicated."));
+    room->clear(slot, GnsRoomSlotState::vacant);
+    room->roster.slots[slot] = {GnsRoomSlotState::attached, std::move(identity)};
+    ++room->roster.revision;
+    return Result::success(std::make_shared<Endpoint>(std::move(room), slot));
+}
 core::Result<void> InProcessGnsRoom::disconnect(PeerIndex slot) {
     auto room = impl_->room;
     std::lock_guard guard(room->mutex);

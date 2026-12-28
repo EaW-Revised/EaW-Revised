@@ -401,7 +401,8 @@ Bytes encode_result(const campaign::BattleResult& result) {
         out.u32(static_cast<std::uint32_t>(row.transports.size()));
         for (const auto id : row.transports) out.u64(id);
     }
-    out.u8(result.bounty ? 1 : 0); if (result.bounty) out.u64(static_cast<std::uint64_t>(result.bounty->raw()));
+    out.u32(static_cast<std::uint32_t>(result.bounties.size()));
+    for (const auto& row : result.bounties) { out.u32(row.player); out.u64(static_cast<std::uint64_t>(row.credits.raw())); }
     out.u64(result.tactical_frames); blob(out, result.reserved_health); return std::move(out.bytes());
 }
 core::Result<campaign::BattleResult> decode_result(std::span<const std::uint8_t> bytes, std::string_view path) {
@@ -448,7 +449,13 @@ core::Result<campaign::BattleResult> decode_result(std::span<const std::uint8_t>
         for (auto j = count(gc::galactic_max_objects, 8); j > 0; --j) row.transports.push_back(in.u64());
         result.invasion_offers.push_back(std::move(row));
     }
-    if (flag()) result.bounty = sim::math::Fixed::from_raw(std::bit_cast<std::int64_t>(in.u64()));
+    const auto bounties = count(gc::galactic_max_players, 12);
+    for (std::uint32_t i = 0; i < bounties; ++i) {
+        const auto player = in.u32(); const auto raw = std::bit_cast<std::int64_t>(in.u64());
+        if (!result.bounties.empty() && result.bounties.back().player >= player)
+            return fail<Result>("section tactical return: salvage rows out of order", path);
+        result.bounties.push_back({player, sim::math::Fixed::from_raw(raw)});
+    }
     result.tactical_frames = in.u64(); const auto health = blob(in); result.reserved_health.assign(health.begin(), health.end());
     if (in.failed() || in.remaining() != 0) return fail<Result>("section tactical return: malformed result", path);
     const auto canonical = encode_result(result);
@@ -468,7 +475,7 @@ std::array<Bytes, gc::state_section_count> galaxy_sections(const campaign::GameS
     }
     return sections;
 }
-// The checkpoint's offer pool: the one copy of the production offer tables that the session recording and the owner
+// The checkpoint's offer pool: the one copy of the production offer tables and the income offer basis that the session recording and the owner
 // barrier reference by index.
 core::Result<gc::OfferPool> read_offer_pool(const Checkpoint& saved, std::string_view path) {
     const auto* section = saved.find(SectionId::offer_pool);
@@ -568,7 +575,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     auto recorded = session.checkpoint_recording();
     if (!recorded) return core::Result<Checkpoint>::failure(recorded.error());
     clock.lap(&GameCaptureTimings::recording_us);
-    // The session section stores the recording in its pooled form: the production offer tables go to `pool`, written as
+    // The session section stores the recording in its pooled form: the production offer tables and the income offer basis go to `pool`, written as
     // the offer-pool section once the production state and the owner barrier have added theirs.
     gc::OfferPool pool;
     Bytes standalone_bytes;
@@ -871,8 +878,9 @@ core::Result<mods::ModDescription> inspect_game_mods(const Checkpoint& saved) {
     if (!section || !section->required) return fail<mods::ModDescription>("missing required mod-list section");
     if (section->version != mod_list_section_version)
         return fail<mods::ModDescription>("unsupported mod-list section version", {}, diagnostic_codes::version);
-    if (!section->bytes.empty() && section->bytes.front() == 1)
-        return fail<mods::ModDescription>("mod list version 1, this build needs version 2", {}, diagnostic_codes::version);
+    if (!section->bytes.empty() && (section->bytes.front() < mods::kOldestDescriptionVersion || section->bytes.front() > mods::kDescriptionVersion))
+        return fail<mods::ModDescription>("mod list version " + std::to_string(section->bytes.front()) + ", this build reads versions "
+            + std::to_string(mods::kOldestDescriptionVersion) + " to " + std::to_string(mods::kDescriptionVersion), {}, diagnostic_codes::version);
     auto description = mods::decode_description(section->bytes);
     if (!description) return fail<mods::ModDescription>("malformed mod-list section");
     return core::Result<mods::ModDescription>::success(std::move(*description));
@@ -1586,7 +1594,8 @@ core::Result<void> apply_checkpoint_player_load(GameRestore& result, campaign::G
         || result.session.pending_conflict()) ? 1U : 0U;
     const bool pending = result.session.conflict() || result.session.pending_conflict() || std::any_of(recording.conflicts.begin(), recording.conflicts.end(),
         [&](const auto& entry) { return entry.entry_tick >= completed; });
-    gc::GameCommand fixup{{completed, human->seat_id, 0}, gc::PostLoadFixup{normalized, humans == 1 && normalized == 0, pending, options.reserved_autosave}};
+    gc::GameCommand fixup{{completed, human->seat_id, 0}, gc::PostLoadFixup{normalized, humans == 1 && normalized == 0, pending, options.reserved_autosave,
+        options.fog_on && result.session.fog_switched_off()}};
     if (auto applied = result.session.apply_load_fixup(fixup); !applied) return core::Result<void>::failure(applied.error());
     result.first_commands.push_back(fixup);
     return core::Result<void>::success();
@@ -1821,7 +1830,7 @@ core::Result<RecoveredCheckpoint> recover_checkpoint_history(std::span<const std
     if (!parsed) return core::Result<RecoveredCheckpoint>::failure(parsed.error());
     auto description = inspect_game_mods(parsed.value());
     if (!description) return core::Result<RecoveredCheckpoint>::failure(description.error());
-    auto plain = options; plain.player_load = false; plain.reserved_autosave = false; // a conversion, not a player load
+    auto plain = options; plain.player_load = false; plain.reserved_autosave = plain.fog_on = false; // a conversion, not a player load
     HistoryRecovery recovery;
     auto loaded = load_game_checkpoint_impl(bytes, build, plain, executor, path, true, {}, &recovery);
     if (!loaded) return core::Result<RecoveredCheckpoint>::failure(loaded.error());

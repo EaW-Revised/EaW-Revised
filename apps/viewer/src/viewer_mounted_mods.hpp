@@ -142,7 +142,7 @@ inline void prime_mounted_mods(const std::filesystem::path& game_root) {
     std::lock_guard lock(s.mutex);
     if (s.primed) return;
     s.primed = true;
-    mods::Profile profile = viewer_load_note_context(true).profile; // Godot state is read here, not on the worker
+    mods::Profile profile = viewer_load_note_context().profile; // Godot state is read here, not on the worker
     s.profile = profile;
     auto options = mounted_mods_detail::digest_options();
     auto launcher_names = mounted_mods_detail::launcher_mod_names();
@@ -242,8 +242,9 @@ inline void shutdown_mounted_mods() {
     return s.final_description.has_value();
 }
 // How far the content digests of the mounted layers are: files hashed so far of the files in all the trees (0, 0 while the
-// discovery thread has not finished). Cheap like mounted_mods_ready(): memory only, no mod file is read.
-struct MountedModProgress { std::uint64_t files_done = 0, files_total = 0; };
+// discovery thread has not finished), and the bytes read, which also move inside one large file. Cheap like mounted_mods_ready():
+// memory only, no mod file is read.
+struct MountedModProgress { std::uint64_t files_done = 0, files_total = 0, bytes_done = 0; };
 [[nodiscard]] inline MountedModProgress mounted_mods_progress() {
     auto& s = mounted_mods_detail::state();
     std::lock_guard lock(s.mutex);
@@ -251,9 +252,10 @@ struct MountedModProgress { std::uint64_t files_done = 0, files_total = 0; };
     if (!s.discovered || !s.digests) return total;
     for (const auto& record : s.records) {
         total.files_total += record.fingerprint.tree_files;
-        const auto done = record.content.state == mods::ContentDigestState::ready
-            ? record.fingerprint.tree_files : s.digests->progress(record.key).files;
-        total.files_done += std::min(done, record.fingerprint.tree_files);
+        const bool ready = record.content.state == mods::ContentDigestState::ready;
+        const auto progress = ready ? record.content : s.digests->progress(record.key);
+        total.files_done += ready ? record.fingerprint.tree_files : std::min(progress.files, record.fingerprint.tree_files);
+        total.bytes_done += progress.bytes;
     }
     return total;
 }

@@ -43,6 +43,35 @@
 
 namespace eawr::sim::tactical {
 
+namespace {
+
+bool placed_story(const PlayerCommand& command) {
+    const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
+    return story != nullptr && story->placed;
+}
+
+// WST-55: the order a tick's commands run in when it holds placed story commands; empty when it holds none, and they run by
+// player and sequence. Only the serial command phase of a story battle builds it.
+std::vector<const PlayerCommand*> placed_order(const std::map<CommandKey, PlayerCommand>& queued, const std::uint64_t tick) {
+    std::vector<std::uint64_t> places;
+    for (auto row = queued.begin(); row != queued.end() && row->first.tick == tick; ++row)
+        if (placed_story(row->second)) places.push_back(row->first.sequence);
+    if (places.empty()) return {};
+    std::sort(places.begin(), places.end());
+    std::vector<std::tuple<std::ptrdiff_t, bool, const PlayerCommand*>> rows; // the placed commands before it, then by key
+    for (auto row = queued.begin(); row != queued.end() && row->first.tick == tick; ++row)
+        rows.emplace_back(std::lower_bound(places.begin(), places.end(), row->first.sequence) - places.begin(), placed_story(row->second), &row->second);
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) {
+        return std::pair(std::get<0>(left), std::get<1>(left)) < std::pair(std::get<0>(right), std::get<1>(right));
+    });
+    std::vector<const PlayerCommand*> order;
+    order.reserve(rows.size());
+    for (const auto& row : rows) order.push_back(std::get<2>(row));
+    return order;
+}
+
+} // namespace
+
 core::Result<void> session_detail::Tick::service_retreat_flight(UnitStage& staged,
     std::vector<Event>& events, std::vector<UnitState>& killed) {
     if (impl_->setup.domain != BattleDomain::space) return core::Result<void>::success();
@@ -195,6 +224,7 @@ void TacticalSession::Impl::construct_ability_projectiles(const LiveUnit& source
         projectile.blast = spawn.blast;
         if (kind == AbilityKind::cluster_bomb || kind == AbilityKind::fow_reveal_ping) {
             projectile.speed = spawn.speed;
+            projectile.acceleration = spawn.acceleration;
             projectile.max_travel = spawn.max_travel;
             FlightState flight;
             flight.profile.kind = FlightKind::default_projectile;
@@ -256,6 +286,7 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
         std::vector<std::uint8_t> self_destruct_stops(moving.size());
         std::vector<std::uint8_t> lure_ended(moving.size());
         std::vector<std::uint8_t> mc30_fired(moving.size());
+        std::vector<std::vector<Event>> plan_signals(moving.size()); // WAB-34
         // FC-58/UFS-27 post-movement proximity seam: immutable inputs use all objects'
         // post-movement positions; the original reads positions at each object's turn.
         // Workers write only their own script and slot.
@@ -295,7 +326,7 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
                     const bool active = jammer && moving[index].abilities->slots[*jammer].active;
                     const auto lure = ability_slot(profile, AbilityKind::lure);
                     const bool luring = lure && moving[index].abilities->slots[*lure].active;
-                    speed = impl_->service_abilities(moving[index], tick) || speed;
+                    speed = impl_->service_abilities(moving[index], tick, plan_signals[index]) || speed;
                     lure_ended[index] = luring && !moving[index].abilities->slots[*lure].active ? 1U : 0U;
                     impl_->detect_stealth(moving[index], moving, tick); // WST-08
                     jammer_ended[index] = active && !moving[index].abilities->slots[*jammer].active ? 1U : 0U;
@@ -333,6 +364,23 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
         if (!serviced_abilities) {
             return core::Result<void>::failure(serviced_abilities.error());
         }
+        // WAB-34: the signals in unit order. A craft signals through its team container, and the craft of one squadron
+        // switch together, so their equal signals are one event.
+        std::vector<Event> signals;
+        for (const auto& produced : plan_signals) {
+            for (auto event : produced) {
+                if (const auto team = craft_squadron.find(event.unit); team != craft_squadron.end()) event.unit = team->second;
+                // A unit that leaves a nebula on the tick its recharge ends has its ready signal already (WHZ-24).
+                const auto& sent = *impacts_->events;
+                if (std::find(sent.begin(), sent.end(), event) != sent.end()) continue;
+                signals.push_back(event);
+            }
+        }
+        std::sort(signals.begin(), signals.end(), [](const Event& left, const Event& right) {
+            return std::tie(left.unit, left.sequence, left.kind) < std::tie(right.unit, right.sequence, right.kind);
+        });
+        signals.erase(std::unique(signals.begin(), signals.end()), signals.end());
+        impacts_->events->insert(impacts_->events->end(), signals.begin(), signals.end());
         for (std::size_t index = 0; index < moving.size(); ++index) {
             auto& unit = moving[index];
             if (self_destruct_stops[index]) {
@@ -399,7 +447,8 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
         members_before = layer_members(table, moving);
         // A speed change replans a move (AB-24): a due ability command may cause one.
         // HCB-59/FD-64: retained next legs need the same avoidance world as player moves.
-        bool moves_due = !replans.empty() || !orders_->waypoint_ready.empty();
+        // SAE-10: a pending search tracks ships as its Reinforce below; the recording of a failed one keeps only its tick.
+        bool moves_due = !replans.empty() || !orders_->waypoint_ready.empty() || impl_->searched_tick(tick) != nullptr;
         for (auto iterator = impl_->pending.begin(); iterator != impl_->pending.end() && iterator->first.tick == tick;
              ++iterator) {
             const auto& payload = iterator->second.payload;
@@ -428,10 +477,7 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
             // PC-09: the plans of sliced searches that have ended, by unit, while the unit waits for them.
             std::vector<const Impl::SlicedSearch*> published(moving.size());
             for (std::size_t index = 0; index < moving.size(); ++index) {
-                const auto& unit = moving[index];
-                if (!unit.formation || !unit.formation->sliced) continue;
-                const auto found = impl_->searches.find(unit.state.entity_id);
-                if (found != impl_->searches.end() && found->second.plan) published[index] = &found->second;
+                published[index] = published_search(*impl_, moving[index]);
             }
             const auto tracked = executor.execute_phase("tracking", tick_partition_count, [&](const std::size_t partition) {
                 const auto range = partition_range(partition, moving.size());
@@ -454,17 +500,8 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
                         continue;
                     }
                     const auto start = tracking->current_start[*layer];
-                    // A waiting group member is predicted up to its plan frame (FM-10); a ship
-                    // whose sliced search has ended, along that search's plan after it (PC-09).
-                    const auto clip = unit.formation ? std::optional(unit.formation->frame) : std::nullopt;
-                    const auto* ahead = published[index];
                     const auto sample = [&](const std::uint64_t from) {
-                        if (ahead != nullptr) {
-                            return sample_ahead(moves ? &*unit.motion : nullptr, ahead->frame, *ahead->plan, from,
-                                tracking->interval, tracking->windows, unit.state.position, yaw.value());
-                        }
-                        return sample_windows(
-                            *unit.motion, from, tracking->interval, tracking->windows, unit.state.position, yaw.value(), clip);
+                        return sample_tracking(unit, published[index], yaw.value(), from, tracking->interval, tracking->windows);
                     };
                     auto current = sample(start);
                     if (!current) {
@@ -660,6 +697,8 @@ core::Result<void> session_detail::Tick::commands() {
         departing.reset();
     }
     auto& due_end = commands_.value().due_end.emplace(impl_->pending.begin());
+    const auto placed = impl_->setup.story ? placed_order(impl_->pending, tick) : std::vector<const PlayerCommand*>{};
+    std::size_t placed_next = 0;
     const auto commands_left = [&] {
         return (waypoint_legs && !waypoint_legs->empty()) || !concentrate_batches.empty() || !autofire_commands.empty()
             || (due_end != impl_->pending.end() && due_end->first.tick == tick);
@@ -687,8 +726,8 @@ core::Result<void> session_detail::Tick::commands() {
             autofire_commands.pop_front();
             if (autofire_switched.contains(current.units.front())) continue;
         } else {
-            current = due_end->second;
-            ++due_end;
+            current = placed.empty() ? due_end->second : *placed[placed_next++];
+            ++due_end; // it counts the tick's commands; at the last one it stands behind them all in either order
         }
         if (engine_command && impl_->setup.controllers) {
             current.origin = CommandOrigin::engine;
@@ -964,6 +1003,16 @@ core::Result<void> session_detail::Tick::commands() {
                     command_context(command.key) + ": story command in a battle without a story", {}, core::Severity::warning));
                 continue;
             }
+            if (story->action == StoryCommand::change_owner) {
+                // WST-40: the units of the type that the commands before this one left in the battle, in identity order.
+                std::vector<EntityId> units;
+                for (const auto& [id, unit] : staged) {
+                    if (units.size() == story->count) break;
+                    if (unit.state.type_id == story->type) units.push_back(id);
+                }
+                if (auto applied = lanes.scripted_change_owner({story->player}, units); !applied) return applied;
+                continue;
+            }
             story_command(*story);
             continue;
         }
@@ -1174,6 +1223,18 @@ core::Result<void> session_detail::Tick::commands() {
                     --view.capture_disable_count;
                 }
                 found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
+            }
+            continue;
+        }
+        if (const auto* behavior = std::get_if<ScriptEnableBehaviorPayload>(&command.payload)) {
+            // Lua Enable_Behavior (TL-29): only the listed object, only when its type has the behaviour. A dead or unknown
+            // unit is skipped silently.
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end() || !impl_->has_reveal_service(found->second.state.type_id)) continue;
+                const auto arrival = arrivals.find(id);
+                switch_reveal_service(found->second, behavior->enabled,
+                    arrival != arrivals.end() && arrival->second.frame < arrival_reveal_frame);
             }
             continue;
         }

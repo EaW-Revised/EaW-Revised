@@ -20,10 +20,14 @@ namespace eawr::mods {
 // The load order row a mounted copy counts for: its patch row, or its layer. Unmounted copies count for their layer.
 [[nodiscard]] std::string mounted_copy_row(const FileCandidate& copy);
 
-// Copies of a path are numbered mounted first (search order), then unmounted.
+// Copies of a path are numbered mounted first (search order), then unmounted, then patched.
 [[nodiscard]] std::size_t copy_count(const FileRow& row);
 [[nodiscard]] const FileCandidate& copy_at(const FileRow& row, std::size_t copy);
 [[nodiscard]] std::string copy_row(const FileRow& row, std::size_t copy);
+// The patches behind a patched copy; null for a file of its own.
+[[nodiscard]] const PatchedCopy* patched_at(const FileRow& row, std::size_t copy);
+// The mounted and patched copies in the order the game looks, each patched one before the file it changes.
+[[nodiscard]] std::vector<std::size_t> search_order(const FileRow& row);
 
 struct UnreadCopy {
     std::size_t copy{};
@@ -32,8 +36,17 @@ struct UnreadCopy {
     std::string cause;  // may be empty
 };
 
+// One row takes a path from another. A patched copy takes it from the file it changes; a full copy above takes it from the
+// patched copies, whose changes are then not used. Patches of one file only meet where they set the same thing.
+struct CopyLink {
+    std::size_t winner{}, loser{};
+    bool partial{}; // two patches of one file: only what both set, everything else of both is used
+};
+
 struct PathView {
-    std::vector<std::size_t> chain; // each row's strongest mounted copy, strongest first
+    std::vector<std::size_t> chain; // each row's strongest mounted or patched copy, strongest first
+    std::vector<std::size_t> used;  // the copy that is read and, when it is a patched one, what it is made from
+    std::vector<CopyLink> links;    // strongest winner first
     std::vector<UnreadCopy> unread; // one per row whose copy is never read
     bool dropped{};                 // the include list in use no longer names the file, so chain.front() is not read
 };
@@ -48,11 +61,12 @@ struct ConflictItem {
     std::optional<std::size_t> other_copy;
     std::string other; // empty without other_copy
     std::string reason, cause; // never_read only
-    bool identical{};
+    bool identical{}; // never with a patched copy
+    bool partial{};   // CopyLink::partial
 };
 
-// The items of one section of one load order row, in path order. `against` keeps the items with that other row (the
-// cause for never_read).
+// The items of one section of one load order row, in path order. `wins` and `loses` have one item per other row, so a path may
+// come more than once (`loses`: the strongest row last). `against` keeps the items with that other row (the cause for never_read).
 [[nodiscard]] std::vector<ConflictItem> conflict_items(const FileIndex& index, std::string_view row,
     ConflictSection section, std::string_view against, bool hide_identical);
 

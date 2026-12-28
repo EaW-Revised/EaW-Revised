@@ -236,6 +236,28 @@ void matching_and_ownership() {
     check(cache.hits() == 2 && cache.misses() == 4, "deterministic reuse work counters");
 }
 
+void fitting_surface_first() {
+    Cache cache;
+    const ParticleReusePolicy policy{"colour", {}, "program", 0};
+    for (const int size : {4, 64, 16, 32}) {
+        auto value = std::make_unique<int>(size);
+        check(cache.retain(policy, 1, value, 0), "surfaces of one material and several sizes are retained");
+    }
+    auto other = std::make_unique<int>(100);
+    check(cache.retain({"other", {}, "program", 0}, 1, other, 0), "another material is retained");
+    const auto holds = [](const int demand) { return [demand](const auto& value) { return *value >= demand; }; };
+    auto taken = cache.take(policy, holds(10));
+    check(taken && **taken == 64, "the oldest surface that fits is preferred over an older one that does not");
+    taken = cache.take(policy, holds(50));
+    check(taken && **taken == 4, "without a fit the oldest match still saves its material");
+    std::size_t visited{};
+    cache.for_each([&](auto& value) { check(*value != 0, "a visit sees retained values"); ++visited; });
+    check(visited == 3 && cache.size() == 3 && cache.bytes() == 3, "a visit changes no ownership or charge");
+    check(!cache.take({"missing", {}, "program", 0}, holds(1)) && cache.misses() == 1 && cache.hits() == 2,
+        "a fit never crosses materials");
+    cache.drain([](auto& value) { value.reset(); });
+}
+
 void bounds_and_teardown() {
     Cache cache;
     const ParticleReusePolicy policy{"colour", {}, "program", 0};
@@ -349,7 +371,9 @@ void acquisition_scope_negative_control() {
 
 void empty_residency_lifetime() {
     using Policy = ParticleResidencyPolicy;
-    check(!Policy::immediate(false, false, false), "resumable emptiness receives the bounded dwell");
+    check(Policy::defer_draw(false, false), "a transparent emitter owns no draw before its first geometry");
+    check(!Policy::defer_draw(true, false) && !Policy::defer_draw(false, true) && !Policy::defer_draw(true, true),
+        "opaque sorting identities and fog registrations keep their creation at spawn");
     check(Policy::keep_identity(false, true), "opaque dwell preserves sorting identities");
     check(Policy::keep_identity(false, false, true),
         "resumable fog owners preserve their material registration without geometry");
@@ -357,14 +381,10 @@ void empty_residency_lifetime() {
         "terminal fog owners release their material registration and empty identities");
     check(Policy::live_rids(0, 0, 1, 2) == 5,
         "a suspended opaque owner still owns three identity RIDs plus two shared RIDs");
-    check(Policy::immediate(true, false, false) && !Policy::keep_identity(true, true),
+    check(!Policy::keep_identity(true, true),
         "opaque terminal upgrade releases the retained sorting identities");
     check(Policy::live_rids(0, 0, 0, 2) == 2 && Policy::live_rids(0, 0, 0, 0) == 0,
         "terminal retirement leaves shared pins and owner release leaves no RIDs");
-    check(!Policy::immediate(true, true, true),
-        "configured transparent terminal reuse receives the dwell before owner release");
-    check(Policy::immediate(true, true, false) && Policy::immediate(true, false, true),
-        "opaque eligibility and fog-disabled reuse both keep immediate terminal retirement");
     check(!Policy::keep_identity(false, false) && !Policy::keep_identity(true, false),
         "nonopaque retirement releases identities after its dwell");
 }
@@ -432,6 +452,7 @@ int main() {
     emitter_store_lifetimes();
     emitter_store_wrapped_owners();
     matching_and_ownership();
+    fitting_surface_first();
     bounds_and_teardown();
     charge_contracts();
     repeated_retirement_work();

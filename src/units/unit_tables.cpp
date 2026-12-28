@@ -10,13 +10,6 @@
 
 namespace eawr::units::unit_tables_detail {
 
-Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report, const bool placement_index)
-        : input_(input), tables_(tables), report_(report), placement_index_(placement_index) {
-        for (const auto& file : input.catalog->registry_files()) {
-            if (file.source && file.input_sha256) xml_digests_.emplace(file.source->logical_path, *file.input_sha256);
-        }
-    }
-
 void Loader::run(const std::vector<std::string>& types, const std::vector<std::string>& obstacles) {
         obstacle_ids_ = obstacles;
         load_enums(*input_.filesystem, tables_, report_);
@@ -27,12 +20,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         for (const auto& id : types) enqueue(id, UnitKind::ship);
         core::load_profile::count(core::load_profile::Counter::queue_initial, queue_.size());
         std::size_t loaded = 0;
-        for (; loaded < queue_.size(); ++loaded) {
-            if (cancelled()) return;
-            const auto [id, kind] = queue_[loaded];
-            load_unit(id, kind);
-            release_hint(id);
-        }
+        if (!decode_queue(loaded)) return;
         // WSW-01/02: expand active faction mappings after the pinned fleet; do not
         // guess source names from purchase menus or instantiate a ground model.
         core::load_profile::count(core::load_profile::Counter::definition_scan_steps, input_.catalog->definitions().size());
@@ -57,8 +45,10 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 && flag(*object, "Collidable_By_Projectile_Living", false).value_or(false);
             // BHR-10: a placed marker that authors an automatic ability is a live map object serving it.
             const bool ability_source = input_.domain == sim::tactical::BattleDomain::space
-                && authors_automatic_ability(object->effective, input_.domain);
-            if (has_behavior(*object, "CAPTURE_POINT") || damageable || ability_source) enqueue(id, UnitKind::ship);
+                && authors_automatic_ability(*object->effective, input_.domain);
+            // WHZ-01a: so is an object whose hardpoints carry a weapon, whether or not anything can damage it.
+            const bool armed = input_.domain == sim::tactical::BattleDomain::space && authors_weapon_hardpoint(*object);
+            if (has_behavior(*object, "CAPTURE_POINT") || damageable || ability_source || armed) enqueue(id, UnitKind::ship);
         }
         // Preserve the pinned fleet/craft and capture-point order before expanding production.
         const auto drain = [&] {
@@ -69,10 +59,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                     for (const auto& name : pending) enqueue(name, UnitKind::ship);
                     if (loaded == queue_.size()) break;
                 }
-                if (cancelled()) return false;
-                const auto [id, kind] = queue_[loaded++];
-                load_unit(id, kind);
-                release_hint(id);
+                if (!decode_queue(loaded)) return false;
             }
             return true;
         };
@@ -164,12 +151,19 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         }
         std::set<std::string> damage;
         std::set<std::string> armor;
-        const auto add = [](std::set<std::string>& set, const std::string& value) {
+        const auto add = [](std::set<std::string>& set, const std::string_view value) {
             if (!value.empty()) set.insert(lower(value));
         };
+        // AB-73, WLAB-82: an armor type only an ability authors keeps its Damage_To_Armor_Mod rows.
+        const auto add_abilities = [&](std::set<std::string>& set, const auto& owner) {
+            for (const auto* rows : {&owner.abilities, &owner.team_abilities})
+                for (const auto& ability : *rows) add(set, ability_armor_name(ability));
+        };
+        for (const auto& company : tables_.land_companies) add_abilities(armor, company);
         for (const auto& unit : tables_.units) {
             add(armor, unit.armor_type);
             add(armor, unit.shield_armor_type);
+            add_abilities(armor, unit);
             add(damage, unit.damage_type);
             if (unit.weapon) add(damage, unit.weapon->damage_type);
             for (const auto& hardpoint : unit.hardpoints) {
@@ -185,10 +179,13 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 ordinary_projectiles.insert(lower(projectile_ids_[index]));
             std::set<std::string> ordinary_damage;
             std::set<std::string> ordinary_armor;
+            for (const auto& company : tables_.land_companies)
+                if (!tables_.is_script_named(company.id)) add_abilities(ordinary_armor, company);
             for (const auto& unit : tables_.units) {
                 if (tables_.is_script_named(unit.id)) continue;
                 add(ordinary_armor, unit.armor_type);
                 add(ordinary_armor, unit.shield_armor_type);
+                add_abilities(ordinary_armor, unit);
                 add(ordinary_damage, unit.damage_type);
                 if (unit.weapon) add(ordinary_damage, unit.weapon->damage_type);
                 for (const auto& hardpoint : unit.hardpoints) {
@@ -203,6 +200,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         if (std::any_of(tables_.units.begin(), tables_.units.end(), [](const UnitType& unit) {
                 return unit.footprint.hazard.asteroid_damage;
             })) damage.insert("damage_default");
+        if (input_.domain == sim::tactical::BattleDomain::land) load_land_duels();
         load_constants(*input_.filesystem, damage, armor, tables_, report_);
         {
             // WHZ-51: every combat session needs the authored neutral relationship, including props.
@@ -212,13 +210,17 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 auto faction = resolve(*input_.catalog, definition.id, data::Category::faction, definition.id, "faction", report_);
                 if (faction) record_layers(*faction);
                 if (faction && flag(*faction, "Is_Neutral", false).value_or(false)) {
-                    tables_.pad_neutral_factions.push_back(assets::object_type_crc(faction->effective.object_id));
+                    tables_.pad_neutral_factions.push_back(assets::object_type_crc(faction->effective->object_id));
                 }
+                // LC-110: whose infantry runs from crushers.
+                if (faction && input_.domain == sim::tactical::BattleDomain::land
+                    && flag(*faction, "Scatters_From_Crushers", false).value_or(false))
+                    tables_.land_scattering_factions.push_back(assets::object_type_crc(faction->effective->object_id));
             }
-            std::sort(tables_.pad_neutral_factions.begin(), tables_.pad_neutral_factions.end());
-            tables_.pad_neutral_factions.erase(
-                std::unique(tables_.pad_neutral_factions.begin(), tables_.pad_neutral_factions.end()),
-                tables_.pad_neutral_factions.end());
+            for (auto* factions : {&tables_.pad_neutral_factions, &tables_.land_scattering_factions}) {
+                std::sort(factions->begin(), factions->end());
+                factions->erase(std::unique(factions->begin(), factions->end()), factions->end());
+            }
         }
         {
             // WPR-12/WBP-15: read the selected difficulty once for credits and pad construction.
@@ -234,14 +236,16 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                     for (const auto& node : adjustment.children) {
                         if (iequals(node.name, "Credit_Multiplier")) {
                             data::tag_trace::used(&node);
-                            const auto value = number(node.raw_text);
+                            // LSL-P1; an empty or TBD value leaves the earlier one (AU-80).
+                            const auto value = real(input_.difficulty, node.name, node.raw_text);
                             if (value && value->raw() >= 0) {
                                 tables_.ai_credit_multiplier = *value;
                                 credits_found = true;
                             }
                         } else if (needs_pad && iequals(node.name, "Space_Build_Time_Multiplier")) {
                             data::tag_trace::used(&node);
-                            tables_.pad_ai_build_multiplier = number(node.raw_text);
+                            if (const auto value = real(input_.difficulty, node.name, node.raw_text))
+                                tables_.pad_ai_build_multiplier = *value;
                         }
                     }
                 }
@@ -471,9 +475,9 @@ static core::Result<UnitTables> load_tables(const LoadInput& input, const bool p
             const auto& name = placement.type_candidates.front().logical_name;
             auto object = resolve(*input.catalog, name, data::Category::game_object, name, "placed type", report);
             if (!object) continue;
-            if ((iequals(object->effective.type_name, "Marker") || has_behavior(*object, "MARKER")
+            if ((iequals(object->effective->type_name, "Marker") || has_behavior(*object, "MARKER")
                 || boolean(object->text("Is_Marker")).value_or(false))
-                && !authors_automatic_ability(object->effective, sim::tactical::BattleDomain::space)) continue;
+                && !authors_automatic_ability(*object->effective, sim::tactical::BattleDomain::space)) continue;
             if (seen.insert(lower(name)).second) obstacles.push_back(name);
         }
     }
@@ -561,7 +565,7 @@ bool default_map_roots_cover(const data::Catalog& catalog, const std::span<const
         if (!seen.insert(lower(name)).second) continue;
         auto object = resolve(catalog, name, data::Category::game_object, name, "placed type", discard);
         if (!object) return false;
-        const auto& type = object->effective.type_name;
+        const auto& type = object->effective->type_name;
         if (core::is_space_prop_element(type)) continue;
         if (iequals(type, "Marker") || iequals(type, "Squadron") || has_behavior(*object, "MARKER")
             || boolean(object->text("Is_Marker")).value_or(false)) return false;

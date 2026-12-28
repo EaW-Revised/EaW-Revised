@@ -274,6 +274,9 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
         if (!notice) { failed = true; return; }
     }
     account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
+    // WGCH-134: the story hears every player's neutralization here, before the hunter leaves in this same call.
+    if (ability_story_handler)
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_neutralized, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
     auto consumed = ability_consumption_handler(*actor_defeat);
     if (!consumed) { failed = true; return; }
     if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;

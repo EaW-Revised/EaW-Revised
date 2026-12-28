@@ -11,7 +11,8 @@ Ability setup encoding 12 removes the campaign-wide tutorial corruption switch. 
 corruption planet row now retains two `u8` Boolean flags after its transition: restriction
 and success-hologram allowance (WGCH-200/201). Checkpoint galaxy section 59 stores both;
 corruption lifecycle native operations 2 and 3 write the restricted/hologram flag, respectively
-(`u64` planet, `u8` Boolean). Story removal uses the existing transition operation 0.
+(`u64` planet, `u8` Boolean). Operation 4 writes the black-market restriction the same way (WGEP-139); its state is bit 1 of
+the row's restriction byte, and checkpoint galaxy section 88 stores it. Story removal uses the existing transition operation 0.
 Older project replay and checkpoint formats are refused; corpus fixtures are upgraded by
 the synthetic generators in the same change.
 
@@ -89,6 +90,8 @@ Native effect kind **22** (`story_ai_usage`) records a world actor ID (`u64`) an
 Native effect kind **23** (`object_despawn`) records one live actor ID (`u64`), optionally followed by one flag byte. Replay removes the actor through the scripted world-removal path without recording a battle death. Flag `0x01` (written by every current build) says the removal also took the emptied company transports above the actor (a company transport whose last content leaves is destroyed with it); an eight-byte entry replays without that rule, and any other flag value or trailing byte is refused.
 
 Native effect kind **24** (`debug_console`, DC-5) records what an admitted debug-console verb applied through the campaign's debug executor: an operation byte, then little-endian fields. Operation `1` (credits) is the player (`u32`) and the amount as raw fixed-point Q24 (`i64`); replay adds it at multiplier one. Operation `2` (spawn) is the player (`u32`), the planet (`u64`) and the type (`u64`), one entry per object, written only after the placement was staged without writing anything (an unknown player, a builder refusal or a placement without a primary object is refused with no entry); replay places the object through the direct placement path and, as live, accepts a placement that made no primary object. Any other operation or trailing byte is refused. The debug `kill` and `tech` verbs need no kind of their own: they journal through the script removal (kind 23) and the technology write (kind 12).
+
+Native effect kind **27** (`story_changes`, WST-33/34) records one telling of a step's credit and starbase changes to the story plots, in little-endian `u64` words: the game tick, the round (0 before the step's events are evaluated, then one more after each run of the rewards), the number of lost starbases, one planet and former owner for each, then one player and whole balance (two's complement) for each changed account. A replay applies a step's rewards before its story service, so it repeats the recorded telling at the same round instead of comparing again. An odd length, an identity out of range, an empty telling or a repeated tick and round is refused.
 
 Native effect kind **21** (`identity_reservation`, GFS-A22) reserves identity frontiers before
 a player's actual admissions. Its fixed 32-byte payload contains four uint64 values: entity
@@ -174,6 +177,11 @@ to the contested planet (WGM-43/47, GFS-18, WGUI-129); the viewer sends this whe
 finished or had nothing to do. At its tick it releases the waiting conflict only (a late,
 duplicate or foreign report changes nothing). Headless sessions, multiplayer sessions and the
 auto-resolve route never wait and never send it.
+
+Session opcode 71 (`story_movie_done`, WST-73) carries one uint64 nonzero movie number (the
+trigger number of the `START_MOVIE` that asked for it) and nothing else. A human seat's
+presentation sends it when the story's full-screen movie ended, was skipped or could not play; at
+its tick `STORY_MOVIE_DONE` reaches the plots only if the story still waits for that movie.
 
 Session opcode 69 (`tray_refresh`, a project addition: `docs/ui/tray-lua-api.md`) has no
 payload. A human seat's screen sends it once when it starts or recovers a game and a loaded
@@ -428,6 +436,12 @@ duplicate or unordered tags fail. The extension payload is:
 - uint32 detached-unit count, then uint64 member ID/type, uint32 owner and uint64 planet.
 - uint32 fleet-slot count, then uint64 fleet ID and uint8 logical slot (0/1/2), exactly matching
   the main fleet rows' IDs and order.
+- optional uint64 identity frontier: the first identity the start did not hand out. It is written only when
+  no object of the setup has the identity before it, because a level-one base cleared the structure placed
+  last (CGS-10). Validation, the writer and the reader refuse a value that a living object has, that only
+  repeats the highest identity plus one, or that is the largest uint64. Without it the frontier follows the
+  highest object. The current frontier is in the session state and the saved owner, and a restored owner may
+  not hold a lower one than this value. Snapshot bytes carry neither.
 
 Types and detached identities are strictly ascending. Every live member needs a listed original
 trait. Extension tag 2 also appends these current values to snapshot bytes and conditional state
@@ -827,14 +841,20 @@ Native effect kind **20** (`story_reward`) journals what a story reward of the c
 operation byte, then little-endian fields, always starting with a uint32 player. Operations: `1` spawn (uint64 planet,
 uint64 type), `2` credits (int64 raw Q24 amount), `3` AI control switch (uint32 length, then the AI player type name's
 bytes), `4` planet faction (uint64 planet; the player is the new owner), `5` black-market grant (uint32 item ordinal),
-`6` planet access (uint64 planet, uint8 operation 0 reveal, 1 restrict or 2 invasion, uint8 flag), `7` invasion (uint64 planet,
-uint64 transport; WST-43 `INVADE_PLANET`), `8` fleet invasion (uint64 planet, uint32 count, then count uint64
-transports; WST-57, a story script's `Invade`). In both the player is the local player who gives the order, not the
-owner of the plot or of the fleet, or 0 when nobody can land. Both are written once the invasion order has run, also
-when it lands nothing because a plot took it over or the player does not own the fleet: the plots still hear that
-landing. Replay tells the plots and queues the same invasion, whose later service is its own invasion entry. A reward
-that found no transport writes nothing. Any other operation or trailing byte is refused. A count of zero or one that
-disagrees with the transports that follow is refused. Recordings without operation 7 or 8 keep their bytes.
+`6` planet access (uint64 planet, uint8 operation 0 reveal, 1 restrict or 2 invasion, uint8 flag), `7` invasion
+(uint64 planet, uint64 transport; WST-43 `INVADE_PLANET`), `8` fleet invasion (uint64 planet, uint32 count, then count
+uint64 transports; WST-57, a story script's `Invade`). In both the player is the local player who gives the order, not
+the owner of the plot or of the fleet, or 0 when nobody can land. Both are written once the invasion order has run,
+also when it lands nothing because a plot took it over or the player does not own the fleet: the plots still hear that
+landing. Replay queues the same invasion, whose later service is its own invasion entry, and tells the plots.
+Operation `7` carries an optional trailing uint8 1 (a plot took the landing over or refused it, so nothing was queued)
+and is followed by operation 20 when the plots heard the landing. Then that answer decides in a replay, and the plots
+hear the landing when the replayed story reaches the reward. Recordings from before this have neither, keep their
+bytes, and ask the plots when the replay queues the invasion. A reward that found no transport writes nothing. `19`
+orbit links (uint64 reward sequence, uint32 count: the last links raised are that reward's) and `20` notices (uint64
+reward sequence, uint32 count: the notices of that many entries before it are that reward's). Any other operation or
+trailing byte is refused (for operation 7: anything but one uint8 1). A count of zero or one that disagrees with the
+transports that follow is refused. Recordings without operation 7 or 8 keep their bytes.
 
 ## Galactic victory extension
 
@@ -937,6 +957,8 @@ a uint64 planet identity. Movement inputs retain the effective raid rules and
 ordered type classifications after the transport-role table. The galaxy
 checkpoint schema is 38 and canonical state encoding is 6. Default fleet rows
 therefore gain a zero byte; this is a state-format change even without raids.
+Bit 1 of that byte (WST-132) says a uint32 count of the fleet's orbital retreats follows the
+raid destination; a fleet that never retreated writes no count, so its row is unchanged.
 ## Ground ability travel continuation
 
 WGM-14/34 and WGCH-155..157: MoveFleet appends a mandatory uint64 original

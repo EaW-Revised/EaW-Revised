@@ -61,15 +61,15 @@ class GalacticInventoryTests(unittest.TestCase):
 
     def test_shared_global_values_are_partial_only_for_the_global_receiver(self):
         root, manifest = self.fixture({"data/scripts/story/a.lua":
-            'GlobalValue.Set("key", "value")\nGlobalValue.Get("key")\nThreadValue.Get("key")'})
+            'GlobalValue.Set("key", "value")\nGlobalValue.Get("key")\nThreadValue.Get("key")\nother.Get("key")'})
         registrations = {"entries": [{"exposed_name": "Get", "call_kind": "member"},
                                      {"exposed_name": "Set", "call_kind": "member"}]}
         rows = generate(root, manifest, registrations)["rows"]
         partial = [row for row in rows if row["status"] == "partial"]
         self.assertEqual(len(partial), 2)
         self.assertEqual({row["target"] for row in partial}, {"src/script/authoritative/bindings.cpp"})
-        self.assertEqual([row["receiver_expressions"] for row in rows if row["status"] == "missing"],
-                         [["ThreadValue.Get"]])
+        self.assertEqual([row["symbol"] for row in rows if row["status"] == "bound"], ["ThreadValue.Get"])
+        self.assertEqual([row["receiver_expressions"] for row in rows if row["status"] == "missing"], [["other.Get"]])
 
     def test_pinned_winning_bytes_are_required(self):
         root, manifest = self.fixture({"data/scripts/story/a.lua": 'Find_Player("x")'})

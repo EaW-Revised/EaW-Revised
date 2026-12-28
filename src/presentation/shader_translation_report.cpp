@@ -16,34 +16,24 @@ constexpr std::array<std::string_view, 4> routes{
 constexpr std::array<std::string_view, 13> stages{
     "selection", "package_load", "preprocess", "effect_parse", "stage_input", "descriptor_scan",
     "stage_compile", "backend_translate", "reflection", "technique_admission", "godot_admission", "cache_read", "cache_write"};
-constexpr std::array<std::string_view, 23> reasons{
+constexpr std::array<std::string_view, 27> reasons{
     "opted_out", "malformed_policy", "unsupported_profile", "unsupported_state", "unsupported_semantic",
     "unsupported_option", "unsupported_resource", "unsupported_interface", "malformed_effect", "malformed_stage",
     "dependency_unavailable", "dependency_integrity", "dependency_abi", "compile_failure", "backend_failure",
     "reflection_failure", "admission_failure", "link_failure", "no_fallback", "missing_effect", "cache_failure",
-    "budget_exceeded", "cancelled"};
+    "budget_exceeded", "cancelled", "source_effect", "failed_before", "translator_stopped",
+    "unsupported_technique"};
 constexpr std::array<std::string_view, 4> forms{"compiled", "source", "absent", "unknown"};
 constexpr std::array<std::string_view, 4> spaces{"unknown", "source_text", "compiled_effect", "compiled_stage"};
 constexpr std::array<std::string_view, 2> severities{"warning", "error"};
 static_assert(routes.size() == static_cast<std::size_t>(Route::missing_effect_green) + 1);
 static_assert(stages.size() == static_cast<std::size_t>(FailureStage::cache_write) + 1);
-static_assert(reasons.size() == static_cast<std::size_t>(Reason::cancelled) + 1);
+static_assert(reasons.size() == static_cast<std::size_t>(Reason::unsupported_technique) + 1);
 static_assert(forms.size() == static_cast<std::size_t>(SelectedForm::unknown) + 1);
 static_assert(spaces.size() == static_cast<std::size_t>(CoordinateSpace::compiled_stage) + 1);
 static_assert(severities.size() == static_cast<std::size_t>(Severity::error) + 1);
 void add(std::uint64_t& target, std::uint64_t value = 1) {
     target += std::min(value, std::numeric_limits<std::uint64_t>::max() - target);
-}
-// ASCII escaping is injective, keeps identifiers on one line and avoids clipping
-// inside a UTF-8 sequence. Source/compiler text is never an accepted field.
-std::string escaped(std::string_view input) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    for (const unsigned char c : input) {
-        if (c >= 32 && c < 127 && c != '\\' && c != '"') result.push_back(static_cast<char>(c));
-        else { result += "\\x"; result.push_back(hex[c >> 4]); result.push_back(hex[c & 15]); }
-    }
-    return result;
 }
 void field(std::string& text, std::string_view name, std::string_view value) {
     text += name; text += "=\""; text += escaped(value); text += "\" ";
@@ -105,6 +95,21 @@ std::string context(const EffectView& effect, const DiagnosticView& diagnostic) 
 }
 struct Group { std::string heading; std::map<std::string, std::uint64_t> contexts; };
 } // namespace
+std::string_view to_string(const Reason reason) noexcept { return label(reason, reasons); }
+// ASCII escaping is injective, keeps identifiers on one line and avoids clipping
+// inside a UTF-8 sequence. Source/compiler text is never an accepted field.
+std::string escaped(std::string_view input) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    for (const unsigned char c : input) {
+        if (c >= 32 && c < 127 && c != '\\' && c != '"') result.push_back(static_cast<char>(c));
+        else { result += "\\x"; result.push_back(hex[c >> 4]); result.push_back(hex[c & 15]); }
+    }
+    return result;
+}
+std::string refusal_line(const std::string_view effect, const std::string_view reason) {
+    return escaped(effect) + " is not translated: " + std::string(reason);
+}
 Report build(std::span<const EffectView> effects, Limits limits) {
     Report report;
     std::map<std::string, std::size_t> index;

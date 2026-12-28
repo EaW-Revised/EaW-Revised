@@ -1,5 +1,6 @@
 // The preparation ahead of Start (apps/viewer/src/galactic/early_preparation.hpp) with an injected prepare function: what
 // Start takes, what is cancelled, and that nothing but wait_idle ever waits for a dropped job.
+#include "../../apps/viewer/src/ahead_job.hpp"
 #include "../../apps/viewer/src/galactic/early_preparation.hpp"
 
 #include <algorithm>
@@ -7,8 +8,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -206,9 +209,155 @@ void a_stale_held_result_is_never_taken() {
     static_cast<void>(held.begin());
     expect(!held.take({"a"}).has_value(), "a newer preparation releases the previous result");
 }
+
+// The skirmish preparation's shape (prepare_skirmish_head): its own work, and beside it a job that reads the prepared
+// tables and may outlive it once the battle has taken it.
+struct Prepared {
+    std::shared_ptr<const std::string> tables;
+    std::shared_ptr<eawr::viewer::AheadJob<std::string>> effects;
+};
+struct EffectsWork {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::string> started, stopped;
+    bool tables_open{}, open{};
+    int running{}, most_running{};
+
+    std::string make(const std::string& tables, eawr::viewer::AheadControl& control) {
+        std::unique_lock lock(mutex);
+        started.push_back(tables);
+        most_running = std::max(most_running, ++running);
+        changed.notify_all();
+        const auto deadline = std::chrono::steady_clock::now() + 20s;
+        const auto wait = [&](const bool& gate) {
+            while (!gate && !control.stopped() && std::chrono::steady_clock::now() < deadline) changed.wait_for(lock, 1ms);
+        };
+        wait(tables_open);
+        auto made = tables + " effects"; // the last read of the owner's tables
+        lock.unlock();
+        control.inputs_read();
+        lock.lock();
+        wait(open);
+        if (control.stopped()) stopped.push_back(made);
+        --running;
+        changed.notify_all();
+        return made;
+    }
+    void set(bool EffectsWork::* gate) {
+        const std::lock_guard lock(mutex);
+        this->*gate = true;
+        changed.notify_all();
+    }
+    [[nodiscard]] bool wait_started(const std::size_t count) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, 20s, [&] { return started.size() >= count; });
+    }
+};
+using EffectsPreparation = eawr::viewer::galactic::EarlyPreparation<Request, std::shared_ptr<Prepared>>;
+
+EffectsPreparation::Prepare prepare_with_effects(EffectsWork& work, const std::shared_ptr<std::atomic<bool>>& started) {
+    return [&work, started](const Request& request, const std::atomic<bool>& stop) -> std::optional<std::shared_ptr<Prepared>> {
+        auto prepared = std::make_shared<Prepared>();
+        prepared->tables = std::make_shared<const std::string>(request.name + " tables");
+        prepared->effects = std::make_shared<eawr::viewer::AheadJob<std::string>>(
+            [&work, tables = prepared->tables](eawr::viewer::AheadControl& control) { return work.make(*tables, control); });
+        if (!eawr::viewer::finish_or_hand_over(*prepared->effects, stop, started.get())) return std::nullopt;
+        return prepared;
+    };
+}
+
+void a_changed_setup_stops_the_effects_and_starts_them_again() {
+    EffectsWork work;
+    const auto started = std::make_shared<std::atomic<bool>>(false);
+    EffectsPreparation preparation(prepare_with_effects(work, started), 0ms);
+    preparation.offer(Request{"a"});
+    expect(work.wait_started(1), "the first setup's effects run");
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    for (bool second = false; !second && std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(1ms)) {
+        preparation.offer(Request{"b"}); // the player changed the setup; never waits
+        const std::lock_guard lock(work.mutex);
+        second = work.started.size() >= 2;
+    }
+    work.set(&EffectsWork::tables_open);
+    work.set(&EffectsWork::open);
+    expect(!preparation.take({"a"}).has_value(), "the old setup's preparation is never given out");
+    // That take was for another setup: it dropped "b" too, as Start with other choices does.
+    preparation.wait_idle();
+    preparation.offer(Request{"b"});
+    const auto prepared = preparation.take({"b"});
+    expect(prepared.has_value(), "the shown setup is prepared");
+    if (!prepared) return;
+    expect((*prepared)->effects->done() && (*prepared)->effects->take() == "b tables effects", "with its own effects");
+    expect(!work.stopped.empty() && work.stopped.front() == "a tables effects", "the old effects were stopped while they ran");
+    expect(work.most_running == 1, "never two effects jobs at once");
+}
+
+void start_takes_over_effects_that_still_run() {
+    EffectsWork work;
+    const auto started = std::make_shared<std::atomic<bool>>(false);
+    EffectsPreparation preparation(prepare_with_effects(work, started), 0ms);
+    preparation.offer(Request{"a"});
+    expect(work.wait_started(1), "the effects run");
+    auto running = preparation.take_running({"a"});
+    expect(running.has_value(), "the running preparation is handed over");
+    if (!running) return;
+    started->store(true);
+    std::atomic<bool> load_cancelled{false};
+    const auto joined = eawr::viewer::galactic::join_forwarding_cancel(running->result, *running->cancelled, &load_cancelled);
+    expect(joined.has_value(), "the battle gets the preparation");
+    if (!joined) return;
+    auto& prepared = **joined;
+    expect(!prepared.effects->done(), "without waiting for the effects");
+    expect(!prepared.effects->inputs_read(), "which still read the tables");
+    const std::weak_ptr<const std::string> inputs = prepared.tables;
+    auto session = std::move(prepared.tables);
+    const auto effects = std::move(prepared.effects);
+    expect(*session == "a tables" && !effects->inputs_read(), "session uses its tables before effects release them");
+    session.reset();
+    expect(!inputs.expired(), "the job alone keeps its inputs alive");
+    work.set(&EffectsWork::tables_open);
+    expect(eawr::viewer::wait_inputs_read(*effects, load_cancelled), "effects finish reading the original tables");
+    expect(!effects->done(), "the effects still run in the battle's hands");
+    work.set(&EffectsWork::open);
+    expect(effects->done(20s), "and end there");
+    expect(effects->take() == "a tables effects", "with the result a waiting Start would have got");
+    expect(inputs.expired(), "joined work releases its inputs");
+    expect(work.stopped.empty(), "nothing stopped them");
+}
+
+void a_dropped_battle_stops_the_effects_it_took() {
+    EffectsWork work;
+    const auto started = std::make_shared<std::atomic<bool>>(true);
+    EffectsPreparation preparation(prepare_with_effects(work, started), 0ms);
+    preparation.offer(Request{"a"});
+    auto prepared = preparation.take({"a"});
+    expect(prepared.has_value(), "the battle has the preparation");
+    if (!prepared) return;
+    expect(work.wait_started(1), "its effects run");
+    const std::atomic<bool> load_cancelled{true};
+    expect(!eawr::viewer::wait_inputs_read(*(*prepared)->effects, load_cancelled), "a cancelled load does not wait for the tables");
+    expect((*prepared)->effects->done(20s), "the effects end");
+    expect(!(*prepared)->effects->take().has_value(), "a stopped job gives nothing out");
+}
+
+void failed_work_throws_at_take() {
+    eawr::viewer::AheadJob<std::string> job([](eawr::viewer::AheadControl&) -> std::string { throw std::runtime_error("no"); });
+    expect(job.inputs_read(20s) && job.done(20s), "failed work has ended and reads nothing");
+    bool thrown{};
+    try {
+        static_cast<void>(job.take());
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    expect(thrown, "its error reaches the owner");
+}
 } // namespace
 
 int main() {
+    a_changed_setup_stops_the_effects_and_starts_them_again();
+    start_takes_over_effects_that_still_run();
+    a_dropped_battle_stops_the_effects_it_took();
+    failed_work_throws_at_take();
     a_stale_held_result_is_never_taken();
     matching_take_waits_for_the_result();
     mismatched_take_does_not_wait();

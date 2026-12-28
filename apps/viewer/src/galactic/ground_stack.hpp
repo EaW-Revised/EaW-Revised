@@ -16,8 +16,8 @@ struct GroundStack {
 // known or not. An unknown surface shows as an empty stack, so the target reveals nothing.
 inline std::optional<GroundStack> ground_stack(const sim::galactic::GalacticSnapshot& snapshot,
     PlayerId local, ObjectId planet, std::size_t textures, bool empty_drop_target = false, bool orbit_landing = false,
-    const GroundRosterIndex* index = nullptr) {
-    const auto roster = ground_roster(snapshot, local, planet, index);
+    const GroundRosterIndex* index = nullptr, const sim::galactic::UnknownUnitLookup& unknown_look = {}) {
+    const auto roster = ground_roster(snapshot, local, planet, index, unknown_look);
     const bool known = roster.contents_known || roster.count_known;
     if (!roster.accessible || (!known && !orbit_landing) || !snapshot.observer()) return {};
     const sim::galactic::ObserverPlanet* observed = nullptr;
@@ -52,7 +52,13 @@ inline std::optional<GroundStack> ground_stack(const sim::galactic::GalacticSnap
     }
     if (!result.count && !(empty_drop_target && (result.allied || known_empty)) && !orbit_landing) return {};
     result.texture = stack_texture_index(result.count, textures);
-    if (!result.contents_known && result.count) result.contents.push_back({{}, result.count, false});
+    // GHUD-S104: one unknown-unit cell per company type.
+    if (!result.contents_known) for (const auto& company : roster.unknown) {
+        const auto group = std::find_if(result.contents.begin(), result.contents.end(),
+            [&](const auto& row) { return row.unknown == company.kind; });
+        if (group == result.contents.end()) result.contents.push_back({{}, 1, false, company.kind, company.look});
+        else ++group->count;
+    }
     return result;
 }
 // GGS-05: an empty allied surface, or one known to be empty, becomes a receiver while ground units are held
@@ -61,13 +67,14 @@ inline std::optional<GroundStack> ground_stack(const sim::galactic::GalacticSnap
 inline std::optional<GroundStack> ground_drop_stack(const sim::galactic::GalacticSnapshot& snapshot,
     PlayerId local, ObjectId planet, std::size_t textures, ObjectId fleet,
     std::span<const ObjectId> stack = {}, bool surface_units_held = false,
-    std::span<const sim::galactic::FleetMemberRef> members = {}, const GroundRosterIndex* index = nullptr) {
-    if (!fleet) return ground_stack(snapshot, local, planet, textures, surface_units_held, false, index);
+    std::span<const sim::galactic::FleetMemberRef> members = {}, const GroundRosterIndex* index = nullptr,
+    const sim::galactic::UnknownUnitLookup& unknown_look = {}) {
+    if (!fleet) return ground_stack(snapshot, local, planet, textures, surface_units_held, false, index, unknown_look);
     const auto fleets = snapshot.fleets();
     const auto source = std::find_if(fleets.begin(), fleets.end(),
         [fleet](const auto& row) { return row.id == fleet; });
     if (source == fleets.end() || source->orbit != planet)
-        return ground_stack(snapshot, local, planet, textures, false, false, index);
+        return ground_stack(snapshot, local, planet, textures, false, false, index, unknown_look);
     bool selected_ground = members.empty();
     if (!members.empty() && snapshot.control() && snapshot.fleet_control()) for (const auto& ref : members) {
         const auto parent = std::find_if(fleets.begin(), fleets.end(),
@@ -83,7 +90,7 @@ inline std::optional<GroundStack> ground_drop_stack(const sim::galactic::Galacti
     }
     const bool landing = selected_ground && source != fleets.end() && source->orbit == planet
         && fleet_can_land(snapshot, local, fleet, stack);
-    return ground_stack(snapshot, local, planet, textures, surface_units_held || landing, landing, index);
+    return ground_stack(snapshot, local, planet, textures, surface_units_held || landing, landing, index, unknown_look);
 }
 // GGS-04: only observer-admitted local companies enter a seat command.
 inline std::vector<ObjectId> ground_stack_units(const GroundStack& stack) {

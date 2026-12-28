@@ -2,7 +2,9 @@
 #include "abi.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/presentation/shader_stage.hpp"
+#include <array>
 #include <bit>
+#include <atomic>
 #include <new>
 #include <stdexcept>
 #include <string_view>
@@ -14,6 +16,8 @@ struct CompilerSession::Impl {
     StageLimits limits;
     abi::Api api;
     CompilerIdentity identity;
+    std::uint32_t check_version{stage_check_version};
+    std::shared_ptr<RemoteTranslator> remote; // set: `api` holds no function
     std::optional<StageDiagnostic> unavailable;
     explicit Impl(Runtime value, StageLimits bounds)
         : runtime(std::move(value)), limits(bounds) {}
@@ -75,6 +79,10 @@ std::string hex(const Digest &digest);
 std::string bounded_text(const char *value, const StageLimits &limits,
                          DiagnosticPhase phase);
 std::vector<std::byte> options_manifest(const StageOptions &options);
+StageOptions read_options(std::span<const std::byte> manifest,
+                          const StageLimits &limits);
+void check_resolution(const StageOptions &asked, const StageOptions &resolved);
+void check_plan(const StageReflection &reflection, const StageOptions &plan);
 std::vector<std::byte> identity_manifest(const StageIdentity &identity);
 void validate_artifact(const StageArtifact &artifact,
                        const StageLimits &limits);
@@ -90,7 +98,14 @@ struct Scan {
     std::vector<abi::Pair> pairs;
     std::vector<ScannedSignature> input, output;
 };
+// A compiled stage whose framing is already checked holds only what Direct3D 9 allows for its version: instructions, registers,
+// write masks, modifiers, indices and declarations. Anything else is refused.
+void check_registers(std::span<const std::byte> bytes);
 Scan scan(Session &session, const assets::EffectProgram &program);
+// Everything of prepare() that comes before the scan.
+PreparedStageRequest request(Session &session,
+                             const assets::EffectProgram &program,
+                             const StageOptions &options);
 PreparedStageRequest prepare(Session &session,
                              const assets::EffectProgram &program,
                              const StageOptions &options,

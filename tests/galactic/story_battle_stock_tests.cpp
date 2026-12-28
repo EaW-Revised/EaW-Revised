@@ -229,8 +229,23 @@ struct Overlay {
     ~Overlay() { eawr::testing::remove_temp_directory(directory); }
 };
 
-// `tiny`: replace the mission's own plot with three events (hold ordinary victory, then win after three seconds, then
-// set the win flag on STORY_VICTORY) and no script, so the battle ends by itself.
+// `tiny`: replace the mission's own plot with a few events (hold ordinary victory, then win after three seconds, then set the
+// win flag on STORY_VICTORY), so the battle ends by itself. Its small script answers one event with a Story_Event whose
+// notification adds an objective that a second later is removed again (WST-139).
+constexpr std::string_view tiny_script = R"LUA(
+require("PGStoryMode")
+
+function Definitions()
+    StoryModeEvents = { Tiny_Ping = State_Tiny_Ping }
+end
+
+function State_Tiny_Ping(message)
+    if message == OnEnter then
+        Story_Event("TINY_PONG")
+    end
+end
+)LUA";
+
 std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, const std::string& change_type = {}) {
     const auto base = base_mounts();
     const auto plain = std::make_shared<const eawr::vfs::Vfs>(must(eawr::vfs::Vfs::mount(base)));
@@ -244,7 +259,10 @@ std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, cons
     write_text(folder.directory / "xml" / "story_campaign_underworld.xml", campaign_plot());
     if (tiny) {
         write_text(folder.directory / "xml" / "story_plots_underworld_m02_space.xml",
-            "<?xml version=\"1.0\" ?>\n<Story_Mode_Plots>\n\t<Active_Plot>Story_Underworld_M02_SPACE.xml</Active_Plot>\n</Story_Mode_Plots>\n");
+            "<?xml version=\"1.0\" ?>\n<Story_Mode_Plots>\n\t<Lua_Script>Tiny_Story_Probe</Lua_Script>\n"
+            "\t<Active_Plot>Story_Underworld_M02_SPACE.xml</Active_Plot>\n</Story_Mode_Plots>\n");
+        std::filesystem::create_directories(folder.directory / "scripts" / "story");
+        write_text(folder.directory / "scripts" / "story" / "tiny_story_probe.lua", std::string(tiny_script));
         write_text(folder.directory / "xml" / "story_underworld_m02_space.xml", "<?xml version=\"1.0\" ?>\n<Story>\n"
             + event("Tiny_Begin", "STORY_ELAPSED", {"0"}, "ENABLE_VICTORY", {"0"})
             + event("Tiny_No_Fog", "STORY_ELAPSED", {"1"}, "ENABLE_FOW", {"0"})
@@ -252,6 +270,14 @@ std::vector<eawr::vfs::MountSpec> overlay(const Overlay& folder, bool tiny, cons
             + event("Tiny_Reinforce_Again", "STORY_ELAPSED", {"2"}, "DISABLE_REINFORCEMENTS", {"0", "Underworld"})
             + event("Tiny_Win", "STORY_ELAPSED", {"3"}, "VICTORY", {"Underworld"})
             + event("Tiny_Flag", "STORY_VICTORY", {"Underworld"}, "SET_FLAG", {"Underworld_Mission_02_Win", "1"})
+            + event("Tiny_Ping", "STORY_ELAPSED", {"1"})
+            + "\t<Event Name=\"Tiny_Pong\">\n\t\t<Event_Type>STORY_AI_NOTIFICATION</Event_Type>\n"
+              "\t\t<Event_Param2>TINY_PONG</Event_Param2>\n\t</Event>\n"
+            + "\t<Event Name=\"Tiny_Pong_Goal\">\n\t\t<Event_Type>STORY_TRIGGER</Event_Type>\n\t\t<Reward_Type>ADD_OBJECTIVE</Reward_Type>\n"
+              "\t\t<Reward_Param1>TEXT_TINY_PONG</Reward_Param1>\n\t\t<Prereq>Tiny_Pong</Prereq>\n\t</Event>\n"
+            + "\t<Event Name=\"Tiny_Pong_Goal_Off\">\n\t\t<Event_Type>STORY_ELAPSED</Event_Type>\n\t\t<Event_Param1>1</Event_Param1>\n"
+              "\t\t<Reward_Type>REMOVE_OBJECTIVE</Reward_Type>\n\t\t<Reward_Param1>TEXT_TINY_PONG</Reward_Param1>\n"
+              "\t\t<Prereq>Tiny_Pong_Goal</Prereq>\n\t</Event>\n"
             + (change_type.empty() ? std::string{} : event("Tiny_Change", "STORY_ELAPSED", {"1"}, "CHANGE_OWNER", {change_type, "Rebel"}))
             + "</Story>\n");
     }
@@ -293,7 +319,7 @@ void story_battle(bool tiny) {
     int after_end = 0;
     std::uint64_t sequence = 1, reported_line = 0, speech_reports = 0;
     // The stock mission: Escape during the intro, once its first speech line has been heard (WST-122).
-    std::optional<std::uint64_t> escaped_at, objectives_at;
+    std::optional<std::uint64_t> escaped_at, objectives_at, pong_added_at, pong_removed_at;
     for (int i = 0; i < 6000 && after_end < 30; ++i) {
         if (const auto* battle = game->battle(); !tiny && battle && game->conflict() && !escaped_at && speech_reports > 0
             && battle->completed_tick() >= 120) {
@@ -313,6 +339,9 @@ void story_battle(bool tiny) {
                 if (const auto* type = std::get_if<std::string>(&command.arguments[0].data)) {
                     presented.push_back(*type);
                     if (*type == "ADD_OBJECTIVE" && !objectives_at && game->battle()) objectives_at = game->battle()->completed_tick();
+                    const auto* goal = command.arguments.size() > 1 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
+                    if (goal && *goal == "TEXT_TINY_PONG" && game->battle())
+                        (*type == "ADD_OBJECTIVE" ? pong_added_at : pong_removed_at) = game->battle()->completed_tick();
                 }
         if (const auto* battle = game->battle()) {
             battled = true;
@@ -339,8 +368,17 @@ void story_battle(bool tiny) {
     if (tiny) {
         expect(ended && result && result->winner == underworld, "WGS-130: the plot's VICTORY ends the battle for the Underworld");
         expect(unfogged, "WST-42: the plot's ENABLE_FOW 0 switches the battle's fog off");
+        expect(pong_added_at && pong_removed_at, "WST-55: the script's Story_Event reaches the plot (its objective comes and goes)");
+        // Retail M12: every objective a script notice completes is removed 150 frames later by its five-second event.
+        expect(pong_added_at && pong_removed_at && *pong_removed_at == *pong_added_at + 30,
+            "WST-139: the notice's objective is given in the tick of the call, a full second before its removal");
+        if (pong_added_at && pong_removed_at)
+            std::cerr << "tiny notice objective: added at " << *pong_added_at << ", removed at " << *pong_removed_at << '\n';
         expect(both_grounded && one_allowed,
             "WST-43: DISABLE_REINFORCEMENTS with no faction blocks both sides, and 0 with a faction allows that side again");
+        expect(story.reinforcement_blocked(rebel) && !story.reinforcement_blocked(underworld)
+                && story.state().fog_off == std::optional<bool>(true),
+            "WST-42/43: the ended battle leaves its reinforcement block and the fog switch to the campaign");
         expect(story.flag("Underworld_Mission_02_Win") == std::optional<std::int64_t>(1)
                 && story.triggered(plot_name, "TEST_MISSION_TWO_WON"),
             "WST-62: the mission's win flag reaches the galactic plots");
@@ -844,6 +882,11 @@ struct Walk {
             for (const auto& unit : units) if (unit.entity_id == id && hostile(unit.owner)) return &unit;
             return nullptr;
         };
+        // The place of a type in `priorities`, or its length: of the named kills in view the fleet takes the one listed first
+        // (Kuat: the three starbases, then the Falcon), so it does not leave a starbase half done to chase the Falcon (MIS-C5).
+        const auto rank = [&](const tt::TypeId type) {
+            return std::find(priorities.begin(), priorities.end(), upper(type_name(type))) - priorities.begin();
+        };
         // A named kill (`priorities`) the mission marks on the radar with a blip on the unit, wherever it is: the radar shows
         // it, as it shows the player.
         const auto blipped_priority = [&](const std::span<const tt::UnitState> all) -> const tt::UnitState* {
@@ -925,9 +968,7 @@ struct Walk {
                 const eawr::sim::math::Vec3 centre{Fixed::from_raw(static_cast<std::int64_t>(x / count * Fixed::scale)),
                     Fixed::from_raw(static_cast<std::int64_t>(y / count * Fixed::scale)), from.z};
                 for (const auto* enemy : theirs) {
-                    auto name = type_name(enemy->type_id);
-                    for (auto& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                    if (std::find(priorities.begin(), priorities.end(), name) != priorities.end()) focus = enemy;
+                    if (rank(enemy->type_id) < std::ssize(priorities) && (!focus || rank(enemy->type_id) <= rank(focus->type_id))) focus = enemy;
                 }
                 // A named kill out of view is hunted through the radar blip the mission puts on it (Kuat: the Falcon's once
                 // the Rebels turn), never through its hidden position.
@@ -1274,7 +1315,7 @@ struct Walk {
             if (prize != prizes.end()) {
                 const tt::UnitState* aim{};
                 for (const auto* enemy : theirs)
-                    if (std::find(priorities.begin(), priorities.end(), upper(type_name(enemy->type_id))) != priorities.end()) aim = enemy;
+                    if (rank(enemy->type_id) < std::ssize(priorities) && (!aim || rank(enemy->type_id) <= rank(aim->type_id))) aim = enemy;
                 if (!aim) aim = blipped_priority(units);
                 const auto big = [&](const tt::UnitState& ship) {
                     const auto* profile = battle->durability().find(ship.type_id);
@@ -2588,6 +2629,17 @@ void story_tutorial(const int minutes) {
     };
     using Type = gc::corruption_fixture::Type;
     if (!walk.event("Underworld_Tutorial_Unlock_Controls_00")) return report();
+    // The opening state spawns Urai Fen's team on Ryloth's surface and assembles it: the team is lifted into a fleet of its own
+    // in Ryloth's orbit (WST-98). The Defiler starts in orbit, as its unit always spawns there (WGS-80).
+    const auto in_orbit = [&](std::string_view type) {
+        const auto at = walk.holders(type);
+        return at.size() == 1 && at.front().fleet && !at.front().transit && at.front().planet == walk.planets.at("Ryloth");
+    };
+    expect(in_orbit("Urai_Fen"), "the tutorial's opening Assemble_Fleet lifts Urai Fen's team into orbit at Ryloth");
+    expect(in_orbit(walk.saboteur), "the tutorial's Defiler starts in orbit at Ryloth");
+    std::cerr << "  tutorial: controls handed over at tick " << walk.game.completed_tick() << "; Urai Fen "
+              << (in_orbit("Urai_Fen") ? "in orbit" : "not in orbit") << ", Defiler " << (in_orbit(walk.saboteur) ? "in orbit" : "not in orbit")
+              << " at Ryloth\n";
     // The entry event is perpetual (it arms again once it fires): the dialog event it leads to becomes active instead.
     if (!walk.send(walk.saboteur, "Mandalore_Prologue") || !walk.until([&] {
             return walk.game.story_engine()->active(walk.plot, "Underworld_Tutorial_Open_Corruption_Dialog"); }, 600,

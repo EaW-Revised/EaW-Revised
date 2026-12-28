@@ -619,6 +619,21 @@ void lan_overflow_human_keeps_its_seat() {
     eawr::skirmish::SetupSelection selection; selection.map = map.path; selection.slots = fixture.slots;
     const auto options = require(viewer::validated_lan_options(selection, std::span<const eawr::skirmish::SetupMap>(&map, 1)));
     expect(options.slots && options.slots->back().human, "overflow guest keeps human control through lobby validation");
+    {   // AB-45: the room carries each seat's own autofire preference into its row, and so into the staged options bytes.
+        auto staged = options; if (!staged.match) staged.match.emplace();
+        net::LobbySnapshot room; room.game = require(viewer::encode_lan_lobby_game(staged));
+        room.seats = {{0, sim::SeatId{1}, 1, {"host", "Rebel", 0, 0, 1}, false},
+            {1, sim::SeatId{2}, 3, {"guest", "Empire", 2, 1, 3, false}, false}};
+        const auto frame = require(net::decode_lobby_frame(require(net::encode_lobby_frame(net::LobbyRequest{
+            "room", 1, net::LobbyAction::select, room.seats.back().selection}))));
+        expect(std::get<net::LobbyRequest>(frame).selection == room.seats.back().selection,
+            "the preference survives the room wire format");
+        const auto agreed = require(viewer::decode_lan_lobby_game(room));
+        expect(agreed.slots->front().abilities_autofire && !agreed.slots->back().abilities_autofire,
+            "each seat's preference reaches its own row");
+        expect(require(viewer::encode_lan_lobby_game(agreed)) != room.game, "a changed preference prepares the match again");
+        fixture.slots.back().abilities_autofire = agreed.slots->back().abilities_autofire;
+    }
     eawr::skirmish::StartInputs inputs; inputs.map = fixture.map; inputs.map_sha256 = fixture.map_sha256;
     inputs.tables = &tables; inputs.lobby_colours.resize(3);
     for (unsigned team = 0; team < 2; ++team) {
@@ -643,6 +658,10 @@ void lan_overflow_human_keeps_its_seat() {
     expect(decoded.seats.back().player == 3 && canonical.departure_policy
         && canonical.departure_policy->humans == std::vector<tactical::PlayerId>{1, 3},
         "canonical LAN offer preserves the overflow player's command seat and departure policy");
+    const auto battle = require(net::decode_skirmish_setup(decoded.setup));
+    expect((battle.players.front().flags & tactical::player_flag_manual_abilities) == 0U
+        && (battle.players.back().flags & tactical::player_flag_manual_abilities) != 0U,
+        "the agreed offer carries each player's autofire preference");
 }
 
 void lan_ai_defaults_follow_authored_constraints() {
@@ -696,6 +715,23 @@ void lan_ai_defaults_follow_authored_constraints() {
         auto departed = require(viewer::decode_lan_lobby_game(state));
         expect(departed.slots->size() == 1 && viewer::lan_seat_kind(departed, 2) == viewer::LanSeatKind::open,
             "a departed human leaves an Open row and creates no AI player");
+        // #4576: what the room list counts on a four-seat map: AI and closed rows are filled, Open rows are not.
+        const auto counted = [&](const viewer::LanSeatKind third, const viewer::LanSeatKind fourth) {
+            auto rows = initial;
+            require(viewer::select_lan_seat_kind(rows, map, 3, 8, third)); require(viewer::select_lan_seat_kind(rows, map, 4, 8, fourth));
+            auto listed = options; listed.slots = rows.slots; listed.open_slots = rows.open_slots;
+            net::LobbySnapshot room; room.game = require(viewer::encode_lan_lobby_game(listed));
+            room.seats = {{0, sim::SeatId{1}, 1, {"host", "Rebel", 0, 0, 1}, false}, {1, sim::SeatId{2}, 2, {"guest", "Empire", 1, 1, 2}, false}};
+            const auto counts = viewer::lan_seat_counts(room, 4);
+            return std::pair{counts.filled, counts.total};
+        };
+        using Kind = viewer::LanSeatKind;
+        expect(counted(Kind::ai, Kind::ai) == std::pair{4U, 4U}, "two humans and two AI fill a room of four");
+        expect(counted(Kind::open, Kind::open) == std::pair{2U, 4U}, "Open rows stay free");
+        expect(counted(Kind::closed, Kind::open) == std::pair{3U, 4U}, "a closed row counts as unavailable");
+        net::LobbySnapshot campaign; campaign.game = {"Campaign", {'g', 'c', '5', ' '}}; campaign.seats = state.seats;
+        const auto counts = viewer::lan_seat_counts(campaign, 8);
+        expect(counts.filled == 1 && counts.total == 8, "a campaign room fills with its humans only");
         for (const auto version : {'1', '2'}) {
             state.game.options.front() = static_cast<std::uint8_t>(version);
             const auto old = viewer::decode_lan_lobby_game(state);
@@ -705,6 +741,21 @@ void lan_ai_defaults_follow_authored_constraints() {
         expect(!viewer::encode_lan_lobby_game(options), "a row cannot be both occupied and Open");
         options.open_slots = {4, 3};
         expect(!viewer::encode_lan_lobby_game(options), "vacant rows have one canonical ascending order");
+    }
+    {
+        // #3777: teammates may hold different factions while nobody is ready. Adding an AI is a staging edit like any other: only
+        // the slot structure counts, and the same-faction rule waits for Ready and Start.
+        auto mixed = initial;
+        mixed.slots[1].team = 0;
+        expect(mixed.slots[0].faction != mixed.slots[1].faction && !viewer::validated_lan_options(mixed, std::span<const eawr::skirmish::SetupMap>(&map, 1)),
+            "mixed-faction teammates cannot start");
+        require(viewer::select_lan_ai_level(mixed, map, 3, 8, 4));
+        expect(mixed.slots.size() == 3 && !mixed.slots.back().human && mixed.slots.back().slot == 3
+            && mixed.slots.back().difficulty == tactical::AiLevel::hard, "an AI row is added next to mixed-faction teammates");
+        expect(mixed.slots[0].faction == "Rebel" && mixed.slots[1].faction == "Empire" && mixed.slots[1].team == 0,
+            "adding the AI leaves both teammates' choices alone");
+        const auto refused = viewer::validated_lan_options(mixed, std::span<const eawr::skirmish::SetupMap>(&map, 1));
+        expect(!refused && refused.error().message.find("same faction") != std::string::npos, "the start rule still refuses the mixed team by name");
     }
     selection = initial;
     require(viewer::append_lan_ai_row(selection, map, 3, 8, true));
@@ -765,7 +816,8 @@ void lobby_refusal_and_placeholder_contracts() {
 void terminal_lobby_commands_are_inert() {
     stage = "terminal staging leave and commands";
     const auto initial = setup();
-    eawr::skirmish::FixtureOptions selected; selected.map = initial.skirmish->map; selected.match = initial.skirmish->match;
+    // The words in the map's name must not decide why the session ended.
+    eawr::skirmish::FixtureOptions selected; selected.map = "data/art/maps/closed version.ted"; selected.match = initial.skirmish->match;
     selected.slots = std::vector<eawr::skirmish::LobbySlot>{{1, "Rebel", 1, true, {}, 2}, {2, "Empire", 2, true, {}, 4}};
     eawr::skirmish::SetupMap map; map.path = *selected.map; map.metadata.capacity = 2;
     map.metadata.new_markers = true; map.metadata.start_positions.emplace(3);
@@ -780,6 +832,11 @@ void terminal_lobby_commands_are_inert() {
         host->pump_setup(selected); join->pump_setup({}); std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     expect(join->view().diagnostic_code == net::lobby_diagnostic(net::LobbyReason::invalid_choice, "").code, "local map refusal has a typed lobby diagnostic");
+    expect(join->view().reason == viewer::LanReason::refused, "a missing map is a refusal whatever the map is called");
+    const auto room = host->lobby_state();
+    expect(room && room->notice && room->notice->message.ends_with(": " + net::lobby_missing_map_diagnostic(*selected.map).message)
+        && room->snapshot.phase == net::LobbyPhase::staging && room->snapshot.seats.size() == 1,
+        "the host's open room says which map the player who left was missing");
     join->lobby_leave();
     expect(!join->lobby_ready(true) && !join->lobby_chat("after failure") && !join->lobby_kick(0)
         && !join->lobby_select({"name", "Rebel", 2, 1, 1}) && !join->lobby_game(selected), "terminal lobby mutators cannot touch drain-owned I/O");

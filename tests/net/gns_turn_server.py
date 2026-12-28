@@ -78,13 +78,14 @@ class Allocation:
         self.max_permission_peers = 0
         self.refreshes = 0
         self.dropped_without_permission = 0
-        self.relayed = 0
+        self.relayed = 0  # packets delivered to the client
+        self.sent = 0  # packets the client sent through its allocation
 
 
 class TurnServer(threading.Thread):
     def __init__(self, host, allocation_lifetime=6, permission_lifetime=6, username="eawr-turn-test",
                  password="eawr-turn-secret", realm="eawr.test", blackhole_after=None, nonce_lifetime=None,
-                 loss_pct=0.0, seed=1, denied_peers=()):
+                 loss_pct=0.0, seed=1, denied_peers=(), permission_outage=0.0):
         super().__init__(daemon=True)
         # Loss knob (relay-switch tests): the share of relayed packets, in each direction, the server silently drops; can be
         # changed while the server runs (set_loss), so a test can degrade a "provider" in the middle of a session. Seeded, so a
@@ -99,6 +100,12 @@ class TurnServer(threading.Thread):
         self.started = time.monotonic()
         self.stale_nonce_replies = 0
         self.denied_peers = set(denied_peers)
+        # Seconds, from the first CreatePermission on, in which the server answers none (a loss longer than the client's
+        # whole retransmit chain); everything else keeps working.
+        self.permission_outage = permission_outage
+        self.permission_outage_started = None
+        self.permission_requests_lost = 0
+        self.permission_recovered_after = None  # seconds from the end of the outage to the first answered request
         self.key = hashlib.md5(f"{username}:{realm}:{password}".encode()).digest()
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind((host, 0))
@@ -132,7 +139,7 @@ class TurnServer(threading.Thread):
             return [{"client": a.client, "relay_port": a.relay.getsockname()[1], "permission_requests": a.permission_requests,
                      "permission_successes": dict(a.permission_successes), "permission_denials": a.permission_denials,
                      "max_permission_peers": a.max_permission_peers,
-                     "refreshes": a.refreshes, "dropped": a.dropped_without_permission, "relayed": a.relayed}
+                     "refreshes": a.refreshes, "dropped": a.dropped_without_permission, "relayed": a.relayed, "sent": a.sent}
                     for a in self.allocations.values()]
 
     @property
@@ -191,6 +198,15 @@ class TurnServer(threading.Thread):
             LIFETIME, struct.pack("!I", self.allocation_lifetime))), client)
 
     def _permission(self, data, attributes, transaction, client):
+        if self.permission_outage > 0:
+            now = time.monotonic()
+            self.permission_outage_started = self.permission_outage_started or now
+            since_end = now - self.permission_outage_started - self.permission_outage
+            if since_end < 0:
+                self.permission_requests_lost += 1
+                return
+            if self.permission_recovered_after is None:
+                self.permission_recovered_after = since_end
         if not self._authorised(data, attributes, transaction, client, PERMISSION_ERROR, check_nonce=True):
             return
         allocation = self.allocations.get(client)
@@ -229,6 +245,7 @@ class TurnServer(threading.Thread):
             return
         if self._lost():
             return
+        allocation.sent += 1
         allocation.relay.sendto(payload, peer)
 
     def _from_peer(self, allocation, payload, peer):

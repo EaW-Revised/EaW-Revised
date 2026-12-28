@@ -30,7 +30,9 @@
 #include <array>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 #include <set>
@@ -44,6 +46,16 @@ static_assert(console_reveal_allowed(true, false, false) && console_reveal_allow
     && !console_reveal_allowed(true, true, false) && console_reveal_allowed(false, true, false));
 
 namespace {
+
+// These cases need a tick, not a speed: on a starved host the session thread may not run for many seconds (#11291). The bound
+// only stops a hung session. A failed or ended session returns at once, and the line says which of the two it was.
+[[nodiscard]] bool reached(const eawr::platform::LiveGameSession& game, const std::uint64_t tick) {
+    if (game.wait_for(tick, std::chrono::minutes(2))) return true;
+    const auto failure = game.failure();
+    std::cerr << "tick " << tick << " not reached, session at tick " << game.frame().session_tick << ": "
+              << (failure ? eawr::core::format_diagnostic(*failure) : std::string("no failure reported")) << std::endl;
+    return false;
+}
 
 void invading_transports_leave_the_orbit_card_until_resolution() {
     namespace gc = eawr::sim::galactic;
@@ -99,6 +111,50 @@ void invading_transports_leave_the_orbit_card_until_resolution() {
     const auto source = std::find_if(remaining.cards.begin(), remaining.cards.end(), [](const auto& row) { return row.fleet == 601; });
     assert(source != remaining.cards.end() && source->count == 2);
     assert(std::none_of(remaining.cards.begin(), remaining.cards.end(), [](const auto& row) { return row.fleet == 605; }));
+    {   // #7530: two landings of one tick open two conflicts; the second waits behind the first and stays hidden.
+        const auto ids = [](std::initializer_list<eawr::sim::EntityId> rows) { return std::vector<eawr::sim::EntityId>(rows); };
+        const auto second_planet = setup.planets.at(1).id;
+        assert(second_planet != 101);
+        auto elsewhere = setup.fleets.back();
+        elsewhere.id = 606; elsewhere.orbit = second_planet;
+        elsewhere.members = {{7002, 1000}};
+        std::erase_if(setup.fleets.front().members, [](const auto& row) { return row.id == 7002; });
+        setup.fleets.push_back(elsewhere);
+        const auto view_of = [](eawr::sim::EntityId id, gc::PlanetId planet) {
+            auto row = std::make_shared<eawr::campaign::PendingConflictView>();
+            row->conflict.id = id; row->conflict.planet = planet;
+            row->conflict.invader = 1; row->conflict.defender = 2;
+            row->conflict.layer = eawr::campaign::BattleLayer::land;
+            return row;
+        };
+        using Kind = gc::GalacticEventKind;
+        const std::vector<gc::GalacticEvent> both{{0, Kind::land_conflict_requested, {}, 605, 2, 101},
+            {0, Kind::land_conflict_requested, {}, 606, 3, second_planet},
+            {0, Kind::planet_combat_begin, {}, 101, 0, 9001}, {0, Kind::planet_combat_begin, {}, second_planet, 0, 9002}};
+        OrbitLandingView queue;
+        eawr::platform::LiveGameFrame ticks;
+        ticks.latest = make(both);
+        ticks.pending_conflict = view_of(9001, 101);
+        assert(queue.observe(ticks) == ids({7001, 7002}));
+        ticks.latest = make({});
+        assert(queue.observe(ticks) == ids({7001, 7002})); // the request events have expired
+        ticks.pending_conflict.reset();
+        assert(queue.observe(ticks).empty()); // nothing is open between the two
+        ticks.pending_conflict = view_of(9002, second_planet);
+        assert(queue.observe(ticks) == ids({7002})); // the first one's survivors are back
+        ticks.pending_conflict.reset();
+        assert(queue.observe(ticks).empty());
+        ticks.pending_conflict = view_of(9003, second_planet);
+        assert(queue.observe(ticks).empty()); // an answered request never hides anything in a later conflict
+        // A landing that opened no conflict is forgotten at once, also when its planet sees a later one.
+        OrbitLandingView refused;
+        ticks.latest = make({both[0], both[1], both[2]});
+        ticks.pending_conflict = view_of(9001, 101);
+        assert(refused.observe(ticks) == ids({7001}));
+        ticks.latest = make({});
+        ticks.pending_conflict = view_of(9002, second_planet);
+        assert(refused.observe(ticks).empty());
+    }
 }
 
 [[nodiscard]] bool same(float a, float b);
@@ -135,6 +191,7 @@ void ggs_02_known_ground_counts_and_ggs_04_local_launches() {
             // GGS-04 never turns this count-only enemy badge into a local launch source.
             assert(!stack->contents_known && stack->companies.empty());
             assert(stack->contents.size() == 1 && !stack->contents.front().type);
+            assert(stack->contents.front().unknown == 0U && stack->contents.front().count == 2);
             assert(ground_stack_units(*stack).empty());
         } else if (std::string_view(fixture) == "ground-foreign") {
             assert(stack->contents_known && ground_stack_units(*stack).empty());
@@ -174,6 +231,39 @@ void ggs_02_known_ground_counts_and_ggs_04_local_launches() {
     }
 }
 
+// GHUD-S104: a ground force known by its size alone gives one unknown unit per company type on the hover card and one per
+// company on the pads. The type and the company's identity stay behind.
+void unknown_ground_companies_are_counted_per_type() {
+    namespace gc = eawr::sim::galactic;
+    auto setup = synthetic_live_setup();
+    std::vector<gc::FleetDisplayType> traits;
+    std::vector<gc::FleetDisplayVisibility> visibility;
+    std::map<gc::TypeId, std::string> names;
+    configure_ground_fixture(setup, 1, "ground-unknown", traits, visibility, names);
+    const gc::GalacticSnapshot snapshot(0, {}, setup.players, setup.planets, setup.routes, setup.fleets,
+        {}, {}, setup.fleet_control, {}, {}, {}, {}, {}, setup.control, {}, {}, setup.observer);
+    const gc::UnknownUnitLookup look = [](const gc::TypeId type) {
+        gc::UnknownUnitLook result; result.no_icon = type == 1002;
+        return result;
+    };
+    const auto roster = ground_roster(snapshot, 1, 101, nullptr, look);
+    assert(roster.count_known && !roster.contents_known && roster.companies.empty() && roster.count == 3U);
+    assert(roster.unknown.size() == 3 && roster.unknown[0].kind == 0 && roster.unknown[1].kind == 1 && roster.unknown[2].kind == 0);
+    assert(!roster.unknown[0].look.no_icon && roster.unknown[1].look.no_icon);
+    const auto stack = ground_stack(snapshot, 1, 101, 6, false, false, nullptr, look);
+    assert(stack && stack->count == 3 && stack->companies.empty() && stack->contents.size() == 2);
+    assert(!stack->contents[0].type && stack->contents[0].unknown == 0U && stack->contents[0].count == 2);
+    assert(!stack->contents[1].type && stack->contents[1].unknown == 1U && stack->contents[1].count == 1 && stack->contents[1].look.no_icon);
+    assert(ground_stack_units(*stack).empty());
+    // Known contents: companies, and nothing unknown.
+    auto known = synthetic_live_setup();
+    configure_ground_fixture(known, 1, "ground-contents", traits, visibility, names);
+    const gc::GalacticSnapshot open(0, {}, known.players, known.planets, known.routes, known.fleets,
+        {}, {}, known.fleet_control, {}, {}, {}, {}, {}, known.control, {}, {}, known.observer);
+    const auto seen = ground_roster(open, 1, 101, nullptr, look);
+    assert(seen.contents_known && seen.companies.size() == 2 && seen.unknown.empty());
+}
+
 // #10790: the index a pass over every planet uses answers exactly as the scans do, for every seat's player and planet.
 void indexed_ground_rosters_match_the_scans(const eawr::sim::galactic::GalacticSnapshot& snapshot) {
     for (const auto& player : snapshot.players()) {
@@ -190,6 +280,7 @@ void indexed_ground_rosters_match_the_scans(const eawr::sim::galactic::GalacticS
             for (std::size_t at = 0; at < scanned.companies.size(); ++at)
                 assert(indexed.companies[at].id == scanned.companies[at].id && indexed.companies[at].type == scanned.companies[at].type
                     && indexed.companies[at].owner == scanned.companies[at].owner);
+            assert(indexed.unknown == scanned.unknown);
             const auto stack = ground_stack(snapshot, player.player_id, planet.id, 6, true);
             const auto from_index = ground_stack(snapshot, player.player_id, planet.id, 6, true, false, &index);
             assert(bool(stack) == bool(from_index));
@@ -255,7 +346,7 @@ void empty_ground_slot_returns_only_while_ground_units_are_held() {
     const auto submit = [&](auto order, std::uint64_t tick) {
         game->submit(eawr::platform::LiveGameOrder{gc::SeatId{1}, order, {}});
         game->advance_to(tick);
-        assert(game->wait_for(tick, std::chrono::seconds(5)));
+        assert(reached(*game, tick));
         assert(game->rejected_orders().empty());
     };
     submit(gc::LaunchFromSurface{{8001, 8002}, 601, 0}, 1);
@@ -321,7 +412,7 @@ void empty_owned_planet_without_a_base_is_a_ground_receiver() {
     assert(started);
     auto game = std::move(started).value();
     game->advance_to(2);
-    assert(game->wait_for(2, std::chrono::seconds(5)));
+    assert(reached(*game, 2));
     const auto snapshot = game->frame(gc::SeatId{1}).latest;
     assert(snapshot);
     indexed_ground_rosters_match_the_scans(*snapshot);
@@ -578,7 +669,7 @@ void paused_departure_is_transit_at_route_start_until_resume() {
     const auto submit = [&](auto order, std::uint64_t tick) {
         game->submit(eawr::platform::LiveGameOrder{gc::SeatId{1}, order, {}});
         game->advance_to(tick);
-        assert(game->wait_for(tick, std::chrono::seconds(5)));
+        assert(reached(*game, tick));
     };
     submit(gc::PauseGalaxy{}, 1);
     submit(gc::MoveFleet{601, {101,102}, std::nullopt}, 2);
@@ -596,7 +687,7 @@ void paused_departure_is_transit_at_route_start_until_resume() {
     submit(gc::ResumeGalaxy{}, 3);
     // WGM-29 may spend the first service setting its heading, without translation.
     game->advance_to(4);
-    assert(game->wait_for(4, std::chrono::seconds(5)));
+    assert(reached(*game, 4));
     const auto resumed = game->frame().latest;
     const auto moving = std::find_if(resumed->fleets().begin(), resumed->fleets().end(), [](const auto& row) { return row.id == 601; });
     assert(moving != resumed->fleets().end());
@@ -632,6 +723,31 @@ void planet_bonus_metadata_survives_view_projection() {
         [&](const auto& row) { return row.id == metadata.planets.front().id; });
     assert(projected != live.view->planets.end() && projected->ability.title == "Popup title"
         && projected->ability.description_key == "KEY_B");
+}
+
+// #10492: the synthetic galaxy publishes no observer, so nothing decides which fleets are known. Only the fixture flag
+// draws them; a snapshot without an observer stays empty without it, and an observer keeps its filter with it.
+void synthetic_fleets_draw_without_an_observer_only_for_the_fixture() {
+    namespace gc = eawr::sim::galactic;
+    auto setup = synthetic_live_setup();
+    const auto metadata = synthetic_galaxy();
+    const gc::GalacticSnapshot unobserved(1, {}, setup.players, setup.planets, setup.routes, setup.fleets, {});
+    assert(!unobserved.observer());
+    const auto hidden = build_live_view(unobserved, metadata, 1, synthetic_neutral_owner);
+    assert(hidden.view && hidden.view->fleets.empty());
+    FleetMapVisibility fixture;
+    fixture.unobserved_fixture = true;
+    const auto drawn = build_live_view(unobserved, metadata, 1, synthetic_neutral_owner, {}, fixture);
+    assert(drawn.view && drawn.view->fleets.size() == 6);
+    std::size_t fleets = 0, members = 0, setup_members = 0; // a marker groups the fleets of one owner at one planet
+    for (const auto& marker : drawn.view->fleets) { fleets += marker.fleets; members += marker.members; }
+    for (const auto& fleet : setup.fleets) setup_members += fleet.members.size();
+    assert(fleets == setup.fleets.size() && members == setup_members);
+    const gc::GalacticSnapshot observed(1, {}, setup.players, setup.planets, setup.routes, setup.fleets,
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, gc::ObserverSetup{});
+    assert(observed.observer());
+    const auto filtered = build_live_view(observed, metadata, 1, synthetic_neutral_owner, {}, fixture);
+    assert(filtered.view && filtered.view->fleets.empty());
 }
 
 // #7187 / WGCH-143: a destroyed planet is drawn with the destroyed-state model its type authors; an intact planet, and a
@@ -730,6 +846,28 @@ void corruption_attachment_edges_and_events_follow_admitted_facts() {
     facts.seat = 1; facts.planets.clear(); facts.effects.clear();
     visuals.update(view, facts);
     assert(visuals.attachments.empty()); // Unpublished state never supplies a guessed particle.
+}
+
+// WGP-22/50 (legacy #3888): a carried-out sabotage or super weapon hack leaves its authored effect on the planet, once.
+void ability_map_effects() {
+    using Notice = eawr::sim::galactic::GalacticFeedbackNotice;
+    using Ability = eawr::sim::galactic::AbilityKind;
+    const AbilityEffectTypes types{"Mod_Sabotage", "Mod_Hack"};
+    const auto notice = [](const Ability ability, const std::uint32_t player, const eawr::sim::galactic::PlanetId planet) {
+        Notice row{}; row.kind = Notice::Kind::ability_effect; row.ability = ability; row.player = player; row.planet = planet;
+        return row;
+    };
+    const auto sabotage = ability_effect(notice(Ability::structure_sabotage, 1, 7), 1, types);
+    assert(sabotage && sabotage->kind == GalacticEffectKind::sabotage && sabotage->particle_type == "Mod_Sabotage");
+    const auto hack = ability_effect(notice(Ability::superweapon_hack, 1, 7), 1, types);
+    assert(hack && hack->kind == GalacticEffectKind::superweapon_hack && hack->particle_type == "Mod_Hack");
+    assert(!ability_effect(notice(Ability::structure_sabotage, 2, 7), 1, types)); // addressed to another player's map
+    assert(!ability_effect(notice(Ability::structure_sabotage, 1, 0), 1, types)); // no planet
+    assert(!ability_effect(notice(Ability::technology_theft, 1, 7), 1, types)); // an ability without a map effect
+    for (const auto other : {Notice::Kind::sabotage_success, Notice::Kind::hack_success, Notice::Kind::planet_destroyed})
+        assert(!ability_effect({other, 1, 7}, 1, types)); // the cue notices show nothing
+    assert(!ability_effect(notice(Ability::structure_sabotage, 1, 7), 1, {})); // a mod that authors none
+    assert(!ability_effect(notice(Ability::superweapon_hack, 1, 7), 1, {}));
 }
 
 void corruption_parameters_and_retained_pairs() {
@@ -910,19 +1048,19 @@ void transit_fixture_moves_before_repausing() {
     auto game = std::move(started).value();
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{1}, eawr::sim::galactic::PauseGalaxy{}, {}});
     game->advance_to(1);
-    assert(game->wait_for(1, std::chrono::seconds(5)));
+    assert(reached(*game, 1));
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{1}, eawr::sim::galactic::ResumeGalaxy{}, {}});
     game->advance_to(2);
-    assert(game->wait_for(2, std::chrono::seconds(5)));
+    assert(reached(*game, 2));
     assert(game->frame().latest->clock().pause_depth == 0);
     const auto target = game->frame().session_tick + 1;
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{1},
         eawr::sim::galactic::MoveFleet{601, {101,102}, std::nullopt}, {}});
     game->advance_to(target);
-    assert(game->wait_for(target, std::chrono::seconds(5)));
+    assert(reached(*game, target));
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{1}, eawr::sim::galactic::PauseGalaxy{}, {}});
     game->advance_to(target + 1);
-    assert(game->wait_for(target + 1, std::chrono::seconds(5)));
+    assert(reached(*game, target + 1));
     const auto frame = game->frame();
     assert(frame.session_tick == target + 1 && frame.latest->clock().pause_depth == 1);
     assert(game->rejected_orders().empty());
@@ -1051,6 +1189,11 @@ void live_fleets_follow_observer_presence_and_transit_visibility() {
     assert(marker_fleets(*view.view) == view.view->shown_fleets.size());
     assert(std::is_sorted(view.view->shown_fleets.begin(), view.view->shown_fleets.end(),
         [](const auto& a, const auto& b) { return a.fleet < b.fleet; }));
+    for (const auto& row : view.view->shown_fleets) { // #10012: the planet the map shows it at, and only a count the map knows
+        const auto fleet = std::find_if(setup.fleets.begin(), setup.fleets.end(), [&](const auto& item) { return item.id == row.fleet; });
+        assert(fleet != setup.fleets.end() && row.orbit == std::optional<ObjectId>(fleet->orbit));
+        assert(row.members == (row.fleet == 603 ? 0U : fleet->members.size()));
+    }
     {
         // An empty own fleet is a hidden object: the map groups it into its orbit marker, the console never names it.
         auto hidden = setup;
@@ -1333,7 +1476,7 @@ void galaxy_reveal_leaves_a_seeded_session_untouched() {
         std::size_t revealed_fleets = 0;
         for (std::uint64_t tick = 1; tick <= 90; ++tick) {
             game->advance_to(tick);
-            assert(game->wait_for(tick, std::chrono::seconds(5)));
+            assert(reached(*game, tick));
             if (!reveal) continue;
             const auto shown = reveal_snapshot(game->frame().latest);
             const auto built = build_live_view(*shown, synthetic_galaxy(), 1, synthetic_neutral_owner, {},
@@ -1364,13 +1507,13 @@ void live_snapshots_replace_dynamic_fixture_fields() {
     const auto before = game->frame().latest;
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{2}, eawr::sim::galactic::PauseGalaxy{}, {}});
     game->advance_to(1);
-    assert(game->wait_for(1, std::chrono::seconds(5)));
+    assert(reached(*game, 1));
     const auto paused = game->frame().latest;
     assert(paused->clock().pause_depth == 1 && paused->clock().galactic_frame == 0);
     assert(!paused->events().empty());
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{2},
         eawr::sim::galactic::DebugSetPlanetOwner{101, 2}, {}});
-    assert(game->wait_for(2, std::chrono::seconds(5)));
+    assert(reached(*game, 2));
     const auto changed = game->frame().latest;
     const auto metadata = synthetic_galaxy();
     const auto first = build_live_view(*changed, metadata, 1, synthetic_neutral_owner);
@@ -1384,7 +1527,7 @@ void live_snapshots_replace_dynamic_fixture_fields() {
     assert(before->planets().front().owner == 1); // retained publication never mutates
     game->submit(eawr::platform::LiveGameOrder{eawr::sim::SeatId{2}, eawr::sim::galactic::ResumeGalaxy{}, {}});
     game->advance_to(12);
-    assert(game->wait_for(12, std::chrono::seconds(5)));
+    assert(reached(*game, 12));
     assert(game->frame().latest->clock().pause_depth == 0);
     assert(game->frame().latest->clock().galactic_frame > 0);
     game->stop();
@@ -2227,7 +2370,7 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
         setup.observer->records.push_back(record);
     }
     gc::EconomyForecast forecast;
-    forecast.player = 1;
+    forecast.player = 1; forecast.credit_multiplier = whole(2);
     for (const gc::PlanetId id : {gc::PlanetId{101}, gc::PlanetId{102}}) {
         gc::PlanetIncomeForecast row;
         row.planet = id; row.basic = whole(40); row.actual = whole(190);
@@ -2265,6 +2408,12 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
     const auto* open_own = row_of(*revealed, 101);
     assert(open_own && open_own->actual && *open_own->actual == whole(190));
     assert(row_of(*truth, 102) && !row_of(*truth, 102)->actual);
+    // The reveal view reads the publication's own rows, however often it is derived; the rest of the forecast is the same.
+    assert(revealed->economy_forecast() == truth->unfiltered_economy_forecast().get());
+    assert(reveal_snapshot(truth)->economy_forecast() == revealed->economy_forecast());
+    assert(revealed->economy_forecast()->credit_multiplier == whole(2) && truth->economy_forecast()->credit_multiplier == whole(2));
+    // The multiplier is the view player's: the enemy's figure is the one before the owner's multiplier (DEV-31).
+    assert(row_of(*revealed, 102)->actual == whole(190));
 }
 
 int main() {
@@ -2276,6 +2425,7 @@ int main() {
     hostile_ground_slot_shows_while_a_landing_fleet_is_held();
     empty_owned_planet_without_a_base_is_a_ground_receiver();
     ggs_09_sanitized_ground_representatives();
+    unknown_ground_companies_are_counted_per_type();
     ggs_09_native_fixture_qualifies_all_live_combat_queries();
     ghud_s102_ground_popup_rows_mark_stealth_companies();
     pause_preview_matches_published_policy_and_holds();
@@ -2284,8 +2434,10 @@ int main() {
     pathfinder_slot_contracts();
     native_ai_is_on_by_default_and_off_disables_it();
     planet_bonus_metadata_survives_view_projection();
+    synthetic_fleets_draw_without_an_observer_only_for_the_fixture();
     destroyed_planet_selects_its_authored_destroyed_model();
     corruption_attachment_edges_and_events_follow_admitted_facts();
+    ability_map_effects();
     corruption_parameters_and_retained_pairs();
     corruption_projection_rejects_undiscovered_and_other_observers();
     corruption_links_follow_the_planet_graph_not_only_drawn_routes();

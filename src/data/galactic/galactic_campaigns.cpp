@@ -81,6 +81,8 @@ void load_campaigns(const Catalog& catalog, GalacticData& data) {
         campaign.supports_custom_settings = record.boolean("Supports_Custom_Settings");
         campaign.minimum_custom_tech = record.whole("Min_Custom_Tech_Level");
         campaign.maximum_custom_tech = record.whole("Max_Custom_Tech_Level");
+        campaign.minimum_custom_credits = record.whole("Min_Custom_Starting_Credits");
+        campaign.maximum_custom_credits = record.whole("Max_Custom_Starting_Credits");
         campaign.show_completed_tab = record.boolean("Show_Completed_Tab");
         campaign.tutorial = record.boolean("Tutorial");
         campaign.camera_shift_x = record.number("Camera_Shift_X");

@@ -91,25 +91,28 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
             events.push_back(destruction_event(tick, EventKind::unit_destroyed, parent->state));
             replaced_children.push_back(parent_id);
         } else {
-            const auto before = parent->state;
-            // WNO-23/42: surviving-pad reclamation is also a real ownership transfer.
-            // This notification visits only the child-death event and held bonus objects.
-            std::map<EntityId, TypeId> containers;
-            for (const auto& account : staging_->ledgers.value()) for (const auto& held : account.completed) {
-                if (const auto* host = pad_survivor(held.station)) containers.emplace(held.station, host->state.type_id);
+            // WBP-28: only a capture point goes neutral. Any other pad stays with its owner, who can build there again.
+            if (profile->captures) {
+                const auto before = parent->state;
+                // WNO-23/42: surviving-pad reclamation is also a real ownership transfer.
+                // This notification visits only the child-death event and held bonus objects.
+                std::map<EntityId, TypeId> containers;
+                for (const auto& account : staging_->ledgers.value()) for (const auto& held : account.completed) {
+                    if (const auto* host = pad_survivor(held.station)) containers.emplace(held.station, host->state.type_id);
+                }
+                std::vector<CombatBonuses> categories(impl_->bonus_categories.size());
+                const auto bonuses = impl_->command_bonuses_for(*parent, impl_->command_ledger,
+                    staging_->ledgers.value(), containers, categories, nullptr, true, impl_->economy.pads.neutral);
+                if (const auto changed = impl_->transfer_owner(*parent, impl_->economy.pads.neutral, bonuses); !changed) {
+                    transfer_error = changed.error();
+                    return false;
+                }
+                track_victory_change(&before, &parent->state, true);
+                if (before.owner != parent->state.owner)
+                    events.push_back(Event{tick, EventKind::pad_captured, parent->state.owner, before.owner, parent_id});
+                state.target = impl_->economy.pads.neutral;
+                state.progress = {};
             }
-            std::vector<CombatBonuses> categories(impl_->bonus_categories.size());
-            const auto bonuses = impl_->command_bonuses_for(*parent, impl_->command_ledger,
-                staging_->ledgers.value(), containers, categories, nullptr, true, impl_->economy.pads.neutral);
-            if (const auto changed = impl_->transfer_owner(*parent, impl_->economy.pads.neutral, bonuses); !changed) {
-                transfer_error = changed.error();
-                return false;
-            }
-            track_victory_change(&before, &parent->state, true);
-            if (before.owner != parent->state.owner)
-                events.push_back(Event{tick, EventKind::pad_captured, parent->state.owner, before.owner, parent_id});
-            state.target = impl_->economy.pads.neutral;
-            state.progress = {};
             state.cooldown_start = profile->rebuild_frames != 0 ? tick : 0;
             state.cooldown_until = profile->rebuild_frames != 0 ? tick + profile->rebuild_frames : 0;
             const auto instance = std::lower_bound(instances.begin(), instances.end(), parent_id,
@@ -485,6 +488,7 @@ core::Result<void> session_detail::Tick::economy() {
     });
     std::erase_if(arrivals, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
     std::erase_if(staging_->departures, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
+    std::erase_if(staging_->sensor_jams, [&](const auto& entry) { return survivor(entry.first) == nullptr; });
     // WPR-33/55: queues reuse flat partition scratch; buys shared one census with ordered deltas.
     const bool queued_production = std::any_of(ledgers.begin(), ledgers.end(), [&](const PlayerEconomy& ledger) {
         return std::any_of(ledger.queues.begin(), ledger.queues.end(), [&](const auto& queue) {
@@ -751,7 +755,9 @@ core::Result<void> session_detail::Tick::bonuses() {
     const bool command_events = !impl_->economy.command_bonuses.empty()
         && (next_id != impl_->next_id || survivors.size() != impl_->handles.size() || campaign_birth);
     if (command_events) {
-        auto ledger = impl_->update_command_ledger(survivors, campaign_birth ? 0 : impl_->next_id, executor);
+        // WBR-01/05: the staged accounts, so a held reveal upgrade counts from the tick that completes, replaces or loses it.
+        auto ledger = impl_->update_command_ledger(survivors, campaign_birth ? 0 : impl_->next_id, executor,
+            &ledgers, {}, &named_ability_locks_);
         if (!ledger) return core::Result<void>::failure(ledger.error());
         bonuses_.value().command_ledger.emplace(std::move(ledger).value());
     }

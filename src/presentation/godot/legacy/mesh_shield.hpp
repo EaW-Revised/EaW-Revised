@@ -109,6 +109,7 @@ inline constexpr Family family{
     .opaque = false,
     .transparent = true,
     .receives_shadows = false,
+    .keeps_strength = true,
     .binding_textures = textures,
     .bone_space_normals = true,
     .shader = &shader,

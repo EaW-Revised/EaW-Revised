@@ -1,4 +1,5 @@
 #include "eawr/presentation/particles/map_effect_plan.hpp"
+#include "eawr/presentation/particles/prewarmed_capacity.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -45,11 +46,14 @@ struct Fixture {
         scene::Transform transform;
         transform.matrix = translated(10, 20, 30);
         placement.transform = transform;
-        for (const auto& name : names) {
-            model.proxies.push_back({name, 0, true, false});
-            placement.effects.push_back({name, "data/art/models/" + name + ".alo", 0, false});
-            effects.push_back({EffectKind::particle, 3});
-        }
+        for (const auto& name : names) add(name);
+    }
+
+    void add(const std::string& name, const std::size_t requested = 3,
+             const std::size_t limit = std::numeric_limits<std::size_t>::max()) {
+        model.proxies.push_back({name, 0, true, false});
+        placement.effects.push_back({name, "data/art/models/" + name + ".alo", 0, false});
+        effects.push_back(limited_effect_evidence(EffectKind::particle, requested, limit));
     }
 
     std::vector<std::uint8_t> hardpoint_hidden;
@@ -199,9 +203,91 @@ void attached_model_frame() {
     expect(f.run().records[0].status == MapEffectStatus::admitted,
         "recursive emitter-type visibility can show an attached proxy");
 }
+
+// #12302: a land map plans with what its points ask for. The viewer passes the protection limits; here they are small.
+// The sizes the viewer uses: the request of the effect's own data and the budget of a land map with the default share of
+// 8192 for its own placements. Either former rule fails here: at least 256 per effect, or 8192 for all of them.
+void land_map_draws_every_point() {
+    EmitterDefinition lamp;
+    lamp.creator_id = 34; lamp.particles_per_interval = 1; lamp.spawn_interval = 1.0F; lamp.stop_time = 0.0F; lamp.lifetime = 1.0F;
+    EmitterDefinition smoke = lamp;
+    smoke.particles_per_interval = 100; smoke.lifetime = 3.0F;
+    SystemDefinition light, chimney;
+    light.emitters = {lamp};
+    chimney.emitters = {smoke};
+    const std::size_t small = authored_request(light), large = authored_request(chimney);
+    expect(small < 10 && large > 300 && large < 500, "the two effects ask for what they keep alive");
+    Fixture f{};
+    for (int point = 0; point < 60; ++point) f.add("Light", small, map_effect_particle_limit);
+    for (int point = 0; point < 40; ++point) f.add("Chimney", large, map_effect_particle_limit);
+    const auto p = f.run(land_attached_budget(8192, 0, false));
+    expect(p.records.size() == 100 && p.allocated_capacity == 60 * small + 40 * large && p.allocated_capacity > 8192,
+        "a land map draws more than 32 points and more than 8192 particles");
+    for (const auto& record : p.records)
+        expect(record.status == MapEffectStatus::admitted && record.authored_capacity == 0, "every point gets what it asks for");
+    expect(land_attached_budget(8192, 100, true) == 8092 && land_attached_budget(8192, 9000, true) == 0
+        && land_attached_budget(8192, 9000, false) == land_map_particle_limit - 9000, "an explicit total stays a hard control");
+    expect(map_effect_budget_notes(p, "data/art/maps/test.ted", "base").empty(), "a map without a loss reports nothing");
+}
+
+void points_without_budget_are_reported() {
+    // One point too large for what is left does not take the smaller ones behind it along.
+    Fixture f{"First", "Huge", "Huge", "Smoke", "Fire", "Steam", "Spark", "Dust", "Last"};
+    for (std::size_t index = 1; index < 8; ++index) f.effects[index].requested_capacity = 50;
+    const auto p = f.run(6);
+    expect(p.records.front().status == MapEffectStatus::admitted && p.records.back().status == MapEffectStatus::admitted
+        && p.allocated_capacity == 6, "the points that still fit are drawn");
+    const auto notes = map_effect_budget_notes(p, "data/art/maps/test.ted", "a-mod");
+    expect(notes.size() == 1, "one note per map and reason, however many points");
+    const auto& note = notes.front();
+    expect(note.code == "EAWR-LOAD-1242" && note.tag == "particle-budget" && note.layer.mod_id == "a-mod"
+        && note.file == "data/art/maps/test.ted" && note.object == note.file, "the note names the map and its layer");
+    expect(note.classification == core::LoadCategory::unknown_degrade && note.action == core::LoadAction::skipped_placement
+        && note.phase == core::LoadPhase::load, "a warning about skipped placements");
+    expect(note.authored_value == "7 effect points"
+        && note.message == "7 effect points of the map: not drawn, the map's particle budget is used up"
+                           " (Huge, Smoke, Fire, Steam, Spark)", "the count and the first five different names");
+}
+
+void protection_limits() {
+    const auto kept = limited_effect_evidence(EffectKind::particle, 65536, 65536);
+    expect(kept.requested_capacity == 65536 && kept.authored_capacity == 0, "an effect at the limit is not cut");
+    Fixture f{};
+    f.add("Absurd", std::numeric_limits<std::size_t>::max(), 65536);
+    f.add("Absurd", 65537, 65536);
+    f.add("Light", 2, 65536);
+    const auto p = f.run(1048576);
+    expect(p.records[0].status == MapEffectStatus::admitted && p.records[0].capacity == 65536
+        && p.records[0].authored_capacity == std::numeric_limits<std::size_t>::max() && p.records[1].capacity == 65536
+        && p.records[2].capacity == 2 && p.allocated_capacity == 131074, "an absurd effect gets the limit, not its request");
+    const auto notes = map_effect_budget_notes(p, "data/art/maps/test.ted", {});
+    expect(notes.size() == 1 && notes[0].tag == "particle-limit" && notes[0].layer.mod_id == "stock"
+        && notes[0].message == "2 effect points of the map: drawn with fewer particles than the effect asks for (Absurd)",
+        "the cut is reported, and a point that got its request is not");
+    expect(notes[0].action == core::LoadAction::clamped, "an effect with fewer particles is drawn, not skipped");
+    // Both protections at once: the reasons stay apart.
+    const auto both = map_effect_budget_notes(f.run(65536), "data/art/maps/test.ted", {});
+    expect(both.size() == 2 && both[0].tag == "particle-budget" && both[0].authored_value == "2 effect points"
+        && both[1].tag == "particle-limit" && both[1].authored_value == "1 effect point", "one note per reason");
+}
+
+void reported_points_name_their_reason() {
+    expect(!map_effect_points_note("map.ted", "base", {"unprepared", "not drawn", {}}), "no point, no note");
+    const auto note = map_effect_points_note("map.ted", "base", {"unprepared", "not drawn", {"Smoke"}});
+    expect(note && note->tag == "unprepared" && note->effective_value == "not drawn"
+        && note->message == "1 effect point of the map: not drawn (Smoke)" && note->action == core::LoadAction::skipped_placement,
+        "a single point reads as one");
+    const auto models = map_effect_points_note("map.ted", "base",
+        {"missing-model", "not drawn", {"Rock", "Rock"}, core::LoadAction::skipped_placement, "object"});
+    expect(models && models->message == "2 objects of the map: not drawn (Rock)", "a missing model is not called an effect");
+}
 } // namespace
 
 int main() {
+    land_map_draws_every_point();
+    points_without_budget_are_reported();
+    protection_limits();
+    reported_points_name_their_reason();
     variants();
     visibility_and_resolution();
     hardpoint_states();

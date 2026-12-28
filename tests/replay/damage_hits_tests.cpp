@@ -947,6 +947,89 @@ void test_aimed_routes() {
     expect(!tactical::validate_combat(table), "DG-39: a route beyond the hardpoint limit is refused");
 }
 
+// DC-21, DG-39, the three exceptions of the aimed route (legacy #835): an aimed hardpoint destroyed while the
+// shot flies loses the hit, one that cannot be destroyed sends it to the hull, and a shot that meets another
+// unit than the one it was fired at keeps DG-11's mesh rule there.
+void test_aimed_route_exceptions() {
+    using Units = std::vector<tactical::UnitState>;
+    const auto make = [](Units list, const tactical::CombatTable& table, const tactical::DurabilityTable& health) {
+        auto created = tactical::TacticalSession::create(setup(std::move(list)), sensors(), health, {}, std::nullopt, table);
+        expect(static_cast<bool>(created), "DG-39: the route exception session is created");
+        return std::move(created).value();
+    };
+    const Units pair{unit(1, shooter_type, 1, at(0, 0)), unit(2, corvette_type, 2, at(300, 0), true)};
+    const auto hull_first = [] {
+        auto table = combat();
+        auto& profile = table.profiles[2];
+        profile.meshes = {tactical::collision_mesh(plate(18, 9), tactical::no_hardpoint, tactical::no_hardpoint, false),
+            tactical::collision_mesh(plate(10, 4), 0, 0, false)};
+        profile.mesh_bounds = tactical::CollisionBox{at(10, -9, -9), at(18, 9, 9)};
+        profile.aimed_routes = {0};
+        return table;
+    };
+
+    // Destroyed in flight: the shots already under way hit the hull plate and damage nothing.
+    auto late = make(pair, hull_first(), durability());
+    for (int tick = 0; tick < 200 && late.projectiles().size() < 2; ++tick) static_cast<void>(run(late, 1));
+    std::vector<std::uint64_t> flying;
+    for (const auto& projectile : late.projectiles()) {
+        expect(projectile.target_hardpoint == 0, "DG-39: the shots under way are aimed at the hardpoint");
+        flying.push_back(projectile.id);
+    }
+    expect(flying.size() >= 2, "DG-39: shots are under way when the hardpoint dies");
+    expect(static_cast<bool>(late.submit({{late.completed_tick(), 2, 0}, {2}, tactical::DamagePayload{units(90), 0}})),
+        "DG-39: the hardpoint's destruction submits");
+    std::size_t lost = 0;
+    const auto under_way = [&] {
+        const auto all = late.projectiles();
+        return static_cast<std::size_t>(std::count_if(all.begin(), all.end(), [&](const tactical::Projectile& entry) {
+            return std::find(flying.begin(), flying.end(), entry.id) != flying.end();
+        }));
+    };
+    for (int tick = 0; tick < 30 && under_way() != 0; ++tick) {
+        lost += run(late, 1).hits;
+        const auto health = late.durability_state(2);
+        expect(health && health->hardpoints[0] == Fixed{} && health->hull == units(300),
+            "DG-39: a shot aimed at a hardpoint destroyed since damages neither it nor the hull");
+    }
+    expect(lost >= flying.size() && under_way() == 0, "DG-39: those shots did hit the unit");
+
+    // Not destroyable: hardpoint 1 shares its Collision_Mesh with the earlier hardpoint 0, which cannot be destroyed.
+    // A shot aimed at 1 is routed to 0 and so to the hull, although the mesh it meets is that of 1.
+    auto fixed_table = combat();
+    auto& fixed = fixed_table.profiles[2];
+    fixed.hardpoints = {{1, at(15, 0), true}};
+    fixed.meshes = {tactical::collision_mesh(plate(18, 9), 1, 1, false), tactical::collision_mesh(plate(10, 4), 0, 0, false)};
+    fixed.mesh_bounds = tactical::CollisionBox{at(10, -9, -9), at(18, 9, 9)};
+    fixed.aimed_routes = {0, 0};
+    auto fixed_health = durability();
+    auto& points = fixed_health.profiles[2].hardpoints;
+    points.push_back(points.front());
+    points[0].destroyable = false;
+    auto solid = make(pair, fixed_table, fixed_health);
+    auto health = solid.durability_state(2);
+    for (int tick = 0; tick < 200 && health && health->hull == units(300); ++tick) {
+        static_cast<void>(run(solid, 1));
+        health = solid.durability_state(2);
+    }
+    expect(health && health->hull < units(300) && health->hardpoints[1] == units(90),
+        "DG-39: a shot routed to a hardpoint that cannot be destroyed damages the hull, not the hardpoint whose mesh it met");
+
+    // Another unit in the way: the mesh met decides there, so its hull plate takes the hit, not its hardpoint 0.
+    auto blocked = make({unit(1, shooter_type, 1, at(0, 0)), unit(2, corvette_type, 2, at(500, 0), true),
+        unit(3, corvette_type, 2, at(200, 0), true)}, hull_first(), durability());
+    expect(static_cast<bool>(blocked.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "DG-39: the attack past a unit submits");
+    health = blocked.durability_state(3);
+    for (int tick = 0; tick < 200 && health && health->hull == units(300) && health->hardpoints[0] == units(90); ++tick) {
+        static_cast<void>(run(blocked, 1));
+        health = blocked.durability_state(3);
+    }
+    const auto target = blocked.durability_state(2);
+    expect(health && health->hull < units(300) && health->hardpoints[0] == units(90),
+        "DG-39, DG-11: a shot that meets another unit damages what it met there");
+    expect(target && target->hull == units(300) && target->hardpoints[0] == units(90), "DG-39: the unit fired at is untouched");
+}
+
 // DT-01: a projectile hit carries the hull and shield the victim lost to it, and whether the shooter's type is a valid
 // target collidable by living projectiles. Shots routed onto the corvette's one hardpoint take nothing from its hull, so
 // they carry nothing; the hull cap (HS-02) lowers the hull without a hit; the shot that destroys the hardpoint destroys
@@ -1067,9 +1150,12 @@ void test_out_of_range_miss() {
     Tally tally;
     std::vector<eawr::sim::EntityId> expired;
     const eawr::sim::InlineExecutor executor;
+    std::vector<std::pair<std::shared_ptr<const tactical::TacticalSnapshot>, std::vector<tactical::Projectile>>> published;
     for (unsigned tick = 0; tick < 90; ++tick) {
         const auto before = value.projectiles();
         const std::vector<tactical::Projectile> flying(before.begin(), before.end());
+        expect(before.data() == value.snapshot()->projectiles().data(), "#5907: the snapshot shares the session's projectile list");
+        published.emplace_back(value.snapshot(), flying);
         const auto stepped = value.step(executor);
         expect(static_cast<bool>(stepped), "WAD-07: expiry delivery step succeeds");
         if (!stepped) return;
@@ -1098,6 +1184,9 @@ void test_out_of_range_miss() {
     expect(value.projectiles().size() <= tally.shots, "expired projectiles leave the session");
     expect(!expired.empty() && expired.size() + value.projectiles().size() == tally.shots,
         "WAD-07: every removed miss has one presentation event and flying shots have none");
+    expect(std::all_of(published.begin(), published.end(), [](const auto& row) {
+        return std::ranges::equal(row.first->projectiles(), row.second);
+    }), "#5907: later steps never change a published projectile list");
 }
 
 // DG-33 at the range boundary, as FoC does it: each frame tests the whole step for a hit before

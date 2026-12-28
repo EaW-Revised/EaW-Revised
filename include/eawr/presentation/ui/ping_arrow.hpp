@@ -15,6 +15,8 @@
 #include <vector>
 
 namespace eawr::presentation::ui {
+
+inline constexpr int ping_spectator_ring_segments = 24;
 // Project choices, in pixels at the reference UI scale; see foc-battle-world-ui.md.
 inline constexpr double ping_arrow_inset = 40.0;
 inline constexpr double ping_arrow_merge_distance = 56.0;

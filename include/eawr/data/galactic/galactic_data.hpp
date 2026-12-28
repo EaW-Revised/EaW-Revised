@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -90,6 +91,10 @@ struct Campaign {
     std::optional<bool> supports_custom_settings;
     std::optional<std::int64_t> minimum_custom_tech{};
     std::optional<std::int64_t> maximum_custom_tech{};
+    // WGP-68: the limits of the setup page's credits slider. They bound a choice in a menu, never a start
+    // (WGS-74), so content_identity() leaves them out.
+    std::optional<std::int64_t> minimum_custom_credits{};
+    std::optional<std::int64_t> maximum_custom_credits{};
     std::optional<bool> show_completed_tab;
     std::optional<bool> tutorial;
     std::optional<Fixed> camera_shift_x;
@@ -271,6 +276,12 @@ struct GalacticData {
 // not index (TradeRouteFiles.xml and its includes, GameConstants.xml). Fails only when a registry
 // it needs cannot be read at all.
 [[nodiscard]] core::Result<GalacticData> load_galactic_data(const vfs::Vfs& filesystem, const Catalog& catalog);
+
+// load_galactic_data, loaded once per catalog and mounted view and shared by everyone who asks for that pair: the last
+// load is kept, keyed by Catalog::generation() (new for every load) and Vfs::view_identity(), never by an address. A
+// preparation view (no identity) and a recording tag trace load afresh each time. A refusal is not kept.
+[[nodiscard]] core::Result<std::shared_ptr<const GalacticData>> shared_galactic_data(const vfs::Vfs& filesystem,
+    const Catalog& catalog);
 
 // SHA-256 of the length-framed encoding `eawr-galactic-data-v2` of the tables (not the issues or
 // the input receipts). It joins the galactic session identity.

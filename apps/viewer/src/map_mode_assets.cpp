@@ -1,5 +1,6 @@
 #include "map_mode_internal.hpp"
 #include "render_profile_viewport.hpp"
+#include "viewer_load_notes.hpp"
 
 namespace eawr::presentation::godot_backend {
 
@@ -19,7 +20,10 @@ map_mode_detail::MapParticleProvider::MapParticleProvider(Node3D& host, const vf
                       return grid ? presentation::fog::attenuation_at(*grid, {x, y}) : std::uint8_t{0};
                   },
               } : GodotParticleBackend::FogCallbacks{})),
-          registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {}
+          registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {
+        // Hundreds of effects stay for the whole map, most of them far below their full reserve.
+        registry_->set_storage(particles::ParticleStorage::needed);
+    }
 
 MapMode::State::State(Options value) : options(std::move(value)) {}
 
@@ -34,6 +38,8 @@ MapMode::State::~State() {
         // #10067: a load still in flight (the menu backdrop) blocks here until its workers return from the disk.
         if (ready_load) shutdown_trace::mark("waiting for the unfinished map load");
         ready_load.reset();
+        // That load may have left its emitter data stage running: it reads the filesystem, which goes before the emitters.
+        if (unit_emitters) unit_emitters->drop_prepare_ahead();
         // The battle is over: the interface is shown again for whatever comes next (TOGGLE_INTERFACE); the HUD must not outlive
         // its subscription.
         interface_follow.reset();
@@ -44,6 +50,8 @@ MapMode::State::~State() {
         free_game_menu();
         shutdown_trace::mark("map mode teardown begins");
         land_overlay.reset();
+        collision_overlay.reset();
+        nav_overlay.reset();
         land_deploy_zones.reset();
         // Join any unfinished land cue scan while the catalog and session still exist.
         if (live_options.land && battle_audio) battle_audio->release();
@@ -99,6 +107,13 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
         candidates.reserve(scene->placements.size());
         std::map<std::string, particles::EffectKind> kinds;
         std::map<std::string, std::size_t> capacities;
+        // Land asks for what each effect's own data needs, without a minimum (#12302). Space keeps its sizing: its ambient
+        // fields were matched with it, and a different reserve changes which particles are born.
+        const bool land = map_kind != "space";
+        const bool authored = land && !options.attached_capacity_explicit;
+        // An every-vertex effect needs one share per vertex of the mesh it is bound to, so its need differs per host.
+        std::map<std::string, particles::SystemDefinition> vertex_effects;
+        std::map<std::tuple<std::string, std::string, std::string>, std::size_t> vertex_requests;
         for (const scene::Placement& placement : scene->placements) {
             if (placement.model_path.empty()) continue;
             if (hardpoints && hardpoints->is_marker(placement.scene_ordinal)) continue;
@@ -127,7 +142,15 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
                     if (auto bytes = filesystem->open(path)) {
                         if (auto system = particles::load_alo(bytes.value(), path); system && !system.value().emitters.empty()) {
                             kind = particles::EffectKind::particle;
-                            if (!options.attached_capacity_explicit)
+                            if (authored) {
+                                capacities[path] = particles::authored_request(system.value());
+                                if (std::any_of(system.value().emitters.begin(), system.value().emitters.end(),
+                                        [](const particles::EmitterDefinition& emitter) {
+                                            return emitter.creator_id == 35
+                                                && emitter.mesh_mode == particles::MeshSpawnMode::every_vertex;
+                                        }))
+                                    vertex_effects.emplace(path, std::move(system.value()));
+                            } else if (!options.attached_capacity_explicit)
                                 capacities[path] = particles::continuous_capacity(system.value(), options.attached_capacity);
                         } else if (cache.model(path)) {
                             kind = particles::EffectKind::non_particle;
@@ -136,8 +159,23 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
                     found = kinds.emplace(path, kind).first;
                 }
                 const auto capacity = capacities.find(path);
-                candidate.effects[ordinal] = {found->second,
-                    capacity == capacities.end() ? options.attached_capacity : capacity->second};
+                std::size_t requested = capacity == capacities.end() ? options.attached_capacity : capacity->second;
+                if (const auto effect = vertex_effects.find(path); effect != vertex_effects.end()) {
+                    const std::string& proxy = model->proxies[ordinal].name;
+                    const auto [known, inserted] = vertex_requests.try_emplace(
+                        std::tuple{placement.model_path, proxy, path}, requested);
+                    if (inserted) {
+                        if (const auto bound = particles::bind_proxy_mesh(*model, proxy)) {
+                            std::size_t vertices{};
+                            for (const auto& submesh : bound.value().binding.geometry.submeshes)
+                                vertices += submesh.vertices.size();
+                            known->second = particles::authored_request(effect->second, vertices);
+                        }
+                    }
+                    requested = known->second;
+                }
+                candidate.effects[ordinal] = particles::limited_effect_evidence(found->second, requested,
+                    authored ? particles::map_effect_particle_limit : std::numeric_limits<std::size_t>::max());
             }
             if (hardpoints && !placement.object_id.empty()) {
                 if (const auto object = resolve(placement.object_id, data::Category::game_object)) {
@@ -151,13 +189,23 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
         std::vector<particles::MapEffectPlacementInput> inputs;
         inputs.reserve(candidates.size());
         for (const Candidate& candidate : candidates) {
+            std::optional<std::uint32_t> alternate = options.effect_alt;
+            std::optional<std::uint32_t> level = options.effect_lod;
+            if (land) {
+                // #12343: the effects follow the state and the detail level the map's own objects are drawn in.
+                if (!alternate) alternate = scene::static_effect_alternate;
+                if (!level) level = scene::effect_detail_level(*candidate.model, mesh_detail);
+            }
             inputs.push_back({candidate.model, candidate.placement, candidate.frames, candidate.effects,
-                candidate.visibility, options.effect_alt, options.effect_lod, candidate.hardpoint_hidden});
+                candidate.visibility, alternate, level, candidate.hardpoint_hidden});
         }
         const std::size_t ordinary = static_cast<std::size_t>(scene->count(scene::Cause::model_particle_system));
         std::size_t budget = options.particle_capacity > ordinary
             ? options.particle_capacity - ordinary : 0;
-        if (map_kind == "space" && !options.particle_capacity_explicit) {
+        if (land && !options.particle_capacity_explicit) {
+            // The share of the map's own particle placements stays outside it (prepare_ready_particles).
+            budget = particles::land_attached_budget(options.particle_capacity, ordinary, false);
+        } else if (map_kind == "space" && !options.particle_capacity_explicit) {
             // Bound the automatic allocation; explicit capture controls still
             // exercise exhaustion. Include every candidate so TED order cannot
             // starve a later ambient field at the normal space-map density.
@@ -170,7 +218,19 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
         }
         attached_plan = particles::plan_map_effects(inputs, options.particle_seed, budget);
         attached_budget = budget;
+        // Space plans again whenever its population changes; a map reports its loss once.
+        if (!attached_budget_reported) {
+            auto notes = particles::map_effect_budget_notes(attached_plan, options.map_path, map_layer_id());
+            attached_budget_reported = !notes.empty();
+            if (attached_budget_reported) publish_viewer_load_notes(std::move(notes), {}, true);
+        }
         if (effect_animation_idle()) bind_attached_clips(candidates);
+    }
+
+std::string MapMode::State::map_layer_id() const {
+        if (!filesystem) return {};
+        const auto record = filesystem->stat(options.map_path);
+        return record ? record.value().layer_id : std::string{};
     }
 
 void MapMode::State::release_particles() {

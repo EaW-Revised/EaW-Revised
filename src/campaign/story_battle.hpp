@@ -50,13 +50,17 @@ public:
     // What the runtime could not apply, once per reason, since the last call.
     [[nodiscard]] std::vector<std::string> take_notes();
     // WST-121: the presentation finished the battle's front speech line; it leaves the queue only while it is still the front
-    // one, and its STORY_SPEECH_DONE reaches the plot (the rewards run at the next story service).
+    // one, and its STORY_SPEECH_DONE reaches the plot. The rewards run at the next story service, which is in the session step
+    // that takes the report: a story battle is solo, and there a paused step that takes a command steps the battle too.
     [[nodiscard]] core::Result<void> speech_finished(std::uint64_t line);
     // WST-122: the player's Escape during the battle's cinematic; the script hears Story_Handle_Esc at the next story service.
+    // It is saved until then (the battle's first tick has no story service).
     void escape();
     // WST-37: a battle player's click on a HUD control; that player's STORY_CLICK_GUI events hear it at the next story
     // service. It is saved until then, so a save taken while the battle is paused keeps it.
     void click(sim::tactical::PlayerId player, std::string_view component);
+    // WST-42: the fog switch the plot hands to the campaign when the battle ends is on; the running battle does not change.
+    void turn_fog_on();
 
     struct State;
 private:

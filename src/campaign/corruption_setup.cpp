@@ -109,6 +109,16 @@ core::Result<void> prepare_corruption_host(const data::Catalog& catalog, const C
                 c = {}; continue;
             }
             c.mode = mode == "LAND" ? 1 : mode == "SPACE" ? 2 : 0;
+            // WGCH-15/163: the reward upgrade this planet holds while the slot's corruption type is in place.
+            const auto upgrade = text(node("Success_Planet_Specific_Tactical_Upgrade"));
+            if (!upgrade.empty()) {
+                c.tactical_upgrade = identity(upgrade);
+                if (!c.tactical_upgrade) {
+                    campaign_load_note(notes, "EAWR-LOAD-1221", node("Success_Planet_Specific_Tactical_Upgrade"), source->original_type,
+                        prefix + "Success_Planet_Specific_Tactical_Upgrade", "skip slot", "unknown", core::LoadCategory::unknown_degrade, core::LoadAction::skipped_object);
+                    c = {}; continue;
+                }
+            }
             const auto unlock = text(node("Success_Unlock_Unit_Type"));
             if (!unlock.empty()) {
                 c.build_unlock = identity(unlock);

@@ -121,10 +121,21 @@ namespace {
         && diagnostic.message == "saved by another build: the content identity differs";
 }
 
+constexpr std::string_view unreadable_save_mods = "Mods: unavailable (the save file could not be read)";
+
+// Neither the save nor the mounted mod carries a content checksum (Workshop mods without a finished check): nothing was lost
+// that could have been compared, so the mod gets no line of its own.
+[[nodiscard]] bool no_checksum_on_either_side(const mods::DescriptionFinding& finding, const mods::ModDescription& mounted) {
+    return finding.kind == mods::FindingKind::checksum_unavailable && !finding.mod.checksum
+        && std::any_of(mounted.entries.begin(), mounted.entries.end(), [&](const auto& entry) {
+            return entry.kind == finding.mod.kind && entry.key == finding.mod.key && !entry.checksum; });
+}
+
 [[nodiscard]] std::string mod_finding_lines(const mods::ModDescription& saved, const mods::ModDescription& mounted,
     const InstalledModNames& installed) {
     std::string lines;
     for (auto finding : mods::compare_descriptions(saved, mounted)) {
+        if (no_checksum_on_either_side(finding, mounted)) continue;
         if (!finding.mod.key.empty()) finding.mod.name = saved_game_mod_display_name(finding.mod, installed);
         lines += mods::describe_finding(finding) + '\n';
     }
@@ -163,6 +174,7 @@ std::vector<ui::LoadGameEntry> saved_game_entries(const std::span<const SavedGam
         entry.playable = file.problem.empty();
         entry.problem = file.problem;
         entry.cheated = file.cheated;
+        entry.this_pc_only = file.this_pc_only;
         rows.push_back(std::move(row));
     }
     std::stable_sort(rows.begin(), rows.end(), [](const Row& left, const Row& right) { return left.key < right.key; });
@@ -170,6 +182,13 @@ std::vector<ui::LoadGameEntry> saved_game_entries(const std::span<const SavedGam
     entries.reserve(rows.size());
     for (Row& row : rows) entries.push_back(std::move(row.entry));
     return entries;
+}
+
+bool autosave_listed(const fs::path& directory) {
+    const auto encoded = directory.generic_u8string();
+    const auto slot = platform::read_save_slot(std::string(encoded.begin(), encoded.end()), autosave_name);
+    // WGS-161: a multiplayer host's autosave has the same name and is not in the single-player list.
+    return slot && !slot.value().diagnostic && slot.value().campaign && !slot.value().campaign->multiplayer;
 }
 
 struct ProgressiveSaveList::State {
@@ -211,7 +230,7 @@ ProgressiveSaveList::ProgressiveSaveList(fs::path directory, Reader reader) : st
         if (path.extension().string() != save_extension || !platform::valid_saved_game_name(name)) continue;
         State::Item item;
         item.row.slot.name = name;
-        item.row.slot.description = name == "Auto Save" ? "[AutoSave]" : name == "Quick Save" ? "[QuickSave]" : name;
+        item.row.slot.description = name == autosave_name ? "[AutoSave]" : name == "Quick Save" ? "[QuickSave]" : name;
         item.modified = fs::last_write_time(path, error);
         if (!error) {
             const auto system_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
@@ -356,7 +375,8 @@ ui::SavedGameListing ProgressiveDirectorySavedGameStore::list() const {
         SavedGameFile file;
         file.name = slot.name; file.description = slot.description; file.last_write_seconds = slot.last_write_seconds;
         file.cheated = slot.cheated;
-        if (row.pending) file.problem = "Reading save metadata.";
+        file.this_pc_only = slot.campaign && slot.campaign->this_pc_only;
+        if (row.pending) file.problem = ui::reading_metadata_problem;
         else if (slot.diagnostic) file.problem = slot.diagnostic->message;
         else if (filter_ != SavedGameFilter::all && !slot.campaign && !slot.skirmish) file.problem = "This save records no campaign.";
         files.push_back(std::move(file));
@@ -415,6 +435,7 @@ std::vector<SavedGameFile> DirectorySavedGameStore::files(std::string& problem) 
         file.child = slot.child;
         file.skirmish = slot.skirmish;
         file.cheated = slot.cheated;
+        file.this_pc_only = slot.campaign && slot.campaign->this_pc_only;
         if (slot.diagnostic) file.problem = slot.diagnostic->message;
         else if (filter_ != SavedGameFilter::all && !slot.campaign && !slot.skirmish) file.problem = "This save records no campaign.";
         files.push_back(std::move(file));
@@ -464,7 +485,8 @@ std::optional<mods::ModDescription> saved_game_mod_description(std::span<const s
 
 struct SavedGameModBlock::State {
     struct Entry {
-        bool available{};
+        std::string unavailable; // the block's text when the save cannot be read; empty otherwise
+        bool galaxy{};
         bool recorded{};
         bool stat_valid{};
         fs::file_time_type modified{};
@@ -511,12 +533,16 @@ SavedGameModBlock::SavedGameModBlock(std::filesystem::path directory) : state_(s
             if (!cached || !stat_valid || !entry.stat_valid || entry.modified != modified || entry.size != size) {
                 entry = State::Entry{};
                 entry.modified = modified; entry.size = size; entry.stat_valid = stat_valid;
+                entry.unavailable = unreadable_save_mods;
                 if (stat_valid) {
                     auto bytes = platform::read_saved_game_bytes(root, request.name);
                     if (bytes) {
                         const auto parsed = checkpoint::parse_checkpoint(bytes.value());
-                        entry.available = static_cast<bool>(parsed);
-                        if (parsed) {
+                        if (!parsed) entry.unavailable = damaged_save(parsed.error())
+                            ? "Mods: unavailable (the save is damaged)" : "Mods: unavailable (this version cannot read the save)";
+                        else {
+                            entry.unavailable.clear();
+                            entry.galaxy = (parsed.value().header.flags & checkpoint::flag_galaxy) != 0;
                             if (const auto* section = parsed.value().find(checkpoint::SectionId::mod_list)) {
                                 entry.recorded = true;
                                 if (section->version == 1) entry.description = mods::decode_description(section->bytes);
@@ -527,12 +553,14 @@ SavedGameModBlock::SavedGameModBlock(std::filesystem::path directory) : state_(s
                     const bool time_changed = error || after_time != modified;
                     error.clear(); const auto after_size = fs::file_size(path, error);
                     if (time_changed || error || after_size != size) {
-                        entry.available = false; entry.stat_valid = false;
+                        entry.unavailable = "Mods: unavailable (the save changed while it was read)"; entry.stat_valid = false;
                     }
                 }
             }
             entry.mounted = request.mounted;
-            entry.text = !entry.available ? "Mods: unavailable" : !entry.recorded ? std::string{}
+            // A skirmish battle save has no mod list by design and shows no block; a campaign save should have one.
+            entry.text = !entry.unavailable.empty() ? entry.unavailable
+                : !entry.recorded ? std::string(entry.galaxy ? "Mods: no mod list recorded" : "")
                 : saved_game_mod_details(entry.description, request.mounted, request.installed);
             entry.has_text = true;
             {
@@ -549,7 +577,7 @@ SavedGameModBlock::~SavedGameModBlock() {
 }
 std::string SavedGameModBlock::text(const std::string_view name, const mods::ModDescription& mounted,
     const InstalledModNames& installed) const {
-    if (!platform::valid_saved_game_name(name)) return "Mods: unavailable";
+    if (!platform::valid_saved_game_name(name)) return std::string(unreadable_save_mods);
     const std::lock_guard lock(state_->mutex);
     const auto found = state_->entries.find(std::string(name));
     const bool ready = found != state_->entries.end() && found->second.has_text && found->second.mounted == mounted;
@@ -584,7 +612,7 @@ core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& requ
     // #10814: a save of another version is refused as that here, not after a mod confirmation and a campaign start.
     if ((saved.value().header.flags & checkpoint::flag_galaxy) != 0)
         if (auto version = checkpoint::check_galaxy_save_version(saved.value()); !version) return Result::failure(version.error());
-    // Tactical saves use their own load path and do not carry a galactic mod section.
+    // Tactical saves use their own load path, which checks the content itself; their mod list is only shown.
     if (saved.value().find(checkpoint::SectionId::tactical_host)) return Result::success({});
     const auto* section = saved.value().find(checkpoint::SectionId::mod_list);
     auto description = section && section->required && section->version == 1 ? mods::decode_description(section->bytes) : std::nullopt;
@@ -641,7 +669,7 @@ std::string saved_game_mod_details(std::span<const std::uint8_t> bytes, const mo
 // resort) and whether it is installed, installed but not mounted, missing, or a different version.
 std::string saved_game_mod_details(const std::optional<mods::ModDescription>& description, const mods::ModDescription& mounted,
     const InstalledModNames& installed) {
-    if (!description) return "Mods: unavailable";
+    if (!description) return "Mods: unavailable (the save's mod list could not be read)";
     const auto findings = mods::compare_descriptions(*description, mounted);
     const auto generic = [](const std::string& name) { return name.empty() || name.rfind("Workshop item ", 0) == 0; };
     const auto installed_name = [&](const mods::DescriptionEntry& entry) {
@@ -673,13 +701,13 @@ std::string saved_game_mod_details(const std::optional<mods::ModDescription>& de
     // Advisory findings only: say plainly what could not be compared.
     std::string unchecked;
     for (const auto& finding : findings) {
-        if (finding.kind == mods::FindingKind::reordered || finding.kind == mods::FindingKind::extra) continue;
+        if (no_checksum_on_either_side(finding, mounted)) continue;
         // The line names the mod the way its row does, never by its Workshop id when a name is known.
         auto line = finding;
         if (!line.mod.key.empty()) line.mod.name = display_name(line.mod);
         unchecked += "\n" + mods::describe_finding(line);
     }
-    return text + (unchecked.empty() ? std::string("\nDifferent from mounted mods") : "\nNot fully checked:" + unchecked);
+    return text + (unchecked.empty() ? std::string("\nMatches mounted mods (content not compared)") : "\nNot fully checked:" + unchecked);
 }
 
 ui::DeleteResult SnapshotSavedGameStore::erase(const std::string_view name) {

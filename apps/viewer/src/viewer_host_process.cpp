@@ -1,4 +1,6 @@
+#include "picture_retry_viewport.hpp"
 #include "render_profile_viewport.hpp"
+#include "campaign_failure_report.hpp"
 #include "console_overlay.hpp"
 #include "root_resize_settle.hpp"
 #include "viewer_host_internal.hpp"
@@ -13,6 +15,7 @@
 #include "ui/input_routing.hpp"
 #include "polled_pointer.hpp"
 #include "galactic/galactic_launch_options.hpp"
+#include "galactic/gc_setup_memory.hpp"
 #include "no_fog_option.hpp"
 #include "viewer_profile_arguments.hpp"
 #include "skirmish_save_hints.hpp"
@@ -21,6 +24,8 @@
 #include "skirmish_early_prepare.hpp"
 #include "lobby_early_prepare.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/core/build_identity.hpp"
+#include "eawr/net/galactic_lobby.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "eawr/platform/live_ai.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
@@ -114,6 +119,10 @@ bool ViewerHost::return_failed_campaign(const std::string& reason) {
     constexpr std::string_view headline = "The campaign stopped with an error.";
     const std::string shown = reason.empty() ? std::string("The campaign stopped with an error.") : reason;
     if (front_end_) {
+        // #12201: closing makes the campaign's report final; the menu's exit writes the front end's over the same path.
+        galactic_mode_->close();
+        if (const auto error = keep_campaign_failure_report(galactic_mode_->report_path()))
+            UtilityFunctions::printerr("EAWR failed campaign's report could not be kept: ", "error code ", error.value());
         leave_campaign_to_menu();
         front_end_->show_refusal(shown, std::string(headline));
         return true;
@@ -133,7 +142,9 @@ void ViewerHost::switch_campaign(const campaign::CampaignSwitchTarget& target) {
     UtilityFunctions::print("EAWR campaign switch: ", String::utf8(target.campaign.c_str()), " as ",
         String::utf8(target.faction.c_str()), " at ", String::utf8(target.difficulty.c_str()));
     world_capture_.clear();
-    galactic_mode_->close();
+    // Freeing the old session takes ~0.6 s; it is stopped, idle and shares only reference-counted data with the next
+    // campaign, so it happens beside that campaign's load.
+    retired_campaign_ = core::jthread([retired = galactic_mode_->close_for_switch()]() mutable { retired.reset(); });
     galactic_mode_.reset();
     if (galactic_host_) {
         remove_child(galactic_host_);
@@ -153,10 +164,14 @@ void ViewerHost::switch_campaign(const campaign::CampaignSwitchTarget& target) {
     }
 }
 
+void ViewerHost::remake_battle_xml() { start_xml_rebuild(xml_rebuild_, *map_mode_); }
+
 void ViewerHost::start_skirmish_battle() {
     auto selected = std::exchange(pending_start_, std::nullopt);
     const std::string map_path = *selected->map;
     const bool land = selected->domain == sim::tactical::BattleDomain::land;
+    // R-SEL-04: every single-player start draws its own random numbers, the map's light among them. Test starts keep the fixed seed.
+    if (land && !selected->seed && !options_->skirmish_setup_test) selected->seed = eawr::net::draw_galactic_session_seed();
     gpu_memory_trace.sample("battle_start_from_setup");
     gpu_memory_trace.battle_started();
     map_mode_ = std::make_unique<MapMode>(MapMode::Options{
@@ -175,7 +190,7 @@ void ViewerHost::start_skirmish_battle() {
             ? std::vector<std::pair<sim::tactical::PlayerId, std::string>>{}
             : std::vector<std::pair<sim::tactical::PlayerId, std::string>>{{1, skirmish_setup_->local_player_name()}},
         .borrowed_battle = {}, .borrowed_feed = {}, .lan = skirmish_setup_->lan_match(), .replay_input = {},
-        .battle_save_input = {}, .battle_save_camera = {},
+        .battle_save_input = {}, .battle_save_view = {},
         .battle_load = [this](const presentation::ui::SavedGameRequest& request) { return queue_saved_battle(request); },
         .attract = {}, .early_skirmish = std::exchange(pending_early_skirmish_, nullptr)});
     skirmish_preparing_land_ = land;
@@ -221,8 +236,14 @@ std::string ViewerHost::queue_saved_battle_checked(const presentation::ui::Saved
     if (!bytes) return core::format_diagnostic(bytes.error());
     auto parsed = checkpoint::parse_checkpoint(bytes.value());
     if (!parsed) return core::format_diagnostic(parsed.error());
+    // Every refusal below names the build that made the save when that is not the running one.
+    const auto refuse = [&](std::string text) {
+        const auto note = checkpoint::saved_build_note(parsed.value(), core::build_identity());
+        return note.empty() ? text : text + "\n" + note;
+    };
+    // Refuses a save of another version first: its data identity below differs too, and would blame the mods.
     auto setup = platform::skirmish_save_setup(bytes.value());
-    if (!setup) return core::format_diagnostic(setup.error());
+    if (!setup) return refuse(core::format_diagnostic(setup.error()));
     const auto content = skirmish_setup_->content();
     if (!content || !content->filesystem || !content->catalog) return "The mounted game data is unavailable.";
     const auto& filesystem = *content->filesystem;
@@ -232,16 +253,16 @@ std::string ViewerHost::queue_saved_battle_checked(const presentation::ui::Saved
     auto prepared_battle = std::make_shared<SavedBattlePreparation>(std::move(built).value());
     const auto& prepared = prepared_battle->prepared;
     if (units::content_identity(prepared.tables) != setup.value().content_identity)
-        return "This save was made with different game data or mods.";
+        return refuse("This save was made with different game data or mods.");
     if (auto valid = skirmish::validate_replay_identity(setup.value(), prepared.inputs); !valid)
-        return core::format_diagnostic(valid.error());
+        return refuse(core::format_diagnostic(valid.error()));
     if (parsed.value().header.identities.content != setup.value().content_identity)
-        return "The save contains inconsistent game data identities.";
+        return refuse("The save contains inconsistent game data identities.");
     {
         core::load_profile::Scope live_ai_scope(core::load_profile::Phase::live_ai_validate);
         if (auto valid = platform::validate_live_ai_save(prepared.start, prepared.inputs,
                 prepared.tables, filesystem, bytes.value()); !valid)
-            return core::format_diagnostic(valid.error());
+            return refuse(core::format_diagnostic(valid.error()));
     }
     PendingBattleSave pending;
     pending.path = request.directory / (request.name + ".eawrsave");
@@ -253,11 +274,8 @@ std::string ViewerHost::queue_saved_battle_checked(const presentation::ui::Saved
     pending.from_front_end = front_end_ && (!map_mode_ || saved_battle_from_front_end_);
     pending.fresh_front_end = front_end_ && !map_mode_;
     if (const auto* hints = parsed.value().find(checkpoint::SectionId::presentation_hints)) {
-        if (const auto decoded = viewer::decode_skirmish_save_hints(hints->bytes); decoded && decoded->camera) {
-            const auto& c = *decoded->camera;
-            pending.camera = std::array<float, 6>{c.target[0], c.target[1], c.target[2], c.zoom, c.yaw_degrees,
-                c.fov_degrees};
-        }
+        if (const auto decoded = viewer::decode_skirmish_save_hints(hints->bytes); decoded)
+            pending.view = decoded->view;
     }
     pending_battle_save_ = std::move(pending);
     return {};
@@ -266,6 +284,7 @@ std::string ViewerHost::queue_saved_battle_checked(const presentation::ui::Saved
 void ViewerHost::open_saved_battle_loading() {
     if (map_mode_) {
         world_capture_.clear();
+        remake_battle_xml();
         map_mode_.reset();
         gpu_memory_trace.battle_released();
         if (skirmish_battle_host_) {
@@ -302,7 +321,7 @@ void ViewerHost::start_saved_battle() {
         .shaders = skirmish_setup_->shaders(), .loading = skirmish_loading_, .controller_names = {},
         .observer_names = {{1, skirmish_setup_->local_player_name()}},
         .borrowed_battle = {}, .borrowed_feed = {}, .lan = {}, .replay_input = {},
-        .battle_save_input = saved.path, .battle_save_camera = saved.camera,
+        .battle_save_input = saved.path, .battle_save_view = saved.view,
         .battle_load = [this](const presentation::ui::SavedGameRequest& request) { return queue_saved_battle(request); },
         .battle_save_keep_inputs = saved.fresh_front_end,
         .saved_preparation = std::move(saved.prepared),
@@ -348,7 +367,7 @@ void ViewerHost::start_replay_battle(const UiGalleryMode::ReplayRequest& request
         .interactive = interactive,
         .camera_zoom = {}, .setup = {}, .content = {}, .shaders = options_->cache_shaders ? std::make_shared<GodotShaderCache>() : nullptr,
         .controller_names = {}, .observer_names = {}, .borrowed_battle = {}, .borrowed_feed = {}, .lan = {}, .replay_input = request.path,
-        .battle_save_input = {}, .battle_save_camera = {}, .battle_load = {}, .attract = {}});
+        .battle_save_input = {}, .battle_save_view = {}, .battle_load = {}, .attract = {}});
     if (!map_mode_->ready(*battle_host)) {
         const std::string reason(map_mode_->failure());
         map_mode_.reset();
@@ -413,13 +432,15 @@ void ViewerHost::_process(const double delta) {
     // #9053: during a window drag our per-resize work waits; it runs once when the drag settles.
     if (auto* window = get_window()) settle_root_resize(*window);
     refresh_render_viewport_sizes();
+    retry_lost_pictures();
     cover_dock();
     fit_settled_window();
     if (console_ != nullptr) console_->poll_notices(); // #9969: a queued console command the battle refused later
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;
-        startup_splash_pending_ = false;
         try {
+            if (skirmish_setup_->preparing_shaders()) return;
+            startup_splash_pending_ = false;
 #ifdef _WIN32
             StartupFrameMessages startup_messages;
 #endif
@@ -538,6 +559,10 @@ void ViewerHost::_process(const double delta) {
             stop(*exit_code);
             return;
         }
+        // The land lobby's maps are read while the menus show, after the startup movies and the demo battle's load, never
+        // behind a start that is about to load. The lobby's own frames below read them at once.
+        if (skirmish_setup_ && !pending_start_ && !front_end_->startup_playing() && !front_end_->backdrop_loading())
+            skirmish_setup_->preload_land_maps();
         if (front_end_->owns_frame()) {
             cancel_skirmish_preparation(); // only the skirmish setup screen offers it
             return;
@@ -577,7 +602,8 @@ void ViewerHost::process_campaign_frame(const double delta) {
             UtilityFunctions::printerr("EAWR galactic mode ended with exit code ", *exit_code, ": ",
                 String::utf8(reason.c_str()));
             // #9636: not the end of the program: the player returns to the menu with the error code shown.
-            if (return_failed_campaign(reason)) return;
+            // The log above has the full reason; the notice shows it without a path of the player's machine (#12200).
+            if (return_failed_campaign(galactic_mode_->failure_notice())) return;
         }
         stop(*exit_code);
     }
@@ -629,13 +655,16 @@ void ViewerHost::process_battle_frame(const double delta) {
             const auto return_start = StartupTrace::Clock::now();
             world_capture_.clear();
             // A multiplayer Quit Game goes to the main menu; a single-player one returns to setup (WBF-48, WBF-49).
-            const bool to_menu = front_end_ && (saved_battle_from_front_end_ || map_mode_->leave_to_menu());
+            const auto match = skirmish_setup_->lan_match();
+            const auto cancellation = match && match->view().load_cancelled ? lan_message(match->view()) : std::string{};
+            const bool to_menu = cancellation.empty() && front_end_ && (saved_battle_from_front_end_ || map_mode_->leave_to_menu());
             // A battle that stops with an error names it (the load's or the session's own failure text).
             const std::string stopped_with(*exit_code != 0 ? map_mode_->failure() : std::string_view{});
             saved_battle_from_front_end_ = false;
             // A save's load runs to completion in start_saved_battle (its refusal is shown there), so an error stop
             // here is always a running battle's own failure, never a refused save (#6880).
             constexpr std::string_view headline = "The battle stopped with an error.";
+            remake_battle_xml();
             map_mode_.reset();
             remove_child(skirmish_battle_host_);
             memdelete(skirmish_battle_host_);
@@ -650,7 +679,10 @@ void ViewerHost::process_battle_frame(const double delta) {
                 startup_trace.returning(return_start);
                 return;
             }
-            if (!stopped_with.empty()) skirmish_setup_->show_refusal(stopped_with, headline);
+            if (!cancellation.empty()) {
+                match->cancel();
+                skirmish_setup_->show_refusal(cancellation, "Battle start cancelled.");
+            } else if (!stopped_with.empty()) skirmish_setup_->show_refusal(stopped_with, headline);
             else skirmish_setup_->show(*exit_code == 0 ? "Battle finished. Choose your next battle." : "Battle could not finish; see the run report.");
             startup_trace.returning(return_start);
             RenderingServer::get_singleton()->connect("frame_post_draw",
@@ -671,6 +703,7 @@ void ViewerHost::process_battle_frame(const double delta) {
 }
 
 void ViewerHost::process_battle_setup_frame() {
+    if (!pending_start_) skirmish_setup_->preload_land_maps();
     skirmish_setup_->process();
     gpu_memory_trace.setup_frame();
     if (options_->skirmish_setup_returned && ++frame_ >= 30) { stop(0); return; }
@@ -687,6 +720,10 @@ void ViewerHost::process_battle_setup_frame() {
             viewer::galactic::apply_lobby_launch(campaign_options, std::move(launch));
             campaign_options.game_root = options_->game_root;
             campaign_options.mod_root = options_->mod_root;
+            // The lobby's mounted content and catalog: the galaxy screen parses neither again (mount() checks the chain).
+            if (!viewer_profile_arguments().has("--eawr-gc-fresh-content"))
+                campaign_options.setup_content = skirmish_setup_->content();
+            register_gc_setup_memory(skirmish_setup_->content());
             campaign_options.save_directory = GalacticMode::from_command_line().save_directory;
             campaign_options.battle_ready_delay_ms = GalacticMode::from_command_line().battle_ready_delay_ms; // #8449 test only
             // A lobby campaign is multiplayer: --eawr-no-fog is carried only so the start refuses it with its message.
@@ -716,6 +753,7 @@ void ViewerHost::process_battle_setup_frame() {
         }
     }
     if (auto selected = skirmish_setup_->take_start()) {
+        skirmish_setup_->cancel_land_preload();
         // The early preparation of exactly this start: the lobby's own for a LAN/online match, else the setup screen's.
         pending_early_skirmish_.reset();
         if (const auto lan = skirmish_setup_->lan_match(); lan && skirmish_setup_->content()) {
@@ -724,10 +762,11 @@ void ViewerHost::process_battle_setup_frame() {
             pending_early_skirmish_ = take_lobby_preparation(*lan, request);
         }
         if (skirmish_preparation_) {
-            if (!skirmish_setup_->lan_match() && skirmish_setup_->content())
-                pending_early_skirmish_ = skirmish_preparation_->hand_over(skirmish_early_request(
-                    skirmish_setup_->content(), *selected));
-            else skirmish_preparation_->release();
+            if (!skirmish_setup_->lan_match() && skirmish_setup_->content()) {
+                auto request = skirmish_early_request(skirmish_setup_->content(), *selected);
+                request.manual_abilities = local_manual_abilities();
+                pending_early_skirmish_ = skirmish_preparation_->hand_over(request);
+            } else skirmish_preparation_->release();
         }
         skirmish_setup_->hide();
         skirmish_battle_host_ = memnew(Node3D);

@@ -141,9 +141,18 @@ core::Result<Texture> load_dds(const std::span<const std::byte> bytes, Source so
     }else return fail<Texture>(result.source,"unsupported DDS pixel layout flags="+std::to_string(pf_flags)+" bits="+std::to_string(rgb_bits),80,diagnostic_codes::texture_format);
     const std::uint32_t levels=mip_count==0?1:mip_count;std::size_t offset=data_offset;std::uint32_t w=width,h=height;
     for(std::uint32_t level=0;level<levels;++level){std::size_t size{};std::uint32_t row{};if(block_bytes){const auto bw=(w+3U)/4U,bh=(h+3U)/4U;row=bw*block_bytes;if(!detail::checked_multiply<std::size_t>(row,bh,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}else{row=w*bytes_per_pixel;if(!detail::checked_multiply<std::size_t>(row,h,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}if(size>bytes.size()-std::min(offset,bytes.size()))return fail<Texture>(result.source,"DDS mip payload is truncated",offset,diagnostic_codes::truncated);MipLevel mip{w,h,row,{}};mip.bytes.assign(bytes.begin()+static_cast<std::ptrdiff_t>(offset),bytes.begin()+static_cast<std::ptrdiff_t>(offset+size));result.mips.push_back(std::move(mip));offset+=size;w=std::max(1U,w/2U);h=std::max(1U,h/2U);}
-    while(offset<bytes.size()&&(w>1U||h>1U)){std::size_t size{};std::uint32_t row{};if(block_bytes){const auto bw=(w+3U)/4U,bh=(h+3U)/4U;row=bw*block_bytes;if(!detail::checked_multiply<std::size_t>(row,bh,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}else{row=w*bytes_per_pixel;if(!detail::checked_multiply<std::size_t>(row,h,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}if(size>bytes.size()-offset)break;MipLevel mip{w,h,row,{}};mip.bytes.assign(bytes.begin()+static_cast<std::ptrdiff_t>(offset),bytes.begin()+static_cast<std::ptrdiff_t>(offset+size));result.mips.push_back(std::move(mip));offset+=size;w=std::max(1U,w/2U);h=std::max(1U,h/2U);}
-    if(offset<bytes.size()&&w==1U&&h==1U){const std::uint32_t row=block_bytes?block_bytes:bytes_per_pixel;const std::size_t size=row;if(bytes.size()-offset==size){MipLevel mip{1,1,row,{}};mip.bytes.assign(bytes.begin()+static_cast<std::ptrdiff_t>(offset),bytes.end());result.mips.push_back(std::move(mip));offset=bytes.size();}}
-    if(offset!=bytes.size())return fail<Texture>(result.source,"DDS has unexplained trailing bytes",offset,diagnostic_codes::bounds);
+    // Levels the header does not declare are kept when they fill the file or run down to 1x1; otherwise they are trailing bytes.
+    const std::size_t declared_end=offset;
+    while(offset<bytes.size()&&(result.mips.back().width>1U||result.mips.back().height>1U)){std::size_t size{};std::uint32_t row{};if(block_bytes){const auto bw=(w+3U)/4U,bh=(h+3U)/4U;row=bw*block_bytes;if(!detail::checked_multiply<std::size_t>(row,bh,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}else{row=w*bytes_per_pixel;if(!detail::checked_multiply<std::size_t>(row,h,size))return fail<Texture>(result.source,"DDS mip size overflow",offset,diagnostic_codes::limit);}if(size>bytes.size()-offset)break;MipLevel mip{w,h,row,{}};mip.bytes.assign(bytes.begin()+static_cast<std::ptrdiff_t>(offset),bytes.begin()+static_cast<std::ptrdiff_t>(offset+size));result.mips.push_back(std::move(mip));offset+=size;w=std::max(1U,w/2U);h=std::max(1U,h/2U);}
+    if (offset < bytes.size() && (result.mips.back().width > 1U || result.mips.back().height > 1U)) {
+        result.mips.resize(levels);
+        offset = declared_end;
+    }
+    // Bytes after the chain belong to no level: the original loads such files (RaW W_orangespark.dds, #5235).
+    if (offset < bytes.size()) {
+        result.notices.push_back(Notice{0, offset, bytes.size() - offset,
+            "ignored " + std::to_string(bytes.size() - offset) + " bytes after the DDS mip chain"});
+    }
     return core::Result<Texture>::success(std::move(result));
 }
 

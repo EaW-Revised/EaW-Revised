@@ -233,10 +233,14 @@ bool mining_worst_case_fits(const GalacticSetup& setup, const PlanetIncomeAbilit
 }
 } // namespace
 
-core::Result<void> validate_income(const GalacticSetup& setup) {
+core::Result<void> validate_income(const GalacticSetup& setup, const std::function<std::string(TypeId)>& type_name) {
     if (!setup.income) return core::Result<void>::success();
     const auto invalid = [](const std::string& where = {}) { return core::Result<void>::failure(detail::diagnostic(
         diagnostic_codes::invalid_setup, "invalid galactic economic profiles or source bindings" + (where.empty() ? std::string{} : " (" + where + ")"))); };
+    const auto label = [&](TypeId type) {
+        const auto name = type_name ? type_name(type) : std::string{};
+        return "type " + std::to_string(type) + (name.empty() ? std::string{} : " " + name);
+    };
     const auto& income = *setup.income;
     if (!setup.fiscal || income.types.size() > galactic_max_objects || income.sources.size() > galactic_max_objects
         || income.planets.size() != setup.planets.size() || !ordered(income.types, [](const auto& row) { return row.type; })
@@ -244,11 +248,11 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
     for (std::size_t i = 0; i < income.planets.size(); ++i)
         if (income.planets[i].planet != setup.planets[i].id) return invalid();
     for (const auto& type : income.types) {
-        if (!type.type || type.reductions.size() > galactic_max_objects) return invalid("type " + std::to_string(type.type) + ": no type id or too many reductions");
+        if (!type.type || type.reductions.size() > galactic_max_objects) return invalid(label(type.type) + ": no type id or too many reductions");
         if (type.technology_price_reduction) {
-            if (!setup.economy_corruption) return invalid("type " + std::to_string(type.type) + ": technology price reduction without economy corruption");
+            if (!setup.economy_corruption) return invalid(label(type.type) + ": technology price reduction without economy corruption");
             const auto negative = math::subtract({}, *type.technology_price_reduction);
-            if (!negative || !technology_purchase_multiplier(std::array{TechnologyPriceModifier{1, negative.value(), {}}})) return invalid("type " + std::to_string(type.type) + ": technology price reduction outside the supported range");
+            if (!negative || !technology_purchase_multiplier(std::array{TechnologyPriceModifier{1, negative.value(), {}}})) return invalid(label(type.type) + ": technology price reduction outside the supported range");
         }
         const auto bounded = [](math::Fixed n) { return n.raw() >= -(std::int64_t{1} << 40) && n.raw() <= (std::int64_t{1} << 40); };
         // CGS-27: a mining ability's authored values are bounded WIDELY at setup, so absurd data refuses at the start and never
@@ -258,11 +262,11 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
         // WGEP-168: every authored block is bounded on its own; the block positions are strictly increasing.
         if (type.mining_ability >= galactic_max_objects || type.more_mining.size() > galactic_max_objects
             || (!type.mining && (type.mining_ability || !type.more_mining.empty())))
-            return invalid("type " + std::to_string(type.type) + ": mining block table");
+            return invalid(label(type.type) + ": mining block table");
         for (std::size_t i = 0; i < type.more_mining.size(); ++i) {
             const auto before = i ? type.more_mining[i - 1].ability : type.mining_ability;
             if (type.more_mining[i].ability >= galactic_max_objects || type.more_mining[i].ability <= before)
-                return invalid("type " + std::to_string(type.type) + ": mining block positions are not increasing");
+                return invalid(label(type.type) + ": mining block positions are not increasing");
         }
         std::string mining_error;
         for_each_mining(type, [&](std::uint32_t, const PlanetIncomeAbility& mine) {
@@ -272,19 +276,19 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
             else if (!wide(mine.percentage, 10) || !wide(mine.absolute, 24) || !wide(mine.colony_multiplier, 10)) mining_error = "mining values beyond the supported span";
             else if (!mining_worst_case_fits(setup, mine)) mining_error = "mining values can overflow against the largest base income";
         });
-        if (!mining_error.empty()) return invalid("type " + std::to_string(type.type) + ": " + mining_error);
+        if (!mining_error.empty()) return invalid(label(type.type) + ": " + mining_error);
         if (type.gambling && (type.gambling->chance.raw() < 0 || type.gambling->chance.raw() > math::Fixed::scale
             || !bounded(type.gambling->minimum) || !bounded(type.gambling->maximum)
             || type.gambling->minimum.raw() > 0 || type.gambling->maximum.raw() < 0
-            || type.gambling->interval_frames > 32767)) return invalid("type " + std::to_string(type.type) + ": gambling values out of range"); // GFC-09 supported integer span
+            || type.gambling->interval_frames > 32767)) return invalid(label(type.type) + ": gambling values out of range"); // GFC-09 supported integer span
         // WGEP-163: the authored halt duration must convert to a bounded frame count.
-        if (type.credit_halt && (!bounded(type.credit_halt->seconds) || !halt_frames(type.credit_halt->seconds))) return invalid("type " + std::to_string(type.type) + ": credit halt duration out of range");
-        if (!ordered(type.reductions, [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; })) return invalid("type " + std::to_string(type.type) + ": reductions not in canonical order");
+        if (type.credit_halt && (!bounded(type.credit_halt->seconds) || !halt_frames(type.credit_halt->seconds))) return invalid(label(type.type) + ": credit halt duration out of range");
+        if (!ordered(type.reductions, [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; })) return invalid(label(type.type) + ": reductions not in canonical order");
         for (const auto& row : type.reductions) {
-            if (!row.type || !bounded(row.reduction)) return invalid("type " + std::to_string(type.type) + ": a reduction with no type or an out-of-range value");
+            if (!row.type || !bounded(row.reduction)) return invalid(label(type.type) + ": a reduction with no type or an out-of-range value");
             if (row.source_owner && std::none_of(setup.players.begin(), setup.players.end(),
                 [&](const auto& player) { return player.player_id == *row.source_owner; }))
-                return invalid("type " + std::to_string(type.type) + ": a reduction qualified by a source owner that is not a campaign player");
+                return invalid(label(type.type) + ": a reduction qualified by a source owner that is not a campaign player");
         }
     }
     std::map<EntityId, std::tuple<TypeId, PlanetId, PlayerId>> live_sources;
@@ -317,14 +321,34 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
             }
         }
     }
-    for (const auto& source : income.sources) {
-        if (profile(income, source.type) && profile(income, source.type)->technology_price_reduction && !source.planet_source)
-            return invalid("source " + std::to_string(source.id) + " type " + std::to_string(source.type)); // WGEP-167: a traveling holder has no planetary data to register this effect.
-        if (!source.id || !profile(income, source.type) || !location(income, source.planet)
-            || (source.planet_source ? source.id != source.planet
-                : !live_sources.contains(source.id) || live_sources.at(source.id) != std::tuple{source.type, source.planet, source.owner})
-            || (source.owner == 0 ? !source.planet_source : !std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == source.owner; }))) return invalid("source " + std::to_string(source.id) + " type " + std::to_string(source.type));
-    }
+    // The one condition that refuses a source, empty for a good one.
+    const auto refusal = [&](const EconomicSource& source) -> std::string {
+        const auto* type = profile(income, source.type);
+        if (!source.id) return "it has no object id";
+        if (!type) return "its type has no income profile";
+        // WGEP-167: a traveling holder has no planetary data to register this effect.
+        if (type->technology_price_reduction && !source.planet_source) return "a technology price reduction on an object that is not a planet";
+        if (!location(income, source.planet)) return "planet " + std::to_string(source.planet) + " has no income row";
+        if (source.planet_source) {
+            if (source.id != source.planet) return "a planet source whose id is not planet " + std::to_string(source.planet);
+        } else {
+            const auto live = live_sources.find(source.id);
+            if (live == live_sources.end()) return "it is not a live object of the start";
+            const auto place = [](const std::tuple<TypeId, PlanetId, PlayerId>& row) {
+                return "type " + std::to_string(std::get<0>(row)) + ", planet " + std::to_string(std::get<1>(row))
+                    + " and owner " + std::to_string(std::get<2>(row));
+            };
+            const std::tuple bound{source.type, source.planet, source.owner};
+            if (live->second != bound) return "the live object has " + place(live->second) + ", not " + place(bound);
+        }
+        if (source.owner == 0 ? !source.planet_source : std::none_of(setup.players.begin(), setup.players.end(),
+            [&](const auto& row) { return row.player_id == source.owner; }))
+            return "owner " + std::to_string(source.owner) + " is not a campaign player";
+        return {};
+    };
+    for (const auto& source : income.sources)
+        if (const auto why = refusal(source); !why.empty())
+            return invalid("source " + std::to_string(source.id) + " " + label(source.type) + ": " + why);
     if (income.offers.size() > galactic_max_objects || !ordered(income.offers,
         [](const auto& row) { return std::pair{row.planet, row.type}; })) return invalid("production offer table");
     for (const auto& row : income.offers) {
@@ -771,6 +795,37 @@ void GalacticSession::Impl::set_income_modifier_order(PlanetId planet, PlanetInc
     income_breakdown_key = 0;
 }
 
+void GalacticSession::Impl::refresh_income_modifiers(PlanetId planet, const PlanetIncomeContribution& row) {
+    using Kind = PlanetIncomeForecast::Line::Kind;
+    set_income_modifier_order(planet, Kind::base, {}, true);
+    set_income_modifier_order(planet, Kind::alignment, {}, row.alignment.raw() != 0);
+    set_income_modifier_order(planet, Kind::political, {}, row.political.raw() != 0);
+    set_income_modifier_order(planet, Kind::trade, {}, row.trade.raw() != 0);
+}
+
+void GalacticSession::Impl::refresh_shown_income_modifiers(const PartitionExecutor& executor) {
+    if (!income || !setup.fiscal || !observer) return;
+    const auto current = sorted_planets();
+    const auto contributions = forecast_contributions(executor, current);
+    if (!contributions || contributions.value().size() != current.size()) return; // the payment reports a failed calculation
+    ShownIncome next{income_forecast_rebuilds, std::vector<std::uint8_t>(current.size())};
+    const auto human = [&](PlayerId player) {
+        return std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), player);
+    };
+    for (std::size_t i = 0; i < current.size(); ++i) next.planets[i] = human(current[i].owner);
+    // WGUI-13: either bit shows the actual income. The records hold one row per player and planet, in planet order.
+    constexpr auto income_known = bit(Intelligence::income) | bit(Intelligence::income_breakdown);
+    if (observer->planets.size() == current.size())
+        for (std::size_t i = 0; i < observer->records.size(); ++i)
+            if ((observer->records[i].mask & income_known) && human(observer->records[i].player)) next.planets[i % current.size()] = 1;
+    if (shown_income && shown_income->forecast == next.forecast && shown_income->planets == next.planets) return;
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        const auto& row = contributions.value()[i];
+        if (next.planets[i] && !row.blocked) refresh_income_modifiers(current[i].id, row); // WGEP-05: a blocked planet returns first
+    }
+    shown_income = std::move(next);
+}
+
 bool session_detail::reconcile_income_order(IncomeState& state, const IncomeSourceTables& live,
     std::span<const Planet> owners) {
     return reconcile_income_order(state.modifier_order, state.gambling, live, owners);
@@ -1071,10 +1126,12 @@ core::Result<std::vector<PlanetIncomeContribution>> session_detail::project_nati
             if (blocked[i]) { out[i].blocked = true; continue; }
             math::Fixed like, opposing, route_factor, political_value;
             bool replace_political = false;
+            const ControlPlayer* owner = nullptr;
             if (rules && control) {
-                const auto owner = std::lower_bound(control->players.begin(), control->players.end(), current[i].owner,
-                    [](const auto& row, auto id) { return row.player < id; });
-                if (owner != control->players.end() && owner->player == current[i].owner && !owner->neutral) {
+                const auto row = std::lower_bound(control->players.begin(), control->players.end(), current[i].owner,
+                    [](const auto& player, auto id) { return player.player < id; });
+                if (row != control->players.end() && row->player == current[i].owner) owner = &*row;
+                if (owner && !owner->neutral) {
                     auto curve = evaluate_income_curve(rules->political_curve, control->state[i].current);
                     if (!curve) { errors[i] = curve.error(); continue; }
                     political_value = curve.value(); replace_political = political_value.raw() > 0;
@@ -1083,9 +1140,10 @@ core::Result<std::vector<PlanetIncomeContribution>> session_detail::project_nati
             if (rules) {
                 const auto faction = std::lower_bound(rules->factions.begin(), rules->factions.end(), current[i].owner,
                     [](const auto& f, auto id) { return f.player < id; });
-                // WGEP-75: nonneutral faction vs neutral planet is opposing too.
+                // WGEP-75: nonneutral faction vs neutral planet is opposing too. CGS-16/RGC-17: "neutral" is the faction's own
+                // mark, not its alignment enum; without control rows nothing carries the mark and the enum stands in.
                 if (faction != rules->factions.end() && faction->player == current[i].owner
-                    && faction->alignment != IncomeAlignment::neutral) {
+                    && !(owner ? owner->neutral : faction->alignment == IncomeAlignment::neutral)) {
                     if (faction->alignment == rules->planets[i].alignment) like = rules->planets[i].strength;
                     else opposing = rules->planets[i].strength;
                 }

@@ -13,7 +13,7 @@
     {
       "file": "tactical-v2-mutated-player-flags.eawr-replay",
       "code": "EAWR-SIM-0302",
-      "change": "player 1 flags changed from 1 to 3 (unknown bit)"
+      "change": "player 1 flags changed from 1 to 5 (unknown bit)"
     },
     {
       "file": "tactical-v2-mutated-owner.eawr-replay",
@@ -33,7 +33,7 @@
     {
       "file": "tactical-v2-mutated-issuer.eawr-replay",
       "code": "EAWR-SIM-0306",
-      "change": "last command issuer changed from player 2 to non-commandable player 3"
+      "change": "last command issuer changed from player 2 to undeclared player 4"
     },
     {
       "file": "tactical-v2-mutated-unit-order.eawr-replay",

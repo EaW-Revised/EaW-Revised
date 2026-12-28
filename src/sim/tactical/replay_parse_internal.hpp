@@ -168,6 +168,7 @@ core::Result<void> parse_extension_garrison_marked(
     TacticalReplay& replay,
     const std::uint64_t command_count);
 
+[[nodiscard]] core::Result<void> parse_searched_ticks(Reader& reader, std::string_view logical_path, TacticalReplay& replay);
 [[nodiscard]] core::Result<void> parse_object_turns(
     Reader& reader,
     const std::string_view logical_path,

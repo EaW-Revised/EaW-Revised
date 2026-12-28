@@ -17,9 +17,11 @@
 #include "eawr/sim/seat.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/script/numeric/backend.hpp"
+#include "eawr/script/numeric/lua_number.hpp"
 #include "skirmish_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -181,6 +183,21 @@ core::Result<DataIdentity> read_data_identity(const vfs::Vfs& filesystem, std::v
     return read_data_identity_impl(filesystem, true, consumed_inputs);
 }
 
+std::vector<battle::MapSpawnChoice> map_load_spawns(const data::EffectiveObject& object) {
+    using namespace script::numeric;
+    std::vector<battle::MapSpawnChoice> choices;
+    const auto fields = detail::tokens(object.single_text("Map_Load_Spawn_Table"));
+    LuaNumber total{};
+    for (std::size_t n = 1; n < fields.size(); n += 2) {
+        std::size_t consumed{};
+        const auto weight = round_to_single(LuaNumber::from_repr(ActiveBackend::parse_prefix(fields[n], consumed)));
+        if (!consumed || !(weight > 0)) continue;
+        total = round_to_single(total + weight);
+        choices.push_back({fields[n - 1], total.repr});
+    }
+    return choices;
+}
+
 namespace {
 
 constexpr std::string_view constants_path = "data/xml/gameconstants.xml";
@@ -308,6 +325,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
     }
     const auto& object = effective.value();
     placement.element = object.type_name;
+    if (!land_map) placement.map_load_spawns = map_load_spawns(object);
     placement.marker = scene::space_object_tags(object).marker;
     placement.lua_script = text_of(object, "Lua_Script");
     for (const auto tag : {"Behavior", "SpaceBehavior"}) for (const auto& behavior : detail::tokens(text_of(object, tag))) {
@@ -406,22 +424,67 @@ core::Result<MatchOptions> defaults_from_constants(const data::XmlNode& root) {
     return Result::success(std::move(options));
 }
 
+// GA-20: a type's effective Tech_Level, by the loaders' own rule for a single tag along the variant chain; 0 without the tag.
+// Only this tag is read: the pass must not depend on the catalog's resolved objects, which a campaign load may have released.
+// A chain whose base is missing ends there (CGS-13); a cycle has no answer. `layers` is the caller's buffer.
+std::optional<std::int32_t> effective_tech_level(const data::Catalog& catalog, const std::string_view id,
+    std::vector<const data::Definition*>& layers) {
+    layers.clear();
+    for (const auto* layer = catalog.find(id, data::Category::game_object); layer != nullptr;) {
+        if (std::find(layers.begin(), layers.end(), layer) != layers.end()) return std::nullopt;
+        layers.push_back(layer);
+        const auto base = std::find_if(layer->root.children.begin(), layer->root.children.end(),
+            [](const auto& child) { return detail::iequals(child.name, "Variant_Of_Existing_Type"); });
+        if (base == layer->root.children.end()) break;
+        const auto name = detail::trim(base->raw_text);
+        if (name.empty()) break;
+        layer = catalog.find(name, data::Category::game_object);
+    }
+    const auto* node = data::retail::single(layers, "Tech_Level");
+    const auto level = node != nullptr ? data::retail::integer_value(node->raw_text) : std::nullopt;
+    return level ? level->value : 0;
+}
+
 void catalog_type_names(StartInputs& inputs, const data::Catalog& catalog) {
     using Names = std::vector<std::pair<std::string, sim::tactical::TypeId>>;
+    using Levels = std::vector<std::pair<sim::tactical::TypeId, std::int32_t>>;
+    struct Row final { sim::tactical::TypeId id; std::optional<std::int32_t> level; const std::string* name; };
+    const auto upper = [](std::string name) {
+        for (auto& ch : name) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
+        return name;
+    };
     const auto admitted = [](const data::Definition& definition) {
         return definition.active && definition.namespace_winner && !definition.id.empty()
             && definition.category == data::Category::game_object;
     };
     auto names = std::make_shared<Names>();
     names->reserve(static_cast<std::size_t>(std::count_if(catalog.definitions().begin(), catalog.definitions().end(), admitted)));
+    std::vector<Row> rows;
+    rows.reserve(names->capacity());
+    std::vector<const data::Definition*> layers;
+    const data::tag_trace::Unrecorded index_read; // a catalog-wide index is no tag use of the types it lists
     for (const auto& definition : catalog.definitions()) {
         if (!admitted(definition)) continue;
-        auto name = definition.id;
-        for (auto& ch : name) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
-        names->emplace_back(std::move(name), type_id(definition.id));
+        names->emplace_back(upper(definition.id), type_id(definition.id));
+        rows.push_back({names->back().second, effective_tech_level(catalog, definition.id, layers), &definition.id});
     }
     std::sort(names->begin(), names->end(), [](const auto& left, const auto& right) { return left.first < right.first; });
     inputs.catalog_types = std::move(names);
+    // Names that share a type id: the first definition in catalog order answers, as a placement takes the first candidate of
+    // its CRC. The levels of all of them are kept by name, for the unit a battle's tables select instead (AG-12, ai_setup).
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& left, const Row& right) { return left.id < right.id; });
+    auto levels = std::make_shared<Levels>();
+    levels->reserve(rows.size());
+    auto shared = std::make_shared<SharedIdTechLevels>();
+    for (auto first = rows.begin(); first != rows.end();) {
+        const auto last = std::find_if(first, rows.end(), [&](const Row& row) { return row.id != first->id; });
+        if (first->level) levels->emplace_back(first->id, *first->level);
+        if (last - first > 1)
+            for (auto row = first; row != last; ++row) shared->emplace(upper(*row->name), row->level);
+        first = last;
+    }
+    inputs.catalog_tech_levels = std::move(levels);
+    inputs.shared_id_tech_levels = std::move(shared);
 }
 
 void purchase_policy_facts(StartInputs& inputs, const data::Catalog& catalog) {
@@ -639,13 +702,16 @@ bool valid_map_path(const std::string_view path) {
         && path.find("..") == std::string_view::npos;
 }
 
+core::Result<void> validate_map_path(const std::string& map_path) {
+    if (valid_map_path(map_path)) return core::Result<void>::success();
+    return core::Result<void>::failure(detail::error(diagnostic_codes::fixture,
+        "skirmish map must be a logical data/art/maps/*.ted or data/custommaps/*.ted path"));
+}
+
 core::Result<void> validate_fixture_lobby(const std::string& map_path,
     const std::span<const LobbySlot> slots, const data::Catalog& catalog) {
     using Result = core::Result<void>;
-    if (!valid_map_path(map_path)) {
-        return Result::failure(detail::error(diagnostic_codes::fixture,
-            "skirmish map must be a logical data/art/maps/*.ted or data/custommaps/*.ted path"));
-    }
+    if (auto valid = validate_map_path(map_path); !valid) return valid;
     // ADR-023: fixture handoff also serves network matches. The local dialog
     // keeps its eight-row limit; the loaded map capacity is checked below.
     if (slots.size() < 2 || slots.size() > sim::max_match_seats) {
@@ -864,24 +930,30 @@ detail::SetupContentChecks detail::inspect_setup_content(const vfs::Vfs& filesys
     if (!identity) checks.before_placements = identity.error();
     else if (auto factions = read_start_factions(common, catalog); !factions) checks.before_placements = factions.error();
     if (!checks.before_placements) {
-        if (auto rules = read_start_rules(common, m2_fixture().slots, filesystem, catalog); !rules)
+        // K-02 (#1705): no faction is picked yet, so only the shared rules are read here. The chosen factions' own
+        // forces are read, and refused by name, at Start.
+        if (auto rules = read_start_rules(common, {}, filesystem, catalog); !rules)
             checks.after_placements = rules.error();
     }
     return checks;
 }
 
 core::Result<std::vector<MapPlacement>> detail::inspect_setup_placements(const assets::Map& map,
-    const std::span<const std::byte> bytes, const std::string& path, const data::Catalog& catalog,
-    const SetupContentChecks& checks) {
+    const std::string& path, const data::Catalog& catalog, const SetupContentChecks& checks) {
     using Result = core::Result<std::vector<MapPlacement>>;
-    const auto& slots = m2_fixture().slots;
-    if (auto valid = validate_fixture_lobby(path, slots, catalog); !valid) return Result::failure(valid.error());
+    if (auto valid = validate_map_path(path); !valid) return Result::failure(valid.error());
+    // K-02 (#1705): the list asks what the map can hold, not whether the stock Rebel and Empire exist. Any two
+    // seats on two teams ask it; the factions of the selected rows are checked at Start (validate_fixture_lobby).
+    if (setup_factions(catalog).empty()) return Result::failure(error(diagnostic_codes::fixture,
+        "no faction is marked playable (Is_Playable)"));
     if (map.kind != assets::MapKind::space) return Result::failure(error(diagnostic_codes::fixture,
         "skirmish map must be a space map"));
-    if (auto valid = validate_setup_slots(slots, map.lobby, false); !valid) return Result::failure(valid.error());
-    if (path == m2_fixture().map && core::sha256_hex(std::span(
-            reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())) != m2_fixture().map_sha256)
-        return Result::failure(error(diagnostic_codes::fixture, "pinned M2 map SHA-256 differs"));
+    std::array<LobbySlot, 2> seats;
+    for (std::uint32_t index = 0; index < seats.size(); ++index) {
+        seats[index].slot = index + 1U;
+        seats[index].team = index;
+    }
+    if (auto valid = validate_setup_slots(seats, map.lobby, false); !valid) return Result::failure(valid.error());
     if (checks.before_placements) return Result::failure(*checks.before_placements);
     std::vector<MapPlacement> placements;
     // The picker consumes marker facts, never owner-faction or combat state.
@@ -941,7 +1013,9 @@ core::Result<Fixture> fixture_from_options(
     }
     const auto hash = core::sha256_hex(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size()));
-    if (fixture.map == m2_fixture().map && hash != m2_fixture().map_sha256) {
+    // K-03 (#1705): only the default fixture is pinned to the stock bytes. A start that names its map takes the
+    // effective file, a mod's override included; its hash goes into the fixture and the match identity below.
+    if (!options.map && hash != m2_fixture().map_sha256) {
         return Result::failure(detail::error(diagnostic_codes::fixture, "pinned M2 map SHA-256 differs"));
     }
     fixture.map_sha256 = hash;
@@ -998,9 +1072,22 @@ core::Result<StartInputs> read_start_inputs(
     const vfs::Vfs& filesystem,
     const data::Catalog& catalog,
     const units::UnitTables& tables) {
-    auto identity = read_data_identity(filesystem);
-    if (!identity) return core::Result<StartInputs>::failure(identity.error());
-    return read_start_inputs(fixture, filesystem, catalog, tables, identity.value());
+    std::optional<DataIdentity> identity;
+    return read_start_inputs(fixture, filesystem, catalog, tables, identity);
+}
+
+core::Result<StartInputs> read_start_inputs(
+    const Fixture& fixture,
+    const vfs::Vfs& filesystem,
+    const data::Catalog& catalog,
+    const units::UnitTables& tables,
+    std::optional<DataIdentity>& identity) {
+    if (!identity) {
+        auto read = read_data_identity(filesystem);
+        if (!read) return core::Result<StartInputs>::failure(read.error());
+        identity = std::move(read).value();
+    }
+    return read_start_inputs(fixture, filesystem, catalog, tables, *identity);
 }
 
 core::Result<StartInputs> read_start_inputs(
@@ -1040,18 +1127,23 @@ core::Result<StartInputs> read_start_inputs(
     inputs.map_sha256 = core::sha256_hex(octets);
     auto types = cache.object_types ? assets::ObjectTypeCatalog{} : assets::object_type_catalog(catalog);
     const auto& object_types = cache.object_types ? *cache.object_types : types;
-    auto map = assets::load_map(bytes.value(), assets::source_from(record.value()), object_types);
-    if (!map) return Result::failure(map.error());
-    inputs.map_extents = declared_extent_bits(octets, map.value());
-    inputs.map_bounds = map_bounds_bits(map.value());
-    inputs.new_markers = map.value().lobby.new_markers == true;
+    std::optional<assets::Map> own_map;
+    if (!cache.decoded_map) {
+        auto decoded = assets::load_map(bytes.value(), assets::source_from(record.value()), object_types);
+        if (!decoded) return Result::failure(decoded.error());
+        own_map = std::move(decoded).value();
+    }
+    const assets::Map& map = cache.decoded_map ? *cache.decoded_map : *own_map;
+    inputs.map_extents = declared_extent_bits(octets, map);
+    inputs.map_bounds = map_bounds_bits(map);
+    inputs.new_markers = map.lobby.new_markers == true;
 
     if (!reuse) {
         if (auto factions = read_start_factions(inputs, catalog); !factions)
             return Result::failure(factions.error());
     }
     const units::FootprintTypeSelection selection(tables);
-    for (const auto& source : map.value().placements) {
+    for (const auto& source : map.placements) {
         if (skip_bad_position(source, fixture.map, &inputs.placement_load_notes)
             || skip_bad_orientation(source, fixture.map, &inputs.placement_load_notes)) continue;
         if (source.type_resolution == assets::TypeResolution::collision && !source.type_candidates.empty()) {
@@ -1068,7 +1160,7 @@ core::Result<StartInputs> read_start_inputs(
             note.message = "colliding placement type CRC uses the first catalog definition";
             inputs.placement_load_notes.push_back(std::move(note));
         }
-        auto placement = placement_facts(source, catalog, inputs.factions, map.value().kind == assets::MapKind::land);
+        auto placement = placement_facts(source, catalog, inputs.factions, map.kind == assets::MapKind::land);
         if (!placement && placement.error().code == data::diagnostic_codes::variant_missing_base) {
             core::LoadNote note;
             note.code = placement.error().code;
@@ -1087,10 +1179,11 @@ core::Result<StartInputs> read_start_inputs(
             continue;
         }
         if (!placement) return Result::failure(placement.error());
-        const auto* winner = selection.find(placement.value().type);
-        if (winner && winner->obstacle) {
-            const auto& footprint = winner->obstacle->footprint;
-            const auto& layer = winner->obstacle->space_layer;
+        // WHZ-01a: a field that is also a live row (it carries weapons or an automatic ability) has no obstacle row; the
+        // hazard it authors is the same.
+        if (const auto* winner = selection.find(placement.value().type)) {
+            const auto& footprint = winner->unit ? winner->unit->footprint : winner->obstacle->footprint;
+            const auto& layer = winner->unit ? winner->unit->movement.space_layer : winner->obstacle->space_layer;
             const auto& hazard = footprint.hazard;
             placement.value().space_hazard = footprint.space_obstacle && !layer.empty()
                 && (hazard.asteroid_field || hazard.ion_storm || hazard.nebula || hazard.impassable_asteroid);

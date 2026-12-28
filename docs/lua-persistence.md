@@ -218,9 +218,7 @@ schedulers every tick with `sync_hash()` instead: SHA-256 over the same schedule
 metadata plus a cached 128-bit fingerprint per Lua graph, so an unchanged graph is not
 re-encoded or re-hashed. The composed digest uses `eawr-script-galactic-state-v3`
 (`eawr-script-galactic-sync-state-v3` with a synchronized AI digest). Saves still hold
-the full archive. A save written before this identity carries the full-archive digest
-(`eawr-script-galactic-state-v1`); its restore accepts that digest and reports it until
-the first step, then uses the current one.
+the full archive; a restore accepts only the current digest.
 
 `authoritative_state_sha256(tick, world, script)` combines one completed tick's world
 and script state hashes under `eawr-authoritative-state-v1` (identity, u64 tick, both hex

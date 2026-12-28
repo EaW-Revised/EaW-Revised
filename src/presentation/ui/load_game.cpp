@@ -268,6 +268,15 @@ void LoadGameModel::select(const std::optional<std::size_t> index) {
     else selected_ = index;
 }
 
+ResumeStep LoadGameModel::resume(const std::string_view name) {
+    set_show_recordings(false);
+    const auto row = std::find_if(saved_.begin(), saved_.end(), [&](const LoadGameEntry& entry) { return entry.file_name == name; });
+    if (row == saved_.end()) return ResumeStep::missing;
+    select(static_cast<std::size_t>(row - saved_.begin()));
+    if (can_load()) return ResumeStep::load;
+    return row->problem == reading_metadata_problem ? ResumeStep::waiting : ResumeStep::refused;
+}
+
 const LoadGameEntry* LoadGameModel::selected_entry() const noexcept {
     return selected_ && *selected_ < visible().size() ? &visible()[*selected_] : nullptr;
 }

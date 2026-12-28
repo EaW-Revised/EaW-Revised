@@ -117,6 +117,7 @@
    "name": "Get_Score_Cost_Credits",
    "receiver": "GameObjectTypeWrapper",
    "bound_in": [
+    "galactic_story",
     "scoring"
    ]
   },
@@ -212,7 +213,14 @@
   {
    "name": "Eject_Garrison",
    "receiver": "GameObjectWrapper",
-   "bound_in": []
+   "bound_in": [
+    "galactic_ai",
+    "galactic_evaluators",
+    "tactical_evaluators",
+    "tactical_object",
+    "tactical_plan_space",
+    "tactical_story"
+   ]
   },
   {
    "name": "Enable_Dynamic_LOD",
@@ -249,7 +257,9 @@
   {
    "name": "Get_Final_Blow_Player",
    "receiver": "GameObjectWrapper",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "Get_Game_Scoring_Type",

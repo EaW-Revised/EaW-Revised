@@ -122,6 +122,21 @@ void link_stats() {
     expect(snapshot.sample_count > 0 && snapshot.last_rtt.count() >= 0
         && snapshot.last_rtt.count() % 1000 == 0, "Native RTT retains millisecond quantization");
     expect(!host.link_stats(0) && !host.link_stats(2), "Stats belong only to the open remote peer");
+    // The queue is live: it holds a frame from send until it is on the wire.
+    const std::vector<std::uint8_t> bulk(64U * 1024U, std::uint8_t{7});
+    const auto before = host.link_stats(1)->network;
+    expect(before.has_value(), "An open link reports the network's counters");
+    expect(static_cast<bool>(host.send(1, bulk)), "A bulk frame is accepted");
+    expect(host.link_stats(1)->queued_bytes.value_or(0) >= bulk.size(), "A frame that has not left counts as queued");
+    bool arrived = false;
+    until([&] {
+        static_cast<void>(pair.host->poll());
+        if (const auto got = pair.client->poll()) arrived = got->frame == bulk;
+        const auto stats = host.link_stats(1);
+        return arrived && stats && stats->queued_bytes && *stats->queued_bytes == 0 && stats->network && stats->network->unacked_bytes == 0;
+    });
+    const auto counted = host.link_stats(1)->network->delivered_bytes - before->delivered_bytes;
+    expect(counted >= bulk.size() && counted < bulk.size() + 4096U, "Delivered bytes grow by what the other machine acknowledged");
     std::this_thread::sleep_for(1100ms);
     for (unsigned i = 0; i < 100; ++i) {
         const auto cached = host.link_stats(1);

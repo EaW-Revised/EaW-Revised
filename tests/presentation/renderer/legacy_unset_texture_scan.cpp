@@ -4,16 +4,18 @@
 // resolves and, for each submesh whose effect names a family with per-binding textures (src/presentation/godot/legacy/),
 // counts the texture parameters of that family the submesh does not author. The stock game is expected to leave none unset,
 // so the unset-texture rule (docs/behaviour/unset-material-textures.md) changes no stock draw; a mod folder reports what the
-// rule newly admits.
+// rule newly admits. A submesh whose effect has no file in the view is left out and counted by name: it draws with the
+// built-in material (ALDEFAULT-01) and never reaches a family, as with the stock models that name alDefault.fx.
 //
 //   legacy_unset_texture_scan [--mod <folder>] [--expect-none]
 //
 // The game root comes from EAWR_EAW_GAME_ROOT (exit 77 without it). Report lines: `program parameter submeshes unset`, then
-// `models`, `unreadable` and the first model of each unset row. --expect-none fails (exit 1) when a stock submesh leaves one
-// unset. The report names logical paths only.
+// `no effect file`, `models`, `unreadable` and the first model of each unset row. --expect-none fails (exit 1) when a stock
+// submesh leaves one unset, or when no submesh reached a family at all. The report names logical paths only.
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/model_listing.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "legacy/registry.hpp"
 
@@ -100,6 +102,10 @@ int main(int argc, char** argv) {
     std::map<std::pair<std::string, std::string>, Row> rows;
     std::uint64_t scanned = 0;
     std::uint64_t unreadable = 0;
+    eawr::scene::AssetAccess access;
+    access.exists = [&](const std::string_view logical) { return static_cast<bool>(filesystem.value().stat(logical)); };
+    std::map<std::string, bool> effect_missing; // by authored name
+    std::map<std::string, std::uint64_t> without_file; // family program -> submeshes
     std::map<std::string, std::uint64_t> failures; // load failure text (first 90 bytes) -> models
     for (const auto& record : models.value()) {
         const std::string path = record.original_path.empty() ? record.canonical_path : record.original_path;
@@ -114,6 +120,16 @@ int main(int argc, char** argv) {
         ++scanned;
         for (const auto& mesh : model.value().meshes) {
             for (const auto& submesh : mesh.submeshes) {
+                const auto [known, first] = effect_missing.try_emplace(submesh.shader, false);
+                if (first) known->second = eawr::scene::missing_material_effect(access, submesh.shader);
+                if (known->second) {
+                    const auto families = legacy::registry();
+                    const bool named = std::any_of(families.begin(), families.end(), [&](const legacy::Family& family) {
+                        return !family.binding_textures.empty() && stem(family.program) == stem(submesh.shader);
+                    });
+                    if (named) ++without_file[stem(submesh.shader)];
+                    continue;
+                }
                 std::vector<std::string_view> seen;
                 for (const legacy::Family& family : legacy::registry()) {
                     if (family.binding_textures.empty() || stem(family.program) != stem(submesh.shader)) continue;
@@ -139,8 +155,10 @@ int main(int argc, char** argv) {
         std::cout << key.first << '\t' << key.second << '\t' << row.submeshes << '\t' << row.unset << '\t' << row.example << '\n';
         total_unset += row.unset;
     }
+    for (const auto& [program, count] : without_file) std::cout << "# no effect file\t" << program << '\t' << count << '\n';
     for (const auto& [why, count] : failures) std::cout << "# unreadable\t" << count << '\t' << why << '\n';
     std::cout << "# models=" << scanned << " unreadable=" << unreadable << " unset_total=" << total_unset << '\n';
+    if (expect_none && rows.empty()) { std::cerr << "no submesh reached a family: the view is not the installed game\n"; return 1; }
     if (expect_none && total_unset != 0) { std::cerr << "a submesh leaves a family texture parameter unset\n"; return 1; }
     return 0;
 }

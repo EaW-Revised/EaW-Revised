@@ -1,16 +1,16 @@
 # Validation tiers
 
-Before a PR merges, it runs the gate for its **tier**, not the whole three-compiler CI matrix every
-time. The owner chose this on 2026-10-02. Windows x64 / clang-cl runs every night on `main`
-(`.github/workflows/ci.yml`, 01:00 UTC); Linux x64 GCC 14 and Clang 18 run in the release batch (a
-`workflow_dispatch` with scope `full`) before every release. Pushes to `main` do not start CI;
-the coordinator also runs batch checks on merged changes. A red nightly
-opens an issue labelled `ci-nightly`. The nightly covers Windows x64 / clang-cl only (see Nightly coverage); macOS and
+Before a PR merges, it runs the gate for its **tier**, not a compiler matrix every
+time. The owner chose this on 2026-10-02. Linux x64 GCC 14 and Clang 18 run in the release batch (a
+`workflow_dispatch` of `.github/workflows/ci.yml` with scope `full`) before every release. Pushes to `main` do not
+start CI; the coordinator also runs batch checks on merged changes. The nightly (01:00 UTC) compiles no target (see
+Nightly coverage); a red one opens an issue labelled `ci-nightly`. macOS and
 arm64 run in the public repository's cloud CI (`tools/oss/public/.github/workflows/ci.yml`).
 In this repository, native Linux arm64 runs only when someone dispatches the CI workflow by hand
 with `arm64` set (a GitHub-hosted runner); no pull request, push or nightly runs it.
 
-The weekly Visual Studio generator workflow uses clang-cl. No MSVC build or check runs:
+Pull request CI has no Windows compile, native or cross (owner decision 2026-12-24). Windows is covered by the per-PR
+gate below: lanes cross-build every pull request head through the scheduler before merge. No MSVC build or check runs:
 the nightly MSVC compile-only watch was retired on 2026-11-23 (owner) and must not be re-added.
 
 ## Which tier
@@ -24,7 +24,7 @@ python tools/ci/validation_tier.py --base origin/main --json
 gh pr diff 1234 --name-only | python tools/ci/validation_tier.py --stdin
 ```
 
-| Tier | Changed paths | Per-PR gate | Left to the nightly / main CI |
+| Tier | Changed paths | Per-PR gate | Left to the release batch |
 | --- | --- | --- | --- |
 | `docs` | Markdown (`*.md`) anywhere, walks included | the reader reruns: cleanroom check, doc references, tag registry check, `unit_census.py --check`, the whole Python suite (`tools/ci/python_suite.py`) and every CTest with game data | - |
 | `tooling` | Python files anywhere outside the viewer areas and build steps (tools, tests, test helpers such as `tests/ui/sfnt_fixture.py`), `tools/`, `tests/ci/`, `.github/`, `config/` (except the compiler cache pin); tool data: every non-Markdown file under `docs/`, `plan/` and `analysis/` that no build step reads | cleanroom check, doc references, tag registry check, the whole Python suite and the whole Windows CTest with game data (it holds every CTest that runs Python); with tool data, also `unit_census.py --check` | Linux |
@@ -123,11 +123,70 @@ python tools/offload/receipt_check.py <PR> <full head sha>    # OK (focused: <la
 
 The job summary records `ctest_regex`, `ctest_labels` and `ctest_exclude_labels`. `receipt_check.py` accepts a receipt
 with a selection only when its labels cover `--focused` for that exact head, with no name regex and every stage passed; a selection it
-cannot prove (wrong labels, excluded labels, a second narrowing filter, a head the selector cannot read) fails closed. Receipts without
+cannot prove (wrong labels, labels excluded by the job or tests left out by the stage host, a second narrowing filter, a head the selector cannot read) fails closed. Receipts without
 a selection (the full set) work as before. `tests/ci/test_focused_tests.py` covers the mapping and the acceptance.
 
 Bundle full set: MM runs the full set on `main` every 6-10 merges or about every 4 hours. Red: the owning lane
 bisects; the bundle's change is reverted after about 2 hours if not fixed.
+
+## Lua binding additions: the fast tier (chief decision 2026-11-27)
+
+A new Lua function that nothing calls yet cannot change a simulation result, so it does not need the focused tier,
+replay76 and the pins. `python tools/ci/validation_tier.py --lua-binding --lua-scan <matrix.json>` decides whether a diff
+is such a **pure addition** (exit 0 pure, 1 not pure, with the reasons; `tools/ci/lua_binding_tier.py`). It is
+conservative: every rule is a necessary condition and anything uncertain takes the normal tier.
+
+A diff is pure only when all of these hold:
+
+1. **Paths.** Only binding sources (`src/script/foc/*_bindings.*`, or a binding file a host row of
+   `tools/lua_api_scan/scan_config.json` names; never `src/script/authoritative/`), their tests, `plan/lua-gap-plan.json`,
+   `tools/lua_api_scan/baseline.json` and Markdown. The two Lua state golden tests (below) may change their golden
+   constants and nothing else. A path naming persistence, save, checkpoint, opcode, replay, snapshot, encoding,
+   digest or lockstep is never pure.
+2. **Only additions.** A source file only gains text: a removed or changed line fails (a line that only gained or lost a
+   trailing comma or semicolon is fine). Inside an existing function or table the added text may only be
+   registrations (a registrar call, a table row starting with a name literal, a bare name literal); a new top-level
+   definition must be balanced. Added code that names persistence, save, checkpoint, opcode, snapshot, serialisation,
+   command, commit, emit, intent, a setter or `const_cast` is a possible sim-state write: not pure.
+3. **Read-only names.** Every new Lua name starts with `Get`, `Is`, `Has`, `Find`, `Can`, `Are`, `Count`, `Contains`,
+   `Compute`, `Calculate` or `Lookup`. A write name cannot take the fast tier.
+4. **No callers.** `python -m tools.lua_api_scan ... --out-dir <dir>` (stock and every mod profile; run it where the mods are
+   installed) shows 0 call sites for each new name in its `matrix.json`, the stock profile was scanned, and no tracked Lua
+   file, XML or fixture outside the diff names one. A binding referenced from stock content or a replay fixture profile is
+   not pure: the scripts that call it start running it. No scan evidence means not pure.
+
+**Fast tier commands** (printed by `--lua-binding`): `python tools/ci/main_guards.py`; one cross job
+`python tools/offload/windows_build.py --route cross --final --game-data --ref <full sha> --out <dir> --ctest-regex '<regex>'`
+(the one compile plus the function's own unit tests, `inventory_contracts` for `test_lua_gap_plan` and the scan tests, the two
+Lua state goldens and the canary); the verdict line in the PR body. No replay76, no pins, no full focused tier. A name regex
+is not a `receipt_check.py` receipt (it accepts label selections only), so the fast tier carries the by-hand receipt pair and
+MM accepts it on the PR.
+
+**Why a pure addition is safe, and the canary.** The content identity (`content_identity`, SHA-256 of the canonical unit
+tables) is game data only: a binding never moves it. The script state hash is not binding-neutral by design: it hashes `save()`,
+which writes the sandbox key (`identity_count`, `memory_measured`, `memory_charged`), and `memory_measured` is the logical size
+of the whole registry, every host-installed global included. Each global adds a table entry, a name string and a closure. That size is
+measured only after 256 KiB were charged (`Sandbox::settle_memory`), so a run that never charges that much leaves
+`memory_measured` at 0 and no binding can move its hash.
+
+A probe on 2026-11-27 (a per-process counter of walks, temporary, never merged) measured which pinned runs walk:
+
+- No walk, so a binding addition cannot move them: all 19 replay76 fixtures (none creates a Lua sandbox), the two Lua state
+  goldens (`lua_bridge_*`, `lua_persistence_*`), the galactic replay corpora and the fidelity traces. The goldens therefore
+  stay as they are; only a diff that moves one needs its golden regenerated (its diff may change nothing but the golden lines).
+- Walks: `skirmish_save_continue_installed` (1655 walks), `net_galactic_lobby_stock_ai` (2408), `skirmish_start_installed_contracts`
+  (1744, its pin is the tick-zero state, before any walk), and the `galactic_ai_*_stock` day and diagnostic tests (tens to
+  about a thousand). The in-process comparisons among them stay equal when a binding is added; they hold no literal state pin
+  (`net_galactic_lobby_stock_ai`'s only literal hashes the AI data files).
+
+The **canary** is `skirmish_save_continue_installed` plus `net_galactic_lobby_stock_ai`: the two cheapest installed runs that
+cross the 256 KiB walk with the real FoC bindings. They run in the fast tier, so a binding that breaks a walking run (or its
+continue-versus-uninterrupted equality) shows per PR, not at the batch-end replay76. A literal state pin added to either, or to
+a new replay that creates a sandbox, reopens the question: `tests/ci/lua_binding_tier_cases.py` checks the first. Unpinned
+long runs elsewhere are not part of this tier.
+
+Follow-up, not part of this tier: making `LogicalSizer` skip host-installed objects (a baseline taken at seal) would make
+additions hash-neutral by design, even for a walking run, at the cost of one pin re-record.
 
 ## Rebases keep their receipts only when nothing moved under them
 
@@ -165,16 +224,14 @@ Record their results with the line.
 
 ## Nightly coverage
 
-GitHub nightly CI runs one compiler target, Windows x64 / clang-cl, with CTest and the warnings probe.
-Linux x64 GCC 14 and Clang 18 are out of the scheduled run until the release (owner rule 11-30, applied
-12-03): they run in the release batch, a `workflow_dispatch` of `ci.yml` with scope `full`, which plans all
-three x64 targets. Run that batch before every release. `Required CI result` and `Full qualification`
-check the targets each run planned (a nightly expects `windows-clang` evidence only; a dispatch or a
-ready-for-review run expects all three), so a nightly without Linux targets does not fail on missing
-Linux evidence. It also runs the determinism comparators, the Linux software-render viewer, and
-the Windows viewer extension (built in the clang-cl job of every full run). Everything runs on the
+The GitHub nightly compiles no target. The native Windows compile left CI on 2026-12-24 (owner decision), and Linux
+x64 GCC 14 and Clang 18 are out of the scheduled run until the release (owner rule 11-30, applied 12-03): they run
+in the release batch, a `workflow_dispatch` of `ci.yml` with scope `full`, which plans both Linux x64 targets and
+compares their evidence. Run that batch before every release. The nightly runs the Linux software-render viewer and
+the full galactic set. Its build, comparison and `Full qualification` jobs are skipped, and `Required CI result`
+checks that they were. Everything runs on the
 self-hosted guests; GitHub-hosted minutes stay at zero, and ARM64 runs only when a dispatch asks
-for it. The build jobs run CTest without FoC game data, so the game-data CTest stays in the per-PR gate of
+for it. The Linux build jobs run CTest without FoC game data, so the game-data CTest stays in the per-PR gate of
 the `data`, `sim` and `full` tiers and of every change to Markdown, tool data or Python.
 
 The `nightly-alert` job runs after every scheduled run on the Linux support runner. A red
@@ -188,12 +245,12 @@ The nightly also runs every `galactic_*` and `net_galactic_*` test except the se
 `galactic_ai_campaign_release_stock`, with the installed game data, as the job `galactic-full` on the Windows
 guest (CTest regex from the batch runners; the `galactic` area label is wider and does not select the same set).
 It is nightly-only (a manual dispatch needs `galactic: true`) and obeys the same "main unchanged" skip. The job
-waits for the build jobs, pauses the build pool on its guest with `pool.disabled` while it runs, builds its own
-clang-cl tree (the build jobs delete theirs), reads the pool's verified game data mirror in place, and runs CTest two at
-a time with a stop time of 3 h 45 min. It needs about 4 to 5 hours.
+is the one native Windows compile left in CI (owner decision 2026-12-24), until a cross-built replacement runs
+through the scheduler. It pauses the build pool on its guest with `pool.disabled` while it runs, builds its own
+clang-cl tree, reads the pool's verified game data mirror in place, and runs CTest two at
+a time. The job limit is 230 minutes: up to 120 for the build, then tests that stop starting at 04:50 UTC.
 
-The job starts after the Windows build jobs (about 04:10 local). With about 40 minutes of build and up to 3 h 45 min of
-tests it ends around 08:30 to 09:00, so build host stays out of the pool into the morning. Its first step prints the
+It needs only the plan job, so it starts right after it. Its first step prints the
 runner account and checks that it can read the game mirror and write the pool base `build host`
 (an explicit path, never derived from `USERPROFILE`); without both it fails before the build with "runner account has
 no access: owner/admin ACL decision". The pause file's first line is `galactic nightly run <id> started <UTC time>`;

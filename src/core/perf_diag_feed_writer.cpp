@@ -877,7 +877,8 @@ struct FeedWriter::Impl {
             stats.mean_frame_ms = static_cast<float>(mean / n);
             stats.ui_lock_ms = static_cast<float>(ui / n);
             stats.stale_share = static_cast<float>(stale / n);
-            if (main_n != 0) { stats.main_ms = static_cast<float>(main / static_cast<double>(main_n)); stats.main_viewer_ms = stats.main_ms; }
+            // As in the hub: frames carry only the viewer's own main-thread time, so main_ms stays -1 (engine not measured).
+            if (main_n != 0) stats.main_viewer_ms = static_cast<float>(main / static_cast<double>(main_n));
             if (render_n != 0) stats.render_cpu_ms = static_cast<float>(render / static_cast<double>(render_n));
             if (gpu_n != 0) stats.gpu_ms = static_cast<float>(gpu / static_cast<double>(gpu_n));
         }
@@ -965,7 +966,8 @@ struct FeedWriter::Impl {
             out += "}\n";
             count_record();
 
-            if (source.pattern_samples.size() >= 2) {
+            // As in the hub: fewer hitches are too few to judge, so there is no line rather than "irregular".
+            if (source.pattern_samples.size() >= PatternThresholds{}.min_occurrences + 1) {
                 const std::vector<PatternSample> samples(source.pattern_samples.begin(), source.pattern_samples.end());
                 const PatternReadout readout = analyzer.analyze(samples);
                 const std::string line = format_pattern(readout, [&](const PhaseId id) { return name_of(source, id); });

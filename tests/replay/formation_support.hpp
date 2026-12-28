@@ -62,6 +62,8 @@ void test_search_budget();
 void test_failed_path_retry();
 void test_wait_replaced();
 void test_disabled_engine_group_session();
+void test_lost_engine_single_move();
+void test_group_move_planned_once();
 void test_block_slots();
 void test_block_approach();
 void test_published_plan();

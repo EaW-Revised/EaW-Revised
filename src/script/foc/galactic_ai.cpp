@@ -229,7 +229,7 @@ core::Result<void> Manager::Impl::serve_tick(const Clocks& clocks, const Admissi
         }
     } settle{*this, visited};
     for (auto& player : state.players) {
-        if (state.retired_providers.contains(player.selected.player)) continue;
+        if (state.retired_providers.contains(player.selected.player) || state.stood_down.contains(player.selected.player)) continue;
         visited.push_back(player.selected.player);
         if (auto served = serve_player(player, clocks, admission, world, scripts); !served) return served;
     }
@@ -314,16 +314,24 @@ bool Manager::admits_service(const gc::GalacticTick& tick) const noexcept {
 bool Manager::perception_due(std::uint64_t synchronization) const noexcept {
     if (!impl_->state.admission.processing || impl_->state.admission.active_mode != Mode::galactic) return false;
     return std::any_of(impl_->state.players.begin(), impl_->state.players.end(), [&](const auto& player) {
-        return !provider_retired(player.selected.player) && player.deadlines[static_cast<std::size_t>(Service::perception)] <= synchronization;
+        return player_served(player.selected.player) && player.deadlines[static_cast<std::size_t>(Service::perception)] <= synchronization;
     });
 }
 bool Manager::service_due(gc::PlayerId player, Service service, std::uint64_t synchronization) const noexcept {
     const auto& admission = impl_->state.admission;
-    if (!admission.processing || admission.active_mode != Mode::galactic || provider_retired(player)) return false;
+    if (!admission.processing || admission.active_mode != Mode::galactic || !player_served(player)) return false;
     const auto found = std::find_if(impl_->state.players.begin(), impl_->state.players.end(),
         [&](const auto& entry) { return entry.selected.player == player; });
     return found != impl_->state.players.end() && found->initialized
         && found->deadlines[static_cast<std::size_t>(service)] <= synchronization;
+}
+bool Manager::ai_pending(gc::PlayerId player) const noexcept {
+    return player_served(player) && std::any_of(impl_->state.players.begin(), impl_->state.players.end(),
+        [&](const auto& entry) { return entry.selected.player == player && !entry.initialized; });
+}
+std::size_t Manager::ai_pending_count() const noexcept {
+    return static_cast<std::size_t>(std::count_if(impl_->state.players.begin(), impl_->state.players.end(),
+        [&](const auto& entry) { return !entry.initialized && player_served(entry.selected.player); }));
 }
 ServicePeriods Manager::service_periods() const noexcept { return impl_->state.service_periods; }
 AsyncSchedule Manager::schedule() const noexcept { return impl_->schedule; }
@@ -345,6 +353,17 @@ LifecycleState Manager::lifecycle() const { return impl_->state; }
 std::optional<gc::PlayerId> Manager::faulted_provider() const noexcept { return impl_->faulted_provider; }
 bool Manager::provider_threw() const noexcept { return impl_->service_threw; }
 bool Manager::provider_retired(gc::PlayerId player) const noexcept { return impl_->state.retired_providers.contains(player); }
+bool Manager::player_stood_down(gc::PlayerId player) const noexcept { return impl_->state.stood_down.contains(player); }
+bool Manager::player_served(gc::PlayerId player) const noexcept { return !provider_retired(player) && !player_stood_down(player); }
+core::Result<void> Manager::set_stood_down(gc::PlayerId player, bool stood_down) {
+    if (impl_->phase || impl_->phase_abandoned || impl_->servicing || impl_->service_threw || impl_->failure
+        || std::none_of(impl_->state.players.begin(), impl_->state.players.end(), [&](const auto& row) { return row.selected.player == player; }))
+        return core::Result<void>::failure(lifecycle_error("standing an AI player down requires a healthy idle lifecycle that runs the player"));
+    if (player_stood_down(player) == stood_down) return core::Result<void>::success();
+    if (stood_down) impl_->state.stood_down.insert(player); else impl_->state.stood_down.erase(player);
+    impl_->update_record(); mark_state_changed();
+    return core::Result<void>::success();
+}
 core::Result<void> Manager::retire_provider(gc::PlayerId player, NativeProviderFault reason) {
     if (impl_->phase || impl_->phase_abandoned || impl_->servicing || impl_->service_threw || impl_->failure
         || (reason != NativeProviderFault::result && reason != NativeProviderFault::deterministic_exception)
@@ -435,6 +454,9 @@ core::Result<void> Manager::restore_lifecycle(const LifecycleState& saved) {
         if ((reason != NativeProviderFault::result && reason != NativeProviderFault::deterministic_exception)
             || std::none_of(saved.players.begin(), saved.players.end(), [&](const auto& row) { return row.selected.player == player; }))
             return core::Result<void>::failure(lifecycle_error("invalid retired native provider"));
+    for (const auto player : saved.stood_down)
+        if (std::none_of(saved.players.begin(), saved.players.end(), [&](const auto& row) { return row.selected.player == player; }))
+            return core::Result<void>::failure(lifecycle_error("invalid stood-down AI player"));
     for (std::size_t index = 0; index < saved.players.size(); ++index) {
         const auto& player = saved.players[index];
         const auto& current = impl_->state.players[index];

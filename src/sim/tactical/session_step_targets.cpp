@@ -32,6 +32,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -64,6 +65,14 @@ core::Result<void> session_detail::Tick::prepare_targets() {
     }
     for (std::size_t i = 0; i < jammer_transitions.size(); ++i)
         if (jammer_transitions[i] != 0) register_jammer(moving[i].state.entity_id, jammer_transitions[i] > 0);
+    // FC-78: a stamp outlives its jammer, its range and a nebula: it counts until it ages out. Only stamps a later frame can
+    // still read are kept, so content whose stamps last one frame keeps none. Serial over the few jammed units' ascending IDs.
+    if (impl_->abilities.sensor_jam_frames > 1) {
+        for (const auto& unit : world.value().units)
+            if (unit.sensor_stamped) staging_->sensor_jams.insert_or_assign(unit.id, tick);
+        std::erase_if(staging_->sensor_jams,
+            [&](const auto& entry) { return tick + 1 - entry.second >= impl_->abilities.sensor_jam_frames; });
+    }
     // WSQ-45/47: reuse the immutable membership index prepared for movement. Member scans
     // must not walk every squadron roster to normalize each candidate (ADR-009).
     world.value().craft_containers = &craft_squadron;
@@ -165,8 +174,8 @@ core::Result<void> session_detail::Tick::prepare_targets() {
             collidables.insert(collidables.end(), part.collidables.begin(), part.collidables.end());
             collidable_changes.insert(collidable_changes.end(), part.collidable_changes.begin(), part.collidable_changes.end());
         }
-        collection.update(members, member_changes, tick);
-        projectile_collection.update(collidables, collidable_changes, tick);
+        collection.update(members, member_changes, tick, &impl_->collection_spare);
+        projectile_collection.update(collidables, collidable_changes, tick, &impl_->projectile_collection_spare);
         mark("collection_boxes_commit", false);
         world.value().collection = &collection;
         world.value().projectile_collection = &projectile_collection;
@@ -272,7 +281,7 @@ core::Result<void> session_detail::Tick::refresh_target_inputs(std::vector<LiveU
     // Preserve prepared geometry and tree history; only health/ability inputs changed.
     auto refreshed = [&] {
         core::tick_profile::Scope scope("serial.tactical.targets.refresh_world");
-        return impl_->combat_world(moving, gather_->starts.value(), tick, executor, cease_fire_);
+        return impl_->combat_world(moving, gather_->starts.value(), tick, executor, cease_fire_, &targets_->world.value().value());
     }();
     if (!refreshed) return core::Result<void>::failure(refreshed.error());
     auto& world = targets_->world.value();
@@ -285,6 +294,7 @@ core::Result<void> session_detail::Tick::refresh_target_inputs(std::vector<LiveU
                 unit.formation_footprint = previous->formation_footprint;
                 unit.visible_to = previous->visible_to;
                 unit.in_limbo = previous->in_limbo;
+                unit.sensor_jammed = unit.sensor_jammed || previous->sensor_jammed; // FC-78: this frame's stamp stands
             }
         }
     });
@@ -298,105 +308,103 @@ core::Result<void> session_detail::Tick::refresh_target_inputs(std::vector<LiveU
 }
 
 
-void session_detail::Tick::scan_member_targets_partition(const std::size_t& partition,
-        std::vector<std::size_t>& scan_indices, const std::map<EntityId, EntityId>& craft_squadron,
-        std::vector<LiveUnit>& moving, const std::map<EntityId, ArrivalState>& arrivals,
-        std::map<EntityId, SquadronFrame>& squadron_frames, detail::MapStage<SquadronState>& minds, auto& scans,
-        const detail::CombatWorld& view, const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) {
-    const auto range = partition_range(partition, scan_indices.size());
-    for (auto slot = range.begin; slot < range.end; ++slot) {
-        const auto index = scan_indices[slot];
-        const auto own = craft_squadron.find(moving[index].state.entity_id);
-        if (own == craft_squadron.end() || !moving[index].combat || arrivals.contains(own->second)) continue;
-        const auto team = squadron_frames.find(own->second);
-        if (team == squadron_frames.end() || team->second.profile == nullptr) continue;
-        const auto& frame = team->second;
-        const auto& state = minds.read(own->second);
-        auto& output = scans[index];
-        output.formation = {};
-        output.present = true;
-        auto input = *moving[index].combat;
-        output.before = {input.attack_target, input.direct, input.attack_hardpoint};
-        output.formation.present = state.formation.has_value();
-        output.formation.leader = view.find(frame.leader);
-        output.divert = frame.profile->idle_chase_range;
-        if (state.diversion == SquadronDiversion::attack_move)
-            output.divert = frame.profile->attack_move_response_range;
-        else if (state.mode == SquadronMode::escort || state.diversion == SquadronDiversion::guard)
-            output.divert = frame.profile->guard_chase_range;
-        output.anchor = frame.hold;
-        const auto* container = live_unit(moving, own->second);
-        if (state.formation) {
-            const auto& held = *state.formation;
-            // WSQ-41/FO-03: read the retained base kind, including after a face.
-            // Object attack-move uses escort mode in this model, but its diversion
-            // kind distinguishes the native attack-on-path destination from guard.
-            const bool attack_move_base = state.diversion == SquadronDiversion::attack_move;
-            if (state.diversion != SquadronDiversion::guard
-                && (state.mode != SquadronMode::escort || attack_move_base)) {
-                output.formation.base_attack_target = held.base_target;
-                if (!attack_move_base && held.attack_target == held.base_target)
-                    output.formation.base_attack_hardpoint = held.attack_hardpoint;
-            }
-            output.anchor = held.base_position;
-            if (const auto* destination = view.find(held.base_target)) output.anchor = destination->position;
-            const bool escort = state.mode == SquadronMode::escort;
-            output.formation.unbounded = !held.complete && state.diversion == SquadronDiversion::attack_move;
-            const auto position = container != nullptr ? container->state.position : output.anchor;
-            output.formation.allows_divert = output.formation.unbounded || ((held.has_reached_done || escort)
-                && (held.base_target == invalid_entity_id || escort)
-                && (held.complete || within_range(position, output.anchor, output.divert, RangeMetric::planar)));
-            output.formation.attacker_extension = frame.profile->autonomous_move_extension_vs_attacker;
-            if (const auto records = team_records.find(own->second); records != team_records.end())
-                output.formation.members = records->second;
-            if (escort && !attack_move_base)
-                escort_context(output.formation, live_unit(std::as_const(moving), held.base_target));
+session_detail::Tick::TeamSearch session_detail::Tick::team_search(const EntityId id, const SquadronFrame& frame,
+        const SquadronState& state, const std::vector<LiveUnit>& moving, const detail::CombatWorld& view,
+        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) const {
+    TeamSearch team;
+    team.formation.present = state.formation.has_value();
+    team.formation.leader = view.find(frame.leader);
+    team.divert = frame.profile->idle_chase_range;
+    if (state.diversion == SquadronDiversion::attack_move)
+        team.divert = frame.profile->attack_move_response_range;
+    else if (state.mode == SquadronMode::escort || state.diversion == SquadronDiversion::guard)
+        team.divert = frame.profile->guard_chase_range;
+    team.anchor = frame.hold;
+    const auto* container = live_unit(moving, id);
+    if (state.formation) {
+        const auto& held = *state.formation;
+        // WSQ-41/FO-03: read the retained base kind, including after a face.
+        // Object attack-move uses escort mode in this model, but its diversion
+        // kind distinguishes the native attack-on-path destination from guard.
+        const bool attack_move_base = state.diversion == SquadronDiversion::attack_move;
+        if (state.diversion != SquadronDiversion::guard
+            && (state.mode != SquadronMode::escort || attack_move_base)) {
+            team.formation.base_attack_target = held.base_target;
+            if (!attack_move_base && held.attack_target == held.base_target)
+                team.formation.base_attack_hardpoint = held.attack_hardpoint;
         }
-        // WSQ-41/47: only the team's own attack order shares as the player's: the order's
-        // target (or its team container) must be the target the team holds, so an autonomous
-        // find after the base target is lost is not taken for it. FT-06: a launched
-        // squadron takes no target for its first second, a player's too.
-        bool player_attack = false;
-        if (view.frame >= state.next_scan_frame && container != nullptr
-            && container->state.order.kind == OrderKind::attack && state.target != invalid_entity_id) {
-            const auto order_target = container->state.order.target;
-            const auto order_parent = view.container_of(order_target);
-            player_attack = (order_parent != invalid_entity_id ? order_parent : order_target) == state.target;
-        }
-        const auto* previous = view.find(input.attack_target);
-        if (input.direct && output.formation.present
-            && input.attack_target != output.formation.base_attack_target
-            && previous != nullptr && (!previous->durability || previous->durability->hull.raw() > 0)) {
-            // FO-03/05: a replacement base must not re-share its predecessor's
-            // adopted direct target. Clear in each member's private input even
-            // when this order admits no scan. Dead holders retain FS-09's turn.
-            input.attack_target = invalid_entity_id;
-            input.attack_hardpoint = no_hardpoint;
-            input.direct = false;
-        }
-        // WCC-25: the team holds any valid-type object, but a member takes it only through the
-        // ship-level type admission (a pad without living-projectile contact stays the team's,
-        // #3922). This gate is the only defence: a prepared member fires whatever it holds. A
-        // target missing from the view is left to the existing dead-target handling.
-        if (player_attack) {
-            const auto* shared = view.find(state.target);
-            player_attack = shared == nullptr || detail::target_type_admissible(view, *shared);
-        }
-        if (player_attack) {
-            input.attack_target = state.target;
-            input.attack_hardpoint = state.target_hardpoint;
-            input.direct = true;
-        }
-        auto unit = view.units[index];
-        unit.combat = &input;
-        unit.squadron_idle = false;
-        unit.approaching_ordered_hardpoint = player_attack && state.approach;
-        output.enabled = frame.scans && view.frame >= state.next_scan_frame;
-        const auto target = state.formation ? state.formation->attack_target : invalid_entity_id;
-        output.destination = target;
-        output.scanned = output.enabled ? detail::target_combat(view, unit, output.divert,
-            target, output.anchor, &output.formation) : std::move(input);
+        team.anchor = held.base_position;
+        if (const auto* destination = view.find(held.base_target)) team.anchor = destination->position;
+        const bool escort = state.mode == SquadronMode::escort;
+        team.formation.unbounded = !held.complete && state.diversion == SquadronDiversion::attack_move;
+        const auto position = container != nullptr ? container->state.position : team.anchor;
+        team.formation.allows_divert = team.formation.unbounded || ((held.has_reached_done || escort)
+            && (held.base_target == invalid_entity_id || escort)
+            && (held.complete || within_range(position, team.anchor, team.divert, RangeMetric::planar)));
+        team.formation.attacker_extension = frame.profile->autonomous_move_extension_vs_attacker;
+        if (const auto records = team_records.find(id); records != team_records.end())
+            team.formation.members = records->second;
+        if (escort && !attack_move_base)
+            escort_context(team.formation, live_unit(moving, held.base_target));
     }
+    // WSQ-41/47: only the team's own attack order shares as the player's: the order's
+    // target (or its team container) must be the target the team holds, so an autonomous
+    // find after the base target is lost is not taken for it. FT-06: a launched
+    // squadron takes no target for its first second, a player's too.
+    if (view.frame >= state.next_scan_frame && container != nullptr
+        && container->state.order.kind == OrderKind::attack && state.target != invalid_entity_id) {
+        const auto order_target = container->state.order.target;
+        const auto order_parent = view.container_of(order_target);
+        team.player_attack = (order_parent != invalid_entity_id ? order_parent : order_target) == state.target;
+    }
+    // WCC-25: the team holds any valid-type object, but a member takes it only through the
+    // ship-level type admission (a pad without living-projectile contact stays the team's,
+    // #3922). This gate is the only defence: a prepared member fires whatever it holds. A
+    // target missing from the view is left to the existing dead-target handling.
+    if (team.player_attack) {
+        const auto* shared = view.find(state.target);
+        team.player_attack = shared == nullptr || detail::target_type_admissible(view, *shared);
+    }
+    team.approach = state.approach;
+    team.target = state.target;
+    team.target_hardpoint = state.target_hardpoint;
+    team.destination = state.formation ? state.formation->attack_target : invalid_entity_id;
+    team.enabled = frame.scans && view.frame >= state.next_scan_frame;
+    return team;
+}
+
+
+void session_detail::Tick::search_member_target(const detail::CombatWorld& view, const detail::CombatUnit& craft,
+        const CombatState& own, MemberSearch& search) {
+    const auto& team = search.team;
+    search.searched = true;
+    auto input = own;
+    const auto* previous = view.find(input.attack_target);
+    if (input.direct && team.formation.present
+        && input.attack_target != team.formation.base_attack_target
+        && previous != nullptr && (!previous->durability || previous->durability->hull.raw() > 0)) {
+        // FO-03/05: a replacement base must not re-share its predecessor's
+        // adopted direct target. Clear in each member's private input even
+        // when this order admits no scan. Dead holders retain FS-09's turn.
+        input.attack_target = invalid_entity_id;
+        input.attack_hardpoint = no_hardpoint;
+        input.direct = false;
+    }
+    if (team.player_attack) {
+        input.attack_target = team.target;
+        input.attack_hardpoint = team.target_hardpoint;
+        input.direct = true;
+    }
+    if (!team.enabled) {
+        search.scanned = std::move(input);
+        return;
+    }
+    core::tick_profile::JobScope search_job("job.squadron-target", craft.id, nullptr, craft.type_id);
+    auto unit = craft;
+    unit.combat = &input;
+    unit.squadron_idle = false;
+    unit.approaching_ordered_hardpoint = team.player_attack && team.approach;
+    search.scanned = detail::target_combat(view, unit, team.divert, team.destination, team.anchor, &team.formation);
 }
 
 
@@ -548,7 +556,10 @@ core::Result<void> session_detail::Tick::commit_weapon_targets(std::vector<LiveU
             // WST-05: any shot of a cloaked unit ends its cloak; the STEALTH countdown runs on.
             if (event.kind == CombatEventKind::weapon_fired && moving[index].abilities) impl_->clear_stealth(moving[index]);
             if (event.kind != CombatEventKind::weapon_fired || (event.outcome & fired_ability_shot) == 0U) continue;
-            if (auto* slot = impl_->ion_slot(moving[index])) slot->active = false;
+            if (auto* slot = impl_->ion_slot(moving[index]); slot && slot->active) {
+                slot->active = false;
+                slot->ended = {AbilityEndCause::spent, tick};
+            }
         }
         combat_events.insert(combat_events.end(), produced.begin(), produced.end());
         const auto& offsets = combat_steps[index]->aim_offsets;
@@ -589,24 +600,8 @@ core::Result<void> session_detail::Tick::targets() {
     // FS-18..20/FD-69: scans have disjoint member outputs. Sharing and tails
     // commit in ordinary launch service rank (last-created member first).
     // Registration changes/restored rank producers remain UFS-14/36.
-    struct MemberScan {
-        bool present{};
-        bool enabled{};
-        // Only these fields participate in share invalidation. The weapon vector stays
-        // with the private scan input and the complete output below.
-        struct PriorTarget {
-            EntityId attack_target{};
-            bool direct{};
-            std::uint32_t attack_hardpoint{no_hardpoint};
-        } before;
-        CombatState scanned;
-        EntityId destination{};
-        detail::FormationAttackContext formation;
-        math::Fixed divert{};
-        math::Vec3 anchor{};
-    };
     std::optional<core::tick_profile::Scope> members_scope("serial.tactical.targets.members");
-    std::vector<MemberScan> scans(moving.size());
+    std::vector<MemberSearch> scans(moving.size());
     std::vector<std::optional<CombatState>> weapon_inputs(moving.size());
     std::vector<bool> weapon_idle(moving.size());
     std::map<EntityId, std::pair<std::size_t, EntityId>> acquired;
@@ -632,77 +627,82 @@ core::Result<void> session_detail::Tick::targets() {
     members_scope.reset();
     // WSQ-42/43: no squadron or no combat table leaves no member scan or phase (as before the
     // ordered commit), so the phase map of a squadron-free session is unchanged.
-    std::size_t cursor = squadron_frames.empty() || impl_->combat.profiles.empty() ? 0 : moving.size();
+    const std::size_t serviced = squadron_frames.empty() || impl_->combat.profiles.empty() ? 0 : moving.size();
     std::optional<core::tick_profile::Scope> commit_loop_scope("serial.tactical.targets.squadron_commit");
-    while (cursor != 0) {
+    if (serviced != 0) {
         const auto scanned = executor.execute_phase("squadron-targets", tick_partition_count, [&](const std::size_t partition) {
-            scan_member_targets_partition(partition, scan_indices, craft_squadron, moving, arrivals, squadron_frames, minds, scans, view,
-                team_records);
+            const auto range = partition_range(partition, scan_indices.size());
+            for (auto slot = range.begin; slot < range.end; ++slot) {
+                const auto index = scan_indices[slot];
+                const auto own = craft_squadron.find(moving[index].state.entity_id);
+                if (own == craft_squadron.end() || !moving[index].combat || arrivals.contains(own->second)) continue;
+                const auto team = squadron_frames.find(own->second);
+                if (team == squadron_frames.end() || team->second.profile == nullptr) continue;
+                scans[index].present = true;
+                scans[index].due(team_search(own->second, team->second, minds.read(own->second), moving, view, team_records),
+                    *moving[index].combat);
+                search_member_target(view, view.units[index], *moving[index].combat, scans[index]);
+            }
         });
         if (!scanned) return core::Result<void>::failure(scanned.error());
-        // Only ordered notification/tail commits run here; spatial scans and weapon
-        // work stay partitioned. A completed prefix never gets a second object turn.
-        while (cursor != 0) {
-            const auto index = --cursor;
-            auto& scan = scans[index];
-            if (!scan.present) continue;
-            const auto container = craft_squadron.at(moving[index].state.entity_id);
-            auto& state = minds.at(container);
-            auto& member = *moving[index].combat;
-            // A share invalidates only unserviced inputs. Refresh that suffix
-            // in the partitioned phase; completed members keep one weapon input.
-            if (member.attack_target != scan.before.attack_target || member.direct != scan.before.direct
-                || member.attack_hardpoint != scan.before.attack_hardpoint
-                || scan.destination != (state.formation ? state.formation->attack_target : invalid_entity_id)) {
-                ++cursor;
-                // Restage only this team's unserviced members. Unrelated teams
-                // retain their immutable outputs, so shares do not rescan a world.
-                scan_indices.clear();
-                for (const auto pending : member_indices.at(container))
-                    if (pending < cursor) scan_indices.push_back(pending);
-                break;
-            }
-            const auto old_team_target = state.target;
-            auto& roster = member_states.at(container);
-            const auto selected_parent = view.container_of(scan.scanned.attack_target);
-            const auto selected = selected_parent != invalid_entity_id ? selected_parent : scan.scanned.attack_target;
-            const auto other = minds.find(selected);
-            const bool same_cell = state.cell && other != minds.end() && other->second.cell
-                && state.cell == other->second.cell;
-            const auto* parent = view.find(container);
-            // The input is validated and the cursor has passed this member. A later
-            // share can restage only lower indices, never this scan's weapons.
-            auto committed = detail::commit_squadron_target(view, view.units[index], std::move(scan.scanned),
-                member, roster, state, parent != nullptr ? parent->position : scan.anchor,
-                scan.divert, scan.anchor, scan.formation, same_cell, scan.enabled);
-            if (!committed) return core::Result<void>::failure(committed.error());
-            if (committed.value().lost)
-                end_combat(container, state, craft_view(squadron_frames.at(container).leader), committed.value().diverted);
-            else if (committed.value().shared && old_team_target != invalid_entity_id) {
-                // WSQ-64: sharing a live target is not idle reversion. Leave the old
-                // combat cell (WSQ-43/49), but keep the held idle destination.
-                state.cell.reset();
-                state.joined = false;
-            }
-            // WSQ-20, FA-06: only a team member is notified, and only of a target with a team.
-            const auto has_team = [&](const EntityId squadron) {
-                const auto mind = minds.find(squadron);
-                if (mind == minds.end()) return true;
-                const auto* profile = impl_->motion.squadrons.find_squadron(mind->second.squadron_type);
-                return profile == nullptr || !profile->teamless();
-            };
-            if (committed.value().notified && squadron_frames.contains(selected) && !acquired.contains(container)
-                && has_team(container) && has_team(selected))
-                acquired.emplace(container, std::pair{acquired.size(), selected});
-            const auto destination = state.formation ? state.formation->attack_target : invalid_entity_id;
-            weapon_inputs[index] = member;
-            // FO-03: the flight to a lost target's last seen place keeps its weapons as the FA-07 approach does.
-            const auto* ordered = live_unit(moving, container);
-            const bool seeking = ordered != nullptr && seeks_lost_target(ordered->state.order, state);
-            weapon_idle[index] = !seeking && ((state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle
-                    && !(state.formation && state.formation->returning))
-                || (destination == invalid_entity_id && member.attack_target == invalid_entity_id));
+    }
+    // Only ordered notification/tail commits run here, and the few searches a share made stale; weapon
+    // work stays partitioned. A completed prefix never gets a second object turn.
+    for (auto index = serviced; index-- > 0;) {
+        auto& scan = scans[index];
+        if (!scan.present) continue;
+        const auto container = craft_squadron.at(moving[index].state.entity_id);
+        auto& state = minds.at(container);
+        auto& member = *moving[index].combat;
+        // A share invalidates only this team's unserviced searches; completed members keep one weapon input. The
+        // team's inputs are read here, once per change, and each craft searches with them at its own turn (below):
+        // a second change before that turn costs no search whose result nobody reads.
+        if (scan.stale(member, state.formation ? state.formation->attack_target : invalid_entity_id)) {
+            const auto team = team_search(container, squadron_frames.at(container), state, moving, view, team_records);
+            for (const auto pending : member_indices.at(container))
+                if (pending <= index && scans[pending].present) scans[pending].due(team, *moving[pending].combat);
         }
+        if (!scan.searched) search_member_target(view, view.units[index], member, scan);
+        const auto old_team_target = state.target;
+        auto& roster = member_states.at(container);
+        const auto selected_parent = view.container_of(scan.scanned.attack_target);
+        const auto selected = selected_parent != invalid_entity_id ? selected_parent : scan.scanned.attack_target;
+        const auto other = minds.find(selected);
+        const bool same_cell = state.cell && other != minds.end() && other->second.cell
+            && state.cell == other->second.cell;
+        const auto* parent = view.find(container);
+        // The input is validated and this member's turn is now. A later share
+        // reaches only lower indices, never this scan's weapons.
+        auto committed = detail::commit_squadron_target(view, view.units[index], std::move(scan.scanned),
+            member, roster, state, parent != nullptr ? parent->position : scan.team.anchor,
+            scan.team.divert, scan.team.anchor, scan.team.formation, same_cell, scan.team.enabled);
+        if (!committed) return core::Result<void>::failure(committed.error());
+        if (committed.value().lost)
+            end_combat(container, state, craft_view(squadron_frames.at(container).leader), committed.value().diverted);
+        else if (committed.value().shared && old_team_target != invalid_entity_id) {
+            // WSQ-64: sharing a live target is not idle reversion. Leave the old
+            // combat cell (WSQ-43/49), but keep the held idle destination.
+            state.cell.reset();
+            state.joined = false;
+        }
+        // WSQ-20, FA-06: only a team member is notified, and only of a target with a team.
+        const auto has_team = [&](const EntityId squadron) {
+            const auto mind = minds.find(squadron);
+            if (mind == minds.end()) return true;
+            const auto* profile = impl_->motion.squadrons.find_squadron(mind->second.squadron_type);
+            return profile == nullptr || !profile->teamless();
+        };
+        if (committed.value().notified && squadron_frames.contains(selected) && !acquired.contains(container)
+            && has_team(container) && has_team(selected))
+            acquired.emplace(container, std::pair{acquired.size(), selected});
+        const auto destination = state.formation ? state.formation->attack_target : invalid_entity_id;
+        weapon_inputs[index] = member;
+        // FO-03: the flight to a lost target's last seen place keeps its weapons as the FA-07 approach does.
+        const auto* ordered = live_unit(moving, container);
+        const bool seeking = ordered != nullptr && seeks_lost_target(ordered->state.order, state);
+        weapon_idle[index] = !seeking && ((state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle
+                && !(state.formation && state.formation->returning))
+            || (destination == invalid_entity_id && member.attack_target == invalid_entity_id));
     }
     commit_loop_scope.reset();
     std::vector<std::optional<detail::CombatStep>> combat_steps(moving.size());

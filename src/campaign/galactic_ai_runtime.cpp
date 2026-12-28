@@ -12,6 +12,7 @@
 #include "eawr/sim/replay.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/data/ui/shell_anchors.hpp"
 #include "eawr/core/degradation_ledger.hpp"
@@ -234,9 +235,9 @@ public:
     WindowInput(Session* const& live, const std::unique_ptr<Session::NativeActionBarrier>& barrier) noexcept : live_(live), barrier_(barrier) {}
     WindowInput(const WindowInput&) = delete;
     WindowInput& operator=(const WindowInput&) = delete;
-    void open(const Session& session, bool verify) {
+    void open(const Session& session, bool verify, std::shared_ptr<const std::vector<sim::EntityId>> hero_scripts) {
         cut_.emplace(Cut{session.snapshot(), session.graph(), &session.setup(), session.completed_tick(), session.clock().galactic_frame,
-            session.next_entity_id(), session.next_native_invasion_id(), session.clock().pause_depth});
+            session.next_entity_id(), session.next_native_invasion_id(), session.clock().pause_depth, std::move(hero_scripts)});
         verify_ = verify;
     }
     void close() noexcept { cut_.reset(); parked_.reset(); }
@@ -285,6 +286,9 @@ public:
         return cut_ ? note(cut_->pause_depth, [&] { return static_cast<std::uint64_t>(live_->clock().pause_depth); })
                     : static_cast<std::uint64_t>(live_->clock().pause_depth);
     }
+    // WGA-489: the free-store objects whose hero runs its own object script, as the window cut saw them; null outside a window.
+    // Object scripts are serviced on the sim thread, so the lane never reads their scheduler.
+    [[nodiscard]] std::shared_ptr<const std::vector<sim::EntityId>> hero_scripts() const { return cut_ ? cut_->hero_scripts : nullptr; }
     void drain(GalacticAiApplyTally& tally) noexcept {
         tally.window_input_reads += reads_.exchange(0, std::memory_order_relaxed);
         tally.window_input_mismatches += mismatches_.exchange(0, std::memory_order_relaxed);
@@ -298,6 +302,7 @@ private:
         sim::EntityId next_entity_id{};
         std::uint64_t next_invasion_id{};
         std::uint64_t pause_depth{};
+        std::shared_ptr<const std::vector<sim::EntityId>> hero_scripts;
     };
     [[nodiscard]] const Session::NativeActionShadow* barrier_view() const noexcept { return barrier_ ? barrier_->view() : nullptr; }
     template<class T, class Live> T note(T value, const Live& live) const {
@@ -417,6 +422,7 @@ public:
     std::optional<core::Result<auth::ServiceReport>> lane_result;
     std::unique_ptr<LaneThread> lane_thread;
     std::atomic<std::uint64_t> lane_windows{}, lane_waits{}, lane_wait_micros{};
+    std::uint64_t lane_started_ai_ticks{}; // sim thread only: ai_ticks when the body was handed to the lane (the game ticks the lane had at the join)
     std::chrono::steady_clock::time_point lane_started_clock{}; // sim thread only: when the body was handed to the lane (diagnostics, set only with the profile on)
     void note_lane_off(std::string_view why) {
         if (std::exchange(lane_failure_noted, true)) return;
@@ -537,6 +543,58 @@ public:
         inbox.note_type(change.player, type);
         return apply_type_switch(change);
     }
+    // A fresh instance of `type` for one player: the old one's plans are abandoned, the lifecycle row restarts uninitialized.
+    core::Result<void> replace_instance(ga::gc::PlayerId player, const std::string& type, const std::string& level, const std::string& label) {
+        const auto lifecycle = manager.lock();
+        if (!lifecycle) return absent<void>("lifecycle owner of an AI instance replacement");
+        if (engine->galactic_players_ready()) {
+            if (!retained_scripts) return absent<void>("script scheduler of an AI instance replacement");
+            engine->set_galactic_funding(funding); // the abandonment refunds through the retained funding owner
+            try {
+                if (auto replaced = engine->replace_galactic_player_type(player, type, level, *retained_scripts); !replaced) return replaced;
+            } catch (const std::exception& thrown) {
+                return absent<void>(label + ": the engine replacement threw: " + thrown.what());
+            }
+        }
+        if (auto replaced = lifecycle->replace_player_type(player, type); !replaced) return replaced;
+        for (auto& live : live_players) if (live.player == player) live.player_type = type;
+        return core::Result<void>::success();
+    }
+    // WGS-P10 / WGS-P04: the AI plays a faction only while the faction's controller is the AI, the rule its issuer seat follows
+    // (a campaign without the seat-control policy keeps every AI player). Ascending player order.
+    [[nodiscard]] std::vector<ga::gc::PlayerId> players_not_ai(const ga::gc::GalacticSession& world) const {
+        std::vector<ga::gc::PlayerId> players;
+        if (!world.seat_control()) return players;
+        for (const auto player : lane_players())
+            for (const auto& row : world.seat_control()->control.controllers)
+                if (row.player == player && row.kind != ga::gc::FactionControl::ai) { players.push_back(player); break; }
+        return players;
+    }
+    std::vector<ga::gc::PlayerId> cut_not_ai; // players_not_ai at the window's cut; the body reads it, the next cut rewrites it
+    [[nodiscard]] bool stands_down_at_cut() const {
+        const auto lifecycle = manager.lock();
+        return lifecycle && std::any_of(cut_not_ai.begin(), cut_not_ai.end(), [&](const auto player) { return !lifecycle->player_stood_down(player); });
+    }
+    // The lane side, at the cut: a faction a human took over loses its running plans and is served no more; when the AI controls it
+    // again, the same type at the same level starts over as a fresh instance.
+    core::Result<void> follow_controllers() {
+        const auto lifecycle = manager.lock();
+        if (!lifecycle) return absent<void>("lifecycle owner of the faction controllers");
+        for (const auto player : lane_players()) {
+            const bool stood_down = std::binary_search(cut_not_ai.begin(), cut_not_ai.end(), player);
+            if (lifecycle->player_stood_down(player) == stood_down) continue;
+            const auto* row = live_player(player);
+            const std::string label = "AI player " + std::to_string(player);
+            if (stood_down && row && !lifecycle->provider_retired(player)) {
+                if (native_actions_barrier)
+                    if (auto selected = native_actions_barrier->select_player(player); !selected) return selected;
+                if (auto replaced = replace_instance(player, lifecycle->player_type(player), row->difficulty, label); !replaced) return replaced;
+            }
+            if (auto set = lifecycle->set_stood_down(player, stood_down); !set) return set;
+            note_diagnostic(label + (stood_down ? " stands down: a human controls its faction" : " plays its faction again"));
+        }
+        return core::Result<void>::success();
+    }
     // The lane side of a switch, at the window start (or at once on the synchronous reference schedule): the lifecycle row and the
     // engine's player are replaced by a fresh instance of the new type. The player's next lifecycle service initializes it.
     core::Result<void> apply_type_switch(const GalacticAiTypeSwitch& change) {
@@ -551,17 +609,7 @@ public:
         }
         const auto type = ai::upper_case(change.type);
         if (lifecycle->player_type(change.player) == type) return core::Result<void>::success(); // the same type: the instance is reused
-        if (engine->galactic_players_ready()) {
-            if (!retained_scripts) return absent<void>("script scheduler of a control switch");
-            engine->set_galactic_funding(funding); // the abandonment refunds through the retained funding owner
-            try {
-                if (auto replaced = engine->replace_galactic_player_type(change.player, type, row->difficulty, *retained_scripts); !replaced) return replaced;
-            } catch (const std::exception& thrown) {
-                return absent<void>(label + ": the engine replacement threw: " + thrown.what());
-            }
-        }
-        if (auto replaced = lifecycle->replace_player_type(change.player, type); !replaced) return replaced;
-        for (auto& live : live_players) if (live.player == change.player) live.player_type = type;
+        if (auto replaced = replace_instance(change.player, type, row->difficulty, label); !replaced) return replaced;
         note_diagnostic(label + " applied");
         return core::Result<void>::success();
     }
@@ -639,10 +687,41 @@ public:
         const auto source = core::degradation::campaign_source();
         for (; ledger_cursor < lines.size(); ++ledger_cursor) core::degradation::record_runtime_line(lines[ledger_cursor], source);
     }
+    // What the AI says once per session. Whether a line was already said is session memory, never saved, so a loaded session says it
+    // again: it may not reach a window's own lines (note_diagnostic), which are saved and hashed with the publication. It waits here for
+    // the degradation ledger instead. Said on the sim thread and on the lane thread.
+    struct SessionLines {
+        std::mutex mutex;
+        IsolatedFaultOnce faults;
+        std::vector<std::string> waiting;
+    } session_lines;
+    void note_session_line(std::string line) {
+        const std::scoped_lock lock(session_lines.mutex);
+        session_lines.waiting.push_back(std::move(line));
+    }
+    // Everything of the AI that goes to the ledger, with the lane thread on or off: the once-per-session lines, the refused offers
+    // (WGEP-18), the path-coefficient notes (raised by every rebuild of the unsaved coefficients, so also by a load) and the runtime
+    // lines that became visible. Sim thread, between window bodies, so the lines do not depend on how far a lane body got.
+    void forward_to_ledger() {
+        if (lane_in_flight) return;
+        const auto source = core::degradation::campaign_source();
+        std::vector<std::string> lines;
+        {
+            const std::scoped_lock lock(session_lines.mutex);
+            lines.swap(session_lines.waiting);
+        }
+        for (const auto& line : lines)
+            if (!core::degradation::record_runtime_line(line, source)) // a fiscal refusal that carries another owner's code (arithmetic)
+                core::degradation::record("EAWR-GCFUND-0001", source, line, line);
+        for (const auto& type : world->take_refused_offers())
+            core::degradation::record("EAWR-GCAI-OFFER-0001", source, type,
+                type + ": its adjusted build time is negative on at least one planet, so the AI cannot buy it there");
+        for (const auto& note : world->take_path_coefficient_diagnostics()) core::degradation::record("EAWR-GCAI-PATH-0001", source, note, note);
+        drain_degradation_ledger();
+    }
     bool reported_missing_digest{}; // EAWR-GCAI-ASYNC-0006 is said once per session; never saved or hashed
     // CGS-19: a fiscal cycle one AI player's ledger refused is skipped for that player (the session goes on); say it once per
-    // player and refusal for the session, not every cycle. Never saved or hashed.
-    IsolatedFaultOnce reported_faults;
+    // player and refusal for the session, not every cycle (session_lines.faults). Never saved or hashed.
     struct FaultReporter final : ai::GalacticFunding::FaultObserver {
         explicit FaultReporter(std::weak_ptr<Runtime> owner_) : owner(std::move(owner_)) {}
         void isolated_fault(ga::gc::PlayerId player, const core::Diagnostic& fault) override {
@@ -652,9 +731,11 @@ public:
     };
     std::shared_ptr<FaultReporter> fault_reporter;
     void report_isolated_fault(ga::gc::PlayerId player, const core::Diagnostic& fault) {
-        foc::galactic_ai_lane_trip(); foc::galactic_ai_sim_trip(); // reachable from both threads: unsynchronised set and list (audit S2)
-        if (!reported_faults.first(player, fault)) return;
-        note_diagnostic((fault.code.empty() ? std::string("EAWR-GCFUND-0001") : fault.code) + " [warning]: AI player " + std::to_string(player)
+        {
+            const std::scoped_lock lock(session_lines.mutex); // reachable from both threads (audit S2)
+            if (!session_lines.faults.first(player, fault)) return;
+        }
+        note_session_line((fault.code.empty() ? std::string("EAWR-GCFUND-0001") : fault.code) + " [warning]: AI player " + std::to_string(player)
             + " skipped a fiscal cycle its funding ledger refused: " + fault.message);
     }
     LaneRole<bool> window_open{};
@@ -667,6 +748,15 @@ public:
         // An entry queued while a due slice applies arrives at this tick, and the cut that follows the apply
         // drains it at this tick; between phases the next serviced tick is `ai_ticks`.
         inbox.push(std::move(entry)); inbox_tags.emplace_back(++delivery_sequence, applying_slices.get() ? ai_index.get() : ai_ticks); ++apply_tally->queued;
+    }
+    // #12990: a refusal of a slice applied inside a window joins the queue when the window's body tick ends (release_held_refusals), whenever
+    // its hook ran. One raised at a window's first tick, before the cut, is drained by that cut and queues at once.
+    void queue_refusal(ga::refusal::Consequence consequence) {
+        if (ai_index.get() % outbox.schedule().batch_ticks == 0) queue(std::move(consequence));
+        else inbox.hold(std::move(consequence));
+    }
+    void release_held_refusals() {
+        for (auto& consequence : inbox.take_held()) queue(std::move(consequence));
     }
     core::Result<void> deliver_battle(GalacticAiBattleFacts facts) {
         if (defers_deliveries()) { queue(std::move(facts)); return core::Result<void>::success(); }
@@ -804,13 +894,13 @@ public:
             return core::Result<void>::success();
         const auto players = lane_players();
         if (players.empty()) return core::Result<void>::success();
-        // The order and the stale floor of the NEXT apply, shared with commit_ordered_intents (plan_slice, slice_step_stale).
+        // The order and the stale floor of the NEXT apply, shared with commit_ordered_intents (plan_slice, slice_step_refused).
         ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = lane_floor();
-        options.invasion_floor = lane_invasion_floor();
+        options.invasion_floor = lane_invasion_floor(); options.stood_down = cut_not_ai;
         std::vector<ga::gc::GalacticSession::NativeOverlayRecord> records;
         for (const auto& slice : outbox_view().pending_slices())
             for (const auto& step : ga::plan_slice(slice.intents)) {
-                if (ga::slice_step_stale(lane_session(), step.intent->record, options)) continue;
+                if (ga::slice_step_refused(lane_session(), *step.intent, options)) continue;
                 records.push_back({step.intent->player, &step.intent->record});
             }
         for (const auto& [player, record] : cut_intents) records.push_back({player, &record});
@@ -826,8 +916,8 @@ public:
     // Inbox delivery precedes the recoverable body attempt. Native cleanup it requests is a retained prefix, so a body retry
     // cannot drop it: later overlay construction replays it and each attempt prepends its records to its first slice.
     core::Result<void> begin_cut_deliveries(const sim::PartitionExecutor& executor) {
-        // Other deliveries update AI rows only. A type switch can abandon plans and emit native cleanup requests.
-        if (std::none_of(inbox.entries().begin(), inbox.entries().end(), [](const auto& entry) {
+        // Other deliveries update AI rows only. A type switch or a faction a human took can abandon plans and emit native cleanup requests.
+        if (!stands_down_at_cut() && std::none_of(inbox.entries().begin(), inbox.entries().end(), [](const auto& entry) {
                 return std::holds_alternative<GalacticAiTypeSwitch>(entry);
             })) return core::Result<void>::success();
         if (auto overlaid = build_window_overlay(executor); !overlaid) return overlaid;
@@ -920,6 +1010,7 @@ public:
         ga::IntentCommitOptions options; options.refuse_stale_identities = outbox.schedule().apply_delay != 0;
         options.identity_floor = lane_floor(); // read before take_due empties the outbox
         if (options.refuse_stale_identities) options.invasion_floor = lane_invasion_floor();
+        options.stood_down = players_not_ai(live()); // decided before a human took the faction: no longer the AI's to give
         const sim::InlineExecutor inline_executor;
         const auto& executor = active_executor.get() ? *active_executor.get() : static_cast<const sim::PartitionExecutor&>(inline_executor);
         auto due = outbox.take_due(ai_index.get());
@@ -935,6 +1026,7 @@ public:
                     if (outcome.fate == ga::IntentFate::refused && static_cast<std::size_t>(outcome.kind) < apply_tally->refused.size())
                         ++apply_tally->refused[static_cast<std::size_t>(outcome.kind)];
             }
+            if (auto gone = ga::apply_script_despawns(live(), slice.commands); !gone) return gone;
             released_commands.insert(released_commands.end(), std::make_move_iterator(slice.commands.begin()),
                 std::make_move_iterator(slice.commands.end()));
         }
@@ -994,7 +1086,7 @@ public:
         return *lane_shell;
     }
     core::Result<void> prepare_lane_cut(ga::gc::GalacticSession& parent) {
-        cut_intents.clear(); cut_decided_frontier = {};
+        cut_intents.clear(); cut_decided_frontier = {}; cut_not_ai = players_not_ai(parent);
         cut_frontier = outbox.frontier(); cut_floor = outbox.lane_floor();
         cut_identities = {parent.next_entity_id(), parent.next_native_invasion_id()};
         if (outbox.schedule().apply_delay) {
@@ -1045,6 +1137,25 @@ public:
     // Borrowed from the installed GameSession parent. Native listeners die with
     // that session; fresh install and checkpoint reconstruction both rebind it.
     auth::ScriptScheduler* retained_scripts{}; // Survives native phase cleanup.
+    auth::ScriptScheduler* object_scripts{}; // The world objects' scripts, borrowed the same way; sim thread only.
+    // WGA-489: a finished script keeps its attachment and loses its instance. An object the scheduler has not attached yet
+    // counts as running: the original attaches at creation.
+    [[nodiscard]] std::shared_ptr<const std::vector<sim::EntityId>> read_hero_scripts(const ga::gc::GalacticSnapshot& snapshot) const {
+        auto out = std::make_shared<std::vector<sim::EntityId>>();
+        if (!object_scripts || !setup->content) return out;
+        const auto* movement = snapshot.movement();
+        std::optional<std::vector<std::uint64_t>> instances;
+        std::vector<auth::ObjectScript> attached;
+        *out = ai::hero_script_holders(*setup->content, snapshot.actor_records(),
+            movement ? std::span<const ga::gc::MovementContents>(movement->contents) : std::span<const ga::gc::MovementContents>{}, [&](sim::EntityId hero) {
+            if (!instances) { instances = object_scripts->instances(); attached = object_scripts->object_scripts(); }
+            const auto id = GalacticObjectScripts::instance_base + hero;
+            if (std::binary_search(instances->begin(), instances->end(), id)) return true;
+            const auto at = std::lower_bound(attached.begin(), attached.end(), id, [](const auto& row, auto key) { return row.instance < key; });
+            return at == attached.end() || at->instance != id;
+        });
+        return out;
+    }
     LaneRole<const sim::PartitionExecutor*> active_executor{};
     // S9b: a player's decision chain (run()) is handed pass_executor, never the pool: bulk work it needs and
     // can share is built before the first player by prepare_path_tables(), the rest is player-owned and
@@ -1284,18 +1395,14 @@ public:
         gc_profile::Scope profile_scope(gc_profile::Phase::publish_routes);
         const auto lifecycle = manager.lock();
         if (lifecycle) world->set_perception_period(lifecycle->service_periods()[static_cast<std::size_t>(ga::Service::perception)]);
-        auto bound = world->bind_publication(win().snapshot(), route_publication(), executor, win().completed_tick(), win().next_entity_id(),
+        return world->bind_publication(win().snapshot(), route_publication(), executor, win().completed_tick(), win().next_entity_id(),
             lifecycle && lifecycle->perception_due(win().completed_tick() + virtual_offset.get()));
-        for (auto& note : world->take_path_coefficient_diagnostics()) note_diagnostic(std::move(note));
-        return bound;
     }
     core::Result<void> publish_refreshed_routes(const sim::PartitionExecutor& executor) {
         const auto published = route_publication();
         auto routes_published = world->publish_execution_route_generations(published->execution_available, published->revision, published->player_routes);
         if (!routes_published) return routes_published;
-        auto coefficients = world->publish_path_coefficients(executor);
-        for (auto& note : world->take_path_coefficient_diagnostics()) note_diagnostic(std::move(note));
-        return coefficients;
+        return world->publish_path_coefficients(executor);
     }
     // The reader must outlive the provider's use of it (the provider keeps it for its phase reads): the runtime passes its input.
     core::Result<std::shared_ptr<const ai::GalacticConnectivity>> prepare_connectivity(
@@ -1329,13 +1436,9 @@ public:
         auto input = std::move(source).value();
         if (input.player != player) return absent<ga::ExecutionRouteInput>("execution input player identity");
         if (!row.initialized || input.planets.size() != row.node_order.size()) return absent<ga::ExecutionRouteInput>("retained execution node domain");
-        std::vector<ga::ExecutionPlanet> ordered;
-        for (const auto node : row.node_order) {
-            const auto found = std::find_if(input.planets.begin(), input.planets.end(), [node](const auto& planet) { return planet.planet == node; });
-            if (found == input.planets.end()) return absent<ga::ExecutionRouteInput>("retained execution node identity");
-            ordered.push_back(*found);
-        }
-        input.planets = std::move(ordered); input.maximum_distance = row.maximum_distance;
+        auto ordered = ga::retained_execution_order(input.planets, row.node_order);
+        if (!ordered) return absent<ga::ExecutionRouteInput>("retained execution node identity");
+        input.planets = std::move(*ordered); input.maximum_distance = row.maximum_distance;
         return core::Result<ga::ExecutionRouteInput>::success(std::move(input));
     }
     // Bit-exact equality of two path-table inputs (the build is a pure function of the input).
@@ -1392,13 +1495,9 @@ public:
         if (input.player != player) return absent<void>("execution input player identity");
         if (!initialize) {
             if (!row.initialized || input.planets.size() != row.node_order.size()) return absent<void>("retained execution node domain");
-            std::vector<ga::ExecutionPlanet> ordered;
-            for (const auto node : row.node_order) {
-                const auto found = std::find_if(input.planets.begin(), input.planets.end(), [node](const auto& planet) { return planet.planet == node; });
-                if (found == input.planets.end()) return absent<void>("retained execution node identity");
-                ordered.push_back(*found);
-            }
-            input.planets = std::move(ordered); input.maximum_distance = row.maximum_distance;
+            auto ordered = ga::retained_execution_order(input.planets, row.node_order);
+            if (!ordered) return absent<void>("retained execution node identity");
+            input.planets = std::move(*ordered); input.maximum_distance = row.maximum_distance;
         }
         const bool offered = prepared != path_tables.end() && prepared->second.frame == frame;
         const bool prebuilt = offered && same_input(prepared->second.input, input);
@@ -1701,6 +1800,8 @@ public:
             owner->lane_batch.get().restore_closed(std::move(window->batch));
             owner->finished.get().emplace(Runtime::FinishedWindow{window->adopt_at, std::move(window->publication)});
         }
+        // Saved inside a window (its cut taken, its body tick not over): the refusals in the block still wait for that tick.
+        if (decoded.value().ai_ticks % schedule.batch_ticks != 0) owner->inbox.hold_restored_refusals();
         owner->inbox_tags.assign(owner->inbox.entries().size(), {});
         if (auto rebuilt = owner->rebuild_switched_types(); !rebuilt) return rebuilt;
         owner->ai_ticks = decoded.value().ai_ticks;
@@ -1722,7 +1823,7 @@ public:
             // The batch counter is hashed apart from the slices, so only a change of the slices or the inbox encodes them.
             auto bytes = ga::encode_outbox_state(owner->outbox, 0);
             if (!bytes) return core::Result<std::string>::failure(bytes.error());
-            owner->inbox.encode(bytes.value());
+            owner->inbox.encode_hashed(bytes.value());
             if (auto view = owner->billing_view.encode(bytes.value()); !view) return core::Result<std::string>::failure(view.error());
             owner->story_globals.encode(bytes.value());
             // A window's output enters what the world hashes at its adoption: the per-tick hash holds neither the finished window nor
@@ -1934,7 +2035,7 @@ public:
             // game goes on.
             ++owner_->apply_tally->live_hash_fallbacks_after_bootstrap;
             if (!std::exchange(owner_->reported_missing_digest, true))
-                owner_->note_diagnostic("EAWR-GCAI-ASYNC-0006: the visible async AI window publication carries no scheduler digest; "
+                owner_->note_session_line("EAWR-GCAI-ASYNC-0006: the visible async AI window publication carries no scheduler digest; "
                     "the per-tick hash uses a fixed marker instead");
             return std::string(GalacticAiBillingView::missing_scheduler_digest_marker);
         case GalacticAiBillingView::SchedulerDigest::published: break;
@@ -1964,6 +2065,7 @@ public:
             const gc_profile::Scope adopt_scope(gc_profile::Phase::ai_adopt);
             owner_->adopt_finished();
         }
+        owner_->forward_to_ledger();
         owner_->released_commands.clear();
         owner_->active_executor.get() = &executor;
         const bool late = schedule.late_inline;
@@ -2066,7 +2168,7 @@ public:
             if (late) owner_->cut_outbox = owner_->outbox;
             if (auto prepared = owner_->prepare_lane_cut(parent); !prepared) { owner_->active_executor.get() = nullptr; return Result::failure(prepared.error()); }
             body_scope.emplace(*owner_->write_probe, true);
-            owner_->win().open(parent, static_cast<bool>(owner_->providers.observe)); input_scope.open = true;
+            owner_->win().open(parent, static_cast<bool>(owner_->providers.observe), owner_->read_hero_scripts(*parent.snapshot())); input_scope.open = true;
             owner_->actions->bind_world_reader(&owner_->win());
             owner_->actions->bind_lane_session(&*owner_->lane_shell);
             owner_->cut_log_end = owner_->billing_view.log_end();
@@ -2075,6 +2177,7 @@ public:
             owner_->active_executor.get() = &executor;
             if (auto begun = owner_->begin_cut_deliveries(executor); !begun) { owner_->active_executor.get() = nullptr; return Result::failure(begun.error()); }
             if (auto drained = owner_->drain_inbox(); !drained) { owner_->active_executor.get() = nullptr; return Result::failure(drained.error()); }
+            if (auto followed = owner_->follow_controllers(); !followed) { owner_->active_executor.get() = nullptr; return Result::failure(followed.error()); }
             if (owner_->native_actions_barrier) {
                 if (auto discarded = owner_->native_actions_barrier->discard(); !discarded) { owner_->active_executor.get() = nullptr; return Result::failure(discarded.error()); }
                 owner_->native_actions_barrier.reset();
@@ -2133,6 +2236,9 @@ public:
             if (result && owner_->defer_hooks && owner_->ai_index.get() >= owner_->defer_hooks_until) {
                 if (auto flushed = owner_->flush_deferred_hooks(); !flushed) result = Result::failure(flushed.error());
             }
+            // The window's last tick, on every schedule and also when a save ran the body and its hooks earlier.
+            if (result && owner_->ai_index.get() % owner_->outbox.schedule().batch_ticks == owner_->outbox.schedule().batch_ticks - 1)
+                owner_->release_held_refusals();
             if (!result) report_failure(result.error(), scripts.completed_tick(), "unrecoverable-result");
             else if (owner_->held_report && owner_->ai_index.get() >= owner_->held_report->at) {
                 // A body a save finished early reports at the tick it would have run.
@@ -2365,6 +2471,7 @@ public:
                 const auto tick = o.pending_window->tick;
                 const auto window = o.outbox.schedule().batch_ticks;
                 o.lane_tick_cache = scripts.completed_tick();
+                o.lane_started_ai_ticks = o.ai_ticks;
                 o.lane_result.reset();
                 o.lane_started_clock = gc_profile::enabled.load(std::memory_order_relaxed) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 o.lane_in_flight = true;
@@ -2403,11 +2510,11 @@ public:
             };
             // A window started while the profile was off (the switch flips at runtime) has no start clock: no lane time is reported for it.
             const bool started_on = o.lane_started_clock != std::chrono::steady_clock::time_point{};
-            // The game ticks the lane had: from the scheduler's tick when it started to the tick at the join (the lane modes join at other
-            // ticks than the window's last one).
-            const auto joined_tick = scripts.completed_tick();
+            // The game ticks the lane had: the sim thread's admitted AI ticks from the start to the join (the lane modes join at other ticks
+            // than the window's last one). The scheduler's own tick (lane_tick_cache) advances once per virtual step of the window, so it
+            // would always read K (#8749 item 1).
             gc_profile::AiStats::instance().join(waited, sim_ns(begun, std::chrono::steady_clock::now()),
-                started_on ? sim_ns(o.lane_started_clock, begun) : 0, joined_tick > o.lane_tick_cache ? joined_tick - o.lane_tick_cache : 0);
+                started_on ? sim_ns(o.lane_started_clock, begun) : 0, o.ai_ticks > o.lane_started_ai_ticks ? o.ai_ticks - o.lane_started_ai_ticks : 0);
             o.lane_started_clock = {};
         } catch (...) {}
         wait_scope.reset();
@@ -2472,12 +2579,15 @@ public:
         const auto& executor = *owner_->setup->executor;
         const auto start = owner_->pending_window->start;
         const auto window = owner_->outbox.schedule().batch_ticks;
-        LateBody body(*owner_, parent);
-        if (auto begun = body.begin(); !begun) return begun;
-        const auto run = [&] { return run_with(executor); };
-        auto report = run_window(executor, scripts, run, window);
-        if (!report) { report_failure(report.error(), scripts.completed_tick(), "unrecoverable-result"); return core::Result<void>::failure(report.error()); }
-        owner_->held_report = Runtime::HeldReport{start + window - 1, std::move(report).value()};
+        {
+            LateBody body(*owner_, parent);
+            if (auto begun = body.begin(); !begun) return begun;
+            const auto run = [&] { return run_with(executor); };
+            auto report = run_window(executor, scripts, run, window);
+            if (!report) { report_failure(report.error(), scripts.completed_tick(), "unrecoverable-result"); return core::Result<void>::failure(report.error()); }
+            owner_->held_report = Runtime::HeldReport{start + window - 1, std::move(report).value()};
+        }
+        // After the body's scope: inside it a hook would write the AI's rows at once instead of queueing its consequence, as after a lane join.
         return owner_->flush_deferred_hooks();
     }
 public:
@@ -2540,7 +2650,7 @@ public:
             row.message = "player=" + std::to_string(player) + " faction=" + faction + " tick=" + std::to_string(row.tick)
                 + " reason=script diagnostic=" + row.code + ": " + row.message;
         }
-        if (!foc::galactic_ai_lane_thread) owner_->drain_degradation_ledger();
+        if (!foc::galactic_ai_lane_thread) owner_->drain_degradation_ledger(); // a lane body's lines: forward_to_ledger, on the sim thread
         if (!owner_->phase_active.get()) {
             owner_->clear_path_tables();
             owner_->active_executor.get() = nullptr; owner_->actions->set_executor(owner_->setup->executor.get());
@@ -2603,14 +2713,18 @@ core::Result<ga::ExecutionRouteInput> copy_stock_execution_input(const GalacticA
     ga::ExecutionRouteInput out; out.player = player; out.maximum_distance = *setup.perception.maximum_fleet_distance;
     out.trade_routes.assign(snapshot.routes().begin(), snapshot.routes().end());
     ai::AiRandom unused_random;
+    // One index per joined list: the refresh reads every planet for every AI player.
+    const auto targets = engine.object_targets();
+    const auto productions = ga::first_rows(std::span<const ga::gc::PlanetProduction>(snapshot.production()->planets),
+        [](const auto& row) { return row.planet; });
     for (const auto& planet : snapshot.planets()) {
         const auto z = setup.route_z_adjust.find(planet.id);
         if (z == setup.route_z_adjust.end()) return absent<ga::ExecutionRouteInput>("qualified source planet Layer_Z_Adjust");
         auto usability = usable(player, snapshot, planet.id);
         if (!usability) return Result::failure(usability.error());
-        const auto* target = engine.target_of_object(planet.id);
+        const auto* target = targets.find(planet.id);
         if (!target) return absent<ga::ExecutionRouteInput>("retained execution planet target");
-        const ai::Context context{player, selected->enemy, selected->human, target};
+        const ai::Context context{player, selected->enemy, selected->human, target->second};
         const auto power = reconstruction ? world.reconstruction_enemy_space(*reconstruction, context)
             : read_only ? world.perception_read_only(engine, equation.value(), context, unused_random)
             : world.perception(engine, equation.value(), context, unused_random);
@@ -2619,12 +2733,11 @@ core::Result<ga::ExecutionRouteInput> copy_stock_execution_input(const GalacticA
             [&](const auto& row) { return row.player == player && row.other == planet.owner; });
         if (relation == snapshot.control()->relations.end()) return absent<ga::ExecutionRouteInput>("execution planet alliance relation");
         ai::Real starbase{};
-        const auto production = std::find_if(snapshot.production()->planets.begin(), snapshot.production()->planets.end(),
-            [&](const auto& row) { return row.planet == planet.id; });
-        if (production == snapshot.production()->planets.end()) return absent<ga::ExecutionRouteInput>("current execution starbase fact");
-        if (!relation->allied && production->starbase_type) {
+        const auto* production = productions.find(planet.id);
+        if (!production) return absent<ga::ExecutionRouteInput>("current execution starbase fact");
+        if (!relation->allied && production->second->starbase_type) {
             const auto type = std::find_if(setup.perception.force_types.begin(), setup.perception.force_types.end(),
-                [&](const auto& row) { return row.type == production->starbase_type; });
+                [&](const auto& row) { return row.type == production->second->starbase_type; });
             if (type == setup.perception.force_types.end()) return absent<ga::ExecutionRouteInput>("current original starbase metric");
             starbase = type->power;
         }
@@ -2785,6 +2898,94 @@ std::vector<std::string> mounted_galactic_ai_required_xml(const vfs::Vfs& files)
     return paths;
 }
 
+core::Result<GalacticAiDefinitions> load_galactic_ai_definitions(const vfs::Vfs& files) {
+    using Result = core::Result<GalacticAiDefinitions>;
+    GalacticAiDefinitions out;
+    ga::LifecycleSetup setup;
+    std::optional<core::gc_load::DetailScope> phase(std::in_place, "prep.ai_runtime.lifecycle_xml");
+    const auto read = [&](const std::string& path) -> core::Result<void> {
+        const auto bytes = files.open(path);
+        if (!bytes) return core::Result<void>::failure(bytes.error());
+        std::string text(bytes.value().size(), '\0');
+        if (!text.empty()) std::memcpy(text.data(), bytes.value().data(), bytes.value().size());
+        setup.xml.emplace(path, std::move(text));
+        return core::Result<void>::success();
+    };
+    setup.xml_paths = mounted_galactic_ai_required_xml(files);
+    for (const auto& path : setup.xml_paths) if (auto done = read(path); !done) return Result::failure(done.error());
+    // The selected mode closure includes authored None and its templates.
+    const auto players = files.enumerate("data/xml/ai/players", ".xml");
+    if (!players) return Result::failure(players.error());
+    for (const auto& asset : players.value()) {
+        if (setup.xml.contains(asset.canonical_path)) continue;
+        if (auto done = read(asset.canonical_path); !done) return Result::failure(done.error());
+        setup.xml_paths.push_back(asset.canonical_path);
+    }
+    // AI-16: every mounted AI directory participates, including templates whose owning
+    // files are not in the initial closure. Successful equation parsing is not a discovery gate.
+    for (const auto folder : {"perceptualequations", "goalfunctions", "goals", "templates"}) {
+        const auto mounted = files.enumerate(std::string("data/xml/ai/") + folder, ".xml");
+        if (!mounted) return Result::failure(mounted.error());
+        for (const auto& asset : mounted.value())
+            if (!setup.xml.contains(asset.canonical_path))
+                if (auto done = read(asset.canonical_path); !done) return Result::failure(done.error());
+    }
+    out.skipped_files = ga::include_mounted_ai_files(setup);
+    phase.emplace("prep.ai_runtime.load_data");
+    auto loaded = ga::load_data(setup);
+    if (!loaded) return Result::failure(loaded.error());
+    out.data = std::move(loaded).value();
+    out.xml_paths = std::move(setup.xml_paths);
+    out.xml = std::move(setup.xml);
+    phase.emplace("prep.ai_runtime.modules");
+    const auto scripts = files.enumerate("data/scripts", ".lua");
+    if (!scripts) return Result::failure(scripts.error());
+    for (const auto& asset : scripts.value()) {
+        const auto& path = asset.canonical_path;
+        if (!path.starts_with("data/scripts/library/") && !path.starts_with("data/scripts/freestore/")
+            && !path.starts_with("data/scripts/evaluators/") && !ai::galactic_goals::plan_directory_index(path)) continue;
+        auto script = script::read_script(files, path);
+        if (!script) return Result::failure(script.error());
+        out.modules.emplace(path, std::move(script).value());
+    }
+    // RGC-163: the plan files of all five directories are read; one registry serves every mode, so a plan joins the galactic
+    // catalog when it names a galactic goal type (the first directory keeps every plan that loads). Keep the frozen
+    // module inventory: an admitted plan can require a helper at definition time or later, including computed paths.
+    phase.emplace("prep.ai_runtime.plan_catalog");
+    auto plans = ai::galactic_goals::load_plan_catalog({}, out.modules, [&](const auto& definition) {
+        return std::any_of(definition.goals.begin(), definition.goals.end(), [&](const auto& name) {
+            const auto goal = out.data.goals.find(name);
+            return goal != out.data.goals.end() && goal->second.mode == "GALACTIC";
+        });
+    });
+    if (!plans) return Result::failure(plans.error());
+    out.plans = std::move(plans).value();
+    return Result::success(std::move(out));
+}
+
+core::Result<std::shared_ptr<const GalacticAiDefinitions>> shared_galactic_ai_definitions(const vfs::Vfs& files,
+    const data::Catalog& catalog) {
+    using Result = core::Result<std::shared_ptr<const GalacticAiDefinitions>>;
+    struct Last {
+        std::uint64_t catalog{};
+        std::string view;
+        std::shared_ptr<const GalacticAiDefinitions> definitions;
+    };
+    static std::mutex mutex;
+    static Last last;
+    const auto view = data::tag_trace::enabled() ? std::nullopt : files.view_identity();
+    // Held across the load: a second asker of the same pair waits for this one instead of loading it again.
+    const std::lock_guard lock(mutex);
+    const bool hit = view && last.definitions && last.catalog == catalog.generation() && last.view == *view;
+    if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.definitions.shared=") + (hit ? "hit" : "own"));
+    if (hit) return Result::success(last.definitions);
+    auto loaded = load_galactic_ai_definitions(files);
+    if (!loaded) return Result::failure(loaded.error());
+    auto definitions = std::make_shared<const GalacticAiDefinitions>(std::move(loaded).value());
+    if (view) last = {catalog.generation(), *view, definitions};
+    return Result::success(std::move(definitions));
+}
+
 core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galactic_ai_runtime(
     const vfs::Vfs& files, const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::vector<ga::PlayerSelection> selected,
@@ -2817,31 +3018,12 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         out->object_scripts = require(GalacticObjectScripts::load(files, object_script_types, object_script_names));
         for (const auto& note : out->object_scripts->notes()) out->load_diagnostics.push_back("object script: " + note);
         out->lifecycle.players = std::move(selected);
-        const auto read = [&](std::string_view path) {
-            const auto bytes = require(files.open(path)); std::string text(bytes.size(), '\0');
-            if (!text.empty()) { std::memcpy(text.data(), bytes.data(), bytes.size()); }
-            return text;
-        };
-        phase.emplace("prep.ai_runtime.lifecycle_xml");
-        out->lifecycle.xml_paths = mounted_galactic_ai_required_xml(files);
-        for (const auto& path : out->lifecycle.xml_paths) out->lifecycle.xml.emplace(path, read(path));
-        // The selected mode closure includes authored None and its templates.
-        for (const auto& asset : require(files.enumerate("data/xml/ai/players", ".xml"))) {
-            if (!out->lifecycle.xml.contains(asset.canonical_path)) {
-                out->lifecycle.xml.emplace(asset.canonical_path, read(asset.canonical_path));
-                out->lifecycle.xml_paths.push_back(asset.canonical_path);
-            }
-        }
-        // AI-16: every mounted AI directory participates, including templates whose owning
-        // files are not in the initial closure. Successful equation parsing is not a discovery gate.
-        for (const auto folder : {"perceptualequations", "goalfunctions", "goals", "templates"})
-            for (const auto& asset : require(files.enumerate(std::string("data/xml/ai/") + folder, ".xml")))
-                if (!out->lifecycle.xml.contains(asset.canonical_path))
-                    out->lifecycle.xml.emplace(asset.canonical_path, read(asset.canonical_path));
-        for (auto& line : ga::include_mounted_ai_files(out->lifecycle))
-            out->load_diagnostics.push_back("galactic AI file skipped: " + std::move(line));
-        phase.emplace("prep.ai_runtime.load_data");
-        const auto loaded = require(ga::load_data(out->lifecycle));
+        phase.emplace("prep.ai_runtime.definitions");
+        const auto definitions = require(shared_galactic_ai_definitions(files, catalog));
+        out->lifecycle.xml_paths = definitions->xml_paths;
+        out->lifecycle.xml = definitions->xml;
+        for (const auto& line : definitions->skipped_files) out->load_diagnostics.push_back("galactic AI file skipped: " + line);
+        const auto& loaded = definitions->data;
         for (const auto& warning : loaded.equations.warnings()) out->load_diagnostics.push_back("galactic AI: " + warning); // PE-38
         if (!authored_difficulty.empty()) {
             if (!out->lifecycle.players.empty()) return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("one player selection source");
@@ -2850,12 +3032,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         for (auto& line : ga::unresolved_goal_equations(loaded, out->lifecycle.players))
             out->load_diagnostics.push_back(std::move(line)); // #4937: the engine skips their function sets instead of refusing startup
         phase.emplace("prep.ai_runtime.modules_and_story_players");
-        for (const auto& asset : require(files.enumerate("data/scripts", ".lua"))) {
-            const auto& path = asset.canonical_path;
-            if (path.starts_with("data/scripts/library/") || path.starts_with("data/scripts/freestore/")
-                || path.starts_with("data/scripts/evaluators/")
-                || ai::galactic_goals::plan_directory_index(path)) out->modules.emplace(path, require(script::read_script(files, path)));
-        }
+        out->modules = definitions->modules;
         out->multiplayer = plan.mode() == CampaignSetupMode::multiplayer;
         // WST-91/92: all loaded factions, all registered players, and only the recorded canonical observer.
         for (const auto& faction : data.factions) out->story_players.factions.push_back(faction.name);
@@ -2875,8 +3052,9 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             out->story_players.types.emplace_back(type.name, id);
             const auto base_level = type.original && type.original->base_level ? *type.original->base_level : 0;
             if (base_level > 0) out->story_players.type_base_levels.emplace(id, static_cast<std::uint32_t>(base_level));
-            if (const auto* galactic_type = types.find(type.name); galactic_type && galactic_type->build_cost_credits)
-                out->story_players.type_build_costs.emplace(id, *galactic_type->build_cost_credits);
+            // A type that authors no cost costs 0 (WGP-178); a scoring script asks every built and lost type.
+            if (const auto* galactic_type = types.find(type.name))
+                out->story_players.type_build_costs.emplace(id, galactic_type->build_cost_credits.value_or(sim::math::Fixed{}));
             if (type.starbase && type.original)
                 out->story_players.starbases.emplace(id, GalacticStoryPlayers::Starbase{
                     type.next_base, type.original->base_level.value_or(0)});
@@ -2925,33 +3103,35 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         const bool story_object_query = out->story_scripts && out->story_scripts->uses_object_query();
         // EawrTray.Hide_Types names types nothing has built yet, so such a campaign needs every defined type's name too.
         const bool story_tray = out->story_scripts && out->story_scripts->uses_tray();
+        // One floor for every id source: the plan's type bindings, room for one identity per planet location, and the selection
+        // content's own types (already in story_players.types, which the two calls below also count).
+        const auto type_floor = require(object_type_identity_floor(plan.type_bindings(), static_cast<std::size_t>(
+            std::count_if(plan.locations().begin(), plan.locations().end(), [](const auto& location) { return location.planet.has_value(); }))));
+        const auto report_left_out = [&](const std::size_t count, const std::string_view what) {
+            if (count) out->load_diagnostics.push_back("type identities ran out: " + std::to_string(count) + " " + std::string(what) + " cannot be looked up by a script");
+        };
         if (!out->object_scripts->types().empty() || story_object_query || story_tray) {
-            // One floor for every id source: the plan's type bindings, one identity per planet location (load_world_object_scripts
-            // hands those out after the bindings), and the selection content's own types (already in story_players.types).
-            sim::galactic::TypeId floor{};
-            for (const auto& binding : plan.type_bindings()) floor = std::max(floor, binding.id);
-            for (const auto& location : plan.locations()) if (location.planet) ++floor;
             // A story script that names Find_All_Objects_Of_Type also resolves a defined type nothing has placed by name (Halo's morale
             // header names a stand-in type per number): the same unplaced list serves Find_Object_Type, Is_Valid and the query.
-            assign_unplaced_object_types(catalog, floor, out->story_players);
+            // A plan binding without a selection row (a type skipped as a null reference) keeps the identity the plan gave it.
+            report_left_out(assign_unplaced_object_types(catalog, type_floor, out->story_players, plan.type_bindings()), "unplaced type(s)");
         }
         for (const auto* list : {&out->story_players.types, &out->story_players.unplaced_types})
             for (const auto& [name, id] : *list)
-                if (const auto* type = types.find(name); type && type->tech_level) out->story_players.type_tech_levels.emplace(id, *type->tech_level);
+                if (const auto* type = types.find(name)) {
+                    if (type->tech_level) out->story_players.type_tech_levels.emplace(id, *type->tech_level);
+                    if (type->score_cost_credits) out->story_players.type_score_costs.emplace(id, *type->score_cost_credits);
+                }
         phase.emplace("prep.ai_runtime.story_scripts");
         out->story_players.campaign_name = std::string(plan.campaign_name());
         out->story_players.local_player = plan.solo_reference_human();
         out->story_players.shared_local_player = shared_story_local_player(plan);
+        out->story_players.multiplayer = out->multiplayer;
         for (const auto& location : plan.locations()) {
             if (location.planet) out->story_players.planets.emplace_back(location.original_type, location.planet->id);
         }
-        {
-            // Planet.Get_Type: the same identity floor as the unplaced types above (bindings, one per planet location, selection types).
-            sim::galactic::TypeId floor{};
-            for (const auto& binding : plan.type_bindings()) floor = std::max(floor, binding.id);
-            for (const auto& location : plan.locations()) if (location.planet) ++floor;
-            assign_planet_object_types(floor, out->story_players);
-        }
+        // Planet.Get_Type: the same identity floor as the unplaced types above.
+        report_left_out(assign_planet_object_types(type_floor, out->story_players), "planet type(s)");
         if (!out->object_scripts->types().empty() || story_object_query) {
             phase.emplace("prep.ai_runtime.object_query_unit_tables");
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &files;
@@ -2977,16 +3157,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             out->object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(require(make_galactic_object_query_catalog(vocabulary, query_types, query_unplaced)));
             if (story_object_query) out->story_players.object_query_catalog = out->object_query_catalog;
         }
-        // RGC-163: the plan files of all five directories are read; one registry serves every mode, so a plan joins the galactic
-        // catalog when it names a galactic goal type (the first directory keeps every plan that loads). Keep the frozen
-        // module inventory: an admitted plan can require a helper at definition time or later, including computed paths.
-        phase.emplace("prep.ai_runtime.plan_catalog");
-        out->plans = require(ai::galactic_goals::load_plan_catalog({}, out->modules, [&](const auto& definition) {
-            return std::any_of(definition.goals.begin(), definition.goals.end(), [&](const auto& name) {
-                const auto goal = loaded.goals.find(name);
-                return goal != loaded.goals.end() && goal->second.mode == "GALACTIC";
-            });
-        }));
+        out->plans = definitions->plans;
         for (const auto& line : out->plans.pause_differences) out->load_diagnostics.push_back("galactic AI plan: " + line);
         for (const auto& line : out->plans.item_diagnostics) out->load_diagnostics.push_back("galactic AI plan: " + line);
         for (const auto& line : out->plans.skipped_plans) out->load_diagnostics.push_back("galactic AI plan skipped: " + line);
@@ -3026,7 +3197,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
                 : require(GalacticObjectPerception::load(files));
         if (out->story_players.perception || (out->object_scripts && out->object_scripts->perception())) {
             auto script_world = std::make_shared<const GalacticScriptWorld>(perception); // GOL-17
-            script_world->use_evaluators(out->content->ai, out->modules);             // GOL-22
+            script_world->use_evaluators(out->content->ai, out->modules, out->multiplayer);             // GOL-22
             out->story_players.script_world = std::move(script_world);
         }
         phase.emplace("prep.ai_runtime.route_z_adjust");
@@ -3223,6 +3394,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         auto loaded = ga::load_data(input.lifecycle); if (!loaded) return Result::failure(loaded.error());
         runtime->data = std::move(loaded).value();
         auto& host = *runtime->host; host.setup.seed = input.perception.seed; host.setup.content = input.content->ai;
+        host.setup.multiplayer = input.multiplayer; // Is_Multiplayer_Mode (#11879): the campaign's transport mode
         // FindPlanet in the plan, freestore and evaluator scripts: the newest planet of each authored name (RGC-113).
         host.galactic_planets_by_name = foc::detail::newest_planets_by_name(runtime->setup->story_players.planets);
         for (const auto& type : host.setup.content.types) { host.types.emplace(type.type_id, &type); host.types_by_name.emplace(ai::upper_case(type.name), &type); }
@@ -3397,6 +3569,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             runtime->pending_child_timelines.clear();
             runtime->active_scripts.get() = &game.galactic_scripts()->ai_scheduler();
             runtime->retained_scripts = runtime->active_scripts.get();
+            runtime->object_scripts = game.galactic_scripts()->object_scheduler();
             // Story chunks may query live objects before their main thread starts.
             runtime->galaxy_ = &game.galactic_scripts()->parent_world();
             runtime->prepared_shell = std::async(std::launch::async, [setup = runtime->galaxy_->setup()]() {
@@ -3677,8 +3850,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->fault_reporter = std::make_shared<Runtime::FaultReporter>(weak);
                 runtime->funding->bind_fault_observer(runtime->fault_reporter);
                 runtime->billing_view.bind_fault_observer(runtime->fault_reporter);
+                // An ignored actor is warned about once per session, so these lines may not reach the saved and hashed publication.
                 runtime->actions->bind_runtime_warning_sink([weak](const std::string& line) {
-                    if (const auto owner = weak.lock()) owner->note_diagnostic(line);
+                    if (const auto owner = weak.lock()) owner->note_session_line(line);
                 });
                 runtime->actions->bind_bill_refusal_sink([weak](const std::string& line) {
                     if (const auto owner = weak.lock()) owner->note_diagnostic("EAWR-SCRIPT-0211 [warning]: " + line);
@@ -3718,7 +3892,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         [weak](const ga::refusal::Consequence& consequence) {
                             const auto locked = weak.lock();
                             if (!locked || !locked->defers_deliveries()) return false;
-                            locked->queue(consequence); ++locked->apply_tally->refusals_queued;
+                            locked->queue_refusal(consequence); ++locked->apply_tally->refusals_queued;
                             return true;
                         });
                     // Async step 4: the world applies a slice on the sim thread while the next window's body may run: its hooks wait for the
@@ -3784,8 +3958,17 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     auto selector = runtime->providers.prepare_freestore_selection(runtime->pool, runtime->world, runtime->engine,
                         [weak] { auto owner = weak.lock(); return owner && owner->galaxy_ ? owner->win().snapshot() : nullptr; });
                     if (!selector) return core::Result<GalacticAiContributors>::failure(selector.error());
-                    runtime->freestore_selection = std::move(selector).value();
-                    if (!runtime->freestore_selection) return absent<GalacticAiContributors>("qualified freestore selector");
+                    if (!selector.value()) return absent<GalacticAiContributors>("qualified freestore selector");
+                    runtime->freestore_selection = [weak, select = std::move(selector).value()](auto player, auto planet, const auto& plan)
+                        -> core::Result<std::vector<ai::GalacticSelectionObject>> {
+                        auto rows = select(player, planet, plan);
+                        const auto owner = weak.lock();
+                        if (!rows || rows.value().empty() || !owner || !owner->galaxy_) return rows;
+                        auto held = owner->win().hero_scripts();
+                        if (!held) held = owner->read_hero_scripts(*owner->win().snapshot());
+                        for (auto& row : rows.value()) row.hero_script = std::binary_search(held->begin(), held->end(), row.object);
+                        return rows;
+                    };
                 }
                 runtime->engine->set_galactic_selection([weak](auto player, auto planet, const auto& goal, const auto& plan) -> core::Result<std::shared_ptr<const ai::GalacticSelectionInput>> {
                     auto owner = weak.lock(); if (!owner) return absent<std::shared_ptr<const ai::GalacticSelectionInput>>("selector owner");
@@ -3829,14 +4012,17 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                                     add_galactic_owner_rule(rules);
                                     if (const auto& catalog = runtime->setup->story_players.object_query_catalog)
                                         add_galactic_story_find_all_rule(rules, catalog); // SSU-06: this step's spawns are listed
-                                    const auto& players = runtime->setup->story_players; // WST-57: the player `Find_Player("local")` names orders Invade
-                                    add_galactic_fleet_move_rules(rules, game.native_conflict_readers().global,
-                                        [local = players.shared_local_player ? players.shared_local_player : players.local_player](auto& world,
-                                            const auto planet, const auto transports) { return land_scripted_invasion(world, local, planet, transports); });
+                                    add_galactic_fleet_move_rules(rules, game.native_conflict_readers().global);
                                     return rules;
                                 }(), runtime->setup->immediate_requests),
                             runtime->setup->story_scripts->immediate_instance_limit()); !bound)
                         return core::Result<GalacticAiContributors>::failure(bound.error());
+                    const auto& players = runtime->setup->story_players; // WST-57: the player `Find_Player("local")` names orders Invade
+                    runtime->story_link->set_invasion([&world = game.galactic_scripts()->parent_world(),
+                        local = players.shared_local_player ? players.shared_local_player : players.local_player](const auto planet, const auto transports) {
+                        world.note_native_output_published();
+                        return land_scripted_invasion(world, local, planet, transports);
+                    });
                 }
                 auto manager = ga::Manager::create(std::move(lifecycle), std::move(capabilities));
                 if (!manager) return core::Result<GalacticAiContributors>::failure(manager.error());
@@ -3845,7 +4031,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->goals = std::make_shared<ai::GoalStateContributor>(runtime->engine, runtime->setup->content_identity, runtime->setup->content_identity_detail);
                 runtime->engine->set_galactic_retirement_reader([weak](auto player) {
                     const auto owner = weak.lock(); const auto lifecycle_owner = owner ? owner->manager.lock() : nullptr;
-                    return lifecycle_owner && lifecycle_owner->provider_retired(player);
+                    return lifecycle_owner && !lifecycle_owner->player_served(player);
                 });
                 // WGA-496: the window answers only to the player's own free-store instance, which initialize() creates with the
                 // player's identity as its instance id (free-store instances occupy the player identity domain).
@@ -3854,6 +4040,15 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     const auto owner = weak.lock(); const auto lifecycle_owner = owner ? owner->manager.lock() : nullptr;
                     return lifecycle_owner && lifecycle_owner->startup_window_open(player);
                 });
+                runtime->engine->set_pending_ai_reader({
+                    [weak](auto player) {
+                        const auto owner = weak.lock(); const auto lifecycle_owner = owner ? owner->manager.lock() : nullptr;
+                        return lifecycle_owner && lifecycle_owner->ai_pending(player);
+                    },
+                    [weak]() -> std::size_t {
+                        const auto owner = weak.lock(); const auto lifecycle_owner = owner ? owner->manager.lock() : nullptr;
+                        return lifecycle_owner ? lifecycle_owner->ai_pending_count() : 0;
+                    }});
                 const auto goals = runtime->goals;
                 auto external = runtime->providers.external;
                 external.emplace(std::string(AsyncLaneState::component), std::make_shared<AsyncLaneState>(weak));
@@ -3945,6 +4140,14 @@ core::Result<void> configure_galactic_ai_runtime(platform::CampaignServiceConfig
     if (!checked) return core::Result<void>::failure(checked.error());
     // What the plan materialization skipped is reported once, from this check; later fresh prepares do not repeat it.
     for (const auto& line : plan_diagnostics) setup->load_diagnostics.push_back(line);
+    // The check prepared a complete fresh campaign from the same setup and a fresh provider set, so the first fresh install takes
+    // it instead of preparing the same thing again. It is taken once: every later fresh install prepares its own runtime.
+    struct Checked final {
+        std::mutex mutex;
+        std::optional<checkpoint::GameLoadOptions::PreparedGalacticScripts> scripts;
+    };
+    const auto first = std::make_shared<Checked>();
+    first->scripts.emplace(std::move(checked).value());
     const auto prepare = [setup = std::move(setup), make_providers](GalacticAiRuntimeBirth birth) {
         auto fresh = make_providers();
         if (!fresh) return core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts>::failure(fresh.error());
@@ -3963,8 +4166,14 @@ core::Result<void> configure_galactic_ai_runtime(platform::CampaignServiceConfig
         });
     };
     configuration.restore.prepare_galactic = [prepare] { return prepare(GalacticAiRuntimeBirth::checkpoint_reconstruction); };
-    configuration.configure_native_ai = [prepare](GameSession& game) {
-        auto prepared = prepare(GalacticAiRuntimeBirth::fresh_campaign); if (!prepared) return core::Result<void>::failure(prepared.error());
+    configuration.configure_native_ai = [prepare, first](GameSession& game) {
+        using Prepared = core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts>;
+        auto taken = [&] {
+            const std::lock_guard lock(first->mutex);
+            return std::exchange(first->scripts, std::nullopt);
+        }();
+        auto prepared = taken ? Prepared::success(std::move(*taken)) : prepare(GalacticAiRuntimeBirth::fresh_campaign);
+        if (!prepared) return core::Result<void>::failure(prepared.error());
         auto& schedulers = prepared.value().schedulers;
         if (auto scripts = game.install_galactic_scripts(std::move(schedulers.first), std::move(schedulers.second), {},
                 std::move(prepared.value().object_scheduler)); !scripts) return scripts;

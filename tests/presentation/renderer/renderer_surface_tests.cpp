@@ -1,11 +1,14 @@
 #include "renderer_test_support.hpp"
 
+#include "distance_fog_source.hpp"
+#include "legacy/registry.hpp"
+
 namespace eawr_renderer_test {
 
 // Removes each derived-fog block exactly once; true when all were present once.
 bool strip_derived_fog(std::string& text) {
     using namespace eawr::presentation::godot_backend;
-    const std::string declarations = "\n" + std::string(fog_stage1_declarations) + std::string(derived_fog_helpers);
+    const std::string declarations = "\n" + std::string(fog_stage1_declarations);
     bool once = true;
     for (const std::string_view block : {std::string_view(declarations), fog_stage1_vertex, derived_fog_fragment}) {
         const std::size_t at = text.find(block);
@@ -29,9 +32,57 @@ void derived_fog_variant_contracts() {
         const std::size_t albedo = derived->find("ALBEDO = ");
         check(derived->find(derived_fog_fragment) == derived->find(';', albedo) + 1,
               std::string(name) + " derived fog multiply directly follows the single ALBEDO statement");
+        check(derived->find("srgb") == std::string::npos && derived->find("to_linear") == std::string::npos,
+              std::string(name) + " derived fog multiply works on the stored colour (FOW-01)");
         check(derived->find(fog_stage1_vertex) > derived->find("void vertex() {")
                   && derived->find(fog_stage1_vertex) < derived->find("void fragment() {"),
               std::string(name) + " world position is written in vertex()");
+        // A battle with fog of war draws these variants: the distance fog is their last step too (#8286).
+        for (const bool land_prop : {false, true}) {
+            const auto variant = derived_legacy_fog_variant(source, land_prop);
+            const auto fogged = variant ? distance_fog_source::fogged(*variant) : std::nullopt;
+            const std::size_t blend = fogged ? fogged->rfind("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, ") : std::string::npos;
+            check(blend != std::string::npos && fogged->rfind("eawr_fog_attenuation()") < blend,
+                  std::string(name) + " fog-of-war variant fades to the distance fog after its fog-of-war multiply");
+        }
+    }
+    // MGL-01, MGL-02: no adapter of a lit effect decodes its texel, and both fogs still find their place in each of them.
+    // A step that finds nothing returns no source or leaves it as it was, so each result is checked for the written blend.
+    using eawr::presentation::RenderPass;
+    for (const auto& [name, source] : {std::pair{"MeshGloss opaque", meshgloss_shader_opaque},
+             std::pair{"MeshGloss alpha", meshgloss_shader_alpha}, std::pair{"RSkinGloss", rskin_shader_opaque},
+             std::pair{"RSkinGlossColorize", legacy::rskin::gloss_colorize_family.shader(RenderPass::opaque)},
+             std::pair{"MeshGlossColorize", legacy::mesh_gloss_colorize::family.shader(RenderPass::opaque)},
+             std::pair{"MeshAlpha", fixed_mesh_shader_alpha}, std::pair{"BatchMeshGloss sph_t1", fixed_mesh_shader_opaque},
+             std::pair{"Tree", legacy::tree::family.shader(RenderPass::opaque)},
+             std::pair{"Grass", legacy::grass::family.shader(RenderPass::transparent)}}) {
+        check(source.find("2.0 * eawr_vertex_") != std::string_view::npos && source.find("srgb") == std::string_view::npos
+                  && source.find("pow(nonnegative") == std::string_view::npos,
+              std::string(name) + " multiplies twice the light with the stored texel");
+        check(source.find("eawr_vertex_diffuse = clamp(") != std::string_view::npos
+                  || source.find("eawr_vertex_colour = clamp(") != std::string_view::npos,
+              std::string(name) + " holds its vertex light to 0..1");
+        check(source.find("eawr_vertex_specular") == std::string_view::npos
+                  || source.find("eawr_vertex_specular = clamp(") != std::string_view::npos,
+              std::string(name) + " holds its vertex highlight to 0..1");
+        const auto land = derived_legacy_fog_variant(source, true);
+        const auto faded = distance_fog_source::fogged(land ? std::string_view(*land) : source);
+        const std::size_t written = faded ? faded->find("    ALBEDO = ") : std::string::npos;
+        const std::size_t war = faded ? faded->find("ALBEDO *= eawr_fog_attenuation();") : std::string::npos;
+        const std::size_t distance = faded ? faded->find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, ") : std::string::npos;
+        check(written < war && war < distance && distance != std::string::npos,
+              std::string(name) + " writes its colour, then the fog of war, then the distance fog");
+    }
+    // FOW-06: a tree takes the fog of war at its own place, before its own vertex stage and only by that one line.
+    const std::string_view tree = legacy::tree::family.shader(RenderPass::opaque);
+    const auto by_pixel = derived_legacy_fog_variant(tree, true);
+    auto by_place = derived_legacy_fog_variant(tree, true, true);
+    check(by_pixel && by_place && by_place->find(fog_stage1_vertex) == std::string::npos
+              && by_place->find("void vertex() {\n" + std::string(fog_place_vertex)) != std::string::npos,
+          "a tree reads the fog of war at its own place");
+    if (by_pixel && by_place) {
+        by_place->replace(by_place->find(fog_place_vertex), fog_place_vertex.size(), fog_stage1_vertex);
+        check(*by_place == *by_pixel, "the whole-object fog of war differs only in the place it reads");
     }
     constexpr std::string_view no_vertex =
         "shader_type spatial;\nrender_mode unshaded, cull_back;\nvoid fragment() {\n    ALBEDO = vec3(1.0);\n}\n";
@@ -120,11 +171,11 @@ void legacy_adapter_contracts(const eawr::presentation::MaterialDescription& leg
     }
     check(alpha_blocks_once && alpha_derived == alpha_shader,
         "BatchMeshAlpha fog variant must equal its baseline plus exactly one fog stage");
-    check(fixed_mesh_shader_alpha_fog.find("eawr_linear_rgb *= eawr_fog_attenuation();")
-            < fixed_mesh_shader_alpha_fog.find("ALBEDO = eawr_linear_to_srgb(eawr_linear_rgb);")
+    check(fixed_mesh_shader_alpha_fog.find("eawr_stored_rgb *= eawr_fog_attenuation();")
+            < fixed_mesh_shader_alpha_fog.find("ALBEDO = eawr_stored_rgb;")
             && fixed_mesh_shader_alpha_fog.find("ALPHA = base_sample.a * eawr_vertex_diffuse.a;")
                 != std::string_view::npos,
-        "BatchMeshAlpha fog must attenuate linear RGB before transfer without changing alpha");
+        "BatchMeshAlpha fog must attenuate the stored RGB before it is written without changing alpha");
     presentation::MaterialDescription unsupported_legacy = legacy;
     unsupported_legacy.program = "OtherEffect.fx";
     check(!presentation::validate_material(unsupported_legacy),

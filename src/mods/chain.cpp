@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <set>
 #include <system_error>
+#include <tuple>
 
 namespace eawr::mods {
 namespace fs = steam::fs;
@@ -92,6 +93,14 @@ void add_unique_warning(ModRecord& record, std::string code, const std::string& 
     for (const auto& w : record.warnings) if (w.code == code && w.message.ends_with(suffix)) return;
     record.warnings.push_back({std::move(code), record.name + suffix});
 }
+// One problem of one modinfo file. Every record of the mod carries the whole list, so its length is limited.
+void add_modinfo_warning(ModRecord& record, const std::string& text) {
+    const auto listed = std::count_if(record.warnings.begin(), record.warnings.end(),
+        [](const Warning& w) { return w.code == codes::malformed_modinfo; });
+    const bool full = static_cast<std::size_t>(listed) >= kMaxModInfoWarnings;
+    add_unique_warning(record, std::string(codes::malformed_modinfo),
+        full ? "its modinfo files have more problems, which are not listed; the mod still loads; ask the mod author" : text);
+}
 std::optional<Dependencies> parse_dependencies(const J& deps) {
     if (deps.kind != J::Kind::array) return std::nullopt;
     Dependencies result;
@@ -130,6 +139,66 @@ bool optional_field_valid(std::string_view field, const J& value) {
     if (field == "dependencies") return parse_dependencies(value).has_value();
     return true;
 }
+std::size_t text_cost(std::string_view text) {
+    std::size_t cost = 2;   // quotes
+    for (const char c : text) cost += static_cast<unsigned char>(c) < 0x20 ? 6 : c == '"' || c == '\\' ? 2 : 1;
+    return cost;
+}
+std::size_t key_cost(std::string_view key) { return 40 + text_cost(key); }
+// Fixed numbers instead of sizeof: every platform keeps the same fields.
+std::size_t value_cost(const J& value) {
+    constexpr std::size_t node = 160;
+    std::size_t cost = node + (value.string.empty() ? 0 : text_cost(value.string));
+    for (const auto& key : value.keys) cost += key_cost(key);
+    for (const auto& item : value.values) cost += value_cost(item);
+    for (const auto& item : value.array) cost += value_cost(item);
+    return cost;
+}
+// Which fields go first when a modinfo is too large: unknown ones, then the descriptive ones of the format, and last
+// the ones that decide how the mod is identified, resolved and drawn.
+int keep_rank(std::string_view key) {
+    static constexpr std::string_view used[] = {"name", "version", "role", "dependencies", "shader_translation"};
+    static constexpr std::string_view described[] = {"summary", "icon", "custom", "steamdata", "languages"};
+    if (std::find(std::begin(used), std::end(used), key) != std::end(used)) return 2;
+    return std::find(std::begin(described), std::end(described), key) != std::end(described) ? 1 : 0;
+}
+// Brings a modinfo object with a usable name down to `limit`: cuts a very long name and leaves out whole fields, the
+// largest first. The name stays usable. Returns whether anything was left out.
+bool shorten_info(J& info, std::size_t limit) {
+    bool shortened = false;
+    std::string name = *usable_name(info);
+    if (name.size() > kMaxModName) {
+        std::size_t end = kMaxModName;
+        while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
+        name.resize(end);
+        put(info, "name", string_value(name));
+        shortened = true;
+    }
+    std::size_t total = value_cost(info);
+    if (total <= limit) return shortened;
+    struct Field { int rank; std::size_t cost, index; };
+    std::vector<Field> fields;
+    for (std::size_t i = 0; i < info.keys.size(); ++i)
+        fields.push_back({keep_rank(info.keys[i]), value_cost(info.values[i]) + key_cost(info.keys[i]), i});
+    std::sort(fields.begin(), fields.end(), [](const Field& a, const Field& b) {
+        return std::tuple(a.rank, b.cost, a.index) < std::tuple(b.rank, a.cost, b.index);
+    });
+    std::vector<bool> left_out(info.keys.size());
+    for (const auto& entry : fields) {
+        if (total <= limit) break;
+        total -= entry.cost;
+        left_out[entry.index] = true;
+    }
+    J kept; kept.kind = J::Kind::object;
+    for (std::size_t i = 0; i < info.keys.size(); ++i) {
+        if (left_out[i]) continue;
+        kept.keys.push_back(std::move(info.keys[i])); kept.values.push_back(std::move(info.values[i]));
+    }
+    // The name may have come from a field that was left out.
+    if (const auto* still = usable_name(kept); !still || *still != name) put(kept, "name", string_value(std::move(name)));
+    info = std::move(kept);
+    return true;
+}
 // Only the name is required (spec III.1.2; our steamdata.title fallback stands in for it). Every other field is
 // optional: a field with the wrong type or value is dropped, named in `dropped_fields`, and the rest is kept.
 std::optional<ModInfo> info_from_value(const J& j) {
@@ -155,6 +224,7 @@ std::optional<ModInfo> info_from_value(const J& j) {
     }
     return info;
 }
+bool is_variant_file(std::string_view lower_name) { return lower_name.size() > 13 && lower_name.ends_with("-modinfo.json"); }
 std::vector<fs::path> top_files(const fs::path& root, bool& incomplete) {
     std::vector<fs::path> files;
     std::error_code error;
@@ -172,7 +242,7 @@ std::vector<fs::path> top_files(const fs::path& root, bool& incomplete) {
     return files;
 }
 void warn_dropped_field(ModRecord& record, const std::string& filename, const std::string& field) {
-    add_unique_warning(record, std::string(codes::malformed_modinfo),
+    add_modinfo_warning(record,
         "its " + filename + " has a wrong-typed or invalid \"" + field + "\" field, which is ignored; the rest is still read; the mod still loads; ask the mod author");
 }
 void warn_dropped_fields(ModRecord& record, const std::string& filename, const ModInfo& info) {
@@ -286,6 +356,12 @@ void read_mod_metadata(Catalog& catalog) {
         }
         bool incomplete = false;
         const auto files = top_files(steam::path_from_utf8(record.root), incomplete);
+        // Each variant keeps its own copy of the inherited fields, so a mod with many variants gets less for each.
+        const auto variant_files = static_cast<std::size_t>(std::count_if(files.begin(), files.end(), [](const fs::path& file) {
+            return is_variant_file(steam::lower_ascii(steam::path_to_utf8(file.filename())));
+        }));
+        const std::size_t limit = std::min(kMaxModInfoCost, kMaxModInfoTotalCost / (variant_files + 1));
+        bool shortened = false;
         std::optional<ModInfo> main;
         std::vector<std::pair<std::string, J>> variants;
         J hints; hints.kind = J::Kind::array;
@@ -293,7 +369,7 @@ void read_mod_metadata(Catalog& catalog) {
         for (const auto& file : files) {
             const auto name = steam::lower_ascii(steam::path_to_utf8(file.filename()));
             const bool is_main = name == "modinfo.json";
-            const bool variant = name.size() > 13 && name.ends_with("-modinfo.json");
+            const bool variant = is_variant_file(name);
             const auto ext = steam::lower_ascii(steam::path_to_utf8(file.extension()));
             if (!is_main && !variant && ext != ".bat" && ext != ".cmd") continue;
             const auto text = steam::read_text_file(file, kMaxModText);
@@ -303,7 +379,7 @@ void read_mod_metadata(Catalog& catalog) {
                 continue;
             }
             if (is_main) has_main = true;
-            const auto json = text ? mod_json(*text) : std::nullopt;
+            auto json = text ? mod_json(*text) : std::nullopt;
             // A Steam Workshop upload descriptor is not an eaw.modinfo: nothing to read, nothing to warn about.
             if (is_main && json && is_workshop_upload_descriptor(*json)) continue;
             if (!json || json->kind != J::Kind::object || !usable_name(*json)) {
@@ -311,17 +387,19 @@ void read_mod_metadata(Catalog& catalog) {
                     : !json ? "it is not valid JSON"
                     : json->kind != J::Kind::object ? "it is not a JSON object"
                     : "it has neither a name nor a steamdata title";
-                add_unique_warning(record, std::string(codes::malformed_modinfo),
+                add_modinfo_warning(record,
                     "its " + steam::path_to_utf8(file.filename()) + " could not be read: " + reason
                         + "; the mod still loads; ask the mod author");
                 continue;
             }
+            // Before anything is copied or kept: the text limit alone lets one file grow to many times its size.
+            if (shorten_info(*json, limit)) shortened = true;
             if (is_main) {
                 main = info_from_value(*json);
-                if (!main) add_unique_warning(record, std::string(codes::malformed_modinfo),
+                if (!main) add_modinfo_warning(record,
                     "its modinfo.json could not be read: it has neither a name nor a steamdata title; the mod still loads; ask the mod author");
                 else warn_dropped_fields(record, steam::path_to_utf8(file.filename()), *main);
-            } else variants.emplace_back(steam::path_to_utf8(file.filename()), *json);
+            } else variants.emplace_back(steam::path_to_utf8(file.filename()), std::move(*json));
         }
         if (incomplete) record.warnings.push_back({std::string(codes::scan_incomplete), "top-level metadata scan was incomplete"});
         put(record.metadata, "launch_script_hints", std::move(hints));
@@ -343,9 +421,10 @@ void read_mod_metadata(Catalog& catalog) {
                     put(merged, "custom", std::move(combined));
                 } else put(merged, json.keys[i], json.values[i]);
             }
+            if (usable_name(merged) && shorten_info(merged, limit)) shortened = true;
             auto info = info_from_value(merged);
             if (!info) {
-                add_unique_warning(record, std::string(codes::malformed_modinfo),
+                add_modinfo_warning(record,
                     "its " + filename + " could not be read: it has neither a name nor a steamdata title; the mod still loads; ask the mod author");
                 continue;
             }
@@ -359,6 +438,9 @@ void read_mod_metadata(Catalog& catalog) {
             apply_info(entry, *info);
             entries.push_back(std::move(entry));
         }
+        // One line per mod, after the limited list so that it is never the one that is missing.
+        if (shortened) add_unique_warning(record, std::string(codes::malformed_modinfo),
+            "its modinfo files hold more information than is kept, so it was shortened; the mod still loads; ask the mod author");
         const auto warnings = record.warnings;
         if (has_main || entries.empty()) enriched.push_back(std::move(record));
         for (auto& entry : entries) {

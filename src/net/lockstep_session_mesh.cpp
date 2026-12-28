@@ -17,6 +17,7 @@ MeshSeats LockstepSession::mesh_active() const noexcept {
         // A seat never leaves its own set; the exclusions below are reported to the others in every link report.
         if (peer != self_) {
             if (quit_seen_[peer]) continue;
+            if (lost_guest_ == peer) continue; // its own match is over: an ordinary departure
             if (agreement_ && agreement_->target == peer && !agreement_->pair_loss) continue;
             if (held_ && held_->target == peer) continue;
         }
@@ -34,27 +35,29 @@ core::Result<void> LockstepSession::queue_mesh_departure(const Received& receive
     if (!read(bytes, target, 4) || target >= seats_.size() || target == self_ || target == received.from) return core::Result<void>::success();
     // Settled votes are replay validation, not an early proposal for a future
     // mesh decision. Let receive_departure compare their exact retained vote.
-    if (agreed_departures_.contains(static_cast<PeerIndex>(target))) return core::Result<void>::success();
-    const bool ordered = mesh_early_senders_.contains(received.from);
+    if (departed_[target] || agreed_departures_.contains(static_cast<PeerIndex>(target))) return core::Result<void>::success();
+    const bool ordered = mesh_early_since_ms_.contains(received.from);
     const bool proposal = received.frame.front() == departure_proposal_kind && read(bytes, reason, 1)
         && reason == static_cast<std::uint64_t>(DepartureReason::pair_loss);
     // A survivor that already holds the confirmation can start the removal before ours arrives (different streams).
     // Its controls wait, in their arrival order, for the accepted decision; nothing else is held back.
     if (!ordered && (!proposal || mesh_->removal_confirmed(static_cast<PeerIndex>(target))))
         return core::Result<void>::success();
-    if (mesh_early_.size() >= departure_frame_limit(input_horizon(), seats_.size() - 1)
-        || received.frame.size() > max_batch_bytes - mesh_early_bytes_)
-        return refused<void>(session_errors::resource_limit, "queued pair-loss departure controls exceed budget");
-    if (mesh_early_.empty()) mesh_early_since_ms_ = last_now_.value_or(0);
-    mesh_early_bytes_ += received.frame.size();
+    if (!mesh_early_usage_[received.from].reserve(received.frame.size(),
+            departure_frame_limit(input_horizon(), seats_.size() - 1), max_batch_bytes))
+        return reject_frame(received.from, session_errors::resource_limit, "queued pair-loss departure controls exceed budget");
     mesh_early_.push_back(received);
-    mesh_early_senders_.insert(received.from);
+    mesh_early_since_ms_.try_emplace(received.from, last_now_.value_or(0));
     queued = true;
     return core::Result<void>::success();
 }
 
 core::Result<void> LockstepSession::send_mesh_control(PeerIndex peer, const Bytes& frame) {
-    if (!(mesh_ && mesh_->owns_closed_link(peer))) return transport_->send(peer, frame);
+    if (!(mesh_ && mesh_->owns_closed_link(peer))) {
+        auto sent = transport_->send(peer, frame);
+        // Only the host of two goes on without the frame: it departs that guest.
+        return !sent && keeps_campaign() && send_lost(peer) ? core::Result<void>::success() : sent;
+    }
     auto [entry, inserted] = mesh_replay_.try_emplace(peer, transport_->edge_identity(peer), next_seal_);
     static_cast<void>(inserted);
     auto& replay = entry->second;
@@ -128,10 +131,10 @@ core::Result<void> LockstepSession::service_mesh(std::uint64_t now_ms, bool rece
     if (!encode_departure_ && adapter_->completed_tick() == initial_tick_ && monitor_ && !monitor_->may_step())
         return core::Result<void>::success();
     if (!encode_departure_) return refused<void>(mesh_errors::options, "room mesh pair-loss agreement requires enabled departures");
-    mesh_->set_active(mesh_active());
+    mesh_->set_active(mesh_active(), pair().applies);
     MeshSeats owned{};
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
-        if (mesh_->owns_closed_link(peer)) owned = static_cast<MeshSeats>(owned | mesh_seat(peer));
+        if (mesh_->owns_closed_link(peer) || (keeps_campaign() && peer != self_)) owned = static_cast<MeshSeats>(owned | mesh_seat(peer));
     const auto ownership = [owned](PeerIndex peer) { return peer < max_match_seats && (owned & mesh_seat(peer)) != 0; };
     if (monitor_) if (auto configured = monitor_->on_link_repair(self_, ownership); !configured) return configured;
     // Resend only this sender's original sealed tail on a newly authenticated
@@ -175,9 +178,15 @@ core::Result<void> LockstepSession::service_mesh(std::uint64_t now_ms, bool rece
     while (auto result = mesh_->take_result()) {
         if (mesh_results_.size() >= 64) mesh_results_.erase(mesh_results_.begin());
         mesh_results_.push_back(*result);
-        if (result->kind == MeshIncidentResult::Kind::leave) return refused<void>(result->code, result->message);
+        if (result->kind == MeshIncidentResult::Kind::leave) {
+            // The two ends never agreed on the state of their pair (three short losses that only the guest saw). The host keeps the
+            // campaign whatever happened: the guest departs and can come back.
+            if (host_of_two() && holds_pair()) { lost_guest_ = pair().other; mesh_->abandon_pair(); continue; }
+            if (awaits_host()) connection_lost_peer_ = pair().other; // the guest of two keeps its choice
+            return refused<void>(result->code, result->message);
+        }
         if (result->kind == MeshIncidentResult::Kind::restored) {
-            mesh_early_.clear(); mesh_early_senders_.clear(); mesh_early_bytes_ = 0;
+            mesh_early_.clear(); mesh_early_since_ms_.clear(); mesh_early_usage_ = {};
             continue;
         }
         mesh_removed_ = result->removed;
@@ -186,13 +195,22 @@ core::Result<void> LockstepSession::service_mesh(std::uint64_t now_ms, bool rece
     }
     // Pair-loss controls that never meet an accepted decision (a forged proposal, or a decision that died with its decider)
     // expire with the incident's own deadlines instead of waiting forever.
-    if (mesh_removed_ == 0 && !mesh_early_.empty() && !mesh_->running()
-        && now_ms - mesh_early_since_ms_ > static_cast<std::uint64_t>((options_.mesh->repair_grace + std::chrono::seconds(25)).count()))
-        return refused<void>(departure_errors::agreement, "pair-loss departure controls arrived without an accepted decision");
+    if (mesh_removed_ == 0 && !mesh_early_.empty() && !mesh_->running()) {
+        const auto limit = static_cast<std::uint64_t>((options_.mesh->repair_grace + std::chrono::seconds(25)).count());
+        for (auto it = mesh_early_since_ms_.begin(); it != mesh_early_since_ms_.end();) {
+            if (now_ms - it->second <= limit) { ++it; continue; }
+            const auto sender = it->first;
+            if (auto rejected = reject_frame(sender, departure_errors::agreement,
+                "pair-loss departure controls arrived without an accepted decision"); !rejected) return rejected;
+            std::erase_if(mesh_early_, [&](const Received& frame) { return frame.from == sender; });
+            mesh_early_usage_[sender] = {};
+            it = mesh_early_since_ms_.erase(it);
+        }
+    }
     if (mesh_removed_ == 0) return core::Result<void>::success();
     if (!mesh_early_.empty()) {
         auto frames = std::move(mesh_early_);
-        mesh_early_.clear(); mesh_early_senders_.clear(); mesh_early_bytes_ = 0;
+        mesh_early_.clear(); mesh_early_since_ms_.clear(); mesh_early_usage_ = {};
         for (const auto& frame : frames)
             if (auto handled = receive_departure(frame); !handled) return handled;
     }

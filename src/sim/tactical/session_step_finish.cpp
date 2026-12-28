@@ -245,6 +245,7 @@ bool session_detail::Tick::hold_victory_test(const TswDeferredVictory& test) {
 
 void session_detail::Tick::run_victory_test(const TswDeferredVictory& test) {
     if (test.kind == TswDeferredKind::unit) victory_unit_test(test.owner, test.unit);
+    else if (test.kind == TswDeferredKind::obliteration) victory_obliteration_test(test.owner);
     else victory_leader_test(test.owner, test.unit, test.kind);
 }
 
@@ -303,6 +304,8 @@ void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
     case StoryCommand::fog:
         story.fog_off = command.flag; // the fog grids take the switch with this tick's fog service
         return;
+    case StoryCommand::change_owner:
+        return; // the command loop transfers the units
     }
 }
 
@@ -382,6 +385,15 @@ void session_detail::Tick::victory_leader_test(const PlayerId owner, const Entit
     pending_victory_event_ = Event{tick, EventKind::victory, *winner, 0, unit};
 }
 
+void session_detail::Tick::victory_obliteration_test(const PlayerId winner) {
+    // TSW-17: a story-triggered victory for the super weapon's owner. It has no predicate, so it always succeeds unless a
+    // result is already pending (WGS-30).
+    if (pending_outcome_) return;
+    pending_outcome_ = BattleOutcome{VictoryCondition::story_forced, winner, current_team(winner), tick, invalid_entity_id,
+        tick + obliteration_victory_frames};
+    pending_victory_event_ = Event{tick, EventKind::victory, winner, 0, invalid_entity_id};
+}
+
 void session_detail::Tick::victory_unit_test(const PlayerId owner, const EntityId unit) {
     if (pending_outcome_) return;
     const auto& rules = impl_->victory;
@@ -443,8 +455,10 @@ core::Result<void> session_detail::Tick::finalize() {
     if (auto result = finalize_defences(); !result) return result;
     std::vector<UnitState> positions;
     positions.reserve(survivors.size());
+    Impl::DisabledReveals disabled;
     for (const auto& unit : survivors) {
         positions.push_back(unit.state);
+        disabled.add(unit);
     }
 
     // Visibility phase: after every per-unit system, workers read one sensor field built
@@ -453,16 +467,13 @@ core::Result<void> session_detail::Tick::finalize() {
     // observer build filters them. Model visibility at 35 never enables a sensor.
     // WR-43: the disabled service never releases what the creation frame marked at the drop point,
     // so the fog grid keeps that circle (the arrivals map is ascending by ID).
-    std::vector<EntityId> disabled_revealers;
-    std::vector<Impl::HeldReveal> held_reveals;
-    for (const auto& [id, arrival] : arrivals) {
-        if (arrival.frame >= arrival_reveal_frame) continue;
-        disabled_revealers.push_back(id);
-        held_reveals.push_back({id, arrival.exit});
-    }
-    auto field = SensorField::build(impl_->setup.players, positions, impl_->sensors, disabled_revealers,
+    // TL-29: a script's switches join them.
+    disabled.close(arrivals);
+    const auto& disabled_revealers = disabled.ids;
+    const auto& held_reveals = disabled.held;
+    auto field = SensorField::build_for_tick(impl_->setup.players, positions, impl_->sensors, disabled_revealers,
         bonuses_->command_ledger ? bonuses_->command_ledger->reveal_multipliers : impl_->command_ledger.reveal_multipliers,
-        fighters_.value().squadrons.value());
+        fighters_.value().squadrons.value(), impl_->fog.has_value());
     if (!field) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
             "tick " + std::to_string(tick) + ": " + field.error().message));
@@ -561,6 +572,14 @@ core::Result<void> session_detail::Tick::finalize_departures() {
 
 core::Result<void> session_detail::Tick::finalize_defences() {
     auto& survivors = surviving_.value().survivors.value();
+    // WBR-05: a lock or a held upgrade that changed in this tick can switch a modifier without a unit coming or going. These
+    // rows are player entries only, so no unit's own bonuses change with them.
+    if ((radar_dirty_ || bonuses_->sources_changed.value()) && impl_->switches_modifiers()) {
+        auto ledger = impl_->update_command_ledger(survivors, impl_->next_id, executor, &staging_->ledgers.value(), {},
+            &named_ability_locks_);
+        if (!ledger) return core::Result<void>::failure(ledger.error());
+        bonuses_->command_ledger = std::move(ledger).value();
+    }
     if (radar_dirty_) {
         auto radar = impl_->publish_named_abilities(survivors, named_ability_locks_,
             radar_roster_ ? *radar_roster_ : impl_->radar_roster, executor);
@@ -646,7 +665,12 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
     // A transactional view of the session's shared rows: pointer metadata only, never grids.
     // Keeping the old rows until visibility succeeds also preserves failed-tick atomicity.
     auto& fog = finalized_.value().fog.emplace();
-    if (impl_->fog) fog.emplace(*impl_->fog);
+    if (impl_->fog && impl_->fog_spare) {
+        // The grids of the tick before: assigning takes over the rows replaced since.
+        fog = std::move(impl_->fog_spare);
+        impl_->fog_spare.reset();
+        *fog = *impl_->fog;
+    } else if (impl_->fog) fog.emplace(*impl_->fog);
     if (fog) {
         fog->set_switched_off(story_world_.fog_off); // WST-42: the grids keep marking underneath
         for (const auto& change : pending_reveals_) {
@@ -778,6 +802,24 @@ core::Result<void> session_detail::Tick::finalize_visibility(const std::vector<U
             }
             instance.visible_to = mask;
         }
+    }
+    // TL-22: a departing unit's first flight frame plays its jump sound where it stood before that frame's step. The
+    // flight keeps the unit's facing, so that point is one step back from where the step took it.
+    for (const auto& [id, departure] : staging_.value().departures) {
+        if (departure.frames_left + 1U != departure_frames) continue;
+        const auto found = std::lower_bound(positions.begin(), positions.end(), id,
+            [](const UnitState& unit, const EntityId value) { return unit.entity_id < value; });
+        if (found == positions.end() || found->entity_id != id) continue;
+        const auto stepped = impl_->departure_step(*found);
+        if (!stepped) return core::Result<void>::failure(stepped.error());
+        auto start = found->position;
+        math::Fixed dx, dy;
+        if (!math::try_subtract(stepped.value().x, found->position.x, dx) || !math::try_subtract(stepped.value().y, found->position.y, dy)
+            || !math::try_subtract(start.x, dx, start.x) || !math::try_subtract(start.y, dy, start.y))
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure, "departure start is out of range"));
+        const auto& instance = instances[static_cast<std::size_t>(found - positions.begin())];
+        pending_economy_cues_.push_back({found->owner, found->type_id, tick, BattleEconomyCue::Kind::departure_jump, start,
+            instance.visible_to});
     }
 
     return core::Result<void>::success();
@@ -921,6 +963,8 @@ core::Result<void> session_detail::Tick::commit() {
     impl_->tracking_anchor = anchors;
     impl_->squadrons = std::move(squadrons);
     impl_->free_garrisons = std::move(fighters_.value().free_garrisons.value());
+    if (tick % 128 == 0) impl_->sweep_launch_carriers();
+    impl_->launch_carriers.insert(fighters_->launched.begin(), fighters_->launched.end());
     impl_->tick_work = tick_work;
     {
         core::tick_profile::Scope journals_scope("serial.tactical.commit.journals");
@@ -930,8 +974,9 @@ core::Result<void> session_detail::Tick::commit() {
         respawns.commit();
     }
     impl_->spins = std::move(spins);
-    impl_->collection = std::move(collection);
-    impl_->projectile_collection = std::move(targets_.value().projectile_collection.value());
+    impl_->collection_spare = std::exchange(impl_->collection, std::move(collection));
+    impl_->projectile_collection_spare = std::exchange(
+        impl_->projectile_collection, std::move(targets_.value().projectile_collection.value()));
     impl_->next_id = next_id;
     impl_->manual_clocks = std::move(manual_clocks_);
     impl_->special_weapons = std::move(special_weapons_);
@@ -953,10 +998,12 @@ core::Result<void> session_detail::Tick::commit() {
     }
     impl_->arrivals = std::move(arrivals);
     impl_->departures = std::move(staging_->departures);
+    impl_->sensor_jams = std::move(staging_->sensor_jams);
     if (staging_->pending_creations) impl_->pending_creations = std::move(*staging_->pending_creations);
     impl_->shares = std::move(shares);
     impl_->earners = std::move(earners);
-    impl_->fog = std::move(fog);
+    std::swap(impl_->fog, fog);
+    impl_->fog_spare = std::move(fog);
     if (finalized_->fog_multipliers) { impl_->last_fog_multipliers=*finalized_->fog_multipliers; impl_->fog_modifiers_dirty=false; }
     impl_->projectiles = std::move(projectiles);
     impl_->pending_blast_damage = std::move(pending_blast_damage);
@@ -986,6 +1033,8 @@ core::Result<void> session_detail::Tick::commit() {
         impl_->executed.push_back(std::move(iterator->second));
     }
     impl_->pending.erase(impl_->pending.begin(), due_end);
+    if (commands_->searched_layers && impl_->searched_tick(tick) == nullptr)
+        impl_->searched_ticks.push_back({tick, *commands_->searched_layers});
     if (impl_->paused_frame_tick_open) {
         // #10201: the call-ins that ran in this tick's paused frame were recorded ahead of the tick's own commands; the record
         // keeps strict (tick, player, sequence) order. The debug tally re-reads the whole record.
@@ -1017,7 +1066,7 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
     auto& diagnostics = commands_.value().diagnostics.value();
     // RFL-09: command diagnostics are initialized after projectile preparation.
     // Reduce only noncanonical staged messages here, in stable projectile order.
-    for (auto& flight : flights_->flights.value()) {
+    if (flights_->path_diagnostics) for (auto& flight : flights_->flights.value()) {
         if (flight->path_diagnostic) diagnostics.push_back(std::move(*flight->path_diagnostic));
     }
     const auto& capture_index_bodies = systems_.value().capture_index_bodies.value();
@@ -1040,14 +1089,16 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
     }
     std::string hash;
     StateHash state_hash;
+    std::shared_ptr<const std::vector<std::uint8_t>> state_bytes;
     if (impl_->hash_policy == StateHashPolicy::always) {
-        auto bytes = impl_->canonical_bytes(executor);
+        auto bytes = std::make_shared<const std::vector<std::uint8_t>>(impl_->canonical_bytes(executor));
+        if (impl_->state_bytes_kept) state_bytes = bytes;
         // A threaded hasher measures submission/backpressure here; its digest stays off-thread.
         core::tick_profile::Scope hash_profile_scope("serial.tactical.finish.hash");
         if (impl_->hasher) {
             state_hash = impl_->hasher->hash(std::move(bytes));
         } else {
-            hash = sim::sha256_hex(bytes);
+            hash = sim::sha256_hex(*bytes);
             state_hash = StateHash(hash);
         }
     }
@@ -1069,7 +1120,7 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         std::move(instances), std::move(events), std::move(combat_events), impl_->projectiles, impl_->outcome,
         std::move(spinning), std::move(squadron_targets), impl_->squadrons,
         impl_->economy_views(impl_->ledgers, impl_->shares), impl_->pad_views(), impl_->quits, impl_->losses, impl_->productions,
-        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views());
+        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views(), impl_->land_beam_views());
     snapshot_scope.reset();
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     if (impl_->setup.first_free_entity_id) {
@@ -1111,6 +1162,7 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         std::move(deaths),
         std::move(object_turn_outcomes_),
         std::move(damage_changes_),
+        std::move(state_bytes),
     });
 }
 

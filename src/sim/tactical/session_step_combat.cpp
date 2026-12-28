@@ -289,9 +289,12 @@ core::Result<void> session_detail::Tick::ion_team() {
         if (team->active) {
             // AB-64, AB-65: it ends once no craft still has its shot due, or its target is gone.
             const bool due = std::any_of(craft.begin(), craft.end(), [](const AbilitySlot* slot) { return slot->active; });
-            if (!due || (container->nebula && container->nebula->present)
+            const bool in_nebula = container->nebula && container->nebula->present;
+            if (!due || in_nebula
                 || !impl_->ion_target_valid(container->state.owner, live_unit(moving, team->target))) {
-                impl_->finish_ion_shot(*team, craft, container->state.type_id, tick);
+                impl_->finish_ion_shot(*team, craft, container->state.type_id, tick,
+                    !due ? AbilityEndCause::spent : in_nebula ? AbilityEndCause::nebula : AbilityEndCause::target_lost);
+                manual_feedback_.push_back(ion_finished_event(container->state, tick));
             } else if (mind->second.target != team->target) {
                 // AB-63: while it is on, the squadron keeps attacking the target.
                 lock_ion_shot(*container, *team, squadron, minds.at(mind->first), team->target, team->target_hardpoint);
@@ -332,14 +335,16 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
     flights_.emplace();
     flights_.value().damage_rules.emplace(durability.damage ? &*durability.damage : nullptr);
     const auto& flying = impl_->projectiles;
-    auto& flights = flights_.value().flights.emplace(flying.size());
+    auto& flights = flights_.value().flights.emplace(std::move(impl_->flight_buffer));
+    flights.resize(flying.size()); // the kept entries hold the last step's flights until the phase overwrites each one
+    // Only an ability's spawned object has recipients.
+    const auto spawn_slots = impl_->ability_spawns.empty() ? std::size_t{0} : flying.size();
     auto& weaken_recipients = flights_->weaken_recipients;
-    weaken_recipients.resize(flying.size());
+    weaken_recipients.resize(spawn_slots);
     auto& heal_recipients = flights_->heal_recipients;
-    heal_recipients.resize(flying.size());
+    heal_recipients.resize(spawn_slots);
     auto& invulnerability_recipients = flights_->invulnerability_recipients;
-    invulnerability_recipients.resize(flying.size());
-    std::vector<std::optional<core::Diagnostic>> flight_errors(flying.size());
+    invulnerability_recipients.resize(spawn_slots);
     auto& projectile_candidates = flights_.value().projectile_candidates.emplace(0);
     auto& projectile_exact_tests = flights_.value().projectile_exact_tests.emplace(0);
     bool detonations_due = false;
@@ -349,6 +354,19 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
             auto& scratch = impl_->projectile_scratch[partition]; // #636: only this partition's
             scratch.candidate_count = 0;
             scratch.exact_count = 0;
+            scratch.detonation_due = scratch.path_diagnostic = false;
+            scratch.error.reset();
+            // The step fails with the first failed flight's last message.
+            const auto fail = [&](const std::size_t index, core::Diagnostic error) {
+                if (!scratch.error || scratch.error->first == index) scratch.error.emplace(index, std::move(error));
+            };
+            const auto settle = [&](const std::size_t index, detail::ProjectileStep&& step) {
+                scratch.detonation_due = scratch.detonation_due || ((step.hit || step.expired)
+                    && (step.projectile.blast.enabled()
+                        || (step.projectile.combat_mod.enabled && step.projectile.blast.radius.raw() > 0)));
+                scratch.path_diagnostic = scratch.path_diagnostic || step.path_diagnostic.has_value();
+                flights[index] = std::move(step);
+            };
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto spawn = std::lower_bound(impl_->ability_spawns.begin(), impl_->ability_spawns.end(), flying[index].id,
                     [](const auto& entry, const std::uint64_t id) { return entry.id < id; });
@@ -363,10 +381,28 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                         projectile.explosion_requested = projectile.explosion_requested
                             || (spawn->due != 0 && tick >= spawn->due);
                         const auto flown = detail::step_projectile(view, projectile, scratch);
-                        if (!flown) { flight_errors[index] = flown.error(); continue; }
+                        if (!flown) { fail(index, flown.error()); continue; }
                         step = flown.value();
                     }
-                    flights[index] = step;
+                    if (thrown_bomb_kind(spawn->kind)) {
+                        // WLAB-41/66, WPJ-44: the fuse runs from the throw, in flight too. A remote bomb has none until its order.
+                        const bool due = spawn->due != 0 && tick >= spawn->due;
+                        auto carried = flying[index].locked ? detail::hold_stuck_projectile(view, flying[index])
+                            : detail::step_projectile(view, flying[index], scratch);
+                        if (carried && !flying[index].locked && impl_->land)
+                            carried = land_projectile_contact(impl_->land->occupancy.terrain(), std::move(carried).value(),
+                                &impl_->land->projectile_crossings[partition]);
+                        if (carried && !flying[index].locked) carried = detail::stick_projectile(view, std::move(carried).value());
+                        if (!carried) { fail(index, carried.error()); continue; }
+                        step = std::move(carried).value();
+                        if (due) {
+                            step.expired = true;
+                            step.expiry_reason = ProjectileExpiryReason::explicit_request;
+                            step.projectile.explosion_requested = true;
+                        }
+                    }
+                    const bool expired = step.expired;
+                    settle(index, std::move(step));
                     const auto* profile = impl_->spawn_profile(spawn->type);
                     // Recipients in a sphere against the transformed model box (U-10 boundary default). Weaken takes every other
                     // player's collidable objects; #10843 heal and invulnerability take the owner's and its allies'.
@@ -390,9 +426,9 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                                 bool valid = true;
                                 for (std::size_t axis = 0; axis < 3; ++axis) for (std::size_t row = 0; row < 3; ++row) {
                                     auto term = math::multiply(matrix[row][axis], coordinates[row]);
-                                    if (!term) { flight_errors[index] = term.error(); valid = false; continue; }
+                                    if (!term) { fail(index, term.error()); valid = false; continue; }
                                     auto sum = math::add(local[axis], term.value());
-                                    if (!sum) { flight_errors[index] = sum.error(); valid = false; continue; }
+                                    if (!sum) { fail(index, sum.error()); valid = false; continue; }
                                     local[axis] = sum.value();
                                 }
                                 if (!valid) continue;
@@ -404,11 +440,11 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                             }
                         }
                     };
-                    if (step.expired && profile && profile->weaken.on_detonation)
+                    if (expired && profile && profile->weaken.on_detonation)
                         collect(profile->weaken.radius, profile->weaken.categories, false, weaken_recipients[index]);
-                    if (step.expired && profile && profile->heal.on_detonation && profile->heal.radius.raw() > 0)
+                    if (expired && profile && profile->heal.on_detonation && profile->heal.radius.raw() > 0)
                         collect(profile->heal.radius, profile->heal.categories, true, heal_recipients[index]);
-                    if (step.expired && profile && profile->invulnerability.on_detonation && profile->invulnerability.radius.raw() > 0
+                    if (expired && profile && profile->invulnerability.on_detonation && profile->invulnerability.radius.raw() > 0
                         && profile->invulnerability.max_targets > 1)
                         collect(profile->invulnerability.radius, profile->invulnerability.categories, true,
                             invulnerability_recipients[index]);
@@ -419,26 +455,22 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                     stepped = land_projectile_contact(impl_->land->occupancy.terrain(), std::move(stepped).value(),
                         &impl_->land->projectile_crossings[partition]);
                 if (!stepped) {
-                    flight_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure, "tick "
+                    fail(index, detail::diagnostic(diagnostic_codes::worker_failure, "tick "
                         + std::to_string(tick) + " projectile " + std::to_string(flying[index].id) + ": "
-                        + stepped.error().message);
+                        + stepped.error().message));
                     continue;
                 }
-                flights[index] = std::move(stepped).value();
+                settle(index, std::move(stepped).value());
             }
         });
         if (!flown) {
             return core::Result<void>::failure(flown.error());
         }
-        for (std::size_t index = 0; index < flight_errors.size(); ++index) {
-            if (flight_errors[index]) {
-                return core::Result<void>::failure(std::move(*flight_errors[index]));
-            }
-            detonations_due = detonations_due || ((flights[index]->hit || flights[index]->expired)
-                && (flights[index]->projectile.blast.enabled()
-                    || (flights[index]->projectile.combat_mod.enabled && flights[index]->projectile.blast.radius.raw() > 0)));
-        }
-        for (const auto& scratch : impl_->projectile_scratch) {
+        // The partitions are ascending ranges, so the first one that failed holds the first failed flight.
+        for (auto& scratch : impl_->projectile_scratch) {
+            if (scratch.error) return core::Result<void>::failure(std::move(scratch.error->second));
+            detonations_due = detonations_due || scratch.detonation_due;
+            flights_->path_diagnostics = flights_->path_diagnostics || scratch.path_diagnostic;
             projectile_candidates += scratch.candidate_count;
             projectile_exact_tests += scratch.exact_count;
         }
@@ -857,6 +889,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
         + (unit.arrival_vulnerable_until ? impl_->economy.vulnerability.raw() : 0)
         + impl_->concentrate_defense(unit, staged, staging_->ledgers.value()).raw());
     hit.take_damage_multiplier = unit.take_damage_mode;
+    hit.ability_armor = unit.ability_armor;
     hit.target_script_invulnerable = unit.script_invulnerable;
     hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
     const auto hull = unit.durability->hull, shields = unit.durability->shields;
@@ -877,6 +910,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
         EventKind::hardpoint_destroyed, unit.state, *taken.value().damage.destroyed_hardpoint));
     if (taken.value().damage.unit_destroyed) {
         events.push_back(destruction_event(tick, EventKind::unit_destroyed, unit.state, 0, killer));
+        events.back().damage_kind = hit.damage_kind;
         killed.push_back(unit.state); impl_->adjust_owned(unit.state, false); staged.erase(recipient);
     }
     return core::Result<void>::success();
@@ -906,6 +940,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     auto hit = detail::area_hit(projectile, recipient, modifier, factor);
     if (!hit) return core::Result<void>::failure(hit.error());
     hit.value().take_damage_multiplier = target->second.take_damage_mode;
+    hit.value().ability_armor = target->second.ability_armor;
     hit.value().target_script_invulnerable = target->second.script_invulnerable;
     hit.value().target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
     // WHE-51: modes are current at delivery; a removed shooter contributes identity. WTA-46: the
@@ -1110,12 +1145,13 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
         UnitStage& staged, const UnitStage::iterator& target, const Projectile& projectile,
         std::optional<detail::ProjectileStep>& flight, std::vector<Projectile>& launched,
         std::vector<CombatEvent>& combat_events, std::uint32_t& hardpoint, auto& deliver_blast,
-        std::size_t& flight_index) {
+        std::size_t& flight_index, const Hit& hit) {
     if (source != staged.end() && !impl_->abilities.profiles.empty()) {
         const auto handlers = impl_->redirect_blaster_handlers(target->second, source->second, staging_->ledgers.value(),
             named_ability_locks_);
         bool deflected = false;
         std::uint32_t outcome = hit_outcome_redirected;
+        bool absorbed_full = false;
         CombatRandom absorb_random(impl_->setup.seed, tick, projectile.id, absorb_blaster_slot);
         CombatRandom random(impl_->setup.seed, tick, projectile.id, redirect_blaster_slot);
         CombatRandom direction_random(impl_->setup.seed, tick, projectile.id, redirect_blaster_direction_slot);
@@ -1144,9 +1180,12 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
             if (handler->kind == SpecialAbilityKind::absorb_blaster) {
                 // WABS-03: missiles and grenades are refused before the draw.
                 if (!shot->absorbable) continue;
-                // WAR-126: the handlers run only for positive damage to a living unit that can take it.
+                // WABS-01, WAR-126: the handlers run after the cause and take multipliers, and only for positive damage
+                // to a living unit that can take it.
+                const auto amount = scale_hit_amount(scale_hit_amount(hit.amount, hit.take_damage_multiplier),
+                    hit.cause_damage_multiplier);
                 if (!target->second.durability || target->second.durability->hull.raw() <= 0
-                    || target->second.script_invulnerable || detail::primary_damage(projectile).raw() <= 0) continue;
+                    || target->second.script_invulnerable || amount.raw() <= 0) continue;
                 if (const auto* own = impl_->health_profile(target->second); !own || own->scenario_invulnerable) continue;
                 // WABS-04: a uniform Q24 draw in [0, 1) strictly below the chance.
                 const auto draw = absorb_random.uniform(0, static_cast<std::uint32_t>(math::Fixed::scale - 1));
@@ -1164,6 +1203,8 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
                 if (healed > unit.durability->hull) {
                     unit.durability->hull = healed;
                     outcome |= hit_outcome_absorbed;
+                } else {
+                    absorbed_full = true;
                 }
                 deflected = true;
                 break;
@@ -1207,6 +1248,7 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
             combat_events.push_back(CombatEvent{tick, CombatEventKind::projectile_hit, projectile.shooter,
                 projectile.weapon, *flight->hit, hardpoint == hull_target ? no_hardpoint : hardpoint,
                 flight->from, flight->contact, outcome, projectile.target});
+            combat_events.back().absorbed_full = absorbed_full;
             auto delivered = deliver_blast(flight_index);
             if (!delivered) return core::Result<bool>::failure(delivered.error());
             return core::Result<bool>::success(true);
@@ -1331,7 +1373,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     }
     if (!flight->hit) {
         if (!flight->expired) {
-            projectiles.push_back(flight->projectile);
+            projectiles.push_back(std::move(flight->projectile)); // nothing reads a flight that goes on after this
         }
         if (flight->expired) {
             const auto& projectile = flight->projectile;
@@ -1429,6 +1471,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
                 const auto& ability = abilities.abilities[*ability_slot(abilities, AbilityKind::lucky_shot)];
                 primary_amount = scale_hit_amount(primary_amount, ability.modifiers.cause_damage);
                 lock->active = false;
+                lock->ended = {AbilityEndCause::spent, tick};
                 lock->lucky_spent = true;
                 if (lock->target_hardpoint == no_hardpoint && hardpoint == hull_target) {
                     const auto* victim = targets_->world->value().find(target->first);
@@ -1442,12 +1485,13 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
         projectile.hitpoint_damage, hardpoint, projectile.allow_diminishing_firepower,
         projectile.internal_damage_misc, modifier, projectile.energy_damage};
     hit.take_damage_multiplier = target->second.take_damage_mode;
+    hit.ability_armor = target->second.ability_armor;
     hit.target_script_invulnerable = target->second.script_invulnerable;
     hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
     hit.cause_damage_multiplier = caused.value();
     // WRB-06..WRB-10: after the combat damage modifier and before shields and hull, a Redirect_Blaster handler
     // of the target may deflect the shot: no direct damage, and a fresh projectile of the target's owner.
-    auto deflected = redirect_projectile_impact(source, staged, target, projectile, flight, launched, combat_events, hardpoint, deliver_blast, flight_index);
+    auto deflected = redirect_projectile_impact(source, staged, target, projectile, flight, launched, combat_events, hardpoint, deliver_blast, flight_index, hit);
     if (!deflected) return core::Result<void>::failure(deflected.error());
     if (deflected.value()) return core::Result<void>::success();
     auto redirected = redirect_damage(*flight->hit, hit, [&](const EntityId id, Hit share) {
@@ -1547,7 +1591,8 @@ core::Result<void> session_detail::CombatPhases::impacts() {
         return context_.deliver_blast_impact(index, blasts, blasts_without_source, staged, flights, deliver_area, queue_damage);
     };
     auto& projectiles = context_.impacts_.value().projectiles.emplace();
-    projectiles.reserve(flights.size() + launched.size());
+    // This step's own shots join the list later, so leave room for them: a list that is full there is moved again.
+    if (!flights.empty() || !launched.empty()) projectiles.reserve(flights.size() + launched.size() + 64);
     for (std::size_t flight_index = 0; flight_index < flights.size(); ++flight_index) {
         if (auto result = context_.commit_projectile_flight(flight_index, flights, staged, projectiles, combat_events, deliver_blast, arrivals, craft_defense, damage_rules, launched, deliver_redirected, queue_damage, events, killed); !result) return result;
     }
@@ -1576,6 +1621,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
             + (unit.arrival_vulnerable_until ? impl_->economy.vulnerability.raw() : 0)
             + impl_->concentrate_defense(unit, staged, staging_->ledgers.value()).raw());
         hit.take_damage_multiplier = unit.take_damage_mode;
+        hit.ability_armor = unit.ability_armor;
         hit.target_script_invulnerable = unit.script_invulnerable;
         hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
         const auto hull = unit.durability->hull, shields = unit.durability->shields;
@@ -1654,7 +1700,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
                 && (target == staged.end() || !target->second.durability || target->second.durability->hull.raw() <= 0))
                 impl_->detach_laser(source->second, *laser, special, tick);
             else
-                impl_->release_beam(source->second, beam_kind, tick);
+                impl_->release_beam(source->second, beam_kind, tick, AbilityEndCause::target_lost);
             continue;
         }
         if (!service.due || !damage_rules || !target->second.durability || damage_blocked()) continue;
@@ -1677,6 +1723,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         if (!caused) return core::Result<void>::failure(caused.error());
         hit.cause_damage_multiplier = caused.value();
         hit.take_damage_multiplier = target->second.take_damage_mode;
+        hit.ability_armor = target->second.ability_armor;
         hit.target_script_invulnerable = target->second.script_invulnerable;
         hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
         auto redirected = redirect_damage(service.target, hit, [&](const EntityId id, Hit share) {
@@ -1708,7 +1755,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
             if (beam_kind == AbilityKind::super_laser && special.laser_fired && nested->laser_continuation_frames > 0)
                 impl_->detach_laser(source->second, *nested, special, tick);
             else
-                impl_->release_beam(source->second, beam_kind, tick);
+                impl_->release_beam(source->second, beam_kind, tick, AbilityEndCause::target_lost);
         }
     }
     }
@@ -1758,7 +1805,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
     if (std::any_of(impl_->abilities.profiles.begin(), impl_->abilities.profiles.end(), [](const auto& profile) {
         return ability_slot(profile, AbilityKind::leech_shields).has_value();
     })) {
-        struct LeechService { EntityId source{}, target{}; bool release{}, due{}; };
+        struct LeechService { EntityId source{}, target{}; bool ready{}, release{}, due{}; };
         std::vector<const LiveUnit*> inputs;
         for (const auto& entry : staged) inputs.push_back(&entry.second);
         std::vector<LeechService> services(inputs.size());
@@ -1774,15 +1821,16 @@ core::Result<void> session_detail::Tick::late_impacts() {
                 if (!state.active) continue;
                 const auto& special = source.abilities->special.slots[static_cast<std::size_t>(nested - profile.special.data())];
                 const auto target = staged.find(state.target);
-                services[i] = {source.state.entity_id, state.target,
-                    !ability_ready(profile.abilities[slot], state, impl_->ability_gate(source, tick), tick)
+                const bool ready = ability_ready(profile.abilities[slot], state, impl_->ability_gate(source, tick), tick);
+                services[i] = {source.state.entity_id, state.target, ready,
+                    !ready
                         || target == staged.end() || !impl_->beam_target_valid(source, target->second, *nested, false)
                         || !impl_->beam_in_range(source, target->second, *nested), tick >= special.next_service_frame};
             }
         });
         if (!prepared) return prepared;
-        const auto release_leech = [&](LiveUnit& source) -> core::Result<void> {
-            impl_->release_beam(source, AbilityKind::leech_shields, tick);
+        const auto release_leech = [&](LiveUnit& source, const AbilityEndCause cause) -> core::Result<void> {
+            impl_->release_beam(source, AbilityKind::leech_shields, tick, cause);
             if (!impl_->impact_bonus_containers_ready) {
                 for (const auto& account : staging_->ledgers.value()) for (const auto& held : account.completed)
                     if (const auto found = staged.find(held.station); found != staged.end())
@@ -1799,7 +1847,8 @@ core::Result<void> session_detail::Tick::late_impacts() {
             const auto target = staged.find(service.target);
             const auto* nested = impl_->beam_profile(source, AbilityKind::leech_shields);
             if (service.release || target == staged.end() || !impl_->beam_target_valid(source, target->second, *nested, false)) {
-                if (auto released = release_leech(source); !released) return released;
+                const auto cause = service.ready ? AbilityEndCause::target_lost : AbilityEndCause::unavailable;
+                if (auto released = release_leech(source, cause); !released) return released;
                 continue;
             }
             if (!service.due || !damage_rules) continue;
@@ -1809,7 +1858,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
             const auto& profile = *impl_->abilities.find(source.state.type_id);
             source.abilities->special.slots[static_cast<std::size_t>(nested - profile.special.data())].next_service_frame = tick + 1;
             if (state.shields.raw() <= 0) {
-                if (auto released = release_leech(source); !released) return released;
+                if (auto released = release_leech(source, AbilityEndCause::target_lost); !released) return released;
             }
         }
     }
@@ -1981,6 +2030,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
         Hit hit{amount, damage_type, false, true, true, hardpoint, false, true, {}};
         hit.ability_damage = true;
         hit.take_damage_multiplier = target->second.take_damage_mode;
+        hit.ability_armor = target->second.ability_armor;
         hit.target_script_invulnerable = target->second.script_invulnerable;
         hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
         const auto hull_before = target->second.durability->hull;

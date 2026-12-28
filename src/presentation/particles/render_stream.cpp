@@ -257,6 +257,12 @@ bool render_detail::guarantees_geometry(const EmitterRenderPlan& plan, const Par
         && bounded(particle.position, safe) && std::abs(particle.size) <= safe;
 }
 
+CameraUse render_detail::camera_use(const EmitterRenderPlan& plan, const bool rows) noexcept {
+    if (plan.family == RenderFamily::kites || plan.kite_geometry) return {true, true};
+    const bool xy = plan.family == RenderFamily::xy_aligned || plan.world_plane;
+    return {plan.sort_particles && plan.depth_test, !rows && !xy};
+}
+
 // Rows = false: quads (build_stream). Rows = true: one InstanceRow per particle (build_rows), same order and skips.
 template<bool Rows, class ParticleAt>
 void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle_count,
@@ -345,7 +351,8 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 // reference speed (the debug build never updates it), not the sampled emitter speed.
                 const float reference = plan.inherit_emitter_motion
                     ? kInheritedKiteReferenceSpeed : plan.kite_speed_limit;
-                if (!std::isfinite(reference) || reference < 0.0F) continue;
+                // MD-10: upward (negative) gravity may leave the reference below zero; the speed is then the limit.
+                if (!std::isfinite(reference)) continue;
                 const float limit = std::max(reference, speed);
                 const float stretch = limit == 0.0F ? 1.0F : 1.0F + plan.tail_size * speed / limit;
                 const Vec3 backward = camera.right * (-x / axis_speed) + camera.up * (-y / axis_speed);
@@ -395,7 +402,8 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 across = normalized(across_raw);
             }
             if (length(along) == 0.0F || length(across) == 0.0F) {
-                // No defined direction of travel: face the camera instead.
+                // No defined direction of travel: face the camera instead. PS-54's world XY corners are not needed here: only
+                // V1 data sets world_oriented, and its kites are drawn above.
                 across = camera.right;
                 axis_y = camera.up;
             }

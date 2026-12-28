@@ -199,7 +199,7 @@ bool is_ico(const Bytes bytes) { return bytes.size() >= 6 && le16(bytes, 0) == 0
 bool read_ico(const Bytes bytes, Icon& out) {
     const std::size_t count = le16(bytes, 4);
     const std::size_t table_end = 6U + count * 16U;
-    if (count == 0 || table_end > bytes.size()) return false;
+    if (count == 0 || count > max_ico_entries || table_end > bytes.size()) return false;
     bool sound = true;
     bool wide_enough = false;
     std::uint64_t best_score = 0;

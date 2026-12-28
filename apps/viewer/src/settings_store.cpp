@@ -19,6 +19,9 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <mutex>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -26,6 +29,48 @@
 
 namespace eawr::presentation::godot_backend {
 namespace ui = presentation::ui;
+
+namespace {
+ui::FramePacingOverride diagnostic_pacing;
+} // namespace
+
+void set_diagnostic_pacing(const ui::FramePacingOverride& pacing) noexcept { diagnostic_pacing = pacing; }
+
+namespace {
+struct TextureDetail final {
+    std::mutex mutex; // a load may apply it on its worker
+    bool pinned{true};
+    std::array<int, 4> mip_levels{}; // none left out until a mounted table is read
+};
+TextureDetail& texture_detail() {
+    static TextureDetail value;
+    return value;
+}
+
+// The new floor when it changed.
+std::optional<std::uint32_t> set_texture_floor(const ui::VideoSettings& video, const std::array<int, 4>& mip_levels) {
+    const auto drop = static_cast<std::uint32_t>(std::clamp(ui::texture_mip_floor(video, mip_levels), 0, 4));
+    if (GodotRenderer::gpu_memory().budget.minimum_drop == drop) return std::nullopt;
+    GodotRenderer::set_texture_mip_drop(drop);
+    return drop;
+}
+} // namespace
+
+void unpin_texture_detail() {
+    TextureDetail& detail = texture_detail();
+    const std::lock_guard lock(detail.mutex);
+    detail.pinned = false;
+}
+
+void apply_texture_detail(const std::array<int, 4>& mip_levels) {
+    const auto* settings = ActiveSettings::get();
+    TextureDetail& detail = texture_detail();
+    const std::lock_guard lock(detail.mutex);
+    if (settings == nullptr || detail.pinned) return;
+    detail.mip_levels = mip_levels;
+    if (const auto drop = set_texture_floor(settings->video, mip_levels))
+        godot::UtilityFunctions::print("EAWR texture detail: ", static_cast<std::int64_t>(*drop), " top mip levels left out");
+}
 
 // In the engine's ordinary full screen macOS slides the Dock and the menu bar in at the screen edges, where the player scrolls the
 // map. Its exclusive mode keeps the menu bar away and gives it back afterwards; cover_dock does the rest.
@@ -342,11 +387,11 @@ void apply_startup_video(const ui::SettingsLoad& loaded, const SettingsStore& st
 
 void apply_video(const ui::VideoSettings& video, const ApplyTargets& targets, ApplyReport& report) {
     if (targets.texture_detail) {
-        const auto drop = static_cast<std::uint32_t>(std::clamp(video.texture_mip_drop, 0, 4));
-        if (GodotRenderer::gpu_memory().budget.minimum_drop != drop) {
-            GodotRenderer::set_texture_mip_drop(drop);
-            report.applied.emplace_back("texture mip drop: " + std::to_string(video.texture_mip_drop));
-        }
+        TextureDetail& detail = texture_detail();
+        const std::lock_guard lock(detail.mutex);
+        const auto drop = detail.pinned ? std::nullopt : set_texture_floor(video, detail.mip_levels);
+        if (drop)
+            report.applied.emplace_back("texture mip drop: " + std::to_string(*drop));
     }
     godot::DisplayServer* display = godot::DisplayServer::get_singleton();
     if (display == nullptr) {
@@ -355,11 +400,12 @@ void apply_video(const ui::VideoSettings& video, const ApplyTargets& targets, Ap
     }
     if (targets.vsync) {
         // ST-V5: request FIFO directly; repeating an unsupported mode can recreate the swapchain.
-        const auto desired = video.vsync ? godot::DisplayServer::VSYNC_ENABLED : godot::DisplayServer::VSYNC_DISABLED;
+        const bool vsync = ui::effective_vsync(video, diagnostic_pacing);
+        const auto desired = vsync ? godot::DisplayServer::VSYNC_ENABLED : godot::DisplayServer::VSYNC_DISABLED;
         if (display->window_get_vsync_mode() != desired) {
             display->window_set_vsync_mode(desired);
             ++display_applies.vsync;
-            report.applied.emplace_back(std::string("vsync: ") + (video.vsync ? "on" : "off"));
+            report.applied.emplace_back(std::string("vsync: ") + (vsync ? "on" : "off"));
         }
     } else {
         report.skipped.emplace_back("vsync: not applied in this run");
@@ -415,9 +461,8 @@ void update_frame_pacing(const ui::VideoSettings& video, const bool menu) {
     auto effective = video;
     if (const auto& launch = viewer_profile_options().launch; launch && launch->frame_rate_limit)
         effective.frame_rate_limit = *launch->frame_rate_limit;
-    const double refresh = ui::frame_rate_uses_refresh(effective)
-        ? display->screen_get_refresh_rate(display->window_get_current_screen()) : -1.0;
-    const int cap = ui::frame_rate_cap(effective, refresh, menu, focused);
+    const int cap = ui::resolved_frame_rate_cap(effective, diagnostic_pacing,
+        [&] { return static_cast<double>(display->screen_get_refresh_rate(display->window_get_current_screen())); }, menu, focused);
     if (engine->get_max_fps() != cap) engine->set_max_fps(cap);
 }
 

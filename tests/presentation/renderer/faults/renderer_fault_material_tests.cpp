@@ -2,7 +2,10 @@
 
 // ---- scenarios ------------------------------------------------------------
 
-// Control: every fixed adapter source, default and shadow-receiving, uploads
+// A see-through effect is drawn after the shadows and has no shadow-receiving form (FOW-04).
+static bool receives(const Legacy& row) { return row.slot != Slot::fixed_mesh_alpha; }
+
+// Control: every fixed adapter source, default and with shadows on, uploads
 // through the redirected names with nothing armed, is drawn, attaches its fog
 // variant where one exists, and is released.
 void EawrRendererFaultProbe::build_production_adapters() {
@@ -23,13 +26,13 @@ void EawrRendererFaultProbe::build_production_adapters() {
     for (std::size_t index = 0; index < legacy_rows.size(); ++index) {
         const Legacy& row = legacy_rows[index];
         const auto asset = static_cast<sim::AssetId>(20 + index);
-        accepted_upload("shadow-receiving " + std::string(row.label), asset, [this, row, asset] {
+        accepted_upload("shadows on " + std::string(row.label), asset, [this, row, asset] {
             return renderer_->upload(asset, plate(), solid(120), legacy(row));
         }, row.slot);
     }
     add("draw-all", [this] {
-        check(renderer_->shadow_receiving_materials() == legacy_rows.size(),
-            "every shadow-enabled adapter must compile its shadow-receiving variant");
+        check(renderer_->shadow_receiving_materials() == static_cast<std::size_t>(std::count_if(legacy_rows.begin(), legacy_rows.end(), receives)),
+            "every adapter drawn before the shadows must compile its shadow-receiving variant, and no other");
         check(renderer_->shadow_variant_failures() == 0, "no production adapter lacks the rewritable render mode");
         std::vector<std::pair<sim::EntityId, sim::AssetId>> members{{1, 1}};
         for (sim::AssetId asset = 10; asset < 15; ++asset) members.emplace_back(asset, asset);
@@ -57,7 +60,7 @@ void EawrRendererFaultProbe::build_production_adapters() {
         const auto status = renderer_->fog_status();
         if (shader_code_readback_) {
             check(status.attached_consumers == 4 && status.declared_consumers == 4,
-                "all four BatchMesh fog variants (default and shadow-receiving) must attach; attached "
+                "all four BatchMesh fog variants (shadows off and on) must attach; attached "
                     + std::to_string(status.attached_consumers) + ", last diagnostic: " + last_diagnostic());
         } else {
             // Recorded, not hidden: without code read-back no variant attaches.
@@ -122,6 +125,7 @@ void EawrRendererFaultProbe::build_shadow_variant_failures() {
     });
     for (std::size_t index = 0; index < legacy_rows.size(); ++index) {
         const Legacy& row = legacy_rows[index];
+        if (!receives(row)) continue;
         const auto asset = static_cast<sim::AssetId>(50 + index);
         failed_upload("shadow-receiving " + std::string(row.label), asset, [this, row, asset] {
             arm(row.slot, variant_only_error(faults::production(row.slot)));

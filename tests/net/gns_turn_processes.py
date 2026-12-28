@@ -11,10 +11,20 @@ The `nonce` case rotates the server nonce every two seconds, so each Refresh and
 The `denied` case advertises a CGNAT candidate beside the real relay candidate. The server rejects a whole request
 containing it with 403, as coturn does: the allowed peer must still be refreshed and deliver frames across expiries.
 
-Usage: gns_turn_processes.py <net_gns_introduced_tests> [permission|silent|nonce|denied]
+The `timeout` case answers no CreatePermission for the first PERMISSION_OUTAGE seconds, longer than one whole STUN
+retransmit chain (about 5.3 s). The client must ask again soon after the chain gives up: the ICE checks that need the
+permission do not wait for the 30 s retry of a refused address.
+The `relay-only-host` and `relay-only-guest` cases set relay-only ("Hide my IP") on one peer while the other allows every
+candidate and also advertises a witness socket of this test. The pair must be relayed for both, and the witness must be
+reached from the TURN server only: a packet from any other port shows the relay-only player's own address to the peer.
+
+Usage: gns_turn_processes.py <net_gns_introduced_tests>
+    [permission|silent|nonce|denied|timeout|relay-only-host|relay-only-guest]
 """
 import os
 import queue
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -25,6 +35,32 @@ from gns_turn_server import TurnServer, lan_address  # noqa: E402
 
 SECONDS = 20
 LIFETIME = 6
+PERMISSION_OUTAGE = 6.5
+
+
+class Witness(threading.Thread):
+    """A UDP socket that records who sends to it and never answers."""
+
+    def __init__(self, host):
+        super().__init__(daemon=True)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind((host, 0))
+        self.socket.settimeout(0.1)
+        self.port = self.socket.getsockname()[1]
+        self.sources = set()
+        self.stopping = threading.Event()
+
+    def run(self):
+        while not self.stopping.is_set():
+            try:
+                self.sources.add(self.socket.recvfrom(65535)[1])
+            except OSError:  # a timeout, or Windows reporting an ICMP refusal
+                continue
+
+    def stop(self):
+        self.stopping.set()
+        self.join(timeout=5)
+        self.socket.close()
 
 
 def run_case(executable, mode):
@@ -35,12 +71,19 @@ def run_case(executable, mode):
     silent = mode == "silent"
     seconds = 40 if mode == "denied" else SECONDS
     # `silent`: nothing expires, but the path dies for good a few seconds after the first relayed packet.
-    server = TurnServer(address, allocation_lifetime=3600 if silent else LIFETIME,
-                        permission_lifetime=3600 if silent else LIFETIME, blackhole_after=5 if silent else None,
+    # `timeout`: nothing expires either, so only the first permission is under test.
+    lifetime = 3600 if mode in ("silent", "timeout") else LIFETIME
+    server = TurnServer(address, allocation_lifetime=lifetime,
+                        permission_lifetime=lifetime, blackhole_after=5 if silent else None,
+                        permission_outage=PERMISSION_OUTAGE if mode == "timeout" else 0.0,
                         nonce_lifetime=2 if mode == "nonce" else None,
                         denied_peers={"100.64.0.1"} if mode == "denied" else ())
     server.start()
     turn = f"{address}:{server.port}"
+    one_sided = mode in ("relay-only-host", "relay-only-guest")
+    witness = Witness(address)
+    witness.start()
+    extra = [] if mode == "permission" else [mode, str(witness.port)] if one_sided else [mode]
     processes = []
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -60,18 +103,56 @@ def run_case(executable, mode):
             print(line.strip())
             return 77
         port = str(int(line.strip()))
-        peers = [start("turn-peer", str(role), port, turn, str(seconds), *([mode] if mode != "permission" else []))
+        peers = [start("turn-peer", str(role), port, turn, str(seconds), *extra)
                  for role in range(2)]
         failed = False
+        outputs = []
         for child in peers + [broker]:
             output, _ = child.communicate(timeout=110)
+            outputs.append(output)
             print(output, end="")
             failed = failed or child.returncode != 0
         for entry in server.statistics():
             print(f"TURN allocation {entry}")
+        if mode == "timeout":
+            print(f"TURN permission outage {PERMISSION_OUTAGE} s: {server.permission_requests_lost} requests lost, "
+                  f"first answer {server.permission_recovered_after} s after it ended")
+        if one_sided:
+            relays = {(address, entry["relay_port"]) for entry in server.statistics()}
+            print(f"The witness saw {len(witness.sources)} sender(s)")
+            if not witness.sources:
+                print("The relay-only peer never checked the witness, so the test proves nothing", file=sys.stderr)
+                failed = True
+            if witness.sources - relays:
+                print(f"The relay-only peer showed its own address: {sorted(witness.sources - relays)}", file=sys.stderr)
+                failed = True
         if failed:
             return 1
         if silent:
+            return 0
+        if mode == "timeout":
+            recovered = server.permission_recovered_after
+            # Both chains lost all five sends; a retry is due 2 s after a chain ends, and its own resends stay sparse.
+            if server.permission_requests_lost < 10 or recovered is None or recovered > 5:
+                print("Expected both permission chains to time out and a prompt retry", file=sys.stderr)
+                return 1
+            if server.permission_requests_lost > 24:
+                print("Expected bounded retries during the outage", file=sys.stderr)
+                return 1
+            return 0
+        if one_sided:
+            routes = [re.search(r"^ROUTE seat=\d turn_only=\d route=relayed received=(\d+)$", output, re.MULTILINE)
+                      for output in outputs[:2]]
+            if not all(routes):
+                print("A peer did not report its route", file=sys.stderr)
+                return 1
+            frames = sum(int(match[1]) for match in routes)
+            carried = sum(entry["relayed"] + entry["sent"] for entry in server.statistics())
+            print(f"One-sided {mode}: {frames} frames received, {carried} packets through TURN")
+            # Every frame needs at least one packet, so fewer packets than frames means frames went past the relay.
+            if carried < frames:
+                print("The frames did not go through the TURN server", file=sys.stderr)
+                return 1
             return 0
         if mode == "denied":
             allocations = server.statistics()
@@ -103,6 +184,7 @@ def run_case(executable, mode):
                 child.kill()
                 child.communicate(timeout=10)
         server.stop()
+        witness.stop()
 
 
 if __name__ == "__main__":

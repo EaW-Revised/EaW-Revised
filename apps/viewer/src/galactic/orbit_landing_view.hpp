@@ -8,37 +8,38 @@
 #include <vector>
 
 namespace eawr::viewer::galactic {
-// GGS-12: remember the requested fleet while its land conflict is pending or active.
-// This is presentation state only. A loaded mid-prompt save has no request event to reconstruct it.
+// GGS-12: remember each landing request that opened a land conflict until that conflict ends. A request whose conflict
+// waits behind another one is kept, and hidden, too (#7530). This is presentation state only. A loaded mid-prompt save has
+// no request event to reconstruct it.
 class OrbitLandingView {
 public:
     [[nodiscard]] const std::vector<sim::EntityId>& observe(const platform::LiveGameFrame& frame,
         std::span<const platform::LiveGalacticEvent> retained = {}) {
         const auto* conflict = frame.pending_conflict ? &frame.pending_conflict->conflict : frame.conflict.get();
-        if (!frame.latest || !conflict || conflict->layer != campaign::BattleLayer::land) {
-            requests_.clear();
-            hidden_.clear();
-            conflict_ = 0;
-            publication_.reset();
-            return hidden_;
-        }
-        if (conflict_ != conflict->id) requests_.clear();
-        const auto& snapshot = *frame.latest;
-        std::erase_if(requests_, [&](const auto& row) { return row.second != conflict->planet; });
-        bool changed = false;
-        const auto request = [&](const auto& event) {
-            if (event.kind == sim::galactic::GalacticEventKind::land_conflict_requested && event.value == conflict->planet)
-                changed = requests_.try_emplace(event.subject, event.value).second || changed;
-        };
-        for (const auto& row : retained) request(row.event);
-        for (const auto& event : snapshot.events()) request(event);
-        if (!changed && publication_ == frame.latest && conflict_ == conflict->id) return hidden_;
-        conflict_ = conflict->id;
+        const bool changed = publication_ != frame.latest || conflict_ != (conflict ? conflict->id : 0) || !retained.empty();
+        if (!changed) return hidden_;
+        for (const auto& row : retained) note(row.event);
+        if (frame.latest && publication_ != frame.latest)
+            for (const auto& event : frame.latest->events()) note(event);
         publication_ = frame.latest;
+        // Conflicts are served in the order of their ids: everything before the current one has ended, and so has the
+        // one that was current when none is. A request nothing admitted opened no conflict.
+        const auto ended = conflict_;
+        conflict_ = conflict ? conflict->id : 0;
+        std::erase_if(requests_, [&](auto& row) {
+            auto& request = row.second;
+            if (!request.conflict && conflict && conflict->layer == campaign::BattleLayer::land && request.planet == conflict->planet)
+                request.conflict = conflict_;
+            return !request.conflict || (conflict ? request.conflict < conflict_ : request.conflict <= ended);
+        });
         hidden_.clear();
+        if (!frame.latest || !conflict) return hidden_;
+        const auto& snapshot = *frame.latest;
         if (!snapshot.control() || !snapshot.fleet_control()) return hidden_;
         for (const auto& fleet : snapshot.fleets()) {
-            if (!requests_.contains(fleet.id) || fleet.owner != conflict->invader || fleet.orbit != conflict->planet) continue;
+            const auto request = requests_.find(fleet.id);
+            if (request == requests_.end() || fleet.orbit != request->second.planet
+                || (request->second.conflict == conflict_ && fleet.owner != conflict->invader)) continue;
             for (const auto& member : fleet.members) {
                 const auto& types = snapshot.fleet_control()->types;
                 const auto type = std::find_if(types.begin(), types.end(), [&](const auto& row) { return row.type == member.type; });
@@ -51,7 +52,16 @@ public:
         return hidden_;
     }
 private:
-    std::map<sim::EntityId, sim::galactic::PlanetId> requests_;
+    struct Request { sim::galactic::PlanetId planet{}; sim::EntityId conflict{}; }; // conflict: 0 until one is admitted
+    void note(const sim::galactic::GalacticEvent& event) {
+        using Kind = sim::galactic::GalacticEventKind;
+        if (event.kind == Kind::land_conflict_requested) requests_.insert_or_assign(event.subject, Request{event.value, 0});
+        // The admission follows its request in the same tick (subject planet, value conflict).
+        if (event.kind == Kind::planet_combat_begin)
+            for (auto& [fleet, request] : requests_)
+                if (!request.conflict && request.planet == event.subject) request.conflict = event.value;
+    }
+    std::map<sim::EntityId, Request> requests_;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> publication_;
     sim::EntityId conflict_{};
     std::vector<sim::EntityId> hidden_;

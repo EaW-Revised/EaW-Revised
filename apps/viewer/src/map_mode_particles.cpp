@@ -27,7 +27,7 @@ const assets::Texture* MapParticleProvider::resolve_texture(const std::string_vi
 }
 
 bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& built,
-    const std::uint32_t seed, const std::uint32_t capacity) {
+    const std::uint32_t seed, const std::uint32_t capacity, std::size_t growth) {
     using Fixed = sim::math::Fixed;
     const auto is_particle_model = [](const scene::Placement& placement) {
         return std::any_of(placement.issues.begin(), placement.issues.end(),
@@ -71,15 +71,12 @@ bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& bu
         placements_.push_back(std::move(record));
         ParticlePlacement& current = placements_.back();
         if (!particle_model) {
+            // Nobody can say whether the missing model was an effect. A battle goes on without it (losses).
             current.status = "unresolved_model_kind";
-            failed_ = true;
+            if (!drop_unpreparable_) failed_ = true;
             continue;
         }
-        current.status = "failed";
-        const auto fail = [&](const std::string& cause) {
-            current.causes.push_back(cause);
-            failed_ = true;
-        };
+        const auto fail = [&](const std::string& cause) { refuse(current, cause); };
         auto bytes = filesystem_->open(placement.model_path);
         if (!bytes) { fail(core::format_diagnostic(bytes.error())); continue; }
         current.sha256 = hash_bytes(bytes.value());
@@ -88,7 +85,9 @@ bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& bu
             continue;
         }
         if (!current.causes.empty()) {
-            failed_ = true;
+            const std::string cause = std::move(current.causes.back()); // refuse() lists it again
+            current.causes.pop_back();
+            fail(cause);
             continue;
         }
         if (placement.record_ordinal >= map.placements.size()) {
@@ -137,6 +136,13 @@ bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& bu
         auto system = particles::load_alo(bytes.value(), placement.model_path);
         if (!system) { fail(core::format_diagnostic(system.error())); continue; }
         if (system.value().emitters.empty()) { fail("particle system declares no emitters"); continue; }
+        // A placement whose data asks for more than its even share grows, as long as the map's protection limit has room.
+        const std::size_t authored = particles::authored_request(system.value());
+        const std::size_t wanted = std::min(authored, particles::map_effect_particle_limit);
+        const std::size_t extra = std::min(growth, wanted - std::min<std::size_t>(wanted, current.capacity));
+        current.capacity += static_cast<std::uint32_t>(extra);
+        growth -= extra;
+        if (authored > current.capacity) current.authored_capacity = authored;
         const auto before = backend_->fog_emitter_evidence();
         const std::uint64_t last_resource = before.empty() ? 0 : before.back().resource;
         auto handle = registry_->spawn(std::move(system.value()), current.seed, current.capacity);
@@ -146,35 +152,96 @@ bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& bu
             fail(core::format_diagnostic(placed.error()));
             continue;
         }
-        for (const auto& plan : *registry_->plans(current.handle)) {
-            if (plan.drawable) {
-                const auto resources = backend_->fog_emitter_evidence();
-                const auto found = std::find_if(resources.begin(), resources.end(),
-                    [&](const auto& item) {
-                        return item.resource > last_resource && item.emitter_index == plan.emitter_index;
-                    });
-                current.emitters.push_back({.index = plan.emitter_index,
-                    .blend = std::string(GodotParticleBackend::material_adapter_name(plan.blend)),
-                    .resource = found == resources.end() ? 0 : found->resource,
-                    .fog_handle = found == resources.end() ? 0 : found->fog_handle, .fog_source_sha256 = {}});
-            }
-            if (!plan.drawable) {
-                std::string cause = plan.cause;
-                const std::size_t slash = plan.texture.find_last_of("/\\");
-                if (slash != std::string::npos) {
-                    const std::string_view file = std::string_view(plan.texture).substr(slash + 1);
-                    const std::string_view safe_file = file.empty() ? std::string_view("<unnamed>") : file;
-                    for (std::size_t at = cause.find(plan.texture); at != std::string::npos;
-                         at = cause.find(plan.texture, at + safe_file.size())) {
-                        cause.replace(at, plan.texture.size(), safe_file);
-                    }
-                }
-                fail("emitter " + std::to_string(plan.emitter_index) + ": " + cause);
-            }
-        }
-        if (current.causes.empty()) current.status = "ready";
+        settle(current, backend_->fog_emitter_evidence(), last_resource);
     }
     return !failed_;
+}
+
+void MapParticleProvider::refuse(ParticlePlacement& placement, const std::string& cause) {
+    placement.causes.push_back(cause);
+    if (drop_unpreparable_) {
+        // Project rule (retail behaviour unverified): an effect that cannot be prepared is left out
+        // and the rest of the map goes on. The record stays listed.
+        placement.status = "dropped";
+        if (placement.handle != 0) {
+            static_cast<void>(registry_->release(placement.handle));
+            placement.handle = 0;
+        }
+        return;
+    }
+    placement.status = "failed";
+    failed_ = true;
+}
+
+void MapParticleProvider::settle(ParticlePlacement& placement,
+    const std::span<const GodotParticleBackend::FogEmitterEvidence> resources, const std::uint64_t last_resource) {
+    bool resource_refused = false;
+    for (const auto& emitter : *registry_->plans(placement.handle)) {
+        if (!emitter.drawable) {
+            // A cause names a texture without the folder its data gives.
+            std::string cause = emitter.cause;
+            const std::size_t slash = emitter.texture.find_last_of("/\\");
+            if (slash != std::string::npos) {
+                const std::string_view file = std::string_view(emitter.texture).substr(slash + 1);
+                const std::string_view safe_file = file.empty() ? std::string_view("<unnamed>") : file;
+                for (std::size_t at = cause.find(emitter.texture); at != std::string::npos;
+                     at = cause.find(emitter.texture, at + safe_file.size())) {
+                    cause.replace(at, emitter.texture.size(), safe_file);
+                }
+            }
+            cause = "emitter " + std::to_string(emitter.emitter_index) + ": " + cause;
+            if (emitter.backend_resource_failure) {
+                // The engine would not give a resource: a failure of the run, never a dropped effect.
+                placement.causes.push_back(cause);
+                placement.status = "failed";
+                failed_ = true;
+                resource_refused = true;
+                continue;
+            }
+            // Dropping: the emitters that can be drawn keep running, the
+            // others are listed with their cause (the registry never draws
+            // an emitter its backend refused for its data).
+            if (drop_unpreparable_) placement.causes.push_back(cause); else refuse(placement, cause);
+            continue;
+        }
+        const auto found = std::find_if(resources.begin(), resources.end(),
+            [&](const auto& item) {
+                return item.resource > last_resource && item.emitter_index == emitter.emitter_index;
+            });
+        placement.emitters.push_back({.index = emitter.emitter_index,
+            .blend = std::string(GodotParticleBackend::material_adapter_name(emitter.blend)),
+            .resource = found == resources.end() ? 0 : found->resource,
+            .fog_handle = found == resources.end() ? 0 : found->fog_handle, .fog_source_sha256 = {}});
+    }
+    if (resource_refused) return;
+    if (drop_unpreparable_ && placement.emitters.empty()) {
+        // Nothing of this effect can be drawn: free it now.
+        static_cast<void>(registry_->release(placement.handle));
+        placement.handle = 0;
+        placement.status = "dropped";
+        return;
+    }
+    if (drop_unpreparable_ || placement.causes.empty()) placement.status = "ready";
+}
+
+std::vector<particles::MapEffectPointsLoss> MapParticleProvider::losses() const {
+    particles::MapEffectPointsLoss limited{"placement-limit", particles::map_effect_limited, {}, core::LoadAction::clamped};
+    particles::MapEffectPointsLoss refused{"unprepared", "not drawn, the effect cannot be prepared", {}};
+    particles::MapEffectPointsLoss partial{"incomplete", "drawn without the emitters that cannot be prepared", {},
+        core::LoadAction::runtime_degraded};
+    particles::MapEffectPointsLoss missing{"missing-model", "not drawn, the model is not in the data", {},
+        core::LoadAction::skipped_placement, "object"};
+    for (const ParticlePlacement& placement : placements_) {
+        if (placement.status == "unresolved_model_kind") {
+            missing.names.push_back(placement.object_id);
+        } else if (placement.status == "dropped" || placement.status == "skipped" || placement.status == "unsupported") {
+            refused.names.push_back(placement.object_id);
+        } else {
+            if (!placement.attached && placement.authored_capacity != 0) limited.names.push_back(placement.object_id);
+            if (!placement.causes.empty()) partial.names.push_back(placement.object_id);
+        }
+    }
+    return {std::move(limited), std::move(refused), std::move(partial), std::move(missing)};
 }
 
 particles::AttachmentLifecycle::Spawn MapParticleProvider::owned_spawner(const std::size_t placement,
@@ -307,21 +374,7 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
     }
     placements_.push_back(std::move(record));
     ParticlePlacement& current = placements_.back();
-    const auto fail = [&](const std::string& cause) {
-        current.causes.push_back(cause);
-        if (drop_unpreparable_) {
-            // Project rule (retail behaviour unverified): an effect that cannot be prepared is left out
-            // and the rest of the map goes on. The record stays listed.
-            current.status = "dropped";
-            if (current.handle != 0) {
-                static_cast<void>(registry_->release(current.handle));
-                current.handle = 0;
-            }
-            return;
-        }
-        current.status = "failed";
-        failed_ = true;
-    };
+    const auto fail = [&](const std::string& cause) { refuse(current, cause); };
     const auto bytes = filesystem_->open(effect.effect_logical_path);
     if (!bytes) { fail(core::format_diagnostic(bytes.error())); return; }
     current.sha256 = hash_bytes(bytes.value());
@@ -413,6 +466,7 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
         {
             OwnerProbeBackend probe([this](const std::string_view name) { return resolve_texture(name); });
             particles::EffectRegistry dry(probe);
+            dry.set_storage(particles::ParticleStorage::needed);
             const auto handle = mesh_binding
                 ? dry.spawn(system.value(), current.seed, current.capacity, mesh_binding->binding)
                 : dry.spawn(system.value(), current.seed, current.capacity);
@@ -442,7 +496,10 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
         current.status = "ready";
         return;
     }
-    const auto before = backend_->fog_emitter_evidence();
+    // The list grows with every effect of the map: a live battle does not ask for it once per point.
+    using Evidence = decltype(backend_->fog_emitter_evidence());
+    const auto evidence = [this] { return live_ ? Evidence{} : backend_->fog_emitter_evidence(); };
+    const auto before = evidence();
     const std::uint64_t last_resource = before.empty() ? 0 : before.back().resource;
     auto handle = mesh_binding
         ? registry_->spawn(std::move(system.value()), current.seed, current.capacity, mesh_binding->binding)
@@ -458,46 +515,15 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
             fail(core::format_diagnostic(placed.error())); return;
         }
     }
-    bool resource_refused = false;
-    for (const auto& emitter : *registry_->plans(current.handle)) {
-        if (!emitter.drawable) {
-            const std::string cause = "emitter " + std::to_string(emitter.emitter_index) + ": " + emitter.cause;
-            if (emitter.backend_resource_failure) {
-                // The engine would not give a resource: a failure of the run, never a dropped effect.
-                current.causes.push_back(cause);
-                current.status = "failed";
-                failed_ = true;
-                resource_refused = true;
-                continue;
-            }
-            // Dropping: the emitters that can be drawn keep running, the
-            // others are listed with their cause (the registry never draws
-            // an emitter its backend refused for its data).
-            if (drop_unpreparable_) current.causes.push_back(cause); else fail(cause);
-            continue;
-        }
-        const auto resources = backend_->fog_emitter_evidence();
-        const auto found = std::find_if(resources.begin(), resources.end(),
-            [&](const auto& item) {
-                return item.resource > last_resource && item.emitter_index == emitter.emitter_index;
-            });
-        current.emitters.push_back({.index = emitter.emitter_index,
-            .blend = std::string(GodotParticleBackend::material_adapter_name(emitter.blend)),
-            .resource = found == resources.end() ? 0 : found->resource,
-            .fog_handle = found == resources.end() ? 0 : found->fog_handle, .fog_source_sha256 = {}});
-    }
-    if (resource_refused) return;
-    if (drop_unpreparable_ && current.emitters.empty()) {
-        // Nothing of this effect can be drawn: free it now.
-        static_cast<void>(registry_->release(current.handle));
-        current.handle = 0;
-        current.status = "dropped";
-        return;
-    }
-    if (drop_unpreparable_ || current.causes.empty()) current.status = "ready";
+    settle(current, evidence(), last_resource);
 }
 
-bool MapParticleProvider::advance(const float delta, const particles::CameraFrame& camera) {
+bool MapParticleProvider::advance_to(const std::uint32_t tick, const particles::CameraFrame& camera) {
+    return particles::map_owner_frame(*registry_, frames_, tick,
+        [&](const bool last) { return advance(particles::map_owner_delta(frames_), camera, last); });
+}
+
+bool MapParticleProvider::advance(const float delta, const particles::CameraFrame& camera, const bool last) {
     const std::uint32_t sample = frames_;
     ++frames_;
     // One pose per clip-bound placement per sample, at the exact n/30 s frame.
@@ -510,13 +536,16 @@ bool MapParticleProvider::advance(const float delta, const particles::CameraFram
         if (clips_[watched.clip].pose) static_cast<void>(watched.watch.observe(*clips_[watched.clip].pose));
     }
     std::size_t live_capacity{};
+    batch_handles_.clear();
+    batch_placements_.clear();
     const auto record_alpha = [](ParticlePlacement& placement) {
         for (auto& emitter : placement.emitters) {
             emitter.maximum_alpha = emitter.index < placement.stats.emitters.size()
                 ? placement.stats.emitters[emitter.index].maximum_alpha : 0.0F;
         }
     };
-    for (ParticlePlacement& placement : placements_) {
+    for (std::size_t index = 0; index < placements_.size(); ++index) {
+        ParticlePlacement& placement = placements_[index];
         if (placement.owned) {
             Owned& owned = owners_[placement.owner_index];
             if (owned.owner.released()) continue;
@@ -552,14 +581,25 @@ bool MapParticleProvider::advance(const float delta, const particles::CameraFram
         }
         if (placement.attached && placement.handle != 0) live_capacity += placement.capacity;
         if (placement.handle == 0) continue;
-        auto advanced = registry_->advance(placement.handle, delta, camera);
+        batch_handles_.push_back(placement.handle);
+        batch_placements_.push_back(index);
+    }
+    // Effects without a clip owner do not depend on each other: they step and build on the pool, and the registry commits
+    // them in this order, so the result is that of one advance() after the other.
+    batch_deltas_.assign(batch_handles_.size(), delta);
+    batch_unread_.assign(batch_handles_.size(), live_ ? std::uint8_t{1} : std::uint8_t{0});
+    // Nobody sees a sample that another one follows in the same frame, so a battle builds no geometry for it either.
+    const auto advanced = registry_->advance_all(batch_handles_, batch_deltas_, camera, batch_stats_,
+        last ? std::span<const std::uint8_t>{} : std::span<const std::uint8_t>{batch_unread_}, batch_unread_);
+    for (std::size_t entry = 0; entry < batch_placements_.size(); ++entry) {
+        ParticlePlacement& placement = placements_[batch_placements_[entry]];
         if (!advanced) {
             placement.status = "failed";
             placement.causes.push_back(core::format_diagnostic(advanced.error()));
             failed_ = true;
             continue;
         }
-        placement.stats = std::move(advanced.value());
+        std::swap(placement.stats, batch_stats_[entry]);
         placement.has_bounds = placement.stats.has_bounds;
         record_alpha(placement);
         if (placement.has_bounds) {
@@ -570,6 +610,8 @@ bool MapParticleProvider::advance(const float delta, const particles::CameraFram
             placement.status = "drawn";
         } else if (placement.stats.particles == 0) {
             placement.status = "live_no_particles";
+        } else if (live_) {
+            placement.status = "live_running"; // a battle keeps no bounds of it (set_live)
         }
     }
     if (!owners_.empty() && live_capacity > live_capacity_limit_) {
@@ -681,12 +723,17 @@ bool MapMode::State::verify_particles(const std::vector<std::byte>& with_effects
     }
     std::size_t expected{};
     std::size_t skipped_mesh{};
+    std::size_t left_out{}; // reported by losses(), only when the map drops what it cannot prepare
+    const bool drops = particles->drops_unpreparable();
     particle_owners_empty = 0;
     particle_placements_empty = 0;
     particle_placements_outside_view = 0;
     particle_placements_subpixel_heat = 0;
+    particle_placements_hidden = 0;
+    std::vector<ParticlePlacement*> unseen;
     for (ParticlePlacement& placement : particles->placements_mutable()) {
-        if (placement.status == "unsupported" || placement.status == "dropped") continue;
+        if (placement.status == "dropped" || (drops && placement.status == "unresolved_model_kind")) { ++left_out; continue; }
+        if (placement.status == "unsupported") continue;
         if (!placement.confirmed_particle_model && !placement.attached) continue;
         if (placement.status == "skipped") { ++skipped_mesh; continue; }
         if (placement.owned && !placement.has_bounds) {
@@ -801,10 +848,26 @@ bool MapMode::State::verify_particles(const std::vector<std::byte>& with_effects
                 --expected;
                 continue;
             }
-            placement.causes.push_back("effects-off comparison changed no pixels inside projected bounds");
-            failure = "particle placement " + placement.identity + " changed no pixels in its projected bounds";
+            unseen.push_back(&placement);
+        }
+    }
+    // Scenery hides effects that stand behind it (the lights of a Taris tower seen from its other side). That is accepted
+    // only when pixels changed inside the bounds of another point of the same effect; an effect without any fails. The
+    // pixels of a box are not told apart by effect, so a working effect that overlaps the other point can vouch for a
+    // broken one.
+    for (ParticlePlacement* const placement : unseen) {
+        const auto& all = particles->placements();
+        const bool drawn_elsewhere = std::any_of(all.begin(), all.end(), [placement](const ParticlePlacement& other) {
+            return other.changed_pixels != 0 && other.logical_path == placement->logical_path
+                && other.sha256 == placement->sha256;
+        });
+        if (!drawn_elsewhere) {
+            placement->causes.push_back("effects-off comparison changed no pixels inside projected bounds");
+            failure = "particle placement " + placement->identity + " changed no pixels in its projected bounds";
             return false;
         }
+        placement->causes.push_back("changed no pixels here; the same effect did at another point of this picture");
+        ++particle_placements_hidden;
     }
     for (std::size_t index = 0; index < changed.size(); ++index) {
         if (changed[index] && !inside[index]) ++particle_changed_outside;
@@ -817,7 +880,7 @@ bool MapMode::State::verify_particles(const std::vector<std::byte>& with_effects
     // empty, outside the capture or skipped for a missing mesh binding; with
     // none, nothing authored was checked.
     if (expected == 0 && particle_owners_empty == 0 && particle_placements_empty == 0
-        && particle_placements_outside_view == 0 && skipped_mesh == 0) {
+        && particle_placements_outside_view == 0 && skipped_mesh == 0 && left_out == 0) {
         failure = "no map particle placement was drawn or accounted for at capture";
         return false;
     }

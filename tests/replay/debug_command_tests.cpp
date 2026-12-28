@@ -1,6 +1,7 @@
 // DC-4 #8372: the tactical debug command (replay opcode 55). Wire round trip, the allow-list, the permission gate,
 // live == replay, the derived cheat marker and the battle-debug save section.
 #include "../support/check.hpp"
+#include "ability_fixtures.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/sim/replay.hpp"
@@ -17,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace ability_tests { eawr::testing::Checker local_checker; }
 
 namespace {
 
@@ -78,14 +81,18 @@ void test_wire() {
         *(at + 1) = inner;
         expect(!tactical::parse_replay(forged), "a debug command wrapping inner opcode " + std::to_string(inner) + " is refused");
     }
-    // An opcode a later change has not registered yet (51 to 54 are batch A) is refused as unsupported, not read as a command.
+    // An unassigned outer opcode inside the supported range must fail as unsupported, even with a valid record length.
     {
         auto forged = bytes.value();
         const auto at = std::search(forged.begin(), forged.end(), record.begin(), record.end());
         if (at != forged.end()) {
-            *at = 52;
+            constexpr std::uint8_t unassigned = 64;
+            *at = unassigned;
             *(at + 1) = 0;
-            expect(!tactical::parse_replay(forged), "an unregistered opcode 52 is refused");
+            const auto refused = tactical::parse_replay(forged);
+            expect(!refused && refused.error().code == tactical::diagnostic_codes::version
+                && refused.error().message.starts_with("unsupported opcode " + std::to_string(unassigned) + " "),
+                "an unassigned outer opcode is refused as unsupported");
         }
     }
     // ... and on encode: a payload outside the allow-list cannot be marked debug.
@@ -184,6 +191,153 @@ void test_live_equals_replay_and_marker() {
     }
 }
 
+// #9971: the console `kill` destroys any hull, whatever part of the damage the unit takes at that moment.
+void test_kill_ignores_the_take_mode() {
+    using eawr::sim::math::Fixed;
+    const auto units = [](const std::int64_t value) { return Fixed::from_raw(value * Fixed::scale); };
+    const auto kill = tactical::DamagePayload{units(16 * tactical::max_hull_health), tactical::hull_target};
+    for (const bool rules : {true, false}) {
+        const std::string label = rules ? " (damage rules)" : " (raw damage)";
+        const auto battle = [&](const Fixed take_mode) {
+            tactical::DurabilityTable health;
+            health.profiles = {{1, units(3'000'000'000), {}, false, {}}, {2, units(1000), {}, false, {}}};
+            if (rules) health.damage.emplace().shield_recharge_frames = 30;
+            tactical::AbilityProfile mode;
+            mode.kind = tactical::AbilityKind::invulnerability;
+            mode.expiration_frames = 50;
+            mode.modifiers.take_damage = take_mode;
+            tactical::AbilityTable abilities;
+            abilities.profiles = {{1, {mode}, false}};
+            auto created = tactical::TacticalSession::create(base_setup(true), {}, health, {}, std::nullopt, {}, {}, abilities);
+            expect(static_cast<bool>(created), "a battle with a 3,000,000,000 hull creates" + label);
+            if (created) expect(static_cast<bool>(created.value().submit({{0, 1, 0}, {10},
+                tactical::AbilityPayload{mode.kind, tactical::AbilityAction::activate}})), "the ability order submits" + label);
+            return created;
+        };
+        for (const auto factor : {Fixed::from_raw(Fixed::scale / 2), units(2)}) {
+            auto world = battle(factor);
+            if (!world) return;
+            expect(static_cast<bool>(world.value().submit(debug_command(2, 1, {10}, kill))), "the console kill submits" + label);
+            run_hashes(world.value(), 2);
+            expect(world.value().durability_state(10).has_value(), "the unit stands before the kill" + label);
+            run_hashes(world.value(), 1);
+            expect(!world.value().durability_state(10), "the console kill destroys a large hull whose damage factor is not 1" + label);
+        }
+        auto scripted = battle(Fixed::from_raw(Fixed::scale / 2));
+        if (!scripted) return;
+        expect(static_cast<bool>(scripted.value().submit({{2, 1, 1}, {10}, kill})), "the scripted hit submits" + label);
+        run_hashes(scripted.value(), 3);
+        const auto hit = scripted.value().durability_state(10);
+        expect(hit && hit->hull == units(3'000'000'000 - tactical::max_hit_amount_whole),
+            "WAB-66: other scripted damage still takes the factor and its cap" + label);
+        auto immune = battle(Fixed{});
+        if (!immune) return;
+        expect(static_cast<bool>(immune.value().submit(debug_command(2, 1, {10}, kill))), "the console kill submits" + label);
+        run_hashes(immune.value(), 3);
+        const auto whole = immune.value().durability_state(10);
+        expect(whole && whole->hull == units(3'000'000'000), "a unit that takes no damage at all survives the console kill, as before" + label);
+    }
+}
+
+// The unit, credit and creation payloads the toy battle above leaves out, against a battle with content; one a tick.
+std::vector<tactical::PlayerCommand> content_script() {
+    using ability_tests::at;
+    using ability_tests::units;
+    const auto quarter = tactical::yaw_rotation(ability_tests::Fixed::from_integer(90).value());
+    return {debug_command(0, 0, {}, tactical::CreditGrantPayload{units(5000)}),
+        debug_command(1, 1, {3}, tactical::DamagePayload{units(900)}),
+        debug_command(2, 2, {}, tactical::ScriptCreateObjectPayload{ability_tests::corvette_type, 1, at(900, 900),
+            tactical::console_spawn_reference(2)}),
+        debug_command(3, 3, {2}, tactical::ScriptChangeOwnerPayload{2}),
+        debug_command(4, 4, {1}, tactical::ScriptTeleportPayload{3}),
+        debug_command(5, 5, {2}, tactical::ScriptTeleportPositionPayload{at(-700, 800)}),
+        debug_command(6, 6, {1}, tactical::ScriptTeleportPositionPayload{at(500, -600), quarter.value()}),
+        debug_command(7, 7, {2}, tactical::ScriptFaceImmediatePayload{at(-700, 5000)})};
+}
+
+tactical::EconomyRules content_economy() {
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{ability_tests::corvette_type, std::nullopt, ability_tests::Fixed{}}};
+    return economy;
+}
+
+void check_content_effects(const tactical::TacticalSession& session, const std::string& at_workers) {
+    using ability_tests::at;
+    std::int64_t credits = 0;
+    for (const auto& ledger : session.ledgers()) if (ledger.player == 1) credits = ledger.credits.raw();
+    expect(credits == ability_tests::units(5000).raw(), "the credit grant reached the issuer's ledger" + at_workers);
+    const auto hit = session.durability_state(3);
+    // 900 damage takes the 700 shield points and leaves less than the full 3600 hull.
+    expect(hit && hit->hull < ability_tests::units(3600), "the damage reached the hull" + at_workers);
+    expect(session.units().size() == 4 && session.script_references().size() == 1, "one object was created" + at_workers);
+    const auto corvette = session.unit_state(1);
+    const auto frigate = session.unit_state(2);
+    expect(frigate && frigate->owner == 2, "the unit changed its owner" + at_workers);
+    const auto quarter = tactical::yaw_rotation(ability_tests::Fixed::from_integer(90).value());
+    expect(corvette && corvette->position == at(500, -600) && corvette->rotation == quarter.value(),
+        "the teleport with a facing set position and facing" + at_workers);
+    expect(frigate && frigate->position == at(-700, 800) && !(frigate->rotation == ability_tests::math::identity_quat()),
+        "the teleport to a point and the immediate facing both applied" + at_workers);
+}
+
+void test_content_payloads() {
+    const auto make = [] {
+        auto setup = ability_tests::setup();
+        setup.debug_permitted = true;
+        return setup;
+    };
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto label = " (" + std::to_string(workers) + " workers)";
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto play = [&](tactical::TacticalSession& session) {
+            std::vector<std::string> hashes;
+            for (unsigned tick = 0; tick < 12; ++tick) {
+                auto stepped = session.step(executor);
+                if (!stepped) { hashes.push_back("error:" + stepped.error().message); break; }
+                if (tick == 4) {
+                    const auto moved = session.unit_state(1);
+                    const auto target = session.unit_state(3);
+                    expect(moved && target && moved->position == target->position && moved->rotation == target->rotation,
+                        "the teleport onto a unit took its position and facing" + label);
+                }
+                for (const auto& event : stepped.value().snapshot->events())
+                    expect(event.kind != tactical::EventKind::order_rejected, "no debug command is rejected" + label);
+                hashes.push_back(stepped.value().state_sha256);
+            }
+            return hashes;
+        };
+        auto live = tactical::TacticalSession::create(make(), {}, ability_tests::durability(), ability_tests::motion(), std::nullopt,
+            {}, {}, {}, content_economy());
+        expect(static_cast<bool>(live), "the content battle creates" + label);
+        if (!live) return;
+        for (const auto& command : content_script())
+            expect(static_cast<bool>(live.value().submit(command)), "a debug command submits" + label);
+        const auto hashes = play(live.value());
+        expect(hashes.size() == 12, "the content battle runs" + label);
+        check_content_effects(live.value(), label);
+        expect(live.value().debug_use().count == content_script().size(), "every debug command counts as a cheat" + label);
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same battle" + label);
+
+        const auto bytes = tactical::write_replay(live.value().record());
+        expect(static_cast<bool>(bytes), "the content battle records" + label);
+        if (!bytes) return;
+        // Whatever a debug command may be submitted and recorded with, the parser has to read back.
+        const auto parsed = tactical::parse_replay(bytes.value());
+        expect(static_cast<bool>(parsed), "the content recording parses: " + (parsed ? std::string() : parsed.error().message) + label);
+        if (!parsed) return;
+        expect(parsed.value().commands == content_script(), "every debug payload round trips" + label);
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value(), {}, ability_tests::durability(), ability_tests::motion(),
+            std::nullopt, {}, {}, {}, content_economy());
+        expect(static_cast<bool>(replayed), "the content recording replays" + label);
+        if (!replayed) return;
+        expect(play(replayed.value()) == hashes, "live == replay with content" + label);
+        check_content_effects(replayed.value(), " in the replay" + label);
+    }
+}
+
 void test_save_section() {
     namespace cp = checkpoint;
     const eawr::sim::InlineExecutor executor;
@@ -252,6 +406,9 @@ int main(const int argc, const char* const argv[]) {
     test_clean_bytes(argv[1]);
     test_gate();
     test_live_equals_replay_and_marker();
+    test_kill_ignores_the_take_mode();
+    test_content_payloads();
     test_save_section();
-    return checker.finish();
+    const int fixture_failures = ability_tests::local_checker.finish();
+    return checker.finish() != 0 || fixture_failures != 0 ? 1 : 0;
 }

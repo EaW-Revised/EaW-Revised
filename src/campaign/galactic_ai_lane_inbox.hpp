@@ -49,6 +49,16 @@ public:
     // Hands the queue to the caller and empties it (a failed application never leaves entries behind to apply twice).
     [[nodiscard]] std::vector<Entry> take() { script::foc::galactic_ai_sim_trip(); ++generation_; auto taken = std::move(entries_); entries_.clear(); return taken; }
     [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    // #12990: a refusal the world raised inside a window waits apart from the queue until the window's body tick ends, and joins it then.
+    // When its hook runs depends on the schedule and on a save (a body run at its cut lets it run at once, a late body or the lane thread
+    // makes it wait, a save ends the wait), so until that tick it is saved but not hashed, and its place in the queue is the same every way.
+    using Refusal = script::foc::galactic_ai::refusal::Consequence;
+    void hold(Refusal refusal) { script::foc::galactic_ai_sim_trip(); held_.push_back(std::move(refusal)); ++generation_; }
+    [[nodiscard]] std::vector<Refusal> take_held() { script::foc::galactic_ai_sim_trip(); if (!held_.empty()) ++generation_; return std::exchange(held_, {}); }
+    [[nodiscard]] const std::vector<Refusal>& held() const noexcept { return held_; }
+    // After a restore inside a window: the block saves the held refusals behind the queue, and inside a window every refusal in it is a held
+    // one (the window's cut drained the earlier ones).
+    void hold_restored_refusals();
     // #6917: the AI player types the story's control switches have set (player -> type, upper case), as the sim side applied them at a
     // window's pre-cut. The sim-side readers of a player's difficulty (credit multipliers) derive from it, so they follow a restore
     // without reading the AI's own state. Saved with the block (the block is absent while this and the queue are both empty).
@@ -59,12 +69,16 @@ public:
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
     // The saved block: nothing when the queue is empty, else a tagged block appended after the outbox state.
     void encode(std::vector<std::uint8_t>& bytes) const;
+    // The block as the per-tick hash reads it: the same without the held refusals.
+    void encode_hashed(std::vector<std::uint8_t>& bytes) const;
     // Reads a block written by encode (bytes empty: an empty queue). Refuses unknown tags, bad framing and trailing bytes.
     [[nodiscard]] core::Result<void> restore(std::span<const std::uint8_t> bytes);
     // The same for an inbox block at the start of `bytes` (absent if another block starts there); returns the bytes it used.
     [[nodiscard]] core::Result<std::size_t> restore_prefix(std::span<const std::uint8_t> bytes);
 private:
+    void encode_with(std::vector<std::uint8_t>& bytes, bool with_held) const;
     std::vector<Entry> entries_;
+    std::vector<Refusal> held_;
     std::map<sim::galactic::PlayerId, std::string> applied_types_;
     std::uint64_t generation_{};
 };
@@ -76,7 +90,8 @@ private:
 //   - a world `lost` for an entry clears it (the freestore already lacks the actor: a no-op);
 //   - a world `changed` while that slice is still pending is ignored (the loss lands later, and its `lost` follows);
 //   - a world `changed` after that slice applied means the world refused the loss and kept the actor: the actor is born again
-//     in the AI as a fresh actor from the delivery's facts (its AI-usage writes follow as a usage-only change), and the entry clears;
+//     in the AI as a fresh actor from the delivery's facts (its AI-usage writes follow as a usage-only change), and the entry clears.
+//     Exception: an actor the AI freestore holds again by then keeps its `changed` as an ordinary change, and the entry clears (#8765);
 //   - a world `created` for an entry's actor clears it and applies as sent (the world made the actor itself).
 // The set never holds more than its capacity (default: the live-object bound); over it the oldest source is evicted.
 // Nothing else is relaxed: an unknown actor without an entry still refuses. Saved after the story globals, hashed with the lane;
@@ -126,18 +141,20 @@ public:
     // window body ran).
     void encode_adopted(std::vector<std::uint8_t>& bytes) const;
     // The changes of one world delivery, rewritten as described above. Mutating: clears the entries it settles.
-    // `held` says whether the AI freestore already holds an actor (null: it holds none of them). A change after a refused loss is
+    // `held` says whether the AI freestore already holds an actor (Held::none(): it holds none of them). A change after a refused loss is
     // born again only when the AI lacks the actor; one it holds again (a missing-birth admission after the stage loss) stays an ordinary
     // change, or the birth would meet the actor it already holds (#8765).
     class Held {
     public:
-        Held() noexcept = default; // holds nothing
+        // Holds nothing. Named, and the default constructor private, so that a call site cannot drop the held test with `{}`.
+        [[nodiscard]] static Held none() noexcept { return Held(); }
         // Non-owning view of a callable, as Pending: it must outlive the call it is passed to (a temporary argument does).
         template<class F> Held(const F& test) noexcept
             : context_(&test), call_([](const void* context, sim::EntityId actor) { return (*static_cast<const F*>(context))(actor); }) {}
         [[nodiscard]] explicit operator bool() const noexcept { return call_ != nullptr; }
         [[nodiscard]] bool operator()(sim::EntityId actor) const { return call_ && call_(context_, actor); }
     private:
+        Held() noexcept = default;
         const void* context_{};
         bool (*call_)(const void*, sim::EntityId){};
     };

@@ -288,6 +288,7 @@ void test_priority_scan() {
     test_team_target_loss();
     test_held_member_find();
     test_same_target_share_cell();
+    test_share_search_count();
     test_direct_attack_approach();
     const auto run_case = [](std::vector<tactical::UnitState> enemies, const bool shaped = false, const bool custom = false) {
         tactical::TacticalSetup setup;

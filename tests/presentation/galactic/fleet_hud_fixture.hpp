@@ -15,6 +15,7 @@ namespace eawr::viewer::galactic {
 }
 [[nodiscard]] inline bool fleet_hud_fixture(std::string_view name) {
     return fleet_popup_fixture_size(name) != 0 || name == "fleet-presence" || name == "fleet-presence-plain" || name == "fleet-count" || name == "fleet-contents" || name == "fleet-heroes"
+        || name == "fleet-unknown" || name.starts_with("fleet-strongest")
         || name == "fleet-transit" || name == "fleet-transit-plain" || name.starts_with("fleet-jump-") || name.starts_with("fleet-drag") || name == "fleet-slot"
         || name.starts_with("fleet-route-") || name.starts_with("ground-") || name.starts_with("destruction-");
 }
@@ -158,6 +159,27 @@ inline void configure_fleet_hud_fixture(sim::galactic::GalacticSetup& setup,
     if (loaded) {
         traits.push_back({1004,false,false,false,true,whole(10),-1});
         names.emplace(1004, "Gallofree_Transport");
+    }
+    if (fixture == "fleet-unknown" || fixture.starts_with("fleet-strongest")) {
+        // GHUD-S104: one enemy owner with three fleets whose number alone is known. Two hold the same two types (a ship with a
+        // two-cell list picture and a small one), the third a type of its own that is also the strongest.
+        setup.fleets[2].members = {{7005,1003},{7006,1002}};
+        setup.fleets[3].members = {{7009,1003},{7010,1002}};
+        setup.fleets.push_back({605,enemy,101,{{7011,1000}},0});
+        for (auto& type : observer.types) type.superweapon = type.stealth_object = false;
+        traits[0].damage = whole(50);
+        names[1003] = "Acclamator_Assault_Ship";
+        if (fixture == "fleet-strongest-owners") {
+            // Two foreign owners at the planet: the second one's fleet holds only weaker ships.
+            const auto other = std::find_if(setup.players.begin(), setup.players.end(),
+                [&](const auto& player) { return player.player_id != observer_player && player.player_id != enemy; });
+            if (other != setup.players.end()) setup.fleets[3].owner = other->player_id;
+        }
+        if (fixture.starts_with("fleet-strongest")) {
+            const auto strongest = gc::bit(gc::Intelligence::strongest_ship);
+            for (auto& player : observer.players) player.default_intelligence |= strongest;
+            for (auto& record : observer.records) record.mask |= strongest;
+        }
     }
     if (const auto count = fleet_popup_fixture_size(fixture)) {
         // Explicit test art, including three portraits at every fleet size.

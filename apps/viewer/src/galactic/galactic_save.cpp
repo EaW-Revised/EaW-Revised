@@ -47,6 +47,9 @@ namespace {
 std::string utf8(const String& text) { return std::string(text.utf8().get_data()); }
 using galactic_view::ViewHints;
 using galactic_view::view_hints;
+std::int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 }
 std::filesystem::path save_directory(const GalacticMode::Options& options) {
     if (options.restore_save && !options.restore_save->directory.empty()) return options.restore_save->directory;
@@ -207,7 +210,7 @@ void GalacticSaveControls::publish_save() {
     request.name = pending_name_; request.overwrite = pending_overwrite_; request.quick = pending_quick_;
     request.autosave = pending_autosave_quit_;
     ViewHints hints{state_.acknowledged_battle_summary, state_.map_input.selected,
-        state_.briefing_conflict, state_.briefing_done, state_.fleet_order_for_save()};
+        state_.briefing_conflict, state_.briefing_done, state_.fleet_order_for_save(), {}, state_.story_gui_for_save()};
     const auto frame = state_.battle_dialog_frame();
     if (frame.auto_resolve_outcome
         && (frame.auto_resolve_outcome->invader == state_.galaxy->local.player || frame.auto_resolve_outcome->defender == state_.galaxy->local.player)
@@ -221,9 +224,10 @@ void GalacticSaveControls::publish_save() {
         if (!encoded) { show_modal(Modal::acknowledgement, core::format_diagnostic(encoded.error())); return; }
         hints.automatic_summary = std::move(encoded).value();
     }
+    if (state_.tactical) hints.battle = viewer::galactic::SavedBattleView{state_.conflict, request.seat, state_.tactical->save_view()};
     request.presentation_hints = view_hints(std::move(hints));
     token_ = state_.game->request_save(std::move(request));
-    token_since_ = std::chrono::steady_clock::now();
+    save_wait_.start(steady_ms(), state_.game->completed_tick());
     save_dialog_->frame->hide(); screen_ = Screen::escape;
     if (!state_.interactive) state_.game->advance_to(state_.game->completed_tick() + 1);
 }
@@ -296,8 +300,11 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
         saved_summary = std::move(decoded).value();
     }
     options.pacing = state_.interactive ? platform::LiveGameSession::Pacing::real_time : platform::LiveGameSession::Pacing::driven;
+    options.story_movies = state_.interactive;
     options.await_presentation = true;
     configure_galactic_tick_hash(options, options.pacing == platform::LiveGameSession::Pacing::real_time, false); // #8432
+    // AB-45: battles entered after a solo load follow the local profile too; a multiplayer save starts through its room.
+    if (!state_.options.lan_start && local_manual_abilities()) options.manual_ability_players = {state_.galaxy->local.player};
     // The recorded interactive seat is retained by the restored owner.
 
     auto started = platform::LiveGameSession::start(std::move(prepared), options);
@@ -317,6 +324,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     observe_world_selection();
     state_.release_battle_presentation(); state_.game->stop(); state_.game = std::move(started).value();
     state_.reset_story_gui(); // do not reuse another timeline's dialog state or feed cursors
+    state_.story_gui_restore = hints.story_gui; // SGC-19: the loaded script does not repeat the calls it made before the save
     // #10366: the battle prompt and its camera flight belong to the old timeline too. A kept "zoom reported" id would hold a
     // restored Begin's flight open forever, and a kept press latch would leave the restored prompt's buttons dead.
     state_.conflict_zoom_started = state_.conflict_zoom_reported = 0;
@@ -325,7 +333,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.apply_conflict_zoom_fade(0.0F);
     if (state_.battle_dialog) state_.battle_dialog->restart();
     state_.vote_trace = {};
-    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud = {}; state_.story_hud_cursor = 0; state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
+    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud.reset(); state_.story_hud_cursor = 0; state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
     state_.owner_lifetime = state_.game->lifetime(); galaxy_pause_ = false; paused_child_ = 0;
     const auto held_summary = first.summary_hold;
     if (held_summary && hints.acknowledgement.contains(held_summary))
@@ -338,12 +346,14 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     galactic_view::restart_hint_timeline(state_.advisor_hints); state_.hint_clock_seen = false; state_.hint_data_resolved = false;
     state_.galactic_hint_keys.clear(); state_.hint_sound.clear(); state_.jump_sound.clear(); // WGP-18: a held jump of the old timeline must not play for a reused fleet id
     state_.advisor_archive.clear(); ++state_.advisor_archive_revision;
+    state_.orbit_landing_view = {}; state_.orbit_landing_event_cursor = 0; // the loaded session counts its events and conflicts anew
     state_.audio_event_cursor = 0; state_.acknowledged_battle_summary = hints.acknowledgement; state_.presented_conflict.reset();
     state_.briefing_conflict = hints.briefing; state_.briefing_done = hints.briefing_done;
+    state_.restored_battle_view = hints.battle;
     state_.fleet_gui_indices = hints.fleet_indices; state_.fleet_layout_dirty = true;
     state_.map_input.selected = hints.selected; state_.selected_planet = hints.selected; state_.selected_hud = {};
     state_.held.clear(); state_.orbiting = false; state_.scrolling = false; state_.scroll_hold.end();
-    state_.displayed_snapshot.reset(); state_.published_snapshot.reset(); state_.unchanged_snapshot.reset(); state_.snapshot_events.clear(); state_.pause_guard = {}; state_.speed_guard.reset();
+    state_.displayed_snapshot.reset(); state_.published_snapshot.reset(); state_.unchanged_snapshot.reset(); state_.snapshot_events.clear(); state_.pause_guard = {}; state_.player_pause = {}; state_.speed_guard.reset();
     state_.corruption_visuals.reset(); state_.corruption_publication.reset();
     for (auto& particles : state_.corruption_particles) particles.reset();
     state_.corruption_lines.reset(); state_.corruption_paths.reset(); state_.corruption_path_quads = 0;
@@ -455,12 +465,17 @@ void GalacticSaveControls::service() {
             if (listing_) listing_->prioritize("Quick Save");
         } else { pending_quick_load_ = false; load("Quick Save"); }
     }
-    // #8807: a multiplayer save waits for a barrier with every other peer. One that does not answer gives up, so the
+    // #8807: a multiplayer save waits for a barrier with every other peer. One that comes to nothing gives up, so the
     // progress dialog (and with it Resume and the quit) is never held for ever.
-    if (token_ && state_.game && viewer::galactic::multiplayer_save_expired(state_.options.lan_match != nullptr,
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - token_since_).count())
-        && !state_.game->terminal_save_outcome(token_))
-        static_cast<void>(state_.game->cancel_save(token_, "Save failed: the other players did not answer in time."));
+    if (token_ && state_.game) {
+        const bool barrier_open = state_.game->save_barrier_open();
+        if (barrier_open) ++save_barrier_frames_;
+        const auto& match = state_.options.lan_match;
+        const bool player_missing = match && !barrier_open && viewer::galactic::lan_player_missing(match->view());
+        if (save_wait_.expired(match != nullptr, steady_ms(), state_.game->completed_tick(), barrier_open, player_missing)
+            && !state_.game->terminal_save_outcome(token_))
+            static_cast<void>(state_.game->cancel_save(token_, localized("TEXT_EAWR_SAVE_NO_ANSWER")));
+    }
     if (token_ && state_.game) if (const auto terminal = state_.game->terminal_save_outcome(token_)) {
         const auto& outcome = *terminal;
         if (pending_autosave_quit_) {
@@ -470,7 +485,7 @@ void GalacticSaveControls::service() {
             ++completed_saves_;
             // #8807: written from this PC's last agreed state after the match ended; the other players did not agree to it.
             show_modal(Modal::acknowledgement, outcome.local_continuation
-                ? localized("TEXT_SAVED_OK") + "\nThe match ended, so this save is from this PC only. It loads as a single-player game."
+                ? localized("TEXT_SAVED_OK") + "\n" + localized("TEXT_EAWR_SAVE_THIS_PC_ONLY")
                 : localized("TEXT_SAVED_OK"));
         } else show_modal(Modal::acknowledgement, outcome.diagnostic ? outcome.diagnostic->message : localized("TEXT_SAVE_FAILED"));
         token_ = 0;
@@ -522,7 +537,7 @@ std::string GalacticSaveControls::report_json() const {
         << ",\"screen\":" << galactic_detail::json(screen_ == Screen::save ? "save" : screen_ == Screen::load ? "load" : "escape")
         << ",\"modal\":" << static_cast<int>(modal_) << ",\"modal_admissions\":" << modal_admissions_
         << ",\"world_leaks\":" << (world_leaks_ + (visible() && state_.map_input.selected != menu_selection_ ? 1 : 0))
-        << ",\"requests_after_fade\":" << requests_after_fade_
+        << ",\"requests_after_fade\":" << requests_after_fade_ << ",\"save_barrier_frames\":" << save_barrier_frames_
         << ",\"quick_load_queued\":" << (queued_quick_load_ ? "true" : "false")
         << ",\"provider_seams\":[\"save-owner tutorial/movie/letterbox admission\",\"recording repository/admission\"]"
         << ",\"widget_failure\":" << galactic_detail::json(widget_failure_)

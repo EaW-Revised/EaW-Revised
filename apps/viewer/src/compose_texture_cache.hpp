@@ -9,12 +9,15 @@
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
+#include "texture_stream.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace eawr::presentation::godot_backend {
 
@@ -41,7 +45,7 @@ namespace eawr::presentation::godot_backend {
     return selector.transparent ? scene::TextureProcessing::none : scene::TextureProcessing::colour_mip_chain;
 }
 
-// The space compose's own policy for the BaseTexture (legacy #6725): every material gets a chain, the additive ones the
+// The policy of the space and the land compose for the BaseTexture (legacy #6725): every material gets a chain, the additive ones the
 // brightness-compensated one (as above) and the alpha-blended (non-additive transparent) ones the plain chain, as
 // retail's request does for every effect texture. texture_processing_for above keeps its #5989 meaning (no chain for the
 // alpha-blended effects) for the galaxy scene, which shares it (galactic_texture_chain.hpp).
@@ -57,23 +61,33 @@ namespace eawr::presentation::godot_backend {
     return normal_map ? scene::TextureProcessing::normal_mip_chain : scene::TextureProcessing::colour_mip_chain;
 }
 
+// How the texture library makes the chain of a processing; empty for none.
+[[nodiscard]] inline std::optional<assets::ChainKind> chain_kind(const scene::TextureProcessing processing) noexcept {
+    switch (processing) {
+    case scene::TextureProcessing::colour_mip_chain: return assets::ChainKind::colour;
+    case scene::TextureProcessing::normal_mip_chain: return assets::ChainKind::normal;
+    case scene::TextureProcessing::compensated_light_mip_chain: return assets::ChainKind::compensated_light;
+    case scene::TextureProcessing::power_of_two_mip_chain: return assets::ChainKind::power_of_two_colour;
+    case scene::TextureProcessing::none: break;
+    }
+    return std::nullopt;
+}
+
 // Decodes `path` for a compose that has no read-ahead (the fog-of-war capture path) and completes its chain the way the
 // read-ahead's reader would. Load-time only: never called while a battle is being played.
 [[nodiscard]] inline core::Result<assets::Texture> load_texture_chained(const vfs::Vfs& filesystem,
     const std::string_view path, const scene::TextureProcessing processing) {
     auto loaded = assets::load_texture(filesystem, path);
-    if (!loaded) return loaded;
-    switch (processing) {
-    case scene::TextureProcessing::colour_mip_chain: assets::extend_mip_chain(loaded.value(), assets::ChainKind::colour); break;
-    case scene::TextureProcessing::normal_mip_chain: assets::extend_mip_chain(loaded.value(), assets::ChainKind::normal); break;
-    case scene::TextureProcessing::compensated_light_mip_chain:
-        assets::extend_mip_chain(loaded.value(), assets::ChainKind::compensated_light);
-        break;
-    case scene::TextureProcessing::power_of_two_mip_chain:
-        assets::extend_mip_chain(loaded.value(), assets::ChainKind::power_of_two_colour);
-        break;
-    case scene::TextureProcessing::none: break;
-    }
+    if (const auto kind = chain_kind(processing); loaded && kind) assets::extend_mip_chain(loaded.value(), *kind);
+    return loaded;
+}
+
+// The same for a caller that can be in a running battle: the texture as its file has it, naming the chain that a worker of the
+// renderer makes for it (assets::want_mip_chain). It names none when no worker makes any.
+[[nodiscard]] inline core::Result<assets::Texture> load_texture_for_play(const vfs::Vfs& filesystem,
+    const std::string_view path, const scene::TextureProcessing processing) {
+    auto loaded = assets::load_texture(filesystem, path);
+    if (const auto kind = chain_kind(processing); loaded && kind && detail::worker_makes_chains()) assets::want_mip_chain(loaded.value(), *kind);
     return loaded;
 }
 
@@ -92,6 +106,9 @@ public:
         std::uint64_t hits{};         // requests served from the held copy
         std::uint64_t evictions{};    // held copies dropped after use or to stay within the budget
         std::uint64_t redecodes{};    // decodes of a path an eviction had dropped earlier
+        std::uint64_t redecodes_after_drain{};   // part of redecodes: the entry left in begin_decision's periodic drain
+        std::uint64_t redecodes_planned_later{}; // part of redecodes: the plan listed a later use when it was evicted
+        std::uint64_t reoffered{};    // evicted textures handed back to the read-ahead for a planned use
         std::uint64_t held_bytes{};   // mip payload currently held
         std::uint64_t peak_held_bytes{};
         std::uint64_t budget_bytes{unbounded_bytes};
@@ -119,15 +136,64 @@ public:
         }
     }
 
-    // During menu loading the read-ahead already walks the drawn surfaces
-    // in compose order. Remember the final decision that might need a key.
-    // These are eviction hints only. An unplanned request still runs its loader.
-    void plan_use(const std::string& path, const scene::TextureProcessing processing, const std::size_t decision) {
-        if (!path.empty()) last_use_[core::to_lower(key(path, processing))] = decision;
+    // A batch and its read-ahead belong to one immutable mount. Never let a shader
+    // resolved against another mount see this batch's entries or its workers.
+    [[nodiscard]] ComposeTextureCache* for_mount(const vfs::Vfs& filesystem) noexcept {
+        if (!mount_) mount_ = &filesystem;
+        return mount_ == &filesystem ? this : nullptr;
     }
 
-    void begin_decision(const std::size_t decision) {
+    // Without read-ahead the authored levels are held, with a chain still to come.
+    // They are not the completed texture that a read-ahead would leave here.
+    [[nodiscard]] std::string adapter_key(const std::string& path, scene::TextureProcessing processing) const {
+        // Preserve the binding kind even for authored pixels. A failed base
+        // request can hold a checkerboard, while a normal needs its flat fallback.
+        return prefetch_ ? key(path, processing) : "authored|" + key(path, processing);
+    }
+
+    // The base texture of a translated shader: the adapters' own, so both draw the same one. Like theirs it never makes a
+    // chain on the calling thread; without a read-ahead a worker of the renderer completes it. Only with the stream or the
+    // sharing of textures switched off (measurement) is it made here, or the shader would never get it.
+    [[nodiscard]] std::shared_ptr<const assets::Texture> shader_texture(const vfs::Vfs& filesystem,
+        const std::string& path) {
+        constexpr auto colour = scene::TextureProcessing::colour_mip_chain;
+        if (mount_ != &filesystem) {
+            auto loaded = detail::worker_makes_chains() ? load_texture_for_play(filesystem, path, colour)
+                                                        : load_texture_chained(filesystem, path, colour);
+            return loaded ? std::make_shared<const assets::Texture>(std::move(loaded.value())) : nullptr;
+        }
+        const bool here = prefetch_ == nullptr && !detail::worker_makes_chains();
+        auto held = get(here ? key(path, colour) : adapter_key(path, colour), [&]() -> std::optional<assets::Texture> {
+            auto loaded = here ? load_texture_chained(filesystem, path, colour) : decode(filesystem, path, colour);
+            if (!loaded) return std::nullopt;
+            return std::move(loaded.value());
+        });
+        // An adapter may cache its missing-texture checkerboard after a failed decode.
+        return held && !held->source.logical_path.empty() ? held : nullptr;
+    }
+
+    // Decisions ahead of the compose for which an evicted texture goes back to the readers.
+    static constexpr std::size_t reoffer_decisions = 32;
+
+    // The read-ahead already walks the drawn surfaces in compose order. Remember
+    // every decision that might need a key: which held texture is needed last, and
+    // which evicted one the readers should decode again. These are hints only. An
+    // unplanned request still runs its loader.
+    void plan_use(const std::string& path, const scene::TextureProcessing processing, const std::size_t decision) {
+        if (path.empty()) return;
+        const auto folded = core::to_lower(key(path, processing));
+        last_use_[folded] = decision;
+        auto& uses = uses_[folded];
+        if (!uses.empty() && uses.back() == decision) return;
+        uses.push_back(decision);
+        plan_[decision].push_back({path, processing, folded});
+    }
+
+    // `drain` (the menu battle) also releases finished pixels before the budget fills.
+    void begin_decision(const std::size_t decision, const bool drain = true) {
         decision_ = decision;
+        reoffer_upcoming();
+        if (!drain) return;
         // The menu can have hundreds of MiB of finished pixels while the
         // renderer builds the rest of the fleet. Periodically drain those,
         // leaving attachments outside the hull plan to the ordinary budget.
@@ -136,7 +202,7 @@ public:
         auto cursor = order_.end();
         while (stats_.held_bytes > tail && cursor != order_.begin()) {
             const auto victim = std::prev(cursor);
-            cursor = !victim->planned || victim->last_decision >= decision ? victim : evict(victim);
+            cursor = !victim->planned || victim->last_decision >= decision ? victim : evict(victim, 1U);
         }
     }
 
@@ -151,6 +217,7 @@ public:
         const auto& path = last_use_.empty() ? request : folded;
         if (const auto found = index_.find(path); found != index_.end()) {
             if (decision_ > found->second->last_decision) found->second->planned = false;
+            note_ask(*found->second);
             order_.splice(order_.begin(), order_, found->second);
             ++stats_.hits;
             return found->second->texture;
@@ -158,25 +225,23 @@ public:
         std::optional<assets::Texture> decoded = load();
         if (!decoded) return nullptr;
         ++stats_.decodes;
-        if (evicted_.erase(path) != 0) ++stats_.redecodes;
+        if (const auto gone = evicted_.find(path); gone != evicted_.end()) {
+            ++stats_.redecodes;
+            if ((gone->second.flags & 1U) != 0) ++stats_.redecodes_after_drain;
+            if ((gone->second.flags & 2U) != 0) ++stats_.redecodes_planned_later;
+            evicted_.erase(gone);
+        }
         auto texture = std::make_shared<const assets::Texture>(std::move(*decoded));
         const std::uint64_t bytes = payload_bytes(*texture);
         const auto planned = last_use_.find(path);
         order_.push_front({path, texture, bytes, planned == last_use_.end() ? decision_ : planned->second,
                            planned != last_use_.end() && planned->second >= decision_});
         index_.emplace(path, order_.begin());
+        note_ask(order_.front());
         stats_.held_bytes += bytes;
         // The newest entry always stays: one texture over the budget is held until the next request replaces it.
         while (stats_.held_bytes > stats_.budget_bytes && order_.size() > 1) {
-            auto victim = std::prev(order_.end());
-            if (!last_use_.empty()) {
-                // Prefer the oldest finished entry. Keep the newest even when
-                // oversized and fall back to LRU if all still have consumers.
-                for (auto it = victim; it != order_.begin(); --it) {
-                    if (it->last_decision < decision_) { victim = it; break; }
-                }
-            }
-            evict(victim);
+            evict(last_use_.empty() ? std::prev(order_.end()) : furthest_next_use());
         }
         if (stats_.held_bytes > stats_.peak_held_bytes) stats_.peak_held_bytes = stats_.held_bytes;
         return texture;
@@ -185,12 +250,13 @@ public:
     // Where a miss gets its decode: a read-ahead (scene::TexturePrefetch, owned by the caller and outliving its use here)
     // when one is set, else assets::load_texture on the calling thread. Same result either way, except that `processing`
     // (a mip chain, tens of milliseconds for a 2048 texture) is only ever applied beside a read-ahead: without one (a
-    // reinforcement composed during the battle, the Safe render thread) the texture is returned as decoded, so no
+    // reinforcement composed during the battle, the Safe render thread) the texture is returned as decoded and only names
+    // the chain it is to get. The renderer has a worker make that and draws the authored levels meanwhile, so no
     // gameplay-time step grows by the chain's cost.
     void set_prefetch(scene::TexturePrefetch* prefetch) noexcept { prefetch_ = prefetch; }
     [[nodiscard]] core::Result<assets::Texture> decode(const vfs::Vfs& filesystem, const std::string_view path,
         const scene::TextureProcessing processing = scene::TextureProcessing::none) const {
-        if (prefetch_ == nullptr) return assets::load_texture(filesystem, path);
+        if (prefetch_ == nullptr) return load_texture_for_play(filesystem, path, processing);
         auto decoded = prefetch_->acquire(path, processing);
         // Fallback decodes (including cache re-reads) missed the reader's digest pass. Hash the final
         // mip chain once while it is hot, before sharing the immutable pixels across surface uploads.
@@ -213,16 +279,82 @@ public:
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
 private:
+    const vfs::Vfs* mount_{};
     struct Entry final {
         std::string path;
         std::shared_ptr<const assets::Texture> texture;
         std::uint64_t bytes{};
         std::size_t last_decision{};
         bool planned{};
+        std::optional<std::size_t> last_asked{}; // the decision that asked for it last
+        std::uint32_t outside_plan{};          // decisions that asked for it although the plan does not list them
     };
 
-    std::list<Entry>::iterator evict(const std::list<Entry>::iterator victim) {
-        evicted_.insert(victim->path);
+    // The first planned use of `path` at or after the current decision, or none.
+    [[nodiscard]] std::optional<std::size_t> next_use(const std::string& path) const {
+        const auto uses = uses_.find(path);
+        if (uses == uses_.end()) return std::nullopt;
+        const auto next = std::lower_bound(uses->second.begin(), uses->second.end(), decision_);
+        return next == uses->second.end() ? std::nullopt : std::optional(*next);
+    }
+
+    void note_ask(Entry& entry) {
+        if (entry.last_asked == decision_) return;
+        entry.last_asked = decision_;
+        if (!last_use_.empty() && next_use(entry.path) != decision_) ++entry.outside_plan;
+    }
+
+    // The held entry whose next planned use is furthest away (the plan lists the uses of a texture in compose order), never
+    // the newest. A texture the current decision asked for or still draws stays: its later surfaces, damage decals and
+    // attached weapon models name the same hull textures. An entry with no use left goes first, the oldest first, unless
+    // several decisions asked for it outside the plan (the shield textures every ship type names): the plan cannot say
+    // when it is needed again, so it counts as needed some decisions ahead.
+    [[nodiscard]] std::list<Entry>::iterator furthest_next_use() {
+        constexpr std::size_t none = std::numeric_limits<std::size_t>::max();
+        constexpr std::size_t shared_distance = 64;
+        auto best = std::prev(order_.end());
+        std::size_t best_distance = 0;
+        for (auto it = std::prev(order_.end()); it != order_.begin(); --it) { // the newest stays
+            std::size_t distance = none;
+            if (it->last_asked == decision_) distance = 0;
+            else if (const auto next = next_use(it->path)) distance = *next - decision_;
+            else if (it->outside_plan >= 2) distance = shared_distance;
+            if (distance > best_distance) { best = it; best_distance = distance; }
+            if (distance == none) break; // the oldest with no use left
+        }
+        return best;
+    }
+
+    struct PlannedUse final {
+        std::string path;
+        scene::TextureProcessing processing{};
+        std::string key; // as held: lower case with the processing suffix
+    };
+    struct Evicted final {
+        unsigned flags{};
+        std::optional<std::size_t> reoffered_for; // the decision the readers were last asked to decode it for
+    };
+
+    // An evicted texture the plan names again soon is decoded by the readers beside the compose, not by the compose
+    // step that asks. Only the next few decisions: the readers' window is small and nearer textures must not wait.
+    void reoffer_upcoming() {
+        if (prefetch_ == nullptr || evicted_.empty()) return;
+        for (auto at = plan_.lower_bound(decision_); at != plan_.end() && at->first <= decision_ + reoffer_decisions; ++at) {
+            for (const PlannedUse& use : at->second) {
+                const auto gone = evicted_.find(use.key);
+                if (gone == evicted_.end()) continue;
+                if (gone->second.reoffered_for && *gone->second.reoffered_for >= decision_) continue;
+                gone->second.reoffered_for = at->first;
+                prefetch_->offer(use.path, at->first, use.processing);
+                ++stats_.reoffered;
+            }
+        }
+    }
+
+    std::list<Entry>::iterator evict(const std::list<Entry>::iterator victim, const unsigned cause = 0U) {
+        unsigned flags = cause;
+        if (next_use(victim->path)) flags |= 2U;
+        evicted_[victim->path] = {flags, std::nullopt};
         stats_.held_bytes -= victim->bytes;
         ++stats_.evictions;
         index_.erase(victim->path);
@@ -237,8 +369,10 @@ private:
 
     std::list<Entry> order_;  // most recently used first
     std::unordered_map<std::string, std::list<Entry>::iterator> index_;
-    std::unordered_set<std::string> evicted_;
+    std::unordered_map<std::string, Evicted> evicted_; // not held now; erased when decoded again
     std::unordered_map<std::string, std::size_t> last_use_;
+    std::unordered_map<std::string, std::vector<std::size_t>> uses_;
+    std::map<std::size_t, std::vector<PlannedUse>> plan_; // by decision, in compose order
     std::size_t decision_{};
     Stats stats_;
     scene::TexturePrefetch* prefetch_{};

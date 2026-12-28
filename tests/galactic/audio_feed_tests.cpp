@@ -6,6 +6,8 @@
 #include "eawr/presentation/audio/galactic.hpp"
 #include <array>
 #include <chrono>
+#include <filesystem>
+#include <string>
 
 using namespace galactic_test;
 using eawr::platform::LiveGameSession;
@@ -296,6 +298,40 @@ void retained_feedback() {
     live->stop();
 }
 
+std::string unlock_cue_saves() {
+    const auto path = (std::filesystem::temp_directory_path() / "eawr-unlock-cue-saves").generic_u8string();
+    return {path.begin(), path.end()};
+}
+
+// SND-68, legacy #3633: loading a game replays the technology changes it was saved with, and none of them is a new unlock.
+// `played` has already given its one cue at tick 4 and holds the unlocked types.
+void unlock_cue_after_reload(LiveGameSession& played, const std::size_t workers) {
+    const auto request_name = "Unlock cue " + std::to_string(workers);
+    const auto target = played.completed_tick() + 1;
+    eawr::platform::LiveSaveRequest request;
+    request.seat = {1}; request.name = request_name; request.overwrite = true;
+    const auto token = played.request_save(std::move(request));
+    played.advance_to(target);
+    expect(played.wait_for(target, 10s) && played.wait_save(token, 10s), "the game saves after its unlock");
+    auto prepared = played.prepare_load(request_name, false);
+    expect(bool(prepared), "the saved unlock loads");
+    if (!prepared) { std::cerr << prepared.error().message << '\n'; return; }
+    auto options = LiveGameSession::Options{.workers = workers, .pacing = LiveGameSession::Pacing::driven};
+    options.saves.directory = unlock_cue_saves();
+    auto restored = LiveGameSession::start(std::move(prepared).value(), options);
+    expect(bool(restored), "the loaded game starts");
+    if (!restored) { std::cerr << restored.error().message << '\n'; return; }
+    auto& loaded = *restored.value();
+    loaded.advance_to(target + 4);
+    expect(loaded.wait_for(target + 4, 10s), "the loaded game goes on");
+    expect(loaded.frame().latest->player_economy()->players[0].current_tech == 3, "the loaded game has the technology");
+    const auto after = loaded.galactic_events_after(0);
+    expect(!after.incomplete && std::none_of(after.events.begin(), after.events.end(), [](const auto& row) {
+        return row.construction_options_player.has_value();
+    }), "a loaded game plays no construction cue for what was unlocked before the save");
+    loaded.stop();
+}
+
 void construction_unlock_cues() {
     namespace audio = eawr::presentation::audio;
     const auto whole = [](std::int64_t value) { return eawr::sim::math::Fixed::from_raw(value * eawr::sim::math::Fixed::scale); };
@@ -351,7 +387,9 @@ void construction_unlock_cues() {
             });
         }
         const auto planet = std::find_if(setup.planets.begin(), setup.planets.end(), [](const auto& p) { return p.owner == 1; })->id;
-        auto live = LiveGameSession::start(setup, {.workers = workers, .pacing = LiveGameSession::Pacing::driven});
+        auto options = LiveGameSession::Options{.workers = workers, .pacing = LiveGameSession::Pacing::driven};
+        options.saves.directory = unlock_cue_saves();
+        auto live = LiveGameSession::start(setup, options);
         expect(bool(live), "unlock cue fixture starts");
         if (!live) { std::cerr << live.error().message << '\n'; continue; }
         auto& session = *live.value();
@@ -386,6 +424,7 @@ void construction_unlock_cues() {
         expect(std::none_of(repeated.events.begin(), repeated.events.end(), [](const auto& p) {
             return p.construction_options_player.has_value();
         }), "already unlocked types do not emit another cue");
+        if (local == 1 && unlock) unlock_cue_after_reload(session, workers);
         session.stop();
     }
 }
@@ -477,6 +516,7 @@ int main() {
     expect(retained.events.size() == 1, "event output remains readable after stop");
     frozen_galaxy_control_events(initial);
     construction_unlock_cues();
+    std::filesystem::remove_all(unlock_cue_saves());
     corruption_feedback();
     approach_feedback();
     native_staging_feedback();

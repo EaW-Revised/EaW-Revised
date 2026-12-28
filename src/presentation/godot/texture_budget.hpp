@@ -8,7 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::godot_backend::detail {
@@ -92,6 +95,54 @@ public:
         std::lock_guard lock(mutex_);
         state_.resident_bytes += bytes;
     }
+    // Admission on the render caller, before submitting any work. The device counter
+    // can lag during loading, so also respect the upload ledger and outstanding jobs.
+    [[nodiscard]] bool fits_optional(const std::uint64_t bytes, const std::uint64_t held,
+                                     const std::uint64_t frame) const {
+        std::lock_guard lock(mutex_);
+        return fits(bytes, held, frame);
+    }
+    [[nodiscard]] bool reserve(const std::uint64_t bytes, const std::uint64_t held, const std::uint64_t frame) {
+        std::lock_guard lock(mutex_);
+        if (!fits(bytes, held, frame)) return false;
+        reserved_ += bytes;
+        return true;
+    }
+    // A worker's finished RID can appear in the device counter even before
+    // installation. Do not count it a second time as non-texture memory.
+    void made(const std::uint64_t bytes) {
+        std::lock_guard lock(mutex_);
+        ready_ += bytes;
+    }
+    void unreserve(const std::uint64_t bytes, const std::uint64_t made_bytes,
+                   const std::optional<std::uint64_t> released_frame = {}) {
+        std::lock_guard lock(mutex_);
+        reserved_ -= bytes;
+        ready_ -= made_bytes;
+        if (released_frame && made_bytes) released(made_bytes, *released_frame);
+    }
+    // Owners register and retire on the render caller. Release outside the
+    // accounting lock: dropping a last reference updates this same budget.
+    struct OptionalTextures {
+        virtual void release_optional_textures() = 0;
+    protected:
+        ~OptionalTextures() = default;
+    };
+    void on_pressure(OptionalTextures& owner) { optional_.insert(&owner); }
+    void forget(OptionalTextures& owner) { optional_.erase(&owner); }
+    void shed_optional() {
+        if (optional_.empty()) return;
+        {
+            std::lock_guard lock(mutex_);
+            if (!state_.device_bytes || (state_.resident_bytes <= state_.texture_budget
+                && reserved_ <= state_.texture_budget - state_.resident_bytes)) return;
+        }
+        while (!optional_.empty()) {
+            auto* owner = *optional_.begin();
+            optional_.erase(optional_.begin());
+            owner->release_optional_textures();
+        }
+    }
     // Releases carry the frame they happen in (the engine's frames drawn), so freed memory is
     // left out of `other_bytes` for release_frames frames from its own release, wherever in the
     // frame it happened. An empty pool starts over from the detail setting: the next battle may
@@ -124,7 +175,7 @@ public:
         counter_live_ = device_in_use != 0;
         if (frame >= pending_frame_ + release_frames) pending_bytes_ = 0;
         if (device_in_use != 0) {
-            const std::uint64_t held = state_.resident_bytes + pending_bytes_;
+            const std::uint64_t held = state_.resident_bytes + pending_bytes_ + ready_;
             state_.other_bytes = device_in_use > held ? device_in_use - held : 0;
         }
         update_budget();
@@ -140,6 +191,17 @@ public:
     void rebuild_failed() {
         std::lock_guard lock(mutex_);
         ++state_.rebuild_failures;
+    }
+    // A renderer over budget has resources to take off the card but still waits for their snapshots. The drop is
+    // process-wide and stays, so for that room no renderer makes it deeper. The waiting renderer says so every frame;
+    // the last word holds for one measure period, by when the freed memory has left the device counter.
+    void hold(const std::uint64_t frame) {
+        std::lock_guard lock(mutex_);
+        held_until_ = frame + measure_frames;
+    }
+    [[nodiscard]] bool held(const std::uint64_t frame) const {
+        std::lock_guard lock(mutex_);
+        return frame < held_until_;
     }
     // One level deeper; false when already at the deepest drop (counted once per call).
     [[nodiscard]] bool raise() {
@@ -163,7 +225,7 @@ public:
         std::lock_guard lock(mutex_);
         state_ = {};
         override_ = false;
-        pending_bytes_ = pending_frame_ = measured_frame_ = 0;
+        pending_bytes_ = pending_frame_ = measured_frame_ = held_until_ = 0;
         measured_ = counter_live_ = false;
     }
 
@@ -187,6 +249,13 @@ public:
     }
 
 private:
+    [[nodiscard]] bool fits(const std::uint64_t bytes, const std::uint64_t held, const std::uint64_t frame) const {
+        if (state_.source == "off") return true;
+        if (!state_.device_bytes || frame < held_until_ || state_.drop > state_.minimum_drop) return false;
+        const auto limit = usable_device_budget_bytes(state_.device_bytes);
+        const auto used = std::max(held, state_.resident_bytes + state_.other_bytes);
+        return used <= limit && reserved_ <= limit - used && bytes <= limit - used - reserved_;
+    }
     void apply_device(const std::uint64_t bytes, std::string source) {
         state_.device_bytes = bytes;
         state_.source = std::move(source);
@@ -203,8 +272,10 @@ private:
 
     mutable std::mutex mutex_;
     State state_{};
+    std::uint64_t reserved_{}, ready_{};
+    std::set<OptionalTextures*> optional_;
     bool override_{};
-    std::uint64_t pending_bytes_{}, pending_frame_{}, measured_frame_{};
+    std::uint64_t pending_bytes_{}, pending_frame_{}, measured_frame_{}, held_until_{};
     bool measured_{}, counter_live_{};
 };
 
@@ -218,12 +289,19 @@ public:
 
     [[nodiscard]] bool behind(const std::uint32_t drop) const { return pending_ || applied_ != drop; }
 
+    // A texture made elsewhere enters the pool with `dropped` mips left out. The drop may have risen, and this renderer's
+    // other textures may have reached it, while the texture was being made: the in-frame rebuild then goes on for it.
+    void arrived(const TextureBudget& budget, const TextureBudget::MipEdges& edges, const std::uint32_t dropped) {
+        if (TextureBudget::usable_drop(edges, budget.drop()) > dropped) pending_ = true;
+    }
+
     // At upload time (loading): over budget, the drop rises a level at a time until the pool fits
     // or the deepest drop is reached, and then every texture reaches the drop, including those an
     // unfinished in-frame rebuild had not yet reached.
     template <class Apply>
-    void at_upload(TextureBudget& budget, Apply&& apply) {
-        if (!budget.over()) return;
+    void at_upload(TextureBudget& budget, const std::uint64_t frame, Apply&& apply) {
+        budget.shed_optional();
+        if (budget.held(frame) || !budget.over()) return;
         while (budget.over() && budget.raise()) apply(unbounded);
         if (behind(budget.drop())) advance(budget, apply, unbounded);
     }
@@ -234,12 +312,14 @@ public:
     // Returns remaining pressure only when measurement/drop work runs. Fitting frames
     // between measurements need no extra budget query for demand residency.
     bool at_frame(TextureBudget& budget, const std::uint64_t frame, InUse&& in_use, Apply&& apply) {
+        if (budget.held(frame)) return false;
         if (behind(budget.drop())) {
             advance(budget, apply, TextureBudget::rebuilds_per_frame);
             return budget.over();
         }
         if (!budget.due(frame)) return false;
         budget.measure(in_use(), frame);
+        budget.shed_optional();
         const bool pressure = budget.over();
         if (pressure && budget.raise()) advance(budget, apply, TextureBudget::rebuilds_per_frame);
         return pressure && budget.over();
@@ -256,6 +336,13 @@ private:
     std::uint32_t applied_{};
     bool pending_{};
 };
+
+// A job that makes a texture at the drop of the moment it runs, not of the moment it was queued: a job can wait in the queue
+// until the pool has long reached a deeper drop.
+template <class Make>
+[[nodiscard]] auto at_current_drop(const TextureBudget& budget, Make make) {
+    return [&budget, make = std::move(make)] { return make(budget.drop()); };
+}
 
 [[nodiscard]] inline TextureBudget& texture_budget() {
     static TextureBudget budget;

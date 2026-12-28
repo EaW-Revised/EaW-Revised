@@ -32,6 +32,7 @@ void expect(bool value, const std::string& message);
 using eawr::testing::result_code_colon::require;
 Fixed units(std::int64_t value);
 void object_turn_only_command_log();
+void command_coordinates_are_exact();
 tactical::TacticalSetup setup();
 tactical::TacticalContent content();
 std::vector<tactical::SeatBinding> bindings(std::uint32_t peers);
@@ -45,6 +46,7 @@ std::string agreement(std::uint32_t peers, std::uint64_t delay, std::size_t work
     std::optional<eawr::testing::WanProfile> wan);
 void missing_and_faults();
 void strict_codec_and_admission();
+void batch_digest_window();
 std::string lan_click_latency(std::uint64_t delay, std::size_t workers, unsigned handoff);
 void monitor_quit_and_options();
 void chained_departures();

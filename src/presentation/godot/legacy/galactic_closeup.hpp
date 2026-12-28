@@ -6,10 +6,11 @@
 namespace eawr::presentation::godot_backend::legacy::galactic_closeup {
 
 // CEM-14: independent body/cloud composition, using the existing scene light,
-// authored tangent frame and scene-owned animation/effect clock.
+// authored tangent frame and scene-owned animation/effect clock. Night begins at the terminator and is full a 32nd of the
+// way behind it; the light scale dims the fill light and not the sun.
 inline constexpr std::string_view body_source = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D NormalTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D CloudTexture : filter_linear_mipmap, repeat_enable;
@@ -63,7 +64,7 @@ void vertex() {
         dot(probe, eawr_sph_fill_g * probe), dot(probe, eawr_sph_fill_b * probe));
     eawr_fill = clamp(eawr_diffuse * sh * eawr_light_scale.rgb * eawr_unit_light_scale
         + eawr_emissive, 0.0, 1.0);
-    eawr_night = clamp(dot(world_normal, -eawr_light_direction), 0.0, 1.0);
+    eawr_night = clamp(-32.0 * dot(world_normal, eawr_light_direction), 0.0, 1.0);
     eawr_rim = 2.0 * pow(abs(1.0 - dot(world_normal, toward_eye)), eawr_atmosphere_power)
         * eawr_atmosphere.a;
     eawr_cloud_uv = UV + vec2(eawr_effect_time * eawr_cloud_scroll_rate, 0.0);
@@ -74,7 +75,7 @@ void fragment() {
     vec4 normal_texel = texture(NormalTexture, UV);
     vec3 surface_normal = normal_texel.rgb * 2.0 - 1.0;
     vec3 surface_light = clamp(dot(surface_normal, eawr_tangent_light), 0.0, 1.0)
-        * eawr_diffuse * eawr_light_diffuse * eawr_light_scale.rgb * eawr_unit_light_scale + eawr_fill;
+        * eawr_diffuse * eawr_light_diffuse + eawr_fill;
     vec3 surface_colour = texture(BaseTexture, UV).rgb + eawr_atmosphere.rgb * day * eawr_rim;
     vec3 body = 2.0 * surface_light * surface_colour * (day + eawr_night_visibility * eawr_night);
     body += pow(clamp(dot(surface_normal, eawr_tangent_half), 0.0, 1.0), 16.0)
@@ -82,14 +83,14 @@ void fragment() {
     vec4 cloud = texture(CloudTexture, eawr_cloud_uv);
     vec3 cloud_normal = texture(CloudNormalTexture, eawr_cloud_uv).rgb * 2.0 - 1.0;
     vec3 cloud_light = clamp(dot(cloud_normal, eawr_tangent_light), 0.0, 1.0)
-        * eawr_light_diffuse * eawr_light_scale.rgb * eawr_unit_light_scale;
+        * eawr_light_diffuse;
     vec3 cloud_colour = 2.0 * (cloud.rgb * cloud_light + eawr_fill) * day * eawr_cloud_visibility;
     // CEM-14: authored visibility scales the colour and the blend independently.
     ALBEDO = eawr_stored_albedo(mix(body, cloud_colour, day * cloud.a * eawr_cloud_visibility));
 }
 )GODOT";
 
-// CEM-15: the city-light shell has its own cloud mask and night-side weight.
+// CEM-15: the city-light shell has its own cloud mask and the same sharp night-side weight.
 // The base coordinates do not scroll and no texture alpha attenuates the glow.
 inline constexpr std::string_view lights_source = R"GODOT(
 shader_type spatial;
@@ -108,7 +109,7 @@ vec3 eawr_stored_albedo(vec3 stored_rgb) {
 }
 void vertex() {
     vec3 world_normal = normalize(mat3(MODEL_MATRIX) * NORMAL);
-    eawr_night = clamp(dot(world_normal, -eawr_light_direction), 0.0, 1.0);
+    eawr_night = clamp(-32.0 * dot(world_normal, eawr_light_direction), 0.0, 1.0);
     eawr_cloud_uv = UV + vec2(eawr_effect_time * eawr_cloud_scroll_rate, 0.0);
 }
 void fragment() {

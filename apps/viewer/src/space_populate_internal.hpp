@@ -1,11 +1,13 @@
 #pragma once
 
 #include "space_populate.hpp"
+#include "render_profile.hpp"
 #include "land_point_models.hpp"
 #include "shader_activation_owner.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/scene/scene.hpp"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -91,6 +93,34 @@ struct SpacePopulation::ComposeOwner final {
     return scene::classify_live_unit(placement, std::move(tags), ability_proxy_owner, mesh_detail);
 }
 
+// Only the labelled debug view fits its ship. Tactical reach stays fixed as the camera moves.
+[[nodiscard]] constexpr float space_shadow_reach(RenderProfile profile, float debug_farthest, float far_plane) {
+    const float reach = debug_farthest > 0.0F ? std::max(debug_farthest * 1.1F, 1.0F)
+                                              : shadow_settings(profile, true).max_distance;
+    return std::min(reach, far_plane);
+}
+
+[[nodiscard]] inline GodotRenderer::LightingState space_shadow_settings(RenderProfile profile, float max_distance) {
+    GodotRenderer::LightingState state;
+    state.shadow_max_distance = max_distance;
+    const auto quality = shadow_settings(profile, true);
+    state.shadow_atlas_size = quality.atlas_size;
+    state.shadow_filter = quality.high_filter ? GodotRenderer::ShadowFilter::soft_high
+                                            : GodotRenderer::ShadowFilter::soft_medium;
+    // Four blended cascades keep the profile's near split depths while the
+    // last cascade covers space's longer reach (#231). Godot scales the PCF
+    // kernel and depth bias by blur: its RenderingServer default of zero
+    // disables both (#667). Use the land path's small effective depth bias
+    // so lit hulls clear self-shadow acne without detaching contact shadows.
+    state.shadow_layout = GodotRenderer::ShadowLayout::parallel_4_splits;
+    state.shadow_split_offsets = quality.split_offsets;
+    state.shadow_blend_splits = true;
+    state.shadow_blur = 1.0F;
+    state.shadow_bias = 0.05F;
+    state.shadow_normal_bias = 5.0F;
+    return state;
+}
+
 namespace space_populate_detail {
 [[nodiscard]] GodotRenderer::LightingState lighting_state(const SpacePopulation::Options& options, float max_distance);
 } // namespace space_populate_detail
@@ -101,6 +131,5 @@ constexpr std::array<std::string_view, 1> model_suffixes{".alo"};
 [[nodiscard]] bool ieq(std::string_view left, std::string_view right);
 [[nodiscard]] std::string probe(scene::VfsAssetCache& cache, std::string_view root, std::string_view name,
                                 std::span<const std::string_view> suffixes);
-[[nodiscard]] assets::Texture placeholder_texture();
 
 } // namespace eawr::presentation::godot_backend

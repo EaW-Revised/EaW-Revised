@@ -184,7 +184,7 @@ void exact_labels() {
         {FailureStage::reflection, "reflection"}, {FailureStage::technique_admission, "technique_admission"},
         {FailureStage::godot_admission, "godot_admission"}, {FailureStage::cache_read, "cache_read"},
         {FailureStage::cache_write, "cache_write"}}};
-    constexpr std::array<std::pair<Reason, std::string_view>, 23> reason_labels{{
+    constexpr std::array<std::pair<Reason, std::string_view>, 27> reason_labels{{
         {Reason::opted_out, "opted_out"}, {Reason::malformed_policy, "malformed_policy"},
         {Reason::unsupported_profile, "unsupported_profile"}, {Reason::unsupported_state, "unsupported_state"},
         {Reason::unsupported_semantic, "unsupported_semantic"}, {Reason::unsupported_option, "unsupported_option"},
@@ -196,7 +196,8 @@ void exact_labels() {
         {Reason::admission_failure, "admission_failure"}, {Reason::link_failure, "link_failure"},
         {Reason::no_fallback, "no_fallback"}, {Reason::missing_effect, "missing_effect"},
         {Reason::cache_failure, "cache_failure"}, {Reason::budget_exceeded, "budget_exceeded"},
-        {Reason::cancelled, "cancelled"}}};
+        {Reason::cancelled, "cancelled"}, {Reason::source_effect, "source_effect"}, {Reason::failed_before, "failed_before"},
+        {Reason::translator_stopped, "translator_stopped"}, {Reason::unsupported_technique, "unsupported_technique"}}};
     constexpr std::array<std::pair<Route, std::string_view>, 4> route_labels{{
         {Route::translated, "translated"}, {Route::hand_adapter_approximation, "hand_adapter_approximation"},
         {Route::surface_omitted, "surface_omitted"}, {Route::missing_effect_green, "missing_effect_green"}}};
@@ -209,7 +210,7 @@ void exact_labels() {
         {CoordinateSpace::unknown, "unknown"}, {CoordinateSpace::source_text, "source_text"},
         {CoordinateSpace::compiled_effect, "compiled_effect"}, {CoordinateSpace::compiled_stage, "compiled_stage"}}};
     static_assert(phase_labels.size() == static_cast<std::size_t>(FailureStage::cache_write) + 1);
-    static_assert(reason_labels.size() == static_cast<std::size_t>(Reason::cancelled) + 1);
+    static_assert(reason_labels.size() == static_cast<std::size_t>(Reason::unsupported_technique) + 1);
     static_assert(route_labels.size() == static_cast<std::size_t>(Route::missing_effect_green) + 1);
     static_assert(severity_labels.size() == static_cast<std::size_t>(Severity::error) + 1);
     static_assert(form_labels.size() == static_cast<std::size_t>(SelectedForm::unknown) + 1);
@@ -233,9 +234,14 @@ void exact_labels() {
         exact("coordinates", label);
     }
 }
+void log_lines() {
+    const auto line = refusal_line("invented\nEAWR second line\r\x1b[31m\"\\\xc3\xa9", to_string(Reason::compile_failure));
+    REQUIRE(line == "invented\\x0aEAWR second line\\x0d\\x1b[31m\\x22\\x5c\\xc3\\xa9 is not translated: compile_failure");
+    REQUIRE(refusal_line("data/art/shaders/invented", "unknown") == "data/art/shaders/invented is not translated: unknown");
+}
 } // namespace
 int main() {
-    try { routes_and_causes(); grouping(); locations(); budgets_and_escaping(); typed_taxonomy(); exact_labels(); }
+    try { routes_and_causes(); grouping(); locations(); budgets_and_escaping(); typed_taxonomy(); exact_labels(); log_lines(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;
 }

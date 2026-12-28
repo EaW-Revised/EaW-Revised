@@ -99,7 +99,10 @@ public:
     // Gameplay refusals at the executing sealed tick, including tactical input for a closed conflict.
     // These are also published in the completed tick diagnostics; static wire admission remains fatal.
     [[nodiscard]] const std::vector<core::Diagnostic>& refused() const noexcept { return refused_; }
-    [[nodiscard]] std::span<const sim::SeatId> clock_refusals() const noexcept { return clock_refusals_; }
+    // The seats whose pause (the debounce) or speed change (the budget) the executing tick refused, each seat once.
+    // Two lists, so a refusal releases only the request it answers (#7992).
+    [[nodiscard]] std::span<const sim::SeatId> pause_refusals() const noexcept { return pause_refusals_; }
+    [[nodiscard]] std::span<const sim::SeatId> speed_refusals() const noexcept { return speed_refusals_; }
     [[nodiscard]] const campaign::GameSession& game() const noexcept { return *game_; }
 
 private:
@@ -115,7 +118,7 @@ private:
     GalacticAdapterOptions options_;
     GalacticClockLimiter clock_limiter_;
     std::optional<sim::SeatId> pause_actor_;
-    std::vector<sim::SeatId> clock_refusals_;
+    std::vector<sim::SeatId> pause_refusals_, speed_refusals_;
     std::vector<sim::galactic::Seat> roster_; // the agreed seat table when the adapter is made (humans admitted into a loaded save included), ascending seat identity
     bool debug_commands_{};
     EngineSource engine_source_;

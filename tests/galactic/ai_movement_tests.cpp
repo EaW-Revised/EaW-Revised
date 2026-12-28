@@ -36,14 +36,14 @@
 
 namespace eawr::script::foc::ai {
 struct EngineContractAccess {
-    static void movement_fixture(Engine& engine, const GoalType& definition) {
+    static void movement_fixture(Engine& engine, const GoalType& definition, std::vector<sim::EntityId> units = {20, 21, 22}) {
         PlayerAi player; player.player = 1; player.galactic = true;
         Goal goal; goal.id = 7; goal.function = 0; player.active.push_back(goal);
         GoalFunctionEntry function; function.goal = &definition; player.functions.push_back(function);
         engine.players_.push_back(std::move(player));
         Plan plan; plan.goal = 7; plan.id = galactic_id_base(0) | 7; plan.player = 1; plan.instance = galactic_instance_base(0); plan.taskforces = {galactic_id_base(0) | 8};
         engine.players_.back().running.emplace(plan.id, plan); engine.players_.back().plan_of_instance.emplace(plan.instance, plan.id);
-        TaskForce force; force.id = galactic_id_base(0) | 8; force.plan = plan.id; force.units = {20, 21, 22}; force.galactic_fleet = 10;
+        TaskForce force; force.id = galactic_id_base(0) | 8; force.plan = plan.id; force.units = std::move(units); force.galactic_fleet = 10;
         engine.players_.back().taskforces.emplace(force.id, std::move(force));
         auto& retained = engine.players_.back(); retained.slot = 0; retained.next_plan_local = 8; retained.next_taskforce_local = 9; retained.next_instance_local = 1;
 
@@ -230,6 +230,52 @@ function Capability(force) Capable = force.Is_Raid_Capable() end
             "ordinary accepted movement clears the preceding raid destination");
         const auto hash = world.cached_state_hash().get() + take(actions->state_hash());
         if (baseline.empty()) baseline = hash; else expect(hash == baseline, "raid Lua/native continuation agrees on 1/2/4/8 workers");
+    }
+}
+// #7293: a plan may order Form_Units and Raid in one service. The capability query sees the fleet before the merge, and the
+// merge can push it over the raid caps, so the ordered Raid is refused like any other state change: a finished block, no fault.
+void raid_capability_lost_before_commit() {
+    namespace auth = eawr::script::authoritative;
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(raid_fixture()));
+        auto actions = std::make_shared<ga::NativeActions>(world, std::make_shared<ai::GalacticFunding>(), ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{});
+        bool pending{}; std::uint64_t searches{}; bind(*actions, world, pending, searches);
+        auto host = std::make_shared<eawr::script::foc::detail::Host>();
+        host->view = std::make_shared<eawr::script::foc::detail::WorldView>(); host->galactic_execution = actions;
+        auto engine = std::make_shared<ai::Engine>(host, ai::AiData{}, std::vector<ai::PlanDef>{}); host->engine = engine.get();
+        ai::GoalType definition; definition.reachability = "ANY";
+        ai::EngineContractAccess::movement_fixture(*engine, definition, {21, 22, 23});
+        const auto capable = [&] {
+            const auto now = world.snapshot();
+            return gc::fleet_raid_capable(now->fleets().front(), *now->movement(), 1, now->actor_records());
+        };
+        expect(capable(), "the script's capability check passes on the fleet before the service");
+        auth::ServiceReport report;
+        const auto order = [&](std::uint64_t sequence, std::string operation, bool target) {
+            auth::ScriptCommand command; command.issuer = ai::first_plan_instance; command.sequence = sequence; command.verb = ai::verb_ai;
+            command.arguments = {auth::Value{std::move(operation)}, auth::Value{auth::Handle{ai::handle_taskforce, ai::galactic_id_base(0) | 8}}};
+            if (target) command.arguments.push_back(auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 3}});
+            report.commands.push_back(std::move(command));
+        };
+        order(1, "galactic_form", false); order(2, "galactic_raid", true);
+        const auto served = engine->after_service(report);
+        expect(bool(served), "an ordered Raid whose fleet lost its capability is no script fault");
+        const auto fleet = world.snapshot()->fleets().front();
+        expect(fleet.id == 10 && fleet.members.size() == 3 && !capable(), "the earlier Form_Units merged the fleets over the raid cap");
+        const auto* block = engine->block(ai::block_id(ai::first_plan_instance, 2));
+        expect(block && block->finished && !block->galactic_request, "the refused Raid leaves a finished block");
+        expect(!fleet.raid_destination && !fleet.motion.transit && actions->movements().empty(), "the refused Raid moves nothing");
+        ga::ActionRequest raid; raid.kind = ga::ActionKind::raid; raid.player = 1; raid.object = 10; raid.target = 3;
+        raid.reach = ga::MovementReach::any;
+        const auto refused = actions->admit(raid);
+        expect(refused && !refused.value().admitted, "the native raid admission answers an ordinary refusal");
+        raid.target = 99;
+        expect(!actions->admit(raid), "an unknown raid destination stays an error");
+        (void)take(world.step(executor));
+        const auto hash = world.cached_state_hash().get() + take(actions->state_hash());
+        if (baseline.empty()) baseline = hash; else expect(hash == baseline, "the refused raid agrees on 1/2/4/8 workers");
     }
 }
 void shared_movement_block() {
@@ -1345,7 +1391,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_capability_lost_before_commit(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

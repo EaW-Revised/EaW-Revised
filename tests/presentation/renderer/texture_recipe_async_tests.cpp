@@ -3,6 +3,7 @@
 #include "../../support/check.hpp"
 #include "texture_recipe.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -136,6 +137,57 @@ int main() {
         check(verified.read() != nullptr, "and re-reads identical bytes");
         disk->mips[0].bytes[0] = std::byte{3};
         check(verified.read() == nullptr, "content that changes after verification is refused, not re-admitted");
+    }
+
+    // 2b. Every way a file can change after its verification is noticed, by both ways of reading it again.
+    {
+        assets::Texture original = make_texture(79, 5);
+        std::uint8_t next = 0;
+        for (auto& mip : original.mips) {
+            for (auto& byte : mip.bytes) {
+                next = static_cast<std::uint8_t>(next * 5U + 7U);
+                byte = std::byte{next};
+            }
+        }
+        struct Change {
+            const char* name;
+            void (*apply)(assets::Texture&);
+        };
+        const Change changes[] = {
+            {"one bit of the first byte", [](assets::Texture& t) { t.mips[0].bytes.front() ^= std::byte{1}; }},
+            {"one bit in the middle of the first level", [](assets::Texture& t) { t.mips[0].bytes[513] ^= std::byte{128}; }},
+            {"one bit of the last byte of the smallest level", [](assets::Texture& t) { t.mips.back().bytes.back() ^= std::byte{1}; }},
+            {"two swapped words", [](assets::Texture& t) {
+                 std::swap_ranges(t.mips[0].bytes.begin(), t.mips[0].bytes.begin() + 8, t.mips[0].bytes.begin() + 8); }},
+            {"two swapped rows", [](assets::Texture& t) {
+                 std::swap_ranges(t.mips[1].bytes.begin(), t.mips[1].bytes.begin() + 32, t.mips[1].bytes.begin() + 32); }},
+            {"a dropped level", [](assets::Texture& t) { t.mips.pop_back(); }},
+            {"another size with the same bytes", [](assets::Texture& t) { t.width *= 2U; t.height /= 2U; }},
+            {"another level size with the same bytes", [](assets::Texture& t) { t.mips[0].width *= 2U; t.mips[0].height /= 2U; }},
+            {"another row pitch with the same bytes", [](assets::Texture& t) { t.mips[0].row_pitch *= 2U; }},
+            {"the alpha flag", [](assets::Texture& t) { t.has_alpha = !t.has_alpha; }},
+            {"changed pixels that still carry the old digest", [](assets::Texture& t) {
+                 t.content_digest = assets::compute_texture_digest(t);
+                 t.mips[0].bytes[40] ^= std::byte{4}; }},
+        };
+        for (const bool async : {false, true}) {
+            TextureRecipe::set_async_verify(async);
+            for (const Change& change : changes) {
+                auto disk = std::make_shared<assets::Texture>(original);
+                TextureRecipe recipe(original, [disk](const assets::Source&) { return std::optional<assets::Texture>(*disk); },
+                                     texture_item(original));
+                recipe.uploaded(&pool);
+                TextureRecipe::settle_all();
+                check(recipe.retained() == nullptr && recipe.read() != nullptr && recipe.reader()() != nullptr,
+                      "an unchanged file is read again");
+                change.apply(*disk);
+                check(recipe.read() == nullptr, change.name);
+                check(recipe.reader()() == nullptr, change.name);
+                *disk = original;
+                check(recipe.read() != nullptr, "the file as it was is accepted again");
+            }
+        }
+        TextureRecipe::set_async_verify(true);
     }
 
     // 3. A recipe destroyed while its verification is still running neither crashes nor leaks a registry entry, and a

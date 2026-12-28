@@ -167,10 +167,15 @@ void append_decoder_notice(std::vector<CreditsLine>& lines) {
 
 CreditsRoll::CreditsRoll(const CreditsStyle& style, const std::size_t line_count,
                          const std::array<float, credits_logo_count>& logo_heights, const float screen_height)
-    : style_(style), line_count_(line_count), logo_heights_(logo_heights),
-      screen_height_(std::max(screen_height, 1.0F)) {
+    : style_(style), line_count_(line_count) {
+    resize(logo_heights, screen_height);
+}
+
+void CreditsRoll::resize(const std::array<float, credits_logo_count>& logo_heights, const float screen_height) noexcept {
+    logo_heights_ = logo_heights;
+    screen_height_ = std::max(screen_height, 1.0F);
     // The pitch snaps down to whole pixels (CRD-04).
-    pitch_ = std::floor(style.spacing * screen_height_) / screen_height_;
+    pitch_ = std::floor(style_.spacing * screen_height_) / screen_height_;
 }
 
 float CreditsRoll::scroll_distance() const noexcept {

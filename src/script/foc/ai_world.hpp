@@ -86,6 +86,7 @@ struct ViewUnit {
     std::optional<math::Vec3> arrival_exit;
     sim::EntityId carrier{}; // a carried passenger's transport (WorldView::passengers); zero for every other row
     sim::EntityId company{}; // a carried company's member: that company; zero for an object the transport carries itself
+    bool garrisoned{}; // FH-26: a land squad inside a garrison host (its carrier); false for its members and every other row
     std::uint32_t carried_order{}; // a passenger's place in its transport's (or company's) list, first taken in first
 };
 
@@ -138,6 +139,12 @@ struct WorldView {
         const auto physical = std::lower_bound(units.begin(), units.end(), reference->second,
             [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
         return physical != units.end() && physical->id == reference->second ? &*physical : nullptr;
+    }
+    // The battle's own ID of the object a script handle names: a created unit's reference gives its unit, any other ID is its own.
+    [[nodiscard]] sim::EntityId physical_of(sim::EntityId id) const {
+        const auto found = std::lower_bound(script_references.begin(), script_references.end(), id,
+            [](const auto& row, sim::EntityId key) { return row.first < key; });
+        return found != script_references.end() && found->first == id ? found->second : id;
     }
     [[nodiscard]] std::optional<std::uint64_t> reference_of(sim::EntityId id) const {
         const auto found = std::lower_bound(physical_references.begin(), physical_references.end(), id,

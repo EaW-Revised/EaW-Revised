@@ -21,6 +21,10 @@ PROXIES = (
     ("eawr_attached_unresolved", 1, True),
     ("eawr_attached_capacity", 1, True),
 )
+HOST_POSITION = (160.0, 120.0, 0.0)
+# #12302: the same proxies inside one closed box that hides every effect they start from any view.
+BURIED_HOST_NAME = "EAWR_ATTACHED_BURIED_HOST"
+BURIED_BOX = (60.0, 60.0, 120.0)
 # #288: the host yaw 90 plus the fixed model turn: the socket offset turns a half turn.
 EXPECTED_EMITTER_ORIGIN = (154.0, 117.0, 60.0)
 # The corpus-naming idle clip the scene builder observes for the host
@@ -80,12 +84,13 @@ def mixed_mesh_effect() -> bytes:
     return scene_fixture._chunk(0x900, root, True)
 
 
-def host_alo(*, with_mesh: bool = True) -> bytes:
+def host_alo(*, with_mesh: bool = True, box=(15.0, 15.0, 15.0)) -> bytes:
     """Host cube owned by Root, the proxies' immediate parent. Without a mesh
     owner the cube hangs from its own bone at Root's origin: Root owns no mesh,
-    but the rigid cube is drawn in the same place, clear of the emitters."""
+    but the rigid cube is drawn in the same place, clear of the emitters.
+    ``box`` is its half width, half depth and height."""
     mesh = next(raw for kind, raw in _top_chunks(scene_fixture.alo_bytes(
-        [("BatchMeshGloss.fx", "eawr_scene_red.tga", 15.0, 15.0, 15.0)])) if kind == 0x400)
+        [("BatchMeshGloss.fx", "eawr_scene_red.tga", *box)])) if kind == 0x400)
     bones = []
     skeleton_bones = [("Root", -1, True, (0.0, 0.0, 0.0)),
                       ("NamedSocket", 0, True, (4.0, 2.0, 40.0))]
@@ -113,7 +118,7 @@ def host_alo(*, with_mesh: bool = True) -> bytes:
     return skeleton + mesh + scene_fixture._chunk(0x600, connections, True)
 
 
-def ted_bytes() -> bytes:
+def ted_bytes(hosts=((HOST_NAME, HOST_POSITION),)) -> bytes:
     root = scene_fixture._mini(0, struct.pack("<I", 0x0201))
     root += scene_fixture._mini(1, struct.pack("<I", 1))
     width, height = scene_fixture.TERRAIN_WIDTH, scene_fixture.TERRAIN_HEIGHT
@@ -127,12 +132,14 @@ def ted_bytes() -> bytes:
     terrain = (scene_fixture._chunk(0, header)
                + scene_fixture._chunk(2, material, True)
                + scene_fixture._chunk(5, plane))
-    record = (scene_fixture._mini(0, struct.pack("<I", 500))
-              + scene_fixture._mini(1, struct.pack("<I", scene_fixture.type_crc(HOST_NAME)))
-              + scene_fixture._mini(4, struct.pack("<3f", 160.0, 120.0, 0.0))
-              + scene_fixture._mini(5, struct.pack("<3f", 0.0, 0.0, 90.0)))
-    objects = scene_fixture._chunk(1100,
-        scene_fixture._chunk(1113, scene_fixture._chunk(1200, record), True), True)
+    objects = b""
+    for serial, (name, position) in enumerate(hosts, start=500):
+        record = (scene_fixture._mini(0, struct.pack("<I", serial))
+                  + scene_fixture._mini(1, struct.pack("<I", scene_fixture.type_crc(name)))
+                  + scene_fixture._mini(4, struct.pack("<3f", *position))
+                  + scene_fixture._mini(5, struct.pack("<3f", 0.0, 0.0, 90.0)))
+        objects += scene_fixture._chunk(1100,
+            scene_fixture._chunk(1113, scene_fixture._chunk(1200, record), True), True)
     main = (scene_fixture._chunk(256, b"", True)
             + scene_fixture._chunk(257, terrain, True)
             + scene_fixture._chunk(266, plane)
@@ -145,20 +152,24 @@ def write_fixture_root(root: pathlib.Path, *, idle: bool = False,
                        idle_hidden_frames=IDLE_HIDDEN_FRAMES, effect_start_delay=None,
                        effect_texture=None, mesh_effect: bool = False,
                        host_mesh: bool = True, mixed_effect: bool = False,
-                       leave_particles: bool = True) -> pathlib.Path:
+                       leave_particles: bool = True, effect_rate: int | None = None,
+                       hosts=((HOST_NAME, HOST_POSITION),)) -> pathlib.Path:
     data = root / "GameData" / "Data"
     scene_fixture.write_effect_presence(data, ["BatchMeshGloss.fx"])
     maps, models, textures, xml = (data / "Art" / "Maps", data / "Art" / "Models",
                                    data / "Art" / "Textures", data / "XML")
     for directory in (maps, models, textures, xml):
         directory.mkdir(parents=True, exist_ok=True)
-    (maps / "EAWR_ATTACHED_SYNTHETIC.TED").write_bytes(ted_bytes())
+    (maps / "EAWR_ATTACHED_SYNTHETIC.TED").write_bytes(ted_bytes(hosts))
     (models / "EAWR_ATTACHED_HOST.ALO").write_bytes(host_alo(with_mesh=host_mesh))
+    (models / "EAWR_ATTACHED_BURIED_HOST.ALO").write_bytes(host_alo(box=BURIED_BOX))
     options = {"lifetime": IDLE_EFFECT_LIFETIME} if idle else {}
     if effect_start_delay is not None:
         options["start_delay"] = effect_start_delay
     if effect_texture is not None:
         options["texture"] = effect_texture
+    if effect_rate is not None:
+        options["rate"] = effect_rate
     effect = (mixed_mesh_effect() if mixed_effect else effect_fixture.build_proxy_effect() if mesh_effect else
               map_effect_fixture.particle_bytes("eawr-attached-spark", (1.0, 0.7, 0.2),
                                                 leave_particles=leave_particles, **options))
@@ -180,7 +191,9 @@ def write_fixture_root(root: pathlib.Path, *, idle: bool = False,
     (xml / "eawr_attached_objects.xml").write_text(
         '<GroundStructures><GroundBuildable Name="EAWR_ATTACHED_HOST">'
         '<Land_Model_Name>eawr_attached_host.alo</Land_Model_Name>'
-        '<Scale_Factor>1.5</Scale_Factor>'
+        '<Scale_Factor>1.5</Scale_Factor></GroundBuildable>'
+        f'<GroundBuildable Name="{BURIED_HOST_NAME}">'
+        '<Land_Model_Name>eawr_attached_buried_host.alo</Land_Model_Name>'
         '</GroundBuildable></GroundStructures>', encoding="utf-8")
     (data / "MegaFiles.xml").write_text(
         "<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")

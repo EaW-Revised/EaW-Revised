@@ -63,7 +63,8 @@ In standalone land skirmish, select an eligible squad and right-click an
 owned carrier. Select the carrier alone and right-click the specific vehicle
 carrying the squad to unload everyone aboard. A moving carrier brakes first.
 The squad waits inside until the exit is open, then its members can be picked
-and moved again. An empty repeat issues no order. These are the project's
+and moved again. An empty repeat issues no order. A click on one passenger's card,
+beside the host's own card, releases only that squad or unit. These are the project's
 [LC-97 to LC-99 controls](behaviour/walks/land-combat.md). Paid reinforcements
 use a separate landing sequence.
 
@@ -74,6 +75,10 @@ The recording identifies the squad roots and the physical host. Member poses
 and submitted models show which troops disappear and return. At step one,
 the case requests the picture for presented tick T at T + 1 to account for
 viewport readback.
+
+`LandLiveGpu.test_garrison_cards_release_one_occupant_and_sound` boards a squad and
+then Darth Vader, who forms no team. It checks the order and type of their cards,
+releases Vader by his card and counts the garrison sounds.
 
 ## Starting a land battle from the menus
 
@@ -142,6 +147,9 @@ EAWR land-move tick=96 squad=7 turn-enter reason=new-order-from-standing heading
 EAWR land-move tick=97 squad=7 turn-retarget reason=re-order heading 0.0000 -> 0.0000
 EAWR land-move tick=101 squad=7 turn-exit reason=heading-reached heading 0.0100 -> 0.0450
 ```
+
+The console's `collision` and `navmesh` commands draw the collision bodies and the path grid beside it
+([battle commands](debug-console-battle-commands.md)).
 
 Re-maps are limited to one line per squad per 5 ticks (the next line reports how many were suppressed).
 

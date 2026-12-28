@@ -119,6 +119,13 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {},
             tactical::RevealAllPayload{static_cast<tactical::PlayerId>(recipient->id)}});
     }
+    if (command.verb == verb_force_weather) { // WLEN-13
+        const auto* issuer = arguments.size() == 1 ? std::get_if<LuaNumber>(&arguments[0].data) : nullptr;
+        const auto by = issuer != nullptr ? numeric::to_exact_integer(*issuer) : core::Result<std::int64_t>::success(-1);
+        if (!by || by.value() < 0 || by.value() > std::numeric_limits<tactical::PlayerId>::max()) return bad("malformed issuer");
+        return OrderResult::success(authoritative::TacticalOrder{static_cast<tactical::PlayerId>(by.value()), {},
+            tactical::ScriptForceWeatherPayload{}});
+    }
     if (command.verb == verb_fog_reveal || command.verb == verb_fog_undo_reveal) { // V-25
         const bool undo = command.verb == verb_fog_undo_reveal;
         if (arguments.size() != (undo ? 2U : 7U)) return bad(undo ? "expects issuer and reveal handle" : "expects issuer, player, centre, radii and reveal handle");
@@ -287,6 +294,15 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         if (disable == nullptr) return bad("malformed disable flag");
         return OrderResult::success(make_order({unit->id}, tactical::ScriptCaptureDisablePayload{*disable}));
     }
+    if (command.verb == verb_enable_behavior) {
+        if (arguments.size() != 4 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit, behaviour and enabled");
+        const auto* behavior = std::get_if<LuaNumber>(&arguments[2].data);
+        const auto* enabled = std::get_if<bool>(&arguments[3].data);
+        if (behavior == nullptr || static_cast<std::int64_t>(*behavior) != tactical::script_behavior_reveal || enabled == nullptr)
+            return bad("malformed behaviour switch");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptEnableBehaviorPayload{tactical::script_behavior_reveal, *enabled}));
+    }
     if (command.verb == verb_override_max_speed) {
         if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
             return bad("expects issuer, unit and a speed or false");
@@ -339,6 +355,22 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const auto* enabled = std::get_if<bool>(&arguments[2].data);
         if (enabled == nullptr) return bad("malformed enabled flag");
         return OrderResult::success(make_order({unit->id}, tactical::ScriptGarrisonSpawnPayload{*enabled}));
+    }
+    if (command.verb == verb_garrison_enter) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit and host");
+        const Handle* target = as_handle(arguments[2], handle_game_object);
+        if (target == nullptr || target->id == 0) return bad("malformed host");
+        return OrderResult::success(make_order({unit->id}, tactical::LandGarrisonPayload{target->id, 0}));
+    }
+    if (command.verb == verb_garrison_leave) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, host and occupant");
+        if (const auto* all = std::get_if<bool>(&arguments[2].data); all != nullptr && *all)
+            return OrderResult::success(make_order({unit->id}, tactical::LandUnloadPayload{sim::invalid_entity_id, true}));
+        const Handle* occupant = as_handle(arguments[2], handle_game_object);
+        if (occupant == nullptr || occupant->id == 0) return bad("malformed occupant");
+        return OrderResult::success(make_order({unit->id}, tactical::LandUnloadPayload{occupant->id, false}));
     }
     if (command.verb == verb_prevent_ai_usage) {
         if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
@@ -498,20 +530,18 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
                 tactical::AbilityPayload{static_cast<tactical::AbilityKind>(values[0]),
                     static_cast<tactical::AbilityAction>(values[1])}));
         }
+        const bool targeted = tactical::ability_kind_flags(static_cast<tactical::AbilityKind>(values[0])).targeted;
         if (arguments.size() == 5) {
             const Handle* target = as_handle(arguments[4], handle_game_object);
-            if (!target || values[0] != static_cast<std::int64_t>(tactical::AbilityKind::leech_shields)
-                || values[1] != static_cast<std::int64_t>(tactical::AbilityAction::activate))
-                return bad("shield leech activation expects an object target");
+            // WLS-04 and WSPL-10 in space, WLAB-77 on land: a targeted kind switches on at an object.
+            if (!target || !targeted || values[1] != static_cast<std::int64_t>(tactical::AbilityAction::activate))
+                return bad("an ability activation on an object expects a targeted ability and an object");
             return OrderResult::success(make_order({unit->id}, tactical::AbilityPayload{
-                tactical::AbilityKind::leech_shields, tactical::AbilityAction::activate, target->id}));
+                static_cast<tactical::AbilityKind>(values[0]), tactical::AbilityAction::activate, target->id}));
         }
-        // WAB-76, WHE-61: BUZZ_DROIDS and WEAKEN_ENEMY from Lua switch on at a point; BARR-06: BARRAGE is fired at one.
-        if ((values[0] != static_cast<std::int64_t>(tactical::AbilityKind::buzz_droids)
-                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::corrupt_systems)
-                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::weaken_enemy)
-                && values[0] != static_cast<std::int64_t>(tactical::AbilityKind::barrage))
-            || values[1] != static_cast<std::int64_t>(tactical::AbilityAction::activate))
+        // WAB-76, WHE-61: BUZZ_DROIDS and WEAKEN_ENEMY from Lua switch on at a point; BARR-06: BARRAGE is fired at one;
+        // WLAB-77: so are the land kinds that take a location.
+        if (!targeted || values[1] != static_cast<std::int64_t>(tactical::AbilityAction::activate))
             return bad("only an area ability activation takes a point");
         math::Vec3 point;
         math::Fixed* axes[] = {&point.x, &point.y, &point.z};

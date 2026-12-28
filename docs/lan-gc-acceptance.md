@@ -91,7 +91,7 @@ partial leases are released.
 its own seat once N seats are in the room, and the host starts when the room enables Start. No peer id is assumed (a
 peer's id follows its connection order). The one-host N-viewer case
 (`tests/presentation/renderer/test_viewer_galactic_3viewer_lan_runtime.py`) runs a host and two joiners on one GPU host;
-the room's rule of at most two human sides makes the three humans a 2 + 1 split, and
+every joiner claims the next playable faction (the room allows up to eight human sides), so the three humans are three sides, and
 `tools/rig/lan_gc_acceptance.verify_viewers` checks that every peer reaches the agreed final tick, none desyncs, the
 hash streams and final state hash are equal and the claimed seats are the roster's human seats.
 
@@ -113,6 +113,9 @@ than saved humans) is refused, because the scripted peers do not join factions.
 Two viewers loading a 3-human save is the vacant-seat case. The rig test
 `tests/presentation/renderer/test_galactic_reload_acceptance_runtime.py` runs it with a private save named by
 `EAWR_JOB_RELOAD_SAVE` (never committed) and keeps a picture of the running game.
+
+`tests/presentation/renderer/test_galactic_mp_quick_save_runtime.py` starts a new two-viewer campaign the same way and presses F6: the
+box must say that quick save is not available in multiplayer and how to save. It keeps a picture of the box on each side.
 
 ## `--eawr-lan-lobby` and the acceptance mode
 
@@ -137,3 +140,56 @@ two completed ticks from `tickwall.csv` around the incident, against that peer's
 drop and from the press to the sync, the age of the base at the drop and the ticks replayed. The dropped viewer's `rejoin-*.png` are the Rejoin entry and every stage it
 passed. The one-host variant is `tests/presentation/renderer/test_viewer_galactic_3viewer_rejoin_lan_runtime.py` (GPU label).
 The rejoined viewer's own replay record starts at its restored base, so replay equality is not part of this case.
+
+### Online runs on a private relay (`tools/rig/Invoke-OnlineRejoinAcceptance.ps1`)
+
+The same three viewers can meet in an online room instead of on a LAN address, to qualify rejoin over the relay path. The run starts
+its own relay from the repo's relay server build (`-RelayExe`, an `eawr_relay_server.exe`; the cross build's job outputs hold one)
+on `-HostMachine`, with a throwaway certificate and a config of its own (`tools/rig/rig_relay.py`: public address limits raised for
+three viewers on two addresses, the service's own 300 s hold of a lost room seat left alone), and stops it when the viewers are done.
+No deployed or shared relay service is ever addressed, and nothing here changes one. The viewers take
+`--eawr-gc-online-service <address:port> --eawr-gc-online-pin <sha256>` and either `--eawr-gc-online-host` (the host viewer opens the
+room through the same settings path as the lobby screen and writes its four-character code to `online-code.txt`) or
+`--eawr-gc-online-code-file <file>` (a joiner waits for that file and joins the room by its code).
+
+Network cut: with `-NetCut` (the default of the online script) each drop is also a real network cut. The dropping viewer writes
+`drop-<n>.request` at its drop tick; the script then adds Windows firewall block rules for that viewer's own engine files (each viewer
+runs as its own program, hard links under `out/<role>/engine`) in both directions and lifts them `-BlockMs` later (default: three
+seconds before the press). The remote job lifts the rules in a `finally`; the script's own `finally` stops the job and removes every
+run-owned rule on both hosts by name and fails the run when one is left; rules of a run that died hard are removed at the start of the
+next. `-DropRole host|join1|join2` picks who drops (the host's loss is the case where the room's host is away), `-SecondDropTick`
+arms a second incident of the same match (`EAWR_GC_REJOIN_DROP_TICK` takes a comma list), `-Expect released` is the run whose press
+comes after the hold ran out: its verdict needs the returner's `unavailable seat_released` row and the survivors on one state.
+
+The press of an online run does not depend on the Rejoin entry being on screen: whether the entry shows while the match still
+waits for the player is the product's choice. At `-PressMs` after the drop the viewer releases the held repair and sends the press
+(`EAWR_GC_REJOIN_RELEASE_ONLY`; `rejoin.jsonl` says `pressed` with `release-only`). If the match waited and resumed where it stopped
+(no base transfer) the sync row says `resumed=1`, the verdict needs no `offered` row before such a press and no gap in the returner's
+ticks; a match that did not wait ends in the usual `gave_up` or `unavailable` row.
+
+With `-DropRelayConnection` the relay host also resets the dropped viewer's connections to the relay at the moment of the cut, so
+the relay learns of the loss at once, as it does when a game is closed or crashes, and its hold of the seat starts then. Without it
+the relay learns of a silent cut only after its idle timeout. It needs the dropping viewer to be `join2`, the one viewer on the
+joining machine. Only connections owned by the run's own private relay program are reset.
+
+### Two players, and two players away at once
+
+`-Players 2` runs a two-player match: the host on `-HostMachine` and `join2` on `-JoinMachine`. With three players `-OtherDropRole join1
+-OtherFreezeMs <ms>` (and `-Watch`) freezes a second viewer once the host's match has let `-DropRole` go: the match is down to the host,
+the second one comes back by itself first and the first one returns last. It is frozen, not cut, because it may share the host's
+machine. The verdict (`verify_both_away`) needs exactly that order in the host's own record of the empty seats, equal hashes whenever
+a player is present, and one final state. Online the first player must be back within the relay's 300 s hold of its seat.
+`-ReturnSaveTicks` is refused here: this verdict does not judge it.
+
+### Mods, long cuts and the waiting players
+
+`-ModChain <id>,<id>,...` (leaf first) mounts a workshop chain in every viewer; `-HostModFolders` / `-JoinModFolders` name a
+host's folders where they are not beside the host table's mod (both hosts need identical files). `-HostRunRoot` / `-JoinRunRoot`
+move a host's run folder off a full lab drive, and `-AutoResolve` resolves every battle instead of fighting it (memory: two
+viewers of one host). A large mod on a slow disk needs `-SetupSeconds` (lobby launch) and a
+larger `-TimeoutSeconds`; `-GiveUpMs` is how long the returner waits after the press delay. With `-Watch` the two viewers that
+stay write `survivor.jsonl` and a picture of the waiting dialog, the Keep the seat open choice, the freed seat and the return;
+`-Removal yes` requires that the seat was freed and filled again, `-Removal no` that it was kept. A player whose seat was freed
+presses Rejoin a second time from its Rejoin screen. With `-SaveTick` after the return the verdict also requires one agreed save
+by all three viewers after the sync tick. `-ReturnSaveTicks 4500,8000` asks for further saves while the returner is on the way
+back; the verdict then requires that both others agreed them and that the return went on with the one base it was sent.

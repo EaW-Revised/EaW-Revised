@@ -273,7 +273,16 @@ core::Result<TswAction> session_detail::Tick::tsw_step_sequence(
         const bool first_destruction = !tsw_world_.planet_destroyed;
         tsw_world_.planet_destroyed = true;
         events.push_back(Event{tick, EventKind::tsw_target_destroyed, owner, target, id});
-        if (first_destruction) events.push_back(Event{tick, EventKind::planet_obliterated, owner, target, id});
+        if (first_destruction) {
+            events.push_back(Event{tick, EventKind::planet_obliterated, owner, target, id});
+            // TSW-17: the destruction that kills the planet's leader asks for the owner's victory now; the sequence's own
+            // hold keeps the test until the release (TSW-09).
+            const auto& conflict = impl_->setup.tsw->conflict;
+            if (conflict && conflict->leader_kill_winner == owner) {
+                const TswDeferredVictory test{TswDeferredKind::obliteration, owner, id};
+                if (!hold_victory_test(test)) run_victory_test(test);
+            }
+        }
         break;
     }
     case TswAction::create_debris:

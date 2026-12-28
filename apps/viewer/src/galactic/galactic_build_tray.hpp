@@ -4,6 +4,7 @@
 #include "planet_hud.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/data/ui/shell_anchors.hpp"
+#include "eawr/presentation/ui/build_tray_body.hpp"
 #include "eawr/presentation/ui/build_tray_files.hpp"
 #include "eawr/presentation/ui/build_tray_geometry.hpp"
 #include "eawr/presentation/ui/build_tray_model.hpp"
@@ -40,8 +41,8 @@ class EawrUiHitMask;
 // Entries are copies of the bar's own production button, so they take on the mod's look; the panel wears the bar's
 // own shell art and colour, and its close button is the mod's own close button (GBT-07, GBT-10).
 //
-// Replace bar (GBT-15 to GBT-18, galactic_build_tray_replace.cpp): the tray takes the slots' place. It always shows
-// two rows (the handle expands it), is only as wide as they need, keeps the original slot controls alive but unseen
+// Replace bar (GBT-15 to GBT-18, GBT-27, galactic_build_tray_replace.cpp): the tray takes the slots' place, with or
+// without a planet selected. It always shows two rows (the handle expands it), is only as wide as they need, keeps the original slot controls alive but unseen
 // (stories and tutorials name them), and carries the controls above the bar up on its top edge. Any layout error leaves
 // the original bar.
 class GalacticBuildTray final {
@@ -103,6 +104,7 @@ private:
         godot::Vector2 view;
         godot::Rect2 bar, handle;
         bool replacing{}, expanded{};
+        bool row_between{};  // GBT-28
         friend bool operator==(const LayoutKey&, const LayoutKey&) = default;
     };
 
@@ -182,7 +184,20 @@ private:
     [[nodiscard]] float place_queue_strip(GalacticMode::State& state, float left, float right, float edge, float centre_gap);
     void remember_queue_buttons(GalacticMode::State& state);
     void follow_slots(GalacticMode::State& state);
+    // `strip_top`: the top of the queue strip and the handle.
     void ride_controls(GalacticMode::State& state, float strip_top);
+    // GBT-28, GBT-29: finds the row that stands between or under the bar's own queues, again only when the bar or what it shows changed.
+    void find_row_between(GalacticMode::State& state, const godot::Rect2& grid);
+    // The authored boxes (command bar pixels) of the shown controls that may ride, with their names and controls.
+    [[nodiscard]] std::vector<presentation::ui::build_tray::Box> candidate_boxes(GalacticMode::State& state,
+        std::vector<std::pair<std::string, godot::Control*>>& visible) const;
+    [[nodiscard]] std::uint64_t visible_candidates(std::uint64_t seed) const;
+    // GBT-28 holds for a tray as wide as the slot box: a narrowed one (GBT-16, GBT-24) has its middle elsewhere.
+    [[nodiscard]] bool beside_row(const float tray_width) const { return row_between_ && tray_width >= full_width_ - 0.5F; }
+    // GBT-29: the row under the bar's own queues, on the same terms.
+    [[nodiscard]] bool under_row(const float tray_width) const { return row_under_ && tray_width >= full_width_ - 0.5F; }
+    // How far the tray's panel and handle push that row up (0 or less).
+    [[nodiscard]] float under_row_rise(float margin) const;
     // GBT-18: whether the moved art takes the pointer at `point` (command bar pixels), as the authored art does there.
     [[nodiscard]] bool riding_art_hit(const godot::Vector2& point) const;
     void list_candidates(GalacticMode::State& state);
@@ -287,6 +302,11 @@ private:
     std::vector<godot::RID> riding_items_;
     std::vector<godot::Ref<godot::ShaderMaterial>> riding_scroll_;
     std::uint64_t riding_key_{};
+    std::uint64_t row_key_{};
+    std::optional<presentation::ui::build_tray::RowBetweenQueues> row_between_; // GBT-28
+    std::optional<presentation::ui::build_tray::Box> row_under_; // GBT-29
+    std::array<godot::Rect2, 2> joint_sides_; // GBT-29: the same beside the tray, under the ends of a plate that rode up whole
+    godot::Rect2 joint_; // GBT-28: the tray's back between its top edge and the row that rode up (command bar pixels)
     std::vector<presentation::ui::ShellRect> ride_holes_;  // authored areas of the art that rode up (shell units)
     std::vector<presentation::ui::build_tray::Box> obstacles_; // what the planet info button clears
     godot::RID arrow_item_;
@@ -295,7 +315,6 @@ private:
     float border_{}, foot_{}, normal_width_{}, max_width_{}, full_width_{}, strip_height_{}, riding_dy_{}, planet_info_lift_{};
     std::optional<LayoutKey> shown_key_;
     std::optional<HandleKey> handle_key_;
-    bool bar_kept_{};  // GBT-27: the empty tray would be the bar's width, so the original bar shows
     std::vector<viewer::galactic::BuildChoiceComponent> handle_choices_;
     std::optional<godot::Rect2> bar_;
     std::optional<std::pair<std::uint64_t, std::size_t>> lost_reported_;

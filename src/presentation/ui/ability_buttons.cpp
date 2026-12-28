@@ -9,14 +9,14 @@
 namespace eawr::presentation::ui {
 std::string resolved_ability_icon(const std::string_view type, const std::uint32_t ability,
                                   const data::Catalog* objects, const std::function<bool(std::string_view)>& available) {
-    // AB-04, WLAB-81: authored art wins when it can be drawn.
+    // CBA-04, WLAB-81: authored art wins when it can be drawn.
     auto icon = ability_card_looks(type, ability, objects, nullptr).icon;
     if (icon.empty() || !available || !available(icon)) return std::string(ability_icon(ability));
     return icon;
 }
 namespace {
 
-// AB-04: the engine's icon per UnitAbilityType value (FoC debug build); empty where it has none.
+// CBA-04: the engine's icon per UnitAbilityType value (FoC debug build); empty where it has none.
 constexpr std::array<std::string_view, ability_count> ability_icons{
     "", "i_sa_defend_mode.tga", "i_sa_deploy.tga", "i_sa_interdict.tga", "", "i_sa_barrage_area.tga",
     "i_sa_hunt.tga", "i_sa_spread_out.tga", "", "i_sa_power_to_engines.tga", "i_sa_lure.tga",
@@ -37,8 +37,9 @@ constexpr std::array<std::string_view, ability_count> ability_icons{
     "i_sa_drain_life.tga", "i_sa_blast.tga", "i_sa_buzz_droids.tga", "i_sa_shield_flare.tga", "i_sa_summon.tga",
     "i_sa_corrupt_systems.tga", "i_sa_deploy_squad.tga", ""};
 
-// AB-09: a target first (an object, a position or passable terrain).
-constexpr std::array<std::string_view, 30> targeted_abilities{
+// CBA-09: a target first (an object, a position or passable terrain).
+constexpr std::array<std::string_view, 33> targeted_abilities{
+    "PROXIMITY_MINES", "SUMMON", "RADIOACTIVE_CONTAMINATE",
     "BARRAGE", "TRACTOR_BEAM", "ENERGY_WEAPON", "LUCKY_SHOT", "CONCENTRATE_FIRE", "ION_CANNON_SHOT", "SUPER_LASER",
     "FORCE_TELEKINESIS", "FORCE_LIGHTNING", "FLAME_THROWER", "CAPTURE_VEHICLE", "TARGETED_HACK", "STICKY_BOMB",
     "CABLE_ATTACK", "MAXIMUM_FIREPOWER", "BERSERKER", "SABER_THROW", "LEECH_SHIELDS", "PLACE_REMOTE_BOMB",
@@ -91,6 +92,32 @@ bool ability_targets_friendly(const std::uint32_t ability) noexcept {
 
 bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbilityProfile> nested,
     const std::uint32_t ability, const sim::tactical::TypeId victim_type, const std::uint64_t victim_categories) noexcept {
+    sim::tactical::SpecialTargetState victim;
+    victim.type = victim_type;
+    victim.categories = victim_categories;
+    return ability_target_admitted(nested, ability, victim);
+}
+
+sim::tactical::SpecialTargetState ability_target_state(const sim::tactical::TacticalInstance& victim,
+    const sim::tactical::CombatTable* combat, const sim::tactical::MotionTable* motion) noexcept {
+    sim::tactical::SpecialTargetState state;
+    state.type = victim.type_id;
+    state.categories = victim.category_bits;
+    state.in_nebula = victim.in_nebula;
+    if (victim.durability) {
+        state.living = victim.durability->hull.raw() > 0;
+        // An unshielded unit publishes no shield value.
+        state.shields_up = victim.durability->shield_generator_online && victim.durability->shields
+            && victim.durability->shields->raw() > 0;
+    }
+    if (combat != nullptr)
+        if (const auto* profile = combat->find(victim.type_id)) state.projectile_collision = profile->living_projectile_collision;
+    if (motion != nullptr) state.ship_locomotor = motion->find(victim.type_id) != nullptr;
+    return state;
+}
+
+bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbilityProfile> nested,
+    const std::uint32_t ability, const sim::tactical::SpecialTargetState& victim) noexcept {
     using Kind = sim::tactical::SpecialAbilityKind;
     Kind expected = Kind::none;
     if (ability_name(ability) == "MAXIMUM_FIREPOWER") expected = Kind::maximum_firepower;
@@ -110,7 +137,7 @@ bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbility
     for (const auto& handler : nested) {
         if (handler.kind != expected) continue;
         any = true;
-        if (sim::tactical::special_type_matches(handler.filter, victim_type, victim_categories)) return true;
+        if (sim::tactical::special_target_admitted(handler, victim)) return true;
     }
     return !any;
 }
@@ -118,7 +145,7 @@ bool ability_target_admitted(const std::span<const sim::tactical::SpecialAbility
 AbilityBar ability_bar(const CardLayout& layout, const std::span<const CardUnit> units, const AbilityState& state,
                        const std::function<std::string_view(const CardUnit&, bool)>& icon) {
     AbilityBar bar;
-    // AB-01: one group per ability, in slot order; its columns are the columns of its cards.
+    // CBA-01: one group per ability, in slot order; its columns are the columns of its cards.
     std::map<std::uint32_t, Group> groups;
     std::vector<std::uint32_t> order;
     for (const UnitCard& card : layout.cards) {
@@ -163,20 +190,20 @@ AbilityBar ability_bar(const CardLayout& layout, const std::span<const CardUnit>
                 const std::uint32_t own = second ? unit.second_ability : unit.ability;
                 if (second && own != shown) continue;
                 const auto current = state.state(unit.id, shown);
-                // AB-02: a unit without a state for the ability hides the button.
+                // CBA-02: a unit without a state for the ability hides the button.
                 if (!current) {
                     hidden = true;
                     break;
                 }
                 if (current->status != AbilityStatus::disabled) all_disabled = false;
                 if (!current->autofire) all_autofire = false;
-                // AB-05, AB-11: a timed ability that is on draws its dial too (the share of its duration left).
+                // CBA-05, CBA-11: a timed ability that is on draws its dial too (the share of its duration left).
                 if (current->status == AbilityStatus::recharging || (current->status == AbilityStatus::active && current->recharge < 1.0)) {
                     has_dial = true;
                     recharge = std::max(recharge, current->recharge);
                 }
                 button.units.push_back(unit.id);
-                // AB-04: use the last visited unit, stopping at the first ready one.
+                // CBA-04: use the last visited unit, stopping at the first ready one.
                 // Normalize the traversal by entity ID so card order cannot change the art.
                 const bool ready = current->status == AbilityStatus::ready;
                 if (!icon_unit || (ready && !icon_ready)
@@ -191,12 +218,12 @@ AbilityBar ability_bar(const CardLayout& layout, const std::span<const CardUnit>
             if (button.icon.empty()) button.icon = std::string(ability_icon(shown));
             button.disabled = all_disabled;
             button.autofire = all_autofire;
-            // AB-05: no unit recharging counts as complete.
+            // CBA-05: no unit recharging counts as complete.
             button.recharge = has_dial ? std::clamp(recharge, 0.0, 1.0) : 1.0;
             bar.buttons.push_back(std::move(button));
         }
     }
-    // AB-08: the marks on each card, from the card's (first) unit.
+    // CBA-08: the marks on each card, from the card's (first) unit.
     for (const UnitCard& card : layout.cards) {
         if (card.unit >= units.size()) continue;
         const CardUnit& unit = units[card.unit];
@@ -208,7 +235,7 @@ AbilityBar ability_bar(const CardLayout& layout, const std::span<const CardUnit>
             CardAbilityMark mark;
             mark.slot = card.slot;
             mark.second = second;
-            // AB-08: the icon shows while the ability is active or recharging, and on autofire too.
+            // CBA-08: the icon shows while the ability is active or recharging, and on autofire too.
             if (current->status == AbilityStatus::active || current->status == AbilityStatus::recharging || current->autofire) {
                 if (icon) mark.icon = icon(unit, second);
                 if (mark.icon.empty()) mark.icon = std::string(ability_icon(ability));
@@ -230,7 +257,7 @@ std::optional<AbilityRequest> ability_click(const AbilityButton& button, const b
     request.ability = button.ability;
     request.units = button.units;
     if (right) {
-        // AB-09: off when every unit is on autofire, else on.
+        // CBA-09: off when every unit is on autofire, else on.
         bool all = true;
         for (const sim::EntityId unit : button.units) {
             const auto current = state.state(unit, button.ability);
@@ -260,7 +287,7 @@ std::optional<AbilityRequest> ability_click(const AbilityButton& button, const b
 
 const KeyMapCommand* ability_hotkey_row(const PlayerSettings& settings, const KeyChord& chord) noexcept {
     if (chord.key.empty()) return nullptr;
-    // #9031: the key map's AB-10 rows, in index order (KM-S5: the lowest index wins when two share a chord).
+    // #9031: the key map's CBA-10 rows, in index order (KM-S5: the lowest index wins when two share a chord).
     for (const KeyMapCommand& row : key_map_commands()) {
         if (row.ab10.empty() || !row.has_consumer()) continue;
         if (effective_key(settings, row) != chord) continue;

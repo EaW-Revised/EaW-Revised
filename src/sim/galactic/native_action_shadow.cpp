@@ -448,7 +448,7 @@ public:
                 const auto* row = owner.data_.fleet(id);
                 ++owner.data_.work.copied_fleet_rows;
                 at = owner.loaded_.emplace(id, session_detail::FleetData{row->owner, row->orbit, row->members,
-                    row->orbit_slot, row->motion, row->raid_destination}).first;
+                    row->orbit_slot, row->motion, row->raid_destination, row->retreats}).first;
             }
             return at->second;
             }
@@ -611,7 +611,7 @@ public:
             }
             motion.orbit_entry = latest + 1;
         }
-        loaded_[row.id] = {row.owner, row.orbit, row.members, row.orbit_slot, std::move(motion), row.raid_destination};
+        loaded_[row.id] = {row.owner, row.orbit, row.members, row.orbit_slot, std::move(motion), row.raid_destination, row.retreats};
     }
     void declare_fresh_fleet_blocker(FleetId id) {
         // WGEP-24 / #8490: mirrors GalacticSession::Impl::declare_fresh_fleet_blocker.
@@ -700,9 +700,11 @@ public:
         for (auto& [id, row] : loaded_) {
             const auto* previous = data_.fleet(id);
             if (previous && previous->owner == row.owner && previous->orbit == row.orbit
-                && previous->members == row.members && previous->orbit_slot == row.orbit_slot && previous->motion == row.motion && previous->raid_destination == row.raid_destination)
+                && previous->members == row.members && previous->orbit_slot == row.orbit_slot && previous->motion == row.motion && previous->raid_destination == row.raid_destination
+                && previous->retreats == row.retreats)
                 continue;
-            data_.fleet_rows[id] = Fleet{id, row.owner, row.orbit, std::move(row.members), row.orbit_slot, std::move(row.motion), row.raid_destination};
+            data_.fleet_rows[id] = Fleet{id, row.owner, row.orbit, std::move(row.members), row.orbit_slot, std::move(row.motion), row.raid_destination,
+                row.retreats};
         }
         for (const auto id : removed_) data_.fleet_rows[id] = std::nullopt;
         detached_units.finish();
@@ -1281,7 +1283,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::NativeActionS
         return invalid<NativeActionShadow>("native player layers require ascending known players and bounded requests");
     auto state = std::make_shared<Data>();
     state->owner = data_->owner; state->base = data_->base; state->parent = data_;
-    state->system_hold = data_->system_hold;
+    state->system_hold = data_->system_hold; state->human_takeovers = data_->human_takeovers;
     state->inherit_reads(data_);
     state->player = player; state->first_id = state->next_id = data_->next_id;
     state->range_end = data_->range_end; state->invasion_range_end = data_->invasion_range_end;
@@ -1310,7 +1312,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::NativeActionS
         return invalid<NativeActionShadow>("native root forks require known players, bounded requests and a reserved identity block");
     auto state = std::make_shared<Data>();
     state->owner = data_->owner; state->base = data_->base; state->parent = data_;
-    state->system_hold = data_->system_hold;
+    state->system_hold = data_->system_hold; state->human_takeovers = data_->human_takeovers;
     state->inherit_reads(data_);
     state->player = player; state->first_id = state->next_id = first_id;
     state->range_end = first_id + galactic_max_objects; state->independent_player = true;
@@ -1370,13 +1372,17 @@ std::map<EntityId, const CensusObject*> GalacticSession::NativeActionShadow::cre
         for (const auto& row : force->placement.originals) found.try_emplace(row.id, &row); // the first one, as created_object
     return found;
 }
+math::Fixed GalacticSession::NativeActionShadow::credit_factor(const PlayerId player, const math::Fixed ai_factor) const noexcept {
+    const auto& taken = data_->human_takeovers;
+    return std::find(taken.begin(), taken.end(), player) != taken.end() ? math::Fixed::from_raw(math::Fixed::scale) : ai_factor;
+}
 core::Result<math::Fixed> GalacticSession::NativeActionShadow::add_credits(PlayerId id, math::Fixed delta, math::Fixed multiplier) {
     auto before = credits(id);
     if (!before || data_->work.requests >= data_->max_requests)
         return invalid<math::Fixed>("native cash needs a known account within the request budget");
     const auto& accounts = data_->base->player_economy()->players;
     const auto at = std::lower_bound(accounts.begin(), accounts.end(), id, [](const auto& row, auto key) { return row.player < key; });
-    auto balance = adjusted_credits(*before, delta, multiplier, at->credit_cap);
+    auto balance = adjusted_credits(*before, delta, credit_factor(id, multiplier), at->credit_cap);
     if (!balance) return balance;
     auto actual = math::subtract(balance.value(), *before);
     if (!actual) return actual;
@@ -1413,7 +1419,7 @@ core::Result<math::Fixed> GalacticSession::NativeActionShadow::add_credits(Playe
     data_->victory = std::move(staged_victory);
     if (victory_pending) data_->events.push_back({data_->base->completed_tick(), GalacticEventKind::victory_pending, {}, id, 0,
         static_cast<std::uint64_t>(VictoryKind::credits), GalacticRejectReason::none});
-    if (data_->player && (!data_->immediate_batch || data_->independent_player || data_->free_players) && !data_->suppress_cash_request) data_->record_request(Data::CashRequest{id, delta, multiplier, actual.value()});
+    if (data_->player && (!data_->immediate_batch || data_->independent_player || data_->free_players) && !data_->suppress_cash_request) data_->record_request(Data::CashRequest{id, delta, multiplier, actual.value()}); // the AI's own factor: the commit judges again
     return actual;
 }
 core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_force(const NativeProductionRequest& request,

@@ -65,6 +65,18 @@ void test_zero_resource_dimensions_keep_a_radio_clickable() {
     const auto missing = ui::toggle_minimum_size({}, {});
     expect(missing.width == 0 && missing.height == 0, "absent art invents no hit dimensions");
 }
+
+// #5219: an options check box is authored 15 px high under a 23 px glyph, with rows 21.56 px apart.
+void test_authored_height_is_the_row_height() {
+    const auto row = ui::toggle_content_minimum_size(ui::ToggleSize{200, 15}, {23, 23}, {100, 18});
+    expect(row.height == 0.0F, "an authored height gets no larger minimum from the glyph or the caption");
+    expect(row.width == 23.0F * 1.3F + 100.0F, "the width still holds the glyph, the gap and the caption");
+    const auto free_control = ui::toggle_content_minimum_size(std::nullopt, {23, 23}, {100, 18});
+    expect(free_control.width == row.width && free_control.height == 23.0F, "a control with no resource keeps its content height");
+    expect(ui::toggle_content_minimum_size(std::nullopt, {23, 10}, {100, 18}).height == 18.0F, "the taller of glyph and caption");
+    expect(ui::toggle_content_minimum_size(ui::ToggleSize{200, 0}, {23, 23}, {100, 18}).height == 23.0F,
+           "an empty authored height falls back to the content, so the control stays clickable");
+}
 } // namespace
 
 int main() {
@@ -72,6 +84,7 @@ int main() {
     test_rows_of_different_width_share_one_glyph();
     test_caption_follows_the_glyph();
     test_zero_resource_dimensions_keep_a_radio_clickable();
+    test_authored_height_is_the_row_height();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " toggle layout check(s) failed\n";
         return 1;

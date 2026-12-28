@@ -52,12 +52,12 @@ bool GalacticMode::State::build_campaign_score() {
 void GalacticMode::State::service_campaign_switch() {
     if (!game || !galaxy || campaign_switch) return;
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
-    if (!frame.campaign_switch || frame.campaign_switch->tick == switch_handled_tick) return;
+    if (!frame.campaign_switch || frame.campaign_switch->tick == switch_handled_tick || game->story_movie()) return; // WST-73: after the movie
     switch_handled_tick = frame.campaign_switch->tick;
     std::string refusal;
     if (!filesystem || !marker_catalog) refusal = "the campaign data is not mounted";
-    else if (auto loaded = data::galactic::load_galactic_data(*filesystem, *marker_catalog); !loaded) refusal = core::format_diagnostic(loaded.error());
-    else if (auto target = campaign::resolve_campaign_switch(loaded.value(), *frame.campaign_switch); !target) refusal = target.error().message;
+    else if (auto loaded = data::galactic::shared_galactic_data(*filesystem, *marker_catalog); !loaded) refusal = core::format_diagnostic(loaded.error());
+    else if (auto target = campaign::resolve_campaign_switch(*loaded.value(), *frame.campaign_switch); !target) refusal = target.error().message;
     else { campaign_switch = std::move(target).value(); return; }
     UtilityFunctions::printerr(String::utf8(campaign::campaign_switch_warning(refusal).c_str()));
     game->settle_campaign_switch();
@@ -72,6 +72,7 @@ void GalacticMode::State::service_campaign_score() {
     if (!game || !campaign_score || !galaxy) return;
     const sim::SeatId seat{galaxy->local.seat};
     auto frame = game->frame(seat);
+    if (game->story_movie()) return; // WST-73: the score waits for the story's movie
     auto end = frame.campaign_end;
     if (!end && !score_consumed && score_failure.empty() && frame.latest && frame.latest->victory()) {
         // A matured result is the only thing worth asking the owner about; the

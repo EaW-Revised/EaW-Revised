@@ -1,4 +1,5 @@
 #include "eawr/core/load_note.hpp"
+#include "eawr/platform/load_note_writer.hpp"
 #include "eawr/platform/load_notes.hpp"
 
 #include <array>
@@ -6,9 +7,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -193,8 +197,64 @@ bool sink(const std::filesystem::path& user) {
     std::filesystem::remove(fixture);
     return true;
 }
+std::string text_of(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+// The writer never makes its caller wait for the fingerprint, and never loses the notes (legacy #7365).
+bool background_writer(const std::filesystem::path& root) {
+    using namespace std::chrono_literals;
+    const auto user = root / "writer";
+    std::filesystem::remove_all(user);
+    LoadNoteHeader header; header.profile_id = "writer"; header.session_id = "first";
+    const auto target = eawr::platform::load_notes_path(user, header);
+    {
+        std::promise<std::string> value;
+        eawr::platform::LoadNoteWriter writer([known = value.get_future().share()] { return known.get(); });
+        // Both calls return although the fingerprint cannot be known before the promise below is kept.
+        writer.publish(user, header, {note("EAWR-LOAD-0001", "early")});
+        writer.publish(user, header, {note("EAWR-LOAD-0001", "early"), note("EAWR-LOAD-0002", "late")});
+        if (!check(!std::filesystem::exists(target) && !writer.fingerprint_time() && writer.take_reports().empty(),
+                   "nothing is written before the fingerprint is known")) return false;
+        value.set_value(std::string(64, 'f'));
+        if (!check(writer.finish(60s) && writer.fingerprint_time(), "the writer ends once the fingerprint is known")) return false;
+        const auto reports = writer.take_reports();
+        if (!check(reports.size() == 1 && !reports[0].failure, "the newest notes are written once")) return false;
+        const auto text = text_of(target);
+        if (!check(text.find(std::string(64, 'f')) != std::string::npos && text.find("early") != std::string::npos
+                       && text.find("late") != std::string::npos, "the file has the fingerprint and every note")) return false;
+    }
+    {
+        // A quit during the walk: the notes are written without a fingerprint, and the worker adds nothing afterwards.
+        std::promise<std::string> value;
+        auto ended = std::make_shared<std::promise<void>>();
+        auto worker_ended = ended->get_future();
+        header.session_id = "second";
+        eawr::platform::LoadNoteWriter writer(
+            [known = value.get_future().share(), signal = std::shared_ptr<void>(nullptr, [ended](void*) { ended->set_value(); })] {
+                static_cast<void>(signal); // released with the worker, after its last write
+                return known.get(); });
+        writer.publish(user, header, {note("EAWR-LOAD-0003", "quit")});
+        if (!check(!writer.finish(0ms), "a quit does not wait for the fingerprint")) return false;
+        const auto text = text_of(target);
+        if (!check(text.find("quit") != std::string::npos && text.find("\"chain_fingerprint\":\"\"") != std::string::npos,
+                   "the notes survive the quit without a fingerprint")) return false;
+        value.set_value(std::string(64, 'e'));
+        if (!check(worker_ended.wait_for(60s) == std::future_status::ready, "the abandoned worker ends")) return false;
+        if (!check(text_of(target) == text, "the abandoned worker writes nothing")) return false;
+    }
+    {
+        header.session_id = "third";
+        eawr::platform::LoadNoteWriter writer([]() -> std::string { throw std::runtime_error("no walk"); });
+        writer.publish(user, header, {note("EAWR-LOAD-0004", "thrown")});
+        if (!check(writer.finish(60s) && text_of(target).find("thrown") != std::string::npos,
+                   "a fingerprint that throws does not cost the notes")) return false;
+    }
+    std::filesystem::remove_all(user);
+    return true;
+}
 } // namespace
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
-    return contracts() && sink(std::filesystem::path(argv[1])) ? 0 : 1;
+    return contracts() && sink(std::filesystem::path(argv[1])) && background_writer(std::filesystem::path(argv[1])) ? 0 : 1;
 }

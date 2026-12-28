@@ -29,7 +29,9 @@ inline void field(Bytes& output, unsigned number, std::span<const std::uint8_t> 
     put(output, (number << 3) | 2u); put(output, body.size());
     output.insert(output.end(), body.begin(), body.end());
 }
-inline Bytes inject(std::span<const std::uint8_t> input, unsigned depth = 0) {
+// CGNAT is misclassified as public by this GNS pin, reproducing a denied candidate beside a valid relay IP.
+inline constexpr std::string_view denied_candidate = "candidate:denied 0 udp 1 100.64.0.1 9 typ host";
+inline Bytes inject(std::span<const std::uint8_t> input, std::string_view candidate, unsigned depth = 0) {
     Bytes output;
     bool auth{};
     for (std::size_t offset = 0; offset < input.size();) {
@@ -42,7 +44,7 @@ inline Bytes inject(std::span<const std::uint8_t> input, unsigned depth = 0) {
             const auto body = input.subspan(offset, static_cast<std::size_t>(size));
             offset += static_cast<std::size_t>(size);
             if ((depth == 0 && number == 13) || (depth == 1 && number == 1)) {
-                const auto edited = inject(body, depth + 1);
+                const auto edited = inject(body, candidate, depth + 1);
                 field(output, static_cast<unsigned>(number), edited);
                 continue;
             }
@@ -55,8 +57,6 @@ inline Bytes inject(std::span<const std::uint8_t> input, unsigned depth = 0) {
             input.begin() + static_cast<std::ptrdiff_t>(offset));
     }
     if (auth) {
-        // CGNAT is misclassified as public by this GNS pin, reproducing a denied candidate beside a valid relay IP.
-        constexpr std::string_view candidate = "candidate:denied 0 udp 1 100.64.0.1 9 typ host";
         Bytes nested;
         field(nested, 3, {reinterpret_cast<const std::uint8_t*>(candidate.data()), candidate.size()});
         field(output, 1, nested);

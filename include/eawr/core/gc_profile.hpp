@@ -79,6 +79,9 @@ enum class Phase : std::size_t {
     // Inside goal_allocate (serial, wall), #8542: the argument checks, the proposal-count copy, the alike-goal scan, the desire equation, the
     // candidate-plan loop, and the identity commit.
     goal_alloc_validate, goal_alloc_counts, goal_alloc_like, goal_alloc_equation, goal_alloc_plans, goal_alloc_commit,
+    // The producer catalog refresh (serial, wall), #8542 step B: the whole refresh, and how many refreshes shared the previous job list (a count
+    // only, recorded without time).
+    prod_refresh, prod_shared,
     // Async AI window phases on the sim thread (serial, wall; step 5 numbers): the adoption of a finished window, the apply of due
     // slices, the window cut (publication, pre-cut, lane shell refresh, deliveries, inbox drain), the lane-shell refresh alone, and
     // the window body (attempts: services, commit, publication). The body runs inline today; a lane thread moves it off the sim thread.
@@ -118,6 +121,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "goal_propose", "goal_allocate", "goal_time", "goal_fund", "goal_maintain", "goal_attach", "selection_input", "galactic_estimate",
     "selection_input_goals", "selection_input_exec", "sel_world", "sel_freestore", "sel_contrast", "sel_sites", "sel_producers", "sel_facts", "sel_heroes",
     "goal_alloc_validate", "goal_alloc_counts", "goal_alloc_like", "goal_alloc_equation", "goal_alloc_plans", "goal_alloc_commit",
+    "prod_refresh", "prod_shared",
     "ai_adopt", "ai_apply", "ai_cut", "ai_cut_lane_refresh", "ai_window_body", "ai_lane_wait",
     "perception", "perception_record_maintenance", "perception_lock_wait", "economy_lock_wait"};
 struct Values { std::uint64_t calls{}, inclusive_ns{}, exclusive_ns{}; };
@@ -143,6 +147,11 @@ inline thread_local bool in_ai{};
 inline thread_local unsigned selection_origin{};
 class Scope;
 inline thread_local Scope* current{};
+// A count without time (one event of `phase`), recorded only while profiling is on. Diagnostic, never read by a decision.
+inline void record(const Phase phase) noexcept {
+    if (!enabled.load(std::memory_order_relaxed)) return;
+    counters[static_cast<std::size_t>(phase)].calls.fetch_add(1, std::memory_order_relaxed);
+}
 
 class Scope final {
 public:

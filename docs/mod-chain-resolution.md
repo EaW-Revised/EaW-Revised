@@ -36,6 +36,15 @@ record key. Mods-folder paths accept slash or backslash separators and a leading
 `./Mods/`. Absolute paths can match an already discovered record; they do not
 cause the resolver to discover or open another folder.
 
+What is kept of the modinfo files is limited: 256 KiB for one record and 32 MiB
+for all records of one mod, shared equally between the main file and its variants.
+Each JSON value counts with an estimate of its memory, which is never less than its
+text. A file above the limit is shortened: unknown fields are left out first, then
+`summary`, `icon`, `custom`, `steamdata` and `languages`, and last the fields the
+game uses, always the largest first. A name is cut to 256 bytes. The record then
+carries `EAWR-MODS-0011`, which as always also closes the shader-translation policy.
+A file below the limit keeps every field, unknown ones too.
+
 The EAWR optional `role` extension accepts `parent-only`, `playable` or `unknown`.
 Parent-only layers can supply assets as parents, but cannot be selected as the
 playable leaf. Every mounted layer must have a Data folder.
@@ -87,7 +96,7 @@ ordering constraints between siblings are not dependency edges in that list.
 | --- | --- |
 | EAWR-MODS-0003 | Required layer is not installed |
 | EAWR-MODS-0010 | Steam download unfinished |
-| EAWR-MODS-0011 | Malformed or unreadable modinfo. One line per problem file, in plain words ("its modinfo.json could not be read: <reason>; the mod still loads; ask the mod author"); reading the records again never repeats it. A top-level Steam Workshop upload descriptor (`publishedfileid` and/or `contentfolder` plus a `title`, with no `name`, `steamdata` or `dependencies`) is not an eaw.modinfo: it raises no 0011 and does not close the shader-translation policy. |
+| EAWR-MODS-0011 | Malformed or unreadable modinfo. One line per problem file, in plain words ("its modinfo.json could not be read: <reason>; the mod still loads; ask the mod author"); reading the records again never repeats it. At most 32 lines per mod, then one that says there are more; one further line when the information was shortened (see above). A top-level Steam Workshop upload descriptor (`publishedfileid` and/or `contentfolder` plus a `title`, with no `name`, `steamdata` or `dependencies`) is not an eaw.modinfo: it raises no 0011 and does not close the shader-translation policy. |
 | EAWR-MODS-0012 | Malformed or unsupported known-chains input |
 | EAWR-MODS-0013 | Dependency cycle or contradictory order |
 | EAWR-MODS-0014 | Repeated parent within one dependency list removed |
@@ -96,6 +105,7 @@ ordering constraints between siblings are not dependency edges in that list.
 | EAWR-MODS-0017 | Non-retail XML/MEG in FoC Data |
 | EAWR-MODS-0018 | Bounded scan incomplete |
 | EAWR-MODS-0020 | No content digest for a mod folder |
+| EAWR-MODS-0021 | Subscribed Workshop item on disk but missing from Steam's installed list; used |
 
 The cache fingerprint is SHA-256 over domain `eawr-chain-fingerprint:1;`, then
 length-prefixed UTF-8 fields for each ordered key, presence marker, manifest,

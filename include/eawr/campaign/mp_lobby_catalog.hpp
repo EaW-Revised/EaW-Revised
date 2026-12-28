@@ -87,6 +87,17 @@ struct AiControllerChoice {
 // long caption at its end, so the faction goes first).
 [[nodiscard]] std::string lobby_campaign_row_title(const sim::galactic::MpLobbyCampaign& campaign, std::string_view title);
 
+// One row of the host's campaign list: a campaign of the catalog and its localized name (label_mp_lobby_campaign's title,
+// without the co-op faction prefix).
+struct LobbyCampaignRow {
+    const sim::galactic::MpLobbyCampaign* campaign{};
+    std::string title;
+};
+// The order the list shows them in (WGP-66): ascending Sort_Order, equal numbers by name ignoring case, then the catalog's own
+// order. Display only: the names are in this player's language, so nothing the room agrees on may depend on this order. The
+// catalog itself keeps the data's order, and with it the campaign a new room opens on (first_hostable_lobby_campaign).
+void sort_lobby_campaign_rows(std::vector<LobbyCampaignRow>& rows);
+
 // What the lobby shows for one campaign (#4553): the localized name and description. `resolve` returns the text of a
 // key, or nullopt when the text database has none. A missing Text_ID falls back to the campaign's ID and a missing
 // Description_Text to no description; each missing key is named in `missing` for the caller's log line.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "texture_budget.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +13,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace eawr::presentation::godot_backend::detail {
 
@@ -73,6 +76,11 @@ public:
     [[nodiscard]] std::uint64_t texture_limit() const { return texture_limit_; }
     [[nodiscard]] bool contains(const ParticleWarmPolicy& policy) const { return policies_.contains(policy); }
     [[nodiscard]] bool admits(const ParticleWarmPolicy& policy,std::span<const TextureCharge> charges) const {
+        return admits(policy, charges, [](std::uint64_t) { return true; });
+    }
+    template<class Fits>
+    [[nodiscard]] bool admits(const ParticleWarmPolicy& policy, std::span<const TextureCharge> charges,
+                              Fits&& fits) const {
         if(contains(policy))return true;
         if(policies_.size()>=policy_limit_)return false;
         std::uint64_t extra{};
@@ -85,7 +93,7 @@ public:
             if(bytes>texture_limit_-bytes_ || extra>texture_limit_-bytes_-bytes)return false;
             extra+=bytes;
         }
-        return true;
+        return fits(extra);
     }
     // Call only after actual backend creation succeeded.
     void commit(const ParticleWarmPolicy& policy,std::span<const TextureCharge> charges){
@@ -101,6 +109,39 @@ private:
     std::set<ParticleWarmPolicy> policies_;
     std::map<std::string,std::uint64_t> textures_;
     std::uint64_t bytes_{};
+};
+
+// Only the extra references from resource-only prewarming belong here. Live
+// emitters use their own references and programs stay warm even after a trim.
+class ParticleTextureHolds final : private TextureBudget::OptionalTextures {
+public:
+    using Release = std::function<void(const std::string&)>;
+    ParticleTextureHolds(TextureBudget& budget, Release release) : budget_(budget), release_(std::move(release)) {}
+    ParticleTextureHolds(const ParticleTextureHolds&) = delete;
+    ParticleTextureHolds& operator=(const ParticleTextureHolds&) = delete;
+    ~ParticleTextureHolds() { clear(); }
+
+    void hold(std::string colour, std::string normal) {
+        if (names_.empty()) budget_.on_pressure(*this);
+        names_.push_back(std::move(colour));
+        if (!normal.empty()) names_.push_back(std::move(normal));
+    }
+    bool evicted() const { return evicted_; }
+    void clear() {
+        if (!names_.empty()) budget_.forget(*this);
+        for (const auto& name : names_) release_(name);
+        names_.clear();
+        evicted_ = false;
+    }
+private:
+    void release_optional_textures() override {
+        clear();
+        evicted_ = true;
+    }
+    TextureBudget& budget_;
+    Release release_;
+    std::vector<std::string> names_;
+    bool evicted_{};
 };
 
 // Source demand is inventoried before admission, including refused/missing

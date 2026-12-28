@@ -5,7 +5,7 @@ set_tests_properties(python_presentation_renderer_galactic_build_tray_runtime PR
 eawr_add_python_contract(python_presentation_renderer_galactic_build_tray_scroll_runtime
     tests.presentation.renderer.test_viewer_galactic_build_tray_scroll_runtime)
 set_tests_properties(python_presentation_renderer_galactic_build_tray_scroll_runtime PROPERTIES LABELS gpu)
-# GBT-18: what rides on the replacing tray, on two Workshop mods with controls above their bar (skips without them).
+# GBT-18, GBT-28: what rides on the replacing tray, on two Workshop mods with controls above their bar (skips without them).
 eawr_add_python_contract(python_presentation_renderer_galactic_build_tray_riding_runtime
     tests.presentation.renderer.test_viewer_galactic_build_tray_riding_runtime)
 set_tests_properties(python_presentation_renderer_galactic_build_tray_riding_runtime PROPERTIES LABELS gpu)

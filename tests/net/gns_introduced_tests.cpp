@@ -178,12 +178,12 @@ public:
     GnsRendezvous rendezvous() const override { return rendezvous_; }
     std::optional<GnsTurnCredentials> turn_credentials() const override { return turn_; }
     void use_turn(GnsTurnCredentials turn) { turn_ = std::move(turn); }
-    void poison_permission() { poison_permission_ = true; }
+    void add_candidate(std::string candidate) { extra_candidate_ = std::move(candidate); }
     eawr::core::Result<void> send(std::span<const std::uint8_t> signal) override {
         if (outage_.load()) return eawr::core::Result<void>::failure(failure("Injected established signalling outage"));
         if (signal.empty() || signal.size() > 60000)
             return eawr::core::Result<void>::failure(failure("IPC signal capacity"));
-        const auto edited = poison_permission_ ? permission_test::inject(signal) : Bytes(signal.begin(), signal.end());
+        const auto edited = !extra_candidate_.empty() ? permission_test::inject(signal, extra_candidate_) : Bytes(signal.begin(), signal.end());
         Bytes packet{2, role_}; packet.insert(packet.end(), edited.begin(), edited.end());
         std::lock_guard lock(send_mutex_);
         if (!udp_.send(broker_port_, packet)) return eawr::core::Result<void>::failure(failure("IPC signal send"));
@@ -240,7 +240,7 @@ public:
         for (unsigned i = 0; i < 3; ++i) { expect(udp_.send(broker_port_, Bytes{3, role_}), "IPC finish"); std::this_thread::sleep_for(1ms); }
     }
 private:
-    bool poison_permission_{};
+    std::string extra_candidate_;
     Udp udp_;
     std::uint8_t role_{};
     std::uint16_t broker_port_{};
@@ -380,7 +380,8 @@ void peer(std::uint8_t role, std::uint16_t port) {
 // #4021: the same run also proves the diagnostics reach the log sink: a TURN reply line (and the repeat line when the server
 // rotates its nonce) from GNS, and the 1507 stop with this seat and its peer when the path goes silent.
 void turn_peer(std::uint8_t role, std::uint16_t port, const std::string& turn_address, unsigned seconds, bool silent,
-    bool nonce = false, bool denied = false, std::shared_ptr<GnsSignallingEndpoint> live = {}) {
+    bool nonce = false, bool denied = false, bool timeout = false, std::optional<std::uint8_t> only_relay_seat = {},
+    std::uint16_t witness_port = 0, std::shared_ptr<GnsSignallingEndpoint> live = {}) {
     const bool live_mode = static_cast<bool>(live);
     std::vector<std::string> log_lines;
     struct SinkGuard { ~SinkGuard() { GnsTransport::set_log_sink({}); } } sink_guard;
@@ -394,13 +395,17 @@ void turn_peer(std::uint8_t role, std::uint16_t port, const std::string& turn_ad
             return line.starts_with("EAWR net event=gns utc=") && line.find(text) != std::string::npos; });
     };
     auto proxy = live_mode ? std::shared_ptr<ProxyEndpoint>{} : std::make_shared<ProxyEndpoint>(role, port);
-    if (denied) proxy->poison_permission();
+    if (denied) proxy->add_candidate(std::string(permission_test::denied_candidate));
+    // Relay-only on the other seat: also advertise a socket of the test (gns_turn_processes.py) to it. That socket records who
+    // sends to it, so it sees what a peer that wants the relay-only player's own address would see.
+    if (only_relay_seat && role != *only_relay_seat) proxy->add_candidate("candidate:witness 0 udp 2130706431 "
+        + turn_address.substr(0, turn_address.rfind(':')) + ' ' + std::to_string(witness_port) + " typ host");
     if (proxy) proxy->use_turn(GnsTurnCredentials{"turn:" + turn_address, "eawr-turn-test", "eawr-turn-secret", 3600s});
     std::shared_ptr<GnsSignallingEndpoint> endpoint = live_mode ? std::move(live) : proxy;
     GnsOptions options; options.build_identity = "introduced-process-test";
     // A public TURN server may deny its own IP, including another allocation's relay candidate. For the live proof
     // only the host is relay-only; the guest advertises host/reflexive candidates. The observed pair must still relay.
-    options.turn_only = !live_mode || role == 0; options.timeout = 80s; options.handshake_timeout = 30s;
+    options.turn_only = only_relay_seat ? role == *only_relay_seat : !live_mode || role == 0; options.timeout = 80s; options.handshake_timeout = 30s;
     // The shipped default: the silent case below must be named inside 30 s with it, not with a shortened test value.
     expect(options.ack_silence_timeout == 15s, "The acknowledgement-silence default is 15 s");
     auto transport = require(role == 0 ? GnsTransport::host_introduced(endpoint, options)
@@ -468,10 +473,30 @@ void turn_peer(std::uint8_t role, std::uint16_t port, const std::string& turn_ad
     expect(received > 10ull * seconds / 2, "Relayed frames kept flowing");
     while (transport->poll()) {}
     expect(logged("ICE: TURN server <addr> accepted a request"), "A TURN refresh reply reaches the log sink, address redacted");
+    // The native ICE transport must count what it sends: these rates read 0 beside a live inbound rate.
+    const auto stats = std::find_if(log_lines.rbegin(), log_lines.rend(), [](const std::string& line) {
+        return line.starts_with("EAWR net event=gns-stats "); });
+    expect(stats != log_lines.rend(), "Native link statistics reach the log sink");
+    const auto rate = [&](std::string_view name) {
+        const auto at = stats->find(name);
+        expect(at != std::string::npos, "The statistics line names each rate");
+        return std::stod(stats->substr(at + name.size()));
+    };
+    std::cout << "Peer " << static_cast<unsigned>(role) << ": " << *stats << '\n';
+    expect(rate(" in_pps=") > 0 && rate(" in_Bps=") > 0, "Received packets are counted on an ICE route");
+    expect(rate(" out_pps=") > 0 && rate(" out_Bps=") > 0, "Sent packets are counted on an ICE route");
     if (nonce) expect(logged("answered 438, repeating the request"), "The nonce repeat reaches the log sink");
     if (denied) {
         expect(logged("answered error 403"), "The refused candidate reaches the log sink");
         expect(logged("other permissions continue"), "Permission refusal is a loud, isolated diagnostic");
+    }
+    if (timeout) expect(logged("(timeout); retry in 2 s"), "A timeout is reported and retried sooner than a refusal");
+    if (only_relay_seat) {
+        // Read by gns_turn_processes.py, which compares the label with what the TURN server really carried.
+        const auto route = transport->pair(1 - role).route;
+        expect(route == GnsRoute::relayed, "A pair with one relay-only player is relayed for both");
+        std::cout << "ROUTE seat=" << static_cast<unsigned>(role) << " turn_only=" << (options.turn_only ? 1 : 0)
+            << " route=relayed received=" << received << '\n';
     }
     if (live_mode) {
         const auto pair = transport->pair(1 - role);
@@ -537,7 +562,7 @@ void live_turn_peer(bool host, const char* address, const char* port, const char
         expect(Clock::now() < paired_deadline, "Live introduction pairing deadline");
         std::this_thread::sleep_for(10ms);
     }
-    turn_peer(host ? 0 : 1, 0, "live", static_cast<unsigned>(seconds), false, false, false, std::move(endpoint));
+    turn_peer(host ? 0 : 1, 0, "live", static_cast<unsigned>(seconds), false, false, false, false, {}, 0, std::move(endpoint));
 }
 #if EAWR_HAS_GNS
 void u32(Bytes& bytes, std::uint32_t value) {
@@ -746,15 +771,20 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[1]) == "broker") broker();
         else {
-            expect(argc == 4 || ((argc == 6 || argc == 7) && std::string_view(argv[1]) == "turn-peer"),
+            expect(argc == 4 || (argc >= 6 && argc <= 8 && std::string_view(argv[1]) == "turn-peer"),
                 "introduced peer role and broker port required");
             const auto role = std::stoul(argv[2]), port = std::stoul(argv[3]);
             expect(role < 2 && port > 0 && port <= 65535, "introduced arguments");
             if (std::string_view(argv[1]) == "turn-peer") {
                 expect(argc >= 6, "TURN peer address and duration required");
+                const std::string_view mode = argc >= 7 ? argv[6] : "";
+                std::optional<std::uint8_t> only_relay_seat;
+                if (mode == "relay-only-host") only_relay_seat = std::uint8_t{0};
+                if (mode == "relay-only-guest") only_relay_seat = std::uint8_t{1};
+                expect((argc == 8) == only_relay_seat.has_value(), "Only a one-sided relay-only case takes a witness port");
                 turn_peer(static_cast<std::uint8_t>(role), static_cast<std::uint16_t>(port), argv[4],
-                    static_cast<unsigned>(std::stoul(argv[5])), argc == 7 && std::string_view(argv[6]) == "silent",
-                    argc == 7 && std::string_view(argv[6]) == "nonce", argc == 7 && std::string_view(argv[6]) == "denied");
+                    static_cast<unsigned>(std::stoul(argv[5])), mode == "silent", mode == "nonce", mode == "denied", mode == "timeout",
+                    only_relay_seat, only_relay_seat ? static_cast<std::uint16_t>(std::stoul(argv[7])) : std::uint16_t{0});
             } else if (std::string_view(argv[1]) == "closure-refusal-host") {
                 expect(role == 0, "Closure refusal host role"); closure_refusal_host(static_cast<std::uint16_t>(port));
             } else if (std::string_view(argv[1]) == "closure-refusal-peer") {

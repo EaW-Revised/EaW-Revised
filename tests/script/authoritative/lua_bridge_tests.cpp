@@ -31,6 +31,7 @@ namespace ui = eawr::presentation::ui;
 using eawr::core::Result;
 
 constexpr int total_ticks = 60;
+constexpr int long_battle_ticks = 3000;
 
 // Combined state hash after the last tick, the same on every target and worker
 // count: a change means the world rules, the script semantics, the numeric
@@ -38,7 +39,8 @@ constexpr int total_ticks = 60;
 // policy identity, the manifest digest, every instance's memory baseline (the new globals count toward the logical
 // memory the save records), the protected-name list and the saved globals (print, gcinfo and loadstring are plain C
 // functions now, newproxy is gone). No script of this battle calls any of those names.
-constexpr std::string_view golden_final_hash = "5522b5dc17643c29f1c16af3345c42df3d3b2b53437561d2be68a02ae3fb3ec6";
+// L-28: ThreadValue.Get moved it again in the same way: one more built-in member in every instance's memory baseline and saved globals.
+constexpr std::string_view golden_final_hash = "c8c1477042060a1024ce51262f1d7c6be63054a9bc6cbd25b4a1f3ce032c560c";
 
 // Each instance commands the player with its ID. Numbers go through parsing,
 // formatting and division before they reach the Q24 boundary.
@@ -151,7 +153,7 @@ Result<auth::TacticalOrder> translate_throwing(const auth::ScriptCommand& comman
 }
 Result<auth::TacticalOrder> translate_throwing_other(const auth::ScriptCommand&) { throw 7; }
 
-auth::ScriptedTacticalSession make_battle(const char* script = commander) {
+auth::ScriptedTacticalSession make_battle(const char* script = commander, const tactical::TacticalSetup& setup = battle_setup()) {
     Session scripts = make_session({{"Commander.lua", script}});
     expect(scripts.scheduler
                ->register_binding("Self",
@@ -174,7 +176,7 @@ auth::ScriptedTacticalSession make_battle(const char* script = commander) {
     for (const std::uint64_t id : {1U, 2U}) {
         expect(scripts.scheduler->create_instance(id, "Commander.lua").has_value(), "create commander");
     }
-    auto world = tactical::TacticalSession::create(battle_setup());
+    auto world = tactical::TacticalSession::create(setup);
     expect(world.has_value(), "world create: " + (world ? std::string() : world.error().message));
     auto battle = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(*scripts.scheduler));
     expect(battle.has_value(), "scripted session create");
@@ -202,8 +204,7 @@ struct Run {
 // #895: without the per-tick authoritative hash (the live session's mode), the combined hash is
 // asked for on request every `request_every` ticks and on the last; `hashes` holds only those.
 Run run_battle(const eawr::sim::PartitionExecutor& executor, std::shared_ptr<eawr::sim::StateHasher> hasher = nullptr,
-    const bool authoritative_hash = true) {
-    constexpr int request_every = 7;
+    const bool authoritative_hash = true, const int ticks = total_ticks, const int request_every = 7) {
     auth::ScriptedTacticalSession battle = make_battle();
     const bool hashed_off_thread = hasher != nullptr;
     battle.set_state_hasher(std::move(hasher));
@@ -211,7 +212,7 @@ Run run_battle(const eawr::sim::PartitionExecutor& executor, std::shared_ptr<eaw
     ui::CommandScheduler local(1);
     Run run;
     std::vector<auth::ScriptCommand> previous_service;
-    for (int index = 0; index < total_ticks; ++index) {
+    for (int index = 0; index < ticks; ++index) {
         const std::uint64_t tick = battle.completed_tick();
         if (tick % 4 == 1) {
             ui::TacticalIntent intent;
@@ -255,7 +256,7 @@ Run run_battle(const eawr::sim::PartitionExecutor& executor, std::shared_ptr<eaw
             run.hashes.push_back(result.state_hash.get());
         } else {
             expect(result.state_sha256.empty() && result.state_hash.get().empty(), "no combined hash unless asked");
-            if (index % request_every == 0 || index + 1 == total_ticks) {
+            if (index % request_every == 0 || index + 1 == ticks) {
                 auto script = battle.script_state_hash();
                 expect(script.has_value(), "the script hash on request");
                 if (script) {
@@ -535,6 +536,58 @@ end
 Create_Thread("Main")
 )LUA";
 
+// WST-55: a placed story command gets a sequence above every command submitted before it in the tick, a creation poll another
+// player's order list still held included, and the orders after it get higher ones, so the battle runs all in the script's order.
+void run_placed_story_command() {
+    constexpr char script[] = R"LUA(
+function Main()
+    if Self() == 1 then
+        Order("give", 2, 3, 1)
+        Order("poll", 2)
+        Order("all_to", 1, 2)
+        Order("give", 2, 4, 1)
+    end
+    while true do coroutine.yield(true) end
+end
+Create_Thread("Main")
+)LUA";
+    auto setup = battle_setup();
+    setup.story = tactical::StoryBattleSetup{};
+    auto battle = make_battle(script, setup);
+    const auto id = [](const auth::ScriptCommand& command, std::size_t at) { return id_argument(command.arguments, at, max_player).value(); };
+    using Order = Result<auth::TacticalOrder>;
+    expect(battle.register_verb("give", [id](const auth::ScriptCommand& command) {
+        return Order::success({static_cast<tactical::PlayerId>(id(command, 0)), {id(command, 1)},
+            tactical::ScriptChangeOwnerPayload{static_cast<tactical::PlayerId>(id(command, 2))}});
+    }).has_value(), "register give");
+    expect(battle.register_verb("poll", [id](const auth::ScriptCommand& command) {
+        return Order::success({static_cast<tactical::PlayerId>(id(command, 0)),
+            {tactical::script_creation_namespace | (std::uint64_t{11} << tactical::script_reference_member_bits)},
+            tactical::ScriptPollCreationsPayload{}});
+    }).has_value(), "register poll");
+    expect(battle.register_verb("all_to", [id](const auth::ScriptCommand& command) {
+        tactical::ScriptStoryPayload story{tactical::StoryCommand::change_owner, static_cast<tactical::PlayerId>(id(command, 1)), false, 100, {}, 9};
+        story.placed = true;
+        return Order::success({static_cast<tactical::PlayerId>(id(command, 0)), {}, std::move(story)});
+    }).has_value(), "register all_to");
+    const eawr::sim::InlineExecutor executor;
+    std::vector<auth::RoutedCommand> routed;
+    for (int index = 0; index < 4 && routed.empty(); ++index) {
+        auto stepped = battle.step(executor);
+        expect(stepped.has_value(), "the placed story battle steps");
+        if (!stepped) return;
+        routed = std::move(stepped.value().script_input);
+    }
+    expect(routed.size() == 4, "the script's four orders are routed in one tick");
+    if (routed.size() != 4) return;
+    for (const auto& row : routed) expect(row.submitted, "order submits: " + row.dropped.message);
+    for (std::size_t index = 1; index < routed.size(); ++index)
+        expect(routed[index - 1].key.sequence < routed[index].key.sequence, "WST-55: the sequences around a placed story command rise in the script's order");
+    std::vector<tactical::PlayerId> owners;
+    for (const auto& unit : battle.world().units()) owners.push_back(unit.owner);
+    expect(owners == std::vector<tactical::PlayerId>{2, 2, 2, 1}, "WST-55: the owner change runs after the order before it and before the one after it");
+}
+
 void run_malformed() {
     const eawr::sim::InlineExecutor executor;
     auth::ScriptedTacticalSession clean = make_battle(clean_orders);
@@ -598,6 +651,25 @@ void run_workers() {
     }
 }
 
+// #905: the live mode over a long scripted battle. The combined hash is asked for only on the ticks a
+// lockstep peer exchanges (every 150), and neither the world nor the replay may notice.
+void run_long_battle() {
+    constexpr int exchange_every = 150;
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    const Run every_tick = run_battle(executor, nullptr, true, long_battle_ticks);
+    const Run live = run_battle(executor, std::make_shared<eawr::platform::ThreadStateHasher>(), false, long_battle_ticks,
+        exchange_every);
+    std::vector<std::string> exchanged;
+    for (std::size_t index = 0; index < every_tick.hashes.size(); ++index) {
+        if (index % exchange_every == 0 || index + 1 == every_tick.hashes.size()) exchanged.push_back(every_tick.hashes[index]);
+    }
+    expect(every_tick.world_hashes.size() == static_cast<std::size_t>(long_battle_ticks) && every_tick.submitted > 0,
+        "the long battle runs to its end with script orders");
+    expect(live.world_hashes == every_tick.world_hashes, "long battle, no per-tick combined hash: world hashes");
+    expect(live.replay == every_tick.replay, "long battle, no per-tick combined hash: recorded replay");
+    expect(live.hashes == exchanged, "long battle: the combined hash on exchange ticks only");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -606,11 +678,14 @@ int main(int argc, char** argv) {
         run_engine_preparation();
         run_object_turn_routing();
         run_routing();
+        run_placed_story_command();
         run_malformed();
     } else if (mode == "workers") {
         run_workers();
+    } else if (mode == "long") {
+        run_long_battle();
     } else {
-        std::cerr << "usage: lua_bridge_tests routing | workers\n";
+        std::cerr << "usage: lua_bridge_tests routing | workers | long\n";
         return 2;
     }
     if (failures != 0) {

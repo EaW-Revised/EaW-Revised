@@ -11,4 +11,7 @@ namespace eawr::script {
 // by its bytes. Results are kept for the process, so a script is compiled for this once.
 [[nodiscard]] std::array<std::uint8_t, 32> program_digest(const ScriptText& script);
 
+// The compiler's message for a source text that does not compile, or an empty text (a vfs::ScriptCheck).
+[[nodiscard]] std::string compile_problem(const std::string& path, const std::string& text);
+
 } // namespace eawr::script

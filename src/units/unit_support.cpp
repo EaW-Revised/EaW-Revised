@@ -6,6 +6,7 @@
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/scene/scene.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -218,6 +219,7 @@ constexpr std::string_view combat_scalars[] = {
     "SpacePathfindFrameDelayDelta", "SpaceStaticObstacleAvoidanceBonusDistance",
     "AI_SpaceThreatDecayStep",            // WTA-30: optional; the debug build defaults to 1.0
     "OffMapCostPenalty",                  // AV-22: optional; the debug build defaults to 5.0
+    "Sensor_Jamming_Time",                // FC-78: optional seconds
 };
 
 // LMF-02..LMF-05: the game constants a land group move reads (docs/behaviour/walks/land-pathing.md). Land tables only, and
@@ -225,7 +227,7 @@ constexpr std::string_view combat_scalars[] = {
 constexpr std::string_view land_formation_scalars[] = {
     "Max_Formation_Area", "VehicleFormationRecruitmentDistance", "InfantryFormationRecruitmentDistance",
     "BetweenFormationSpacing", "Destination_Collision_Query_Extension",
-    "MinimumStoppedVsStoppedOverlapCoefficient", "CloseEnoughAngleForMoveStart",
+    "MinimumStoppedVsStoppedOverlapCoefficient", "CloseEnoughAngleForMoveStart", "XYExpansionDistanceLand",
 };
 
 // LC-102: the factor an occupant's weapon ranges grow by while it is inside a garrison structure. Land tables only; an
@@ -236,7 +238,9 @@ constexpr std::string_view land_garrison_scalars[] = {"Garrisoned_Max_Attack_Dis
 // decimal is kept (the rule clamps a value under 0.1 s to 0), and an unauthored constant leaves the stock window.
 // WLAB-13: the factor a formation row layout multiplies member spacing by while SPREAD_OUT is on; an unauthored constant
 // leaves the spacing as it is.
-constexpr std::string_view land_ability_scalars[] = {"Force_Ability_Disable_Time", "Spread_Out_Spacing_Coefficient", "Stealth_Detection_Time"};
+constexpr std::string_view land_ability_scalars[] = {"Max_Remote_Bombs_Per_Player", "Force_Ability_Disable_Time", "Spread_Out_Spacing_Coefficient", "Stealth_Detection_Time",
+    // LC-110/112: how far ahead a crusher is seen coming, and the speed factor of infantry that runs from it.
+    "MinLandPredictionDistance", "Fleeing_Infantry_Speed_Bonus"};
 
 // #8608 P3: how FoC's database map reads each GameConstants scalar, by the engine tag table's value type
 // (docs/tag-coverage/engine-tags.json, table kind game-constants). A tag not listed is a float, the common
@@ -253,6 +257,7 @@ constexpr ConstantKindRow constant_kinds[] = {
     {"MP_Default_Credits", ConstantKind::integer}, {"MP_Default_Start_Tech_Level", ConstantKind::integer},
     {"MP_Default_Max_Tech_Level", ConstantKind::integer}, {"Max_Build_Queue", ConstantKind::integer},
     {"SpacePathfindFrameDelayDelta", ConstantKind::integer},
+    {"Max_Remote_Bombs_Per_Player", ConstantKind::integer},
 };
 
 [[nodiscard]] ConstantKind constant_kind(const std::string_view tag) {
@@ -300,14 +305,7 @@ constexpr ConstantKindRow constant_kinds[] = {
     case ConstantKind::real:
         break;
     }
-    auto value = data::retail::float_value(text);
-    if (value && !value->exact && text.size() > 1 && (text.back() == 'f' || text.back() == 'F')) {
-        // One C float suffix (`0.5f`) is ordinary authoring, not trailing text.
-        if (const auto bare = data::retail::float_value(text.substr(0, text.size() - 1)); bare && bare->exact) value = bare;
-    }
-    if (!value) return std::nullopt;
-    if (!value->exact) report.note("GameConstants", std::string(tag), std::string(text), "LSL-P1: read as the retail float parse does");
-    return value->value;
+    return real(report, "GameConstants", tag, text);
 }
 
 // An optional scalar the land and space tables read only when authored: nothing for an absent or placeholder-only
@@ -435,6 +433,12 @@ bool iequals(const std::string_view left, const std::string_view right) noexcept
     return core::iequals(left, right);
 }
 
+bool hardpoint_switches(const UnitType& unit, const BattlefieldBonus& bonus) noexcept {
+    return !bonus.name.empty() && std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(), [&](const Hardpoint& point) {
+        return point.type == HardpointType::enable_special_ability && iequals(point.special_ability_name, bonus.name);
+    });
+}
+
 std::vector<std::string> tokens(const std::string_view text) {
     std::vector<std::string> result;
     std::string current;
@@ -496,10 +500,10 @@ std::optional<Fixed> Object::absent_value(const std::string_view tag, Report& re
     if (!required) return std::nullopt;
     // AU-80/81: an authored empty or TBD value changes nothing, so the type default stays (no refusal row).
     if (authored_placeholder(tag)) {
-        report.note(effective.object_id, std::string(tag), {},
+        report.note(effective->object_id, std::string(tag), {},
                     "AU-80: empty or TBD value; the earlier or default value stays");
     } else {
-        report.missing(effective.object_id, std::string(tag), {}, "required tag is absent");
+        report.missing(effective->object_id, std::string(tag), {}, "required tag is absent");
     }
     return std::nullopt;
 }
@@ -508,7 +512,7 @@ std::optional<Fixed> Object::whole(const std::string_view tag, Report& report, c
     const auto* node = single(tag);
     if (node == nullptr) return absent_value(tag, report, required);
     // LSA-P1: an integer-typed tag keeps the whole part (`12.5` reads 12, text reads 0, overflow saturates).
-    const auto value = read_integer(node->raw_text, report, effective.object_id, tag);
+    const auto value = read_integer(node->raw_text, report, effective->object_id, tag);
     if (!value) return std::nullopt;
     return Fixed::from_raw(static_cast<std::int64_t>(*value) * Fixed::scale);
 }
@@ -527,7 +531,7 @@ bool Object::authored_placeholder(const std::string_view tag) const {
 std::optional<Fixed> Object::fixed(const std::string_view tag, Report& report, const bool required) {
     const auto* node = single(tag);
     if (node == nullptr) return absent_value(tag, report, required);
-    return real(report, effective.object_id, tag, node->raw_text);
+    return real(report, effective->object_id, tag, node->raw_text);
 }
 
 std::optional<Fixed> real(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view raw) {
@@ -544,12 +548,18 @@ std::optional<Fixed> real(Report& report, const std::string_view owner, const st
     return value->value;
 }
 
+Fixed row_real(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view token) {
+    if (const auto value = real(report, owner, tag, token)) return *value;
+    report.note(std::string(owner), std::string(tag), std::string(token), "LSL-P1: a placeholder token inside a row reads 0");
+    return Fixed{};
+}
+
 Vec3 retail_vec3(Report& report, const std::string_view owner, const std::string_view tag, const std::string_view text) {
     const auto entries = tokens(text);
     Vec3 result{};
     Fixed* const parts[3] = {&result.x, &result.y, &result.z};
     for (std::size_t index = 0; index < 3 && index < entries.size(); ++index)
-        if (const auto value = real(report, owner, tag, entries[index])) *parts[index] = *value;
+        *parts[index] = row_real(report, owner, tag, entries[index]);
     if (!entries.empty() && entries.size() != 3)
         report.note(std::string(owner), std::string(tag), trim(text),
                     "LSL-12: expected three entries; the first three are read and a missing one stays zero");
@@ -570,21 +580,16 @@ Fixed ability_distance(Report& report, const std::string_view owner, const std::
 }
 
 std::optional<Fixed> Object::retail_float(const std::string_view tag, Report& report) {
-    const auto* node = single(tag);
-    if (node == nullptr) return std::nullopt;
-    const auto value = data::retail::float_value(node->raw_text);
-    if (!value) return std::nullopt;
-    if (!value->exact) report.note(effective.object_id, std::string(tag), trim(node->raw_text), "read as the retail float parse does (LSL-P1)");
-    return value->value;
+    return fixed(tag, report, false);
 }
 
 std::optional<std::int32_t> Object::integer(const std::string_view tag, Report& report, const bool required) {
     const auto* node = single(tag);
     if (node == nullptr) {
-        if (required) report.missing(effective.object_id, std::string(tag), {}, "required tag is absent");
+        (void)absent_value(tag, report, required);
         return std::nullopt;
     }
-    return read_integer(node->raw_text, report, effective.object_id, tag);
+    return read_integer(node->raw_text, report, effective->object_id, tag);
 }
 
 std::vector<const data::XmlNode*> Object::list(const std::string_view tag, Report& report) const {
@@ -601,7 +606,7 @@ std::vector<const data::XmlNode*> Object::list(const std::string_view tag, Repor
             result = std::move(found);
             authored_by = layer->id;
         } else {
-            report.note(effective.object_id, std::string(tag), layer->id,
+            report.note(effective->object_id, std::string(tag), layer->id,
                         "list tag also authored by base layer; the derived layer " + authored_by + " is used");
         }
     }
@@ -667,13 +672,13 @@ AuthoredSource authored_source(const Object& object) {
 std::optional<Object> resolve(const data::Catalog& catalog, const std::string_view id,
                               const data::Category category, const std::string_view owner,
                               const std::string_view field, Report& report) {
-    auto resolved = catalog.resolve(id, category);
+    auto resolved = catalog.resolve_shared(id, category);
     if (!resolved) {
         report.missing(std::string(owner), std::string(field), std::string(id), resolved.error().message);
         return std::nullopt;
     }
     Object result{std::move(resolved).value(), {}, {}};
-    for (const auto& name : result.effective.chain) {
+    for (const auto& name : result.effective->chain) {
         const auto* definition = catalog.find(name, category);
         if (definition != nullptr) result.layers.push_back(definition);
     }
@@ -716,9 +721,10 @@ void include_placed(std::optional<CollisionBounds>& into, const CollisionBounds&
 enum class Meshes : std::uint8_t { collidable, model_box, every };
 
 std::optional<CollisionBounds> mesh_union(
-    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const Meshes pick) {
+    const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const Meshes pick, std::vector<CollisionBounds>* crushers = nullptr) {
     std::optional<CollisionBounds> result;
     for (const auto& mesh : model.meshes) {
+        if (crushers && !iequals(std::string_view(mesh.name).substr(0, 7), "CRUSHER")) continue;
         // FD-10: an authored model box wins over triangle collision, independently of its mask.
         if ((pick == Meshes::model_box && !iequals(mesh.name, "COLLISIONBOX"))
             || (pick == Meshes::collidable && !mesh.collidable)) continue;
@@ -734,6 +740,10 @@ std::optional<CollisionBounds> mesh_union(
             : sim::math::identity_matrix();
         include_placed(result, {{low.value(), low_y.value(), low_z.value()}, {high.value(), high_y.value(), high_z.value()}},
             frame);
+        if (crushers && result) {
+            crushers->push_back(*result);
+            result.reset();
+        }
         if (pick == Meshes::model_box) break; // FD-10: the first authored named sub-object supplies the box
     }
     return result;
@@ -759,6 +769,12 @@ core::Result<Fixed> bone_value(const assets::Bone& bone, const std::size_t row, 
 std::optional<CollisionBounds> collision_bounds(
     const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const bool model_box) {
     return mesh_union(model, frames, model_box ? Meshes::model_box : Meshes::collidable);
+}
+
+std::vector<CollisionBounds> crusher_bounds(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames) {
+    std::vector<CollisionBounds> boxes;
+    mesh_union(model, frames, Meshes::every, &boxes);
+    return boxes;
 }
 
 void add_attached_bounds(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
@@ -867,12 +883,13 @@ Vec3 translation(const sim::math::Mat3x4& frame) noexcept {
     return Vec3{frame.rows[0][3], frame.rows[1][3], frame.rows[2][3]};
 }
 
-// WDP-01: where the wanted bones stand at each shown frame of a clip, in model space. A bone with a track (UA-14:
+namespace {
+// WDP-01: the wanted bones' frames at each shown frame of a clip from `first`, in model space. A bone with a track (UA-14:
 // track i drives bone i + 1) takes the track's sample (translation, rotation, scale) as its local frame, any other keeps its bind frame; frames compose root
 // to bone in Q24 like the bind frames do. The binary32 samples go straight into the converter (the simulation boundary
 // rule). Empty where the clip does not fit the skeleton (UA-14), or a sample or composition is not representable.
-std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Model& model, const assets::Animation& clip,
-    const std::vector<std::uint32_t>& wanted) {
+std::optional<std::vector<std::vector<sim::math::Mat3x4>>> clip_pose_frames(const assets::Model& model,
+    const assets::Animation& clip, const std::vector<std::uint32_t>& wanted, const std::uint32_t first) {
     using sim::math::Mat3x4;
     const std::size_t count = model.bones.size();
     const bool rounded = rounded_model(model.source);
@@ -882,8 +899,8 @@ std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Mod
     for (const auto bone : wanted) {
         if (bone >= count) return std::nullopt;
     }
-    std::vector<std::vector<Vec3>> shown;
-    for (std::uint32_t frame = 0; frame < clip.playable_frame_count; ++frame) {
+    std::vector<std::vector<Mat3x4>> shown;
+    for (std::uint32_t frame = first; frame < clip.playable_frame_count; ++frame) {
         std::vector<std::optional<Mat3x4>> world(count);
         bool failed = false;
         std::function<const Mat3x4*(std::size_t)> build = [&](const std::size_t index) -> const Mat3x4* {
@@ -937,15 +954,38 @@ std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Mod
             }
             return &*world[index];
         };
-        std::vector<Vec3> points;
+        std::vector<Mat3x4> placed_bones;
         for (const auto bone : wanted) {
             const auto* placed = build(bone);
             if (placed == nullptr) return std::nullopt;
-            points.push_back(translation(*placed));
+            placed_bones.push_back(*placed);
         }
-        shown.push_back(std::move(points));
+        shown.push_back(std::move(placed_bones));
     }
     return shown;
+}
+} // namespace
+
+std::optional<std::vector<std::vector<Vec3>>> clip_pose_points(const assets::Model& model, const assets::Animation& clip,
+    const std::vector<std::uint32_t>& wanted) {
+    const auto shown = clip_pose_frames(model, clip, wanted, 0);
+    if (!shown) return std::nullopt;
+    std::vector<std::vector<Vec3>> points;
+    points.reserve(shown->size());
+    for (const auto& frame : *shown) {
+        auto& row = points.emplace_back();
+        for (const auto& bone : frame) row.push_back(translation(bone));
+    }
+    return points;
+}
+
+std::optional<std::vector<sim::math::Mat3x4>> clip_end_frames(const assets::Model& model, const assets::Animation& clip) {
+    if (clip.playable_frame_count == 0) return std::nullopt;
+    std::vector<std::uint32_t> every(model.bones.size());
+    for (std::uint32_t bone = 0; bone < every.size(); ++bone) every[bone] = bone;
+    auto shown = clip_pose_frames(model, clip, every, clip.playable_frame_count - 1U);
+    if (!shown || shown->empty()) return std::nullopt;
+    return std::move(shown->back());
 }
 
 std::array<Vec3, 3> axes(const sim::math::Mat3x4& frame) noexcept {
@@ -957,7 +997,9 @@ std::array<Vec3, 3> axes(const sim::math::Mat3x4& frame) noexcept {
 
 void load_priority_sets(const vfs::Vfs& filesystem, const std::vector<std::string>& wanted,
                         UnitTables& tables, Report& report) {
-    if (wanted.empty()) return;
+    // WTA-21: a plan may name any set of the registry, so data whose types name none loads them all the same. Only data without a
+    // registry has nothing to load, and lacks nothing while no type asks for a set.
+    if (wanted.empty() && !filesystem.stat(priority_registry)) return;
     auto registry = data::load_document(filesystem, priority_registry);
     if (!registry) {
         report.missing("TargetingPrioritySet", "file", std::string(priority_registry), registry.error().message);
@@ -1009,13 +1051,9 @@ void load_priority_sets(const vfs::Vfs& filesystem, const std::vector<std::strin
             report.missing(set.id, "Attack_Priorities", {}, "odd token count; expected category, weight pairs");
         }
         for (std::size_t index = 0; index + 1 < pairs.size(); index += 2) {
-            const auto weight = number(pairs[index + 1]);
-            if (!weight) {
-                report.missing(set.id, "Attack_Priorities", pairs[index + 1], "weight is not a decimal");
-                continue;
-            }
+            const auto weight = row_real(report, set.id, "Attack_Priorities", pairs[index + 1]);
             // FoC tries the category enum, then the property enum, then takes an object type name.
-            PriorityEntry entry{pairs[index], *weight, PriorityMatch::type, 0};
+            PriorityEntry entry{pairs[index], weight, PriorityMatch::type, 0};
             if (const auto category = enum_value(tables.categories, entry.name)) {
                 entry.match = PriorityMatch::category;
                 entry.bits = *category;
@@ -1071,7 +1109,7 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         // WSQ-05: only the space craft idle reads it; land content keeps its identity.
         if ((space_tag == "SpaceIdleMovementSpeed" || space_tag == "SpacePathfindFrameDelayDelta"
              || space_tag == "SpaceStaticObstacleAvoidanceBonusDistance" || space_tag == "AI_SpaceThreatDecayStep"
-             || space_tag == "OffMapCostPenalty")
+             || space_tag == "OffMapCostPenalty" || space_tag == "Sensor_Jamming_Time")
             && tables.domain != sim::tactical::BattleDomain::space) continue;
         const auto tag = domain_variant(tables.domain, space_tag); // BF-2: land reads its own multipliers
         NamedConstant constant{std::string(tag), std::nullopt, {}};
@@ -1109,7 +1147,7 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat"
             || tag == "SpaceIdleMovementSpeed" || tag == "SpacePathfindFrameDelayDelta"
             || tag == "SpaceStaticObstacleAvoidanceBonusDistance" || tag == "AI_SpaceThreatDecayStep"
-            || tag == "OffMapCostPenalty"; // WSQ-05: the debug build's initializer is 1
+            || tag == "OffMapCostPenalty" || tag == "Sensor_Jamming_Time"; // WSQ-05: the debug build's initializer is 1
         if (node == nullptr && placeholder_only) {
             // AU-80/81: an empty or TBD constant changes nothing, so the built-in default stays (a note, no refusal row).
             report.note("GameConstants", constant.tag, {}, "AU-80: empty or TBD constant; the built-in default stays");
@@ -1125,6 +1163,11 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         }
         tables.constants.scalars.push_back(std::move(constant));
     }
+    if (tables.campaign_scene && tables.domain == sim::tactical::BattleDomain::space) {
+        // WHZ-40: kept outside `scalars`, whose encoding every skirmish and multiplayer campaign battle shares.
+        if (const auto constant = optional_constant(root, "Space_Capture_Allowed_Countdown_Seconds", report))
+            tables.constants.space_capture_countdown = constant->value;
+    }
     if (tables.domain == sim::tactical::BattleDomain::land) {
         // WLAN-03/06: retain authored presentation constants separately from simulation identity.
         for (const auto tag : {"WalkAnimationCutoff", "MoveBlendTime", "CrouchMoveBlendTime",
@@ -1134,6 +1177,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         }
         for (const auto tag : land_formation_scalars) {
             if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
+            else if (tag == "XYExpansionDistanceLand")
+                report.note("GameConstants", std::string(tag), {}, "LR6-18: absent expansion uses the land reset value");
         }
         for (const auto tag : land_garrison_scalars) {
             // The debug build applies no sign check: a negative multiplier is kept as authored for the land consumer.
@@ -1150,13 +1195,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             tables.constant_sources.push_back({constant.tag, authored_source(node->source)});
     }
     std::set<std::pair<std::string, std::string>> present;
-    // A value token inside a row is not a whole-tag placeholder: `TBD` there is text and reads 0 (LSL-P1), with a note.
     const auto row_value = [&](const std::string_view tag, const std::string_view token) {
-        if (data::retail::is_placeholder(token)) {
-            report.note("GameConstants", std::string(tag), std::string(token), "LSL-P1: a placeholder token inside a row reads 0");
-            return Fixed{};
-        }
-        return read_constant(tag, token, ConstantKind::real, report).value_or(Fixed{});
+        return row_real(report, "GameConstants", tag, token);
     };
     for (const auto& child : root.children) {
         // WGCH-65: preserve category mappings separately for each tactical mode.
@@ -1214,7 +1254,7 @@ std::optional<Fixed> clip_frames_per_second(const assets::Animation& clip) {
 // recalculation, research E71-18): each collidable mesh's box moved by its bone's frame (the
 // centre transformed, each half extent the absolute row sums), united with the attached models'
 // box (#10434); the X and Y half extents of the union. With neither, the box is +-1.
-std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Model& model,
+std::optional<CollisionPlanBox> collision_plan_box(const assets::Model& model,
     const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached) {
     namespace math = sim::math;
     const Fixed one = Fixed::from_raw(Fixed::scale);
@@ -1280,9 +1320,17 @@ std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Mode
             (*box)[row + 2] = std::max((*box)[row + 2], added[row + 2]);
         }
     }
-    if (!box) return std::pair{one, one};
+    if (!box) return CollisionPlanBox{one, one, {}, {}};
     const auto& b = *box;
-    return std::pair{Fixed::from_raw(b[2].raw() / 2 - b[0].raw() / 2), Fixed::from_raw(b[3].raw() / 2 - b[1].raw() / 2)};
+    return CollisionPlanBox{Fixed::from_raw(b[2].raw() / 2 - b[0].raw() / 2), Fixed::from_raw(b[3].raw() / 2 - b[1].raw() / 2),
+        Fixed::from_raw(b[2].raw() / 2 + b[0].raw() / 2), Fixed::from_raw(b[3].raw() / 2 + b[1].raw() / 2)};
+}
+
+std::optional<std::pair<Fixed, Fixed>> collision_half_extents(const assets::Model& model,
+    const std::vector<sim::math::Mat3x4>& frames, const std::optional<CollisionBounds>& attached) {
+    const auto box = collision_plan_box(model, frames, attached);
+    if (!box) return std::nullopt;
+    return std::pair{box->half_x, box->half_y};
 }
 
 } // namespace eawr::units::detail

@@ -184,6 +184,12 @@
     "constant": "replay_extension_paused_frame",
     "name": "paused frame",
     "documented": true
+   },
+   {
+    "tag": 26,
+    "constant": "replay_extension_searched_ticks",
+    "name": "searched ticks",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -207,7 +213,7 @@
    },
    {
     "value": 4,
-    "constant": null,
+    "constant": "opcode_damage",
     "name": "damage",
     "documented": true
    },
@@ -594,6 +600,18 @@
     "constant": "opcode_script_debit",
     "name": "script debit",
     "documented": true
+   },
+   {
+    "value": 71,
+    "constant": "opcode_script_force_weather",
+    "name": "script force weather",
+    "documented": true
+   },
+   {
+    "value": 72,
+    "constant": "opcode_script_enable_behavior",
+    "name": "script enable behavior",
+    "documented": true
    }
   ]
  },
@@ -769,8 +787,18 @@
    "documented": true
   },
   {
+   "tag": "JSTP",
+   "constant": "sensor_jam_tag",
+   "documented": true
+  },
+  {
    "tag": "KSCR",
    "constant": "self_destruct_script_tag",
+   "documented": true
+  },
+  {
+   "tag": "LMOD",
+   "constant": "lasting_tag",
    "documented": true
   },
   {

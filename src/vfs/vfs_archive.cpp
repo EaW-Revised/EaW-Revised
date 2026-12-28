@@ -83,6 +83,12 @@ static core::Result<ParsedMeg> parse_meg_records(
             diagnostic_codes::truncated_archive, "truncated MEG header", std::nullopt, source_id));
     }
     const std::uint64_t entry_count = decode_u32(word);
+    // Format 2 and 3 archives open with a flags word and a fixed id where format 1 has its two counts
+    // (https://modtools.petrolution.net/file-formats/meg-format.html).
+    if ((filename_count == 0xffffffffU || filename_count == 0x8fffffffU) && entry_count == 0x3f7d70a4U) {
+        return core::Result<ParsedMeg>::failure(error(diagnostic_codes::archive_format,
+            "MEG format 2 or 3 is not supported; only format 1 archives can be read", std::nullopt, source_id));
+    }
     if (filename_count > max_meg_records || entry_count > max_meg_records) {
         return core::Result<ParsedMeg>::failure(error(
             diagnostic_codes::archive_limit, "MEG table count exceeds the parser safety limit", std::nullopt, source_id));
@@ -197,8 +203,9 @@ core::Result<ParsedMeg> parse_meg(
         auto diagnostic = parsed.error();
         const auto utf8 = archive_path.generic_u8string();
         diagnostic.message += " in archive '" +
-            std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) +
-            "'. Verify or repair the FoC installation.";
+            std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) + "'.";
+        // An archive of another format is intact, so a repair of the installation would not help.
+        if (diagnostic.code != diagnostic_codes::archive_format) diagnostic.message += " Verify or repair the FoC installation.";
         return core::Result<ParsedMeg>::failure(std::move(diagnostic));
     }
     return parsed;

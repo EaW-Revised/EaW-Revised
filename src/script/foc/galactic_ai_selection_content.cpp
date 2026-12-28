@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 
@@ -72,6 +73,23 @@ Real distance(const galactic_ai::TargetInput& a, const galactic_ai::TargetInput&
 }
 }
 GalacticSelectionWork galactic_selection_work() noexcept { return selection_work; }
+
+GalacticSelectionContent::CarrierLists galactic_carrier_lists(const GalacticSelectionContent& content,
+    const std::map<std::string, gc::TypeId, std::less<>>& identities) {
+    GalacticSelectionContent::CarrierLists out;
+    for (const auto id : content.registered_types) {
+        const auto& row = content.types.at(id);
+        if (row.craft) continue;
+        for (std::size_t tech = 0; tech < row.original->starting_spawned_units.size(); ++tech)
+            for (const auto& spawn : row.original->starting_spawned_units[tech]) {
+                const auto spawned = identities.find(upper_case(spawn.type));
+                if (spawned == identities.end()) continue;
+                auto& list = out[spawned->second][tech];
+                if (std::find(list.begin(), list.end(), id) == list.end()) list.push_back(id);
+            }
+    }
+    return out;
+}
 
 std::vector<gc::TypeId> galactic_carrier_types(const GalacticSelectionContent& content, gc::TypeId type, std::uint32_t tech) {
     std::vector<gc::TypeId> out;
@@ -281,8 +299,36 @@ core::Result<std::vector<GalacticSelectionGarrison>> galactic_proposal_garrisons
     const GalacticSelectionContent& content, gc::TypeId type, std::uint32_t tech, gc::PlanetId target) {
     return proposal_garrisons(content, type, tech, target, nullptr);
 }
-bool galactic_hero_stage_applies(bool authored_hero, bool named_hero, bool special_weapon, bool authors_script) noexcept {
-    return authored_hero && (named_hero || special_weapon || authors_script);
+bool galactic_hero_stage_applies(const GalacticSelectionContentType& source) noexcept {
+    // WGA-489 / HA-03: without a type script even a named hero uses ordinary scoring, unless its live object runs one.
+    return source.value.hero && (source.special_weapon || source.type_script);
+}
+std::vector<sim::EntityId> hero_script_holders(const GalacticSelectionContent& content,
+    std::span<const gc::CensusObject> actors, std::span<const gc::MovementContents> contents,
+    const std::function<bool(sim::EntityId)>& running) {
+    std::vector<sim::EntityId> holders;
+    const auto actor = [&](sim::EntityId id) -> const gc::CensusObject* {
+        const auto at = std::lower_bound(actors.begin(), actors.end(), id, [](const auto& row, auto key) { return row.id < key; });
+        return at != actors.end() && at->id == id ? &*at : nullptr;
+    };
+    for (const auto& row : actors) {
+        if (row.dead || row.delete_pending) continue;
+        const auto type = content.types.find(row.original_type);
+        if (type == content.types.end() || !type->second.value.hero || type->second.special_weapon) continue;
+        const auto& source = type->second;
+        const auto* hero = &row;
+        if (source.company || (source.original && !source.original->squadron_units.empty())) {
+            const auto held = std::lower_bound(contents.begin(), contents.end(), row.id,
+                [](const auto& value, auto id) { return value.container < id; });
+            if (held == contents.end() || held->container != row.id || held->children.empty()) continue;
+            hero = actor(held->children.front().id);
+        }
+        if (!hero || hero->dead || hero->delete_pending) continue;
+        const auto unit = content.types.find(hero->current_type);
+        if (unit == content.types.end() || unit->second.lua_script.empty() || !unit->second.value.hero || unit->second.special_weapon) continue;
+        if (running(hero->id)) holders.push_back(row.id);
+    }
+    return holders;
 }
 class SelectionInputCache {
 public:
@@ -314,7 +360,9 @@ std::vector<std::string> unsupplied_stock_facts(const galactic_goals::GalacticPl
     std::vector<std::string> missing;
     if (authored.additional_cost.value_or(Real{}) != Real{})
         missing.push_back("stock nonzero AdditionalCost retained roster and paid-cost initialization");
-    if (plan.magic) missing.push_back("stock magic live lock, unlock, disable and named space hero admission");
+    // Only a requested unit needs the magic admission facts. PL-25: a plan that names no unit is valid with a required TaskForce.
+    if (plan.magic && std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return !force.teams.empty(); }))
+        missing.push_back("stock magic live lock, unlock, disable and named space hero admission");
     if (target && !plan.ignore_target && !plan.galactic_contrast_qualified)
         missing.push_back("stock plan-authored target contrast lists");
     if (plan.allow_free_store && !plan.magic && !freestore_present)
@@ -471,9 +519,7 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
             if (original == content->types.end()) return Result::failure(unavailable("stock proposal original type missing"));
             const auto& source = original->second;
             auto facts = source.value; facts.survival_type = source.survival_type;
-            // WGA-489: unscripted generic heroes are ordinary candidates;
-            // named/scripted heroes qualify for the permitted attachment path.
-            facts.hero = galactic_hero_stage_applies(facts.hero, source.named_hero, source.special_weapon, !source.lua_script.empty() || source.member_script);
+            facts.hero = galactic_hero_stage_applies(source);
             // HA-01/HA-04: a denied extra hero attach leaves an authored team
             // ordinary, with neutral hero weight and no object-script cost/escort gates.
             if (!source.special_weapon && !hero_attachment) facts.hero = false;

@@ -188,7 +188,12 @@ void native_script_lookup_selection() {
     auto raw = synthetic_tables(); raw.campaign_scene = true;
     for (auto& member : raw.units[2].members) member.craft_index = 3;
     units::UnitType dummy; dummy.id = "LAYER_Z_DUMMY"; dummy.kind = units::UnitKind::ship; dummy.armor_type = "Armor_Height_Dummy";
+    // AB-73: an ability's armor type is indexed like the object's own, here and in a skirmish load.
+    units::Ability brace; brace.type = "LURE"; brace.armor_type = "Armor_Dummy_Brace";
+    dummy.abilities.push_back(brace);
     raw.units.push_back(dummy);
+    for (auto& unit : raw.units)
+        if (unit.id == "Craft") { brace.armor_type = "Armor_Craft_Brace"; unit.abilities.push_back(brace); }
     units::UnitType broken; broken.id = "Broken_Lookup"; broken.kind = units::UnitKind::ship; broken.constructed_type = "Not_Loaded_Type";
     raw.units.push_back(broken);
     units::LoadInput source; source.types = {"Squadron"};
@@ -208,8 +213,8 @@ void native_script_lookup_selection() {
         "a Lua-named type the battle's forces do not reach joins its tables after the closure; one whose own closure is not prepared stays out");
     expect(battle.script_named == std::vector<std::string>{"LAYER_Z_DUMMY"} && battle.is_script_named("LAYER_Z_DUMMY")
         && !battle.is_script_named("Craft"), "only the added type is lookup-only; a named type the closure reaches stays ordinary");
-    expect(battle.lookup_only_armor_types == std::vector<std::string>{"armor_height_dummy"},
-        "an armor name only the lookup-only type uses is indexed after the ordinary names");
+    expect(battle.lookup_only_armor_types == std::vector<std::string>{"armor_dummy_brace", "armor_height_dummy"},
+        "an armor name only the lookup-only type uses, its ability's too, is indexed after the ordinary names");
     expect(units::content_identity(battle) != units::content_identity(plain), "the lookup-only type is part of the battle's content identity");
     const auto recorded = campaign::native_scene_selection(source, battle);
     expect(recorded.battle_types == std::vector<std::string>{"Squadron", "Craft"}, "the replay header records only the ordinary roots");
@@ -607,6 +612,50 @@ void linked_start_pending_alert() {
             : "WST-128: a link with the battle-pending dialog on keeps its alert");
     }
 }
+// WHZ-40: only a single-player campaign space battle delays capture, and its content identity says so.
+void capture_countdown_content() {
+    auto tables = synthetic_tables();
+    auto inputs = synthetic_inputs(tables);
+    const auto fixture = fixture_for(inputs);
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2; record.map_identity = inputs.map;
+    record.forces = {{7, skirmish::type_id("Ship"), 1}, {21, skirmish::type_id("Ship"), 2}};
+    const std::vector<campaign::ForcePlacement> placements{{7, 1}, {21, 2}};
+    const auto countdown = [&](const units::UnitTables& authored, std::vector<core::LoadNote>* notes = nullptr) {
+        auto bound = inputs; bound.tables = &authored;
+        const auto built = campaign::build_conflict_entry(record, fixture, bound, placements, 100, 11);
+        expect(static_cast<bool>(built), "WHZ-40: the campaign battle builds");
+        if (!built) { std::cerr << built.error().message << '\n'; return std::uint32_t{0xffffffffU}; }
+        if (notes) {
+            core::LoadNoteBuffer buffer;
+            const auto rules = skirmish::capture_rules(built.value().conflict.tactical, bound, authored, &buffer);
+            expect(rules && rules.value() == built.value().content.economy.pads, "WHZ-40: the notes come from the battle's own rules");
+            core::LoadNoteCollector collector; collector.merge(buffer);
+            for (auto& note : collector.snapshot()) if (note.tag == "Space_Capture_Allowed_Countdown_Seconds") notes->push_back(note);
+        }
+        return built.value().content.economy.pads.capture_countdown_frames;
+    };
+    tables.constants.space_capture_countdown = Fixed::from_decimal("12.55").value();
+    expect(countdown(tables) == 0, "WHZ-40: content that is no campaign scene has no delay");
+    const auto plain = units::content_identity(tables);
+    auto other = tables; other.constants.space_capture_countdown.reset();
+    expect(units::content_identity(other) == plain, "WHZ-40: a skirmish identity does not carry the countdown");
+    tables.campaign_scene = true;
+    std::vector<core::LoadNote> notes;
+    expect(countdown(tables, &notes) == 377 && notes.empty(), "WHZ-40: 12.55 s x 30 + 0.5 is 377 frames, without a note");
+    other = tables; other.constants.space_capture_countdown = whole(-5);
+    expect(countdown(other, &notes) == 0 && notes.size() == 1 && notes.front().code == "EAWR-LOAD-0351",
+        "WHZ-40: a negative countdown is no delay and is reported");
+    expect(units::content_identity(other) != units::content_identity(tables), "WHZ-40: the countdown is part of a campaign battle's identity");
+    notes.clear();
+    other.constants.space_capture_countdown.reset();
+    expect(countdown(other, &notes) == 900 && notes.size() == 1 && notes.front().code == "EAWR-LOAD-0352",
+        "WHZ-40: an absent countdown takes the stock 30 s and is reported");
+    auto multiplayer = tables; multiplayer.campaign_multiplayer = true;
+    expect(countdown(multiplayer) == 0, "WHZ-40: a multiplayer campaign battle has no delay");
+    other = multiplayer; other.constants.space_capture_countdown.reset();
+    expect(units::content_identity(other) == units::content_identity(multiplayer),
+        "WHZ-40: a multiplayer campaign identity does not carry the countdown");
+}
 void conflict_zoom_hold(campaign::BattleLayer);
 void console_move_conflict_prompt();
 void console_spawn_conflict_prompt();
@@ -691,6 +740,34 @@ void contracts() {
     expect(entry.content.economy.pads.neutral == 3 && entry.content.economy.pads.capture.size() == 1
         && rebuilt_content.value().economy.pads == entry.content.economy.pads,
         "campaign and exported child both retain neutral-pad capture content");
+    // #5383: an authored pad time outside the bound reaches the child's load notes; a value inside it writes none.
+    const auto pad_time_notes = [](const tactical::TacticalContent& content) {
+        std::vector<core::LoadNote> found;
+        for (const auto& note : content.load_notes) if (note.code == "EAWR-LOAD-0351") found.push_back(note);
+        return found;
+    };
+    for (const bool outside : {false, true}) {
+        auto timed = tables;
+        const auto pad = std::find_if(timed.units.begin(), timed.units.end(), [](const auto& type) { return type.id == "Pad"; });
+        expect(pad != timed.units.end(), "fixture has a pad");
+        if (pad == timed.units.end()) return;
+        pad->tactical_respawn_seconds = whole(outside ? 100000 : 20);
+        pad->pad_rebuild_seconds = whole(outside ? 100000 : 10);
+        auto timed_inputs = inputs; timed_inputs.tables = &timed;
+        const auto timed_entry = campaign::build_conflict_entry(record, fixture, timed_inputs, placements, 100, 11);
+        expect(static_cast<bool>(timed_entry), "a pad time never stops the campaign battle");
+        if (!timed_entry) { std::cerr << timed_entry.error().message << '\n'; return; }
+        const auto& content = timed_entry.value().content;
+        const auto notes = pad_time_notes(content);
+        expect(notes.size() == (outside ? 2U : 0U)
+            && std::all_of(notes.begin(), notes.end(), [](const auto& note) { return note.object == "Pad"; }),
+            "campaign entry reports each clamped pad time once and no valid one");
+        const auto& pads = content.economy.pads;
+        const std::uint32_t frames = outside ? 86400U * 30U : 0U;
+        expect(pads.respawn.size() == 1 && pads.capture.size() == 1
+            && (!outside || (pads.respawn[0].frames == frames && pads.capture[0].rebuild_frames == frames)),
+            "the clamped pad times are the ones the child uses");
+    }
     std::vector<std::string> reference;
     for (const auto workers : std::array<std::size_t, 4>{1, 2, 4, 8}) {
         const platform::ThreadWorkerAdapter executor(workers);
@@ -1186,6 +1263,7 @@ void conflict_zoom_hold(const campaign::BattleLayer layer) {
         if (!human_attacks) { galaxy.seats[0].player = 2; galaxy.seats[1].player = 1; }
         auto game = campaign::GameSession::create(galaxy).value();
         install(game);
+        game.set_manual_ability_players({1}); // AB-45: player 1 turned the autofire default off
         expect(bool(game.set_interactive_seat(gc::SeatId{1})), "the solo viewer policy installs");
         const gc::SeatId mover{human_attacks ? 1U : 2U};
         expect(bool(game.submit({{0, mover, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "the invading fleet moves");
@@ -1254,6 +1332,13 @@ void conflict_zoom_hold(const campaign::BattleLayer layer) {
         }
         expect(bool(released) && game.battle(), "camera completion releases the tactical child");
         if (!released) return;
+        if (game.conflict()) {
+            const auto& players = game.conflict()->tactical.players;
+            expect(std::any_of(players.begin(), players.end(), [](const auto& player) { return player.player_id == 1; })
+                && std::all_of(players.begin(), players.end(), [](const auto& player) {
+                       return ((player.flags & eawr::sim::tactical::player_flag_manual_abilities) != 0U) == (player.player_id == 1);
+                   }), "AB-45: the entered battle's setup carries only that player's preference");
+        }
         hashes.push_back(released.value().state_hash.get());
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "post-Begin zoom hashes agree on 1/2/4/8 workers");
@@ -1464,6 +1549,20 @@ void handoff_corpus(bool fiscal_enabled = false) {
         if (!replayed_load) return;
         auto replayed = std::move(replayed_load.value().session);
         const auto window_start = replayed.completed_tick();
+        // Legacy #4334: two conflicts on one tick are refused; the second one used to be dropped without a word.
+        auto refusing_load = checkpoint::load_game_checkpoint(saved, identities, replay_options, executor);
+        expect(bool(refusing_load), "handoff window base restores again");
+        if (!refusing_load) return;
+        auto doubled = recording;
+        expect(doubled.admissions.size() + doubled.conflicts.size() > 0, "the window records its conflict");
+        const auto shared_tick = window_start;
+        for (const sim::EntityId extra : {sim::EntityId{900001}, sim::EntityId{900002}}) {
+            auto entered = record; entered.id = extra;
+            doubled.conflicts.push_back({shared_tick, entered});
+        }
+        const auto refused_window = refusing_load.value().session.append_recording_window(doubled);
+        expect(!refused_window && refused_window.error().message.find("two conflicts on one tick") != std::string::npos,
+            "a window with two conflicts on one tick is refused by name");
         const auto appended = replayed.append_recording_window(recording);
         expect(bool(appended), "handoff history window attaches to its base");
         if (!appended) { std::cerr << appended.error().message << '\n'; return; }
@@ -2420,6 +2519,6 @@ int main(const int argc, char** argv) {
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
     native_lookup_mesh_admission();
-    contracts(); gc_fighter_squadron_registers_one_squadron(); gc_oversized_squadron_tail_team_is_battle_only(); queued_pending_alerts(); linked_start_pending_alert(); conflict_zoom_hold(campaign::BattleLayer::space); conflict_zoom_hold(campaign::BattleLayer::land); console_move_conflict_prompt(); console_spawn_conflict_prompt(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); native_campaign_ability_refusal(); native_story_lookup_admission(); native_story_lookup_cross_map(); native_destruction_survivors(); native_scene_name_spellings(); story_lookup_candidate_filter(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); capture_countdown_content(); gc_fighter_squadron_registers_one_squadron(); gc_oversized_squadron_tail_team_is_battle_only(); queued_pending_alerts(); linked_start_pending_alert(); conflict_zoom_hold(campaign::BattleLayer::space); conflict_zoom_hold(campaign::BattleLayer::land); console_move_conflict_prompt(); console_spawn_conflict_prompt(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); native_campaign_ability_refusal(); native_story_lookup_admission(); native_story_lookup_cross_map(); native_destruction_survivors(); native_scene_name_spellings(); story_lookup_candidate_filter(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

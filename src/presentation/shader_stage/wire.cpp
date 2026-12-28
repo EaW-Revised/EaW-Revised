@@ -4,6 +4,8 @@
 #include <charconv>
 #include <functional>
 #include <limits>
+#include <set>
+#include <span>
 #include <tuple>
 #include <type_traits>
 
@@ -459,6 +461,126 @@ std::vector<std::byte> options_manifest(const StageOptions &options) {
     w.out += "]],\"spirv_target\":[4,2,\"main\",[],[],false,[]]}";
     return bytes(w.out);
 }
+StageOptions read_options(std::span<const std::byte> manifest,
+                          const StageLimits &limits) {
+    Reader r{{reinterpret_cast<const char *>(manifest.data()), manifest.size()},
+             limits};
+    r.literal("{\"schema\":\"eawr-stage-options/1\",\"options\":");
+    StageOptions out;
+    r.value(out);
+    // The rest of the text is fixed by the options, so writing them again
+    // checks it, and the spelling of everything before it.
+    valid(std::ranges::equal(options_manifest(out), manifest));
+    return out;
+}
+namespace {
+auto order(const SourceRegister &r) {
+    return std::tuple{r.kind, r.space, r.index};
+}
+auto order(const BindingAssignment &b) { return order(b.source); }
+auto order(const CombinedBindingAssignment &b) {
+    return std::tuple{order(b.image), order(b.sampler)};
+}
+template <class Plan> void check_order(const Plan &plan) {
+    for (std::size_t i = 1; i < plan.size(); ++i)
+        valid(order(plan[i - 1]) < order(plan[i]));
+}
+// An explicit plan is kept, sorted by its sources.
+template <class Plan> void check_explicit(Plan asked, const Plan &resolved) {
+    std::sort(asked.begin(), asked.end(), [](const auto &a, const auto &b) {
+        return order(a) < order(b);
+    });
+    valid(asked.size() == resolved.size());
+    for (std::size_t i = 0; i < asked.size(); ++i)
+        valid(order(asked[i]) == order(resolved[i]) &&
+              asked[i].target.descriptor_set ==
+                  resolved[i].target.descriptor_set &&
+              asked[i].target.binding == resolved[i].target.binding);
+}
+} // namespace
+// What prepare() guarantees of the options it resolves, checked without a scan:
+// the tokens asked for, sorted sources without duplicates, and the targets of
+// the fixed assignment rule.
+void check_resolution(const StageOptions &asked, const StageOptions &resolved) {
+    valid(resolved.manifest_version == asked.manifest_version &&
+          resolved.binding_plan_version == asked.binding_plan_version &&
+          resolved.required_capabilities == asked.required_capabilities &&
+          resolved.variants == asked.variants);
+    check_order(resolved.bindings);
+    check_order(resolved.combined_bindings);
+    std::set<std::uint32_t> used;
+    for (const auto &b : resolved.bindings) {
+        const bool bank = b.source.kind <= RegisterKind::boolean_constant_bank;
+        valid(b.source.kind <= RegisterKind::sampler && b.source.space == 0 &&
+              (!bank || b.source.index == 0));
+        if (asked.bindings.empty())
+            valid(b.target.binding == used.size());
+        valid(b.target.descriptor_set == 0 &&
+              used.insert(b.target.binding).second);
+    }
+    if (!asked.bindings.empty())
+        check_explicit(asked.bindings, resolved.bindings);
+    std::uint32_t next{};
+    for (const auto &b : resolved.combined_bindings) {
+        valid(b.image.kind == RegisterKind::texture && b.image.space == 0 &&
+              b.sampler.kind == RegisterKind::sampler && b.sampler.space == 0);
+        if (asked.combined_bindings.empty()) {
+            while (used.contains(next))
+                ++next;
+            valid(b.target.binding == next);
+        }
+        valid(b.target.descriptor_set == 0 &&
+              used.insert(b.target.binding).second);
+    }
+    if (!asked.combined_bindings.empty())
+        check_explicit(asked.combined_bindings, resolved.combined_bindings);
+}
+// Every reflected resource stands in the plan with its own source register, and
+// every combined sampler has its pair. A fresh translation passes the same check
+// before it is a result, so an entry that fails here was never one.
+void check_plan(const StageReflection &reflection, const StageOptions &plan) {
+    const auto at = [](const auto &entries, const BindingPoint &target) {
+        return std::find_if(entries.begin(), entries.end(),
+                            [&](const auto &entry) {
+                                return entry.target.descriptor_set ==
+                                           target.descriptor_set &&
+                                       entry.target.binding == target.binding;
+                            });
+    };
+    for (const auto &resource : reflection.resources) {
+        valid(resource.binding.has_value());
+        if (resource.kind == ResourceKind::combined_sampler) {
+            const auto index = static_cast<ResourceIndex>(
+                &resource - reflection.resources.data());
+            valid(!resource.source_register &&
+                  at(plan.combined_bindings, *resource.binding) !=
+                      plan.combined_bindings.end() &&
+                  std::count_if(reflection.combined_samplers.begin(),
+                                reflection.combined_samplers.end(),
+                                [&](const CombinedSampler &pair) {
+                                    return pair.combined == index;
+                                }) == 1);
+            continue;
+        }
+        const auto entry = at(plan.bindings, *resource.binding);
+        valid(entry != plan.bindings.end() && resource.source_register &&
+              order(entry->source) == order(*resource.source_register));
+    }
+    const auto &resources = reflection.resources;
+    for (const auto &pair : reflection.combined_samplers) {
+        valid(pair.combined < resources.size() &&
+              pair.image < resources.size() &&
+              pair.sampler < resources.size());
+        const auto &target = resources[pair.combined].binding;
+        const auto &image = resources[pair.image].source_register;
+        const auto &sampler = resources[pair.sampler].source_register;
+        valid(target && image && sampler);
+        const auto entry = at(plan.combined_bindings, *target);
+        valid(entry != plan.combined_bindings.end() &&
+              order(entry->image) == order(*image) &&
+              order(entry->sampler) == order(*sampler));
+    }
+}
 std::vector<std::byte> identity_manifest(const StageIdentity &identity) {
     Writer w;
     w.value(identity);
@@ -824,9 +946,12 @@ EnvelopeResult encode_stage_result(const StageArtifact &a, StageLimits limits) {
                   std::nullopt, "stage envelope allocation failed"}}};
     }
 }
-StageResult decode_stage_result(std::span<const std::byte> b,
-                                const PreparedStageRequest &current,
-                                StageLimits limits) {
+namespace {
+// `current` decides from the stored identity and options manifest whether the
+// entry answers this request; the owned sections are checked afterwards.
+template <class Current>
+StageResult decode(std::span<const std::byte> b, const StageLimits &limits,
+                   const Current &current) {
     try {
         detail::checkpoint(limits, DiagnosticPhase::cache_read);
         detail::require(
@@ -867,10 +992,7 @@ StageResult decode_stage_result(std::span<const std::byte> b,
                       hashes == std::array<Digest, 3>{detail::digest(c),
                                                       detail::digest(spv),
                                                       detail::digest(g)});
-        detail::valid(
-            detail::identity_manifest(out.identity) ==
-                detail::identity_manifest(current.expected_identity) &&
-            out.options_manifest == current.canonical_options_manifest);
+        current(out);
         out.compiled_stage.assign(c.begin(), c.end());
         out.glsl.assign(reinterpret_cast<const char *>(g.data()), g.size());
         out.spirv.reserve(spv.size() / 4);
@@ -893,5 +1015,31 @@ StageResult decode_stage_result(std::span<const std::byte> b,
                   DiagnosticReason::budget_exceeded, Severity::error,
                   std::nullopt, "stage decode allocation failed"}}};
     }
+}
+} // namespace
+StageResult decode_stage_result(std::span<const std::byte> envelope,
+                                const PreparedStageRequest &current,
+                                StageLimits limits) {
+    return decode(envelope, limits, [&](const StageArtifact &out) {
+        detail::valid(
+            detail::identity_manifest(out.identity) ==
+                detail::identity_manifest(current.expected_identity) &&
+            out.options_manifest == current.canonical_options_manifest);
+    });
+}
+StageResult reuse_stage_result(std::span<const std::byte> envelope,
+                               const PreparedStageRequest &asked,
+                               StageLimits limits) {
+    return decode(envelope, limits, [&](const StageArtifact &out) {
+        const auto resolved =
+            detail::read_options(out.options_manifest, limits);
+        detail::check_resolution(asked.resolved_options, resolved);
+        detail::check_plan(out.reflection, resolved);
+        auto expected = asked.expected_identity;
+        expected.options_manifest_sha256 =
+            detail::digest(out.options_manifest);
+        detail::valid(detail::identity_manifest(out.identity) ==
+                      detail::identity_manifest(expected));
+    });
 }
 } // namespace eawr::presentation::shader_runtime

@@ -6,10 +6,10 @@
 |---|---:|
 | applied | 71 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 2 |
-| partial | 82 |
-| todo | 275 |
+| partial | 85 |
+| todo | 272 |
 | &nbsp;&nbsp;todo: checked and missing | 9 |
-| &nbsp;&nbsp;todo: not checked yet | 266 |
+| &nbsp;&nbsp;todo: not checked yet | 263 |
 | presentation-later | 2 |
 | foc-ignores | 23 |
 | deferred | 7 |
@@ -101,10 +101,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| AI_Player_Control | applied | whole class (src/campaign/mp_lobby_catalog.cpp) | none recorded | — | src/campaign/mp_lobby_catalog.cpp | no behaviour rule names the tag; ai_controller_choice selects each faction's galactic AI player type from it (single-player rules); basis: reviewed |
-| AI_Victory_Faction_Names | applied | whole class (src/campaign/setup.cpp) | WGS-15, WGS-16 | — | src/campaign/setup.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
-| AI_Victory_Galactic_Control | applied | whole class (src/campaign/setup.cpp) | WGS-15, WGS-16 | — | src/campaign/setup.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
-| AI_Victory_Leader_Names | applied | whole class (src/campaign/setup.cpp) | WGS-15, WGS-16 | — | src/campaign/setup.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
+| AI_Player_Control | applied | whole class (src/campaign/mp_lobby_catalog.cpp); whole class (src/campaign/space_entry_stock.cpp) | none recorded; WGT-124 | — | src/campaign/mp_lobby_catalog.cpp; src/campaign/space_entry_stock.cpp | ai_controller_choice selects each faction's galactic AI player type from it (single-player rules); a campaign battle's AI side runs that type (WGT-124).; basis: reviewed |
+| AI_Victory_Faction_Names | applied | whole class (src/campaign/setup.cpp); whole class (src/data/galactic/galactic_campaigns.cpp) | WGS-15, WGS-16; WGS-15, WGS-16 | — | src/campaign/setup.cpp; src/data/galactic/galactic_campaigns.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
+| AI_Victory_Galactic_Control | applied | whole class (src/campaign/setup.cpp); whole class (src/data/galactic/galactic_campaigns.cpp) | WGS-15, WGS-16; WGS-15, WGS-16 | — | src/campaign/setup.cpp; src/data/galactic/galactic_campaigns.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
+| AI_Victory_Leader_Names | applied | whole class (src/campaign/setup.cpp); whole class (src/data/galactic/galactic_campaigns.cpp) | WGS-15, WGS-16; WGS-15, WGS-16 | — | src/campaign/setup.cpp; src/data/galactic/galactic_campaigns.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
 
 ## CIN_SpaceUnit
 
@@ -123,7 +123,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | AI_Combat_Power | applied | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); live galactic campaign end (src/platform/galactic/campaign_scoring.cpp); galactic direct transport payload (src/sim/galactic/control.cpp) | WAR-19, WAR-21, WAR-23, WAR-24; WBF-45, WGP-178; WGM-106, WGS-91 | — | src/campaign/auto_resolve_strength.cpp; src/platform/galactic/campaign_scoring.cpp; src/sim/galactic/control.cpp | Hero-team Container dispatch/application needs qualification; existing Squadron formation and craft-summed AI consumers do not prove this class applies the tag. Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer.; basis: reviewed |
-| Lua_Script | partial | Container Darth_Vader_TIE_Fighter_Container, Container Hutt_VWing_Squadron_Container, Container TIE_Defender_Squadron_Container, Container Y_Wing_Squadron_Container (src/script/foc/tactical_ai.cpp); missing: other object scripts | SOS-19, SOS-40, SOS-42, SOS-44 | 2714 | src/script/foc/tactical_ai.cpp | Family: Tactical AI. Vader script attachments use the real live member count and authored leader ability gates; other container scripts remain outside the admitted slice. Other authored scripts/classes remain outside service_objects attachment admission (SOS-40/42/44); native substitutes do not prove arbitrary script support.; basis: reviewed |
+| Lua_Script | partial | squadron team containers (src/script/foc/tactical_ai.cpp); missing: script calls the host does not bind | SOS-01, SOS-19, SOS-40, SOS-42, SOS-44 | 2714 | src/script/foc/tactical_ai.cpp | A squadron runs the script of its resolved team container (SOS-01, SOS-19), whatever the script is called; decorations and types with a native substitute are skipped (SOS-44). A squadron's own Lua_Script is not used when its container has none: the original's behaviour there is not known.; basis: reviewed |
 
 ## Corvette
 
@@ -249,8 +249,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Corruption_2_Success_Planet_Specific_Tactical_Upgrade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Corruption_3_Success_Planet_Specific_Tactical_Upgrade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Corruption_2_Success_Planet_Specific_Tactical_Upgrade | partial | planet-held reward upgrade of a corruption slot, handed to space battles there (src/campaign/corruption_setup.cpp); missing: land battle starting forces | WGCH-15, WGCH-163, WGCH-173 | 6215 | src/campaign/corruption_setup.cpp | WGCH-15: the slot's upgrade is held at the planet for the first benefiting faction from completion until the type is removed. No stock planet authors it; an unresolved name empties the slot like an unresolved unlock type.; basis: reviewed |
+| Corruption_3_Success_Planet_Specific_Tactical_Upgrade | partial | planet-held reward upgrade of a corruption slot, handed to space battles there (src/campaign/corruption_setup.cpp); missing: land battle starting forces | WGCH-15, WGCH-163, WGCH-173 | 6215 | src/campaign/corruption_setup.cpp | WGCH-15: the slot's upgrade is held at the planet for the first benefiting faction from completion until the type is removed. No stock planet authors it; an unresolved name empties the slot like an unresolved unlock type.; basis: reviewed |
 
 ## Generic_Structure
 
@@ -277,7 +277,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Lua_Script | partial | UniqueUnit IG-2000 (src/script/foc/ai_taskforces.cpp); SpaceUnit Interdictor_Cruiser, UniqueUnit Millennium_Falcon, UniqueUnit Slave_I, UniqueUnit Sundered_Heart (src/script/foc/tactical_ai.cpp); SpaceUnit MC30_Frigate (src/sim/tactical/session_abilities.cpp); missing: other object scripts | WHE-67, WHE-68; SOS-11, SOS-15, SOS-16, SOS-17, SOS-40, SOS-42, SOS-44; FC-57, FC-58, FD-47, FS-29 | 652 | src/script/foc/ai_taskforces.cpp; src/script/foc/tactical_ai.cpp; src/sim/tactical/session_abilities.cpp | Family: Tactical AI. Falcon, its inherited space variants, Slave I, Sundered Heart and the Interdictor's missile shield attach their isolated object scripts; native IG-2000 and MC30 consumers remain separate from the bounded attachment slice. Other authored scripts/classes remain outside service_objects attachment admission (SOS-40/42/44); native substitutes do not prove arbitrary script support.; basis: reviewed |
+| Lua_Script | partial | UniqueUnit IG-2000 (src/script/foc/ai_taskforces.cpp); SecondaryStructure land capture points, space objects with their own body (src/script/foc/tactical_ai.cpp); SpaceUnit MC30_Frigate (src/sim/tactical/session_abilities.cpp); missing: land bodies other than placed capture points, script calls the host does not bind | WHE-67, WHE-68; SOS-01, SOS-11, SOS-15, SOS-16, SOS-17, SOS-40, SOS-42, SOS-44, SOS-47; FC-57, FC-58, FD-47, FS-29 | 652 | src/script/foc/ai_taskforces.cpp; src/script/foc/tactical_ai.cpp; src/sim/tactical/session_abilities.cpp | The host attaches any named object script of a space object; decorations and types with a native substitute (IG-2000, MC30, point defence and others) are skipped (SOS-44). Land skirmishes attach the script of placed capture points after the world step (SOS-47). A mod script can still call an API that is not bound.; basis: reviewed |
 
 ## GenericHeroUnit, HeroUnit, SpaceUnit, SpecialStructure, StarBase, UniqueUnit
 
@@ -453,8 +453,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Abilities/Tactical_Bribe_Ability/Bribed_Effect | todo | application not recorded | — | 3244 | — | No land-path code (load_land_body, land_content, land_start, session_land, land HUD) reads this ability tag; basis: reviewed |
-| Abilities/Tactical_Bribe_Ability/Bribed_Effect_Small | todo | application not recorded | — | 3244 | — | No land-path code (load_land_body, land_content, land_start, session_land, land HUD) reads this ability tag; basis: reviewed |
+| Abilities/Tactical_Bribe_Ability/Bribed_Effect | todo | application not recorded | — | 3244 | — | The live land bribe (WLAB-69) does not read this tag; its effect and sounds are outstanding.; basis: reviewed |
+| Abilities/Tactical_Bribe_Ability/Bribed_Effect_Small | todo | application not recorded | — | 3244 | — | The live land bribe (WLAB-69) does not read this tag; its effect and sounds are outstanding.; basis: reviewed |
 | Tactical_Build_Cost_Multiplayer | partial | eligible non-pad space tactical purchase menu entries (src/skirmish/economy.cpp); resolved space production entry data (src/units/unit_tables_profiles.cpp); missing: land and galactic consumers outside this audit, objects outside an eligible loaded space tactical purchase menu | WPR-33, WPR-85; WPR-33, WPR-85 | 4532 | src/skirmish/economy.cpp; src/units/unit_tables_profiles.cpp | WPR-85 source audit: the existing shared production decoder and non-pad space menu adapter consume this field without an XML element-label gate (SG-CLS-01). Mod labels do not establish eligibility or load map-only objects; those boundaries remain explicit.; basis: reviewed |
 | Tactical_Build_Prerequisites | partial | purchase card eligibility and visibility (include/eawr/presentation/ui/production.hpp); non-pad tactical purchase eligibility (include/eawr/sim/tactical/economy.hpp); eligible non-pad space tactical purchase menu entries (src/skirmish/economy.cpp); resolved space production entry data (src/units/unit_tables_profiles.cpp); missing: land and galactic consumers outside this audit, objects outside an eligible loaded space tactical purchase menu | WPR-61, WPR-62, WPR-63; WPR-33; WPR-33, WPR-85; WPR-33, WPR-85 | 4532 | include/eawr/presentation/ui/production.hpp; include/eawr/sim/tactical/economy.hpp; src/skirmish/economy.cpp; src/units/unit_tables_profiles.cpp | WPR-85 source audit: the existing shared production decoder and non-pad space menu adapter consume this field without an XML element-label gate (SG-CLS-01). Mod labels do not establish eligibility or load map-only objects; those boundaries remain explicit.; basis: reviewed |
 | Tactical_Build_Time_Seconds | partial | eligible non-pad space tactical purchase menu entries (src/skirmish/economy.cpp); resolved space production entry data (src/units/unit_tables_profiles.cpp); missing: land and galactic consumers outside this audit, objects outside an eligible loaded space tactical purchase menu | WPR-33, WPR-85; WPR-33, WPR-85 | 4532 | src/skirmish/economy.cpp; src/units/unit_tables_profiles.cpp | WPR-85 source audit: the existing shared production decoder and non-pad space menu adapter consume this field without an XML element-label gate (SG-CLS-01). Mod labels do not establish eligibility or load map-only objects; those boundaries remain explicit.; basis: reviewed |
@@ -520,7 +520,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | AI_Combat_Power | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: GC.; basis: auto |
-| Lua_Script | todo | application not recorded | — | 3776 | — | Read only in the space/galactic decode path after the land early return; no land reader.; basis: reviewed |
+| Lua_Script | todo | application not recorded | — | 3776 | — | The land static loader reads Lua_Script for placed types (SOS-47). Attachment requires a loaded body and a live placement. MiscObject script behavior remains unverified.; basis: reviewed |
 | Tactical_Build_Cost_Campaign | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Tactical_Build_Cost_Multiplayer | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Tactical_Build_Prerequisites | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -892,7 +892,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | AI_Combat_Power | applied | loaded ordinary space bodies (src/script/foc/ai_engine.cpp) | PG-08, TCFA-16 | — | src/script/foc/ai_engine.cpp | The ordinary space AI type binding carries the inherited or overridden authored metric to object power queries; the synthetic class fixture checks the bound value. This does not qualify custom squadron or team dispatch.; basis: reviewed |
-| Corruption_1_Success_Planet_Specific_Tactical_Upgrade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Corruption_1_Success_Planet_Specific_Tactical_Upgrade | partial | planet-held reward upgrade of a corruption slot, handed to space battles there (src/campaign/corruption_setup.cpp); missing: land battle starting forces | WGCH-15, WGCH-163, WGCH-173 | 6215 | src/campaign/corruption_setup.cpp | WGCH-15: the slot's upgrade is held at the planet for the first benefiting faction from completion until the type is removed. No stock planet authors it; an unresolved name empties the slot like an unresolved unlock type.; basis: reviewed |
 | Corruption_1_Tactical_Game_Mode | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Corruption_1_Tactical_Map_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Describe_Tactical | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |

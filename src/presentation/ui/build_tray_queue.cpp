@@ -164,6 +164,15 @@ std::vector<presentation::ui::ShellRect> queue_authored_light_cells(const std::s
     return cells;
 }
 
+bool light_cells_hold_controls(const std::span<const presentation::ui::ShellRect> cells,
+    const std::span<const presentation::ui::ShellRect> controls) noexcept {
+    return std::any_of(cells.begin(), cells.end(), [&](const auto& cell) {
+        return std::any_of(controls.begin(), controls.end(), [&](const auto& control) {
+            return control.x0 < cell.x1 && cell.x0 < control.x1 && control.y0 < cell.y1 && cell.y0 < control.y1;
+        });
+    });
+}
+
 QueueLightFit queue_light_fit(const std::span<const float> rgb, const int width, const int height) {
     if (width < 5 || height < 1 || rgb.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U)
         return {1.0e9F, 1.0F};

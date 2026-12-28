@@ -49,13 +49,14 @@ QUADRANTS = ("tl", "tr", "bl", "br")
 BACKDROP = (40.0, 60.0, 80.0)
 ADDITIVE_TEXELS = {"tl": (200, 100, 50), "tr": (100, 180, 30), "bl": (20, 60, 160), "br": (150, 40, 120)}
 ADDITIVE_COLOR = (0.5, 0.75, 1.0)
+GLOSS_RED = {"tl": 180, "tr": 180, "br": 255}
 FRONT_SOLID = 0.2 * 255.0
 LAYER_TEXEL = 100.0
 # UVOffset (0.5, 0) moves each screen quadrant to its horizontal neighbour.
 OFFSET_SOURCE = {"tl": "tr", "tr": "tl", "bl": "br", "br": "bl"}
 
 REJECTIONS = {
-    "additive_fixed_function": "'MeshAdditive.fx' has no Godot adapter for technique 't1' (supported: 't0')",
+    "additive_fixed_function": "'MeshAdditive.fx' has no Godot adapter for technique 't1' (supported: 't0', 't0_anisotropic')",
     "additive_opaque_pass": "'MeshAdditive.fx' cannot draw in the opaque render pass",
     "additive_scalar_color": "binds parameter 'Color' as a scalar",
     "vertex_additive_scalar_rate": "binds parameter 'UVScrollRate' as a scalar",
@@ -63,13 +64,13 @@ REJECTIONS = {
     "solid_transparent_pass": "'MeshSolidColor.fx' cannot draw in the transparent render pass",
     "colorize_distinct_gloss": "gate MULTITEX-01",
     "colorize_fixed_function": "technique 'sph_t1' (supported: 'sph_t0')",
-    "aldefault": "unknown legacy material family 'alDefault.fx'",
+    "unknown_family": "unknown legacy material family 'default.fx'",
 }
 CAPTURES = (
     "empty", "backdrop", "solid", "additive", "additive_zero_rate", "additive_defaults", "additive_culled",
     "additive_layers", "occluder_only", "additive_occluded", "solid_over_additive", "offset", "offset_zero",
     "gloss_reference", "colorize_white", "colorize_black", "colorize_specular", "additive_shadows_on",
-    "vertex_additive", "vertex_additive_alpha_one", "vertex_additive_scrolled",
+    "vertex_additive", "vertex_additive_alpha_one", "vertex_additive_scrolled", "nebula", "nebula_scrolled",
 )
 
 
@@ -149,6 +150,10 @@ def verify_report(report):
         expect("vertex_additive_scrolled", label,
                add(BACKDROP, ADDITIVE_TEXELS[OFFSET_SOURCE[label]], ADDITIVE_COLOR), PREDICTED,
                "AVC-02 advances UV by authored rate times the effect clock")
+        expect("nebula", label, add(BACKDROP, texel, ADDITIVE_COLOR), PREDICTED,
+               "NBE-04 multiplies the vertex colour by 2.1 where the surface faces the camera, on either side")
+        expect("nebula_scrolled", label, add(BACKDROP, ADDITIVE_TEXELS[OFFSET_SOURCE[label]], ADDITIVE_COLOR), PREDICTED,
+               "NBE-05 moves the texture by three times the rate times the effect clock")
     same("vertex_additive_alpha_one", "vertex_additive", POINTS, "AVC-03 ignores vertex alpha")
     same("additive_zero_rate", "additive", POINTS, "TIME is fixed at 0, so UVScrollRate cannot move a capture")
     same("additive_culled", "backdrop", POINTS, "the reversed winding is back-face culled")
@@ -167,8 +172,8 @@ def verify_report(report):
                "texture alpha 1 multiplies by a black Colorization before lighting")
     same("colorize_specular", "colorize_white", ("bl",), "a zero gloss mask removes specular")
     for label in ("tl", "tr", "br"):
-        if min(point("colorize_specular", label)) < 250.0:
-            failures.append("colorize_specular %s: a full gloss mask must add the peak specular" % label)
+        expect("colorize_specular", label, add(point("gloss_reference", label), (GLOSS_RED[label],) * 3), PREDICTED,
+               "the highlight holds at most 1 (MGL-02) and is added times the gloss mask's red channel")
     for name in ("solid", "gloss_reference"):
         expect(name, "outside", point("empty", "outside"), EQUAL, "nothing is drawn outside the quads")
     return failures
@@ -193,6 +198,8 @@ def sample_report():
     captures["vertex_additive_alpha_one"] = copy.deepcopy(captures["additive"])
     captures["vertex_additive_scrolled"] = dict(
         {label: additive[OFFSET_SOURCE[label]] for label in QUADRANTS}, outside=list(BACKDROP))
+    captures["nebula"] = copy.deepcopy(captures["additive"])
+    captures["nebula_scrolled"] = copy.deepcopy(captures["vertex_additive_scrolled"])
     captures["additive_defaults"] = dict(defaults, outside=list(BACKDROP))
     captures["offset_zero"] = copy.deepcopy(captures["additive_defaults"])
     captures["offset"] = dict({label: defaults[OFFSET_SOURCE[label]] for label in QUADRANTS}, outside=list(BACKDROP))
@@ -209,7 +216,7 @@ def sample_report():
     captures["gloss_reference"] = reference
     captures["colorize_white"] = copy.deepcopy(reference)
     captures["colorize_black"] = dict(reference, tr=[0.0, 0.0, 0.0], bl=[0.0, 0.0, 0.0], br=[0.0, 0.0, 0.0])
-    captures["colorize_specular"] = dict(reference, tl=[255.0] * 3, tr=[255.0] * 3, br=[255.0] * 3)
+    captures["colorize_specular"] = dict(reference, tl=[255.0, 255.0, 236.0], tr=[255.0, 255.0, 236.0], br=[255.0] * 3)
     return {
         "schema": "eawr-legacy-family-probe-v1",
         "status": "legacy_family_probe_passed",
@@ -261,6 +268,8 @@ class LegacyFamilyReport(unittest.TestCase):
             "time scrolls": set_point("additive_zero_rate", "tl", (90.0, 195.0, 110.0)),
             "vertex alpha applied": set_point("vertex_additive", "tl", BACKDROP),
             "vertex clock ignored": set_point("vertex_additive_scrolled", "tl", (140.0, 135.0, 130.0)),
+            "nebula culled": set_point("nebula", "tl", BACKDROP),
+            "nebula clock ignored": set_point("nebula_scrolled", "tl", (140.0, 135.0, 130.0)),
             "winding drawn": set_point("additive_culled", "tl", (140.0, 135.0, 130.0)),
             "offset ignored": set_point("offset", "tl", (240.0, 160.0, 130.0)),
             "colorize differs from MeshGloss": set_point("colorize_white", "br", (230.0, 95.0, 46.0)),
@@ -272,7 +281,7 @@ class LegacyFamilyReport(unittest.TestCase):
             "variant failure": lambda r: r.update(shadow_variant_failures=3),
             "leaked rejection": lambda r: r.update(resources_after_rejections=1),
             "gloss gate accepted": lambda r: r["rejections"].update(colorize_distinct_gloss="accepted"),
-            "alDefault accepted": lambda r: r["rejections"].pop("aldefault"),
+            "unknown family accepted": lambda r: r["rejections"].pop("unknown_family"),
             "wrong pass": lambda r: r["submitted_passes"].update({"MeshAdditive.fx": "opaque"}),
             "missing capture": lambda r: r["captures"].pop("offset"),
             "probe failure": lambda r: r["failures"].append("x"),
@@ -326,7 +335,9 @@ class GodotLegacyFamilyProbe(unittest.TestCase):
                     shutil.copy2(report_path, target / "legacy-family.json")
                 for image in images.glob("*.png"):
                     shutil.copy2(image, target / image.name)
-            self.assertIsNotNone(HARNESS.engine_banner(completed.stdout, HARNESS.PINNED_GODOT_IDENTITY), output)
+            # The graphics hosts run the pinned build of our engine fork; the official build is accepted beside it.
+            self.assertTrue(any(HARNESS.engine_banner(completed.stdout, identity) is not None
+                                for identity in HARNESS.export_package.ACCEPTED_GODOT_IDENTITIES), output)
             self.assertEqual(completed.returncode, 0, output)
             self.assertIn(PASSED_MARKER, completed.stdout)
             self.assertEqual(unexpected_engine_lines(output), [], output)

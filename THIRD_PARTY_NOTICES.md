@@ -3,10 +3,11 @@
 This file lists the third-party code the project vendors, links, derives from or fetches,
 with its licence. Each section below names the pinned version and where it appears:
 
-The optional Windows x64 shader runtime package contains **vkd3d 2.1** as an
-unmodified, dynamically loaded LGPL-2.1-or-later DLL, and **SPIRV-Cross
+The optional Windows x64 shader runtime package contains **vkd3d 2.1** with
+our changes as a dynamically loaded LGPL-2.1-or-later DLL, and **SPIRV-Cross
 vulkan-sdk-1.3.290.0** as an unmodified shared public C API library under
-Apache-2.0. Translation activation is disabled until integration and qualification.
+Apache-2.0. The game loads neither; a helper program of ours does. Our changes to vkd3d are the patch
+[`vkd3d-2.1.patch`](third_party/shader_runtime/sources/vkd3d-2.1.patch), under the licence of vkd3d.
 The exact upstream URLs, source hashes, build recipes, toolchains, artifact
 hashes and transitive DLL closure are in
 [`third_party/shader_runtime/lock.json`](third_party/shader_runtime/lock.json).
@@ -15,20 +16,20 @@ The source archives are <https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz>
 and <https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.3.290.0.tar.gz>
 (SHA-256 `1333fd2a05ab8a0572106e3b7fb8161ea0b67ab7d0a1b8bdd14b47f89ac8a611`).
 They are not vendored into the MIT implementation. When explicitly packaged,
-`shader-runtime/` carries both complete unmodified source archives, public
-headers, upstream licence texts and attribution beside its DLLs. Its separate
-`libgcc_s_seh-1.dll` and embedded GCC C++ runtime use GPL-3.0-or-later with the
-GCC Runtime Library Exception 3.1; the applicable licence/exception and MinGW-w64
+`shader-runtime/` carries both complete unmodified source archives, the patch, public
+headers, upstream licence texts and attribution beside its DLLs. The GCC runtime
+embedded in both libraries uses GPL-3.0-or-later with the GCC Runtime Library
+Exception 3.1; the applicable licence/exception and MinGW-w64
 notices accompany them. Only Windows system `kernel32.dll` and `msvcrt.dll` are
 external to this verified closure; they are not redistributed.
 See [source availability and replacement terms](third_party/shader_runtime/SOURCE-OFFER.md)
 and [attribution](third_party/shader_runtime/ATTRIBUTION.md). No static LGPL
-linkage, modified vkd3d, mod shader files or converted shader text is distributed.
+linkage, mod shader files or converted shader text is distributed.
 
 The optional movie decoder package contains **FFmpeg 8.1.4** as three unmodified,
 dynamically loaded shared libraries; see [FFmpeg](#ffmpeg-bink-movie-decoder) below.
 
-- **Vendored and linked:** Lua 5.0.2, EnTT, pugixml, stb_image (under `third_party/`).
+- **Vendored and linked:** Lua 5.0.2, EnTT, pugixml, stb_image and, on Windows, mimalloc (under `third_party/`).
 - **Code derived or ported (MIT):** alo-viewer; semantics cross-checked against
   pg-starwarsgame-lsp, PetroglyphTools and eaw-schema.
 - **Fetched, not in this repository:** Godot and godot-cpp (the viewer), and the tools
@@ -84,10 +85,22 @@ With `EAWR_ENABLE_GNS` the build fetches Valve's GameNetworkingSockets v1.6.1
 <https://github.com/ValveSoftware/GameNetworkingSockets>) and protobuf 3.21.12
 (`f502b8e9c831bda0bea57d9cbeefca3eb76e4254`, BSD-3-Clause,
 <https://github.com/protocolbuffers/protobuf>), and links both statically into the
-online-enabled `eawr_net`. EAWR carries one change to GameNetworkingSockets,
+online-enabled `eawr_net`. EAWR carries a change to GameNetworkingSockets on every system,
 `cmake/EawrGnsTurnPermissionRefresh.cmake`: it re-sends the TURN CreatePermission request
 and retries a Refresh or CreatePermission answered with a stale nonce, so a relayed
-connection survives past five minutes (docs/gns-transport.md, "TURN permission refresh").
+connection survives past five minutes (docs/gns-transport.md, "TURN permission refresh"). On macOS it carries a
+second, the Mbed TLS crypto backend (see [Mbed TLS](#mbed-tls-relay-tls-gamenetworkingsockets-crypto-on-macos)).
+
+## Mbed TLS (relay TLS; GameNetworkingSockets crypto on macOS)
+
+With `EAWR_ENABLE_RELAY` on Windows and macOS, and with `EAWR_ENABLE_GNS` on macOS, the build fetches the official
+Mbed TLS 3.6.7 release (<https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2>,
+SHA-256 `a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6`, `cmake/EawrMbedTls.cmake`) and links its
+`mbedtls`, `mbedx509` and `mbedcrypto` libraries statically, unmodified, into the online-enabled Windows and macOS
+viewers and the relay server. Mbed TLS is dual-licensed Apache-2.0 OR GPL-2.0-or-later; EAWR uses it under
+Apache-2.0 (Copyright The Mbed TLS Contributors, <https://github.com/Mbed-TLS/mbedtls>). On macOS, EAWR also carries a
+GameNetworkingSockets crypto backend on Mbed TLS (`cmake/EawrGnsMbedTlsCrypto.cmake`, `cmake/gns/`,
+docs/gns-transport.md "Crypto backends").
 
 ## FFmpeg (Bink movie decoder)
 
@@ -117,9 +130,10 @@ code the engine includes (FreeType, mbedTLS and others) and ships in each packag
 
 The player and debug archives bundle the patched Godot 4.7.2 fork, built from our public fork
 https://github.com/Thom-Ernst/godot (branch `eawr/4.7.2-stable`; Windows: commit
-`25ce7fc62d2b4b3518bf9e21dbb653f7ae2da6b8`, Linux and macOS: commit `5b733a90f6516916dc19d530ecdd433fdd0bc4ee`):
+`b6a8724697edec8a0a329e9d777962b1b16a02f4`, Linux and macOS: commit `5b733a90f6516916dc19d530ecdd433fdd0bc4ee`):
 upstream 4.7.2-stable plus small changes (two fixes for the Separate render thread, re-spirv switched off to drop
-retained shader copies and, in the Windows build, a Vulkan barrier that works around an AMD driver hang) (see
+retained shader copies and, in the Windows build, a Vulkan barrier that works around an AMD driver hang and a fix for
+resizing the window on Vulkan) (see
 `third_party/godot/README.md`). Godot is MIT-licensed
 (Copyright (c) 2014-present Godot Engine contributors, 2007-2014 Juan Linietsky, Ariel Manzur);
 the fork keeps the upstream licence files and every package bundles them.
@@ -352,6 +366,37 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in
 all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## mimalloc
+
+The Windows builds of the viewer library (`libeawr_viewer.windows.*.dll`) and `sim_headless.exe` link mimalloc 3.7.2 as the
+allocator behind the C++ `new` and `delete`. The unchanged `src/` and `include/` folders (without the three files of an
+unused event trace) and the licence are vendored under `third_party/mimalloc/` from the upstream release archive:
+<https://github.com/microsoft/mimalloc/archive/refs/tags/v3.7.2.tar.gz>.
+The verified archive SHA-256 is
+`17dc88504eeb6afd06608fb3ee9ded73e1b482a8a606fbccf195a0fd3200b7eb`.
+
+MIT License
+
+Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

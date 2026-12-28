@@ -1,5 +1,7 @@
 """Cases for test_space_map_mode; collected by its legacy facade."""
 
+import math
+import re
 from unittest import mock
 
 from space_map_test_support import (
@@ -8,6 +10,50 @@ from space_map_test_support import (
     os, pathlib, read_pgm, scene_fixture,
     tempfile, unittest,
 )
+
+
+# The authored scales of the secondary sky in the two cases below. The viewer enlarges both skies by one factor, set by the
+# primary one (R-SKY-05), about 138 for this fixture. test_secondary_sky_scales_show_what_the_cases_claim checks the sums.
+VISIBLE_SCALE = 1        # the whole wall in view lies inside the far plane
+BEYOND_OLD_SCALE = 1.5   # 20 degree view: the wall lies between the former far plane and the present one
+CLIPPED_SCALE = 4        # the whole wall lies beyond the far plane, and the matrix stays below its limit
+OLD_FAR_PLANE = 60000.0
+
+
+def _wall_depths(fov, factor):
+    """Smallest and largest view depth, at authored scale 1, of the fixture's walls in the cases' view. The sky object is
+    turned by a quarter, so their camera (render -X) looks along the model's +Y; 1600 sample points per wall."""
+    half = math.tan(math.radians(fov / 2))
+    depths = []
+    for _, _, origin, u_axis, v_axis in fixture.SURFACES:
+        for i in range(41):
+            for j in range(41):
+                x, y, z = (origin[k] + u_axis[k] * i / 40 + v_axis[k] * j / 40 for k in range(3))
+                if y > 0 and abs(z) <= y * half and abs(x) <= y * half * 16 / 9:
+                    depths.append(y * factor)
+    return min(depths), max(depths)
+
+
+def test_secondary_sky_scales_show_what_the_cases_claim(self):
+    header = (pathlib.Path(__file__).resolve().parents[3]
+              / "include/eawr/presentation/space/environment_scene.hpp").read_text(encoding="utf-8")
+    far = float(re.search(r"environment_far_plane = ([\d.]+)F;", header).group(1))
+    reach = far * float(re.search(r"environment_sky_reach = environment_far_plane \* ([\d.]+)F;", header).group(1))
+    limit = float(re.search(r"placed_matrix_limit = ([\d.]+);", header).group(1))
+    # The factor as prepare_sky computes it: the largest corner distance of a mesh's box.
+    radius = 0.0
+    for _, _, origin, u_axis, v_axis in fixture.SURFACES:
+        corners = [[origin[k], origin[k] + u_axis[k], origin[k] + v_axis[k], origin[k] + u_axis[k] + v_axis[k]] for k in range(3)]
+        radius = max(radius, math.sqrt(sum(max(map(abs, axis)) ** 2 for axis in corners)))
+    factor = max(1.0, reach / radius)
+    near, distant = _wall_depths(60, factor)
+    self.assertLess(distant * VISIBLE_SCALE, far)
+    self.assertGreater(near * CLIPPED_SCALE, far)
+    near, distant = _wall_depths(20, factor)
+    self.assertGreater(near * BEYOND_OLD_SCALE, OLD_FAR_PLANE)
+    self.assertLess(distant * BEYOND_OLD_SCALE, far)
+    self.assertGreater(near * CLIPPED_SCALE, far)
+    self.assertLess(CLIPPED_SCALE * factor, limit)
 
 
 def _secondary_scale_changed_pixels(self, scales, fov=60):
@@ -48,20 +94,20 @@ def _secondary_scale_changed_pixels(self, scales, fov=60):
 
 
 def test_secondary_sky_authored_scale_changes_its_visible_contribution(self):
-    # Its geometry is visible at scale 1 and entirely beyond the 100,000-unit
-    # far plane at scale 1000. Independent radius normalization makes the two
-    # captures identical and is the negative control for this regression.
-    changed = _secondary_scale_changed_pixels(self, (1, 1000))
+    # Its geometry is visible at the first scale and entirely beyond the
+    # 100,000-unit far plane at the second. Enlarging the secondary sky by its
+    # own radius instead of the shared factor makes the two captures identical
+    # and is the negative control for this regression.
+    changed = _secondary_scale_changed_pixels(self, (VISIBLE_SCALE, CLIPPED_SCALE))
     self.assertGreater(changed, 100, "authored secondary scale must change its visible contribution")
 
 
 def test_sky_between_old_and_retail_far_plane_is_drawn(self):
-    # #6447: at scale 160 the fixture walls lie about 65,000 to 110,000 units
-    # from the eye. The far plane clips by view depth, so a 20 degree view
-    # (depth at least 0.94 x distance) keeps every wall fragment beyond the
-    # former 60,000 far plane and the nearer ones inside the retail background
-    # range of 100,000 (BP-75). Scale 1000 is clipped either way.
-    changed = _secondary_scale_changed_pixels(self, (160, 1000), fov=20)
+    # #6447: in a 20 degree view the wall lies at a view depth of about 82,700:
+    # beyond the former 60,000 far plane and inside the retail background range
+    # of 100,000 (BP-75). The second scale is clipped either way. A far plane of
+    # 60,000 makes the two captures identical (negative control).
+    changed = _secondary_scale_changed_pixels(self, (BEYOND_OLD_SCALE, CLIPPED_SCALE), fov=20)
     self.assertGreater(changed, 100, "sky geometry between 60,000 and 100,000 units must not be clipped")
 
 

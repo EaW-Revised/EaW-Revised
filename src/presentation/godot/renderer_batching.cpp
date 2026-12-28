@@ -1,4 +1,6 @@
 #include "renderer_internal.hpp"
+#include "sort_box.hpp"
+#include "eawr/presentation/lighting/clump_turn.hpp"
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
@@ -39,9 +41,12 @@ void store_transform(float* destination, const Transform3D& transform) {
 
 std::array<float, 4> world_sphere(const std::array<float, 4>& local, const Transform3D& transform) {
     const Vector3 centre = transform.xform(Vector3(local[0], local[1], local[2]));
-    const float scale = static_cast<float>(std::max({transform.basis.get_column(0).length(),
-        transform.basis.get_column(1).length(), transform.basis.get_column(2).length()}));
-    return {static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z), local[3] * scale};
+    const auto column = [&](const int index) {
+        const Vector3 value = transform.basis.get_column(index);
+        return std::array{static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)};
+    };
+    return {static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z),
+        space::stretched_radius(local[3], column(0), column(1), column(2))};
 }
 } // namespace
 
@@ -85,7 +90,8 @@ GodotRenderer::Impl::BatchReject GodotRenderer::Impl::batch_reject(const sim::En
     const auto found = resources_.find(instance.asset_id);
     if (found == resources_.end()) return BatchReject::no_resource;
     const Resource& resource = found->second;
-    if (instance.translated_parameters || batch_translated_asset(instance.asset_id)) return BatchReject::translated;
+    if (instance.translated_parameters || (batch_translated_asset(instance.asset_id)
+        && (!instance.translated_groupable || distance_fades_.contains(entity)))) return BatchReject::translated;
     // A silhouette overlay is per instance (its colour is the owner's), so such a piece never joins a shared multimesh.
     if (silhouettes_.contains(entity)) return BatchReject::translated;
     // A MultiMesh would share one UV phase across independent tracks.
@@ -169,6 +175,7 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
                 rendering.instance_geometry_set_shader_parameter(group.instance, StringName("eawr_unit_light_scale"),
                     Vector3(std::bit_cast<float>(change.key.light[0]), std::bit_cast<float>(change.key.light[1]),
                         std::bit_cast<float>(change.key.light[2])));
+            if (translation_) bind_translation_group(rendering, group.instance, change.key);
             batch_groups_.emplace(change.group, std::move(group));
             break;
         }
@@ -183,11 +190,13 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
                 target.spheres.resize(target.capacity);
                 rendering.multimesh_allocate_data(target.multimesh, static_cast<int32_t>(target.capacity),
                     RenderingServer::MULTIMESH_TRANSFORM_3D, false, false);
+                target.uploaded.clear();
             }
             ++target.members;
             instance->second.batch_group = change.group;
             instance->second.batch_slot = change.slot;
             instance->second.batch_hidden = true;
+            parked_.forget(instance->second); // drawn by the group from here on; leaving it sends the place again
             apply_visibility(rendering, instance->second, instance->second.visible);
             batch_write_transform(change.entity, instance->second);
             target.surfaces = std::max<std::uint64_t>(target.surfaces, instance->second.category_surfaces);
@@ -198,7 +207,7 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
             if (instance != instances_.end() && !change.forgotten) {
                 instance->second.batch_group = 0;
                 instance->second.batch_hidden = false;
-                rendering.instance_set_transform(instance->second.rid, world_transform(instance->second));
+                send_place(rendering, instance->second);
                 apply_visibility(rendering, instance->second, instance->second.visible);
             } else if (instance != instances_.end()) {
                 instance->second.batch_group = 0;
@@ -265,6 +274,7 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
         }
     }
     batch_apply(rendering, batch_registry_.reconcile(batch_serial_));
+    if (translation_ && advance) report_translation_batches();
     if (advance && batch_serial_ == 120) {
         const auto message = std::string("EAWR instanced hulls: renderer active, members=")
             + std::to_string(batch_registry_.member_total());
@@ -276,28 +286,18 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
             + std::to_string(batch_counters_.uploads) + " group uploads";
         godot::UtilityFunctions::print(godot::String::utf8(message.c_str()));
     }
-    // The shadow sweep: the direction the sun's light travels, long enough to reach the frustum from anywhere on the map.
-    std::array<float, 3> sweep{};
-    if (lighting_ && lighting_->shadows && hull_batching::cull_sweep) {
-        const auto& toward = lighting_->toward_light;
-        const float length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
-        if (length > 0.0F) {
-            const float reach = 1.0e5F + 4.0F * lighting_->shadow_max_distance;
-            for (int axis = 0; axis < 3; ++axis) sweep[axis] = -toward[axis] / length * reach;
-        }
-    }
+    const std::array<float, 3> sweep = shadow_sweep();
     const bool cull = hull_batching::cull && view_cull_.has_value();
     for (auto& [id, group] : batch_groups_) {
         static_cast<void>(id);
-        // A group is uploaded again when a member moved or joined, or when the view or the light changed.
+        // A group is looked at again when a member moved or joined, or when the view or the light changed.
         const bool view_changed = cull && group.cull_serial != view_serial_;
         if (!group.dirty && !view_changed) continue;
         group.dirty = false;
         group.cull_serial = view_serial_;
         ++batch_counters_.flushes;
-        PackedFloat32Array buffer;
-        buffer.resize(static_cast<int64_t>(group.capacity) * 12);
-        float* const out = buffer.ptrw();
+        batch_rows_.resize(static_cast<std::size_t>(group.members) * 12);
+        float* const out = batch_rows_.data();
         Vector3 low(1e30F, 1e30F, 1e30F), high(-1e30F, -1e30F, -1e30F);
         std::uint32_t drawn = 0;
         if (cull) {
@@ -317,7 +317,7 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
                 ++drawn;
             }
         } else {
-            std::memcpy(out, group.transforms.data(), group.transforms.size() * sizeof(float));
+            std::copy_n(group.transforms.data(), batch_rows_.size(), out);
             drawn = group.members;
             for (std::uint32_t slot = 0; slot < group.members; ++slot) {
                 const auto& sphere = group.spheres[slot];
@@ -329,12 +329,117 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
         }
         batch_counters_.slots_seen += group.members;
         batch_counters_.slots_drawn += drawn;
+        batch_rows_.resize(static_cast<std::size_t>(drawn) * 12);
+        const bool same_rows = batch_rows_.size() == group.uploaded.size()
+            && (batch_rows_.empty() || std::memcmp(batch_rows_.data(), group.uploaded.data(), batch_rows_.size() * sizeof(float)) == 0);
+        const hull_batching::Flush flush = hull_batching::flush_of(group.drawn, drawn, same_rows);
         group.drawn = drawn;
-        rendering.multimesh_set_buffer(group.multimesh, buffer);
+        if (flush == hull_batching::Flush::nothing) continue;
+        if (flush == hull_batching::Flush::upload) {
+            // The engine takes a buffer of the whole capacity; it draws the first `drawn` rows. The box follows from the rows.
+            PackedFloat32Array buffer;
+            buffer.resize(static_cast<int64_t>(group.capacity) * 12);
+            std::copy_n(batch_rows_.data(), batch_rows_.size(), buffer.ptrw());
+            rendering.multimesh_set_buffer(group.multimesh, buffer);
+            rendering.multimesh_set_custom_aabb(group.multimesh, AABB(low, high - low));
+            group.uploaded = batch_rows_;
+            ++batch_counters_.uploads;
+        }
         rendering.multimesh_set_visible_instances(group.multimesh, static_cast<int32_t>(drawn));
-        if (drawn) rendering.multimesh_set_custom_aabb(group.multimesh, AABB(low, high - low));
-        ++batch_counters_.uploads;
     }
+}
+
+std::array<float, 3> GodotRenderer::Impl::shadow_sweep() const {
+    std::array<float, 3> sweep{};
+    if (!lighting_ || !lighting_->shadows || !hull_batching::cull_sweep) return sweep;
+    const auto& toward = lighting_->toward_light;
+    const float length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+    if (!(length > 0.0F)) return sweep;
+    const float reach = 1.0e5F + 4.0F * lighting_->shadow_max_distance;
+    for (int axis = 0; axis < 3; ++axis) sweep[axis] = -toward[axis] / length * reach;
+    return sweep;
+}
+
+bool GodotRenderer::Impl::place_seen(const Instance& instance, const std::array<float, 4>& sphere) const {
+    return view_cull_->visible({sphere[0], sphere[1], sphere[2]}, sphere[3], instance.created_casts ? sweep_ : std::array<float, 3>{});
+}
+
+void GodotRenderer::Impl::note_bounds(Instance& instance, const Resource& resource) {
+    instance.local_sphere[3] = -1.0F;
+    if (const auto& bounds = resource.batch_bounds) {
+        const Vector3 centre = bounds->get_center();
+        instance.local_sphere = {static_cast<float>(centre.x), static_cast<float>(centre.y), static_cast<float>(centre.z),
+            static_cast<float>(bounds->size.length() * 0.5)};
+    }
+    instance.wind_push = wind_push(resource);
+    if (instance.wind_room != std::array<float, 3>{}) instance.wind_room[1] = -1.0F; // of another mesh: it is sent again
+    if (instance.boxed_middle) instance.wind_room[1] = -1.0F;
+    parked_.unbound(instance);
+}
+
+float GodotRenderer::clump_bend(const sim::AssetId asset) const {
+    const auto resource = impl_->resources_.find(asset);
+    return resource == impl_->resources_.end() ? 1.0F : legacy::clump_bend(resource->second.description);
+}
+
+float GodotRenderer::Impl::wind_push(const Resource& resource) const {
+    if (!(resource.clump_tip > 0.0F) || !wind_) return 0.0F;
+    const auto& wind = wind_->wind;
+    return lighting::clump_turn::wind_push(legacy::clump_bend(resource.description), std::hypot(wind[0], wind[1], wind[2]), resource.clump_tip);
+}
+
+// The engine leaves an object out by its box and sorts it by the middle of that box. The wind needs more room than the mesh (G-10),
+// a merged prop another middle (BML-06); an object may need both.
+void GodotRenderer::Impl::send_engine_box(RenderingServer& rendering, Instance& instance, const Transform3D& world) const {
+    lighting::clump_turn::Place place{};
+    for (int axis = 0; axis < 3; ++axis) for (int row = 0; row < 3; ++row)
+        place[static_cast<std::size_t>(4 * axis + row)] = static_cast<float>(world.basis.rows[row][axis]);
+    const auto room = lighting::clump_turn::room_before(place, instance.wind_push);
+    std::optional<Vector3> middle; // an object without thickness has no such point: it keeps its own middle
+    if (instance.sort_middle && std::abs(world.basis.determinant()) > 1.0e-12F) middle = world.affine_inverse().xform(*instance.sort_middle);
+    if (room == instance.wind_room && middle == instance.boxed_middle) return;
+    const bool always = !std::isfinite(room[0]);
+    if (always || !std::isfinite(instance.wind_room[0])) rendering.instance_set_ignore_culling(instance.rid, always);
+    AABB box; // an empty one gives the object the box of its mesh again
+    const auto resource = resources_.find(instance.asset_id);
+    if (((!always && instance.wind_push > 0.0F) || middle) && resource != resources_.end() && resource->second.batch_bounds) {
+        const Vector3 side = always ? Vector3() : Vector3(room[0], room[1], room[2]);
+        box = AABB(resource->second.batch_bounds->position - side, resource->second.batch_bounds->size + side * 2.0F);
+        if (middle) {
+            const auto numbers = [](const Vector3& value) { return std::array{static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)}; };
+            const auto wide = sort_box::around({numbers(box.position), numbers(box.get_end())}, numbers(*middle));
+            const Vector3 low(wide.low[0], wide.low[1], wide.low[2]);
+            box = AABB(low, Vector3(wide.high[0], wide.high[1], wide.high[2]) - low);
+        }
+    }
+    rendering.instance_set_custom_aabb(instance.rid, box);
+    instance.wind_room = room;
+    instance.boxed_middle = middle;
+}
+
+void GodotRenderer::Impl::send_place(RenderingServer& rendering, Instance& instance) {
+    const Transform3D world = world_transform(instance);
+    if (instance.wind_push > 0.0F || instance.wind_room != std::array<float, 3>{} || instance.sort_middle || instance.boxed_middle)
+        send_engine_box(rendering, instance, world);
+    auto sphere = world_sphere(instance.local_sphere, world);
+    sphere[3] += instance.wind_push;
+    // An engine skeleton moves the mesh outside its own bounds, and the diagnostic modes read the engine's places.
+    if (!hull_batching::cull || !view_cull_ || instance.skeleton.is_valid() || instance.local_sphere[3] < 0.0F
+        || render_categories::ablation != "off") {
+        parked_.unbound(instance);
+    } else if (!parked_.place(instance, sphere,
+                   [this](const Instance& object, const std::array<float, 4>& sphere) { return place_seen(object, sphere); })) {
+        return;
+    }
+    rendering.instance_set_transform(instance.rid, world);
+}
+
+void GodotRenderer::Impl::view_changed(RenderingServer& rendering) {
+    ++view_serial_;
+    sweep_ = shadow_sweep();
+    if (!view_cull_) return;
+    parked_.recheck([this](const Instance& object, const std::array<float, 4>& sphere) { return place_seen(object, sphere); },
+        [&rendering](const Instance& object) { rendering.instance_set_transform(object.rid, world_transform(object)); });
 }
 
 void GodotRenderer::Impl::batch_forget(RenderingServer* rendering, const sim::EntityId entity, Instance& instance) {

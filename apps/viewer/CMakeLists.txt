@@ -8,6 +8,7 @@ if(NOT CMAKE_C_COMPILER AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
 endif()
 enable_language(C)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrSymbols.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrLinkTime.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrMsvcRuntime.cmake")
 find_package(Threads REQUIRED)
 
@@ -249,7 +250,8 @@ target_include_directories(eawr_viewer PRIVATE
     "${EAWR_ROOT}/include"
     "${EAWR_ROOT}/src/presentation/godot"
 )
-target_link_libraries(eawr_viewer PRIVATE godot-cpp eawr_viewer_core Threads::Threads ${CMAKE_DL_LIBS})
+add_subdirectory("${EAWR_ROOT}/src/platform/game_heap" "${CMAKE_CURRENT_BINARY_DIR}/game_heap")
+target_link_libraries(eawr_viewer PRIVATE godot-cpp eawr_game_heap eawr_viewer_core Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(eawr_viewer PRIVATE dbghelp)
 endif()
@@ -259,20 +261,34 @@ endif()
 # FES-06: only the viewer's Debug configuration exposes debug menu entries.
 target_compile_definitions(eawr_viewer PRIVATE $<$<CONFIG:Debug>:EAWR_VIEWER_DEBUG_BUILD=1>)
 get_target_property(GODOTCPP_SUFFIX godot-cpp GODOTCPP_SUFFIX)
-set(PROJECT_BIN "${CMAKE_CURRENT_LIST_DIR}/project/bin")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/project/common")
+# Where the DLL, its debug file, the helper and the shared data files go: the Godot project, unless a build must leave the files
+# there alone (the cross route's --lto build). The folder gets the same bin/ and common/.
+set(EAWR_VIEWER_OUTPUT_DIR "" CACHE PATH "Folder for the viewer's bin/ and common/ outputs; empty: apps/viewer/project")
+set(PROJECT_OUTPUT "${CMAKE_CURRENT_LIST_DIR}/project")
+if(EAWR_VIEWER_OUTPUT_DIR)
+    set(PROJECT_OUTPUT "${EAWR_VIEWER_OUTPUT_DIR}")
+endif()
+set(PROJECT_BIN "${PROJECT_OUTPUT}/bin")
+file(MAKE_DIRECTORY "${PROJECT_OUTPUT}/common")
 if(WIN32)
     add_executable(eawr_bink_helper bink_helper/main.cpp "${EAWR_ROOT}/src/presentation/godot/ui/bink_movie.cpp")
     target_compile_features(eawr_bink_helper PRIVATE cxx_std_20)
     target_link_libraries(eawr_bink_helper PRIVATE Threads::Threads)
     set_target_properties(eawr_bink_helper PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_LIST_DIR}/project/common>")
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${PROJECT_OUTPUT}/common>")
     add_dependencies(eawr_viewer eawr_bink_helper)
+    # The shader translator's own process (docs/behaviour/shader-helper.md).
+    add_executable(eawr_shader_helper shader_helper/main.cpp)
+    target_compile_features(eawr_shader_helper PRIVATE cxx_std_20)
+    target_link_libraries(eawr_shader_helper PRIVATE eawr_viewer_core)
+    set_target_properties(eawr_shader_helper PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${PROJECT_OUTPUT}/common>")
+    add_dependencies(eawr_viewer eawr_shader_helper)
 endif()
 configure_file("${EAWR_ROOT}/prototypes/common/scene.json"
-    "${CMAKE_CURRENT_LIST_DIR}/project/common/scene.json" COPYONLY)
+    "${PROJECT_OUTPUT}/common/scene.json" COPYONLY)
 configure_file("${EAWR_ROOT}/tests/replay/fixtures/original-v1.eawr-replay"
-    "${CMAKE_CURRENT_LIST_DIR}/project/common/original-v1.eawr-replay" COPYONLY)
+    "${PROJECT_OUTPUT}/common/original-v1.eawr-replay" COPYONLY)
 set_target_properties(eawr_viewer PROPERTIES
     CXX_VISIBILITY_PRESET "${GODOTCPP_SYMBOL_VISIBILITY}"
     VISIBILITY_INLINES_HIDDEN ON
@@ -283,6 +299,9 @@ set_target_properties(eawr_viewer PROPERTIES
     PDB_OUTPUT_DIRECTORY "$<1:${PROJECT_BIN}>"
 )
 eawr_target_symbols(eawr_viewer)
+if(WIN32 AND MSVC)
+    add_subdirectory("${EAWR_ROOT}/tools/performance/heap_profile" heap_profile)
+endif()
 
 if(MSVC)
     target_compile_options(eawr_viewer_core PRIVATE /W4 /permissive- /EHsc)

@@ -1,4 +1,4 @@
-// The galactic build tray in the build bar's place (docs/ui/galactic-build-tray.md, GBT-15 to GBT-18): two rows at the
+// The galactic build tray in the build bar's place (docs/ui/galactic-build-tray.md, GBT-15 to GBT-18, GBT-28): two rows at the
 // slots' place, only as wide as they need; the handle expands them. The slot controls stay alive but unseen, the controls
 // above the bar ride on the tray's top edge with the art under them, and the bar plate ends at a narrowed tray. Every
 // change here is undone by restore_bar(); presentation only.
@@ -30,10 +30,16 @@ namespace {
 
 constexpr float kHandleWidthShare = 0.8F;  // the handle between the two queues is narrower than the add-on tray's
 constexpr float kRidingMargin = 4.0F;      // reference units of art kept around the controls that ride
+constexpr float kRowReach = 12.0F;         // reference units between two neighbours of one row of controls (GBT-29)
 constexpr float kBorderReach = 12.0F;      // reference units above the slots within which the bar's art ends in a border
 
 Rect2 rect_of(const tray::Box& box) { return Rect2(box.x, box.y, box.width, box.height); }
 tray::Box box_of(const Rect2& rect) { return {rect.position.x, rect.position.y, rect.size.x, rect.size.y}; }
+tray::Box box_of(const data::ui::ReferenceRect& authored, const presentation::ui::ShellPlacement& placement) {
+    const auto pixels = presentation::ui::shell_to_screen(authored, placement);
+    return {static_cast<float>(pixels.x), static_cast<float>(pixels.y), static_cast<float>(pixels.width),
+        static_cast<float>(pixels.height)};
+}
 
 class ShellPicture final : public tray::BarPicture {
 public:
@@ -124,12 +130,11 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     const auto placement = state.command_bar->placement();
     const float ui = static_cast<float>(placement.scale);
 
+    find_row_between(state, *grid);
     const auto card = state.planet_info_card_across();
     const LayoutKey key{state.selected_planet, state.selected_hud.space_tab, ui, state.hud->get_size(), *grid,
-        card ? Rect2(card->first, card->second, 0.0F, 0.0F) : Rect2(), true, open_};
-    if (shown_key_ && *shown_key_ == key && shown_choices_ == choices && (replacing_ ? panel_->is_visible() : bar_kept_))
-        return true;
-    bar_kept_ = false;
+        card ? Rect2(card->first, card->second, 0.0F, 0.0F) : Rect2(), true, open_, row_between_.has_value() || row_under_.has_value()};
+    if (shown_key_ && *shown_key_ == key && shown_choices_ == choices && replacing_ && panel_->is_visible()) return true;
     auto grouping = group_choices(state, tray::replace_header_gap_share);
     if (!grouping) return false;
     shown_key_ = key;
@@ -146,17 +151,8 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
     max_width_ = card ? tray::width_beside_card(grid->position.x, full_width_, card->first, card->second, kRidingMargin * ui)
                       : full_width_;
     normal_width_ = units ? std::min(static_cast<float>(*units) * ui, max_width_) : max_width_;
-    // GBT-27: with no choices the tray stands empty at the normal width. A tray as wide as the bar has nothing to keep:
-    // the original bar shows.
+    // GBT-27: with no choices (no planet selected, too) the tray stands empty at the normal width.
     const bool empty = !state.selected_hud.has_choices;
-    if (empty && normal_width_ >= full_width_ - 0.5F) {
-        restore_bar();
-        if (panel_) panel_->hide();
-        if (handle_) handle_->hide();
-        handle_docked_ = false;
-        bar_kept_ = true;
-        return true;
-    }
     const bool expanded = open_ && !empty;
 
     const float bottom = grid->get_end().y;
@@ -217,8 +213,10 @@ bool GalacticBuildTray::layout_replaced(GalacticMode::State& state) {
         auto collapsed = tray::pack_collapsed(groups, grouping->full);
         compact_ = false;
         geometry = tray::place(collapsed.packed, grouping->full, grid->position.x, bottom);
-        // GBT-27: the empty tray is as tall as two headed rows, so what rides on it does not jump between planets.
-        const float blank = empty ? tray::empty_collapsed_height(grouping->full) : 0.0F;
+        // GBT-27: the empty tray is as tall as two headed rows, so what rides on it does not jump between planets. A row
+        // between or under the bar's queues has its place in the bar and nothing to clear there: the slot box's height
+        // (GBT-28, GBT-29).
+        const float blank = empty && !beside_row(width) && !under_row(width) ? tray::empty_collapsed_height(grouping->full) : 0.0F;
         const float height = std::max({collapsed.packed.height, blank, grid->size.y + border_});
         geometry.panel = {grid->position.x, bottom - height, width, height};
         hidden_ = collapsed.hidden;
@@ -336,8 +334,23 @@ void GalacticBuildTray::follow_replaced(GalacticMode::State& state) {
     if (!grid_ || !panel_ || !panel_->is_visible()) return;
     follow_slots(state);
     const float edge = panel_rect_.position.y;
-    strip_height_ = place_queue_strip(state, panel_rect_.position.x, panel_rect_.get_end().x, edge, handle_rect_.size.x);
+    if (under_row(panel_rect_.size.x)) {
+        // GBT-29: the strip stands on the row's plate, as the bar's own queues do.
+        const float margin = kRidingMargin * static_cast<float>(state.command_bar->placement().scale);
+        const float plate = row_under_->y - margin + under_row_rise(margin);
+        strip_height_ = std::max(0.0F, edge - plate)
+            + place_queue_strip(state, panel_rect_.position.x, panel_rect_.get_end().x, plate, handle_rect_.size.x);
+    } else {
+        // GBT-28: the strip's halves stand beside a row that the bar's own queues stand beside.
+        strip_height_ = place_queue_strip(state, panel_rect_.position.x, panel_rect_.get_end().x, edge,
+            std::max(handle_rect_.size.x, beside_row(panel_rect_.size.x) ? row_between_->gap : 0.0F));
+    }
     ride_controls(state, edge - std::max(strip_height_, handle_rect_.size.y));
+}
+
+float GalacticBuildTray::under_row_rise(const float margin) const {
+    const float top = panel_rect_.position.y;
+    return row_under_ ? tray::row_rise(*row_under_, top, handle_docked_ ? handle_rect_.position.y : top, margin) : 0.0F;
 }
 
 void GalacticBuildTray::list_candidates(GalacticMode::State& state) {
@@ -359,6 +372,51 @@ void GalacticBuildTray::list_candidates(GalacticMode::State& state) {
     if (state.allegiance_icon) candidates_.emplace_back("Text_Allegiance_A", state.allegiance_icon);
 }
 
+std::uint64_t GalacticBuildTray::visible_candidates(std::uint64_t seed) const {
+    for (const auto& candidate : candidates_)
+        seed = mix(seed, static_cast<std::uint64_t>(candidate.second->is_visible() ? 2U : 1U));
+    return seed;
+}
+
+std::vector<tray::Box> GalacticBuildTray::candidate_boxes(GalacticMode::State& state,
+    std::vector<std::pair<std::string, Control*>>& visible) const {
+    std::vector<tray::Box> boxes;
+    const auto placement = state.command_bar->placement();
+    for (const auto& [name, control] : candidates_) {
+        const auto* anchor = state.command_anchors.find(name);
+        if (!anchor || !control->is_visible()) continue;
+        boxes.push_back(box_of(anchor->rect, placement));
+        visible.emplace_back(name, control);
+    }
+    return boxes;
+}
+
+void GalacticBuildTray::find_row_between(GalacticMode::State& state, const Rect2& grid) {
+    const auto placement = state.command_bar->placement();
+    const float ui = static_cast<float>(placement.scale);
+    if (!(ui > 0.0F)) { row_between_.reset(); row_under_.reset(); row_key_ = 0; return; }
+    list_candidates(state);
+    std::uint64_t key = mix(0xcbf29ce484222325ULL, state.command_bar->get_instance_id());
+    for (const float value : {ui, static_cast<float>(placement.left), static_cast<float>(placement.bottom), grid.position.x,
+             grid.position.y, grid.size.x, grid.size.y}) key = mix(key, value);
+    key = visible_candidates(key);
+    if (key == row_key_) return;
+    row_key_ = key;
+    std::vector<std::pair<std::string, Control*>> visible;
+    const auto boxes = candidate_boxes(state, visible);
+    // State::queue_buttons: 0 the ground queue, 1 the space queue.
+    std::array<std::vector<tray::Box>, 2> queues;
+    for (std::size_t domain = 0; domain < queues.size(); ++domain)
+        for (const auto& name : state.queue_buttons[domain])
+            if (const auto* anchor = state.command_anchors.find(name)) queues[domain].push_back(box_of(anchor->rect, placement));
+    const ShellPicture picture(*state.command_bar);
+    row_between_ = tray::row_between_queues(boxes, box_of(grid), queues[1], queues[0], kRidingMargin * ui,
+        tray::least_queue_pitch * ui, &picture);
+    auto all_queues = queues[0];
+    all_queues.insert(all_queues.end(), queues[1].begin(), queues[1].end());
+    row_under_ = tray::row_under_queues(boxes, box_of(grid), all_queues);
+}
+
 void GalacticBuildTray::ride_controls(GalacticMode::State& state, const float strip_top) {
     const auto placement = state.command_bar->placement();
     const float ui = static_cast<float>(placement.scale);
@@ -368,25 +426,34 @@ void GalacticBuildTray::ride_controls(GalacticMode::State& state, const float st
     // Planned again only when the tray, the bar's placement or what is shown changed.
     std::uint64_t key = 0xcbf29ce484222325ULL;
     for (const float value : {strip_top, panel_rect_.position.x, panel_rect_.size.x, ui, grid_->position.y}) key = mix(key, value);
-    for (const auto& candidate : candidates_)
-        key = mix(key, static_cast<std::uint64_t>(candidate.second->is_visible() ? 2U : 1U));
+    // GBT-28, GBT-29: a row that keeps its place goes up only for the panel and its handle.
+    const bool under = under_row(panel_rect_.size.x);
+    const bool beside = under || beside_row(panel_rect_.size.x);
+    key = mix(key, static_cast<std::uint64_t>((beside ? 1U : 0U) | (handle_docked_ ? 2U : 0U)));
+    key = visible_candidates(key);
 
     if (key != riding_key_) {
         riding_key_ = key;
         release_riding();
-        std::vector<tray::Box> boxes;
         std::vector<std::pair<std::string, Control*>> visible;
-        for (const auto& [name, control] : candidates_) {
-            const auto* anchor = state.command_anchors.find(name);
-            if (!anchor || !control->is_visible()) continue;
-            const auto pixels = presentation::ui::shell_to_screen(anchor->rect, placement);
-            boxes.push_back({static_cast<float>(pixels.x), static_cast<float>(pixels.y), static_cast<float>(pixels.width),
-                static_cast<float>(pixels.height)});
-            visible.emplace_back(name, control);
-        }
-        const tray::Box covered{panel_rect_.position.x, strip_top, panel_rect_.size.x, grid_->get_end().y - strip_top};
+        const auto boxes = candidate_boxes(state, visible);
+        const auto down_from = [&](const float top) {
+            return tray::Box{panel_rect_.position.x, top, panel_rect_.size.x, grid_->get_end().y - top};
+        };
+        const tray::Box covered = down_from(strip_top);
+        // GBT-28: with the strip beside the row, only the panel and its handle can push the row up. The handle may reach
+        // into the empty margin around the row's buttons.
+        const float margin = kRidingMargin * ui;
+        const float stands_on = !beside ? strip_top
+            : panel_rect_.position.y - (handle_docked_ ? std::max(0.0F, handle_rect_.size.y - margin) : 0.0F);
         const ShellPicture picture(*state.command_bar);
-        const auto plan = tray::plan_riding(boxes, box_of(*grid_), covered, kRidingMargin * ui, 0.0F, &picture);
+        // GBT-29: a row that rises by no more than its own height goes up whole, with what stands of it beside the tray.
+        // Higher up that part would run into the bar's status panel: it keeps its place then, as the tabs do.
+        const float whole = under && -under_row_rise(margin) <= row_under_->height ? kRowReach * ui : 0.0F;
+        auto plan = tray::plan_riding(boxes, box_of(*grid_), down_from(stands_on), margin, 0.0F, &picture, whole);
+        // A row that has to go up clears the whole handle, so the handle never stands on its buttons.
+        if (beside && handle_docked_ && !plan.members.empty())
+            plan = tray::plan_riding(boxes, box_of(*grid_), down_from(handle_rect_.position.y), margin, 0.0F, &picture, whole);
         riding_dy_ = plan.dy;
 
         std::vector<Control*> members;
@@ -413,6 +480,8 @@ void GalacticBuildTray::ride_controls(GalacticMode::State& state, const float st
                 });
                 riding_layer_->add_child(riding_art_);
                 tray_layer(state)->add_child(riding_layer_);
+                // Under the handle, which may reach into the art around the row and keeps its press there.
+                if (handle_) tray_layer(state)->move_child(riding_layer_, handle_->get_index());
             }
             // Remember every place before the first one moves; keep the bar's drawing order among the riders.
             for (auto* control : members)
@@ -432,6 +501,26 @@ void GalacticBuildTray::ride_controls(GalacticMode::State& state, const float st
                 static_cast<float>((band.right() - placement.left) / placement.scale),
                 static_cast<float>((placement.bottom - band.y) / placement.scale)});
         draw_riding_art(state, ride_holes_, -plan.dy / ui);
+        // GBT-28: the tray's back goes on up to the row that rode, so no gap is left in the bar's frame between the two.
+        Rect2 joint;
+        std::array<Rect2, 2> sides;
+        if (beside && plan.dy < 0.0F && !plan.art.empty()) {
+            const auto& band = plan.art.back();
+            const float top = band.bottom() + plan.dy;
+            if (top < panel_rect_.position.y) joint = Rect2(band.x, top, band.width, panel_rect_.position.y - top);
+            // GBT-29: under the plate's ends beside the tray, down to where the plate stood.
+            if (whole > 0.0F) {
+                const float left = panel_rect_.position.x, right = panel_rect_.get_end().x;
+                if (band.x < left) sides[0] = Rect2(band.x, top, left - band.x, -plan.dy);
+                if (band.right() > right) sides[1] = Rect2(right, top, band.right() - right, -plan.dy);
+                joint = joint.intersection(Rect2(left, top, right - left, std::max(0.0F, panel_rect_.position.y - top)));
+            }
+        }
+        if (joint != joint_ || sides != joint_sides_) {
+            joint_ = joint;
+            joint_sides_ = sides;
+            draw_backdrop(state, *grid_);
+        }
         auto holes = ride_holes_;
         // GBT-16: the bar plate is not drawn past a narrowed tray.
         if (panel_rect_.size.x < full_width_ - 0.5F) {
@@ -478,6 +567,9 @@ void GalacticBuildTray::lift_planet_info(GalacticMode::State& state) {
 }
 
 bool GalacticBuildTray::riding_art_hit(const Vector2& point) const {
+    if (joint_.has_area() && joint_.has_point(point)) return true;
+    for (const Rect2& side : joint_sides_)
+        if (side.has_area() && side.has_point(point)) return true;
     if (riding_items_.empty() || !state_ || !state_->command_bar) return false;
     const auto placement = state_->command_bar->placement();
     if (!(placement.scale > 0.0)) return false;
@@ -566,6 +658,11 @@ void GalacticBuildTray::restore_bar() {
     for (auto& entry : entries_) entry.button->set_modulate(Color(1, 1, 1, 1));
     release_riding();
     riding_key_ = 0;
+    row_key_ = 0;
+    row_between_.reset();
+    row_under_.reset();
+    joint_ = Rect2();
+    joint_sides_ = {};
     ride_holes_.clear();
     if (state_ && state_->command_bar) state_->command_bar->set_art_holes({});
     planet_info_lift_ = 0.0F;

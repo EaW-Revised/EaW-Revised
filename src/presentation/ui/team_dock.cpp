@@ -55,16 +55,14 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
         }
         if (index == rows_.size()) {
             row.display_order = next_display_order_++;
-            if (!row.in_progress) row.completion_order = row.display_order;
             rows_.push_back(row);
             seen_.push_back(1);
             changed = layout_changed = true;
         } else {
             row.display_order = rows_[index].display_order;
-            row.completion_order = !row.in_progress && rows_[index].in_progress
-                ? next_display_order_++ : rows_[index].completion_order;
             if (rows_[index] != row) {
-                if (rows_[index].in_progress != row.in_progress) layout_changed = true;
+                if (rows_[index].in_progress != row.in_progress
+                    || rows_[index].completion_order != row.completion_order) layout_changed = true;
                 rows_[index] = row;
                 changed = true;
             }
@@ -83,7 +81,7 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
         };
         for (const auto& completed : ledger.completed) {
             if (const auto* upgrade = classify(completed.type); upgrade && upgrade->when_complete)
-                emit({ledger.player, completed.type, completed.station, 0, false, upgrade->level_up, 100});
+                emit({ledger.player, completed.type, completed.station, 0, false, upgrade->level_up, 100, 0, completed.object});
         }
         // WPR-50: level-ups use the units queue in stock data. Mods may place any
         // upgrade in either queue; authored upgrade metadata selects the rows.
@@ -99,7 +97,7 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
                         ? std::min<std::uint64_t>(entry.frames, entry.complete_frame - view.completed_tick) : 0;
                     percent = queue_front_percent(entry.frames - remaining, entry.frames, 100);
                 }
-                emit({ledger.player, entry.type, entry.station, entry.entry_id, true, upgrade->level_up, percent});
+                emit({ledger.player, entry.type, entry.station, entry.entry_id, true, upgrade->level_up, percent, 0, 0});
             }
         }
     }
@@ -116,7 +114,8 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
     seen_.resize(kept);
     if (layout_changed) std::sort(rows_.begin(), rows_.end(), [&](const auto& a, const auto& b) {
         if (policy.completed_first && a.in_progress != b.in_progress) return !a.in_progress;
-        if (policy.completed_first && !a.in_progress && !b.in_progress) return a.completion_order < b.completion_order;
+        if (policy.completed_first && !a.in_progress && a.completion_order != b.completion_order)
+            return a.completion_order < b.completion_order;
         return a.display_order < b.display_order;
     });
     if (changed) ++revision_;

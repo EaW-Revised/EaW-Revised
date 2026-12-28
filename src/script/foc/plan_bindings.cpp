@@ -64,19 +64,6 @@ math::Vec3 point(Real x, Real y) {
     return out;
 }
 
-// EX-51: a position argument is a game object, an AI target (its object, or a region's centre), a
-// TaskForce (its position) or a position.
-std::optional<math::Vec3> extract_position(const Host& host, const Value& value) {
-    if (const ai::TaskForce* taskforce = taskforce_of(host, value)) return taskforce_position(host, *taskforce);
-    if (const ai::Target* target = target_of(host, value)) {
-        if (target->object == 0) return point(target->x, target->y);
-        const ViewUnit* unit = host.view->find(target->object);
-        if (unit == nullptr) return std::nullopt;
-        return unit->position;
-    }
-    return position_of(host, value);
-}
-
 Value list_of(std::vector<Value> values) { return Value{std::move(values)}; }
 
 void stage(BindingContext& context, std::string operation, std::vector<Value> rest) {
@@ -140,7 +127,7 @@ Binding taskforce_move(HostPtr host, std::string kind, bool position_only) {
             object = host->view->find(guarded->units[static_cast<std::size_t>(index)]);
             if (object == nullptr) return none();
         } else if (const auto position = (kind == "guard" || kind == "attack") ? std::optional<math::Vec3>{}
-                : extract_position(*host, arguments[1])) {
+                : position_of(*host, arguments[1])) {
             destination = position_value(*position);
         } else {
             std::string description = "nil";
@@ -253,6 +240,16 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     method("Attack_Target", taskforce_move(host, "attack", false));
     method("Move_To", taskforce_move(host, "move", true));
+    // LR8-19: true when any one of the TaskForce's units could enter the host, not when all of them fit.
+    method("Can_Garrison", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        const ViewUnit* target = arguments.size() >= 2 ? destination_object(*host, arguments[1]) : nullptr;
+        if (taskforce == nullptr || target == nullptr) return one(boolean(false));
+        return one(boolean(std::any_of(taskforce->units.begin(), taskforce->units.end(), [&](const sim::EntityId member) {
+            const ViewUnit* unit = host->view->find(member);
+            return unit != nullptr && can_garrison(*host, *unit, *target);
+        })));
+    });
     // GAR-01: composition query only; a target's ownership is not part of capability.
     method("Is_Raid_Capable", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto* force = taskforce_of(*host, arguments[0]);
@@ -328,7 +325,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const auto* plan = host->engine->plan(taskforce->plan);
         // SAE-03: a fixed-force session without an economy has no reinforcement pool.
         if (plan == nullptr || host->economy(plan->player) == nullptr) return none();
-        const auto position = extract_position(*host, arguments[1]);
+        const auto position = position_of(*host, arguments[1]);
         if (!position) return none();
         const auto sequence = context.command_sequence();
         stage(context, "reinforce", {handle(ai::handle_taskforce, taskforce->id), position_value(*position)});
@@ -432,7 +429,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
         if (taskforce == nullptr) return none();
         if (arguments.size() != 2) return script_error_exit(context, "Get_Distance -- Invalid number of parameters.  Expected 1");
-        const auto position = extract_position(*host, arguments[1]);
+        const auto position = position_of(*host, arguments[1]);
         if (!position) return script_error_exit(context, "Get_Distance -- could not extract a position from parameter 1.");
         const auto length = distance(taskforce_position(*host, *taskforce), *position);
         if (!length) return fail("Get_Distance: distance out of range");
@@ -537,7 +534,11 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const std::string ability = upper(*as_text(arguments[1]));
         for (const sim::EntityId id : taskforce->units) {
             if (const ViewUnit* unit = host->view->find(id)) {
+                const auto before = context.command_sequence();
                 static_cast<void>(request_ability(context, *host, *unit, ability, arguments.size() >= 3 ? &arguments[2] : nullptr));
+                // WAB-34: a member whose switch fails has finished at once, so a plan waiting for it goes on.
+                if (context.command_sequence() == before)
+                    stage(context, "ability_refused", {handle(ai::handle_taskforce, taskforce->id), handle(handle_game_object, id)});
             }
         }
         return none();
@@ -738,7 +739,7 @@ void register_targets(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return one(boolean(target != nullptr && (target->object == 0 || host->view->find(target->object) != nullptr)));
     });
     method("Get_Position", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        const auto position = extract_position(*host, arguments[0]);
+        const auto position = position_of(*host, arguments[0]);
         if (!position) return none();
         return one(position_object(*position));
     });
@@ -746,9 +747,9 @@ void register_targets(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // distance from the target's object or region centre to an object, AI target, TaskForce or position.
     method("Get_Distance", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() < 2) return none();
-        const auto origin = extract_position(*host, arguments[0]);
+        const auto origin = position_of(*host, arguments[0]);
         if (!origin) return none();
-        const auto other = extract_position(*host, arguments[1]);
+        const auto other = position_of(*host, arguments[1]);
         if (!other) return fail("Get_Distance: parameter 1 is not a live object or a position");
         const auto length = distance(*origin, *other);
         if (!length) return fail("Get_Distance: distance out of range");
@@ -788,7 +789,7 @@ core::Result<ValueList> project_by_unit_range(const Host& host, BindingContext& 
     }
     const ViewUnit* unit = live_object(host, arguments[0]);
     if (unit == nullptr) return none();
-    const auto position = extract_position(host, arguments[1]);
+    const auto position = position_of(host, arguments[1]);
     if (!position) return script_error_exit(context, "Project_By_Unit_Range -- unable to extract a position from parameter 2.");
     const Real px = numeric::from_fixed(position->x), py = numeric::from_fixed(position->y), pz = numeric::from_fixed(position->z);
     const Real dx = px - numeric::from_fixed(unit->position.x);
@@ -940,7 +941,6 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         const Real single = ai::to_single(*distance);
         max_distance = ai::to_single(single * single);
     }
-    if (reachable && max_distance != Real{} && !source) return fail("FindTarget -- nonzero distance requires a source target");
     const auto* targets = engine->target_list(player);
     if (!targets) return none();
     const auto target_position = [selected_view](const ai::Target& target) -> std::optional<math::Vec3> {
@@ -949,7 +949,6 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         return unit ? std::optional{unit->position} : std::nullopt;
     };
     const auto source_position = source ? target_position(*source) : std::optional<math::Vec3>{};
-    if (reachable && max_distance != Real{} && !source_position) return fail("FindTarget -- source has no position");
     const math::Vec3 origin = taskforce ? taskforce_position(host, *taskforce) : source_position.value_or(math::Vec3{});
     const Real unreachable = ai::to_single(ai::real(1000000000000000000LL));
     const auto in_radius = [&](const ai::Target& target) {
@@ -988,6 +987,13 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
             return none();
         }
         if (!score) { ++unavailable; continue; }
+        // FT-06: only the radius test of a scored candidate reads the source, so a missing one is a fault here and not before.
+        if (reachable && max_distance != Real{} && !source_position) {
+            const Handle* named = arguments.size() > 5 ? as_handle(arguments[5], handle_game_object) : nullptr;
+            const auto* unit = named && selected_view ? selected_view->find(named->id) : nullptr;
+            const AiType* type = unit ? host.type(unit->type) : nullptr;
+            return fail("FindTarget -- nonzero distance requires a source target" + (type ? " (" + type->name + " has none)" : std::string{}));
+        }
         if (reachable && !in_radius(*target)) continue;
         candidates.push_back(target);
         scores.push_back(*score);
@@ -1234,7 +1240,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         const auto keep = [&](const ViewUnit& unit) {
             if (player != nullptr && unit.owner != player->id) return;
             const AiType* info = host->type(unit.type);
-            if (type && unit.type != *type) return;
+            // RGC-113a: a squadron with a Create_Team_Type container answers by the container's type, not its own.
+            if (type && (info != nullptr && info->represented_type != 0 ? info->represented_type : unit.type) != *type) return;
             if (!unrestricted(categories) && (info == nullptr || (info->category_bits & *categories) == 0)) return;
             if (!unrestricted(properties) && (info == nullptr || (info->property_bits & *properties) == 0)) return;
             out.push_back(handle(handle_game_object, unit.id));
@@ -1316,7 +1323,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     add("Add_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 2) return script_error_exit(context, "Add_Radar_Blip -- invalid number of parameters.  Expected 2, got "
             + std::to_string(arguments.size()) + ".");
-        const auto position = extract_position(*host, arguments[0]);
+        const auto position = position_of(*host, arguments[0]);
         if (!position) return script_error_exit(context, "Add_Radar_Blip -- could not deduce a position from parameter 1.");
         const std::string* name = as_text(arguments[1]);
         if (name == nullptr) return fail("Add_Radar_Blip -- invalid type for parameter 2.  Expected string.");
@@ -1346,9 +1353,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return none();
     });
     add("Find_Player", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        // RS-01, L-61 (debug build): a wrong argument count or type is a script error. An unknown faction name
-        // answers nil; the original also logs it, and the project does not, because the setup lists only
-        // the match's factions and cannot tell an unknown name from an absent faction.
+        // RS-01, L-61, WST-90..92 (debug build): a wrong argument count or type and a faction name the content does not define
+        // are script errors; a defined faction without a player answers nil in silence.
         if (arguments.size() != 1)
             return script_error_exit(context, "Find_Player -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size()) + ".");
         const std::string* name = as_text(arguments[0]);
@@ -1362,12 +1368,14 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             return present == host->setup.players.end() ? none() : one(handle(handle_player, *local));
         }
         for (const AiPlayer& player : host->setup.players) {
-            if (player.faction == key) return one(handle(handle_player, player.player));
+            if (upper(player.faction) == key) return one(handle(handle_player, player.player)); // a campaign keeps the authored case
         }
         // SSU-11: a campaign battle also answers the campaign's players that hold no side in it.
         for (const auto& [faction, player] : host->setup.campaign_players) {
             if (faction == key) return one(handle(handle_player, player));
         }
+        const auto& known = host->setup.faction_names;
+        if (!known.empty() && !known.contains(key)) return script_error_exit(context, "Find_Player -- unknown faction " + *name + ".");
         return none();
     });
     add("FindTarget", [host](BindingContext& context, const ValueList& arguments) {
@@ -1376,7 +1384,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     add("FindTarget.Reachable_Target", [host](BindingContext& context, const ValueList& arguments) {
         return find_target(*host, context, arguments, true);
     });
-    add("Is_Multiplayer_Mode", [](BindingContext&, const ValueList&) { return one(boolean(false)); });
+    add("Is_Multiplayer_Mode", [host](BindingContext&, const ValueList&) { return one(boolean(host->setup.multiplayer)); });
     // No weather fields and no defended-position search in the M2 map (fidelity list).
     // Find_Nearest_Space_Field(source[, kinds]) (retail debug build): space mode only; source is anything with a position; kinds is a
     // string of Asteroid, Ion_Storm, Nebula (also Moving, Static, All, None, which select no field) joined by '|', default the
@@ -1388,7 +1396,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             return script_error_exit(context, "Find_Nearest_Space_Field -- this function may only be used in space mode.");
         if (arguments.empty() || arguments.size() > 2)
             return fail("Find_Nearest_Space_Field -- invalid number of parameters.  Expected 1 or 2, got " + std::to_string(arguments.size()) + ".");
-        const auto source = extract_position(*host, arguments[0]);
+        const auto source = position_of(*host, arguments[0]);
         if (!source) return script_error_exit(context, "Find_Nearest_Space_Field -- could not deduce source position from parameter 1");
         std::uint8_t wanted = ai_space_field_asteroid | ai_space_field_ion_storm | ai_space_field_nebula;
         if (arguments.size() == 2) {
@@ -1441,7 +1449,31 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         if (best == nullptr) return none();
         return one(handle(handle_game_object, best->id));
     });
-    add("Get_Most_Defended_Position", [](BindingContext&, const ValueList&) { return none(); });
+    // WTA-39: the centre, at height 0, of the best-defended threat cell in the evaluator region around the position. The
+    // coin is the calling script's own stream (project choice, U-04), and no cell answers nil, which sends the caller to
+    // its nearest-friendly fallback as the original's far sentinel is not recorded.
+    add("Get_Most_Defended_Position", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 2) return script_error_exit(context, "Get_Most_Defended_Position -- invalid number of parameters.  Expected 2");
+        const auto* player = as_handle(arguments[1], handle_player);
+        if (player == nullptr) return script_error_exit(context, "Get_Most_Defended_Position -- invalid type for parameter 2.  Expected a player.");
+        const auto position = position_of(*host, arguments[0]);
+        if (!position) return script_error_exit(context, "Get_Most_Defended_Position -- unable to extract a position from parameter 1.");
+        // WTA-39 covers the space evaluator's square only; the region of a land battle is not recorded (U-04).
+        if (host->setup.domain != sim::tactical::BattleDomain::space) return none();
+        if (host->engine == nullptr || host->view == nullptr) return none();
+        const auto& grid = host->engine->grid();
+        const Real size = host->engine->data().constants.region_size;
+        const ai::Rect region{ai::to_single(numeric::from_fixed(position->x) - size / ai::real(2)),
+            ai::to_single(numeric::from_fixed(position->y) - size / ai::real(2)), size, size};
+        // The scan reads every entry of the region's cells, at most a few per object of the view.
+        context.charge_host_work(host->view->units.size());
+        const auto cell = grid.most_defended(*host, *host->view, region, static_cast<tactical::PlayerId>(player->id), [&context] {
+            constexpr std::uint64_t steps = std::uint64_t{1} << 24;
+            return context.random().next_below(steps) > steps / 2;
+        });
+        if (!cell) return none();
+        return one(Value{std::vector<Value>{number(cell->x), number(cell->y), number(Real{})}});
+    });
     // PL-45: the calling plan's other removable plans are abandoned (staged for the engine).
     add("Purge_Goals", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 1) return script_error_exit(context, "Purge_Goals -- invalid number of parameters.  Expected 1");
@@ -1457,6 +1489,30 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
 
 } // namespace
 
+std::optional<math::Vec3> position_of(const Host& host, const Value& value) {
+    if (const ai::TaskForce* taskforce = taskforce_of(host, value)) return taskforce_position(host, *taskforce);
+    if (const ai::Target* target = target_of(host, value)) {
+        if (target->object == 0) return point(target->x, target->y);
+        const ViewUnit* unit = host.view->find(target->object);
+        if (unit == nullptr) return std::nullopt;
+        return unit->position;
+    }
+    if (const ViewUnit* unit = live_object(host, value)) return unit->position;
+    if (const Handle* wrapper = as_handle(value, handle_position)) return position_of_handle(*wrapper);
+    const auto* list = std::get_if<std::vector<Value>>(&value.data);
+    if (list == nullptr || list->size() != 3) return std::nullopt;
+    math::Vec3 out;
+    math::Fixed* axes[] = {&out.x, &out.y, &out.z};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto* coordinate = std::get_if<LuaNumber>(&(*list)[axis].data);
+        if (coordinate == nullptr) return std::nullopt;
+        auto fixed = numeric::to_fixed(*coordinate);
+        if (!fixed) return std::nullopt;
+        *axes[axis] = fixed.value();
+    }
+    return out;
+}
+
 const ViewUnit* destination_object(const Host& host, const Value& value) {
     if (const auto* target = target_of(host, value))
         return target->object == 0 ? nullptr : host.view->find(target->object);
@@ -1465,7 +1521,7 @@ const ViewUnit* destination_object(const Host& host, const Value& value) {
 
 std::optional<UnitDestination> unit_destination(const Host& host, const ViewUnit& mover,
     const Value& value, bool follow_object, bool guard) {
-    const auto position = extract_position(host, value);
+    const auto position = position_of(host, value);
     if (!position) return std::nullopt;
     UnitDestination destination{0, *position};
     if (!follow_object) return destination;

@@ -35,6 +35,7 @@ struct LandFormationObject {
     std::uint32_t mask{};
     units::LandFormationGrouping grouping{units::LandFormationGrouping::standard};
     bool hero{}, infantry_class{}, giant{}, formation_team{};
+    std::uint32_t occupation_width{};
 };
 
 // A body outside the order that a formation box may not overlap (LMF-05): its box at the end slot of its walk.
@@ -100,7 +101,7 @@ struct LandFormationObservation {
 // nodes it doubles back on are cut, so a member on the inside of a corner does not run against its facing.
 [[nodiscard]] std::optional<std::vector<math::Vec2>> land_formation_member_path(const LandOccupancy& occupancy,
     std::span<const math::Vec2> centre, math::Vec2 member_start, math::Vec2 slot, std::uint32_t mask, math::Fixed radius,
-    math::Vec2 final_heading, std::vector<std::uint32_t>* centre_segments = nullptr);
+    math::Vec2 final_heading, std::vector<std::uint32_t>* centre_segments = nullptr, std::uint32_t occupation_width = 0);
 
 // The slot's world position for a heading (the forward unit vector).
 [[nodiscard]] std::optional<math::Vec2> land_formation_slot_position(math::Vec2 destination, math::Vec2 heading, math::Vec2 slot);

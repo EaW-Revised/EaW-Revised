@@ -48,6 +48,9 @@ struct InstanceDurability {
     // Presentation snapshot of the existing powered pool; absent for unpowered units.
     std::optional<math::Fixed> energy{};
     std::optional<math::Fixed> max_energy{};
+    // CU-09, presentation only, never a hash input: the shield generators alone, which the order reads. `shields_online`
+    // is also false in an ion storm.
+    bool shield_generator_online{};
     friend bool operator==(const InstanceDurability&, const InstanceDurability&) = default;
 };
 
@@ -85,6 +88,7 @@ struct AbilityStatus {
     LaserPhase laser_phase{LaserPhase::none};
     std::uint64_t laser_clip_tick{}; // the tick the attack clip started (frame 0); differs for every use; meaningful from `clip` on
     std::uint64_t laser_end_tick{}; // `continuing`: the tick the beam goes off (tools and tests; the viewer follows the phase)
+    AbilityEnd ended{}; // AB-51: the last switch-off, its cause and tick. Diagnostic only, never a hash input
     friend constexpr bool operator==(const AbilityStatus&, const AbilityStatus&) noexcept = default;
 };
 
@@ -197,6 +201,9 @@ struct TacticalInstance {
     bool in_tractor_beam{}; // WHE-27: derived from live source-owned tractor entries
     // WU-37: copied hangar provenance; presentation only, excluded from canonical bytes.
     bool garrison_unit{};
+    // FL-06 (#10110): the unit whose hangar launched this object (craft, team container or single ship); zero for none.
+    // Presentation only; excluded from canonical bytes and saves.
+    EntityId launched_by{};
     // WU-49: the stationary destination for an arriving unit's world identity.
     // Presentation only, alongside arrival; excluded from canonical_bytes().
     std::optional<math::Vec3> arrival_exit{};
@@ -211,6 +218,7 @@ struct TacticalInstance {
     // WST-12/13: its cloak is on, and it is hidden from enemies that cannot target stealth units
     // (WST-09). Presentation only; the hashed state is the STLH block. Excluded from canonical bytes.
     bool stealth_on{};
+    bool stun_revealed{}; // LR11-11 presentation transition
     bool stealth_invisible{};
     bool target_stealth{}; // WST-07: frozen shooter capability used by special manual admission.
     std::uint64_t category_bits{}; // WSW-13/40: frozen targeting metadata, outside visual canonical bytes.
@@ -234,6 +242,7 @@ struct TacticalInstance {
     // #9156: the script reference a direct creation gave this object (zero for none). Presentation only: the console recognises
     // its own creations by it, so every peer draws them. Excluded from canonical snapshot bytes (the SVEW block carries it).
     std::uint64_t script_identity{};
+    bool unpowered{}; // BP-01: needs base power and its player has none; presentation only, not in canonical bytes
     bool script_ai_excluded{}; // TL-08 (Lua Prevent_AI_Usage): the AI's unit selection skips the unit
     // WR-37, OA-06: an arriving unit whose model is still hidden and silent.
     [[nodiscard]] bool arrival_hidden() const noexcept {

@@ -247,8 +247,34 @@ void live_fiscal_inputs() {
         "noncontrolling AI retains selected positive-addition multiplier for refunds");
     d.factions[0].can_control_planets.reset();
     expect(!cp::plan_live_campaign_setup(filesystem, d, types(), "Ordinary", opts, "Hard"), "missing playable control flag refuses");
-    expect(!cp::plan_live_campaign_setup(filesystem, d, types(), "Ordinary", opts, "Unknown"), "missing difficulty refuses");
+    d.factions[0].can_control_planets = true;
+    // #5476: a missing difficulty, tag or file takes the neutral factor one and says so.
+    const auto neutral = [&](const char* difficulty, const std::string& label) {
+        const auto files = eawr::vfs::Vfs::mount(mounts).value(); // the mount records file sizes
+        const auto degraded = cp::plan_live_campaign_setup(files, d, types(), "Ordinary", opts, difficulty);
+        expect(static_cast<bool>(degraded), label + " does not stop the campaign");
+        if (!degraded) return;
+        expect(std::all_of(degraded.value().fiscal()->players.begin(), degraded.value().fiscal()->players.end(),
+            [](const auto& player) { return player.positive_credit_multiplier == f(1); }), label + " uses factor one");
+        const auto& notes = degraded.value().load_notes();
+        expect(std::count_if(notes.begin(), notes.end(), [&](const auto& note) {
+            return note.code == "EAWR-LOAD-1022" && note.tag == "Credit_Multiplier" && note.object == difficulty;
+        }) == 1, label + " is noted once");
+    };
+    neutral("Unknown", "missing difficulty");
+    std::ofstream(directory / "XML" / "DifficultyAdjustments.xml")
+        << "<Difficulty_Adjustments><Difficulty_Adjustment Name='Hard'/></Difficulty_Adjustments>";
+    neutral("Hard", "missing credit multiplier");
+    // ML-24: an empty second copy keeps the first value.
+    std::ofstream(directory / "XML" / "DifficultyAdjustments.xml")
+        << "<Difficulty_Adjustments><Difficulty_Adjustment Name='Hard'><Credit_Multiplier>1.2</Credit_Multiplier>"
+           "<Credit_Multiplier></Credit_Multiplier></Difficulty_Adjustment></Difficulty_Adjustments>";
+    const auto repeated = cp::plan_live_campaign_setup(eawr::vfs::Vfs::mount(mounts).value(), d, types(), "Ordinary", opts, "Hard");
+    expect(repeated && std::any_of(repeated.value().fiscal()->players.begin(), repeated.value().fiscal()->players.end(),
+        [](const auto& player) { return player.positive_credit_multiplier == Fixed::from_decimal("1.2").value(); }),
+        "an empty repeated credit multiplier keeps the earlier value");
     std::filesystem::remove(directory / "XML" / "DifficultyAdjustments.xml");
+    neutral("Hard", "missing difficulty file");
     std::filesystem::remove(directory / "XML");
     std::filesystem::remove(directory);
     // Explicit fixture ownership stands in for the pending live control service.
@@ -304,6 +330,16 @@ void authored_and_custom() {
         "story metadata itself does not block a definition that admits custom options");
     d.campaigns[0].supports_custom_settings.reset();
     expect(bool(cp::plan_campaign_setup(d, types(), "Ordinary", opts)), "WGP-74 omitted custom admission uses the sourced true constructor default");
+    // WGP-71: the auto-resolve option. Ask keeps the setup's identity; Always changes it and reaches the plan.
+    d = data();
+    const auto ask = eawr::testing::take(cp::plan_campaign_setup(d, types(), "Ordinary", opts));
+    auto always_options = opts; always_options.custom->auto_resolve = cp::CampaignCustomOptions::auto_resolve_always;
+    const auto always = eawr::testing::take(cp::plan_campaign_setup(d, types(), "Ordinary", always_options));
+    expect(ask.auto_resolve() == cp::CampaignCustomOptions::auto_resolve_ask
+        && always.auto_resolve() == cp::CampaignCustomOptions::auto_resolve_always, "WGP-71: the plan carries the accepted choice");
+    expect(ask.galaxy().campaign_identity != always.galaxy().campaign_identity, "a campaign that always auto-resolves is another setup");
+    always_options.custom->auto_resolve = 1;
+    expect(!cp::plan_campaign_setup(d, types(), "Ordinary", always_options), "WGP-71: the campaign page offers only Always and Ask");
     d = data(); opts.custom->credits = std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1;
     expect(!cp::plan_campaign_setup(d, types(), "Ordinary", opts), "custom credits cannot exceed runtime source integer");
     opts.custom->credits = -10; Trace negative;
@@ -400,6 +436,26 @@ void heroes() {
         // GCMP-24: the setup mode decides, not the campaign's Is_Multiplayer menu tag (this campaign authors it true).
         auto solo = opts; solo.mode = cp::CampaignSetupMode::single_player; Trace solo_trace; static_cast<void>(root(d, solo, solo_trace, "Multiplayer"));
         expect(std::count(solo_trace.calls.begin(), solo_trace.calls.end(), "hero") == 0, "WGS-14 multiplayer heroes need the multiplayer setup mode");
+    }
+    // Only fleets and detached units have an owner outside the stock context. A hero provider that returns anything else would lose it,
+    // so the start is refused, also for the object placed last (the start may only leave out what a level-one base cleared, CGS-10).
+    struct Nested { const char* what; void (*add)(cp::StartingForcePlacement&, eawr::sim::EntityId, const cp::CampaignHero&); };
+    for (const auto& nested : {
+            Nested{"landed", [](auto& placed, const auto id, const auto& hero) { placed.landed.push_back({id, hero.original_type_id, hero.player}); }},
+            Nested{"structure", [](auto& placed, const auto id, const auto& hero) {
+                placed.structures.push_back({id, hero.original_type_id, hero.player, {}, gc::ProductionDomain::space, gc::ProductionKind::structure}); }},
+            Nested{"contents", [](auto& placed, const auto id, const auto& hero) { placed.contents.push_back({hero.home, {{id, hero.original_type_id}}}); }},
+            Nested{"cleared", [](auto& placed, const auto id, const auto&) { placed.cleared_structures.push_back(id); }}}) {
+        Trace refused; auto provider = services(refused);
+        provider.place_hero = [&](const cp::CampaignHero& hero, const auto next, const auto&) {
+            cp::StartingForcePlacement placed; placed.created = true; placed.next_id = next + 1;
+            nested.add(placed, next, hero);
+            return Result<cp::StartingForcePlacement>::success(std::move(placed));
+        };
+        const auto lost = cp::CampaignRoot::create(cp::plan_campaign_setup(d, types(), "Multiplayer", opts).value(), provider);
+        const bool named = !lost && lost.error().message.find("persistent owning context") != std::string::npos;
+        if (!named) std::cerr << nested.what << ": " << (lost ? "accepted" : lost.error().message) << '\n';
+        expect(named, "a hero provider cannot silently drop an object that has no owner in the setup");
     }
     opts.custom = cp::CampaignCustomOptions{1000, 2, 5, false}; Trace off; static_cast<void>(root(d, opts, off, "Multiplayer"));
     expect(std::find(off.calls.begin(), off.calls.end(), "production") == off.calls.end(), "custom heroes off suppresses helper entirely");

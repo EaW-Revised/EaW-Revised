@@ -91,6 +91,17 @@ derive one universal order from the section order here.
   `Is_Nebula`, `Is_Impassable_Asteroid` decide environmental participation.
   Flags can coexist: Endor's storms also disable abilities as nebulas. Rendering
   an object or recognizing its name does not apply these semantics.
+- **WHZ-01a** (**debug build**, hardpoint service read of 2026-12-23) A field is an
+  ordinary object of the battle and can be armed. Each frame every object that is
+  not flagged dead services all its hardpoints; a weapon hardpoint asks only whether
+  it is enabled, not destroyed and recharged. The firing object's health,
+  `Is_Valid_Target`, `Collidable_By_Projectile_Living` and `TARGETING` are not part
+  of that test, and a type without `Tactical_Health` starts at the default of 100
+  (WGT-119), so it is not dead. A mod may therefore set `Asteroid_Field_Damage` to 0
+  and let the fields shoot instead: their script gives them to a hostile player and
+  opportunity fire hits what comes near. Ours: a placed type with a weapon hardpoint,
+  or with an automatic ability (BHR-10), is a live row that keeps its hazard
+  (WHZ-03..14); other fields stay obstacle rows. Stock FoC arms no field.
 - **WHZ-02** (**debug build**, EHZ-48, EHZ-50) Locally, combat modifiers and due
   delayed damage precede behavior services; animation follows them. Serviced
   behaviors are inserted at the front of the object's behavior list and serviced
@@ -556,7 +567,7 @@ claim that our land trigger is implemented.
 | WHZ-31 | no storm point-query/cache | missing | G-5 |
 | WHZ-32 | shield damage/DEFEND gate omit storm state | differs | G-5 |
 | WHZ-33 | shield collision omits storm state | differs | G-5 |
-| WHZ-40 | no capture cadence/countdown | missing | G-6 |
+| WHZ-40 | `src/sim/tactical/session_step_systems.cpp`, `prepare_capture_jobs`: four-frame service; the opening countdown in single-player campaign space battles, neutral points excepted | same | none; an absent countdown tag takes the stock 30 s (its built-in default is not traced) |
 | WHZ-41 | `src/scene/scene_build.cpp` extracts a presentation capture flag; no sim candidate query | missing | G-6 |
 | WHZ-42 | no contested owner selection | missing | G-6 |
 | WHZ-43 | no persistent-owner capture rule | missing | G-6 |

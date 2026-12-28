@@ -15,11 +15,12 @@ import eawr_evidence_io  # noqa: E402
 
 
 DEFAULT_TARGETS = (
-    "windows-clang",
     "linux-x64-gcc",
     "linux-x64-clang",
     "linux-arm64-gcc",
 )
+# CI has no native Windows target (owner decision 2026-12-24); an explicit --target may still name one.
+KNOWN_TARGETS = (*DEFAULT_TARGETS, "windows-clang")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 WORKERS = (1, 2, 4)
@@ -106,7 +107,7 @@ def compare(root: pathlib.Path, fixture: pathlib.Path, build_id: str,
             targets: tuple[str, ...]) -> str:
     if not HEX40.fullmatch(build_id):
         raise ValueError("build identity must be a lowercase 40-digit Git SHA")
-    if not targets or len(targets) != len(set(targets)) or any(t not in DEFAULT_TARGETS for t in targets):
+    if not targets or len(targets) != len(set(targets)) or any(t not in KNOWN_TARGETS for t in targets):
         raise ValueError("target list must contain distinct named CI targets")
     try:
         fixture_hash = hashlib.sha256(fixture.read_bytes().replace(b"\r\n", b"\n")).hexdigest()

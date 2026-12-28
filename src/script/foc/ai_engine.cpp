@@ -9,6 +9,7 @@
 #include "eawr/script/foc/galactic_ai_lane_role.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <atomic>
 #include <utility>
 #include "eawr/script/numeric/decimal.hpp"
@@ -91,6 +92,12 @@ void Engine::rebuild_runtime_index() {
         for (const auto& [id, row] : owner.blocks) { (void)row; index_runtime(runtime_index_.blocks, id, owner.player); }
         for (const auto& [id, row] : owner.plan_of_instance) { (void)row; index_runtime(runtime_index_.instances, id, owner.player); }
     }
+    for (const auto& [id, row] : targets_) { (void)id; index_target(row); }
+}
+
+void Engine::index_target(const Target& target) {
+    const auto [row, added] = runtime_index_.targets.try_emplace(target.object, target.id);
+    if (!added) row->second = std::min(row->second, target.id);
 }
 
 const TaskForce* Engine::taskforce(std::uint64_t id) const {
@@ -168,10 +175,47 @@ bool Engine::reserved(sim::EntityId object) const {
     return false;
 }
 
+namespace {
+thread_local const Engine* evaluator_globals{};
+thread_local Engine::GlobalReads* evaluator_reads{};
+}
+Engine::EvaluatorGlobals::EvaluatorGlobals(const Engine* engine, GlobalReads* reads) noexcept
+    : previous_(evaluator_globals), previous_reads_(evaluator_reads) { evaluator_globals = engine; evaluator_reads = reads; }
+Engine::EvaluatorGlobals::~EvaluatorGlobals() { evaluator_globals = previous_; evaluator_reads = previous_reads_; }
+
+bool Engine::stage_evaluator_global(const authoritative::ScriptCommand& command) const {
+    auto* turn = evaluator_effects();
+    if (!turn || command.arguments.size() != 2 || !std::holds_alternative<std::string>(command.arguments[0].data)) return false;
+    const auto& value = command.arguments[1].data;
+    if (!std::holds_alternative<std::monostate>(value) && !std::holds_alternative<bool>(value)
+        && !std::holds_alternative<Real>(value) && !std::holds_alternative<std::string>(value)) return false;
+    turn->globals.push_back(command);
+    return true;
+}
+
 std::optional<authoritative::Value> Engine::global_value(const std::string& name) const {
+    auto scalar = visible_global(name);
+    auto value = scalar ? std::optional{global_value_of(*scalar)} : std::nullopt;
+    if (evaluator_globals == this && evaluator_reads) evaluator_reads->emplace_back(name, std::move(scalar));
+    return value;
+}
+
+std::optional<Engine::GlobalScalar> Engine::visible_global(const std::string& name) const {
+    if (evaluator_globals == this) if (const auto* turn = evaluator_effects()) {
+        const auto own = std::find_if(turn->globals.rbegin(), turn->globals.rend(),
+            [&](const auto& write) { return std::get<std::string>(write.arguments[0].data) == name; });
+        if (own != turn->globals.rend()) {
+            // stage_evaluator_global kept a plain value; nil is a deletion.
+            const auto& data = own->arguments[1].data;
+            if (const auto* number = std::get_if<Real>(&data)) return GlobalScalar{*number};
+            if (const auto* text = std::get_if<std::string>(&data)) return GlobalScalar{*text};
+            if (const auto* flag = std::get_if<bool>(&data)) return GlobalScalar{*flag};
+            return std::nullopt;
+        }
+    }
     const auto found = globals_.find(name);
     if (found == globals_.end()) return std::nullopt;
-    return global_value_of(found->second);
+    return found->second;
 }
 authoritative::Value Engine::global_value_of(const GlobalScalar& scalar) {
     return std::visit([](const auto& value) {
@@ -464,6 +508,7 @@ struct TurnBinding {
 };
 thread_local TurnBinding turn_binding;
 thread_local TurnBinding decision_binding;
+thread_local TurnBinding deciding_binding; // WGA-525
 std::atomic<Engine::EffectObserver> effect_observer{nullptr};
 
 void add_counts(EffectCounts& to, const EffectCounts& from) {
@@ -533,6 +578,18 @@ PlayerEffects* Engine::decision_effects() const noexcept {
 
 Engine::BoundaryScope::BoundaryScope() noexcept : previous_effects_(turn_binding.effects) { turn_binding.effects = nullptr; }
 Engine::BoundaryScope::~BoundaryScope() { turn_binding.effects = previous_effects_; }
+
+Engine::DecidingPlayer::DecidingPlayer(Engine& engine, const tactical::PlayerId id) noexcept
+    : previous_engine_(deciding_binding.engine), previous_effects_(deciding_binding.effects) {
+    auto* player = engine.player_ai(id);
+    deciding_binding = {&engine, player && player->galactic ? &player->effects : nullptr};
+}
+Engine::DecidingPlayer::~DecidingPlayer() { deciding_binding = {previous_engine_, previous_effects_}; }
+
+PlayerEffects* Engine::evaluator_effects() const noexcept {
+    if (auto* turn = decision_effects()) return turn;
+    return deciding_binding.engine == this ? deciding_binding.effects : nullptr;
+}
 
 PlayerEffects* Engine::staged() const noexcept {
     return turn_binding.engine == this ? turn_binding.effects : nullptr;
@@ -801,6 +858,12 @@ core::Result<void> Engine::commit_effects(authoritative::ScriptScheduler& script
             if (!changed) throw std::runtime_error("AI wallet balance: " + changed.error().message);
             host_->credit_changes[id] = changed.value();
         }
+        if (!effects.globals.empty()) { // WGA-525: through the registry's own checked commit
+            authoritative::ServiceReport written;
+            written.commands = std::move(effects.globals);
+            commit_global_values(written);
+            std::move(written.load_notes.begin(), written.load_notes.end(), std::back_inserter(staged_global_notes_));
+        }
         for (const auto& [pad, claim] : effects.pads) {
             if (claim) pad_reservations_[pad] = *claim; else pad_reservations_.erase(pad);
         }
@@ -829,7 +892,7 @@ core::Result<void> Engine::commit_effects(authoritative::ScriptScheduler& script
         work_.plans_pumped += effects.work.plans_pumped;
         work_.reinforcement_candidates += effects.work.reinforcement_candidates;
         work_.reinforcement_search_ns += effects.work.reinforcement_search_ns;
-        producer_work_.candidates += effects.producer_candidates;
+        producer_candidates_.fetch_add(effects.producer_candidates, std::memory_order_relaxed);
         input_counts_.pad_queries += effects.pad_queries;
         pad_open_requested_.insert(effects.pad_open.begin(), effects.pad_open.end());
         for (const auto& change : effects.invalidations) {

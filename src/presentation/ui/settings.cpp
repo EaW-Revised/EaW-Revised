@@ -244,7 +244,7 @@ constexpr OptionStatus statuses[] = {
     honoured_option("IDC_DELAY_TOOLTIPS"),
     refused_option("IDC_AUTORESOLVE", "Auto-resolve belongs to the galactic game, which is not built yet."),
     honoured_option("IDC_SIMPLIFIED_FACTION_COLORS"),
-    refused_option("IDC_ABILITIES_DEFAULT_TO_AUTOFIRE", "Ability autofire is not selectable yet."),
+    honoured_option("IDC_ABILITIES_DEFAULT_TO_AUTOFIRE"), // AB-45: the next battle's new units
     refused_option("IDC_RADIO_EASY", "Difficulty is chosen per game."),
     refused_option("IDC_RADIO_MEDIUM", "Difficulty is chosen per game."),
     refused_option("IDC_RADIO_HARD", "Difficulty is chosen per game."),

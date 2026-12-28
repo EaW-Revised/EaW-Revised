@@ -12,8 +12,10 @@
 #include "eawr/sim/tactical/land_terrain.hpp"
 #include "eawr/sim/tactical/land_session.hpp"
 
-#include <optional>
+#include <array>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace eawr::sim::tactical {
@@ -38,6 +40,9 @@ struct TacticalContent {
     LandSessionContent land;
     // Loading diagnostics only: never read by simulation, serialization or hashes.
     std::vector<core::LoadNote> load_notes;
+    // Computed from the mounted land bindings independently of any recording.
+    // Synthetic sessions without an adapter or match identity leave this empty.
+    std::optional<std::array<std::uint8_t, 32>> land_content_identity{};
 };
 
 } // namespace eawr::sim::tactical

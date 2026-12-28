@@ -36,6 +36,7 @@ struct Fleet {
     std::vector<std::string> orbit_types;
     bool stealth{}, raid_capable{};
     std::size_t direct_members{}; // unflattened member count (WST-31 exclusive); zero = use types.size()
+    bool absent{}; // the moment names no fleet at all (WGCH-134): owner filter and contents are not read
 };
 struct TravelNotice { Travel kind{}; std::string planet; Fleet fleet; std::optional<std::string> hero; };
 struct EconomyNotice { Economy kind{}; std::int64_t value{}; std::string type, planet; BaseKind base{BaseKind::either}; Player object_owner{}; };

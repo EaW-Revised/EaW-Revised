@@ -26,6 +26,9 @@ void schema_contracts(const eawr::data::Catalog& catalog);
 // xml_override_tests.cpp
 void override_contracts(const eawr::data::Catalog& catalog, const eawr::vfs::Vfs& filesystem);
 
+// xml_behavior_lists_tests.cpp
+void behavior_list_contracts();
+
 // tag_trace_tests.cpp
 void tag_trace_contracts();
 

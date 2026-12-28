@@ -2,7 +2,9 @@
 
 #include "eawr/sim/galactic/types.hpp"
 
+#include <functional>
 #include <span>
+#include <string>
 
 namespace eawr::sim::galactic {
 
@@ -38,7 +40,8 @@ struct ProductionReduction {
 [[nodiscard]] core::Result<math::Fixed> mining_income_bonus(math::Fixed basic,
     math::Fixed percentage, math::Fixed absolute, bool mining_colony, math::Fixed colony_multiplier);
 
-[[nodiscard]] core::Result<void> validate_income(const GalacticSetup&);
+// `type_name` (may be empty) adds the authored name of a type to a refusal: the simulation itself knows only its number.
+[[nodiscard]] core::Result<void> validate_income(const GalacticSetup&, const std::function<std::string(TypeId)>& type_name = {});
 [[nodiscard]] core::Result<math::Fixed> gambling_income_sample(math::Fixed basic,
     const GamblingIncomeAbility&, std::uint32_t win_draw, std::uint32_t factor_draw);
 [[nodiscard]] core::Result<math::Fixed> planet_income_bonus(const IncomeSetup&,

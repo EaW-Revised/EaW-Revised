@@ -5,6 +5,7 @@
 #include "eawr/presentation/ui/campaign_setup.hpp"
 #include "eawr/presentation/ui/galaxy_extents.hpp"
 #include "ui_test_support.hpp"
+#include "../../apps/viewer/src/list_row_click.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -150,6 +151,37 @@ void factions_and_start() {
     model.reset();
     expect(!model.selected_row() && model.selected_faction() == std::size_t{0} && model.difficulty() == ui::CampaignDifficulty::normal,
            "reopening resets the choices");
+}
+
+// WGP-66/67: the profile's last campaign.
+void last_campaign() {
+    ui::CampaignSetupModel model(stock_like(), factions(), ui::CampaignHostSupport{true, true});
+    expect(model.selected_name().empty(), "no row, nothing to remember");
+    model.select_row(1);
+    const std::string remembered(model.selected_name());
+    expect(remembered == "Set_Beta_Wardens", "WGP-67: the row's own entry is remembered");
+    model.select_faction(2);
+    expect(model.selected_name() == remembered, "WGP-67: the side does not change what is remembered");
+
+    model.reset(remembered);
+    expect(model.selected_row() == std::size_t{1} && model.can_start() && model.options_visible()
+        && model.selected_faction() == std::size_t{0} && model.difficulty() == ui::CampaignDifficulty::normal,
+        "WGP-66/40: reopening selects the remembered campaign, with the first side and normal difficulty");
+    model.reset("set_beta_WARDENS");
+    expect(model.selected_row() == std::size_t{1}, "data names compare without case");
+    model.reset("Set_Beta_Raiders");
+    expect(!model.selected_row(), "WGP-66: another entry of the set is not the listed one");
+    model.reset("Set_Of_Another_Mod");
+    expect(!model.selected_row() && !model.can_start() && model.factions().size() == 3,
+        "WGP-66: a campaign the data does not list selects nothing");
+
+    // The remembered campaign offers fewer sides than the whole table: the first offered one is selected.
+    auto sparse = stock_like();
+    std::erase_if(sparse, [](const auto& facts) { return facts.campaign_set == "Set_Beta" && facts.faction == "Wardens"; });
+    ui::CampaignSetupModel fewer(sparse, factions());
+    fewer.reset("Set_Beta_Raiders");
+    expect(fewer.selected_row() == std::size_t{1} && fewer.factions().size() == 2 && fewer.start_request()
+        && fewer.start_request()->campaign == "Set_Beta_Raiders", "DEV-26/52: the sides follow the remembered campaign");
 }
 
 // WGP-40a: one list for the whole dialog. Every playable faction is a row: the named ones in table order, then the
@@ -304,9 +336,10 @@ void technology_options() {
     for (const auto level : {1, 2, 3, 4, 5}) {
         expect(model.open_options() && model.select_starting_tech(level), "each retail level can be selected");
         model.close_options(true);
+        // WGP-68/70: reopening the page with custom options on clamps the authored 12000 to the slider's upper limit.
         expect(model.start_request()->economy->starting_tech == level
             && model.start_request()->economy->maximum_tech == 5
-            && model.start_request()->economy->credits == 12000, "launch uses the visible level once, not a second display adjustment");
+            && model.start_request()->economy->credits == (level == 1 ? 12000 : 10000), "launch uses the visible level once, not a second display adjustment");
     }
     model.open_options(); model.select_maximum_tech(1);
     expect(model.tech_options().maximum == 5, "maximum cannot fall below starting");
@@ -328,33 +361,109 @@ void technology_options() {
     mod.select_maximum_tech(9); mod.select_starting_tech(8); mod.close_options(true);
     expect(mod.start_request()->economy->starting_tech == 8, "full mod display offset cancels exactly once at launch");
 }
-// FES-15: the tutorial picker lists the tutorial sets and plays one as the side its entry names.
+
+// WGP-68/70: the credits slider of the advanced options.
+void credits_options() {
+    auto campaigns = stock_like();
+    for (auto& row : campaigns) { row.starting_credits = 12000; row.starting_tech = 1; row.maximum_tech = 4; }
+    ui::CampaignSetupModel model(campaigns, factions(), {false, true});
+    expect(!model.select_credits(3000.0), "credits need the open options page");
+    model.select_row(0); model.select_faction(0); model.open_options();
+    expect(model.minimum_credits() == 0 && model.maximum_credits() == 10000, "WGP-74: the default limits are 0 and 10000");
+    expect(model.tech_options().credits == 12000 && model.shown_credits() == 10000,
+        "WGP-70: an authored value above the limit stays the working value while the thumb stands at the limit");
+    model.close_options(true);
+    expect(!model.start_request()->economy, "an untouched credits slider leaves the authored start alone");
+
+    model.open_options();
+    // Any part of a step counts as the whole step, the ends stay the limits.
+    for (const auto& [edit, taken] : std::vector<std::pair<double, std::int64_t>>{
+             {0.0, 0}, {0.4, 0}, {0.5, 1000}, {1000.0, 1000}, {1001.0, 2000}, {4999.6, 5000}, {10000.0, 10000}, {99999.0, 10000}, {-5.0, 0}}) {
+        expect(model.select_credits(edit) && model.tech_options().credits == taken,
+            "WGP-68: " + std::to_string(edit) + " is taken as " + std::to_string(taken));
+    }
+    model.select_credits(4600.0); model.close_options(true);
+    expect(model.start_request()->custom_options && model.start_request()->economy->credits == 5000
+        && model.start_request()->economy->starting_tech == 1 && model.start_request()->economy->maximum_tech == 4,
+        "accepted credits reach the start request, with the authored tech levels");
+    model.open_options(); model.select_credits(9000.0); model.close_options(false);
+    expect(model.start_request()->economy->credits == 5000, "Cancel discards a credits edit");
+    model.open_options(); model.default_options();
+    expect(model.tech_options().credits == 12000 && !model.tech_options().custom, "WGP-70: Defaults reloads the authored credits");
+    model.close_options(true);
+    expect(!model.start_request()->economy, "accepted Defaults starts with the authored credits");
+    model.open_options(); model.select_credits(2000.0); model.close_options(true); model.select_faction(1);
+    expect(!model.start_request()->economy, "WGP-67: a side change clears the chosen credits");
+
+    // A campaign with its own limits: the steps count from its lower limit.
+    for (auto& row : campaigns) { row.minimum_custom_credits = 500; row.maximum_custom_credits = 3500; }
+    ui::CampaignSetupModel bounded(campaigns, factions(), {false, true});
+    bounded.select_row(0); bounded.select_faction(0); bounded.open_options();
+    expect(bounded.select_credits(501.0) && bounded.tech_options().credits == 1500, "WGP-68: steps start at the lower limit");
+    expect(bounded.select_credits(0.0) && bounded.tech_options().credits == 500, "WGP-68: nothing below the lower limit");
+    expect(bounded.credits_button_step() == 1000.0, "the arrow step is one credit step");
+}
+
+// WGP-70/71: the auto-resolve drop-down.
+void auto_resolve_option() {
+    ui::CampaignSetupModel model(stock_like(), factions(), {false, true});
+    expect(!model.select_always_auto_resolve(true), "auto-resolve needs the open options page");
+    model.select_row(0); model.select_faction(0); model.open_options();
+    expect(!model.tech_options().always_auto_resolve, "WGP-70: Ask is the default");
+    model.select_always_auto_resolve(true); model.close_options(true);
+    expect(model.start_request()->custom_options && model.start_request()->economy->always_auto_resolve,
+        "WGP-71: an accepted Always reaches the start request as a custom option");
+    model.open_options(); model.select_always_auto_resolve(false); model.close_options(false);
+    expect(model.start_request()->economy->always_auto_resolve, "Cancel discards the edit");
+    model.open_options(); model.default_options();
+    expect(!model.tech_options().always_auto_resolve, "WGP-70: Defaults sets Ask");
+    model.close_options(true);
+    expect(!model.start_request()->economy, "accepted Defaults leaves custom options off");
+}
+
+// FES-15: the tutorial picker lists the tutorial sets, listed or not, sorted by title, opens on the first and plays one as
+// the side its entry names.
 void tutorial_picker() {
     std::vector<ui::CampaignFacts> data = stock_like();
     data.push_back(entry("Menu_Rebel", "Set_Menu", "Wardens", "Selection Menu", 1));
     data.back().tutorial = true;
-    data.push_back(entry("Basics_Raiders", "Set_Basics", "Raiders", "Basics", 0));
+    data.push_back(entry("Basics_Raiders", "Set_Basics", "Raiders", "basics", 0));
     data.back().tutorial = true;
+    data.back().description = "Basics description";
+    // Stock's EaW tutorials are flagged Is_Listed false and still listed by the original's picker.
     data.push_back(entry("Hidden_Raiders", "Set_Hidden", "Raiders", "Hidden", 0));
     data.back().tutorial = true;
     data.back().listed = false;
+    // A lower Sort_Order does not move a tutorial row: the picker sorts by title alone.
+    data.push_back(entry("Zeta_Raiders", "Set_Zeta", "Raiders", "Zeta Course", -5));
+    data.back().tutorial = true;
+    data.push_back(entry("Mp_Raiders", "Set_Mp", "Raiders", "Multiplayer Lesson", 0));
+    data.back().tutorial = true;
+    data.back().multiplayer = true;
     // A stock-shaped tutorial set: listed and flagged tutorial, played as the faction its entry names.
     data.push_back(entry("Tutorial_Syndicate", "Set_Tutorial", "Syndicate", "Syndicate Tutorial", 2000));
     data.back().tutorial = true;
     ui::CampaignSetupModel picker(data, factions(), {}, ui::CampaignListKind::tutorial);
-    expect(picker.rows().size() == 3, "FES-15: only the listed tutorial sets, none of the custom ones");
-    expect(picker.rows()[0].title == "Basics" && picker.rows()[1].title == "Selection Menu"
-               && picker.rows()[2].title == "Syndicate Tutorial",
-           "FES-15: the picker sorts as the custom list does");
-    expect(!picker.can_start() && !picker.start_disabled_reason().empty(), "FES-15: Start is off with no row");
-    picker.select_row(2);
+    expect(picker.rows().size() == 5, "FES-15: every tutorial set, listed or not, none of the custom or multiplayer ones");
+    expect(picker.rows()[0].title == "basics" && picker.rows()[1].title == "Hidden"
+               && picker.rows()[2].title == "Selection Menu" && picker.rows()[3].title == "Syndicate Tutorial"
+               && picker.rows()[4].title == "Zeta Course",
+           "FES-15: the picker sorts by title alone, case-insensitive");
+    expect(picker.selected_row() == std::optional<std::size_t>(0) && picker.description() == "Basics description"
+               && picker.can_start(),
+           "FES-15: the picker opens on its first row, its description shown and Start on");
+    picker.select_row(3);
     {
         const auto stock = picker.start_request();
         expect(stock && stock->campaign == "Tutorial_Syndicate" && stock->faction == "Syndicate"
                    && !picker.options_visible(),
                "FES-15: a stock-shaped set starts as its entry's side and shows no options button");
     }
-    picker.select_row(1);
+    picker.reset();
+    expect(picker.selected_row() == std::optional<std::size_t>(0), "FES-15: reopening the picker selects the first row again");
+    picker.select_row(std::nullopt);
+    expect(!picker.can_start() && !picker.start_disabled_reason().empty(), "FES-15: Start is off with no row");
+    picker.select_row(2);
     expect(picker.can_start() && picker.start_disabled_reason().empty(), "FES-15: a row is enough to start");
     const auto request = picker.start_request();
     expect(request && request->campaign == "Menu_Rebel" && request->faction == "Wardens"
@@ -362,12 +471,13 @@ void tutorial_picker() {
            "FES-15: the set is played as its entry's own side at normal difficulty");
     expect(!picker.options_available() && !picker.options_disabled_reason().empty() && !picker.options_visible(),
            "FES-15: a tutorial has no custom options");
-    // The main-menu gadget: off with no listed tutorial set, on with one (the shell asks listed_rows()).
+    // The main-menu gadget: off with no tutorial set, on with one.
     ui::CampaignSetupModel none_listed(stock_like(), factions(), {}, ui::CampaignListKind::tutorial);
-    expect(none_listed.rows().empty() && !ui::tutorial_entry_disabled_reason(none_listed.rows().size(), {}).empty(),
-           "FES-15: no listed tutorial set turns the gadget off with its reason");
+    expect(none_listed.rows().empty() && !none_listed.selected_row()
+               && !ui::tutorial_entry_disabled_reason(none_listed.rows().size(), {}).empty(),
+           "FES-15: no tutorial set turns the gadget off with its reason");
     expect(ui::tutorial_entry_disabled_reason(picker.rows().size(), {}).empty(),
-           "FES-15: a listed tutorial set turns the gadget on");
+           "FES-15: a tutorial set turns the gadget on");
     // The custom list still leaves tutorial sets out.
     ui::CampaignSetupModel custom(data, factions());
     expect(custom.rows().size() == 3, "WGP-65: the custom list is unchanged by the tutorial sets");
@@ -396,14 +506,38 @@ void preview_fits_the_galaxy() {
     expect(top.first == 0.5F && top.second == 0.0F, "the galaxy's Y runs up the picture");
 }
 
+// #11012: the campaign walk clicks the asked row at any list height. Rows are 20 high in a list of 40; a click at list height y with
+// the list scrolled by s picks row (y + s) / 20.
+void walk_clicks_the_asked_row() {
+    using namespace eawr::presentation::godot_backend;
+    constexpr float row_height = 20.0F;
+    constexpr int rows = 40;
+    constexpr float content_height = 800.0F;
+    for (const float list_height : {110.0F, 187.0F, 333.0F, 900.0F}) {
+        const float last_scroll = std::max(0.0F, content_height - list_height);
+        for (int row = 0; row < rows; ++row) {
+            const float top = static_cast<float>(row) * row_height;
+            const float scroll = std::min(list_row_scroll(top, row_height, list_height), last_scroll); // as the scroll bar limits it
+            const float y = list_row_click_y(top, row_height, scroll);
+            expect(scroll >= 0.0F, "#11012: the list never scrolls above its first row");
+            expect(y > 0.0F && y < list_height, "#11012: the click lands inside the list");
+            expect(static_cast<int>((y + scroll) / row_height) == row, "#11012: the click lands on the asked row");
+        }
+    }
+}
+
 int main() {
+    walk_clicks_the_asked_row();
     listing();
     factions_and_start();
+    last_campaign();
     side_list_is_the_table();
     options_visibility();
     campaign_side_filter();
     difficulty_and_options();
     technology_options();
+    credits_options();
+    auto_resolve_option();
     tutorial_picker();
     preview_fits_the_galaxy();
     if (eawr::test::ui::failures() != 0) {

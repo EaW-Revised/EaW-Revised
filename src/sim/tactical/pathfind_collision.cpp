@@ -124,9 +124,14 @@ core::Result<std::uint8_t> find_static_collision(const std::vector<TrackedLeaf>&
 
 core::Result<std::uint8_t> find_dual_collision(
     const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query, const Fixed static_bonus) {
+    Boxes boxes;
+    return pathfind_detail::find_dual_collision(boxes, world, layer, query, static_bonus);
+}
+
+core::Result<std::uint8_t> pathfind_detail::find_dual_collision(Boxes& boxes,
+    const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query, const Fixed static_bonus) {
     Calc calc;
     PathSearchStats stats;
-    Boxes boxes;
     std::uint8_t hits = 0;
     if (const auto index = dynamic_layer_index(layer)) {
         if (const auto* view = world.layers[*index]; view != nullptr) {
@@ -164,9 +169,15 @@ core::Result<Vec2> nearest_open_position(const AvoidanceRules& rules, const Foot
 
 core::Result<std::uint8_t> movement_collision_filter(const CollisionWorld& world, const Footprint& footprint,
     const EntityId entity, const std::uint64_t tick, const Vec3 position, const Vec3 destination, const bool through_hazards) {
+    Boxes boxes;
+    return pathfind_detail::movement_collision_filter(boxes, world, footprint, entity, tick, position, destination, through_hazards);
+}
+
+core::Result<std::uint8_t> pathfind_detail::movement_collision_filter(Boxes& boxes, const CollisionWorld& world,
+    const Footprint& footprint, const EntityId entity, const std::uint64_t tick, const Vec3 position,
+    const Vec3 destination, const bool through_hazards) {
     Calc calc;
     Work work;
-    Boxes boxes;
     const auto filter = context_filter(calc, work, boxes, world, footprint, entity,
         whole(static_cast<std::int64_t>(tick)), {position.x, position.y}, {destination.x, destination.y}, through_hazards);
     if (!calc.ok()) return core::Result<std::uint8_t>::failure(calc.error("movement collision filter"));

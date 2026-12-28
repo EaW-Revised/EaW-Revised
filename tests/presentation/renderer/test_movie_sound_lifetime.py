@@ -1,4 +1,4 @@
-"""A startup movie's sound must outlive its player: the engine's playback keeps only a plain pointer to its generator."""
+"""A full-screen movie's sound must outlive its player: the engine's playback keeps only a plain pointer to its generator."""
 import os
 from pathlib import Path
 import subprocess
@@ -12,8 +12,8 @@ RUNS = 8
 
 class MovieSoundLifetime(unittest.TestCase):
     def test_the_viewer_ties_the_generator_to_its_playback(self):
-        source = (Path(__file__).parents[3] / "apps/viewer/src/front_end_mode.cpp").read_text(encoding="utf-8")
-        movie_sound = source[source.index("class StartupMovieAudio"):]
+        source = (Path(__file__).parents[3] / "apps/viewer/src/full_screen_movie.cpp").read_text(encoding="utf-8")
+        movie_sound = source[source.index("class MovieSound final"):]
         taken = movie_sound.index("playback_ = player_->get_stream_playback();")
         self.assertIn('playback_->set_meta("generator", generator_);', movie_sound[taken:movie_sound.index("feed_->start(playback_);", taken)])
 

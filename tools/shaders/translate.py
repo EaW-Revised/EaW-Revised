@@ -43,39 +43,6 @@ from tools.shaders.translate_compile import (
     preprocess_effect, resolve_compiled_shader_symbols, compile_stage, _verify_contract, _archive_path, _technique_dict, translate
 )
 
-_write_text_lf.__module__ = __name__
-ShaderPolicyError.__module__ = __name__
-canonical_json.__module__ = __name__
-sha256_file.__module__ = __name__
-_split_top_level_expressions.__module__ = __name__
-normalize_legacy_hlsl.__module__ = __name__
-is_editor_technique.__module__ = __name__
-_resolve_output_path.__module__ = __name__
-_platform_identity.__module__ = __name__
-_toolchain_contract.__module__ = __name__
-_validate_tool_identity.__module__ = __name__
-_normal.__module__ = __name__
-select_compatible.__module__ = __name__
-evaluate_dynamic_bool.__module__ = __name__
-skin_transform.__module__ = __name__
-_state.__module__ = __name__
-_bool_state.__module__ = __name__
-render_state_descriptor.__module__ = __name__
-_enum.__module__ = __name__
-fixed_function_ir.__module__ = __name__
-evaluate_fixed_function.__module__ = __name__
-_arg_expr.__module__ = __name__
-_op_expr.__module__ = __name__
-lower_fixed_function.__module__ = __name__
-preprocess_effect.__module__ = __name__
-resolve_compiled_shader_symbols.__module__ = __name__
-compile_stage.__module__ = __name__
-_verify_contract.__module__ = __name__
-_archive_path.__module__ = __name__
-_technique_dict.__module__ = __name__
-translate.__module__ = __name__
-_find_tool.__module__ = __name__
-
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)

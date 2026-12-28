@@ -40,14 +40,14 @@ void test_rocket_attack() {
     expect(tactical::activate_ability(rocket, timer.slots.front(), open_gate, 10).changed,
         "WRA-01: ready mode activates");
     expect(tactical::ability_attack_distance(holder, timer) == units(800), "WRA-03: active range applies");
-    expect(tactical::deactivate_ability(rocket, timer.slots.front(), 30).changed
+    expect(tactical::deactivate_ability(rocket, timer.slots.front(), 30, tactical::AbilityEndCause::switched_off).changed
         && timer.slots.front().ready_tick == 60, "WRA-01: one third of the duration gives one third recharge");
     auto untimed = rocket;
     untimed.expiration_frames = 0;
     auto untimed_state = tactical::initial_abilities(unit_of(corvette_type, untimed));
     expect(tactical::activate_ability(untimed, untimed_state.slots.front(), open_gate, 0).changed
         && untimed_state.slots.front().expires_tick == 0
-        && tactical::deactivate_ability(untimed, untimed_state.slots.front(), 500).changed
+        && tactical::deactivate_ability(untimed, untimed_state.slots.front(), 500, tactical::AbilityEndCause::switched_off).changed
         && untimed_state.slots.front().ready_tick == 0, "WRA-01: untimed stock-style mode cancels without recharge");
     for (const auto range : {std::optional<Fixed>{}, std::optional<Fixed>{Fixed{}}, std::optional<Fixed>{units(-1)}}) {
         holder.abilities.front().targeting_max_attack_distance = range;
@@ -989,6 +989,190 @@ void test_script_invulnerable() {
 }
 
 
+void test_script_invulnerable_delivery() {
+    // TL-03/DG-40: each way combat or a hazard delivers a hit reads the flag of the unit it lands on. Every route runs
+    // without and with the flag on the unit that takes the hit; the unflagged run proves the hit arrives.
+    using K = tactical::AbilityKind;
+    enum class Route { projectile, blast, delayed_blast, beam, shared_beam, droids, asteroid };
+    constexpr tactical::TypeId droid_type = 30, field_type = 99, escort = 23;
+    const auto check = [](const bool condition, const std::string_view route, const std::string_view what) {
+        expect(condition, "TL-03 " + std::string(route) + ": " + std::string(what));
+    };
+    for (const auto& [route, name] : {std::pair<Route, std::string_view>{Route::projectile, "projectile"}, {Route::blast, "blast"},
+            {Route::delayed_blast, "delayed blast"}, {Route::beam, "beam"}, {Route::shared_beam, "shared beam"},
+            {Route::droids, "buzz droids"}, {Route::asteroid, "asteroid field"}}) {
+        for (const bool flagged : {false, true}) {
+            std::vector<std::string> reference;
+            for (const auto workers : {1U, 2U, 4U, 8U}) {
+                eawr::sim::EntityId victim = 2;
+                auto initial = setup();
+                initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+                    {2, frigate_type, 2, at(300, 0), math::identity_quat(), {}}};
+                auto health = durability();
+                for (auto& row : health.profiles) { row.max_shields = {}; row.shield_refresh = {}; }
+                tactical::CombatProfile source; source.type_id = corvette_type; source.category_bits = 1;
+                source.max_attack_distance = units(700);
+                tactical::CombatProfile target; target.type_id = frigate_type; target.category_bits = 2;
+                target.collision = tactical::CollisionBox{at(-10, -10, -10), at(10, 10, 10)};
+                tactical::MotionTable movement;
+                tactical::AbilityTable table; table.beam_damage_type = 0;
+                tactical::CombatTable combat;
+                std::optional<tactical::CommandPayload> order;
+
+                if (route == Route::projectile) {
+                    tactical::WeaponProfile weapon;
+                    weapon.range = units(700); weapon.pulse_count = 1;
+                    weapon.cone_width = units(175); weapon.cone_height = units(160);
+                    weapon.opportunity_when_idle = true; weapon.opportunity_when_targeting = true;
+                    weapon.shot = tactical::ShotProfile{units(10), 0, units(25), units(700), true, true, {}};
+                    source.weapons = {weapon};
+                    order = tactical::AttackPayload{2};
+                } else if (route == Route::blast || route == Route::delayed_blast) {
+                    tactical::AbilityProfile bomb;
+                    bomb.kind = K::harmonic_bomb; bomb.recharge_frames = 100;
+                    bomb.spawned = tactical::SpawnedAbilityProfile{};
+                    bomb.spawned->type = field_type; bomb.spawned->countdown_frames = 5; bomb.spawned->damage_type = 0;
+                    bomb.spawned->blast.damage = units(10); bomb.spawned->blast.radius = units(400);
+                    bomb.spawned->blast.max_delay = route == Route::delayed_blast ? decimal("0.2") : Fixed{};
+                    table.profiles = {unit_of(corvette_type, bomb)};
+                    order = tactical::AbilityPayload{K::harmonic_bomb, tactical::AbilityAction::activate};
+                } else if (route == Route::beam || route == Route::shared_beam) {
+                    tactical::AbilityProfile ordinary;
+                    ordinary.kind = K::energy_weapon; ordinary.recharge_frames = 20; ordinary.expiration_frames = 10;
+                    ordinary.gui_activated_ability_name = "beam";
+                    auto holder = unit_of(corvette_type, ordinary);
+                    tactical::SpecialAbilityProfile nested;
+                    nested.name = "beam"; nested.style = tactical::SpecialActivationStyle::user_input;
+                    nested.kind = tactical::SpecialAbilityKind::energy_weapon;
+                    nested.service_interval = 1; nested.beam_max_range = units(1000);
+                    nested.damage_per_frame = units(6); nested.filter.applicable_categories = 2;
+                    holder.special = {nested};
+                    table.profiles = {holder};
+                    movement = motion();
+                    order = tactical::AbilityPayload{K::energy_weapon, tactical::AbilityAction::activate,
+                        route == Route::beam ? 2U : 11U};
+                } else if (route == Route::droids) {
+                    tactical::DurabilityProfile droid_health;
+                    droid_health.type_id = droid_type; droid_health.max_hull = units(20);
+                    health.profiles.push_back(droid_health);
+                    tactical::AbilityProfile buzz;
+                    buzz.kind = K::buzz_droids; buzz.recharge_frames = 60;
+                    buzz.buzz = tactical::BuzzDroidsProfile{droid_type, units(5), units(400), units(300), units(50),
+                        units(5), units(1), units(20), 3, 2, 0};
+                    table.profiles = {unit_of(corvette_type, buzz)};
+                    movement = motion();
+                    tactical::AbilityPayload launch{K::buzz_droids, tactical::AbilityAction::activate};
+                    launch.position = at(270, 0);
+                    order = launch;
+                } else {
+                    // Two fields overlap the unit and one hit is more than its hull.
+                    initial.units.push_back({3, field_type, 2, at(300, 0), math::identity_quat(), {}});
+                    initial.units.push_back({4, field_type, 2, at(300, 0), math::identity_quat(), {}});
+                    health.profiles[1].max_hull = units(50);
+                    health.damage->asteroid_damage = units(60); health.damage->asteroid_rate = units(1);
+                    movement = motion();
+                    movement.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
+                        decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"),
+                        3500, 6, 90, 45, units(50)};
+                    tactical::Footprint hull; hull.type_id = frigate_type; hull.asteroid_damage = true; hull.radius = units(3);
+                    hull.layer = tactical::SpaceLayer::frigate;
+                    tactical::Footprint field; field.type_id = field_type; field.layer = tactical::SpaceLayer::static_object;
+                    field.asteroid_field = true; field.obstacle = true; field.radius = units(20);
+                    movement.footprints = {hull, field};
+                }
+                combat.profiles = {source, target};
+                if (route == Route::shared_beam) {
+                    // WHE-64: the leader passes the beam's damage to its escorts; only escort 12 carries the flag.
+                    victim = 12;
+                    initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+                        {10, xwing_squadron, 2, at(300, 0), math::identity_quat(), {}},
+                        {11, xwing_type, 2, at(300, 0), math::identity_quat(), {}},
+                        {12, escort, 2, at(200, 0), math::identity_quat(), {}},
+                        {13, escort, 2, at(400, 0), math::identity_quat(), {}}};
+                    initial.squadrons = {{10, {11, 12, 13}}};
+                    movement = hangar_motion(); movement.squadrons.spawners.clear();
+                    auto wing = movement.squadrons.craft.front(); wing.type_id = escort;
+                    movement.squadrons.craft.push_back(wing);
+                    movement.squadrons.squadrons.front().members = {xwing_type, escort, escort};
+                    movement.squadrons.squadrons.front().offsets = {at(0, 0), at(-100, 0), at(100, 0)};
+                    health.profiles = {{corvette_type, units(1000), {}, false, {}}, {xwing_type, units(1000), {}, false, {}},
+                        {escort, units(1000), {}, false, {}}};
+                    auto leader = target; leader.type_id = xwing_type; leader.redirect_damage_to_teammates = true;
+                    auto wingman = target; wingman.type_id = escort;
+                    combat.profiles = {source, leader, wingman};
+                }
+                auto created = tactical::TacticalSession::create(initial,
+                    std::vector<tactical::SensorProfile>{{corvette_type, units(1000)}}, health, movement, std::nullopt, combat, {}, table);
+                check(static_cast<bool>(created), name, "fixture creates");
+                if (!created) { std::cerr << created.error().message << '\n'; continue; }
+                auto world = std::move(created).value();
+                const auto full = world.durability_state(victim)->hull;
+                std::uint64_t sequence = 0;
+                if (flagged) check(static_cast<bool>(world.submit(command(0, 1, sequence++, victim,
+                    tactical::ScriptInvulnerablePayload{true}))), name, "flag submits");
+                if (order) check(static_cast<bool>(world.submit(command(0, 1, sequence++, 1, *order))), name, "order submits");
+                const eawr::platform::ThreadWorkerAdapter executor(workers);
+                std::vector<std::string> hashes;
+                for (unsigned frame = 0; frame < 30; ++frame) {
+                    const auto step = world.step(executor);
+                    check(static_cast<bool>(step), name, "step succeeds");
+                    if (!step) break;
+                    hashes.push_back(step.value().state_sha256);
+                    // WHZ-12: the forecast that ends a doomed unit's field checks early knows the flag too.
+                    if (frame == 0 && route == Route::asteroid) check(step.value().asteroid_candidates == (flagged ? 2U : 1U), name,
+                        "a flagged unit is checked against both fields, an unflagged one is destroyed by the first");
+                }
+                const auto after = world.durability_state(victim);
+                if (flagged) check(after && after->hull == full, name, "the flagged unit keeps its whole hull");
+                else check(!after || after->hull < full, name, "the unflagged unit is damaged");
+                if (route == Route::shared_beam) {
+                    const auto other = world.durability_state(13);
+                    check(other && other->hull < full, name, "the unflagged escort takes its share either way");
+                }
+                if (reference.empty()) reference = hashes;
+                else check(reference == hashes, name, "hashes agree at 1/2/4/8 workers");
+            }
+        }
+    }
+
+    // A checkpoint that says some unit holds the flag while none does is refused. Two saves that differ only in unit 1's
+    // flag show where that flag is stored; clearing it in a save whose only flagged unit is unit 1 leaves none.
+    const auto save = [](const bool first, const bool second) {
+        auto created = tactical::TacticalSession::create(setup(), {}, durability());
+        expect(static_cast<bool>(created), "TL-03 checkpoint: session creates");
+        std::optional<std::pair<tactical::TacticalReplay, std::vector<std::uint8_t>>> result;
+        if (!created) return result;
+        auto world = std::move(created).value();
+        expect(world.submit(command(0, 1, 0, 1, tactical::ScriptInvulnerablePayload{first}))
+            && world.submit(command(0, 1, 1, 2, tactical::ScriptInvulnerablePayload{second})), "TL-03 checkpoint: flags submit");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        expect(static_cast<bool>(world.step(executor)), "TL-03 checkpoint: step succeeds");
+        const auto bytes = world.save_checkpoint_state();
+        expect(static_cast<bool>(bytes), "TL-03 checkpoint: save succeeds");
+        if (bytes) result.emplace(world.record(), bytes.value());
+        return result;
+    };
+    const auto both = save(true, true), second = save(false, true), first = save(true, false);
+    if (!both || !second || !first) return;
+    std::vector<std::size_t> differing;
+    for (std::size_t i = 0; i < std::min(both->second.size(), second->second.size()); ++i)
+        if (both->second[i] != second->second[i]) differing.push_back(i);
+    expect(both->second.size() == second->second.size() && both->second.size() == first->second.size() && differing.size() == 1,
+        "TL-03 checkpoint: one byte holds unit 1's flag");
+    if (differing.size() != 1 || first->second.size() != both->second.size()) return;
+    for (const bool cleared : {false, true}) {
+        auto bytes = first->second;
+        if (cleared) bytes[differing.front()] = 0;
+        auto fresh = tactical::TacticalSession::from_replay(first->first, {}, durability());
+        expect(static_cast<bool>(fresh), "TL-03 checkpoint: factory succeeds");
+        if (!fresh) return;
+        const auto loaded = fresh.value().load_checkpoint_state(bytes);
+        if (!cleared) expect(static_cast<bool>(loaded), "TL-03 checkpoint: the untouched save loads");
+        else expect(!loaded && loaded.error().message.find("noncanonical empty script-invulnerable domain") != std::string::npos,
+            "TL-03 checkpoint: a flagged domain without a flagged unit is refused");
+    }
+}
+
 void test_script_hold_fire() {
     // Lua Prevent_All_Fire: while the flag is set none of the unit's weapons fire; clearing it lets them fire again;
     // the flag is checkpointed (child-state domain 54 with no other optional layout) and hashed, the command round-trips
@@ -1406,10 +1590,18 @@ void test_script_despawn_whole() {
             std::vector<std::string> hashes;
             std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
             bool destroyed = false;
+            std::map<eawr::sim::EntityId, math::Vec3> start_points;
+            std::vector<tactical::BattleEconomyCue> jumps;
             for (unsigned frame = 0; frame < (keeps_link ? tactical::departure_frames : 0U) + 6U; ++frame) {
                 const auto step = session.step(executor);
                 expect(static_cast<bool>(step), "TL-04: the despawn step succeeds");
                 if (!step) break;
+                // The call's tick (1) still moves the units; the flight starts in the next tick.
+                if (frame == 1)
+                    for (const auto& unit : session.units()) start_points[unit.entity_id] = unit.position;
+                jumps.clear();
+                for (const auto& cue : step.value().snapshot->economy_cues())
+                    if (cue.kind == tactical::BattleEconomyCue::Kind::departure_jump) jumps.push_back(cue);
                 hashes.push_back(step.value().state_sha256);
                 deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
                 for (const auto& event : step.value().snapshot->events())
@@ -1442,6 +1634,13 @@ void test_script_despawn_whole() {
                 expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-22: the container leaves with its departing craft");
                 expect(deaths == std::vector<Death>{{10, departed}, {11, departed}, {12, departed}, {13, departed}},
                     "TL-22: the container and every craft are reported departed");
+                bool craft_jumps = jumps.size() == 3;
+                for (std::size_t index = 0; craft_jumps && index < jumps.size(); ++index) {
+                    const auto id = static_cast<eawr::sim::EntityId>(11 + index);
+                    craft_jumps = jumps[index].type == xwing_type && jumps[index].owner == 1 && jumps[index].tick == 2
+                        && jumps[index].position.x == start_points[id].x && jumps[index].position.y == start_points[id].y;
+                }
+                expect(craft_jumps, "TL-22: each departing craft, not the container, jumps once in its first flight frame from where it stood");
                 break;
             }
             case Case::departed_carrier: {
@@ -1451,6 +1650,9 @@ void test_script_despawn_whole() {
                     "TL-22: a departing carrier leaves with its passenger");
                 expect(deaths == std::vector<Death>{{3, departed}, {50, departed}},
                     "TL-22: the carrier and its passenger are reported departed");
+                expect(jumps.size() == 1 && jumps.front().type == plain_type && jumps.front().owner == 2 && jumps.front().tick == 2
+                        && jumps.front().position.x == start_points[3].x && jumps.front().position.y == start_points[3].y,
+                    "TL-22: the departing carrier jumps once, from where it stood; its passenger makes no jump of its own");
                 break;
             }
             }
@@ -1867,6 +2069,85 @@ void test_script_teleport_layer_height() {
         while (replay.value().completed_tick() < world.completed_tick())
             expect(static_cast<bool>(replay.value().step(executor)), "teleport height: the replay steps");
         expect(replay.value().state_sha256() == world.state_sha256(), "teleport height: the replay reaches the same hash");
+    }
+}
+
+void test_script_teleport_squadron_hold() {
+    // WSQ-58, TL-13 (#2389): a teleported squadron holds where it lands instead of flying back to the hold it had, whether it
+    // was idle or on a move with a queued leg. A lone fighter is its own container (WHE-SQ-02) and is moved once. The craft fly circles around the hold, so the check allows a wide ring but not the way back.
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto initial = setup();
+        initial.units.clear();
+        for (const eawr::sim::EntityId container : {10U, 20U}) {
+            const std::int64_t y = container == 10 ? 3000 : -3000;
+            initial.units.push_back({container, xwing_squadron, 1, at(0, y), math::identity_quat(), {}});
+            for (unsigned craft = 1; craft <= 3; ++craft)
+                initial.units.push_back({container + craft, xwing_type, 1, at((craft - 1) * 10, y), math::identity_quat(), {}});
+        }
+        initial.squadrons = {{10, {11, 12, 13}}, {20, {21, 22, 23}}};
+        initial.units.push_back({30, xwing_type, 1, at(3000, 3000), math::identity_quat(), {}});
+        auto movement = hangar_motion();
+        movement.squadrons.spawners.clear();
+        movement.squadrons.squadrons.front().members = {xwing_type, xwing_type, xwing_type};
+        movement.squadrons.squadrons.front().offsets = {at(0, 0), at(10, 0), at(20, 0)};
+        auto lone = movement.squadrons.squadrons.front();
+        lone.type_id = xwing_type;
+        lone.members = {xwing_type};
+        lone.offsets = {at(0, 0)};
+        movement.squadrons.squadrons.push_back(lone);
+        std::sort(movement.squadrons.squadrons.begin(), movement.squadrons.squadrons.end(),
+            [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
+        movement.rules.max_waypoints = 6;
+        auto health = durability();
+        health.profiles.push_back({xwing_type, units(1000), {}, false, {}});
+        auto created = tactical::TacticalSession::create(initial, {}, health, movement);
+        expect(static_cast<bool>(created), "teleport hold: fixture creates");
+        if (!created) return;
+        auto world = std::move(created).value();
+        std::uint64_t sequence = 0;
+        const auto submit = [&](const std::uint64_t tick, const eawr::sim::EntityId unit, tactical::CommandPayload payload) {
+            expect(static_cast<bool>(world.submit(command(tick, 1, sequence++, unit, std::move(payload)))), "teleport hold: command submits");
+        };
+        submit(5, 20, tactical::MovePayload{at(3000, -3000)}); // still under way when it is teleported
+        submit(5, 20, tactical::MovePayload{at(3000, 3000), false, true}); // a queued leg, dropped by the teleport
+        submit(20, 10, tactical::ScriptTeleportPositionPayload{at(-3000, -500, 0)});
+        submit(20, 20, tactical::ScriptTeleportPositionPayload{at(-3000, 500, 0)});
+        submit(20, 30, tactical::ScriptTeleportPositionPayload{at(-1000, 0, 0)});
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        const auto near = [&](const eawr::sim::EntityId unit, const std::int64_t x, const std::int64_t y) {
+            const auto state = world.unit_state(unit);
+            return state && std::llabs(state->position.x.raw() - units(x).raw()) <= units(700).raw()
+                && std::llabs(state->position.y.raw() - units(y).raw()) <= units(700).raw();
+        };
+        for (unsigned frame = 0; frame < 900; ++frame) {
+            auto step = world.step(executor);
+            expect(static_cast<bool>(step), "teleport hold: step succeeds");
+            if (!step) return;
+            hashes.push_back(step.value().state_sha256);
+            if (frame == 20) {
+                const auto lone_fighter = world.unit_state(30);
+                const auto* team = world.find_squadron_state(30);
+                expect(lone_fighter && lone_fighter->position.z == Fixed{} && std::llabs(lone_fighter->position.x.raw() - units(-1000).raw()) <= units(10).raw()
+                        && std::llabs(lone_fighter->position.y.raw()) <= units(10).raw() && team != nullptr && team->anchor == at(-1000, 0),
+                    "teleport hold: a lone fighter lands on the point and holds it");
+            }
+        }
+        for (const eawr::sim::EntityId unit : {10U, 11U, 12U, 13U})
+            expect(near(unit, -3000, -500), "teleport hold: an idle squadron stays where it was teleported");
+        for (const eawr::sim::EntityId unit : {20U, 21U, 22U, 23U})
+            expect(near(unit, -3000, 500), "teleport hold: a moving squadron drops its move and stays where it was teleported");
+        if (reference.empty()) {
+            reference = hashes;
+            auto replay = tactical::TacticalSession::from_replay(world.record(), {}, health, movement);
+            expect(static_cast<bool>(replay), "teleport hold: the recording parses");
+            if (replay) {
+                while (replay.value().completed_tick() < world.completed_tick())
+                    if (!replay.value().step(executor)) { expect(false, "teleport hold: the replay steps"); return; }
+                expect(replay.value().state_sha256() == world.state_sha256(), "teleport hold: the replay reaches the same hash");
+            }
+        } else expect(reference == hashes, "teleport hold: hashes agree at 1/2/4/8 workers");
     }
 }
 
@@ -4178,7 +4459,8 @@ void test_spawned_hero_abilities() {
     // WPCM-02/03: a projectile with a combat modifier puts one timed modifier on each enemy it detonates near.
     // Scenario 0: long modifier; 1: zero blast damage (the query gates on the radius only); 2: short modifier
     // that expires and is applied again; its re-application spacing shows the old expiry was not refreshed.
-    for (const unsigned scenario : {0U, 1U, 2U}) {
+    // 3: both enemies are script-invulnerable. The shots cost them no hull, but they still receive the modifier.
+    for (const unsigned scenario : {0U, 1U, 2U, 3U}) {
         std::vector<std::string> reference;
         const std::uint32_t modifier_frames = scenario == 2 ? 20 : 10000;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -4220,6 +4502,20 @@ void test_spawned_hero_abilities() {
             if (!created) continue;
             auto world = std::move(created).value();
             const eawr::platform::ThreadWorkerAdapter executor(workers);
+            if (scenario == 3) {
+                expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, tactical::ScriptInvulnerablePayload{true})))
+                    && static_cast<bool>(world.submit(command(0, 1, 1, 3, tactical::ScriptInvulnerablePayload{true}))),
+                    "TL-03: both enemies are made invulnerable");
+            }
+            const auto hull_loss = [&] {
+                math::Fixed lost{};
+                for (const auto id : {1U, 3U}) {
+                    const auto* before = health.find(id == 1 ? plain_type : corvette_type);
+                    const auto now = world.durability_state(id);
+                    if (before && now) lost = math::Fixed::from_raw(lost.raw() + before->max_hull.raw() - now->hull.raw());
+                }
+                return lost;
+            };
             std::vector<std::string> hashes;
             std::vector<eawr::sim::EntityId> targets;
             std::vector<std::pair<eawr::sim::EntityId, unsigned>> applied;
@@ -4321,6 +4617,12 @@ void test_spawned_hero_abilities() {
             expect(!targets.empty() && std::all_of(targets.begin(), targets.end(), [](const auto id) { return id == 1 || id == 3; }),
                 "WPCM-02: only enemy objects receive the modifier");
             if (scenario == 1) expect(!targets.empty(), "WPCM-02: zero blast damage still applies the modifier");
+            // Project reading: WPCM-02 names no exemption for an invulnerable recipient, so there is none here.
+            if (scenario == 0) expect(hull_loss().raw() > 0, "the modifier fixture's shots damage an ordinary enemy");
+            if (scenario == 3) {
+                expect(hull_loss().raw() == 0, "TL-03: the shots cost invulnerable enemies no hull");
+                expect(!targets.empty(), "WPCM-02: an invulnerable enemy still receives the modifier");
+            }
             if (scenario == 2) {
                 // Expiry: the modifier is applied again only after the old one ran out; while it was live a second
                 // detonation did not refresh it (WPCM-03: old value and expiry stay).

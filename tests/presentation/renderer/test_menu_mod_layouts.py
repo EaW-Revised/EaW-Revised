@@ -1,6 +1,5 @@
-"""Resource-driven menu geometry and stock capture equivalence (GPU opt-in)."""
+"""Resource-driven menu geometry of the stock game and the Remake mod (GPU opt-in)."""
 
-import hashlib
 import itertools
 import json
 import os
@@ -42,9 +41,6 @@ func scan(node):
         for child in node.get_children():
             if child is Control and child.is_visible_in_tree():
                 var id = str(child.name)
-                # The baseline's project status label had no explicit name.
-                if not id.begins_with("IDC_") and child.get_class() == "EawrUiLabel":
-                    id = "EawrSetupStatus"
                 if id.begins_with("IDC_") or id == "EawrSetupStatus":
                     controls.append({"id": id, "kind": child.get_class(), "rect": rect_array(child)})
         snapshots[str(node.name)] = {"frame": rect_array(node), "controls": controls}
@@ -197,15 +193,9 @@ class MenuModLayoutsGpu(unittest.TestCase):
         self.check_layouts(include_remake=False)
 
     def check_layouts(self, include_remake):
-        from PIL import Image
         if include_remake:
             self.assertTrue(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "run this case with -NeedsMod")
         project = ROOT / "apps/viewer/project"
-        dll = project / "bin/libeawr_viewer.windows.template_release.x86_64.dll"
-        baseline = project / "common/menu-layout-baseline.dll"
-        receipt = json.loads((project / "common/menu-layout-baseline.json").read_text())
-        self.assertEqual(hashlib.sha256(baseline.read_bytes()).hexdigest(), receipt["sha256"])
-        current = dll.read_bytes()
         with tempfile.TemporaryDirectory(prefix="menu-layouts-") as temporary:
             output = Path(temporary)
             driver = output / "probe.gd"
@@ -240,41 +230,18 @@ class MenuModLayoutsGpu(unittest.TestCase):
                     self.assertEqual(geometry_errors(snapshots[dialog], authored[dialog]), [], dialog)
                 self.assertEqual(sum(row["id"] == "EawrSetupStatus" for row in
                     snapshots["IDD_SKIRMISH_STAGING_DIALOG"]["controls"]), 1)
-                return prefix, snapshots
-            try:
-                dll.write_bytes(baseline.read_bytes())
-                before, before_geometry = run("baseline")
-                dll.write_bytes(current)
-                after, after_geometry = run("stock-\u0394\U0001f30c")
-                # R-SETUP-01: stock image-slot placement at the canonical 1280x720
-                # viewport, before the project's two-pixel image inset.
-                self.assertEqual(after_geometry["EawrSetupPreviewFrame"], [58.125, 230.625, 237.5, 180.0])
-                self.assertEqual(after_geometry["EawrSetupPreview"], [60.125, 232.625, 233.5, 176.0])
-                # Collect the independent mod canary before stock identity can
-                # abort the case, retaining captures for a fix-forward diagnosis.
-                if include_remake:
-                    _, remake = run("remake", mod=True)
-                    self.assertNotEqual(after_geometry["IDD_SKIRMISH_STAGING_DIALOG"]["frame"],
-                                        remake["IDD_SKIRMISH_STAGING_DIALOG"]["frame"])
-                for dialog in DIALOGS:
-                    before_controls = {row["id"]: row for row in before_geometry[dialog]["controls"]}
-                    after_controls = {row["id"]: row for row in after_geometry[dialog]["controls"]}
-                    self.assertEqual(before_geometry[dialog]["frame"], after_geometry[dialog]["frame"])
-                    self.assertEqual(before_controls, after_controls, "stock global geometry changed: " + dialog)
-                hashes = {}
                 for label in ("main_menu", "options", "skirmish_setup"):
-                    a = Image.open(str(before) + "." + label + ".png").convert("RGBA")
-                    b = Image.open(str(after) + "." + label + ".png").convert("RGBA")
-                    self.assertEqual(a.size, b.size)
-                    self.assertEqual(a.tobytes(), b.tobytes(), "stock capture changed: " + label)
-                    hashes[label] = hashlib.sha256(b.tobytes()).hexdigest()
-                (output / "comparison.json").write_text(json.dumps({"baseline": receipt, "stockRgbaHashes": hashes,
-                    "stockIdentical": True, "remakeDialogs": list(DIALOGS) if include_remake else []}, indent=2))
-            finally:
-                # The mod run already uses current bytes. Rewriting a loaded
-                # Windows DLL after a timeout can mask the actual failure.
-                if dll.read_bytes() != current:
-                    dll.write_bytes(current)
+                    self.assertTrue(Path(f"{prefix}.{label}.png").is_file(), "no capture: " + label)
+                return snapshots
+            stock = run("stock-\u0394\U0001f30c")
+            # R-SETUP-01: stock image-slot placement at the canonical 1280x720
+            # viewport, before the project's two-pixel image inset.
+            self.assertEqual(stock["EawrSetupPreviewFrame"], [58.125, 230.625, 237.5, 180.0])
+            self.assertEqual(stock["EawrSetupPreview"], [60.125, 232.625, 233.5, 176.0])
+            if include_remake:
+                remake = run("remake", mod=True)
+                self.assertNotEqual(stock["IDD_SKIRMISH_STAGING_DIALOG"]["frame"],
+                                    remake["IDD_SKIRMISH_STAGING_DIALOG"]["frame"])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <string>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include "ability_fixture.hpp"
 #include "../../src/campaign/galactic_ai_runtime.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/planet_economy.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/ability_host.hpp"
@@ -93,6 +95,16 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
         const auto settled = take(cp::save_game_checkpoint(game, identities)); auto restored = take(cp::load_game_checkpoint(settled, identities, {}, pool));
         expect(take(cp::save_game_checkpoint(restored.session, identities)) == settled, "settled theft does not repeat payment, unlock or scheduling on load");
         hashes.push_back(restored.session.state_sha256());
+    }
+    // LSA-28: the longest absence the loader keeps schedules a return on every outcome, also the one that doubles it.
+    for (const auto seed : {3U, 2U}) {
+        auto config = setup(false); config.seed = seed;
+        auto& ability = *config.ability_host->profiles[0].theft;
+        ability.absence_min = ability.absence_max = std::vector<Fixed>(5, eawr::campaign::slicer_longest_absence);
+        auto game = take(eawr::campaign::GameSession::create(config)); const auto prepared = prepare(game, config, pool, hashes);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto frames = static_cast<std::uint64_t>(eawr::campaign::slicer_longest_absence.trunc_to_integer()) * 30U * (seed == 3 ? 2U : 1U);
+        expect(game.return_state().heroes.size() == 1 && game.return_state().heroes[0].deadline == frames + 1, "a very long absence is scheduled as it is");
     }
     for (const auto& [seed, branch] : {std::pair{3U, 1U}, std::pair{2U, 2U}, std::pair{1U, 3U}}) {
         auto config = setup(false); config.seed = seed;
@@ -237,9 +249,11 @@ void observer_and_idle() {
     order(foreign, 2, gc::ExecutePreparedAbility{choice}); (void)take(foreign.step(pool));
     expect(foreign.galaxy().snapshot()->ability_results().empty(), "foreign observer receives no theft entitlement or receipt");
 }
-void parent_loss(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+// WGM-80: with `team` the hero belongs to a company (the original type of its live container), and that company returns.
+void parent_loss(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes, const bool team) {
     auto config = setup(); const auto parent = buyer(config); const auto target = config.planets[0].id;
     constexpr eawr::sim::EntityId hero = 50000, companion = 50001;
+    constexpr gc::TypeId company = 4000;
     config.fleets[1].members[0].type = 2000;
     config.census->objects[1].original_type = config.census->objects[1].current_type = 2000;
     config.census->objects.push_back(ability_fixture::census_actor(hero, 1000, 2, target, parent));
@@ -250,6 +264,11 @@ void parent_loss(const eawr::sim::PartitionExecutor& pool, std::vector<std::stri
     auto& movement = ability_fixture::add_movement(config);
     movement.types[1].transport = true; // the transport type that carries the hero and companion
     movement.contents = {{parent, {{hero, 1000}, {companion, 3000}}}};
+    if (team) {
+        config.census->objects[1].original_type = company;
+        config.census->types.push_back({company, f(1), 0, {1000, 2000, 3000}, true, 2000});
+        config.fleet_control->types.push_back({company, false, true, false}); config.control->types.push_back({company, 0, false, false});
+    }
     config.ability_host->profiles[0].ground_activated = {gc::AbilityKind::technology_theft};
     auto game = take(eawr::campaign::GameSession::create(config));
     order(game, 1, gc::DeployGroundAbility{parent, target}); hashes.push_back(take(game.step(pool)).state_hash.get());
@@ -260,6 +279,8 @@ void parent_loss(const eawr::sim::PartitionExecutor& pool, std::vector<std::stri
         "shared theft removal destroys the immediate transport and real carried identities");
     expect(game.return_state().heroes.size() == 1 && game.return_state().heroes[0].defeated == hero,
         "parent-check bypass schedules the selected hero without granting companion respawns");
+    expect(game.return_state().heroes.size() == 1 && game.return_state().heroes[0].type == (team ? company : gc::TypeId{1000}),
+        team ? "a hero stolen from a company returns as the authored company" : "a hero without a company returns as its own type");
     const auto identities = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, identities));
     auto fresh = take(cp::load_game_checkpoint(saved, identities, {}, pool));
     expect(take(cp::save_game_checkpoint(fresh.session, identities)) == saved, "parent-loss cleanup reconstructs in canonical saved owners");
@@ -429,7 +450,31 @@ void ai_landing_theft(const eawr::sim::PartitionExecutor& pool, std::vector<std:
         config.player_economy->players[1].credits = f(1);
         auto game = run(config);
         expect(game.galaxy().ability_state()->results.empty() && game.galaxy().ability_state()->preparations.empty(),
-            "AI with no affordable choice leaves the bearer in place");
+            "AI with no affordable choice deploys nothing");
+        const auto records = game.galaxy().snapshot()->actor_records();
+        expect(std::any_of(records.begin(), records.end(), [](const auto& row) { return row.id == 50000; })
+            && game.return_state().heroes.empty() && game.galaxy().snapshot()->player_economy()->players[1].credits == f(1),
+            "AI with no affordable choice leaves the bearer in place, unpaid and with no return scheduled");
+    }
+    for (const bool ai : {true, false}) { // WGCH-54/101: a technology of another faction is no offer for this slicer
+        auto config = landing_config(ai, false, true);
+        config.production->technology_types[0].affiliated_players = {1};
+        auto game = run(config);
+        const auto* snapshot = game.galaxy().snapshot().get();
+        const auto records = snapshot->actor_records();
+        expect(game.galaxy().ability_state()->results.empty() && game.galaxy().ability_state()->preparations.empty(),
+            "a slicer whose faction owns no stealable technology gets no menu and no result");
+        expect(snapshot->player_economy()->players[1].current_tech == 2 && snapshot->player_economy()->players[1].credits == f(1000)
+            && snapshot->production()->players[1].unlocked.empty(), "the refused slicer pays, unlocks and advances nothing");
+        expect(std::any_of(records.begin(), records.end(), [](const auto& row) { return row.id == 50000; })
+            && game.return_state().heroes.empty(), "the refused slicer stays with no return scheduled");
+    }
+    {   // the same gate behind a direct request, which does not pass the landing's own check
+        auto config = setup(); config.production->technology_types[0].affiliated_players = {1};
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::technology_theft});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(game.galaxy().ability_state()->preparations.empty(), "a direct request for another faction's technology opens no menu");
     }
     {   // an unlisted slicer is a hand-built profile only (WGCH-187: the live setup always lists theft)
         auto config = landing_config(true, false, true);
@@ -547,19 +592,21 @@ void spy_cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string
         take(game.set_ability_lifecycle(actor, true, false, gc::AbilityKind::system_spy));
         const auto ids = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, ids));
         auto loaded = take(cp::load_game_checkpoint(saved, ids, {}, pool)); game = std::move(loaded.session);
-        unsigned land_notices{};
+        unsigned land_notices{}, deploy_notices{};
         game.set_story_notice_handler([&](const eawr::campaign::GameStoryNotice& notice) {
-            if (const auto* travel = std::get_if<gc::story::TravelNotice>(&notice.payload); travel && travel->kind == gc::story::Travel::land) {
-                expect(notice.player == gc::PlayerId{2} && notice.observer_planet == planet && travel->hero == "synthetic probe",
-                    "spy land notice uses current owner and authored source");
-                ++land_notices;
+            if (const auto* travel = std::get_if<gc::story::TravelNotice>(&notice.payload)) {
+                const bool land = travel->kind == gc::story::Travel::land;
+                expect(!notice.player && notice.observer_planet == planet && travel->fleet.absent && travel->fleet.types.empty()
+                    && travel->hero == (land ? std::optional<std::string>{} : std::optional<std::string>{"synthetic probe"}),
+                    "a spy's landing names no player and no fleet, and its deployment names the authored source");
+                ++(land ? land_notices : deploy_notices);
             }
             return eawr::core::Result<void>::success();
         });
         order(game, 3, request); hashes.push_back(take(game.step(pool)).state_hash.get());
         const auto* state = game.galaxy().ability_state();
         expect(state->results.size() == 1 && state->results[0].kind == gc::AbilityKind::system_spy
-            && state->results[0].outcome == gc::AbilityOutcome::purchased && land_notices == 1, "spy invocation settles after successful insertion and story notice");
+            && state->results[0].outcome == gc::AbilityOutcome::purchased && land_notices == 1 && deploy_notices == 1, "spy invocation settles after successful insertion and story notice");
         const auto observer = game.galaxy().snapshot()->observer();
         const auto row = std::find_if(observer->records.begin(), observer->records.end(), [&](const auto& r) { return r.player == 2 && r.planet == planet; });
         expect(row != observer->records.end() && row->sources.size() == 1 && row->sources[0].source == actor
@@ -607,6 +654,19 @@ void spy_cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string
     }
 }
 // WGUI-19/101: a unit with an automatic spy informs its current owner at its planet without any activation.
+// WGCH-108 / WGCH-134: a spy's landing reaches every player's plots, also for a bearer that is no hero type.
+void spy_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool hero : {true, false}) {
+        auto config = spy_setup(); config.ability_host->profiles[0].spy->hero = hero;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        take(ability_fixture::install_landing_story(game, config, config.planets[0].id, "Synthetic Probe"));
+        order(game, 1, gc::DeployGroundAbility{buyer(config), config.planets[0].id});
+        const auto stepped = take(game.step(pool)); hashes.push_back(stepped.state_hash.get());
+        std::vector<std::string> fired;
+        for (const auto& row : stepped.story_triggers) fired.push_back(row.event);
+        expect(ability_fixture::heard_landing(fired), "every player's plots hear a spy land, then deploy");
+    }
+}
 void auto_spy_cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     auto config = spy_setup(false); const auto actor = buyer(config);
     const auto planet = std::find_if(config.census->objects.begin(), config.census->objects.end(), [&](const auto& o) { return o.id == actor; })->planet;
@@ -821,9 +881,9 @@ void auto_spy_runtime_landing() {
 int case_galactic_ability_theft_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline); auto_spy_runtime_landing();
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline, false); parent_loss(one, baseline, true); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); spy_landing_story(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline); auto_spy_runtime_landing();
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes, false); parent_loss(pool, hashes, true); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); spy_landing_story(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
             expect(hashes == baseline, "theft effects and restore hashes equal on1/2/4/8");
         }
         observer_and_idle();

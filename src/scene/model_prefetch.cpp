@@ -80,7 +80,10 @@ void ModelPrefetch::offer(const std::string_view logical_path) {
         std::lock_guard lock(mutex_);
         if (stopping_) return;
         const auto [found, inserted] = entries_.try_emplace(key);
-        if (!inserted) return;
+        if (!inserted) {
+            if (!options_.reoffer_taken || found->second.state != State::taken || found->second.busy) return;
+            found->second.state = State::queued;
+        }
         found->second.path = std::string(logical_path);
         found->second.cost = record.value().size * 22 / 10;
         queue_.push_back(key);
@@ -175,6 +178,7 @@ void ModelPrefetch::reader() {
             queue_.pop_front();
             auto& entry = entries_[key];
             entry.state = State::decoding;
+            entry.busy = true;
             cost = entry.cost;
             charged_ += cost;
             ++decoding_;
@@ -183,10 +187,18 @@ void ModelPrefetch::reader() {
             path = entry.path;
         }
         std::shared_ptr<const assets::Model> model;
+        // #8465: the loader may have asked for this path (or passed it) since the claim above, and its small budget may have
+        // evicted the model again: decoding it now would only repeat that work.
+        bool overtaken = false;
+        const auto wanted = [&] {
+            std::lock_guard lock(mutex_);
+            overtaken = entries_[key].state == State::taken;
+            return !overtaken;
+        };
         try {
             if (options_.decode_hook) options_.decode_hook(path);
             VfsAssetCache cache(*filesystem_, options_.store); // one wrapper per call: its memo maps are not thread-safe
-            auto result = cache.shared_model_ahead(path);
+            auto result = cache.shared_model_ahead(path, wanted);
             if (result) model = std::move(result).value();
         } catch (const std::exception&) {
             model.reset(); // the loader will meet the same failure on its own request and report it
@@ -198,7 +210,8 @@ void ModelPrefetch::reader() {
             std::lock_guard lock(mutex_);
             auto& entry = entries_[key];
             --decoding_;
-            ++stats_.decoded;
+            entry.busy = false;
+            if (!overtaken) ++stats_.decoded;
             if (entry.state == State::taken || stopping_ || !model) {
                 // Already asked for (the loader pins it), shutting down, or nothing to hold.
                 charged_ -= std::min(charged_, cost);

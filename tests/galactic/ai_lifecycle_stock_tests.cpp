@@ -612,6 +612,64 @@ void startup_window_state() {
             && must(both_loaded.manager->capture()).components == both.components, "retirement and startup window tails restore together");
     }
 }
+// WGS-P10: a player whose faction a human holds is served nothing while its siblings go on; the state is saved, writes no tail once
+// the AI plays again, and is refused when malformed.
+void stood_down_state() {
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        auto setup = fixture(); auto next = setup.players.front(); next.player = 3; setup.players.push_back(next);
+        Rig owner(setup); owner.step(0, 0);
+        const auto legacy = must(owner.manager->capture()); const auto legacy_hash = must(owner.manager->state_hash());
+        expect(owner.manager->player_served(2) && !owner.manager->player_stood_down(2) && !owner.manager->set_stood_down(99, true),
+            "the AI plays its factions and an unknown player is refused");
+        {
+            auto phase = must(owner.manager->begin_phase());
+            expect(!owner.manager->set_stood_down(2, true), "a stand-down is forbidden inside a speculative phase");
+            must(phase->commit());
+        }
+        must(owner.manager->set_stood_down(2, true)); must(owner.manager->set_stood_down(2, true));
+        const auto held = must(owner.manager->capture()); const auto held_hash = must(owner.manager->state_hash());
+        expect(owner.manager->player_stood_down(2) && !owner.manager->player_served(2) && !owner.manager->provider_retired(2)
+            && held.components != legacy.components && held_hash != legacy_hash
+            && must(owner.manager->record_sync_hash()) == must(owner.manager->record_sync_hash(true)), "a stand-down is saved and hashed state, not a retirement");
+        Rig loaded(setup); must(loaded.manager->restore(must(a::decode_native_state(must(a::encode_native_state(held))))));
+        expect(loaded.manager->player_stood_down(2) && must(loaded.manager->capture()).components == held.components
+            && must(loaded.manager->state_hash()) == held_hash, "a save made while a human holds the faction restores it exactly");
+        for (auto* rig : {&owner, &loaded}) {
+            rig->services->calls.clear();
+            for (std::uint64_t tick = 3; tick <= 12; ++tick) rig->step(tick, tick);
+            expect(!rig->services->calls.empty() && std::all_of(rig->services->calls.begin(), rig->services->calls.end(),
+                [](const auto& input) { return input.player == 3; }) && !rig->manager->service_due(2, a::Service::execution, 1000),
+                "the stood-down player is served nothing, the other AI goes on");
+            must(rig->manager->set_stood_down(2, false)); rig->services->calls.clear();
+            for (std::uint64_t tick = 13; tick <= 24; ++tick) rig->step(tick, tick);
+            expect(rig->manager->player_served(2) && std::any_of(rig->services->calls.begin(), rig->services->calls.end(),
+                [](const auto& input) { return input.player == 2; }), "the AI plays the faction again when no human holds it");
+        }
+        expect(owner.manager->lifecycle() == loaded.manager->lifecycle() && owner.manager->lifecycle().stood_down.empty(), "live and restored owners agree");
+        const auto digest = held_hash + must(owner.manager->state_hash());
+        if (reference.empty()) reference = digest; else expect(digest == reference, "stand-down state equals on 1/2/4/8 workers");
+        const auto malformed = [&](std::uint64_t count, std::initializer_list<std::uint64_t> rows, bool trailing = false) {
+            auto state = legacy; auto& bytes = state.components.begin()->second;
+            const auto word = [&](std::uint64_t value) { for (unsigned i = 0; i < 8; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8U * i))); };
+            constexpr std::string_view tag = "player-stood-down-v1";
+            word(tag.size()); bytes.insert(bytes.end(), tag.begin(), tag.end()); word(count);
+            for (const auto player : rows) word(player);
+            if (trailing) bytes.push_back(0);
+            Rig refused(setup);
+            expect(!refused.manager->restore(state), "malformed stand-down tail is a normal load refusal");
+        };
+        malformed(0, {}); malformed(3, {2, 3, 4}); malformed(1, {99}); malformed(2, {2, 2}); malformed(2, {3, 2}); malformed(1, {}); malformed(1, {2}, true);
+        // After the retirement and startup window tails.
+        Rig all(setup); must(all.manager->restore(legacy));
+        must(all.manager->retire_provider(3, a::NativeProviderFault::result)); all.manager->open_startup_window(2); must(all.manager->set_stood_down(2, true));
+        const auto three = must(all.manager->capture());
+        Rig all_loaded(setup); must(all_loaded.manager->restore(three));
+        expect(all_loaded.manager->provider_retired(3) && all_loaded.manager->startup_window_open(2) && all_loaded.manager->player_stood_down(2)
+            && must(all_loaded.manager->capture()).components == three.components, "the three lifecycle tails restore together");
+    }
+}
 void configured_cadence() {
     auto setup = fixture();
     setup.service_periods = {300, 3, 10, 10, 300, 5};
@@ -702,6 +760,55 @@ void templates() {
     expect(state.players.front().policy.equations.at("OFFENSIVE").value == "WeightB", "reversal restores survivor equation");
     expect(state.players.front().policy.allowances.at("OFFENSIVE").value == *ai::parse_real("0.5") && state.players.front().policy.allowances.at("OFFENSIVE").priority == 4, "allowance value AND priority survive untrigger");
     expect(earlier_policy->equations.at("OFFENSIVE").value == "WeightA", "template input remains an immutable snapshot");
+}
+// WGA-496: the players initialize one after another inside their own first service. A template whose trigger only holds because
+// the asked AI had no perception value yet starts active, and once the real value arrives it leaves and clears the equations.
+void pending_ai_start() {
+    struct Asking final : Services {
+        std::weak_ptr<a::Manager> manager;
+        std::vector<std::pair<a::gc::PlayerId, std::size_t>> seen; // while each player initializes: itself, how many still wait
+        std::size_t cleared{};
+        core::Result<void> initialize(a::gc::PlayerId player) override {
+            const auto owner = manager.lock();
+            expect(owner->ai_pending(player), "a player still waits while its own AI initializes");
+            expect(owner->ai_pending(3), "the last player waits through every earlier initialization");
+            expect(player == 2 || !owner->ai_pending(2), "an earlier player answers once its own AI is initialized");
+            seen.emplace_back(player, owner->ai_pending_count());
+            return core::Result<void>::success();
+        }
+        core::Result<void> clear_equations(a::gc::PlayerId) override { ++cleared; return core::Result<void>::success(); }
+    };
+    // The trigger counts the last player's planets through an evaluator: 0 while that AI waits, the count (here: enough) after.
+    struct Counting final : a::Queries {
+        std::weak_ptr<a::Manager> manager;
+        a::WorldInput world;
+        std::shared_ptr<const a::WorldInput> copy_world() const override { return std::make_shared<const a::WorldInput>(world); }
+        core::Result<a::Number> equation(std::string_view name, const a::QueryContext&) const override {
+            const bool waiting = manager.lock()->ai_pending(3);
+            return core::Result<a::Number>::success(a::Number((name == "TriggerA" && waiting) || (name == "LeaveA" && !waiting) ? 1 : 0));
+        }
+        std::optional<a::gc::PlanetId> containing_planet(sim::EntityId) const override { return {}; }
+    };
+    auto setup = fixture(); auto last = setup.players.front(); last.player = 3; setup.players.push_back(last);
+    const auto services = std::make_shared<Asking>(); const auto queries = std::make_shared<Counting>();
+    const auto manager = must(a::Manager::create(setup, {queries, {}, {}, services, {}, {}, {}}));
+    services->manager = manager; queries->manager = manager;
+    auto scripts = scheduler();
+    expect(manager->ai_pending(2) && manager->ai_pending(3) && !manager->ai_pending(9) && manager->ai_pending_count() == 2,
+        "every AI waits before its first service; a player without one never does");
+    must(manager->service({0, 0}, {}, scripts));
+    expect(services->seen == std::vector<std::pair<a::gc::PlayerId, std::size_t>>{{2, 2}, {3, 1}}, "the players initialize one after another");
+    expect(!manager->ai_pending(2) && !manager->ai_pending(3) && manager->ai_pending_count() == 0, "no AI waits after its first service");
+    for (std::uint64_t frame = 1; frame <= 8; ++frame) { queries->world.clocks = {frame, frame}; must(manager->service({frame, frame}, {}, scripts)); }
+    const auto state = manager->lifecycle();
+    expect(services->cleared == 2 && state.players.front().activation_order == std::vector<std::size_t>{0}
+        && state.players.back().activation_order == std::vector<std::size_t>{0},
+        "each start-up template leaves when the count arrives and clears its player's equations once");
+    // A restored game that already started has nothing waiting; a retired provider never answers later, so it does not wait.
+    Rig restored(setup); must(restored.manager->restore_lifecycle(state));
+    expect(restored.manager->ai_pending_count() == 0, "a restored started game has no waiting AI");
+    Rig retired(setup); must(retired.manager->retire_provider(3, a::NativeProviderFault::result));
+    expect(!retired.manager->ai_pending(3) && retired.manager->ai_pending(2) && retired.manager->ai_pending_count() == 1, "a retired provider does not wait");
 }
 void restore() {
     Rig original; original.step(0, 0); original.step(1, 1);
@@ -1103,7 +1210,7 @@ void player_type_replacement() {
     }
 }
 int main(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); mounted_template_files(); rejected_template(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); configured_cadence(); templates(); template_failure_consumers(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); mounted_template_files(); rejected_template(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); stood_down_state(); configured_cadence(); templates(); template_failure_consumers(); pending_ai_start(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
     catch (const std::exception& error) { ++failures; std::cerr << error.what() << '\n'; }
     return failures ? 1 : 0;
 }

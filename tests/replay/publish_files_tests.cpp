@@ -1,5 +1,6 @@
 #include "../support/temp_dir.hpp"
 #include "../support/check.hpp"
+#include "../support/fsync_probe.hpp"
 #include "eawr/platform/publish_files.hpp"
 
 #include <filesystem>
@@ -137,6 +138,43 @@ void test_unicode_publication(const fs::path& base) {
     expect(contents == "first", "failed Unicode overwrite preserves the previous file");
 }
 
+// A save asks for its contents on the disk before they replace the previous file.
+void test_flushed_publication(const fs::path& base) {
+    const auto root = fresh(base, "flushed");
+    const auto target = root / "first.csv";
+    std::vector<std::string> steps;
+    std::string staged;
+    std::size_t flushed_before_publish = 0;
+    eawr::testing::fsynced.clear();
+    auto report = publish_path_files({{"save", target, "flushed", true}}, [&](std::string_view step, const std::string& path) {
+        steps.emplace_back(step);
+        if (step == "flush") staged = fs::canonical(path).generic_string();
+        if (step == "publish") flushed_before_publish = eawr::testing::fsynced.size();
+        return std::error_code{};
+    });
+    if (eawr::testing::fsync_probe) {
+        expect(flushed_before_publish == 1 && eawr::testing::fsynced
+                == std::vector<std::string>{staged, fs::canonical(root).generic_string()},
+            "the staged file goes to the disk before it replaces the target, and the folder after");
+    }
+    expect(!report.failure && report.leftovers.empty(), "a flushed publication reports nothing");
+    expect(tree(root).at("first.csv") == "flushed", "a flushed publication puts the new file in place");
+    expect(steps.size() >= 5
+            && std::vector<std::string>(steps.begin(), steps.begin() + 5)
+                == std::vector<std::string>{"stage", "write", "flush", "backup", "publish"},
+        "the flush comes after the write and before the previous file is replaced");
+
+    const auto before = tree(root);
+    report = publish_path_files({{"save", target, "lost", true}}, fail_on({{"flush", "first.csv"}}));
+    expect(report.failure && report.failure->message.find("could not flush") != std::string::npos,
+        "a failed flush is reported");
+    expect(report.leftovers.empty() && tree(root) == before, "a failed flush keeps the previous file and cleans up");
+
+    eawr::testing::fsynced.clear();
+    report = publish_path_files({{"report", target, "plain"}}, fail_on({{"flush", "first.csv"}}));
+    expect(!report.failure && eawr::testing::fsynced.empty(), "a publication that did not ask for it is not flushed");
+}
+
 void test_native_narrow_publication(const fs::path& base) {
     const auto root = fresh(base, "native-narrow");
     const auto target = root / "ansi-output.csv";
@@ -198,6 +236,7 @@ int main() {
     test_success(base);
     test_unicode_publication(base);
     test_native_narrow_publication(base);
+    test_flushed_publication(base);
     test_failed_steps_keep_targets(base);
     test_cleanup_failures_are_reported(base);
     eawr::testing::remove_temp_directory(base);

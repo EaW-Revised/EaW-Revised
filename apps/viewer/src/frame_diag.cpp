@@ -153,7 +153,7 @@ void FrameDiag::on_matched(const pd::FrameSample& sample) {
         summary_.render_cpu_ms_sum += sample.render_cpu_ms;
         summary_.render_cpu_ms_max = std::max<double>(summary_.render_cpu_ms_max, sample.render_cpu_ms);
     }
-    if (!csv_path_.empty() && history_.size() < history_cap) history_.push_back(sample);
+    if (!csv_path_.empty()) history_.push(sample);
     if (feed_) push_feed_frame(sample);
     push_hub_frame(sample);
 }
@@ -249,7 +249,7 @@ void FrameDiag::drain_rings() {
         have_previous_gpu_ = true;
         summary_.render_gpu_ms_sum += sample.gpu_ms;
         summary_.render_gpu_ms_max = std::max<double>(summary_.render_gpu_ms_max, sample.gpu_ms);
-        if (!csv_path_.empty() && raw_.size() < history_cap) raw_.push_back(sample);
+        if (!csv_path_.empty()) raw_.push(sample);
         matcher_.add_render(sample, sink);
     }
     // Frame side markers (pipeline compiles) go to the hub, which keeps them for the hitch rows and the recorder.
@@ -332,23 +332,31 @@ void FrameDiag::write_files() {
     if (frames) {
         frames << "frame,frame_ms,viewer_main_ms,outside_ms,lock_wait_ms,flags,render_cpu_ms,render_gpu_ms,render_setup_ms,have_cpu,have_gpu\n";
         frames << std::fixed << std::setprecision(4);
-        for (const pd::FrameSample& s : history_)
+        history_.for_each([&frames](const pd::FrameSample& s) {
             frames << s.main.frame << ',' << s.main.frame_ms << ',' << s.main.viewer_main_ms << ',' << s.main.outside_ms << ','
                    << s.main.lock_wait_ms << ',' << s.main.flags << ',' << s.render_cpu_ms << ',' << s.render_gpu_ms << ','
                    << s.render_setup_ms << ',' << (s.have_cpu ? 1 : 0) << ',' << (s.have_gpu ? 1 : 0) << '\n';
+        });
     }
     std::ofstream raw(ViewerPath(csv_path_ + ".render.csv").native(), std::ios::binary | std::ios::trunc);
     if (raw) {
         raw << "tag,cpu_ms,gpu_ms,setup_ms\n" << std::fixed << std::setprecision(4);
-        for (const pd::RenderSample& s : raw_) raw << s.tag << ',' << s.cpu_ms << ',' << s.gpu_ms << ',' << s.setup_ms << '\n';
+        raw_.for_each([&raw](const pd::RenderSample& s) {
+            raw << s.tag << ',' << s.cpu_ms << ',' << s.gpu_ms << ',' << s.setup_ms << '\n';
+        });
     }
     if (calibrate_) {
         std::ofstream old(ViewerPath(csv_path_ + ".old.csv").native(), std::ios::binary | std::ios::trunc);
         old << "frame,old_cpu_ms,old_gpu_ms\n" << std::fixed << std::setprecision(4);
         for (const Old& s : old_) old << s.frame << ',' << s.cpu << ',' << s.gpu << '\n';
     }
-    UtilityFunctions::print(String("EAWR frame diag csv: ") + String::num_int64(static_cast<int64_t>(history_.size())) + " frames, "
-        + String::num_int64(static_cast<int64_t>(raw_.size())) + " render samples -> " + String::utf8(csv_path_.c_str())
+    const auto count = [](const std::size_t kept, const char* const what, const std::uint64_t dropped) {
+        String text = String::num_int64(static_cast<int64_t>(kept)) + what;
+        if (dropped > 0) text += String(" (dropped ") + String::num_int64(static_cast<int64_t>(dropped)) + " earlier)";
+        return text;
+    };
+    UtilityFunctions::print(String("EAWR frame diag csv: ") + count(history_.size(), " frames", history_.dropped()) + ", "
+        + count(raw_.size(), " render samples", raw_.dropped()) + " -> " + String::utf8(csv_path_.c_str())
         + (frames ? "" : " (the file could not be opened)"));
 }
 

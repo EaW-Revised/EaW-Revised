@@ -32,14 +32,21 @@ from starting until its result is drained. It holds no live owner or transport.
 
 ## Fresh base on a rejoin request
 
-A returner whose seat departed while the match plays on (the usual rejoin) is served a base taken when it asks, so a rejoin works at
-any point of a campaign, not only shortly after a save, and the part of the game the returner has to replay stays short.
+Every returner is served a base taken when it asks, so a return works at any point of a campaign, not only shortly after a save, the
+part of the game the returner has to replay stays short, and it does not matter which base each survivor kept before.
 
-1. The source accepts the request (seat binding, lineage, anchor as below; an expired history is not a refusal here) and names one
-   completed tick, `T`, ahead of every survivor: its own completed tick plus the fence margin (64 + D). It sends the recovery control
-   stage `rebase` (barrier `T`, the request's anchor) to every other active survivor and keeps `T` for itself. No fresh base is taken
-   for a returner that is not departed (a stalled or diagnosed peer: the match is not advancing to `T`), in a diagnosed monitor freeze,
-   near the end of the campaign, or while another base is announced (`busy`).
+1. The source accepts the request (seat binding, lineage, epoch as below; an expired history is not a refusal here) and names one
+   completed tick `T` that no survivor has passed. It sends the recovery control stage `rebase` (barrier `T`, the request's anchor) to
+   every other active survivor and keeps `T` for itself. `T` depends on why the returner is away:
+   - its seat departed and the match plays on (the usual rejoin): the source's completed tick plus the fence margin (64 + D);
+   - the match waits for it (a stalled peer that has not departed): the first tick it has not sealed, or the tick where the
+     match stops for its next state hash if that comes first (a hash comparison between the tick it stands at and the last one it
+     sealed). Nobody can pass that tick, and every survivor reaches it, because the returner sent its input and hashes to all of them
+     and sends nothing more while it asks;
+   - a diagnosed desync froze the match: the tick it is frozen at. A base announced before the freeze is taken there too, except by the
+     diverged peer.
+
+   Near the end of the campaign the source serves the base it has. While another base is announced it refuses (`busy`).
 2. Every survivor, the source included, is held at `T` by the recovery gate and takes the base there: the agreed-save capture of the
    live game (the same bytes a save barrier gives), kept as the recovery base, with the retained suffix emptied. Nothing is written
    and no command is sent: it is a recovery control, so the command table, saves and replays are unchanged. All survivors that take
@@ -50,7 +57,13 @@ any point of a campaign, not only shortly after a save, and the part of the game
    Each recovery base records whether the running games had a history rebase pending when it was installed (an agreed save or a
    loaded save: yes; the tick-zero capture or this fresh base: no), the same on every peer that holds it. The returner's restore
    keeps the rebase its checkpoint load scheduled only in the first case, so its history equals the survivors' byte for byte.
-   A failed attempt leaves some or all survivors with a newer recovery base and nothing else; the next request announces another one.
+   A failed attempt leaves some or all survivors with a newer recovery base and nothing else; the next request, of any returner,
+   announces another one, so survivors that hold different bases never vote on them.
+   The tick and state of the base the returner kept are not compared when a fresh one is taken for it, on the source and on the
+   survivors alike: the transfer carries the whole checkpoint. A player that diverged unnoticed may have taken an earlier fresh base
+   from its own wrong state; that base does not stop its repair once the desync is diagnosed. A return whose fence was set before the
+   freeze, at a tick the frozen match never reaches, first has to run out at the fence timeout. A rejoin that is
+   still loading at the source gives way to the repair ("Rejoin entry and progress" below).
    A survivor that cannot take the base (already past `T`, no capture) tells the source, which refuses the attempt for everyone.
 4. When the source has taken the base it serves it as the base of the request below; the returner restores it and replays only the
    ticks since `T`.
@@ -58,7 +71,8 @@ any point of a campaign, not only shortly after a save, and the part of the game
 ## Admission and cutover
 
 1. The returner requests its retained agreed base. The source checks authenticated
-   saved-seat binding, lineage, epoch, anchor hash, and complete retained history. A seat
+   saved-seat binding, lineage, epoch, anchor hash, and complete retained history. (The
+   anchor hash is not compared after a fresh base, see above.) A seat
    that left by quit (the agreed departure was a deliberate leave) is refused with the
    seat-binding refusal: a deliberate leave stays final.
    A returner whose base is an older agreed base of the same campaign (the survivors
@@ -66,7 +80,36 @@ any point of a campaign, not only shortly after a save, and the part of the game
    the whole checkpoint, so the older anchor only names the lineage. A base the source
    has not seen, or another lineage, refuses as `divergent_epoch`.
 2. PR2 transfers the checkpoint while healthy survivors continue. Its restore ACK
-   is deferred until private restore and initial replay succeed.
+   is deferred until private restore and initial replay succeed. The returner's 30-second
+   progress deadline does not run while its worker rebuilds the game from the checkpoint
+   (a big mod takes longer than that); it runs again from the end of the rebuild
+   and from every tick of the initial replay. A rebuild that never finishes is ended after
+   10 minutes. The source hears the restore heartbeat meanwhile.
+   Catch-up rounds: the match plays on during the transfer and the rebuild, for
+   minutes with a big mod. Before any fence the source therefore sends what was played since
+   the returner's staged frontier (control stage `follow`, then the delta); the returner
+   replays it, reports its position to the source and stages again. Nobody is held for it. (A
+   match that already stands still, for a diagnosed desync or because the returner's seat has
+   not been given up yet, has nothing to follow: it is fenced where it stands. The source
+   reads the seat's state when the returner stages, not when it served the base.) A first gap
+   of at most 128 ticks is fenced at once. After a round the source estimates the hold from
+   the pace of that round: what is left of the gap and the margin when the match reaches the
+   fence, as the returner goes on replaying meanwhile. The fence comes when that is at most
+   5 seconds. A hold within the completeness timeout is also taken when three rounds brought
+   no smaller gap, when one grew by a quarter or so much that the next hold may be too long,
+   or when the time left for the attempt is short. Otherwise the rounds go on until the limit
+   of the whole attempt. Between the fence's announcement and its tick the rounds continue
+   (from 8 ticks on), and the returner reports its position to everybody, because everybody's
+   fence deadline runs; the final delta starts where the last of them ended.
+   An agreed save of the players who stayed replaces their recovery base; it does not end the
+   return. The source keeps the ticks between the returner's staged frontier and the save, and
+   its next delta carries them, the base (tick, state hash, SHA-256 of the bytes, the producer
+   cursors the save sealed) and the ticks after it. The returner replays to the save's tick and
+   does there what the running games did: the same capture and the same history rebase. Its
+   bytes must have the named digest, so no second checkpoint travels and everybody holds one
+   base after the return. The source sends a round for it before any fence, because the capture
+   takes seconds with a big mod; a save between the fence and its tick is in the fence's delta.
+   A save after the final log was made still ends the attempt.
 3. The source proposes a completed-tick fence. For an inactive returner this is
    64 + D ticks ahead (D: the input delay in force, which adaptive timing moves away
    from the offered one online); an already stalled or diagnosed frontier can be fenced at
@@ -99,7 +142,9 @@ any point of a campaign, not only shortly after a save, and the part of the game
    that participant with `catchup_limit`.
 
 The ordinary D5/WGS-P03/P04 departure service runs before the fence gate and before
-replacement connections are armed. Recovery adds no two-peer reconnect grace. A
+replacement connections are armed. Recovery adds no two-peer reconnect grace. In a
+match of two the host departs the guest without a split and is the only source of
+its return; the two proofs that are compared are the host's and the guest's. A
 recorded continue-alone split permanently invalidates recovery in that lineage;
 `divergent_epoch` forbids its reconciliation. Two-peer diagnosed hash divergence
 also has no authoritative recovery source. A room mesh retains its existing
@@ -189,14 +234,21 @@ and no Rejoin is offered. The seat stays free. A LAN match and a match of two ha
 
 ## Rejoin entry and progress
 
-A player whose connection was lost in a match of three or more seats keeps the match object listening (the lost connection ends
+A player whose connection was lost (in a match of two: the guest, see below) keeps the match object listening (the lost connection ends
 their play, not their seat). `GalacticLanMatch::request_rejoin()` is the entry: it re-arms the automatic attempts, waits (at most
 60 seconds) for a replacement link to any other player, and asks the lowest connected one as the source of the request above.
 Its result is the incident's: a named refusal, or none after the publication. A press while an attempt already runs answers
-`busy`; a two-player match, a recorded split or a quarantined peer refuses, and the view says why (`rejoin.unavailable`). The
+`busy`; the host of a two-player match, a recorded split or a quarantined peer refuses, and the view says why (`rejoin.unavailable`). The
 automatic start when a link reopens is unchanged. A pressed Rejoin also asks again by itself, at most eight times, when an attempt ends
-(a survivors' save that refreshed the recovery base, a source that is busy); the press's own result is the first attempt's.
-An attempt that meets a refreshed base lets go before any vote, and a source that aborts before a commit tells the other voters,
+(for example a save after the final log was made); the press's own result is the first attempt's.
+A `busy` answer of the source does not count as one of the eight, for a rejoin and for the repair of a diverged player alike: the
+player asks again every three seconds until the source is free. Every answer to a request names the player who sent it, because the
+first requests of two players carry the same number.
+When a desync is diagnosed while a source serves a departed player's rejoin, the rejoin gives way to the repair of the diverged player:
+the source ends it (`busy`) before its commit when the diverged player asks that source, when another source announces a base for the
+diverged player, or when the source is the diverged player itself. The rejoin could not be agreed any more, because the diverged player
+would have to vote on it. Its player gets in after the repair without pressing again, but its transfer and rebuild start over.
+An attempt that cannot be carried across a save lets go before any vote, and a source that aborts before a commit tells the other voters,
 so a failed attempt never takes a survivor out of the match.
 
 `GalacticLanView::rejoin` is presentation data for the Rejoin entry and its progress screen; it reaches no simulation, hash, save
@@ -206,6 +258,20 @@ and syncing (the vote and commit). After the publication the view is running aga
 its total time. The viewer shows the entry and the stages in one panel (`GalacticLanRejoin`, galactic LAN HUD); its words are
 `lan_rejoin_screen`, a pure function with its own tests.
 
+### Two players
+
+This holds for a match of two and for a larger one that is down to two. The host keeps the campaign (`docs/net-galactic-departure.md`), so only the guest has something to return to, and the host is the
+only source. A guest that asks while its seat is still active here is departed first and answered `busy`; it asks again by itself and
+gets a fresh base. The entry, the stages and the refusals are the ones above. The same panel also offers "Continue alone"
+(`rejoin.can_continue_alone`, `GalacticLanMatch::continue_alone()`): while the match is frozen, while a Rejoin waits for the host
+and during a return, until the guest has voted on it. It drops the attempt (`cancelled`), records the split and plays on; a later
+return is refused with `divergent_epoch`. A failed return leaves the host's campaign as it was and the guest with the choice.
+Online the host gets the dialog's 60 s countdown and "Keep the seat open" (legacy EAWR-11358), without Kick, and the guest sees its choices at
+once: `rejoin.host_waits` says that the host still holds the game. A link that is back within the 60 s resumes the match where it
+stopped, without a base transfer. A LAN match of two has neither. `rejoin.holder` names who keeps the campaign when the host itself left
+a larger match earlier (`net_galactic_down_to_two_online_contracts`, `..._lan_contracts`). A real run over the relay with two
+players is not done yet; the tests are in memory (`net_galactic_two_player_recovery_contracts`).
+
 Qualification: the viewer's GC acceptance mode can drop one peer's links at an agreed tick and press the same entry
 (`EAWR_GC_REJOIN_DROP_TICK`, `EAWR_GC_REJOIN_PRESS_MS`), writing `rejoin.jsonl` and, for every peer, `tickwall.csv`.
 `tools/rig/lan_rejoin_acceptance.py` checks equal hashes on every tick all peers completed and reports the longest pause the
@@ -213,7 +279,7 @@ survivors saw and the returner's total time. These hooks exist only with the acc
 
 ## Rejoin over the relay (hot join PR E)
 
-Case covered: a dropped link in a started online (relay) match. Not a crash or restart, not a two-player match.
+Case covered: a dropped link in a started online (relay) match. Not a crash or restart. A two-player match uses the same path but has no relay run yet.
 
 The replacement links of a started online room are repaired by the transport under the credentials of the match: the pair proof of
 a link names an epoch, so both ends of a pair must hold the same one, and GC arms one (1). What a drop or a Rejoin press needs is a new
@@ -228,7 +294,7 @@ of the loss, then with a pause that doubles up to 30 s,
 inside the same hold, and the Rejoin entry says the match is still trying (`rejoin.retrying`). Attempts do
 not report a pair lost twice. On a LAN nothing changes: a TCP link re-dials on every repair call.
 
-The others do not wait for the room (legacy EAWR-11147). In a galactic room (`online_room_mesh`, `MeshIncidentOptions::drop_after`) a
+The others do not wait for the room (legacy EAWR-11147, EAWR-11358): with two players the host alone is "the majority". In a galactic room (`online_room_mesh`, `MeshIncidentOptions::drop_after`) a
 seat that still reaches a majority of the active seats, itself included, counts its pair to a missing seat as failed, whatever the
 repair attempts and the room say, once neither it nor any seat it reaches has had that one for 55 s. Each missing seat has its own
 time. The majority removes it at the window's deadline (60 s after the loss was seen, `galactic_lan_drop_wait`; a silent link is
@@ -256,12 +322,19 @@ once, when the window ends, so a player who comes back while the others wait for
 restoration is confirmed only with every seat's pledge in a room match: one that came back just long enough for the restoration to
 be proposed and then dropped again is not removed by the confirmation, and the window is followed by another one. A seat that
 pledged and then missed the confirmation is still in that incident while the others count a later one; on a report with a higher
-incident number and the same active set (so nobody was removed in between) it takes that number and starts over in it. When the
-room reports the seat `left` (`GnsTransport::seat_released`), its closed pair counts as failed, no further repair attempt is made
+incident number and the same active set (so nobody was removed in between) it takes that number and starts over in it. A seat that
+pledged a removal does not.
+When the room reports the seat `left` (`GnsTransport::seat_released`), its closed pair counts as failed, no further repair attempt is made
 for it, and the window in which a seat first saw the release is followed by one more, in which the majority removes the seat. A
 seat that was cut off while the others removed it never saw the confirmation: the survivors keep it and send it again once a second
 to each removed seat whose pair is open, so the returner leaves as removed (1778) and is offered the Rejoin instead of ending
-later with 1780 (legacy EAWR-10288). A split whose pairs have failed
+later with 1780 (legacy EAWR-10288). A completed return gives every player a new session; it takes these notices over
+(`MeshIncident::keep_removals`), except for a seat that is back, so a player who was removed earlier is still told. The notice
+is the confirmation itself with the seals of the seats that pledged it (docs/net-online-npeer.md, "Proof of a confirmation"), so any
+survivor can tell the removed seat, also when the decider has quit or is away. The removed seat believes it only with valid seals from a
+majority, so no single seat can make one up. The host issues the pair keys and could seal for anybody; it may remove a player anyway (Kick).
+If everyone who saw the removal has left and only players who came back later remain, nobody holds the notice and the removed player
+waits for its own `return_hold`. A split whose pairs have failed
 still ends at the agreed deadline, and no window is added after nine minutes. The returner, which reaches nobody, waits the same way
 while the room does not refuse it (1773 or 1772; an attempt that failed because its network is still down is tried again), for at most `return_hold` (330 s) since the incident began. A real run (private relay, three
 viewers, the dropped one cut off for seven seconds) showed why the wait is needed: with repair attempts that report no failure, no
@@ -274,7 +347,7 @@ later the player returns through the Rejoin with a fresh base.
 Tests: `relay_repair_attempt_contracts` and `relay_rejoin_press_and_expired_hold_contracts` (galactic live driver, in-memory
 transport), `repair_attempt_twice` and `repair_hold_expired` (GNS mesh processes), `room_outlives_an_away_host` and `lock_and_battle` (relay room), `dropped_seat_is_given_up_after_the_repair_time` (mesh incident),
 `dropped_player_does_not_freeze_the_others` (galactic live driver),
-`waits_while_the_room_holds_the_seat`, `return_after_a_window_expired`, `room_release_removes_the_seat`, `restoration_the_returner_never_agreed` and `removed_while_cut_off_learns_when_the_pairs_return` (mesh incident), the
+`another_survivor_delivers_the_notice`, `one_seat_alone_removes_nobody` and the tests of one modified seat after it (mesh incident), `waits_while_the_room_holds_the_seat`, `return_after_a_window_expired`, `room_release_removes_the_seat`, `restoration_the_returner_never_agreed` and `removed_while_cut_off_learns_when_the_pairs_return` (mesh incident), the
 waiting entry in `rejoin_screen` (galactic LAN HUD).
 
 ## Wire envelopes
@@ -287,7 +360,7 @@ allocation. These messages do not enter gameplay, setup, replay or monitor queue
 | --- | --- |
 | 90..94 | Existing checkpoint manifest/chunks/progress/restore/cancel; explicitly recovery-only instances add the trailer below. |
 | 95 | Request: kind, agreed anchor (epoch:u64, completed tick:u64, lineage:32, state:32), saved seat:u32, transfer epoch:u64. Exact length 93. |
-| 96 | Suffix chunk: kind, transfer epoch:u64, byte offset:u64, total:u64, at most 64 KiB body. Contiguous only; identical duplicates consume no new storage or progress. The stream of the fence is the delta encoding (new frontier anchor, the staged frontier's tick, the ticks after it, the session frontier); the first stream is the whole log. |
+| 96 | Suffix chunk: kind, transfer epoch:u64, byte offset:u64, total:u64, at most 64 KiB body. Contiguous only; identical duplicates consume no new storage or progress. The stream of the fence is the delta encoding (new frontier anchor, the staged frontier's tick, base count:u32 and per base anchor:80, SHA-256:32, cursor count:u8 with seat:u32 and sequence:u64 each, the ticks after the staged frontier, the session frontier); the first stream is the whole log. |
 | 97 | Control: kind, transfer epoch:u64, barrier:u64, source:u32, target:u32, stage:u8, anchor:80, sealed-log SHA-256:32, removed mask:u8. Exact length 139. Stages: staged=0, fence=1, vote=2, commit=3, published=4, release=5, rebase=6, progress=7. The mask is legal only on release. `rebase` (hot join PR B): the barrier is the agreed tick of the fresh base, the anchor the request's. `progress`: the barrier is the fence tick, the anchor's completed tick the returner's replay position. |
 | 98 | Named refusal: kind, transfer epoch:u64, reason:u8, target:u32, committed:u8. Exact length 15. Reason `source_lost` (value 14, added by hot join PR S) is a participant's report that its link to the source is gone; its committed byte says whether it saw the commit. Committed byte 2, sent by the source only, aborts a committed attempt before its release. Layout and length are unchanged; every peer of one match runs one build. |
 
@@ -312,9 +385,19 @@ the frozen native transport slots separately from the byte-exact offer identity;
 this also covers rooms with vacant physical slots. Keys never enter checkpoint,
 replay, setup offer, diagnostics or presentation state.
 
-The checkpoint transfer retains its four-chunk per-peer flow window and its
-30-second idle / 10-minute whole-transfer deadlines. The suffix has a fixed byte
+The checkpoint transfer is paced like the lobby's save transfer: on a
+transport with send-rate control (an online room) the returner's link starts at
+256 KiB/s (about 2.1 Mbit) and a pacer then sets its send rate;
+elsewhere the fixed window applies. Unlike a lobby transfer it measures the link by the
+network's own counters, not by the returner's replies: both games are busy, and the
+others are playing over the same uplink. It climbs in small steps up to 8 MiB/s, stays
+at 80% of the link's measured rate, and may delay the others' packets by at most 40 ms
+on an uplink of 5 Mbit or more. A pause of the source is not a silent link. The link's own
+bounds come back when the returner holds the whole file and whenever the attempt ends
+before that. It keeps its 30-second idle / 10-minute whole-transfer deadlines. The
+match log's `recovery-transfer` lines show it (`controlled=yes` on the first chunk). The suffix has a fixed byte
 budget and at most four 64 KiB chunks queued per owner service call. The live
-incident has 30-second progress / 10-minute whole deadlines; cutover is additionally
+incident has 30-second progress / 30-minute whole deadlines (a running private restore
+counts as progress and has its own 10-minute limit); cutover is additionally
 bounded by the existing completeness timeout. Named failures leave the surviving
 campaign under its existing departure policy.

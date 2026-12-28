@@ -8,6 +8,7 @@
 #include "relay_menu.hpp"
 #include "relay_hash_worker.hpp"
 #include "relay_renewal.hpp"
+#include "relay_stats.hpp"
 #include "relay_turn_refresh.hpp"
 
 #include <algorithm>
@@ -19,7 +20,9 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,7 +63,7 @@ template<class F> void until(F predicate, const char* reason) {
 struct Fixture {
     std::unique_ptr<RelayServer> server;
     NetworkIntroductionOptions client;
-    std::atomic<std::size_t> live{}, sessions{};
+    std::atomic<std::size_t> live{}, used{}, rooms{}, sessions{};
     std::atomic<bool> paused{};
     std::jthread worker;
     Fixture(RelayServerOptions options, const std::string& certificate, const std::string& key, bool token_required = true, RelayServer::PasswordHash hasher = nullptr,
@@ -74,7 +77,7 @@ struct Fixture {
         worker = std::jthread([this](std::stop_token stop) {
             while (!stop.stop_requested()) {
                 if (paused) { std::this_thread::sleep_for(1ms); continue; }
-                server->poll(); live = server->connections(); sessions = server->sessions();
+                server->poll(); live = server->connections(); used = server->active_connections(); rooms = server->rooms(); sessions = server->sessions();
                 std::this_thread::sleep_for(1ms);
             }
         });
@@ -255,6 +258,9 @@ void password_seat_chat_contracts() {
     expect(number(admission.call(b, chat)) == 1548 && !admission.directory.operator_remove(limited.room, 1), "Operator removal enforced and host seat protected");
     expect(require(password_hash(password, std::string(32, 'a'))) != require(password_hash(password, std::string(32, 'b'))), "Independent salts produce different slow hashes");
     expect(!password_hash(std::string(129, 'x'), std::string(32, 'a')), "Slow hash has bounded input");
+    expect(require(password_hash("correct horse battery staple", std::string(32, 'a')))
+               == "ffc4d4bb8f62f54d0326070ba006e6901ab0aa40aacbcf8a3923ddd42559c75f",
+           "The slow hash is PBKDF2-HMAC-SHA256, 120000 rounds, on every crypto backend");
 
     DirectoryFixture cooldown; cooldown.prefix = "password-owner"; const auto [h, hp] = cooldown.open(); (void)hp;
     const auto private_room = publication(cooldown.call(h, room_publish(info(), password)));
@@ -801,9 +807,9 @@ void authentication(const std::string& certificate, const std::string& key) {
     auto precedence = pin; precedence.ca_file = "missing-ca-file.pem"; precedence.certificate_name = "wrong.invalid";
     require(NetworkGnsIntroduction::health(precedence));
     auto system = f.client; system.ca_file.clear();
-#ifdef _WIN32
+#if defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
     const auto system_context = require(client_context({}, {}));
-    expect(system_root_count(system_context) > 0, "Windows system context loads at least one ROOT anchor");
+    expect(system_root_count(system_context) > 0, "The system context loads at least one system trust anchor");
 #endif
     for (const auto* literal : {"127.0.0.1", "::1", "[::1]", "fe80::1%1"}) {
         auto ip_name = system; ip_name.certificate_name = literal;
@@ -1411,6 +1417,170 @@ void room_routing_contracts(const std::string& certificate, const std::string& k
     expect(number(directory_on_room.exchange(again)) == room_unavailable, "...with the room-unavailable reason");
 }
 
+// #3738: the operator's log. Lines are shared because the server writes its last counts while it is destroyed.
+struct Activity {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    bool has(const std::string& line) { const std::lock_guard lock(mutex); return std::find(lines.begin(), lines.end(), line) != lines.end(); }
+    std::string all() { const std::lock_guard lock(mutex); std::string text; for (const auto& line : lines) text += line + "\n"; return text; }
+};
+void activity_contracts(const std::string& certificate, const std::string& key) {
+    const auto log = [](RelayServerOptions& o) {
+        auto activity = std::make_shared<Activity>();
+        o.activity = [activity](const std::string& line) { const std::lock_guard lock(activity->mutex); activity->lines.push_back(line); };
+        return activity;
+    };
+    {   // Counts appear once a minute, only when something was counted, and events are bounded.
+        std::vector<std::string> lines;
+        const auto start = RelayServer::Clock::time_point{};
+        ActivityLog activity([&](const std::string& line) { lines.push_back(line); }, "coturn", start);
+        activity.refresh(start + 60s);
+        expect(lines.empty(), "A quiet minute writes nothing");
+        activity.turn(TurnActivity::issued); activity.refused(Refusal::accept_rate);
+        activity.refresh(start + 119s);
+        expect(lines.empty(), "Counts wait for the minute");
+        activity.refresh(start + 120s); activity.flush();
+        expect(lines == std::vector<std::string>{"turn credentials issued=1 renewed=0 revoked=0 failed=0 (provider coturn)",
+            "refused connections_per_ip=0 accept_rate=1 unpaired_sessions=0 capacity=0"}, "Each count is written once");
+        lines.clear();
+        for (std::size_t i = 0; i < ActivityLog::events_per_minute + 5; ++i) activity.event("event");
+        activity.flush();
+        expect(lines.size() == ActivityLog::events_per_minute + 1 && lines.back() == "activity lines suppressed=5", "A flood of events is cut off and counted");
+        activity.event("event");
+        expect(lines.back() == "event", "The next minute is heard again");
+    }
+    // A connection the service closes goes away after a short flush time of the service's own clock, which these contracts hold.
+    const auto closed_as = [&](Activity& activity, const std::string& line, const char* reason) {
+        until([&] { millis += 5; return activity.has(line); }, reason);
+    };
+    {   // Why a session ended.
+        auto o = renewal_options(); o.idle_timeout = 10s; const auto activity = log(o);
+        Fixture f(o, certificate, key);
+        {
+            RawPair pair(f);
+            pair.guest.tls.reset();
+            until([&] { return activity->has("session 1 closed (client closed)"); }, "A closed client ends its session in the log");
+        }
+        expect(activity->has("session 1 opened") && activity->has("session 1 paired"), "Opening and pairing are reported");
+        Raw expired(f.client); expect(kind_of(expired.exchange(publish())) == Kind::published, "Published for expiry");
+        millis = 1000;
+        closed_as(*activity, "session 2 closed (invitation expired)", "An expired invitation is named");
+        auto request = message(Kind::publish); string(request, std::string(64, 'a')); string(request, "raw-host"); u32(request, 300000); u32(request, 0);
+        Raw idle(f.client); expect(kind_of(idle.exchange(request)) == Kind::published, "Published for idling");
+        millis += 10000;
+        closed_as(*activity, "session 3 closed (idle timeout)", "An idle timeout is named");
+        millis = 61000;
+        until([&] { return activity->has("turn credentials issued=2 renewed=0 revoked=0 failed=0 (provider coturn)"); }, "The service's own credentials are counted");
+        const auto lines = activity->all();
+        for (const char* leaked : {"raw-host", "raw-guest", "127.0.0.1", "aaaa", "bbbb"}) expect(lines.find(leaked) == std::string::npos, "No identity, address or secret is logged");
+    }
+    {   // The end of a lease. The idle limit lies far behind it: with both at one moment a slow machine names the other reason.
+        auto o = renewal_options(); o.idle_timeout = 60s; const auto activity = log(o);
+        Fixture f(o, certificate, key);
+        RawPair lease(f);
+        millis += 10000;
+        closed_as(*activity, "session 1 closed (lease ended)", "The end of a lease is named");
+    }
+    {   // A client over a budget of its address is closed without an answer: the log counts why.
+        RelayServerOptions o; o.accepts_per_minute = 4; o.connections_per_ip = 3; o.unpaired_sessions_per_ip = 1; const auto activity = log(o);
+        Fixture f(o, certificate, key);
+        const auto refused = [&] {
+            Raw raw(f.client);
+            until([&] { raw.tls->pump(); return raw.tls->failed(); }, "A refused connection is closed");
+        };
+        Raw host(f.client); expect(kind_of(host.exchange(publish())) == Kind::published, "The first session is published");
+        {
+            Raw second(f.client); expect(number(second.exchange(publish(std::string(64, 'a'), "raw-second"))) == 1527, "A second unpaired session is refused");
+            Raw third(f.client); expect(third.tls->queue(message(Kind::ping)), "A third connection is admitted");
+            until([&] { third.tls->pump(); return third.tls->ready(); }, "The third connection is up");
+        }
+        until([&] { return f.live == 1; }, "Only the host is connected");
+        Raw fourth(f.client);
+        until([&] { fourth.tls->pump(); return fourth.tls->ready(); }, "The fourth connection is up");
+        refused(); refused();
+        millis = 60000;
+        until([&] { return activity->has("refused connections_per_ip=0 accept_rate=2 unpaired_sessions=1 capacity=0"); }, "Refusals are counted by their reason");
+    }
+    {
+        RelayServerOptions o; o.connections_per_ip = 1; const auto activity = log(o);
+        Fixture f(o, certificate, key);
+        Raw first(f.client);
+        until([&] { first.tls->pump(); return first.tls->ready(); }, "The only connection is up");
+        Raw second(f.client);
+        until([&] { second.tls->pump(); return second.tls->failed(); }, "A second connection of the address is closed");
+        millis = 60000;
+        until([&] { return activity->has("refused connections_per_ip=1 accept_rate=0 unpaired_sessions=0 capacity=0"); }, "The connection limit is named");
+    }
+}
+// The operator's usage line counts who uses the service, not who merely connected: health probes and connections that have
+// not opened anything stay out.
+void usage_contracts(const std::string& certificate, const std::string& key) {
+    RelayServerOptions o;
+    Fixture f(o, certificate, key, false);
+    Raw silent(f.client);
+    until([&] { silent.tls->pump(); return silent.tls->ready() && f.live == 1; }, "A connection that asks for nothing is open");
+    Raw probe(f.client);
+    expect(probe.exchange(message(Kind::health)) == message(Kind::healthy), "Health probe answered");
+    expect(f.used == 0 && f.rooms == 0, "Neither a health probe nor an idle handshake is use");
+    {
+        Raw lobby(f.client), menu(f.client), session(f.client), member(f.client);
+        auto opened = lobby.exchange([] { auto b = message(Kind::directory_open); string(b, ""); return b; }());
+        Reader principal_reader{std::span(opened).subspan(2)}; const auto principal = principal_reader.string(32);
+        until([&] { return f.used == 1; }, "A directory connection is use");
+        expect(menu.exchange(menu_open_request("Alice"))[1] == static_cast<std::uint8_t>(Kind::menu_page), "Menu opened");
+        until([&] { return f.used == 2; }, "A menu connection is use");
+        expect(session.exchange(publish())[1] == static_cast<std::uint8_t>(Kind::published), "Invitation published");
+        until([&] { return f.used == 3; }, "An invitation connection is use");
+        const auto room = publication(lobby.exchange(room_publish()));
+        auto open = message(Kind::room_open); string(open, room.room); string(open, room.ownership); string(open, principal); string(open, "host-id"); u32(open, 0);
+        expect(member.exchange(open)[1] == static_cast<std::uint8_t>(Kind::room_opened), "Room opened");
+        until([&] { return f.used == 4 && f.rooms == 1; }, "A room connection is use and its room counts");
+    }
+    until([&] { return f.used == 0 && f.rooms == 0; }, "Everybody gone: the service reads as unused");
+}
+
+// The daily statistics behind real connections: what counts, and a connection that stays open over midnight UTC.
+void statistics_contracts(const std::filesystem::path& directory, const std::string& certificate, const std::string& key) {
+    static std::atomic<std::int64_t> wall{};
+    constexpr std::chrono::sys_days day{std::chrono::year{2026} / 12 / 23};
+    wall = std::chrono::duration_cast<std::chrono::milliseconds>(day.time_since_epoch() + 23h).count();
+    const auto folder = directory / "stats";
+    std::filesystem::create_directories(folder);
+    {
+        RelayServerOptions o; o.stats_directory = folder.string();
+        o.stats_clock = [] { return std::chrono::system_clock::time_point{} + std::chrono::milliseconds(wall.load()); };
+        Fixture f(o, certificate, key, false);
+        expect(Raw(f.client).exchange(message(Kind::health)) == message(Kind::healthy), "Health probe answered");
+        until([&] { return f.live == 0; }, "Health probe gone");
+        std::filesystem::remove(folder / "relay-stats-2026-12-23.json"); // the next write is a new one
+        millis += 300000;
+        until([&] { const auto s = read_day(folder.string(), day); return s && s->peak_connections == 0 && s->unique_min == 0U; }, "A health probe is not use");
+        Raw host(f.client), guest(f.client);
+        auto published = host.exchange(publish());
+        Reader reader{std::span(published).subspan(2)}; const auto code = reader.string(32);
+        auto join = message(Kind::join); string(join, code); string(join, "raw-guest");
+        expect(guest.exchange(std::move(join))[1] == static_cast<std::uint8_t>(Kind::paired) && host.receive()[1] == static_cast<std::uint8_t>(Kind::paired), "Paired");
+        auto signal = message(Kind::signal); signal.insert(signal.end(), 500, 7);
+        expect(host.tls->queue(std::move(signal)), "Signal queued");
+        until([&] { host.tls->pump(); guest.tls->pump(); return guest.tls->receive().has_value(); }, "Signal passed on");
+        wall += 3600000;
+        until([&] { const auto s = read_day(folder.string(), day); return s && s->complete; }, "Midnight closes the day");
+        const auto s = *read_day(folder.string(), day);
+        expect(s.totals.invitations == 1 && s.totals.invitations_joined == 1 && s.totals.signal_bytes == 500 && s.peak_connections == 2, "Invitation path counted");
+        expect(s.unique_min == 1U && s.unique_max == 1U && s.restarts == 0, "Two connections of one address are one address");
+        until([&] { host.tls->pump(); return f.used == 2; }, "Both are still connected");
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto next = read_day(folder.string(), day + std::chrono::days(1));
+    expect(next && next->unique_min == 1U && next->peak_connections == 2 && next->totals.invitations == 0, "Open connections count in the new day, old events do not");
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        std::ifstream input(entry.path(), std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        for (const auto* secret : {"127.0.0", "raw-host", "raw-guest"}) expect(text.find(secret) == std::string::npos, "No address or identity in a statistics file");
+    }
+    std::filesystem::remove_all(folder);
+}
+
 int main(int argc, char** argv) {
     try {
         expect(argc == 2, "Artifact directory argument");
@@ -1424,7 +1594,7 @@ int main(int argc, char** argv) {
         hash_worker_contracts(cert, key); reconnect_and_race_contracts(cert, key); directory_loopback(cert, key); kind_scope_contracts(); menu_contracts(); menu_loopback(cert, key); bridge_loopback(cert, key);
         loopback(cert, key); invitations(cert, key); prefix_guess_contracts(); prefix_contracts(); prefix_pressure(); pinned_expired_certificate(directory); authentication(cert, key); malformed(cert, key);
         closing_deadline(cert, key); spoofed_sender(cert, key); queue_overflow(cert, key); expiry_limits(cert, key); renewal_contracts(cert, key);
-        room_routing_contracts(cert, key);
+        room_routing_contracts(cert, key); activity_contracts(cert, key); usage_contracts(cert, key); statistics_contracts(directory, cert, key);
         std::filesystem::remove(std::filesystem::path(key)); std::filesystem::remove(std::filesystem::path(cert));
         std::filesystem::remove(directory);
         std::cout << "TLS relay protocol and loopback contracts passed\n"; return 0;

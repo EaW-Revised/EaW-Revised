@@ -2,7 +2,7 @@
 """UI smoke test of EAWR.exe: its real dialogs, driven on a private Windows desktop (#3962).
 
 launcher_smoke.py runs the launcher with --no-dialogs. This test runs it the way a player does and
-presses the buttons: the error message box, the installation picker (a task dialog with command links),
+presses the buttons: the error dialog with its log and report buttons, the installation picker (a task dialog with command links),
 its Browse button (the system folder picker) and Cancel. Everything happens on a private desktop
 (tools/rig/private_desktop.py), so nothing reaches anyone's screen or focus; the same python process
 that drives the windows runs on that desktop too, because messages do not cross desktops.
@@ -28,6 +28,8 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
+import zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -85,6 +87,71 @@ def child_texts(hwnd) -> list[str]:
 
     user32.EnumChildWindows(hwnd, ENUM_PROC(visit), 0)
     return texts
+
+
+class Variant(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("reserved", ctypes.c_ushort * 3), ("value", ctypes.c_void_p), ("more", ctypes.c_void_p)]
+
+
+IID_IACCESSIBLE = (ctypes.c_ubyte * 16)(*uuid.UUID("618736e0-3c3d-11cf-810c-00aa00389b71").bytes_le)
+VT_I4, VT_DISPATCH, OBJID_CLIENT = 3, 9, 0xFFFFFFFC
+
+
+def accessible_names(hwnd) -> list[str]:
+    """The texts a task dialog draws itself (they are no windows), read the way a screen reader does."""
+    oleacc, oleaut32 = ctypes.WinDLL("oleacc"), ctypes.WinDLL("oleaut32")
+    ctypes.WinDLL("ole32").CoInitialize(None)
+    oleacc.AccessibleObjectFromWindow.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    oleacc.AccessibleChildren.argtypes = [ctypes.c_void_p, wt.LONG, wt.LONG, ctypes.c_void_p, ctypes.POINTER(wt.LONG)]
+    oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+    names: list[str] = []
+
+    def method(pointer, index, *types):
+        table = ctypes.cast(ctypes.cast(pointer, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(table[index])
+
+    def name(pointer, child):
+        text = ctypes.c_void_p()
+        self_or_child = Variant(vt=VT_I4, value=child)
+        if method(pointer, 10, Variant, ctypes.POINTER(ctypes.c_void_p))(pointer, self_or_child, ctypes.byref(text)) == 0 and text.value:
+            names.append(ctypes.wstring_at(text.value))
+            oleaut32.SysFreeString(text)
+
+    def walk(pointer, depth):
+        name(pointer, 0)
+        count = wt.LONG()
+        if depth > 12 or method(pointer, 8, ctypes.POINTER(wt.LONG))(pointer, ctypes.byref(count)) != 0 or count.value <= 0:
+            return
+        children = (Variant * count.value)()
+        got = wt.LONG()
+        oleacc.AccessibleChildren(pointer, 0, count.value, children, ctypes.byref(got))
+        for child in children[:got.value]:
+            if child.vt == VT_I4:
+                name(pointer, child.value or 0)
+            elif child.vt == VT_DISPATCH and child.value:
+                accessible = ctypes.c_void_p()
+                query = method(child.value, 0, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+                if query(child.value, IID_IACCESSIBLE, ctypes.byref(accessible)) == 0 and accessible.value:
+                    walk(accessible.value, depth + 1)
+                    method(accessible.value, 2)(accessible.value)
+                method(child.value, 2)(child.value)
+
+    root = ctypes.c_void_p()
+    if oleacc.AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, IID_IACCESSIBLE, ctypes.byref(root)) == 0 and root.value:
+        walk(root.value, 0)
+        method(root.value, 2)(root.value)
+    return names
+
+
+def wait_for_text(hwnd, part: str, timeout: float = 20.0) -> str:
+    deadline = time.monotonic() + timeout
+    text = ""
+    while time.monotonic() < deadline:
+        text = "\n".join(accessible_names(hwnd))
+        if part in text:
+            return text
+        time.sleep(0.2)
+    raise AssertionError(f"the dialog does not show {part!r}; it shows: {text}")
 
 
 def wait_for_window(process: subprocess.Popen, title_contains: str, timeout: float = 45.0):
@@ -162,13 +229,46 @@ class LauncherDialogs(unittest.TestCase):
         missing = p.root / "missing café 日本"
         process = self.start("--game-root", str(missing))
         hwnd, title = wait_for_window(process, "Empire at War Revised")
-        text = "\n".join(child_texts(hwnd))
+        text = wait_for_text(hwnd, "is not a folder")
         self.assertIn(str(missing), text)
-        self.assertIn("is not a folder", text)
-        self.assertIn(str(p.user_data / "launcher" / "launcher.log"), text)
+        self.assertIn("What to send us", text)
+        self.assertEqual([label for _, label in buttons(hwnd)],
+                         ["Save a report zip", "Copy details", "Open log folder", "Open launcher.log", "OK"])
         press(hwnd, "OK")
         self.assertEqual(process.wait(60), 2)
         self.assertFalse(p.record.exists())
+
+    def test_a_crash_is_explained_and_saved_as_a_report_zip(self):
+        p = self.package
+        logs = p.user_data / "logs"
+        logs.mkdir(parents=True)
+        reports = p.root / "reports é"
+        reports.mkdir()
+        for name, data in {"godot.log": b"last game line\r\n", "crash-0.0.0-0x1-0x2.dmp": b"MDMP\0fixture"}.items():
+            (logs / name).write_bytes(data)
+            os.utime(logs / name, (time.time() + 60, time.time() + 60))   # written by the start below
+        process = self.start("--game-root", str(p.game),
+                             env={"EAWR_FAKE_GODOT_EXIT": "-1073741819", "EAWR_REPORT_FOLDER": str(reports)})
+        hwnd, _ = wait_for_window(process, "Empire at War Revised")
+        text = wait_for_text(hwnd, "exit code 3221225477")
+        self.assertIn("0xC0000005 (access violation): the game crashed", text)
+        self.assertIn("The game log shows what it did last", text)
+        self.assertEqual([label for _, label in buttons(hwnd)],
+                         ["Save a report zip", "Copy details", "Open log folder", "Open game log", "Open launcher.log", "OK"])
+        press(hwnd, "Save a report zip")
+        wait_for_text(hwnd, "Saved ")
+        self.assertIsNone(process.poll(), "the dialog stays open after a button")
+        saved = list(reports.iterdir())
+        self.assertEqual(len(saved), 1, saved)
+        with zipfile.ZipFile(saved[0]) as report:
+            self.assertIsNone(report.testzip())
+            self.assertEqual(report.namelist(), ["error-details.txt", "launcher.log", "godot.log", "crash-0.0.0-0x1-0x2.dmp"])
+            self.assertEqual(report.read("crash-0.0.0-0x1-0x2.dmp"), b"MDMP\0fixture")
+            details = report.read("error-details.txt").decode("utf-8")
+        self.assertIn("Exit code: 3221225477 (0xC0000005)", details)
+        self.assertIn("last game line", details)
+        press(hwnd, "OK")
+        self.assertEqual(process.wait(60), 3221225477)
 
     def test_picker_choose_the_first_install(self):
         p = self.package
@@ -196,8 +296,7 @@ class LauncherDialogs(unittest.TestCase):
         process = self.start("--choose-game")
         picker, picker_title = wait_for_window(process, "Empire at War Revised")
         press(picker, "Browse for the folder")
-        folder_picker, folder_title = wait_for_window(process, "Forces of Corruption folder")
-        self.assertIn("GameData and corruption", folder_title)
+        folder_picker, _ = wait_for_window(process, "Select the folder where Forces of Corruption is installed")
         user32.PostMessageW(folder_picker, WM_CLOSE, 0, 0)
         # Cancelling the folder picker brings the list back (an install is available).
         deadline = time.monotonic() + 30

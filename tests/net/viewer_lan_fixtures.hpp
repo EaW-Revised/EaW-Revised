@@ -52,17 +52,22 @@ void lobby_refusal_and_placeholder_contracts();
 void terminal_lobby_commands_are_inert();
 void close_one_mesh_edge();
 void capacity_does_not_create_players();
+void arrival_during_a_departure();
 void nine_seat_staging(const std::vector<std::uint32_t>& owners);
 void editable_staging_team_rules();
 void edition_hint_contract();
 void ready_reaches_host_before_prepare();
+void left_room_prepare_failure_is_silent();
 void advanced_options_three_peers();
 void cheats_flag_two_peers();
 void ai_difficulty_two_peers();
-void seat_controls_three_peers(bool drop_during_formation = false);
-void authoritative_staging(bool play, std::optional<eawr::net::LobbyReason> end_during_start = {});
+enum class LoadCase { play, slow_host, slow_guest, silent_host };
+void seat_controls_three_peers(bool drop_during_formation = false, LoadCase load = LoadCase::play);
+void lowest_vacant_row_admission_and_refill();
+void refusal_before_the_first_snapshot();
+void authoritative_staging(bool play, std::optional<eawr::net::LobbyReason> end_during_start = {}, LoadCase load = LoadCase::play);
 void loopback(bool abrupt, bool departed_ahead = false, bool closed_before_launch = false, int final_window = 0,
     bool speed_during_departure = false, std::shared_ptr<eawr::presentation::godot_backend::LanMatch> existing_host = {},
     std::shared_ptr<eawr::presentation::godot_backend::LanMatch> existing_join = {}, unsigned workers = 1, bool fail_recovery = false,
-    int policy_disagreement = 0, bool script_only = false);
+    int policy_disagreement = 0, bool script_only = false, LoadCase load = LoadCase::play);
 }

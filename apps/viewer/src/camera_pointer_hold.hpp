@@ -41,6 +41,19 @@ enum class DragHold { keep, end, begin };
     return DragHold::keep;
 }
 
+// #6022: the profile's absolute scrolling also decides the pointer (debug build). On: every drag holds it. Off: a plain
+// drag leaves it free, a drag that turns the view (Ctrl) still holds it.
+[[nodiscard]] constexpr bool drag_holds_pointer(const bool absolute_scrolling, const bool turning) noexcept {
+    return absolute_scrolling || turning;
+}
+
+// The same choice while the drag runs, for Ctrl pressed or let go during it. With absolute scrolling the press decides alone.
+[[nodiscard]] constexpr DragHold drag_hold_update(const bool absolute_scrolling, const bool turning, const bool hold_active,
+    const bool supported) noexcept {
+    if (!supported || absolute_scrolling || turning == hold_active) return DragHold::keep;
+    return turning ? DragHold::begin : DragHold::end;
+}
+
 class PointerHold final {
 public:
     // Viewport coordinates of the press. A non-finite position starts no hold.

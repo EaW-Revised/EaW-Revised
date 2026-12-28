@@ -24,12 +24,13 @@ inline constexpr std::uint32_t land_placement_tries = 20;
 [[nodiscard]] bool land_is_authored_class(const LandTerrain& terrain, std::uint32_t mask) noexcept;
 
 // WLPA-13, WLPA-25: the 8-connected components of the cells a mask admits, with the search's corner rule, so
-// two cells share a zone exactly when a footprint-free search can join them. Zone 0 is "not admitted".
+// an authored square can narrow or split the point grid. Zone 0 is "not admitted".
 class LandZones final {
 public:
-    [[nodiscard]] static LandZones build(const LandOccupancy& occupancy, std::uint32_t mask);
+    [[nodiscard]] static LandZones build(const LandOccupancy& occupancy, std::uint32_t mask, std::uint32_t width = 1);
     // Rebuilds in place, keeping the buffers' capacity.
-    void rebuild(const LandOccupancy& occupancy, std::uint32_t mask);
+    void rebuild(const LandOccupancy& occupancy, std::uint32_t mask, std::uint32_t width = 1);
+    [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
     [[nodiscard]] std::uint32_t mask() const noexcept { return mask_; }
     [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
     [[nodiscard]] std::uint32_t zone_of(std::uint32_t cell) const noexcept {
@@ -42,7 +43,7 @@ public:
         return zone != 0 && zone == zone_of(b);
     }
 private:
-    std::uint32_t mask_{}, count_{}, columns_{};
+    std::uint32_t mask_{}, count_{}, columns_{}, width_{1};
     std::uint64_t revision_{};
     std::vector<std::uint32_t> zones_, queue_;
 };
@@ -51,8 +52,8 @@ private:
 // whose occupancy revision moved); partitioned workers only call find().
 class LandZoneCache final {
 public:
-    void prepare(const LandOccupancy& occupancy, std::span<const std::uint32_t> masks);
-    [[nodiscard]] const LandZones* find(std::uint32_t mask) const noexcept;
+    void prepare(const LandOccupancy& occupancy, std::span<const std::uint32_t> masks, std::uint32_t width = 1);
+    [[nodiscard]] const LandZones* find(std::uint32_t mask, std::uint32_t width = 1) const noexcept;
 private:
     std::vector<LandZones> zones_;
 };
@@ -65,6 +66,17 @@ public:
     [[nodiscard]] virtual bool rejects(math::Vec2 position) const = 0;
 };
 
+// PL-03, SSU-13: the rings of the original's creation search, which places a new object rather than a move's end. They
+// lie `step` apart (1.2 times the larger side of the object) while their radius is below the reach; each is tried from
+// the creation's facing less 45 degrees, counter-clockwise in sixteenths of a turn.
+inline constexpr std::int64_t land_creation_reach = 2500;
+struct LandCreationRings {
+    math::Fixed step{};   // zero tries the point only
+    math::Fixed facing{}; // turns
+};
+// `half_x` and `half_y` are half extents of the box the object is tried with, before its Scale_Factor.
+[[nodiscard]] LandCreationRings land_creation_rings(math::Fixed half_x, math::Fixed half_y, math::Fixed facing) noexcept;
+
 struct LandPlacementQuery {
     std::uint32_t mask{};
     math::Vec2 from{};     // the mover: its zone is the connectivity origin and candidates are tried nearest it first
@@ -74,6 +86,8 @@ struct LandPlacementQuery {
     // Candidates must share the mover's zone (WLPA-25). Without zones the gate is off; a mover on ground its mask does not admit has no zone, which also switches the gate off.
     const LandZones* zones{};
     const LandPlacementFilter* filter{};
+    // Set for a new object: these rings replace the ones of a move destination (WLPA-25).
+    std::optional<LandCreationRings> creation{};
 };
 enum class LandPlacementStatus : std::uint8_t {
     exact,     // the desired position itself is legal
@@ -89,6 +103,35 @@ struct LandPlacement {
 // and spacing give no padding.
 [[nodiscard]] math::Fixed land_placement_padding(math::Fixed radius, math::Fixed formation_spacing) noexcept;
 [[nodiscard]] LandPlacement land_find_open_position(const LandOccupancy& occupancy, const LandPlacementQuery& query);
+
+// LP-24, LC-31, WLPA-25: where a mover that stands too close to its ordered target walks to. The original's search with a minimum
+// distance: rings around the mover itself, the first as wide as it is short of `minimum`, later ones wider by 1, 1.8, 2.6 and
+// so on up to the smaller of 10 and 1.5 radii. Each is tried from straight away from the target, counter-clockwise, at
+// one sample per radius of its circumference (at least 4 from the second ring on). The first position at least `distance`
+// from the target, inside the playable bounds and in the mover's zone wins; none within 20 rings gives nothing.
+// The caller stops the walk on its way there, as soon as the target is no longer too close.
+struct LandStandoffQuery {
+    math::Vec2 from{}, target{};
+    math::Fixed minimum{}, distance{};
+    math::Fixed radius{}; // the hard radius of the mover
+    const LandZones* zones{};
+};
+[[nodiscard]] std::optional<math::Vec2> land_find_standoff_position(const LandOccupancy& occupancy, const LandStandoffQuery& query);
+
+// LC-111: where idle infantry runs from an approaching crusher. Rings as in LP-24, around the mover itself and with no minimum
+// distance. A position is clear when it lies at least `clearance` from the crusher's present leg. Samples start 45 degrees to
+// the right of that leg. On the leg or right of it each ring tries that one direction. Left of it each ring goes on
+// counter-clockwise through half a turn. A mover that finds nothing on its one direction gets the half turn too.
+struct LandFleeQuery {
+    std::uint32_t mask{};
+    math::Vec2 from{}, leg_start{}, leg_end{};
+    math::Fixed clearance{};
+    math::Fixed radius{};    // the hard radius of the mover: the ring step cap and the sample count
+    math::Fixed footprint{}; // the radius tested against the ground
+    const LandPlacementFilter* filter{};
+};
+// `exact`: the mover already stands clear. `none`: no clear position within the tries.
+[[nodiscard]] LandPlacement land_find_flee_position(const LandOccupancy& occupancy, const LandFleeQuery& query);
 
 // WLPA-100: adjust an ordinary ground route end into the source's connected zone.
 [[nodiscard]] std::optional<math::Vec2> land_nearest_zone_position(const LandOccupancy& occupancy,

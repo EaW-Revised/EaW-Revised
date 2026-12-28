@@ -65,6 +65,12 @@ public:
         return control && control->selected;
     }
 
+    [[nodiscard]] std::vector<std::string> selected_names() const {
+        std::vector<std::string> names;
+        for (const auto& control : controls_) if (control.selected) names.push_back(control.name);
+        return names;
+    }
+
     // EawrTray.Set_Selected (docs/ui/tray-lua-api.md): the script's word on a selection-holding control, so the
     // player's next press starts from what the screen shows. An unknown name changes nothing.
     void set_selected(std::string_view name, const bool value) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/campaign/conflict.hpp"
+#include "eawr/platform/campaign_loading_box.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -87,4 +88,23 @@ public:
 private:
     std::shared_ptr<const CampaignLoadingView> view_;
 };
+
+// What a player and the report read when a battle could not be prepared.
+[[nodiscard]] inline std::string campaign_loading_error(const CampaignLoadingDescriptor& descriptor,
+    const std::string& diagnostic) {
+    // WGP-167's fixed message is used only with a retained, known layer base.
+    if (!descriptor.base_level) return "Cannot prepare map '" + descriptor.selected_map + "': " + diagnostic;
+    std::string message = "Error: Could not find/load map named '" + descriptor.selected_map + "' for "
+        + std::to_string(*descriptor.base_level) + " level base.";
+    // The fixed message stands for every failed preparation, also when the map itself was read. Its cause follows on a
+    // line of its own, so a report names what failed (#12133).
+    if (!diagnostic.empty()) message.append(campaign_loading_cause).append(diagnostic);
+    return message;
+}
+
+// The same text for a preparation that failed: the cause has its error code, game file and source (#12202).
+[[nodiscard]] inline std::string campaign_preparation_error(const CampaignLoadingView& preparation) {
+    return campaign_loading_error(preparation.descriptor,
+        preparation.failure ? core::format_diagnostic(*preparation.failure) : "Preparation failed");
+}
 } // namespace eawr::platform

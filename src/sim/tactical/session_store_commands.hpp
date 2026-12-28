@@ -26,6 +26,14 @@ struct SessionStoreCommands {
     // Set when a paused-frame call-in was recorded since the last tick; the tick that runs next puts that tick's executed commands
     // back into key order.
     bool paused_frame_tick_open{};
+    // SAE-10 (#11456): the ticks with a reinforcement search, those of a loaded recording included. Part of the recording,
+    // never hashed.
+    std::vector<SearchedTick> searched_ticks;
+    [[nodiscard]] const SearchedTick* searched_tick(const std::uint64_t tick) const noexcept {
+        const auto found = std::lower_bound(searched_ticks.begin(), searched_ticks.end(), tick,
+            [](const SearchedTick& entry, const std::uint64_t value) { return entry.tick < value; });
+        return found != searched_ticks.end() && found->tick == tick ? &*found : nullptr;
+    }
     // Keeps the result of the debug commands the tick `tick` recorded last: applied unless the tick's events refused them.
     void note_debug_results(const std::uint64_t tick, const std::vector<Event>& tick_events) {
         for (auto command = executed.rbegin(); command != executed.rend() && command->key.tick == tick; ++command) {
@@ -57,6 +65,16 @@ struct SessionStoreCommands {
         }
         return debug_use;
     }
+    // #12483: how many orders each issuer (a controller seat, else the player) has in `executed` and `pending`. A cache, never
+    // state: read only once the session holds half its order limit, and counted again when the records changed under it.
+    struct OrderTally {
+        bool counted{};
+        std::uint64_t tick{};
+        std::size_t settled{}, executed{}, pending{}; // `settled`: the executed orders of past ticks, already in `past`
+        std::map<std::uint64_t, std::uint64_t> past, now;
+    };
+    OrderTally order_tally;
+    std::uint64_t order_bound{max_commands};
     explicit SessionStoreCommands(const TacticalSetup& source) : rng_state(source.seed) {}
 };
 

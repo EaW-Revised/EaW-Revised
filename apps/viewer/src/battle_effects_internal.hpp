@@ -2,6 +2,7 @@
 
 #include "eawr/core/load_profile.hpp"
 #include "battle_effects.hpp"
+#include "battle_effect_rules.hpp"
 
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/scene/scene.hpp"
@@ -28,15 +29,9 @@ using V = particles::Vec3;
 [[nodiscard]] inline float to_float(const sim::math::Fixed value) {
     return static_cast<float>(static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale));
 }
-[[nodiscard]] inline V add(const V a, const V b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 [[nodiscard]] inline V sub(const V a, const V b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-[[nodiscard]] inline V scale(const V a, const float s) { return {a.x * s, a.y * s, a.z * s}; }
 [[nodiscard]] inline V vec(const sim::math::Vec3& value) { return {to_float(value.x), to_float(value.y), to_float(value.z)}; }
 [[nodiscard]] inline V vec(const assets::Vec3f& value) { return {value.x, value.y, value.z}; }
-
-[[nodiscard]] inline V vec(const space::Vec3d& value) {
-    return {static_cast<float>(value[0]), static_cast<float>(value[1]), static_cast<float>(value[2])};
-}
 
 // Every triangle of `mesh`'s submeshes, its corners placed by `place`.
 template <typename Place>

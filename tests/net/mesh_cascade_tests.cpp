@@ -4,6 +4,7 @@
 // ever learns about pairs of its own and through the reports its open pairs deliver.
 
 #include "../support/check.hpp"
+#include "mesh_seal_support.hpp"
 #include "pair_network.hpp"
 #include "eawr/net/mesh_incident.hpp"
 
@@ -60,6 +61,7 @@ struct Cascade {
             net::MeshIncidentOptions options;
             options.repair_grace = grace;
             options.relay_failed = [this, seat](net::PeerIndex remote) { return pair_failed(seat, remote); };
+            options.seal = eawr::testing::seal_of(seat);
             incidents.push_back(std::make_unique<net::MeshIncident>(*transports.back(), all, options));
         }
     }
@@ -237,7 +239,7 @@ void consecutive_incidents_with_a_late_confirmation() {
         eawr::testing::FakeDelivery delivery;
         if (frame.front() == net::mesh_confirm_kind) {
             const auto decoded = net::decode_mesh_confirmation(frame);
-            if (decoded && decoded.value().proposal.incident == 1) {
+            if (decoded && decoded.value().confirmation.proposal.incident == 1) {
                 if (!confirmed_at) {
                     confirmed_at = rig.now;
                     rig.schedule(rig.now + 100, Event::Do::cut, 4, 8);

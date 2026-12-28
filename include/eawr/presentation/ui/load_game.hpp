@@ -60,6 +60,9 @@ struct ReplayHeaderSummary final {
 // the synthetic harness format and has no playback.
 [[nodiscard]] ReplayHeaderSummary read_replay_header(std::span<const std::uint8_t> bytes);
 
+// The problem of a row whose file a progressive store has not read yet.
+inline constexpr std::string_view reading_metadata_problem = "Reading save metadata.";
+
 enum class EntryKind : std::uint8_t {
     recording,  // a replay file of the replay store
     saved_game, // a checkpoint save of the save directory
@@ -83,6 +86,7 @@ struct LoadGameEntry final {
     bool playable{};
     std::string problem;  // why it is not
     bool cheated{};       // DC-4 #8372 / DC-3 #8377: a saved game that used debug commands (battle or galaxy); the list row shows a marker
+    bool this_pc_only{};  // #8876: a multiplayer save written by one player after the match ended; the list row shows a marker
 };
 
 // "YYYY-MM-DD HH:MM" in UTC.
@@ -157,6 +161,14 @@ private:
     bool waiting_{};
 };
 
+// FES-05, the main menu's Resume Game: what the Load Game screen does with the save it was opened to load.
+enum class ResumeStep : std::uint8_t {
+    waiting, // its row is still being read
+    load,    // selected and loadable: press Load
+    refused, // selected, but Load is off (load_disabled_reason says why)
+    missing, // no such row
+};
+
 // What Play hands to the replay mode.
 struct PlayRequest final {
     platform::Path path;
@@ -189,6 +201,9 @@ public:
     void select(std::optional<std::size_t> index);
     [[nodiscard]] std::optional<std::size_t> selected() const noexcept { return selected_; }
     [[nodiscard]] const LoadGameEntry* selected_entry() const noexcept;
+
+    // Selects the saved game `name` (its stored save name) and says whether it can be loaded now.
+    [[nodiscard]] ResumeStep resume(std::string_view name);
 
     // The Load button: a selected readable saved game while a launcher exists, or a selected
     // playable recording.

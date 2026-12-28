@@ -1,8 +1,8 @@
 #include "eawr/core/load_profile.hpp"
 #include "renderer_upload_internal.hpp"
+#include "eawr/presentation/translated_camera.hpp"
 #include "shader_parameter_list.hpp"
-#include "distance_fog_source.hpp"
-#include "eawr/presentation/lighting/distance_fog.hpp"
+#include "legacy/battle_filters.hpp"
 #include "renderer_prewarm_arrays.hpp"
 #include "eawr/presentation/shader_activation.hpp"
 #include <chrono>
@@ -96,6 +96,7 @@ core::Result<std::shared_ptr<const shader_activation::Artifact>> GodotRenderer::
     temporary.rids[1U] = resource.material;
     // CachedShader owns its shader; an uncached failure is ours to free.
     if (!resource.shared_shader && resource.shader.is_valid()) {
+        forget_shader_parameter_list(resource.shader);
         rendering->free_rid(resource.shader);
         resource.shader = RID();
     }
@@ -160,6 +161,7 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
         return core::Result<void>::failure({.code = std::string(diagnostic_codes::invalid_material),
             .message = "translated instance parameters must be numeric", .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt});
     if (!parameters.empty()) {
+        found->second.translated_values.reset();
         found->second.translated_parameters = true;
         impl_->batch_mark(entity);
     }
@@ -272,11 +274,17 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
             && source.technique == "sph_t0" && source.pass_name == "sph_t0_p0")
         || (source.program == "RSkinGloss.fx"
             && source.technique == "sph_t1" && source.pass_name == "sph_t1_p0")
-        || (source.program == "RSkinGlossColorize.fx"
-            && source.technique == "sph_t0" && source.pass_name == "sph_t0_p0")
         || (source.program == "MeshBumpColorize.fx"
             && source.technique == "t0" && source.pass_name == "t0_p0");
     return rskin ? std::optional<std::string_view>{rskin_shader_opaque} : std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::string> GodotRenderer::Impl::clouded_legacy_source(const MaterialDescription& source) const {
+    if (!cloud_readers_.reads(source.program)) return std::nullopt;
+    const legacy::Family* family = legacy::find_family(source);
+    const auto selected = legacy_shader_source(source);
+    if (family == nullptr || !selected) return std::nullopt;
+    return cloud_layer_source::clouded(*selected, family->cloud_terms);
 }
 
 [[nodiscard]] GodotRenderer::Impl::MaterialUpload GodotRenderer::Impl::upload_material(
@@ -285,8 +293,18 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
     Resource& target,
     MaterialRefusal& refusal) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::material);
+    // Register before the first translated prewarm. Runtime enumeration of the
+    // global parameters is editor-only, so keep the registration process-wide.
+    if (source.shared_program) {
+        [[maybe_unused]] static const bool registered = [&rendering] {
+            for (const char* name : shader_material::camera_columns)
+                rendering.global_shader_parameter_add(StringName(name), RenderingServer::GLOBAL_VAR_TYPE_VEC4, Vector4());
+            return true;
+        }();
+    }
     std::string_view shader_source;
     std::optional<std::string> modern_source;
+    std::string clouded_source;
     std::string receiving_source;
     // Legacy adapters all declare BaseTexture; modern sources carry the
     // injected probe. Either must reflect before the material is built.
@@ -298,8 +316,14 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
         // cannot silently inherit MeshGloss or the RSKIN adapter.
         if (!selected) return MaterialUpload::failed;
         shader_source = *selected;
+        // The map's cloud layer comes first: the shadow variant, the fog of war and the distance fog act on the darkened colour.
+        if (auto clouded = clouded_legacy_source(source)) {
+            clouded_source = std::move(*clouded);
+            shader_source = clouded_source;
+            target.clouded = true;
+        }
         if (lighting_ && lighting_->shadows && legacy::receives_shadows(source)) {
-            if (auto variant = shadow_receiving_variant(*selected)) {
+            if (auto variant = shadow_receiving_variant(shader_source)) {
                 receiving_source = std::move(*variant);
                 shader_source = receiving_source;
                 target.shadow_receiving = true;
@@ -307,9 +331,13 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
                 target.shadow_variant_failed = true;
             }
         }
+    } else if (source.shared_program && shader_cache_
+        && (target.shared_shader = shader_cache_->impl_->translations.find(source, stored_output::active(), shader_source))) {
+        target.shader = target.shared_shader->shader;
+        declared = StringName("eawr_compile_probe");
     } else {
-        modern_source = with_compile_probe(source.program.empty()
-            ? std::string(modern_shader_smoke) : source.program);
+        modern_source = with_compile_probe(source.program_text().empty()
+            ? std::string(modern_shader_smoke) : source.program_text());
         if (!modern_source) return MaterialUpload::shader_compile_failed;
         shader_source = *modern_source;
         declared = StringName("eawr_compile_probe");
@@ -317,14 +345,17 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
     // The environment's distance fog for the adapters whose retail vertex stage fogs (distance_fog_source.hpp). Every other
     // source, and every fogged one while the fog is off, is unchanged in its output.
     std::string fogged_source;
-    if (source.route == MaterialRoute::legacy_effect && lighting::program_fades_to_fog(source.program)) {
-        if (auto fogged = distance_fog_source::fogged(shader_source)) {
+    if (source.route == MaterialRoute::legacy_effect) {
+        if (auto fogged = distance_fogged(shader_source, source.program)) {
             fogged_source = std::move(*fogged);
             shader_source = fogged_source;
         }
     }
-    const std::string uploaded = stored_output::backend_source(shader_source);
-    if (shader_cache_) {
+    target.cutout = detail::cuts_holes(shader_source);
+    std::string uploaded = target.shared_shader ? std::string{} : stored_output::backend_source(shader_source);
+    if (source.route == MaterialRoute::legacy_effect)
+        target.battle_filtered = legacy::apply_battle_filters(uploaded, target.filter_program, battle_filters_);
+    if (shader_cache_ && !target.shared_shader) {
         target.shared_shader = shader_cache_->impl_->find(uploaded);
         if (target.shared_shader) target.shader = target.shared_shader->shader;
     }
@@ -372,7 +403,11 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
         accepted->shader = target.shader;
         accepted->uniforms = std::move(new_uniforms);
         accepted->tokens = std::move(new_tokens);
-        if (auto admitted = shader_cache_->impl_->admit(uploaded, accepted)) target.shared_shader = std::move(admitted);
+        if (auto admitted = shader_cache_->impl_->admit(uploaded, accepted)) {
+            target.shared_shader = std::move(admitted);
+            if (source.shared_program)
+                shader_cache_->impl_->translations.remember(source, stored_output::active(), target.shared_shader);
+        }
         else accepted->shader = RID(); // Refused: the resource keeps owning its RID, the temporary must not free it.
     }
     target.material = rendering.material_create();
@@ -439,8 +474,6 @@ void GodotRenderer::Impl::configure_material(
             godot_matrix(meshgloss_hemisphere_matrix(0.10F, 0.0F, light)));
         rendering.material_set_param(material, StringName("eawr_light_ambient"), Vector3(0.08F, 0.08F, 0.10F));
         rendering.material_set_param(material, StringName("eawr_light_diffuse"), Vector3(2.0F, 1.88F, 1.72F));
-        rendering.material_set_param(material, StringName("eawr_eye_position"),
-            Vector3(0.0F, 420.0F, 1050.0F));
         rendering.material_set_param(material, StringName("eawr_light_direction"), light_direction);
         rendering.material_set_param(material, StringName("eawr_light_specular"),
             Vector3(2.0F, 1.88F, 1.72F));
@@ -456,8 +489,40 @@ void GodotRenderer::Impl::configure_material(
     }
     // Without a lighting state the P0 constants above stand unchanged.
     apply_lighting_params(rendering, material);
+    apply_light_lobe_params(rendering, material, source);
     apply_wind_params(rendering, material, source);
     apply_sky_cube_params(rendering, material, source);
+}
+
+void GodotRenderer::Impl::apply_light_lobe_params(
+    RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
+    if (!legacy::reads_light_lobes(source)) return;
+    namespace lobes = legacy::mesh_bump_lobes_colorize;
+    lobes::LightMatrices all{}, fill{};
+    // The P0 constants configure_material binds without a lighting state.
+    const Vector3 direction = Vector3(0.35F, 0.75F, 0.56F).normalized();
+    std::array<float, 3> toward{
+        static_cast<float>(direction.x), static_cast<float>(direction.y), static_cast<float>(direction.z)};
+    std::array<float, 3> sun{2.0F, 1.88F, 1.72F};
+    if (lighting_) {
+        all = lighting_->sph;
+        fill = lighting_->sph_fill;
+        toward = lighting_->toward_light;
+        sun = lighting_->sun_diffuse;
+    } else {
+        constexpr std::array<float, 3> ambient{0.08F, 0.08F, 0.10F};
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const SphChannelMatrix whole = meshgloss_hemisphere_matrix(ambient[channel], sun[channel], toward);
+            const SphChannelMatrix rest = meshgloss_hemisphere_matrix(ambient[channel], 0.0F, toward);
+            for (std::size_t cell = 0; cell < 16; ++cell) {
+                all[channel][cell] = whole.columns[cell / 4][cell % 4];
+                fill[channel][cell] = rest.columns[cell / 4][cell % 4];
+            }
+        }
+    }
+    PackedVector4Array terms;
+    for (const auto& row : lobes::light_terms(all, fill, toward, sun)) terms.push_back(Vector4(row[0], row[1], row[2], row[3]));
+    rendering.material_set_param(material, StringName("eawr_light_terms"), terms);
 }
 
 void GodotRenderer::Impl::apply_unbound_samplers(
@@ -480,7 +545,8 @@ void GodotRenderer::Impl::apply_unbound_samplers(
 
 void GodotRenderer::Impl::apply_sky_cube_params(
     RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
-    if (!legacy::reads_sky_cube(source)) return;
+    // The ice and water of a land map read it too; they are no effect family.
+    if (!legacy::reads_sky_cube(source) && source.program_text().find("uniform sampler2D eawr_sky_cube ") == std::string::npos) return;
     if (!sky_cube_.is_valid()) {
         // One black texel per face: the reflection term adds nothing until a scene renders its cube.
         Ref<Image> black = Image::create_empty(
@@ -506,7 +572,16 @@ GodotRenderer::SkyCubeCapture GodotRenderer::Impl::capture_sky_cube(
     if (instances.empty()) return SkyCubeCapture::not_ready;
     const bool whole = instances.size() == sky_entities.size();
     if (!whole && !allow_partial) return SkyCubeCapture::not_ready;
+    // A forced draw costs a frame: after one the driver refused, wait a moment. The caller bounds the time in all.
     const auto started = std::chrono::steady_clock::now();
+    if (started < sky_cube_retry_at_) return SkyCubeCapture::not_ready;
+    // The capture cameras look all around, so a sky piece waiting out of the scene camera's view is put in place first.
+    for (const sim::EntityId entity : sky_entities) {
+        const auto found = instances_.find(entity);
+        if (found == instances_.end() || found->second.parking.slot == 0) continue;
+        parked_.unbound(found->second);
+        rendering->instance_set_transform(found->second.rid, world_transform(found->second));
+    }
     // The sky instances join a layer of their own; only the capture cameras are limited to it, the scene camera still sees
     // every layer.
     constexpr std::uint32_t sky_layer = 1U << 19U;
@@ -562,10 +637,21 @@ GodotRenderer::SkyCubeCapture GodotRenderer::Impl::capture_sky_cube(
         const auto texel = legacy::sky_cube::atlas_texel(face, 0, 0);
         atlas->blit_rect(drawn, Rect2i(0, 0, edge, edge), Vector2i(texel[0], texel[1]));
     }
+    // A face that could not be decoded is dark, and this one picture stays for the whole battle: take it again later.
+    bool decoded = true;
     for (std::size_t face = 0; face < face_count; ++face) {
+        if (undecoded_pictures().any()) {
+            const auto target = static_cast<std::uint64_t>(rendering->viewport_get_render_target(viewports[face]).get_id());
+            if (undecoded_pictures().contains(target)) decoded = false;
+            undecoded_pictures().set(target, false);
+        }
         rendering->viewport_set_active(viewports[face], false);
         rendering->free_rid(viewports[face]);
         rendering->free_rid(cameras[face]);
+    }
+    if (!decoded) {
+        sky_cube_retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        return SkyCubeCapture::not_ready;
     }
     if (!complete) return SkyCubeCapture::failed;
     const RID cube = rendering->texture_2d_create(atlas);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/net/relay_server.hpp"
+#include "relay_activity.hpp"
 #include <algorithm>
 #include <map>
 #include <deque>
@@ -57,20 +58,21 @@ public:
         }
     }
     PrefixBudget* admit(const std::string& prefix, RelayServer::Clock::time_point now,
-            std::size_t live_limit, std::size_t accepts_limit) {
+            std::size_t live_limit, std::size_t accepts_limit, Refusal* why = nullptr) {
+        const auto refuse = [&](Refusal reason) -> PrefixBudget* { if (why) *why = reason; return nullptr; };
         auto found = entries_.find(prefix);
-        if (prefix.empty()) return nullptr;
+        if (prefix.empty()) return refuse(Refusal::capacity);
         if (found == entries_.end()) {
             admissions_.refresh(now);
             // At most two map turnovers per minute, including evicted keys.
             // The global counter is never reset by evicting a prefix.
-            if (admissions_.accepts >= admissions_limit_) return nullptr;
+            if (admissions_.accepts >= admissions_limit_) return refuse(Refusal::capacity);
             if (entries_.size() >= capacity_) {
                 auto victim = entries_.end();
                 for (auto entry = entries_.begin(); entry != entries_.end(); ++entry)
                     if (entry->second.evictable(now) && (victim == entries_.end()
                         || entry->second.window < victim->second.window)) victim = entry;
-                if (victim == entries_.end()) return nullptr;
+                if (victim == entries_.end()) return refuse(Refusal::capacity);
                 entries_.erase(victim);
             }
             PrefixBudget initial; initial.window = now;
@@ -79,7 +81,8 @@ public:
         }
         auto& budget = found->second;
         budget.refresh(now);
-        if (budget.live >= live_limit || budget.accepts >= accepts_limit) return nullptr;
+        if (budget.live >= live_limit) return refuse(Refusal::connections_per_ip);
+        if (budget.accepts >= accepts_limit) return refuse(Refusal::accept_rate);
         ++budget.accepts;
         return &budget;
     }

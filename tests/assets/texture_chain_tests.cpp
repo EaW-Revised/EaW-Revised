@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -501,6 +502,8 @@ void compensated_light_chain() {
     expect(extend_mip_chain(plain, ChainKind::colour), "plain light chain generated");
     expect(extend_mip_chain(adjusted, ChainKind::compensated_light), "compensated light chain generated");
     expect(plain.mips.size() == adjusted.mips.size(), "compensation keeps chain length");
+    expect(plain.source.generated_chain == ChainKind::colour && adjusted.source.generated_chain == ChainKind::compensated_light,
+        "the source records how the levels were made");
     expect(plain.mips[0].bytes == adjusted.mips[0].bytes && plain.mips[1].bytes == adjusted.mips[1].bytes,
         "compensation leaves top and first mip unchanged");
     expect(plain.mips[2].bytes != adjusted.mips[2].bytes, "compensation affects the next filtered level");
@@ -509,6 +512,130 @@ void compensated_light_chain() {
     const auto saved = partial.mips[1].bytes;
     expect(!extend_mip_chain(partial, ChainKind::compensated_light) && partial.mips.size() == 2 && partial.mips[1].bytes == saved,
         "authored partial light chains stay untouched");
+}
+
+double luma_of(const std::uint8_t* const p) { return 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]; }
+
+double peak_luma(const std::vector<std::uint8_t>& rgba) {
+    double peak = 0.0;
+    for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) peak = std::max(peak, luma_of(&rgba[i]));
+    return peak;
+}
+
+// #6167: compensation brightens. Averaging dims small lights; the second level must hold a peak at least as bright as the
+// plain chain's, and for isolated lights the peak of the file itself.
+void compensated_light_direction() {
+    Texture plain = bc3_texture(64, 64, light_image(64, 64));
+    Texture adjusted = plain;
+    expect(extend_mip_chain(plain, ChainKind::colour) && extend_mip_chain(adjusted, ChainKind::compensated_light), "setup: both chains");
+    const auto peak = [](const Texture& texture, const std::size_t level) {
+        const MipLevel& mip = texture.mips[level];
+        return peak_luma(texture.format == PixelFormat::rgba8
+            ? std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(mip.bytes.data()), reinterpret_cast<const std::uint8_t*>(mip.bytes.data()) + mip.bytes.size())
+            : decode_blocks(texture.format, mip.bytes, mip.width, mip.height));
+    };
+    expect(peak(adjusted, 2) >= peak(plain, 2), "the second level's peak is at least the plain chain's");
+
+    Texture sparks; // one 2 x 2 white light in every 16 x 16 texels
+    sparks.width = sparks.height = 64;
+    sparks.format = PixelFormat::rgba8;
+    MipLevel top;
+    top.width = top.height = 64;
+    top.row_pitch = 256;
+    top.bytes.assign(64U * 64U * 4U, std::byte{0});
+    for (std::size_t y = 0; y < 64; ++y)
+        for (std::size_t x = 0; x < 64; ++x)
+            if (x % 16U < 2U && y % 16U < 2U) for (std::size_t c = 0; c < 4; ++c) top.bytes[(y * 64U + x) * 4U + c] = std::byte{255};
+    sparks.mips.push_back(std::move(top));
+    Texture dimmed = sparks;
+    expect(extend_mip_chain(dimmed, ChainKind::colour) && extend_mip_chain(sparks, ChainKind::compensated_light), "setup: both spark chains");
+    expect(peak(dimmed, 2) < 70.0 && peak(sparks, 2) > 250.0, "isolated lights keep the brightness of the file");
+}
+
+// The chain written out with whole decoded images and library sorts: what extend_mip_chain must give byte for byte.
+std::vector<std::vector<std::byte>> reference_light_levels(const Texture& texture) {
+    const auto luma = [](const std::uint8_t* const p) { return 0.2126F * p[0] + 0.7152F * p[1] + 0.0722F * p[2]; };
+    const std::uint32_t texel = texture.format == PixelFormat::bgr8 ? 3U : 4U;
+    const bool blocks = texture.format == PixelFormat::bc1 || texture.format == PixelFormat::bc3;
+    const bool swapped = texture.format == PixelFormat::bgr8 || texture.format == PixelFormat::bgra8;
+    std::uint32_t width = texture.width;
+    std::uint32_t height = texture.height;
+    std::vector<std::uint8_t> rgba;
+    if (blocks) rgba = decode_blocks(texture.format, texture.mips[0].bytes, width, height);
+    else for (std::size_t i = 0; i < texture.mips[0].bytes.size(); i += texel) {
+        const auto channel = [&](const std::size_t c) { return static_cast<std::uint8_t>(texture.mips[0].bytes[i + c]); };
+        rgba.insert(rgba.end(), {channel(swapped ? 2 : 0), channel(1), channel(swapped ? 0 : 2), texel == 4U ? channel(3) : std::uint8_t{255}});
+    }
+    std::vector<float> top;
+    for (std::size_t i = 0; i < rgba.size(); i += 4) top.push_back(luma(&rgba[i]));
+    std::sort(top.begin(), top.end());
+    std::vector<std::vector<std::byte>> levels{texture.mips[0].bytes};
+    while (width > 1U || height > 1U) {
+        rgba = box_halve_rgba(rgba, width, height);
+        width = std::max(1U, width / 2U);
+        height = std::max(1U, height / 2U);
+        auto mapped = rgba;
+        if (levels.size() > 1U) {
+            std::vector<std::size_t> order(rgba.size() / 4U);
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            std::stable_sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) { return luma(&rgba[4U * a]) < luma(&rgba[4U * b]); });
+            for (std::size_t rank = 0; rank < order.size(); ++rank) {
+                std::uint8_t* const p = &mapped[4U * order[rank]];
+                const auto source = static_cast<std::size_t>((static_cast<double>(rank) + 0.5) * static_cast<double>(top.size()) / static_cast<double>(order.size()));
+                const float gain = top[source] / std::max(luma(p), 0.001F);
+                for (std::size_t c = 0; c < 3; ++c) p[c] = static_cast<std::uint8_t>(std::clamp(static_cast<float>(p[c]) * gain + 0.5F, 0.0F, 255.0F));
+            }
+        }
+        if (blocks) levels.push_back(encode_blocks(texture.format, mapped, width, height));
+        else {
+            std::vector<std::byte> stored;
+            for (std::size_t i = 0; i < mapped.size(); i += 4)
+                for (std::size_t c = 0; c < texel; ++c) stored.push_back(static_cast<std::byte>(mapped[i + (swapped && c < 3U ? 2U - c : c)]));
+            levels.push_back(std::move(stored));
+        }
+    }
+    return levels;
+}
+
+void compensated_light_equals_the_sorted_reference() {
+    struct Case final { std::uint32_t width, height; };
+    for (const PixelFormat format : {PixelFormat::bc1, PixelFormat::bc3, PixelFormat::rgba8, PixelFormat::bgra8, PixelFormat::bgr8}) {
+        for (const Case& item : {Case{256, 256}, Case{512, 300}, Case{77, 45}, Case{5, 1}}) {
+            std::vector<std::uint8_t> rgba = light_image(item.width, item.height);
+            std::uint32_t seed = 6167U;
+            for (std::uint8_t& value : rgba) { // some noise: many different luminances, and still many equal ones
+                seed = seed * 1664525U + 1013904223U;
+                value = static_cast<std::uint8_t>(value ^ (seed >> 29U));
+            }
+            Texture texture;
+            texture.width = item.width;
+            texture.height = item.height;
+            texture.format = format;
+            MipLevel top;
+            top.width = item.width;
+            top.height = item.height;
+            if (format == PixelFormat::bc1 || format == PixelFormat::bc3) {
+                top.row_pitch = ((item.width + 3U) / 4U) * (format == PixelFormat::bc1 ? 8U : 16U);
+                top.bytes = encode_blocks(format, rgba, item.width, item.height);
+            } else {
+                const std::uint32_t texel = format == PixelFormat::bgr8 ? 3U : 4U;
+                top.row_pitch = item.width * texel;
+                for (std::size_t i = 0; i < rgba.size(); i += 4)
+                    for (std::size_t c = 0; c < texel; ++c) top.bytes.push_back(static_cast<std::byte>(rgba[i + c]));
+            }
+            texture.mips.push_back(std::move(top));
+            const auto want = reference_light_levels(texture);
+            for (const unsigned threads : {1U, 3U}) {
+                Texture chained = texture;
+                const ChainParallelism guard(threads);
+                expect(extend_mip_chain(chained, ChainKind::compensated_light), "compensated chain generated");
+                bool same = chained.mips.size() == want.size();
+                for (std::size_t level = 0; same && level < want.size(); ++level) same = chained.mips[level].bytes == want[level];
+                expect(same, "the compensated chain has the reference's bytes (format " + std::to_string(static_cast<int>(format)) + ", "
+                    + std::to_string(item.width) + "x" + std::to_string(item.height) + ", " + std::to_string(threads) + " threads)");
+            }
+        }
+    }
 }
 
 // The chain of a texture big enough to be split (more blocks than the split threshold) is the same bytes on every thread count,
@@ -631,6 +758,8 @@ int main() {
     odd_sizes_get_floor_halved_levels();
     generation_is_deterministic();
     compensated_light_chain();
+    compensated_light_direction();
+    compensated_light_equals_the_sorted_reference();
     other_block_formats_get_chains();
     uncompressed_formats_get_exact_chains();
     normal_chain_follows_the_renormalise_switch();

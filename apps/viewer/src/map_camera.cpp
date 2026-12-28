@@ -644,13 +644,13 @@ core::Result<void> MapCameraBridge::activate(
     if (table.value().version != config.version) {
         return core::Result<void>::failure(invalid("map camera config and bindings versions differ"));
     }
+    const auto opening = config.restored.value_or(MapCameraConfig::RestoredView{
+        {config.target_x, config.target_height, -config.target_y}, config.zoom, config.yaw_degrees, 0.0F});
     auto created = presentation::camera::BoundedTacticalController::create(
-        constants, config.bounds,
-        {config.target_x, config.target_height, -config.target_y},
-        config.zoom, config.yaw_degrees, width, height);
+        constants, config.bounds, opening.target, opening.zoom, opening.yaw_degrees, width, height);
     if (!created) return core::Result<void>::failure(created.error());
-    if (config.field_of_view > 0.0F) {
-        if (auto turned = created.value().set_field_of_view(config.field_of_view); !turned) return turned;
+    if (opening.field_of_view > 0.0F) {
+        if (auto turned = created.value().set_field_of_view(opening.field_of_view); !turned) return turned;
     }
     if (auto grounded = follow_ground(created.value(), constants, ground_, 0.0F, GroundHeight::snap); !grounded) {
         return grounded;
@@ -866,9 +866,6 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
             constants_, config_.bounds, target,
             config_.zoom, config_.yaw_degrees, current.width, current.height);
         if (!reset) return core::Result<void>::failure(reset.error());
-        if (config_.field_of_view > 0.0F) {
-            if (auto turned = reset.value().set_field_of_view(config_.field_of_view); !turned) return turned;
-        }
         if (auto grounded = follow_ground(reset.value(), constants_, ground_, 0.0F,
                 full ? GroundHeight::snap : GroundHeight::keep); !grounded) {
             return grounded;

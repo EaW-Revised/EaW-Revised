@@ -177,6 +177,73 @@ void test_absolute_scrolling_option() {
     expect(stepped.rotate_units != 0.0F && stepped.push_x == 0.0F, "Ctrl rotates and does not push");
 }
 
+// #6022: absolute scrolling off leaves the pointer free on a plain drag; a drag that turns still holds it.
+void test_absolute_scrolling_pointer_hold() {
+    constexpr std::uint8_t ctrl = input::modifier::ctrl;
+    const auto middle = [](const float x, const std::uint8_t modifiers, const bool pressed) {
+        auto event = button(input::mouse_code::middle, pressed);
+        event.modifiers = modifiers;
+        event.has_position = true;
+        event.position_x = x;
+        event.position_y = 360.0F;
+        return event;
+    };
+    const auto drag = [](const float x, const float relative, const std::uint8_t modifiers) {
+        auto event = motion(x, 360.0F, relative, 0.0F);
+        event.modifiers = modifiers;
+        return event;
+    };
+    const auto holder = [](const bool absolute) {
+        auto adapter = mouse_adapter({.absolute_scrolling = absolute});
+        adapter.set_pointer_hold_supported(true);
+        return adapter;
+    };
+
+    auto on = holder(true);
+    send(on, middle(300.0F, 0U, true), "absolute press");
+    expect(on.pointer_hold().has_value(), "absolute: a plain drag holds the pointer");
+    send(on, drag(310.0F, 10.0F, ctrl), "absolute, Ctrl pressed");
+    send(on, drag(320.0F, 10.0F, 0U), "absolute, Ctrl let go");
+    expect(on.pointer_hold() && (*on.pointer_hold())[0] == 300.0F, "absolute: Ctrl during the drag keeps the first anchor");
+
+    auto off = holder(false);
+    send(off, middle(300.0F, 0U, true), "push press");
+    send(off, drag(325.0F, 25.0F, 0U), "push drag");
+    expect(!off.pointer_hold(), "not absolute: a plain drag leaves the pointer free");
+    expect_close(off.take_step(fixture_constants()).value().push_x, (25.0F - 15.0F) / 40.0F, "not absolute: the free drag pushes");
+    // Ctrl joins: the pointer is held where it is now, and nothing of the motion is lost or counted twice.
+    static_cast<void>(step(off));
+    send(off, drag(335.0F, 10.0F, ctrl), "Ctrl joins the drag");
+    expect(off.pointer_hold() && (*off.pointer_hold())[0] == 335.0F, "not absolute: turning holds the pointer where Ctrl joined");
+    static_cast<void>(off.take_pointer_hold_warp());
+    send(off, drag(339.0F, -96.0F, ctrl), "held turn");
+    expect_close(step(off).rotate_units, -(10.0F + 4.0F) * 100.0F / 1280.0F, "the turn takes both motions once");
+    send(off, drag(341.0F, 2.0F, 0U), "Ctrl let go");
+    expect(!off.pointer_hold(), "not absolute: without Ctrl the pointer is free again");
+    send(off, middle(341.0F, 0U, false), "release");
+
+    send(off, middle(400.0F, ctrl, true), "Ctrl press");
+    expect(off.pointer_hold().has_value(), "not absolute: a Ctrl drag holds from its press");
+    send(off, middle(400.0F, ctrl, false), "Ctrl release");
+    expect(!off.pointer_hold(), "the release ends the hold");
+
+    // Left and right together turn as Ctrl does.
+    auto both = mouse_adapter({.absolute_scrolling = false, .both_buttons_rotate = true});
+    both.set_pointer_hold_supported(true);
+    auto left = middle(500.0F, 0U, true), right = left;
+    left.code = input::mouse_code::left;
+    right.code = input::mouse_code::right;
+    send(both, left, "left press");
+    send(both, right, "right press");
+    send(both, drag(510.0F, 10.0F, 0U), "both-buttons drag");
+    expect(both.pointer_hold().has_value(), "not absolute: a both-buttons turn holds the pointer");
+
+    // The galaxy uses the same two rules; a host that cannot warp never starts a hold.
+    using input::DragHold;
+    expect(input::drag_hold_update(false, true, false, false) == DragHold::keep, "no warp, no hold");
+    expect(input::drag_hold_update(true, true, false, true) == DragHold::keep, "absolute: only a press begins a hold");
+}
+
 // #9286: the galaxy right click orders at the release; the switches are inactive on the galaxy (the drag keeps scrolling as on main).
 void test_galaxy_mouse_mapping() {
     namespace galaxy = eawr::viewer::galactic;

@@ -1,6 +1,7 @@
 #include "eawr/script/script_host.hpp"
 #include "eawr/vfs/vfs.hpp"
 
+#include "script_directories.hpp"
 #include "script_host_internal.hpp"
 
 #include <algorithm>
@@ -65,10 +66,7 @@ core::Result<InstanceId> ScriptHost::load(
         impl_->install_api(*instance, index);
     }
     std::string lua_path = "./?.lua;./?.lc";
-    std::unordered_set<std::string> seen;
-    for (auto& directory : script_directories) {
-        if (!seen.insert(directory).second) continue;
-        if (!directory.empty() && directory.back() != '/' && directory.back() != '\\') directory.push_back('/');
+    for (const auto& directory : normalised_script_directories(std::move(script_directories))) {
         lua_path += ';' + directory + "?.lua;" + directory + "?.lc";
     }
     lua_pushlstring(instance->state, lua_path.data(), lua_path.size());

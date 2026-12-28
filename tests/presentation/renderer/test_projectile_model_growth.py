@@ -3,12 +3,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
-from native_cpp_fixture import compile_fixture, select_toolchain
+from native_cpp_fixture import compile_fixture, fixture_directory, select_toolchain
 
 POPULATION = r'''
 #include <algorithm>
@@ -95,9 +94,9 @@ struct SpacePopulation {
     std::vector<scene::SpacePlacementDecision> decisions_;
     std::vector<std::vector<int>> hardpoint_states_;
     std::vector<std::vector<sim::AssetId>> hull_surface_assets_;
-    std::vector<int> live_mesh_names_;
+    std::vector<int> live_mesh_names_, live_damage_stages_, live_has_alternates_, live_effect_alternates_;
     std::vector<std::optional<std::size_t>> live_decisions_, live_models_, live_clips_, live_alternate_clips_, live_bounds_, live_hull_bounds_, live_alternate_counts_;
-    std::map<std::size_t, int> capture_clips_;
+    std::map<std::size_t, int> capture_clips_, base_power_clips_;
     std::optional<scene::Scene> scene_{scene::Scene{}};
     space::PopulationIndex piece_index_;
     space::AttachmentMarks attachment_marks_;
@@ -110,7 +109,8 @@ struct SpacePopulation {
     void prepare_compose_slots(bool) {
         const auto size = options_.placed_ships.size();
         live_decisions_.resize(size); hull_surface_assets_.resize(size); live_models_.resize(size); live_mesh_names_.resize(size);
-        live_clips_.resize(size); live_alternate_clips_.resize(size); live_bounds_.resize(size); live_hull_bounds_.resize(size); live_alternate_counts_.resize(size);
+        live_clips_.resize(size); live_alternate_clips_.resize(size); live_bounds_.resize(size); live_hull_bounds_.resize(size); live_alternate_counts_.resize(size); live_damage_stages_.resize(size);
+        live_has_alternates_.resize(size); live_effect_alternates_.resize(size);
         turret_bindings_.resize(size); parent_hardpoint_turret_bindings_.resize(size); hardpoint_turret_bindings_.resize(size);
         contact_bones_.resize(size); live_death_clone_.resize(size); backdrop_ships_.resize(size);
     }
@@ -185,10 +185,12 @@ ELIGIBILITY = r'''
 #include <string>
 #include <vector>
 enum class Render { model, laser, none };
-struct ProjectileLook { Render render{Render::model}; std::string projectile{"authored"}; };
+struct ModelPool;
+struct ProjectileLook { Render render{Render::model}; std::string projectile{"authored"}; ModelPool* pool{}; };
 namespace tactical {
 using TypeId = unsigned;
 struct Projectile { std::uint64_t id{}, muzzle_delay_until{}; const ProjectileLook* look{}; unsigned shooter{}; bool reflected{}; std::optional<unsigned> profile_key{}; };
+struct AbilitySpawnState { std::uint64_t id{}; };
 }
 namespace sim { namespace tactical = ::tactical; }
 namespace live {
@@ -197,11 +199,14 @@ struct ProjectileModelSlots {
     GrowthStatus status{GrowthStatus::refused_budget};
     const auto& last_growth() const { return *this; }
 };
+bool projectile_faces(const tactical::Projectile& shot) { return shot.id != 3; }
 __RETAIN__
 }
 struct Snapshot {
     std::vector<tactical::Projectile> shots;
+    std::vector<tactical::AbilitySpawnState> spawns{};
     std::span<const tactical::Projectile> projectiles() const { return shots; }
+    std::span<const tactical::AbilitySpawnState> ability_spawns() const { return spawns; }
     std::uint64_t completed_tick() const { return 100; }
 };
 struct ProjectileVisibility {
@@ -217,6 +222,14 @@ struct ProjectileVisibility {
     std::uint64_t* last_model_tick{};
 };
 std::map<std::uint64_t, ProjectileVisibility> projectile_visibility_;
+struct ModelFlight {
+    const tactical::Projectile* current;
+    const tactical::Projectile* before;
+    ProjectileVisibility* visibility;
+    std::optional<double> birth;
+};
+struct ModelPool { std::vector<ModelFlight> flights; };
+std::map<std::string, ModelPool> model_pools_;
 struct ProjectileSample { struct Stamp { std::uint64_t projectile, tick; }; };
 std::map<std::uint64_t, std::uint64_t> model_last_posed_tick_;
 __HISTORY__
@@ -239,10 +252,11 @@ const ProjectileLook* look_of(const tactical::Projectile& shot) { return shot.lo
 __FLIGHT_LOOK__
 auto collect(const Snapshot& previous, const Snapshot& latest) {
 __LOOP__
-return flying;
+return model_pools_;
 }
 int main() {
-    ProjectileLook model, laser{Render::laser,"beam"};
+    // A model type no pool was planned for asks for no slot.
+    ProjectileLook model{Render::model,"authored",&model_pools_["authored"]}, laser{Render::laser,"beam"}, unplanned{Render::model,"unplanned"};
     {
         ProjectileVisibility state;
         state.look = &model;
@@ -268,12 +282,13 @@ int main() {
     latest.shots.push_back({37,0,nullptr}); projectile_visibility_[37].hide.visible = true;
     latest.shots.push_back({38,0,&model}); // no observer record
     projectile_visibility_[39].hide.visible = true; // ended flight absent from latest
+    latest.shots.push_back({40,0,&unplanned}); projectile_visibility_[40].hide.visible = true;
     Snapshot previous{{{2},{3},{7},{10},{31},{33},{35}}};
     model_births_ = {{1,0.0}, {3,20.0}, {5,73.0}, {35,100.0}};
     auto wanted = collect(previous, latest);
-    assert(wanted.size() == 1 && wanted.at("authored").size() == 33);
+    assert(wanted.size() == 1 && wanted.at("authored").flights.size() == 33);
     for (std::size_t i=0; i<33; ++i) {
-        const auto& flight = wanted.at("authored")[i];
+        const auto& flight = wanted.at("authored").flights[i];
         assert(flight.current == &latest.shots[i]);
         const tactical::Projectile* before = nullptr;
         for (const auto& shot : previous.shots) if (shot.id == i+1) before = &shot;
@@ -286,7 +301,29 @@ int main() {
             live::ProjectileModelSlots slots;
             std::vector<std::size_t> ships{70,40,90,80};
             unsigned unique_denied_flights{}, budget_refusals{}, recipe_refusals{}, allocation_failures{};
+            std::vector<ModelFlight> flights;
+            struct Plain { float reach; bool bare; };
+            std::optional<Plain> plain;
+            bool plain_read{};
+            std::vector<int> late;
+            std::vector<std::optional<float>> opacities;
         } pool;
+        // A model that needs only a place waits for the final camera; the population says which one does.
+        struct Surfaces {
+            std::optional<Pool::Plain> answer;
+            std::size_t asked{};
+            std::optional<Pool::Plain> plain_surfaces(std::size_t ship) { asked = ship; return answer; }
+        } surfaces;
+        Surfaces* late_population_ = nullptr;
+        struct Placed {
+            std::size_t ship;
+            bool pieces_later{};
+            bool operator==(const Placed&) const = default;
+        };
+        struct Late { const tactical::Projectile* current; const tactical::Projectile* before; Pool* pool; std::size_t slot; };
+        std::vector<Late> late_shots_;
+        double late_alpha_{};
+        const double alpha = 0.5;
         struct Models {
             struct PosedModel { std::size_t ship; float opacity; };
             std::vector<PosedModel> rows;
@@ -300,17 +337,17 @@ int main() {
         int renderer{};
         auto* projectile_models_ = &models;
         auto& posed_ships_ = models.rows;
-        auto found = wanted.find("authored");
-        const auto& name = found->first;
+        pool.flights = wanted.at("authored").flights;
+        const std::string name = "authored";
         const std::vector<std::uint64_t> ids{1,2,3,4,5};
         std::vector<std::optional<std::size_t>> slots{2,std::nullopt,0,1,3};
-        std::vector<std::size_t> live;
+        std::vector<Placed> live;
         std::vector<std::uint64_t> modelled_now_;
         std::map<std::uint64_t, unsigned> ability_projectiles_, barrage_projectiles_;
         std::map<std::string, unsigned> ability_shots_drawn_, reflected_shots_drawn_;
-        const auto live_pose = [](std::size_t ship, int) -> std::optional<std::size_t> {
+        const auto live_pose = [](std::size_t ship, int) -> std::optional<Placed> {
             if (ship == 40) return std::nullopt;
-            return ship;
+            return Placed{ship};
         };
         auto present = [&] {
             live.clear(); posed_ships_.clear(); modelled_now_.clear(); population.calls.clear();
@@ -325,7 +362,7 @@ __OPACITY__
         projectile_visibility_.at(5).hide.alpha = 0.75f;
         record_projectile_pose({1, 120}); // catch-up already wrote the later tick
         present();
-        assert((live == std::vector<std::size_t>{90,80} && modelled_now_ == std::vector<std::uint64_t>{1,5}));
+        assert((live == std::vector<Placed>{{90},{80}} && modelled_now_ == std::vector<std::uint64_t>{1,5}));
         assert((population.calls == Calls{{90,0.25f},{80,0.75f}}));
         assert(model_last_posed_tick_.size() == 2 && model_last_posed_tick_.at(1) == 120
             && model_last_posed_tick_.at(5) == 100 && !projectile_visibility_.at(2).last_model_tick);
@@ -343,14 +380,14 @@ __OPACITY__
         projectile_visibility_.at(1).hide.alpha = 0.5f;
         present();
         assert(cached == projectile_visibility_.at(1).last_model_tick && *cached == 130);
-        assert((population.calls == Calls{{90,0.5f},{80,0.75f}}));
+        assert((population.calls == Calls{{90,0.5f}})); // slot 80 already shows its shot's opacity
         assert(pool.unique_denied_flights == 1 && pool.budget_refusals == 2);
         // A retry gets a reused ship. Its opacity and report belong to the new ID.
         slots[0].reset();
         slots[1] = 2;
         projectile_visibility_.at(2).hide.alpha = 1.0f;
         present();
-        assert((population.calls == Calls{{90,1.0f},{80,0.75f}}));
+        assert((population.calls == Calls{{90,1.0f}}));
         assert(model_last_posed_tick_.at(2) == 100 && *cached == 130);
         assert(projectile_model_opacity(90) == 1.0f && !projectile_model_birth(90, latest, {}));
         // A newly bound flight has no birth in the pose table yet. Discover it
@@ -366,9 +403,43 @@ __OPACITY__
         present();
         assert(!model_emitter_samples_.contains(90) && projectile_model_opacity(90) == 0.0f);
         assert(!projectile_model_birth(90, latest, {}));
+        // The first shot comes back to the slot another one left at a different opacity: named again.
+        slots[0] = 2;
+        present();
+        assert((population.calls == Calls{{90,0.5f}}));
+        // A model with clips or parts stays with the posed scene, and the type is asked about once.
+        late_population_ = &surfaces;
+        present();
+        assert(late_shots_.empty() && surfaces.asked == 70 && (live == std::vector<Placed>{{90},{80}}));
+        surfaces = {Pool::Plain{2.0f, false}};
+        present();
+        assert(late_shots_.empty() && surfaces.asked == 0);
+        // One that effects follow is posed for them, but its surfaces wait. A shot no pose was found for waits for nothing.
+        pool.plain_read = false;
+        present();
+        assert((live == std::vector<Placed>{{90,true},{80,true}}) && surfaces.asked == 70);
+        assert(late_shots_.size() == 2 && late_shots_[0].slot == 2 && late_shots_[1].slot == 3);
+        assert(model_emitter_samples_.contains(90) && model_emitter_samples_.contains(80));
+        // A bare one leaves the posed scene but keeps its slot, opacity and records. A shot without a facing is not
+        // drawn either way, and an ability's object still takes its spawn's pose, whole.
+        surfaces = {Pool::Plain{2.0f, true}};
+        pool.plain_read = false;
+        projectile_visibility_.at(5).hide.alpha = 0.875f;
+        latest.spawns = {{4}};
+        slots[2] = 1; slots[3] = 0;
+        present();
+        assert((live == std::vector<Placed>{{70}}));
+        assert(late_shots_.size() == 2 && late_shots_[0].current == &latest.shots[0] && late_shots_[0].slot == 2
+            && late_shots_[1].current == &latest.shots[4] && late_shots_[1].slot == 3 && late_shots_[1].pool == &pool);
+        assert((modelled_now_ == std::vector<std::uint64_t>{1,4,5}));
+        assert((population.calls == Calls{{70,0.0f},{80,0.875f}}));
+        assert(!model_emitter_samples_.contains(90) && model_emitter_samples_.contains(70));
+        assert(model_last_posed_tick_.at(4) == 100 && *cached == 130);
+        assert(pool.late.size() == 4);
+        latest.spawns.clear();
     }
     latest.shots.clear();
-    assert(collect(previous,latest).empty());
+    assert(collect(previous,latest).at("authored").flights.empty());
 
     // Preserve the launch type through reflection or shooter removal, including flights
     // hidden by delay, missing observer rows, fog and unavailable model slots.
@@ -417,8 +488,7 @@ class ProjectileProxyGrowth(unittest.TestCase):
                 self.fail('Windows contract requires the native MSVC fixture toolchain')
             self.skipTest('requires C++ compiler')
         harness = harness.replace('"eawr/', '"' + (ROOT / 'include/eawr').as_posix() + '/')
-        with tempfile.TemporaryDirectory(prefix='eawr-projectile-proxy-') as temporary:
-            directory = Path(temporary)
+        with fixture_directory('eawr-projectile-proxy-') as directory:
             cpp = directory / 'proxy_growth.cpp'
             exe = directory / ('proxy_growth.exe' if os.name == 'nt' else 'proxy_growth')
             cpp.write_text(harness)
@@ -488,13 +558,19 @@ __CALL__
         source = (ROOT / 'src/presentation/godot/renderer_instances.cpp').read_text()
         harness = Path(__file__).with_name('shared_idle_skeleton_harness.hpp').read_text()
         header = (ROOT / 'src/presentation/godot/renderer_internal.hpp').read_text()
-        start = header.index('    static void apply_visibility(')
-        harness = harness.replace('__VISIBILITY__', header[start:header.index('\n    }', start) + 6])
-        harness = harness.replace('__FUNCTIONS__', '\n'.join(function(source, signature) for signature in (
+        start = header.index('    [[nodiscard]] static bool shown(')  # apply_visibility asks it and follows it
+        end = header.index('\n    }', header.index('    void request_visibility(', start)) + 6
+        harness = harness.replace('__VISIBILITY__', header[start:end])
+        translation = (ROOT / 'src/presentation/godot/renderer_translation.cpp').read_text()
+        self.assertIn('follow_pose(target, resource->second);', function(source, 'void GodotRenderer::Impl::copy_instance_pose('))
+        harness = harness.replace('__FUNCTIONS__', function(translation, 'void GodotRenderer::Impl::follow_pose(') + '\n' + '\n'.join(
+            function(source, signature) for signature in (
             'GodotRenderer::Impl::SharedIdleSkeleton::~SharedIdleSkeleton(',
             'void GodotRenderer::Impl::prepare_shared_idle_surface(',
             'void GodotRenderer::Impl::release_instance_skeleton(',
+            'void GodotRenderer::Impl::retire_replaced_skeleton(',
             'void GodotRenderer::Impl::detach_shared_idle(',
+            'void GodotRenderer::Impl::give_skeleton(',
             'core::Result<void> GodotRenderer::Impl::bind_skin_pose(',
             'void GodotRenderer::Impl::track_idle_binding(',
             'core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(',
@@ -502,7 +578,12 @@ __CALL__
             'void GodotRenderer::Impl::bind_instance_skin(',
             'void GodotRenderer::Impl::clear_skin_pose(',
             'void GodotRenderer::Impl::set_instance_visible(',
+            'void GodotRenderer::Impl::fading_part_returned(',
             'GodotRenderer::Impl::InstanceMap::iterator GodotRenderer::Impl::remove_instance(')))
+        opening = '} else if (transition == detail::InstanceTransition::replace) {\n'
+        self.assertEqual(source.count(opening), 1)
+        start = source.index(opening) + len(opening)
+        harness = harness.replace('__REPLACE__', source[start:source.index('\n        }\n', start)])
         # Both batching states: sharing must work with hull batching on (the default) and off.
         off, harness = harness.replace('__BATCHING__', 'false'), harness.replace('__BATCHING__', 'true')
         self.run_fixture(off)
@@ -514,9 +595,17 @@ __CALL__
             "join_attach": "shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second->rid);",
             "compose_mark": "if (pose_moved) batch_mark(entity_id);",
             "used_bone_filter": "pose_moved = filter_skin_palette_changes(skin_changes_, resource.skin_used_bones)",
+            "replace_detach": "rendering.instance_attach_skeleton(instance.rid, RID());",
+            "refused_bind_rollback": "pending.prepared = std::move(previous_prepared);",
             "forget_on_removal": "batch_forget(rendering, instance->first, instance->second);",
+            "order_when_shown_again": "if (returns) fading_part_returned(entity);",
+            "matrix_after_short_pose": "if (changed && translation_) follow_pose(entity_id, resource);",
+            "matrix_after_long_pose": "if (result && translation_) follow_pose(entity_id, resource);",
+            "matrix_after_clearing": "follow_pose(entity_id, rested->second);",
+            "matrix_of_a_skeleton": "if (saved && saved->bone == instance->second.bone_transform) return;",
         }
-        replacements = {"used_bone_filter": "pose_moved = true"}
+        replacements = {"used_bone_filter": "pose_moved = true", "matrix_after_clearing": "{}",
+                        "matrix_of_a_skeleton": "if (instance->second.rigid_bone < 0) return;"}
         for name, statement in mutants.items():
             with self.subTest(mutant=name):
                 self.assertEqual(harness.count(statement), 1)
@@ -701,13 +790,13 @@ __DRAW__
 
     def test_fog_delay_and_ended_flights_do_not_request_slots(self):
         source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
-        start = source.index('    struct Flight {', source.index('void BattleEffects::pose_projectile_models'))
+        start = source.index('    for (auto& [name, pool] : model_pools_) pool.flights.clear();', source.index('void BattleEffects::pose_projectile_models'))
         end = source.index('    std::vector<std::uint64_t> ids;', start)
         draw = function(source, 'bool BattleEffects::draw_flying_projectiles(')
         draw_start = draw[draw.index('    const auto earlier ='):draw.index('        const V now =')]
         draw_end = draw[draw.index('    live::retain_flying_projectiles('):draw.rindex('}')]
         header = (ROOT / 'include/eawr/presentation/live/projectiles.hpp').read_text()
-        retain = function(header, 'template <class State>\nvoid retain_flying_projectiles(')
+        retain = function(header, 'template <class State>\nvoid retain_flying_projectiles(std::map<')
         assign = source.index('        for (std::size_t index = 0; index < slots.size();', end)
         interpolate = source.index('            auto pose = live::interpolate_projectile(', assign)
         publish = source.index('            if (!pose) continue;', interpolate)

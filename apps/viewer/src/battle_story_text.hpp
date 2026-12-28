@@ -19,6 +19,12 @@ namespace godot { class CanvasLayer; class Control; class Label; class Node; }
 
 namespace eawr::presentation::godot_backend {
 
+// WGP-209..212: draws the story's objective list as the command bar's objective panel under `parent` (the caller clears it).
+// Shared by the battle and the galaxy map; text ids resolve through `resolve`.
+void draw_objective_panel(godot::Control& parent, const TacticalHud::ObjectivePanelLook& look,
+    const std::vector<sim::galactic::story::Objective>& objectives,
+    const std::function<std::string(const std::string&)>& resolve, const presentation::ui::ReferenceSpace& space);
+
 // A story battle's objectives and screen text (WST-47/48), the battle twin of the galactic StoryTextWidget: it mirrors the
 // events the campaign's battle feed publishes and owns no battle state. The screen text rows follow WGP-207/208 with the
 // tactical HUD's tutorial text look; the objective list is the command bar's objective panel (WGP-209..212). Text ids

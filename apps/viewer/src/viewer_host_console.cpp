@@ -1,8 +1,10 @@
 #include "viewer_host_internal.hpp"
 
 #include "console_overlay.hpp"
+#include "debug_console_option.hpp"
 #include "interface_switch.hpp"
 #include "settings_store.hpp"
+#include "viewer_profile_arguments.hpp"
 
 #include "eawr/presentation/ui/settings.hpp"
 #include "ui/input_routing.hpp"
@@ -17,7 +19,8 @@ void ViewerHost::refresh_console_settings() {
     static const presentation::ui::PlayerSettings defaults{};
     const presentation::ui::PlayerSettings* saved = ActiveSettings::get();
     const presentation::ui::PlayerSettings& settings = saved != nullptr ? *saved : defaults;
-    console_enabled_ = settings.gameplay.developer_console;
+    // DC-11: the launcher's switch can take the console away for this run; it never turns it on over Options > Tweaks.
+    console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments, settings.gameplay.developer_console);
     const std::string key(presentation::ui::console_key(settings));
     console_key_code_ = static_cast<std::int64_t>(OS::get_singleton()->find_keycode_from_string(String::utf8(key.c_str())));
     if (console_ != nullptr) console_->configure(console_key_code_, console_enabled_);

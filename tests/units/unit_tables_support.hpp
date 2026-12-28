@@ -53,6 +53,7 @@ Loaded load(const std::filesystem::path& root, const std::map<std::string, eawr:
 bool has_row(const std::vector<eawr::units::Unresolved>& rows, const std::string_view owner,
              const std::string_view field, const std::string_view value = {});
 void object_weapon_defaults();
+void priority_sets_without_type_references();
 void squadron_container_health();
 void retail_value_rules();
 void living_collision_admission();
@@ -60,6 +61,7 @@ void ship_suitability_content();
 void height_adjusted_aim();
 void fixed_scatter_radius();
 void object_weapon_muzzles();
+void economy_tag_sources();
 void presentation_admission();
 void print_rows(const std::string_view label, const std::vector<eawr::units::Unresolved>& rows);
 void mass_driver_type();
@@ -79,6 +81,8 @@ void hunt_tables();
 void foc_fleet(bool formation_only = false, bool fire_bones_only = false);
 void foc_formation_deceleration(eawr::units::LoadInput input);
 void unit_name_index_contracts();
+void decode_crew_contracts();
+void compare_decode_threads(eawr::units::LoadInput input, std::string_view label);
 int unit_name_index_installed(bool mod);
 int unit_ability_lists_installed(bool mod);
 int unit_script_named_installed(bool mod);

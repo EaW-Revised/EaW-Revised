@@ -416,8 +416,7 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member",
-            "add_tactical": "global"
+            "register_method": "member"
           }
         },
         {
@@ -500,6 +499,13 @@
       "mode": "galactic",
       "title": "Galactic AI evaluator host",
       "bindings": [
+        {
+          "file": "src/script/foc/ai_script_evaluators.cpp",
+          "registrars": {
+            "register_binding": "global",
+            "register_method": "member"
+          }
+        },
         {
           "file": "src/script/foc/discrete_distribution.hpp",
           "registrars": {
@@ -592,8 +598,7 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member",
-            "add_tactical": "global"
+            "register_method": "member"
           }
         },
         {
@@ -685,8 +690,7 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member",
-            "add_tactical": "global"
+            "register_method": "member"
           }
         },
         {
@@ -786,8 +790,7 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member",
-            "add_tactical": "global"
+            "register_method": "member"
           }
         },
         {

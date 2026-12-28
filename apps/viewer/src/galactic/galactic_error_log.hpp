@@ -34,5 +34,6 @@ inline void configure_galactic_tick_hash(platform::LiveGameSession::Options& opt
     const bool forced = os != nullptr && (os->has_environment("EAWR_GALACTIC_TICK_HASH_ALWAYS") || os->has_environment("EAWR_VERIFY_GALACTIC_HASH")
         || os->has_environment("EAWR_VERIFY_SCRIPT_HASH_REUSE"));
     options.state_hash_policy = solo_real_time && !keep_hashes && !forced ? sim::StateHashPolicy::on_demand : sim::StateHashPolicy::always;
+    options.tick_hash_history = 4096; // play reads the last hash only, and a long match must not grow with its length
 }
 } // namespace eawr::presentation::godot_backend

@@ -80,5 +80,6 @@ a test, a tool or a provenance reference still needs it.
 - [gc-story-engine.md](gc-story-engine.md) — the live story engine for campaign plots: what runs, the interim event order, the seams.
 - [galactic-types.md](galactic-types.md) — Original-type galactic movement, population and production values.
 - [game-editions.md](game-editions.md) — Folders of the Steam, GOG and disc editions and how they are found.
+- [submod-patches.md](submod-patches.md) — Small patches of a submod over another mod's files.
 - [vfs.md](vfs.md) — Virtual file system contract.
 - [xml-model.md](xml-model.md) — XML object model and variant resolution.

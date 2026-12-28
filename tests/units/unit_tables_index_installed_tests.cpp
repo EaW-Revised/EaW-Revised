@@ -89,6 +89,7 @@ int unit_name_index_installed(const bool mod) {
     if (!tables) { std::cerr << eawr::core::format_diagnostic(tables.error()) << '\n'; return 1; }
     expect(tables.value().units.size() > 12, "the installed load produced more than the pinned fleet");
     report_tables(tables.value(), mod ? "remake chain" : "stock");
+    compare_decode_threads(input, mod ? "remake chain" : "stock");
     return failures == 0 ? 0 : 1;
 }
 

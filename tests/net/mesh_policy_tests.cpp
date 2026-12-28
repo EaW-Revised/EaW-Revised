@@ -3,12 +3,14 @@
 #include "eawr/net/gns_room.hpp"
 #include "eawr/net/mesh_policy.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -296,6 +298,42 @@ void missing_pledges() {
     expect(delivery_proposal && no_delivery[0].accept(2, *delivery_proposal, 32s), "Receiver pledges but confirmation is lost");
     expect(no_delivery[0].state(50500ms) == MeshLossState::leave, "Missing confirmation cannot wait beyond bounded delivery window plus tolerance");
 }
+// legacy #12368: a pledge that is missing removes a seat only when a majority of the active set no longer hears it.
+void missing_pledge_needs_absence() {
+    const auto start = [](MeshSeats heard) {
+        auto policies = local_views(5, make_reports(5, {{3, 4}}));
+        const auto proposal = announce(policies);
+        expect(proposal && proposal->decider == 0 && proposal->survivors == (seats(5) & ~mesh_seat(4)), "Absence fixture removes e");
+        for (const PeerIndex p : {2U, 3U, 4U}) expect(policies[p].accept(0, *proposal, 32s)
+            && policies[0].acknowledge(p, *proposal, 32s, heard), "c,d,e pledge; b does not");
+        return policies;
+    };
+    const auto all = seats(5);
+    const auto without_b = static_cast<MeshSeats>(all & ~mesh_seat(1));
+    auto gone = start(without_b);
+    const auto confirmed = gone[0].confirmation(40s, without_b);
+    expect(confirmed && confirmed->survivors == (mesh_seat(0) | mesh_seat(2) | mesh_seat(3)), "A seat nobody hears is left out at the cutoff");
+    auto changed = *confirmed; changed.present[2] = all;
+    expect(gone[2].commit(0, changed, 40200ms), "Three of five that lost it are enough");
+    auto refused = start(without_b); static_cast<void>(refused[0].confirmation(40s, without_b));
+    changed.present[3] = all;
+    expect(!refused[3].commit(0, changed, 40200ms) && refused[3].state() == MeshLossState::agreeing, "Two of five are not");
+
+    auto heard = start(all);
+    expect(!heard[0].confirmation(40s, without_b) && heard[0].state() == MeshLossState::agreeing, "A seat the others hear is not left out");
+    for (const PeerIndex p : {2U, 3U}) expect(heard[0].acknowledge(p, *heard[0].decision(), 43s, without_b), "Repeated pledges replace the lists");
+    const auto late = heard[0].confirmation(43s, without_b);
+    expect(late && late->pledges == without_b && !(late->survivors & mesh_seat(1)), "It is left out once a majority lost it");
+    for (const PeerIndex p : {2U, 3U}) expect(heard[p].commit(0, *late, 43200ms) && heard[p].state() == MeshLossState::settling, "Pledged seats still take it");
+
+    auto present = start(all);
+    expect(!present[0].confirmation(45s, all) && !present[0].acknowledge(1, *present[0].decision(), 46s, all), "No pledge counts after the wait");
+    expect(present[0].state(50500ms) == MeshLossState::leave, "Without proof nobody confirms and the wait stays bounded");
+    // What a receiver believes counts, not what the confirmation names.
+    expect(mesh_confirmation_proven(*confirmed, without_b, {}) && mesh_confirmation_proven(*confirmed, static_cast<MeshSeats>(without_b & ~mesh_seat(4)), {})
+        && !mesh_confirmation_proven(*confirmed, static_cast<MeshSeats>(mesh_seat(0) | mesh_seat(2)), {}) && !mesh_confirmation_proven(*confirmed, mesh_seat(1), {}),
+        "Only believed pledges prove a confirmation");
+}
 void agreed_restoration() {
     auto policies = local_views(4, make_reports(4, {{1, 2}}, false));
     auto healed = make_reports(4, {});
@@ -437,6 +475,68 @@ void majority_cliques() {
     const auto confirmed = policies[0].confirmation(40s);
     expect(confirmed && confirmed->survivors == earlier, "Equal-size clique ties follow lowest seat order, not numeric mask value");
     for (const PeerIndex p : {0U, 3U, 4U, 5U}) expect(policies[p].commit(0, *confirmed, 40200ms), "Winning clique commits one survivor set");
+}
+// #3697: every loss graph of four to six seats in which nobody still reaches everybody, so only the majority-clique rule can decide.
+// The expected set comes from a plain search over seat lists, not from the policy's masks.
+MeshSeats strict_majority_clique(std::uint32_t count, const std::vector<std::vector<bool>>& lost) {
+    std::vector<PeerIndex> best, chosen;
+    const std::function<void(PeerIndex)> grow = [&](PeerIndex next) {
+        // Seat lists grow in ascending order and the lower seat is tried first: the first list of a size is the earliest one.
+        if (chosen.size() > best.size()) best = chosen;
+        for (PeerIndex seat = next; seat < count; ++seat) {
+            if (std::any_of(chosen.begin(), chosen.end(), [&](PeerIndex held) { return lost[held][seat]; })) continue;
+            chosen.push_back(seat); grow(seat + 1); chosen.pop_back();
+        }
+    };
+    grow(0);
+    MeshSeats result{};
+    if (best.size() * 2 > count) for (const auto seat : best) result = static_cast<MeshSeats>(result | mesh_seat(seat));
+    return result;
+}
+void exhaustive_majority_cliques() {
+    std::size_t decided = 0, undecided = 0;
+    for (std::uint32_t count = 4; count <= 6; ++count) {
+        std::vector<Pair> pairs;
+        for (PeerIndex a = 0; a < count; ++a) for (PeerIndex b = a + 1; b < count; ++b) pairs.emplace_back(a, b);
+        for (std::uint32_t graph = 1; graph < (1U << pairs.size()); ++graph) {
+            std::vector<Pair> cut;
+            std::vector<std::vector<bool>> lost(count, std::vector<bool>(count));
+            for (std::size_t i = 0; i < pairs.size(); ++i) if (graph & (1U << i)) {
+                cut.push_back(pairs[i]); lost[pairs[i].first][pairs[i].second] = lost[pairs[i].second][pairs[i].first] = true;
+            }
+            if (std::any_of(lost.begin(), lost.end(), [](const auto& row) { return std::none_of(row.begin(), row.end(), [](bool gone) { return gone; }); })) continue;
+            const auto expected = strict_majority_clique(count, lost);
+            auto policies = local_views(count, make_reports(count, cut));
+            // Seats with partial views may nominate different cliques. Each proposal travels over open pairs only, lowest decider first.
+            std::vector<std::optional<MeshLossDecision>> proposals(count);
+            for (PeerIndex p = 0; p < count; ++p) proposals[p] = policies[p].decide(32s);
+            for (PeerIndex decider = 0; decider < count; ++decider) {
+                if (!proposals[decider]) continue;
+                expect(proposals[decider]->rule == MeshLossRule::majority_clique && proposals[decider]->decider == decider, "Only the clique rule can nominate");
+                for (PeerIndex p = 0; p < count; ++p)
+                    if ((p == decider || !lost[p][decider]) && policies[p].accept(decider, *proposals[decider], 32s))
+                        static_cast<void>(policies[decider].acknowledge(p, *proposals[decider], 32s));
+            }
+            std::size_t confirmations = 0;
+            for (PeerIndex decider = 0; decider < count; ++decider) {
+                if (!proposals[decider]) continue;
+                const auto confirmed = policies[decider].confirmation(40s);
+                if (!confirmed) continue;
+                ++confirmations;
+                expect(confirmed->survivors == expected, "The confirmed set is the largest majority clique, ties to the lowest seats");
+                for (PeerIndex p = 0; p < count; ++p)
+                    if (p == decider || !lost[p][decider]) static_cast<void>(policies[p].commit(decider, *confirmed, 40200ms));
+            }
+            expect(confirmations == (expected ? 1U : 0U), "One survivor set where a majority clique exists, none otherwise");
+            for (PeerIndex p = 0; p < count; ++p) {
+                const bool survives = (expected & mesh_seat(p)) != 0;
+                expect(policies[p].state(50600ms) == (survives ? MeshLossState::settling : MeshLossState::leave), "Survivors settle together and every other seat leaves");
+            }
+            ++(expected ? decided : undecided);
+        }
+    }
+    expect(decided != 0 && undecided != 0, "Both outcomes were enumerated");
+    std::cout << "clique-path loss graphs: " << decided << " with a majority clique, " << undecided << " without\n";
 }
 void minimum_survivors() {
     auto policies = local_views(5, make_reports(5, {{1, 2}, {1, 3}, {1, 4}, {2, 3}, {3, 4}}));
@@ -662,6 +762,15 @@ void room_fixture() {
     expect(b->roster().state == GnsRoomState::locked && b->roster().slots[0].state == GnsRoomSlotState::held, "Locked host loss preserves room");
     require(refill->send(2, blob)); expect(require(b->poll()).has_value(), "Survivor signalling continues without host");
     expect(!room.attach(0, "forged-host"), "Held slot requires same identity");
+    expect(!room.hand_over(0, "newcomer") && !room.hand_over(1, "newcomer") && !room.hand_over(3, "newcomer"),
+        "Neither the host's seat, an attached seat nor a seat outside the room is handed over");
+    require(room.disconnect(1));
+    expect(!room.hand_over(1, "refill") && !room.hand_over(1, "b") && !room.hand_over(1, "second"),
+        "A kicked identity, one in the room and the seat's own player cannot take the seat");
+    const auto newcomer = require(room.hand_over(1, "newcomer"));
+    expect(newcomer->status() && !refill->status() && !room.attach(1, "second") && !refill->repair_attachment(1),
+        "The former player's attachment and return end with the handover");
+    expect(b->roster().slots[1].identity == "newcomer" && b->roster().state == GnsRoomState::locked, "Everybody sees the new player");
     const auto returned = require(room.attach(0, "host"));
     expect(!host->status() && returned->status().has_value(), "Returning host has fresh attachment");
     time_now += 60s; expect(!b->status() && !returned->send(2, blob), "Room lease expires");
@@ -710,8 +819,8 @@ void timing() {
 }
 int main() {
     try {
-        formation(); loss_agreement(); exhaustive_losses(); review_regressions(); missing_pledges(); agreed_restoration();
-        majority_cliques(); minimum_survivors(); architect_regressions(); room_fixture(); threaded_signals(); timing();
+        formation(); loss_agreement(); exhaustive_losses(); review_regressions(); missing_pledges(); missing_pledge_needs_absence(); agreed_restoration();
+        majority_cliques(); exhaustive_majority_cliques(); minimum_survivors(); architect_regressions(); room_fixture(); threaded_signals(); timing();
         std::cout << "mesh policy and room fixture contracts passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

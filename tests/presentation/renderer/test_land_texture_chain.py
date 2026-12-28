@@ -1,4 +1,4 @@
-"""Land compose texture chain structure (MT-02, legacy #6723)."""
+"""Land compose texture chain structure (MT-02 and MT-04, legacy #6723 and #6725)."""
 
 import pathlib
 import unittest
@@ -18,11 +18,13 @@ class LandTextureChainStructure(unittest.TestCase):
         helper = helper[:helper.index("\n}\n")]
         self.assertIn("assets::load_texture(", helper)
         self.assertLess(helper.index("assets::load_texture("), helper.index("apply_galactic_chain("))
-        # The base texture follows the space policy (effect phase, never file or mod name); the family normal maps get
-        # the normal chain; the held copy is keyed by path and policy so one file wanted by two effects is two entries.
-        self.assertIn("texture_processing_for(*selector)", text)
-        self.assertIn("normal_binding_names(*selector)", text)
-        self.assertIn("TextureProcessing::normal_mip_chain", text)
+        # The base texture follows the space policy (effect phase, never file or mod name), which has a chain for the
+        # see-through effects too: the grass and the bushes of a mod often ship as one level. The family's further textures
+        # get theirs; the held copy is keyed by path and policy so one file wanted by two effects is two entries.
+        self.assertIn(": space_base_processing_for(*selector);", text)
+        self.assertNotIn(": texture_processing_for(*selector)", text)
+        self.assertIn("sampled_bindings(*selector)", text)
+        self.assertIn("binding_processing_for(slot.normal)", text)
         self.assertEqual(text.count("load_placement_texture(*filesystem"), 2)
         self.assertEqual(text.count("ComposeTextureCache::key("), 2)
 

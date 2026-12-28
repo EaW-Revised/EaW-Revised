@@ -1,14 +1,29 @@
 // #7869: humans joining a loaded multiplayer save (SeatAdmit, the load prologue), and leaving / rejoining afterwards.
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "eawr/campaign/galactic_ai_services.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/galactic/observer.hpp"
+#include "galactic_ai_actions.hpp"
+#include "galactic_ai_economic_replay.hpp"
+#include "galactic_ai_intent_commit.hpp"
+#include "galactic_ai_outbox.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -331,9 +346,638 @@ void amended_lockstep() {
         expect(hashes == reference, "every worker count gives the same hashes");
     }
 }
+// WGS-P10: a faction no human had is taken over in a loaded campaign with per-player views. The newcomer gets the view and the discovery
+// service every human has, on every peer and worker count, and a save of that game keeps them.
+void joiner_has_a_view() {
+    auto config = saved_setup();
+    auto& observer = config.observer.emplace();
+    observer.human_observers = {1};
+    for (const auto& player : config.players) {
+        galactic::ObserverPlayer row; row.player = player.player_id; row.ai = player.player_id != 1; row.minimum_visible_base_level = 1;
+        observer.players.push_back(row);
+    }
+    for (const auto& planet : config.planets) {
+        galactic::ObserverPlanet row; row.planet = planet.id;
+        row.allegiance = row.target_owner = row.current_owner = row.current_controller = planet.owner;
+        observer.planets.push_back(row);
+    }
+    std::set<std::uint64_t> types;
+    for (const auto& fleet : config.fleets) for (const auto& member : fleet.members) types.insert(member.type);
+    for (const auto type : types) { galactic::ObserverType row; row.type = type; observer.types.push_back(row); }
+    const std::vector<galactic::ObserverHome> homes{{1, std::nullopt}};
+    check(galactic::initialize_campaign_observers(config, homes));
+    const auto owned = [&](const std::uint32_t player) {
+        return std::count_if(config.planets.begin(), config.planets.end(), [&](const auto& row) { return row.owner == player; }); };
+    expect(owned(2) > 0, "the taken-over faction owns a planet");
+    const auto discovered = [](const campaign::GameSession& game, const std::uint32_t player) {
+        const auto view = game.galaxy().view_snapshot({player});
+        return view ? std::count_if(view->observations().begin(), view->observations().end(), [](const auto& row) { return row.discovered; }) : -1; };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto bytes = saved_bytes(config, executor);
+        auto unchanged = resume(bytes, config, {1}, executor).session;
+        expect(!unchanged.galaxy().view_snapshot({2}) && unchanged.galaxy().snapshot()->observer()->human_observers == std::vector<std::uint32_t>{1},
+            "a joiner on a faction that has humans adds no view");
+        auto host = resume(bytes, config, {2, 2}, executor).session;
+        auto guest = resume(bytes, config, {2, 2}, executor).session;
+        const auto view = host.galaxy().view_snapshot({2});
+        expect(view && view->view_player() == 2, "the joiner's faction has a view before the first tick");
+        if (!view) return;
+        const auto& table = *host.galaxy().snapshot()->observer();
+        expect(table.human_observers == std::vector<std::uint32_t>({1, 2}) && !table.players[1].ai && table.players[2].ai,
+            "the faction observes as a human once, the other AI factions stay as they were");
+        expect(!host.galaxy().view_snapshot({3}), "an AI faction still has no view");
+        std::vector<std::string> hashes{host.state_sha256()};
+        for (int tick = 0; tick < 4; ++tick) {
+            (void)take(host.step(executor)); (void)take(guest.step(executor));
+            expect(host.state_sha256() == guest.state_sha256(), "both peers hash the same after every tick");
+            hashes.push_back(host.state_sha256());
+        }
+        expect(discovered(host, 2) >= owned(2), "the joiner's own planets are discovered");
+        const auto again = take(cp::save_game_checkpoint(host, cp::game_identities(config)));
+        auto loaded = take(cp::load_game_checkpoint(again, cp::game_identities(config), load_options(), executor));
+        expect(loaded.session.state_sha256() == host.state_sha256() && discovered(loaded.session, 2) == discovered(host, 2),
+            "a save of the amended game keeps the joiner's view");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same hashes with a joiner's view");
+    }
+}
+using eawr::sim::math::Fixed;
+Fixed f(const std::int64_t value) { return take(Fixed::from_integer(value)); }
+// The four factions with a production service: every planet offers one type, 100 credits and 5 seconds. `pay_as_you_go`: the campaign
+// constant for humans. `factor`: the difficulty's credit multiplier of the AI factions.
+galactic::GalacticSetup buying_setup(const bool pay_as_you_go, const Fixed factor = f(1)) {
+    auto config = saved_setup();
+    config.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
+    config.player_economy.emplace(); config.fiscal = galactic::FiscalSetup{f(100000), {}, {}}; config.production.emplace();
+    config.production->maximum_human_queue = 5;
+    config.rules.fiscal_cycle_frames = 3000; config.rules.maximum_fleet_movement_distance = f(10000);
+    for (const auto& player : config.players) {
+        const bool human = player.player_id == 1;
+        config.player_economy->players.push_back({player.player_id, f(1000), f(100000), 2, 5});
+        config.fiscal->players.push_back({player.player_id, true, human ? f(1) : factor});
+        config.production->players.push_back({player.player_id, human, !human || pay_as_you_go, human, f(50), f(0), {}, {}, {}, {}});
+    }
+    for (const auto& planet : config.planets) {
+        config.fiscal->planets.push_back({planet.id, f(0)});
+        galactic::PlanetProduction row; row.planet = planet.id; row.target_owner = row.starbase_owner = row.ground_occupier = planet.owner;
+        row.space_level = 1; row.maximum_space_level = 5; row.ground_slots = row.space_slots = 3; row.maximum_ground_forces = 10;
+        row.enabled = row.surface_accessible = true;
+        galactic::ProductionOffer type; type.type = 1000; type.price = type.authored_price = f(100); type.seconds = f(5); type.tech = 2; type.population = f(1);
+        type.affiliated = type.direct_build_allowed = true;
+        row.offers.push_back(type); config.production->planets.push_back(row);
+    }
+    return config;
+}
+galactic::PlanetId home_of(const galactic::GalacticSetup& config, const std::uint32_t player) {
+    return std::find_if(config.planets.begin(), config.planets.end(), [&](const auto& row) { return row.owner == player; })->id;
+}
+galactic::ProductionPlayer policy(const campaign::GameSession& game, const std::uint32_t player) {
+    const auto& rows = game.galaxy().snapshot()->production()->players;
+    return *std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player; });
+}
+std::vector<galactic::ProductionEntry> queue_at(const campaign::GameSession& game, const galactic::PlanetId planet) {
+    const auto& rows = game.galaxy().snapshot()->production()->planets;
+    return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == planet; })->queues[0];
+}
+Fixed credits_of(const campaign::GameSession& game, const std::uint32_t player) {
+    const auto& rows = game.galaxy().snapshot()->player_economy()->players;
+    return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player; })->credits;
+}
+galactic::ProductionCommand order_at(const galactic::PlanetId planet, const galactic::ProductionAction action) {
+    return {planet, 1000, action, galactic::ProductionDomain::ground, 0, {}};
+}
+// Whoever takes a faction the AI began with, as a save loads, buys with it under a human's rules, and the AI has its own again when the last
+// human has left. `pay_as_you_go`: the campaign constant. With it work under way still has bills; none of a human's may reach the AI, whose
+// ledger does not know them (this session has no ledger at all, so such a bill would end the tick).
+void taken_faction_buys() {
+    for (const bool pay_as_you_go : {false, true}) {
+        const auto config = buying_setup(pay_as_you_go);
+        const auto home = home_of(config, 2);
+        const auto queue = [&](const campaign::GameSession& game) { return queue_at(game, home); };
+        const auto credits = [](const campaign::GameSession& game) { return credits_of(game, 2); };
+        const auto buy = order_at(home, galactic::ProductionAction::buy);
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto bytes = saved_bytes(config, executor);
+            auto untouched = resume(bytes, config, {1}, executor).session; // an extra human on the faction that has humans
+            (void)take(untouched.step(executor));
+            expect(!policy(untouched, 2).human && policy(untouched, 2).pay_as_you_go && !policy(untouched, 2).uses_population_cap
+                && policy(untouched, 1).human && policy(untouched, 1).pay_as_you_go == pay_as_you_go, "a faction nobody takes keeps its rules");
+            auto game = resume(bytes, config, {2}, executor).session; // seat 13 takes faction 2
+            std::vector<std::string> hashes;
+            const auto step = [&] { (void)take(game.step(executor)); hashes.push_back(game.state_sha256()); };
+            const auto kept = [&](const char* what) {
+                const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+                auto loaded = take(cp::load_game_checkpoint(saved, cp::game_identities(config), load_options(), executor));
+                expect(loaded.session.state_sha256() == game.state_sha256()
+                    && take(cp::save_game_checkpoint(loaded.session, cp::game_identities(config))) == saved, what);
+                const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), load_options(), executor, bytes));
+                expect(replayed.session.state_sha256() == game.state_sha256(), what);
+            };
+            step();
+            expect(policy(game, 2).human && policy(game, 2).pay_as_you_go == pay_as_you_go && policy(game, 2).uses_population_cap,
+                "a human's rules from the takeover on");
+            expect(!policy(game, 3).human && policy(game, 3).pay_as_you_go, "the other AI factions keep theirs");
+            check(game.submit({{game.completed_tick(), {13}, 1}, buy})); step();
+            expect(queue(game).size() == 1 && queue(game).front().builder == 2 && queue(game).front().pay_as_you_go == pay_as_you_go,
+                "what the new person orders is built");
+            expect(pay_as_you_go ? credits(game) > f(900) : credits(game) == f(900), "and paid the way a human pays");
+            kept("a save of the taken faction loads and replays");
+            step();
+            check(game.submit({{game.completed_tick(), {13}, 2}, galactic::SeatLeave{}})); step();
+            expect(!policy(game, 2).human && policy(game, 2).pay_as_you_go && !policy(game, 2).uses_population_cap,
+                "the AI's rules again after the last human, without a census too");
+            expect(queue(game).size() == 1 && !queue(game).front().pay_as_you_go && credits(game) > f(899) && credits(game) < f(901),
+                "the work goes on and is paid");
+            kept("a save after the last human has left loads and replays");
+            for (int tick = 0; tick < 4; ++tick) step();
+            check(game.submit({{game.completed_tick(), {13}, 3}, galactic::SeatRejoin{}})); step();
+            expect(policy(game, 2).human && policy(game, 2).pay_as_you_go == pay_as_you_go, "and a human's when that person returns");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "every worker count gives the same hashes");
+        }
+    }
+}
+// The last human leaves with work still being paid for. An order the account covers is paid and goes on; one it cannot cover is cancelled
+// with what was paid for it. Nobody gets more back than was paid, and no bill is left for the AI.
+void unpaid_orders_at_departure() {
+    struct Case { std::int64_t credits; std::size_t kept; const char* what; };
+    const auto near = [](const Fixed value, const Fixed wanted) { // the bills of single frames round down
+        return value.raw() <= wanted.raw() + Fixed::scale / 1000 && value.raw() >= wanted.raw() - Fixed::scale / 1000; };
+    for (const auto& sample : {Case{0, 0, "nothing paid"}, Case{50, 0, "a part paid, the rest not covered"},
+             Case{130, 1, "the first order covered, the waiting one not"}, Case{1000, 2, "both covered"}}) {
+        auto config = buying_setup(true, f(2)); // the AI's factor must not touch a human's refund either
+        config.player_economy->players[1].credits = f(sample.credits);
+        const auto home = home_of(config, 2);
+        const std::string what = std::string("unpaid orders, ") + sample.what + ": ";
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto bytes = saved_bytes(config, executor);
+            auto game = resume(bytes, config, {2}, executor).session;
+            std::vector<std::string> hashes; std::uint64_t sequence{}; std::size_t cancelled{};
+            const auto step = [&] {
+                (void)take(game.step(executor)); hashes.push_back(game.state_sha256());
+                for (const auto& event : game.galaxy().snapshot()->events())
+                    if (event.kind == galactic::GalacticEventKind::production_cancelled) { ++cancelled; expect(event.subject == home && event.value == 1000, what + "the notice names the planet and the type"); }
+            };
+            const auto send = [&](galactic::CommandPayload payload) {
+                check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); step(); };
+            step();
+            send(order_at(home, galactic::ProductionAction::buy)); send(order_at(home, galactic::ProductionAction::buy));
+            for (int tick = 0; tick < 30; ++tick) step();
+            const auto before = queue_at(game, home);
+            expect(before.size() == 2 && before[0].pay_as_you_go && before[1].pay_as_you_go && cancelled == 0, what + "two orders on the way");
+            expect(sample.credits == 0 ? credits_of(game, 2) == f(0) : credits_of(game, 2) < f(sample.credits - 10), what + "the first is being paid for");
+            send(galactic::SeatLeave{});
+            const auto after = queue_at(game, home);
+            expect(after.size() == sample.kept && cancelled == 2 - sample.kept, what + "the orders the account covers are kept, the others end with their notice");
+            expect(std::none_of(after.begin(), after.end(), [](const auto& entry) { return entry.pay_as_you_go; }), what + "no bill is left for the AI");
+            expect(near(credits_of(game, 2), f(sample.credits - 100 * static_cast<std::int64_t>(sample.kept))), what + "a kept order costs its price, a cancelled one nothing");
+            const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+            const auto loaded = take(cp::load_game_checkpoint(saved, cp::game_identities(config), load_options(), executor));
+            const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), load_options(), executor, bytes));
+            expect(loaded.session.state_sha256() == game.state_sha256() && replayed.session.state_sha256() == game.state_sha256(), what + "the save loads and replays");
+            send(galactic::SeatRejoin{});
+            while (!queue_at(game, home).empty()) {
+                const auto size = queue_at(game, home).size();
+                send(order_at(home, galactic::ProductionAction::cancel_index));
+                if (queue_at(game, home).size() >= size) { expect(false, what + "the returning human cancels"); break; }
+            }
+            expect(near(credits_of(game, 2), f(sample.credits)), what + "a returning human gets back what was paid and no more");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, what + "every worker count gives the same hashes");
+        }
+    }
+}
+// WGEP-16/46: the difficulty's credit factor is a computer player's. A human who took its faction gets refunds and income as they are, and the
+// factor is the AI's again after the last human has left.
+void taken_faction_credits() {
+    const eawr::sim::InlineExecutor executor;
+    auto config = buying_setup(false, f(2));
+    for (auto& planet : config.fiscal->planets) planet.credits = f(30);
+    config.rules.fiscal_cycle_frames = 6;
+    const auto home = home_of(config, 2);
+    const auto bytes = saved_bytes(config, executor);
+    auto taken = resume(bytes, config, {2}, executor).session;
+    auto untouched = resume(bytes, config, {1}, executor).session;
+    expect(credits_of(taken, 2) == credits_of(untouched, 2), "both games begin with the same account");
+    const auto start = credits_of(taken, 2);
+    for (int tick = 0; tick < 12; ++tick) { (void)take(taken.step(executor)); (void)take(untouched.step(executor)); }
+    const auto human = credits_of(taken, 2).raw() - start.raw(), computer = credits_of(untouched, 2).raw() - start.raw();
+    expect(human > 0 && computer == 2 * human, "a human's income is not multiplied, the AI's is");
+    expect(credits_of(taken, 3) == credits_of(untouched, 3), "another AI faction keeps its factor");
+    expect(taken.galaxy().credit_multiplier(2) == f(1) && taken.galaxy().credit_multiplier(3) == f(2) && untouched.galaxy().credit_multiplier(2) == f(2),
+        "the factor follows who plays the faction");
+
+    config.rules.fiscal_cycle_frames = 3000;
+    auto game = resume(saved_bytes(config, executor), config, {2}, executor).session;
+    std::uint64_t sequence{};
+    const auto send = [&](galactic::CommandPayload payload) {
+        check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); (void)take(game.step(executor)); };
+    (void)take(game.step(executor));
+    const auto balance = credits_of(game, 2);
+    send(order_at(home, galactic::ProductionAction::buy));
+    expect(credits_of(game, 2).raw() == balance.raw() - f(100).raw(), "the order is paid in full");
+    send(order_at(home, galactic::ProductionAction::cancel_index));
+    expect(queue_at(game, home).empty() && credits_of(game, 2) == balance, "and its refund is what was paid");
+    send(galactic::SeatLeave{});
+    expect(game.galaxy().credit_multiplier(2) == f(2), "the AI has its factor back after the last human");
+    send(galactic::SeatRejoin{});
+    expect(game.galaxy().credit_multiplier(2) == f(1), "and a returning human none again");
+}
+namespace foc = eawr::script::foc;
+namespace ga = foc::galactic_ai;
+namespace auth = eawr::script::authoritative;
+// The native AI's state with its real purchase and funding owners for faction 2; the other owners hold nothing. The AI's credit factor is two.
+struct EmptyOwner final : ga::StateContributor {
+    explicit EmptyOwner(std::string value) : name(std::move(value)) {}
+    std::string name;
+    eawr::core::Result<ga::NativeState> capture() const override {
+        ga::NativeState state; state.components[name] = {1};
+        return eawr::core::Result<ga::NativeState>::success(std::move(state));
+    }
+    eawr::core::Result<void> restore(const ga::NativeState&) override { return eawr::core::Result<void>::success(); }
+    eawr::core::Result<std::string> state_hash() const override { return eawr::core::Result<std::string>::success(name); }
+};
+struct NativeAi {
+    galactic::GalacticSession* world{};
+    std::shared_ptr<foc::ai::GalacticFunding> funding;
+    std::shared_ptr<ga::NativeActions> actions;
+    // An order of the AI itself, paid from its ledger.
+    eawr::sim::EntityId order(const galactic::PlanetId planet, const std::uint64_t goal) {
+        check(funding->reserve(2, {goal, 1, f(100), {}, {}, {}}));
+        ga::ActionRequest request; request.kind = ga::ActionKind::produce; request.player = 2; request.target = planet; request.type = 1000;
+        const auto accepted = take(actions->admit_paid(request, goal));
+        expect(accepted.admitted, "the AI orders");
+        return accepted.request;
+    }
+};
+eawr::core::Result<void> install_native_ai(campaign::GameSession& game, NativeAi& ai) {
+    const auto installed = campaign::install_composed_galactic_ai(game, [&ai](galactic::GalacticSession& world) {
+        ai.world = &world;
+        ai.funding = std::make_shared<foc::ai::GalacticFunding>();
+        const std::array policy{foc::ai::EvaluatedFundingTemplate{1, {{1, f(1)}}, {}}};
+        check(ai.funding->initialize(2, policy, f(1000)));
+        ai.actions = std::make_shared<ga::NativeActions>(world, ai.funding, ga::NativeActions::Placement{},
+            std::map<galactic::PlayerId, Fixed>{{2, f(2)}, {3, f(2)}, {4, f(2)}}, ga::NativeActions::GoalResolver{}, nullptr,
+            [](auto) { return eawr::core::Result<Fixed>::success(f(100)); });
+        ai.actions->bind_handlers();
+        const auto empty = [](const char* name) { return std::make_shared<EmptyOwner>(name); };
+        campaign::GalacticAiContributors owners;
+        owners.lifecycle = empty("galactic-ai-lifecycle"); owners.perception = empty("GALACTIC_PERCEPTION"); owners.goals = empty("galactic-goals");
+        owners.execution = empty("galactic-execution"); owners.funding = ai.funding; owners.production = ai.actions;
+        owners.validate_funding = [](const auto&) { return eawr::core::Result<void>::success(); };
+        return eawr::core::Result<campaign::GalacticAiContributors>::success(std::move(owners));
+    });
+    return installed ? eawr::core::Result<void>::success() : eawr::core::Result<void>::failure(installed.error());
+}
+cp::GameLoadOptions native_load_options(NativeAi& ai) {
+    auto options = load_options();
+    options.configure_session = [](campaign::GameSession& game) {
+        return game.configure_native_replay_owners([](galactic::GalacticSession& world) {
+            ga::NativeActions::bind_economic_replay_owners(world); return eawr::core::Result<void>::success(); });
+    };
+    options.configure_native_ai = [&ai](campaign::GameSession& game) { return install_native_ai(game, ai); };
+    return options;
+}
+Fixed paid_for(const galactic::ProductionEntry& entry) { // of an order still being paid for
+    namespace math = eawr::sim::math;
+    return take(math::multiply(entry.price, take(math::subtract(f(1), take(math::divide(entry.last_remaining, entry.full_seconds))))));
+}
+Fixed twice(const Fixed value) { return Fixed::from_raw(2 * value.raw()); }
+// #12717: work a human paid for goes on under the AI after the last human has left. The save made right then loads with the native AI's
+// own check of its purchases: its ledger owes nothing for that work. What the AI itself ordered keeps the full check.
+void paid_orders_left_for_the_ai() {
+    struct Case { bool human, ai, cancelled; const char* what; };
+    for (const bool pay_as_you_go : {false, true}) for (const auto& sample : {Case{true, false, false, "a human's order"},
+             Case{false, true, false, "work the AI began"}, Case{true, true, false, "both"}, Case{false, true, true, "work the AI had cancelled too late"}}) {
+        if (sample.cancelled && pay_as_you_go) continue; // that cancellation takes effect
+        const auto config = buying_setup(pay_as_you_go, f(2));
+        const auto home = home_of(config, 2);
+        const std::string what = std::string("paid work, ") + sample.what + (pay_as_you_go ? ", paid on the way: " : ", paid at the order: ");
+        const std::size_t orders = (sample.human ? 1U : 0U) + (sample.ai ? 1U : 0U);
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto run = [&](campaign::GameSession& game, const int ticks) { for (int tick = 0; tick < ticks; ++tick) (void)take(game.step(executor)); };
+            NativeAi first, second, third, fourth;
+            auto start = take(campaign::GameSession::create(config));
+            check(install_native_ai(start, first)); run(start, 1);
+            const auto build = sample.ai ? first.order(home, 7) : eawr::sim::EntityId{};
+            run(start, 20);
+            if (sample.ai) expect(first.actions->purchases().at(build).billed > Fixed{}, what + "the AI has paid a part");
+            const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+            auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(second), executor)).session;
+            check(game.admit_human_seats(std::vector<galactic::PlayerId>{2})); run(game, 1);
+            if (sample.cancelled) { // the AI's cancellation fell due after the takeover: a human who pays at the order keeps the work
+                check(second.actions->finish_task(build, false));
+                check(second.actions->apply_delivery(ga::NativeActions::Delivery{galactic::GalacticSession::NativeProductionOutcome{2, build, 0, false}}));
+                expect(second.actions->purchases().at(build).failed && queue_at(game, home).size() == 1, what + "the AI has written it off, the work goes on");
+            }
+            if (sample.human) check(game.submit({{game.completed_tick(), {13}, 1}, order_at(home, galactic::ProductionAction::buy)}));
+            run(game, 20);
+            check(game.submit({{game.completed_tick(), {13}, 2}, galactic::SeatLeave{}})); run(game, 1);
+            const auto left = queue_at(game, home);
+            expect(!policy(game, 2).human && left.size() == orders && std::none_of(left.begin(), left.end(), [](const auto& row) { return row.pay_as_you_go; }),
+                what + "the work is paid for and stays");
+            if (sample.ai) expect(second.actions->purchases().at(build).remaining != left.front().last_remaining, what + "it went on after the AI's last bill");
+            const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+            auto loaded = cp::load_game_checkpoint(saved, cp::game_identities(config), native_load_options(third), executor);
+            expect(loaded.has_value(), what + "the save loads" + (loaded ? std::string{} : ": " + loaded.error().message));
+            if (!loaded) break;
+            auto& again = loaded.value().session;
+            expect(again.state_sha256() == game.state_sha256() && take(cp::save_game_checkpoint(again, cp::game_identities(config))) == saved,
+                what + "it is the same game");
+            auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), native_load_options(fourth), executor, bytes));
+            expect(replayed.session.state_sha256() == game.state_sha256(), what + "its recording gives the same game");
+            // The AI's own next order is still checked against its purchase.
+            const auto without = take(fourth.actions->capture());
+            (void)fourth.order(home, 8);
+            const auto refused = fourth.actions->restore(without);
+            expect(!refused && refused.error().message.find("no reconstructed purchase") != std::string::npos, what + "an order of the AI without its purchase is refused");
+            check(fourth.actions->restore(take(fourth.actions->capture())));
+            for (int tick = 0; tick < 330; ++tick) { run(game, 1); run(again, 1); }
+            expect(again.state_sha256() == game.state_sha256() && queue_at(game, home).empty(), what + "the work is finished, alike in both games");
+            if (sample.ai) expect(second.actions->purchases().at(build).completed && third.actions->purchases().at(build).completed, what + "the AI hears of it");
+            if (reference.empty()) reference = game.state_sha256();
+            expect(game.state_sha256() == reference, what + "every worker count gives the same game");
+        }
+    }
+}
+using JournalRows = std::vector<std::vector<std::uint8_t>>;
+JournalRows journaled(const galactic::GalacticSession& world, const galactic::NativeEffectKind kind) {
+    JournalRows rows;
+    for (const auto& effect : world.native_effects()) if (effect.kind == kind) rows.push_back(effect.payload);
+    return rows;
+}
+// WGA-100: the native AI's own money paths. A script's Give_Money, the AI's cash action and the refund of a task it gives up reach a human's
+// account as they are; the AI's factor is the AI's. The journal holds the factor that applied and replays to the same game.
+void native_payments_to_a_taken_faction() {
+    const eawr::sim::InlineExecutor executor;
+    const auto config = buying_setup(true, f(2));
+    const auto home = home_of(config, 2);
+    NativeAi first;
+    auto start = take(campaign::GameSession::create(config));
+    check(install_native_ai(start, first)); (void)take(start.step(executor));
+    const auto build = first.order(home, 7);
+    while (paid_for(queue_at(start, home).front()) < f(39)) (void)take(start.step(executor));
+    const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+    for (const bool taken : {true, false}) {
+        const std::string what = taken ? "a human on the faction: " : "the AI on the faction: ";
+        const auto factor = taken ? f(1) : f(2);
+        const auto scaled = [&](const Fixed value) { return taken ? value : twice(value); };
+        NativeAi ai, copy;
+        auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(ai), executor)).session;
+        if (taken) check(game.admit_human_seats(std::vector<galactic::PlayerId>{2}));
+        (void)take(game.step(executor));
+        auto balance = credits_of(game, 2);
+        const auto booked = [&](const Fixed wanted, const char* label) {
+            const auto now = credits_of(game, 2);
+            expect(now.raw() - balance.raw() == scaled(wanted).raw(), what + label); balance = now; };
+        {
+            const auto host = ai.actions->immediate_host({}, 8);
+            auto batch = take(host->capture());
+            const auth::Value recipient{auth::Handle{foc::handle_player, 2}};
+            (void)take(batch->apply("galactic.give_money", {recipient, auth::Value::number(ga::Number(50))}));
+            const auto seen = take(eawr::script::numeric::to_fixed(std::get<ga::Number>(take(batch->query("galactic.credits", {recipient})).at(0).data)));
+            check(host->publish(std::move(batch)));
+            expect(seen.trunc_to_integer() == credits_of(game, 2).trunc_to_integer(), what + "the script sees the account it leaves");
+        }
+        booked(f(50), "a script's money");
+        ga::ActionRequest cash; cash.kind = ga::ActionKind::give_money; cash.player = 2; cash.amount = ga::Number(50);
+        expect(take(ai.actions->admit(cash)).admitted, what + "the AI's cash action"); booked(f(50), "the AI's cash action");
+        const auto row = ga::economic_replay::cash(2, f(50), factor, scaled(f(50)));
+        expect(journaled(*ai.world, galactic::NativeEffectKind::cash) == JournalRows{row, row}, what + "the journal holds what was booked");
+        const auto entry = queue_at(game, home).front();
+        const auto paid = paid_for(entry);
+        expect(entry.build_id == build && entry.pay_as_you_go && paid > f(39) && paid < f(42), what + "the AI's task is paid for in part");
+        check(ai.actions->finish_task(build, false));
+        booked(paid, "the refund of a task the AI gives up");
+        expect(queue_at(game, home).empty() && journaled(*ai.world, galactic::NativeEffectKind::production_finish)
+            == JournalRows{ga::economic_replay::finish(build, false, factor)}, what + "the task is gone and journaled with the same factor");
+        (void)take(game.step(executor));
+        const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), native_load_options(copy), executor, bytes));
+        expect(replayed.session.state_sha256() == game.state_sha256(), what + "the recording gives the same account");
+    }
+}
+// The same money decided in the AI's window and booked ticks later, with a change of seat in between: who plays the faction when it is booked
+// decides, in both directions.
+void native_payments_cross_a_seat_change() {
+    const eawr::sim::InlineExecutor executor;
+    const auto config = buying_setup(true, f(2));
+    const auto home = home_of(config, 2);
+    NativeAi first;
+    auto start = take(campaign::GameSession::create(config));
+    check(install_native_ai(start, first)); (void)take(start.step(executor));
+    const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+    for (const bool human_at_decision : {true, false}) for (const bool human_at_booking : {true, false}) {
+        const std::string what = std::string("decided under ") + (human_at_decision ? "a human" : "the AI") + ", booked under " + (human_at_booking ? "a human: " : "the AI: ");
+        NativeAi ai, copy;
+        auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(ai), executor)).session;
+        check(game.admit_human_seats(std::vector<galactic::PlayerId>{2})); (void)take(game.step(executor));
+        std::uint64_t sequence{};
+        const auto send = [&](galactic::CommandPayload payload) {
+            check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); (void)take(game.step(executor)); };
+        eawr::sim::EntityId build{};
+        if (!human_at_decision) { // the AI's own task, which it gives up in the window
+            send(galactic::SeatLeave{}); build = ai.order(home, 7);
+            for (int tick = 0; tick < 20; ++tick) (void)take(game.step(executor));
+        }
+        auto& world = *ai.world;
+        ga::IntentOutbox outbox(ga::standard_async_schedule);
+        const auto from = outbox.begin_batch(game.completed_tick(), {world.next_entity_id(), world.next_native_invasion_id()});
+        {
+            const std::array<galactic::PlayerId, 2> players{2, 3};
+            galactic::GalacticSession::NativeBarrierOptions options;
+            options.first_id = from.id; options.first_invasion = from.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+            options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+            check(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+            auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+            take(barrier->begin_players());
+            outbox.begin_virtual_tick(1);
+            take(barrier->select_player(2));
+            if (build) check(ai.actions->finish_task(build, false));
+            take(barrier->select_player(3)); // another AI's script pays faction 2
+            const auto host = ai.actions->immediate_host({}, 8);
+            auto batch = take(host->capture());
+            (void)take(batch->apply("galactic.give_money", {auth::Value{auth::Handle{foc::handle_player, 2}}, auth::Value::number(ga::Number(50))}));
+            check(host->publish(std::move(batch)));
+            take(barrier->discard());
+        }
+        outbox.end_batch();
+        if (human_at_decision != human_at_booking) {
+            if (human_at_booking) send(galactic::SeatRejoin{}); else send(galactic::SeatLeave{});
+        } else (void)take(game.step(executor));
+        expect(policy(game, 2).human == human_at_booking, what + "the seats");
+        const auto refund = build ? paid_for(queue_at(game, home).front()) : Fixed{};
+        const auto balance = credits_of(game, 2);
+        ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = outbox.lane_floor();
+        options.invasion_floor = outbox.lane_invasion_floor(); if (human_at_booking) options.stood_down = {2};
+        for (auto& slice : outbox.take_due(100000)) (void)take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+        const auto factor = human_at_booking ? f(1) : f(2);
+        const auto scaled = [&](const Fixed value) { return human_at_booking ? value : twice(value); };
+        expect(credits_of(game, 2).raw() - balance.raw() == scaled(f(50)).raw() + scaled(refund).raw(), what + "the account");
+        expect(journaled(world, galactic::NativeEffectKind::cash) == JournalRows{ga::economic_replay::cash(2, f(50), factor, scaled(f(50)))},
+            what + "one payment in the journal, as booked");
+        if (build) expect(refund > f(10) && queue_at(game, home).empty() && journaled(world, galactic::NativeEffectKind::production_finish)
+            == JournalRows{ga::economic_replay::finish(build, false, factor)}, what + "the refund in the journal, as booked");
+        (void)take(game.step(executor));
+        const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), native_load_options(copy), executor, bytes));
+        expect(replayed.session.state_sha256() == game.state_sha256(), what + "the recording gives the same account");
+    }
+}
+// One window of the AI in which faction 2 decides, its slices applied ticks later: `between` runs in between.
+template <class Decide, class Between> void decided_early(campaign::GameSession& game, NativeAi& ai, const Decide& decide, const Between& between) {
+    const eawr::sim::InlineExecutor executor;
+    auto& world = *ai.world;
+    ga::IntentOutbox outbox(ga::standard_async_schedule);
+    const auto from = outbox.begin_batch(game.completed_tick(), {world.next_entity_id(), world.next_native_invasion_id()});
+    {
+        const std::array<galactic::PlayerId, 2> players{2, 3};
+        galactic::GalacticSession::NativeBarrierOptions options;
+        options.first_id = from.id; options.first_invasion = from.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+        options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+        check(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+        auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+        take(barrier->begin_players());
+        outbox.begin_virtual_tick(1);
+        take(barrier->select_player(2));
+        decide(outbox, from);
+        take(barrier->discard());
+    }
+    outbox.end_batch();
+    between();
+    ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = outbox.lane_floor();
+    options.invasion_floor = outbox.lane_invasion_floor();
+    for (auto& slice : outbox.take_due(100000)) (void)take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+}
+// A human who pays at the order plays the faction when its AI gives up a task: the work stays. The human leaves before the AI's slice
+// applies, and the paid work goes on under the AI, in the live game and in its recording. `stray`: the outbox holds the row alone, as a
+// save of an earlier build of this change can.
+void finish_a_human_kept() {
+    const eawr::sim::InlineExecutor executor;
+    const auto config = buying_setup(false, f(2));
+    const auto home = home_of(config, 2);
+    NativeAi first;
+    auto start = take(campaign::GameSession::create(config));
+    check(install_native_ai(start, first)); (void)take(start.step(executor));
+    const auto build = first.order(home, 7);
+    for (int tick = 0; tick < 20; ++tick) (void)take(start.step(executor));
+    const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+    for (const bool stray : {false, true}) {
+        const std::string what = stray ? "a finish row alone: " : "a finish a human kept: ";
+        NativeAi ai, copy;
+        auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(ai), executor)).session;
+        check(game.admit_human_seats(std::vector<galactic::PlayerId>{2})); (void)take(game.step(executor));
+        expect(policy(game, 2).human && !policy(game, 2).pay_as_you_go, what + "the human pays at the order");
+        Fixed balance;
+        decided_early(game, ai, [&](ga::IntentOutbox& outbox, const ga::LaneIdentities& from) {
+            if (!stray) { check(ai.actions->finish_task(build, false)); return; }
+            using Shadow = galactic::GalacticSession::NativeActionShadow;
+            outbox.sink()(2, Shadow::IntentRecord{Shadow::JournalRequest{galactic::NativeEffectKind::production_finish,
+                ga::economic_replay::finish(build, false, f(1)), galactic::NativeEffectPhase::barrier}, from.id, from.id, from.invasion, from.invasion});
+        }, [&] {
+            check(game.submit({{game.completed_tick(), {13}, 1}, galactic::SeatLeave{}})); (void)take(game.step(executor));
+            expect(!policy(game, 2).human && policy(game, 2).pay_as_you_go && queue_at(game, home).size() == 1
+                && !queue_at(game, home).front().pay_as_you_go, what + "the AI has the faction again with the paid work");
+            balance = credits_of(game, 2);
+        });
+        expect(queue_at(game, home).size() == 1 && queue_at(game, home).front().build_id == build && credits_of(game, 2) == balance,
+            what + "the work stays and nothing is paid back");
+        expect(journaled(*ai.world, galactic::NativeEffectKind::production_finish).empty(), what + "no cancellation in the journal");
+        (void)take(game.step(executor));
+        const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        const auto replayed = cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), native_load_options(copy), executor, bytes);
+        expect(replayed && replayed.value().session.state_sha256() == game.state_sha256(), what + "the recording gives the same game");
+    }
+}
+// Several tasks given up in one window: each cancellation has its own row, once, and a salvaged task has none. Decided under the AI and
+// applied under the AI, a human who pays on the way (refunded as paid), or a human who pays at the order (who keeps the work).
+void several_finishes_in_one_window() {
+    const eawr::sim::InlineExecutor executor;
+    for (const bool pay_as_you_go : {true, false}) for (const bool human : {false, true}) {
+        const std::string what = std::string("several tasks, ") + (human ? "a human who pays " : "the AI, humans pay ") + (pay_as_you_go ? "on the way: " : "at the order: ");
+        const auto config = buying_setup(pay_as_you_go, f(2));
+        const auto home = home_of(config, 2);
+        NativeAi first, ai, copy;
+        auto start = take(campaign::GameSession::create(config));
+        check(install_native_ai(start, first)); (void)take(start.step(executor));
+        const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+        auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(ai), executor)).session;
+        check(game.admit_human_seats(std::vector<galactic::PlayerId>{2})); (void)take(game.step(executor));
+        std::uint64_t sequence{};
+        const auto send = [&](galactic::CommandPayload payload) {
+            check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); (void)take(game.step(executor)); };
+        send(galactic::SeatLeave{});
+        const std::array builds{ai.order(home, 7), ai.order(home, 8), ai.order(home, 9)};
+        for (int tick = 0; tick < 20; ++tick) (void)take(game.step(executor));
+        decided_early(game, ai, [&](ga::IntentOutbox&, const ga::LaneIdentities&) {
+            check(ai.actions->finish_task(builds[0], false)); check(ai.actions->finish_task(builds[1], true)); check(ai.actions->finish_task(builds[2], false));
+        }, [&] { if (human) send(galactic::SeatRejoin{}); else (void)take(game.step(executor)); });
+        const bool kept = human && !pay_as_you_go;
+        const auto left = queue_at(game, home);
+        expect(kept ? left.size() == 3 : left.size() == 1 && left.front().build_id == builds[1], what + "the work that stays");
+        const auto factor = human ? f(1) : f(2);
+        expect(journaled(*ai.world, galactic::NativeEffectKind::production_finish) == (kept ? JournalRows{}
+            : JournalRows{ga::economic_replay::finish(builds[0], false, factor), ga::economic_replay::finish(builds[2], false, factor)}),
+            what + "one row for each cancellation");
+        (void)take(game.step(executor));
+        const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        const auto replayed = cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), native_load_options(copy), executor, bytes);
+        expect(replayed && replayed.value().session.state_sha256() == game.state_sha256(), what + "the recording gives the same game");
+    }
+}
+// A save written by the build before #12717 (main 7ca4fa3b08) with buying_setup(false, f(2)), after a human took faction 2: the seat is a
+// human's, the production row still the AI's. It loads and goes on; the human's rules come with the next change of the faction's controller.
+void save_of_the_old_build(const std::string& path) {
+    const auto config = buying_setup(false, f(2));
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    expect(!bytes.empty(), "the old build's save is there");
+    const auto home = home_of(config, 2);
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto restored = cp::load_game_checkpoint(bytes, cp::game_identities(config), load_options(), executor);
+        if (!restored && (restored.error().code == cp::diagnostic_codes::other_build || restored.error().code == cp::diagnostic_codes::version)) {
+            // Saves do not outlive a format bump before 1.0; the refusal by name is all that is left to check then.
+            std::cout << "the old build's save has another format version: " << restored.error().message << '\n'; return;
+        }
+        auto game = take(std::move(restored)).session;
+        expect(controller(game, 2).kind == galactic::FactionControl::human && !policy(game, 2).human && policy(game, 2).pay_as_you_go,
+            "the old save holds a human on a faction with the AI's rules");
+        std::vector<std::string> hashes; std::uint64_t sequence{};
+        const auto step = [&] { (void)take(game.step(executor)); hashes.push_back(game.state_sha256()); };
+        const auto send = [&](galactic::CommandPayload payload) {
+            check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); step(); };
+        step(); send(galactic::SeatLeave{});
+        expect(!policy(game, 2).human && credits_of(game, 2) == f(1000), "leaving it changes no account");
+        send(galactic::SeatRejoin{});
+        expect(policy(game, 2).human && !policy(game, 2).pay_as_you_go && policy(game, 2).uses_population_cap, "the returning human has a human's rules");
+        send(order_at(home, galactic::ProductionAction::buy));
+        expect(queue_at(game, home).size() == 1 && credits_of(game, 2) == f(900), "and buys");
+        send(order_at(home, galactic::ProductionAction::cancel_index));
+        expect(queue_at(game, home).empty() && credits_of(game, 2) == f(1000), "and gets back what was paid");
+        const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        expect(take(cp::load_game_checkpoint(saved, cp::game_identities(config), load_options(), executor)).session.state_sha256() == game.state_sha256(),
+            "a new save of it loads");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same hashes from the old save");
+    }
+}
 } // namespace
-int case_galactic_seat_admission_tests() {
-    try { shared_seat_and_takeover(); refusals(); leave_rejoin_and_determinism(); departed_seat_taken_back(); load_then_leave(); command_before_admission(); amended_lockstep(); }
+int case_galactic_seat_admission_tests(int argc, char** argv) {
+    try { shared_seat_and_takeover(); refusals(); leave_rejoin_and_determinism(); departed_seat_taken_back(); load_then_leave(); command_before_admission(); amended_lockstep(); joiner_has_a_view(); taken_faction_buys();
+        unpaid_orders_at_departure(); taken_faction_credits(); paid_orders_left_for_the_ai(); native_payments_to_a_taken_faction();
+        native_payments_cross_a_seat_change(); finish_a_human_kept(); several_finishes_in_one_window();
+        if (argc != 2) throw std::runtime_error("expected the old build's save");
+        save_of_the_old_build(argv[1]); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
 }

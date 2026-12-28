@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/units/domain_tags.hpp"
+#include "eawr/units/note_source.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "unit_internal.hpp"
 
@@ -712,30 +713,21 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     core::LoadNoteCollector collector;
     collector.merge(normalized_notes);
     collector.merge(load);
-    // #9052: a note names where its value was authored (file, load layer, line), never the "stock" default.
-    const auto stamp = [](core::LoadNote& note, const AuthoredSource& source) {
-        if (!note.file.empty() || source.file.empty()) return;
-        note.file = source.file;
-        if (source.line != 0) note.line = source.line;
-        if (!source.layer.empty()) note.layer.mod_id = source.layer;
-    };
-    const auto constant_source = [&tables](const std::string_view tag) -> const AuthoredSource& {
-        for (const auto& row : tables.constant_sources)
-            if (row.tag == tag) return row.source;
-        return tables.constants_file; // an omitted constant: the GameConstants file that left it out
-    };
     for (auto note : collector.snapshot()) {
+        bool no_locomotor = false;
         for (const auto& unit : tables.units) {
             if (!type_selection.keeps(unit)) continue;
             if (std::to_string(assets::object_type_crc(unit.id)) == note.object) note.object = unit.id;
             if (unit.id != note.object) continue;
+            // Player move orders and the AI skip a type without a locomotor: its rates are still clamped, but not reported.
+            no_locomotor = note.code == "EAWR-LOAD-0155" && unit.kind == UnitKind::ship && !unit.locomotion;
             if (note.tag == "TurnInPlaceSlowdown") {
                 const auto layer = space_layer(unit.movement.space_layer);
                 note.tag = layer == tactical::SpaceLayer::corvette ? "TurnInPlaceSlowdownCorvette"
                     : layer == tactical::SpaceLayer::frigate ? "TurnInPlaceSlowdownFrigate" : "TurnInPlaceSlowdownCapital";
                 for (const auto& constant : tables.constants.scalars)
                     if (constant.tag == note.tag) note.authored_value = constant.text;
-                stamp(note, constant_source(note.tag));
+                stamp_note(note, constant_source(tables, note.tag));
             }
             const auto* profile = table.find(assets::object_type_crc(unit.id));
             if (profile && note.code == "EAWR-LOAD-0155") {
@@ -757,18 +749,18 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
                     note.effective_value = motion_decimal(profile->roll_rate);
                 }
             }
-            stamp(note, unit.source);
+            stamp_note(note, unit.source);
         }
         for (const auto& obstacle : tables.obstacles) {
             if (std::to_string(assets::object_type_crc(obstacle.id)) == note.object) note.object = obstacle.id;
-            if (obstacle.id == note.object) stamp(note, obstacle.source);
+            if (obstacle.id == note.object) stamp_note(note, obstacle.source);
         }
         for (const auto& constant : tables.constants.scalars)
             if (note.object == "motion rules" && constant.tag == note.tag) note.authored_value = constant.text;
-        if (note.object == "motion rules") stamp(note, constant_source(note.tag));
+        if (note.object == "motion rules") stamp_note(note, constant_source(tables, note.tag));
         if (note.tag == "MovementReevaluationFrameCount")
             note.effective_value = std::to_string(table.rules.reevaluation_frames);
-        if (load_notes) load_notes->append(std::move(note));
+        if (load_notes && !no_locomotor) load_notes->append(std::move(note));
     }
     if (notes) {
         for (const auto& footprint : table.footprints) {

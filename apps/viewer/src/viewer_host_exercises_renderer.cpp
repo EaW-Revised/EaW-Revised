@@ -296,6 +296,30 @@ void fragment() {
             }
             UtilityFunctions::print("EAWR runtime: shared shader cache programs outlive renderers and owners");
         }
+        // The distance fog belongs to the scene that set it (#8286): a battle's helper renderers come and go without
+        // touching it, and a scene that ends takes its own along.
+        {
+            const auto unfogged = GodotRenderer::drawn_distance_fog();
+            renderer_->set_distance_fog({{true, {0.25F, 0.5F, 0.75F}, 500.0F, 3500.0F}});
+            const auto fogged = GodotRenderer::drawn_distance_fog();
+            const bool set = !(fogged == unfogged);
+            auto helper = std::make_unique<GodotRenderer>(*this, shaders, false);
+            const bool kept = GodotRenderer::drawn_distance_fog() == fogged;
+            helper.reset();
+            const bool survived = GodotRenderer::drawn_distance_fog() == fogged;
+            auto next = std::make_unique<GodotRenderer>(*this, shaders, false);
+            next->set_distance_fog(std::nullopt);
+            const bool replaced = GodotRenderer::drawn_distance_fog() == unfogged;
+            next.reset();
+            const bool returned = GodotRenderer::drawn_distance_fog() == fogged;
+            renderer_->set_distance_fog(std::nullopt);
+            const bool left = GodotRenderer::drawn_distance_fog() == unfogged;
+            if (!set || !kept || !survived || !replaced || !returned || !left) {
+                status_message_ = "a second renderer changed the scene's distance fog, or a scene left its fog behind";
+                return false;
+            }
+            UtilityFunctions::print("EAWR runtime: distance fog stays with the scene that set it");
+        }
         // Exact source keys must distinguish changes even when only a comment
         // differs. Overflow falls back, keeping retained shader work bounded.
         const auto refused_before = shaders->stats().refused_full;

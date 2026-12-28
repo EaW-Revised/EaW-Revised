@@ -40,13 +40,15 @@ class LandPerfTraceStructure(unittest.TestCase):
     def test_the_shared_writer_never_dereferences_space_only_objects_unguarded(self):
         lines = function_body(self.live, "MapMode::State::record_frame_trace(").splitlines()
         body = "\n".join(line for line in lines if not line.lstrip().startswith("//"))
-        for match in re.finditer(r"state\.space->", body):
-            before = body[:match.start()]
-            guards = ("state.space ? state.space->", "if (state.space) {", "state.space && state.space->")
-            line_start = before.rfind("\n") + 1
-            context = body[line_start:match.end()]
-            window = before[-400:] + context
-            self.assertTrue(any(guard in window for guard in guards), f"unguarded space dereference: {context.strip()}")
+        # A guard covers its whole block, but never a read just past its closing brace.
+        unguarded = body
+        guard = "if (state.space) "
+        while guard + "{" in unguarded:
+            block = function_body(unguarded, guard + "{")
+            unguarded = unguarded.replace(guard + block, "", 1)
+        # A conditional expression or short circuit guards only its own read.
+        unguarded = re.sub(r"state\.space (?:\?|&&) state\.space->", "", unguarded)
+        self.assertNotIn("state.space->", unguarded)
         self.assertNotIn("state.space_population->", body, "use the shared population (space or land scene)")
         self.assertIn("state.land_population.get()", body)
 

@@ -341,8 +341,8 @@ void test_selection_hotkeys() {
             if (!ui::selection_chord_usable(chord)) continue;
             expect(!ui::ability_hotkey(ui::PlayerSettings{}, held), "usable chords do not shadow abilities");
             // #9031: bare letters of rows with a consumer and the camera preset stay reserved; rows without a
-            // consumer (NEXT_UNIT F, RETREAT E, ...) reserve nothing (KM-B3).
-            expect(ctrl || std::string_view("GMTKWASDUXVH").find(letter) == std::string_view::npos,
+            // consumer (RETREAT E, ...) reserve nothing (KM-B3).
+            expect(ctrl || std::string_view("GMTKWASDFUXVH").find(letter) == std::string_view::npos,
                 "usable bare chords do not shadow commands or the camera preset");
         }
     }
@@ -361,7 +361,7 @@ void test_selection_hotkeys() {
     {
         // #9031 KM-B3: E (RETREAT) has no consumer in this build, so it reserves nothing.
         auto freed = settings;
-        expect(ui::selection_chord_usable("E") && ui::selection_chord_usable("F") && !ui::selection_chord_usable("B")
+        expect(ui::selection_chord_usable("E") && !ui::selection_chord_usable("F") && !ui::selection_chord_usable("B")
             && ui::set_selection_key(freed, 0, "E"), "rows without a consumer reserve nothing");
     }
     expect(!ui::set_selection_key(settings, 0, "Q"), "duplicate binding rejected");
@@ -757,6 +757,8 @@ void test_performance_thread_settings() {
     expect(!ui::resolve_thread_override(std::nullopt, 0), "automatic preserves existing rule");
     expect(ui::resolve_thread_override(std::nullopt, 4) == 4, "saved count overrides automatic");
     expect(ui::resolve_thread_override(std::size_t{8}, 4) == 8, "launch or profile overrides saved count");
+    expect(ui::saved_thread_count(0, 7) == 7, "galactic session: a saved Automatic takes the automatic worker count");
+    expect(ui::saved_thread_count(4, 7) == 4, "galactic session: a saved count reaches the session unchanged");
 
     expect(defaults.video.depth_prepass, "depth pre-pass defaults on");
     ui::PlayerSettings depth; depth.video.depth_prepass = false;
@@ -865,6 +867,36 @@ void test_camera_keys() {
     }
     expect(!ui::camera_pan(preset, *ui::parse_key_chord("Q")) && !ui::camera_pan(preset, *ui::parse_key_chord("Z")),
            "ST-K3: layout letters are not additional physical pan positions");
+}
+
+// #4978: a diagnostic run's pacing wins over every settings cap; without one nothing changes.
+void test_diagnostic_frame_pacing() {
+    const auto rate = [] { return 144.0; };
+    ui::VideoSettings video;
+    video.vsync = true;
+    video.frame_rate_limit = 120;
+    for (const bool menu : {false, true}) {
+        for (const bool focused : {false, true}) {
+            ui::FramePacingOverride pacing;
+            expect(ui::resolved_frame_rate_cap(video, pacing, rate, menu, focused) == ui::frame_rate_cap(video, 144, menu, focused),
+                   "no diagnostic pacing keeps the settings cap");
+            pacing.max_fps = 0;
+            expect(ui::resolved_frame_rate_cap(video, pacing, rate, menu, focused) == 0,
+                   "a diagnostic cap of 0 lifts the settings, VSync, menu and unfocused caps");
+            pacing.max_fps = 200;
+            expect(ui::resolved_frame_rate_cap(video, pacing, rate, menu, focused) == 200, "a diagnostic cap is used as given");
+        }
+    }
+    ui::FramePacingOverride no_vsync;
+    no_vsync.vsync = false;
+    video.frame_rate_limit = 0;
+    int asked = 0;
+    const auto counted = [&asked] { ++asked; return 144.0; };
+    expect(!ui::effective_vsync(video, no_vsync) && ui::effective_vsync(video, {}), "diagnostic VSync replaces the stored one");
+    expect(ui::resolved_frame_rate_cap(video, no_vsync, counted, false, true) == 0 && asked == 0,
+           "VSync off by diagnostic removes the VSync limiter and needs no refresh rate");
+    expect(ui::resolved_frame_rate_cap(video, no_vsync, counted, true, true) == 60, "diagnostic VSync alone keeps the menu cap");
+    expect(ui::resolved_frame_rate_cap(video, {}, counted, false, true) == 144 && asked == 1, "stored VSync asks for the refresh rate");
 }
 
 void test_frame_pacing() {
@@ -1156,7 +1188,8 @@ void test_option_status() {
     // and the tactical speed are honoured; the rest says why not.
     for (const char* control : {"IDC_SLIDER_MASTER_VOLUME", "IDC_SLIDER_SOUND_EFFECTS_VOLUME", "IDC_SLIDER_DIALOG_VOLUME",
                                 "IDC_SLIDER_MUSIC_VOLUME", "IDC_RESOLUTION_LIST", "IDC_WINDOWED_MODE",
-                                "IDC_VSYNC_ENABLED", "IDC_ANTI_ALIAS_SLIDER", "IDC_GAME_SPEED_SLIDER"}) {
+                                "IDC_VSYNC_ENABLED", "IDC_ANTI_ALIAS_SLIDER", "IDC_GAME_SPEED_SLIDER",
+                                "IDC_ABILITIES_DEFAULT_TO_AUTOFIRE"}) {
         const ui::OptionStatus* status = ui::find_option_status(control);
         expect(status != nullptr && status->honoured && status->reason.empty(),
                std::string("ST-O1: ") + control + " is honoured");
@@ -1587,6 +1620,7 @@ int main() {
         "hover names mode default persists");
     test_camera_keys();
     test_frame_pacing();
+    test_diagnostic_frame_pacing();
     test_round_trip();
     test_aa_levels_and_migration();
     test_garbage();

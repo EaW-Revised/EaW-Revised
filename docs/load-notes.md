@@ -33,11 +33,15 @@ game-specific limits. These helpers use arithmetic types; fixed-point consumers
 can pass their integer representation. Runtime callers append their note through
 `runtime` after applying their consumer's degradation.
 
-Unit-table notes (motion, hangar and the motion rules) take their `file`, `line` and layer from the
+Unit-table notes (motion, hangar, durability, damage and their rules) and the notes about a type or a part this
+content leaves out (0251, 0451) take their `file`, `line` and layer from the
 type's own definition, or from the GameConstants node of a rule; a rule left at its default names the
 GameConstants file without a line. A value the type inherits (`Variant_Of_Existing_Type`) or takes from a
 hardpoint definition (EAWR-LOAD-0458) still names the type's own definition, not the node that authored
-the value. A note stamped once keeps its source. That provenance is diagnostic only and stays out of
+the value. A tactical economy note (0350 to 0365) about a type's capture radius or time, pad rebuild time, build
+attachment, build time or respawn time names the node that authored the effective value, so a tag a mod's layer or a
+variant's base supplies is attributed to that file; its other notes name the type's definition. Notes about a player
+(difficulty multipliers, credits, unit cap) carry no source. A note stamped once keeps its source. That provenance is diagnostic only and stays out of
 content identity.
 
 `bind_load_note_layers` resolves a source layer ID to its zero-based mounted mod
@@ -56,7 +60,7 @@ publication limits as a final bound.
 
 `format_diagnostic(load_note_diagnostic(note))` uses the existing engine-log line
 format and severity. It does not replace existing syntax diagnostics.
-`platform::write_load_notes(user_data, header, notes)` atomically publishes two files beneath user data, each on its own (the main file first; the session copy is attempted whether or not the main file was written, and one that cannot be written is listed in `leftovers` and does not undo the main file):
+`platform::write_load_notes(user_data, header, notes)` atomically publishes two files beneath user data, each on its own (the main file first; the session copy is attempted whether or not the main file was written, and one that cannot be written is listed in `leftovers` and does not undo the main file). The folders below user data are entered one by one without following symbolic links or junctions and stay held while the files are written and old session copies are removed, so a folder swapped for a link meanwhile redirects nothing (`core::VerifiedFolder`):
 `mods/cache/loadcheck/last-<sha256(profile-id)>/s/<session id>.json` (one file per session, never overwritten
 by a later session; the newest 16 sessions of a profile are kept) and
 `mods/cache/loadcheck/last-<sha256(profile-id)>/load-notes.json`, which is always the newest session's notes and is the
@@ -65,6 +69,11 @@ marker. Unprofiled runs hash `chain:<chain_fingerprint>` instead. The session id
 (`docs/degradation-ledger.md`); a header without one is stamped with it. Redirected descendant folders/files are rejected. Call the sink during
 loading or at match shutdown, never in a battle phase; publication failure never
 changes content admission or match state.
+
+The viewer publishes through `platform::LoadNoteWriter`: the chain fingerprint lists every file of the mods and of the game,
+so a worker computes it and writes the files when it is known, and the menu does not wait for either. Until then only the
+engine log has the notes. A viewer that closes first waits at most two seconds, then writes them with an empty fingerprint.
+A load profile times the notes' log and ledger output as `load_note_output`, and the log says how long the fingerprint took.
 
 The version 1 envelope contains `schema_version`, `session_id`, `chain_fingerprint`,
 `profile_id` (string or null), `game_version` (the engine build identity),
@@ -134,7 +143,11 @@ only load/shutdown code publishes them.
 The mod load check (`eawr_loadcheck`) report groups engine diagnostics by code. Each example
 now ends with `(file <logical path>:<line>:<column>)` when the diagnostic has a location, so
 a malformed XML file (EAWR-XML-0001), including one nothing references, is named in the
-report. Only the example text changes; loading is untouched.
+report. A group also counts its rows per layer and file ([protocol 1.22](mods-service-protocol.md)).
+Only the report changes; loading is untouched.
+
+`EAWR-LOAD-0155` (a rate outside the supported range) is not reported for a type without a locomotor: its rates
+are still clamped the same way, but player move orders and the AI skip such types.
 
 ## Code allocation
 
@@ -142,9 +155,9 @@ Ranges are centrally assigned; never derive a code from diagnostic text.
 
 | Range (`EAWR-LOAD-`) | Owner / family |
 |---|---|
-| 0001–0099 | Infrastructure; 0001 = missing registry include, XML R-10; 0002 = report sink warning; 0003 = XML header compatibility retry; 0004 = skipped unparseable XML file (a registered file only, XML R-12; an unreferenced file leaves a diagnostic, no note); 0005 = duplicate object Name (all kept); 0006 = a game-object element with no Name, left out of the object table (retail unverified in the debug build); 0007 = a variant the ten-pass load left incomplete, kept with its own state (RGC-74) |
+| 0001–0099 | Infrastructure; 0001 = missing registry include, XML R-10; 0002 = report sink warning; 0003 = XML header compatibility retry; 0004 = skipped unparseable XML file (a registered file only, XML R-12; an unreferenced file leaves a diagnostic, no note); 0005 = duplicate object Name (all kept); 0006 = a game-object element with no Name, left out of the object table (retail unverified in the debug build); 0007 = a variant the ten-pass load left incomplete, kept with its own state (RGC-74); 0019 = an object, hardpoint or tag name at or past the length the debug build asserts, kept whole (ML-29) |
 | 0100–0149 | Tactical durability and damage |
-| 0125 | Malformed destroyable hardpoint Health: leading number kept when only trailing text is ignored (AU-82), otherwise zero / HD-06 destroyed-slot fallback (class C; retail malformed-input handling unverified) |
+| 0125 | Malformed destroyable hardpoint Health: leading number kept when only trailing text is ignored (AU-82), largest fixed value for a number beyond the range (LSL-P1), otherwise zero / HD-06 destroyed-slot fallback (class C; retail malformed-input handling unverified) |
 | 0126 | `Diminishing_Firepower` list entry read as the retail float parse does (leading number, text 0, huge saturates; class A, LSL-P1), or an empty/`TBD` entry dropped so the pairs after it shift; a plain trailing `f` stays quiet (legacy EAWR-8608) |
 | 0150–0199 | Motion |
 | 0161 | Craft, squadron or hangar value kept at the nearest edge the squadron table accepts; class A, LSL-P1, DEV-50 (legacy EAWR-8608) |
@@ -159,7 +172,7 @@ Ranges are centrally assigned; never derive a code from diagnostic text.
 | 0550–0599 | Tactical AI |
 | 0600–0649 | Tactical runtime arithmetic |
 | 1000–1999 | Galactic lane, subdivided by its coordinator |
-| 2000–2049 | Materials and shader routes; 2000 = a visible model layer names a shader program that no renderer route handles (no adapter, alias, planet, environment or built-in route, no native translation): the layer is not drawn. One note per layer and shader name, found by a header-only scan of every winning `data/art/models` file in the load check (`scene::audit_model_shaders`); class C, action skipped_object, the example model in `file` |
+| 2000–2049 | Materials and shader routes; 2000 = a visible model layer names a shader program that no renderer route handles (no adapter, alias, planet, environment or built-in route, no native translation): the layer is not drawn. One note per layer and shader name, found by a header-only scan of every winning `data/art/models` file in the load check (`scene::audit_model_shaders`); class C, action skipped_object, the example model in `file`. 2001 = the mod ships an effect file that one of our own shaders would draw but was not checked against (`scene::changed_effects`; the table of checked versions and what counts as one: `docs/behaviour/checked-effects.md`). The note says what draws the models: the standard shader while the shader translation is off, else the mod's own file where it can be translated. `authored_value` holds the version's fingerprint. One note per effect, only in the load check report; class C, action accepted, the effect file in `file`. 2002 = an ordinary object uses an effect that only the sky of a map is drawn with (`Skydome.fx`, the starfield effect; `scene::sky_effect_notes`): that part of the object is not drawn. Models that only skies name, and models a space map draws as its backdrop, give no note. One note per layer and shader; class C, action skipped_object, the first such model in `file` |
 
 The worked example preserves XML R-10: an unavailable initial include remains
 omitted and its existing diagnostic/health count stays intact. Its additional

@@ -51,16 +51,45 @@ test/gate runs exit with code 7.
    `CREATE_NO_WINDOW`. Fonts are extracted by the viewer itself, so no `--eawr-font-cache` is passed;
    `--allow-unknown-build` is forwarded as `--eawr-allow-unknown-build`. The project's default is the Separate render thread;
    `--no-fog` (or a mod profile's `launch.no_fog`) is forwarded as `--eawr-no-fog`, "Fog of war: off", an owner convenience
-   that is not retail and is refused in multiplayer; `--safe-render-thread` adds Godot's `--render-thread safe` right after `--path` (the opt-out; the player zip's `EAWR (Safe render thread).cmd` uses it). A mod profile's `launch.render_driver` of `"d3d12"` (the Revised Launcher's "Rendering engine: Direct3D 12") adds Godot's `--rendering-driver d3d12` right after `--path`, before `--` (Windows only; a `--rendering-driver` typed after `--` never reaches the engine). Direct3D 12 needs Windows 10 or newer and a card with feature level 12_0; the first start with it is slower while the graphics cache is built. Anything after `--` (and unknown
+   that is not retail and is refused in multiplayer. A mod profile's `launch.render_driver` of `"d3d12"` (the Revised Launcher's "Rendering engine: Direct3D 12") adds Godot's `--rendering-driver d3d12` right after `--path`, before `--` (Windows only; a `--rendering-driver` typed after `--` never reaches the engine). Direct3D 12 needs Windows 10 or newer and a card with feature level 12_0; the first start with it is slower while the graphics cache is built. Anything after `--` (and unknown
    options) goes to the viewer, `--godot-quit-after <n>` becomes Godot's `--quit-after`. To record frame diagnostics on your
    own settings from the Revised Launcher window, start it from a shortcut `"<kit folder>\EAWR.exe" --mods -- --eawr-frame-diag` (optionally
    `--eawr-frame-diag-csv <path>`; the `Revised Launcher.exe` stub takes no arguments, and without `--mods` EAWR.exe starts the game directly): EAWR.exe forwards the arguments after `--` to every game it starts, and these two
    switches keep the start a player start (saved settings apply). `--eawr-frame-diag-calibrate` does not: it stalls the render
    thread and stays an evidence run.
 3. **Explains failures**: a missing game, a bad folder, a missing runtime or project, a runtime that will not
-   start, or Godot exiting with an error within a minute of starting opens a message box with the reason (the
-   viewer's own text from its `--eawr-report` file when it wrote one) and the log paths. `--no-dialogs` sends the
-   same text to stderr and never opens a window.
+   start, or Godot exiting with an error within a minute of starting opens a dialog with the reason (the
+   viewer's own text from its `--eawr-report` file when it wrote one), a crash code in plain words, what to send us and
+   the buttons below. `--no-dialogs` sends the text with the log paths to stderr and never opens a window.
+
+### The error dialog's buttons
+
+`error_report` (portable) makes the texts, the choices and the zip; each system shows them its own way. A button does its
+work, the dialog says what happened and stays until OK. A log that does not exist gets no button.
+
+| Button | What it does |
+|---|---|
+| Save a report zip | `EAWR-report-<UTC time>.zip` on the desktop (else beside `launcher.log`; `EAWR_REPORT_FOLDER` names another folder): `error-details.txt`, `launcher.log`, `godot.log`, and the `crash-report.txt` and `crash-*.dmp` this start wrote |
+| Copy details | the problem, the exit code and its meaning, the game and Revised Launcher versions, the log paths and the last 30 log lines |
+| Open log folder | the file manager with the log selected where it can |
+| Open game log, Open launcher.log | the program set for `.log` files |
+
+When the `godot.log` of a failed start says that Direct3D 12, Vulkan or OpenGL could not start, the dialog also tells the player to
+update the graphics driver.
+
+Nothing is sent by itself. In the copied text and in the zip's texts (`error-details.txt`, the logs, `crash-report.txt`) the user's
+home folder is `<home>` (also in Windows' short form, `C:\Users\<SHORT~1>`), the user name by itself is `<user>` (not inside a
+longer word), and values behind words such as token or password are `<removed>`. A crash dump is copied as it is, so it can hold
+the user name and parts of the game's memory; the dialog says so.
+
+| System | Dialog |
+|---|---|
+| Windows | one task dialog with all buttons (a plain message box with the log paths when Windows has no task dialogs) |
+| Linux with zenity | one dialog with all buttons; it closes and comes back after each one |
+| Linux with kdialog | OK and "Logs and report...", which opens the list of choices |
+| macOS | OK and "Logs and Report...", which opens the list of choices |
+
+Linux copies through `wl-copy`, `xclip` or `xsel`; without one the dialog says it could not copy.
 
 Exit codes: 0 played, 2 error, 3 cancelled in the picker, anything else is Godot's own code.
 
@@ -75,8 +104,9 @@ overrides it for tests. The launcher keeps its own files in the `launcher\` subf
 | `launcher\launcher.json` | the saved game folder |
 | `launcher\launcher.log` | what the launcher found and did (trimmed past 1 MiB) |
 | `launcher\front-end-report.json` | the viewer's report of the last start (deleted before each start) |
+| `launcher\front-end-report.campaign-failure.json` | the report of the last campaign that stopped with an error and returned to the menu; not deleted, so its file time says which run it is from |
 
-The viewer's own `logs\godot.log` is named in the error dialogs.
+The viewer's own `logs\godot.log` is offered in the error dialogs.
 
 ## Layout of the code
 
@@ -100,8 +130,9 @@ sources itself with its static C runtime instead of linking `eawr_mods`, and `sr
 
 Fixtures are empty folders and made-up bytes; no retail data.
 
-The Performance **Render thread (restart)** setting persists in Godot's `user://eawr-settings.cfg` and applies at the next launcher start. For the bundled project this is `%APPDATA%\Godot\app_userdata\EAWR Viewer\eawr-settings.cfg` on Windows, or `$XDG_DATA_HOME/godot/app_userdata/EAWR Viewer/eawr-settings.cfg` on Linux (defaulting to `~/.local/share` for `$XDG_DATA_HOME`). The launcher reads that same file even when `--user-data` puts its own state and logs elsewhere. `--render-thread safe|separate` (or `--safe-render-thread`) overrides the saved choice. With no saved choice or flag, the project default applies. An explicit `--eawr-settings-file` forwarded to the viewer selects the same settings file for startup. Relative overrides resolve from the launcher folder, matching Godot's working directory; an empty final override restores the default user:// file. Direct engine launches use their explicit engine flag or project default; they do not read this startup preference themselves. Shipped Safe start files and the owner comparison kit deliberately select a mode explicitly.
-For manager-selected profiles, render-thread precedence is explicit CLI mode > profile mode > saved Performance setting > project default. Both explicit Safe and explicit Separate override a profile. A plain EAWR start remains CLI > saved Performance setting > project default.
+The Separate render thread is the only mode (owner decision 11-28) (legacy EAWR-5255). `--safe-render-thread` and `--render-thread <mode>` from an old shortcut are ignored with one log line, a saved `video.render_thread` and a mod profile's `launch.render_thread` are not read, and the launcher never passes `--render-thread` to Godot.
+
+The launcher reads one saved viewer choice itself, `video.depth_prepass`, from Godot's `user://eawr-settings.cfg`. For the bundled project this is `%APPDATA%\Godot\app_userdata\EAWR Viewer\eawr-settings.cfg` on Windows, or `$XDG_DATA_HOME/godot/app_userdata/EAWR Viewer/eawr-settings.cfg` on Linux (defaulting to `~/.local/share` for `$XDG_DATA_HOME`). It reads that same file even when `--user-data` puts its own state and logs elsewhere. An explicit `--eawr-settings-file` forwarded to the viewer selects the same settings file for startup. Relative overrides resolve from the launcher folder, matching Godot's working directory; an empty final override restores the default user:// file.
 
 With a bundled manager, `EAWR.exe --mods` starts Revised Launcher and passes
 `--eawr-launch-loop <user-data>/launcher/next-action.json`. The launcher never tells the game where to open:
@@ -116,9 +147,7 @@ More than 16 immediate restart requests stop with an error; a game session lasti
 at least 60 seconds resets that guard.
 
 Profile launches use `mods/profiles/<id>.json` under the launcher user-data folder,
-pass `--eawr-mod-profile` to the game and put the profile's `--render-thread safe|separate`
-before Godot's `--` separator. An explicit `--safe-render-thread` overrides the
-profile setting. The launcher remembers `last_profile` in
+pass `--eawr-mod-profile` to the game. The launcher remembers `last_profile` in
 `launcher/launcher.json`; a plain EAWR start keeps its existing front-end behaviour.
 The engine remains responsible for loading and validating the full profile.
 
@@ -132,6 +161,12 @@ Run `"Revised Launcher.exe" --create-shortcut` to create an **Revised Launcher**
 at the stub. It checks for an incomplete kit and asks before replacing an existing shortcut,
 with **No** selected by default. The start executable keeps working when the kit moves;
 recreate the desktop shortcut after moving the kit. No script host is required.
+
+A `launch-profile` request may carry `"debug_console":true` or `false`, the manager's own "Debug console" switch
+(not a profile option). EAWR passes it to the game as `--eawr-debug-console=on` or `=off`; without the member
+nothing is passed. Off makes the [console](../../docs/debug-console.md) unavailable for that run, on leaves
+Options > Tweaks in charge. An extra instance, which starts without a request, takes the same argument on its
+command line, as does any start by hand (`EAWR.exe -- --eawr-debug-console=off`).
 
 ### Stay-open launch contract
 
@@ -195,7 +230,8 @@ is lower, owner decision: 4) get a folder of their own and a redirected `APPDATA
   Files that already exist are never overwritten; a missing primary file is replaced by a minimal one.
 - Shared with the first instance, by flags: saves (`--eawr-save-dir <primary user://>\saves`), the font cache
   (`--eawr-font-cache <primary user://>\fonts`), the mod digest cache
-  (`--eawr-digest-cache <primary user://>\mods\cache\content`) and the mod profile (`--eawr-mod-profile`, full path under the
+  (`--eawr-digest-cache <primary user://>\mods\cache\content`), a mod's prepared shaders
+  (`--eawr-shader-store <primary user://>`, for its `shader-cache` and `shader-attempts`) and the mod profile (`--eawr-mod-profile`, full path under the
   first instance's `mods\profiles`; `launcher.json` and the profiles stay in the first instance's folder).
   Per instance: logs, replays, LAN desync dumps, the engine's shader cache.
 - The LAN game port of instance n is `47624 + 2*(n-1)` (47624, 47626, ...); EAWR.exe passes it as
@@ -238,11 +274,22 @@ default: it keeps the original as `runme2.eawr-original.exe` and writes `runme2.
 EAWR.exe>"}`). The stand-in then starts `EAWR.exe --mods --game-root <that folder>`, which opens Revised Launcher,
 and waits. The launcher and the game it starts are children of the process Steam started, with Steam's environment
 (`SteamAppId`) and the library path inherited, so Steam's overlay, playtime and friend status apply to the game; the
-"playing" status lasts as long as the launcher stays open. It starts the kept original instead when EAWR is gone or the
-start carries `STEAMMOD=` / `MODPATH=`. Steam's other arguments follow `--game-root` unchanged; EAWR skips what it does not
-know and writes one line about it to `launcher.log`. A file that carries the stand-in's mark is never started, so a
-stand-in kept by mistake as the original ends in a message, not in a chain of processes. Steam's "Verify integrity of
-game files" puts the original back.
+"playing" status lasts as long as the launcher stays open. It starts the kept original instead only when EAWR is gone.
+Steam's launch options follow `--game-root` unchanged; EAWR skips what it does not know and writes one line about it to
+`launcher.log`.
+
+Mods in the launch options (`STEAMMOD=<Workshop id>`, `MODPATH=<folder>`, first = highest priority) do not bypass the
+launcher. With `--mods`, EAWR.exe takes them out of the arguments, logs them and gives them to the manager once, as
+`--eawr-steam-mods "STEAMMOD=1|MODPATH=Mods\x"`. The manager selects the profile with exactly those mods in that order,
+or makes a new one, and the player presses Play. A quote ends a mod's value; options that Windows left in the same
+argument after it (`"MODPATH=Mods\x\" STEAMMOD=2`) are read too.
+
+To run the original game beside EAWR while the start is set up, start the kept original from a shortcut of its own, with
+its mods as arguments: `runme2.eawr-original.exe STEAMMOD=<id>`. Two EAWR games side by side take a profile each:
+`EAWR.exe --instance auto --profile <id>`, or Play another instance in the launcher.
+
+A file that carries the stand-in's mark is never started, so a stand-in kept by mistake as the original ends in a
+message, not in a chain of processes. Steam's "Verify integrity of game files" puts the original back.
 
 When Steam started it, the viewer loads the player's own `corruption\steam_api64.dll` (named by the stand-in in
 `EAWR_STEAM_API`, only with `SteamAppId=32470`), initialises it and calls nothing else

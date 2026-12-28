@@ -28,29 +28,6 @@ namespace effect_mode_detail {
 
 namespace {
 
-// Authored texture names carry the source-art suffix where the shipped asset
-// often carries another, so a reference is probed as written and then by stem,
-// the same rule the map mode applies.
-[[nodiscard]] std::optional<std::string> probe_texture(const vfs::Vfs& filesystem, const std::string_view name) {
-    const std::string folded = canonical(file_name(name));
-    if (folded.empty()) return std::nullopt;
-    constexpr std::string_view root = "data/art/textures/";
-    const std::string base = std::string(root) + folded;
-    if (filesystem.stat(base)) return base;
-    std::string stem = folded;
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        if (stem.size() > suffix.size() && stem.ends_with(suffix)) {
-            stem.resize(stem.size() - suffix.size());
-            break;
-        }
-    }
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        const std::string candidate = std::string(root) + stem + std::string(suffix);
-        if (filesystem.stat(candidate)) return candidate;
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] std::array<float, 3> to_render(const particles::Vec3 value) { return {value.x, value.z, -value.y}; }
 
 // Dry-run backend: accepts exactly the emitters the Godot backend will accept
@@ -84,10 +61,11 @@ const assets::Texture* EffectMode::State::resolve(const std::string_view name) {
     if (found == textures.end()) {
         ResolvedTexture resolved;
         if (filesystem) {
-            if (const auto path = probe_texture(*filesystem, name)) {
-                resolved.logical_path = *path;
-                if (auto bytes = filesystem->open(*path)) resolved.sha256 = hash_bytes(bytes.value());
-                if (auto decoded = load_particle_texture(*filesystem, *path)) resolved.texture = std::move(decoded.value());
+            // ANR-01: the shared name rule on the leaf, as the particle systems name their textures.
+            if (const auto path = assets::resolve_texture(*filesystem, file_name(name), "effect mode"); !path.empty()) {
+                resolved.logical_path = path;
+                if (auto bytes = filesystem->open(path)) resolved.sha256 = hash_bytes(bytes.value());
+                if (auto decoded = load_particle_texture(*filesystem, path)) resolved.texture = std::move(decoded.value());
             }
         }
         found = textures.emplace(key, std::move(resolved)).first;

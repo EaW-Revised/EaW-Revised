@@ -243,7 +243,7 @@ public:
     // own map with that map's placed units. The actor's owner invades, the planet's owner defends, no galactic force
     // enters (no persistence) and the route is forced tactical. Nullopt (the mission is refused, nothing changes) when the
     // choice is not a space mission or its map was not prepared. The choice's tactical plot is carried in story_plot
-    // but not run: there is no tactical story-plot runtime yet (WGCH-197).
+    // and runs in the battle (WGCH-197, WST-45).
     [[nodiscard]] core::Result<std::optional<RecordedAdmission>> corruption_mission(const sim::galactic::GalacticSnapshot&,
         const sim::galactic::LiveCorruptionMission&, const sim::galactic::CorruptionChoice&, sim::EntityId first_free) const;
     // WGCH-197: the pure readiness check behind the corruption menu and the pre-debit probe. True when corruption_mission
@@ -305,6 +305,10 @@ struct StockNameSkips {
 // Success holding nullopt means the name was skipped (noted in `skips`); failure is any other resolve error.
 [[nodiscard]] core::Result<std::optional<data::EffectiveObject>> resolve_stock_name(const data::Catalog&,
     std::string_view name, data::Category, std::string_view tag, StockNameSkips& skips);
+// CGS-28: the original opens no planet map at campaign start, so the number of space maps never refuses a campaign. Each
+// planet names at most one, so the campaign's planet limit bounds them; the check names the count and the limit it passed.
+inline constexpr std::size_t space_entry_max_maps = campaign_max_planets;
+[[nodiscard]] core::Result<void> space_entry_preparation_limit(std::size_t maps, std::size_t types);
 [[nodiscard]] core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
     const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view difficulty = {},

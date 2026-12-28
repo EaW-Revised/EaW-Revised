@@ -194,7 +194,15 @@ bool GalacticSession::Impl::corruption_mission_route(const CorruptionChoice& cho
     if (!corruption_mission_probe) return choice.mode == 2; // only a host that probes can offer a land mission
     const auto planet = planets.find(target);
     if (planet == planets.end()) return false;
-    return corruption_mission_probe(choice, owner, registry.get<session_detail::PlanetData>(planet->second).owner, request);
+    const auto defender = registry.get<session_detail::PlanetData>(planet->second).owner;
+    // #7499: an execution's mission is built from the published snapshot. When the owner changed earlier in this tick, that
+    // battle would have the wrong defender, or be refused after the charge, so the choice takes the direct route (WGCH-199).
+    if (request && snapshot) {
+        const auto published = std::find_if(snapshot->planets().begin(), snapshot->planets().end(),
+            [&](const auto& row) { return row.id == target; });
+        if (published == snapshot->planets().end() || published->owner != defender) return false;
+    }
+    return corruption_mission_probe(choice, owner, defender, request);
 }
 core::Result<bool> GalacticSession::Impl::begin_corruption(PlanetId planet, CorruptionType type, Fixed seconds) {
     using R = core::Result<bool>;
@@ -238,6 +246,7 @@ void GalacticSession::Impl::execute_removal(const GameCommand& command, const Ce
         if (!ability_consumption_handler) return reject();
         defeat = prepare_ability_defeat(actor, {}, false);
         if (!defeat) return reject();
+        defeat->takes_emptied_transport = true; // #12279
     }
     auto started = begin_corruption(target, CorruptionType::none, ability.seconds);
     if (!started) { failed = true; return; }
@@ -251,7 +260,7 @@ void GalacticSession::Impl::execute_removal(const GameCommand& command, const Ce
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
     if (ground_ability_story_handler) {
-        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity, ability.hero);
+        const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
         if (!told) { failed = true; return; }
     }
     events.push_back({tick, GalacticEventKind::corruption_removal_started, command.key.seat,
@@ -438,8 +447,7 @@ core::Result<void> GalacticSession::Impl::apply_corruption_completion(PlanetId p
         if (added && added->credit_reward > Fixed{}) {
             auto* account = find(economy->players, player->player, [](const auto& r) { return r.player; });
             if (!account) return invalid("corruption reward recipient unavailable");
-            const auto multiplier = setup.fiscal ? setup.fiscal->players[static_cast<std::size_t>(account - economy->players.data())].positive_credit_multiplier : corruption_fixture::one;
-            auto paid = adjusted_credits(account->credits, added->credit_reward, multiplier, account->credit_cap);
+            auto paid = adjusted_credits(account->credits, added->credit_reward, credit_multiplier(player->player), account->credit_cap);
             if (!paid) return core::Result<void>::failure(paid.error());
             auto delta = math::subtract(paid.value(), account->credits);
             if (!delta) return core::Result<void>::failure(delta.error());
@@ -504,11 +512,9 @@ core::Result<void> GalacticSession::Impl::retreat_planet_forces(PlanetId planet,
         if (landed_by(owner)) {
             auto destination = select_retreat_destination(planets_now, &*control, fleets_now, movement_inputs.get(), actor_inputs(), planet, owner, true);
             if (!destination) return core::Result<void>::failure(destination.error());
-            // WGM-U10: a surface retreat with no other planet to go to has not been qualified; the force stays.
-            if (destination.value() != planet) {
-                auto departed = retreat_departure(owner, planet, destination.value(), true, {}, {}, events);
-                if (!departed) return departed;
-            }
+            // WGM-140/141: with no other planet the force still leaves the surface, into a fleet that stays in this orbit.
+            auto departed = retreat_departure(owner, planet, destination.value(), true, {}, {}, events);
+            if (!departed) return departed;
         }
         std::vector<FleetId> leaving;
         for (auto at = orbiting.rbegin(); at != orbiting.rend(); ++at) {
@@ -520,7 +526,7 @@ core::Result<void> GalacticSession::Impl::retreat_planet_forces(PlanetId planet,
         if (leaving.empty()) continue;
         auto destination = select_retreat_destination(sorted_planets(), &*control, sorted_fleets(), movement_inputs.get(), actor_inputs(), planet, owner, false);
         if (!destination) return core::Result<void>::failure(destination.error());
-        if (destination.value() == planet) continue; // WGM-99 cancels the equal-endpoint orbital fallback
+        if (destination.value() == planet) { count_retreats(leaving); continue; } // WGM-99 cancels the equal-endpoint orbital fallback
         auto departed = retreat_departure(owner, planet, destination.value(), false, leaving, {}, events);
         if (!departed) return departed;
     }
@@ -811,8 +817,9 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         if (candidate.named) {
             auto prerequisite = prepare_ability_defeat(candidate.actor, Fixed{}, true);
             if (!prerequisite) return reject();
-            // Named prerequisites remove only that instance, never siblings.
+            // Named prerequisites remove only that instance, never siblings; a transport it empties goes with it (#12279).
             prerequisite->companions.clear(); prerequisite->removed_objects.clear(); prerequisite->parent = HeroParent::none;
+            prerequisite->takes_emptied_transport = true;
             if (auto consumed = ability_consumption_handler(*prerequisite); !consumed) { failed = true; return; }
         } else {
             HeroDefeat consumed; consumed.id = candidate.removal; consumed.type = consumed.respawn_type = candidate.actor.original_type; consumed.owner = candidate.actor.owner;
@@ -851,6 +858,10 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         if (!started) { failed = true; return; }
         if (!started.value()) { touch_abilities(); return reject(); }
         ++usage->uses[static_cast<std::size_t>(choice.type)];
+        // WGCH-128: the direct route reports the landing whoever plants. A choice the original plays as a mission reports none,
+        // so neither does its timed stand-in here (WGCH-198/199).
+        if (ability_story_handler && !corruption_choice_tactical(choice, actor.owner))
+            if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
         // WST-116: a human's land mission on the timed route (WGCH-198) is played as won for its story.
         const auto* buyer = economy_corruption ? find(economy_corruption->players, actor.owner, [](const auto& r) { return r.player; }) : nullptr;
         if (ability_story_handler && choice.mode == 1 && !choice.map.empty() && !choice.script.empty() && buyer && buyer->human
@@ -881,15 +892,16 @@ void GalacticSession::set_corruption_completion_handler(CorruptionCompletionHand
 void GalacticSession::set_corruption_result_handler(CorruptionResultHandler handler) { impl_->corruption_result_handler = std::move(handler); }
 core::Result<bool> GalacticSession::set_corruption_flag(const PlanetId planet, const CorruptionPlanetFlag flag, const bool enabled) {
     using Result = core::Result<bool>;
-    if (!planet || flag > CorruptionPlanetFlag::hologram)
+    if (!planet || flag > CorruptionPlanetFlag::black_market_restricted)
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_command, "invalid corruption policy input"));
     auto* row = impl_->ability_host ? find(impl_->ability_host->transitions, planet, [](const auto& r) { return r.planet; }) : nullptr;
     if (!row) return Result::success(false);
-    auto& value = flag == CorruptionPlanetFlag::restricted ? row->restricted : row->hologram_enabled;
+    auto& value = flag == CorruptionPlanetFlag::restricted ? row->restricted
+        : flag == CorruptionPlanetFlag::hologram ? row->hologram_enabled : row->black_market_restricted;
     if (value == enabled) return Result::success(true);
     if (!impl_->native_replaying) {
         std::vector<std::uint8_t> payload;
-        detail::put_u8(payload, flag == CorruptionPlanetFlag::restricted ? 2 : 3);
+        detail::put_u8(payload, static_cast<std::uint8_t>(2U + static_cast<unsigned>(flag))); // operations 2 to 4
         detail::put_u64(payload, planet); detail::put_u8(payload, enabled ? 1 : 0);
         auto recorded = append_native_effect(NativeEffectKind::corruption_lifecycle, std::move(payload));
         if (!recorded) return Result::failure(recorded.error());

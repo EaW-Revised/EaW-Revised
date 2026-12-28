@@ -37,6 +37,7 @@ HARNESS = r'''
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -157,6 +158,37 @@ int main() {
     }
     assert((published == std::vector<int>{1, 2}));
 
+    // Look-ahead is read only when nothing is due; a due request of a waiting key jumps the line and is read once.
+    {
+        std::promise<void> first_in, go;
+        const auto open = go.get_future().share();
+        std::mutex order_mutex;
+        std::vector<int> order;
+        BattleAudioLoadQueue<int, int> lanes([&](const int& key) {
+            { const std::lock_guard lock(order_mutex); order.push_back(key); }
+            if (key == 1) { first_in.set_value(); open.wait(); }
+            return key;
+        });
+        const auto deadline2 = std::chrono::steady_clock::now() + 2s;
+        const auto retry = [&](auto&& call) {
+            while (!call() && std::chrono::steady_clock::now() < deadline2) std::this_thread::yield();
+        };
+        retry([&] { return lanes.prefetch(1); });
+        assert(first_in.get_future().wait_for(2s) == std::future_status::ready);
+        for (const int key : {2, 3, 4}) retry([&] { return lanes.prefetch(key); });
+        retry([&] { return lanes.request(5); });
+        retry([&] { return lanes.request(4); }); // waiting look-ahead becomes due
+        retry([&] { return lanes.request(1); }); // in flight: no second read
+        go.set_value();
+        std::set<int> got;
+        while (got.size() != 5 && std::chrono::steady_clock::now() < deadline2) {
+            for (auto& ready : lanes.take_ready()) assert(got.insert(*ready.value).second);
+            std::this_thread::yield();
+        }
+        const std::lock_guard lock(order_mutex);
+        assert((order == std::vector<int>{1, 5, 4, 2, 3}));
+    }
+
     // Early scene teardown while I/O is blocked must join before dropping the
     // reader's last shared input owner. The worker may not borrow the view.
     std::promise<void> blocked, unblock, closing, closed;
@@ -213,7 +245,23 @@ class AudioPreloadSourceTests(unittest.TestCase):
         for forbidden in ('godot::', 'wav_stream(', 'mp3_stream(', 'instantiate(', 'get_length('):
             self.assertNotIn(forbidden, worker)
         self.assertIn('audio::parse_wav(data, error)', worker)
-        self.assertIn('audio_loader_->take_ready(1)', source)
+        self.assertIn('while (take(*audio_loader_))', source)
+        self.assertIn('queue.take_ready(1)', source)
+
+    def test_only_the_next_track_of_each_music_event_is_held(self):
+        source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')
+        events = (ROOT / 'apps/viewer/src/battle_audio_events.cpp').read_text(encoding='utf-8')
+        # The load reads one file per event, not every file of the playlists.
+        self.assertIn('if (demand()) for (const auto& file : next_music()) scheduled.emplace(LoadKind::music, file);', source)
+        # A track that starts moves the look-ahead on; the owner thread never makes a stream out of a whole track.
+        cue = events[events.index('void BattleAudio::cue_music('):events.index('void BattleAudio::update_music(')]
+        self.assertIn('music_moved_ = true;', cue)
+        self.assertIn('keep_next_music();', events[events.index('void BattleAudio::update_music('):])
+        keep = source[source.index('void BattleAudio::keep_next_music() {'):source.index('// Speech and music streams:')]
+        self.assertIn('audio_prefetcher_->prefetch(key)', keep)
+        self.assertNotIn('prepare_audio(', keep)
+        self.assertNotIn('commit_audio(', keep)
+        self.assertEqual(source.count('return read_ahead(filesystem, key);'), 2)
 
     def test_unqueued_preload_reads_beside_the_load_and_is_joined_before_begin(self):
         source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')
@@ -252,6 +300,23 @@ class AudioPreloadSourceTests(unittest.TestCase):
         finish = population[population.index('bool MapMode::State::finish_ready_space('):]
         self.assertIn('if (ready) state.battle_audio->finish_loading();', finish)
         self.assertIn('else state.battle_audio->cancel_loading();', finish)
+        # The objects the load merged go back when it is over, on a worker; the menu's battle keeps them for Start.
+        self.assertIn('if (ready) state.release_resolved_xml();', finish)
+        self.assertIn('if (!catalog || options.attract) return;', finish)
+        # A left battle has them made again on a worker before its teardown, for the next Start.
+        host = (ROOT / 'apps/viewer/src/viewer_host_process.cpp').read_text(encoding='utf-8')
+        self.assertEqual(host.count(' remake_battle_xml();\n'), 2)
+        left = host[host.index('"The battle stopped with an error."'):]
+        self.assertLess(left.index('remake_battle_xml();'), left.index('map_mode_.reset();'))
+        # Not for a catalog only that battle held; without a thread or memory the next load does the work.
+        self.assertIn('if (!state.options.content || !state.catalog || state.resolved_xml_dropped.empty()) return {};', population)
+        start = population[population.index('void start_xml_rebuild('):]
+        self.assertLess(start.index('try {'), start.index('left.resolved_xml_rebuild()'))
+        self.assertIn('} catch (const std::exception&) {', start[:start.index('\n}\n')])
+        # A campaign's battle too: it leaves through its own teardown.
+        handoff = (ROOT / 'apps/viewer/src/galactic/galactic_handoff.cpp').read_text(encoding='utf-8')
+        left = handoff[handoff.index('void GalacticMode::State::release_battle_presentation() {'):]
+        self.assertLess(left.index('start_xml_rebuild(xml_rebuild, *tactical);'), left.index('tactical.reset();'))
         # Nothing is looked up, read or requested while the preload is still being published.
         self.assertIn('if (async_prepare_) return false;', source)
         self.assertIn('if (async_prepare_) return pending_sample_;', source)
@@ -259,6 +324,16 @@ class AudioPreloadSourceTests(unittest.TestCase):
         self.assertIn('pcm->converted.size()', source)
         self.assertIn('audio loading thread: ', source)
         self.assertNotIn('prepare_audio_batch', header + source)
+
+    def test_every_type_asks_for_the_animation_cues_it_shares_with_another(self):
+        # event() notes the cue for the type being bound: skipping a key another type already bound would leave this
+        # type's footsteps and motors out of its look-ahead.
+        source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')
+        rows = source[source.index('if (options_.land && !animation_sfx_.empty()) {'):]
+        rows = rows[:rows.index('surface_cues_.emplace(key, cues);')]
+        self.assertIn('if (!asked.emplace(row.surface, key).second) continue;', rows)
+        self.assertIn('animation_cues_.emplace(key, event(row.name, where));', rows)
+        self.assertNotIn('_cues_.contains(', rows)
 
     def test_runtime_paths_queue_instead_of_opening_files(self):
         source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')
@@ -406,6 +481,8 @@ struct Type { std::vector<Nested> special_abilities; };
 struct Sounds { std::map<tactical::AbilityKind, const audio::SfxEvent*> ability_loops; unsigned super_laser_fire_delay{}; };
 struct Fixture {
     struct Options { bool preload{true}; } options_;
+    std::vector<const audio::SfxEvent*>* collect_{};
+    bool demand() const { return false; } // the load-time selection
     std::map<std::string, audio::SfxEvent> registry{{"mod_a", {"mod_a", true}}, {"mod_b", {"mod_b", true}}};
     const audio::SfxEvent* event(std::string_view name, const std::string&) {
         const auto found = registry.find(trim(name));

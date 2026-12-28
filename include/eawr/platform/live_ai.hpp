@@ -25,7 +25,8 @@ struct LiveAi {
     std::vector<core::Diagnostic> load_notes; // SOS-46: frozen optional object-root warnings
 };
 
-// The retail freestore of each non-human lobby player (skirmish::ai_setup), its Lua files read
+// The retail freestore of each non-human lobby player (skirmish::ai_setup) and, in a battle that outlives a departure, of
+// each human one for when its human leaves (skirmish::prepare_departure_ai), its Lua files read
 // from the mounted FoC view (skirmish::ai_modules).
 // The optional journal observes the same production host; normal callers leave it null.
 [[nodiscard]] core::Result<LiveAi> live_ai(const skirmish::SkirmishStart& start, const skirmish::StartInputs& inputs,
@@ -33,7 +34,7 @@ struct LiveAi {
     std::shared_ptr<const BattleScoring> scoring = {},
     std::shared_ptr<script::foc::AiJournal> journal = {}, bool trace_proposals = false);
 
-// Checks the mounted AI closure before replacing an existing battle with a save.
+// Checks the save's section versions, then the mounted AI closure, before replacing an existing battle with a save.
 [[nodiscard]] core::Result<void> validate_live_ai_save(const skirmish::SkirmishStart& start,
     const skirmish::StartInputs& inputs, const units::UnitTables& tables, const vfs::Vfs& files,
     std::span<const std::uint8_t> bytes);

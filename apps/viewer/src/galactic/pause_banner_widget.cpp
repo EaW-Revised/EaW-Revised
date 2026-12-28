@@ -67,6 +67,8 @@ void PauseBannerWidget::build(GalacticMode::State& state) {
     EawrBattleOverlay::Style style;
     const auto [banner_face, banner_points] = component_font("text_attack");
     style.banner = bold_font_of(banner_face, banner_points);
+    const auto countdown = model::countdown_font(looks, {banner_face, banner_points});
+    style.countdown = bold_font_of(countdown.face, countdown.point_size);
     style.paused = colour_of(looks.pending);
     const auto [button_face, button_points] = component_font("attack_button");
     style.button = font_of(button_face, 12);
@@ -89,7 +91,7 @@ void PauseBannerWidget::build(GalacticMode::State& state) {
         }
     }
     for (const auto& mesh : pause.value().meshes)
-        style.pause_meshes.push_back({mesh.blend, state.command_texture(mesh.texture), mesh.triangles});
+        style.pause_meshes.push_back({mesh.blend, state.command_texture(mesh.texture), mesh.triangles, mesh.uv_scroll_rate});
     if (resume_component) {
         const auto rollover = resume_component->list(data::ui::Field::mouse_over_texture_name);
         if (!rollover.empty() && !rollover.front().empty()) style.pause_rollover = state.command_texture(rollover.front());
@@ -235,7 +237,8 @@ void PauseBannerWidget::service(GalacticMode::State& state) {
         else if (state.clock_controls_enabled) state.request_pause(false);
     });
     const auto depth = state.displayed_snapshot ? state.displayed_snapshot->clock().pause_depth : 0U;
-    const bool player_paused = depth > (state.published_system_hold ? 1U : 0U);
+    // HCB-73: the hold of an open mission log or Escape menu is not the player's pause.
+    const bool player_paused = depth > (state.published_system_hold ? 1U : 0U) && state.player_pause.shown();
     // #10375: a seat that stays out of a running battle sees its held galaxy as a paused game (the clock belongs to the battle, the
     // seat's own paused-galaxy orders work); the banner's Resume stays dead, only the battle's end releases the hold.
     const bool held_for_battle = state.stayout_orders_open;

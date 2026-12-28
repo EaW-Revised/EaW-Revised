@@ -15,7 +15,7 @@ COMPARED = {
         "history view_player ability_results ability_services corruption_transitions clock sale_types "
         "commissioned_originals actor_records players planets routes fleets events maximum_movement_distance "
         "fleet_control movement seat_control seats player_economy production control control_effects population "
-        "observer observations income victory economy_forecast unfiltered_income_rows hero_action_menus "
+        "observer observations income victory economy_forecast unfiltered_economy_forecast hero_action_menus "
         "economy_corruption black_market_menus corruption_menu planet_access native_planet_revisions").split()},
     "networked_transport_": "multiplayer()",
     "production_offers_": "offer_rows_identity()",
@@ -32,6 +32,7 @@ NEVER_SHOWN = {
     "native_base_": "the borrowed columns, read through the accessors",
     "native_changes_": "the written columns, read through the accessors",
     "native_columns_": "the written columns, read through the accessors",
+    "event_frames_": "planet battle and owner-change times, read only by the script and AI context (#12269)",
 }
 # This publication's own events show or not by themselves; the ones the earlier publication carried were presented with it.
 ONE_SIDED = {"events_"}

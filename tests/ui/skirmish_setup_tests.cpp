@@ -6,6 +6,7 @@
 // EAWR_EAW_GAME_ROOT set, every key is read from the installed game's text database.
 
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/platform/campaign_loading_box.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
 #include "ui_test_support.hpp"
 
@@ -255,8 +256,39 @@ void start_refusals() {
     expect(!empty.lines[1].empty(), "SSC-08: an empty reason is still a message");
     const auto trailing = ui::setup_start_refusal("EAWR-SCRIPT-0211- failed");
     expect(trailing.code == "EAWR-SCRIPT-0211", "SSC-08: a trailing hyphen is not part of the code");
-    const auto long_line = ui::setup_start_refusal("EAWR-X-1 " + std::string(600, 'a') + "\xC3\xA9");
-    expect(long_line.first_line.size() <= 223U && long_line.first_line.ends_with("..."),
+    // A save with an older battle AI record: the cause and both builds come after the stage and code prefixes, and all fit,
+    // also with the longest build names a save can state (checkpoint::saved_build_note).
+    for (const auto& [saved_build, running_build] : std::array<std::pair<std::string, std::string>, 2>{{
+             {"0.3.15+0123456789ab", "0.3.16+3c9abe19127fa0d57b9647a06422c8fc2010f5e4+gcsync2"},
+             {std::string(128, 's'), std::string(128, 'r')}}}) {
+        const std::string reason = "populate: EAWR-VIEWER-LIVE-SESSION [error]: live session: EAWR-CKP-0110 [error] (source checkpoint): "
+            "section tactical-host: the saved battle AI is a different record (eawr-tactical-ai-v11, this build reads eawr-tactical-ai-v14): "
+            "it was written by another EAWR version than the one that loads it. The save was made by EAWR " + saved_build
+            + "; this is EAWR " + running_build + ".";
+        const auto older_ai = ui::setup_start_refusal(reason, ui::saved_battle_refusal_headline);
+        expect(older_ai.lines[1] == reason, "SSC-08: the box shows the whole refusal of an older battle AI record, with both builds");
+    }
+    // #12200: the notice of a failed campaign battle names the cause, and no path of the player's machine.
+    const std::vector<std::string> folders{"C:/Users/Jane Doe/Mods/Big"};
+    const auto notice = [&](const std::string& text) {
+        return ui::setup_start_refusal(eawr::platform::campaign_loading_notice_text(text, folders), "The campaign stopped with an error.");
+    };
+    const std::string fixed = "Error: Could not find/load map named 'broken.ted' for 5 level base.";
+    const std::string cause = "EAWR-VFS-NATIVE-IO [error] data/art/x.alo (source big): cannot read ";
+    const auto battle = notice(fixed + "\nCause: " + cause + "'C:/Users/Jane Doe/Mods/Big/Data/Art/x.alo'.\nmore");
+    expect(battle.lines[0] == "The campaign stopped with an error. (EAWR-VFS-NATIVE-IO)", "SSC-08: a failed campaign battle names the code");
+    expect(battle.lines[1] == fixed + " Cause: " + cause + "'Data/Art/x.alo'.",
+           "SSC-08: a failed campaign battle names its cause (" + battle.lines[1] + ")");
+    const auto unquoted = notice(fixed + "\nCause: cannot open C:\\Users\\Jane Doe\\a.meg");
+    expect(unquoted.lines[1] == fixed + " Cause: cannot open a.meg", "SSC-08: an unquoted path of the cause is shortened");
+    const auto map_path = notice("Error: Could not find/load map named C:/Users/Jane Doe/b.ted\nCause: denied");
+    expect(map_path.lines[1] == "Error: Could not find/load map named b.ted Cause: denied", "SSC-08: a path before the cause does not hide it");
+    const auto no_base = notice("Cannot prepare map 'broken.ted': " + cause + "'D:/Jane/x.alo'");
+    expect(no_base.lines[1] == "Cannot prepare map 'broken.ted': " + cause + "'x.alo'",
+           "SSC-08: a battle without a known base level shows no path of the player's machine");
+    expect(notice("no galaxy").lines[1] == "no galaxy", "SSC-08: another campaign failure keeps its text");
+    const auto long_line = ui::setup_start_refusal("EAWR-X-1 " + std::string(2000, 'a') + "\xC3\xA9");
+    expect(long_line.first_line.size() <= 803U && long_line.first_line.ends_with("..."),
            "SSC-08: a long first line is cut for the box");
 }
 

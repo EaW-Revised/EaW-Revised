@@ -1,4 +1,6 @@
 #include "galactic/map_input.hpp"
+#include "galactic/galactic_ping_rules.hpp"
+#include "beacon_attribution.hpp"
 #include "galactic/galactic_surface_lod.hpp"
 #include "galactic/space_proof_route.hpp"
 #include "galactic/fleet_panels.hpp"
@@ -7,8 +9,11 @@
 #include "galactic/hud_layers.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/net/match_ping.hpp"
 #include "eawr/sim/galactic/session.hpp"
 #include "eawr/sim/world.hpp"
+#include "../ui/ui_test_support.hpp"
+#include "../net/fake_transport.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -18,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -57,6 +63,34 @@ void selection_and_caller_gates() {
         assert(!input.world_select(planets, 1, CameraState::overview).accepted);
         assert(!input.wheel_zoom());
     }
+}
+void filtered_steps() {
+    // Display order 1 (own), 2 (undiscovered), 3 (enemy), 4 (own), 5 (neutral).
+    const std::vector<InputPlanet> map{{1, {}, 1, true}, {2, {}, 2, false}, {3, {}, 2, true}, {4, {}, 1, true}, {5, {}, 0, true}};
+    MapInput input;
+    const auto step = [&](const bool reverse) {
+        return input.navigate(map, 1, input.filtered_step(map, 1, reverse), CameraState::overview); };
+    // WGUI-146: nothing selected steps through the others; a current own planet through the own ones, in both directions.
+    assert(input.filtered_step(map, 1, false) == Navigation::next_other && input.filtered_step(map, 1, true) == Navigation::previous_other);
+    assert(step(false).target == 3 && step(false).target == 5 && step(false).target == 3); // never the undiscovered 2
+    assert(step(true).target == 5 && step(true).target == 3); // WGUI-147: below zero wraps to the last planet
+    input.selected = 4;
+    assert(input.filtered_step(map, 1, false) == Navigation::next_own && input.filtered_step(map, 1, true) == Navigation::previous_own);
+    assert(step(true).target == 1 && step(true).target == 4 && step(false).target == 1);
+    // The own walk obeys the selection lock, the other walk does not.
+    input.gates.selection_locked = true;
+    auto effect = step(true);
+    assert(!effect.position && !effect.tutorial && input.selected == 1);
+    input.selected = 5;
+    assert(step(true).target == 3);
+    input.gates.selection_locked = false;
+    // The own walk positions the camera even when the selection is refused; the other walk then finds nothing.
+    input.selected = 4; input.gates.action_menu = true;
+    effect = step(true);
+    assert(effect.position && !effect.accepted && effect.target == 1 && input.selected == 4);
+    input.selected = 5;
+    effect = step(true);
+    assert(!effect.position && effect.tutorial);
 }
 void deferred_revalidation() {
     MapInput input;
@@ -675,12 +709,66 @@ void corrupted_planet_passes_with_a_bribe() {
     assert(!fleet_destination_intent(snapshot(), 1, 10, 3, visible, {})); // only a corruption-benefiting faction passes
     assert(route_bribe(snapshot(), 1, through->path, held) == 0);
 }
+// #7428: an ability tile shows exactly where its release gives an order, for every kind and from orbit or the surface.
+void ability_tiles_match_their_release() {
+    namespace gc = eawr::sim::galactic;
+    using gc::AbilityKind;
+    const auto fixed = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    auto movement = std::make_shared<gc::MovementSetup>();
+    movement->types = {{1}};
+    movement->players = {{1}, {2}};
+    movement->planets = {{1}, {2}, {3}};
+    for (const gc::PlanetId planet : {1ULL, 2ULL, 3ULL}) movement->access.push_back({1, planet, true, planet != 1});
+    const std::vector<gc::Fleet> fleets{{10, 1, 1, {{20, 1}}}};
+    // Hero 20 leads fleet 10; hero 30 stands on planet 1's surface. Planet 3 lies behind defended planet 2.
+    const auto base = std::make_shared<const gc::GalacticSnapshot>(gc::GalacticSnapshot(0, {}, {},
+        {{1, {}, 1}, {2, {fixed(100), {}, {}}, 2}, {3, {fixed(200), {}, {}}, 2}},
+        {{4, 1, 2, fixed(2)}, {5, 2, 3, fixed(2)}}, fleets, {}, fixed(1), std::nullopt, movement));
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{
+        {20, 1, 1, 1, 10, false, false, 1}, {30, 1, 1, 1, 1, false, false, 1}});
+    const auto snapshot = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    std::vector<InputPlanet> visible{{1, {}, 1, true}, {2, {}, 2, false}, {3, {}, 2, true}};
+    MapInput input;
+    for (const auto& [source, supplied] : {std::pair<ObjectId, ObjectId>{10, 20}, {30, 30}})
+        for (const auto kind : {AbilityKind::planet_destruction, AbilityKind::technology_theft, AbilityKind::black_market,
+                 AbilityKind::structure_sabotage, AbilityKind::system_spy, AbilityKind::hero_neutralization,
+                 AbilityKind::credit_siphon, AbilityKind::corruption, AbilityKind::remove_corruption, AbilityKind::superweapon_hack}) {
+            const std::vector<AbilityDrop> drops{{supplied, 1, kind, supplied}, {supplied, 2, kind, supplied}, {supplied, 3, kind, supplied}};
+            const auto shown = [&] { return orderable_ability_drops(*snapshot, 1, source, drops, visible); };
+            const auto released = [&](const AbilityDrop& drop) -> std::optional<gc::CommandPayload> {
+                const auto intent = ability_drop_intent(ability_drop_route(*snapshot, 1, source, visible), source, drop, visible);
+                return intent ? input.command(*intent, visible) : std::nullopt;
+            };
+            visible[1].discovered = false;
+            assert(shown() == std::vector<AbilityDrop>{drops[0]}); // undiscovered planet 2, and no way past it to 3
+            visible[1].discovered = true;
+            assert((shown() == std::vector<AbilityDrop>{drops[0], drops[1]})); // the route to 3 stops at defended planet 2
+            for (const auto& drop : shown()) assert(released(drop));
+            assert(!released(drops[2]));
+            assert(std::get<gc::DeployGroundAbility>(*released(drops[0])) == (gc::DeployGroundAbility{supplied, 1}));
+            const auto away = *released(drops[1]);
+            const std::vector<ObjectId> path{1, 2};
+            if (source == 10) {
+                const auto& move = std::get<gc::MoveFleet>(away);
+                assert(move.fleet == 10 && move.path == path && move.destination_actor == 20);
+            } else {
+                const auto& launch = std::get<gc::LaunchFleet>(away);
+                assert(launch.units == std::vector<ObjectId>{30} && launch.path == path && launch.destination_actor == 30);
+            }
+        }
+    visible[0].discovered = false;
+    assert(orderable_ability_drops(*snapshot, 1, 10, {{20, 1, AbilityKind::system_spy, 20}}, visible).empty());
+}
 // The drag readout quotes what departure then debits (WGM-84/85): an intermediate planet with an owner and an empty orbit
-// is paid, a squadron is paid by its fighters, and a squadron that carrier packing leaves behind is not paid.
+// is paid, a squadron is paid by its fighters, and a squadron that carrier packing leaves behind is not paid. A dragged stack
+// of fleets is quoted as the one fleet its merges make (#9558).
 void bribe_quote_equals_departure_charge() {
     namespace gc = eawr::sim::galactic;
     const auto fixed = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
-    const auto charge = [&](bool carrier) {
+    enum class Case { plain, carrier, stack };
+    const auto charge = [&](Case which) {
+        const bool carrier = which == Case::carrier;
         gc::GalacticSetup setup;
         setup.players = {{1, 1, 0}, {2, 2, 0}};
         setup.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}};
@@ -709,6 +797,13 @@ void bribe_quote_equals_departure_charge() {
             movement.contents.push_back({30, {{32, 6}}});
             movement.contents.push_back({31, {{33, 6}}});
         }
+        if (which == Case::stack) {
+            // Fleet 13 brings two slow squadrons of equal build cost: 40 with one fighter, 41 with two, so their bribes differ.
+            setup.fleets.front().members.push_back({12, 4});
+            setup.fleets.push_back({13, 1, 1, {{40, 5}, {41, 5}}});
+            movement.contents.push_back({40, {{42, 6}}});
+            movement.contents.push_back({41, {{43, 6}, {44, 6}}});
+        }
         movement.players = {{1, fixed(1), fixed(1), true, false}, {2, fixed(1), fixed(1), false, false}};
         movement.planets = {{1, fixed(1), false}, {2, fixed(1), true}, {3, fixed(1), false}};
         for (const auto& player : setup.players) for (const auto& planet : setup.planets)
@@ -720,13 +815,18 @@ void bribe_quote_equals_departure_charge() {
         auto created = gc::GalacticSession::create(setup); assert(created);
         auto game = std::move(created.value());
         const auto before = game.snapshot();
-        const auto fleets = before->fleets();
-        const auto fleet = std::find_if(fleets.begin(), fleets.end(), [](const auto& row) { return row.id == 10; });
-        assert(fleet != fleets.end() && before->movement());
+        std::vector<ObjectId> stack{10};
+        if (which == Case::stack) stack.push_back(13);
+        const auto fleet = merged_stack_fleet(*before, 10, stack);
+        assert(fleet && before->movement());
         const std::vector<gc::PlanetId> path{1, 2, 3};
         const auto quoted = route_bribe(*before, 1, path, departing_members(*fleet, *before->movement()));
-        const auto submitted = game.submit({{0, {1}, 1}, gc::MoveFleet{10, path, {}}});
-        assert(submitted);
+        const DropIntent intent{DropKind::move, 10, 0, 3, path, 0, {}, {}};
+        std::uint32_t sequence = 0;
+        for (auto& order : stack_commands(intent, stack, gc::MoveFleet{10, path, {}})) {
+            const auto submitted = game.submit({{0, {1}, ++sequence}, std::move(order)});
+            assert(submitted);
+        }
         eawr::sim::InlineExecutor executor;
         for (int tick = 0; tick < 3; ++tick) {
             const auto stepped = game.step(executor);
@@ -737,12 +837,16 @@ void bribe_quote_equals_departure_charge() {
             if (row.player == 1) paid = (fixed(5000).raw() - row.credits.raw()) / eawr::sim::math::Fixed::scale;
         return std::pair{quoted, paid};
     };
-    const auto [quoted, paid] = charge(false);
+    const auto [quoted, paid] = charge(Case::plain);
     assert(paid == 150 + 2 * 40); // the ship and the two fighters, at the empty-orbit planet 2 (expensive owner)
     assert(quoted == paid);
-    const auto [packed_quote, packed_paid] = charge(true);
+    const auto [packed_quote, packed_paid] = charge(Case::carrier);
     assert(packed_paid == 150 + 2 * 40 + 20 + 40); // plus the carrier and the one squadron it carries
     assert(packed_quote == packed_paid);
+    // The merge leaves 41 before 40, so the one hold takes 40 and the two-fighter squadron 41 stays behind.
+    const auto [stack_quote, stack_paid] = charge(Case::stack);
+    assert(stack_paid == 150 + 2 * 40 + 20 + 40);
+    assert(stack_quote == stack_paid);
 }
 void fleet_destination_uses_live_routes() {
     namespace gc = eawr::sim::galactic;
@@ -1106,7 +1210,15 @@ void fleet_panels_follow_the_retail_layouts() {
     // Presence alone (no card) also flips the layout; the other panel stays empty.
     auto presence = plan({&local0}, true);
     assert(presence.mode == FleetPanelMode::enemy && !presence.panel[0] && presence.panel[2] && presence.panel[2]->orbit_slot == 0);
-    // Several other fleets merge: same type sums, count-only groups stay separate.
+    // GHUD-S104: unknown units add up by their number, never with a named type or another number.
+    auto counted = panel_card(2, false, -1, {{std::nullopt, 1}, {std::nullopt, 2}}, 22);
+    counted.groups[0].unknown = 0U; counted.groups[1].unknown = 1U;
+    auto counted_too = panel_card(2, false, -1, {{std::nullopt, 4}, {201, 1}, {std::nullopt, 1}}, 23);
+    counted_too.groups[0].unknown = 1U; counted_too.groups[2].unknown = 2U;
+    const auto unnamed = plan({&counted, &counted_too}, false);
+    assert(unnamed.panel[0]->groups.size() == 4 && unnamed.panel[0]->groups[0].count == 1 && unnamed.panel[0]->groups[1].count == 6);
+    assert(unnamed.panel[0]->groups[2].type == 201 && unnamed.panel[0]->groups[3].unknown == 2U && unnamed.panel[0]->groups[3].count == 1);
+    // Several other fleets merge: same type sums, groups without a type or a number stay separate.
     auto crowd = plan({&enemy, &second_enemy}, false);
     assert(crowd.panel[0]->groups.size() == 4 && crowd.panel[0]->groups[0].count == 16 && crowd.panel[0]->count == 40);
     assert(!crowd.panel[0]->groups.back().type && crowd.panel[0]->groups.back().count == 2);
@@ -1123,7 +1235,7 @@ void fleet_panels_follow_the_retail_layouts() {
 // WGUI-72..74: the live campaign supplies one display trait per type from the authored object. Without a trait an
 // enemy group is a bare count, so deleting this fill hides every enemy unit icon (owner capture 2026-10-16).
 void live_fleet_traits_follow_the_authored_art() {
-    struct Row { bool hero{}, named_hero{}, force_sensitive{}; std::optional<float> max_health; };
+    struct Row { bool hero{}, named_hero{}, force_sensitive{}; std::optional<float> damage; };
     const std::map<std::string, Row> art{{"Star_Destroyer", {false, false, false, 1000.0F}},
         {"Darth_Vader", {true, true, true, std::nullopt}}, {"Generic_Hero", {true, false, false, 250.0F}},
         {"Tartan_Patrol_Cruiser", {false, false, false, 400.0F}}};
@@ -1133,7 +1245,8 @@ void live_fleet_traits_follow_the_authored_art() {
     assert(traits.size() == 4); // one per type with authored art, in type order; a type without art gets none
     assert(traits[0].type == 1 && !traits[0].hero && !traits[0].named_hero && !traits[0].force_sensitive);
     assert(traits[0].damage && traits[0].damage->raw() == 1000 * eawr::sim::math::Fixed::scale);
-    assert(traits[1].type == 2 && traits[1].hero && traits[1].named_hero && traits[1].force_sensitive && !traits[1].damage);
+    assert(traits[1].type == 2 && traits[1].hero && traits[1].named_hero && traits[1].force_sensitive);
+    assert(traits[1].damage && traits[1].damage->raw() == 0); // no authored Damage: ranks as zero, never as unknown
     assert(traits[2].type == 3 && traits[2].damage && traits[2].damage->raw() == 400 * eawr::sim::math::Fixed::scale);
     assert(traits[3].type == 5 && traits[3].hero && !traits[3].named_hero && !traits[3].force_sensitive);
     assert(eawr::viewer::galactic::live_fleet_display_traits(names, std::map<std::string, Row>{}).empty());
@@ -1276,8 +1389,18 @@ void hero_strip_shows_every_hero_in_rows() {
         const auto bone = [&](std::size_t slot) {
             return ui::shell_point_to_screen(frame.slots[slot].button.origin.x, frame.slots[slot].button.origin.y, placement);
         };
-        for (const std::size_t count : {0U, 6U, 7U, 11U, 12U, 20U, 30U, 50U, 100U}) {
-            const auto layout = ui::hero_strip_layout(frame, placement, count, bounds, 50.0);
+        // #8148: the galaxy map passes the same layout every frame; it is refilled in its own storage.
+        ui::HeroStripLayout layout;
+        ui::hero_strip_layout(frame, placement, 100, bounds, 50.0, layout);
+        const auto* const storage = layout.centres.data();
+        for (const std::size_t count : {0U, 6U, 7U, 11U, 12U, 20U, 30U, 50U, 100U, 7U}) {
+            ui::hero_strip_layout(frame, placement, count, bounds, 50.0, layout);
+            assert(layout.centres.data() == storage);
+            ui::HeroStripLayout fresh;
+            ui::hero_strip_layout(frame, placement, count, bounds, 50.0, fresh);
+            assert(layout.rows == fresh.rows && layout.centres.size() == fresh.centres.size());
+            for (std::size_t hero = 0; hero < count; ++hero)
+                assert(layout.centres[hero].x == fresh.centres[hero].x && layout.centres[hero].y == fresh.centres[hero].y);
             assert(layout.centres.size() == count); // Every hero is placed.
             for (std::size_t hero = 0; hero < std::min<std::size_t>(count, 11); ++hero) {
                 assert(std::abs(layout.centres[hero].x - bone(hero).x) < 1e-6 && std::abs(layout.centres[hero].y - bone(hero).y) < 1e-6);
@@ -1301,7 +1424,8 @@ void hero_strip_shows_every_hero_in_rows() {
             }
         }
         // The authored first slot sits at its inset from the right edge of the safe area and from the top.
-        const auto first = ui::hero_strip_layout(frame, placement, 1, bounds, 50.0).centres.front();
+        ui::hero_strip_layout(frame, placement, 1, bounds, 50.0, layout);
+        const auto first = layout.centres.front();
         assert(std::abs(first.x - (space.safe_left + space.safe_width - 46.9) * space.scale) < space.scale); // the shell offset snaps to whole units
         assert(std::abs(first.y - 29.9 * space.scale) < space.scale);
     }
@@ -1502,6 +1626,183 @@ void ability_refusals_have_their_own_text() {
     for (const auto reason : reasons) assert(eawr::sim::galactic::to_string(reason) != "unknown");
 }
 int main() {
+    {
+        using namespace eawr::net;
+        const MatchPingPayload original{MatchPingTarget::fleet, 901, {3.0F, -2.0F, 7.5F}};
+        auto request = match_ping_request(original);
+        assert(parse_match_ping_request(request) == original);
+        request.pop_back();
+        assert(!parse_match_ping_request(request));
+        const MatchPingOrdered ordered{7, 3, original};
+        auto frame = match_ping_notification(ordered);
+        assert(parse_match_ping_notification(frame) == ordered);
+        frame[0] = match_ping_request_kind;
+        assert(!parse_match_ping_notification(frame));
+        auto invalid = original;
+        invalid.point[0] = std::numeric_limits<float>::quiet_NaN();
+        assert(!parse_match_ping_request(match_ping_request(invalid)));
+        invalid = original;
+        invalid.object = 0;
+        assert(!parse_match_ping_request(match_ping_request(invalid)));
+
+        eawr::testing::FakeNetwork network(5);
+        std::array<eawr::testing::FakeTransport, 5> transports{{{network, 0}, {network, 1}, {network, 2},
+                                                               {network, 3}, {network, 4}}};
+        const std::vector<MatchPingService::Seat> seats{{1, false}, {1, false}, {2, false}, {0, true}, {0, true}};
+        std::vector<MatchPingService> peers;
+        for (std::uint32_t i = 0; i < seats.size(); ++i) {
+            peers.emplace_back(MatchPingService::Options{i, 0, seats, nullptr});
+            peers.back().bind(transports[i]);
+        }
+        assert(peers[0].post(original, 100));
+        network.round = 1;
+        auto allied = transports[1].poll();
+        assert(allied && peers[1].receive(*allied, 101));
+        assert(!transports[2].poll() && !transports[3].poll() && !transports[4].poll());
+        assert(peers[1].post(original, 200));
+        network.round = 2;
+        auto early = transports[0].poll();
+        // HCB-12a/12f: placement is gated locally at arming; the host does not add a second delay.
+        assert(early && peers[0].receive(*early, 200));
+        network.round = 3;
+        auto admitted = transports[1].poll();
+        assert(admitted && peers[1].receive(*admitted, 201));
+        assert(peers[0].latest().size() == 1 && peers[0].latest().front().message.seat == 1
+            && peers[0].latest().front().received_ms == 200);
+        assert(peers[3].post(original, 1200));
+        network.round = 4;
+        auto spectator = transports[0].poll();
+        assert(spectator && peers[0].receive(*spectator, 1200));
+        network.round = 5;
+        auto fellow_spectator = transports[4].poll();
+        assert(fellow_spectator && peers[4].receive(*fellow_spectator, 1201));
+        assert(!transports[2].poll() && peers[0].latest().front().message.seat == 1);
+        const MatchPingPayload watched{MatchPingTarget::battle_spectator, 0, {12.0F, 13.0F, 0.0F}};
+        assert(!peers[0].post(watched, 2200)); // A player cannot manufacture a spectator-only ping.
+        assert(peers[3].post(watched, 2200));
+        network.round = 6;
+        auto watched_request = transports[0].poll();
+        assert(watched_request && peers[0].receive(*watched_request, 2200));
+        network.round = 7;
+        auto watched_notice = transports[4].poll();
+        assert(watched_notice && peers[4].receive(*watched_notice, 2201));
+        assert(!transports[1].poll() && !transports[2].poll());
+        auto departed = seats;
+        departed[3].active = false;
+        peers[4].set_seats(std::move(departed));
+        assert(peers[4].latest().empty());
+    }
+    {
+        // #9382: the sender of a beacon is found by player and spot, whatever number the battle gave the order.
+        using namespace eawr::net;
+        const std::array<float, 3> spot{1234.567F, -89.0123F, 0.0F};
+        const auto x = eawr::scene::fixed_from_binary32(spot[0]), y = eawr::scene::fixed_from_binary32(spot[1]);
+        assert(x && y);
+        const auto wire = parse_match_ping_notification(match_ping_notification({3, 1, {MatchPingTarget::battle_attribution, 0, spot}}));
+        assert(wire);
+        MatchPingReceived entry{*wire, 100, 7, 2, false};
+        eawr::sim::tactical::BeaconState beacon;
+        beacon.player = 7;
+        beacon.position = {x.value(), y.value(), {}};
+        for (const std::uint64_t sequence : {0U, 1U, 41U}) {
+            beacon.sequence = sequence;
+            assert(eawr::viewer::beacon_message_matches(entry, beacon));
+        }
+        beacon.player = 8;
+        assert(!eawr::viewer::beacon_message_matches(entry, beacon));
+        beacon.player = 7;
+        beacon.position.x = y.value();
+        assert(!eawr::viewer::beacon_message_matches(entry, beacon));
+        beacon.position.x = x.value();
+        entry.message.payload.target = MatchPingTarget::battle_spectator;
+        assert(!eawr::viewer::beacon_message_matches(entry, beacon));
+    }
+    {
+        // A modified client that sends without pause: the peer that orders the pings relays the chat's 4 per 2 s and no more,
+        // and another sender keeps its own allowance.
+        using namespace eawr::net;
+        eawr::testing::FakeNetwork network(3);
+        std::array<eawr::testing::FakeTransport, 3> transports{{{network, 0}, {network, 1}, {network, 2}}};
+        MatchPingService host(MatchPingService::Options{0, 0, {{1, false}, {1, false}, {1, false}}, nullptr});
+        host.bind(transports[0]);
+        const auto flood = match_ping_request({MatchPingTarget::planet, 5, {}});
+        const auto relayed = [&](const PeerIndex from, const std::uint64_t now) {
+            int accepted = 0;
+            for (int i = 0; i < 3000; ++i) accepted += host.receive(Received{from, flood}, now) ? 1 : 0;
+            return accepted;
+        };
+        assert(relayed(1, 1000) == 4 && relayed(1, 2999) == 0 && relayed(2, 2999) == 4 && relayed(1, 3000) == 4);
+        network.round = 1;
+        int arrived = 0;
+        while (transports[2].poll()) ++arrived;
+        assert(arrived == 12);
+        // An honest client does not even send more, and the host's own pings have the same limit.
+        MatchPingService guest(MatchPingService::Options{1, 0, {{1, false}, {1, false}, {1, false}}, nullptr});
+        guest.bind(transports[1]);
+        int sent = 0, own = 0;
+        for (int i = 0; i < 10; ++i) {
+            sent += guest.post({MatchPingTarget::planet, 5, {}}, 100) ? 1 : 0;
+            own += host.post({MatchPingTarget::planet, 5, {}}, 9000) ? 1 : 0;
+        }
+        assert(sent == 4 && own == 4);
+    }
+    {
+        eawr::test::ui::TempTree tree("galactic-ping-data");
+        const auto xml = tree.root / "XML";
+        eawr::test::ui::write_text(xml / "GameObjectFiles.xml", "<Game_Object_Files><File>beacons.xml</File></Game_Object_Files>");
+        eawr::test::ui::write_text(xml / "FactionFiles.xml", "<Faction_Files><File>factions.xml</File></Faction_Files>");
+        for (const auto* registry : {"HardpointDataFiles.xml", "CampaignFiles.xml", "SFXEventFiles.xml"})
+            eawr::test::ui::write_text(xml / registry, "<Files/>");
+        eawr::test::ui::write_text(xml / "factions.xml", "<Factions><Faction Name='ModSide'>"
+            "<Multiplayer_Beacon_Type>ModBeacon</Multiplayer_Beacon_Type></Faction></Factions>");
+        eawr::test::ui::write_text(xml / "beacons.xml", "<Units><SpaceUnit Name='ModBeacon'>"
+            "<Beacon_Lifetime_In_Secs>3.5</Beacon_Lifetime_In_Secs>"
+            "<SFXEvent_Beacon_Placed>ModPingCue</SFXEvent_Beacon_Placed></SpaceUnit></Units>");
+        const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+        const auto mounted = eawr::vfs::Vfs::mount(mounts);
+        assert(mounted);
+        const auto loaded = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+        assert(loaded && galactic_ping_lifetime(loaded.value().catalog, "ModSide") == 3.5);
+        assert(!galactic_ping_lifetime(loaded.value().catalog, "MissingSide"));
+        assert(galactic_ping_sound(loaded.value().catalog, "ModSide") == "ModPingCue");
+        assert(galactic_ping_sound(loaded.value().catalog, "MissingSide").empty());
+        GalacticPingGate unavailable;
+        assert(!unavailable.arm(10.0)); // Missing authored delay fails closed.
+        GalacticPingGate gate{1.25}; // A mod-provided delay, in seconds.
+        assert(gate.arm(10.0));
+        gate.cancel();
+        assert(gate.arm(11.0)); // Escape/right-click clears the armed gate.
+        assert(gate.place() && !gate.place());
+        assert(!gate.arm(12.0)); // A quick placement keeps the remaining local delay.
+        assert(gate.arm(12.25));
+        gate.cancel_by_control();
+        assert(gate.arm(12.25)); // Toggling the beacon control clears its placement gate.
+        assert(gate.place() && gate.arm(14.0)); // Slow placement permits immediate re-arming.
+        assert(ping_alive(20.0, 3.5, 23.49) && !ping_alive(20.0, 3.5, 23.5));
+        assert(ping_target_visible(GalacticPingTarget::planet, true, false));
+        assert(!ping_target_visible(GalacticPingTarget::fleet, true, false));
+        assert(!ping_target_visible(GalacticPingTarget::fleet, false, true));
+        assert(ping_target_visible(GalacticPingTarget::fleet, true, true));
+        const std::array known_planets{KnownPingObject{4, {1.0, 2.0, 3.0}}};
+        const std::array visible_fleets{KnownPingObject{8, {5.0, 6.0, 7.0}}};
+        assert(ping_position(GalacticPingTarget::planet, 4, {}, false, known_planets, visible_fleets)
+            == known_planets[0].position); // the known map position remains available under fog
+        assert(!ping_position(GalacticPingTarget::fleet, 9, {99.0, 99.0, 99.0}, true, known_planets, visible_fleets));
+        assert(ping_position(GalacticPingTarget::fleet, 8, {}, false, known_planets, visible_fleets)
+            == visible_fleets[0].position); // follow the receiver's disclosed current position
+        assert(!ping_position(GalacticPingTarget::hyperlane, 0, {3.0, 4.0, 5.0}, false, known_planets, visible_fleets));
+        const std::array routes{PingRouteProjection{42, {0.0, 0.0}, {100.0, 0.0}, 1.0, 3.0,
+                                                     {0.0, 0.0, 0.0}, {40.0, 0.0, 0.0}}};
+        const auto lane = pick_ping_route(routes, {50.0, 5.0});
+        assert(lane && lane->id == 42 && std::abs(lane->point[0] - 10.0) < 1e-6);
+        assert(!pick_ping_route(routes, {50.0, 13.0}));
+        assert(pick_ping_route(routes, {50.0, 13.0}, 2.0));
+        assert(ping_audience_visible(false, false, false, true));
+        assert(!ping_audience_visible(false, false, false, false));
+        assert(ping_audience_visible(true, true, false, false));
+        assert(!ping_audience_visible(true, false, false, true));
+        assert(!ping_audience_visible(false, true, false, true));
+    }
     wheel_stays_blocked_until_widget_gestures_end();
     ability_refusals_have_their_own_text();
     unused_wheel_follows_focus_and_advanced_states();
@@ -1513,7 +1814,7 @@ int main() {
     hero_strip_shows_every_hero_in_rows();
     hero_bar_frame_art_variant_follows_the_count();
     galaxy_overlay_layers_put_tooltips_above_the_advisor();
-    selection_and_caller_gates(); deferred_revalidation(); navigation_and_heroes();
+    selection_and_caller_gates(); filtered_steps(); deferred_revalidation(); navigation_and_heroes();
     rectangle_and_widget_drop_order(); wheel_radar_and_typed_commands();
     inward_refocus_immediately_focuses();
     published_discovery_is_player_specific();
@@ -1531,6 +1832,7 @@ int main() {
     dragged_unit_landing_names_only_the_dragged_unit();
     fleet_destination_uses_live_routes();
     corrupted_planet_passes_with_a_bribe();
+    ability_tiles_match_their_release();
     bribe_quote_equals_departure_charge();
     dragged_card_moves_as_one_stack();
     opening_a_planet_merges_its_first_slot();

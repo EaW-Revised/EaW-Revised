@@ -10,6 +10,7 @@ namespace eawr::presentation::shader_material {
 struct MemoryBudget;
 struct Resident final : shader_activation::Artifact {
     Program program;
+    std::uint64_t technique{}; // shader_activation::Technique::index
     // Real renderer admission/prewarm ownership, retained with its generation.
     std::shared_ptr<const shader_activation::Artifact> device;
     std::shared_ptr<const shader_activation::Artifact> device_blend_on; // the blend-on material of a parameter-set blend switch
@@ -21,6 +22,9 @@ struct Work final {
 // The renderer implementation returns a retained real prewarm receipt. A null
 // receipt fails admission; a CPU-only descriptor can never count as resident.
 using Prewarm = std::function<std::shared_ptr<const shader_activation::Artifact>(const Program&)>;
+// The key fields every effect of an activation shares (STC-08). It takes no technique setting, engine, renderer or graphics card:
+// the stored result does not depend on them. `platform` is the operating system's name.
+[[nodiscard]] shader_cache::Identity stored_stage_identity(const shader_runtime::CompilerIdentity& compiler, std::string platform);
 // The cache partition is derived from a verified session identity, never disk metadata.
 [[nodiscard]] shader_cache::Key source_stage_cache_key(const shader_cache::Key& input,
     std::string_view entry, std::string_view profile, const shader_runtime::CompilerIdentity& compiler);
@@ -76,4 +80,6 @@ private:
 // selection order (0 is the highest); null once there is none left.
 [[nodiscard]] const Resident* find(const shader_activation::Generation& generation, std::string_view effect,
     std::size_t rank = 0U) noexcept;
+// Whether any effect of the generation has an admitted variant: without one the generation can draw nothing.
+[[nodiscard]] bool admits_any(const shader_activation::Generation& generation) noexcept;
 } // namespace eawr::presentation::shader_material

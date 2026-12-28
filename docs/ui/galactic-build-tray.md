@@ -274,10 +274,10 @@ The tray never repurposes a bar slot.
   view (GBT-08).
 - A planet whose choices all fit in the bar has the handle and the tray like any other: opened, the
   tray lists the same choices grouped (owner decision of 2026-11-19).
-- The tray only appears for a planet the local player owns. No planet selected, or an enemy or
+- The add-on tray only appears for a planet the local player owns. No planet selected, or an enemy or
   neutral planet: no handle and no tray, since there are no production choices (WGUI-91). The
   open state is kept and the tray returns on the next owned planet. A tab with no choices has no
-  handle and no tray either.
+  handle and no tray either. Replacing the bar, the tray stays up empty instead (GBT-27).
 - The open state lasts for the session and is not saved in settings.
 - **Tab** opens and closes the tray, exactly like clicking the handle (owner decision). It is a
   local key binding, default Tab, rebindable in Options > Controls like the selection hotkeys
@@ -599,8 +599,7 @@ the handle.
 ## GBT-15 Replace bar: two rows in the slots' place
 
 Owner-approved layout (2026-12-10) (legacy EAWR-10033). The tray takes the place of the production slots on every planet that
-has build choices. Elsewhere (no planet, another player's planet, a tab with no choices) the original bar shows, unless
-the tray is narrower than the bar (GBT-27).
+has build choices. Elsewhere (no planet, another player's planet, a tab with no choices) it stands there empty (GBT-27).
 
 - **Collapsed** (the default) is two rows: the first row of the unit groups and the first row of the buildings group. A
   planet with only one of the two gives that one both rows. No card marks the choices the two rows leave out
@@ -705,23 +704,65 @@ Owner decision of 2026-12-11 (legacy EAWR-10293): the tray's top line joins the 
 
 ## GBT-27 Replace bar: the empty tray and the right side
 
-Owner playtest of 2026-12-16 (legacy EAWR-10577).
+Owner playtest of 2026-12-16 (legacy EAWR-10577); for every bar since the owner's decision of 2026-12-23.
 
-- Where the normal width (GBT-16, GBT-24) is narrower than the slot box, the tray stays up with nothing to build (no
-  planet, another player's planet, a tab with no choices): empty, at the **normal** width, as tall as two headed rows or
-  the slot box if that is more, with its queue strip and no handle. It is the same width on every planet and tab, before
+- The tray stays up with nothing to build (no planet selected, another player's planet, a tab with no choices), in the
+  original game's bar and in every mod's: empty, at the **normal** width (GBT-16, GBT-24), as tall as two headed rows or
+  the slot box if that is more (only the slot box on a bar of GBT-28 or GBT-29), with its queue strip and no handle. It is the same width on every planet and tab, before
   and after any planet was looked at. A planet whose two rows need more is wider (GBT-16).
-- A tray as wide as the slot box (the original game's bar and every mod without a `Normal_Width` or a drawn-out bar)
-  has nothing to keep: the original bar shows, as before.
+- The original game, too, draws one and the same bar with and without a selected planet; it only clears the cards and
+  queues (WGUI-91). So a selection never swaps the tray for the bar or back.
 - The replacing tray's right side is its top edge's art turned upright, the whole height of a narrowed tray and, at the
   slot box's width, the height above the slot box (below it the bar's own end shows). A narrowed side goes on to the
   bar's bottom line under the slot box, found as GBT-26 finds the top one. So it has the top line's look in every skin
   and meets both lines at mitred corners.
 
+## GBT-28 Replace bar: a row that stands between the bar's own queues
+
+Some bars set a row of buttons into the middle of their frame and put their two queues on either side of it (a large
+mod's five category buttons). The original game draws that row in the frame whatever is queued or selected. Lifting it for
+the queue strip, as GBT-18 does, left an open hole in the frame.
+
+- The row is every shown control above the slot box, with its centre inside the tray's width, that reaches down past the
+  top of the bar's queue slots. The rule holds when all of it lies between the bar's space queue and its ground queue
+  (read from the mod's own bar), and when each of the strip's fourteen places keeps at least 24 reference units (a project
+  value). A bar with a status row under its queues, or with controls outside them, keeps GBT-18 as it is; so does a tray
+  narrower than the slot box.
+- The queue strip (GBT-19) then leaves the row and the ends of its plate (GBT-18) free in its middle: its space half stands left of the row and its ground
+  half right of it, as the mod's queues do. The slots are smaller where that needs it.
+- So only the tray's panel and its handle can push the row up. The handle may reach into the 4 units of art kept around
+  the row's buttons, so a tray no taller than the slot box leaves the row, and the art under it, where the mod has them.
+- The empty tray is as tall as the slot box, not as two headed rows (GBT-27): the row has its own place and does not move
+  between planets that fill one row.
+- A taller tray (two headed rows, or opened) lifts the row as GBT-18 does, just clear of the panel and the handle. The
+  tray's back is drawn up to the row's art, as wide as that art, so the frame has no hole. It takes the pointer, except
+  where the handle is: the handle lies over the row's art and the tray's back.
+
+## GBT-29 Replace bar: a row that stands under the bar's own queues
+
+Some bars set their buttons on a plate of the frame between the slots and the queues, which stand above that plate (a
+large mod has its clock buttons, the camera and eight filters there). The original game draws that plate in the frame
+whatever is queued or selected, and the queued entries stand on its top edge (retail capture with that mod, 2026-12-28).
+Lifting it for the queue strip, as GBT-18 does, tore it apart: the part over the tray went
+up, the plate's ends and the button beside the tray stayed.
+
+- The row is every shown control above the slot box with its centre inside the tray's width. The rule holds when all of
+  them lie below the bar's queue slots. A bar with other controls beside or above its queues keeps GBT-18 or GBT-28; so
+  does a tray narrower than the slot box.
+- The queue strip (GBT-19) stands on the top of the row's plate, as the mod's queues do, not on the tray.
+- So only the tray's panel and its handle can push the row up, as in GBT-28, and the empty tray is as tall as the slot
+  box: the row and its plate stay where the mod has them.
+- A taller tray lifts the row just clear of the panel and the handle. As long as that is no more than the row's own
+  height, the plate moves whole: with its ends, with every control of the row over the tray (also one too short to be in
+  the tray's way), and with the controls of the row beside the tray (at most 12 reference units, a project value, from one
+  to the next). The tray's back is drawn under it where the plate stood. A higher tray
+  (opened) lifts only what is over it, as GBT-18 does: the rest would run into the bar's status panel.
+
 ## GBT-19 The replacing tray's queue strip
 
 Owner decision of 2026-12-10 (legacy EAWR-10033): where the tray replaces the bar, the production queue stands on the tray's
-top edge, seven space slots on the left and seven ground slots on the right, with room for the handle between them. The
+top edge, seven space slots on the left and seven ground slots on the right, with room for the handle (or the row of
+GBT-28) between them. The
 overlay tray above the bar is not affected: there the bar keeps its queue strips (GBT-14).
 
 - The strip is drawn by `apps/viewer/src/galactic/galactic_queue_strip.cpp`; the tray gives it its span, its top edge
@@ -781,6 +822,7 @@ stacks it stands for. `+N` is not an entry and no run of the queue, but it takes
   the way up its cells; with lower art (a line, a low glow) they rest on the tray's edge in front of it. A bar that shows nothing there (no art, or only
   clear texels), one with sloped queue places and one that paints over the places themselves get no lights: the icons
   rest on the tray's edge.
+  Art under one of the bar's other buttons is the plate of those buttons (GBT-29) and is not copied either.
 - **Shadow.** Where another interface element lies behind a slot, a soft shadow in the shape of the icon (or of the
   `+N` text) is drawn under it. Over the bare galaxy there is none, and none over a mod's panel.
 

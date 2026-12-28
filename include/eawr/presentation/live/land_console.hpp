@@ -23,9 +23,9 @@ namespace eawr::presentation::live {
 // the console's normal object-id fallback in place.
 [[nodiscard]] inline std::string console_type_label(const data::Catalog& catalog,
     data::ui::TextLookup& lookup, std::string_view id) {
-    const auto resolved = catalog.resolve(id, data::Category::game_object);
+    const auto resolved = catalog.resolve_shared(id, data::Category::game_object);
     if (!resolved) return {};
-    const auto* field = resolved.value().value("Text_ID");
+    const auto* field = resolved.value()->value("Text_ID");
     if (!field) return {};
     const auto key = core::trim_view(field->value.raw_text, core::xml_whitespace);
     if (key.empty() || !lookup.contains(key)) return {};

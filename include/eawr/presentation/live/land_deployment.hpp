@@ -17,6 +17,26 @@ struct LandDeploymentPose {
     sim::math::Fixed rate{};
 };
 
+// #11920. Each fresh group restarts the same clip. The end of a
+// descent holds the wide stance while the next three soldiers get ready.
+inline constexpr std::uint64_t land_drop_idle_blend_ticks = 6;
+struct LandDropPose {
+    std::size_t type{};
+    std::uint64_t frame{};
+};
+[[nodiscard]] inline LandDropPose land_drop_pose(std::uint64_t elapsed) {
+    using Drop = sim::tactical::LandTroopDrop;
+    namespace clips = animation::clip_types;
+    if (elapsed >= Drop::finished) return {clips::idle, 0};
+    if (elapsed >= Drop::pack) return {clips::undeploy, elapsed - Drop::pack};
+    if (elapsed >= Drop::lift) return {clips::rope_lift, elapsed - Drop::lift};
+    if (elapsed >= Drop::third) return {clips::troopdrop, elapsed - Drop::third};
+    if (elapsed >= Drop::second) return {clips::troopdrop, elapsed - Drop::second};
+    if (elapsed >= Drop::first) return {clips::troopdrop, elapsed - Drop::first};
+    if (elapsed >= Drop::ropes) return {clips::rope_drop, elapsed - Drop::ropes};
+    return {clips::deploy, elapsed};
+}
+
 // LR13-19, WLAB-17, LC-31. Both stationary services publish elapsed logical
 // ticks. Readiness can precede the final pose, and alignment can hold the clock.
 template<class PlayableFrames>

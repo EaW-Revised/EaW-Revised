@@ -214,13 +214,18 @@ const CommandBonusProfile* held_profile(const EconomyRules& rules, const TypeId 
     if (found == rows.end() || found->type != type || !found->battlefield
         || !found->enabled_players.empty() || (found + 1 != rows.end() && (found + 1)->type == type)
         || found->specific_faction || found->apply_to_self || found->retreat_prevention || found->special_weapons
-        || found->reveal_delta.raw() || found->stealth_delta.raw() || found->bonus.ability_recharge.raw()
+        || found->stealth_delta.raw() || found->bonus.ability_recharge.raw()
         || !found->bonus.applicable.empty() || found->bonus.percentages != CombatBonuses{}) return nullptr;
     const auto* card = rules.upgrade(type);
-    return card && !card->level_up && !card->increments_tech && !card->removes_previous && card->bonuses.empty()
+    return card && !card->level_up && !card->increments_tech && card->bonuses.empty()
         && card->income_modifiers.empty() && card->stealth_duration.empty() && card->ability_enables.empty()
-        && card->special_unlocks.empty() && !card->consume_after_special_fire && card->bounties.empty()
+        && card->special_unlocks.empty() && !card->consume_after_special_fire && card->bounties.empty() && !card->weatherproof
         && !rules.earner_stream(type) ? &*found : nullptr;
+}
+// The land cards have no reveal change and no predecessor.
+const CommandBonusProfile* held_land_profile(const EconomyRules& rules, const TypeId type) noexcept {
+    const auto* found = held_profile(rules, type);
+    return found && !found->reveal_delta.raw() && !rules.upgrade(type)->removes_previous ? found : nullptr;
 }
 [[nodiscard]] bool shortening(const math::Fixed delta) noexcept {
     return delta.raw() < 0 && delta.raw() > -math::Fixed::scale;
@@ -228,13 +233,18 @@ const CommandBonusProfile* held_profile(const EconomyRules& rules, const TypeId 
 } // namespace
 
 const CommandBonusProfile* EconomyRules::capture_upgrade(const TypeId type) const noexcept {
-    const auto* found = held_profile(*this, type);
+    const auto* found = held_land_profile(*this, type);
     return found && shortening(found->capture_delta) && !found->deploy_delta.raw() ? found : nullptr;
 }
 
 const CommandBonusProfile* EconomyRules::deploy_upgrade(const TypeId type) const noexcept {
-    const auto* found = held_profile(*this, type);
+    const auto* found = held_land_profile(*this, type);
     return found && shortening(found->deploy_delta) && !found->capture_delta.raw() ? found : nullptr;
+}
+
+const CommandBonusProfile* EconomyRules::reveal_upgrade(const TypeId type) const noexcept {
+    const auto* found = held_profile(*this, type);
+    return found && found->reveal_delta.raw() && !found->capture_delta.raw() && !found->deploy_delta.raw() ? found : nullptr;
 }
 
 void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
@@ -623,19 +633,28 @@ RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, cons
     return RejectReason::none;
 }
 
+namespace {
+// The longest build time a profile may author (EAWR-LOAD-0357), also the longest scaled one.
+constexpr std::int64_t max_build_seconds = 86400;
+constexpr std::int64_t max_build_ticks = max_build_seconds * 30;
+} // namespace
+
+// WTA-45: a multiplier is positive, so a product too large for the number format is past the limit like any other long one.
 std::uint32_t scaled_ai_frames(const std::uint32_t frames, const math::Fixed multiplier) noexcept {
     if (multiplier.raw() == math::Fixed::scale) return frames;
     const auto product = math::multiply(math::Fixed::from_raw(std::int64_t{frames} * math::Fixed::scale), multiplier);
-    if (!product) return frames;
-    const auto rounded = (product.value().raw() + math::Fixed::scale / 2) / math::Fixed::scale;
-    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(rounded, 1, 86400 * 30));
+    if (!product) return static_cast<std::uint32_t>(max_build_ticks);
+    // The cap comes before the rounding: half a tick added to a product just below the number format's limit does not fit.
+    const auto capped = std::min<std::int64_t>(product.value().raw(), max_build_ticks * math::Fixed::scale);
+    const auto rounded = (capped + math::Fixed::scale / 2) / math::Fixed::scale;
+    return static_cast<std::uint32_t>(std::max<std::int64_t>(rounded, 1));
 }
 
 std::uint32_t scaled_ai_seconds(const std::uint32_t seconds, const math::Fixed multiplier) noexcept {
     if (multiplier.raw() == math::Fixed::scale) return seconds;
     const auto product = math::multiply(math::Fixed::from_raw(std::int64_t{seconds} * math::Fixed::scale), multiplier);
-    if (!product) return seconds;
-    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(product.value().trunc_to_integer(), 0, 86400));
+    if (!product) return static_cast<std::uint32_t>(max_build_seconds);
+    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(product.value().trunc_to_integer(), 0, max_build_seconds));
 }
 
 core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& player, math::Fixed amount) {
@@ -693,15 +712,19 @@ core::Result<bool> cancel_build_entry(PlayerEconomy& state, const EconomyPlayer&
     return cancel_build(state, player, which, static_cast<std::uint32_t>(found - queue.begin()), frame);
 }
 
-std::uint32_t population_count(const std::int64_t shares) noexcept {
+std::uint32_t population_count(const std::int64_t shares, const math::Fixed allow_fraction) noexcept {
     if (shares <= 0) return 0;
-    return static_cast<std::uint32_t>((shares + population_share_scale - 1) / population_share_scale);
+    const auto whole = shares / population_share_scale;
+    const auto fraction = shares % population_share_scale;
+    const bool up = fraction >= population_share_scale - population_share_slack
+        || fraction * math::Fixed::scale > allow_fraction.raw() * population_share_scale;
+    return static_cast<std::uint32_t>(whole + (up ? 1 : 0));
 }
 
 std::int64_t population_share(const std::uint32_t population, const std::uint32_t members) noexcept {
     const std::int64_t total = std::int64_t{population} * population_share_scale;
     if (members <= 1) return total;
-    return (total + members - 1) / members;
+    return total / members;
 }
 
 math::Fixed arrival_tail(const std::uint32_t frame) noexcept {

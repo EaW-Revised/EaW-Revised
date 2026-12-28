@@ -478,7 +478,7 @@ class PGLuaDecoder:
     def decode(self) -> Prototype:
         if self.read(len(PGLUA_HEADER), "header", "root") != PGLUA_HEADER:
             raise LuaError("header does not match pinned PGLua contract", offset=0, prototype="root")
-        root = self.prototype(1, "0", None)
+        root = self.prototype(0, "0", None)  # the depth counts enclosing prototypes, as in src/script/pglua.cpp
         if self.offset != len(self.data): raise LuaError("trailing bytes after root prototype", offset=self.offset, prototype="0")
         return root
 

@@ -51,9 +51,6 @@ struct EnvironmentWind final {
 // W-01: the clock after a frame of `delta` seconds. A negative or non-finite
 // delta does not move it.
 [[nodiscard]] float advance_clock(float seconds, float delta) noexcept;
-// W-01: the scene clock reading after `seconds` of steady time, wrapped like
-// advance_clock (in (0, 28800], or 0 at the start), for fixed capture times.
-[[nodiscard]] float clock_at(double seconds) noexcept;
 
 // W-02: WIND_BEND_VECTOR.xyz of a placed model whose world box centre is
 // (centre_x, centre_y): wind * 0.5 * (1 + sin(2 pi t / 3 + 2 pi sin(2 pi

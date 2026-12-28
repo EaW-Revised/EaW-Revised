@@ -42,6 +42,15 @@ struct TrackedLeaf {
     friend constexpr bool operator==(const TrackedLeaf&, const TrackedLeaf&) noexcept = default;
 };
 
+// Diagnostics only (TacticalSession::tracked_footprints): an object's leaf and, for a ship that can move, the radius of the
+// slot the move and attack planners keep free for it (FM-04) with its current speed and turn limits.
+struct TrackedFootprint {
+    TrackedLeaf leaf{};
+    math::Vec2 centre{}; // AV-03 interpolation on the retained segment at the completed tick
+    std::optional<math::Fixed> parking_radius{};
+    friend constexpr bool operator==(const TrackedFootprint&, const TrackedFootprint&) noexcept = default;
+};
+
 // A dynamic layer as a query sees it: window k covers frames [start_frame + k * interval,
 // start_frame + (k + 1) * interval].
 struct TrackingLayerView {

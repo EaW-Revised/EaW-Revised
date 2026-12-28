@@ -100,6 +100,16 @@ Decoder policy is 64 MiB per chunk, 16 MiB per string, prototype depth 128, and 
 aggregate entries independently for instructions, constants, prototypes, locals, upvalue
 names, and line information. These are tool policies, not claims about the original game.
 
+### Host coverage of the called names
+
+Whether a script host serves a called name is answered by `tools/lua_api_scan`, not by this inventory. The sweep of 2026-12-24
+over stock FoC and six mods lists the calls we do not serve in
+[Lua-visible declarations](behaviour/lua-api-declarations.md#calls-the-data-makes-that-we-do-not-serve).
+
+Read the scan's lists with care until its reader is fixed (legacy EAWR-11918): it drops dotted method calls on local variables, loop
+variables and call results, so its baseline misses gaps, and it lists names registered through local helper functions, loops or
+Lua text (the story plot and event methods, the two tutorial flags, `Sample` and `Insert`) as unbound although they are bound.
+
 ## XML inventory schema version 1
 
 `xml-tags.json` has exactly `schema_version`, `manifest_id`, `schema_revision`, and `rows`.
@@ -138,6 +148,52 @@ registries; no byte-pattern prefilter is used as a security boundary.
 The schema input must be a pinned git checkout with an MIT license and valid `_index.json`
 manifests. Missing or invalid schema inputs fail; they never turn the whole vocabulary into
 `unknown`.
+
+## XML tags the data uses and the remake does not apply
+
+State of 2026-12-24. The counts are the authored objects in files the game loads, in this order: stock, the
+Remake 4.0 chain, Thrawn's Revenge, Awakening of the Rebellion, Republic at War, BFC GCW and Alliance at War.
+The Alliance at War numbers come from `coverage-universe.json` and also include files the game does not load.
+"Unverified" means the original's tag tables contain the tag, but no behaviour note says what it does.
+The registry ([tag-coverage.md](tag-coverage.md)) holds the status of every pair; this table explains the gaps
+players are most likely to notice.
+
+### Space battles, galactic conquest and movies
+
+| Tags | Objects | What the original does | Remake |
+|---|---|---|---|
+| `ShipNameTextFiles` | 15 / 0 / 650 / 158 / 28 / 18 / authored | Pairs a unit type with a file of ship names; saves store the names (WGS-41). Choice and display are unverified | Not read (legacy EAWR-11888) |
+| `Tactical_Bribe_Cost` | 109 / 71 / 932 / 369 / 188 / 271 / 274 | Price of the bribe ability | Price is read; no effect in space battles (legacy EAWR-7621) |
+| `Sensor_Jamming_Ability/Owner_Particle_Effect` | 3 / 53 / 80 / 37 / 5 / 4 / 24 | Particle stays attached while the unit jams (ABG-16) | Not read (legacy EAWR-11890) |
+| `Unit_Ability/Armor_Type` | 0 / 0 / 0 / 25 / 2 / 0 / 0 | Read as ability data; unverified | Dropped; only the object's own tag is read (legacy EAWR-11889) |
+| `MoveAttackWhileStopped` | 0 / 0 / 84 / 3 / 0 / 40 / 0 | Unverified | Not read (legacy EAWR-7743) |
+| `Always_Side_With_Defender`, `Always_Side_With_Invader` | 0 / 0 / 4 / 34 / 0 / 0 / 0 | Ownership fix-up after loading; not fully verified | Not read (legacy EAWR-7670) |
+| `Space_Capture_Allowed_Countdown_Seconds` | one setting each | Holds captures back at the start of a single-player space battle (WNO-18) | Not read (legacy EAWR-9081) |
+| `Credits_Accumulation_Factor` | 8 / 30 / 22 / 14 / 12 / 8 / 8 | Unverified; stock uses 0.85 for the Empire and 0.95 for the Rebels and the Underworld | Not read (legacy EAWR-654) |
+| `Should_Death_Clone_Play_Idle` | 17 / 6 / 3 / 24 / 20 / 30 / 20 | A station's death clone starts on its idle clip (UA-09) | Not read (legacy EAWR-805) |
+| `Caption_Frame`, `Caption_Duration`, `SpeechEvent_Frame`, `SFXEvent_Frame`, `Halt_Game_Music`, `Pause_Game_While_Playing` | 8 / 8 / 0 / 15 / 19 / 8 / 8 (`Halt_Game_Music`) | Subtitles, timed sounds, and music and pause control of a movie | Not read (legacy EAWR-11891) |
+| `Text_Crawl_Name`, `Text_Crawl_Start_Frame` | 5 / 5 / 0 / 9 / 2 / 5 / 5 | Draws a text crawl over a movie | Not read (legacy EAWR-11357) |
+
+### Land battles
+
+| Tags | Objects | Remake |
+|---|---|---|
+| `Base_Shield_Penetration_Particle`, `Base_Shield_Speed_Modifier`, `Base_Shield_Vulnerability_Modifier`, `Base_Shield_Delay_Time` | 34 / 35 / 155 / 27 / 67 / 75 / 72 (particle) | No base shield effect on units (legacy EAWR-11892) |
+| `Explosion_Scorch_Mark`; the `Decal` and `DynamicTrack` classes | 37 / 38 / 87 / 85 / 49 / 59 / 69 (scorch mark) | No ground marks (legacy EAWR-11893) |
+| `Death_Explosions_End`, `Death_SFXEvent_End_Die` | 20 / 89 / 61 / 48 / 53 / 52 / 53 (explosion) | Only the start of a death has effects (legacy EAWR-11894) |
+| `Holster_*`, `SFXEvent_Draw_Weapon`, `SFXEvent_Holster_Weapon` | 7 / 9 / 2 / 10 / 15 / 15 / 9 | Weapons are never drawn or holstered (legacy EAWR-11895) |
+| `Presence_Induced_Animations`, `Presence_Range` | 5 / 5 / 27 / 22 / 12 / 43 / 11 (animations) | No reaction to nearby heroes or wrecks (legacy EAWR-11896) |
+| `Bombardment_*`, `Skirmish_Land_Bomber` | 3 / 25 / 17 / 7 / 2 / 3 / 3 factions (bombardment) | No orbital support (legacy EAWR-1459) |
+| `Land_Retreat_*` | 3 / 24 / 17 / 7 / 3 / 3 / 3 factions | Not read (legacy EAWR-1460) |
+| `Spawned_Indigenous_Units_*`, `Spawn_Indigenous_Units_*` | 54 / 8 / 3 / 13 / 69 / 63 / 56 | Houses and caves spawn nobody (legacy EAWR-3231) |
+| `Is_Squashable`, `Is_Supercrusher` | 117 / 124 / 292 / 48 / 253 / 345 / 147 (squashable) | Vehicles do not crush infantry (legacy EAWR-1453) |
+
+### Limits of the registry
+
+- `coverage-profiles.json` has no profile for Thrawn's Revenge. Its `aotr` profile scans Awakening of the Clone
+  Wars, not Awakening of the Rebellion (legacy EAWR-11897).
+- A `todo` row can be out of date: the value may already be used. Check the code before planning work from a row
+  (legacy EAWR-11898).
 
 ## Commands
 

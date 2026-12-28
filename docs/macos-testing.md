@@ -12,13 +12,15 @@ An app with Revised Launcher opens that first; `Contents/MacOS/EAWR` always star
 
 A release's download (`eaw-revised-<version>-macos-arm64.zip`, [releasing.md](releasing.md#the-mac-app)) is the same app with the mod manager, the movie decoder and the Revised layer (in `Contents/Resources/Revised`); nobody has tested it on a Mac.
 
-The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release. The zip carries the player's own steps beside the app ([readme-macos-app.md](../tools/release/readme-macos-app.md)).
+The app has an ad hoc signature only: no Apple Developer ID, not notarized. The packager seals the finished app (`codesign --sign -`), and the public CI checks the unpacked zip with `codesign --verify --deep --strict` and prints Gatekeeper's answer (`spctl`), which is a refusal without a Developer ID. CI starts the app without game data, so after playing run `codesign --verify --deep --strict --verbose=2 /path/to/EAWR.app` and report any line about a changed or added file: the app must not write into itself. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release. The zip carries the player's own steps beside the app ([readme-macos-app.md](../tools/release/readme-macos-app.md)).
 
 The packager refuses a launcher, mods service, load check or viewer extension that is not arm64, loads a library from outside the system (a Homebrew libc++, say) or needs a macOS newer than 14.0, so build them with `/usr/bin/clang` and `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`.
 
 An app packaged with `--movie-decoder` plays the game's movies (logos, holograms, story movies) with the [movie decoder](../third_party/ffmpeg/README.md): its four libraries are in `Contents/Resources/project/bin` beside the viewer's own, the FFmpeg licences, build commands and source offer under `Contents/Resources/licenses/ffmpeg` and FFmpeg's source archive under `Contents/Resources/sources`. Without it the app plays only movies converted before. The log line `EAWR movies:` names the decoder's version, or why it is missing. Like the viewer's library and the engine, the decoder libraries carry only the ad hoc signature of the linker, which the packager checks; a downloaded app needs the same security step as above for all of them. The CI artifact has no movie decoder.
 
 Check that the front end opens, locates the game data, presents readable text, accepts mouse and keyboard input, and can enter and leave a small battle. Record the CI run, macOS version, Mac model, installation path arrangement, reproduction steps and any log or crash report. Do not attach retail assets. The CI packaging step checks the pinned engine hash and runs a headless project import and smoke; it does not verify graphics, audio, input, Finder launch, installation, performance, signing, notarization, or real gameplay. Report those separately from the headless result.
+
+LAN play from the app needs the Local Network permission of macOS 15 and newer: an app asks before its first outgoing connection or broadcast on the local network, and its Info.plist carries the text of that question (`NSLocalNetworkUsageDescription`). Programs started from Terminal or over SSH are exempt (Apple TN3179), so a LAN test started that way does not cover it: start the app from Finder, host or join a LAN game, and record the question's wording and what happens after Allow and after Don't Allow.
 
 ## Tests excluded from hosted macOS CI
 
@@ -63,6 +65,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_ai_plan_loading_stock`
 - `galactic_ai_prepared_stealth_stock`
 - `galactic_ai_production_lane_stock`
+- `galactic_ai_refused_offer_resume_stock`
 - `galactic_ai_runtime_start_stock`
 - `galactic_ai_s9_retail600_stock`
 - `galactic_ai_save_cycles_w4`
@@ -70,6 +73,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_ai_save_growth_w4`
 - `galactic_ai_selector_normal_stock`
 - `galactic_ai_selector_stock`
+- `galactic_ai_session_lines_resume_stock`
 - `galactic_ai_synchronized_day_adopt1`
 - `galactic_ai_synchronized_day_adoptK`
 - `galactic_ai_synchronized_day_late`
@@ -97,6 +101,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_build_list_check_remake`
 - `galactic_build_list_check_stock`
 - `galactic_build_list_gap_data`
+- `galactic_build_list_required_planets`
 - `galactic_campaign_scoring_stock`
 - `galactic_campaign_seed_stock`
 - `galactic_capture_build_list_empire_stock`
@@ -139,6 +144,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_prepared_ahead_stock`
 - `galactic_production_domain_stock`
 - `galactic_production_load_notes_stock`
+- `galactic_raid_live_raw`
 - `galactic_raid_live_stock`
 - `galactic_remake_save_probe`
 - `galactic_removal_authoring_stock`
@@ -178,6 +184,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `land_combat_stock_map`
 - `land_factory_buy_stock`
 - `land_fog_stock_maps`
+- `land_grenade_stock_arc`
 - `land_m1_contact_orders`
 - `land_object_script_stock`
 - `land_order_measure_stock`
@@ -213,6 +220,8 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `land_start_stock_maps`
 - `land_start_stock_vehicles`
 - `land_terrain_stock_maps`
+- `land_thrown_bomb_stock`
+- `land_torpedo_stock_path`
 - `land_walker_stock_map`
 - `legacy_unset_texture_scan_stock`
 - `net_galactic_lobby_mod_versus_bfc`
@@ -226,6 +235,8 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `net_saved_battle_prepare_installed_contracts`
 - `net_skirmish_prepared_ahead_installed_contracts`
 - `release_rules_whole_game_stock`
+- `scene_inventory_drift_eaw_game_data`
+- `scene_inventory_drift_foc_game_data`
 - `shader_route_census_game_data`
 - `shader_route_corpus_game_data`
 - `sim_headless_skirmish_installed_contract`
@@ -248,10 +259,9 @@ The hosted job has no installed game data. It excludes the following CTest names
 
 ## Wall-clock tests excluded from hosted macOS CI
 
-Two more tests are left out of the hosted macOS job because they carry the `hosted-wall-clock` label: each counts progress inside a wall-clock budget that the hosted Apple runner misses (seen on 2026-12-14; both pass on the Linux and Windows jobs). `net_viewer_lan_contracts` runs a three-peer deadline step inside a time budget (68 s on the hosted runner); `python_presentation_renderer_load_job` polls a closed gate more than five times inside the load budget. They need a real timing fix, not a wider budget.
+One more test is left out of the hosted macOS job because it carries the `hosted-wall-clock` label: it counts progress inside a wall-clock budget that the hosted Apple runner misses (seen on 2026-12-14; it passes on the Linux and Windows jobs). `net_viewer_lan_contracts` runs a three-peer deadline step inside a time budget (68 s on the hosted runner). It needs a real timing fix, not a wider budget.
 
 - `net_viewer_lan_contracts`
-- `python_presentation_renderer_load_job`
 
 ## Tests excluded because their skip has no reason line
 
@@ -276,6 +286,12 @@ The hosted job requires every skipped test to print a reason ("skipped: ..."). T
 - `net_gns_mesh_attempt_twice`
 - `net_gns_mesh_bulk`
 - `net_gns_mesh_gave_up`
+- `net_gns_mesh_handover`
+- `net_gns_mesh_handover_early`
+- `net_gns_mesh_handover_empty`
+- `net_gns_mesh_handover_faults`
+- `net_gns_mesh_handover_host_gone`
+- `net_gns_mesh_handover_refused`
 - `net_gns_mesh_hold_expired`
 - `net_gns_mesh_paths`
 - `net_gns_mesh_twice`
@@ -288,7 +304,10 @@ The hosted job requires every skipped test to print a reason ("skipped: ..."). T
 - `net_gns_turn_nonce`
 - `net_gns_turn_permission`
 - `net_gns_turn_refusal_contracts`
+- `net_gns_turn_relay_only_guest`
+- `net_gns_turn_relay_only_host`
 - `net_gns_turn_silent`
+- `net_gns_turn_timeout`
 - `net_gns_wan_bulk`
 - `net_gns_wan_bulk_20mbit`
 - `net_gns_wan_bulk_20mbit_base`
@@ -296,6 +315,7 @@ The hosted job requires every skipped test to print a reason ("skipped: ..."). T
 - `net_gns_wan_rate_probe`
 - `net_gns_wan_save_transfer`
 - `net_gns_wan_save_transfer_13mb`
+- `net_gns_wan_save_transfer_three_guests`
 - `net_gns_wan_zero_loss`
 - `ui_gc_shell_textures_mod_1129810972`
 - `ui_gc_shell_textures_mod_1145741406`

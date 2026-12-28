@@ -558,8 +558,9 @@ CatalogAudit audit_dialog_catalog(const DialogCatalog& catalog, const assets::Me
     count(catalog.skin.default_textures);
     for (const auto& set : catalog.skin.texture_overrides) count(set);
     for (auto& [key, entry] : textures) {
-        const auto* match = atlas.find(entry.texture);
-        entry.standalone = !match && standalone && standalone(entry.texture);
+        const bool own_icon = atlas.loose_icon(entry.texture) != nullptr;
+        const auto* match = own_icon ? nullptr : atlas.find(entry.texture);
+        entry.standalone = own_icon || (!match && standalone && standalone(entry.texture));
         if (!match && !entry.standalone) match = atlas.find_sibling(entry.texture);
         if (match) {
             entry.in_atlas = true;

@@ -1,4 +1,4 @@
-# Space rocket path and endpoint contract
+# Rocket path and endpoint contract
 
 This weapons follow-up records the path contract required by area-damage gap G4
 (legacy EAWR-1072). WAD-04 owns the terminal blast interface; WWP-62 owns rocket motion.
@@ -185,7 +185,7 @@ was available in the reference copy, so the per-bone axes are not established he
 | RFL-12 | **Spline shape.** Straight length = min(`Projectile_Rocket_Straight_Distance`, half the planar origin-to-aim distance). The first segment goes from the launch position along `Get_Facing_Vector` (Z then Y Euler rotation of +X) with offset factor 0.1; the second to the fire-at point with factor 1.0 (curve factor 1.1); a post-aim segment with 0.3 when `Explode_When_Reached_Target_Radius` is false. So the straight leg follows the **launch facing** (RFL-10), and the arc then bends to the aim: a salvo "leaves sideways" when its firing bone's x axis points sideways (RFL-15). | **Same** (RFL-02..05); the launch facing is RFL-15. |
 | RFL-13 | **Object-weapon scatter** (`Add_Random_Inaccuracy_To_Fire_At_Position`): with no fixed-radius override, r = distance(muzzle, aim) x `Targeting_Fire_Inaccuracy` / `Targeting_Max_Attack_Distance` (raw); three `SyncRandom` draws, each uniform in [-r, r], added to X, Y, Z (the larger of the unit's and the projectile type's inaccuracy is used when the type uses projectile-type data). With a fixed radius (including a BARRAGE override): X and Y draws, plus Z only in space, uniform in [-R, R]. This is a **box, not a circle**; there is no radius-in-circle sampling. Dead-eye mode and zero inaccuracy skip it. One scatter is drawn **per missile**. | **Same** (DG-24, WPJ-05, BARR-02). The community claim "random inside a circle" is wrong for both Victory `FULL_SALVO` scatter (20 on All, range-scaled) and BARRAGE (fixed box). |
 | RFL-14 | **Shield redirect uses the same facing code.** `Turn_To_Face` is also what `Rocket_Repath_To_Avoid_Shields_*` relies on, so no rocket carries a persistent turn rate. | **Same** (RFL-07). |
-| RFL-15 | **Rocket launch facing** (the debug build's projectile-firing step, category switch): for `ROCKET`, `MPTL_ROCKET` and `LIGHT_SABER` the projectile is created facing the normalised x axis of the firing matrix: the firing bone's world transform (the unit-level muzzle bone in WWP-47 turn, else `Fire_Bone_A`), or the unit's own matrix without a bone. The fire-at point stays the scattered aim. So the straight leg (RFL-12) runs along the bone axis; the Victory I muzzle bones point 70 degrees off the bow, outward, and its salvo leaves both flanks sideways, then curves to the target ([research](../research/victory-salvo-launch.md)). | **Same** ((legacy EAWR-4986)): the loader keeps each muzzle bone's x axis (`muzzle_axes`), the fire path turns it (with an object or hardpoint turret pose, then the unit's rotation) into the event's `launch`, and creation sets a rocket's step and facing from it. Our `MPTL_ROCKET` and `LIGHT_SABER` are not rocket flights, so they keep the muzzle-to-aim heading. |
+| RFL-15 | **Rocket launch facing** (the debug build's projectile-firing step, category switch): for `ROCKET`, `MPTL_ROCKET` and `LIGHT_SABER` the projectile is created facing the normalised x axis of the firing matrix: the firing bone's world transform (the unit-level muzzle bone in WWP-47 turn, else `Fire_Bone_A`), or the unit's own matrix without a bone. The fire-at point stays the scattered aim. So the straight leg (RFL-12) runs along the bone axis; the Victory I muzzle bones point 70 degrees off the bow, outward, and its salvo leaves both flanks sideways, then curves to the target ([research](../research/victory-salvo-launch.md)). | **Same** ((legacy EAWR-4986)): the loader keeps each muzzle bone's x axis (`muzzle_axes`), the fire path turns it (with an object or hardpoint turret pose, then the unit's rotation) into the event's `launch`, and creation sets a rocket's step and facing from it. A deployed land launcher uses its posed axes (WDP-07). `LIGHT_SABER` and a space `MPTL_ROCKET` (no stock one) are not rocket flights here, so they keep the muzzle-to-aim heading. |
 
 ### Differs from ours
 1. Launch heading: found later and fixed as RFL-15 (the rocket categories launch along the bone x axis). None found for guidance or scatter distribution. The owner's "sideways then curves to the front" most likely comes from retail muzzle **positions** (bones on the hull sides) plus a cone-limited heading, which only a bone-position trace and a retail capture can settle.
@@ -194,3 +194,33 @@ was available in the reference copy, so the per-bone axes are not established he
 
 ### STOPPED AT
 Time budget (burn task). Not done: decode `FULL_SALVO` activation (pulse count, per-pulse aim reuse), the unit-level firing-bone selection and bone axes for the Victory model, and the cone-of-fire test constants. Next step: Ghidra `Is_In_Cone_Of_Fire` and the caller of `Lookup_Firing_Bone_ID`, then a 60-tick trace of ours.
+
+## RFL-17: the land path
+
+RFL-01 to RFL-05 describe the space constructor. A land battle builds a different path for `ROCKET` and
+`MPTL_ROCKET` (debug build, read-only). Everything not named here is as in space: subdivision, offset axes and
+draws (RFL-03), the spline and its lookup (RFL-04, RFL-06), the launch facing (RFL-15).
+
+| Step | Rule |
+|---|---|
+| First leg | Along the launch facing for **half the planar distance** from the shot to its aim. The authored `Projectile_Rocket_Straight_Distance` is read and not used. Offset factor 0.1; its last control is offset too. |
+| Main leg | From the end of the first leg to the aim, offset factor 1. Its last control is the aim itself, or with `Projectile_Target_Point_On_Terrain` the ground under the aim. |
+| Height | The clearance is the shot's origin above the ground under it. Every other control is lifted to the ground plus that clearance, and then to 0.7 of the height of the control before it: a path loses at most 0.3 of its height per control. |
+| Map edge | A control closer to the terrain's edge than its offset plus 1 is left out. The next control still descends from it. |
+| Target radius | With `Explode_When_Reached_Target_Radius` the flight distance becomes the length of the path so far, so the shot ends at its aim. |
+| Past the aim | Without the terrain target the path runs on, along the planar direction of the main leg, for the authored flight distance that is left (offset factor 0.3), and lands. A path longer than the authored distance is cut there and the cut end is put on the ground. |
+
+`prepare_land_rocket_path` builds it; `FlightKind` 3 and 4 mark a land rocket without and with the terrain target,
+and an old save's shot in the air keeps the flight it was fired with. The land detour round a shield is not hosted:
+land battles register no projectile defences yet.
+
+Compared with the original (rig, debug build, Naboo, 2026-12-23): 56 torpedoes of a deployed MPTL firing at a
+Juggernaut 330 away were traced every 0.1 s. They leave the fanned tubes at 27.9 to 30.2 degrees, climb to a
+height of 134 to 155 and fall onto the target. `land_torpedo_stock_path` puts our stock MPTL on the same ground in
+the same pose and checks the traced muzzle points, launch angle and height. `tactical_rocket_contracts`
+(`land_path_contracts`) covers the rules above. The random offsets differ shot by shot in both games.
+Not compared: the ridge, cliff and map-edge rules (LR2-U7).
+
+A T4-B's rockets need no change. Its three launchers hold two rockets each and count down from separate
+random starts (FC-10). In the original a tank that has stood for a while fires all six within 0.1 s; one ordered
+to fire as it spawns fires three separate pairs, as ours does.

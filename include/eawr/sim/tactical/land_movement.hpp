@@ -14,6 +14,8 @@
 
 namespace eawr::sim::tactical {
 
+struct LandFormationSettings;
+
 inline constexpr std::uint8_t land_straggler_wait_visits = 30; // WLPA-93
 
 enum class LandMoveOrder : std::uint8_t { idle, following, yielded, recovering, dropped, reached };
@@ -42,6 +44,7 @@ struct LandLocomotionProfile {
     std::uint32_t start_clip_ticks{};
     // WLPA-102: positive reference angle in turns enables independent hull yaw.
     math::Fixed secondary_angle{}, secondary_min{}, secondary_max{}, secondary_in_place{};
+    std::uint32_t occupation_width{}; // immutable terrain grid selection, rebound on restore
     friend bool operator==(const LandLocomotionProfile&, const LandLocomotionProfile&) = default;
 };
 
@@ -77,18 +80,36 @@ struct LandMemberMotionInput {
     math::Fixed heading_error{}, turn_fraction{}; // turns, fraction of turn budget used
     bool valid{};
     bool turn_fraction_valid{}; // only members whose moving path consumes the LR13-24 turn budget publish it
+    bool recovering{}, recovery_started{}; // LR6-18: independent flight, and the tick a new waypoint was requested.
     friend bool operator==(const LandMemberMotionInput&, const LandMemberMotionInput&) = default;
 };
 
 struct LandMovingSquad;
+// LC-112: a speed limit times the fleeing factor; the plain limit when the product leaves the fixed-point range.
+[[nodiscard]] inline math::Fixed land_fleeing_limit(math::Fixed limit, math::Fixed factor) noexcept {
+    math::Fixed scaled;
+    return factor != math::Fixed::from_raw(math::Fixed::scale) && math::try_multiply(limit, factor, scaled) ? scaled : limit;
+}
+struct LandPivotStep {
+    // One based, left then right, in begin/full/half/quarter/end order. Zero releases the pivot.
+    std::uint8_t clip{};
+    std::uint32_t elapsed{};
+    math::Fixed rate{};
+    bool exit_after_step{};
+    friend bool operator==(const LandPivotStep&, const LandPivotStep&) = default;
+};
 // LR13-18: slot zero is MOVE. Subsequent slots are the contiguous end clips.
 // Keep the playback cursor in clip frames so a stop can retain a partial step.
 struct LandWalkerMotion {
     std::array<std::uint32_t, 5> frames{};
     std::array<math::Fixed, 5> steps{}; // clip frames per logical tick at full speed
     math::Fixed pivot_rate{}; // turns per second at rest
+    std::array<std::uint32_t, 10> pivot_ticks{};
+    LandPivotStep pivot{};
     math::Fixed cursor{};
     std::uint8_t variant{};
+    bool turn_only{}; // LC-31: the chase heading has no travel leg.
+    math::Vec2 prior_step{}; // actual displacement, including world-coordinate rounding
     friend bool operator==(const LandWalkerMotion&, const LandWalkerMotion&) = default;
 };
 
@@ -109,7 +130,7 @@ struct LandMovingMember {
     bool pass_admitted{}, path_around_admitted{true}, offset_compatible{true}, terrain_blocked{};
     math::Fixed assigned_speed{}, collision_speed{};
     EntityId collision_lock{};
-    math::Vec2 terrain_target{};
+    math::Vec2 terrain_target{}; // Non-team flyers retain the current flight waypoint between orders.
     bool escape_aligned_admitted{true}, escape_opposed_admitted{true};
     std::uint64_t progress{};
     // LC-83: generic teams share path nodes, but each locomotor owns its trackers.
@@ -120,14 +141,18 @@ struct LandMovingMember {
     math::Fixed straggler_best_lag{math::Fixed::from_raw(-1)};
     // LC-14: derived from the live unit's completed research. The archive keeps the base and the bonus separately.
     std::optional<math::Fixed> research_maximum{};
+    // LC-112: Fleeing_Infantry_Speed_Bonus while the squad runs from a crusher, else one. Derived from the contacts, never saved.
+    math::Fixed fleeing{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed secondary_facing{};
     LandWalkerMotion walker{};
+    [[nodiscard]] bool walker_needs_start_turn(math::Fixed heading_error, math::Fixed frame_turn) const noexcept;
     [[nodiscard]] math::Fixed hull_facing() const noexcept {
         return profile.secondary_angle > math::Fixed{} ? secondary_facing : facing;
     }
-    [[nodiscard]] math::Fixed speed_limit() const noexcept { return research_maximum.value_or(profile.maximum_speed); }
+    [[nodiscard]] math::Fixed speed_limit() const noexcept { return land_fleeing_limit(research_maximum.value_or(profile.maximum_speed), fleeing); }
     // Reconstruct limits before checking saved velocities. Only one member needs to bind the parent.
-    [[nodiscard]] bool bind_speed_bonus(math::Fixed bonus, LandMovingSquad* parent, math::Fixed team_bonus) noexcept;
+    [[nodiscard]] bool bind_speed_bonus(math::Fixed bonus, LandMovingSquad* parent, math::Fixed team_bonus,
+        std::optional<math::Fixed> rush = {}) noexcept;
     friend bool operator==(const LandMovingMember&, const LandMovingMember&) = default;
 };
 
@@ -162,6 +187,7 @@ struct LandMovingSquad {
     bool has_mapped{};
     std::uint8_t straggler_wait_remaining{land_straggler_wait_visits};
     // WLPA-90: the heading the first corner of `path` is measured from (the squad's facing when the path was installed),
+    // including the last steering correction on a direct walking redirect,
     // and whether the path ends at a splice anchor that a new path will continue (no end-point slowdown there).
     math::Fixed turn_start_heading{};
     bool awaiting_splice{};
@@ -170,7 +196,9 @@ struct LandMovingSquad {
     EntityId formation{};
     math::Vec2 formation_slot{};
     std::optional<math::Fixed> research_maximum{};
-    [[nodiscard]] math::Fixed speed_limit() const noexcept { return research_maximum.value_or(maximum_speed); }
+    math::Fixed fleeing{math::Fixed::from_raw(math::Fixed::scale)}; // LC-112: as in LandMovingMember; derived, never saved
+    [[nodiscard]] math::Fixed speed_limit() const noexcept { return land_fleeing_limit(research_maximum.value_or(maximum_speed), fleeing); }
+    std::uint32_t occupation_width{}; // container or single object's terrain grid
     friend bool operator==(const LandMovingSquad&, const LandMovingSquad&) = default;
 };
 
@@ -204,9 +232,16 @@ struct LandRowsInput {
 // their depths. Returns slots (forward, side) in input order, or nullopt on overflow. Pure and deterministic.
 [[nodiscard]] std::optional<std::vector<math::Vec2>> land_rows_layout(std::span<const LandRowsInput> members);
 
-// LR5-12: local company destinations before rotation. A zero team size means independent bodies.
-[[nodiscard]] std::optional<std::vector<math::Vec2>> land_rollout_layout(
-    LandRowsInput first, std::size_t count, std::size_t team_size, bool container);
+// LR5-12, LC-80: one member's slot in company axes (forward, side). `unturned` is the slot before its squad's turn;
+// `bearing` (turns) is the squad's bearing from the drop point, zero for independent bodies and for a squad on the point.
+struct LandRolloutSlot {
+    math::Vec2 local{}, unturned{};
+    math::Fixed bearing{};
+};
+// Local company slots before rotation. A zero team size means independent bodies. Squad centres form a block whose
+// cell is `pitch_scale` times the squad box's half extents; each squad's members turn by its bearing.
+[[nodiscard]] std::optional<std::vector<LandRolloutSlot>> land_rollout_layout(
+    LandRowsInput first, std::size_t count, std::size_t team_size, bool container, math::Fixed pitch_scale);
 
 // LE-OCCUPY (WLPA-66): a non-obstacle build pad's authored hard footprint is a dynamic collision body, not a terrain raster.
 // Derived input, never saved: the session rebuilds the list from its static roots and the content each tick and on restore.
@@ -220,9 +255,8 @@ struct LandPadBody {
     friend bool operator==(const LandPadBody&, const LandPadBody&) = default;
 };
 
-// LR6-18 (#10877): the live attack target of a loitering flyer. Inside `inside` of it the flyer holds its heading
-// (the original extends the run along its facing); outside, it turns toward it.
-struct LandAttackRun { math::Vec2 target; math::Fixed inside{}; };
+// LR6-18. The current formation destination after the attack or extension decision.
+struct LandAttackRun { math::Vec3 destination; bool turn_back{}; };
 
 // Land-only service seam beside L4, deliberately free of space containers and session bytes.
 // LR1-03/D5: caller runs ordinary motion once, before late contact/coordinator publication.
@@ -258,14 +292,32 @@ public:
     [[nodiscard]] const Checkpoint& state() const noexcept { return state_; }
     [[nodiscard]] const StepWork& last_step_work() const noexcept { return work_; }
     // WLPA-82/95: the number of collision bodies (formation containers with a class plus generic-team members).
-    [[nodiscard]] std::size_t body_count() const noexcept { return bodies_.size(); }
+    [[nodiscard]] std::size_t body_count() const noexcept;
+    // Diagnostics only (#12420), for the viewer's collision overlay: the collision bodies as the last contact service or step
+    // measured them, ascending object ID. The swept pair guard and the contact prediction test the disc of `radius`; two idle
+    // bodies of which one is a container test the box of half extents `half_x` along and `half_y` across `facing` (turns).
+    struct BodyShape {
+        EntityId object{};
+        math::Vec2 position{};
+        math::Fixed facing{}, radius{}, half_x{}, half_y{};
+        bool container{}, pad{};
+    };
+    [[nodiscard]] std::vector<BodyShape> body_shapes() const;
     [[nodiscard]] std::span<const LandMovingSquad> squads() const noexcept { return state_.squads; }
     [[nodiscard]] std::span<const LandMovingMember> members() const noexcept { return state_.members; }
+    [[nodiscard]] std::size_t member_count(std::size_t squad) const noexcept { return squad_members_[squad].size(); }
     // Distinct member indices can be updated in parallel. Each squad has one writer for its own limit.
-    [[nodiscard]] bool set_speed_bonus(std::size_t member, math::Fixed bonus, math::Fixed team_bonus) noexcept;
+    [[nodiscard]] bool set_speed_bonus(std::size_t member, math::Fixed bonus, math::Fixed team_bonus,
+        std::optional<math::Fixed> rush = {}) noexcept;
     [[nodiscard]] std::span<const LandMemberMotionInput> member_motion_inputs() const noexcept { return member_motion_inputs_; }
     [[nodiscard]] math::Fixed formation_deceleration(std::size_t squad) const { return turn_limits(squad).deceleration; }
-    [[nodiscard]] bool install_path(std::size_t squad, LandPath path, std::uint64_t following_start);
+    [[nodiscard]] bool install_path(std::size_t squad, LandPath path, std::uint64_t following_start,
+        const LandFormationSettings* formation = nullptr);
+    // LC-31: turn a standing single body on the spot towards `point`, at the rate and with the clips of a standing start
+    // (WLPA-68). False for a squad that moves, cannot turn or has more than one body.
+    [[nodiscard]] bool turn_towards(std::size_t squad, math::Vec2 point, std::uint64_t following_start);
+    // True from an accepted turn_towards until its order ends: the route is the heading marker, not a walk.
+    [[nodiscard]] bool turning_on_spot(std::size_t squad) const;
     // WLPA-88: the node a walking container finishes its current segment at. Present only for a squad that is
     // translating on its own path (non-generic, following, no contact route, not turning, a node left to walk).
     // A re-order searches from this node and splices the result in, so the squad never stops for the search.
@@ -280,7 +332,21 @@ public:
     [[nodiscard]] bool yield(std::size_t squad, EntityId blocker, std::uint64_t blocker_progress);
     // Explicit coordinator recovery uses observed blocker progress; pair service qualifies deadlock separately.
     [[nodiscard]] bool observe_progress(std::size_t squad, EntityId blocker, std::uint64_t progress);
+    [[nodiscard]] bool single_body(std::size_t squad) const {
+        return squad < squad_members_.size() && squad_members_[squad].size() == 1;
+    }
+    void begin_duel_frame() { duel_members_.clear(); }
+    void align_duelist(std::size_t squad, math::Vec2 destination, math::Fixed facing, math::Fixed speed);
     [[nodiscard]] bool drop_order(std::size_t squad);
+    // LC-29: ends the path where the squad's own braking brings it to rest and returns that point. Empty when it does not
+    // walk a path of its own; the caller then drops the order.
+    [[nodiscard]] std::optional<math::Vec2> brake(std::size_t squad);
+    // Standalone body, no path. Reuse the walk pivot until the heading is met.
+    [[nodiscard]] bool turn_in_place(std::size_t squad, math::Vec2 point, math::Fixed turret_yaw_degrees);
+    // WLAB-35: end the walk to a stationary mark on the first sample in range.
+    void finish_point_approach(std::size_t squad, math::Vec2 point, math::Fixed turret_yaw_degrees);
+    // FC-44, WLAB-35: a replacement path interrupts the first stop pose.
+    void restart_point_approach(std::size_t squad);
     // LMF-01: records (or, with a zero lead, clears) the formation membership of a squad. False for an unknown squad.
     // WLAB-12/13: rebuild in place on a stance change. Never scale the saved base gaps.
     [[nodiscard]] bool rebuild_rows(std::size_t squad, math::Fixed spacing);
@@ -294,6 +360,8 @@ public:
     // Ordered lifecycle operations: detached squads do not participate in movement or contacts.
     [[nodiscard]] std::optional<DetachedSquad> detach_squad(EntityId squad);
     [[nodiscard]] bool restore_squad(DetachedSquad detached, math::Vec2 position);
+    // Shift a held rider by the attachment's travel in model coordinates.
+    [[nodiscard]] std::optional<math::Vec2> release_rider(EntityId member, math::Vec2 start, math::Vec2 end);
     [[nodiscard]] bool set_gates(EntityId member, LandMotionGates gates);
     [[nodiscard]] bool set_walk_state(EntityId member, LandWalkState state);
     // WLAB-17: only the independent member's command wrapper is held. Publication
@@ -317,16 +385,37 @@ public:
         virtual ~RowSpacing() = default;
         [[nodiscard]] virtual math::Fixed factor(EntityId id) const = 0;
     };
+    // `left_behind`: members, strictly ascending, that no longer move with their squad (LR11-41). They keep their pose
+    // and count for neither its pace, its waiting nor its rows. A squad with nobody else left stays where it is.
     [[nodiscard]] core::Result<void> step(LandOccupancy& occupancy, const PartitionExecutor& executor,
         math::Fixed seconds, bool defer_occupancy = false,
         std::span<const std::optional<math::Fixed>> formation_speeds = {},
         std::span<const math::Fixed> loiter_steps = {},
         std::span<const std::optional<LandAttackRun>> attack_runs = {},
-        const RowSpacing* row_spacing = nullptr);
+        const RowSpacing* row_spacing = nullptr, math::Fixed flight_expansion = {},
+        std::span<const std::optional<math::Fixed>> aim_headings = {},
+        std::span<const EntityId> left_behind = {}, const LandFormationSettings* formation = nullptr,
+        std::span<const math::Fixed> point_clips = {});
+    [[nodiscard]] bool predict_recovery(const LandTerrain& terrain, const LandMovingMember& member,
+        math::Fixed stride, math::Fixed expansion, std::span<math::Vec2> samples) const;
     // Session LR1-03/D5 barrier: motion once, late contacts, then occupancy publication.
     [[nodiscard]] core::Result<void> commit_occupancy(LandOccupancy& occupancy, const PartitionExecutor& executor);
     // Debug/reference oracle; scratch policy only, never serialized or hashed.
     void set_reference_pair_scans(bool enabled) noexcept { reference_pair_scans_ = enabled; }
+    // WLPA-23: copied from live combat types before the sweep, indexed by member. Never saved.
+    struct CrushPolicy {
+        std::int64_t side{-1};
+        bool crusher{}, supercrusher{}, squashable{}, by_supercrusher{};
+        bool scatters{}; // LC-110: the owner's faction authors Scatters_From_Crushers
+    };
+    void set_crush_policy(std::vector<CrushPolicy> policy) { crush_policy_ = std::move(policy); }
+    // LC-110: the look-ahead of a crusher and whoever runs from it, never shorter than the ordinary contact settings. Never saved.
+    void set_crusher_prediction(math::Fixed distance) noexcept { crusher_prediction_distance_ = distance; }
+    // LC-112: the authored speed factor of fleeing infantry. Rebinds the derived limits of squads that flee now.
+    void set_fleeing_speed(math::Fixed factor);
+    // The same for a saved state, before from_checkpoint checks its speeds against the limits.
+    static void bind_fleeing(Checkpoint& state, math::Fixed factor);
+    void face_crusher(EntityId object, math::Fixed facing);
     // LC-38/WLPA-48: an entrant walks into its garrison host's body, so that pair meets no contact rule. The session
     // derives the (entrant squad, host squad or body) pairs from its saved entries before every step; not saved here.
     void set_boarding(std::span<const std::pair<EntityId, EntityId>> pairs);
@@ -351,12 +440,23 @@ private:
         std::uint32_t rank{};
         std::uint64_t progress{};
         bool container{}, single{}, generic{}, active{}, moving{}, valid{true};
+        // #6061: a formation squad without a class is no collision body (WLPA-82). It is listed only to own the terrain
+        // contact of its refused step (WLPA-36): no radius, no pair, and body_of_squad_ does not name it.
+        bool terrain_only{};
         // LE-OCCUPY: a pad body has no squad and no member (both are no_body); `pad_slot` indexes pads_.
         bool pad{};
         std::size_t pad_slot{};
     };
+    std::vector<EntityId> duel_members_; // transient poses supplied by this frame's duel prefix
     std::vector<std::pair<std::size_t, std::size_t>> boarding_; // (entrant squad, host squad) indexes
-    [[nodiscard]] bool boards(const Body& x, const Body& y) const noexcept;
+    std::vector<CrushPolicy> crush_policy_;
+    math::Fixed fleeing_speed_{math::Fixed::from_raw(math::Fixed::scale)};
+    math::Fixed crusher_prediction_distance_{};
+    [[nodiscard]] bool passes_through(const Body& x, const Body& y) const noexcept;
+    // LC-23/24: `x` walks and may crush `y`, a body of another side.
+    [[nodiscard]] bool crushes(const Body& x, const Body& y) const noexcept;
+    // LC-110: `x` crushes `y` and `y` gets out of its way. The pair keeps a contact row, but neither body is ever held by it.
+    [[nodiscard]] bool scatters_from(const Body& x, const Body& y) const noexcept;
     // Retail's categoriser calls two headings the same direction when their dot exceeds 0.5 (about 60 degrees); every other
     // pair is opposed or crossing. One threshold for soft_opposed, leads and the contact observation.
     [[nodiscard]] static bool same_heading(math::Fixed x_facing, math::Fixed y_facing) noexcept;
@@ -419,7 +519,8 @@ private:
         bool terrain_blocked{};
         math::Vec2 terrain_target{};
         bool start_admitted{true};
-        bool braking_to_stop{};
+        bool braking_to_stop{}, walking_turn{}, redirect_stop{}, finish_leg{}, point_end{};
+        LandPivotStep pivot{};
         bool turning{};
         std::uint8_t straggler_wait_remaining{land_straggler_wait_visits};
         // WLPA-84: a re-map staged by this squad's partition; the member phase reads staged_slot_, the ordered commit

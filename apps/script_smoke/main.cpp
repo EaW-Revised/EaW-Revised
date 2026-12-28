@@ -167,7 +167,6 @@ int main(const int argc, char** argv) {
     const eawr::script::RetailIdentity retail_identity{arguments->profile, *archive_hash};
     std::size_t corpus_members = 0;
     std::size_t corpus_prototypes = 0;
-    std::size_t gated_members = 0;
     auto script_records = mounted.value().enumerate("data/scripts", ".lua");
     if (!script_records) { std::cerr << eawr::core::format_diagnostic(script_records.error()) << '\n'; return 2; }
     for (const auto& record : script_records.value()) {
@@ -185,7 +184,6 @@ int main(const int argc, char** argv) {
         }
         ++corpus_members;
         corpus_prototypes += converted.value().prototypes.size();
-        if (!converted.value().unsupported_execution.empty()) ++gated_members;
     }
     auto canonical = eawr::vfs::canonicalize(arguments->script);
     if (!canonical) { std::cerr << eawr::core::format_diagnostic(canonical.error()) << '\n'; return 2; }
@@ -243,7 +241,6 @@ int main(const int argc, char** argv) {
         << ",\n  \"corpus\": {\"archive\":\"config.meg\",\"sha256\":" << json_string(*archive_hash)
         << ",\"converted_members\":" << corpus_members
         << ",\"prototype_count\":" << corpus_prototypes
-        << ",\"execution_gated_members\":" << gated_members
         << "},\n  \"script\": {\"logical_path\":" << json_string(canonical.value())
         << ",\"source_id\":" << json_string(script_record.value().source_id)
         << ",\"size\":" << script_record.value().size << ",\"sha256\":" << json_string(script_hash)

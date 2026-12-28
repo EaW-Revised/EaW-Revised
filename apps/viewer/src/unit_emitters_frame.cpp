@@ -12,6 +12,7 @@
 #include "eawr/presentation/particles/prewarmed_capacity.hpp"
 #include "eawr/presentation/particles/proxy_binding.hpp"
 #include "eawr/presentation/space/debris.hpp"
+#include "eawr/presentation/live/engine_brightness.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 
@@ -29,7 +30,7 @@ namespace tactical = sim::tactical;
 using namespace unit_emitters_detail;
 
 namespace {
-// BP-65: a hidden engine emitter drains for at most this many clock samples (10 s) before it is cut short.
+// BP-65, BP-62: a hidden engine emitter or a finished shot's trail drains for at most this many clock samples (10 s) before it is cut short.
 constexpr std::uint64_t engine_drain_limit_samples = 300;
 // A projectile's pose is drawn between session ticks (PS-42), so its idle clip is sampled on a finer clock:
 // this many steps per session tick keep the Krayt ion shot's 10-degree-per-frame spin smooth at any frame rate.
@@ -109,9 +110,24 @@ void UnitEmitters::stop_all(Ship& ship, const char* reason, const bool drain_bui
         }
         return;
     }
-    for (const Running& running : ship.running) static_cast<void>(registry_->release(running.handle));
-    if (!ship.running.empty()) stopped_[reason] += ship.running.size();
+    for (Running& running : ship.running) {
+        // BP-62: a flight's end detaches its emitters. The trail stays where the shot left it, away from
+        // the slot, which the next shot reuses; a system without `leave_particles` goes at once (D-03).
+        if (running.elapsed_clock) {
+            if (const auto detached = registry_->detach(running.handle);
+                detached && detached.value() == particles::EffectDetachState::draining) {
+                running.draining = true;
+                running.drain_from = samples_;
+                trails_.push_back(std::move(running));
+                ++trails_started_;
+                continue;
+            }
+        }
+        static_cast<void>(registry_->release(running.handle)); // a detach that released it leaves nothing to do
+        ++stopped_[reason];
+    }
     ship.running.clear();
+    max_trails_ = std::max<std::uint64_t>(max_trails_, trails_.size());
 }
 
 void UnitEmitters::prepare_starts(const Ship& ship, ShipPrep& prep) {
@@ -155,7 +171,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
             return effect.bone < view.build_bones.size() && (effect.bone >= ship.build_visibility.size()
                 || ship.build_visibility[effect.bone] != view.build_bones[effect.bone].visible);
         });
-    if (!ship.planned || ship.modes != modes || build_changed || ship.attack_clip != view.attack_clip
+    if (!ship.planned || ship.modes != modes || build_changed || ship.attack_clip != view.attack_clip || ship.alternate != view.alternate
         || !std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end())) {
         plan(ship, view, states, modes);
         starts = {};  // the prepared copies belong to the previous plan
@@ -182,7 +198,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         }
         // BP-65: an engine emitter that the turbo swap hides stops emitting and its residual
         // particles drain, as a hidden proxy's do in FoC (rig recording, #559).
-        if ((build_proxy || running->attack_clip || (turbo_swap && running->engine) || (stun_ended && running->ion_stun)
+        if ((build_proxy || view.alternate || running->attack_clip || (turbo_swap && running->engine) || (stun_ended && running->ion_stun)
              || (power_ended && running->power_to_weapons)
              || (!modes.gravity_well && running->gravity_well)
              || (!modes.missile_shield && running->missile_shield)
@@ -372,7 +388,7 @@ void UnitEmitters::place_prepared(const std::size_t index, const PlacedEmitter* 
 
 bool UnitEmitters::update_is_noop(const Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                                   const std::span<const scene::HardpointState> states, const Modes& modes) {
-    return !view.build_clip && !ship.attack_clip && ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
+    return !view.build_clip && !ship.attack_clip && ship.alternate == view.alternate && ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
         && std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end());
 }
 
@@ -513,6 +529,45 @@ void UnitEmitters::collect_slots(const bool historical) {
     }
 }
 
+void UnitEmitters::collect_visits(const SpacePopulation& population, const bool land) {
+    const auto* const posed = population.live_posed_ships();
+    if (land || posed == nullptr || !playing_clone_slots_) {
+        visit_.clear();
+        const auto placed_units = population.placed_units();
+        const auto projectile = [placed_units](const std::size_t index) {
+            return index < placed_units.size() && placed_units[index].projectile_slot;
+        };
+        for (std::size_t index = 0; index < ships_.size(); ++index) {
+            if (land && !projectile(index) && !population.live_build_clip(index) && !population.live_capture_point(index)
+                && !population.live_damage_effects(index) && ships_[index].running.empty()) continue;
+            if (ships_[index].running.empty() && ships_[index].clone.empty()
+                && !population.live_ship_emitter_visit(index)) continue;
+            visit_.push_back(index);
+        }
+        return;
+    }
+    // A battle pools tens of thousands of slots and a few hundred do anything. Only frame() gives a slot emitter state,
+    // and it does so for the slots it visits, so whatever holds state now is in visit_ (the last frame's own visits, or
+    // this frame's historical ones) or in skipped_ (the ships that passed the historical samples by). Everything else
+    // with work is posed this frame or plays a death clone.
+    visit_marks_.reset(ships_.size());
+    visit_marks_.mark(visit_);
+    visit_marks_.mark(skipped_);
+    visit_marks_.mark(*posed);
+    visit_marks_.mark(*playing_clone_slots_);
+    visit_.clear();
+    visit_marks_.each([&](const std::size_t index) {
+        const Ship& ship = ships_[index];
+        if (ship.running.empty() && ship.clone.empty()) {
+            if (!population.live_ship_emitter_visit(index)) return;
+            // An idle death clone has no pose and nothing to stop.
+            if (!ship.clone_planned && population.live_ship_is_death_clone(index)
+                && !std::ranges::binary_search(*playing_clone_slots_, index)) return;
+        }
+        visit_.push_back(index);
+    });
+}
+
 bool UnitEmitters::advance_sample(const bool async_final, const bool intermediate) {
     // #421: a clone's proxies that outlived it stop emitting and drain where they last stood.
     for (CloneProxy& proxy : clone_orphans_) {
@@ -581,7 +636,7 @@ bool UnitEmitters::advance_sample(const bool async_final, const bool intermediat
         // N1: the frame's own sample steps, builds and packs on the workers while the caller does other work;
         // finish_frame joins, commits in the same order and takes the statistics.
         collect_running(sample_seconds_, false);
-        auto begun = registry_->begin_advance_all(batch_handles_, batch_deltas_, camera_frame_, batch_stats_);
+        auto begun = registry_->begin_advance_all(batch_handles_, batch_deltas_, camera_frame_, batch_stats_, batch_unlogged_);
         if (!begun) {
             failure_ = "unit emitter: " + core::format_diagnostic(begun.error());
             return false;
@@ -632,6 +687,12 @@ void UnitEmitters::collect_running(const float delta_seconds, const bool project
             const float age = running.catchup_seconds;
             batch_deltas_.push_back(std::max(0.0F, delta_seconds + age));
         }
+    }
+    if (!projectiles) return;
+    for (const Running& trail : trails_) {
+        batch_handles_.push_back(trail.handle);
+        batch_unlogged_.push_back(static_cast<std::uint8_t>(trail.log >= start_log_.size()));
+        batch_deltas_.push_back(std::max(0.0F, delta_seconds + trail.catchup_seconds));
     }
 }
 
@@ -685,6 +746,22 @@ void UnitEmitters::finish_running(const bool projectiles) {
             ++running;
         }
     }
+    if (projectiles) {
+        std::erase_if(trails_, [&](Running& trail) {
+            trail.catchup_seconds = 0.0F;
+            const particles::EffectFrameStats& advanced = stats[next++];
+            particles_now += advanced.particles;
+            std::uint64_t quads = 0;
+            for (const auto& emitter : advanced.emitters) {
+                if (emitter.drawn && emitter.maximum_alpha > 0.0F) quads += emitter.quads;
+            }
+            max_trail_quads_ = std::max(max_trail_quads_, quads);
+            if (!advanced.finished && samples_ - trail.drain_from < engine_drain_limit_samples) return false;
+            static_cast<void>(registry_->release(trail.handle));
+            ++(advanced.finished ? trails_finished_ : trails_cut_short_);
+            return true;
+        });
+    }
     if (!projectiles) sampled_particles_ = particles_now;
     max_particles_ = std::max(max_particles_, particles_now);
     particles_ = particles_now;
@@ -704,6 +781,7 @@ bool UnitEmitters::advance_projectiles(const double presented_tick, const bool i
                 if (running.elapsed_clock) batch_handles_.push_back(running.handle);
             }
         }
+        for (const Running& trail : trails_) batch_handles_.push_back(trail.handle);
         if (auto presented = registry_->present_all(batch_handles_, camera_frame_); !presented) {
             failure_ = "projectile emitter: " + core::format_diagnostic(presented.error());
             return false;
@@ -765,6 +843,7 @@ bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const t
     const bool land = population.domain() == tactical::BattleDomain::land;
     for (std::size_t index = 0; index < ships_.size(); ++index) {
         Ship& ship = ships_[index];
+        const bool projectile = index < slots.size() && slots[index].projectile_slot;
         // BP-77: pad children are stationary. Use the single-pass clock and
         // the drawn BUILD pose, reconstructing new births below. A hidden
         // or retired child must never start on a historical pose.
@@ -773,14 +852,14 @@ bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const t
             skipped_.push_back(index);
             continue;
         }
-        if (land) continue;
+        if (land && !projectile) continue;
         if (!population.live_ship_drawn(index) && ship.running.empty() && ship.clone.empty()
             && !ship.reconciled && !ship.clone_planned) continue;
         visit_.push_back(index);
         // The visibility list and historical pass need the same view. A clone
         // with running emitters still participates in the fade check.
         const bool fading = fade && !ship.running.empty();
-        if (index < slots.size() && (slots[index].projectile_slot || (slots[index].death_clone && !fading))) continue;
+        if (projectile || (index < slots.size() && slots[index].death_clone && !fading)) continue;
         const auto emitter_view = population.live_ship_emitter_view(index);
         if (fading && emitter_view && !emitter_view->projectile && emitter_view->model_to_world
             && (*fade)(emitter_view->entity) < 1.0F)
@@ -827,6 +906,31 @@ bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const t
     // have independent pose sources. Sort the IDs without reordering commits.
     std::sort(historical_entities_.begin(), historical_entities_.end());
     return !historical_entities_.empty();
+}
+
+// FW-32: every emitter of a ship gets the brightness of its own that the ship's fade leaves it.
+void UnitEmitters::send_brightness(Ship& ship, const float opacity, const float model_opacity) {
+    for (auto running = ship.running.begin(); running != ship.running.end();) {
+        const float value = live::emitter_brightness(running->engine ? ship.engine_brightness : 1.0F, model_opacity) * opacity;
+        // Each handle has one brightness writer. Cache only successful writes, and match the
+        // registry's bit comparison (including signed zero). A replacement starts uncached.
+        if (running->applied_brightness &&
+            std::bit_cast<std::uint32_t>(*running->applied_brightness) == std::bit_cast<std::uint32_t>(value)) {
+            ++running;
+            continue;
+        }
+        if (registry_->set_brightness(running->handle, value)) {
+            running->applied_brightness = value;
+            ++running;
+            continue;
+        }
+        // A stopped emitter must be respawned: without this update() early-returns on the
+        // reconciled ship until a replan.
+        ship.reconciled = false;
+        static_cast<void>(registry_->release(running->handle));
+        ++stopped_["frame_overflow"];
+        running = ship.running.erase(running);
+    }
 }
 
 bool UnitEmitters::frame(const SpacePopulation& population, const std::span<const platform::LiveTickEvents> reached,
@@ -884,10 +988,14 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     camera_frame_.collect_axis_diagnostics = collect_axis_diagnostics_;
     const auto due = static_cast<std::uint64_t>(std::max(0.0, std::floor(presented_tick - *clock_start_ + 1.0e-9)));
     const bool land = population.domain() == tactical::BattleDomain::land;
-    // No land work before the first build or between builds once drains have finished.
-    if (land && sampled_slots_.empty() && std::none_of(latest.pads().begin(), latest.pads().end(),
+    // No land work without a build, a shot in the air or a shown damage-stage effect, once the drains and the last trails have
+    // finished.
+    if (land && sampled_slots_.empty() && projectile_slots_.empty() && trails_.empty() && previous.projectiles().empty()
+        && latest.projectiles().empty() && !population.any_live_damage_effects()
+        && std::none_of(latest.pads().begin(), latest.pads().end(),
             [](const tactical::PadView& pad) { return pad.construction.has_value(); })) {
         samples_ = due;
+        projectile_clock_tick_ = presented_tick;  // the next flight's trail must not age by the idle time
         return true;
     }
     ships_.resize(std::max(ships_.size(), population.live_ship_count()));
@@ -1194,14 +1302,11 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     // The frame's own sample: the poses just drawn and the latest states.
     // A pooled slot that runs nothing and is neither posed nor a death clone has nothing to do here
     // (the walk below would only stop what it does not run): skip it.
-    visit_.clear();
-    for (std::size_t index = 0; index < ships_.size(); ++index) {
-        if (land && !population.live_build_clip(index) && !population.live_capture_point(index)
-            && ships_[index].running.empty()) continue;
-        if (ships_[index].running.empty() && ships_[index].clone.empty()
-            && !population.live_ship_emitter_visit(index)) continue;
-        visit_.push_back(index);
-    }
+    const auto placed_units = population.placed_units();
+    const auto land_projectile = [land, placed_units](const std::size_t index) {
+        return land && index < placed_units.size() && placed_units[index].projectile_slot;
+    };
+    collect_visits(population, land);
     // PF particle spread (E): the pure part of every ship's pass (its view, modes, brightness and the frames of its
     // emitters) runs on the particle workers; everything that writes the registry or the owner's counters commits on
     // this thread in ship order, as the plain loop did. A ship's pure stage reads that ship alone and the frame's
@@ -1229,25 +1334,16 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         // Both opacity callbacks are read-only for the whole frame. Resolve their lookups here
         // while the owner serially updates earlier slots, including newly spawned trails.
         if (!prep.noop || !ship.running.empty()) {
-            prep.opacity = view->projectile && projectile_opacity ? projectile_opacity(index)
-                : fade_opacity ? fade_opacity(view->entity) : 1.0F;
+            if (view->projectile && projectile_opacity) prep.opacity = projectile_opacity(index);
+            else prep.model_opacity = population.live_ship_opacity(index);
         }
         // BP-45: FoC's engine emitter brightness from this tick's step.
         const sim::tactical::TacticalInstance* const now = prep.now;
         const sim::tactical::TacticalInstance* const before =
             now != nullptr && now->durability && now->durability->max_speed ? instance_of(previous, view->entity) : nullptr;
-        if (now != nullptr && before != nullptr && now->durability && now->durability->max_speed
-            && now->durability->max_speed->raw() > 0) {
-            double step = 0.0;
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                const double delta = to_double(now->fixed_transform.rows[axis][3])
-                    - to_double(before->fixed_transform.rows[axis][3]);
-                step += delta * delta;
-            }
+        if (const auto brightness = live::engine_brightness(before, now, prep.modes.engines_online)) {
             prep.has_brightness = true;
-            prep.brightness = prep.modes.engines_online
-                ? std::clamp(std::sqrt(step) * 0.8 / to_double(*now->durability->max_speed) + 0.2, 0.0, 1.0)
-                : 0.0;
+            prep.brightness = *brightness;
         }
         // #4444 FC-R05: a retreating ship's engines rise to full as it jumps, whatever its (held) speed says.
         if (engine_brightness) {
@@ -1272,7 +1368,9 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         FrameTimer owner_update(measure_owner_ ? &owner_timings_[3] : nullptr, true);
         Ship& ship = ships_[index];
         const auto& view = prep.view;
-        if (land && (!view || !view->build_clip)) {
+        // WBS-05: a finished building keeps running until the last stage's particles have drained.
+        const bool damage_effects = land && view && view->alternate && !view->construction_child;
+        if (land && !land_projectile(index) && !damage_effects && (!view || !view->build_clip)) {
             stop_all(ship, "retired");
             return;
         }
@@ -1357,7 +1455,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         // A projectile rebound above stops the ship's emitters (reconciled is cleared): its update then has work to do.
         if (!prep.noop || !ship.reconciled) {
             update(ship, *view, view->states, modes, latest.completed_tick(), samples_, prep.starts,
-                   !view->build_clip || sees(latest, prep.now));
+                   (!view->build_clip && !damage_effects) || sees(latest, prep.now));
             rebuilt = true;
         }
         // Folded-interval births use the endpoint pose: during stalls / raised
@@ -1479,29 +1577,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         }
         owner_place.finish();
         FrameTimer owner_brightness(measure_owner_ ? &owner_timings_[5] : nullptr, true);
-        // BP-45/FW-19: engine brightness and shared unit opacity multiply at presentation;
-        // damage, fire and other unit emitters carry the same opacity as their hull.
-        for (auto running = ship.running.begin(); running != ship.running.end();) {
-            const float value = (running->engine ? ship.engine_brightness : 1.0F) * prep.opacity;
-            // Each handle has one brightness writer. Cache only successful writes, and match the
-            // registry's bit comparison (including signed zero). A replacement starts uncached.
-            if (running->applied_brightness &&
-                std::bit_cast<std::uint32_t>(*running->applied_brightness) == std::bit_cast<std::uint32_t>(value)) {
-                ++running;
-                continue;
-            }
-            if (registry_->set_brightness(running->handle, value)) {
-                running->applied_brightness = value;
-                ++running;
-                continue;
-            }
-            // A stopped emitter must be respawned: without this update() early-returns on the
-            // reconciled ship until a replan.
-            ship.reconciled = false;
-            static_cast<void>(registry_->release(running->handle));
-            ++stopped_["frame_overflow"];
-            running = ship.running.erase(running);
-        }
+        send_brightness(ship, prep.opacity, prep.model_opacity);
     };
     if (!particles::spread_ordered(workers_, visit_.size(), min_spread_ships, prepare_ship, commit_ship)) {
         failure_ = "unit emitter: the particle workers could not run the ships' pass";

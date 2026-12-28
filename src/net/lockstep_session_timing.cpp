@@ -89,7 +89,7 @@ core::Result<void> LockstepSession::broadcast_timing(const Bytes& frame) {
 
 core::Result<void> LockstepSession::receive_timing(const Received& received) {
     if (!options_.adaptive_timing)
-        return refused<void>(timing_errors::agreement, "timing message outside adaptive roster");
+        return reject_frame(received.from, timing_errors::agreement, "timing message outside adaptive roster");
     if (!timing_voter(received.from) || (agreement_ && agreement_->target == received.from))
         return core::Result<void>::success();
     auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1);
@@ -97,28 +97,28 @@ core::Result<void> LockstepSession::receive_timing(const Received& received) {
     if (!read(bytes, event.tick, 8) || !read(bytes, event.delay, 8) || !bytes.empty()
         || event.delay < 4 || event.delay > 64 || event.delay % 2 != 0
         || event.tick >= options_.final_tick_count)
-        return refused<void>(timing_errors::malformed, "invalid sealed timing event");
+        return reject_frame(received.from, timing_errors::malformed, "invalid sealed timing event");
     const bool proposal = received.frame.front() == timing_proposal_kind;
     if (proposal && received.from != options_.adaptive_timing->host)
-        return refused<void>(timing_errors::agreement, "timing proposal is not from the host");
+        return reject_frame(received.from, timing_errors::agreement, "timing proposal is not from the host");
     if (last_timing_ && event == *last_timing_) return core::Result<void>::success();
     if (agreement_) {
         // An ordered departure ack can immediately precede the host proposal.
         // Settle completed votes now; a different stream may still hold one ack.
         if (auto advanced = advance_departure(); !advanced) return advanced;
         if (agreement_ && !agreement_->acknowledgements[received.from])
-            return refused<void>(timing_errors::agreement, "timing control precedes sender departure acknowledgement");
+            return reject_frame(received.from, timing_errors::agreement, "timing control precedes sender departure acknowledgement");
     }
     if (!timing_) {
         const auto tick = adapter_->completed_tick();
         if (event.tick <= tick + sealed_input_horizon(options_.input_delay) || event.tick <= next_seal_
             || event.tick - tick > 4 * sealed_input_horizon(64)
             || event.tick < retain_until_)
-            return refused<void>(timing_errors::agreement, "timing event overlaps immutable horizon or agreement");
+            return reject_frame(received.from, timing_errors::agreement, "timing event overlaps immutable horizon or agreement");
         timing_ = TimingAgreement{event, std::vector<bool>(seats_.size()), false, last_now_.value_or(0)};
     }
     if (timing_->event != event)
-        return refused<void>(timing_errors::agreement, "conflicting timing event");
+        return reject_frame(received.from, timing_errors::agreement, "conflicting timing event");
     if (!proposal) timing_->ready[received.from] = true;
     if (proposal) timing_->proposed = true;
     if (auto acknowledged = acknowledge_timing(); !acknowledged) return acknowledged;
@@ -140,10 +140,14 @@ void LockstepSession::drop_orphaned_timing(bool receive_drained) {
         if (peer == self_ || !timing_voter(peer)) continue;
         // With another survivor the vote stays: that peer may already have every vote and apply the change. A closed
         // pair the room mesh owns is decided there, and an excluded seat stops voting.
-        if (transport_->link(peer) != LinkState::closed || (mesh_ && mesh_->owns_closed_link(peer))) return;
+        if (!stream_closed(peer) || (mesh_ && mesh_->owns_closed_link(peer))) return;
         orphaned = orphaned || !timing_->ready[peer];
     }
-    if (!orphaned) return; // Every vote is in: the change is agreed and applies as usual.
+    if (orphaned) abandon_timing(); // Otherwise every vote is in: the change is agreed and applies as usual.
+}
+
+void LockstepSession::abandon_timing() {
+    if (!timing_ || timing_->retained) return;
     // The departure waits for this vote and the vote waits for the departed seat, so neither would ever end. The delay
     // stays as it is. The departed seat may have sealed input at the proposed delay, so keep that horizon until it passes.
     retained_delay_ = std::max(options_.input_delay, timing_->event.delay);
@@ -176,8 +180,12 @@ core::Result<void> LockstepSession::advance_timing() {
             bool lost = !deferred_departures_.empty();
             for (PeerIndex peer = 0; peer < seats_.size() && !lost; ++peer)
                 lost = peer != self_ && timing_voter(peer) && transport_->link(peer) != LinkState::open;
-            if (!options_.adaptive_timing->hold_on_expiry || lost || timing_->deferrals >= options_.adaptive_timing->max_deferrals)
+            if (!options_.adaptive_timing->hold_on_expiry || lost || timing_->deferrals >= options_.adaptive_timing->max_deferrals) {
+                // With two seats left the other one is lost when the vote waits for nobody else.
+                if (const auto two = pair(); two.other && !alone_ && std::all_of(unready.begin(), unready.end(), [&](PeerIndex peer) { return peer == *two.other; }))
+                    return lose_peer(*two.other, "Input delay vote timed out");
                 return refused<void>(timing_errors::timeout, "timing agreement expired");
+            }
             timing_->since_ms = last_now_.value_or(0);
             ++timing_->deferrals;
             ++timing_deferrals_;

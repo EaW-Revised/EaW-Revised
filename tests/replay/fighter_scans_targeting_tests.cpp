@@ -1,5 +1,6 @@
 #include "fighter_support.hpp"
 #include "fighter_scans_fixtures.hpp"
+#include "eawr/core/tick_profile.hpp"
 #include "../../src/sim/tactical/fighters_internal.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
 #include "../../src/sim/tactical/checkpoint_fields_internal.hpp"
@@ -285,6 +286,68 @@ void test_same_target_share_cell() {
             if (workers == 1) reference = hashes;
             else expect(hashes == reference, "WSQ-43/49: same-target share hashes match on 1/2/4/8 workers");
         }
+    }
+}
+
+// WSQ-43/45/46, FD-69: the last-created craft shares its find, the next one diverts the team to a better target, and each
+// change makes the searches of the craft still to come stale. A craft searches again when its own turn comes, once,
+// whatever the number of changes before it.
+void test_share_search_count() {
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        tactical::TacticalSetup setup;
+        setup.seed = seed;
+        setup.players = players();
+        // Craft 14 reaches only the corvette. The frigate, which every craft prefers, is in reach of the others.
+        setup.units = {unit(10, squadron_a, empire, at(0, 0)), unit(11, craft_type, empire, at(0, 0)),
+            unit(12, craft_type, empire, at(-10, 10)), unit(13, craft_type, empire, at(0, 20)),
+            unit(14, craft_type, empire, at(-200, 0)), unit(20, frigate_type, rebel, at(650, 0)),
+            unit(21, corvette_type, rebel, at(300, 0))};
+        setup.squadrons = {{10, {11, 12, 13, 14}}};
+        auto table = motion();
+        table.squadrons.spawners.clear();
+        auto& team_profile = table.squadrons.squadrons.front();
+        team_profile.members = {craft_type, craft_type, craft_type, craft_type};
+        team_profile.offsets = {at(0, 0), at(-10, 10), at(-10, -10), at(-20, 0)};
+        auto created = tactical::TacticalSession::create(setup, sensors(), durability(), table, std::nullopt, combat());
+        expect(static_cast<bool>(created), created ? "FD-69: share search session builds"
+            : "FD-69: share search session builds: " + created.error().message);
+        if (!created) return;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        eawr::core::tick_profile::Recording recording;
+        for (int tick = 0; tick < 5; ++tick) {
+            std::optional<eawr::core::tick_profile::JobCapture> capture;
+            if (tick == 0) capture.emplace(recording);
+            const auto stepped = session.step(executor);
+            capture.reset();
+            expect(static_cast<bool>(stepped), "FD-69: share search steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+            if (tick != 0) continue;
+            const auto team = session.squadron_state(10);
+            expect(team && team->target == 21 && team->formation && team->formation->attack_target == 20,
+                "WSQ-43/46: the last-created craft's find is the team's; the next one's better find moves its destination");
+            const auto first = session.combat_state(14);
+            expect(first && first->attack_target == 21, "WSQ-43: the sharing craft holds its own find");
+            for (const eawr::sim::EntityId id : {11U, 12U, 13U}) {
+                const auto member = session.combat_state(id);
+                expect(member && member->attack_target == 20, "WSQ-45: each later craft searches with the shared target and takes the better one");
+            }
+        }
+        if (workers == 1) {
+            // One worker runs every partition on this thread, so the capture sees all searches of the step.
+            std::array<std::size_t, 15> searches{};
+            for (const auto& cost : recording.costs)
+                if (cost.name == "job.squadron-target" && cost.identity < searches.size()) ++searches[cost.identity];
+            const auto counted = std::to_string(searches[11]) + "/" + std::to_string(searches[12]) + "/"
+                + std::to_string(searches[13]) + "/" + std::to_string(searches[14]);
+            expect(searches[14] == 1, "FD-69: the first craft in service order searches once, got " + counted);
+            expect(searches[11] == 2 && searches[12] == 2 && searches[13] == 2,
+                "FD-69: a later craft searches once more, at its own turn, got " + counted);
+            reference = hashes;
+        } else expect(hashes == reference, "FD-69: share search hashes match on 1/2/4/8 workers");
     }
 }
 

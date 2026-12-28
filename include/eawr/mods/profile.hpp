@@ -50,6 +50,10 @@ struct Profile {
     ProfileAccepted accepted;
     friend bool operator==(const Profile&, const Profile&) = default;
 };
+// The profile layers of a mod chain given by path, one per folder of vfs::mod_chain_folders and in its order, so a chain
+// position means the same mod here and in the mount. An empty segment keeps its place as
+// `unknown:empty-chain-segment-<mount layer id>` without a root.
+[[nodiscard]] std::vector<ProfileLayer> chain_profile_layers(const std::vector<steam::fs::path>& folders);
 struct ProfileResult {
     std::optional<Profile> profile;
     std::optional<Warning> error;
@@ -60,6 +64,8 @@ struct ProfileResult {
 // Present format/version must match; required on disk (load_profile).
 [[nodiscard]] ProfileResult profile_from_json(std::string_view text);
 [[nodiscard]] ProfileResult load_profile(const steam::fs::path& file);
+// The saved profile `id` of a user-data folder. Like save_profile it follows no link below that folder (#9455).
+[[nodiscard]] ProfileResult load_profile(const steam::fs::path& user_data, const std::string& id);
 // Only writes <user_data>/mods/profiles/<id>.json. Rejects symlinked descendant folders;
 // replacement is a single atomic rename, including on Windows. Never writes to mod roots.
 [[nodiscard]] std::optional<Warning> save_profile(const steam::fs::path& user_data, const Profile& profile);

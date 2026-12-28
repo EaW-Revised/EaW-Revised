@@ -32,6 +32,7 @@ $script:EawrHostPathSettings = [ordered]@{
     windowsBuildIdentity = 'EAWR_WINDOWS_BUILD_IDENTITY'
     localGpuSlotTool     = 'EAWR_LOCAL_GPU_SLOT_TOOL'
     localLabRoot         = 'EAWR_LOCAL_LAB_ROOT'
+    shaderRuntimeRoot    = 'EAWR_SHADER_RUNTIME_ROOT'
 }
 
 function Read-EawrHostPathFile {

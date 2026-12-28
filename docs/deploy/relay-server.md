@@ -37,8 +37,8 @@ upgrade it after reviewing upstream security releases.
 
 Root/game and independently configured viewer builds opt in with
 `-DEAWR_ENABLE_RELAY=ON`; the default is OFF and performs no TLS discovery or
-download. GNS remains a separate opt-in. The optional `linux-x64-gcc-relay` and
-`windows-msvc-ninja-relay` presets enable both and build the relay and net tests.
+download. GNS remains a separate opt-in. The optional `linux-x64-gcc-relay`,
+`linux-x64-clang-relay` and `windows-msvc-ninja-relay` presets enable both and build the relay and net tests.
 
 ## Owner's native Windows laptop
 
@@ -134,7 +134,7 @@ The container runs as UID/GID 10001; the operator must grant that user read
 access to the mounted config, certificate and key without granting other users
 access. It builds/copies only the engine-free relay sources. Logs go to stdout
 and stderr (`docker logs eawr-relay`); no credentials, signals, join codes or
-peer addresses are logged. Restrict container network access and resource
+peer addresses are logged. See [Activity in the log](#activity-in-the-log) for what the lines mean. Restrict container network access and resource
 limits as appropriate for the host. This task has not built or deployed an image.
 
 ## Coturn route and firewall
@@ -281,8 +281,9 @@ turn_provider=cloudflare
 Precedence is defaults, `--config` file, `EAWR_RELAY_<UPPERCASE_KEY>` environment,
 then CLI. CLI accepts underscore or hyphen spelling (`--listen-address`). Files
 use `key=value`, blank lines and whole-line `#` comments. Unknown keys, invalid
-numbers, invalid limits and mismatched TURN URI/secret fail startup. Avoid passing
-secrets as CLI arguments; keep them in the protected config or environment.
+numbers, invalid limits and mismatched TURN URI/secret fail startup. The secrets
+(`access_token`, `turn_secret`, `turn_fallback_secret` and the two Cloudflare values)
+are refused as CLI arguments with `EAWR-NET-1555`; keep them in the protected config or environment.
 
 | Keys | Default / meaning |
 | --- | --- |
@@ -307,6 +308,7 @@ secrets as CLI arguments; keep them in the protected config or environment.
 | `admission_timeout_ms`, `max_join_lifetime_ms` | 10,000 before publish/join, 900,000 maximum accepted join lifetime; longer requests are capped |
 | `idle_timeout_ms`, `session_lifetime_ms` | 60,000 admitted idle / 7,200,000 paired lease length; each renewal adds one lease |
 | `max_session_lifetime_ms`, `renewal_window_ms` | 86,400,000 (24 h, cap 7 days) absolute paired session maximum counted from pairing; pairing TURN TTL is this maximum + 60 s, clamped to 48 h / 600,000 renewal window before a lease ends (at most half a lease) |
+| `stats_directory` | Empty (off). An existing directory the service may write: one file of daily counts per UTC day, see [Daily statistics](#daily-statistics) |
 | `address`, `certificate_name`, `ca_file`, `certificate_sha256` | Health/client numeric endpoint; name with no CA file or pin selects system CA trust; explicit pin takes precedence over CA/name; no insecure mode |
 
 Public token-free publishing trades easy guest access for slot availability:
@@ -340,11 +342,98 @@ sanitized text log with the operator's normal tools; the binary does not rotate
 logs itself. No scheduled task, DNS record, purchase or firewall change is part
 of startup.
 
+### Is anybody using it?
+
+The service prints `relay usage connections=<n> rooms=<n>` to its standard output when either count changes, sampled every ten
+seconds. The last such line is the current use. `connections` counts directory, menu, room and invitation connections (a player
+holds one or two), never health probes; `rooms` counts rooms with an open signalling scope, started matches included. The line holds
+counts only. Update when the last line reads `connections=0 rooms=0`; otherwise wait, because a restart ends every room.
+
+How many players that is can only be narrowed down: at least half of `connections`, rounded up, and at most all of them. A player
+browsing the room list holds two (directory and menu). A player in a room holds one, and a second one for as long as the game keeps
+the directory open. Nine players in one match can show 11 connections.
+
+### Daily statistics
+
+Off by default. Set `stats_directory` to an existing directory that the service's user may write, and the service keeps one small
+file of counts per UTC day there, `relay-stats-YYYY-MM-DD.json`. Read them on the host; both commands only read the files, need no
+running service and open no port:
+
+```sh
+docker exec eawr-relay eawr_relay_server --stats --config /config/relay.local.conf        # the last 14 days and today so far
+docker exec eawr-relay eawr_relay_server --stats-line --config /config/relay.local.conf   # yesterday in one line, for a mail
+```
+
+A container needs a second, writable mount for it next to the read-only config, for example
+`--mount type=bind,source=/srv/eawr/stats,target=/stats` with `stats_directory=/stats`. See the checks below first.
+
+| Field | Counts |
+| --- | --- |
+| `rooms`, `matches` | rooms whose host attached; rooms in which the host pressed Start |
+| `joins`, `reconnects` | guests who took a seat; seats attached again in a started match after a link between players broke. Every player who has to reconnect counts, also one who never left, so this is a measure of broken links and not of returning players |
+| `invitations`, `invitations_joined` | two-player invitation codes handed out (the path without a room); those somebody used |
+| `peak_connections`, `peak_rooms` | the most in use at the same moment, as in the usage line above; what is open at midnight counts in the new day too |
+| `signal_bytes` | introduction messages passed between players. This is **not** game traffic |
+| `unique_ips_min`, `unique_ips_max` | different addresses that used the service (IPv4 address or IPv6 /64). Equal, unless the service restarted that day |
+| `unique_ips_capped` | `true` when more than 65,536 addresses came; the count stopped there and reads `65536+` |
+| `restarts`, `complete` | how often the counting was taken up again that day; whether the service was running when the day ended |
+
+* **Not visible here.** Whether a match ran directly or over TURN, and how many bytes TURN carried. That traffic never passes
+  through this service and no client reports it. Ask the TURN provider for totals.
+* **Not players.** Players behind one router share an address, and one player may use several.
+* **What is kept.** Only the fields above and the date. No address, hash, key, name, code or content is written or logged.
+* **How addresses are counted.** For each address in use today the service holds a 16-byte HMAC-SHA256 in memory. The random key is
+  made at start and at midnight UTC, is never written, and is overwritten together with dropping the hashes at midnight UTC and at a
+  clean stop. If no secure random key can be made, the number is `null`; there is no weaker fallback.
+* **How long.** The service removes its own day files after 400 days, at start and at midnight. It touches no other file.
+* **Restarts.** The file is rewritten every five minutes, at midnight and at a clean stop; a crash loses at most five minutes. After a
+  restart the counts go on in the same file. The old key is gone, so the addresses of before and after cannot be compared and the
+  number becomes a range.
+* **One directory per service.** Two running services must not share a `stats_directory`: each would overwrite the other's counts.
+* **Failures.** If the file cannot be written, the log gets one `EAWR-NET-1560` and the service keeps serving players.
+
+#### Before switching the statistics on
+
+1. **A directory of its own.** Create it for the service's user alone, never a shared one such as `/tmp`:
+   `install -d -o 10001 -g 10001 -m 0700 /srv/eawr/stats`. Somebody else who can write there could plant false numbers, or a link
+   that makes the service overwrite another of its files.
+2. **No core dumps.** A dump of the running service holds player addresses, with or without statistics. Start the container with
+   `--ulimit core=0`. Linux ignores that limit when `/proc/sys/kernel/core_pattern` starts with `|`, because the dump then goes to a
+   program on the host: turn that handler off too (for systemd-coredump, `Storage=none` and `ProcessSizeMax=0` in `coredump.conf`).
+3. **The TURN server's own log.** The statistics say nothing about coturn, which logs by itself. Check whether its log holds player
+   addresses, and how long it is kept.
+4. **IPv6 players.** Depending on Docker's network setup, players on IPv6 can all arrive under Docker's own gateway address. They
+   then count as one address and also share the per-address limits. Connect once over IPv6 and look at the address the container
+   sees before trusting `unique_ips`.
+
+
+## Activity in the log
+
+Next to its warnings (stderr) the server writes what it does to stdout, each line stamped with the UTC time:
+
+    2026-01-02T03:04:05Z session 12 opened
+    2026-01-02T03:04:09Z session 12 paired
+    2026-01-02T03:04:41Z room 3 seat 2 attached
+    2026-01-02T03:05:00Z turn credentials issued=4 renewed=2 revoked=1 failed=0 (provider cloudflare)
+    2026-01-02T03:05:00Z refused connections_per_ip=0 accept_rate=7 unpaired_sessions=1 capacity=0
+    2026-01-02T03:06:12Z session 12 closed (lease ended)
+
+* **Numbers.** Sessions and rooms are counted from 1 since the process started, and a seat is its slot in the room. They
+  belong to this log only: no line holds a join code, room name, player identity, address, TURN username or secret.
+* **`turn credentials`.** Once a minute, only when something was counted, and once more on a clean stop. `issued` counts the
+  credentials the provider gave for a pairing or a room member, `renewed` those for a lease renewal, `revoked` the ones
+  withdrawn at the provider (Cloudflare only) and `failed` every call that gave nothing, a call refused by the server's own
+  call cap included. With `provider cloudflare`, `issued` above zero shows that Cloudflare made the credentials the players got;
+  whether their traffic then used TURN is decided between the two players and is not visible here.
+* **`refused`.** Once a minute, only when a client was turned away: at the connection limit of its address
+  (`connections_per_ip`), at `accepts_per_minute` (`accept_rate`), at `unpaired_sessions_per_ip`, or because the whole server
+  was full (`capacity`: `max_connections`, `max_sessions`, or too many new addresses at once).
+* **Bound.** At most 240 session and room lines a minute. What is left out is counted: `activity lines suppressed=N`.
 
 ## Capacity
 
-A browsing player holds two connections to the relay: the room directory and the menu channel. A room member also
-holds two (directory and room). `max_connections` therefore counts connections, not players, and the defaults
+A browsing player holds two connections to the relay: the room directory and the menu channel. A room member
+holds one or two (the room, and the directory while it is open), so plan with two. `max_connections` therefore counts connections, not players, and the defaults
 (1,024 connections, 512 sessions, 512 menu members, 120 TURN calls per minute) carry about 512 concurrent players.
 Per-address limits (`connections_per_ip`, `accepts_per_minute`) do not scale with the totals and stay as they are.
 
@@ -427,7 +516,7 @@ Operator-visible limits:
 
 * A room has 2..9 members and its capacity is fixed when the host opens it. The
   directory still lists rooms up to 64 seats; only 2..9 can open a signalling scope.
-* Each member holds two connections (directory and room), so a prefix needs
+* Each member holds up to two connections (directory and room), so a prefix needs
   `connections_per_ip` of at least 18 for nine members behind one NAT (the default).
   Raise `max_connections` (default 1,024, cap 4,096) to host more than 56 full rooms
   at two connections per member.

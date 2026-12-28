@@ -62,6 +62,57 @@ bool on_path(const std::string& program) {
     return false;
 }
 
+std::string file_uri(const fs::path& path) {
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string uri = "file://";
+    for (const char value : path_to_utf8(path)) {
+        const auto byte = static_cast<unsigned char>(value);
+        const bool plain = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+            || byte == '/' || byte == '-' || byte == '_' || byte == '.' || byte == '~';
+        if (plain) uri += value;
+        else uri += {'%', digits[byte >> 4], digits[byte & 15]};
+    }
+    return uri;
+}
+
+class LinuxDesktop final : public Desktop {
+public:
+    bool reveal(const fs::path& file) override {
+        // The file managers' own call selects the file; without one that answers, the folder opens.
+        if (on_path("dbus-send")) {
+            const auto shown = run_program({"dbus-send", "--session", "--print-reply", "--reply-timeout=3000",
+                "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems", "array:string:" + file_uri(file), "string:"});
+            if (shown && shown->code == 0) return true;
+        }
+        return open(file.parent_path());
+    }
+    bool open(const fs::path& file) override {
+        if (!on_path("xdg-open")) return false;
+        // Left behind on purpose: xdg-open may stay until the program it started ends.
+        const auto started = run_program({"/bin/sh", "-c", "xdg-open \"$1\" >/dev/null 2>&1 &", "sh", path_to_utf8(file)});
+        return started && started->code == 0;
+    }
+    bool copy(const std::string& text) override {
+        std::vector<std::string> commands;
+        if (std::getenv("WAYLAND_DISPLAY") != nullptr && on_path("wl-copy")) commands.push_back("wl-copy");
+        if (on_path("xclip")) commands.push_back("xclip -selection clipboard");
+        if (on_path("xsel")) commands.push_back("xsel --clipboard --input");
+        return copy_through(commands, text);
+    }
+    fs::path folder() override {
+        std::error_code error;
+        if (on_path("xdg-user-dir")) {
+            const auto named = run_program({"xdg-user-dir", "DESKTOP"});
+            if (named && named->code == 0 && fs::is_directory(path_from_utf8(named->text), error)) return path_from_utf8(named->text);
+        }
+        const char* home = std::getenv("HOME");
+        if (home == nullptr) return {};
+        const fs::path desktop = fs::path(home) / "Desktop";
+        return fs::is_directory(desktop, error) ? desktop : fs::path(home);
+    }
+};
+
 // zenity (GNOME and most desktops) or kdialog (KDE): the picker is a list with one row per install and a last row
 // that opens the folder picker.
 class DialogUi final : public Ui {
@@ -73,6 +124,23 @@ public:
             ? run_program({"zenity", "--error", "--no-markup", "--width=520", "--title=" + title, "--text=" + message})
             : run_program({"kdialog", "--title", title, "--error", message});
         if (!shown) headless_->show_error(title, message);
+    }
+
+    std::optional<bool> ask(const std::string& title, const std::string& message, const std::string& yes,
+                            const std::string& no) override {
+        const auto answer = zenity_
+            ? run_program({"zenity", "--question", "--no-markup", "--width=520", "--title=" + title, "--text=" + message,
+                           "--ok-label=" + yes, "--cancel-label=" + no})
+            : run_program({"kdialog", "--title", title, "--yes-label", yes, "--no-label", no, "--warningyesno", message});
+        // 0 and 1 are the buttons (1 also a closed window); anything else is a dialog that did not show.
+        if (!answer || (answer->code != 0 && answer->code != 1)) return std::nullopt;
+        return answer->code == 0;
+    }
+
+    void show_report(const ErrorReport& report) override {
+        const auto choices = error_choices(report);
+        const bool shown = !choices.empty() && (zenity_ ? zenity_report(report, choices) : kdialog_report(report, choices));
+        if (!shown) show_error(report.title, report_text(report, false));
     }
 
     Pick pick_install(const std::vector<Install>& installs, const std::string& heading) override {
@@ -120,6 +188,47 @@ public:
     }
 
 private:
+    // One button per choice beside OK. The dialog closes with every button, so it comes back with what happened. False
+    // when it could not be shown at all (a zenity older than the extra buttons).
+    static bool zenity_report(const ErrorReport& report, const std::vector<ErrorChoice>& choices) {
+        LinuxDesktop desktop;
+        std::string status = kPrivacyNote;
+        for (bool first = true;; first = false) {
+            std::vector<std::string> command{"zenity", "--error", "--no-markup", "--width=640", "--title=" + report.title,
+                                             "--text=" + report_text(report, true) + "\n\n" + status, "--ok-label=OK"};
+            for (const auto& choice : choices) command.push_back("--extra-button=" + choice.label);
+            const auto answer = run_program(command);
+            if (!answer || (answer->code != 0 && answer->code != 1)) return !first;
+            const auto chosen = std::find_if(choices.begin(), choices.end(), [&](const ErrorChoice& choice) { return choice.label == answer->text; });
+            if (chosen == choices.end()) return true;   // OK, or closed
+            status = run_error_action(chosen->action, report, desktop);
+        }
+    }
+
+    // kdialog's messages have two buttons at most: OK, and one that opens the list of choices.
+    static bool kdialog_report(const ErrorReport& report, const std::vector<ErrorChoice>& choices) {
+        const auto answer = run_program({"kdialog", "--title", report.title, "--yes-label", "OK", "--no-label", "Logs and report...",
+                                         "--warningyesno", report_text(report, true) + "\n\n" + kPrivacyNote});
+        if (!answer || answer->code > 2) return false;
+        if (answer->code != 1) return true;
+        LinuxDesktop desktop;
+        std::string status = "What do you want to do?";
+        for (;;) {
+            std::vector<std::string> command{"kdialog", "--title", report.title, "--menu", status};
+            for (std::size_t index = 0; index < choices.size(); ++index) {
+                command.push_back(std::to_string(index));
+                command.push_back(choices[index].label);
+            }
+            const auto picked = run_program(command);
+            if (!picked || picked->code != 0) return true;
+            const auto chosen = std::find_if(choices.begin(), choices.end(), [&](const ErrorChoice& choice) {
+                return std::to_string(&choice - choices.data()) == picked->text;
+            });
+            if (chosen == choices.end()) return true;
+            status = run_error_action(chosen->action, report, desktop);
+        }
+    }
+
     bool zenity_;
     std::unique_ptr<Ui> headless_ = make_headless_ui();
 };

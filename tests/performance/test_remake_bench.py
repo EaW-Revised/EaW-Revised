@@ -243,9 +243,9 @@ class RemakeBenchTests(unittest.TestCase):
             (root / "stock-bespin.csv").write_text("tick,wall_frame_ms,projectiles\n600,20,1\n2300,30,1\n")
             receipt = root / "rig.json"
             # The engine guard needs the run's pins: the shipped patched engine (tools/engine_pins.json default).
-            (root / "engine-pins.json").write_text(json.dumps({"label": "eawr-25ce7fc62-ltofull", "files": {
-                "Godot_v4.7.2-stable_win64.exe": "9761d8145ef4fba1ef403251927aa803e1ca046b4a5a5dd753293e345d54efcf",
-                "Godot_v4.7.2-stable_win64_console.exe": "96f1d5c06f2a6b7dc3aa741fecaea337e7c7ddcd600d072adcebbd08c61d0054"}}))
+            (root / "engine-pins.json").write_text(json.dumps({"label": "eawr-b6a872469-ltofull", "files": {
+                "Godot_v4.7.2-stable_win64.exe": "c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d",
+                "Godot_v4.7.2-stable_win64_console.exe": "06b348766487185e7a59fde468c99321ab59040995dcdbb85fb6abac49e4ba42"}}))
             receipt.write_text('{"machine":"fixture", "privateDesktop":false, "timedOut":false}')
             self.assertFalse(bench.analyse(root, {}))
             self.assertIn("private desktop", json.loads((root / "results.json").read_text())["protocol_errors"][0])

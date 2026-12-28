@@ -799,6 +799,35 @@ void test_golden_across_workers(const std::string& fixtures, const Golden& golde
         "partitions run last-first on one thread match the reference");
 }
 
+// #7556: a desync check reads the encoding a tick's hash came from instead of encoding the state again.
+void test_state_bytes_kept(const std::string& fixtures) {
+    const auto replay = load_fixture(fixtures);
+    for (const auto workers : eawr::platform::determinism_worker_counts()) for (const bool threaded : {false, true}) {
+        const auto label = std::to_string(workers) + (threaded ? " workers, hashing thread" : " workers");
+        auto created = tactical::TacticalSession::from_replay(replay);
+        expect(static_cast<bool>(created), "kept-encoding fixture session is created");
+        if (!created) return;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        if (threaded) session.set_state_hasher(std::make_shared<eawr::platform::ThreadStateHasher>());
+        const auto plain = session.step(executor);
+        expect(plain && !plain.value().state_bytes, "a step hands out no encoding by default: " + label);
+        session.set_state_bytes_kept(true);
+        while (session.completed_tick() < replay.final_tick_count) {
+            const auto tick = session.step(executor);
+            expect(tick && tick.value().state_bytes, "a step hands out its encoding on request: " + label);
+            if (!tick || !tick.value().state_bytes) return;
+            const auto& bytes = *tick.value().state_bytes;
+            expect(bytes == session.canonical_state_bytes() && bytes == session.canonical_state_bytes(executor),
+                "the kept encoding is the serial encoder's: " + label);
+            expect(eawr::sim::sha256_hex(bytes) == tick.value().state_hash.get(), "the tick hash is the kept encoding's: " + label);
+        }
+        session.set_state_hash_policy(eawr::sim::StateHashPolicy::on_demand);
+        const auto skipped = session.step(executor);
+        expect(skipped && !skipped.value().state_bytes, "a step that skips the hash has no encoding to hand out: " + label);
+    }
+}
+
 // CI guard of the phase map (docs/simulation.md): every tick hands its per-unit phases to the
 // executor under their names, in order, with deterministic partition counts. A phase that turns
 // serial, loses its name or changes its partition count fails here. A new partitioned phase
@@ -987,7 +1016,7 @@ void test_submit_diagnostics(const std::string& fixtures) {
             std::string(what) + " leaves the session unchanged");
     };
     rejected(move(0, 9, 1, {2}), tactical::diagnostic_codes::invalid_issuer, "unknown issuer");
-    rejected(move(0, 3, 1, {9}), tactical::diagnostic_codes::invalid_issuer, "non-commandable issuer");
+    rejected({{0, 3, 1}, {}, tactical::QuitPayload{}}, tactical::diagnostic_codes::invalid_issuer, "a background player leaves the battle");
     rejected(move(0, 1, 1, {}), tactical::diagnostic_codes::invalid_command, "empty unit list");
     rejected(move(0, 1, 1, {3, 2}), tactical::diagnostic_codes::invalid_command, "unsorted unit list");
     rejected(move(0, 1, 1, {0, 2}), tactical::diagnostic_codes::invalid_command, "unit ID zero");
@@ -1169,6 +1198,81 @@ void test_story_battle() {
     }
 }
 
+// WST-40/55: a story battle's owner change takes the first units of its type that the commands before it left, in identity
+// order whoever owns them, and the replay carries it.
+void test_story_owner_change() {
+    const eawr::sim::InlineExecutor executor;
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 0, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 1, 1}, {20, 1, 2}, {30, 1, 2}, {40, 2, 2}, {50, 1, 2}};
+    setup.story = tactical::StoryBattleSetup{};
+    const auto change = [](tactical::TypeId type, std::uint32_t count, std::uint64_t tick, std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {},
+            tactical::ScriptStoryPayload{tactical::StoryCommand::change_owner, 1, false, type, {}, count}};
+    };
+    const auto owners = [](const tactical::TacticalSession& session) {
+        std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> rows;
+        for (const auto& unit : session.units()) rows.emplace_back(unit.entity_id, unit.owner);
+        return rows;
+    };
+    using Owners = std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>;
+    auto session = std::move(tactical::TacticalSession::create(setup)).value();
+    expect(!session.submit(change(1, 0, 0, 0)) && !session.submit(change(0, 1, 0, 0)), "WST-40: an owner change names a type and a count");
+    expect(session.submit(tactical::PlayerCommand{{0, 1, 0}, {20}, tactical::ScriptDespawnPayload{}}) && session.submit(change(1, 2, 0, 1))
+            && session.step(executor),
+        "an owner change steps after a command that takes a unit away");
+    expect(owners(session) == Owners{{10, 1}, {30, 1}, {40, 2}, {50, 2}},
+        "WST-40: the first two units of the type that are left have the new owner; the others keep theirs");
+    expect(session.submit(change(1, 1000, 1, 2)) && session.step(executor)
+            && owners(session) == Owners{{10, 1}, {30, 1}, {40, 2}, {50, 1}},
+        "WST-40: a count above the units there takes them all");
+    const auto recorded = session.record();
+    const auto bytes = tactical::write_replay(recorded);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "owner") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().commands == recorded.commands, "the replay carries the owner changes");
+    if (!parsed) return;
+    auto again = tactical::TacticalSession::from_replay(parsed.value());
+    while (again && again.value().completed_tick() < session.completed_tick() && again.value().step(executor)) {}
+    expect(again && again.value().state_sha256() == session.state_sha256(), "a replay reproduces the owner changes");
+}
+
+// WST-55: a placed story command runs at its sequence's place among the commands of every player, whichever player issues it;
+// one without the mark keeps the order by player. The replay carries the mark.
+void test_placed_story_command() {
+    const eawr::sim::InlineExecutor executor;
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 0, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 1, 1}, {20, 1, 2}, {30, 1, 2}};
+    setup.story = tactical::StoryBattleSetup{};
+    using Owners = std::vector<tactical::PlayerId>;
+    // The orders of player `other` give ship 20 to player 1 before the story's change of all ships to player 2, and ship 30 after it.
+    const auto play = [&](const tactical::PlayerId other, const tactical::PlayerId issuer, const bool placed) {
+        auto session = std::move(tactical::TacticalSession::create(setup)).value();
+        tactical::ScriptStoryPayload all{tactical::StoryCommand::change_owner, 2, false, 1, {}, 9};
+        all.placed = placed;
+        expect(session.submit(tactical::PlayerCommand{{0, other, 2}, {20}, tactical::ScriptChangeOwnerPayload{1}})
+                && session.submit(tactical::PlayerCommand{{0, issuer, 5}, {}, all})
+                && session.submit(tactical::PlayerCommand{{0, other, 7}, {30}, tactical::ScriptChangeOwnerPayload{1}})
+                && session.step(executor) && session.step(executor),
+            "the tick of a story command and another player's orders steps");
+        Owners owners;
+        for (const auto& unit : session.units()) owners.push_back(unit.owner);
+        const auto recorded = session.record();
+        const auto bytes = tactical::write_replay(recorded);
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "placed") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+        expect(parsed && parsed.value().commands == recorded.commands, "the replay carries the story command's place");
+        if (!parsed) return owners;
+        auto again = tactical::TacticalSession::from_replay(parsed.value());
+        while (again && again.value().completed_tick() < session.completed_tick() && again.value().step(executor)) {}
+        expect(again && again.value().state_sha256() == session.state_sha256(), "a replay runs the story command at its place");
+        return owners;
+    };
+    expect(play(2, 1, true) == Owners{2, 2, 1}, "WST-55: a placed story command of the first player runs between the second player's orders");
+    expect(play(1, 2, true) == Owners{2, 2, 1}, "WST-55: a placed story command of the second player runs between the first player's orders");
+    expect(play(2, 1, false) == Owners{2, 1, 1}, "a story command without a place runs with its player's commands, before the second player's");
+    expect(play(1, 2, false) == Owners{2, 2, 2}, "a story command without a place runs with its player's commands, after the first player's");
+}
+
 void test_story_stance() {
     // TL-24: Make_Ally / Make_Enemy in a story battle move the other player onto this player's team and back; the published
     // players carry it (combat reads them), and it is saved and replayed with the battle. Outside a story battle it is refused.
@@ -1326,9 +1430,9 @@ void test_human_seat_admission() {
             std::variant_alternative_t<Index, tactical::CommandPayload>{}}) == tactical::PayloadAuthority::engine_only), ...);
         return engine_count;
     };
-    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 35U,
+    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 37U,
         "CP-1: every payload is classified, including script invulnerability, script despawn, change-owner, story, recharge, "
-        "stance, immediate-facing, ability-counter reset, opportunity-fire, attack detour, fog reveal, creation poll and script debit commands as engine-only");
+        "stance, immediate-facing, ability-counter reset, opportunity-fire, attack detour, fog reveal, creation poll, script debit, behaviour switch and forced weather commands as engine-only");
     tactical::SeatBinding binding{{1}, 2};
     tactical::SeatCommand intent{{0, {1}, 0}, 2, {10}, tactical::StopPayload{}};
     tactical::SeatAdmission admission;
@@ -1364,6 +1468,7 @@ void test_human_seat_admission() {
         tactical::CommandPayload{tactical::ScriptCannotBeKilledPayload{}},
         tactical::CommandPayload{tactical::ScriptMaxSpeedOverridePayload{}},
         tactical::CommandPayload{tactical::ScriptCaptureDisablePayload{}},
+        tactical::CommandPayload{tactical::ScriptEnableBehaviorPayload{}},
         tactical::CommandPayload{tactical::ScriptTargetingSetPayload{}},
         tactical::CommandPayload{tactical::ScriptCancelHyperspacePayload{}}, tactical::CommandPayload{tactical::BattleCheatPayload{}},
         tactical::CommandPayload{tactical::ScriptStoryPayload{tactical::StoryCommand::victory, 2, false}},
@@ -2301,6 +2406,7 @@ int main(const int argc, const char* const argv[]) {
     test_native_scene_format(fixtures);
     test_battle_domain(fixtures);
     test_golden_across_workers(fixtures, golden);
+    test_state_bytes_kept(fixtures);
     test_phase_map(fixtures);
     test_canonical_encoder_oracle(fixtures);
     test_registry_commit_oracle(fixtures);
@@ -2310,6 +2416,8 @@ int main(const int argc, const char* const argv[]) {
     test_gripper_metadata_is_not_canonical();
     test_tick_limit();
     test_story_battle();
+    test_story_owner_change();
+    test_placed_story_command();
     test_story_stance();
     test_setup_validation();
     test_sparse_registry_commit();

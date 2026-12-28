@@ -79,9 +79,20 @@ void controls() {
     material::Program provider_policy;
     check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none
         && route::provider_refusal(provider_policy, true) == route::ProviderRefusal::fog_variant,
-        "fog-enabled contexts cannot silently draw a native surface without their fog variant");
+        "with fog of war a program without our fog of war stage is refused (SAC-28)");
+    provider_policy.fog_of_war = material::Program::FogOfWar::sampled;
+    check(route::provider_refusal(provider_policy, true) == route::ProviderRefusal::none,
+        "a program that consumes the live grid directly qualifies with fog enabled");
+    provider_policy.fog_of_war = material::Program::FogOfWar::stage;
+    check(route::provider_refusal(provider_policy, true) == route::ProviderRefusal::none,
+        "with fog of war a program with our fog of war stage is drawn (SAC-28)");
     check(route::provider_refusal(provider_policy, false, true) == route::ProviderRefusal::skinning,
-        "palette geometry requires qualified source skinning order even when a program reads no palette uniform");
+        "a mesh with moving bones is refused by an effect that does not pose its vertices");
+    provider_policy.posed_bones = true;
+    check(route::provider_refusal(provider_policy, false, true) == route::ProviderRefusal::none
+        && route::provider_refusal(provider_policy, true, true) == route::ProviderRefusal::none,
+        "a skinned effect rewritten for posed vertices draws a mesh with moving bones, with fog of war too (SAC-27, SAC-28)");
+    provider_policy.posed_bones = false;
     const auto colour_shape = [](std::uint32_t columns, assets::EffectValueKind kind = assets::EffectValueKind::floating) {
         return presentation::shader_bindings::NumericShape{kind, assets::EffectValueCategory::vector, 1U, columns, 1U};
     };
@@ -98,6 +109,21 @@ void controls() {
     check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::colorization,
         "an integer Colorization parameter is not a colour and refuses");
     provider_policy.parameters.clear();
+    provider_policy.changing_state = true;
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::changing_state,
+        "a render state that can change after the upload refuses");
+    provider_policy.changing_state = false;
+    {
+        // SAC-15: an effect that is refused after the activation is named once, whoever finds it and however many surfaces it has.
+        const activation::Generation published;
+        const auto shared = published; // two renderers of one generation
+        const core::Diagnostic missing{.code = "TEST", .message = "no texture", .logical_path = {}, .line = {}, .column = {}, .source_id = {}};
+        const auto line = route::late_refusal(published, "Invented.fx", missing);
+        check(line.starts_with("Invented.fx: a surface is not translated (no texture)"), "the first refusal names the effect and the reason");
+        check(route::late_refusal(shared, "INVENTED.FX", missing).empty(), "the next surface of the effect gives no second line");
+        check(!route::late_refusal(shared, "Other.fx", missing).empty() && published.late_refusals->size() == 2U,
+            "every refused effect is counted once");
+    }
     using material::vertex_semantic_bit;
     provider_policy.vertex_semantics = material::carried_vertex_semantics;
     check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
@@ -121,8 +147,8 @@ void controls() {
     const auto before = report.str();
     route::write_route_report(report, false, 9U, 8U, 7U, 6U);
     check(report.str() == before, "activation OFF report hook appends zero bytes even with retained prior counters");
-    route::write_route_report(report, true, 9U, 8U, 7U, 6U);
-    check(report.str() == before + "  \"shader_translation\":{\"selection_policy\":\"desktop-ST-O1\",\"uploaded\":9,\"approximated\":8,\"refused\":7,\"missing_green\":6},\n",
+    route::write_route_report(report, true, 9U, 8U, 7U, 6U, 5U, 4U, 3U, 2U);
+    check(report.str() == before + "  \"shader_translation\":{\"selection_policy\":\"desktop-ST-O1\",\"uploaded\":9,\"approximated\":8,\"refused\":7,\"missing_green\":6,\"late_compiles\":5,\"late_refusals\":4,\"second_materials\":3,\"second_meshes\":2},\n",
         "enabled report distinguishes actual native, adapter approximation, refusal and missing-green counts");
     const auto enabled = report.str();
     route::write_route_report(report, false, 9U, 8U, 7U, 6U);
@@ -139,12 +165,12 @@ void controls() {
     check(bool(projection), "finite current camera supplies the source projection");
     if (projection) {
         const auto close = [](float left, float right) { return std::abs(left - right) < 0.00001F; };
-        const auto depth = [&](float z) { return ((*projection)[10U] * z + (*projection)[14U]) / z; };
+        const auto depth = [&](float distance) { return ((*projection)[10U] * -distance + (*projection)[14U]) / ((*projection)[11U] * -distance); };
         check(close(depth(2.0F), 0.0F) && close(depth(10.0F), 1.0F) && close(depth(4.0F), 0.625F)
             && close((*projection)[0U], 0.5F) && close((*projection)[5U], 1.0F),
             "source projection retains D3D near/middle/far depth and vertical-FOV aspect");
         route::Matrix world{};
-        world[0U] = world[5U] = world[10U] = world[15U] = 1.0F; world[14U] = 4.0F;
+        world[0U] = world[5U] = world[10U] = world[15U] = 1.0F; world[14U] = -4.0F;
         const auto combined = route::multiply(*projection, world);
         check(close(combined[14U], 2.5F) && close(combined[15U], 4.0F),
             "column-major projection times world preserves the source row-vector transpose convention");
@@ -156,6 +182,7 @@ void controls() {
     std::size_t resolutions{};
     const auto resolve = [&](std::string_view declared) -> std::optional<std::string> {
         ++resolutions;
+        if (route::unset_texel_value(declared)) return std::string(declared);
         if (declared == "authored" || declared == "replacement") return "data/art/textures/" + std::string(declared) + ".dds";
         return {};
     };
@@ -164,8 +191,37 @@ void controls() {
     const auto identity = route::effect_identity("Engine\\Invented.FXO");
     check(identity && identity.value() == "data/art/shaders/engine/invented", "route identity preserves canonical shader subdirectories");
     auto owner = generation(false, true);
+    {
+        check(route::grass_wind({}) == std::array<float, 4U>{}
+            && route::grass_wind({3.0F, 0.0F, 4.0F}) == std::array{0.6F, -0.8F, 0.0F, 5.0F}
+            && route::grass_wind({0.0F, 0.0F, -4.0F}) == std::array{0.0F, 1.0F, 0.0F, 4.0F},
+            "grass takes source-axis direction and speed, including a 90 degree heading and calm (W-06)");
+        auto scene = generation(false, true);
+        auto& program = const_cast<material::Resident&>(
+            dynamic_cast<const material::Resident&>(*scene->effects[0U].variants[0U].artifact)).program;
+        using Input = presentation::shader_bindings::EngineInput;
+        program.textures.front().engine = Input::cloud_texture;
+        program.textures.push_back({"grid", {}, {}, Input::fog_texture});
+        program.fog_of_war = material::Program::FogOfWar::sampled;
+        auto drawn = route::bind(scene, "Engine/Invented.fx", {}, {}, resolve, [](Input input) {
+            return input == Input::cloud_texture ? std::optional{std::string(route::cloud_layer)} : std::nullopt;
+        });
+        check(drawn && drawn.value() && drawn.value()->textures.empty() && resolutions == 0U
+            && std::get<std::string>(drawn.value()->instance.material.bindings.back().value) == route::cloud_layer,
+            "map clouds share their scene texture and the live grid never enters the image resolver");
+        check(!route::bind(scene, "Engine/Invented.fx", {}, {}, resolve), "an absent cloud provider still refuses");
+    }
     auto late = route::bind(owner, "late.fx", {}, {}, resolve);
     check(late && !late.value() && resolutions == 0U, "unknown battle-time effects keep the existing fallback without work");
+    {
+        // CEV-11: a file in the terrain folder keeps its folder, and a surface names it without.
+        auto ground = generation(false, true);
+        ground->effects[0U].input.effect = "data/art/shaders/terrain/invented";
+        const auto drawn = route::bind(ground, "Invented.fx", {}, {}, resolve);
+        check(drawn && drawn.value(), "a surface finds the effect that is mounted in the terrain folder");
+        const auto elsewhere = route::bind(ground, "Engine/Invented.fx", {}, {}, resolve);
+        check(elsewhere && !elsewhere.value(), "a name with another folder means that folder");
+    }
     {
         // Two admitted variants: the higher one samples an image that does not resolve, the lower one an image that does.
         auto two = generation(false, true);
@@ -188,6 +244,19 @@ void controls() {
                 return {};
             });
         check(offered == 2U && qualified && qualified.value(), "a variant the caller refuses is passed over");
+        const auto* first = material::find(*two, "data/art/shaders/engine/invented", 0U);
+        higher.program.textures[0U] = lower->program.textures[0U];
+        std::size_t seen{};
+        const auto accepted = route::bind(two, "Engine/Invented.fx", {}, {}, resolve, {}, {}, {},
+            [&](const route::Surface& surface) -> std::optional<core::Diagnostic> {
+                ++seen;
+                if (surface.instance.valid && surface.program == &first->program) return core::Diagnostic{.code = "TEST-BOUND",
+                    .message = "refused", .logical_path = {}, .line = {}, .column = {}, .source_id = {}};
+                return {};
+            });
+        check(seen == 2U && accepted && accepted.value() && accepted.value()->program == &lower->program,
+            "a variant can also be refused by the values it was bound with");
+        higher.program.textures[0U] = {"sampled", "Missing", "absent", {}};
         std::size_t refusals{};
         const auto none = route::bind(two, "Engine/Invented.fx", {}, {}, resolve, {}, {},
             [&](const material::Program&) -> std::optional<core::Diagnostic> {
@@ -196,6 +265,58 @@ void controls() {
             });
         check(refusals == 2U && !none && none.error().code == "TEST-HIGHEST",
             "when every variant is refused the highest variant's refusal is the one reported");
+    }
+    {
+        // SAC-37: the load admitted the second and the third technique (the first was refused). What draws is each surface's own answer.
+        auto three = generation(false, true);
+        auto& effect = three->effects[0U];
+        const activation::Diagnostic passes{presentation::shader_report::FailureStage::technique_admission,
+            presentation::shader_report::Reason::unsupported_technique};
+        effect.techniques = {{0U, "first", passes, "two draw passes"}, {1U, "second"}, {2U, "thi\nrd"}};
+        effect.variants.push_back(generation(false, true)->effects[0U].variants[0U]);
+        for (const std::uint64_t index : {1U, 2U}) {
+            auto& variant = effect.variants[index - 1U]; variant.variant.technique = index;
+            const_cast<material::Resident&>(dynamic_cast<const material::Resident&>(*variant.artifact)).technique = index;
+        }
+        const auto image = [&](const std::size_t at, const material::Texture& recipe) {
+            const_cast<material::Resident&>(dynamic_cast<const material::Resident&>(*effect.variants[at].artifact)).program.textures[0U] = recipe;
+        };
+        const auto notes = activation::technique_notes(*three);
+        check(notes.size() == 1U && notes[0U] == "data/art/shaders/engine/invented: the best technique that passed is second; "
+            "refused above it: first (unsupported_technique: two draw passes)", "the load's line speaks of what passed, not of what is drawn");
+        const auto best = route::bind(three, "Engine/Invented.fx", {}, {}, resolve);
+        check(best && best.value() && best.value()->technique == 1U && !best.value()->passed_over
+            && route::lower_technique(*three, "Engine/Invented.fx", *best.value()).empty(), "a surface of the best admitted technique has no line");
+        image(0U, {"sampled", "Missing", "absent", {}});
+        {
+            // A backdrop planet: the question asked for the world binds the third technique, and the upload as a planet refuses it,
+            // because it blends and writes depth. So only what the upload took may be named as drawn.
+            auto& third = const_cast<material::Resident&>(dynamic_cast<const material::Resident&>(*effect.variants[1U].artifact)).program;
+            const auto pass = third.material.pass; const bool depth = third.writes_depth;
+            third.material.pass = presentation::RenderPass::transparent; third.writes_depth = true;
+            const auto question = route::bind(three, "Engine/Invented.fx", {}, {}, resolve);
+            check(question && question.value() && question.value()->technique == 2U, "as an object of the world the planet would take the third technique");
+            const auto planet = route::bind(three, "Engine/Invented.fx", {}, {}, resolve, {}, {}, {},
+                [](const route::Surface& surface) -> std::optional<core::Diagnostic> {
+                    if (!material::blends_with_depth(*surface.program, surface.instance)) return {};
+                    return core::Diagnostic{.code = "TEST-PLANET", .message = "blended with depth", .logical_path = {}, .line = {}, .column = {}, .source_id = {}};
+                });
+            check(!planet && three->lower_techniques->empty(), "the planet's upload refuses it, and no line has said that it is drawn");
+            third.material.pass = pass; third.writes_depth = depth;
+        }
+        const auto lower = route::bind(three, "Engine/Invented.fx", {}, {}, resolve);
+        check(lower && lower.value() && lower.value()->technique == 2U && lower.value()->passed_over, "a missing image sends the surface to the third technique");
+        if (lower && lower.value()) {
+            check(route::lower_technique(*three, "Engine/Invented.fx", *lower.value())
+                == "Engine/Invented.fx: a surface is drawn with the technique thi\\x0ard, not with second (surface texture resource is unavailable)",
+                "the technique that is really drawn is named, with the reason");
+            check(route::lower_technique(*three, "ENGINE/INVENTED.FX", *lower.value()).empty() && three->lower_techniques->size() == 1U
+                && three->late_refusals->empty(), "once per effect and technique, and it is no refusal");
+        }
+        image(1U, {"sampled", "Missing", "absent", {}});
+        const auto refused = route::bind(three, "Engine/Invented.fx", {}, {}, resolve);
+        check(!refused && !route::late_refusal(*three, "Engine/Invented.fx", refused.error()).empty() && three->late_refusals->size() == 1U,
+            "a surface none of them suits is named as not translated");
     }
     const std::array parameters{assets::MaterialParameter{"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}},
         assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("replacement")}};
@@ -261,6 +382,26 @@ void controls() {
     check(!route::bind(owner, "Engine/Invented.fx", duplicates, {}, resolve), "duplicate used parameters cannot choose an incidental winner");
     const std::array absent{assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("absent")}};
     check(!route::bind(owner, "Engine/Invented.fx", absent, {}, resolve), "missing authored resources cannot acquire a visible replacement");
+    {
+        // UMT-01..03: a parameter the material never mentions reads the fixed texel of the sampling stage's shader model.
+        const auto unset = [&](const std::uint32_t pixel_major, std::span<const assets::MaterialParameter> authored = {}) {
+            auto unset_owner = generation(false, true);
+            auto& program = const_cast<material::Resident&>(
+                dynamic_cast<const material::Resident&>(*unset_owner->effects[0U].variants[0U].artifact)).program;
+            program.textures[0U] = {"sampled", "Image", "", {}, material::unset_texel(pixel_major)};
+            auto surface = route::bind(unset_owner, "Engine/Invented.fx", authored, {}, resolve);
+            return surface && surface.value() ? surface.value()->textures[0U].resource : std::string{};
+        };
+        check(unset(1U) == route::unset_white && unset(2U) == route::unset_black_opaque,
+            "an unset texture is white for a 1.x pixel stage and opaque black for a 2.0 one");
+        check(unset(3U).empty(), "shader model 3 was not measured and still refuses an unset texture");
+        check(unset(1U, absent).empty(), "a texture the material names but that is missing is not an unset one");
+        const std::array set{assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("authored")}};
+        check(unset(1U, set).ends_with("authored.dds"), "an authored texture is used as it is");
+        const auto white = route::unset_texel_value(route::unset_white), black = route::unset_texel_value(route::unset_black_opaque);
+        check(white && (*white)[0U] == 255U && (*white)[3U] == 255U && black && (*black)[0U] == 0U && (*black)[3U] == 255U
+            && !route::unset_texel_value("data/art/textures/white.dds"), "only the reserved names carry a fixed texel");
+    }
     auto clock_owner = generation(true);
     const auto before_missing_provider = resolutions;
     check(!route::bind(generation(true, true), "Engine/Invented.fx", {}, {}, resolve)

@@ -2,11 +2,11 @@
 #include "galactic_lan_match.hpp"
 #include "galactic_lobby_backend.hpp"
 #include "eawr/net/galactic_adapter.hpp"
+#include "eawr/core/ascii.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/text.hpp"
 #include <array>
-#include <cctype>
 
 namespace eawr::presentation::godot_backend::lan_detail {
 
@@ -34,8 +34,15 @@ void TcpLanMatch::configure_lobby(std::string name, std::uint32_t colour, std::v
         lobby_name_ = net::sanitize_lobby_text(name, name.size()); lobby_colour_ = colour; lobby_maps_ = std::move(maps); lobby_builder_ = std::move(builder);
     }
 
+void TcpLanMatch::set_lobby_autofire(bool autofire) { lobby_autofire_ = autofire; }
+
+bool TcpLanMatch::identity_pending(const net::LobbySelection& choice) const {
+    return choice.name != lobby_name_ || choice.autofire != lobby_autofire_;
+}
+
 bool TcpLanMatch::lobby_select(net::LobbySelection selection)  {
         if (!lobby_mutable()) return false;
+        selection.autofire = lobby_autofire_;
         selection.name = net::sanitize_lobby_text(selection.name, selection.name.size());
         const auto local = std::find_if(lobby_->snapshot().seats.begin(), lobby_->snapshot().seats.end(), [&](const auto& seat) { return seat.peer == io_->transport.self(); });
         if (local != lobby_->snapshot().seats.end() && selection.slot != local->selection.slot && galactic_room()) {
@@ -64,6 +71,9 @@ bool TcpLanMatch::lobby_select(net::LobbySelection selection)  {
     }
 
 bool TcpLanMatch::lobby_assign(net::PeerIndex peer, net::LobbySelection selection)  {
+        // AB-45: the host moves a seat, never its owner's preference.
+        if (lobby_) for (const auto& seat : lobby_->snapshot().seats)
+            if (seat.peer == peer) selection.autofire = seat.selection.autofire;
         return lobby_mutable() && lobby_feedback(lobby_->assign(peer, selection, selection.slot, lobby_->snapshot().revision));
     }
 
@@ -86,7 +96,10 @@ bool TcpLanMatch::lobby_game(const skirmish::FixtureOptions& options)  {
 
 bool TcpLanMatch::lobby_ready(bool ready)  {
         if (!lobby_mutable()) return false;
-        if (ready && lobby_state()->identity_pending) return lobby_feedback(lobby_fail<void>(net::LobbyReason::not_ready, "TEXT_WAITING"));
+        const auto current = lobby_state();
+        if (!current) return false;
+        if (ready && current->identity_pending) return lobby_feedback(lobby_fail<void>(net::LobbyReason::not_ready, "TEXT_WAITING"));
+        if (current->saved_game_restored) return true; // the host counts this guest as ready
         if (!ready) return lobby_feedback(lobby_->request(net::LobbyAction::unready, lobby_->snapshot().revision));
         if (auto valid = validate_lobby(lobby_->snapshot(), true); !valid) return lobby_feedback(std::move(valid));
         // GC has nothing to prepare at Ready: the offer is built from the frozen revision at Start.
@@ -103,11 +116,13 @@ bool TcpLanMatch::lobby_ready(bool ready)  {
 void TcpLanMatch::adopt_lobby_prepare() {
         if (!preparing_.valid() || preparing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
         auto prepared = preparing_.get();
+        const bool abandoned = std::exchange(prepare_abandoned_, false);
         if (prepared) {
             // A result for choices that changed meanwhile is dropped by the staging check in pump_lobby.
             prepared_setup_ = std::move(prepared).value(); prepared_game_ = preparing_game_;
             return;
         }
+        if (abandoned) return; // A ready seat starts its own prepare on the next pump.
         prepare_failed_game_ = preparing_game_;
         prepare_failure_ = "Could not prepare the match setup: " + prepared.error().message;
         if (!lobby_) return;
@@ -248,7 +263,9 @@ bool TcpLanMatch::lobby_galactic_checkpoint(const net::GalacticLobbyOptions& opt
         seat.player = binding.player; seat.selection.slot = binding.player;
         seat.selection.faction = row->faction; seat.selection.team = *side;
     }
-    return lobby_feedback(lobby_->configure_game(std::move(encoded).value(), std::move(assignments), lobby_->snapshot().revision));
+    // Another game than the one the players accepted, also when its settings happen to equal the room's.
+    return lobby_feedback(lobby_->configure_game(std::move(encoded).value(), std::move(assignments), lobby_->snapshot().revision,
+        net::LobbyReadyEffect::reset));
 }
 
 bool TcpLanMatch::galactic_room() const {
@@ -272,10 +289,12 @@ std::optional<LanLobbyState> TcpLanMatch::lobby_state() const  {
         state.preparing = preparing_.valid();
         const auto local = std::find_if(state.snapshot.seats.begin(), state.snapshot.seats.end(), [&](const auto& seat) { return seat.peer == lobby_self_; });
         state.local_ready = local != state.snapshot.seats.end() && local->ready;
-        state.identity_pending = local != state.snapshot.seats.end() && local->selection.name != lobby_name_;
+        state.identity_pending = local != state.snapshot.seats.end() && identity_pending(local->selection);
         const auto valid = validate_lobby(state.snapshot, true);
         if (!valid) state.ready_reason = valid.error().message;
         const bool hosting = view().host;
+        // This player's Start is its acceptance (a campaign host, #8887): it has no Accept, and Start waits for the others only.
+        const bool start_accepts = hosting && net::lobby_ready_rules(net::lobby_game_mode(state.snapshot.game)).host_always_ready;
         // Every PRESENT seat is linked; a room opened for more than joined starts with the humans there (#8130). Unclaimed rows stay AI.
         const bool mesh_complete = !io_->transport.tcp || io_->transport.tcp->mesh_complete(admitted_seats(state.snapshot));
         const bool all_ready = std::all_of(state.snapshot.seats.begin(), state.snapshot.seats.end(), [](const auto& seat) { return seat.ready; });
@@ -286,16 +305,23 @@ std::optional<LanLobbyState> TcpLanMatch::lobby_state() const  {
             const auto shown = view();
             state.mod_checks_known = hosting || shown.mod_review_state_known;
             for (const auto& seat : state.snapshot.seats) {
-                bool done = seat.peer == state.snapshot.host || seat.peer == lobby_self_;
+                bool done = seat.peer == state.snapshot.host || seat.peer == lobby_self_, prompt_open = false;
                 if (!done && hosting && io_->transport.tcp) {
                     const auto found = mod_review_edges_.find(seat.peer);
                     done = found != mod_review_edges_.end() && found->second == room_edge(seat.peer);
+                    const auto prompt = mod_prompt_edges_.find(seat.peer);
+                    prompt_open = !done && prompt != mod_prompt_edges_.end() && prompt->second == room_edge(seat.peer);
                 } else if (!done) {
                     done = std::find(shown.mod_review_done_peers.begin(), shown.mod_review_done_peers.end(), seat.peer)
                         != shown.mod_review_done_peers.end();
                 }
-                state.mod_checks.push_back({seat.peer, done});
+                state.mod_checks.push_back({seat.peer, done, prompt_open});
             }
+        }
+        if (!hosting && galactic_room() && galactic_ && galactic_->checkpoint_view()) {
+            const auto progress = galactic_->checkpoint_progress();
+            state.saved_game_restored = progress.restored && !progress.refusal && valid;
+            if (state.saved_game_restored) state.ready_reason = "The saved game is restored. Waiting for the host to start it.";
         }
         state.start_reason = state.ready_reason;
         // #6468: the host's mod digests are still being computed and its refresh has not gone out yet; Start waits for it.
@@ -312,14 +338,16 @@ std::optional<LanLobbyState> TcpLanMatch::lobby_state() const  {
         else if (state.start_reason.empty() && state.connections_pending) {
             state.start_reason = lobby_connections_waiting;
         }
-        else if (state.start_reason.empty() && !all_ready) state.start_reason = "Waiting for every player to accept the current setup.";
+        else if (state.start_reason.empty() && start_accepts && state.snapshot.seats.size() < 2) state.start_reason = "Waiting for another player to join.";
+        else if (state.start_reason.empty() && !all_ready) state.start_reason = start_accepts
+            ? "Waiting for every other player to accept the current setup." : "Waiting for every player to accept the current setup.";
         const bool start_pending = lobby_->start_pending();
         state.start_preparing = hosting && start_pending;
         state.prepare_status = galactic_prepare_status();
         if (start_pending && state.start_reason.empty())
             state.start_reason = galactic_room() ? "The campaign is being prepared; the room is locked until it is done or cancelled."
                 : "The match is being prepared; the room is locked until it is done or cancelled.";
-        state.ready_enabled = !state.identity_pending && local != state.snapshot.seats.end() && !start_pending
+        state.ready_enabled = !start_accepts && !state.saved_game_restored && !state.identity_pending && local != state.snapshot.seats.end() && !start_pending
             && state.snapshot.phase == net::LobbyPhase::staging && (state.local_ready || valid);
         // An online room starts only complete: every seat present and every pair verified (docs/net-online-npeer.md, section 3).
         state.start_enabled = hosting && state.snapshot.seats.size() >= 2 && state.snapshot.phase == net::LobbyPhase::staging
@@ -363,6 +391,13 @@ void TcpLanMatch::accept_mod_review() {
     view_.host_mod_description.clear();
 }
 
+void TcpLanMatch::report_mod_prompt(const bool open) {
+    if (!view().mod_review_pending || !io_->transport.tcp || mod_prompt_reported_ == open) return;
+    // Display only: a failed send is tried again on the next call; the review itself never depends on it.
+    const std::array<std::uint8_t, 2> frame{net::lobby_mod_prompt_kind, static_cast<std::uint8_t>(open ? 1 : 0)};
+    if (io_->transport.send(0, frame)) mod_prompt_reported_ = open;
+}
+
 bool TcpLanMatch::refresh_host_mod_description(std::vector<std::uint8_t> description) {
     if (!view().host || !galactic_ || !galactic_host_game_ || !net::valid_lobby_mod_description(description)) return false;
     // Before the room opens, the new bytes simply open it; afterwards they go to the guests as a refresh (staging only).
@@ -390,8 +425,19 @@ void TcpLanMatch::flush_lobby_closes() {
         closing_peers_.clear();
     }
 
+// #7533: what the lobby shows in red also goes to the log with its code. A refusal that repeats every pump is written once per room revision.
+void TcpLanMatch::log_lobby_refusal(const core::Diagnostic& diagnostic, const std::uint64_t revision, std::string& logged) {
+        auto key = std::to_string(revision) + ' ' + diagnostic.code + ' ' + diagnostic.message;
+        if (key == logged) return;
+        logged = std::move(key);
+        const auto detail = lobby_refusal_log_detail(diagnostic);
+        diagnostics_->emit("lobby-refused", diagnostic.code, diagnostics_->seat,
+            "revision=" + std::to_string(revision) + (detail.empty() ? "" : " " + detail));
+    }
+
 bool TcpLanMatch::lobby_feedback(core::Result<void> result) {
         if (!result && lobby_) {
+            log_lobby_refusal(result.error(), lobby_->snapshot().revision, logged_refusal_);
             const auto reason = lan_lobby_reason(result.error());
             lobby_notice_ = net::LobbyNotice{lobby_->snapshot().room, lobby_->snapshot().revision, reason, result.error().message};
         }
@@ -400,9 +446,13 @@ bool TcpLanMatch::lobby_feedback(core::Result<void> result) {
 
 core::Result<void> TcpLanMatch::validate_galactic_lobby(const net::LobbySnapshot& state, bool starting) const {
         if (!galactic_) return lobby_fail<void>(net::LobbyReason::invalid_choice, "This build has no campaign content for this Galactic Conquest room.");
-        for (const auto& seat : state.seats)
+        for (const auto& seat : state.seats) {
+            // A restored campaign skips guest Ready. Never accept a frozen admission default in its place.
+            if (starting && seat.peer == lobby_self_ && seat.selection.autofire != lobby_autofire_)
+                return lobby_fail<void>(net::LobbyReason::not_ready, "Waiting for the room to confirm the autofire setting.");
             if (seat.selection.name.size() > presentation::ui::lan_name_max)
                 return lobby_fail<void>(net::LobbyReason::invalid_choice, "Invalid or duplicate player choice.");
+        }
         return galactic_->validate(state, starting);
     }
 
@@ -417,7 +467,7 @@ core::Result<void> TcpLanMatch::validate_lobby(const net::LobbySnapshot& state, 
         auto options = decode_lan_lobby_game(state);
         if (!options) return core::Result<void>::failure(options.error());
         const auto* map = lobby_map(state.game.map);
-        if (!map || !map->unavailable.empty()) return lobby_fail<void>(net::LobbyReason::invalid_choice, "The selected map is unavailable. Install the same map on both computers.");
+        if (!map || !map->unavailable.empty()) return core::Result<void>::failure(net::lobby_missing_map_diagnostic(state.game.map));
         // WSS-17/18 gate Ready/Start, not intermediate edits or staging snapshots.
         if (auto slots = skirmish::validate_setup_slots(*options.value().slots, map->metadata, false, starting); !slots)
             return lobby_fail<void>(net::LobbyReason::invalid_choice, slots.error().message);
@@ -439,7 +489,7 @@ core::Result<void> TcpLanMatch::validate_lobby(const net::LobbySnapshot& state, 
         std::set<sim::tactical::PlayerId> human_rows;
         for (const auto& seat : state.seats) {
             std::string name = seat.selection.name;
-            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            for (auto& c : name) c = static_cast<char>(core::ascii_lower(static_cast<unsigned char>(c)));
             if (name.empty() || name.size() > presentation::ui::lan_name_max || !names.insert(name).second
                 || seat.selection.colour >= skirmish::multiplayer_colour_count || seat.selection.slot == 0 || std::none_of(options.value().slots->begin(), options.value().slots->end(), [&](const auto& row) { return row.slot == seat.selection.slot; }))
                 return lobby_fail<void>(net::LobbyReason::invalid_choice, "Invalid or duplicate player choice.");
@@ -519,7 +569,9 @@ core::Result<void> TcpLanMatch::provision_mesh_repair(const net::SetupOffer& off
 
 net::LobbyHooks TcpLanMatch::lobby_hooks() {
         net::LobbyHooks hooks;
-        hooks.setup_pump_ready = [this] { return galactic_room() || gate_.monitor != nullptr; };
+        // A guest cannot accept before loading. The host can collect accepts while its scene
+        // loads, but its own load still gates Start below. The outer lobby always pumps.
+        hooks.setup_pump_ready = [this] { return galactic_room() || (gate_.monitor && (skirmish_loaded_ || view().host)); };
         if (!galactic_host_game_) hooks.admission_content = admission_content_;
         hooks.setup_difference = [this](std::string summary) {
             diagnostics_->emit("offer-compare", "refused", io_->transport.self(), summary);
@@ -579,7 +631,18 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 if (view().host && net::lobby_game_mode(snapshot.game) == net::LobbyGameMode::galactic
                     && frame.from != snapshot.host && std::any_of(snapshot.seats.begin(), snapshot.seats.end(),
                         [&](const auto& seat) { return seat.peer == frame.from; }))
-                    if (const auto edge = room_edge(frame.from); edge != 0) mod_review_edges_[frame.from] = edge;
+                    if (const auto edge = room_edge(frame.from); edge != 0) { mod_review_edges_[frame.from] = edge; mod_prompt_edges_.erase(frame.from); }
+                return true;
+            }
+            if (!frame.frame.empty() && frame.frame.front() == net::lobby_mod_prompt_kind) {
+                // #9009: a guest's mod prompt opened or closed; display only (a malformed one is ignored).
+                if (view().host && net::lobby_game_mode(snapshot.game) == net::LobbyGameMode::galactic && frame.from != snapshot.host
+                    && frame.frame.size() == 2 && frame.frame[1] <= 1 && std::any_of(snapshot.seats.begin(), snapshot.seats.end(),
+                        [&](const auto& seat) { return seat.peer == frame.from; })) {
+                    const auto edge = room_edge(frame.from);
+                    if (frame.frame[1] == 1 && edge != 0) mod_prompt_edges_[frame.from] = edge;
+                    else mod_prompt_edges_.erase(frame.from);
+                }
                 return true;
             }
             if (!galactic_ || !net::GalacticCheckpointTransfer::handles(frame.frame)) return false;
@@ -616,6 +679,9 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
             const bool changed = epoch != galactic_selection_epoch_;
             galactic_selection_epoch_ = epoch;
             return changed;
+        };
+        hooks.acceptance_settled = [this](const net::LobbySnapshot& state) {
+            return galactic_ && net::lobby_game_mode(state.game) == net::LobbyGameMode::galactic && galactic_->checkpoint_settled();
         };
         hooks.validate = [this](const net::LobbySnapshot& state, bool starting) { return validate_lobby(state, starting); };
         // #6134, D8 (#8071): a guest who picks a free playable faction (or is seated on one when it joins) takes its row with it, up
@@ -695,8 +761,11 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
             lobby_stream_ = &stream;
             net::LobbySetupContext context; context.options.auto_accept = false; context.options.auto_start = false;
             context.options.timeout_ms = static_cast<std::uint64_t>(setup_timeout_.count()); context.options.session.keep_admission_tick_open = true;
-            if (online_options_ && staged.seats.size() >= 3) {
-                // Three or more seats share one room mesh: a lost pair is decided by one seat, not by each end (N4). The setup
+            // Three or more seats share one room mesh: a lost pair is decided by one seat, not by each end (N4). A galactic match of two
+            // has it as well: the host holds the game for the guest and decides (#11358).
+            const bool galactic_room = net::lobby_game_mode(staged.game) == net::LobbyGameMode::galactic;
+            if (online_options_ && (staged.seats.size() >= 3 || (galactic_room && staged.seats.size() == 2))) {
+                // The setup
                 // stream is dense (host first, roster order); the pair diagnostics belong to the transport slots.
                 net::MeshIncidentOptions mesh;
                 std::vector<net::PeerIndex> slots;
@@ -711,17 +780,23 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                     return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_released(slots[dense]);
                 };
                 mesh.repair_open = [this] { return io_->transport.tcp && io_->transport.tcp->repair_open(); };
-                context.options.session.mesh = online_room_mesh(std::move(mesh),
-                    net::lobby_game_mode(staged.game) == net::LobbyGameMode::galactic);
+                // #12145, #12368: a removal counts only with the pair-key seals of a majority, whoever delivers it.
+                mesh.seal = [this, slots](net::PeerIndex by, net::PeerIndex to, std::uint64_t incident,
+                    std::span<const std::uint8_t> statement) -> std::optional<net::MeshSeal> {
+                    if (!mesh_repair_auth_ || by >= slots.size() || to >= slots.size()) return std::nullopt;
+                    const auto self = io_->transport.self(), other = slots[by] == self ? slots[to] : slots[by];
+                    if ((slots[by] != self && slots[to] != self) || other == self || other >= mesh_repair_auth_->seat_tokens.size()) return std::nullopt;
+                    return net::mesh_seal(mesh_repair_auth_->seat_tokens[other], mesh_repair_auth_->match_identity, by, to, incident, statement);
+                };
+                context.options.session.mesh = online_room_mesh(std::move(mesh), galactic_room);
                 context.providers.configure_session = [this, revision = staged.frozen_revision](net::SessionOptions&, const net::SetupOffer& offer) {
                     return provision_mesh_repair(offer, revision);
                 };
-                context.providers.credentials_delivered = [this] { return credential_state_->delivered(); };
             }
             context.options.session.pending_input_epoch = [this] { return pending_input_epoch(); };
             configure_input_timing(context.options.session, online_options_.has_value(), net::lobby_game_mode(staged.game));
-            if (net::lobby_game_mode(staged.game) == net::LobbyGameMode::galactic) {
-                context.options.untimed_preview_wait = true;
+            context.options.untimed_preview_wait = true;
+            if (galactic_room) {
                 context.providers.configure_session = [this, revision = staged.frozen_revision](net::SessionOptions&, const net::SetupOffer& offer) {
                     return provision_mesh_repair(offer, revision);
                 };
@@ -740,7 +815,7 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 auto bound = gate_.bind(*io_->monitor);
                 if (!bound) return core::Result<net::LobbySetupContext>::failure(bound.error());
                 gate_.advance_allowed = false;
-                context.options.session.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone;
+                context.options.session.unconfirmed_departure = net::UnconfirmedDeparture::host_continues;
                 // GC: every peer derives the identities and the tick-zero session from its own content; the adapter is GCMP-03's.
                 context.providers.identify = [this](const net::SetupOffer& offer) -> core::Result<sim::MatchAgreement> {
                     if (!galactic_) return lobby_fail<sim::MatchAgreement>(net::LobbyReason::setup_failed, "Local campaign content is unavailable.");
@@ -754,16 +829,22 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                     return while_pumping<std::unique_ptr<net::SessionAdapter>>(io_->transport, [&] { return galactic_->build(offer); });
                 };
             } else {
-            context.providers.identify = [this](const net::SetupOffer&) {
-                if (!prepared_setup_ || !prepared_setup_->match_identity) return lobby_fail<sim::MatchAgreement>(net::LobbyReason::setup_failed, "Local staging match identity is unavailable.");
-                return core::Result<sim::MatchAgreement>::success({std::string(core::build_identity()), *prepared_setup_->match_identity});
-            };
-            context.providers.build = [this](const net::SetupOffer& offer) -> core::Result<std::unique_ptr<net::SessionAdapter>> {
-                if (!view().host) return deferred_providers_.build(offer);
-                auto adapter = std::make_unique<LiveAdapter>(*prepared_setup_, offer.seats, trace_);
-                adapter_ = adapter.get();
-                return core::Result<std::unique_ptr<net::SessionAdapter>>::success(std::move(adapter));
-            };
+                // Start the clock at the frozen announcement, before scene loading. The room
+                // deadline replaces the setup preview timer so a refusal cannot race the notice.
+                skirmish_load_started_ = lobby_clock_;
+                context.providers.credentials_delivered = [this, needs_credentials = online_options_ && staged.seats.size() >= 3] {
+                    return skirmish_loaded_ && (!needs_credentials || credential_state_->delivered());
+                };
+                context.providers.identify = [this](const net::SetupOffer&) {
+                    if (!prepared_setup_ || !prepared_setup_->match_identity) return lobby_fail<sim::MatchAgreement>(net::LobbyReason::setup_failed, "Local staging match identity is unavailable.");
+                    return core::Result<sim::MatchAgreement>::success({std::string(core::build_identity()), *prepared_setup_->match_identity});
+                };
+                context.providers.build = [this](const net::SetupOffer& offer) -> core::Result<std::unique_ptr<net::SessionAdapter>> {
+                    if (!view().host) return deferred_providers_.build(offer);
+                    auto adapter = std::make_unique<LiveAdapter>(*prepared_setup_, offer.seats, trace_);
+                    adapter_ = adapter.get();
+                    return core::Result<std::unique_ptr<net::SessionAdapter>>::success(std::move(adapter));
+                };
             }
             context.providers.monitor = &gate_;
             context.providers.tick_zero_agreed = [this] { return io_->monitor && io_->monitor->setup_agreed(); };
@@ -797,11 +878,14 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
     }
 
 void TcpLanMatch::reset_lobby() {
+        skirmish_load_started_.reset();
+        skirmish_loaded_ = false;
         if (io_->transport.tcp) io_->transport.tcp->stop_checkpoint();
         gate_.reset();
         if (const auto& kept = battle_preparation()) kept->drop();
-        lobby_.reset(); lobby_result_.reset(); lobby_stream_ = nullptr; prepared_setup_.reset(); prepare_failed_game_.reset(); lobby_setup_accepted_ = false; lobby_room_committed_ = false;
-        removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
+        lobby_.reset(); lobby_result_.reset(); lobby_stream_ = nullptr; prepared_setup_.reset(); prepare_failed_game_.reset(); prepare_failure_.clear();
+        prepare_abandoned_ = preparing_.valid(); lobby_setup_accepted_ = false; lobby_room_committed_ = false;
+        removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_prompt_edges_.clear(); mod_prompt_reported_ = false; mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); logged_refusal_.clear(); logged_notice_.clear(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
         galactic_host_game_.reset(); galactic_pick_.clear(); galactic_start_.reset(); galactic_flush_started_.reset(); galactic_pending_start_.reset();
         if (galactic_) galactic_->release_prepare();
     }
@@ -1021,7 +1105,7 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                 const auto room_seed = lobby_name_ + std::to_string(lobby_clock_);
                 const Bytes room_bytes(room_seed.begin(), room_seed.end());
                 auto created = net::LobbySession::host(io_->transport, "lan-" + core::sha256_hex(room_bytes).substr(0, 60),
-                    static_cast<std::uint32_t>(owners_.size()), {lobby_name_, row->faction, 0, *side, row->player}, row->player,
+                    static_cast<std::uint32_t>(owners_.size()), {lobby_name_, row->faction, 0, *side, row->player, lobby_autofire_}, row->player,
                     std::move(game).value(), lobby_hooks());
                 if (!created) { set_failure(created.error()); return; }
                 lobby_ = std::make_shared<net::LobbySession>(std::move(created).value()); io_->room_lifetime = lobby_; lobby_self_ = io_->transport.self();
@@ -1052,12 +1136,15 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                 const auto room_seed = lobby_name_ + std::to_string(lobby_clock_);
                 const Bytes room_bytes(room_seed.begin(), room_seed.end());
                 auto created = net::LobbySession::host(io_->transport, "lan-" + core::sha256_hex(room_bytes).substr(0, 60),
-                    static_cast<std::uint32_t>(owners_.size()), {lobby_name_, row.faction, lobby_colour_, row.team, row.slot}, row.slot, std::move(game).value(), lobby_hooks());
+                    static_cast<std::uint32_t>(owners_.size()), {lobby_name_, row.faction, lobby_colour_, row.team, row.slot, lobby_autofire_}, row.slot, std::move(game).value(), lobby_hooks());
                 if (!created) { set_failure(created.error()); return; }
                 lobby_ = std::make_shared<net::LobbySession>(std::move(created).value()); io_->room_lifetime = lobby_; lobby_self_ = io_->transport.self();
             } else {
                 auto raw = io_->transport.poll();
                 if (!raw) {
+                    // #4534: with nothing left to read, a transport refusal (a started room, a refused port, another build) ends a LAN
+                    // join here; there is no LobbySession yet to report it. The online page takes it right after this call.
+                    if (const auto& refused = io_->transport.tcp->diagnostic(); refused && !online_options_) { set_failure(*refused); return; }
                     // The wait for the host's first snapshot starts once the host pair is verified: ICE has its own deadline.
                     if (!online_snapshot_deadline_ && online_options_ && io_->transport.link(0) == net::LinkState::open)
                         online_snapshot_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -1080,11 +1167,14 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                 if (!created) { set_failure(created.error()); return; }
                 lobby_ = std::make_shared<net::LobbySession>(std::move(created).value()); io_->room_lifetime = lobby_; lobby_self_ = io_->transport.self();
                 online_snapshot_deadline_.reset();
-                io_->transport.pending_bytes += raw->frame.size(); io_->transport.pending.push_back(std::move(*raw));
+                // Back to the front: later revisions may already be queued behind it (they arrived while this guest read its content),
+                // and the room refuses an older revision after a newer one (#11179).
+                io_->transport.pending_bytes += raw->frame.size(); io_->transport.pending.push_front(std::move(*raw));
                 if (net::lobby_game_mode(snapshot->game) == net::LobbyGameMode::galactic) {
                     const std::lock_guard lock(mutex_);
                     view_.host_mod_description = snapshot->mounted_mods;
                     view_.mod_review_pending = true;
+                    mod_prompt_reported_ = false;
                     return;
                 }
             }
@@ -1114,7 +1204,7 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                     // A room slot keeps its roster identity when its occupant returns, so a removal cannot outlive the closed pair
                     // (a leave, a refusal or a retry would otherwise be answered "removed from the room"). The service's own
                     // denylist covers a kicked player.
-                    if (io_->transport.tcp->mesh()) { removed_peers_.erase(peer); known_edges_.erase(peer); mod_review_edges_.erase(peer); mod_review_state_sent_.erase(peer); }
+                    if (io_->transport.tcp->mesh()) { removed_peers_.erase(peer); known_edges_.erase(peer); mod_review_edges_.erase(peer); mod_prompt_edges_.erase(peer); mod_review_state_sent_.erase(peer); }
                     continue;
                 }
                 if (std::any_of(lobby_->snapshot().seats.begin(), lobby_->snapshot().seats.end(), [&](const auto& seat) { return seat.peer == peer; })) continue;
@@ -1145,7 +1235,7 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                     } else {
                         const std::vector<sim::galactic::MpLobbyCampaign> none;
                         const auto row = net::galactic_lobby_saved_admission_row(*galactic_options, galactic_ ? galactic_->campaigns() : none,
-                            galactic_pick_, lobby_->snapshot(), staged && galactic_, galactic_ ? galactic_->dialog_rows() : 0);
+                            galactic_pick_, lobby_->snapshot(), staged && galactic_);
                         if (row) for (const auto& candidate : galactic_options->rows) if (candidate.player == *row) best = &candidate;
                     }
                     // A row that is still an AI faction has no side yet: the room plans it when the seat is admitted.
@@ -1205,16 +1295,16 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
             && *mesh_material_revision_ != lobby_->snapshot().revision) clear_mesh_repair_material();
         if (!view().host && lobby_->snapshot().phase == net::LobbyPhase::staging && lobby_clock_ >= identity_retry_at_ms_) {
             const auto local = std::find_if(lobby_->snapshot().seats.begin(), lobby_->snapshot().seats.end(), [&](const auto& seat) { return seat.peer == io_->transport.self(); });
-            if (local != lobby_->snapshot().seats.end() && local->selection.name != lobby_name_) {
+            if (local != lobby_->snapshot().seats.end() && identity_pending(local->selection)) {
                 auto choice = local->selection; choice.name = lobby_name_;
                 const bool shared = std::any_of(lobby_->snapshot().seats.begin(), lobby_->snapshot().seats.end(), [&](const auto& other) { return other.peer != local->peer && other.selection.slot == local->selection.slot; });
-                if (!shared && lobby_colour_ < skirmish::multiplayer_colour_count) {
+                if (local->selection.name != lobby_name_ && !shared && lobby_colour_ < skirmish::multiplayer_colour_count) {
                     const auto choices = decode_lan_lobby_game(lobby_->snapshot());
                     if (choices && std::none_of(choices.value().slots->begin(), choices.value().slots->end(), [&](const auto& row) {
                         return row.slot != choice.slot && row.colour_index.value_or(row.slot - 1) == lobby_colour_;
                     })) choice.colour = lobby_colour_;
                 }
-                // A queued name request is not an acknowledgement: simultaneous guests can lose a revision race.
+                // lobby_select includes autofire. Send one edit after pumping so a second stale selection cannot undo it.
                 // Retry against fresh authoritative choices at most once per core request-budget window.
                 identity_retry_at_ms_ = lobby_clock_ + net::LobbyLimits{}.chat_window_ms;
                 (void)lobby_select(std::move(choice));
@@ -1241,6 +1331,8 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
             const auto self = std::find_if(seats.begin(), seats.end(), [&](const auto& seat) { return seat.peer == lobby_self_; });
             if (self != seats.end() && self->ready) (void)ensure_lobby_prepare(lobby_->snapshot());
         }
+        if (const auto& notice = lobby_->notice())
+            log_lobby_refusal(net::lobby_diagnostic(notice->reason, notice->message), notice->revision, logged_notice_);
         const auto state = lobby_state();
         if (!state) return;
         last_lobby_state_ = state;
@@ -1262,6 +1354,13 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
             }
         }
         if (state->snapshot.phase == net::LobbyPhase::closed) {
+            // A guest can still be preparing the offer on the staging screen when the
+            // host expires the room. It needs the same notice as a live driver.
+            if (state->notice && state->notice->reason == net::LobbyReason::load_timeout) {
+                { const std::lock_guard lock(mutex_); view_.peer_name = state->notice->message; }
+                set_failure(diagnostic("EAWR-NET-0306", lan_load_timeout_message(state->notice->message, true)));
+                return;
+            }
             if (state->notice && state->notice->reason == net::LobbyReason::pair_unreachable) {
                 set_failure(net::lobby_diagnostic(state->notice->reason, state->notice->message)); return;
             }

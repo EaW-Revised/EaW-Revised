@@ -75,7 +75,22 @@ std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(const sim::galac
     return notice.source_type;
 }
 
-std::string_view battle_outcome_hud_tag(const bool won, const bool land, const bool corruption_mission) noexcept {
+OutcomeSuperweapon outcome_superweapon(const std::span<const OutcomePlayer> players) noexcept {
+    OutcomeSuperweapon found;
+    for (const auto& player : players) {
+        if (player.local) found.local_killer = player.killer;
+        else if (player.enemy && player.superweapon) { found.enemy_present = true; break; }
+    }
+    return found;
+}
+
+std::string_view battle_outcome_hud_tag(const bool won, const bool land, const bool corruption_mission,
+    const OutcomeSuperweapon superweapon) noexcept {
+    if (superweapon.enemy_present) {
+        if (land) return won ? "SFXEvent_HUD_Won_Land_Battle_Enemy_TSW_Present" : "SFXEvent_HUD_Lost_Land_Battle_Enemy_TSW_Present";
+        if (!won) return "SFXEvent_HUD_Lost_Space_Battle_Enemy_TSW_Present";
+        return superweapon.local_killer ? "SFXEvent_HUD_Won_Space_Battle_Enemy_TSW_Present" : "Space_Forced_Retreat_Due_To_Superweapon";
+    }
     if (corruption_mission) return won ? "SFXEvent_HUD_Won_Tactical_Corruption_Mission" : "SFXEvent_HUD_Lost_Tactical_Corruption_Mission";
     if (land) return won ? "SFXEvent_HUD_Won_Land_Battle" : "SFXEvent_HUD_Lost_Land_Battle";
     return won ? "SFXEvent_HUD_Won_Space_Battle" : "SFXEvent_HUD_Lost_Space_Battle";
@@ -84,6 +99,11 @@ std::string_view battle_outcome_hud_tag(const bool won, const bool land, const b
 std::string galactic_sound_event(const GalacticSound cue, std::span<const Field> faction,
     std::span<const Field> audio) {
     return field(galactic_sound_uses_audio_table(cue) ? audio : faction, galactic_sound_tag(cue));
+}
+
+std::uint32_t galactic_cue_player(const std::optional<sim::galactic::GalacticFeedbackNotice>& feedback,
+    const std::uint32_t local_player) noexcept {
+    return feedback && feedback->acting_player ? feedback->acting_player : local_player;
 }
 
 std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticEvent& event,
@@ -110,6 +130,7 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
         case Kind::planet_destroyed: return std::nullopt; // WGP-193: the source ability supplies its authored target cue.
         case Kind::hero_respawned: return std::nullopt; // WGM-136: the scheduled type supplies its own cue.
         case Kind::advisor_line: return std::nullopt; // WGUI-187-S8: advisor text only; the ability's own cue is separate.
+        case Kind::ability_effect: return std::nullopt; // WGP-50: map effect only.
         }
         return std::nullopt;
     }
@@ -279,6 +300,8 @@ std::optional<GalacticMusicDirector::Cue> GalacticMusicDirector::start(const Mod
     if (!event || event->files.empty()) return std::nullopt;
     // SND-53: even a different requested mode does not restart the same event.
     if (event == current_) return std::nullopt;
+    // WGEP-172 remembers only the immediately interrupted event.
+    interrupted_ = mode == Mode::constructed_super_unit && current_ ? Interrupted{current_, mode_} : Interrupted{};
     mode_ = mode;
     current_ = event;
     auto& next = next_file_[event];
@@ -307,9 +330,16 @@ GalacticMusicDirector::Release GalacticMusicDirector::prompt_closed(const MusicE
 
 std::optional<GalacticMusicDirector::Cue> GalacticMusicDirector::track_ended() {
     if (!current_) return std::nullopt;
-    const auto next = next_file_[current_];
-    if (!current_->loop && next >= current_->files.size()) return std::nullopt;
+    if (!current_->loop && mode_ == Mode::constructed_super_unit) {
+        const auto resume = interrupted_;
+        external_mode(Mode::none);
+        return start(resume.mode, resume.event);
+    }
     auto& cursor = next_file_[current_];
+    if (!current_->loop && cursor >= current_->files.size()) {
+        current_ = nullptr; // Keep mode guards, but a finished event cannot be interrupted.
+        return std::nullopt;
+    }
     return Cue{current_, current_->files[cursor++ % current_->files.size()], mode_};
 }
 } // namespace eawr::presentation::audio

@@ -1,4 +1,5 @@
 #include "eawr/sim/tactical/land_movement.hpp"
+#include "eawr/sim/tactical/land_formation.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/math/trig.hpp"
@@ -159,16 +160,16 @@ void hover_hull_turn() {
     member.profile.secondary_angle = quarter;
     member.profile.secondary_min = member.profile.secondary_max = Fixed::from_ratio(1, 2).value();
     member.profile.secondary_in_place = quarter;
-    auto hover = LandMovement::from_checkpoint(saved).value();
-    expect(control.step(field.occupancy, serial, dt) && hover.step(field.occupancy, serial, dt), "hover turn step");
-    const auto& body = hover.members()[0];
+    auto hover_tank = LandMovement::from_checkpoint(saved).value();
+    expect(control.step(field.occupancy, serial, dt) && hover_tank.step(field.occupancy, serial, dt), "hover turn step");
+    const auto& body = hover_tank.members()[0];
     expect(body.position == control.members()[0].position && body.facing == control.members()[0].facing
         && control.members()[0].hull_facing() == body.facing, "WLPA-102 preserves the primary path");
     expect(body.hull_facing() == sim::math::subtract(quarter, sim::math::multiply(dt, member.profile.secondary_max).value()).value(),
         "WLPA-102 moving hull consumes half the primary turn budget");
-    auto restored = LandMovement::from_checkpoint(hover.checkpoint()).value();
-    expect(hover.step(field.occupancy, serial, dt) && restored.step(field.occupancy, serial, dt)
-        && hover.checkpoint() == restored.checkpoint(), "WLPA-102 restore retains a partially turned hull");
+    auto restored = LandMovement::from_checkpoint(hover_tank.checkpoint()).value();
+    expect(hover_tank.step(field.occupancy, serial, dt) && restored.step(field.occupancy, serial, dt)
+        && hover_tank.checkpoint() == restored.checkpoint(), "WLPA-102 restore retains a partially turned hull");
     squad.generic_team = false;
     squad.collision_class = units::LandCollisionGroup::infantry;
     squad.turning = true;
@@ -611,10 +612,10 @@ void start_clip_clock() {
         squad.has_formation = false;
         squad.generic_team = generic;
         if (generic) squad.collision_class = units::LandCollisionGroup::none;
-        auto& walker = saved.members.front();
-        walker.source.locomotor = "WALK_LOCOMOTOR";
-        walker.profile.walk_transition = walker.profile.start_clock = true;
-        walker.profile.start_clip_ticks = 9;
+        auto& starter = saved.members.front();
+        starter.source.locomotor = "WALK_LOCOMOTOR";
+        starter.profile.walk_transition = starter.profile.start_clock = true;
+        starter.profile.start_clip_ticks = 9;
         auto moving = LandMovement::from_checkpoint(saved).value();
         for (int tick = 1; tick <= 10; ++tick) {
             const auto prior = moving.members().front();
@@ -630,6 +631,392 @@ void start_clip_clock() {
         }
         return moving.checkpoint();
     };
+    {
+        auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+        auto saved = movement(field, 1, 1).checkpoint();
+        auto& squad = saved.squads.front();
+        auto& body = saved.members.front();
+        squad.has_formation = false;
+        squad.speed = body.speed = whole(3);
+        body.source.locomotor = "WALK_LOCOMOTOR";
+        body.state = LandWalkState::moving;
+        body.profile.walk_transition = body.profile.start_clock = true;
+        body.profile.close_enough_angle = Fixed::from_ratio(1, 4).value();
+        body.walker.frames = {30, 30, 0, 0, 0};
+        body.walker.steps = {whole(1), whole(1), {}, {}, {}};
+        body.walker.pivot_rate = whole(1);
+        auto moving = LandMovement::from_checkpoint(saved).value();
+        const auto goal = centre(10, 6);
+        expect(moving.install_path(0, {LandPathStatus::found, {body.position, goal}, distance(body.position, goal)}, 0)
+            && moving.step(field.occupancy, serial, dt), "walker accepts a redirect at low speed");
+        const auto& first = moving.members().front();
+        expect(first.position != body.position && first.facing > Fixed{} && first.facing < Fixed::from_ratio(1, 90).value(),
+            "a partial walking stride spends only its fraction of the full yaw budget");
+        auto corner = body.position;
+        corner.y = Fixed::from_raw(corner.y.raw() + Fixed::scale / 2);
+        squad.speed = body.speed = whole(12);
+        auto routed = LandMovement::from_checkpoint(saved).value();
+        expect(routed.install_path(0, {LandPathStatus::found, {body.position, corner, goal}, whole(200)}, 0),
+            "a close waypoint lies inside the turning circle");
+        for (int tick = 0; tick < 60 && routed.squads().front().next_node == 1; ++tick)
+            expect(static_cast<bool>(routed.step(field.occupancy, serial, dt)), "turn along a constrained route");
+        expect(routed.squads().front().next_node > 1, "a walker cannot orbit an intermediate node");
+        // A straight path stays fixed as the walker swings away from it. Its
+        // correction depends on cross-track error, independent of leg length.
+        LandFormationSettings lane{};
+        lane.speed_authored = true;
+        lane.minimum_side_error = Fixed::from_ratio(1, 10).value();
+        lane.maximum_side_error = whole(30);
+        const auto recover = [&](int end) {
+            auto state = saved;
+            auto& leader = state.squads.front();
+            const auto start = leader.position;
+            leader.order = LandMoveOrder::following;
+            leader.path = {LandPathStatus::found, {start, centre(end, 3)}, whole((end - 2) * 20)};
+            leader.next_node = 1;
+            leader.position.y = state.members.front().position.y = Fixed::from_raw(start.y.raw() - Fixed::scale);
+            auto walk = LandMovement::from_checkpoint(std::move(state)).value();
+            expect(static_cast<bool>(walk.step(field.occupancy, serial, dt, false, {}, {}, {}, nullptr, {}, {}, {}, &lane)),
+                "steady walking turn accepts authored side limits");
+            return walk.members().front().facing;
+        };
+        const auto near_yaw = recover(7);
+        const auto far_yaw = recover(12);
+        expect(near_yaw > Fixed::from_ratio(17, 3600).value() && near_yaw < Fixed::from_ratio(18, 3600).value()
+            && std::abs(near_yaw.raw() - far_yaw.raw()) < Fixed::scale / 100000,
+            "a walker corrects the same side error by 1.72 degrees on both legs");
+        // A new walk almost directly behind a parked walker can land on
+        // either side of the half-turn wrap after rounding the approach.
+        const auto reverse = [&](Fixed offset) {
+            auto state = saved;
+            auto& leader = state.squads.front();
+            auto& foot = state.members.front();
+            leader.speed = foot.speed = {};
+            leader.position = foot.position = centre(10, 3);
+            foot.state = LandWalkState::stopped;
+            foot.profile.close_enough_angle = Fixed::from_ratio(1, 2).value();
+            auto end = centre(2, 3);
+            end.y = Fixed::from_raw(end.y.raw() + offset.raw());
+            leader.path = {LandPathStatus::found, {leader.position, end}, distance(leader.position, end)};
+            auto walk = LandMovement::from_checkpoint(std::move(state)).value();
+            expect(static_cast<bool>(walk.step(field.occupancy, serial, dt, false, {}, {}, {}, nullptr, {}, {}, {}, &lane)),
+                "start a reversal after a planted arrival");
+            return walk.members().front().facing;
+        };
+        expect(reverse(Fixed::from_ratio(-1, 100).value()) > Fixed{}
+            && reverse(Fixed::from_ratio(1, 100).value()) > Fixed{},
+            "near-opposite departures choose the left arc on both sides of the bearing wrap");
+        expect(reverse(whole(-1)) < Fixed{} && reverse(whole(1)) > Fixed{},
+            "a resolved offset behind the walker still chooses the shorter arc");
+
+        // A new order inside braking distance still owes the old path a
+        // footfall. A turn admitted while moving spends yaw during that stop.
+        auto outgoing = saved;
+        auto& old_leg = outgoing.squads.front();
+        auto& stride = outgoing.members.front();
+        old_leg.maximum_speed = stride.profile.maximum_speed = stride.speed;
+        old_leg.path.nodes = {stride.position, at(41, 60)};
+        old_leg.path.length = whole(1);
+        stride.walker.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+        stride.walker.frames = {30, 30, 30, 30, 0};
+        stride.walker.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+        stride.walker.cursor = whole(18);
+        // WLAB-35. The departure clip can already have speed and a
+        // cursor, but only the running cycle owes a stop at a footfall.
+        auto departing = outgoing;
+        auto& starter = departing.members.front();
+        starter.profile.start_clip_ticks = 25;
+        starter.transition_frame = whole(18);
+        starter.state = LandWalkState::starting;
+        auto interrupted = LandMovement::from_checkpoint(departing).value();
+        expect(interrupted.drop_order(0) && interrupted.turn_in_place(0, at(20, 60), whole(90)),
+            "a point behind the starting scout requests a pivot");
+        interrupted = LandMovement::from_checkpoint(interrupted.checkpoint()).value();
+        for (int visit = 1; visit <= 3; ++visit) {
+            expect(static_cast<bool>(interrupted.step(field.occupancy, serial, dt)), "advance interrupted departure");
+            const auto& after = interrupted.members().front();
+            expect(after.position == starter.position && after.speed == Fixed{} && !after.walker.variant
+                && after.transition_frame == Fixed{} && interrupted.squads().front().speed == Fixed{},
+                "the departure ends without braking on the spot");
+        }
+        expect(interrupted.members().front().walker.pivot.clip != 0, "the scout enters its ordinary planted turn");
+        auto boundary = outgoing;
+        boundary.members.front().walker.cursor = whole(20);
+        auto admitted = LandMovement::from_checkpoint(std::move(boundary)).value();
+        expect(admitted.drop_order(0) && admitted.turn_in_place(0, at(20, 60), whole(90)),
+            "a point order is admitted on a footfall");
+        expect(static_cast<bool>(admitted.step(field.occupancy, serial, dt)), "advance past the old footfall");
+        expect(!admitted.members().front().walker.variant && admitted.members().front().speed < stride.speed
+            && admitted.members().front().position.x > stride.position.x,
+            "the admission step slows once without entering the stop clip from the old leg");
+        // WLAB-35. The point replaces the path, including when it is
+        // already ahead. The same stride crosses frame 20 in both cases.
+        for (const auto& point : {at(20, 60), at(140, 60)}) {
+            auto scout = LandMovement::from_checkpoint(outgoing).value();
+            expect(scout.drop_order(0) && scout.turn_in_place(0, point, whole(90)),
+                "a moving walker accepts the point without a new travel leg");
+            Fixed retained;
+            for (int visit = 1; visit <= 5; ++visit) {
+                const auto prior_position = scout.members().front().position;
+                const auto prior_speed = scout.members().front().speed;
+                expect(static_cast<bool>(scout.step(field.occupancy, serial, dt)), "advance a point order");
+                const auto& after = scout.members().front();
+                expect(after.position.x > prior_position.x && after.position == scout.squads().front().position
+                    && after.facing == stride.facing && !after.walker.pivot.clip, "the scout translates before pivoting");
+                if (visit == 1) retained = after.speed;
+                if (visit <= 3) expect(after.speed == retained && retained < stride.speed && !after.walker.variant,
+                    "the stride retains the first reduced speed to the boundary");
+                else expect(after.speed < prior_speed && after.walker.variant == 3 && after.stop_velocity == retained,
+                    "the stop clip owns the retained speed and brakes from it");
+                if (visit == 1 || visit == 4) scout = LandMovement::from_checkpoint(scout.checkpoint()).value();
+            }
+        }
+        // #11841. At Y=60 the recorded position grid is 2^-18. During
+        // straight braking the last two grid steps survive the speed cut.
+        auto coast = outgoing;
+        auto& lead = coast.squads.front();
+        auto& coasting = coast.members.front();
+        lead.path = {LandPathStatus::found, {lead.position, at(20, 60)}, whole(20)};
+        lead.next_node = 1;
+        lead.order = LandMoveOrder::following;
+        lead.speed = coasting.speed = whole(12);
+        coasting.profile.deceleration = whole(12);
+        coasting.walker.variant = 1;
+        coasting.walker.cursor = whole(2);
+        coasting.walker.prior_step = {Fixed::from_ratio(2, 5).value(), Fixed::from_raw(-128)};
+        auto braking = LandMovement::from_checkpoint(coast).value();
+        for (int visit = 0; visit < 3; ++visit) {
+            const auto prior = braking.members().front().position;
+            expect(static_cast<bool>(braking.step(field.occupancy, serial, dt, false, {}, {}, {}, nullptr, {}, {}, {}, &lane)),
+                "brake along the previous quantized step");
+            const auto& after = braking.members().front();
+            expect(after.position.x > prior.x && after.position.y.raw() == prior.y.raw() - 128
+                && after.walker.prior_step.y.raw() == -128, "the shallow lateral movement survives braking and restore");
+            braking = LandMovement::from_checkpoint(braking.checkpoint()).value();
+        }
+        auto late = LandMovement::from_checkpoint(outgoing).value();
+        const auto turn_goal = centre(5, 6);
+        expect(late.drop_order(0) && late.install_path(0,
+            {LandPathStatus::found, {stride.position, turn_goal}, distance(stride.position, turn_goal)}, 0),
+            "replace a direct leg within its braking distance");
+        for (int tick = 1; tick <= 3; ++tick) {
+            expect(static_cast<bool>(late.step(field.occupancy, serial, dt, false, {}, {}, {}, nullptr, {}, {}, {}, &lane)),
+                "advance the outgoing foot across the redirect");
+            const auto& foot = late.members().front();
+            expect(foot.walker.variant == (tick == 3 ? 3 : 0), "the third stop waits for its stride boundary");
+            if (tick == 1) expect(foot.facing == stride.facing && foot.position.x > stride.position.x,
+                "the replacement sample travels along the old heading");
+            if (tick == 1) expect(late.squads().front().path.nodes.front() == foot.position,
+                "measure the replacement line after the outgoing travel sample");
+            if (tick == 3) expect(foot.speed < stride.speed && foot.facing > Fixed{} && foot.walker.cursor == whole(1),
+                "the third stop starts with yaw and translation");
+            if (tick == 2) late = LandMovement::from_checkpoint(late.checkpoint()).value();
+        }
+
+        // #12441. A contact holds the container for one visit while the walker keeps its
+        // speed in a stop clip. No order was replaced, so the walk resumes on the next visit.
+        auto held = outgoing;
+        held.squads.front().path = {LandPathStatus::found, {at(30, 60), centre(12, 3)}, whole(210)};
+        held.squads.front().next_node = 1;
+        held.squads.front().order = LandMoveOrder::following;
+        held.squads.front().speed = {};
+        held.members.front().state = LandWalkState::stopping;
+        held.members.front().walker.variant = 1;
+        held.members.front().walker.cursor = whole(2);
+        auto released = LandMovement::from_checkpoint(held).value();
+        expect(static_cast<bool>(released.step(field.occupancy, serial, dt, false, {}, {}, {}, nullptr, {}, {}, {}, &lane)),
+            "release a walker from a contact hold");
+        expect(released.members().front().state == LandWalkState::moving && !released.members().front().walker.variant
+            && released.members().front().speed >= stride.speed, "a contact hold does not run out a redirect stop");
+
+        // #12441. At a corner the container follows the path at once. The walker's
+        // step stays on its hull until the hull has turned to the new segment.
+        auto cornering = outgoing;
+        auto& tracker = cornering.squads.front();
+        auto& hull = cornering.members.front();
+        // This leg's first container step rounds longer than the walker's own, so the walker cannot simply arrive on it.
+        const auto diagonal = at(100, 120);
+        tracker.path = {LandPathStatus::found, {hull.position, diagonal, centre(12, 6)}, whole(300)};
+        tracker.next_node = 1;
+        tracker.order = LandMoveOrder::following;
+        tracker.maximum_speed = hull.profile.maximum_speed = whole(12);
+        tracker.speed = hull.speed = whole(1);
+        auto bend = LandMovement::from_checkpoint(cornering).value();
+        expect(static_cast<bool>(bend.step(field.occupancy, serial, dt)), "walk into a bend");
+        const auto& body_at = bend.members().front();
+        const sim::math::Vec2 stepped{Fixed::from_raw(body_at.position.x.raw() - hull.position.x.raw()),
+            Fixed::from_raw(body_at.position.y.raw() - hull.position.y.raw())};
+        const auto travel_heading = sim::math::atan2_turn(stepped.y, stepped.x);
+        const auto path_heading = sim::math::atan2_turn(whole(60), whole(60));
+        expect(travel_heading && path_heading && stepped != sim::math::Vec2{}
+            && body_at.facing < Fixed::from_raw(path_heading.value().raw() / 2)
+            && std::abs(travel_heading.value().raw() - body_at.facing.raw()) < Fixed::scale / 360,
+            "a walker in a bend steps along its hull, not sideways along the path");
+
+        // A stop already inside the side tolerance must not twist towards
+        // the nearby point or snap sideways while passing it.
+        squad.speed = squad.maximum_speed = body.speed = whole(30);
+        squad.path = {LandPathStatus::found, {centre(2, 3), centre(10, 3)}, whole(160)};
+        body.position = squad.position = at(194, 60);
+        body.position.y = squad.position.y = Fixed::from_raw(60 * Fixed::scale - Fixed::scale / 2);
+        body.walker.frames = {30, 30, 30, 30, 0};
+        body.walker.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+        body.walker.cursor = whole(20);
+        auto stop = LandMovement::from_checkpoint(saved).value();
+        for (int tick = 0; tick < 32; ++tick) {
+            expect(static_cast<bool>(stop.step(field.occupancy, serial, dt)), "brake beside the order point");
+            const auto& foot = stop.members().front();
+            if (!tick) expect(foot.walker.variant == 3, "the third region owns the first braking step");
+            expect(foot.facing == body.facing && foot.position.y == body.position.y,
+                "braking and passing the target keep the entry heading");
+        }
+        expect(stop.members().front().speed == Fixed{}, "the offset stop comes to rest");
+
+        // A 42-frame departure at 2.704 frames per tick ends after 16
+        // samples. The next cycle starts at frame 2, reaching region three
+        // after 197 more samples (AT-AA at 275).
+        body.position = squad.position = centre(2, 3);
+        body.walker.frames = {42, 42, 42, 42, 0};
+        body.walker.steps.fill(Fixed::from_ratio(2704, 1000).value());
+        body.walker.steps.back() = {};
+        body.walker.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+        body.walker.cursor = Fixed::from_ratio(1264, 1000).value();
+        body.state = LandWalkState::starting;
+        body.profile.start_clip_ticks = 16;
+        body.transition_frame = whole(16);
+        auto cycle = LandMovement::from_checkpoint(saved).value();
+        expect(cycle.step(field.occupancy, serial, dt) && cycle.members().front().walker.cursor == whole(2),
+            "a fractional departure hands the correct whole frame to MOVE");
+    }
+    const auto pivot = [](const sim::PartitionExecutor& executor, bool resume, bool left) {
+        auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+        auto saved = movement(field, 1, 1).checkpoint();
+        auto& squad = saved.squads.front();
+        squad.has_formation = false;
+        squad.order = LandMoveOrder::idle;
+        auto& body = saved.members.front();
+        body.source.locomotor = "WALK_LOCOMOTOR";
+        body.profile.walk_transition = body.profile.start_clock = true;
+        body.profile.start_clip_ticks = 9;
+        body.profile.close_enough_angle = {};
+        body.walker.frames = {30, 30, 0, 0, 0};
+        body.walker.steps = {whole(1), whole(1), {}, {}, {}};
+        body.walker.pivot_rate = Fixed::from_ratio(1, 2).value();
+        body.walker.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+        auto moving = LandMovement::from_checkpoint(saved).value();
+        const LandPath path{LandPathStatus::found, {centre(2, 3), centre(2, left ? 7 : 1)}, whole(80)};
+        auto aim = LandMovement::from_checkpoint(saved).value();
+        expect(aim.turn_towards(0, path.nodes.back(), 0), "turn to an ordered target without a travel leg");
+        for (int tick = 0; tick < 100 && aim.squads().front().turning; ++tick) {
+            expect(static_cast<bool>(aim.step(field.occupancy, executor, dt)), "turn the planted body");
+            expect(aim.squads().front().position == squad.position && aim.members().front().position == body.position,
+                "a chase heading marker never becomes a travel sample");
+            if (resume && tick == 6) aim = LandMovement::from_checkpoint(aim.checkpoint()).value();
+        }
+        expect(!aim.squads().front().turning && aim.members().front().state == LandWalkState::stopped
+            && aim.members().front().speed == Fixed{} && !aim.members().front().walker.pivot.clip,
+            "the last turn pose leaves a stopped walker for the next chase decision");
+        expect(moving.install_path(0, path, 0), "turn clock path accepted");
+        expect(moving.step(field.occupancy, executor, dt) && !moving.members().front().walker.pivot.clip
+            && moving.members().front().position == body.position, "standing order precedes the first opening sample");
+        for (int tick = 1; tick <= 25; ++tick) {
+            const auto prior = moving.members().front().facing;
+            expect(static_cast<bool>(moving.step(field.occupancy, executor, dt)), "timed pivot step");
+            const auto& member = moving.members().front();
+            const auto& step = member.walker.pivot;
+            if (tick <= 23) {
+                const auto clip = (left ? 0 : 5) + (tick <= 3 ? 1 : tick <= 19 ? 2 : 5);
+                expect(step.clip == clip && member.position == body.position && member.transition_frame == Fixed{},
+                    "opening, full turn and exit own the stationary interval");
+                if (tick <= 3 || tick > 19) expect(member.facing == prior, "opening and exit hold body facing");
+                if (tick > 3 && tick < 18) expect(left ? member.facing > prior : member.facing < prior,
+                    "the full step consumes its signed stopped turn budget");
+            } else expect(!step.clip && member.state == LandWalkState::starting, "turn exit hands off to the start clock");
+            if (tick == 24) expect(member.position != body.position && member.transition_frame == whole(1),
+                "the exit hands off directly to the first translating sample");
+            if (resume && step.clip && step.clip <= body.walker.pivot_ticks.size() && (tick == 2 || tick == 9 || tick == 21)) {
+                auto invalid = moving.checkpoint();
+                invalid.members.front().walker.pivot.elapsed = body.walker.pivot_ticks[step.clip - 1U];
+                expect(!LandMovement::from_checkpoint(invalid), "out-of-range turn progress rejected");
+                moving = LandMovement::from_checkpoint(moving.checkpoint()).value();
+            }
+        }
+        auto redirected = LandMovement::from_checkpoint(saved).value();
+        expect(redirected.install_path(0, path, 0), "turn before replacing the order");
+        expect(static_cast<bool>(redirected.step(field.occupancy, executor, dt)), "admit the initial turn");
+        for (int tick = 1; tick <= 27; ++tick) {
+            if (tick == 3) {
+                const LandPath reverse{LandPathStatus::found, {centre(2, 3), centre(2, left ? 1 : 7)}, whole(80)};
+                expect(redirected.install_path(0, reverse, 0), "redirect in the opening");
+            }
+            expect(static_cast<bool>(redirected.step(field.occupancy, executor, dt)), "redirected pivot step");
+            const auto& member = redirected.members().front();
+            if (tick <= 11) {
+                const auto clip = tick <= 4 ? (left ? 1 : 6) : tick <= 8 ? (left ? 5 : 10) : (left ? 6 : 1);
+                expect(member.walker.pivot.clip == clip && member.facing == body.facing && member.position == body.position,
+                    "an interrupted opening exits on the planted side before the opposite opening");
+            }
+            if (tick == 12) expect(left ? member.facing < body.facing : member.facing > body.facing,
+                "only the newly planted step turns toward the replacement");
+        }
+        auto committed = LandMovement::from_checkpoint(saved).value();
+        expect(committed.install_path(0, path, 0), "turn before a same-side redirect");
+        expect(static_cast<bool>(committed.step(field.occupancy, executor, dt)), "admit the same-side turn");
+        for (int tick = 1; tick <= 24; ++tick) {
+            if (tick == 6) {
+                const LandPath behind{LandPathStatus::found, {centre(2, 3), centre(1, left ? 4 : 2)}, whole(40)};
+                expect(committed.drop_order(0) && committed.install_path(0, behind, 0), "replace during full step");
+                if (resume) committed = LandMovement::from_checkpoint(committed.checkpoint()).value();
+            }
+            const auto prior = committed.members().front().facing;
+            expect(static_cast<bool>(committed.step(field.occupancy, executor, dt)), "finish the committed step");
+            if (tick >= 20) expect(committed.members().front().facing == prior, "interrupted exit holds the last step pose");
+            if (tick == 24 && resume) committed = LandMovement::from_checkpoint(committed.checkpoint()).value();
+            if (tick >= 6) expect(committed.members().front().walker.pivot.clip ==
+                (tick < 20 ? (left ? 2 : 7) : (left ? 5 : 10)), "exit the old step before reopening on the same side");
+        }
+        // The session drops the old order before installing a lone walker's replacement.
+        squad.speed = body.speed = whole(12);
+        body.state = LandWalkState::moving;
+        auto rolling = LandMovement::from_checkpoint(saved).value();
+        expect(rolling.drop_order(0) && rolling.install_path(0, path, 0), "replace a moving order");
+        bool planted = false;
+        for (int tick = 1; tick <= 40; ++tick) {
+            expect(static_cast<bool>(rolling.step(field.occupancy, executor, dt)), "braking before pivot");
+            const auto& member = rolling.members().front();
+            expect(!rolling.squads().front().turning || member.walker.pivot.clip,
+                "the first stationary tick already owns a signed opening");
+            if (tick == 1) expect(member.position.x > body.position.x && member.walker.variant,
+                "braking step travels on the outgoing heading");
+            expect(member.facing == body.facing, "no pivot yaw during the braking step or opening");
+            if (member.walker.pivot.clip) {
+                expect(!member.walker.variant && member.speed == Fixed{}, "pivot begins after planting");
+                planted = true;
+                break;
+            }
+            if (resume && tick == 4) rolling = LandMovement::from_checkpoint(rolling.checkpoint()).value();
+        }
+        expect(planted, "a braking stride cannot consume the replacement destination");
+        // A redirect late in the last region must finish MOVE, then enter
+        // the first end clip with the new stride's phase, not the old offset.
+        squad.maximum_speed = body.profile.maximum_speed = body.speed;
+        body.walker.frames = {32, 32, 32, 32, 32};
+        body.walker.steps.fill(whole(1));
+        body.walker.cursor = whole(30);
+        auto late = LandMovement::from_checkpoint(saved).value();
+        expect(late.drop_order(0) && late.install_path(0, path, 0), "replace late in the fourth region");
+        for (int tick = 1; tick <= 4; ++tick) {
+            const auto prior = late.members().front().position;
+            expect(static_cast<bool>(late.step(field.occupancy, executor, dt)), "sample the stride boundary");
+            const auto& member = late.members().front();
+            expect(member.position.x > prior.x && member.facing == body.facing, "travel through braking without yaw");
+            expect(member.walker.variant == (tick < 3 ? 0 : 1) && member.walker.cursor == whole((30 + tick) % 32),
+                "wrap the stride before selecting the stop and advance its first frame");
+            if (resume && tick == 2) late = LandMovement::from_checkpoint(late.checkpoint()).value();
+        }
+        return moving.checkpoint();
+    };
+    const auto left_pivot = pivot(serial, false, true), right_pivot = pivot(serial, false, false);
     const auto stride = [](const sim::PartitionExecutor& executor, bool resume) {
         auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
         auto saved = movement(field, 1, 1).checkpoint();
@@ -798,6 +1185,20 @@ void start_clip_clock() {
         auto moving = LandMovement::from_checkpoint(saved).value();
         expect(static_cast<bool>(moving.step(field.occupancy, serial, dt)) && moving.members().front().facing == body.facing,
             "a sub-progress correction at the last node cannot jerk the planted walker sideways");
+        squad.order = LandMoveOrder::reached;
+        body.state = LandWalkState::stopped;
+        body.walker.variant = 0;
+        body.walker.pivot_rate = whole(1);
+        body.profile.start_clock = true;
+        body.profile.start_clip_ticks = 9;
+        auto settled = LandMovement::from_checkpoint(saved).value();
+        for (int tick = 0; tick < 60; ++tick) {
+            expect(static_cast<bool>(settled.step(field.occupancy, serial, dt)), "step after a planted arrival");
+            const auto& walker = settled.members().front();
+            expect(walker.state == LandWalkState::stopped && walker.position == body.position
+                && walker.facing == body.facing && walker.transition_frame == Fixed{},
+                "a rounding-sized slot error after arrival must not restart the walker");
+        }
     }
     {
         auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
@@ -846,6 +1247,8 @@ void start_clip_clock() {
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         platform::ThreadWorkerAdapter threads(workers);
         expect(redirect(threads, true) == redirected, "redirect through braking survives restore on every worker count");
+        expect(pivot(threads, true, true) == left_pivot && pivot(threads, true, false) == right_pivot,
+            "both pivot directions resume through all phases on every worker count");
         expect(coast(threads, true) == stopped, "post-node braking resumes identically on every worker count");
         expect(stride(threads, true) == planted, "a mid-stop restore keeps the same halt on every worker count");
         expect(ramp(threads, true, false) == single && ramp(threads, true, true) == team,

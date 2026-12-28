@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::sim {
@@ -53,7 +54,11 @@ public:
     using Derivation = std::function<std::string(const std::string& base_hex)>;
 
     virtual ~StateHasher() = default;
-    [[nodiscard]] virtual StateHash hash(std::vector<std::uint8_t> canonical_bytes) = 0;
+    // Shared, so a caller that still needs the tick's encoding keeps it without a copy; never null.
+    [[nodiscard]] virtual StateHash hash(std::shared_ptr<const std::vector<std::uint8_t>> canonical_bytes) = 0;
+    [[nodiscard]] StateHash hash(std::vector<std::uint8_t> canonical_bytes) {
+        return hash(std::make_shared<const std::vector<std::uint8_t>>(std::move(canonical_bytes)));
+    }
     // A hash computed from an earlier one this hasher returned, after it and off the stepping
     // thread as well: the scripted tick's hash, which combines the world's with the scripts'.
     [[nodiscard]] virtual StateHash derive(StateHash base, Derivation derivation) = 0;

@@ -256,6 +256,9 @@ public:
     void begin_native_reconstruction() noexcept;
     [[nodiscard]] core::Result<void> finish_native_reconstruction(const sim::PartitionExecutor&);
 
+    // Waits for an AI window body still on its lane thread, as a save does first, so that destroying the session afterwards
+    // runs no script. A no-op without scripts.
+    void settle_scripts() noexcept;
     [[nodiscard]] core::Result<GalacticAiSave> save_galactic_ai() const;
     // Read only at an inactive owner boundary; does not capture or service AI.
     [[nodiscard]] bool native_ai_installed() const noexcept;
@@ -274,6 +277,11 @@ public:
         const ConflictRecord&, const sim::galactic::GalacticSnapshot&, sim::EntityId)>;
     // Space assembly seams for synthetic owners; a complete layer install seals these setters.
     void set_entry_resolver(EntryResolver resolver);
+    // AB-45: players whose "abilities default to autofire" preference is off. Written into the setup of every battle
+    // entered from now on, which the battle's save and replay keep; a recorded battle keeps its own setup.
+    // Multiplayer peers must hold the same list (the agreed roster supplies it).
+    void set_manual_ability_players(std::vector<sim::galactic::PlayerId> players);
+    [[nodiscard]] const std::vector<sim::galactic::PlayerId>& manual_ability_players() const noexcept;
     using ScriptFactory = std::function<core::Result<script::authoritative::ScriptScheduler>(const ConflictRecord&)>;
     // Resolvers rebuild pinned content/scripts without embedding content tables in replay state.
     [[nodiscard]] static core::Result<GameSession> from_recording(const GameRecording& recording,
@@ -299,6 +307,13 @@ public:
         const std::optional<script::authoritative::GalacticScriptSave>& saved = {},
         std::optional<script::authoritative::ScriptScheduler> objects = {});
     [[nodiscard]] script::authoritative::ScriptedGalacticSession* galactic_scripts() noexcept;
+    // WGP-178: what the campaign's resident scoring script answers to its results function for `player`, outside a battle, one
+    // value per control in the given order (ScriptScheduler::ask: an empty value is a call that failed). It answers from its own
+    // tables, the campaign's GlobalValues and the live galaxy, after the events it has not heard yet and the recorded quits.
+    // The campaign is unchanged by it. Nothing when the campaign has no scoring script or the script has ended before; one that ends
+    // while it is asked says so in ScriptAnswers::outcome.
+    [[nodiscard]] core::Result<std::optional<script::authoritative::ScriptAnswers>> ask_scoring_script(
+        sim::galactic::PlayerId player, std::span<const std::string_view> controls) const;
     // The Lua side of the plot engine (WST-53/55): the plot engine's per-event callbacks are forwarded to the
     // sub-plot scripts of the installed story scheduler. Absent: the callbacks are dropped, as before.
     void bind_story_scripts(std::shared_ptr<const GalacticStoryScripts>) noexcept;
@@ -322,6 +337,9 @@ public:
     [[nodiscard]] core::Result<GameTick> step(const sim::PartitionExecutor& executor);
     // The child owns one nested galactic pause level; only levels above that pause the child itself.
     [[nodiscard]] bool child_paused() const noexcept;
+    // An order for the running battle's clock (pause, resume, battle speed) from a seat that is bound to the battle without a
+    // player. The step refuses it by name; the network's shared clock limits ask the same question first (#9223).
+    [[nodiscard]] bool outside_battle_clock(const sim::galactic::GameCommand& command) const noexcept;
     // Ordered conflict-service seam: stage an already selected entry for the next galaxy commit.
     // This is not a player-input path. The caller supplies immutable content matching its identity.
     [[nodiscard]] core::Result<void> stage_battle(ConflictRecord record, const sim::tactical::TacticalContent& content,
@@ -353,10 +371,12 @@ public:
     // Fresh and restored owners bind providers; callbacks receive the current world and tick executor.
     void set_live_hero_returns(LiveHeroReturns services);
     // TL-20: makes a story battle reinforcement's galactic object of the type for the player at the planet and answers its
-    // identity (0 when the galaxy has no object for the type). Not journaled, like a due hero's placement: a replay that
-    // steps the battle makes it again, and a battle restored without its steps makes its saved rows again. Bound with the
-    // stock hero returns; without one a reinforcement has no galactic object.
-    using StorySpawner = std::function<core::Result<sim::EntityId>(sim::galactic::GalacticSession&, sim::galactic::PlayerId,
+    // identity (0 when it made no object, then with the reason). An answer without an object says the galaxy did not change;
+    // every failure is a session error, whatever the spawner did before it. Not journaled, like a due hero's placement: a
+    // replay that steps the battle makes it again, and a battle restored without its steps makes its saved rows that have an
+    // object again. Bound with the stock hero returns; without one a reinforcement has no galactic object.
+    struct StorySpawn { sim::EntityId object{}; std::string refusal; };
+    using StorySpawner = std::function<core::Result<StorySpawn>(sim::galactic::GalacticSession&, sim::galactic::PlayerId,
         sim::galactic::PlanetId, sim::galactic::TypeId, const sim::PartitionExecutor&)>;
     void set_story_spawner(StorySpawner);
     // #683: the plot rewards the engine queued (WST-40/41/64) are applied once per galaxy step after the hosted work
@@ -448,7 +468,12 @@ public:
     // one line each, as diagnostics of the first step.
     [[nodiscard]] core::Result<void> install_story(sim::galactic::story::Config, std::vector<sim::galactic::story::PlotRecord>,
         std::vector<sim::galactic::story::SubPlotDef>, std::vector<std::string> notes = {});
+    // WST-31/33: what the campaign's start tells the installed plots before their first service (starting_creation_notices).
+    void set_story_start(std::vector<sim::galactic::GalacticSession::StoryCreationNotice>);
     [[nodiscard]] const sim::galactic::story::Engine* story_engine() const noexcept;
+    // WST-42: whether a plot has the fog of war switched off for the campaign's next space battle. The running story battle's
+    // plot decides once it ran ENABLE_FOW; what that battle itself draws is its own world's story_world().fog_off.
+    [[nodiscard]] bool fog_switched_off() const noexcept;
     // WST-121: the running story battle's own speech queue (the presentation plays it and reports each line with
     // StoryBattleSpeechDone); null without a story battle.
     [[nodiscard]] const sim::galactic::story::SpeechQueue* battle_story_speech() const noexcept;

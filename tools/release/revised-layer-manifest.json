@@ -226,8 +226,8 @@
       "sha256": "8b48b40d93f22e387a8214d729a0198f22137088914f188807a0851c78e75859"
     },
     "Data/XML/RevisedIncomeBreakdown.xml": {
-      "size": 1485,
-      "sha256": "3d97d5a2a850d7f7c82ba7cb4068a34081c4df7d797cd8a90d4942bf825d8f33"
+      "size": 1508,
+      "sha256": "dba5ab63ad82eac3fc19ed00471f526e181938452f085cdc90898a2f09282856"
     },
     "Data/XML/RevisedLightScale.xml": {
       "size": 164,
@@ -238,8 +238,8 @@
       "sha256": "624a53bf6bd8e39d806da11aee852ac8f604e865c406e8a0670c4ca1461d5d13"
     },
     "Data/XML/RevisedMpRoster.xml": {
-      "size": 2419,
-      "sha256": "8f0cc1adb0fa1dcf622a8ffd429a237b594477484892aad1f3dea8dd67014fff"
+      "size": 2563,
+      "sha256": "cdc542b60686af88805de28f0da084a57aa1bb01625901fc414d40cf8bdd3d8d"
     },
     "revised.ico": {
       "size": 24135,

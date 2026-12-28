@@ -113,7 +113,7 @@ core::Result<void> session_detail::Tick::nebulas() {
                 if (!state.active) continue;
                 // WHZ-26/WAB-65: the team adapter owns pending-shot accounting and recharge.
                 if (ability.kind != AbilityKind::ion_cannon_shot && ability.kind != AbilityKind::lucky_shot) {
-                    const auto changed = deactivate_ability(ability, state, tick);
+                    const auto changed = deactivate_ability(ability, state, tick, AbilityEndCause::nebula);
                     unit.abilities->replan_due = unit.abilities->replan_due || changed.speed;
                 }
             } else {
@@ -306,6 +306,9 @@ core::Result<void> session_detail::Tick::prepare_capture_jobs(std::vector<Captur
                 || (found->durability && found->durability->hull.raw() <= 0)) continue;
             // SCP-01: a point under Disable_Capture runs no capture service.
             if (found->script_view && found->script_view->capture_disable_count != 0) continue;
+            // WHZ-40: a single-player campaign battle opens capture after its countdown, except for a neutral point.
+            if (tick < impl_->economy.pads.capture_countdown_frames
+                && found->state.owner != impl_->economy.pads.neutral) continue;
             const auto* profile = impl_->economy.pads.point(found->state.type_id);
             if (profile != nullptr) capture_jobs.push_back({id, static_cast<std::size_t>(found - inputs.begin()),
                 profile, state, found->state.owner, found->state.owner, 0});
@@ -416,6 +419,7 @@ core::Result<void> session_detail::Tick::commit_environmental_hits(std::vector<L
         const auto hull = unit.durability->hull;
         const auto shields = unit.durability->shields;
         hit.take_damage_multiplier = unit.take_damage_mode;
+        hit.ability_armor = unit.ability_armor;
         hit.target_script_invulnerable = unit.script_invulnerable;
         hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
         hit.defense = math::Fixed::from_raw(unit.upgrade_bonuses[4].raw()
@@ -616,6 +620,7 @@ void session_detail::Tick::service_asteroid_contact(LiveUnit& unit, std::size_t&
             const auto arrival_defense = unit.arrival_vulnerable_until ? impl_->economy.vulnerability : math::Fixed{};
             hit.defense = math::Fixed::from_raw(unit.upgrade_bonuses[4].raw() + arrival_defense.raw());
             hit.take_damage_multiplier = predicted->take_damage_mode;
+            hit.ability_armor = predicted->ability_armor;
             hit.target_script_invulnerable = predicted->script_invulnerable;
             hit.target_cannot_be_killed = predicted->script_view && predicted->script_view->cannot_be_killed;
             asteroid_scratch.deliveries[index].push_back(hit);
@@ -654,7 +659,8 @@ void session_detail::Tick::service_systems_partition(const std::size_t& partitio
                 const auto target = std::lower_bound(inputs.begin(), inputs.end(), active.target,
                     [](const LiveUnit& candidate, const EntityId id) { return candidate.state.entity_id < id; });
                 if (!active.active || target == inputs.end() || target->state.entity_id != active.target) {
-                    static_cast<void>(deactivate_ability(profile.abilities[*slot], active, tick));
+                    static_cast<void>(deactivate_ability(profile.abilities[*slot], active, tick,
+                        AbilityEndCause::target_lost));
                     if (unit.combat && unit.combat->attack_target == active.target) {
                         unit.combat->attack_target = invalid_entity_id;
                         unit.combat->direct = false;

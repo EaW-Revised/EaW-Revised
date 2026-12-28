@@ -18,13 +18,13 @@ add_executable(net_lan_directory_tests lan_directory_tests.cpp)
 target_link_libraries(net_lan_directory_tests PRIVATE eawr::net)
 eawr_target_project_warnings(net_lan_directory_tests)
 add_test(NAME net_lan_directory_contracts COMMAND net_lan_directory_tests)
-add_executable(net_desync_monitor_tests desync_monitor_tests.cpp)
+add_executable(net_desync_monitor_tests desync_monitor_tests.cpp ../../src/platform/net/desync_bundle_sink.cpp)
 target_link_libraries(net_desync_monitor_tests PRIVATE eawr::net eawr::platform eawr::script_authoritative)
 eawr_target_project_warnings(net_desync_monitor_tests)
 add_test(NAME net_desync_monitor_contracts COMMAND net_desync_monitor_tests
     "${PROJECT_SOURCE_DIR}/tests/replay/fixtures/tactical-v2.eawr-replay"
     "${PROJECT_BINARY_DIR}/desync-artifacts")
-add_executable(net_desync_session_tests desync_session_tests.cpp)
+add_executable(net_desync_session_tests desync_session_tests.cpp ../../src/platform/net/desync_bundle_sink.cpp)
 target_link_libraries(net_desync_session_tests PRIVATE eawr::net eawr::platform)
 eawr_target_project_warnings(net_desync_session_tests)
 add_test(NAME net_desync_session_contracts COMMAND net_desync_session_tests
@@ -63,21 +63,32 @@ set_tests_properties(net_gns_checkpoint_timing net_gns_checkpoint_slow_frame PRO
     SKIP_RETURN_CODE 77 TIMEOUT 90 LABELS optional-gns)
 add_test(NAME net_checkpoint_worker_contracts COMMAND net_galactic_setup_tests --checkpoint-worker)
 set_tests_properties(net_checkpoint_worker_contracts PROPERTIES TIMEOUT 180)
+# #11982: a checkpoint into a running match: a free link is used although both games are busy, and game packets on the same uplink wait
+# at most 40 ms.
+add_test(NAME net_galactic_match_transfer_contracts COMMAND net_galactic_setup_tests --match-transfer)
+set_tests_properties(net_galactic_match_transfer_contracts PROPERTIES TIMEOUT 180)
 add_test(NAME net_gns_checkpoint_threaded COMMAND net_galactic_setup_tests --gns-checkpoint-threaded)
 set_tests_properties(net_gns_checkpoint_threaded PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 LABELS optional-gns)
 # GCMP-07 (#4363): the lobby GC mode (gc2 options codec and versioning, campaign list, staging refusals, two-peer and nine-seat
 # rooms through the real lobby core and the galactic offer; the skirmish options bytes pinned).
-add_executable(net_galactic_lobby_tests galactic_lobby_tests.cpp)
+add_executable(net_galactic_lobby_tests galactic_lobby_tests.cpp galactic_launch_options_header.cpp)
 target_include_directories(net_galactic_lobby_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src/galactic")
 target_link_libraries(net_galactic_lobby_tests PRIVATE eawr::net eawr::platform eawr::campaign eawr::platform_net eawr::skirmish eawr::mods)
 eawr_target_project_warnings(net_galactic_lobby_tests)
 add_test(NAME net_galactic_lobby_contracts COMMAND net_galactic_lobby_tests)
+add_test(NAME net_galactic_lobby_save_matrix COMMAND net_galactic_lobby_tests --save-matrix) # #8913
+set_tests_properties(net_galactic_lobby_save_matrix PROPERTIES TIMEOUT 900)
 # #6503: the nine-seat launch waits on events, not a wall-clock budget; a real hang ends here.
 set_tests_properties(net_galactic_lobby_contracts PROPERTIES TIMEOUT 900)
+# legacy #7472: an online lobby's session, handed to the live match, stays adaptive and applies an agreed delay change.
+add_test(NAME net_galactic_lobby_online_handover COMMAND net_galactic_lobby_tests --online-handover)
 add_test(NAME net_galactic_lobby_stock_ai COMMAND net_galactic_lobby_tests --stock-ai)
 # The combined contract measured 776 s on the MSVC pool; allow twice that upper bound.
 set_tests_properties(net_galactic_lobby_stock_ai PROPERTIES
     LABELS "long;batch-only" TIMEOUT 1560 SKIP_REGULAR_EXPRESSION "SKIPPED:")
+# WGS-P10: a player joins a loaded stock campaign on a faction the AI played, through the real lobby backend.
+eawr_add_game_data_test(NAME net_galactic_lobby_stock_loaded_join COMMAND net_galactic_lobby_tests --stock-loaded-join)
+set_tests_properties(net_galactic_lobby_stock_loaded_join PROPERTIES LABELS "game-data" TIMEOUT 900 SKIP_RETURN_CODE 77)
 # An online versus room whose AI seats are all ambient factions (no authored AI_Player_Control pair) starts without a
 # native AI instead of refusing; co-op keeps its AI (GCMP-AI-03). Real lobby, RaW and BFC; skips (77) without the mod.
 foreach(mod raw:1129810972 bfc:2712013423)
@@ -99,12 +110,13 @@ foreach(mod remake:remake raw:1129810972)
     set_tests_properties(net_galactic_lobby_untagged_story_${name} PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 SKIP_RETURN_CODE 77)
 endforeach()
 # Timing probe (not a contract): restores a real saved campaign like the host's Apply and prints the time per phase.
+# Each game has its own save variable (#9886): EAWR_RESTORE_SAVE_<workshop id> or EAWR_RESTORE_SAVE_VANILLA; unset, the test skips (77).
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing COMMAND net_galactic_lobby_tests --restore-timing 3229239424 2)
 set_tests_properties(net_galactic_lobby_restore_timing PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 SKIP_RETURN_CODE 77)
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing_4 COMMAND net_galactic_lobby_tests --restore-timing 3229239424 4)
 set_tests_properties(net_galactic_lobby_restore_timing_4 PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 SKIP_RETURN_CODE 77)
 # #9637: a saved online campaign in which a player left during play, resumed with that player back and others absent: every peer restores,
-# the lobby refuses what the scene would refuse, and peers at 1/2/4/8 workers agree. Skips (77) without EAWR_RESTORE_TIMING_SAVE.
+# the lobby refuses what the scene would refuse, and peers at 1/2/4/8 workers agree. Skips (77) without EAWR_RESTORE_SAVE_3848022526.
 eawr_add_game_data_test(NAME net_galactic_lobby_resume_left_player COMMAND net_galactic_lobby_tests --resume-left-player 3848022526 1,2,4,8)
 set_tests_properties(net_galactic_lobby_resume_left_player PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 SKIP_RETURN_CODE 77)
 # #8912: the v0.3.9-built 3-human vanilla fixture restores on this build, host first and by the early offer; skips when the file is not on the host.
@@ -122,6 +134,8 @@ add_test(NAME net_viewer_lan_contracts COMMAND net_viewer_lan_tests)
 # Wall-clock budgets (a three-peer deadline step) the hosted Apple runner misses: out of the hosted macOS job, see docs/macos-testing.md.
 set_property(TEST net_viewer_lan_contracts APPEND PROPERTY LABELS hosted-wall-clock)
 add_test(NAME net_pending_input_contracts COMMAND net_viewer_lan_tests --pending-inputs)
+add_test(NAME net_gns_send_rate_forwarding COMMAND net_viewer_lan_tests --send-rate-forwarding)
+set_tests_properties(net_gns_send_rate_forwarding PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS optional-gns)
 # The saved-battle load path builds the unit tables and the data identity once (installed data).
 add_executable(net_saved_battle_prepare_tests saved_battle_prepare_tests.cpp)
 target_include_directories(net_saved_battle_prepare_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
@@ -195,6 +209,16 @@ set_tests_properties(net_gns_turn_nonce PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1
 add_test(NAME net_gns_turn_denied COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_turn_processes.py" "$<TARGET_FILE:net_gns_introduced_tests>" denied)
 set_tests_properties(net_gns_turn_denied PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+# No CreatePermission is answered for longer than one STUN retransmit chain, then the server recovers: the pair must open.
+add_test(NAME net_gns_turn_timeout COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_turn_processes.py" "$<TARGET_FILE:net_gns_introduced_tests>" timeout)
+set_tests_properties(net_gns_turn_timeout PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+# Relay-only on one side only: the pair is relayed and the relay-only peer never shows its own address (#7532).
+foreach(side host guest)
+    add_test(NAME net_gns_turn_relay_only_${side} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/gns_turn_processes.py" "$<TARGET_FILE:net_gns_introduced_tests>" relay-only-${side})
+    set_tests_properties(net_gns_turn_relay_only_${side} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+endforeach()
 
 # The fake TURN server's loss knob (relay-switch tests): pure Python, no GNS.
 add_test(NAME net_gns_turn_loss_rig COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/gns_turn_loss_check.py")
@@ -237,6 +261,12 @@ set_tests_properties(net_gns_mesh_gave_up PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT
 add_test(NAME net_gns_mesh_bulk COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" bulk)
 set_tests_properties(net_gns_mesh_bulk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# Hot join C1: a new person takes a seat of a locked room. The transport's part only; the match does not call it yet.
+foreach(eawr_handover_set handover handover_faults handover_refused handover_empty handover_early handover_host_gone)
+    add_test(NAME net_gns_mesh_${eawr_handover_set} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" ${eawr_handover_set})
+    set_tests_properties(net_gns_mesh_${eawr_handover_set} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endforeach()
 # Explicit final-head qualification; ordinary ^net_ selections keep the env-gated test above.
 add_test(NAME gns_mesh_nine_process COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" nine)
@@ -283,20 +313,31 @@ add_test(NAME net_gns_wan_bulk_20mbit_base COMMAND "${Python3_EXECUTABLE}"
     --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --bulk-bytes 1000000
     --out "${PROJECT_BINARY_DIR}/gns-wan-bulk-20mbit-base-artifacts")
 # #11139: a real checkpoint transfer (worker + pacer) over the shaped path. Without link stats / send-rate limits forwarded through the
-# worker the pacer never runs (controlled=no) and GNS sends at its default ~125 KB/s: 4 MB then takes ~64 s, with the pacer about 8 s.
+# worker the pacer never runs (controlled=no) and GNS sends at its default ~125 KB/s: 4 MB then takes ~64 s.
+# 13 MB guards the rate increase (#11186): held at its 512 KiB/s start the transfer takes ~26 s.
 add_test(NAME net_gns_wan_save_transfer COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_galactic_setup_tests>"
     --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --save-bytes 4000000 --max-save-ms 30000
     --out "${PROJECT_BINARY_DIR}/gns-wan-save-artifacts")
 add_test(NAME net_gns_wan_save_transfer_13mb COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_galactic_setup_tests>"
-    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --save-bytes 13000000
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --save-bytes 13000000 --max-save-ms 20000
     --out "${PROJECT_BINARY_DIR}/gns-wan-save-13mb-artifacts")
 set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk net_gns_wan_bulk_20mbit net_gns_wan_bulk_20mbit_base net_gns_wan_rate_probe net_gns_wan_save_transfer net_gns_wan_save_transfer_13mb PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 200 RUN_SERIAL TRUE LABELS optional-gns)
+# #9004: one save to three guests at once over the host's single 2 Mbit uplink. The payload alone needs 18 s of it, a run takes about 25 s.
+add_test(NAME net_gns_wan_save_transfer_three_guests COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_galactic_setup_tests>"
+    --guests 3 --loss 0 --rtt-ms 80 --bytes-per-second 250000 --queue 64 --save-bytes 1500000 --max-save-ms 40000
+    --out "${PROJECT_BINARY_DIR}/gns-wan-save-three-guests-artifacts")
+set_tests_properties(net_gns_wan_save_transfer_three_guests PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 200 RUN_SERIAL TRUE LABELS optional-gns)
 add_executable(net_gns_campaign_wan_tests gns_campaign_wan_tests.cpp)
 target_link_libraries(net_gns_campaign_wan_tests PRIVATE eawr::net)
 eawr_target_project_warnings(net_gns_campaign_wan_tests)
+# The WAN proxies' receive step, without GNS.
+add_test(NAME net_gns_wan_proxy_check COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_proxy_check.py")
+set_tests_properties(net_gns_wan_proxy_check PROPERTIES TIMEOUT 60)
 foreach(rtt 50 100 150 250)
     add_test(NAME net_gc_9640_rtt_${rtt} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/gns_campaign_wan_processes.py" "$<TARGET_FILE:net_gns_campaign_wan_tests>"
@@ -341,7 +382,7 @@ foreach(case setup lockstep desync)
         set(source tcp_lockstep_tests.cpp)
         set(argument "")
     else()
-        set(source desync_session_tests.cpp)
+        set(source desync_session_tests.cpp ../../src/platform/net/desync_bundle_sink.cpp)
         set(argument "${PROJECT_BINARY_DIR}/desync-gns-artifacts")
     endif()
     add_executable(net_gns_${case}_tests ${source})
@@ -381,6 +422,10 @@ target_link_libraries(net_mesh_session_tests PRIVATE eawr::net eawr::platform Th
 eawr_target_project_warnings(net_mesh_session_tests)
 add_test(NAME net_mesh_session_contracts COMMAND net_mesh_session_tests)
 set_tests_properties(net_mesh_session_contracts PROPERTIES TIMEOUT 600)
+foreach(attack early_window_12 early_window_20 future_rows uncovered_frontier departed_target shared_budget recovery_vote)
+    add_test(NAME net_mesh_attack_${attack} COMMAND net_mesh_session_tests ${attack})
+    set_tests_properties(net_mesh_attack_${attack} PROPERTIES TIMEOUT 300)
+endforeach()
 add_executable(net_mesh_session_workers_tests mesh_session_workers_tests.cpp)
 target_link_libraries(net_mesh_session_workers_tests PRIVATE eawr::net eawr::platform Threads::Threads)
 eawr_target_project_warnings(net_mesh_session_workers_tests)
@@ -422,6 +467,17 @@ if(EAWR_ENABLE_RELAY)
     eawr_target_project_warnings(net_relay_server_tests)
     add_test(NAME net_relay_server_contracts COMMAND net_relay_server_tests "${PROJECT_BINARY_DIR}/relay-test-artifacts")
     set_tests_properties(net_relay_server_contracts PROPERTIES TIMEOUT 180)
+    add_executable(net_relay_stats_tests relay_stats_tests.cpp)
+    target_include_directories(net_relay_stats_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/net")
+    target_link_libraries(net_relay_stats_tests PRIVATE eawr_relay_service Threads::Threads)
+    eawr_target_project_warnings(net_relay_stats_tests)
+    add_test(NAME net_relay_stats_contracts COMMAND net_relay_stats_tests "${PROJECT_BINARY_DIR}/relay-stats-artifacts")
+    set_tests_properties(net_relay_stats_contracts PROPERTIES TIMEOUT 60)
+    # The real program from several client addresses, stopped and started again: no address in its output, files or reports.
+    add_test(NAME net_relay_stats_process COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/relay_stats_processes.py" "$<TARGET_FILE:eawr_relay_server>"
+        "${PROJECT_BINARY_DIR}/relay-stats-artifacts")
+    set_tests_properties(net_relay_stats_process PROPERTIES TIMEOUT 60)
     add_executable(net_relay_cloudflare_tests relay_cloudflare_tests.cpp)
     target_include_directories(net_relay_cloudflare_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/net")
     target_link_libraries(net_relay_cloudflare_tests PRIVATE eawr_relay_service Threads::Threads)
@@ -437,7 +493,7 @@ if(EAWR_ENABLE_RELAY)
     add_test(NAME net_relay_server_process COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/relay_server_processes.py" "$<TARGET_FILE:eawr_relay_server>"
         "${PROJECT_BINARY_DIR}/relay-process-artifacts")
-    set_tests_properties(net_relay_server_process PROPERTIES TIMEOUT 60)
+    set_tests_properties(net_relay_server_process PROPERTIES TIMEOUT 90)
     # Small load smoke: 64 browsing players against a relay capped at 128 connections, then a couple of players more.
     # The full-size run (up to the default cap) is tools/net/relay_load_smoke.py <eawr_relay_server> without other arguments.
     # The script bounds its own runtime (--max-seconds, default 100) below the TIMEOUT so CTest never orphans the relay.
@@ -469,9 +525,27 @@ add_executable(net_galactic_live_driver_tests galactic_live_driver_tests.cpp)
 target_link_libraries(net_galactic_live_driver_tests PRIVATE eawr::platform_net_galactic eawr::net_galactic eawr::platform eawr::ui_model)
 eawr_target_project_warnings(net_galactic_live_driver_tests)
 add_test(NAME net_galactic_live_driver_contracts COMMAND net_galactic_live_driver_tests)
+add_test(NAME net_galactic_hot_join_contracts COMMAND net_galactic_live_driver_tests --hot-join)
+set_tests_properties(net_galactic_hot_join_contracts PROPERTIES TIMEOUT 600)
+add_test(NAME net_galactic_save_barrier_contracts COMMAND net_galactic_live_driver_tests --save-barrier)
+set_tests_properties(net_galactic_save_barrier_contracts PROPERTIES TIMEOUT 300)
 add_test(NAME net_galactic_deferred_contracts COMMAND net_galactic_live_driver_tests --deferred)
 set_tests_properties(net_galactic_deferred_contracts PROPERTIES TIMEOUT 180)
+add_test(NAME net_galactic_slow_restore_contracts COMMAND net_galactic_live_driver_tests --slow-restore)
+set_tests_properties(net_galactic_slow_restore_contracts PROPERTIES TIMEOUT 180)
+add_test(NAME net_galactic_two_recoveries_contracts COMMAND net_galactic_live_driver_tests --two-recoveries)
+set_tests_properties(net_galactic_two_recoveries_contracts PROPERTIES TIMEOUT 300)
+add_test(NAME net_galactic_removed_player_lan_contracts COMMAND net_galactic_live_driver_tests --removed-player lan)
+add_test(NAME net_galactic_removed_player_online_contracts COMMAND net_galactic_live_driver_tests --removed-player online)
+set_tests_properties(net_galactic_removed_player_lan_contracts net_galactic_removed_player_online_contracts PROPERTIES TIMEOUT 300)
+add_test(NAME net_galactic_save_during_return_contracts COMMAND net_galactic_live_driver_tests --save-during-return)
+set_tests_properties(net_galactic_save_during_return_contracts PROPERTIES TIMEOUT 300)
+# #4371: seven seeds, one per player count from 2 to 8. Longer runs by hand: docs/nightly-soak.md.
+add_test(NAME net_galactic_campaign_soak COMMAND net_galactic_live_driver_tests --soak)
+set_tests_properties(net_galactic_campaign_soak PROPERTIES TIMEOUT 600)
 add_test(NAME net_galactic_live_raid_contracts COMMAND net_galactic_live_driver_tests --raid)
+add_test(NAME net_galactic_live_corruption_contracts COMMAND net_galactic_live_driver_tests --corruption)
+set_tests_properties(net_galactic_live_corruption_contracts PROPERTIES TIMEOUT 120)
 add_test(NAME net_galactic_netdiag_contracts COMMAND net_galactic_live_driver_tests --netdiag)
 add_test(NAME net_galactic_adaptive_contracts COMMAND net_galactic_live_driver_tests --adaptive)
 set_tests_properties(net_galactic_adaptive_contracts PROPERTIES TIMEOUT 300)
@@ -479,6 +553,21 @@ set_tests_properties(net_galactic_netdiag_contracts PROPERTIES TIMEOUT 120)
 add_test(NAME net_galactic_mp_arbitration_contracts COMMAND net_galactic_live_driver_tests --arbitration)
 add_test(NAME net_galactic_mp_forfeit_retreat COMMAND net_galactic_live_driver_tests --forfeit)
 add_test(NAME net_galactic_mp_coop_battle_contracts COMMAND net_galactic_live_driver_tests --coop)
+add_test(NAME net_galactic_recovery_pacer_contracts COMMAND net_galactic_live_driver_tests --recovery-pacer)
+set_tests_properties(net_galactic_recovery_pacer_contracts PROPERTIES TIMEOUT 300)
+add_test(NAME net_galactic_recovery_base_contracts COMMAND net_galactic_live_driver_tests --recovery-base)
+set_tests_properties(net_galactic_recovery_base_contracts PROPERTIES TIMEOUT 300)
+add_test(NAME net_galactic_two_player_recovery_contracts COMMAND net_galactic_live_driver_tests --two-player)
+set_tests_properties(net_galactic_two_player_recovery_contracts PROPERTIES TIMEOUT 600)
+add_test(NAME net_galactic_two_player_short_cut_contracts COMMAND net_galactic_live_driver_tests --two-player-short-cut)
+set_tests_properties(net_galactic_two_player_short_cut_contracts PROPERTIES TIMEOUT 900)
+add_test(NAME net_galactic_two_player_busy_cut_contracts COMMAND net_galactic_live_driver_tests --two-player-busy-cut)
+set_tests_properties(net_galactic_two_player_busy_cut_contracts PROPERTIES TIMEOUT 900)
+add_test(NAME net_galactic_two_player_hold_contracts COMMAND net_galactic_live_driver_tests --two-player-hold)
+set_tests_properties(net_galactic_two_player_hold_contracts PROPERTIES TIMEOUT 900)
+add_test(NAME net_galactic_down_to_two_online_contracts COMMAND net_galactic_live_driver_tests --down-to-two online)
+add_test(NAME net_galactic_down_to_two_lan_contracts COMMAND net_galactic_live_driver_tests --down-to-two lan)
+set_tests_properties(net_galactic_down_to_two_online_contracts net_galactic_down_to_two_lan_contracts PROPERTIES TIMEOUT 900)
 set_tests_properties(net_galactic_mp_arbitration_contracts PROPERTIES TIMEOUT 180)
 set_tests_properties(net_galactic_live_raid_contracts PROPERTIES TIMEOUT 120)
 set_tests_properties(net_galactic_live_driver_contracts PROPERTIES TIMEOUT 600)
@@ -509,8 +598,11 @@ set_tests_properties(net_galactic_tray_landing_contracts PROPERTIES TIMEOUT 120)
 # preset skips them; they run only where the provider is built.
 set_property(TEST
     net_gns_dependency_smoke net_gns_introduced_paths net_gns_turn_permission
-    net_gns_turn_silent net_gns_turn_nonce net_gns_turn_denied net_gns_mesh_paths net_gns_lobby_retry
+    net_gns_turn_silent net_gns_turn_nonce net_gns_turn_denied net_gns_turn_timeout net_gns_turn_relay_only_host
+    net_gns_turn_relay_only_guest net_gns_mesh_paths net_gns_lobby_retry
     net_gns_mesh_twice net_gns_mesh_twice_late net_gns_mesh_gave_up gns_mesh_nine_process
+    net_gns_mesh_handover net_gns_mesh_handover_faults net_gns_mesh_handover_refused
+    net_gns_mesh_handover_empty net_gns_mesh_handover_early net_gns_mesh_handover_host_gone
     net_gns_transport_contracts net_gns_turn_refusal_contracts
     net_gns_setup_contracts net_gns_lockstep_contracts net_gns_desync_contracts
     APPEND PROPERTY LABELS optional-gns)
@@ -561,10 +653,17 @@ foreach(eawr_hosted_unavailable_test
     net_gns_mesh_attempt_twice
     net_gns_mesh_bulk
     net_gns_mesh_gave_up
+    net_gns_mesh_handover
+    net_gns_mesh_handover_early
+    net_gns_mesh_handover_empty
+    net_gns_mesh_handover_faults
+    net_gns_mesh_handover_host_gone
+    net_gns_mesh_handover_refused
     net_gns_mesh_hold_expired
     net_gns_mesh_paths
     net_gns_mesh_twice
     net_gns_mesh_twice_late
+    net_gns_send_rate_forwarding
     net_gns_setup_contracts
     net_gns_skirmish_service_continuous
     net_gns_skirmish_service_tick
@@ -573,7 +672,10 @@ foreach(eawr_hosted_unavailable_test
     net_gns_turn_nonce
     net_gns_turn_permission
     net_gns_turn_refusal_contracts
+    net_gns_turn_relay_only_guest
+    net_gns_turn_relay_only_host
     net_gns_turn_silent
+    net_gns_turn_timeout
     net_gns_wan_bulk
     net_gns_wan_bulk_20mbit
     net_gns_wan_bulk_20mbit_base
@@ -581,6 +683,7 @@ foreach(eawr_hosted_unavailable_test
     net_gns_wan_rate_probe
     net_gns_wan_save_transfer
     net_gns_wan_save_transfer_13mb
+    net_gns_wan_save_transfer_three_guests
     net_gns_wan_zero_loss
     )
     if(TEST ${eawr_hosted_unavailable_test})

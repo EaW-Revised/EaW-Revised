@@ -141,7 +141,8 @@ process-wide model facts store).
 them. The setup list reads each land map's root header (a 64 KiB prefix; the whole file only when the header does not fit), on
 the same workers as the space list and merged in record order. A map with a stored entry is listed from it; any other is
 listed as *pending* with its name, planet and lobby metadata. The one map that is selected (or that a LAN room names) is then
-decoded by `land_setup_resolver`, which stores its entry. This follows the original's split: its picker names maps from their
+decoded by `land_setup_resolver`, which stores its entry. In the setup screen that read never runs in a frame while the background
+reader works: the chosen map shows from its header (`provisional_land_teams`), the reader takes it next, and Start waits for it. This follows the original's split: its picker names maps from their
 header (WSS-05, WSS-06) and takes start positions and teams from the selected map (WSS-09). `land_setup_maps` still reads every
 land map whole, for tools and tests; no screen calls it.
 

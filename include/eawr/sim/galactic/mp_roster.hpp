@@ -37,6 +37,7 @@ struct MpRosterPlayer {
     FactionControl dropout{FactionControl::ai}; // WGS-P04: what a human faction becomes when its side empties
     std::vector<std::uint8_t> ai_configuration; // agreed AI controller configuration; empty for human factions
     std::string display_name{}; // the agreed name of the leading human seat, if any
+    bool manual_abilities{}; // AB-45: the leading human seat turned "abilities default to autofire" off
     friend bool operator==(const MpRosterPlayer&, const MpRosterPlayer&) = default;
 };
 
@@ -57,7 +58,7 @@ struct MpRoster {
     // one human side; for the other rooms the builder's default already says the same.
     bool pause_orders{};
     // DEV-43 (#9634): the room's agreed rule "Retreat is offered at the pending-battle prompt"; becomes GalacticSetup::pending_retreat_allowed
-    // on every peer. Off is the original's prompt. Carried as a 0/1 byte in every setup offer (version 9; one format per build, older
+    // on every peer. Off is the original's prompt. Carried as a 0/1 byte in every setup offer (since version 8; one format per build, older
     // versions are refused); a saved game's roster reads it back from the saved setup (absent: off).
     bool pending_retreat{};
     // WST-D1: the host's rule "story events without the `Multiplayer` flag run too"; one 0/1 byte after the retreat rule in every
@@ -69,6 +70,14 @@ struct MpRoster {
     std::array<std::uint8_t, 32> tick_zero{}; // the host's claim; a peer never adopts it
     friend bool operator==(const MpRoster&, const MpRoster&) = default;
 };
+
+// AB-45: the players of the agreed roster whose new units start on manual (GameSession::set_manual_ability_players). Every session
+// built from the roster takes it, a returning peer's restored one included: the save does not hold it.
+[[nodiscard]] inline std::vector<PlayerId> manual_ability_players(const MpRoster& roster) {
+    std::vector<PlayerId> manual;
+    for (const auto& player : roster.players) if (player.manual_abilities) manual.push_back(player.player);
+    return manual;
+}
 
 namespace mp_roster_detail {
 template<class T> core::Result<T> refuse(std::string message) {

@@ -16,6 +16,7 @@
 #include "model_facts_setup.hpp"
 #include "viewer_path.hpp"
 #include "eawr/core/build_identity.hpp"
+#include "eawr/platform/game_heap.hpp"
 #include "gpu_memory_trace.hpp"
 #include "viewer_host.hpp"
 #include "viewer_log_cleanup.hpp"
@@ -144,7 +145,7 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
     }
     if (level == MODULE_INITIALIZATION_LEVEL_SCENE) {
         using namespace eawr::presentation::godot_backend;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         // No startup message pump here: at SCENE level the engine has not created the display server or the
         // game window yet (kit ddcf crashed in release builds on that path).
         auto* settings = ProjectSettings::get_singleton();
@@ -168,6 +169,7 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
             if (arguments[index] == "--eawr-test-crash") deliberate_test_crash();
 #endif
         remove_old_viewer_logs();
+        UtilityFunctions::print("EAWR game heap: ", eawr::platform::game_heap::name());
         GDREGISTER_INTERNAL_CLASS(EawrGpuResetLogger);
         configure_model_facts_store();
         GDREGISTER_CLASS(eawr::presentation::godot_backend::ViewerHost);

@@ -11,6 +11,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace eawr::mods {
 
@@ -29,6 +30,26 @@ bool folder_exists(const fs::path& path) {
 bool has_data_folder(const fs::path& root) {
     const std::optional<fs::path> data = steam::find_child_ci(root, "Data");
     return data && folder_exists(*data);
+}
+
+// A Data folder with a file in it, at any depth: Steam's leftovers of an unsubscribed item can be empty folders.
+bool has_game_data(const fs::path& root) {
+    const std::optional<fs::path> data = steam::find_child_ci(root, "Data");
+    if (!data || !folder_exists(*data)) return false;
+    std::vector<fs::path> pending{*data};
+    while (!pending.empty()) {
+        const fs::path directory = std::move(pending.back());
+        pending.pop_back();
+        std::error_code error;
+        for (fs::directory_iterator iterator(directory, fs::directory_options::skip_permission_denied, error), end;
+             !error && iterator != end; iterator.increment(error)) {
+            std::error_code type_error;
+            if (iterator->is_regular_file(type_error)) return true;
+            // symlink_status: links and junctions are not walked into, as in list_tree.
+            if (iterator->symlink_status(type_error).type() == fs::file_type::directory) pending.push_back(iterator->path());
+        }
+    }
+    return false;
 }
 
 void add_warning(std::vector<Warning>& warnings, std::string_view code, std::string message) {
@@ -157,6 +178,12 @@ void discover_library(const DiscoveryInput& input, const fs::path& library, Cata
                 record.state = ModState::needs_update;
                 add_warning(record.warnings, codes::needs_update, "Steam lists a newer version of Workshop item " + id);
             }
+        } else if (has_folder && subscribed && has_game_data(root) && !download_unfinished(workshop, id)) {
+            // Steam can lose its installed list and keep the subscriptions and the files. NeedsDownload is then set for
+            // the whole app, so it does not tell whether this item's files are there.
+            add_warning(record.warnings, codes::installed_list_incomplete,
+                        "Steam's list of installed items does not name Workshop item " + id
+                            + ", but its files are here and are used; if the mod misbehaves, let Steam verify the game's files");
         } else if (listed || subscribed) {
             record.state = ModState::downloading;
             add_warning(record.warnings, codes::downloading, "Steam has not finished downloading Workshop item " + id);
@@ -167,14 +194,22 @@ void discover_library(const DiscoveryInput& input, const fs::path& library, Cata
         if (unreadable) {
             add_warning(record.warnings, codes::workshop_manifest_unreadable, "Steam's Workshop list of this library could not be read");
         }
-        // The same item in two libraries: the first copy with a folder is used.
+        // The same item in two libraries: the first copy with a folder is used, unless Steam does not list it as installed
+        // (unfinished, or its installed list is lost) and this one is listed and usable.
         const auto existing = std::find_if(catalog.records.begin(), catalog.records.end(), [&](const ModRecord& r) { return r.key == key; });
         if (existing == catalog.records.end()) {
             catalog.records.push_back(std::move(record));
             continue;
         }
         const bool existing_has_folder = folder_exists(steam::path_from_utf8(existing->root));
-        if (!existing_has_folder && has_folder) {
+        const bool existing_unlisted = existing->has_warning(codes::installed_list_incomplete);
+        const bool existing_leftover = existing->state == ModState::downloading && existing->fingerprint.acf_manifest.empty();
+        if (has_folder && (!existing_has_folder
+                           || ((existing_unlisted || existing_leftover) && listed && record.state != ModState::downloading))) {
+            if (existing_unlisted) {
+                add_warning(record.warnings, codes::duplicate_workshop_item,
+                            "Workshop item " + id + " is also in another Steam library; that copy is not used");
+            }
             *existing = std::move(record);
         } else if (existing_has_folder && has_folder && !existing->has_warning(codes::duplicate_workshop_item)) {
             add_warning(existing->warnings, codes::duplicate_workshop_item,
@@ -188,6 +223,13 @@ void discover_library(const DiscoveryInput& input, const fs::path& library, Cata
 }
 
 } // namespace
+
+bool download_unfinished(const fs::path& workshop, const std::string& id) {
+    const std::string app(kWorkshopAppId);
+    const fs::path downloads = workshop / "downloads";
+    std::error_code error;
+    return folder_exists(downloads / app / id) || fs::exists(downloads / ("state_" + app + "_" + app + "_" + id + ".patch"), error);
+}
 
 void discover_workshop(const DiscoveryInput& input, Catalog& catalog) {
     for (const fs::path& library : libraries_of(input)) discover_library(input, library, catalog);

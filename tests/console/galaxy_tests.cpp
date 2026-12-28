@@ -91,6 +91,11 @@ int main(const int argc, const char* const argv[]) {
     // RCC-014/100/111/096: aliases dispatch through the normal permission and order paths.
     check(execute_galaxy_line("$ 5", world).commands == execute_galaxy_line("money 5", world).commands, "RCC-014 money alias");
     check(execute_galaxy_line("TechLevel 3", world).commands == execute_galaxy_line("tech 3", world).commands, "RCC-100 tech alias");
+    // #10840: the line names the level the simulation sets, at most the player's own maximum (WGEP-42).
+    auto capped = world; capped.players.front().maximum_tech = 3;
+    check(execute_galaxy_line("tech 5", capped).text == "tech 3 FACTION_A (p1)" && !execute_galaxy_line("tech 5", capped).refused,
+        "WGEP-42 the tech line shows the clamped level");
+    check(execute_galaxy_line("tech 6", capped).refused, "a level past the supported maximum is still refused");
     auto revealed = world; revealed.reveal = true;
     check(execute_galaxy_line("RevealAll", revealed).reveal == true, "RCC-111 one-way reveal alias");
     check(execute_galaxy_line("viewall", revealed).refused, "RCC-096 distinct diagnostic view is unavailable");
@@ -131,6 +136,25 @@ int main(const int argc, const char* const argv[]) {
         check(std::any_of(rows.begin(), rows.end(), [](const auto& name) { return name.display == "p2 FACTION_B (AI)"; }),
             "the suggestions carry slot and human or AI");
     }
+    // #10012: the id a player needs for `kill`: `selected` names the selected fleet, and every fleet name carries its planet.
+    {
+        auto map = world;
+        map.objects = {{201, "FACTION_A", 101, 4}, {202, "FACTION_B", 102, 0}, {204, "FACTION_B", {}, 2}};
+        const auto one = execute_galaxy_line("selected", map);
+        check(!one.refused && one.commands.empty() && one.listing == "201 FACTION_A @ PLANET_A, 4 units", "selected names the fleet: " + one.listing);
+        map.selection = {202, 204};
+        check(execute_galaxy_line("selected", map).listing == "202 FACTION_B @ PLANET_B\n204 FACTION_B, 2 units",
+            "an unknown count is left out and a fleet on the move has no planet: " + execute_galaxy_line("selected", map).listing);
+        for (const auto& none : {std::vector<eawr::sim::EntityId>{}, std::vector<eawr::sim::EntityId>{203}}) {
+            map.selection = none;
+            const auto refused = execute_galaxy_line("selected", map);
+            check(refused.refused && refused.key == "TEXT_EAWR_CONSOLE_GC_SELECTED_NONE" && refused.text.empty(),
+                "no selection, or a fogged one, says so and names nothing");
+        }
+        const auto rows = GalaxyNames(map).names(ArgumentType::fleet);
+        check(rows.size() == 3 && rows[0].name == "201" && rows[0].display == "FACTION_A @ PLANET_A" && rows[1].display == "FACTION_B @ PLANET_B"
+            && rows[2].display == "FACTION_B", "the list and the suggestions show id, faction and planet");
+    }
     // Fog: a fleet the host does not lend is neither offered nor taken.
     const GalaxyNames names(world);
     const auto fleets = names.names(ArgumentType::fleet);
@@ -147,7 +171,7 @@ int main(const int argc, const char* const argv[]) {
     eawr::data::ui::TextLookup lookup(database);
     for (const auto& command : galaxy_commands()) check(lookup.contains(command.help_key), "help text for " + command.name);
     for (const auto* key : {"TEXT_EAWR_CONSOLE_GC_REVEAL_ON", "TEXT_EAWR_CONSOLE_GC_REVEAL_OFF", "TEXT_EAWR_CONSOLE_GC_QUEUED",
-             "TEXT_EAWR_CONSOLE_GC_SPEED_SET"})
+             "TEXT_EAWR_CONSOLE_GC_SPEED_SET", "TEXT_EAWR_CONSOLE_GC_SELECTED_NONE", "TEXT_EAWR_CONSOLE_UNITS_WORD"})
         check(lookup.contains(key), std::string("text ") + key);
     return failures == 0 ? 0 : 1;
 }

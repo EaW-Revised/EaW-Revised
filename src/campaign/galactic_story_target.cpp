@@ -10,9 +10,40 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <set>
 
 namespace eawr::campaign {
+
+// Script instances may be serviced on several workers, so the table is locked; what it holds depends on the world and the
+// player only, never on who asked first.
+class StoryRouteCache {
+public:
+    struct Entry {
+        std::optional<script::foc::galactic_ai::ExecutionRouteBuild> build;
+        std::string why; // why there are no routes
+    };
+    template <class Build>
+    [[nodiscard]] std::shared_ptr<const Entry> find(const std::shared_ptr<const sim::galactic::GalacticSnapshot>& world,
+        sim::galactic::PlayerId player, const Build& build) {
+        const std::lock_guard lock(mutex_);
+        if (world_.lock() != world) { entries_.clear(); world_ = world; }
+        auto& entry = entries_[player];
+        if (!entry) {
+            auto made = std::make_shared<Entry>();
+            made->build = build(made->why);
+            entry = std::move(made);
+        }
+        return entry;
+    }
+
+private:
+    std::mutex mutex_;
+    std::weak_ptr<const sim::galactic::GalacticSnapshot> world_; // weak: a world that is gone never compares equal to a new one
+    std::map<sim::galactic::PlayerId, std::shared_ptr<const Entry>> entries_;
+};
+std::shared_ptr<StoryRouteCache> make_story_route_cache() { return std::make_shared<StoryRouteCache>(); }
+
 namespace {
 
 namespace auth = script::authoritative;
@@ -79,7 +110,25 @@ public:
         return !allied(owner) && flags.contains("ENEMY");
     }
     // WGA-126..140: the AI's execution routes, built from the completed world instead of read from its periodic table.
-    [[nodiscard]] std::optional<ga::ExecutionRouteBuild> routes(std::string& why) const {
+    [[nodiscard]] std::shared_ptr<const StoryRouteCache::Entry> routes() const {
+        return facts_.routes->find(snapshot_, player_, [this](std::string& why) { return build_routes(why); });
+    }
+    // FT-08/15: the route's threat is at most the policy's tolerance; no route reads as threat 6553500.
+    [[nodiscard]] bool reachable(Reach reach, const std::vector<ai::GalacticExecutionRoute>& rows, gc::PlanetId source, gc::PlanetId candidate) const {
+        if (source == candidate) return true;
+        Real tolerance = ai::to_single(ai::real(1) / ai::real(10000));
+        const auto& limits = facts_.players.threat_tolerances;
+        if (reach == Reach::low) tolerance = ai::to_single(limits[0]);
+        if (reach == Reach::medium) tolerance = ai::to_single(limits[1]);
+        if (reach == Reach::high) tolerance = ai::to_single(limits[2]);
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& at) { return at.source == source && at.candidate == candidate; });
+        const Real threat = row == rows.end() || row->empty ? ai::real(6553500)
+            : ai::to_single(reach == Reach::prefix ? row->prefix_threat : row->threat);
+        return threat <= tolerance;
+    }
+
+private:
+    [[nodiscard]] std::optional<ga::ExecutionRouteBuild> build_routes(std::string& why) const {
         const auto& players = facts_.players;
         const auto& production = snapshot_->production();
         if (!production || !players.maximum_fleet_distance || !players.script_world) { why = "the route facts are not available"; return {}; }
@@ -109,21 +158,6 @@ public:
         if (!built) { why = built.error().message; return {}; }
         return std::move(built.value());
     }
-    // FT-08/15: the route's threat is at most the policy's tolerance; no route reads as threat 6553500.
-    [[nodiscard]] bool reachable(Reach reach, const std::vector<ai::GalacticExecutionRoute>& rows, gc::PlanetId source, gc::PlanetId candidate) const {
-        if (source == candidate) return true;
-        Real tolerance = ai::to_single(ai::real(1) / ai::real(10000));
-        const auto& limits = facts_.players.threat_tolerances;
-        if (reach == Reach::low) tolerance = ai::to_single(limits[0]);
-        if (reach == Reach::medium) tolerance = ai::to_single(limits[1]);
-        if (reach == Reach::high) tolerance = ai::to_single(limits[2]);
-        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& at) { return at.source == source && at.candidate == candidate; });
-        const Real threat = row == rows.end() || row->empty ? ai::real(6553500)
-            : ai::to_single(reach == Reach::prefix ? row->prefix_threat : row->threat);
-        return threat <= tolerance;
-    }
-
-private:
     const StoryTargetFacts& facts_;
     gc::PlayerId player_;
     const std::shared_ptr<const gc::GalacticSnapshot>& snapshot_;
@@ -170,15 +204,15 @@ core::Result<auth::ValueList> story_find_path(const StoryTargetFacts& facts, aut
     }
     if (!known->ai && !known->ai_player) return refuse("can't do this from the point of view of non-ai players");
     const Search search(facts, known->id, snapshot);
-    std::string why;
-    auto built = search.routes(why);
-    const auto count = snapshot->planets().size();
-    context.charge_host_work(count * count * auth::host_record_visit_units);
-    if (!built) {
-        context.report(auth::codes::unsupported_api, "Find_Path returned nil: " + why);
+    const auto found = search.routes();
+    // A call reads one row of the table. The table itself is built at most once per player and completed world, however often
+    // scripts ask, so it is the engine's work and not the script's.
+    context.charge_host_work(snapshot->planets().size() * auth::host_record_visit_units);
+    if (!found->build) {
+        context.report(auth::codes::unsupported_api, "Find_Path returned nil: " + found->why);
         return Values::success({});
     }
-    ga::ExecutionRoutes routes; routes.available = true; routes.paths = built->paths;
+    ga::ExecutionRoutes routes; routes.available = true; routes.paths = found->build->paths;
     auto path = ga::cached_execution_path(routes, known->id, ends[0], ends[1]);
     if (!path) return Values::failure(path.error());
     auth::ValueList hops;
@@ -271,14 +305,13 @@ core::Result<auth::ValueList> story_reachable_target(const StoryTargetFacts& fac
     }
     context.charge_host_work(planets.size() * auth::host_record_visit_units);
     if (source && *reach != Reach::open && !candidates.empty()) {
-        std::string why;
-        const auto rows = search.routes(why);
+        const auto found = search.routes();
         context.charge_host_work(planets.size() * planets.size() * auth::host_record_visit_units);
-        if (!rows) {
-            context.report(auth::codes::unsupported_api, "FindTarget returned nil: " + why);
+        if (!found->build) {
+            context.report(auth::codes::unsupported_api, "FindTarget returned nil: " + found->why);
             return Values::success({});
         }
-        std::erase_if(candidates, [&](auto candidate) { return !search.reachable(*reach, rows->rows, source, candidate); });
+        std::erase_if(candidates, [&](auto candidate) { return !search.reachable(*reach, found->build->rows, source, candidate); });
     }
     std::optional<GalacticScriptView> general;
     if (players.script_world) general.emplace(GalacticScriptView{*players.script_world, snapshot, nullptr});

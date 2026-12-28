@@ -195,7 +195,9 @@ public:
     void window_end(std::uint64_t body_ns, std::size_t attempt, std::uint64_t window_lua_ns = 0, std::uint64_t window_lua_calls = 0) {
         if (!enabled.load(std::memory_order_relaxed)) return;
         const std::lock_guard lock(mutex_);
-        if (windows_seen_++ < skip_windows_) { // a warm-up window: not counted (EAWR_PROFILE_GALACTIC_AI_SKIP_WINDOWS)
+        // A retried attempt (attempt > 0) belongs to the window the first try started: only the first try counts a window (#8749 item 2).
+        if (attempt == 0) ++windows_seen_;
+        if (skip_windows_ && windows_seen_ <= skip_windows_) { // a warm-up window: not counted (EAWR_PROFILE_GALACTIC_AI_SKIP_WINDOWS)
             open_.clear(); open_phase_ = {};
             open_steps_ = 0; open_step_makespan_ns_ = {};
             return;
@@ -258,8 +260,10 @@ public:
     // The sim thread called join_lane: waited says the lane was still running, wait_ns how long the call blocked, available_ns the sim
     // thread's WALL time between the lane's start and this call (what the lane had before anything could wait for it; 0 = unknown, the
     // window started with the profile off), ticks the game ticks of that span (K - 1: the join is at the window's last tick).
+    // A join with no start clock is left out whole (#8749 item 3): its wait would sit in the wait sum with nothing in the available
+    // sum, and the wait share is wait / (available + wait) over one set of windows.
     void join(bool waited, std::uint64_t wait_ns, std::uint64_t available_ns, std::uint64_t ticks = 0) {
-        if (!enabled.load(std::memory_order_relaxed)) return;
+        if (!enabled.load(std::memory_order_relaxed) || !available_ns) return;
         const std::lock_guard lock(mutex_);
         if (skip_windows_ && windows_seen_ <= skip_windows_) return; // the join of a warm-up window (an inline window has none, so no separate count)
         ++joins_;

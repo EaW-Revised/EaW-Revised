@@ -98,7 +98,9 @@ unsigned long process_id() { return static_cast<unsigned long>(::getpid()); }
 std::optional<Reply> validate(std::string_view method, const J& params) {
     const auto invalid = [] { return Reply::fail(kInvalidParams, "invalid records parameters"); };
     if (const auto* fresh = params.member("fresh"); fresh && fresh->kind != J::Kind::boolean) return invalid();
-    if (method == "records.get") {
+    if (method == "patches.draft") {
+        if (!params.string_member("layer") || !params.string_member("path")) return invalid();
+    } else if (method == "records.get") {
         if (!params.string_member("id") || !params.string_member("category")) return invalid();
         const auto& category = *params.string_member("category");
         if (category != "game_objects" && category != "hardpoints" && category != "abilities"
@@ -354,7 +356,7 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
             // A request served by a finished helper takes milliseconds, so the second walk over every chain file
             // (the dominant cost of a warm page) only guards requests that build the index; the check before it stays.
             if (!warm && !reused && key != mods::loadcheck_chain_fingerprint(profile, game, build)) throw std::runtime_error("chain changed during records request");
-            const auto saved = mods::load_profile(user / "mods" / "profiles" / (profile.id + ".json"));
+            const auto saved = mods::load_profile(user, profile.id);
             if (!saved.profile || saved.profile->layers != profile.layers) throw std::runtime_error("profile changed during records request");
             if (response.size() > kLineLimit) throw std::runtime_error("records answer exceeded the line limit");
         } catch (const std::exception& e) {
@@ -385,6 +387,8 @@ Reply Records::cancel(const J& params) {
     return Reply::ok(active ? "{\"cancelled\":true}" : "{\"cancelled\":false}");
 }
 Reply method_records_index(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
+Reply method_patches_list(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
+Reply method_patches_draft(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
 Reply method_gamedata_report(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
 Reply method_records_get(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }
 Reply method_records_cancel(Service& s, const J& params) { return s.records().cancel(params); }

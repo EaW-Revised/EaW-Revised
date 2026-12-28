@@ -11,6 +11,7 @@
 #include "fighters_internal.hpp"
 #include "motion_internal.hpp"
 #include "orders_internal.hpp"
+#include "pathfind_internal.hpp"
 #include "staging.hpp"
 #include "session_impl.hpp"
 #include "session_services.hpp"
@@ -626,6 +627,8 @@ core::Result<TacticalSession::Impl::ApproachPlan> TacticalSession::Impl::approac
         const auto offset = detail::place_offset(plan.slot, base.value());
         if (!offset) return core::Result<ApproachPlan>::failure(offset.error());
         plan.offset = offset.value();
+        plan.base = base.value();
+        plan.target = aim.value_or(target.state.position);
         return core::Result<ApproachPlan>::success(plan);
     }
 
@@ -657,5 +660,53 @@ core::Result<std::optional<TacticalSession::Impl::ApproachPlan>> TacticalSession
         if (!plan) return Checked::failure(plan.error());
         return Checked::success(plan.value());
     }
+
+std::vector<TrackedFootprint> TacticalSession::tracked_footprints() const {
+    std::vector<TrackedFootprint> footprints;
+    const auto& table = impl_->motion;
+    if (domain() != BattleDomain::space || !table.avoidance) return footprints;
+    const auto frame = completed_tick();
+    for (const auto& unit : impl_->sorted_live()) {
+        // The layers' own admission: ensure_view and ensure_statics (WR-33 leaves out arrivals).
+        const auto id = unit.state.entity_id;
+        const auto* footprint = session_detail::tracked_footprint(table, unit.state.type_id);
+        if (footprint == nullptr || arrivals().contains(id)) continue;
+        const auto yaw = yaw_degrees(unit.state.rotation);
+        if (!yaw) continue;
+        const auto layer = dynamic_layer_index(footprint->layer);
+        const bool ship = !footprint->obstacle && layer && unit.motion;
+        const auto interval = table.avoidance->tracking_interval;
+        auto start = frame;
+        Prediction from{unit.state.position, yaw.value()};
+        Prediction to = from;
+        const auto* ahead = published_search(*impl_, unit);
+        if (ship && (unit.motion->kind != MotionKind::none || ahead)) {
+            start = rolled_start(impl_->tracking_anchor[*layer], frame, interval);
+            const auto samples = sample_tracking(unit, ahead, yaw.value(), start, interval, 1);
+            if (!samples) continue;
+            from = samples.value().front();
+            to = samples.value().back();
+        }
+        const auto leaf = tracking_leaf(id, *footprint, from, to);
+        if (!leaf) continue;
+        TrackedFootprint result{leaf.value(), leaf.value().start, std::nullopt};
+        if (start < frame) {
+            pathfind_detail::Calc calc;
+            const auto elapsed = motion_detail::whole(static_cast<std::int64_t>(frame - start));
+            const auto t = calc.div(elapsed, motion_detail::whole(interval));
+            result.centre = pathfind_detail::lerp(calc, result.leaf.start, result.leaf.end, t);
+            if (!calc.ok()) continue;
+        }
+        if (ship) {
+            // The planners' own slot radius: the group mapping's inputs. FM-09a: a ship with no speed gets no slot.
+            const auto limits = impl_->limits_of(unit);
+            if (limits && limits.value().max_speed.raw() > 0 && limits.value().rate_of_turn.raw() > 0)
+                if (const auto radius = occupation_radius(*footprint, limits.value().max_speed, limits.value().rate_of_turn,
+                        *table.avoidance)) result.parking_radius = radius.value();
+        }
+        footprints.push_back(result);
+    }
+    return footprints;
+}
 
 } // namespace eawr::sim::tactical

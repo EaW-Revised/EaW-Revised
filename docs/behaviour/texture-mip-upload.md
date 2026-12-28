@@ -13,8 +13,10 @@ avoiding a full-image expansion or recompression during loading. The same rule
 applies to mesh and normalized particle uploads. GPU accounting includes the
 generated tail, including when texture pressure drops authored top levels.
 
-The DDS decoder's accepted formats, validation and partial mip counts do not
-change. The generated tail never becomes part of the decoded asset or content
+The DDS decoder's accepted formats and partial mip counts do not change. Bytes
+after the last level of a DDS chain are ignored with a decode notice; they never
+become a further level. Levels the header does not declare are kept only when they
+fill the rest of the file or run down to 1x1. The generated tail never becomes part of the decoded asset or content
 identity. No mod names, file names or retail mip counts drive this adaptation.
 
 ## MT-02: chains for the single-level textures of opaque surfaces in the space and land composes (legacy EAWR-5989, EAWR-6723)
@@ -57,9 +59,12 @@ Scope and limits, so nothing here is a hidden rule:
   purchase slots, up to `purchase_slots` per type and player) get chains. A ship composed during the battle (a slot
   grown beyond those, an ability object) keeps the single-level texture, so no step during play grows by the cost of a
   chain; it uploads its own single-level copy beside a chained copy of the same file, if the initial load made one.
-- Land battles get the same chains (legacy EAWR-6723): the land compose loads the BaseTexture and the family normal-map bindings of every
-  placed unit, building and prop through one loader that applies the same policy (`texture_processing_for`, by effect phase and
-  family slot, never by file or mod name). There is no read-ahead on land: the chain is built on the loading thread while the
+- Land battles get the same chains (legacy EAWR-6723), and those of MT-04 as well: the land compose loads the BaseTexture and every further
+  texture of every placed unit, building and prop through one loader that applies the policy of the space compose
+  (`space_base_processing_for` and `binding_processing_for`, by effect phase and family slot, never by file or mod name). So the
+  see-through effects have theirs too. Grass and bushes need it most: the installed Remake chain ships all four of its grass
+  textures and all ten of its bush textures as one level, and without a chain single dark texels stand in the picture. The stock
+  files have full chains and look as before. There is no read-ahead on land: the chain is built on the loading thread while the
   map composes, once per path and policy, and never during the battle. A land texture re-admitted after a GPU eviction gets the
   authored levels back, as in space.
 - Land water gets the plain chain (legacy EAWR-6764): the water plane texture and the river, track and water-decoration textures are
@@ -81,6 +86,14 @@ Scope and limits, so nothing here is a hidden rule:
   third larger for a chained texture. A model re-admitted during play (after a GPU eviction) gets
   the authored levels back, not the generated ones: a regeneration costs 16-218 ms a texture on the thread that asks,
   and play does not pay it. That ship looks as it did before this rule until the next load.
+- The space renderer is the exception, because ships share it with the sky: its loader (`reload_space_texture`) makes the
+  generated levels again, in the way the source records (`assets::Source::generated_chain`: plain, or brightened for a
+  glowing surface). The check after the upload compares every level, and a ship re-admitted during play looks the same.
+- Re-admission happens only while the resources do not fit the card (GM-05), and it reads in the frame that asks. Then the
+  textures with generated levels keep their CPU snapshot. Snapshots already released when a battle runs over budget come back
+  on the upload identity pool, a resource leaves the card once its own are here, and until all are the budget lowers no
+  detail (GM-04, in any renderer) for room that is about to be free. So play never regenerates a chain
+  (`TextureRecipe::keep_generated`).
 
 ## MT-03: chains for the single-level textures of particle systems (legacy EAWR-6724)
 
@@ -92,7 +105,7 @@ Scope and limits, so nothing here is a hidden rule:
 
 | Rule | Presentation contract | Evidence |
 |---|---|---|
-| MT-04 | The space compose (MT-02) also completes the chain of (a) the BaseTexture of the alpha-blended (non-additive transparent) materials, with the plain box chain (the additive materials keep their brightness-compensated chain); (b) every texture a material's family samples besides BaseTexture and its normal maps (gloss, specular, wave, distortion, cloud), with the plain box chain; the family's normal maps keep the normal chain; and (c) the BaseTexture and family textures of the fog-of-war unit surfaces, with the same processing the live compose gives the same materials; and (d) the BaseTexture, wave and distortion textures of the shield and cloak shells, with the plain box chain (built by the read-ahead's loader, since nothing offers them ahead). Each uses the same generator, formats and load-time read-ahead as MT-02: authored levels stay byte for byte, a complete chain or an unsupported format comes back as decoded, and a ship or shell composed during the battle (no read-ahead) still keeps its textures single-level. Mid-battle compositions stay out: a chain costs 16-218 ms a texture, which the battle frame cannot pay. | Debug build: every effect texture request asks for a full chain with the box filter, whichever slot or blend phase it belongs to (legacy EAWR-6725). Repo tests `compose_texture_cache_contracts`, `python_presentation_renderer_space_meshgloss_sky`. |
+| MT-04 | The space compose (MT-02), and the land compose for (a) and (b), also completes the chain of (a) the BaseTexture of the alpha-blended (non-additive transparent) materials, with the plain box chain (the additive materials keep their brightness-compensated chain); (b) every texture a material's family samples besides BaseTexture and its normal maps (gloss, specular, wave, distortion, cloud), with the plain box chain; the family's normal maps keep the normal chain; and (c) the BaseTexture and family textures of the fog-of-war unit surfaces, with the same processing the live compose gives the same materials; and (d) the BaseTexture, wave and distortion textures of the shield and cloak shells, with the plain box chain (built by the read-ahead's loader, since nothing offers them ahead). Each uses the same generator, formats and load-time read-ahead as MT-02: authored levels stay byte for byte, a complete chain or an unsupported format comes back as decoded, and a ship or shell composed during the battle (no read-ahead) still keeps its textures single-level. Mid-battle compositions stay out: a chain costs 16-218 ms a texture, which the battle frame cannot pay. | Debug build: every effect texture request asks for a full chain with the box filter, whichever slot or blend phase it belongs to (legacy EAWR-6725). Repo tests `compose_texture_cache_contracts`, `python_presentation_renderer_space_meshgloss_sky`. |
 | MT-05 | A mesh texture is uploaded with its first image row on top whatever the file's stored row order: a TGA whose descriptor lacks the top-origin bit stores its rows bottom first, and V = 0 samples the top row of the picture. Evidence covers BaseTexture only (one retail capture of the corvette Engine_Glow, the owner's look check of the Remake star destroyer on 11-24); the upload applies the same rule to every family binding, and for the wave and distortion bindings it is unverified. A 164-model survey (stock and Remake) found no bottom-origin TGA in a normal or gloss binding (every such name resolves to a DDS); the only non-base bottom-origin TGAs are the Remake engine-glow wave and distortion textures (MeshShield). | The loader keeps the stored order and records `source_origin`; the mesh and shared-texture upload (`GodotRenderer::Impl::create_texture`) reverses the rows of an uncompressed bottom-origin level on its upload copy (`texture_rows_top_first`); block-compressed data and top-origin files are untouched. Before this rule such a texture sampled upside down: the corvette's Engine_Glow gradient (`Engine_Glow_Fancy_Yellow.tga`) was bright in the cone centre and dark at the rim, a filled cream disc instead of the retail thin ring (legacy EAWR-8308). Repo test `particle_texture_load_contracts`. |
 
 ## MT-06: the galaxy's sunlight-glow textures take the original's own request (legacy EAWR-10103)
@@ -114,3 +127,15 @@ chain (gaps, not covered here).
 | Rule | Presentation contract | Evidence |
 |---|---|---|
 | MT-08 | A galaxy planet surface drawn by the mod's mounted planet effect gets the plain 2x2 box chain for every family texture that is not a normal map (the cloud colour map), as for its base and normal textures. | As MT-02: the debug build's effect texture request asks for a full chain (box). Remake 4.0 ships its map cloud maps (2048 pixels) and its `_gc` planet textures (256 pixels) with one level; without the chain the 25-pixel map discs showed scattered bright points that the retail map at maximum detail (debug build) does not. |
+
+## MT-09: backdrop layers in a space battle are filtered as their own effect declares (legacy EAWR-6779)
+
+| Rule | Presentation contract | Evidence |
+|---|---|---|
+| MT-09 | Every surface of the space backdrop that is drawn by one of the sky's own programs (gloss, additive, sky dome, nebula) is sampled anisotropically when the mounted compiled effect it names declares anisotropic minification, and with plain mipmaps when it declares linear. The level is the render profile's, as in MT-07. The planet body asks for anisotropic sampling with every effect (legacy EAWR-9527), also with the stock one, which declares linear. Backdrop surfaces drawn by a unit adapter keep that adapter's sampling: plain mipmaps for `MeshAlpha`, anisotropic for `Planet_Deathstar`. | The original hands an effect's sampler states to the device unchanged (debug build, S-31). Read from the compiled files on 2026-12-24: the stock effects declare linear, and so do Republic at War's apart from its starfield; the Remake, Awakening of the Rebellion, BFC, Thrawn's Revenge and Alliance at War chains declare anisotropic with a maximum of 16 on the additive, gloss, nebula and planet effects. The Remake's Coruscant is a flat disc about 72,000 units in radius seen edge-on, with the city lights on a second layer (`MeshAdditive2x`) that ships one mip level. Repo test `galactic_scene_contracts`. |
+
+## MT-10. Battle textures and the mounted effect (legacy EAWR-12511)
+
+| Rule | Presentation contract | Evidence |
+|---|---|---|
+| MT-10 | With `gaps`, a battle adapter samples a mipmapped texture anisotropically if the mounted effect's drawn technique requests anisotropic minification for that texture. This includes the fog variant and unit preview. Space installs the requests at population, after the backdrop (MT-09). The mesh names the file even when another adapter draws it. The space battle report counts visible instance surfaces whose material took the filter, before engine culling, in `filtered_battle_surfaces`. The render profile sets the level as in MT-07. Every other texture keeps its adapter's filter. The stock files ask for no change. Translated passes already use their own sampler states. The developer control `off` reads no effect versions. When the translator cannot run, no filter is requested either (SAC-41). | The original passes the sampler states to the device (debug build, S-31). The Remake chain requests 16Ãƒâ€” on ship hulls and tree foliage. CEV-04 and CEV-06 supply the texture names from the same read as the filter fingerprint. Tests `effect_version_contracts`, `shader_routes_contracts` and `legacy_family_contracts`. |

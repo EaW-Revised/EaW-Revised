@@ -6,6 +6,18 @@
 
 namespace eawr::presentation::space {
 
+// The radius a sphere needs after a placement with these three columns. A part that hangs turned on a stretched object reaches
+// further along a diagonal than along any one column, so this bounds the largest stretch in every direction. It is exact, the
+// longest column, when the columns stand square to each other.
+[[nodiscard]] inline float stretched_radius(const float radius, const std::array<float, 3>& x, const std::array<float, 3>& y,
+    const std::array<float, 3>& z) noexcept {
+    const auto along = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+    };
+    const float xy = along(x, y), xz = along(x, z), yz = along(y, z);
+    return radius * std::sqrt(std::max({along(x, x) + xy + xz, along(y, y) + xy + yz, along(z, z) + xz + yz}));
+}
+
 // Whether a drawn ship can reach the screen, in the render basis: a sphere at `centre`, swept by
 // `sweep` for the shadow it casts. Conservative: false only when both ends of the capsule lie outside
 // the same plane of the camera's widened frustum (near at the eye, no far plane).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require five identical P0-03 target outputs and agreement with frozen oracles."""
+"""Require identical P0-03 outputs from every CI target and agreement with frozen oracles."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ import eawr_evidence_io  # noqa: E402
 
 
 EXPECTED_TARGETS = (
-    "windows-clang",
     "linux-x64-gcc",
     "linux-x64-clang",
     "linux-arm64-gcc",
 )
+# CI has no native Windows target (owner decision 2026-12-24); an explicit --target may still name one.
+KNOWN_TARGETS = (*EXPECTED_TARGETS, "windows-clang")
 ARTIFACT_PREFIX = "math-evidence-"
 PAYLOAD_NAMES = ("digest.txt", "vectors.csv")
 
@@ -31,12 +32,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target",
         action="append",
-        choices=EXPECTED_TARGETS,
+        choices=KNOWN_TARGETS,
         dest="targets",
         metavar="TARGET",
         help=(
             "target identity to compare; repeat for an explicit reduced local set "
-            "(default: require all five CI targets)"
+            "(default: require all three CI targets)"
         ),
     )
     return parser.parse_args()

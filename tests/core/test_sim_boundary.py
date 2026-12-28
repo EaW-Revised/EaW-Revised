@@ -111,6 +111,24 @@ def main() -> int:
                 print(f"FAIL authoritative guard {relative}: {result.stdout}", file=sys.stderr)
                 failures += 1
 
+        # Campaign code is outside the numeric boundary, but its decisions may not follow the process locale (#6706).
+        for relative, body, line in (
+            ("src/campaign/new_rules.cpp", "// std::isspace( in a comment\nbool space(char c) { return std::isspace(c); }", 2),
+            ("include/eawr/campaign/new_rules.hpp", "inline auto fold = &std::tolower;", 1),
+            ("src/campaign/new_rules.cpp", "double value(const char* c) { return std::strtod(c, nullptr); }", 1),
+            ("src/campaign/new_rules.cpp",
+             "constexpr int big = 1'000'000; /* toupper(\n */ double half = 0.5; // isalnum(c)\n"
+             "auto text = \"tolower(\"; auto quote = '\"'; auto ok = core::ascii_lower('A');", 0),
+        ):
+            path = sandbox / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+            result = invoke(checker, sandbox, args.clang, path)
+            rejected = f"{relative}:{line}:" in result.stdout and "SIM_BOUNDARY_LOCALE" in result.stdout
+            if (result.returncode == 0) != (line == 0) or (line and not rejected):
+                print(f"FAIL campaign locale {relative}: {result.stdout}", file=sys.stderr)
+                failures += 1
+
     return 0 if failures == 0 else 1
 
 

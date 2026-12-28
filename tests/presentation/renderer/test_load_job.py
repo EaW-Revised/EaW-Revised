@@ -53,12 +53,19 @@ class LoadJobContracts(unittest.TestCase):
             self.assertIn("OffloadedStages order, failure, cancel, recording and poll PASS", ran.stdout)
 
     def test_attract_offload_is_gated_and_stages_stay_off_the_engine(self):
-        # The worker runs stages 1-3 only; they must name no engine object (checklist 1) and no view options.
+        # The worker runs the stages before the setup; they must name no engine object (checklist 1) and no view options.
         local = (ROOT / "apps/viewer/src/battle_source_local.cpp").read_text(encoding="utf-8")
-        stages_1_to_3 = local.split("stages.push_back", 1)[1].split("// 4: the AI scripts", 1)[0]
+        worker_stages = local.split("stages.push_back", 1)[1].split("// 5: the setup", 1)[0]
+        internal = (ROOT / "apps/viewer/src/battle_source_internal.hpp").read_text(encoding="utf-8")
+        self.assertIn("local_worker_stages = 5;", internal)
+        # `stages.push_back` calls of the worker part: the first one is consumed by the split above.
+        self.assertEqual(worker_stages.count("stages.push_back") + 1, 5)
         for forbidden in ("godot::", "UtilityFunctions", "RenderingServer", "ResourceLoader", "MenuTimeline",
                           "options_.attract_ai", "options_.skirmish.map", "draw_bindings_"):
-            self.assertNotIn(forbidden, stages_1_to_3, forbidden)
+            self.assertNotIn(forbidden, worker_stages, forbidden)
+        # The stage bodies read no option of the view: what they need is copied on the main thread.
+        bodies = worker_stages.split("// 4: the AI scripts", 1)[1].split("stages.push_back", 1)[1]
+        self.assertNotIn("options_.", bodies)
         stages = (ROOT / "apps/viewer/src/offloaded_stages.hpp").read_text(encoding="utf-8")
         for forbidden in ("godot::", "godot_cpp", "MenuTimeline"):
             self.assertNotIn(forbidden, stages)
@@ -69,6 +76,60 @@ class LoadJobContracts(unittest.TestCase):
         self.assertIn("OffloadedStages::run_guarded(stage, run->failure)", prepare)
         ready = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
         self.assertIn("load_offload = separate", ready)
+
+    def test_early_preparation_builds_the_scripts_for_single_player_only(self):
+        local = (ROOT / "apps/viewer/src/battle_source_local.cpp").read_text(encoding="utf-8")
+        early = local.split("std::optional<SkirmishEarly> prepare_skirmish_head(", 1)[1].split("\n}\n", 1)[0]
+        scripts = early.split("prep->head_done = true;", 1)[1]
+        self.assertLess(scripts.index("if (!request.multiplayer)"), scripts.index("head_scoring("))
+        self.assertLess(scripts.index("head_scoring("), scripts.index("head_ai_scripts("))
+        # Each part stops for a dropped preparation; a failed part is left for its own stage, which reports it.
+        self.assertEqual(scripts.count("if (cancelled.load()) return std::nullopt;"), 2)
+        # The stages use the same functions, so a battle gets the same scripts either way; a part that exists is not built twice.
+        stages = local.split("// 4: the AI scripts", 1)[1].split("// 5: the setup", 1)[0]
+        self.assertIn("head_scoring(**holder,", stages)
+        self.assertIn("head_ai_scripts(**holder,", stages)
+        self.assertIn("if (prep.scoring) return true;", local)
+        self.assertIn("if (prep.ai) return true;", local)
+        self.assertNotIn("BattleScoring::create", stages)
+
+    def test_early_preparation_makes_the_effects_beside_the_scripts(self):
+        def source(name):
+            return (ROOT / "apps/viewer/src" / name).read_text(encoding="utf-8")
+
+        local = source("battle_source_local.cpp")
+        early = local.split("std::optional<SkirmishEarly> prepare_skirmish_head(", 1)[1].split("\n}\n", 1)[0]
+        scripts = early.split("prep->head_done = true;", 1)[1]
+        # Single player only, on its own thread before the scripts, into the preparation's model store; joined or handed over last.
+        order = [scripts.index(text) for text in ("if (!request.multiplayer)", "std::make_shared<BattleEffectsAhead>(",
+                 "store = params.store", "head_scoring(", "head_ai_scripts(", "finish_or_hand_over(*prep->effects")]
+        self.assertEqual(order, sorted(order))
+        # The job retains both immutable inputs while the load worker transfers its own handles.
+        self.assertIn("tables = prep->tables, session = prep->content", scripts)
+        self.assertIn("data->prepare_data(*tables, session->combat", scripts)
+        for header in ("battle_source_internal.hpp", "live_session_view.hpp"):
+            self.assertIn("std::shared_ptr<const units::UnitTables> tables_", source(header))
+            self.assertIn("std::shared_ptr<const skirmish::SessionContent> content_", source(header))
+        stages = local.split("// 4: the AI scripts", 1)[1]
+        self.assertNotIn("wait_inputs_read(", stages)
+        self.assertLess(stages.index("(*holder)->effects->stop()"), stages.index("tables_ = std::move(tables);"))
+        self.assertLess(stages.index("tables_ = std::move(tables);"), stages.index("effects_ahead_ = std::move(local->effects);"))
+        # Declared last, so a dropped preparation stops the job before its tables go away.
+        prep = local.split("struct LocalPrep final {", 1)[1].split("\n};", 1)[0]
+        self.assertTrue(prep.rstrip().endswith("std::shared_ptr<BattleEffectsAhead> effects;"))
+        # The battle adopts that data, or makes its own.
+        load = source("map_mode_ready_population.cpp")
+        self.assertIn("effects_job->ahead = state.live_session->take_effects_ahead();", load)
+        self.assertIn("if (!effects_job->ahead) effects_job->own =", load)
+        order = [load.index(text) for text in ("!ahead->done()", "state->battle_effects->adopt(",
+                 "state->battle_effects->finish_prepare()", "state->live_session->attach_projectile_models(")]
+        self.assertEqual(order, sorted(order))
+        order = [load.index(text) for text in ("live section battle input and fog", "live section battle fog",
+                 "state.prepare_battle_audio(", "join_battle_effects(state, queue_copy, *effects_job)")]
+        self.assertEqual(order, sorted(order))
+        # The data half names no engine object.
+        for forbidden in ("godot::", "godot_cpp", "backend_", "MenuTimeline"):
+            self.assertNotIn(forbidden, source("battle_effects_data.hpp"))
 
     def test_mode_cancels_before_renderer_teardown_and_gameplay_stays_synchronous(self):
         assets = (ROOT / "apps/viewer/src/map_mode_assets.cpp").read_text(encoding="utf-8")

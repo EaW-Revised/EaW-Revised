@@ -51,7 +51,7 @@ namespace eawr::presentation::godot_backend::legacy::mesh_bump_reflect_colorize 
 
 inline constexpr std::string_view shader_head = R"GODOT(
 shader_type spatial;
-render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
+render_mode unshaded, fog_disabled, depth_draw_always, depth_test_default, cull_back;
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D NormalTexture : filter_linear_mipmap, repeat_enable;

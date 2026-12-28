@@ -27,20 +27,27 @@ void set(Matrix4& matrix, const std::size_t row, const std::size_t column, const
 // Little-endian float components of one candidate mini (at most a float3).
 using Components = std::array<float, 3>;
 
-// Judges the first occurrence of `id` by shape only and counts the rest.
+// Reads every occurrence of `id` in input order (R-DEC-02): the last one that holds all the expected bytes
+// supplies the value, as a prefix when the mini is longer (R-DEC-03). A short scalar changes nothing, while a
+// short three-float mini fails the field even beside a readable one, as it fails the retail map load (R-DEC-04).
 [[nodiscard]] CandidateFieldResult read_field(std::span<const RawField> fields, const std::uint32_t id,
                                               const std::size_t expected_size, Components& components) noexcept {
     CandidateFieldResult result;
     result.id = id;
     result.expected_size = expected_size;
+    const bool scalar = expected_size == 4U;
+    std::optional<std::size_t> readable;
+    std::optional<std::size_t> refused;
     for (std::size_t ordinal = 0; ordinal < fields.size(); ++ordinal) {
         if (fields[ordinal].id != id) continue;
-        if (result.occurrence_count++ == 0) result.selected_ordinal = ordinal;
+        ++result.occurrence_count;
+        (fields[ordinal].bytes.size() >= expected_size ? readable : refused) = ordinal;
     }
+    result.selected_ordinal = refused && (!readable || !scalar) ? refused : readable;
     if (!result.selected_ordinal) return result;
     const std::span<const std::byte> bytes = fields[*result.selected_ordinal].bytes;
     result.observed_size = bytes.size();
-    if (bytes.size() != result.expected_size) {
+    if (bytes.size() < result.expected_size) {
         result.status = CandidateFieldStatus::wrong_size;
         return result;
     }
@@ -348,6 +355,18 @@ Matrix4 render_to_source(const Matrix4& matrix) noexcept {
 IrradianceMatrices render_to_source(const IrradianceMatrices& matrices) noexcept {
     return {{render_to_source(matrices.rgb[0]), render_to_source(matrices.rgb[1]),
              render_to_source(matrices.rgb[2])}};
+}
+
+BackgroundIrradiance background_irradiance(const IrradianceMatrices& all, const IrradianceMatrices& fill,
+    const std::array<float, 3>& ambient) noexcept {
+    BackgroundIrradiance result;
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        for (std::size_t index = 0; index < 16; ++index)
+            result.all.rgb[channel][index] = all.rgb[channel][index] - fill.rgb[channel][index];
+        result.all.rgb[channel][15] += ambient[channel];
+        result.fill.rgb[channel][15] = ambient[channel];
+    }
+    return result;
 }
 
 std::array<float, 4> object_space_light_vector(const Vec3 toward_light, const std::array<float, 16>& model_inverse) noexcept {

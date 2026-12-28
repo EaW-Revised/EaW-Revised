@@ -138,9 +138,10 @@ void test_canonical_encoder_oracle(const std::string& fixtures) {
     state.projectile_collection.update(members, 2);
     state.durability.damage.emplace();
     state.motion.avoidance.emplace();
-    state.projectiles.resize(131);
-    for (std::size_t index = 0; index < state.projectiles.size(); ++index) state.projectiles[index].id = index + 1;
-    state.squadrons.push_back({});
+    std::vector<tactical::Projectile> projectiles(131);
+    for (std::size_t index = 0; index < projectiles.size(); ++index) projectiles[index].id = index + 1;
+    state.projectiles = std::move(projectiles);
+    state.squadrons = std::vector<tactical::Squadron>(1);
     state.spawners.emplace(1, tactical::SpawnerState{});
     state.spins.push_back({});
     state.free_garrisons.push_back({});
@@ -260,6 +261,6 @@ void test_canonical_encoder_oracle(const std::string& fixtures) {
     check("no units with retained container state");
     state.collection.update({}, 3);
     state.projectile_collection.update({}, 3);
-    state.crafts.clear(); state.minds.clear(); state.projectiles.clear();
+    state.crafts.clear(); state.minds.clear(); state.projectiles = {};
     check("empty record ranges and retained collection history");
 }

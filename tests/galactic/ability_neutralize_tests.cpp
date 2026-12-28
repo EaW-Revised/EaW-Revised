@@ -7,12 +7,22 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/galactic/ability_host.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
+#include "eawr/units/unit_tables.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <utility>
 using eawr::testing::take;
 
@@ -343,14 +353,251 @@ void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
             "a computer-controlled victim owner is told nothing; the human acting owner is");
     }
 }
+// #11418 (WGCH-223): a lone stealth unit does not discover the planet it orbits (WGUI-01), and a mod's choice popup is exactly
+// that: a stealth neutralizer a script spawns and activates over a planet the player never discovered, with one hero-priced
+// dummy per option. The script's menu opens, is shown and carries out the choice; the human's own order there stays refused (#7426).
+void undiscovered_planet(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    auto config = setup();
+    config.ability_host->profiles[0].ground_activated = {gc::AbilityKind::hero_neutralization};
+    auto& observer = ability_fixture::add_observer(config, 2, {1000});
+    const auto planet = config.planets[0].id;
+    for (auto& record : observer.records) if (record.player == 2 && record.planet == planet) record.discovered = false;
+    {
+        // The bare galaxy session has no owner for lost heroes; without this handler it refuses every choice.
+        std::vector<eawr::sim::EntityId> lost;
+        auto world = take(gc::GalacticSession::create(config));
+        world.set_ability_consumption_handler([&](const gc::HeroDefeat& defeat) {
+            lost.push_back(defeat.id); return eawr::core::Result<void>::success(); });
+        take(world.deploy_script_ability(2, neutralizer(config), planet));
+        hashes.push_back(world.state_sha256());
+        const auto shown = world.snapshot();
+        const auto* menus = shown->hero_action_menus();
+        const bool offered = menus && menus->player == 2 && menus->planet == planet && menus->neutralization
+            && menus->neutralization->size() == 1 && menus->neutralization->front().live_prepared;
+        expect(offered, "a script's neutralizer opens the human's menu at an undiscovered planet");
+        if (offered) {
+            take(world.submit({{world.completed_tick(), {2}, 1},
+                gc::ExecutePreparedAbility{*menus->neutralization->front().live_prepared}}));
+            hashes.push_back(take(world.step(pool)).state_hash.get());
+            const auto after = world.snapshot();
+            const auto& results = world.ability_state()->results;
+            expect(lost == std::vector{victim(config), neutralizer(config)} && after->player_economy()->players[1].credits == f(950)
+                && results.size() == 1 && results[0].outcome == gc::AbilityOutcome::purchased,
+                "the option chosen in the script's menu is carried out");
+        }
+    }
+    auto game = take(eawr::campaign::GameSession::create(config));
+    order(game, 1, gc::PrepareGalacticAbility{neutralizer(config), planet, gc::AbilityKind::hero_neutralization});
+    hashes.push_back(take(game.step(pool)).state_hash.get());
+    expect(refusal(game) == gc::GalacticRejectReason::ability_target_undiscovered && game.galaxy().ability_state()->preparations.empty()
+        && !game.galaxy().snapshot()->hero_action_menus(), "a human's own neutralizer at an undiscovered planet is still refused");
+}
+// WGCH-134 / WST-84: a successful neutralization reaches every plot as STORY_GENERIC "hero_neutralized", whoever acts. A menu
+// that opens, a refused execution and a hunter the planet captures (WGCH-25) say nothing.
+gc::story::EventDef heard(const char* name, const char* text) {
+    gc::story::EventDef e; e.name = name; e.type = "STORY_GENERIC"; e.params[0] = {text}; e.perpetual = true;
+    e.reward_type = "TRIGGER_AI"; e.reward_params[0] = {"Kill"};
+    return e;
+}
+void story_moment(const eawr::sim::PartitionExecutor& pool) {
+    namespace st = gc::story;
+    const auto play = [&](gc::GalacticSetup config, const bool human) {
+        auto game = take(eawr::campaign::GameSession::create(config));
+        st::SubPlotDef hunter, victims;
+        hunter.name = "Hunter.xml"; hunter.owner = 2;
+        hunter.events = {heard("KILL", "Hero_Neutralized"), heard("OTHER", "hero_neutralised")};
+        victims.name = "Victim.xml"; victims.owner = 1; victims.events = {heard("LOSS", "HERO_NEUTRALIZED")};
+        take(game.install_story({}, {{1, "a.xml"}, {2, "b.xml"}}, {hunter, victims}));
+        std::vector<std::string> fired;
+        const auto step = [&] { for (const auto& row : take(game.step(pool)).story_triggers) fired.push_back(row.event); };
+        if (human) order(game, 1, gc::PrepareGalacticAbility{neutralizer(config), config.planets[0].id, gc::AbilityKind::hero_neutralization});
+        else order(game, 1, gc::DeployGroundAbility{neutralizer(config), config.planets[0].id});
+        step();
+        if (human) {
+            expect(fired.empty(), "the neutralization menu opening is no story moment");
+            order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0)});
+            step();
+        }
+        std::sort(fired.begin(), fired.end());
+        return fired;
+    };
+    const std::vector<std::string> both{"KILL", "LOSS"};
+    expect(play(setup(), true) == both, "a human's neutralization fires hero_neutralized once in every owner's plot");
+    auto ai = setup(); ai.ability_host->profiles[0].ground_activated = {gc::AbilityKind::hero_neutralization};
+    for (auto& row : ai.economy_corruption->players) if (row.player == 2) row.human = false;
+    expect(play(ai, false) == both, "a computer player's neutralization fires it too");
+    auto poor = setup(); poor.player_economy->players[1].credits = f(10);
+    expect(play(poor, true).empty(), "a neutralization the player cannot pay fires nothing");
+    auto captured = setup(); captured.ability_host->profiles[0].named = false;
+    for (auto& row : captured.ability_host->theft_planets) row.auto_capture_minor = true;
+    expect(play(captured, true).empty(), "a hunter the planet captures neutralized nobody and fires nothing");
+}
+// WGCH-134 / WST-31: the same moment first reports the hunter as landed. STORY_LAND_ON names the planet and no fleet, so an
+// owner filter and a list of required types are not read; STORY_DEPLOY names the hunter's type and the planet, and an event
+// that leaves either list empty never fires. hero_neutralized comes last. Every active plot hears all three.
+std::string story_landing(const eawr::sim::PartitionExecutor& pool) {
+    namespace st = gc::story;
+    using Names = std::vector<std::string>;
+    const auto event = [](const char* name, const char* type, Names first = {}, Names second = {}, Names third = {}) {
+        st::EventDef e; e.name = name; e.type = type; e.perpetual = true;
+        e.params[0] = std::move(first); e.params[1] = std::move(second); e.params[2] = std::move(third);
+        e.reward_type = "TRIGGER_AI"; e.reward_params[0] = {name};
+        return e;
+    };
+    const auto plot = [](const char* name, const gc::PlayerId owner, std::vector<st::EventDef> events) {
+        st::SubPlotDef p; p.name = name; p.owner = owner; p.events = std::move(events); return p;
+    };
+    std::string hashes;
+    const auto play = [&](const gc::GalacticSetup& config, const std::vector<st::SubPlotDef>& plots, const bool human) {
+        auto game = take(eawr::campaign::GameSession::create(config));
+        const auto here = config.planets[0].id;
+        game.set_story_identities({{here, "Here"}, {config.planets[1].id, "There"}}, {{1, "Alpha"}, {2, "Beta"}}, {{1000, "Hunter"}}, {});
+        st::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}};
+        names.relations[{1, 2}] = names.relations[{2, 1}] = st::Config::Relation::enemy;
+        take(game.install_story(names, {{1, "a.xml"}, {2, "b.xml"}}, plots));
+        Names fired;
+        const auto step = [&] { for (const auto& row : take(game.step(pool)).story_triggers) fired.push_back(row.event); };
+        if (human) order(game, 1, gc::PrepareGalacticAbility{neutralizer(config), here, gc::AbilityKind::hero_neutralization});
+        else order(game, 1, gc::DeployGroundAbility{neutralizer(config), here});
+        step();
+        if (human) {
+            expect(fired.empty(), "the neutralization menu opening lands nobody");
+            order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0)});
+            step();
+        }
+        hashes += game.state_sha256();
+        return fired;
+    };
+    auto ai = setup(); ai.ability_host->profiles[0].ground_activated = {gc::AbilityKind::hero_neutralization};
+    for (auto& row : ai.economy_corruption->players) if (row.player == 2) row.human = false;
+
+    const std::vector<st::SubPlotDef> ordered{plot("Order.xml", 2, {event("SAID", "STORY_GENERIC", {"hero_neutralized"}),
+        event("SENT", "STORY_DEPLOY", {"hunter"}, {"here"}), event("LANDED", "STORY_LAND_ON", {"here"})})};
+    const Names in_order{"LANDED", "SENT", "SAID"};
+    expect(play(setup(), ordered, true) == in_order, "a human's neutralization reports land-on, then deploy, then hero_neutralized");
+    expect(play(ai, ordered, false) == in_order, "and so does a computer player's");
+
+    // Without a STORY_GENERIC event anywhere: the landing is still told, here to the victim's plot.
+    const std::vector<st::SubPlotDef> matching{plot("Match.xml", 1, {event("ANYWHERE", "STORY_LAND_ON"),
+        event("FRIENDS", "STORY_LAND_ON", {"Here"}, {"FILTER_FRIENDLY_ONLY"}), event("SHIPS", "STORY_LAND_ON", {"Here"}, {}, {"Nobody"}),
+        event("ELSEWHERE", "STORY_LAND_ON", {"There"}), event("HUNTER", "STORY_DEPLOY", {"Someone", "Hunter"}, {"There", "Here"}),
+        event("STRANGER", "STORY_DEPLOY", {"Someone"}, {"Here"}), event("AWAY", "STORY_DEPLOY", {"Hunter"}, {"There"}),
+        event("NO_PLANET", "STORY_DEPLOY", {"Hunter"}), event("NO_HERO", "STORY_DEPLOY", {}, {"Here"}), event("NOTHING", "STORY_DEPLOY")})};
+    auto heard_there = play(setup(), matching, true);
+    std::sort(heard_there.begin(), heard_there.end());
+    expect(heard_there == Names{"ANYWHERE", "FRIENDS", "HUNTER", "SHIPS"},
+        "a landing without a fleet reads no owner filter and no ship list; a deploy event needs its hero and its planet");
+
+    auto poor = setup(); poor.player_economy->players[1].credits = f(10);
+    expect(play(poor, ordered, true).empty(), "a neutralization the player cannot pay lands nobody");
+    auto captured = setup(); captured.ability_host->profiles[0].named = false;
+    for (auto& row : captured.ability_host->theft_planets) row.auto_capture_minor = true;
+    expect(play(captured, ordered, true).empty(), "a hunter the planet captures is not reported as landed");
+    return hashes;
+}
+// The original sends the notice in the call that then removes the hunter, so a script sees both or neither. A mod's mission
+// counts a kill only when the flag is up and fewer hunters are left than at its previous look (legacy #12272).
+constexpr std::string_view kill_script = R"LUA(
+require("KillProbe")
+Kills = 0
+Missed = 0
+Looks = 0
+function main()
+    local player = Find_Player("Beta")
+    local last = table.getn(Find_All_Objects_Of_Type("Hunter", player))
+    while true do
+        local left = table.getn(Find_All_Objects_Of_Type("Hunter", player))
+        if Check_Story_Flag(player, "Kill", nil, true) then
+            if left < last then Kills = Kills + 1 else Missed = Missed + 1 end
+        end
+        last = left
+        Looks = Looks + 1
+        coroutine.yield(true)
+    end
+end
+)LUA";
+std::string counted_kills(const std::size_t workers, const std::filesystem::path& root) {
+    namespace st = gc::story;
+    namespace auth = eawr::script::authoritative;
+    namespace cpn = eawr::campaign;
+    constexpr eawr::sim::EntityId second_victim = 60000, second_hunter = 60001;
+    auto config = setup();
+    config.fleets[0].members.push_back({second_victim, 1000}); config.fleets[1].members.push_back({second_hunter, 1000});
+    config.census->objects.push_back(ability_fixture::census_actor(second_victim, 1000, 1, config.planets[0].id, config.fleets[0].id));
+    config.census->objects.push_back(ability_fixture::census_actor(second_hunter, 1000, 2, config.planets[0].id, config.fleets[1].id));
+    std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+
+    const auto folder = root / ("w" + std::to_string(workers));
+    std::filesystem::remove_all(folder);
+    const auto write = [&](const std::filesystem::path& path, std::string_view body) {
+        std::filesystem::create_directories(path.parent_path()); std::ofstream(path, std::ios::binary) << body; };
+    write(folder / "scripts" / "library" / "killprobe.lua", "function Base_Definitions() end\nfunction Story_Event_Trigger(name) end\n");
+    write(folder / "scripts" / "story" / "Kill_Script.lua", kill_script);
+    eawr::vfs::MountSpec mount; mount.layer_id = "neutralize-" + std::to_string(workers); mount.data_root = folder;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+
+    st::SubPlotDef plot; plot.name = "S.xml"; plot.owner = 2; plot.script = "Kill_Script"; plot.events = {heard("KILL", "hero_neutralized")};
+    const std::vector<st::SubPlotDef> plots{plot};
+    const auto content = take(cpn::GalacticStoryScripts::load(files, plots));
+    cpn::GalacticStoryPlayers players;
+    players.factions = {"Alpha", "Beta"}; players.players = {{1, "Alpha"}, {2, "Beta"}}; players.types = {{"Hunter", 1000}};
+    players.object_query_catalog = std::make_shared<const cpn::GalacticObjectQueryCatalog>(
+        take(cpn::make_galactic_object_query_catalog(eawr::units::UnitTables{}, players.types)));
+    auth::SessionConfig clock; clock.seed = config.seed; clock.galactic_clock = true; clock.tick_duration = {1, 30};
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    std::optional<cpn::GameSession> game; // the scripts read the world of the step that serves them
+    auto ai = take(auth::ScriptScheduler::create(clock, {}));
+    auto story = take(cpn::create_galactic_story_scheduler(*content, clock, false, players, [&game] { return game->galaxy().snapshot(); }, {}, link));
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(story, *content, notes));
+    expect(notes.empty(), "the counting script starts");
+    st::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}};
+    game.emplace(take(cpn::GameSession::create(config)));
+    take(game->install_story(names, {{2, "p.xml"}}, plots));
+    take(game->install_galactic_scripts(std::move(ai), std::move(story)));
+    game->bind_story_scripts(content);
+    take(game->connect_story_link(link));
+
+    const eawr::platform::ThreadWorkerAdapter pool(workers);
+    const auto step = [&](const int count) {
+        for (int i = 0; i < count; ++i) for (const auto& row : take(game->step(pool)).diagnostics)
+            if (row.code.find("SCRIPT") != std::string::npos) std::cerr << "script diagnostic: " << row.message << '\n';
+    };
+    const auto read = [&](std::string_view name) {
+        const auto value = take(game->galactic_scripts()->story_scheduler().read_global(content->find("S.xml")->instance, name));
+        const auto* n = value ? std::get_if<eawr::script::numeric::LuaNumber>(&value->data) : nullptr;
+        return n ? static_cast<std::int64_t>(static_cast<std::int32_t>(*n)) : std::int64_t{-1};
+    };
+    step(3);
+    std::uint64_t sequence = 0; std::int64_t kills = 0;
+    for (const auto hunter : {neutralizer(config), second_hunter}) {
+        order(*game, ++sequence, gc::PrepareGalacticAbility{hunter, config.planets[0].id, gc::AbilityKind::hero_neutralization});
+        step(1);
+        const auto& menus = game->galaxy().ability_state()->preparations;
+        const auto menu = std::find_if(menus.begin(), menus.end(), [&](const auto& row) { return row.actor == hunter && row.open; });
+        if (menu == menus.end()) throw std::runtime_error("the hunter has no neutralization menu");
+        const auto looks = read("Looks");
+        order(*game, ++sequence, gc::ExecutePreparedAbility{gc::prepared_ability(*menu, 0)});
+        step(1);
+        expect(!present(*game, hunter) && read("Looks") == looks + 1, "the script looks once in the step that removes the hunter");
+        expect(read("Kills") == ++kills, "and sees the flag and the missing hunter together");
+    }
+    step(3);
+    expect(read("Kills") == 2 && read("Missed") == 0 && !game->story_engine()->ai_flag(2, 0, "Kill"), "two kills are counted, each once");
+    return game->state_sha256();
+}
 } // namespace
-int case_galactic_ability_neutralize_tests() {
+int case_galactic_ability_neutralize_tests(int argc, char** argv) {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); advisor_lines(one);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); undiscovered_planet(one, baseline); advisor_lines(one);
+        const auto root = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("ability-neutralize");
+        story_moment(one); const auto landed = story_landing(one); const auto counted = counted_kills(1, root);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); undiscovered_planet(pool, hashes);
             expect(hashes == baseline, "neutralization effects, draws and restore hashes equal on 1/2/4/8");
+            expect(story_landing(pool) == landed, "a reported landing leaves the same state on 1/2/4/8");
+            expect(counted_kills(workers, root) == counted, "the counted kills leave the same state on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;

@@ -1,4 +1,5 @@
 #include "eawr/skirmish/ai.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/skirmish/placement.hpp"
@@ -77,6 +78,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     setup.domain = start.setup.domain; // #3207 G1-b: a land start mounts the land mode (space is the default)
     setup.seed = start.setup.seed;
     setup.content.catalog_types = inputs.catalog_types;
+    setup.content.catalog_tech_levels = inputs.catalog_tech_levels;
     setup.sfx_event_names = inputs.sfx_event_names;
     setup.allow_special_weapons = start.match.allow_superweapons;
     // Spawn_Special_Weapon stands its object at the map's special-weapon source: the first source object in map data order
@@ -97,6 +99,8 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     // force, a faction with no player) and is no object either: the original deletes it at the start (BHR-09).
     for (const auto& placement : inputs.placements) {
         if (!(placement.hint_behavior || !placement.hint.empty()) || placement.type.empty()) continue;
+        // WGT-121: a consumed source cannot leave a marker hint in the script world.
+        if (start.setup.skirmish && start.setup.skirmish->campaign_origin && !placement.map_load_spawns.empty()) continue;
         if (!placement.marker && is_map_object_placement(placement)
             && std::none_of(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) { return unit.record == placement.record; }))
             continue;
@@ -127,6 +131,8 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     // stays out.
     for (const auto& placement : inputs.placements) {
         if (placement.hint_behavior || !placement.hint.empty() || placement.type.empty() || !placement.position) continue;
+        // WGT-121: a consumed source, a missed draw included, leaves no marker in the script world here either.
+        if (start.setup.skirmish && start.setup.skirmish->campaign_origin && !placement.map_load_spawns.empty()) continue;
         if (is_map_object_placement(placement)) continue;
         if (std::any_of(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) { return unit.record == placement.record; }))
             continue;
@@ -301,6 +307,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.squadron = unit.kind == units::UnitKind::squadron;
         type.craft = unit.squadron_member; // PL-11: category teams leave out squadron members only
         type.squadron_units = static_cast<std::uint32_t>(unit.members.size());
+        if (type.squadron && !unit.team_type.empty() && !core::iequals(unit.team_type, "Team")) type.represented_type = type_id(unit.team_type);
         if (!unit.members.empty()) type.squadron_unit = type_id(unit.members.front().craft);
         // PL-13: a type with squadron units takes the union of its craft's categories and
         // properties and the sum of their combat power at load, in place of its own tags.
@@ -346,6 +353,10 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             weapon.targetable = hardpoint.targetable;
             weapon.destroyable = hardpoint.destroyable;
             if (hardpoint.weapon->range) weapon.range = lua(*hardpoint.weapon->range);
+            if (hardpoint.destroyable && hardpoint.attachment.position) {
+                const auto placed = bound(*hardpoint.attachment.position);
+                weapon.offset = sim::math::Vec3{sim::math::Fixed::from_raw(-placed.y.raw()), placed.x, placed.z};
+            }
             if (projectile != nullptr && projectile->ai_combat_power && numeric_value{} < share_total) {
                 weapon.combat_power = lua(*projectile->ai_combat_power) / share_total * type.combat_power;
             }
@@ -362,6 +373,19 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     setup.content.types.erase(std::remove_if(setup.content.types.begin(), setup.content.types.end(),
                                   [&](const auto& type) { return !listed.insert(type.type_id).second; }),
         setup.content.types.end());
+    // GA-20, AG-12: where names share a type id, the level is that of the unit the battle selected, not of the catalog's first.
+    if (setup.content.catalog_tech_levels && inputs.shared_id_tech_levels && !inputs.shared_id_tech_levels->empty()) {
+        auto levels = *setup.content.catalog_tech_levels;
+        for (const auto& type : setup.content.types) {
+            const auto selected = inputs.shared_id_tech_levels->find(type.name);
+            if (selected == inputs.shared_id_tech_levels->end()) continue;
+            auto at = std::lower_bound(levels.begin(), levels.end(), type.type_id,
+                [](const auto& entry, const sim::tactical::TypeId wanted) { return entry.first < wanted; });
+            if (at != levels.end() && at->first == type.type_id) at = levels.erase(at);
+            if (selected->second) levels.emplace(at, type.type_id, *selected->second);
+        }
+        setup.content.catalog_tech_levels = std::make_shared<const std::vector<std::pair<sim::tactical::TypeId, std::int32_t>>>(std::move(levels));
+    }
     for (const auto& player : start.players) {
         script::foc::AiPlayer entry;
         entry.player = player.player.player_id;
@@ -379,6 +403,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         entry.player_type = ai_player_type(inputs, player);
         setup.players.push_back(std::move(entry));
     }
+    for (const auto& faction : inputs.factions) setup.faction_names.insert(upper(faction.name));
     setup.local_player = inputs.local_player;
     if (!setup.local_player) {
         const auto local = std::find_if(start.players.begin(), start.players.end(),
@@ -413,6 +438,22 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     return setup;
 }
 
+void prepare_departure_ai(script::foc::AiSetup& setup, const SkirmishStart& start, const StartInputs& inputs) {
+    const auto human = [](const StartPlayer& player) { return player.lobby && player.human; };
+    if (std::count_if(start.players.begin(), start.players.end(), human) < 3) return;
+    for (const auto& player : start.players) {
+        if (!human(player)) continue;
+        const auto entry = std::find_if(setup.players.begin(), setup.players.end(),
+            [&](const auto& row) { return row.player == player.player.player_id; });
+        const auto faction = std::find_if(inputs.factions.begin(), inputs.factions.end(),
+            [&](const auto& row) { return upper(row.name) == upper(player.faction); });
+        if (entry == setup.players.end() || entry->ai || faction == inputs.factions.end() || faction->basic_ai.empty()) continue;
+        entry->ai = true; entry->human = false; entry->player_type = faction->basic_ai;
+        setup.departure_players.push_back(entry->player);
+    }
+    std::sort(setup.departure_players.begin(), setup.departure_players.end());
+}
+
 script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs& inputs, const units::UnitTables& tables) {
     // The map's build pads and the structures they construct are decoded apart from the faction forces' tables. The AI type
     // registry (what GameObject.Build and the type queries resolve against) must hold them, exactly as the land start's own
@@ -426,7 +467,8 @@ script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs&
     }
     auto setup = ai_setup(land.start, inputs.common, with_pads ? merged : tables);
     setup.domain = sim::tactical::BattleDomain::land;
-    // The perception grid covers the playable land rectangle (left, top, right, bottom as in the space bounds).
+    // The playable land rectangle (WLEN-39), once a land start supplies the map box, is the box of the point clamp, the ambush
+    // walk and the CELL regions; the threat grid lies over the land fog rectangle instead (PG-01). Left, top, right, bottom.
     if (land.content.land_terrain) {
         if (const auto bounds = land.content.land_terrain->playable_bounds()) {
             setup.bounds = script::foc::AiBounds{lua(bounds->min_x), lua(bounds->max_y), lua(bounds->max_x), lua(bounds->min_y)};

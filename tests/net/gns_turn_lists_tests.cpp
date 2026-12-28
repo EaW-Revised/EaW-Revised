@@ -58,6 +58,19 @@ int main() {
     expect(!cloudflare_server("turn:notcloudflare.com:3478") && !cloudflare_server("turn:cloudflare.com.example.org:3478"), "Look-alike hosts do not count");
     expect(!cloudflare_server("turn:198.51.100.7:3478") && !cloudflare_server("turn:"), "Numeric hosts and a short entry do not count");
 
+    // The "turn-list" line at link start: providers in GNS order, never an address or a credential.
+    const GnsTurnCredentials merged{"turn:198.51.100.1:3478,turn:198.51.100.1:53,turn:203.0.113.9:3478", "cfuser,cfuser,ownuser",
+        "cfpass,cfpass,ownpass", 600s};
+    const std::optional<std::string> own_entries = std::string("turn:203.0.113.9:3478");
+    expect(turn_list_text(merged, own_entries, true) == "TURN servers at link start: 1=cloudflare, 2=cloudflare, 3=own (relay only)",
+        "Each server is named by provider in the order GNS tries them");
+    const auto listed = turn_list_text(merged, own_entries, false);
+    expect(listed.find("198.51.100") == std::string::npos && listed.find("cfpass") == std::string::npos
+        && listed.find("cfuser") == std::string::npos && listed.ends_with("(direct allowed)"), "No address or credential in the line");
+    expect(turn_list_text(merged, std::nullopt, true) == "TURN servers at link start: 1=unclassified, 2=unclassified, 3=unclassified (relay only)",
+        "An endpoint that does not classify names no provider");
+    expect(turn_list_text(std::nullopt, own_entries, false) == "TURN servers at link start: none (direct allowed)", "No credentials: none");
+
     std::cout << "GNS TURN list contracts passed\n";
     return 0;
 }

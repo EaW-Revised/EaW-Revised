@@ -79,6 +79,12 @@ struct ParticleSurfaceShape final {
     [[nodiscard]] bool matches(const particles::VertexStream& stream) const noexcept {
         return vertices != 0 && vertices >= stream.vertices.size() && indices >= stream.indices.size();
     }
+    // A retired emitter's surface serves a new stream when it holds it, and is not so much larger that the
+    // draw would mostly process degenerate triangles.
+    [[nodiscard]] bool reusable_for(const particles::VertexStream& stream) const noexcept {
+        constexpr std::size_t small = 384;
+        return matches(stream) && (indices <= small || indices / 4 <= stream.indices.size());
+    }
     void assign(const particles::VertexStream& stream) noexcept {
         // Grow only from observed demand, with at most 50% spare storage. Unused
         // index slots are degenerate triangles; particle count changes need no new surface.

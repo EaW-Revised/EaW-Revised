@@ -32,6 +32,14 @@
       }
     },
     {
+      "name": "linux-x64-clang-relay",
+      "displayName": "Optional TLS relay / linux-x64-clang-relay",
+      "inherits": "linux-x64-clang-gns",
+      "cacheVariables": {
+        "EAWR_ENABLE_RELAY": "ON"
+      }
+    },
+    {
       "name": "base",
       "hidden": true,
       "binaryDir": "${sourceDir}/out/build/${presetName}",
@@ -144,6 +152,15 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-x64-clang-random-ties",
+      "displayName": "Determinism check: Linux x64 / Clang 18, libc++ with random sort ties (never ships)",
+      "inherits": "linux-x64-clang",
+      "cacheVariables": {
+        "EAWR_ENABLE_SIM_BOUNDARY_CHECK": "OFF",
+        "EAWR_RANDOM_TIES": "ON"
       }
     },
     {
@@ -269,6 +286,11 @@
       "jobs": 4
     },
     {
+      "name": "linux-x64-clang-relay",
+      "inherits": "linux-x64-gcc-relay",
+      "configurePreset": "linux-x64-clang-relay"
+    },
+    {
       "name": "linux-x64-clang-gns",
       "configurePreset": "linux-x64-clang-gns",
       "jobs": 4
@@ -319,6 +341,10 @@
       "configurePreset": "linux-x64-clang"
     },
     {
+      "name": "linux-x64-clang-random-ties",
+      "configurePreset": "linux-x64-clang-random-ties"
+    },
+    {
       "name": "linux-arm64-gcc",
       "configurePreset": "linux-arm64-gcc"
     }
@@ -358,6 +384,11 @@
       "execution": {
         "noTestsAction": "error"
       }
+    },
+    {
+      "name": "linux-x64-clang-relay",
+      "inherits": "linux-x64-gcc-relay",
+      "configurePreset": "linux-x64-clang-relay"
     },
     {
       "name": "linux-x64-clang-gns",

@@ -42,11 +42,15 @@ public:
     bool hardpoint_turret_fire(const WeaponProfile& weapon, const ManualWeaponState& state,
         const CombatUnit& target);
     std::uint64_t hardpoint_turret_steps{}; // HPT-08: deterministic diagnostic; never authoritative state.
-    bool point_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state,
+    bool point_object_turret(std::uint32_t slot, const WeaponProfile& weapon, WeaponState::TurretState& state,
         const CombatUnit& target);
+    [[nodiscard]] static bool is_grenade(const WeaponProfile& weapon) noexcept; // WPJ-43
+    [[nodiscard]] math::Vec3 adjusted_target(const CombatUnit& target); // its position plus Ranged_Target_Z_Adjust
     void point_object_turret_target(BattleDomain domain = BattleDomain::space);
     void advance_object_turret(const ManualTurretProfile& profile, WeaponState::TurretState& state);
     void idle_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state);
+    // The weapon's turret bones as they stand (WDP-07); the weapon must have an object turret.
+    [[nodiscard]] const ManualTurretProfile& object_turret(const WeaponProfile& weapon) const noexcept;
     math::Vec3 object_turret_muzzle(const WeaponProfile& weapon, const WeaponState::TurretState& state,
         math::Vec3 muzzle, bool direction = false);
     [[nodiscard]] CombatState target_state(math::Fixed divert, EntityId formation_target,
@@ -58,7 +62,10 @@ public:
     // object's priority lookup, better() and sticky(). An ordered attack never reaches that decision, so
     // the leader's last-frame direct flag must not protect the held target (better() reads it).
     void land_release_direct() noexcept { state_.direct = false; }
-    [[nodiscard]] bool land_can_engage(const CombatUnit& target);
+    // `body_turns`: LC-31, a target outside a limited turret's arc still counts, as the body will turn to it.
+    [[nodiscard]] bool land_can_engage(const CombatUnit& target, bool body_turns = false);
+    // LC-29/LC-31: on land, whether an object gun's limited turret points at the target from where the body faces now.
+    [[nodiscard]] bool land_turret_bears(const WeaponProfile& weapon, const CombatUnit& target);
 
     // --- shared helpers ---------------------------------------------------------------------
 
@@ -139,8 +146,24 @@ public:
         math::Vec3 point{};
         std::uint32_t hardpoint{no_hardpoint};
     };
+    // What one weapon's aim test holds for every target of a search while the unit stands: its midpoint and reach, and the
+    // sides of its yaw cone as planes through the midpoint. A point the cone admits lies on the inner side of both planes
+    // (a cone up to 180 degrees) or of at least one (wider). No planes: the weapon has no such cone.
+    struct AimScan {
+        enum class Sides : std::uint8_t { none, both, either };
+        math::Vec3 midpoint{};
+        math::Fixed reach{};
+        bool parent_projectile{}; // R-11
+        Sides sides{Sides::none};
+        std::array<std::array<std::int64_t, 3>, 2> planes{};
+    };
+    [[nodiscard]] AimScan aim_scan(const WeaponProfile& weapon, const math::Vec3& midpoint);
+    // True only when no target bone and no hardpoint of the target passes the range and yaw tests of choose_aim. False says
+    // nothing. Reads the box around those points, so its cost does not grow with a test per point.
+    [[nodiscard]] bool parts_out_of_aim(const AimScan& scan, const CombatUnit& target, math::Fixed radius, RangeMetric metric);
+    // With `scan` (aim_scan of the same weapon and midpoint) the result and the draws are the same, found sooner.
     [[nodiscard]] std::optional<Aim> choose_aim(const WeaponProfile& weapon, const math::Vec3& midpoint,
-        const CombatUnit& target, CombatRandom& random, const RangeMetric metric);
+        const CombatUnit& target, CombatRandom& random, const RangeMetric metric, const AimScan* scan = nullptr);
 
     // WDP-05: the weapon bones the unit's running DEPLOY/UNDEPLOY clip has put in place for this frame, read in place;
     // null for a unit with no clip state (the profile's own bones apply).
@@ -163,6 +186,8 @@ public:
     // WFR-01: the weapon's fire range with the unit's fire-range bonus; the object weapon's range is its
     // targeting distance, which the bonus does not touch.
     [[nodiscard]] math::Fixed fire_reach(const WeaponProfile& weapon);
+    // WDF-14: whether the held target puts the unit's own weapon in the "okay to attack" state at this attack distance.
+    [[nodiscard]] bool okay_to_attack(const CombatUnit& held, math::Fixed distance);
 
     // W-10: the shot leads the target, which keeps the velocity of its last frame's move. No lead
     // without a projectile.
@@ -213,39 +238,42 @@ public:
         [[nodiscard]] bool nebula_fogged(const std::size_t index) const override {
             return owner_.unit_.in_nebula && (owner_.unit_.visible_to & (std::uint64_t{1} << index)) == 0;
         }
-        [[nodiscard]] std::vector<OpportunityCandidate> candidates(const std::size_t index) override {
+        [[nodiscard]] std::span<const EntityId> candidates(const std::size_t index) override {
             const auto& weapon = owner_.profile_.weapons[slot_];
             // R-07: box of half extent 1.1 x range on every axis, one player's objects.
             const auto half = math::Fixed::from_raw(owner_.fire_reach(weapon).raw() * 11 / 10);
-            const auto ids = owner_.world_.candidates(owner_.unit_.position, half, owner_.world_.players[index].player_id);
-            std::vector<OpportunityCandidate> result;
-            result.reserve(ids.size());
-            for (const auto id : ids) {
-                const auto* target = owner_.world_.find(id);
-                OpportunityCandidate candidate;
-                candidate.id = id;
-                candidate.suitable = target != nullptr && target->profile != nullptr
-                    && target->profile->valid_target // R-08: valid-type admission precedes turret pointing
-                    && owner_.hostile(*target) && owner_.visible_to_me(*target);
-                // R-08: pads can be hostile and visible while living projectiles cannot hit
-                // them. Reject them before priority and aim so they cannot retain the weapon.
-                candidate.eligible = target != nullptr && target->profile != nullptr
-                    && target->profile->living_projectile_collision && !owner_.restricted(weapon, *target);
-                candidate.priority = target != nullptr ? owner_.priority(*target) : std::nullopt;
-                candidate.opportunity_fire_disabled = target != nullptr && target->opportunity_fire_prevented; // R-08, POF-02
-                result.push_back(candidate);
-            }
-            return result;
+            static thread_local std::vector<EntityId> ids; // one worker's query memory; the scan never nests
+            owner_.world_.candidates(owner_.unit_.position, half, owner_.world_.players[index].player_id, ids);
+            return ids;
+        }
+        [[nodiscard]] OpportunityCandidate candidate(const EntityId id) const override {
+            OpportunityCandidate candidate;
+            candidate.id = id;
+            const auto* target = owner_.world_.find(id);
+            candidate.suitable = target != nullptr && target->profile != nullptr
+                && target->profile->valid_target // R-08: valid-type admission precedes turret pointing
+                && owner_.hostile(*target) && owner_.visible_to_me(*target);
+            // R-08: pads can be hostile and visible while living projectiles cannot hit
+            // them. Reject them before priority and aim so they cannot retain the weapon.
+            candidate.eligible = target != nullptr && target->profile != nullptr
+                && target->profile->living_projectile_collision
+                && !owner_.restricted(owner_.profile_.weapons[slot_], *target);
+            if (!candidate.suitable || !candidate.eligible) return candidate;
+            candidate.priority = owner_.priority(*target);
+            candidate.opportunity_fire_disabled = target->opportunity_fire_prevented; // R-08, POF-02
+            return candidate;
         }
         [[nodiscard]] bool aim_acceptable(const OpportunityCandidate& candidate) override {
             const auto& weapon = owner_.profile_.weapons[slot_];
             const auto* target = owner_.world_.find(candidate.id);
             if (target == nullptr) return false;
-            // WDP-05: the same posed bones the shot leaves from, so a bone the clip has brought into reach admits the target.
-            const auto* bones = owner_.posed_bones(slot_);
-            const auto midpoint = owner_.world_point(owner_.unit_, bones
-                ? owner_.local_midpoint(weapon.has_fire_b, bones->fire_a, bones->fire_b) : owner_.local_midpoint(weapon));
-            return owner_.choose_aim(weapon, midpoint, *target, random_, RangeMetric::spatial).has_value();
+            if (!scan_) {
+                // WDP-05: the same posed bones the shot leaves from, so a bone the clip has brought into reach admits the target.
+                const auto* bones = owner_.posed_bones(slot_);
+                scan_ = owner_.aim_scan(weapon, owner_.world_point(owner_.unit_, bones
+                    ? owner_.local_midpoint(weapon.has_fire_b, bones->fire_a, bones->fire_b) : owner_.local_midpoint(weapon)));
+            }
+            return owner_.choose_aim(weapon, scan_->midpoint, *target, random_, RangeMetric::spatial, &*scan_).has_value();
         }
         [[nodiscard]] bool attempt(const EntityId target, bool) override { return owner_.attempt(slot_, target, random_); }
         [[nodiscard]] std::uint32_t draw_player_start(const std::uint32_t count) override {
@@ -256,6 +284,7 @@ public:
         UnitCombat& owner_;
         std::uint32_t slot_;
         CombatRandom& random_;
+        std::optional<AimScan> scan_{}; // the unit stands while it searches, so one serves every candidate
     };
 
     // Service_Hard_Point_Weapon, one frame (docs/behaviour/space-weapon-fire.md W-rules).
@@ -271,6 +300,8 @@ public:
     [[nodiscard]] math::Fixed member_attack_reach(const CombatUnit& target, const math::Vec3& from);
 
     [[nodiscard]] bool in_attack_range(const CombatUnit& target);
+    // LC-29: land_in_reach from this unit's squad.
+    [[nodiscard]] bool in_squad_reach(const CombatUnit& target, math::Fixed distance, const WeaponProfile* gun = nullptr);
     [[nodiscard]] bool in_immobile_reach(const CombatUnit& target);
 
     [[nodiscard]] Suitability ship_suitable(const CombatUnit& target, BattleDomain domain = BattleDomain::space);

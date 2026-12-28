@@ -131,7 +131,19 @@ BattleMessageLooks battle_message_looks(const data::XmlNode& root) {
     } else {
         fallback("Text_Button_Default_Font_Size", "is absent");
     }
+    // RP-06, WGEP-173 (#9082): stock leaves both unauthored, so only a malformed size is reported.
+    if (const data::XmlNode* node = last_child(root, "Game_Play_UI_Countdown_Font_Name"))
+        looks.countdown_font = std::string(trim(node->raw_text));
+    if (const data::XmlNode* node = last_child(root, "Game_Play_UI_Countdown_Font_Size")) {
+        if (const auto size = integer(node->raw_text); size && *size > 0 && *size <= 200) looks.countdown_font_size = *size;
+        else fallback("Game_Play_UI_Countdown_Font_Size", "is not a point size");
+    }
     return looks;
+}
+
+ComponentFont countdown_font(const BattleMessageLooks& looks, const ComponentFont& banner) {
+    return {looks.countdown_font.empty() ? banner.face : looks.countdown_font,
+        looks.countdown_font_size > 0 ? looks.countdown_font_size : banner.point_size};
 }
 
 ComponentFont command_component_font(const data::ui::CommandBarComponent* component, const BattleMessageLooks& looks) {

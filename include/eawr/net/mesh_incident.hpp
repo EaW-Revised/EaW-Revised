@@ -3,6 +3,7 @@
 #include "eawr/net/mesh_policy.hpp"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -33,6 +34,12 @@ inline constexpr std::string_view kicked = "EAWR-NET-1788";      // the host rem
 // A report row with this value means the pair has no smoothed round trip yet; a pair whose two ends both say so is unknown,
 // and the host defers its timing policy instead of reading it as zero.
 inline constexpr std::uint32_t mesh_rtt_unmeasured = 600'000;
+
+// One seat's proof to another of what it said in the agreement (legacy #12145, #12368): only the two hold the key it is made with, so
+// anybody can deliver it and nobody else can make one. A pledging seat seals its pledge, the decider the whole confirmation. See mesh_seal.
+using MeshSeal = std::array<std::uint8_t, 32>;
+using MeshSeals = std::array<std::optional<MeshSeal>, max_match_seats>; // by the seat it is for
+using MeshSealRows = std::array<MeshSeals, max_match_seats>;            // by the seat that made them
 
 struct MeshIncidentOptions {
     PeerIndex host{};
@@ -75,6 +82,16 @@ struct MeshIncidentOptions {
     // partly back, one broken pair). A seat without a majority (the one that dropped, or an even split) goes on waiting.
     // Empty: only the evidence above decides.
     std::optional<std::chrono::milliseconds> drop_after;
+    // While exactly two seats are active the lowest of them (the host while it is there) decides alone (mesh_decides). It gives the
+    // other seat up like a majority would, on the same clock, and the other seat goes on waiting. Without it a lost pair of two belongs
+    // to the session's ordinary departure.
+    bool host_decides_pair{};
+    // The seal of `statement` (the bytes of a pledge or a confirmation without seals) by `by` for `to`, made with the pair key this
+    // seat shares with the other one of the two; none when it has no such key. Every seat then believes a confirmation only when it is
+    // proven by the seals made for it (MeshIncident::proven), whoever delivers it; without the key it believes none. Empty (rigs
+    // without keys): the decider's own word over its pair is believed. Every online room sets it.
+    std::function<std::optional<MeshSeal>(PeerIndex by, PeerIndex to, std::uint64_t incident,
+        std::span<const std::uint8_t> statement)> seal;
     // Smoothed round trip to a remote seat, milliseconds. Empty reads MessageTransport::link_stats.
     std::function<std::optional<std::uint32_t>(PeerIndex)> rtt_ms;
 };
@@ -106,11 +123,22 @@ struct MeshReportFrame { MeshLinkReport report; std::uint32_t elapsed_ms{}; Mesh
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_report(const MeshLinkReport&, std::uint32_t elapsed_ms, MeshSeats active,
     MeshSeats released = 0, MeshSeats ejected = 0);
 [[nodiscard]] core::Result<MeshReportFrame> decode_mesh_report(std::span<const std::uint8_t>);
-// kind is mesh_proposal_kind or mesh_pledge_kind (a pledge echoes the exact topology snapshot, RTT excluded).
-[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_decision(std::uint8_t kind, const MeshLossDecision&);
-[[nodiscard]] core::Result<MeshLossDecision> decode_mesh_decision(std::uint8_t kind, std::span<const std::uint8_t>);
-[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_confirmation(const MeshLossConfirmation&);
-[[nodiscard]] core::Result<MeshLossConfirmation> decode_mesh_confirmation(std::span<const std::uint8_t>);
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_proposal(const MeshLossDecision&);
+[[nodiscard]] core::Result<MeshLossDecision> decode_mesh_proposal(std::span<const std::uint8_t>);
+// A pledge echoes the exact topology snapshot (RTT excluded), names the seats the pledging seat still hears, and ends with a mask of the
+// seats it carries a seal for and those seals (32 bytes each) in seat order.
+struct MeshPledge { MeshLossDecision decision; MeshSeats present{}; MeshSeals seals{}; };
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_pledge(const MeshPledge&);
+[[nodiscard]] core::Result<MeshPledge> decode_mesh_pledge(std::span<const std::uint8_t>);
+// The confirmation names what every pledging seat still heard and ends with, for every pledging seat, its seals in the form of a pledge.
+// The decider's are over the whole confirmation without seals, the others' over their pledge without seals.
+struct MeshConfirmationFrame { MeshLossConfirmation confirmation; MeshSealRows seals{}; };
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_mesh_confirmation(const MeshLossConfirmation&, const MeshSealRows& seals = {});
+[[nodiscard]] core::Result<MeshConfirmationFrame> decode_mesh_confirmation(std::span<const std::uint8_t>);
+// HMAC-SHA256 over the match, both seats in that order, the incident and the statement, under the pair key of the two. The statement begins
+// with its kind, so a pledge is never read as a confirmation.
+[[nodiscard]] MeshSeal mesh_seal(const std::array<std::uint8_t, 32>& pair_key, const std::array<std::uint8_t, 32>& match,
+    PeerIndex by, PeerIndex to, std::uint64_t incident, std::span<const std::uint8_t> statement);
 
 // One seat's view of the pair-loss agreement over a fixed active set. It owns the pure N1 MeshLossPolicy, feeds it only
 // what this seat's authenticated open pairs deliver, and turns its answers into frames and a MeshIncidentResult. It runs on
@@ -123,7 +151,15 @@ struct MeshReportFrame { MeshLinkReport report; std::uint32_t elapsed_ms{}; Mesh
 //  * Incident time base. Each seat measures from its own detection, but every report carries the sender's elapsed time in
 //    the incident and a receiver moves its start back to the earliest start it hears of. The policy therefore sees one
 //    common, incident-relative clock to within a message delay (the policy adds 500 ms tolerance to its give-up timers).
+//    One seat's word alone never uses up the first window: it leaves half the decision window, and only a second seat that
+//    names as early a start moves it further (heard_start, legacy #12368).
 //  * Flapping. A pair lost `flap_limit` times within `flap_window` is held lost for the incident (see options).
+//  * Proof (legacy #12368). With `seal` set nobody is believed alone: a confirmation counts only with valid seals for this seat from a
+//    majority of the active set (in a match of two from the deciding seat), and a seat the proposal keeps is left out over its
+//    missing pledge only when a majority no longer heard it. Whoever accepts one passes it on once, so the decider cannot keep it
+//    from a single seat. A seat that is still heard but does not pledge therefore makes the agreement fail for everybody.
+//    A seat pledges no proposal that leaves out the report of a seat it still hears, unless that seat itself lost one that stays,
+//    and a seat that pledged a removal takes no higher incident number from a report.
 //  * Decider loss. The policy has one decider per incident and one pledge per seat, so a decider that dies after its proposal
 //    ends the incident for every seat that did not receive a confirmation, and nobody can continue on a different survivor
 //    set: a pledged seat (victim or survivor) leaves with EAWR-NET-1781 (at once when its own pair to the decider closes, else
@@ -171,11 +207,20 @@ public:
     // The active set changed through an ordinary departure (a quit whose batch arrived, a timeout or held agreement; growth when
     // such an agreement is abandoned). Quiet: taken at once. Running with nothing proposed or pledged yet: the policy restarts
     // over the new set (same incident ID, time base and a monotonic report revision). Otherwise ignored: the incident fails
-    // closed on its own deadlines. A set that can no longer hold three seats ends it.
-    void set_active(MeshSeats active);
+    // closed on its own deadlines. A set that can no longer hold three seats (two with host_decides_pair) ends it.
+    // `pair_rule`: false while the session does not know yet that only two are left (one departure is still this seat's word alone); a
+    // set of two then holds nothing, as without host_decides_pair.
+    void set_active(MeshSeats active, bool pair_rule = true);
     // Fresh private recovery only; never resets a running room incident.
     [[nodiscard]] bool restore_counter(std::uint64_t counter);
-    // This incident owns the closed link to `seat` while three or more seats are active and `seat` is one of them; a seat
+    // The removals `replaced` still has to tell the removed seats about, when a new session takes over from it after another seat's
+    // return. A seat that is active here is back and is told nothing. Call after set_active().
+    void keep_removals(const MeshIncident& replaced);
+    // The host of a pair (host_decides_pair): the other seat's own match is over although its link may be open again. Whatever is
+    // running or pending with it ends here, and the seat leaves by the session's ordinary departure. Also after an incident that ended
+    // without a decision (a leave result): the host of a pair keeps its match.
+    void abandon_pair();
+    // This incident owns the closed link to `seat` while three or more seats are active (two with host_decides_pair) and `seat` is one of them; a seat
     // outside the set (an ordinary quit or timeout departure) stays with the session's ordinary departure.
     [[nodiscard]] bool owns_closed_link(PeerIndex seat) const;
     // A repair window or agreement is running (the session waits instead of timing a missing batch out).
@@ -197,6 +242,13 @@ private:
     [[nodiscard]] Time policy_time(Time now) const { const auto rel = relative(now); return rel > round_offset_ ? rel - round_offset_ : Time{0}; }
     // The first window is the repair grace plus the decision window; a later one only has to decide (the grace is spent).
     [[nodiscard]] Time round_deadline() const;
+    [[nodiscard]] std::optional<PeerIndex> pair_decider() const {
+        if (!options_.host_decides_pair || !pair_rule_ || std::popcount(active_) != 2) return std::nullopt;
+        return static_cast<PeerIndex>(std::countr_zero(active_));
+    }
+    [[nodiscard]] bool decides(MeshSeats seats) const { return mesh_decides(seats, active_, pair_decider()); }
+    // Enough active seats for an incident at all.
+    [[nodiscard]] bool enough_active() const { return std::popcount(active_) >= 3 || pair_decider().has_value(); }
     void next_round();
     // Whether a window that ends now without a decision is followed by another one (see relay_holds, relay_released, repair_open).
     [[nodiscard]] bool return_possible(Time now) const;
@@ -205,9 +257,22 @@ private:
     void take_release(MeshSeats seats);
     void take_eject(MeshSeats seats);
     void give_up_missing(MeshLinkReport& row, Time now);
+    // This seat's seals of `statement` for every other active seat; empty without `seal`.
+    [[nodiscard]] MeshSeals seal_for_others(std::uint64_t incident, std::span<const std::uint8_t> statement) const;
+    // `seal` is the one `by` made for this seat over `statement`.
+    [[nodiscard]] bool sealed_by(PeerIndex by, std::uint64_t incident, std::span<const std::uint8_t> statement,
+        const std::optional<MeshSeal>& seal) const;
+    // The decider sealed the confirmation for this seat, and the pledges proven to it carry it (mesh_confirmation_proven).
+    [[nodiscard]] bool proven(const MeshConfirmationFrame& frame) const;
+    // The seats whose link report this one received over an open pair within three report intervals, and itself.
+    [[nodiscard]] MeshSeats present_seats(Time now) const;
+    // The proposal would remove a connected seat by leaving its report out: not pledged.
+    [[nodiscard]] bool leaves_out_a_heard_seat(const MeshLossDecision& decision, Time now) const;
     [[nodiscard]] core::Result<void> send(PeerIndex to, const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> broadcast(MeshSeats to, const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> begin(Time now, Time elapsed);
+    // The earliest start of this incident that the reports so far justify.
+    [[nodiscard]] Time heard_start(Time now) const;
     void note_losses(Time now);
     void finish(MeshIncidentResult result);
     void leave(std::string_view code, std::string message);
@@ -215,6 +280,7 @@ private:
     MessageTransport* transport_{};
     MeshIncidentOptions options_;
     PeerIndex self_{};
+    bool pair_rule_{true};
     MeshSeats active_{}, removed_{}, flapping_{}, was_open_{}, send_failed_{};
     // release(): the seats this incident was asked to give up, those of them nobody reaches (given up now), and a press that
     // the next service takes.
@@ -233,21 +299,28 @@ private:
     bool have_report_{}, sent_confirmation_{}, confirmed_{};
     // A later incident may start before every pledged seat received an earlier restoration. Each confirmation keeps its
     // own resend window; starting or completing another incident must not strand those seats on the earlier incident id.
-    struct Tail { MeshLossConfirmation confirmation; Time until{}, last_sent{}; };
+    struct Tail { MeshLossConfirmation confirmation; Time until{}, last_sent{}; MeshSealRows seals{}; };
     std::deque<Tail> tails_;
     // #10288: a removed seat that was cut off never saw the confirmation that removed it. The survivors keep the confirmation and
     // send it again, once per report interval, to each removed seat whose pair is open (it may come back at any time while the
     // room holds it); the seat that receives it leaves with mesh_errors::left and is offered the Rejoin. Bounded by the removals.
-    struct Departed { MeshLossConfirmation confirmation; MeshSeats seats{}; Time last_sent{}; };
+    // The seals travel with it, so the removed seat believes it from any survivor, also when the decider is gone (legacy #12145).
+    struct Departed { MeshLossConfirmation confirmation; MeshSeats seats{}; Time last_sent{}; MeshSealRows seals{}; };
     std::vector<Departed> departed_;
     MeshLinkReport row_;
     std::optional<MeshLossPolicy> policy_;
     std::optional<MeshLossDecision> proposal_;
     std::optional<MeshLossConfirmation> frozen_;
+    MeshSealRows seals_{}; // the decider: of the pledges so far; then of the confirmation this incident committed
+    // The proposal this seat pledged in this window, and every list of present seats it sealed with it.
+    std::optional<MeshLossDecision> pledged_;
+    std::vector<MeshSeats> pledged_present_;
     std::optional<MeshIncidentResult> result_;
     std::array<std::deque<Time>, max_match_seats> losses_;
     struct Heard { MeshLinkReport report; Time at{}; };
     std::array<std::optional<Heard>, max_match_seats> heard_;
+    struct Claim { std::uint64_t incident{}; Time start{}; };
+    std::array<Claim, max_match_seats> claims_{}; // when each seat says its incident began
     std::uint64_t steady_revision_{};
 };
 

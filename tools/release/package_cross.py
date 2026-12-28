@@ -45,6 +45,7 @@ def main(argv=None):
     parser.add_argument('--linux-viewer', type=Path, help='--linux-player: libeawr_viewer.linux.template_release.x86_64.so')
     parser.add_argument('--revised-layer', type=Path)
     parser.add_argument('--movie-decoder', type=Path, help='the movie decoder package of the player\'s system (third_party/ffmpeg/README.md)')
+    parser.add_argument('--shader-runtime', type=Path, help='Windows only: the shader translator package (docs/shader-runtime-package.md)')
     parser.add_argument('--allow-missing-revised-layer', action='store_true')
     parser.add_argument('--public', action='store_true')
     parser.add_argument('--debug', action='store_true', help='package the Debug build with same-commit release launcher inputs')
@@ -60,8 +61,8 @@ def main(argv=None):
         if args.linux_player:
             if not (args.linux_engine and args.linux_viewer):
                 raise ValueError('--linux-player needs --linux-engine and --linux-viewer')
-            if args.debug or args.inputs_dir or args.engine_dir or args.launcher_artifact or args.symbol_store:
-                raise ValueError('--linux-player takes no Debug, launcher, symbol or Windows engine inputs')
+            if args.debug or args.inputs_dir or args.engine_dir or args.launcher_artifact or args.symbol_store or args.shader_runtime:
+                raise ValueError('--linux-player takes no Debug, launcher, symbol, shader translator or Windows engine inputs')
             # The same identity rule as every kit engine: only the pinned patched build, nothing else.
             identity = kit_engine.guard.identify(args.linux_engine)
             if not identity['patched'] or not identity['label'].endswith('linux-x64'):
@@ -98,7 +99,7 @@ def main(argv=None):
                 version=args.version, out=args.out, symbol_store=args.symbol_store, godot=godot, launcher=launcher,
                 mods_service=service, launcher_artifact=args.launcher_artifact, revised_layer=args.revised_layer,
                 allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public, debug=args.debug,
-                linux_import_godot=args.linux_import_godot, movie_decoder=args.movie_decoder,
+                linux_import_godot=args.linux_import_godot, movie_decoder=args.movie_decoder, shader_runtime=args.shader_runtime,
                 notes_file=host_package.tree_notes_file(ROOT, args.notes_file) if args.notes_file else None)
             subprocess.run(command, check=True)
         for line in host_package.release_file_lines(args.out):

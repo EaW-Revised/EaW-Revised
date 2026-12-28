@@ -113,6 +113,13 @@ TextureCache::~TextureCache() {
     reset();
 }
 
+std::array<std::array<float, 4>, 2> TextureCache::bound_uv_rows() const noexcept {
+    if (!bound_) return {};
+    const auto& map = bound_->mapping;
+    return {{{static_cast<float>(1.0 / map.extent_x), 0.0F, 0.0F, static_cast<float>(-map.origin_x / map.extent_x)},
+             {0.0F, static_cast<float>(1.0 / map.extent_y), 0.0F, static_cast<float>(-map.origin_y / map.extent_y)}}};
+}
+
 const FogGrid* TextureCache::accepted(const StreamTeam key) const noexcept {
     const auto found = entries_.find(key);
     return found == entries_.end() ? nullptr : &found->second.grid;

@@ -5,6 +5,7 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
+#include "eawr/presentation/ui/land_card_team.hpp"
 #include "eawr/presentation/ui/compact_player_roster.hpp"
 // The tactical HUD over a map (P2-20a, #83): `--eawr-hud tactical` draws the
 // space HUD shell for `--eawr-hud-faction <empire|rebel|underworld>` (default
@@ -259,6 +260,7 @@ void MapMode::State::sync_net_perf(const double delta) {
     report.lead_ticks = lan.net_lead_ticks;
     report.local_tick_ms = lan.net_local_tick_ms;
     report.max_poll_gap_ms = lan.net_poll_gap_ms;
+    report.tick_ms = lan.net_tick_ms;
     report.frame_ms = summary.frame_avg_ms;
     report.sim_ms = summary.tick_avg_ms;
     net_report = std::move(report);
@@ -390,11 +392,8 @@ bool MapMode::State::open_game_menu() {
     if (live_session->can_save()) {
         // #3989: a local single-player skirmish saves from its menu.
         screen_options.save_names = [directory = player_save_directory()] {
-            std::vector<std::string> names;
-            if (const auto listed = platform::list_saved_games(directory)) {
-                for (const auto& slot : listed.value()) names.push_back(slot.name);
-            }
-            return names;
+            auto names = platform::list_saved_game_names(directory);
+            return names ? std::move(names).value() : std::vector<std::string>{};
         };
         screen_options.save_game = [this](const std::string& name, const bool overwrite) {
             return save_battle(name, overwrite);
@@ -421,16 +420,21 @@ std::filesystem::path MapMode::State::player_save_directory() const {
         : save_directory;
 }
 
+// BVS-01: the camera's own pose and this screen's control groups. A space battle's camera lives in its space view.
+eawr::viewer::BattleSaveView MapMode::State::save_view() const {
+    eawr::viewer::BattleSaveView view;
+    if (space) view.camera = space->live_camera_save_view();
+    else if (map_camera) view.camera = map_camera->save_view();
+    if (battle) view.groups = battle->control_groups();
+    return view;
+}
+
 // #3989: the Save page's Save. The view saves the battle between two ticks and writes the file off the frame;
-// the hints keep the camera and the map's name for the load and the list.
+// the hints keep the camera, the control groups and the map's name for the load and the list.
 bool MapMode::State::save_battle(const std::string& name, const bool overwrite) {
     if (!live_session || !platform::valid_saved_game_name(name)) return false;
     eawr::viewer::SkirmishSaveHints hints;
-    if (map_camera && map_camera->active()) {
-        const auto& controller = map_camera->controller();
-        hints.camera = eawr::viewer::SkirmishSaveCamera{controller.pivot(), controller.target_zoom(),
-                                                  controller.yaw_degrees(), controller.target_fov_degrees()};
-    }
+    hints.view = save_view();
     hints.label = std::filesystem::path(options.map_path).stem().string();
     const auto scoring = live_session->save_scoring();
     if (scoring) hints.scoring = scoring.value();
@@ -613,8 +617,12 @@ bool MapMode::State::finish_build_hud(Node3D& host) {
                 LiveSessionView* live = live_session.get();
                 cards->set_click([this, input, live](const std::size_t slot, const bool shift) {
                     // #530 PU-60: while the station is the production object the slots are its
-                    // build buttons, and a click buys.
-                    if (input->production_station()) {
+                    // build buttons, and a click buys. LC-98: an occupant's card releases that occupant.
+                    const auto occupant = presentation::ui::passenger_click(passenger_cards.layout,
+                        passenger_cards.display, slot);
+                    if (occupant) {
+                        input->release_occupant(passenger_cards.hosts.at(*occupant), *occupant, *live);
+                    } else if (input->production_station()) {
                         static_cast<void>(input->build_click(slot, *live));
                     } else {
                         input->card_click(slot, shift, *live);
@@ -784,6 +792,119 @@ void MapMode::State::apply_view_only() {
     if (hud && live_session && live_session->view_only()) hud->set_view_only(true);
 }
 
+void MapMode::State::note_panel_sync() {
+    ++panel_syncs;
+    if (!hud || hud->shell_shown()) return;
+    ++panel_syncs_hidden;
+    ++hidden_panel_syncs;
+}
+
+bool MapMode::State::command_panels_update() const {
+    return presentation::ui::command_panels_update(hud->shell_shown(), space && space->live_camera_movie());
+}
+
+// The panels that show the current selection: order buttons, cards or build menu, ability bar. They keep nothing from the
+// states they were not given, so a hidden shell needs none of this. The research dock (observed completion order) and the
+// hero tray (its glow runs from the first active frame) do, and stay in sync_cards().
+void MapMode::State::sync_command_cards() {
+    note_panel_sync();
+    if (live_session && live_session->order_input()) {
+        const auto mode = live_session->order_input()->mode();
+        const bool orders_enabled = !live_options.land
+            || (!live_session->view_only() && battle->local_order_selection(*live_session));
+        hud->set_order_mode(mode == ui::OrderMode::attack ? "attack" : mode == ui::OrderMode::attack_move ? "attack_move"
+            : mode == ui::OrderMode::waypoint ? "waypoint" : mode == ui::OrderMode::guard ? "guard" : mode == ui::OrderMode::move ? "move" : "",
+            orders_enabled);
+    }
+    passenger_cards = {}; // LC-98: a click releases only through a card this pass shows
+    if (battle->production_station()) {
+        if (EawrUnitCards* cards = hud->unit_cards(); cards && production_menu_cache.refresh(battle->build_buttons())) {
+            if (production_menu_cache.layout_changed || !cards->update_build_states(battle->build_buttons())) {
+                fill_type_names();
+                std::vector<EawrUnitCards::Card> buttons;
+                for (const presentation::ui::BuildButton& button : battle->build_buttons()) {
+                    EawrUnitCards::Card card;
+                    card.slot = button.slot;
+                    const auto name = minimap_type_names.find(button.type);
+                    card.type = name != minimap_type_names.end() ? name->second : std::to_string(button.type);
+                    card.price = button.price;
+                    // PU-62: an option the session never builds (PU-20) carries no price; show the listed one.
+                    if (button.price == 0) card.price = hud->listed_build_cost(card.type).value_or(0);
+                    card.room = button.room;
+                    card.disabled = !button.enabled;
+                    card.build_frames = button.build_frames;
+                    card.pad = button.pad;
+                    card.cooldown_progress = button.cooldown_progress;
+                    card.disabled_reason = button.disabled_reason;
+                    buttons.push_back(std::move(card));
+                }
+                cards->show(std::move(buttons), {});
+            }
+        }
+    } else {
+        production_menu_cache.close();
+        // LC-98: the selected host's occupants get cards of their own. They are never part of the input
+        // selection, ability groups or the orderable card list; a click on one only releases it.
+        const auto* snapshot = live_session ? live_session->battle_frame().latest.get() : nullptr;
+        const auto selected = battle->card_units();
+        if (snapshot && !snapshot->land_passengers().empty() && selected.size() == 1
+            && hud->unit_cards() && live_session->tables()) {
+            fill_type_names();
+            const auto& roots = live_session->squadron_of();
+            const auto* durability = live_session->world_durability();
+            const auto here = [&](const sim::tactical::LandPassengerView& passenger) {
+                const auto root = roots.find(passenger.host);
+                return passenger.host == selected.front().id || (root != roots.end() && root->second == selected.front().id);
+            };
+            // The owner of the host sees every occupant; an ally only on a host that holds one of their own.
+            const bool visible = live_session->can_control(selected.front().id)
+                || std::any_of(snapshot->land_passengers().begin(), snapshot->land_passengers().end(),
+                    [&](const auto& passenger) { return here(passenger) && passenger.owner == live_session->local_player(); });
+            std::vector<ui::CardUnit> occupants;
+            for (const auto& passenger : snapshot->land_passengers()) {
+                if (!visible || !here(passenger)) continue;
+                ui::CardUnit card;
+                card.id = passenger.entrant;
+                const auto company = minimap_land_companies.find(passenger.type);
+                // L-2: a rider without a team is one unit, so its card names its body, not the company bought.
+                const auto identity = company != minimap_land_companies.end()
+                    ? ui::land_card_team(live_session->tables()->land_companies[company->second]) : std::nullopt;
+                if (identity) {
+                    card.type = *identity;
+                } else {
+                    const auto body = company != minimap_land_companies.end() && !passenger.bodies.empty()
+                        ? passenger.bodies.front().type : passenger.type;
+                    const auto name = minimap_type_names.find(body);
+                    if (name == minimap_type_names.end()) continue;
+                    card.type = name->second;
+                }
+                double total = 0.0;
+                std::size_t count = 0;
+                for (const auto& body : passenger.bodies) {
+                    const auto* profile = durability ? durability->find(body.type) : nullptr;
+                    if (!profile || profile->max_hull.raw() <= 0) continue;
+                    total += to_double(body.hull) / to_double(profile->max_hull);
+                    ++count;
+                }
+                if (count) card.health = total / static_cast<double>(count);
+                occupants.push_back(std::move(card));
+                passenger_cards.hosts.emplace(passenger.entrant, passenger.host);
+            }
+            if (!occupants.empty()) {
+                passenger_cards.layout = battle->card_layout();
+                passenger_cards.display.assign(selected.begin(), selected.end());
+                ui::add_passenger_cards(passenger_cards.layout, passenger_cards.display, occupants,
+                    hud->unit_cards()->slot_count());
+            }
+        }
+        if (!passenger_cards.display.empty())
+            hud->set_unit_cards(passenger_cards.layout, passenger_cards.display);
+        else
+            hud->set_unit_cards(battle->card_layout(), battle->card_units());
+    }
+    hud->set_ability_bar(battle->ability_bar());
+}
+
 void MapMode::State::sync_cards() {
     const ViewOnlyApply<State> view_only_apply{*this};
     if (!hud || !battle) return;
@@ -791,6 +912,7 @@ void MapMode::State::sync_cards() {
         ? hud->production()->hovered_entry() : nullptr;
     hud->set_production_hover(production_hover);
     if (live_session) {
+        FrameTimer roster_timer(perf_trace ? &hud_laps[hud_trace::roster] : nullptr, true);
         if (auto* chat = EawrMatchChat::active()) {
             if (live_session->multiplayer()) {
                 const auto view = live_session->lan_view();
@@ -833,92 +955,9 @@ void MapMode::State::sync_cards() {
                 roster_display_state != ui::PlayerRosterView::hidden && !InterfaceSwitch::instance().hidden());
         }
     }
-    if (live_session && live_session->order_input()) {
-        const auto mode = live_session->order_input()->mode();
-        const bool orders_enabled = !live_options.land
-            || (!live_session->view_only() && battle->local_order_selection(*live_session));
-        hud->set_order_mode(mode == ui::OrderMode::attack ? "attack" : mode == ui::OrderMode::attack_move ? "attack_move"
-            : mode == ui::OrderMode::waypoint ? "waypoint" : mode == ui::OrderMode::guard ? "guard" : mode == ui::OrderMode::move ? "move" : "",
-            orders_enabled);
-    }
-    if (battle->production_station()) {
-        if (EawrUnitCards* cards = hud->unit_cards(); cards && production_menu_cache.refresh(battle->build_buttons())) {
-            if (production_menu_cache.layout_changed || !cards->update_build_states(battle->build_buttons())) {
-                fill_type_names();
-                std::vector<EawrUnitCards::Card> buttons;
-                for (const presentation::ui::BuildButton& button : battle->build_buttons()) {
-                    EawrUnitCards::Card card;
-                    card.slot = button.slot;
-                    const auto name = minimap_type_names.find(button.type);
-                    card.type = name != minimap_type_names.end() ? name->second : std::to_string(button.type);
-                    card.price = button.price;
-                    // PU-62: an option the session never builds (PU-20) carries no price; show the listed one.
-                    if (button.price == 0) card.price = hud->listed_build_cost(card.type).value_or(0);
-                    card.room = button.room;
-                    card.disabled = !button.enabled;
-                    card.build_frames = button.build_frames;
-                    card.pad = button.pad;
-                    card.cooldown_progress = button.cooldown_progress;
-                    card.disabled_reason = button.disabled_reason;
-                    buttons.push_back(std::move(card));
-                }
-                cards->show(std::move(buttons), {});
-            }
-        }
-    } else {
-        production_menu_cache.close();
-        // Passenger cards are draw-only. Never add a hidden entrant to the
-        // input selection, ability groups or the orderable card list.
-        const auto* snapshot = live_session ? live_session->battle_frame().latest.get() : nullptr;
-        const auto selected = battle->card_units();
-        if (snapshot && !snapshot->land_passengers().empty() && selected.size() == 1
-            && hud->unit_cards() && live_session->tables()) {
-            fill_type_names();
-            auto layout = battle->card_layout();
-            std::vector<ui::CardUnit> display(selected.begin(), selected.end());
-            const auto& roots = live_session->squadron_of();
-            const auto* durability = live_session->world_durability();
-            for (const auto& passenger : snapshot->land_passengers()) {
-                const auto root = roots.find(passenger.host);
-                if (passenger.host != selected.front().id
-                    && (root == roots.end() || root->second != selected.front().id)) continue;
-                if (!live_session->can_control(selected.front().id)) continue;
-                const auto slot = layout.borders.size() * 2;
-                if (slot >= hud->unit_cards()->slot_count()) break;
-                ui::CardUnit card;
-                card.id = passenger.entrant;
-                const auto company = minimap_land_companies.find(passenger.type);
-                if (company != minimap_land_companies.end()) {
-                    const auto& data = live_session->tables()->land_companies[company->second];
-                    card.type = data.team_type_authored && !data.team_type.empty() ? data.team_type
-                        : data.direct_object && !data.members.empty() ? data.members.front().type : data.id;
-                } else if (const auto name = minimap_type_names.find(passenger.type); name != minimap_type_names.end()) {
-                    card.type = name->second;
-                } else continue;
-                double total = 0.0;
-                std::size_t count = 0;
-                for (const auto& body : passenger.bodies) {
-                    const auto* profile = durability ? durability->find(body.type) : nullptr;
-                    if (!profile || profile->max_hull.raw() <= 0) continue;
-                    total += to_double(body.hull) / to_double(profile->max_hull);
-                    ++count;
-                }
-                if (count) card.health = total / static_cast<double>(count);
-                ui::UnitCard drawn;
-                drawn.slot = slot;
-                drawn.unit = display.size();
-                drawn.passenger = true;
-                drawn.health_level = ui::health_level(card.health, 10);
-                layout.cards.push_back(drawn);
-                layout.borders.push_back({slot / 2, ui::BorderPiece::full});
-                display.push_back(std::move(card));
-            }
-            hud->set_unit_cards(layout, display);
-        } else {
-            hud->set_unit_cards(battle->card_layout(), battle->card_units());
-        }
-    }
-    hud->set_ability_bar(battle->ability_bar());
+    SumLapTimer lap(hud_lap_slots());
+    if (command_panels_update()) sync_command_cards();
+    lap.mark(hud_trace::cards);
     // #944 (WHE-44): the hero tray follows the snapshot; its icons are rebuilt only when the roster changed.
     if (hud->hero_tray() != nullptr && live_session) {
         battle->refresh_heroes(*live_session);
@@ -938,6 +977,7 @@ void MapMode::State::sync_cards() {
             hud->set_hero_tray(icons(battle->hero_roster().friendly), icons(battle->hero_roster().hostile));
         }
     }
+    lap.mark(hud_trace::heroes);
     const bool dock_hover = hud->team_dock_hovered();
     bool ability_hover{};
     if (auto* abilities = hud->ability_buttons(); abilities && hud->shell_shown() && !dock_hover && !production_hover) {
@@ -971,12 +1011,22 @@ void MapMode::State::sync_cards() {
         }
     }
     encyclopedia_ui_hover = ability_hover || dock_hover || production_hover != nullptr;
+    lap.mark(hud_trace::encyclopedia);
 }
 
 void MapMode::State::sync_production() {
     const ViewOnlyApply<State> view_only_apply{*this};
     if (!hud || !live_session || hud->production() == nullptr) return;
     const LiveSessionView& live = *live_session;
+    const bool movie = space && space->live_camera_movie();
+    const bool allowed = presentation::ui::reinforcement_available(live.reinforcement_allowed(), overview_ui.tactical_shell, movie);
+    if ((!allowed || movie) && battle->placing()) battle->cancel();
+    const auto* ledger = live.local_economy();
+    const presentation::ui::ReinforcementPaneEvents events{allowed,
+        !ledger || (ledger->pool.empty() && ledger->reserves.empty()), live.reinforcement_notifications()};
+    if (!presentation::ui::production_panel_update(hud->shell_shown(), movie, pane_events, events)) return;
+    pane_events = events;
+    note_panel_sync();
     fill_type_names();
     const auto name_of = [this](const sim::tactical::TypeId type) {
         const auto name = minimap_type_names.find(type);
@@ -991,9 +1041,7 @@ void MapMode::State::sync_production() {
     }
     view.notifications = live.reinforcement_notifications();
     view.notification_seconds = live.reinforcement_notification_tick() / sim::tactical::logical_frames_per_second;
-    const bool movie = space && space->live_camera_movie();
-    view.reinforcement_allowed = presentation::ui::reinforcement_available(
-        live.reinforcement_allowed(), overview_ui.tactical_shell, movie);
+    view.reinforcement_allowed = allowed;
     view.tactical_population.clear();
     // #7190: the simulation's reason for the last refused drop, for four seconds.
     view.refusal.clear();
@@ -1002,7 +1050,6 @@ void MapMode::State::sync_production() {
         if (presented >= refusal->tick && presented - refusal->tick <= presentation::ui::reinforcement_refusal_frames)
             view.refusal = std::string(presentation::ui::reinforcement_refusal_label(refusal->reason));
     }
-    if ((!view.reinforcement_allowed || movie) && battle->placing()) battle->cancel();
     if (const sim::tactical::EconomyView* economy = live.local_economy()) {
         // Queue identities change only on purchase, cancellation or completion. Keep the
         // owned names and vectors between frames; progress and its short label update in place.
@@ -1033,16 +1080,15 @@ void MapMode::State::sync_production() {
         // #9403: shown like the galaxy reserve readout (digit-grouped with the engine's localized separator, GHUD-S63).
         // The credit glyph is "$" in the authored face (CARD-14; FoC has no i_icon_money_big.tga archive entry), as on the galaxy reserve.
         view.credits_shown = "$ " + eawr::viewer::galactic::grouped_number(*view.credits, hud_options ? hud_options->language : std::string("english"));
-        // HCB-61: use lobby faction identity for allies, independently of the shell art fallback.
+        // HCB-61: use lobby faction identity for allies. The multiplayer rules do not ask for the Consortium.
         const auto faction = live.local_faction();
-        const auto shell_faction = presentation::ui::hud_faction_from(faction).value_or(presentation::ui::HudFaction::rebel);
         if (live_options.land) {
             if (live_options.fixture == "skirmish" && !live.view_only()) {
                 const auto level = live.team_research_view().land_displayed_tech(economy->tech_level, [&](const auto player) {
                     return !faction.empty() && core::iequals(faction, live.player_faction(player));
                 });
                 view.tactical_tech = presentation::ui::TacticalTechView{
-                    static_cast<std::int32_t>(level), shell_faction, true, false};
+                    static_cast<std::int32_t>(level), false, true, false};
             }
         } else {
             // Campaign space uses the host's adjusted level. Space skirmishes keep the hidden label.
@@ -1050,7 +1096,7 @@ void MapMode::State::sync_production() {
             view.tactical_tech = presentation::ui::TacticalTechView{
                 campaign_label ? static_cast<std::int32_t>(*options.campaign_displayed_tech)
                                : static_cast<std::int32_t>(economy->tech_level),
-                shell_faction, !campaign_label, true};
+                options.campaign_hides_tech, !campaign_label, true};
         }
         // PU-21: a type's population value from the station menus.
         const auto population_of = [&live](const sim::tactical::TypeId type) {
@@ -1678,6 +1724,9 @@ void MapMode::State::sync_overview_ui() {
     // V-5a: x1 and x2 hide the same set.
     overview_ui = presentation::ui::overview_ui(on || movie);
     if (movie) overview_ui.world_markers = false;
+    overview_ui.distance_fog = !on; // V-5f: the overview turns it off; a cinematic keeps it
+    if (first || overview_ui.distance_fog != distance_fog_shown) space->show_distance_fog(overview_ui.distance_fog);
+    distance_fog_shown = overview_ui.distance_fog;
     if (hud) hud->set_overview(!overview_ui.tactical_shell);
     if (battle) {
         battle->set_overview_ui(overview_ui);
@@ -1689,7 +1738,8 @@ void MapMode::State::sync_overview_ui() {
             output << ", \"pause_banner\": ";
             if (hud) output << (hud->pause_banner_shown() ? "true" : "false");
             else output << "null";
-            output << ", \"minimap_syncs\": " << minimap_syncs << ", \"fade_opacity\": ";
+            output << ", \"distance_fog\": " << (overview_ui.distance_fog ? "true" : "false")
+                   << ", \"minimap_syncs\": " << minimap_syncs << ", \"panel_syncs\": " << panel_syncs << ", \"fade_opacity\": ";
             if (overview_fade && overview_fade->opacity()) output << *overview_fade->opacity();
             else output << "null";
             output << "}";
@@ -1706,9 +1756,8 @@ std::string MapMode::State::overview_report_json() const {
            << ", \"radar_contents\": " << (overview_ui.radar_contents ? "true" : "false")
            << ", \"unit_brackets\": " << (overview_ui.unit_brackets ? "true" : "false")
            << ", \"world_markers\": " << (overview_ui.world_markers ? "true" : "false")
-           // V-5f: the overview's fog switch has nothing to turn off: scene distance fog follows the environment
-           // record (R-FOG-06) and the overview does not change it.
-           << ", \"distance_fog\": \"environment record\", \"minimap_syncs\": " << minimap_syncs << ", \"fade\": ";
+           << ", \"distance_fog\": " << (overview_ui.distance_fog ? "true" : "false") << ", \"minimap_syncs\": " << minimap_syncs
+           << ", \"panel_syncs\": " << panel_syncs << ", \"panel_syncs_hidden\": " << panel_syncs_hidden << ", \"fade\": ";
     if (overview_fade) output << overview_fade->report_json();
     else output << "null";
     output << "}";
@@ -1836,20 +1885,8 @@ void MapMode::State::sync_minimap() {
         }
     }
     // BHR-06: a script's radar blip is the same pulsing marker, kept until the script removes it; one placed on an object
-    // follows the object while it lives.
-    if (!terrain) for (const auto& [name, blip] : script_blips) {
-        double x = blip.x, y = blip.y;
-        if (blip.object != 0) {
-            const auto instances = latest->instances();
-            const auto at = std::lower_bound(instances.begin(), instances.end(), blip.object,
-                [](const sim::tactical::TacticalInstance& row, sim::EntityId id) { return row.entity_id < id; });
-            if (at != instances.end() && at->entity_id == blip.object) {
-                x = to_double(at->fixed_transform.rows[0][3]);
-                y = to_double(at->fixed_transform.rows[1][3]);
-            }
-        }
-        view.warnings.push_back({x, y, script_blip_clock - blip.added});
-    }
+    // follows the object while it lives. The call is the same in a land battle, so both radars show it (#8639).
+    for (const auto& mark : script_blips.marks(latest->instances())) view.warnings.push_back({mark.x, mark.y, mark.age});
     if (!terrain && minimap_background_camera) for (const auto& background : minimap_backgrounds) {
         if (auto blip = presentation::ui::minimap_background(background, minimap_background_reference,
                                                               *minimap_background_camera, view.extents))
@@ -2115,7 +2152,7 @@ void MapMode::State::sync_minimap() {
         presentation::ui::MinimapUnit blip;
         blip.id = std::numeric_limits<sim::EntityId>::max() / 16U + beacon.player;
         blip.type = live.beacon_type(beacon.type);
-        if (const auto rgb = live.owner_ui_colour(beacon.player))
+        if (const auto rgb = live.beacon_colour(beacon))
             blip.owner_colour = {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255};
         else blip.owner_colour = owner_colour(beacon.player);
         blip.x = to_double(beacon.position.x);
@@ -2133,6 +2170,27 @@ void MapMode::State::sync_minimap() {
                 const auto event = core::trim(field->value.raw_text, core::xml_whitespace);
                 hud->minimap()->beacon_feedback(*filesystem, event,
                     presentation::ui::minimap_point(view.extents, blip.x, blip.y), beacon.player, beacon.placed_tick, beacon.sequence, blip.beacon_age);
+            }
+        }
+        view.units.push_back(std::move(blip));
+    }
+    // Spectator markers are presentation messages, not tactical commands or replay state.
+    for (const auto& ping : live.spectator_pings()) {
+        const auto key = std::numeric_limits<std::uint32_t>::max() - ping.seat;
+        visible_beacon_players.push_back(key);
+        presentation::ui::MinimapUnit blip;
+        blip.id = std::numeric_limits<sim::EntityId>::max() / 8U + ping.seat;
+        blip.type = ping.beacon_type;
+        blip.owner_colour = {ping.colour[0], ping.colour[1], ping.colour[2], 255};
+        blip.x = ping.point[0]; blip.y = ping.point[1];
+        blip.team = true; blip.beacon = true; blip.beacon_age = ping.age;
+        if (hud->minimap() && filesystem && catalog) {
+            const auto object = catalog->resolve(blip.type, data::Category::game_object);
+            const auto* field = object ? object.value().value("Beacon_Radar_Map_Event_Name") : nullptr;
+            if (field) {
+                data::tag_trace::used(field->value);
+                hud->minimap()->beacon_feedback(*filesystem, core::trim(field->value.raw_text, core::xml_whitespace),
+                    presentation::ui::minimap_point(view.extents, blip.x, blip.y), key, 0, ping.sequence, ping.age);
             }
         }
         view.units.push_back(std::move(blip));
@@ -2598,12 +2656,13 @@ void MapMode::State::update_retreat_cinematic(const sim::tactical::RetreatState&
     cinematic.tick = tick;
     cinematic.roster = !retreat.actors.empty();
     // FS-R09: the attached shots follow the retreating player's station; a removed station keeps its last transform.
-    if (const auto battle_data = live_session->prepared_battle()) {
-        const auto& starbases = battle_data->victory.starbase_types;
+    // Read from the session itself: this runs every drawn frame, and prepared_battle() copies the whole battle (#12687).
+    if (const auto* combat = live_session->combat()) {
+        const auto& starbases = live_session->victory().starbase_types;
         for (const auto& unit : live_session->visible_units()) {
             if (unit.owner != retreat.player || !std::binary_search(starbases.begin(), starbases.end(), unit.type)) continue;
             // The model path includes the type's ranged-target Z adjust.
-            const auto* profile = battle_data->content.combat.find(unit.type);
+            const auto* profile = combat->find(unit.type);
             const double adjust = profile ? to_double(profile->ranged_target_z_adjust) : 0.0;
             cinematic.station = std::array<float, 3>{static_cast<float>(unit.position[0]),
                 static_cast<float>(unit.position[1]), static_cast<float>(unit.position[2] + adjust)};
@@ -2611,6 +2670,7 @@ void MapMode::State::update_retreat_cinematic(const sim::tactical::RetreatState&
         }
     }
     if (!cinematic.roster && !cinematic.station) { end_retreat_cinematic(); return; }
+    if (cinematic.ended_by_script) { apply_retreat_flight(retreat); return; } // TSC-16: the escape runs on, seen by the player's camera
     if (!cinematic.active) {
         cinematic.active = true;
         // The battle UI and fog hide for the cinematic like the battlecam's; its world input is dropped.
@@ -2701,14 +2761,17 @@ bool MapMode::State::apply_retreat_pose() {
 
 void MapMode::State::end_retreat_cinematic() {
     auto& cinematic = retreat_cinematic;
-    if (!cinematic.active) return;
-    cinematic.active = false;
+    if (!cinematic.active && !cinematic.ended_by_script) return;
+    cinematic.ended_by_script = false;
     cinematic.rates_player.reset();
-    if (live_session) {
-        live_session->set_retreat_flight(std::nullopt);
-        live_session->set_cinematic_pacing(false);
-    }
-    set_movie_mode(false, true);
+    if (live_session) live_session->set_retreat_flight(std::nullopt);
+    if (cinematic.active) end_retreat_shot(true);
+}
+
+void MapMode::State::end_retreat_shot(const bool immediate) {
+    retreat_cinematic.active = false;
+    if (live_session) live_session->set_cinematic_pacing(false);
+    set_movie_mode(false, immediate);
 }
 
 // SK-ARR-01: the arrival cinematic needs the attacker entry marker (the retreat cinematic's geometry), a space battle and
@@ -2744,13 +2807,11 @@ void MapMode::State::update_arrival_cinematic(const MapMode::ArrivalRequest& req
         input.look_at = {aim.x, aim.y, aim.z};
         if (!request.attacker) {
             // SK-ARR-04: the defender's first star base, at ground height; the camera's own look-at without one.
-            if (const auto battle_data = live_session->prepared_battle()) {
-                const auto& starbases = battle_data->victory.starbase_types;
-                for (const auto& unit : live_session->visible_units()) {
-                    if (unit.owner != request.defender || !std::binary_search(starbases.begin(), starbases.end(), unit.type)) continue;
-                    input.look_at = {static_cast<float>(unit.position[0]), static_cast<float>(unit.position[1]), 0.0F};
-                    break;
-                }
+            const auto& starbases = live_session->victory().starbase_types;
+            for (const auto& unit : live_session->visible_units()) {
+                if (unit.owner != request.defender || !std::binary_search(starbases.begin(), starbases.end(), unit.type)) continue;
+                input.look_at = {static_cast<float>(unit.position[0]), static_cast<float>(unit.position[1]), 0.0F};
+                break;
             }
         }
         cinematic.input = input;
@@ -2789,12 +2850,12 @@ bool MapMode::State::apply_arrival_pose() {
     return true;
 }
 
-void MapMode::State::end_arrival_cinematic() {
+void MapMode::State::end_arrival_cinematic(const bool immediate) {
     auto& cinematic = arrival_cinematic;
     if (!cinematic.active) return;
     cinematic.active = false;
     if (live_session) live_session->set_cinematic_pacing(false);
-    set_movie_mode(false, true);
+    set_movie_mode(false, immediate);
 }
 
 // TSW-16: the model's first fire bone (the debug build's convention for a weapon's muzzle), in the model's own space: its
@@ -2957,25 +3018,61 @@ bool MapMode::State::apply_tsw_pose() {
     return true;
 }
 
-void MapMode::State::end_tsw_cinematic() {
+void MapMode::State::end_tsw_cinematic(const bool immediate) {
     auto& cinematic = tsw_cinematic;
     if (!cinematic.active) return;
     cinematic.active = false;
     cinematic.input.reset();
     if (live_session) live_session->set_cinematic_pacing(false);
-    set_movie_mode(false, true);
+    set_movie_mode(false, immediate);
 }
 
-// TSC-01..TSC-14 and OPC-13 (Point_Camera_At). The requests of the tactical scripts since the last frame, in script order. A battle
-// that is not running ends a cinematic (as the other cinematics); the requests of a battle that is not running are dropped.
+// TSC-01..TSC-16, HCB-75 (the letterbox) and OPC-13 (Point_Camera_At). The requests of the tactical scripts since the last frame, in
+// script order. A battle that is not running ends a cinematic (as the other cinematics) and drops the requests, except that the
+// letterbox still follows them.
 void MapMode::State::apply_story_requests() {
     if (!live_session) return;
     const auto requests = live_session->take_story_requests();
     const bool running = live_session->phase() == LiveSessionView::Phase::running;
     if (!running && story_cinematic.camera.active()) end_story_cinematic();
     if (!running) script_scroll.stop();
-    if (!running || !space) return;
     using script::authoritative::StoryRequestKind;
+    if (!running) {
+        for (const auto& item : requests) {
+            if (!hud) break;
+            if (item.request.kind == StoryRequestKind::letter_box) hud->set_script_letterbox(item.request.flag, item.request.seconds);
+            else if (item.request.kind == StoryRequestKind::cinematic_mode_start || item.request.kind == StoryRequestKind::cinematic_mode_end)
+                hud->release_letterbox(true); // TSC-16: both calls take it off
+        }
+        return;
+    }
+    if (!space) {
+        // TSC-12 on land: the light follows the script at once, without a blend (R-SEL-08). The camera calls need the space view; the
+        // letterbox does not, so the two cinematic mode calls still take it off (TSC-16).
+        const auto cinematic = [this](const bool on) {
+            ++story_cinematic.environment_requests;
+            story_cinematic.environment_cinematic = on;
+            if (const auto record = light_change.cinematic(on)) change_light(*record, false);
+        };
+        const auto select = [this](const std::int64_t index) {
+            ++story_cinematic.environment_requests;
+            story_cinematic.environment_index = index;
+            if (const auto record = light_change.select(index)) change_light(*record, true);
+        };
+        for (const auto& item : requests) {
+            ++story_cinematic.requests;
+            if (item.request.kind == StoryRequestKind::environment_index) select(item.request.index);
+            else if (item.request.kind == StoryRequestKind::environment_cinematic) cinematic(item.request.flag);
+            else if (item.request.kind == StoryRequestKind::letter_box) {
+                if (hud) hud->set_script_letterbox(item.request.flag, item.request.seconds);
+            } else if (item.request.kind == StoryRequestKind::cinematic_mode_start || item.request.kind == StoryRequestKind::cinematic_mode_end) {
+                if (hud) hud->release_letterbox(live_session->time().paused());
+            }
+        }
+        if (light_change_test && live_session->presented_tick() >= static_cast<double>(light_change_test->first))
+            select(std::exchange(light_change_test, std::nullopt)->second);
+        return;
+    }
     namespace cam = presentation::camera;
     for (const auto& item : requests) {
         const auto& request = item.request;
@@ -3017,6 +3114,7 @@ void MapMode::State::apply_story_requests() {
             const auto aim = presentation::space::source_from_render(frame->target);
             const bool was_active = story_cinematic.camera.active();
             story_cinematic.camera.start(now, {eye.x, eye.y, eye.z}, {aim.x, aim.y, aim.z});
+            attract_tries.story_started();
             if (!was_active) {
                 space->live_camera_movie(true, {});
                 if (live_fog) live_fog->set_movie_hidden(true);
@@ -3026,6 +3124,9 @@ void MapMode::State::apply_story_requests() {
             break;
         }
         case StoryRequestKind::camera_end: end_story_cinematic(); break;
+        case StoryRequestKind::cinematic_mode_start: apply_cinematic_mode(true); break;
+        case StoryRequestKind::cinematic_mode_end: apply_cinematic_mode(false); break;
+        case StoryRequestKind::letter_box: if (hud) hud->set_script_letterbox(request.flag, request.seconds); break;
         case StoryRequestKind::point_camera:
             // OPC-13: the player's camera looks at the point at once, also under a story cinematic (M12's hand-back), in script order
             // with the camera calls around it.
@@ -3060,6 +3161,27 @@ void MapMode::State::apply_story_requests() {
     }
 }
 
+void MapMode::State::apply_cinematic_mode(const bool start) {
+    const auto mode = script_cinematic_mode(start, cinematic_owner(story_cinematic.camera.active(),
+        arrival_cinematic.active || retreat_cinematic.active, tsw_cinematic.active, space->live_camera_movie(), attract_tries.retry()));
+    attract_tries.scripted(mode);
+    run_script_cinematic_mode(mode, [this] { end_cinematic_by_script(); }, [this] { set_movie_mode(true); });
+    // The demo battle has no player camera to give back: its view is the map's saved camera.
+    if (mode == ScriptCinematicMode::end && options.attract && attract_motion)
+        space->set_attract_pose(attract_motion->pose().eye, attract_motion->pose().target);
+}
+
+// Every cinematic that runs ends for good, and the letterbox leaves over half a second (at once while the game is paused), a script's
+// own Letter_Box_In included, also when no cinematic runs. The simulation is not told: a retreat goes on by its own clock (FS-R05).
+void MapMode::State::end_cinematic_by_script() {
+    end_story_cinematic(false);
+    if (arrival_cinematic.active) { end_arrival_cinematic(false); arrival_cinematic.finished = true; }
+    if (retreat_cinematic.active) { retreat_cinematic.ended_by_script = true; end_retreat_shot(false); }
+    end_tsw_cinematic(false); // its start event is handled already, so the shot does not come back
+    if (space->live_camera_movie()) set_movie_mode(false);
+    if (hud) hud->release_letterbox(live_session->time().paused());
+}
+
 bool MapMode::State::apply_story_pose() {
     auto& cinematic = story_cinematic.camera;
     if (!cinematic.active() || !space || !live_session) return false;
@@ -3087,6 +3209,8 @@ bool MapMode::State::apply_story_pose() {
     space->live_camera_movie_eye({eye.x, eye.y, eye.z});
     space->live_camera_movie_cinematic_fov(std::nullopt); // TSC-15
     space->live_camera_movie_clip(std::nullopt);
+    // The demo battle's locked view draws the pose it is given, as it does for the battle camera's shots.
+    if (options.attract) space->set_attract_pose({eye.x, eye.y, eye.z}, {aim.x, aim.y, aim.z});
     return true;
 }
 
@@ -3108,11 +3232,11 @@ bool MapMode::State::step_script_scroll() {
     return true;
 }
 
-void MapMode::State::end_story_cinematic() {
+void MapMode::State::end_story_cinematic(const bool immediate) {
     if (!story_cinematic.camera.active()) return;
     story_cinematic.camera.end();
     if (hud) hud->set_story_cinematic(false);
-    set_movie_mode(false, true); // the player's camera, fog overlay and UI come back at once
+    set_movie_mode(false, immediate); // the player's camera, fog overlay and UI come back at once
 }
 
 } // namespace eawr::presentation::godot_backend

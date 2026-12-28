@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -18,6 +19,7 @@ namespace eawr::platform {
 namespace save_log {
 inline constexpr std::string_view agreed = "EAWR-SAVE-0201";  // a save every voter proved and released
 inline constexpr std::string_view refused = "EAWR-SAVE-0202"; // a barrier that ended without a save (the refusal reason is in the line)
+inline constexpr std::string_view prebattle_skipped = "EAWR-SAVE-0203"; // a battle prompt that opened inside the autosave window (#8828 D)
 } // namespace save_log
 
 struct SaveAgreementReport {
@@ -36,7 +38,8 @@ inline std::string num(const std::uint64_t value) { return std::to_string(value)
 } // namespace save_log_detail
 
 // "EAWR-SAVE-0201 seat=0 tick=300 ..." every phase as <name>_ms=<n.n>; the slowest peer and the per-peer arrival table last.
-// `write` is null (or not done) for a peer that is not the writer: the publish and disk fields then read "none".
+// `write` is null (or not done) for a peer that writes no file: the publish and disk fields then read "none".
+// A file that was not written prints no times either, but `write_failed` with the reason.
 inline std::string format_save_line(const SaveAgreementReport& report, const SaveWriteTimes* write = nullptr) {
     using save_log_detail::ms;
     using save_log_detail::num;
@@ -60,10 +63,16 @@ inline std::string format_save_line(const SaveAgreementReport& report, const Sav
     field("slowest_peer", b.has_slowest ? num(b.slowest) : "none");
     field("slowest_proof_ms", b.has_slowest ? ms(b.slowest_proof_us) : "0.0");
     field("frames_out_per_peer", num(b.frames_out_per_peer)); field("frames_in", num(b.frames_in));
-    if (write && write->done.load(std::memory_order_acquire)) {
+    const bool settled = write && write->done.load(std::memory_order_acquire);
+    if (settled && write->failure.empty()) {
         field("publish_ms", ms(write->publish_us.load(std::memory_order_relaxed)));
         field("disk_ms", ms(write->disk_us.load(std::memory_order_relaxed)));
     } else { field("publish_ms", "none"); field("disk_ms", "none"); }
+    if (settled && !write->failure.empty()) {
+        auto reason = write->failure;
+        for (auto& c : reason) if (c == '"') c = '\''; else if (c == '\n' || c == '\r') c = ' ';
+        field("write_failed", "\"" + reason + "\"");
+    }
     std::string peers;
     for (std::size_t index = 0; index < b.peers.size(); ++index) {
         const auto& peer = b.peers[index];
@@ -71,6 +80,23 @@ inline std::string format_save_line(const SaveAgreementReport& report, const Sav
         peers += num(peer.peer) + ":drain_ms=" + ms(peer.drain_us) + ":proof_ms=" + ms(peer.proof_us) + ":frames=" + num(peer.frames_in);
     }
     field("peers", peers);
+    return out;
+}
+
+// The window rule (#8828 D): the reserved pre-battle autosave is due unless an agreed save (of any kind) COMMITTED less than
+// `window` agreed ticks behind the prompt (a refused or failed barrier commits nothing). No earlier save (first prompt of a
+// session, or after a load) means due; window 0 means always due. A pure function of agreed numbers: every peer asks it with the same answers, so every peer decides alike.
+[[nodiscard]] inline bool prebattle_autosave_due(const std::optional<std::uint64_t> last_save_tick, const std::uint64_t tick,
+    const std::uint64_t window) noexcept {
+    return window == 0 || !last_save_tick || tick < *last_save_tick || tick - *last_save_tick >= window;
+}
+
+// "EAWR-SAVE-0203 tick=6300 last_save_tick=300 since_ticks=6000 window_ticks=36000": the prompt that opened at `tick` found an agreed
+// save at `last_save_tick`, so no pre-battle autosave is requested for it. Every number is agreed state (never a clock).
+inline std::string format_prebattle_skip_line(const std::uint64_t tick, const std::uint64_t last_save_tick, const std::uint64_t window) {
+    std::string out(save_log::prebattle_skipped);
+    out += " tick=" + std::to_string(tick) + " last_save_tick=" + std::to_string(last_save_tick)
+        + " since_ticks=" + std::to_string(tick - last_save_tick) + " window_ticks=" + std::to_string(window);
     return out;
 }
 

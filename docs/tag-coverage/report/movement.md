@@ -4,11 +4,11 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 135 |
-| partial | 216 |
-| todo | 1318 |
-| &nbsp;&nbsp;todo: checked and missing | 126 |
-| &nbsp;&nbsp;todo: not checked yet | 1192 |
+| applied | 141 |
+| partial | 224 |
+| todo | 1304 |
+| &nbsp;&nbsp;todo: checked and missing | 113 |
+| &nbsp;&nbsp;todo: not checked yet | 1191 |
 | presentation-later | 0 |
 | foc-ignores | 32 |
 | deferred | 18 |
@@ -27,7 +27,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | partial | live automatic land command sources (src/skirmish/economy.cpp); missing: Other activation styles or scene types outside the admitted profiles. | WHE-53 | 6215 | src/skirmish/economy.cpp | Standalone land uses authored automatic command profiles and the source ledger.; basis: reviewed |
 | Redirect_Blaster_Ability/Turn_To_Face_Unblockable_Shots | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Retreat_Prevention_Ability/Activation_Style | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
@@ -101,7 +101,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Base_Layer | todo | application not recorded | — | 649 | — | family: hud-radar; read into the catalog; the only consumers are the galactic ground HUD sell button and a unit-card comment, not the battle bar.; basis: reviewed |
-| Drag_And_Drop | todo | application not recorded | — | 649 | — | family: hud-radar; parsed into the command-bar catalog (src/data/ui/command_bar.cpp) but no widget reads it.; basis: reviewed |
+| Drag_And_Drop | partial | g_planet_fleet, g_planet_land_forces, land_fleet_00, Pad_00, q1_fleet (apps/viewer/src/galactic/galactic_fleet_input.cpp); r_0000 (src/presentation/ui/hud_shell.cpp); missing: drag start from the flag (each drag source is wired per control) | CU-13; CU-13 | 649 | apps/viewer/src/galactic/galactic_fleet_input.cpp; src/presentation/ui/hud_shell.cpp | CU-13: the open-hand pointer over a shown, enabled control reads the flag; which controls start a drag is still wired per control.; basis: reviewed |
 | No_Hidden_Collision | todo | application not recorded | — | 649 | — | family: hud-radar; parsed into the command-bar catalog (src/data/ui/command_bar.cpp) but no widget reads it.; basis: reviewed |
 | Snap_Drag | todo | application not recorded | — | 649 | — | family: hud-radar; parsed into the command-bar catalog (src/data/ui/command_bar.cpp) but no widget reads it.; basis: reviewed |
 
@@ -123,10 +123,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Max_Lift | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Max_Rate_Of_Turn | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | Max_Speed | partial | land company members (include/eawr/skirmish/land_content.hpp); squadron (src/sim/tactical/session_cmd_lanes.cpp); squadron (src/units/unit_motion.cpp); missing: land consumers outside adapted companies, squadron live maximum speed and escort formation caps | LC-06, MV-01; WMV-49; WMV-44 | 649 | include/eawr/skirmish/land_content.hpp; src/sim/tactical/session_cmd_lanes.cpp; src/units/unit_motion.cpp | WMV-44: resolved container maximum supplies the formation deceleration ratio. WMV-49: its raw maximum now controls no-layer merge compatibility independently of child craft maximum and live modifiers, including explicit zero. The live formation/escort maximum and unadapted land consumers remain separate gaps.; basis: reviewed |
-| Min_Speed | partial | squadron (src/sim/tactical/session_cmd_lanes.cpp); squadron (src/sim/tactical/session_step_movement.cpp); missing: land formation and path-corner consumers, squadron escort formation upkeep; ship: foc-ignores | WMV-41, WMV-48; WMV-48 | 649 | src/sim/tactical/session_cmd_lanes.cpp; src/sim/tactical/session_step_movement.cpp | WMV-48: the resolved runtime container supplies group merge minimum and formation row-correction floor, independent of child flight minimum; absent is zero, inherited/overridden values are retained. Ordinary layered ship paths have no minimum-speed floor (WMV-41); full escort formation upkeep and land consumers remain separate.; WMV-48; ship: debug build: ordinary layered ship path flight has no Min_Speed floor; the coordinator fetches it but uses minimum-speed ratios only in its no-layer formation merge branch (docs/behaviour/walks/movement.md WMV-41).; basis: reviewed |
+| Min_Speed | partial | squadron (src/sim/tactical/session_cmd_lanes.cpp); missing: land formation and path-corner consumers, squadron escort formation upkeep; ship: foc-ignores | WMV-41, WMV-48 | 649 | src/sim/tactical/session_cmd_lanes.cpp | WMV-48: the resolved runtime container supplies the group merge minimum only (row pacing uses the craft's minimum); absent is zero, inherited/overridden values are retained. Ordinary layered ship paths have no minimum-speed floor (WMV-41); full escort formation upkeep and land consumers remain separate.; WMV-48; ship: debug build: ordinary layered ship path flight has no Min_Speed floor; the coordinator fetches it but uses minimum-speed ratios only in its no-layer formation merge branch (docs/behaviour/walks/movement.md WMV-41).; basis: reviewed |
 | Movement_Animation_Speed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MovementPredictionInterval | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
 | Override_Acceleration | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
 | Override_Deceleration | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
@@ -167,7 +167,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Formation_Priority | deferred | application not recorded | — | 649 | — | WMV-55: confirmed auto-resolve queue sorting reads representation-specific priority. Its binding is missing; a numeric physical space-slot rule and other mode/representation consumers remain unqualified. Retain this gap for the auto-resolve owner rather than invent a tactical ranking.; WMV-55; basis: reviewed |
+| Formation_Priority | deferred | application not recorded | — | 649 | — | The only reader found is the auto-resolve queue sorter, and nothing executable calls it in the inspected build (WAR-112), so there is no live rule to build. Deferred until an indirect call at run time is ruled out (WAR-AR-U01). No numeric rule for physical space slots is known.; WMV-55; WAR-112; WAR-AR-U01; basis: reviewed |
 
 ## Container, SpaceUnit, Squadron, UniqueUnit
 
@@ -308,15 +308,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Benefits_From_Corruption | partial | galactic movement (src/campaign/fleets.cpp); live corruption reward beneficiary and ownership classification (src/sim/galactic/ability_corruption.cpp); observer-local information menu admission (src/sim/galactic/ability_corruption.cpp); galactic fiscal income (src/sim/galactic/economy_corruption.cpp); missing: other corruption mechanics | WGM-27, WGM-33; WGCH-161, WGCH-165, WGCH-168, WGM-195; WGCH-121, WGCH-122; WGEP-04, WGEP-13 | 1130 | src/campaign/fleets.cpp; src/sim/galactic/ability_corruption.cpp; src/sim/galactic/economy_corruption.cpp | Family: GC corruption + black market. WGM-27/33 apply movement benefits, WGEP-04/13 fiscal benefits and WGCH-161/165/168 reward beneficiary classification; other corruption ability consumers remain outside those paths.; basis: reviewed |
 | Hyperspace_Speed_Factor | applied | galactic departure (src/campaign/fleets.cpp) | WGM-26 | — | src/campaign/fleets.cpp | basis: reviewed |
-| Scatters_From_Crushers | todo | application not recorded | — | 649 | — | — |
-| Space_Forced_Retreat_Due_To_Superweapon | todo | application not recorded | — | 649 | — | family: movement; no loader or consumer in the space motion code.; basis: reviewed |
+| Scatters_From_Crushers | partial | formation squads and single objects (src/sim/tactical/land_contacts.cpp); missing: vehicles of a company | LC-110 | 3776 | src/sim/tactical/land_contacts.cpp | Members of a vehicle company share one route and stay.; basis: reviewed |
+| Space_Forced_Retreat_Due_To_Superweapon | applied | local faction (apps/viewer/src/battle_audio_prepare.cpp) | TSW-18 | — | apps/viewer/src/battle_audio_prepare.cpp | The local faction's result cue of a space battle where an enemy owns a tactical super weapon.; basis: reviewed |
 | Space_Retreat_Countdown_Seconds | partial | campaign tactical return (src/campaign/tactical_return_live.cpp); missing: cinematic flight cadence and hero placement | WR-44, WR-86, WR-87 | 1116 | src/campaign/tactical_return_live.cpp | Validated return bindings feed the native countdown, attrition and scheduled hero records; the remaining cinematic cadence and placement owners are explicit services.; basis: reviewed |
 | Space_Retreat_Flight_Increment | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
 | Space_Retreat_Flight_Move_Increment | applied | drawn escape flight (apps/viewer/src/map_mode_hud.cpp) | RC-07 | — | apps/viewer/src/map_mode_hud.cpp | RC-07: the faction increment sets the drawn accelerated step of the retreat flight (presentation; the simulation holds the ships). Stock Empire authors a different, ignored spelling and so uses the debug-build default 250.; basis: reviewed |
 | Space_Retreat_Off_Map_Dest_Pos | todo | application not recorded | — | 649 | — | family: movement; no loader or consumer in the space motion code.; basis: reviewed |
-| Space_Retreat_Pursue_Max_Speed_Mod_Factor | todo | application not recorded | — | 649 | — | family: movement; no loader or consumer in the space motion code.; basis: reviewed |
+| Space_Retreat_Pursue_Max_Speed_Mod_Factor | applied | whole class (src/campaign/tactical_return_live.cpp); whole class (src/sim/tactical/retreat.cpp); whole class (src/sim/tactical/session_tracking.cpp) | WR-91; WR-91; WR-91 | — | src/campaign/tactical_return_live.cpp; src/sim/tactical/retreat.cpp; src/sim/tactical/session_tracking.cpp | WR-91: while a retreat is underway every other non-neutral owner's ships (allies included) fly at their own faction's pursuit factor; the movement planner multiplies it in and a retreat start or end replans the moving ships. A faction that does not author it reads 1.0.; basis: reviewed |
 | Space_Retreat_Unit_Increment_Wait_Frames | applied | drawn escape flight (apps/viewer/src/map_mode_hud.cpp) | RC-07 | — | apps/viewer/src/map_mode_hud.cpp | RC-07: the wait between prefix members of the drawn retreat flight; a faction that does not author it uses the debug-build default 2.; basis: reviewed |
-| Space_Retreat_Units_Damaged_Mod_Factor | todo | application not recorded | — | 649 | — | family: movement; no loader or consumer in the space motion code.; basis: reviewed |
+| Space_Retreat_Units_Damaged_Mod_Factor | applied | whole class (src/campaign/tactical_return_live.cpp); whole class (src/sim/tactical/retreat.cpp); whole class (src/sim/tactical/session_abilities.cpp) | WR-92; WR-92; WR-92 | — | src/campaign/tactical_return_live.cpp; src/sim/tactical/retreat.cpp; src/sim/tactical/session_abilities.cpp | WR-92: a roster ship takes its own faction's damage factor during the retreat countdown (immune once it escapes). A faction that does not author it reads 1.0.; basis: reviewed |
 
 ## Freighter
 
@@ -341,7 +341,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Auto_Rotate_For_Space_Targeting | applied | whole class (src/sim/tactical/combat_aim.cpp) | A-05 | — | src/sim/tactical/combat_aim.cpp | basis: reviewed |
-| Base_Shield_Speed_Modifier | todo | application not recorded | — | 3776 | — | GameConstants singleton; no reader on main; land base shields not implemented; basis: reviewed |
+| Base_Shield_Speed_Modifier | todo | application not recorded | — | 11892 | — | No reader: land battles have no base shield effect on units.; basis: reviewed |
 | BetweenFormationSpacing | applied | whole class (src/sim/tactical/land_formation.cpp) | LMF-03 | — | src/sim/tactical/land_formation.cpp | basis: reviewed |
 | CloseEnoughAngleForMoveStart | todo | application not recorded | — | 649 | — | Land content consumes the stock value (180 degrees) as a literal where the type does not author Close_Enough_Angle_For_Move_Start (include/eawr/skirmish/land_content.hpp, build_land_bindings); a land game-constants reader, like the camera and fog readers of gameconstants.xml, is a follow-up, so a mod that changes this constant is ignored by land movement.; basis: reviewed |
 | Corruption_Hyperspace_Bonus | applied | galactic travel (src/campaign/fleets.cpp) | WGM-27 | — | src/campaign/fleets.cpp | basis: reviewed |
@@ -465,7 +465,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Max_Lift | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Min_Speed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MinimumPushReturnDistance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); ship (src/units/unit_motion.cpp); missing: GenericHeroUnit objects outside adapted land companies | MV-01; MV-01 | 1450 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | OverrideDeceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); ship (src/units/unit_motion.cpp); missing: GenericHeroUnit objects outside adapted land companies | MV-01; MV-01 | 1450 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | Primary_Locomotor_Name | partial | land types that use a secondary locomotor (include/eawr/skirmish/land_content.hpp); missing: the jump locomotor profile and its movement (land movement ticket) | WLAB-16 | 7084 | include/eawr/skirmish/land_content.hpp | The land loader keeps the names and the content marks the types that use a secondary locomotor; JET_PACK records the switch (WLAB-16). No locomotor profile is bound for the secondary one yet.; basis: reviewed |
@@ -859,7 +859,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | MaxSecondaryTurnROTCoefficient | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Min_Speed | todo | application not recorded | — | 3776 | — | read in profile decode (unit_tables_profiles.cpp:374); the applied twin is space fighters only; basis: reviewed |
 | MinSecondaryTurnROTCoefficient | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | OverrideDeceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | SecondaryTurnAngle | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -878,7 +878,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Abilities/Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | partial | automatic space command sources (src/sim/tactical/session_economy.cpp); missing: ground and nonautomatic combat bonuses | WHE-13, WHE-14, WHE-18, WHE-19, WHE-53, WHE-55 | 4532 | src/sim/tactical/session_economy.cpp | WHE-13..19/53..55: automatic space command effects, category aggregation and source cleanup; ground/nonautomatic handlers keep their own scope.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
+| Abilities/Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | partial | automatic space command sources (src/sim/tactical/session_economy.cpp); live automatic land command sources (src/skirmish/economy.cpp); missing: ground and nonautomatic combat bonuses | WHE-13, WHE-14, WHE-18, WHE-19, WHE-53, WHE-55; WHE-53 | 4532 | src/sim/tactical/session_economy.cpp; src/skirmish/economy.cpp | WHE-13..19/53..55: automatic space command effects, category aggregation and source cleanup; ground/nonautomatic handlers keep their own scope.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice. Standalone land uses authored automatic command profiles and the source ledger.; basis: reviewed |
 
 ## HeroUnit, UniqueUnit
 
@@ -1103,7 +1103,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Mass | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MaxSecondaryTurnROTCoefficient | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MinSecondaryTurnROTCoefficient | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
 | OverrideAcceleration | applied | whole class (src/units/unit_motion.cpp) | MV-01 | — | src/units/unit_motion.cpp | basis: auto |
 | OverrideDeceleration | applied | whole class (src/units/unit_motion.cpp) | MV-01 | — | src/units/unit_motion.cpp | basis: auto |
 | SecondaryTurnAngle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
@@ -1157,9 +1157,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Avoidance_Disabled | todo | application not recorded | — | 649 | — | family: weapons-shields; no loader or consumer.; basis: reviewed |
 | Layer_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Max_Lift | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Projectile_Acceleration_Per_Frame | todo | application not recorded | — | 649 | — | family: weapons-shields; no loader or consumer.; basis: reviewed |
-| Projectile_Bomb_Fall_Accel_Rate | todo | application not recorded | — | 3776 | — | Falling-bomb flight absent (WPJ-19, G2); basis: reviewed |
-| Projectile_Grenade_Sticks_On_Collision | todo | application not recorded | — | 649 | — | family: weapons-shields; no loader or consumer.; basis: reviewed |
+| Projectile_Acceleration_Per_Frame | applied | whole class (src/sim/tactical/projectiles.cpp) | WPJ-08 | — | src/sim/tactical/projectiles.cpp | basis: reviewed |
+| Projectile_Bomb_Fall_Accel_Rate | applied | land BOMB projectiles (src/sim/tactical/projectiles.cpp); land BOMB projectiles (src/units/unit_combat.cpp) | WPJ-19; WPJ-19 | — | src/sim/tactical/projectiles.cpp; src/units/unit_combat.cpp | WPJ-19: a land bomb falls faster every frame. Space bombs and bombing-run strikes are absent.; basis: reviewed |
+| Projectile_Grenade_Sticks_On_Collision | applied | thrown sticky and remote bombs (src/sim/tactical/projectiles.cpp); land GRENADE projectiles (src/units/unit_combat.cpp) | WPJ-44; WPJ-44 | — | src/sim/tactical/projectiles.cpp; src/units/unit_combat.cpp | WPJ-44: thrown ability bombs stick where they land; the original reads the tag only for a grenade.; basis: reviewed |
 | Projectile_Ion_Stun_Speed_Reduction_Percent | applied | whole class (src/units/unit_combat.cpp) | DG-01, IS-01 | — | src/units/unit_combat.cpp | basis: auto |
 | Space_Layer | todo | application not recorded | — | 649 | — | family: weapons-shields; projectiles carry no space layer in the shot profile.; basis: reviewed |
 | SpaceBehavior | todo | application not recorded | — | 650 | — | family: weapons-shields; SpaceBehavior is read for object bodies (SPAWN_SQUADRON, REVEAL, POWERED...) and DEBRIS props, not for projectiles.; basis: reviewed |
@@ -1963,7 +1963,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Attack_Move_Response_Range | applied | squadron (src/units/unit_motion.cpp) | OR-13 | — | src/units/unit_motion.cpp | basis: auto |
-| Autonomous_Move_Extension_Vs_Attacker | partial | squadron (src/sim/tactical/session_step_combat.cpp); missing: historical escort threat | WMV-17, WTA-29 | 4532 | src/sim/tactical/session_step_combat.cpp | WTA-29 applies the Squadron purchase type extension to accepted self-damage and same-frame escort-damage notifications. Historical escort threats await the general damage-tracking interface. Other object-class loaders retain their existing movement coverage boundary.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
+| Autonomous_Move_Extension_Vs_Attacker | partial | squadron (src/sim/tactical/session_step_combat.cpp); missing: other classes' loaders | WMV-17, WTA-29 | 4532 | src/sim/tactical/session_step_combat.cpp | WTA-29 applies the Squadron purchase type extension to accepted damage notifications, and WMV-17 to target scans and the once-a-second chase check against an attacker remembered by the craft or its escorted unit (WTA-30). Other object-class loaders retain their existing movement coverage boundary.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
 | Behavior | partial | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); GC map placements with MARKER behavior (src/campaign/conflict_entry.cpp); whole class (src/scene/scene_build.cpp); loaded UNIT_AI space units and runtime team containers (src/sim/tactical/session_step_combat.cpp); squadron (src/sim/tactical/session_step_systems.cpp); ordinary static land obstacles with explicit content gates (src/skirmish/land_start.cpp); squadron (src/units/unit_motion.cpp); ordinary static land obstacles with explicit content gates (src/units/unit_tables_land.cpp); missing: other galactic behavior dispatch, ungated defaults, refined/combined objects, live behavior dispatch | WAR-24; WGT-121; C-05, D-04, L-05, L-23, L-43; WNO-16, WTA-29; WHZ-20, WHZ-21, WHZ-22, WHZ-25; WLPA-07, WLPA-09; WHZ-20; WLPA-03, WLPA-07, WLPA-08 | 1450 | src/campaign/auto_resolve_strength.cpp; src/campaign/conflict_entry.cpp; src/scene/scene_build.cpp; src/sim/tactical/session_step_combat.cpp; src/sim/tactical/session_step_systems.cpp; src/skirmish/land_start.cpp; src/units/unit_motion.cpp; src/units/unit_tables_land.cpp | Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice. Static land initialization applies only authored LAND_OBSTACLE candidates with explicit geometry/passability/refinement gates; see land-content-adapter.md.; basis: reviewed |
 | Guard_Chase_Range | applied | squadron (src/units/unit_motion.cpp) | FT-02, OR-11, OR-13 | — | src/units/unit_motion.cpp | basis: auto |
 | Hyperspace | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2349,7 +2349,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Movement_Directions_Count | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MovementBoxExpansionFactor | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MovementPredictionInterval | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
 | Prepare_Strafe_Height | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Primary_Locomotor_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Retreat_Self_Destruct_Explosion | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2384,7 +2384,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Abilities/Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | applied | whole class (src/sim/tactical/session_economy.cpp) | WPR-51 | — | src/sim/tactical/session_economy.cpp | basis: reviewed |
+| Abilities/Combat_Bonus_Ability/Movement_Speed_Bonus_Percentage | applied | bound land members, named land formations (src/sim/tactical/land_movement.cpp); whole class (src/sim/tactical/session_economy.cpp); bound land members, named land formations (src/skirmish/land_start.cpp) | LC-14, LC-82, LC-83, WHE-55; WPR-51; LC-93 | — | src/sim/tactical/land_movement.cpp; src/sim/tactical/session_economy.cpp; src/skirmish/land_start.cpp | basis: reviewed |
 
 ## Vehicle_Lance_Walker
 

@@ -209,7 +209,7 @@ private:
         if (on) readers_.fetch_or(bit, std::memory_order_release);
         else readers_.fetch_and(static_cast<std::uint8_t>(~bit), std::memory_order_release);
     }
-    // The producer: one relaxed load while off; each reader that is on gets the record in its own ring set.
+    // The producer: one acquire load while off; each reader that is on gets the record in its own ring set.
     template <class Fn>
     void for_each_reader(Fn&& fn) noexcept {
         const std::uint8_t readers = readers_.load(std::memory_order_acquire); // pairs with the release in switch_reader: the rings are seen

@@ -4,7 +4,7 @@ eawr_add_galactic_area_case(
 
     NAME galactic_invasion_publication_tests
     SOURCES invasion_publication_tests.cpp
-    LIBS eawr::campaign eawr::platform
+    LIBS eawr::campaign eawr::platform eawr::checkpoint
     TESTS galactic_invasion_publication
 )
 

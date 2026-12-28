@@ -54,6 +54,10 @@ DIRECT_IO_FUNCTIONS = {
 LOCALE_FUNCTIONS = {"tolower", "toupper", "isalpha", "isalnum", "isdigit", "isspace", "isupper", "islower",
                     "isprint", "iscntrl", "ispunct", "isgraph", "isxdigit", "setlocale", "localeconv",
                     "towlower", "towupper", "strtod", "strtof", "strtold"}
+# Campaign code may use floating point and the clock, but decisions there must not follow the process locale either.
+LOCALE_ONLY_ROOTS = ("include/eawr/campaign", "src/campaign")
+LOCALE_NAME = re.compile(r"\b(?:" + "|".join(sorted(LOCALE_FUNCTIONS)) + r")\b(?=\s*[(),;}])")
+COMMENT_OR_LITERAL = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Za-z_])'(?:\\.|[^'\\\n])+'""", re.DOTALL)
 CLOCK_FUNCTIONS = {"time", "clock", "gettimeofday", "clock_gettime", "timespec_get",
                    "QueryPerformanceCounter", "GetTickCount", "GetTickCount64"}
 
@@ -132,6 +136,8 @@ def discover_project_files(root: Path) -> tuple[list[Path], list[Violation]]:
             continue
         files.extend(path.resolve() for path in directory.iterdir()
                      if path.is_file() and path.suffix.lower() in SOURCE_SUFFIXES)
+    for directory in (root / prefix for prefix in LOCALE_ONLY_ROOTS):
+        files.extend(path.resolve() for path in directory.rglob("*") if path.suffix.lower() in SOURCE_SUFFIXES)
     if not files:
         violations.append(
             Violation(
@@ -302,6 +308,19 @@ def parse_json_stream(payload: str) -> Iterator[dict[str, Any]]:
             yield value
 
 
+def locale_violations(path: Path, root: Path) -> list[Violation]:
+    """Ambient-locale functions by name: enough for code outside the numeric boundary, and it needs no compiler."""
+    text = COMMENT_OR_LITERAL.sub(lambda found: re.sub(r"[^\n]", " ", found.group()), path.read_text(encoding="utf-8"))
+    return [Violation(relative_display(path, root), text.count("\n", 0, match.start()) + 1,
+                      match.start() - text.rfind("\n", 0, match.start()), "SIM_BOUNDARY_LOCALE",
+                      f"ambient-locale function '{match.group()}' is forbidden; use eawr/core/ascii.hpp or text.hpp")
+            for match in LOCALE_NAME.finditer(text)]
+
+
+def is_locale_only(path: Path, root: Path) -> bool:
+    return relative_display(path, root).startswith(tuple(f"{prefix}/" for prefix in LOCALE_ONLY_ROOTS))
+
+
 def include_violations(path: Path, root: Path) -> list[Violation]:
     text = path.read_text(encoding="utf-8")
     display = relative_display(path, root)
@@ -411,6 +430,8 @@ def check_file(path: Path, root: Path, clang: str, generated: Path,
                cache: BoundaryCache | None) -> list[Violation]:
     if not path.is_file():
         return [Violation(relative_display(path, root), 1, 1, "SIM_BOUNDARY_MISSING_FILE", "file does not exist")]
+    if is_locale_only(path, root):
+        return locale_violations(path, root)
     found = include_violations(path, root)
     key = {"file": relative_display(path, root)}
     cached = cache.lookup(key) if cache is not None else None

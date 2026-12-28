@@ -147,6 +147,8 @@ std::string lobby_wait_line(const LobbyWaitInput& input) {
     if (!input.restoring.empty()) return input.restoring;
     if (!input.restore_refused.empty()) return input.restore_refused;
     if (!input.content_loading.empty()) return input.content_loading;
+    // First: a file check ends by itself, a prompt waits for a person.
+    if (!input.answering_mods.empty()) return "Waiting for " + wait_names(input.answering_mods) + " to answer the mod prompt...";
     if (!input.checking_mods.empty()) return "Waiting for " + wait_names(input.checking_mods) + " to finish checking mods...";
     if (!input.loading_saved_game.empty()) return "Waiting for " + wait_names(input.loading_saved_game) + " to load the saved game...";
     return input.start_off;
@@ -362,7 +364,7 @@ std::vector<LobbyGame> arrange_games(const std::span<const LobbyGame> games, con
         case LobbySort::map_name: return std::make_tuple(lower(game.map), std::uint32_t{});
         case LobbySort::host:
             return std::make_tuple(game.player_names.empty() ? std::string{} : lower(game.player_names.front()), std::uint32_t{});
-        case LobbySort::players: return std::make_tuple(std::string{}, game.players);
+        case LobbySort::players: return std::make_tuple(std::string{}, game.taken());
         case LobbySort::ping: return std::make_tuple(std::string{}, game.ping_ms);
         case LobbySort::game_name: break;
         }
@@ -381,7 +383,9 @@ LobbyRowText lobby_row_text(const LobbyGame& game) {
     LobbyRowText row;
     row.name = game.name;
     row.type = game.game_type;
-    row.players = std::to_string(game.players) + "/" + std::to_string(game.max_players);
+    // #4576: filled seats, the humans among them in brackets when both are known, over all seats.
+    row.players = std::to_string(game.taken()) + (game.filled ? " (" + std::to_string(game.players) + "P)" : "") + "/"
+        + std::to_string(game.max_players);
     row.map = game.map;
     row.ping = game.ping_ms == 0 ? std::string("?") : std::to_string(game.ping_ms) + "ms";
     return row;
@@ -404,7 +408,7 @@ JoinVerdict check_join(const LobbyGame* selected, const std::string_view local_n
         verdict.key = "TEXT_VERSION_MISMATCH";
         return verdict;
     }
-    if (selected->max_players <= selected->players) {
+    if (selected->open() == 0) {
         verdict.check = JoinCheck::game_full;
         verdict.key = "TEXT_GAME_FULL";
         return verdict;
@@ -479,6 +483,10 @@ std::optional<std::string> clean_game_name(const std::string_view typed) {
     return name;
 }
 
+std::string_view skirmish_room_refusal(const std::size_t seats) noexcept {
+    return seats < 2 ? "No map for two or more players is available, so a skirmish room cannot be opened." : std::string_view{};
+}
+
 std::size_t staging_row_count(const std::span<const std::string> gadget_ids) {
     constexpr std::string_view prefix = "IDC_PLAYER_NAME_";
     std::set<std::size_t> found;
@@ -526,6 +534,17 @@ GalacticRowStack galactic_row_stack(const std::span<const float> authored_top, c
         used += stack.cells[place];
     }
     return stack;
+}
+
+GalacticRowColumns galactic_row_columns(RowBox name, RowBox faction, const float colour_width, const std::optional<float> team_end) noexcept {
+    // Faction moves by `half` and grows by it, so its end moves by the whole width: that is what is left of the Team column.
+    const float after_colour = faction.x + faction.width + colour_width;
+    const float freed = colour_width + (team_end ? std::max(0.0F, *team_end - after_colour) : 0.0F);
+    const float half = freed / 2.0F;
+    name.width += half;
+    faction.x += half;
+    faction.width += half;
+    return {name, faction};
 }
 
 std::optional<std::size_t> galactic_row_at(const std::span<const std::size_t> order, const std::size_t slot) noexcept {

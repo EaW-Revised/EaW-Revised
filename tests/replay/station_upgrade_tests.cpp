@@ -847,6 +847,7 @@ int main() {
     test_no_upgrade_layout(); test_replacement_attack(); test_order_after_reinforcement(); test_replacement_projectiles(); test_destroyed_station(); test_hangar_replacement(); test_script_garrison_spawn(); test_hangar_tech_setup(); test_solo_craft_free_spot_launch(); test_vanilla_ship_launch_ignores_lane_blocker(); test_production_work(); test_census_recount();
     test_staged_source_removal();
     test_upgrade_holder_loss();
+    test_skirmish_upgrade_rehoming();
     test_respawn_inherits_upgrade();
     test_hero_command_ledger();
     test_hero_worker_determinism();

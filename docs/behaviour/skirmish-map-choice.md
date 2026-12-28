@@ -11,7 +11,8 @@ space-movement PL-01/PL-03. No new claim about original-game behaviour is made.
   (WSS-17/18). Unused markers remain unused. The default
   map, factions, teams, controllers, fleets and seed are the unchanged M2 fixture.
   Explicit options replace the requested values and bind the selected map's
-  actual SHA-256. The pinned Coruscant map still requires its original hash.
+  actual SHA-256. Only the M2 fixture itself, started without a map option, requires the stock Coruscant hash; a mod's own
+  `_mp_space_coruscant.ted` is a map like any other.
   Lobby factions must author `Is_Playable`; the existing station and spawn
   selection validates their team markers and station candidates.
   Explicit CLI fixtures may retain arbitrary human seats and player IDs; the

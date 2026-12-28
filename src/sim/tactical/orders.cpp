@@ -1,7 +1,6 @@
 #include "orders_internal.hpp"
 
-#include "motion_internal.hpp"
-#include "eawr/sim/tactical/pathfind.hpp"
+#include "pathfind_internal.hpp"
 #include "eawr/sim/tactical/space.hpp"
 
 #include <algorithm>
@@ -17,6 +16,12 @@ using motion_detail::whole;
 constexpr Fixed slot_fraction = Fixed::from_raw(15099494);
 // OR-07: FoC treats a quadratic coefficient below 0.0001 (units per frame, squared) as zero.
 constexpr Fixed linear_threshold = Fixed::from_raw(1678);
+// OR-28 (debug build, code constants): pi, the spacing factor 1.02, the distance the first ring is clipped from and the
+// extra step between rings.
+constexpr Fixed half_turn = Fixed::from_raw(52707179);
+constexpr Fixed slot_spacing = Fixed::from_raw(17112760);
+constexpr Fixed first_ring = whole(100000);
+constexpr Fixed ring_step = whole(200);
 
 } // namespace
 
@@ -113,48 +118,89 @@ bool lost_target_reached(const math::Vec3& at, const math::Vec3& place) noexcept
 }
 
 core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slot, const math::Vec3& centre,
-    const math::Vec3& position, const AvoidanceRules& rules, const Footprint& footprint,
-    const CollisionWorld& world, const EntityId entity, const std::uint64_t frame, const bool through_hazards,
-    std::uint32_t* const candidates) {
+    const math::Vec3& target, const math::Vec3& position, const Fixed occupation, const AvoidanceRules& rules,
+    const Footprint& footprint, const CollisionWorld& world, const EntityId entity, const std::uint64_t frame,
+    const bool through_hazards, std::uint32_t* const candidates) {
     using Result = core::Result<std::optional<math::Vec3>>;
     if (candidates != nullptr) *candidates = 0;
     if (frame > max_ticks) return Result::success(std::nullopt);
     motion_detail::Calc calc;
+    const auto dx = calc.sub(slot.x, centre.x);
+    const auto dy = calc.sub(slot.y, centre.y);
+    const auto reach = calc.length(dx, dy);
+    if (!calc.ok()) return Result::failure(calc.error("open approach slot"));
+    // A ring whose half circumference is shorter than the occupation radius holds no slot, and no later ring is wider.
+    if (reach.raw() <= 0 || occupation > calc.mul(reach, half_turn)) return Result::success(std::nullopt);
+    const math::Vec2 direction{calc.div(dx, reach), calc.div(dy, reach)};
+    // OR-28: the endpoint filter and every arc see the same tracking views for this search.
+    pathfind_detail::Boxes boxes;
+    const auto filter = pathfind_detail::movement_collision_filter(
+        boxes, world, footprint, entity, frame, position, target, through_hazards);
+    if (!filter) return Result::failure(filter.error());
+
     LinearQuery query;
     query.start_frame = whole(static_cast<std::int64_t>(frame));
     query.end_frame = whole(std::int64_t{1} << 32);
     query.facing = {whole(1), Fixed{}};
-    query.x_extent = query.y_extent = calc.mul(footprint.radius, rules.occupation_radius);
     query.ignore = entity;
-    const auto dx = calc.sub(slot.x, centre.x);
-    const auto dy = calc.sub(slot.y, centre.y);
-    // OR-28: fixed work, at most 37 candidates, without changing the ring's reach.
-    // The maximum arc is the per-unit adaptation; the retail group chooses a narrower arc.
-    for (int index = 0; index <= 36 && calc.ok(); ++index) {
-        const auto degrees = whole(((index + 1) / 2) * 5 * (index % 2 == 0 ? -1 : 1));
-        const auto cosine = calc.cos_deg(degrees);
-        const auto sine = calc.sin_deg(degrees);
-        const math::Vec3 candidate = index == 0 ? slot : math::Vec3{
-            calc.add(centre.x, calc.sub(calc.mul(dx, cosine), calc.mul(dy, sine))),
-            calc.add(centre.y, calc.add(calc.mul(dx, sine), calc.mul(dy, cosine))), slot.z};
-        if (!calc.ok()) break;
-        // Only pass destinations the motion planner can represent.
-        constexpr auto limit = motion_detail::coordinate_limit_raw;
-        if (candidate.x.raw() < -limit || candidate.x.raw() > limit
-            || candidate.y.raw() < -limit || candidate.y.raw() > limit) continue;
-        const auto filter = movement_collision_filter(world, footprint, entity, frame, position, candidate, through_hazards);
-        if (!filter) return Result::failure(filter.error());
-        query.start = query.end = {candidate.x, candidate.y};
-        if (candidates != nullptr) ++*candidates;
-        const auto collision = find_dual_collision(world, footprint.layer, query, rules.static_obstacle_bonus);
-        if (!collision) return Result::failure(collision.error());
-        // A clear candidate off the map is not taken (MV-52).
-        if ((collision.value() & filter.value()) == 0 && on_map(candidate.x, candidate.y, world.map_bounds))
-            return Result::success(candidate);
-        if (dx.raw() == 0 && dy.raw() == 0) break;
+    std::optional<core::Diagnostic> failed;
+    // One arc of the ring at the signed distance `ring` (positive on the unit's side): the direct line, then alternately
+    // left and right of it in growing steps while the angle stays under `limit` degrees.
+    const auto arc = [&](const Fixed ring, const Fixed extent, const std::int64_t step, const Fixed limit) -> std::optional<math::Vec3> {
+        query.x_extent = query.y_extent = extent;
+        const auto rx = calc.mul(direction.x, ring);
+        const auto ry = calc.mul(direction.y, ring);
+        for (std::int64_t index = 0; calc.ok(); ++index) {
+            const auto offset = whole((index + 1) / 2 * step);
+            if (offset >= limit) break;
+            const auto degrees = index % 2 == 0 ? calc.neg(offset) : offset;
+            const auto cosine = calc.cos_deg(degrees);
+            const auto sine = calc.sin_deg(degrees);
+            // The first ring's direct point is the nominal slot itself, free of the rounding of its rotation.
+            const math::Vec3 candidate = index == 0 && ring == reach ? slot : math::Vec3{
+                calc.add(centre.x, calc.sub(calc.mul(rx, cosine), calc.mul(ry, sine))),
+                calc.add(centre.y, calc.add(calc.mul(rx, sine), calc.mul(ry, cosine))), slot.z};
+            if (!calc.ok()) break;
+            // Only pass destinations the motion planner can represent.
+            constexpr auto bound = motion_detail::coordinate_limit_raw;
+            if (candidate.x.raw() < -bound || candidate.x.raw() > bound
+                || candidate.y.raw() < -bound || candidate.y.raw() > bound) continue;
+            query.start = query.end = {candidate.x, candidate.y};
+            if (candidates != nullptr) ++*candidates;
+            const auto collision = pathfind_detail::find_dual_collision(
+                boxes, world, footprint.layer, query, rules.static_obstacle_bonus);
+            if (!collision) { failed = collision.error(); return std::nullopt; }
+            // A clear candidate off the map is not taken (MV-52).
+            if ((collision.value() & filter.value()) == 0 && on_map(candidate.x, candidate.y, world.map_bounds)) return candidate;
+        }
+        return std::nullopt;
+    };
+    // The next ring inwards: one occupation radius nearer, or that far beyond the target once nothing nearer is left.
+    const auto inward = [&](const Fixed ring) {
+        const auto next = calc.sub(ring, occupation);
+        return calc.abs(next) < occupation ? calc.neg(occupation) : next;
+    };
+    auto ring = first_ring;
+    Fixed widest{};
+    while (calc.ok()) {
+        auto next = ring;
+        if (occupation <= calc.mul(std::min(reach, calc.abs(ring)), half_turn)) {
+            const auto tried = std::min(inward(ring), reach);
+            if (tried >= calc.neg(reach)) {
+                auto found = arc(tried, calc.mul(occupation, slot_spacing), 4, whole(90));
+                if (!found && !failed)
+                    found = arc(tried, occupation, 5, std::min(calc.atan2_deg(occupation, calc.abs(tried)), whole(90)));
+                if (failed) return Result::failure(*failed);
+                if (!calc.ok()) break;
+                if (found) return Result::success(found);
+                next = inward(tried);
+            }
+        }
+        ring = calc.sub(next, ring_step);
+        widest = std::max(widest, ring);
+        if (ring < calc.neg(widest)) return Result::success(std::nullopt);
     }
-    if (!calc.ok()) return Result::failure(calc.error("open approach slot"));
-    return Result::success(std::nullopt);
+    return Result::failure(calc.error("open approach slot"));
 }
 
 } // namespace eawr::sim::tactical::detail

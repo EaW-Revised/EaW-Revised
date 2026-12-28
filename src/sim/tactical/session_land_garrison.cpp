@@ -470,6 +470,17 @@ Decision evaluate_entry(const CombatTable& table, const LandSession& land, const
         decision.kind = Decision::Kind::cancel;
         return decision;
     }
+    // LR11-41: boarding takes the whole squad record, so a squad that left a burner behind stays outside. In the
+    // original only the others board: leaving the squad for good is not modelled yet.
+    const auto index = static_cast<std::size_t>(squad - squads.begin());
+    const auto burners = land.standing_burners();
+    if (!burners.empty() && land.movement.member_count(index) > 1
+        && std::any_of(land.movement.members().begin(), land.movement.members().end(), [&](const auto& member) {
+            return member.squad == index && std::binary_search(burners.begin(), burners.end(), member.object);
+        })) {
+        decision.kind = Decision::Kind::cancel;
+        return decision;
+    }
     if (entry.phase == LandGarrisonPhase::fading) return decision;
     auto pose = state_pose(host->state);
     // G-04: movement published the landing body. Poll the member's last flight position before the next jump step.
@@ -628,10 +639,32 @@ std::vector<LandPassengerView> TacticalSession::Impl::land_passenger_views() con
         row.entrant = id;
         row.slots = entry.value;
         for (const auto& unit : entry.hidden) {
-            if (unit.state.entity_id == id) row.type = unit.state.type_id;
-            else if (unit.durability) row.bodies.push_back({unit.state.type_id, unit.durability->hull});
+            if (unit.state.entity_id == id) {
+                row.type = unit.state.type_id;
+                row.owner = unit.state.owner;
+            } else if (unit.durability) row.bodies.push_back({unit.state.type_id, unit.durability->hull});
         }
     }
+    // LC-98: per host, the squad that boarded last comes first (observed card order). The host's riders are kept in
+    // boarding order.
+    const auto& stored = std::as_const(registry);
+    const auto boarded = [&](const LandPassengerView& row) {
+        const auto found = handles.find(row.host);
+        const auto* carried = found == handles.end() ? nullptr : stored.try_get<CarriedHeroes>(found->second);
+        const auto entry = land->garrison_entries.find(row.entrant);
+        if (!carried || entry == land->garrison_entries.end()) return std::size_t{0};
+        for (std::size_t i = 0; i < carried->value.size(); ++i)
+            for (const auto& unit : entry->second.hidden)
+                if (unit.state.entity_id == carried->value[i].entity_id) return i + 1;
+        return std::size_t{0};
+    };
+    std::vector<std::pair<std::size_t, LandPassengerView>> ordered;
+    for (auto& row : result) ordered.emplace_back(boarded(row), std::move(row));
+    std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        return a.second.host != b.second.host ? a.second.host < b.second.host : a.first > b.first;
+    });
+    result.clear();
+    for (auto& row : ordered) result.push_back(std::move(row.second));
     return result;
 }
 
@@ -695,6 +728,53 @@ LandGarrisonPointer TacticalSession::land_garrison_pointer(const PlayerId player
         if (entrant && used + entrant->value <= data->slots) return LandGarrisonPointer::enter;
     }
     return LandGarrisonPointer::none;
+}
+
+const units::LandGarrisonData* TacticalSession::land_garrison_rule(const TypeId type) const noexcept {
+    return impl_->land ? session_detail::land_garrison_data(*impl_->land, type) : nullptr;
+}
+
+EntityId TacticalSession::land_garrison_host(const EntityId object) const {
+    using namespace session_detail;
+    if (!impl_->land) return invalid_entity_id;
+    const auto& land = *impl_->land;
+    const auto hosts = [&](const EntityId id) {
+        const auto state = unit_state(id);
+        const auto* data = state ? land_garrison_data(land, state->type_id) : nullptr;
+        return data != nullptr && data->host;
+    };
+    // The company row of a single vehicle repeats its member's: the member is the physical host.
+    const auto squads = land.movement.squads();
+    for (const auto& member : land.movement.members())
+        if (member.squad < squads.size() && squads[member.squad].object == object && hosts(member.object)) return member.object;
+    return hosts(object) ? object : invalid_entity_id;
+}
+
+std::optional<std::int64_t> TacticalSession::land_garrison_room(const EntityId host) const {
+    using namespace session_detail;
+    if (!impl_->land) return std::nullopt;
+    const auto& land = *impl_->land;
+    const auto state = unit_state(host);
+    const auto* data = state ? land_garrison_data(land, state->type_id) : nullptr;
+    if (data == nullptr || !data->host) return std::nullopt;
+    const auto pending = std::count_if(land.garrison_entries.begin(), land.garrison_entries.end(), [host](const auto& row) {
+        return row.second.host == host && row.second.phase == LandGarrisonPhase::moving; });
+    return static_cast<std::int64_t>(data->slots) - static_cast<std::int64_t>(occupied_slots(land, host))
+        - static_cast<std::int64_t>(pending);
+}
+
+std::vector<TacticalSession::LandGarrisonResident> TacticalSession::land_garrison_residents() const {
+    std::vector<LandGarrisonResident> result;
+    if (!impl_->land || impl_->land->garrison_entries.empty()) return result;
+    for (const auto& passenger : impl_->land_passenger_views()) {
+        auto& row = result.emplace_back();
+        row.host = passenger.host; row.entrant = passenger.entrant; row.type = passenger.type; row.owner = passenger.owner;
+        for (const auto& unit : impl_->land->garrison_entries.at(passenger.entrant).hidden) {
+            if (unit.state.entity_id == passenger.entrant) row.position = unit.state.position;
+            else row.members.push_back(unit.state.entity_id);
+        }
+    }
+    return result;
 }
 
 // The named garrison service seam (frame order FS-47..FS-49, FC-79): one poll per entrant every logical frame (interval 1,

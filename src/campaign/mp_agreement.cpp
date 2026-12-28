@@ -376,6 +376,7 @@ MpAgreement agreement_from_derived(const MpLocalContent& local, const gc::MpRost
     out.ai_configuration = std::move(value.ai_configuration);
     out.plan = std::move(value.plan);
     out.session = std::move(value.session);
+    if (out.session) out.session->set_manual_ability_players(gc::manual_ability_players(roster)); // AB-45
     out.runtime_services = std::move(value.runtime_services);
     out.load_notes = std::move(value.load_notes);
     out.provider_identity = value.provider_identity;

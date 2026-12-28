@@ -131,7 +131,9 @@ struct BattleResult {
     std::vector<ReturnedUpgrade> upgrades;
     std::vector<BattleCasualty> casualties;
     std::vector<InvasionOffer> invasion_offers; // prepared survivors; visible admission is a separate observer fact
-    std::optional<sim::math::Fixed> bounty; // absent unless its producer supplies sourced accounting
+    // The salvage each player collected in the battle, ascending player ID. Every peer holds the same rows and shows only its own
+    // player's (GHUD-S88); a player without a row has no known tally. Empty unless the producer supplies sourced accounting.
+    std::vector<ReturnedCredits> bounties;
     std::uint64_t tactical_frames{};
     // WGM-82/WGT-U04: deliberately empty until the return-side question is settled.
     std::vector<std::uint8_t> reserved_health;

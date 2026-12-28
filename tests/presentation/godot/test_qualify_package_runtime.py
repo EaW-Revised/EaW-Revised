@@ -452,6 +452,20 @@ class SharedReportContract(unittest.TestCase):
         self.assertIsNone(MODULE.engine_banner(official.replace("ed1daf0bf", "ed1daf0bf0"),
                                                MODULE.PINNED_GODOT_IDENTITY))
 
+    def test_accepted_engine_banner_takes_the_fork_and_the_official_build(self):
+        def banner(identity):
+            return f"Godot Engine v{identity} - https://godotengine.org"
+
+        accepted = MODULE.export_package.ACCEPTED_GODOT_IDENTITIES
+        self.assertTrue(any(".eawr." in identity for identity in accepted), accepted)
+        self.assertTrue(any(".official." in identity for identity in accepted), accepted)
+        for identity in accepted:
+            self.assertEqual(MODULE.accepted_engine_banner("log\n" + banner(identity) + "\nlog"), banner(identity))
+        self.assertIsNone(MODULE.accepted_engine_banner(banner("4.7.2.stable.eawr.000000000")))
+        self.assertIsNone(MODULE.accepted_engine_banner(banner("4.7.1.stable.official.ed1daf0bf")))
+        self.assertIsNone(MODULE.accepted_engine_banner(banner(accepted[0]) + "\n" + banner(accepted[-1])))
+        self.assertIsNone(MODULE.accepted_engine_banner("no banner"))
+
     def test_png_structure(self):
         self.assertEqual(MODULE.read_png_header(FAKE.png(4, 2)), (4, 2))
         with self.assertRaisesRegex(ValueError, "IEND"):

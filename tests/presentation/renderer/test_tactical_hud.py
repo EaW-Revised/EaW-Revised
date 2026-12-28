@@ -213,7 +213,7 @@ class TacticalHudStructure(unittest.TestCase):
         self.assertIn("hud->set_ability_bar(battle->ability_bar());", wiring)
         self.assertEqual(source_text("apps/viewer/src/map_mode.cpp").count("state.sync_cards();"), 2)
         note = (ROOT / "docs/behaviour/foc-ability-buttons.md").read_text(encoding="utf-8")
-        for rule in ("AB-01", "AB-05", "AB-06", "AB-08", "AB-09", "AB-10", "Interface to the simulation"):
+        for rule in ("CBA-01", "CBA-05", "CBA-06", "CBA-08", "CBA-09", "CBA-10", "Interface to the simulation"):
             self.assertIn(rule, note)
 
     def test_unit_cards_follow_the_foc_command_bar(self):
@@ -269,6 +269,34 @@ class TacticalHudStructure(unittest.TestCase):
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", model, flags=re.DOTALL)
         self.assertNotIn("submit", code)
         self.assertNotIn("command", code.lower().replace("command_bar", ""))
+
+    def test_scrolling_shell_meshes_keep_their_rate_in_every_consumer(self):
+        # #9883 (HCB-M1): the pause shell, the reinforcement pane and the hero frame draw a MeshAlphaScroll mesh at the
+        # UV its rate gives now, not at the authored UV.
+        for source in (UI / "tactical_hud_build.cpp", SRC / "galactic/pause_banner_widget.cpp"):
+            text = source.read_text(encoding="utf-8")
+            push = text[text.index("pause_meshes.push_back("):]
+            self.assertIn("mesh.uv_scroll_rate", push[:push.index(";")], source.name)
+        for name, clock in (("battle_overlay.cpp", "pause_effect_time_"), ("production_view.cpp", "effect_time_"),
+                            ("hero_tray_view.cpp", "effect_time")):
+            text = (UI / name).read_text(encoding="utf-8")
+            self.assertIn(f"scrolled_shell_uv(vertex.uv, mesh.uv_scroll_rate, {clock})", text, name)
+            self.assertNotIn("uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));", text, name)
+            self.assertIn("advance_shell_effect_time(", text, name)
+        # One wrap constant: the environment's effect clock.
+        self.assertNotIn("28800.0", (UI / "tactical_hud_shell.cpp").read_text(encoding="utf-8"))
+
+    def test_the_hud_items_have_a_draw_order_of_their_own(self):
+        # HCB-09a: the engine sorts sibling canvas items by draw index only, and does not keep the order of equal ones above
+        # 16 siblings. Every raw item of the battle HUD that something else lies on sets its index.
+        for name, items in (("tactical_hud_shell.cpp", 2), ("production_view.cpp", 2), ("battle_overlay.cpp", 1)):
+            text = (UI / name).read_text(encoding="utf-8")
+            parented = re.findall(r"canvas_item_set_parent\((\w+), get_canvas_item\(\)\);", text)
+            self.assertEqual(len(parented), items, name)
+            for item in parented:
+                self.assertIn(f"canvas_item_set_draw_index({item},", text, name)
+        shell = (UI / "tactical_hud_shell.cpp").read_text(encoding="utf-8")
+        self.assertIn("planet_.set_draw_index(planet_draw_index);", shell)
 
     def test_the_hero_highlight_is_the_game_clock_driven_glow_effect(self):
         # #9412 (WHE-46/74): an automatic ability plays the hero-glow particle effect on the slot; the rollover
@@ -439,6 +467,37 @@ func _process(_delta):
                          ("Coruscant", "text", "TEXT_OBJECT_STAR_SYSTEM_CORUSCANT"))
         self.assertEqual((planet["face"], planet["face_source"]), ("EmpireAtWar-Bold", "cache"))
 
+    def assert_drawn_over_the_faceplate(self, hud, capture):
+        # HCB-09a: the help button, the options button and the planet name lie on the faceplate. The report's rectangles hold
+        # also when the faceplate covers them, so this reads the picture: their art and ink are gold, the plate is not.
+        from PIL import Image
+
+        def gold(pixel):
+            red, green, blue = pixel
+            return red > 130 and green > 100 and blue < 0.75 * red and red >= green
+
+        rects = {"options": hud["options_rect"], "planet_name": hud["planet_rect"]}
+        rects["help"] = next(entry["rect"] for entry in hud["panel_buttons"] if entry["name"] == "b_droid_help_tactical")
+        shares = {}
+        with Image.open(capture) as image:
+            pixels = image.convert("RGB")
+            for name, (x, y, width, height) in rects.items():
+                box = pixels.crop((round(x), round(y), round(x + width), round(y + height)))
+                data = [box.getpixel((column, row)) for row in range(box.height) for column in range(box.width)]
+                shares[name] = sum(map(gold, data)) / len(data)
+        # Drawn: about 0.6, 0.5 and 0.09. Covered: 0.
+        for name, least in (("help", 0.25), ("options", 0.25), ("planet_name", 0.03)):
+            self.assertGreater(shares[name], least, (name, shares, str(capture)))
+
+    def test_the_help_and_options_buttons_and_the_planet_name_are_drawn(self):
+        for faction in ("rebel", "empire", "underworld"):
+            for resolution in ("1280x720", "1920x1080"):
+                with self.subTest(faction=faction, resolution=resolution):
+                    capture = self.directory / f"hud-order-{faction}-{resolution}.png"
+                    result, _ = run(self, ["--eawr-ui-gallery", "--eawr-font-cache", str(self.cache), "--eawr-ui-hud", faction,
+                                           "--eawr-capture", str(capture)], capture.with_suffix(".json"), resolution=resolution)
+                    self.assert_drawn_over_the_faceplate(result["hud"], capture)
+
     def test_the_map_hud_draws_and_routes_clicks(self):
         report = self.directory / "hud-map-rebel.json"
         capture = self.directory / "hud-map-rebel.png"
@@ -449,6 +508,7 @@ func _process(_delta):
         self.assertTrue(capture.is_file())
         hud = result["hud"]
         self.assert_shell(hud, "rebel")
+        self.assert_drawn_over_the_faceplate(hud, capture)
         # UI-L1/UI-L2 at 1280x720: the shell's origin in the lower-left corner at 720/768.
         self.assertEqual(hud["viewport"], [1280, 720])
         self.assertEqual(hud["placement"], {"left": 0, "bottom": 720, "scale": 0.9375})

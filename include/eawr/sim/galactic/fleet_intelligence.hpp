@@ -16,6 +16,16 @@ struct FleetDisplayType {
     int gui_slot{};
     friend bool operator==(const FleetDisplayType&, const FleetDisplayType&) = default;
 };
+// GHUD-S104: what the unknown-unit picture of an undisclosed type still shows. The presentation supplies it per type; it
+// never carries the type. The defaults are a one-cell unit with a picture and no population.
+struct UnknownUnitLook {
+    // The type's own list picture spans two columns / two rows, so its cell keeps that space (WGUI-73).
+    bool wide{}, high{};
+    bool no_icon{};             // the type authors no icon, so its cell shows the missing-icon picture instead
+    std::int32_t population{};  // per unit, for the card's total population
+    friend bool operator==(const UnknownUnitLook&, const UnknownUnitLook&) = default;
+};
+using UnknownUnitLookup = std::function<UnknownUnitLook(TypeId)>;
 struct ObservedFleetGroup {
     std::size_t count{};
     int gui_slot{};
@@ -36,6 +46,10 @@ struct ObservedFleetGroup {
     bool stealth{};
     // GHUD-S87: local presentation index, with the representative's disclosure permission.
     std::optional<std::int64_t> gui_index;
+    // GHUD-S104: set on a group the observer can count but not name. The number stands for its type among the planet's
+    // undisclosed types (first seen first), so equal types of several fleets add up without naming the type.
+    std::optional<std::uint32_t> unknown{};
+    UnknownUnitLook look{};
     friend bool operator==(const ObservedFleetGroup&, const ObservedFleetGroup&) = default;
 };
 // WGEP-40/WGEP-66, GQP-11: a completed orbit unit becomes its own fleet at
@@ -106,7 +120,8 @@ struct FleetDisplayVisibility {
     const std::function<std::optional<std::uint32_t>(TypeId)>& icon_rank = {},
     std::span<const std::pair<EntityId, std::int64_t>> presentation_indices = {},
     const std::function<std::optional<std::int64_t>(TypeId)>& hero_rank = {},
-    std::span<const EntityId> departing_transports = {}); // GGS-12: sorted presentation-only exclusions
+    std::span<const EntityId> departing_transports = {}, // GGS-12: sorted presentation-only exclusions
+    const UnknownUnitLookup& unknown_look = {}); // GHUD-S104: the look of each undisclosed group
 
 // #10304: the card of one fleet travelling between planets, for the hover over its map marker. The fleet is named only
 // when the observer owns it or is allied to its owner, and then lists its true types (the same rule as an allied orbit

@@ -28,13 +28,14 @@ bool clique(MeshSeats seats, const std::array<MeshLinkReport, max_match_seats>& 
         if ((seats & mesh_seat(p)) && (reports[p].open & seats) != (seats & ~mesh_seat(p))) return false;
     return true;
 }
-bool enough_survivors(const MeshLossDecision& proposal, MeshSeats survivors) {
-    return std::popcount(survivors) >= 2 && (proposal.rule != MeshLossRule::majority_clique
-        || std::popcount(survivors) > std::popcount(proposal.active) / 2);
+bool enough_survivors(const MeshLossDecision& proposal, MeshSeats survivors, std::optional<PeerIndex> pair_decider) {
+    const bool pair = pair_decider && std::popcount(proposal.active) == 2;
+    return std::popcount(survivors) >= (pair ? 1 : 2) && (proposal.rule != MeshLossRule::majority_clique
+        || mesh_decides(survivors, proposal.active, pair_decider));
 }
 std::optional<MeshLossDecision> selection(MeshSeats active, MeshSeats reported, std::uint64_t incident,
-    const std::array<MeshLinkReport, max_match_seats>& reports) {
-    if (!valid_active(active) || (reported & ~active) != 0 || std::popcount(reported) <= std::popcount(active) / 2) return {};
+    const std::array<MeshLinkReport, max_match_seats>& reports, std::optional<PeerIndex> pair_decider) {
+    if (!valid_active(active) || (reported & ~active) != 0 || !mesh_decides(reported, active, pair_decider)) return {};
     std::optional<PeerIndex> decider;
     std::array<MeshSeats, max_match_seats> losses{};
     for (PeerIndex a = 0; a < max_match_seats; ++a) {
@@ -76,7 +77,7 @@ std::optional<MeshLossDecision> selection(MeshSeats active, MeshSeats reported, 
         // At nine seats there are only 511 nonempty subsets. This runs once
         // per incident decision outside sim, never per entity or simulation tick.
         for (MeshSeats candidate = 1; candidate <= all_seats; ++candidate) {
-            if ((candidate & ~reported) != 0 || std::popcount(candidate) <= std::popcount(active) / 2
+            if ((candidate & ~reported) != 0 || !mesh_decides(candidate, active, pair_decider)
                 || !clique(candidate, reports)) continue;
             if (std::popcount(candidate) > std::popcount(survivors)
                 || (std::popcount(candidate) == std::popcount(survivors) && earlier_seats(candidate, survivors))) survivors = candidate;
@@ -93,6 +94,20 @@ std::optional<MeshLossDecision> selection(MeshSeats active, MeshSeats reported, 
     return MeshLossDecision{incident, *decider, active, reported, survivors, topology, true, rule,
         survivors == active ? MeshLossOutcome::restored : MeshLossOutcome::departure};
 }
+}
+bool mesh_confirmation_proven(const MeshLossConfirmation& value, MeshSeats verified, std::optional<PeerIndex> pair_decider) {
+    const auto active = value.proposal.active;
+    verified &= value.pledges;
+    if (!mesh_decides(verified, active, pair_decider)) return false;
+    const auto left_out = static_cast<MeshSeats>(value.proposal.survivors & ~value.survivors);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (!(left_out & mesh_seat(seat))) continue;
+        MeshSeats lost_it{};
+        for (PeerIndex p = 0; p < max_match_seats; ++p)
+            if ((verified & mesh_seat(p)) && !(value.present[p] & mesh_seat(seat))) lost_it = static_cast<MeshSeats>(lost_it | mesh_seat(p));
+        if (!mesh_decides(lost_it, active, pair_decider)) return false;
+    }
+    return true;
 }
 std::chrono::milliseconds mesh_report_grace(std::chrono::milliseconds pair_timeout) {
     return std::min(std::chrono::milliseconds{5000}, pair_timeout / 2);
@@ -157,8 +172,9 @@ MeshFormationResult MeshFormation::pair_failed(PeerIndex a, PeerIndex b, MeshRel
     }
     vacate(later); return {MeshFormationAction::refuse, later, other, true};
 }
-MeshLossPolicy::MeshLossPolicy(PeerIndex self, MeshSeats active, std::uint64_t incident, Time started, Time deadline)
-    : self_(self), active_(active), incident_(incident), started_(started), changed_(started), deadline_(deadline), last_now_(started) {
+MeshLossPolicy::MeshLossPolicy(PeerIndex self, MeshSeats active, std::uint64_t incident, Time started, Time deadline,
+    std::optional<PeerIndex> pair_decider)
+    : self_(self), active_(active), incident_(incident), pair_decider_(pair_decider), started_(started), changed_(started), deadline_(deadline), last_now_(started) {
     if (!valid_active(active) || !(active & mesh_seat(self)) || incident == 0 || deadline <= started || deadline < Time{10000})
         state_ = MeshLossState::leave;
     else rejoin_allowed_ = true;
@@ -201,7 +217,7 @@ void MeshLossPolicy::advance(Time now) {
         && now >= deadline_ + mesh_receiver_tolerance) state_ = MeshLossState::leave;
     if (state_ == MeshLossState::agreeing && now >= deadline_) {
         const bool decider_without_majority = decision_ && decision_->decider == self_
-            && std::popcount(acknowledged_) <= std::popcount(active_) / 2;
+            && !mesh_decides(acknowledged_, active_, pair_decider_);
         if (decider_without_majority || now >= deadline_ + Time{10000} + mesh_receiver_tolerance) state_ = MeshLossState::leave;
     }
 }
@@ -210,7 +226,7 @@ std::optional<MeshLossDecision> MeshLossPolicy::decide(Time now) {
     advance(now);
     if ((state_ != MeshLossState::awaiting_decision && state_ != MeshLossState::repairing) || now >= deadline_
         || !(received_ & mesh_seat(self_)) || now < changed_ + Time{2000}) return {};
-    auto selected = selection(active_, fresh_reports(now), incident_, reports_);
+    auto selected = selection(active_, fresh_reports(now), incident_, reports_, pair_decider_);
     if (!selected || selected->decider != self_) return {};
     // Before the repair window is over only a restoration, or the departure of seats the players chose to let go that no
     // surviving seat reaches: a seat still connected to one of them is never removed early.
@@ -239,7 +255,7 @@ bool MeshLossPolicy::accept(PeerIndex sender, const MeshLossDecision& value, Tim
         || !(value.reported & mesh_seat(self_))
         || (sender != self_ && now > seen_[sender] + Time{3000})
         || !value.rejoin_allowed) return false;
-    const auto expected = selection(active_, value.reported, incident_, value.reports);
+    const auto expected = selection(active_, value.reported, incident_, value.reports, pair_decider_);
     if (!expected || *expected != value) return false;
     // A restoration is the decider's own snapshot of an all-open mesh and removes nobody. A seat whose view of some pair is
     // older than the snapshot (that pair is silent towards it, the situation that makes restoration necessary) must still be
@@ -253,7 +269,7 @@ bool MeshLossPolicy::accept(PeerIndex sender, const MeshLossDecision& value, Tim
     if (value.rule == MeshLossRule::majority_clique
         && (reports_[sender].open & value.survivors) != (value.survivors & ~mesh_seat(sender))) return false;
     if (value.rule == MeshLossRule::majority_clique) {
-        const auto local = selection(active_, fresh_reports(now), incident_, reports_);
+        const auto local = selection(active_, fresh_reports(now), incident_, reports_, pair_decider_);
         if (local && (local->rule == MeshLossRule::all_open || std::popcount(local->survivors) > std::popcount(value.survivors)
             || (std::popcount(local->survivors) == std::popcount(value.survivors) && earlier_seats(local->survivors, value.survivors)))) return false;
     }
@@ -267,16 +283,17 @@ bool MeshLossPolicy::accept(PeerIndex sender, const MeshLossDecision& value, Tim
     acknowledged_ = mesh_seat(self_); state_ = MeshLossState::agreeing;
     return true;
 }
-bool MeshLossPolicy::acknowledge(PeerIndex sender, const MeshLossDecision& value, Time now) {
+bool MeshLossPolicy::acknowledge(PeerIndex sender, const MeshLossDecision& value, Time now, MeshSeats present) {
     now = monotonic(now);
     advance(now);
     if (state_ != MeshLossState::agreeing || !decision_ || decision_->decider != self_
-        || issued_ || now >= deadline_ || sender >= max_match_seats || !(decision_->reported & mesh_seat(sender))) return false;
+        || issued_ || now >= deadline_ + mesh_absence_wait || sender >= max_match_seats || !(decision_->reported & mesh_seat(sender))) return false;
     if (value != *decision_) { state_ = MeshLossState::leave; return false; }
     acknowledged_ = static_cast<MeshSeats>(acknowledged_ | mesh_seat(sender));
+    present_[sender] = static_cast<MeshSeats>(present & active_);
     return true;
 }
-std::optional<MeshLossConfirmation> MeshLossPolicy::confirmation(Time now) {
+std::optional<MeshLossConfirmation> MeshLossPolicy::confirmation(Time now, MeshSeats present) {
     now = monotonic(now);
     advance(now);
     if (now > deadline_ + Time{10000} || state_ == MeshLossState::leave) return {};
@@ -285,23 +302,28 @@ std::optional<MeshLossConfirmation> MeshLossPolicy::confirmation(Time now) {
     // Before the deadline every seat has to pledge, except the ones the players chose to let go and this proposal removes.
     const auto needed = static_cast<MeshSeats>(active_ & ~(released_ & ~decision_->survivors));
     if ((now < deadline_ && (acknowledged_ & needed) != needed)
-        || std::popcount(acknowledged_) <= std::popcount(active_) / 2) return {};
+        || !mesh_decides(acknowledged_, active_, pair_decider_)) return {};
     const auto survivors = static_cast<MeshSeats>(decision_->survivors & acknowledged_);
-    if (!enough_survivors(*decision_, survivors)) { state_ = MeshLossState::leave; return {}; }
-    issued_ = MeshLossConfirmation{*decision_, acknowledged_, survivors};
+    if (!enough_survivors(*decision_, survivors, pair_decider_)) { state_ = MeshLossState::leave; return {}; }
+    present_[self_] = static_cast<MeshSeats>(present & active_);
+    const MeshLossConfirmation value{*decision_, acknowledged_, survivors, present_};
+    // A seat that is still heard but has not pledged is not removed. The pledges are repeated once a second, so a seat that really went
+    // silent is soon out of a majority's lists; otherwise nobody confirms.
+    if (!mesh_confirmation_proven(value, acknowledged_, pair_decider_)) return {};
+    issued_ = value;
     return issued_;
 }
 bool MeshLossPolicy::commit(PeerIndex sender, const MeshLossConfirmation& value, Time now) {
     now = monotonic(now);
     advance(now);
-    const auto expected = selection(active_, value.proposal.reported, incident_, value.proposal.reports);
+    const auto expected = selection(active_, value.proposal.reported, incident_, value.proposal.reports, pair_decider_);
     if (!rejoin_allowed_ || value.proposal.active != active_ || value.proposal.incident != incident_
         || !expected || *expected != value.proposal || sender != value.proposal.decider
         || (value.pledges & ~value.proposal.reported) != 0 || !(value.pledges & mesh_seat(sender))
-        || std::popcount(value.pledges) <= std::popcount(active_) / 2
+        || !mesh_confirmation_proven(value, value.pledges, pair_decider_)
         || value.survivors != (value.proposal.survivors & value.pledges)
         || (self_ == sender && (!issued_ || value != *issued_))) return false;
-    if (!enough_survivors(value.proposal, value.survivors)) { state_ = MeshLossState::leave; return false; }
+    if (!enough_survivors(value.proposal, value.survivors, pair_decider_)) { state_ = MeshLossState::leave; return false; }
     // Exclusion is safe regardless of the receiver's stale/unpledged state.
     // It must never keep simulating a local survivor set after valid exclusion.
     if (!(value.survivors & mesh_seat(self_))) {
@@ -309,10 +331,9 @@ bool MeshLossPolicy::commit(PeerIndex sender, const MeshLossConfirmation& value,
         decision_->outcome = MeshLossOutcome::departure; state_ = MeshLossState::leave;
         return true;
     }
-    if (confirmed_) {
-        if (value == *confirmed_) return state_ != MeshLossState::leave;
-        state_ = MeshLossState::leave; return false;
-    }
+    // The first confirmation counts. Another one that keeps this seat as well changes nothing: a decider that tells two seats different
+    // things must not be able to make either of them leave.
+    if (confirmed_) return value == *confirmed_ && state_ != MeshLossState::leave;
     if (state_ != MeshLossState::agreeing || !decision_ || value.proposal != *decision_
         || (self_ == sender && value.pledges != acknowledged_)) return false;
     confirmed_ = value;

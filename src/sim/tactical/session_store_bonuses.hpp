@@ -2,6 +2,8 @@
 
 #include "session_types.hpp"
 
+#include <compare>
+
 namespace eawr::sim::tactical::session_detail {
 
 // Ordered fragments preserve the session's original member lifetime order.
@@ -23,6 +25,14 @@ struct SessionStoreBonuses {
         std::vector<EntityId> targets;
         friend bool operator==(const CommandSource&, const CommandSource&) = default;
     };
+    // WBR-04: the entries a reversed ability left when it ended, by its identity and the owner it ended under. They outlive the
+    // source and never expire; only the same ability running again takes them away.
+    struct LastingModifier {
+        EntityId source{};
+        std::size_t profile{};
+        PlayerId owner{};
+        friend auto operator<=>(const LastingModifier&, const LastingModifier&) = default;
+    };
     struct CommandLedger {
         std::vector<CommandSource> sources;
         std::map<EntityId, std::vector<std::size_t>> recipients;
@@ -34,6 +44,7 @@ struct SessionStoreBonuses {
         std::map<PlayerId, std::vector<std::pair<std::uint32_t, math::Fixed>>> stealth_categories;
         std::vector<std::pair<PlayerId, math::Fixed>> capture_adjustments;
         std::vector<PlayerId> special_weapon_players;
+        std::vector<LastingModifier> lasting; // sorted, one row per source and profile
     };
     CommandLedger command_ledger;
     // WGT-50: last multiplier consumed by fog, indexed by bounded setup player order.

@@ -160,8 +160,8 @@ def check_configuration(lock: dict, build: Path) -> None:
 def check_libraries(lock: dict, platform: str, folder: Path) -> dict[str, list[str]]:
     """Every library names only its siblings and the listed system libraries. Returns what each one needs."""
     if platform == "linux-x64":
-        # Imported here: the public tree has no tools/offload, and the macOS release job builds from it.
-        sys.path.insert(0, str(ROOT / "tools" / "offload"))
+        # Imported here: only a Linux package is read as ELF.
+        sys.path.insert(0, str(ROOT / "tools" / "release"))
         import linux_glibc_floor
     spec = lock["platforms"][platform]
     own = [spec["library"], *spec["ffmpeg_libraries"]]

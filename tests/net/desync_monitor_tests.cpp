@@ -3,7 +3,7 @@
 #include "eawr/net/transport.hpp"
 #include "eawr/core/sha256.hpp"
 #include "../support/lockstep_loopback.hpp"
-#include "diagnostic_sink.hpp"
+#include "../../src/platform/net/desync_bundle_sink.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,7 +81,7 @@ struct Pair {
     static net::DesyncOptions options(const std::filesystem::path& directory, std::size_t budget,
         std::uint64_t every = 30, bool persist = false) {
         net::DesyncOptions options;
-        if (persist) options.diagnostic_sink = eawr::testing::platform_diagnostic_sink(directory);
+        if (persist) options.diagnostic_sink = eawr::presentation::godot_backend::desync_bundle_sink(directory);
         options.match_identity = "scripted-test-match";
         options.match_setup = {1, 2, 3};
         options.build_identity = "test-build";
@@ -107,7 +107,7 @@ std::string digest(std::uint64_t tick, bool fault = false) {
 }
 std::string read(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
-    require(static_cast<bool>(input), "missing bundle file " + file.string());
+    require(static_cast<bool>(input), "missing bundle file " + file.filename().string()); // the folder may have no ANSI name
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
@@ -460,6 +460,55 @@ void malformed_and_bounds(const std::filesystem::path& directory) {
     require(oversized_checkpoint.left.report()->encoding_tick == 0, "oversized new checkpoint discarded usable evidence");
 }
 
+// #6488: what one match may write to the disk, and what a rebuilt bundle does to its folder.
+void bundle_sink_limits(const std::filesystem::path& directory) {
+    namespace fs = std::filesystem;
+    using eawr::presentation::godot_backend::desync_bundle_sink;
+    const auto root = directory / "sink-limits";
+    fs::remove_all(root);
+    const auto bundle = [](const std::string& id, const std::string& text) {
+        net::DiagnosticBundle value;
+        value.id = id;
+        value.files.push_back({"report.txt", {text.begin(), text.end()}});
+        value.size_bytes = text.size();
+        return value;
+    };
+    const auto folders = [&] { return std::distance(fs::directory_iterator(root), fs::directory_iterator{}); };
+
+    const auto first_match = desync_bundle_sink(root, {2, 10});
+    const auto first = first_match(bundle("tick-1-peer-0", "one"));
+    require(static_cast<bool>(first), "the first bundle was refused");
+    const auto rebuilt = first_match(bundle("tick-1-peer-0", "longer"));
+    require(rebuilt && rebuilt.value() == first.value() && folders() == 1, "a rebuilt bundle made another folder");
+    require(read(fs::path(first.value()) / "report.txt") == "longer", "a rebuilt bundle kept the old contents");
+    require(!first_match(bundle("tick-2-peer-0", "12345")), "the byte limit let a bundle through");
+    require(folders() == 1, "a refused bundle left a folder");
+    require(static_cast<bool>(first_match(bundle("tick-2-peer-0", "1234"))), "a bundle that fits was refused");
+    const auto refused = first_match(bundle("tick-3-peer-0", ""));
+    require(!refused && refused.error().message.find("2 desync") != std::string::npos && folders() == 2,
+        "the incident limit let a third folder through");
+    require(static_cast<bool>(first_match(bundle("tick-1-peer-0", "again"))), "the limit refused a known incident");
+
+    // Another match may diverge at the same tick; its evidence is its own.
+    const auto second = desync_bundle_sink(root, {2, 10})(bundle("tick-1-peer-0", "other"));
+    require(second && second.value() != first.value(), "a second match reused the first match's folder");
+    require(read(fs::path(first.value()) / "report.txt") == "again", "a second match changed the first match's bundle");
+}
+
+// A user-data folder no ANSI code page can name; the location comes back as UTF-8.
+void bundle_sink_unicode_folder(const std::filesystem::path& directory) {
+    const auto root = directory / std::filesystem::path(std::u8string(u8"sink-\u0391\u03B8\u03AE\u03BD\u03B1-\U0001F600"));
+    std::filesystem::remove_all(root);
+    net::DiagnosticBundle bundle;
+    bundle.id = "tick-1-peer-0";
+    bundle.files.push_back({"report.txt", {'o', 'k'}});
+    const auto saved = eawr::presentation::godot_backend::desync_bundle_sink(root)(bundle);
+    require(static_cast<bool>(saved), "a bundle under a Unicode folder was refused");
+    const std::filesystem::path location(std::u8string(saved.value().begin(), saved.value().end()));
+    require(location.parent_path() == std::filesystem::absolute(root) && read(location / "report.txt") == "ok",
+        "the returned location is not the UTF-8 name of the folder");
+}
+
 void asynchronous_peers(const std::filesystem::path& directory, bool fault) {
     constexpr std::size_t count = 8;
     Bus bus(count);
@@ -807,6 +856,39 @@ void report_window_survives_late_note(const std::filesystem::path& directory) {
         "late departed note not exported");
 }
 
+// Two of three peers end first and disagree about the last tick. The third, one tick behind, keeps their votes and hash rows
+// until its own end and then finds the same divergent tick. An end it plays past is reported as false.
+void early_ends_wait_for_our_own() {
+    for (const bool plays_on : {false, true}) {
+        Bus bus(3);
+        std::array<FakeTransport, 3> transports{FakeTransport{bus, 0}, FakeTransport{bus, 1}, FakeTransport{bus, 2}};
+        net::DesyncOptions options; options.exchange_every = 30; options.deferred_compare = false;
+        std::array<net::DesyncMonitor, 3> monitors{net::DesyncMonitor{transports[0], options}, net::DesyncMonitor{transports[1], options},
+            net::DesyncMonitor{transports[2], options}};
+        const auto drain = [&] {
+            for (unsigned round = 0; round < 10; ++round) for (std::size_t peer = 0; peer < 3; ++peer)
+                while (auto received = transports[peer].poll()) good(monitors[peer].receive(received->from, received->frame));
+        };
+        for (auto& monitor : monitors) good(monitor.record(0, digest(0)));
+        drain();
+        for (std::uint64_t tick = 1; tick <= 5; ++tick) for (std::size_t peer = 0; peer < 3; ++peer)
+            if (peer != 1 || tick < 5) good(monitors[peer].record(tick, digest(tick, tick == 5 && peer == 2 && !plays_on)));
+        good(monitors[0].finish()); good(monitors[2].finish());
+        drain();
+        require(monitors[1].false_match_ends().empty() && !monitors[1].frozen() && monitors[1].can_step(), "an earlier end elsewhere holds nothing up");
+        good(monitors[1].record(5, digest(5)));
+        require(monitors[1].false_match_ends().empty(), "our own end at the same tick may still follow");
+        if (plays_on) {
+            good(monitors[1].record(6, digest(6)));
+            require(monitors[1].false_match_ends() == std::vector<net::PeerIndex>{0, 2}, "playing past an announced end proves it false");
+            continue;
+        }
+        good(monitors[1].finish()); drain();
+        for (const auto& monitor : monitors)
+            require(monitor.frozen() && monitor.report() && monitor.report()->first_divergent_tick == 5, "every peer finds the divergent last tick");
+        require(monitors[1].false_match_ends().empty(), "a different final hash is a divergence, not a false end");
+    }
+}
 void adaptive_departure_bounds() {
     for (const auto& delays : {std::pair{8U, 8U}, std::pair{4U, 8U}, std::pair{4U, 4U}}) {
         Bus bus;
@@ -844,7 +926,8 @@ struct EvidencePair {
         options.replay_journal = [] { return std::vector<std::uint8_t>{'j', 'r', 'n'}; };
         return options;
     }
-    explicit EvidencePair(bool share = true) : left(a, options(share)), right(b, options(share)) {}
+    explicit EvidencePair(bool share = true) : EvidencePair(options(share), options(share)) {}
+    EvidencePair(net::DesyncOptions first, net::DesyncOptions second) : left(a, std::move(first)), right(b, std::move(second)) {}
     void drain() {
         for (unsigned rounds = 0; rounds < 10; ++rounds) {
             bool progress = false;
@@ -945,6 +1028,25 @@ void evidence_is_authenticated_and_bounded() {
         for (const auto& frame : withheld) good((frame.from == 0 ? pair.right : pair.left).receive(frame.from, frame.frame));
         require(!pair.left.waiting_for_evidence() && !pair.right.waiting_for_evidence(), "genuine evidence must settle both peers");
         require(!pair.left.receive(1, withheld[1].frame), "duplicate evidence accepted");
+    }
+    // A sink that refuses the rebuilt bundle leaves the folder it saved before; the report still names it.
+    {
+        unsigned calls = 0;
+        auto options = EvidencePair::options(true);
+        options.diagnostic_sink = [&](const net::DiagnosticBundle&) -> core::Result<std::string> {
+            if (++calls == 1) return core::Result<std::string>::success("saved-folder");
+            core::Diagnostic error;
+            error.code = "EAWR-NET-0402";
+            return core::Result<std::string>::failure(std::move(error));
+        };
+        EvidencePair pair(std::move(options), EvidencePair::options(true));
+        std::vector<net::Received> withheld;
+        record_evidence_ticks(pair, [&] { drain_without_evidence(pair, withheld); });
+        require(calls == 1 && pair.left.report()->bundle_location == "saved-folder" && !pair.left.report()->bundle_error,
+            "the first bundle was not saved");
+        good(pair.left.receive(1, withheld[1].frame));
+        require(calls == 2 && pair.left.report()->bundle_error && pair.left.report()->bundle_location == "saved-folder",
+            "a refused rebuild hid the folder saved before it");
     }
     // Sharing off: no evidence frame is produced, nothing waits for one and the bundle keeps its nine files.
     {
@@ -1050,6 +1152,35 @@ struct DeferredPeers {
     std::vector<std::unique_ptr<FakeTransport>> transports;
     std::vector<std::unique_ptr<net::DesyncMonitor>> monitors;
 };
+
+// Evidence without its rows is accepted, because an honest late tail is possible. A peer that repeats it must not grow
+// the notes without limit, nor push out what the notes say about the first message or about another peer.
+void repeated_stale_evidence_keeps_bounded_notes() {
+    constexpr std::uint64_t repeats = 20'000;
+    const auto stale = [](std::uint64_t first) {
+        std::vector<std::uint8_t> frame(21); // kind, first tick, last tick, no entries
+        frame[0] = net::desync_evidence_kind;
+        for (std::size_t byte = 0; byte < 8; ++byte) {
+            frame[1 + byte] = static_cast<std::uint8_t>(first >> (8 * byte));
+            frame[9 + byte] = static_cast<std::uint8_t>((first + 1) >> (8 * byte));
+        }
+        return frame;
+    };
+    DeferredPeers match(3);
+    for (std::uint64_t count = 0; count < repeats; ++count) good(match.monitors[0]->receive(1, stale(1001 + count)));
+    good(match.monitors[0]->receive(2, stale(5)));
+    match.through(9); match.record(10, 2U); match.drain();
+    require(match.monitors[0]->report().has_value(), "the desync after the repeated evidence was not reported");
+    const auto notes = bundle_file(match.monitors[0]->report()->bundle, "evidence-notes.txt");
+    require(notes.size() < 4096, "repeated evidence grew the notes to " + std::to_string(notes.size()) + " bytes");
+    require(notes.starts_with("evidence from peer 1 for window 1001..1002 arrived without its rows"), "the first note is gone");
+    require(notes.find("evidence from peer 2 for window 5..6 ") != std::string::npos, "one peer's repeats hid another peer's note");
+    // Every message is accounted for: the lines written for peer 1 plus the number left out.
+    std::uint64_t written = 0;
+    for (auto at = notes.find("evidence from peer 1 "); at != std::string::npos; at = notes.find("evidence from peer 1 ", at + 1)) ++written;
+    require(notes.find("peer 1 sent " + std::to_string(repeats - written) + " more") != std::string::npos,
+        "the notes do not count the messages left out");
+}
 
 void deferred_monitor_contracts() {
     for (const auto peers : {2U, 4U, 8U}) {
@@ -1302,6 +1433,7 @@ int main(int argc, char** argv) {
             synthetic(directory, fault, 310, true, net::default_hash_exchange_every);
         }
         adaptive_departure_bounds();
+        early_ends_wait_for_our_own();
         scripted_battle(argv[1], directory);
         scripted_battle(argv[1], directory, true);
         synthetic(directory, 0, 90);
@@ -1314,6 +1446,8 @@ int main(int argc, char** argv) {
         retention_on_a_campaign_sized_state(directory, 12); // early: the previous exchange point must survive
         retention_on_a_campaign_sized_state(directory, 17); // late: the newest point
         malformed_and_bounds(directory);
+        bundle_sink_limits(directory);
+        bundle_sink_unicode_folder(directory);
         asynchronous_peers(directory, false);
         asynchronous_peers(directory, true);
         departure(directory);
@@ -1326,6 +1460,7 @@ int main(int argc, char** argv) {
         input_only_divergence_shares_evidence();
         evidence_is_authenticated_and_bounded();
         evidence_respects_the_transport_limit();
+        repeated_stale_evidence_keeps_bounded_notes();
         deferred_monitor_contracts();
         std::cout << "desync monitor contracts passed\n";
         return 0;

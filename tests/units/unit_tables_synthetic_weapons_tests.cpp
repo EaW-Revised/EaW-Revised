@@ -4,7 +4,9 @@
 #include "eawr/sim/tactical/fighters.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -55,6 +57,38 @@ void hardpoint_min_range_loading() {
         if (value == "invalid") expect(has_row(loaded.tables->notes, "HP_Min_Range_Variant", "Fire_Min_Range_Distance")
                 && !has_row(loaded.tables->unresolved, "HP_Min_Range_Variant", "Fire_Min_Range_Distance"),
             "WWP-20 / LSL-P1: a malformed minimum reads 0 and notes the authored field (no refusal row)");
+    }
+}
+
+// WWP-26 (DG-25, legacy #754): a positive hardpoint damage and an authored hardpoint damage type replace the
+// projectile's; zero or absent damage and an absent type leave the projectile's own.
+void hardpoint_damage_precedence() {
+    const std::string own_damage = "  <Projectile_Damage>40.0</Projectile_Damage>\n";
+    const std::string own_type = "  <Damage_Type> Damage_Test </Damage_Type>\n";
+    for (const std::string damage : {"40.0", "0", ""}) {
+        for (const bool typed : {true, false}) {
+            TempTree tree;
+            write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+            std::string points{hardpoints_xml};
+            points.replace(points.find(own_damage), own_damage.size(),
+                damage.empty() ? "" : "  <Projectile_Damage>" + damage + "</Projectile_Damage>\n");
+            if (!typed) points.erase(points.find(own_type), own_type.size());
+            write(tree.root / "XML" / "eawr_hardpoints.xml", points);
+            const auto loaded = load(tree.root, models(-40.0F));
+            const auto combat = loaded.tables ? std::optional(eawr::units::combat_table(*loaded.tables)) : std::nullopt;
+            const auto* profile = combat && *combat ? combat->value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+            if (!profile || profile->weapons.empty() || !profile->weapons.front().shot) {
+                expect(false, "WWP-26: the hardpoint's shot profile loads");
+                continue;
+            }
+            const auto& shot = *profile->weapons.front().shot;
+            const auto types = eawr::units::damage_type_index(*loaded.tables);
+            expect(types.damage("Damage_Test") != types.damage("Damage_Turbolaser"), "WWP-26: the two damage types differ");
+            expect(shot.damage == Fixed::from_raw(raw(damage == "40.0" ? 40 : 15)),
+                "WWP-26: a positive hardpoint damage replaces the projectile's 15, zero and absent do not");
+            expect(shot.damage_type == types.damage(typed ? "Damage_Test" : "Damage_Turbolaser"),
+                "WWP-26: an authored hardpoint damage type replaces the projectile's, an absent one does not");
+        }
     }
 }
 
@@ -230,6 +264,90 @@ void restriction_list_edges() {
         expect(profile && !profile->weapons.empty() && profile->weapons.front().category_restrictions == 0,
             "ML-53: no restriction bits remain");
     }
+}
+
+// WAB-81 (legacy #7940): the three ability-mode delay multipliers and fire flags of a weapon hardpoint reach the
+// combat table, and the optional ABILITY-MODE-WEAPON-v1 identity record is written only when one of them is authored.
+void ability_mode_weapon_loading() {
+    const auto load_with = [](const std::string& tags) {
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        std::string points{hardpoints_xml};
+        points.insert(points.find("</HardPoint>"), tags);
+        write(tree.root / "XML" / "eawr_hardpoints.xml", points);
+        return load(tree.root, models(-40.0F)).tables;
+    };
+    const auto hardpoint_weapon = [](const eawr::units::UnitTables& tables) -> const eawr::units::Weapon* {
+        const auto* type = tables.find("Test_Frigate");
+        return type && !type->hardpoints.empty() && type->hardpoints.front().weapon ? &*type->hardpoints.front().weapon : nullptr;
+    };
+    const auto one = Fixed::from_raw(raw(1));
+    const auto plain = load_with("");
+    const auto* unauthored = plain ? hardpoint_weapon(*plain) : nullptr;
+    expect(unauthored && !unauthored->defend_delay_multiplier && !unauthored->turbo_delay_multiplier
+        && !unauthored->power_to_weapons_delay_multiplier && unauthored->fire_in_defend_mode
+        && unauthored->fire_in_turbo_mode && unauthored->fire_in_power_to_weapons_mode,
+        "WAB-81: a hardpoint that authors no ability-mode tag has no multiplier and fires in every mode");
+    if (!plain) return;
+    const auto plain_identity = eawr::units::content_identity(*plain);
+
+    struct Mode {
+        std::string multiplier, flag;
+        std::optional<Fixed> eawr::units::Weapon::* delay;
+        bool eawr::units::Weapon::* fires;
+        Fixed eawr::sim::tactical::WeaponProfile::* bound;
+    };
+    using eawr::sim::tactical::WeaponProfile;
+    using eawr::units::Weapon;
+    const std::vector<Mode> modes{
+        {"Defend_Mode_Weapon_Delay_Multiplier", "Fire_When_In_Defend_Mode", &Weapon::defend_delay_multiplier,
+            &Weapon::fire_in_defend_mode, &WeaponProfile::defend_delay},
+        {"Turbo_Mode_Weapon_Delay_Multiplier", "Fire_When_In_Turbo_Mode", &Weapon::turbo_delay_multiplier,
+            &Weapon::fire_in_turbo_mode, &WeaponProfile::turbo_delay},
+        {"Power_To_Weapons_Mode_Weapon_Delay_Multiplier", "Fire_When_In_Power_To_Weapons_Mode",
+            &Weapon::power_to_weapons_delay_multiplier, &Weapon::fire_in_power_to_weapons_mode,
+            &WeaponProfile::power_to_weapons_delay}};
+    std::vector<std::array<std::uint8_t, 32>> identities{plain_identity};
+    for (const auto& mode : modes) {
+        const auto element = [](const std::string& tag, const std::string& value) { return "<" + tag + ">" + value + "</" + tag + ">"; };
+        for (const std::string value : {"0", "0.25", "1", "64", "-0.5", "2049"}) {
+            const auto tables = load_with(element(mode.multiplier, value));
+            const auto* weapon = tables ? hardpoint_weapon(*tables) : nullptr;
+            const auto expected = Fixed::from_decimal(value).value();
+            expect(weapon != nullptr, "WAB-81: authored multiplier fixture loads, " + mode.multiplier + "=" + value);
+            if (!weapon) continue;
+            for (const auto& other : modes) expect(weapon->*other.delay
+                    == (&other == &mode ? std::optional<Fixed>(expected) : std::optional<Fixed>()) && weapon->*other.fires,
+                "WAB-81: only the authored multiplier is read, " + mode.multiplier + "=" + value);
+            const auto combat = eawr::units::combat_table(*tables);
+            if (value == "-0.5" || value == "2049") {
+                expect(!combat, "WAB-81: the combat table refuses a multiplier out of range, " + mode.multiplier + "=" + value);
+                continue;
+            }
+            const auto* profile = combat ? combat.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+            expect(profile && !profile->weapons.empty(), "WAB-81: the authored multiplier binds, " + mode.multiplier + "=" + value);
+            if (!profile || profile->weapons.empty()) continue;
+            for (const auto& other : modes) expect(profile->weapons.front().*other.bound == (&other == &mode ? expected : one),
+                "WAB-81: combat receives the authored multiplier and 1 for the others, " + mode.multiplier + "=" + value);
+            // An authored 1 changes nothing in play, but the record says whether the tag was authored.
+            identities.push_back(eawr::units::content_identity(*tables));
+        }
+        const auto allowed = load_with(element(mode.flag, "Yes"));
+        expect(allowed && eawr::units::content_identity(*allowed) == plain_identity,
+            "ABILITY-MODE-WEAPON-v1: an authored yes keeps the identity, " + mode.flag);
+        const auto refused = load_with(element(mode.flag, "No"));
+        const auto* weapon = refused ? hardpoint_weapon(*refused) : nullptr;
+        expect(weapon != nullptr, "WAB-81: authored fire flag fixture loads, " + mode.flag);
+        if (!weapon) continue;
+        for (const auto& other : modes) expect(weapon->*other.fires == (&other != &mode),
+            "WAB-81: only the authored fire flag is cleared, " + mode.flag);
+        identities.push_back(eawr::units::content_identity(*refused));
+    }
+    // Each authored value and each mode has bytes of its own; none of them equals the unauthored identity.
+    expect(identities.size() == 1 + modes.size() * 5, "ABILITY-MODE-WEAPON-v1: every accepted variant has an identity");
+    std::sort(identities.begin(), identities.end());
+    expect(std::adjacent_find(identities.begin(), identities.end()) == identities.end(),
+        "ABILITY-MODE-WEAPON-v1: the record binds the mode, the authored value and the flag");
 }
 
 void print_rows(const std::string_view label, const std::vector<eawr::units::Unresolved>& rows) {
@@ -1053,6 +1171,41 @@ void manual_weapon_loading() {
     const auto zero_identity = eawr::units::content_identity(changed);
     unit->hardpoints.front().weapon->appearance_delay_frames.reset();
     expect(zero_identity == eawr::units::content_identity(changed), "MC-08: zero and absent appearance delay encode identically");
+}
+
+// WPJ-08: the authored acceleration reaches the shot, either sign, and enters content identity only when nonzero.
+void projectile_acceleration_loading() {
+    const auto tables_with = [](const std::string_view authored) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const std::string_view projectile = "<Projectile Name=\"Proj_Test_Turbo\">";
+        const auto at = xml.find(projectile);
+        expect(at != std::string::npos, "WPJ-08: fixture projectile exists");
+        if (!authored.empty()) xml.insert(at + projectile.size(),
+            "<Projectile_Acceleration_Per_Frame>" + std::string(authored) + "</Projectile_Acceleration_Per_Frame>");
+        write_fixture(tree.root, xml);
+        return load(tree.root, models(-40.0F)).tables;
+    };
+    const auto acceleration = [](const eawr::units::UnitTables& tables) -> std::optional<Fixed> {
+        const auto combat = eawr::units::combat_table(tables);
+        if (!combat) return std::nullopt;
+        std::optional<Fixed> found;
+        for (const auto& profile : combat.value().profiles) for (const auto& weapon : profile.weapons)
+            if (weapon.shot && weapon.shot->speed == Fixed::from_raw(raw(25))) found = weapon.shot->acceleration;
+        return found;
+    };
+    const auto absent = tables_with(""), zero = tables_with("0.0"), faster = tables_with("0.5"),
+        braking = tables_with("-0.25"), huge = tables_with("1000000");
+    expect(absent && zero && faster && braking && huge, "WPJ-08: every authored value loads");
+    if (!absent || !zero || !faster || !braking || !huge) return;
+    expect(acceleration(*absent) == Fixed{} && acceleration(*faster) == Fixed::from_raw(Fixed::scale / 2)
+        && acceleration(*braking) == Fixed::from_raw(-Fixed::scale / 4)
+        && acceleration(*huge) == Fixed::from_raw(raw(eawr::sim::tactical::max_mesh_extent)),
+        "WPJ-08: Projectile_Acceleration_Per_Frame binds to the shot, held at the flight's speed bound");
+    const auto identity = eawr::units::content_identity(*absent);
+    expect(identity == eawr::units::content_identity(*zero) && identity != eawr::units::content_identity(*faster)
+        && eawr::units::content_identity(*braking) != eawr::units::content_identity(*faster),
+        "WPJ-08: absent and zero share an identity; an authored acceleration changes it");
 }
 
 void special_weapon_classification() {

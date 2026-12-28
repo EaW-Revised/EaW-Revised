@@ -20,21 +20,6 @@
 
 namespace eawr::platform::script_presentation {
 
-std::vector<LiveLetterboxRequest> letterbox(std::span<const script::authoritative::ScriptCommand> commands, const std::uint64_t tick) {
-    std::vector<LiveLetterboxRequest> made;
-    for (const auto& command : commands) {
-        if (command.verb != script::authoritative::verb_tactical_letter_box || command.arguments.size() != 2) continue;
-        const auto* direction = std::get_if<std::string>(&command.arguments[0].data);
-        const auto* text = std::get_if<std::string>(&command.arguments[1].data);
-        if (!direction || !text) continue;
-        double seconds{};
-        const auto parsed = eawr::core::from_chars(text->data(), text->data() + text->size(), seconds);
-        if (parsed.ec != std::errc{} || parsed.ptr != text->data() + text->size() || !std::isfinite(seconds) || seconds < 0.0) continue;
-        made.push_back({tick, *direction == "in", seconds});
-    }
-    return made;
-}
-
 namespace {
 
 constexpr std::string_view point_camera_call = "Point_Camera_At";
@@ -79,7 +64,7 @@ std::optional<StoryRequest> point_camera(const script::authoritative::ScriptComm
 std::vector<LiveStoryRequest> story(std::span<const script::authoritative::ScriptCommand> commands, const std::uint64_t tick) {
     std::vector<LiveStoryRequest> made;
     for (const auto& command : commands) {
-        if (script::authoritative::is_story_verb(command.verb)) {
+        if (script::authoritative::is_story_verb(command.verb) || command.verb == script::authoritative::verb_tactical_letter_box) {
             if (auto request = parse_story_command(command)) made.push_back({tick, std::move(*request)});
         } else if (auto request = point_camera(command)) {
             made.push_back({tick, std::move(*request)});

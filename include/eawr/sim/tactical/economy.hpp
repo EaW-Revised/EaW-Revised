@@ -73,6 +73,11 @@ struct CommandBonusProfile {
     math::Fixed stealth_delta{}, capture_delta{}; // WBR-02: (multiplier - 1) player ledger entries
     bool special_weapons{}; // WBR-03: an Enable_Special_Weapons source
     math::Fixed deploy_delta{}; // LR5-10: held land unload-wait modifier (multiplier - 1)
+    // WBR-05: the authored ability name in lower case, the key a hardpoint lock or an Enable_Ability upgrade switches it by.
+    // Empty (campaign, land and held rows) is always on.
+    std::string ability_name{};
+    bool initially_enabled{true};
+    bool reverse{}; // WBR-04: the entries belong to the time after the ability ended
     friend bool operator==(const CommandBonusProfile&, const CommandBonusProfile&) = default;
 };
 struct IncomeModifier {
@@ -123,7 +128,7 @@ struct UpgradeProfile {
     std::vector<IncomeModifier> income_modifiers{};
     std::vector<StealthDurationModifier> stealth_duration{};
     std::vector<AbilityEnableRule> ability_enables{}; // WRB-05
-    // WSL-38: types added to the holder's free-garrison replacement list, in authored order with repeats. With
+    // WSL-49: types added to the holder's free-garrison replacement list, in authored order with repeats. With
     // all_allies they are added once per player allied with the holder, the holder included.
     struct GarrisonAddition {
         std::vector<TypeId> units;
@@ -138,6 +143,7 @@ struct UpgradeProfile {
     std::vector<SpecialUnlock> special_unlocks{};
     bool consume_after_special_fire{};
     std::vector<Bounty> bounties{};
+    bool weatherproof{}; // WLEN-21: the owner's units ignore the land weather
     friend bool operator==(const UpgradeProfile&, const UpgradeProfile&) = default;
 };
 
@@ -317,6 +323,7 @@ struct EconomyRules {
     std::vector<FactionId> campaign_playable_factions; // WGT-116: includes background allies without a command seat
     TypeFlags disabled_types;                 // RG-04: indexed flags, sorted IDs for validation
     std::uint32_t max_queue{5};                // PU-14: human queue limit; 0 denies human purchases
+    math::Fixed population_allow_fraction{};   // WR-04: Allow_Reinforcement_Percentage_Normalized, in [0, 1]
     bool pay_as_you_go{};                      // PU-15: GameConstants Pay_As_You_Go; bills a human's front entry as it builds
     // PU-31: the playable bounds in the plane, when the map declares them.
     std::optional<std::array<math::Fixed, 4>> bounds; // min x, min y, max x, max y
@@ -354,6 +361,8 @@ struct EconomyRules {
     [[nodiscard]] const CommandBonusProfile* capture_upgrade(TypeId type) const noexcept;
     // LR5-10: a held upgrade whose whole effect is the land unload wait.
     [[nodiscard]] const CommandBonusProfile* deploy_upgrade(TypeId type) const noexcept;
+    // WBR-01, WST-03: a held upgrade whose whole effect is its player's reveal range.
+    [[nodiscard]] const CommandBonusProfile* reveal_upgrade(TypeId type) const noexcept;
     friend bool operator==(const EconomyRules&, const EconomyRules&) = default;
 };
 
@@ -583,9 +592,12 @@ core::Result<void> service_production(PlayerEconomy& state, const EconomyPlayer&
 // PU-21: population shares are counted in units of 1/population_share_scale, so a squadron's
 // craft of up to 16 members share their squadron's value exactly.
 inline constexpr std::int64_t population_share_scale = 720720;
-// The count of a sum of shares, any fraction rounded up.
-[[nodiscard]] std::uint32_t population_count(std::int64_t shares) noexcept;
-// One craft's share of a squadron of `members` craft whose type counts `population`.
+// A larger squadron's shares are truncated, so their sum falls short of the exact value by less than one unit a craft.
+// A sum this close below a whole number counts as that number.
+inline constexpr std::int64_t population_share_slack = 1024;
+// WR-04, WPR-41: the count of a sum of shares: its whole part, and one more when the fraction exceeds `allow_fraction`.
+[[nodiscard]] std::uint32_t population_count(std::int64_t shares, math::Fixed allow_fraction = {}) noexcept;
+// One craft's share of a squadron of `members` craft whose type counts `population`, truncated.
 [[nodiscard]] std::int64_t population_share(std::uint32_t population, std::uint32_t members) noexcept;
 
 // --- Arrival (PU-34 to PU-39) --------------------------------------------------------------------

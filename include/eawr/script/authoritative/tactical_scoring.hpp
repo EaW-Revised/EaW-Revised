@@ -25,7 +25,10 @@ public:
     // before the first visit; from then on the scorer keeps no registry of its own: it reads the owner's and stages
     // its writes (global_value_command, in service order) for the owner to commit after each visit. The answer is the
     // registry the scorer built before it was shared (its start events), as writes in key order; a restore drops it.
-    [[nodiscard]] virtual std::vector<ScriptCommand> share_globals(GlobalValueReader) { return {}; }
+    // A scorer belongs to one battle: a second call is refused and leaves the first owner's registry in place.
+    [[nodiscard]] virtual core::Result<std::vector<ScriptCommand>> share_globals(GlobalValueReader) {
+        return core::Result<std::vector<ScriptCommand>>::success({});
+    }
     // The writes staged since the last call, in service order; empty for a scorer that was never shared.
     [[nodiscard]] virtual std::vector<ScriptCommand> take_global_writes() { return {}; }
     // FogOfWar.Reveal_All(player) asked by the scoring script since the last call, ascending player, each once: the

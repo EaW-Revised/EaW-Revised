@@ -41,6 +41,28 @@ struct OverviewUi final {
     return allowed && (tactical_shell || movie);
 }
 
+// What the reinforcement pane reacts to when it happens, not when it is next drawn: lost permission closes the pane, an
+// empty pool ends its flash and a new arrival starts one.
+struct ReinforcementPaneEvents final {
+    bool allowed{};
+    bool pool_empty{};
+    std::uint64_t arrivals{};
+
+    friend bool operator==(const ReinforcementPaneEvents&, const ReinforcementPaneEvents&) = default;
+};
+
+// Whether the command shell's panels take this frame's state. A camera shot hides the shell and takes no order, so nobody
+// sees or uses them until it ends; the first frame that shows the shell again updates every panel before it is drawn. The
+// overview and the hide-interface switch leave the player in command (the reinforcement key reads the pane), so there the
+// panels stay current.
+[[nodiscard]] constexpr bool command_panels_update(const bool shell_shown, const bool camera_shot) noexcept {
+    return shell_shown || !camera_shot;
+}
+[[nodiscard]] constexpr bool production_panel_update(const bool shell_shown, const bool camera_shot,
+    const ReinforcementPaneEvents& taken, const ReinforcementPaneEvents& now) noexcept {
+    return command_panels_update(shell_shown, camera_shot) || taken != now;
+}
+
 // V-5g: the fade's fixed steps, per drawn frame: opacity 1 - n x 0.025 / 0.25 on the n-th frame after
 // the held image, 0.9 down to 0.1 over nine frames, gone on the tenth.
 inline constexpr float overview_fade_length = 0.25F;

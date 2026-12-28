@@ -245,6 +245,8 @@ class MapParticlesGraphical(unittest.TestCase):
             self.assertEqual(placed[1]["scale_raw"], 3 * (1 << 23))
             self.assertNotEqual(placed[1]["transform_raw"][1], 0)
             self.assertTrue(all(p["changed_pixels"] > 0 for p in placed))
+            self.assertTrue(all(p["emitters"] and all(e["resource"] > 0 for e in p["emitters"]) for p in placed),
+                            "an emitter is known from its spawn, before its first particle gives it a draw")
             self.assertEqual([p["stream_hash"] for p in placed],
                              [p["stream_hash"] for p in second["map_particles"]["placements"]])
             self.assertEqual(first["evidence"]["capture_sha256"], second["evidence"]["capture_sha256"])

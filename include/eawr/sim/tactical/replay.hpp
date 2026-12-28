@@ -59,6 +59,8 @@ inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 W
 inline constexpr std::uint16_t replay_extension_story_battle = 23; // WST-45: STRY, only in a story battle
 inline constexpr std::uint16_t replay_extension_opening_arrival = 24; // OA-01..05: only a campaign battle with an arriving attacker
 inline constexpr std::uint16_t replay_extension_paused_frame = 25; // #10201: the reinforcement call-ins that ran at the pause, before the next tick
+inline constexpr std::uint16_t replay_extension_searched_ticks = 26; // SAE-10 #11456: the ticks with an AI reinforcement search; the records follow the object-turn uses
+inline constexpr std::size_t replay_searched_tick_record_size = 12;
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
 // Recorded lobby settings are load-time metadata, never part of canonical simulation state.
@@ -146,6 +148,8 @@ struct CampaignBattleSetup {
     std::vector<DifficultyScale> difficulty{};
     std::vector<CampaignNamedLock> ability_locks{};
     std::vector<PlayerId> retreat_blocked{}; // WST-43: players the campaign's story keeps from retreating, ascending
+    std::vector<PlayerId> reinforcement_blocked{}; // WST-43: players the campaign's story keeps from reinforcing, ascending
+    bool fog_off{}; // WST-42: the campaign's story left the fog of war off
     // WSH-01: the conflict's defender, for whom a neutral-owned source heals. Recorded only when a neutral-owned initial unit
     // serves automatic healing (BHR-10); absent, a neutral source heals no one.
     std::optional<PlayerId> defender{};
@@ -237,6 +241,15 @@ struct TacticalSetup {
     return found;
 }
 
+// SAE-10 (#11456): a tick in which AI reinforcement searches ran on tracked ships. A search that finds no place is no command,
+// but it has the tick track its ships and prepares the collision views of its layers before the commands of the tick read
+// them. Bit n of `layers` is dynamic layer n, prepared for a search.
+struct SearchedTick {
+    std::uint64_t tick{};
+    std::uint32_t layers{};
+    friend bool operator==(const SearchedTick&, const SearchedTick&) = default;
+};
+
 // Replay v2 (docs/replay-format.md; v3 with squadrons): a setup plus every recorded player
 // command in strictly increasing (tick, player, sequence) order, each tick below
 // final_tick_count.
@@ -252,6 +265,10 @@ struct TacticalReplay {
     // tick `key.tick - 1` completed and before tick `key.tick` ran, instead of in that tick's command phase. Each key names a
     // command of `commands`. Written as the PAUS header extension (tag 25); empty keeps every other replay byte.
     std::vector<CommandKey> paused_frame{};
+    // SAE-10 (#11456): the searched ticks in strictly increasing order, each below final_tick_count. A replay prepares the same
+    // views at the same point of the tick, without the search. Written as header extension 26 followed by the fixed-size records
+    // after the last object-turn use; empty keeps every other replay byte.
+    std::vector<SearchedTick> searched_ticks{};
     friend bool operator==(const TacticalReplay&, const TacticalReplay&) = default;
 };
 

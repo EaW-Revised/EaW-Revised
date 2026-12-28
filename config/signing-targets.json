@@ -10,6 +10,7 @@
     "uninstall.exe",
     "project/bin/libeawr_viewer.*.dll",
     "project/common/eawr_bink_helper.exe",
+    "project/common/eawr_shader_helper.exe",
     "project/bin/eawr_movie.dll",
     "tools/*.exe",
     "bin/*.exe"
@@ -20,7 +21,8 @@
     "eawr_steam_start.exe",
     "eawr_loadcheck.exe",
     "eawr_mods_service.exe",
-    "project/bin/libeawr_viewer.*.dll"
+    "project/bin/libeawr_viewer.*.dll",
+    "project/common/eawr_shader_helper.exe"
   ],
   "never_sign": [
     {
@@ -30,6 +32,14 @@
     {
       "pattern": "project/bin/av*-eawr-*.dll",
       "reason": "unmodified FFmpeg libraries under the LGPL, which a player may replace (third_party/ffmpeg/README.md)"
+    },
+    {
+      "pattern": "shader-runtime/libvkd3d-shader-1.dll",
+      "reason": "unmodified vkd3d-shader library, its SHA-256 is pinned (third_party/shader_runtime/identities.hpp): the viewer refuses other bytes"
+    },
+    {
+      "pattern": "shader-runtime/libspirv-cross-c-shared.dll",
+      "reason": "unmodified SPIRV-Cross library, its SHA-256 is pinned (third_party/shader_runtime/identities.hpp): the viewer refuses other bytes"
     }
   ]
 }

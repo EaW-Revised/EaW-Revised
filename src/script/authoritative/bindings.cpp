@@ -12,6 +12,10 @@
 #include "eawr/script/numeric/decimal.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -28,6 +32,7 @@ using namespace ::eawr::script::sflua;
 
 constexpr char binding_metatable_guard[] = "EAWR binding";
 constexpr int max_value_depth = 16;
+constexpr const char* sort_write_message = "table write inside a table.sort comparator";
 constexpr int error_raised = -1;
 constexpr int quota_raised = -2;
 // #9731: the body asks its wrapper to suspend the calling thread (see generic_call_with). It is a result code like the two above, so
@@ -229,6 +234,8 @@ public:
     void request_exit() noexcept override { instance_.exit_requested = true; }
     [[nodiscard]] ::std::uint64_t command_sequence() const noexcept override { return instance_.command_sequence; }
 
+    [[nodiscard]] const Value* call_facts() const noexcept override { return instance_.call_facts; }
+
     void charge_host_work(const ::std::uint64_t units) noexcept override { instance_.sandbox->charge_host_work(units); }
 
     void issue_command(::std::string verb, ValueList arguments) override {
@@ -386,12 +393,20 @@ public:
     }
 
     void report(::std::string_view code, ::std::string message) override {
-        if (instance_.staging.diagnostics.size() >= instance_.shared->config.quotas.staged_diagnostics) {
-            instance_.quota_kind = "staged diagnostics";
-            quota_exhausted = true;
-            return;
-        }
         instance_.sandbox->charge_host_work(1 + code.size() + message.size());
+        // The original writes such a line to its log and the script goes on, however many there are. Past the bound a line is
+        // dropped, one line says so, and the script keeps its work. The first line of each code is always kept: a later reader
+        // that asks which codes a service reported gets the answer the full list would give.
+        auto& staging = instance_.staging;
+        const ::std::size_t limit = instance_.shared->config.quotas.staged_diagnostics;
+        if (staging.diagnostics.size() >= limit) {
+            if (staging.overflow_codes.empty()) {
+                add_diagnostic(instance_, codes::script_warning,
+                    "diagnostics beyond " + ::std::to_string(limit) + " were dropped this service");
+                for (const auto& row : staging.diagnostics) staging.overflow_codes.insert(row.code);
+            }
+            if (!staging.overflow_codes.emplace(code).second) return;
+        }
         add_diagnostic(instance_, code, ::std::move(message));
     }
 
@@ -399,6 +414,9 @@ public:
         if (!local_handler_) return bad_handler();
         if (!lua_isfunction(state_, 2)) return core::Result<void>::failure(
             make_error(codes::invalid_request, "proximity handler must be a function"));
+        // A handler reference is a table write (the registry).
+        if (instance_.sandbox->sorting()) return core::Result<void>::failure(
+            make_error(codes::impure_comparator, sort_write_message));
         if (instance_.registrations >= instance_.shared->config.quotas.registrations) {
             instance_.quota_kind = "registrations";
             quota_exhausted = true;
@@ -425,6 +443,8 @@ public:
             const bool matches = lua_rawequal(state_, 2, -1) != 0;
             lua_pop(state_, 1);
             if (matches) {
+                if (instance_.sandbox->sorting()) return core::Result<void>::failure(
+                    make_error(codes::impure_comparator, sort_write_message));
                 luaL_unref(state_, LUA_REGISTRYINDEX, it->handler.function_reference);
                 it = list.handlers.erase(it);
                 --instance_.registrations;
@@ -465,7 +485,7 @@ public:
                     const char* message = lua_tostring(state_, -1);
                     const ::std::string text = message != nullptr ? message : "proximity callback failed";
                     add_lua_error(instance_, text.find(codes::missing_api) != ::std::string::npos ? codes::missing_api : codes::script_error,
-                        instance_.sandbox->located_error(state_, text));
+                        instance_.sandbox->located_error(state_, text), instance_.sandbox->error_place(state_));
                     if (!instance_.shared->config.preserve_output_on_lua_error) instance_.rollback(mark);
                 }
                 lua_settop(state_, top);
@@ -598,6 +618,18 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         if (results.error().code == fatal_binding_failure) instance.outcome = InstanceOutcome::faulted;
         if (instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
         const ::std::string message = results.error().code + ": " + entry.name + ": " + results.error().message + call_site(state);
+        lua_pushlstring(state, message.data(), message.size());
+        return error_raised;
+    }
+    // A list result is built as a table. While a comparator runs, that write would raise from inside this body and leave
+    // the host call open, so every later save and hash would be refused (#6498): the call fails here with the same error.
+    const auto writes_table = [](const Value& value) {
+        const auto* list = ::std::get_if<ValueList>(&value.data);
+        return list != nullptr && !list->empty();
+    };
+    if (instance.sandbox->sorting() && ::std::any_of(results.value().begin(), results.value().end(), writes_table)) {
+        if (instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
+        const ::std::string message = ::std::string(codes::impure_comparator) + ": " + sort_write_message;
         lua_pushlstring(state, message.data(), message.size());
         return error_raised;
     }
@@ -806,7 +838,8 @@ int thread_kill_all(lua_State* state) { return thread_alias(state, 1); }
 int thread_get_current_id(lua_State* state) { return thread_alias(state, 2); }
 
 int script_exit(lua_State* state) {
-    instance_of(state).exit_requested = true;
+    Instance& instance = instance_of(state);
+    instance.exit_requested = instance.exit_called = true;
     return 0;
 }
 
@@ -893,8 +926,8 @@ int cancel_event(lua_State* state) {
 
 // ---- Thread values ----
 
+// L-28: the read behind ThreadValue(key) and ThreadValue.Get(key).
 int thread_value_body(lua_State* state, Instance& instance) {
-    lua_remove(state, 1); // the ThreadValue object
     if (lua_gettop(state) != 1 || lua_type(state, 1) != LUA_TSTRING) {
         add_diagnostic(instance, codes::invalid_request, "ThreadValue expects one string");
         return 0;
@@ -1192,7 +1225,10 @@ void install_object(Instance& instance, lua_State* state, const ObjectSpec& spec
     lua_rawset(state, LUA_GLOBALSINDEX);
 }
 
-int thread_value_call(lua_State* state) { return thread_value(state); }
+int thread_value_call(lua_State* state) {
+    lua_remove(state, 1); // the ThreadValue object
+    return thread_value(state);
+}
 
 int get_event_call(lua_State* state) {
     lua_remove(state, 1);
@@ -1212,7 +1248,7 @@ int get_current_time_call(lua_State* state) {
             {"Kill_All", thread_kill_all}, {"Get_Current_ID", thread_get_current_id}}},
         ObjectSpec{"GetThreadID", get_thread_id, -1, {}},
         ObjectSpec{"GetEvent", get_event_call, -1, {{"Params", get_event_params}, {"Reset", get_event_reset}}},
-        ObjectSpec{"ThreadValue", thread_value_call, -1, {{"Set", thread_value_set}, {"Reset", thread_value_reset}}},
+        ObjectSpec{"ThreadValue", thread_value_call, -1, {{"Get", thread_value}, {"Set", thread_value_set}, {"Reset", thread_value_reset}}},
         ObjectSpec{"_ScriptExit", script_exit, -1, {}},
         ObjectSpec{"GetCurrentTime", get_current_time_call, -1, {{"Frame", get_current_frame}, {"Galactic_Time", get_galactic_time}}},
         ObjectSpec{"Register_Event", register_event, -1, {}},
@@ -1260,6 +1296,7 @@ bool can_extend_infrastructure(::std::string_view name) {
         {"host.GetEvent.Params", get_event_params, UpvalueShape::none},
         {"host.GetEvent.Reset", get_event_reset, UpvalueShape::none},
         {"host.ThreadValue", thread_value_call, UpvalueShape::none},
+        {"host.ThreadValue.Get", thread_value, UpvalueShape::none},
         {"host.ThreadValue.Set", thread_value_set, UpvalueShape::none},
         {"host.ThreadValue.Reset", thread_value_reset, UpvalueShape::none},
         {"host._ScriptExit", script_exit, UpvalueShape::none},
@@ -1364,7 +1401,7 @@ void add_diagnostic(Instance& instance, ::std::string_view code, ::std::string m
         instance.fault_diagnostic = instance.staging.diagnostics.size() - 1;
 }
 
-void add_lua_error(Instance& instance, ::std::string_view code, ::std::string message) {
+void add_lua_error(Instance& instance, ::std::string_view code, ::std::string message, const sf::ScriptPlace* place) {
     // Owner policy: only an uncaught Lua failure retires the GC provider.
     // BindingContext::report can diagnose a sourced fallback and continue.
     // Story and object scripts do not retire: the failing thread or call has ended and rolled back.
@@ -1383,6 +1420,11 @@ void add_lua_error(Instance& instance, ::std::string_view code, ::std::string me
         if (count > 1) message += " (occurrence " + ::std::to_string(count) + ")";
     }
     add_diagnostic(instance, code, ::std::move(message));
+    if (place == nullptr) return;
+    ScriptDiagnostic& diagnostic = instance.staging.diagnostics.back();
+    diagnostic.script = place->script;
+    diagnostic.line = place->line;
+    diagnostic.traceback = place->traceback;
 }
 
 SerialCompletion complete_serial_call(Instance& instance, const SerialContinuation& call, lua_State* thread) {
@@ -1510,6 +1552,39 @@ core::Result<void> register_string_compare(ScriptScheduler& scripts) {
         }
         return core::Result<ValueList>::success({Value{equal}});
     });
+}
+
+// GOL-20: `ScriptError` sends its message through `_ScriptMessage`, then concatenates what `DumpCallStack()` answers, so that
+// call answers a string (empty here: the original's text is not captured). Instances of one scheduler may run on several
+// workers, so the store is locked; each instance only ever reads its own row.
+ScriptErrorSinks script_error_sinks(::std::function<void(::std::string)> reported) {
+    struct Held { ::std::mutex lock; ::std::map<::std::uint64_t, ::std::string> last; };
+    const auto held = ::std::make_shared<Held>();
+    ScriptErrorSinks sinks;
+    sinks.script_message = [held](BindingContext& context, const ValueList& arguments) {
+        if (const auto* text = arguments.empty() ? nullptr : ::std::get_if<::std::string>(&arguments.front().data)) {
+            const ::std::scoped_lock lock(held->lock);
+            held->last[context.instance()] = text->substr(0, 400);
+        }
+        return core::Result<ValueList>::success({});
+    };
+    sinks.dump_call_stack = [held, reported = ::std::move(reported)](BindingContext& context, const ValueList&) {
+        ::std::string message;
+        {
+            const ::std::scoped_lock lock(held->lock);
+            if (const auto found = held->last.find(context.instance()); found != held->last.end()) {
+                message = ::std::move(found->second);
+                held->last.erase(found);
+            }
+        }
+        if (!message.empty()) {
+            message.insert(0, "ScriptError: ");
+            if (reported) reported(::std::move(message));
+            else context.report(codes::script_error, ::std::move(message));
+        }
+        return core::Result<ValueList>::success({Value::text("")});
+    };
+    return sinks;
 }
 
 } // namespace eawr::script::authoritative

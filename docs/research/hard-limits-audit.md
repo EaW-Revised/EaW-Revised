@@ -37,10 +37,11 @@ Other mod evidence comes from ticket comments (Remake backdrops 479,578 to 1,758
 | U04 (grid part) | 4,096 collision-mesh grid | Per-mesh adaptive grid up to 2^18 | (legacy EAWR-4809) ((legacy EAWR-4806)) |
 | U04 (oversized props) | Props beyond 2^18 refused | Load without a collision box | (legacy EAWR-5704), (legacy EAWR-5841) (`src/units/unit_combat.cpp:926-940`) |
 | U01/U02 | 255 hardpoints and weapons per type | Now 65,535 | (legacy EAWR-4913) (`durability.hpp:159`, `combat.hpp:520`) |
-| U03 (health) | Health bound 2^20 | Now 2^28; stock and Remake maxima (7,999,999) fit | `durability.hpp:167` (PR not identified) |
+| U03 (health) | Health bound 2^20 | Hardpoints, shields and speeds now 2^28, hulls 2^32 (legacy EAWR-9971); stock and Remake maxima (7,999,999) fit | `durability.hpp:171`, `durability.hpp:181` |
 | "10 ships of one type" | Viewer purchase slots (10) | Warm-pool size only; growth supported | (legacy EAWR-4160), (legacy EAWR-4201); `apps/viewer/src/live_session_options.hpp:153` |
 | (legacy EAWR-1707) | 64 craft / 64 entries / 255 bays | Removed | (legacy EAWR-4623) |
 | (legacy EAWR-4718) | Two-ability cap | Removed | (legacy EAWR-4718) |
+| Healing lightning | 256 live bolts, new ones skipped when full | The list grows with demand; the effects report gives the peak as `healing_bolts_peak` | (legacy EAWR-8247); `apps/viewer/src/battle_effects_impacts.cpp` |
 
 ## Open table
 
@@ -50,7 +51,7 @@ Columns: limit | file:line | value | what can exceed it | grade | proposed actio
 
 | Limit | file:line | Value | What can exceed it (evidence) | Grade | Action / lane |
 |---|---|---|---|---|---|
-| Combat distance bound (ranges, flight distance, coordinates) | `include/eawr/sim/tactical/combat.hpp:522`; checks `src/sim/tactical/combat.cpp:98`, `:46`; `abilities.cpp:451-534`; `projectiles.cpp:202-206` | 2^18 = 262,144 units | Remake: one hardpoint `Fire_Range_Distance` 2,000,000,000; `Projectile_Max_Flight_Distance` 999,999 on several projectiles. Stock max 150,000 fits. Whether load rejects the object, the weapon or clamps was not traced here | C (likely; load result not run) | Trace what the lenient loader does with a range above the bound. If it drops the weapon or type, clamp or widen the range domain (a range above the map size behaves as "unlimited"). Retail clamp: not verified. SK |
+| Combat distance bound (coordinates, radii; no longer ranges) | `max_combat_distance` in `include/eawr/sim/tactical/combat.hpp`; checks in `src/sim/tactical/combat.cpp`, `abilities.cpp`, `projectiles.cpp` | 2^18 = 262,144 units | Ranges are done (legacy EAWR-8246): `Fire_Range_Distance`, `Targeting_Max_Attack_Distance` and `Projectile_Max_Flight_Distance` pass as authored, such as the Remake's 2,000,000,000 and 999,999; only a number at the edge of Q24 (about 5.5e11) is held at 262,144 with a load note (DEV-47). The bound still covers points, radii and ability distances | B for ranges | none for ranges |
 | Combat power, sphere modifier, mesh extent | `combat.hpp:282` (4,096 mesh extent), `:528` (256 sphere modifier) | 4,096 / 256 | Scaled Remake capitals and props: Remake backdrops reach 1.76 M units (see (legacy EAWR-5704), handled by dropping the box). Extent 4,096 vs scaled ships: not measured | U | Measure mesh extents of the largest Remake ships; probe at 4,097. SK |
 | Recharge | `combat.hpp:523` | 360,000 hundredths (3,600 s) | Max authored 18 s stock, 60 s Remake | B | none |
 | Damage curve points, types, multiplier | `include/eawr/sim/tactical/damage.hpp:21,22,27` | 64 / 1,024 / 256 | Stock `Damage_Types` 99 entries, 53 `Armor_Types`, 2,426 `Damage_To_Armor_Mod` rows, maximum multiplier 10, `Diminishing_Firepower` maximum 5 points; all in `data/xml/gameconstants.xml`. Remake effective overlay of that file: 49 types, 41 armor types, 673 rows, maximum multiplier 10, 1 curve point. Per-projectile and ability-side use of the multiplier not scanned | B (data fits; retail U) | Retail bounds remain unverified. SK |
@@ -87,6 +88,7 @@ Columns: limit | file:line | value | what can exceed it | grade | proposed actio
 | Checkpoint size | `include/eawr/checkpoint/checkpoint.hpp:25-26`; `core/checkpoint_limits.hpp:9` | 1 GiB total (now); 64 sections; tactical archive 64 MiB (`src/sim/tactical/checkpoint_archive_internal.hpp:23`) | Large late-match worlds with Lua state | U | Size a large saved world (Remake, 60 per side) against 64 MiB. GC / SK |
 | Replay / fog sidecar | `include/eawr/sim/replay.hpp:20-23`; `include/eawr/sim/tactical/replay.hpp:55`; `include/eawr/sim/fog_sidecar.hpp:29-32` | Replay: 256 MiB and 1,000,000 each for entities, commands and ticks. Sidecar: 256 MiB, 1,000,000 events and final tick, 1 GiB evidence grid bytes | Same ticks bound as above | U | as ticks row |
 | Lockstep session | `include/eawr/net/lockstep_session.hpp:21-24`; `include/eawr/net/setup.hpp:22` | 1 MiB batch, 1,024 commands per batch, 1,000,000 ticks, 1 MiB setup | Large rosters in setup; 1,025-unit order | U | Measure encoded Remake roster size. MM |
+| Orders per session | `include/eawr/sim/seat.hpp` (`seat_order_share`); `src/sim/tactical/session.cpp` (`order_room`) | 1,000,000 orders per battle, 10,000,000 commands per campaign. Half of either is split into equal shares, so one seat cannot use up what the others need; past its share only that seat's orders are dropped. Orders that wait in a paused skirmish: 1 MiB per seat | not data-reachable | B | none |
 | Net misc | `src/net/lobby_session.cpp:25-28`; `src/net/relay_menu.hpp:28`; `src/net/desync_monitor.cpp:13` | names 64, chat 512, 1,024 roster | not data-reachable | B | none |
 | Script host | `src/script/script_host_internal.hpp:25-27` | 4,096 coroutines; 1,000,000 queued; 10,000,000 instructions per operation | Mod AI scripts with many threads: not measured | U | Count peak coroutines in a 60-per-side Remake battle. SK |
 | Lua parse/persist | `src/script/pglua.cpp:14-17`; `src/script/sflua/sflua_persist_internal.hpp:75-79` | 64 MiB input; 16 MiB string; depth 128; 1 M entries; stack 2^20; table pairs 2^24; prototype depth 200 | Largest effective Lua file is 144,420 bytes in both stock and Remake: `data/scripts/story/story_underworld_actiii_m11_land.lua`. File size fits the input cap; runtime table sizes and nesting are not measured. | U | Check runtime table sizes and nesting. SK |
@@ -101,7 +103,6 @@ Columns: limit | file:line | value | what can exceed it | grade | proposed actio
 
 | Limit | file:line | Value | What can exceed it (evidence) | Grade | Action / lane |
 |---|---|---|---|---|---|
-| Healing lightning records | `apps/viewer/src/battle_effects_impacts.cpp:45,619` | 256 live bolts; new records skipped when full (still open, ticket comment on (legacy EAWR-4883)) | Many healers in a late-match fleet | C (known open) | Make the bolt list grow with demand (same pool policy as (legacy EAWR-4883)). PF |
 | Draining samples | `battle_effects_impacts.cpp:47`; `apps/viewer/src/debris_props.cpp:28`; `apps/viewer/src/unit_emitters_frame.cpp:31` | 300 samples | Effects authored with a tail longer than 300 samples | U | Scan longest authored effect lifetime. PF |
 | Shield samples, spawn logs, audio log | `battle_effects_impacts.cpp:49` (64); `battle_effects_internal.hpp:24` (8,192); `apps/viewer/src/battle_audio_events.cpp:64` (256) | report retention only | n/a | B | none |
 | Debris rows | `apps/viewer/src/debris_props.cpp:30` | 1,024 rows | Mass death in a large battle | U | Count per-battle debris spawns in a 60-per-side run. PF |
@@ -141,9 +142,9 @@ Columns: limit | file:line | value | what can exceed it | grade | proposed actio
 
 ## Proposed follow-ups (for the coordinator to file; not filed here)
 
-1. **Range domain above 2^18** (Remake superweapon range 2,000,000,000; flight distance 999,999): trace load result, then clamp or widen. SK.
+1. **Range domain above 2^18**: done (legacy EAWR-8246), see the combat distance row and DEV-47.
 2. **(legacy EAWR-753) population share**: exact per-squadron shares. SK.
-3. **Healing lightning cap 256**: grow with demand. PF.
+3. **Healing lightning cap 256**: done (legacy EAWR-8247).
 4. **Shader instance budget**: measure peak instance uniforms on a dense Remake fleet. PF.
 5. **Late-game size of saves, replays and lockstep batches** against 64 MiB / 1 MiB / 1,024 commands. SK, GC, MM.
 6. **Data-scan sweep** of the U rows with cheap tag scans (damage tables, durations, textures, shader samplers). BK.

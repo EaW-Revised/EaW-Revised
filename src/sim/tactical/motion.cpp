@@ -165,9 +165,14 @@ constexpr std::int64_t rate_limit_raw = max_motion_rate * Fixed::scale;
 // arc tangents are <= 180*vmax/rate < 5580. Raw spans are < 2^47, deltas/tangents < 2^46.
 // Thus the sum of Hermite position terms is < 5 * 2^(3*47+46) < 2^190; velocity
 // terms are < 12 * 2^(2*47+46+24) < 2^168. Both fit the existing exact 192 bits.
+// A slower ship, or one slowed to its group's time (FM-09), holds its speed for longer:
+// split_long_legs keeps every such leg within max_leg_frames = 2^24, a raw span of 2^48. A leg
+// < 2^21 units then has position terms < 5 * 2^(3*48+45) < 2^192.
 // Helpers subdivide legs. Face turns are <= 180/rate * slowdown and need no Hermite.
-// Keep the speed/acceleration bounds: every authored value already exceeds them.
-constexpr std::int64_t min_speed_raw = Fixed::scale / 16;
+// At 1/128 the longest move takes < 2^27 frames, so a group-matched speed for a 40-unit move
+// (AV-16's shortest) keeps a few raw units and the search's halved retries stay above zero.
+constexpr std::int64_t min_speed_raw = Fixed::scale / 128;
+constexpr std::int64_t max_leg_frames = std::int64_t{1} << 24;
 constexpr std::int64_t min_acceleration_raw = Fixed::scale >> 12;
 constexpr std::int64_t min_turn_raw = Fixed::scale / 128;
 
@@ -228,6 +233,30 @@ namespace wide = math::detail;
     return detail::diagnostic(diagnostic_codes::invalid_setup, "motion table: " + message);
 }
 
+// MV-30: a straight leg at one speed is the same line at the same speed when it is cut into equal
+// parts, so a leg longer than max_leg_frames is cut to stay in hermite()'s exact range.
+void split_long_legs(Calc& calc, std::vector<PathNode>& nodes) {
+    constexpr std::int64_t limit = max_leg_frames * Fixed::scale;
+    for (std::size_t index = 0; index + 1 < nodes.size() && calc.ok(); ++index) {
+        const PathNode from = nodes[index];
+        const PathNode to = nodes[index + 1];
+        const Fixed span = calc.sub(to.frame, from.frame);
+        if (span.raw() <= limit || from.speed != to.speed || from.yaw != to.yaw) continue;
+        const std::int64_t parts = (span.raw() + limit - 1) / limit;
+        std::vector<PathNode> cuts;
+        for (std::int64_t part = 1; part < parts; ++part) {
+            const Fixed t = calc.div(whole(part), whole(parts));
+            PathNode cut = from;
+            cut.frame = calc.add(from.frame, calc.mul(span, t));
+            cut.position.x = calc.add(from.position.x, calc.mul(calc.sub(to.position.x, from.position.x), t));
+            cut.position.y = calc.add(from.position.y, calc.mul(calc.sub(to.position.y, from.position.y), t));
+            cuts.push_back(cut);
+        }
+        nodes.insert(nodes.begin() + static_cast<std::ptrdiff_t>(index + 1), cuts.begin(), cuts.end());
+        index += cuts.size();
+    }
+}
+
 } // namespace
 
 void motion_detail::finish_path(Calc& calc, const MotionProfile& profile, const Fixed theta, std::vector<PathNode>& nodes) {
@@ -236,6 +265,7 @@ void motion_detail::finish_path(Calc& calc, const MotionProfile& profile, const 
     const Fixed arrival = last.speed;
     if (arrival.raw() == 0) {
         insert_helpers(calc, profile, theta, nodes);
+        split_long_legs(calc, nodes);
         return;
     }
     const Fixed leg = calc.length(calc.sub(last.position.x, previous.position.x),
@@ -254,6 +284,7 @@ void motion_detail::finish_path(Calc& calc, const MotionProfile& profile, const 
     }
 
     insert_helpers(calc, profile, theta, nodes);
+    split_long_legs(calc, nodes);
 }
 
 void motion_detail::insert_helpers(Calc& calc, const MotionProfile& profile, const Fixed theta, std::vector<PathNode>& nodes) {
@@ -467,7 +498,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
         const auto object = std::to_string(profile.type_id);
         const auto rate = [&](Fixed& value, const std::int64_t minimum, const char* tag) {
             clamp(value, minimum, rate_limit_raw, "EAWR-LOAD-0155", tag, object,
-                  "speed must be in [1/16, 1024], rate of turn in [1/128, 1024], "
+                  "speed must be in [1/128, 1024], rate of turn in [1/128, 1024], "
                   "acceleration and deceleration in [2^-12, 1024]");
         };
         rate(profile.max_speed, min_speed_raw, "Max_Speed");
@@ -600,7 +631,7 @@ core::Result<void> validate_motion(const MotionTable& table) {
         if (!within(profile.max_speed, min_speed_raw) || !within(profile.acceleration, min_acceleration_raw)
             || !within(profile.deceleration, min_acceleration_raw) || !within(profile.rate_of_turn, min_turn_raw)) {
             return core::Result<void>::failure(invalid(context
-                + "speed must be in [1/16, 1024], rate of turn in [1/128, 1024], "
+                + "speed must be in [1/128, 1024], rate of turn in [1/128, 1024], "
                   "acceleration and deceleration in [2^-12, 1024]"));
         }
         // MV-20: this is a positive duration scale, including authored factors below one.

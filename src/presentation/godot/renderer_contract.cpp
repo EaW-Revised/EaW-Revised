@@ -61,7 +61,7 @@ struct LegacyAdapterSelector final {
     bool transparent{};
 };
 
-constexpr std::array<LegacyAdapterSelector, 9> legacy_adapter_selectors{{
+constexpr std::array<LegacyAdapterSelector, 8> legacy_adapter_selectors{{
     {"MeshGloss.fx", "sph_t0", "sph_t0_p0", true, true},
     {"MeshAlpha.fx", "sph_t1", "sph_t1_p0", false, true},
     {"MeshAlphaGloss.fx", "sph_t1", "sph_t1_p0", false, true},
@@ -70,7 +70,6 @@ constexpr std::array<LegacyAdapterSelector, 9> legacy_adapter_selectors{{
     {"MeshBumpColorize.fx", "t0", "t0_p0", true, false},
     {"RSkinBumpColorize.fx", "sph_t0", "sph_t0_p0", true, false},
     {"RSkinGloss.fx", "sph_t1", "sph_t1_p0", true, false},
-    {"RSkinGlossColorize.fx", "sph_t0", "sph_t0_p0", true, false},
 }};
 
 [[nodiscard]] core::Result<void> validate_legacy_selector(const MaterialDescription& material) {
@@ -250,7 +249,9 @@ core::Result<void> validate_material(const MaterialDescription& material) {
         return invalid("unsupported renderer material schema version "
             + std::to_string(material.schema_version));
     }
-    if (material.program.empty()) return invalid("material program must not be empty");
+    if (!material.valid_program_storage())
+        return invalid("shared shader source requires an unambiguous modern material");
+    if (material.program_text().empty()) return invalid("material program must not be empty");
     if (!is_valid_render_pass(material.pass)) {
         return invalid("material selected an unknown render pass");
     }
@@ -267,7 +268,7 @@ core::Result<void> validate_material(const MaterialDescription& material) {
     // shader RID is allocated; the renderer then observes the real compiler
     // through its probe. Messages are fixed sentences: shader text never
     // enters a diagnostic.
-    const auto code = shader_code_only(material.program);
+    const auto code = shader_code_only(material.program_text());
     if (!code) {
         return not_compilable("modern spatial shader has an unterminated comment or string literal");
     }

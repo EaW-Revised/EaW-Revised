@@ -129,6 +129,7 @@ struct Sink final : RoomSink {
     std::vector<std::string> revoked, pending, warnings;
     std::map<std::string, std::chrono::seconds> ttl;
     std::vector<std::tuple<std::string, bool, bool>> states;
+    std::vector<std::pair<RoomEvent, std::uint32_t>> events; // #3738: what the operator's log hears, with the seat
     std::vector<std::string> alias_pool{"AB12", "CD34", "EF56", "GH78", "JK90", "LM12", "NP34", "QR56", "ST78", "UV90", "WX12", "YZ34"};
     bool refuse_turn{}, manual{};
     Directory* directory{};
@@ -153,6 +154,7 @@ struct Sink final : RoomSink {
         auto alias = alias_pool.front(); alias_pool.erase(alias_pool.begin()); return alias;
     }
     void warn(eawr::core::Diagnostic diagnostic) override { warnings.push_back(diagnostic.code); }
+    void room_event(const std::string&, RoomEvent event, std::uint32_t slot, unsigned) override { events.emplace_back(event, slot); }
     void directory_state(const std::string& room, bool locked, bool closed_state) override {
         states.emplace_back(room, locked, closed_state);
         if (directory) directory->scope_state(room, locked, closed_state);
@@ -556,6 +558,30 @@ void join_into_freed_seat_keeps_listing_valid() {
     }
 }
 
+// #6478: one row that a client would refuse must not cost it the whole page. Publish, heartbeat, join and leave all keep rows valid, so
+// the bad rows are handed to the page writer directly.
+void listing_leaves_out_invalid_rows() {
+    std::vector<OnlineRoomRow> rooms;
+    for (const char digit : {'1', '2', '3', '4', '5', '6'}) rooms.push_back({std::string(32, digit), info(4), false});
+    rooms[0].metadata.occupancy = 0;
+    rooms[2].metadata.occupancy = 5;
+    rooms[3].metadata.closed = true;
+    rooms[5].metadata.name.clear();
+    const auto listed = [&](std::size_t from, std::size_t limit) {
+        const auto page = room_page(room_page_reply(rooms.begin() + static_cast<std::ptrdiff_t>(from), rooms.end(), limit,
+            [](const OnlineRoomRow& row) -> const OnlineRoomRow& { return row; }));
+        expect(static_cast<bool>(page), "The page decodes although a stored row is invalid");
+        return page.value();
+    };
+    const auto all = listed(0, 50);
+    expect(all.next.empty() && all.rooms.size() == 2 && all.rooms[0].room == rooms[1].room && all.rooms[1].room == rooms[4].room,
+        "Only the valid open rows are listed");
+    const auto first = listed(0, 1);
+    expect(first.rooms.size() == 1 && first.next == rooms[1].room, "A skipped row does not count toward the limit");
+    const auto last = listed(2, 1);
+    expect(last.rooms.size() == 1 && last.rooms[0].room == rooms[4].room && last.next.empty(), "An invalid last row does not promise another page");
+}
+
 void lock_and_battle() {
     RoomOptions options; options.hold_timeout = 60s;
     World w(options); auto& h = w.host(5);
@@ -631,10 +657,40 @@ void lock_and_battle() {
     expect(w.rooms->rooms() == 0 && w.rooms->members() == 0, "A started room with nobody attached ends after the hold");
     expect(std::find(w.sink.revoked.begin(), w.sink.revoked.end(), old_user) != w.sink.revoked.end(),
         "The credential a reattach left valid is revoked when the seat ends");
+    // #3738: the operator's log can follow a disconnect through the whole match.
+    using E = RoomEvent;
+    expect(w.sink.events == std::vector<std::pair<E, std::uint32_t>>{{E::opened, 0}, {E::seat_attached, 0}, {E::seat_attached, 1}, {E::seat_attached, 2},
+        {E::started, 0}, {E::seat_lost, 1}, {E::seat_reattached, 1}, {E::seat_reattached, 2}, {E::seat_lost, 0}, {E::seat_lost, 1}, {E::seat_reattached, 1},
+        {E::seat_lost, 1}, {E::seat_left, 2}, {E::seat_expired, 0}, {E::seat_expired, 1}, {E::closed, 0}},
+        "Every attach, loss, repair, leave and expired hold of the match is reported once, in order");
 }
 
 // #11147: the host's Kick of a started room denies the identity for good and leaves the seat free of it, whether the player is
 // held, attached or has left; only the host may.
+// What the daily statistics count: an attached seat, not a request; a held seat attached again is not another join.
+void counts_for_statistics() {
+    World w;
+    auto& h = w.host(4);
+    auto g1 = w.member(h, "Guest1", "peer-1");
+    auto g2 = w.member(h, "Guest2", "peer-2");
+    auto waiting = w.guest(h, "Guest3"); (void)waiting;
+    w.send(g1.conn, g1.prefix, signal_request(2, Bytes(100, 1)));
+    w.send(g1.conn, g1.prefix, signal_request(3, Bytes(50, 1))); // nobody attached there: dropped
+    w.sink.full.insert(g2.conn);
+    w.send(g1.conn, g1.prefix, signal_request(2, Bytes(70, 1))); // receiver's queue is full: dropped
+    const auto& totals = w.rooms->totals();
+    expect(totals.rooms == 1 && totals.joins == 2 && totals.matches == 0 && totals.reconnects == 0, "One room and two joins; a reservation is no join");
+    expect(totals.signal_bytes == 100, "Only signals that were passed on count");
+    w.send(h.conn, h.prefix, message(Kind::room_lock)); w.settle_all();
+    w.send(h.conn, h.prefix, message(Kind::room_lock)); w.settle_all();
+    expect(totals.matches == 1, "A repeated Start is the same match");
+    w.rooms->disconnect(g1.conn, w.now);
+    const auto back = w.add(g1.prefix);
+    w.send(back, g1.prefix, attach_request(Kind::room_reattach, h.room, g1.attached.capability, "peer-1")); w.settle_all();
+    expect(totals.reconnects == 1 && totals.joins == 2 && totals.rooms == 1, "A seat attached again is a reconnect");
+    w.host(2, {}, 1, "second-host");
+    expect(totals.rooms == 2, "Every room counts");
+}
 void kick_after_start() {
     World w; auto& h = w.host(4);
     auto g1 = w.member(h, "Guest1", "peer-1"), g2 = w.member(h, "Guest2", "peer-2"), g3 = w.member(h, "Guest3", "peer-3");
@@ -731,6 +787,10 @@ void pre_start_rules() {
         World w; auto& h = w.host(3); auto g = w.member(h, "Guest1", "peer-1");
         w.send(h.conn, h.prefix, message(Kind::room_leave));
         expect(closed_reason(w.sink.closed.at(g.conn)) == 1528 && w.rooms->rooms() == 0, "A host leaving ends the room");
+        // #6479: the room is erased before its directory row is closed, so the row must be named by a copy of the id.
+        expect(w.sink.states.back() == std::make_tuple(h.room, false, true), "The directory row is closed after an explicit leave too");
+        const auto late = w.add(w.fresh_prefix()); w.principal_of(late);
+        expect(kind_of(w.dir(late, join_request(h.room, "", "Guest2"))) == Kind::error, "The closed row takes no new seat after an explicit leave");
     }
     {
         // A directory row that stops heartbeating ends an open scope but not a started one.
@@ -1575,7 +1635,7 @@ int main(int argc, char** argv) {
         expect(argc == 2, "Artifact directory argument");
         run("formation_and_routing", formation_and_routing); run("admission_races", admission_races);
         run("reservation_expiry", reservation_expiry); run("moderation_and_refill", moderation_and_refill);
-        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("kick_after_start", kick_after_start); run("room_outlives_an_away_host", room_outlives_an_away_host); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
+        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("counts_for_statistics", counts_for_statistics); run("kick_after_start", kick_after_start); run("room_outlives_an_away_host", room_outlives_an_away_host); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("listing_leaves_out_invalid_rows", listing_leaves_out_invalid_rows); run("pre_start_rules", pre_start_rules);
         run("turn_credentials", turn_credentials_contracts); run("lease", lease_contracts); run("budgets", budget_contracts);
         run("max_rooms", bounds_at_max_rooms);
         run("benign_races", benign_races_keep_connections); run("denylist_bound", denylist_bound);

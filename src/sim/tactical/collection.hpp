@@ -34,10 +34,11 @@ public:
     void moved(EntityId id, const CullBox& bounds);        // CO-05
     void service(std::uint64_t frame);                     // CO-07
     [[nodiscard]] bool service_due(std::uint64_t frame) const noexcept;
-    [[nodiscard]] bool contains(EntityId id) const noexcept { return links_.count(id) != 0; }
+    [[nodiscard]] bool contains(EntityId id) const noexcept { return links_.find(id) != nullptr; }
     [[nodiscard]] const CullBox* bounds(EntityId id) const noexcept;
     // The units whose boxes touch `query`, in collection order (CO-03).
     [[nodiscard]] std::vector<EntityId> collect(const CullBox& query) const;
+    void collect(const CullBox& query, std::vector<EntityId>& out) const;
     // DG-30: segment bounds reject, stored links, child 0, child 1; matches returned in reverse.
     // The caller retains its buffer; a query never modifies tree history.
     void ray_collect(const math::Vec3& from, const math::Vec3& to, std::vector<EntityId>& out) const;
@@ -55,6 +56,30 @@ private:
         CullBox bounds{};
         std::int32_t node{};
     };
+    // The links by ascending ID, in one block: a staged tick copies a whole tree, and queries look links up all the time.
+    // Members enter in ascending ID, so an insertion is an append except when an old ID comes back.
+    class Links final {
+    public:
+        struct Entry {
+            EntityId id{};
+            Link link{};
+        };
+        [[nodiscard]] const Link* find(EntityId id) const noexcept;
+        [[nodiscard]] Link* find(EntityId id) noexcept;
+        [[nodiscard]] const Link& at(EntityId id) const;
+        [[nodiscard]] Link& at(EntityId id);
+        void insert_or_assign(EntityId id, const Link& link);
+        void erase(EntityId id);
+        [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+        [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+        [[nodiscard]] auto begin() noexcept { return entries_.begin(); }
+        [[nodiscard]] auto end() noexcept { return entries_.end(); }
+        [[nodiscard]] auto begin() const noexcept { return entries_.begin(); }
+        [[nodiscard]] auto end() const noexcept { return entries_.end(); }
+
+    private:
+        std::vector<Entry> entries_;
+    };
 
     void attach(std::int32_t node, EntityId id);
     void detach(std::int32_t node, EntityId id);
@@ -65,7 +90,7 @@ private:
     void ray_node(std::int32_t node, const math::Vec3& from, const math::Vec3& to, std::vector<EntityId>& out) const;
 
     std::vector<Node> nodes_; // node 0 is the root
-    std::map<EntityId, Link> links_;
+    Links links_;
     std::uint64_t moved_{};
     std::uint64_t last_service_frame_{};
     bool need_rebuild_{};
@@ -91,8 +116,12 @@ public:
     [[nodiscard]] Change classify(const Member& member) const;
     // The same update with every member's classification computed ahead of time, in the same order as `members`.
     // The tree edits (the history) stay one ordered pass; the lookups that decide them are no longer part of it.
-    void update(const std::vector<Member>& members, std::span<const Change> changes, std::uint64_t frame);
+    // `spare`: the trees the last committed update replaced, or null. A tree nobody else holds lends its memory to this
+    // tick's first copy of that player's tree; its contents are overwritten. The spare is used up either way.
+    void update(const std::vector<Member>& members, std::span<const Change> changes, std::uint64_t frame,
+        CollectionTrees* spare = nullptr);
     [[nodiscard]] std::vector<EntityId> collect(PlayerId owner, const CullBox& query) const;
+    void collect(PlayerId owner, const CullBox& query, std::vector<EntityId>& out) const;
     void ray_collect(PlayerId owner, const math::Vec3& from, const math::Vec3& to, std::vector<EntityId>& out) const;
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] bool has_history() const noexcept { return !trees_.empty(); }
@@ -103,7 +132,7 @@ public:
 private:
     // A staged tick shares untouched player trees and the owner index. Detach a tree only
     // for a changed box, membership or due CO-07 rebuild; owner changes detach the index.
-    CollectionTree& edit(PlayerId owner);
+    CollectionTree& edit(PlayerId owner, CollectionTrees* spare = nullptr);
     std::map<PlayerId, std::shared_ptr<CollectionTree>> trees_;
     std::shared_ptr<std::map<EntityId, PlayerId>> owners_{std::make_shared<std::map<EntityId, PlayerId>>()};
 };

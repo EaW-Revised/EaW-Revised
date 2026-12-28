@@ -226,15 +226,25 @@ StageArtifact translate(Session &s, const assets::EffectProgram &program,
     out.glsl.assign(text, length);
     out.reflection = reflect(s, compiler, options, scanned);
     validate_artifact(out, s.limits);
+    try {
+        check_plan(out.reflection, options);
+    } catch (const Failure &) {
+        refuse(DiagnosticPhase::reflection, DiagnosticReason::reflection_failure,
+               "reflected resource without its place in the binding plan");
+    }
     return out;
 }
 } // namespace
 StageResult translate_stage(CompilerSession &session,
                             const assets::EffectProgram &program,
-                            const StageOptions &options) {
+                            const StageOptions &options,
+                            const std::atomic<bool> *cancelled) {
     try {
-        return {translate(StageSessionAccess::get(session), program, options),
-                {}};
+        auto &state = StageSessionAccess::get(session);
+        if (state.remote)
+            return state.remote->translate(
+                program, detail::request(state, program, options), cancelled);
+        return {translate(state, program, options), {}};
     } catch (const StageDiagnostic& issue) {
         return {std::nullopt, {issue}};
     } catch (const detail::Failure &failure) {

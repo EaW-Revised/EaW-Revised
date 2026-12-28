@@ -58,7 +58,7 @@ void EawrAbilityButtons::setup(Setup setup) {
     setup_ = std::move(setup);
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!dial_item_.is_valid()) {
-        // AB-05: the dials are added, on their own canvas item above the buttons.
+        // CBA-05: the dials are added, on their own canvas item above the buttons.
         dial_item_ = rendering->canvas_item_create();
         rendering->canvas_item_set_parent(dial_item_, get_canvas_item());
         rendering->canvas_item_set_default_texture_filter(dial_item_, RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_LINEAR);
@@ -145,7 +145,7 @@ void EawrAbilityButtons::_gui_input(const Ref<InputEvent>& event) {
         pressed_right_ = right;
         return;
     }
-    // AB-09: the action runs on the release over the button the press was on.
+    // CBA-09: the action runs on the release over the button the press was on.
     if (!index || index != pressed_ || pressed_right_ != right) {
         pressed_.reset();
         return;
@@ -230,7 +230,7 @@ void EawrAbilityButtons::_draw() {
     dials_drawn_ = 0;
     if (!setup_.placement || !setup_.texture) return;
     const double time = now();
-    // AB-08: the card marks, over the cards.
+    // CBA-08: the card marks, over the cards.
     for (const model::CardAbilityMark& mark : bar_.marks) {
         if (mark.slot >= setup_.slots.size()) continue;
         const model::HudCardSlot& slot = setup_.slots[mark.slot];
@@ -271,7 +271,7 @@ void EawrAbilityButtons::_draw() {
             }
         }
         if (button.disabled && !art.disabled.empty()) draw_centred(setup_.texture(art.disabled), centre, art.scale);
-        // AB-06: the autofire outline cycles its frames while every unit is on autofire.
+        // CBA-06: the autofire outline cycles its frames while every unit is on autofire.
         if (button.autofire && !art.alternates.empty()) {
             const auto frame = static_cast<std::size_t>(std::floor(std::max(0.0, time) * component->anim_fps))
                 % art.alternates.size();

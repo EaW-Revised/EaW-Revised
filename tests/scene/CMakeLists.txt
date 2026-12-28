@@ -19,6 +19,14 @@ target_compile_features(compose_texture_cache_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(compose_texture_cache_tests)
 add_test(NAME compose_texture_cache_contracts COMMAND compose_texture_cache_tests)
 
+# What the live units' emitter preparation reads of a population, and when it runs beside the compose.
+add_executable(emitter_asset_inputs_tests emitter_asset_inputs_tests.cpp)
+target_link_libraries(emitter_asset_inputs_tests PRIVATE eawr::scene)
+target_include_directories(emitter_asset_inputs_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_compile_features(emitter_asset_inputs_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(emitter_asset_inputs_tests)
+add_test(NAME emitter_asset_inputs_contracts COMMAND emitter_asset_inputs_tests)
+
 # legacy #6726: the galaxy scene's load-time mip chain policy.
 add_executable(galactic_texture_chain_tests galactic_texture_chain_tests.cpp)
 target_link_libraries(galactic_texture_chain_tests PRIVATE eawr::scene)
@@ -49,6 +57,14 @@ target_compile_features(shader_routes_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(shader_routes_tests)
 add_test(NAME shader_routes_contracts COMMAND shader_routes_tests)
 
+# BML-05, BML-06: the groups of merged props and the order their see-through parts are drawn in.
+add_executable(merge_order_tests merge_order_tests.cpp)
+target_include_directories(merge_order_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/presentation/godot")
+target_link_libraries(merge_order_tests PRIVATE eawr::scene)
+target_compile_features(merge_order_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(merge_order_tests)
+add_test(NAME merge_order_contracts COMMAND merge_order_tests)
+
 # The standing shader-route gate for installed mods: the unhandled (mod, shader) pairs equal the baseline (skips off a mod host).
 add_executable(shader_route_corpus_tests shader_route_corpus_tests.cpp)
 target_link_libraries(shader_route_corpus_tests PRIVATE eawr::scene eawr::mods)
@@ -72,6 +88,12 @@ add_test(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_scene_inventory.py"
         --scanner "$<TARGET_FILE:scene_scan>"
 )
+# The committed inventories against a fresh scan of the installed game, one test per view so they run side by side.
+foreach(profile IN ITEMS eaw foc)
+    eawr_add_game_data_test(NAME scene_inventory_drift_${profile}_game_data
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_scene_inventory.py"
+            --scanner "$<TARGET_FILE:scene_scan>" --installed ${profile})
+endforeach()
 
 add_executable(scene_evidence_producer scene_evidence.cpp)
 target_link_libraries(scene_evidence_producer PRIVATE eawr::scene eawr::platform)

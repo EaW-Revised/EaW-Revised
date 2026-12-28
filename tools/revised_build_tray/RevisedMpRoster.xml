@@ -38,6 +38,11 @@
     </Strip>
     <Panel>
         <Candidate>
+            <Anchor>team_dock</Anchor>
+            <Side>left</Side>
+            <Offset>-6 0</Offset>
+        </Candidate>
+        <Candidate>
             <Anchor>viewport</Anchor>
             <Side>inside_top_right</Side>
             <Offset>-6 60</Offset>

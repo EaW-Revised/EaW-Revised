@@ -5,6 +5,7 @@
 #include "eawr/campaign/control.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/sim/galactic/production.hpp"
@@ -13,10 +14,13 @@
 #include "eawr/sim/galactic/victory.hpp"
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <set>
 #include <utility>
@@ -60,6 +64,15 @@ bool economic_same(const std::string_view a, const std::string_view b) {
     const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [&](char x, char y) { return lower(x) == lower(y); });
 }
+bool automatic_activation_style(const std::string_view style) {
+    return economic_same(style, "Galactic_Automatic") || economic_same(style, "Global_Automatic");
+}
+bool known_activation_style(const std::string_view style) {
+    constexpr std::array<std::string_view, 11> others{"Combat_Automatic", "Space_Automatic", "Ground_Automatic", "Skirmish_Automatic",
+        "Ground_Activated", "Hero_Detected", "Combat_Imminent", "Special_Attack", "Take_Damage", "User_Input", "Invalid"};
+    return automatic_activation_style(style)
+        || std::any_of(others.begin(), others.end(), [&](const auto other) { return economic_same(style, other); });
+}
 template <class Names> bool economic_contains(const Names& names, const std::string_view name) {
     return std::any_of(names.begin(), names.end(), [&](const auto& value) { return economic_same(value, name); });
 }
@@ -77,15 +90,23 @@ std::string economic_lower(const std::string_view text) {
 } // namespace
 
 struct EconomicTargetContext::Impl {
-    Impl(const units::GalacticTypeTable& table, const std::span<const EconomicTypeBinding> rows) : types(table), bindings(rows) {}
-    const units::GalacticTypeTable& types;
+    Impl(std::vector<const units::GalacticType*> targets, const std::span<const EconomicTypeBinding> rows)
+        : types(std::move(targets)), bindings(rows) {
+        types_by_name.reserve(types.size());
+        for (const auto* type : types) types_by_name.try_emplace(economic_lower(type->name), type);
+    }
+    std::vector<const units::GalacticType*> types;
+    // Case-insensitive name -> the FIRST type of that name.
+    std::unordered_map<std::string, const units::GalacticType*> types_by_name;
     std::span<const EconomicTypeBinding> bindings;
     // Case-insensitive name -> the FIRST binding of that name (the order of the plain scan it replaces).
     std::unordered_map<std::string, const EconomicTypeBinding*> by_name;
     bool indexed{};
     const units::GalacticEconomicType* cached_for{};
+    // One selected target; its binding is looked up when a player's call first needs it, and then kept for the others.
+    struct Target final { const units::GalacticType* type{}; const EconomicTypeBinding* bound{}; bool looked_up{}; };
     // Per reduction ability of cached_for: the target types its categories and exclusions select, whatever the faction.
-    std::vector<std::optional<std::vector<const units::GalacticType*>>> selected;
+    std::vector<std::optional<std::vector<Target>>> selected;
 
     const EconomicTypeBinding* binding(const std::string_view name) {
         if (!indexed) {
@@ -96,7 +117,11 @@ struct EconomicTargetContext::Impl {
         const auto at = by_name.find(economic_lower(name));
         return at == by_name.end() ? nullptr : at->second;
     }
-    const std::vector<const units::GalacticType*>& category_targets(const units::GalacticEconomicType& input, const std::size_t index) {
+    const units::GalacticType* target(const std::string_view name) const {
+        const auto at = types_by_name.find(economic_lower(name));
+        return at == types_by_name.end() ? nullptr : at->second;
+    }
+    std::vector<Target>& category_targets(const units::GalacticEconomicType& input, const std::size_t index) {
         if (cached_for != &input || selected.size() != input.reductions.size()) {
             cached_for = &input;
             selected.assign(input.reductions.size(), std::nullopt);
@@ -105,16 +130,27 @@ struct EconomicTargetContext::Impl {
         if (entry) return *entry;
         const auto& ability = input.reductions[index];
         auto& found = entry.emplace();
-        for (const auto& type : types.types) {
-            const bool included = economic_intersects(type.category_mask, ability.included_categories);
-            const bool excluded = economic_intersects(type.category_mask, ability.excluded_categories);
-            if (included && !excluded && !economic_contains(ability.excluded_types, type.name)) found.push_back(&type);
+        // Membership only: a long exclusion list costs one lookup per type (#12702).
+        std::unordered_set<std::string> excluded;
+        for (const auto& name : ability.excluded_types) excluded.insert(economic_lower(name));
+        for (const auto* type : types) {
+            if (economic_intersects(type->category_mask, ability.included_categories)
+                && !economic_intersects(type->category_mask, ability.excluded_categories)
+                && !excluded.contains(economic_lower(type->name))) found.push_back({type});
         }
         return found;
     }
 };
 EconomicTargetContext::EconomicTargetContext(const units::GalacticTypeTable& types, const std::span<const EconomicTypeBinding> bindings)
-    : impl_(std::make_unique<Impl>(types, bindings)) {}
+    : impl_([&] {
+        std::vector<const units::GalacticType*> rows;
+        rows.reserve(types.types.size());
+        for (const auto& type : types.types) rows.push_back(&type);
+        return std::make_unique<Impl>(std::move(rows), bindings);
+    }()) {}
+EconomicTargetContext::EconomicTargetContext(std::vector<const units::GalacticType*> types, const std::span<const EconomicTypeBinding> bindings)
+    : impl_(std::make_unique<Impl>(std::move(types), bindings)) {}
+const units::GalacticType* EconomicTargetContext::target(const std::string_view name) const { return impl_->target(name); }
 EconomicTargetContext::~EconomicTargetContext() = default;
 
 core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconomicType& input,
@@ -126,7 +162,6 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
 core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconomicType& input,
     gc::TypeId id, std::string_view faction, EconomicTargetContext& context, std::optional<gc::PlayerId> source_owner) {
     auto& shared = *context.impl_;
-    const auto& types = shared.types;
     const auto fail = [&](std::string_view reason = {}) {
         core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
         d.message = "economic profile " + input.name + " requires authored values and resolved target types";
@@ -150,16 +185,8 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
     const auto active = [&](const units::GalacticInitialStealth& ability) -> core::Result<bool> {
         if (!ability.initially_enabled) return core::Result<bool>::failure(fail().error());
         if (!*ability.initially_enabled) return core::Result<bool>::success(false);
-        std::string style = ability.activation_style;
-        std::transform(style.begin(), style.end(), style.begin(), [](char c) {
-            return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
-        });
-        if (style == "GALACTIC_AUTOMATIC" || style == "GLOBAL_AUTOMATIC") return core::Result<bool>::success(true);
-        if (style == "COMBAT_AUTOMATIC" || style == "SPACE_AUTOMATIC" || style == "GROUND_AUTOMATIC"
-            || style == "SKIRMISH_AUTOMATIC" || style == "GROUND_ACTIVATED" || style == "HERO_DETECTED"
-            || style == "COMBAT_IMMINENT" || style == "SPECIAL_ATTACK" || style == "TAKE_DAMAGE"
-            || style == "USER_INPUT" || style == "INVALID") return core::Result<bool>::success(false);
-        return core::Result<bool>::failure(fail().error());
+        if (!known_activation_style(ability.activation_style)) return core::Result<bool>::failure(fail().error());
+        return core::Result<bool>::success(automatic_activation_style(ability.activation_style));
     };
     const auto gambling_active = active(input.gambling_activation);
     if (!gambling_active) return fail();
@@ -186,7 +213,8 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
         result.gambling = gc::GamblingIncomeAbility{*input.gambling_chance, *input.gambling_minimum, *input.gambling_maximum, frames};
     }
     // WGEP-163: data-driven; an authored-true halt without a duration registers a zero-length
-    // halt (unqualified default, never an invented value). Negative authored seconds refuse.
+    // halt (unqualified default, never an invented value). The type table turns an authored zero or
+    // negative duration into ten seconds (LSA-27), so a negative one is no authored value and refuses.
     if (input.credit_halt && *input.credit_halt) {
         const auto seconds = input.credit_halt_seconds.value_or(sim::math::Fixed{});
         if (seconds.raw() < 0) return fail();
@@ -194,42 +222,48 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
     }
     for (std::size_t ability_index = 0; ability_index < input.reductions.size(); ++ability_index) {
         const auto& ability = input.reductions[ability_index];
-        // WGEP-93: fresh automatic reduction abilities apply during object
-        // initialization; disabled or manual/tactical profiles have no effect.
+        // WGEP-93: enabled reduction abilities apply during object
+        // initialization; disabled profiles have no effect.
         if (!ability.initially_enabled) return fail();
         if (!*ability.initially_enabled) continue;
-        std::string activation = ability.activation_style;
-        std::transform(activation.begin(), activation.end(), activation.begin(), [](char c) {
-            return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
-        });
-        if (activation != "GALACTIC_AUTOMATIC" && activation != "GLOBAL_AUTOMATIC") {
-            if (activation == "COMBAT_AUTOMATIC" || activation == "SPACE_AUTOMATIC" || activation == "GROUND_AUTOMATIC"
-                || activation == "SKIRMISH_AUTOMATIC" || activation == "GROUND_ACTIVATED" || activation == "HERO_DETECTED"
-                || activation == "COMBAT_IMMINENT" || activation == "SPECIAL_ATTACK" || activation == "TAKE_DAMAGE"
-                || activation == "USER_INPUT" || activation == "INVALID") continue;
-            return fail();
-        }
-        if (!ability.category || *ability.category < 0 || *ability.category > std::numeric_limits<std::uint32_t>::max())
+        // WGEP-180: validation forces every other known activation style to galactic automatic.
+        if (!known_activation_style(ability.activation_style)) return fail();
+        // LSA-24: a signed 32-bit key; a negative one is a category of its own. The income rows keep its bits.
+        const bool category_valid = ability.category && *ability.category >= std::numeric_limits<std::int32_t>::min()
+            && *ability.category <= std::numeric_limits<std::int32_t>::max();
+        // A forced ability with a malformed value stays without effect, so a mod campaign that authors one still loads.
+        if (!automatic_activation_style(ability.activation_style) && (!category_valid || !ability.reduction || !ability.galaxy_wide)) continue;
+        if (!category_valid)
             return fail("invalid Stacking_Category");
         if (!ability.reduction) return fail(ability.price ? "invalid Price_Reduction_Percentage" : "invalid Time_Reduction_Percentage");
         if (!ability.galaxy_wide) return fail("invalid Galaxy_Wide");
-        std::vector<const units::GalacticType*> affected;
+        // WGEP-180: a price percentage of 1 or more is replaced by 1. What a time percentage of 1 or more becomes is open
+        // (WGEP-180, U-15), so it stays as authored.
+        const auto reduction = ability.price ? std::min(*ability.reduction, sim::math::Fixed::from_raw(sim::math::Fixed::scale)) : *ability.reduction;
+        // Adds one target; false when a priced target has no identity.
+        const auto affect = [&](const units::GalacticType& type, const auto& binding) {
+            if (ability.price && (!type.build_cost_credits || type.build_cost_credits->raw() <= 0)) return true;
+            const EconomicTypeBinding* at = binding();
+            if (!at || !at->type) return false;
+            result.reductions.push_back({at->type, static_cast<std::uint32_t>(*ability.category), reduction, ability.price, *ability.galaxy_wide, source_owner});
+            return true;
+        };
         // The category part of the selection does not depend on the faction: it is computed once per ability and
         // shared by every player's call; only the affiliation test is made here.
         const bool planet_source = same(input.object_class, "Planet");
-        for (const auto* type : shared.category_targets(input, ability_index))
-            if (planet_source || economic_contains(type->affiliation, faction)) affected.push_back(type);
+        for (auto& target : shared.category_targets(input, ability_index)) {
+            if (!planet_source && !economic_contains(target.type->affiliation, faction)) continue;
+            if (!affect(*target.type, [&] {
+                    if (!target.looked_up) { target.bound = shared.binding(target.type->name); target.looked_up = true; }
+                    return target.bound;
+                })) return fail("missing identity for target " + target.type->name);
+        }
         // Explicit entries bypass category/exclusion/affiliation checks.
         for (const auto& name : ability.included_types) {
             // CGS-21: unresolved explicit references contribute no target; the
             // remaining entries and abilities still apply.
-            if (const auto* type = types.find(name)) affected.push_back(type);
-        }
-        for (const auto* type : affected) {
-            if (ability.price && (!type->build_cost_credits || type->build_cost_credits->raw() <= 0)) continue;
-            const auto* at = shared.binding(type->name);
-            if (!at || !at->type) return fail("missing identity for target " + type->name);
-            result.reductions.push_back({at->type, static_cast<std::uint32_t>(*ability.category), *ability.reduction, ability.price, *ability.galaxy_wide, source_owner});
+            if (const auto* type = shared.target(name); type && !affect(*type, [&] { return shared.binding(type->name); }))
+                return fail("missing identity for target " + type->name);
         }
     }
     const auto key = [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; };
@@ -354,6 +388,16 @@ gc::CensusPlayer prepare_census_player(const data::galactic::Faction& faction, g
     std::vector<gc::PlanetId> unusable_planets) {
     return {id, faction.base_population_capacity.value_or(0), faction.ai_uses_galactic_pop_cap.value_or(false), std::move(unusable_planets)};
 }
+std::optional<sim::math::Fixed> production_seconds(const units::GalacticType& type, const ProductionPreparation& inputs) {
+    using sim::math::Fixed;
+    if (inputs.tutorial) return Fixed::from_integer(5).value(); // WGEP-32: hardcoded tutorial duration
+    auto seconds = type.build_time_seconds.value_or(Fixed{});
+    for (auto factor : {*inputs.time_multiplier, *inputs.base_tech_multiplier, *inputs.ai_time_multiplier, *inputs.corruption_time_multiplier})
+        seconds = gc::production_product(seconds, factor);
+    const auto factories = Fixed::from_integer(*inputs.factory_count);
+    if (!factories || !sim::math::try_divide(seconds, factories.value(), seconds)) return std::nullopt;
+    return seconds;
+}
 core::Result<gc::ProductionOffer> prepare_production_offer(const units::GalacticType& type,
     gc::ProductionOffer admission, const ProductionPreparation& inputs, core::LoadNoteBuffer* notes) {
     using sim::math::Fixed;
@@ -383,14 +427,11 @@ core::Result<gc::ProductionOffer> prepare_production_offer(const units::Galactic
     auto price = type.build_cost_credits.value_or(Fixed{});
     admission.authored_price = price; // GHUD-S57: the card's price colour compares against this, not the scaled price
     // GHUD-S84: explicit Sellable_Always permits default-excluded types.
-    auto sale = type.sellable;
-    std::transform(sale.begin(), sale.end(), sale.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; });
-    if (!sale.empty() && sale != "sellable_default" && sale != "sellable_always" && sale != "sellable_never") return fail("sale policy");
-    const bool superweapon = std::any_of(type.category_mask.begin(), type.category_mask.end(), [](std::string category) {
-        std::transform(category.begin(), category.end(), category.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; });
-        return category == "super";
-    });
-    admission.sellable = sale == "sellable_always" || (sale != "sellable_never"
+    const auto& sale = type.sellable;
+    const bool always = economic_same(sale, "sellable_always"), never = economic_same(sale, "sellable_never");
+    if (!sale.empty() && !always && !never && !economic_same(sale, "sellable_default")) return fail("sale policy");
+    const bool superweapon = economic_contains(type.category_mask, "super");
+    admission.sellable = always || (!never
         && !type.named_hero.value_or(false) && !superweapon);
     for (auto factor : {*inputs.price_multiplier, *inputs.corruption_price_multiplier,
             admission.kind == gc::ProductionKind::technology ? *inputs.tech_purchase_multiplier : Fixed::from_raw(Fixed::scale)}) {
@@ -398,15 +439,9 @@ core::Result<gc::ProductionOffer> prepare_production_offer(const units::Galactic
     }
     // WGEP-30: positive sub-credit prices become one; half ties go away from zero.
     admission.price = gc::production_price(price);
-    auto seconds = type.build_time_seconds.value_or(Fixed{});
-    if (inputs.tutorial) seconds = Fixed::from_integer(5).value(); // WGEP-32: hardcoded tutorial duration
-    else {
-        for (auto factor : {*inputs.time_multiplier, *inputs.base_tech_multiplier, *inputs.ai_time_multiplier, *inputs.corruption_time_multiplier})
-            seconds = gc::production_product(seconds, factor);
-        const auto factories = Fixed::from_integer(*inputs.factory_count);
-        if (!factories || !sim::math::try_divide(seconds, factories.value(), seconds)) return fail("factory division");
-    }
-    admission.seconds = seconds;
+    const auto seconds = production_seconds(type, inputs);
+    if (!seconds) return fail("factory division");
+    admission.seconds = *seconds;
     const auto level = [&](std::int64_t value, std::string_view tag, bool unusual) {
         const auto effective = std::clamp(value, static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min()),
             static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()));
@@ -500,6 +535,9 @@ core::Result<sim::EntityId> placement_frontier(const StartingForcePlacement& pla
             return invalid<sim::EntityId>("placement provider returned an invalid structure");
         if (!plan.original_type(object.type)) return invalid<sim::EntityId>("placement provider returned an unbound structure type");
     }
+    // CGS-10: a base that a structure brought cleared it again; its identity stays used.
+    for (const auto id : placed.cleared_structures)
+        if (!claim(id)) return invalid<sim::EntityId>("placement provider returned an invalid cleared structure");
     for (const auto& contents : placed.contents) for (const auto& child : contents.children) {
         if (!claim(child.id)) return invalid<sim::EntityId>("placement provider duplicated a nested member");
         if (auto resolved = resolve_type(child.type); !resolved) return core::Result<sim::EntityId>::failure(resolved.error());
@@ -607,15 +645,16 @@ core::Result<void> plan_fiscal_setup(const data::galactic::GalacticData& data, c
 
 core::Result<void> plan_location_requests(const auto* campaign, gc::PlayerId neutral, auto& planets,
     auto& galaxy_setup, auto& locations) {
+    std::set<std::string> authored;
     for (const auto& name : campaign->locations) {
-        const auto id = planets.find(key(name));
+        const auto id = planets.find(*authored.insert(key(name)).first);
         CampaignLocation location{name, neutral, std::nullopt};
         if (id != planets.end()) location.planet = *std::find_if(galaxy_setup.planets.begin(), galaxy_setup.planets.end(),
             [&](const auto& row) { return row.id == id->second; });
         locations.push_back(std::move(location));
     }
     if (campaign->locations.empty() || std::any_of(campaign->planets.begin(), campaign->planets.end(), [&](const auto& name) {
-            return std::none_of(campaign->locations.begin(), campaign->locations.end(), [&](const auto& location) { return key(name) == key(location); });
+            return !authored.contains(key(name));
         })) return invalid<void>("planet list is not a subset of authored Locations", campaign->file);
     return core::Result<void>::success();
 }
@@ -823,8 +862,10 @@ core::Result<void> plan_victory_setup(const data::galactic::GalacticData& data, 
     }
     // WGS-25: a valid original planet type with no active instances remains resolvable.
     gc::TypeId next_victory_type = model.value().next_id;
+    std::set<std::string> listed;
+    for (const auto& type : context.types) listed.insert(key(type.name));
     for (const auto& original : data.planets)
-        if (std::none_of(context.types.begin(), context.types.end(), [&](const auto& t) { return key(t.name) == key(original.name); }))
+        if (listed.insert(key(original.name)).second)
             context.types.push_back({original.name, next_victory_type++});
     // Political relations and leader lifecycle remain owning-provider inputs, gathered live.
     for (const auto& p : context.players) context.relations.push_back({p.player, p.player, true});
@@ -856,6 +897,10 @@ void seal_campaign_identity(const auto* campaign, const CampaignSetupOptions& op
         identity.integer(static_cast<std::uint64_t>(options.custom->starting_tech));
         identity.integer(static_cast<std::uint64_t>(options.custom->maximum_tech));
         identity.integer(options.custom->allow_heroes ? 1 : 0);
+        // Written only when chosen, so every setup from before the option keeps its identity.
+        if (options.custom->auto_resolve != CampaignCustomOptions::auto_resolve_ask) {
+            identity.text("auto-resolve"); identity.integer(options.custom->auto_resolve);
+        }
     }
     if (options.seat_control) {
         // Seat control belongs to transport, independently of campaign rules.
@@ -893,12 +938,12 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     core::LoadNoteBuffer load_buffer;
     // PlanetGraph has a bounded dense work domain. Trim its source lists before
     // graph construction, not the live identities and dependent tables afterward.
-    if (owned_campaign.planets.size() > 4096) {
+    if (owned_campaign.planets.size() > campaign_max_planets) {
         setup_load_note(load_buffer, "EAWR-LOAD-1036", campaign->name, "Planets",
-            std::to_string(owned_campaign.planets.size()), "4096; later locations and their forces omitted", core::LoadAction::skipped_placement);
+            std::to_string(owned_campaign.planets.size()), std::to_string(campaign_max_planets) + "; later locations and their forces omitted", core::LoadAction::skipped_placement);
         std::set<std::string> dropped;
-        for (std::size_t i = 4096; i < owned_campaign.planets.size(); ++i) dropped.insert(key(owned_campaign.planets[i]));
-        owned_campaign.planets.resize(4096);
+        for (std::size_t i = campaign_max_planets; i < owned_campaign.planets.size(); ++i) dropped.insert(key(owned_campaign.planets[i]));
+        owned_campaign.planets.resize(campaign_max_planets);
         for (const auto& name : owned_campaign.planets) dropped.erase(key(name));
         std::erase_if(owned_campaign.locations, [&](const auto& name) { return dropped.contains(key(name)); });
     }
@@ -931,6 +976,11 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     // option dialog only for definitions that support it. Omission retains WGP-74's true default.
     if (options.custom && !campaign->supports_custom_settings.value_or(true))
         return invalid<CampaignSetupPlan>("selected definition does not admit custom campaign options", campaign->file);
+    if (options.custom && options.custom->auto_resolve != CampaignCustomOptions::auto_resolve_ask
+        && (options.custom->auto_resolve != CampaignCustomOptions::auto_resolve_always
+            || options.mode != CampaignSetupMode::single_player
+            || options.resolved_rules_flavour() != CampaignRulesFlavour::single_player))
+        return invalid<CampaignSetupPlan>("unsupported auto-resolve option", campaign->file);
     CampaignSetupPlan plan;
     plan.player_bindings_ = options.players;
     if (options.mode == CampaignSetupMode::single_player) plan.solo_reference_human_ = options.solo_reference_human;
@@ -942,6 +992,7 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.mode_ = options.mode;
     plan.rules_flavour_ = options.resolved_rules_flavour();
     plan.vote_timeout_seconds_ = options.vote_timeout_seconds;
+    if (options.custom) plan.auto_resolve_ = options.custom->auto_resolve;
     // GOBS-01 / WGS-04: campaign definition construction defaults auto-reveal true.
     plan.observer_auto_reveal_ = campaign->planet_auto_reveal.value_or(true);
     if (const auto* delay = data.constant("Planet_Reveal_Delay_Time")) plan.observer_reveal_delay_ = delay->number;
@@ -1131,14 +1182,14 @@ core::Result<CampaignSetupPlan> plan_live_campaign_setup(const vfs::Vfs& filesys
             if (binding.display_name.empty()) binding.display_name = names.name(binding.faction);
     }
     auto document = data::load_document(filesystem, "data/xml/difficultyadjustments.xml");
-    if (!document) return core::Result<CampaignSetupPlan>::failure(document.error());
     std::optional<sim::math::Fixed> multiplier;
-    for (const auto& adjustment : document.value().root.children) {
+    if (document) for (const auto& adjustment : document.value().root.children) {
         const auto name = std::find_if(adjustment.attributes.begin(), adjustment.attributes.end(),
             [](const auto& attribute) { return key(attribute.name) == "NAME"; });
         if (name == adjustment.attributes.end() || key(name->value) != key(difficulty)) continue;
         for (const auto& node : adjustment.children) if (key(node.name) == "CREDIT_MULTIPLIER") {
             data::tag_trace::used(&node);
+            if (data::retail::is_placeholder(node.raw_text)) continue; // ML-24: an empty copy changes nothing
             auto value = data::fixed_value(node);
             if (!value || value.value().raw() < 0) {
                 multiplier = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
@@ -1146,7 +1197,11 @@ core::Result<CampaignSetupPlan> plan_live_campaign_setup(const vfs::Vfs& filesys
             } else multiplier = value.value();
         }
     }
-    if (!multiplier) return invalid<CampaignSetupPlan>("missing selected difficulty Credit_Multiplier");
+    // A missing file, difficulty or tag recovers as a malformed multiplier does: the neutral factor one, noted.
+    if (!multiplier) {
+        multiplier = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+        campaign_load_note(&load_buffer, "EAWR-LOAD-1022", nullptr, difficulty, "Credit_Multiplier", "1");
+    }
     options.fiscal_players.emplace();
     const auto one = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
     for (const auto& binding : options.players) {
@@ -1361,6 +1416,20 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
         object_count += additional;
         return true;
     };
+    // Without the stock context only fleets and detached units have an owner here: anything else would be lost.
+    const auto needs_context = [](const StartingForcePlacement& placed) {
+        return !placed.contents.empty() || !placed.landed.empty() || !placed.structures.empty() || !placed.originals.empty()
+            || !placed.cleared_structures.empty() || placed.starbase || placed.ground_base;
+    };
+    // CGS-10: the identities of the space structures that a level-one base cleared again, noted before the placement is applied.
+    std::set<sim::EntityId> cleared_ids;
+    const auto note_cleared = [&](const StartingForcePlacement& placed, const gc::PlanetId planet) {
+        cleared_ids.insert(placed.cleared_structures.begin(), placed.cleared_structures.end());
+        if (!placed.clear_space_structures) return;
+        for (const auto& row : placement_context->production.planets) if (row.planet == planet)
+            for (const auto& object : row.objects)
+                if (object.domain == gc::ProductionDomain::space && object.kind == gc::ProductionKind::structure) cleared_ids.insert(object.id);
+    };
     std::map<gc::PlanetId, std::vector<StartingAllegiance>> allegiance;
     // WGS-09: complete the neutral location pass before any force pass.
     for (const auto& location : plan.locations())
@@ -1425,11 +1494,11 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
             if (services.stock_starting_forces) {
                 if (placed.value().originals.size() != next - first_free)
                     return invalid<CampaignRoot>("stock placement requires original metadata for every allocation");
+                note_cleared(placed.value(), request.planet);
                 if (auto applied = apply_starting_force_placement(*services.stock_starting_forces, request,
                     placed.value(), setup, *placement_context); !applied)
                     return core::Result<CampaignRoot>::failure(applied.error());
-            } else if (!placed.value().contents.empty() || !placed.value().landed.empty() || !placed.value().structures.empty()
-                || !placed.value().originals.empty() || placed.value().starbase || placed.value().ground_base)
+            } else if (needs_context(placed.value()))
                 return invalid<CampaignRoot>("nested placement requires its persistent owning context");
             // WGS-80: the debug-build human guard callback is empty. Retail
             // qualification of this retained-fleet behaviour remains WGS-U08.
@@ -1539,10 +1608,12 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
         if (services.stock_starting_forces) {
             if (placed.value().originals.size() != next - first_free)
                 return invalid<CampaignRoot>("stock hero placement requires original metadata for every allocation");
+            note_cleared(placed.value(), context.planet);
             if (auto applied = apply_starting_force_placement(*services.stock_starting_forces, context,
                 placed.value(), setup, *placement_context); !applied)
                 return core::Result<CampaignRoot>::failure(applied.error());
-        }
+        } else if (needs_context(placed.value()))
+            return invalid<CampaignRoot>("nested hero placement requires its persistent owning context");
         std::sort(setup.fleets.begin(), setup.fleets.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         std::sort(detached.begin(), detached.end(), [](const auto& a, const auto& b) { return a.member.id < b.member.id; });
         if (auto valid = gc::validate_setup(setup); !valid) return core::Result<CampaignRoot>::failure(valid.error());
@@ -1648,7 +1719,23 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
         auto initialized = gc::initialize_campaign_observers(setup, homes);
         if (!initialized) return core::Result<CampaignRoot>::failure(initialized.error());
     }
-    if (auto valid = gc::validate_setup(setup); !valid) return core::Result<CampaignRoot>::failure(valid.error());
+    // #10254: a refused income source or profile is reported with its type's name, so a mod's log names the object to look at.
+    const auto type_name = [&](gc::TypeId type) -> std::string {
+        const auto bindings = plan.type_bindings();
+        const auto at = std::find_if(bindings.begin(), bindings.end(), [&](const auto& row) { return row.id == type; });
+        if (at != bindings.end()) return at->original_type;
+        // A planet's type is not a binding of the plan: the planet's own census row carries it.
+        if (setup.census) for (const auto& location : plan.locations())
+            if (location.planet && std::any_of(setup.census->objects.begin(), setup.census->objects.end(),
+                [&](const auto& row) { return row.id == location.planet->id && row.original_type == type; })) return location.original_type;
+        return {};
+    };
+    // CGS-10: the session counts from the objects that stand. When a level-one base cleared the ones placed last, the setup records
+    // where the start's identities ended. Any other missing object stays a lost one, which the check below refuses.
+    if (const auto highest = gc::highest_entity_id(setup); highest + 1 < next
+        && static_cast<sim::EntityId>(std::distance(cleared_ids.upper_bound(highest), cleared_ids.end())) == next - 1 - highest)
+        setup.first_free_entity_id = next;
+    if (auto valid = gc::validate_setup(setup, type_name); !valid) return core::Result<CampaignRoot>::failure(valid.error());
     auto game = GameSession::create(setup);
     if (!game) return core::Result<CampaignRoot>::failure(game.error());
     bind_story_identities(game.value(), plan);

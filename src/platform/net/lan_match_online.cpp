@@ -1,4 +1,8 @@
 #include "lan_match_internal.hpp"
+#include "eawr/core/sha256.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <span>
 
 namespace eawr::presentation::godot_backend::lan_detail {
 
@@ -83,7 +87,12 @@ std::uint64_t TcpLanMatch::room_edge(net::PeerIndex peer) const {
         const auto room = online_endpoint_.lock();
         if (!room || peer >= net::max_match_seats || io_->transport.link(peer) != net::LinkState::open) return 0;
         // The roster identity is the service's own name for the occupant: a different occupant is a different edge.
-        return std::hash<std::string>{}(room->roster().slots[peer].identity) | 1U;
+        // A digest prefix, so the number is the same in every build should it ever be compared between two of them.
+        const auto identity = room->roster().slots[peer].identity; // a copy: roster() returns by value
+        const auto digest = core::sha256(std::span(reinterpret_cast<const std::uint8_t*>(identity.data()), identity.size()));
+        std::uint64_t edge = 0;
+        for (std::size_t at = 0; at < sizeof(edge); ++at) edge = (edge << 8U) | digest[at];
+        return edge | 1U;
     }
 
 void TcpLanMatch::sample_online_route() {

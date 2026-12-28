@@ -72,6 +72,7 @@ void native_encoding_controls() {
         {102U,5U,Field::alpha_operation,BlendOperation::maximum}, {73U,3U,Field::color_mask,std::uint32_t{3U}},
         {97U,1U,Field::srgb_write,true}, {98U,1040187392U,Field::depth_bias,0.125F,EffectValueKind::floating},
         {79U,1048576000U,Field::slope_bias,0.25F,EffectValueKind::floating}, {22U,0U,Field::stencil_enabled,false},
+        {14U,0U,Field::fog_enabled,false},
     };
     Fixture f;
     for (const auto& control : render) f.state(control.id, control.word, false, control.kind);
@@ -104,6 +105,17 @@ void native_encoding_controls() {
     const auto duplicate = normalize_pass(f.effect, f.pass);
     check(duplicate && duplicate.value().assignments.size() == 3U && duplicate.value().state_order == f.pass.states,
           "duplicate assignments retained, not silently collapsed");
+}
+void multisample_controls() {
+    // The switch for multisample antialiasing: written at its default it is no state of ours; anything else refuses.
+    Fixture f;
+    f.state(68U, 1U); const auto depth = f.state(3U, 1U); f.state(68U, 1U, false, EffectValueKind::boolean);
+    const auto plain = normalize_pass(f.effect, f.pass);
+    check(plain && plain.value().assignments.size() == 1U && plain.value().state_order == std::vector<std::size_t>{depth}
+          && !plain.value().requires_evaluation, "multisampling left on is not a state of the plan");
+    Fixture off; off.state(68U, 0U); refusal(normalize_pass(off.effect, off.pass), codes::unsupported);
+    Fixture chosen; chosen.state(68U, 1U); const auto parameter = chosen.parameter(chosen.value(1U));
+    chosen.alias(chosen.effect.states[0U].value, parameter); refusal(normalize_pass(chosen.effect, chosen.pass), codes::unsupported);
 }
 void dynamic_and_resource_controls() {
     Fixture f;
@@ -225,6 +237,6 @@ void failure_controls() {
 }
 } // namespace
 int main() {
-    native_encoding_controls(); dynamic_and_resource_controls(); defaults_controls(); failure_controls();
+    native_encoding_controls(); multisample_controls(); dynamic_and_resource_controls(); defaults_controls(); failure_controls();
     return checks.finish();
 }

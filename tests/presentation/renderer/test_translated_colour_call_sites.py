@@ -16,10 +16,10 @@ class TranslatedColourCallSites(unittest.TestCase):
         text = source("map_mode_placements.cpp")
         # The colour goes through the renderer's own answer (the program reads a Colorization parameter), never an
         # effect-name list, right after the instance exists, and only for a placement that has a team colour.
-        block = text[text.index("instances.push_back({entity, upload->second.renderer_asset, matrix});"):]
+        block = text[text.index("instances.push_back({entity, upload->renderer_asset, matrix});"):]
         block = block[:block.index("++unit_instances;")]
         self.assertIn("placement.team_colour", block)
-        self.assertIn("translated_colorizes(upload->second.renderer_asset)", block)
+        self.assertIn("translated_colorizes(upload->renderer_asset)", block)
         self.assertIn("effect_missing", block)
         self.assertIn("set_unit_colorization(entity,", block)
         self.assertIn("/ 255.0F", block)  # the stored 0..1 value, as the hand adapters and the battle bind it

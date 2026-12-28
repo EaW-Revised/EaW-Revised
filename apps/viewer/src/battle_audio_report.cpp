@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 #include <utility>
 
 #include "battle_audio_internal.hpp"
@@ -237,7 +238,7 @@ void BattleAudio::write_report(std::ostream& output) const {
     }
     output << "}";
     counts("played_samples", played_samples_);
-    output << ", \"samples_loaded_during_play\": " << samples_.size() - preloaded_samples_.size()
+    output << ", \"samples_loaded_during_play\": " << runtime_sample_loads_
            << ",\n    \"preloaded_samples\": [";
     std::size_t preloaded_index = 0;
     for (const auto& name : preloaded_samples_) output << (preloaded_index++ ? ", " : "") << json(name);
@@ -256,6 +257,11 @@ void BattleAudio::write_report(std::ostream& output) const {
         const auto middle = values.size() / 2;
         return values.size() % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2.0;
     };
+    const auto quantile = [](std::vector<double> values, const double at) {
+        if (values.empty()) return 0.0;
+        std::sort(values.begin(), values.end());
+        return values[static_cast<std::size_t>(at * static_cast<double>(values.size() - 1))];
+    };
     output << ", \"audio_preparation\": {\"preload_enabled\": " << (options_.preload ? "true" : "false")
            << ", \"wall_ms\": " << audio_prepare_wall_ms_
            << ", \"workers\": " << audio_worker_count_
@@ -264,11 +270,27 @@ void BattleAudio::write_report(std::ostream& output) const {
            << ", \"deferred_runtime_requests\": " << deferred_audio_requests_
            << ", \"queue_retries\": " << audio_queue_retries_
            << ", \"pending\": " << pending_audio_.size()
+           << ", \"demand\": " << (demand() ? "true" : "false")
+           << ", \"prefetch_requests\": " << prefetch_requests_
+           << ", \"misses\": " << miss_delays_ms_.size() + miss_since_.size()
+           << ", \"miss_delay_p50_ms\": " << quantile(miss_delays_ms_, 0.5)
+           << ", \"miss_delay_p95_ms\": " << quantile(miss_delays_ms_, 0.95)
+           << ", \"miss_delay_max_ms\": " << quantile(miss_delays_ms_, 1.0)
+           << ", \"miss_files\": [" << [&] {
+                  std::ostringstream list;
+                  for (std::size_t at = 0; at < miss_rows_.size(); ++at)
+                      list << (at ? ", " : "") << "{\"file\": " << core::json_quote(miss_rows_[at].file) << ", \"delay_ms\": "
+                           << miss_rows_[at].delay_ms << ", \"asked_ahead\": " << (miss_rows_[at].prefetched ? "true" : "false") << "}";
+                  return list.str();
+              }() << "]"
+           << ", \"runtime_pcm_bytes\": " << sample_bytes_
+           << ", \"runtime_pcm_bytes_peak\": " << sample_bytes_peak_
+           << ", \"evictions\": " << sample_evictions_
            << ", \"publish_p50_ms\": " << median(publish_ms)
            << ", \"publish_max_ms\": " << (publish_ms.empty() ? 0.0 : publish_ms.back())
            << ", \"runtime_publish_p50_ms\": " << median(runtime_publish_ms)
            << ", \"runtime_publish_max_ms\": " << (runtime_publish_ms.empty() ? 0.0 : runtime_publish_ms.back())
-           << ", \"timing_policy\": \"open/WAV decode are worker elapsed times that may overlap; commit includes main resource creation and MP3 metadata; PCM bytes apply to WAV only; runtime publication is one file per frame\"}"
+           << ", \"timing_policy\": \"open/WAV decode are worker elapsed times that may overlap; commit includes main resource creation and MP3 metadata; PCM bytes apply to WAV only; runtime publication is one file per frame, or half a millisecond of them with demand loading\"}"
            << ", \"audio_loads\": [";
     bool first_load = true;
     for (const auto& row : audio_load_rows_) {

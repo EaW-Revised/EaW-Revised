@@ -1,8 +1,8 @@
 #include "asset_internal.hpp"
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/map.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -26,52 +26,8 @@ bool ascii_iequals(const std::string_view left, const std::string_view right) {
     return true;
 }
 
-std::string ascii_lower_copy(const std::string_view value) {
-    std::string result(value);
-    for (char& character : result) character = ascii_lower(character);
-    return result;
-}
-
-// Authored references use backslashes and mixed case; the VFS canonical form is
-// lowercase with forward slashes.  Nothing else about the name is rewritten.
-std::string canonical_reference(const std::string_view name) {
-    std::string result = ascii_lower_copy(name);
-    for (char& character : result) {
-        if (character == '\\') character = '/';
-    }
-    const auto first = result.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {};
-    result.erase(0, first);
-    result.erase(result.find_last_not_of(" \t\r\n") + 1);
-    return result;
-}
-
-bool has_suffix(const std::string_view name) {
-    const auto dot = name.rfind('.');
-    return dot != std::string_view::npos && dot + 1 < name.size()
-        && name.find('/', dot) == std::string_view::npos;
-}
-
 std::string_view reference_root(const ReferenceKind kind) {
-    return kind == ReferenceKind::model ? "data/art/models/" : "data/art/textures/";
-}
-
-std::span<const std::string_view> reference_suffixes(const ReferenceKind kind) {
-    static constexpr std::array<std::string_view, 1> model_suffixes{".alo"};
-    static constexpr std::array<std::string_view, 2> texture_suffixes{".tga", ".dds"};
-    if (kind == ReferenceKind::model) return model_suffixes;
-    return texture_suffixes;
-}
-
-// The stem is the name without a suffix this kind knows about.  An unknown
-// suffix is left alone so an authored `my.model.name` is not truncated.
-std::string_view reference_stem(const std::string_view name, const ReferenceKind kind) {
-    for (const auto suffix : reference_suffixes(kind)) {
-        if (name.size() > suffix.size() && name.ends_with(suffix)) {
-            return name.substr(0, name.size() - suffix.size());
-        }
-    }
-    return name;
+    return kind == ReferenceKind::model ? model_root : texture_root;
 }
 
 // A uniquely typed placement uses the map kind's model tag when the chain
@@ -104,16 +60,13 @@ void count_reference(const std::optional<std::string>& name, const ReferenceKind
 ReferenceStatus resolve_reference(
     const std::optional<std::string>& name, const ReferenceKind kind, const AssetProbe& probe) {
     if (!name) return ReferenceStatus::absent;
-    const auto canonical = canonical_reference(*name);
-    if (canonical.empty()) return ReferenceStatus::absent;
+    if (normalized_asset_name(*name).empty()) return ReferenceStatus::absent;
     if (!probe) return ReferenceStatus::unresolved;
-    const std::string root(reference_root(kind));
-    if (has_suffix(canonical) && probe(root + canonical)) return ReferenceStatus::resolved;
-    const std::string stem = root + std::string(reference_stem(canonical, kind));
-    for (const auto suffix : reference_suffixes(kind)) {
-        if (probe(stem + std::string(suffix))) return ReferenceStatus::resolved;
-    }
-    return ReferenceStatus::unresolved;
+    // The loaders' own rule (ANR-01, ANR-02), so the census calls a name missing only when loading it would miss.
+    const auto root = reference_root(kind);
+    const auto path = kind == ReferenceKind::model ? resolve_model_name(root, *name, probe)
+                                                   : resolve_texture_name(root, *name, probe);
+    return path.empty() ? ReferenceStatus::unresolved : ReferenceStatus::resolved;
 }
 
 const ObjectTypeRef* find_object_type(
@@ -185,7 +138,7 @@ MapResolution resolve_map(
         row.field_id = field == EnvironmentReferenceField::primary_sky ? 0x19 : 0x1a;
         row.declaration_byte_offset = offset;
         row.reference_name = name;
-        if (!name || canonical_reference(*name).empty()) {
+        if (!name || normalized_asset_name(*name).empty()) {
             result.environment_references.push_back(std::move(row));
             return;
         }

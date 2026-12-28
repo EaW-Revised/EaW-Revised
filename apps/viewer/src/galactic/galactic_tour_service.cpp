@@ -24,7 +24,6 @@ bool GalacticMode::State::tour_allowed() const {
     if (!interactive || !galaxy || !failure.empty() || completed) return false;
     galactic_view::TourGates gates;
     gates.map_showing = !tactical && !loading;
-    gates.paused = paused;
     gates.prompt_up = galaxy_modal_open() || (planet_search && planet_search->visible());
     return galactic_view::tour_may_play(gates);
 }
@@ -68,7 +67,7 @@ void GalacticMode::State::end_tour() {
 void GalacticMode::State::advance_tour(const double delta) {
     if (!tour) return;
     if (!tour_allowed()) { end_tour(); return; }
-    tour_seconds += std::max(0.0, delta); // a pause or a prompt ended the tour above (GCT-01)
+    tour_seconds += galactic_view::tour_clock_step(delta, paused); // a prompt ended the tour above (GCT-01); a pause holds it
     if (tour_seconds >= tour->duration()) start_tour(); // the next tour; none to start ends this one
     if (tour && tour_seconds >= tour->duration()) end_tour();
 }
@@ -111,6 +110,8 @@ std::string GalacticMode::State::tour_report_json() const {
         << ", \"visiting\": " << (tour ? tour->visiting(tour_seconds) : galactic_view::ObjectId{0})
         << ", \"planets\": " << (tour ? tour->visited().size() : 0U)
         << ", \"letterbox\": " << story_hud.letterbox_progress()
+        << ", \"names_visible\": " << std::count_if(planet_labels.begin(), planet_labels.end(),
+               [](const auto& entry) { return entry.second && entry.second->is_visible_in_tree(); })
         << ", \"hud_visible\": " << (hud && hud->is_visible() ? "true" : "false") << '}';
     return out.str();
 }

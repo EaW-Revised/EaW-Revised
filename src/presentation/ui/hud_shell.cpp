@@ -1,5 +1,7 @@
 #include "eawr/core/from_chars.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
+#include "eawr/presentation/ui/battle_messages.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/core/text.hpp"
 
 #include "eawr/data/ui/text_database.hpp"
@@ -7,6 +9,7 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/presentation/ui/theme.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
 
 #include <algorithm>
@@ -140,15 +143,27 @@ constexpr std::string_view hero_bar_evil_stem = "hero_hb_evil";
 } // namespace
 
 std::optional<ShellBlend> shell_blend(const std::string_view shader) {
-    if (equal_name(shader, "MeshAdditive.fx")) return ShellBlend::additive;
-    if (equal_name(shader, "MeshAlpha.fx") || equal_name(shader, "MeshAlphaGloss.fx")
-        || equal_name(shader, "MeshAlphaScroll.fx")) return ShellBlend::alpha;
-    if (equal_name(shader, "MeshGloss.fx")) return ShellBlend::opaque;
+    if (assets::same_effect(shader, "MeshAdditive.fx")) return ShellBlend::additive;
+    if (assets::same_effect(shader, "MeshAlpha.fx") || assets::same_effect(shader, "MeshAlphaGloss.fx")
+        || assets::same_effect(shader, "MeshAlphaScroll.fx")) return ShellBlend::alpha;
+    if (assets::same_effect(shader, "MeshGloss.fx")) return ShellBlend::opaque;
     return std::nullopt;
 }
 
 std::array<float, 2> shell_uv_scroll(const data::ui::ShellAnchor& anchor) {
-    return equal_name(anchor.shader, "MeshAlphaScroll.fx") ? anchor.uv_scroll_rate : std::array<float, 2>{0.0F, 0.0F};
+    return assets::same_effect(anchor.shader, "MeshAlphaScroll.fx") ? anchor.uv_scroll_rate : std::array<float, 2>{0.0F, 0.0F};
+}
+
+double advance_shell_effect_time(const double seconds, const double delta) noexcept {
+    constexpr double wrap_seconds = static_cast<double>(space::effect_clock_wrap_ticks) * space::effect_clock_seconds_per_tick;
+    return std::fmod(seconds + std::max(0.0, delta), wrap_seconds);
+}
+
+assets::Vec2f scrolled_shell_uv(const assets::Vec2f uv, const std::array<float, 2>& rate, const double seconds) noexcept {
+    const auto moved = [seconds](const float at, const float per_second) {
+        return at + static_cast<float>(std::fmod(seconds * static_cast<double>(per_second), 1.0));
+    };
+    return {moved(uv.x, rate[0]), moved(uv.y, rate[1])};
 }
 
 std::uint32_t alt_variant(const HudFaction faction) noexcept {
@@ -162,7 +177,7 @@ std::uint32_t alt_variant(const HudFaction faction) noexcept {
 
 std::string tactical_tech_text(const std::string_view localized_label, const TacticalTechView& view) {
     // HCB-61: multiplayer space and Consortium campaign hide this label.
-    if ((view.multiplayer && view.space) || (!view.multiplayer && view.faction == HudFaction::underworld)) return {};
+    if ((view.multiplayer && view.space) || (!view.multiplayer && view.consortium)) return {};
     return std::string(localized_label) + " " + std::to_string(view.displayed_level);
 }
 
@@ -214,6 +229,12 @@ std::optional<double> hud_timer_progress(const std::uint64_t frame,
     return static_cast<double>(duration_frames - left) / static_cast<double>(duration_frames);
 }
 
+bool GarrisonReadyCue::service(const std::uint64_t frame, const std::optional<std::uint64_t> due_frame) noexcept {
+    const bool ready = due_ && due_ != due_frame && frame >= *due_;
+    due_ = due_frame;
+    return ready;
+}
+
 std::string_view to_string(const HudFaction faction) noexcept {
     switch (faction) {
     case HudFaction::empire: return "empire";
@@ -243,6 +264,10 @@ std::size_t allegiance_emblem_index(const std::string_view faction, const SideNa
     if (is(sides.corrupt)) return 2;
     if (is(pirates_faction_name)) return 3;
     return 4;
+}
+
+bool hides_technology(const std::string_view faction, const SideNames& sides) noexcept {
+    return equal_name(faction, sides.corrupt.empty() ? std::string_view("Underworld") : std::string_view(sides.corrupt));
 }
 
 std::string tactical_shell_model(const data::ui::CommandBarCatalog& catalog) {
@@ -512,7 +537,7 @@ HudShell hud_shell(const data::ui::ShellAnchors& shell, const data::ui::CommandB
         slot.point_size = component->integer(data::ui::Field::font_point_size).value_or(8);
         if (const auto colour = component->color(data::ui::Field::color)) slot.colour = *colour;
         slot.outline = component->flag(data::ui::Field::text_outline);
-        // #454 AB-08: the card's ability mark offsets and textures.
+        // #454 CBA-08: the card's ability mark offsets and textures.
         const auto offset = [&](const data::ui::Field field) { return component->vec2(field).value_or(data::ui::Vec2{}); };
         slot.marks.icon = offset(data::ui::Field::icon_offset);
         slot.marks.dial = offset(data::ui::Field::build_dial_offset);
@@ -711,6 +736,26 @@ HudReinforcePane reinforce_pane(const data::ui::ShellAnchors& shell, const data:
     return out;
 }
 
+void apply_production_fonts(std::vector<HudQueueSlot>& queue, const data::ui::CommandBarCatalog& catalog,
+                            const BattleMessageLooks& looks) {
+    for (auto& slot : queue) {
+        auto font = command_component_font(catalog.find(slot.button.name), looks);
+        slot.face = std::move(font.face);
+        slot.point_size = font.point_size;
+    }
+}
+
+void apply_production_fonts(HudReinforcePane& pane, const data::ui::CommandBarCatalog& catalog, const BattleMessageLooks& looks) {
+    const auto apply = [&](const std::string_view name, std::string& face, std::int32_t& point_size) {
+        auto font = command_component_font(catalog.find(name), looks);
+        face = std::move(font.face);
+        point_size = font.point_size;
+    };
+    if (!pane.slots.empty()) apply(pane.slots.front().name, pane.slot_face, pane.slot_point_size);
+    for (auto* label : {&pane.population, &pane.close_text})
+        if (*label) apply((*label)->text.name, (*label)->text.face, (*label)->text.point_size);
+}
+
 std::string_view to_string(const HeroSide side) noexcept { return side == HeroSide::good ? "good" : "evil"; }
 
 std::string hero_frame_model(const data::ui::CommandBarCatalog& catalog, const HeroSide side) {
@@ -803,15 +848,16 @@ ShellPlacement hero_frame_placement(const ReferenceSpace& space, const HudHeroFr
     return place_command_bar(space, 0.0, policy);
 }
 
-HeroStripLayout hero_strip_layout(const HudHeroFrame& frame, const ShellPlacement& placement, const std::size_t heroes,
-                                  const HeroStripBounds& bounds, const double fallback_pitch) {
-    HeroStripLayout out;
+void hero_strip_layout(const HudHeroFrame& frame, const ShellPlacement& placement, const std::size_t heroes,
+                       const HeroStripBounds& bounds, const double fallback_pitch, HeroStripLayout& out) {
+    out.centres.clear();
+    out.rows = 0;
     const std::size_t slots = frame.slots.size();
     const auto slot_point = [&](const std::size_t index) {
         const assets::Vec2f origin = frame.slots[index].button.origin;
         return shell_point_to_screen(origin.x, origin.y, placement);
     };
-    if (slots == 0) return out; // The caller supplies at least one slot (a synthetic one when the data has none).
+    if (slots == 0) return; // The caller supplies at least one slot (a synthetic one when the data has none).
     const auto count_rows = [&](const std::size_t shown) {
         std::size_t rows = 0;
         double row_y = 0.0;
@@ -821,10 +867,11 @@ HeroStripLayout hero_strip_layout(const HudHeroFrame& frame, const ShellPlacemen
         }
         return rows;
     };
+    out.centres.reserve(heroes);
     if (heroes <= slots) {
         for (std::size_t hero = 0; hero < heroes; ++hero) out.centres.push_back(slot_point(hero));
         out.rows = count_rows(heroes);
-        return out;
+        return;
     }
     // Heroes past the authored slots fill the rows below the authored ones, in order, left to right (the direction the
     // slots run), in the first row's pitch and the authored row spacing. The authored heroes never move.
@@ -859,7 +906,6 @@ HeroStripLayout hero_strip_layout(const HudHeroFrame& frame, const ShellPlacemen
                                last_y + static_cast<double>(row + 1) * row_pitch});
     }
     out.rows = authored_rows + extra_rows;
-    return out;
 }
 
 data::ui::ReferenceRect button_quad(const HudShellButton& button, const float texel_width,

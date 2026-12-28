@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <unordered_set>
 
 namespace eawr::assets {
@@ -225,6 +224,28 @@ core::Result<void> parse_connections(const Chunk& chunk, const Source& source, M
     if (pos != chunk.children.size()) return core::Result<void>::failure(detail::error(source, diagnostic_codes::unsupported, "unsupported essential connections chunk", chunk.children[pos].header_offset));
     return core::Result<void>::success();
 }
+
+bool has_bone_cycle(std::span<const Bone> bones) {
+    enum class State : std::uint8_t { unseen, visiting, done };
+    std::vector<State> state(bones.size(), State::unseen);
+    const auto parent_of = [bones](std::size_t i) {
+        const auto parent = bones[i].parent;
+        return parent < 0 ? bones.size() : static_cast<std::size_t>(parent);
+    };
+
+    for (std::size_t start = 0; start < bones.size(); ++start) {
+        auto end = start;
+        while (end != bones.size() && state[end] == State::unseen) {
+            state[end] = State::visiting;
+            end = parent_of(end);
+        }
+        if (end != bones.size() && state[end] == State::visiting) return true;
+
+        // Retrace this chain up to the root's parent or a previously completed chain.
+        for (auto i = start; i != end; i = parent_of(i)) state[i] = State::done;
+    }
+    return false;
+}
 } // namespace
 
 Source source_from(const vfs::AssetRecord& record) {
@@ -292,8 +313,9 @@ core::Result<Model> load_model(const std::span<const std::byte> bytes, Source so
         bone.visible=visible!=0; for(auto& v:bone.relative_transform) if(!data.f32(v)) return fail<Model>(model.source,"truncated bone transform",data.absolute(),diagnostic_codes::truncated);
         if(bone.parent>=static_cast<std::int32_t>(bone_count)||bone.parent < -1) return fail<Model>(model.source,"invalid bone parent",group.children[1].header_offset,diagnostic_codes::index);
     }
-    std::vector<std::uint8_t> state(bone_count); std::function<bool(std::size_t)> visit=[&](std::size_t i){ if(state[i]==1)return false;if(state[i]==2)return true;state[i]=1;const auto p=model.bones[i].parent;if(p>=0&&!visit(static_cast<std::size_t>(p)))return false;state[i]=2;return true;};
-    for(std::size_t i=0;i<bone_count;++i) if(!visit(i)) return fail<Model>(model.source,"bone hierarchy contains a cycle",skeleton.header_offset,diagnostic_codes::hierarchy_cycle);
+    if (has_bone_cycle(model.bones)) {
+        return fail<Model>(model.source, "bone hierarchy contains a cycle", skeleton.header_offset, diagnostic_codes::hierarchy_cycle);
+    }
     std::vector<ObjectRef> objects;for(std::size_t i=1;i<object_end;++i){const auto& node=roots.value()[i];if(node.type==0x400){auto mesh=read_mesh(node,model.source,bone_count);if(!mesh)return core::Result<Model>::failure(mesh.error());objects.push_back({true,model.meshes.size()});model.meshes.push_back(std::move(mesh.value()));}else if(node.type==0x1300){auto light=read_light(node,model.source);if(!light)return core::Result<Model>::failure(light.error());objects.push_back({false,model.lights.size()});model.lights.push_back(std::move(light.value()));}}
     if(connections_index!=0){auto connections=parse_connections(roots.value()[connections_index],model.source,model,objects);if(!connections)return core::Result<Model>::failure(connections.error());}
     return core::Result<Model>::success(std::move(model));

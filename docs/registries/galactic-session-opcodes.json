@@ -125,6 +125,10 @@
     {
       "opcode": 70,
       "constant": "seat_kick"
+    },
+    {
+      "opcode": 71,
+      "constant": "story_movie_done"
     }
   ],
   "reserved": {

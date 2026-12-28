@@ -44,6 +44,8 @@ namespace {
 ViewerHost::ViewerHost() { describe_viewer_degradation_session(); }
 ViewerHost::~ViewerHost() {
     shutdown_mounted_mods();
+    shutdown_viewer_load_notes(mounted_mods_quit_wait);
+    shutdown_trace::mark("load notes: writer stopped");
     core::perf_diag::FeedWriter::stop_process(); // #8058 P6: joins the writer thread, if telemetry was on
     // The session's degradation summary and its one log line; the host teardown is the viewer's single end point.
     publish_viewer_degradation_summary();

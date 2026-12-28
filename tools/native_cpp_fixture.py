@@ -6,6 +6,7 @@ Do not let a PATH clang++ independently discover a newer Visual Studio STL.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
 import os
@@ -13,11 +14,14 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
+import time
 
 
 VCVARS_TIMEOUT = 120
 COMPILE_TIMEOUT = 60
+REMOVE_DELAYS = (0.2, 0.5, 1.0, 2.0)  # seconds between tries to delete a fixture folder
 _vcvars_environments: dict[tuple, dict[str, str]] = {}
 _vcvars_lock = threading.Lock()
 
@@ -98,6 +102,24 @@ def select_toolchain() -> Toolchain | None:
                                "unset EAWR_CLANGXX or select this instance's x64 cl.exe/clang-cl.exe")
         compiler = candidate
     return Toolchain(str(compiler), environment, True, version)
+
+
+@contextlib.contextmanager
+def fixture_directory(prefix: str):
+    """A temporary folder for a compiled fixture. Windows can keep a program locked for a moment after it has exited
+    (a late handle or a virus scan, #8859): deleting is tried again briefly, and what then stays never fails the test."""
+    directory = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield directory
+    finally:
+        for delay in REMOVE_DELAYS:
+            try:
+                shutil.rmtree(directory)
+                break
+            except OSError:
+                time.sleep(delay)
+        else:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def compile_fixture(toolchain: Toolchain, source: Path, executable: Path, include_dirs: tuple = ()) -> None:

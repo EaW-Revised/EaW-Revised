@@ -786,6 +786,148 @@ void test_slow_squadron_still_catches_up() {
         "FM-12: a slow squadron's follower still extrapolates: " + std::to_string(speed));
 }
 
+// A craft whose turn, roll, pitch and thrust reach any wanted facing and speed in one frame, so a
+// single step shows the aim and the speed a rule asks for.
+[[nodiscard]] tactical::CraftProfile nimble_craft() {
+    tactical::CraftProfile craft = x_wing();
+    craft.rate_of_turn = units(180);
+    craft.roll_rate = units(180);
+    craft.lift = units(180);
+    craft.thrust = units(50);
+    return craft;
+}
+
+[[nodiscard]] tactical::CraftState step_state(const tactical::CraftFrame& frame, const std::string& label) {
+    const auto stepped = tactical::step_craft(frame);
+    expect(static_cast<bool>(stepped), label + ": the craft steps");
+    return stepped ? stepped.value().state : tactical::CraftState{};
+}
+
+[[nodiscard]] bool near(const Fixed value, const double wanted) { return std::abs(real(value) - wanted) < 1.0e-3; }
+
+// FM-20 (WSQ-06): within 90 units of the point every craft wants half its own distance over the leader's,
+// the leader aims 60 units out turned by ten over its distance, and a follower aims at the leader plus 40
+// frames of its velocity plus three quarters of its turned slot. From 90 units on it flies at Min_Speed.
+void test_idle_circle() {
+    const tactical::CraftProfile profile = nimble_craft();
+    tactical::CraftView leader{1, at(40, 0), {}, &profile};
+    leader.state.velocity = at(1, 0);
+    tactical::CraftFrame frame;
+    frame.self = &leader;
+    frame.leader = &leader;
+    const auto circling = step_state(frame, "FM-20");
+    const double bearing = std::atan2(60.0 * std::sin(0.25), 60.0 * std::cos(0.25) - 40.0) * degrees_per_radian;
+    expect(near(circling.yaw, bearing), "FM-20: 40 units out the leader aims 60 units out, a quarter radian on, got "
+        + std::to_string(real(circling.yaw)));
+    expect(near(circling.velocity.x, 0.5 * std::cos(bearing / degrees_per_radian)), "FM-20: the circling leader wants half a unit a frame");
+
+    leader.position = at(89, 0);
+    const auto inside = step_state(frame, "FM-20 inside");
+    expect(near(Fixed::from_raw(std::abs(inside.velocity.x.raw())), 0.5 * std::abs(std::cos(real(inside.yaw) / degrees_per_radian))),
+        "FM-20: at 89 units the leader circles");
+    leader.position = at(90, 0);
+    const auto outside = step_state(frame, "FM-20 outside");
+    expect(near(Fixed::from_raw(std::abs(outside.yaw.raw())), 180.0) && near(outside.velocity.x, -real(profile.min_speed)),
+        "FM-20: at 90 units it flies back to the point at Min_Speed");
+
+    leader.position = at(80, 0);
+    leader.state.yaw = units(90);
+    leader.state.velocity = at(0, 1);
+    tactical::CraftView follower{2, at(0, 20), {}, &profile};
+    follower.state.velocity = at(1, 0);
+    frame.self = &follower;
+    frame.leader_offset = at(20, 0);
+    frame.own_offset = at(0, 8);
+    const auto trailing = step_state(frame, "FM-20 follower");
+    // The slot (-20, 8) turned to face north is (-8, -20): the aim is (80, 0) + (0, 40) + (-6, -15).
+    const double trail = std::atan2(5.0, 74.0) * degrees_per_radian;
+    expect(near(trailing.yaw, trail), "FM-20: a follower aims at the leader's trail point, got " + std::to_string(real(trailing.yaw)));
+    expect(near(trailing.velocity.x, 0.125 * std::cos(trail / degrees_per_radian)),
+        "FM-20: at a quarter of the leader's distance it wants an eighth of a unit a frame");
+    leader.position = {tenths(5), Fixed{}, Fixed{}};
+    const auto beside = step_state(frame, "FM-20 close leader");
+    expect(near(beside.velocity.x, 10.0 * std::cos(real(beside.yaw) / degrees_per_radian)),
+        "FM-20: the leader's distance counts as one unit at least, and the speed has no cap");
+}
+
+// FM-12 (WSQ-18a): a follower ahead of its slot by more than the tolerance slows toward half the wanted
+// speed, by its lead over the distance that speeding up from there takes, at most the whole way.
+void test_follower_ahead_slows() {
+    tactical::CraftProfile profile = x_wing();
+    profile.thrust = units(2);
+    const auto speed = [&](const Fixed ahead, const std::int64_t own) {
+        tactical::CraftView leader{1, at(0, 0), {}, &profile};
+        leader.state.velocity = at(3, 0);
+        tactical::CraftView follower{2, {ahead, Fixed{}, Fixed{}}, {}, &profile};
+        follower.state.velocity = at(own, 0);
+        tactical::CraftFrame frame;
+        frame.self = &follower;
+        frame.leader = &leader;
+        frame.formation_tolerance = units(1);
+        frame.moving = true;
+        frame.hold = at(3000, 0);
+        frame.lane = tactical::LaneFlight{at(1, 0), Fixed{}, units(4)};
+        return step_state(frame, "FM-12").velocity.x;
+    };
+    expect(near(speed(units(1), 4), 4.0), "FM-12: a follower ahead by the tolerance keeps the wanted speed");
+    // (4 x 4 - 2 x 2) / (2 x 2) = 3 units: a lead of 1.5 is half the way from the leader's 3 to 2.
+    expect(near(speed(tenths(15), 4), 2.5), "FM-12: halfway through the lead it is halfway to the slow speed");
+    expect(near(speed(units(20), 4), 2.0), "FM-12: a far lead slows it to half the wanted speed and no further");
+    // Already slower than that, its own speed counts: (4 x 4 - 1 x 1) / (2 x 2) = 3.75 units.
+    expect(near(speed(Fixed::from_raw(one * 15 / 8), 1), 2.5), "FM-12: a follower below the slow speed measures from its own");
+}
+
+// FM-11 (WSQ-17): when the look-ahead across is shorter than |pitch| / lift x speed, a craft takes only
+// that share of the way to its height; otherwise it aims at the height itself.
+void test_height_easing() {
+    tactical::CraftProfile profile = x_wing();
+    profile.rate_of_turn = units(36);
+    const auto pitch = [&](const Fixed from, const std::int64_t below) {
+        tactical::CraftView craft{1, at(0, 0), {}, &profile};
+        craft.state.velocity = at(4, 0);
+        craft.state.pitch = from;
+        tactical::CraftFrame frame;
+        frame.self = &craft;
+        frame.leader = &craft;
+        frame.moving = true;
+        frame.hold = at(3000, 0, -below);
+        frame.lane = tactical::LaneFlight{at(1, 0), Fixed{}, units(4)};
+        return real(step_state(frame, "FM-11").pitch);
+    };
+    // The look-ahead is 360 / 36 x 4 / (2 pi) = 6.37 units.
+    const double across = 40.0 / (2.0 * std::numbers::pi);
+    // Pitched 24 with a lift of 4.8 the easing distance is 20: 10 down is flown as 10 in 20.
+    expect(std::abs(pitch(units(24), 10) - std::atan2(10.0, 20.0) * degrees_per_radian) < 1.0e-3,
+        "FM-11: a steep craft takes the look-ahead's share of the height");
+    // Pitched 7.2 it is 6, inside the look-ahead: the full height is the aim.
+    expect(std::abs(pitch(tenths(72), 1) - std::atan2(1.0, across) * degrees_per_radian) < 1.0e-3,
+        "FM-11: a shallow craft aims at the full height");
+}
+
+// FM-06 (WSQ-24): the flip at the vertical. The remake turns the craft over at exactly 90 degrees of pitch;
+// whether FoC's comparison includes 90 itself is unverified, so this pins the remake's side of it.
+void test_flip_boundary() {
+    const tactical::CraftProfile profile = x_wing();
+    const auto after = [&](const Fixed pitch) {
+        tactical::CraftView craft{1, at(0, 0), {}, &profile};
+        craft.state.velocity = at(1, 0);
+        craft.state.pitch = pitch;
+        tactical::CraftFrame frame;
+        frame.self = &craft;
+        frame.leader = &craft;
+        frame.teamless = true; // levels off by one lift step and never yaws
+        return step_state(frame, "FM-06");
+    };
+    for (const std::int64_t side : {1, -1}) {
+        const auto over = after(units(90 * side));
+        expect(std::abs(real(over.yaw)) == 180.0 && near(over.pitch, 80.4 * static_cast<double>(side)),
+            "FM-06: at 90 degrees of pitch the craft turns about, one lift step past the vertical");
+        const auto under = after(Fixed::from_raw((90 * one - 1) * side));
+        expect(under.yaw == Fixed{} && near(under.pitch, 85.2 * static_cast<double>(side)),
+            "FM-06: just under 90 degrees it does not");
+    }
+}
+
 // #615: a failed calculation names the craft, the rule step and the raw operands.
 void test_failure_names_the_site() {
     const tactical::CraftProfile profile = x_wing();
@@ -820,6 +962,10 @@ int main() {
     test_crawling_squadron_catch_up(100);
     test_crawling_squadron_catch_up(100000);
     test_slow_squadron_still_catches_up();
+    test_idle_circle();
+    test_follower_ahead_slows();
+    test_height_easing();
+    test_flip_boundary();
     test_failure_names_the_site();
     if (failures != 0) {
         std::cerr << failures << " flight check(s) failed\n";

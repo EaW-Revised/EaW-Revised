@@ -238,7 +238,8 @@ core::Result<void> Adapter::press_binding(
         grab_travel_y_ = 0.0F;
         push_x_ = 0.0F;
         push_y_ = 0.0F;
-        if (pointer_hold_supported && physical.device == Device::mouse_button && event.has_position) {
+        if (hold_supported_ && physical.device == Device::mouse_button && event.has_position
+            && drag_holds_pointer(mouse_.absolute_scrolling, both_rotating_ || (event.modifiers & modifier::ctrl) != 0U)) {
             hold_.begin(event.position_x, event.position_y);
         }
     }
@@ -418,6 +419,16 @@ core::Result<void> Adapter::handle(const RawEvent& event) {
         if (rotating) {
             grab_travel_x_ += relative_x;
             grab_travel_y_ += relative_y;
+            const bool by_button = std::any_of(pressed_.begin(), pressed_.end(), [this](const auto& entry) {
+                return entry.first.device == Device::mouse_button && table_->bindings[entry.second].action == Action::rotate_grab;
+            });
+            if (by_button && event.has_position) {
+                // This event's motion is already taken: a hold that begins here measures from the next one.
+                const auto step = drag_hold_update(mouse_.absolute_scrolling,
+                    both_rotating_ || (event.modifiers & modifier::ctrl) != 0U, hold_.active(), hold_supported_);
+                if (step == DragHold::begin) hold_.begin(event.position_x, event.position_y);
+                else if (step == DragHold::end) hold_.end();
+            }
         }
         bool routed = false;
         const auto route_axis = [&](const std::uint32_t axis, const float relative) {

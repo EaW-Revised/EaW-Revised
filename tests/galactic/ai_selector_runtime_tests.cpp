@@ -16,8 +16,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 // Test-only allocation probe, armed solely around immutable publication hits.
 namespace build_alloc_probe {
@@ -354,6 +356,7 @@ std::shared_ptr<ai::GalacticSelectionContent> indexed_selection_content() {
     original->starting_spawned_units[1] = {{"Alpha", 2}, {"BETA", 1}, {"ALPHA", 9}};
     auto& carrier = content->types.at(100); carrier.original = std::move(original);
     carrier.space_escorts = {"BETA", "Alpha"}; carrier.named_hero = carrier.value.hero = true;
+    carrier.lua_script = "CARRIER_AI"; carrier.type_script = true;
     carrier.value.tech = 2; carrier.value.cost = ai::real(100); carrier.value.build_seconds = ai::real(1);
     return content;
 }
@@ -483,6 +486,17 @@ std::string indexed_selection_contract(const eawr::sim::PartitionExecutor& execu
     refuse_freestore = false; refuse_hero = true;
     const auto hero_failure = copied(1, 10, goal, plan);
     expect(!hero_failure && hero_failure.error().code == "TEST-HERO-LIVE", "new hero refusal remains live");
+    {
+        // WGA-489: allow attachment and keep the refusing provider live. Only a scripted unit can reach it.
+        auto unscripted = indexed_selection_content();
+        auto& candidate = unscripted->types.at(100);
+        candidate.type_script = false; // Lua_Script alone, as General_Covell authors it
+        const auto reads = hero_reads;
+        auto ordinary = ai::stock_selection_provider(unscripted, plans, world, owner.engine, [&] { return published; }, heroes, freestore);
+        const auto result = must(ordinary(1, 10, goal, plan));
+        expect(candidate.named_hero && candidate.value.hero && !result->types.at(100).hero && hero_reads == reads,
+            "WGA-489 a named hero whose type has no script of its own skips attach-only scoring even when attachment is allowed");
+    }
     refuse_hero = false;
     provider = {}; copied = {}; rebound = {};
     expect(lifetime.expired(), "the weak cache releases content with the last provider binding");
@@ -584,6 +598,30 @@ void stage_site_order_contracts() {
     const auto selected = must(provider(1, 10, data().goals.at("GOAL"), plan));
     expect(selected->missing_facts.empty(), "the stage fixture supplies every selection fact");
     expect(selected->force_stages == std::vector<gc::PlanetId>{20}, "staging takes the first listed site");
+}
+// PL-25: a magic plan that names no unit (a cash drop) needs no unit admission facts, so its selection input is complete for a
+// goal without a target. A magic plan that requests units still refuses until those facts are supplied.
+void magic_plan_without_units_contracts() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto session = must(gc::GalacticSession::create(setup()));
+    Owner owner(session, executor);
+    ai::GalacticPerceptionSetup perception;
+    perception.players = {{1, 1, "Empire", "Normal", false, true, false, 10}};
+    perception.planets = {{10, "ALPHA", 1000, {}, {}, {}, {}, {}}};
+    perception.types = owner.host->setup.content.types;
+    auto world = std::make_shared<ai::GalacticWorld>(perception);
+    ai::GalacticConnectivity connectivity; connectivity.goal_reach.push_back({1, 10, "ANY", {10}});
+    auto published = session.snapshot();
+    must(world->bind(published, connectivity, executor, 0, session.next_entity_id()));
+    auto plan = definition(); plan.ignore_target = true; plan.magic = true; plan.allow_free_store = false;
+    auto plans = std::make_shared<ai::galactic_goals::MaterializedPlanCatalog>();
+    plans->constraints[plan.name].forces.resize(plan.taskforces.size());
+    auto provider = ai::stock_selection_provider(indexed_selection_content(), plans, world, owner.engine, [&] { return published; });
+    const auto units = must(provider(1, 0, data().goals.at("GOAL"), plan));
+    expect(!units->complete && !units->missing_facts.empty(), "a magic plan that requests units still names its missing admission facts");
+    for (auto& force : plan.taskforces) { force.teams.clear(); force.required = true; }
+    const auto cash = must(provider(1, 0, data().goals.at("GOAL"), plan));
+    expect(cash->complete && cash->reachable && cash->missing_facts.empty(), "PL-25 a magic plan without units has a complete selection input");
 }
 void staging_contracts() {
     ai::PlanDef plan; plan.taskforces.resize(3);
@@ -900,6 +938,7 @@ int main() {
         }
         staging_contracts();
         stage_site_order_contracts();
+        magic_plan_without_units_contracts();
         staged_paid_build_leaves_freestore();
         goal_reach_index_contracts();
         shared_planet_list_contracts();
@@ -1143,6 +1182,35 @@ int main() {
                     expect(!ai::EngineContractAccess::selected_reservation(*allowed.engine),
                         "HA-03 allowed hero attachment still enforces the qualified hero admission gates");
                 }
+                for (const bool running : {false, true}) {
+                    // WGA-489: the hero's type has no script. Its live object is refused only while its own script runs.
+                    auto configured = setup(); configured.fleets = {{30, 1, 10, {{31, 100}}}};
+                    auto live_session = must(gc::GalacticSession::create(configured)); Owner live(live_session, executor, true);
+                    ai::EngineContractAccess::staging_fixture(*live.engine);
+                    live.facts->freestore.push_back({31, {}, false, 100, false, running});
+                    live.facts->attachment_allowed = {{true, false}};
+                    must(live.engine->allocate_galactic_goal(1, 0, live.engine->target_of_object(10)->id));
+                    expect(ai::EngineContractAccess::selected_reservation(*live.engine) != running,
+                        "WGA-489 a live hero is refused only while its own object script runs");
+                }
+                {
+                    // WGA-489: a company's first child is its hero; a plain unit is its own.
+                    ai::GalacticSelectionContent heroes;
+                    const auto add = [&](gc::TypeId id, bool hero, bool company, std::string script) {
+                        ai::GalacticSelectionContentType type; type.value.hero = hero; type.company = company;
+                        type.lua_script = std::move(script); heroes.types.emplace(id, std::move(type));
+                    };
+                    add(1, true, true, ""); add(2, true, false, "HERO_AI"); add(3, false, false, "GUARD_AI"); add(4, true, true, "");
+                    const auto census = [](eawr::sim::EntityId id, gc::TypeId type, eawr::sim::EntityId container) {
+                        gc::CensusObject row; row.id = id; row.original_type = row.current_type = type; row.container = container; return row;
+                    };
+                    const std::vector<gc::CensusObject> actors{census(10, 1, 0), census(11, 2, 10), census(12, 3, 10), census(20, 4, 0),
+                        census(21, 3, 20), census(22, 2, 20), census(30, 2, 0), census(40, 1, 0), census(41, 2, 40)};
+                    const std::vector<gc::MovementContents> held{{10, {{11, 2}, {12, 3}}}, {20, {{21, 3}, {22, 2}}}, {40, {{41, 2}}}};
+                    const auto holders = ai::hero_script_holders(heroes, actors, held, [](eawr::sim::EntityId id) { return id != 41; });
+                    expect(holders == std::vector<eawr::sim::EntityId>{10, 11, 22, 30},
+                        "WGA-489 only a first child that is a scripted hero answers for its container, and an ended script does not");
+                }
                 {
                     auto configured = setup(); configured.fleets = {{30, 1, 10, {{31, 101}}}};
                     configured.fleet_control->types.push_back({101, false, true, false});
@@ -1160,11 +1228,16 @@ int main() {
                         && ai::EngineContractAccess::player(*extra.engine).proposed.front().potential->units == std::vector<gc::TypeId>{100},
                         "HA-01 denied extra hero does not join a team that never names it");
                 }
-                expect(foc::ai::galactic_hero_stage_applies(true, false, false, true)
-                    && !foc::ai::galactic_hero_stage_applies(true, false, false, false)
-                    && foc::ai::galactic_hero_stage_applies(true, true, false, false) && foc::ai::galactic_hero_stage_applies(true, false, true, false)
-                    && !foc::ai::galactic_hero_stage_applies(false, false, false, true),
-                    "WGA-489 a generic unscripted hero is an ordinary unit; named heroes, scripted heroes and special weapons keep their stage");
+                ai::GalacticSelectionContentType candidate;
+                candidate.lua_script = "UNIT_AI";
+                expect(!ai::galactic_hero_stage_applies(candidate), "an ordinary unit script does not identify a hero");
+                candidate.value.hero = candidate.named_hero = true;
+                expect(!ai::galactic_hero_stage_applies(candidate), "WGA-489 an object script name alone gives a hero's type no script");
+                candidate.type_script = true;
+                expect(ai::galactic_hero_stage_applies(candidate), "WGA-489 a hero type with its own script uses the hero stage");
+                candidate.type_script = false;
+                candidate.special_weapon = true;
+                expect(ai::galactic_hero_stage_applies(candidate), "special weapons retain their separate admission rule");
             }
             for (const auto two_teams : {false, true}) {
                 auto base_session = must(gc::GalacticSession::create(setup())); Owner base(base_session, executor);
@@ -1203,6 +1276,28 @@ int main() {
                 }
             }
             {
+                // WGA-510: two teams name types with one carrier. The carrier keeps the team that proposed it first, so the second team
+                // cannot be filled by it, and the selection draws no team choice for it.
+                const auto run = [&](const std::optional<std::int32_t> second_minimum) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner carrier(session, executor);
+                    ai::EngineContractAccess::carrier_fixture(*carrier.engine);
+                    if (second_minimum) ai::EngineContractAccess::second_carried_team(*carrier.engine, *second_minimum);
+                    carrier.facts->types.emplace(102, carrier.facts->types.at(100));
+                    auto producer = carrier.facts->producers.front(); producer.type = 102;
+                    carrier.facts->producers = {producer};
+                    carrier.facts->proposal_carriers = {{100, {102}}, {101, {102}}};
+                    must(carrier.engine->allocate_galactic_goal(1, 0, carrier.engine->target_of_object(10)->id));
+                    const bool selected = ai::EngineContractAccess::selected_reservation(*carrier.engine);
+                    const auto teams = selected ? ai::EngineContractAccess::player(*carrier.engine).proposed.front().potential->team_of_unit
+                        : std::vector<std::size_t>{};
+                    return std::tuple{selected, teams, ai::EngineContractAccess::stream_state(*carrier.engine)};
+                };
+                const auto alone = run({});
+                expect(std::get<0>(alone) && std::get<1>(alone) == std::vector<std::size_t>{0}, "the one-team carrier plan selects its carrier");
+                expect(run(0) == alone, "WGA-510 a later team naming the same carrier adds no binding and no random team choice");
+                expect(!std::get<0>(run(1)), "WGA-510 a later team that needs a unit is not filled by a carrier bound to an earlier team");
+            }
+            {
                 // WGA-510: the highest non-empty tech level at or below the player's answers alone; bases, structures and
                 // cinematic-only types never carry.
                 foc::ai::GalacticSelectionContent content;
@@ -1216,6 +1311,29 @@ int main() {
                 expect(ids(3) == std::vector<gc::TypeId>{3} && ids(5) == std::vector<gc::TypeId>{3} && ids(99) == std::vector<gc::TypeId>{3},
                     "WGA-510 the highest non-empty level at or below min(tech, 5) answers alone, without bases or cinematic types");
                 expect(foc::ai::galactic_carrier_types(content, 8, 5).empty(), "WGA-510 a type no list names has no carrier");
+                // A level whose carriers are all left out is still the level that answers: the lower lists stay shadowed.
+                content.carriers[7][4] = {4, 5, 6};
+                expect(ids(3) == std::vector<gc::TypeId>{3} && ids(4).empty() && ids(5).empty(),
+                    "WGA-510 a level with only bases, structures and cinematic types answers with no carrier, not with a lower level");
+            }
+            {
+                // WGA-510: the lists come from every registered type that is no squadron craft, in registered order, each once; a
+                // spawn of an unknown name is left out.
+                foc::ai::GalacticSelectionContent content; content.registered_types = {12, 11, 13};
+                for (const auto id : content.registered_types) {
+                    eawr::units::GalacticType original;
+                    original.starting_spawned_units[1] = {{"Fighter_Squadron", 1}, {"fighter_squadron", 2}, {"Missing_Type", 1}};
+                    if (id == 11) original.starting_spawned_units[3] = {{"Bomber_Squadron", 1}};
+                    content.types[id].original = std::make_shared<const eawr::units::GalacticType>(std::move(original));
+                }
+                content.types.at(13).craft = true;
+                const std::map<std::string, gc::TypeId, std::less<>> identities{{"BOMBER_SQUADRON", 22}, {"FIGHTER_SQUADRON", 21}};
+                const auto lists = foc::ai::galactic_carrier_lists(content, identities);
+                expect(lists.size() == 2 && lists.contains(21) && lists.contains(22), "WGA-510 only bound spawned types get a carrier list");
+                expect(lists.at(21)[1] == std::vector<gc::TypeId>{12, 11},
+                    "WGA-510 a carrier list keeps registered order, names a repeated carrier once and leaves squadron craft out");
+                expect(lists.at(22)[3] == std::vector<gc::TypeId>{11} && lists.at(22)[1].empty() && lists.at(21)[3].empty(),
+                    "WGA-510 each tech level keeps its own list");
             }
             for (const auto cost : {75, 125}) {
                 auto session = must(gc::GalacticSession::create(setup())); Owner budget(session, executor);

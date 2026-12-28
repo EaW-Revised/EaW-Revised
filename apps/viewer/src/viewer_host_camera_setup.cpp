@@ -225,6 +225,10 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
         front_end_->input(event);
         return;
     }
+    if (galactic_mode_ && galactic_mode_->story_movie_playing()) { // WST-73: before the chat, the console and the HUD
+        galactic_mode_->input(event);
+        return;
+    }
     // DC-2: an open console takes its keys in its own _input (it is the last child, so it runs first); this is only the
     // press that opens it. Closed, a key event costs one compare against the cached console key.
     if (console_toggle_pressed(event)) return;
@@ -247,6 +251,10 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
             return;
         }
     }
+    if (galactic_mode_ && galactic_mode_->story_lock_drops(event)) { // HCB-69: before the HUD and the map see it
+        get_viewport()->set_input_as_handled();
+        return;
+    }
     if (front_end_ && !map_mode_) front_end_->input(event);
     if (map_mode_) map_mode_->observe_pointer(event, input_focus(*get_viewport()));
     if (galactic_mode_) galactic_mode_->observe_pointer(event);
@@ -254,7 +262,10 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
     const auto input = input_class(event, button);
     // #9910: a reinforcement unit held out of the pool keeps the GUI's mouse focus (the left button is down), so the
     // middle-button camera gesture would never reach the world: the press is taken here, the same way a release is.
-    const bool gui_drag_held = map_mode_ && !input_focus(*get_viewport()).modal_open && map_mode_->pool_drag_held();
+    // Only that press asks, so pointer motion does not walk the focus for it.
+    const bool gui_drag_held = input == presentation::ui::InputClass::button_press
+        && button == presentation::ui::middle_mouse_button
+        && map_mode_ && map_mode_->pool_drag_held() && !input_focus(*get_viewport()).modal_open;
     if (!input || !presentation::ui::world_takes_before_gui(*input, button, world_capture_, gui_drag_held)) return;
     if (*input == presentation::ui::InputClass::button_press) world_capture_.pressed(button);
     if (*input == presentation::ui::InputClass::button_release) world_capture_.released(button);
@@ -375,6 +386,7 @@ void ViewerHost::_notification(const int what) {
         // not send a window close request.
         // The attract's battle (its session and its nodes) goes before the host's children do.
         attract_runner_.reset();
+        if (skirmish_setup_) skirmish_setup_->stop_preparing_shaders();
         map_mode_.reset();
         if (galactic_mode_) galactic_mode_->close();
         galactic_mode_.reset();

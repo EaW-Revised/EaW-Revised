@@ -60,7 +60,8 @@ struct Host final : ConsoleHost {
     bool game_active() const override { return in_game; }
     CheatStatus cheats() const override { return status; }
     bool multiplayer() const override { return mp; }
-    bool host_cheats() const override { return cheat_host; }
+    mutable int cheat_questions{};
+    bool host_cheats() const override { ++cheat_questions; return cheat_host; }
     void log(const std::string_view line) override { logged.emplace_back(line); }
 };
 
@@ -160,6 +161,16 @@ void test_multiplayer_gate() {
     host.cheat_host = true;
     session.execute("help", host);
     check(has(session, "TEXT_EAWR_CONSOLE_HELP_HEADER"), "multiplayer with host cheats: commands run");
+    // #9058: the host answers the cheat question from the battle's full facts, so one pass over the commands asks it once.
+    host.cheat_questions = 0;
+    static_cast<void>(session.completion("", host));
+    check(host.cheat_questions == 1, "an empty line's completion asks for the cheat permission once");
+    host.cheat_questions = 0;
+    static_cast<void>(session.completion("h", host));
+    check(host.cheat_questions == 1, "a typed word's completion asks for the cheat permission once");
+    host.cheat_questions = 0;
+    session.execute("help", host);
+    check(host.cheat_questions == 1, "a help line asks for the cheat permission once");
 }
 
 void test_welcome_and_history_navigation() {
@@ -323,6 +334,17 @@ void test_text_keys_exist() {
     for (const auto& key : host.asked) check(lookup.contains(key), (std::string("built-in English text exists: ") + key).c_str());
 }
 
+// A refused player reads where the switch is: the button and the row the host's room shows, and that a loaded game cannot change it.
+void test_multiplayer_refusal_names_the_switch() {
+    eawr::data::ui::TextDatabase empty;
+    eawr::data::ui::TextLookup lookup(empty);
+    const auto refusal = eawr::data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_ERROR_MULTIPLAYER"));
+    const auto row = eawr::data::ui::to_utf8(lookup.text("TEXT_EAWR_ALLOW_CHEATS"));
+    check(refusal.find("unless the host allows cheats") != std::string::npos, "the refusal gives the reason");
+    check(refusal.find("Advanced") != std::string::npos && refusal.find(row) != std::string::npos, "the refusal names the button and the switch");
+    check(refusal.find("loaded game") != std::string::npos, "the refusal says a loaded game keeps its setting");
+}
+
 } // namespace
 
 int main() {
@@ -350,5 +372,6 @@ int main() {
     test_router();
     test_escape_gate();
     test_text_keys_exist();
+    test_multiplayer_refusal_names_the_switch();
     return 0;
 }

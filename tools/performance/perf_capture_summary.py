@@ -10,7 +10,8 @@ Several feed segments may be given; they are read in the order named.
 Prints, per simulation source (tactical, galactic): tick percentiles and delivered tick rate, the frame percentiles (when
 the file has frames), the hitch list with the spacing to the previous hitch (ticks and wall seconds) and the phase that
 carries the excess, the repeating-pattern readout (spacing, tick-locked or wall-locked fold, dominant phase, marker
-match) and the verdict of the core rules (tick-speed against frame-time). The per-phase table of a GC trace is kept.
+match) and the verdict of the core rules (tick-speed against frame-time). The per-phase table of a GC trace is kept, with
+its phases by thread role and the AI's world copy by table when the trace has them.
 The pattern and verdict are computed here from the records with the same rules the game's analyzer uses
 (include/eawr/core/perf_diag/pattern.hpp and verdict.hpp); the feed's own recorded lines are printed beside them.
 
@@ -80,6 +81,8 @@ class Capture:
     mem: list = field(default_factory=list)  # `mem` records
     dropped: dict = field(default_factory=dict)  # src -> last total
     gc_phase_table: list = field(default_factory=list)  # (name, per-tick inclusive list, exclusive sum, calls)
+    gc_roles: dict = field(default_factory=dict)  # (phase, thread role) -> per-tick [calls, inclusive ms]
+    gc_copies: dict = field(default_factory=dict)  # (table, thread role) -> per-tick [calls, rows, shallow bytes, ms]
     notes: list = field(default_factory=list)
 
     def source(self, ident) -> Source:
@@ -221,6 +224,11 @@ def load_gc_trace(rows: list, skip_ticks: int) -> Capture:
                 calls[key] = calls.get(key, 0) + count
                 if group == "phases":
                     phases[name] = excl  # exclusive: an enclosing scope always wins by inclusive time
+        # Both blocks are {name: {thread role: [...]}} and are left out of a row that has nothing to list.
+        for block, target in (("by_role", capture.gc_roles), ("copy", capture.gc_copies)):
+            for name, roles in row.get(block, {}).items():
+                for role, values in roles.items():
+                    target.setdefault((name, role), []).append(values)
         source.ticks.append(Tick(row["tick"], int(row["t_ms"] * 1000), row["total_ms"], phases=phases,
                                  iv=33.3))
         source.ticks[-1].phases["command-source"] = row.get("source_ms", 0.0)
@@ -659,6 +667,41 @@ def fight_lines(capture: Capture, markdown: bool) -> list:
     return out
 
 
+def _grouped_by_name(cells: dict, ms_column: int) -> list:
+    """((name, role), per-tick values) rows: the name with the most ms over all its roles first, its roles together."""
+    sums: dict = {}
+    for (name, _), values in cells.items():
+        sums[name] = sums.get(name, 0.0) + sum(v[ms_column] for v in values)
+    return sorted(cells.items(), key=lambda cell: (-sums[cell[0][0]], cell[0]))
+
+
+def gc_role_lines(capture: Capture, markdown: bool) -> list:
+    """The phases that ran off the game thread, split by thread role (game, game_pool, lane, lane_pool). The trace lists a phase
+    only for a tick in which it left the game thread, so the game rows here are not the phase's whole game-thread time."""
+    if not capture.gc_roles:
+        return []
+    rows = []
+    for (name, role), values in _grouped_by_name(capture.gc_roles, 1):
+        ms = [v[1] for v in values]
+        rows.append([name, role, str(len(values)), str(sum(v[0] for v in values)), f"{percentile(ms, .95):.3f}", f"{sum(ms):.1f}"])
+    return ["", "phases by thread role (ticks in which the phase ran off the game thread):",
+            *_table(["phase", "role", "ticks seen", "calls", "p95 ms", "sum ms"], rows, markdown)]
+
+
+def gc_copy_lines(capture: Capture, markdown: bool) -> list:
+    """The AI's world copy, by table and thread role."""
+    if not capture.gc_copies:
+        return []
+    rows = []
+    for (name, role), values in _grouped_by_name(capture.gc_copies, 3):
+        calls = sum(v[0] for v in values)
+        ms = [v[3] for v in values]
+        rows.append([name, role, str(len(values)), str(calls), f"{sum(v[1] for v in values) / max(1, calls):.1f}",
+                     f"{sum(v[2] for v in values) / max(1, calls) / 1024:.1f}", f"{percentile(ms, .95):.3f}", f"{sum(ms):.1f}"])
+    return ["", "AI world copy by table:",
+            *_table(["table", "role", "ticks seen", "calls", "rows/call", "KiB/call", "p95 ms", "sum ms"], rows, markdown)]
+
+
 def report(capture: Capture, spike_ms: float | None, markdown: bool, budget: float) -> list:
     out = []
     if capture.header:
@@ -689,6 +732,8 @@ def report(capture: Capture, spike_ms: float | None, markdown: bool, budget: flo
             rows.sort(key=lambda r: -float(r[7]))  # exclusive first: where the time is spent, not who encloses it
             out.append("")
             out.extend(_table(["phase", "ticks seen", "calls", "p50 ms", "p95 ms", "max ms", "sum ms", "sum excl ms"], rows, markdown))
+            out.extend(gc_role_lines(capture, markdown))
+            out.extend(gc_copy_lines(capture, markdown))
         elif any(t.phases for t in ticks):
             sums: dict = {}
             for t in ticks:

@@ -150,29 +150,31 @@ void partially_delivered_quit() {
 
 void departure_wire_refusals() {
     const std::vector<std::uint8_t> proposal{net::departure_proposal_kind, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    const auto rejected_sender = [](DepartureMatch& match) {
+        const auto pumped = match.sessions[2].pump(0);
+        return pumped && match.sessions[2].simulation().completed_tick() == 0
+            && match.transports[2]->link(1) == net::LinkState::closed && match.transports[2]->link(0) == net::LinkState::open;
+    };
     for (std::size_t size = 0; size < proposal.size(); ++size) {
         DepartureMatch match(3);
         match.network.inbox[2].push_back({0, {1, {proposal.begin(), proposal.begin() + static_cast<std::ptrdiff_t>(size)}}});
-        const auto pumped = match.sessions[2].pump(0);
-        expect(!pumped && match.sessions[2].simulation().completed_tick() == 0, "truncated departure proposal is a typed refusal without stepping");
+        expect(rejected_sender(match), "truncated departure proposal closes only its sender without stepping");
     }
     for (const auto kind : {net::departure_recovery_kind, net::departure_ready_kind, net::departure_ack_kind}) {
         DepartureMatch match(3);
         match.network.inbox[2].push_back({0, {1, {kind, 0, 0, 0, 0}}});
-        expect(!match.sessions[2].pump(0), "departure data before a voter proposal is refused");
+        expect(rejected_sender(match), "departure data before a voter proposal is refused");
     }
     for (std::uint8_t kind = 52; kind <= 55; ++kind) {
         DepartureMatch match(3);
         match.network.inbox[2].push_back({0, {1, {kind}}});
-        const auto rejected = match.sessions[2].pump(0);
-        expect(!rejected && rejected.error().code == net::departure_errors::malformed,
-            "unknown reserved departure kind is a departure-domain malformed refusal");
+        expect(rejected_sender(match), "unknown reserved departure kind closes its sender");
     }
     for (const auto offset : {1U, 5U, 13U}) {
         DepartureMatch match(3);
         auto invalid = proposal; invalid[offset] = 255;
         match.network.inbox[2].push_back({0, {1, invalid}});
-        expect(!match.sessions[2].pump(0), "invalid target/reason/frontier cannot install a departure");
+        expect(rejected_sender(match), "invalid target/reason/frontier cannot install a departure");
     }
 }
 

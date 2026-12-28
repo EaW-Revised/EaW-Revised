@@ -765,6 +765,29 @@ void test_clip_blend() {
         expect(reflected_blend && close(reflected_blend.value().bones[1].local_asset[0], 0.0F),
             "clip blend interpolates signed animated scale without decomposing its matrix");
     }
+    // UA-15: over a stride, a firing clip moves the bones it owns and leaves the ones it marks as resting.
+    auto firing = clip;
+    firing.tracks[0].rests_in_base_pose = true; // the hull: its own samples would move it to 10
+    for (auto& sample : firing.tracks[1].samples) { sample.translation.x = 7.0F; sample.visible = false; }
+    const auto gun = playback::Player::create(model, &firing);
+    expect(static_cast<bool>(gun), "firing clip binds");
+    auto stride = first.value().sample_position(1, 2); // halfway to the second frame: the hull at 5, a quarter turn
+    if (gun && stride) {
+        const auto before = stride.value();
+        expect(static_cast<bool>(gun.value().layer_position(1, 1, stride.value())), "a firing clip layers over a stride");
+        const auto& posed = stride.value().bones;
+        expect(posed[1].local_asset == before.bones[1].local_asset, "a resting bone keeps the stride below");
+        expect_matrix_close(posed[1].model_asset, before.bones[1].model_asset, "a resting bone keeps its place");
+        expect(close(posed[2].local_asset[12], 7.0F), "the fired bone takes the firing clip");
+        expect(close(posed[2].model_asset[12], 5.0F) && close(posed[2].model_asset[13], 7.0F),
+            "the fired bone still rides on the striding hull");
+        expect(close(posed[2].skin_asset[12], 5.0F) && close(posed[2].skin_asset[13], 5.0F), "the layer rebuilds the skin palette");
+        expect(!posed[2].visible && !posed[1].visible, "the layer hides a bone it hides against the model");
+        expect(first.value().sampled(stride.value()), "the layered pose still belongs to the clip below");
+        auto kept = before;
+        expect(!gun.value().layer_position(9, 1, kept) && kept.bones[2].local_asset == before.bones[2].local_asset,
+            "a layer past its last frame changes nothing");
+    }
     model.bones[1].name = "other";
     const auto incompatible = playback::Player::create(model);
     expect(incompatible && !first.value().blend_compatible(incompatible.value())

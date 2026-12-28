@@ -177,7 +177,7 @@ docker run -d --name eawr-relay --restart unless-stopped \
   -p 27020:27020/tcp \
   --env-file /srv/eawr/config/turn.env \
   --mount type=bind,source=/srv/eawr/config,target=/config,readonly \
-  --memory 1g --cpus 1.5 --ulimit nofile=4096:4096 \
+  --memory 1g --cpus 1.5 --ulimit nofile=4096:4096 --ulimit core=0 \
   eawr-relay:server-source-2026-10-15.3
 docker ps                          # STATUS shows "healthy" after about 30 s
 docker logs --tail 50 eawr-relay   # sanitized; no secrets, codes or addresses
@@ -185,7 +185,8 @@ docker exec eawr-relay eawr_relay_server --health --config /config/relay.local.c
 ```
 
 `--restart unless-stopped` restarts the server after a crash or a reboot. The built-in
-HEALTHCHECK runs every 30 seconds.
+HEALTHCHECK runs every 30 seconds. `--ulimit core=0` keeps a crash from writing the relay's memory, which holds player
+addresses, to disk; see [Before switching the statistics on](relay-server.md#before-switching-the-statistics-on) for when that is not enough.
 
 ## 7. Smoke test from a second network
 

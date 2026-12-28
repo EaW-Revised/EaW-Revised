@@ -1212,8 +1212,8 @@ void queue_policies() {
     const auto filled = take(game.step(serial));
     expect(game.snapshot()->production()->planets[0].queues[0].size() == 5, "human queue cap counts all entries");
     expect(filled.snapshot->events().back().value == static_cast<std::uint64_t>(galactic::ProductionAdmission::queue_full), "sixth buy reports queue full");
-    // WGEP-174: a cap of 0 (a negative authored cap is stored as 0) refuses every human buy, credits untouched; 62 is the
-    // largest accepted cap and 63 and above are refused at setup (the original's saves break at 63 entries).
+    // WGEP-174: a cap of 0 (a negative authored cap is stored as 0) refuses every human buy, credits untouched; a cap
+    // of 63 or more is accepted as authored (long_queue_checkpoint saves and loads such a queue).
     {
         auto zero = config; zero.production->maximum_human_queue = 0;
         auto zero_game = take(galactic::GalacticSession::create(zero));
@@ -1225,10 +1225,10 @@ void queue_policies() {
         expect(refused.snapshot->events().back().value == static_cast<std::uint64_t>(galactic::ProductionAdmission::queue_full),
             "a cap of 0 reports queue full on the human buy");
         expect(zero_game.snapshot()->player_economy()->players[0].credits == credits, "a refused buy at cap 0 takes no credits");
-        auto top = config; top.production->maximum_human_queue = 62;
-        expect(static_cast<bool>(galactic::GalacticSession::create(top)), "a cap of 62 is accepted");
-        auto over = config; over.production->maximum_human_queue = 63;
-        expect(!galactic::GalacticSession::create(over), "a cap of 63 is refused at setup");
+        for (const std::uint32_t cap : {62U, 63U, 100U, 2147483647U}) {
+            auto large = config; large.production->maximum_human_queue = cap;
+            expect(static_cast<bool>(galactic::GalacticSession::create(large)), "caps of 62, 63 and more are accepted");
+        }
     }
     submit(game, cancel(1, 7, 4)); (void)take(game.step(serial));
     expect(game.snapshot()->production()->planets[0].queues[0].front().start_frame == 0, "tail cancellation does not restart the front");

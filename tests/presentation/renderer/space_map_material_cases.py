@@ -1,5 +1,7 @@
 """Cases for test_space_map_mode; collected by its legacy facade."""
 
+import re
+
 from space_map_test_support import (
     ROOT, decode_png, fixture, json,
     math, os, pathlib, scene_fixture,
@@ -199,16 +201,21 @@ def test_scene_skinned_additive_alpha(self):
         # Mover drives palette slot 0; both meshes attach to a different,
         # static Anchor. A rigid-only upload cannot pass the motion guard.
         bones = (("Root", -1, True), ("Mover", 0, True), ("Anchor", 0, True))
-        metadata = (mini(4, scene_fixture._cstring("Mover")) + mini(5, struct.pack("<I", 1))
-                    + mini(6, struct.pack("<3f", 0, 0, 0))
-                    + mini(7, struct.pack("<3f", 80 / 65535, 0, 0))
-                    + mini(8, struct.pack("<3f", 1, 1, 1))
-                    + mini(9, struct.pack("<3f", 0, 0, 0)))
+
+        def metadata(bone, index, travel):
+            return chunk(0x1003, mini(4, scene_fixture._cstring(bone)) + mini(5, struct.pack("<I", index))
+                         + mini(6, struct.pack("<3f", 0, 0, 0))
+                         + mini(7, struct.pack("<3f", travel / 65535, 0, 0))
+                         + mini(8, struct.pack("<3f", 1, 1, 1))
+                         + mini(9, struct.pack("<3f", 0, 0, 0)))
+
         positions = b"".join(struct.pack("<3H", x, 0, 0) for x in (0, 65535, 0))
-        track = chunk(0x1002, chunk(0x1003, metadata) + chunk(0x1004, positions), True)
+        # A clip binds only with one track for every bone but the root (UA-14), so the still Anchor has one too.
+        tracks = (chunk(0x1002, metadata("Mover", 1, 80) + chunk(0x1004, positions), True)
+                  + chunk(0x1002, metadata("Anchor", 2, 0), True))
         info = mini(1, struct.pack("<I", 3)) + mini(2, struct.pack("<f", 2.0))
-        info += mini(3, struct.pack("<I", 1))
-        (models / "eawr_skin_motion.ala").write_bytes(chunk(0x1000, chunk(0x1001, info) + track, True))
+        info += mini(3, struct.pack("<I", 2))
+        (models / "eawr_skin_motion.ala").write_bytes(chunk(0x1000, chunk(0x1001, info) + tracks, True))
 
         def add_palette(blob):
             result = b""
@@ -456,7 +463,7 @@ def test_scene_deathstar(self):
 
         # Isolate the independent ambient uniform from SH fill and the sun.
         # The invented TED carries a complete finite three-light record.
-        def ambient_map(blob, color):
+        def ambient_map(blob, color, position=(0, 0, 0), others=()):
             output, offset = bytearray(), 0
             fields = b"".join(scene_fixture._mini(index, struct.pack("<3f", *(color if index == 4 else (0, 0, 0))))
                               for index in range(5))
@@ -479,11 +486,18 @@ def test_scene_deathstar(self):
                 elif kind == 1200:
                     body = (scene_fixture._mini(0, struct.pack("<I", 700))
                             + scene_fixture._mini(1, struct.pack("<I", fixture.type_crc(planet)))
-                            + scene_fixture._mini(4, struct.pack("<3f", 0, 0, 0))
+                            + scene_fixture._mini(4, struct.pack("<3f", *position))
                             + scene_fixture._mini(5, struct.pack("<3f", 0, 0, 0)))
                 elif size & 0x80000000:
-                    body = ambient_map(body, color)
+                    body = ambient_map(body, color, position, others)
                 output += struct.pack("<II", kind, len(body) | (size & 0x80000000)) + body
+                if kind == 1100:
+                    for record, (name, place) in enumerate(others, 701):
+                        output += scene_fixture._chunk(1100, scene_fixture._chunk(1113, scene_fixture._chunk(1200,
+                            scene_fixture._mini(0, struct.pack("<I", record))
+                            + scene_fixture._mini(1, struct.pack("<I", fixture.type_crc(name)))
+                            + scene_fixture._mini(4, struct.pack("<3f", *place))
+                            + scene_fixture._mini(5, struct.pack("<3f", 0, 0, 0))), True), True)
                 offset += 8 + length
             return bytes(output)
 
@@ -538,6 +552,68 @@ def test_scene_deathstar(self):
                     for before_row, after_row in zip(clouds[0][2], clouds[1][2])
                     for before, after in zip(before_row, after_row))
         self.assertGreater(moved, 100, "the existing environment clock must move visible cloud pixels")
+
+        # Legacy #12654: the same planet and view, scaled up and far out. A background planet is drawn to a view depth of
+        # 100,000 whatever far plane the camera asks for (BP-75), any other object to the tactical camera's own range.
+        # At scale 1 the panels lie at view depths of about 670 to 1,260.
+        texture("eawr_surface.tga", (255, 255, 255, 0))
+        texture("eawr_cloud.tga", (0, 0, 0, 0))
+        model([("CityColor", (0.0, 0.0, 0.0)), ("Atmosphere", (0.0, 0.0, 0.0, 0.0)),
+               ("CloudScrollRate", 0.0), ("light_factor", 0.0), ("fill_factor", 0.0),
+               ("ambient_factor", 1.0)])
+        authored = objects.read_text()
+        far = {}
+        for name, scale, background, place in (("behind", 55, "Yes", (-32500, -49500, 4400)),
+                                               ("inside", 55, "Yes", (66500, 49500, -4400)),
+                                               ("beyond", 160, "Yes", (161000, 144000, -12800)),
+                                               ("world", 55, "No", (66500, 49500, -4400))):
+            objects.write_text(authored.replace("<In_Background>Yes</In_Background></SpaceProp></SpaceProps>",
+                f"<In_Background>{background}</In_Background><Scale_Factor>{scale}</Scale_Factor></SpaceProp></SpaceProps>"))
+            map_file.write_bytes(ambient_map(original_map, (0.2, 0.1, 0.05), place))
+            code, report, capture = self._run(root, fixture.MAP_LOGICAL_PATH, directory, f"far-{name}",
+                ("--eawr-space-camera", "17000,0,0,17500,-80,-850,0,1,0,60,1,200000"))
+            self.assertEqual(code, 0, report["failure"])
+            surfaces = [item for item in report["space"]["surfaces"] if item["role"] == "planet" and item["object"] == planet]
+            self.assertEqual([item["status"] for item in surfaces], ["drawn"] * 2, surfaces)
+            far[name] = decode_png(capture.read_bytes())[2]
+        shown = sum(far["inside"][y][x] != far["behind"][y][x] for y in range(0, height, 8) for x in range(0, width, 8))
+        self.assertGreater(shown, 100, "a background planet placed 66,500 out must be drawn")
+        self.assertEqual(far["beyond"], far["behind"], "a background planet beyond a view depth of 100,000 is not drawn")
+        self.assertEqual(far["world"], far["behind"], "an object of the world scene ends with the tactical camera's range")
+
+        # One map with a world object whose far panel lies deeper than 100,000 and a background planet. Only a planet
+        # that is drawn ends the view at 100,000, here one behind the eye; one that is refused does not. A sweep
+        # draws the same view.
+        cameras = root / "GameData/Data/XML/TacticalCameras.xml"
+        text, count = re.subn(r"<Far_Clip>[^<]*</Far_Clip>",
+                              "<Far_Clip>200000.0</Far_Clip><Object_Fade_End>120000.0</Object_Fade_End>", cameras.read_text())
+        self.assertEqual(count, 1)
+        cameras.write_text(text)
+        backdrop = "EAWR_SPACE_FAR_BACKDROP"
+        objects.write_text(authored.replace("<In_Background>Yes</In_Background></SpaceProp></SpaceProps>",
+            "<In_Background>No</In_Background><Scale_Factor>95</Scale_Factor></SpaceProp>"
+            f'<SpaceProp Name="{backdrop}"><Space_Model_Name>{fixture.SKY_MODEL}</Space_Model_Name>'
+            "<In_Background>Yes</In_Background></SpaceProp></SpaceProps>"))
+        view = ("--eawr-space-camera", "17000,0,0,17500,-80,-850,0,1,0,60,1,200000")
+        mixed = {}
+        for name, others, status, extra in (
+                ("alone", (), [], ()), ("refused", ((backdrop, (1100000, 0, 0)),), ["not_drawn"] * 2, ()),
+                ("accepted", ((backdrop, (0, -150000, 0)),), ["drawn"] * 2, ()),
+                ("sweep", ((backdrop, (0, -150000, 0)),), ["drawn"] * 2,
+                 ("--eawr-space-sweep", "0,1", "--eawr-map-timed-frames", "8"))):
+            map_file.write_bytes(ambient_map(original_map, (0.2, 0.1, 0.05), (102500, 85500, -7600), others))
+            code, report, capture = self._run(root, fixture.MAP_LOGICAL_PATH, directory, f"mixed-{name}", (*view, *extra))
+            self.assertEqual(code, 0, report["failure"])
+            surfaces = {key: [item["status"] for item in report["space"]["surfaces"] if item["object"] == key]
+                        for key in (planet, backdrop)}
+            self.assertEqual(surfaces, {planet: ["drawn"] * 2, backdrop: status}, name)
+            if name == "sweep":
+                capture = capture.with_name("mixed-sweep.s0000.png")
+            mixed[name] = decode_png(capture.read_bytes())[2]
+        cut = sum(mixed["alone"][y][x] != mixed["accepted"][y][x] for y in range(0, height, 8) for x in range(0, width, 8))
+        self.assertGreater(cut, 20, "a drawn background planet ends the view at 100,000")
+        self.assertEqual(mixed["refused"], mixed["alone"], "a refused planet leaves the view as it is")
+        self.assertEqual(mixed["sweep"], mixed["accepted"], "a sweep draws the view that the map ends")
 
 
 @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"), "set EAWR_EAW_GAME_ROOT for stock planet companions")

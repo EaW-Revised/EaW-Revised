@@ -59,6 +59,12 @@ class InputRoutingStructure(unittest.TestCase):
         self.assertIn("world_takes_before_gui(", before_gui)
         # #9910: a pool unit held out of the reserve lets the world take the middle press before the GUI.
         self.assertIn("pool_drag_held()", before_gui)
+        # #9935: only a middle press asks for that, and the held unit is tested before the focus walk, so pointer motion
+        # pays for neither.
+        held = before_gui[before_gui.index("const bool gui_drag_held"):before_gui.index("world_takes_before_gui(")]
+        order = [held.index(term) for term in (
+            "InputClass::button_press", "middle_mouse_button", "pool_drag_held()", "input_focus(")]
+        self.assertEqual(order, sorted(order), held)
         self.assertIn("world_capture_.pressed(button);", before_gui)
         # A modal opening or closing ends world holds before the event is routed, and every
         # frame (#314 review P1).

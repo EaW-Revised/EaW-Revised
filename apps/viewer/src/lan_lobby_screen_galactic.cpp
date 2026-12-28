@@ -200,6 +200,7 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     const auto encoded = description ? mods::encode_description(*description) : std::nullopt;
     // The room opens now with whatever is known. Digests still being computed are sent as a refresh once they are done.
     impl.host_mod_refresh_due = !mounted_mods_ready();
+    impl.host_mod_refresh_late = false;
     impl.host_mod_refresh_retry = {};
     impl.host_mod_wait = {};
     match_->expect_host_mod_refresh(impl.host_mod_refresh_due); // Start waits for the refresh (#6468)
@@ -255,13 +256,15 @@ void EawrLanLobby::refresh_galactic_staging() {
     if (impl.host && impl.host_mod_refresh_due && !mounted_mods_ready()) {
         if (!impl.host_digest_wait) impl.host_digest_wait = mods::ContentDigests::screen_wait_lease();
         const auto progress = mounted_mods_progress();
-        const auto wait = impl.host_mod_wait.step(std::chrono::steady_clock::now(), progress.files_done, progress.files_total);
+        const auto wait = impl.host_mod_wait.step(std::chrono::steady_clock::now(), progress.files_done, progress.files_total,
+            progress.bytes_done);
         match_->set_host_mod_refresh_status(wait.status);
         if (wait.give_up) {
             report_host_mod_list_not_shared(impl.host_mod_refresh_due, impl.host_mod_notice, wait.give_up_reason);
             match_->expect_host_mod_refresh(false);
             match_->set_host_mod_refresh_status({});
             impl.host_digest_wait.reset();
+            impl.host_mod_refresh_late = true;
         }
     } else if (impl.host_digest_wait || impl.host_mod_wait.started) {
         impl.host_digest_wait.reset();
@@ -289,6 +292,21 @@ void EawrLanLobby::refresh_galactic_staging() {
                     "The room refused the mod list " + std::to_string(impl.host_mod_refresh_retry.attempts)
                     + " times, so the other players cannot check it against theirs.");
                 match_->expect_host_mod_refresh(false);
+            }
+        }
+    }
+    // #8961: the digests finished after the wait was given up. The guests get the list after all; Start never waits for it, and a room
+    // that refuses it (Start is already running) is asked again with the same pacing and cap, without a second notice.
+    if (impl.host && impl.host_mod_refresh_late && mounted_mods_ready()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (impl.host_mod_refresh_retry.ready(now)) {
+            const auto settled = mounted_mod_description();
+            const auto encoded = settled ? mods::encode_description(*settled) : std::nullopt;
+            if (viewer::host_mod_list_unsendable_reason(encoded).empty() && match_->refresh_host_mod_description(*encoded)) {
+                impl.host_mod_refresh_late = false;
+                UtilityFunctions::print("EAWR lobby: the host's mod files are checked after all: the mod list went to the other players");
+            } else if (impl.host_mod_refresh_retry.refused(now)) {
+                impl.host_mod_refresh_late = false;
             }
         }
     }
@@ -325,6 +343,7 @@ void EawrLanLobby::review_host_mods() {
         impl_->seen_host_mod_refreshes = view.host_mod_refreshes;
         if (auto refreshed = mods::decode_description(view.host_mod_refresh)) impl_->deferred_mod_review = std::move(refreshed);
     }
+    match_->report_mod_prompt(impl_->box != nullptr && impl_->mod_review_box);
     if (impl_->box) { impl_->review_digest_wait.reset(); return; }
     if (!view.mod_review_pending) {
         impl_->review_digest_wait.reset();
@@ -591,18 +610,10 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         const int font_size = combo.get_theme_font_size("font_size");
         constexpr float pop_down_button_ratio = 1.3F; // the pop-down button is 1.3 box heights wide
         const float box_width = combo.get_size().x - combo.get_size().y * pop_down_button_ratio;
-        const auto wide = [&](const String& value) {
-            return font.is_valid() ? font->get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1.0F, font_size).x : 0.0F;
-        };
-        for (const std::string& tag : player.tags) {
-            const String whole = text(player.name + tag);
-            if (wide(whole) <= box_width) return std::make_pair(whole, true);
-        }
-        const String tag = text(player.tags.back());
-        const String ellipsis = String::utf8("\xE2\x80\xA6");
-        String head = text(player.name);
-        while (head.length() > 1 && wide(head + ellipsis + tag) > box_width) head = head.substr(0, head.length() - 1);
-        return std::make_pair(head + ellipsis + tag, false);
+        const auto fitted = model::fit_name_and_note(player.name, player.tags, box_width, [&](const std::string& value) {
+            return font.is_valid() ? font->get_string_size(text(value), HORIZONTAL_ALIGNMENT_LEFT, -1.0F, font_size).x : 0.0F;
+        });
+        return std::make_pair(text(fitted.text), fitted.whole);
     };
     for (std::size_t slot = 0; slot < dialog_rows; ++slot) {
         const model::StagingRow& row = rows[slot];
@@ -672,6 +683,18 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             const auto* authored = find_gadget(*state.dialog, gadget_id);
             return authored != nullptr ? local_rect(*state.dialog, *authored).size.x : 0.0F;
         };
+        // DEV-53: Name and Faction share the space of the hidden Colour and Team boxes.
+        std::optional<model::GalacticRowColumns> columns;
+        if (const auto* authored_name = find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + suffix))
+            if (const auto* authored_faction = find_gadget(*state.dialog, "IDC_PLAYER_FACTION_" + suffix)) {
+                const Rect2 name_box = local_rect(*state.dialog, *authored_name);
+                const Rect2 faction_box = local_rect(*state.dialog, *authored_faction);
+                std::optional<float> team_end;
+                if (const auto* authored_team = find_gadget(*state.dialog, "IDC_PLAYER_TEAM_" + suffix))
+                    team_end = local_rect(*state.dialog, *authored_team).get_end().x;
+                columns = model::galactic_row_columns({name_box.position.x, name_box.size.x}, {faction_box.position.x, faction_box.size.x},
+                                                      authored_width("IDC_PLAYER_COLOR_" + suffix), team_end);
+            }
         RowState row_state;
         const auto fill_stack = [&](EawrUiCombo& combo, const std::size_t selected) {
             combo.clear();
@@ -696,19 +719,19 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         if (name != nullptr) {
             name->set_text_overrun_behavior(TextServer::OVERRUN_TRIM_ELLIPSIS);
             place(name, "IDC_PLAYER_NAME_" + suffix);
-            if (const auto* authored_name = find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + suffix))
-                if (const auto* authored_colour = find_gadget(*state.dialog, "IDC_PLAYER_COLOR_" + suffix)) {
-                    auto size = local_rect(*state.dialog, *authored_name).size;
-                    size.x += local_rect(*state.dialog, *authored_colour).size.x / 2.0F;
-                    name->set_size(size);
-                    fit(name, size.x);
-                }
+            if (columns) {
+                name->set_size(Vector2(columns->name.width, local_rect(*state.dialog, *find_gadget(*state.dialog, "IDC_PLAYER_NAME_" + suffix)).size.y));
+                fit(name, columns->name.width);
+            }
             if (stacked) {
                 fill_stack(*name, 0U);
                 const auto shown_text = cell_text(*name, players[0]);
                 name->set_text(shown_text.first);
                 row_state.cell_texts.push_back(utf8(shown_text.first));
                 row_state.line_fits.push_back(shown_text.second ? 1 : 0);
+            } else if (shown && row.kind == model::RowKind::human && players.size() == 1U) {
+                // A long name keeps its own width: the mods note is shortened before the name is cut, as in a stacked cell.
+                name->set_text(cell_text(*name, players[0]).first);
             }
         }
         for (std::size_t j = 1; j < dialog_rows; ++j) {
@@ -774,15 +797,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             }
         }
         if (colour != nullptr) { colour->clear(); colour->set_visible(false); }
-        if (team != nullptr) {
-            team->clear();
-            team->set_visible(shown && row.team.has_value());
-            if (shown && row.team) {
-                team->add_item(text("Team " + std::to_string(*row.team + 1U)), static_cast<int>(*row.team));
-                team->select(0);
-            }
-            team->set_disabled(true);
-        }
+        if (team != nullptr) { team->clear(); team->set_visible(false); } // DEV-53: GC has no teams; Name and Faction share the space
         if (auto* kick = EAWR_CONTROL(EawrUiButton, "IDC_BUTTON_KICK_PLAYER" + suffix)) {
             const bool remote = room && options && has_row && std::any_of(room->snapshot.seats.begin(), room->snapshot.seats.end(),
                 [&](const auto& seat) { return seat.selection.slot == options->rows[index].player && seat.peer != room->snapshot.host; });
@@ -792,16 +807,11 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             place(kick, "IDC_BUTTON_KICK_PLAYER" + suffix);
         }
         place(faction, "IDC_PLAYER_FACTION_" + suffix);
-        if (faction != nullptr)
-            if (const auto* authored_faction = find_gadget(*state.dialog, "IDC_PLAYER_FACTION_" + suffix))
-                if (const auto* authored_colour = find_gadget(*state.dialog, "IDC_PLAYER_COLOR_" + suffix)) {
-                    const float extra = local_rect(*state.dialog, *authored_colour).size.x / 2.0F;
-                    auto size = local_rect(*state.dialog, *authored_faction).size;
-                    size.x += extra;
-                    faction->set_size(size);
-                    faction->set_position(faction->get_position() + Vector2(extra, 0.0F));
-                    fit(faction, size.x);
-                }
+        if (faction != nullptr && columns) {
+            faction->set_position(Vector2(columns->faction.x, faction->get_position().y));
+            faction->set_size(Vector2(columns->faction.width, local_rect(*state.dialog, *find_gadget(*state.dialog, "IDC_PLAYER_FACTION_" + suffix)).size.y));
+            fit(faction, columns->faction.width);
+        }
         place(colour, "IDC_PLAYER_COLOR_" + suffix);
         place(team, "IDC_PLAYER_TEAM_" + suffix);
         fit(team, authored_width("IDC_PLAYER_TEAM_" + suffix));
@@ -859,14 +869,18 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         if (impl.host && impl.galactic_backend && impl.galactic_backend->content_ready()) {
             int selected = -1;
             bool tab_has_campaigns = false;
+            std::vector<eawr::campaign::LobbyCampaignRow> campaign_rows;
             for (const auto& entry : impl.galactic_backend->campaigns()) {
                 const bool in_tab = viewer::campaign_in_tab(entry.single_player_rules, impl.coop_campaign_tab);
                 tab_has_campaigns = tab_has_campaigns || in_tab;
                 if (!in_tab && entry.name != impl.galactic_campaign) continue;
-                if (entry.name == impl.galactic_campaign) selected = static_cast<int>(impl.campaign_list.size());
-                impl.campaign_list.push_back(entry.name);
-                const String title = text(eawr::campaign::lobby_campaign_row_title(
-                    entry, campaign_labels(resources.text, entry, impl.campaign_text_logged).title));
+                campaign_rows.push_back({&entry, campaign_labels(resources.text, entry, impl.campaign_text_logged).title});
+            }
+            eawr::campaign::sort_lobby_campaign_rows(campaign_rows); // WGP-66: Sort_Order, then the shown name
+            for (const auto& row : campaign_rows) {
+                if (row.campaign->name == impl.galactic_campaign) selected = static_cast<int>(impl.campaign_list.size());
+                impl.campaign_list.push_back(row.campaign->name);
+                const String title = text(eawr::campaign::lobby_campaign_row_title(*row.campaign, row.title));
                 list->add_item(title);
                 list->set_item_tooltip(list->get_item_count() - 1, title);
             }

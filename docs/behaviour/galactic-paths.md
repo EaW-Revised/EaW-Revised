@@ -59,3 +59,18 @@ The derived adjacency is not independently serialized: the graph section hashes 
 additional inputs, while positions/endpoints are already hashed in sections 2/3. Save/load carries
 the rules in setup/replay and verifies the graph section in the planets checkpoint section;
 the unreleased checkpoint sections retain version 1 by coordinator allocation.
+
+# Galaxy ping targeting
+
+For galaxy pings, `ping_route_pick_radius` is our 12-reference-pixel selection radius for a visible hyperlane.
+`ping_fleet_pick_radius` is our 16-reference-pixel selection radius for a visible fleet marker.
+The presentation marker uses `ping_marker_radius` (18 reference pixels), `ping_marker_outline` (2 reference pixels),
+and `ping_marker_segments` (24) for its ring.
+The coloured diamond beside a visible planet name uses `ping_label_marker_radius` (4 reference pixels).
+The galactic shell exposes its authored `b_special_weapon2` beacon button only when its anchor has positive area and
+does not overlap another authored component; otherwise the configurable beacon key remains the arm control.
+Toggling the armed control, Escape or right click cancels placement and clears its local gate, as in battle; that Escape does not also
+open the game menu.
+The radar ring uses the project presentation radius `ping_radar_radius` (10 reference pixels).
+Its project presentation `ping_radar_z_index` (10) puts it above radar glyphs.
+The selected point is interpolated in world space with the projected endpoints' depths; a ping does not reveal a route.

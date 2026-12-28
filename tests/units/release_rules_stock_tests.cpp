@@ -126,7 +126,7 @@ void element(std::string& out, const data::XmlNode& node) {
     for (const auto& attribute : node.attributes) { field(out, attribute.name); field(out, attribute.value); }
     source(out, node.source);
     number(out, static_cast<int>(node.schema_status));
-    field(out, node.schema_ref.value_or(""));
+    field(out, node.schema_ref);
     number(out, static_cast<int>(node.merge_mode));
     number(out, static_cast<int>(node.multiple_allowed));
     out += "{";
@@ -387,8 +387,8 @@ void take(Change& corners, std::vector<units::CollisionMesh>& a, const std::vect
 }
 
 void describe(units::UnitType rounded, const units::UnitType& exact) {
-    Change fire, fire_axes, attach, attach_axes, targets, target_axes, muzzles, muzzle_axes, corners, box, footprint, bays, rests,
-        other, other_axes;
+    Change fire, fire_axes, attach, attach_axes, targets, target_axes, muzzles, muzzle_axes, corners, box, crushers, footprint, bays,
+        rests, other, other_axes;
     if (rounded.hardpoints.size() == exact.hardpoints.size()) {
         for (std::size_t i = 0; i < rounded.hardpoints.size(); ++i) {
             auto& a = rounded.hardpoints[i];
@@ -419,6 +419,14 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
         box.take((*a)->min, (*b)->min);
         box.take((*a)->max, (*b)->max);
         *a = *b;
+    }
+    // LC-23: one box per crusher mesh of the model. Another number of boxes is not rounding and stays a difference.
+    if (rounded.crusher_boxes.size() == exact.crusher_boxes.size()) {
+        for (std::size_t i = 0; i < rounded.crusher_boxes.size(); ++i) {
+            crushers.take(rounded.crusher_boxes[i].min, exact.crusher_boxes[i].min);
+            crushers.take(rounded.crusher_boxes[i].max, exact.crusher_boxes[i].max);
+        }
+        rounded.crusher_boxes = exact.crusher_boxes;
     }
     if (rounded.bone_rests.size() == exact.bone_rests.size()) {
         for (std::size_t i = 0; i < rounded.bone_rests.size(); ++i)
@@ -465,6 +473,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     muzzle_axes.print("object muzzle axes");
     corners.print("collision mesh corners");
     box.print("collision boxes");
+    crushers.print("crusher boxes");
     footprint.print("footprint half extents");
     bays.print("fighter bay axes");
     rests.print("bone rest positions read by scripts");
@@ -478,11 +487,14 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     };
 #define EAWR_DIFFERS(name) differs(#name, &units::UnitType::name)
     EAWR_DIFFERS(tactical_bribe_cost);
+    EAWR_DIFFERS(bribe_corrupted_modifier);
     EAWR_DIFFERS(bribe_uncorrupted_modifier);
     EAWR_DIFFERS(bounty_sp);
+    EAWR_DIFFERS(bounty_mp);
     EAWR_DIFFERS(id);
     EAWR_DIFFERS(table_order);
     EAWR_DIFFERS(squadron_member);
+    EAWR_DIFFERS(ground_company_member);
     EAWR_DIFFERS(source);
     EAWR_DIFFERS(kind);
     EAWR_DIFFERS(campaign_ship_class);
@@ -518,6 +530,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(previous_base_levels);
     EAWR_DIFFERS(fow_reveal_range);
     EAWR_DIFFERS(force_sensitive);
+    EAWR_DIFFERS(land_repairing_frames);
     EAWR_DIFFERS(reveal);
     EAWR_DIFFERS(dense_fow_multiplier);
     EAWR_DIFFERS(multisample_fow);
@@ -536,18 +549,34 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(never_fogged);
     EAWR_DIFFERS(neutral_fog_animation_index);
     EAWR_DIFFERS(shielded);
+    EAWR_DIFFERS(vehicle_thief);
+    EAWR_DIFFERS(conversion_blast);
+    EAWR_DIFFERS(land_bribe);
+    EAWR_DIFFERS(confusion);
+    EAWR_DIFFERS(cable);
+    EAWR_DIFFERS(conversion_replacement);
+    EAWR_DIFFERS(vehicle_thief_inside_clone);
     EAWR_DIFFERS(force_disable_range);
+    EAWR_DIFFERS(telekinesis_target);
+    EAWR_DIFFERS(stunnable);
+    EAWR_DIFFERS(earthquake_target);
+    EAWR_DIFFERS(destroy_stunned_over_water);
+    EAWR_DIFFERS(burning);
+    EAWR_DIFFERS(land_attacks);
     EAWR_DIFFERS(uses_multiple_locomotors);
+    EAWR_DIFFERS(primary_locomotor_name);
     EAWR_DIFFERS(secondary_locomotor_name);
     EAWR_DIFFERS(land_jump);
     EAWR_DIFFERS(projectile_type_count);
     EAWR_DIFFERS(alternate_projectile);
     EAWR_DIFFERS(alternate_projectile_index);
     EAWR_DIFFERS(permanent_weapon_swap);
+    EAWR_DIFFERS(spawn_attack);
     EAWR_DIFFERS(passive_missile_shield_radius);
     EAWR_DIFFERS(ranged_target_z_adjust);
     EAWR_DIFFERS(fire_inaccuracy_fixed_radius);
     EAWR_DIFFERS(powered);
+    EAWR_DIFFERS(land_obstacle);
     EAWR_DIFFERS(requires_base_power);
     EAWR_DIFFERS(provides_base_power);
     EAWR_DIFFERS(ion_stun_effect);
@@ -559,6 +588,8 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(mouse_collide_sphere_radius);
     EAWR_DIFFERS(hides_when_built_on);
     EAWR_DIFFERS(visible_to_enemies_when_empty);
+    EAWR_DIFFERS(damage_stages);
+    EAWR_DIFFERS(damage_stage_sfx);
     EAWR_DIFFERS(gui_row);
     EAWR_DIFFERS(team_type);
     EAWR_DIFFERS(team_movement);
@@ -577,8 +608,10 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(target_bones);
     EAWR_DIFFERS(bone_rests);
     EAWR_DIFFERS(muzzle_bones);
+    EAWR_DIFFERS(deployment_anim_rate);
     EAWR_DIFFERS(deploy_poses);
     EAWR_DIFFERS(object_turret);
+    EAWR_DIFFERS(deployed_weapon);
     EAWR_DIFFERS(abilities);
     EAWR_DIFFERS(special_abilities);
     EAWR_DIFFERS(healing_blobs);
@@ -616,6 +649,12 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(living_projectile_collision);
     EAWR_DIFFERS(valid_target);
     EAWR_DIFFERS(target_stealth_units);
+    EAWR_DIFFERS(squashable);
+    EAWR_DIFFERS(squashable_by_supercrusher);
+    EAWR_DIFFERS(supercrusher);
+    EAWR_DIFFERS(squash_damage_type);
+    EAWR_DIFFERS(crusher_boxes);
+    EAWR_DIFFERS(turns_limited_turrets);
     EAWR_DIFFERS(special_weapon);
     EAWR_DIFFERS(planetary_weapon);
     EAWR_DIFFERS(tactical_super_weapon);
@@ -662,6 +701,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(redirect_damage_to_teammates);
     EAWR_DIFFERS(destruction_survivors);
     EAWR_DIFFERS(survivor_minimum);
+    EAWR_DIFFERS(survivor_maximum);
     EAWR_DIFFERS(survivor_flyout_distance);
     EAWR_DIFFERS(survivor_bay);
     EAWR_DIFFERS(survivor_ejection);
@@ -671,6 +711,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(retreat_self_destruct_index);
     EAWR_DIFFERS(max_squad_size);
     EAWR_DIFFERS(creates_team);
+    EAWR_DIFFERS(land_cover_damage_factor);
 #undef EAWR_DIFFERS
 }
 
@@ -695,8 +736,12 @@ void units_of(const Game& on, const Game& without, const units::LoadInput& input
               << (units::content_identity(*a) == units::content_identity(*b) ? "equal" : "differs") << '\n';
     expect(a->units.size() == b->units.size(), std::string(what) + ": the same units load");
     if (a->units.size() != b->units.size()) return;
-    // A type remembers the file, line and layer it was read from; only the layer's name differs between the two loads.
-    for (auto& unit : b->units) unit.source.layer = without_off(std::move(unit.source.layer));
+    // A type and its economy tags remember the file, line and layer they were read from; only the layer's name differs
+    // between the two loads.
+    for (auto& unit : b->units) {
+        unit.source.layer = without_off(std::move(unit.source.layer));
+        for (auto& row : unit.economy_sources) row.source.layer = without_off(std::move(row.source.layer));
+    }
     for (std::size_t i = 0; i < a->units.size(); ++i) {
         if (a->units[i] == b->units[i]) continue;
         expect(rounded_types.contains(a->units[i].id), a->units[i].id + ": only a unit of a rounded model differs");

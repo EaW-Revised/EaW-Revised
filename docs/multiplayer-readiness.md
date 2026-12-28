@@ -324,6 +324,12 @@ not retail facts. Send every tick hash, optionally in reliable batches; a missin
 hash is pending, not evidence of divergence. At 30 Hz a 128-byte application record
 is about 3.75 KiB/s per peer before framing/retransmission.
 
+In a tactical battle the world hash is cheap enough for every tick; the scripts' half is
+not. (The galactic session is not covered here.) In the live mode the combined hash is off and `script_state_hash()` computes it on request, about
+3 ms a time (legacy EAWR-905), so a desync check asks for it only on the ticks it exchanges:
+every 150 (`net::default_hash_exchange_every`), not every tick. `lua_bridge_long` checks
+over 3,000 ticks that asking this way changes neither the world hashes nor the replay.
+
 On mismatch, freeze at a negotiated barrier, keep presentation responsive and
 retain diagnostics before repair. Find the last agreed checkpoint, then the first
 divergent completed tick: scan retained rows in order, or bisect cumulative history
@@ -401,6 +407,8 @@ Kinds 58–63 are epoch-bound vote, offer, 64 KiB chunk, proof, ready and abort.
 Abort carries the typed refusal reason, including when overlap or missing history
 prevents opening the incident. Departure start, receive and finalization are
 refused during a diagnosed recovery; they cannot clear or reclassify its report.
+A peer still short of the recovery frontier holds an early vote until it gets there. If that
+voter's departure is agreed first, the held vote ends as the same overlap refusal on every survivor.
 The opt-in admission rule leaves default frozen-session input behavior unchanged.
 One attempt is allowed per diagnosed incident; replay/hash failure, timeout,
 unavailable history, voter loss, or an overlapping departure/reconnect hold fails
@@ -622,16 +630,26 @@ dialog before the room opens.
   listed; `Is_Multiplayer`; no tutorial). Each campaign lists the factions its own records name plus every neutral faction, in
   the data's faction order; player and faction IDs are the 1-based position in that list, so a mod that renames or adds
   factions needs no code change. Every peer builds its own list and the rows in the options must equal it.
+  The host's list shows them by `Sort_Order` (missing: 1000), then by display name ignoring case (WGP-66, WGP-74)
+  (legacy EAWR-11873). Only the shown list is sorted: display names depend on each player's language, so the catalog, and with it
+  the campaign a new room opens on, keeps the order of the XML files.
 - **Seats.** A seat's `slot` is the faction row it plays, `faction` that row's name and `team` the human side (the row's rank
   among the host's human rows; at most `galactic_max_human_sides` human rows, so at most eight human sides). Several seats may
   share a row (eight humans in all). A planned human row nobody takes is an AI faction; both players on one row is a co-op
   game. The room shows a row for every playable faction and plans only the host's row at first: a new peer takes a planned row
   nobody holds, else claims the first playable AI faction (the row becomes a human side), else shares the emptiest row; a
   leaver's row goes back to the AI (LLB-19 to LLB-21 in [the lobby rules](ui/lan-lobby.md)).
-- **Options.** Custom credits, starting and maximum tech and heroes (WGS-13/14) travel in the options and the roster; custom
-  tech is checked against the campaign's `Minimum_Custom_Tech`/`Maximum_Custom_Tech`. `MP_Default_Allow_Auto_Resolve` (0
-  always, 1 never, 2 ask, 3 overwhelming odds; stock 2) is agreed in the options, but the setup offer does not carry it yet:
-  the arbitration slice (GCMP-06) applies it. Difficulty is `Normal_Default` until the lobby has a control for it.
+- **Options.** Custom credits, starting and maximum tech and heroes (WGS-13/14) travel in the options and the roster
+  (legacy EAWR-11871). With custom settings off the dialog shows what the campaign authors for the host's faction (WGP-70), tech as
+  the displayed level; switching them on starts from those values, held to the limits. The limits are
+  `Min_Custom_Starting_Credits`/`Max_Custom_Starting_Credits` (missing: 0 to 10000) and
+  `Min_Custom_Tech_Level`/`Max_Custom_Tech_Level` (missing: 1 to 5); a missing `Supports_Custom_Settings` is yes
+  (WGP-68, WGP-69, WGP-74). The dialog's Accept checks them, and every peer again at Ready and Start. Staging alone does not
+  refuse the default limits, because a saved game publishes its own settings to the room before it is loaded and one made
+  before these limits may lie outside them.
+  The auto-resolve choice (0 always, 1 never, 2 ask, 3 overwhelming odds) is agreed in the options and shown to every player.
+  **Gap (legacy EAWR-11872):** the roster and the setup offer do not carry it and nothing applies it (WAR-01), and its start value
+  is a literal 2; `MP_Default_Allow_Auto_Resolve` is not read here. Difficulty starts at the campaign's Normal entry.
 - **Validation.** `validate_galactic_lobby` runs on the lobby's validate hook on every peer: campaign not in the local
   multiplayer list, rows that differ from local content, a human row on an unplayable or neutral faction, more human sides than the ceiling,
   seats outside the planned rows, and (at Ready and Start) everything the setup offer refuses: `validate_mp_roster` (two to

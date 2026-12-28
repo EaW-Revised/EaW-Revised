@@ -23,7 +23,7 @@ void expect(const bool condition, const char* message) {
 }
 
 void weapons() {
-    audio::SfxEvent body, cannon, impact, splash, armor, block;
+    audio::SfxEvent body, cannon, impact, splash, armor, block, absorb;
     Sounds sounds{};
     sounds.fire = {{tactical::object_weapon, &body}, {2, &cannon}, {4, &body}};
     sounds.detonate = {{tactical::object_weapon, &impact}, {2, &splash}};
@@ -50,6 +50,14 @@ void weapons() {
     event.outcome = tactical::hit_outcome_redirected;
     expect(!audio::land_weapon_sound(sounds, event, true), "silent block suppresses detonation");
     expect(audio::land_weapon_sound(sounds, event, true, &block) == &block, "defender's block replaces the impact");
+    expect(audio::land_weapon_sound(sounds, event, true, &block, &absorb) == &block, "a block never plays the absorb cue");
+    event.outcome = tactical::hit_outcome_redirected | tactical::hit_outcome_absorbed;
+    expect(audio::land_weapon_sound(sounds, event, true, &block, &absorb) == &absorb, "WABS-07: a healing absorb plays its own cue");
+    expect(!audio::land_weapon_sound(sounds, event, true, &block), "WABS-07: a healing absorb without a cue is silent");
+    event.outcome = tactical::hit_outcome_redirected;
+    event.absorbed_full = true;
+    expect(!audio::land_weapon_sound(sounds, event, true, &block, &absorb), "WABS-07: a full-health absorb is silent");
+    event.absorbed_full = false;
     tactical::Projectile shot{};
     shot.id = 18;
     shot.weapon = event.weapon;

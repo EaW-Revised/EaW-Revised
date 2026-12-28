@@ -24,6 +24,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+int error_report_failures(const eawr::launcher::fs::path& scratch);   // error_report_cases.cpp
+
 namespace {
 
 using namespace eawr::launcher;
@@ -434,6 +436,9 @@ void whole_run_starts_the_engine_with_the_front_end() {
     options.user_data = scratch.path() / "user data";
     options.game_root = make_game(scratch.path() / "Star Wars Empire at War");
     options.no_dialogs = true;
+    const auto names = options.user_data / "mod names \xe6\x97\xa5\xe6\x9c\xac.json";
+    write(names, "{}");
+    options.extra = {L"--eawr-mod-names-file", wide_from_utf8(names.string())};
     const auto registry = make_home_registry();
     const auto ui = make_headless_ui();
     const auto runner = make_posix_process_runner();
@@ -441,11 +446,114 @@ void whole_run_starts_the_engine_with_the_front_end() {
     const int code = run_launcher(options, *registry, *ui, *runner, log);
     CHECK(code == kExitOk);
     const auto argv = read(arguments);
+    CHECK(argv.find("--eawr-mod-names-file\n" + names.string() + "\n") != std::string::npos);
     CHECK(argv.find("--path\n" + (kit / "project").string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-front-end\n") != std::string::npos);
     CHECK(argv.find("--eawr-game-root\n" + options.game_root->string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-engine-unverified\n") != std::string::npos); // no runtime.json: the engine is not the packaged one
     CHECK(!load_state(options.user_data).game_root.has_value()); // an explicit folder never becomes the saved choice
+    // The names path uses the launcher's own UTF-8 conversion: a character no file name can hold becomes U+FFFD, as in every
+    // other path argument, where the standard library's conversion throws.
+    const auto replaced = options.user_data / "names \xef\xbf\xbd.json";
+    write(replaced, "{}");
+    options.extra = {L"--eawr-mod-names-file", wide_from_utf8((options.user_data / "names ").string()) + static_cast<wchar_t>(0xD800) + L".json"};
+    const auto second_runner = make_posix_process_runner();
+    try {
+        CHECK(run_launcher(options, *registry, *ui, *second_runner, log) == kExitOk);
+        CHECK(read(arguments).find("--eawr-mod-names-file\n" + replaced.string() + "\n") != std::string::npos);
+    } catch (const std::exception& error) {
+        ++g_failures;
+        std::cerr << __FILE__ << ":" << __LINE__ << ": run_launcher threw: " << error.what() << "\n";
+    }
+}
+
+// The Safe render thread is gone (#5255): an old shortcut, saved key or profile field still starts the game, without it.
+void old_render_thread_requests_are_ignored() {
+    for (const std::vector<std::wstring>& flags : std::vector<std::vector<std::wstring>>{
+             {}, {L"--safe-render-thread"}, {L"--render-thread", L"safe"}, {L"--render-thread", L"other"}, {L"--render-thread"}}) {
+        for (const std::string launch : {R"({"render_thread":"safe"})", R"({"render_thread":"other"})", "{}"}) {
+            Scratch scratch;
+            const auto kit = scratch.path() / "kit";
+            const auto arguments = scratch.path() / "arguments";
+            const auto engine = kit / "godot" / kGodotExecutableName;
+            write(engine, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '" + arguments.string() + "'\n");
+            fs::permissions(engine, fs::perms::owner_all);
+            write(kit / "project" / "project.godot", "config_version=5\n");
+            auto command = flags;
+            command.insert(command.end(), {L"--profile", L"sample", L"--no-dialogs"});
+            Options options = parse_command_line(command);
+            CHECK(options.error.empty());
+            CHECK(options.no_dialogs && options.extra.empty()); // the options after it are still read
+            options.launcher_dir = kit;
+            options.user_data = scratch.path() / "user data";
+            options.viewer_user_data = scratch.path() / "viewer data";
+            options.game_root = make_game(scratch.path() / "Star Wars Empire at War");
+            write(*options.viewer_user_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.render_thread=1\n");
+            write(options.user_data / "mods/profiles/sample.json",
+                  R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":)" + launch + "}");
+            const auto registry = make_home_registry();
+            const auto ui = make_headless_ui();
+            const auto runner = make_posix_process_runner();
+            const auto log_file = options.user_data / "launcher" / "launcher.log";
+            {
+                Log log(log_file);
+                CHECK(run_launcher(options, *registry, *ui, *runner, log) == kExitOk);
+            }
+            const auto argv = read(arguments);
+            CHECK(argv.find("--eawr-mod-profile\n") != std::string::npos);
+            CHECK(argv.find("render-thread") == std::string::npos);
+            CHECK((read(log_file).find("the render thread option is gone and is ignored") != std::string::npos) == !flags.empty());
+        }
+    }
+}
+
+// DC-11: the manager's "Debug console" switch rides in its launch request and reaches the game's viewer arguments, for a
+// manager that quits and for one that stays open. No switch, or one that is not true or false, passes nothing.
+void debug_console_switch_reaches_the_game() {
+    CHECK(player_start_requested({L"--eawr-debug-console=off"}));   // still the player's own start, with the saved settings
+    CHECK(player_start_requested({L"--eawr-debug-console=on"}));
+    CHECK(!player_start_requested({L"--eawr-debug-console=maybe"}));
+    const std::pair<const char*, const char*> cases[] = {{"", nullptr}, {",\"debug_console\":true", "--eawr-debug-console=on\n"},
+        {",\"debug_console\":false", "--eawr-debug-console=off\n"}, {",\"debug_console\":\"off\"", nullptr}};
+    for (const bool stay_open : {false, true}) for (const auto& [field, expected] : cases) {
+        Scratch scratch;
+        const auto kit = scratch.path() / "kit";
+        const auto state = scratch.path() / "user data" / "launcher";
+        const auto arguments = scratch.path() / "arguments";
+        const auto engine = kit / "godot" / kGodotExecutableName;
+        // One script is both children: the manager writes the request, the game writes down its arguments.
+        const std::string request = std::string("{\"action\":\"launch-profile\",\"profile\":\"sample\"")
+            + (stay_open ? ",\"stay_open\":true" : "") + field + "}";
+        write(engine, "#!/bin/sh\ncase \" $* \" in *' --eawr-launch-loop '*)\n  printf '%s' '" + request + "' > '"
+            + (state / "request.tmp").string() + "'\n  mv '" + (state / "request.tmp").string() + "' '"
+            + (state / "next-action.json").string() + "'\n"
+            + (stay_open ? "  n=0\n  while [ ! -e '" + (state / "launch-result.json").string()
+                + "' ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done\n" : std::string())
+            + "  exit 0;;\nesac\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '" + arguments.string() + "'\n");
+        fs::permissions(engine, fs::perms::owner_all);
+        write(kit / "project" / "project.godot", "config_version=5\n");
+        write(kit / "launcher" / "project.godot", "config_version=5\n");
+        write(kit / kModsServiceName, "service");
+        write(scratch.path() / "user data" / "mods" / "profiles" / "sample.json",
+            R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"separate"}})");
+        Options options;
+        options.launcher_dir = kit;
+        options.user_data = scratch.path() / "user data";
+        options.game_root = make_game(scratch.path() / "Star Wars Empire at War");
+        options.no_dialogs = true;
+        options.mods = true;
+        const auto registry = make_home_registry();
+        const auto ui = make_headless_ui();
+        const auto runner = make_posix_process_runner();
+        Log log(state / "launcher.log");
+        CHECK(run_launcher(options, *registry, *ui, *runner, log) == kExitOk);
+        const auto argv = read(arguments);
+        CHECK(argv.find("--eawr-mod-profile\n") != std::string::npos);
+        CHECK(argv.find("--eawr-launcher-start\n") != std::string::npos);
+        const auto at = argv.find("--eawr-debug-console");
+        CHECK(expected ? at != std::string::npos && argv.compare(at, std::string(expected).size(), expected) == 0
+                       : at == std::string::npos);
+    }
 }
 
 } // namespace
@@ -467,6 +575,9 @@ int main() {
     watches_wake_the_launch_loop();
     child_ends_with_the_launcher();
     whole_run_starts_the_engine_with_the_front_end();
+    old_render_thread_requests_are_ignored();
+    debug_console_switch_reaches_the_game();
+    g_failures += error_report_failures(Scratch().path());
     if (g_failures == 0) std::cout << "linux launcher contracts: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

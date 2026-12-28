@@ -120,6 +120,10 @@ struct SkirmishMatchPolicy {
 };
 
 inline constexpr std::uint32_t player_flag_commandable = 1U;
+// AB-45: this owner's "abilities default to autofire" preference is off, so its newly created
+// units start on manual. Part of the setup, so replays, saves and multiplayer offers carry it.
+// Absent (the profile default, on) keeps the setup bytes.
+inline constexpr std::uint32_t player_flag_manual_abilities = 2U;
 
 struct Player {
     PlayerId player_id{};
@@ -207,7 +211,9 @@ enum class OrderKind : std::uint8_t {
     attack_detour = 58, // WTA-28: the AI's attack positioning detour, replay opcode 66; the unit's order stays.
     script_fog_reveal = 56, // V-25 Lua FogOfWar.Reveal and Undo_Reveal: replay opcode 67, no unit list.
     script_poll_creations = 59, // TL-20: a script's poll of its waiting Reinforce_Unit blocks, replay opcode 69, no unit order.
+    script_force_weather = 61, // WLEN-13 Lua Force_Weather: replay opcode 71, no unit order.
     script_debit = 60, // WGA-100 (#10169): a script's debit of any player, replay opcode 70, no unit order.
+    script_enable_behavior = 62, // TL-29 Lua Enable_Behavior(number, state): replay opcode 72, no unit order.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -675,11 +681,14 @@ inline constexpr std::uint64_t script_creation_namespace = std::uint64_t{1} << 6
 // the command's base reference plus k, so a base reference keeps these low bits clear.
 inline constexpr unsigned script_reference_member_bits = 6;
 inline constexpr std::uint64_t script_reference_member_limit = std::uint64_t{1} << script_reference_member_bits;
-// DC-4: the console owns the last instance. Each sequence selects a whole creation block.
+// DC-4: the console owns the last instances. Each sequence selects a whole creation block.
 inline constexpr std::uint64_t console_spawn_instance = (std::uint64_t{1} << 37) - 1;
 inline constexpr std::uint64_t console_spawn_sequence_limit = std::uint64_t{1} << 20;
-[[nodiscard]] constexpr std::uint64_t console_spawn_reference(const std::uint64_t sequence) noexcept {
-    return script_creation_namespace | (console_spawn_instance << (20 + script_reference_member_bits))
+// #9058: command sequences count per issuer, so where several humans play each issuer has an instance of its own, counted down
+// from the last one. Issuer 0 is the battle with one console: every land battle, and every recording made before this.
+inline constexpr std::uint64_t console_spawn_issuer_limit = 256;
+[[nodiscard]] constexpr std::uint64_t console_spawn_reference(const std::uint64_t sequence, const std::uint64_t issuer = 0) noexcept {
+    return script_creation_namespace | ((console_spawn_instance - issuer) << (20 + script_reference_member_bits))
         | (sequence << script_reference_member_bits);
 }
 [[nodiscard]] constexpr bool is_land_console_spawn(const std::uint64_t identity) noexcept {
@@ -809,7 +818,7 @@ struct ScriptSelectablePayload {
 
 // Lua `Set_Garrison_Spawn(flag)` (TL-07): switches the listed object's garrison-spawn flag (FL-13) on or off.
 struct ScriptGarrisonSpawnPayload {
-    bool enabled{true};
+    bool enabled{};
     friend constexpr bool operator==(const ScriptGarrisonSpawnPayload&, const ScriptGarrisonSpawnPayload&) noexcept = default;
 };
 
@@ -834,6 +843,16 @@ struct ScriptMaxSpeedOverridePayload {
     bool set{};
     math::Fixed speed{};
     friend constexpr bool operator==(const ScriptMaxSpeedOverridePayload&, const ScriptMaxSpeedOverridePayload&) noexcept = default;
+};
+
+// Lua `Enable_Behavior(number, state)` (rule TL-29): switches one behaviour service of the listed object. Off adds one to
+// the behaviour's disable counter, on takes one off (never below zero); the service runs while the counter is zero. Only
+// the reveal behaviour (24) has a switch here. Only the object itself is touched. Only the script host issues it.
+inline constexpr std::uint32_t script_behavior_reveal = 24;
+struct ScriptEnableBehaviorPayload {
+    std::uint32_t behavior{script_behavior_reveal};
+    bool enabled{};
+    friend constexpr bool operator==(const ScriptEnableBehaviorPayload&, const ScriptEnableBehaviorPayload&) noexcept = default;
 };
 
 // Lua `Disable_Capture(flag)` (rule SCP-01): true adds one to the listed capture point's disable counter, false takes one
@@ -891,17 +910,22 @@ struct BattleCheatPayload {
 // resume_arrival (OA-05, Lua Resume_Hyperspace_In) releases a held opening arrival. `ability_lock` (WST-41) locks (`flag`) or
 // unlocks `player`'s named `ability` of `type` (NEW_POWER_FOR_ALL, REMOVE_POWER_FROM_ALL), live units included.
 // `reinforcements` blocks (`flag`) or allows `player`'s reinforcement (DISABLE_REINFORCEMENTS); `fog` switches the battle's
-// fog of war off (`flag`) or on for everyone (ENABLE_FOW; no player).
+// fog of war off (`flag`) or on for everyone (ENABLE_FOW; no player). `change_owner` (WST-40) gives the first `count` units of
+// `type`, in ascending identity order, to `player` (CHANGE_OWNER): the units in the battle when the command runs.
+// A `placed` command (WST-55) runs at its sequence's place among the tick's commands of every player: after all with a lower
+// sequence, before all with a higher one. The others of the tick keep their order by player and sequence on each side of it.
 enum class StoryCommand : std::uint8_t {
     victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5, ability_lock = 6, reinforcements = 7,
-    fog = 8,
+    fog = 8, change_owner = 9,
 };
 struct ScriptStoryPayload {
     StoryCommand action{StoryCommand::victory_wait};
     PlayerId player{};
     bool flag{};
-    TypeId type{};       // ability_lock only
+    TypeId type{};         // ability_lock and change_owner only
     std::string ability{}; // ability_lock only
+    std::uint32_t count{}; // change_owner only, at least one
+    bool placed{};
     friend bool operator==(const ScriptStoryPayload&, const ScriptStoryPayload&) noexcept = default;
 };
 // TL-23 (Lua Force_Ability_Recharge): on each listed unit the ability's recharge starts now, with its authored length
@@ -919,10 +943,15 @@ struct ScriptStancePayload {
     friend constexpr bool operator==(const ScriptStancePayload&, const ScriptStancePayload&) noexcept = default;
 };
 
+// WLEN-13 (Lua Force_Weather): the land weather goes on to its next pattern at once.
+struct ScriptForceWeatherPayload {
+    friend constexpr bool operator==(const ScriptForceWeatherPayload&, const ScriptForceWeatherPayload&) noexcept = default;
+};
+
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload, ScriptFogRevealPayload, ScriptPollCreationsPayload, ScriptDebitPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload, ScriptFogRevealPayload, ScriptPollCreationsPayload, ScriptDebitPayload, ScriptForceWeatherPayload, ScriptEnableBehaviorPayload>;
 
 // Battle-wide switches take effect through the command history, without a ledger or a unit.
 [[nodiscard]] constexpr bool battle_switch(const CommandPayload& payload) noexcept {
@@ -1057,6 +1086,8 @@ struct PlayerCommand {
     if (std::holds_alternative<RepairHardpointPayload>(payload)) return OrderKind::repair_hardpoint;
     if (std::holds_alternative<AiReservationDebitPayload>(payload)) return OrderKind::ai_reservation_debit;
     if (std::holds_alternative<ScriptDebitPayload>(payload)) return OrderKind::script_debit;
+    if (std::holds_alternative<ScriptForceWeatherPayload>(payload)) return OrderKind::script_force_weather;
+    if (std::holds_alternative<ScriptEnableBehaviorPayload>(payload)) return OrderKind::script_enable_behavior;
     if (std::holds_alternative<CampaignCreditReleasePayload>(payload)) return OrderKind::campaign_credit_release;
     if (std::holds_alternative<RevealAllPayload>(payload)) return OrderKind::reveal_all;
     if (std::holds_alternative<QuitPayload>(payload)) return OrderKind::intentional_quit;
@@ -1085,7 +1116,7 @@ enum class EventKind : std::uint8_t {
     player_quit = 14, // coordinator-reserved: intentional departure, WBF-48
     manual_target_timeout = 15, // WAD-39: feedback belongs to the requesting player only
     ability_cancelled = 16, // coordinator-reserved, WHZ-23; sequence carries AbilityKind
-    ability_ready = 17, // coordinator-reserved, WHZ-24; sequence carries AbilityKind
+    ability_ready = 17, // WHZ-24, WAB-13: also a finished recharge; sequence carries AbilityKind
     special_weapon_fired = 18, // WSW-22/33: every wrapper pulse; sequence carries source index.
     special_weapon_ready = 19, // WSW-33: source recharge completed while enabled; sequence carries index.
     controller_changed = 20, // ADR-020: one event per transferred live root/member, ordered by ID.
@@ -1110,7 +1141,27 @@ enum class EventKind : std::uint8_t {
     // Lua Change_Owner: `unit` changed owner; player is the new owner and sequence the previous one (like pad_captured, but
     // without the pad capture sounds). The viewer drops the previous owner's selection and control groups on it.
     object_owner_changed = 30,
+    // WAB-11, AB-65: a timed ability of `unit` ran out, or its team's ion shot ended; sequence carries AbilityKind.
+    // A craft names its squadron's container, as the two events above do.
+    ability_finished = 31,
 };
+
+// UA-07: the internal damage kind of a hit, the system Death_Clone entries are keyed by (DG-05). It is not the armor table's
+// damage type. Only kinds a rule names for a delivered hit are listed. `unspecified` is every other hit, an ordinary shot
+// included: which kind the original gives those is unverified (UA-P1).
+enum class DamageKind : std::uint8_t {
+    unspecified = 0,
+    fire = 1,            // LR11-38/39, WLEN-46
+    force_lightning = 2, // WLAB-42
+    force_whirlwind = 3, // WLAB-45, WLAB-48
+    eat = 4,             // WLAB-49
+    crush = 5,           // LC-25
+    infection = 6,       // LR11-26
+};
+// The kind's authored name ("Damage_Fire"); empty for `unspecified`.
+[[nodiscard]] std::string_view damage_kind_name(DamageKind kind) noexcept;
+// The kind an authored damage tag names, ASCII case-insensitive; `unspecified` for any other text.
+[[nodiscard]] DamageKind damage_kind(std::string_view name) noexcept;
 
 enum class RejectReason : std::uint8_t {
     none = 0,
@@ -1160,6 +1211,8 @@ struct Event {
     std::uint32_t hardpoint{}; // hardpoint_destroyed only; encoded as one byte below 255 (see append_event)
     std::uint32_t special_pulse{}; // special_weapon_fired: 0 initial, 1..N continuation.
     SeatId previous_controller{}, controller{}; // controller_changed only; faction owner stays in player.
+    // unit_destroyed only: the killing blow's kind (UA-07). Presentation only: never encoded, hashed or saved.
+    DamageKind damage_kind{DamageKind::unspecified};
     friend constexpr bool operator==(const Event&, const Event&) noexcept = default;
 };
 

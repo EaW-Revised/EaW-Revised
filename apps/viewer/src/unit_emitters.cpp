@@ -28,6 +28,7 @@ UnitEmitters::UnitEmitters(godot::Node3D& host, const vfs::Vfs& filesystem,
           host, [this](const std::string_view name) { return resolve_texture(name); },
           GodotParticleBackend::FogCallbacks{}, warm_policy_limit, warm_texture_limit)),
       registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {
+    backend_->set_emitter_reuse(true);
     backend_->set_merge_additive(GodotParticleBackend::merge_additive_default());
     backend_->set_instanced(GodotParticleBackend::instanced_default());
     // IS-09: only types carrying ION_STUN_EFFECT initialize their ion emitters hidden.

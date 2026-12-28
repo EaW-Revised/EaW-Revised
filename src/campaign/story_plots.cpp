@@ -4,11 +4,11 @@
 #include "eawr/core/text.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <map>
 #include <set>
 #include <utility>
@@ -17,12 +17,7 @@ namespace eawr::campaign {
 namespace {
 namespace story = sim::galactic::story;
 
-std::string lower(std::string_view text) {
-    std::string out(text);
-    for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
-bool same(std::string_view a, std::string_view b) { return lower(a) == lower(b); }
+bool same(std::string_view a, std::string_view b) { return core::iequals(a, b); }
 std::string trimmed(std::string_view text) { return std::string(core::trim_view(text)); }
 
 // WST-05: a token list splits on space, comma, tab and line breaks; TBD is ignored like an empty value.
@@ -250,6 +245,32 @@ StoryMissions load_story_missions(const vfs::Vfs& files, const std::span<const s
         for (const auto& event : subplot.events)
             if (event.type == "STORY_SPACE_TACTICAL" && !event.params[0].empty()) load(event.params[0].front());
     for (const auto& file : named) load(file);
+    return out;
+}
+
+StoryScriptTypes story_script_types(const vfs::Vfs& files, const data::Catalog& catalog, const StoryMissions& missions,
+    std::set<std::string>& load_types) {
+    StoryScriptTypes out;
+    const auto folded = [](const std::string_view name) { return story::upper(core::trim_view(name, " \t\r\n")); };
+    std::map<std::string, std::string> spelling; // folded name -> the first entry of load_types with that name
+    for (const auto& name : load_types) spelling.try_emplace(folded(name), name);
+    for (const auto& [plot, subplots] : missions.plots)
+        for (const auto& sub : subplots) {
+            if (sub.script.empty()) continue;
+            std::set<std::string> named;
+            for (const auto& word : units::story_script_literals(files, sub.script)) {
+                if (word.size() > 128) continue;
+                if (const auto* found = catalog.find(word, data::Category::game_object)) named.insert(found->id);
+            }
+            for (const auto& name : named) {
+                // The catalog's own spelling, so a type the campaign also loads is not named twice.
+                const auto [known, added] = spelling.try_emplace(folded(name), name);
+                if (added) load_types.insert(name);
+                out.by_plot[plot].push_back(known->second);
+            }
+            ++out.scripts;
+            out.names += named.size();
+        }
     return out;
 }
 

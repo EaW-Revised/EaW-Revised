@@ -28,6 +28,12 @@ struct AuthoredSource final {
     std::uint64_t line{};
     bool operator==(const AuthoredSource&) const = default;
 };
+// Where the effective value of one tag was authored; diagnostic provenance as AuthoredSource.
+struct TagSource final {
+    std::string tag;
+    AuthoredSource source;
+    bool operator==(const TagSource&) const = default;
+};
 
 // A model-space point of a named ALO bone: the translation of the bone's bind
 // frame composed root-to-bone in Q24 (docs/unit-data.md), in asset units and

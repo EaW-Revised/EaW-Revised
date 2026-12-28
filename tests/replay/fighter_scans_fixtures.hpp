@@ -5,6 +5,7 @@ void test_member_service_prefix();
 void test_team_target_loss();
 void test_held_member_find();
 void test_same_target_share_cell();
+void test_share_search_count();
 void test_direct_attack_approach();
 void test_serial_attack_point_retarget();
 void test_attack_order_target_loss_hold();

@@ -5,6 +5,7 @@
 #include "live_pose_lookup.hpp"
 #include "eawr/platform/cheat_announcement.hpp"
 #include "settings_store.hpp"
+#include "ability_end_log.hpp"
 #include "laser_clip.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
 #include "eawr/presentation/ui/pads.hpp"
@@ -13,6 +14,7 @@
 #include "frame_timer.hpp"
 
 #include "eawr/platform/live_ai.hpp"
+#include "eawr/presentation/live/land_attack_clips.hpp"
 #include "eawr/presentation/live/land_console.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
@@ -404,6 +406,16 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
             ? lan_message(options_.lan->view()) : core::format_diagnostic(failure);
         save_failure_replay();
         BattleScene::Update update;
+        if (options_.lan && options_.lan->view().load_cancelled) {
+            // A cancellation can already be waiting on the first frame. Let Godot
+            // draw once before tearing down the new scene, as for a manual Leave.
+            // The session has stopped at tick zero and needs no input to return.
+            phase_ = Phase::returning;
+            update.hold = frames_ == 1;
+            quit_ = !update.hold;
+            update.quit = quit_;
+            return UpdateResult::success(std::move(update));
+        }
         update.quit = quit_;
         update.error = simulation_error_ + "\n"
             + (failure_replay_.empty() ? "No replay saved: " + failure_replay_error_ : "Replay saved: " + failure_replay_);
@@ -545,9 +557,11 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     if (auto failure = remember_frame_fog(latest, population, renderer, visible_now, drawn_now, immediate, observations)) return UpdateResult::failure(std::move(*failure));
     bookkeeping_lap.mark(bookkeeping_trace::fog);
     render_clock_.observe(latest->completed_tick());
-    if (options_.fixture != "attract") population.defer_unit_sample(render_clock_.sample());
+    if (!live_session::is_attract(options_)) population.defer_unit_sample(render_clock_.sample());
     population.pose_pending_units(renderer, pose_workers_);
     advance_frame_visibility(latest, alive_now, drawn_now, immediate);
+    // WSU-65: input still runs while paused and does not speed up with the battle.
+    hover_highlight_.advance(hover_targets_, alive_now, delta);
     std::vector<sim::EntityId> fading_entities;
     collect_frame_fades(latest, drawn_now, fading_entities);
     bookkeeping_lap.mark(bookkeeping_trace::visibility);
@@ -595,7 +609,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     FrameTimer pose_timer(trace_frames_ ? &pose_ms_ : nullptr);
     compose_frame_beacons(latest, live);
     for (auto& request : take_sub_object_hide_requests()) {
-        script_sound_silent_.insert_or_assign(request.entity, request.hidden);
+        script_sound_silence_.request(request.entity, request.hidden);
         if (request.sub_object) {
             auto key = std::make_pair(request.entity, core::to_lower(request.name));
             pending_sub_object_hides_.insert_or_assign(std::move(key), std::move(request));
@@ -606,20 +620,12 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
         return population.hide_sub_object(request.entity, request.name, request.hidden)
             || snapshot_index_.instance(request.entity) == nullptr;
     });
-    std::erase_if(script_sound_silent_, [&](const auto& entry) { return snapshot_index_.instance(entry.first) == nullptr; });
-    // TL-14, TL-17, WR-37: the original shows the model and un-silences the attached sound in one step at an arrival's
-    // show (or its cancel). The sim clears its script hide there, so a silence the script set ends once the sim's hide
-    // was seen and has ended; a newer Hide(true) the sim has not applied yet keeps its silence.
-    std::erase_if(script_sound_silent_, [&](const auto& entry) {
-        if (snapshot_index_.is_script_hidden(entry.first)) {
-            script_hidden_seen_.insert(entry.first);
-            return false;
-        }
-        return script_hidden_seen_.erase(entry.first) != 0 && entry.second;
-    });
-    std::erase_if(script_hidden_seen_, [&](const sim::EntityId entity) { return !script_sound_silent_.contains(entity); });
+    script_sound_silence_.observe([&](const sim::EntityId entity) { return snapshot_index_.instance(entity) != nullptr; },
+        [&](const sim::EntityId entity) { return snapshot_index_.is_script_hidden(entity); });
     // Growth can follow the normal idle pass. Refresh its new palettes once before live posing.
     population.pose_pending_units(renderer, pose_workers_);
+    // The idle pass leaves hidden ships alone; the ones this frame's list shows again are posed now.
+    population.pose_shown_units(renderer, live, pose_workers_);
     record_draw_digest(live, clip_poses, latest->completed_tick());
     // Later opacity/turret consumers read this frame's stable composition.
     arrival_slots_.population = nullptr;
@@ -633,7 +639,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     for (const auto& beacon : latest->visible_beacons(player_)) {
         const auto slot = beacon_ships_.find(beacon.player);
         if (slot == beacon_ships_.end()) continue;
-        const auto colour = owner_ui_colour(beacon.player);
+        const auto colour = beacon_colour(beacon);
         if (!colour) continue;
         const std::array<float, 3> rgb{(*colour)[0] / 255.0F, (*colour)[1] / 255.0F, (*colour)[2] / 255.0F};
         for (const auto entity : population.live_ship_entities(slot->second)) renderer.set_beacon_style(entity, rgb);
@@ -795,9 +801,11 @@ void LiveSessionView::collect_frame_events(const std::shared_ptr<const sim::tact
                 const auto memory = fog_ghosts_.states().find(event.unit);
                 if (memory != fog_ghosts_.states().end() && memory->second.ghost) continue;
             }
-            const auto clone = death_clones_.find(event.unit);
             const auto pose = last_poses_.find(event.unit);
-            if (clone == death_clones_.end() || pose == last_poses_.end()) continue;
+            if (pose == last_poses_.end()) continue;
+            bind_damage_clone(event.unit, pose->second.ship, event.damage_kind);
+            const auto clone = death_clones_.find(event.unit);
+            if (clone == death_clones_.end()) continue;
             // UA-13: the copy of an object built on a build pad is destroyed at once.
             if (clone->second.own_type && pad_built_units_.contains(event.unit)) continue;
             ActiveClone active{event.unit, record.tick, pose->second, std::nullopt};
@@ -829,6 +837,12 @@ void LiveSessionView::observe_frame_ability_lights(const std::shared_ptr<const s
             static_cast<void>(added);
             row->second.max_frames = std::max(row->second.max_frames, instance.ion_stun_frames);
         }
+        // AB-51: one line per ability that went off. An online player reads only their own units' lines.
+        if (!options_.lan || instance.owner == options_.player)
+            for (const tactical::AbilityStatus& status : instance.abilities)
+                if (ability_end_log::fresh(status, ability_ends_logged_))
+                    godot::UtilityFunctions::print(godot::String::utf8(
+                        ability_end_log::line(instance.entity_id, unit_type_name(instance.type_id), status).c_str()));
         if (!squadron_members_.contains(instance.entity_id)) continue;
         for (const tactical::AbilityStatus& status : instance.abilities) {
             if (status.kind != tactical::AbilityKind::ion_cannon_shot) continue;
@@ -841,6 +855,7 @@ void LiveSessionView::observe_frame_ability_lights(const std::shared_ptr<const s
             row.on = status.active;
         }
     }
+    ability_ends_logged_ = latest->completed_tick();
     // WSD-02/WSD-08: the self-destruct light follows the published countdown (frozen snapshot only).
     if (tables_) for (const auto& record : battle_frame_.reached) for (const auto& event : record.combat_events) {
         if (event.kind != tactical::CombatEventKind::heal_pulse) continue;
@@ -862,12 +877,18 @@ void LiveSessionView::observe_frame_ability_lights(const std::shared_ptr<const s
             return value == tactical::HealingLightKind::linear_pulse ? light_effect::Kind::linear_pulse
                 : light_effect::Kind::color_flash;
         };
-        healing_lights_[event.shooter] = {kind(heal.heal_owner_light_kind), colour(heal.heal_owner_colour), birth,
-            static_cast<double>(heal.heal_owner_light_frames), heal.heal_owner_light_pulses, colour(heal.heal_owner_colour2)};
+        // ABG-02: the self-destruct light (WSD-11) occupies the object like a healing light does.
+        const auto start_light = [&](const sim::EntityId entity, const light_effect::State& requested) {
+            const auto countdown = self_destruct_lights_.find(entity);
+            if (countdown != self_destruct_lights_.end() && light_effect::active(countdown->second.state, birth)) return;
+            light_effect::start_if_free(healing_lights_[entity], requested);
+        };
+        start_light(event.shooter, {kind(heal.heal_owner_light_kind), colour(heal.heal_owner_colour), birth,
+            static_cast<double>(heal.heal_owner_light_frames), heal.heal_owner_light_pulses, colour(heal.heal_owner_colour2)});
         // WSH-10: zero-range self-healing presents owner effects only.
         if (heal.heal_range.raw() > 0)
-            healing_lights_[event.target] = {kind(heal.heal_target_light_kind), colour(heal.heal_target_colour), birth,
-                static_cast<double>(heal.heal_target_light_frames), heal.heal_target_light_pulses, colour(heal.heal_target_colour2)};
+            start_light(event.target, {kind(heal.heal_target_light_kind), colour(heal.heal_target_colour), birth,
+                static_cast<double>(heal.heal_target_light_frames), heal.heal_target_light_pulses, colour(heal.heal_target_colour2)});
     }
     std::erase_if(healing_lights_, [&](const auto& light) {
         return !space::find_instance(*latest, light.first)
@@ -991,8 +1012,10 @@ void LiveSessionView::publish_frame_snapshot(const std::shared_ptr<const sim::ta
         const std::optional<std::uint64_t>& lost_through) {
     // Discard the old story camera poses before releasing the snapshot behind their instance pointers.
     poses_.clear();
+    ++battle_frame_.number;
     battle_frame_.previous = previous;
     battle_frame_.latest = latest;
+    base_power_clips_.observe(latest->instances(), latest->completed_tick());
     if (scheduler_) {
         scheduler_->present_snapshot(latest->completed_tick());
         if (options_.lan && lost_through) scheduler_->present_event_gap(*lost_through);
@@ -1168,13 +1191,19 @@ std::optional<core::Diagnostic> LiveSessionView::remember_frame_fog(const std::s
                 fog_lookup_ready = true;
             }
             const auto unit = tables_->find(placed_ships_[*ship].object_id);
-            const bool capture = unit && unit->capture_point;
+            const bool capture = unit && fog_capture_point(*unit);
             const auto neutral = neutral_fog_poses_.find(instance.type_id);
             const std::span<const animation::BonePose> neutral_pose = neutral != neutral_fog_poses_.end()
                 ? std::span<const animation::BonePose>(neutral->second) : std::span<const animation::BonePose>{};
+            // WBS-04: an object is first known in the damage stage it starts the battle in.
+            std::optional<std::uint32_t> initial_stage;
+            if (initial_world) {
+                initial_stage = unit ? ui::admitted_alternate(ui::damage_alternate(unit->damage_stages, 1.0),
+                    population.live_highest_alternate(*ship)).value_or(0U) : 0U;
+            }
             if (!population.remember_fog_model(renderer, instance.entity_id, *ship,
                 capture ? neutral_pose : std::span<const animation::BonePose>{},
-                capture ? neutral_fog_colour_ : std::nullopt, initial_world != nullptr)) return frame_failure(population.failure());
+                capture ? neutral_fog_colour_ : std::nullopt, initial_stage)) return frame_failure(population.failure());
         }
         const auto fog = session_->fog_at(latest->completed_tick());
         fog_ghosts_.advance(observations, [&](const std::array<double, 3>& position) {
@@ -1214,7 +1243,7 @@ void LiveSessionView::advance_frame_visibility(const std::shared_ptr<const sim::
                     return handler.kind == tactical::SpecialAbilityKind::stealth;
                 });
                 if (cloak != handlers.end()) stealth_blends_[instance.entity_id].service(instance.stealth_on,
-                    to_float(cloak->stealth_transition));
+                    to_float(cloak->stealth_transition), instance.stun_revealed);
             }
         }
         nebula_blend_tick_ = latest->completed_tick();
@@ -1326,6 +1355,10 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
         const std::vector<live::LiveUnitPose>& spinning,
         std::vector<BattleScene::LivePose>& live,
         std::vector<BattleScene::LiveClipPose>& clip_poses) {
+    std::vector<sim::EntityId> next_riders;
+    const auto waiting_for_rope = [&](const auto& unit) {
+        return std::ranges::find(next_riders, unit.entity) != next_riders.end();
+    };
     if (session_ && land_content_) {
         if (!land_playback_started_) {
             land_transports_.clear();
@@ -1334,7 +1367,11 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
             land_playback_started_ = true;
         }
         const auto presented = static_cast<std::uint64_t>(std::max(0.0, std::floor(presented_tick_)));
-        const auto count = session_->land_motion_through(land_playback_tick_, presented, land_motion_buffer_);
+        const auto count = session_->land_motion_through(land_playback_tick_, presented, land_motion_buffer_,
+            battle_frame_.latest->completed_tick() > presented ? &next_riders : nullptr);
+        // #12814. Keep the newly bound slots ready, but do not draw or pick a rider at
+        // its logical ground position before playback can place it on the carrier.
+        if (!next_riders.empty()) std::erase_if(visible_, waiting_for_rope);
         for (std::size_t index = 0; index < count; ++index) {
             const auto& frame = land_motion_buffer_[index];
             advance_land_playback(population, frame);
@@ -1353,6 +1390,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
     for (const auto* drawn : {&poses, &spinning}) {
         auto remembered = last_poses_.begin();
         for (const live::LiveUnitPose& pose : *drawn) {
+            if (!next_riders.empty() && waiting_for_rope(pose)) continue;
             const bool standing = !land_content_ && pose.instance != nullptr && !pose.spinning;
             ComposedUnit unit;
             if (const ComposedUnit* kept = standing ? composed_memo_.find(pose.entity) : nullptr) {
@@ -1401,13 +1439,26 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
             placed.yaw_degrees = values[3];
             placed.roll_degrees = values[4];
             placed.pitch_degrees = values[5];
-            if (const auto land = land_playback_.find(pose.entity); land != land_playback_.end() && land->second.initialized
+            const auto land = land_playback_.find(pose.entity);
+            if (land != land_playback_.end() && (land->second.initialized || land->second.flight.sampled)) {
+                if (land->second.rope_position && land->second.tick == land_playback_tick_) {
+                    const auto& point = *land->second.rope_position;
+                    const auto x = scene::fixed_from_binary32(point[0]), y = scene::fixed_from_binary32(point[1]),
+                        z = scene::fixed_from_binary32(point[2]);
+                    if (x && y && z) placed.position = {x.value(), y.value(), z.value()};
+                }
+                if (const auto roll = scene::fixed_from_binary32(land->second.roll); roll) {
+                    if (const auto combined = sim::math::add(placed.roll_degrees, roll.value()); combined)
+                        placed.roll_degrees = combined.value();
+                }
+            }
+            if (land != land_playback_.end() && land->second.initialized
                 && population.land_clip(*ship, land->second.type)) {
                 const auto& playback = land->second;
                 const auto locomotion = [](const std::size_t type) {
                     // Idle, shots and deployment have independent clocks. In particular
                     // a held or unaligned deployment must not advance between publications.
-                    return type != animation::clip_types::idle && type != animation::clip_types::attack
+                    return type != animation::clip_types::idle && live::clip_variant_type(type) != animation::clip_types::attack
                         && type != animation::clip_types::attack_idle;
                 };
                 const double fraction = !playback.deployment_clip()
@@ -1439,11 +1490,11 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                         playback.outgoing_rate, playback.outgoing_loop), animation::land_clip_subdivisions};
                     request.land_blend = playback.blend.weight(playback.tick, fraction);
                 }
-                clip_poses.push_back(request);
-                if (const auto roll = scene::fixed_from_binary32(playback.roll); roll) {
-                    if (const auto combined = sim::math::add(placed.roll_degrees, roll.value()); combined)
-                        placed.roll_degrees = combined.value();
+                if (playback.layer) {
+                    request.land_layer = playback.layer;
+                    request.layer_position = {playback.layer_position, animation::land_clip_subdivisions};
                 }
+                clip_poses.push_back(request);
             } else if (options_.land) {
                 // A newly visible slot can precede its first motion sample. Pose all
                 // its skinned pieces now, without starting the member's clip clock.
@@ -1517,6 +1568,36 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                     clip_poses.push_back({*ship, {static_cast<std::uint64_t>(frame * subdivisions), subdivisions}, 0.0F});
                 }
             }
+            // UA-05, FC-61: a turret object without base power switches off, and on again when the power is back. The turret
+            // angles it holds are applied on top, as for any other clip.
+            if (const auto* down = population.base_power_clip(*ship, animation::clip_types::power_down),
+                    * up = population.base_power_clip(*ship, animation::clip_types::power_up);
+                (down || up) && !unit.construction && pose.instance != nullptr) {
+                const auto clip = [](const animation::Player* player) {
+                    return player ? live::BasePowerClip{player->playable_frames(), player->frames_per_second()} : live::BasePowerClip{};
+                };
+                if (const auto power = base_power_clips_.pose(pose.entity, presented_tick_, clip(down), clip(up))) {
+                    constexpr std::uint32_t subdivisions = 64;
+                    clip_poses.push_back({*ship, {static_cast<std::uint64_t>(power->frame * subdivisions), subdivisions}, 0.0F});
+                    clip_poses.back().power_type = power->up ? animation::clip_types::power_up : animation::clip_types::power_down;
+                }
+            }
+            // WBS-03/04: every other type with damage stages follows them; a dummy pad has no hull and is whole.
+            // The model decides which stages exist; the sounds ask for the same answer (damage_stage_highest).
+            const auto highest = unit.construction ? std::nullopt : population.live_highest_alternate(*ship);
+            if (highest && pose.instance != nullptr) {
+                const auto named = presentation_types_.find(pose.instance->type_id);
+                if (named != presentation_types_.end() && !named->second->under_construction) {
+                    const auto& durability = pose.instance->durability;
+                    const double health = durability && durability->max_hull.raw() > 0
+                        ? static_cast<double>(durability->hull.raw()) / static_cast<double>(durability->max_hull.raw()) : 1.0;
+                    if (!named->second->damage_stages.empty()) {
+                        damage_stage_highest_.insert_or_assign(pose.instance->type_id, highest);
+                        placed.damage_alternate = ui::admitted_alternate(
+                            ui::damage_alternate(named->second->damage_stages, health), highest);
+                    }
+                }
+            }
             // A spinning craft (#447) is dead: no DEFEND shell.
             placed.defend_active = options_.defend && !pose.spinning;
             if (pose.instance != nullptr) {
@@ -1551,8 +1632,8 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                 }
             }
             // #76 AB-31 (UA-06): the S-foils follow SPOILER_LOCK. A switch starts the other clip at the
-            // frame that mirrors the running clip's remaining frames, at the type's deployment rate
-            // (1.0 for the X-wing; retail's 1/30 s blend is not drawn), and it holds its last frame.
+            // frame that mirrors the running clip's remaining frames, at the type's Deployment_Anim_Rate
+            // (retail's 1/30 s blend is not drawn), and it holds its last frame.
             // A craft spinning away (#447) keeps the S-foils it died with.
             if (const animation::Player* deploy = population.live_clip(*ship);
                 deploy != nullptr && (pose.instance != nullptr || pose.spinning) && population.live_clip(*ship, true) != nullptr) {
@@ -1564,27 +1645,21 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                         if (ability.kind == tactical::AbilityKind::spoiler_lock && ability.active) on = true;
                     }
                 }
-                const auto frame_of = [&](const SFoil& state) {
+                const auto clip_of = [&](const SFoil& state) {
                     const animation::Player* player = population.live_clip(*ship, state.alternate);
-                    const double frames = player->playable_frames();
-                    const double elapsed = std::max(0.0, presented_tick_ - state.since);
-                    const double frame = state.start_frame
-                        + elapsed * player->frames_per_second() / tactical::logical_frames_per_second;
-                    return std::pair{std::min(frame, std::max(0.0, frames - 1.0)), player->playable_frames()};
+                    return animation::SFoilClip{player->playable_frames(), player->frames_per_second()};
                 };
                 if (on != foil.on) {
-                    std::int64_t start = 0;
-                    if (foil.started) {
-                        const auto [frame, count] = frame_of(foil);
-                        start = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(frame) - 1;
-                    }
-                    foil = SFoil{on, true, !on, presented_tick_, static_cast<std::uint32_t>(std::max<std::int64_t>(start, 0))};
+                    const auto named = presentation_types_.find(pose.instance->type_id);
+                    const double rate = named == presentation_types_.end() ? 1.0
+                        : static_cast<double>(named->second->deployment_anim_rate.raw()) / sim::math::Fixed::scale;
+                    foil = animation::s_foil_switched(foil, clip_of(foil), on, presented_tick_,
+                        tactical::logical_frames_per_second, rate);
                     ++sfoil_switches_;
                 }
                 if (foil.started) {
                     constexpr std::uint32_t subdivisions = 64;
-                    const auto [frame, count] = frame_of(foil);
-                    static_cast<void>(count);
+                    const double frame = animation::s_foil_frame(foil, clip_of(foil), presented_tick_, tactical::logical_frames_per_second);
                     clip_poses.push_back({*ship, {static_cast<std::uint64_t>(frame * subdivisions), subdivisions}, 0.0F,
                                           foil.alternate});
                 }
@@ -1895,6 +1970,11 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
                     healing_light_samples_.push_back({pose.entity, presented_tick_, effect->second.start_frame,
                         effect->second.kind, effect->second.pulses, scale});
             }
+        // WSU-65: the unit under the pointer brightens; its flashes multiply this light too.
+        if (hover_highlight_.active() != 0) {
+            const float hover = hover_highlight_.multiplier(pose.entity, hover_highlight_scale_);
+            for (float& channel : scale) channel *= hover;
+        }
         if (retain_scales) visual_scales.emplace_hint(visual_scales.end(), pose.entity, scale);
         std::optional<std::array<std::uint8_t, 3>> participant_model;
         if (options_.borrowed_battle && pose.instance) {
@@ -1998,8 +2078,6 @@ void LiveSessionView::apply_frame_shield_flashes(BattleScene& population,
         }
     }
     const auto& visual_scales = *scales_in_use;
-    // #427: the shield shells' clock is the presentation clock (seconds).
-    population.set_shield_time(renderer, static_cast<float>(presented_tick_ / tactical::logical_frames_per_second));
     // #427/#438 BP-21: opt-in only. A hit the shield took whole starts the colour flash at the tick's
     // start (as its particles are born, BattleEffects), restarting a running one: its own
     // surfaces' light scale RGB starts at Shield_Flash_Scale and returns linearly to 1 over
@@ -2092,7 +2170,14 @@ void LiveSessionView::publish_frame_instances(const std::shared_ptr<const sim::t
             fog_ghost_rows_.push_back("{\"tick\": " + std::to_string(latest->completed_tick())
                 + ", \"entity\": " + std::to_string(observation.entity) + ", \"visible\": "
                 + (observation.visible ? "true" : "false") + ", \"ghost\": " + (ghost && pieces ? "true" : "false")
-                + ", \"pieces\": " + std::to_string(pieces) + ", \"light_scale\": " + (ghost ? "0.5" : "1.0") + "}");
+                + ", \"pieces\": " + std::to_string(pieces) + ", \"stage\": " + [&] {
+                    const auto stage = population.fog_model_alternate(observation.entity);
+                    return stage ? std::to_string(*stage) : std::string("null");
+                }() + ", \"neutral_colour\": " + [&] {
+                    const auto colour = population.fog_model_neutral_colour(observation.entity);
+                    return colour ? "[" + std::to_string((*colour)[0]) + ", " + std::to_string((*colour)[1]) + ", "
+                        + std::to_string((*colour)[2]) + "]" : std::string("null");
+                }() + ", \"light_scale\": " + (ghost ? "0.5" : "1.0") + "}");
         }
     }
     update.instances.emplace();
@@ -2250,6 +2335,7 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
     console_sequences_.scheduler = scheduler_.get();
     console_sequences_.player = player_;
     facts.me = player_;
+    facts.seat = options_.controller_seat.value;
     for (const auto& player : setup_->players) {
         const auto display = console_faction_display_.find(player.player_id);
         presentation::console::BattlePlayer row{player.player_id, player_faction(player.player_id), player.commandable(),
@@ -2287,7 +2373,9 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
                 && !economy_.disabled_types.contains(id);
             if (!spawnable) continue;
             const auto display = console_type_display_.find(type.id);
-            types.push_back({id, type.id, true, has_space_model(type), display == console_type_display_.end() ? std::string{} : display->second});
+            const auto body = space_console_body(type);
+            types.push_back({id, type.id, true, body.drawable,
+                display == console_type_display_.end() ? std::string{} : display->second, body.creatable});
         }
         console_types_ = std::move(types);
     }
@@ -2299,10 +2387,30 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
         row.owner = owner;
         if (const auto display = console_type_display_.find(row.type_name); display != console_type_display_.end()) row.display = display->second;
         if (const auto* instance = snapshot_index_.instance(entity); instance != nullptr && instance->durability && instance->durability->max_hull.raw() > 0)
-            row.health_percent = static_cast<int>(instance->durability->hull.raw() * 100 / instance->durability->max_hull.raw());
+            row.health_percent = static_cast<int>(static_cast<double>(instance->durability->hull.raw()) * 100.0
+                / static_cast<double>(instance->durability->max_hull.raw()));
         return row;
     };
-    for (const auto& unit : visible_) facts.units.push_back(describe(unit.entity, unit.type, unit.owner));
+    // On land a body answers to its squad's id, the one a click selects and the pointer shows. As there, a body whose squad is
+    // out of sight keeps its own.
+    const auto& seen = snapshot_index_.visible();
+    std::set<sim::EntityId> squads;
+    for (const auto& unit : visible_) {
+        const auto squad = facts.space ? squadron_of_.end() : squadron_of_.find(unit.entity);
+        const auto* root = squad == squadron_of_.end() || (unit.hostile && !(options_.reveal && !local_reveal())
+                && !std::binary_search(seen.begin(), seen.end(), squad->second)) ? nullptr : snapshot_index_.instance(squad->second);
+        if (root == nullptr) facts.units.push_back(describe(unit.entity, unit.type, unit.owner));
+        else if (squads.insert(squad->second).second) {
+            auto row = describe(squad->second, root->type_id, root->owner);
+            // A company type has no row among the units: the squad goes by the name of its first body in sight.
+            if (row.type_name.empty()) {
+                auto body = describe(unit.entity, unit.type, unit.owner);
+                row.type_name = std::move(body.type_name);
+                row.display = std::move(body.display);
+            }
+            facts.units.push_back(std::move(row));
+        }
+    }
     facts.selection.assign(selection.begin(), selection.end());
     // A selected unit the frame did not list (no composed ship yet) is still the player's: `kill` and `selected` act on it.
     for (const auto entity : facts.selection) {

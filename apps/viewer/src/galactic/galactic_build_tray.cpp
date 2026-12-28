@@ -181,7 +181,7 @@ void GalacticBuildTray::load(GalacticMode::State& state) {
         }
     }
     if (type_count_ != state.production_art.size()) {
-        types_ = viewer::galactic::build_tray_types(state.production_art);
+        types_ = viewer::galactic::build_tray_types(state.production_art.map());
         type_count_ = state.production_art.size();
         // GBT-12: a grouping patch that names types the loaded mod lacks is stale; one note per loaded type set.
         if (const auto stale = tray::stale_assignments(groups_.definition, types_); stale != 0) {
@@ -528,6 +528,15 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
         back_layers_ = layers(bar, {Rect2(left_inset, 0.0F, size.x - left_inset - right_inset, size.y)});
         back_sample_ = sample;
         back_rows_ = sample_rows;
+        // GBT-28: and over the gap up to a row that rode up out of the bar's frame, with the slot box's uppermost rows at
+        // the size they have on the bar: the whole box squeezed into the gap would show its lower edge there.
+        if (replacing_ && joint_.has_area())
+            layers(Rect2(bar.position, Vector2(bar.size.x, std::min(bar.size.y, joint_.size.y))),
+                {Rect2(joint_.position - panel_rect_.position, joint_.size)});
+        for (const Rect2& side : joint_sides_)
+            if (replacing_ && side.has_area())
+                layers(Rect2(bar.position, Vector2(bar.size.x, std::min(bar.size.y, side.size.y))),
+                    {Rect2(side.position - panel_rect_.position, side.size)});
         // The frame: the bar's art in the band just above its slots (its top edge), around the panel.
         if (back_layers_ != 0 && frame > 0.0F) {
             const float side = size.y - 2.0F * frame;
@@ -919,8 +928,8 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
     const auto& choices = state.selected_hud.choices;
     const auto found = state.command_buttons.find(layout_->entry_template);
     // GBT-07: a planet that is not the local player's has no choices, so no handle and no tray; the open state is kept.
-    // A script filter that hides every card keeps both (docs/ui/tray-lua-api.md). GBT-27: replacing the bar, a tray that
-    // is narrower than the bar stays up empty, so the bar does not widen between planets.
+    // A script filter that hides every card keeps both (docs/ui/tray-lua-api.md). GBT-27: replacing the bar, the tray
+    // stays up empty, also with no planet selected.
     const bool replace = replace_wanted();
     const bool empty = !state.selected_hud.has_choices;
     if ((empty && !replace) || state.choice_buttons.empty() || found == state.command_buttons.end()) { hide_all(); return; }
@@ -947,6 +956,8 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
             const Rect2 rect(button->get_position(), button->get_size());
             bar_ = bar_ ? bar_->merge(rect) : rect;
         }
+        // The first updates run before the bar has placed its slots: there is no place to take yet, so ask again next time.
+        if (bar_ && !bar_->has_area()) { hide_all(); return; }
         const auto* component = state.command_catalog.find(layout_->entry_template);
         const auto* anchor = state.command_anchors.find(layout_->entry_template);
         if (!bar_ || !component || !anchor) { bar_.reset(); restore_bar(); return; }
@@ -1005,6 +1016,8 @@ std::string GalacticBuildTray::report_json() const {
         << ",\"full_width\":" << (replacing_ ? full_width_ : 0.0F)
         << ",\"strip_height\":" << (replacing_ ? strip_height_ : 0.0F)
         << ",\"riding_dy\":" << (replacing_ ? riding_dy_ : 0.0F)
+        << ",\"queue_gap\":" << (replacing_ && beside_row(panel_rect_.size.x) ? row_between_->gap : 0.0F)
+        << ",\"row_under_queues\":" << (replacing_ && under_row(panel_rect_.size.x) ? "true" : "false")
         << ",\"planet_info_lift\":" << (replacing_ ? planet_info_lift_ : 0.0F)
         << ",\"art_holes\":" << (state_ && state_->command_bar ? state_->command_bar->art_holes().size() : std::size_t{0})
         << ",\"omitted\":" << omitted_
@@ -1046,8 +1059,11 @@ std::string GalacticBuildTray::report_json() const {
                 static_cast<float>((band.y1 - band.y0) * placement.scale)));
         }
     }
+    out << "],\"joint_rect\":";
+    rect_json(replacing_ && joint_.has_area() && state_ && state_->command_bar
+        ? Rect2(state_->command_bar->get_global_position() + joint_.position, joint_.size) : Rect2());
     // The slots of choices the collapsed rows leave out, and the planet info button, where they really are.
-    out << "],\"parked_slots\":[";
+    out << ",\"parked_slots\":[";
     std::size_t parked{};
     for (std::size_t index = 0; replacing_ && state_ && index < slots_.size(); ++index) {
         const auto choice = state_->displayed_choices.find(slot_names_[index]);

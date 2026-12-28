@@ -245,7 +245,7 @@ void foc_barrage_buttons(eawr::units::LoadInput input) {
                 "RG-03: both stock ships show an enabled BARRAGE button");
             if (bar.buttons.empty()) continue;
             const auto click = ui::ability_click(bar.buttons.front(), false, buttons);
-            expect(click && click->targeted, "AB-09: stock BARRAGE click requests a world target");
+            expect(click && click->targeted, "CBA-09: stock BARRAGE click requests a world target");
             if (!click) continue;
             ui::TacticalIntent intent;
             intent.verb = ui::TacticalVerb::ability; intent.units = click->units;

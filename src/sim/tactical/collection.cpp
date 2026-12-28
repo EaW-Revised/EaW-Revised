@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <stdexcept>
 
 namespace eawr::sim::tactical::detail {
 namespace {
@@ -108,11 +109,49 @@ void append_box(std::vector<std::uint8_t>& bytes, const CullBox& box) {
 
 } // namespace
 
+CollectionTree::Link* CollectionTree::Links::find(const EntityId id) noexcept {
+    const auto found = std::lower_bound(entries_.begin(), entries_.end(), id,
+        [](const Entry& entry, const EntityId value) { return entry.id < value; });
+    return found != entries_.end() && found->id == id ? &found->link : nullptr;
+}
+
+const CollectionTree::Link* CollectionTree::Links::find(const EntityId id) const noexcept {
+    const auto found = std::lower_bound(entries_.begin(), entries_.end(), id,
+        [](const Entry& entry, const EntityId value) { return entry.id < value; });
+    return found != entries_.end() && found->id == id ? &found->link : nullptr;
+}
+
+const CollectionTree::Link& CollectionTree::Links::at(const EntityId id) const {
+    const auto* link = find(id);
+    if (link == nullptr) throw std::out_of_range("collection tree link");
+    return *link;
+}
+
+CollectionTree::Link& CollectionTree::Links::at(const EntityId id) {
+    auto* link = find(id);
+    if (link == nullptr) throw std::out_of_range("collection tree link");
+    return *link;
+}
+
+void CollectionTree::Links::insert_or_assign(const EntityId id, const Link& link) {
+    const auto place = entries_.empty() || entries_.back().id < id ? entries_.end()
+        : std::lower_bound(entries_.begin(), entries_.end(), id,
+            [](const Entry& entry, const EntityId value) { return entry.id < value; });
+    if (place != entries_.end() && place->id == id) place->link = link;
+    else entries_.insert(place, Entry{id, link});
+}
+
+void CollectionTree::Links::erase(const EntityId id) {
+    const auto found = std::lower_bound(entries_.begin(), entries_.end(), id,
+        [](const Entry& entry, const EntityId value) { return entry.id < value; });
+    if (found != entries_.end() && found->id == id) entries_.erase(found);
+}
+
 CollectionTree::CollectionTree() : nodes_(1) {}
 
 const CullBox* CollectionTree::bounds(const EntityId id) const noexcept {
-    const auto found = links_.find(id);
-    return found != links_.end() ? &found->second.bounds : nullptr;
+    const auto* link = links_.find(id);
+    return link != nullptr ? &link->bounds : nullptr;
 }
 
 void CollectionTree::attach(const std::int32_t node, const EntityId id) {
@@ -144,7 +183,7 @@ std::int32_t CollectionTree::containing(const std::int32_t node, const CullBox& 
 }
 
 void CollectionTree::add(const EntityId id, const CullBox& bounds) {
-    links_[id] = Link{bounds, 0};
+    links_.insert_or_assign(id, Link{bounds, 0});
     auto node = containing(0, bounds);
     if (node < 0) node = 0;
     attach(node, id);
@@ -152,10 +191,10 @@ void CollectionTree::add(const EntityId id, const CullBox& bounds) {
 }
 
 void CollectionTree::remove(const EntityId id) {
-    const auto found = links_.find(id);
-    if (found == links_.end()) return;
-    detach(found->second.node, id);
-    links_.erase(found);
+    const auto* link = links_.find(id);
+    if (link == nullptr) return;
+    detach(link->node, id);
+    links_.erase(id);
 }
 
 // CO-05: a box that leaves its node's box climbs to the first ancestor holding it (or the root)
@@ -212,10 +251,7 @@ void CollectionTree::rebuild() {
         (span <= big_extent_raw ? root.links : big).push_back(id);
     }
     nodes_.assign(1, std::move(root));
-    for (auto& [id, link] : links_) {
-        static_cast<void>(id);
-        link.node = 0;
-    }
+    for (auto& entry : links_) entry.link.node = 0;
     if (!nodes_[0].links.empty()) subdivide(0, nodes_[0].box, 0);
     nodes_[0].links.insert(nodes_[0].links.end(), big.begin(), big.end());
     for (auto& node : nodes_) node.box = expanded(node.box);
@@ -301,9 +337,14 @@ void CollectionTree::collect_node(
 // CO-03: the tree walk's matches, last found first.
 std::vector<EntityId> CollectionTree::collect(const CullBox& query) const {
     std::vector<EntityId> out;
+    collect(query, out);
+    return out;
+}
+
+void CollectionTree::collect(const CullBox& query, std::vector<EntityId>& out) const {
+    out.clear();
     collect_node(0, query, false, out);
     std::reverse(out.begin(), out.end());
-    return out;
 }
 
 void CollectionTree::ray_node(const std::int32_t node, const math::Vec3& from, const math::Vec3& to,
@@ -342,10 +383,20 @@ void CollectionTree::append_state(std::vector<std::uint8_t>& bytes) const {
     }
 }
 
-CollectionTree& CollectionTrees::edit(const PlayerId owner) {
+CollectionTree& CollectionTrees::edit(const PlayerId owner, CollectionTrees* const spare) {
     auto& tree = trees_[owner];
-    if (!tree) tree = std::make_shared<CollectionTree>();
-    else if (tree.use_count() != 1) tree = std::make_shared<CollectionTree>(*tree);
+    if (!tree) {
+        tree = std::make_shared<CollectionTree>();
+    } else if (tree.use_count() != 1) {
+        std::shared_ptr<CollectionTree> copy;
+        if (spare != nullptr) {
+            if (const auto kept = spare->trees_.find(owner); kept != spare->trees_.end() && kept->second.use_count() == 1)
+                copy = std::move(kept->second);
+        }
+        if (copy) *copy = *tree; // the nodes, their link lists and the link block keep their memory
+        else copy = std::make_shared<CollectionTree>(*tree);
+        tree = std::move(copy);
+    }
     return *tree;
 }
 
@@ -387,7 +438,7 @@ CollectionTrees::Change CollectionTrees::classify(const Member& member) const {
 }
 
 void CollectionTrees::update(const std::vector<Member>& members, const std::span<const Change> changes,
-    const std::uint64_t frame) {
+    const std::uint64_t frame, CollectionTrees* const spare) {
     // A list that does not pair up with the members is never trusted: the serial update classifies them itself.
     if (changes.size() != members.size()) return update(members, frame);
     // Units gone, or now owned by another player, leave their tree first, in ascending ID.
@@ -403,27 +454,35 @@ void CollectionTrees::update(const std::vector<Member>& members, const std::span
     };
     for (const auto id : gone) {
         const auto owner = owners_->at(id);
-        edit(owner).remove(id);
+        edit(owner, spare).remove(id);
         edit_owners().erase(id);
     }
     for (std::size_t index = 0; index < members.size(); ++index) {
         const auto& member = members[index];
         if (changes[index] == Change::enter) {
             edit_owners().emplace(member.id, member.owner);
-            edit(member.owner).add(member.id, member.bounds);
+            edit(member.owner, spare).add(member.id, member.bounds);
         } else if (changes[index] == Change::moved) {
-            edit(member.owner).moved(member.id, member.bounds);
+            edit(member.owner, spare).moved(member.id, member.bounds);
         }
     }
     for (auto& [owner, tree] : trees_) {
         static_cast<void>(owner);
-        if (tree->service_due(frame)) edit(owner).service(frame);
+        if (tree->service_due(frame)) edit(owner, spare).service(frame);
     }
+    if (spare != nullptr) spare->trees_.clear();
 }
 
 std::vector<EntityId> CollectionTrees::collect(const PlayerId owner, const CullBox& query) const {
+    std::vector<EntityId> out;
+    collect(owner, query, out);
+    return out;
+}
+
+void CollectionTrees::collect(const PlayerId owner, const CullBox& query, std::vector<EntityId>& out) const {
     const auto found = trees_.find(owner);
-    return found != trees_.end() ? found->second->collect(query) : std::vector<EntityId>{};
+    out.clear();
+    if (found != trees_.end()) found->second->collect(query, out);
 }
 
 void CollectionTrees::ray_collect(const PlayerId owner, const math::Vec3& from, const math::Vec3& to,

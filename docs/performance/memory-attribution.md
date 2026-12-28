@@ -215,6 +215,10 @@ load: the sampled private bytes of three GTX runs fell 10.85 -> 8.9-9.0 GB withi
   a byte budget, least recently used first. A texture is decoded once per path while it is held; surfaces of one model
   name their textures back to back, so they hit. The newest entry always stays; a texture over the budget is released
   by the next request. Nothing in what is uploaded changes, only when the CPU copy leaves.
+- **Planned uses.** With the read-ahead on, the cache knows every decision that uploads a surface naming a texture. Over the
+  budget it keeps what the current decision draws and drops the texture needed furthest ahead, and an evicted texture named again within the next 32 decisions (a
+  death clone's hull) goes back to the reader threads, so the compose step does not decode it.
+  The shield textures most ship types share go through the same cache.
 - **Budget.** 512 MiB (`compose_texture_default_budget_bytes`), a constant.
 - **Measured** (GTX 970, 5400 rpm HDD, BFC skirmish, same binary, legs off,on,on,off, 500 ms sampler): sampled private
   peak 10.864 / 10.870 GB without the release against 9.262 / 9.259 GB with it (-1.60 GB); the held CPU payload peaks at

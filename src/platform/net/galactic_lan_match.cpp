@@ -80,6 +80,25 @@ std::vector<net::ChatRole> galactic_chat_roles(const std::vector<net::PeerSeat>&
     return roles;
 }
 
+std::vector<net::MatchPingService::Seat> galactic_ping_roster(const std::vector<net::PeerSeat>& peers,
+                                                             const campaign::GameTick* tick) {
+    const auto roles = galactic_chat_roles(peers, tick);
+    std::vector<net::MatchPingService::Seat> result(peers.size());
+    for (std::size_t i = 0; i < peers.size(); ++i) {
+        result[i].spectator = roles[i] == net::ChatRole::bystander;
+        result[i].seat_id = peers[i].seat.value;
+        if (!tick) continue;
+        if (tick->battle) {
+            for (const auto& seat : tick->battle_seats)
+                if (seat.seat == peers[i].seat) { result[i].player = seat.player; break; }
+        } else if (tick->galaxy) {
+            for (const auto& seat : tick->galaxy->seats())
+                if (seat.seat_id == peers[i].seat) { result[i].player = seat.player; break; }
+        }
+    }
+    return result;
+}
+
 // The live relation of the two peers' players at this tick: one player (co-op) is allied; otherwise the galaxy's
 // ControlRelation; while a child battle runs, its own players_allied for two seated players. Neutral and unknown never ally.
 net::ChatAllianceTable galactic_chat_alliance(const std::vector<net::PeerSeat>& peers, const campaign::GameTick& tick) {
@@ -146,6 +165,10 @@ public:
     bool needs_encoding(std::uint64_t tick, bool end = false) const override { return monitor->needs_encoding(tick, end); }
     core::Result<void> record(std::uint64_t tick, std::string_view hash, std::span<const std::uint8_t> state,
         std::span<const std::uint8_t> input, bool end = false) override { return monitor->record(tick, hash, state, input, end); }
+    core::Result<void> record_owned(std::uint64_t tick, std::string_view hash, std::vector<std::uint8_t> state,
+        std::span<const std::uint8_t> input, bool end = false) override {
+        return monitor->record_owned(tick, hash, std::move(state), input, end);
+    }
     core::Result<void> receive(const net::Received& frame) override { return monitor->receive(frame); }
     core::Result<void> on_input_delay(std::uint64_t delay, std::uint64_t retained) override {
         return monitor->on_input_delay(delay, retained);
@@ -155,6 +178,7 @@ public:
     }
     core::Result<void> on_departure(net::PeerIndex peer, std::uint64_t tick) override { return monitor->on_departure(peer, tick); }
     std::vector<net::PeerIndex> waiting_for_peers() const override { return monitor->waiting_for_peers(); }
+    std::vector<net::PeerIndex> false_match_ends() const override { return monitor->false_match_ends(); }
     bool frozen() const override { return monitor->frozen(); }
     bool ready_for_resync() const override { return monitor->ready_for_resync(); }
     std::optional<std::uint64_t> deferred_resync_frontier() const override { return monitor->deferred_resync_frontier(); }
@@ -215,6 +239,9 @@ public:
         if (recovery_publication_) recovery_publication_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
         if (recovery_begin_) recovery_begin_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
         if (recovery_incident_ && recovery_incident_->result) recovery_incident_->result->set_value(net::GalacticRecoveryRefusal::unavailable);
+        // #11178: dropped here and not with the members, which destroy the owner of transport_ (admission_) first: a transfer
+        // still in flight gives its pinned link bounds back through that transport.
+        recovery_incident_.reset();
         for (auto& query : recovery_queries_) query.result.set_value(core::Result<net::GalacticRecoveryPackage>::failure(
             make_diagnostic(net::reconnect_errors::unavailable, "checkpoint_unavailable")));
     }
@@ -223,6 +250,7 @@ public:
 
     std::shared_ptr<net::MatchChatHub> chat_hub() const { const std::lock_guard lock(chat_mutex_); return chat_; }
     void keep_seats_open() noexcept { keep_open_pressed_.store(true, std::memory_order_release); }
+    void continue_alone() noexcept { continue_alone_pressed_.store(true, std::memory_order_release); }
     void remove_player(const sim::SeatId seat) {
         const std::lock_guard lock(mutex_);
         if (!session_ended_ && remove_pressed_.size() < net::max_match_seats) remove_pressed_.push_back(seat);
@@ -265,7 +293,9 @@ public:
         if (!session_) {
             if (auto opened = open(context); !opened) return end_with_failure(opened.error());
         }
+        save_barrier_open_.store(session_->checkpoint_pending(), std::memory_order_release); // a recovery may have swapped the session
         attach_recovery_receiver(); recovery_now_ = now;
+        service_continue_alone();
         retire_removed();
         chat_service(nullptr, now);
         const bool private_candidate = recovery_incident_ && (transport_.self() == recovery_incident_->target
@@ -304,6 +334,7 @@ public:
                 if (reason == GalacticLanReason::desync && !options_.recovery_restore)
                     return Tick::failure(make_diagnostic("EAWR-PLATFORM-0600", message));
                 if (reason != GalacticLanReason::desync) return Tick::success(std::nullopt);
+                orders = {}; // refused above: a diagnosed desync keeps running for its recovery and must not submit them too
             }
         }
         if (&adapter_->game() != &context.game)
@@ -329,6 +360,7 @@ public:
                     make_diagnostic(net::session_errors::options, "save capture has no accepted request"));
                 if (auto retained = game->retain_network_producer_sequences(sequences); !retained)
                     return core::Result<net::CheckpointProof>::failure(retained.error());
+                save_sequences_.assign(sequences.begin(), sequences.end());
                 if (auto retained = game->retain_network_resume_state(adapter_->checkpoint_network_state()); !retained)
                     return core::Result<net::CheckpointProof>::failure(retained.error());
                 // One capture: the container, its bytes, the proof digests and the sealed boundary come from the same pass (#8828).
@@ -338,8 +370,8 @@ public:
                 if (!captured) return core::Result<net::CheckpointProof>::failure(captured.error());
                 const auto proof = net::CheckpointProof{captured.value().capture_commitment,
                     captured.value().monitor_digest, captured.value().frontier_digest};
-                // Only the writer edits sections for the file; every other peer keeps the bytes and the boundary alone.
-                if (active_save_->producer != local_seat()) captured.value().container = {};
+                // Only a peer that writes a file edits sections for it; every other peer keeps the bytes and the boundary alone.
+                if (active_save_->producer != local_seat() && !keeps_copy(*active_save_)) captured.value().container = {};
                 capture_ = std::move(captured).value();
                 return core::Result<net::CheckpointProof>::success(proof);
             };
@@ -357,14 +389,18 @@ public:
                 auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(capture.bytes));
                 // Scheduled before the base is retained: the base records that its returner rebases like the survivors.
                 if (boundary) game->schedule_history_rebase(boundary.value());
-                retain_recovery_checkpoint(shared);
+                retain_recovery_checkpoint(shared, BaseOrigin::agreed_save);
                 if (!boundary) return core::Result<void>::failure(boundary.error());
-                if (writer) {
+                const bool copy = !writer && active_save_ && keeps_copy(*active_save_);
+                if (writer || copy) {
                     finished_.times = std::make_shared<platform::SaveWriteTimes>();
-                    agreed_save_ = platform::AgreedGameSave{*active_save_, game->completed_tick(), *shared, {}, false,
-                        std::make_shared<checkpoint::Checkpoint>(std::move(capture.container)), finished_.times};
+                    agreed_save_ = platform::AgreedGameSave{*active_save_, game->completed_tick(),
+                        writer ? *shared : std::vector<std::uint8_t>{}, {}, false,
+                        std::make_shared<checkpoint::Checkpoint>(std::move(capture.container)), finished_.times,
+                        copy ? std::optional{local_seat()} : std::nullopt};
                 }
                 active_save_.reset();
+                committed_save_tick_ = game->completed_tick();   // #8828 D: every peer commits at the same agreed tick
                 return core::Result<void>::success();
             };
             callbacks.report = [this](const net::CheckpointReport& report) { on_save_report(report); };
@@ -387,7 +423,7 @@ public:
             }
             if (!options_.initial_recovery_refusal.empty()) recovery_refusal_ = options_.initial_recovery_refusal;
             if (options_.initial_checkpoint) {
-                retain_recovery_checkpoint(options_.initial_checkpoint);
+                retain_recovery_checkpoint(options_.initial_checkpoint, BaseOrigin::load);
                 options_.initial_checkpoint.reset();
             }
             session_->set_commit_observer([this](auto tick, auto inputs, const auto& completed) {
@@ -427,6 +463,7 @@ public:
         // #11147: the press is for the players the dialog showed as lost; nothing is lost any more, nothing happens.
         if (keep_open_pressed_.exchange(false, std::memory_order_acq_rel)) session_->release_mesh_seats(keep_open_seats_);
         auto pumped = session_->pump(now);
+        save_barrier_open_.store(session_->checkpoint_pending(), std::memory_order_release);
         adapter_->set_engine_source({});
         if (phase_counters_)
             report_slow_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_begun).count(),
@@ -435,8 +472,9 @@ public:
         // that same pump from reopening simulation or replacement connections.
         if (recovery_quarantined_) return Tick::success(std::nullopt);
         // Preserve the old core's D5/mesh decision before arming any replacement
-        // connection: repair must not turn a conclusive close into a new grace.
-        if (!recovery_split_) repair_links(now);
+        // connection: repair must not turn a conclusive close into a new grace. On a LAN nothing else holds a lost pair of two:
+        // the host dials again once the departure is applied, so a link that is back first cannot hide the input lost with it.
+        if (!recovery_split_ && !session_->lost_pair_departs()) repair_links(now);
         if (repair_removed_) return end_removed();
         if (!pumped) return end_with_failure(pumped.error());
         observe_network(context.advance_allowed, pumped.value().completed.has_value(), now);
@@ -471,12 +509,16 @@ public:
             if (view_.clock_paused && adapter_->pause_actor()) {
                 view_.clock_actor = *adapter_->pause_actor(); view_.clock_action = "paused";
             }
-            for (const auto seat_id : adapter_->clock_refusals()) {
-                const auto at = std::find_if(view_.clock_refusals.begin(), view_.clock_refusals.end(),
-                    [&](const auto& row) { return row.seat == seat_id; });
-                if (at == view_.clock_refusals.end()) view_.clock_refusals.push_back({seat_id, tick->completed_tick});
-                else at->completed_tick = tick->completed_tick;
-            }
+            const auto note_refusals = [&](const std::span<const sim::SeatId> refused, const GalacticLanClockRequest request) {
+                for (const auto seat_id : refused) {
+                    const auto at = std::find_if(view_.clock_refusals.begin(), view_.clock_refusals.end(),
+                        [&](const auto& row) { return row.seat == seat_id && row.request == request; });
+                    if (at == view_.clock_refusals.end()) view_.clock_refusals.push_back({seat_id, tick->completed_tick, request});
+                    else at->completed_tick = tick->completed_tick;
+                }
+            };
+            note_refusals(adapter_->pause_refusals(), GalacticLanClockRequest::pause);
+            note_refusals(adapter_->speed_refusals(), GalacticLanClockRequest::speed);
             if (tick->galaxy != clock_snapshot_) for (const auto& event : tick->galaxy->events()) {
                 using Kind = galactic::GalacticEventKind;
                 if (event.kind == Kind::seat_removed) note_removed(sim::SeatId{static_cast<std::uint32_t>(event.subject)});
@@ -512,14 +554,24 @@ public:
         return view_.phase != GalacticLanPhase::ended && transport_.self() < options_.seats.size()
             && options_.seats[transport_.self()].may_submit && seat == options_.seats[transport_.self()].seat;
     }
+    // The tick of the last committed agreed save (simulation thread; set inside the barrier's commit on every peer).
+    [[nodiscard]] std::optional<std::uint64_t> last_agreed_save_tick() const noexcept { return committed_save_tick_; }
+    // The session's own save-log line (#8828 D). Simulation thread; a diagnostic consumer cannot terminate a live match.
+    void save_log_line(std::string_view line) {
+        if (!diagnostics_.sink) return;
+        try { diagnostics_.sink(line); } catch (...) {}
+    }
     // #8807: an ended match runs no more save barriers.
     [[nodiscard]] bool saves_closed() const noexcept {
         const std::lock_guard lock(mutex_);
         return view_.phase == GalacticLanPhase::ended;
     }
+    // #8954: read by the UI thread while the simulation thread is inside the capture, so it takes no lock.
+    [[nodiscard]] bool save_barrier_open() const noexcept { return save_barrier_open_.load(std::memory_order_acquire); }
     // #8807: lost connections ended it (no majority of the mesh, a stall, a closed link, a departure that timed out: the
-    // `lost` code set of end_with_failure): the last agreed tick is still held here and no other player can be asked, so a
-    // local save is the only save left. Any other end (a diverged state, a malformed or conflicting frame, a simulation or
+    // `lost` code set of end_with_failure): the tick this peer stopped at is still held here (LiveGameStepDriver::local_save_open
+    // says how far that can be past the last agreed one) and no other player can be asked, so a local save is the only save
+    // left. Any other end (a diverged state, a malformed or conflicting frame, a simulation or
     // option error) may leave this peer's state different from the others', and a seat that left on purpose has its own exit.
     [[nodiscard]] bool local_save_open() const noexcept {
         const std::lock_guard lock(mutex_);
@@ -547,7 +599,8 @@ public:
         return std::exchange(agreed_save_, {});
     }
     // The one log line per barrier (#8828, #8806 item 2). Observer only: it formats numbers already measured and never touches
-    // state. A refusal prints at once; an agreed save prints at the commit, except the writer's, which waits for its disk write.
+    // state. A refusal prints at once; an agreed save prints at the commit, except on a peer that writes a file (the requester, and
+    // every peer for a prebattle autosave), where it waits for that disk write.
     void on_save_report(const net::CheckpointReport& report) {
         if (!diagnostics_.sink) { finished_ = {}; return; }
         platform::SaveAgreementReport row;
@@ -558,7 +611,7 @@ public:
             row.writer = active_save_ && active_save_->producer == local_seat();
         }
         diagnostics_.tick = row.tick;
-        if (report.agreed && finished_.writer) { flush_save_line(); pending_save_line_ = PendingSaveLine{std::move(row), finished_.times}; }
+        if (report.agreed && finished_.times) { flush_save_line(); pending_save_line_ = PendingSaveLine{std::move(row), finished_.times}; }
         else emit_save_line(row, nullptr);
         finished_ = {};
     }
@@ -567,24 +620,31 @@ public:
         // A diagnostic consumer cannot terminate a live match.
         try { diagnostics_.sink(platform::format_save_line(row, times)); } catch (...) {}
     }
-    // Prints the writer's waiting line with whatever the disk phase has reached (publish and disk read none if it never wrote).
+    // Prints the waiting line of a file this peer writes with whatever the disk phase has reached (publish and disk read none if it never wrote).
+    // Also when a player's return replaces or restores the session: that save was agreed and keeps its line.
     void flush_save_line() {
         if (!pending_save_line_) return;
         auto pending = std::move(*pending_save_line_); pending_save_line_.reset();
         emit_save_line(pending.report, pending.times.get());
     }
+    // #8806: the reserved prebattle autosave (event subject 1) is the same agreed state on every peer, so each keeps a file of it
+    // and the campaign can be resumed when the requester's machine is gone. A manual save stays with the player who asked for it.
+    [[nodiscard]] static bool keeps_copy(const galactic::GalacticEvent& event) noexcept { return event.subject == 1U; }
     void publish_failed_save(platform::AgreedGameSave failed) {
         // One save is in flight at a time (the live session admits a request only when none is requested or captured), so
         // this holds at most one; a queue keeps a second one from ever replacing the first, whatever admits it.
         if (failed.retry) held_retries_.push_back(std::move(failed));
         else agreed_save_ = std::move(failed);
     }
-    [[nodiscard]] std::span<const sim::SeatId> clock_refusals() const noexcept {
-        return adapter_ ? adapter_->clock_refusals() : std::span<const sim::SeatId>{};
+    [[nodiscard]] std::span<const sim::SeatId> pause_refusals() const noexcept {
+        return adapter_ ? adapter_->pause_refusals() : std::span<const sim::SeatId>{};
     }
 
     void session_ended() noexcept {
         try { flush_save_line(); } catch (...) { /* A log line never ends a session. */ }
+        // #8814: orders held by a save barrier end with the live session, like the ones still in its inbox: nobody is left to
+        // read a refusal, and a later step of this driver must not refuse them to another session.
+        deferred_orders_.clear();
         if (acceptance_) {
             try { acceptance_->finish(monitor_ && monitor_->agreed_end()); } catch (...) { /* Missing receipt fails verification. */ }
         }
@@ -707,7 +767,7 @@ public:
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_rejoin() {
         std::promise<net::GalacticRecoveryRefusal> promise; auto result = promise.get_future();
         const std::lock_guard lock(mutex_);
-        if (session_ended_ || options_.seats.size() < 3) promise.set_value(net::GalacticRecoveryRefusal::unavailable);
+        if (session_ended_ || (options_.seats.size() < 3 && !guest_of_two())) promise.set_value(net::GalacticRecoveryRefusal::unavailable);
         else if (rejoin_press_) promise.set_value(net::GalacticRecoveryRefusal::busy);
         else rejoin_press_ = std::move(promise);
         return result;
@@ -812,12 +872,13 @@ private:
         config.initial_tick = package.frontier.completed_tick; config.input_delay = frontier_delay;
         config.producer_sequences = owned_adapter->game().producer_sequences();
         config.final_tick_count = options_.final_tick_count; config.completeness_timeout_ms = options_.completeness_timeout_ms;
-        config.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone;
+        config.unconfirmed_departure = net::UnconfirmedDeparture::host_continues;
         auto created = net::LockstepSession::create(*owned_adapter, transport_, options_.seats, config, gate.get());
         if (!created) return refuse(Refusal::restore);
         auto session = std::make_unique<net::LockstepSession>(std::move(created).value());
         session->enable_departures([](sim::SeatCommandKey key) { return net::encode_galactic_input(key, galactic::SeatLeave{}); });
         if (!session->restore_recovery_frontier(*package.session_frontier, std::move(request.rejoin))) return refuse(Refusal::malformed);
+        session->keep_removals(*session_); // who is still away does not know yet that it was removed
         if (!request.preserve_owner) {
             const auto services = std::static_pointer_cast<const platform::CampaignServiceConfiguration>(owned_adapter->runtime_services());
             auto adopted = context.adopt_recovered_owner({owned_adapter->owned_game(), services, package.frontier.completed_tick});
@@ -834,7 +895,7 @@ private:
             back.current_monitor = monitor_; back.current_adapter = adapter_; back.current_session = session_;
             back.log = std::move(recovery_log_); back.lineage = lineage_;
             const std::lock_guard lock(mutex_);
-            back.departed = view_.departed; back.anchor = view_.recovery_anchor;
+            back.departed = view_.departed; back.departed_lost = view_.departed_lost; back.anchor = view_.recovery_anchor;
         }
         recovery_session_ = std::move(session); recovery_adapter_ = std::move(owned_adapter);
         recovery_gate_ = std::move(gate); recovery_monitor_ = std::move(monitor);
@@ -848,7 +909,8 @@ private:
             rejoin_started_ms_ = 0; rejoin_wanted_ = false;
         }
         failed_.reset(); recovery_listening_ = false; recovery_auto_attempts_ = 0;
-        recovery_refusal_.clear(); save_service_ready_ = false; capture_.reset(); pending_save_line_.reset(); active_save_.reset(); clock_snapshot_.reset();
+        wait_peers_.clear(); // the wait of the replaced core
+        recovery_refusal_.clear(); save_service_ready_ = false; capture_.reset(); flush_save_line(); active_save_.reset(); clock_snapshot_.reset();
         if (acceptance_) session_->set_stage_observer([this](std::string_view event, const net::SeatInput& input, std::uint64_t tick) {
             acceptance_->event(event, input, tick);
         });
@@ -861,6 +923,10 @@ private:
             view_.departed.clear();
             for (std::size_t peer = 0; peer < package.session_frontier->peers.size(); ++peer)
                 if (package.session_frontier->peers[peer].departed && !proved[peer]) view_.departed.push_back(options_.seats[peer].seat);
+            // A seat that is back is lost no more: a later drop of it is recorded afresh.
+            std::erase_if(view_.departed_lost, [&](const sim::SeatId seat) {
+                return std::find(view_.departed.begin(), view_.departed.end(), seat) == view_.departed.end();
+            });
         }
         request.result.set_value(Refusal::none);
         return true;
@@ -877,12 +943,12 @@ private:
         recovery_log_ = std::move(back.log); lineage_ = back.lineage;
         {
             const std::lock_guard lock(mutex_);
-            view_.departed = std::move(back.departed); view_.recovery_anchor = back.anchor;
+            view_.departed = std::move(back.departed); view_.departed_lost = std::move(back.departed_lost); view_.recovery_anchor = back.anchor;
         }
         recovery_rollback_.reset();
         // The restored session keeps its callbacks and its live clock state: running the first-pass setup again would put the
         // network state retained at the base tick back over the pauses and speed changes made since (a desync).
-        save_service_ready_ = true; capture_.reset(); pending_save_line_.reset(); active_save_.reset(); clock_snapshot_.reset();
+        save_service_ready_ = true; capture_.reset(); flush_save_line(); active_save_.reset(); clock_snapshot_.reset();
         chat_resync(recovery_now_); attach_recovery_receiver();
     }
 
@@ -908,17 +974,20 @@ private:
                 net::reconnect_errors::unavailable, std::string(net::galactic_recovery_reason(refusal)))));
         }
     }
-    void retain_recovery_checkpoint(std::shared_ptr<const std::vector<std::uint8_t>> bytes, const bool abort_return = true) {
+    enum class BaseOrigin { load, agreed_save, rejoin };
+    void retain_recovery_checkpoint(std::shared_ptr<const std::vector<std::uint8_t>> bytes, const BaseOrigin origin) {
         if (!recovery_log_ || recovery_split_) return;
         const auto state = recovery_digest(adapter_->state_hash());
         if (!state) { recovery_log_->invalidate(); recovery_refusal_ = "catchup_state_hash_mismatch"; return; }
         const net::GalacticRecoveryAnchor anchor{1, adapter_->completed_tick(), lineage_, *state};
-        const auto refusal = recovery_log_->checkpoint(anchor, std::move(bytes), options_.seats, adapter_->game().history_rebase_scheduled());
+        const bool rebases = adapter_->game().history_rebase_scheduled();
+        const bool kept = origin != BaseOrigin::agreed_save || carry_return_across_save(anchor, rebases ? bytes.get() : nullptr);
+        const auto refusal = recovery_log_->checkpoint(anchor, std::move(bytes), options_.seats, rebases);
         if (refusal != net::GalacticRecoveryRefusal::none) recovery_refusal_ = std::string(net::galactic_recovery_reason(refusal));
         else recovery_refusal_.clear();
-        // A base refreshed while a return is still being prepared would give the returner a final log on another base than the one
-        // it restored: let that attempt go (before any vote) and the returner asks again on the new base.
-        if (abort_return && refusal == net::GalacticRecoveryRefusal::none && recovery_incident_ && !recovery_incident_->voted && !recovery_incident_->commit_seen
+        // A return that cannot be carried across the save would get a final log on another base than the one it restored: let that
+        // attempt go (before any vote) and the returner asks again on the new base.
+        if (!kept && refusal == net::GalacticRecoveryRefusal::none && recovery_incident_ && !recovery_incident_->voted && !recovery_incident_->commit_seen
             && !recovery_incident_->commit_sent && !recovery_incident_->local_published) stop_live_recovery(net::GalacticRecoveryRefusal::stale_barrier);
     }
     core::Result<void> open(platform::LiveGameStepContext& context) {
@@ -948,7 +1017,7 @@ private:
         session_options.input_delay = options_.input_delay;
         session_options.final_tick_count = options_.final_tick_count;
         session_options.completeness_timeout_ms = options_.completeness_timeout_ms;
-        session_options.unconfirmed_departure = net::UnconfirmedDeparture::continue_alone; // D5 configured fallback; D8 no rejoin
+        session_options.unconfirmed_departure = net::UnconfirmedDeparture::host_continues; // D5 configured fallback
         session_options.mesh = options_.mesh;
         if (options_.adaptive_timing) {
             session_options.non_lan = true;
@@ -1096,20 +1165,21 @@ private:
         view_.diagnostic_code = error.code;
         view_.message = error.message;
         const bool removed = error.code == net::mesh_errors::kicked;
-        if (removed) { view_.reason = GalacticLanReason::removed; recovery_listening_ = false; }
-        else if (error.code == net::session_errors::stalled) view_.reason = GalacticLanReason::stalled;
-        else if (error.code == net::session_errors::link_closed || error.code == net::departure_errors::timeout)
-            view_.reason = GalacticLanReason::link_lost;
-        else view_.reason = GalacticLanReason::failed;
         const bool lost = error.code == net::session_errors::stalled || error.code == net::session_errors::link_closed
             || error.code == net::departure_errors::timeout || error.code == "EAWR-NET-1778" || error.code == "EAWR-NET-1779"
             || error.code == "EAWR-NET-1780" || error.code == "EAWR-NET-1781" || error.code == "EAWR-NET-1782";
+        if (removed) { view_.reason = GalacticLanReason::removed; recovery_listening_ = false; }
+        else if (error.code == net::session_errors::stalled) view_.reason = GalacticLanReason::stalled;
+        else if (lost) view_.reason = GalacticLanReason::link_lost; // the Rejoin screen reads it
+        else view_.reason = GalacticLanReason::failed;
         lost_connection_ = lost;
-        // Hot join PR A: a two-player match ends here for good (the driver is not called again), so the reason is said now.
-        if (lost && options_.seats.size() < 3) view_.rejoin.unavailable = "two_player";
-        if (lost && options_.recovery_restore && options_.seats.size() >= 3) {
+        // The dropped player of three or more waits for the return, and so does the guest of two, who may also continue alone.
+        if (lost && ((options_.seats.size() >= 3 && options_.recovery_restore)
+                || (guest_of_two() && session_ && session_->can_continue_alone()))) {
             recovery_listening_ = true; return Tick::success(std::nullopt);
         }
+        // Any other two-player match ends here for good (the driver is not called again), so the reason is said now.
+        if (lost && options_.seats.size() < 3) view_.rejoin.unavailable = "two_player";
         return Tick::failure(std::move(error));
     }
 
@@ -1132,6 +1202,15 @@ private:
         for (const auto& [ns, phase] : rows) detail << gc_profile::names[phase] << ':' << (ns / 1'000'000) << ',';
         diagnostics_.tick = adapter_->completed_tick();
         diagnostics_.emit("slow-step", "step-time", transport_.self(), detail.str());
+    }
+
+    // The lockstep pacer's interval: the speed of the layer that runs, and the nominal rate while it is paused.
+    static double agreed_tick_ms(const campaign::GameSession& game) {
+        const auto& clock = game.galaxy().clock();
+        const bool battle = game.mode() == campaign::SessionMode::battle;
+        const auto speed = (battle ? game.child_paused() : clock.pause_depth != 0) ? sim::math::Fixed::from_raw(sim::math::Fixed::scale)
+            : battle ? clock.tactical_speed : clock.strategic_speed;
+        return std::chrono::duration<double, std::milli>(platform::LiveGameSession::tick_interval(speed)).count();
     }
 
     void observe_network(bool due, bool stepped, std::uint64_t now) {
@@ -1186,6 +1265,7 @@ private:
             ? session_->next_seal() - adapter_->completed_tick() : 0;
         view_.net_local_tick_ms = local_tick_ms;
         view_.net_poll_gap_ms = session_->max_poll_gap_ms();
+        view_.net_tick_ms = agreed_tick_ms(adapter_->game());
     }
 
     // Simulation thread, once per drive. Out of sim: reads the agreed tick, writes only the hub.
@@ -1215,6 +1295,7 @@ private:
                     }
             }
         }
+        if (tick) chat_->set_ping_roster(galactic_ping_roster(options_.seats, tick));
         if (chat_session_ != session_) {
             chat_->attach(*session_, now); // the new core's transport and handler; the old session's chat handler goes quiet
             chat_session_ = session_;
@@ -1256,8 +1337,9 @@ private:
         view_.clock_paused = game.battle() ? game.child_paused()
             : game.galaxy().clock().pause_depth > (game.pending_conflict() || game.battle_summary_hold() ? 1U : 0U);
         for (const auto& event : pumped.departure_events) {
-            if (options_.seats.size() == 2 && event.reason != net::DepartureReason::quit) {
-                recovery_split_ = true;
+            // The host of two goes on with the whole campaign; a guest that chose to continue alone has split from it.
+            if (event.reason != net::DepartureReason::quit && session_->split()) {
+                recovery_split_ = view_.split = true;
                 if (recovery_log_) recovery_log_->invalidate();
                 recovery_refusal_ = view_.recovery_refusal = "divergent_epoch";
                 view_.recovery_anchor.reset();
@@ -1304,7 +1386,7 @@ private:
             return;
         }
         bool connected = monitor_->setup_agreed();
-        // A seat that left by an agreed departure is not coming back (D8: no rejoin). Its transport edge may sit in
+        // A seat that left by an agreed departure is out until a recovery brings it back. Its transport edge may sit in
         // `connecting` while the host keeps a listener open; that must not turn the running match into "connecting".
         const auto departed_peer = [&](net::PeerIndex peer) {
             return peer < options_.seats.size() && std::find(view_.departed.begin(), view_.departed.end(), options_.seats[peer].seat) != view_.departed.end();
@@ -1412,11 +1494,12 @@ public:
 private:
     bool acceptance_ready_{}, save_service_ready_{};
     std::optional<galactic::GalacticEvent> active_save_;
+    std::vector<std::pair<sim::SeatId, std::uint64_t>> save_sequences_; // the producer cursors the latest save capture sealed
     static constexpr std::size_t max_deferred_orders = 256;
     std::vector<platform::LiveGameOrder> deferred_orders_; // orders given while a save barrier was open (#8802), driver thread only
     // The agreed capture between the barrier's capture and its commit or refusal (#8828), simulation thread only.
     std::optional<checkpoint::GameCapture> capture_;
-    // What the commit hands the per-save log line: the capture phase times, the role, and the writer's disk times.
+    // What the commit hands the per-save log line: the capture phase times, the role, and the disk times of a file.
     struct FinishedCapture {
         checkpoint::GameCaptureTimings timings;
         bool writer{};
@@ -1424,10 +1507,12 @@ private:
         std::shared_ptr<platform::SaveWriteTimes> times;
     };
     FinishedCapture finished_;
-    // The writer's line waits for its disk write; every other line goes out at once.
+    // The line of a peer that writes a file waits for the disk; every other line goes out at once.
     struct PendingSaveLine { platform::SaveAgreementReport report; std::shared_ptr<platform::SaveWriteTimes> times; };
     std::optional<PendingSaveLine> pending_save_line_;
     std::optional<platform::AgreedGameSave> agreed_save_;
+    std::atomic<bool> save_barrier_open_{}; // #8954: written by the simulation thread at the start of a drive and after its pump
+    std::optional<std::uint64_t> committed_save_tick_;   // #8828 D: tick of the last committed agreed save, none before the first
     std::deque<platform::AgreedGameSave> held_retries_;
     mutable std::mutex mutex_;
     GalacticLanView view_;
@@ -1474,7 +1559,7 @@ private:
         net::LockstepSession* current_session{};
         std::optional<net::GalacticRecoveryLog> log;
         net::RecoveryDigest lineage{};
-        std::vector<sim::SeatId> departed;
+        std::vector<sim::SeatId> departed, departed_lost;
         std::optional<net::GalacticRecoveryAnchor> anchor;
     };
     std::optional<RecoveryRollback> recovery_rollback_;
@@ -1489,7 +1574,7 @@ private:
     std::optional<std::uint64_t> stall_since_;
     std::vector<std::optional<std::uint64_t>> lost_since_;
     net::MeshSeats keep_open_seats_{};
-    std::atomic<bool> keep_open_pressed_{};
+    std::atomic<bool> keep_open_pressed_{}, continue_alone_pressed_{};
     // #11147: the host's removals. remove_pressed_ is guarded by mutex_, the rest belongs to the simulation thread.
     struct Kick { std::uint64_t sent_ms{}; bool announced{}; };
     std::vector<sim::SeatId> remove_pressed_;
@@ -1520,10 +1605,13 @@ std::shared_ptr<platform::LiveGameStepDriver> GalacticLanMatch::driver() {
         bool may_save(sim::SeatId seat) const noexcept override { return state_->may_save(seat); }
         bool saves_closed() const noexcept override { return state_->saves_closed(); }
         bool local_save_open() const noexcept override { return state_->local_save_open(); }
+        bool save_barrier_open() const noexcept override { return state_->save_barrier_open(); }
         bool leave_settled() const noexcept override { return state_->leave_settled(); }
         void announce_failure(const core::Diagnostic& error) noexcept override { state_->announce_failure(error); }
         std::optional<platform::AgreedGameSave> take_agreed_save() override { return state_->take_agreed_save(); }
-        std::span<const sim::SeatId> clock_refusals() const noexcept override { return state_->clock_refusals(); }
+        void save_log_line(std::string_view line) override { state_->save_log_line(line); }
+        std::optional<std::uint64_t> last_agreed_save_tick() const noexcept override { return state_->last_agreed_save_tick(); }
+        std::span<const sim::SeatId> pause_refusals() const noexcept override { return state_->pause_refusals(); }
     private:
         std::shared_ptr<State> state_;
     };
@@ -1534,6 +1622,7 @@ std::future<core::Result<net::GalacticRecoveryPackage>> GalacticLanMatch::recove
     return state_->recovery_package(peer, std::move(request));
 }
 void GalacticLanMatch::keep_seats_open() { state_->keep_seats_open(); }
+void GalacticLanMatch::continue_alone() { state_->continue_alone(); }
 void GalacticLanMatch::remove_player(const sim::SeatId seat) { state_->remove_player(seat); }
 
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_recovery(net::PeerIndex source) {

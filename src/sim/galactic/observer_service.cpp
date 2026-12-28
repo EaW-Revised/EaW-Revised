@@ -213,6 +213,28 @@ void GalacticSession::Impl::refresh_observers_for_load(const std::uint64_t frame
     if (observer->records != previous_records) invalidate_observer_projection(false);
 }
 
+void GalacticSession::Impl::admit_observer(const PlayerId player) {
+    if (!observer) return;
+    auto& humans = observer->human_observers;
+    const auto place = std::lower_bound(humans.begin(), humans.end(), player);
+    if (place != humans.end() && *place == player) return;
+    const auto row = std::find_if(observer->players.begin(), observer->players.end(), [&](const auto& value) { return value.player == player; });
+    if (row == observer->players.end()) return;
+    humans.insert(place, player);
+    observer->solo_reference_human = 0; // more than one human observes: no reference human is left
+    row->ai = false; // discovery serves humans only (service_discovery)
+    // The record table already has the faction's rows, computed with an AI's knowledge: every row is recomputed for a human now,
+    // without expiring any source. The faction's own planets are discovered by the next discovery service, as at a campaign start.
+    const auto table = od::presence(*observer, sorted_fleets(), movement_inputs.get(), actor_inputs());
+    const auto first = static_cast<std::size_t>(row - observer->players.begin()) * observer->planets.size();
+    for (std::size_t i = 0; i < observer->planets.size() && first + i < observer->records.size(); ++i) {
+        auto& record = observer->records[first + i];
+        od::refresh(record, *row, observer->planets[i], table, record.refresh_frame);
+    }
+    dirty[static_cast<std::size_t>(StateSection::observer)] = true;
+    invalidate_observer_projection();
+}
+
 void GalacticSession::Impl::initialize_observer() {
     if (!observer) return;
     const auto positions = sorted_planets(); const auto links = sorted_routes();

@@ -12,7 +12,7 @@ namespace gc = sim::galactic;
 using sim::math::Fixed;
 core::Result<std::optional<gc::RaidSetup>> build_raid_inputs(const units::GalacticTypeTable& types,
     const data::galactic::GalacticData& data, std::span<const FleetTypeBinding> bindings,
-    std::span<const RaidFactionBinding> factions) {
+    std::span<const RaidFactionBinding> factions, core::LoadNoteBuffer* notes) {
     using Out = std::optional<gc::RaidSetup>;
     const auto fail = [](std::string message) {
         core::Diagnostic error; error.code = std::string(gc::diagnostic_codes::invalid_setup); error.message = std::move(message);
@@ -49,13 +49,24 @@ core::Result<std::optional<gc::RaidSetup>> build_raid_inputs(const units::Galact
     // Two internal bits classify membership in the two authored masks. They
     // are representation values, not a fixed list of game categories.
     out.rules = {0, 1, 2, *max_heroes, *max_limited};
-    if (!faction || !data::retail::is_placeholder(faction->text)) {
-        gc::FactionId unused{};
-        for (const auto& binding : factions) unused = std::max(unused, binding.id);
-        if (unused == std::numeric_limits<gc::FactionId>::max()) return fail("raid faction identity exhausted");
-        out.rules.required_faction = unused + 1; // absent roster faction permits no player
-        for (const auto& binding : factions) if (faction && key(binding.faction) == key(faction->text))
-            out.rules.required_faction = binding.id;
+    if (faction && !data::retail::is_placeholder(faction->text)) {
+        // CGS-25: the whole text is one faction name, never a list. A name the faction table does not hold leaves no requirement.
+        const auto bound = std::find_if(factions.rbegin(), factions.rend(),
+            [&](const auto& binding) { return key(binding.faction) == key(faction->text); });
+        if (bound != factions.rend()) out.rules.required_faction = bound->id;
+        else if (data.faction(faction->text)) {
+            gc::FactionId unused{};
+            for (const auto& binding : factions) unused = std::max(unused, binding.id);
+            if (unused == std::numeric_limits<gc::FactionId>::max()) return fail("raid faction identity exhausted");
+            out.rules.required_faction = unused + 1; // a real faction without a player in this campaign permits nobody
+        } else if (notes) {
+            core::LoadNote note;
+            note.code = "EAWR-LOAD-1039"; note.classification = core::LoadCategory::retail_accepts;
+            note.object = "GameConstants"; note.tag = "Raid_Force_Required_Faction"; note.authored_value = faction->text;
+            note.action = core::LoadAction::accepted; note.effective_value = "no required faction";
+            note.retail = "the text is one name; an unknown name leaves no required faction (debug build)";
+            notes->append(std::move(note));
+        }
     }
     std::string free_text, limited_text;
     if (free) free_text = free->text;

@@ -29,6 +29,7 @@ void expect(const bool condition, const std::string_view message);
 void write_text(const std::filesystem::path& path, const std::string_view text);
 std::vector<std::byte> read_hex(const std::filesystem::path& path);
 void test_host();
+void test_host_threads_and_modules();
 
 struct TempTree {
     std::filesystem::path root = std::filesystem::temp_directory_path() /

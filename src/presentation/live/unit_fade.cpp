@@ -84,11 +84,39 @@ void NebulaBlend::service(const bool contact) {
     contact_ = contact;
 }
 
-void StealthBlend::service(const bool on, const double transition_seconds) {
+void StealthBlend::service(const bool on, double transition_seconds, const bool stun_revealed) {
+    if (on) stun_fade_ = false;
+    else if (stun_revealed) stun_fade_ = true;
+    if (stun_fade_) transition_seconds = 0.3; // LR11-11
     const double target = on ? 1.0 : 0.0;
     if (transition_seconds <= 0.0) { value_ = target; velocity_ = 0.0; return; }
     ease(value_, velocity_, target, transition_seconds,
         1.0 / static_cast<double>(sim::tactical::logical_frames_per_second));
+}
+
+void HoverHighlight::advance(const std::span<const sim::EntityId> hovered, const std::span<const sim::EntityId> alive,
+                             const double elapsed_seconds) {
+    if (units_.empty() && hovered.empty()) return;
+    const auto present = [alive](sim::EntityId id) { return std::binary_search(alive.begin(), alive.end(), id); };
+    // Keep the original integration step, even when a render spans several steps.
+    const double frames = elapsed_seconds * static_cast<double>(sim::tactical::logical_frames_per_second);
+    const double whole = std::isfinite(frames) ? std::floor(std::max(0.0, frames)) : 0.0;
+    const double part = std::isfinite(frames) ? std::max(0.0, frames) - whole : 0.0;
+    const double seconds = 1.0 / static_cast<double>(sim::tactical::logical_frames_per_second);
+    for (auto unit = units_.begin(); unit != units_.end();) {
+        auto& [value, velocity] = unit->second;
+        ease(value, velocity, 0.0, 0.075, seconds, whole);
+        ease(value, velocity, 0.0, 0.075, seconds * part);
+        // Far below one step of an 8-bit colour: settled.
+        unit = value < 0.0001 || !present(unit->first) ? units_.erase(unit) : std::next(unit);
+    }
+    for (const sim::EntityId entity : hovered)
+        if (present(entity)) units_.insert_or_assign(entity, State{1.0, 0.0});
+}
+
+float HoverHighlight::multiplier(const sim::EntityId entity, const float scale) const noexcept {
+    const auto unit = units_.find(entity);
+    return unit == units_.end() ? 1.0F : 1.0F + static_cast<float>(unit->second.value) * (scale - 1.0F);
 }
 
 namespace {

@@ -142,12 +142,30 @@ void roll() {
            "everything is above the top");
 }
 
+// #7356: a resized window re-lays the running roll out without moving it.
+void resized() {
+    const auto parsed = ui::parse_credits_style(constants());
+    if (!parsed) return;
+    ui::CreditsRoll roll(parsed.value(), 10, {0.1F, 0.0F, 0.2F}, 800.0F);
+    roll.advance(5.0);
+    const float before = roll.line_y(0);
+    roll.resize({0.2F, 0.0F, 0.4F}, 610.0F);
+    expect(near(static_cast<float>(roll.elapsed()), 5.0F), "the roll keeps its time");
+    // Half a pixel of start offset and one pixel of snapping are all that may differ.
+    expect(near(roll.line_y(0), before, 2.0F / 610.0F), "it stays at its place on the screen");
+    expect(near(roll.line_height() * 610.0F, 24.0F), "the pitch snaps to the new height's pixels (0.04 of 610 is 24.4)");
+    expect(near(roll.logo_height(0), 0.2F) && near(roll.logo_height(2), 0.4F), "the logos take their new heights");
+    const ui::CreditsRoll fresh(parsed.value(), 10, {0.2F, 0.0F, 0.4F}, 610.0F);
+    expect(near(fresh.line_height(), roll.line_height()), "it is the layout a roll opened at that size has");
+}
+
 } // namespace
 
 int main() {
     style_values();
     lines();
     roll();
+    resized();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " credits check(s) failed\n";
         return 1;

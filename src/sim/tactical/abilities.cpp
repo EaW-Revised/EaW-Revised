@@ -142,6 +142,24 @@ std::string_view to_string(const AbilityKind kind) noexcept {
     return "NONE";
 }
 
+std::string_view to_string(const AbilityEndCause cause) noexcept {
+    switch (cause) {
+    case AbilityEndCause::none: return "none";
+    case AbilityEndCause::expired: return "expired";
+    case AbilityEndCause::switched_off: return "switched_off";
+    case AbilityEndCause::new_order: return "new_order";
+    case AbilityEndCause::shield_depleted: return "shield_depleted";
+    case AbilityEndCause::stunned: return "stunned";
+    case AbilityEndCause::engines_lost: return "engines_lost";
+    case AbilityEndCause::nebula: return "nebula";
+    case AbilityEndCause::target_lost: return "target_lost";
+    case AbilityEndCause::spent: return "spent";
+    case AbilityEndCause::owner_changed: return "owner_changed";
+    case AbilityEndCause::unavailable: return "unavailable";
+    }
+    return "unknown";
+}
+
 std::string_view to_string(const AbilityAction action) noexcept {
     switch (action) {
     case AbilityAction::activate: return "activate";
@@ -154,7 +172,7 @@ std::string_view to_string(const AbilityAction action) noexcept {
 
 std::uint32_t projectile_defence_category(const Projectile& shot) noexcept {
     return (shot.homing ? defence_category_missile : 0U)
-        | (shot.flight && shot.flight->profile.kind == FlightKind::rocket ? defence_category_rocket : 0U);
+        | (shot.flight && is_rocket(shot.flight->profile.kind) ? defence_category_rocket : 0U);
 }
 
 AbilityKind ability_kind(const std::string_view name) noexcept {
@@ -223,6 +241,19 @@ bool special_type_matches(const SpecialAbilityFilter& filter, const TypeId type,
     return (filter.applicable_categories & categories) != 0 && (filter.excluded_categories & categories) == 0
         && !std::binary_search(filter.excluded_types.begin(), filter.excluded_types.end(), type);
 }
+bool special_target_admitted(const SpecialAbilityProfile& handler, const SpecialTargetState& target, const bool activation) noexcept {
+    if (!special_type_matches(handler.filter, target.type, target.categories)) return false;
+    switch (handler.kind) {
+    case SpecialAbilityKind::energy_weapon: return target.living && !target.in_nebula && target.projectile_collision;
+    case SpecialAbilityKind::leech_shields: return target.living && !target.in_nebula && (!activation || target.shields_up);
+    // U-09: only the supported space-ship locomotor is admitted until the virtual exclusion is identified.
+    case SpecialAbilityKind::tractor_beam: return target.living && !target.in_nebula && target.ship_locomotor;
+    case SpecialAbilityKind::super_laser:
+    case SpecialAbilityKind::lucky_shot: return target.living && !target.in_nebula;
+    case SpecialAbilityKind::ion_cannon_shot: return !target.in_nebula;
+    default: return true; // the other handlers gate on the authored filter alone
+    }
+}
 SpecialAbilityState initial_special_abilities(const std::span<const SpecialAbilityProfile> profiles, const bool default_enabled) {
     SpecialAbilityState state;
     state.slots.resize(profiles.size());
@@ -245,7 +276,9 @@ bool set_named_ability_lock(NamedAbilityLocks& locks, const PlayerId owner, cons
     if (name.empty() || (std::none_of(profile.special.begin(), profile.special.end(),
         [&](const auto& special) { return iequals(special.name, name); })
         && std::none_of(profile.income_defaults.begin(), profile.income_defaults.end(),
-            [&](const auto& entry) { return iequals(entry.first, name); }))) return false;
+            [&](const auto& entry) { return iequals(entry.first, name); })
+        && std::none_of(profile.modifier_names.begin(), profile.modifier_names.end(),
+            [&](const auto& entry) { return iequals(entry, name); }))) return false;
     const auto key = std::tuple{owner, profile.type_id, lock_name(name)};
     const auto found = locks.find(key);
     if (found != locks.end() && found->second == locked) return false;
@@ -432,7 +465,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
     };
     const auto type = " (type " + std::to_string(profile.type_id) + ")";
     if (profile.abilities.empty() && profile.special.empty() && !profile.force_sensitive && profile.income_defaults.empty()
-        && profile.default_member_abilities.empty()) {
+        && profile.default_member_abilities.empty() && profile.modifier_names.empty()) {
         return invalid("a type has an ability, a nested handler or is force sensitive" + type);
     }
     if (profile.stealth_detection_frames > max_ability_frames) return invalid("stealth detection hold exceeds one hour" + type);
@@ -580,7 +613,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 return invalid("invalid spawned ability profile or unsupported placement offset (U-10)" + type);
             const auto& spawn = *ability.spawned;
             const auto distance = [](const Fixed value) { return value.raw() >= 0 && value.raw() <= 65536 * one_raw; };
-            if (!distance(spawn.speed) || !distance(spawn.max_travel)
+            if (!distance(spawn.speed) || !distance(spawn.max_travel) || !distance(math::Fixed::from_raw(std::abs(spawn.acceleration.raw())))
                 || (spawn.lifetime && (spawn.lifetime->raw() < 0 || spawn.lifetime->raw() > (std::int64_t{1} << 18) * one_raw))
                 || (spawn.reveal_range && !distance(*spawn.reveal_range))
                 || spawn.dense_reveal_multiplier.raw() < 0 || spawn.dense_reveal_multiplier.raw() > one_raw)
@@ -664,14 +697,14 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
             return invalid("buzz-droid data on another ability" + type);
         }
         if (ability.kind == AbilityKind::lure) {
-            // WLU-01: the craft's own pulse data; a team container never holds it.
+            // WLU-01: the craft's own pulse data, absent when it lists no type; a team container never holds it.
             const auto& lure = ability.lure;
-            if (!lure || ability.team || lure->radius.raw() < 0 || lure->radius.raw() > max_combat_distance * one_raw
+            if (lure && (ability.team || lure->radius.raw() < 0 || lure->radius.raw() > max_combat_distance * one_raw
                 || lure->pulse_frames > max_ability_frames
                 || lure->target_types.empty()
                 || std::adjacent_find(lure->target_types.begin(), lure->target_types.end(), std::greater_equal<TypeId>{})
                     != lure->target_types.end()
-                || lure->target_types.front() == 0)
+                || lure->target_types.front() == 0))
                 return invalid("invalid lure radius, pulse or target types (WLU-01)" + type);
         } else if (ability.lure) {
             return invalid("lure data on another ability" + type);
@@ -744,6 +777,7 @@ core::Result<void> validate_abilities(const AbilityTable& table) {
             return invalid("type IDs must strictly increase");
         }
     }
+    if (table.sensor_jam_frames > max_ability_frames) return invalid("the sensor jamming time is out of range");
     for (std::size_t index = 1; index < table.humans.size(); ++index) {
         if (table.humans[index - 1] >= table.humans[index]) return invalid("humans must strictly increase");
     }
@@ -891,9 +925,10 @@ AbilitySwitch activate_ability(const AbilityProfile& profile, AbilitySlot& slot,
 }
 
 AbilitySwitch deactivate_ability(const AbilityProfile& profile, AbilitySlot& slot, const std::uint64_t tick,
-    const std::optional<std::uint32_t> recharge_frames) noexcept {
+    const AbilityEndCause cause, const std::optional<std::uint32_t> recharge_frames) noexcept {
     if (!slot.active) return {};
     slot.active = false;
+    slot.ended = {cause, tick};
     if (profile.recharge_at_activation) { // WLD-06: switching off early changes nothing about the countdown
         slot.expires_tick = 0;
         return {true, speed_switches(profile)};
@@ -917,8 +952,9 @@ AbilitySwitch expire_abilities(const UnitAbilityProfile& profile, AbilityState& 
         if (!slot.active || slot.expires_tick == 0 || tick < slot.expires_tick) continue;
         const auto& ability = profile.abilities[index];
         // WSD-04: a self destruct that has run out stays on: its detonation service ends it with the unit.
-        if (ability.kind == AbilityKind::self_destruct) continue;
+        if (ability.kind == AbilityKind::self_destruct && !ability.land_payload) continue;
         slot.active = false;
+        slot.ended = {AbilityEndCause::expired, tick};
         slot.expires_tick = 0;
         if (!ability.recharge_at_activation) slot.ready_tick = tick + ability.recharge_frames; // WLD-06
         result.changed = true;
@@ -941,13 +977,17 @@ std::optional<std::size_t> mode_slot(const UnitAbilityProfile& profile, const st
     return std::nullopt;
 }
 
-Fixed ability_multiplier(const UnitAbilityProfile& profile, const AbilityState& state, const AbilityModifier modifier) noexcept {
+Fixed ability_multiplier(const UnitAbilityProfile& profile, const AbilityState& state, const AbilityModifier modifier,
+                         const std::optional<std::size_t> opening_barrage) noexcept {
     auto value = Fixed::from_raw(one_raw);
     for (std::size_t index = 0; index < state.slots.size() && index < profile.abilities.size(); ++index) {
         // AB-20 (#7940): only the type's first two listed abilities (primary, secondary) carry mode multipliers.
         if (!counts_for_mode(profile, index)) continue;
         // WLK-03: the Lucky multiplier belongs to its first matching impact only.
-        if (!state.slots[index].active || profile.abilities[index].kind == AbilityKind::lucky_shot) continue;
+        // The weapon schedules its next pulse before the launch event starts the timed mode.
+        const bool opening = modifier == AbilityModifier::fire_rate && opening_barrage == index
+            && profile.abilities[index].kind == AbilityKind::barrage;
+        if ((!state.slots[index].active && !opening) || profile.abilities[index].kind == AbilityKind::lucky_shot) continue;
         const auto factor = modifier_of(profile.abilities[index].modifiers, modifier);
         // WAB-24: validated speed envelopes make every active subset representable. The checked
         // wide intermediate is needed even when its final Q24 value fits (e.g. 200 x 200).
@@ -955,6 +995,21 @@ Fixed ability_multiplier(const UnitAbilityProfile& profile, const AbilityState& 
             ? speed_product(value, factor).value() : ability_product(value, factor).value();
     }
     return value;
+}
+
+std::optional<std::uint32_t> ability_armor_type(const UnitAbilityProfile& profile, const AbilityState& state) noexcept {
+    std::optional<std::uint32_t> armor;
+    std::uint32_t best = mode_entry_count;
+    for (std::size_t index = 0; index < state.slots.size() && index < profile.abilities.size(); ++index) {
+        const auto& ability = profile.abilities[index];
+        if (!counts_for_mode(profile, index) || !state.slots[index].active || !ability.armor_type) continue;
+        const auto entry = ability.list_entry == unlisted_entry ? static_cast<std::uint32_t>(index) : ability.list_entry;
+        if (entry < best) {
+            best = entry;
+            armor = ability.armor_type;
+        }
+    }
+    return armor;
 }
 
 bool lure_pulses(const LureProfile& lure, const std::uint64_t started, const std::uint64_t tick) noexcept {

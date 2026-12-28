@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <set>
 #include <span>
 #include <string>
@@ -25,6 +27,7 @@ inline constexpr std::string_view text_database_record = "EAWR-UI-0102";
 inline constexpr std::string_view text_duplicate_key = "EAWR-UI-0103";
 inline constexpr std::string_view text_missing_key = "EAWR-UI-0104";
 inline constexpr std::string_view text_language = "EAWR-UI-0105";
+inline constexpr std::string_view text_list_line = "EAWR-UI-0106";
 } // namespace diagnostic_codes
 
 struct TextEntry final {
@@ -78,8 +81,26 @@ private:
     std::vector<core::Diagnostic> diagnostics_;
 };
 
+// A submod's text list (docs/submod-patches.md): UTF-8, one `KEY = text` per line, `#` starts a note line, `\n` in a text
+// is a line break and `\\` a backslash.
+struct TextList final {
+    std::map<std::string, std::u16string, std::less<>> texts;
+    // One warning per line that is skipped: no `=`, no key, not UTF-8, or a key the list already has.
+    std::vector<core::Diagnostic> diagnostics;
+};
+[[nodiscard]] TextList read_text_list(std::string_view text, const assets::Source& source);
+// Changes the texts the database has and adds the others. A key stored more than once changes in every record.
+void apply_texts(TextDatabase& database, const std::map<std::string, std::u16string, std::less<>>& texts);
+
+// Where a submod keeps its text lists, as a canonical path: `<language>.txt`.
+inline constexpr std::string_view text_list_folder = "data/eawr/text/";
+
 // CRC-32 (IEEE 802.3, reflected, as zlib) over the key bytes exactly as given.
 [[nodiscard]] std::uint32_t text_key_crc(std::string_view key) noexcept;
+
+// ML-50: FoC's debug build expects every text below 4096 UTF-16 units and every key below 4096 bytes. Longer ones are
+// kept here and named in one warning per file, as is a file without records.
+inline constexpr std::uint32_t text_original_length_limit = 4096U;
 
 // The largest text database the loaders read.
 inline constexpr std::size_t text_database_max_bytes = 512U * 1024U * 1024U;
@@ -94,7 +115,18 @@ inline constexpr std::size_t text_database_max_bytes = 512U * 1024U * 1024U;
     std::span<const std::byte> bytes, assets::Source source);
 [[nodiscard]] core::Result<TextDatabase> load_text_database(
     const vfs::Vfs& filesystem, std::string_view logical_path);
+// The language file of the strongest layer that has one, with the text lists of every layer over it: a stronger list wins, and
+// a text only English.txt has is used when the language has none. The lists are display only (Vfs::display_files()).
+// ML-43: a language with no file installed takes the English file, else another installed one (alphabetical, project order),
+// and says so in one text_language warning; `source` names the file read. The file is taken whole: a key it lacks is
+// missing, never filled from a weaker layer's file. A file that is installed but damaged is an error, not a missing one.
 [[nodiscard]] core::Result<TextDatabase> load_language_text_database(
+    const vfs::Vfs& filesystem, std::string_view language);
+// load_language_text_database, loaded once and shared by everyone who asks for it: the last load is kept, keyed by the
+// mounted record and Vfs::source_stamp() of the language file and of every text list over it (so an edited, added or left
+// out list, or another mod's file, loads anew), never by an address. A preparation view (no stamp) loads afresh each time.
+// A refusal is not kept.
+[[nodiscard]] core::Result<std::shared_ptr<const TextDatabase>> shared_language_text_database(
     const vfs::Vfs& filesystem, std::string_view language);
 
 } // namespace eawr::data::ui

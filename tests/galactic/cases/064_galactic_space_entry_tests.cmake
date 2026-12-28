@@ -31,3 +31,8 @@ set_tests_properties(galactic_space_orphan_rider_stock PROPERTIES SKIP_REGULAR_E
 add_test(NAME galactic_space_superweapon_stock COMMAND galactic_area_campaign_transitions galactic_space_entry_tests --installed-superweapon)
 set_tests_properties(galactic_space_superweapon_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
 set_tests_properties(galactic_space_garrison_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+add_test(NAME galactic_space_many_maps_stock COMMAND galactic_area_campaign_transitions galactic_space_entry_tests --installed-many-maps)
+set_tests_properties(galactic_space_many_maps_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 600)
+
+add_test(NAME galactic_space_map_spawn_mod COMMAND galactic_area_campaign_transitions galactic_space_entry_tests --installed-map-spawn 1397421866)
+set_tests_properties(galactic_space_map_spawn_mod PROPERTIES LABELS "game-data;mod-data" SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)

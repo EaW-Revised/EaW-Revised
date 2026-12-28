@@ -32,18 +32,18 @@ ObjectTypeCatalog object_type_catalog(const data::Catalog& catalog) {
         ObjectTypeRef entry;
         entry.logical_name = definition.id;
         entry.source = definition.root.source;
-        // The model chain is read from the resolved effective object so an
+        // The model chain is read as the resolved effective object has it, so an
         // inherited model is found.  A failed resolution leaves every tag
         // absent rather than substituting the definition's own partial view.
-        if (const auto effective = catalog.resolve_shared(definition.id, data::Category::game_object)) {
-            const auto declared = [&](const std::string_view tag) -> std::optional<std::string> {
-                const auto* value = effective.value()->value(tag);
-                if (value == nullptr || value->value.raw_text.empty()) return std::nullopt;
-                return value->value.raw_text;
-            };
-            entry.model_name = declared("Model_Name");
-            entry.land_model_name = declared("Land_Model_Name");
-            entry.space_model_name = declared("Space_Model_Name");
+        // Three texts are read, not the object: a resolved copy of every object
+        // stayed in the catalog's cache (190 to 220 MiB with a large mod).
+        constexpr std::array<std::string_view, 3> tags{"Model_Name", "Land_Model_Name", "Space_Model_Name"};
+        std::array<std::optional<std::string>, 3> texts;
+        if (catalog.read_texts(definition.id, data::Category::game_object, tags, texts)) {
+            for (auto& text : texts) if (text && text->empty()) text.reset();
+            entry.model_name = std::move(texts[0]);
+            entry.land_model_name = std::move(texts[1]);
+            entry.space_model_name = std::move(texts[2]);
         }
         result.entries.push_back(std::move(entry));
     }

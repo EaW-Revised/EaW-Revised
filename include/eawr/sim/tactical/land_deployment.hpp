@@ -1,12 +1,29 @@
 #pragma once
 
 #include "eawr/sim/math/fixed.hpp"
+#include "eawr/sim/tactical/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <vector>
 
 namespace eawr::sim::tactical {
+
+// #11920. Logical frames from the first deploy pose. The two Naboo trials
+// differed by one sample at the drop boundaries. Use the full stance trial.
+// Each descent holds its final pose until the next group takes the ropes.
+struct LandTroopDrop {
+    EntityId carrier{}, squad{};
+    TypeId company{};
+    std::uint64_t started{};
+    std::array<EntityId, 3> riders{};
+    static constexpr std::uint64_t ropes = 91, first = 122, second = 153, third = 185,
+        lift = 215, pack = 245, finished = 335;
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return carrier && company && started <= tick && tick - started <= finished;
+    }
+};
 
 // LR13-19. Both kinds of stationary deployment use the same mounted clip clock.
 struct LandDeploymentClip {

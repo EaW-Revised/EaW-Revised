@@ -710,6 +710,10 @@ int main(const int argc, char** argv) {
         ability_limits();
         return failures == 0 ? 0 : 1;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--class-labels") {
+        class_labels();
+        return failures == 0 ? 0 : 1;
+    }
     const bool bounded_guard = argc >= 2 && std::string_view(argv[1]) == "--remake-combat-guard-bounded";
     if (bounded_guard || (argc == 2 && std::string_view(argv[1]) == "--remake-combat-guard")) {
         const auto game = eawr::testing::environment("EAWR_EAW_GAME_ROOT");
@@ -1288,7 +1292,9 @@ int main(const int argc, char** argv) {
                 "<Last_State_Visible_Under_FOW>Yes</Last_State_Visible_Under_FOW>"
                 "<Initial_State_Visible_Under_FOW>True</Initial_State_Visible_Under_FOW>"
                 "<Faction_Anim_Subindex>Neutral, 2</Faction_Anim_Subindex>"
-                "<Faction_Anim_Subindex>neutral, 3</Faction_Anim_Subindex></" + class_name + ">");
+                "<Faction_Anim_Subindex>neutral, 3</Faction_Anim_Subindex>"
+                "<Land_Damage_Thresholds>1, 0.66, 0.33</Land_Damage_Thresholds><Land_Damage_Alternates>0, 1, 2</Land_Damage_Alternates>"
+                "<Land_Damage_SFX>null, Hit_A, Hit_B</Land_Damage_SFX></" + class_name + ">");
             write_fixture(tree.root, xml);
             const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
             auto filesystem = eawr::vfs::Vfs::mount(mounts);
@@ -1311,14 +1317,20 @@ int main(const int argc, char** argv) {
             if (loaded) {
                 expect(loaded.value().find("Fog_Test")->neutral_fog_animation_index == 2U,
                     "neutral faction animation uses the first matching validated row");
+                const auto* staged = loaded.value().find("Fog_Test");
+                expect(staged->damage_stages.size() == 3 && staged->damage_stages[2].alternate == 2
+                        && staged->damage_stage_sfx == std::vector<std::string>({"null", "Hit_A", "Hit_B"}),
+                    "WBS-01: a space object reads its damage stages and their sounds");
                 auto changed = loaded.value();
                 for (auto& type : changed.units) {
                     type.last_state_visible_under_fow = false;
                     type.initial_state_visible_under_fow = false;
                     type.neutral_fog_animation_index = 1U;
+                    type.damage_stages.clear();
+                    type.damage_stage_sfx.clear();
                 }
                 expect(eawr::units::content_identity(changed) == eawr::units::content_identity(loaded.value()),
-                    "fog memory flags leave the replay content identity unchanged");
+                    "fog memory flags and damage stages leave the replay content identity unchanged");
             }
         }
     }
@@ -1366,6 +1378,7 @@ int main(const int argc, char** argv) {
     }
     synthetic_tables();
     unit_name_index_contracts();
+    decode_crew_contracts();
     community_structure_tables();
     script_named_lookup_types();
     story_script_literal_scan();
@@ -1414,6 +1427,7 @@ int main(const int argc, char** argv) {
     space_unit_guard_selection();
     independent_guard_profiles();
     object_weapon_defaults();
+    priority_sets_without_type_references();
     squadron_container_health();
     retail_value_rules();
     living_collision_admission();
@@ -1421,6 +1435,7 @@ int main(const int argc, char** argv) {
     height_adjusted_aim();
     fixed_scatter_radius();
     object_weapon_muzzles();
+    economy_tag_sources();
     presentation_admission();
     priority_rules();
     content_identity();
@@ -1450,6 +1465,43 @@ int main(const int argc, char** argv) {
         expect(unknown.tables && !unknown.tables->ai_credit_multiplier
             && has_row(unknown.tables->unresolved, "Unknown_Default", "Credit_Multiplier"),
             "WPR-12 missing difficulty stays an explicit data gap");
+        // #8773 / LSL-P1: the multiplier is a retail float (text after the number is ignored, text alone reads 0) and an
+        // empty or TBD occurrence keeps the earlier one (AU-80); a negative one is still no credit rule.
+        for (const auto& [authored, value] : {std::pair<std::string_view, std::optional<std::string_view>>{"1.2.0", "1.2"},
+                 {"1.2</Credit_Multiplier><Credit_Multiplier>TBD", "1.2"}, {"abc", "0"}, {"-1", std::nullopt}}) {
+            write(tree.root / "XML" / "DifficultyAdjustments.xml",
+                "<Difficulty_Adjustments><Difficulty_Adjustment Name=\"Hard_Default\"><Credit_Multiplier>" + std::string(authored)
+                    + "</Credit_Multiplier></Difficulty_Adjustment></Difficulty_Adjustments>");
+            const auto lenient = load(tree.root, assets, "Hard_Default");
+            expect(lenient.tables && lenient.tables->ai_credit_multiplier.has_value() == value.has_value()
+                && (!value || *lenient.tables->ai_credit_multiplier == Fixed::from_decimal(*value).value())
+                && has_row(lenient.tables->unresolved, "Hard_Default", "Credit_Multiplier") != value.has_value(),
+                "LSL-P1: Credit_Multiplier reads as the retail float parse does: " + std::string(authored));
+            if (value && authored.find("TBD") == std::string_view::npos)
+                expect(has_row(lenient.tables->notes, "Hard_Default", "Credit_Multiplier"), "LSL-P1: a coerced multiplier leaves a note");
+        }
+        // The build time multiplier follows the same rule. It is read only while a capture point is among the units, so the
+        // fixture's frigate becomes one; a value that ends at zero is still an open row.
+        auto units = units_xml("250", "Select_Test");
+        const std::string_view behaviors = "<SpaceBehavior>SPACE_OBSTACLE, ";
+        const auto at = units.find(behaviors);
+        expect(at != std::string::npos, "fixture has an obstacle behavior list to extend");
+        if (at != std::string::npos) units.insert(at + behaviors.size(), "CAPTURE_POINT, ");
+        write_fixture(tree.root, units);
+        for (const auto& [authored, value] : {std::pair<std::string_view, std::string_view>{"1.5.0", "1.5"},
+                 {"1.5</Space_Build_Time_Multiplier><Space_Build_Time_Multiplier>TBD", "1.5"}, {"abc", "0"}}) {
+            write(tree.root / "XML" / "DifficultyAdjustments.xml",
+                "<Difficulty_Adjustments><Difficulty_Adjustment Name=\"Hard_Default\"><Credit_Multiplier>1</Credit_Multiplier>"
+                "<Space_Build_Time_Multiplier>" + std::string(authored)
+                    + "</Space_Build_Time_Multiplier></Difficulty_Adjustment></Difficulty_Adjustments>");
+            const auto lenient = load(tree.root, assets, "Hard_Default");
+            expect(lenient.tables && lenient.tables->pad_ai_build_multiplier == Fixed::from_decimal(value).value()
+                && has_row(lenient.tables->unresolved, "Hard_Default", "Space_Build_Time_Multiplier") == (value == "0"),
+                "LSL-P1: Space_Build_Time_Multiplier reads as the retail float parse does: " + std::string(authored));
+            if (lenient.tables && authored.find("TBD") == std::string_view::npos)
+                expect(has_row(lenient.tables->notes, "Hard_Default", "Space_Build_Time_Multiplier"),
+                    "LSL-P1: a coerced build time multiplier leaves a note");
+        }
     }
     {
         eawr::units::UnitTables before;
@@ -1468,6 +1520,22 @@ int main(const int argc, char** argv) {
         before.units.front().abilities.emplace_back();
         after.units.front().abilities.front().projectile_override = "another_projectile";
         expect(after != before, "structural comparison includes ability projectile override");
+    }
+    {
+        eawr::units::UnitTables tables;
+        auto& payload = tables.units.emplace_back().abilities.emplace_back().land_payload.emplace();
+        const auto instant = eawr::units::content_identity(tables);
+        auto& ropes = payload.ropes.emplace(eawr::sim::tactical::LandPayloadProfile::Ropes{});
+        const auto initial = eawr::units::content_identity(tables);
+        expect(initial != instant, "timed rope release changes deployment identity");
+        for (auto& rope : ropes) {
+            for (auto* coordinate : {&rope.first.x, &rope.first.y, &rope.held.x, &rope.held.y,
+                                     &rope.release.x, &rope.release.y, &rope.release.z}) {
+                *coordinate = Fixed::from_raw(1);
+                expect(eawr::units::content_identity(tables) != initial, "every rope coordinate binds deployment identity");
+                *coordinate = Fixed{};
+            }
+        }
     }
     {
         eawr::units::UnitTables defaults;

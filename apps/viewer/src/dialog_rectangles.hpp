@@ -4,6 +4,8 @@
 // children rather than the ID map: resource labels can share an ID, and added controls have none.
 #include "ui/dialog_builder.hpp"
 #include <godot_cpp/classes/font.hpp>
+#include <godot_cpp/classes/option_button.hpp>
+#include <godot_cpp/classes/style_box.hpp>
 #include <sstream>
 
 namespace eawr::presentation::godot_backend {
@@ -52,7 +54,17 @@ inline std::string dialog_rectangles(const BuiltDialog& dialog) {
             << ",\"font\":" << (font.is_valid() ? font->get_instance_id() : 0)
             << ",\"font_size\":" << control->get_theme_font_size("Combo_Box")
             << ",\"font_color\":\"" << control->get_theme_color("Combo_Box_top").to_html().utf8().get_data()
-            << "\",\"outline_size\":" << control->get_theme_constant("Combo_Box_outline") << '}';
+            << "\",\"outline_size\":" << control->get_theme_constant("Combo_Box_outline");
+        // The text the closed box shows, its width, and the room between the box's margins (a wider text is cut).
+        if (const auto* combo = godot::Object::cast_to<godot::OptionButton>(control)) {
+            const auto text_font = combo->get_theme_font("font");
+            const auto box = combo->get_theme_stylebox("normal");
+            if (text_font.is_valid() && box.is_valid())
+                out << ",\"text\":\"" << combo->get_text().json_escape().utf8().get_data() << "\",\"text_width\":"
+                    << text_font->get_string_size(combo->get_text(), godot::HORIZONTAL_ALIGNMENT_LEFT, -1.0F, combo->get_theme_font_size("font_size")).x
+                    << ",\"text_room\":" << combo->get_size().x - box->get_margin(godot::SIDE_LEFT) - box->get_margin(godot::SIDE_RIGHT);
+        }
+        out << '}';
         first = false;
     }
     out << "]}";

@@ -1,6 +1,7 @@
 #include "ability_ruins_support.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/campaign/tactical_return.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include <optional>
 #include <stdexcept>
@@ -109,6 +110,34 @@ void without_flag(const eawr::sim::PartitionExecutor& pool, std::vector<std::str
     expect(take(game.request_planet_ruins(planet, true)) && notices == 1 && game.galaxy().snapshot()->control()->planets[0].destroyed,
         "a later full request completes the destruction");
     hashes.push_back(take(game.step(pool)).state_hash.get());
+}
+// WST-31: the ruins reach a campaign plot's STORY_PLANET_DESTROYED event, live and from the journal of a save.
+void story_event(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    namespace st = gc::story;
+    const auto config = ruins_setup(true); const auto planet = config.planets[0].id;
+    const auto install = [&](eawr::campaign::GameSession& game) {
+        game.set_story_identities({{planet, "DOOMED"}, {config.planets[1].id, "SAFE"}}, {});
+        st::SubPlotDef plot; plot.name = "ruins.xml"; plot.owner = 1;
+        for (const auto* name : {"DOOMED", "SAFE"}) {
+            st::EventDef event; event.name = name; event.type = "STORY_PLANET_DESTROYED"; event.params[0] = {name};
+            plot.events.push_back(std::move(event));
+        }
+        return game.install_story({}, {{1, "plot.xml"}}, {plot});
+    };
+    const auto fired = [](const eawr::campaign::GameSession& game) {
+        return game.story_engine()->triggered("ruins.xml", "DOOMED") && !game.story_engine()->triggered("ruins.xml", "SAFE");
+    };
+    auto game = take(eawr::campaign::GameSession::create(config)); take(install(game));
+    expect(take(game.request_planet_ruins(planet)) && fired(game), "WST-31: only the event that names the destroyed planet fires");
+    hashes.push_back(take(game.step(pool)).state_hash.get());
+    const auto ids = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, ids));
+    cp::GameLoadOptions options; options.configure_session = install;
+    auto fresh = take(cp::load_game_checkpoint(saved, ids, options, pool));
+    expect(fired(fresh.session) && take(cp::save_game_checkpoint(fresh.session, ids)) == saved, "the fired event comes back with the save");
+    for (int i = 0; i < 5; ++i) {
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), "the loaded story continues like the uninterrupted one");
+    }
 }
 void aborts_transition(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     auto config = ruins_setup(false); config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::none;
@@ -222,6 +251,7 @@ void tactical_obliteration_leader_kill() {
     {
         auto world = take(gc::GalacticSession::create(with_victory({"Other_Leader"}, actor)));
         const auto before = world.state_sha256();
+        expect(!gc::tactical_obliteration_kills_leader(*world.snapshot(), actor, planet), "WGT-102: the entry query applies the name list");
         expect(!take(world.apply_tactical_obliteration_victory(actor, planet)) && !world.victory()->pending
             && world.state_sha256() == before, "WGT-102: a leader-name list that does not name the controller's leader refuses");
     }
@@ -229,6 +259,13 @@ void tactical_obliteration_leader_kill() {
         auto world = take(gc::GalacticSession::create(with_victory(names, actor)));
         expect(!take(world.apply_tactical_obliteration_victory(actor, 999999)) && !world.victory()->pending,
             "an unknown planet tests nothing");
+        const auto before = world.state_sha256();
+        expect(gc::tactical_obliteration_kills_leader(*world.snapshot(), actor, planet)
+            && !gc::tactical_obliteration_kills_leader(*world.snapshot(), 2, planet)
+            && !gc::tactical_obliteration_kills_leader(*world.snapshot(), actor, 999999)
+            && !gc::tactical_obliteration_kills_leader(*world.snapshot(), actor, ruins_setup(false).planets[1].id)
+            && !world.victory()->pending && world.state_sha256() == before,
+            "WGT-102: the entry query gives the return's answer and registers nothing");
         expect(take(world.apply_tactical_obliteration_victory(actor, planet)) && world.victory()->pending
             && world.victory()->pending->player == actor && world.victory()->remaining == 30,
             "WGT-102: the landed leader credits the weapon owner with 30 frames (an empty list, or a case-insensitive match)");
@@ -261,10 +298,10 @@ int case_galactic_ability_ruins_tests() {
         siphon_forecast();
         tactical_obliteration_leader_kill();
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1);
-        ruins(one, baseline, false); ruins(one, baseline, true); without_flag(one, baseline); aborts_transition(one, baseline);
+        ruins(one, baseline, false); ruins(one, baseline, true); without_flag(one, baseline); story_event(one, baseline); aborts_transition(one, baseline);
         for (std::size_t count : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;
-            ruins(workers, hashes, false); ruins(workers, hashes, true); without_flag(workers, hashes); aborts_transition(workers, hashes);
+            ruins(workers, hashes, false); ruins(workers, hashes, true); without_flag(workers, hashes); story_event(workers, hashes); aborts_transition(workers, hashes);
             expect(hashes == baseline, "ruins cleanup, journal replay and continuation hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

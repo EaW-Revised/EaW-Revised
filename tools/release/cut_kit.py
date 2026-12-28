@@ -23,7 +23,9 @@ sys.path.insert(0, str(ROOT / 'tools/release'))
 sys.path.insert(0, str(ROOT / 'tools/offload'))
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_hosts
+import eawr_host_paths
 from ffmpeg_package import package as movie_decoder_package
+from shader_runtime_package import package as shader_runtime_package
 import host_package
 import kit_engine
 import kit_manifest
@@ -34,6 +36,7 @@ import rig_transfer
 
 TARGETS = ('sim_headless sim_bench path_bench asset_scan asset_validate xml_scan scene_scan sky_scan unit_scan '
            'script_smoke hud_movie_prepare eawr_launcher eawr_mods_start eawr_mods_service eawr_loadcheck').split()
+SHADER_RUNTIME_LOCK = 'third_party/shader_runtime/lock.json'
 LABEL = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
 
 
@@ -307,6 +310,27 @@ def movie_decoder_zip(folder, target, date_time):
     return zip_folder(folder, target, date_time)
 
 
+def shader_runtime_for(base):
+    """The assembled translator package of a commit: the folder below the setting `shaderRuntimeRoot` whose manifest is the commit's
+    lock. None for a commit from before the package. The game translates by default, so a cut without its package is refused."""
+    lock = subprocess.run(['git', '-C', str(ROOT), 'show', f'{base}:{SHADER_RUNTIME_LOCK}'], capture_output=True, check=False)
+    if lock.returncode:
+        return None
+    wanted = hashlib.sha256(lock.stdout).hexdigest()
+    root = eawr_host_paths.resolve('shaderRuntimeRoot', optional=True)
+    for manifest in sorted(Path(root).glob('*/package/manifest.json')) if root else []:
+        if hashlib.sha256(manifest.read_bytes()).hexdigest() == wanted:
+            return manifest.parent
+    raise ValueError(f'no shader translator package for the lock {wanted[:12]} of this commit below {root or "shaderRuntimeRoot (not set)"}: '
+                     'name it with --shader-runtime, or cut without it with --no-shader-runtime (the game then draws with our own shaders only)')
+
+
+def shader_runtime_zip(folder, target, date_time):
+    """The Windows shader translator package as the host unpacks it; checked here first, like the movie decoder."""
+    shader_runtime_package.verify(folder)
+    return zip_folder(folder, target, date_time)
+
+
 def extract_cross_assets(bundle, fetched):
     """Every file of a cross package bundle, each checked against the bundle's SHA256SUMS.txt; also the host receipt."""
     fetched.mkdir()
@@ -396,6 +420,12 @@ def main(argv=None):
     parser.add_argument('--launcher-artifact', type=Path, required=True)
     parser.add_argument('--movie-decoder', type=Path, metavar='FOLDER',
                         help='the Windows movie decoder package (third_party/ffmpeg/README.md) for the player')
+    translator = parser.add_mutually_exclusive_group()
+    translator.add_argument('--shader-runtime', type=Path, metavar='FOLDER',
+                            help='the Windows shader translator package with its licence texts (docs/shader-runtime-package.md); '
+                                 "default: the one below the setting shaderRuntimeRoot that fits the commit's lock")
+    translator.add_argument('--no-shader-runtime', action='store_true',
+                            help='cut without the translator package; the game then draws with our own shaders only')
     parser.add_argument('--changes', type=Path, required=True)
     parser.add_argument('--extra', action='append', default=[], metavar='FILE=REPO_PATH')
     parser.add_argument('--host', action='append', help='pool host or any; repeat to restrict candidates')
@@ -475,6 +505,8 @@ def main(argv=None):
         pin = launcher_artifact.read_pin(args.pin)
         launcher_artifact.verify_local(args.launcher_artifact, pin)
         verify_engine(args.engine_dir, base)
+        if not args.shader_runtime and not args.no_shader_runtime:
+            args.shader_runtime = shader_runtime_for(base)
         extras = []
         for entry in args.extra:
             source, sep, destination = entry.partition('=')
@@ -508,6 +540,9 @@ def main(argv=None):
             config['local_inputs']['movie_decoder'] = str(decoder.resolve())
         elif release:
             print('cut-kit: warning: this release has no movie decoder (--movie-decoder)', file=sys.stderr)
+        if args.shader_runtime:
+            translator = shader_runtime_zip(args.shader_runtime, args.work / 'shader-runtime.zip', commit_stamp(base))
+            config['local_inputs']['shader_runtime'] = str(translator.resolve())
         if release:
             # The reviewed layer goes in as a reproducible archive; the host packages with --public and the symbols kept.
             import finish_kit
@@ -556,6 +591,8 @@ def main(argv=None):
                 'priority_reason': (args.priority_reason or '').strip() or None,
                 'changes': str(owner_changes), 'extras': [p for _, p in extras], 'ok': False,
                 'manifest': str(manifest_path), 'plan_sha256': manifest['plan_sha256']}
+        if args.shader_runtime:  # finish_kit.py refuses a kit that lost the package on its way, or any file of it
+            meta['shader_runtime'] = shader_runtime_package.digest(args.shader_runtime / 'manifest.json')
         meta_path.write_text(json.dumps(meta, indent=2), encoding='utf-8')
         build = args.work / 'build'
         if args.linux_viewer:

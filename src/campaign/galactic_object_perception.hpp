@@ -55,7 +55,7 @@ public:
     void use_budgets(std::shared_ptr<const BudgetReader>, std::vector<sim::galactic::PlayerId>) const;
     // GOL-22: the mounted script corpus and type table the Script_<Module>.Evaluate lookups run; without them they stay
     // unavailable.
-    void use_evaluators(const script::foc::AiContent&, script::ScriptModules modules) const;
+    void use_evaluators(const script::foc::AiContent&, script::ScriptModules modules, bool multiplayer = false) const;
     // GOL-22: the campaign's GlobalValue registry as the world thread may read it.
     struct GlobalReader {
         virtual ~GlobalReader() = default;

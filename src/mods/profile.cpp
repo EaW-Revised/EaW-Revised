@@ -2,10 +2,9 @@
 #include "eawr/mods/profile.hpp"
 #include "profile_io.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
+#include "eawr/core/verified_folder.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <cstdlib>
 #include <set>
@@ -175,58 +174,39 @@ ProfileResult profile_from_json(std::string_view text) {
     return {std::move(p), {}};
 }
 
+namespace {
+ProfileResult stored_profile(const std::string& text) {
+    const auto json = steam::parse_json(text);
+    if (json && (!json->member("format") || !json->member("version")))
+        return failed(codes::profile_version, "Profile file requires format and version");
+    return profile_from_json(text);
+}
+}
+
 ProfileResult load_profile(const steam::fs::path& file) {
     const auto text = steam::read_text_file(file);
     if (!text) return failed(codes::profile_io, "Cannot read profile: " + steam::path_to_utf8(file));
-    const auto json = steam::parse_json(*text);
-    if (json && (!json->member("format") || !json->member("version")))
-        return failed(codes::profile_version, "Profile file requires format and version");
-    return profile_from_json(*text);
+    return stored_profile(*text);
+}
+
+ProfileResult load_profile(const steam::fs::path& user_data, const std::string& id) {
+    if (!safe_id(id)) return failed(codes::profile_id, "Invalid profile id");
+    std::error_code ec;
+    const auto folder = core::VerifiedFolder::enter(user_data, {"mods", "profiles"}, core::VerifiedFolder::Missing::fail, ec);
+    const auto text = folder ? folder->read_text(id + ".json", ec) : std::nullopt;
+    if (!text) return failed(codes::profile_io, "Cannot read profile " + id);
+    return stored_profile(*text);
 }
 
 std::optional<Warning> save_profile(const steam::fs::path& user_data, const Profile& p) {
     if (const auto error = validate_profile(p)) return error;
     if (user_data.empty()) return failure(codes::profile_io, "User-data folder is required");
     std::error_code ec;
-    fs::create_directories(user_data, ec);
-    if (ec) return failure(codes::profile_io, "Cannot create user-data folder");
-    auto folder = fs::canonical(user_data, ec);
-    if (ec) return failure(codes::profile_io, "Cannot resolve user-data folder");
-    for (const auto* part : {"mods", "profiles"}) {
-        folder /= part;
-        const auto status = fs::symlink_status(folder, ec);
-        if (!ec && fs::is_symlink(status)) return failure(codes::profile_io, "Profile folder must not be a symbolic link");
-        ec.clear();
-        fs::create_directories(folder, ec);
-        if (ec) return failure(codes::profile_io, "Cannot create profile folder");
-        const auto canonical = fs::canonical(folder, ec);
-        if (ec || canonical != folder) return failure(codes::profile_io, "Profile folder escapes user data");
-    }
-    const auto target = folder / (p.id + ".json");
-    // A unique sibling directory reserves the temporary name across threads and processes.
-    fs::path staging;
-    for (unsigned attempt = 0; attempt != 100; ++attempt) {
-        staging = folder / (".profile-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
-            + "-" + std::to_string(attempt));
-        if (fs::create_directory(staging, ec)) break;
-        staging.clear();
-        ec.clear();
-    }
-    if (staging.empty()) return failure(codes::profile_io, "Cannot reserve profile temporary file");
-    const auto temp = staging / "profile.json";
-    const auto bytes = profile_to_json(p) + '\n';
-    bool written = false;
-    {
-        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-        output << bytes;
-        output.close();
-        written = static_cast<bool>(output);
-    }
-    bool renamed = false;
-    if (written) renamed = detail::replace_profile_file(temp, target);
-    fs::remove(temp, ec);
-    fs::remove(staging, ec);
-    if (!renamed) return failure(codes::profile_io, "Cannot atomically replace profile " + p.id);
+    const auto folder = core::VerifiedFolder::enter(user_data, {"mods", "profiles"}, core::VerifiedFolder::Missing::create, ec);
+    if (!folder) return failure(codes::profile_io, ec == core::VerifiedFolder::redirected()
+        ? "Profile folder must not be a symbolic link" : "Cannot create profile folder");
+    if (folder->replace(p.id + ".json", profile_to_json(p) + '\n'))
+        return failure(codes::profile_io, "Cannot atomically replace profile " + p.id);
     return {};
 }
 
@@ -244,6 +224,21 @@ ProfileResult resolve_profile(Profile p, const DiscoveryInput& input) {
     }
     if (const auto error = validate_profile(p)) return {{}, error};
     return {std::move(p), {}};
+}
+
+std::vector<ProfileLayer> chain_profile_layers(const std::vector<fs::path>& folders) {
+    std::vector<ProfileLayer> layers;
+    for (const fs::path& folder : folders) {
+        if (folder.empty()) {
+            layers.push_back({"unknown:empty-chain-segment-" + (layers.empty() ? "mod" : "mod-parent-" + std::to_string(layers.size())), {}});
+        } else {
+            std::error_code error;
+            fs::path absolute = fs::absolute(folder, error);
+            if (error) absolute = folder;
+            layers.push_back({manual_key(folder), steam::path_to_utf8(absolute.lexically_normal())});
+        }
+    }
+    return layers;
 }
 
 ProfileArguments expand_profile_arguments(const std::vector<std::string>& args, DiscoveryInput input, std::string_view root_flag, const ProfileSteamReader* steam_reader) {

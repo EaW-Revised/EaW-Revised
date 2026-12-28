@@ -22,8 +22,9 @@ on:
         type: string
 permissions:
   contents: read
+# The Mac app build has its own queue: the verification of the same tag can hold the other one for hours.
 concurrency:
-  group: post-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: ${{ inputs.mac_app && 'mac-app' || 'post-release' }}-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 jobs:
   verify:
@@ -176,8 +177,11 @@ jobs:
           test "$(git -C out/godot/deps/godot-cpp rev-parse HEAD)" = "$GODOT_CPP_COMMIT"
           common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_OSX_ARCHITECTURES=arm64
                   -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ "-DEAWR_KIT_LABEL=${EAWR_KIT_LABEL:-}")
-          cmake -S apps/viewer -B out/build/macos-viewer "${common[@]}"
-          cmake --build out/build/macos-viewer --target eawr_viewer --parallel 3
+          # Online play as on Windows: GameNetworkingSockets and the relay TLS, both on the pinned static Mbed TLS
+          # (docs/gns-transport.md, "Crypto backends"); the packager still refuses any library outside the system.
+          cmake -S apps/viewer -B out/build/macos-viewer "${common[@]}" -DEAWR_ENABLE_GNS=ON -DEAWR_ENABLE_RELAY=ON
+          # A round takes an hour: go past a failed file, so one run lists every error. The step still fails.
+          cmake --build out/build/macos-viewer --target eawr_viewer --parallel 3 -- -k 0
           cmake -S . -B out/build/macos-app "${common[@]}" -DBUILD_TESTING=OFF
           cmake --build out/build/macos-app --target eawr_launcher eawr_mods_service eawr_loadcheck --parallel 3
 
@@ -211,14 +215,23 @@ jobs:
             --out out/mac-release/artifacts --godot out/mac-release/godot --launcher out/build/macos-app/apps/launcher/eawr \
             --mods-service out/build/macos-app/apps/mods_service/eawr_mods_service --with-mods-manager \
             --movie-decoder out/ffmpeg/macos-arm64 --revised-layer out/revised-layer
+          test -s out/mac-release/artifacts/update-manifest-macos.json
           ditto -x -k out/mac-release/artifacts/*.zip out/mac-release/extracted
-          out/mac-release/extracted/*/EAWR.app/Contents/MacOS/EAWR --help > /dev/null
+          app=$(echo out/mac-release/extracted/*/EAWR.app)
+          # The ad hoc signature has to survive the zip and a start. Gatekeeper refuses an app without a Developer ID: printed only.
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --verbose=2 "$app"
+          spctl --assess --type execute --verbose=4 "$app" || true
+          "$app/Contents/MacOS/EAWR" --help > /dev/null
+          codesign --verify --deep --strict "$app"
 
       - name: Upload the Mac download
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-arm64-release
-          path: out/mac-release/artifacts/*.zip
+          path: |
+            out/mac-release/artifacts/*.zip
+            out/mac-release/artifacts/update-manifest-macos.json
           if-no-files-found: error
 
   # One job after both platforms, so a run adds one report and two jobs never race to open an issue.

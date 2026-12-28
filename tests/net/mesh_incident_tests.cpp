@@ -4,6 +4,7 @@
 
 #include "../support/check.hpp"
 #include "../support/result_require.hpp"
+#include "mesh_seal_support.hpp"
 #include "pair_network.hpp"
 #include "eawr/net/gns_transport.hpp"
 #include "eawr/net/mesh_incident.hpp"
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -29,6 +31,10 @@ namespace {
 namespace net = eawr::net;
 using eawr::testing::PairNetwork;
 using eawr::testing::PairTransport;
+using eawr::testing::match_of;
+using eawr::testing::pair_key;
+using eawr::testing::seal_of;
+using Bytes = std::vector<std::uint8_t>;
 using Time = std::chrono::milliseconds;
 using Kind = net::MeshIncidentResult::Kind;
 
@@ -50,13 +56,35 @@ net::MeshIncidentOptions options(std::chrono::milliseconds grace = std::chrono::
     return value;
 }
 
+// What one modified game may do to the frames it sends: change them, or keep them back (none).
+using Tamper = std::function<std::optional<Bytes>(net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame)>;
+class SeatTransport final : public net::MessageTransport {
+public:
+    SeatTransport(PairTransport& link, const Tamper& tamper) : link_(&link), tamper_(&tamper) {}
+    eawr::core::Result<void> send(net::PeerIndex to, std::span<const std::uint8_t> frame) override {
+        if (!*tamper_) return link_->send(to, frame);
+        const auto changed = (*tamper_)(self(), to, frame);
+        return changed ? link_->send(to, *changed) : eawr::core::Result<void>::success();
+    }
+    std::optional<net::Received> poll() override { return link_->poll(); }
+    net::LinkState link(net::PeerIndex peer) const override { return link_->link(peer); }
+    net::PeerIndex self() const override { return link_->self(); }
+    std::uint32_t peer_count() const override { return link_->peer_count(); }
+private:
+    PairTransport* link_{};
+    const Tamper* tamper_{};
+};
+
 struct Rig {
-    explicit Rig(unsigned count, net::MeshIncidentOptions settings = options(), bool settle = true)
+    // `sealed`: the pair keys every online room has. Without them the decider's own word counts.
+    explicit Rig(unsigned count, net::MeshIncidentOptions settings = options(), bool settle = true, bool sealed = true)
         : network(count), auto_settle(settle), results(count), stopped(count), errors(count) {
         const auto all = static_cast<net::MeshSeats>((1U << count) - 1U);
         for (net::PeerIndex seat = 0; seat < count; ++seat) {
             transports.push_back(std::make_unique<PairTransport>(network, seat));
-            incidents.push_back(std::make_unique<net::MeshIncident>(*transports.back(), all, settings));
+            outgoing.push_back(std::make_unique<SeatTransport>(*transports.back(), *tamper));
+            if (sealed) settings.seal = seal_of(seat);
+            incidents.push_back(std::make_unique<net::MeshIncident>(*outgoing.back(), all, settings));
         }
     }
     void step(std::uint64_t dt) {
@@ -102,7 +130,9 @@ struct Rig {
     PairNetwork network;
     bool auto_settle{};
     std::uint64_t now{};
+    std::unique_ptr<Tamper> tamper{std::make_unique<Tamper>()};
     std::vector<std::unique_ptr<PairTransport>> transports;
+    std::vector<std::unique_ptr<SeatTransport>> outgoing;
     std::vector<std::unique_ptr<net::MeshIncident>> incidents;
     std::vector<std::vector<net::MeshIncidentResult>> results;
     std::vector<bool> stopped;
@@ -166,27 +196,75 @@ void wire_roundtrip_and_refusals() {
     expect(!net::encode_mesh_report(report, 0, seats_of({0, 1, 2, 5, 8}), 0, seats_of({4})), "a removed seat outside the active set is refused");
 
     const auto decision = sample_decision();
-    auto proposal = require(net::encode_mesh_decision(net::mesh_proposal_kind, decision));
-    expect(require(net::decode_mesh_decision(net::mesh_proposal_kind, proposal)) == decision, "proposal roundtrips");
-    auto pledge = require(net::encode_mesh_decision(net::mesh_pledge_kind, decision));
-    expect(pledge.front() == net::mesh_pledge_kind && require(net::decode_mesh_decision(net::mesh_pledge_kind, pledge)) == decision,
-        "a pledge echoes the exact snapshot");
-    expect(!net::decode_mesh_decision(net::mesh_pledge_kind, proposal), "a proposal is never read as a pledge");
-    expect(!net::encode_mesh_decision(net::mesh_report_kind, decision), "only proposals and pledges carry a decision");
+    auto proposal = require(net::encode_mesh_proposal(decision));
+    expect(require(net::decode_mesh_proposal(proposal)) == decision, "proposal roundtrips");
     bad = proposal; bad.pop_back();
-    expect(!net::decode_mesh_decision(net::mesh_proposal_kind, bad), "truncated proposal is refused");
+    expect(!net::decode_mesh_proposal(bad), "truncated proposal is refused");
     bad = proposal; bad.push_back(1);
-    expect(!net::decode_mesh_decision(net::mesh_proposal_kind, bad), "trailing proposal bytes are refused");
+    expect(!net::decode_mesh_proposal(bad), "trailing proposal bytes are refused");
     bad = proposal; bad[1 + 8 + 1 + 6 + 1] = 2; // rule
-    expect(!net::decode_mesh_decision(net::mesh_proposal_kind, bad), "an unknown rule is refused");
+    expect(!net::decode_mesh_proposal(bad), "an unknown rule is refused");
     bad = proposal; bad[1 + 8] = 9; // decider outside the nine seats
-    expect(!net::decode_mesh_decision(net::mesh_proposal_kind, bad), "a decider beyond nine seats is refused");
+    expect(!net::decode_mesh_proposal(bad), "a decider beyond nine seats is refused");
 
-    net::MeshLossConfirmation confirmation{decision, decision.active, decision.survivors};
+    net::MeshPledge pledge{decision, seats_of({0, 2}), {}};
+    const auto bare = require(net::encode_mesh_pledge(pledge));
+    pledge.seals[0].emplace().fill(5); pledge.seals[3].emplace().fill(6);
+    const auto pledged = require(net::encode_mesh_pledge(pledge));
+    const auto echoed = require(net::decode_mesh_pledge(pledged));
+    expect(pledged.front() == net::mesh_pledge_kind && bare.size() == proposal.size() + 4 && pledged.size() == bare.size() + 64
+        && echoed.decision == decision && echoed.present == pledge.present && echoed.seals == pledge.seals,
+        "a pledge echoes the exact snapshot with the seats it hears and its seals");
+    expect(!net::decode_mesh_pledge(proposal) && !net::decode_mesh_proposal(pledged), "a proposal is never read as a pledge, nor the reverse");
+    bad = proposal; bad.front() = net::mesh_pledge_kind;
+    expect(!net::decode_mesh_pledge(bad), "a pledge of the form without seals is refused");
+    bad = pledged; bad.pop_back();
+    expect(!net::decode_mesh_pledge(bad), "a pledge with a truncated seal is refused");
+    bad = pledged; bad.push_back(0);
+    expect(!net::decode_mesh_pledge(bad), "bytes after a pledge's seals are refused");
+    bad = pledged; bad[proposal.size()] = 0x10; // seat 4 is not in the match
+    expect(!net::decode_mesh_pledge(bad), "a heard seat outside the active set is refused");
+    bad = bare; bad[proposal.size() + 2] = 0x10;
+    expect(!net::decode_mesh_pledge(bad), "a seal for a seat outside the active set is refused");
+    pledge.present = seats_of({4});
+    expect(!net::encode_mesh_pledge(pledge), "no pledge names a seat outside the active set");
+
+    net::MeshLossConfirmation confirmation{decision, decision.active, decision.survivors, {}};
+    confirmation.present[2] = seats_of({0, 2, 3});
     auto confirm = require(net::encode_mesh_confirmation(confirmation));
-    expect(require(net::decode_mesh_confirmation(confirm)) == confirmation, "confirmation roundtrips");
+    expect(require(net::decode_mesh_confirmation(confirm)).confirmation == confirmation, "confirmation roundtrips");
     bad = confirm; bad.pop_back();
     expect(!net::decode_mesh_confirmation(bad), "truncated confirmation is refused");
+    net::MeshSealRows seals{};
+    seals[2][1].emplace().fill(9); seals[0][3].emplace().fill(8);
+    const auto sealed = require(net::encode_mesh_confirmation(confirmation, seals));
+    const auto unsealed = require(net::decode_mesh_confirmation(sealed));
+    expect(sealed.size() == confirm.size() + 64 && unsealed.confirmation == confirmation && unsealed.seals == seals, "the seals roundtrip with their confirmation");
+    bad = sealed; bad.pop_back();
+    expect(!net::decode_mesh_confirmation(bad), "a truncated seal is refused");
+    bad = sealed; bad.push_back(0);
+    expect(!net::decode_mesh_confirmation(bad), "bytes after the seals are refused");
+    bad = confirm; bad[confirm.size() - 2] = 8; // the last mask belongs to seat 3 and names seat 3
+    expect(!net::decode_mesh_confirmation(bad), "a seal of a seat for itself is refused");
+    bad = confirm; bad.resize(proposal.size() + 4);
+    expect(!net::decode_mesh_confirmation(bad), "a confirmation of the form without lists and seals is refused");
+    auto wrong = seals; wrong[1][1].emplace().fill(9);
+    expect(!net::encode_mesh_confirmation(confirmation, wrong), "no seat seals for itself");
+    auto fewer = confirmation; fewer.pledges = seats_of({1, 2, 3}); fewer.present = {};
+    expect(!net::encode_mesh_confirmation(fewer, seals), "a seat that did not pledge has no seals");
+    fewer.present[0] = seats_of({0});
+    expect(!net::encode_mesh_confirmation(fewer), "a seat that did not pledge has no list");
+    // The sizes the design names: nine seats, all of them pledged.
+    net::MeshLossConfirmation nine;
+    nine.proposal.incident = 1; nine.proposal.active = nine.proposal.reported = nine.proposal.survivors = nine.pledges = nine.survivors = everyone;
+    net::MeshSealRows all{};
+    for (net::PeerIndex by = 0; by < net::max_match_seats; ++by) {
+        nine.proposal.reports[by].incident = nine.proposal.reports[by].revision = 1;
+        nine.proposal.reports[by].open = static_cast<net::MeshSeats>(everyone & ~net::mesh_seat(by));
+        for (net::PeerIndex to = 0; to < net::max_match_seats; ++to) if (to != by) all[by][to].emplace().fill(1);
+    }
+    expect(require(net::encode_mesh_confirmation(nine, all)).size() == 2'471, "a full nine-seat confirmation is 2,471 bytes");
+    expect(require(net::encode_mesh_pledge({nine.proposal, everyone, all[0]})).size() == 387, "a nine-seat pledge is 387 bytes");
 }
 
 void partitioned_reports() {
@@ -400,6 +478,518 @@ void removed_while_cut_off_learns_when_the_pairs_return() {
     expect(!rig.stopped[0] && !rig.stopped[1], "the survivors play on");
 }
 
+net::MeshIncidentOptions waiting_room() {
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [](net::PeerIndex) { return true; };
+    o.repair_open = [] { return true; };
+    o.drop_after = std::chrono::seconds(2);
+    return o;
+}
+// #12145: the seat that decided the removal is gone. Another survivor delivers its notice, and the removed seat believes the decider's seal.
+void another_survivor_delivers_the_notice() {
+    for (const bool sealed : {true, false}) {
+        Rig rig(3, waiting_room(), true, sealed); // control: without the keys only the decider's own word counts
+        rig.network.cut(0, 2); rig.network.cut(1, 2);
+        expect(rig.until([&] { return rig.count(Kind::departure) == 2; }, 30'000), "both survivors removed the seat");
+        rig.stopped[0] = true; rig.network.cut(0, 1); // the decider leaves the game
+        rig.run(1'000);
+        rig.network.heal(1, 2);
+        const bool told = rig.until([&] { return rig.stopped[2]; }, 5'000);
+        expect(told == sealed, sealed ? "the last survivor tells the removed seat" : "without the decider's seal nobody else can tell it");
+        if (sealed) expect(rig.results[2].size() == 1 && rig.results[2].front().kind == Kind::leave && rig.results[2].front().code == net::mesh_errors::left,
+            "it leaves as removed");
+    }
+}
+// What a seal of this pledge or confirmation covers: the frame without the (empty) masks of its seals.
+Bytes statement(const net::MeshLossDecision& decision, net::MeshSeats present) {
+    auto bytes = require(net::encode_mesh_pledge({decision, present, {}}));
+    bytes.resize(bytes.size() - 2);
+    return bytes;
+}
+Bytes statement(const net::MeshLossConfirmation& confirmation) {
+    auto bytes = require(net::encode_mesh_confirmation(confirmation));
+    bytes.resize(bytes.size() - 2 * static_cast<std::size_t>(std::popcount(confirmation.pledges)));
+    return bytes;
+}
+// The decider's own seals of a confirmation, as only it can make them.
+net::MeshSeals decider_seals(const net::MeshLossConfirmation& confirmation) {
+    net::MeshSeals seals{};
+    const auto decider = confirmation.proposal.decider;
+    for (net::PeerIndex to = 0; to < net::max_match_seats; ++to)
+        if (to != decider && (confirmation.proposal.active & net::mesh_seat(to)))
+            seals[to] = net::mesh_seal(pair_key(decider, to), match_of(), decider, to, confirmation.proposal.incident, statement(confirmation));
+    return seals;
+}
+bool told_to_leave(const Rig& rig, net::PeerIndex seat) {
+    return std::any_of(rig.results[seat].begin(), rig.results[seat].end(),
+        [](const auto& result) { return result.kind == Kind::leave && result.code == net::mesh_errors::left; });
+}
+// Nobody was told to leave and no other seat plays on without `seat`.
+bool keeps_its_place(const Rig& rig, net::PeerIndex seat, net::PeerIndex modified) {
+    if (told_to_leave(rig, seat)) return false;
+    for (net::PeerIndex other = 0; other < rig.results.size(); ++other)
+        for (const auto& result : rig.results[other])
+            if (other != modified && result.kind == Kind::departure && (result.removed & net::mesh_seat(seat))) return false;
+    return true;
+}
+std::string named(std::string_view what, unsigned count, net::PeerIndex modified, net::PeerIndex victim) {
+    return std::string(what) + " (" + std::to_string(count) + " seats, seat " + std::to_string(modified) + " against " + std::to_string(victim) + ")";
+}
+
+// #12145, #12368: one seat alone, with its own keys and everything it was sent, cannot make a seat that was cut off leave.
+void one_seat_alone_removes_nobody() {
+    // Five seats: 3 and 4 are lost, 0 decides, 1 is the modified one and 3 the one it is after. All of 0, 1 and 2 are needed.
+    Bytes genuine;
+    const auto remove_two = [&](Rig& rig) {
+        rig.network.on_send = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) {
+            if (from == 0 && to == 1 && frame.front() == net::mesh_confirm_kind) genuine.assign(frame.begin(), frame.end());
+        };
+        rig.network.isolate(3); rig.network.isolate(4);
+        expect(rig.until([&] { return rig.count(Kind::departure) == 3; }, 30'000), "the three others removed both seats");
+        for (const unsigned seat : {0U, 1U, 2U, 4U}) rig.stopped[seat] = true; // from here on only what the modified seat sends
+        rig.network.heal(1, 3);
+    };
+    Rig rig(5, waiting_room());
+    remove_two(rig);
+    const auto notice = require(net::decode_mesh_confirmation(genuine));
+    const auto& real = notice.confirmation;
+    expect(real.proposal.decider == 0 && real.survivors == seats_of({0, 1, 2}) && real.pledges == seats_of({0, 1, 2})
+        && notice.seals[0][3] && notice.seals[1][3] && notice.seals[2][3] && notice.seals[2][4], "three seats sealed the notice for both removed seats");
+    const auto refused = [&](const net::MeshLossConfirmation& confirmation, const net::MeshSealRows& seals, const std::string& what) {
+        rig.network.deliver(1, 3, require(net::encode_mesh_confirmation(confirmation, seals)));
+        rig.run(500);
+        expect(!rig.stopped[3] && rig.results[3].empty() && rig.errors[3].empty(), what + " removes nobody");
+    };
+    refused(real, {}, "a notice without seals");
+    for (const net::PeerIndex by : {0U, 2U}) {
+        const auto who = by == 0 ? std::string("the decider's") : std::string("a pledging seat's");
+        const auto covered = by == 0 ? statement(real) : statement(real.proposal, real.present[by]);
+        const auto with = [&](const std::optional<net::MeshSeal>& seal) { auto rows = notice.seals; rows[by][3] = seal; return rows; };
+        auto flipped = *notice.seals[by][3]; flipped[31] ^= 1;
+        refused(real, with(std::nullopt), "a notice without " + who + " seal");
+        refused(real, with(flipped), who + " seal with one bit changed");
+        refused(real, with(notice.seals[by][4]), who + " seal for another seat");
+        refused(real, with(net::mesh_seal(pair_key(1, 3), match_of(), by, 3, 1, covered)), who + " seal made with the modified seat's own key");
+        refused(real, with(net::mesh_seal(pair_key(by, 3), match_of(8), by, 3, 1, covered)), who + " seal of another match");
+        refused(real, with(net::mesh_seal(pair_key(by, 3), match_of(), 3, by, 1, covered)), who + " seal with the two seats swapped");
+        refused(real, with(net::mesh_seal(pair_key(by, 3), match_of(), by, 3, 2, covered)), who + " seal of another incident");
+    }
+    auto changed = real;
+    ++changed.proposal.reports[0].revision; // still a well-formed notice that the selection rule accepts
+    refused(changed, notice.seals, "a changed proposal under the real seals");
+    changed = real; changed.present[2] = seats_of({2});
+    refused(changed, notice.seals, "a changed list under the real seals");
+    // The counter moved on (the seat came back and dropped again): the notice of the first removal is worth nothing.
+    Rig later(5, waiting_room());
+    for (auto& incident : later.incidents) expect(incident->restore_counter(2), "the second incident");
+    const auto first = genuine;
+    remove_two(later);
+    later.network.deliver(1, 3, first);
+    later.run(500);
+    expect(!later.stopped[3] && later.results[3].empty(), "an old notice removes nobody");
+    // The same path takes the genuine ones, so nothing above was refused for another reason.
+    later.network.deliver(1, 3, genuine);
+    rig.network.deliver(1, 3, first);
+    for (auto* played : {&rig, &later}) expect(played->until([&] { return played->stopped[3]; }, 1'000)
+        && told_to_leave(*played, 3), "the genuine notice is believed from the same seat");
+}
+
+// #12368: a confirmation in which one seat invents the reports and the pledges that remove another one. Every seat is connected.
+std::optional<net::MeshLossConfirmation> invented(unsigned count, net::PeerIndex modified, net::PeerIndex victim) {
+    const auto all = static_cast<net::MeshSeats>((1U << count) - 1U);
+    net::MeshLossPolicy policy(modified, all, 1, Time(0), std::chrono::seconds(40));
+    for (net::PeerIndex seat = 0; seat < count; ++seat) {
+        net::MeshLinkReport row;
+        row.incident = 1; row.revision = 1;
+        row.relay_failed = seat == modified ? net::MeshSeats{} : seat == victim
+            ? static_cast<net::MeshSeats>(all & ~net::mesh_seat(victim) & ~net::mesh_seat(modified)) : net::mesh_seat(victim);
+        row.open = static_cast<net::MeshSeats>(all & ~net::mesh_seat(seat) & ~row.relay_failed);
+        policy.report(seat, row, std::chrono::seconds(30));
+    }
+    const auto decision = policy.decide(std::chrono::seconds(32));
+    if (!decision || (decision->survivors & net::mesh_seat(victim))) return std::nullopt; // with three seats the rule may name the third one
+    return net::MeshLossConfirmation{*decision, all, decision->survivors, {}};
+}
+void invented_confirmations_remove_nobody() {
+    unsigned tried = 0;
+    for (unsigned count = 3; count <= 9; ++count)
+        for (net::PeerIndex modified = 0; modified < count; ++modified)
+            for (net::PeerIndex victim = 0; victim < count; ++victim) {
+                if (victim == modified) continue;
+                const auto forged = invented(count, modified, victim);
+                if (!forged) continue;
+                ++tried;
+                const auto all = forged->proposal.active;
+                const auto begin = [&](Rig& rig) {
+                    net::MeshLinkReport row;
+                    row.incident = 1; row.revision = 1; row.open = static_cast<net::MeshSeats>(all & ~net::mesh_seat(modified));
+                    for (net::PeerIndex to = 0; to < count; ++to)
+                        if (to != modified) rig.network.deliver(modified, to, require(net::encode_mesh_report(row, 0, all)));
+                    rig.run(200);
+                };
+                // `key`: what the modified seat seals the others' invented pledges with.
+                const auto send = [&](Rig& rig, const std::function<std::optional<net::MeshSeal>(net::PeerIndex, const Bytes&)>& key) {
+                    net::MeshSealRows rows{};
+                    rows[modified] = decider_seals(*forged);
+                    for (net::PeerIndex by = 0; by < count; ++by)
+                        if (by != modified && by != victim) rows[by][victim] = key(by, statement(forged->proposal, forged->present[by]));
+                    rig.network.deliver(modified, victim, require(net::encode_mesh_confirmation(*forged, rows)));
+                    rig.run(100);
+                };
+                const auto genuine = [&](net::PeerIndex by, const Bytes& covered) -> std::optional<net::MeshSeal> {
+                    return net::mesh_seal(pair_key(by, victim), match_of(), by, victim, 1, covered);
+                };
+                Rig rig(count);
+                begin(rig);
+                send(rig, [](net::PeerIndex, const Bytes&) { return std::nullopt; });
+                send(rig, [&](net::PeerIndex by, const Bytes& covered) {
+                    return net::mesh_seal(pair_key(modified, victim), match_of(), by, victim, 1, covered); });
+                send(rig, [&](net::PeerIndex by, const Bytes& covered) {
+                    return net::mesh_seal(pair_key(modified, by), match_of(), by, victim, 1, covered); });
+                send(rig, [&](net::PeerIndex by, const Bytes& covered) {
+                    return net::mesh_seal(pair_key(by, victim), match_of(8), by, victim, 1, covered); });
+                send(rig, [&](net::PeerIndex by, const Bytes& covered) {
+                    return net::mesh_seal(pair_key(by, victim), match_of(), victim, by, 1, covered); });
+                send(rig, [&](net::PeerIndex by, const Bytes& covered) { auto other = covered; other.back() ^= 1; return genuine(by, other); });
+                expect(rig.incidents[victim]->running() && rig.incidents[victim]->incident() == 1, named("the forgeries arrive in the running incident", count, modified, victim));
+                expect(rig.until([&] { return rig.count(Kind::restored) == count; }, 15'000) && rig.count(Kind::leave) == 0 && rig.count(Kind::departure) == 0,
+                    named("invented reports and pledges change nothing", count, modified, victim));
+                // The same confirmation is believed with the seals the others never made, and without keys at all.
+                Rig sealed(count);
+                begin(sealed); send(sealed, genuine);
+                expect(told_to_leave(sealed, victim), named("control: only the missing seals refuse it", count, modified, victim));
+                Rig bare(count, options(), true, false);
+                begin(bare); send(bare, genuine);
+                expect(told_to_leave(bare, victim), named("control: without keys it removes the seat", count, modified, victim));
+            }
+    expect(tried > 200, "nearly every pair of seats was tried: " + std::to_string(tried));
+}
+
+// The highest seat is really lost, and `decider` is the lowest seat that reaches everybody.
+void lose_the_last(Rig& rig, unsigned count, net::PeerIndex decider) {
+    if (decider == 0) rig.network.cut(count - 2, count - 1);
+    for (net::PeerIndex seat = 0; seat < decider; ++seat) rig.network.cut(seat, count - 1);
+}
+template<class F> void every_modified_decider(F run) {
+    for (unsigned count = 4; count <= 9; ++count)
+        for (net::PeerIndex decider = 0; decider + 2 < count; ++decider)
+            for (net::PeerIndex victim = 0; victim + 1 < count; ++victim)
+                if (victim != decider) run(count, decider, victim);
+}
+// #12368: the decider leaves out the pledge of a seat that agreed, or never shows it the proposal. The others really pledged.
+void left_out_pledges_remove_nobody() {
+    enum class Way { drop, drop_and_change_lists, hide_the_proposal };
+    const auto play = [](unsigned count, net::PeerIndex decider, net::PeerIndex victim, Way way, bool sealed) {
+        auto rig = std::make_unique<Rig>(count, options(), true, sealed);
+        const auto leave_out = [=](net::MeshConfirmationFrame frame) {
+            auto& value = frame.confirmation;
+            value.pledges &= static_cast<net::MeshSeats>(~net::mesh_seat(victim));
+            value.survivors &= static_cast<net::MeshSeats>(~net::mesh_seat(victim));
+            value.present[victim] = 0; frame.seals[victim] = {};
+            if (way == Way::drop_and_change_lists) for (auto& list : value.present) list &= static_cast<net::MeshSeats>(~net::mesh_seat(victim));
+            value.present[decider] = net::mesh_seat(decider);
+            if (sealed) frame.seals[decider] = decider_seals(value);
+            return require(net::encode_mesh_confirmation(value, frame.seals));
+        };
+        auto pledges = std::make_shared<std::array<std::optional<net::MeshPledge>, net::max_match_seats>>();
+        *rig->tamper = [=](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+            if (from != decider && to == decider && frame.front() == net::mesh_pledge_kind) (*pledges)[from] = require(net::decode_mesh_pledge(frame));
+            if (from == decider && to == victim && way == Way::hide_the_proposal && frame.front() == net::mesh_proposal_kind) return std::nullopt;
+            if (from == decider && way != Way::hide_the_proposal && frame.front() == net::mesh_confirm_kind)
+                return leave_out(require(net::decode_mesh_confirmation(frame)));
+            return Bytes(frame.begin(), frame.end());
+        };
+        lose_the_last(*rig, count, decider);
+        if (way == Way::hide_the_proposal) {
+            rig->run(12'300); // past the cutoff
+            net::MeshConfirmationFrame frame;
+            auto& value = frame.confirmation;
+            for (net::PeerIndex seat = 0; seat < count; ++seat) {
+                const auto& pledge = (*pledges)[seat];
+                if (!pledge) continue;
+                value.proposal = pledge->decision; value.pledges = static_cast<net::MeshSeats>(value.pledges | net::mesh_seat(seat));
+                value.present[seat] = pledge->present; frame.seals[seat] = pledge->seals; frame.seals[seat][seat].reset();
+            }
+            expect(std::popcount(value.pledges) + 2 == static_cast<int>(count), named("all but the two pledged", count, decider, victim));
+            value.pledges = static_cast<net::MeshSeats>(value.pledges | net::mesh_seat(decider));
+            value.survivors = value.proposal.survivors;
+            const auto forged = leave_out(std::move(frame));
+            for (net::PeerIndex to = 0; to < count; ++to) if (to != decider) rig->network.deliver(decider, to, forged);
+        }
+        rig->run(25'000);
+        return rig;
+    };
+    every_modified_decider([&](unsigned count, net::PeerIndex decider, net::PeerIndex victim) {
+        for (const auto way : {Way::drop, Way::drop_and_change_lists, Way::hide_the_proposal}) {
+            const auto rig = play(count, decider, victim, way, true);
+            expect(keeps_its_place(*rig, victim, decider), named("a left-out pledge removes nobody, way " + std::to_string(static_cast<int>(way)), count, decider, victim));
+            for (net::PeerIndex seat = 0; seat < count; ++seat) expect(rig->errors[seat].empty(), "no protocol error");
+        }
+        expect(told_to_leave(*play(count, decider, victim, Way::drop_and_change_lists, false), victim),
+            named("control: without keys the left-out pledge removes the seat", count, decider, victim));
+    });
+}
+
+// #12368: the decider confirms honestly to everybody but one seat. The others pass it on, so that seat does not leave without a decision.
+void a_withheld_confirmation_is_passed_on() {
+    for (const bool restored : {true, false})
+        every_modified_decider([&](unsigned count, net::PeerIndex decider, net::PeerIndex victim) {
+            if (restored && decider != 0) return; // the lowest seat decides a restoration
+            const auto play = [&](bool sealed) {
+                auto rig = std::make_unique<Rig>(count, options(), true, sealed);
+                *rig->tamper = [=](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+                    if (from == decider && to == victim && frame.front() == net::mesh_confirm_kind) return std::nullopt;
+                    return Bytes(frame.begin(), frame.end());
+                };
+                lose_the_last(*rig, count, decider);
+                if (restored) { rig->run(500); rig->network.heal(count - 2, count - 1); }
+                rig->run(26'000);
+                return rig;
+            };
+            const auto kind = restored ? Kind::restored : Kind::departure;
+            const auto rig = play(true);
+            expect(rig->results[victim].size() == 1 && rig->results[victim].front().kind == kind && rig->count(kind) == (restored ? count : count - 1),
+                named("the withheld confirmation still arrives", count, decider, victim));
+            const auto bare = play(false);
+            expect(bare->results[victim].empty() || bare->results[victim].front().kind != kind, named("control: without keys nobody passes it on", count, decider, victim));
+        });
+}
+
+// #12368: a seat that does not decide tells one other seat something else than the rest, so that one cannot agree to the honest proposal.
+void different_reports_remove_nobody() {
+    for (unsigned count = 4; count <= 9; ++count)
+        for (net::PeerIndex modified = 1; modified + 1 < count; ++modified)
+            for (net::PeerIndex victim = 1; victim + 1 < count; ++victim) {
+                if (victim == modified) continue;
+                const auto play = [&](bool lists) {
+                    auto rig = std::make_unique<Rig>(count, options(), true, lists);
+                    *rig->tamper = [=](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+                        if (from == modified && to == victim && frame.front() == net::mesh_report_kind) {
+                            auto told = require(net::decode_mesh_report(frame));
+                            const auto last = net::mesh_seat(count - 1);
+                            if (!(told.active & last)) return Bytes(frame.begin(), frame.end());
+                            told.report.revision += 1'000;
+                            const bool open = (told.report.open & last) != 0;
+                            told.report.open = static_cast<net::MeshSeats>(open ? told.report.open & ~last : told.report.open | last);
+                            told.report.relay_failed = static_cast<net::MeshSeats>(open ? told.report.relay_failed | last : told.report.relay_failed & ~last);
+                            return require(net::encode_mesh_report(told.report, told.elapsed_ms, told.active, told.released, told.ejected));
+                        }
+                        if (!lists && frame.front() == net::mesh_pledge_kind) // the rule before the lists: a missing pledge is reason enough
+                            return require(net::encode_mesh_pledge({require(net::decode_mesh_pledge(frame)).decision, 0, {}}));
+                        return Bytes(frame.begin(), frame.end());
+                    };
+                    lose_the_last(*rig, count, 0);
+                    rig->run(37'000);
+                    return rig;
+                };
+                expect(keeps_its_place(*play(true), victim, modified), named("different reports remove nobody", count, modified, victim));
+                // The decider's own list still names the seat, so the control needs a majority of the others.
+                if (count >= 5) expect(!keeps_its_place(*play(false), victim, modified), named("control: without the lists they do", count, modified, victim));
+            }
+}
+
+// #12368: one seat tells another that the incident began ten minutes ago, so that its time would be over at once. Everybody is connected.
+void an_invented_start_ends_nobody() {
+    for (unsigned count = 3; count <= 9; ++count)
+        for (net::PeerIndex modified = 0; modified < count; ++modified)
+            for (net::PeerIndex victim = 0; victim < count; ++victim) {
+                if (victim == modified) continue;
+                const auto all = static_cast<net::MeshSeats>((1U << count) - 1U);
+                const auto claim = [&](Rig& rig, net::PeerIndex from) {
+                    net::MeshLinkReport row;
+                    row.incident = 1; row.revision = 1; row.open = static_cast<net::MeshSeats>(all & ~net::mesh_seat(from));
+                    rig.network.deliver(from, victim, require(net::encode_mesh_report(row, 600'000, all)));
+                };
+                Rig rig(count);
+                claim(rig, modified);
+                expect(rig.until([&] { return rig.count(Kind::restored) == count; }, 10'000) && rig.count(Kind::leave) == 0,
+                    named("one invented start ends nobody", count, modified, victim));
+                net::PeerIndex helper = 0;
+                while (helper == modified || helper == victim) ++helper;
+                Rig both(count);
+                claim(both, modified); claim(both, helper);
+                expect(both.until([&] { return both.stopped[victim]; }, 10'000) && both.results[victim].front().code == net::mesh_errors::no_majority,
+                    named("control: two seats together are believed", count, modified, victim));
+            }
+}
+
+// #12368: a seat that is really gone is still removed when its pledge is missing, also when it goes silent just before the cutoff.
+// #12368: `lost` really drops. The modified seat says that its open pair to `victim` failed and proposes without the victim's report,
+// which removes whoever is left out. The other seats see that the two reports contradict each other and have no choice of their own.
+enum class Omit { lie, real_cut, victim_gone, victim_lost_another };
+bool left_out_report_removes(unsigned count, net::PeerIndex modified, net::PeerIndex lost, net::PeerIndex victim, Omit how,
+    net::MeshIncidentOptions settings = options(), unsigned seconds = 14) {
+    Rig rig(count, settings);
+    std::array<std::optional<net::MeshLinkReport>, net::max_match_seats> rows{};
+    std::array<std::optional<net::MeshPledge>, net::max_match_seats> pledges{};
+    *rig.tamper = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+        if (from == modified) {
+            if (frame.front() != net::mesh_report_kind) return std::nullopt; // its proposals and confirmation are made below
+            auto told = require(net::decode_mesh_report(frame));
+            if (told.report.incident == 0) return Bytes(frame.begin(), frame.end());
+            told.report.open = static_cast<net::MeshSeats>(told.report.open & ~net::mesh_seat(victim));
+            told.report.relay_failed = static_cast<net::MeshSeats>(told.report.relay_failed | net::mesh_seat(victim));
+            rows[modified] = told.report;
+            return require(net::encode_mesh_report(told.report, told.elapsed_ms, told.active, told.released, told.ejected));
+        }
+        if (to == modified && frame.front() == net::mesh_report_kind) rows[from] = require(net::decode_mesh_report(frame)).report;
+        if (to == modified && frame.front() == net::mesh_pledge_kind) pledges[from] = require(net::decode_mesh_pledge(frame));
+        return Bytes(frame.begin(), frame.end());
+    };
+    rig.network.isolate(lost);
+    if (how == Omit::real_cut) rig.network.cut(modified, victim);
+    if (how == Omit::victim_gone) rig.network.isolate(victim);
+    if (how == Omit::victim_lost_another) rig.network.cut(victim, static_cast<net::PeerIndex>(lost - 1));
+    const auto all = static_cast<net::MeshSeats>((1U << count) - 1U);
+    const auto kept = static_cast<net::MeshSeats>(all & ~net::mesh_seat(lost) & ~net::mesh_seat(victim));
+    for (unsigned second = 0; second < seconds && keeps_its_place(rig, victim, modified); ++second) {
+        rig.run(1'000);
+        net::MeshLossDecision decision;
+        decision.incident = 1; decision.decider = modified; decision.active = all; decision.reported = decision.survivors = kept;
+        decision.rule = net::MeshLossRule::majority_clique; decision.outcome = net::MeshLossOutcome::departure;
+        bool ready = true;
+        for (net::PeerIndex seat = 0; seat < count; ++seat) {
+            if (!(kept & net::mesh_seat(seat))) continue;
+            if (!rows[seat] || rows[seat]->incident != 1 || !(rows[seat]->relay_failed & net::mesh_seat(lost))) { ready = false; continue; }
+            decision.reports[seat] = *rows[seat]; decision.reports[seat].rtt_ms.fill(0);
+        }
+        if (!ready) continue;
+        // Also to the seat it leaves out: that one refuses it.
+        for (net::PeerIndex to = 0; to < count; ++to)
+            if (to != modified && to != lost) rig.network.deliver(modified, to, require(net::encode_mesh_proposal(decision)));
+        rig.run(300);
+        net::MeshConfirmationFrame frame;
+        frame.confirmation.proposal = decision; frame.confirmation.survivors = frame.confirmation.pledges = kept;
+        frame.confirmation.present[modified] = kept;
+        bool pledged = true;
+        for (net::PeerIndex seat = 0; seat < count; ++seat) {
+            if (seat == modified || !(kept & net::mesh_seat(seat))) continue;
+            if (!pledges[seat] || pledges[seat]->decision != decision) { pledged = false; continue; }
+            frame.confirmation.present[seat] = pledges[seat]->present;
+            frame.seals[seat] = pledges[seat]->seals; frame.seals[seat][seat].reset();
+        }
+        if (!pledged) continue;
+        frame.seals[modified] = decider_seals(frame.confirmation);
+        for (net::PeerIndex to = 0; to < count; ++to)
+            if (to != modified && to != lost) rig.network.deliver(modified, to, require(net::encode_mesh_confirmation(frame.confirmation, frame.seals)));
+        rig.run(200);
+    }
+    return !keeps_its_place(rig, victim, modified);
+}
+void a_left_out_report_removes_nobody() {
+    for (unsigned count = 4; count <= 9; ++count) {
+        const auto last = static_cast<net::PeerIndex>(count - 1);
+        for (net::PeerIndex modified = 0; modified < 2; ++modified) for (net::PeerIndex victim = 0; victim < count; ++victim)
+            for (const net::PeerIndex lost : {net::PeerIndex{0}, last}) {
+                if (victim == modified || lost == modified || lost == victim) continue;
+                if (modified == 1 && lost != 0 && victim != 0) continue; // the decider is the lowest seat that stays
+                expect(!left_out_report_removes(count, modified, lost, victim, Omit::lie), named("a left-out report removes nobody", count, modified, victim));
+                if (count >= 5) expect(left_out_report_removes(count, modified, lost, victim, Omit::victim_gone),
+                    named("control: the same proposal removes a seat that is really gone", count, modified, victim));
+            }
+        if (count < 5) continue;
+        // It really cuts its pair to a lower seat: the ordinary rule keeps the lower one.
+        expect(!left_out_report_removes(count, 1, last, 0, Omit::real_cut), named("a real cut does not remove the lower seat", count, 1, 0));
+        // The victim also lost the highest seat that is left. The ordinary rule keeps the lower one of those two, which is the victim.
+        for (net::PeerIndex victim = 1; victim + 2U < count; ++victim)
+            expect(!left_out_report_removes(count, 0, last, victim, Omit::victim_lost_another),
+                named("a lie does not choose which seat of a lost pair goes", count, 0, victim));
+    }
+    auto room = options(std::chrono::seconds(50)); // a galactic room that keeps every seat
+    room.drop_after = std::chrono::seconds(55); room.host_decides_pair = true;
+    room.relay_failed = [](net::PeerIndex) { return false; };
+    room.relay_holds = [](net::PeerIndex) { return true; };
+    room.repair_open = [] { return true; };
+    expect(!left_out_report_removes(5, 1, 0, 4, Omit::lie, room, 75), "a left-out report removes nobody in a galactic room");
+    expect(left_out_report_removes(5, 1, 0, 4, Omit::victim_gone, room, 75), "control: a galactic room removes a seat that is really gone");
+}
+
+// #12368: the last seat is really gone. One seat sends another a report with a higher incident number, at any moment of the agreement.
+void an_invented_number_undoes_no_removal() {
+    for (unsigned count = 5; count <= 9; ++count) for (const std::uint64_t at : {500ULL, 4'000ULL, 11'800ULL, 11'900ULL, 12'000ULL, 12'100ULL})
+        for (const std::uint64_t number : {2ULL, 999ULL, ~0ULL}) {
+            Rig rig(count);
+            const net::PeerIndex modified = 1, victim = 2, lost = static_cast<net::PeerIndex>(count - 1);
+            const auto when = ", number " + std::to_string(number) + " at " + std::to_string(at) + " ms";
+            rig.network.isolate(lost);
+            rig.run(at);
+            net::MeshLinkReport report;
+            report.incident = number; report.revision = 1;
+            report.open = static_cast<net::MeshSeats>(((1U << count) - 1U) & ~net::mesh_seat(modified));
+            rig.network.deliver(modified, victim, require(net::encode_mesh_report(report, 0, static_cast<net::MeshSeats>((1U << count) - 1U))));
+            rig.run(60'000);
+            for (net::PeerIndex seat = 0; seat < lost; ++seat) {
+                expect(keeps_its_place(rig, seat, modified), named("an invented number removes nobody" + when, count, modified, seat));
+                // From 4 s on every seat has pledged the removal, so it simply goes ahead.
+                if (at >= 4'000) expect(rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+                    && rig.results[seat].front().removed == net::mesh_seat(lost), named("the pledged removal goes ahead" + when, count, modified, seat));
+            }
+        }
+}
+
+void a_vanished_seat_is_still_left_out() {
+    for (unsigned count = 5; count <= 9; ++count)
+        for (const std::uint64_t vanish_at : {0ULL, 11'500ULL}) {
+            const net::PeerIndex gone = 1;
+            Rig rig(count, options(), true);
+            *rig.tamper = [&](net::PeerIndex from, net::PeerIndex, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+                if (vanish_at == 0 && from == 0 && frame.front() == net::mesh_proposal_kind) rig.stopped[gone] = true;
+                if (from == gone && frame.front() == net::mesh_pledge_kind) return std::nullopt;
+                return Bytes(frame.begin(), frame.end());
+            };
+            lose_the_last(rig, count, 0);
+            if (vanish_at != 0) { rig.run(vanish_at); rig.stopped[gone] = true; }
+            const auto survivors = static_cast<net::MeshSeats>(((1U << count) - 1U) & ~net::mesh_seat(gone) & ~net::mesh_seat(count - 1));
+            expect(rig.until([&] { return rig.count(Kind::departure) == count - 2; }, 25'000), "the seats that are left go on: " + std::to_string(count));
+            expect(rig.now <= 18'000, "within six seconds after the cutoff: " + std::to_string(rig.now));
+            for (net::PeerIndex seat = 0; seat < count; ++seat) if (survivors & net::mesh_seat(seat))
+                expect(rig.results[seat].size() == 1 && rig.results[seat].front().survivors == survivors, "every one of them with the same seats");
+        }
+    // The price: a seat that is still there and does not pledge is not removed, so nobody can agree.
+    Rig silent(5);
+    *silent.tamper = [](net::PeerIndex from, net::PeerIndex, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+        if (from == 1 && frame.front() == net::mesh_pledge_kind) return std::nullopt;
+        return Bytes(frame.begin(), frame.end());
+    };
+    lose_the_last(silent, 5, 0);
+    silent.run(40'000);
+    expect(silent.count(Kind::departure) == 0 && silent.count(Kind::leave) == 5, "a present seat without a pledge ends the agreement for everybody");
+}
+
+// #12368: after the agreement the decider tells one seat a second, different and well-sealed story.
+void a_second_confirmation_changes_nothing() {
+    Rig rig(5, options(), false);
+    Bytes genuine;
+    rig.network.on_send = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) {
+        if (from == 0 && to == 1 && frame.front() == net::mesh_confirm_kind) genuine.assign(frame.begin(), frame.end());
+    };
+    lose_the_last(rig, 5, 0);
+    expect(rig.until([&] { return rig.count(Kind::departure) == 4; }, 30'000), "four seats agreed");
+    auto second = require(net::decode_mesh_confirmation(genuine));
+    second.confirmation.present[0] = seats_of({0});
+    second.seals[0] = decider_seals(second.confirmation);
+    rig.network.deliver(0, 1, require(net::encode_mesh_confirmation(second.confirmation, second.seals)));
+    rig.run(1'000);
+    expect(!rig.stopped[1] && rig.results[1].size() == 1 && rig.errors[1].empty(), "the first confirmation counts");
+}
+
+// Honest removals with the keys of a room: every seat, 3 to 9 seats, and any survivor tells the removed one when it is back.
+void honest_removals_with_seals() {
+    for (unsigned count = 3; count <= 9; ++count)
+        for (net::PeerIndex gone = 0; gone < count; ++gone) {
+            Rig rig(count, waiting_room());
+            rig.network.isolate(gone);
+            expect(rig.until([&] { return rig.count(Kind::departure) == count - 1; }, 30'000), named("everybody else removes the lost seat", count, 0, gone));
+            for (net::PeerIndex seat = 0; seat < count; ++seat) if (seat != gone)
+                expect(rig.results[seat].front().removed == net::mesh_seat(gone), "and only that one");
+            const net::PeerIndex teller = gone == count - 1 ? count - 2 : count - 1; // not the decider
+            for (net::PeerIndex seat = 0; seat < count; ++seat) if (seat != gone && seat != teller) rig.stopped[seat] = true;
+            rig.network.heal(teller, gone);
+            expect(rig.until([&] { return rig.stopped[gone]; }, 5'000) && told_to_leave(rig, gone), named("one survivor tells it", count, teller, gone));
+        }
+}
+
 // #11147: with drop_after the majority gives a missing seat up although the room still holds it and no repair has reported
 // failed: it removes the seat at the window's deadline and plays on. The missing seat itself and an even split have no
 // majority and keep waiting. The seat that was given up is told when its pairs return.
@@ -557,6 +1147,102 @@ void chosen_seat_is_removed_at_once() {
         expect(removed_two(waited, seat), "seat " + std::to_string(seat) + " removes the seat when the window ends");
 }
 
+// #11358: a match of two. The host alone decides, on the clock of the bigger rooms: it gives the guest up after 60 s or when its
+// player chooses, and the guest never decides anything.
+void host_decides_a_pair() {
+    static_assert(net::mesh_decides(1, 3, net::PeerIndex{0}) && !net::mesh_decides(2, 3, net::PeerIndex{0}) && !net::mesh_decides(1, 3, std::nullopt));
+    static_assert(!net::mesh_decides(1, 7, net::PeerIndex{0}) && net::mesh_decides(6, 7, net::PeerIndex{0}) && !net::mesh_decides(3, 15, net::PeerIndex{0}));
+    const auto room = [](const bool pair = true) {
+        auto value = options();
+        value.repair_grace = std::chrono::seconds(50);
+        value.drop_after = std::chrono::seconds(55);
+        value.host_decides_pair = pair;
+        value.relay_failed = [](net::PeerIndex) { return false; };
+        value.relay_holds = [](net::PeerIndex) { return true; };
+        value.repair_open = [] { return true; };
+        return value;
+    };
+    const auto removed_guest = [](const Rig& rig) {
+        return rig.results[0].size() == 1 && rig.results[0].front().kind == Kind::departure && rig.results[0].front().removed == seats_of({1});
+    };
+    const auto status = [](const Rig& rig, const unsigned seat) { return rig.incidents[seat]->wait_status(Time(static_cast<std::int64_t>(rig.now))); };
+
+    Rig waited(2, room());
+    waited.network.cut(0, 1);
+    waited.run(10'000);
+    const auto host = status(waited, 0), guest = status(waited, 1);
+    expect(host && host->majority && host->missing == seats_of({1}) && host->remaining && host->remaining->count() >= 49'000
+        && host->remaining->count() <= 51'000, "pair: the host reads who is missing and the time left");
+    expect(guest && !guest->majority, "pair: the guest can not decide");
+    expect(waited.incidents[0]->owns_closed_link(1) && !waited.incidents[0]->can_eject(1), "pair: the hold owns the lost link and offers no Kick");
+    waited.incidents[1]->release(seats_of({0}));
+    waited.run(48'500);
+    expect(waited.results[0].empty() && waited.results[1].empty(), "pair: nobody is given up before the 60 s are over, whatever the guest chooses");
+    waited.run(3'500);
+    expect(removed_guest(waited) && waited.results[1].empty(), "pair: the host gives the guest up at 60 s, the guest goes on waiting");
+    waited.run(30'000);
+    waited.network.heal(0, 1);
+    expect(waited.until([&] { return !waited.results[1].empty(); }, 5'000) && waited.results[1].front().kind == Kind::leave
+        && waited.results[1].front().code == net::mesh_errors::left, "pair: a guest that is back later learns that it was given up");
+    expect(waited.results[0].size() == 1, "pair: and the host's match is not touched");
+
+    Rig chosen(2, room());
+    chosen.network.cut(0, 1);
+    chosen.run(5'000);
+    chosen.incidents[0]->release(seats_of({1}));
+    chosen.run(4'000);
+    expect(removed_guest(chosen) && chosen.results[1].empty(), "pair: the host's choice gives the guest up at once");
+
+    for (const std::uint64_t away : {std::uint64_t{1'000}, std::uint64_t{20'000}, std::uint64_t{50'000}}) {
+        Rig back(2, room());
+        back.network.cut(0, 1);
+        back.run(away);
+        back.network.heal(0, 1);
+        expect(back.until([&] { return back.count(Kind::restored) == 2; }, 9'000) && back.count(Kind::departure) == 0 && back.count(Kind::leave) == 0,
+            "pair: a guest back after " + std::to_string(away) + " ms keeps the seat");
+        back.network.cut(0, 1);
+        back.run(62'500);
+        expect(back.results[0].size() == 2 && back.results[0].back().kind == Kind::departure, "pair: a second loss has its own 60 s");
+    }
+
+    Rig left(2, room());
+    left.network.cut(0, 1);
+    left.run(5'000);
+    left.network.heal(0, 1);
+    left.step(100);
+    left.incidents[0]->abandon_pair();
+    expect(!left.incidents[0]->running() && !left.incidents[0]->owns_closed_link(1), "pair: a guest whose match is over no longer holds the host");
+    left.stopped[1] = true;
+    left.run(70'000);
+    expect(left.results[0].empty(), "pair: and the agreement says nothing about it any more");
+
+    // A larger room that is down to two (#11439): the lowest seat left decides, whichever that is, once both know that only two are left.
+    for (const auto& [host_seat, guest_seat] : {std::pair{0U, 1U}, std::pair{0U, 2U}, std::pair{1U, 2U}}) {
+        const auto said = "pair of three, seats " + std::to_string(host_seat) + " and " + std::to_string(guest_seat) + ": ";
+        Rig down(3, room());
+        const auto left_seats = static_cast<net::MeshSeats>(net::mesh_seat(host_seat) | net::mesh_seat(guest_seat));
+        const unsigned gone = 3 - host_seat - guest_seat;
+        down.stopped[gone] = true;
+        for (const auto seat : {host_seat, guest_seat}) {
+            down.incidents[seat]->set_active(left_seats, false);
+            expect(!down.incidents[seat]->owns_closed_link(seat == host_seat ? guest_seat : host_seat), said + "one seat's word that the third is gone holds nothing");
+            down.incidents[seat]->set_active(left_seats);
+        }
+        down.network.cut(host_seat, guest_seat);
+        down.run(48'500);
+        expect(down.incidents[host_seat]->owns_closed_link(guest_seat) && down.results[host_seat].empty() && !down.incidents[host_seat]->can_eject(guest_seat),
+            said + "the loss is held, with no Kick");
+        down.run(13'500);
+        expect(down.results[host_seat].size() == 1 && down.results[host_seat].front().kind == Kind::departure
+            && down.results[host_seat].front().removed == net::mesh_seat(guest_seat) && down.results[guest_seat].empty(), said + "the lower seat gives the other one up at 60 s");
+    }
+
+    Rig plain(2, room(false));
+    plain.network.cut(0, 1);
+    plain.run(70'000);
+    expect(plain.results[0].empty() && plain.results[1].empty() && !plain.incidents[0]->owns_closed_link(1), "two seats without the host's rule have no hold");
+}
+
 // The returner's first reattachment fails because its network is still down (1519, not an answer of the room); a later one
 // succeeds. Its incident must not end in between: on the rig a Rejoin press 0.4 s before the network was back made it give up.
 // #11147: the host's Kick. It takes a seat that is still reached, every survivor settles it, the seat reads that it was removed,
@@ -592,6 +1278,19 @@ void host_removes_a_seat() {
             expect(removed(rig, seat, target) && rig.incidents[seat]->ejected() == seats_of({target}),
                 label + "seat " + std::to_string(seat) + " removes the reached seat and knows the host did");
         expect(left_as(rig, target) == net::mesh_errors::kicked, label + "the removed seat leaves as removed by the host");
+
+        // A modified game that ignores the removal and goes on reporting that it reaches everybody does not hold it up.
+        Rig deaf(count, room());
+        *deaf.tamper = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> frame) -> std::optional<Bytes> {
+            if (from != 0 || to != target || frame.front() != net::mesh_report_kind) return Bytes(frame.begin(), frame.end());
+            const auto told = require(net::decode_mesh_report(frame));
+            return require(net::encode_mesh_report(told.report, told.elapsed_ms, told.active, told.released, 0));
+        };
+        deaf.run(2'000);
+        deaf.incidents[0]->eject(seats_of({target}));
+        deaf.run(8'000);
+        for (unsigned seat = 0; seat < target; ++seat)
+            expect(removed(deaf, seat, target), label + "seat " + std::to_string(seat) + " removes a seat that ignores the host");
     }
 
     Rig guest(3, room());
@@ -703,9 +1402,9 @@ void forged_controls() {
     // d (seat 4) is not the lowest all-open seat: its own announcement and confirmation are refused.
     auto forged = legit;
     forged[1 + 8] = 4;
-    const auto decision = require(net::decode_mesh_decision(net::mesh_proposal_kind, forged));
+    const auto decision = require(net::decode_mesh_proposal(forged));
     for (net::PeerIndex to : {0U, 1U, 2U, 3U}) rig.network.deliver(4, to, forged);
-    net::MeshLossConfirmation confirmation{decision, decision.active, decision.survivors};
+    net::MeshLossConfirmation confirmation{decision, decision.active, decision.survivors, {}};
     const auto confirm = require(net::encode_mesh_confirmation(confirmation));
     for (net::PeerIndex to : {0U, 1U, 2U, 3U}) rig.network.deliver(4, to, confirm);
     // A pledge from a seat that has no accepted proposal, and a frame for a different incident.
@@ -971,7 +1670,7 @@ void malformed_and_unrelated_controls() {
     expect(!incident.receive({0, {90, 1, 2}}, Time(0)), "an unknown control kind is refused");
     expect(static_cast<bool>(incident.receive({7, frame}, Time(0))), "a report from a seat outside the roster is ignored");
     expect(incident.receive({0, frame}, Time(0)) && !incident.running(), "a report for a later incident does not start this one");
-    auto proposal = require(net::encode_mesh_decision(net::mesh_proposal_kind, sample_decision()));
+    auto proposal = require(net::encode_mesh_proposal(sample_decision()));
     expect(incident.receive({0, proposal}, Time(0)) && !incident.running(), "a proposal for another incident or roster is ignored");
     expect(incident.owns_closed_link(0) && incident.owns_closed_link(2) && !incident.left(), "three active seats leave closed links to the incident");
     incident.set_active(seats_of({0, 1}));
@@ -1114,8 +1813,21 @@ int main() {
         room_release_removes_the_seat();
         restoration_the_returner_never_agreed();
         removed_while_cut_off_learns_when_the_pairs_return();
+        another_survivor_delivers_the_notice();
+        one_seat_alone_removes_nobody();
+        invented_confirmations_remove_nobody();
+        left_out_pledges_remove_nobody();
+        a_withheld_confirmation_is_passed_on();
+        different_reports_remove_nobody();
+        an_invented_start_ends_nobody();
+        a_left_out_report_removes_nobody();
+        an_invented_number_undoes_no_removal();
+        a_vanished_seat_is_still_left_out();
+        a_second_confirmation_changes_nothing();
+        honest_removals_with_seals();
         dropped_seat_is_given_up_after_the_repair_time();
         chosen_seat_is_removed_at_once();
+        host_decides_a_pair();
         host_removes_a_seat();
         returner_waits_out_a_failed_reattachment();
         returner_misses_the_restoration_confirmation();

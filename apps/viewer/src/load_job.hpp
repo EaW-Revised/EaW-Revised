@@ -78,7 +78,8 @@ inline void wait_load_worker() noexcept { load_worker_wait_requested() = true; }
 // A callback is indivisible; a time budget only yields between callbacks. While the player's input is pending
 // run_for starts no callback at all (bounded, so a long interaction cannot starve the load): the work and its order
 // are unchanged, only the frames it runs in.
-template<class Context>
+// `Clock` measures the budget, the gate hold and the observed step time; only tests replace it.
+template<class Context, class Clock = std::chrono::steady_clock>
 class LoadJob final {
 public:
     using Step = std::function<bool(Context&)>;
@@ -133,7 +134,7 @@ public:
         inserted_ = 0;
         running_ = true;
         bool succeeded = false;
-        const auto started = observer_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto started = observer_ ? Clock::now() : typename Clock::time_point{};
         const std::size_t ordinal = executed_++;
         try {
             succeeded = step(*context_);
@@ -145,7 +146,7 @@ public:
         }
         running_ = false;
         step = {};
-        if (observer_) observer_(ordinal, std::chrono::steady_clock::now() - started);
+        if (observer_) observer_(ordinal, Clock::now() - started);
         if (!succeeded) return finish(Status::failed);
         status_ = Status::pending;
         return steps_.empty() ? finish(Status::complete) : status_;
@@ -161,13 +162,13 @@ public:
         deferred_ = 0;
         load_yield_requested() = false;
         load_worker_wait_requested() = false;
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = Clock::now();
         do {
             if (gate_) {
                 if (!gate_()) {
                     gate_since_.reset();
                 } else {
-                    const auto now = std::chrono::steady_clock::now();
+                    const auto now = Clock::now();
                     if (!gate_since_) gate_since_ = now;
                     if (now - *gate_since_ < gate_hold_) {
                         constexpr auto slice = std::chrono::microseconds(250);
@@ -186,9 +187,9 @@ public:
             if (load_worker_wait_requested()) {
                 // The next step is a poll of a worker: give the worker a moment instead of the whole frame.
                 load_worker_wait_requested() = false;
-                if (std::chrono::steady_clock::now() - start < budget) std::this_thread::sleep_for(std::chrono::microseconds(250));
+                if (Clock::now() - start < budget) std::this_thread::sleep_for(std::chrono::microseconds(250));
             }
-        } while (std::chrono::steady_clock::now() - start < budget);
+        } while (Clock::now() - start < budget);
         return status_;
     }
 
@@ -212,7 +213,7 @@ private:
     std::function<bool()> gate_;
     GateWait gate_wait_;
     std::chrono::steady_clock::duration gate_hold_{};
-    std::optional<std::chrono::steady_clock::time_point> gate_since_;
+    std::optional<typename Clock::time_point> gate_since_;
     std::size_t inserted_{};
     std::size_t executed_{};
     std::size_t deferred_{};

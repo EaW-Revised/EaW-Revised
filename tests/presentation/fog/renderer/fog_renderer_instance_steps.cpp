@@ -28,7 +28,7 @@ void EawrFogRendererProbe::build_steps() {
                 "disabled consumer " + std::to_string(consumer.asset_id) + " keeps its default material");
             if (consumer.kind == GodotRenderer::FogConsumerKind::batch_mesh_gloss) {
                 check(consumer.default_shader_code
-                        == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_opaque),
+                        == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_opaque),
                     "disabled BatchMeshGloss uses the exact default adapter source");
             }
         }
@@ -76,10 +76,10 @@ void EawrFogRendererProbe::build_steps() {
             check(consumer.attached && consumer.surfaces_with_fog_material == consumer.surfaces
                 && consumer.surfaces_with_default_material == 0, "BatchMeshGloss draws the fog variant while enabled");
             check(consumer.fog_shader_code
-                    == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_opaque_fog),
+                    == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_opaque_fog),
                 "fog variant is the fixed adapter source");
             check(consumer.default_shader_code
-                    == std::string(eawr::presentation::godot_backend::fixed_mesh_shader_opaque),
+                    == uploaded_batch_mesh(eawr::presentation::godot_backend::fixed_mesh_shader_opaque),
                 "default adapter shader is untouched while enabled");
         }
         // Scene without a fog grid: an empty set is "no fog attachment".
@@ -390,9 +390,9 @@ void EawrFogRendererProbe::build_steps() {
         steps_.push_back({.name = "lit-control-" + std::to_string(byte), .act = [this, byte] {
             if (byte == control_bytes.front()) {
                 GodotRenderer::LightingState lighting;
-                lighting.sph[0][15] = 0.3F;
-                lighting.sph[1][15] = 0.25F;
-                lighting.sph[2][15] = 0.2F;
+                lighting.sph[0][15] = 1.2F;
+                lighting.sph[1][15] = 1.5F;
+                lighting.sph[2][15] = 1.8F;
                 renderer_->set_lighting(lighting);
             }
             submit_scene(++tick_, terrain_control_base + byte, unit_control_base + byte, {});
@@ -408,9 +408,9 @@ void EawrFogRendererProbe::build_steps() {
         renderer_->set_lighting(other);
         check(renderer_->enable_fog({{4, 0}, 4}).has_value(), "enable fog under scene lighting");
         GodotRenderer::LightingState lighting;
-        lighting.sph[0][15] = 0.3F;
-        lighting.sph[1][15] = 0.25F;
-        lighting.sph[2][15] = 0.2F;
+        lighting.sph[0][15] = 1.2F;
+        lighting.sph[1][15] = 1.5F;
+        lighting.sph[2][15] = 1.8F;
         renderer_->set_lighting(lighting);
         submit_scene(++tick_, terrain_asset, unit_asset, make_set({*current_}));
         expect_action(fog::SubmitAction::created, "lit-fog");

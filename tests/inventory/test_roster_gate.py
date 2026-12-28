@@ -1,6 +1,9 @@
 """Core roster policy: determinism, optional abilities, recursive launch gates."""
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -119,6 +122,28 @@ class RosterGateTests(unittest.TestCase):
                 for ship in ("Broadside_Class_Cruiser", "Marauder_Missile_Cruiser"):
                     self.assertTrue(any(row["unit"] == ship and row["ability"] == "BARRAGE"
                                         for row in disabled))
+
+    def test_header_only_rewritten_when_bytes_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "roster.json"
+            header = Path(tmp) / "roster.hpp"
+            command = [sys.executable, gate.__file__, "--output", source, "--header", header]
+            data = {"disabled_units": [], "disabled_abilities": []}
+            source.write_text(gate.encode(data), encoding="utf-8")
+            subprocess.run(command, check=True)
+            self.assertEqual(header.read_bytes(), gate.header(data).encode("utf-8"))
+
+            # Backdate the file so even a coarse filesystem clock exposes a rewrite.
+            os.utime(header, (1000000000, 1000000000))
+            before = header.stat().st_mtime_ns
+            subprocess.run(command, check=True)
+            self.assertEqual(header.stat().st_mtime_ns, before)
+
+            data["disabled_units"].append({"unit": "Example", "reason": "test", "tooltip": "test"})
+            source.write_text(gate.encode(data), encoding="utf-8")
+            subprocess.run(command, check=True)
+            self.assertNotEqual(header.stat().st_mtime_ns, before)
+            self.assertEqual(header.read_bytes(), gate.header(data).encode("utf-8"))
 
     def test_empty_generated_tables_compile_shape(self):
         self.assertIn("std::array<DisabledUnit, 0>", gate.header({"disabled_units": [], "disabled_abilities": []}))

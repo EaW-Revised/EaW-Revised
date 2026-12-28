@@ -6,6 +6,7 @@
 #include "loading_texture_names.hpp"
 #include "model_preview.hpp"
 #include "render_profile_viewport.hpp"
+#include "shown_pictures.hpp"
 #include "family_textures.hpp"
 #include "galactic/planet_effect_defaults.hpp"
 #include "ui/kit.hpp"
@@ -66,7 +67,8 @@ struct LoadingPlanet::State {
     SubViewport* viewport{};
     TextureRect* picture{};
     std::unique_ptr<GodotRenderer> renderer;
-    struct Surface { sim::AssetId asset{}; std::optional<animation::Player> player; bool planet{}; animation::Pose pose; };
+    // `clock`: a planet material, the stock one or the one an aliased Planet.fx really is, runs on the screen's seconds.
+    struct Surface { sim::AssetId asset{}; std::optional<animation::Player> player; bool clock{}; animation::Pose pose; };
     std::vector<Surface> surfaces;
     std::string model, failure;
     float scale{1}, framing{};
@@ -172,7 +174,7 @@ bool LoadingPlanet::build(Control& parent, const Rect2& rect, const BattleConten
     state.viewport->set_world_3d(Ref<World3D>(memnew(World3D)));
     state.viewport->set_transparent_background(true);
     state.viewport->set_update_mode(SubViewport::UPDATE_ALWAYS);
-    register_render_viewport(*state.viewport); // the profile's MSAA / SMAA / anisotropy reach the planet
+    register_render_viewport(*state.viewport, true); // the profile's MSAA / SMAA / anisotropy reach the planet
     parent.add_child(state.viewport);
     auto* host = memnew(Node3D); state.viewport->add_child(host);
     state.renderer = std::make_unique<GodotRenderer>(*host);
@@ -242,27 +244,33 @@ void fragment() {
     std::vector<sim::RenderInstance> instances;
     const scene::AssetAccess effect_access{.exists = [&fs](const std::string_view path) {
         return static_cast<bool>(fs.stat(path)); }, .model = {}, .sha256 = {}, .particle_system = {}};
+    // CEM-12: the mounted Planet effect may be the Planet_Deathstar family, as on the battle backdrop and the galaxy map.
     for (const auto& surface : space::scene_surfaces(model, [&](const std::string_view program) {
-             return scene::missing_material_effect(effect_access, program); })) {
+             return scene::missing_material_effect(effect_access, program); }, {}, [&](const std::string_view program) {
+             return scene::mounted_effect_alias(fs, program); })) {
         if (std::none_of(selected.begin(), selected.end(), [&](const auto& choice) { return choice.mesh == surface.mesh_index && choice.submesh == surface.submesh_index; })) continue;
         assets::Model geometry = model; geometry.meshes = {model.meshes[surface.mesh_index]};
         geometry.meshes.front().submeshes = {model.meshes[surface.mesh_index].submeshes[surface.submesh_index]};
         MaterialDescription material;
         std::vector<std::pair<std::string,std::string>> declared, normal_maps;
         const bool planet = surface.route == space::SceneRoute::planet;
+        bool clock = planet;
         if (planet) {
             auto plan = space::plan_environment_effect(model, surface.mesh_index, surface.submesh_index, "t0", inputs);
             if (plan.status != space::EnvironmentEffectStatus::ready) return fail(plan.detail);
             material = std::move(plan.material); declared = std::move(plan.textures); normal_maps = std::move(plan.normal_maps);
             eawr::viewer::galactic::bind_battle_planet(material, eawr::viewer::galactic::mounted_planet_defaults(fs));
         } else {
-            const auto* selector = scene::material_selector(surface.shader, surface.route == space::SceneRoute::missing_effect);
+            const auto* selector = surface.route == space::SceneRoute::missing_effect ? &scene::missing_effect_selector()
+                : scene::find_legacy_selector(surface.shader);
             if (!selector) return fail("unsupported loading surface material");
             material.program = std::string(selector->program); material.technique = std::string(selector->technique); material.pass_name = std::string(selector->pass);
             material.pass = selector->transparent ? RenderPass::transparent : RenderPass::opaque;
             if (surface.route != space::SceneRoute::missing_effect) {
                 for (const auto& parameter : geometry.meshes.front().submeshes.front().parameters) material.bindings.push_back({parameter.name,parameter.value});
                 declared.emplace_back("BaseTexture",surface.base_texture);
+                clock = scene::is_planet_effect(geometry.meshes.front().submeshes.front().shader) && legacy::reads_effect_time(material);
+                if (clock) material.bindings.push_back({"eawr_effect_time", 0.0F});
             }
         }
         std::optional<assets::Texture> primary;
@@ -287,7 +295,7 @@ void fragment() {
         const auto asset = static_cast<sim::AssetId>(state.surfaces.size()+1);
         auto upload = state.renderer->upload(asset,geometry,*primary,material,extra);
         if (!upload) return fail(core::format_diagnostic(upload.error()));
-        State::Surface item{asset,{},planet,{}};
+        State::Surface item{asset,{},clock,{}};
         if (clip) { auto player = animation::Player::create(geometry,&*clip); if (!player) return fail(core::format_diagnostic(player.error())); item.player = std::move(player.value()); item.pose.bones.resize(item.player->bone_count()); }
         state.surfaces.push_back(std::move(item)); instances.push_back({asset,asset,matrix});
     }
@@ -297,11 +305,12 @@ void fragment() {
     state.picture->set_texture(state.viewport->get_texture()); state.picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
     state.picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     state.picture->set_position(picture_rect.position);
+    show_picture(*state.viewport, *state.picture, *state.viewport);
     state.picture->set_size(picture_rect.size);
     parent.add_child(state.picture);
     // Set the initial pose during construction; it is not an animation update.
     for (auto& surface : state.surfaces) {
-        if (surface.planet) {
+        if (surface.clock) {
             auto clock = state.renderer->set_material_scalar(surface.asset, "eawr_effect_time", 0.0F);
             if (!clock) return fail(core::format_diagnostic(clock.error()));
         }
@@ -317,7 +326,7 @@ void LoadingPlanet::advance(double seconds) {
     auto& state = *state_; if (!state.renderer) return;
     state.elapsed = seconds;
     for (auto& surface : state.surfaces) {
-        if (surface.planet) { auto result = state.renderer->set_material_scalar(surface.asset,"eawr_effect_time",static_cast<float>(seconds)); if (!result) state.failure = core::format_diagnostic(result.error()); }
+        if (surface.clock) { auto result = state.renderer->set_material_scalar(surface.asset,"eawr_effect_time",static_cast<float>(seconds)); if (!result) state.failure = core::format_diagnostic(result.error()); }
         if (!surface.player) continue;
         constexpr std::uint32_t subdivisions = 65536;
         const auto frames = surface.player->playable_frames();

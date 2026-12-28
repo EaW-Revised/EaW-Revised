@@ -19,20 +19,38 @@ its pixel stage (`legacy::UnboundSampler`: `white` for ps_1_x, `black_opaque` fo
 parameter unset is admitted and the renderer binds a one-texel texture of the rule's texel to the sampler. A parameter that
 is authored twice or as a value that is not a texture is still refused.
 
+A translated effect (shader-translation.md) follows the same rule without a table: each sampler of an admitted variant
+carries the unset texel of its own pixel stage (`shader_material::unset_texel`, white for ps_1_x, opaque black for ps_2_0),
+and a surface whose material never mentions the texture parameter binds that texel. It does not make a mod's source-only
+`alDefault.fx` drawable: its models set no texture either, but its first technique asks for ps_1_1 from source, which the
+pinned compiler refuses (SSC-05 in shader-source-compilation.md), so the translated route never reaches the texture.
+Shader model 3 was not measured: an unset texture there still refuses the surface, and so does a texture that a material
+names but that is missing.
+
 | Family (technique) | Parameter | Stage | Unset reads |
 | --- | --- | --- | --- |
 | MeshAlphaGloss, RSkinAlphaGloss (sph_t0) | GlossTexture | ps_1_1 | (1, 1, 1, 1) |
-| MeshGlossColorize (sph_t0) | GlossTexture | ps_1_1 | (1, 1, 1, 1) |
-| MeshBumpLight, MeshBumpReflectColorize, MeshBumpReflectColorize1, RSkinBumpReflectColorize (sph_t2) | NormalTexture | ps_1_1 | (1, 1, 1, 1) |
+| MeshGlossColorize, RSkinGlossColorize (sph_t0) | GlossTexture | ps_1_1 | (1, 1, 1, 1) |
+| MeshBumpReflectColorize, MeshBumpReflectColorize1, RSkinBumpReflectColorize (sph_t2) | NormalTexture | ps_1_1 | (1, 1, 1, 1) |
+| MeshBumpLight (sph_t2) | NormalTexture | ps_2_0 | (0, 0, 0, 1) |
 | MeshHeat (t0) | DistortionTexture | ps_1_1 | (1, 1, 1, 1) |
+| alDefault (mod-shipped, CEM-30) | m_diffuseTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshBumpColorize, RSkinBumpColorize (sph_t2) | NormalTexture | ps_2_0 | (0, 0, 0, 1) |
 | MeshBumpSpecGlowColorize (sph_t2) | NormalTexture, SpecularTexture | ps_2_0 | (0, 0, 0, 1) |
+| MeshBumpSpecColorize (sph_t2) | NormalTexture, GlossTexture | ps_2_0 | (0, 0, 0, 1) |
+| TerrainMeshBump (sph_t2) | NormalTexture | ps_2_0 | (0, 0, 0, 1) |
+| MeshBumpAlphaColorize (sph_t2) | NormalTexture, AlphaTexture | ps_2_0 | (0, 0, 0, 1) |
+| MeshBumpColorize shipped by a mod with light lobes (CEM-32) | NormalTexture | ps_3_0 | (0, 0, 0, 1) |
+| stargate3 (mod-shipped, CEM-31) | NormalMap_2581, TextureMap_8490, TextureMap_3384 | ps_2_0 | (0, 0, 0, 1) |
 | MeshShield (t0) | WaveTexture, DistortionTexture | ps_2_0 | (0, 0, 0, 1) |
+| Planet_Deathstar (sph_t3) | NormalTexture, CloudTexture, CloudNormalTexture | ps_3_0 | (0, 0, 0, 1) |
 
 The stage model of a stock effect was read from its compiled form; MeshBumpLight's stage is described in its adapter header.
 MeshBumpSpecGlowColorize is not in the stock data; its stage model was read from the compiled effect a total-conversion mod
-ships (four pixel shaders, all ps_2_0, no ps_1_x) (legacy EAWR-10242).
-Families not listed keep refusing an unset texture (EAWR-RENDER-0001): the planet and close-up families, which refuse a missing texture by
+ships (four pixel shaders, all ps_2_0, no ps_1_x) (legacy EAWR-10242). MeshBumpSpecColorize (CEM-26) is likewise mod-shipped; its
+sph_t2 pixel stage is ps_2_0. Planet_Deathstar's stage is ps_3_0 in the compiled effect three
+mods ship; the runtime measurement of UMT-03 covers up to ps_2_0, so ps_3_0 is taken to read the same and is not measured.
+Families not listed keep refusing an unset texture (EAWR-RENDER-0001): the planet close-up families, which refuse a missing texture by
 design, and every family for the base texture, which the renderer binds itself.
 
 Not verified, on the fidelity list: the draw of an AotCW death-clone hull in the original itself (the rule above is the

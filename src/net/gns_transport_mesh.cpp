@@ -7,7 +7,6 @@
 namespace eawr::net::gns_detail {
 // Repair dials per pair and epoch, and the pause before the second (it doubles each time): 0.5 + 1 + 2 + 4 s.
 constexpr unsigned gns_repair_dial_limit = 5;
-constexpr std::chrono::milliseconds gns_repair_redial_pause{500};
 } // namespace eawr::net::gns_detail
 #endif
 
@@ -46,16 +45,18 @@ std::unique_ptr<GnsTransport::Impl> GnsTransport::Mesh::make_link(PeerIndex remo
     link->local_slot = self; link->peer_slot = remote; link->pair_link = true;
     link->decoder.bind(self, remote);
     link->needs_secret = self != 0 && remote != 0;
-    if (locked && repair_auth) {
+    const bool entry = locked && slot[remote].entering;
+    if (locked && repair_auth && !slot[remote].keyless) {
         link->needs_secret = false;
         link->proof = std::make_unique<RejoinLinkProof>(repair_auth->match_identity,
-            repair_auth->seat_tokens[remote], self, remote, repair_auth->epoch, "EAWR-GNS-rejoin-v1");
+            repair_auth->seat_tokens[remote], self, remote, proof_epoch(remote), "EAWR-GNS-rejoin-v1");
     }
     link->pair_ok = !link->needs_secret;
     link->granted = !link->needs_secret;
-    link->turn = locked ? turn : room->turn_credentials();
-    link->own_turn = locked ? own_turn : room->own_turn_uris();
-    if (!locked && ((link->turn && !turn_valid(*link->turn)) || (options.turn_only && !link->turn))) {
+    // A newcomer's pair is a first dial, not a repair: it uses the room's current credentials and asks for no reattachment.
+    link->turn = locked && !entry ? turn : room->turn_credentials();
+    link->own_turn = locked && !entry ? own_turn : room->own_turn_uris();
+    if ((!locked || entry) && ((link->turn && !turn_valid(*link->turn)) || (options.turn_only && !link->turn))) {
         log_turn_refused(static_cast<int>(self), link->turn);
         fail_pair(remote, 1762, "No valid relay credentials for a fresh ICE attempt");
         return {};
@@ -63,6 +64,8 @@ std::unique_ptr<GnsTransport::Impl> GnsTransport::Mesh::make_link(PeerIndex remo
     if (link->turn) {
         gns_turn_lists(*link->turn, link->turn_users, link->turn_passwords);
     }
+    // The list this pair link's ICE session takes (a renewal or a repair may have replaced the room's), in GNS order.
+    gns_log_push(static_cast<int>(self), static_cast<int>(remote), turn_list_text(link->turn, link->own_turn, options.turn_only), false, "turn-list");
     link->signalling_state = std::make_shared<SignallingState>();
     link->signalling_state->room = room; link->signalling_state->destination = remote;
     if (!locked && self != 0 && remote != 0) link->signalling_state->formation_grant = slot[remote].secret;
@@ -159,6 +162,7 @@ void GnsTransport::Mesh::harvest(bool deaths) {
         if (!deaths && link.state == LinkState::open && !link.published) {
             link.published = true; ++s.generation;
             s.was_open = true; s.reported = false; s.diag = diagnostic(GnsPairPhase::open, 0, turn.has_value(), false, link.route, link.relay_provider, link.loss_hint.active());
+            entry_opened(remote);
             emit(GnsMeshEventKind::pair_open, remote);
             if (host() && !locked) {
                 add(present, remote);
@@ -171,6 +175,10 @@ void GnsTransport::Mesh::harvest(bool deaths) {
         if (link.dead()) {
             const unsigned code = link.failure ? static_cast<unsigned>(std::stoul(link.failure->code.substr(link.failure->code.size() - 4)))
                 : gns_error_pair_lost;
+            if (locked && s.entering) {
+                entry_lost(remote, code);
+                links[remote].reset(); continue;
+            }
             if (host()) {
                 if (!locked && !s.gone) {
                     // A guest's host pair ended before Start: the slot is free for another newcomer.
@@ -234,7 +242,7 @@ void GnsTransport::Mesh::poll() {
         }
     }
     harvest(true);
-    if (locked) repair_tick();
+    if (locked) { repair_tick(); entry_tick(); }
     else { member_tick(); host_tick(); }
 }
 
@@ -369,6 +377,7 @@ GnsPairDiagnostic GnsTransport::Mesh::pair(PeerIndex remote) const {
     if (s.excluded) return diagnostic(GnsPairPhase::closed, 0, false, false);
     if (locked && repair_auth && s.was_open && link(remote) != LinkState::open && !s.repair_attempted)
         return diagnostic(attachment_ready ? GnsPairPhase::repairing : GnsPairPhase::refreshing, 0, turn.has_value(), false);
+    if (!links[remote] && s.entering) return diagnostic(GnsPairPhase::signalling, 0, turn.has_value(), false);
     if (!links[remote]) return s.diag.phase == GnsPairPhase::absent && s.gone ? diagnostic(GnsPairPhase::closed, 0, false, false) : s.diag;
     const auto& l = *links[remote];
     if (l.state == LinkState::open) return diagnostic(GnsPairPhase::open, 0, turn.has_value(), false, l.route, l.relay_provider, l.loss_hint.active());

@@ -194,6 +194,9 @@ void fixture_contracts() {
         expect(fonts.size() == 3U && fonts[1] == "Arial Bold", "comma list keeps names with spaces");
         const auto icon = option->list(Field::icon_texture_name);
         expect(icon.size() == 1U && icon[0] == "i_options.tga", "single texture is a one-element list");
+        // WGP-209: a texture field read as one name (the objective check box, a backing's blank texture) is its first entry.
+        expect(option->text(Field::icon_texture_name) == "i_options.tga", "a texture list read as text is its texture");
+        expect(option->text(Field::alternate_font_name) == fonts[0], "a name list read as text is its first name");
         expect(option->unknown_fields.size() == 1U && option->unknown_fields[0].tag == "Mystery_Tag" &&
                    option->unknown_fields[0].value == "kept",
                "unknown tags are kept unparsed");
@@ -213,6 +216,9 @@ void fixture_contracts() {
         const auto textures = border->list(Field::icon_alternate_texture_name);
         expect(textures.size() == 3U && textures[2] == "i_border_right.tga",
                "misspelt-case tag and comment-split list parse as one list");
+        expect(textures.size() == 3U && border->text(Field::icon_alternate_texture_name) == textures[0],
+               "a texture list read as text is its first texture");
+        expect(border->text(Field::icon_texture_name).empty(), "an absent texture list reads as no text");
         expect(border->groups == std::vector<std::string>{"Fleet 0", "Tactical_Selection"},
                "every Group is a membership, deduplicated case-insensitively, empty ignored");
         expect(border->in_group("FLEET 0"), "group lookup is case-insensitive");

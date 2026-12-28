@@ -6,6 +6,7 @@
 #include "eawr/sim/galactic/income.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/galactic/production.hpp"
+#include "eawr/campaign/ai_selection_content.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -574,6 +575,10 @@ void nonplanet_galaxy_wide_time() {
             const auto source_type = structure ? gc::TypeId{2001} : gc::TypeId{1000};
             const std::vector<eawr::campaign::EconomicTypeBinding> bindings{{"Product", 2000}};
             auto profile = take(eawr::campaign::prepare_economic_type(source, source_type, "Side", types, bindings));
+            auto negative = source; negative.reductions[1].category = -1; // LSA-24: a negative key groups like any other
+            const auto keyed = take(eawr::campaign::prepare_economic_type(negative, source_type, "Side", types, bindings));
+            expect(keyed.reductions.size() == 2 && keyed.reductions[0].category == 1
+                && keyed.reductions[1].category == 0xffffffffU, "a negative stacking category stays a category of its own");
             config.income->types[0].reductions = {{2000, 1, d("0.25"), false, true}};
             config.income->types[1] = profile;
             if (structure) {
@@ -603,6 +608,42 @@ void nonplanet_galaxy_wide_time() {
             else expect(reference == hash, "nonplanet time footprint and stacking equal on 1/2/4/8 workers");
         }
     }
+}
+// WGEP-180: validation forces galactic automatic activation on an enabled price/time reduction and caps the price percentage at 1.
+void reduction_validation() {
+    eawr::units::GalacticType target; target.name = "Product"; target.category_mask = {"Vehicle"}; target.build_cost_credits = f(100);
+    eawr::units::GalacticTypeTable types; types.types.push_back(target);
+    const std::vector<eawr::campaign::EconomicTypeBinding> bindings{{"Product", 2000}};
+    eawr::units::GalacticEconomicType source; source.object_class = "Planet";
+    eawr::units::GalacticReductionAbility ability;
+    ability.galaxy_wide = false; ability.category = 1; ability.included_categories = {"Vehicle"};
+    const auto prepare = [&](bool price, Fixed percentage, const char* style, bool enabled = true) {
+        ability.price = price; ability.reduction = percentage; ability.activation_style = style; ability.initially_enabled = enabled;
+        source.reductions = {ability};
+        return eawr::campaign::prepare_economic_type(source, 1000, "Side", types, bindings);
+    };
+    for (const bool price : {true, false}) {
+        for (const auto* style : {"Galactic_Automatic", "GLOBAL_AUTOMATIC", "User_Input", "Ground_Activated", "SPACE_AUTOMATIC", "Invalid"}) {
+            const auto profile = take(prepare(price, d("0.25"), style));
+            expect(profile.reductions.size() == 1 && profile.reductions[0].price == price && profile.reductions[0].reduction == d("0.25"),
+                "every known activation style is forced to galactic automatic");
+        }
+        expect(take(prepare(price, d("0.25"), "User_Input", false)).reductions.empty(), "a disabled reduction still has no effect");
+        expect(!prepare(price, d("0.25"), "Not_A_Style"), "an unknown activation style is still refused");
+        for (const int malformed : {0, 1, 2, 3}) {
+            auto broken = source; auto& row = broken.reductions[0]; row.initially_enabled = true;
+            if (malformed == 0) row.category.reset(); else if (malformed == 1) row.category = std::int64_t{1} << 40;
+            else if (malformed == 2) row.reduction.reset(); else row.galaxy_wide.reset();
+            row.activation_style = "User_Input";
+            const auto forced = eawr::campaign::prepare_economic_type(broken, 1000, "Side", types, bindings);
+            expect(forced && forced.value().reductions.empty(), "a forced reduction with a malformed value has no effect and does not refuse the campaign");
+            row.activation_style = "Galactic_Automatic";
+            expect(!eawr::campaign::prepare_economic_type(broken, 1000, "Side", types, bindings), "an automatic reduction with a malformed value still refuses");
+        }
+        expect(take(prepare(price, d("-0.5"), "User_Input")).reductions.at(0).reduction == d("-0.5"), "a negative percentage stays a penalty");
+    }
+    expect(take(prepare(true, f(1), "Galactic_Automatic")).reductions.at(0).reduction == f(1), "a price percentage of 1 stays 1");
+    expect(take(prepare(true, d("1.5"), "Galactic_Automatic")).reductions.at(0).reduction == f(1), "a price percentage above 1 becomes 1");
 }
 void lifecycle_and_queues() {
     eawr::sim::InlineExecutor serial;
@@ -739,6 +780,17 @@ void shared_target_context_matches_plain_calls() {
         expect(plain.reductions == reused.reductions, "a shared target context selects exactly the plain call's targets");
         expect(plain.technology_price_reduction == reused.technology_price_reduction, "a shared target context keeps the other fields");
     }
+    // The same over the caller's own rows, in any call order; a name finds its first type, whatever its case.
+    std::vector<const eawr::units::GalacticType*> rows;
+    for (const auto& type : types.types) rows.push_back(&type);
+    eawr::campaign::EconomicTargetContext pointed(rows, bindings);
+    for (const char* faction : {"OTHER", "Side", "", "third"}) for (const auto* source : {&first, &second}) {
+        const auto plain = take(eawr::campaign::prepare_economic_type(*source, 1000, faction, types, bindings, 1));
+        expect(plain.reductions == take(eawr::campaign::prepare_economic_type(*source, 1000, faction, pointed, 1)).reductions,
+            "a target context over the caller's rows selects exactly the plain call's targets");
+    }
+    for (const auto* name : {"EPSILON", "alpha", "Gamma", "Missing"})
+        expect(pointed.target(name) == types.find(name), "a target name finds the table's first type of that name");
     // The first binding of a name wins, in either spelling of its case.
     const auto picked = take(eawr::campaign::prepare_economic_type(first, 1000, "Side", shared, 1));
     expect(!picked.reductions.empty() && std::any_of(picked.reductions.begin(), picked.reductions.end(), [](const auto& row) { return row.type == 2000; })
@@ -912,8 +964,8 @@ void filters() {
     expect(take(eawr::campaign::prepare_economic_type(source, 900, "Side", types, bindings)).reductions.empty(),
         "WGEP-93 disabled reduction does not apply at fresh startup");
     source.reductions[0].initially_enabled = true; source.reductions[0].activation_style = "User_Input";
-    expect(take(eawr::campaign::prepare_economic_type(source, 900, "Side", types, bindings)).reductions.empty(),
-        "manual reduction waits for its action owner");
+    expect(!take(eawr::campaign::prepare_economic_type(source, 900, "Side", types, bindings)).reductions.empty(),
+        "WGEP-180 an authored manual reduction is forced to automatic");
     source.reductions[0].activation_style = "unknown";
     expect(!eawr::campaign::prepare_economic_type(source, 900, "Side", types, bindings), "unknown reduction activation refuses");
     source.reductions[0].activation_style = "Galactic_Automatic"; source.reductions[0].initially_enabled.reset();
@@ -1166,6 +1218,25 @@ void technology_price_planets() {
         absent.income->types[0].technology_price_reduction.reset();
         expect(static_cast<bool>(gc::GalacticSession::create(absent)),
             "the same bound traveling source is valid when it has no planetary technology ability");
+        // #10254: the refusal says which condition failed, so a mod's report names its cause.
+        const auto reason = [&](auto&& change) {
+            auto broken = absent; change(broken.income->sources[0]);
+            const auto result = gc::GalacticSession::create(broken);
+            return result ? std::string("accepted") : result.error().message;
+        };
+        const auto says = [](const std::string& message, std::string_view text) { return message.find(text) != std::string::npos; };
+        expect(says(refused.error().message, "a technology price reduction on an object that is not a planet"),
+            "the traveling technology source is refused with its reason");
+        expect(says(reason([](auto& row) { row.type = 4999; }), "its type has no income profile"), "a source of a type without a profile says so");
+        expect(says(reason([](auto& row) { row.planet = 4999; }), "planet 4999 has no income row"), "a source at an unknown planet names it");
+        expect(says(reason([](auto& row) { row.planet_source = true; }), "a planet source whose id is not planet 1"), "a misbound planet source says so");
+        expect(says(reason([](auto& row) { row.id = 999999; }), "it is not a live object of the start"), "a source without a live object says so");
+        expect(says(reason([](auto& row) { row.owner = 2; }), "the live object has type " + std::to_string(absent.income->sources[0].type)
+            + ", planet 1 and owner 1, not type " + std::to_string(absent.income->sources[0].type) + ", planet 1 and owner 2"),
+            "a source that differs from its live object names both sides");
+        auto outsider = technology_setup(profile); outsider.income->sources[0].owner = 77;
+        const auto unlisted = gc::GalacticSession::create(outsider);
+        expect(!unlisted && says(unlisted.error().message, "owner 77 is not a campaign player"), "a source of an unknown owner names the owner");
         hashes.push_back(suppressed.state_sha256()); hashes.push_back(two.state_sha256());
         if (baseline.empty()) baseline = hashes; else expect(hashes == baseline, "technology planet offers, lifecycle and replay hashes equal on 1/2/4/8 workers");
     }
@@ -1612,6 +1683,24 @@ void political_income_retention() {
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "political income is deterministic on 1/2/4/8 workers");
     }
 }
+void add_landed_control(gc::GalacticSetup& config) {
+    const auto source = config.fleets[0].members[0];
+    config.fleets.erase(config.fleets.begin());
+    config.control.emplace();
+    auto& control = *config.control;
+    control.change_seconds = f(7); control.max_ground_forces = 10;
+    for (const auto& player : config.players)
+        control.players.push_back({player.player_id, player.player_id == 2, player.player_id == 1, player.faction_id});
+    for (const auto& a : config.players) for (const auto& b : config.players)
+        control.relations.push_back({a.player_id, b.player_id, a.player_id == b.player_id});
+    control.types = {{1000, 0, false, true}};
+    for (const auto& planet : config.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 900; row.surface_accessible = true;
+        control.planets.push_back(row);
+    }
+    for (const auto& route : config.routes) control.routes.push_back({route.id, f(1)});
+    control.planets[0].landed = {{source.id, source.type, 1}};
+}
 void land_return_publication() {
     auto config = setup();
     config.income->types[1].gambling.reset();
@@ -1630,22 +1719,7 @@ void land_return_publication() {
         record.discovered = true; record.mask = intelligence;
         config.observer->records.push_back(record);
     }
-    const auto source = config.fleets[0].members[0];
-    config.fleets.erase(config.fleets.begin());
-    config.control.emplace();
-    auto& control = *config.control;
-    control.change_seconds = f(7); control.max_ground_forces = 10;
-    for (const auto& player : config.players)
-        control.players.push_back({player.player_id, player.player_id == 2, player.player_id == 1, player.faction_id});
-    for (const auto& a : config.players) for (const auto& b : config.players)
-        control.relations.push_back({a.player_id, b.player_id, a.player_id == b.player_id});
-    control.types = {{1000, 0, false, true}};
-    for (const auto& planet : config.planets) {
-        gc::ControlPlanet row; row.planet = planet.id; row.type = 900; row.surface_accessible = true;
-        control.planets.push_back(row);
-    }
-    for (const auto& route : config.routes) control.routes.push_back({route.id, f(1)});
-    control.planets[0].landed = {{source.id, source.type, 1}};
+    add_landed_control(config);
     std::optional<gc::EconomyForecast> reference;
     std::string reference_hash;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -1756,7 +1830,38 @@ void gathered_reduction_categories() {
     }
 }
 namespace {
-// Restore refuses income and production tables that the lookups cannot read: each case writes one violation into an
+void malformed_control_restore() {
+    auto config = setup();
+    config.income.reset();
+    config.production.reset();
+    config.fiscal.reset();
+    add_landed_control(config);
+    auto probe = take(gc::GalacticSession::create(config));
+    // Construction fills the initially empty state table.
+    const std::optional<gc::PoliticalControlSetup> control = *probe.snapshot()->control();
+    expect(restore_message_after(config, control, [](auto&) {}).empty(), "unchanged control restores");
+    expect(restore_message_after(config, control, [](auto& t) { t->relations[1].allied = true; }).empty(),
+        "a changed stance between different players restores");
+    const auto control_case = [&](const char* phrase, const char* label, auto mutate) {
+        expect_refusal(restore_message_after(config, control, mutate), phrase, label);
+    };
+    control_case("service tables differ", "missing control is refused", [](auto& t) { t.reset(); });
+    control_case("control roster differs", "short control state is refused", [](auto& t) { t->state.resize(1); });
+    control_case("control roster differs", "empty live control state is refused", [](auto& t) { t->state.clear(); });
+    control_case("control roster differs", "extra control state is refused", [](auto& t) { t->state.emplace_back(); });
+    control_case("control roster differs", "reordered control state is refused", [](auto& t) { std::swap(t->state[0], t->state[1]); });
+    control_case("control roster differs", "short control planets are refused", [](auto& t) { t->planets.pop_back(); });
+    control_case("control roster differs", "unknown control planet is refused", [](auto& t) { t->planets.back().planet = 99; });
+    control_case("control roster differs", "short control players are refused", [](auto& t) { t->players.pop_back(); });
+    control_case("control roster differs", "unknown control player is refused", [](auto& t) { t->players.back().player = 99; });
+    control_case("control routes differ", "missing control routes are refused", [](auto& t) { t->routes.clear(); });
+    control_case("control relations differ", "short relation table is refused", [](auto& t) { t->relations.pop_back(); });
+    control_case("control relations differ", "unknown relation player is refused", [](auto& t) { t->relations.back().other = 99; });
+    control_case("control relations differ", "self hostility is refused", [](auto& t) { t->relations[0].allied = false; });
+    control_case("unknown control player", "unknown current owner is refused", [](auto& t) { t->state[0].current_player = 99; });
+    control_case("unknown control player", "unknown landed owner is refused", [](auto& t) { t->planets[0].landed[0].owner = 99; });
+}
+// Restore refuses service tables that the lookups cannot read: each case writes one violation into an
 // otherwise valid checkpoint and expects its own cause, so a refusal for another reason cannot satisfy it.
 void malformed_service_restore() {
     const auto config = setup();
@@ -1764,6 +1869,18 @@ void malformed_service_restore() {
     const std::optional<gc::IncomeState> income = *probe.snapshot()->income();
     const std::optional<gc::ProductionSetup> production = probe.snapshot()->production();
     constexpr auto never = std::numeric_limits<std::uint64_t>::max();
+    const auto& economy = config.player_economy;
+    expect(restore_message_after(config, economy, [](auto&) {}).empty(), "unchanged player economy restores");
+    const auto economy_case = [&](const char* phrase, const char* label, auto mutate) {
+        expect_refusal(restore_message_after(config, economy, mutate), phrase, label);
+    };
+    economy_case("service tables differ", "missing economy is refused", [](auto& t) { t.reset(); });
+    economy_case("economy roster differs", "short ledger is refused", [](auto& t) { t->players.pop_back(); });
+    economy_case("economy roster differs", "empty ledger is refused", [](auto& t) { t->players.clear(); });
+    economy_case("economy roster differs", "extra credit row is refused", [](auto& t) { t->players.emplace_back(); });
+    economy_case("economy roster differs", "unknown account holder is refused", [](auto& t) { t->players.back().player = 99; });
+    economy_case("economy roster differs", "reordered accounts are refused", [](auto& t) { std::swap(t->players[0], t->players[1]); });
+    economy_case("negative fiscal credit cap", "negative fiscal cap is refused", [](auto& t) { t->players.back().credit_cap = f(-1); });
     expect(restore_message_after(config, income, [](auto&) {}).empty(), "unchanged income table restores");
     expect(restore_message_after(config, production, [](auto&) {}).empty(), "unchanged production table restores");
     const auto income_case = [&](const char* phrase, const char* label, auto mutate) {
@@ -1881,10 +1998,114 @@ void foreign_planet_publication() {
             "the viewer's corruption share is published with or without that knowledge");
     }
 }
+// WGEP-176/177/179: the planets whose income a human player is shown are calculated from the start of the campaign, so
+// base income and trade stand after the start placements and before every source that comes later.
+void shown_income_registers_before_later_sources() {
+    using Kind = IncomeLine::Kind;
+    using Order = std::vector<std::pair<Kind, eawr::sim::EntityId>>;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto config = setup();
+        config.rules.fiscal_cycle_frames = 60;
+        gc::EconomicType gambling; gambling.type = 900; gambling.gambling = gc::GamblingIncomeAbility{f(1), {}, f(1), 9};
+        gc::EconomicType visitor; visitor.type = 1000; visitor.mining = gc::PlanetIncomeAbility{f(1), {}, f(1)};
+        gc::EconomicType tax; tax.type = 2000; tax.mining = gc::PlanetIncomeAbility{{}, f(-4), f(1)};
+        config.income->types = {gambling, visitor, tax};
+        config.production->planets[0].objects = {{60000, 2000, 1, {},
+            gc::ProductionDomain::ground, gc::ProductionKind::structure}};
+        config.fleets[0].orbit = 3;
+        const auto hero = config.fleets[0].members[0].id;
+        // Planets 1 and 3 of player 1 share a paying trade route.
+        config.routes.back().from = 3; config.routes.back().to = 1;
+        config.fiscal->contributions.emplace(); auto& rules = *config.fiscal->contributions;
+        rules.political_curve = {{}, {f(5), f(1)}};
+        rules.factions = {{1, gc::IncomeAlignment::neutral}, {2, gc::IncomeAlignment::neutral}};
+        for (const auto& planet : config.planets) rules.planets.push_back({planet.id, gc::IncomeAlignment::neutral, {}});
+        for (const auto& route : config.routes) rules.routes.push_back({route.id, {}});
+        rules.routes.back().factor = d("0.5");
+        config.observer.emplace(); auto& observer = *config.observer;
+        observer.human_observers = {1}; observer.solo_reference_human = 1;
+        for (const auto& player : config.players) observer.players.push_back({player.player_id, false, false, {}});
+        for (const auto& planet : config.planets) {
+            gc::ObserverPlanet row; row.planet = planet.id;
+            row.allegiance = row.target_owner = row.current_owner = row.current_controller = planet.owner;
+            observer.planets.push_back(row);
+        }
+        observer.types.push_back({1000});
+        for (const auto& player : config.players) for (const auto& planet : config.planets) {
+            gc::ObserverRecord record; record.player = player.player_id; record.planet = planet.id; record.discovered = true;
+            if (planet.owner == player.player_id) record.mask = gc::owner_intelligence;
+            else if (player.player_id == 1 && planet.id == 4) record.mask = gc::bit(gc::Intelligence::income); // a spied planet
+            observer.records.push_back(record);
+        }
+        auto game = take(gc::GalacticSession::create(config));
+        const auto order = [](const gc::GalacticSession& session, gc::PlanetId planet) {
+            Order out;
+            for (const auto& row : session.snapshot()->income()->modifier_order)
+                if (row.planet == planet) out.emplace_back(static_cast<Kind>(row.kind), row.source);
+            return out;
+        };
+        Order expected{{Kind::source, 60000}, {Kind::base, 0}, {Kind::trade, 0}};
+        expect(order(game, 1) == expected, "a new campaign has the start structure, then base income and trade");
+        expect(order(game, 4) == Order{{Kind::base, 0}}, "a foreign planet whose income the player knows is calculated too");
+        Order foreign{{Kind::source, config.fleets[1].members[0].id}}; // player 2's own hero stands there from the start
+        expect(order(game, 2) == foreign, "a foreign planet with unknown income has only its source before its owner's payment");
+
+        std::vector<std::string> hashes;
+        take(game.submit(orbit(0, {1}, 1, config.fleets[0].id, 1)));
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expected.emplace_back(Kind::source, hero);
+        expect(order(game, 1) == expected, "a hero who arrives before the first payment stands after base income and trade");
+
+        auto restored = take(gc::GalacticSession::create(config));
+        take(restored.load_checkpoint_state(take(game.save_checkpoint_state())));
+        expect(order(restored, 1) == expected, "a save keeps the order");
+        const auto step = [&] {
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(take(restored.step(pool)).state_hash.get() == hashes.back(), "the loaded campaign continues equally");
+        };
+        for (int tick = 0; tick < 10; ++tick) step();
+        expect(game.clock().fiscal_cycle == 1, "no payment happened yet");
+        expected.emplace_back(Kind::gambling, eawr::sim::EntityId{1});
+        expect(order(game, 1) == expected, "the planet's first winnings come last");
+        std::vector<Kind> shown;
+        for (const auto& line : *game.snapshot()->economy_forecast()->planets[0].breakdown) shown.push_back(line.kind);
+        const std::vector<Kind> listed{Kind::source, Kind::base, Kind::trade, Kind::source, Kind::gambling};
+        std::erase_if(shown, [&](Kind kind) { return std::find(listed.begin(), listed.end(), kind) == listed.end(); });
+        expect(shown == listed, "the published rows stand in that order");
+
+        const auto change_owner = [&](std::uint64_t sequence, gc::PlayerId player) {
+            for (auto* session : {&game, &restored})
+                take(session->submit(owner(session->completed_tick(), {1}, sequence, 3, player)));
+            step();
+        };
+        change_owner(2, 2);
+        std::erase(expected, std::pair{Kind::trade, eawr::sim::EntityId{}});
+        expect(order(game, 1) == expected, "a lost trade partner removes the trade entry without waiting for a payment");
+        change_owner(3, 1);
+        expected.emplace_back(Kind::trade, eawr::sim::EntityId{});
+        expect(order(game, 1) == expected, "trade that comes back is a new entry at the end");
+        expect(order(game, 2) == foreign, "the foreign planet is still not calculated");
+        while (game.clock().fiscal_cycle == 1 && game.completed_tick() < 70) step();
+        foreign.emplace_back(Kind::base, eawr::sim::EntityId{});
+        expect(order(game, 1) == expected && order(game, 2) == foreign,
+            "the payment keeps the entries and calculates every earning planet");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "the income order is equal on 1/2/4/8 workers");
+    }
+}
+// LSA-49: the galactic AI and auto-resolve read a terrain effectiveness cell through this one function.
+void terrain_effectiveness_cells() {
+    for (const auto& [text, expected] : {std::pair{"1.25", d("1.25")}, std::pair{" 0.5 junk", d("0.5")}, std::pair{"text", d("0")},
+            std::pair{"-1", d("0")}, std::pair{"0", d("0")}, std::pair{"", d("0")}})
+        expect(eawr::campaign::terrain_effectiveness(text) == expected, std::string("LSA-49: terrain cell '") + text + "'");
+}
 } // namespace
 int case_galactic_income_tests() {
-    try { income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); math_rules(); shared_target_context_matches_plain_calls(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); planet_income_ruins_lifecycle(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
-        gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); foreign_unit_income(); foreign_planet_publication(); }
+    try { terrain_effectiveness_cells(); income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); malformed_control_restore(); math_rules(); shared_target_context_matches_plain_calls(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); planet_income_ruins_lifecycle(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
+        gathered_reduction_categories(); reduction_validation(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); foreign_unit_income(); foreign_planet_publication();
+        shown_income_registers_before_later_sources(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;
 }

@@ -9,10 +9,15 @@
 #include "upload_identity_pool.hpp"
 
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <future>
 #include <iostream>
 #include <map>
 #include <new>
+#include <optional>
+#include <string>
+#include <utility>
 
 int main() {
     using namespace eawr;
@@ -307,6 +312,146 @@ int main() {
                 "reading a recipe whose digest is pending settles it first");
             check(async_memo.identity(shared_model) == serial.identity(), "the synchronous memo path agrees with the worker's digest");
         }
+    }
+
+    // Every way a model file can change after its upload is noticed when it is read again, whether the digest was taken on the
+    // calling thread or by a pool worker. The submeshes' own material is the one part an upload never takes from the file.
+    {
+        const auto make_original = [] {
+            assets::Model model;
+            model.source.logical_path = "data/art/models/changes.alo";
+            std::uint32_t next = 1;
+            const auto number = [&next] { return static_cast<float>(next++) * 0.25F; };
+            model.bones.resize(3);
+            for (std::size_t i = 0; i < model.bones.size(); ++i) {
+                model.bones[i].name = "bone_" + std::to_string(i);
+                model.bones[i].parent = static_cast<std::int32_t>(i) - 1;
+                for (float& value : model.bones[i].relative_transform) value = number();
+            }
+            model.meshes.resize(2);
+            for (std::size_t m = 0; m < model.meshes.size(); ++m) {
+                auto& mesh = model.meshes[m];
+                mesh.name = "mesh_" + std::to_string(m);
+                mesh.visible = m == 0;
+                mesh.bone = static_cast<std::int32_t>(m);
+                mesh.bounds_max = {number(), number(), number()};
+                mesh.submeshes.resize(2);
+                for (auto& submesh : mesh.submeshes) {
+                    submesh.shader = "MeshGloss.fx";
+                    submesh.parameters.push_back({"Shininess", assets::ParameterKind::scalar, 16.0F});
+                    submesh.skin_bones = {0, 1, 2};
+                    submesh.vertices.resize(4);
+                    for (auto& vertex : submesh.vertices) {
+                        vertex.position = {number(), number(), number()};
+                        vertex.normal = {number(), number(), number()};
+                        for (auto& uv : vertex.texcoord) uv = {number(), number()};
+                        vertex.tangent = {number(), number(), number()};
+                        vertex.binormal = {number(), number(), number()};
+                        vertex.color = {number(), number(), number(), number()};
+                        vertex.bone_indices = {0, 1, 2, 0};
+                        vertex.bone_weights = {number(), number(), number(), number()};
+                    }
+                    submesh.indices = {0, 1, 2, 2, 1, 3};
+                }
+            }
+            return model;
+        };
+        struct Change final {
+            const char* name;
+            void (*apply)(assets::Model&);
+        };
+        const Change changes[] = {
+            {"a vertex position", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[0].position.x += 1.0F; }},
+            {"the last bit of a vertex position", [](assets::Model& m) {
+                 float& z = m.meshes[0].submeshes[1].vertices[3].position.z;
+                 z = std::nextafter(z, 1000.0F); }},
+            {"the sign of a zero", [](assets::Model& m) { m.meshes[0].bounds_min.y = -0.0F; }},
+            {"a normal", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[1].normal.y += 1.0F; }},
+            {"the first texture coordinate", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[1].texcoord[0].x += 1.0F; }},
+            {"the last texture coordinate", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[1].texcoord[3].y += 1.0F; }},
+            {"a tangent", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[2].tangent.z += 1.0F; }},
+            {"a binormal", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[2].binormal.x += 1.0F; }},
+            {"a vertex colour", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[2].color.w += 1.0F; }},
+            {"a vertex's bone index", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[3].bone_indices[3] = 2; }},
+            {"a vertex's bone weight", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices[3].bone_weights[3] += 1.0F; }},
+            {"geometry of a hidden mesh", [](assets::Model& m) { m.meshes[1].submeshes[1].vertices[3].position.y += 1.0F; }},
+            {"two swapped vertices", [](assets::Model& m) {
+                 std::swap(m.meshes[0].submeshes[0].vertices[0], m.meshes[0].submeshes[0].vertices[1]); }},
+            {"a dropped vertex", [](assets::Model& m) { m.meshes[0].submeshes[0].vertices.pop_back(); }},
+            {"a vertex moved to the next submesh", [](assets::Model& m) {
+                 auto& a = m.meshes[0].submeshes[0].vertices;
+                 auto& b = m.meshes[0].submeshes[1].vertices;
+                 b.insert(b.begin(), a.back());
+                 a.pop_back(); }},
+            {"an index", [](assets::Model& m) { m.meshes[0].submeshes[0].indices.back() = 0; }},
+            {"two swapped indices", [](assets::Model& m) {
+                 std::swap(m.meshes[0].submeshes[1].indices[0], m.meshes[0].submeshes[1].indices[1]); }},
+            {"a dropped triangle", [](assets::Model& m) { m.meshes[0].submeshes[0].indices.resize(3); }},
+            {"the skin", [](assets::Model& m) { m.meshes[0].submeshes[0].skin_bones[1] = 2; }},
+            {"a dropped skin bone", [](assets::Model& m) { m.meshes[0].submeshes[0].skin_bones.pop_back(); }},
+            {"a bone's name", [](assets::Model& m) { m.bones[2].name = "bone_9"; }},
+            {"a bone's parent", [](assets::Model& m) { m.bones[2].parent = 0; }},
+            {"a bone's visibility", [](assets::Model& m) { m.bones[1].visible = false; }},
+            {"a bone's billboard mode", [](assets::Model& m) { m.bones[1].billboard = 1; }},
+            {"a bone's transform", [](assets::Model& m) { m.bones[2].relative_transform[11] += 1.0F; }},
+            {"another bone", [](assets::Model& m) { m.bones.emplace_back(); }},
+            {"a mesh's visibility", [](assets::Model& m) { m.meshes[1].visible = true; }},
+            {"a mesh's bone", [](assets::Model& m) { m.meshes[1].bone = 2; }},
+            {"a mesh's lower bound", [](assets::Model& m) { m.meshes[1].bounds_min.x -= 1.0F; }},
+            {"a mesh's upper bound", [](assets::Model& m) { m.meshes[1].bounds_max.z += 1.0F; }},
+            {"two swapped meshes", [](assets::Model& m) { std::swap(m.meshes[0], m.meshes[1]); }},
+            {"another submesh", [](assets::Model& m) { m.meshes[1].submeshes.emplace_back(); }},
+            {"a different model of the same size", [](assets::Model& m) {
+                 for (auto& mesh : m.meshes)
+                     for (auto& submesh : mesh.submeshes)
+                         for (auto& vertex : submesh.vertices) vertex.position.x = -vertex.position.x; }},
+        };
+        const assets::Model original = make_original();
+        check(!std::signbit(original.meshes[0].bounds_min.y), "the zero whose sign changes starts positive");
+        UploadIdentityPool pool(2);
+        for (const bool deferred : {false, true}) {
+            auto disk = std::make_shared<assets::Model>(original);
+            const ModelLoader loader = [disk](const assets::Source&) { return std::optional<assets::Model>(*disk); };
+            ModelRecipeStats stats;
+            ModelDigestMemo memo;
+            ModelRecipe recipe{ModelUpload{std::make_shared<const assets::Model>(original), ModelSurface{0, 0, false}}, loader, true};
+            const bool admitted = deferred
+                ? recipe.uploaded_deferred(stats, [&](const std::shared_ptr<const assets::Model>& model) {
+                      return memo.identity_async(model, pool); })
+                : recipe.uploaded(stats);
+            static_cast<void>(recipe.settle(true));
+            check(admitted && recipe.released(), "the uploaded model is released");
+            const auto readable = [&] {
+                ModelRecipe::Batch batch;
+                return recipe.read(batch).has_value();
+            };
+            check(readable(), "an unchanged model file is read again");
+            for (const Change& change : changes) {
+                change.apply(*disk);
+                check(!readable(), change.name);
+                *disk = original;
+                check(readable(), "the model as it was is accepted again");
+            }
+            disk->meshes[0].submeshes[0].shader = "MeshBumpColorize.fx";
+            disk->meshes[0].submeshes[0].parameters[0].value = 32.0F;
+            ModelRecipe::Batch batch;
+            const auto other_material = recipe.read(batch);
+            check(other_material && upload_identity_bytes(other_material->view(), assets::Texture{}, MaterialDescription{})
+                    == upload_identity_bytes(ModelView(original, ModelSurface{0, 0, false}), assets::Texture{}, MaterialDescription{}),
+                "a changed material inside the file does not reach the upload, so the model is still accepted");
+        }
+        // The material an upload does use is part of the upload's own identity.
+        MaterialDescription plain;
+        plain.program = "MeshGloss.fx";
+        MaterialDescription other = plain;
+        other.program = "MeshBumpColorize.fx";
+        MaterialDescription bound = plain;
+        bound.bindings.push_back({"Shininess", 16.0F});
+        MaterialDescription rebound = plain;
+        rebound.bindings.push_back({"Shininess", 32.0F});
+        const auto with = [&](const MaterialDescription& description) { return upload_identity(original, assets::Texture{}, description); };
+        check(with(plain) != with(other) && with(plain) != with(bound) && with(bound) != with(rebound),
+            "a changed upload material changes the upload identity");
     }
     return checks.finish();
 }

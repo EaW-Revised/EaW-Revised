@@ -68,6 +68,132 @@ void blend_descriptor_tests() {
     }
 }
 
+// --- Layer order and hard edges (docs/behaviour/land-ground-layers.md) ---
+eawr::presentation::terrain::BlendMap layered(const std::uint32_t width, const std::uint32_t height,
+                                              const std::vector<std::uint8_t>& slots, const std::vector<bool>& marked,
+                                              const int hole_slot = -1) {
+    auto map = synthetic_map(width, height, marked.size(), false);
+    for (std::size_t index = 0; index < slots.size(); ++index) map.terrain->samples[index].material_slot = slots[index];
+    for (std::size_t slot = 0; slot < marked.size(); ++slot) {
+        map.terrain->materials[slot].fields = {{0x12, 0, {std::byte{static_cast<std::uint8_t>(marked[slot] ? 1 : 0)}}}};
+    }
+    if (hole_slot >= 0) map.terrain->materials[static_cast<std::size_t>(hole_slot)].fields = {{0x23, 0, {std::byte{1}}}};
+    auto result = eawr::presentation::terrain::blend_map(map);
+    expect(static_cast<bool>(result), "a layered synthetic map blends");
+    return result ? std::move(result.value()) : eawr::presentation::terrain::BlendMap{};
+}
+
+bool shows(const eawr::presentation::terrain::CellLayers& cell, const std::vector<std::pair<int, int>>& expected) {
+    if (cell.count != expected.size()) return false;
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        if (cell.layer[index] != expected[index].first || cell.corners[index] != expected[index].second) return false;
+    }
+    return true;
+}
+
+// GRL-10 of docs/behaviour/land-ground-relief.md.
+void corner_normal_tests() {
+    using namespace eawr::presentation::terrain;
+    auto map = synthetic_map(3, 3);
+    for (auto& sample : map.terrain->samples) sample.height_sample = 0;
+    const auto rise = [&map](const std::size_t index) {
+        for (auto& sample : map.terrain->samples) sample.height_sample = 0;
+        map.terrain->samples[index].height_sample = 1000;
+        const auto normal = corner_normals(map)[4];
+        return std::pair{-normal.x / normal.z, -normal.y / normal.z};
+    };
+    const float step = 1000.0F * map.terrain->height_scale / map.terrain->cell_spacing;
+    const auto flat = corner_normals(map);
+    expect(flat.size() == 9 && near_value(flat[4].z, 1.0F) && near_value(flat[4].x, 0.0F), "GRL-10: flat ground looks up");
+    const auto straight = rise(5), corner = rise(8), before = rise(1);
+    expect(near_value(straight.first, step / 4.0F) && near_value(straight.second, 0.0F),
+           "GRL-10: a straight neighbour counts for a quarter of the rise");
+    expect(near_value(corner.first, step / 8.0F) && near_value(corner.second, step / 8.0F),
+           "GRL-10: a neighbour across the corner counts half as much, along both sides");
+    expect(near_value(before.first, 0.0F) && near_value(before.second, -step / 4.0F), "GRL-10: the slope keeps its side");
+    map.terrain.reset();
+    expect(corner_normals(map).empty(), "no terrain, no normals");
+}
+
+void layer_order_tests() {
+    using namespace eawr::presentation::terrain;
+    // One cell with three slots: 0 at two corners, 1 and 2 at one each.
+    const auto three = layered(2, 2, {0, 1, 2, 0}, {false, false, false});
+    expect(shows(cell_layers(three, 0, 0), {{0, 0x0F}, {1, 0x02}, {2, 0x04}}),
+           "GND-03: the lowest layer covers its cell, the others start at their corners");
+    const auto weights = blend_weights(three, 10.0F, 10.0F);
+    expect(weights.size() == 3 && near_value(weights[0].weight, 0.5625F) && near_value(weights[1].weight, 0.1875F)
+               && near_value(weights[2].weight, 0.25F),
+           "GND-02: each layer lies over the ones below it, not in an even mix");
+
+    // Slot 0 on the left, 1 on the right; the cell between them.
+    const std::vector<std::uint8_t> halves{0, 0, 1, 1, 0, 0, 1, 1};
+    const auto soft = layered(4, 2, halves, {false, false});
+    const auto hard = layered(4, 2, halves, {false, true});
+    const auto lower = layered(4, 2, halves, {true, false});
+    expect(shows(cell_layers(soft, 1, 0), {{0, 0x0F}, {1, 0x0A}}), "two ordinary textures fade over one cell");
+    expect(shows(cell_layers(hard, 1, 0), {{1, 0x0F}}), "GND-04: a marked texture fills the cell and hides the lower one");
+    expect(shows(cell_layers(hard, 0, 0), {{0, 0x0F}}) && shows(cell_layers(hard, 2, 0), {{1, 0x0F}}),
+           "GND-04: the marked texture ends on the cell line");
+    expect(shows(cell_layers(lower, 1, 0), {{0, 0x0F}, {1, 0x0A}}), "GND-04: a higher ordinary texture still fades over a marked one");
+    const auto at_line = blend_weights(hard, 19.9F, 5.0F);
+    const auto past_line = blend_weights(hard, 20.1F, 5.0F);
+    expect(at_line.size() == 1 && at_line[0].layer == 0 && past_line.size() == 1 && past_line[0].layer == 1,
+           "the reference weights jump at the cell line");
+}
+
+void shared_corner_tests() {
+    using namespace eawr::presentation::terrain;
+    // Slot 1 is the lowest one of the right cell, so it also counts at the corner that names slot 2 in the left cell.
+    const std::vector<std::uint8_t> row{0, 2, 1, 1, 1, 1};
+    const auto joined = layered(3, 2, row, {false, false, false});
+    expect(shows(cell_layers(joined, 1, 0), {{1, 0x0F}, {2, 0x01}}) && shows(cell_layers(joined, 0, 0), {{0, 0x0F}, {1, 0x0E}, {2, 0x02}}),
+           "GND-05: a corner raised by one cell counts in its neighbour");
+    // The same six samples with the shared corner on the line between two patches.
+    constexpr std::uint32_t width = patch_cells + 2;
+    std::vector<std::uint8_t> wide(static_cast<std::size_t>(width) * 2, 0);
+    for (std::uint32_t line = 0; line < 2; ++line) {
+        for (std::uint32_t column = 0; column < 3; ++column) {
+            wide[static_cast<std::size_t>(line) * width + patch_cells - 1 + column] = row[line * 3 + column];
+        }
+    }
+    const auto apart = layered(width, 2, wide, {false, false, false});
+    expect(shows(cell_layers(apart, patch_cells - 1, 0), {{0, 0x0F}, {1, 0x0C}, {2, 0x02}}),
+           "GND-01: a cell of another patch does not raise the corner");
+}
+
+void hole_corner_tests() {
+    using namespace eawr::presentation::terrain;
+    // Slot 2 is a hole at one corner; slot 1 is paving (marked) or natural ground beside it, slot 0 natural ground.
+    const std::vector<std::uint8_t> corner{0, 1, 2, 0};
+    const auto natural = layered(2, 2, corner, {false, false, false}, 2);
+    const auto paving = layered(2, 2, corner, {false, true, false}, 2);
+    expect(natural.layers.size() == 2 && natural.sample_layers[2] == BlendMap::hole_layer, "a hole is not in the list of layers");
+    expect(shows(cell_layers(natural, 0, 0), {{0, 0x0F}, {1, 0x02}}),
+           "GND-06: natural ground at a hole keeps its own weights and the lowest layer covers the hole's corner");
+    expect(shows(cell_layers(paving, 0, 0), {{1, 0x0F}}), "GND-04/06: paving at a hole fills the cell");
+    // Only one texture and the hole; the hole has the lower number (LWD-27, not followed) or the higher one.
+    for (const int hole : {0, 1}) {
+        for (const bool marked : {false, true}) {
+            const auto low = static_cast<std::uint8_t>(hole), ground = static_cast<std::uint8_t>(1 - hole);
+            const auto edge = layered(3, 2, {ground, ground, low, ground, low, low}, {marked, marked}, hole);
+            expect(shows(cell_layers(edge, 0, 0), {{0, 0x0F}}) && shows(cell_layers(edge, 1, 0), {{0, 0x0F}}),
+                   "LWD-24: the ground stays solid up to the line of the cell at a hole");
+            const auto weights = blend_weights(edge, 30.0F, 10.0F);
+            expect(weights.size() == 1 && weights[0].layer == 0 && near_value(weights[0].weight, 1.0F),
+                   "LWD-24: a hole takes no share of the colour");
+        }
+    }
+    // Slot 0 on the far left, slot 1 at the hole: the first cell without ground takes slot 1, not the map's lowest layer.
+    const auto beside = layered(5, 2, {0, 1, 2, 2, 2, 0, 1, 2, 2, 2}, {false, false, false}, 2);
+    expect(cell_layers(beside, 2, 0).count == 0 && shows(table_layers(beside, 2, 0), {{1, 0x0F}}),
+           "a cell that is left out has the texture of its drawn neighbour for the pixels on their line");
+    expect(shows(table_layers(beside, 1, 0), {{1, 0x0F}}) && table_layers(beside, 3, 0).count == 0,
+           "a drawn cell keeps its own layers, and one without a drawn neighbour has none");
+    const auto empty = layered(3, 2, {0, 1, 1, 0, 1, 1}, {false, false}, 1);
+    expect(cell_layers(empty, 1, 0).count == 0 && blend_weights(empty, 30.0F, 10.0F).empty(), "a cell with four holes has no layer");
+}
+
 // --- Layer projection: the retail TexU/TexV on every fragment --------
 void retail_projection_tests() {
     using namespace eawr::presentation::terrain;
@@ -205,6 +331,229 @@ void track_classification_tests(eawr::assets::Map& wet, const eawr::assets::RawC
     }
 }
 
+// --- Terrain track strips (TT-01..TT-05, docs/behaviour/foc-river-group-selection.md) ---
+void track_strip_tests() {
+    using namespace eawr::presentation::terrain;
+    // Ground rising 1 per unit along +X: cells of 20, height = x.
+    auto map = synthetic_map(12, 6);
+    map.terrain->height_scale = 1.0F;
+    map.terrain->cell_spacing = 20.0F;
+    for (std::uint32_t row = 0; row < 6; ++row) {
+        for (std::uint32_t column = 0; column < 12; ++column) {
+            map.terrain->samples[row * 12 + column].height_sample = static_cast<std::int16_t>(column * 20U);
+        }
+    }
+    map.water_records.push_back({"1/257/0", 0, {{0x15, 0, f32(12.5F)},
+        {0x16, 0, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}}}}});
+
+    River river;
+    // Control point heights far above the ground: the strip must not follow them.
+    river.points = {{40.0F, 50.0F, 300.0F}, {100.0F, 50.0F, 300.0F}, {160.0F, 50.0F, 300.0F}};
+    river.widths = {10.0F, 20.0F, 30.0F};
+    river.strip = {0.0F, 1.0F, 0.0F};
+    river.section = 30;
+    river.type = 2;
+    river.opacity = 0.5F;
+    river.tile_length = 84.0F;
+    river.custom_height = 2.0F;
+    const auto model = river_model(river, map);
+    expect(model.meshes.size() == 1, "a three-point track builds one strip");
+    if (model.meshes.empty()) return;
+    const auto& vertices = model.meshes[0].submeshes[0].vertices;
+    // Two spans of 60 units at most 30 apart: five cross-sections of three lines.
+    expect(vertices.size() == 15 && model.meshes[0].submeshes[0].indices.size() == 48,
+           "TT-02: a cross-section every authored length, one line per authored strip opacity");
+    if (vertices.size() != 15) return;
+    const auto& right = vertices[6];
+    const auto& middle = vertices[7];
+    const auto& left = vertices[8];
+    expect(near_value(middle.position.x, 100.0F) && near_value(middle.position.y, 50.0F)
+               && near_value(right.position.y, 40.0F) && near_value(left.position.y, 60.0F),
+           "TT-02: the strip runs from the right bank to the left at the authored width");
+    expect(near_value(middle.position.z, 102.0F) && near_value(right.position.z, 102.0F) && near_value(left.position.z, 102.0F),
+           "TT-03: a river is level across at the ground under its centre plus its own height");
+    expect(near_value(middle.normal.x, -std::sqrt(0.5F)) && near_value(middle.normal.z, std::sqrt(0.5F)),
+           "TT-03: the strip takes the ground's normal, so the map's lights shade it like the ground");
+    expect(near_value(middle.texcoord[0].x, 60.0F / 84.0F) && near_value(middle.texcoord[0].y, 0.5F)
+               && near_value(right.texcoord[0].y, 0.0F) && near_value(left.texcoord[0].y, 1.0F),
+           "TT-04: the texture runs along the track, one repeat per tile length");
+    expect(near_value(middle.color.w, 0.5F) && near_value(right.color.w, 0.0F) && near_value(left.color.w, 0.0F)
+               && near_value(vertices[4].color.w, 0.5F),
+           "TT-05: opacity fades from the middle line to both banks");
+    expect(near_value(vertices[1].color.w, 0.0F) && near_value(vertices[13].color.w, 0.0F),
+           "TT-05: both ends fade out by their authored shares");
+
+    // The strip in the ground: a wall one cell beside the centre line stands 40 above it.
+    auto walled = map;
+    for (std::uint32_t column = 0; column < 12; ++column) {
+        walled.terrain->samples[3 * 12 + column].height_sample = static_cast<std::int16_t>(column * 20U + 40U);
+    }
+    const auto covered = cover_ground(model, river.strip.size(), walled);
+    const auto& fine = covered.meshes[0].submeshes[0];
+    // At most 10 apart: the banks are 30.1 long between sections, so four steps each, and two across each half.
+    expect(fine.vertices.size() == 17 * 5 && fine.indices.size() == 16 * 4 * 6, "the covering strip follows half ground cells");
+    if (fine.vertices.size() == 17 * 5) {
+        const auto& centre = fine.vertices[8 * 5 + 2];
+        const auto& bank = fine.vertices[8 * 5 + 4];
+        const auto& between = fine.vertices[8 * 5 + 3];
+        expect(near_value(centre.position.x, 100.0F) && near_value(centre.position.z, 102.0F) && near_value(centre.color.w, 0.5F)
+                   && near_value(between.color.w, 0.25F) && near_value(between.texcoord[0].y, 0.75F),
+               "covering keeps the strip's surface, opacity and texture");
+        // Around the left bank (100, 60): the wall's crest at x = 105 is 105 + 40, 43 above the strip.
+        expect(near_value(bank.color.x, 43.0F / track_cover_scale) && bank.color.x > centre.color.x,
+               "covering records how far the ground stands above the strip");
+    }
+
+    auto road = river;
+    road.type = 1;
+    road.points = {{100.0F, 20.0F, 0.0F}, {100.0F, 50.0F, 0.0F}, {100.0F, 80.0F, 0.0F}};
+    road.widths = {20.0F, 20.0F, 20.0F};
+    road.tile_length = 0.0F;
+    road.end_opacity = 1.0F;
+    const auto road_model = river_model(road, map);
+    expect(!road_model.meshes.empty() && near_value(road_model.meshes[0].submeshes[0].vertices[4].position.z, 110.0F)
+               && near_value(road_model.meshes[0].submeshes[0].vertices.back().texcoord[0].x, 1.0F)
+               && near_value(road_model.meshes[0].submeshes[0].vertices[7].color.w, 0.5F),
+           "TT-03/04/05: a road takes the ground under its right edge, one repeat without a tile length, and its end share");
+
+    auto waves = river;
+    waves.type = 0;
+    const auto wave_model = river_model(waves, map);
+    expect(!wave_model.meshes.empty() && near_value(wave_model.meshes[0].submeshes[0].vertices[7].position.z, 13.5F)
+               && near_value(wave_model.meshes[0].submeshes[0].vertices[7].normal.z, 1.0F),
+           "TT-03: a water track lies one unit above the header's water level");
+
+    river.points.pop_back();
+    river.widths.pop_back();
+    expect(river_model(river, map).meshes.empty(), "TT-02: fewer than three control points draw nothing");
+}
+
+// --- Holes in the ground (LWD-24, docs/behaviour/land-water-draw.md) --
+void hole_tests() {
+    using namespace eawr::presentation::terrain;
+    auto map = synthetic_map(4, 3); // 3 x 2 cells
+    const auto whole = build(map);
+    auto& ground = *map.terrain;
+    ground.materials.resize(3);
+    const eawr::assets::RawField hole{0x23, 0, {std::byte{1}}};
+    ground.materials[2].fields.assign(1, hole);
+    for (auto& sample : ground.samples) sample.material_slot = 1;
+    // Holes at columns 0 and 1: the two cells of column 0 are left out, those of column 1 have two solid corners.
+    for (std::size_t row = 0; row < 3; ++row) ground.samples[row * 4].material_slot = ground.samples[row * 4 + 1].material_slot = 2;
+    const auto built = build(map);
+    expect(whole && built && whole.value().triangle_count == 12 && built.value().triangle_count == 8,
+           "LWD-24: only a cell with four hole corners is left out");
+    if (!whole || !built) return;
+    expect(built.value().chunks.size() == 1 && built.value().chunks[0].surfaces.size() == 1
+               && built.value().chunks[0].surfaces[0].material_slot == 1, "LWD-24: a cell at the edge is drawn by its solid slot");
+    expect(built.value().bounds_min.x == whole.value().bounds_min.x && built.value().bounds_max.y == whole.value().bounds_max.y
+               && built.value().bounds_min.z == whole.value().bounds_min.z && built.value().bounds_max.z == whole.value().bounds_max.z,
+           "LWD-24: the map keeps its size");
+    float left = 1.0e9F;
+    for (const auto& vertex : built.value().chunks[0].surfaces[0].vertices) left = std::min(left, vertex.position.x);
+    expect(near_value(left, ground.cell_spacing), "LWD-24: nothing is drawn left of the edge cells");
+
+    const auto blend = blend_map(map);
+    expect(blend && blend.value().layers.size() == 1 && blend.value().sample_layers[0] == BlendMap::hole_layer
+               && blend.value().sample_layers[2] == 0, "LWD-24: a hole is no layer");
+    if (blend) {
+        const auto edge = blend_weights(blend.value(), ground.cell_spacing * 1.25F, ground.cell_spacing * 0.5F);
+        expect(edge.size() == 1 && edge[0].layer == 0 && near_value(edge[0].weight, 1.0F), "LWD-24: the lowest layer covers the whole edge cell");
+        expect(blend_weights(blend.value(), ground.cell_spacing * 0.5F, ground.cell_spacing * 0.5F).empty(), "LWD-24: no layer inside a hole");
+    }
+
+    WaterPlane plane;
+    plane.family = 1;
+    plane.height = -1000.0F; // far below all ground: only the holes keep the plane
+    const auto water = water_model(plane, map);
+    expect(water.meshes.size() == 1 && water.meshes[0].submeshes[0].indices.size() == 4U * 6U,
+           "LWD-01: the plane is there where a corner is a hole");
+    expect(has_holes(ground) && water_model(plane, map, true).meshes.empty(), "LWD-02: over a hole above the water nothing is seen of it");
+    plane.edge_opacity = 0.5F;
+    expect(water_model(plane, map, true).meshes.size() == 1, "LWD-02: with an edge opacity it is seen");
+
+    ground.materials[2].fields[0].bytes[0] = std::byte{0};
+    const auto off = build(map);
+    expect(off && off.value().triangle_count == 12 && !has_holes(ground), "LWD-24: the field at 0 is solid ground");
+    ground.materials[1].fields.assign(1, hole);
+    ground.materials[2].fields.assign(1, hole);
+    const auto none = build(map);
+    expect(none && none.value().triangle_count == 12, "a map that is all hole keeps its ground");
+}
+
+// --- The open water plane (docs/behaviour/land-water-draw.md) --------
+void water_plane_tests() {
+    using namespace eawr::presentation::terrain;
+    auto map = synthetic_map(4, 3);
+    map.terrain->cell_spacing = 20.0F;
+    map.terrain->height_scale = 1.0F;
+    // One low corner at (0, 0) and one shallow one at (3, 2); all other ground lies on the water's height.
+    for (auto& sample : map.terrain->samples) sample.height_sample = 5;
+    map.terrain->samples[0].height_sample = -15;
+    map.terrain->samples[11].height_sample = 1;
+    WaterPlane plane;
+    plane.family = 1;
+    plane.height = 5.0F;
+    expect(near_value(water_opacity(plane, -3.0F), 0.0F) && near_value(water_opacity(plane, 4.0F), 0.4F)
+               && near_value(water_opacity(plane, 20.0F), 1.0F), "LWD-02: opacity grows with the depth up to the fade depth of 10");
+    plane.edge_opacity = 0.5F;
+    expect(near_value(water_opacity(plane, 0.0F), 0.5F) && near_value(water_opacity(plane, 5.0F), 0.75F), "LWD-02: the edge opacity lifts the shore");
+    plane.edge_opacity = 0.0F;
+    const auto model = water_model(plane, map);
+    expect(model.meshes.size() == 1 && model.meshes[0].submeshes[0].indices.size() == 12
+               && model.meshes[0].submeshes[0].vertices.size() == 8, "LWD-01: only cells with a corner below the water are drawn");
+    float deepest = 0.0F, shallow = 0.0F;
+    bool level = true;
+    for (const auto& vertex : model.meshes[0].submeshes[0].vertices) {
+        level = level && near_value(vertex.position.z, 5.0F);
+        if (near_value(vertex.position.x, 0.0F) && near_value(vertex.position.y, 0.0F)) deepest = vertex.color.w;
+        else if (near_value(vertex.position.x, 60.0F) && near_value(vertex.position.y, 40.0F)) shallow = vertex.color.w;
+        else level = level && near_value(vertex.color.w, 0.0F);
+    }
+    expect(level && near_value(deepest, 1.0F) && near_value(shallow, 0.4F), "LWD-01, LWD-02: level mesh, opacity per ground vertex");
+    plane.height = -20.0F;
+    expect(water_model(plane, map).meshes.empty(), "LWD-01: no plane where no ground lies below it");
+    auto large = synthetic_map(300, 140);
+    for (auto& sample : large.terrain->samples) sample.height_sample = -100;
+    plane.height = 0.0F;
+    std::size_t cells = 0;
+    bool indexed = true;
+    for (const auto& mesh : water_model(plane, large).meshes) {
+        cells += mesh.submeshes[0].indices.size() / 6;
+        for (const auto index : mesh.submeshes[0].indices) indexed = indexed && index < mesh.submeshes[0].vertices.size();
+    }
+    expect(cells == 299U * 139U && indexed, "LWD-01: a large map is split into blocks without a gap");
+
+    const auto rows = scroll_rows({.size = 100.0F, .turn = 1.5707963F, .speed = 0.05F, .direction = 3.1415927F});
+    expect(near_value(rows.u[0], 0.0F) && near_value(rows.u[1], 0.01F) && near_value(rows.v[0], -0.01F) && near_value(rows.v[1], 0.0F)
+               && near_value(rows.per_second[0], -0.05F) && near_value(rows.per_second[1], 0.0F),
+           "LWD-05: a turned record turns both rows, the movement has its own direction");
+
+    eawr::assets::RawChunk values{.id = 178543565};
+    mini(values.payload, 0, f32(108.0F));
+    mini(values.payload, 1, f32(0.25F));
+    mini(values.payload, 2, f32(0.07F));
+    mini(values.payload, 3, f32(1.5F));
+    eawr::assets::RawChunk record{.id = 7, .group = true};
+    record.children.push_back(values);
+    eawr::assets::RawChunk bundle{.id = 257, .group = true};
+    bundle.children.push_back(record);
+    eawr::assets::RawChunk main{.id = 1, .group = true};
+    main.children.push_back(bundle);
+    map.chunks = {main};
+    map.water_records.push_back({"1/257/0", 0, {{0x16, 0, {std::byte{3}, std::byte{0}, std::byte{0}, std::byte{0}}},
+        {0x17, 0, f32(0.4F)}, {0x18, 0, f32(0.3F)}, {0x19, 0, f32(0.2F)}, {0x21, 0, f32(5.0F)}, {0x22, 0, f32(0.1F)}}});
+    map.water_textures = {{0x1f, "third.tga"}};
+    const auto read = water_plane(map);
+    expect(read && near_value(read->mirror_share, 0.4F) && near_value(read->mirror_distortion, 0.3F) && near_value(read->below_distortion, 0.2F)
+               && near_value(read->fade_depth, 5.0F) && near_value(read->edge_opacity, 0.1F) && read->third_texture == "third.tga",
+           "the header fields of the better steps are read");
+    expect(read && near_value(read->scrolls[0].size, 108.0F) && near_value(read->scrolls[0].turn, 0.25F)
+               && near_value(read->scrolls[0].speed, 0.07F) && near_value(read->scrolls[0].direction, 1.5F)
+               && near_value(read->scrolls[1].size, 150.0F) && near_value(read->scrolls[1].speed, 0.05F),
+           "LWD-05: scroll records are read, a missing one keeps the defaults");
+}
+
 // --- Water header and nested river mini streams ----------------------
 void water_tests() {
     using namespace eawr::presentation::terrain;
@@ -226,6 +575,15 @@ void water_tests() {
     mini(parameters.payload, 0x01, {std::byte{5}, std::byte{0}, std::byte{0}, std::byte{0}});
     mini(parameters.payload, 0x03, f32(2.0F));
     mini(parameters.payload, 0x10, {std::byte{2}, std::byte{0}, std::byte{0}, std::byte{0}});
+    mini(parameters.payload, 0x02, {std::byte{28}, std::byte{0}, std::byte{0}, std::byte{0}});
+    mini(parameters.payload, 0x04, f32(-0.3F));
+    mini(parameters.payload, 0x05, f32(0.6F));
+    mini(parameters.payload, 0x0a, f32(1.0F));
+    mini(parameters.payload, 0x0b, f32(0.25F));
+    mini(parameters.payload, 0x0c, f32(7.0F));
+    mini(parameters.payload, 0x0d, f32(84.0F));
+    mini(parameters.payload, 0x0e, {std::byte{1}});
+    mini(parameters.payload, 0x0f, {std::byte{0}});
     eawr::assets::RawChunk points{.id = 258};
     mini(points.payload, 0x07, vec3(0.0F, 0.0F, 1.0F));
     mini(points.payload, 0x07, vec3(10.0F, 0.0F, 1.0F));
@@ -236,7 +594,9 @@ void water_tests() {
     mini(widths.payload, 0x08, f32(4.0F));
     mini(widths.payload, 0x08, f32(6.0F));
     eawr::assets::RawChunk river{.id = 256, .group = true};
-    river.children = {parameters, points, name, widths};
+    eawr::assets::RawChunk strip{.id = 261};
+    for (const float value : {0.0F, 1.0F, 0.0F}) mini(strip.payload, 0x09, f32(value));
+    river.children = {parameters, points, name, widths, strip};
     eawr::assets::RawChunk wave_group{.id = 9, .group = true};
     wave_group.children = {river};
     eawr::assets::RawChunk bundle{.id = 257, .group = true};
@@ -259,20 +619,18 @@ void water_tests() {
                && decoded_rivers.rivers[0].mode == 5 && decoded_rivers.rivers[0].type == 2
                && near_value(decoded_rivers.rivers[0].flow, 2.0F),
            "nested river records decode draw mode, track type, points, widths, texture and flow");
+    const auto& decoded = decoded_rivers.rivers[0];
+    expect(decoded.section == 28 && near_value(decoded.cross_flow, -0.3F) && near_value(decoded.opacity, 0.6F)
+               && near_value(decoded.start_opacity, 1.0F) && near_value(decoded.end_opacity, 0.25F)
+               && near_value(decoded.custom_height, 7.0F) && near_value(decoded.tile_length, 84.0F)
+               && decoded.clamp_along && !decoded.clamp_across && decoded.strip == std::vector<float>{0.0F, 1.0F, 0.0F},
+           "TT-01: section length, cross flow, opacities, own height, tile length, clamps and strip decode");
     expect(visible_rivers(wet).rivers.size() == 1,
            "an active water family admits authored rivers for drawing");
     family_zero_selection_tests(wet, river);
     track_classification_tests(wet, river);
     wet.chunks = {root};
     wet.water_records[0].fields[1].bytes[0] = std::byte{1};
-    const auto level_model = river_model(decoded_rivers.rivers[0], 1, 0.0F);
-    auto falling = decoded_rivers.rivers[0];
-    falling.points[1].z += 10.0F;
-    const auto falling_model = river_model(falling, 1, 0.0F);
-    expect(!level_model.meshes.empty() && !falling_model.meshes.empty()
-               && falling_model.meshes[0].submeshes[0].vertices[0].color.x
-                  > level_model.meshes[0].submeshes[0].vertices[0].color.x,
-           "river vertices carry local drop for generic waterfall sheen");
     wet.chunks[0].children[0].children[0].children[0].children[3].payload.clear();
     const auto bad_rivers = rivers(wet);
     expect(bad_rivers.rivers.empty() && bad_rivers.skipped == 1,
@@ -283,10 +641,17 @@ void water_tests() {
 
 void run_blend_tests() {
     blend_descriptor_tests();
+    corner_normal_tests();
+    layer_order_tests();
+    hole_corner_tests();
+    shared_corner_tests();
     retail_projection_tests();
     rotation_sign_tests();
     authored_tilt_tests();
+    hole_tests();
+    water_plane_tests();
     water_tests();
+    track_strip_tests();
 }
 
 } // namespace eawr_terrain_test

@@ -152,10 +152,11 @@ void RoomService::free_slot(Room& room, std::uint32_t index) {
     if (slot.reserver) reservers_.erase(slot.reserver);
     slot = Slot{};
 }
-void RoomService::close_room(const std::string& id, unsigned reason, bool from_directory) {
+void RoomService::close_room(std::string id, unsigned reason, bool from_directory) {
     const auto found = rooms_.find(id);
     if (found == rooms_.end()) return;
     auto& room = found->second;
+    sink_.room_event(id, RoomEvent::closed, 0, reason);
     const auto frame = closed_frame(reason);
     for (std::uint32_t i = 0; i < room.capacity; ++i) {
         auto& slot = room.slots[i];
@@ -183,7 +184,10 @@ void RoomService::begin_turn(Room& room, std::uint32_t index, Time now) {
 }
 void RoomService::finalize_attach(Room& room, std::uint32_t index, std::optional<GnsTurnCredentials> turn, Time now, Kind kind) {
     auto& slot = room.slots[index];
+    // Only a reattach finds the seat held; every other attach is the first one of its seat.
+    ++(slot.state == State::held ? totals_.reconnects : index == 0 ? totals_.rooms : totals_.joins);
     slot.attaching = false; slot.turn_key.clear();
+    sink_.room_event(room.id, slot.state == State::held ? RoomEvent::seat_reattached : RoomEvent::seat_attached, index, 0);
     slot.state = State::attached; slot.deadline = {}; slot.budget = Budget{}; slot.budget.window = now;
     if (turn && !turn->uri.empty()) issue(slot, turn->username); else turn.reset();
     sink_.send(slot.connection, attached_frame(room, index, turn, now, kind));
@@ -224,6 +228,7 @@ void RoomService::open(std::uint64_t connection, const std::string&, Reader& rea
     slot.connection = connection; slot.reply = Kind::room_opened; slot.budget.window = now;
     bound_[connection] = {id, 0};
     auto& stored = rooms_.emplace(id, std::move(room)).first->second;
+    sink_.room_event(id, RoomEvent::opened, 0, 0);
     begin_turn(stored, 0, now);
 }
 void RoomService::attach(std::uint64_t connection, const std::string& prefix, Reader& reader, Time now, bool reattach) {
@@ -322,6 +327,7 @@ void RoomService::disconnect(std::uint64_t connection, Time now) {
         free_slot(room, index); announce(room); return;
     }
     if (slot.state != State::attached) return;
+    sink_.room_event(id, RoomEvent::seat_lost, index, 0);
     if (room.state == GnsRoomState::open) {
         if (index == 0) { close_room(id, 1528, false); return; } // host loss before Start closes staging
         free_slot(room, index); announce(room); return;
@@ -332,6 +338,7 @@ void RoomService::disconnect(std::uint64_t connection, Time now) {
 void RoomService::leave(Room& room, std::uint32_t index, Time now) {
     auto& slot = room.slots[index];
     const auto connection = slot.connection;
+    sink_.room_event(room.id, RoomEvent::seat_left, index, 0);
     if (room.state == GnsRoomState::open) {
         if (index == 0) { close_room(room.id, 1528, false); return; }
         free_slot(room, index);
@@ -365,6 +372,7 @@ void RoomService::kick_or_release(std::uint64_t connection, Room& room, std::uin
         }
     }
     const auto target_connection = slot.connection;
+    if (slot.state == State::attached || slot.state == State::held) sink_.room_event(room.id, RoomEvent::seat_removed, target, 0);
     if (kick && room.state != GnsRoomState::open) {
         const auto identity = slot.identity;
         free_slot(room, target); room.slots[target].state = State::left; room.slots[target].identity = identity;
@@ -395,7 +403,8 @@ void RoomService::operate(std::uint64_t connection, const Bytes& bytes, Reader& 
         // The source slot and identity are set here, never taken from the sender.
         auto forwarded = message(Kind::room_forwarded); u32(forwarded, index); string(forwarded, slot.identity);
         forwarded.insert(forwarded.end(), blob.begin(), blob.end());
-        if (!sink_.try_send(target.connection, std::move(forwarded))) ++dropped_; // a full receiver queue loses the blob, not the connection
+        if (sink_.try_send(target.connection, std::move(forwarded))) totals_.signal_bytes += blob.size();
+        else ++dropped_; // a full receiver queue loses the blob, not the connection
         return;
     }
     if (kind == Kind::room_leave) {
@@ -420,7 +429,8 @@ void RoomService::operate(std::uint64_t connection, const Bytes& bytes, Reader& 
             : room.revision != revision || joining || expected != attached || (expected & 1U) == 0 || expected == 1U ? room_unavailable : 0;
         auto reply = message(Kind::room_roster_locked); u32(reply, revision); u32(reply, expected); u32(reply, reason);
         if (reason) { sink_.send(connection, std::move(reply)); return; }
-        room.state = GnsRoomState::locked;
+        room.state = GnsRoomState::locked; ++totals_.matches;
+        sink_.room_event(id, RoomEvent::started, 0, 0);
         sink_.directory_state(id, true, false);
         announce(room); // The authoritative locked roster precedes its confirmation on the host stream.
         sink_.send(connection, std::move(reply)); return;
@@ -431,7 +441,8 @@ void RoomService::operate(std::uint64_t connection, const Bytes& bytes, Reader& 
         // Start: pending reservations are dropped, nobody new may attach, and the directory hides the room.
         for (std::uint32_t i = 1; i < room.capacity; ++i)
             if (room.slots[i].state == State::reserved && !room.slots[i].attaching && room.slots[i].reserver != 0) free_slot(room, i);
-        room.state = GnsRoomState::locked;
+        room.state = GnsRoomState::locked; ++totals_.matches;
+        sink_.room_event(id, RoomEvent::started, 0, 0);
         sink_.directory_state(id, true, false);
         sink_.send(connection, ack_frame());
         announce(room); return;
@@ -547,6 +558,7 @@ void RoomService::poll(Time now) {
                 finalize_attach(room, i, {}, now, slot.reply);
             } else if (!occupied && slot.state == State::held && now >= slot.deadline) {
                 revoke_issued(slot);
+                sink_.room_event(id, RoomEvent::seat_expired, i, 0);
                 slot.state = State::left; slot.capability.clear(); changed = true;
             }
         }

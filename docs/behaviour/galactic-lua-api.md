@@ -47,14 +47,14 @@ have narrower, observable runtime coverage:
 
 | API | Runtime behavior | Remaining gap |
 |---|---|---|
-| `Is_Corrupted` | AI game-object planet handles query committed corruption through the native owner (WGA-450..451). | Other script hosts are not established by this AI binding. |
+| `Is_Corrupted` | AI game-object planet handles query committed corruption (WGA-451): plans and the freestore through the native owner, evaluators from the completed galaxy. Any other object is a script error. Unpublished corruption is unavailable, not false. | Other script hosts are not established by this AI binding. |
 | `TaskForce.Is_Raid_Capable` / `TaskForce.Raid` | AI plans query retained fleet capability and issue ordinary goal movement with retained raid intent; native admission executes one hop toward the final target (GAR-01..02). | These are AI TaskForce methods, not general object or story-host bindings. |
 | `WaitForStarbase` | AI plans retain a global block until the planet's current starbase level reaches the requested level, validated in the range 0..5 before truncation (GAR-03). | Other script hosts are not established by this AI binding. |
-| `GlobalValue.Get` / `GlobalValue.Set` | Shared registry across AI and story: scalars, and tables as values-only copies (L-55). | Engine wrappers inside a table. |
+| `GlobalValue.Get` / `GlobalValue.Set` | Shared registry across AI and story: scalars, and tables as values-only copies (L-55). In every host, story scripts included, a script's `Get` answers its own `Set` of the same service before that write commits; other scripts see it after the commit. A write the registry quota refuses at the commit was therefore still visible to its writer until then. | Engine wrappers inside a table; when the original makes a write visible (L-55). |
 | `Budget.Flush_Category` | A per-plan budget wrapper, installed after `Base_Definitions`, stages the owning player's native category flush. WGA-24 zeros available category cash without a credit grant; a registered category with no ledger account is a no-op, while unknown names remain script errors. | Other budget methods remain separate work. |
 | `GiveDesireBonus` | Five typed arguments create a proposal-search block. Each `IsFinished` poll first tries the selected player's exact proposed goal type/target, adds to current raw desire with the ordinary 0..1e18 clamp, then returns true. With no matching proposal it checks the absolute synchronization-frame search deadline. Creation does not apply a bonus; `Result` is nil; repeated explicit polls can apply again. | WGA-497..503. Galactic retained plan callers are hosted; other mode owners remain unavailable. A successful request changes priority, not purchasing authority or a future timed modifier. |
 | `Player.Enable_Advisor_Hints` | The story host accepts a registered player, mode string and boolean, warns that the presentation preference is unavailable, and returns no values. It preserves the story script. | Advisor preference presentation and invalid-mode vocabulary are unimplemented. |
-| `Get_Story_Plot` | In AI plan scripts: returns a plot object for a loaded sub-plot of the campaign's story (name as written, case-sensitive), or a warning and nil. Plot: `Activate`, `Suspend`, `Reset`, `Get_Event(name)` (script error when absent). Event: `Set_Event_Parameter`, `Set_Reward_Parameter` (0-based index, rounded), `Set_Reward_Type`, `Set_Dialog`, `Add_Dialog_Text`, `Clear_Dialog_Text`, `Is_Valid`. Requests are ordered plain-data commands (`foc.story_plot`) committed by the AI engine to the plot engine in command order (WST-56, WST-26); edits are checkpointed in an optional tail of the campaign owner state (absent when nothing was edited). | Story-scheduler scripts (sub-plot Lua) still fault by name. Extra dialog text is stored on the triggered record but not yet shown by the dialog presentation (legacy EAWR-5495).
+| `Get_Story_Plot` | In AI plan scripts: returns a plot object for a loaded sub-plot of the campaign's story (name as written, case-sensitive), or a warning and nil. Plot: `Activate`, `Suspend`, `Reset`, `Get_Event(name)` (script error when absent). Event: `Set_Event_Parameter`, `Set_Reward_Parameter` (0-based index; index and number values are rounded to whole numbers, WST-56), `Set_Reward_Type`, `Set_Dialog`, `Add_Dialog_Text`, `Clear_Dialog_Text`, `Is_Valid`. Requests are ordered plain-data commands (`foc.story_plot`) committed by the AI engine to the plot engine in command order (WST-56, WST-26); edits are checkpointed in an optional tail of the campaign owner state (absent when nothing was edited). | Story-scheduler scripts (sub-plot Lua) still fault by name. Extra dialog text stays with the event and is shown by the story summary where the dialog's chapter says `EXTRA_TEXT` (WST-137).
 
 Retail evidence for the budget flush is WGA-24; story plot semantics are WST-56. Plot `Suspend` ignores extra arguments.
 Read-only debug-build inspection establishes that the desire API takes five
@@ -63,7 +63,7 @@ a per-player presentation toggle and returns no values. Neither the stub nor a
 retired plan proves why a simulation frame is slow: retirement prevents that
 plan's authored execution, while a timing claim requires a phase measurement.
 GC-only infrastructure member extensions retain the protected built-in call
-and existing members, so missing members such as `ThreadValue.Get` can fault by
+and existing members, so a missing member of an infrastructure object can fault by
 name. Existing infrastructure calls/members and tactical namespace protection
 cannot be replaced by these extensions.
 
@@ -150,7 +150,9 @@ Rules for the adapters of the missing names above; the wiki page "Lua Commands" 
   `Is_Corrupted` answers whether the planet is corrupted. `Force_Test_Space_Conflict` works only
   for fleets and planets (a script error otherwise). `Set_Check_Contested_Space(flag)` takes
   exactly one boolean; a galactic story script binds it, and the flag holds from that call in the
-  step's order, so it covers an `Activate_Ability` made between a false and a true (WGCH-160). `Mark_Parent_Mode_Object_For_Death` is a script error on a dead object. The
+  step's order, so it covers an `Activate_Ability` made between a false and a true (WGCH-160). `Mark_Parent_Mode_Object_For_Death` marks
+  the object's counterpart in the mode its battle came from; a galactic object has none, so in a campaign it does nothing and
+  answers nothing, and on a dead object it is a warning (debug build, read 2026-12-24). The
   wiki's remaining GC-only notes (`FindPlanet`, `Get_All_Planets`, `Release_Credits_For_Tactical`, the
   effect of `Invade` outside the campaign) were not read.
 - **GA-07 `Resume_Hyperspace_In()`** takes no argument and releases the held hyperspace-arrival
@@ -177,6 +179,8 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   unknown object nothing. Data (scripts read the owner's faction); the planet case is assumed to be the political owner.
 - **GA-10 `Player.Get_Faction_Name()`** answers the faction identifier in upper case: the stock and mod scripts compare
   it against `"EMPIRE"`, `"REBEL"`, `"PIRATES"` (data; RGC-126 keeps it separate from the display name).
+  The galactic AI's plan, free-store and evaluator scripts read the same, and their `Find_Player(<faction>)` takes the
+  authored name in any case.
   `Player.Is_Neutral()` answers the faction's authored `Is_Neutral` flag (assumed). An unregistered player is a script error.
 - **RGC-126 `Player.Get_Name()`** answers the stored display name for both human and AI players. Default campaign players
   take the localized text named by their faction's `Text_ID`; human network players take their supplied player name.
@@ -194,13 +198,18 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
 - **GA-12 `Type.Get_Combat_Rating()`** answers the type's combat power metric (the same value the galactic
   AI's force estimate reads, WGA-182). A type without the metric is a script error.
 - **GA-13 `EvaluatePerception(name, player[, object])` from a story script** follows GOL-17 (target planet or the
-  object's planet, completed world, no fog, unanswered lookup = script error of the thread). Besides the GOL-17
+  object's planet, completed world, no fog, unanswered lookup = script error of the thread). A wrong argument (not two or
+  three, a name that is no string, a second argument that is no player, a third that is neither an object nor a target) and
+  a name no equation defines are script errors of the original (WGA-422): the call answers nothing, the thread runs on to
+  its yield, then the whole script ends (L-61). A lookup only this host cannot answer still ends just the asking thread, since
+  the original answers it. Besides the GOL-17
   lookups it answers `Variable_Target.Hints.<name>` from the player's authored galactic markup, as the AI does (WGA-428;
   Thrawn's Revenge's plot thread asks `Priority_Target` before it switches the AI players on),
   `Variable_Target.IsSurfaceAccessible` (the planet's production surface access, the value the
   AI reads) and `Variable_Target.BaseIncome` (the campaign's normalized authored planet income, the value the AI
   reads, supplied as a campaign fact). Any further lookup goes to the AI's perception code as GOL-17 says, for example
-  `Variable_Self.StructureCount` (WGA-286/514). The equations load only when a mounted story or library module names
+  `Variable_Self.StructureCount` (WGA-286/514) or `Variable_Target.TimeSinceSpaceConflict` and `TimeSinceConversion`, which
+  Awakening of the Rebellion's missions ask about every planet to see whether the player just fought there. The equations load only when a mounted story or library module names
   `EvaluatePerception` or `Reachable_Target`. Data (the Web Way start asks `Is_Planet_Surface_Accessible`, `Is_Planet_Wealthy`,
   `Is_Planet_Very_Wealthy`).
 - **GA-14 `Type.Get_Max_Range()` and `Type.Get_Min_Range()`** answer the type's authored targeting reach (the values of
@@ -216,6 +225,8 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   batch for an object that world does not hold yet, so an object the script created earlier in the same step is valid at once, as
   in the original, which creates it at the call. Data: the Underworld campaign's `Roaming_Empire_Space_Force` spawns its fleet and
   tests it in the same step. An object the script removed earlier in the same step, or one held by a removed company, is invalid at once, as in the original: `Despawn` marks the object for deletion and its script wrapper drops it at the call (debug build). A mod's planet transfer despawns a company once for all its members with this test (a stale answer spawned the company once per member).
+  A player wrapper answers true while it names a player of the campaign (GOL-15); without it `TestValid` refused every owner and
+  killer, and Thrawn's Revenge's scoring handlers passed an empty faction name on.
 - **GA-16 `Get_Parent_Object()`** answers the object holding a live actor: the transport a passenger rides in, the fleet a ship
   or transport is in; an actor nothing holds (a fleet, a landed unit) answers its planet. A planet, and a dead or unknown
   object, answer nothing. Debug build: the wrapper answers the object's parent, or nothing. Data: mission 7 assembles the
@@ -236,17 +247,24 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   (galactic mode resume). An auto-resolved battle or a retreat at the pre-battle prompt is no mode switch and keeps the
   stances.
 - **GA-19 Type and object questions of mod story scripts.** `Type.Get_Build_Cost()` answers the type's authored credit cost
-  without a producer (RGC-125), and `Type.Is_Hero()` the hero rule of the type it builds (WTA-36: first company unit, else
+  without a producer (RGC-125; also in the campaign AI's scripts), 0 for a type that authors none (WGEP-92), and `Type.Is_Hero()` the hero rule of the type it builds (WTA-36: first company unit, else
   first squadron unit, else the type itself; named hero or special weapon in space). `Has_Property(names)` on a game object
   is true when any named property bit overlaps the current type's properties, and an unknown name is an error (EX-56).
   `Get_Game_Scoring_Type()` on a galactic object, in story and object scripts, answers its original type. This is inferred
   from WGP-117: that row also names team-company and transport dummy-company cases, which were not walked.
   `Script.Debug_Should_Issue_Event_Alert()`, which the base library's event pump asks, answers false (no debugger).
   `Is_Hero` needs the unit data of the type: for a type nothing places it is a named script error, not a guessed answer.
+  `Type.Get_Score_Cost_Credits()` answers the authored `Score_Cost_Credits`, 0 without one (WBF-45), and a placed type that
+  authors no build cost costs 0. `Get_Final_Blow_Player()` on a galactic object answers the player with the final blow, the
+  neutral player without one (debug build, read 2026-12-24). Only the object of a running scoring call has one (WGP-104): the
+  galaxy does not keep it afterwards.
 - **GA-20 `Type.Get_Tech_Level()`** answers the type's `Tech_Level` as a number, in a story script and in an object script
   alike; it checks no parameter, and a type without the tag answers 0 (debug build, read 2026-12-16: the type wrapper
   registers the method and returns the type's tech level). AotR's tech library compares it with the player's
-  `Get_Tech_Level()`.
+  `Get_Tech_Level()`. The original has one type wrapper for every mode, so a space battle's scripts and the AI's scripts
+  get the same answer, for any type a script can hold: a projectile (`Get_All_Projectile_Types`) or a map prop answers its
+  own `Tech_Level`, 0 without one. Where two names share a type ID (AG-12), a battle answers for the object it selected:
+  the unit its tables keep, else the first definition in load order, which a map placement takes too. In ours only a type with no level (its variant chain is a cycle) is a named script error.
 - **GA-23 `Planet.Get_Next_Starbase_Type()`** answers, as an object type, the star base the planet can build next, or
   nothing. Without a star base it is the first base of the owner's faction, which the original names for the Rebel and
   Empire factions only (`Rebel_Star_Base_1`, `Empire_Star_Base_1`); with one it is that type's `Next_Level_Base`. The type
@@ -276,7 +294,8 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   planet it reports and answers nothing. Type `Get_Base_Level()` is SSU-01. `Find_Path` is GA-02 and answers for any player the campaign's `AI_Player_Control` gives an AI player type, the human
   included (WGA-02, WGS-136; TR's custom campaigns call it for the human faction). `FindTarget.Reachable_Target` asks for the same AI player and so answers for that human too (WST-133, WGS-136). Ours builds the AI's route
   table from the completed world, as `FindTarget` does, where the original reads its periodically refreshed table
-  (WGA-137..139).
+  (WGA-137..139). The table is built once per player and completed world, so a call costs a script one row of it: Halo's morale
+  script asks for the path between every two of its planets in one step (about 5,400 calls).
 - **`Create_Thread(function)`.** The original takes a function name only: any other value is a script error and no thread
   starts (debug build, thread creation). Ours refuses it too (L-20, L-26).
 
@@ -312,11 +331,13 @@ The story host binds `FindPlanet(name)` to the current campaign planet identitie
 
 The galactic object-script host binds `FindPlanet(name)` and `GameRandom` / `GameRandom.Free_Random` with the story host's rules (RGC-113, RGC-195..198), and `Player.Lock_Tech` / `Unlock_Tech`, applied in the ordered commit of its script report like the story calls. Both only move the type between the player's build-locked and unlocked lists (debug build, player wrapper): no story reward, no tech level change. A bad or nil type is reported and ends the script while the calling thread runs on (WST-126a); both calls apply in a campaign with no story plot (WST-126b).
 
-The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices: `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, the newest planet for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
+The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices (the evaluators also have `FindPlanet.Get_All_Planets`, GA-08): `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, the newest planet for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
+
+The galactic AI's plans and freestore scripts bind `Spawn_Unit(type, planet, player)` with the story host's rules (RGC-176..178, GOL-08, RGC-91): a bad argument is reported and ends the script, success answers a table with the creation's first object, and the story hears of what was constructed. The creation is one of the AI player's decisions, like a magic plan's force: the script has the object at once, and the world takes it with the AI's other decisions of that turn, under the same identity. `Despawn()` on an object of the galaxy leaves with the same decisions, after the turn's creations (a script that despawns a unit and spawns its replacement therefore has both take effect on one tick, creation first); until then the script's reads still answer the object, where the original drops it at the call. `Despawn()` on an object made in the same turn does nothing yet.
 
 A story script's `Activate_Ability()` or `Activate_Ability(type)` on a fleet or one of its ships follows WGCH-223 (gc-corruption-heroes.md): the units deploy to the planet they orbit.
 
-**Object list order (RGC-113).** Every galactic script query that lists objects, or answers the first of several, answers the newest first: `Find_All_Objects_Of_Type` (story, object and AI scripts), `Find_First_Object` (story, object and AI freestore), `FindPlanet` (story and AI) and `FindPlanet.Get_All_Planets` (story, AI, and a campaign battle's scripts). The key is the object identity, descending: identities are given in creation order, never reused and saved with the world, so every peer and a loaded save answer alike. One exception to "identity order is creation order": what the galactic AI creates in an asynchronous window takes identities reserved at the window's start, so it sorts as created then, not at the later frame its effects apply.
+**Object list order (RGC-113).** Every galactic script query that lists objects, or answers the first of several, answers the newest first: `Find_All_Objects_Of_Type` (story, object and AI scripts), `Find_First_Object` (story, object and AI freestore), `FindPlanet` (story and AI) and `FindPlanet.Get_All_Planets` (story, AI, AI evaluators, and a campaign battle's scripts). The key is the object identity, descending: identities are given in creation order, never reused and saved with the world, so every peer and a loaded save answer alike. One exception to "identity order is creation order": what the galactic AI creates in an asynchronous window takes identities reserved at the window's start, so it sorts as created then, not at the later frame its effects apply.
 
 Story player handles expose `Get_Difficulty()` per WTA-47. The current campaign AI selection supplies each AI player's level; other registered players answer `Normal`. Standard levels are returned as `Easy`, `Normal`, or `Hard`, including when setup stores uppercase keys. Rebuilt schedulers bind the same setup and include difficulty and the type-name registry in their content identity, so saved player handles retain their meaning.
 

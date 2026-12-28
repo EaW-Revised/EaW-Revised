@@ -4,6 +4,7 @@
 
 #include "battle_scene.hpp"
 #include "eawr/battle/arrival_plan.hpp"
+#include "eawr/presentation/animation/s_foil.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
 #include "eawr/sim/commands.hpp"
 #include "eawr/sim/math/fixed.hpp"
@@ -106,13 +107,7 @@ struct ActiveClone final {
     std::int64_t sound_position{-1};
 };
 
-struct SFoil final {
-    bool on{};
-    bool started{};
-    bool alternate{};
-    double since{};
-    std::uint32_t start_frame{};
-};
+using animation::SFoil;
 
 } // namespace live_session
 } // namespace eawr::presentation::godot_backend

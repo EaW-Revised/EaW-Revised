@@ -859,6 +859,8 @@ void native_provider_isolation_contracts() {
         }
         {
             NativeIsolationFixture fixture(workers, {}, false, false, false, true);
+            // The first install takes the runtime prepared from the script as it was; the changed one below is a later install.
+            (void)fixture.create(fixture.layout);
             // The host pumps main only at an authored ServiceRate. Raise the
             // fixture's real Lua error during the guaranteed attachment call.
             fixture.setup->modules["Data/Scripts/FreeStore/Late.lua"] =
@@ -1187,7 +1189,9 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
                 return note.find("galactic AI contrast library: AI contrast definitions not loaded: EAWR-SCRIPT-") != std::string::npos;
             }), "a contrast library that cannot load is reported with its EAWR-SCRIPT code and does not stop the campaign start");
         }
+        expect(external.size() == 1, "the configuration check prepares one provider set");
         auto game = must(cp::GameSession::create(layout)); must(configuration->configure_native_ai(game));
+        expect(external.size() == 1 && worlds.size() == 1, "the first fresh install takes the runtime the configuration check prepared");
         const auto game_manager = managers.back(); // this session's lifecycle owner (later restores create their own)
         expect(births == 1, "fresh actor facts are prepared exactly once at live birth");
         expect(worlds.back()->evaluate_read_only(*engines.back(), "Timeline", 1, nullptr) == eawr::script::foc::ai::real(0),
@@ -1414,7 +1418,9 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
             }
             if (switch_baseline.empty()) switch_baseline = continuation; else expect(switch_baseline == continuation, "a switched player equals on 1/2/4/8 workers");
             refuse_outer_scheduler = true;
+            const auto prepared_sets = external.size();
             auto faulted = must(cp::GameSession::create(layout)); must(configuration->configure_native_ai(faulted));
+            expect(external.size() == prepared_sets + 1 && worlds.back() != worlds.front(), "every later fresh install prepares its own runtime");
             const auto refused = faulted.step(*executor);
             expect(!refused && refused.error().message.find("S6 fixture outer capture refused") != std::string::npos,
                 "outer scheduler refuses after the runtime before_service hook completed");

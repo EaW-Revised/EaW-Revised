@@ -1,6 +1,7 @@
 #include "economy_support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -220,6 +222,181 @@ void test_upgrade_income() {
         expect(static_cast<bool>(world.stage_remove(human_station)), "PU-05: the station is removed");
         advance(3);
         expect(deltas.back() == 0, "PU-05: a station lost takes its upgrade stream with it");
+    }
+}
+
+// PU-09, WPR-16 (legacy #6997): a held upgrade's stream follows its authored sharing policy, as a station's stream does.
+// The station pays nothing here, so every credit comes from the upgrade.
+void test_upgrade_income_sharing() {
+    constexpr std::int64_t rate = one / 10;
+    const auto percent60 = Fixed::from_decimal("0.6").value();
+    const auto reserved = math::multiply(Fixed::from_raw(rate), percent60).value().raw();
+    struct Policy {
+        std::string_view name;
+        bool split, full, favors_owner;
+        std::int64_t owner, teammate; // what each gets per frame
+    };
+    const std::vector<Policy> policies{
+        {"no split pays the holder alone", false, false, false, rate, 0},
+        {"split and full pays each teammate the whole stream", true, true, false, rate, rate},
+        {"split alone divides the stream equally", true, false, false, rate / 2, rate / 2},
+        {"owner favour reserves 60% and wins over full", true, true, true, reserved, (rate - reserved) / 2}};
+    for (const auto& policy : policies) {
+        const auto check = [&](const bool condition, const std::string_view what) {
+            expect(condition, "PU-09 held upgrade, " + std::string(policy.name) + ": " + std::string(what));
+        };
+        auto start = setup();
+        start.players.push_back({3, 0, rebel, tactical::player_flag_commandable});
+        start.players.push_back({4, 1, empire, tactical::player_flag_commandable});
+        auto economy = rules();
+        economy.players.push_back({3, units(1000), 2, false, Fixed{}});
+        economy.players.push_back({4, units(2000), 2, true, Fixed{}});
+        economy.income.clear();
+        tactical::IncomeProfile stream;
+        stream.source = upgrade_type;
+        stream.per_frame = Fixed::from_raw(rate);
+        stream.split_with_allies = policy.split;
+        stream.full_amount_to_everyone = policy.full;
+        stream.split_favors_owner = policy.favors_owner;
+        if (policy.favors_owner) stream.owner_income_percentage = percent60;
+        economy.income.push_back(stream);
+        tactical::UpgradeProfile upgrade;
+        upgrade.type = upgrade_type;
+        economy.upgrades = {upgrade};
+        for (auto& menu : economy.menus) {
+            auto& option = menu.options.back();
+            option.price = units(100);
+            option.build_frames = option.ai_build_frames = 5;
+            option.available = true;
+        }
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto created = tactical::TacticalSession::create(start, sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+            check(static_cast<bool>(created), "the session is created");
+            if (!created) return;
+            auto& world = created.value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            check(static_cast<bool>(world.submit(buy(0, human, 0, human_station, upgrade_type))), "the buy is submitted");
+            std::vector<std::string> hashes;
+            const auto advance = [&](const unsigned frames) {
+                for (unsigned frame = 0; frame < frames; ++frame) {
+                    const auto stepped = world.step(executor);
+                    check(static_cast<bool>(stepped), "a step succeeds");
+                    if (!stepped) return;
+                    hashes.push_back(stepped.value().state_sha256);
+                }
+            };
+            advance(20);
+            check(ledger(world, human)->completed.size() == 1, "the upgrade is held");
+            std::vector<std::int64_t> before;
+            for (const auto player : {1U, 2U, 3U, 4U}) before.push_back(ledger(world, player)->credits.raw());
+            advance(10);
+            const auto gained = [&](const tactical::PlayerId player) {
+                return ledger(world, player)->credits.raw() - before[player - 1];
+            };
+            check(gained(human) == 10 * policy.owner, "the holder's share");
+            check(gained(3) == 10 * policy.teammate, "the teammate's share");
+            check(gained(ai) == 0 && gained(4) == 0, "the other team gets nothing");
+            if (reference.empty()) reference = hashes;
+            else check(hashes == reference, "hashes equal on 1/2/4/8 workers");
+        }
+    }
+}
+
+// PU-08, WST-41 (legacy #6997): named locks reach a held upgrade's stream and its bonuses, per player, and a session saved
+// with the upgrade held and the locks changed resumes with the same income.
+void test_upgrade_income_locks() {
+    constexpr std::int64_t base = one / 10;
+    constexpr std::int64_t extra = one / 20;
+    auto start = setup();
+    start.story = tactical::StoryBattleSetup{}; // the battle's plot is the lock writer
+    auto economy = rules();
+    tactical::IncomeProfile stream;
+    stream.source = upgrade_type;
+    stream.per_frame = Fixed::from_raw(base);
+    stream.name = "trade_route";
+    stream.initially_enabled = false;
+    // The second bonus stands for an event style: no trigger reaches it, so being enabled is not enough.
+    stream.bonuses = {{Fixed::from_raw(extra), tactical::always_on, "trade_bonus", false, true},
+        {units(1), tactical::always_on, "trade_event", true, false}};
+    economy.income = {stream};
+    tactical::UpgradeProfile upgrade;
+    upgrade.type = upgrade_type;
+    economy.upgrades = {upgrade};
+    for (auto& menu : economy.menus) {
+        auto& option = menu.options.back();
+        option.price = units(100);
+        option.build_frames = option.ai_build_frames = 5;
+        option.available = true;
+    }
+    tactical::UnitAbilityProfile handler;
+    handler.type_id = upgrade_type;
+    handler.income_defaults = {{"Trade_Route", false}, {"Trade_Bonus", false}, {"Trade_Event", true}};
+    tactical::AbilityTable abilities;
+    abilities.profiles.push_back(handler);
+    const auto create = [&] {
+        return tactical::TacticalSession::create(start, sensors, {}, motion(), std::nullopt, {}, {}, abilities, economy);
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto created = create();
+        expect(static_cast<bool>(created), "PU-08 held upgrade: the session is created");
+        if (!created) return;
+        auto& world = created.value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        std::uint64_t sequence = 0;
+        const auto advance = [&](const unsigned frames) {
+            for (unsigned frame = 0; frame < frames; ++frame) {
+                const auto stepped = world.step(executor);
+                expect(static_cast<bool>(stepped), "PU-08 held upgrade: a step succeeds");
+                if (!stepped) return;
+                hashes.push_back(stepped.value().state_sha256);
+            }
+        };
+        const auto set_lock = [&](const char* name, const bool locked) {
+            expect(static_cast<bool>(world.submit({{world.completed_tick() + 1, human, ++sequence}, {},
+                tactical::ScriptStoryPayload{tactical::StoryCommand::ability_lock, human, locked, upgrade_type, name}})),
+                "WST-41: the lock change is submitted");
+            advance(3); // the change is in force before the measured frame
+        };
+        const auto income = [&](tactical::TacticalSession& session, const tactical::PlayerId player) {
+            const auto before = ledger(session, player)->credits.raw();
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "PU-08 held upgrade: a measured step succeeds");
+            if (stepped && &session == &world) hashes.push_back(stepped.value().state_sha256);
+            return ledger(session, player)->credits.raw() - before;
+        };
+        expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, upgrade_type)))
+            && static_cast<bool>(world.submit(buy(0, ai, 0, ai_station, upgrade_type))), "PU-08 held upgrade: both players buy");
+        advance(20);
+        expect(ledger(world, human)->completed.size() == 1 && ledger(world, ai)->completed.size() == 1,
+            "PU-08 held upgrade: both players hold it");
+        expect(income(world, human) == 0, "PU-08: a held stream that starts disabled pays nothing");
+        set_lock("TRADE_ROUTE", false);
+        expect(income(world, human) == base, "PU-08: the unlocked stream pays its base; neither the locked nor the event bonus counts");
+        set_lock("TRADE_BONUS", false);
+        expect(income(world, human) == base + extra, "PU-08: the unlocked bonus pays on top");
+        expect(income(world, ai) == 0, "PU-08: another player's upgrade of the same type stays locked");
+
+        const auto saved = world.save_checkpoint_state();
+        auto fresh = create();
+        expect(saved && fresh, "a held upgrade is saved and a fresh session created");
+        if (!saved || !fresh) return;
+        auto& restored = fresh.value();
+        const bool loaded = static_cast<bool>(restored.load_checkpoint_state(saved.value()));
+        expect(loaded, "a session with a held upgrade loads");
+        if (!loaded) return;
+        expect(ledger(restored, human)->completed == ledger(world, human)->completed
+            && restored.state_sha256() == world.state_sha256(), "the restored session holds the same upgrade in the same state");
+        expect(income(restored, human) == base + extra && income(world, human) == base + extra,
+            "the restored upgrade goes on paying with its locks");
+        expect(restored.state_sha256() == world.state_sha256(), "the restored session and the live one stay equal");
+
+        set_lock("TRADE_ROUTE", true);
+        expect(income(world, human) == 0, "PU-08: locking the stream stops the bonus with it");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "PU-08 held upgrade: hashes equal on 1/2/4/8 workers");
     }
 }
 
@@ -459,7 +636,12 @@ void test_team_production() {
         const auto* teammate = ledger(world, 3);
         expect(owner && teammate && owner->credits.raw() - teammate->credits.raw() == units(5000).raw(),
             "WPR-11/30: both pay their own price and receive the full shared income");
+        // PU-03: the owner and the ally each get the full amount, neither a share of it.
+        const std::array<std::int64_t, 2> before{owner ? owner->credits.raw() : 0, teammate ? teammate->credits.raw() : 0};
         advance();
+        const auto full = economy.income.front().per_frame.raw() + economy.income.front().bonuses.front().per_frame.raw();
+        expect(full > 0 && ledger(world, 1)->credits.raw() - before[0] == full && ledger(world, 3)->credits.raw() - before[1] == full,
+            "PU-03: a frame pays the station's full income to its owner and to the ally");
         advance();
         for (const auto player : {1U, 2U, 3U, 4U})
             expect(ledger(world, player)->pool == std::vector<tactical::TypeId>{ship_type},
@@ -493,6 +675,64 @@ void test_team_production() {
             const auto result = replay.value().step(executor);
             expect(result && result.value().state_sha256 == hash, "shared production and deployment replay exactly");
         }
+    }
+}
+
+// PU-22: neither the forces a battle starts with nor the squadrons a station launches count toward the
+// population; a bought ship does (PU-21).
+void test_free_forces_population() {
+    auto start = setup();
+    start.units.push_back({3, ship_type, human, at(-2000, 0), math::identity_quat(), {}});
+    start.units.push_back({4, craft_type, human, at(-2000, 500), math::identity_quat(), {}});
+    start.units.push_back({5, craft_type, human, at(-2020, 520), math::identity_quat(), {}});
+    start.units.push_back({6, craft_type, human, at(-2020, 480), math::identity_quat(), {}});
+    start.units.push_back({7, squadron_type, human, at(-2000, 500), math::identity_quat(), {}});
+    start.squadrons = {{7, {4, 5, 6}}};
+    auto table = motion();
+    tactical::SpawnerProfile hangar;
+    hangar.type_id = station_type;
+    hangar.entries = {{squadron_type, 1, 0}};
+    hangar.delay_frames = 150;
+    hangar.bays = {{0, at(20, 0, -10), at(1, 0, -1)}};
+    table.squadrons.spawners = {hangar};
+    const auto population = [](const tactical::TacticalSession& world) {
+        std::uint32_t result = 1000;
+        const auto snapshot = world.snapshot();
+        for (const auto& view : snapshot->economy()) {
+            if (view.player == human) result = view.population;
+        }
+        return result;
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(start, sensors, {}, table, std::nullopt, {}, {}, {}, rules());
+        expect(static_cast<bool>(created), "PU-22: the session with starting forces is created");
+        if (!created) return;
+        auto& world = created.value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        expect(population(world) == 0, "PU-22: the starting ship and squadron do not count");
+        const auto advance = [&](const std::uint64_t tick) {
+            while (world.completed_tick() < tick) {
+                const auto stepped = world.step(executor);
+                expect(static_cast<bool>(stepped), "PU-22: a step succeeds");
+                if (!stepped) return;
+                hashes.push_back(stepped.value().state_sha256);
+            }
+        };
+        advance(60);
+        const auto owned = world.units();
+        expect(std::count_if(owned.begin(), owned.end(), [](const auto& unit) {
+            return unit.owner == human && unit.type_id == squadron_type;
+        }) == 2, "PU-22: the station has launched its squadron");
+        expect(population(world) == 0, "PU-22: a launched squadron does not count");
+        expect(static_cast<bool>(world.submit(buy(60, human, 0, human_station, ship_type))), "PU-22: the purchase submits");
+        advance(520);
+        expect(static_cast<bool>(world.submit(reinforce(520, human, 1, ship_type, at(0, 0)))), "PU-22: the arrival submits");
+        advance(522);
+        expect(population(world) == 2, "PU-21: the bought ship counts its 2, alone");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "PU-22: the free forces hash alike on 1/2/4/8 workers");
     }
 }
 

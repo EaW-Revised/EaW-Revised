@@ -9,6 +9,7 @@
 #include "eawr/mods/save_description.hpp"
 #include "../../apps/viewer/src/checkpoint_lobby_model.hpp"
 #include "../support/temp_dir.hpp"
+#include <functional>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -37,7 +38,8 @@ struct Room {
     std::vector<net::LobbySession> sessions;
     std::vector<net::MessageTransport*> streams;
     std::vector<std::pair<net::PeerIndex, net::LobbyReason>> removed;
-    bool mismatch{}, perturb{}, invalid_start{}, fail_provider{}, team_rules{}, fail_credential_offer{}, follow_other{};
+    std::function<void(net::PeerIndex)> on_remove; // runs inside the host's remove_peer hook
+    bool mismatch{}, perturb{}, invalid_start{}, fail_provider{}, team_rules{}, fail_credential_offer{}, follow_other{}, guest_lacks_map{};
     std::optional<sim::MatchAgreement> host_identity, client_identity;
     // Online room mesh hooks (N4): the Start gate and the Lock before the commitment. Off unless `gate` is set.
     bool gate{}, mesh_ok{true}, lock_ok{true};
@@ -47,6 +49,7 @@ struct Room {
     // and, once `offer_fails` is set, fails with its own diagnostic instead.
     std::set<unsigned> held_offers;
     bool offer_fails{};
+    bool any_options{}; // The validator accepts option bytes of any mode, not only this fixture's single byte.
     unsigned offer_calls{};
     bool concurrent_prepare{}, bad_offer{}, bad_map{};
     std::string bad_input_domain, bad_state_domain;
@@ -117,9 +120,10 @@ struct Room {
             if (follow_other) for (auto& seat : candidate.seats) if (seat.peer != who && seat.peer != 0) ++seat.selection.colour;
             return Result<void>::success();
         };
-        value.validate = [this](const net::LobbySnapshot& snapshot, bool starting) {
-            if (snapshot.game.map != "data/art/maps/test.ted" || snapshot.game.options.size() != 1
-                || snapshot.game.options[0] > 5 || (starting && invalid_start))
+        value.validate = [this, peer](const net::LobbySnapshot& snapshot, bool starting) {
+            if (guest_lacks_map && peer == 1) return Result<void>::failure(net::lobby_missing_map_diagnostic(snapshot.game.map));
+            if (snapshot.game.map != "data/art/maps/test.ted"
+                || (!any_options && (snapshot.game.options.size() != 1 || snapshot.game.options[0] > 5)) || (starting && invalid_start))
                 return Result<void>::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice, "synthetic map/options/team validation"));
             for (const auto& seat : snapshot.seats) if (seat.selection.name.empty() || seat.selection.faction == "unavailable"
                 || seat.selection.colour > 100 || seat.selection.team > 100 || seat.selection.slot > 100)
@@ -178,7 +182,7 @@ struct Room {
             net::LobbySetupContext context; context.providers = std::move(supplied); context.lifetime = std::move(owner);
             return Result<net::LobbySetupContext>::success(std::move(context));
         };
-        value.remove_peer = [this](auto who, auto reason) { removed.emplace_back(who, reason); };
+        value.remove_peer = [this](auto who, auto reason) { removed.emplace_back(who, reason); if (on_remove) on_remove(who); };
         value.mesh_complete = [this] {
             return gate && !mesh_ok ? Result<void>::failure(net::lobby_diagnostic(net::LobbyReason::mesh_incomplete, "synthetic incomplete mesh"))
                 : Result<void>::success();
@@ -293,6 +297,57 @@ void skirmish_content_admission() {
             "seed=", "domain=", "setup=", "seats=", "input_delay=", "final_tick_count=", "recovery="})
         expect(summary.find(field) != std::string::npos, std::string("offer evidence retains ") + field);
 }
+// #11308: a guest without the selected map tells the host before it leaves; the room does not need a content identity for it.
+void missing_map_admission() {
+    constexpr std::string_view reason = "The selected map is unavailable: test.ted. Install the same map on both computers.";
+    const auto missing = net::lobby_missing_map_diagnostic("data/art/maps/test.ted");
+    expect(missing.message == reason && missing.code == "EAWR-NET-1603" && net::is_lobby_missing_map(missing), "a missing map is refused by its file name");
+    expect(net::lobby_missing_map_diagnostic("bare").message.find(": bare.") != std::string::npos
+        && net::is_lobby_missing_map(net::lobby_missing_map_diagnostic(""))
+        && net::lobby_missing_map_diagnostic(std::string(1024, 'm')).message.ends_with("Install the same map on both computers."),
+        "a bare, empty or oversized map name keeps the whole sentence");
+    // The host changes the map while the guest sits in the room.
+    const auto change_map = [](Room& room) {
+        room.guest_lacks_map = true;
+        require(room.host().set_game({"data/art/maps/test.ted", {1}}, room.revision()));
+        ++room.network.round;
+        require(room.client().pump(room.network.round));
+    };
+    const auto refused_locally = [&](const Result<void>& result) { return !result && result.error().message == reason && result.error().code == missing.code; };
+    Room room(3);
+    change_map(room);
+    require(room.host().pump(++room.network.round));
+    expect(refused_locally(room.client().pump(++room.network.round)), "the guest leaves with its own named reason once the host has it");
+    expect(room.host().notice() && room.host().notice()->reason == net::LobbyReason::invalid_choice
+        && room.host().notice()->message == "guest-1: " + std::string(reason), "the host's notice names the player, the reason and the map");
+    expect(!room.host().chat_history().empty() && room.host().chat_history().back().text == room.host().notice()->message,
+        "the room's chat says why the seat emptied");
+    const auto& seats = room.host().snapshot().seats;
+    expect(room.host().snapshot().phase == net::LobbyPhase::staging && seats.size() == 2 && seats[0].peer == 0 && seats[1].peer == 2,
+        "only the refusing seat is freed and the room stays open");
+    expect(std::count(room.removed.begin(), room.removed.end(), std::pair{net::PeerIndex{1}, net::LobbyReason::invalid_choice}) == 1,
+        "the seat is released once, by its reason");
+    // An older host does not know this report: it answers with its ordinary rejection, and the guest must not wait any longer.
+    Room older;
+    change_map(older);
+    older.network.inbox[0].clear();
+    older.inject(0, 1, net::LobbyRejected{{"test-room", older.revision(), net::LobbyReason::malformed, "invalid guest content refusal"}});
+    expect(refused_locally(older.client().pump(++older.network.round)), "an older host's rejection ends the wait at once with the local reason");
+    Room silent;
+    change_map(silent);
+    expect(refused_locally(silent.client().pump(silent.network.round + 5'000)), "a missing acknowledgement stays bounded");
+    Room closed;
+    change_map(closed);
+    closed.network.open[0] = false;
+    expect(refused_locally(closed.client().pump(++closed.network.round)), "a closed link keeps the named local reason");
+    // Any other refusal from a guest is still not one the host acts on.
+    Room other;
+    other.inject(1, 0, net::LobbyRejected{{"test-room", other.revision(), net::LobbyReason::invalid_choice, "another reason"}});
+    other.inject(1, 0, net::LobbyRejected{{"test-room", other.revision(), net::LobbyReason::setup_failed, std::string(reason)}});
+    other.inject(1, 0, net::LobbyRejected{{"test-room", other.revision() + 1, net::LobbyReason::invalid_choice, std::string(reason)}});
+    require(other.host().pump(++other.network.round));
+    expect(other.host().snapshot().seats.size() == 2 && !other.host().notice(), "a guest cannot report an unknown reason, a wrong category or a future revision");
+}
 void revised_layer_join() {
     const auto root = std::filesystem::temp_directory_path() / ("eawr-revised-lobby-"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -370,10 +425,23 @@ void codec() {
     expect(std::get<net::LobbySnapshot>(require(net::decode_lobby_frame(with_mods))).mounted_mods == invalid.mounted_mods,
         "mounted description survives the lobby snapshot");
     auto old_mods = with_mods;
-    old_mods[old_mods.size() - 7] = 1;
-    const auto old_result = net::decode_lobby_frame(old_mods);
-    expect(!old_result && old_result.error().message.find("mod list version 1, this build needs version 2") != std::string::npos,
-        "old lobby mod description gives a clear version diagnostic");
+    // #6552: the refusal names the version it got and the one the mods library writes today.
+    const auto written = eawr::mods::encode_description({true, {}});
+    expect(written && *written == invalid.mounted_mods, "the lobby takes the description format this build writes");
+    for (const unsigned version : {1U, 2U, eawr::mods::kDescriptionVersion + 1U}) {
+        const auto refusal = "mod list version " + std::to_string(version) + ", this build needs version "
+            + std::to_string(eawr::mods::kDescriptionVersion);
+        old_mods[old_mods.size() - 7] = static_cast<std::uint8_t>(version);
+        const auto received = net::decode_lobby_frame(old_mods);
+        auto sent = invalid; sent.mounted_mods.front() = static_cast<std::uint8_t>(version);
+        const auto encoded = net::encode_lobby_frame(sent);
+        const auto refreshed = net::encode_lobby_frame(net::LobbyModsRefresh{"test-room", sent.mounted_mods});
+        expect(!received && received.error().message.find(refusal) != std::string::npos,
+            "a received mod description of another version is refused by name: " + std::to_string(version));
+        expect(!encoded && encoded.error().message.find(refusal) != std::string::npos && !refreshed
+            && refreshed.error().message.find(refusal) != std::string::npos,
+            "a sent mod description of another version is refused by name: " + std::to_string(version));
+    }
     auto forged_mods = with_mods;
     forged_mods[forged_mods.size() - 3] = 1;
     expect(!net::decode_lobby_frame(forged_mods), "an oversized mod count in a received snapshot is refused");
@@ -624,6 +692,33 @@ void concurrent_staging_departures() {
         room.rounds(3);
         room.commit();
     }
+    // #8944: a second guest's stream closes after the loss scan, while the first one is being removed. The host keeps its room.
+    Room between(4);
+    const auto scanned = between.revision();
+    between.on_remove = [&](net::PeerIndex peer) { if (peer == 1) between.network.open[2] = false; };
+    between.network.open[1] = false;
+    require(between.host().pump(++between.network.round));
+    between.on_remove = {};
+    expect(between.host().snapshot().phase == net::LobbyPhase::staging && between.host().snapshot().seats.size() == 2
+        && between.removed.size() == 2 && between.revision() > scanned && !between.host().notice(),
+        "a departure found while the roster is published is one more vacancy, not a host failure");
+    between.rounds(3);
+    expect(between.sessions[3].snapshot() == between.host().snapshot(), "the remaining guest has the roster without both");
+    // A newcomer is admitted (and a host choice applied) although another player's stream closed a moment before.
+    Room refill(4);
+    refill.network.open[1] = false; require(refill.host().pump(++refill.network.round));
+    refill.network.open[1] = true;
+    refill.sessions[1] = require(net::LobbySession::join(*refill.transports[1], "test-room", 0, refill.hooks(1)));
+    refill.network.open[2] = false;
+    require(refill.host().admit(1, "refill-1", selection(1), 2, refill.revision()));
+    expect(refill.host().snapshot().seats.size() == 3 && std::none_of(refill.host().snapshot().seats.begin(), refill.host().snapshot().seats.end(),
+        [](const auto& seat) { return seat.peer == 2; }), "the newcomer sits, the departed player's seat is free");
+    refill.network.open[3] = false;
+    auto renamed = refill.host().snapshot().seats.front().selection; renamed.name = "Renamed host";
+    require(refill.host().assign(0, renamed, 1, refill.revision()));
+    refill.rounds(3);
+    expect(refill.host().snapshot().seats.size() == 2 && refill.sessions[1].snapshot() == refill.host().snapshot(),
+        "the host's choice reaches the remaining guest");
     Room starting(3);
     starting.propose();
     starting.network.open[1] = starting.network.open[2] = false;
@@ -948,6 +1043,76 @@ std::string battle(std::size_t workers) {
     expect(host.setup().adapter().state_hash() == client.setup().adapter().state_hash(), "all peers agree after battle handoff");
     return host.setup().adapter().state_hash();
 }
+// #9071: the host's Start reaches guest 2 late, while guest 1 is already set up and sends it inputs and hashes over their own
+// connection. Those frames are never sent again, so guest 2 has to keep them until its Start is there.
+std::string start_overtaken_by_another_guest(std::size_t workers, bool roster_late) {
+    Room room(3, workers); room.all_ready();
+    bool late_start = true;
+    std::set<std::uint8_t> early_kinds;
+    room.network.fault = [&](auto from, auto to, std::span<const std::uint8_t> bytes) {
+        eawr::testing::FakeDelivery delay;
+        if (from == 0 && to == 2 && late_start) { delay.ordered_delay = 30; late_start = false; } // the stream's order holds the rest back too
+        auto decoded = net::decode_lobby_frame(bytes);
+        if (decoded) if (const auto* frame = std::get_if<net::LobbySetupFrame>(&decoded.value()))
+            if (from == 1 && to == 2 && room.sessions[2].snapshot().phase == net::LobbyPhase::staging) early_kinds.insert(frame->frame.front());
+        return delay;
+    };
+    if (roster_late) {
+        // A newer room revision is on its way to guest 2 as well: the early frames are then ahead of the revision it knows.
+        auto renamed = room.host().snapshot().seats.front().selection; renamed.name = "Renamed host";
+        const auto known = room.sessions[2].snapshot().revision;
+        require(room.host().assign(0, renamed, 1, room.revision())); room.rounds(3);
+        if (!room.host().snapshot().seats.front().ready) require(room.host().request(net::LobbyAction::ready, room.revision()));
+        room.rounds(3);
+        expect(room.revision() > known && room.sessions[2].snapshot().revision == known, "guest 2 still knows the older room revision");
+    }
+    require(room.host().start(room.revision())); room.rounds(3);
+    require(room.client().accept_setup()); room.rounds(10);
+    expect(room.sessions[2].snapshot().phase == net::LobbyPhase::staging && early_kinds.contains(net::sealed_batch_kind)
+        && early_kinds.contains(net::desync_combined_kind), "guest 1 sent inputs and hashes before guest 2 knew of the Start");
+    std::vector<std::optional<net::LobbyResult>> results(3);
+    bool accepted{};
+    const auto done = [&] { return std::all_of(results.begin(), results.end(), [](auto& result) {
+        return result && result->setup().adapter().completed_tick() == 12; }); };
+    for (unsigned i = 0; i < 400 && !done(); ++i) {
+        ++room.network.round;
+        for (unsigned peer = 0; peer < 3; ++peer) {
+            auto& result = results[peer];
+            if (result) {
+                if (result->setup().adapter().completed_tick() < 12) require(result->setup().session().pump(room.network.round));
+                continue;
+            }
+            auto& session = room.sessions[peer];
+            require(session.pump(room.network.round));
+            if (peer == 2 && !accepted && session.setup_phase() == net::SetupPhase::reviewing_offer) { require(session.accept_setup()); accepted = true; }
+            if (peer == 2 && session.notice()) throw std::runtime_error("late guest refused: " + session.notice()->message);
+            if (session.result_ready()) result.emplace(require(session.take_result()));
+        }
+    }
+    expect(accepted && done(), "the late guest joins the battle of the other two");
+    const auto hash = results[0]->setup().adapter().state_hash();
+    for (auto& result : results) expect(result->setup().adapter().state_hash() == hash, "all three agree after a late Start");
+    return hash;
+}
+// #9071: what a cancelled Start left behind never reaches the next one.
+void early_setup_of_a_cancelled_start_is_dropped() {
+    Room room(3); room.all_ready();
+    const auto cancelled = room.revision();
+    bool late_start = true;
+    room.network.fault = [&](auto from, auto to, std::span<const std::uint8_t>) {
+        eawr::testing::FakeDelivery delay;
+        if (from == 0 && to == 2 && late_start) { delay.ordered_delay = 30; late_start = false; }
+        return delay;
+    };
+    require(room.host().start(room.revision())); room.rounds(3);
+    require(room.client().accept_setup()); room.rounds(5);
+    require(room.client().request(net::LobbyAction::unready, cancelled)); room.rounds(40);
+    expect(room.host().snapshot().phase == net::LobbyPhase::staging && room.revision() > cancelled
+        && room.sessions[2].snapshot() == room.host().snapshot(), "the Start is cancelled for everyone");
+    room.commit();
+    for (unsigned i = 0; i < 50 && !room.sessions[2].result_ready(); ++i) room.round();
+    expect(room.sessions[2].result_ready(), "the next Start is not disturbed by the cancelled one");
+}
 void retained_transport_maps_room_peers() {
     Room room(3);
     require(room.host().kick(1, room.revision()));
@@ -964,6 +1129,15 @@ void retained_transport_maps_room_peers() {
     room.network.open[2] = false;
     expect(host.transport().link(1) == net::LinkState::closed, "link state maps the roster index to the room peer");
     room.network.open[2] = true;
+    // #11178: the mid-match recovery transfer paces its link through this stream.
+    room.network.rate_control = true;
+    const auto stats = host.transport().link_stats(1);
+    expect(stats && stats->sample_count == 3 && !host.transport().link_stats(2), "link statistics map the roster index to the room peer");
+    expect(host.transport().set_send_rate_limits(1, 100, 200).controlled
+        && !host.transport().set_send_rate_limits(2, 100, 200).controlled
+        && room.network.rate_calls == std::vector<std::array<std::uint32_t, 4>>{{0, 2, 100, 200}},
+        "send-rate limits reach the room peer's stream and no other");
+    room.network.rate_control = false;
     const Bytes payload{0x42, 0x2a};
     require(host.transport().send(1, payload));
     ++room.network.round;
@@ -1198,11 +1372,13 @@ void asynchronous_host_start() {
         // Locked: the host's own edits and a guest's edit are refused with the reason.
         const auto locked = room.host().set_game({"data/art/maps/test.ted", {1}}, room.revision());
         expect(!locked && locked.error().message.find("preparing") != std::string::npos, "#6045 host edits are refused while the Start is pending");
+        expect(!locked && locked.error().message.find("campaign") == std::string::npos, "#7511 a skirmish room's refusal does not speak of a campaign");
         expect(!room.host().start(room.revision()), "#6045 a second Start is refused while one is pending");
         require(room.client().request(net::LobbyAction::select, room.revision(), selection(5)));
         room.rounds(3);
         expect(room.client().notice() && room.client().notice()->message.find("preparing") != std::string::npos,
             "#6045 a guest's edit is refused and says why the room is locked");
+        expect(room.client().notice()->message.find("campaign") == std::string::npos, "#7511 a guest of a skirmish room reads no campaign text");
         bool told = false;
         // This fixture room is not a campaign room, so the room is told the offer hook's own pending reason.
         for (const auto& line : room.client().chat_history()) told = told || line.text.find("derivation running") != std::string::npos;
@@ -1217,6 +1393,18 @@ void asynchronous_host_start() {
         for (unsigned i = 0; i < 50 && room.client().snapshot().phase != net::LobbyPhase::committed; ++i) room.round();
         expect(room.host().snapshot().phase == net::LobbyPhase::committed && room.client().snapshot().phase == net::LobbyPhase::committed,
             "#6045 a Start that waited commits like any other");
+    }
+    {
+        // #7511: a campaign room keeps the campaign wording. Only the options' mode tag matters to this fixture.
+        Room room; room.any_options = true;
+        const std::string_view tag = "gc1 ";
+        const net::LobbyGame campaign{"data/art/maps/test.ted", {tag.begin(), tag.end()}};
+        require(room.host().set_game(campaign, room.revision())); room.rounds(3);
+        expect(net::lobby_game_mode(room.host().snapshot().game) == net::LobbyGameMode::galactic, "#7511 the fixture is a campaign room");
+        room.all_ready(); room.held_offers = {0};
+        require(room.host().start(room.revision()));
+        const auto locked = room.host().set_game(campaign, room.revision());
+        expect(!locked && locked.error().message.find("campaign") != std::string::npos, "#7511 a campaign room's refusal names the campaign");
     }
     {
         // Cancel: the room is editable again and everyone is told.
@@ -1319,6 +1507,21 @@ void asynchronous_guest_setup() {
     require(cancelled.host().kick(1, cancelled.host().snapshot().revision));
     cancelled.rounds(3);
     expect(!cancelled.client().setup_pending(), "#6045 a pending guest setup ends when the room does");
+    // #7527: the guest's setup fails after Start. An unlocked room returns to staging with the reason. A room that locked its roster at
+    // Start cannot reopen and closes: today's behaviour, until Start waits for every seat's preparation.
+    for (const bool locked : {false, true}) {
+        Room failed(2, 1, {}, locked); failed.all_ready();
+        failed.held_offers = {1};
+        require(failed.host().start(failed.revision()));
+        failed.rounds(5);
+        expect(failed.client().setup_pending(), "#7527 the guest still prepares after Start");
+        failed.offer_fails = true; failed.rounds(5);
+        const auto phase = locked ? net::LobbyPhase::closed : net::LobbyPhase::staging;
+        expect(failed.host().snapshot().phase == phase && failed.client().snapshot().phase == phase && !failed.host().result_ready(),
+            "#7527 a guest setup failure after Start ends the Start on both peers");
+        expect(failed.host().notice() && failed.host().notice()->message.find("synthetic derivation failure") != std::string::npos,
+            "#7527 the host reads why the Start ended");
+    }
 }
 void concurrent_campaign_preparation() {
     for (const auto workers : {1U, 8U}) for (const auto count : {2U, 3U, net::max_lobby_seats}) for (const bool host_first : {false, true}) {
@@ -1618,9 +1821,9 @@ void preparation_codec() {
         expect(require(net::encode_lobby_frame(require(net::decode_lobby_frame(bytes)))) == bytes, "preparation codec round trip is canonical");
         for (std::size_t size = 0; size < bytes.size(); ++size)
             expect(!net::decode_lobby_frame(std::span(bytes).first(size)), "truncated preparation frame is refused");
-        auto old = bytes; old[1] = 2;
+        auto old = bytes; old[1] = 7; // Last room protocol without the AB-45 selection byte.
         const auto refused = net::decode_lobby_frame(old);
-        expect(!refused && refused.error().message.find("version 6") != std::string::npos, "mixed lobby protocol refuses explicitly");
+        expect(!refused && refused.error().message.find("needs version " + std::to_string(net::lobby_wire_version) + " ") != std::string::npos, "mixed lobby protocol refuses explicitly");
         auto trailing = bytes; trailing.push_back(0); expect(!net::decode_lobby_frame(trailing), "trailing preparation bytes are refused");
     }
     expect(frames.size() >= 2, "both preparation frame kinds were exercised");
@@ -1764,21 +1967,29 @@ void host_mod_list_not_shared() {
     // for the bound, counted from the LAST progress.
     eawr::viewer::HostModDigestWait wait;
     const auto s0 = Clock::now();
-    auto step = wait.step(s0, 0, 0);
+    auto step = wait.step(s0, 0, 0, 0);
     expect(!step.give_up && step.status.find("Looking for") != std::string::npos, "before the files are known the wait says it is looking");
-    step = wait.step(s0 + std::chrono::seconds(1), 13464, 13520);
+    step = wait.step(s0 + std::chrono::seconds(1), 13464, 13520, 900);
     expect(!step.give_up && step.status == "13464 of 13520 mod files checked.", "the banner names files checked of the total");
-    step = wait.step(s0 + std::chrono::seconds(31), 13464, 13520);
+    step = wait.step(s0 + std::chrono::seconds(31), 13464, 13520, 900);
     expect(!step.give_up && step.status.find("No progress for 30 s") != std::string::npos, "a stall of 30 s is said plainly");
-    step = wait.step(s0 + std::chrono::seconds(100), 13465, 13520);
+    step = wait.step(s0 + std::chrono::seconds(100), 13465, 13520, 900);
     expect(!step.give_up && step.status.find("No progress") == std::string::npos, "one more file hashed restarts the count");
-    step = wait.step(s0 + std::chrono::seconds(100 + 119), 13465, 13520);
+    step = wait.step(s0 + std::chrono::seconds(100 + 119), 13465, 13520, 900);
     expect(!step.give_up, "119 s after the last progress it still waits, though 219 s passed since the start");
-    step = wait.step(s0 + std::chrono::seconds(100 + 120), 13465, 13520);
+    step = wait.step(s0 + std::chrono::seconds(100 + 120), 13465, 13520, 900);
     expect(step.give_up && step.give_up_reason.find("13465 of 13520 files") != std::string::npos
             && step.give_up_reason.find("could not check the host's mods") != std::string::npos
             && step.give_up_reason.find("Start is allowed anyway") != std::string::npos,
         "after 120 s without progress the wait is given up with a plain notice that names the numbers");
+    // #8961: bytes read inside one very large file are progress too, although no file finishes.
+    eawr::viewer::HostModDigestWait large;
+    static_cast<void>(large.step(s0, 7, 8, 1000));
+    step = large.step(s0 + std::chrono::seconds(119), 7, 8, 2000);
+    expect(!step.give_up && step.status == "7 of 8 mod files checked.", "a large file that is still being read is no stall");
+    step = large.step(s0 + std::chrono::seconds(130), 7, 8, 2000);
+    expect(!step.give_up, "the bound counts from the last bytes read");
+    expect(large.step(s0 + std::chrono::seconds(119 + 120), 7, 8, 2000).give_up, "a read that stops is still given up");
 }
 
 // #7198: the wait text and the room's preparation deadline come from one constant; neither carries its own number.
@@ -1835,6 +2046,17 @@ void checkpoint_refusal_plain_text() {
     expect(viewer::checkpoint_refusal_text("", stub).chat_lines("Error code:").size() == 3, "no code, no code line");
     expect(viewer::checkpoint_refusal_is_cancel("checkpoint transfer: selection_cleared")
         && !viewer::checkpoint_refusal_is_cancel("reconstructed section differs: galactic-ai@1234"), "the host's Cancel restore is not announced as a refusal");
+    // #8950: which refusal stops the host's own running restore.
+    net::SaveTransferView transfer; transfer.epoch = 4;
+    expect(!viewer::checkpoint_refusal_ends_host_restore(true, 4, transfer), "no refusal, the host's restore runs on");
+    transfer.refusal.emplace(); transfer.refusal->message = "checkpoint transfer: EAWR-CKP-0109: reconstructed section differs";
+    expect(viewer::checkpoint_refusal_ends_host_restore(true, 4, transfer), "a guest's refusal of the running selection ends the host's restore");
+    expect(!viewer::checkpoint_refusal_ends_host_restore(false, 4, transfer), "nothing to end when no restore runs");
+    expect(!viewer::checkpoint_refusal_ends_host_restore(true, 5, transfer), "a refusal of an earlier attempt never aborts a new restore");
+    for (const char* kept : {"selection_cleared", "peer_disconnected", "room_changed_during_restore"}) {
+        transfer.refusal->message = std::string("checkpoint transfer: ") + kept;
+        expect(!viewer::checkpoint_refusal_ends_host_restore(true, 4, transfer), "a cancel or a changed room keeps its own path");
+    }
 }
 
 int main() {
@@ -1842,14 +2064,20 @@ int main() {
         checkpoint_refusal_plain_text();
         preparation_bound_has_one_source();
         skirmish_content_admission();
+        missing_map_admission();
         host_mod_description_refresh();
         host_mod_list_not_shared();
         concurrent_campaign_preparation(); concurrent_preparation_locks_once(); concurrent_preparation_cleanup(); preparation_codec(); preparation_manifest_names();
         asynchronous_host_start(); asynchronous_guest_setup();
         revised_layer_join(); early_freeze_cancellation(); cancellation_during_roster_confirmation(); asynchronous_roster_lock(); credential_delivery_retry(); atomic_game_configuration(); ready_rules_per_change_type(); concurrent_guest_choices(); codec(); authority_and_revisions(); chat_contracts(); recovery_and_budgets(); send_failures_and_envelopes();
-        admission_kick_close(); concurrent_staging_departures(); cancel_send_failure(); editable_team_rules(); start_races(); guest_waits_for_own_barrier(); committed_guest_barrier_failure_is_typed(); mesh_refusal_and_start_gate(); retained_transport_maps_room_peers();
-        std::string baseline, nine_baseline, close_three_baseline, close_nine_baseline;
+        admission_kick_close(); concurrent_staging_departures(); cancel_send_failure(); editable_team_rules(); start_races(); guest_waits_for_own_barrier(); committed_guest_barrier_failure_is_typed(); mesh_refusal_and_start_gate(); retained_transport_maps_room_peers(); early_setup_of_a_cancelled_start_is_dropped();
+        std::string baseline, nine_baseline, close_three_baseline, close_nine_baseline, late_baseline;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
+            for (const bool roster_late : {false, true}) {
+                const auto late = start_overtaken_by_another_guest(workers, roster_late);
+                if (late_baseline.empty()) late_baseline = late;
+                expect(late == late_baseline, "late Start battles equal at 1/2/4/8 workers");
+            }
             const auto close_three = close_inside_start_drain(3, workers);
             const auto close_nine = close_inside_start_drain(9, workers);
             if (close_three_baseline.empty()) close_three_baseline = close_three;

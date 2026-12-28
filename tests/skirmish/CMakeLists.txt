@@ -24,6 +24,12 @@ target_compile_features(land_overlay_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_overlay_tests)
 add_test(NAME land_overlay_contracts COMMAND land_overlay_tests)
 
+add_executable(collision_overlay_tests collision_overlay_tests.cpp)
+target_link_libraries(collision_overlay_tests PRIVATE eawr::skirmish eawr::platform)
+target_compile_features(collision_overlay_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(collision_overlay_tests)
+add_test(NAME collision_overlay_contracts COMMAND collision_overlay_tests)
+
 add_executable(land_generic_team_tests land_generic_team_tests.cpp)
 target_link_libraries(land_generic_team_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)
 target_compile_features(land_generic_team_tests PRIVATE cxx_std_20)
@@ -61,6 +67,13 @@ add_test(NAME upgrade_identity_contracts COMMAND upgrade_identity_tests)
 add_test(NAME upgrade_identity_stock_contracts COMMAND upgrade_identity_tests --stock)
 set_tests_properties(upgrade_identity_stock_contracts PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
 
+# #4006: faction names of a replay's players come from the loaded data (no game data).
+add_executable(faction_names_tests faction_names_tests.cpp)
+target_link_libraries(faction_names_tests PRIVATE eawr::battle eawr::data)
+target_compile_features(faction_names_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(faction_names_tests)
+add_test(NAME skirmish_faction_names COMMAND faction_names_tests)
+
 # PL-11/FH-13: the AI treats only craft a squadron lists as squadron members (no game data).
 add_executable(ai_squadron_member_tests ai_squadron_member_tests.cpp)
 target_link_libraries(ai_squadron_member_tests PRIVATE eawr::skirmish)
@@ -82,6 +95,10 @@ target_include_directories(battle_scoring_admission_tests PRIVATE ${PROJECT_SOUR
 target_compile_features(battle_scoring_admission_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(battle_scoring_admission_tests)
 add_test(NAME skirmish_battle_scoring_admission COMMAND battle_scoring_admission_tests)
+# An installed mod's own scoring script answers every results control (its results functions call GameRandom, L-54).
+eawr_add_game_data_test(NAME skirmish_battle_scoring_mod_results
+    COMMAND battle_scoring_admission_tests --installed-mod 1397421866)
+set_tests_properties(skirmish_battle_scoring_mod_results PROPERTIES LABELS "game-data;mod-data" TIMEOUT 900)
 
 # MAT-15, MAT-16: the stock demo map's battle keeps going on the installed game (needs EAWR_EAW_GAME_ROOT).
 add_executable(attract_lively_tests attract_lively_tests.cpp)
@@ -414,6 +431,12 @@ target_link_libraries(land_reinforce_tests PRIVATE eawr::checkpoint eawr::skirmi
 target_compile_features(land_reinforce_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_reinforce_tests)
 add_test(NAME land_reinforce_contracts COMMAND land_reinforce_tests)
+# #3224: the land environment pick and its saved state.
+add_executable(land_environment_tests land_environment_tests.cpp)
+target_link_libraries(land_environment_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)
+target_compile_features(land_environment_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_environment_tests)
+add_test(NAME land_environment_contracts COMMAND land_environment_tests)
 add_executable(land_free_garrison_tests land_free_garrison_tests.cpp)
 target_link_libraries(land_free_garrison_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)
 target_compile_features(land_free_garrison_tests PRIVATE cxx_std_20)
@@ -460,6 +483,14 @@ eawr_target_project_warnings(land_object_script_tests)
 add_test(NAME land_object_script_contracts COMMAND land_object_script_tests)
 set_tests_properties(land_object_script_contracts PROPERTIES TIMEOUT 300)
 
+# #3212: the Lua garrison calls on a land session (queries, entry, exit, workers, checkpoint).
+add_executable(land_garrison_script_tests land_garrison_script_tests.cpp)
+target_link_libraries(land_garrison_script_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform)
+target_compile_features(land_garrison_script_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_garrison_script_tests)
+add_test(NAME land_garrison_script_contracts COMMAND land_garrison_script_tests)
+set_tests_properties(land_garrison_script_contracts PROPERTIES TIMEOUT 300)
+
 add_executable(land_object_script_stock_tests land_object_script_stock_tests.cpp)
 target_link_libraries(land_object_script_stock_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform eawr::platform_live_ai)
 target_compile_features(land_object_script_stock_tests PRIVATE cxx_std_20)
@@ -504,6 +535,8 @@ eawr_add_game_data_test(NAME land_path_battery_smoke COMMAND land_order_measure_
 set_tests_properties(land_path_battery_smoke PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
 eawr_add_game_data_test(NAME land_path_battery_capture_point COMMAND land_order_measure_tests --path-battery naboo reinforcement_point)
 set_tests_properties(land_path_battery_capture_point PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land;batch-only" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_shield_slot_capture_stock COMMAND land_order_measure_tests --path-battery naboo shield_slot)
+set_tests_properties(land_shield_slot_capture_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
 foreach(map IN ITEMS naboo tatooine endor)
     # Group orders traced member by member for the side-by-side comparison with the original.
     eawr_add_game_data_test(NAME land_path_group_${map} COMMAND land_order_measure_tests --path-battery ${map} group)
@@ -550,9 +583,11 @@ target_compile_features(land_factory_buy_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_factory_buy_tests)
 eawr_add_game_data_test(NAME land_factory_buy_stock COMMAND land_factory_buy_tests --installed)
 set_tests_properties(land_factory_buy_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_artillery_drop_stock COMMAND land_factory_buy_tests --artillery)
+set_tests_properties(land_artillery_drop_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 
 add_executable(land_combat_tests land_combat_tests.cpp land_two_seat_tests.cpp)
-target_link_libraries(land_combat_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform eawr::net)
+target_link_libraries(land_combat_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform eawr::net eawr::presentation)
 target_compile_features(land_combat_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_combat_tests)
 add_test(NAME land_combat_contracts COMMAND land_combat_tests)
@@ -563,6 +598,12 @@ eawr_add_game_data_test(NAME land_combat_stock_map COMMAND land_combat_tests --i
 set_tests_properties(land_combat_stock_map PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
 eawr_add_game_data_test(NAME land_walker_stock_map COMMAND land_combat_tests --installed-walker)
 set_tests_properties(land_walker_stock_map PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
+eawr_add_game_data_test(NAME land_torpedo_stock_path COMMAND land_combat_tests --installed-torpedo)
+set_tests_properties(land_torpedo_stock_path PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
+eawr_add_game_data_test(NAME land_grenade_stock_arc COMMAND land_combat_tests --installed-grenade)
+set_tests_properties(land_grenade_stock_arc PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
+eawr_add_game_data_test(NAME land_thrown_bomb_stock COMMAND land_combat_tests --installed-bombs)
+set_tests_properties(land_thrown_bomb_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
 
 # LC-85..87: the land fog grid, reveal circle floor, regrow timer and the grid of every stock land map.
 add_executable(land_fog_tests land_fog_tests.cpp)
@@ -595,6 +636,10 @@ eawr_add_game_data_test(NAME land_start_stock_endor COMMAND land_start_tests --e
 set_tests_properties(land_start_stock_endor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
 eawr_add_game_data_test(NAME land_start_stock_vehicles COMMAND land_start_tests --vehicles-only)
 set_tests_properties(land_start_stock_vehicles PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_start_remake_maps COMMAND land_start_tests --remake-maps)
+set_tests_properties(land_start_remake_maps PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_setup_read_memory COMMAND land_start_tests --setup-memory)
+set_tests_properties(land_setup_read_memory PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900 RUN_SERIAL TRUE)
 
 add_executable(land_formation_tests land_formation_tests.cpp)
 target_link_libraries(land_formation_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform)

@@ -90,8 +90,9 @@ func _process(delta):
 
     @staticmethod
     def lone_stealth_home(directory):
-        # Starting ships take all three orbit slots (#9397), so the story-spawned stealth hero shares one with a ship and
-        # that stack shows no badge (WGUI-92). Without the home system's starting ships it has a slot of its own.
+        # Each story unit relinks the home orbit's first combat fleet into an open slot (WST-40), so a starting ship can come
+        # to share the stealth hero's slot, and that stack shows no badge (WGUI-92). Without the home system's starting ships
+        # the hero keeps a slot of its own.
         import copy
         import xml.etree.ElementTree as ET
         from tools.inventory.corpus import Corpus

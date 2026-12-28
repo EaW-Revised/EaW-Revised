@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/core/flat_id_map.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/diagnostics/gc_memory.hpp"
 #include "eawr/core/record_digest.hpp"
@@ -18,6 +19,7 @@
 
 #include <shared_mutex>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <array>
 #include <functional>
@@ -168,8 +170,12 @@ public:
         std::int64_t frame) const;
     // Prepare last turn's demand using this turn's completed view. Cold keys stay inline.
     void prepare_contributions();
+    // Bounds one pass's work and storage when a script asks for very many distinct (category, attenuator) keys in a turn.
+    // Prepared and cold answers have the same bits, so the value only moves cost.
+    static constexpr std::size_t max_prepared_keys = 256;
     struct QueryCounts {
-        std::size_t prepared_keys{}, queries{}, warm{}, cold{}, repeats{}, cross_player{}, scalar_hits{};
+        // capped_keys: last turn's demand beyond max_prepared_keys, left to the cold path.
+        std::size_t prepared_keys{}, capped_keys{}, queries{}, warm{}, cold{}, repeats{}, cross_player{}, scalar_hits{};
     };
     [[nodiscard]] const QueryCounts& query_counts() const noexcept { return query_counts_; }
     using QueryObserver = void (*)(std::uint64_t tick, std::size_t queried_keys, const QueryCounts&) noexcept;
@@ -179,6 +185,11 @@ public:
     // PG-05: the threat in a rectangle of the objects of `player`'s allies (friendly) or enemies.
     [[nodiscard]] Real force(const Host& host, const WorldView& view, const Rect& rect, std::uint64_t category,
         tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded) const;
+    // WTA-39: the centre of the cell with the most force of `player`'s own side among the cells the rectangle touches, all
+    // categories, health left out. `replace_equal` is the coin an equal cell asks; nullopt when the grid has no such cell.
+    struct DefendedCell { Real x{}, y{}, force{}; };
+    [[nodiscard]] std::optional<DefendedCell> most_defended(const Host& host, const WorldView& view, const Rect& rect,
+        tactical::PlayerId player, const std::function<bool()>& replace_equal) const;
     // PG-09: company power per admitted entry whose rounded base cell is queried.
     [[nodiscard]] Real concentration(const Host& host, const WorldView& view, const Rect& rect,
         std::uint64_t category, tactical::PlayerId player, bool friendly) const;
@@ -206,6 +217,7 @@ private:
         std::vector<ThreatEntry> entries;
         std::int64_t next_service{};
         math::Vec3 last_position{};
+        math::Quat last_rotation{math::identity_quat()};
         bool has_position{};
     };
     void add(const ViewUnit& unit, const Host& host, Tracked& tracked);
@@ -250,6 +262,8 @@ private:
         const Tracked* tracked{};
     };
     void prepare_slots();
+    [[nodiscard]] Real cell_threat(const Host& host, const WorldView& view, std::size_t cell_index, std::uint64_t category,
+        tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded, const Contributions* prepared) const;
     [[nodiscard]] const Contributions* contributions(std::uint64_t category, Real attenuator,
         tactical::PlayerId player) const;
     [[nodiscard]] bool preparing(const Host& host, const WorldView& view) const noexcept {
@@ -709,6 +723,7 @@ struct PlayerEffects {
     std::vector<std::variant<SchedulerEvent, SchedulerRemoval>> scheduler;
     std::vector<authoritative::ScriptCommand> orders; // sequence taken at the commit
     std::map<tactical::PlayerId, math::Fixed> credits; // wallet deltas, summed
+    std::vector<authoritative::ScriptCommand> globals; // WGA-525: GlobalValue writes of the turn's evaluator scripts, in call order
     std::map<sim::EntityId, std::optional<PadReservation>> pads; // net claim per pad; none = released
     std::vector<PendingAttach> attaches;
     // Runtime-index retirements, chronological (the owner already erased the row). Inserts happen at the
@@ -742,7 +757,7 @@ struct PlayerEffects {
     tactical::PlayerId build_cache_reader{};
 
     [[nodiscard]] bool empty() const noexcept {
-        return scheduler.empty() && orders.empty() && credits.empty() && pads.empty() && attaches.empty()
+        return scheduler.empty() && orders.empty() && credits.empty() && globals.empty() && pads.empty() && attaches.empty()
             && index.empty() && operations == 0 && invalidations.empty() && revisions == 0
             && diagnostics.empty() && producer_candidates == 0 && pad_queries == 0 && pad_open.empty()
             && tasks_revision == 0;
@@ -750,7 +765,7 @@ struct PlayerEffects {
     // Back to a fresh turn, keeping the vectors' capacity.
     void clear(tactical::PlayerId player) noexcept {
         owner = player;
-        scheduler.clear(); orders.clear(); credits.clear(); pads.clear(); attaches.clear(); index.clear();
+        scheduler.clear(); orders.clear(); credits.clear(); globals.clear(); pads.clear(); attaches.clear(); index.clear();
         operations = 0; foreign_operations.clear(); foreign_players.clear(); pad_queries = 0; pad_open.clear();
         invalidations.clear(); revisions = 0; scope_depth = 0; diagnostics.clear();
         work = {}; producer_candidates = 0; reads = {};
@@ -1053,6 +1068,15 @@ public:
     [[nodiscard]] bool startup_perception_pending(tactical::PlayerId player, std::uint64_t instance) const {
         return startup_perception_ && startup_perception_(player, instance);
     }
+    // WGA-496 for the perception evaluators: a player whose galactic AI has not initialized yet has no perception value, whichever
+    // player's equation runs the evaluator. The galactic lifecycle owns the flags; a tactical engine installs no reader.
+    struct PendingAiReader {
+        std::function<bool(tactical::PlayerId)> pending; // is this player's AI still waiting for its first service
+        std::function<std::size_t()> count;              // how many are
+    };
+    void set_pending_ai_reader(PendingAiReader reader) { pending_ai_ = std::move(reader); }
+    [[nodiscard]] bool ai_pending(tactical::PlayerId player) const { return pending_ai_.pending && pending_ai_.pending(player); }
+    [[nodiscard]] std::size_t ai_pending_count() const { return pending_ai_.count ? pending_ai_.count() : 0; }
     [[nodiscard]] std::uint64_t galactic_chain_owner(std::uint64_t instance) const;
     [[nodiscard]] core::Result<void> retire_galactic_provider(tactical::PlayerId, authoritative::ScriptScheduler&);
 
@@ -1096,6 +1120,9 @@ public:
     [[nodiscard]] const WorldView* completed_view() const;
     [[nodiscard]] const Target* target(std::uint64_t id) const;
     [[nodiscard]] const Target* target_of_object(sim::EntityId object) const;
+    // target_of_object for every object at once: each object's target, the lowest target id first. Valid until the target
+    // records change; for a caller that asks about many objects.
+    [[nodiscard]] core::FlatIdMap<const Target*> object_targets() const;
     [[nodiscard]] const TaskForce* taskforce(std::uint64_t id) const;
     [[nodiscard]] const Plan* plan_of_instance(std::uint64_t instance) const;
     [[nodiscard]] const Plan* plan(std::uint64_t id) const;
@@ -1134,7 +1161,37 @@ public:
     using GlobalValues = std::map<std::string, GlobalScalar, std::less<>>;
     [[nodiscard]] std::optional<authoritative::Value> global_value(const std::string& name) const;
     [[nodiscard]] static authoritative::Value global_value_of(const GlobalScalar&);
+    [[nodiscard]] std::optional<GlobalScalar> visible_global(const std::string& name) const; // what global_value() answers, as kept
     void commit_global_values(authoritative::ServiceReport&);
+    // WGA-525: a GlobalValue.Set of an evaluator script that a galactic player's own decision asks joins that player's staged
+    // effects. False (nothing kept) for any other caller and for a value the registry cannot hold.
+    [[nodiscard]] bool stage_evaluator_global(const authoritative::ScriptCommand&) const;
+    // The lifecycle manager asks its template triggers and budget weights outside an engine turn. This names the player the answer
+    // decides for; the writes wait in that player's effects for the barrier's commit like those of a turn.
+    class DecidingPlayer {
+    public:
+        DecidingPlayer(Engine&, tactical::PlayerId) noexcept;
+        ~DecidingPlayer();
+        DecidingPlayer(const DecidingPlayer&) = delete;
+        DecidingPlayer& operator=(const DecidingPlayer&) = delete;
+    private:
+        const Engine* previous_engine_{};
+        PlayerEffects* previous_effects_{};
+    };
+    // While it lives, global_value() on this thread answers with the current turn's own staged writes first, and notes each name
+    // with its answer in `reads` when one is given. Only the evaluator host opens it, around one call: a plan script's read must
+    // not depend on the thread its chain runs on.
+    using GlobalReads = std::vector<std::pair<std::string, std::optional<GlobalScalar>>>;
+    class EvaluatorGlobals {
+    public:
+        explicit EvaluatorGlobals(const Engine*, GlobalReads* reads = nullptr) noexcept;
+        ~EvaluatorGlobals();
+        EvaluatorGlobals(const EvaluatorGlobals&) = delete;
+        EvaluatorGlobals& operator=(const EvaluatorGlobals&) = delete;
+    private:
+        const Engine* previous_{};
+        GlobalReads* previous_reads_{};
+    };
     // W1 S5 (async lane): the AI's own GlobalValue writes since the last take, in commit order (no value = deleted). The window
     // publishes them; the world merges them into the story-owned store when the publication becomes visible.
     using GlobalWrite = std::pair<std::string, std::optional<GlobalScalar>>;
@@ -1164,6 +1221,8 @@ public:
     [[nodiscard]] bool runs_player(tactical::PlayerId player) const;
     // GS-11: whether a target matches application flags (upper-case names) for the player.
     [[nodiscard]] bool target_matches(tactical::PlayerId player, const std::set<std::string>& flags, const Target* target) const;
+    // The first seller of `type` the player may buy from now. A pure read of the index this barrier prepared; asking
+    // before that throws. A galactic engine never prepares it: its producers come from the galactic selection.
     [[nodiscard]] sim::EntityId producer(tactical::PlayerId player, tactical::TypeId type,
         sim::EntityId preferred = 0) const;
     [[nodiscard]] const tactical::BuildOption* build_option(tactical::PlayerId player, tactical::TypeId type,
@@ -1172,7 +1231,9 @@ public:
         std::uint64_t entities{};
         std::uint64_t candidates{};
     };
-    [[nodiscard]] ProducerWork producer_work() const noexcept { return producer_work_; }
+    [[nodiscard]] ProducerWork producer_work() const noexcept {
+        return {producer_entities_, producer_candidates_.load(std::memory_order_relaxed)};
+    }
     struct InputCounts {
         std::uint64_t view_rows{}, producer_entities{}, producer_prepasses{}, pad_rows{}, pad_prepasses{}, pad_queries{}, late_prepasses{};
     };
@@ -1300,6 +1361,8 @@ private:
     [[nodiscard]] core::Result<void> settle_galactic_attaches(PlayerAi& player, authoritative::ScriptScheduler& scripts);
     // The running turn's effects, or null when the caller writes directly (serial phases, other threads).
     [[nodiscard]] PlayerEffects* staged() const noexcept;
+    // Where an evaluator's writes go: the bound turn, else the player a DecidingPlayer names.
+    [[nodiscard]] PlayerEffects* evaluator_effects() const noexcept;
     // Applies every player's staged effects in ascending player order (the serial boundary after the loop).
     [[nodiscard]] core::Result<void> commit_effects(authoritative::ScriptScheduler& scripts);
     // Drops a player's staged turn without applying it. The revision counts it staged still move the
@@ -1333,7 +1396,8 @@ private:
     void apply_native_record_changed(std::uint32_t owner, std::uint32_t kind, std::uint64_t key);
     EffectCounts effect_totals_;
     EffectCounts effect_tick_;
-    void prepare_producers(const sim::PartitionExecutor* executor = nullptr) const;
+    void prepare_producers(const sim::PartitionExecutor* executor = nullptr);
+    void reset_producers();
     // Perception.
     void prepare_station_levels(const sim::PartitionExecutor*);
     struct PadInput {
@@ -1441,6 +1505,7 @@ private:
     void service_order_locks();
     [[nodiscard]] math::Vec3 ideal_attack_position(const ViewUnit& target, Real side, tactical::PlayerId player) const;
     void emit_call(const Plan& plan, const TaskForce& taskforce, std::string_view event, authoritative::ValueList arguments);
+    void emit_ability_finished(const Plan& plan, const TaskForce& taskforce, sim::EntityId unit);
     void emit_thread_event(const Plan& plan, const TaskForce& taskforce, std::string_view event,
         authoritative::ValueList arguments);
     void order_block(Block& block, const TaskForce& taskforce, const Plan& plan);
@@ -1498,6 +1563,7 @@ private:
     bool native_provider_threw_{};
     std::function<bool(tactical::PlayerId)> galactic_retired_;
     std::function<bool(tactical::PlayerId, std::uint64_t)> startup_perception_;
+    PendingAiReader pending_ai_;
     bool native_phase_abandoned_{};
     void enable_native_records();
     void refresh_native_records() noexcept;
@@ -1525,9 +1591,12 @@ private:
     std::shared_ptr<Host> host_;
     std::shared_ptr<tactical_ai_detail::ScriptEvaluators> script_evaluators_;
     std::function<tactical_ai_detail::ScriptEvaluators*()> script_evaluator_reader_;
-    mutable bool producers_prepared_{};
-    mutable std::map<std::pair<tactical::PlayerId, tactical::TypeId>, std::vector<sim::EntityId>> producers_;
-    mutable ProducerWork producer_work_{};
+    // The sellers of each (player, type). Filled only by prepare_producers in the serial barrier, so that producer() is a
+    // pure read for whoever runs in a player turn or on a script worker.
+    bool producers_prepared_{};
+    std::map<std::pair<tactical::PlayerId, tactical::TypeId>, std::vector<sim::EntityId>> producers_;
+    std::uint64_t producer_entities_{};
+    mutable std::atomic<std::uint64_t> producer_candidates_{}; // work counter only, never read by a decision
     mutable InputCounts input_counts_{};
     bool player_inputs_active_{};
     bool galactic_deferred_{}; // S9a: galactic turns' effects wait for commit_galactic_events
@@ -1551,9 +1620,13 @@ private:
     // Incrementally published by serial mutations; adapters and bindings only read it. Never encoded.
     struct RuntimeIndex {
         std::map<std::uint64_t, tactical::PlayerId> plans, taskforces, blocks, instances;
+        // The lowest target ID of each object (0: the first region), what a walk over targets_ in ID order finds first.
+        // Target rows never leave the table and never change their object, so an insertion is the only update.
+        std::map<sim::EntityId, std::uint64_t> targets;
     };
     RuntimeIndex runtime_index_;
     void rebuild_runtime_index();
+    void index_target(const Target& target);
     template<class T> static T* runtime_row(std::map<std::uint64_t, T>& rows, std::uint64_t id) {
         const auto found = rows.find(id); return found == rows.end() ? nullptr : &found->second;
     }
@@ -1638,6 +1711,7 @@ private:
     // This tick's first hit on each object: (attacker, deliberate) (EX-44).
     std::map<sim::EntityId, std::pair<sim::EntityId, bool>> last_hits_;
     GlobalValues globals_;
+    std::vector<core::LoadNote> staged_global_notes_; // refused evaluator writes, reported with the next service report
     std::vector<GlobalWrite> global_writes_; // W1 S5: not saved (taken at the window's commit, cleared at each attempt)
     std::vector<PlanRecord> records_;
     std::vector<TickCost> costs_;

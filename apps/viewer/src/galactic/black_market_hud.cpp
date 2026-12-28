@@ -281,14 +281,23 @@ void GalacticMode::State::update_black_market_hud() {
     }
     for (std::size_t slot = 0; slot < surface.choices.size(); ++slot) {
         auto* button = surface.choices[slot].second; position(button, surface.choices[slot].first);
-        button->set_hit_rect({{}, button->get_size()}); button->hide();
+        button->set_hit_rect({{}, button->get_size()});
         market_menu.bindings[slot].reset();
     }
     if (surface.close) {
         position(surface.close, surface.close_name); surface.close->set_hit_rect({{}, surface.close->get_size()});
         surface.close->set_disabled(!enabled);
     }
-    if (!available) return;
+    // A row that still sells the same offer keeps its button shown and enabled through the re-layout, so a press in progress
+    // releases into its action (as #7357); only the rows without an offer hide.
+    const auto hide_unbound = [&] {
+        for (std::size_t slot = 0; slot < surface.choices.size(); ++slot) {
+            if (market_menu.bindings[slot]) continue;
+            surface.choices[slot].second->hide();
+            static_cast<void>(market_menu.slots.show(slot, {}));
+        }
+    };
+    if (!available) { hide_unbound(); return; }
     const auto text = [&](const std::string& name, const std::string& value) {
         const auto found = surface.labels.find(name);
         if (found == surface.labels.end()) return;
@@ -352,7 +361,10 @@ void GalacticMode::State::update_black_market_hud() {
         const auto art = market_menu.art.find(offer.item);
         if (art == market_menu.art.end()) { ++market_menu.omitted; continue; }
         market_menu.bindings[slot] = offer;
-        auto* button = surface.choices[slot].second; button->show();
+        auto* button = surface.choices[slot].second;
+        if (!market_menu.slots.show(slot, viewer::galactic::MenuOffer{market_menu.facts->preparation, offer.index, offer.item, offer.price.raw()}))
+            button->set_disabled(true); // the held press was made on another offer
+        button->show();
         button->set_icon_texture(command_texture(art->second.icon));
         // The live host executes a choice (choose_black_market); only owned and unaffordable offers are off (WGEP-141).
         button->set_disabled(!enabled || offer.owned || !offer.affordability_available || !offer.affordable);
@@ -369,6 +381,7 @@ void GalacticMode::State::update_black_market_hud() {
                 label->second->add_theme_color_override("font_color", Color(1.0F, 0.0F, 0.0F));
         }
     }
+    hide_unbound();
     market_menu.shown_item = 0; // refresh text/layout on the next admitted hover service
 }
 void GalacticMode::State::service_black_market_encyclopedia() {

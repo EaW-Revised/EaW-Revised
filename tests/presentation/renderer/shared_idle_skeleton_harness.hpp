@@ -6,15 +6,20 @@
 #endif
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include "instance_lookup.hpp"
+#include "bone_placement.hpp"
+#include "fade_order.hpp"
+#include <set>
 #include <vector>
 #include "eawr/presentation/skin_pose.hpp"
 using namespace eawr::presentation;
+namespace detail = eawr::presentation::godot_backend::detail;
 namespace sim { using EntityId = std::uint64_t; using AssetId = std::uint64_t; }
 struct RID { int id{}; bool is_valid() const { return id != 0; } friend bool operator==(RID, RID) = default; };
 struct Transform3D {
@@ -47,6 +52,9 @@ struct RenderingServer {
     Transform3D skeleton_bone_get_transform(RID r, int n) { return skeletons.at(r.id).at(n); }
     void skeleton_bone_set_transform(RID r, int n, const Transform3D& m) { skeletons.at(r.id).at(n) = m; }
     void instance_attach_skeleton(RID i, RID r) { attached[i.id] = r.id; }
+    std::map<int, int> bases;
+    void instance_set_base(RID i, RID mesh) { bases[i.id] = mesh.id; }
+    void instance_geometry_set_material_override(RID, RID) {} // no object fades in this fixture
     void instance_set_visible(RID i, bool visible) { visibility[i.id] = visible; }
     void instance_set_transform(RID i, const Transform3D& t) { transforms[i.id] = t; ++transform_writes[i.id]; }
     void free_rid(RID r) {
@@ -73,20 +81,23 @@ inline bool authored_fighter(int) { return false; } inline void begin_fighter_fr
 struct Work { double binding_cpu_ms{}; int bindings{}; }; inline Work fighter_work;
 }
 struct Engine { static Engine* get_singleton() { static Engine e; return &e; } std::uint64_t get_process_frames() { return 0; } };
+namespace godot { using ::Engine; }
 enum class IdleDisturbance : std::uint8_t { missing_instance, bind_failed, asset_mismatch, billboard, other_bind, cleared, copied, removed, replaced };
 struct GodotRenderer { struct Impl {
     struct SharedIdleSkeleton { RID rid; std::uint64_t group{}; std::vector<animation::Matrix> palette;
         std::vector<std::uint8_t> valid_bones; ~SharedIdleSkeleton(); };
     struct SharedIdlePlan { std::size_t surfaces{}; std::vector<std::uint8_t> used; };
+    struct TranslatedValues { Transform3D bone; };
     struct Instance { sim::AssetId asset_id{}; RID rid, skeleton; std::shared_ptr<SharedIdleSkeleton> shared_idle_skeleton; bool reserved_proxy{}, visible{true};
-        bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}; int category_role{}; std::uint64_t idle_group{};
-        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; int placement{}; };
+        bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}, faded_out{}; int category_role{}; std::uint64_t idle_group{};
+        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; int placement{};
+        RID second_material; float opacity{1.0F}; std::shared_ptr<TranslatedValues> translated_values; bool translated_groupable{}, translation_failed{}; };
     struct { void activate(int) {} void erase(int) {} } presence_; // No submissions in this lifetime fixture.
     static Transform3D world_transform(const Instance& instance) noexcept {
         return instance.rigid_bone >= 0 ? instance.object_transform * instance.bone_transform : instance.object_transform;
     }
     struct Resource { std::vector<int> billboard_modes; std::vector<std::uint8_t> skin_used_bones;
-        bool skinned{true}; std::size_t bone_count{2}; std::int32_t rigid_bone{-1}; };
+        bool skinned{true}; std::size_t bone_count{2}; std::int32_t rigid_bone{-1}; RID mesh{}; };
     struct PendingPose { sim::AssetId asset_id{}; std::vector<animation::Matrix> palette;
         std::shared_ptr<const SkinPosePalette<Transform3D>> prepared; std::uint64_t idle_group{};
         const auto& active_palette() const { return prepared ? prepared->palette : palette; } };
@@ -105,7 +116,22 @@ struct GodotRenderer { struct Impl {
     SkinPoseWork skin_work_{}; SkinWriteCensus skin_census_{}; bool skin_profile_{}, skin_batch_active_{true};
     void prepare_shared_idle_surface(std::uint64_t, sim::EntityId, sim::AssetId);
     static void release_instance_skeleton(RenderingServer*, Instance&);
+    static void retire_replaced_skeleton(RenderingServer&, Instance&);
     static void detach_shared_idle(RenderingServer&, Instance&);
+    void give_skeleton(RenderingServer&, Instance&, const std::vector<animation::Matrix>&);
+    std::set<sim::AssetId> translated;
+    bool batch_translated_asset(sim::AssetId asset) const { return translated.contains(asset); }
+    bool translation_{true};
+    std::uint64_t translated_frame_{}; // the last submission was in this frame, so no other one follows a pose
+    void follow_pose(sim::EntityId, const Resource&);
+    // The world matrix that an effect without the engine's own gets from us, as the submission or a pose wrote it last.
+    std::map<sim::EntityId, Transform3D> registers;
+    void update_translation(RenderingServer&, sim::EntityId entity, Instance& instance, const Resource&) {
+        if (!batch_translated_asset(instance.asset_id)) return;
+        if (!instance.translated_values) instance.translated_values = std::make_shared<TranslatedValues>();
+        instance.translated_values->bone = instance.bone_transform;
+        registers[entity] = world_transform(instance);
+    }
     core::Result<void> bind_skin_pose(sim::EntityId, sim::AssetId, const Resource&, std::shared_ptr<const SkinPosePalette<Transform3D>>, std::uint64_t);
     core::Result<void> bind_skin_pose_body(sim::EntityId, sim::AssetId, const Resource&, std::shared_ptr<const SkinPosePalette<Transform3D>>, std::uint64_t);
     std::vector<std::uint64_t> idle_disturbed_;
@@ -132,10 +158,28 @@ struct GodotRenderer { struct Impl {
     void bind_instance_skin(RenderingServer&, Instance&, const Resource&, const PendingPose*, SkinWriteCensus* = nullptr, bool = false);
     void clear_skin_pose(sim::EntityId);
     void set_instance_visible(sim::EntityId, bool);
+    void note_billboard_candidate(sim::EntityId, sim::AssetId) {}
+    void note_bounds(Instance&, const Resource&) {}
+    void note_sort_place(RenderingServer&, sim::EntityId, Instance&, const Resource&) const {}
+    void apply_unit_opacity(RenderingServer&, sim::EntityId, Instance&) {}
+    bool skeleton_free_piece(sim::AssetId, const Resource& resource) const { return resource.skinned && resource.rigid_bone >= 0; }
+    struct Source { sim::EntityId entity_id{}; sim::AssetId asset_id{}; };
+    // The submission's branch for an entity whose asset changed, taken from the renderer source.
+    void replace_asset(RenderingServer* rendering, const Source source) {
+        const auto instance = instances_.find(source.entity_id);
+        const Resource* resource = &resources_.at(source.asset_id);
+__REPLACE__
+    }
 __VISIBILITY__
+    detail::FadingObjects fading_objects_;
+    void fading_part_returned(sim::EntityId);
+    void follow_fading_objects() {} // the engine's own signal before a picture
     void refresh_billboards(RenderingServer&, sim::EntityId, Instance&, const Resource&) {}
     std::map<sim::EntityId, int> marks;
     void batch_mark(sim::EntityId entity) { ++marks[entity]; }
+    // Parking out of view is covered by population_index_contracts; here every place is sent.
+    struct { void forget(Instance&) {} } parked_;
+    void send_place(RenderingServer& rendering, Instance& instance) { rendering.instance_set_transform(instance.rid, world_transform(instance)); }
     std::map<int, int> slot_writes;
     void batch_write_transform(sim::EntityId, const Instance& instance) { ++slot_writes[instance.rid.id]; }
     // Records what is still alive when a removal tells batching to forget the piece: the order matters.
@@ -227,11 +271,10 @@ int main() {
     begin(); plan(1); r.prepare_shared_idle_surface(1, 2, 2);
     bind(1, x); bind_asset(2, 2, x);
 
-    // The replacement funnel releases one reference without freeing the other.
-    const auto old_attachment = s.attached.at(2);
-    r.release_instance_skeleton(&s, r.instances_.at(2));
+    // The replacement funnel releases one reference without freeing the other, and lets go of it first.
+    r.retire_replaced_skeleton(s, r.instances_.at(2));
     assert(!r.instances_.at(2).skeleton.is_valid());
-    assert(s.attached.at(2) == old_attachment); // replacement reattaches next
+    assert(s.attached.at(2) == 0);
     attached(1);
     assert(s.skeletons.at(shared.id) == x->palette);
     // The replacement constructor must restore the retained pose even if its
@@ -477,4 +520,176 @@ int main() {
         r.bind_instance_skin(s, piece, r.resources_.at(40), &r.skin_poses_.at(140), nullptr, false);
         assert(piece.rigid_bone == -1 && piece.skeleton.is_valid());
     }
+
+    // SAC-38: a translated piece on one bone keeps its place without a skeleton while the bone turns and shifts, and poses
+    // its vertices again from the first bone that does anything else. Our own effects never need that.
+    for (const bool translated : {true, false}) {
+        const int asset = translated ? 42 : 43, id = translated ? 142 : 143;
+        r.resources_[asset] = {{}, {0, 1}}; r.resources_[asset].rigid_bone = 1;
+        if (translated) r.translated.insert(asset);
+        r.instances_[id] = {static_cast<sim::AssetId>(asset), RID{id}, RID{}, {}};
+        auto& piece = r.instances_.at(id);
+        piece.object_transform.value[12] = 100;
+        const auto pose = [&](const animation::Matrix& bone) {
+            auto p = make(0, 0); p->palette[0] = Transform3D().value; p->palette[1] = bone;
+            assert(r.bind_skin_pose(id, asset, r.resources_.at(asset), p, 0));
+        };
+        animation::Matrix turned{0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 3, 4, 5, 1};
+        r.bind_instance_skin(s, piece, r.resources_.at(asset), nullptr, nullptr, true);
+        pose(turned);
+        assert(piece.rigid_bone == 1 && !piece.skeleton.is_valid() && piece.bone_transform == turned);
+        const int writes = s.transform_writes[id];
+        auto hidden = turned; hidden[0] = hidden[1] = hidden[4] = hidden[5] = hidden[10] = 0; // scaled to nothing
+        piece.batch_group = translated ? 4U : 0U;
+        pose(hidden);
+        if (!translated) { assert(piece.rigid_bone == 1 && !piece.skeleton.is_valid()); continue; }
+        assert(piece.rigid_bone == -1 && piece.bone_transform == Transform3D());
+        attached(id);
+        assert(s.skeletons.at(piece.skeleton.id)[0] == Transform3D() && s.skeletons.at(piece.skeleton.id)[1] == hidden);
+        assert(s.transform_writes[id] == writes); // the group writes the place when the piece leaves it
+        piece.batch_group = 0;
+        pose(turned); // back to a plain turn: it stays with its skeleton
+        assert(piece.rigid_bone == -1 && s.skeletons.at(piece.skeleton.id)[1] == turned);
+        // Outside a group the place becomes the object's own at once. A pose that is already there when the piece is made counts.
+        auto grown = turned; grown[0] = 0; grown[1] = 2;
+        pose(grown);
+        r.release_instance_skeleton(&s, piece);
+        r.bind_instance_skin(s, piece, r.resources_.at(asset), &r.skin_poses_.at(id), nullptr, true);
+        attached(id);
+        assert(piece.rigid_bone == -1 && s.transforms.at(id) == piece.object_transform);
+    }
+    // SAC-36: a part whose bone first moves and then scales ends like a part that only ever had the scale, with its skeleton and with the
+    // world matrix that its effect gets from us. The submission comes before the poses, as in the unit preview. Alone and in a group, on
+    // the short way of a pose and on the long one.
+    for (const bool census : {true, false}) for (const std::uint32_t group : {0U, 4U}) {
+        render_categories::enabled = r.skin_batch_active_ = census;
+        for (const int asset : {44, 45}) {
+            r.resources_[asset] = {{}, {0, 1}}; r.resources_[asset].rigid_bone = 1;
+            r.translated.insert(asset);
+        }
+        const animation::Matrix moved{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1}, grown{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1};
+        const int first = 200 + (census ? 0 : 10) + static_cast<int>(group) * 5;
+        const auto pose = [&](const int id, const int asset, const animation::Matrix& bone) {
+            auto p = make(0, 0); p->palette[0] = Transform3D().value; p->palette[1] = bone;
+            assert(r.bind_skin_pose(id, asset, r.resources_.at(asset), p, 0));
+        };
+        const auto submitted = [&](const int id) -> auto& {
+            r.instances_[id] = {44, RID{id}, RID{}, {}};
+            auto& piece = r.instances_.at(id);
+            piece.object_transform.value[12] = 100;
+            r.bind_instance_skin(s, piece, r.resources_.at(44), nullptr, nullptr, true);
+            r.update_translation(s, id, piece, r.resources_.at(44));
+            piece.batch_group = group;
+            return piece;
+        };
+        auto& scaled = submitted(first);
+        pose(first, 44, grown);
+        auto& both = submitted(first + 1);
+        pose(first + 1, 44, moved);
+        assert(both.rigid_bone == 1 && r.registers.at(first + 1).value[12] == 110);
+        pose(first + 1, 44, grown);
+        assert(scaled.rigid_bone == -1 && both.rigid_bone == -1);
+        assert(s.skeletons.at(both.skeleton.id) == s.skeletons.at(scaled.skeleton.id));
+        assert(r.registers.at(first + 1) == r.registers.at(first) && r.registers.at(first) == scaled.object_transform);
+        if (!group) assert(s.transforms.at(first + 1) == s.transforms.at(first));
+        // Taken away, a pose leaves the matrix of a part that never had one.
+        auto& rested = submitted(first + 2);
+        pose(first + 2, 44, moved);
+        r.clear_skin_pose(first + 2);
+        assert(rested.rigid_bone == 1 && r.registers.at(first + 2) == rested.object_transform);
+        // The way back from a skeleton to the bone is another model. It starts without the old values.
+        both.batch_group = 0;
+        r.replace_asset(&s, {static_cast<sim::EntityId>(first + 1), 45});
+        assert(both.rigid_bone == 1 && !both.skeleton.is_valid() && !both.translated_values);
+        r.update_translation(s, first + 1, both, r.resources_.at(45));
+        assert(r.registers.at(first + 1) == both.object_transform);
+        pose(first + 1, 45, moved);
+        assert(r.registers.at(first + 1).value[12] == 110);
+    }
+    render_categories::enabled = false;
+    r.skin_batch_active_ = true;
+    // SAC-33: the parts of a fading ship are hidden for a picture and shown again with the strength they had. They get new ranks, so
+    // two ships never share one.
+    {
+        const std::array<sim::EntityId, 2> one{230, 231}, other{232, 233};
+        for (const auto id : {230, 231, 232, 233}) {
+            r.instances_[id] = {1, RID{id}, RID{}, {}};
+            r.instances_.at(id).opacity = 0.5F;
+        }
+        r.fading_objects_.set(one, 0.5F);
+        r.fading_objects_.set(other, 0.5F);
+        std::map<sim::EntityId, float> ranks;
+        const auto picture = [&](const float apart) {
+            ranks.clear();
+            r.fading_objects_.order<sim::EntityId>(
+                [&](const sim::EntityId id) -> std::optional<detail::FadingObjects::Drawn<sim::EntityId>> {
+                    if (!r.instances_.at(id).visible) return {};
+                    return {{id < 232 ? 0.0F : apart, true, id}};
+                },
+                [&](const sim::EntityId id, const std::optional<float> offset) { ranks[id] = *offset - (id < 232 ? 0.0F : apart); });
+        };
+        using Ranks = std::map<sim::EntityId, float>;
+        picture(-10.0F);
+        assert((ranks == Ranks{{230, 0.0F}, {231, 1.0F}, {232, 2.0F}, {233, 3.0F}}));
+        for (const auto id : one) r.set_instance_visible(id, false);
+        picture(10.0F);
+        assert((ranks == Ranks{{232, 0.0F}, {233, 1.0F}}));
+        for (const auto id : other) r.set_instance_visible(id, false);
+        picture(10.0F);
+        assert(ranks.empty() && r.fading_objects_.idle());
+        for (const auto id : {230, 231, 232, 233}) r.set_instance_visible(id, true);
+        assert(!r.fading_objects_.idle());
+        picture(10.0F);
+        assert((ranks == Ranks{{232, 0.0F}, {233, 1.0F}, {230, 2.0F}, {231, 3.0F}}));
+        for (const auto id : one) r.fading_objects_.forget(id);
+        for (const auto id : other) r.fading_objects_.forget(id);
+    }
+    {
+        using eawr::presentation::godot_backend::detail::turns_and_shifts;
+        const animation::Matrix rest = Transform3D().value;
+        assert(turns_and_shifts(rest));
+        auto bone = rest; bone[0] = 1.0002F; assert(turns_and_shifts(bone));
+        bone = rest; bone[5] = 1.01F; assert(!turns_and_shifts(bone));
+        bone = rest; bone[10] = -1; assert(!turns_and_shifts(bone));       // mirrored
+        bone = rest; bone[4] = 0.01F; assert(!turns_and_shifts(bone));     // sheared
+        bone = rest; bone[13] = std::numeric_limits<float>::infinity(); assert(!turns_and_shifts(bone));
+        bone[13] = 0; bone[0] = std::numeric_limits<float>::quiet_NaN(); assert(!turns_and_shifts(bone));
+    }
+
+    // A replaced asset never leaves its instance attached to the freed skeleton: an unskinned or a rigid asset
+    // attaches none, a skinned one attaches its own.
+    r.resources_[60] = {{}, {1, 1}};
+    r.resources_[61] = {{}, {}, false, 0, -1, RID{610}};
+    r.resources_[62] = {{}, {0, 1}, true, 2, 1, RID{620}};
+    r.resources_[63] = {{}, {1, 1}, true, 2, -1, RID{630}};
+    for (const int asset : {61, 62, 63}) {
+        r.instances_[160] = {60, RID{160}, RID{}, {}};
+        auto& piece = r.instances_.at(160);
+        r.bind_instance_skin(s, piece, r.resources_.at(60), nullptr);
+        const auto old = piece.skeleton;
+        assert(old.is_valid() && s.attached.at(160) == old.id);
+        r.replace_asset(&s, {160, static_cast<sim::AssetId>(asset)});
+        assert(!s.skeletons.contains(old.id) && s.bases.at(160) == asset * 10);
+        assert(s.attached.at(160) == piece.skeleton.id && piece.skeleton.is_valid() == (asset == 63));
+        assert(piece.rigid_bone == (asset == 62 ? 1 : -1));
+        r.remove_instance(&s, r.instances_.find(160));
+    }
+
+    // A refused shared bind keeps the pose that was really shown. An out-of-range rigid bone makes the upload refuse.
+    for (int id = 170; id <= 171; ++id) {
+        r.instances_[id] = {60, RID{id}, RID{}, {}};
+        r.bind_instance_skin(s, r.instances_.at(id), r.resources_.at(60), nullptr);
+    }
+    shared_idle_group = 17;
+    const auto plan_pair = [&] { begin(); for (int id = 170; id <= 171; ++id) r.prepare_shared_idle_surface(17, id, 60); };
+    plan_pair(); bind_asset(170, 60, x); bind_asset(171, 60, x);
+    plan_pair(); r.instances_.at(170).rigid_bone = 9;
+    assert(!r.bind_skin_pose(170, 60, r.resources_.at(60), y, 17));
+    assert(r.skin_poses_.at(170).prepared == x && r.skin_poses_.at(170).asset_id == 60);
+    assert(s.skeletons.at(r.instances_.at(170).skeleton.id) == x->palette);
+    const int marks_refused = r.marks[170];
+    r.instances_.at(170).rigid_bone = -1;
+    plan_pair(); bind_asset(170, 60, y); bind_asset(171, 60, y);
+    assert(r.marks[170] == marks_refused + (hull_batching::enabled ? 1 : 0));
+    assert(s.skeletons.at(r.instances_.at(170).skeleton.id) == y->palette);
 }

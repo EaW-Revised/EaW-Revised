@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -112,11 +113,16 @@ public:
     [[nodiscard]] bool nebula_fogged(const std::size_t index) const override {
         return in_nebula_ && !players_[index].sees_in_nebula;
     }
-    [[nodiscard]] std::vector<tactical::OpportunityCandidate> candidates(const std::size_t index) override {
-        std::vector<tactical::OpportunityCandidate> result;
-        for (const auto& entry : players_[index].stream) {
-            tactical::OpportunityCandidate candidate;
-            candidate.id = id(text(entry, "id"));
+    [[nodiscard]] std::span<const eawr::sim::EntityId> candidates(const std::size_t index) override {
+        listed_.clear();
+        for (const auto& entry : players_[index].stream) listed_.push_back(id(text(entry, "id")));
+        return listed_;
+    }
+    [[nodiscard]] tactical::OpportunityCandidate candidate(const eawr::sim::EntityId listed) const override {
+        tactical::OpportunityCandidate candidate;
+        candidate.id = listed;
+        if (const auto* found = find(listed)) {
+            const auto& entry = *found;
             candidate.suitable = flag(entry, "model_present") && flag(entry, "valid_target_type") && !flag(entry, "in_limbo")
                 && !flag(entry, "dead") && !(flag(entry, "stealth_hidden") && !flag(entry, "shooter_can_target_stealth"))
                 && !flag(entry, "marker_object") && flag(entry, "hero_clash_compatible") && !flag(entry, "in_transport")
@@ -126,9 +132,8 @@ public:
             const auto priority = number(entry, "priority");
             if (priority.raw() != -one) candidate.priority = priority;
             candidate.opportunity_fire_disabled = flag(entry, "opportunity_fire_disabled_on_candidate");
-            result.push_back(candidate);
         }
-        return result;
+        return candidate;
     }
     [[nodiscard]] bool aim_acceptable(const tactical::OpportunityCandidate& candidate) override {
         const auto* entry = find(candidate.id);
@@ -168,6 +173,7 @@ private:
     }
 
     std::map<std::string, eawr::sim::EntityId>& ids_;
+    std::vector<eawr::sim::EntityId> listed_;
     std::vector<Slot> players_;
     Fixed range_{};
     bool turret_{};
@@ -231,6 +237,50 @@ void test_note_cases(const std::filesystem::path& path) {
 }
 
 // --- Session cases -----------------------------------------------------------------------------
+// #5906: the scan looks at a candidate only when it reaches it, and the aim test (which may draw) sees the same candidates
+// in the same order as before.
+void test_scan_stops_at_first_choice() {
+    class Listed final : public tactical::OpportunityWorld {
+    public:
+        // Priorities by ID from 1; nothing for a candidate the scan must skip.
+        explicit Listed(std::vector<std::optional<Fixed>> priorities) : priorities_(std::move(priorities)) {
+            for (std::size_t index = 0; index < priorities_.size(); ++index) ids_.push_back(index + 1);
+        }
+        [[nodiscard]] std::size_t player_count() const override { return 1; }
+        [[nodiscard]] tactical::PlayerRelation relation(std::size_t) const override { return tactical::PlayerRelation::hostile; }
+        [[nodiscard]] bool nebula_fogged(std::size_t) const override { return false; }
+        [[nodiscard]] std::span<const eawr::sim::EntityId> candidates(std::size_t) override { return ids_; }
+        [[nodiscard]] tactical::OpportunityCandidate candidate(const eawr::sim::EntityId id) const override {
+            looked_at.push_back(id);
+            tactical::OpportunityCandidate candidate;
+            candidate.id = id;
+            candidate.suitable = candidate.eligible = true;
+            candidate.priority = priorities_[static_cast<std::size_t>(id - 1)];
+            return candidate;
+        }
+        [[nodiscard]] bool aim_acceptable(const tactical::OpportunityCandidate& candidate) override {
+            aimed.push_back(candidate.id);
+            return true;
+        }
+        [[nodiscard]] bool attempt(eawr::sim::EntityId, bool) override { return true; }
+        [[nodiscard]] std::uint32_t draw_player_start(std::uint32_t) override { return 0; }
+        mutable std::vector<eawr::sim::EntityId> looked_at;
+        std::vector<eawr::sim::EntityId> aimed;
+
+    private:
+        std::vector<std::optional<Fixed>> priorities_;
+        std::vector<eawr::sim::EntityId> ids_;
+    };
+    using Ids = std::vector<eawr::sim::EntityId>;
+    const auto rank = [](const std::int64_t value) { return std::optional(Fixed::from_raw(value * one)); };
+    Listed world({rank(5), std::nullopt, rank(7), rank(1), rank(1), rank(2)});
+    tactical::OpportunityState state;
+    const auto outcome = tactical::service_opportunity(100, {}, state, world);
+    expect(outcome.acquired && state.target == 4, "R-09: the first candidate of priority 1 is taken");
+    expect(world.looked_at == Ids{1, 2, 3, 4}, "#5906: no candidate after a priority 1 choice is looked at");
+    expect(world.aimed == Ids{1, 4}, "R-10: only a better candidate reaches the aim test, in list order");
+}
+
 // #495 (space-visibility V-19): a revealing unit that fires from the fog shows itself to the
 // player it fires at, on a fog grid; a unit without REVEAL does not, and neither does the exact test.
 void test_fire_reveal() {
@@ -1006,6 +1056,254 @@ void test_immobile_target_reach() {
     scanner.ship = false;
 }
 
+namespace {
+// The axes of a yaw, then a pitch, as unit vectors (forward, left, up).
+std::array<math::Vec3, 3> aim_axes(const Fixed yaw, const Fixed pitch) {
+    const auto turn = math::sin_cos_turn(yaw), rise = math::sin_cos_turn(pitch);
+    const auto times = [](const Fixed a, const Fixed b) { return math::multiply(a, b).value(); };
+    const auto minus = [](const Fixed value) { return Fixed::from_raw(-value.raw()); };
+    return {math::Vec3{times(turn.cosine, rise.cosine), times(turn.sine, rise.cosine), rise.sine},
+        math::Vec3{minus(turn.sine), turn.cosine, Fixed{}},
+        math::Vec3{minus(times(turn.cosine, rise.sine)), minus(times(turn.sine, rise.sine)), rise.cosine}};
+}
+
+math::Mat3x4 aim_matrix(const std::array<math::Vec3, 3>& columns, const math::Vec3& position) {
+    math::Mat3x4 made{};
+    for (std::size_t column = 0; column < 3; ++column) {
+        made.rows[0][column] = columns[column].x;
+        made.rows[1][column] = columns[column].y;
+        made.rows[2][column] = columns[column].z;
+    }
+    made.rows[0][3] = position.x;
+    made.rows[1][3] = position.y;
+    made.rows[2][3] = position.z;
+    return made;
+}
+} // namespace
+
+// A target of which one corner only just touches the weapon's cone, or its reach, is never dropped: the last direction the
+// cone admits is found to one raw unit of a turn, one hardpoint stands there and everything else of the target beyond it.
+void test_search_aim_keeps_a_touching_target() {
+    namespace detail = tactical::detail;
+    using UnitCombat = detail::combat_detail::UnitCombat;
+    const auto raw = [](const std::int64_t value) { return Fixed::from_raw(value); };
+    const auto shifted = [](const math::Vec3& from, const math::Vec3& along, const Fixed length) {
+        const auto axis = [&](const Fixed a, const Fixed b) { return math::add(a, math::multiply(b, length).value()).value(); };
+        return math::Vec3{axis(from.x, along.x), axis(from.y, along.y), axis(from.z, along.z)};
+    };
+    const auto offset = [](const math::Vec3& to, const math::Vec3& from) {
+        return math::Vec3{math::subtract(to.x, from.x).value(), math::subtract(to.y, from.y).value(), math::subtract(to.z, from.z).value()};
+    };
+    auto profiles = table();
+    auto& weapon = profiles.profiles[0].weapons.front();
+    weapon.cone_height = units(360);
+    weapon.fire_a = {};
+    weapon.has_fire_b = false;
+    auto& target_profile = profiles.profiles[3];
+    target_profile.target_bones.clear();
+    tactical::CombatState state;
+    detail::CombatUnit shooter;
+    shooter.id = 1;
+    shooter.owner = 1;
+    shooter.team = 1;
+    shooter.profile = &profiles.profiles[0];
+    shooter.combat = &state;
+    shooter.position = at(120, -340, 15);
+    detail::CombatUnit target;
+    target.id = 2;
+    target.type_id = transport_type;
+    target.owner = 2;
+    target.team = 2;
+    target.profile = &target_profile;
+    const auto whole = raw(one);
+    const std::array<math::Vec3, 3> upright{math::Vec3{whole, {}, {}}, math::Vec3{{}, whole, {}}, math::Vec3{{}, {}, whole}};
+    // The parts as hardpoints 1, 2, ... of a target standing far from all of them, so its own position never helps.
+    const auto stage = [&](const std::vector<math::Vec3>& parts, const math::Vec3& position) {
+        target.position = position;
+        target.transform = aim_matrix(upright, position);
+        target_profile.hardpoints.clear();
+        for (const auto& part : parts) {
+            tactical::TargetHardpoint hardpoint;
+            hardpoint.hardpoint = static_cast<std::uint32_t>(target_profile.hardpoints.size() + 1U);
+            hardpoint.position = offset(part, position);
+            target_profile.hardpoints.push_back(hardpoint);
+        }
+    };
+    struct Answer { bool dropped, same, first; };
+    const auto ask = [&] {
+        detail::CombatWorld world;
+        world.table = &profiles;
+        world.units = {shooter, target};
+        UnitCombat combat(world, world.units.front());
+        const auto scan = combat.aim_scan(weapon, shooter.position);
+        const auto& foe = world.units.back();
+        tactical::CombatRandom plain_draws(5, 9, 1, 0), scan_draws(5, 9, 1, 0);
+        const auto plain = combat.choose_aim(weapon, shooter.position, foe, plain_draws, tactical::RangeMetric::spatial);
+        const auto quick = combat.choose_aim(weapon, shooter.position, foe, scan_draws, tactical::RangeMetric::spatial, &scan);
+        return Answer{combat.parts_out_of_aim(scan, foe, Fixed{}, tactical::RangeMetric::spatial),
+            plain_draws.draws() == scan_draws.draws() && plain.has_value() == quick.has_value()
+                && (!plain || (plain->point == quick->point && plain->hardpoint == quick->hardpoint)),
+            quick.has_value() && quick->hardpoint == 1U};
+    };
+    std::size_t touching = 0;
+    for (const std::int64_t width : {2, 40, 90, 160, 179, 180, 181, 200, 300}) {
+        for (const std::int64_t facing : {0, 1, 5, 11, 16, 23}) {
+            for (const bool boned : {false, true}) {
+                weapon.range = units(3000);
+                weapon.cone_width = units(width);
+                if (boned) weapon.fire_axes = aim_axes(raw(one * 5 / 16), raw(one / 64));
+                else weapon.fire_axes.reset();
+                shooter.transform = aim_matrix(aim_axes(raw(one * facing / 24), raw(one / 100)), shooter.position);
+                const auto world_axis = [&](const math::Vec3& local) { return math::transform_vector(shooter.transform, local).value(); };
+                const auto ahead = world_axis(boned ? (*weapon.fire_axes)[0] : upright[0]);
+                const auto aside = world_axis(boned ? (*weapon.fire_axes)[1] : upright[1]);
+                const auto placed = [&](const std::int64_t angle, const std::int64_t distance) {
+                    const auto turn = math::sin_cos_turn(raw(angle));
+                    return shifted(shifted(shooter.position, ahead, math::multiply(turn.cosine, units(distance)).value()),
+                        aside, math::multiply(turn.sine, units(distance)).value());
+                };
+                detail::CombatWorld world;
+                world.table = &profiles;
+                world.units = {shooter, target};
+                UnitCombat combat(world, world.units.front());
+                for (const std::int64_t side : {-1, 1}) {
+                    std::int64_t inside = 0, beyond = one * 499 / 1000;
+                    while (beyond - inside > 1) {
+                        const auto middle = (inside + beyond) / 2;
+                        (combat.pointable(weapon, shooter.position, placed(side * middle, 1000)) ? inside : beyond) = middle;
+                    }
+                    const auto touch = placed(side * inside, 1000);
+                    // Further out on the same side, all of it refused by the cone.
+                    const auto away = [&](const std::int64_t more, const std::int64_t distance) {
+                        return placed(side * (inside + (one / 2 - inside) * more / 10), distance);
+                    };
+                    stage({touch}, away(9, 2000));
+                    const auto point = ask();
+                    expect(!point.dropped && point.same && point.first, "a point on the edge of the cone is still aimed at");
+                    stage({touch, away(1, 1010), away(2, 1060), away(3, 1020)}, away(9, 2000));
+                    const auto corner = ask();
+                    expect(!corner.dropped && corner.same, "a target with one corner on the edge of the cone is still tried");
+                    expect(corner.first, "and the weapon aims at that corner");
+                    // A little further (0.04 degrees) nothing is left in the cone, and the box says so.
+                    stage({placed(side * (inside + 2000), 1000)}, away(9, 2000));
+                    const auto past = ask();
+                    expect(past.dropped && past.same, "a point just past the edge of the cone is dropped");
+                    ++touching;
+                }
+            }
+        }
+    }
+    expect(touching == 9U * 6U * 2U * 2U, "every edge was touched");
+    // The reach: the nearest corner exactly at it, then one raw unit beyond.
+    weapon.range = units(1000);
+    weapon.cone_width = units(160);
+    weapon.fire_axes.reset();
+    shooter.transform = aim_matrix(upright, shooter.position);
+    const auto forward = [&](const std::int64_t distance) { return shifted(shooter.position, upright[0], raw(distance)); };
+    stage({forward(1000 * one), forward(1100 * one), forward(1300 * one)}, forward(9000 * one));
+    const auto reached = ask();
+    expect(!reached.dropped && reached.same && reached.first, "a corner exactly at the reach is still aimed at");
+    stage({forward(1000 * one + 1), forward(1100 * one), forward(1300 * one)}, forward(9000 * one));
+    const auto short_of = ask();
+    expect(short_of.dropped && short_of.same, "one raw unit past the reach the target is dropped");
+}
+
+// The aim test of a weapon search with and without the one-box test for the whole target: the same aim point, the same
+// hardpoint and the same draws, for every cone width, with turned units and targets near the cone's edges and the reach.
+void test_search_aim_matches_every_point_test() {
+    namespace detail = tactical::detail;
+    using UnitCombat = detail::combat_detail::UnitCombat;
+    tactical::CombatRandom random(20261223, 1, 1, 0);
+    const auto between = [&](const std::int64_t low, const std::int64_t high) {
+        return low + static_cast<std::int64_t>(random.uniform(0, static_cast<std::uint32_t>(high - low)));
+    };
+    const auto raw = [](const std::int64_t value) { return Fixed::from_raw(value); };
+    // Thousandths of a unit, so that points fall between whole units.
+    const auto spread = [&](const std::int64_t extent) { return raw(between(-extent * 1000, extent * 1000) * one / 1000); };
+    std::size_t skipped = 0, found = 0, missed = 0;
+    bool same = true, sound = true, drawn = true;
+    for (int round = 0; round < 6000; ++round) {
+        auto profiles = table();
+        if (round % 5 == 0) {
+            // R-11: a parent with an object projectile aims at bones and hardpoints with the target's radius added.
+            tactical::WeaponProfile own;
+            own.shot.emplace();
+            profiles.profiles[0].weapons.push_back(own);
+        }
+        auto& weapon = profiles.profiles[0].weapons.front();
+        weapon.range = units(between(50, 3000));
+        weapon.cone_width = units(round % 7 == 0 ? between(0, 3) : between(1, 400));
+        weapon.cone_height = units(between(20, 360));
+        if (round % 3 != 0) weapon.fire_axes = aim_axes(raw(between(-one / 2, one / 2)), raw(between(-one / 8, one / 8)));
+        else weapon.fire_axes.reset();
+        weapon.fire_a = {spread(200), spread(200), spread(50)};
+        auto& target_profile = profiles.profiles[3];
+        const std::int64_t extent = round % 4 == 0 ? 0 : round % 4 == 1 ? 20 : 600;
+        const auto part = [&] { return math::Vec3{spread(extent), spread(extent), spread(extent / 2)}; };
+        target_profile.target_bones.clear();
+        target_profile.hardpoints.clear();
+        for (auto bones = between(0, 2); bones > 0; --bones) target_profile.target_bones.push_back(part());
+        for (auto parts = between(0, 8); parts > 0; --parts) {
+            tactical::TargetHardpoint hardpoint;
+            hardpoint.hardpoint = static_cast<std::uint32_t>(parts);
+            hardpoint.position = part();
+            target_profile.hardpoints.push_back(hardpoint);
+        }
+        tactical::CombatState state;
+        detail::CombatWorld world;
+        world.table = &profiles;
+        detail::CombatUnit shooter;
+        shooter.id = 1;
+        shooter.owner = 1;
+        shooter.team = 1;
+        shooter.profile = &profiles.profiles[0];
+        shooter.combat = &state;
+        shooter.position = {spread(4000), spread(4000), spread(300)};
+        shooter.transform = aim_matrix(aim_axes(raw(between(-one / 2, one / 2)), raw(between(-one / 16, one / 16))), shooter.position);
+        detail::CombatUnit target;
+        target.id = 2;
+        target.type_id = transport_type;
+        target.owner = 2;
+        target.team = 2;
+        target.profile = &target_profile;
+        const auto reach = weapon.range.raw() / one + 60;
+        target.position = {math::add(shooter.position.x, spread(reach)).value(), math::add(shooter.position.y, spread(reach)).value(),
+            math::add(shooter.position.z, spread(300)).value()};
+        target.transform = aim_matrix(aim_axes(raw(between(-one / 2, one / 2)), raw(between(-one / 16, one / 16))), target.position);
+        target.formation_footprint = tactical::TargetFootprint{transport_type, units(between(0, 100)), {}, {}, {}, {}};
+        world.units = {shooter, target};
+        UnitCombat combat(world, world.units.front());
+        const auto& foe = world.units.back();
+        const auto midpoint = math::transform_point(shooter.transform, weapon.fire_a).value();
+        const auto scan = combat.aim_scan(weapon, midpoint);
+        const tactical::CombatRandom start(77, static_cast<std::uint64_t>(round), 1, 0);
+        auto plain_draws = start, scan_draws = start;
+        const auto plain = combat.choose_aim(weapon, midpoint, foe, plain_draws, tactical::RangeMetric::spatial);
+        const auto quick = combat.choose_aim(weapon, midpoint, foe, scan_draws, tactical::RangeMetric::spatial, &scan);
+        same = same && plain.has_value() == quick.has_value()
+            && (!plain || (plain->point == quick->point && plain->hardpoint == quick->hardpoint));
+        drawn = drawn && plain_draws.draws() == scan_draws.draws();
+        ++(plain ? found : missed);
+        if (!combat.parts_out_of_aim(scan, foe, target.formation_footprint->radius, tactical::RangeMetric::spatial)) continue;
+        ++skipped;
+        const auto outside = [&](const math::Vec3& local) {
+            const auto point = math::transform_point(foe.transform, local).value();
+            const auto distance = scan.parent_projectile
+                ? math::add(scan.reach, target.formation_footprint->radius).value() : scan.reach;
+            return !tactical::within_range(midpoint, point, distance, tactical::RangeMetric::spatial)
+                || !combat.pointable(weapon, midpoint, point);
+        };
+        sound = sound && std::all_of(target_profile.target_bones.begin(), target_profile.target_bones.end(), outside)
+            && std::all_of(target_profile.hardpoints.begin(), target_profile.hardpoints.end(),
+                [&](const tactical::TargetHardpoint& hardpoint) { return outside(hardpoint.position); });
+    }
+    expect(sound, "a target the box test drops has no point in reach and in the cone");
+    expect(same, "the search aims at the point the test of every point gives");
+    expect(drawn, "the search draws as often as the test of every point");
+    expect(found > 500 && missed > 2000, "the fixture aims and misses");
+    expect(skipped * 10 > missed * 6, "the box test answers for most of the targets that cannot be aimed at");
+}
+
 void test_noncollidable_opportunity_target() {
     // R-08 / WHZ-51: exercise the production candidate predicate directly.
     // Collision permission and hostile ownership are independent requirements.
@@ -1046,7 +1344,7 @@ void test_noncollidable_opportunity_target() {
                 const auto candidates = opportunity.candidates(1);
                 expect(candidates.size() == 1, "pad predicate: one visible in-range candidate");
                 if (candidates.size() != 1) continue;
-                const auto& candidate = candidates.front();
+                const auto candidate = opportunity.candidate(candidates.front());
                 expect(candidate.suitable == !neutral, "WHZ-51: neutral ownership rejects suitability");
                 expect(candidate.eligible == collidable, "R-08: collision permission gates eligibility");
                 expect((candidate.suitable && candidate.eligible) == (!neutral && collidable),

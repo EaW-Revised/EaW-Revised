@@ -88,7 +88,12 @@ func _process(delta):
     def test_equal_footing_opens_the_intro_summary_with_tabs_goal_and_recap(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-story-capture-"))
         capture = directory / "summary.png"
-        data, _ = self.view(capture=capture)
+        # WST-137: the chapter starts with WAIT 500, so the page is read well after the window opened.
+        shot = '''    if elapsed > 16.0 and sent < 1:
+        sent += 1
+        root.get_viewport().get_texture().get_image().save_png("%s")
+''' % capture.as_posix()
+        data, _ = self.view(driver=self.driver([shot], 17.0), ticks=False)
         self.assertTrue(capture.is_file())
         from space_map_test_support import decode_png
         width, height, _rows = decode_png(capture.read_bytes())
@@ -113,6 +118,8 @@ func _process(delta):
         goal_rows = self.control(summary, "IDC_GOAL_LIST")["items"]
         self.assertEqual(len(goal_rows), 1)
         self.assertTrue(goal_rows[0]["selected"] and goal_rows[0]["text"], "the goal's name is its chapter's first text line")
+        self.assertEqual(goal_rows[0]["colour"], goal_rows[0]["colour_bottom"], "WST-138: unread when the list was filled, so one colour")
+        self.assertNotEqual(goal_rows[0]["colour"][3], 0, "the name keeps its colour under the selection bar")
         recap = self.control(summary, "IDC_STORY_RECAP")["items"]
         self.assertGreater(len(recap), 3)
         self.assertEqual(recap[0]["text"], goal_rows[0]["text"], "the recap starts with the same first line")
@@ -120,6 +127,8 @@ func _process(delta):
         self.assertGreaterEqual(len(red), 2, "the victory conditions are drawn in the authored TEXTCOLOR")
         self.assertTrue(any(not row["text"].strip() for row in recap), "NEWLINE leaves a blank row before them")
         self.assertTrue(all(row["colour"] != VICTORY_RED for row in recap[:2]))
+        played = {name.casefold(): count for name, count in data["galactic_audio"]["played_sounds"].items()}
+        self.assertGreaterEqual(played.get("button_press", 0), 1, "WST-137: the chapter's SFX keyword starts its sound event")
 
     def test_tabs_switch_and_close_shuts_the_window(self):
         first, _ = self.view()
@@ -133,7 +142,8 @@ func _process(delta):
         self.assertEqual(after["tab"], "completed")
         self.assertTrue(self.control(after, "IDC_RADIO_COMPLETED")["pressed"])
         self.assertEqual(len(self.control(after, "IDC_GOAL_LIST")["items"]), 0, "the intro goal is not completed")
-        self.assertEqual(after["header"], "", "no goal on the shown tab: no chapter header")
+        self.assertEqual(self.control(after, "IDC_STORY_RECAP")["items"], [], "no goal on the shown tab: an empty recap")
+        self.assertEqual(after["header"], summary["header"], "WST-137: the header stays until another chapter gives a title")
         closed, _ = self.view(driver=self.driver([self.click(close, (14.0, 1))], 17.0), ticks=False)
         done = closed["story_summary"]
         self.assertFalse(done["visible"])

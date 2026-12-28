@@ -1,5 +1,6 @@
 #include "eawr/presentation/console/core.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "../../apps/viewer/src/debug_console_option.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -134,5 +135,11 @@ int main() {
     Output output(1); output.append(Level::info, "x"); output.append(Level::info, "x"); output.append(Level::error, "y");
     check(output.dropped() == 2 && output.counts()[1] == 2 && output.lines().front().text == "y", "output ring");
     output.clear(); check(output.lines().empty() && output.dropped() == 0 && output.counts()[1] == 0, "clear output");
+    // DC-11: the launcher's off beats the Tweaks switch; on and no switch leave Tweaks in charge.
+    using eawr::viewer::debug_console_available;
+    const std::vector<std::string> none{"--eawr-front-end"}, on{"--eawr-debug-console=on"}, off{"--eawr-front-end", "--eawr-debug-console=off"};
+    check(debug_console_available(none, true) && !debug_console_available(none, false), "no launcher switch: Tweaks decides");
+    check(debug_console_available(on, true) && !debug_console_available(on, false), "launcher on: Tweaks decides");
+    check(!debug_console_available(off, true) && !debug_console_available(off, false), "launcher off: no console");
     return 0;
 }

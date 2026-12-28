@@ -9,9 +9,11 @@ import unittest
 import struct
 
 try:
+    from . import save_view_test_support as view
     from . import test_viewer_planet_hud_runtime as support
     from .campaign_space_cases import qualified_campaign_arguments
 except ImportError:
+    import save_view_test_support as view
     import test_viewer_planet_hud_runtime as support
     from campaign_space_cases import qualified_campaign_arguments
 
@@ -518,6 +520,150 @@ func _process(delta):
 
     def test_retained_child_save_load_and_corrupt_refusal(self):
         self.roundtrip(child=True)
+
+    def test_campaign_battle_keeps_camera_and_control_groups(self):
+        """BVS-01..BVS-04: a campaign battle saved, changed, saved, loaded and saved again."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-save-view-"))
+        saves = directory / "saves"
+        saves.mkdir()
+        trace = directory / "trace.json"
+        driver = '''extends SceneTree
+var elapsed = 0.0
+var beat = 0.0
+var step = 0
+var instance
+# Each entry is one beat's work; an entry repeats until it returns true.
+var plan = [battle_live, save.bind("Opening"), play, save.bind("Played"), load_played, battle_live, save.bind("Loaded")]
+var stage = 0
+func _initialize():
+    OS.set_environment("EAWR_TEST_BATTLE_INPUT_PROBE", "1")
+    instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func key(code, ctrl = false):
+    for pressed in [true, false]:
+        var event = InputEventKey.new()
+        event.keycode = code
+        event.physical_keycode = code
+        event.ctrl_pressed = ctrl
+        event.pressed = pressed
+        Input.parse_input_event(event)
+func click(at):
+    for pressed in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.position = at
+        event.global_position = at
+        event.button_index = MOUSE_BUTTON_LEFT
+        event.pressed = pressed
+        Input.parse_input_event(event)
+func wheel_in():
+    for pressed in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.position = Vector2(640, 300)
+        event.global_position = event.position
+        event.button_index = MOUSE_BUTTON_WHEEL_UP
+        event.factor = 1.0
+        event.pressed = pressed
+        Input.parse_input_event(event)
+func menu():
+    return instance.find_child("GalacticSaveMenu", true, false)
+func dialog(id):
+    var node = null if menu() == null else menu().find_child(id, true, false)
+    return node if node != null and node.is_visible_in_tree() else null
+func button(parent, id):
+    var node = null if parent == null else parent.find_child(id, true, false)
+    if node == null or not node.is_visible_in_tree() or node.disabled: return false
+    click(node.get_global_rect().get_center())
+    return true
+func row(parent, name):
+    var list = parent.find_child("IDC_SAVE_GAME_LIST", true, false)
+    for i in list.item_count:
+        if list.get_item_text(i) == name:
+            click(list.global_position + list.get_item_rect(i).get_center())
+            return true
+    return false
+func finish(error):
+    if error != "": root.get_texture().get_image().save_png(OUTPUT + "/driver-failure.png")
+    var out = FileAccess.open(TRACE, FileAccess.WRITE)
+    out.store_string(JSON.stringify({"error": error}))
+    out.close()
+    current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+    quit(0 if error == "" else 2)
+func battle_live():
+    if menu() != null and menu().visible: return false
+    # A solo campaign battle waits behind its loading screen for Begin, also after a load.
+    if button(instance, "IDC_BEGIN_BUTTON"): return false
+    var battle = instance.find_child("CampaignSpaceBattleReady", true, false)
+    return battle != null and battle.get_meta("eawr_test_battle_input_live", false)
+func play():
+    # Select everything, store it as group 1, zoom in, then press 1 twice: the camera looks at the group.
+    match stage:
+        0: key(KEY_A, true)
+        1: key(KEY_1, true)
+        2, 3, 4: wheel_in()
+        10: key(KEY_1); key(KEY_1)
+        14: stage = 0; return true
+    stage += 1
+    return false
+func save(name):
+    match stage:
+        0:
+            if dialog("IDD_GAME_OPTIONS_DIALOG") == null: key(KEY_ESCAPE)
+            elif button(dialog("IDD_GAME_OPTIONS_DIALOG"), "IDC_SAVE_GAME"): stage = 1
+        1:
+            if dialog("IDD_SAVE_GAME_DIALOG") != null:
+                dialog("IDD_SAVE_GAME_DIALOG").find_child("SaveName", true, false).text = name
+                if button(dialog("IDD_SAVE_GAME_DIALOG"), "IDC_SAVE_GAME_BUTTON"): stage = 2
+        2:
+            var modal = dialog("SaveModal")
+            if modal != null and FileAccess.file_exists(SAVES + "/" + name + ".eawrsave") and button(modal, "IDC_DIALOG_BOX_BUTTON_LEFT"): stage = 3
+        3:
+            if dialog("SaveModal") == null and button(dialog("IDD_GAME_OPTIONS_DIALOG"), "IDC_GAME_OPTIONS_RESUME"): stage = 4
+        4:
+            if not menu().visible: stage = 0; return true
+    return false
+func load_played():
+    match stage:
+        0:
+            if dialog("IDD_GAME_OPTIONS_DIALOG") == null: key(KEY_ESCAPE)
+            elif button(dialog("IDD_GAME_OPTIONS_DIALOG"), "IDC_LOAD_GAME"): stage = 1
+        1:
+            if dialog("IDD_LOAD_GAME_DIALOG") != null and row(dialog("IDD_LOAD_GAME_DIALOG"), "Played"): stage = 2
+        2:
+            if button(dialog("IDD_LOAD_GAME_DIALOG"), "IDC_LOAD_GAME_BUTTON"): stage = 3
+        3:
+            if not menu().visible: stage = 0; return true
+    return false
+func _process(delta):
+    elapsed += delta
+    beat += delta
+    if step >= plan.size() or beat < 0.2: return false
+    beat = 0.0
+    if elapsed > 300:
+        finish("timed out at step " + str(step) + " stage " + str(stage))
+        step = plan.size()
+        return false
+    if plan[step].call():
+        step += 1
+        if step == plan.size(): finish("")
+    return false
+'''.replace("TRACE", json.dumps(trace.as_posix())).replace("SAVES", json.dumps(saves.as_posix())).replace("OUTPUT", json.dumps(directory.as_posix()))
+        result, report = self.run_viewer(directory, driver, qualified_campaign_arguments("save") + [
+            "--eawr-galactic-save-dir", str(saves)])
+        self.assertEqual(json.loads(trace.read_text(encoding="utf-8"))["error"], "", result.stdout[-4000:])
+        self.assertEqual(result.returncode, 0, report.get("failure") or result.stdout + result.stderr)
+        self.assertEqual(report["save_controls"]["loaded"], 1)
+        opening, played, loaded = (view.campaign_view((saves / (name + ".eawrsave")).read_bytes())
+                                   for name in ("Opening", "Played", "Loaded"))
+        self.assertTrue(opening[2] and played[2] and loaded[2], "every save holds the live space camera")
+        self.assertEqual(opening[3], {}, "a fresh battle has no control groups")
+        self.assertTrue(played[3].get(1), "the played battle stored control group 1")
+        self.assertTrue(view.camera_differences(opening[2], played[2]), "the player moved the camera")
+        self.assertEqual(loaded[:2], played[:2], "the same battle on the same seat")
+        self.assertEqual(loaded[3], played[3], "the loaded battle has the saved control groups, in order")
+        self.assertEqual(view.camera_differences(played[2], loaded[2]), {}, "the loaded battle opens with the saved camera")
+        print("CAMPAIGN-SAVE-VIEW,conflict=%d,group=%d,opening_zoom=%.3f,zoom=%.3f" % (
+            loaded[0], len(loaded[3][1]), opening[2]["zoom"], loaded[2]["zoom"]))
 
     def test_save_load_during_pending_prompt_and_summary(self):
         """WGS-P01: manual recovery at both real live conflict presentation barriers."""

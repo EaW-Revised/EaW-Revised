@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Upload the assets of a release to its draft GitHub release, only when Windows and Linux are one build.
 
-    python tools/release/upload_release.py <tag> <release folder> --repo <owner/name> [--dry-run]
+    python tools/release/upload_release.py <tag> <release folder> --repo <owner/name> [--dry-run] [--without-mac]
 
 The gate before `gh release upload` (docs/releasing.md, "Cutting a release"): it runs the checks of
 check_release_builds.py on the folder (every archive and update manifest names one build, nothing missing) and refuses
@@ -13,8 +13,11 @@ A Windows installer (`*-setup.exe`) goes up only when it is this release's own: 
 SHA256SUMS.txt with its SHA-256, and carrying a signature. Any other setup file in the folder (a local unsigned build, a
 leftover of an earlier tag) refuses the upload.
 
+Every release and preview carries the Mac app (owner 12-28): a folder without `eaw-revised-<tag>-macos-arm64.zip` refuses the
+upload, so a cut cannot forget it. `--without-mac` uploads without it, for a release the owner lets go out without a Mac app.
+
 Exit codes: 0 done (or dry run), 2 usage or an archive that cannot be read, 3 the release is not one build or holds a
-setup file that is not this release's signed one, 4 gh failed.
+setup file that is not this release's signed one, or lacks the Mac app, 4 gh failed.
 """
 from __future__ import annotations
 
@@ -34,7 +37,7 @@ import check_release_builds  # noqa: E402
 import sign_release  # noqa: E402
 
 ASSET_SUFFIXES = (".zip", ".AppImage", "-setup.exe")
-ASSET_NAMES = ("SHA256SUMS.txt", *check_release_builds.MANIFESTS)
+ASSET_NAMES = ("SHA256SUMS.txt", *check_release_builds.MANIFESTS, check_release_builds.MAC_MANIFEST)
 
 
 def assets(folder: Path) -> list[Path]:
@@ -64,10 +67,13 @@ def setup_problems(tag: str, folder: Path, files: list[Path]) -> list[str]:
     return problems
 
 
-def mac_problems(tag: str, files: list[Path]) -> list[str]:
-    """A Mac app of another tag: its build is not compared with the other archives, so its name is checked."""
-    return [f"{path.name} is not the Mac app of {tag}" for path in files
-            if check_release_builds.MAC_APP.search(path.name) and path.name != f"eaw-revised-{tag}-macos-arm64.zip"]
+def mac_problems(tag: str, files: list[Path], without_mac: bool = False) -> list[str]:
+    """No Mac app, or one of another tag: its build is not compared with the other archives, so its name is checked."""
+    wanted = f"eaw-revised-{tag}-macos-arm64.zip"
+    apps = [path.name for path in files if check_release_builds.MAC_APP.search(path.name)]
+    if not apps and not without_mac:
+        return [f"{wanted} is missing: add the Mac app (docs/releasing.md, \"The Mac app\") or pass --without-mac"]
+    return [f"{name} is not the Mac app of {tag}" for name in apps if name != wanted]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("folder", type=Path, help="the folder with the release archives, update manifests and sums")
     parser.add_argument("--repo", required=True, help="owner/name of the repository that holds the draft release")
     parser.add_argument("--dry-run", action="store_true", help="check and print the gh command, upload nothing")
+    parser.add_argument("--without-mac", action="store_true", help="upload although the folder has no Mac app (the owner's call)")
     arguments = parser.parse_args(argv)
     try:
         lines, problems = check_release_builds.check(arguments.folder)
@@ -90,11 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         print("upload_release: refused, the release is not one build; nothing was uploaded", file=sys.stderr)
         return 3
     files = assets(arguments.folder)
-    stray = mac_problems(arguments.tag, files)
+    stray = mac_problems(arguments.tag, files, arguments.without_mac)
     if stray:
         for problem in stray:
             print(f"PROBLEM: {problem}", file=sys.stderr)
-        print("upload_release: refused, the folder holds a Mac app of another release; nothing was uploaded", file=sys.stderr)
+        print("upload_release: refused, the folder does not hold this release's Mac app; nothing was uploaded", file=sys.stderr)
         return 3
     problems = setup_problems(arguments.tag, arguments.folder, files)
     if problems:

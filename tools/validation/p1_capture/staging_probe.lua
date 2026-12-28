@@ -56,6 +56,7 @@
 --            parks the pointer at the screen centre, where the camera looks, so the held
 --            subject is hovered and shows its hardpoint reticles.
 --            Line: "RT <NB|CC|ST> <leg|hold> +<s>".
+--   crawl    #11357: the stock movies Star_Wars_Intro and Star_Wars_Intro_Underworld in turn, for their text crawls.
 --   pause    #532: the AI is not suspended. The local fleet goes to the enemy and is destroyed
 --            there; later local launches are removed by script. Line: "PZ t<now> f<fleet alive>
 --            k<last fleet loss> n<first enemy near the local station> m<three near> h<first
@@ -177,6 +178,9 @@ EaWR_Stage = {
 	melee_gather = 150,  -- seconds for moved units to reach their places
 	melee_settle = 2,    -- seconds after a teleport
 	melee_fight = 240,   -- seconds at most per fight
+	-- crawl (#11357)
+	crawl_wait = 45,      -- seconds before the first movie (the route checks the battle first)
+	crawl_longest = 120,  -- seconds after which the next movie starts anyway
 	-- aiturn (#668)
 	aiturn_astern = 1000, -- the Nebulon-B stops this far behind the Acclamator (its attack distance is 1400)
 	aiturn_watch = 60,    -- seconds the Acclamator is watched after the AI resumes
@@ -2362,6 +2366,35 @@ function EaWR_Stage_Marker()
 	d.line = d.marker_line
 end
 
+-- #11357: full-screen movies with a 3D text crawl. The stock story scripts play them with the same call in a space
+-- battle. The two movies run one after the other again and again, so one recording of a whole round holds both.
+-- Line: "TC <movie number> +<s since its start>", drawn under the movie and seen only between two of them.
+EaWR_Stage_Crawl_Movies = {"Star_Wars_Intro", "Star_Wars_Intro_Underworld"}
+
+function EaWR_Stage_Crawl()
+	local d = EaWR_Stage
+	local age = EaWR_Stage_Now() - d.phase_start
+	if d.phase == "wait" then
+		EaWR_Stage_Wait_Line("TC", age)
+		if age < d.crawl_wait then
+			return
+		end
+		d.crawl_index = 0
+	else
+		d.line = "TC " .. d.crawl_index .. " +" .. string.format("%.1f", age)
+		local ok, finished = pcall(function() return d.crawl_movie.IsFinished() end)
+		if not (ok and finished) and age < d.crawl_longest then
+			return
+		end
+	end
+	d.crawl_index = d.crawl_index + 1
+	if d.crawl_index > table.getn(EaWR_Stage_Crawl_Movies) then
+		d.crawl_index = 1
+	end
+	d.crawl_movie = Play_Bink_Movie(EaWR_Stage_Crawl_Movies[d.crawl_index])
+	EaWR_Stage_Set_Phase("movie")
+end
+
 function EaWR_Stage_Step()
 	local d = EaWR_Stage
 	-- UFS-37: hold only. The debugger supplies the observation and release;
@@ -2436,6 +2469,8 @@ function EaWR_Stage_Step()
 		EaWR_Stage_Shield_Regen()
 	elseif d.scenario == "shieldgen" then
 		EaWR_Stage_Shield_Generator()
+	elseif d.scenario == "crawl" then
+		EaWR_Stage_Crawl()
 	elseif d.scenario == "aiturn" then
 		EaWR_Stage_Ai_Turn()
 	elseif d.scenario == "reinforce_observe" then

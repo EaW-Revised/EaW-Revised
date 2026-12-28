@@ -1,5 +1,7 @@
 #include "records.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/script/program_identity.hpp"
 #include "records_io.hpp"
 #include "../mods_service/src/json_value.hpp"
 #include "eawr/data/record_index.hpp"
@@ -67,16 +69,33 @@ bool same_node(const data::XmlNode& left, const data::XmlNode& right) {
     for (std::size_t i = 0; i < left.children.size(); ++i) if (!same_node(left.children[i], right.children[i])) return false;
     return true;
 }
+// Who authored a tag, as far as the filters ask. Few different ones exist, so the rows share them.
+struct TagAuthors {
+    std::size_t mods{};            // how many mod layers author the tag
+    std::set<std::string> changed; // the layers whose values differ from vanilla's
+    auto operator<=>(const TagAuthors&) const = default;
+};
+// What the index and its filters need of one tag row. The values are built again for the one object `get` answers.
+struct TagSummary {
+    const std::string* lower_tag{};
+    const TagAuthors* authors{};
+    RecordTagHow how{};
+};
 struct CachedRecord {
     const data::RecordEntry* entry{};
-    std::vector<data::RecordTagRow> tags;
-    std::vector<std::string> chain;
-    std::vector<const data::Definition*> definitions;
+    std::vector<TagSummary> tags;
     std::vector<std::string> layers;
     // Set when this one object cannot be resolved (variant cycle, missing base): it stays in the index, flagged.
     std::optional<core::Diagnostic> diagnostic;
     std::string lower_id;
     std::array<std::size_t, 6> counts{};
+};
+// One object with every value of its tag table.
+struct RecordDetail {
+    std::vector<data::RecordTagRow> tags;
+    std::vector<std::string> chain;
+    std::vector<const data::Definition*> definitions;
+    std::optional<core::Diagnostic> diagnostic;
 };
 // One filter's matches and classification counts; paging reuses it instead of rescanning every tag row.
 struct Filtered {
@@ -153,9 +172,52 @@ std::string game_data_report(const mods::Profile& profile, const fs::path& game,
         + ",\"skirmish_maps\":" + std::to_string(counts["skirmish_maps"]) + "},\"total\":" + std::to_string(older.size())
         + ",\"rows\":[" + rows + "],\"chain_fingerprint\":" + json_quote(key) + '}';
 }
+// patches.list: every submod feature of the chain and what became of it.
+std::string patch_list(const mods::Profile& profile, const fs::path& game, const std::string& key) {
+    const auto files = mount(profile_roots(profile, game));
+    const auto list = [](const std::vector<std::string>& texts, const std::size_t limit) {
+        std::string out = "[";
+        for (std::size_t at = 0; at < texts.size() && at < limit; ++at) out += (at ? "," : "") + json_quote(texts[at]);
+        return out + ']';
+    };
+    std::string rows;
+    std::size_t unfit = 0, left_out = 0;
+    for (const auto& feature : files.patch_features()) {
+        const bool failed = feature.state == vfs::PatchState::failed;
+        unfit += failed ? 1U : 0U;
+        auto row = "{\"name\":" + json_quote(feature.name) + ",\"layer\":" + json_quote(feature.layer_id) + ",\"state\":"
+            + (failed ? "\"unfit\"" : "\"fits\"") + ",\"problem\":" + (failed ? json_quote(feature.problem.substr(0, 4000)) : "null")
+            + ",\"files\":" + list(feature.files, 500) + ",\"notes\":" + list(feature.notes, 100) + '}';
+        if (rows.size() + row.size() + 4096 > records_line_limit) { ++left_out; continue; }
+        if (!rows.empty()) rows += ',';
+        rows += row;
+    }
+    return "{\"features\":[" + rows + "],\"unfit\":" + std::to_string(unfit) + ",\"left_out\":" + std::to_string(left_out)
+        + ",\"chain_fingerprint\":" + json_quote(key) + '}';
+}
+// patches.draft: the patch file that says what a submod's full copy changes. Nothing is written.
+std::string patch_draft(const mods::Profile& profile, const fs::path& game, const J& params, const std::string& key) {
+    const auto* layer = params.string_member("layer");
+    const auto* path = params.string_member("path");
+    if (!layer || !path) throw std::invalid_argument("layer and path must be strings");
+    const auto draft = mount(profile_roots(profile, game)).draft_patch(*path, *layer);
+    std::string notes = "[";
+    for (const auto& note : draft.notes) notes += (notes.size() > 1 ? "," : "") + json_quote(note);
+    const bool large = draft.text.size() > records_line_limit / 4;
+    const auto problem = large ? std::string("the patch file would be larger than 256 KB; ship the whole file") : draft.problem;
+    return "{\"text\":" + (problem.empty() ? json_quote(draft.text) : "null") + ",\"problem\":" + (problem.empty() ? "null" : json_quote(problem))
+        + ",\"changes\":" + std::to_string(large ? 0 : draft.changes) + ",\"base_layer\":" + (draft.base_layer.empty() ? "null" : json_quote(draft.base_layer))
+        + ",\"notes\":" + notes + "],\"chain_fingerprint\":" + json_quote(key) + '}';
+}
 class Records {
     data::RecordIndex index_;
+    std::map<RecordKey, const data::RecordEntry*> entries_;
+    std::set<std::string> tag_names_;
+    std::set<TagAuthors> tag_authors_;
     std::map<RecordKey, CachedRecord> records_;
+    // The object `get` answered last: a client asks for the rest of a truncated answer next.
+    const data::RecordEntry* detailed_{};
+    RecordDetail detail_;
     std::string key_, layers_json_;
     std::set<std::string> mod_layers_;
     struct Page { std::string signature; std::size_t offset{}; };
@@ -196,60 +258,91 @@ public:
         }
         layers_json_ += ']';
         progress("index", 4, 5);
-        std::map<RecordKey, const data::RecordEntry*> entries;
         for (const auto& entry : index_.records)
-            entries.emplace(RecordKey{std::string(data::to_string(entry.category)), lower(entry.id)}, &entry);
+            entries_.emplace(RecordKey{std::string(data::to_string(entry.category)), lower(entry.id)}, &entry);
         // All catalog resolution, including lazy cache writes, stays on this helper's one thread.
         for (const auto& entry : index_.records) {
             CachedRecord record; record.entry = &entry;
-            // One object that cannot be resolved (a variant cycle, a missing base) is flagged, never fatal: the rest
-            // of the chain is still indexed and the record view is where such authoring mistakes should show.
-            auto tags = index_.tags(entry);
-            if (!tags) record.diagnostic = tags.error();
-            else record.tags = std::move(tags.value());
-            if (!record.diagnostic && entry.winner) {
-                auto effective = index_.effective(entry);
-                if (!effective) record.diagnostic = effective.error();
-                else record.chain = std::move(effective.value().chain);
-            } else record.chain = {entry.id};
-            if (record.diagnostic) record.tags.clear(); // a flagged object has no tag rows and no counts
+            auto detail = resolve(entry);
+            record.diagnostic = std::move(detail.diagnostic);
             record.lower_id = lower(entry.id);
-            // Authored columns also include ancestor types, kept distinct by object_id.
-            for (auto it = record.chain.rbegin(); it != record.chain.rend(); ++it) {
-                const auto found = entries.find({std::string(data::to_string(entry.category)), lower(*it)});
-                if (found == entries.end()) continue;
-                const auto* ancestor = found->second;
-                for (const auto& def : ancestor->definitions) {
-                    record.definitions.push_back(def.definition);
-                    if (lower(ancestor->id) == lower(entry.id)) continue;
-                    std::map<std::string, std::vector<data::XmlNode>> grouped;
-                    for (const auto& child : def.definition->root.children) grouped[lower(child.name)].push_back(child);
-                    for (auto& [name, nodes] : grouped) {
-                        auto row = std::find_if(record.tags.begin(), record.tags.end(), [&](const auto& value) { return lower(value.tag) == name; });
-                        if (row == record.tags.end()) {
-                            data::RecordTagRow added; added.tag = nodes.front().name; added.how = RecordTagHow::dropped;
-                            record.tags.push_back(std::move(added)); row = std::prev(record.tags.end());
-                        }
-                        row->authored.push_back({def.definition->root.source, def.definition->registry_order,
-                            def.definition->definition_order, def.definition->namespace_winner, std::move(nodes)});
-                    }
-                }
+            record.tags.reserve(detail.tags.size());
+            for (const auto& row : detail.tags) {
+                record.tags.push_back({&*tag_names_.insert(lower(row.tag)).first, &*tag_authors_.insert(authors(row)).first, row.how});
+                ++record.counts[static_cast<std::size_t>(row.how)];
             }
-            if (record.diagnostic) record.definitions.clear();
-            for (const auto& row : record.tags) ++record.counts[static_cast<std::size_t>(row.how)];
             for (const auto& def : entry.definitions) {
                 const auto& layer = def.definition->root.source.layer_id;
                 if (std::find(record.layers.begin(), record.layers.end(), layer) == record.layers.end()) record.layers.push_back(layer);
             }
             records_.emplace(RecordKey{std::string(data::to_string(entry.category)), lower(entry.id)}, std::move(record));
+            if (records_.size() % resolved_objects_kept == 0) release_resolved();
             if (records_.size() % 100 == 0) progress("records", records_.size(), index_.records.size());
         }
+        release_resolved();
         progress("complete", 5, 5);
+    }
+    // The catalogs keep every object they resolve; variants of one base are often neighbours, so a few stay.
+    static constexpr std::size_t resolved_objects_kept = 64;
+    void release_resolved() const {
+        index_.vanilla_catalog->release_resolved_objects();
+        index_.profile_catalog->release_resolved_objects();
+    }
+    RecordDetail resolve(const data::RecordEntry& entry) const {
+        RecordDetail record;
+        // One object that cannot be resolved (a variant cycle, a missing base) is flagged, never fatal: the rest
+        // of the chain is still indexed and the record view is where such authoring mistakes should show.
+        auto tags = index_.tags(entry);
+        if (!tags) record.diagnostic = tags.error();
+        else record.tags = std::move(tags.value());
+        if (!record.diagnostic && entry.winner) {
+            auto effective = index_.effective(entry);
+            if (!effective) record.diagnostic = effective.error();
+            else record.chain = std::move(effective.value().chain);
+        } else record.chain = {entry.id};
+        if (record.diagnostic) record.tags.clear(); // a flagged object has no tag rows and no counts
+        // Authored columns also include ancestor types, kept distinct by object_id.
+        for (auto it = record.chain.rbegin(); it != record.chain.rend(); ++it) {
+            const auto found = entries_.find({std::string(data::to_string(entry.category)), lower(*it)});
+            if (found == entries_.end()) continue;
+            const auto* ancestor = found->second;
+            for (const auto& def : ancestor->definitions) {
+                record.definitions.push_back(def.definition);
+                if (lower(ancestor->id) == lower(entry.id)) continue;
+                std::map<std::string, std::vector<data::XmlNode>> grouped;
+                for (const auto& child : def.definition->root.children) grouped[lower(child.name)].push_back(child);
+                for (auto& [name, nodes] : grouped) {
+                    auto row = std::find_if(record.tags.begin(), record.tags.end(), [&](const auto& value) { return lower(value.tag) == name; });
+                    if (row == record.tags.end()) {
+                        data::RecordTagRow added; added.tag = nodes.front().name; added.how = RecordTagHow::dropped;
+                        record.tags.push_back(std::move(added)); row = std::prev(record.tags.end());
+                    }
+                    row->authored.push_back({def.definition->root.source, def.definition->registry_order,
+                        def.definition->definition_order, def.definition->namespace_winner, std::move(nodes)});
+                }
+            }
+        }
+        if (record.diagnostic) record.definitions.clear();
+        return record;
+    }
+    TagAuthors authors(const data::RecordTagRow& row) const {
+        TagAuthors result;
+        std::set<std::string> mods;
+        for (const auto& column : row.authored) {
+            const std::string source = column.definition_source.layer_id;
+            if (mod_layers_.contains(source)) mods.insert(source);
+            bool identical = column.values.size() == row.vanilla.size();
+            for (std::size_t i = 0; identical && i < column.values.size(); ++i)
+                identical = same_node(column.values[i], row.vanilla[i].value);
+            if (!identical) result.changed.insert(source);
+        }
+        result.mods = mods.size();
+        return result;
     }
     static std::string diagnostic_json(const core::Diagnostic& d) {
         return "{\"code\":" + json_quote(d.code) + ",\"message\":" + json_quote(d.message) + '}';
     }
-    std::string tag_json(const CachedRecord& r, const data::RecordTagRow& tag, bool slim) const {
+    std::string tag_json(const RecordDetail& r, const data::RecordTagRow& tag, bool slim) const {
         std::string out = "{\"tag\":" + json_quote(tag.tag) + ",\"vanilla\":" + (slim ? "[]" : values(tag.vanilla)) + ",\"authored\":[";
         if (!slim) for (const auto* def : r.definitions) {
             std::string authored = "[";
@@ -270,12 +363,19 @@ public:
     }
     // The answer stays under the 1 MiB line by construction: tags are added whole while they fit, then the answer
     // says `truncated` and the offset to ask for next (`tag_offset`). Normal objects fit and keep the default shape.
-    std::string get(const J& params) const {
+    std::string get(const J& params) {
         const auto* id = params.string_member("id"); const auto* category = params.string_member("category");
         if (!id || !category) throw std::invalid_argument("id and category must be strings");
         const auto found = records_.find({*category, lower(*id)});
         if (found == records_.end()) throw std::invalid_argument("record not found");
-        const auto& r = found->second;
+        const auto* entry = found->second.entry;
+        if (detailed_ != entry) {
+            detailed_ = nullptr;
+            detail_ = resolve(*entry);
+            detailed_ = entry;
+            release_resolved();
+        }
+        const auto& r = detail_;
         std::size_t offset{};
         if (const auto* v = params.member("tag_offset")) {
             if (v->kind != J::Kind::number || !std::isfinite(v->number) || v->number < 0 || std::floor(v->number) != v->number)
@@ -284,8 +384,8 @@ public:
             offset = static_cast<std::size_t>(v->number);
         }
         if (offset > r.tags.size()) throw std::invalid_argument("tag_offset is past the last tag");
-        std::string out = "{\"chain_fingerprint\":" + json_quote(key_) + ",\"id\":" + json_quote(r.entry->id)
-            + ",\"type\":" + json_quote(r.entry->type_name) + ",\"category\":" + json_quote(*category) + ",\"variant_chain\":[";
+        std::string out = "{\"chain_fingerprint\":" + json_quote(key_) + ",\"id\":" + json_quote(entry->id)
+            + ",\"type\":" + json_quote(entry->type_name) + ",\"category\":" + json_quote(*category) + ",\"variant_chain\":[";
         for (const auto& ancestor : r.chain) { if (out.back() != '[') out += ','; out += json_quote(ancestor); }
         out += "],\"tags\":[";
         std::string tail;
@@ -318,20 +418,8 @@ public:
             if (r.lower_id.find(object) == std::string::npos) continue;
             bool match = unfiltered_tags;
             if (!unfiltered_tags) for (const auto& row : r.tags) {
-                if (lower(row.tag).find(tag) == std::string::npos || (dropped && row.how != RecordTagHow::dropped)) continue;
-                std::set<std::string> authors;
-                bool changed = layer.empty();
-                for (const auto& column : row.authored) {
-                    const auto& source = column.definition_source.layer_id;
-                    if (mod_layers_.contains(source)) authors.insert(source);
-                    if (source == layer) {
-                        bool identical = column.values.size() == row.vanilla.size();
-                        for (std::size_t i = 0; identical && i < column.values.size(); ++i)
-                            identical = same_node(column.values[i], row.vanilla[i].value);
-                        if (!identical) changed = true;
-                    }
-                }
-                if (changed && (!several || authors.size() > 1)) { match = true; break; }
+                if (row.lower_tag->find(tag) == std::string::npos || (dropped && row.how != RecordTagHow::dropped)) continue;
+                if ((layer.empty() || row.authors->changed.contains(layer)) && (!several || row.authors->mods > 1)) { match = true; break; }
             }
             if (!match) continue;
             result->matches.push_back(&r);
@@ -420,6 +508,7 @@ int records(const std::vector<fs::path>& args, const fs::path& steam_root) {
     const auto files = use_game_data(profile.profile->launch.game_data, mods::steam::path_to_utf8(steam_root));
     const auto key = mods::steam::path_to_utf8(args[2]);
     std::unique_ptr<Records> cache;
+    vfs::check_patched_scripts(script::compile_problem);
     RecordsReader input; std::string line;
     while (input.next(line)) {
         try {
@@ -430,6 +519,11 @@ int records(const std::vector<fs::path>& args, const fs::path& steam_root) {
             if (!files) throw std::runtime_error(files.error().message);
             if (*method == "gamedata.report") {
                 records_emit("{\"result\":" + game_data_report(*profile.profile, args[1], *params, key) + '}');
+                continue;
+            }
+            if (*method == "patches.list" || *method == "patches.draft") {
+                records_emit("{\"result\":" + (*method == "patches.list" ? patch_list(*profile.profile, args[1], key)
+                    : patch_draft(*profile.profile, args[1], *params, key)) + '}');
                 continue;
             }
             if (!cache) cache = std::make_unique<Records>(*profile.profile, args[1], key);

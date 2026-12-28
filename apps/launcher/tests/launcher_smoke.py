@@ -244,6 +244,13 @@ class LauncherSmoke(unittest.TestCase):
         plain = p.run("--game-root", str(p.game), env={"EAWR_FAKE_GODOT_EXIT": "9"})
         self.assertEqual(plain.returncode, 9)
         self.assertIn("exit code 9", plain.stderr.decode("utf-8"))
+        # A crash code is explained in words.
+        crash = p.run("--game-root", str(p.game), env={"EAWR_FAKE_GODOT_EXIT": "-1073741819"})
+        self.assertEqual(crash.returncode, 3221225477)
+        text = crash.stderr.decode("utf-8")
+        self.assertIn("exit code 3221225477", text)
+        self.assertIn("0xC0000005 (access violation): the game crashed", text)
+        self.assertIn("What to send us", text)
 
     def test_instance_two_has_its_own_state_appdata_and_flags(self):
         p = self.package
@@ -262,6 +269,7 @@ class LauncherSmoke(unittest.TestCase):
         argv = record["argv"]
         self.assertEqual(pathlib.Path(argv[argv.index("--eawr-save-dir") + 1]), p.viewer_data / "saves")
         self.assertEqual(pathlib.Path(argv[argv.index("--eawr-font-cache") + 1]), p.viewer_data / "fonts")
+        self.assertEqual(pathlib.Path(argv[argv.index("--eawr-shader-store") + 1]), p.viewer_data)
         self.assertEqual(argv[argv.index("--eawr-lan-game-port") + 1], "47626")
         self.assertEqual(pathlib.Path(argv[argv.index("--eawr-report") + 1]), inst / "launcher" / "front-end-report.json")
         copied = inst / "appdata" / "Godot" / "app_userdata" / "EAWR Viewer"
@@ -374,48 +382,31 @@ class LauncherSmoke(unittest.TestCase):
         self.assertEqual(p.run("--game-root", str(p.game), "--allow-unknown-build").returncode, 0)
         self.assertIn("--eawr-allow-unknown-build", p.recorded()["argv"])
 
-    def test_safe_render_thread_flag_is_an_engine_argument(self):
+    def test_old_render_thread_options_start_the_game_and_reach_no_engine(self):
+        # The Safe render thread is gone (#5255); an old shortcut, saved key or both still start the game.
         p = self.package
-        self.assertEqual(p.run("--game-root", str(p.game)).returncode, 0)
-        self.assertNotIn("--render-thread", p.recorded()["argv"])
-        self.assertEqual(p.run("--game-root", str(p.game), "--safe-render-thread").returncode, 0)
-        argv = p.recorded()["argv"]
-        self.assertEqual(argv[argv.index("--render-thread") + 1], "safe")
-
-    def test_saved_render_thread_and_explicit_cli_precedence(self):
-        p = self.package
-        p.user_data.mkdir(parents=True, exist_ok=True)
         p.viewer_data.mkdir(parents=True, exist_ok=True)
-        settings = p.viewer_data / "eawr-settings.cfg"
-        self.assertNotEqual(p.user_data, p.viewer_data)
-        for saved, extra, expected in ((1, (), "safe"), (1, ("--render-thread", "separate"), "separate"),
-                                       (0, (), "separate"), (0, ("--safe-render-thread",), "safe")):
-            with self.subTest(saved=saved, extra=extra):
-                settings.write_text(f"eawr-settings 1\nvideo.render_thread={saved}\n", encoding="utf-8")
-                (p.user_data / "eawr-settings.cfg").write_text(f"eawr-settings 1\nvideo.render_thread={1 - saved}\n", encoding="utf-8")
+        (p.viewer_data / "eawr-settings.cfg").write_text("eawr-settings 1\nvideo.render_thread=1\n", encoding="utf-8")
+        for extra in ((), ("--safe-render-thread",), ("--render-thread", "safe"), ("--render-thread", "separate")):
+            with self.subTest(extra=extra):
                 self.assertEqual(p.run("--game-root", str(p.game), *extra).returncode, 0)
                 argv = p.recorded()["argv"]
-                self.assertEqual(argv[argv.index("--render-thread") + 1], expected)
-                self.assertLess(argv.index("--render-thread"), argv.index("--"))
-
-        settings.unlink()
-        self.assertEqual(p.run("--game-root", str(p.game)).returncode, 0)
-        self.assertNotIn("--render-thread", p.recorded()["argv"], "missing viewer file ignores stale launcher-side file")
+                self.assertNotIn("--render-thread", argv)
+                self.assertNotIn("--safe-render-thread", argv)
 
     def test_relative_and_empty_settings_overrides_match_the_child_working_directory(self):
         p = self.package
         relative = "relative settings ü.cfg"
-        (p.package / relative).write_text("eawr-settings 1\nvideo.render_thread=1\n", encoding="utf-8")
+        (p.package / relative).write_text("eawr-settings 1\nvideo.depth_prepass=0\n", encoding="utf-8")
         p.viewer_data.mkdir(parents=True)
-        (p.viewer_data / "eawr-settings.cfg").write_text("eawr-settings 1\nvideo.render_thread=0\n", encoding="utf-8")
+        (p.viewer_data / "eawr-settings.cfg").write_text("eawr-settings 1\nvideo.depth_prepass=1\n", encoding="utf-8")
         self.assertNotEqual(pathlib.Path.cwd(), p.package)
-        for extra, expected in ((("--eawr-settings-file", relative), "safe"),
-                                (("--eawr-settings-file", relative, "--eawr-settings-file", ""), "separate")):
+        for extra, off in ((("--eawr-settings-file", relative), True),
+                           (("--eawr-settings-file", relative, "--eawr-settings-file", ""), False)):
             with self.subTest(extra=extra):
                 self.assertEqual(p.run("--game-root", str(p.game), "--", *extra).returncode, 0)
                 argv = p.recorded()["argv"]
-                self.assertIn("--render-thread", argv)
-                self.assertEqual(argv[argv.index("--render-thread") + 1], expected)
+                self.assertEqual("--eawr-depth-prepass" in argv, off)
                 self.assertEqual(argv[argv.index("--eawr-settings-file") + 1], relative)
 
     def test_explicit_godot_path_is_used(self):

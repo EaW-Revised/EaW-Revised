@@ -48,8 +48,8 @@ void test_environment_effect_routes() {
         }
     }
     expect(std::any_of(planet.fields.begin(), planet.fields.end(), [](const auto& field) {
-        return field.name == "CloudScrollRate" && field.disposition == "recorded_not_consumed";
-    }), "Planet t0 records its unused cloud scroll field");
+        return field.name == "CloudScrollRate" && field.disposition == "consumed";
+    }), "Planet t0 takes the authored cloud scroll rate");
     for (const float rate : {0.4F, -0.2F, 0.0F}) {
         surface.parameters.back().value = rate;
         const auto scrolling = space::plan_environment_effect(model, 0, 0, "galaxy_scroll", inputs);
@@ -68,7 +68,7 @@ void test_environment_effect_routes() {
     expect(default_rate.status == space::EnvironmentEffectStatus::ready
                && default_rate.material.program.find("uniform float CloudScrollRate;") != std::string::npos,
            "galaxy planet declares the rate when the material omits it");
-    // GPR-01: both planet materials consume the atmosphere rim fields and draw the same rim; only the galaxy one scrolls.
+    // GPR-01: both planet materials consume the atmosphere rim fields and draw the same rim.
     auto rimmed = model;
     rimmed.meshes[0].submeshes[0].parameters.push_back({"Atmosphere", ParameterKind::vector4, Vec4f{0.627F, 0.831F, 1.0F, 1.0F}});
     rimmed.meshes[0].submeshes[0].parameters.push_back({"AtmospherePower", ParameterKind::scalar, 3.0F});
@@ -99,9 +99,17 @@ void test_environment_effect_routes() {
                       "2.0 * (base.rgb + Atmosphere.rgb * eawr_atmosphere_rim) * (eawr_fill + Diffuse * sun * facing)")
                       != std::string::npos
                && rim_plain.material.program.find("ALBEDO = mix(surface, cloud_layer, cloud.a) * eawr_unit_light_scale;")
-                      != std::string::npos
-               && rim_plain.material.program.find("CloudScrollRate") == std::string::npos,
-           "the plain planet route lights the rimmed surface and lays the cloud layer over it, and does not scroll");
+                      != std::string::npos,
+           "the plain planet route lights the rimmed surface and lays the cloud layer over it");
+    // GPR-05: the battle planet takes the authored cloud rate and scrolls the cloud and cloud normal maps only.
+    const auto& drift = rim_plain.material.program;
+    expect(bound(rim_plain, "CloudScrollRate") && disposition(rim_plain, "CloudScrollRate") == "consumed"
+               && drift.find("eawr_cloud_uv = UV + vec2(eawr_effect_time * CloudScrollRate, 0.0);") != std::string::npos
+               && drift.find("texture(CloudTexture, eawr_cloud_uv)") != std::string::npos
+               && drift.find("texture(CloudNormalTexture, eawr_cloud_uv)") != std::string::npos
+               && drift.find("texture(BaseTexture, UV)") != std::string::npos
+               && drift.find("texture(NormalTexture, UV)") != std::string::npos,
+           "the plain planet scrolls its cloud layer on the effect clock and keeps the surface still");
     // GPR-03: city lights on the night side of the plain planet only, masked by the base alpha and twice by the cloud layer.
     auto city = rimmed;
     city.meshes[0].submeshes[0].parameters.push_back({"CityColor", ParameterKind::vector4, Vec4f{1.0F, 0.5F, 0.25F, 0.0F}});
@@ -159,7 +167,7 @@ void test_environment_effect_routes() {
                && canonical_planet.textures == std::vector<std::pair<std::string, std::string>>{
                    {"BaseTexture", "eawr_space_a.tga"}, {"CloudTexture", "cloud.tga"}}
                && binding_names(canonical_planet) == std::vector<std::string>{
-                   "BaseTexture", "CloudTexture", "Emissive", "Diffuse", "Specular",
+                   "BaseTexture", "CloudTexture", "Emissive", "Diffuse", "Specular", "CloudScrollRate",
                    "eawr_effect_time", "eawr_effect_light_scale", "eawr_effect_light_direction",
                    "eawr_effect_ambient", "eawr_effect_diffuse", "eawr_effect_specular"}
                && canonical_planet.fields[5].name == "CloudScrollRate",
@@ -233,8 +241,12 @@ void test_environment_effect_routes() {
                == space::EnvironmentEffectStatus::hierarchy_unsupported, "placed Nebula billboard stays closed");
     model.bones[0].billboard = 0;
     surface.shader = "Nebula.fxo";
+    const auto compiled_nebula = space::plan_environment_effect(model, 0, 0, "t0", inputs);
+    expect(compiled_nebula.status == nebula.status && compiled_nebula.route_id == nebula.route_id,
+           "the compiled Nebula name plans like Nebula.fx (CEM-05)");
+    surface.shader = "Nebula.fxx";
     expect(space::plan_environment_effect(model, 0, 0, "t0", inputs).status
-               == space::EnvironmentEffectStatus::shader_unsupported, "Nebula fxo stays closed");
+               == space::EnvironmentEffectStatus::shader_unsupported, "another Nebula suffix stays closed");
     surface.shader = "Nebula.fx";
     inputs.id.clear();
     expect(space::plan_environment_effect(model, 0, 0, "t0", inputs).status

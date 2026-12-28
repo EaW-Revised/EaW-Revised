@@ -104,6 +104,8 @@ void MapMode::State::write_report_population(std::ostream& output) const {
             << ", \"resolved\": " << scene->resolved_count()
             << ", \"drawable\": " << scene->drawable_count()
             << ", \"drawn\": " << unit_bounds.size()
+            << ", \"markers_without_model\": " << std::count_if(scene->placements.begin(), scene->placements.end(),
+                   [](const scene::Placement& placement) { return placement.marker; })
             << ", \"removed_at_start\": " << removed_land_placements
             << ", \"session_owned\": " << session_owned_land_placements
             << ", \"unresolved\": " << (scene->placements.size() - scene->resolved_count())
@@ -163,7 +165,7 @@ void MapMode::State::write_report_population(std::ostream& output) const {
             << ", \"skinned_instances\": " << skinned_instances;
         // #32: drawn placements by team colour status, the faction colours in
         // use, and the unit idle clips.
-        output << ", \"team_colour\": {\"source\": \"TED placement mini 2 owner -> faction in catalog load order -> <Color>\""
+        output << ", \"team_colour\": {\"source\": \"TED placement mini 2 owner -> type No_Colorization_Color, else the faction's; <Color> with team colours\""
             << ", \"colour_variants\": " << team_colour_variants << ", \"drawn_by_status\": {";
         first = true;
         for (const auto& [colour_status, count] : team_colour_by_status) {
@@ -219,6 +221,12 @@ void MapMode::State::write_report_population(std::ostream& output) const {
             << ", \"grass_surfaces\": " << wind_grass_surfaces
             << ", \"sway_widened_placements\": " << wind_widened_placements
             << ", \"rule\": \"docs/behaviour/vegetation-effects.md W-01..W-09\"}"
+            << ", \"cloud_layer\": {\"drawn\": " << (cloud_readers ? "true" : "false")
+            << ", \"texture\": " << json(cloud_layer ? cloud_layer->texture : std::string())
+            << ", \"scale\": " << (cloud_layer ? cloud_layer->scale : 0.0F)
+            << ", \"speed\": " << (cloud_layer ? cloud_layer->speed : 0.0F)
+            << ", \"clock_seconds\": " << cloud_clock_seconds
+            << ", \"rule\": \"docs/behaviour/map-cloud-layer.md\"}"
             << ", \"transform_basis\":\"scene: TED source Q24; snapshot: exact signed-permutation conjugation (x, y, z) -> (x, z, -y)\""
             << ", \"evidence\": {\"terrain_only_capture_sha256\": " << json(terrain_only_capture_hash)
             << ", \"units_projected\": " << units_projected
@@ -240,7 +248,8 @@ void MapMode::State::write_report_population(std::ostream& output) const {
 void MapMode::State::write_report_effects(std::ostream& output, const std::uint64_t particle_allocation, const std::uint64_t particle_live_at_capture) const {
     output << "  \"map_particles\": {\"enabled\": " << (options.map_effects ? "true" : "false")
         << ", \"presentation_only\": true, \"seed\": " << options.particle_seed
-        << ", \"total_capacity\": " << options.particle_capacity
+        << ", \"total_capacity\": " << (map_kind == "space" || options.particle_capacity_explicit
+            ? std::uint64_t{options.particle_capacity} : std::max<std::uint64_t>(options.particle_capacity, particle_allocation))
         << ", \"allocated_capacity\": " << particle_allocation
         << ", \"particles_at_capture\": " << particle_live_at_capture
         << ", \"target_frames\": " << options.particle_frames
@@ -257,6 +266,7 @@ void MapMode::State::write_report_effects(std::ostream& output, const std::uint6
         << ", \"empty_placements_at_capture\": " << particle_placements_empty
         << ", \"outside_view_placements_at_capture\": " << particle_placements_outside_view
         << ", \"subpixel_heat_placements_at_capture\": " << particle_placements_subpixel_heat
+        << ", \"hidden_placements_at_capture\": " << particle_placements_hidden
         << ", \"live_rids_at_capture\": " << particle_rids_at_capture
         << ", \"live_resources_at_capture\": " << particle_resources_at_capture
         << ", \"live_rids_after_release\": " << particle_rids_after_release

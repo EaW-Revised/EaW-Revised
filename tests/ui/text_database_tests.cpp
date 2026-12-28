@@ -3,15 +3,20 @@
 // MasterTextFile_English.dat is also loaded read-only through the FoC VFS.
 
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/core/prepared_content.hpp"
 
+#include "../support/process_cpu.hpp"
 #include "ui_test_support.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <optional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -126,6 +131,20 @@ void layout_contracts() {
     auto empty_file = load(encode({}));
     expect(empty_file && empty_file.value().entries.empty() && empty_file.value().sorted_by_crc,
            "zero records load");
+    expect(empty_file && empty_file.value().diagnostics.size() == 1U
+               && empty_file.value().diagnostics[0].code == diagnostic_codes::text_database_record,
+           "ML-50: a file without records is reported");
+    const auto of_length = [](const std::size_t text, const std::size_t key) {
+        return load(encode({{std::string(key, 'K'), std::u16string(text, u'x')}}));
+    };
+    const auto fits = of_length(4095U, 4095U);
+    expect(fits && fits.value().diagnostics.empty(), "ML-50: 4095 units and bytes are within the original limits");
+    const auto long_text = of_length(4096U, 8U);
+    const auto long_key = of_length(1U, 4096U);
+    expect(long_text && long_text.value().diagnostics.size() == 1U && long_text.value().entries[0].value.size() == 4096U,
+           "ML-50: a text of 4096 units is kept and reported");
+    expect(long_key && long_key.value().diagnostics.size() == 1U && long_key.value().entries[0].key.size() == 4096U,
+           "ML-50: a key of 4096 bytes is kept and reported");
 
     expect(fails_with({std::byte{1}, std::byte{0}}, diagnostic_codes::text_database_layout), "short count");
     auto short_table = bytes;
@@ -198,6 +217,50 @@ void crc_mismatch_contracts() {
     auto capped = load(encode(many));
     expect(capped && capped.value().entries.size() == 40U && capped.value().diagnostics.size() == 1U,
            "UI-T5: many mismatches report one summary warning");
+}
+
+// UI-T5 keeps records even when every stored CRC is the same (#12488).
+void shared_crc_contracts() {
+    std::vector<Record> records{{"Z", u"first"}, {"A", u"same"}};
+    for (unsigned index = 0; index < 24000U; ++index) {
+        records.emplace_back("KEY_" + std::to_string(index), u"");
+    }
+    records.emplace_back("A", u"same");
+    records.emplace_back("Z", u"other");
+    records.emplace_back("Z", u"first");
+
+    const auto normal = encode(records);
+    for (auto& record : records) record.crc = 0U;
+    const auto shared = encode(records);
+
+    // Measure only loading CPU time. Allow 100 ms for coarse Windows CPU accounting.
+    const auto start = eawr::testing::process_cpu_ms();
+    const auto baseline = load(normal);
+    const auto middle = eawr::testing::process_cpu_ms();
+    const auto loaded = load(shared);
+    const auto finish = eawr::testing::process_cpu_ms();
+    expect(baseline && loaded, "both large text tables load");
+    expect(finish - middle <= 32.0 * (middle - start) + 100.0,
+           "one stored CRC must not make loading dozens of times slower");
+    if (!loaded) return;
+
+    const auto& db = loaded.value();
+    expect(db.entries.size() == records.size() &&
+               std::is_sorted(db.crc_order.begin(), db.crc_order.end()),
+           "one CRC keeps all records in file order for lookup");
+    expect(db.duplicates.size() == 2U, "only repeated keys under the shared CRC are duplicates");
+    if (db.duplicates.size() == 2U) {
+        expect(db.duplicates[0].key == "Z" && !db.duplicates[0].values_equal &&
+                   db.duplicates[0].records == std::vector<std::size_t>{0, 24003, 24004},
+               "the first group retains all records and the differing middle value");
+        expect(db.duplicates[1].key == "A" && db.duplicates[1].values_equal &&
+                   db.duplicates[1].records == std::vector<std::size_t>{1, 24002},
+               "the second group retains equal values");
+    }
+    expect(db.diagnostics.size() == 3U &&
+               db.diagnostics[1].message.starts_with("text key 'Z'") &&
+               db.diagnostics[2].message.starts_with("text key 'A'"),
+           "duplicate warnings follow the CRC warning in first-record order");
 }
 
 // UI-T2: exact lookup and duplicate reporting.
@@ -335,7 +398,8 @@ void missing_key_contracts() {
         "TEXT_EAWR_NET_WAITING_FOR", "TEXT_EAWR_NET_LOST_CONNECTION", "TEXT_EAWR_NET_NOT_RESPONDING", "TEXT_EAWR_NET_TIME_WAITED",
         "TEXT_EAWR_NET_GAME_CONTINUES", "TEXT_EAWR_NET_KEEPING_OPEN", "TEXT_EAWR_NET_KEEP_OPEN", "TEXT_EAWR_NET_QUIT",
         "TEXT_EAWR_NET_CHAT", "TEXT_EAWR_NET_YOU_LOST", "TEXT_EAWR_NET_REJOIN", "TEXT_EAWR_ROSTER_REMOVE", "TEXT_EAWR_NET_KICK",
-        "TEXT_EAWR_NET_KICK_NAMED", "TEXT_EAWR_NET_REMOVING", "TEXT_EAWR_NET_REMOVED", "TEXT_EAWR_NET_YOU_REMOVED"}) {
+        "TEXT_EAWR_NET_KICK_NAMED", "TEXT_EAWR_NET_REMOVING", "TEXT_EAWR_NET_REMOVED", "TEXT_EAWR_NET_YOU_REMOVED",
+        "TEXT_EAWR_NET_CONTINUE_ALONE", "TEXT_EAWR_SAVE_NO_ANSWER", "TEXT_EAWR_SAVE_THIS_PC_ONLY"}) {
         const auto text = lookup.text(key);
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a players list word resolves in the project text table");
     }
@@ -385,9 +449,173 @@ void path_contracts() {
     auto fallback = load_language_text_database(filesystem.value(), "GERMAN");
     expect(fallback && fallback.value().find("TEXT_LAYER")->value == u"base-de",
            "a language only the base game ships still resolves");
+    // ML-43 (#1443): the requested language, then English, then another installed one.
     auto missing = load_language_text_database(filesystem.value(), "KLINGON");
-    expect(!missing && missing.error().code == eawr::vfs::diagnostic_codes::not_found,
-           "an absent language is a VFS not-found error");
+    expect(missing && missing.value().find("TEXT_LAYER")->value == u"expansion"
+               && missing.value().source.logical_path == "data/text/mastertextfile_english.dat",
+           "an absent language takes the installed English file and names it");
+    expect(missing && missing.value().diagnostics.size() == 1U
+               && missing.value().diagnostics[0].code == diagnostic_codes::text_language,
+           "the change of language is reported once");
+    expect(loaded && loaded.value().diagnostics.empty(), "a language that is there reports nothing");
+
+    const auto one_folder = [&](const std::string& name, const std::vector<std::pair<std::string, std::vector<std::byte>>>& files) {
+        const auto data = tree.root / name / "Data";
+        std::filesystem::create_directories(data / "Text");
+        for (const auto& [language, bytes] : files)
+            eawr::test::ui::write_bytes(data / "Text" / ("mastertextfile_" + language + ".dat"), bytes);
+        const std::array mount{eawr::vfs::MountSpec{name, data, "data", {}}};
+        return eawr::vfs::Vfs::mount(mount);
+    };
+    const auto third = one_folder("third", {{"polish", encode({{"TEXT_LAYER", u"pl"}})}, {"french", encode({{"TEXT_LAYER", u"fr"}})}});
+    expect(static_cast<bool>(third), "the third-language fixture mounts");
+    if (!third) return;
+    const auto other = load_language_text_database(third.value(), "ENGLISH");
+    expect(other && other.value().find("TEXT_LAYER")->value == u"fr", "without English another installed language is read");
+    expect(other && other.value().find("TEXT_ONLY_STOCK") == nullptr, "a key the chosen file lacks stays missing");
+    const auto none = one_folder("none", {});
+    const auto nothing = none ? load_language_text_database(none.value(), "GERMAN") : load_language_text_database(third.value(), "?");
+    expect(none && !nothing && nothing.error().code == eawr::vfs::diagnostic_codes::not_found,
+           "no installed language is a VFS not-found error");
+    const auto damaged = one_folder("damaged", {{"german", {std::byte{1}}}, {"english", encode({{"TEXT_LAYER", u"en"}})}});
+    const auto broken = damaged ? load_language_text_database(damaged.value(), "German") : load_language_text_database(third.value(), "?");
+    expect(damaged && !broken && broken.error().code == diagnostic_codes::text_database_layout,
+           "a damaged file is an error of its own, never passed over as missing");
+    const auto shared = shared_language_text_database(filesystem.value(), "KLINGON");
+    expect(shared && shared.value()->find("TEXT_LAYER")->value == u"expansion" && shared.value()->diagnostics.size() == 1U,
+           "a shared load of an absent language takes the installed file too");
+    expect(damaged && !shared_language_text_database(damaged.value(), "German"), "and a damaged file is its error");
+    expect(none && !shared_language_text_database(none.value(), "German"), "and without any language it is refused");
+}
+
+// The shared load: one database per file, whatever the case of the language, and never another file's.
+void shared_contracts() {
+    using namespace eawr::data::ui;
+    eawr::test::ui::TempTree tree("text-shared");
+    const auto text = tree.root / "Data" / "Text";
+    eawr::test::ui::write_bytes(text / "mastertextfile_english.dat", encode({{"TEXT_WORD", u"first"}}));
+    eawr::test::ui::write_bytes(text / "mastertextfile_german.dat", encode({{"TEXT_WORD", u"erste"}}));
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root / "Data", "data", {}}};
+    auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "shared fixture VFS mounts");
+    if (!filesystem) return;
+    const auto first = shared_language_text_database(filesystem.value(), "english");
+    const auto again = shared_language_text_database(filesystem.value(), "ENGLISH");
+    expect(first && again && first.value() == again.value(), "one file is loaded once");
+    if (!first) return;
+    expect(first.value()->find("TEXT_WORD")->value == u"first", "the shared load has the file's text");
+    const auto other = shared_language_text_database(filesystem.value(), "german");
+    expect(other && other.value()->find("TEXT_WORD")->value == u"erste", "another language loads its own file");
+    // The same name and size with new content (an edited or updated mod), mounted again.
+    const auto file = text / "mastertextfile_english.dat";
+    expect(static_cast<bool>(shared_language_text_database(filesystem.value(), "english")), "the English file is the kept one");
+    const auto before = std::filesystem::last_write_time(file);
+    eawr::test::ui::write_bytes(file, encode({{"TEXT_WORD", u"later"}}));
+    std::filesystem::last_write_time(file, before + std::chrono::seconds(5));
+    auto remounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(remounted), "edited fixture VFS mounts");
+    if (!remounted) return;
+    const auto edited = shared_language_text_database(remounted.value(), "english");
+    expect(edited && edited.value()->find("TEXT_WORD")->value == u"later", "an edited file of the same size loads anew");
+    expect(first.value()->find("TEXT_WORD")->value == u"first", "a holder keeps the database it was given");
+}
+
+// SMP-13 and SMP-14: a submod's text lists over the mod's text file.
+void text_list_contracts() {
+    using namespace eawr::data::ui;
+    const std::string written = "\xef\xbb\xbf# note = no text\r\n\r\nTEXT_A = one = two\r\n  TEXT_B=\xc3\xa9\xf0\x9f\x9a\x80  \n"
+        "TEXT_LINES = first\\nsecond \\\\n \\x\nno text here\n= no name\nTEXT_A = again\nTEXT_BAD = \xff\nTEXT_EMPTY =\nTEXT_LAST = end";
+    const auto list = read_text_list(written, source("data/eawr/text/english.txt", 0U));
+    const auto is = [&](const char* key, const std::u16string& value) {
+        const auto found = list.texts.find(key);
+        return found != list.texts.end() && found->second == value;
+    };
+    expect(list.texts.size() == 5U && is("TEXT_A", u"one = two") && is("TEXT_B", u"\u00e9\U0001f680") && is("TEXT_EMPTY", u"")
+               && is("TEXT_LAST", u"end"), "one text per line; the first = ends the name and spaces around it do not count");
+    expect(is("TEXT_LINES", u"first\nsecond \\n \\x"), "\\n is a line break and a double backslash is a backslash");
+    expect(list.diagnostics.size() == 4U && list.diagnostics[0].line == 6U && list.diagnostics[1].line == 7U
+               && list.diagnostics[2].line == 8U && list.diagnostics[3].line == 9U
+               && list.diagnostics[2].message == "line 8 is skipped: 'TEXT_A' is already in this list",
+           "a line without =, without a name, a second one and one that is not UTF-8 are skipped with their number");
+
+    auto database = load(encode(sorted({{"TEXT_A", u"old"}, {"TEXT_TWICE", u"x"}, {"TEXT_TWICE", u"x"}, {"TEXT_KEPT", u"kept"}})));
+    expect(static_cast<bool>(database), "the text fixture loads");
+    if (!database) return;
+    apply_texts(database.value(), {{"TEXT_A", u"new"}, {"TEXT_TWICE", u"both"}, {"TEXT_ADDED", u"added"}, {"TEXT_ZERO", u"z"}});
+    const auto text = [](const TextDatabase& from, const char* key) {
+        const auto* entry = from.find(key);
+        return entry ? entry->value : std::u16string(u"(none)");
+    };
+    expect(text(database.value(), "TEXT_A") == u"new" && text(database.value(), "TEXT_KEPT") == u"kept"
+               && text(database.value(), "TEXT_ADDED") == u"added" && text(database.value(), "TEXT_ZERO") == u"z",
+           "texts change, new ones are found and the others stay");
+    expect(std::count_if(database.value().entries.begin(), database.value().entries.end(),
+                         [](const auto& entry) { return entry.value == u"both"; }) == 2, "every record of a repeated key changes");
+
+    eawr::test::ui::TempTree tree("text-list");
+    const auto write = [](const std::filesystem::path& path, const std::string_view content) {
+        eawr::test::ui::write_bytes(path, std::vector<std::byte>(reinterpret_cast<const std::byte*>(content.data()),
+                                                                reinterpret_cast<const std::byte*>(content.data()) + content.size()));
+    };
+    const auto strong = tree.root / "strong", weak = tree.root / "weak", mod = tree.root / "mod";
+    eawr::test::ui::write_bytes(mod / "Text" / "MasterTextFile_English.dat", encode(sorted({{"TEXT_A", u"mod"}, {"TEXT_B", u"mod"}})));
+    eawr::test::ui::write_bytes(mod / "Text" / "MasterTextFile_German.dat", encode(sorted({{"TEXT_A", u"mod-de"}, {"TEXT_B", u"mod-de"}})));
+    write(weak / "EAWR" / "Text" / "English.txt", "TEXT_A = weak\nTEXT_B = weak\nTEXT_ONLY_ENGLISH = english\nbad line\n");
+    write(strong / "EAWR" / "Text" / "English.txt", "TEXT_A = strong\nTEXT_NEW = new\n");
+    write(strong / "EAWR" / "Text" / "German.txt", "TEXT_NEW = neu\n");
+    const std::array mounts{eawr::vfs::MountSpec{"strong", strong, "data", {}}, eawr::vfs::MountSpec{"weak", weak, "data", {}},
+                            eawr::vfs::MountSpec{"mod", mod, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "the text list fixture mounts");
+    if (!mounted) return;
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(std::move(mounted.value()));
+    const auto english = load_language_text_database(*files, "ENGLISH");
+    expect(english && text(english.value(), "TEXT_A") == u"strong" && text(english.value(), "TEXT_B") == u"weak"
+               && text(english.value(), "TEXT_NEW") == u"new", "the stronger submod wins and both lists count");
+    std::size_t skipped = 0U, replaced = 0U;
+    if (english) for (const auto& diagnostic : english.value().diagnostics) {
+        skipped += diagnostic.message == "line 4 is skipped: it has no '='" ? 1U : 0U;
+        replaced += diagnostic.message == "'TEXT_A': the text of strong replaces the one of weak" ? 1U : 0U;
+    }
+    expect(skipped == 1U && replaced == 1U, "a skipped line and a replaced text are reported");
+    const auto german = load_language_text_database(*files, "German");
+    expect(german && text(german.value(), "TEXT_A") == u"mod-de" && text(german.value(), "TEXT_NEW") == u"neu"
+               && text(german.value(), "TEXT_ONLY_ENGLISH") == u"english",
+           "another language keeps its own texts and takes from English.txt only what it lacks");
+    auto view = eawr::vfs::Vfs::preparation_view(files, {});
+    expect(static_cast<bool>(view), "a preparation view opens");
+    if (view) {
+        const auto before = load_language_text_database(view.value(), "English");
+        const auto agreed = view.value().seal_content();
+        const auto after = load_language_text_database(view.value(), "English");
+        expect(before && after && text(before.value(), "TEXT_A") == u"strong" && text(after.value(), "TEXT_A") == u"strong"
+                   && agreed && agreed.value().size() == 1U, "text lists show in a match and stay out of its agreement");
+    }
+
+    // The shared load reads the same lists, and a changed or missing list makes it load anew.
+    const auto shared = shared_language_text_database(*files, "english");
+    const auto again = shared_language_text_database(*files, "English");
+    expect(shared && again && shared.value() == again.value() && text(*shared.value(), "TEXT_A") == u"strong"
+               && text(*shared.value(), "TEXT_B") == u"weak" && text(*shared.value(), "TEXT_NEW") == u"new",
+           "the shared texts are loaded once and have the lists of every layer");
+    const auto shared_german = shared_language_text_database(*files, "German");
+    expect(shared_german && text(*shared_german.value(), "TEXT_NEW") == u"neu"
+               && text(*shared_german.value(), "TEXT_ONLY_ENGLISH") == u"english",
+           "another language's shared texts have its own list and what only English.txt has");
+    const auto remounted = [&](const char* key) {
+        auto mount = eawr::vfs::Vfs::mount(mounts);
+        if (!mount) return std::u16string(u"(no mount)");
+        const auto loaded = shared_language_text_database(mount.value(), "english");
+        return loaded ? text(*loaded.value(), key) : std::u16string(u"(refused)");
+    };
+    expect(remounted("TEXT_B") == u"weak", "the English texts are the kept ones");
+    const auto list_file = weak / "EAWR" / "Text" / "English.txt";
+    const auto written_at = std::filesystem::last_write_time(list_file);
+    write(list_file, "TEXT_A = weak\nTEXT_B = seen\nTEXT_ONLY_ENGLISH = english\nbad line\n");
+    std::filesystem::last_write_time(list_file, written_at + std::chrono::seconds(5));
+    expect(remounted("TEXT_B") == u"seen", "an edited list of the same size loads anew, also under a stronger list");
+    std::filesystem::remove(strong / "EAWR" / "Text" / "English.txt");
+    expect(remounted("TEXT_A") == u"weak" && remounted("TEXT_NEW") == u"(none)", "a list that is gone loads anew");
 }
 
 // Read-only FoC corpus check (#168 acceptance).
@@ -439,8 +667,11 @@ void text_database_contracts() {
     crc_contracts();
     layout_contracts();
     crc_mismatch_contracts();
+    shared_crc_contracts();
     lookup_contracts();
     missing_key_contracts();
     path_contracts();
+    shared_contracts();
+    text_list_contracts();
     corpus_contracts();
 }

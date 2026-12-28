@@ -125,7 +125,7 @@ function Fault()
     local callback
     callback = function(self, nearby)
         self.Cancel_Event_Object_In_Range(callback)
-        nearby.Garrison(self)
+        nearby.Get_Combat_Rating()
     end
     Object.Event_Object_In_Range(callback, 50)
     Object.Service_Wrapper()
@@ -862,11 +862,12 @@ void story_presentation_contracts() {
               " elseif step == 3 then Transition_To_Tactical_Camera(2) Mark(6) End_Cinematic_Camera() Mark(7)\n"
               " elseif step == 4 then Fade_Screen_Out(0.5) Mark(8) Fade_Screen_In(1.25) Mark(9) Fade_On() Mark(10) Fade_Off() Mark(11)\n"
               " elseif step == 5 then Set_New_Environment(1) Mark(12) Set_Cinematic_Environment(true) Mark(13)\n"
-              "  Set_Cinematic_Environment(false) Mark(14) Set_New_Environment(2.9) Mark(15) end\nend\n"
+              "  Set_Cinematic_Environment(false) Mark(14) Set_New_Environment(2.9) Mark(15)\n"
+              "  Start_Cinematic_Mode() Mark(16) End_Cinematic_Mode('ignored', 2) Mark(17) end\nend\n"
             : "function Scene(step, unit)\n"
               " if step == 1 then Mark(1) Mark(2) Mark(3) elseif step == 2 then Mark(4) Mark(5)\n"
               " elseif step == 3 then Mark(6) Mark(7) elseif step == 4 then Mark(8) Mark(9) Mark(10) Mark(11)\n"
-              " elseif step == 5 then Mark(12) Mark(13) Mark(14) Mark(15) end\nend\n";
+              " elseif step == 5 then Mark(12) Mark(13) Mark(14) Mark(15) Mark(16) Mark(17) end\nend\n";
         expect(manifest.add("TSC.LUA", scene + "function Bad() " + bad + " Mark(99) end\n").has_value(), "TSC: story module loads");
         auth::SessionConfig config;
         config.tick_duration = {1, 30};
@@ -930,11 +931,11 @@ void story_presentation_contracts() {
         const auto without = run(workers, false, "");
         if (!with || !without) return;
         std::vector<int> expected_marks;
-        for (int i = 1; i <= 15; ++i) expected_marks.push_back(i);
+        for (int i = 1; i <= 17; ++i) expected_marks.push_back(i);
         expect(with->marks == expected_marks, "TSC: the statement after each call runs (no call ends the script)");
         expect(without->marks == expected_marks, "TSC: the run without calls makes the same Mark calls");
-        expect(with->requests.size() == 15, "TSC: fifteen calls make fifteen requests");
-        if (with->requests.size() == 15) {
+        expect(with->requests.size() == 17, "TSC: seventeen calls make seventeen requests");
+        if (with->requests.size() == 17) {
             const auto& r = with->requests;
             expect(r[0].second.kind == K::camera_start && !r[0].second.flag, "TSC-01: Start_Cinematic_Camera(false) starts without the story music");
             const auto& a = r[1].second;
@@ -960,6 +961,8 @@ void story_presentation_contracts() {
             expect(r[12].second.kind == K::environment_cinematic && r[12].second.flag && r[13].second.kind == K::environment_cinematic && !r[13].second.flag,
                 "TSC-12: Set_Cinematic_Environment(true / false)");
             expect(r[14].second.kind == K::environment_index && r[14].second.index == 2, "TSC-12: Set_New_Environment(2.9) truncates to 2");
+            expect(r[15].second.kind == K::cinematic_mode_start && r[16].second.kind == K::cinematic_mode_end,
+                "TSC-16: Start_Cinematic_Mode and End_Cinematic_Mode, whose arguments are not read");
             expect(r[0].first == r[1].first && r[1].first == r[2].first && r[2].first < r[3].first, "TSC: requests come in tick order, one script's calls in call order");
         }
         expect(with->other_presentation == 0, "TSC: the presentation list holds only story requests here");
@@ -978,8 +981,8 @@ void story_presentation_contracts() {
              "Set_Cinematic_Environment()"}) {
         const auto faulty = run(1, true, bad);
         if (!faulty) return;
-        expect(faulty->requests.size() == 15, "TSC: a faulty call makes no request (" + bad + ")");
-        expect(faulty->marks.size() == 15, "TSC: the faulty call ends only its own thread (" + bad + ")");
+        expect(faulty->requests.size() == 17, "TSC: a faulty call makes no request (" + bad + ")");
+        expect(faulty->marks.size() == 17, "TSC: the faulty call ends only its own thread (" + bad + ")");
         expect(faulty->diagnostics >= 1, "TSC: a faulty call is a named script fault (" + bad + ")");
         expect(faulty->hashes.size() == 24, "TSC: a faulty call never aborts the match (" + bad + ")");
     }
@@ -987,8 +990,8 @@ void story_presentation_contracts() {
     for (const std::string warned : {"Set_Cinematic_Camera_Key('nope', 1, 2, 3, 1, 0, 0, 0)", "Transition_Cinematic_Target_Key(nil, 1, 2, 3, 4, 0, 0, 0, 0)"}) {
         const auto result = run(1, true, warned);
         if (!result) return;
-        expect(result->requests.size() == 15, "TSC: a key without a position makes no request (" + warned + ")");
-        expect(result->marks.size() == 16 && result->marks.back() == 99, "TSC: and the thread goes on past it (" + warned + ")");
+        expect(result->requests.size() == 17, "TSC: a key without a position makes no request (" + warned + ")");
+        expect(result->marks.size() == 18 && result->marks.back() == 99, "TSC: and the thread goes on past it (" + warned + ")");
     }
 }
 
@@ -1618,6 +1621,9 @@ foc::AiSetup shield_setup() {
     foc::AiType lasers; lasers.type_id = 110; lasers.object_projectile = 301;
     setup.content.types = {cruiser, rockets, lasers};
     setup.content.projectile_categories = {{300, foc::ai_projectile_rocket}, {301, 0U}};
+    // GA-20: the projectile types have no AiType row. The rocket (300) authors no Tech_Level, the laser (301) authors 2.
+    using Levels = std::vector<std::pair<tactical::TypeId, std::int32_t>>;
+    setup.content.catalog_tech_levels = std::make_shared<const Levels>(Levels{{108, 1}, {109, 1}, {110, 1}, {300, 0}, {301, 2}});
     return setup;
 }
 
@@ -1724,7 +1730,10 @@ function main()
             local enemy = FindDeadlyEnemy(Object)
             if enemy then
                 for _, projectile in pairs(enemy.Get_All_Projectile_Types()) do
-                    if projectile.Is_Affected_By_Missile_Shield() then
+                    local affected = projectile.Is_Affected_By_Missile_Shield()
+                    local level = projectile.Get_Tech_Level and projectile.Get_Tech_Level()
+                    assert(level == (affected and 0 or 2), 'GA-20: a projectile type answers its own tech level')
+                    if affected then
                         Object.Activate_Ability('MISSILE_SHIELD', true)
                         break
                     end
@@ -2636,6 +2645,77 @@ end
         std::cerr << "TL-28: stopped " << stopped.value_or(0) << " released " << released.value_or(0) << '\n';
 }
 
+// TL-27 (#11304): a map ship of the Neutral player flies where its object script sends it, in a battle without a story. The
+// Neutral player has no command flag and no AI; the battle is saved under way and goes on with the same hashes.
+void neutral_ship_orders() {
+    namespace m = eawr::sim::math;
+    const auto fixed = [](const std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/GameObject/WANDERER.lua", R"lua(
+function Base_Definitions() ServiceRate = 0; LastService = 0 end
+function main()
+    local target = {400, 0, 0}
+    Object.Move_To(target)
+    while true do
+        if Object.Get_Distance(target) < 50 then
+            target = {target[1] + 400, 0, 0}
+            Object.Move_To(target)
+        end
+        coroutine.yield(true)
+    end
+end
+)lua"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    tactical::TacticalSetup initial;
+    initial.seed = 11304;
+    initial.players = {{1, 1, 1, tactical::player_flag_commandable}, {4, 4, 4, 0}};
+    initial.units = {{10, 100, 4}};
+    tactical::MotionTable motion;
+    motion.profiles = {{100, fixed(2), fixed(1), fixed(1), fixed(5), fixed(1)}};
+    foc::AiSetup config;
+    config.seed = initial.seed;
+    config.players = {{1, "REBEL", false, false, ""}, {4, "NEUTRAL", false, false, ""}};
+    config.players.back().neutral = true;
+    foc::AiType type; type.type_id = 100; type.lua_script = "WANDERER"; type.locomotor = true; type.moves = true;
+    config.content.types = {type};
+    auto world = tactical::TacticalSession::create(initial, {}, {}, motion);
+    expect(world.has_value(), "TL-27: the battle with a neutral ship creates"); if (!world) return;
+    auto session = foc::create_session(std::move(world).value(), config, modules);
+    expect(session.has_value(), "TL-27: the scripted battle creates"); if (!session) return;
+    const sim::InlineExecutor executor;
+    std::optional<auth::ScriptedTacticalSession> control;
+    std::size_t orders = 0;
+    for (std::uint64_t frame = 1; frame <= 300; ++frame) {
+        auto tick = session.value().step(executor);
+        expect(tick.has_value(), "TL-27: the battle steps"); if (!tick) return;
+        for (const auto& routed : tick.value().script_input) {
+            if (routed.command.verb != foc::verb_move) continue;
+            ++orders;
+            expect(routed.submitted && routed.key.player_id == 4, "TL-27: the neutral ship's order goes out in its owner's name");
+            if (!routed.submitted) std::cerr << routed.dropped.message << '\n';
+        }
+        if (control) {
+            const auto other = control->step(executor);
+            expect(other && other.value().state_sha256 == tick.value().state_sha256, "TL-27: the loaded battle keeps every hash");
+        }
+        if (frame != 120) continue;
+        const auto saved = session.value().save_scripts();
+        const auto checkpoint = session.value().world().save_checkpoint_state();
+        auto prepared = foc::prepare_session(config, modules);
+        auto rebuilt = tactical::TacticalSession::from_replay(session.value().record(), {}, {}, motion);
+        expect(saved && checkpoint && prepared && rebuilt && rebuilt.value().load_checkpoint_state(checkpoint.value()),
+            "TL-27: the battle saves after a neutral order"); if (!saved || !checkpoint || !prepared || !rebuilt) return;
+        auto loaded = auth::ScriptedTacticalSession::restore(std::move(rebuilt).value(), std::move(prepared.value().scripts), saved.value());
+        expect(loaded && prepared.value().bind(loaded.value()), "TL-27: the battle loads after a neutral order"); if (!loaded) return;
+        control.emplace(std::move(session).value());
+        session = std::move(loaded);
+    }
+    expect(orders >= 2, "TL-27: the script gives the neutral ship its orders");
+    const auto snapshot = session.value().world().snapshot();
+    expect(snapshot->instances().size() == 1 && snapshot->instances()[0].fixed_transform.rows[0][3] > fixed(400),
+        "TL-27: the neutral ship flies past its first target");
+}
+
 
 // SOS-T1 (legacy #9571): a station's object script reads its owner's tech level and pays from the wallet inside the
 // object turn; the debit is in the ledger when that tick's world step ends, and a replay applies it at the same seam.
@@ -2712,6 +2792,85 @@ end
         }
         if (reference.empty()) reference = hashes;
         else expect(reference == hashes, "SOS-T1: 1/2/4/8 workers agree");
+    }
+}
+
+// FD-87, FSC-95: an upgrade that completes in tick t's build queue raises the tech level after t's object scripts have read it,
+// so a station script sees the old level at t and the new one at t+1.
+void object_turn_tech_read_contracts() {
+    namespace m = eawr::sim::math;
+    const auto credits = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    constexpr tactical::TypeId station = 100, research = 50;
+    tactical::TacticalSetup setup;
+    setup.seed = 9571;
+    setup.players = {{1,1,1,tactical::player_flag_commandable}, {2,2,2,tactical::player_flag_commandable}};
+    setup.units = {{10,station,1}, {20,station,2}};
+    tactical::EconomyRules economy;
+    for (const auto id : {1U, 2U}) {
+        tactical::EconomyPlayer player;
+        player.player = static_cast<tactical::PlayerId>(id);
+        player.credits = credits(1000);
+        player.start_tech = 1;
+        player.max_tech = 5;
+        economy.players.push_back(player);
+    }
+    economy.menus = {{station, 1, {{research, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, credits(100), 4, 4, 0, true}}}};
+    economy.upgrades = {{research, false, true, 0, {}}};
+    foc::AiSetup config;
+    config.seed = setup.seed;
+    config.players = {{1,"EMPIRE",false,false,""}, {2,"REBEL",false,false,""}};
+    foc::AiType type; type.type_id = station; type.lua_script = "TECH_PROBE";
+    config.content.types = {type};
+    const std::map<std::string,std::string> modules{
+        {"Data/Scripts/GameObject/TECH_PROBE.lua", R"LUA(
+function Base_Definitions() ServiceRate=0; LastService=0 end
+function main()
+    while true do
+        local owner = Object.Get_Owner()
+        owner.Give_Money(-owner.Get_Tech_Level())
+        coroutine.yield(true)
+    end
+end
+)LUA"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    std::vector<std::string> reference;
+    for (const unsigned workers : {1U,2U,4U,8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = tactical::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+        expect(world.has_value(), "FD-87: the tech world creates");
+        if (!world) return;
+        auto session = foc::create_session(std::move(world).value(), config, modules);
+        expect(session.has_value(), "FD-87: the tech session creates");
+        if (!session) return;
+        std::vector<std::string> hashes;
+        int raised = 0, rises = 0;
+        for (int frame = 0; frame < 16; ++frame) {
+            std::vector<tactical::PlayerCommand> input;
+            if (frame == 5) input.push_back({{session.value().world().completed_tick(), 1, 0}, {10}, tactical::BuyPayload{research}});
+            const auto ledgers = [&] {
+                const auto rows = session.value().world().ledgers();
+                return std::vector<tactical::PlayerEconomy>(rows.begin(), rows.end());
+            };
+            const auto wallets = ledgers();
+            auto result = session.value().step(executor, input);
+            expect(result.has_value() && result.value().scripts.diagnostics.empty(), "FD-87: the object turn completes");
+            if (!result) { std::cerr << result.error().message << '\n'; return; }
+            hashes.push_back(result.value().world.state_sha256);
+            const auto after = ledgers();
+            if (after[0].tech_level != wallets[0].tech_level) { raised = frame; ++rises; }
+            // The debit lands in the tick of the read (SOS-T1), so each tick's cost is the level the script read in it.
+            if (frame < 3) continue;
+            const auto paid = [&](const std::size_t owner) { return (wallets[owner].credits.raw() - after[owner].credits.raw()) / m::Fixed::scale; };
+            const std::int64_t price = frame == 5 ? 100 : 0;
+            expect(paid(0) == price + wallets[0].tech_level, "FD-87: at tick " + std::to_string(frame)
+                + " the script reads the level from before the build queue: paid " + std::to_string(paid(0)) + ", level "
+                + std::to_string(wallets[0].tech_level) + " before and " + std::to_string(after[0].tech_level) + " after");
+            expect(paid(1) == 1, "FD-87: the other player's station keeps reading its own level");
+        }
+        expect(rises == 1 && raised > 5 && raised < 15 && session.value().world().ledgers()[0].tech_level == 2,
+            "FD-87: the upgrade completed once, with ticks left that read the new level");
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "FD-87: 1/2/4/8 workers agree");
     }
 }
 

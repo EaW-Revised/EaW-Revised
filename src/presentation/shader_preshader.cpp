@@ -245,7 +245,8 @@ core::Result<void> evaluate(const assets::Source& source, const Program& program
             case Operation::reciprocal: result[lane] = 1.0 / a; break;
             case Operation::fraction: result[lane] = a - std::floor(a); break;
             case Operation::exp2: result[lane] = std::exp2(a); break;
-            case Operation::log2: result[lane] = std::log2(a); break;
+            // SH-PRE-09: the original's effect runtime takes the magnitude, and its logarithm of zero is zero.
+            case Operation::log2: result[lane] = a == 0.0 ? 0.0 : std::log2(std::fabs(a)); break;
             case Operation::reciprocal_square_root: result[lane] = 1.0 / std::sqrt(std::fabs(a)); break;
             case Operation::sine: result[lane] = std::sin(a); break;
             case Operation::cosine: result[lane] = std::cos(a); break;

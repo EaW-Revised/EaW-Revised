@@ -21,8 +21,8 @@ namespace eawr::presentation::godot_backend {
 
 // The normal binding fallback: a flat
 // tangent-space normal (128, 128, 255) with gloss alpha 0, so the sun lights
-// the vertex normal and adds no highlight. A viewer policy, like the grey
-// BaseTexture placeholder; the scene records the texture_unresolved cause.
+// the vertex normal and adds no highlight. A viewer policy, like the
+// BaseTexture fallbacks (missing_texture.hpp); the scene records the texture_unresolved cause.
 [[nodiscard]] inline assets::Texture family_placeholder_texture(const legacy::TexturePlaceholder placeholder) {
     assets::MipLevel mip;
     mip.width = 1;

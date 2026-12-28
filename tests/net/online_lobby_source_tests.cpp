@@ -324,11 +324,11 @@ void menu_channel() {
     LobbyPresence presence; presence.place = LobbyPlace::lobby; presence.name = "Guest"; source.announce(presence);
     until([&] { return source.menu_state() == OnlineMenuState::active; });
     auto players = source.players(); expect(players.size() == 2 && players[0].name == "Alice" && players[1].name == "Guest" && players[0].place == LobbyPlace::lobby, "Menu players are listed in the lobby place");
-    auto lines = source.take_chat(); expect(lines.size() == 1 && lines[0].scope == LobbyChatScope::lobby && lines[0].name == "Alice" && lines[0].text == "hello", "Recent menu lines arrive with the lobby scope");
+    source.pump(); auto lines = source.take_chat(); expect(lines.empty(), "Lines said before the player connected are not shown");
     const auto receive_started = std::chrono::steady_clock::now();
     fake->menu_push("Alice", "second");
     until([&] { source.pump(); lines = source.take_chat(); return !lines.empty(); });
-    expect(lines.size() == 1 && lines[0].text == "second", "Polled menu lines arrive once");
+    expect(lines.size() == 1 && lines[0].scope == LobbyChatScope::lobby && lines[0].name == "Alice" && lines[0].text == "second", "Polled menu lines arrive once with the lobby scope");
     expect(std::chrono::steady_clock::now() - receive_started < 1800ms, "A visible menu receives chat before the old two-second poll");
     const auto send_started = std::chrono::steady_clock::now();
     source.send_chat(LobbyChatScope::lobby, "", "Guest", "hi there"); until([&] { return fake->menu_says == 1; });
@@ -346,11 +346,15 @@ void menu_channel() {
     until([&] { source.pump(); return source.players().size() == 2 && source.players()[0].place != LobbyPlace::lobby; });
     source.send_chat(LobbyChatScope::lobby, "", "Guest", "not in the menu"); std::this_thread::sleep_for(100ms);
     expect(fake->menu_says == 1, "A line for the menu is not sent while a room is hosted");
-    // Back in the browser: the channel returns and does not replay lines already shown.
+    // Back in the browser: the channel returns and shows neither the lines already shown nor the ones said meanwhile.
+    fake->menu_push("Alice", "while away");
     presence.place = LobbyPlace::lobby; source.announce(presence);
     until([&] { return fake->menu_enters == 2 && source.menu_state() == OnlineMenuState::active; });
     std::this_thread::sleep_for(100ms); source.pump(); lines = source.take_chat();
-    expect(std::none_of(lines.begin(), lines.end(), [](const auto& line) { return line.scope == LobbyChatScope::lobby && (line.text == "hello" || line.text == "second" || line.text == "hi there"); }), "A reopened channel does not repeat shown lines");
+    expect(std::none_of(lines.begin(), lines.end(), [](const auto& line) { return line.scope == LobbyChatScope::lobby && (line.text == "hello" || line.text == "second" || line.text == "hi there" || line.text == "while away"); }), "A reopened channel shows no line from before it opened");
+    fake->menu_push("Alice", "welcome back");
+    until([&] { source.pump(); lines = source.take_chat(); return !lines.empty(); });
+    expect(lines.size() == 1 && lines[0].text == "welcome back", "Lines said after the channel reopened arrive");
     // The browser tab: leaving the online list leaves the channel, coming back reopens it.
     const auto leaves = fake->menu_leaves.load(); source.set_menu_visible(false);
     until([&] { return fake->menu_leaves > leaves && source.menu_state() == OnlineMenuState::idle; });

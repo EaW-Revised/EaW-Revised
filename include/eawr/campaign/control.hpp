@@ -16,6 +16,8 @@ struct ControlTypeBinding {
 struct ControlObjectBinding { sim::EntityId id{}; std::string original_type; };
 [[nodiscard]] core::Result<std::vector<sim::galactic::GroundCapabilityType>> prepare_ground_capability_types(
     const units::GalacticTypeTable&, std::span<const FleetTypeBinding>);
+// WGM-197: whether bind_control_data keeps this ability. A control ability source stores its position among the kept ones.
+[[nodiscard]] bool control_ability_admitted(const units::GalacticControlAbility&);
 // Bind authored quantities into explicit runtime presence. Player/faction leaning,
 // faction caps, protection and alignment/modifier lifetime are
 // resolved inputs from their owners, never guessed parser defaults (WGM-U11).

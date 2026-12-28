@@ -465,7 +465,8 @@ class GraphicalProbe(unittest.TestCase):
                 for name in (RSKIN_NAMES if selector != "static" else NAMES):
                     if (directory / (name + ".png")).is_file():
                         shutil.copy2(directory / (name + ".png"), target / (name + ".png"))
-            self.assertIsNotNone(HARNESS.engine_banner(result.stdout, HARNESS.PINNED_GODOT_IDENTITY), output)
+            self.assertTrue(any(HARNESS.engine_banner(result.stdout, identity)
+                                for identity in HARNESS.export_package.ACCEPTED_GODOT_IDENTITIES), output)
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("EAWR hull shadow probe passed", result.stdout)
             report = json.loads(report_path.read_text(encoding="utf-8"))

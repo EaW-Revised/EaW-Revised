@@ -91,6 +91,14 @@ std::vector<SetupFaction> setup_factions(const data::Catalog& catalog) {
     return result;
 }
 
+void provisional_land_teams(SetupMap& entry, const std::span<const SetupFaction> factions) {
+    entry.teams.clear();
+    std::vector<std::string> names;
+    for (const auto& faction : factions) names.push_back(faction.name);
+    const auto starts = entry.metadata.start_positions ? entry.metadata.start_positions->size() : std::size_t{2};
+    for (std::size_t team = 0; team < starts; ++team) entry.teams.push_back({static_cast<std::uint32_t>(team), names});
+}
+
 std::vector<SetupFaction> setup_factions_for_map(const std::span<const SetupFaction> factions, const SetupMap* const map) {
     // A neutral faction (pirates, minor powers) holds no player seat, whatever its Is_Playable says.
     std::vector<SetupFaction> listable;
@@ -175,8 +183,7 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
         });
         return *inputs_storage;
     };
-    const auto build_entry = [&](const vfs::AssetRecord& record, const assets::Map& map,
-        const std::span<const std::byte> bytes) {
+    const auto build_entry = [&](const vfs::AssetRecord& record, const assets::Map& map) {
         const auto& inputs = list_inputs();
         const auto& texts = inputs.texts;
         const auto& playable_factions = inputs.playable_factions;
@@ -199,7 +206,7 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
             // file of the map's name exists (so a stored entry is complete and the view is asked every time).
             take_embedded_preview(entry, map);
         }
-        auto placements = detail::inspect_setup_placements(map, bytes, entry.path, catalog, checks);
+        auto placements = detail::inspect_setup_placements(map, entry.path, catalog, checks);
         if (!placements) entry.unavailable = placements.error().message;
         else {
             std::map<std::uint32_t, std::uint32_t> spawns;
@@ -320,7 +327,7 @@ core::Result<std::vector<SetupMap>> setup_maps(const vfs::Vfs& filesystem, const
             auto map = assets::load_map(bytes->value(), assets::source_from(record), list_inputs().types);
             // A header match still requires a completely valid body.
             if (!map) return;
-            auto entry = build_entry(record, map.value(), bytes->value());
+            auto entry = build_entry(record, map.value());
             if (stamp && !facts_context.empty())
                 facts->put(setup_facts_space_kind, facts_context, record.canonical_path, *stamp, encode_setup_entry(entry));
             attach_preview_file(filesystem, entry);
@@ -392,6 +399,14 @@ const SetupMap* SetupMapCache::resolve(const std::string_view path) {
         return &map;
     }
     return nullptr;
+}
+
+void SetupMapCache::adopt(SetupMap entry) {
+    for (auto& map : maps_) {
+        if (map.path != entry.path) continue;
+        if (map.pending && !entry.pending) map = std::move(entry);
+        return;
+    }
 }
 
 std::uint32_t setup_row_count(const SetupMap& map, const bool local_controls) noexcept {
@@ -492,6 +507,7 @@ core::Result<FixtureOptions> setup_options(const SetupSelection& selection, std:
     const auto map = std::find_if(maps.begin(), maps.end(), [&](const auto& entry) { return entry.path == selection.map; });
     if (map == maps.end()) return fail("Select an installed space skirmish map.");
     if (!map->unavailable.empty()) return fail(map->unavailable);
+    if (map->pending) return fail("Reading this map...");
     if (auto valid = validate_setup_slots(selection.slots, map->metadata, local_controls); !valid) return Result::failure(valid.error());
     if (map->metadata.new_markers != true) {
         if (auto valid = detail::validate_legacy_setup(selection.slots, map->legacy_factions, map->path); !valid)

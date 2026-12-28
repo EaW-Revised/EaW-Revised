@@ -256,7 +256,7 @@ core::Result<void> validate_control_setup(const GalacticSetup& setup) {
         ability_count += profile.abilities.size();
         for (const auto& ability : profile.abilities)
             // WGM-197: the authored time reduction is a direct multiplier in [0, 1); 0.25 is captured (WGM-U11).
-            if (ability.multiplier < Fixed{} || ability.multiplier > one)
+            if (ability.multiplier < Fixed{} || ability.multiplier >= one)
                 return invalid<void>("invalid automatic political transition multiplier");
     }
     if (ability_count > galactic_max_objects) return invalid<void>("political ability profiles exceed object budget");
@@ -701,6 +701,7 @@ void GalacticSession::Impl::clear_control_structures(const std::size_t index, co
                 dirty[static_cast<std::size_t>(StateSection::control)] = true;
         }
         if (removed_ids) removed_ids->push_back(object.id);
+        if (starbase_killer) tell_scoring_death(object.id, object.owner, object.type, starbase_killer); // WAR-43a
         release_structure_object(planet, object);
         removed = true;
         return true;
@@ -758,7 +759,7 @@ void GalacticSession::Impl::update_production_control(const std::size_t index, c
     set(row.ground_level, static_cast<std::int64_t>(presence.ground_base.level));
     set(row.starbase_owner, presence.starbase.owner);
     set(row.space_level, static_cast<std::int64_t>(presence.starbase.level));
-    if (!presence.starbase.level) set(row.starbase_type, TypeId{0});
+    if (!presence.starbase.level && row.starbase_type) { retire_starbase_type(index); changed = true; }
     if (stop) {
         // WGM-74 / WGEP-56: forward cancellation of both queues, no direct refund.
         for (auto& queue : row.queues) {
@@ -766,6 +767,7 @@ void GalacticSession::Impl::update_production_control(const std::size_t index, c
                 events.push_back({tick, GalacticEventKind::production_cancelled, {}, row.planet,
                     entry.build_id, entry.type, GalacticRejectReason::none});
                 if (native_production_outcome_handler) native_production_outcome_handler({entry.builder, entry.build_id, 0, false});
+                tell_scoring_production(ScoringNotice::Kind::production_cancelled, row.planet, entry.type);
             }
             if (!queue.empty()) changed = true;
             queue.clear();
@@ -884,7 +886,9 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             invalidate_observer_projection();
             --owned_planet_counts[planet.owner];
             ++owned_planet_counts[value.state.current_player];
+            retire_starbase_type(i);
             record_planet_change(p.planet, planet.owner, value.state.current_player); // WGP-101
+            tell_scoring_planet(p.planet, planet.owner, value.state.current_player);
             rebind_income_sources(p.planet, planet.owner, value.state.current_player);
             planet.owner = value.state.current_player; dirty[static_cast<std::size_t>(StateSection::planets)] = true;
             invalidate_income_inputs();
@@ -896,7 +900,7 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             if (auto tested = test_conditions(executor, kinds, tick, events); !tested) return tested;
             refresh_credit_caps(); // GFD-05: clamp before conquest listeners and fiscal.
             events.push_back({tick, GalacticEventKind::planet_owner_changed, {}, p.planet, 0, planet.owner, GalacticRejectReason::none});
-            if (native_owner_listener) native_owner_listener(events.back());
+            announce_owner_change(events.back());
             const auto* player = find_row(control->players, planet.owner, [](const auto& row) { return row.player; });
             const auto key = std::pair{planet.owner, p.type};
             const auto captured = std::lower_bound(control->captured_types.begin(), control->captured_types.end(), key,
@@ -1089,7 +1093,7 @@ std::optional<EntityId> GalacticSession::story_invasion_transport(const PlayerId
     return std::nullopt;
 }
 core::Result<bool> GalacticSession::queue_story_invasion(const PlayerId player, const PlanetId planet,
-    const std::span<const EntityId> transports) {
+    const std::span<const EntityId> transports, std::optional<bool>* const taken_over) {
     auto& impl = *impl_;
     if (native_shadow()) return invalid<bool>("a story invasion cannot run inside the native action phase");
     if (!impl.control || !impl.setup.fleet_control || transports.empty()) return core::Result<bool>::success(false);
@@ -1105,7 +1109,9 @@ core::Result<bool> GalacticSession::queue_story_invasion(const PlayerId player, 
     const std::vector<FleetMember> members(fleet.members.begin(), fleet.members.end());
     const auto taken = impl.story_landing(owner, id, planet, members, transports);
     if (!taken) { impl.failed = true; return taken; }
-    if (taken.value() || owner != player) return core::Result<bool>::success(false);
+    const bool refused = taken_over ? taken_over->value_or(taken.value()) : taken.value();
+    if (taken_over) *taken_over = refused;
+    if (refused || owner != player) return core::Result<bool>::success(false);
     const auto admitted = session_detail::admit_native_invasion_rows(impl, player, id, transports, false);
     if (!admitted) return core::Result<bool>::failure(admitted.error());
     const auto& receipt = admitted.value();
@@ -1665,7 +1671,7 @@ void GalacticSession::Impl::execute_launch(const GameCommand& command, const std
     const auto* entry = find_row(movement_inputs->access, std::pair{issuer->player, orbit},
         [](const auto& row) { return std::pair{row.player, row.planet}; });
     if (!entry || !entry->accessible || !entry->potential_conflict) return;
-    if (auto checked = recheck_movement_orbit(created, tick, events); !checked)
+    if (auto checked = recheck_movement_orbit(created, tick, events, false); !checked) // its one link is told already (WST-31)
         events.push_back({tick, GalacticEventKind::movement_canceled, command.key.seat, created,
             command.key.sequence, orbit, GalacticRejectReason::unknown_value});
 }
@@ -1717,7 +1723,7 @@ void GalacticSession::Impl::execute_launch_fleet(const GameCommand& command, con
             command.key.sequence, order.path.back(), reason});
     };
     const auto linked = events.size();
-    if (auto checked = recheck_movement_orbit(id, tick, events); !checked) {
+    if (auto checked = recheck_movement_orbit(id, tick, events, false); !checked) { // its one link is told already (WST-31)
         // Launch is committed. Only its travel continuation failed to obtain a movement owner.
         cancel(GalacticRejectReason::unknown_value);
         return;
@@ -1904,6 +1910,8 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         }
         if (!live) return invalid<void>("invasion survivor is not a live source identity at the conflict planet");
     }
+    struct Killer { PlayerId& value; ~Killer() { value = {}; } } killer{impl.starbase_killer};
+    impl.starbase_killer = returned.station_killer;
     std::vector<EntityId> departed;
     std::vector<SurfaceForce> arrived;
     for (const auto& force : planet.landed) if (destroyed.contains(force.id)) departed.push_back(force.id);
@@ -1924,8 +1932,16 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
             }
         }
     } else if (!returned.land && planet.starbase.owner == (returned.station_owner ? returned.station_owner : returned.defender)) {
+        const auto fought = planet.starbase;
         planet.starbase.level = std::min(planet.starbase.level, returned.station_level);
         if (!planet.starbase.level) planet.starbase = {};
+        // WGP-98 / WAR-43a: a starbase shot down to none is one campaign death of its type. The station has no galactic
+        // identity, so apply_battle_losses never sees it. The production row still names the type here.
+        if (fought.level && !planet.starbase.level && returned.station_destroyer && impl.production) {
+            const auto row = std::find_if(impl.production->planets.begin(), impl.production->planets.end(),
+                [&](const auto& candidate) { return candidate.planet == returned.planet; });
+            if (row != impl.production->planets.end()) impl.record_death(fought.owner, returned.station_destroyer, row->starbase_type);
+        }
         // WAR-43 / WGM-188: the destroyed base takes the planet's space specials with it, through the ordinary special removal.
         // A yard whose stand-in died in this battle stays for apply_battle_losses (same return, right after): it is a scored
         // death with the enemy as killer and tells the loss story, as before the clear existed (#9990).
@@ -1938,7 +1954,7 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
     impl.unpublish_surface_departures(returned.planet, departed);
     impl.publish_surface_arrivals(returned.planet, arrived);
     impl.return_losses.clear();
-    impl.noting_return_losses = static_cast<bool>(impl.loss_story_handler);
+    impl.noting_return_losses = true;
     for (auto id : returned.destroyed) impl.lose_actor(id);
     impl.noting_return_losses = false;
     for (const auto& force : impl.control->planets[index].landed)

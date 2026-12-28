@@ -120,10 +120,10 @@ core::Result<void> TacticalSession::submit_object_turn(const ObjectTurnRecord& r
             context + ": tick has already executed; the next tick to execute is "
                 + std::to_string(impl_->completed_tick)));
     }
-    if (impl_->executed.size() + impl_->pending.size() + impl_->object_turns_executed.size()
-            + impl_->object_turn_pending.size() >= max_commands) {
+    // #12483: the uses have a limit of their own, so no player's orders can use it up (a replay bounds the two lists apart too).
+    if (impl_->object_turns_executed.size() + impl_->object_turn_pending.size() >= impl_->order_bound) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
-            context + ": session command count limit reached"));
+            context + ": session object-turn use limit reached"));
     }
     const auto key = std::tuple{record.tick, record.use.unit, record.use.sequence};
     if (!impl_->object_turn_pending.empty() && !(std::prev(impl_->object_turn_pending.end())->first < key)) {
@@ -239,9 +239,9 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
         }
     }
     for (auto iterator = first; iterator != last; ++iterator) turn.push_back(iterator->second);
-    if (impl_->executed.size() + impl_->object_turns_executed.size() + object_turn_log_.size() + turn.size() > max_commands) {
+    if (impl_->object_turns_executed.size() + object_turn_log_.size() + turn.size() > impl_->order_bound) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
-            "tick " + std::to_string(tick) + ": session command count limit reached by object-turn uses"));
+            "tick " + std::to_string(tick) + ": session object-turn use limit reached"));
     }
     for (const auto& record : turn) {
         auto reason = apply_object_turn_use(record.use, replans);
@@ -400,7 +400,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
                     if (auto* craft = live_unit(moving, member)) impl_->reset_lucky_weapon(*craft);
                 }
             }
-        } else if (use.action == AbilityAction::deactivate) impl_->end_lucky_shot(*unit, tick);
+        } else if (use.action == AbilityAction::deactivate) impl_->end_lucky_shot(*unit, tick, AbilityEndCause::switched_off);
         else {
             if (!ability.supports_autofire) return Result::success(RejectReason::ability_unavailable);
             slot.autofire = use.action == AbilityAction::autofire_on;
@@ -451,13 +451,13 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
             if (!target) return Result::success(RejectReason::target_not_live);
             if (!impl_->beam_target_valid(*unit, *target, *nested) || !impl_->beam_in_range(*unit, *target, *nested)
                 || (slot.active && (use.ability == AbilityKind::energy_weapon || use.ability == AbilityKind::super_laser))) return Result::success(RejectReason::ability_unavailable);
-            if (slot.active) { impl_->release_beam(*unit, use.ability, tick); slot.ready_tick = tick; }
+            if (slot.active) { impl_->release_beam(*unit, use.ability, tick, AbilityEndCause::new_order); slot.ready_tick = tick; }
             static_cast<void>(impl_->lock_beam(*unit, use.target, use.ability, tick));
             if (use.ability == AbilityKind::super_laser) impl_->hold_laser_target(*unit, use.target); // WSPL-10
             if (use.ability == AbilityKind::energy_weapon) slot.target_hardpoint = impl_->energy_hardpoint(*unit, *target);
             if (use.ability == AbilityKind::tractor_beam) { target->formation.reset(); impl_->register_tractor(*unit, target); }
         } else if (use.action == AbilityAction::deactivate) {
-            impl_->release_beam(*unit, use.ability, tick);
+            impl_->release_beam(*unit, use.ability, tick, AbilityEndCause::switched_off);
             if (use.ability == AbilityKind::tractor_beam) impl_->register_tractor(*unit, nullptr);
         } else {
             if (!ability.supports_autofire) return Result::success(RejectReason::ability_unavailable);
@@ -486,7 +486,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
         if (use.ability == AbilityKind::cluster_bomb || use.ability == AbilityKind::harmonic_bomb
             || use.ability == AbilityKind::weaken_enemy)
             return Result::success(RejectReason::none);
-        const auto switched = deactivate_ability(ability, slot, tick);
+        const auto switched = deactivate_ability(ability, slot, tick, AbilityEndCause::switched_off);
         if (switched.changed && use.ability == AbilityKind::sensor_jamming) register_jammer(unit->state.entity_id, false);
         if (switched.changed && use.ability == AbilityKind::self_destruct) Impl::self_destruct_switched(*unit);
         if (switched.changed && use.ability == AbilityKind::stealth) Impl::clear_stealth(*unit);

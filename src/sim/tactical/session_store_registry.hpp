@@ -10,6 +10,8 @@ namespace eawr::sim::tactical::session_detail {
 struct SessionStoreCollections {
     detail::CollectionTrees collection;        // #469: the candidate order of target scans
     detail::CollectionTrees projectile_collection; // DG-30: owned projectile-collidable history
+    // The trees the last tick replaced, kept for their memory (never state, never encoded).
+    detail::CollectionTrees collection_spare, projectile_collection_spare;
 };
 
 struct SessionStoreRegistry {
@@ -21,7 +23,7 @@ struct SessionStoreRegistry {
         std::vector<std::pair<EntityId, entt::entity>> handles;
         std::vector<std::pair<EntityId, math::Vec3>> starts;
         std::vector<std::optional<CraftView>> crafts;
-        std::vector<LiveUnit> units; // empty, capacity of the last tick's unit vector
+        std::vector<LiveUnit> units; // the last tick's units: only their memory is used, by the next gather (#5902)
     };
     GatherScratch gather_scratch;
     // The collection-boxes phase's per-partition output and the concatenated lists (never state, never encoded): the

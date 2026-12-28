@@ -479,7 +479,9 @@ void encode_ability_state(std::vector<std::uint8_t>& out, const GalacticAbilityS
         put_u8(out, static_cast<std::uint8_t>(t.current)); put_u8(out, static_cast<std::uint8_t>(t.target));
         put_u8(out, t.increasing ? 1 : 0); put_u8(out, t.decreasing ? 1 : 0);
         put_u64(out, t.start); put_u64(out, t.end); put_u64(out, t.last_change);
-        put_u8(out, r.restricted ? 1 : 0); put_u8(out, r.hologram_enabled ? 1 : 0);
+        // The second bit is the black-market restriction (WGEP-139), so a planet without one hashes as before.
+        put_u8(out, static_cast<std::uint8_t>((r.restricted ? 1U : 0U) | (r.black_market_restricted ? 2U : 0U)));
+        put_u8(out, r.hologram_enabled ? 1 : 0);
     }
     put_u32(out, static_cast<std::uint32_t>(s.missions.size()));
     for (const auto& m : s.missions) {

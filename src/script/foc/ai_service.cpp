@@ -8,6 +8,7 @@
 #include "eawr/script/foc/galactic_ai_state.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -66,8 +67,7 @@ core::Result<void> Engine::begin_galactic_barrier(const World& world, galactic_a
     sequence_ = sequence;
     scripts_ = &scripts;
     work_ = {};
-    producers_prepared_ = false;
-    producer_work_ = {};
+    reset_producers();
     host_->clear_barrier_state();
     for (auto& event : events_) { event.key.tick = event_tick_; event.key.sequence = sequence_++; }
     if (!initialized_) {
@@ -343,12 +343,7 @@ core::Result<void> Engine::before_service(const World& world,
         event.key.sequence = sequence_++;
     }
     work_ = TickCost{};
-    producers_prepared_ = false;
-    for (auto& [key, candidates] : producers_) {
-        static_cast<void>(key);
-        candidates.clear();
-    }
-    producer_work_ = {};
+    reset_producers();
     if (!initialized_) {
         initialized_ = true;
         game_seed_ = static_cast<std::uint32_t>(host_->setup.seed);
@@ -644,6 +639,8 @@ void Engine::commit_global_values(authoritative::ServiceReport& report) {
 core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
     const auto native_record_write = native_record_scope();
     commit_global_values(report);
+    std::move(staged_global_notes_.begin(), staged_global_notes_.end(), std::back_inserter(report.load_notes));
+    staged_global_notes_.clear();
     mark_native_state_changed();
     // The Lua cost of the tick (#449 budget).
     TickCost cost = work_;
@@ -1126,9 +1123,10 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             }
         } else if (operation == "attack_positioning" && tf != taskforces_.end() && arguments.size() >= 3) {
             // WTA-23: the flag of the TaskForce's current members. Switched on, a unit's first
-            // positioning is at the next service (project choice), then every 150 frames.
+            // positioning is at the next service (project choice), then every 150 frames. A space TaskForce's
+            // call changes nothing: its plan decides where its units go.
             const auto* on = std::get_if<bool>(&arguments[2].data);
-            if (on == nullptr) continue;
+            if (on == nullptr || (host_->ai_world && host_->ai_world->goal_mode() == "SPACE")) continue;
             for (const sim::EntityId unit : tf->second.units) {
                 if (!*on) {
                     for (auto& owner : players_) owner.positioning.erase(unit);
@@ -1172,6 +1170,11 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             }
             record(plan, plan->player, "targeting_priorities", tf->second.name + " set " + std::to_string(truncate(*set))
                 + (kind == "none" ? std::string{} : " filter " + filter) + " members " + std::to_string(applied));
+        } else if (operation == "ability_refused" && tf != taskforces_.end() && arguments.size() == 3) {
+            // WAB-34: a member whose switch failed reports the ability finished at once.
+            const auto unit = handle_id(arguments[2], handle_game_object);
+            if (unit && std::find(tf->second.units.begin(), tf->second.units.end(), *unit) != tf->second.units.end())
+                emit_ability_finished(*plan, tf->second, *unit);
         } else if (operation == "block_proposal") {
             ++player->proposal_blocks;
             ++player->proposal_blockers[plan->goal];

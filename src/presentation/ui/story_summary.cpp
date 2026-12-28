@@ -20,12 +20,18 @@ bool starts_with_word(std::string_view line, std::string_view word) {
     if (line.size() <= word.size() || !iequals(line.substr(0, word.size()), word)) return false;
     return std::isspace(static_cast<unsigned char>(line[word.size()])) != 0;
 }
+// WST-83: an operand is one word.
+std::string operand(std::string_view line, const std::size_t keyword) {
+    const auto body = trimmed(line.substr(keyword));
+    return std::string(body.substr(0, body.find_first_of(" \t#]")));
+}
 } // namespace
 
 std::optional<StoryChapterText> story_dialog_chapter(const std::string_view file_text, const std::int64_t chapter) {
+    using Kind = StoryStep::Kind;
     std::optional<StoryChapterText> found;
-    std::optional<std::array<std::uint8_t, 4>> colour;
     bool inside = false;
+    const auto add = [&](StoryStep step) { found->steps.push_back(std::move(step)); };
     std::string_view rest = file_text;
     while (!rest.empty()) {
         const auto end = rest.find('\n');
@@ -41,48 +47,166 @@ std::optional<StoryChapterText> story_dialog_chapter(const std::string_view file
             body = trimmed(body.substr(word.size()));
             std::int64_t number{};
             const auto parsed = std::from_chars(body.data(), body.data() + body.size(), number);
-            if (parsed.ec == std::errc{} && number == chapter && !found) { inside = true; found.emplace(); colour.reset(); }
+            if (parsed.ec == std::errc{} && number == chapter && !found) { inside = true; found.emplace(); }
             continue;
         }
         if (!inside) continue;
-        if (starts_with_word(line, "TITLE")) found->title = std::string(trimmed(line.substr(5)));
-        else if (starts_with_word(line, "TEXT")) found->lines.push_back({std::string(trimmed(line.substr(4))), colour});
+        if (starts_with_word(line, "TITLE")) add({.kind = Kind::title, .key = std::string(trimmed(line.substr(5)))});
+        else if (starts_with_word(line, "TEXT")) add({.kind = Kind::text, .key = std::string(trimmed(line.substr(4)))});
+        else if (iequals(line, "EXTRA_TEXT") || starts_with_word(line, "EXTRA_TEXT")) add({.kind = Kind::extra_text});
+        else if (starts_with_word(line, "SFX")) add({.kind = Kind::sound, .key = operand(line, 3)});
+        else if (starts_with_word(line, "MOVIE")) add({.kind = Kind::movie, .key = operand(line, 5)});
+        else if (starts_with_word(line, "MOVIE_ONCE")) add({.kind = Kind::movie_once, .key = operand(line, 10)});
+        else if (iequals(line, "STOPMOVIE") || starts_with_word(line, "STOPMOVIE")) add({.kind = Kind::stop_movie});
+        else if (starts_with_word(line, "DIALOG")) add({.kind = Kind::speech, .key = operand(line, 6)});
+        else if (iequals(line, "WAIT_SPEECH") || starts_with_word(line, "WAIT_SPEECH")) add({.kind = Kind::wait_speech});
+        else if (starts_with_word(line, "WAIT")) {
+            // WST-83: an integer; a word (stock writes `WAIT SPEECH`) reads as zero and waits nothing.
+            std::int32_t milliseconds{};
+            const auto body = trimmed(line.substr(4));
+            const auto parsed = std::from_chars(body.data(), body.data() + body.size(), milliseconds);
+            if (parsed.ec != std::errc{}) milliseconds = 0;
+            add({.kind = Kind::wait, .count = static_cast<std::uint32_t>(std::max(milliseconds, 0))});
+        }
         else if (starts_with_word(line, "TEXTCOLOR")) {
-            // Four integers r g b a; a malformed line keeps the colour in effect (diagnosis belongs to the loader).
-            std::array<std::uint8_t, 4> parts{};
+            // Three or four integers r g b [a], alpha 255 when omitted (WST-83); a malformed line keeps the colour in effect
+            // (diagnosis belongs to the loader).
+            StoryColour parts{0, 0, 0, 255};
             auto body = trimmed(line.substr(9));
             bool good = true;
             for (auto& part : parts) {
                 body = trimmed(body);
+                if (body.empty() && &part == &parts.back()) break;
                 int value{};
                 const auto parsed = std::from_chars(body.data(), body.data() + body.size(), value);
                 if (parsed.ec != std::errc{}) { good = false; break; }
                 part = static_cast<std::uint8_t>(std::clamp(value, 0, 255));
                 body.remove_prefix(static_cast<std::size_t>(parsed.ptr - body.data()));
             }
-            if (good) colour = parts;
+            if (good) add({.kind = Kind::colour, .colour = parts});
         } else if (starts_with_word(line, "NEWLINE")) {
             // n blank rows; a malformed or missing count is one row. Bounded so a bad file cannot flood the list.
             int count = 1;
             const auto body = trimmed(line.substr(7));
             const auto parsed = std::from_chars(body.data(), body.data() + body.size(), count);
             if (parsed.ec != std::errc{}) count = 1;
-            for (int row = 0; row < std::clamp(count, 0, 32); ++row) found->lines.push_back({{}, colour});
+            if (count > 0) add({.kind = Kind::blank, .count = static_cast<std::uint32_t>(std::min(count, 32))});
         }
     }
-    if (found) while (!found->lines.empty() && found->lines.back().key.empty()) found->lines.pop_back();
     return found;
 }
 
 std::string StoryChapterText::first_text_key() const {
-    for (const auto& line : lines) if (!line.key.empty()) return line.key;
+    for (const auto& step : steps) if (step.kind == StoryStep::Kind::text) return step.key;
     return {};
+}
+
+namespace {
+// WST-56: a `%s` takes the next argument (nothing once they run out) and `%%` is a percent sign, as the original's printf.
+std::string fill_arguments(const std::string_view text, const std::span<const std::string> arguments) {
+    std::string out;
+    std::size_t used = 0;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        if (text[at] != '%' || at + 1 == text.size()) { out += text[at]; continue; }
+        if (text[at + 1] == '%') { out += '%'; ++at; continue; }
+        auto end = at + 1;
+        while (end < text.size() && (text[end] == '-' || text[end] == 'l' || (text[end] >= '0' && text[end] <= '9'))) ++end;
+        if (end == text.size() || (text[end] != 's' && text[end] != 'S')) { out += text[at]; continue; }
+        if (used < arguments.size()) out += arguments[used];
+        ++used;
+        at = end;
+    }
+    return out;
+}
+std::optional<std::uint64_t> id_of(const std::string_view text) {
+    std::uint64_t value{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? std::optional(value) : std::nullopt;
+}
+} // namespace
+
+std::vector<std::string> story_extra_lines(const std::span<const std::string> tokens, const StoryTextNames& names) {
+    std::vector<std::string> lines;
+    const auto split = [](const std::string_view token) {
+        const auto colon = token.find(':');
+        return colon == std::string_view::npos ? std::pair{std::string_view{}, token}
+                                               : std::pair{token.substr(0, colon), token.substr(colon + 1)};
+    };
+    for (std::size_t at = 0; at < tokens.size();) {
+        const auto [kind, key] = split(tokens[at++]);
+        if (kind != "line") continue; // an argument without a line: a state from before lines were marked
+        std::vector<std::string> arguments;
+        for (; at < tokens.size(); ++at) {
+            const auto [what, value] = split(tokens[at]);
+            if (what == "line") break;
+            std::optional<std::string> text;
+            if (what == "text") text = names.text(value);
+            else if (what == "int") text = std::string(value);
+            else if (what == "name") text = names.named_type(value);
+            else if (const auto id = id_of(value)) text = what == "type" ? names.type(*id) : names.object(*id);
+            arguments.push_back(text.value_or(std::string{}));
+        }
+        lines.push_back(fill_arguments(names.text(key), arguments));
+    }
+    return lines;
+}
+
+void StoryPlayback::restart() { next_ = 0; due_ = 0; lines_.clear(); }
+void StoryPlayback::closed() { restart(); header_.clear(); speaking_ = false; }
+
+bool StoryPlayback::advance(const StoryChapterText& chapter, const std::uint64_t now_ms, const Source& source) {
+    using Kind = StoryStep::Kind;
+    bool changed = false;
+    while (next_ < chapter.steps.size() && due_ <= now_ms) {
+        const auto& step = chapter.steps[next_];
+        if (step.kind == Kind::wait_speech && speaking_) break; // looked at again until the speech has ended
+        ++next_;
+        switch (step.kind) {
+        case Kind::title: header_ = source.text(step.key); changed = true; break;
+        case Kind::text: lines_.push_back({source.text(step.key), colour_}); changed = true; break;
+        case Kind::extra_text:
+            for (auto& line : source.extra_lines()) { lines_.push_back({std::move(line), colour_}); changed = true; }
+            break;
+        case Kind::colour: colour_ = step.colour; break;
+        case Kind::blank: lines_.insert(lines_.end(), step.count, Line{{}, colour_}); changed = true; break;
+        case Kind::wait: due_ = now_ms + step.count; break;
+        case Kind::sound: source.sound(step.key); break;
+        case Kind::movie: source.movie(step.key, true); break;
+        case Kind::movie_once: source.movie(step.key, false); break;
+        case Kind::stop_movie: source.stop_movie(); break;
+        case Kind::speech: speaking_ = source.speech(step.key); break;
+        case Kind::wait_speech: break;
+        }
+    }
+    return changed;
+}
+
+StoryGoalColours StoryGoalInk::next(const StoryChapterText& chapter, const bool completed, const bool viewed) {
+    for (const auto& step : chapter.steps) {
+        if (step.kind == StoryStep::Kind::text) break;
+        if (step.kind != StoryStep::Kind::colour) continue;
+        full_ = step.colour;
+        for (std::size_t part = 0; part < full_.size(); ++part)
+            dimmed_[part] = static_cast<std::uint8_t>(full_[part] * 66U / 100U);
+    }
+    if (completed) return {dimmed_, dimmed_};
+    if (viewed) return {dimmed_, {0xAC, 0xAC, 0xFF, 0xFF}};
+    return {full_, full_};
+}
+
+StoryQuietNotice story_quiet_notice(const std::string_view text, const std::string_view mission_sound, const bool sound_on) {
+    // WST-144: no text means no line, but the sound does not depend on the text.
+    StoryQuietNotice notice;
+    notice.line = !text.empty();
+    if (sound_on) (notice.line ? notice.line_sound : notice.sound) = mission_sound;
+    return notice;
 }
 
 void StorySummary::request(const Request action, const std::string_view tag, const std::int64_t chapter) {
     switch (action) {
     case Request::open:
-        visible_ = true; flashing_ = false;
+        if (!visible_) ++showing_;
+        visible_ = true; // WST-144: a popup leaves the button's flash alone
         break;
     case Request::refresh:
         if (!visible_) return;
@@ -92,9 +216,9 @@ void StorySummary::request(const Request action, const std::string_view tag, con
         return;
     case Request::refresh_or_flash:
         if (!visible_) { flashing_ = true; ++revision_; return; }
-        flashing_ = false; // WST-70: an open summary refreshes without the quiet branch
-        break;
+        break; // WST-70: an open summary refreshes without the quiet branch
     }
+    listed_viewed_ = viewed_; // the list is filled before the goal is read
     tag_ = std::string(tag); chapter_ = chapter; ++revision_;
     if (const auto* goal = find(tag_)) tab_ = goal->completed ? Tab::completed : Tab::active;
     mark_viewed();
@@ -119,6 +243,10 @@ const StoryGoalRow* StorySummary::find(const std::string_view tag) const {
 
 bool StorySummary::viewed(const std::string_view tag) const {
     return std::find(viewed_.begin(), viewed_.end(), tag) != viewed_.end();
+}
+
+bool StorySummary::listed_viewed(const std::string_view tag) const {
+    return std::find(listed_viewed_.begin(), listed_viewed_.end(), tag) != listed_viewed_.end();
 }
 
 void StorySummary::mark_viewed() {
@@ -168,12 +296,13 @@ void StorySummary::erase_goal(const std::string_view tag) {
 
 void StorySummary::clear_goals() {
     if (goals_.empty() && viewed_.empty()) return;
-    goals_.clear(); viewed_.clear(); tag_.clear(); chapter_ = 0; ++revision_;
+    goals_.clear(); viewed_.clear(); listed_viewed_.clear(); tag_.clear(); chapter_ = 0; ++revision_;
 }
 
 void StorySummary::choose_tab(const Tab tab) {
     if (tab == tab_) return;
-    tab_ = tab; tag_.clear(); chapter_ = 0;
+    tab_ = tab; tag_.clear(); chapter_ = 0; ++showing_;
+    listed_viewed_ = viewed_;
     settle_selection();
     ++revision_;
 }

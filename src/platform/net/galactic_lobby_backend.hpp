@@ -215,13 +215,21 @@ public:
     };
     // Small read-only facts from the staging manifest, available before private restore completes.
     [[nodiscard]] std::optional<CheckpointView> checkpoint_view() const;
-    void clear_checkpoint();
+    // `cause` (#8950): why, when a refusal ended the selection rather than the host's own choice. The guests then keep the refusal
+    // they hold; without a cause they are told the selection was cleared.
+    void clear_checkpoint(std::string cause = {});
     // #9795: a backend outlives the rooms it serves, but selection epochs belong to one room (a new room's first selection counts from
     // the start). The lobby calls this with the room's immutable identifier before it pumps or attaches the transfer; the first room
     // only records it, a different one drops everything the earlier room selected, transferred or counted, so its epochs are never
     // judged against the earlier room's. The same room (a rejoin) changes nothing.
     void enter_room(const std::string& room);
     [[nodiscard]] net::SaveTransferView checkpoint_progress() const { return transfer_->view(); }
+    // Host: a saved game is selected and every player, the host included, has restored it. Nothing in the room can change any more
+    // without selecting it again, so no acceptance is asked for.
+    [[nodiscard]] bool checkpoint_settled() const {
+        if (!resume_) return false;
+        const auto progress = transfer_->view(); return progress.agreed && !progress.refusal;
+    }
     // Host: the guests that have not reported their own restore of the selected save yet.
     [[nodiscard]] std::vector<net::PeerIndex> checkpoint_unrestored_peers() const { return transfer_->view().unrestored; }
     // #7858: how long this peer's own restore of a received save has been running (empty when none runs): the lobby shows it as a

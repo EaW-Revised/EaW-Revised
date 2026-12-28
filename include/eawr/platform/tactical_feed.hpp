@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace eawr::platform {
@@ -45,9 +46,20 @@ public:
     [[nodiscard]] virtual LiveSession::SnapshotHistory history_copy() const = 0;
     // Debug overlay copy of the land movement state (null for feeds without a land world, or when the session is busy).
     [[nodiscard]] virtual std::shared_ptr<const sim::tactical::LandOverlayData> land_overlay() const { return nullptr; }
+    // #12420: the collision and navmesh overlays' copies (LiveSession's contract: null when busy or unchanged).
+    [[nodiscard]] virtual std::shared_ptr<const sim::tactical::CollisionOverlayData> collision_overlay(
+        sim::tactical::CollisionOverlayFilter, std::optional<std::uint64_t>) const { return nullptr; }
+    [[nodiscard]] virtual std::shared_ptr<const sim::tactical::LandNavOverlayData> land_nav_overlay(
+        sim::tactical::LandNavLayer, std::optional<std::uint64_t>) const { return nullptr; }
+    [[nodiscard]] virtual std::optional<sim::tactical::LandNavLayer> land_nav_layer(sim::EntityId) const { return {}; }
+    [[nodiscard]] virtual bool follow_land_nav_layer(std::span<const sim::EntityId>, bool, std::optional<sim::tactical::LandNavLayer>&) const { return true; }
     [[nodiscard]] virtual std::optional<LiveLandMotion> land_motion() const { return {}; }
     [[nodiscard]] virtual std::vector<LiveLandMotion> land_motion_after(std::uint64_t) const { return {}; }
-    virtual std::size_t land_motion_through(std::uint64_t, std::uint64_t, std::vector<LiveLandMotion>&) const { return 0; }
+    virtual std::size_t land_motion_through(std::uint64_t, std::uint64_t, std::vector<LiveLandMotion>&,
+        std::vector<sim::EntityId>* next_riders = nullptr) const {
+        if (next_riders) next_riders->clear();
+        return 0;
+    }
     [[nodiscard]] virtual std::shared_ptr<const LiveFog> fog_at(std::uint64_t tick) const = 0;
     [[nodiscard]] virtual LiveEvents events_after(std::uint64_t after, std::uint64_t through) const = 0;
     [[nodiscard]] virtual std::vector<LiveTickCost> tick_costs_after(std::uint64_t after) const = 0;
@@ -66,10 +78,9 @@ public:
         diagnostics::MemoryCapacity result; result.complete = false; return result;
     }
     [[nodiscard]] virtual LiveScriptReport script_report() const = 0;
-    // legacy #6634: tactical scripts' letterbox requests since the last call. A feed whose scripts the view cannot hear
-    // (the campaign's retained child battle) has none.
-    [[nodiscard]] virtual std::vector<LiveLetterboxRequest> take_letterbox_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests() { return {}; }
+    // The tactical scripts' story camera, letterbox (legacy #6634), fade and environment requests since the last call, in script order.
+    // A feed whose scripts the view cannot hear has none.
     [[nodiscard]] virtual std::vector<LiveStoryRequest> take_story_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls() { return {}; }
@@ -131,9 +142,20 @@ public:
     std::shared_ptr<const sim::tactical::TacticalSnapshot> snapshot_at(std::uint64_t tick) const override { return session_->snapshot_at(tick); }
     LiveSession::SnapshotHistory history_copy() const override { return session_->history_copy(); }
     std::shared_ptr<const sim::tactical::LandOverlayData> land_overlay() const override { return session_->land_overlay(); }
+    std::shared_ptr<const sim::tactical::CollisionOverlayData> collision_overlay(sim::tactical::CollisionOverlayFilter filter,
+        std::optional<std::uint64_t> drawn_tick) const override { return session_->collision_overlay(filter, drawn_tick); }
+    std::shared_ptr<const sim::tactical::LandNavOverlayData> land_nav_overlay(sim::tactical::LandNavLayer layer,
+        std::optional<std::uint64_t> drawn_revision) const override { return session_->land_nav_overlay(layer, drawn_revision); }
+    std::optional<sim::tactical::LandNavLayer> land_nav_layer(sim::EntityId object) const override { return session_->land_nav_layer(object); }
+    bool follow_land_nav_layer(std::span<const sim::EntityId> selection, bool wait, std::optional<sim::tactical::LandNavLayer>& layer) const override {
+        return session_->follow_land_nav_layer(selection, wait, layer);
+    }
     std::optional<LiveLandMotion> land_motion() const override { return session_->land_motion(); }
     std::vector<LiveLandMotion> land_motion_after(std::uint64_t tick) const override { return session_->land_motion_after(tick); }
-    std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output) const override { return session_->land_motion_through(after, through, output); }
+    std::size_t land_motion_through(std::uint64_t after, std::uint64_t through, std::vector<LiveLandMotion>& output,
+        std::vector<sim::EntityId>* next_riders = nullptr) const override {
+        return session_->land_motion_through(after, through, output, next_riders);
+    }
     [[nodiscard]] bool land_deploy_allowed(std::uint64_t tick, sim::EntityId root, sim::EntityId member) const {
         return session_->land_deploy_allowed(tick, root, member);
     }
@@ -152,7 +174,6 @@ public:
     std::size_t worker_count() const noexcept override { return session_->worker_count(); }
     diagnostics::MemoryCapacity memory_capacity() const override { return session_->memory_capacity(); }
     LiveScriptReport script_report() const override { return session_->script_report(); }
-    std::vector<LiveLetterboxRequest> take_letterbox_requests() override { return session_->take_letterbox_requests(); }
     std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests() override { return session_->take_sub_object_hide_requests(); }
     std::vector<LiveStoryRequest> take_story_requests() override { return session_->take_story_requests(); }
     std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() override { return session_->take_story_presentation_requests(); }

@@ -22,6 +22,7 @@
 #include "galactic_ai_world.hpp"
 #include "galactic_ai_selection_content.hpp"
 #include "tactical_ai_internal.hpp"
+#include "../../src/campaign/galactic_ai_runtime.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/ai_selection_content.hpp"
 #include "eawr/campaign/ai_perception_content.hpp"
@@ -146,7 +147,7 @@ std::shared_ptr<const gc::GalacticSnapshot> fixture(std::uint64_t frame, std::in
     std::int64_t space_level = 2, bool enroute = false,
     std::optional<gc::ObserverSetup> observer = {}, std::optional<gc::EconomyCorruptionState> corruption = {},
     std::vector<gc::Fleet> more_fleets = {}, std::vector<gc::LiveCorruptionTransition> transitions = {},
-    std::optional<gc::PoliticalControlSetup> control = {}) {
+    std::optional<gc::PoliticalControlSetup> control = {}, gc::PlayerId gamma_owner = 3) {
     gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = frame;
     gc::PlayerEconomySetup accounts; accounts.players = {{1, whole(123), whole(9999), 3, 5}, {2, whole(456), whole(9999), 2, 5}, {3, {}, whole(9999), 1, 5}};
     gc::ProductionSetup production;
@@ -161,7 +162,7 @@ std::shared_ptr<const gc::GalacticSnapshot> fixture(std::uint64_t frame, std::in
     if (enroute) fleet.motion.transit.emplace();
     std::vector<gc::Fleet> fleets{fleet}; fleets.insert(fleets.end(), more_fleets.begin(), more_fleets.end());
     auto movement = std::make_shared<gc::MovementSetup>(); movement->contents = {{51, {{52, 200}}}};
-    std::vector<gc::Planet> planets{{10, {}, 1}, {20, {whole(100), {}, {}}, 2}, {30, {whole(200), {}, {}}, 3}};
+    std::vector<gc::Planet> planets{{10, {}, 1}, {20, {whole(100), {}, {}}, 2}, {30, {whole(200), {}, {}}, gamma_owner}};
     return std::make_shared<gc::GalacticSnapshot>(frame, clock, std::vector<gc::GalacticPlayer>{{1, 1, 0}, {2, 2, 0}, {3, 3, 0}},
         planets, std::vector<gc::Route>{{40, 10, 20, whole(1)}, {41, 20, 30, whole(1)}}, fleets,
         std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, movement, std::nullopt, std::vector<gc::Seat>{}, accounts, production,
@@ -455,6 +456,48 @@ std::string offensive_reader_contracts(unsigned workers) {
     expect(!host.query("CorruptedShare") && !host.query("CorruptedCount"), "missing corruption state leaves PlanetsCorrupted unavailable");
     return std::to_string(host.query("Island", 10, 1) ? host.query("Island", 10, 1)->repr : 0);
 }
+// WGA-477: a target without an owning player answers zero, so an equation that tests for it still has a value.
+std::string human_controlled_contracts(unsigned workers) {
+    auto setup = fixture_setup(); setup.uses_fog = false;
+    QueryHost host(setup, equations({{"human.xml", R"(<Equations>
+<Human>Variable_Target.IsHumanControlled</Human>
+<Not_Human>Variable_Target.IsHumanControlled == 0</Not_Human>
+</Equations>)"}}));
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    expect(static_cast<bool>(host.world->bind(fixture(1, 3), {}, executor, 1, 1000)), "human control fixture binds");
+    host.initialize(executor);
+    expect(host.query("Human", 20) == real(1) && host.query("Not_Human", 20) == real(0), "IsHumanControlled is one for a human owner");
+    expect(host.query("Human", 10) == real(0) && host.query("Human", 30) == real(0), "IsHumanControlled is zero for AI and neutral owners");
+    expect(static_cast<bool>(host.world->bind(fixture(2, 3, 2, false, {}, {}, {}, {}, {}, 0), {}, executor, 2, 1000)), "unowned planet binds");
+    const auto unowned = host.query("Human", 30);
+    expect(unowned == real(0), "IsHumanControlled is zero for an unowned planet");
+    expect(host.query("Not_Human", 30) == real(1), "an equation comparing IsHumanControlled with zero sees an unowned planet");
+    return std::to_string(unowned ? unowned->repr : -1);
+}
+
+// WGA-451: the object method Is_Corrupted and the IsCorrupted perception read one fact, also where it is not published.
+std::string corrupted_reader_contracts(unsigned workers) {
+    auto setup = fixture_setup(); setup.uses_fog = false;
+    QueryHost host(setup, equations({{"corrupted.xml", "<Equations><Corrupted>Variable_Target.IsCorrupted</Corrupted></Equations>"}}));
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    gc::EconomyCorruptionState corruption;
+    gc::CorruptionEconomyPlanet clean; clean.planet = 10;
+    gc::CorruptionEconomyPlanet corrupted; corrupted.planet = 20; corrupted.corruption = gc::corruption_fixture::Type::piracy;
+    corruption.planets = {clean, corrupted}; // planet 30 has no row
+    const auto view = fixture(1, 3, 2, false, {}, corruption);
+    expect(static_cast<bool>(host.world->bind(view, {}, executor, 1, 1000)), "corruption reader fixture binds");
+    host.initialize(executor);
+    for (const auto& [planet, expected] : {std::pair{10U, std::optional{false}}, std::pair{20U, std::optional{true}}, std::pair{30U, std::optional<bool>{}}}) {
+        const auto method = cp::read_stock_galactic_ai_planet_corruption(*view, planet);
+        expect(static_cast<bool>(method) == expected.has_value() && (!method || method.value() == *expected),
+            "Is_Corrupted reads the committed row of planet " + std::to_string(planet));
+        const auto perceived = host.query("Corrupted", planet);
+        expect(perceived.has_value() == expected.has_value() && (!perceived || *perceived == real(*expected ? 1 : 0)),
+            "IsCorrupted agrees on planet " + std::to_string(planet));
+    }
+    expect(!cp::read_stock_galactic_ai_planet_corruption(*fixture(2, 3), 10), "Is_Corrupted without published corruption is unavailable");
+    return {};
+}
 // WGA-488: the Underworld corruption readers (black market, residual influence).
 std::string underworld_corruption_readers(unsigned workers) {
     auto setup = fixture_setup(); setup.uses_fog = false;
@@ -606,10 +649,16 @@ std::string producer_preparation_contracts(unsigned workers) {
     };
     const auto check_case = [&](bool preparation_expected, eawr::sim::EntityId frontier = 100, bool admission_expected = true) {
         const auto snapshot = make_snapshot();
-        expect(static_cast<bool>(warm.bind(snapshot, {}, executor, frame, frontier)), "warm producer preparation binds changed owning inputs");
+        const auto warm_bound = warm.bind(snapshot, {}, executor, frame, frontier);
+        expect(static_cast<bool>(warm_bound), "warm producer preparation binds changed owning inputs");
+        if (!warm_bound) { std::cerr << "warm bind: " << warm_bound.error().message << '\n'; return; }
         ai::GalacticWorld cold(economic_setup);
-        expect(static_cast<bool>(cold.bind(snapshot, {}, executor, frame, frontier)), "independent cold producer oracle binds");
-        expect(static_cast<bool>(deferred.bind(snapshot, {}, executor, frame, frontier)), "deferred producer catalog binds current snapshot");
+        const auto cold_bound = cold.bind(snapshot, {}, executor, frame, frontier);
+        expect(static_cast<bool>(cold_bound), "independent cold producer oracle binds");
+        if (!cold_bound) { std::cerr << "cold bind: " << cold_bound.error().message << '\n'; return; }
+        const auto deferred_bound = deferred.bind(snapshot, {}, executor, frame, frontier);
+        expect(static_cast<bool>(deferred_bound), "deferred producer catalog binds current snapshot");
+        if (!deferred_bound) { std::cerr << "deferred bind: " << deferred_bound.error().message << '\n'; return; }
         const auto a = warm.copy_input(), b = cold.copy_input();
         const auto deferred_input = deferred.copy_input();
         expect(!deferred.build_option(1, std::numeric_limits<eawr::sim::EntityId>::max(), 100),
@@ -735,6 +784,10 @@ std::string producer_preparation_contracts(unsigned workers) {
             && producer_key(selected.value().front()) == producer_key(*full_selected),
             "retained requested price row equals the independent full-table row");
     }
+    // #8542 step B: while the producer refresh proves its inputs equal by value and shares the previous job list, every shared catalog is
+    // checked against a whole rebuild that trusts no proof (hook mode 1); a bind that would share a catalog the rebuild does not produce fails.
+    ai::GalacticWorld::set_producer_share_check_for_test(1);
+    const auto counts_before = ai::GalacticWorld::producer_refresh_counts_for_test();
     check_case(true); check_case(false, 100, false);
     const auto retained_input = deferred.copy_input();
     const std::array queued_type{gc::TypeId{100}};
@@ -788,10 +841,64 @@ std::string producer_preparation_contracts(unsigned workers) {
     expect(!warm.bind(broken_snapshot, {}, executor, frame, 100) && warm.copy_input() == published,
         "failed changed offer preparation does not publish partial rows or replace the reusable cache");
     income->inputs.offers = bases; check_case(false, 100, false);
+    const auto full_income = income;
     income.reset(); check_case(true); check_case(false, 100, false);
     location.offers.front().price = whole(123); check_case(true);
     auto duplicate = location; duplicate.offers.front().price = whole(456);
     production.planets.push_back(std::move(duplicate)); check_case(true); check_case(true);
+    ai::GalacticWorld::set_producer_share_check_for_test(0);
+    {
+        const auto counts = ai::GalacticWorld::producer_refresh_counts_for_test();
+        expect(counts.second > counts_before.second, "producer refresh rebuilt the catalog for changed offers, prices and players");
+        expect(counts.first > counts_before.first, "producer refresh shared the previous job list for clock, credit and queue-only changes");
+        // Negative control: forcing the share while an offer price changed must be refused by the whole-rebuild check. A catalog with
+        // duplicate locations is never shared, so the control leaves the duplicate out. The append above moved the rows: 'location' is stale.
+        const auto with_duplicate = production;
+        production.planets.pop_back();
+        ai::GalacticWorld control(economic_setup);
+        control.enable_live_deltas(300, std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers));
+        expect(static_cast<bool>(control.bind(make_snapshot(), {}, executor, frame, 100)), "negative control binds its first catalog");
+        // A full read materializes the catalog's lazy price memo, which a wrongly shared catalog would keep serving.
+        const std::vector<gc::TypeId> every_type;
+        expect(static_cast<bool>(control.copy_input()->producers.read(1, 0, every_type)), "negative control reads its first catalog's prices");
+        production.planets.front().offers.front().price = whole(987);
+        ai::GalacticWorld::set_producer_share_check_for_test(2);
+        const auto refused = control.bind(make_snapshot(), {}, executor, frame, 100);
+        ai::GalacticWorld::set_producer_share_check_for_test(0);
+        expect(!refused, "forced sharing of a changed catalog is refused by the equal-to-rebuild check");
+        production = with_duplicate;
+    }
+    {
+        // Every input the producer refresh's proof covers, varied one at a time against the same snapshot: the proof (value compare of the two
+        // snapshots) must say "different" for each, and "equal" for a snapshot that only moved its clock. Reads: the income inputs (the
+        // reductions), the planet rows' ids and owners, the production players' ids and order, each location's id and offers, the account
+        // rows' ids. (Queue entries and clocks are recomputed or checked on every refresh and are not part of the proof.) The snapshots are
+        // not bound: a world binds only consistent inputs.
+        const auto saved_accounts = accounts; const auto saved_production = production; const auto saved_planets = planets;
+        const auto saved_income = full_income;
+        const auto restore = [&] { accounts = saved_accounts; production = saved_production; planets = saved_planets; income = saved_income; };
+        restore();
+        const auto before = make_snapshot();
+        expect(ai::GalacticWorld::producer_inputs_equal_for_test(*make_snapshot(), *before), "a snapshot that only moved its clock has equal producer inputs");
+        const auto differs = [&](const char* what, auto&& mutate) {
+            restore(); mutate();
+            const auto after = make_snapshot();
+            restore();
+            expect(!ai::GalacticWorld::producer_inputs_equal_for_test(*after, *before), what);
+        };
+        differs("a removed account row changes the producer inputs", [&] { accounts.players.pop_back(); });
+        differs("a changed planet owner changes the producer inputs", [&] { planets.front().owner = 1; });
+        differs("a changed planet id changes the producer inputs", [&] { planets.front().id = 11; });
+        differs("a changed production player id changes the producer inputs", [&] { production.players.back().player = 5; });
+        differs("a changed location id changes the producer inputs", [&] { production.planets.front().planet = 11; });
+        differs("a changed offer type changes the producer inputs", [&] { production.planets.front().offers.front().type = 200; });
+        differs("a changed offer price changes the producer inputs", [&] { production.planets.front().offers.front().price = whole(777); });
+        differs("a removed income changes the producer inputs", [&] { income.reset(); });
+        differs("a disabled income source changes the producer inputs", [&] { income->inputs.sources.front().enabled = false; });
+        differs("a changed income offer basis changes the producer inputs", [&] { income->inputs.offers.front().price = whole(321); });
+        restore();
+        income.reset(); // as the cases above left it
+    }
     {
         // An AI window binds its cut once per virtual tick: the bound snapshot, publication, frame and frontier again keep the
         // bound input (same object, same rows); a later frame publishes a new input.
@@ -1878,7 +1985,7 @@ int case_galactic_ai_perception_stock_tests(int argc, char**) {
             for (const auto workers : {1U, 2U, 4U, 8U}) {
                 const auto trace = owner_scope_contracts(workers) + binding_lifetime_contracts(workers) + interned_contracts(workers) + unchanged_record_contracts(workers) + connectivity_record_contracts(workers) + restored_connectivity_contracts(workers) + contracts(workers) + force_contracts(workers) + zero_range_nearby_contracts(workers)
                     + story_campaign_contracts(workers) + difficulty_seat_contracts(workers)
-                    + producer_preparation_contracts(workers) + path_coefficient_contracts(workers) + path_coefficient_reader_contracts(workers) + supplemental_reader_contracts(workers) + offensive_reader_contracts(workers) + underworld_corruption_readers(workers);
+                    + producer_preparation_contracts(workers) + path_coefficient_contracts(workers) + path_coefficient_reader_contracts(workers) + supplemental_reader_contracts(workers) + offensive_reader_contracts(workers) + human_controlled_contracts(workers) + corrupted_reader_contracts(workers) + underworld_corruption_readers(workers);
                 const auto target_trace = target_contrast_contracts(workers);
                 if (workers == 1) reference = trace + target_trace; else expect(trace + target_trace == reference, "perception cache/context/route contracts equal on 1/2/4/8 workers");
             }

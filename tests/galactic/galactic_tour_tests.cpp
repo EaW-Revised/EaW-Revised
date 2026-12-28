@@ -36,11 +36,14 @@ int case_galactic_tour_tests() {
         assert(off.pauses != off.starts_tour && on.pauses != on.starts_tour);
     }
     {
-        // GCT-01: the tour plays only on the map, running, with no prompt up.
-        assert(tour_may_play({true, false, false}));
-        assert(!tour_may_play({false, false, false})); // a battle or the loading screen
-        assert(!tour_may_play({true, true, false}));   // paused: the bands would hide the pause banner and its Resume Game button
-        assert(!tour_may_play({true, false, true}));   // a battle prompt (the original refuses while a battle is resolved)
+        // GCT-01: the tour plays only on the map with no prompt up; a paused game does not refuse it.
+        assert(tour_may_play({true, false}));
+        assert(!tour_may_play({false, false})); // a battle or the loading screen
+        assert(!tour_may_play({true, true}));   // a battle prompt (the original refuses while a battle is resolved)
+        // GCT-06: the tour's clock runs with the game and stands still while it is paused.
+        assert(tour_clock_step(0.25, false) == 0.25);
+        assert(tour_clock_step(0.25, true) == 0.0);
+        assert(tour_clock_step(-1.0, false) == 0.0);
         assert(!tour_may_play({}));
         // GCT-01: every modal of the one set stops the start, one case per member (GalaxyModals has eleven modal members plus the battle_choice flag; its size check
         // forces this table to grow with it).
@@ -53,14 +56,14 @@ int case_galactic_tour_tests() {
             GalaxyModals modals;
             modals.*member = true;
             assert(modals.any());
-            assert(!tour_may_play({true, false, modals.any()}));
+            assert(!tour_may_play({true, modals.any()}));
         }
         // #7798: only a pending battle CHOICE leaves the camera and the finder free; it still stops the tour; a result phase blocks all.
         {
             GalaxyModals pending;
             pending.battle_prompt = pending.battle_choice = true;
             assert(!pending.blocks_build_tray()); // #8665: Tab opens the tray under a pending choice
-            assert(pending.any() && !pending.blocks_camera() && !tour_may_play({true, false, pending.any()}));
+            assert(pending.any() && !pending.blocks_camera() && !tour_may_play({true, pending.any()}));
             GalaxyModals result;
             result.battle_prompt = true;
             assert(result.any() && result.blocks_camera());

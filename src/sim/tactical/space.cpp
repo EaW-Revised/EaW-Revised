@@ -140,14 +140,15 @@ core::Result<void> SpaceIndex::rebuild_sorted(const std::span<const SpaceBody> b
 }
 
 template <typename Match>
-std::vector<EntityId> SpaceIndex::collect(
+void SpaceIndex::collect(
     const math::Vec3& centre,
     const math::Vec3& half_extent,
     const std::optional<PlayerId> owner,
-    const Match& match) const {
-    std::vector<EntityId> result;
+    const Match& match,
+    std::vector<EntityId>& result) const {
+    result.clear();
     if (half_extent.x.raw() < 0 || half_extent.y.raw() < 0 || half_extent.z.raw() < 0) {
-        return result;
+        return;
     }
     const auto accept = [&](const SpaceBody& body) {
         return (!owner || body.owner == *owner) && match(body);
@@ -165,32 +166,34 @@ std::vector<EntityId> SpaceIndex::collect(
                 result.push_back(body.entity_id);
             }
         }
-        return result;
+        return;
     }
-    std::vector<std::uint32_t> candidates;
+    // First the accepted bodies' positions, then their IDs in the same memory.
     for (auto row = y_low; row <= y_high; ++row) {
         auto entry = std::lower_bound(cells_.begin(), cells_.end(), std::pair{row, x_low},
             [](const CellEntry& cell, const std::pair<std::int64_t, std::int64_t>& key) {
                 return std::pair{cell.y, cell.x} < key;
             });
         for (; entry != cells_.end() && entry->y == row && entry->x <= x_high; ++entry) {
-            candidates.push_back(entry->body);
+            if (accept(bodies_[entry->body])) result.push_back(entry->body);
         }
     }
     // Bodies are stored in ascending ID order, so ascending positions are ascending IDs.
-    std::sort(candidates.begin(), candidates.end());
-    for (const auto position : candidates) {
-        if (accept(bodies_[position])) {
-            result.push_back(bodies_[position].entity_id);
-        }
-    }
-    return result;
+    std::sort(result.begin(), result.end());
+    for (auto& entry : result) entry = bodies_[static_cast<std::size_t>(entry)].entity_id;
 }
 
 std::vector<EntityId> SpaceIndex::box(
     const math::Vec3& centre, const math::Vec3& half_extent, const std::optional<PlayerId> owner) const {
-    return collect(centre, half_extent, owner,
-        [&](const SpaceBody& body) { return within_box(centre, half_extent, body.position); });
+    std::vector<EntityId> result;
+    box(centre, half_extent, owner, result);
+    return result;
+}
+
+void SpaceIndex::box(const math::Vec3& centre, const math::Vec3& half_extent, const std::optional<PlayerId> owner,
+    std::vector<EntityId>& out) const {
+    collect(centre, half_extent, owner,
+        [&](const SpaceBody& body) { return within_box(centre, half_extent, body.position); }, out);
 }
 
 void SpaceIndex::box_positions(
@@ -235,8 +238,10 @@ std::vector<EntityId> SpaceIndex::range(
     const RangeMetric metric,
     const std::optional<PlayerId> owner) const {
     const math::Vec3 bounds{radius, radius, radius};
-    return collect(centre, bounds, owner,
-        [&](const SpaceBody& body) { return within_range(centre, body.position, radius, metric); });
+    std::vector<EntityId> result;
+    collect(centre, bounds, owner,
+        [&](const SpaceBody& body) { return within_range(centre, body.position, radius, metric); }, result);
+    return result;
 }
 
 } // namespace eawr::sim::tactical

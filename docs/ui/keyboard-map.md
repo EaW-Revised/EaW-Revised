@@ -1,7 +1,7 @@
 # Keyboard map
 
 Status: rules for the key-map work (legacy EAWR-9031). Built: the key-map model (`key_map.hpp`), its battle consumers
-(select all, the control groups, the OR-01 order keys, the tactical overview, the interface toggle and the AB-10 ability keys read the player's
+(select all, the control groups, the OR-01 order keys, the tactical overview, the interface toggle and the CBA-10 ability keys read the player's
 map through `effective_key`, so a rebound command answers on its new chord only and an unbound one on none) and the
 editable keyboard pages: every row whose command has a consumer that reads the map can be rebound (click or Enter, then the
 key), and Restore and the Accept gate work. The camera scroll rows (69..72) rebind too (KM-B6); rows without a consumer stay
@@ -31,20 +31,20 @@ their default, their editor row and what the key does in retail.
 
 | Rule | Behaviour | Source |
 |---|---|---|
-| KM-T1 | The entry index is the command. The defaults below are the values an untouched FoC profile stores; they equal every default the project already sourced (AB-10, G-1, ST-K1, ST-K3). | registry observation; AB-10; G-1; ST-K3 |
+| KM-T1 | The entry index is the command. The defaults below are the values an untouched FoC profile stores; they equal every default the project already sourced (CBA-10, G-1, ST-K1, ST-K3). | registry observation; CBA-10; G-1; ST-K3 |
 | KM-T2 | Indices 0..122 follow the keyboard page rows: page 1 (0..23), page 2 (24..45), page 3 (46..66), page 4 (67..89), page 5 (90..122); in each page the left column top to bottom, then the right column. The one exception is attack-move: FoC drew its row in the right column of page 1 but appended its entry after the EaW rows (index 23). | RC; registry observation |
 | KM-T3 | The RC has 123 key rows, one per index 0..122. A plain count of `IDC_EDIT_` gadgets gives 124 because `IDC_EDIT_IP` (the network address box) shares the prefix; it is not a key row. Consumers select key rows by the five keyboard pages, never by the prefix alone. | RC |
 | KM-T4 | Indices 123..152 have no editor row: digits 1..9, 0 with Ctrl (123..132: assign the selection to the group), Shift (133..142: add the group to the selection) and Alt (143..152: add the selection to the group). The names follow G-1 and the debug build (GQ-9031-A, GQ-9031-B): the three blocks run group 1..9 then group 0, and each entry does what its name says. | registry observation; G-1; debug build |
-| KM-T5 | The ability rows 24..66 and 90..122 match the 72 AB-10 rows in AB-10's order. Four indices have no AB-10 ability: 40 (`MAGNEPULSE_SHOT`, Ctrl+U), 56 (`DESTROY_PLANET`, Shift+D), 96 (`FORCE_PROTECT`, Alt+Z), 113 (`CONTAMINATE`, Alt+-). They keep their default and stay without a consumer. Index 37's row is `SYSTEM_CONTROL` and it presses the `LURE` ability, the same ability as index 52 (`LURE_FIGHTERS`), as AB-10 says (GQ-9031-B). In retail 40 presses the lobbed super-weapon ability, 56 fires the Death Star (not an ability button), 96 the targeted invulnerability ability and 113 the radioactive contaminate ability. | AB-10; RC; debug build |
+| KM-T5 | The ability rows 24..66 and 90..122 match the 72 CBA-10 rows in CBA-10's order. Four indices have no CBA-10 ability: 40 (`MAGNEPULSE_SHOT`, Ctrl+U), 56 (`DESTROY_PLANET`, Shift+D), 96 (`FORCE_PROTECT`, Alt+Z), 113 (`CONTAMINATE`, Alt+-). They keep their default and stay without a consumer. Index 37's row is `SYSTEM_CONTROL` and it presses the `LURE` ability, the same ability as index 52 (`LURE_FIGHTERS`), as CBA-10 says (GQ-9031-B). In retail 40 presses the lobbed super-weapon ability, 56 fires the Death Star (not an ability button), 96 the targeted invulnerability ability and 113 the radioactive contaminate ability. | CBA-10; RC; debug build |
 | KM-T6 | Index 11 is `SELECT_LIKE`, default Ctrl+Q, and it is a live retail command (GQ-9031-B): in tactical play, if the unit under the cursor is the player's own, it selects every unit of that type on screen. SH-01's project default Select own units is also Ctrl+Q, so our default already shadows a retail chord. Rule (PW decision 2026-12-01): a retail row with no consumer in our game reserves nothing (KM-B3). This build has no `SELECT_LIKE` consumer, so the row does not reserve Ctrl+Q and SH-01's default Ctrl+Q stays valid; derived reservations skip rows without a consumer. The PR that gives `SELECT_LIKE` a consumer resolves the clash in that PR: the project binding keeps Ctrl+Q (as KM-I6 does on import), and the `SELECT_LIKE` row shows unbound with the reason, computed from the live SH-01 binding (for example "Ctrl+Q kept by Select own units"). | registry observation; RC; SH-01; PW decision |
 
 Table (also in [keyboard-map-table.json](keyboard-map-table.json), which adds the virtual-key code and
 modifier per entry and the EaW entries). "Our command" names the project consumer that reads the key
-today: G-1 groups, OR-01 orders, select all, tactical overview, interface toggle, ST-K3 camera, or the AB-10 ability. Evidence
-tags: registry (KM-T1), rc (KM-T2), ab10 (AB-10), st-k (ST-K1/ST-K3), g-1 (G-1), dbg (debug-build
+today: G-1 groups, OR-01 orders, select all, tactical overview, interface toggle, ST-K3 camera, or the CBA-10 ability. Evidence
+tags: registry (KM-T1), rc (KM-T2), ab10 (CBA-10), st-k (ST-K1/ST-K3), g-1 (G-1), dbg (debug-build
 confirm, GQ-9031-A..C; see below the table).
 
-| Index | Default | Row (`IDC_EDIT_` +) | Page | Our command / AB-10 | Evidence |
+| Index | Default | Row (`IDC_EDIT_` +) | Page | Our command / CBA-10 | Evidence |
 |---|---|---|---|---|---|
 | 0 | 1 | GROUP_1_SELECT | 1 | G-1 | registry, rc, g-1 |
 | 1 | 2 | GROUP_2_SELECT | 1 | G-1 | registry, rc, g-1 |
@@ -58,8 +58,8 @@ confirm, GQ-9031-A..C; see below the table).
 | 9 | 0 | GROUP_0_SELECT | 1 | G-1 | registry, rc, g-1 |
 | 10 | Ctrl+A | SELECT_ALL | 1 | select all | registry, rc, st-k |
 | 11 | Ctrl+Q | SELECT_LIKE | 1 | none yet | registry, rc, dbg |
-| 12 | F | NEXT_UNIT | 1 | none yet | registry, rc, dbg |
-| 13 | D | PREV_UNIT | 1 | none yet | registry, rc, st-k |
+| 12 | F | NEXT_UNIT | 1 | WGUI-146 next planet | registry, rc, dbg |
+| 13 | D | PREV_UNIT | 1 | WGUI-146 previous planet | registry, rc, st-k |
 | 14 | G | GUARD | 1 | OR-01 | registry, rc, st-k |
 | 15 | A | ATTACK | 1 | OR-01 | registry, rc, st-k |
 | 16 | S | STOP | 1 | OR-01 | registry, rc, st-k |
@@ -70,49 +70,49 @@ confirm, GQ-9031-A..C; see below the table).
 | 21 | B | PLACE_BEACON | 1 | HCB-12a | registry, rc, dbg |
 | 22 | Ctrl+W | SUPER_WEAPON | 1 | none yet | registry, rc, dbg |
 | 23 | T | ATTACK_MOVE | 1 | OR-01 | registry, rc, st-k |
-| 24 | Ctrl+D | DEPLOY | 2 | AB-10 DEPLOY | registry, rc, ab10 |
-| 25 | Ctrl+Z | SPREAD_OUT | 2 | AB-10 SPREAD_OUT | registry, rc, ab10 |
-| 26 | Ctrl+J | JET_PACK | 2 | AB-10 JET_PACK | registry, rc, ab10 |
-| 27 | K | THERMAL_DETONATOR | 2 | AB-10 STICKY_BOMB | registry, rc, ab10 |
-| 28 | Ctrl+K | THERMAL_DETONATOR_DROP | 2 | AB-10 UNTARGETED_STICKY_BOMB | registry, rc, ab10 |
-| 29 | Ctrl+G | ROCKET_ATTACK | 2 | AB-10 ROCKET_ATTACK | registry, rc, ab10 |
-| 30 | Ctrl+F | CABLE_ATTACK | 2 | AB-10 CABLE_ATTACK | registry, rc, ab10 |
-| 31 | Ctrl+O | SENSOR_PING | 2 | AB-10 FOW_REVEAL_PING | registry, rc, ab10 |
-| 32 | Ctrl+B | BOOST_WEAPON_POWER | 2 | AB-10 POWER_TO_WEAPONS | registry, rc, ab10 |
-| 33 | Ctrl+X | SELF_DESTRUCT | 2 | AB-10 SELF_DESTRUCT | registry, rc, ab10 |
-| 34 | Ctrl+H | DEPLOY_STORMTROOPERS | 2 | AB-10 DEPLOY_TROOPERS | registry, rc, ab10 |
-| 35 | Ctrl+M | MAXIMUM_FIREPOWER | 2 | AB-10 MAXIMUM_FIREPOWER | registry, rc, ab10 |
-| 36 | Ctrl+N | SPRINT | 2 | AB-10 SPRINT | registry, rc, ab10 |
-| 37 | Ctrl+C | SYSTEM_CONTROL | 2 | AB-10 LURE | registry, rc, ab10, dbg |
-| 38 | Ctrl+E | REMOTE_EXPLOSIVE | 2 | AB-10 PLACE_REMOTE_BOMB | registry, rc, ab10 |
-| 39 | Ctrl+R | DETONATE_REMOTE | 2 | AB-10 DETONATE_REMOTE_BOMB | registry, rc, ab10 |
+| 24 | Ctrl+D | DEPLOY | 2 | CBA-10 DEPLOY | registry, rc, ab10 |
+| 25 | Ctrl+Z | SPREAD_OUT | 2 | CBA-10 SPREAD_OUT | registry, rc, ab10 |
+| 26 | Ctrl+J | JET_PACK | 2 | CBA-10 JET_PACK | registry, rc, ab10 |
+| 27 | K | THERMAL_DETONATOR | 2 | CBA-10 STICKY_BOMB | registry, rc, ab10 |
+| 28 | Ctrl+K | THERMAL_DETONATOR_DROP | 2 | CBA-10 UNTARGETED_STICKY_BOMB | registry, rc, ab10 |
+| 29 | Ctrl+G | ROCKET_ATTACK | 2 | CBA-10 ROCKET_ATTACK | registry, rc, ab10 |
+| 30 | Ctrl+F | CABLE_ATTACK | 2 | CBA-10 CABLE_ATTACK | registry, rc, ab10 |
+| 31 | Ctrl+O | SENSOR_PING | 2 | CBA-10 FOW_REVEAL_PING | registry, rc, ab10 |
+| 32 | Ctrl+B | BOOST_WEAPON_POWER | 2 | CBA-10 POWER_TO_WEAPONS | registry, rc, ab10 |
+| 33 | Ctrl+X | SELF_DESTRUCT | 2 | CBA-10 SELF_DESTRUCT | registry, rc, ab10 |
+| 34 | Ctrl+H | DEPLOY_STORMTROOPERS | 2 | CBA-10 DEPLOY_TROOPERS | registry, rc, ab10 |
+| 35 | Ctrl+M | MAXIMUM_FIREPOWER | 2 | CBA-10 MAXIMUM_FIREPOWER | registry, rc, ab10 |
+| 36 | Ctrl+N | SPRINT | 2 | CBA-10 SPRINT | registry, rc, ab10 |
+| 37 | Ctrl+C | SYSTEM_CONTROL | 2 | CBA-10 LURE | registry, rc, ab10, dbg |
+| 38 | Ctrl+E | REMOTE_EXPLOSIVE | 2 | CBA-10 PLACE_REMOTE_BOMB | registry, rc, ab10 |
+| 39 | Ctrl+R | DETONATE_REMOTE | 2 | CBA-10 DETONATE_REMOTE_BOMB | registry, rc, ab10 |
 | 40 | Ctrl+U | MAGNEPULSE_SHOT | 2 | none yet | registry, rc, dbg |
-| 41 | Ctrl+L | LASER_DEFENSE | 2 | AB-10 LASER_DEFENSE | registry, rc, ab10 |
-| 42 | Ctrl+S | STIM_PACK | 2 | AB-10 STIM_PACK | registry, rc, ab10 |
-| 43 | Ctrl+I | SWAP_WEAPONS | 2 | AB-10 SWAP_WEAPONS | registry, rc, ab10 |
-| 44 | Ctrl+T | MINOR_LIFE_DRAIN | 2 | AB-10 DRAIN_LIFE | registry, rc, ab10 |
-| 45 | Ctrl+P | PROXIMITY_MINES | 2 | AB-10 PROXIMITY_MINES | registry, rc, ab10 |
-| 46 | Shift+O | DEFEND | 3 | AB-10 DEFEND | registry, rc, ab10 |
-| 47 | Shift+T | TRACTOR_BEAM | 3 | AB-10 TRACTOR_BEAM | registry, rc, ab10 |
-| 48 | Shift+G | GRAVITY_WELL | 3 | AB-10 INTERDICT | registry, rc, ab10 |
-| 49 | Shift+B | BARRAGE_AREA | 3 | AB-10 BARRAGE | registry, rc, ab10 |
-| 50 | Shift+H | HUNT_ENEMIES | 3 | AB-10 HUNT | registry, rc, ab10 |
-| 51 | Shift+E | BOOST_ENGINE_POWER | 3 | AB-10 TURBO | registry, rc, ab10 |
-| 52 | Shift+L | LURE_FIGHTERS | 3 | AB-10 LURE | registry, rc, ab10 |
-| 53 | Shift+M | MISSILE_JAMMING_FIELD | 3 | AB-10 MISSILE_SHIELD | registry, rc, ab10 |
-| 54 | Shift+W | LOCK_WINGS | 3 | AB-10 SPOILER_LOCK | registry, rc, ab10 |
-| 55 | Shift+I | ION_CANON_SHOT | 3 | AB-10 ION_CANNON_SHOT | registry, rc, ab10 |
+| 41 | Ctrl+L | LASER_DEFENSE | 2 | CBA-10 LASER_DEFENSE | registry, rc, ab10 |
+| 42 | Ctrl+S | STIM_PACK | 2 | CBA-10 STIM_PACK | registry, rc, ab10 |
+| 43 | Ctrl+I | SWAP_WEAPONS | 2 | CBA-10 SWAP_WEAPONS | registry, rc, ab10 |
+| 44 | Ctrl+T | MINOR_LIFE_DRAIN | 2 | CBA-10 DRAIN_LIFE | registry, rc, ab10 |
+| 45 | Ctrl+P | PROXIMITY_MINES | 2 | CBA-10 PROXIMITY_MINES | registry, rc, ab10 |
+| 46 | Shift+O | DEFEND | 3 | CBA-10 DEFEND | registry, rc, ab10 |
+| 47 | Shift+T | TRACTOR_BEAM | 3 | CBA-10 TRACTOR_BEAM | registry, rc, ab10 |
+| 48 | Shift+G | GRAVITY_WELL | 3 | CBA-10 INTERDICT | registry, rc, ab10 |
+| 49 | Shift+B | BARRAGE_AREA | 3 | CBA-10 BARRAGE | registry, rc, ab10 |
+| 50 | Shift+H | HUNT_ENEMIES | 3 | CBA-10 HUNT | registry, rc, ab10 |
+| 51 | Shift+E | BOOST_ENGINE_POWER | 3 | CBA-10 TURBO | registry, rc, ab10 |
+| 52 | Shift+L | LURE_FIGHTERS | 3 | CBA-10 LURE | registry, rc, ab10 |
+| 53 | Shift+M | MISSILE_JAMMING_FIELD | 3 | CBA-10 MISSILE_SHIELD | registry, rc, ab10 |
+| 54 | Shift+W | LOCK_WINGS | 3 | CBA-10 SPOILER_LOCK | registry, rc, ab10 |
+| 55 | Shift+I | ION_CANON_SHOT | 3 | CBA-10 ION_CANNON_SHOT | registry, rc, ab10 |
 | 56 | Shift+D | DESTROY_PLANET | 3 | none yet | registry, rc, dbg |
-| 57 | Shift+J | SENSOR_JAMMING | 3 | AB-10 SENSOR_JAMMING | registry, rc, ab10 |
-| 58 | Shift+C | STEALTH | 3 | AB-10 STEALTH | registry, rc, ab10 |
-| 59 | Shift+N | LEECH_SHIELDS | 3 | AB-10 LEECH_SHIELDS | registry, rc, ab10 |
-| 60 | Shift+Z | BUZZ_DROIDS | 3 | AB-10 BUZZ_DROIDS | registry, rc, ab10 |
-| 61 | Shift+A | SUPER_LASER | 3 | AB-10 SUPER_LASER | registry, rc, ab10 |
-| 62 | Shift+K | CLUSTER_BOMB | 3 | AB-10 CLUSTER_BOMB | registry, rc, ab10 |
-| 63 | Shift+P | SPACE_LASER_DEFENSE | 3 | AB-10 LASER_DEFENSE | registry, rc, ab10 |
-| 64 | Shift+S | SPACE_SELF_DESTRUCT | 3 | AB-10 SELF_DESTRUCT | registry, rc, ab10 |
-| 65 | Shift+F | FULL_SALVO | 3 | AB-10 FULL_SALVO | registry, rc, ab10 |
-| 66 | Shift+Q | DEPLOY_SQUADRON | 3 | AB-10 DEPLOY_SQUAD | registry, rc, ab10 |
+| 57 | Shift+J | SENSOR_JAMMING | 3 | CBA-10 SENSOR_JAMMING | registry, rc, ab10 |
+| 58 | Shift+C | STEALTH | 3 | CBA-10 STEALTH | registry, rc, ab10 |
+| 59 | Shift+N | LEECH_SHIELDS | 3 | CBA-10 LEECH_SHIELDS | registry, rc, ab10 |
+| 60 | Shift+Z | BUZZ_DROIDS | 3 | CBA-10 BUZZ_DROIDS | registry, rc, ab10 |
+| 61 | Shift+A | SUPER_LASER | 3 | CBA-10 SUPER_LASER | registry, rc, ab10 |
+| 62 | Shift+K | CLUSTER_BOMB | 3 | CBA-10 CLUSTER_BOMB | registry, rc, ab10 |
+| 63 | Shift+P | SPACE_LASER_DEFENSE | 3 | CBA-10 LASER_DEFENSE | registry, rc, ab10 |
+| 64 | Shift+S | SPACE_SELF_DESTRUCT | 3 | CBA-10 SELF_DESTRUCT | registry, rc, ab10 |
+| 65 | Shift+F | FULL_SALVO | 3 | CBA-10 FULL_SALVO | registry, rc, ab10 |
+| 66 | Shift+Q | DEPLOY_SQUADRON | 3 | CBA-10 DEPLOY_SQUAD | registry, rc, ab10 |
 | 67 | NumMinus | DROID_ADVISOR | 4 | none yet | registry, rc, dbg |
 | 68 | Enter | INITIATE_CHAT | 4 | MPC-01 chat | registry, rc, dbg |
 | 69 | Up | SCROLL_UP | 4 | ST-K3 camera | registry, rc, dbg |
@@ -136,39 +136,39 @@ confirm, GQ-9031-A..C; see below the table).
 | 87 | Shift+Y | GIVE_CREDITS | 4 | none yet | registry, rc, dbg |
 | 88 | I | TOGGLE_INTERFACE | 4 | interface toggle | registry, rc, dbg |
 | 89 | P | TOGGLE_PLAYER_LIST | 4 | player list | registry, rc, dbg |
-| 90 | Alt+K | LUCKY_SHOT | 5 | AB-10 LUCKY_SHOT | registry, rc, ab10 |
-| 91 | Alt+W | CALL_WINGMEN | 5 | AB-10 REPLENISH_WINGMEN | registry, rc, ab10 |
-| 92 | Alt+H | FORCE_CRUSH | 5 | AB-10 FORCE_TELEKINESIS | registry, rc, ab10 |
-| 93 | Alt+P | FORCE_PUSH | 5 | AB-10 FORCE_WHIRLWIND | registry, rc, ab10 |
-| 94 | Alt+L | FORCE_LIGHTNING | 5 | AB-10 FORCE_LIGHTNING | registry, rc, ab10 |
-| 95 | Alt+O | FORCE_CORRUPT | 5 | AB-10 AREA_EFFECT_CONVERT | registry, rc, ab10 |
+| 90 | Alt+K | LUCKY_SHOT | 5 | CBA-10 LUCKY_SHOT | registry, rc, ab10 |
+| 91 | Alt+W | CALL_WINGMEN | 5 | CBA-10 REPLENISH_WINGMEN | registry, rc, ab10 |
+| 92 | Alt+H | FORCE_CRUSH | 5 | CBA-10 FORCE_TELEKINESIS | registry, rc, ab10 |
+| 93 | Alt+P | FORCE_PUSH | 5 | CBA-10 FORCE_WHIRLWIND | registry, rc, ab10 |
+| 94 | Alt+L | FORCE_LIGHTNING | 5 | CBA-10 FORCE_LIGHTNING | registry, rc, ab10 |
+| 95 | Alt+O | FORCE_CORRUPT | 5 | CBA-10 AREA_EFFECT_CONVERT | registry, rc, ab10 |
 | 96 | Alt+Z | FORCE_PROTECT | 5 | none yet | registry, rc, dbg |
-| 97 | Alt+V | CAPTURE_VEHICLE | 5 | AB-10 CAPTURE_VEHICLE | registry, rc, ab10 |
-| 98 | Alt+Y | EJECT_VEHICLE_THIEF | 5 | AB-10 EJECT_VEHICLE_THIEF | registry, rc, ab10 |
-| 99 | Alt+X | PROTON_BEAM | 5 | AB-10 ENERGY_WEAPON | registry, rc, ab10 |
-| 100 | Alt+M | SEISMIC_CHARGE | 5 | AB-10 HARMONIC_BOMB | registry, rc, ab10 |
-| 101 | Alt+[ | WEAKEN | 5 | AB-10 WEAKEN_ENEMY | registry, rc, ab10 |
-| 102 | Alt+] | INVULNERABILITY | 5 | AB-10 INVULNERABILITY | registry, rc, ab10 |
-| 103 | Alt+/ | AOE_STUN | 5 | AB-10 AREA_EFFECT_STUN | registry, rc, ab10 |
-| 104 | Alt+, | COMMAND_TURRET | 5 | AB-10 TARGETED_HACK | registry, rc, ab10 |
-| 105 | Alt+. | REPAIR_VEHICLE | 5 | AB-10 TARGETED_REPAIR | registry, rc, ab10 |
-| 106 | Alt+J | FLAME_THROWER | 5 | AB-10 FLAME_THROWER | registry, rc, ab10 |
-| 107 | Alt+; | REDIRECT_FIREPOWER | 5 | AB-10 CONCENTRATE_FIRE | registry, rc, ab10 |
-| 108 | Alt+T | LIGHTSABER_THROW | 5 | AB-10 SABER_THROW | registry, rc, ab10 |
-| 109 | Alt+C | HERO_CLOAK | 5 | AB-10 FORCE_CLOAK | registry, rc, ab10 |
-| 110 | Alt+U | FORCE_CONFUSE | 5 | AB-10 FORCE_CONFUSE | registry, rc, ab10 |
-| 111 | Alt+S | FORCE_SIGHT | 5 | AB-10 FORCE_SIGHT | registry, rc, ab10 |
-| 112 | Alt+E | BERSERKER | 5 | AB-10 BERSERKER | registry, rc, ab10 |
+| 97 | Alt+V | CAPTURE_VEHICLE | 5 | CBA-10 CAPTURE_VEHICLE | registry, rc, ab10 |
+| 98 | Alt+Y | EJECT_VEHICLE_THIEF | 5 | CBA-10 EJECT_VEHICLE_THIEF | registry, rc, ab10 |
+| 99 | Alt+X | PROTON_BEAM | 5 | CBA-10 ENERGY_WEAPON | registry, rc, ab10 |
+| 100 | Alt+M | SEISMIC_CHARGE | 5 | CBA-10 HARMONIC_BOMB | registry, rc, ab10 |
+| 101 | Alt+[ | WEAKEN | 5 | CBA-10 WEAKEN_ENEMY | registry, rc, ab10 |
+| 102 | Alt+] | INVULNERABILITY | 5 | CBA-10 INVULNERABILITY | registry, rc, ab10 |
+| 103 | Alt+/ | AOE_STUN | 5 | CBA-10 AREA_EFFECT_STUN | registry, rc, ab10 |
+| 104 | Alt+, | COMMAND_TURRET | 5 | CBA-10 TARGETED_HACK | registry, rc, ab10 |
+| 105 | Alt+. | REPAIR_VEHICLE | 5 | CBA-10 TARGETED_REPAIR | registry, rc, ab10 |
+| 106 | Alt+J | FLAME_THROWER | 5 | CBA-10 FLAME_THROWER | registry, rc, ab10 |
+| 107 | Alt+; | REDIRECT_FIREPOWER | 5 | CBA-10 CONCENTRATE_FIRE | registry, rc, ab10 |
+| 108 | Alt+T | LIGHTSABER_THROW | 5 | CBA-10 SABER_THROW | registry, rc, ab10 |
+| 109 | Alt+C | HERO_CLOAK | 5 | CBA-10 FORCE_CLOAK | registry, rc, ab10 |
+| 110 | Alt+U | FORCE_CONFUSE | 5 | CBA-10 FORCE_CONFUSE | registry, rc, ab10 |
+| 111 | Alt+S | FORCE_SIGHT | 5 | CBA-10 FORCE_SIGHT | registry, rc, ab10 |
+| 112 | Alt+E | BERSERKER | 5 | CBA-10 BERSERKER | registry, rc, ab10 |
 | 113 | Alt+- | CONTAMINATE | 5 | none yet | registry, rc, dbg |
-| 114 | Alt+I | INFECTION | 5 | AB-10 INFECTION | registry, rc, ab10 |
-| 115 | Alt+D | DRAIN_LIFE | 5 | AB-10 DRAIN_LIFE | registry, rc, ab10 |
-| 116 | Alt+R | SUMMON_RANCOR | 5 | AB-10 SUMMON | registry, rc, ab10 |
-| 117 | Alt+G | BLAST | 5 | AB-10 BLAST | registry, rc, ab10 |
-| 118 | Alt+F | SHIELD_FLARE | 5 | AB-10 SHIELD_FLARE | registry, rc, ab10 |
-| 119 | Alt+N | SONIC_STUN | 5 | AB-10 STUN | registry, rc, ab10 |
-| 120 | Alt+B | BRIBE | 5 | AB-10 TACTICAL_BRIBE | registry, rc, ab10 |
-| 121 | Alt+A | ASSAULT | 5 | AB-10 FULL_SALVO | registry, rc, ab10 |
-| 122 | Alt+Q | SENSOR_JAM | 5 | AB-10 SENSOR_JAMMING | registry, rc, ab10 |
+| 114 | Alt+I | INFECTION | 5 | CBA-10 INFECTION | registry, rc, ab10 |
+| 115 | Alt+D | DRAIN_LIFE | 5 | CBA-10 DRAIN_LIFE | registry, rc, ab10 |
+| 116 | Alt+R | SUMMON_RANCOR | 5 | CBA-10 SUMMON | registry, rc, ab10 |
+| 117 | Alt+G | BLAST | 5 | CBA-10 BLAST | registry, rc, ab10 |
+| 118 | Alt+F | SHIELD_FLARE | 5 | CBA-10 SHIELD_FLARE | registry, rc, ab10 |
+| 119 | Alt+N | SONIC_STUN | 5 | CBA-10 STUN | registry, rc, ab10 |
+| 120 | Alt+B | BRIBE | 5 | CBA-10 TACTICAL_BRIBE | registry, rc, ab10 |
+| 121 | Alt+A | ASSAULT | 5 | CBA-10 FULL_SALVO | registry, rc, ab10 |
+| 122 | Alt+Q | SENSOR_JAM | 5 | CBA-10 SENSOR_JAMMING | registry, rc, ab10 |
 
 Indices 123..152 (KM-T4): 123..132 Ctrl+1..9, Ctrl+0; 133..142 Shift+1..9, Shift+0; 143..152 Alt+1..9,
 Alt+0. All read by G-1; evidence registry, g-1, dbg (GQ-9031-A, GQ-9031-B).
@@ -200,7 +200,7 @@ page's Accept writes.
 | KM-B2 | Store: `eawr-settings.cfg` `key.<COMMAND>=<chord>` lines (ST-K1), overrides only. A command without a line uses the table default, or the project default where the project changed it (ST-K3 WASD moves, SH-01). Stored chords are physical keys; labels follow the active layout. An unbound override (KM-I4 import of an absent keycode, a player clearing a row) is stored as `key.<COMMAND>=none`; the reader treats `none` as unbound and does not fall back to the default (a missing line means the default). | ST-K1; ST-K3; PW decision 2026-12-01 |
 | KM-B3 | A row whose command has no consumer in this build stays disabled, with the reason as its tooltip. It can still hold an override (imported or kept), so a later consumer honours it without a new import; the row then shows that key, and "Not available" while it holds none. Until it has a consumer the row reserves no chord: another binding may use its chord (KM-T6). | project; PW decision |
 | KM-B4 | Project keys are not retail commands: SH-01 (Select own units, Select own units on screen), the galactic build tray key, the console key and the ST-K3 camera preset. They keep their own pages, defaults and reset (`IDC_SELECTION_KEYS_DEFAULTS` and the preset combo). | SH-01; ST-K3 |
-| KM-B5 | **Keys that were fixed before (legacy EAWR-9031):** REINFORCE presses the reinforcements button. CAMERA_HOME goes to the home planet in the galaxy (WGUI-138) and resets the view in a battle. BATTLE_CAM and CINEMATIC_PREVIEW start the battle camera and the unit preview; BATTLE_CAM also starts the galactic tour, unless it is Space while Space pauses the galaxy. QUICK_SAVE and QUICK_LOAD act in the campaign. MISSION_HOLOCRON shows or hides a battle's objective list and opens the galaxy's mission summary; its default Tab is also the galactic build tray's, so those two may share a chord and the tray answers in the galaxy (KM-I6). The galaxy's view reset, which the original lacks, is Ctrl+Home. CAMERA_RESET and CAMERA_CENTER have no galactic function in the original and no battle consumer yet. | WGUI-138; GCT-02; PU-70; WGP-212; KM-I6 |
+| KM-B5 | **Keys that were fixed before (legacy EAWR-9031):** REINFORCE presses the reinforcements button. CAMERA_HOME goes to the home planet in the galaxy (WGUI-138) and resets the view in a battle. BATTLE_CAM and CINEMATIC_PREVIEW start the battle camera and the unit preview; BATTLE_CAM also starts the galactic tour, unless it is Space while Space pauses the galaxy. QUICK_SAVE and QUICK_LOAD act in the campaign. PLACE_BEACON also arms the galaxy ping (legacy EAWR-9382) (project choice, `docs/behaviour/galactic-paths.md`). MISSION_HOLOCRON shows or hides a battle's objective list and opens the galaxy's mission summary; its default Tab is also the galactic build tray's, so those two may share a chord and the tray answers in the galaxy (KM-I6). The galaxy's view reset, which the original lacks, is Ctrl+Home. CAMERA_RESET and CAMERA_CENTER have no galactic function in the original and no battle consumer yet. | WGUI-138; GCT-02; PU-70; WGP-212; KM-I6 |
 | KM-B6 | **Camera scroll rows (legacy EAWR-9031):** SCROLL_UP, SCROLL_DOWN, SCROLL_LEFT and SCROLL_RIGHT are ordinary rows that the space, land and galactic cameras read while the key is held. The Camera keys choice (ST-K3) fills them: a row the player has not set shows and scrolls on its arrow, or under WASD on its letter (the arrow keeps scrolling too). A row the player set scrolls on that chord only, and the arrow and letter it left scroll nothing and are free for another command; an unbound row scrolls on nothing. Changing the Camera keys choice drops the four rows' own keys, so the choice fills them again; Restore does the same without touching the choice (KM-M2). A chord shared with another command warns on both rows and the lower index answers (KM-S5). The WASD choice's letters are refused to other commands while their scroll row follows the choice. The choice's command moves (ST-K3) stay with the choice, not with the rows. | project; ST-K3; KM-S5; KM-I6 |
 
 ## 4. Accept, Back and Restore

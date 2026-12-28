@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,6 +18,9 @@ constexpr bool xml_space(const unsigned char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+
+// A resolve cache key is the category, or this for a lookup by name alone, then the lower-case object id.
+inline constexpr std::string_view untyped_cache_prefix = "untyped:";
 
 struct Catalog::Impl {
     Profile profile{Profile::eaw};
@@ -32,6 +36,7 @@ struct Catalog::Impl {
     std::vector<MemberRosterNote> member_roster_notes;
     mutable std::mutex cache_mutex;
     mutable std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> resolve_cache;
+    mutable std::uint64_t cache_trims{0}; // drops of resolve_cache, under cache_mutex
 };
 
 // with_overrides: the definitions it replaced, by index into the shared load's definitions, and
@@ -44,6 +49,7 @@ struct Catalog::Overlay {
     std::vector<MemberRosterNote> member_roster_notes;
     mutable std::mutex cache_mutex;
     mutable std::unordered_map<std::string, std::shared_ptr<const EffectiveObject>> resolve_cache;
+    mutable std::uint64_t cache_trims{0}; // drops of resolve_cache, under cache_mutex
 };
 
 extern std::atomic<std::uint64_t> next_generation;
@@ -75,6 +81,8 @@ std::string included_path(std::string_view registry_path, std::string value);
 // DocumentOverrides of this thread for the document at `canonical_path`, applied to its root.
 void apply_document_overrides(XmlNode& root, std::string_view canonical_path);
 std::string record_identity(const vfs::AssetRecord& record);
+// ML-27: derive gameplay lists from the current children and parent.
+void rebuild_behavior_lists(Definition& definition);
 void add_definition(Catalog::Impl& catalog, pugi::xml_node source, std::span<const std::byte> bytes,
     const vfs::AssetRecord& record, Profile profile, Category category, std::string schema_type,
     std::size_t registry_order, std::size_t definition_order,

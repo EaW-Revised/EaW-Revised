@@ -163,6 +163,7 @@ void write_catalog(const std::filesystem::path& root) {
   <Variant_Of_Existing_Type>EAWR_SCENE_PROP</Variant_Of_Existing_Type>
 </GroundBuildable>
 <GroundBuildable Name="EAWR_SCENE_LAND_BASE">
+  <Is_Decoration>Yes</Is_Decoration>
   <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
   <LandBehavior>REVEAL, CAPTURE_POINT</LandBehavior>
 </GroundBuildable>
@@ -182,6 +183,37 @@ void write_catalog(const std::filesystem::path& root) {
   <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
   <LandBehavior></LandBehavior>
 </GroundBuildable>
+<Marker Name="EAWR_SCENE_MARKER">
+  <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
+  <Is_Marker>Yes</Is_Marker>
+  <Behavior>MARKER, HINT</Behavior>
+</Marker>
+<Marker Name="EAWR_SCENE_MARKER_BLANK">
+  <Variant_Of_Existing_Type>EAWR_SCENE_MARKER</Variant_Of_Existing_Type>
+  <Scale_Factor>2</Scale_Factor>
+  <Behavior> </Behavior>
+</Marker>
+<Marker Name="EAWR_SCENE_MARKER_TBD">
+  <Variant_Of_Existing_Type>EAWR_SCENE_MARKER_BLANK</Variant_Of_Existing_Type>
+  <Behavior>TBD</Behavior>
+</Marker>
+<Marker Name="EAWR_SCENE_MARKER_REPLACED">
+  <Variant_Of_Existing_Type>EAWR_SCENE_MARKER_TBD</Variant_Of_Existing_Type>
+  <Behavior>REVEAL</Behavior>
+</Marker>
+<Marker Name="EAWR_SCENE_MARKER_BAD_SCALE">
+  <Variant_Of_Existing_Type>EAWR_SCENE_MARKER</Variant_Of_Existing_Type>
+  <Scale_Factor>-1</Scale_Factor>
+</Marker>
+<GroundBuildable Name="EAWR_SCENE_LAND_MARKER">
+  <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
+  <LandBehavior>marker</LandBehavior>
+</GroundBuildable>
+<Marker Name="EAWR_SCENE_POINT">
+  <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
+  <Is_Marker>Yes</Is_Marker>
+  <Behavior>REVEAL, REINFORCEMENT_POINT</Behavior>
+</Marker>
 <GroundBuildable Name="EAWR_SCENE_PLAIN">
   <Model_Name>eawr_scene_plain.alo</Model_Name>
 </GroundBuildable>
@@ -286,6 +318,7 @@ using namespace eawr::tests::scene_tests;
 int main() {
     conversion_contracts();
     scene_contracts();
+    no_colorization_contracts();
     selector_contracts();
     static_mesh_state_contracts();
     uncaptured_capture_point_contracts();

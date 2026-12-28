@@ -45,14 +45,33 @@ The pinned GNS listen API requires a nonzero port. The smoke harness probes an
 ephemeral OS UDP port, releases the probe and retries GNS bind at most eight
 times if another process wins the port. No fixed testing port is reserved.
 This path is intended for native builds: cross-compiled `protoc` is not supported.
-ARM64 is a future qualification target, with no enabled-build claim here.
+macOS arm64 builds and passes the GNS tests (Apple clang and Homebrew LLVM); other
+ARM64 systems are a future qualification target, with no enabled-build claim here.
 
 On Windows FETCH selects **BCrypt** for AES/SHA and GNS's bundled reference
 curve/signature implementation, avoiding a separate OpenSSL installation. It
 matches the parent's static/dynamic CRT choice, including the viewer's static
 CRT. On Linux it selects **OpenSSL 1.1.1 or later**, including curve operations.
+On macOS it selects **Mbed TLS**, the static Mbed TLS 3.6.7 the relay TLS also uses
+(`cmake/EawrMbedTls.cmake`), through a carried backend (below).
 **libsodium** is an upstream alternative, but its AES hardware restrictions make
-it unsuitable as the default portable backend. These choices follow the pinned
+it unsuitable as the default portable backend.
+
+### Crypto backends
+
+Upstream GNS offers OpenSSL, libsodium and BCrypt. None ships in the Mac app:
+BCrypt is Windows-only, macOS has no OpenSSL headers and the Mac packager allows
+only libraries under `/usr/lib` and `/System/Library`, and upstream refuses
+libsodium's AES-GCM on anything but x86. `cmake/EawrGnsMbedTlsCrypto.cmake`
+therefore adds a fourth backend, `USE_CRYPTO=MbedTLS`, to the fetched source
+(selected on macOS only): `cmake/gns/crypto_mbedtls.cpp` implements AES-GCM,
+SHA-256, MD5, HMAC-SHA256 and HMAC-SHA1 with Mbed TLS's legacy primitives and
+takes random bytes from `arc4random_buf`; Curve25519 and Ed25519 stay on the
+bundled donna code, as with BCrypt, with Ed25519's SHA-512 from Mbed TLS
+(`cmake/gns/ed25519-hash-mbedtls.h`). The wire format is the same on every
+backend, so a Mac peer talks to Windows (BCrypt) and Linux (OpenSSL) peers.
+Like the TURN patch, its anchors must match once, so a pin bump that changes
+them fails the configure; drop it when upstream ships a backend usable on macOS. These choices follow the pinned
 [build source](https://github.com/ValveSoftware/GameNetworkingSockets/tree/v1.6.1)
 and [upstream build guide](https://github.com/ValveSoftware/GameNetworkingSockets/blob/v1.6.1/BUILDING.md).
 
@@ -84,11 +103,12 @@ copyright/licence notices. The pinned tree contains these components:
 | --- | --- | --- |
 | GNS, including Valve modifications to bundled wrappers | BSD-3-Clause; GNS `LICENSE` and individual file headers | All enabled builds |
 | Protobuf 3.21.12 | BSD-3-Clause; protobuf `LICENSE` at tag `v21.12` | Static runtime and matching protoc |
-| curve25519-donna | Public domain or MIT for original code; `src/external/curve25519-donna/README.md` and file headers; Valve-modified files retain separate notices | Windows BCrypt curve backend |
-| ed25519-donna original code | Public domain by Andrew M.; `src/external/ed25519-donna/ed25519.c` and `ed25519-donna.h` headers | Windows BCrypt signature backend |
-| ed25519 Valve wrappers | Valve copyright in `ed25519_VALVE.c` and `ed25519_VALVE_sse2.c`; distributed under GNS BSD-3-Clause `LICENSE` | Windows BCrypt signature backend |
+| curve25519-donna | Public domain or MIT for original code; `src/external/curve25519-donna/README.md` and file headers; Valve-modified files retain separate notices | Windows BCrypt and macOS Mbed TLS curve backend |
+| ed25519-donna original code | Public domain by Andrew M.; `src/external/ed25519-donna/ed25519.c` and `ed25519-donna.h` headers | Windows BCrypt and macOS Mbed TLS signature backend |
+| ed25519 Valve wrappers | Valve copyright in `ed25519_VALVE.c` and `ed25519_VALVE_sse2.c`; distributed under GNS BSD-3-Clause `LICENSE` | Windows BCrypt and macOS Mbed TLS signature backend |
 | sha1-wpa | BSD-3-Clause; `src/external/sha1-wpa/README` and source headers | Fetched source; compiled only with the alternative libsodium backend |
 | OpenSSL | Installed version's licence: 3.x Apache-2.0, 1.1.1 OpenSSL/SSLeay notices | Linux package dependency |
+| Mbed TLS 3.6.7 | Apache-2.0 (dual Apache-2.0 OR GPL-2.0-or-later; EAWR uses it under Apache-2.0); Mbed TLS `LICENSE` | macOS crypto backend, linked statically; also the relay TLS on Windows and macOS |
 
 Both `src/external/curve25519-donna/readme_VALVE.txt` and
 `src/external/ed25519-donna/readme_VALVE.txt` distinguish Valve-modified files
@@ -205,7 +225,11 @@ divides each count by received plus missing packets; weird sequences include
 uncorrected reordering, duplicate packets and sequence lurches, while corrected
 reordering is counted separately. A clean voice call cannot distinguish these
 causes in this stream. The `gns-stats` diagnostic reports native bytes/packets per
-second, send-rate estimate and pending/unacknowledged reliable bytes. The
+second, send-rate estimate and pending/unacknowledged reliable bytes. The pinned
+native ICE transport counts only received packets, so the outbound rates read 0 in
+every online match (legacy EAWR-7474); the carried patch `cmake/EawrGnsIceSentStats.cmake`
+counts each packet it hands to the socket. The rate covers payloads, without the TURN
+header a relayed packet adds, and `net_gns_turn_permission` requires it to be above 0. The
 address-free `gns-quality` lines retain upstream's separate dropped, reordered,
 corrected, duplicate and lurch counters. The public SDK does not expose a direct
 retransmit counter in its real-time status; unacknowledged/pending bytes alone
@@ -394,8 +418,12 @@ rotates the server nonce every 2 s so every request is answered with 438 first, 
 **Per-address permissions.** Some TURN servers reject an entire CreatePermission request if any peer address is denied.
 The pinned classifier treats CGNAT and some reserved ranges as public; LAN TURN configurations also permit private
 candidates. Sending up to ten addresses in one request let one 403 stop refreshes for the selected public peer too.
-Each allocation now sends exactly one peer IP per request, with an independent refresh/retry deadline. A refusal or
-timeout retries that IP after 30 s and never advances another IP's success state; nonce challenges retry immediately.
+Each allocation now sends exactly one peer IP per request, with an independent refresh/retry deadline. A refusal
+retries that IP after 30 s, a timeout after 2 s, and neither advances another IP's success state; nonce challenges
+retry immediately. A timeout has already spent the whole STUN retransmit chain (about 5.3 s), and the ICE checks that
+need a first permission do not outlast another 30 s: `net_gns_turn_timeout` answers no CreatePermission for 6.5 s and
+requires the pair to open and exchange frames. The IP that has waited longest is asked first, so one that keeps timing
+out cannot hold the interface's single request slot.
 The former ten-address sweep limit no longer omits later candidates. A warning names any failure, marks a failure for
 the selected local relay as `ACTIVE RELAY`, and retains the error-code reply diagnostic. LAN relay support remains.
 `net_gns_turn_denied` adds a CGNAT candidate to the real GNS ICE exchange, rejects any request containing it atomically
@@ -426,6 +454,18 @@ This names the link instead of the lockstep wait, well before the 30 s completen
 server that stops forwarding for good.
 
 **Diagnostics in the log (legacy EAWR-4021).** The first silence of a relayed pair used to be unexplained, because GNS spew never reached godot.log. `GnsTransport::set_log_sink` (the viewer sets it with the LAN diagnostic logger) receives, as `EAWR net event=gns utc=HH:MM:SS.mmm seat=N [peer=M] ...` lines: every GNS warning or worse; the ICE/TURN messages, which the second carried patch (`eawr_gns_patch_turn_diagnostics`, one line per Refresh or CreatePermission reply, accepted or with its error code, and one for a CreatePermission that times out; plus the existing nonce repeat and refresh-timeout lines); and the reason every link stops, 1507 included, with this seat and the peer. A TURN line has the seat but no peer (the ICE session does not know the pair). Addresses become `<addr>` and control characters `?`; an identical GNS warning (one per failed send during an outage) passes once per ten seconds with the count held back. Every line has a `utc=` stamp. The sink belongs to the match that installed it and is cleared when that match is cancelled or destroyed. Healthy matches log a few lines per TURN refresh and nothing per packet; at most 256 lines wait for the next poll. Lines are queued from any thread and delivered by `poll` on the I/O owner, so the sink needs no locking. `net_gns_turn_permission`, `_nonce` and `_silent` assert it.
+
+**Relay allocation lines (EAWR-NET-1762, 2026-11-17).** A relay-only link that ended in 1762 could not say whether its
+TURN allocation failed, because upstream logs the Allocate outcome only at verbose level. The pinned client allocates once
+per local interface on the first listed TURN server. It moves to the next server only when one does not answer (five sends
+over about 5.3 s). An error reply ends relay discovery on that interface. A third, log-only carried patch
+(`eawr_gns_patch_turn_allocate_diagnostics`, patch id `tpr7`) adds one line per outcome:
+`ICE: TURN server <addr> (n of m) allocated a relay`, `... refused the allocation (error N); no relay on this interface`, and
+`... did not answer the allocation`. The position `n of m` matches the `EAWR net event=turn-list` line. Every online
+link logs that line when it starts: a two-peer link, and each room pair link with its `peer=`, with the list that link's
+ICE session takes (a renewal or a repair may have replaced the room's). Example:
+`TURN servers at link start: 1=cloudflare, 2=cloudflare, 3=own (relay only)` (providers only, never an address or a
+credential). Neither line changes behaviour.
 
 **Not covered.** A 438 on the first Allocate is not retried (the nonce was issued a moment earlier). A relayed match
 longer than the allocation lifetime (600 s on coturn) is still the next thing to soak on the real route.
@@ -554,8 +594,22 @@ TURN list (coturn answers STUN on its TURN port; a Cloudflare TURN address ignor
 after the timeout). GNS asks the next STUN server only when one does not answer. Relay-only play (`turn_only`) gets no STUN.
 This is what lets two players behind ordinary NATs (endpoint-independent mapping) hole-punch a direct pair; before it, every
 online game was relayed. **Privacy:** a direct pair shows each player's public IP address to the other (lockstep is a mesh, so to
-every player). The setting `network.online_relay_only` (Options > online, "Hide my IP: always use a relay") forces the relay.
-Direct when possible stays the default.
+every player). The setting `network.online_relay_only` (Options > online, "Hide my IP: always use a relay") forces the relay
+for every pair that player is in, also when the other player allows direct links (next paragraph). Direct when possible stays
+the default.
+
+**One-sided relay-only (legacy EAWR-7532).** One player who hides their IP is enough: the pair is relayed (owner decision
+2026-12-24). The pinned client did not do this. Its relay-only candidate mask limits which candidates a peer gathers and
+advertises, but `Think_TestPeerConnectivity` still paired the local host socket with every address the other peer advertised.
+The peer learned the sender's address from that check, and the pair then connected directly, whichever of the two hosted.
+`cmake/EawrGnsRelayOnly.cmake` carries the fix: a session that may only use relay candidates checks from its relay candidate
+alone, and neither answers nor pairs a check that reaches its own socket. Its patch id is part of the build prefix, and the
+SYSTEM provider cannot carry it and warns. `net_gns_turn_relay_only_host` and `_guest` run both arrangements with real
+processes: both sides must report a relayed route, the TURN server must have carried the frames, and a witness socket that the
+other peer advertises must see packets from the TURN server only. Both failed on the unpatched client. The second gate (a check
+that arrives at the hidden socket) has no test, because a peer never learns that address. Cost: such a pair has the relay's
+latency, and it cannot connect while the relay is unreachable. The relay operator still sees the address. Not measured: two
+machines behind separate NATs.
 
 **TURN allocations (source-read, not measured).** Every connection has its own ICE session. When the
 `Relay` candidate type is enabled and TURN servers are configured, the session sends a TURN Allocate on **every local
@@ -599,4 +653,49 @@ does not include the host is unreachable; the pair hello still compares the buil
 in-battle rows of the design (a seam that closes one pair, repair, the agreed departure) need the session and repair
 slices (N4, N5) and are not covered here.
 
-The private implementation is split by concern under `src/net/`: `gns_transport.cpp` holds the public adapter and factories, `gns_transport_impl.cpp` the pair connection and process runtime, `gns_transport_mesh.cpp` the room link lifecycle and repair, `gns_transport_formation.cpp` the formation grants and room signalling, and `gns_transport_signalling.cpp` the shared signalling, validation and logging helpers. The private headers follow those consumers: `gns_transport_signalling.hpp` holds shared helper and signalling declarations, `gns_transport_impl.hpp` pair state, and `gns_transport_mesh.hpp` mesh state; `gns_room_signal.hpp` remains the room signal codec.
+The private implementation is split by concern under `src/net/`: `gns_transport.cpp` holds the public adapter and factories, `gns_transport_impl.cpp` the pair connection and process runtime, `gns_transport_mesh.cpp` the room link lifecycle and repair, `gns_transport_formation.cpp` the formation grants and room signalling, `gns_transport_handover.cpp` the seat handover, and `gns_transport_signalling.cpp` the shared signalling, validation and logging helpers. The private headers follow those consumers: `gns_transport_signalling.hpp` holds shared helper and signalling declarations, `gns_transport_impl.hpp` pair state, and `gns_transport_mesh.hpp` mesh state; `gns_room_signal.hpp` remains the room signal codec.
+
+## Seat handover (hot join C1)
+
+A new person can take a seat of a started (locked) room. This is the transport's part only: the match, the relay and the
+screens do not use it yet, so no game started today can reach it.
+
+| Call | Who | What it does |
+| --- | --- | --- |
+| `enter_room` | newcomer | joins a room that is already locked and dials the host once |
+| `hand_over_seat` | host and every other player | the seat belongs to a new identity, with a new key and epoch for that one pair |
+| `enter_match` | newcomer | arms the keys it got over the host link and connects to the players the host names |
+
+**Who may move a seat.** Only the host's message, passed on by the match through `hand_over_seat`. A relay roster that shows
+another identity on a seat moves nothing: that seat is *set aside*. It is not dialled, its signals are dropped and every other
+pair goes on. It keeps reading as held (`seat_kept`) for `repair_grace` (30 s), then as unknown. It never turns into
+`seat_released` by itself, because the match removes a released seat. The host's message may come before or after the relay's
+roster, also after those 30 s: a player who was away gets it on his return.
+
+A seat without a player follows the same rule: somebody the relay shows there is not dialled, and the seat goes on reading as
+empty. The newcomer takes nobody's place from the relay either. `enter_match` carries the host's list of who plays (one identity
+per seat; empty for an empty seat, an AI or a player who left for good), and the newcomer dials only a seat where the relay shows
+that same identity. Before that call it knows only the host. Who joins after it comes through `hand_over_seat`.
+
+**Keys and epochs.** Each pair proof uses the newer of the match's epoch and the pair's own handover epoch. A handover replaces
+one key, so nobody else's proof changes and a player who is offline at that moment is not locked out. The host's handover
+numbers rise over the whole match. The key row a caller arms later must hold the new key. A seat that was empty at Start needs a
+random filler key in that row, as `valid_reconnect_tokens` asks for one key per seat.
+
+**First link.** A newcomer has no key yet, so its first link to the host opens without a pair proof, as every host link in the
+lobby does: the relay's identity and the build check bind it. The host takes it only from the identity it named in
+`hand_over_seat`, once, and within `repair_grace` of that call. The attempt is spent when it starts, also when it fails: the host
+then hands the seat over again with a higher epoch. Any later link of that pair, and every other pair from its first dial, needs
+the key. A second attempt without a key ends with 1792 and never opens.
+
+**Limits.** Each new pair has `repair_grace` of its own, counted from the moment both ends are attached; the newcomer's wait for
+the host counts from `enter_room`, also when the relay loses the host in between. When it runs out the pair ends with
+`pair_failed` 1793. It is separate from the shared repair stretch, so a newcomer cannot use up another pair's repair.
+
+**On the wire.** No new message, field or version. The dial, hello and pair proof (`EAWR-GNS-rejoin-v1`) keep their layout; the
+only difference is that the epoch in a proof can differ from pair to pair. A build without this feature that sees another
+identity on a locked seat still ends its own match with EAWR-NET-1790. The match must therefore check that every player's build
+supports a handover before the host accepts anybody (C3).
+
+`net_gns_mesh_handover` and its sets `_faults`, `_refused`, `_empty`, `_early` and `_host_gone` run these cases with separate
+processes and real GNS connections.

@@ -26,8 +26,22 @@ enum class GalacticSound {
 [[nodiscard]] std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(
     const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player) noexcept;
 // WGP-206: the faction HUD tag of a battle's win/lose cue. A corruption mission takes its own pair instead of the plain
-// space or land cue.
-[[nodiscard]] std::string_view battle_outcome_hud_tag(bool won, bool land, bool corruption_mission) noexcept;
+// space or land cue. TSW-W6: an enemy's tactical super weapon in the battle comes before both; a space win against one
+// needs a live super weapon killer of the local player, otherwise it is the forced retreat cue.
+struct OutcomeSuperweapon {
+    bool enemy_present{}, local_killer{};
+    friend constexpr bool operator==(const OutcomeSuperweapon&, const OutcomeSuperweapon&) noexcept = default;
+};
+[[nodiscard]] std::string_view battle_outcome_hud_tag(bool won, bool land, bool corruption_mission,
+    OutcomeSuperweapon superweapon = {}) noexcept;
+// TSW-W6: what the battle-end scan finds. One row per player in player order; the scan stops at the first enemy with a
+// super weapon, so a local player listed after that enemy never counts its killer.
+struct OutcomePlayer {
+    bool local{}, enemy{};
+    bool superweapon{}; // owns an object with the tactical super weapon behaviour
+    bool killer{};      // owns a live object whose type has Is_Super_Weapon_Killer
+};
+[[nodiscard]] OutcomeSuperweapon outcome_superweapon(std::span<const OutcomePlayer> players) noexcept;
 // WGP-55/59: an admitted local strategic observation. Caller owns the previous
 // usage baseline and must store current even when the returned request is silent.
 // Current includes queued production; baseline initialization/reset/load is a named seam.
@@ -36,6 +50,10 @@ enum class GalacticSound {
     sim::math::Fixed current, sim::math::Fixed capacity) noexcept;
 [[nodiscard]] std::string galactic_sound_event(GalacticSound cue,
     std::span<const Field> faction, std::span<const Field> audio);
+// WGP-204: whose faction authors the cue of a feedback notice: the acting player of a sabotage or a super weapon hack, whoever
+// hears it, otherwise the local player.
+[[nodiscard]] std::uint32_t galactic_cue_player(
+    const std::optional<sim::galactic::GalacticFeedbackNotice>& feedback, std::uint32_t local_player) noexcept;
 [[nodiscard]] std::optional<GalacticSound> galactic_owner_sound(std::uint32_t local_player,
     std::uint32_t previous_owner, std::uint32_t new_owner, bool new_owner_playable) noexcept;
 
@@ -123,9 +141,14 @@ public:
     // tactical, summary, win/lose, scripted) is not the prompt's music and is left alone.
     [[nodiscard]] Release prompt_closed(const MusicEvent* ambient_event, bool strategic_submode);
     [[nodiscard]] std::optional<Cue> track_ended();
-    void external_mode(Mode mode) noexcept { mode_ = mode; current_ = nullptr; }
+    void external_mode(Mode mode) noexcept { mode_ = mode; current_ = nullptr; interrupted_ = {}; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
 private:
+    struct Interrupted {
+        const MusicEvent* event{};
+        Mode mode{Mode::none};
+    };
+    Interrupted interrupted_;
     Mode mode_{Mode::none};
     const MusicEvent* current_{};
     std::map<const MusicEvent*, std::size_t> next_file_;

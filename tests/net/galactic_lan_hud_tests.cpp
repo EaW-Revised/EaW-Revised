@@ -3,6 +3,7 @@
 #include "galactic_lan_roster.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
+#include "eawr/net/galactic_recovery.hpp"
 #include "eawr/presentation/ui/match_chat_window.hpp"
 #include "fake_transport.hpp"
 #include "lan_match.hpp"
@@ -173,13 +174,17 @@ void transient_clock_notices() {
     view.clock_paused = true;
     expect(model.notice(view, players, 606200).empty(), "a later hold cannot resurrect a superseded paused receipt");
     view.clock_paused = false;
-    view.clock_action.clear(); view.clock_refusals = {{{7}, 20}};
+    view.clock_action.clear(); view.clock_refusals = {{{7}, 20, lan::GalacticLanClockRequest::speed}};
     expect(model.notice(view, players, 607000).find("Piett speed change refused") != std::string::npos, "refusal names its seat");
     expect(!model.notice(view, players, 611999).empty(), "refusal remains visible under five presentation seconds");
     expect(model.notice(view, players, 612000).empty(), "refusal expires with a stopped lockstep frontier");
     expect(model.notice(view, players, 18000).empty(), "retained refusal receipt does not reappear after expiry");
     view.clock_refusals.front().completed_tick = 21;
     expect(!model.notice(view, players, 18001).empty(), "a new refusal gets a new lifetime");
+    // #7992: a debounced pause is named as a pause, not as a speed change, and beside a speed refusal of the same seat.
+    view.clock_refusals.push_back({{7}, 21, lan::GalacticLanClockRequest::pause});
+    expect(model.notice(view, players, 18001) == "Piett speed change refused: 2 per 10 session seconds\n"
+        "Piett pause refused: repeated too quickly", "each refused request has its own line");
     view.clock_change_tick = 22; view.clock_action = lan::speed_action_text(false, std::int64_t{2} << 24);
     const auto speed = model.notice(view, players, 18002);
     expect(speed == "Leia set the galactic speed to 2x", "a newer agreed action supersedes older refusal lines");
@@ -187,6 +192,31 @@ void transient_clock_notices() {
     expect(model.notice(view, players, 23002) == "Waiting for Piett", "clock expiry never expires the active waiting notice");
     view.phase = lan::GalacticLanPhase::departed; view.waiting_for.clear(); view.departed = {{7}};
     expect(model.notice(view, players, 50000).find("Piett left") != std::string::npos, "departure remains factual after transient clock messages expire");
+}
+// #7992: a refusal of the local seat releases only the request it answers.
+void refusal_releases_its_own_request() {
+    namespace hud = eawr::viewer::galactic;
+    namespace lan = eawr::presentation::godot_backend;
+    using Request = lan::GalacticLanClockRequest;
+    constexpr std::int64_t one = std::int64_t{1} << 24, two = 2 * one;
+    const eawr::sim::SeatId local{2}, other{7};
+    hud::PauseToggleGuard pause;
+    hud::SpeedToggleGuard speed;
+    hud::LanClockRefusalRelease refusals;
+    lan::GalacticLanView view;
+    expect(pause.begin(false, true, 10) && speed.begin(one, two, 10), "a pause and a speed change are in flight");
+    view.clock_refusals = {{other, 11, Request::pause}, {other, 11, Request::speed}};
+    refusals.release(view, local, pause, speed);
+    expect(pause.target() && speed.target(), "another seat's refusals release nothing here");
+    view.clock_refusals.push_back({local, 12, Request::pause});
+    refusals.release(view, local, pause, speed);
+    expect(!pause.target() && speed.target() == two, "a refused pause leaves the speed change in flight");
+    expect(pause.begin(false, true, 13), "the seat pauses again");
+    refusals.release(view, local, pause, speed);
+    expect(pause.target() == true, "a refusal already seen does not release a later press");
+    view.clock_refusals.push_back({local, 12, Request::speed}); // refused in the same tick as the pause
+    refusals.release(view, local, pause, speed);
+    expect(!speed.target() && pause.target() == true, "a refused speed change leaves the pause in flight");
 }
 void notices() {
     namespace hud = eawr::viewer::galactic;
@@ -209,19 +239,26 @@ void notices() {
     view.departed = {{7}};
     const auto departed = hud::lan_notice(view, players);
     expect(departed.find("Piett left; AI takes over Empire") != std::string::npos, "departure names faction fallback");
-    expect(departed.find("separate campaigns") != std::string::npos, "two-player split explained");
+    expect(departed.find("separate campaigns") == std::string::npos, "the host of two keeps the one campaign: no split is claimed");
+    {
+        auto alone = view; alone.departed = {{2}}; alone.departed_lost = {{2}}; alone.split = true;
+        const auto text = hud::lan_notice(alone, players);
+        expect(text.find("Leia lost connection") != std::string::npos && text.find("separate campaigns") != std::string::npos
+            && text.find("can rejoin") == std::string::npos, "a guest that continues alone reads that the campaigns are separate");
+    }
     expect(departed.find("Rejoin is disabled") == std::string::npos, "the stale rejoin-disabled text is gone");
-    expect(departed.find("can rejoin") == std::string::npos, "a two-player match offers no rejoin line");
+    expect(departed.find("can rejoin") == std::string::npos, "a departure of unknown cause promises no return");
     // #8889: a deliberate leave and a lost connection read differently, and both name who takes the seat over.
     {
         auto quit = view; quit.departed_quit = {{7}};
         const auto text = hud::lan_notice(quit, players);
         expect(text.find("Piett left the game; AI takes over Empire") != std::string::npos, "a deliberate leave says the player left the game");
-        expect(text.find("lost connection") == std::string::npos, "and does not claim a lost connection");
+        expect(text.find("lost connection") == std::string::npos && text.find("can rejoin") == std::string::npos, "and does not claim a lost connection");
         auto lost = view; lost.departed_lost = {{7}};
         const auto lost_text = hud::lan_notice(lost, players);
         expect(lost_text.find("Piett lost connection; AI takes over Empire") != std::string::npos, "a lost link says the connection was lost");
         expect(lost_text.find("left the game") == std::string::npos, "and does not claim a deliberate leave");
+        expect(lost_text.find("can rejoin") != std::string::npos, "the host of two reads that the lost guest can rejoin");
         // The host seat (peer 0, seat 2 here) is told the same way, with its own takeover text.
         auto host = view; host.departed = {{2}}; host.departed_quit = {{2}};
         expect(hud::lan_notice(host, players).find("Leia left the game; AI takes over Rebel") != std::string::npos,
@@ -263,6 +300,14 @@ void notices() {
         expect(model.notice(refused, players, 12000).empty(), "the refusal expires");
         refused.recovery_refusal = "future_code";
         expect(model.notice(refused, players, 13000) == "Recovery refused (future_code).", "an unknown code is still shown");
+        // #6174: every refusal has a sentence. Values past the last one read as malformed_catchup, so a new value is walked too.
+        for (unsigned value = 1; value < 256; ++value) {
+            const std::string code(eawr::net::galactic_recovery_reason(static_cast<eawr::net::GalacticRecoveryRefusal>(value)));
+            const auto line = hud::lan_recovery_refusal_line(code);
+            expect(line.find("(" + code + ")") == std::string::npos, ("a refusal code without a sentence: " + code).c_str());
+            expect(line.starts_with(code == "divergent_epoch" ? "No recovery possible: " : "Recovery refused: "),
+                ("a split match says that no recovery is possible, not that one was refused: " + line).c_str());
+        }
         refused.phase = lan::GalacticLanPhase::ended; refused.reason = lan::GalacticLanReason::local_left;
         expect(hud::lan_notice(refused, players) == "You left the Galactic match.", "a plain quit does not repeat a standing refusal");
         // The real quit shape (galactic_lan_match.cpp): a departure message, a standing refusal, recovery not the cause.
@@ -789,11 +834,52 @@ void rejoin_screen() {
         "after an attempt that failed for the network the entry says it is still trying");
     waiting_online.rejoin.offered = false;
     expect(!hud::lan_rejoin_screen(waiting_online, three, false).shown, "no entry without an offer, whatever the phase");
-    // Two players: no button, a clear reason in the notice.
-    auto two = view; two.rejoin.offered = false; two.rejoin.unavailable = "two_player";
-    expect(!hud::lan_rejoin_screen(two, {three.begin(), three.begin() + 2}, false).button, "two players get no button");
-    const auto two_text = hud::lan_notice(two, {three.begin(), three.begin() + 2});
-    expect(two_text.find("at least three players") != std::string::npos, "two players are told why");
+    // Two players: the guest gets Rejoin and "continue alone"; the choice stays when no return is possible and while one is tried.
+    const std::vector<hud::LanPlayer> pair{three.begin(), three.begin() + 2};
+    expect(!entry.alone, "a match of three or more has no continue alone");
+    auto two = view; two.rejoin.can_continue_alone = true;
+    const auto choice = hud::lan_rejoin_screen(two, pair, false);
+    expect(choice.shown && choice.button && choice.alone && choice.quit && choice.lost, "the guest of two chooses between Rejoin, continue alone and Quit");
+    expect(choice.detail.find("The host keeps the campaign") != std::string::npos && choice.detail.find("can not be joined again") != std::string::npos,
+        "the choice says what it costs");
+    // The notice beside the choice names a lost connection; the match has not ended for a player who can still come back.
+    two.message = "The connection to the host was lost.";
+    expect(hud::lan_notice(two, pair) == "Connection lost.", "a guest that can rejoin does not read that the match ended");
+    expect(hud::lan_notice(view, three) == "Connection lost.", "nor does the dropped player of three or more");
+    {
+        auto over = view; over.rejoin = {}; over.rejoin.unavailable = "quarantined";
+        expect(hud::lan_notice(over, three).find("Galactic match ended: connection lost.") == 0, "without a way back the match did end");
+    }
+    // Online the host of two holds the game for the guest (#11358): the same three choices while both wait.
+    {
+        auto held = lan::GalacticLanView{}; held.phase = lan::GalacticLanPhase::connecting;
+        held.rejoin.offered = held.rejoin.can_continue_alone = held.rejoin.host_waits = true;
+        held.disconnect.waited_ms = 20'000; held.disconnect.peers.push_back(lan::GalacticLanPeerWait{0, true, true, 20'000, 5'000, true, false});
+        const auto choice_now = hud::lan_rejoin_screen(held, pair, false);
+        expect(choice_now.shown && choice_now.button && choice_now.alone && choice_now.quit && choice_now.lost
+            && choice_now.detail == "The host waits up to 60 s for you. Rejoin to reconnect now, wait for the connection to return, or continue alone in a campaign of your own.",
+            "the guest of two chooses while the host waits");
+        const auto words = hud::lan_disconnect_words([](std::string_view key) { return std::string(key); });
+        hud::LanDisconnectModel model;
+        expect(!model.update(held, pair, words, 0).shown, "the guest's own screen replaces the waiting dialog");
+        held.rejoin.host_waits = false;
+        expect(hud::lan_rejoin_screen(held, pair, false).detail.find("The host keeps the campaign. Rejoin") == 0, "after the minute it no longer says that the host waits");
+        held.rejoin.holder = 1; // the host left earlier and another player holds the campaign (#11439)
+        expect(hud::lan_rejoin_screen(held, three, false).detail.find(three[1].player + " keeps the campaign. Rejoin") == 0, "then the player who keeps the campaign is named");
+        held.rejoin.holder = 0;
+        held.rejoin.offered = false;
+        const auto no_way = hud::lan_rejoin_screen(held, pair, false);
+        expect(no_way.shown && !no_way.button && no_way.alone && no_way.detail.find("Rejoin") == std::string::npos, "continue alone stays without a Rejoin");
+    }
+    two.rejoin.offered = false; two.rejoin.unavailable = "no_base";
+    const auto only_alone = hud::lan_rejoin_screen(two, pair, false);
+    expect(only_alone.shown && !only_alone.button && only_alone.alone && only_alone.detail.find("Rejoin") == std::string::npos,
+        "without a base to return from only continue alone is left");
+    two = view; two.rejoin.offered = false; two.rejoin.can_continue_alone = true; two.rejoin.stage = Stage::waiting;
+    expect(hud::lan_rejoin_screen(two, pair, false).alone, "a guest waiting for a host that is gone may stop waiting");
+    two = view; two.rejoin = {}; two.rejoin.unavailable = "two_player";
+    expect(!hud::lan_rejoin_screen(two, pair, false).shown && hud::lan_notice(two, pair).find("this two-player match is over") != std::string::npos,
+        "a two-player match that is over offers nothing and says so");
     for (const auto* code : {"divergent", "quarantined", "seat_released", "no_base"})
         expect(!hud::lan_rejoin_unavailable_line(code).empty(), "every unavailable reason has plain words");
     expect(hud::lan_rejoin_unavailable_line("seat_released").find("the room no longer holds your seat") != std::string::npos,
@@ -973,6 +1059,15 @@ void disconnect_dialog() {
     view.disconnect.keeping_open = false; view.disconnect.remaining_ms.reset();
     view.disconnect.peers = {{2, true, false, 30'000}};
     expect(model.update(view, players, words, 18'004).detail == "Tarkin is not responding (30 s ago)", "not responding");
+    // #8954: the same rule tells the save dialog that a player is missing, so it does not cover this dialog.
+    expect(hud::lan_player_missing(view), "a silent player is missing");
+    auto facts = view;
+    facts.disconnect.peers = {{2, true, false, 29'999}};
+    expect(!hud::lan_player_missing(facts), "a player who stalls is not");
+    facts.disconnect.peers = {{1, false, false, 0}, {2, true, true, 0, 0}};
+    expect(hud::lan_player_missing(facts), "a lost link counts at once");
+    facts.phase = lan::GalacticLanPhase::ended;
+    expect(!hud::lan_player_missing(facts), "an ended match waits for nobody");
     // The player who lost their own connection has their own screen.
     view.rejoin.offered = true;
     expect(!model.update(view, players, words, 18'005).shown, "no waiting dialog beside the player's own screen");
@@ -990,7 +1085,7 @@ void disconnect_dialog() {
 }
 
 int main() {
-    try { rejoin_screen(); notices(); departure_notice_expires(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); disconnect_dialog(); host_removal(); }
+    try { rejoin_screen(); notices(); refusal_releases_its_own_request(); departure_notice_expires(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); disconnect_dialog(); host_removal(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

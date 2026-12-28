@@ -4,6 +4,7 @@
 //
 // Usage: eawr_mods_service [--user-data <folder>] [--transcript <file>]
 //   --transcript  test-only: also write every exchanged line to <file> (section 9 of the protocol doc).
+//   --test-build-identity <identity>  test-only: hello reports this identity instead of the build's own.
 #include "line_framer.hpp"
 #include "service.hpp"
 #include "loadcheck.hpp"
@@ -141,6 +142,7 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
     fs::path records_helper;
     fs::path records_clock;
     fs::path startup_test_gate;
+    std::string identity(eawr::core::build_identity());
     for (std::size_t index = 0; index < args.size(); ++index) {
         if (args[index] == fs::path("--transcript") && index + 1 < args.size()) {
             transcript_path = args[++index];
@@ -154,6 +156,8 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
             records_clock = fs::absolute(args[++index]);
         } else if (args[index] == fs::path("--startup-test-gate") && index + 1 < args.size()) {
             startup_test_gate = fs::absolute(args[++index]);
+        } else if (args[index] == fs::path("--test-build-identity") && index + 1 < args.size()) {
+            identity = args[++index].string();
         } else {
             log_line("usage: eawr_mods_service [--user-data <folder>] [--transcript <file>]");
             return 2;
@@ -178,8 +182,7 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
         if (!write_out(response)) pipe_failed = true;
     };
     eawr::mods_service::Service service(
-        {version, std::string(eawr::core::build_identity()), eawr::core::game_release(eawr::core::build_identity(), version),
-         eawr::core::build_label(eawr::core::build_identity())},
+        {version, identity, eawr::core::game_release(identity, version), eawr::core::build_label(identity)},
         [](std::string_view text) { log_line(text); });
     if (!user_data.empty()) service.model.user_data = user_data;
     service.model.startup_test_gate = startup_test_gate;

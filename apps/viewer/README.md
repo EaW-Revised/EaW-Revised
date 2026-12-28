@@ -77,10 +77,22 @@ modes and the space evidence harness never bloom. With bloom on, a land capture
 also writes `<capture>.bloom_off.png`, the configured scene without bloom, and
 its comparison captures and pixel evidence are unbloomed.
 
+## Ground relief
+
+`--eawr-ground-relief on` lights the ground of a land map through its relief textures, with the sun's highlight
+(`docs/behaviour/land-ground-relief.md`). It is off by default and needs `--eawr-lighting`. The environment variable
+`EAWR_GROUND_RELIEF=on` does the same for a battle that the front end starts; `terrain.blend.relief` in the report says what
+was drawn. `--eawr-ground-relief refused` draws the ground as if the graphics card had refused the relief textures,
+`refused-normals` as if it had refused the table of normals that goes with them, and `unpacked` keeps them unpacked, to compare picture and cost with the compressed ones.
+
 ## Environment record
 
 Retail draws one of a map's TED environments per battle at random (R-SEL-03 in
-`docs/behaviour/p1-effective-environment.md`); the viewer uses record 0.
+`docs/behaviour/p1-effective-environment.md`). A land battle started from the menus does
+the same (R-SEL-13); every run by arguments uses record 0, so its pictures stay the same.
+`--eawr-environment-record battle` shows the record the land battle's seed draws
+(`--eawr-skirmish-seed`), and `--eawr-environment-change <tick>:<record>` changes the light of
+a live land battle at that tick, as a script's `Set_New_Environment` does.
 `--eawr-environment-record <N>` picks record N instead, so an eye check can match
 the environment a retail capture drew (Naboo: 0 `Sunrise_Clear`, 1 `Noon_Clear`).
 It selects the land skydome and, with `--eawr-environment map`, the lighting, the
@@ -252,6 +264,9 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
 - `--eawr-live-ai on|off` (default `on`): the FoC AI of `m2` and `skirmish`. A `replay` session never runs it;
   the recorded AI commands replay as they are. Passing it with a session kind other than `m2` or `skirmish`
   has no effect: it prints a warning and the report's `live_session.ai_flag_ignored` is `true`.
+- `--eawr-debug-height-stalks` (no value, off when absent, a viewer debug aid): a line from every unit to the battle plane
+  Z = 0, with its id, type and height, and a marked line for a unit without a drawn model
+  ([debug-height-stalks.md](../../docs/behaviour/debug-height-stalks.md)).
 - `--eawr-live-reveal on|off` (default `off`, a viewer debug aid): draws every unit and effect
   (engine and damage emitters, breakoff props) regardless of the local player's fog, so the
   report's `live_session.hidden_units` is `0`; the minimap and the HUD's unit list
@@ -273,6 +288,10 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   replays, so a save or a replay made with it is byte-identical to one made without and needs no marker. It is
   single-player only: a LAN battle, a multi-human campaign and a LAN campaign refuse it with a message on the setup
   screen instead of dropping it silently (a map hack would otherwise show one seat what the others hide).
+
+- `--eawr-debug-console=on|off` (DC-11; the launcher's "Debug console" switch): `off` makes the
+  [console](../../docs/debug-console.md) unavailable for this run whatever Options > Tweaks says. `on`, or no switch,
+  leaves the Tweaks switch in charge. The settings file is never changed by it.
 
 - `--eawr-skip-intros` (a bare flag; the launcher's "skip intro movies" launch option): with `--eawr-front-end` the startup
   movies (Logo1 to Logo3 or a mod's declared ones) do not play and the main menu shows at once, as if each had been skipped
@@ -809,7 +828,7 @@ scene and image hashes. Original assets and generated captures remain ignored ou
 `common/`; generated `out/` evidence is excluded. After building the extension, the
 cross-platform helper exports one package, validates its sidecars/PCK allowlist and can
 run the packaged headless probe. Before export it runs a bounded `--version` probe and
-requires the pinned Godot build (the EAWR fork `4.7.2.stable.eawr.25ce7fc62`, on Linux `4.7.2.stable.eawr.5b733a90f`, or the stock `4.7.2.stable.official.ed1daf0bf`), a matching
+requires the pinned Godot build (the EAWR fork `4.7.2.stable.eawr.b6a872469`, on Linux `4.7.2.stable.eawr.5b733a90f`, or the stock `4.7.2.stable.official.ed1daf0bf`), a matching
 `export-templates.json` `godot_version`, and package/receipt roots that resolve inside
 the repository's ignored `out/` tree. If a smoke receipt reports an engine version, it
 must also match the pin. The matching template is selected from `export-templates.json`:

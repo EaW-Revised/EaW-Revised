@@ -22,8 +22,9 @@ included in this download.
    sliders, as in the original game.
 6. Pick a map and factions in the skirmish setup, then play.
 
-The graphics card must support Vulkan or Direct3D 12 (any card from the last several years; update its driver if
-EAWR reports it cannot start the renderer).
+**Minimum graphics:** the graphics card and its driver must support Vulkan or Direct3D 12 (any card from the last several
+years; update its driver if EAWR reports it cannot start the renderer). Older hardware that has neither, such as early Intel
+HD integrated graphics, is not supported.
 
 ## Linux x64
 
@@ -101,9 +102,9 @@ are the original game's, not the wider limits earlier EAWR versions allowed.
 ### Render thread update
 
 Separate rendering is the only mode. The Safe render thread and its Options entry are removed (owner decision 11-28).
-An older launcher, or starting `EAWR.exe` with `--render-thread safe` or `--safe-render-thread`, can still ask for it
-for one release. EAWR then writes one note to the log, and the engine draws on the main thread for that run (slower);
-start without those options to get separate rendering back.
+`EAWR.exe` ignores `--render-thread` and `--safe-render-thread` from an old shortcut and writes one note to its log.
+An older launcher (0.1.37) can still ask the game for it: the engine then draws on the main thread for that run
+(slower). Update the launcher to get separate rendering back.
 
 ## When something goes wrong
 
@@ -144,7 +145,15 @@ stay in user data, so nothing is lost.
 
 ## Report a problem
 
-Open an issue on the project's GitHub page and attach `logs\godot.log` from the user data folder above.
+When the game stops right after starting, the message has a **Save a report zip** button: it puts one file on your desktop
+with both logs, the crash files and the versions. Attach that zip to your report. Your home folder's path is replaced by `<home>`
+and your user name by `<user>` in the texts; a crash dump (`.dmp`) in the zip is unchanged and can hold your user name and
+parts of the game's memory. On Linux there is no dump: `crash-report.txt` beside the game's log names the signal and the
+code addresses.
+
+Otherwise open an issue on the project's GitHub page and attach `logs\godot.log` from the user data folder above.
+This log is not cleaned: file paths in it can contain your Windows account name, and issues are public. Open a copy in a
+text editor and replace your account name (for example with `<user>`) before you attach it.
 
 ---
 

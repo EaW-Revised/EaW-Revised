@@ -37,6 +37,59 @@ template <typename Units, typename Ids, typename Id>
     return find_preview_subject(units, alive, visible, entity, reveal) == units.end();
 }
 
+// TSC-16: the cinematic that runs when a script calls Start_ or End_Cinematic_Mode, in the original's modes. in_game: the arrival and
+// the retreat shot. movie: the battle camera, the C preview and the tactical super weapon's shot. story: the story camera, which
+// comes first when it runs over another one. demo_retry: a demo-battle camera only our own later try started; the original asks
+// once, when the map loads, so its script finds no cinematic there.
+enum class CinematicOwner { none, in_game, movie, story, demo_retry };
+[[nodiscard]] constexpr CinematicOwner cinematic_owner(const bool story, const bool in_game, const bool superweapon,
+        const bool battle_camera, const bool demo_retry) noexcept {
+    if (story) return CinematicOwner::story;
+    if (superweapon) return CinematicOwner::movie;
+    if (in_game) return CinematicOwner::in_game;
+    if (!battle_camera) return CinematicOwner::none;
+    return demo_retry ? CinematicOwner::demo_retry : CinematicOwner::movie;
+}
+
+// What the two calls do. A start is the movie-mode request: with no cinematic or over an in-game shot it tries the battle camera, and
+// it ends a movie or a story and starts nothing. An end always ends.
+enum class ScriptCinematicMode { start, end, keep };
+[[nodiscard]] constexpr ScriptCinematicMode script_cinematic_mode(const bool start, const CinematicOwner owner) noexcept {
+    if (!start) return ScriptCinematicMode::end;
+    switch (owner) {
+    case CinematicOwner::none:
+    case CinematicOwner::in_game: return ScriptCinematicMode::start;
+    case CinematicOwner::demo_retry: return ScriptCinematicMode::keep;
+    case CinematicOwner::movie:
+    case CinematicOwner::story: break;
+    }
+    return ScriptCinematicMode::end;
+}
+
+// The order of a call's work, as the original's: whatever runs ends first, a script's letterbox included, and only then a start looks
+// for something to watch. So a start that finds nothing leaves no shot and no bands. `end` must not depend on a cinematic running.
+template <typename End, typename TryStart>
+void run_script_cinematic_mode(const ScriptCinematicMode mode, End&& end, TryStart&& try_start) {
+    if (mode == ScriptCinematicMode::keep) return;
+    end();
+    if (mode == ScriptCinematicMode::start) try_start();
+}
+
+// The demo battle's camera requests (#8105, TSC-16): the first try is the original's one request, a later one is ours.
+class DemoCameraTries final {
+public:
+    // A try was made; `running`: a battle camera runs after it.
+    constexpr void tried(const bool running) noexcept { retry_ = tried_ && running; tried_ = true; }
+    // A story camera took the view: the camera our try started is gone.
+    constexpr void story_started() noexcept { retry_ = false; }
+    // A script's Start_ or End_Cinematic_Mode was applied: what runs now is the script's, and an end holds our tries back.
+    constexpr void scripted(const ScriptCinematicMode mode) noexcept { retry_ = false; held_ = mode == ScriptCinematicMode::end; }
+    [[nodiscard]] constexpr bool retry() const noexcept { return retry_; } // the running camera came from a later try
+    [[nodiscard]] constexpr bool held() const noexcept { return held_; }   // no further try until a script starts one
+private:
+    bool tried_{}, retry_{}, held_{};
+};
+
 struct BattlecamCandidate final {
     std::uint64_t entity{}, type{}, target{};
     std::array<float, 7> inputs{};

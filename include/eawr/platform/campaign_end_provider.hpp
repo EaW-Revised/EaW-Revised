@@ -17,9 +17,9 @@ namespace eawr::platform {
     const data::Catalog& catalog, const campaign::GameSession& game,
     const sim::galactic::CampaignResult& result, sim::galactic::PlayerId local);
 
-// GHUD-S61: the production provider. The authored half (above) plus the mounted scoring
-// module's title key and efficiencies, evaluated once from the session's saved ledger before
-// the owners are released (WGP-111). An absent or failing module leaves the scoring half
+// GHUD-S61: the production provider. The authored half (above) plus the scoring script's title
+// and efficiencies, asked once before the owners are released (WGP-111): from the campaign's
+// resident scoring script, or, without one, from a fresh one told the session's saved ledger. An absent or failing module leaves the scoring half
 // absent (WGP-97's `0%`) and names the reason in `scoring_seam`; it never fails the boundary.
 using CampaignEndInputsProvider = std::function<core::Result<CampaignEndInputs>(
     const campaign::GameSession&, const sim::galactic::CampaignResult&, sim::galactic::PlayerId)>;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/texture_chain.hpp"
 #include "eawr/core/load_profile.hpp"
@@ -8,6 +9,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -46,6 +49,18 @@ static_assert(!assets::renormalize_normal_chains,
         }
     }
     return loaded;
+}
+
+// An authored particle texture name: the shared name rule (ANR-01) picks the one file, then that file is loaded.
+// RGC-123: a file that is found but does not decode is a failure of its own; no sibling file replaces it.
+[[nodiscard]] inline std::optional<assets::Texture> load_authored_particle_texture(const vfs::Vfs& filesystem,
+                                                                                   std::string_view name,
+                                                                                   std::string_view site) {
+    const std::string path = assets::resolve_texture(filesystem, name, site);
+    if (path.empty()) return std::nullopt;
+    auto loaded = load_particle_texture(filesystem, path);
+    if (!loaded) return std::nullopt;
+    return std::move(loaded.value());
 }
 
 } // namespace eawr::presentation::godot_backend

@@ -104,9 +104,17 @@ struct ScriptedTacticalSession::Impl {
     };
     std::map<tactical::PlayerId, HeldPoll> held_polls;
 
+    // WST-55: the lowest sequence for the orders after this step's last placed story command; zero before one.
+    std::uint64_t place_floor{};
+
     void submit(tactical::PlayerCommand command, const std::optional<tactical::TacticalSession::ReinforcementSearch>& search,
         std::vector<RoutedCommand>& routes, const std::span<const std::size_t> answered) {
-        command.key.sequence = next_sequence(command.key.player_id);
+        command.key.sequence = std::max(next_sequence(command.key.player_id), place_floor);
+        if (const auto* story = std::get_if<tactical::ScriptStoryPayload>(&command.payload); story && story->placed) {
+            // Above every player's commands so far, and below every one after it.
+            for (const auto& [player, key] : last_keys) command.key.sequence = std::max(command.key.sequence, key.second);
+            place_floor = command.key.sequence + 1U;
+        }
         if (world.controller_policy()) command.origin = tactical::CommandOrigin::engine;
         const auto submitted = search ? world.submit_reinforcement_search(command, *search) : world.submit(command);
         if (submitted) accepted(command.key);
@@ -150,10 +158,13 @@ struct ScriptedTacticalSession::Impl {
         const auto issuer = order.value().issuer;
         tactical::PlayerCommand command{{tick, issuer, 0}, std::move(order.value().units), std::move(order.value().payload)};
         if (std::holds_alternative<tactical::CreditGrantPayload>(command.payload) && world.domain() == tactical::BattleDomain::land) {
-            // AI refunds use the same payload. Only an attached object script can issue a land reward.
+            // WAS-26: the AI engine returns an unused reservation itself, so its order names no script instance.
+            // Any other land grant is a reward, and only an attached object script can issue one.
             // The scheduler saves attachments in instance order alongside the pending script commands.
-            if (!attachments) attachments = scripts.object_scripts();
-            if (!std::ranges::binary_search(*attachments, routed.command.issuer, {}, &ObjectScript::instance)) {
+            const auto* account = world.economy().player(issuer);
+            const bool refund = routed.command.issuer == 0 && account && account->ai;
+            if (!refund && !attachments) attachments = scripts.object_scripts();
+            if (!refund && !std::ranges::binary_search(*attachments, routed.command.issuer, {}, &ObjectScript::instance)) {
                 routed.dropped = make_error(codes::command_unroutable,
                     command_label(routed.command) + ": land reward needs an object script");
                 return;
@@ -173,7 +184,9 @@ struct ScriptedTacticalSession::Impl {
             held_polls.emplace(issuer, HeldPoll{std::move(command), {index}});
             return;
         }
-        release_poll(issuer, routes);
+        // A placed story command comes after the polls every player gave before it.
+        if (const auto* story = std::get_if<tactical::ScriptStoryPayload>(&command.payload); story && story->placed) release_polls(routes);
+        else release_poll(issuer, routes);
         submit(std::move(command), order.value().reinforcement_search, routes, std::array{index});
     }
 
@@ -228,7 +241,7 @@ core::Result<ScriptedTacticalSession> ScriptedTacticalSession::restore(
     for (const auto& [player, key] : saved.last_keys) {
         if (key.first > saved.completed_tick || (key.first == saved.completed_tick && !paused_here(player))
             || std::none_of(players.begin(), players.end(),
-                [&](const auto& row) { return row.player_id == player && (row.commandable() || recording.setup.story); }))
+                [&](const auto& row) { return row.player_id == player; }))
             return refuse("child routing cursor has an invalid player or tick");
     }
     std::map<tactical::PlayerId, std::pair<std::uint64_t, std::uint64_t>> expected_keys;
@@ -351,6 +364,7 @@ core::Result<ScriptedTick> ScriptedTacticalSession::step(
                 impl.accepted(command.key);
             }
         }
+        impl.place_floor = 0;
         std::vector<ScriptCommand> pending = std::move(impl.pending);
         impl.pending.clear();
         out.script_input.reserve(pending.size());
@@ -488,6 +502,8 @@ void ScriptedTacticalSession::set_shared_mode_service(std::function<core::Result
 void ScriptedTacticalSession::set_state_hash_policy(const sim::StateHashPolicy policy) noexcept {
     impl_->hash_policy = policy;
 }
+
+void ScriptedTacticalSession::set_state_bytes_kept(const bool kept) noexcept { impl_->world.set_state_bytes_kept(kept); }
 
 sim::StateHashPolicy ScriptedTacticalSession::state_hash_policy() const noexcept {
     return impl_->authoritative_hash ? sim::StateHashPolicy::always : impl_->hash_policy;

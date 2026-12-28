@@ -10,15 +10,19 @@
 #include "galactic_ai_actions.hpp"
 #include "galactic_ai_state.hpp"
 #include "tactical_ai_internal.hpp"
+#include "ai_script_evaluators.hpp"
 #include "galactic_ai_world.hpp"
 #include "galactic_ai_selection_content.hpp"
 #include "galactic_ai_execution_work.hpp"
+#include "../../src/campaign/galactic_ai_runtime.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -93,6 +97,18 @@ struct EngineContractAccess {
         return engine.players_.front();
     }
     static void propose(Engine& engine, PlayerAi& player) { engine.propose(player); }
+    static void decision_players(Engine& engine) {
+        engine.players_.clear();
+        for (const tactical::PlayerId id : {1U, 2U}) {
+            PlayerAi owner; owner.player = id; owner.galactic = true;
+            owner.type = &engine.data_.players.begin()->second; // the registry's commit refuses writes of a player without one
+            engine.players_.push_back(std::move(owner));
+        }
+        engine.rebuild_runtime_index(); engine.freeze_galactic_decision_reads();
+    }
+    static core::Result<void> commit(Engine& engine, authoritative::ScriptScheduler& scripts) {
+        auto committed = engine.commit_effects(scripts); engine.finish_galactic_decision_reads(); return committed;
+    }
 };
 }
 
@@ -304,6 +320,108 @@ void execution_work_contracts() {
     }
 }
 
+// WGA-525: an evaluator script remembers something between its calls with GlobalValue.Set (a mod's "when did my planet count
+// last change"). The call answers, the player's next call of the same turn reads the new value, the registry gets it at the
+// turn's commit in player order, and a call that decides for no player is still refused. The last part asks the way the
+// lifecycle manager asks a template trigger: through GalacticQueries, outside any engine turn.
+void evaluator_global_contracts() {
+    const eawr::script::ScriptModules modules{
+        {"Data/Scripts/Evaluators/Remember.lua",
+            "function Evaluate(step) local key = \"SEEN_\" .. PlayerObject.Get_ID() local last = GlobalValue.Get(key)\n"
+            "  if last == nil then last = 0 end GlobalValue.Set(key, last + step) GlobalValue.Set(\"SHARED\", PlayerObject.Get_ID())\n"
+            "  return last end"},
+        {"Data/Scripts/Evaluators/Forget.lua",
+            "function Evaluate() GlobalValue.Set(\"SEEN_\" .. PlayerObject.Get_ID(), nil)\n"
+            "  if GlobalValue.Get(\"SEEN_\" .. PlayerObject.Get_ID()) == nil then return 1 end return 0 end"},
+        {"Data/Scripts/Evaluators/Peek.lua",
+            "function Evaluate() local last = GlobalValue.Get(\"SEEN_\" .. PlayerObject.Get_ID())\n"
+            "  if last == nil then return -1 end return last end"}};
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        gc::GalacticSetup configured; configured.players = {{1, 1, 0}, {2, 2, 0}}; configured.planets = {{10, {}, 1}, {20, {whole(3), whole(4), {}}, 2}};
+        configured.player_economy = gc::PlayerEconomySetup{{{1, whole(200), whole(1000), 2, 5}, {2, whole(200), whole(1000), 2, 5}}};
+        configured.rules.maximum_fleet_movement_distance = Fixed{};
+        auto session = take(gc::GalacticSession::create(configured));
+        ai::GalacticPerceptionSetup perception; perception.seed = 42;
+        perception.players = {{1, 1, "Empire", "Normal", false, true, false, 10}, {2, 2, "Rebel", "Normal", false, true, false, 10}};
+        perception.planets = {{10, "ALPHA", 1000, {}, {}, {}, {}, {}}, {20, "BETA", 1000, {}, {}, {}, {}, {}}};
+        auto world = std::make_shared<ai::GalacticWorld>(perception);
+        take(world->bind(session.snapshot(), {}, executor, 0, session.next_entity_id()));
+        auto host = std::make_shared<foc::detail::Host>(); host->ai_world = world; host->view = world->view();
+        host->setup.players = {{1, "Empire", false, true, "BASICEMPIRE", false}, {2, "Rebel", false, true, "BASICREBEL", false}};
+        for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+        ai::AiData data; data.players["BASICEMPIRE"].name = "BASICEMPIRE";
+        data.equations = take(ai::EquationSet::parse({{"triggers.xml", "<Equations><SWITCH>((450 > Game.Age) + "
+            "(150 > (Game.Age - Script_Remember.Evaluate {Parameter_Script_Number=5}))) > 0</SWITCH></Equations>"}}, {}));
+        ai::Engine engine(host, data, {}); host->engine = &engine;
+        auto scripts = take(auth::ScriptScheduler::create({}, {}));
+        using Evaluators = foc::tactical_ai_detail::ScriptEvaluators;
+        const std::array chains{take(Evaluators::create(host, modules)), take(Evaluators::create(host, modules))};
+        const auto step = [](std::int64_t by) { return std::vector<ai::Binding>{{"PARAMETER_SCRIPT_NUMBER", ai::real(by)}}; };
+        expect(!chains[0]->evaluate("REMEMBER", 1, nullptr, step(9)).value && engine.globals().empty(),
+            "WGA-525: outside a decision turn the write still refuses the call and nothing is kept");
+        ai::EngineContractAccess::decision_players(engine);
+        std::array<std::array<std::optional<ai::Real>, 5>, 2> seen;
+        std::array<bool, 2> hidden{};
+        take(executor.execute_phase("test-evaluator-globals", chains.size(), [&](std::size_t index) {
+            const auto player = static_cast<gc::PlayerId>(index + 1);
+            const auto scope = take(engine.galactic_decision_scope(player));
+            seen[index][2] = chains[index]->evaluate("PEEK", player, nullptr, {}).value;
+            seen[index][0] = chains[index]->evaluate("REMEMBER", player, nullptr, step(3)).value;
+            seen[index][3] = chains[index]->evaluate("PEEK", player, nullptr, {}).value;
+            seen[index][1] = chains[index]->evaluate("REMEMBER", player, nullptr, step(3)).value;
+            seen[index][4] = chains[index]->evaluate("PEEK", player, nullptr, {}).value;
+            hidden[index] = !engine.global_value("SEEN_" + std::to_string(player)); // a read that is no evaluator's
+        }));
+        for (const auto& row : seen) {
+            expect(row[0] == ai::real(0) && row[1] == ai::real(3), "WGA-525: an evaluator that writes a plain value answers, and the same call again reads it back and writes again");
+            expect(row[2] == ai::real(-1) && row[3] == ai::real(3) && row[4] == ai::real(6), "WGA-525: an evaluator that only reads the key follows each write of the turn");
+        }
+        expect(chains[0]->evaluate("PEEK", 1, nullptr, {}).value == ai::real(-1), "WGA-525: a caller outside the decision does not get the answer the decision read");
+        expect(hidden[0] && hidden[1] && engine.globals().empty(), "WGA-525: the registry and every other reader see the write only after the commit");
+        take(ai::EngineContractAccess::commit(engine, scripts));
+        const auto number = [&](const char* key) {
+            const auto value = engine.global_value(key); const auto* found = value ? std::get_if<ai::Real>(&value->data) : nullptr;
+            return found ? std::optional{*found} : std::nullopt;
+        };
+        expect(number("SEEN_1") == ai::real(6) && number("SEEN_2") == ai::real(6), "WGA-525: the commit writes each player's last value");
+        expect(number("SHARED") == ai::real(2), "WGA-525: a key two players write takes the higher player's value");
+        std::string trace;
+        for (const auto& [key, value] : engine.take_global_writes()) trace += key + (value ? "+" : "-");
+        expect(trace == "SEEN_1+SHARED+SEEN_1+SHARED+SEEN_2+SHARED+SEEN_2+SHARED+", "WGA-525: the async window publishes the writes in player and call order");
+        if (baseline.empty()) baseline = trace; else expect(trace == baseline, "evaluator writes agree on 1/2/4/8 workers");
+        ai::EngineContractAccess::decision_players(engine);
+        {
+            const auto scope = take(engine.galactic_decision_scope(1));
+            expect(chains[0]->evaluate("FORGET", 1, nullptr, {}).value == ai::real(1), "WGA-525: a value set to nil reads as missing in the same turn");
+        }
+        take(ai::EngineContractAccess::commit(engine, scripts));
+        expect(!number("SEEN_1") && number("SEEN_2") == ai::real(6), "WGA-525: nil removes the player's key only");
+        engine.attach_script_evaluators(chains[0]);
+        expect(!world->evaluate(engine, "SWITCH", 2, nullptr) && number("SEEN_2") == ai::real(6),
+            "WGA-525: a read that decides for no player has no value and writes nothing");
+        const ai::GalacticQueries queries(engine, *world);
+        const auto trigger = queries.equation("SWITCH", {2, 1, {}, {}, {}, ga::Mode::galactic});
+        expect(trigger && ai::Real{} < trigger.value(), "WGA-525: a template trigger that asks a writing evaluator answers outside an engine turn, also after another caller's refusal on the same view");
+        expect(number("SEEN_2") == ai::real(6), "WGA-525: the trigger's write waits for the barrier's commit");
+        expect(!world->evaluate(engine, "SWITCH", 2, nullptr), "WGA-525: an ordinary caller is refused also after the decision's answer on the same view");
+        // A phase that drops an answer of before it gives it back on rollback.
+        expect(chains[0]->evaluate("PEEK", 2, nullptr, {}).value == ai::real(6), "WGA-525: outside the decision the committed value is read");
+        engine.freeze_galactic_decision_reads();
+        auto phase = take(chains[0]->begin_phase(executor));
+        {
+            const auto scope = take(engine.galactic_decision_scope(2));
+            expect(chains[0]->evaluate("PEEK", 2, nullptr, {}).value == ai::real(11), "WGA-525: the deciding player reads its own waiting write");
+        }
+        take(phase->rollback());
+        const auto hits = chains[0]->stats().memo_hits;
+        expect(chains[0]->evaluate("PEEK", 2, nullptr, {}).value == ai::real(6) && chains[0]->stats().memo_hits == hits + 1, "WGA-525: a rolled back phase restores the answer it replaced");
+        take(ai::EngineContractAccess::commit(engine, scripts));
+        expect(number("SEEN_2") == ai::real(11) && !number("SEEN_1"), "WGA-525: the commit writes it for the player the trigger decides for");
+    }
+}
+
 // GS-04 / WGA-18: the galactic goal cull. A pair is culled (free, uncounted) when an ACTIVE goal is alike it, or when its
 // planet target has no stage location under the goal's Reachability; the proposed set never culls; an absent relation
 // does not cull; SINGLE_HOP_DISCONNECTED stages at the target itself.
@@ -376,6 +494,22 @@ void goal_cull_contracts() {
     take(world->bind(session.snapshot(), paths, executor, 3, session.next_entity_id()));
     auto& unreachable_player = ai::EngineContractAccess::propose_fixture(*engine, false);
     expect_free_pass(unreachable_player, "unreachable planet pairs (and the global pair alike an ACTIVE goal) are free in the proposal pass");
+}
+
+// #8457: the live goal dump describes the campaign only. The AI counters hold wall-clock times and have their own lines in the run
+// summary, so two dumps of one state are the same text whatever the counters measured in between.
+void goal_dump_has_no_wall_clock() {
+    ai::AiData data; ai::PlanDef plan; plan.name = "FIXTURE";
+    auto host = std::make_shared<foc::detail::Host>();
+    const auto engine = std::make_shared<ai::Engine>(host, data, std::vector{plan});
+    eawr::campaign::GalacticAiRuntimeView view; view.engine = engine;
+    const eawr::campaign::GalacticAiRuntimeSetup setup;
+    const auto first = eawr::campaign::describe_galactic_ai_goals(view, setup);
+    eawr::gc_profile::AiStats::instance().engine_created(1000000, 2000000, 4, 100, 8192, 4096);
+    const auto second = eawr::campaign::describe_galactic_ai_goals(view, setup);
+    expect(!first.empty() && first == second, "a goal dump does not change with the AI's wall-clock counters");
+    expect(std::none_of(second.begin(), second.end(), [](const auto& line) { return line.starts_with("ai-engine") || line.find(" ms") != std::string::npos; }),
+        "a goal dump holds no engine timing line");
 }
 
 // WGA-515: a planet fits an application by its perceived owner (the player itself FRIENDLY, a neutral faction NEUTRAL, any other
@@ -457,6 +591,61 @@ void planet_filter_contracts() {
     ai::EngineContractAccess::propose(engine, player);
     expect(player.maintenance_due && player.nontrivial == 0 && player.proposed.empty(),
         "WGA-515 pairs the filter drops are free in the proposal pass and propose nothing");
+}
+
+// L-51: a cash drop plan that asks Is_Campaign_Game() before it pays (a third outside a campaign) pays its full amount in the
+// galactic mode, with the bindings the galactic AI runtime registers.
+void campaign_cash_drop_contracts() {
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        gc::SyntheticGalaxyOptions options; options.players = 1; options.planets = 4;
+        options.fleets_per_player = options.members_per_fleet = 1;
+        auto setup = gc::synthetic_galaxy(options);
+        setup.player_economy = gc::PlayerEconomySetup{{{1, whole(100), whole(1000), 2, 5}}};
+        auto world = take(gc::GalacticSession::create(setup));
+        auto funding = std::make_shared<ai::GalacticFunding>();
+        ai::EvaluatedFundingTemplate policy; policy.equations = {{1, whole(1)}};
+        expect(static_cast<bool>(funding->initialize(1, std::span(&policy, 1), whole(100))), "cash drop funding initializes");
+        ga::NativeActions actions(world, funding, {}, {{1, whole(1)}}, {}, &executor);
+        actions.bind_handlers();
+        auth::ModuleManifest manifest;
+        expect(static_cast<bool>(manifest.add("Drop.lua", R"(
+Player = SelfPlayer()
+function Drop()
+    local money = 300
+    if not Is_Campaign_Game() then money = money / 3 end
+    Player.Give_Money(money)
+    Paid = true
+end
+)")), "cash drop script mounts");
+        auth::SessionConfig config; config.tick_duration = {1, 30}; config.galactic_clock = true;
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(manifest)));
+        auto host = std::make_shared<foc::detail::Host>();
+        host->ai_world = std::make_shared<ai::GalacticWorld>(ai::GalacticPerceptionSetup{});
+        host->view = std::make_shared<foc::detail::WorldView>();
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts, host, errors, true, false); // as the galactic AI runtime does
+        foc::tactical_ai_detail::register_methods(scripts, host, errors);
+        expect(errors.empty(), "cash drop bindings register");
+        expect(static_cast<bool>(scripts.register_binding("SelfPlayer", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{foc::handle_player, 1}}});
+        })), "cash drop fixture supplies its player");
+        expect(static_cast<bool>(scripts.set_immediate_effect_host(actions.immediate_host({}, 16), 1)), "cash drop effects install");
+        expect(static_cast<bool>(scripts.create_instance(1, "Drop.lua")), "cash drop instance loads");
+        auth::ScriptEvent event; event.key = {1, auth::first_simulation_producer, 1, 0}; event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call; event.name = "Drop";
+        expect(static_cast<bool>(scripts.submit_event(event)), "cash drop event submits");
+        const auto report = take(scripts.service(executor));
+        for (const auto& diagnostic : report.diagnostics) std::cerr << diagnostic.code << ':' << diagnostic.message << '\n';
+        const auto paid = take(scripts.read_global(1, "Paid"));
+        expect(report.diagnostics.empty() && paid && std::get_if<bool>(&paid->data) && std::get<bool>(paid->data),
+            "L-51 a galactic cash drop plan runs past Is_Campaign_Game");
+        expect(world.snapshot()->player_economy()->players.front().credits == whole(400),
+            "L-51 a galactic cash drop pays the campaign amount, not a third of it");
+        const auto trace = world.state_sha256() + take(actions.state_hash()) + scripts.state_digest();
+        if (baseline.empty()) baseline = trace; else expect(trace == baseline, "cash drop equality on 1/2/4/8 workers");
+    }
 }
 
 void immediate_cash_contracts() {
@@ -1501,7 +1690,7 @@ void installed() {
 int case_galactic_ai_execution_tests(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { unnamed_ground_activation(); execution_work_contracts(); goal_cull_contracts(); planet_filter_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
+        else { unnamed_ground_activation(); execution_work_contracts(); evaluator_global_contracts(); goal_cull_contracts(); goal_dump_has_no_wall_clock(); planet_filter_contracts(); campaign_cash_drop_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
     } catch (const std::exception& exception) { std::cerr << exception.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

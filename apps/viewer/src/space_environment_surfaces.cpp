@@ -6,6 +6,7 @@
 #include "render_profile_viewport.hpp"
 #include "shutdown_trace.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
+#include "eawr/presentation/particles/still_cloud.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace space_environment_detail {
@@ -42,6 +43,13 @@ std::shared_ptr<const assets::Texture> EnvironmentView::texture(const std::strin
     return result;
 }
 
+bool EnvironmentView::samples_anisotropically(const std::string& effect) {
+    const auto [entry, fresh] = effect_anisotropy_.try_emplace(effect, false);
+    if (fresh && filesystem_ != nullptr)
+        entry->second = eawr::viewer::galactic::mounted_effect_samples_anisotropically(*filesystem_, effect);
+    return entry->second;
+}
+
 void EnvironmentView::upload(Item item, const space::SceneSurface& surface, const assets::Model& geometry,
                              const space::Affine& transform, const assets::Model* planned_from,
                              const bool sunlight_glow, const std::optional<std::size_t> idle) {
@@ -51,9 +59,14 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     };
     const sim::AssetId asset = next_asset_;
     const auto matrix = instance_matrix(transform);
-    bool native{};
+    const bool sky = item.role == "primary_sky" || item.role == "secondary_sky";
+    // Both planet effects, whichever adapter draws them (BP-75).
+    const bool planet = surface.route == space::SceneRoute::planet || assets::same_effect(surface.shader, "Planet_Deathstar.fx");
+    std::optional<GodotRenderer::TranslatedPass> native;
     if (matrix && surface.native_geometry && surface.route != space::SceneRoute::missing_effect) {
-        auto uploaded = renderer_->upload_shader_material(asset, geometry);
+        auto uploaded = renderer_->upload_shader_material(asset, geometry,
+            sky ? GodotRenderer::ShaderScene::sky : planet ? GodotRenderer::ShaderScene::planet
+                : GodotRenderer::ShaderScene::background);
         if (!uploaded) return skip(core::format_diagnostic(uploaded.error()));
         native = uploaded.value();
         if (native) ++next_asset_;
@@ -61,7 +74,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     MaterialDescription material{
         .schema_version = MaterialDescription::current_schema_version,
         .route = MaterialRoute::modern_spatial,
-        .pass = RenderPass::opaque,
+        .pass = native ? native->pass : RenderPass::opaque,
         .program = {},
         .technique = {},
         .pass_name = {},
@@ -81,14 +94,14 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
         case space::SceneRoute::meshadditive2x:
         case space::SceneRoute::meshadditive_vcolor:
             material.pass = RenderPass::transparent;
-            material.program = sky_additive::additive_sky_program(surface.route);
+            material.program = sky_additive::additive_sky_program(surface.route, surface.one_sided);
             material.bindings = meshadditive_bindings(*surface.meshadditive, space::meshadditive_default_inputs());
             textures.emplace_back("BaseTexture", surface.base_texture);
             break;
         case space::SceneRoute::skydome:
-            material.program = std::string(skydome_sky_shader);
-            material.bindings.push_back({"eawr_diffuse", std::string{"asset"}});
+            bind_skydome(material, surface);
             textures.emplace_back("BaseTexture", surface.base_texture);
+            if (surface.skydome) textures.emplace_back("CloudTexture", surface.skydome->cloud_texture);
             break;
         case space::SceneRoute::planet:
         case space::SceneRoute::nebula: {
@@ -130,7 +143,10 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
             if (legacy::reads_effect_time(material)) {
                 material.bindings.push_back({"eawr_effect_time", 0.0F});
             }
-            textures.emplace_back("BaseTexture", surface.base_texture);
+            if (legacy::measures_from_mesh_origin(material)) material.bindings.push_back({"eawr_mesh_origin", surface.bone_origin});
+            if (selector->program == legacy::planet_deathstar::family.program)
+                material.bindings.push_back({std::string(legacy::planet_deathstar::backdrop_binding), 1.0F});
+            if (legacy::samples_base_texture(material)) textures.emplace_back("BaseTexture", surface.base_texture);
             for (const legacy::TextureBinding& sampled : legacy::binding_textures(material)) {
                 const auto* binding = legacy::bindings::find(material, sampled.name);
                 const auto* declared = binding == nullptr ? nullptr : std::get_if<std::string>(&binding->value);
@@ -149,21 +165,24 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
         case space::SceneRoute::unsupported:
             return skip(surface.problem);
         }
-        if (surface.route != space::SceneRoute::missing_effect
-            && (textures.empty() || textures.front().first != "BaseTexture")) return skip("the surface binds no BaseTexture");
+        const bool based = surface.route != space::SceneRoute::missing_effect && legacy::samples_base_texture(material);
+        if (based && (textures.empty() || textures.front().first != "BaseTexture")) return skip("the surface binds no BaseTexture");
+        // MT-09: a backdrop layer is filtered as its own mounted effect declares. A mod's planet can be a huge disc seen
+        // edge-on, with the city lights on a second additive layer.
+        if (material.route == MaterialRoute::modern_spatial && samples_anisotropically(surface.shader))
+            eawr::viewer::galactic::request_anisotropic_sampling(material.program);
         // The authored sky is a background, even when its geometry is nearer
         // than a large placed planet. Godot uses reverse-Z: zero is the far
         // depth. Keep the sky depth test, but test it at the far plane so it
         // cannot paint over opaque scene geometry in the transparent pass.
-        if ((item.role == "primary_sky" || item.role == "secondary_sky")
-            && material.route == MaterialRoute::modern_spatial) {
+        if (sky && material.route == MaterialRoute::modern_spatial) {
             constexpr std::string_view fragment = "void fragment() {";
             const auto offset = material.program.find(fragment);
             if (offset == std::string::npos) return skip("sky shader has no fragment function");
             material.program.insert(offset + fragment.size(), "\n    DEPTH = 0.0;");
         }
         std::shared_ptr<const assets::Texture> primary;
-        if (surface.route == space::SceneRoute::missing_effect) {
+        if (!based) {
             primary = std::make_shared<const assets::Texture>(family_placeholder_texture(legacy::TexturePlaceholder::black));
         }
         std::vector<GodotRenderer::BindingTexture> extra;
@@ -171,6 +190,11 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
             std::string logical;
             std::string failure;
             auto loaded = texture(declared, logical, failure);
+            if (!loaded && is_skydome_cloud(surface, binding)) {
+                // One missing layer never costs the whole sky: a transparent texel leaves the base layer as it is.
+                not_rendered_.push_back(item.role + " " + item.object + ": Skydome.fx cloud layer: " + failure);
+                loaded = std::make_shared<const assets::Texture>(family_placeholder_texture(legacy::TexturePlaceholder::black));
+            }
             if (!loaded) return skip(binding + ": " + failure);
             if (binding == "BaseTexture") {
                 item.texture = logical;
@@ -191,7 +215,8 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
                 },
                 [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });
         }
-        if (!matrix) return skip("the object transform is not finite in Q24");
+        material.own_program_only = true; // the translator had its try above, with what the background needs
+        if (!matrix) return skip(space::placed_matrix_problem(transform).value_or("the object transform cannot be placed"));
         ++next_asset_;
         if (auto uploaded = renderer_->upload(asset, geometry, *primary, material, extra); !uploaded) {
             return skip(core::format_diagnostic(uploaded.error()));
@@ -217,6 +242,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     renderer_->set_casts_shadows(asset, false);
     assets_.push_back(asset);
     if (!native && (surface.route == space::SceneRoute::planet || surface.route == space::SceneRoute::nebula
+        || (surface.skydome && surface.skydome->scrolls())
         || legacy::reads_effect_time(material))) {
         effect_clock_assets_.push_back(asset);
     }
@@ -239,8 +265,9 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     if (native) item.route = "translated";
     item.pass = material.pass;
     item.status = "drawn";
-    const bool planet_body = !native && surface.route == space::SceneRoute::planet && material.pass == RenderPass::opaque;
-    if (planet_body) upload_background_depth_reset(item, geometry, *matrix, idle);
+    // A see-through surface is not in the depth the second draw compares with; an alpha-tested one is.
+    const bool solid = native ? native->writes_depth && native->pass != RenderPass::transparent : material.pass == RenderPass::opaque;
+    if (planet && !sky && solid) upload_background_depth_reset(item, geometry, *matrix, idle);
     items_.push_back(std::move(item));
 }
 
@@ -255,6 +282,7 @@ void EnvironmentView::upload_background_depth_reset(const Item& body, const asse
         .technique = {},
         .pass_name = {},
         .bindings = {},
+        .own_program_only = true,
     };
     const auto refused = [&](const core::Diagnostic& error) {
         not_rendered_.push_back(body.role + " " + body.object + ": background depth reset: " + core::format_diagnostic(error));
@@ -300,7 +328,6 @@ void EnvironmentView::compose_object(const Placed& placed, const std::vector<spa
             items_.push_back(std::move(item));
             continue;
         }
-        if (!surface.skipped.empty()) not_rendered_.push_back(placed.role + " " + placed.object + ": " + surface.skipped);
         if (surface.billboard == 0) {
             if (placed.idle) {
                 // Retain the rigid mesh's bone and local vertices for the existing
@@ -358,6 +385,73 @@ void EnvironmentView::compose_object(const Placed& placed, const std::vector<spa
             continue;
         }
         upload(std::move(item), surface, billboard.model, space::identity_affine, placed.model);
+    }
+    if (sky) compose_sky_points(placed);
+}
+
+void EnvironmentView::compose_sky_points(const Placed& placed) {
+    // The original scatters the cloud anew at every start; a fixed seed keeps captures repeatable.
+    constexpr std::uint32_t cloud_seed = 12388U;
+    const scene::AssetAccess access{.exists = [this](const std::string_view path) {
+        return static_cast<bool>(filesystem_->stat(path)); }, .model = {}, .sha256 = {}, .particle_system = {}};
+    const std::vector<scene::AttachedEffect> points = scene::model_proxy_effects(access, *placed.model);
+    std::vector<animation::BonePose> bind;
+    if (!points.empty()) {
+        if (auto player = animation::Player::create(*placed.model))
+            if (auto pose = player.value().sample({})) bind = std::move(pose.value().bones);
+    }
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        if (!placed.model->proxies[index].visible) continue;
+        Item item;
+        item.role = placed.role;
+        item.object = placed.object;
+        item.record = placed.record;
+        item.model = placed.model_path;
+        item.mesh = points[index].proxy_name;
+        item.route = "particle_point";
+        const auto skip = [&](std::string cause) {
+            Item missing = item;
+            missing.cause = std::move(cause);
+            items_.push_back(std::move(missing));
+        };
+        if (points[index].resolved.empty()) {
+            skip("no model or particle file of this name");
+            continue;
+        }
+        const auto bytes = filesystem_->open(points[index].resolved);
+        if (!bytes) {
+            skip(core::format_diagnostic(bytes.error()));
+            continue;
+        }
+        const auto system = particles::load_alo(bytes.value(), points[index].resolved);
+        if (!system) {
+            skip(core::format_diagnostic(system.error()));
+            continue;
+        }
+        particles::EmitterFrame frame;
+        if (points[index].bone < bind.size()) {
+            const animation::Matrix& m = bind[points[index].bone].model_asset;
+            frame.origin = {m[12], m[13], m[14]};
+            frame.basis = {{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}};
+        }
+        particles::StillClouds clouds = particles::still_clouds(
+            system.value(), cloud_seed + static_cast<std::uint32_t>(index), frame);
+        for (std::string& cause : clouds.left_out) skip(std::move(cause));
+        for (particles::StillCloud& cloud : clouds.clouds) {
+            // Sprite texel times particle colour, added: what the vertex-coloured additive sky layer computes.
+            space::SceneSurface surface;
+            surface.mesh_name = cloud.emitter;
+            surface.shader = "MeshAdditiveVColor.fx";
+            surface.route = space::SceneRoute::meshadditive_vcolor;
+            surface.base_texture = cloud.texture;
+            surface.meshadditive = space::MeshAdditiveMaterial{
+                .color = {1.0F, 1.0F, 1.0F, 1.0F}, .uv_scroll_rate = {0.0F, 0.0F, 0.0F, 0.0F}};
+            cloud.geometry.source = placed.model->source;
+            Item layer = item;
+            layer.billboard = 0;
+            layer.shader = surface.shader;
+            upload(std::move(layer), surface, cloud.geometry, placed.transform, placed.model);
+        }
     }
 }
 

@@ -116,7 +116,8 @@ void fragment() {
         vec3 dp1perp = cross(face, dp1);
         vec3 tangent = dp2perp * duv1.x + dp1perp * duv2.x;
         vec3 bitangent = dp2perp * duv1.y + dp1perp * duv2.y;
-        float scale = inversesqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-20));
+        // 1e-20 as its bits: the engine writes a decimal constant with 14 places, so 1e-20 would reach the card as zero.
+        float scale = inversesqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), uintBitsToFloat(0x1e3ce508u)));
         vec4 normal_texel = texture(eawr_particle_normal, UV);
         vec3 texel = normal_texel.xyz * 2.0 - 1.0;
         // Texture v grows downward while the map's green axis points up.

@@ -1,5 +1,6 @@
 #include "unit_tables_support.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "eawr/units/note_source.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
 #include "../../src/sim/tactical/blast_internal.hpp"
 
@@ -8,6 +9,8 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -209,6 +212,55 @@ void ship_suitability_content() {
         expect(tables.units[0].collision_meshes == type.collision_meshes
             && eawr::units::content_identity(tables) == identity,
             "DG-36: binding/copying preserves raw geometry and its exact content identity");
+    }
+    {
+        // DG-36: types that use one shape at one scale share its placed triangles and tree; everything a type owns itself
+        // stays its own, and every type gets exactly what it gets when its table holds no other type.
+        const auto shape = [&](const std::int64_t shift) {
+            return eawr::units::IndexedCollisionTriangles{{point(raw(1 + shift), raw(2), raw(3)), point(raw(4), raw(2), raw(3)),
+                point(raw(1), raw(5), raw(3)), point(raw(2), raw(-6), raw(7))}, {{0, 1, 2}, {0, 2, 3}}};
+        };
+        const auto hull = shape(0), shield = shape(-3);
+        const auto type = [&](const char* id, const std::int64_t scale, const bool visible, const bool swapped) {
+            eawr::units::UnitType made;
+            made.id = id;
+            made.scale_factor = Fixed::from_raw(raw(scale));
+            made.collision = eawr::units::CollisionBounds{point(raw(-3), raw(-6), raw(1)), point(raw(6), raw(7), raw(8))};
+            made.collision_meshes = {{swapped ? "shield" : "hull", eawr::units::no_index, hull}, {swapped ? "hull" : "shield", 0, shield}};
+            made.collision_meshes[0].pose_visible = visible;
+            return made;
+        };
+        eawr::units::UnitTables tables;
+        tables.units = {type("Shape_Base", 2, true, false), type("Shape_Variant", 2, false, true), type("Shape_Larger", 3, true, false)};
+        const auto together = eawr::units::combat_table(tables);
+        expect(static_cast<bool>(together), "DG-36: the shared-shape fixture binds");
+        if (together) {
+            const auto of = [&](const char* id) { return together.value().find(eawr::assets::object_type_crc(id)); };
+            const auto *base = of("Shape_Base"), *variant = of("Shape_Variant"), *larger = of("Shape_Larger");
+            expect(base && variant && larger, "DG-36: every type of the shared-shape fixture has a profile");
+            if (base && variant && larger) {
+                for (std::size_t mesh = 0; mesh < 2; ++mesh) {
+                    expect(base->meshes[mesh].triangles.data() == variant->meshes[mesh].triangles.data()
+                            && base->meshes[mesh].nodes.data() == variant->meshes[mesh].nodes.data(),
+                        "DG-36: a variant with the same shape and scale shares the placed triangles and their tree");
+                    expect(base->meshes[mesh].triangles.data() != larger->meshes[mesh].triangles.data(),
+                        "DG-36: another scale is another placed shape");
+                }
+                expect(!base->meshes[0].shield && base->meshes[1].shield && variant->meshes[0].shield && !variant->meshes[1].shield
+                        && base->meshes[0].pose_visible && !variant->meshes[0].pose_visible,
+                    "DG-36: the shield flag and the pose flag stay with the type");
+                for (const auto& single : tables.units) {
+                    eawr::units::UnitTables alone;
+                    alone.units = {single};
+                    const auto separate = eawr::units::combat_table(alone);
+                    const auto* shared = of(single.id.c_str());
+                    expect(separate && separate.value().profiles[0].meshes == shared->meshes
+                            && separate.value().profiles[0].mesh_bounds == shared->mesh_bounds
+                            && separate.value().profiles[0].model_collision_radius == shared->model_collision_radius,
+                        "DG-36: sharing changes no triangle, tree, bound or radius");
+                }
+            }
+        }
     }
     // WWP-21: combat geometry does not depend on Space_Layer or movement constants.
     for (const auto kind : {UnitKind::ship, UnitKind::craft, UnitKind::squadron}) {
@@ -970,8 +1022,43 @@ void retail_value_rules() {
         expect(slowdown_motion && turn != slowdown_notes.end() && ends_with(turn->file, "gameconstants.xml") && turn->line,
             "#9052: a note already stamped from its constant keeps that source (got "
             + (turn == slowdown_notes.end() ? std::string("no note") : "file '" + turn->file + "'") + ")");
+        // #5297: durability and damage notes name their source too: a type's value its definition, a rule its
+        // GameConstants node, an omitted rule the file alone.
+        auto hurt = *loaded.tables;
+        const auto hull = std::find_if(hurt.units.begin(), hurt.units.end(), [](const auto& unit) {
+            return unit.hull && unit.hull->raw() > 0 && unit.source.line > 1;
+        });
+        expect(hull != hurt.units.end(), "#5297: the fixture has a type with a hull");
+        if (hull == hurt.units.end()) return;
+        hull->movement.max_speed = eawr::sim::math::Fixed::from_raw(-1);
+        for (auto& entry : hurt.constants.scalars)
+            if (entry.tag == "Engines_Disabled_Speed_Modifier") {
+                entry.value = eawr::sim::math::Fixed::from_integer(2).value();
+                entry.text = "2";
+            }
+        std::erase_if(hurt.constants.scalars, [](const auto& entry) { return entry.tag == "Depleted_Shield_Regen_Cap"; });
+        std::erase_if(hurt.constant_sources, [](const auto& row) { return row.tag == "Depleted_Shield_Regen_Cap"; });
+        eawr::core::LoadNoteBuffer hurt_buffer;
+        const auto hurt_table = eawr::units::durability_table(hurt, nullptr, &hurt_buffer);
+        expect(static_cast<bool>(hurt_table), "#5297: the clamped fixture binds durability");
+        eawr::core::LoadNoteCollector hurt_collector;
+        hurt_collector.merge(hurt_buffer);
+        const auto hurt_notes = hurt_collector.snapshot();
+        const auto hurt_note = [&](const std::string_view tag) {
+            return std::find_if(hurt_notes.begin(), hurt_notes.end(), [&](const auto& note) { return note.tag == tag; });
+        };
+        const auto speed = hurt_note("Max_Speed");
+        expect(speed != hurt_notes.end() && speed->object == hull->id && speed->file == hull->source.file
+            && speed->line == std::optional(hull->source.line) && speed->layer.mod_id == hull->source.layer,
+            "#5297: a type's durability clamp names the type's definition");
+        const auto engines = hurt_note("Engines_Disabled_Speed_Modifier");
+        expect(engines != hurt_notes.end() && ends_with(engines->file, "gameconstants.xml") && engines->line,
+            "#5297: a durability rule clamp names its GameConstants node");
+        const auto cap = hurt_note("Depleted_Shield_Regen_Cap");
+        expect(cap != hurt_notes.end() && ends_with(cap->file, "gameconstants.xml") && !cap->line,
+            "#5297: an omitted damage rule names the GameConstants file");
         auto cleared = *loaded.tables;
-        for (auto& unit : cleared.units) unit.source = {};
+        for (auto& unit : cleared.units) { unit.source = {}; unit.economy_sources.clear(); }
         for (auto& obstacle : cleared.obstacles) obstacle.source = {};
         cleared.constants_file = {};
         cleared.constant_sources.clear();
@@ -1011,6 +1098,31 @@ void squadron_container_health() {
         metadata.units[2].team_hull = Fixed::from_raw(raw(42));
         expect(eawr::units::content_identity(metadata) == eawr::units::content_identity(*loaded.tables),
             "WSQ-60: reporting metadata leaves the authoritative replay identity unchanged");
+    }
+}
+
+// WTA-21: a plan's Set_Targeting_Priorities can name any set of the registry, so every set loads although no type names one.
+// Data that names no set and has no registry reports nothing missing.
+void priority_sets_without_type_references() {
+    for (const bool registry : {true, false}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        constexpr std::string_view open = "<Targeting_Priority_Set>", close = "</Targeting_Priority_Set>";
+        for (auto at = xml.find(open); at != std::string::npos; at = xml.find(open, at))
+            xml.erase(at, xml.find(close, at) + close.size() - at);
+        write_fixture(tree.root, xml);
+        if (!registry) std::filesystem::remove(tree.root / "XML" / "TargetingPrioritySetFiles.xml");
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(loaded.tables.has_value(), "WTA-21: data whose types name no priority set loads");
+        if (!loaded.tables) continue;
+        const auto& tables = *loaded.tables;
+        expect(std::none_of(tables.units.begin(), tables.units.end(), [](const auto& unit) { return unit.targeting_priority_set_index != eawr::units::no_index; }),
+            "WTA-21: no type of this data names a priority set");
+        std::string names;
+        for (const auto& set : tables.priority_sets) names += set.id + ";";
+        expect(names == (registry ? "Fighter;Frigate;Unused;" : ""), "WTA-21: every set of the registry loads, in name order: " + names);
+        expect(std::none_of(tables.unresolved.begin(), tables.unresolved.end(), [](const auto& row) { return row.owner == "TargetingPrioritySet"; }),
+            "WTA-21: a registry nobody asks for is not reported missing");
     }
 }
 
@@ -1119,6 +1231,52 @@ void object_weapon_muzzles() {
     expect(with.tables && without.tables
             && eawr::units::content_identity(*with.tables) != eawr::units::content_identity(*without.tables),
         "WWP-47: muzzle bones enter content identity");
+}
+
+// #5382: each economy tag keeps the node that authored it, so a note about a mod's one tag names the mod's file.
+void economy_tag_sources() {
+    TempTree stock;
+    TempTree mod;
+    write_fixture(stock.root, units_xml("3600", "Unit_Select_Test"));
+    std::filesystem::create_directories(mod.root / "XML");
+    std::ofstream(mod.root / "XML" / "GameObjectFiles.xml")
+        << "<Game_Object_Files><File>Mod_Objects.xml</File></Game_Object_Files>";
+    auto objects = units_xml("3600", "Unit_Select_Test");
+    const std::string ship = "<SpaceUnit Name=\"Test_Frigate\">";
+    const auto at = objects.find(ship);
+    expect(at != std::string::npos, "#5382: the fixture has the frigate");
+    if (at == std::string::npos) return;
+    objects.insert(at + ship.size(), "\n<Tactical_Respawn_Time_In_Secs>90</Tactical_Respawn_Time_In_Secs>\n");
+    const auto line = static_cast<std::uint64_t>(std::count(objects.begin(), objects.begin() + static_cast<std::ptrdiff_t>(at), '\n')) + 2;
+    objects.insert(objects.rfind("</Objects>"), "\n<SpaceUnit Name=\"Test_Late_Frigate\"><Variant_Of_Existing_Type>Test_Frigate"
+        "</Variant_Of_Existing_Type><Capture_Point_Radius>5</Capture_Point_Radius></SpaceUnit>");
+    std::ofstream(mod.root / "XML" / "Mod_Objects.xml") << objects;
+    const std::array mounts{eawr::vfs::MountSpec{"mod", mod.root, "data", {}}, eawr::vfs::MountSpec{"base", stock.root, "data", {}}};
+    const auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "#5382: two layers mount");
+    if (!filesystem) return;
+    const auto catalog = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "#5382: two layers load");
+    if (!catalog) return;
+    eawr::units::LoadInput input;
+    input.catalog = &catalog.value().catalog;
+    input.filesystem = &filesystem.value();
+    input.types = {"Test_Late_Frigate"};
+    const auto loaded = eawr::units::load_unit_tables(input);
+    expect(static_cast<bool>(loaded), "#5382: the variant loads");
+    if (!loaded) return;
+    const auto* type = loaded.value().find("Test_Late_Frigate");
+    expect(type != nullptr, "#5382: the variant is in the tables");
+    if (type == nullptr) return;
+    const auto& inherited = eawr::units::economy_source(*type, "Tactical_Respawn_Time_In_Secs");
+    expect(inherited.layer == "mod" && inherited.file.ends_with("mod_objects.xml") && inherited.line == line,
+        "#5382: an inherited tag names the base's own node (got '" + inherited.file + "' line " + std::to_string(inherited.line)
+            + ", expected line " + std::to_string(line) + ")");
+    const auto& own = eawr::units::economy_source(*type, "Capture_Point_Radius");
+    expect(own.layer == "mod" && own.line > line, "#5382: the variant's own tag names the variant's node");
+    const auto& omitted = eawr::units::economy_source(*type, "Tactical_Build_Time_Seconds");
+    expect(omitted.file == type->source.file && omitted.line == type->source.line,
+        "#5382: an omitted tag names the type's definition");
 }
 
 void presentation_admission() {

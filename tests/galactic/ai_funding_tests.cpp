@@ -76,7 +76,19 @@ void flush_release() {
     l = must(f::fiscal(l, n(100), n(0), n(10)));
     // Category 1's unheld 30 leaves it; the 20 its goal holds stays; that 30 is split by the equal shares.
     expect(l.categories.at(1).cash == n(35) && l.categories.at(2).cash == n(65), "WGA-24 flushed money is redistributed at the fiscal cycle");
-    expect(l.categories.at(1).available_cash == n(15) && l.categories.at(2).available_cash == n(65), "WGA-24 flush keeps goal holdings");
+    expect(l.categories.at(1).available_cash == n(0) && l.categories.at(2).available_cash == n(50), "WGA-14 the fiscal cycle leaves available cash to the next maintenance");
+    l = must(f::begin_maintenance(l));
+    expect(l.categories.at(1).available_cash == n(35) && l.categories.at(2).available_cash == n(65), "WGA-12 maintenance makes the rebuilt totals available");
+    // The money of a removed goal's running purchases is not shared out again.
+    auto salvaged = seeded();
+    salvaged.last_interval = n(10);
+    salvaged = must(f::reserve(salvaged, request(1, n(20))));
+    salvaged = must(f::remove_goal_salvage(salvaged, 1, n(20)));
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        salvaged = must(f::fiscal(salvaged, n(100), n(0), n(10)));
+        expect(salvaged.dead_budget == n(20) && salvaged.categories.at(1).cash == n(30) && salvaged.categories.at(2).cash == n(50),
+            "WGA-15 dead-goal money stays out of the categories");
+    }
 }
 void reservations() {
     auto l = seeded();
@@ -91,12 +103,22 @@ void reservations() {
     rejects([&] { return f::reserve(l, request(2, n(50))); }, f::diagnostic_codes::insufficient_funding, "oversubscribed activation rejected");
     expect(must(f::reserve(l, r)) == l, "WGA-22 once per reassessment pass");
     auto fiscal = must(f::fiscal(l, n(200), n(100), n(10)));
-    expect(fiscal.goals.at(1).accumulated == n(50) && fiscal.goals.at(1).remaining == n(0), "WGA-14 fiscal accumulation and time clamp");
-    expect(fiscal.categories.at(1).cash == n(100) && fiscal.categories.at(1).available_cash == n(0), "WGA-14/15 funded cash protected");
+    expect(fiscal.goals.at(1).accumulated == n(0) && fiscal.goals.at(1).remaining == n(0), "WGA-14 a goal with funding time left banks no income; time clamp");
+    // Category 1 keeps its goal's 50 income and 50 capital; the 50 income nobody reserved follows the equal shares.
+    expect(fiscal.categories.at(1).cash == n(125) && fiscal.categories.at(2).cash == n(75) && fiscal.categories.at(1).available_cash == n(0),
+        "WGA-14/15 goal income stays in its category, unreserved income is shared out");
+    auto unallocated = l;
+    unallocated.goals.at(1).unallocated = n(70);
+    unallocated = must(f::fiscal(unallocated, n(200), n(100), n(10)));
+    expect(unallocated.goals.at(1).accumulated == n(20) && unallocated.categories.at(1).cash == n(125), "WGA-14 with time left the goal banks its unallocated budget above its income");
+    auto expired = l;
+    expired.goals.at(1).remaining = n(0);
+    fiscal = must(f::fiscal(expired, n(200), n(100), n(10)));
+    expect(fiscal.goals.at(1).accumulated == n(50) && fiscal.categories.at(1).cash == n(125), "WGA-14 a goal out of funding time banks its income");
     fiscal = must(f::begin_maintenance(fiscal));
     expect(fiscal.goals.at(1).capital == n(0) && fiscal.goals.at(1).accumulated == n(50), "WGA-12 savings survive reassessment");
     fiscal = must(f::reserve(fiscal, request(1, n(40))));
-    expect(fiscal.goals.at(1).accumulated == n(40) && fiscal.categories.at(1).available_cash == n(60), "WGA-22 surplus returned");
+    expect(fiscal.goals.at(1).accumulated == n(40) && fiscal.categories.at(1).available_cash == n(85), "WGA-22 surplus returned");
     auto horizon = seeded(); horizon.last_interval = n(10);
     horizon = must(f::reserve(horizon, {7, 1, n(20), n(90), n(0), {}}));
     expect(horizon.goals.at(7).remaining == n(0), "WGA-346 constructor zero limit is distinct from feasibility interval floor");
@@ -123,6 +145,10 @@ void reservations() {
     proportional.categories.at(1).income = proportional.categories.at(1).available_income = n(5);
     proportional = must(f::reserve(proportional, request(1, n(75))));
     proportional = must(f::reserve(proportional, request(2, n(25))));
+    proportional.goals.at(1).remaining = proportional.goals.at(2).remaining = n(0);
+    auto partial = proportional; partial.categories.at(1).income = n(10);
+    partial = must(f::fiscal(partial, n(200), n(100), n(10)));
+    expect(partial.goals.at(1).accumulated == ratio(25, 2) && partial.goals.at(2).accumulated == ratio(25, 2), "WGA-14 the goal share is taken of the whole category income");
     proportional = must(f::fiscal(proportional, n(200), n(100), n(10)));
     expect(proportional.goals.at(1).accumulated == n(25) && proportional.goals.at(2).accumulated == n(25), "WGA-14 proportional reserved income, distinct from capital");
     auto ordered = seeded(); ordered.last_interval = n(10);
@@ -205,6 +231,7 @@ void fiscal_and_templates() {
     auto tiny = seeded(n(0)); tiny.last_interval = n(10);
     tiny.categories.at(1).income = tiny.categories.at(1).available_income = n(1);
     tiny = must(f::reserve(tiny, request(1, n(1))));
+    tiny.goals.at(1).remaining = n(0);
     tiny = must(f::fiscal(tiny, ratio(1, 100000), ratio(1, 100000), n(10)));
     expect(tiny.goals.at(1).accumulated == ratio(1, 10000), "WGA-14 minimum positive funding increment");
     auto protected_l = seeded(); protected_l.last_interval = n(10);

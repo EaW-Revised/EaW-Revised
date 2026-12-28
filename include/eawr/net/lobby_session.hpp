@@ -27,8 +27,13 @@ inline constexpr std::uint8_t lobby_mods_refresh_kind = 102;
 // Host to guests (campaign rooms): which players have finished checking the host's mods, so every lobby can say who is still
 // checking. Display only; nothing in the match or a save reads it. Frame: kind, count, then (peer, done) byte pairs.
 inline constexpr std::uint8_t lobby_mod_review_state_kind = 103;
-// Every lobby frame carries this version after its kind byte. 5 adds effective skirmish content at admission; 6 adds the host report of who finished checking mods (kind 103).
-inline constexpr std::uint32_t lobby_wire_version = 6;
+// Guest to host (campaign rooms), while the guest reviews the host's mods: whether its "Mods differ" prompt is open (#9009). It tells
+// "still comparing files" from "waits for the player's answer". Display only. Frame: kind, then one byte 0 or 1.
+inline constexpr std::uint8_t lobby_mod_prompt_kind = 107;
+// Every lobby frame carries this version after its kind byte. 5 adds effective skirmish content at admission; 6 adds the host report of
+// who finished checking mods (kind 103); 7 adds the guest's open mod prompt (kind 107), which an older host would refuse as malformed.
+// Version 8 adds each selection's autofire preference (AB-45).
+inline constexpr std::uint32_t lobby_wire_version = 8;
 using LobbyDigest = std::array<std::uint8_t, 32>;
 
 enum class LobbyPhase : std::uint8_t { staging, starting, committed, closed };
@@ -37,11 +42,15 @@ enum class LobbyReason : std::uint8_t {
     not_ready, frozen, chat_limit, setup_failed, left, kicked, host_closed,
     link_closed, resource_limit, recovery_unavailable,
     // Online room mesh (slice N4): their diagnostics are EAWR-NET-1762 and EAWR-NET-1764 (the 1760..1779 range), not 1600+n.
-    pair_unreachable, mesh_incomplete
+    pair_unreachable, mesh_incomplete,
+    // Host-only start cancellation. The notice carries the frozen names still outstanding.
+    load_timeout
 };
 struct LobbySelection {
     std::string name, faction;
     std::uint32_t colour{}, team{}, slot{};
+    // AB-45: the seat's own "abilities default to autofire" preference; the room agrees it like any choice.
+    bool autofire{true};
     friend bool operator==(const LobbySelection&, const LobbySelection&) = default;
 };
 struct LobbySeat {
@@ -71,6 +80,9 @@ struct LobbySnapshot {
     std::optional<core::PreparedContentIdentity> content{}; // Effective skirmish inputs, checked on the first snapshot and before freeze.
     friend bool operator==(const LobbySnapshot&, const LobbySnapshot&) = default;
 };
+// What a host's configure_game does to the acceptances: what the change itself calls for (docs/net-online-lobby.md, Ready), or always
+// withdraw them (a saved game was applied, whatever it changed).
+enum class LobbyReadyEffect : std::uint8_t { by_change, reset };
 enum class LobbyAction : std::uint8_t { select, ready, unready, leave, snapshot };
 struct LobbyRequest {
     std::string room;
@@ -150,6 +162,10 @@ using LobbyFrame = std::variant<LobbySnapshot, LobbyRequest, LobbyChatRequest, L
 [[nodiscard]] core::Diagnostic lobby_diagnostic(LobbyReason reason, std::string message);
 [[nodiscard]] core::Result<void> validate_lobby_content(const core::PreparedContentIdentity& host,
     const core::PreparedContentIdentity& local);
+// #11308: the refusal of a room whose selected map this computer lacks. Names the map file, never its folder. A guest reports
+// it to the host before it leaves, like a content refusal; `is_lobby_missing_map` is the one test for it on every side.
+[[nodiscard]] core::Diagnostic lobby_missing_map_diagnostic(std::string_view map);
+[[nodiscard]] bool is_lobby_missing_map(const core::Diagnostic& diagnostic);
 
 // #6045: a hook that needs minutes of local work (a Galactic Conquest campaign derivation) runs it on a worker thread and
 // answers this diagnostic until the work has finished. The room stays serviced meanwhile: the host's `start` records a
@@ -203,6 +219,9 @@ struct LobbyHooks {
     std::function<bool(MessageTransport&, const LobbySnapshot&, const Received&, std::uint64_t)> application_frame;
     // Returns true only for a changed host selection; the room clears all readiness.
     std::function<bool(MessageTransport&, const LobbySnapshot&, std::uint64_t)> application_pump;
+    // Optional, host side: true when the room is settled without anybody's acceptance (a saved game every player has restored: there is
+    // nothing left to choose). The room then counts every seat as ready. Asked during staging, after application_pump.
+    std::function<bool(const LobbySnapshot&)> acceptance_settled;
     // Trusted mode provider maps ephemeral peers onto saved logical seats.
     std::function<core::Result<std::vector<SetupSeat>>(const LobbySnapshot&, const std::vector<SetupSeat>&)> bind_setup_seats;
 
@@ -283,7 +302,8 @@ public:
     [[nodiscard]] core::Result<void> assign(PeerIndex peer, LobbySelection selection,
         sim::tactical::PlayerId player, std::uint64_t revision);
     // Host commits repaired map/options and owner choices as one validated revision.
-    [[nodiscard]] core::Result<void> configure_game(LobbyGame game, std::vector<LobbySeat> assignments, std::uint64_t revision);
+    [[nodiscard]] core::Result<void> configure_game(LobbyGame game, std::vector<LobbySeat> assignments, std::uint64_t revision,
+        LobbyReadyEffect effect = LobbyReadyEffect::by_change);
     [[nodiscard]] core::Result<void> set_game(LobbyGame game, std::uint64_t revision);
     [[nodiscard]] core::Result<void> request(LobbyAction action, std::uint64_t revision,
         LobbySelection selection = {});
@@ -308,6 +328,9 @@ public:
     [[nodiscard]] core::Result<void> start(std::uint64_t revision);
     [[nodiscard]] bool start_pending() const;
     core::Result<void> cancel_start();
+    // The viewer has taken the frozen room into a battle. Return everyone to the
+    // lobby browser together, including transports whose roster cannot reopen.
+    [[nodiscard]] core::Result<void> expire_skirmish_load(bool host_loaded);
     // Joiner: the room is frozen for Start but the local setup waits for the asynchronous offer hook.
     [[nodiscard]] bool setup_pending() const;
     [[nodiscard]] core::Result<void> accept_setup(); // Separate explicit SetupSession::accept.

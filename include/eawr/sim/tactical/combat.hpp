@@ -59,6 +59,10 @@ struct InaccuracyRow {
     friend constexpr bool operator==(const InaccuracyRow&, const InaccuracyRow&) noexcept = default;
 };
 
+// WLEN-16: the projectile categories a weather accuracy table is read by; any other category reads the Default entry.
+enum class ShotCategory : std::uint8_t { other, laser, missile, rocket, mptl_rocket, grenade, bomb, static_bomb, light_saber };
+inline constexpr std::size_t shot_category_count = 9;
+
 // The projectile a weapon fires (#74, docs/behaviour/space-damage.md). A weapon without one fires
 // shots that are events only, as before #74.
 struct ShotProfile {
@@ -99,6 +103,8 @@ struct ShotProfile {
     std::uint32_t appearance_delay_frames{}; // WAD-37/40: no movement before expiry; visible on expiry
     math::Fixed damage_delay{}; // WAD-26: positive per-delivery override
     bool damages_random_hardpoints{}; // WAD-27: every delivery redirects to a random live destroyable hardpoint
+    math::Fixed acceleration{}; // WPJ-08: Projectile_Acceleration_Per_Frame, either sign
+    ShotCategory category{ShotCategory::other}; // WLEN-19
     friend bool operator==(const ShotProfile&, const ShotProfile&) = default;
 };
 
@@ -111,6 +117,20 @@ struct HolderShotProfile {
     TypeId holder{};
     std::optional<ShotProfile> shot{};
     friend bool operator==(const HolderShotProfile&, const HolderShotProfile&) = default;
+};
+
+// WDP-01..07: the places a weapon's bones take while its unit's DEPLOY or UNDEPLOY clip plays. The loader
+// poses the skeleton at every clip frame and keeps only the weapon bones, in the same unit frame as the
+// weapon's bind points, merging consecutive frames that leave every weapon bone where it was.
+struct WeaponBonePose {
+    math::Vec3 fire_a{};
+    math::Vec3 fire_b{};
+    std::vector<math::Vec3> muzzles{};
+    // WDP-07: set for a deployed land object weapon, whose rockets leave along the axes and whose turret turns
+    // about the posed bones. A space clip leaves both empty: those weapons keep their bind axes.
+    std::vector<math::Vec3> muzzle_axes{};
+    std::optional<ManualTurretProfile> object_turret{};
+    friend bool operator==(const WeaponBonePose&, const WeaponBonePose&) = default;
 };
 
 struct WeaponProfile {
@@ -139,6 +159,7 @@ struct WeaponProfile {
     // RFL-15: each muzzle bone's bind-frame x axis in the unit's frame, unit length, parallel to
     // muzzles; zero for a bone without a usable frame. A ROCKET shot leaves along it.
     std::vector<math::Vec3> muzzle_axes{};
+    std::optional<WeaponBonePose> deployed{}; // WDP-07: the last DEPLOY frame, used while the land unit stands deployed
     // Fire_Bone_A's bind-frame x, y and z axes in the unit's frame, orthonormal: a fixed
     // hardpoint's cone opens along x, its width about z and its height toward z (W-07). Without
     // them (no fire bone frame) the cone is measured in the unit's own frame.
@@ -373,16 +394,6 @@ struct DestructionSurvivorProfile {
     friend bool operator==(const DestructionSurvivorProfile&, const DestructionSurvivorProfile&) = default;
 };
 
-// WDP-01..06: the places a weapon's bones take while its unit's DEPLOY or UNDEPLOY clip plays. The loader
-// poses the skeleton at every clip frame and keeps only the weapon bones, in the same unit frame as the
-// bind points above, merging consecutive frames that leave every weapon bone where it was.
-struct WeaponBonePose {
-    math::Vec3 fire_a{};
-    math::Vec3 fire_b{};
-    std::vector<math::Vec3> muzzles{};
-    friend bool operator==(const WeaponBonePose&, const WeaponBonePose&) = default;
-};
-
 // From `from_frame` (clip frame, inclusive) until the next segment: one pose per weapon of the profile.
 struct DeployPoseSegment {
     std::uint32_t from_frame{};
@@ -454,6 +465,11 @@ struct CombatProfile {
     bool redirect_damage_to_teammates{}; // WHE-64
     math::Fixed passive_missile_shield_radius{}; // WPJ-17: always-on source
     math::Fixed ranged_target_z_adjust{}; // WWP-72/WPJ-17: world Z aim and defence offset
+    bool has_ranged_target_z_adjust{}; // LR6-18: flight distinguishes authored zero from omission
+    [[nodiscard]] math::Fixed flight_target_adjustment() const noexcept {
+        return has_ranged_target_z_adjust || ranged_target_z_adjust != math::Fixed{}
+            ? ranged_target_z_adjust : math::Fixed::from_raw(6 * math::Fixed::scale);
+    }
     math::Fixed fire_inaccuracy_fixed_radius{}; // DG-24: as authored; 0 keeps the per-category rows
     bool valid_target{true}; // WCC-25: Is_Valid_Target defaults true
     bool special_weapon{}; // WCC-25: SPECIAL_WEAPON targets require the star-base exception
@@ -471,6 +487,14 @@ struct CombatProfile {
     bool target_stealth{}; // WST-07: Target_Stealth_Units; sees and shoots stealthed enemies
     math::Fixed stealth_detection_range{}; // WST-08: Space_FOW_Reveal_Range of a target_stealth type, else 0
     std::uint64_t attack_category_restrictions{}; // WTA-29: unit-level category refusal
+    bool squashable{}, squashable_by_supercrusher{}, supercrusher{};
+    std::uint32_t squash_damage_type{no_type_index};
+    DamageKind squash_damage_kind{DamageKind::unspecified}; // LC-25, UA-07: presentation only
+    std::vector<CollisionBox> crusher_boxes{};
+    [[nodiscard]] bool can_crush(const CombatProfile& target) const noexcept {
+        return squash_damage_type != no_type_index && (target.squashable || (supercrusher && target.squashable_by_supercrusher));
+    }
+    bool turns_limited_turrets{true}; // LC-31: Should_Cause_Limited_Turrets_To_Turn, as a target
     // WCC-15: Targeting_Stickiness_Time_Threshold in seconds; 0 when not authored (debug build).
     math::Fixed stickiness{};
     // WDP-01: present only on a type whose SPOILER_LOCK clips move a weapon bone off its bind point.
@@ -519,6 +543,7 @@ struct CombatTable {
     // name a set. A name is looked up case-insensitively.
     std::vector<std::string> priority_set_ids{};
     std::vector<FactionId> pad_neutral_factions{}; // WHZ-51: authored neutral factions for ordinary combat
+    std::vector<FactionId> land_scattering_factions{}; // LC-110: Scatters_From_Crushers, sorted
     std::vector<TypeId> unit_ai_types{}; // WTA-29: sorted type admission, including team containers
     // Metadata only: team companies are never inserted into the active combat profiles.
     std::vector<CombatProfile> retaliation_team_types{}; // WTA-29: strictly increasing type_id
@@ -541,7 +566,8 @@ struct CombatTable {
 // Our safety bound, not a retail limit (FoC keeps weapons in a growable list). The old 255 cap
 // made Executor-class ships with hundreds of weapons invalidate the combat table.
 inline constexpr std::size_t max_weapons_per_type = 65535;
-// Ranges, cone angles and point offsets the rules accept, in whole source units.
+// Point offsets, radii and other geometry the rules accept, in whole source units. Weapon ranges, attack distances and a
+// shot's reach have no such bound (DEV-47): the loader keeps them as authored and holds only a value near the Q24 edge.
 inline constexpr std::int64_t max_combat_distance = std::int64_t{1} << 18;
 inline constexpr std::uint32_t max_recharge_hundredths = 100 * 3600;
 // W-06a: the object weapon's recharge adds a synchronized draw of 0 to this many frames.
@@ -559,7 +585,7 @@ inline constexpr std::int64_t frame_tolerance_raw = std::int64_t{1} << 12;
 
 // Fails with EAWR-SIM-0305 unless type IDs strictly increase, every priority set index exists,
 // set rows strictly increase, a type has at most max_weapons_per_type (65535) weapons, hardpoint indices are below max_hardpoints_per_type,
-// ranges and attack distances are in [0, max_combat_distance], cones in [0, 720], recharge
+// ranges and attack distances are not negative, cones in [0, 720], recharge
 // bounds ordered and at most max_recharge_hundredths, pulse counts at least 1, AI combat powers
 // in [0, max_weapon_combat_power] and points within max_combat_distance on each axis.
 [[nodiscard]] core::Result<void> validate_combat(const CombatTable& table);
@@ -595,6 +621,7 @@ inline constexpr std::uint32_t energy_phase_slot = 0xffff0002U;  // spawn: the e
 inline constexpr std::uint32_t station_upgrade_phase_slot = 0xfffe0009U; // WSL-31, coordinator-reserved
 inline constexpr std::uint32_t rocket_path_slot = 0xfffe0010U; // RFL-03, coordinator-reserved
 inline constexpr std::uint32_t opening_arrival_slot = 0xfffe0014U; // OA-04: the opening arrival's head start
+inline constexpr std::uint32_t land_attack_variant_slot = 0xfffe001aU; // UA-16, coordinator-reserved: drawn by the view only
 inline constexpr std::uint32_t spawn_slot_flag = 0x80000000U;    // | weapon index: initial countdown
 
 // --- Hardpoint opportunity service (space-targeting R-01 to R-15) -----------------------------
@@ -628,8 +655,11 @@ public:
     [[nodiscard]] virtual PlayerRelation relation(std::size_t player_index) const = 0;
     // R-05: the parent is in a nebula and fogged to that player.
     [[nodiscard]] virtual bool nebula_fogged(std::size_t player_index) const = 0;
-    // R-07: the player's broad-phase candidates in authoritative order.
-    [[nodiscard]] virtual std::vector<OpportunityCandidate> candidates(std::size_t player_index) = 0;
+    // R-07: the player's broad-phase candidates in authoritative order, valid until the next call.
+    [[nodiscard]] virtual std::span<const EntityId> candidates(std::size_t player_index) = 0;
+    // One of them, asked for when the scan reaches it (R-08). A pure lookup: no draw, no side effect. The priority and
+    // the fire flag of a candidate that is unsuitable or ineligible may keep their defaults.
+    [[nodiscard]] virtual OpportunityCandidate candidate(EntityId id) const = 0;
     // R-10, R-11: whether the candidate has an acceptable aim point (may draw).
     [[nodiscard]] virtual bool aim_acceptable(const OpportunityCandidate& candidate) = 0;
     // R-02, R-12: a firing attempt; on success the world records the shot.
@@ -806,6 +836,9 @@ struct CombatEvent {
     // passes the attacker filter. The AI books it as threat. Excluded from canonical event encoding.
     math::Fixed threat_lost{};
     bool threat_tracked{};
+    // WABS-07: an Absorb_Blaster handler took this redirected hit without raising the hull, so no handler sound plays.
+    // Presentation only, excluded from canonical event encoding.
+    bool absorbed_full{};
     friend constexpr bool operator==(const CombatEvent&, const CombatEvent&) noexcept = default;
 };
 

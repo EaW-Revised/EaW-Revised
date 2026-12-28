@@ -3,6 +3,11 @@
 #include "gns_transport_impl.hpp"
 #include "eawr/net/mesh_policy.hpp"
 
+namespace eawr::net::gns_detail {
+// Pause before a second repair or entry dial; it doubles each time.
+inline constexpr std::chrono::milliseconds gns_repair_redial_pause{500};
+} // namespace eawr::net::gns_detail
+
 namespace eawr::net {
 #if EAWR_HAS_GNS
 // Room mesh: one pair link per remote roster slot (docs/net-online-npeer.md, sections 2-3). The introduction service
@@ -34,6 +39,18 @@ struct GnsTransport::Mesh {
         // Dialer side: dials made this epoch, and when the next one may start after an attempt died before it opened.
         unsigned repair_dials{};
         std::optional<Clock::time_point> repair_retry_after;
+        // Seat handover (gns_transport_handover.cpp). entering: a pair of the seat's new occupant that has not opened yet. It
+        // has its own deadline and dials, apart from the shared repair stretch, so a newcomer cannot use up anybody's repair.
+        bool entering{}, entry_seen{};
+        // The one link between the host and a newcomer that opens without a pair proof. Spent by the first attempt.
+        bool keyless{};
+        // The host named this occupant and the relay's roster has not shown it yet.
+        bool announced{};
+        std::optional<Clock::time_point> entry_deadline;
+        // The roster shows an identity the host never announced: the seat is set aside since then.
+        std::optional<Clock::time_point> aside_since;
+        // Proof epoch of this one pair since its handover; 0 for a pair of the original roster.
+        std::uint64_t pair_epoch{};
         std::uint64_t generation{};
         std::array<std::uint8_t, gns_pair_secret_size> secret{};
         std::optional<Clock::time_point> expect_until;
@@ -45,6 +62,7 @@ struct GnsTransport::Mesh {
     };
     std::array<Slot, max_match_seats> slot;
     bool locked{}, closing{};
+    bool entered{}; // this member came in after Lock (enter_room)
     std::optional<std::pair<std::uint64_t, std::uint32_t>> roster_lock;
     std::optional<TcpRejoinAuth> repair_auth;
     std::uint64_t attachment_epoch{};
@@ -103,7 +121,8 @@ struct GnsTransport::Mesh {
     // ---- control messages ----
     static void put(Bytes& bytes, std::uint32_t value);
     bool queue_control(PeerIndex to, Bytes bytes);
-    static std::array<std::uint8_t, gns_pair_secret_size> random_secret();
+    // Empty when the OS random generator failed: the caller ends the room rather than hand out a weak secret.
+    std::optional<std::array<std::uint8_t, gns_pair_secret_size>> random_secret();
     void send_grant(PeerIndex to, PeerIndex remote, bool dial_flag, const std::array<std::uint8_t, gns_pair_secret_size>& secret);
     // reason 1 (could not connect to `other`) carries the failing pair's own reason code and relay flag.
     void send_vacated(PeerIndex to, PeerIndex seat, std::uint8_t reason, PeerIndex other, unsigned code = 0, bool relay = false);
@@ -155,6 +174,17 @@ struct GnsTransport::Mesh {
     // credentials) and the grace starts over. `serial` identifies the reattachment; `quiet` keeps pairs already reported lost
     // from being reported again.
     void rearm(std::uint64_t serial, bool quiet);
+    // ---- seat handover ----
+    // Both ends of a pair use the newer of the match's epoch and the pair's own one.
+    std::uint64_t proof_epoch(PeerIndex remote) const;
+    void sync_locked_slot(PeerIndex seat, const GnsRoomSlot& now);
+    core::Result<void> hand_over(GnsSeatHandover handover);
+    core::Result<void> enter(TcpRejoinAuth keys, std::uint64_t epoch, std::vector<std::string> identities);
+    void entry_tick();
+    void entry_opened(PeerIndex remote);
+    // An attempt of an entering pair ended before it opened.
+    void entry_lost(PeerIndex remote, unsigned code);
+    void entry_give_up(PeerIndex remote, unsigned code);
     void release_listener();
     void close();
     void cancel();

@@ -82,5 +82,7 @@ try {
     Say ("EAWR-RELEASE viewer-dll {0}" -f (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant())
     Say 'EAWR-RELEASE debug-build-ok'
 } finally {
+    # The label goes before the slot does (#1026).
+    Remove-Item -LiteralPath (Join-Path $Base $ownerName) -Force -ErrorAction SilentlyContinue
     $lock.Dispose()
 }

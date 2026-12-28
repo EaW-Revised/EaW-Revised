@@ -6,6 +6,7 @@
 #include "render_profile_viewport.hpp"
 
 #include "family_textures.hpp"
+#include "missing_texture.hpp"
 #include "galactic/planet_effect_defaults.hpp"
 #include "space_populate_internal.hpp"
 #include "compose_texture_cache.hpp"
@@ -55,25 +56,9 @@ namespace {
 // frozen P0 hemisphere constants.
 [[nodiscard]] GodotRenderer::LightingState space_populate_detail::lighting_state(const SpacePopulation::Options& options,
                                                           const float max_distance) {
-    GodotRenderer::LightingState state;
+    auto state = space_shadow_settings(active_render_profile(), max_distance);
     state.shadows = options.shadows;
     state.shadow_floor = {options.environment.shadow.r, options.environment.shadow.g, options.environment.shadow.b};
-    state.shadow_max_distance = max_distance;
-    const auto quality = shadow_settings(active_render_profile(), true);
-    state.shadow_atlas_size = quality.atlas_size;
-    state.shadow_filter = quality.high_filter ? GodotRenderer::ShadowFilter::soft_high
-                                            : GodotRenderer::ShadowFilter::soft_medium;
-    // Four blended cascades keep the profile's near split depths while the
-    // last cascade covers space's longer reach (#231). Godot scales the PCF
-    // kernel and depth bias by blur: its RenderingServer default of zero
-    // disables both (#667). Use the land path's small effective depth bias
-    // so lit hulls clear self-shadow acne without detaching contact shadows.
-    state.shadow_layout = GodotRenderer::ShadowLayout::parallel_4_splits;
-    state.shadow_split_offsets = quality.split_offsets;
-    state.shadow_blend_splits = true;
-    state.shadow_blur = 1.0F;
-    state.shadow_bias = 0.05F;
-    state.shadow_normal_bias = 5.0F;
     lighting::IrradianceMatrices matrices;
     lighting::IrradianceMatrices fill;
     lighting::Vec3 toward{};
@@ -131,12 +116,17 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         if (!effect_missing && !texture_path.empty()) {
             // #5989: a single-level hull texture of an opaque ship material gets its mip chain from the texture read-ahead.
             const scene::TextureProcessing processing = space_base_processing_for(selector);
-            texture = textures.get(ComposeTextureCache::key(texture_path, processing), [&]() -> std::optional<assets::Texture> {
+            texture = textures.get(textures.adapter_key(texture_path, processing), [&]() -> std::optional<assets::Texture> {
                 auto decoded = textures.decode(filesystem, texture_path, processing);
-                return decoded ? std::move(decoded.value()) : placeholder_texture();
+                return decoded ? std::move(decoded.value()) : report_missing_texture(texture_path);
             });
         }
-        if (!texture) texture = std::make_shared<const assets::Texture>(placeholder_texture());
+        if (!texture && !effect_missing) for (const assets::MaterialParameter& parameter : submesh.parameters) {
+            const auto* name = std::get_if<std::string>(&parameter.value);
+            if (name && !name->empty() && ieq(parameter.name, "BaseTexture"))
+                texture = std::make_shared<const assets::Texture>(report_missing_texture(*name));
+        }
+        if (!texture) texture = std::make_shared<const assets::Texture>(untextured_texel());
         profile.emplace(core::load_profile::Phase::surface_material_build);
         MaterialDescription material{
             .schema_version = MaterialDescription::current_schema_version,
@@ -177,7 +167,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
                 for (const auto& [name, chain] : binding_chains) {
                     if (name == declared) { processing = chain; break; }
                 }
-                return textures.get(ComposeTextureCache::key(path, processing), [&]() -> std::optional<assets::Texture> {
+                return textures.get(textures.adapter_key(path, processing), [&]() -> std::optional<assets::Texture> {
                     auto decoded = textures.decode(filesystem, path, processing);
                     if (!decoded) return std::nullopt;
                     return std::move(decoded.value());
@@ -194,7 +184,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
             : renderer.upload_cached(next_asset,
                 ModelUpload{loaded.value(),
                     ModelSurface{mesh_index, submesh_index, force_visible}},
-                texture, material, family_textures);
+                texture, material, family_textures, textures.for_mount(filesystem));
         renderer.stream_uploads(false);
         upload_timer.reset();
         if (!uploaded) {
@@ -204,6 +194,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         }
         profile.reset();
         const sim::AssetId asset = next_asset++;
+        if (!scene::model_casts_shadow(model)) renderer.set_casts_shadows(asset, false);
         const bool translated = renderer.translated_asset(asset);
         return register_surface_upload(asset, model, mesh_index, submesh_index,
             translated ? RenderPass::opaque : material.pass, !translated && legacy::reads_effect_time(material));
@@ -303,7 +294,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
                 return std::nullopt;
             }
             if (MenuTimeline::enabled()) MenuTimeline::detail_add("planet texture " + path);
-            const auto held = textures.get(ComposeTextureCache::key(path, scene::TextureProcessing::colour_mip_chain),
+            const auto held = textures.get(textures.adapter_key(path, scene::TextureProcessing::colour_mip_chain),
                 [&]() -> std::optional<assets::Texture> {
                     auto decoded = textures.decode(filesystem, path, scene::TextureProcessing::colour_mip_chain);
                     if (!decoded) return std::nullopt;
@@ -326,7 +317,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
                 for (const scene::TextureBinding& named : resolved)
                     if (ieq(named.parameter, binding)) path = named.resolved;
                 if (path.empty()) return false;
-                const auto held = textures.get(ComposeTextureCache::key(path, scene::TextureProcessing::colour_mip_chain),
+                const auto held = textures.get(textures.adapter_key(path, scene::TextureProcessing::colour_mip_chain),
                     [&]() -> std::optional<assets::Texture> {
                         auto decoded = textures.decode(filesystem, path, scene::TextureProcessing::colour_mip_chain);
                         if (!decoded) return std::nullopt;
@@ -338,15 +329,18 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
             },
             [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });
         profile.emplace(core::load_profile::Phase::surface_renderer_upload);
-        const auto uploaded = renderer.upload(next_asset,
-            ModelUpload{loaded.value(), ModelSurface{mesh_index, submesh_index, false}}, *primary, plan.material, extra);
+        const auto uploaded = renderer.upload_cached(next_asset,
+            ModelUpload{loaded.value(), ModelSurface{mesh_index, submesh_index, false}}, primary, plan.material, extra,
+            textures.for_mount(filesystem));
         if (!uploaded) {
             reject_upload(identity + " shader Planet.fx: " + core::format_diagnostic(uploaded.error()));
             return std::nullopt;
         }
         profile.reset();
         const sim::AssetId asset = next_asset++;
-        return register_surface_upload(asset, model, mesh_index, submesh_index, plan.material.pass, false);
+        if (!scene::model_casts_shadow(model)) renderer.set_casts_shadows(asset, false);
+        // GPR-05: the planet's clouds run on the effect clock.
+        return register_surface_upload(asset, model, mesh_index, submesh_index, plan.material.pass, true);
     }
 
 std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
@@ -363,19 +357,10 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
         const bool effect_missing = scene::missing_material_effect(cache.access(), submesh.shader);
         const bool texture_free = effect_missing
             || shield_name_equal(submesh.shader, legacy::mesh_shield::farseer_family.program);
-        MaterialDescription material = meshshield_material(submesh, neutral_distortion);
-        if (effect_missing) {
-            const auto& selector = scene::missing_effect_selector();
-            material.route = MaterialRoute::legacy_effect;
-            material.pass = RenderPass::opaque;
-            material.program = std::string(selector.program);
-            material.technique = std::string(selector.technique);
-            material.pass_name = std::string(selector.pass);
-            material.bindings.clear();
-        }
-        std::optional<assets::Texture> base;
+        const MaterialDescription material = meshshield_material(submesh, neutral_distortion, effect_missing);
+        std::shared_ptr<const assets::Texture> base;
         std::vector<GodotRenderer::BindingTexture> extra;
-        if (texture_free) base = placeholder_texture();
+        if (texture_free) base = std::make_shared<const assets::Texture>(untextured_texel());
         if (!texture_free) for (const std::string_view binding : {std::string_view("BaseTexture"), std::string_view("WaveTexture"),
                                                std::string_view("DistortionTexture")}) {
             const MaterialBinding* found = nullptr;
@@ -404,24 +389,33 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
             }
             // #6725: the shell's three textures get the plain chain from the initial compose's read-ahead (its loader
             // builds it for a texture nobody offered); a shell composed during the battle has no read-ahead and keeps the
-            // texture as decoded.
-            auto decoded = textures.decode(filesystem, path, scene::TextureProcessing::colour_mip_chain);
-            if (!decoded) {
-                status = std::string(binding) + " " + path + ": " + core::format_diagnostic(decoded.error());
+            // texture as decoded. Most ship types name the same three textures: held like a hull's, not decoded per type.
+            std::string failure;
+            auto held = textures.get(textures.adapter_key(path, scene::TextureProcessing::colour_mip_chain),
+                [&]() -> std::optional<assets::Texture> {
+                    auto decoded = textures.decode(filesystem, path, scene::TextureProcessing::colour_mip_chain);
+                    if (decoded) return std::move(decoded.value());
+                    failure = core::format_diagnostic(decoded.error());
+                    return std::nullopt;
+                });
+            if (!held) {
+                status = std::string(binding) + " " + path + ": " + failure;
                 return std::nullopt;
             }
-            if (binding == "BaseTexture") base = std::move(decoded.value());
-            else extra.push_back({std::string(binding), std::move(decoded.value())});
+            if (binding == "BaseTexture") base = std::move(held);
+            else extra.push_back({std::string(binding), {}, std::move(held)});
         }
         renderer.stream_uploads(true);
-        const auto uploaded = renderer.upload(next_asset,
+        const auto uploaded = renderer.upload_cached(next_asset,
             ModelUpload{loaded.value(),
-                ModelSurface{mesh_index, submesh_index, true}}, *base, material, extra);
+                ModelSurface{mesh_index, submesh_index, true}}, base, material, extra, textures.for_mount(filesystem));
         renderer.stream_uploads(false);
         if (!uploaded) {
             status = "upload_failed: " + core::format_diagnostic(uploaded.error());
             return std::nullopt;
         }
+        // BP-23: only a shadow mesh casts, and a shell has none. A mod's shell effect may be of a kind that would.
+        renderer.set_casts_shadows(next_asset, false);
         SurfaceUpload upload;
         upload.renderer_asset = next_asset++;
         uploaded_.push_back(upload.renderer_asset);

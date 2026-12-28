@@ -2,6 +2,7 @@
 
 #include "eawr/campaign/setup_plan.hpp"
 #include <memory>
+#include <string_view>
 #include "eawr/data/xml.hpp"
 
 namespace eawr::script::foc::ai { struct GalacticSelectionContent; }
@@ -16,6 +17,8 @@ using FreestoreCurrentTypeQualifier = std::function<core::Result<sim::galactic::
 // WGA-363/364: completed loaded flags, not inferred roster ancestry.
 [[nodiscard]] FreestoreMemberQualifier freestore_member_qualifier(
     std::shared_ptr<const script::foc::ai::GalacticSelectionContent>);
+// LSA-49: one AITerrainEffectiveness.xml cell, for the galactic AI and auto-resolve alike. Text is 0 and a negative becomes 0.
+[[nodiscard]] sim::math::Fixed terrain_effectiveness(std::string_view cell);
 // WGA-246..250: campaign-layer inversion. Original identities, inherited
 // authoring and fixed numeric decoding precede immutable AI selection facts.
 [[nodiscard]] core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>>

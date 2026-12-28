@@ -142,6 +142,8 @@ void ground_structure_sale() {
     prep.time_multiplier = prep.base_tech_multiplier = prep.ai_time_multiplier = prep.corruption_time_multiplier = f(1);
     prep.factory_count = 1;
     expect(!take(campaign::prepare_production_offer(type, sale_offer, prep)).sellable, "default named hero sale excluded");
+    expect(campaign::production_seconds(type, prep) == take(campaign::prepare_production_offer(type, sale_offer, prep)).seconds,
+        "the offer's build time is the shared build time rule");
     type.sellable = "Sellable_Always";
     expect(take(campaign::prepare_production_offer(type, sale_offer, prep)).sellable, "authored always overrides hero default");
     type.sellable = "Sellable_Never";
@@ -284,10 +286,20 @@ void content_and_placement() {
     eawr::sim::InlineExecutor serial;
     auto config = setup(); config.production->planets[0].offers[0].domain = galactic::ProductionDomain::space;
     auto orbit_game = take(galactic::GalacticSession::create(config));
+    // WST-31: the finished ship's fleet links while it is empty, and before the story hears of the build.
+    std::vector<std::string> told;
+    orbit_game.set_fleet_story_handler([&](const galactic::GalacticSession::FleetStoryNotice& link) {
+        told.push_back("link " + std::to_string(link.planet) + (link.types.empty() && link.direct_members == 0 ? " empty" : " full"));
+        return eawr::core::Result<void>::success();
+    });
+    orbit_game.set_construct_story_handler([&](const auto& built) {
+        told.push_back("built " + std::to_string(built.type)); return eawr::core::Result<void>::success();
+    });
     submit(orbit_game, buy(0, 1, 1, 1000, galactic::ProductionDomain::space));
     for (int i = 0; i < 4; ++i) (void)take(orbit_game.step(serial));
     expect(orbit_game.snapshot()->fleets().size() == config.fleets.size() + 1, "completed ship uses fleet creation route");
     expect(orbit_game.snapshot()->fleet_control()->detached_units.empty(), "produced identity attached once");
+    expect(told == std::vector<std::string>{"link 1 empty", "built 1000"}, "a finished ship links to the orbit before its build is reported");
     expect(orbit_game.snapshot()->production()->planets[0].objects[0].paid_cost == f(100), "orbiting result retains paid cost");
     config = setup(); config.production->players[0].pay_as_you_go = true;
     auto gradual = take(galactic::GalacticSession::create(config)); submit(gradual, buy(0, 1));
@@ -1957,7 +1969,57 @@ void parity_checkpoint_case(bool seat_policy, bool census) {
     }
 }
 
-void parity_checkpoint() { parity_checkpoint_case(false); parity_checkpoint_case(true); parity_checkpoint_case(true, true); }
+// WGEP-174: a cap above 62 is the authored cap, and our replay, save, load and state hash keep a queue of 63 and more entries.
+void long_queue_checkpoint() {
+    constexpr std::uint32_t cap = 80;
+    constexpr std::uint64_t ticks = 12;
+    galactic::GalacticReplay replay; replay.setup = setup(); replay.final_tick_count = ticks;
+    replay.setup.production->maximum_human_queue = cap;
+    replay.setup.production->players[0].population_capacity = f(1000);
+    replay.setup.player_economy->players[0].credits = f(10000);
+    for (auto& planet : replay.setup.production->planets) planet.offers.mutable_rows()[0].seconds = f(1000);
+    std::uint64_t sequence{};
+    for (std::uint32_t i = 0; i < cap + 2; ++i) replay.commands.push_back(buy(0, ++sequence)); // the last two find the queue full
+    // After every save below: cancel past entry 63, then refill the queue to its cap; the second buy is refused.
+    replay.commands.push_back(cancel(6, ++sequence, 70));
+    replay.commands.push_back(buy(7, ++sequence));
+    replay.commands.push_back(buy(7, ++sequence));
+    expect(take(galactic::parse_replay(take(galactic::write_replay(replay)))) == replay, "a cap above 62 survives the replay encoding");
+    const auto queue = [](const campaign::GameSession& game) { return game.galaxy().snapshot()->production()->planets[0].queues[0]; };
+    std::vector<std::string> hashes; std::vector<std::uint8_t> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto straight = take(campaign::GameSession::from_replay(replay));
+        for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+            const auto stepped = take(straight.step(pool));
+            const auto events = straight.galaxy().snapshot()->events();
+            if (tick == 0) expect(queue(straight).size() == cap && std::count_if(events.begin(), events.end(),
+                [](const auto& event) { return event.kind == galactic::GalacticEventKind::command_rejected
+                    && event.value == static_cast<std::uint64_t>(galactic::ProductionAdmission::queue_full); }) == 2,
+                "a human queue fills to the authored cap of 80 and refuses the next buys");
+            if (tick == 6) expect(queue(straight).size() == cap - 1, "an entry past the 63rd can be cancelled");
+            if (workers == 1U) hashes.push_back(stepped.state_hash.get());
+            else expect(stepped.state_hash.get() == hashes[tick], "a long queue hashes equally on 1/2/4/8 workers");
+        }
+        expect(queue(straight).size() == cap, "a long queue refills to its cap");
+        auto game = take(campaign::GameSession::from_replay(replay));
+        while (game.completed_tick() < 3) (void)take(game.step(pool));
+        const auto identity = cp::game_identities(replay.setup);
+        const auto saved = take(cp::save_game_checkpoint(game, identity));
+        if (reference.empty()) reference = saved;
+        expect(saved == reference, "a long queue saves equal bytes on 1/2/4/8 workers");
+        auto loaded = take(cp::load_game_checkpoint(saved, identity, {}, pool));
+        expect(queue(loaded.session).size() == cap && queue(loaded.session) == queue(game), "a long queue loads whole");
+        expect(loaded.session.galaxy().cached_state_hash().get() == game.galaxy().cached_state_hash().get(), "a loaded long queue has the hash it was saved with");
+        expect(take(cp::save_game_checkpoint(loaded.session, identity)) == saved, "a loaded long queue saves the same bytes again");
+        while (loaded.session.completed_tick() < ticks) {
+            const auto index = loaded.session.completed_tick();
+            expect(take(loaded.session.step(pool)).state_hash.get() == hashes[index], "a loaded long queue continues like the unsaved game");
+        }
+    }
+}
+
+void parity_checkpoint() { long_queue_checkpoint(); parity_checkpoint_case(false); parity_checkpoint_case(true); parity_checkpoint_case(true, true); }
 
 void write_corpus(const std::filesystem::path& directory) {
     std::filesystem::create_directories(directory);

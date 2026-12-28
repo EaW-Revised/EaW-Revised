@@ -100,7 +100,7 @@ void EawrUiCheck::set_radio(const bool radio) {
 }
 
 void EawrUiCheck::set_authored_size(const Vector2& size) {
-    authored_size_ = {size.x, size.y};
+    authored_size_ = presentation::ui::ToggleSize{size.x, size.y};
     update_minimum_size();
     set_size(size);
 }
@@ -164,15 +164,17 @@ Vector2 EawrUiCheck::_get_minimum_size() const {
     if (pushlike_) {
         if (!radio_) return {};
         const auto glyph = glyph_box();
-        const auto minimum = presentation::ui::toggle_minimum_size(authored_size_, {glyph.width, glyph.height});
+        const auto minimum = presentation::ui::toggle_minimum_size(
+            authored_size_.value_or(presentation::ui::ToggleSize{1.0F, 1.0F}), {glyph.width, glyph.height});
         return {minimum.width, minimum.height};
     }
     const presentation::ui::ToggleBox glyph = glyph_box();
-    const Vector2 box(glyph.width, glyph.height);
     const KitTextStyle style = kit_text_style(*this, "Global_Default");
-    if (style.font.is_null()) return box;
-    const Vector2 text = style.font->get_string_size(text_, HORIZONTAL_ALIGNMENT_LEFT, -1.0F, style.size);
-    return {box.x * 1.3F + text.x, std::max(box.y, text.y)};
+    const Vector2 text = style.font.is_null() ? Vector2()
+        : style.font->get_string_size(text_, HORIZONTAL_ALIGNMENT_LEFT, -1.0F, style.size);
+    const auto minimum = presentation::ui::toggle_content_minimum_size(authored_size_, {glyph.width, glyph.height},
+                                                                       {text.x, text.y});
+    return {minimum.width, minimum.height};
 }
 
 // --- Slider ------------------------------------------------------------------

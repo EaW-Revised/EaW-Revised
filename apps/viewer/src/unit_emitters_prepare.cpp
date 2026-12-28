@@ -1,3 +1,4 @@
+#include "unit_emitter_types.hpp"
 #include "unit_emitters.hpp"
 #include "particle_texture_load.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -10,7 +11,9 @@
 #include "eawr/presentation/particles/proxy_binding.hpp"
 #include "eawr/presentation/space/debris.hpp"
 #include "eawr/presentation/live/live_units.hpp"
+#include "eawr/presentation/ui/pads.hpp"
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -45,27 +48,6 @@ void apply_seed_identity(scene::Placement& local, const SpacePopulation::LiveShi
     if (root) local.record_ordinal = view.identity->record_ordinal;
 }
 
-// The model's emitter types are proxy-name prefixes, compared case-insensitively over the
-// prefix's length (BP-42, BP-43).
-[[nodiscard]] bool has_prefix(const std::string_view name, const std::string_view prefix) {
-    if (name.size() < prefix.size()) return false;
-    for (std::size_t index = 0; index < prefix.size(); ++index) {
-        if (std::tolower(static_cast<unsigned char>(name[index])) != prefix[index]) return false;
-    }
-    return true;
-}
-// Hidden when the object is created: turbo engines, power to weapons, missile shield.
-[[nodiscard]] bool hidden_at_creation(const std::string_view name) {
-    return has_prefix(name, "pte") || has_prefix(name, "pptw") || has_prefix(name, "prs") || has_prefix(name, "pem");
-}
-[[nodiscard]] bool engine_emitter(const std::string_view name) { return has_prefix(name, "pe"); }
-[[nodiscard]] bool turbo_emitter(const std::string_view name) { return has_prefix(name, "pte"); }
-[[nodiscard]] bool power_to_weapons_emitter(const std::string_view name) { return has_prefix(name, "pptw"); }
-[[nodiscard]] bool ion_stun_emitter(const std::string_view name) { return has_prefix(name, "pi"); }
-[[nodiscard]] bool invulnerability_emitter(const std::string_view name) { return has_prefix(name, "pem"); }
-[[nodiscard]] bool gravity_well_emitter(const std::string_view name) { return has_prefix(name, "pgw"); }
-[[nodiscard]] bool missile_shield_emitter(const std::string_view name) { return has_prefix(name, "prs"); }
-
 [[nodiscard]] std::string lower(std::string_view text) {
     std::string result;
     result.reserve(text.size());
@@ -96,12 +78,62 @@ template<class System>
 }
 } // namespace
 
+EmitterAssetInputs UnitEmitters::asset_inputs(const SpacePopulation& population) {
+    EmitterAssetInputs inputs;
+    for (std::size_t ship = 0; ship < population.live_ship_count(); ++ship) {
+        const auto view = population.live_ship_emitter_assets(ship);
+        if (!view || !view->placement) continue;
+        inputs.add(*view->placement, view->hardpoints, view->death_clone, view->projectile && view->idle_playback.has_value());
+    }
+    return inputs;
+}
+
 void UnitEmitters::prepare_assets(const SpacePopulation& population) {
-    prepare_assets_data(population);
+    drop_prepare_ahead();
+    viewer::AheadControl control;
+    prepare_assets_data(asset_inputs(population), control);
     finish_prepare_assets();
 }
 
-void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
+void UnitEmitters::start_prepare(EmitterAssetInputs inputs, std::shared_ptr<const vfs::Vfs> filesystem) {
+    drop_prepare_ahead();
+    if (assets_prepared_) return;
+    ahead_inputs_ = std::move(inputs);
+    ahead_job_ = std::make_unique<viewer::AheadJob<bool>>(
+        [this, filesystem = std::move(filesystem)](viewer::AheadControl& control) {
+            prepare_assets_data(ahead_inputs_, control);
+            return true;
+        });
+}
+
+bool UnitEmitters::prepare_done() {
+    return !ahead_job_ || ahead_job_->done();
+}
+
+void UnitEmitters::take_prepare() {
+    if (!ahead_job_) return;
+    const auto job = std::move(ahead_job_);
+    static_cast<void>(job->take()); // throws what the work threw
+}
+
+void UnitEmitters::drop_prepare_ahead() {
+    if (!ahead_job_) return;
+    ahead_job_.reset(); // stops the work and joins its thread
+    ahead_inputs_ = {};
+    emitter_models_.clear();
+    emitter_bindings_.clear();
+    ahead_textures_.clear();
+    frames_.clear();
+    projectile_idle_clips_.clear();
+    projectile_idle_failures_ = 0;
+    prewarm_reachable_systems_.clear();
+    systems_.clear();
+    model_paths_.clear();
+    prepared_model_requests_ = prepared_models_ = prepared_system_requests_ = prepared_systems_ = prepared_source_bytes_ = 0;
+    asset_prepare_ms_ = 0.0;
+}
+
+void UnitEmitters::prepare_assets_data(const EmitterAssetInputs& inputs, const viewer::AheadControl& control) {
     if (assets_prepared_) return;
     const auto began = std::chrono::steady_clock::now();
     std::set<std::string> models, frames, systems, sources, attached_models;
@@ -122,8 +154,7 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
             prewarm_reachable_systems_.push_back(&prepared);
         }
     };
-    const auto prepare_model = [&](const scene::Placement& placement, const bool death_clone) {
-        const auto& path = placement.model_path;
+    const auto prepare_model = [&](const std::string& path, const std::vector<std::string>& effects, const bool death_clone) {
         if (path.empty()) return;
         const assets::Model* model = emitter_model(path);
         if (models.insert(path).second) {
@@ -131,45 +162,43 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
             source(path);
             if (model) ++prepared_models_;
         }
-        if (!death_clone && model && frames.insert(path).second) static_cast<void>(model_frames(placement, model));
+        if (!death_clone && model && frames.insert(path).second) static_cast<void>(model_frames(path, model));
         if (!model && !death_clone) prepare_system(path); // A particle-system model can own a projectile slot.
-        for (std::size_t ordinal = 0; ordinal < placement.effects.size(); ++ordinal) {
+        for (std::size_t ordinal = 0; ordinal < effects.size(); ++ordinal) {
             if (death_clone && (!model || ordinal >= model->proxies.size()
                 || clone_proxy_skip(model->proxies[ordinal], *model))) continue;
-            const auto& effect = placement.effects[ordinal];
-            prepare_system(effect.resolved);
+            const std::string& effect = effects[ordinal];
+            if (inputs.partial() && effect.empty()) continue;
+            prepare_system(effect);
             // EnhancedMesh emitters bind a mesh at plan time; decode it here, never on the frame path.
-            if (model && ordinal < model->proxies.size() && mesh_emitter(effect_system(effect.resolved))) {
+            if (model && ordinal < model->proxies.size() && mesh_emitter(effect_system(effect))) {
                 static_cast<void>(emitter_binding(path, ordinal));
             }
             // Non-particle model proxies use the same cached classification as plan_model.
-            if (!effect.resolved.empty() && !effect_system(effect.resolved).system) {
-                if (models.insert(effect.resolved).second) {
+            if (!effect.empty() && !effect_system(effect).system) {
+                if (models.insert(effect).second) {
                     ++prepared_model_requests_;
-                    source(effect.resolved);
-                    if (emitter_model(effect.resolved)) ++prepared_models_;
+                    source(effect);
+                    if (emitter_model(effect)) ++prepared_models_;
                 }
             }
         }
     };
-    for (std::size_t ship = 0; ship < population.live_ship_count(); ++ship) {
-        const auto view = population.live_ship_emitter_assets(ship);
-        if (!view || !view->placement) continue;
-        prepare_model(*view->placement, view->death_clone);
+    for (const EmitterAssetRecipe& recipe : inputs.recipes()) {
+        if (control.stopped()) return;
+        prepare_model(recipe.model_path, recipe.effects, recipe.death_clone);
         // BP-76: a model projectile's idle clip is loaded and bound here, not on the frame of its first shot.
-        if (view->projectile) static_cast<void>(projectile_idle_clip(*view));
-        if (view->death_clone) continue; // Clone planning reads its own model proxies only.
-        for (const auto& hardpoint : view->hardpoints) {
-            if (!hardpoint.resolved || hardpoint.model.empty()) continue;
-            scene::Placement attached;
-            auto [path, inserted] = attached_paths.try_emplace(hardpoint.model);
-            if (inserted) path->second = probe(cache_, "data/art/models/", hardpoint.model, model_suffixes);
-            attached.model_path = path->second;
-            if (attached.model_path.empty() || !attached_models.insert(attached.model_path).second) continue;
-            if (const auto* model = emitter_model(attached.model_path)) {
-                attached.effects = scene::model_proxy_effects(cache_.access(), *model);
+        static_cast<void>(projectile_idle_clip(recipe.model_path, recipe.projectile_idle_animation));
+        for (const std::string& hardpoint_model : recipe.hardpoint_models) {
+            if (control.stopped()) return;
+            auto [path, inserted] = attached_paths.try_emplace(hardpoint_model);
+            if (inserted) path->second = probe(cache_, "data/art/models/", hardpoint_model, model_suffixes);
+            if (path->second.empty() || !attached_models.insert(path->second).second) continue;
+            std::vector<std::string> effects;
+            if (const auto* model = emitter_model(path->second)) {
+                for (auto& effect : scene::model_proxy_effects(cache_.access(), *model)) effects.push_back(std::move(effect.resolved));
             }
-            prepare_model(attached, false);
+            prepare_model(path->second, effects, false);
         }
     }
     // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread. The
@@ -193,6 +222,7 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
     };
     for (const EffectSystem* system : prewarm_reachable_systems_) {
         for (const auto& plan : particles::plan_system(*system->system)) {
+            if (control.stopped()) return;
             if (!plan.drawable) continue;
             const std::string normal = plan.blend == particles::Blend::bump_alpha ? plan.normal_texture : std::string{};
             const detail::ParticleWarmPolicy policy{plan.texture, normal,
@@ -212,6 +242,7 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
 
 void UnitEmitters::finish_prepare_assets() {
     if (assets_prepared_) return;
+    const std::uint64_t digest = prepared_digest();
     // Warm the same authored closure before Begin, in population reference order.
     // Dormant backend holds pin shared textures/programs, without spawning
     // logical effects or consuming their entity seeds, ages or live draw order.
@@ -230,7 +261,7 @@ void UnitEmitters::finish_prepare_assets() {
     // budget; battle-effects warm first and may fill it, then these are refused) so no first-use
     // compile lands mid-battle. Identical output; load cost only.
     const auto coverage = detail::prewarm_particle_plans(reachable_plans, [this](const auto& plan) {
-        return backend_->prewarm_emitter(plan);
+        return ahead_inputs_.partial() ? backend_->prewarm_resources(plan) : backend_->prewarm_emitter(plan);
     }, [this](const auto& plan) {
         return backend_->prewarm_program(plan);
     });
@@ -249,7 +280,80 @@ void UnitEmitters::finish_prepare_assets() {
         std::chrono::steady_clock::now() - warm_began).count();
     prewarm_reachable_systems_.clear();
     ahead_textures_.clear(); // what the prewarm did not ask for is decoded again on demand, as before
-    assets_prepared_ = true;
+    // Only a complete inventory can turn off planned_binding's lazy fallback.
+    assets_prepared_ = !ahead_inputs_.partial();
+    ahead_inputs_ = {};
+    UtilityFunctions::print("EAWR emitter assets: digest=", String::num_uint64(digest, 16), " models=", prepared_models_,
+        " systems=", prepared_systems_, " bindings=", static_cast<std::uint64_t>(emitter_bindings_.size()),
+        " clips=", static_cast<std::uint64_t>(projectile_idle_clips_.size()), " warm_requested=", backend_warm_requested_,
+        " warm_admitted=", backend_warm_admitted_, " warm_policies=", static_cast<std::uint64_t>(backend_warm_policies_),
+        " warm_texture_bytes=", backend_warm_texture_bytes_, " cpu_ms=", asset_prepare_ms_);
+}
+
+std::uint64_t UnitEmitters::prepared_digest() const {
+    std::uint64_t hash = 14695981039346656037ULL; // FNV-1a
+    const auto byte = [&hash](const std::uint8_t value) { hash = (hash ^ value) * 1099511628211ULL; };
+    const auto number = [&byte](const std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8) byte(static_cast<std::uint8_t>(value >> shift));
+    };
+    const auto text = [&](const std::string_view value) {
+        number(value.size());
+        for (const char character : value) byte(static_cast<std::uint8_t>(character));
+    };
+    std::map<const EffectSystem*, std::string_view> names;
+    number(systems_.size());
+    for (const auto& [path, system] : systems_) {
+        names.emplace(&system, path);
+        text(path);
+        text(system.cause);
+        number(system.capacity);
+        number(system.system ? system.system->emitters.size() + 1U : 0U);
+    }
+    // The prewarm's own order, not the map's.
+    number(prewarm_reachable_systems_.size());
+    for (const EffectSystem* system : prewarm_reachable_systems_) text(names.at(system));
+    number(model_paths_.size());
+    for (const std::string& path : model_paths_) text(path);
+    number(emitter_models_.size());
+    for (const auto& [path, model] : emitter_models_) {
+        text(path);
+        number(model ? model->bones.size() + 1U : 0U);
+        number(model ? model->proxies.size() : 0U);
+    }
+    number(emitter_bindings_.size());
+    for (const auto& [key, binding] : emitter_bindings_) {
+        text(key.first);
+        number(key.second);
+        byte(binding ? 1U : 0U);
+    }
+    number(frames_.size());
+    for (const auto& [path, frames] : frames_) {
+        text(path);
+        byte(frames.bind_pose ? 1U : 0U);
+        number(frames.bones.size());
+        for (const auto& bone : frames.bones) {
+            byte(bone ? 1U : 0U);
+            if (!bone) continue;
+            for (const auto& row : bone->rows) for (const auto& cell : row) number(static_cast<std::uint64_t>(cell.raw()));
+        }
+        number(frames.blast_phases.size());
+        for (const auto& phase : frames.blast_phases) byte(!phase ? 0U : *phase ? 2U : 1U);
+    }
+    number(projectile_idle_clips_.size());
+    for (const auto& [key, clip] : projectile_idle_clips_) {
+        text(key.first);
+        text(key.second);
+        number(clip ? clip->playable_frames() + 1U : 0U);
+    }
+    number(ahead_textures_.size());
+    for (const auto& [name, texture] : ahead_textures_) {
+        text(name);
+        number(texture ? texture->mips.size() + 1U : 0U);
+        if (texture) for (const assets::MipLevel& mip : texture->mips) number(mip.bytes.size());
+    }
+    for (const std::uint64_t counter : {prepared_model_requests_, prepared_models_, prepared_system_requests_,
+                                        prepared_systems_, prepared_source_bytes_, projectile_idle_failures_}) number(counter);
+    return hash;
 }
 
 const assets::Model* UnitEmitters::emitter_model(const std::string& path) {
@@ -303,16 +407,7 @@ const assets::Texture* UnitEmitters::resolve_texture(const std::string_view auth
 }
 
 std::optional<assets::Texture> UnitEmitters::decode_particle_texture(const std::string& name) const {
-    std::string stem = name;
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
-    }
-    for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
-                                         "data/art/textures/" + stem + ".dds"}) {
-        if (!filesystem_->stat(candidate)) continue;
-        if (auto loaded = load_particle_texture(*filesystem_, candidate)) return std::move(loaded.value());
-    }
-    return std::nullopt;
+    return load_authored_particle_texture(*filesystem_, name, "unit emitter");
 }
 
 const UnitEmitters::EffectSystem& UnitEmitters::effect_system(const std::string& path) {
@@ -333,13 +428,12 @@ const UnitEmitters::EffectSystem& UnitEmitters::effect_system(const std::string&
     return systems_.emplace(path, std::move(entry)).first->second;
 }
 
-const UnitEmitters::ModelFrames* UnitEmitters::model_frames(const scene::Placement& placement,
-                                                            const assets::Model*& model) {
-    model = emitter_model(placement.model_path);
+const UnitEmitters::ModelFrames* UnitEmitters::model_frames(const std::string& path, const assets::Model*& model) {
+    model = emitter_model(path);
     if (model == nullptr) return nullptr;
-    auto found = frames_.find(placement.model_path);
+    auto found = frames_.find(path);
     if (found != frames_.end()) return &found->second;
-    if (assets_prepared_) ++unprepared_frames_[placement.model_path];
+    if (assets_prepared_) ++unprepared_frames_[path];
     // The bind pose, as the static attached plan reads it: capital ships run no idle clip that
     // moves their proxy bones.
     ModelFrames frames;
@@ -367,18 +461,21 @@ const UnitEmitters::ModelFrames* UnitEmitters::model_frames(const scene::Placeme
             }
         }
     }
-    return &frames_.emplace(placement.model_path, std::move(frames)).first->second;
+    return &frames_.emplace(path, std::move(frames)).first->second;
 }
 
 const animation::Player* UnitEmitters::projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view) {
-    const scene::Placement& placement = *view.placement;
-    if (placement.idle_animation.empty() || !view.idle_playback) return nullptr;
-    const auto key = std::make_pair(placement.model_path, placement.idle_animation);
+    return view.idle_playback ? projectile_idle_clip(view.placement->model_path, view.placement->idle_animation) : nullptr;
+}
+
+const animation::Player* UnitEmitters::projectile_idle_clip(const std::string& model_path, const std::string& idle_animation) {
+    if (idle_animation.empty()) return nullptr;
+    const auto key = std::make_pair(model_path, idle_animation);
     auto found = projectile_idle_clips_.find(key);
     if (found == projectile_idle_clips_.end()) {
         std::optional<animation::Player> bound;
-        const assets::Model* model = emitter_model(placement.model_path);
-        auto clip = assets::load_animation(*filesystem_, placement.idle_animation);
+        const assets::Model* model = emitter_model(model_path);
+        auto clip = assets::load_animation(*filesystem_, idle_animation);
         if (model != nullptr && clip) {
             if (auto player = animation::Player::create(*model, &clip.value())) bound = std::move(player.value());
         }
@@ -396,6 +493,7 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.modes = modes;
     ship.attack_clip = view.attack_clip;
     ship.wanted.clear();
+    ship.alternate = view.alternate;
     if (view.build_clip) {
         ship.build_visibility.resize(view.build_bones.size());
         std::transform(view.build_bones.begin(), view.build_bones.end(), ship.build_visibility.begin(),
@@ -405,13 +503,13 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.idle_clip = view.projectile ? projectile_idle_clip(view) : nullptr;
     if (view.idle_playback) ship.idle_playback = *view.idle_playback;
     plan_model(ship, view, *view.placement, sim::math::identity_matrix(), 0, view.hardpoints, states, modes);
-    if (view.land_construction) return; // Land only runs the root model posed by BUILD.
+    if (view.land_construction || view.land_stage) return; // Land runs the root model alone: posed by BUILD, or its damage stage.
     // BP-67: attached models participate in the same emitter visibility switches as the root.
     // Resolve and bind once per ship; state replans reuse the model-local frames and references.
     if (!ship.attachments_planned) {
         ship.attachments_planned = true;
         const assets::Model* owner = nullptr;
-        const ModelFrames* owner_frames = model_frames(*view.placement, owner);
+        const ModelFrames* owner_frames = model_frames(view.placement->model_path, owner);
         if (owner != nullptr && owner_frames != nullptr) {
             std::size_t proxy_base = owner->proxies.size();
             for (std::size_t index = 0; index < view.hardpoints.size(); ++index) {
@@ -448,7 +546,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
                               const std::size_t proxy_base, const std::span<const scene::HardpointAttachment> hardpoints,
                               const std::span<const scene::HardpointState> states, const Modes modes) {
     const assets::Model* model = nullptr;
-    const ModelFrames* frames = model_frames(placement, model);
+    const ModelFrames* frames = model_frames(placement.model_path, model);
     if (view.build_clip && !model) return; // A BUILD pose only drives authored model proxies.
     // BP-70: root particle projectiles and units have no mesh or proxy bone; their emitter
     // uses the object's model transform, including Scale_Factor.
@@ -507,7 +605,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
     local.scale_raw = sim::math::Fixed::scale;
     particles::MapEffectPlacementInput input{model, &local, frames->bones, effects,
         frames->bind_pose ? particles::VisibilityEvidence::bind_pose : particles::VisibilityEvidence::unknown,
-        std::nullopt, std::nullopt, hidden, shown};
+        &placement == view.placement ? view.alternate : std::nullopt, std::nullopt, hidden, shown};
     if (view.build_clip && &placement == view.placement) input.posed_bone_visibility = ship.build_visibility;
     const particles::MapEffectPlan planned = particles::plan_map_effects({&input, 1}, plan_seed, SIZE_MAX / 2);
     for (const particles::MapEffectRecord& record : planned.records) {
@@ -515,6 +613,17 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
             if (record.cause != particles::MapEffectCause::hardpoint_state) {
                 ++not_admitted_[record.proxy_name + ": " + record.detail];
             }
+            continue;
+        }
+        // WBS-05: a finished land building runs its damage stage's effects only; its untagged ones are not compared yet.
+        if (view.land_stage && !view.construction_child && record.proxy_name.find("_ALT") == std::string::npos) {
+            ++not_admitted_[record.proxy_name + ": a land building's effect outside its damage stages"];
+            continue;
+        }
+        if (view.alternate && &placement == view.placement && record.proxy_ordinal < model->proxies.size()
+            && ui::alternate_effect_held(model->proxies[record.proxy_ordinal].alternate_decrease_stays_hidden,
+                record.proxy_name.find("_ALT") != std::string::npos, view.construction_child, view.alternate_fell)) {
+            ++not_admitted_[record.proxy_name + ": held while the alternate fell or during construction"];
             continue;
         }
         // IS-09: the ion-stun behaviour initializes its emitters hidden, even when
@@ -537,7 +646,7 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
         }
         // BP-42: engine emitters stop once the engines are permanently off-line, and while the
         // turbo engines stand in for them (AB-31).
-        if ((!modes.engines_online || modes.turbo) && engine_emitter(record.proxy_name)) continue;
+        if (suppress_engine(record.proxy_name, modes.engines_online, modes.turbo)) continue;
         Wanted wanted{proxy_base + record.proxy_ordinal, record.proxy_name, record.effect_logical_path, *record.emitter_frame,
                       record.seed + static_cast<std::uint32_t>(view.entity), record.capacity, {}, {}};
         // BP-45: the brightness goes to the engine type in use.

@@ -1,28 +1,54 @@
-# Optional shader compiler package
+# Shader compiler package
 
 The Windows x64 distribution is pinned in
 [`third_party/shader_runtime/lock.json`](../third_party/shader_runtime/lock.json).
-The package uses separate unmodified vkd3d 2.1 and SPIRV-Cross
-`vulkan-sdk-1.3.290.0` DLLs through their public C exports. The latter exposes C
+The package uses separate vkd3d 2.1 and SPIRV-Cross
+`vulkan-sdk-1.3.290.0` DLLs, vkd3d with our
+[patch](../third_party/shader_runtime/sources/vkd3d-2.1.patch) and SPIRV-Cross unmodified, through their public C exports. The latter exposes C
 ABI 0.61.0. No import library, private compiler representation or CLI output is
 an application interface. The package has no player-time downloader.
 
-Shader translation is opt-in with `--eawr-shader-translation`; renderer admission
-and mod activation call the runtime when enabled. Mod shader bytes reach the
-third-party translators in process, so this is an untrusted-input parser path and
-requires a security review before any default-on decision. Missing, replaced,
-incomplete, unsupported-platform,
-missing-export and ABI-mismatched packages return a diagnostic and leave hand
-adapters available. Developer builds compile and run without the optional
+Shader translation is on by default on Windows
+([which surfaces](behaviour/shader-activation.md)). The libraries read a mod's
+compiled effects in [a process of their own](behaviour/shader-helper.md), never in
+the game, and only after our own checks. A missing, replaced, incomplete or
+mismatched package leaves our own shaders in charge, with one line in the log
+(SAC-41). Developer builds compile and run without the optional
 package or upstream development headers. The normal build never fetches it.
 
 ## Offline build and verification
 
 Maintainers fetch only the exact source URLs in the lock and verify their
 SHA-256 values before extracting/building. No floating source fetch belongs in
-CI. The vkd3d entry records the retained build's configure flags, header-source
-pins and MinGW 9.3 win32/SEH compiler. Build it out of tree with those header
-include directories and `make -j2 libvkd3d-shader.la`.
+CI. Both libraries are built on the supervised Linux CPU host through its normal
+build queue; no private machine is needed. They are built with the same linker
+settings as our own programs.
+
+[`build_vkd3d.sh`](../tools/shader_runtime_package/build_vkd3d.sh) builds the
+vkd3d shader library. It accepts the verified vkd3d, SPIRV-Headers
+and Vulkan-Headers archives, our patch, a toolchain directory, an output directory, the
+slot helper and the queue helper. It uses MinGW-w64 9.3 win32/SEH, two compiler
+jobs and `SOURCE_DATE_EPOCH=0`, and links the compiler's support library in, so
+the package has no separate GCC runtime DLL. The library carries no time stamp.
+
+The toolchain directory holds these Ubuntu 20.04 (`focal`) packages from
+`http://archive.ubuntu.com/ubuntu/pool/`, unpacked with `dpkg-deb -x`; nothing
+is installed. Check them against the signed release index or the SHA-256 values
+here (the lock records the same list):
+
+| Package | Version | SHA-256 |
+|---|---|---|
+| `gcc-mingw-w64-x86-64` | 9.3.0-7ubuntu1+22~exp1ubuntu4 | `2ead4dc0732b85bcdc7fe90f75b4a25a00803f9c733af936cdaa88b8f2687d19` |
+| `gcc-mingw-w64-base` | 9.3.0-7ubuntu1+22~exp1ubuntu4 | `1b6015f0130286d2d76db295f52bd30b7e3b525e74798080fcc583c49b38923f` |
+| `binutils-mingw-w64-x86-64` | 2.34-5ubuntu1+8.8 | `0cbc1590f9239ad7dea400de3c2e9911ba33007e8fb55194411e41912ff72af4` |
+| `mingw-w64-x86-64-dev` | 7.0.0-2 | `8f528f71789b392bfdc44ef5b0ad5978f060ef7ba69fcd52d196de32b3d64048` |
+| `mingw-w64-common` | 7.0.0-2 | `d6572bd0e517d2582c5cb3384262c03eac2521d35a08f08bffe8da0511aec300` |
+| `bison` | 2:3.5.1+dfsg-1 | `b7898a7130a1f2f0ef85a43e5b81d977ceb3d9bf5af434eaac5d186b4d87b3f8` |
+| `flex` | 2.6.4-6.2 | `67e2b65dcfdcb6f50b2a78bbf41c9a7fe5f9659017fb33b81bfb824fbdd23111` |
+| `m4` | 1.4.18-4 | `1ffa955ebb58829f3ab0debf7ad57b150887f6a44769edbaef68b8da9d95f306` |
+| `libjson-perl` | 4.02000-2 | `11b8e29dc27585e789a9038618a21d6414935f2bb3511972b7582d5af8ba3a01` |
+| `libsigsegv2` | 2.12-2 | `58279e0a8af9cc299d7195f4b5dc1922f4b0779c1166d3715b335944102f9f7e` |
+| `libisl22` | 0.22.1-1 | `67cadab06a50a29cde11c1c1d02847afbae6f0465686481c9106577777b88a44` |
 
 [`build_cross.sh`](../tools/shader_runtime_package/build_cross.sh) builds the
 unmodified SPIRV-Cross shared C API on the supervised Linux CPU host using its
@@ -33,9 +59,16 @@ archive, output directory, slot helper and queue helper. It uses MinGW-w64
 and static GCC/C++ runtimes within this separate DLL. Static SPIRV-Cross
 libraries, the CLI and unused target backends are disabled. The exact compiler
 and linker executable hashes and distribution versions are recorded in the
-lock. No upstream source file is edited. Build outputs and logs stay external.
+lock. The library in the package is the one built at commit 4d18912be0, and the
+lock keeps the hash of the script as it was there. Later changes to the script
+add the memory limit and its messages; the compiler and linker options are the
+same. The queue helper of both scripts is `tools/offload/build_queue.py`.
+The patch is the only change to an upstream source: with it vkd3d accepts more forms of
+effect files and refuses damaged ones. It is part of the package (`sources/`), and a new one
+needs the package tests, the same stored translations for the stock game and Remake, and a new
+lock. Build outputs and logs stay external.
 
-Arrange the DLLs, notices, original source archives and matching public headers
+Arrange the DLLs, notices, original source archives, the patch and matching public headers
 at the paths listed in the lock in an offline input directory. Assemble into a
 fresh directory and verify it:
 
@@ -70,7 +103,20 @@ free/release/destruction first. Never retain a function pointer past `close`.
 The native loader hashes the trusted file list before any code is loaded. It
 opens and pins every directory from the local drive root through the package
 and its member directories, denying write/delete while checking that no
-component is a reparse point. It derives the final DOS package path from the
+component is a link. A link is a reparse point whose tag stands for another name
+(the name surrogate bit: symbolic link, junction, mount point), or whose tag
+cannot be read. Other tags only mark who looks after a folder, such as the cloud
+tags of OneDrive, and are let through. Windows hides these from most programs,
+but not from all. If a folder has one, the final paths of the package folder and
+of its files must be the expected ones too. A file of the package with any
+reparse point is refused before it is read. A folder above the package that the account may
+pass but not open, or that another program holds open for writing, is not
+pinned. Its attributes are read instead, which needs no right to list it, and a
+link is refused. After the package's files are opened they are read
+again, and the final path that Windows gives for the opened package folder must
+be the expected one, with `subst` drives and short names (8.3) resolved. While
+the files are open, Windows renames none of the folders above them. The package's own folders and files have no such
+exception. It derives the final DOS package path from the
 guarded directory handle. Logical member identities retain forward slashes;
 only the paths passed to Win32 use native separators. After loading each module,
 it opens the loaded module's reported file and compares its volume serial and
@@ -90,10 +136,13 @@ directory or mod directories.
 
 This path check covers only the optional compiler package and its ancestors.
 It does not inspect the game root or mod roots. A legitimate junction/symlink
-above the compiler install is refused with a diagnostic naming the affected
-directory: `shader translation unavailable: package path contains a
-junction/symlink at <dir>`. That refusal keeps the game usable through the
+above the compiler install is refused with a diagnostic that says which one it
+is, for example `the folder 2 levels above the game's folder is a link
+(junction/symlink)`. That refusal keeps the game usable through the
 hand-adapter fallback ladder; it must not block startup or crash the game.
+A refusal has one line in the log, with the policies `gaps` and `all`. For a
+folder it says which one by its place and what the player can do. The line never
+holds a path: players send their logs, and a path can hold an account's name.
 Placing the compiler package on a direct local path permits translation without
 changing a player's linked game/mod installation.
 
@@ -106,6 +155,27 @@ integration phase. The player manifest records the package-manifest hash. The
 source offer also sits beside the top-level third-party notices. The existing
 project binary build-identity checks and private-symbol/temporary-file refusal
 remain in force; no blanket third-party filename exception bypasses them.
+
+What a player kit needs so that translation works in it (every cut takes the package unless it is told not to):
+
+- **Size:** 14.3 MB unpacked, about 6.7 MB compressed. The two DLLs are 10.5 MB (vkd3d-shader 8.0, SPIRV-Cross 2.4); the two upstream source archives are 3.3 MB, the headers 0.3 MB and the licences 0.2 MB.
+- **Licence files:** all part of the package: `ATTRIBUTION.md`, `SOURCE-OFFER.md`, `licenses/` (vkd3d LGPL text, copying and
+  authors files; SPIRV-Cross, SPIRV-Headers and Vulkan-Headers licences; GCC and MinGW-w64 notices) and `sources/`. The packager
+  also copies the source offer to the top of the player folder as `SHADER_RUNTIME_SOURCE-OFFER.md`.
+- **Pinning:** every file's size and SHA-256 is in `third_party/shader_runtime/lock.json`. The packager refuses any other file
+  set and records the manifest hash in the player manifest; the viewer hashes the files again before it loads them.
+- **Place:** `<player>/shader-runtime` beside `<player>/godot`, the only folder the viewer looks in.
+- **Helper program:** `project/common/eawr_shader_helper.exe`, which the viewer build makes. It loads the libraries; without it nothing
+  new is translated ([the translator's own process](behaviour/shader-helper.md)).
+- **Kit tooling:** `cut_kit.py` takes the package that fits the commit's lock from the folder `shaderRuntimeRoot`
+  ([host paths](host-paths.md)), checks it, sends it to the package host and passes it on. Without a fitting package it refuses the
+  cut. `--shader-runtime <folder>` names another folder, `--no-shader-runtime` cuts without the package. `finish_kit.py` compares
+  every file with the lock and refuses a kit that lacks one, that lacks the helper program, or that has the package although the cut
+  did not name it. A new file of the package is one new entry in the lock.
+- **Signing:** the helper program is signed, and `required_in_player` makes a release without it fail. The libraries stay unsigned in a public release, because a signature would change the pinned bytes.
+  `config/signing-targets.json` names each of them under `never_sign`; a new library of the package needs its own line there.
+- **Linux and macOS:** there is no package. The packager refuses the option for both, and the viewer reports the runtime as
+  unavailable, so `gaps` and `off` draw the same there.
 
 See the [source and replacement notice](../third_party/shader_runtime/SOURCE-OFFER.md).
 For a rebuilt library, review its imports and licences, update the artifact

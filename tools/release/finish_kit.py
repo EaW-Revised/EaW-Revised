@@ -52,15 +52,24 @@ BINARY_PROBES = ("a.exe", "dir/a.exe", "a.dll", "project/bin/a.dll", "a.pck", "a
                  "launcher/sub/a.dll")
 ID_RE = re.compile(rb"\d+\.\d+\.\d+[0-9A-Za-z.-]*\+([0-9a-f]{40})")
 # Linked without a PDB link in every kit so far (0.3.2n loadcheck too): reported, not a failure. Everything else must link one.
-# Rebuilt for every kit but embed no build identity (the launcher stubs and the Bink helper), so only their names can be pinned.
+# Rebuilt for every kit but embed no build identity (the launcher stubs, the Bink helper and the shader helper), so only their names can be pinned.
 # The movie decoder package (third_party/ffmpeg/README.md) is built apart from the kit, also without a PDB link.
 MOVIE_DECODER = {f"project/bin/{name}" for name in ("eawr_movie.dll", "avcodec-eawr-62.dll", "avformat-eawr-62.dll", "avutil-eawr-60.dll")}
+# The shader translator package (docs/shader-runtime-package.md) too. Which libraries it has is read from the kit commit's lock, and only
+# for a kit whose cut named the package (shader_runtime_binaries).
+SHADER_RUNTIME_LOCK = "third_party/shader_runtime/lock.json"
+# The program that loads the package's libraries; the viewer build makes it. Without it the package does nothing.
+SHADER_HELPER = "project/common/eawr_shader_helper.exe"
+SHADER_RUNTIME_OFFER = "SHADER_RUNTIME_SOURCE-OFFER.md"
 # The Steam stand-in (apps/launcher/src/steam_start.cpp) joins the launcher stubs: Revised Launcher offers "Start EAWR from Steam"
 # only when the kit holds it, with its mark inside. A reference kit cut before it existed does not list it.
 STAND_IN = "eawr_steam_start.exe"
 STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
-IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", STAND_IN, "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
-PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", STAND_IN, "project/common/eawr_bink_helper.exe"} | MOVIE_DECODER
+HELPERS = ("project/common/eawr_bink_helper.exe", "project/common/eawr_shader_helper.exe")
+# All a helper program may need of the system. A compiler's own runtime is not on every PC, and the helper would not start there.
+HELPER_SYSTEM_FILES = {"kernel32.dll"}
+IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", STAND_IN, *HELPERS} | MOVIE_DECODER
+PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", STAND_IN, *HELPERS} | MOVIE_DECODER
 
 
 def sha256_file(p):
@@ -219,11 +228,83 @@ def stand_in_problem(top):
     return None
 
 
-def describe_identityless(top):
+def shader_runtime_files(lock):
+    """{kit file: SHA-256} of the shader translator package for the bytes of a reviewed lock: every library, licence text, header
+    and source the lock lists, the lock itself as the package manifest, and the source offer's copy at the top of the kit."""
+    files = {"shader-runtime/" + item["path"]: item["sha256"] for item in json.loads(lock)["files"]}
+    files["shader-runtime/manifest.json"] = kit_manifest.sha256_bytes(lock)
+    files[SHADER_RUNTIME_OFFER] = files["shader-runtime/SOURCE-OFFER.md"]
+    return files
+
+
+def source_translation_problems(top):
+    """The kit's own programs that could hand an effect's source to the translator. None may (SAC-22): they would name the library
+    function that reads source text."""
+    programs = [path for path in sorted((Path(top) / "project").rglob("*"))
+                if path.name == "eawr_shader_helper.exe" or path.name.startswith("libeawr_viewer") and path.suffix == ".dll"]
+    return [f"translates effects from source: {path.relative_to(top).as_posix()}" for path in programs
+            if b"vkd3d_shader_preprocess" in path.read_bytes()]
+
+
+def helper_problems(top, tools):
+    """The kit's helper programs that need more of the system than reviewed, as their own import tables say, or that cannot be read.
+    `tools`: the tools folder of the kit commit, which has the reader."""
+    import importlib.util
+    helpers = [name for name in HELPERS if (Path(top) / name).is_file()]
+    if not helpers:
+        return []
+    spec = importlib.util.spec_from_file_location("eawr_shader_package", Path(tools) / "shader_runtime_package/package.py")
+    package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+    problems = []
+    for name in helpers:
+        try:
+            more = sorted(set(package.pe_imports(Path(top) / name)) - HELPER_SYSTEM_FILES)
+        except ValueError as error:
+            problems.append(f"{name} is refused: {error}")
+            continue
+        except OSError as error:
+            problems.append(f"{name} cannot be opened: {error.strerror}")
+            continue
+        if more:
+            problems.append(f"{name} needs {', '.join(more)}, which is not reviewed as part of every Windows")
+    return problems
+
+
+def shader_runtime_binaries(lock):
+    """The kit's names of the package's libraries by a reviewed lock; none without the package (`lock` None)."""
+    return {name for name in shader_runtime_files(lock) if name.lower().endswith((".dll", ".exe"))} if lock else set()
+
+
+def shader_runtime_problems(top, lock, asked):
+    """What is wrong with the shader translator package of a finished kit. `asked`: the package manifest hash the cut recorded for
+    --shader-runtime, or None; without it the kit must hold nothing of the package."""
+    top = Path(top)
+    found = {name for name in tree(top) if name.startswith("shader-runtime/") or name == SHADER_RUNTIME_OFFER}
+    runtime = top / "runtime.json"
+    named = json.loads(runtime.read_text(encoding="utf-8")).get("shader_runtime_manifest_sha256") if runtime.is_file() else None
+    if not asked:
+        return ["the kit holds the package, but the cut did not name it (--shader-runtime)"] if found or named else []
+    expected = shader_runtime_files(lock)
+    problems = []
+    if asked != expected["shader-runtime/manifest.json"]:
+        problems.append("the package the cut named is not the one the kit commit's lock describes")
+    if named != asked:
+        problems.append("runtime.json does not name the package of the cut")
+    if not (top / SHADER_HELPER).is_file():
+        problems.append(f"the translator's helper program is missing: {SHADER_HELPER}")
+    for text, names in (("missing", set(expected) - found), ("not in the lock", found - set(expected)),
+                        ("other bytes than the lock", {n for n in found & set(expected) if sha256_file(top / n) != expected[n]})):
+        if names:
+            problems.append(f"{text}: {', '.join(sorted(names))}")
+    return problems
+
+
+def describe_identityless(top, package=()):
     """For each named identity-less file: its SHA-256 and whether it embeds a build identity (it must not: that is why only its
     name can be pinned). Recorded in the manifest as the evidence for the exemption."""
     found = {}
-    for name in sorted(IDENTITYLESS):
+    for name in sorted(IDENTITYLESS | set(package)):
         path = Path(top) / name
         if path.is_file():
             data = path.read_bytes()
@@ -232,9 +313,10 @@ def describe_identityless(top):
     return found
 
 
-def unexplained_binaries(changed, carriers):
+def unexplained_binaries(changed, carriers, package=()):
     """Changed exe/dll files that are neither pinned inputs (checked separately), nor carry the kit's identity, nor are named."""
-    return [f for f in changed if not pinned_binary(f) and f not in carriers and f not in PDB_WARN_ONLY and f not in IDENTITYLESS]
+    return [f for f in changed if not pinned_binary(f) and f not in carriers and f not in PDB_WARN_ONLY and f not in IDENTITYLESS
+            and f not in package]
 
 
 def check_launcher(kit_launcher, artifact, expected_sha256):
@@ -483,6 +565,12 @@ def main():
     except Exception as e:
         fail(f"engine: {e}")
 
+    # The shader translator package of the cut, by the kit commit's lock; a kit without the package does not need the lock.
+    asked = meta.get("shader_runtime")
+    lock = subprocess.run(["git", "-C", str(repo), "show", f"{kit_sha}:{SHADER_RUNTIME_LOCK}"], check=True,
+                          capture_output=True).stdout if asked else None
+    package_binaries = shader_runtime_binaries(lock)
+
     # identity + pdb
     seen, own_nopdb, bad_id, carriers = 0, [], [], set()
     for p in sorted(top.rglob("*")):
@@ -508,7 +596,7 @@ def main():
         fail("identity: no binary carries a build identity")
     else:
         say(f"identity ok: {seen} binaries carry {kit_sha[:12]}, none another")
-    hard = [n for n in own_nopdb if n not in PDB_WARN_ONLY]
+    hard = [n for n in own_nopdb if n not in PDB_WARN_ONLY and n not in package_binaries]
     if hard:
         fail("pdb: own binaries without a CodeView PDB link: " + ", ".join(hard))
     else:
@@ -601,6 +689,15 @@ def main():
     problem = stand_in_problem(top)
     if problem:
         fail("stand-in: " + problem)
+    for problem in helper_problems(top, payload / "tools"):
+        fail("helper program: " + problem)
+    package_problems = shader_runtime_problems(top, lock, asked) + source_translation_problems(top)
+    for problem in package_problems:
+        fail("shader translator package: " + problem)
+    if asked and not package_problems:
+        # Every file equals the reviewed lock, so it needs no --allow pattern against a reference without the package.
+        manifest_files |= set(shader_runtime_files(lock))
+        say(f"shader translator package ok: {len(shader_runtime_files(lock))} files equal the lock")
     layouts = []
     for ref in a.reference:
         if not ref.is_dir():
@@ -620,7 +717,7 @@ def main():
         if layout["added"] or layout["removed"]:
             fail(f"layout vs {ref.name}: added {layout['added']}, removed {layout['removed']}")
         # A rebuilt exe or dll must be one this kit built: it carries the kit commit's identity or is a known identity-less helper.
-        unexplained = unexplained_binaries(layout["changed_binaries"], carriers)
+        unexplained = unexplained_binaries(layout["changed_binaries"], carriers, package_binaries)
         layout["changed_binaries_without_identity"] = unexplained
         if unexplained:
             fail(f"layout vs {ref.name}: changed executables or libraries that do not carry this kit's build identity: {unexplained}")
@@ -639,7 +736,7 @@ def main():
             "checks": [m for m in lines if not m.startswith(("FAIL", "note:"))], "layer": layer_state, "references": references, "layout": layouts,
             "allow": {"builtin": BUILTIN_ALLOW, "allow_diff": list(a.allow_diff), "allow_binary_diff": list(a.allow_binary_diff)},
             "launcher": "equals the pinned artifact",
-            "identityless_binaries": describe_identityless(top),
+            "identityless_binaries": describe_identityless(top, package_binaries),
             "finish_tool": finish_tool,
             "owner_text": {"changes_sha256": kit_manifest.sha256_bytes(changes_bytes),
                            "readme_sha256": sha256_file(top / "README.md")},

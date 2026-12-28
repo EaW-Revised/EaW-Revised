@@ -279,7 +279,7 @@ func _process(delta):
         self.assertTrue(all(slot["object"] == 0 for slot in orbit["slots"]))
         self.assertTrue(all(slot["alpha"] == 1 for slot in orbit["slots"]))
 
-    def hover(self, point):
+    def hover(self, point, fixture="orbit-level-3"):
         """Rests the pointer on `point` of the focused synthetic planet past the encyclopedia delay."""
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-station-hover-"))
         report, capture, driver = directory / "report.json", directory / "capture.png", directory / "driver.gd"
@@ -316,7 +316,7 @@ func _process(delta):
 ''' % (point[0], point[1], json.dumps(held.as_posix()), json.dumps(capture.as_posix())), encoding="utf-8")
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "orbit-level-3",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", fixture,
             "--eawr-galactic-focus", "101", "--eawr-galactic-flight-ms", "750",
             "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes", "--eawr-report", str(report)],
             cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
@@ -341,6 +341,19 @@ func _process(delta):
         self.assertTrue(card["title"])
         off, _ = self.hover((x + w + 60, y + h / 2))
         self.assertFalse(off["encyclopedia"]["visible"], off["encyclopedia"])
+
+    def test_station_whose_named_type_is_missing_opens_the_drawn_stations_card(self):
+        # DEV-57: the Rebel planet's station is of another side's type and no loaded type has the name the owner and
+        # level give, as for a mod's fourth faction when the mod drops the pirate base type.
+        fixture = "orbit-look-empire-red"
+        data, _ = self.capture(fixture)
+        # The rect's centre lies just past the planet's limb, where the pick resolves no planet (GHUD-S101) and this
+        # planet authors no mouse sphere; the lower right of the hull is in front of the body.
+        x, y, w, h = data["orbit_hud"]["station_rect"]
+        on, held = self.hover((x + w * 0.6, y + h * 0.6), fixture)
+        self.assertEqual(held, {"opened": True, "closed": False}, on["orbit_hud"])
+        self.assertEqual(on["encyclopedia"]["type"], on["orbit_hud"]["station_type"])
+        self.assertTrue(on["encyclopedia"]["title"])
 
     def test_third_authored_pad_and_overview_lifecycle(self):
         data, _ = self.capture("orbit-extra")

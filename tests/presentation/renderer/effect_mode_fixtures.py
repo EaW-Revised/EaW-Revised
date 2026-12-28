@@ -235,6 +235,16 @@ def build_proxy_host(*, duplicate_proxy=False) -> bytes:
     return skeleton + decoy + owner + later + _chunk(0x600, b"".join(connections), True)
 
 
+def _bind_track(name: str, bone: int, translation) -> bytes:
+    """A track that keeps its bone at the bind translation. A clip binds by count and position (UA-14):
+    it needs one track for every bone after the root, also for a bone that does not move."""
+    return _chunk(0x1002, _chunk(0x1003, _mini(4, _text(name)) + _mini(5, struct.pack("<I", bone))
+                                 + _mini(6, struct.pack("<3f", *translation))
+                                 + _mini(7, struct.pack("<3f", 0, 0, 0))
+                                 + _mini(8, struct.pack("<3f", 1, 1, 1))
+                                 + _mini(9, struct.pack("<3f", 0, 0, 0))), True)
+
+
 def build_proxy_animation() -> bytes:
     metadata = (_mini(4, _text("owner")) + _mini(5, struct.pack("<I", 1))
                 + _mini(6, struct.pack("<3f", 0, 0, 0))
@@ -244,8 +254,8 @@ def build_proxy_animation() -> bytes:
     track = _chunk(0x1002, _chunk(0x1003, metadata)
                    + _chunk(0x1004, struct.pack("<3H3H", 0, 0, 0, 65535, 0, 0)), True)
     info = (_mini(1, struct.pack("<I", 2)) + _mini(2, struct.pack("<f", 1.0))
-            + _mini(3, struct.pack("<I", 1)))
-    return _chunk(0x1000, _chunk(0x1001, info) + track, True)
+            + _mini(3, struct.pack("<I", 2)))
+    return _chunk(0x1000, _chunk(0x1001, info) + track + _bind_track("socket", 2, (0.0, 0.0, 2.0)), True)
 
 
 # Visibility clip: 31 stored frames at 10 fps (3.0 s). The socket travels +6
@@ -271,8 +281,8 @@ def build_visibility_animation() -> bytes:
     track = _chunk(0x1002, _chunk(0x1003, metadata) + _chunk(0x1004, translation)
                    + _chunk(0x1007, bytes(bits)), True)
     info = (_mini(1, struct.pack("<I", frames)) + _mini(2, struct.pack("<f", 10.0))
-            + _mini(3, struct.pack("<I", 1)))
-    return _chunk(0x1000, _chunk(0x1001, info) + track, True)
+            + _mini(3, struct.pack("<I", 2)))
+    return _chunk(0x1000, _chunk(0x1001, info) + _bind_track("owner", 1, (2.0, -1.0, 1.0)) + track, True)
 
 
 def build_glow() -> bytes:

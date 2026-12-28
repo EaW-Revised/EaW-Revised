@@ -63,6 +63,7 @@ void test_intercepted();
 void test_order_clears_member_targets();
 void test_retarget_clears_the_hardpoint();
 void test_bomber_hardpoint_approach();
+void test_group_merge_box();
 void test_group_move();
 void test_group_escort();
 void test_solo_group_move();

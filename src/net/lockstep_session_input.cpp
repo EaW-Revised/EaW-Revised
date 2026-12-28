@@ -1,5 +1,7 @@
 #include "lockstep_session_internal.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/net/desync_monitor.hpp"
+#include "eawr/net/setup.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include <algorithm>
 #include <chrono>
@@ -120,7 +122,7 @@ core::Result<void> LockstepSession::seal() {
         for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
             if (peer == self_ || departed_[peer] || agreed_departures_.contains(peer) || mesh_excluded(peer)
                 || (agreement_ && agreement_->target == peer) || (held_ && held_->target == peer)
-                || transport_->link(peer) == LinkState::closed) continue;
+                || stream_closed(peer)) continue;
             if (mesh_) {
                 const auto replay = mesh_replay_.find(peer);
                 if (replay != mesh_replay_.end() && (replay->second.cursor < next_seal_ || !replay->second.controls.empty())) continue;
@@ -133,7 +135,7 @@ core::Result<void> LockstepSession::seal() {
             }
             // A stream can close during send. Already received complete ticks remain usable;
             // a missing batch from this peer is diagnosed by completeness below.
-            if (!sent && transport_->link(peer) != LinkState::closed && !(mesh_ && mesh_->owns_closed_link(peer))) return sent;
+            if (!sent && !send_lost(peer) && !(mesh_ && mesh_->owns_closed_link(peer))) return sent;
         }
         if (stage_observer_) for (const auto& input : batch.commands)
             stage_observer_("seal", input, adapter_->completed_tick());
@@ -191,11 +193,29 @@ void LockstepSession::adopt_galactic_recovery_input(LockstepSession& replaced) {
     replaced.galactic_recovery_input_bytes_ = 0;
 }
 core::Result<void> LockstepSession::receive(Received received) {
-    if (received.from < heard_ms_.size()) heard_ms_[received.from] = last_now_.value_or(0);
+    const auto from = received.from;
+    if (from >= seats_.size() || from == self_)
+        return refused<void>(session_errors::malformed, "invalid transport sender");
+    if (rejected_[from]) {
+        // Only a new authenticated stream can try to reclaim a held seat.
+        const auto edge = transport_->edge_identity(from);
+        // A campaign's return comes over a new stream too. Only the recovery's own messages pass: the seat stays out of this session,
+        // and the one that replaces it at the return begins with a clean record.
+        if (edge != 0 && edge != *rejected_[from] && galactic_recovery_handler_ && !received.frame.empty()
+            && received.frame.front() >= 90 && received.frame.front() <= 98) {
+            galactic_recovery_handler_(std::move(received));
+            return core::Result<void>::success();
+        }
+        if (!held_ || held_->target != from || edge == 0 || edge == *rejected_[from]
+            || received.frame.empty() || received.frame.front() != rejoin_hello_kind)
+            return core::Result<void>::success();
+        rejected_[from].reset();
+    }
+    heard_ms_[from] = last_now_.value_or(0);
     // #10791: valid in every state of the session, a held or restoring one included: it changes only the waits below.
     if (!received.frame.empty() && received.frame.front() == busy_notice_kind) {
-        if (received.from >= seats_.size() || received.from == self_ || received.frame.size() != 9)
-            return refused<void>(session_errors::malformed, "busy notice has invalid sender or size");
+        if (received.frame.size() != 9)
+            return reject_frame(received.from, session_errors::malformed, "busy notice has invalid sender or size");
         busy_heard_[received.from] = last_now_.value_or(0);
         return core::Result<void>::success();
     }
@@ -204,25 +224,27 @@ core::Result<void> LockstepSession::receive(Received received) {
         return core::Result<void>::success();
     }
     if (!received.frame.empty() && (received.frame.front() == timing_proposal_kind || received.frame.front() == timing_ready_kind)) {
-        if (received.from >= seats_.size() || received.from == self_ || received.frame.size() != 17)
-            return refused<void>(timing_errors::malformed, "timing frame has invalid sender or size");
+        if (received.frame.size() != 17)
+            return reject_frame(received.from, timing_errors::malformed, "timing frame has invalid sender or size");
         return receive_timing(received);
     }
-    if (received.from >= seats_.size() || received.from == self_ || received.frame.empty()
-        || received.frame.size() > max_batch_bytes + 5)
-        return refused<void>(session_errors::malformed, "frame has invalid transport sender or size");
+    if (received.frame.empty() || received.frame.size() > max_batch_bytes + 5)
+        return reject_frame(received.from, session_errors::malformed, "frame has invalid transport sender or size");
     const auto kind = received.frame.front();
     if (kind == session_abort_kind) return receive_abort(received);
     if (kind >= checkpoint_drain_kind && kind <= checkpoint_release_kind) return receive_checkpoint(received);
     if (kind >= mesh_report_kind && kind <= mesh_confirm_kind) {
-        if (!mesh_) return refused<void>(mesh_errors::malformed, "pair-loss control without a room mesh");
-        return mesh_->receive(received, std::chrono::milliseconds(last_now_.value_or(0)));
+        if (!mesh_ && alone_) return core::Result<void>::success(); // this guest no longer waits for the host
+        if (!mesh_) return reject_frame(received.from, mesh_errors::malformed, "pair-loss control without a room mesh");
+        auto result = mesh_->receive(received, std::chrono::milliseconds(last_now_.value_or(0)));
+        if (!result && result.error().code == mesh_errors::malformed) return reject_frame(from, result.error());
+        return result;
     }
     if (kind >= resync_vote_kind && kind <= resync_abort_kind) return receive_resync(received);
     if (options_.reconnect && !options_.reconnect->allow_rejoin && kind >= rejoin_hello_kind && kind <= rejoin_expire_kind)
         return receive_reconnect(received);
     if (resync_ && kind >= rejoin_hello_kind && kind <= rejoin_expire_kind)
-        return refused<void>(resync_errors::overlap, "reconnect overlaps desync recovery");
+        return reject_frame(received.from, resync_errors::overlap, "reconnect overlaps desync recovery");
     if (kind >= rejoin_hello_kind && kind <= rejoin_expire_kind) return receive_reconnect(received);
     // A replacement stream cannot submit gameplay before its barrier proof.
     if (options_.reconnect && options_.reconnect->rejoin_source && !rejoin_restored_) {
@@ -246,20 +268,69 @@ core::Result<void> LockstepSession::receive(Received received) {
             auto envelope = std::span<const std::uint8_t>(received.frame).subspan(1);
             std::uint64_t first{}, last{};
             if (read(envelope, first, 8) && read(envelope, last, 8) && last > resync_->tick) {
-                if (resync_->monitor_frames.size() >= 2 * seats_.size())
-                    return refused<void>(resync_errors::malformed, "resync monitor tail exceeds its bound");
+                if (resync_->monitor_counts[from] >= 2)
+                    return reject_frame(received.from, resync_errors::malformed, "resync monitor tail exceeds its bound");
+                ++resync_->monitor_counts[from];
                 resync_->monitor_frames.push_back(std::move(received));
                 return core::Result<void>::success();
             }
         }
         if (held_ && kind >= 32 && kind <= 39) return core::Result<void>::success();
-        if (kind >= 32 && kind <= 39 && monitor_) return monitor_->receive(std::move(received));
-        if (handler_) return handler_(std::move(received));
-        return refused<void>(session_errors::malformed, "unhandled session message kind");
+        if (kind >= 32 && kind <= 39 && monitor_) return receive_monitor(received);
+        if (!handler_) return reject_frame(from, session_errors::malformed, "unhandled session message kind");
+        // A well-formed refusal is its sender's decision, not a damaged message. During setup the room ends the attempt and
+        // still has to tell that player so; in a match of two it ends the match with the sender's reason. In a larger
+        // running match only the sender leaves.
+        const bool refusal = kind == setup_refuse_kind && (!encode_departure_ || seats_.size() == 2)
+            && decode_setup_refusal(received.frame);
+        auto result = handler_(std::move(received));
+        if (!result && !refusal) return reject_frame(from, result.error());
+        return result;
     }
+    auto accepted = receive_batch(received, false);
+    if (!accepted) return reject_frame(from, accepted.error());
+    return accepted;
+}
+
+core::Result<void> LockstepSession::receive_monitor(const Received& received) {
+    if (rejected_[received.from]) return core::Result<void>::success();
+    // The session knows the agreed end even before record() seals this window.
+    // A standalone monitor can instead be finished at an arbitrary partial tick.
+    if (received.frame.front() == desync_combined_kind && received.frame.size() == 1 + 8 + 8 + 64 + 1) {
+        auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1 + 8);
+        std::uint64_t last{};
+        // A victory can end the match at any earlier tick. The monitor checks such an end against our own (false_match_ends).
+        if (!read(bytes, last, 8) || last > options_.final_tick_count
+            || (received.frame.back() == 0 && last == options_.final_tick_count))
+            return reject_frame(received.from, "EAWR-NET-0401", "desync summary contradicts the agreed match end");
+    }
+    auto result = monitor_->receive(received);
+    // A monitor can also fail while sending its own evidence.
+    if (!result && result.error().code == "EAWR-NET-0401") return reject_frame(received.from, result.error());
+    return result;
+}
+
+// Only peer validation errors come here. Local service failures and accepted
+// aborts still propagate to pump. A setup or fixed-roster session cannot install
+// a departure, so retain its typed refusal without announcing a simulation error.
+core::Result<void> LockstepSession::reject_frame(PeerIndex from, core::Diagnostic error) {
+    if (!rejected_[from]) {
+        rejected_[from] = transport_->edge_identity(from);
+        transport_->fail_repair(from, 101); // EAWR-NET-0101, malformed session message
+    }
+    if (!encode_departure_ || (options_.reconnect && options_.reconnect->rejoin_source))
+        return core::Result<void>::failure(std::move(error));
+    return core::Result<void>::success();
+}
+
+core::Result<void> LockstepSession::reject_frame(PeerIndex from, std::string_view code, std::string message) {
+    return reject_frame(from, diagnostic(code, std::move(message)));
+}
+
+core::Result<void> LockstepSession::receive_batch(const Received& received, bool recovery) {
     const auto sender = received.from;
     if (departed_[sender] || agreed_departures_.contains(sender)) return core::Result<void>::success();
-    if (agreement_ && agreement_->target == sender && !receiving_recovery_) return core::Result<void>::success();
+    if (agreement_ && agreement_->target == sender && !recovery) return core::Result<void>::success();
     auto decoded = decode_batch(received.frame);
     if (!decoded) return core::Result<void>::failure(decoded.error());
     const auto& batch = decoded.value();
@@ -268,7 +339,7 @@ core::Result<void> LockstepSession::receive(Received received) {
     const auto digest = core::sha256(received.frame);
     const auto expected = received_through_[sender];
     if (batch.tick < expected) {
-        if (batch.tick >= initial_tick_ && accepted_[sender].at(batch.tick - initial_tick_) == digest) return core::Result<void>::success();
+        if (accepted_[sender].matches(batch.tick, digest)) return core::Result<void>::success();
         return refused<void>(session_errors::conflicting_duplicate, "late batch contradicts accepted sealed input");
     }
     if (batch.tick != expected)
@@ -286,16 +357,18 @@ core::Result<void> LockstepSession::receive(Received received) {
     if (batch.tick >= options_.final_tick_count || batch.tick > adapter_->completed_tick() + input_horizon() - 1)
         return refused<void>(session_errors::resource_limit, "batch exceeds reachable input horizon");
     auto cursor = command_cursors_[sender];
+    bool quit = false;
     for (const auto& input : batch.commands) {
         if (!seats_[sender].may_submit || input.key.seat != seats_[sender].seat
             || (cursor && input.key.sequence <= *cursor))
             return refused<void>(session_errors::admission, "seat not bound to sender or command sequence does not advance");
         if (auto valid = adapter_->validate(input); !valid) return valid;
         cursor = input.key.sequence;
-        if (adapter_->is_departure(input)) quit_seen_[sender] = true;
+        if (adapter_->is_departure(input)) quit = true;
     }
+    if (quit) quit_seen_[sender] = true;
     command_cursors_[sender] = cursor;
-    accepted_[sender].push_back(digest);
+    accepted_[sender].push(digest, input_horizon());
     recovery_[sender].emplace(batch.tick, batch);
     if (stage_observer_) for (const auto& input : batch.commands)
         stage_observer_("receive", input, adapter_->completed_tick());
@@ -309,9 +382,10 @@ core::Result<void> LockstepSession::broadcast_checkpoint(const Bytes& frame) {
     if (checkpoint_) ++checkpoint_->frames_out;
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
         if (peer == self_ || !(checkpoint_ ? checkpoint_->voters[peer] : timing_voter(peer))) continue;
-        if (transport_->link(peer) == LinkState::closed) continue;
+        if (stream_closed(peer)) continue;
         auto sent = transport_->send(peer, frame);
-        if (!sent && transport_->link(peer) != LinkState::closed) return sent;
+        // A voter of this barrier that has departed since needs no word of it, and a pair the mesh owns is its decision.
+        if (!sent && !send_lost(peer) && timing_voter(peer) && !(mesh_ && mesh_->owns_closed_link(peer))) return sent;
     }
     return core::Result<void>::success();
 }
@@ -392,7 +466,7 @@ core::Result<void> LockstepSession::abort_checkpoint(std::string message, bool b
             const auto host = checkpoint_->leader;
             if (transport_->link(host) != LinkState::closed) {
                 auto sent = transport_->send(host, frame);
-                if (!sent && transport_->link(host) != LinkState::closed) return sent;
+                if (!sent && transport_->link(host) != LinkState::closed && !(mesh_ && mesh_->owns_closed_link(host))) return sent;
             }
         }
         return core::Result<void>::success();
@@ -400,6 +474,7 @@ core::Result<void> LockstepSession::abort_checkpoint(std::string message, bool b
     if (broadcast) {
         Bytes frame{checkpoint_release_kind}; append(frame, epoch, 8); append(frame, 0, 1);
         if (auto sent = broadcast_checkpoint(frame); !sent) return sent;
+        refused_checkpoint_ = epoch;
     }
     report_checkpoint(*checkpoint_, false, message, 0);
     completed_checkpoint_ = epoch; checkpoint_.reset(); static_cast<void>(take_early_checkpoint(epoch));
@@ -430,6 +505,7 @@ core::Result<void> LockstepSession::begin_checkpoint() {
     barrier.leader = self_;
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
         if (!departed_[peer]) { barrier.leader = peer; break; }
+    if (const auto other = pair().other; other && holds_pair()) barrier.pair_edge = std::pair{*other, transport_->edge_identity(*other)};
     barrier.drains[self_] = drain; checkpoint_ = std::move(barrier);
     if (agreement_ || held_ || resync_ || timing_ || (mesh_ && mesh_->running()) || !checkpoint_->voters[checkpoint_->leader]) {
         // The host may already have refused this epoch (it reaches the trigger tick first, and its timing
@@ -449,25 +525,35 @@ core::Result<void> LockstepSession::begin_checkpoint() {
     return core::Result<void>::success();
 }
 core::Result<void> LockstepSession::receive_checkpoint(const Received& received) {
-    if (!checkpoint_callbacks_ || received.from >= seats_.size() || received.from == self_)
-        return refused<void>(session_errors::malformed, "save control without an agreed save service");
+    if (rejected_[received.from]) return core::Result<void>::success();
+    if (!checkpoint_callbacks_)
+        return reject_frame(received.from, session_errors::malformed, "save control without an agreed save service");
     if (!(checkpoint_ ? checkpoint_->voters[received.from] : timing_voter(received.from)))
         return core::Result<void>::success();
     const auto kind = received.frame.front();
     const std::size_t expected_size = kind == checkpoint_proof_kind ? 105U : (kind == checkpoint_release_kind ? 10U : 17U);
     if (received.frame.size() != expected_size)
-        return refused<void>(session_errors::malformed, "invalid save control size");
+        return reject_frame(received.from, session_errors::malformed, "invalid save control size");
     auto body = std::span<const std::uint8_t>(received.frame).subspan(1);
     std::uint64_t epoch{};
     if (!read(body, epoch, 8) || !epoch)
-        return refused<void>(session_errors::malformed, "truncated save epoch");
-    if (epoch <= completed_checkpoint_) return core::Result<void>::success();
+        return reject_frame(received.from, session_errors::malformed, "truncated save epoch");
+    if (epoch <= completed_checkpoint_) {
+        // A held pair: the guest reached the save after its connection was replaced, and the refusal went down with the old one. It has
+        // no timeout of its own for this, so it is told again.
+        if (holds_pair() && keeps_campaign() && epoch == refused_checkpoint_
+            && (kind == checkpoint_drain_kind || (kind == checkpoint_release_kind && body.front() == 0))) {
+            Bytes refusal{checkpoint_release_kind}; append(refusal, epoch, 8); append(refusal, 0, 1);
+            static_cast<void>(transport_->send(received.from, refusal));
+        }
+        return core::Result<void>::success();
+    }
     if (!checkpoint_) {
         // Another peer can finish the trigger tick before this peer. Controls
         // cannot activate a barrier: only the sealed SaveRequest can do that.
         // The bounded queue is consumed on begin; controls of later barriers wait in it for their own begin.
         if (epoch <= adapter_->completed_tick() || epoch > adapter_->completed_tick() + input_horizon())
-            return refused<void>(session_errors::malformed, "save control outside the pending sealed horizon");
+            return reject_frame(received.from, session_errors::malformed, "save control outside the pending sealed horizon");
         // Controls of barriers this peer has already passed can never begin; they must not count against the bound.
         std::erase_if(early_checkpoint_, [&](const Received& queued) {
             return checkpoint_control_epoch(queued) <= adapter_->completed_tick();
@@ -485,12 +571,12 @@ core::Result<void> LockstepSession::receive_checkpoint(const Received& received)
         const auto queued_from_sender = static_cast<std::size_t>(std::count_if(early_checkpoint_.begin(), early_checkpoint_.end(),
             [&](const Received& queued) { return queued.from == received.from; }));
         if (queued_from_sender >= sender_bound)
-            return refused<void>(session_errors::malformed, "save controls from one sender exceed the sealed horizon");
+            return reject_frame(received.from, session_errors::malformed, "save controls from one sender exceed the sealed horizon");
         early_checkpoint_.push_back(received);
         return core::Result<void>::success();
     }
     auto& barrier = *checkpoint_;
-    if (epoch != barrier.epoch) return refused<void>(session_errors::malformed, "overlapping save epochs");
+    if (epoch != barrier.epoch) return reject_frame(received.from, session_errors::malformed, "overlapping save epochs");
     const auto arrived = std::chrono::steady_clock::now();
     if (received.from < barrier.frames_in.size()) ++barrier.frames_in[received.from];
     if (kind == checkpoint_drain_kind) {
@@ -498,35 +584,35 @@ core::Result<void> LockstepSession::receive_checkpoint(const Received& received)
         std::uint64_t drain{};
         if (!read(body, drain, 8) || !body.empty() || drain < epoch
             || drain > options_.final_tick_count || drain > epoch + input_horizon())
-            return refused<void>(session_errors::malformed, "invalid save drain frontier");
+            return reject_frame(received.from, session_errors::malformed, "invalid save drain frontier");
         auto& previous = barrier.drains[received.from];
-        if (previous && *previous != drain) return refused<void>(session_errors::conflicting_duplicate, "save drain frontier changed");
+        if (previous && *previous != drain) return reject_frame(received.from, session_errors::conflicting_duplicate, "save drain frontier changed");
         previous = drain;
     } else if (kind == checkpoint_cutoff_kind) {
         std::uint64_t cutoff{};
         if (received.from != checkpoint_->leader || !read(body, cutoff, 8) || !body.empty()
             || cutoff < *barrier.drains[self_] || cutoff > epoch + input_horizon()
             || cutoff > options_.final_tick_count || (barrier.cutoff && *barrier.cutoff != cutoff))
-            return refused<void>(session_errors::malformed, "invalid host save cutoff");
+            return reject_frame(received.from, session_errors::malformed, "invalid host save cutoff");
         barrier.cutoff = cutoff;
         if (!barrier.marks.has_cutoff) { barrier.marks.cutoff = arrived; barrier.marks.has_cutoff = true; }
     } else if (kind == checkpoint_proof_kind) {
         if (received.from < barrier.proof_at.size() && !barrier.proof_at[received.from]) barrier.proof_at[received.from] = arrived;
-        if (body.size() != 96) return refused<void>(session_errors::malformed, "invalid save proof size");
+        if (body.size() != 96) return reject_frame(received.from, session_errors::malformed, "invalid save proof size");
         CheckpointProof proof{};
         for (auto& digest : proof) { std::copy_n(body.begin(), digest.size(), digest.begin()); body = body.subspan(digest.size()); }
         const auto [at, inserted] = barrier.proofs.emplace(received.from, proof);
-        if (!inserted && at->second != proof) return refused<void>(session_errors::conflicting_duplicate, "save proof changed");
+        if (!inserted && at->second != proof) return reject_frame(received.from, session_errors::conflicting_duplicate, "save proof changed");
     } else if (kind == checkpoint_release_kind) {
         std::uint64_t success{};
         if (!read(body, success, 1) || success > 1 || !body.empty()
             || (success && received.from != checkpoint_->leader))
-            return refused<void>(session_errors::malformed, "invalid save release");
+            return reject_frame(received.from, session_errors::malformed, "invalid save release");
         if (!success) {
             if (received.from == checkpoint_->leader)
                 return abort_checkpoint("the host refused capture agreement", false, true);
             if (self_ != checkpoint_->leader)
-                return refused<void>(session_errors::malformed, "save refusal request is not addressed to the host");
+                return reject_frame(received.from, session_errors::malformed, "save refusal request is not addressed to the host");
             return abort_checkpoint("a peer could not capture or agree", true, true);
         }
         barrier.release = true;
@@ -572,22 +658,51 @@ core::Result<bool> LockstepSession::service_checkpoint() {
     if (barrier.proofs_matched && !barrier.decision_since_ms) barrier.decision_since_ms = last_now_.value_or(0);
     if (barrier.proofs_matched && !barrier.marks.has_proofs) { barrier.marks.proofs = std::chrono::steady_clock::now(); barrier.marks.has_proofs = true; }
     if (barrier.proofs_matched && barrier.release) return finish();
+    // #8954: a capture takes as long as the save is big. Both waits below start again when the barrier gets a step further here
+    // (the cutoff is known, this peer's own capture is done), and a busy notice from a peer inside its capture (or a long
+    // step) extends them, bounded by busy_wait_cap_ms. A silent peer still runs into the plain limit.
+    const auto now = last_now_.value_or(0);
+    if (barrier.cutoff && !barrier.cutoff_since_ms) barrier.cutoff_since_ms = now;
+    if (barrier.captured && !barrier.captured_since_ms) barrier.captured_since_ms = now;
+    const auto from = std::max({barrier.since_ms, barrier.cutoff_since_ms.value_or(0), barrier.captured_since_ms.value_or(0),
+        barrier.decision_since_ms.value_or(0)});
+    std::vector<PeerIndex> missing; // whose drain, and after the cutoff whose proof, has not arrived (everybody gets both)
+    for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
+        if (peer != self_ && barrier.voters[peer] && (barrier.cutoff ? !barrier.proofs.contains(peer) : !barrier.drains[peer]))
+            missing.push_back(peer);
+    const auto answers = barrier.proofs.size() + static_cast<std::size_t>(std::count_if(barrier.drains.begin(), barrier.drains.end(),
+        [](const auto& drain) { return drain.has_value(); }));
+    if (answers != barrier.answers) { barrier.answers = answers; barrier.answered_ms = now; }
     // Two minutes permits delayed release beyond ordinary completeness timeout.
     // Wall-clock expiry terminates participation, never aborts or commits history.
     constexpr std::uint64_t decision_timeout_ms = 120'000;
-    if (self_ != host
-        && last_now_.value_or(0) - barrier.decision_since_ms.value_or(barrier.since_ms) >= decision_timeout_ms)
-        return core::Result<bool>::failure(connection_loss(host, "save barrier unresolved: host connection lost"));
+    if (self_ != host) {
+        // The leader decides before anybody else gives up on it. It starts its own wait when its capture ends, which its last
+        // notice tells, and then waits for a busy voter for at most the cap: the same notices count here, from the same moment.
+        // So does the last answer itself: from then on nobody is missing, and the leader's next word is still under way.
+        // And so does each tick this peer still runs up to the cutoff: the leader hears it work and waits. Not in the leader's own
+        // wait: that one must refuse the save before a missing input batch ends the match.
+        if (adapter_->completed_tick() != barrier.own_tick) { barrier.own_tick = adapter_->completed_tick(); barrier.own_tick_ms = now; }
+        const auto own_from = std::max(from, barrier.own_tick_ms);
+        const auto cap = options_.busy_wait_cap_ms;
+        const auto leader_from = std::min(std::max(own_from, busy_heard_[host]), own_from + cap);
+        auto heard = barrier.answered_ms;
+        for (const auto peer : missing) heard = std::max(heard, busy_heard_[peer]);
+        const auto progress = std::max(leader_from, std::min(heard, leader_from + cap));
+        if (now - progress >= decision_timeout_ms)
+            return core::Result<bool>::failure(connection_loss(host, "save barrier unresolved: host connection lost"));
+    }
     if (barrier.proofs_matched) return finish();
     if (barrier.refusal_requested) return core::Result<bool>::success(true);
-    if (self_ == barrier.leader
-        && last_now_.value_or(0) - barrier.since_ms >= options_.completeness_timeout_ms)
+    // With every answer in, the next step is the leader's own: a last answer that took long to come is no reason to refuse.
+    if (self_ == barrier.leader && !missing.empty() && now - wait_start(from, missing) >= options_.completeness_timeout_ms)
         return refuse_save("capture agreement timed out");
     if (agreement_ || held_ || resync_ || timing_ || (mesh_ && mesh_->running()))
         return refuse_save("a roster or timing transition interrupted capture", true);
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
         if (barrier.voters[peer] != timing_voter(peer)) return refuse_save("the save voter roster changed", true);
-        if (peer != self_ && barrier.voters[peer] && transport_->link(peer) == LinkState::closed)
+        if (peer != self_ && barrier.voters[peer] && (stream_closed(peer) || (barrier.pair_edge && barrier.pair_edge->first == peer
+                && (transport_->link(peer) != LinkState::open || transport_->edge_identity(peer) != barrier.pair_edge->second))))
             return refuse_save("a required peer stream closed");
     }
     if (self_ == barrier.leader && !barrier.cutoff
@@ -598,6 +713,9 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         barrier.marks.cutoff = std::chrono::steady_clock::now(); barrier.marks.has_cutoff = true;
         Bytes frame{checkpoint_cutoff_kind}; append(frame, barrier.epoch, 8); append(frame, cutoff, 8);
         if (auto sent = broadcast_checkpoint(frame); !sent) return core::Result<bool>::failure(sent.error());
+        // A send only queues; the next pump puts it on the wire. Capturing in this pump would keep the cutoff here for the whole
+        // capture, and the others would start theirs only after it (#8954).
+        if (adapter_->completed_tick() >= cutoff) return core::Result<bool>::success(true);
     }
     const auto limit = barrier.cutoff.value_or(*barrier.drains[self_]);
     if (adapter_->completed_tick() < limit) return core::Result<bool>::success(false);
@@ -609,7 +727,11 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
             if (barrier.voters[peer] && command_cursors_[peer]) sequences.emplace(seats_[peer].seat, *command_cursors_[peer]);
         barrier.marks.capture_start = std::chrono::steady_clock::now();
-        auto captured = checkpoint_callbacks_->capture(sequences);
+        // The capture touches no transport, so the notifier may hold it meanwhile: the others hear that this peer is at work.
+        auto captured = [&] {
+            const auto notices = busy_span(adapter_->completed_tick());
+            return checkpoint_callbacks_->capture(sequences);
+        }();
         if (!captured) return refuse_save(captured.error().message);
         barrier.marks.capture_end = std::chrono::steady_clock::now();
         barrier.proofs.emplace(self_, captured.value()); barrier.captured = true;
@@ -617,6 +739,9 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         Bytes frame{checkpoint_proof_kind}; append(frame, barrier.epoch, 8);
         for (const auto& digest : captured.value()) frame.insert(frame.end(), digest.begin(), digest.end());
         if (auto sent = broadcast_checkpoint(frame); !sent) return core::Result<bool>::failure(sent.error());
+        // This pump's clock is from before the capture. Going on to the next tick now would start the wait for its input there,
+        // and a capture of 30 s or more would end the match at the next pump. That pump decides, with a fresh clock (#8954).
+        return core::Result<bool>::success(true);
     }
     if (barrier.proofs.size() != static_cast<std::size_t>(std::count(barrier.voters.begin(), barrier.voters.end(), true)))
         return core::Result<bool>::success(true);

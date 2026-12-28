@@ -96,9 +96,12 @@ void dialogs() {
         && goals.state().goals[0].tag == "incoming" && goals.state().goals[0].remove_after_viewed
         && goals.state().goals[1].tag == "first" && !goals.state().goals[1].remove_after_viewed,
         "WST-58 new goals prepend and an incoming override preserves the tagless removal policy");
-    d.variable = "first updated";
+    d.variable = "first updated"; d.subplot = "Plot.xml"; d.event = "LATER";
     expect(goals.dialog(d, local, sink) && goals.state().goals[0].tag == "incoming"
         && goals.state().goals[1].variable == "first updated", "a repeated goal updates its existing slot");
+    expect(goals.state().goals[1].subplot == "Plot.xml" && goals.state().goals[1].event == "LATER"
+        && std::get<st::GoalChanged>(sink.events[sink.events.size() - 2].payload).value->event == "LATER",
+        "WST-68 a goal keeps the event whose extra text it shows, and tells the presentation");
 }
 void adapter_sequence() {
     // Stock GC shape (WST-30/58): elapsed start -> reward -> human intro dialog.

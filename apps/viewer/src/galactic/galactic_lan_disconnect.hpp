@@ -23,14 +23,15 @@ namespace eawr::viewer::galactic {
 struct LanDisconnectWords {
     std::string waiting_for, lost_connection, not_responding, time_waited, game_continues, keeping_open;
     std::string keep_open, quit, chat, you_lost, rejoin, player;
-    std::string kick, kick_named, removing, removed, you_removed;
+    std::string kick, kick_named, removing, removed, you_removed, continue_alone;
 };
 
-inline constexpr std::array<std::string_view, 17> lan_disconnect_word_keys{
+inline constexpr std::array<std::string_view, 18> lan_disconnect_word_keys{
     "TEXT_EAWR_NET_WAITING_FOR", "TEXT_EAWR_NET_LOST_CONNECTION", "TEXT_EAWR_NET_NOT_RESPONDING", "TEXT_EAWR_NET_TIME_WAITED",
     "TEXT_EAWR_NET_GAME_CONTINUES", "TEXT_EAWR_NET_KEEPING_OPEN", "TEXT_EAWR_NET_KEEP_OPEN", "TEXT_EAWR_NET_QUIT",
     "TEXT_EAWR_NET_CHAT", "TEXT_EAWR_NET_YOU_LOST", "TEXT_EAWR_NET_REJOIN", "TEXT_EAWR_ROSTER_PLAYER", "TEXT_EAWR_NET_KICK",
-    "TEXT_EAWR_NET_KICK_NAMED", "TEXT_EAWR_NET_REMOVING", "TEXT_EAWR_NET_REMOVED", "TEXT_EAWR_NET_YOU_REMOVED"};
+    "TEXT_EAWR_NET_KICK_NAMED", "TEXT_EAWR_NET_REMOVING", "TEXT_EAWR_NET_REMOVED", "TEXT_EAWR_NET_YOU_REMOVED",
+    "TEXT_EAWR_NET_CONTINUE_ALONE"};
 
 // `text(key)` returns the table's text for a key (a missing key renders as the key, so a gap shows up in the dialog).
 template <class Text>
@@ -38,7 +39,8 @@ template <class Text>
     LanDisconnectWords words;
     std::string* const fields[]{&words.waiting_for, &words.lost_connection, &words.not_responding, &words.time_waited,
         &words.game_continues, &words.keeping_open, &words.keep_open, &words.quit, &words.chat, &words.you_lost,
-        &words.rejoin, &words.player, &words.kick, &words.kick_named, &words.removing, &words.removed, &words.you_removed};
+        &words.rejoin, &words.player, &words.kick, &words.kick_named, &words.removing, &words.removed, &words.you_removed,
+        &words.continue_alone};
     for (std::size_t index = 0; index < lan_disconnect_word_keys.size(); ++index) {
         std::string value = text(lan_disconnect_word_keys[index]);
         *fields[index] = value.empty() ? std::string(lan_disconnect_word_keys[index]) : std::move(value);
@@ -66,6 +68,16 @@ struct LanDisconnectDialog {
     bool kick_enabled{};
 };
 
+// A player the match stands still for and who will not answer: no link to them, or silent for so long that they count as dropped.
+[[nodiscard]] inline bool lan_player_missing(const presentation::godot_backend::GalacticLanPeerWait& peer) {
+    return peer.lost || (peer.waited && peer.silent_ms >= presentation::godot_backend::galactic_lan_silent_ms);
+}
+// The same for the running match (the facts of an ended one are its last and say nothing any more).
+[[nodiscard]] inline bool lan_player_missing(const presentation::godot_backend::GalacticLanView& view) {
+    return view.phase != presentation::godot_backend::GalacticLanPhase::ended
+        && std::any_of(view.disconnect.peers.begin(), view.disconnect.peers.end(), [](const auto& peer) { return lan_player_missing(peer); });
+}
+
 class LanDisconnectModel {
 public:
     static constexpr std::uint64_t popup_ms = 3000;   // WGUI-154: strictly more
@@ -80,7 +92,8 @@ public:
         const auto& facts = view.disconnect;
         const bool waited = std::any_of(facts.peers.begin(), facts.peers.end(), [](const auto& peer) { return peer.waited || peer.lost; });
         // A player who lost their own connection has their own screen (lan_rejoin_screen).
-        if (view.phase == GalacticLanPhase::ended || view.rejoin.offered || view.rejoin.stage != GalacticLanRejoinStage::none
+        if (view.phase == GalacticLanPhase::ended || view.rejoin.offered || view.rejoin.can_continue_alone
+            || view.rejoin.stage != GalacticLanRejoinStage::none
             || facts.waited_ms <= popup_ms || !waited) {
             opened_ms_.reset();
             return dialog;
@@ -100,11 +113,10 @@ public:
         std::size_t named = 0;
         bool dropped = false;
         for (const auto& peer : facts.peers) {
-            const bool silent = peer.waited && peer.silent_ms >= presentation::godot_backend::galactic_lan_silent_ms;
             const auto name = name_of(peer.peer);
             if (peer.waited || peer.lost) { names += (names.empty() ? "" : ", ") + name; ++named; }
             if (!dialog.kick_peer && peer.can_kick) { dialog.kick_peer = peer.peer; kick_name = name; }
-            if (peer.lost || silent) {
+            if (lan_player_missing(peer)) {
                 dropped = true;
                 if (!dialog.detail.empty()) dialog.detail += '\n';
                 dialog.detail += line(peer.lost ? words.lost_connection : words.not_responding,

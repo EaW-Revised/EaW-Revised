@@ -11,9 +11,11 @@
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/skirmish.hpp"
 #include "eawr/checkpoint/tactical.hpp"
+#include "eawr/core/build_identity.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/mods/save_description.hpp"
 #include "eawr/platform/battle_scoring.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -667,6 +669,27 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
         if (!fresh_scripts) return HostResult::failure(fresh_scripts.error());
         return HostResult::success(checkpoint::SkirmishHost{std::move(fresh_scripts).value(), {}});
     };
+    // A save from other content (another mod chain's units) or another AI script set is refused by name, before the
+    // battle or its host is created: a refused load touches nothing.
+    {
+        std::size_t created = 0;
+        const checkpoint::TacticalSessionFactory counted_world = [&](const tactical::TacticalReplay& log) { ++created; return factory(log); };
+        const checkpoint::SkirmishHostFactory counted_host = [&](const tactical::TacticalReplay& log) { ++created; return host(log); };
+        auto other_content = build;
+        other_content.content[0] ^= 1U;
+        auto other_scripts = build;
+        other_scripts.lua_save[0] ^= 1U;
+        for (const auto& [other, what] : {std::pair{other_content, std::string("content identity")},
+                 std::pair{other_scripts, std::string("Lua save identity")}}) {
+            const auto refused = checkpoint::load_skirmish_checkpoint(committed, other, counted_world, counted_host, one, save_path);
+            expect(!refused && refused.error().code == checkpoint::diagnostic_codes::other_build
+                    && refused.error().message.find(what) != std::string::npos,
+                "a save with another " + what + " is refused as another build's");
+        }
+        expect(created == 0, "a refused save creates no battle and no script host");
+        expect(static_cast<bool>(checkpoint::load_skirmish_checkpoint(committed, build, counted_world, counted_host, one, save_path))
+                && created > 0, "the same bytes load where content and scripts match");
+    }
     for (const std::size_t workers : {std::size_t{1}, std::size_t{8}}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         auto loaded = checkpoint::load_skirmish_checkpoint(committed, build, factory, host, executor, save_path);
@@ -694,16 +717,25 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
     // battle save, keeps its hints, and its battle still loads.
     namespace viewer = eawr::viewer;
     viewer::SkirmishSaveHints hints;
-    hints.camera = viewer::SkirmishSaveCamera{{12.5F, -3.0F, 400.25F}, 0.75F, 45.0F, 35.0F};
+    hints.view.camera = viewer::BattleSaveCamera{{12.5F, -3.0F, 400.25F}, 0.75F, 45.0F, 35.0F};
+    hints.view.groups[1] = {7, 3, 0x1'0000'0002ULL};
+    hints.view.groups[0] = {9};
     hints.label = "Kuat";
     hints.scoring = "saved scoring";
     const auto hint_bytes = viewer::encode_skirmish_save_hints(hints);
     expect(viewer::decode_skirmish_save_hints(hint_bytes) == hints, "the skirmish save hints round-trip");
+    // BVS-01: a save from before the control groups were kept still loads, with its camera and no groups.
     auto legacy_hints = hints;
+    legacy_hints.view.groups = {};
+    constexpr std::size_t empty_groups = 10U * 4U; // ten empty member counts
+    auto third = viewer::encode_skirmish_save_hints(legacy_hints);
+    third.resize(third.size() - empty_groups);
+    third[7] = 3;
+    expect(viewer::decode_skirmish_save_hints(third) == legacy_hints, "version 3 hints remain readable");
     legacy_hints.scoring.clear();
-    legacy_hints.camera->fov_degrees = 0.0F;
+    legacy_hints.view.camera->fov_degrees = 0.0F;
     auto legacy = viewer::encode_skirmish_save_hints(legacy_hints);
-    legacy.resize(legacy.size() - 4U);
+    legacy.resize(legacy.size() - empty_groups - 4U);
     legacy.erase(legacy.begin() + 32, legacy.begin() + 36); // version 1 kept no field of view
     legacy[7] = 1;
     expect(viewer::decode_skirmish_save_hints(legacy) == legacy_hints, "version 1 hints remain readable");
@@ -713,8 +745,11 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
     damaged.pop_back();
     expect(!viewer::decode_skirmish_save_hints(damaged), "truncated hints decode to nothing");
     auto foreign = hint_bytes;
-    foreign[7] = 4;
+    foreign[7] = 5;
     expect(!viewer::decode_skirmish_save_hints(foreign), "hints of another version decode to nothing");
+    auto oversized = viewer::encode_skirmish_save_hints({});
+    oversized[oversized.size() - 1U] = 0xFF; // the last group claims four billion members
+    expect(!viewer::decode_skirmish_save_hints(oversized), "a group longer than the file decodes to nothing");
 
     const auto directory = std::filesystem::temp_directory_path() / "eawr-skirmish-save-files";
     std::error_code ignored;
@@ -742,9 +777,81 @@ int save_fixture(const std::string& replay_path, const std::string& save_path, c
     const auto parsed = checkpoint::parse_checkpoint(saved_bytes);
     const auto* section = parsed ? parsed.value().find(checkpoint::SectionId::presentation_hints) : nullptr;
     expect(section != nullptr && section->bytes == hint_bytes, "the battle save keeps the viewer's hints");
+    expect(parsed && checkpoint::saved_build_identity(parsed.value()) == eawr::core::build_identity()
+        && !eawr::core::build_identity().empty(), "the battle save names the build that wrote it");
+    if (parsed) {
+        // Written again (a copy of a save of another build): the section is replaced, never doubled.
+        auto older = parsed.value();
+        std::erase_if(older.sections, [](const auto& row) {
+            return row.id == static_cast<std::uint16_t>(checkpoint::SectionId::build_identity); });
+        older.sections.push_back(checkpoint::encode_build_identity("0.0.1+old"));
+        const auto older_bytes = checkpoint::write_checkpoint(older);
+        expect(older_bytes && eawr::platform::write_battle_save(directory, "Battle 2", older_bytes.value(), hint_bytes, false),
+            "a battle save that names a build is written again");
+        const auto again = eawr::platform::read_saved_game_bytes(directory.string(), "Battle 2");
+        const auto reread = again ? checkpoint::parse_checkpoint(again.value())
+                                  : eawr::core::Result<checkpoint::Checkpoint>::failure(again.error());
+        expect(reread && checkpoint::saved_build_identity(reread.value()) == eawr::core::build_identity(),
+            "the build section names the build that wrote the file");
+        // A section of another version is refused as an older or newer save, with both numbers, before data or settings.
+        expect(static_cast<bool>(checkpoint::check_skirmish_save_version(parsed.value())), "this build's save has its versions");
+        for (const bool newer : {false, true}) {
+            auto other = parsed.value();
+            for (auto& row : other.sections)
+                if (row.id == static_cast<std::uint16_t>(checkpoint::SectionId::child_state))
+                    row.version = static_cast<std::uint16_t>(checkpoint::child_state_section_version + (newer ? 1 : -1));
+            const auto refused = checkpoint::check_skirmish_save_version(other);
+            expect(!refused && refused.error().code == checkpoint::diagnostic_codes::version
+                    && refused.error().source_id == std::string(newer ? checkpoint::source_newer_build : checkpoint::source_older_build)
+                    && refused.error().message.find("child-state version " + std::to_string(checkpoint::child_state_section_version
+                        + (newer ? 1 : -1))) != std::string::npos
+                    && refused.error().message.find("reads " + std::to_string(checkpoint::child_state_section_version)) != std::string::npos,
+                newer ? "a newer section version is refused by number" : "an older section version is refused by number");
+            const auto other_bytes = checkpoint::write_checkpoint(other);
+            const eawr::platform::ThreadWorkerAdapter single(1);
+            const auto loaded = other_bytes ? checkpoint::load_skirmish_checkpoint(other_bytes.value(), build, factory, host, single)
+                                            : eawr::core::Result<checkpoint::SkirmishRestore>::failure(other_bytes.error());
+            expect(!loaded && loaded.error().code == checkpoint::diagnostic_codes::version, "the loader refuses it as a version");
+            // The load screen asks for the setup first and compares the game data with it: no setup, no blame on the data.
+            const auto other_setup = other_bytes ? eawr::platform::skirmish_save_setup(other_bytes.value())
+                                                 : eawr::core::Result<tactical::TacticalSetup>::failure(other_bytes.error());
+            expect(!other_setup && other_setup.error().code == checkpoint::diagnostic_codes::version
+                    && other_setup.error().source_id == refused.error().source_id,
+                "the setup of a save of another version is refused by its version, before its data is compared");
+        }
+    }
     const eawr::platform::ThreadWorkerAdapter one_worker(1);
     auto reloaded = checkpoint::load_skirmish_checkpoint(saved_bytes, build, factory, host, one_worker, "Battle 1.eawrsave");
     expect(reloaded && reloaded.value().session.completed_tick() == saved_tick, "the battle save with hints loads");
+    expect(parsed && !parsed.value().find(checkpoint::SectionId::mod_list), "a battle save without a mod list has no section for it");
+
+    // Legacy #6624: the mounted mods are in the file for the Load Game screen, and change nothing about the battle.
+    eawr::mods::ModDescription mounted;
+    mounted.complete = true;
+    mounted.entries.push_back({eawr::mods::DescriptionKeyKind::workshop, "workshop:1", "Alpha", "1", {}, {}});
+    const auto mod_bytes = eawr::mods::encode_description(mounted);
+    expect(mod_bytes && eawr::platform::write_battle_save(directory, "Modded", committed, hint_bytes, false, *mod_bytes),
+        "a battle save with a mod list is written");
+    std::ifstream modded_file(directory / "Modded.eawrsave", std::ios::binary);
+    const Bytes modded((std::istreambuf_iterator<char>(modded_file)), std::istreambuf_iterator<char>());
+    const auto modded_save = checkpoint::parse_checkpoint(modded);
+    const auto* mods_section = modded_save ? modded_save.value().find(checkpoint::SectionId::mod_list) : nullptr;
+    expect(mods_section && !mods_section->required && eawr::mods::decode_description(mods_section->bytes) == mounted,
+        "the battle save keeps its mod list");
+    expect(modded_save && modded_save.value().find(checkpoint::SectionId::presentation_hints), "the mod list does not replace the hints");
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto restored = checkpoint::load_skirmish_checkpoint(modded, build, factory, host, executor, "Modded.eawrsave");
+        if (!restored) { expect(false, "the battle save with a mod list loads: " + restored.error().message); continue; }
+        std::vector<std::string> hashes;
+        while (restored.value().session.completed_tick() < end) {
+            const auto stepped = restored.value().session.step(executor);
+            if (!stepped) { expect(false, "the battle save with a mod list continues: " + stepped.error().message); break; }
+            hashes.push_back(stepped.value().state_sha256);
+        }
+        expect(hashes.size() == end - saved_tick && first_difference(reference, hashes, saved_tick + 1) == 0,
+            "the battle save with a mod list continues on " + std::to_string(workers) + " workers with every hash equal");
+    }
     std::filesystem::remove_all(directory, ignored);
     return checker.finish();
 }

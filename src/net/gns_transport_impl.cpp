@@ -194,7 +194,7 @@ void GnsTransport::Impl::stop(unsigned reason, std::string message) {
     closing_pending.reset();
     refusing = false;
     refusal_reason = 0;
-    outbound.clear(); outbound_bytes = 0;
+    outbound.clear(); outbound_bytes = 0; reliable_bytes = 0;
 }
 
 void GnsTransport::Impl::forget_route() {
@@ -349,6 +349,7 @@ void GnsTransport::Impl::flush() {
         // poll instead of replacing it with a generic send failure.
         if (sent == k_EResultNoConnection || sent == k_EResultInvalidState) return;
         if (sent != k_EResultOK) { stop(1506, "GNS reliable send failed"); return; }
+        reliable_bytes += wire.size();
         delivery.sent(std::move(wire), Clock::now(), state == LinkState::open && !closing);
         last_write = Clock::now();
         if (closing) started = last_write;

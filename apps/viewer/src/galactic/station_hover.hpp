@@ -1,14 +1,17 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/selection.hpp"
+#include "eawr/sim/galactic/types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +32,16 @@ namespace eawr::viewer::galactic {
     // The level count comes from the mod's station chain (#10319); a level the chain lacks resolves no type.
     const auto& name = side == 0 ? sides.good : side == 1 ? sides.evil : sides.corrupt;
     return name + "_Star_Base_" + std::to_string(level);
+}
+
+// The type whose card the drawn station opens, or 0. The original's own name comes first. When no loaded type carries that
+// name, the original has no display model and draws no station there; ours draws the planet's real station (GHUD-S78), so
+// its card describes that station (DEV-57).
+[[nodiscard]] inline sim::galactic::TypeId station_card(const std::map<sim::galactic::TypeId, std::string>& types,
+    const std::string_view name, const sim::galactic::TypeId drawn) {
+    if (!name.empty()) for (const auto& [type, loaded] : types)
+        if (core::iequals(loaded, name)) return type;
+    return types.contains(drawn) ? drawn : 0;
 }
 
 // The station's pick volume in model space: the triangles of its collidable meshes, each placed by its bone (column-major

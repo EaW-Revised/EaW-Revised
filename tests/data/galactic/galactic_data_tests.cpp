@@ -171,6 +171,8 @@ constexpr std::string_view campaigns_xml = R"xml(<?xml version="1.0"?>
     <Starting_Tech_Level> Rebel, 1 </Starting_Tech_Level>
     <Min_Custom_Tech_Level>2</Min_Custom_Tech_Level>
     <Max_Custom_Tech_Level>9</Max_Custom_Tech_Level>
+    <Min_Custom_Starting_Credits>500</Min_Custom_Starting_Credits>
+    <Max_Custom_Starting_Credits>20000</Max_Custom_Starting_Credits>
     <Max_Tech_Level> Rebel, 4.5 </Max_Tech_Level>
     <Starting_Forces> Rebel, Alpha, Test_Ship </Starting_Forces>
     <Starting_Forces> Rebel, Alpha, Test_Ship </Starting_Forces>
@@ -272,6 +274,34 @@ std::optional<galactic::GalacticData> load_tree(const std::filesystem::path& roo
         return std::nullopt;
     }
     return std::move(loaded).value();
+}
+
+void shared_load_contracts() {
+    TempTree tree;
+    write_tree(tree.root, R"xml(<Campaigns><Campaign Name="Shared"><Locations>Alpha</Locations></Campaign></Campaigns>)xml");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "shared-load tree mounts");
+    if (!mounted) return;
+    auto first_catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    auto own = galactic::load_galactic_data(mounted.value(), first_catalog.value().catalog);
+    auto first = galactic::shared_galactic_data(mounted.value(), first_catalog.value().catalog);
+    auto again = galactic::shared_galactic_data(mounted.value(), first_catalog.value().catalog);
+    expect(own && first && again, "shared galactic data loads");
+    if (!own || !first || !again) return;
+    expect(first.value() == again.value(), "the same catalog and view share one load");
+    expect(galactic::content_identity(*first.value()) == galactic::content_identity(own.value()),
+           "a shared load has the tables of an own load");
+    // Another mod: its own catalog, never the kept tables.
+    write_tree(tree.root, R"xml(<Campaigns><Campaign Name="Switched"><Locations>Alpha</Locations></Campaign></Campaigns>)xml");
+    auto remounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(remounted), "switched tree mounts");
+    if (!remounted) return;
+    auto second_catalog = eawr::data::load_catalog(remounted.value(), eawr::data::Profile::foc);
+    auto switched = galactic::shared_galactic_data(remounted.value(), second_catalog.value().catalog);
+    expect(switched && switched.value() != first.value() && switched.value()->campaign("Switched") != nullptr
+               && switched.value()->campaign("Shared") == nullptr,
+           "a new catalog loads its own tables");
 }
 
 void story_name_contracts() {
@@ -432,6 +462,8 @@ void campaign_contracts(const galactic::GalacticData& data) {
         "AU-82 booleans; AU-81 a TBD boolean has no value");
     expect(campaign->minimum_custom_tech == 2 && campaign->maximum_custom_tech == 9,
         "WGP-69/190 campaign technology slider bounds follow mod authoring");
+    expect(campaign->minimum_custom_credits == 500 && campaign->maximum_custom_credits == 20000,
+        "WGP-68 campaign credits slider bounds follow mod authoring");
     expect((campaign->locations == std::vector<std::string>{"Galaxy_Art", "Alpha", "Beta", "Gamma", "Missing_Planet", "Alpha"}),
         "WGS-01: locations keep their authored order and entries");
     expect((campaign->planets == std::vector<std::string>{"Alpha", "Beta", "Gamma"}),
@@ -672,8 +704,15 @@ void synthetic_contracts() {
     expect(static_cast<bool>(mounted), "broken tree mounts");
     if (!mounted) return;
     auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
-    expect(catalog && !galactic::load_galactic_data(mounted.value(), catalog.value().catalog),
-        "an unreadable trade route registry fails the load");
+    if (!catalog) { expect(false, "broken tree catalog loads"); return; }
+    const auto routeless = galactic::load_galactic_data(mounted.value(), catalog.value().catalog);
+    expect(static_cast<bool>(routeless), "a missing trade route registry does not stop the galactic load");
+    if (!routeless) return;
+    expect(routeless.value().trade_routes.empty() && !routeless.value().planets.empty(),
+        "a missing trade route registry leaves the planets and no routes");
+    expect(std::count_if(routeless.value().issues.begin(), routeless.value().issues.end(), [](const auto& issue) {
+        return issue.kind == galactic::IssueKind::missing_required && issue.owner == "TradeRouteFiles";
+    }) == 1, "a missing trade route registry is reported once");
 }
 
 void art_contracts() {
@@ -837,6 +876,7 @@ void foc_contracts() {
 } // namespace
 
 int main() {
+    shared_load_contracts();
     story_name_contracts();
     synthetic_contracts();
     movement_float_parsing();

@@ -5,9 +5,11 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "eawr/campaign/standalone_replay.hpp"
+#include "eawr/campaign/space_maps.hpp"
 #include "eawr/campaign/space_rules.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
+#include "eawr/core/beside.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/gc_profile.hpp"
@@ -25,11 +27,13 @@
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
+#include "eawr/sim/galactic/victory.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "../script/foc/ai_data.hpp"
 
 #include <algorithm>
 #include <array>
+#include <future>
 #include <map>
 #include <limits>
 #include <memory>
@@ -37,6 +41,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 
 namespace eawr::campaign {
@@ -293,7 +298,13 @@ core::Result<units::UnitTables> reachable_tables(const Reachability& source,
     const auto& raw = source.tables;
     const auto& indices = source.indices;
     std::set<std::string> objects;
-    for (const auto& p : placements) if (!p.marker) {
+    for (const auto& p : placements) {
+        if (!p.map_load_spawns.empty()) {
+            for (const auto& candidate : p.map_load_spawns)
+                if (raw.find(candidate.type)) roots.insert(key(candidate.type));
+            continue;
+        }
+        if (p.marker) continue;
         objects.insert(key(p.type));
         if (raw.find(p.type)) roots.insert(key(p.type));
     }
@@ -421,7 +432,7 @@ core::Result<units::UnitTables> reachable_tables(const Reachability& source,
     if (!out.script_named.empty()) {
         // SSU-09: the damage and armor names only the lookup-only types (and the projectiles only they reach) use are
         // indexed after the others (damage_type_index), so the ordinary content keeps its indices.
-        const auto add = [](std::set<std::string>& names, const std::string& value) {
+        const auto add = [](std::set<std::string>& names, const std::string_view value) {
             if (value.empty()) return;
             std::string lower(value);
             for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -431,7 +442,12 @@ core::Result<units::UnitTables> reachable_tables(const Reachability& source,
         for (const auto index : selected) {
             const auto& unit = raw.units[index];
             const bool ordinary = !lookup_units.contains(index);
-            for (auto* names : {&armor, ordinary ? &ordinary_armor : &armor}) { add(*names, unit.armor_type); add(*names, unit.shield_armor_type); }
+            for (auto* names : {&armor, ordinary ? &ordinary_armor : &armor}) {
+                add(*names, unit.armor_type); add(*names, unit.shield_armor_type);
+                // AB-73: an ability's armor type is indexed as in a skirmish load.
+                for (const auto* rows : {&unit.abilities, &unit.team_abilities})
+                    for (const auto& ability : *rows) add(*names, units::ability_armor_name(ability));
+            }
             for (auto* names : {&damage, ordinary ? &ordinary_damage : &damage}) {
                 add(*names, unit.damage_type);
                 if (unit.weapon) add(*names, unit.weapon->damage_type);
@@ -719,9 +735,9 @@ std::vector<std::string> story_lookup_candidates(const data::Catalog& catalog) {
         if (definition.category != data::Category::game_object) continue;
         const auto* winner = catalog.find(definition.id, data::Category::game_object);
         if (winner != &definition || !seen.insert(key(definition.id)).second) continue;
-        const auto object = catalog.resolve(definition.id, data::Category::game_object);
+        const auto object = catalog.resolve_shared(definition.id, data::Category::game_object);
         if (!object) continue;
-        const auto& effective = object.value();
+        const auto& effective = *object.value();
         if (!tokens(text(effective, "Squadron_Units")).empty()) { out.push_back(definition.id); continue; }
         if (text(effective, "Space_Model_Name").empty()) continue;
         if (data::retail::boolean(text(effective, "Is_Marker")).value_or(false)) continue;
@@ -739,17 +755,22 @@ std::vector<std::string> story_lookup_candidates(const data::Catalog& catalog) {
     return out;
 }
 
-void admit_story_lookup_types(units::UnitTables& raw, const std::vector<std::string>& candidates) {
+namespace {
+std::vector<std::string> bound_story_lookup_types(const units::UnitTables& raw, const std::vector<std::string>& candidates) {
     core::gc_load::Scope admission_scope("prep.space_entry.story_lookup_admission");
     std::set<std::string> wanted;
     for (const auto& name : candidates) wanted.insert(key(name));
-    raw.story_named.clear();
     // A candidate no script names that cannot bind is no authored error: it is left out without a note.
-    std::vector<std::string> loaded;
+    std::vector<std::string> loaded, admitted;
     for (const auto& unit : raw.units) if (wanted.contains(key(unit.id))) loaded.push_back(unit.id);
-    admit_bound(Reachability(raw), loaded, 0, loaded.size(), raw.story_named);
-    std::sort(raw.story_named.begin(), raw.story_named.end());
-    raw.story_named.erase(std::unique(raw.story_named.begin(), raw.story_named.end()), raw.story_named.end());
+    admit_bound(Reachability(raw), loaded, 0, loaded.size(), admitted);
+    std::sort(admitted.begin(), admitted.end());
+    admitted.erase(std::unique(admitted.begin(), admitted.end()), admitted.end());
+    return admitted;
+}
+} // namespace
+void admit_story_lookup_types(units::UnitTables& raw, const std::vector<std::string>& candidates) {
+    raw.story_named = bound_story_lookup_types(raw, candidates);
 }
 
 core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
@@ -879,7 +900,8 @@ struct StockSpaceEntry::Impl {
         std::shared_ptr<const ResolvedTables> held;
         { const std::lock_guard lock(presentation_mutex); held = resolved_tables; }
         if (!held || held->map != record.tactical.skirmish->map || held->roots != record_roots(raw, record, story_types)
-            || held->story != !record.story_plot.empty() || held->debug != wants_debug_types(record)) return {};
+            || held->story != !record.story_plot.empty() || held->debug != wants_debug_types(record)
+            || held->identity != record.tactical.content_identity) return {}; // a record made with other tables derives its own
         return held;
     }
     // A battle binds the debug types when its agreed setup permits debug commands and, in a local game, the player has the
@@ -1021,6 +1043,16 @@ std::vector<core::LoadNote> StockSpaceEntry::load_notes() const {
 
 StockSpaceEntry::StockSpaceEntry(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 
+core::Result<void> space_entry_preparation_limit(const std::size_t maps, const std::size_t types) {
+    if (maps > space_entry_max_maps)
+        return fail<void>("the campaign names " + std::to_string(maps) + " space maps, more than the limit of "
+            + std::to_string(space_entry_max_maps));
+    if (types > gc::galactic_max_objects)
+        return fail<void>("the campaign's space battles name " + std::to_string(types) + " object types, more than the limit of "
+            + std::to_string(gc::galactic_max_objects));
+    return core::Result<void>::success();
+}
+
 core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty,
@@ -1029,6 +1061,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     const auto stopped = [ahead] { return ahead && ahead->stopped(); };
     const auto cancelled = [] { return fail<std::shared_ptr<const StockSpaceEntry>>("space entry preparation cancelled"); };
     auto impl = std::make_shared<StockSpaceEntry::Impl>(plan); impl->galactic = galactic;
+    // Load trace: one name per part of this stretch, up to the map decodes (which have their own).
+    std::optional<core::gc_load::Scope> part(std::in_place, "prep.space_entry.relations_and_return");
     auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
     if (!relations) return Result::failure(relations.error());
     for (std::size_t i = 0; i < relations.value().control.size(); ++i) {
@@ -1047,6 +1081,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         data::tag_trace::used(child);
         impl->in_game_cinematics = data::retail::boolean(child.raw_text).value_or(false);
     }
+    part.emplace("prep.space_entry.galactic_types");
     std::set<std::string> load_types;
     for (const auto& binding : plan.type_bindings()) {
         const auto* type = galactic.find(binding.original_type);
@@ -1088,6 +1123,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
             for (const auto& faction : type->affiliation) impl->stations.push_back({faction, type->name, binding.id, static_cast<std::uint32_t>(*type->base_level)});
         impl->types.push_back(std::move(row));
     }
+    part.emplace("prep.space_entry.sides_and_briefings");
     for (const auto& player : plan.player_bindings()) {
         auto faction = catalog.resolve(player.faction, data::Category::faction);
         if (!faction) return Result::failure(faction.error());
@@ -1121,6 +1157,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         }
         impl->briefings.push_back(std::move(briefing));
     }
+    part.emplace("prep.space_entry.planets");
     std::set<std::string> maps, mission_maps;
     std::vector<std::string> mission_plots; // the space corruption missions' tactical plots (WST-45)
     std::vector<std::string> unnamed_missions; // mission map names that name no map path, in planet order
@@ -1173,39 +1210,39 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
             if (!text(*upgrade.value(), "Previous_Upgrade_Level_Type").empty()) impl->nonfirst_upgrades.push_back(name);
         }
     }
+    part.emplace("prep.space_entry.story_maps_and_types");
     // WST-50: a solo story campaign also prepares the maps of the space story battles its plots link to. WST-45: the object
     // types each story battle's script names (story battles and space corruption missions) load with the campaign.
     if (plan.mode() != CampaignSetupMode::multiplayer) {
+        std::optional<core::gc_load::Scope> story_part(std::in_place, "prep.space_entry.story.plots");
         if (auto plots = load_story_plots(filesystem, data, plan)) {
             for (const auto& name : story_space_maps(plots.value().subplots)) {
                 auto mission = map_path(name);
                 if (mission) mission_maps.insert(std::move(mission).value());
                 else unnamed_missions.push_back(mission.error().message);
             }
+            story_part.emplace("prep.space_entry.story.missions");
             const auto missions = load_story_missions(filesystem, plots.value().subplots, mission_plots);
-            for (const auto& [plot, subplots] : missions.plots)
-                for (const auto& sub : subplots) {
-                    if (sub.script.empty()) continue;
-                    std::set<std::string> named;
-                    for (const auto& word : units::story_script_literals(filesystem, sub.script)) {
-                        if (word.size() > 128) continue;
-                        if (const auto* found = catalog.find(word, data::Category::game_object)) named.insert(found->id);
-                    }
-                    for (const auto& name : named) {
-                        // The catalog's own spelling, so a type the campaign also loads is not named twice.
-                        const auto known = std::find_if(load_types.begin(), load_types.end(), [&](const auto& row) { return key(row) == key(name); });
-                        load_types.insert(known == load_types.end() ? name : *known);
-                        impl->story_types[plot].push_back(known == load_types.end() ? name : *known);
-                    }
-                }
+            story_part.emplace("prep.space_entry.story.scripts");
+            auto named = story_script_types(filesystem, catalog, missions, load_types);
+            impl->story_types = std::move(named.by_plot);
+            story_part.reset();
+            if (core::gc_load::trace.active())
+                core::gc_load::trace.mark("prep.space_entry.story.scripts=" + std::to_string(named.scripts) + ".names:"
+                    + std::to_string(named.names));
         }
     }
+    part.emplace("prep.space_entry.type_probe");
     // CGS-13/22: one cut for the unit-table loader. A named type whose variant base is absent never reaches it (it would
     // be reported as a missing type and refuse the start); other resolve failures stay for the loader to report.
     for (auto at = load_types.begin(); at != load_types.end();) {
         auto probe = resolve_stock_name(catalog, *at, data::Category::game_object, "stock type name", impl->skips);
         if (probe && !probe.value()) at = load_types.erase(at); else ++at;
     }
+    part.reset();
+    if (core::gc_load::trace.active())
+        core::gc_load::trace.mark("prep.space_entry.early.types=" + std::to_string(plan.type_bindings().size())
+            + ".loaded_names:" + std::to_string(load_types.size()) + ".maps:" + std::to_string(maps.size()));
     // CGS-28: retail opens a planet's map only when its battle starts, so an absent one never refuses the campaign. It is
     // left out with one load note, and that planet's space battle cannot be fought (availability).
     for (const auto& [path, planets] : map_planets) {
@@ -1220,38 +1257,55 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         note.effective_value = "auto-resolve";
         impl->skips.notes.push_back(std::move(note));
     }
-    if (maps.size() > 128 || load_types.size() > gc::galactic_max_objects)
-        return fail<std::shared_ptr<const StockSpaceEntry>>("campaign content preparation limit exceeded");
+    if (const auto within = space_entry_preparation_limit(maps.size(), load_types.size()); !within)
+        return Result::failure(within.error());
     std::set<std::string> obstacles;
     const auto object_types = assets::object_type_catalog(catalog);
     // The placed objects of one space map the unit tables load as obstacles: no marker, unless it serves an automatic
     // ability (BHR-10).
-    const auto placed_objects = [&](const std::string& path) -> core::Result<std::set<std::string>> {
+    const auto placed_objects = [&](const core::Result<MapPlacedTypes>& decoded) -> core::Result<std::set<std::string>> {
         using Placed = core::Result<std::set<std::string>>;
-        std::optional<core::gc_load::Scope> map_decode(std::in_place, "prep.space_entry.map_decode");
-        auto decoded = assets::load_map(filesystem, path, object_types);
-        map_decode.reset();
         if (!decoded) return Placed::failure(decoded.error());
         if (decoded.value().kind != assets::MapKind::space) return fail<std::set<std::string>>("authored space map has the wrong layer");
         std::set<std::string> names;
-        for (const auto& placement : decoded.value().placements)
-            if (placement.type_resolution == assets::TypeResolution::unique && placement.type_candidates.size() == 1) {
-                const auto& name = placement.type_candidates.front().logical_name;
-                auto placed = resolve_stock_name(catalog, name, data::Category::game_object, "map placement", impl->skips);
-                if (!placed) return Placed::failure(placed.error());
-                if (!placed.value()) continue;
-                const auto& object = *placed.value();
-                const auto is_marker = data::retail::boolean(text(object, "Is_Marker")).value_or(false);
-                const auto behavior_names = tokens(text(object, "Behavior"));
-                if ((key(object.type_name) == "MARKER" || is_marker
-                    || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& name) { return key(name) == "MARKER"; }))
-                    && !units::authors_automatic_ability(object, sim::tactical::BattleDomain::space)) continue;
-                names.insert(name);
+        for (const auto& name : decoded.value().names) {
+            auto placed = resolve_stock_name(catalog, name, data::Category::game_object, "map placement", impl->skips);
+            if (!placed) return Placed::failure(placed.error());
+            if (!placed.value()) continue;
+            const auto& object = *placed.value();
+            // WGT-121: each candidate is a live unit root, including those only reachable through a map.
+            const auto spawns = skirmish::map_load_spawns(object);
+            if (!spawns.empty()) {
+                for (const auto& choice : spawns) {
+                    auto target = resolve_stock_name(catalog, choice.type, data::Category::game_object, "Map_Load_Spawn_Table", impl->skips);
+                    if (!target) return Placed::failure(target.error());
+                    if (target.value()) load_types.insert(target.value()->object_id);
+                }
+                continue;
             }
+            const auto is_marker = data::retail::boolean(text(object, "Is_Marker")).value_or(false);
+            const auto behavior_names = tokens(text(object, "Behavior"));
+            if ((key(object.type_name) == "MARKER" || is_marker
+                || std::any_of(behavior_names.begin(), behavior_names.end(), [](const auto& word) { return key(word) == "MARKER"; }))
+                && !units::authors_automatic_ability(object, sim::tactical::BattleDomain::space)) continue;
+            names.insert(name);
+        }
         return Placed::success(std::move(names));
     };
+    // The maps decode side by side; their types are looked up here, map after map, so notes and refusals keep the path order.
+    std::map<std::string, core::Result<MapPlacedTypes>> decoded_maps;
+    {
+        core::gc_load::Scope decodes("prep.space_entry.map_decodes");
+        std::set<std::string> wanted = maps;
+        wanted.insert(mission_maps.begin(), mission_maps.end());
+        const std::vector<std::string> paths(wanted.begin(), wanted.end());
+        const auto threads = std::clamp(std::thread::hardware_concurrency() / 2U, 1U, 4U);
+        auto decoded = map_placed_types(filesystem, paths, object_types, threads, ahead);
+        for (std::size_t i = 0; i < paths.size(); ++i) decoded_maps.emplace(paths[i], std::move(decoded[i]));
+    }
+    if (stopped()) return cancelled();
     for (const auto& path : maps) {
-        auto placed = placed_objects(path);
+        auto placed = placed_objects(decoded_maps.at(path));
         if (!placed) return Result::failure(placed.error());
         obstacles.insert(placed.value().begin(), placed.value().end());
     }
@@ -1267,8 +1321,12 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     for (const auto& reason : unnamed_missions) skip_mission_map("(unnamed)", reason);
     for (auto at = mission_maps.begin(); at != mission_maps.end();) {
         if (maps.contains(*at)) { at = mission_maps.erase(at); continue; }
-        if (maps.size() + 1 > 128) { skip_mission_map(*at, "the campaign map limit is reached"); at = mission_maps.erase(at); continue; }
-        auto placed = placed_objects(*at);
+        if (maps.size() >= space_entry_max_maps) {
+            skip_mission_map(*at, "the campaign's limit of " + std::to_string(space_entry_max_maps) + " space maps is reached");
+            at = mission_maps.erase(at);
+            continue;
+        }
+        auto placed = placed_objects(decoded_maps.at(*at));
         if (!placed) { skip_mission_map(*at, placed.error().message); at = mission_maps.erase(at); continue; }
         obstacles.insert(placed.value().begin(), placed.value().end());
         maps.insert(*at);
@@ -1439,10 +1497,28 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     mark_script_lookup_types(tables.value(), scanned);
     admit_destruction_survivor_types(tables.value(), &impl->skips.notes);
     admit_script_lookup_types(tables.value(), &impl->skips.notes);
-    if (!story_candidates.empty()) admit_story_lookup_types(tables.value(), story_candidates);
     // Raw campaign metadata is frozen once. Only each battle's reachable subset
     // is converted to validated tactical content; unrelated prototypes are not inputs.
-    auto pinned = std::make_shared<const units::UnitTables>(std::move(tables).value());
+    const auto raw = std::make_shared<units::UnitTables>(std::move(tables).value());
+    const std::shared_ptr<const units::UnitTables> pinned = raw;
+    // The story lookup check and the data identity read the frozen tables and the mounted files only, so they run beside
+    // the rest of this function. Nothing below reads `story_named` (only a story battle's own tables do): it is filled in
+    // at the end, before the result is handed out. The identity is taken, and refuses, at its original point in the map
+    // loop. A tag-traced load keeps the serial order. Without a free thread each runs where its result is taken.
+    const bool beside = !data::tag_trace::enabled();
+    std::future<std::vector<std::string>> story_work;
+    if (!story_candidates.empty()) {
+        if (beside) story_work = core::run_beside([&story_candidates, tables = pinned.get()] {
+            return bound_story_lookup_types(*tables, story_candidates);
+        });
+        else admit_story_lookup_types(*raw, story_candidates);
+    }
+    const auto read_identity = [&filesystem] {
+        core::gc_load::Scope identity_scope("prep.space_entry.data_identity");
+        return skirmish::read_data_identity(filesystem);
+    };
+    std::future<core::Result<skirmish::DataIdentity>> identity_work;
+    if (beside && !maps.empty()) identity_work = core::run_beside(read_identity);
     const bool measure_reachable = core::gc_load::trace.active();
     const Reachability diagnostics(*pinned);
     const auto reachable_origin = core::gc_load::Clock::now();
@@ -1540,9 +1616,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         // Hash the immutable mounted closure at the first original identity-read
         // point, preserving refusal order and avoiding work for an empty map set.
         if (!data_identity) {
-            std::optional<core::gc_load::Scope> identity_scope(std::in_place, "prep.space_entry.data_identity");
-            auto identity = skirmish::read_data_identity(filesystem);
-            identity_scope.reset();
+            auto identity = identity_work.valid() ? identity_work.get() : read_identity();
             if (!identity) return Result::failure(identity.error());
             data_identity = std::move(identity).value();
         }
@@ -1564,6 +1638,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         core::gc_load::trace.span("prep.space_entry.reachable_tables.total", reachable_origin, reachable_origin + reachable_time);
         core::gc_load::trace.mark("prep.space_entry.reachable_tables.calls=" + std::to_string(reachable_calls));
     }
+    if (story_work.valid()) raw->story_named = story_work.get();
 
     return Result::success(std::shared_ptr<const StockSpaceEntry>(new StockSpaceEntry(std::move(impl))));
 }
@@ -1979,7 +2054,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     const auto& accounts = entry.value().conflict.tactical.campaign->players;
     const auto& setup_units = entry.value().conflict.tactical.units;
     for (const auto& unit : entry.value().start.units) {
-        if (unit.role != battle::UnitRole::map_object) continue;
+        if (unit.role != battle::UnitRole::map_object && unit.role != battle::UnitRole::placed) continue;
         if (std::none_of(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == unit.state.owner; })) continue;
         const auto type = std::find_if(raw.units.begin(), raw.units.end(),
             [&](const auto& row) { return battle::type_id(row.id) == unit.state.type_id; });
@@ -2011,6 +2086,15 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     // plot runs in the battle and owns the victory waits and retreat blocks.
     if (!record.story_plot.empty() && impl_->plan.mode() != CampaignSetupMode::multiplayer)
         entry.value().conflict.tactical.story = tt::StoryBattleSetup{};
+    // TSW-17: the galaxy is paused during the battle, so the leader kill (WGT-102) is decided here, once, for the owner of the
+    // conflict's super weapon; the battle only carries the answer.
+    if (auto& tsw = entry.value().conflict.tactical.tsw; tsw && tsw->conflict) {
+        const auto& forces = entry.value().conflict.forces;
+        const auto weapon = std::find_if(forces.begin(), forces.end(),
+            [&](const auto& force) { return record.superweapon && force.id == record.superweapon; });
+        if (weapon != forces.end() && gc::tactical_obliteration_kills_leader(snapshot, weapon->owner, record.planet))
+            tsw->conflict->leader_kill_winner = weapon->owner;
+    }
     phase.emplace(gc_profile::Phase::be_res_content);
     auto rebound = space_entry_content(entry.value().conflict.tactical, input.map);
     if (!rebound) return core::Result<ResolvedConflictEntry>::failure(rebound.error());
@@ -2093,7 +2177,7 @@ core::Result<std::optional<RecordedAdmission>> StockSpaceEntry::corruption_missi
     record.id = first_free; record.layer = BattleLayer::space; record.planet = mission.planet;
     record.invader = mission.player; record.defender = planet->owner;
     record.corruption_mission = true; record.map_identity = choice.map;
-    record.story_plot = choice.script; // carried, not run: no tactical story-plot runtime yet (WGCH-197)
+    record.story_plot = choice.script; // runs in the battle like a story battle's plot (WGCH-197, WST-45)
     record.tactical.first_free_entity_id = first_free + 1;
     record.tactical.content_identity = impl_->plan.galaxy().content_identity;
     for (const auto& seat : snapshot.seats()) if (seat.active)
@@ -2125,11 +2209,7 @@ core::Result<void> StockSpaceEntry::decorate_result(const ConflictRecord& record
     auto returned = space_rule_return(record.tactical, tables.value(), battle.snapshot()->economy());
     if (!returned) return core::Result<void>::failure(returned.error());
     result.credits = std::move(returned.value().credits);
-    if (const auto local = impl_->plan.solo_reference_human()) {
-        const auto account = std::find_if(battle.ledgers().begin(), battle.ledgers().end(),
-            [&](const auto& row) { return row.player == *local; });
-        if (account != battle.ledgers().end()) result.bounty = account->collected_bounty;
-    }
+    result.bounties = collected_salvage(battle.ledgers());
     result.upgrades.clear();
     for (const auto& upgrade : returned.value().upgrades) {
         const auto holder = std::find_if(record.tactical.units.begin(), record.tactical.units.end(), [&](const auto& unit) {
@@ -2176,9 +2256,18 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     if (!record.tactical.skirmish) return fail<script::foc::PreparedAiSession>("unresolved AI scene");
     const auto map = impl_->maps.find(record.tactical.skirmish->map);
     if (map == impl_->maps.end()) return fail<script::foc::PreparedAiSession>("AI map was not prepared");
-    auto tables = impl_->record_tables(*map->second.tables, record, map->second.inputs.placements);
-    if (!tables) return core::Result<script::foc::PreparedAiSession>::failure(tables.error());
-    auto inputs = map->second.inputs; inputs.tables = &tables.value();
+    // The entry resolved this record earlier in the same step: its closure and identity serve the AI too, as they do the
+    // presentation (#9742, #12688). Only a restored battle derives them again.
+    const auto resolved = impl_->resolved_tables_for(record, *map->second.tables);
+    std::optional<units::UnitTables> derived;
+    if (!resolved) {
+        auto made = impl_->record_tables(*map->second.tables, record, map->second.inputs.placements);
+        if (!made) return core::Result<script::foc::PreparedAiSession>::failure(made.error());
+        derived = std::move(made).value();
+    }
+    const units::UnitTables& tables = resolved ? resolved->tables : *derived;
+    auto inputs = map->second.inputs; inputs.tables = &tables;
+    if (resolved) skirmish::remember_tables_identity(inputs, resolved->identity);
     battle::BattleStart start; start.setup = record.tactical; start.match = record.tactical.skirmish->match;
     std::optional<tt::PlayerId> local; // PG: Find_Player("local"), the first human slot, standby AI or not
     for (const auto& player : record.tactical.players) {
@@ -2213,7 +2302,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     auto actors = space_entry_presentation_start(record, inputs);
     if (!actors) return core::Result<script::foc::PreparedAiSession>::failure(actors.error());
     start.units = std::move(actors.value().units);
-    auto setup = skirmish::ai_setup(start, inputs, tables.value());
+    auto setup = skirmish::ai_setup(start, inputs, tables);
     if (local && !inputs.local_player) setup.local_player = local;
     // WGT-124: an AI side runs the AI player its galactic player holds, not its faction's Basic_AI; a side whose player
     // holds none runs no battle AI. A human side's dormant fallback keeps the faction's Basic_AI.
@@ -2255,6 +2344,8 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         setup.campaign_players.emplace_back(script::foc::ai::upper_case(binding.faction), id);
     }
     configure_space_ai(setup, record);
+    // #11879: every battle of a network campaign is a network battle, whichever sides fight it.
+    setup.multiplayer = impl_->plan.mode() == CampaignSetupMode::multiplayer;
     if (story) { setup.story_plots = story->link; setup.wrap_engine = story->wrap; } // WST-45/55
     if (story && story->types) story->types(setup.content.catalog_types);
     setup.campaign_can_retreat = [](const tt::TacticalSnapshot& snapshot, tt::PlayerId player) {
@@ -2298,12 +2389,28 @@ SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const Stock
     };
     return services;
 }
+namespace {
+std::string digest_text(const std::array<std::uint8_t, 32>& digest) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    for (const auto byte : digest) { out += digits[byte >> 4U]; out += digits[byte & 15U]; }
+    return out;
+}
+} // namespace
 core::Result<battle::BattleStart> space_entry_presentation_start(
     const ConflictRecord& record, const skirmish::StartInputs& inputs) {
-    if (!record.tactical.skirmish || !inputs.tables
-        || record.tactical.skirmish->map != inputs.map || record.tactical.skirmish->map_sha256 != inputs.map_sha256
-        || record.tactical.content_identity != skirmish::tables_identity(inputs))
-        return fail<battle::BattleStart>("presentation scene identity differs");
+    // #12688: the refusal names what differs, so a player's log tells a wrong map from wrong unit tables.
+    if (!record.tactical.skirmish || !inputs.tables)
+        return fail<battle::BattleStart>("presentation scene identity differs: the record has no scene or the inputs no unit tables");
+    if (record.tactical.skirmish->map != inputs.map)
+        return fail<battle::BattleStart>("presentation scene identity differs: map '" + record.tactical.skirmish->map
+            + "' recorded, '" + inputs.map + "' prepared");
+    if (record.tactical.skirmish->map_sha256 != inputs.map_sha256)
+        return fail<battle::BattleStart>("presentation scene identity differs: map hash " + record.tactical.skirmish->map_sha256
+            + " recorded, " + inputs.map_sha256 + " prepared");
+    if (const auto tables = skirmish::tables_identity(inputs); record.tactical.content_identity != tables)
+        return fail<battle::BattleStart>("presentation scene identity differs: unit tables " + digest_text(record.tactical.content_identity)
+            + " recorded, " + digest_text(tables) + " prepared");
     // Selected fleet-marker IDs are not saved. Copy actors; never rerun placement.
     battle::BattleStart start;
     start.map = record.tactical.skirmish->map;
@@ -2329,6 +2436,9 @@ core::Result<battle::BattleStart> space_entry_presentation_start(
     // #8103: a unit the map placed keeps the record it stands for, so a viewer shows the unit and skips the map's own
     // static art for that record. The saved actors carry no record, so the pass pairs each unit that is not a force or
     // the station with a map-object placement of its type at the same spot (the layer adjust only moves the height).
+    // WGT-121: suppress every consumed source, including misses. Never draw again on restore.
+    for (const auto& p : inputs.placements) if (!p.map_load_spawns.empty())
+        start.removed.push_back({p.record, p.type, p.owner_faction, battle::Removal::map_load_spawn});
     std::vector<bool> claimed(inputs.placements.size(), false);
     for (const auto& unit : record.tactical.units) {
         const auto name = names.find(unit.type_id);
@@ -2345,9 +2455,11 @@ core::Result<battle::BattleStart> space_entry_presentation_start(
                 // A placement without a position stands at the origin in the entry's own start (the Bespin and Mon Calamari missions place two such objects).
                 const auto spot_x = placement.position ? placement.position->x : decltype(unit.position.x){};
                 const auto spot_y = placement.position ? placement.position->y : decltype(unit.position.y){};
-                if (claimed[at] || !skirmish::is_map_object_placement(placement)
-                    || battle::type_id(placement.type) != unit.type_id
-                    || spot_x != unit.position.x || spot_y != unit.position.y) continue;
+                if (claimed[at] || spot_x != unit.position.x || spot_y != unit.position.y) continue;
+                if (placement.map_load_spawns.empty()) {
+                    if (!skirmish::is_map_object_placement(placement) || battle::type_id(placement.type) != unit.type_id) continue;
+                } else if (std::none_of(placement.map_load_spawns.begin(), placement.map_load_spawns.end(),
+                        [&](const auto& choice) { return battle::type_id(choice.type) == unit.type_id; })) continue;
                 claimed[at] = true;
                 visual.record = placement.record;
                 // The entry's own start gives every placed unit of a known type the placed role, a station-kind one too.

@@ -1,12 +1,12 @@
 #include "revised_layer.hpp"
 #include "viewer_profile_arguments.hpp"
-#include "eawr/core/ascii.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/json_text.hpp"
 #include "unit_mode.hpp"
 
 #include "capture_viewport.hpp"
 #include "family_textures.hpp"
+#include "missing_texture.hpp"
 #include "model_preview.hpp"
 #include "mesh_detail_setting.hpp"
 #include "settings_store.hpp"
@@ -14,12 +14,14 @@
 #include "viewer_path.hpp"
 #include "shader_activation_owner.hpp"
 
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
+#include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/sim/snapshot.hpp"
@@ -63,10 +65,6 @@ namespace preview = eawr::viewer::model_preview;
     return eawr::core::json_quote(value);
 }
 
-[[nodiscard]] char fold(const char value) noexcept {
-    return static_cast<char>(core::ascii_lower(static_cast<unsigned char>(value)));
-}
-
 [[nodiscard]] bool ieq(const std::string_view left, const std::string_view right) noexcept {
     return core::iequals(left, right);
 }
@@ -76,40 +74,27 @@ namespace preview = eawr::viewer::model_preview;
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
 }
 
-// The scene's texture rule: the authored name as written, then by stem with
-// each known suffix.
+// The scene's texture rule (ANR-01): the shared resolver, the same one the battle uses.
 [[nodiscard]] std::optional<std::string> probe_texture(const vfs::Vfs& filesystem, const std::string_view name) {
-    std::string folded;
-    for (const char character : name) folded.push_back(character == '\\' ? '/' : fold(character));
-    if (folded.empty()) return std::nullopt;
-    const std::string root = "data/art/textures/";
-    if (filesystem.stat(root + folded)) return root + folded;
-    std::string stem = folded;
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        if (stem.size() > suffix.size() && stem.ends_with(suffix)) {
-            stem.resize(stem.size() - suffix.size());
-            break;
-        }
-    }
-    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-        const std::string candidate = root + stem + std::string(suffix);
-        if (filesystem.stat(candidate)) return candidate;
-    }
-    return std::nullopt;
+    std::string path = assets::resolve_texture(filesystem, name, "unit mode");
+    if (path.empty()) return std::nullopt;
+    return path;
 }
 
-[[nodiscard]] assets::Texture placeholder_texture() {
-    assets::MipLevel mip;
-    mip.width = 1;
-    mip.height = 1;
-    mip.row_pitch = 4;
-    mip.bytes = {std::byte{190}, std::byte{190}, std::byte{190}, std::byte{255}};
-    assets::Texture texture;
-    texture.width = 1;
-    texture.height = 1;
-    texture.format = assets::PixelFormat::rgba8;
-    texture.mips.push_back(std::move(mip));
-    return texture;
+// #8062: the light of a unit still. Without a lighting state the renderer keeps its placeholder sun of 2.0, and the hull
+// effects double the light once more, so every lit face of a pale hull clipped to white. A battle always sets its map's
+// light; the still has no map, so it takes the same neutral default a map view uses without one.
+[[nodiscard]] GodotRenderer::LightingState still_lighting() {
+    const lighting::Environment environment = lighting::alo_viewer_default_environment();
+    GodotRenderer::LightingState state;
+    state.sph = lighting::source_to_render(lighting::sph_light_all(environment)).rgb;
+    state.sph_fill = lighting::source_to_render(lighting::sph_light_fill(environment)).rgb;
+    state.sun_diffuse = lighting::sun_diffuse(environment);
+    const auto travel = lighting::source_to_render(environment.lights[0].direction);
+    state.toward_light = {-travel.x, -travel.y, -travel.z};
+    state.specular = lighting::sun_specular(environment);
+    state.ambient = {environment.ambient.r, environment.ambient.g, environment.ambient.b};
+    return state;
 }
 
 [[nodiscard]] sim::math::Mat3x4 identity_transform() {
@@ -257,16 +242,20 @@ bool UnitMode::State::plan(Node3D& host) {
     if (!created) return fail(core::format_diagnostic(created.error()));
     player.emplace(std::move(created.value()));
 
-    if (OS::get_singleton()->get_cmdline_user_args().has("--eawr-shader-translation")) {
+    if (const auto selection = select_mod_shaders(requested_shader_policy(), *filesystem);
+        selection.any() || !selection.filters.empty()) {
         auto shaders = std::make_shared<GodotShaderCache>();
         ShaderActivationOwner owner;
-        auto started = begin_mod_shaders(owner, *filesystem, roots, profile, host, shaders);
+        auto started = begin_mod_shaders(owner, *filesystem, roots, profile, host, shaders, selection);
         if (!started) UtilityFunctions::printerr(String::utf8(core::format_diagnostic(started.error()).c_str()));
         else {
             while (!owner.step(1U)) {}
             shader_receipt = owner.receipt();
-            renderer = std::make_unique<GodotRenderer>(host, std::move(shaders));
-            install_mod_shaders(*renderer, owner.generation(), *filesystem);
+            if (shader_receipt) { // none when the translator cannot run: then as with `off` (SAC-41)
+                renderer = std::make_unique<GodotRenderer>(host, std::move(shaders));
+                renderer->set_battle_filters(shader_receipt->filters);
+                install_mod_shaders(*renderer, owner.generation(), *filesystem);
+            }
             if (const auto& report = owner.report(); report && report->note)
                 UtilityFunctions::printerr(String::utf8(report->note->text.c_str()));
         }
@@ -274,17 +263,14 @@ bool UnitMode::State::plan(Node3D& host) {
 
     const auto* saved = ActiveSettings::get();
     const auto mesh_detail = eawr::viewer::mesh_detail_setting(*filesystem, saved ? saved->video.detail_level : 3);
+    apply_texture_detail(eawr::viewer::texture_mip_levels(*filesystem));
     if (!mesh_detail) UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
     levels = preview::unit_levels(model, options.lod, mesh_detail.value_or(1.0F));
     for (const preview::UnitSurface& surface : preview::unit_surfaces(model, levels)) {
         const assets::Mesh& mesh = model.meshes[surface.mesh];
         const assets::Submesh& submesh = mesh.submeshes[surface.submesh];
-        const scene::AssetAccess effect_access{
-            .exists = [this](const std::string_view path) { return static_cast<bool>(filesystem->stat(path)); },
-         .model = {}, .sha256 = {}, .particle_system = {}};
-        const bool effect_missing = scene::missing_material_effect(effect_access, submesh.shader);
-        if (scene::material_selector(submesh.shader, effect_missing,
-            renderer && !effect_missing && !scene::find_legacy_selector(submesh.shader) && renderer->usable_shader(submesh)) == nullptr) {
+        const auto [selector, effect_missing] = scene::mounted_selector(*filesystem, submesh.shader);
+        if (selector == nullptr && !(renderer && renderer->usable_shader(submesh))) {
             const std::string refusal = renderer ? renderer->shader_refusal(submesh) : std::string{};
             skipped.push_back(mesh.name + "/" + std::to_string(surface.submesh) + " " + submesh.shader
                 + ": no legacy selector" + (refusal.empty() ? std::string{} : " (" + refusal + ")"));
@@ -349,6 +335,7 @@ bool UnitMode::State::plan(Node3D& host) {
     // camera's size whatever the OS window.
     pin_capture_viewport(*host.get_window(), camera.width, camera.height);
     if (!renderer) renderer = std::make_unique<GodotRenderer>(host);
+    renderer->set_lighting(still_lighting());
     renderer->set_camera(camera);
     return upload();
 }
@@ -365,11 +352,11 @@ bool UnitMode::State::upload() {
         mesh.submeshes = {source.submeshes[item.surface.submesh]};
         single.meshes.push_back(std::move(mesh));
         const assets::Submesh& submesh = single.meshes.front().submeshes.front();
-        const scene::LegacySelector* selector = scene::material_selector(submesh.shader, item.effect_missing,
-            !item.effect_missing && !scene::find_legacy_selector(submesh.shader) && renderer->usable_shader(submesh));
+        const scene::LegacySelector* selector = scene::mounted_selector(*filesystem, submesh.shader).selector;
+        if (!selector && renderer->usable_shader(submesh)) selector = &scene::translated_material_selector();
         if (!selector) return false;
 
-        assets::Texture texture = placeholder_texture();
+        assets::Texture texture = untextured_texel();
         if (!item.effect_missing) for (const assets::MaterialParameter& parameter : submesh.parameters) {
             if (!ieq(parameter.name, "BaseTexture")) continue;
             const auto* name = std::get_if<std::string>(&parameter.value);
@@ -379,9 +366,12 @@ bool UnitMode::State::upload() {
                     texture = decoded->second;
                 } else if (auto loaded = assets::load_texture(*filesystem, *path)) {
                     texture = textures.emplace(*path, std::move(loaded.value())).first->second;
+                } else {
+                    texture = report_missing_texture(*name);
                 }
                 item.texture = *path;
             } else {
+                if (!name->empty()) texture = report_missing_texture(*name);
                 item.texture = "unresolved:" + *name;
             }
         }
@@ -502,13 +492,13 @@ bool UnitMode::State::write_report() const {
         const Drawn& item = drawn[index];
         output << (index ? ",\n    " : "\n    ") << "{\"mesh\": " << json(item.mesh) << ", \"submesh\": "
                << item.surface.submesh << ", \"shader\": " << json(item.shader) << ", \"route\": " << json(item.route)
-               << ", \"material_route\": " << json(renderer->translated_asset(item.asset) ? "translated"
+               << ", \"material_route\": " << json(renderer && renderer->translated_asset(item.asset) ? "translated"
                    : item.effect_missing ? "missing_effect_green" : "hand_adapter_approximation")
                << ", \"effect_missing\": " << (item.effect_missing ? "true" : "false")
                << ", \"bone\": " << item.bone << ", \"texture\": " << json(item.texture) << ", \"asset\": " << item.asset
                << "}";
     }
-    output << "],\n  \"skipped\": [";
+    output << "],\n  \"filtered_battle_surfaces\": " << (renderer ? renderer->filtered_battle_surfaces() : 0U) << ",\n  \"skipped\": [";
     for (std::size_t index = 0; index < skipped.size(); ++index) output << (index ? ", " : "") << json(skipped[index]);
     output << "],\n  \"camera\": {\"eye\": [" << camera.eye[0] << ", " << camera.eye[1] << ", " << camera.eye[2]
            << "], \"target\": [" << camera.target[0] << ", " << camera.target[1] << ", " << camera.target[2]

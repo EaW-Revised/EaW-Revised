@@ -39,7 +39,6 @@ core::Result<void> TcpLanMatch::service_recovery_io() {
             io_->transport.pending_bytes += frame->frame.size();
             io_->transport.pending.push_back(std::move(*frame));
         }
-        if (io_->transport.credential_error) return core::Result<void>::failure(*io_->transport.credential_error);
         return core::Result<void>::success();
     }
 

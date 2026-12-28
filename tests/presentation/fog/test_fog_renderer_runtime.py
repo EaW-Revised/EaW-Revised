@@ -286,7 +286,7 @@ def verify_alpha_report(report):
         failures.append("alpha renderer was not destroyed with fog bound")
     if report.get("shadow_alpha_default_variant") is not True \
             or report.get("shadow_alpha_fog_variant") is not True:
-        failures.append("shadow-receiving alpha fog material was not observed")
+        failures.append("the alpha fog material with shadows on was not observed")
     if report.get("steps_completed") != report.get("steps_total") or not report.get("steps_total"):
         failures.append("alpha probe did not finish")
     stages = {s.get("stage"): s for s in report.get("stages", [])}
@@ -346,7 +346,7 @@ def verify_alpha_report(report):
     shadow_full = renders.get("shadow-alpha-fog-255", {})
     if not shadow_dark.get("rgb") or not shadow_middle.get("rgb") or not shadow_full.get("rgb") \
             or not sum(shadow_dark["rgb"]) < sum(shadow_middle["rgb"]) < sum(shadow_full["rgb"]):
-        failures.append("shadow-receiving alpha visibility does not increase RGB monotonically")
+        failures.append("alpha visibility with shadows on does not increase RGB monotonically")
     return failures
 
 
@@ -501,7 +501,8 @@ class GodotFogRendererProbe(unittest.TestCase):
             (target / f"{name}.log").write_text(output, encoding="utf-8")
             if report_path.is_file():
                 shutil.copy2(report_path, target / f"{name}.json")
-        self.assertIsNotNone(HARNESS.engine_banner(completed.stdout, HARNESS.PINNED_GODOT_IDENTITY), output)
+        self.assertTrue(any(HARNESS.engine_banner(completed.stdout, identity)
+                            for identity in HARNESS.export_package.ACCEPTED_GODOT_IDENTITIES), output)
         self.assertEqual(unexpected_engine_lines(output), [], output)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         return completed, output, report

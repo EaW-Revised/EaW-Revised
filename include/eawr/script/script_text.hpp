@@ -7,19 +7,46 @@
 
 #include <cstddef>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace eawr::script {
+
+// The native chunks that the sandbox's loader made of one script, by chunk name, for the script's next loads (CS-07). Any
+// thread may read them; only the loader (src/script/sflua/sflua_sandbox.cpp) adds one.
+class LoadedChunks final {
+public:
+    [[nodiscard]] std::shared_ptr<const std::string> find(const std::string_view chunk_name) const {
+        const std::scoped_lock lock(mutex_);
+        for (const auto& [name, chunk] : chunks_) if (name == chunk_name) return chunk;
+        return nullptr;
+    }
+
+private:
+    friend class ChunkLoader;
+    // The first chunk of a name stays; two loads that meet here made the same one.
+    void keep(const std::string_view chunk_name, std::string chunk) {
+        auto shared = std::make_shared<const std::string>(std::move(chunk));
+        const std::scoped_lock lock(mutex_);
+        for (const auto& entry : chunks_) if (entry.first == chunk_name) return;
+        chunks_.emplace_back(chunk_name, std::move(shared));
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> chunks_; // one name, seldom more
+};
 
 class ScriptText final {
 public:
     ScriptText() = default;
     // Text from anywhere: if these bytes are compiled code, they are refused.
-    ScriptText(std::string bytes) : bytes_(std::move(bytes)) {}
-    ScriptText(const char* text) : bytes_(text) {}
+    ScriptText(std::string bytes) : bytes_(std::move(bytes)), loaded_(std::make_shared<LoadedChunks>()) {}
+    ScriptText(const char* text) : ScriptText(std::string(text)) {}
 
     [[nodiscard]] const std::string& bytes() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t size() const noexcept { return bytes_.size(); }
@@ -28,12 +55,19 @@ public:
     // Compiled code from one of the game's own archives; false for every source text.
     [[nodiscard]] bool from_game_archive() const noexcept { return from_game_archive_; }
 
-    friend bool operator==(const ScriptText&, const ScriptText&) = default;
+    // Shared by every copy of this script; null for a default-made one. Not part of its value.
+    [[nodiscard]] const LoadedChunks* loaded_chunks() const noexcept { return loaded_.get(); }
+
+    friend bool operator==(const ScriptText& left, const ScriptText& right) noexcept {
+        return left.from_game_archive_ == right.from_game_archive_ && left.bytes_ == right.bytes_;
+    }
 
 private:
+    friend class ChunkLoader;
     friend core::Result<ScriptText> read_script(const vfs::Vfs& files, std::string_view logical_path);
     std::string bytes_;
     bool from_game_archive_{false};
+    std::shared_ptr<LoadedChunks> loaded_;
 };
 
 // The script that wins at this path (CS-02). The only function that makes a ScriptText whose compiled code is accepted.

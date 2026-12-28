@@ -45,11 +45,14 @@ struct LandFootprint {
 };
 [[nodiscard]] LandFootprint land_footprint(math::Fixed radius, math::Fixed spacing) noexcept;
 
+// WLPA-06: terrain queries use the authored square. Missing styles keep the radius conversion.
+[[nodiscard]] LandFootprint land_terrain_footprint(std::uint32_t width, math::Fixed radius, math::Fixed spacing) noexcept;
+
 // WLPA-36, WLPA-99: the one segment test for land terrain (see land_path.cpp). A step from one point to another is
-// admitted when every cell rectangle between consecutive half-pitch samples, widened by the footprint of the radius,
+// admitted when every cell rectangle between consecutive half-pitch samples, widened by the terrain footprint,
 // admits the mask.
 [[nodiscard]] bool land_segment_admitted(const LandOccupancy& grid, math::Vec2 from, math::Vec2 to, math::Fixed radius,
-    std::uint32_t mask);
+    std::uint32_t mask, std::uint32_t occupation_width = 0);
 
 struct LandPathRequest {
     EntityId entity{};
@@ -72,6 +75,7 @@ struct LandPathRequest {
     // cells are excluded only in the first pass. The backend owns/saves the request snapshot.
     std::vector<std::uint32_t> blocked_cells, collision_cells;
     bool allow_collision_edges{};
+    std::uint32_t occupation_width{}; // static grid only, independent of dynamic clearance and width repair
     friend bool operator==(const LandPathRequest&, const LandPathRequest&) noexcept = default;
 };
 

@@ -10,10 +10,8 @@ namespace eawr::presentation::ui {
 
 // The text form starts with "eawr-settings <version>"; unsupported versions use defaults.
 inline constexpr std::uint32_t settings_version = 1;
-// Kept only so launcher 0.1.37 still builds: #8885 (launcher 0.1.38) deletes this enum and stored_render_thread.
-enum class RenderThreadSetting : int { separate, safe };
 
-// The native launcher reads this one startup-only choice without linking the
+// The native launcher reads a startup-only choice without linking the
 // viewer libraries. Keep its header/version and numeric rules shared with UI settings.
 [[nodiscard]] inline std::optional<int> stored_startup_integer(std::string_view text, const std::string_view key) {
     const auto trim = [](std::string_view value) {
@@ -51,12 +49,6 @@ enum class RenderThreadSetting : int { separate, safe };
             result = *value;
     }
     return result;
-}
-
-[[nodiscard]] inline std::optional<RenderThreadSetting> stored_render_thread(const std::string_view text) {
-    if (const auto value = stored_startup_integer(text, "video.render_thread"))
-        return *value <= 0 ? RenderThreadSetting::separate : RenderThreadSetting::safe;
-    return std::nullopt;
 }
 
 [[nodiscard]] inline bool stored_depth_prepass_off(const std::string_view text) {

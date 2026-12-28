@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bindings.hpp"
+#include "../cloud_layer_source.hpp"
 #include "eawr/presentation/renderer.hpp"
 
 #include <array>
@@ -76,17 +77,31 @@ struct Family final {
     bool opaque{};
     bool transparent{};
     // Whether ordinary scene shadows modulate this material. Lit adapters
-    // and the fixed-colour missing-effect placeholder receive them. A pass
+    // and the fixed-colour missing-effect placeholder receive them, except
+    // what the original draws after its shadows: everything see-through,
+    // trees included (FOW-04). A pass
     // that excludes shadows has no shadow-receiving form, so the renderer keeps its unshaded source
     // even when a lighting state requests shadows; that is not a variant
     // failure.
     bool receives_shadows{};
+    // The land fog of war darkens the whole object by the value at its own place, not pixel by pixel (FOW-06).
+    bool fog_of_war_at_place{};
+    // The effect does not read the strength of a fading object: the surface is drawn in full until the object is hidden (FW-31).
+    bool keeps_strength{};
     // The vertex stage reads the scene wind and clock (#147), which the
     // renderer binds as eawr_wind and eawr_scene_time.
     bool reads_wind{};
     // The pixel stage samples the scene's sky cube (a reflection of the background), which the renderer binds as
     // eawr_sky_cube on every material of the family; a scene without one binds a black cube.
     bool reads_sky_cube{};
+    // The pixel stage reads the light lobes' terms the renderer works out from the light matrices (CEM-32), bound as
+    // eawr_light_terms on every material of the family.
+    bool reads_light_lobes{};
+    // False for an effect without a BaseTexture parameter whose models the sky or the galaxy map draws: those routes leave
+    // out a surface that authors no BaseTexture, and upload a placeholder in its place for such a family.
+    bool samples_base_texture{true};
+    // What the map's cloud layer darkens where the mounted effect file reads it (docs/behaviour/map-cloud-layer.md).
+    cloud_layer_source::Terms cloud_terms{};
     // Texture bindings besides BaseTexture that the adapter samples. Each
     // must reach the upload as its own per-binding texture; the renderer
     // never substitutes the base texture for one (gate MULTITEX-01).
@@ -101,7 +116,15 @@ struct Family final {
     // The upload carries it in CUSTOM0 (legacy::authored_normal_channel), like the binormal above, so that
     // skinning does not rotate it. A family sets this or authored_binormals, never both.
     bool bone_space_normals{};
-    // The adapter source for a render pass the family admits.
+    // The vertex stage lights a merged object (MaterialDescription::merged_object) with the normal as stored in the file:
+    // neither the mesh's bone nor the placement turns it (BML-01). It travels in CUSTOM0 like the one above, zero for any
+    // other object; the vertex keeps its placed normal for everything else (the shadow lookup). A family sets at most one of
+    // the three.
+    bool stored_light_normals{};
+    // The vertex stage reads the middle of a corner's clump from UV2 (G-03).
+    bool clump_centres{};
+    // The adapter source for a render pass the family admits. A solid surface declares depth_draw_always: it writes depth as any
+    // solid surface does, and also while the engine blends it for a fade, as the original's effects do (FW-19).
     std::string_view (*shader)(RenderPass pass) noexcept {};
     // Why the authored bindings cannot reach this adapter, or nullopt. The
     // text completes "legacy material family '<program>' ...".
@@ -133,7 +156,11 @@ struct Family final {
         dot(tangent, cross(normal, binormal)) / determinant};
 }
 
-// The CUSTOM0 value of a bone_space_normals family: the authored (mesh-space) unit normal, in render axes.
+// What a family reads of the normal as authored: nothing, a CUSTOM0 channel left at zero (the placed normal lights), a
+// CUSTOM0 copy beside the placed normal, or that copy and the uploaded normal itself.
+enum class AuthoredNormal : std::uint8_t { unread, empty_channel, channel, channel_and_normal };
+
+// The CUSTOM0 value of a family that reads the authored normal: the authored (mesh-space) unit normal, in render axes.
 // A zero normal stays zero.
 [[nodiscard]] inline std::array<float, 3> authored_normal_channel(const std::array<float, 3>& normal) noexcept {
     const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
@@ -141,17 +168,17 @@ struct Family final {
     return {normal[0] / length, normal[1] / length, normal[2] / length};
 }
 
-// Whether a family's meshes carry a CUSTOM0 channel (and what it holds is decided by the two flags above).
-[[nodiscard]] constexpr bool carries_custom0(const bool authored_binormals, const bool bone_space_normals) noexcept {
-    return authored_binormals || bone_space_normals;
+// Whether a family's meshes carry a CUSTOM0 channel (the binormal's or the normal's).
+[[nodiscard]] constexpr bool carries_custom0(const bool authored_binormals, const AuthoredNormal normal) noexcept {
+    return authored_binormals || normal != AuthoredNormal::unread;
 }
 
 // The normal a rigid mesh vertex is uploaded with: the authored (mesh-space) one for a family that reads it there,
 // else the bind-model-space one every other family lights with.
 template <typename Normal>
 [[nodiscard]] constexpr const Normal& upload_normal(
-    const bool bone_space_normals, const Normal& authored, const Normal& bind_space) noexcept {
-    return bone_space_normals ? authored : bind_space;
+    const AuthoredNormal normal, const Normal& authored, const Normal& bind_space) noexcept {
+    return normal == AuthoredNormal::channel_and_normal ? authored : bind_space;
 }
 
 } // namespace eawr::presentation::godot_backend::legacy

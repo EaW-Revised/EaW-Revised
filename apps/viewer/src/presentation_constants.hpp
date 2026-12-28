@@ -116,6 +116,14 @@ inline Flash load_flash(const vfs::Vfs& filesystem) {
             read<1, double>(root, "Shield_Flash_Duration", {0.1})[0]}; // xml-fallback: Shield_Flash_Duration; load: apps/viewer/src/presentation_constants.hpp#load_flash
 }
 
+// WSU-65: how much the light of the unit under the pointer grows.
+inline float load_hover_highlight(const vfs::Vfs& filesystem) {
+    auto document = data::load_document(filesystem, "data/xml/gameconstants.xml");
+    if (!document) diagnostic("gameconstants.xml", core::format_diagnostic(document.error()));
+    const auto* root = document ? &document.value() : nullptr;
+    return read<1>(root, "Mouse_Over_Highlight_Scale", {1.5F})[0]; // xml-fallback: Mouse_Over_Highlight_Scale; load: apps/viewer/src/presentation_constants.hpp#load_hover_highlight
+}
+
 // WU-60: the flash an attack order puts on its target (the rapid multi-flash: three pulses).
 struct OrderFlash {
     float level{3.0F};

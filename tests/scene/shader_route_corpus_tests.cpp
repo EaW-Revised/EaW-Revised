@@ -2,6 +2,7 @@
 // winning model of the installed mod stack runs through scene::audit_model_shaders; its unhandled (layer, shader) pairs
 // must equal the checked-in baseline. A mod update that starts naming a shader nothing draws fails here, instead of its
 // layers vanishing in a battle; a family that gains a route fails here until the baseline drops its line.
+// The stack's stock hull effect must also stay the stock hull (CEM-32).
 //
 //   shader_route_corpus_tests <baseline file> [--print]
 //
@@ -10,6 +11,7 @@
 // the owner's stack mounts them, then the installed game (EAWR_EAW_GAME_ROOT). Without both variables the test is skipped
 // (exit 77), like the other installed-data gates.
 
+#include "eawr/scene/scene.hpp"
 #include "eawr/scene/shader_routes.hpp"
 #include "eawr/mods/chain.hpp"
 #include "eawr/mods/discovery.hpp"
@@ -41,6 +43,13 @@ std::string environment_or(const char* name, const std::string& fallback) {
     const char* value = std::getenv(name);
     return value ? value : fallback;
 #endif
+}
+
+// What a hull that names MeshBumpColorize is drawn as in this mounted data: a file that declares the light lobes gets the
+// lobe hull (CEM-32), every other one the stock hull. Asked of the data, never of a mod's name.
+std::string hull_program(const eawr::vfs::Vfs& filesystem) {
+    eawr::scene::VfsAssetCache cache(filesystem);
+    return eawr::scene::drawn_program(cache.access(), "MeshBumpColorize.fx");
 }
 
 // Snapshot source: launcher project/data/known-chains.json at launcher SHA 8d97b8ce8.
@@ -103,7 +112,7 @@ int run_census(const fs::path& leaf, const fs::path& game, const fs::path& known
     }
     eawr::mods::apply_known_chains(catalog, known);
     int status = 0;
-    for (const char* id : {"1770851727", "1129810972", "3460641869", "1125571106", "1976399102"}) {
+    for (const char* id : {"1770851727", "1129810972", "3460641869", "1125571106", "1976399102", "1397421866", "2191440256", "2712013423"}) {
         const std::string key = std::string("workshop:") + id;
         const auto* record = eawr::mods::find_chain_record(catalog.records, key);
         std::cout << "## mod " << id << ' ' << (record ? record->name : std::string("(not discovered)")) << '\n';
@@ -128,6 +137,7 @@ int run_census(const fs::path& leaf, const fs::path& game, const fs::path& known
         for (auto& manifest : resolved.value()) mounts.push_back(std::move(manifest.mount));
         auto filesystem = eawr::vfs::Vfs::mount(mounts);
         if (!filesystem) { std::cout << "# ERROR mount: " << filesystem.error().message << '\n'; status = 1; continue; }
+        std::cout << "# MeshBumpColorize drawn as " << hull_program(filesystem.value()) << '\n';
         const auto audit = eawr::scene::audit_model_shaders(filesystem.value(), nullptr, true);
         std::cout << "layer\tshader\troute\tmeshes\tmodels\n";
         for (const auto& entry : audit.routes) {
@@ -197,6 +207,10 @@ int main(int argc, char** argv) {
         }
     }
     int failures = 0;
+    if (const std::string hull = hull_program(filesystem.value()); hull != "MeshBumpColorize.fx") {
+        std::cerr << "the stack's stock hull effect is drawn as " << hull << '\n';
+        ++failures;
+    }
     for (const auto& entry : audit.unhandled) {
         const std::string line = folder_of(entry.layer) + "\t" + entry.shader;
         if (baseline.contains(line)) continue;

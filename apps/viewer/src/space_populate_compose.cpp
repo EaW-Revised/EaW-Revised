@@ -46,6 +46,7 @@ bool SpacePopulation::compose(GodotRenderer& renderer, const assets::Map& map, c
     auto owner = std::make_shared<ComposeOwner>(renderer, map, filesystem, camera,
         environment_records, catalog, options_.map_sha256);
     auto& input = owner->input;
+    input.player_colours = options_.player_colours;
     const auto& resolve = owner->resolve;
     owner->replacement_props = replacement_placements(map, options_.battle_start);
     if (!owner->replacement_props.empty()) input.extra_placements = &owner->replacement_props;
@@ -73,6 +74,8 @@ bool SpacePopulation::compose(GodotRenderer& renderer, const assets::Map& map, c
         ++session_records_skipped_;
         skipped_session_records_.push_back(record);
     }
+    for (const scene::SpacePlacementDecision& decision : decisions_)
+        if (decision.role == scene::SpaceRole::drawn) log_unknown_shaders(scene_->placements[decision.scene_ordinal]);
     if (options_.debug_ship) {
         const auto& ship = *options_.debug_ship;
         const auto marker = std::find_if(map.placements.begin(), map.placements.end(), [&](const auto& placement) {

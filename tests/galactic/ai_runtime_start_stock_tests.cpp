@@ -57,6 +57,19 @@ int run_all() {
     const auto data = must(eawr::data::galactic::load_galactic_data(files, loaded.catalog));
     const auto types = eawr::units::galactic_type_table(loaded.catalog);
     constexpr std::string_view campaign = "Sandbox_Equal_Footing_Underworld";
+    {
+        // The AI's file-only inputs are loaded once per catalog and view, and a shared load is the own load.
+        const auto own = must(cp::load_galactic_ai_definitions(files));
+        const auto first = must(cp::shared_galactic_ai_definitions(files, loaded.catalog));
+        galactic_campaign_gate::check(first == must(cp::shared_galactic_ai_definitions(files, loaded.catalog)),
+            "the same catalog and view share one load of the AI definitions");
+        galactic_campaign_gate::check(first->xml_paths == own.xml_paths && first->xml == own.xml && first->skipped_files == own.skipped_files
+                && first->modules == own.modules && first->plans == own.plans,
+            "the shared AI definitions equal an own load");
+        const auto reloaded = must(eawr::data::load_catalog(files, eawr::data::Profile::foc));
+        galactic_campaign_gate::check(first != must(cp::shared_galactic_ai_definitions(files, reloaded.catalog)),
+            "a new catalog loads its own AI definitions");
+    }
     const auto* source = data.campaign(campaign);
     galactic_campaign_gate::check(source && source->starting_active_player == "Underworld", "the stock campaign has its authored human seat");
     cp::CampaignSetupOptions options; options.forced_seed = 1;

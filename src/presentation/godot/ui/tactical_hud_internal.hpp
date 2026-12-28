@@ -21,6 +21,7 @@
 #include "eawr/presentation/ui/screen_fade.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
+#include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/flash_wave.hpp"
 #include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/icon_fit.hpp"
@@ -341,6 +342,13 @@ public:
         special_overlay_scale_ = scale;
         refresh_special_overlay();
     }
+    // WSU-60: the button sits on whole pixels; `fraction` is where its authored rectangle really starts from there, so
+    // the natural-size state art, centred on that rectangle, snaps as its own quad. No value: the art is not snapped.
+    void set_special_overlay_pixel_align(const std::optional<Vector2> fraction) {
+        if (overlay_align_ == fraction) return;
+        overlay_align_ = fraction;
+        refresh_special_overlay();
+    }
     [[nodiscard]] Rect2 special_overlay_rect() const {
         return special_overlay_ ? special_overlay_->get_global_rect() : Rect2{};
     }
@@ -460,6 +468,21 @@ public:
         flash_->set_anchors_preset(PRESET_TOP_LEFT);
         flash_->set_position(box.position); flash_->set_size(box.size);
     }
+    // The flash art at its own texture's size times `scale`, centred on the button; call it again when the button's size changes.
+    void set_flash_natural_scale(const float scale) {
+        if (!flash_ || flash_->get_texture().is_null()) return;
+        const Vector2 size = flash_->get_texture()->get_size() * scale;
+        set_flash_box(Rect2((get_size() - size) * 0.5F, size));
+    }
+    [[nodiscard]] Rect2 flash_rect() const { return flash_ ? flash_->get_global_rect() : Rect2{}; }
+    // One frame of a flash its caller times: the additive flash art at `level` (1 full, 0 gone). False without such art.
+    bool set_flash_level(const float level) {
+        if (!flash_ || flash_->get_texture().is_null()) return false;
+        if (flashing_) return true;
+        flash_->set_self_modulate(Color(level, level, level, 1.0F));
+        flash_->set_visible(level > 0.0F);
+        return true;
+    }
     [[nodiscard]] bool flash_shown() const { return flash_ != nullptr && flash_->is_visible(); }
     void set_flashing(const bool on) {
         if (flashing_ == on) return;
@@ -549,13 +572,20 @@ private:
             const auto texture = special_overlay_->get_texture();
             const Vector2 size = texture.is_valid() ? texture->get_size() * *special_overlay_scale_ : Vector2{};
             special_overlay_->set_anchors_preset(PRESET_TOP_LEFT);
-            special_overlay_->set_position((get_size() - size) * 0.5F);
+            Vector2 position = (get_size() - size) * 0.5F;
+            if (overlay_align_) {
+                const Vector2 at = *overlay_align_ + position;
+                const auto quad = presentation::ui::pixel_aligned({at.x, at.y, size.x, size.y});
+                position = Vector2(static_cast<float>(quad.x), static_cast<float>(quad.y));
+            }
+            special_overlay_->set_position(position);
             special_overlay_->set_size(size);
         }
         special_overlay_->set_material(selected ? special_additive_
             : !looks_disabled() && hovered() ? special_hover_additive_ : Ref<CanvasItemMaterial>());
     }
     std::optional<float> special_overlay_scale_;
+    std::optional<Vector2> overlay_align_;
     std::optional<std::array<Color, 3>> icon_feedback_;
     TextureRect* special_overlay_{};
     Label* cooldown_label_{};

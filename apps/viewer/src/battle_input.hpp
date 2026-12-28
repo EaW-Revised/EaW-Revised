@@ -41,8 +41,10 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+namespace eawr::net { class MatchChatHub; }
 namespace eawr::presentation::godot_backend {
 class SpacePopulation;
 
@@ -80,6 +82,8 @@ public:
     // selection, replays due --eawr-live-input gestures through the engine's input queue and
     // redraws the overlay.
     void frame(LiveSessionView& live, const BattleScene& population, BattleCamera& space, bool controls_locked = false);
+    // --eawr-perf-trace: where frame() adds its parts (hud_trace::Lap), or null.
+    void set_trace_laps(double* slots) noexcept { trace_laps_ = slots; }
     // CU-10: after the live preview evaluated its placement predicate.
     void cursor_frame(const LiveSessionView& live, const BattleCamera& space, double delta, bool capture);
     // Records pointer position ahead of GUI ownership without issuing a world action.
@@ -91,6 +95,10 @@ public:
     [[nodiscard]] bool pointer_left();
     // SK-ARR-05: the arrival cinematic clears the local selection.
     void clear_selection() noexcept;
+    // BVS-01..BVS-03: the control groups a save keeps, and the ones a loaded battle starts with. The restored groups wait for
+    // the battle's first snapshot, which decides who still stands.
+    [[nodiscard]] const ui::Selection::Groups& control_groups() const noexcept { return saved_groups_ ? *saved_groups_ : selection_.groups(); }
+    void restore_control_groups(ui::Selection::Groups groups) { saved_groups_ = std::move(groups); }
     // The report's "battle_input" member, followed by ",\n".
     void write_report(std::ostream& output, const BattleCamera& space) const;
     // Opt-in main-thread diagnostic at the existing paused/load or frame seam.
@@ -99,7 +107,10 @@ public:
             if (!output.step(diagnostics::OwnerCensus::picking)) break;
             static_cast<void>(type);
             output.range(diagnostics::OwnerCensus::picking, &shape, sizeof(PickShape));
-            output.vector(diagnostics::OwnerCensus::picking, shape.mesh.triangles);
+            if (shape.mesh) {
+                output.vector(diagnostics::OwnerCensus::picking, shape.mesh->triangles);
+                output.vector(diagnostics::OwnerCensus::picking, shape.mesh->nodes);
+            }
         }
     }
     // #84: what the player's gestures ask the unit responses for (FoC's GamePlayUI select, move and
@@ -135,9 +146,7 @@ public:
     [[nodiscard]] double beacon_cooldown() const noexcept { return beacon_gate_.remaining; }
     // How many times TOGGLE_PLAYER_LIST (P by default) was pressed; the host toggles the roster panel on each new press.
     [[nodiscard]] std::uint64_t player_list_presses() const noexcept { return player_list_presses_; }
-    [[nodiscard]] bool beacon_enabled(const LiveSessionView& live) const noexcept {
-        return beacon_gate_.enabled(live.beacon_available());
-    }
+    [[nodiscard]] bool beacon_enabled(const LiveSessionView& live) const noexcept;
 
     // #425: the selection as the command bar's unit cards (unit_cards.hpp), rebuilt every frame and
     // after input changes the selection. `slots` is the HUD shell's card slot count (24 in FoC).
@@ -160,6 +169,8 @@ public:
     // A left release on the card in `slot` (FoC's Component_Logic_Tactical_Select): Shift deselects.
     // True when the selection changed.
     bool card_click(std::size_t slot, bool shift, const LiveSessionView& live);
+    // LC-98: the click on a garrison occupant's card.
+    bool release_occupant(sim::EntityId host, sim::EntityId occupant, LiveSessionView& live);
     // #530 (docs/behaviour/space-purchasing.md PU-60 to PU-62): the first selected unit of the local
     // player whose type has a build menu for its faction switches the card slots to that station's
     // build buttons (no cards, no ability buttons). A left release on an enabled button buys its type
@@ -360,6 +371,7 @@ private:
     std::vector<ui::BattleUnit> prepared_picks_;
     std::optional<std::uint64_t> prepared_picks_frame_;
     ui::Selection selection_;
+    std::optional<ui::Selection::Groups> saved_groups_; // a loaded battle's, until its first snapshot
     ui::WorldUiSettings world_ui_settings_;
     std::optional<std::uint64_t> controller_tick_;
     std::uint64_t replacement_tick_{};
@@ -415,6 +427,8 @@ private:
     std::function<ui::PixelRect()> ping_view_;
     std::vector<ui::PingArrowHit> ping_hits_;
     ui::PingArrowFades ping_fades_;
+    ui::PingArrowFades spectator_ping_fades_;
+    double spectator_ping_last_seconds_{};
     double ping_last_seconds_{};
     ui::PingArrowClick ping_click_;
     std::function<std::optional<std::array<float, 2>>(double, double)> minimap_point_;
@@ -434,7 +448,7 @@ private:
     std::uint64_t ability_hotkeys_{};
     std::uint64_t player_list_presses_{};
     std::uint64_t interface_toggles_{}; // TOGGLE_INTERFACE presses
-    // #561 (foc-ability-buttons AB-11): a targeted activation waiting for its target. A left click
+    // #561 (foc-ability-buttons CBA-11): a targeted activation waiting for its target. A left click
     // on an enemy unit sends it with that target; a right click, Esc, or a left click on empty
     // space or an own unit cancels it.
     std::optional<ui::AbilityRequest> ability_target_;
@@ -487,7 +501,7 @@ private:
     // #665 (WSU-10 to WSU-12): each type's pick volume from the unit tables, loaded once: its
     // collision mesh and its Mouse_Collide_Override_Sphere_Radius.
     struct PickShape {
-        ui::PickMesh mesh;
+        std::shared_ptr<ui::PickMesh> mesh; // shared by the types whose collision meshes are the same, boxes included
         float sphere_radius{};
         bool movable{};
         bool selectable{};
@@ -497,7 +511,8 @@ private:
         bool decoration{};
         bool community_property{};
     };
-    std::map<sim::tactical::TypeId, PickShape> pick_shapes_;
+    // Every type of the mod, asked for once or twice per shown unit and frame.
+    std::unordered_map<sim::tactical::TypeId, PickShape> pick_shapes_;
     bool pick_shapes_loaded_{};
     // The report's view of each world double click's pick: every unit whose pick volume or old
     // box the ray met, the contact height on each and the volume it met (mesh, box or sphere).
@@ -556,6 +571,7 @@ private:
         std::string hud;
     };
     ui::OverviewUi overview_ui_;
+    double* trace_laps_{};
     std::function<std::string()> overview_probe_;
     std::function<bool()> grab_probe_;
     std::vector<OverviewSample> overview_samples_;

@@ -41,6 +41,10 @@
 //     transparent phase. Colorization is declared but unread.
 // The written colour saturates at the 8-bit target before it blends.
 //
+// BML-01 (docs/behaviour/batch-mesh-light.md): the two BatchMesh programs light a merged decoration with N as stored in the
+// file; neither the mesh's bone nor the placement turns it. Any other object, MeshAlphaGloss, and every family derived from
+// these sources take the placed normal.
+//
 // Not reproduced: the BatchMesh programs' per-vertex distance fade
 // (DISTANCE_FADE_VALS, an engine input the viewer does not have, so D.a keeps
 // no fade term) and the engine distance fog, which every legacy adapter
@@ -51,7 +55,7 @@
 // constant values, as the retail ps_1_1 does, and ALBEDO is the stored result.
 namespace eawr::presentation::godot_backend::legacy::dx8_mesh {
 
-inline constexpr std::string_view opaque_modes = "depth_draw_opaque, depth_test_default, cull_back;\n";
+inline constexpr std::string_view opaque_modes = "depth_draw_always, depth_test_default, cull_back;\n";
 inline constexpr std::string_view alpha_modes = "blend_mix, depth_draw_never, depth_test_default, cull_back;\n";
 
 inline constexpr std::string_view gloss_sampler =
@@ -138,6 +142,27 @@ inline constexpr std::string_view mesh_alpha_gloss_pixel = R"GODOT(    float glo
 [[nodiscard]] inline std::string_view batch_mesh_alpha_shader(const RenderPass pass) noexcept {
     static const std::string source
         = compose(alpha_modes, false, diffuse_rgba, material_alpha_line, batch_mesh_alpha_pixel);
+    return pass == RenderPass::transparent ? std::string_view(source) : std::string_view{};
+}
+
+inline constexpr std::string_view placed_normal = "vec3 normal_world = normalize(mat3(MODEL_MATRIX) * NORMAL);";
+static_assert(declarations.find(placed_normal) != std::string_view::npos
+    && declarations.find(placed_normal) == declarations.rfind(placed_normal));
+
+// BML-01: the stored normal arrives in CUSTOM0, already in render axes; zero for an object that is not merged, which the placed one lights.
+[[nodiscard]] inline std::string stored_normal_source(std::string source) {
+    source.replace(source.find(placed_normal), placed_normal.size(),
+        "vec3 normal_world = normalize(dot(CUSTOM0.xyz, CUSTOM0.xyz) > 0.0 ? CUSTOM0.xyz : mat3(MODEL_MATRIX) * NORMAL);");
+    return source;
+}
+
+[[nodiscard]] inline std::string_view batched_gloss_shader(const RenderPass pass) noexcept {
+    static const std::string source = stored_normal_source(std::string(batch_mesh_gloss_shader(RenderPass::opaque)));
+    return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
+}
+
+[[nodiscard]] inline std::string_view batched_alpha_shader(const RenderPass pass) noexcept {
+    static const std::string source = stored_normal_source(std::string(batch_mesh_alpha_shader(RenderPass::transparent)));
     return pass == RenderPass::transparent ? std::string_view(source) : std::string_view{};
 }
 
@@ -247,7 +272,8 @@ inline constexpr Family batch_mesh_gloss_family{
     .opaque = true,
     .transparent = false,
     .receives_shadows = true,
-    .shader = &batch_mesh_gloss_shader,
+    .stored_light_normals = true,
+    .shader = &batched_gloss_shader,
     .binding_problem = &colour_problem,
     .uniforms = &gloss_uniforms,
 };
@@ -258,8 +284,9 @@ inline constexpr Family batch_mesh_alpha_family{
     .pass_name = "sph_t0_p0",
     .opaque = false,
     .transparent = true,
-    .receives_shadows = true,
-    .shader = &batch_mesh_alpha_shader,
+    .receives_shadows = false,
+    .stored_light_normals = true,
+    .shader = &batched_alpha_shader,
     .binding_problem = &colour_problem,
     .uniforms = &alpha_uniforms,
 };
@@ -270,7 +297,7 @@ inline constexpr Family mesh_alpha_gloss_family{
     .pass_name = "sph_t0_p0",
     .opaque = false,
     .transparent = true,
-    .receives_shadows = true,
+    .receives_shadows = false,
     .binding_textures = gloss_textures,
     .shader = &mesh_alpha_gloss_shader,
     .binding_problem = &gloss_problem,

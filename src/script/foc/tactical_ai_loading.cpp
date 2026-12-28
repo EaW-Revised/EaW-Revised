@@ -118,9 +118,13 @@ core::Result<void> load_contrast(Host& host, const ScriptModules& modules,
         lists->enemies.emplace_back(upper(*as_text(arguments[0])), list->id);
         return none();
     }));
-    for (const char* name : {"_OuputDebug", "_ScriptMessage", "_MessagePopup", "DumpCallStack"}) {
-        check(scripts.value().register_binding(name, noop()));
-    }
+    for (const char* name : {"_OuputDebug", "_MessagePopup"}) check(scripts.value().register_binding(name, noop()));
+    // This scheduler only creates its one instance and is never serviced, so a library ScriptError (GOL-20) goes to the notes.
+    auto error_sinks = authoritative::script_error_sinks([script_faults](std::string message) {
+        if (script_faults != nullptr) script_faults->push_back("AI contrast definitions: " + std::move(message));
+    });
+    check(scripts.value().register_binding("_ScriptMessage", std::move(error_sinks.script_message)));
+    check(scripts.value().register_binding("DumpCallStack", std::move(error_sinks.dump_call_stack)));
     if (!errors.empty()) return core::Result<void>::failure(errors.front());
     if (auto created = scripts.value().create_instance(1, contrast_loader_path); !created) {
         // Owner rule 2026-12-08: a script fault is never stricter than retail. Retail reports a library that does not

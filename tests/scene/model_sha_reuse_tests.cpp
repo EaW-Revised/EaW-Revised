@@ -6,6 +6,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -212,6 +213,8 @@ void phase_mark_contract() {
         const auto until = lp::Clock::now() + std::chrono::duration<double, std::milli>(ms);
         while (lp::Clock::now() < until) {}
     };
+    // Around the mark and the close of both scopes: the most time either can have spent after the mark, however the host is loaded.
+    lp::Clock::time_point before_mark;
     {
         lp::Scope outer(lp::Phase::scene_population);
         spin(8.0);
@@ -221,9 +224,11 @@ void phase_mark_contract() {
         }
         lp::Scope inner(lp::Phase::compose_hull);
         spin(6.0);
+        before_mark = lp::Clock::now();
         lp::Scope::mark(recording);
         spin(10.0);
     }
+    const double window_ms = std::chrono::duration<double, std::milli>(lp::Clock::now() - before_mark).count();
     lp::active = nullptr;
     const auto after = [&](const lp::Phase phase) {
         const auto index = static_cast<std::size_t>(phase);
@@ -233,11 +238,20 @@ void phase_mark_contract() {
     };
     expect(recording.marked, "a mark is recorded");
     const auto inner = after(lp::Phase::compose_hull);
-    expect(inner[0] >= 9.5 && inner[0] < 13.0 && inner[1] >= 9.5 && inner[1] < 13.0 && inner[2] == 1.0,
+    // What ran before the mark is checked in the mark's own table.
+    const auto before = [&](const lp::Phase phase) { return recording.at_mark[static_cast<std::size_t>(phase)]; };
+    expect(before(lp::Phase::compose_hull).exclusive_ms >= 5.5 && before(lp::Phase::compose_hull).inclusive_ms >= 5.5,
+           "the mark holds the 6 ms the open inner scope had already spent");
+    expect(before(lp::Phase::scene_population).exclusive_ms >= 7.5 && before(lp::Phase::scene_population).inclusive_ms >= 17.5,
+           "the mark holds the open outer scope's own 8 ms and the 18 ms with its children");
+    constexpr double rounding_ms = 1e-6; // the table adds and subtracts doubles
+    expect(inner[0] >= 9.5 && inner[0] <= window_ms + rounding_ms && std::abs(inner[1] - inner[0]) <= rounding_ms && inner[2] == 1.0,
            "the inner scope's share after the mark is the 10 ms spun after it, one call closed after the mark");
     const auto outer = after(lp::Phase::scene_population);
-    expect(outer[0] > -0.5 && outer[0] < 1.5 && outer[1] >= 9.5 && outer[1] < 13.0 && outer[2] == 1.0,
-           "the outer scope's own time after the mark is nothing (the 10 ms ran in its child); its inclusive time is the 10 ms");
+    expect(outer[1] >= 9.5 && outer[1] <= window_ms + rounding_ms && outer[2] == 1.0,
+           "the outer scope's inclusive time after the mark is the 10 ms");
+    expect(outer[0] >= -rounding_ms && std::abs(outer[0] + inner[1] - outer[1]) <= rounding_ms,
+           "the outer scope's own time after the mark leaves out the 10 ms that ran in its child");
     const auto closed = after(lp::Phase::model_read);
     expect(closed[0] == 0.0 && closed[1] == 0.0 && closed[2] == 0.0, "a scope closed before the mark adds nothing after it");
 }

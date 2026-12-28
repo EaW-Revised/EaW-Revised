@@ -37,6 +37,23 @@ lua_CFunction sflua_metered_find();
 lua_CFunction sflua_metered_gfind();
 lua_CFunction sflua_metered_gsub();
 
+} // namespace eawr::script::EAWR_SFLUA_NAMESPACE
+
+namespace eawr::script {
+
+// The one writer of a script's kept chunks (CS-07).
+class ChunkLoader final {
+public:
+    static LoadedChunks* chunks(const ScriptText& script) noexcept { return script.loaded_.get(); }
+    static void keep(LoadedChunks& chunks, const ::std::string_view chunk_name, ::std::string chunk) {
+        chunks.keep(chunk_name, ::std::move(chunk));
+    }
+};
+
+} // namespace eawr::script
+
+namespace eawr::script::EAWR_SFLUA_NAMESPACE {
+
 namespace sandbox_internal {
 
 constexpr char handle_metatable_guard[] = "EAWR host handle";
@@ -528,25 +545,126 @@ void strip_debug(Sandbox::Impl& sandbox, lua_State* state, Proto* root) {
     }
 }
 
-// "chunk:line" of the first Lua frame from the running one down; empty when it has no line.
+struct Dump {
+    ::std::string bytes;
+    bool complete{true};
+};
+
+// Lua 5.0.2 ignores what a writer returns, and no exception may pass through it.
+int write_dump(lua_State*, const void* bytes, size_t size, void* out) {
+    auto& dump = *static_cast<Dump*>(out);
+    try {
+        if (dump.complete) dump.bytes.append(static_cast<const char*>(bytes), size);
+    } catch (...) {
+        dump.complete = false;
+    }
+    return 1;
+}
+
+// Loads a script of the session. `loaded` holds the chunks of its earlier loads and takes the one of this load (CS-07);
+// null uses and keeps none. A kept chunk has its debug records: strip_debug takes the line tables from them.
+int load_program(Sandbox& owner, Sandbox::Impl& sandbox, const ScriptText& script, const ::std::string_view chunk_name,
+    LoadedChunks* const loaded) {
+    const auto earlier = loaded != nullptr ? loaded->find(chunk_name) : nullptr;
+    auto native = earlier ? ::std::optional<::std::string>{} : native_chunk(script, chunk_name);
+    if (!earlier && !native && script.compiled()) return owner.load_source(script.bytes(), chunk_name); // refused
+    const ::std::string& bytes = earlier ? *earlier : native ? *native : script.bytes();
+    lua_State* state = sandbox.state;
+    const ::std::string name(chunk_name);
+    ++sandbox.identity_suspended;
+    ++sandbox.memory_suspended;
+    const int status = luaL_loadbuffer(state, bytes.data(), bytes.size(), name.c_str());
+    --sandbox.memory_suspended;
+    --sandbox.identity_suspended;
+    if (status != 0) return status;
+    if (loaded != nullptr && !earlier) {
+        if (native) {
+            ChunkLoader::keep(*loaded, chunk_name, ::std::move(*native));
+        } else if (Dump dump; lua_dump(state, write_dump, &dump) != 0 && dump.complete) {
+            ChunkLoader::keep(*loaded, chunk_name, ::std::move(dump.bytes));
+        }
+    }
+    Proto* root = clvalue(state->top - 1)->l.p;
+    record_prototypes(sandbox, root);
+    strip_debug(sandbox, state, root);
+    // Counted as a host call, so that a fault is recorded and not raised through this function.
+    ++sandbox.host_calls;
+    charge_memory(sandbox, state, program_size(root));
+    --sandbox.host_calls;
+    return 0;
+}
+
+struct FramePlace {
+    ::std::string script;
+    int line{}; // 0: unknown
+};
+
+FramePlace frame_place(const Sandbox::Impl& sandbox, const CallInfo* frame) {
+    FramePlace result;
+    const Proto* prototype = clvalue(frame->base - 1)->l.p;
+    char chunk[LUA_IDSIZE];
+    luaO_chunkid(chunk, getstr(prototype->source), LUA_IDSIZE);
+    result.script = chunk;
+    const Instruction* next = (frame->state & CI_HASFRAME) != 0 ? *frame->u.l.pc : frame->u.l.savedpc;
+    const auto pc = next - prototype->code - 1;
+    if (pc < 0 || pc >= prototype->sizecode) return result;
+    if (prototype->lineinfo != nullptr) {
+        result.line = prototype->lineinfo[pc];
+    } else if (const auto found = sandbox.prototype_lines.find(prototype);
+               found != sandbox.prototype_lines.end() && static_cast<::std::size_t>(pc) < found->second.size()) {
+        result.line = found->second[static_cast<::std::size_t>(pc)];
+    }
+    if (result.line < 0) result.line = 0;
+    return result;
+}
+
+// The place `state` stands at: the first Lua frame from the running one down (no script when it has no line), and every
+// frame. Upstream's traceback limits: the 12 innermost and the 10 outermost frames.
+ScriptPlace place_of(const Sandbox::Impl& sandbox, lua_State* state) {
+    constexpr int innermost = 12;
+    constexpr int outermost = 10;
+    ScriptPlace result;
+    bool found = false;
+    const auto frames = static_cast<int>(state->ci - state->base_ci);
+    for (int level = 0; level < frames; ++level) {
+        const CallInfo* frame = state->ci - level;
+        const bool native = (frame->state & CI_C) != 0;
+        const bool listed = level < innermost || level >= frames - outermost;
+        if (!listed && level == innermost) result.traceback += "...\n";
+        if (!listed && (native || found)) continue;
+        FramePlace at;
+        if (!native) at = frame_place(sandbox, frame);
+        if (!native && !found) {
+            found = true;
+            if (at.line > 0) {
+                result.script = at.script;
+                result.line = static_cast<::std::uint32_t>(at.line);
+            }
+        }
+        if (!listed) continue;
+        result.traceback += native ? ::std::string("[C]") : at.script + ":" + (at.line > 0 ? ::std::to_string(at.line) : "?");
+        lua_Debug info{};
+        info.i_ci = static_cast<int>(frame - state->base_ci); // lua_getstack would count lost tail calls as levels
+        if (lua_getinfo(state, "n", &info) != 0 && info.name != nullptr) {
+            result.traceback += ::std::string(": in ") + (*info.namewhat != '\0' ? info.namewhat : "function") + " '" + info.name + "'";
+        }
+        result.traceback += '\n';
+    }
+    if (!result.traceback.empty()) result.traceback.pop_back();
+    return result;
+}
+
+// "chunk:line"; empty when the line is unknown.
+::std::string site_text(const ::std::string& script, const ::std::uint32_t line) {
+    return line == 0 ? ::std::string() : script + ":" + ::std::to_string(line);
+}
+
+// The same for the first Lua frame of `state` alone: every suspended host call asks for it.
 ::std::string line_site(const Sandbox::Impl& sandbox, const lua_State* state) {
     for (const CallInfo* frame = state->ci; frame > state->base_ci; --frame) {
         if ((frame->state & CI_C) != 0) continue;
-        const Proto* prototype = clvalue(frame->base - 1)->l.p;
-        const Instruction* next = (frame->state & CI_HASFRAME) != 0 ? *frame->u.l.pc : frame->u.l.savedpc;
-        const auto pc = next - prototype->code - 1;
-        if (pc < 0 || pc >= prototype->sizecode) return {};
-        int line = 0;
-        if (prototype->lineinfo != nullptr) {
-            line = prototype->lineinfo[pc];
-        } else if (const auto found = sandbox.prototype_lines.find(prototype);
-                   found != sandbox.prototype_lines.end() && static_cast<::std::size_t>(pc) < found->second.size()) {
-            line = found->second[static_cast<::std::size_t>(pc)];
-        }
-        if (line <= 0) return {};
-        char chunk[LUA_IDSIZE];
-        luaO_chunkid(chunk, getstr(prototype->source), LUA_IDSIZE);
-        return ::std::string(chunk) + ":" + ::std::to_string(line);
+        const FramePlace at = frame_place(sandbox, frame);
+        return site_text(at.script, static_cast<::std::uint32_t>(at.line));
     }
     return {};
 }
@@ -578,18 +696,25 @@ void sandbox_before_throw(lua_State* state, int errcode) {
     }
     sandbox->error_message = message;
     sandbox->error_thread = state;
-    sandbox->error_site = line_site(*sandbox, state);
+    sandbox->error_place = place_of(*sandbox, state);
 }
 
 ::std::string Sandbox::located_error(lua_State* thread, ::std::string text) const {
-    const void* message = message_on_top(thread);
-    const ::std::string& site = impl_->error_site;
-    if (message == nullptr || message != impl_->error_message || thread != impl_->error_thread || site.empty()) return text;
+    const ScriptPlace* place = error_place(thread);
+    const ::std::string site = place != nullptr ? site_text(place->script, place->line) : ::std::string();
+    if (site.empty()) return text;
     // A runtime error names its chunk with line 0: put the line there. Other texts get it at the end.
     const ::std::string unlined = site.substr(0, site.rfind(':')) + ":0: ";
     if (const auto at = text.find(unlined); at != ::std::string::npos) return text.replace(at, unlined.size(), site + ": ");
     return text + " (at " + site + ")";
 }
+
+const ScriptPlace* Sandbox::error_place(lua_State* thread) const noexcept {
+    const void* message = message_on_top(thread);
+    return message != nullptr && message == impl_->error_message && thread == impl_->error_thread ? &impl_->error_place : nullptr;
+}
+
+ScriptPlace Sandbox::place(lua_State* thread) const { return place_of(*impl_, thread); }
 
 ::std::string Sandbox::call_site(lua_State* thread) const {
     const ::std::string site = line_site(*impl_, thread);
@@ -597,32 +722,17 @@ void sandbox_before_throw(lua_State* state, int errcode) {
 }
 
 int Sandbox::load_script(const ScriptText& script, ::std::string_view chunk_name) {
-    const auto native = native_chunk(script, chunk_name);
-    if (!native && script.compiled()) return load_source(script.bytes(), chunk_name); // refused
-    const ::std::string_view bytes = native ? ::std::string_view(*native) : ::std::string_view(script.bytes());
-    lua_State* state = impl_->state;
-    const ::std::string name(chunk_name);
-    ++impl_->identity_suspended;
-    ++impl_->memory_suspended;
-    const int status = luaL_loadbuffer(state, bytes.data(), bytes.size(), name.c_str());
-    --impl_->memory_suspended;
-    --impl_->identity_suspended;
-    if (status != 0) return status;
-    Proto* root = clvalue(state->top - 1)->l.p;
-    record_prototypes(*impl_, root);
-    strip_debug(*impl_, state, root);
-    // Counted as a host call, so that a fault is recorded and not raised through this function.
-    ++impl_->host_calls;
-    charge_memory(*impl_, state, program_size(root));
-    --impl_->host_calls;
-    return 0;
+    // A kept chunk stands for a compile under the sandbox's table rules, outside a sort. In a comparator those rules
+    // refuse the compiler's own tables, and without a Scope (a restore) none apply: both compile for themselves.
+    const bool shared = active_for(impl_->state) != nullptr && !sorting();
+    return load_program(*this, *impl_, script, chunk_name, shared ? ChunkLoader::chunks(script) : nullptr);
 }
 
 ::std::optional<::std::array<::std::uint8_t, 32>> Sandbox::program_sha256(const ScriptText& script) {
     const ::std::unique_ptr<Sandbox> sandbox = open(SandboxLimits{});
     if (sandbox == nullptr) throw ::std::bad_alloc();
     const Scope scope(*sandbox);
-    if (sandbox->load_script(script, "@") != 0) return ::std::nullopt;
+    if (load_program(*sandbox, *sandbox->impl_, script, "@", nullptr) != 0) return ::std::nullopt; // no session loads it by this name
     ::std::vector<::std::uint8_t> out;
     const auto number = [&](::std::uint64_t value) {
         for (unsigned shift = 0; shift < 64; shift += 8) out.push_back(static_cast<::std::uint8_t>(value >> shift));
@@ -654,6 +764,8 @@ int Sandbox::load_script(const ScriptText& script, ::std::string_view chunk_name
 void Sandbox::freeze_table(int index) {
     impl_->frozen.push_back(static_cast<const Table*>(lua_topointer(impl_->state, index)));
 }
+
+bool Sandbox::sorting() const noexcept { return !impl_->sort_scratch.empty(); }
 
 void Sandbox::raise_fault(lua_State* thread, SandboxFault fault) {
     EAWR_SFLUA_NAMESPACE::raise_fault(*impl_, thread, fault);

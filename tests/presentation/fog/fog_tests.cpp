@@ -258,6 +258,39 @@ void test_upload_lifecycle() {
     expect(cache.live_textures() == 1, "one live texture");
 }
 
+void test_bound_coordinates_follow_texture() {
+    Harness h;
+    auto& cache = *h.cache;
+    const fog::StreamTeam key{1, 0};
+    (void)cache.add_consumer(11);
+    auto desc = base_desc();
+    desc.width = 2;
+    desc.height = 1;
+    desc.origin_x_raw = -one;
+    desc.origin_y_raw = one;
+    desc.cell_x_raw = desc.cell_y_raw = one;
+    const std::vector<std::uint8_t> cells{0, 255};
+    expect(bool(cache.submit(single(desc, cells), key)), "bind a hidden left cell and a visible right cell");
+    const auto binding = h.backend.bound.at(11);
+    const auto original = cache.bound_uv_rows();
+    expect(original[0] == std::array{0.5F, 0.0F, 0.0F, 0.5F} && original[1] == std::array{0.0F, 1.0F, 0.0F, -1.0F},
+        "the source XY rows use the bound grid origin and extents");
+    desc.origin_x_raw -= one;
+    const auto rejected = cache.submit(single(desc, cells), key);
+    const auto u_at_left = [&] {
+        const auto u = cache.bound_uv_rows()[0];
+        return -0.5F * u[0] + u[3];
+    };
+    expect(!rejected && rejected.error().code == fog::diagnostic_codes::revision_conflict
+        && h.backend.bound.at(11) == binding && cache.bound_uv_rows() == original && u_at_left() == 0.25F,
+        "a rejected origin shift keeps the left point on the hidden cell of the retained texture");
+    ++desc.revision;
+    expect(cache.submit(single(desc, cells), key) && u_at_left() == 0.75F && h.backend.bound.at(11) != binding,
+        "accepting the shift moves the texture mapping and the translated rows together");
+    cache.reset();
+    expect(cache.bound_uv_rows() == decltype(original){}, "no rows remain after unbinding");
+}
+
 void test_fail_closed() {
     Harness h;
     auto& cache = *h.cache;
@@ -485,6 +518,7 @@ void test_tactical_visibility_source() {
 int main() {
     test_mapping_and_half_open_bounds();
     test_upload_lifecycle();
+    test_bound_coordinates_follow_texture();
     test_fail_closed();
     test_consumers_teams_streams_and_release();
     test_byte_counts_scale();

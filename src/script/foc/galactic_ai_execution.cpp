@@ -24,6 +24,18 @@ bool safe_sum(Cost a, Cost b) {
 Number decoded_distance(Cost cost) { return ai::to_single(Number(cost == missing_cost ? 65535U : cost & half_mask) / Number(10)); }
 Number decoded_threat(Cost cost) { return ai::to_single(Number(cost == missing_cost ? 6553500U : (cost >> 32U) * 100U)); }
 }
+std::optional<std::vector<ExecutionPlanet>> retained_execution_order(
+    const std::span<const ExecutionPlanet> planets, const std::span<const gc::PlanetId> node_order) {
+    const auto by_planet = first_rows(planets, [](const auto& row) { return row.planet; });
+    std::vector<ExecutionPlanet> ordered;
+    ordered.reserve(node_order.size());
+    for (const auto node : node_order) {
+        const auto* found = by_planet.find(node);
+        if (!found) return std::nullopt;
+        ordered.push_back(*found->second);
+    }
+    return ordered;
+}
 core::Result<ExecutionRouteBuild> build_execution_routes(const ExecutionRouteInput& input,
     const sim::PartitionExecutor& executor, const std::shared_ptr<const ExecutionBuildMemo>& memo) {
     using Result = core::Result<ExecutionRouteBuild>;

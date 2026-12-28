@@ -38,6 +38,7 @@ class SpaceGraphicalCases:
         test_coruscant_live_nebula_has_visible_coverage,
         test_other_nebula_backdrops_move_in_lit_views,
         test_planet_map_marker_models_are_not_environment,
+        test_stock_star_sky_draws_its_particle_point,
         _place_at,
         test_background_authored_space_unit_is_drawn_at_its_pose,
         test_stock_planet_shaded_death_stars_draw_their_shells,

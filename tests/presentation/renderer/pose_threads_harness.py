@@ -1,6 +1,7 @@
 """Engine-free stand-ins for executing the production pose/visibility call sites."""
 
 HARNESS = r'''
+#include "eawr/presentation/space/held_poses.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -31,6 +32,7 @@ inline std::set<std::uint64_t> fighter_entities;
 inline void begin_fighter_frame(std::uint64_t) {}
 }
 namespace diagnostic_switches { struct Switches { bool particles{}, turrets{}, skeletons{}, shadows{}; }; inline Switches active{}; }
+namespace idle_pose { inline bool pose_hidden{}; }
 #include <string_view>
 namespace core {
 struct Error { std::string text; };
@@ -195,6 +197,13 @@ namespace scene {
 enum class HardpointState { intact,damaged,destroyed };
 struct HardpointArt { bool attached_model,damage_decal; };
 HardpointArt hardpoint_art(HardpointState state) { return {state!=HardpointState::destroyed,state==HardpointState::damaged}; }
+struct HardpointAttachment { std::string attached_model; };
+struct SpacePlacementDecision { std::vector<HardpointAttachment> hardpoints; };
+// The rule itself is tested in space_population_tests.
+bool cloak_hides_hardpoint(std::span<const HardpointAttachment> all, std::span<const HardpointState> states, std::size_t index) {
+    for(std::size_t i=0;i<index;++i) if(all[i].attached_model==all[index].attached_model && hardpoint_art(states[i]).attached_model) return false;
+    return true;
+}
 }
 struct SpacePopulation {
     sim::tactical::BattleDomain battle=sim::tactical::BattleDomain::space;
@@ -225,6 +234,7 @@ struct SpacePopulation {
         std::optional<HardpointGate> gate;
         std::optional<std::uint32_t> model_mesh{};
         bool skinned=true;
+        bool cloak_shown{};
     };
     using GatedInstance = Piece;
     struct Index {
@@ -249,7 +259,8 @@ struct SpacePopulation {
     double idle_frame_ms_{},idle_sample_ms_{},idle_upload_ms_{},refresh_ms_{};
     SkinPoseWork idle_skin_work_;
     std::optional<unsigned> animation_sample_,effect_sample_,last_unit_sample_;
-    std::vector<sim::AssetId> effect_clock_assets_;
+    std::vector<sim::AssetId> effect_clock_assets_, shield_assets_;
+    void set_shield_time(GodotRenderer&,float) {}
     std::vector<IdlePlacement> idle_placements_;
     // Caller-owned scratch; workers write disjoint rows and publication stays ordered.
     struct PreparedIdle {
@@ -265,11 +276,16 @@ struct SpacePopulation {
         sim::AssetId asset;
         GodotRenderer::PreparedSkinPose palette;
     };
+    eawr::presentation::space::HeldPoses<sim::EntityId, sim::AssetId, GodotRenderer::PreparedSkinPose> held_poses_;
+    bool send_held_poses(GodotRenderer&);
     std::vector<PreparedIdle> prepared_idle_;
     std::vector<std::uint8_t> idle_consumed_;
     std::vector<std::uint8_t> idle_clean_, idle_bind_failed_;
     std::vector<GodotRenderer::PreparedSkinPose> idle_last_palette_;
     std::vector<std::uint64_t> idle_disturbed_groups_;
+    std::vector<std::uint8_t> idle_wanted_, idle_stale_ships_;
+    std::optional<std::uint32_t> idle_posed_sample_;
+    bool idle_on_show_{};
     std::size_t idle_uploaded_{}, idle_skipped_{}, idle_visited_{}, idle_disturbed_{};
     std::array<std::uint64_t,9> idle_causes_{}, idle_causes_seen_{};
     std::vector<std::vector<PreparedTurretBinding>> turret_staged_;
@@ -311,11 +327,19 @@ struct SpacePopulation {
     std::vector<bool> live_shown_,live_alternates_,live_defend_,live_stealth_,live_blast_charged_,live_blast_charging_;
     std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<std::vector<scene::HardpointState>> hardpoint_states_;
+    std::vector<scene::SpacePlacementDecision> decisions_;
+    std::vector<std::optional<std::size_t>> live_decisions_;
     std::map<std::string,std::uint64_t> blast_meshes_shown_;
     std::uint64_t instance_count_{},attachments_drawn_{},shield_shells_shown_{},stealth_shells_shown_{};
     void pose_units(GodotRenderer&,std::uint32_t,const particles::StepExecutor*);
+    void take_idle_disturbance(GodotRenderer&);
+    void pose_shown_units(GodotRenderer&,std::span<const LivePose>,const particles::StepExecutor*);
+    void pose_stale_idle(GodotRenderer&,const particles::StepExecutor*);
+    void pose_idle_rows(GodotRenderer&,std::uint32_t,const particles::StepExecutor*);
     bool pose_live_turrets(GodotRenderer&,std::span<const LivePose>,std::span<const LiveClipPose>,const particles::StepExecutor*);
     bool attached_art_shown(const GatedInstance&) const;
+    bool switched_off_by_cloak(const GatedInstance&,bool) const;
+    void reuse_attachments(std::size_t,std::size_t);
     void refresh_instances(const particles::StepExecutor*);
 };
 __FUNCTIONS__
@@ -439,6 +463,7 @@ SpacePopulation visibility_population() {
     p.live_defend_={true,false,false}; p.live_stealth_={false,true,false};
     p.live_blast_charged_={true,false,false}; p.live_blast_charging_={false,true,false};
     p.hardpoint_states_={{scene::HardpointState::intact,scene::HardpointState::destroyed,scene::HardpointState::damaged}};
+    p.decisions_={{{{"one"},{"two"},{"three"}}}};
     for(unsigned i=0;i<513;++i) {
         SpacePopulation::Piece piece; piece.instance={i+1,i+1000}; piece.live=i%3;
         if(i%11==0) piece.shield=true;
@@ -502,6 +527,72 @@ void check_idle_reuse(const Executor& executor, const Executor& interrupted) {
     }
     compare(27,executor);
     compare(28,executor);
+}
+// A population that poses ships when they are shown holds, for every ship it shows, the bones and the palettes of one
+// that poses every ship in every step: ships come and go, change their slot's identity, retire, return and lose skeletons.
+void check_idle_on_show(const Executor& executor) {
+    constexpr unsigned ships=24, map_props=2;
+    const auto build=[] {
+        SpacePopulation p; p.clips_.push_back(std::make_shared<animation::Player>());
+        p.live_retired_.assign(ships,false); p.live_shown_.assign(ships,true); p.contact_bones_.resize(ships);
+        sim::EntityId entity=100;
+        for(unsigned i=0;i<ships+map_props;++i) {
+            p.idle_placements_.push_back({0,0,i*31U}); if(i<ships) p.idle_live_ships_[i]=i;
+            for(unsigned piece=0;piece<=i%3;++piece) p.animated_instances_.push_back({entity++,40+piece,i});
+        }
+        return p;
+    };
+    struct Side { SpacePopulation p; GodotRenderer r; std::map<sim::EntityId,std::vector<std::uint32_t>> held; std::size_t uploads{}; };
+    Side every{build(),{},{},{}}, shown{build(),{},{},{}};
+    unsigned seed=7;
+    const auto roll=[&seed](unsigned range) { seed=seed*1664525U+1013904223U; return (seed>>16U)%range; };
+    unsigned tick=1, compared=0, first_shown=0;
+    std::vector<bool> listed(ships,false);
+    for(unsigned frame=0;frame<260;++frame) {
+        if(roll(3)==0) ++tick;
+        const auto before=listed;
+        for(unsigned ship=0;ship<ships;++ship) if(roll(12)==0) listed[ship]=!listed[ship];
+        const bool rebind=roll(9)==0, retire=roll(17)==0, disturb=roll(7)==0;
+        const unsigned picked=roll(ships), start=roll(1000);
+        std::vector<SpacePopulation::LivePose> poses;
+        for(auto* side:{&every,&shown}) {
+            auto& p=side->p;
+            const auto apply=[&] {
+                side->uploads+=side->r.uploads.size();
+                for(const auto& upload:side->r.uploads) side->held[upload.entity]=upload.bones;
+                side->r.uploads.clear();
+            };
+            const auto lose=[&](unsigned placement) {
+                for(const auto& instance:p.animated_instances_) if(instance.idle==placement) side->held.erase(instance.entity);
+                side->r.disturbed.push_back(placement+1U);
+            };
+            p.pose_units(side->r,tick,&executor); apply();
+            // Growth, rebinding and a returning slot ask for the sample again, after the first idle pass of the frame.
+            if(rebind) { p.idle_placements_[picked].start_frame=start; p.animation_sample_.reset(); }
+            if(retire) { p.live_retired_[picked]=!p.live_retired_[picked]; p.live_shown_[picked]=false; lose(picked); p.animation_sample_.reset(); }
+            if(disturb) { lose(frame%ships); p.animation_sample_.reset(); }
+            p.pose_units(side->r,tick,&executor); apply();
+            poses.clear();
+            for(unsigned ship=0;ship<ships;++ship) if(listed[ship] && !p.live_retired_[ship]) { poses.emplace_back(); poses.back().ship=ship; }
+            if(side==&shown) { p.pose_shown_units(side->r,poses,&executor); apply(); }
+            p.live_shown_.assign(ships,false);
+            for(const auto& pose:poses) p.live_shown_[pose.ship]=true;
+        }
+        for(const auto& pose:poses) {
+            assert(bytes(every.p.contact_bones_[pose.ship])==bytes(shown.p.contact_bones_[pose.ship]));
+            for(const auto& instance:every.p.animated_instances_) if(instance.idle==pose.ship)
+                assert(every.held.at(instance.entity)==shown.held.at(instance.entity));
+            ++compared; if(!before[pose.ship]) ++first_shown;
+        }
+        for(const auto& instance:every.p.animated_instances_) if(instance.idle>=ships)
+            assert(every.held.at(instance.entity)==shown.held.at(instance.entity)); // a placement without a ship is always posed
+    }
+    assert(compared>1000 && first_shown>50 && shown.uploads*4<every.uploads*3);
+    // The bisecting switch poses hidden ships again.
+    idle_pose::pose_hidden=true;
+    shown.p.pose_units(shown.r,tick+1,&executor);
+    assert(std::none_of(shown.p.idle_stale_ships_.begin(),shown.p.idle_stale_ships_.end(),[](auto stale) { return stale!=0; }));
+    idle_pose::pose_hidden=false;
 }
 void same_visibility(const SpacePopulation& a,const SpacePopulation& b) {
     assert(a.instances_==b.instances_);
@@ -585,6 +676,7 @@ int main() {
         assert(retry.idle_sample_failures_==0 && retry_renderer.uploads==idle_renderer.uploads);
         same_contacts(retry,idle); // resets failed preparation before serial rebuild
         check_idle_reuse(executor,failed);
+        check_idle_on_show(executor);
         check_land_turrets(&executor);
 
         auto t=turret_population(); GodotRenderer r; GodotRenderer::builds=0;
@@ -673,8 +765,38 @@ int main() {
             auto serial=turret_population(); GodotRenderer expected_rows,actual_rows;
             const auto subset=std::span(poses).first(count);
             assert(serial.pose_live_turrets(expected_rows,subset,{},nullptr));
+            // Held poses reach the renderer later, all of them and in the same order.
+            t.held_poses_.hold(true);
             assert(t.pose_live_turrets(actual_rows,subset,{},&executor));
+            assert(actual_rows.uploads.empty() && t.held_poses_.empty()==expected_rows.uploads.empty());
+            t.held_poses_.hold(false);
+            assert(t.send_held_poses(actual_rows) && t.held_poses_.empty());
+            if(count) {
+                GodotRenderer refusing; refusing.fail_entity=expected_rows.uploads.front().entity;
+                auto refused=turret_population(); refused.held_poses_.hold(true);
+                assert(refused.pose_live_turrets(refusing,subset,{},&executor));
+                assert(!refused.send_held_poses(refusing) && refused.held_poses_.empty() && !refused.failure_.empty());
+            }
             assert(actual_rows.uploads==expected_rows.uploads);
+            if(count) {
+                // A clip's pose held for the same hull goes first, so the turret's stays; a throw leaves none waiting.
+                const std::array<SpacePopulation::LiveClipPose,1> clips{{{0}}};
+                auto direct=turret_population(),held=turret_population(); GodotRenderer now,later,throwing_rows;
+                assert(direct.pose_live_turrets(now,subset,clips,&executor));
+                const auto clip=GodotRenderer::prepare_skin_pose(held.contact_bones_[0]);
+                held.held_poses_.hold(true);
+                assert(held.held_poses_.take(10,100,clip));
+                assert(held.pose_live_turrets(later,subset,clips,&executor) && later.uploads.empty());
+                assert(held.send_held_poses(later) && later.uploads.size()==now.uploads.size()+1);
+                assert(later.uploads.front().entity==10 && later.uploads.front().bones==bytes(*clip.bones));
+                assert(std::equal(now.uploads.begin(),now.uploads.end(),later.uploads.begin()+1));
+                const auto last=std::find_if(later.uploads.rbegin(),later.uploads.rend(),[](const auto& u) { return u.entity==10; });
+                assert(last->bones!=later.uploads.front().bones);
+                assert(held.held_poses_.take(10,100,clip));
+                throwing_rows.throw_on_upload=true; bool threw=false;
+                try { static_cast<void>(held.send_held_poses(throwing_rows)); } catch(const std::runtime_error&) { threw=true; }
+                assert(threw && held.held_poses_.empty());
+            }
             assert(t.turret_staged_[0].capacity()==staged_capacity);
             assert(t.turret_staged_[0].data()==staged_data);
         }
@@ -719,6 +841,47 @@ int main() {
             auto worker_clone=clone_population(); worker_clone.refresh_instances(&executor); same_visibility(worker_clone,serial_clone);
             serial_clone.contact_bones_[0][2].visible=true; serial_clone.refresh_instances(nullptr);
             assert(serial_clone.instances_.size()==2);
+        }
+        {
+            // WST-12: a cloaked ship keeps the second of two turrets that share one model file; everything else goes.
+            auto cloaked_population=[] {
+                SpacePopulation p; p.live_shown_={true}; p.live_stealth_={true};
+                p.hardpoint_states_={{scene::HardpointState::intact,scene::HardpointState::intact,scene::HardpointState::intact}};
+                p.decisions_={{{{"gun"},{"turret"},{"turret"}}}};
+                for(unsigned i=0;i<4;++i) {
+                    SpacePopulation::Piece piece; piece.instance={i+1,i+700}; piece.live=0; piece.cloak_hidden=true;
+                    if(i<3) piece.gate=SpacePopulation::HardpointGate{0,i,SpacePopulation::HardpointGate::Art::attached_model};
+                    p.pieces_.push_back(piece); // the last one is the hull
+                }
+                SpacePopulation::Piece shell; shell.instance={5,704}; shell.live=0; shell.cloak_shown=true; p.pieces_.push_back(shell);
+                return p;
+            };
+            auto serial_cloak=cloaked_population(); serial_cloak.refresh_instances(nullptr);
+            assert(serial_cloak.instances_.size()==2 && serial_cloak.instances_[0].entity_id==3 && serial_cloak.instances_[1].entity_id==5);
+            auto worker_cloak=cloaked_population(); worker_cloak.refresh_instances(&executor); same_visibility(worker_cloak,serial_cloak);
+            serial_cloak.hardpoint_states_[0][1]=scene::HardpointState::destroyed; serial_cloak.refresh_instances(nullptr);
+            assert(serial_cloak.instances_.size()==1 && serial_cloak.instances_[0].entity_id==5);
+            serial_cloak.live_stealth_[0]=false; serial_cloak.refresh_instances(nullptr);
+            assert(serial_cloak.instances_.size()==3); // the two turrets that are left and the hull, without the shell of the cloak
+            for(const auto& drawn:serial_cloak.instances_) assert(drawn.entity_id!=5);
+            // A second ship that takes over the finished layout: its decision was copied before the models were attached.
+            auto two=cloaked_population();
+            two.live_shown_={true,true}; two.live_stealth_={true,true}; two.live_decisions_={0,1};
+            two.hardpoint_turret_bindings_.resize(2); two.hardpoint_turret_bindings_[0][2];
+            two.decisions_.push_back({{{""},{""},{""}}}); two.hardpoint_states_.push_back(two.hardpoint_states_[0]);
+            for(unsigned i=0;i<3;++i) {
+                auto piece=two.pieces_[i]; piece.instance.entity_id+=10; piece.live=1; piece.gate->decision=1; two.pieces_.push_back(piece);
+            }
+            two.reuse_attachments(1,0);
+            assert(two.hardpoint_turret_bindings_[1].size()==1);
+            const auto turrets=[&] {
+                two.refresh_instances(nullptr); std::vector<std::uint64_t> ids;
+                for(const auto& drawn:two.instances_) if(drawn.entity_id!=5) ids.push_back(drawn.entity_id);
+                return ids;
+            };
+            assert((turrets()==std::vector<std::uint64_t>{3,13})); // each ship keeps its second turret
+            two.hardpoint_states_[0][1]=scene::HardpointState::destroyed;
+            assert((turrets()==std::vector<std::uint64_t>{13})); // the first one is gone on one ship only
         }
         auto fallback=visibility_population(); fallback.refresh_instances(&failed); same_visibility(fallback,visibility);
         fallback.pieces_.clear(); fallback.refresh_instances(&executor);

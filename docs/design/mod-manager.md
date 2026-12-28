@@ -314,7 +314,9 @@ lazily.
 1. **Steam libraries.** Discovery reuses the launcher's `libraryfolders.vdf` reader. For every library with
    `steamapps/workshop/appworkshop_32470.acf`, the installed items come from `WorkshopItemsInstalled`, with size,
    `timeupdated` and `manifest`. Folders come from `steamapps/workshop/content/32470/<id>`. An item listed but
-   without a folder (or with `NeedsDownload`) is `downloading`. A folder not listed is `installed` with a warning.
+   without a folder (or with a newer version and `NeedsDownload`) is `downloading`. A folder not listed is `installed`
+   with a warning. So is a subscribed item that `WorkshopItemsInstalled` lacks (Steam can lose that list) when its `Data`
+   folder holds a file and `steamapps/workshop/downloads` holds no staging folder or resume file for it.
    An item is never deleted, moved or "repaired".
 2. **The game's `Mods` folder.** Every folder is listed (retail's MNU-18 rule from the parked in-game page (legacy EAWR-2983): folders only, cut at
    2048, ASCII case-insensitive order).

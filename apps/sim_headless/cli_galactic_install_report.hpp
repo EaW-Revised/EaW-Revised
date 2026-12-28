@@ -2,6 +2,7 @@
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/json_text.hpp"
+#include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -117,6 +119,61 @@ public:
         else if (!reached) note("live-run", false, (timed_out ? "timed out waiting for live session "
             : "the live session ended before ") + progress);
         else note("live-run", false, "the live session reached " + progress + " without a published snapshot");
+    }
+
+    // What each owner holds, from the published world: one row per player and one line for the run's output. `planets_with_ships`
+    // and `planets_with_ground` count the player's own planets only.
+    void holdings(const eawr::sim::galactic::GalacticSnapshot& world) {
+        namespace gc = eawr::sim::galactic;
+        struct Row {
+            std::size_t planets{}, stations{}, fleets{}, ships{}, landed{}, ground_structures{}, space_structures{};
+            std::set<gc::PlanetId> with_ships, with_ground;
+        };
+        std::map<gc::PlayerId, Row> rows;
+        std::map<gc::PlanetId, gc::PlayerId> owners;
+        for (const auto& planet : world.planets()) {
+            owners.emplace(planet.id, planet.owner);
+            if (planet.owner) ++rows[planet.owner].planets;
+        }
+        const auto own = [&](gc::PlanetId planet, gc::PlayerId player) {
+            const auto found = owners.find(planet);
+            return found != owners.end() && found->second == player;
+        };
+        for (const auto& fleet : world.fleets()) {
+            auto& row = rows[fleet.owner];
+            ++row.fleets;
+            row.ships += fleet.members.size();
+            if (!fleet.members.empty() && own(fleet.orbit, fleet.owner)) row.with_ships.insert(fleet.orbit);
+        }
+        if (const auto& control = world.control())
+            for (const auto& planet : control->planets) {
+                if (planet.starbase.owner) ++rows[planet.starbase.owner].stations;
+                for (const auto& force : planet.landed) {
+                    ++rows[force.owner].landed;
+                    if (own(planet.planet, force.owner)) rows[force.owner].with_ground.insert(planet.planet);
+                }
+            }
+        if (const auto& production = world.production())
+            for (const auto& planet : production->planets)
+                for (const auto& object : planet.objects)
+                    if (object.kind == gc::ProductionKind::structure)
+                        ++(object.domain == gc::ProductionDomain::ground ? rows[object.owner].ground_structures : rows[object.owner].space_structures);
+        std::ostringstream json, line;
+        json << '{';
+        bool first = true;
+        for (const auto& [player, row] : rows) {
+            json << (first ? "" : ",") << "\n      \"" << player << "\": {\"planets\": " << row.planets << ", \"stations\": " << row.stations
+                 << ", \"fleets\": " << row.fleets << ", \"ships\": " << row.ships << ", \"landed\": " << row.landed
+                 << ", \"ground_structures\": " << row.ground_structures << ", \"space_structures\": " << row.space_structures
+                 << ", \"planets_with_ships\": " << row.with_ships.size() << ", \"planets_with_ground\": " << row.with_ground.size() << '}';
+            line << (first ? "" : "; ") << "player " << player << ": " << row.planets << " planets, " << row.stations << " stations, "
+                 << row.fleets << " fleets (" << row.ships << " ships), " << row.landed << " landed, " << row.ground_structures << '/'
+                 << row.space_structures << " ground/space structures";
+            first = false;
+        }
+        json << "\n    }";
+        fact("live_holdings", json.str());
+        note("live-holdings", true, line.str());
     }
 
     void story_scripts(const std::map<std::string, std::size_t>& faults) {

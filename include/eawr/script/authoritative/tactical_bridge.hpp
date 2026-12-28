@@ -132,10 +132,14 @@ public:
     // commands addressed to itself (requests to engine objects, such as a TaskForce's
     // production, #449); the rest become the next tick's world input. Like before_service it
     // must be a pure function of the world, the script state and the report.
+    // An engine that wraps another one and reads the report first calls the inner engine's gather_report before it does.
     [[nodiscard]] virtual core::Result<void> after_service(ServiceReport& report) {
         static_cast<void>(report);
         return core::Result<void>::success();
     }
+    // Adds to the report what the engine's scripts issued this tick outside the script service (the object turn, the scoring
+    // visit). after_service does it too; whichever comes second adds nothing.
+    virtual void gather_report(ServiceReport& report) { static_cast<void>(report); }
 };
 
 // Host state beside the world's full checkpoint: the scheduler and orders which have
@@ -184,6 +188,7 @@ public:
     // it keeps the world hashing every tick); state_hash_policy() is the policy in force.
     void set_state_hash_policy(sim::StateHashPolicy policy) noexcept;
     [[nodiscard]] sim::StateHashPolicy state_hash_policy() const noexcept;
+    void set_state_bytes_kept(bool kept) noexcept; // the world's TacticalSession::set_state_bytes_kept
     // Optional mode publication boundary after object commits, before outer AI.
     void set_shared_mode_service(std::function<core::Result<void>()>);
     // Optional campaign controller gate over translated commands. Empty preserves standalone
@@ -198,7 +203,8 @@ public:
     // CommandScheduler::take; a refused command is reported and dropped),
     // then the previous service's script commands in commit order, each
     // translated and given its issuer's next sequence at this tick (one past
-    // the last key accepted from either path; untranslatable or refused ones
+    // the last key accepted from either path, and across the issuers around a
+    // placed story command; untranslatable or refused ones
     // are dropped with EAWR-SCRIPT-0214); steps the world; then services the
     // scripts on the same executor. A failed world step or script service
     // is terminal: the session refuses further steps.

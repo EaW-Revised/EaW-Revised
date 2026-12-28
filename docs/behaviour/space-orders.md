@@ -81,6 +81,9 @@ guard differ from a move only for craft.
   OR-03's approach distance reads the pair form (AV-05), as in the debug build.
   FoC also rejects a
   unit closer than `Targeting_Min_Attack_Distance`; no M2 ship authors it and it is not loaded.
+  No weapon range enters this test or OR-03's distance: in the original a ship whose hardpoint ranges were
+  all cut to 3000 moved exactly as with its own 8250, where it could fire and where it could not (rig, 2026-12-22, a
+  Remake 4.0 ship with attack distance 4900 against a Star Destroyer).
 - **OR-05** (research E452-07, E452-08, E452-09) A mapping of a unit: when it is in range it holds,
   dropping its path where it is like a stop (MV-22) and staying at rest if it is (*project:* a turn
   in place under way, A-04's, carries on; FoC's handling of it is not traced); otherwise it gets
@@ -89,20 +92,32 @@ guard differ from a move only for craft.
   MV-19; with avoidance rules AV-10 to AV-15). With tracking, OR-28 places an occupied slot
   before the path search. A unit on the target's own XY gets the predicted position,
   which moves nothing (MV-03).
-- **OR-28** (debug build; project adaptation) A blocked approach slot is searched around the
-  target, retaining its distance from the target. The remake uses AV-19's square of the mover's soft radius
-  times `OccupationRadiusCoefficientSpace`, facing +X, against its own dynamic layer and the
-  static layer, with the static transverse padding of FM-05. Ignore the mover itself and use
-  the movement context's collision filter, from the planning frame through frame 2^32.
-  The debug build alternates five-degree retries, with an arc bound derived from group radii
-  and capped at a quarter turn. Our per-unit mapping uses the maximum arc on each side:
-  nominal, +5, -5, through +90, -90 degrees, at most 37 candidate queries. An empty result
-  retains the existing AV-19 planner fallback: a guard's range can be smaller than the hulls
-  around it, leaving no open point on its ring. An open result keeps the approach destination
-  on the attack ring. A clear candidate off the map (MV-52) is not taken, as the debug build's arc placement tests
-  each clear candidate on the map. Slot queries run in the existing per-layer search lanes,
-  before an immediate or sliced path search, without changing planning barriers or cadence.
-  This does not reproduce group arc layout or the smaller signed-ring fallback (OR-U1).
+- **OR-28** (debug build; project adaptation) An approach slot has room when a square of the unit's occupation
+  radius (FM-04: 1.2 times the hard radius plus 0.2 times the turn radius at full speed), facing +X, meets
+  nothing in the unit's own dynamic layer or the static layer from the planning frame through frame 2^32 and the
+  point is on the map (MV-52). The turn radius makes this far larger than the hull of a slow-turning ship: about
+  8500 for a ship with half extents 4086 by 1124, speed 6 and a turn rate of 0.02 degrees per frame. The hazard filter
+  is the movement context's, read where the target and the unit are now: a nebula, ion storm or asteroid field
+  blocks a slot unless the target or the unit already stands in one of that kind.
+  The search starts on the ring of OR-05's slot. On a ring it tries the direct line, then alternates left and right
+  in steps of 4 degrees below a quarter turn with 1.02 times the radius; if nothing is free it tries steps of 5
+  degrees with the radius itself, below the arc tangent of radius over ring distance. A blocked ring gives way to
+  one nearer the target by the radius, 200 and the radius again; a distance under one radius on the unit's side
+  becomes one radius beyond the target. The search ends when it is further beyond the target than the largest
+  distance it restarted from on the unit's side, so a ship whose radius exceeds half its first ring tries that ring only. A ring whose half
+  circumference is shorter than the radius holds no slot.
+  Without a slot the unit keeps the place around the target it already had, or, on an order's first mapping, plans to
+  the target itself; the open position search (AV-19) and the path search then decide whether it moves. In a field of
+  obstacles both can fail, and the ship stays where it is, in reach or not. An attack path is not cut short at attack
+  range in space (it is on land).
+  Rig, 2026-12-22, that ship (occupation radius about 8500) and a Star Destroyer, both at rest before the order, on a
+  map without obstacles: with the target in range (3618 and 4740 dead ahead, 4768 abeam) it stood exactly still for
+  the 60 s watched (OR-05); from 7000 dead ahead it closed in on a straight line, 484 in 27 s. Ours holds at 5000 dead
+  ahead and from 7000 closes in about 575 in the same time, bending 7 degrees off the line. On a map with 31 huge
+  asteroid fields the original's ship stayed where it was at 7000 too.
+  Slot queries run in the existing per-layer search lanes, before an immediate or sliced path search, without
+  changing planning barriers or cadence. The remake maps each unit on its own, as the original maps a group of
+  one (OR-U1); `Targeting_Min_Attack_Distance`, which moves a ring outwards, is not read here.
 - **OR-06** (research E452-10, E452-11, E452-22) The first mapping runs with the order and plans
   from the next frame, like a move (MV-02). Afterwards the unit is checked every
   `MovementReevaluationFrameCount` frames (10) counted from the order's tick: it keeps its movement
@@ -358,15 +373,11 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
 
 ## Unknowns
 
-- **OR-U1** OR-28 resolves blocked slots around the target. Exact group layout remains open:
-  the debug build selects a starting angle separately, bounds five-degree blocked-slot retries
-  from padded group occupation diameters, ignores the original group while separately checking
-  its mapped slots, and shrinks signed rings when no batch fits. The remake retains independent
-  mappings and checks existing tracked predictions instead, using AV-19's soft-radius footprint
-  rather than the group's FM-04 occupation radius, and the maximum arc at the
-  original ring radius. It does not implement the group starting-angle search, radius shrink
-  or the far-side fallback. OR-U2's coordinator grouping is needed for those rules; tracked by
-  group attack-slot layout (legacy EAWR-6278).
+- **OR-U1** OR-28 is the original's mapping for a single ship. For a group the debug build also chooses a common
+  starting angle, lays the ships side by side on the arc with 1.02 times their summed radii, ignores the group in the
+  collision queries while checking its mapped slots, and moves the rest of the group to the next ring. The
+  remake keeps independent mappings that see each other's tracked predictions. OR-U2's coordinator grouping is
+  needed for those rules; tracked by group attack-slot layout (legacy EAWR-6278).
 - **OR-U2** FoC checks a coordinator's ships by layer (corvettes, frigates, capitals, super
   capitals) at frames staggered by coordinator ID, remaps a whole layer when any ship needs it, and
   staggers the new plans by `SpacePathfindFrameDelayDelta`; the remake checks each unit at its

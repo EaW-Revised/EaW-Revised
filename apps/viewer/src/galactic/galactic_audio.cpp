@@ -208,7 +208,8 @@ void GalacticAudio::battle_pending(const bool land) {
     play(director_.start(audio::GalacticMusicDirector::Mode::battle_pending,
         music(value(faction_fields_, land ? "Music_Event_Tactical_Land_Battle_Pending" : "Music_Event_Tactical_Space_Battle_Pending"))));
 }
-void GalacticAudio::consume(const platform::LiveGalacticEvent& published, const std::uint32_t local) {
+void GalacticAudio::consume(const platform::LiveGalacticEvent& published, const std::uint32_t local,
+    const std::string_view cue_faction) {
     std::optional<audio::GalacticPendingAlert> pending;
     if (published.pending_alert) pending = audio::GalacticPendingAlert{
         published.pending_alert->invader, published.pending_alert->defender, published.pending_alert->land};
@@ -217,6 +218,15 @@ void GalacticAudio::consume(const platform::LiveGalacticEvent& published, const 
     if (!cue) return;
     if (*cue == audio::GalacticSound::space_battle_pending || *cue == audio::GalacticSound::land_battle_pending)
         battle_pending(*cue == audio::GalacticSound::land_battle_pending);
+    else if (!cue_faction.empty()) {
+        // WGP-204: another player's sabotage or hack plays that player's faction cue; a faction that authors none is silent.
+        const auto faction = catalog_.resolve(cue_faction, data::Category::faction);
+        if (!faction) { if (problems_.size() < 256) problems_.push_back("cue faction did not resolve: " + std::string(cue_faction)); return; }
+        if (const auto* field = faction.value().value(audio::galactic_sound_tag(*cue))) {
+            data::tag_trace::used(field->value);
+            play_event(trim(field->value.raw_text));
+        }
+    }
     else sound(*cue);
 }
 void GalacticAudio::advisor_urgent() {
@@ -239,7 +249,7 @@ void GalacticAudio::campaign_end_stop() {
     strategic_ = false;
     director_.external_mode(audio::GalacticMusicDirector::Mode::none);
     for (auto& track : tracks_) { track.player->stop(); track.active = false; }
-    speech_player_->stop();
+    silence_speech(); // WGP-107: a line still queued would otherwise start under the credits (#7356)
 }
 void GalacticAudio::stop_music() {
     director_.external_mode(audio::GalacticMusicDirector::Mode::none);
@@ -409,13 +419,30 @@ void GalacticAudio::corruption_success_speech(const std::string_view event) {
         problems_.push_back("speech queue full: " + std::string(event));
 }
 
+void GalacticAudio::silence_speech() {
+    speech_queue_.clear();
+    speech_player_->stop();
+    speech_stream_.finished(false);
+    speech_started_ = false;
+}
+
+void GalacticAudio::stop_speech() {
+    for (; const auto* front = speech_queue_.front(); speech_queue_.pop())
+        if (front->story_line) finished_story_lines_.push_back(front->story_line);
+    silence_speech();
+}
+
+void GalacticAudio::page_speech(const std::string_view event) {
+    stop_speech();
+    const auto found = speech_events_.find(audio::upper(std::string(event)));
+    const bool queued = found != speech_events_.end() && speech_queue_.push(&found->second, "Story_Page_Speech");
+    if (!queued && problems_.size() < 256) problems_.push_back("missing speech event: " + std::string(event));
+}
+
 void GalacticAudio::story_speech(const sim::galactic::story::SpeechQueue& queue) {
     if (queue.kills != story_kills_) { // WST-74: the kill stops the stream and empties the queue; the story already heard of it
         story_kills_ = queue.kills;
-        speech_queue_.clear();
-        speech_player_->stop();
-        speech_stream_.finished(false);
-        speech_started_ = false;
+        silence_speech();
     }
     story_queued_ = audio::offer_story_lines(speech_queue_, queue.lines, story_queued_, "Story_Speech",
         [this](const auto& line) {
@@ -429,7 +456,10 @@ void GalacticAudio::story_speech(const sim::galactic::story::SpeechQueue& queue)
 
 // SND-44: the front entry leaves the queue; a story line's id goes back to the story (WST-109).
 void GalacticAudio::pop_speech() {
-    if (const auto* front = speech_queue_.front(); front && front->story_line) finished_story_lines_.push_back(front->story_line);
+    if (const auto* front = speech_queue_.front()) {
+        if (front->story_line) finished_story_lines_.push_back(front->story_line);
+        if (front->event != &missing_speech_) ++speeches_ended_; // an unknown name was never a speech
+    }
     speech_queue_.pop();
 }
 
@@ -562,7 +592,7 @@ void GalacticAudio::play(const std::optional<audio::GalacticMusicDirector::Cue>&
     next.player->play();
 }
 
-void GalacticAudio::service(const double delta, const FixedCamera& camera, const bool paused) {
+void GalacticAudio::service(const double delta, const FixedCamera& camera, const bool paused, const bool speech_paused) {
     clock_ += std::max(0.0, delta);
     // SND-13: ordinary HUD one-shots and music continue; loops and spatial
     // samples retain their slots and offsets through a galaxy pause.
@@ -571,7 +601,7 @@ void GalacticAudio::service(const double delta, const FixedCamera& camera, const
         players_[index].player->set_stream_paused(paused && event && audio::pauses_with_game(*event, false));
     }
     for (auto& voice : spatial_players_) voice.player->set_stream_paused(paused);
-    update_speech(paused);
+    update_speech(speech_paused);
     if (space_ && strategic_) {
         const auto eye = space::source_from_render(camera.eye);
         const auto target = space::source_from_render(camera.target);

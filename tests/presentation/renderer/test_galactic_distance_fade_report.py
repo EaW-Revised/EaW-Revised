@@ -23,7 +23,8 @@ class DistanceFadeSourceContract(unittest.TestCase):
         self.assertIn("tint[0] * fade", body)
         self.assertIn("set_light_scale(piece->second, entry.light_scale)", body)
         self.assertIn("set_distance_fade(piece->second, fade)", body)
-        self.assertIn("set_unit_opacity(piece->second, fade)", body)
+        self.assertIn("parts.push_back(piece->second);", body)
+        self.assertIn("set_object_opacity(parts, fade);", body)
         self.assertNotIn("{fade, fade, fade}", body)
 
     def test_no_layer_or_shader_family_is_exempt_from_the_fade(self):

@@ -165,6 +165,20 @@ void particle_upload_contracts() {
     check(replacements == 2, "1000 oscillating particle counts allocate no additional surfaces");
     check(shape.vertices <= 8 + 8 / 2 && shape.indices <= 12 + 12 / 2,
         "retained storage has at most 50 percent spare capacity at its peak demand");
+
+    // A retired emitter's surface for the next owner.
+    stream.vertices.resize(4);
+    stream.indices.resize(6);
+    check(!detail::ParticleSurfaceShape{}.reusable_for(stream), "a draw without a surface has nothing to reuse");
+    check(!detail::ParticleSurfaceShape{3, 6}.reusable_for(stream) && !detail::ParticleSurfaceShape{4, 5}.reusable_for(stream),
+        "a surface smaller than the stream is replaced");
+    check(detail::ParticleSurfaceShape{256, 384}.reusable_for(stream), "a small surface serves any stream it holds");
+    check(!detail::ParticleSurfaceShape{4000, 6000}.reusable_for(stream),
+        "a tiny effect does not draw the degenerate tail of a large surface");
+    stream.vertices.resize(1000);
+    stream.indices.resize(1500);
+    check(detail::ParticleSurfaceShape{4000, 6000}.reusable_for(stream)
+        && !detail::ParticleSurfaceShape{4000, 6004}.reusable_for(stream), "at most four times the stream's indices");
 }
 
 void particle_program_prewarm_contracts() {
@@ -357,6 +371,7 @@ int main() {
     submission_presence_contracts();
     instance_resource_contracts();
     gpu_memory_ledger_contracts();
+    block_layer_contracts();
     texture_budget_contracts();
 
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

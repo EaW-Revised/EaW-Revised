@@ -279,6 +279,7 @@ void encode_conflict_role_record(Bytes& out, const GalacticRoleStamp& row) {
 }
 
 void GalacticWorld::update_record(tactical::PlayerId owner, std::uint32_t kind, std::size_t index) const {
+    ++shard(owner).writes;
     if (!records_ready_) return;
     gc_profile::Scope profile_scope(gc_profile::Phase::perception_record_maintenance);
     auto& mine = shard(owner);
@@ -414,6 +415,7 @@ core::Result<galactic_ai::NativeState> GalacticWorld::capture() const {
     return core::Result<galactic_ai::NativeState>::success(std::move(out));
 }
 core::Result<void> GalacticWorld::restore(const galactic_ai::NativeState& input) {
+    drop_step_memo();
     if (phase_ || phase_abandoned_) return fail<void>("cannot restore an active or unsettled perception phase");
     if (!available() || input.version != galactic_ai::native_state_version) return fail<void>("perception restore needs a rebound world and supported envelope");
     const auto found = input.components.find(component);

@@ -224,9 +224,14 @@ core::Result<PassFlow> make_pass_flow(const assets::EffectView& effect, std::siz
         std::size_t state_count{};
         for (std::size_t i = 0U; i < technique.passes.size(); ++i) {
             reader.pass = i; reader.offset.reset(); reader.annotation = {};
-            const auto& pass = technique.passes[i];
+            auto pass = technique.passes[i];
             if (pass.states.size() > limits.states - state_count) fail(codes::limit, "pass state count budget exceeded");
             state_count += pass.states.size();
+            // The filters a cleanup gives back to a texture stage (Tree.fx, Grass.fx) reach no draw: a material has samplers of its own.
+            if (cleanup[i]) std::erase_if(pass.states, [&](const std::size_t state) {
+                return state < effect.states.size() && !effect.states[state].shader
+                    && shader_states::is_filter_state(effect.states[state].identifier);
+            });
             auto normalized = shader_states::normalize_pass(effect, pass, {pass.states.size(), limits.work - reader.work});
             if (!normalized) {
                 auto error = std::move(normalized.error());

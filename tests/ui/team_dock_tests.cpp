@@ -195,14 +195,42 @@ int main() {
     expect(completions.refresh(ordered_view, order_types), "second pending start is observed");
     ordered_ledgers[0].queues[research_queue].clear();
     completed.type = 10;
+    completed.object = 900; // WPR-22: the session numbers upgrade objects as they complete
     ordered_ledgers[0].completed.push_back(completed);
     expect(completions.refresh(ordered_view, order_types), "later start completes first");
     ordered_ledgers[1].queues[units_queue].clear();
     completed.type = 11;
+    completed.object = 901;
     ordered_ledgers[1].completed.push_back(completed);
     expect(completions.refresh(ordered_view, order_types) && completions.rows().size() == 2
         && completions.rows()[0].type == 10 && completions.rows()[1].type == 11,
         "completed rows retain completion order when it differs from start order");
+
+    // A loaded battle starts a new dock on ledgers that are already filled. Two allies whose research
+    // finished in turns (1, 2, 1) must keep that order, not fall back to one ledger after the other.
+    std::array<ui::TeamResearchType, 3> turn_types{{{20, true, true, false}, {21, true, true, false}, {22, true, true, false}}};
+    std::array<tactical::EconomyView, 2> turn_ledgers{};
+    turn_ledgers[0].player = 1;
+    turn_ledgers[1].player = 2;
+    const ui::TeamResearchView turn_view{turn_ledgers, players, 1, 300};
+    ui::TeamDockModel played;
+    for (std::size_t turn = 0; turn < 3; ++turn) {
+        tactical::CompletedBuild held;
+        held.type = 20 + turn;
+        held.station = 300 + turn % 2;
+        held.object = 910 + turn;
+        turn_ledgers[turn % 2].completed.push_back(held);
+        expect(played.refresh(turn_view, turn_types) && played.rows().size() == turn + 1, "each completion adds its row");
+    }
+    ui::TeamDockModel loaded_dock;
+    expect(loaded_dock.refresh(turn_view, turn_types) && loaded_dock.rows().size() == 3, "a loaded battle fills its dock at once");
+    for (std::size_t row = 0; row < 3; ++row) {
+        const tactical::TypeId type = 20 + row;
+        expect(played.rows()[row].type == type, "the played battle lists research in completion order");
+        expect(loaded_dock.rows().size() == 3 && loaded_dock.rows()[row].type == type,
+            "a loaded battle lists research in the same completion order");
+    }
+    expect(!loaded_dock.refresh(turn_view, turn_types), "the loaded dock is settled after one refresh");
 
     test::ui::TempTree tree("team-dock-flags");
     ui::TeamDockModel late_metadata;

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
+#include <utility>
 
 namespace eawr::units::unit_tables_detail {
 
@@ -14,6 +16,129 @@ std::string AbilityFields::operator()(const std::string_view tag) const {
         }
     }
     return {};
+}
+
+void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability, const AbilityFields& row) {
+    const auto& kind = ability.type;
+    const bool attack = iequals(row.node.name, "Spawn_Ability");
+    const bool deploy = kind == "DEPLOY_TROOPERS";
+    const bool drop = kind == "UNTARGETED_STICKY_BOMB";
+    const bool self = kind == "SELF_DESTRUCT";
+    const bool mine = kind == "PROXIMITY_MINES";
+    const bool remote = kind == "PLACE_REMOTE_BOMB";
+    const bool grenade = kind == "STICKY_BOMB";
+    const bool summon = kind == "SUMMON";
+    const bool spray = kind == "RADIOACTIVE_CONTAMINATE";
+    if (!(attack || deploy || drop || self || mine || remote || grenade || summon || spray) || !input_.catalog) return;
+
+    sim::tactical::LandPayloadProfile payload;
+    const auto number = [&](const AbilityFields& fields, std::string_view tag) {
+        const auto text = fields(tag);
+        return text.empty() ? Fixed{} : real(unit.id, tag, text).value_or(Fixed{});
+    };
+    const auto positive = [](Fixed value) {
+        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(value.raw() / Fixed::scale, 0,
+            std::numeric_limits<std::uint32_t>::max()));
+    };
+    const auto ticks = [](Fixed seconds) {
+        constexpr auto rate = sim::tactical::logical_frames_per_second;
+        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(seconds.raw(), 0,
+            Fixed::scale * sim::tactical::max_ability_frames / rate) * rate / Fixed::scale);
+    };
+    std::string name;
+    std::optional<Vec3> thrown_from;
+    if (attack) {
+        name = row("Object_Type");
+        payload.min_range = number(row, "Activation_Min_Range");
+        payload.max_range = number(row, "Activation_Max_Range");
+        payload.trigger_radius = number(row, "Self_Destruct_Radius");
+        payload.delay = ticks(number(row, "Creation_Delay_In_Seconds"));
+        payload.interval = ticks(number(row, "Recharge_Time_In_Seconds"));
+        if (!payload.interval || payload.trigger_radius.raw() <= 0) return;
+    } else if (deploy || drop || self) {
+        name = row("Spawned_Object_Type");
+        if (drop) payload.fuse = ticks(number(row, "Bomb_Countdown_Seconds"));
+        if (deploy) {
+            payload.count = positive(number(row, "Max_Num_Spawned_Objects"));
+            ability.drop_attachments = tokens(row("Owner_Attachment_Bone"));
+        }
+    } else {
+        const auto tag = mine ? "Proximity_Mines_Ability" : remote ? "Remote_Bomb_Ability"
+            : grenade ? "Grenade_Attack_Ability" : summon ? "Summon_Ability" : "Radioactive_Contaminate_Ability";
+        for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+            if (!iequals(node.name, tag) || ability.gui_activated_ability_name.empty()) continue;
+            if (std::none_of(node.attributes.begin(), node.attributes.end(), [&](const auto& attr) {
+                return iequals(attr.name, "Name") && iequals(trim(attr.value), ability.gui_activated_ability_name);
+            })) continue;
+            const AbilityFields fields{node};
+            name = fields(mine ? "Mine_Type" : remote ? "Bomb_Type" : grenade ? "Grenade_Type"
+                : summon ? "Object_Type" : "Contamination_Object_Name");
+            payload.min_range = number(fields, "Activation_Min_Range");
+            payload.max_range = number(fields, "Activation_Max_Range");
+            if (mine) {
+                payload.trigger_radius = number(fields, "Trigger_Radius");
+                payload.count = positive(number(fields, "Number_Of_Mines"));
+                payload.delay = ticks(number(fields, "Activation_Time_In_Seconds"));
+            } else if (grenade || remote) {
+                payload.delay = positive(number(fields, grenade ? "Grenade_Spawn_Frame" : "Spawn_Frame"));
+                thrown_from = land_throw_point(unit, object, fields(grenade ? "Grenade_Spawn_Bone" : "Spawn_Bone"),
+                    lower(fields(grenade ? "Grenade_Toss_Anim" : "Toss_Anim")), payload.delay);
+                if (grenade) {
+                    payload.fuse = ticks(number(fields, "Grenade_Explode_Timer_In_Secs"));
+                    payload.categories = enum_bits(tables_.categories, mask(fields("Applicable_Unit_Categories")),
+                        unit.id, "Applicable_Unit_Categories", report_);
+                }
+            } else if (summon) payload.delay = std::max(1U, ticks(number(fields, "Creation_Delay_In_Seconds")));
+        }
+    }
+    if (name.empty() || !payload.count || (mine && payload.trigger_radius.raw() <= 0)) return;
+    Report probe;
+    auto source = resolve(*input_.catalog, name, data::Category::game_object, unit.id, "Spawned_Object_Type", probe);
+    if (!source) return;
+    payload.object = assets::object_type_crc(name);
+    if (deploy || summon || attack) {
+        enqueue(name, UnitKind::ship);
+        if (!lower(source->effective->type_name).ends_with("company") && !land_release_roots_.contains(lower(name)))
+            load_land_company(*source, true);
+    }
+    if (mine && payload.count > sim::tactical::max_units_per_command) return;
+    if (spray) {
+        // WLAB-64: the sprayer's animation and the released object's lifetime are independent.
+        for (const auto* list : source->ability_lists("Unit_Abilities_Data")) for (const auto& node : list->children) {
+            if (!iequals(node.name, "Unit_Ability")) continue;
+            const AbilityFields fields{node};
+            if (!iequals(fields("Type"), "SELF_DESTRUCT")) continue;
+            const auto duration = number(fields, "Expiration_Seconds");
+            if (duration.raw() > 0) payload.fuse = std::max(1U, ticks(duration));
+        }
+        for (const auto* list : source->ability_lists("Abilities")) for (const auto& node : list->children) {
+            if (!iequals(node.name, "Force_Healing_Ability")) continue;
+            const AbilityFields fields{node};
+            const auto heal = number(fields, "Heal_Amount");
+            if (heal.raw() >= 0 || !sim::math::try_subtract(Fixed{}, heal, payload.damage)) continue;
+            payload.categories = enum_bits(tables_.categories, mask(fields("Applicable_Unit_Categories")),
+                unit.id, "Applicable_Unit_Categories", report_);
+            payload.radius = number(fields, "Heal_Range");
+            payload.interval = ticks(number(fields, "Heal_Interval_In_Secs"));
+        }
+        if (!payload.interval || !payload.fuse) return;
+    } else if (!deploy && !summon) {
+        const auto blast = attack ? row("Explosion_Type") : source->text("Death_Explosions");
+        if ((attack || mine || remote) && !blast.empty())
+            source = resolve(*input_.catalog, blast, data::Category::game_object, unit.id, "Death_Explosions", probe);
+        if (!source) return;
+        payload.radius = source->fixed("Projectile_Blast_Area_Range", report_, false).value_or(Fixed{});
+        payload.damage = source->fixed("Projectile_Blast_Area_Damage", report_, false).value_or(Fixed{});
+    }
+    if (!deploy && !summon && (payload.damage.raw() <= 0 || payload.radius.raw() <= 0)) return;
+    if (attack) { unit.spawn_attack = payload; return; }
+    ability.land_payload = payload;
+    if (grenade || remote) {
+        // WLAB-40/41: the bomb is a projectile the unit throws.
+        ability.spawned_object = name;
+        ability.throw_point = thrown_from;
+        want_projectile(name);
+    }
 }
 
 void Loader::load_unit_abilities(Object& object, UnitType& unit) {
@@ -76,6 +201,9 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                         ability.damage_percent_when_activated.reset();
                         report_.note(unit.id, child.name, value, "negative percentage: the value stays unset");
                     }
+                } else if (iequals(child.name, "Armor_Type")) {
+                    data::tag_trace::used(child);
+                    ability.armor_type = value;
                 } else if (iequals(child.name, "GUI_Activated_Ability_Name")) {
                     data::tag_trace::used(child);
                     ability.gui_activated_ability_name = value;
@@ -112,7 +240,8 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                         if (name == "WEAPONS_ENABLED_FLAG" || name == "CAN_BE_SQUASHED"
                             || name == "ALLOW_TARGET_DIMINISHING_FIREPOWER") {
                             ability.modifier_flags.push_back({row[0], *flag});
-                            report_.note(unit.id, child.name, value, "retained flag has no consumer (AB-26)");
+                            if (!land || name != "CAN_BE_SQUASHED")
+                                report_.note(unit.id, child.name, value, "retained flag has no consumer (AB-26)");
                         } else {
                             report_.note(unit.id, child.name, value, "unknown modifier flag ignored; ability retained (AB-26)");
                         }
@@ -149,7 +278,7 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     if (!land || ability.type == "MAXIMUM_FIREPOWER" || ability.type == "BARRAGE") want_projectile(value);
                 } else if ((ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY" || ability.type == "SELF_DESTRUCT"
                     || (land && ability.type == "AREA_EFFECT_CONVERT")
-                    || ability.type == "FOW_REVEAL_PING"
+                    || ability.type == "FOW_REVEAL_PING" || (land && ability.type == "AREA_EFFECT_STUN")
                     || ability.type == "TARGETED_INVULNERABILITY" || (!land && ability.type == "AREA_EFFECT_HEAL")) // WLAB-25, #10843
                     && iequals(child.name, "Spawned_Object_Type")) {
                     data::tag_trace::used(child);
@@ -209,6 +338,7 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     ability.lure_particle = value;
                 }
             }
+            if (land) bind_land_payload(object, unit, ability, AbilityFields{node});
             if (ability.type.empty()) report_.missing(unit.id, "Unit_Ability", {}, "ability has no Type");
             if (land && ability.type == "SHIELD_FLARE" && !ability.gui_activated_ability_name.empty()) {
                 for (const auto* list : object.ability_lists("Abilities")) for (const auto& nested : list->children) {
@@ -232,6 +362,13 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
             if (!land && iequals(ability.type, "BARRAGE")) enqueue("Dummy_Barrage_Target", UnitKind::ship);
             unit.abilities.push_back(std::move(ability));
         }
+    }
+    if (land) for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+        if (!iequals(node.name, "Spawn_Ability")) continue;
+        const AbilityFields fields{node};
+        if (!iequals(fields("Activation_Style"), "Special_Attack")) continue;
+        Ability scratch;
+        bind_land_payload(object, unit, scratch, fields);
     }
     unit.ability_team_dispatch = has_behavior(object, "TEAM");
     if (!land && std::any_of(unit.abilities.begin(), unit.abilities.end(), [](const Ability& ability) {
@@ -305,6 +442,20 @@ void Loader::load_buzz_droids_ability(UnitType& unit, const std::string& name, c
         buzz.enemy_damage_per_second = read("Enemy_Damage_Per_Second");
         buzz.own_damage_per_second = read("Own_Damage_Per_Second");
         buzz.activation_seconds = read("Activation_Time_In_Seconds");
+        // WAB-70 (debug build, Validate_Data): each of these five resets to 0 when negative, and a damage radius larger than the
+        // chase radius trades places with it. A radius the data leaves out is not compared.
+        for (const auto& [tag, value] : {std::pair{"Activation_Min_Range", &buzz.min_range}, std::pair{"Activation_Max_Range", &buzz.max_range},
+                 std::pair{"Activation_Time_In_Seconds", &buzz.activation_seconds}, std::pair{"Chase_Radius", &buzz.chase_radius},
+                 std::pair{"Damage_Radius", &buzz.damage_radius}}) {
+            if (!*value || (*value)->raw() >= 0) continue;
+            report_.note(unit.id, tag, child_text(tag), "a negative buzz-droid value reads 0, as FoC resets it (WAB-70)");
+            *value = Fixed{};
+        }
+        if (buzz.chase_radius && buzz.damage_radius && *buzz.damage_radius > *buzz.chase_radius) {
+            report_.note(unit.id, "Damage_Radius", child_text("Damage_Radius"),
+                "a damage radius above the chase radius trades places with it, as in FoC (WAB-70)");
+            std::swap(buzz.chase_radius, buzz.damage_radius);
+        }
         buzz.object_type = child_text("Object_Type");
         buzz.activate_sfx = child_text("Activate_SFX");
         if (buzz.object_type.empty()) report_.missing(unit.id, "Object_Type", {}, "buzz droids need an object type");
@@ -530,7 +681,8 @@ void Loader::load_land_nested_abilities(Object& object, UnitType& unit) {
             const auto kind = sim::tactical::special_ability_kind(node.name);
             const bool channel = kind == Kind::force_sight || kind == Kind::repair;
             if (!combat_bonus && !healing && !channel && !iequals(node.name, "Income_Stream_Ability") && !iequals(node.name, "Income_Stream_Mod_Ability")
-                && !iequals(node.name, "Battlefield_Modifier_Ability") && !iequals(node.name, "Enhance_Defense_Ability")) continue;
+                && !iequals(node.name, "Battlefield_Modifier_Ability") && !iequals(node.name, "Enhance_Defense_Ability")
+                && !iequals(node.name, "Base_Power_Ability")) continue;
             std::string name;
             for (const auto& attribute : node.attributes) {
                 if (iequals(attribute.name, "Name")) {
@@ -560,10 +712,33 @@ void Loader::load_land_nested_abilities(Object& object, UnitType& unit) {
 // WLAB-44..46: player casts only. The target-count curve belongs to automatic Whirlwind.
 void Loader::load_land_attacks(Object& object, UnitType& unit) {
     using Kind = sim::tactical::AbilityKind;
+    // WLAB-27: this untargeted switch names a projectile, with no GUI handler.
+    for (const auto& ability : unit.abilities) {
+        if (ability.type != "AREA_EFFECT_STUN" || ability.spawned_object.empty() || !input_.catalog) continue;
+        auto blast = resolve(*input_.catalog, ability.spawned_object, data::Category::game_object, unit.id,
+            "Spawned_Object_Type", report_);
+        if (!blast || !flag(*blast, "Projectile_Stun_On_Detonation", false).value_or(false)) continue;
+        record_layers(*blast);
+        sim::tactical::LandAttackProfile attack;
+        attack.kind = Kind::area_effect_stun;
+        attack.name = ability.spawned_object;
+        attack.duration = count(*blast, "Projectile_Stun_Duration_Frames", false).value_or(0);
+        attack.radius = blast->fixed("Projectile_Stun_Radius", report_, false).value_or(Fixed{});
+        attack.filter.applicable_categories = enum_bits(tables_.categories,
+            mask(blast->text("Projectile_Stun_Victims_Category_Mask")), unit.id, "Projectile_Stun_Victims_Category_Mask", report_);
+        for (const auto& name : tokens(blast->text("Projectile_Stun_Victims_Unit_Types")))
+            attack.filter.applicable_types.push_back(assets::object_type_crc(name));
+        std::sort(attack.filter.applicable_types.begin(), attack.filter.applicable_types.end());
+        if (attack.duration && attack.radius > Fixed{}) unit.land_attacks.push_back(std::move(attack));
+    }
     for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
         sim::tactical::LandAttackProfile attack;
         if (iequals(node.name, "Force_Telekinesis_Ability")) attack.kind = Kind::force_telekinesis;
         else if (iequals(node.name, "Force_Whirlwind_Ability")) attack.kind = Kind::force_whirlwind;
+        else if (iequals(node.name, "Personal_Flame_Thrower_Ability")) attack.kind = Kind::flame_thrower;
+        else if (iequals(node.name, "Berserker_Ability")) attack.kind = Kind::berserker;
+        else if (iequals(node.name, "Infection_Ability")) attack.kind = Kind::infection;
+        else if (iequals(node.name, "Saber_Throw_Ability")) attack.kind = Kind::saber_throw;
         else if (iequals(node.name, "Force_Lightning_Ability")) attack.kind = Kind::force_lightning;
         else if (iequals(node.name, "Earthquake_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::earthquake;
         else if (iequals(node.name, "Generic_Attack_Ability")) attack.style = sim::tactical::LandAttackStyle::generic;
@@ -618,6 +793,7 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
         if (attack.style == Style::generic || attack.style == Style::eat || attack.style == Style::sweep) {
             attack.percentage = read("Damage_Percentage").value_or(Fixed{});
             attack.chance = read("Activation_Chance").value_or(Fixed{});
+            attack.damage_kind = sim::tactical::damage_kind(field("Damage_Type"));
             const auto speed = read("Attack_Animation_Speedup").value_or(Fixed::from_raw(Fixed::scale));
             if (speed <= Fixed{} || attack.chance <= Fixed{}) continue;
             const auto frame = [&](const char* tag) {
@@ -650,6 +826,56 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.chance = read("Activation_Chance").value_or(Fixed{});
             attack.terminate_on_move = boolean(field("Terminate_Effect_On_Move_Command")).value_or(false);
             if (!attack.interval || attack.chance <= Fixed{} || (attack.percentage <= Fixed{} && attack.amount <= Fixed{})) continue;
+        } else if (attack.kind == Kind::flame_thrower) {
+            attack.radius = attack.range.activation_max.value_or(Fixed{});
+            attack.arc_width = Fixed::from_raw(read("Damage_Arc_In_Degrees").value_or(Fixed{}).raw() / 360);
+            attack.duration = frames("Fire_Time_In_Secs");
+            attack.damage_frame = frames("Damage_Delay_In_Secs");
+            if (attack.arc_width <= Fixed{} || attack.duration <= attack.damage_frame || attack.amount <= Fixed{}) continue;
+        } else if (attack.kind == Kind::berserker) {
+            attack.radius = read("Berserker_Damage_Range").value_or(Fixed{});
+            attack.amount = read("Berserker_Damage").value_or(Fixed{});
+            attack.duration = frames("Berserker_Duration_In_Secs", true);
+            // Keep the XML units until land content binds the movement multiplier. UNVERIFIED: incomplete rushes are refused.
+            attack.speed = read("Berserker_Speed").value_or(Fixed{});
+            if (attack.radius <= Fixed{} || attack.speed <= Fixed{} || !attack.duration || attack.amount <= Fixed{}) continue;
+        } else if (attack.kind == Kind::infection || attack.kind == Kind::saber_throw) {
+            const bool saber = attack.kind == Kind::saber_throw;
+            const auto* tag = saber ? "Saber_Name" : "Projectile_Type";
+            const auto projectile = field(tag);
+            if (projectile.empty() || !input_.catalog) continue;
+            auto missile = resolve(*input_.catalog, projectile, data::Category::game_object, unit.id, tag, report_);
+            if (!missile) continue;
+            record_layers(*missile);
+            attack.speed = missile->fixed("Max_Speed", report_, false).value_or(Fixed{});
+            attack.amount = missile->fixed("Projectile_Damage", report_, false).value_or(Fixed{});
+            if (attack.speed <= Fixed{} || attack.amount <= Fixed{}) continue;
+            // UNVERIFIED: absent offsets, spread and catch distances default to zero.
+            // Nonpositive projectile speed/damage or infection timing and rate disable the handler.
+            attack.projectile_damage = missile->text("Damage_Type");
+            attack.shield_damage = flag(*missile, "Projectile_Does_Shield_Damage", true).value_or(false);
+            attack.hitpoint_damage = flag(*missile, "Projectile_Does_Hitpoint_Damage", true).value_or(false);
+            if (saber) {
+                attack.damage_frame = land_ability_clip_frames(unit, object, "sword_throw");
+                attack.catch_distance = read("Catch_Dist").value_or(Fixed{});
+                attack.radius = missile->fixed("Projectile_Stun_Radius", report_, false).value_or(Fixed{});
+            } else {
+                if (!flag(*missile, "Causes_Infection", false).value_or(false)) continue;
+                attack.filter.applicable_categories = enum_bits(tables_.categories, mask(field("Infection_CategoryMask")),
+                    unit.id, "Infection_CategoryMask", report_);
+                attack.radius = read("Distance_To_Infect").value_or(Fixed{});
+                attack.duration = frames("Duration_Of_Infection", true);
+                attack.interval = frames("Seconds_To_Infect", true);
+                const auto spawn = read("Spawn_Frame").value_or(Fixed{}).raw() / Fixed::scale;
+                if (spawn < 0 || spawn > std::numeric_limits<std::uint32_t>::max()) continue;
+                const auto toss = lower(field("Shoot_Anim"));
+                if (!toss.empty()) attack.toss_release_frame = land_ability_clip_frames(unit, object, toss, true);
+                // WLAB-66: Spawn_Frame is a frame of the toss clip, not a game tick.
+                if (attack.toss_release_frame && spawn)
+                    attack.damage_frame = land_ability_clip_frames(unit, object, toss, true, static_cast<std::uint32_t>(spawn));
+                attack.periodic_damage = read("Damage_Per_Second").value_or(Fixed{});
+                if (!attack.duration || !attack.interval || attack.periodic_damage <= Fixed{}) continue;
+            }
         } else if (attack.kind == Kind::force_lightning) {
             attack.radius = read("Lightning_Targets_Radius").value_or(Fixed{});
             const auto count = read_integer(field("Lightning_Max_Targets"), report_, unit.id, "Lightning_Max_Targets");
@@ -667,6 +893,10 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.radius = read("Drain_Radius").value_or(Fixed{});
             attack.duration = frames("Duration_In_Seconds", true);
             attack.heal = boolean(field("Should_Heal")).value_or(false);
+            attack.beam_effect = field("Drain_Effect_Name");
+            attack.source_bone = field("Drain_Source_Bone_Name");
+            attack.target_bone = field("Drain_Target_Bone_Name");
+            attack.activate_sfx = field("SFXEvent_Activate");
             if (const auto count = field("Max_Drain_Victims"); !count.empty()) {
                 const auto parsed = read_integer(count, report_, unit.id, "Max_Drain_Victims");
                 if (!parsed || *parsed <= 0) continue;
@@ -722,7 +952,7 @@ void Loader::load_land_weapon_swap(Object& object, UnitType& unit) {
     }
 }
 
-// WSL-38: the squadrons a held upgrade adds to its owner's free garrison. Apply_To_All_Allies defaults to No. The
+// WSL-49: the squadrons a held upgrade adds to its owner's free garrison. Apply_To_All_Allies defaults to No. The
 // listed types join the closure, so the station can launch them.
 void Loader::load_garrison_upgrade(UnitType& unit, const AbilityFields& child_text) {
     if (!sim::tactical::automatic_ability_style(

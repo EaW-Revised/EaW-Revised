@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/assets/effect_name.hpp"
 #include "eawr/core/text.hpp"
 
 #include <algorithm>
@@ -39,7 +40,7 @@ struct Drive {
 // can be mirrored, and even the L/R names need not agree with the geometry.
 [[nodiscard]] inline std::optional<Drive> bind(const assets::Submesh& surface,
     const std::array<float, 16>& model, const std::string_view rate) {
-    if (!core::iequals(surface.shader, "MeshBumpColorize.fx") || !surface.skin_bones.empty()) return {};
+    if (!assets::same_effect(surface.shader, "MeshBumpColorize.fx") || !surface.skin_bones.empty()) return {};
     const auto authored = core::parse_decimal_double(rate);
     if (!rate.empty() && (!authored || *authored == 0)) return {};
     const auto point = [&](const assets::Vertex& vertex) {

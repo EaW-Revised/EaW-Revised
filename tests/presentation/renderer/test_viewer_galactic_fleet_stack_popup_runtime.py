@@ -116,9 +116,12 @@ func _process(delta):
         self.assertEqual(len(cells), len(contents))
         for cell, row in zip(cells, contents):
             self.assertEqual(cell["count"], row["count"])
-            self.assertEqual(bool(cell["icon"]), row["type"] is not None)
+            # GHUD-S104: a type the player may not know shows the unknown-unit picture.
+            self.assertEqual(cell["icon"] == "i_button_unknown.tga", row["type"] is None, cell)
+            self.assertTrue(cell["icon"], cell)
+            self.assertFalse(row["type"] is None and cell["mark"], cell)
         self.assertTrue(any(row["type"] is None for row in contents))
-        self.assertEqual(shown["population"], 0)  # no population from unknown types
+        self.assertLess(shown["population"], 0)  # GHUD-S104: the total counts the unknown units too
 
     def assert_marks(self, cells):
         """Each marked cell's overlay is the stealth art, centred on the cell, its badge drawn in the lower left."""

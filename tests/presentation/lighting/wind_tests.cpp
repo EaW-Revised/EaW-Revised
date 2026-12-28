@@ -5,7 +5,9 @@
 
 #include "../../support/check.hpp"
 
+#include "eawr/presentation/lighting/clump_turn.hpp"
 #include "eawr/presentation/lighting/wind.hpp"
+#include "eawr/presentation/space/view_cull.hpp"
 
 #include <array>
 #include <bit>
@@ -79,11 +81,6 @@ void clock_cases() {
     expect(wind::advance_clock(0.0F, 0.5F) == 0.5F, "the clock advances by the frame delta");
     expect(wind::advance_clock(2.0F, 3.0F) == 3.0F, "a frame advances the clock by at most 1 s");
     expect(near(wind::advance_clock(28799.5F, 1.0F), 0.5), "the clock wraps at 28800 s");
-    // Review of #218: a fixed capture time wraps like the live clock (864059 ticks at 30 Hz).
-    expect(near(wind::clock_at(864059.0 / 30.0), 1.9666667, 1e-4), "a fixed capture time wraps at 28800 s");
-    expect(wind::clock_at(28800.0) == 28800.0F && wind::clock_at(0.0) == 0.0F && near(wind::clock_at(2.5), 2.5),
-           "clock_at keeps (0, 28800] like advance_clock");
-    expect(wind::clock_at(std::numeric_limits<double>::quiet_NaN()) == 0.0F, "a non-finite time reads 0");
     expect(wind::advance_clock(4.0F, -1.0F) == 4.0F && wind::advance_clock(4.0F, 0.0F) == 4.0F
                && wind::advance_clock(4.0F, std::numeric_limits<float>::infinity()) == 4.0F
                && wind::advance_clock(4.0F, std::numeric_limits<float>::quiet_NaN()) == 4.0F,
@@ -197,6 +194,108 @@ void tree_and_grass_cases() {
            "without wind the grass does not move");
 }
 
+// G-10. Every place a corner can have, by a full turn and all wind directions, against the box of the land map (the turn through the
+// bone, the placement, then the wind) and against what the engine makes of its box and margin.
+namespace turn = eawr::presentation::lighting::clump_turn;
+
+turn::Place after(const turn::Place& outer, const turn::Place& inner) {
+    turn::Place result{};
+    for (std::size_t column = 0; column < 4; ++column) for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t k = 0; k < 3; ++k) result[4 * column + row] += outer[4 * k + row] * inner[4 * column + k];
+        if (column == 3) result[12 + row] += outer[12 + row];
+    }
+    result[15] = 1.0F;
+    return result;
+}
+
+bool holds(const turn::Box& box, const std::array<double, 3>& point) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (point[axis] < static_cast<double>(box.low[axis]) - 0.02 || point[axis] > static_cast<double>(box.high[axis]) + 0.02) return false;
+    }
+    return true;
+}
+
+void card_cases() {
+    struct Corner { assets::Vec3f at; std::array<float, 2> middle; float v; };
+    const std::array corners{Corner{{90.0F, 0.0F, 0.0F}, {0.0F, 0.0F}, 1.0F}, Corner{{110.0F, 0.0F, 30.0F}, {0.0F, 0.0F}, 0.0F}, // weights zero
+        Corner{{-12.0F, 5.0F, 25.0F}, {-20.0F, 4.0F}, 0.2F}, Corner{{7.0F, 7.0F, 3.0F}, {7.0F, 7.0F}, 1.5F}};
+    const std::array<turn::Place, 4> bones{turn::unmoved,
+        turn::Place{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1},                              // twice the size
+        turn::Place{2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},                              // twice as wide
+        turn::Place{0.3F, 1.7F, 0.4F, 0, -1.2F, 0.2F, 0.9F, 0, 0.5F, -0.4F, 0.8F, 0, 30, -20, 5, 1}}; // leaning, uneven, elsewhere
+    const std::array<turn::Place, 5> objects{turn::unmoved,
+        turn::Place{0.5F, 0, 0, 0, 0, 0.5F, 0, 0, 0, 0, 0.5F, 0, 700, 300, 40, 1},                // half the size
+        turn::Place{0.5F, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1.5F, 0, -50, 20, 0, 1},                     // uneven
+        turn::Place{0, 0.5F, 0, 0, -2, 0, 0, 0, 0, 0, 1.3F, 0, 10, 10, 10, 1},                    // uneven and turned
+        turn::Place{0.0001F, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};                       // very thin
+    const std::array<std::array<float, 2>, 5> winds{{{4.0F, 5.0F}, {0.25F, 2.0F}, {1.0F, 10.0F}, {-3.0F, 5.0F}, {4.0F, 0.0F}}}; // BendScale, speed
+    float tip = 0.0F;
+    for (const auto& corner : corners) tip = std::max(tip, std::abs(1.0F - corner.v));
+    bool map = true, engine = true, sphere = true, sensible = true;
+    for (const auto& bone : bones) for (const auto& object : objects) for (const auto& [bend_scale, speed] : winds) {
+        const float push = turn::wind_push(bend_scale, speed, tip);
+        turn::Box local; // as the land map and the mesh upload make it
+        for (const auto& corner : corners) turn::hold_turn(local, bone, corner.at, corner.middle);
+        turn::Box world = turn::carried(local, object);
+        for (const std::size_t axis : {std::size_t{0}, std::size_t{1}}) { world.low[axis] -= push; world.high[axis] += push; }
+        turn::Box roomy = local; // the engine grows its box on every side, and then moves it
+        const auto room = turn::room_before(object, push);
+        for (std::size_t axis = 0; axis < 3; ++axis) { roomy.low[axis] -= room[axis]; roomy.high[axis] += room[axis]; }
+        const turn::Box seen = turn::carried(roomy, object);
+        for (std::size_t axis = 0; axis < 3; ++axis) { // the engine's box is never more than the push larger than the land map's
+            sensible = sensible && seen.low[axis] > world.low[axis] - push - 0.1F && seen.high[axis] < world.high[axis] + push + 0.1F;
+        }
+        // The renderer's own view check: the sphere about the box, and the wind in the world.
+        const std::array<float, 3> half{(local.high[0] - local.low[0]) / 2, (local.high[1] - local.low[1]) / 2, (local.high[2] - local.low[2]) / 2};
+        std::array<double, 3> centre{};
+        for (std::size_t axis = 0; axis < 3; ++axis) centre[axis] = static_cast<double>(object[axis] * (local.low[0] + half[0])
+            + object[4 + axis] * (local.low[1] + half[1]) + object[8 + axis] * (local.low[2] + half[2]) + object[12 + axis]);
+        const double radius = static_cast<double>(eawr::presentation::space::stretched_radius(std::hypot(half[0], half[1], half[2]),
+            {object[0], object[1], object[2]}, {object[4], object[5], object[6]}, {object[8], object[9], object[10]}) + push);
+        const turn::Place all = after(object, bone);
+        for (const auto& corner : corners) for (int step = 0; step < 72; ++step) {
+            const double angle = step * 3.14159265358979 / 36.0;
+            const double x = static_cast<double>(corner.at.x - corner.middle[0]), y = static_cast<double>(corner.at.y - corner.middle[1]);
+            const std::array<double, 3> turned{static_cast<double>(corner.middle[0]) + std::cos(angle) * x - std::sin(angle) * y,
+                static_cast<double>(corner.middle[1]) + std::sin(angle) * x + std::cos(angle) * y, static_cast<double>(corner.at.z)};
+            std::array<double, 3> stands{};
+            for (std::size_t axis = 0; axis < 3; ++axis) stands[axis] = static_cast<double>(all[axis]) * turned[0]
+                + static_cast<double>(all[4 + axis]) * turned[1] + static_cast<double>(all[8 + axis]) * turned[2] + static_cast<double>(all[12 + axis]);
+            for (int heading = 0; heading < 12; ++heading) for (const double wave : {0.0, 0.5, 1.0}) {
+                const double w = static_cast<double>(bend_scale) * static_cast<double>(speed) / 10.0;
+                const double shift = speed > 0.0F ? (1.0 - static_cast<double>(corner.v)) * (10.0 * w + (10.0 + 10.5 * w) * wave) : 0.0; // G-05
+                const double way = heading * 3.14159265358979 / 6.0;
+                const std::array<double, 3> point{stands[0] + shift * std::cos(way), stands[1] + shift * std::sin(way), stands[2]};
+                map = map && holds(world, point);
+                engine = engine && holds(seen, point);
+                sphere = sphere && std::hypot(point[0] - centre[0], point[1] - centre[1], point[2] - centre[2]) <= radius + 0.02;
+            }
+        }
+    }
+    expect(map, "the land map's box holds every turn of a card and every push of the wind, at any scale");
+    expect(engine, "so does the engine's box with its margin");
+    expect(sphere, "and the sphere of the view check");
+    expect(sensible, "the engine's box stays sensible in the world, also for a very thin object");
+
+    turn::Box card; // not larger than needed: x 90 to 110 about the origin, twice as wide by its bone
+    for (const float x : {90.0F, 110.0F}) turn::hold_turn(card, bones[2], {x, 0.0F, 0.0F}, {0.0F, 0.0F});
+    expect(near(card.low[0], -220.0, 1e-3) && near(card.high[0], 220.0, 1e-3) && near(card.low[1], -110.0, 1e-3) && near(card.high[2], 0.0),
+           "the box of a card is what its whole turn covers and no more");
+    expect(near(turn::wind_push(4.0F, 5.0F, 1.0F), 51.0) && near(turn::wind_push(1.0F, 10.0F, 1.0F), 30.5) && turn::wind_push(4.0F, 0.0F, 1.0F) == 0.0F,
+           "BendScale 4 in a wind of 5 pushes a tip up to 51, and without a wind nothing moves");
+    expect(near(turn::room_before(objects[1], 51.0F)[0], 102.0, 1e-3) && near(turn::room_before(turn::unmoved, 51.0F)[2], 51.0, 1e-3),
+           "an object of half the size needs twice the room");
+    const auto thin = turn::room_before(objects[4], 51.0F);
+    expect(near(thin[0], 510000.0, 1.0) && near(thin[1], 51.0, 1e-3) && near(thin[2], 51.0, 1e-3),
+           "a thin object gets much room along its thin axis only");
+    const turn::Place flat{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    expect(std::isinf(turn::room_before(flat, 51.0F)[0]) && turn::room_before(flat, 0.0F) == std::array<float, 3>{},
+           "a flat object must not be left out while the wind blows, and without a wind it needs nothing");
+    turn::Box broken;
+    turn::hold_turn(broken, turn::unmoved, {1.0F, 2.0F, 3.0F}, {std::numeric_limits<float>::quiet_NaN(), 0.0F});
+    expect(broken.empty(), "a weight that is no number does not spoil the box");
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +305,7 @@ int main() {
     box_cases();
     inverse_cases();
     tree_and_grass_cases();
+    card_cases();
     if (failures != 0) {
         std::cerr << failures << " foliage wind contract(s) failed\n";
         return 1;

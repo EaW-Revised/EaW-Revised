@@ -82,6 +82,7 @@ inline constexpr std::string_view verb_make_invulnerable = "foc.make_invulnerabl
 inline constexpr std::string_view verb_set_cannot_be_killed = "foc.set_cannot_be_killed"; // issuer, unit, enabled (SCK-01)
 inline constexpr std::string_view verb_override_max_speed = "foc.override_max_speed"; // issuer, unit, number | false (SMS-01)
 inline constexpr std::string_view verb_disable_capture = "foc.disable_capture"; // issuer, unit, disable (SCP-01)
+inline constexpr std::string_view verb_enable_behavior = "foc.enable_behavior"; // issuer, unit, behaviour number, enabled (TL-29)
 inline constexpr std::string_view verb_prevent_opportunity_fire = "foc.prevent_opportunity_fire"; // issuer, unit, prevent (POF-01)
 inline constexpr std::string_view verb_set_targeting_set = "foc.set_targeting_set"; // issuer, unit, set index (WTA-21, EX-59)
 inline constexpr std::string_view verb_despawn = "foc.despawn"; // issuer, unit (#7886)
@@ -102,6 +103,9 @@ inline constexpr std::string_view verb_hyperspace_in = "foc.hyperspace_in"; // i
 inline constexpr std::string_view verb_cancel_hyperspace = "foc.cancel_hyperspace"; // issuer, unit, zero placeholder (Lua Cancel_Hyperspace)
 inline constexpr std::string_view verb_selectable = "foc.selectable"; // issuer, unit, selectable (Lua Set_Selectable)
 inline constexpr std::string_view verb_garrison_spawn = "foc.garrison_spawn"; // issuer, unit, bool (Lua Set_Garrison_Spawn)
+inline constexpr std::string_view verb_garrison_enter = "foc.garrison_enter"; // issuer, squad, host (Lua Garrison)
+inline constexpr std::string_view verb_garrison_leave = "foc.garrison_leave"; // issuer, host, squad or true for all (Lua Leave_Garrison, Eject_Garrison)
+inline constexpr std::string_view verb_force_weather = "foc.force_weather"; // issuer (Lua Force_Weather, land only)
 inline constexpr std::string_view verb_prevent_ai_usage = "foc.prevent_ai_usage"; // issuer, unit, excluded (Lua Prevent_AI_Usage)
 inline constexpr std::string_view verb_prevent_all_fire = "foc.prevent_all_fire"; // issuer, unit, enabled
 inline constexpr std::string_view verb_change_owner = "foc.change_owner"; // issuer, unit, new owner player
@@ -140,6 +144,7 @@ struct AiWeapon {
     numeric::LuaNumber range{};          // Fire_Range_Distance
     bool targetable{};
     bool destroyable{};
+    std::optional<sim::math::Vec3> offset{}; // PG-02: a destroyable hardpoint's point in the unit frame, where its zone centres
 };
 
 // PE-38: the value `HardPointType[name]` stands for in a perception equation (upper-case name): Engine 0,
@@ -219,6 +224,9 @@ struct AiType {
     bool craft{};                             // a squadron member type
     std::uint32_t squadron_units{};           // its Squadron_Units count
     sim::tactical::TypeId squadron_unit{};    // its first craft type
+    // RGC-113a: the Create_Team_Type container a squadron's battle object stands for; 0 for a squadron without one
+    // (the generic team stands for the squadron itself) and for every other type.
+    sim::tactical::TypeId represented_type{};
     bool community_property{};              // PE-34: allied ownership counts
     sim::tactical::TypeId constructed_type{}; // PE-34: unfinished representation's completed type
     bool capture_point{};                    // CAPTURE_POINT ownership behavior
@@ -258,6 +266,9 @@ struct AiContent {
     std::map<std::string, std::uint32_t, std::less<>> priority_sets;
     // RGC-112: canonical name -> existing TypeId, sorted and shared across fresh sessions.
     std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> catalog_types{};
+    // GA-20: TypeId -> effective Tech_Level (0 without the tag) of every registered type, sorted by id: a script also holds
+    // types without an AiType row (projectiles, map props). One row per id, the selected unit's where names share one.
+    std::shared_ptr<const std::vector<std::pair<sim::tactical::TypeId, std::int32_t>>> catalog_tech_levels{};
 };
 
 // WTA-45..47: the multipliers one AI player's difficulty adjustment sets. 1 (and sleep 0) is Normal.
@@ -298,7 +309,9 @@ private:
 
 struct AiPlayer {
     sim::tactical::PlayerId player{};
-    std::string faction; // Get_Faction_Name, upper case
+    // The faction identifier: upper case in a battle, as authored in a campaign (it is part of the saved AI configuration).
+    // Scripts always see it in upper case (Get_Faction_Name, GA-10) and name it in any case (Find_Player).
+    std::string faction;
     bool neutral{};      // the faction's neutral flag (FH-20)
     bool ai{};           // runs the freestore
     std::string player_type; // AIPlayerType name (AI-11), e.g. BasicEmpire; empty: no goal system
@@ -617,6 +630,9 @@ struct AiSetup {
     std::map<sim::tactical::PlayerId, std::uint64_t> player_ai_start_ticks;
     // SSU-02: the host's selected local view, independent of script ownership or AI control.
     std::optional<sim::tactical::PlayerId> local_player;
+    // Is_Multiplayer_Mode (#11879): the match runs over a network. Taken from agreed state only (a battle's departure policy, a
+    // campaign's transport mode), so every peer, a rejoin and a loaded save get the same value. Never part of the closure hash.
+    bool multiplayer{};
     // The battle's hint objects in creation order (BHR-01); empty when the map declares none.
     std::vector<AiHintObject> hint_objects;
     // BHR-07: the map's markers and space props that carry no hint (a backdrop planet), in map record order, each with an
@@ -636,6 +652,10 @@ struct AiSetup {
     // SSU-11: the campaign's players that hold no side in this battle, by faction (upper case). Find_Player answers them;
     // they own nothing here. Rebuilt from the campaign plan whenever the child is prepared, like galactic_planets.
     std::vector<std::pair<std::string, sim::tactical::PlayerId>> campaign_players;
+    // WST-92: every faction the content defines, upper case, whether or not it plays here. Find_Player ends the script for a
+    // name outside it. Empty when the host does not know them: an unknown name then answers nil without a log line.
+    // Rebuilt from the content like the rest of the setup; not part of the closure hash or a save.
+    std::set<std::string> faction_names;
     // True once the host fills hint_objects from the map data. While false the lookups still answer from the list but
     // note per call that map hint objects are not hosted, so an empty answer is never silent.
     bool hint_objects_hosted{false};
@@ -648,6 +668,10 @@ struct AiSetup {
     // WGS-136: sides a plot's SWITCH_CONTROL may give an AI player during the battle. Their `players` rows already carry the
     // named type, so scripts and goals are prepared; the AI stays dormant until ScriptEngine::admit_battle_ai.
     std::vector<sim::tactical::PlayerId> switch_players;
+    // MP-37: human sides, ascending, that get basic AI control when their human leaves a multiplayer battle that goes on. Their
+    // `players` rows carry the AI type (ai set, human clear); the AI holds still until the world lists the side in
+    // TacticalSession::basic_ai_players, which the replay and the checkpoint restore, so nothing here is saved.
+    std::vector<sim::tactical::PlayerId> departure_players;
     std::function<core::Result<std::shared_ptr<authoritative::ScriptEngine>>(authoritative::ScriptedTacticalSession&,
         std::shared_ptr<authoritative::ScriptEngine>)> wrap_engine;
 };
@@ -673,6 +697,11 @@ struct AiSetup {
 // The instance ID of an AI player's freestore script.
 [[nodiscard]] constexpr std::uint64_t freestore_instance(sim::tactical::PlayerId player) noexcept {
     return 1000U + player;
+}
+
+// #11879: a LAN or online battle records who may leave it (MP-36..38); a local battle, whatever its players, does not.
+[[nodiscard]] inline bool network_battle(const sim::tactical::TacticalSetup& battle) noexcept {
+    return battle.departure_policy.has_value();
 }
 
 // Wraps a fresh world (tick zero) in a scripted session that runs the AI.

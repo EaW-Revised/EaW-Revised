@@ -35,10 +35,9 @@ bool TacticalSession::Impl::lucky_target_valid(const LiveUnit& source, const Liv
     const auto* nested = lucky_profile(source);
     const auto* owner = abilities.find(source.state.type_id);
     const auto* profile = combat.find_target_type(target.state.type_id);
-    if (!nested || !owner || !profile || !target.durability || target.durability->hull.raw() <= 0
-        || (target.nebula && target.nebula->present) || (source.nebula && source.nebula->present)
+    if (!nested || !owner || !profile || (source.nebula && source.nebula->present)
         || !players_hostile(snapshot_players, source.state.owner, target.state.owner)
-        || !special_type_matches(nested->filter, target.state.type_id, profile->category_bits)
+        || !special_target_admitted(*nested, special_target_state(target, *profile))
         || !named_ability_enabled(named_ability_locks, source.state.owner, source.state.type_id, *nested)) return false;
     const auto index = static_cast<std::size_t>(nested - owner->special.data());
     return !source.abilities->special.service_cancelled && index < source.abilities->special.slots.size()
@@ -46,11 +45,12 @@ bool TacticalSession::Impl::lucky_target_valid(const LiveUnit& source, const Liv
         && (nested->style == SpecialActivationStyle::user_input || nested->style == SpecialActivationStyle::space_automatic);
 }
 
-void TacticalSession::Impl::end_lucky_shot(LiveUnit& unit, const std::uint64_t tick) const {
+void TacticalSession::Impl::end_lucky_shot(LiveUnit& unit, const std::uint64_t tick, const AbilityEndCause cause) const {
     auto* slot = lucky_slot(unit);
     if (!slot || (!slot->active && !slot->lucky_spent)) return;
     const auto& profile = *abilities.find(unit.state.type_id);
     if (slot->lucky_spent) slot->ready_tick = tick + profile.abilities[*ability_slot(profile, AbilityKind::lucky_shot)].recharge_frames;
+    if (slot->active) slot->ended = {cause, tick};
     slot->active = false;
     slot->lucky_spent = false;
     slot->target = invalid_entity_id;
@@ -112,7 +112,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_lucky_sh
         slot->autofire = payload.action == AbilityAction::autofire_on;
         slot->lucky_autofire_set = true;
     } else if (payload.action == AbilityAction::deactivate) {
-        phase.impl_->end_lucky_shot(source, command_tick);
+        phase.impl_->end_lucky_shot(source, command_tick, AbilityEndCause::switched_off);
     } else {
         if (slot->active || !ability_ready(ability, *slot, phase.impl_->ability_gate(source, command_tick), command_tick))
             return Result::success(RejectReason::ability_unavailable);
@@ -168,7 +168,7 @@ core::Result<void> session_detail::Tick::lucky_shots() {
     for (const auto& action : actions) {
         if (!action) continue;
         auto& unit = moving[action->source];
-        if (action->release) { impl_->end_lucky_shot(unit, tick); continue; }
+        if (action->release) { impl_->end_lucky_shot(unit, tick, AbilityEndCause::target_lost); continue; }
         const bool starting = !impl_->lucky_slot(unit)->active;
         impl_->lock_lucky_shot(unit, action->target, action->hardpoint, tick);
         if (minds.find(unit.state.entity_id) != minds.end()) {

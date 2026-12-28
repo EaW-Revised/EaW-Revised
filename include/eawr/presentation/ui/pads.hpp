@@ -101,6 +101,39 @@ inline void update_capture_point_clip(CapturePointClip& clip, const std::uint32_
     return static_cast<std::uint32_t>(std::clamp(value, 0.0, static_cast<double>(alternates)));
 }
 
+// WBS-03: a type's damage stages pick the model alternate from its health: the last authored stage whose threshold is at
+// or above the health wins, alternate 0 when none is. WBS-02: without stages there is nothing to apply.
+struct DamageStage {
+    double health{};
+    std::uint32_t alternate{};
+};
+[[nodiscard]] constexpr double stage_health(const double health) noexcept { return health; }
+[[nodiscard]] inline double stage_health(const sim::math::Fixed health) noexcept {
+    return static_cast<double>(health.raw()) / static_cast<double>(sim::math::Fixed::scale);
+}
+// `Stages` is a sequence of DamageStage or of a unit table's rows.
+template <class Stages>
+[[nodiscard]] std::optional<std::uint32_t> damage_alternate(const Stages& stages, const double health_fraction) noexcept {
+    if (stages.empty()) return std::nullopt;
+    std::uint32_t result{};
+    for (const auto& stage : stages)
+        if (health_fraction <= stage_health(stage.health)) result = stage.alternate;
+    return result;
+}
+
+// WBS-03: a stage above the highest one the model has any part for changes nothing: no picture, no effect and no sound.
+[[nodiscard]] constexpr std::optional<std::uint32_t> admitted_alternate(const std::optional<std::uint32_t> picked,
+    const std::optional<std::uint32_t> highest) noexcept {
+    return picked && highest && *picked <= *highest ? picked : std::nullopt;
+}
+
+// WBS-07: a model effect can be marked to stay hidden when the alternate falls. A construction child never shows it; a
+// finished building does not show an `_ALT<n>` one of the alternate it fell back to by repair.
+[[nodiscard]] constexpr bool alternate_effect_held(const bool stays_hidden, const bool alternate_tagged,
+    const bool construction, const bool alternate_fell) noexcept {
+    return stays_hidden && (construction || (alternate_tagged && alternate_fell));
+}
+
 // WBP-08/36: only opening uses proximity. Every button click closes build mode,
 // even when disabled; refresh checks credits/cooldown/availability, not occupancy.
 class PadPalette final {

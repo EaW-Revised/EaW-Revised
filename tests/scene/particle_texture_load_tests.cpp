@@ -25,6 +25,7 @@
 namespace {
 
 namespace fs = std::filesystem;
+using eawr::presentation::godot_backend::load_authored_particle_texture;
 using eawr::presentation::godot_backend::load_particle_texture;
 using eawr::presentation::godot_backend::detail::prepare_particle_texture;
 using eawr::presentation::godot_backend::detail::texture_mip_tail_bytes;
@@ -149,6 +150,39 @@ std::vector<std::byte> tga_2x2(const std::uint8_t descriptor) {
     return bytes;
 }
 
+// #1482 (ANR-01, RGC-122, RGC-123): the authored name picks one file by the shared rule; a file that is found but does not
+// decode stays a failure and never becomes the sibling's picture.
+void authored_particle_names_pick_one_file() {
+    const auto dds = eawr::testing::single_level_bc3(4);
+    const auto write_tga = [](const Tree& tree, const std::string& name) {
+        const auto bytes = tga_2x2(0x28);
+        std::vector<char> raw(bytes.size());
+        std::transform(bytes.begin(), bytes.end(), raw.begin(), [](const std::byte b) { return std::to_integer<char>(b); });
+        tree.write(name, raw);
+    };
+    Tree tree;
+    tree.write("both.dds", eawr::testing::dds_bc3_bytes(dds));
+    write_tga(tree, "both.tga");
+    tree.write("only.dds", eawr::testing::dds_bc3_bytes(dds));
+    tree.write("source.dds", eawr::testing::dds_bc3_bytes(dds));
+    tree.write("broken.tga", {'n', 'o', 't', ' ', 'a', ' ', 't', 'g', 'a'});
+    tree.write("broken.dds", eawr::testing::dds_bc3_bytes(dds));
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "the authored-name fixture mounts");
+    if (!mounted) return;
+    const auto& vfs = mounted.value();
+    const auto width = [&](const std::string_view name) {
+        const auto loaded = load_authored_particle_texture(vfs, name, "test");
+        return loaded ? loaded->width : 0U;
+    };
+    expect(width("both.tga") == 2U && width("both.dds") == 4U, "with both files present the authored one is loaded");
+    expect(width("Only.TGA") == 4U, "a missing .tga finds its .dds");
+    expect(width("source.jpg") == 4U, "a source-art suffix takes the dot-token .dds retry");
+    expect(width("broken.tga") == 0U, "RGC-123: a found file that does not decode is not replaced by its .dds sibling");
+    expect(width("absent.tga") == 0U, "a missing name loads nothing");
+}
+
 void bottom_origin_tga_uploads_top_row_first() {
     using namespace eawr::presentation::godot_backend::detail;
     for (const std::uint8_t descriptor : {std::uint8_t{8}, std::uint8_t{0x28}}) {
@@ -198,6 +232,7 @@ void blue_first_texels_upload_red_first() {
 
 int main() {
     particle_textures_reach_the_upload_with_a_full_chain();
+    authored_particle_names_pick_one_file();
     bottom_origin_tga_uploads_top_row_first();
     blue_first_texels_upload_red_first();
     if (failures != 0) {

@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "presentation/rende
 from viewer_mode_sources import SOURCE_BUNDLES, source_text  # noqa: E402
 
 EXCLUDED = {
+    "eawr::sim::tactical::AbilitySlot": {
+        "ended": "AB-51 diagnostic: why the ability last went off; nothing in the simulation reads it, and a restored battle starts without one",
+    },
     "eawr::sim::galactic::ControlPlanet": {
         "income_ability_terminated": "serialized by planet identity in the sparse galactic owner tail in session.cpp",
     },
@@ -46,6 +49,13 @@ EXCLUDED = {
             "restore_land derives profile.maximum_speed * (1 + the member's saved upgrade_bonuses[5]) "
             "before LandMovement::from_checkpoint checks velocity. Zero bonus leaves the override unset."
         ),
+        "fleeing": (
+            "derived from the saved contact rows and Fleeing_Infantry_Speed_Bonus: restore_land calls "
+            "LandMovement::bind_fleeing before LandMovement::from_checkpoint checks velocity (LC-112)."
+        ),
+    },
+    "eawr::sim::tactical::LandLocomotionProfile": {
+        "occupation_width": "restore_land resolves immutable member locomotion by company wrapper type, member type and source name in the live or hidden roster",
     },
     "eawr::sim::tactical::LandMovingSquad": {
         "research_maximum": (
@@ -53,6 +63,14 @@ EXCLUDED = {
             "1 + the root's saved upgrade_bonuses[5]. Zero bonus leaves it unset. Direct wrappers copy "
             "the member override and generic teams leave it unset."
         ),
+        "fleeing": (
+            "derived from the saved contact rows and Fleeing_Infantry_Speed_Bonus: restore_land calls "
+            "LandMovement::bind_fleeing before LandMovement::from_checkpoint checks velocity (LC-112)."
+        ),
+        "occupation_width": "restore_land repeats spawn_land_company for live and detached squads using the company container grid for teams or the sole member profile otherwise",
+    },
+    "eawr::sim::tactical::LandPathRequest": {
+        "occupation_width": "restore_land copies the live or detached squad grid, the lead grid for a formation centre and the matching request grid for a pending search before LandPathService::restore",
     },
     "eawr::units::LandCompanyMember": {
         "stay_in_transport": "immutable unit-table creation admission; transport members are refused before runtime land state exists",
@@ -65,7 +83,9 @@ EXCLUDED = {
         "engines_recovered": "per-tick movement replan scratch",
         "cause_damage_mode": "per-tick ability service scratch",
         "take_damage_mode": "per-tick ability service scratch",
+        "ability_armor": "per-tick ability service scratch, derived from the saved ability slots (AB-73)",
         "in_tractor_beam": "derived from live source/category entries each tick",
+        "unpowered": "combat_world() derives base power loss each tick for the viewer",
     },
     "eawr::sim::tactical::ArrivalState": {
         "opening": "derived on load from the setup's opening-arrival set (OA-01) in session_state.cpp; never saved",
@@ -81,32 +101,37 @@ OWNER_EXCLUSIONS = {
     "eawr::sim::galactic::GalacticSession::Impl": {
         "immutable setup encoded by the recording codec": "setup",
         "registry objects encoded by the world object sections": "registry planets routes fleets",
-        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener neutralization_handler native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service script_kill_handler technology_notice_handler timeline_service",
+        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener neutralization_handler native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service scoring_notice_handler script_kill_handler technology_notice_handler timeline_service",
         "synchronous consumption guard, zero at every checkpoint barrier": "consuming_spy native_rewound_next native_rewound_invasion script_kill",
-        "scratch of one battle return, from its control commit to its loss commit": "return_losses noting_return_losses",
+        "orbit links and reward constructions waiting for the story: the step that collects them delivers them, and a reward takes its own while it runs; empty at every save barrier (WST-31/33)": "orbit_links reward_orbit_links orbit_links_held",
+        "running count of the notices told to the story, compared only around one reward; process-local, never saved (WST-20)": "noted_story_notices",
+        "scratch of one battle return, from its control commit to its loss commit": "return_losses noting_return_losses starbase_killer",
+        "account changes of the running step for its story service; the next step discards whatever is left before it reads the balances, so a save loses nothing (WST-33)": "credit_changes",
         "scoped native commit callback pointer; restored on exit and rebound from the runtime handler for each commit": "native_live_ability_actor_changes",
         "async lane shell input copied by refresh_lane from the live session; empty on every live session, never authoritative, hashed or checkpointed": "lane_base_credits",
-        "derived service inputs and indexes rebuilt on load": "ability_input_generation ability_work conflict_requests_enabled conflict_tail_outer_timer control_stealth_generation control_stealth_inputs economy_input_generation gathered_income_inputs graph income_control_generation income_edges income_forecast_cache income_gather_generation income_input_generation income_inputs_stored income_modifier_generation income_modifiers income_breakdown_key income_breakdowns income_order_generation incident_route_cache income_source_candidates movement_access_generation native_invasion_transport_count native_invasions_enabled observer_input_generation observer_neighbours    published_actor_records reduction_sources_cache reduction_sources_key shared_offer_basis   published_economy_input_generation   published_production published_production_generation  published_production_originals published_sale_types snapshot technology_price_expiry victory_tail_deferred  production_generation",
+        "derived service inputs and indexes rebuilt on load": "ability_input_generation ability_work conflict_requests_enabled conflict_tail_outer_timer control_stealth_generation control_stealth_inputs economy_input_generation gathered_income_inputs graph income_control_generation income_edges income_forecast_cache income_gather_generation income_input_generation income_inputs_stored income_modifier_generation income_modifiers income_breakdown_key income_breakdowns income_order_generation shown_income incident_route_cache income_source_candidates movement_access_generation native_invasion_transport_count native_invasions_enabled observer_input_generation observer_neighbours    published_actor_records reduction_sources_cache reduction_sources_key shared_offer_basis   published_economy_input_generation   published_production published_production_generation  published_production_originals published_sale_types snapshot technology_price_expiry victory_tail_deferred  production_generation",
         "match-local diagnostic collector; never authoritative, hashed or checkpointed": "load_note_collector load_note_count discovery_shape_noted",
         "derived hash caches and host diagnostics": "cached_hash cached_hash_present digests dirty hash_pending hash_policy production_offer_hashes production_offer_rows exchange_scratch discovery_records discovery_targets income_forecast_rebuilds income_modifier_rebuilds income_sources_gathered observer_projection_records population_objects population_producers population_projection_cache population_projection_key production_entries production_offer_rebuilds production_lock_batch production_lock_publication_pending production_producers verify_cached_hash snapshot_batch_depth snapshot_pending_events tick_scope_depth published_lean",
         "pending queue projection is a derived memo, rebuilt after restore": "population_pending_queue_projection",
         "test-only runtime options of the population projection memo, never authoritative state": "population_memo_enabled population_memo_drop_orbit population_memo_ignore_pending_key",
         "local per-player publication caches rebuilt on demand, never serialized": "view_publications",
-        "immutable snapshot section copies and revision counters rebuilt on load": "published_sections section_generation",
+        "immutable snapshot section copies and revision counters rebuilt on load": "published_sections section_generation event_frames_generation",
         "immutable native setup schemas supplied with the session setup": "native_fiscal_schema native_income_schema native_population_schema",
         "native AI barrier publication state rebuilt after load": " native_barrier_active native_commit_publication native_commit_publications ",
         "in-flight output latch and match-local refusal diagnostics, never saved or hashed": "native_output_published native_post_publication_faults",
         "runtime callbacks rebound by the caller (feedback)": "feedback_notice_handler",
         "admitted History service owner rebound by the scripted adapter": "history_service_deferred",
         "unhealthy or in-flight state cannot reach a save barrier": "failed native_applying",
+        "the running step's replay flag, set and cleared by the session that owns the step; false at every save barrier": "repeated_step",
+        "where the running step began and the last journaled landing a replayed script ordered again; read against applied journal entries only, which a load does not bring back (WST-57)": "repeated_frontier repeated_order",
         "transient nested surface-launch admission guard, active only while native_applying forbids saves": "launch_leg",
         "set only while one refused readmission reports its corrections, inside the ordered commit; false at every save barrier": "correcting_refused_intent",
         "set only around one world launch or fleet admission inside the ordered script commit; false at every save barrier (WST-98)": "hold_script_delivery",
         "system pause hold derived from conflict, summary and child ownership and rebound on load": "system_hold",
         "applied native journal history is carried by the recording section; the owner keeps only its length (#4058)": "native_effects",
         "prebattle autosave admission window derived by the conflict owner each step, never saved (#2524)": "prebattle_autosave_window",
-        "movement_conflict events a console spawn recheck raised before the step; that same step drains them, never saved (#9970)": "carried_events",
         "host-set command-journal capacity, applied after construction or load by the host and never saved or hashed (#6703)": "journal_bound",
+        "journal room kept for a script's landing between its batch and the ordered commit that writes it; zero at every save barrier (WST-57)": "journal_reserved",
     },
     "eawr::campaign::GameSession::Impl": {
         "serialized separately by world, script, child and return owner codecs": "galaxy scripts child staged return_state live_hero_returns native_ai story_engine story_goals",
@@ -114,7 +139,11 @@ OWNER_EXCLUSIONS = {
         "immutable content lookup tables rebound on load": "story_config story_destroy_noticed story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
         "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",
-        "a START_MOVIE end waiting inside one story reward drain, consumed or dropped before the drain returns, never saved (WST-73)": "pending_story_movie_end",
+        "a replayed reward's notices, waiting for the story to reach that reward in the same step; empty at every save barrier (WST-20)": "reward_notices",
+        "a replayed script landing, waiting for the script's own order in the same step or, from a resident script, the next galactic service; a save refuses while one waits (WST-57)": "script_landings",
+        "the levels a replay's first story service starts from, read and cleared in that step; empty at every save barrier (WST-20)": "starting_tech",
+        "the campaign start's orbit links and constructions, derived from the setup when the plots install and told before the first story service; a started story never reads them (WST-31/33)": "story_start_notices",
+        "the triggers of a movie's end, set by its report and cleared when the rewards are applied: they only tell the presentation whether a movie holds the galaxy, never saved (WST-73)": "movie_end_triggers",
         "transient outcome and publication history": "latest_auto_outcome latest_context latest_result outcome_history outcome_record_index entry_notes return_notes load_diagnostics entry_infos hero_notes entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation particle_attaches gui_click_tick gui_clicks_this_tick",
         "liveness token whose weak_ptr appliers hold so they fail cleanly once the session is gone; process-local, never saved": "story_plot_alive",
         "host-side diagnostic oracle trace session id": "native_oracle_session",
@@ -122,8 +151,11 @@ OWNER_EXCLUSIONS = {
         "history rebase scheduled by a save or load and applied at the next step; a recapture before it sees the saved window (#4058)": "scheduled_base",
         "unhealthy or reconstruction-only state cannot reach a save barrier": "failure reconstructing_native_notices restoring_child",
         "the running step's executor, set only inside a step (#683)": "executor",
+        "the recorded story tellings the running step of a replay consumes; reset with the executor when the step ends (WST-33)": "story_step_journal",
+        "AB-45 profile preference input: supplied again by the host on every start and restore (solo options or the agreed MP roster); each entered battle's own setup is what a save keeps": "manual_ability_players",
+        "the running story service's comparison values, set only inside that service (WST-20/33)": "story_step",
         "debug-used latch: rebuilt by executing the recorded debug-console commands and saved only as the optional debug-console section (id 23), absent while false; never in the owner codec": "debug_used",
-        "battle notices queued for the AI side; the service step drains them, so the inbox is empty at every save barrier": "battle_inbox",
+        "what the galaxy told the scoring script during a step; the end of the step queues the calls in the script scheduler, so the list is empty at every save barrier (#7075)": "scoring_notices",
         "the story battle child's plot runtime, rebuilt with the child (fresh or restored); its state is saved by the child's script engine": "child_story",
         "the conflict the viewer reported its zoom-in done for (ConflictZoomDone, a recorded command): not saved, a restored waiting conflict is zoomed and reported again (#9377)": "zoom_released",
         "local presentation routing of a click's forced presses to the clicking seat, drained with the story rewards; a press still queued at a save barrier reaches every seat of the plot owner after a load, never saved or hashed (#10521)": "clicked_triggers",

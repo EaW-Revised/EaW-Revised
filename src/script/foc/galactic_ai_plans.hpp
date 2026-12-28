@@ -39,8 +39,9 @@ struct PlanCatalog {
     // Plan files that do not load (script error, no task force, no goal type). The debug build logs such a file and
     // goes on without that plan; so does the catalog, and lists it here.
     std::vector<std::string> skipped_plans;
-    // Items the plan reader dropped while keeping their plan (wrong-typed override, bad task force entry, repeated plan name)
-    // and the empty-catalog notice: one line each, reported at load (RGC-162, RGC-164).
+    // Items the plan reader dropped while keeping their plan (wrong-typed override, bad task force entry, repeated plan name,
+    // weighted list entry without a usable weight) and the empty-catalog notice: one line each, reported at load (RGC-162,
+    // RGC-164, GOL-18).
     std::vector<std::string> item_diagnostics;
     // Plans from the other four directories that no admitted goal type can use (see PlanAdmission); not registered.
     std::size_t unused_plans{};

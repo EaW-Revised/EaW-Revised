@@ -13,6 +13,7 @@
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/fog_cells.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/tactical/land_garrison_pointer.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/object_turn.hpp"
@@ -41,6 +42,8 @@ namespace eawr::sim::tactical {
 
 struct CraftState;
 struct SquadronState;
+struct TrackedFootprint;
+struct LandPathRequest;
 
 // ADR-020: one load-time deal of final deployed roots, after entry ID remapping.
 // Existing shared_structure classifications are retained; reserves are not setup units.
@@ -108,6 +111,8 @@ struct TacticalTick {
     // without a provider or when none was due. Diagnostics only: never hashed, never in a snapshot.
     std::vector<ObjectTurnOutcome> object_turn;
     std::vector<DamageChange> damage_changes{}; // WCC-54: delivery order, never hashed
+    // #7556: the canonical state this tick's hash was computed from; null unless set_state_bytes_kept asked for it.
+    std::shared_ptr<const std::vector<std::uint8_t>> state_bytes{};
 };
 
 // Deterministic home of one tactical session. Commands are queued by submit() in
@@ -129,7 +134,22 @@ public:
     // Optional land section. Space returns empty bytes and refuses a land payload.
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_land_checkpoint_state() const;
     [[nodiscard]] core::Result<void> load_land_checkpoint_state(std::span<const std::uint8_t> bytes);
+    [[nodiscard]] std::optional<LandDuelPose> land_duel_pose(EntityId id) const;
     [[nodiscard]] const LandMovement* land_movement() const noexcept;
+    // A squad or one of its members. The retained search footprint survives member losses.
+    // Borrowed until the session next steps. Null outside land or for an object with no request.
+    [[nodiscard]] const LandPathRequest* land_path_request(EntityId object) const noexcept;
+    // Diagnostics only (#12420), for the viewer's collision overlay: what the space tracking layers hold for each live
+    // object at the completed tick, built by the same tracking_leaf the path finder's layers use (AV-02, AV-05), and the
+    // slot radius a group move or an attack position keeps free for it (FM-04, OR-28), ascending ID. The leaf spans
+    // the layer window containing this tick (AV-03), including a published plan across its landing (PC-09).
+    // Empty without space avoidance. Changes no state and is never hashed or saved.
+    [[nodiscard]] std::vector<TrackedFootprint> tracked_footprints() const;
+    // WLAB-77: what a targeted order of this kind names in this land battle. Neither an object nor a point for a kind that
+    // takes no target, that this battle does not model, or in a space battle.
+    [[nodiscard]] AbilityTargetRule land_ability_target_rule(AbilityKind kind) const;
+    // WLEN-06..11: the weather after the last completed tick; empty when the environment names no known scenario.
+    [[nodiscard]] std::optional<LandWeatherView> land_weather() const;
     // LC-97/98: read-only selection filter for a host. Returns entrant roots for boarding
     // or the host itself for a selected carrier/structure with residents available to unload.
     [[nodiscard]] std::vector<EntityId> land_garrison_units(PlayerId player, EntityId host,
@@ -138,7 +158,27 @@ public:
     // the eligible entrants), release (the selected host has residents) or nothing. Read only.
     [[nodiscard]] LandGarrisonPointer land_garrison_pointer(PlayerId player, EntityId host,
         std::span<const EntityId> selected) const;
+    // The read-only garrison facts the Lua queries answer from (docs/behaviour/walks/land-ai.md, WLAI-36, WLAI-49..51).
+    // The garrison row of a type; null without one or outside land.
+    [[nodiscard]] const units::LandGarrisonData* land_garrison_rule(TypeId type) const noexcept;
+    // The object that holds the occupants of a named host: the object itself, or for a squad the member that is the host.
+    // invalid_entity_id when the named object hosts nobody.
+    [[nodiscard]] EntityId land_garrison_host(EntityId object) const;
+    // LR8-18: the slots free after the committed occupants, minus one for each entrant still on its way (LR8-03: a count,
+    // not their slot values; an entrant that fades in is no longer pending). None for an object that is no host.
+    [[nodiscard]] std::optional<std::int64_t> land_garrison_room(EntityId host) const;
+    // The committed occupants (squads), per host the last boarded first (LC-98).
+    struct LandGarrisonResident {
+        EntityId host{}, entrant{};
+        TypeId type{};
+        PlayerId owner{};
+        math::Vec3 position{}; // where the squad went in
+        std::vector<EntityId> members;
+    };
+    [[nodiscard]] std::vector<LandGarrisonResident> land_garrison_residents() const;
     [[nodiscard]] const LandOccupancy* land_occupancy() const noexcept;
+    // R-SEL-03: the map light this land battle started in (LandSessionContent::lights); 0 outside land. It never changes.
+    [[nodiscard]] std::uint32_t land_light() const noexcept;
     // LC-51, LR5-05..19: the companies of a land battle that are on their way down, ascending landing number (empty outside
     // land). `phase` is 0 waiting, 1 landing, 2 unloading, 3 departing; `phase_frame` the frame it began; `phase_length` the
     // clip's length in logical frames for landing and departing (0 = no clip: the phase is skipped); `hold_until` the unload
@@ -157,6 +197,12 @@ public:
         std::vector<EntityId> deployed;
     };
     [[nodiscard]] std::vector<LandLandingView> land_landings() const;
+    [[nodiscard]] std::vector<LandTroopDrop> land_troop_drops() const;
+    // LR5-14..17: borrow the locked ids for one transport until the next step or restore.
+    // Null past the last transport. Takeoff has an empty span and no pending purchase.
+    [[nodiscard]] std::optional<std::span<const EntityId>> land_pending_deployment(std::size_t index) const noexcept;
+    [[nodiscard]] bool land_purchase_pending(PlayerId owner, std::uint64_t token) const noexcept;
+    [[nodiscard]] const LandCompanyBinding* land_company_binding(TypeId type) const noexcept;
     TacticalSession(TacticalSession&&) noexcept;
     TacticalSession& operator=(TacticalSession&&) noexcept;
     ~TacticalSession();
@@ -207,7 +253,12 @@ public:
     // Rejects, without changing the session, an unknown or non-commandable issuer, a
     // malformed payload, a command for a tick that has already executed, and a command
     // whose (tick, sequence) does not follow the issuer's previous submission.
+    // #12483: a session takes max_commands orders. Half of them are reserved in equal parts for its players and controller
+    // seats, so an issuer that floods is refused (resource_limit) while the others still have their part.
     [[nodiscard]] core::Result<void> submit(const PlayerCommand& command);
+    // Lowers the order limit below max_commands (never raises it), for tests that need the limit reached without writing a
+    // million orders. Not saved.
+    void set_order_bound(std::uint64_t bound) noexcept;
     // #10201 (docs/behaviour/tactical-time-controls.md TM-10a): a reinforcement call-in made while the battle is paused runs at
     // once, in the paused frame: the objects are created and charged to the population, and no world service runs (nothing
     // moves, fires or earns; the completed tick stays). `command.key.tick` must be the completed tick. Success(true): it ran and is
@@ -239,6 +290,9 @@ public:
     // state: it never changes a hash that is computed, a snapshot or a replay.
     void set_state_hash_policy(StateHashPolicy policy) noexcept;
     [[nodiscard]] StateHashPolicy state_hash_policy() const noexcept;
+    // #7556: with true a step that hashes also hands its canonical encoding out in TacticalTick::state_bytes, so a
+    // desync check of that tick does not encode the same state again. Off by default (the buffer is large). Not state.
+    void set_state_bytes_kept(bool kept) noexcept;
     // Diagnostic publication only; changing it leaves canonical state/checkpoints identical.
     void set_damage_notifications(bool enabled) noexcept;
     struct PredictionPathWork {
@@ -363,6 +417,16 @@ public:
     // Const completed-world read, safe during a worker phase with no world writes.
     // Copies only UnitState, without gathering unrelated service components.
     [[nodiscard]] std::optional<UnitState> unit_state(EntityId unit) const;
+    // The committed components of one live unit, for readers that need a field or two of each: the values durability_state,
+    // combat_state, motion_state and ability_state would copy (weapons, hardpoints, path nodes), null where those return
+    // nothing. One lookup, no copies. Valid until the session's next change; safe during a worker phase with no world writes.
+    struct UnitComponents {
+        const DurabilityState* durability{};
+        const CombatState* combat{};
+        const MotionState* motion{};
+        const AbilityState* abilities{};
+    };
+    [[nodiscard]] UnitComponents unit_components(EntityId unit) const noexcept;
     // The script references (script_creation_namespace bit) of live objects a direct creation made, with the object's ID,
     // ascending by reference. Empty while no script has created a unit.
     [[nodiscard]] std::vector<std::pair<std::uint64_t, EntityId>> script_references() const;
@@ -378,7 +442,7 @@ public:
     // Projectiles in flight, ascending ID; always empty without damage rules (#74).
     [[nodiscard]] std::span<const Projectile> projectiles() const noexcept;
     // WAD-05: a deterministic service request; processed once on the next step at current position.
-    [[nodiscard]] bool request_projectile_explosion(std::uint64_t projectile_id) noexcept;
+    [[nodiscard]] bool request_projectile_explosion(std::uint64_t projectile_id);
     // The unit's health, or nothing when it is not live or its type has no durability profile.
     [[nodiscard]] std::optional<DurabilityState> durability_state(EntityId unit) const;
     // TL-09: one queued scripted-damage command (HD-30) on a unit: the amount, the target (a hardpoint index or the hull),
@@ -457,6 +521,8 @@ public:
     [[nodiscard]] std::optional<CraftState> craft_state(EntityId craft) const;
     // A squadron's orders (#457: its combat cell), by team container, or nothing.
     [[nodiscard]] std::optional<SquadronState> squadron_state(EntityId container) const;
+    // The same squadron without the copy, null when there is none; valid as unit_components() is.
+    [[nodiscard]] const SquadronState* find_squadron_state(EntityId container) const noexcept;
     [[nodiscard]] std::size_t pending_command_count() const noexcept;
     // Accepted commands awaiting execution, in canonical key order. Checkpoint capture uses
     // this copy to verify that the owner's command log contains the exact pending queue.

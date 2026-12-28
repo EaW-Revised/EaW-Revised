@@ -1,5 +1,7 @@
 #include "eawr/presentation/console/battle.hpp"
 
+#include "eawr/sim/tactical/durability.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -16,8 +18,9 @@ constexpr unsigned skirmish_and_gc_battle = static_cast<unsigned>(Context::skirm
 constexpr std::uint16_t verb_money = 100, verb_spawn = 101, verb_kill = 102, verb_reveal = 103;
 constexpr std::uint16_t verb_damage = 104, verb_ceasefire = 105, verb_victory = 106, verb_endbattle = 107, verb_remove = 108, verb_complete = 109;
 constexpr std::int64_t money_cap = 1'000'000'000;
-// A normal kill: far beyond any hull, so the unit dies as in combat.
-constexpr std::int64_t lethal_damage = 1'000'000'000;
+// A normal kill: far beyond any hull (SKI-64), a health bonus included, so the unit dies as in combat. The simulation
+// applies it whole, past the target's damage-taken factor, unless that factor is zero.
+constexpr std::int64_t lethal_damage = 16 * tactical::max_hull_health;
 
 std::string lower(std::string_view text) {
     std::string out;
@@ -152,7 +155,12 @@ BattleResult run_spawn(const ParseResult& parsed, const BattleFacts& facts) {
     if (!base) return bad_argument();
     const auto found = std::find_if(facts.types.begin(), facts.types.end(), [type](const auto& entry) { return entry.id == type; });
     if (found == facts.types.end() || !found->spawnable) return bad_argument();
+    // RCC-031: the original places nothing when the type names no model for this kind of battle.
+    if (!found->creatable) return refuse("TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL", found->name);
     const auto columns = static_cast<std::int64_t>(std::ceil(std::sqrt(static_cast<double>(count))));
+    // #9058: players of one side share its number, so a seat goes before it. A battle with one console keeps issuer 0.
+    const std::uint64_t typist = facts.multiplayer && facts.space ? (facts.seat != 0 ? facts.seat : facts.me) : 0U;
+    const auto issuer = typist < tactical::console_spawn_issuer_limit ? typist : 0U;
     BattleResult result;
     result.key = "TEXT_EAWR_CONSOLE_SPAWN";
     for (std::int64_t index = 0; index < count; ++index) {
@@ -166,7 +174,7 @@ BattleResult run_spawn(const ParseResult& parsed, const BattleFacts& facts) {
         const auto y = (index / columns) * 2;
         create.position = {Fixed::from_raw(base->x.raw() + x * (spawn_spacing_units * Fixed::scale / 2)),
             Fixed::from_raw(base->y.raw() + y * (spawn_spacing_units * Fixed::scale / 2)), base->z};
-        create.identity = tactical::console_spawn_reference(sequence);
+        create.identity = tactical::console_spawn_reference(sequence, issuer);
         tactical::PlayerCommand command{{facts.tick, facts.me, sequence}, {}, create};
         command.debug = true;
         result.commands.push_back(std::move(command));
@@ -264,6 +272,79 @@ BattleResult run_speed(const ParseResult& parsed) {
 
 } // namespace
 
+namespace {
+
+// `collision [hull | route | parking] [on | off]`: no word flips everything, a shape alone flips that shape.
+BattleResult run_collision(const std::vector<std::string>& args, const BattleFacts& facts) {
+    if (args.size() > 2) return bad_argument();
+    bool CollisionDraw::* shape = nullptr;
+    std::optional<bool> shown;
+    for (const auto& word : args) {
+        const auto name = lower(word);
+        const auto flag = parse_boolean(word);
+        if (flag && !shown) shown = flag;
+        else if (!flag && shape == nullptr && name == "hull") shape = &CollisionDraw::hull;
+        else if (!flag && shape == nullptr && name == "route") shape = &CollisionDraw::route;
+        else if (!flag && shape == nullptr && name == "parking") shape = &CollisionDraw::parking;
+        else return bad_argument("hull, route, parking");
+    }
+    BattleResult result;
+    result.key = "TEXT_EAWR_CONSOLE_COLLISION";
+    auto draw = facts.collision;
+    if (shape != nullptr) {
+        draw.*shape = shown.value_or(!(draw.*shape));
+    } else {
+        const bool all = shown.value_or(!draw.any());
+        draw = {all, all, all};
+    }
+    result.collision = draw;
+    return result;
+}
+
+// `navmesh [layer | sel | on | off] [radius]`: no word flips it. It follows the last selected unit, `on` too; `sel` and a class stay put.
+BattleResult run_navmesh(const std::vector<std::string>& args, const BattleFacts& facts) {
+    if (facts.space || facts.navmesh_layers.empty()) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    if (args.size() > 2) return bad_argument();
+    BattleResult result;
+    result.key = "TEXT_EAWR_CONSOLE_NAVMESH";
+    NavmeshDraw draw;
+    const auto word = args.empty() ? std::string{} : lower(args.front());
+    const auto flag = args.empty() ? std::optional(!facts.navmesh) : parse_boolean(args.front());
+    if (flag && !*flag) {
+        if (args.size() > 1) return bad_argument();
+        result.navmesh = draw;
+        return result;
+    }
+    draw.shown = true;
+    if (word == "sel" && facts.selection.empty()) return refuse("TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION");
+    if (flag) {
+        draw.follow = true;
+    } else if (word == "sel") {
+        draw.unit = facts.selection.front();
+    } else {
+        std::string list;
+        std::vector<std::string> matches;
+        for (const auto& layer : facts.navmesh_layers) {
+            list += (list.empty() ? "" : ", ") + layer;
+            const auto name = lower(layer);
+            if (name == word) { matches.assign(1, layer); break; }
+            if (name.rfind(word, 0) == 0) matches.push_back(layer);
+        }
+        if (matches.size() != 1) return bad_argument(list);
+        draw.layer = matches.front();
+    }
+    if (args.size() > 1) {
+        // A unit brings its own radius.
+        const auto radius = parse_number(args[1]);
+        if (draw.follow || draw.unit != 0 || !radius || *radius < 0 || *radius > 1000 * Fixed::scale) return bad_argument();
+        draw.radius = Fixed::from_raw(*radius);
+    }
+    result.navmesh = std::move(draw);
+    return result;
+}
+
+} // namespace
+
 const std::vector<Command>& battle_commands() {
     static const std::vector<Command> commands{
         {"money", {"cash"}, {{"amount", ArgumentType::integer, false, ""}, {"faction", ArgumentType::faction, true, "me"}},
@@ -295,6 +376,11 @@ const std::vector<Command>& battle_commands() {
         // Draw-only and local to this screen (#10137): the simulation, saves and replays never see it (no verb).
         {"debug_ids", {}, {{"shown", ArgumentType::boolean, true, ""}},
             "TEXT_EAWR_CONSOLE_DEBUG_IDS", skirmish_and_gc_battle, CommandKind::local, {}},
+        // #12420, draw-only like debug_ids.
+        {"collision", {}, {{"shape", ArgumentType::text, true, ""}, {"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_COLLISION", skirmish_and_gc_battle, CommandKind::local, {}},
+        {"navmesh", {}, {{"layer", ArgumentType::text, true, ""}, {"radius", ArgumentType::number, true, ""}},
+            "TEXT_EAWR_CONSOLE_NAVMESH", skirmish_and_gc_battle, CommandKind::local, {}},
     };
     return commands;
 }
@@ -342,13 +428,18 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     // Refuse unsupported land orders before reserving a sequence on the live scheduler.
     if (!facts.space && command->kind == CommandKind::simulation && command->name != "money"
         && command->name != "complete" && command->name != "reveal" && command->name != "damage"
-        && command->name != "ceasefire" && command->name != "endbattle" && command->name != "spawn")
+        && command->name != "ceasefire" && command->name != "endbattle" && command->name != "spawn" && command->name != "kill")
         return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // `balance` sends nothing, but it shows the other players' money: only where cheats are permitted (a multiplayer room's switch).
     if (command->name == "balance" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // `debug_ids` sends nothing either, but the viewer shows only where the console could run a command on the id.
     if (command->name == "debug_ids" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    // Nor do the two debug draws, but they show more than a player should see of an opponent's plans.
+    if ((command->name == "collision" || command->name == "navmesh") && !facts.permitted)
+        return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     std::vector<std::string> args(tokens.values.begin() + 1, tokens.values.end());
+    if (command->name == "collision") return run_collision(args, facts);
+    if (command->name == "navmesh") return run_navmesh(args, facts);
     bool silent = false;
     bool restore = false;
     if (command->name == "reveal") {
@@ -359,6 +450,8 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command->name == "kill") {
         const auto flag = std::find_if(args.begin(), args.end(), [](const auto& word) { return lower(word) == "-silent"; });
         if (flag != args.end()) { silent = true; args.erase(flag); }
+        // Land has no removal without a death.
+        if (silent && !facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     }
     const BattleNames names(facts);
     const auto parsed = parse_arguments(*command, args, names);
@@ -498,6 +591,26 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
         if (!link_.set_debug_ids(*result.debug_ids)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         return {false, text(*result.debug_ids ? "TEXT_EAWR_CONSOLE_DEBUG_IDS_ON" : "TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF")};
     }
+    if (result.collision) {
+        if (!link_.set_collision_draw(*result.collision)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
+        std::string shapes;
+        const auto add = [&shapes](const bool on, const std::string_view name) {
+            if (on) shapes += (shapes.empty() ? "" : ", ") + std::string(name);
+        };
+        add(result.collision->hull, "hull");
+        add(result.collision->route, "route");
+        add(result.collision->parking, "parking");
+        return {false, shapes.empty() ? text("TEXT_EAWR_CONSOLE_COLLISION_OFF") : text("TEXT_EAWR_CONSOLE_COLLISION_ON") + " " + shapes};
+    }
+    if (result.navmesh) {
+        const auto drawn = link_.set_navmesh_draw(*result.navmesh);
+        if (!drawn) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
+        if (!result.navmesh->shown) return {false, text("TEXT_EAWR_CONSOLE_NAVMESH_OFF")};
+        if (result.navmesh->follow)
+            return {false, drawn->empty() ? text("TEXT_EAWR_CONSOLE_NAVMESH_SELECT") : text("TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW") + " " + *drawn};
+        return {false, text("TEXT_EAWR_CONSOLE_NAVMESH_ON") + " "
+            + (result.navmesh->unit != 0 ? std::to_string(result.navmesh->unit) + ", " : std::string{}) + *drawn};
+    }
     if (result.reveal) {
         if (!link_.set_reveal(*result.reveal)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         return {false, text(*result.reveal ? "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_ON" : "TEXT_EAWR_CONSOLE_REVEAL_LOCAL_OFF")};
@@ -512,15 +625,15 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
     }
     if (result.commands.empty()) return {};
     const auto done = summary(result, facts_);
-    // #9156: a creation of a type the content has no model for still runs (the unit is simulated); the console says why
+    // #9156: a variant whose base type is missing still spawns (the unit is simulated); the console says why
     // nothing appears instead of leaving the player with a silent invisible unit.
-    std::string unmodelled;
+    std::string undrawn;
     if (const auto* create = std::get_if<tactical::ScriptCreateObjectPayload>(&result.commands.front().payload)) {
         const auto found = std::find_if(facts_.types.begin(), facts_.types.end(), [&](const auto& entry) { return entry.id == create->type; });
-        if (found != facts_.types.end() && !found->drawable) unmodelled = "\n" + text("TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL") + " " + found->name;
+        if (found != facts_.types.end() && !found->drawable) undrawn = "\n" + text("TEXT_EAWR_CONSOLE_SPAWN_NOT_DRAWN") + " " + found->name;
     }
     if (!link_.submit(std::move(result.commands))) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
-    return {false, text("TEXT_EAWR_CONSOLE_QUEUED") + " " + done + unmodelled};
+    return {false, text("TEXT_EAWR_CONSOLE_QUEUED") + " " + done + undrawn};
 }
 
 std::vector<std::string> BattleConsole::refusals(const ConsoleHost& host) {

@@ -52,7 +52,16 @@ namespace eawr::checkpoint {
 // v79: the story state stores the players whose retreat a galactic plot disabled (WST-43 DISABLE_RETREAT).
 // v80: the income state stores the order its modifiers were registered in (WGEP-176).
 // v81: a story battle's world state stores its reinforcement block and fog switch (WST-42/43).
-inline constexpr std::uint16_t galaxy_section_version = 81;
+// v82: the story state stores the reinforcement blocks and the fog switch its plots left (WST-42/43).
+// v83: a holocron goal stores the sub-plot file and event name that set it (WST-68).
+// v84: a fleet stores how many orbital retreats it has made (WST-132).
+// v85: the story state stores the full-screen movie whose end it waits for (WST-73).
+// v86: the galaxy stores the space conflicts a story reward's relink left for the next step (WST-40).
+// v87: the galaxy stores when each planet last saw a battle or changed owner, and each player's last conflicts (GOL-17).
+// v88: the latest battle result stores every player's collected salvage (GHUD-S88), each planet's corruption row the story's
+// black-market restriction (WGEP-139), and the income offer basis is stored once, in the offer-pool section (#9463).
+// v89: the campaign owner blob ends with the story rewards that wait for the next story service, when any do (WST-20).
+inline constexpr std::uint16_t galaxy_section_version = 89;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first
@@ -159,6 +168,7 @@ struct GameLoadOptions {
     std::uint64_t max_restore_ticks{sim::galactic::galactic_max_ticks};
     bool player_load{}; // false for exact runtime/resync restoration
     bool reserved_autosave{}; // WGS-64 presentation recovery, only for a player load
+    bool fog_on{}; // WST-42: a player load turns on the fog a plot had switched off in the save
 };
 struct GameRestore {
     campaign::GameSession session;

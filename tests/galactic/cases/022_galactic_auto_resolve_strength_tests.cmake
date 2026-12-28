@@ -3,7 +3,7 @@ eawr_add_galactic_area_case(
 
     NAME galactic_auto_resolve_strength_tests
     SOURCES auto_resolve_strength_tests.cpp
-    LIBS eawr::campaign eawr::platform
+    LIBS eawr::campaign eawr::platform eawr::checkpoint
     TESTS galactic_auto_resolve_strength
 )
 

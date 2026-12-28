@@ -1,6 +1,6 @@
 # Destruction survivors in space
 
-This note covers `SpaceUnit` and space-mode `SpecialStructure` sources. The rules below were checked in the debug build. Land sources, `SecondaryStructure`, and other object classes keep their separate coverage gaps.
+This note covers the bodies of a space battle, whatever class the object is written as (DS-11). The rules below were checked in the debug build. Land sources and `SecondaryStructure` keep their separate coverage gaps.
 
 | Rule | Behaviour | Evidence |
 | --- | --- | --- |
@@ -15,6 +15,7 @@ This note covers `SpaceUnit` and space-mode `SpecialStructure` sources. The rule
 | DS-T1 | Approved implementation seam: actual bodies and creation defaults are staged during the ordered destruction hook, and their victory relevance is registered before the source removal can decide the battle. They join the ordinary body/craft/mind rosters after periodic services, with first services on the next tick. Exact native frame order remains a frame-service-map follow-up; this is not a claim about that order. | owner-approved seam |
 | DS-09 | Presentation prepares reusable body slots for the survivor's affiliation-selected owner, including non-lobby owners and physical company members. Preparation follows the source and prepared arrival types through survivor chains at load time, with a bounded per-owner/type warm prefix. A cached owner/type admission permits later growth when this prefix is exhausted or disabled. It does not require or add reinforcement arrival, population or garrison flags. | project presentation bridge; DS-02/04/05/06; survivor warm and slot fixtures |
 | DS-10 | The survivor is the type the entry names, in every battle. The original resolves the name against its whole type table; a galactic space battle here loads only part of the campaign's types, so it also loads the survivor types of what it loads and renumbers the entries for that table. A survivor type whose data cannot bind creates nothing and is noted (EAWR-LOAD-0459), never refusing the battle. | the authored name; remake content selection |
+| DS-11 | The rules above name no object class: DS-03 lists every gate found on the source, and the class is not one of them. The remake therefore reads the tags for every space body: `SpaceUnit`, `SpecialStructure`, `UniqueUnit`, a mod's own class label and so on. This was not checked class by class against the original. Project scope, not an original rule: `SecondaryStructure` is still left out, because the stock game authors the tag on it and stock battles would change, and so are the ground classes. | reading of DS-01 to DS-03; remake scope |
 
 The implementation uses the existing transactional world random stream in destruction order. Its generator is the remake's generator; the sourced count bounds and probability rules remain independent of the generator. A request exceeding the session resource limit fails the tick instead of silently substituting a smaller count. Failed creation leaves committed state and publication unchanged.
 

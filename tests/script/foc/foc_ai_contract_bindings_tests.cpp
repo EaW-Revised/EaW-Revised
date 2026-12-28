@@ -1,10 +1,13 @@
 #include "../../support/temp_dir.hpp"
 #include "../../support/env.hpp"
+#include "../../skirmish/land_test_support.hpp"
 #include "foc_ai_contract_fixtures.hpp"
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
 #include "story_plot_bindings.hpp"
 #include "eawr/script/script_text.hpp"
+#include "eawr/platform/live_ai.hpp"
+#include "eawr/platform/live_scripts.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/story_request.hpp"
 #include "galactic_ai_execution.hpp"
@@ -169,7 +172,8 @@ void random_and_hash() {
 void campaign_game_binding() {
     World world;
     auth::ModuleManifest manifest;
-    expect(manifest.add("CAMPAIGN.LUA", "function Run() result = Is_Campaign_Game() end "
+    expect(manifest.add("CAMPAIGN.LUA", "function Run() result = Is_Campaign_Game() "
+        "compared = StringCompare('Rebel', 'REBEL') and not StringCompare('Rebel') end "
         "function NoParent() empty = Evaluate_In_Galactic_Context(); continued = true end").has_value(),
         "campaign mode: fixture loads");
     auth::SessionConfig config;
@@ -191,6 +195,9 @@ void campaign_game_binding() {
         expect(report && report.value().diagnostics.empty() && result && result.value()
             && std::get_if<bool>(&result.value()->data) && std::get<bool>(result.value()->data) == campaign,
             "campaign mode: skirmish returns false and a campaign child returns true");
+        const auto compared = scripts.value().read_global(1, "compared");
+        expect(compared && compared.value() && std::get_if<bool>(&compared.value()->data) && std::get<bool>(compared.value()->data),
+            "L-58: StringCompare is bound in the battle and AI hosts and ignores case");
     }
     world.host->setup.perception.campaign_game = false;
     world.host->in_object_turn = true;
@@ -207,6 +214,80 @@ void campaign_game_binding() {
         && std::get<bool>(continued.value()->data) && empty && empty.value()
         && std::holds_alternative<std::monostate>(empty.value()->data),
         "campaign mode: no parent warns before argument checks, returns nil and continues in an object turn");
+    // L-51: the galactic registration answers true without a battle's campaign flag.
+    World galactic;
+    auth::ModuleManifest galactic_manifest;
+    expect(galactic_manifest.add("GALACTIC.LUA", "function Run() result = Is_Campaign_Game() end").has_value(),
+        "campaign mode: galactic fixture loads");
+    auto galactic_scripts = auth::ScriptScheduler::create(auth::SessionConfig{}, std::move(galactic_manifest));
+    if (!galactic_scripts) { expect(false, "campaign mode: galactic scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> galactic_errors;
+    galactic.host->setup.perception.campaign_game = false;
+    foc::tactical_ai_detail::register_globals(galactic_scripts.value(), galactic.host, galactic_errors, true, false);
+    expect(galactic_errors.empty() && galactic_scripts.value().create_instance(1, "GALACTIC.LUA").has_value(),
+        "campaign mode: galactic bindings register");
+    auth::ScriptEvent galactic_event;
+    galactic_event.key = {galactic_scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+    galactic_event.target = 1; galactic_event.kind = auth::ScriptEvent::Kind::call; galactic_event.name = "Run";
+    expect(galactic_scripts.value().submit_event(std::move(galactic_event)).has_value(), "campaign mode: galactic call queues");
+    const auto galactic_report = galactic_scripts.value().service(executor);
+    const auto galactic_result = galactic_scripts.value().read_global(1, "result");
+    expect(galactic_report && galactic_report.value().diagnostics.empty() && galactic_result && galactic_result.value()
+        && std::get_if<bool>(&galactic_result.value()->data) && std::get<bool>(galactic_result.value()->data),
+        "campaign mode: the galactic mode returns true");
+}
+
+// L-51 (legacy #4435): the galactic AI and a battle load the same library module, and Get_Game_Mode answers the mode of
+// the host that runs it: Galactic for the campaign's AI, Space or Land for the battle, also in a loaded script.
+void game_mode_binding() {
+    struct Case { bool galactic; tactical::BattleDomain domain; std::string_view expected; };
+    for (const auto& row : {Case{true, tactical::BattleDomain::space, "Galactic"}, Case{false, tactical::BattleDomain::space, "Space"},
+             Case{false, tactical::BattleDomain::land, "Land"}}) {
+        std::string reference;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const auto label = "L-51: " + std::string(row.expected) + " host, " + std::to_string(workers) + " workers: ";
+            tactical::TacticalSetup setup;
+            setup.players = {{1, 1, 1, tactical::player_flag_commandable}};
+            tactical::TacticalContent content;
+            setup.domain = content.domain = row.domain;
+            if (row.domain == tactical::BattleDomain::land) {
+                content.land_terrain = eawr::land_test::make_field(std::vector<std::string>(32, std::string(32, '.'))).terrain;
+                content.land.clear_bit = eawr::land_test::clear;
+            }
+            auto battle = tactical::TacticalSession::create(setup, content);
+            if (!battle) { expect(false, label + "battle starts: " + battle.error().message); return; }
+            auto host = std::make_shared<ai::Host>();
+            if (row.galactic) host->ai_world = std::make_shared<ModeWorld>();
+            else host->world = &battle.value();
+            auth::ModuleManifest manifest;
+            expect(manifest.add("SHAREDMODE.LUA", "function Shared_Mode() return Get_Game_Mode() end").has_value()
+                && manifest.add("MODE.LUA", "require('SharedMode') function Run() result = Shared_Mode() end").has_value(),
+                label + "modules load");
+            auto scripts = auth::ScriptScheduler::create({}, std::move(manifest));
+            if (!scripts) { expect(false, label + "scheduler starts"); return; }
+            std::vector<eawr::core::Diagnostic> errors;
+            foc::tactical_ai_detail::register_globals(scripts.value(), host, errors, true, !row.galactic);
+            expect(errors.empty() && scripts.value().create_instance(1, "MODE.LUA").has_value(), label + "bindings register");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            for (const bool loaded : {false, true}) {
+                if (loaded) {
+                    const auto saved = scripts.value().save(executor);
+                    expect(saved && scripts.value().load(saved.value()).has_value(), label + "scripts save and load");
+                }
+                auth::ScriptEvent event;
+                event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+                event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Run";
+                expect(scripts.value().submit_event(std::move(event)).has_value(), label + "call queues");
+                const auto report = scripts.value().service(executor);
+                const auto result = scripts.value().read_global(1, "result");
+                const auto* text = result && result.value() ? std::get_if<std::string>(&result.value()->data) : nullptr;
+                expect(report && report.value().diagnostics.empty() && text && *text == row.expected, label + "the library reads the mode");
+            }
+            const auto hash = scripts.value().state_hash();
+            if (workers == 1 && hash) reference = hash.value();
+            expect(hash && hash.value() == reference, label + "equal state hash");
+        }
+    }
 }
 
 void game_random_forms() {
@@ -1262,6 +1343,18 @@ void order_destinations() {
         {ai::handle_taskforce, "Guard_Target", handle(ai::handle_ai_target, 99), {10}, true, 0, 0, 0, 0, false},
         {ai::handle_taskforce, "Guard_Target", handle(ai::handle_ai_target, 3), {10}, true, 0, 0, 0, 0, false},
         {ai::handle_taskforce, "Guard_Target", force, {}, true, 0, 0, 0, 0, false},
+        // #12265 (EX-51): a call that takes a position takes an AI target and a TaskForce too.
+        {foc::handle_game_object, "Turn_To_Face", object, {10}, true, 0, 30, 40, 50},
+        {foc::handle_game_object, "Turn_To_Face", point, {10}, true, 0, 7, 8, 9},
+        {foc::handle_game_object, "Turn_To_Face", target, {10}, true, 0, 30, 40, 50},
+        {foc::handle_game_object, "Turn_To_Face", target, {10}, true, 0, 30, 40, 50, true, false, true},
+        {foc::handle_game_object, "Turn_To_Face", region, {10}, true, 0, 0, 0, 0},
+        {foc::handle_game_object, "Turn_To_Face", force, {10, 11}, true, 0, 20, 30, 40},
+        {foc::handle_game_object, "Turn_To_Face", handle(ai::handle_ai_target, 3), {10}, false, 0, 0, 0, 0},
+        {foc::handle_game_object, "Turn_To_Face", handle(ai::handle_ai_target, 99), {10}, false, 0, 0, 0, 0},
+        {foc::handle_game_object, "Turn_To_Face", auth::Value{}, {10}, false, 0, 0, 0, 0},
+        {foc::handle_game_object, "Teleport", target, {10}, true, 0, 30, 40, 50},
+        {foc::handle_game_object, "Teleport", force, {10, 11}, true, 0, 20, 30, 40},
     };
     for (const auto& test : cases) {
       std::optional<std::uint64_t> random_member;
@@ -1660,6 +1753,111 @@ end
 }
 
 
+// #11879: Is_Multiplayer_Mode is the battle's own agreed fact, through the production host the viewer and the headless runner
+// mount: an AI script shaped like the retail give-up scripts reveals the map to the local player in a local skirmish only.
+void network_match_mode_contract() {
+    namespace fs = std::filesystem;
+    namespace tac = eawr::sim::tactical;
+    const auto root = fs::temp_directory_path() / ("eawr-network-mode-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { fs::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{root};
+    const auto write = [&](const std::string& path, const std::string& text) {
+        const auto file = root / path;
+        fs::create_directories(file.parent_path());
+        std::ofstream out(file, std::ios::binary); out << text;
+        if (!out) throw std::runtime_error("cannot write network mode fixture");
+    };
+    write("xml/ai/players/controller.xml", R"XML(<AIPlayerType><Name>Custom</Name>
+        <SpaceFreeStoreScript>CustomFree</SpaceFreeStoreScript></AIPlayerType>)XML");
+    write("xml/ai/perceptualequations/custom.xml", "<Equations><Score>1</Score></Equations>");
+    write("xml/difficultyadjustments.xml", "<Root/>");
+    write("xml/gameconstants.xml", "<Root/>");
+    write("xml/enum/aigoalcategorytype.xml", "<EnumDefinition><Offensive>1</Offensive></EnumDefinition>");
+    for (const auto name : {"PGCommands", "PGBaseDefinitions", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        write(std::string("scripts/library/") + name + ".lua", "");
+    write("scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes = {} FriendlyContrastTypes = {} end");
+    write("scripts/freestore/CustomFree.lua", R"LUA(
+at_load = Is_Multiplayer_Mode()
+function Base_Definitions() ServiceRate = 0; UnitServiceRate = 0; passes = 0 end
+function main()
+    while true do
+        passes = passes + 1
+        if passes == 8 and at_load == Is_Multiplayer_Mode() and not Is_Multiplayer_Mode() then
+            FogOfWar.Reveal_All(Find_Player("local"))
+        end
+        coroutine.yield(true)
+    end
+end
+)LUA");
+    const std::array mounts{eawr::vfs::MountSpec{"mod", root, "data", {}}};
+    auto files = eawr::vfs::Vfs::mount(mounts);
+    expect(files.has_value(), "#11879: the script fixture mounts");
+    if (!files) return;
+    skirmish::SkirmishStart start;
+    skirmish::StartInputs inputs;
+    for (const auto* name : {"FIRST", "SECOND", "THIRD"}) {
+        skirmish::StartFaction faction; faction.name = name; faction.playable = true; faction.basic_ai = "Custom";
+        inputs.factions.push_back(std::move(faction));
+        skirmish::StartPlayer player;
+        const auto id = static_cast<tac::PlayerId>(inputs.factions.size());
+        player.player = {id, id, id, tac::player_flag_commandable};
+        player.faction = name; player.lobby = true; player.human = id != 3;
+        start.players.push_back(std::move(player));
+        start.setup.players.push_back({id, id, id, tac::player_flag_commandable});
+    }
+    // As in the viewer, the AI is mounted from the plain start; only the session's own setup carries the network facts.
+    auto ai = eawr::platform::live_ai(start, inputs, {}, files.value());
+    expect(ai.has_value(), "#11879: the production AI host mounts" + (ai ? std::string{} : ": " + ai.error().message));
+    if (!ai) return;
+    const auto reveals = [](const auth::ScriptedTacticalSession& session) {
+        const auto commands = session.world().record().commands;
+        return std::count_if(commands.begin(), commands.end(), [](const auto& command) { return command.key.player_id != 0; });
+    };
+    struct Case { const char* name; bool network; std::ptrdiff_t reveals; };
+    for (const Case row : {Case{"a local skirmish", false, 1}, Case{"a network match", true, 0}}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto battle = start.setup;
+            if (row.network) battle.departure_policy = tac::MultiplayerDeparturePolicy{{1, 2}};
+            const std::string name = std::string("#11879: ") + row.name + ", workers=" + std::to_string(workers);
+            const auto run = [&](const unsigned restore_at) -> std::optional<std::vector<std::string>> {
+                auto world = tac::TacticalSession::create(battle);
+                if (!world) return std::nullopt;
+                auto session = ai.value().scripts->wrap(std::move(world).value());
+                if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+                std::vector<std::string> hashes;
+                for (unsigned frame = 1; frame <= 14; ++frame) {
+                    auto tick = session.value().step(executor);
+                    if (!tick) { std::cerr << tick.error().message << '\n'; return std::nullopt; }
+                    hashes.push_back(tick.value().state_sha256);
+                    if (frame != restore_at) continue;
+                    auto bytes = ai.value().scripts->save(session.value());
+                    if (!bytes) { std::cerr << bytes.error().message << '\n'; return std::nullopt; }
+                    session = ai.value().scripts->restore(bytes.value(), battle,
+                        [](const tac::TacticalReplay& log) { return tac::TacticalSession::create(log.setup); }, executor);
+                    if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+                }
+                expect(reveals(session.value()) == row.reveals, name + (restore_at ? ", loaded from a save" : "")
+                    + ": the script reveals the map to the local player exactly when the match is not a network one");
+                // A recording replays its commands without the scripts, so an old recording keeps its result.
+                const auto log = session.value().world().record();
+                auto again = tac::TacticalSession::from_replay(log);
+                while (again && again.value().completed_tick() < log.final_tick_count)
+                    if (!again.value().step(executor)) break;
+                expect(again && again.value().state_sha256() == session.value().world().state_sha256(),
+                    name + ": the recording replays to the same state");
+                return hashes;
+            };
+            const auto straight = run(0), reloaded = run(4);
+            expect(straight && reloaded && *straight == *reloaded, name + ": a loaded save continues identically");
+            if (!straight) return;
+            if (reference.empty()) reference = *straight;
+            expect(*straight == reference, name + ": the answer is the same for every worker count");
+        }
+    }
+}
+
 void mounted_ai_discovery() {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() / ("eawr-ai-discovery-" +
@@ -1713,6 +1911,36 @@ void mounted_ai_discovery() {
     expect(data && data.value().players.at("CUSTOM").goal_set_extension == 7
         && data.value().players.at("OTHER").goal_set_extension == 2,
         "GS-30: authored goal extension overrides the omitted-tag engine default");
+    // LSA-46: an integer read, so a fraction is dropped, text is 0 and an empty value keeps the engine default.
+    for (const auto& [text, value] : {std::pair{" 3 ", 3}, std::pair{"+4", 4}, std::pair{"5.9", 5}, std::pair{"-2", -2},
+             std::pair{"text", 0}, std::pair{"", 2}}) {
+        auto extension_xml = setup.xml;
+        for (auto& [file, body] : extension_xml) {
+            constexpr std::string_view authored = "<GoalSetExtensionSize>7";
+            const auto at = body.find(authored);
+            if (at != std::string::npos) body.replace(at, authored.size(), std::string("<GoalSetExtensionSize>") + text);
+        }
+        const auto extended = ai::load_ai_data(extension_xml, {});
+        expect(extended && extended.value().players.at("CUSTOM").goal_set_extension == value,
+            std::string("LSA-46: GoalSetExtensionSize '") + text + "'");
+    }
+    // LSA-47: an allowance is a float read without a check.
+    {
+        auto allowance_xml = setup.xml;
+        allowance_xml["data/xml/ai/templates/allowances.xml"] = "<Templates><Allowance_Template><Tactical_Budget_Allowance>"
+            "<Whole>12</Whole><Suffixed>1.5f</Suffixed><Text>none</Text><Empty></Empty>"
+            "</Tactical_Budget_Allowance></Allowance_Template></Templates>";
+        const auto allowed = ai::load_ai_data(allowance_xml, {});
+        const bool present = allowed && allowed.value().templates.contains("ALLOWANCE_TEMPLATE");
+        expect(present, "LSA-47: an allowance never fails the load");
+        if (present) {
+            const auto& allowances = allowed.value().templates.at("ALLOWANCE_TEMPLATE").tactical_allowances;
+            expect(allowances.size() == 4 && allowances.at("WHOLE") == Real(12)
+                && allowances.at("SUFFIXED") + allowances.at("SUFFIXED") == Real(3)
+                && allowances.at("TEXT") == Real{} && allowances.at("EMPTY") == Real{},
+                "LSA-47: the leading number counts and text is 0");
+        }
+    }
     // GS-02: ten entries outgrow the table's first 8 buckets. The goals come out in the table's order, not the file's,
     // and a repeated entry name keeps the first.
     auto ordered_xml = setup.xml;
@@ -2916,7 +3144,8 @@ void script_spawn_contracts() {
     namespace t = eawr::sim::tactical;
     using Q = eawr::sim::math::Fixed;
     const auto q = [](std::int64_t value) { return Q::from_integer(value).value(); };
-    constexpr t::TypeId craft_type = 101, wing_type = 100, ship_type = 60, weapon_type = 70, large_type = 102, empty_type = 103;
+    constexpr t::TypeId craft_type = 101, wing_type = 100, ship_type = 60, weapon_type = 70, large_type = 102, empty_type = 103,
+        wing_team_type = 104;
     constexpr std::size_t wing_members = 5, wing_team = 2;
     std::string reference;
     for (const auto workers : {1U, 8U}) {
@@ -2976,7 +3205,8 @@ void script_spawn_contracts() {
             host->setup.content.types.push_back(type);
         };
         add_type(craft_type, "CRAFT"); add_type(wing_type, "WING"); add_type(ship_type, "SHIPX"); add_type(weapon_type, "WEAPONX");
-        add_type(large_type, "LARGE"); add_type(empty_type, "EMPTY");
+        add_type(large_type, "LARGE"); add_type(empty_type, "EMPTY"); add_type(wing_team_type, "WINGTEAM");
+        for (auto& row : host->setup.content.types) if (row.type_id == wing_type) row.represented_type = wing_team_type;
         host->types.clear(); host->types_by_name.clear();
         for (const auto& row : host->setup.content.types) {
             host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row);
@@ -3041,6 +3271,12 @@ end
 function Same()
     local craft = Find_All_Objects_Of_Type(Find_Object_Type('CRAFT'))
     same_ok = Find_First_Object('SHIPX') == ship and craft[2].Get_Parent_Object() == teams[3]
+    -- RGC-113a: the wing's teams answer by their Create_Team_Type container, by name and by type handle, not by the wing's type
+    local by_team = Find_All_Objects_Of_Type('WINGTEAM')
+    team_ok = table.getn(by_team) == 3 and by_team[1] == teams[3] and by_team[3] == teams[1]
+        and table.getn(Find_All_Objects_Of_Type(Find_Object_Type('WINGTEAM'))) == 3
+        and table.getn(Find_All_Objects_Of_Type('WING')) == 0 and table.getn(Find_All_Objects_Of_Type(Find_Object_Type('WING'))) == 0
+        and table.getn(Find_All_Objects_Of_Type('SHIPX')) == 1
         and craft[6].Get_Parent_Object() == teams[1] and Find_First_Object('WING') == teams[3]
 end
 function Reinforce_Story()
@@ -3148,6 +3384,9 @@ end
             expect(same_report && same_report.value().diagnostics.empty() && same_ok && same_ok.value()
                     && std::get_if<bool>(&same_ok.value()->data) && *std::get_if<bool>(&same_ok.value()->data),
                 "SSU-12: a committed creation compares equal to the handle its creation answered");
+            const auto team_ok = scripts.value().read_global(1, "team_ok");
+            expect(team_ok && team_ok.value() && std::get_if<bool>(&team_ok.value()->data) && *std::get_if<bool>(&team_ok.value()->data),
+                "RGC-113a: a squadron with a team container is found by the container's type, not its own");
         }
         {
             const auto reinforced = by_reference.find(reinforce_base);
@@ -3213,6 +3452,45 @@ end
                     [](const auth::ScriptCommand& command) { return command.verb == foc::verb_hide; }) == 1,
                 "SSU-08: Hide_Object takes a ship spawned in the same step");
         }
+    }
+}
+
+// TL-20: the forms of Reinforce_Unit this host lacks (a false position, a battle with a parent galactic mode that runs no story
+// plot, a land battle) answer nothing, report one unsupported_api note, create nothing and let the script go on.
+void refused_reinforcement_forms() {
+    namespace t = eawr::sim::tactical;
+    struct Case { const char* position; bool campaign; t::BattleDomain domain; const char* note; };
+    for (const Case& item : {Case{"false", false, t::BattleDomain::space, "pool-only form"},
+             Case{"{9, 9, 0}", true, t::BattleDomain::space, "parent galactic mode"},
+             Case{"{9, 9, 0}", false, t::BattleDomain::land, "land reinforcement"}}) {
+        const std::string label = std::string("TL-20 refused (") + item.note + ")";
+        World world;
+        world.host->setup.perception.campaign_game = item.campaign;
+        world.host->setup.domain = item.domain;
+        auth::ModuleManifest modules;
+        expect(modules.add("REFUSED.LUA", "function Run(kind, player)\n    block = Reinforce_Unit(kind, " + std::string(item.position)
+            + ", player)\n    went_on = block == nil\nend\n").has_value(), label + ": script loads");
+        auto scripts = auth::ScriptScheduler::create({}, modules);
+        expect(scripts.has_value(), label + ": scheduler starts"); if (!scripts) return;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+        foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+        foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "REFUSED.LUA").has_value(), label + ": production bindings register");
+        auth::ScriptEvent event;
+        event.key = {1, foc::producer_foc_engine, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Run";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_type, 1}}, auth::Value{auth::Handle{foc::handle_player, 1}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), label + ": event submits");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().commands.empty() && report.value().diagnostics.size() == 1
+            && report.value().diagnostics.front().code == auth::codes::unsupported_api
+            && report.value().diagnostics.front().message.find(item.note) != std::string::npos,
+            label + ": one unsupported_api note and no command");
+        const auto went_on = scripts.value().read_global(1, "went_on");
+        expect(went_on && went_on.value() && std::get_if<bool>(&went_on.value()->data) && std::get<bool>(went_on.value()->data),
+            label + ": the call answers nothing and the script goes on");
     }
 }
 
@@ -3717,6 +3995,7 @@ void mod_ai_calls() {
     object_spawn_seat_contracts();
     script_creation_force_contracts();
     script_creation_issuer_contracts();
+    refused_reinforcement_forms();
     script_creation_poll_contracts(false);
     script_creation_poll_contracts(true);
     script_created_attachment_contracts();
@@ -3734,15 +4013,18 @@ void mod_ai_calls() {
     world.host->setup.content.types.front().hardpoint_meshes = {"MESH_A", "MESH_B"};
     world.host->setup.content.types.front().hardpoint_destroyable = {true, false};
     world.host->setup.content.types.front().base_level = 37;
+    world.host->setup.content.types.front().tech_level = 3; // GA-20
     world.host->setup.content.types.front().tactical_cost = eawr::sim::math::Fixed::from_integer(1234).value();
     world.host->setup.content.types.front().build_cost = 77; // #10144: Build_Cost_Credits, not the tactical price
     world.host->setup.content.properties = {{"FIRST", 1}, {"SECOND", 2}};
     auto small = world.host->setup.content.types.front(); small.type_id = 2; small.name = "SMALL"; small.combat_power = ai::real(1);
     small.base_level = 0;
+    small.tech_level = 0;
     small.tactical_cost = eawr::sim::math::Fixed{};
     small.build_cost = 0;
     world.host->setup.content.types.push_back(small);
     auto missing_cost = small; missing_cost.type_id = 3; missing_cost.name = "MISSING_COST";
+    missing_cost.tech_level = static_cast<std::uint32_t>(-1); // the unit tables keep an authored -1 in the unsigned field (PR-C4)
     missing_cost.tactical_cost.reset();
     missing_cost.build_cost.reset();
     missing_cost.category_bits = 0; missing_cost.property_bits = 0;
@@ -3940,6 +4222,9 @@ void mod_ai_calls() {
             tactical_cost = object.Get_Type().Get_Tactical_Build_Cost()
             base_level = object.Get_Type().Get_Base_Level('ignored')
             zero_base_level = Find_Object_Type('SMALL').Get_Base_Level()
+            tech_level = object.Get_Type().Get_Tech_Level('ignored')
+            zero_tech_level = Find_Object_Type('SMALL').Get_Tech_Level()
+            signed_tech_level = Find_Object_Type('MISSING_COST').Get_Tech_Level()
             zero_cost = Find_Object_Type('SMALL').Get_Build_Cost()
             zero_tactical_cost = Find_Object_Type('SMALL').Get_Tactical_Build_Cost()
             category_union = object.Is_Category('Fighter | Corvette')
@@ -3972,7 +4257,12 @@ void mod_ai_calls() {
             unlisted = kind.Is_Affiliated_With(Find_Player('REBEL'))
             empty_list = Find_Object_Type('SMALL').Is_Affiliated_With(Find_Player('EMPIRE'))
             campaign_listed = kind.Is_Affiliated_With(Find_Player('OTHER'))
+            player_valid = Find_Player('EMPIRE').Is_Valid ~= nil and Find_Player('EMPIRE').Is_Valid()
+            campaign_player_valid = Find_Player('OTHER').Is_Valid ~= nil and Find_Player('OTHER').Is_Valid()
         end
+        function PlayerValid(player) unknown_player_valid = player.Is_Valid ~= nil and player.Is_Valid() end
+        function TechLevelUnread() Find_Object_Type('SMALL').Get_Tech_Level() end
+        function TechLevelRead() assert(Find_Object_Type('SMALL').Get_Tech_Level() == 5) end
         function AffiliationUnread() Find_Object_Type('MISSING_COST').Is_Affiliated_With(Find_Player('EMPIRE')) end
         function AffiliationCatalogOnly() Find_Object_Type('CATALOG_ONLY').Is_Affiliated_With(Find_Player('EMPIRE')) end
         function AffiliationNoPlayer() Find_Object_Type('SMALL').Is_Affiliated_With() end
@@ -4067,6 +4357,14 @@ void mod_ai_calls() {
         expect(value && value.value() && std::get<bool>(value.value()->data) == expected,
             "WST-127: Type.Is_Affiliated_With is a list test of the player's faction");
     }
+    // GOL-15: the base library's TestValid(player) needs the player's own Is_Valid; without it a mod's object scripts give up.
+    invoke(1, "PlayerValid", {player_handle(99)});
+    for (const auto& [name, expected] : {std::pair{"player_valid", true}, std::pair{"campaign_player_valid", true},
+            std::pair{"unknown_player_valid", false}}) {
+        const auto value = scripts.value().read_global(1, name);
+        expect(value && value.value() && std::get<bool>(value.value()->data) == expected,
+            "GOL-15: a battle or campaign player is valid, an unknown one is not");
+    }
     const auto threat = scripts.value().read_global(1, "threat");
     const auto online = scripts.value().read_global(1, "online");
     const auto own = scripts.value().read_global(1, "own_count");
@@ -4087,7 +4385,7 @@ void mod_ai_calls() {
         "AI-16: player-first object lookup preserves ownership and category matching");
     for (const auto& [name, expected] : {std::pair{"player_only", 3}, {"exact_type", 1},
             {"combined", 1}, {"absent", 0}, {"catalog_absent", 0}, {"generic_cost", 77}, {"zero_cost", 0},
-            {"base_level", 37}, {"zero_base_level", 0}, {"tactical_cost", 1234}, {"zero_tactical_cost", 0}}) {
+            {"base_level", 37}, {"zero_base_level", 0}, {"tech_level", 3}, {"zero_tech_level", 0}, {"signed_tech_level", -1}, {"tactical_cost", 1234}, {"zero_tactical_cost", 0}}) {
         const auto value = scripts.value().read_global(1, name);
         expect(value && value.value() && std::get<Real>(value.value()->data) == ai::real(expected),
             "RGC-112: owner, exact type, property and category filters intersect; generic cost reads type data");
@@ -4111,6 +4409,29 @@ void mod_ai_calls() {
         const auto value = scripts.value().read_global(1, name);
         expect(value && value.value() && std::get<Real>(value.value()->data) == ai::real(expected),
             "RGC-112: sentinel-first replacement and metadata-free owner queries retain live ID matches");
+    }
+    {
+        // GA-20: a ground type's row says 0 without having read the tag, so a land battle answers from the setup's level table;
+        // without one the call is a named error, never a 0.
+        world.host->setup.domain = tactical::BattleDomain::land;
+        const auto ask = [&](const char* name) {
+            expect(scripts.value().create_instance(invalid_instance, "CALLS.LUA").has_value(), "GA-20: the land query has its own instance");
+            auth::ScriptEvent event;
+            event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, invalid_instance, sequence++};
+            event.target = invalid_instance++; event.kind = auth::ScriptEvent::Kind::call; event.name = name;
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "GA-20: the land query queues");
+            return scripts.value().service(executor);
+        };
+        const auto unread = ask("TechLevelUnread");
+        expect(unread && unread.value().diagnostics.size() == 1
+            && unread.value().diagnostics.front().message.find("Type.Get_Tech_Level: tech level metadata unavailable") != std::string::npos,
+            "GA-20: a land battle names the unread tech level");
+        using Levels = std::vector<std::pair<tactical::TypeId, std::int32_t>>;
+        world.host->setup.content.catalog_tech_levels = std::make_shared<const Levels>(Levels{{2, 5}});
+        const auto read = ask("TechLevelRead");
+        expect(read && read.value().diagnostics.empty(), "GA-20: a land battle answers a ground type's level from the table");
+        world.host->setup.content.catalog_tech_levels.reset();
+        world.host->setup.domain = tactical::BattleDomain::space;
     }
     for (const char* query : {"InvalidQuery", "EmptyQuery", "DuplicateQuery", "MissingCost", "MissingTacticalCost",
             "AllOnlyQuery", "PropertyOnlyQuery", "LateCategoryAllQuery", "LatePropertyAllQuery",
@@ -4941,6 +5262,7 @@ void category_team_table_order() {
         unit.id = *name;
         unit.table_order = order++;
         unit.build_cost_credits = 20;
+        unit.tech_level = 4;
         unit.production.build_cost_multiplayer = eawr::sim::math::Fixed::from_integer(950).value();
         tables.units.push_back(std::move(unit));
     }
@@ -4958,6 +5280,32 @@ void category_team_table_order() {
     expect(std::all_of(setup.content.types.begin(), setup.content.types.end(), [](const auto& type) {
         return type.build_cost == 20 && type.tactical_cost == eawr::sim::math::Fixed::from_integer(950).value(); }),
         "#10144: ai_setup keeps Build_Cost_Credits for Lua and the tactical price for the AI");
+    expect(std::all_of(setup.content.types.begin(), setup.content.types.end(), [](const auto& type) { return type.tech_level == 4; }),
+        "GA-20: ai_setup keeps the authored Tech_Level that a battle script reads");
+    {
+        // PG-02: a destroyable weapon hardpoint carries its attachment point in the unit frame: scaled by Scale_Factor,
+        // then (x, y, z) -> (-y, x, z) as the combat tables place it; a hardpoint that cannot be destroyed carries none.
+        const auto q = [](int value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+        eawr::units::UnitTables hardpoint_tables;
+        eawr::units::UnitType ship;
+        ship.id = "Hardpoint_Ship";
+        ship.scale_factor = q(2);
+        for (const bool destroyable : {true, false}) {
+            eawr::units::Hardpoint hardpoint;
+            hardpoint.id = destroyable ? "HP_GUN" : "HP_FIXED_GUN";
+            hardpoint.type = eawr::units::HardpointType::weapon_laser;
+            hardpoint.targetable = true;
+            hardpoint.destroyable = destroyable;
+            hardpoint.weapon.emplace();
+            hardpoint.attachment.position = eawr::sim::math::Vec3{q(10), q(20), q(5)};
+            ship.hardpoints.push_back(std::move(hardpoint));
+        }
+        hardpoint_tables.units.push_back(std::move(ship));
+        const auto placed = skirmish::ai_setup(skirmish::SkirmishStart{}, skirmish::StartInputs{}, hardpoint_tables);
+        const auto& weapons = placed.content.types.front().weapons;
+        expect(weapons.size() == 2 && weapons[0].offset == eawr::sim::math::Vec3{q(-40), q(20), q(10)} && !weapons[1].offset,
+            "PG-02: ai_setup places a destroyable hardpoint's attachment point in the unit frame");
+    }
     {
         // WTA-47 (#735): a lobby AI carries its slot's level into the AI setup; a human carries none.
         skirmish::SkirmishStart start;
@@ -5433,10 +5781,13 @@ void hazard_plan_events() {
         std::vector<tactical::Event>{
             {0, tactical::EventKind::ability_cancelled, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 7},
             {0, tactical::EventKind::ability_ready, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 7},
-            {0, tactical::EventKind::ability_ready, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 99}});
+            {0, tactical::EventKind::ability_ready, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 99},
+            {0, tactical::EventKind::ability_finished, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 7},
+            {0, tactical::EventKind::ability_finished, 1, static_cast<std::uint64_t>(tactical::AbilityKind::turbo), 99}});
     auth::ModuleManifest manifest;
     expect(manifest.add("HAZARDS.LUA", "function MainForce_Unit_Ability_Ready(tf, unit, ability) end\n"
-        "function Default_Unit_Ability_Cancelled(tf, unit, ability) end\n").has_value(), "WAB-34: handler fixture loads");
+        "function Default_Unit_Ability_Cancelled(tf, unit, ability) end\n"
+        "function Default_Unit_Ability_Finished(tf, unit) end\n").has_value(), "WAB-34: handler fixture loads");
     auth::SessionConfig config;
     config.tick_duration = auth::TickDuration{1, 30};
     auto scripts = auth::ScriptScheduler::create(std::move(config), std::move(manifest));
@@ -5446,8 +5797,10 @@ void hazard_plan_events() {
     ai::Engine engine(world.host, {}, {ai::PlanDef{}});
     std::uint64_t sequence = 0;
     const auto events = ai::EngineContractAccess::hazard_events(engine, scripts.value(), sequence);
-    expect(events.size() == 2, "WHZ-23/24: only the TaskForce member's signals reach its plan");
-    if (events.size() != 2) return;
+    expect(events.size() == 3, "WHZ-23/24: only the TaskForce member's signals reach its plan");
+    if (events.size() != 3) return;
+    expect(events[2].name == "Default_Unit_Ability_Finished" && events[2].arguments.size() == 2,
+        "WAB-34: the finished handler receives TaskForce and unit only");
     expect(events[0].name == "Default_Unit_Ability_Cancelled" && events[1].name == "MainForce_Unit_Ability_Ready",
         "WAB-34: cancellation and ready use the ordinary fallback/direct plan handlers");
     expect(events[0].arguments.size() == 3 && events[1].arguments.size() == 3,
@@ -5456,6 +5809,65 @@ void hazard_plan_events() {
         const auto* name = std::get_if<std::string>(&events[1].arguments[2].data);
         expect(name && *name == "Turbo", "WAB-34: the stock Turbo recovery comparison receives its expected spelling");
     }
+}
+
+
+// WAB-34: TaskForce.Activate_Ability reports each member whose switch fails as finished at once.
+void refused_ability_plan_events() {
+    namespace tactical = eawr::sim::tactical;
+    World world;
+    ai::ViewUnit unit;
+    unit.type = 1;
+    unit.owner = 1;
+    tactical::AbilityStatus status;
+    status.kind = tactical::AbilityKind::turbo;
+    std::vector<ai::ViewUnit> units;
+    for (const sim::EntityId id : {7U, 8U}) {
+        unit.id = id;
+        status.ready = id == 7;
+        unit.abilities = {status};
+        units.push_back(unit);
+    }
+    world.view->units.insert(world.view->units.begin(), units.begin(), units.end());
+    ai::Engine engine(world.host, {}, {ai::PlanDef{}});
+    world.host->engine = &engine;
+    auth::ModuleManifest manifest;
+    expect(manifest.add("REFUSED.LUA", "function Go(tf, name) tf.Activate_Ability(name, true) end\n"
+        "function Default_Unit_Ability_Finished(tf, unit) end\n").has_value(), "WAB-34: switch fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+    expect(scripts.has_value(), "WAB-34: switch scheduler starts");
+    if (!scripts) return;
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::detail::register_plan_bindings(scripts.value(), world.host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "REFUSED.LUA").has_value(), "WAB-34: switch bindings register");
+    ai::EngineContractAccess::event_force(engine, scripts.value(), {7, 8});
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto finished = [&](const std::string& ability) {
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call;
+        event.name = "Go";
+        event.arguments = {auth::Value{auth::Handle{ai::handle_taskforce, 1}}, auth::Value::text(ability)};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "WAB-34: the switch queues");
+        auto report = scripts.value().service(executor);
+        expect(report.has_value() && report.value().diagnostics.empty(), "WAB-34: the switch runs");
+        std::vector<std::uint64_t> members;
+        if (!report) return members;
+        const auto before = ai::EngineContractAccess::pending_events(engine).size();
+        expect(engine.after_service(report.value()).has_value(), "WAB-34: the engine takes the switch");
+        const auto queued = ai::EngineContractAccess::pending_events(engine);
+        for (std::size_t index = before; index < queued.size(); ++index) {
+            if (queued[index].name != "Default_Unit_Ability_Finished" || queued[index].arguments.size() != 2) continue;
+            const auto* member = std::get_if<auth::Handle>(&queued[index].arguments[1].data);
+            if (member != nullptr) members.push_back(member->id);
+        }
+        return members;
+    };
+    expect(finished("Turbo") == std::vector<std::uint64_t>{8}, "WAB-34: only the member that is still recharging fails");
+    expect(finished("Defend") == std::vector<std::uint64_t>{7, 8}, "WAB-34: a member without the ability fails too");
 }
 
 
@@ -5493,6 +5905,7 @@ void find_target_reach_contract() {
         int tolerance{1000};
         std::uint64_t picked_id{1};
         bool queries{true};
+        bool created{}; // the source is a unit a script created, named by its creation reference
     };
     const auto route = [](ai::FindTargetService service, int threat = 0) {
         ai::FindTargetPath value; value.service = service; value.distance = ai::real(900000);
@@ -5549,6 +5962,9 @@ void find_target_reach_contract() {
     cases.push_back({"FT-06 numeric radius required", query("Any", ", 1, object, 'bad'"), true});
     unmapped.name = "FT-06 nonzero radius needs source"; unmapped.call = query("Any", ", 1, object, 1");
     unmapped.error = true; cases.push_back(unmapped);
+    unmapped.name = "FT-06 missing source is not read without a matching candidate";
+    unmapped.call = query("Any", ", 1, object, 1", "Enemy_Unit");
+    unmapped.error = false; unmapped.answer = false; cases.push_back(unmapped);
     for (const auto* policy : {"Friendly_Only", "Enemy_destination", "Enemy_undefended", "No_Threat"}) {
         cases.push_back({"FT-08 strict threat rejects", query(policy), false, false, blocked});
         auto boundary = route(ai::FindTargetService::galactic);
@@ -5599,6 +6015,10 @@ void find_target_reach_contract() {
     space_default.queries = false; cases.push_back(space_default);
     space_default.name = "FT-07 absent default galactic manager"; space_default.call = query("Any");
     space_default.error = true; cases.push_back(space_default);
+    auto created = Case{"FT-05 created unit is its own source", query("Any_Threat", ", 1, object, 13")};
+    created.queries = false; created.created = true; cases.push_back(created);
+    created.name = "FT-06 created unit's radius"; created.call = query("Any_Threat", ", 1, object, 12.999");
+    created.answer = false; cases.push_back(created);
     for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto& test : cases) {
         World world;
         world.view->units.front().health = ai::real(0);
@@ -5609,6 +6029,11 @@ void find_target_reach_contract() {
         world.view->units.push_back(destination);
         for (const auto id : {12U, 13U}) { auto parent = world.view->units.front(); parent.id = id; world.view->units.push_back(parent); }
         if (test.competing) { auto other = destination; other.id = 14; world.view->units.push_back(other); }
+        const std::uint64_t source_handle = test.created ? tactical::script_creation_namespace | 7U : 10U;
+        if (test.created) {
+            world.view->script_references = {{source_handle, 10}};
+            world.view->physical_references = {{10, source_handle}};
+        }
         std::map<std::string, std::string, std::less<>> xml;
         for (const auto& file : ai::ai_xml_files()) xml.emplace(file, "<Root></Root>");
         const auto value = std::to_string(test.tolerance);
@@ -5641,7 +6066,7 @@ void find_target_reach_contract() {
         auth::ScriptEvent event; event.key = {1, auth::first_simulation_producer, 1, 0};
         event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
         event.arguments = {auth::Value{auth::Handle{foc::handle_player, 2}}, auth::Value{auth::Handle{foc::handle_player, 1}},
-            auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 12}},
+            auth::Value{auth::Handle{foc::handle_game_object, source_handle}}, auth::Value{auth::Handle{foc::handle_game_object, 12}},
             auth::Value{auth::Handle{foc::handle_game_object, 13}}, auth::Value{auth::Handle{ai::handle_ai_target, 4}},
             auth::Value{auth::Handle{foc::handle_game_object, 999}}, auth::Value{auth::Handle{ai::handle_ai_target, 999}},
             auth::Value{auth::Handle{ai::handle_ai_target, 3}}};
@@ -5794,8 +6219,9 @@ void retail_soft_error_contract() {
             return diagnostic.code == auth::codes::invalid_request && diagnostic.message == text;
         });
     };
-    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool lists_factions : {false, true}) {
         World world;
+        if (lists_factions) world.host->setup.faction_names = {"EMPIRE", "HUTTS", "REBEL"};
         auto destination = world.view->units.front();
         destination.id = 11;
         destination.position.x = eawr::sim::math::Fixed::from_integer(25).value();
@@ -5834,10 +6260,12 @@ void retail_soft_error_contract() {
             " no_name = Find_Player()\n"
             " wrong_name = Find_Player(5)\n"
             " unknown_faction = Find_Player('Zzz_Faction')\n"
+            " absent_faction = Find_Player('hutts')\n"
             " bad_filter = Find_All_Objects_Of_Type('Zzz_Filter')\n"
             " no_filter = Find_All_Objects_Of_Type()\n"
             " Probe(first == nil and second == nil and bogus == nil and wrong_kind == nil and no_first == nil and no_force == nil\n"
-            "  and wrong_force == nil and no_name == nil and wrong_name == nil and unknown_faction == nil and bad_filter == nil\n"
+            "  and wrong_force == nil and no_name == nil and wrong_name == nil and unknown_faction == nil\n"
+            "  and absent_faction == nil and bad_filter == nil\n"
             "  and no_filter == nil, third, known ~= nil, accepted)\n"
             "end\n").has_value(), "RS-01: module loads");
         auth::SessionConfig config;
@@ -5881,7 +6309,10 @@ void retail_soft_error_contract() {
             "RS-01: Find_All_Objects_Of_Type with an unknown filter logs the original's text");
         expect(count_warning(answered, "FindAllObjectsOfType -- Expected a filter parameter.") == 1,
             "RS-01: Find_All_Objects_Of_Type without a filter logs the original's text");
-        expect(answered.diagnostics.size() == 11, "RS-01: the accepted mask, the valid FindTarget and an unknown faction log nothing else");
+        expect(count_warning(answered, "Find_Player -- unknown faction Zzz_Faction.") == (lists_factions ? 1 : 0),
+            "WST-92: Find_Player reports a faction the content does not define, when the host lists the defined ones");
+        expect(answered.diagnostics.size() == (lists_factions ? 12U : 11U),
+            "RS-01: the accepted mask, the valid FindTarget and a defined faction without a player log nothing else");
         expect(answered.removed_instances == std::vector<std::uint64_t>{1}, "L-61: the script ends with the service of its errors");
         const auto probe = std::find_if(answered.commands.begin(), answered.commands.end(), [](const auto& command) {
             return command.verb == "probe";
@@ -5974,6 +6405,57 @@ void script_error_thread_contract() {
                 && static_cast<std::size_t>(std::count(codes.begin(), codes.end(), std::string(auth::codes::unsupported_api))) == item.unhosted,
                 label + ": its report");
         }
+    }
+}
+
+
+// GOL-20 on the tactical AI host: a plan script that ends itself with the stock library's ScriptError sequence gets text back
+// from DumpCallStack (the concatenation would fault on nil) and its message is reported once, by its own instance only.
+void script_error_message_contract() {
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        World world;
+        auth::ModuleManifest modules;
+        expect(modules.add("MESSAGE.LUA",
+            "function Setup(name) Create_Thread('Fail', name) end\n"
+            "function Fail(name)\n"
+            "    _OuputDebug(name .. ' failed') _ScriptMessage(name .. ' failed')\n"
+            "    local stack = DumpCallStack()\n"
+            "    joined = stack .. '\\n'\n"
+            "    _OuputDebug(stack) _ScriptMessage(stack)\n"
+            "    again = DumpCallStack()\n"
+            "    _ScriptExit() coroutine.yield(false)\n"
+            "    missing_function()\n"
+            "end\n").has_value(), "GOL-20: module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        if (!scripts) { expect(false, "GOL-20: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+        expect(errors.empty(), "GOL-20: bindings register");
+        std::vector<std::string> expected;
+        for (std::uint64_t id = 1; id <= 6; ++id) {
+            const std::string name = "Plan" + std::to_string(id);
+            expected.push_back(std::to_string(id) + " " + std::string(auth::codes::script_error) + " ScriptError: " + name + " failed");
+            expect(scripts.value().create_instance(id, "MESSAGE.LUA").has_value(), "GOL-20: instance starts");
+            auth::ScriptEvent event;
+            event.key = {1, auth::first_simulation_producer, id, 0};
+            event.target = id; event.kind = auth::ScriptEvent::Kind::call; event.name = "Setup";
+            event.arguments = {auth::Value::text(name)};
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "GOL-20: call queues");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> seen;
+        for (int tick = 0; tick < 2; ++tick) {
+            const auto report = scripts.value().service(executor);
+            expect(static_cast<bool>(report), "GOL-20: the service completes");
+            if (!report) return;
+            for (const auto& row : report.value().diagnostics)
+                seen.push_back(std::to_string(row.instance) + " " + row.code + " " + row.message);
+        }
+        std::string joined;
+        for (const auto& line : seen) joined += "\n  " + line;
+        expect(seen == expected, "GOL-20: each script's ScriptError message is reported once and nothing faults:" + joined);
     }
 }
 
@@ -6260,6 +6742,22 @@ void battle_object_bindings() {
         function GarrisonCount(spawn) spawn.Set_Garrison_Spawn(true, true) end
         function GarrisonType(spawn) spawn.Set_Garrison_Spawn('yes') end
         function PreventOk(ship) prevent_nil = ship.Prevent_AI_Usage(true) == nil end
+        function BehaviorOk(ship)
+            behavior_nil = ship.Enable_Behavior(24, false) == nil and ship.Enable_Behavior(24.9, true) == nil
+            done = true
+        end
+        function BehaviorOther(ship)
+            behavior_nil = ship.Enable_Behavior(78, false) == nil
+            done = true
+        end
+        function BehaviorEdges(ship) ship.Enable_Behavior(0, true) ship.Enable_Behavior(105, true) done = true end
+        function BehaviorDead(dead) behavior_nil = dead.Enable_Behavior('x') == nil done = true end
+        function BehaviorNone(ship) ship.Enable_Behavior(24) done = true end
+        function BehaviorThree(ship) ship.Enable_Behavior(24, true, true) done = true end
+        function BehaviorName(ship) ship.Enable_Behavior('24', true) done = true end
+        function BehaviorLow(ship) ship.Enable_Behavior(-1, true) done = true end
+        function BehaviorHigh(ship) ship.Enable_Behavior(106, true) done = true end
+        function BehaviorState(ship) ship.Enable_Behavior(24, 1) done = true end
         function PreventNone(ship) ship.Prevent_AI_Usage() end
         function PreventType(ship) ship.Prevent_AI_Usage(1) end
     )LUA").has_value(), "TL-04: battle fixture loads");
@@ -6374,6 +6872,25 @@ void battle_object_bindings() {
     bad("GarrisonNone", ship, "Set_Garrison_Spawn", "TL-07: a type without the spawner behaviour is a script error");
     bad("GarrisonCount", spawn, "Set_Garrison_Spawn", "TL-07: two arguments are a script error");
     bad("GarrisonType", spawn, "Set_Garrison_Spawn", "TL-07: a non-Boolean flag is a script error");
+    // TL-29: Enable_Behavior(number, state). 24 is the reveal behaviour; the number is truncated like a C cast.
+    const auto behavior_ok = call("BehaviorOk", {ship});
+    expect(behavior_ok.diagnostics.empty() && flag(behavior_ok, "behavior_nil") && flag(behavior_ok, "done")
+            && behavior_ok.verbs == std::vector<std::string>{"foc.enable_behavior", "foc.enable_behavior"},
+        "TL-29: each valid switch of the reveal behaviour queues one replayed command, answers nothing and notes nothing");
+    const auto behavior_other = call("BehaviorOther", {ship});
+    expect(behavior_other.verbs.empty() && flag(behavior_other, "behavior_nil") && flag(behavior_other, "done")
+            && names(behavior_other, "Enable_Behavior(78", auth::codes::unsupported_api),
+        "TL-29: a behaviour without a switch here is accepted, noted, and the script goes on");
+    const auto behavior_edges = call("BehaviorEdges", {ship});
+    expect(behavior_edges.verbs.empty() && flag(behavior_edges, "done") && behavior_edges.diagnostics.size() == 2,
+        "TL-29: 0 and 105 are the first and last behaviour numbers");
+    const auto behavior_dead = call("BehaviorDead", {dead});
+    expect(behavior_dead.verbs.empty() && behavior_dead.diagnostics.empty() && flag(behavior_dead, "behavior_nil") && flag(behavior_dead, "done"),
+        "TL-29: a dead object answers nothing before its arguments are read");
+    for (const char* name : {"BehaviorNone", "BehaviorThree", "BehaviorName", "BehaviorLow", "BehaviorHigh", "BehaviorState"}) {
+        expect(call(name, {ship}).verbs.empty(), std::string("TL-29: a refused call queues nothing: ") + name);
+        bad(name, ship, "Enable_Behavior", "TL-29: a wrong count, number or state is a script error");
+    }
     {
         const auto boned = auth::Value{auth::Handle{foc::handle_game_object, 13}};
         const auto found = call("Bone", {boned});
@@ -6491,6 +7008,7 @@ void layering_object_bindings() {
         function SubHideName(ship) Hide_Sub_Object(ship, 1, 2) end
         function SubHideBadFlag(ship) Hide_Sub_Object(ship, 'bad', 'Hull') end
         function SubHideBool(ship) Hide_Sub_Object(ship, false, 'Hull', 'ignored') end
+        function MemberHide(ship) ship.Hide(true) ship.Hide(false) end
         function SelectBad(ship) ship.Set_Selectable('yes') end
         function SelectNone(ship) ship.Set_Selectable() end
         function SelectTwo(ship) ship.Set_Selectable(true, false) end
@@ -6755,6 +7273,30 @@ void layering_object_bindings() {
                 && std::get<bool>(first.arguments[1].data) && !std::get<bool>(second.arguments[1].data)
                 && std::get<std::string>(first.arguments[2].data) == "Hull", "sub-object hide: preserves the name and hide flag");
         }
+    }
+    {
+        // SSU-12: a script holds a unit it created by its creation reference; the viewer and the sounds know the battle's own ID.
+        const auto reference = t::script_creation_namespace | 7U;
+        const auto created = auth::Value{auth::Handle{foc::handle_game_object, reference}};
+        world.view->script_references = {{reference, 10}};
+        world.view->physical_references = {{10, reference}};
+        const auto names_battle_unit = [](const std::vector<auth::ScriptCommand>& commands, std::string_view verb) {
+            return commands.size() == 2 && std::all_of(commands.begin(), commands.end(), [&](const auth::ScriptCommand& command) {
+                const auto* object = command.arguments.empty() ? nullptr : std::get_if<auth::Handle>(&command.arguments[0].data);
+                return command.verb == verb && object != nullptr && object->kind == foc::handle_game_object && object->id == 10;
+            });
+        };
+        const auto mesh = call("SubHide", {created});
+        expect(mesh.diagnostics.empty() && names_battle_unit(mesh.commands, foc::verb_hide_sub_object),
+            "sub-object hide: a created unit is named by its battle ID");
+        const auto global = call("GlobalHide", {created});
+        expect(global.diagnostics.empty() && global.commands.size() == 2 && names_battle_unit(global.sounds, foc::verb_hide_sound),
+            "global hide: a created unit's sound is named by its battle ID");
+        const auto member = call("MemberHide", {created});
+        expect(member.diagnostics.empty() && member.commands.size() == 2 && names_battle_unit(member.sounds, foc::verb_hide_sound),
+            "member hide: a created unit's sound is named by its battle ID");
+        world.view->script_references.clear();
+        world.view->physical_references.clear();
     }
     bad("SubHideMissing", {ship}, "Hide_Sub_Object", "sub-object hide: name is required");
     bad("SubHideName", {ship}, "Hide_Sub_Object", "sub-object hide: name must be a string");

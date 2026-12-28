@@ -5,6 +5,7 @@
 
 #include "eawr/sim/replay.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/data/retail_values.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,8 +24,8 @@ namespace {
 
 using sim::math::Fixed;
 
-constexpr std::array<std::string_view, 5> team_colour_status_order{
-    "faction_colour", "owner_absent", "owner_unmapped", "colour_undeclared", "colour_invalid",
+constexpr std::array<std::string_view, 6> team_colour_status_order{
+    "faction_colour", "owner_absent", "owner_unmapped", "colour_undeclared", "colour_invalid", "type_colour",
 };
 
 struct DeclaredValue final {
@@ -87,16 +88,31 @@ struct DeclaredValue final {
     return false;
 }
 
-// One faction as a player index names it, with its team colour.
-struct FactionColour final {
-    std::string id;
-    std::optional<std::array<std::uint8_t, 3>> rgb;
-    std::string_view status;
+using Rgb = std::array<std::uint8_t, 3>;
+
+// A colour one XML tag declares.
+struct DeclaredColour final {
+    std::optional<Rgb> rgb;
+    std::string_view status{team_colour_status_order[3]};
     Provenance provenance;
 };
 
-// Three or four integers in 0..255 separated by commas and/or whitespace.
-[[nodiscard]] std::optional<std::array<std::uint8_t, 3>> parse_colour(const std::string_view text) {
+// One faction as a player index names it, with its player colour and its look without team colours.
+struct FactionColour final {
+    std::string id;
+    bool neutral{};
+    DeclaredColour player;
+    DeclaredColour no_colorization;
+};
+
+// What the placements of one scene share while their colours are resolved.
+struct TeamColours final {
+    std::optional<std::vector<FactionColour>> factions;
+    std::map<std::string, std::optional<DeclaredColour>, std::less<>> types; // by object id; empty: the type names none
+};
+
+// Three or four integers in 0..255 separated by commas and/or whitespace; a missing fourth is 255.
+[[nodiscard]] std::optional<std::array<std::uint8_t, 4>> parse_colour(const std::string_view text) {
     std::vector<int> values;
     std::size_t at = 0;
     const auto separator = [](const char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -114,9 +130,11 @@ struct FactionColour final {
         values.push_back(value);
     }
     if (values.size() != 3 && values.size() != 4) return std::nullopt;
-    return std::array<std::uint8_t, 3>{static_cast<std::uint8_t>(values[0]),
-        static_cast<std::uint8_t>(values[1]), static_cast<std::uint8_t>(values[2])};
+    return std::array<std::uint8_t, 4>{static_cast<std::uint8_t>(values[0]), static_cast<std::uint8_t>(values[1]),
+        static_cast<std::uint8_t>(values[2]), static_cast<std::uint8_t>(values.size() == 4 ? values[3] : 255)};
 }
+
+[[nodiscard]] Rgb rgb_of(const std::array<std::uint8_t, 4>& colour) { return {colour[0], colour[1], colour[2]}; }
 
 // The faction table player indices resolve against. The colour is read from
 // the faction's own first active definition, not through Catalog::resolve,
@@ -131,17 +149,19 @@ struct FactionColour final {
         }
         FactionColour faction;
         faction.id = id;
-        faction.status = team_colour_status_order[3];
-        const data::XmlNode* colour = nullptr;
+        const auto read = [&](const data::XmlNode& node, const std::string_view tag) {
+            DeclaredColour colour;
+            colour.provenance = {std::string(tag), id, node.source.logical_path, node.source.line};
+            if (const auto value = parse_colour(node.raw_text)) colour.rgb = rgb_of(*value);
+            colour.status = colour.rgb ? team_colour_status_order[0] : team_colour_status_order[4];
+            return colour;
+        };
         if (source != nullptr) {
             for (const data::XmlNode& child : source->root.children) {
-                if (ieq(child.name, "Color")) colour = &child;
+                if (ieq(child.name, "Color")) faction.player = read(child, "Color");
+                if (ieq(child.name, "No_Colorization_Color")) faction.no_colorization = read(child, "No_Colorization_Color");
+                if (ieq(child.name, "Is_Neutral")) faction.neutral = data::retail::boolean(child.raw_text).value_or(faction.neutral);
             }
-        }
-        if (colour != nullptr) {
-            faction.provenance = {"Color", id, colour->source.logical_path, colour->source.line};
-            faction.rgb = parse_colour(colour->raw_text);
-            faction.status = faction.rgb ? team_colour_status_order[0] : team_colour_status_order[4];
         }
         result.push_back(std::move(faction));
     }
@@ -163,8 +183,26 @@ struct FactionColour final {
     return owner;
 }
 
+// WGT-120: a type's own No_Colorization_Color; none when it is undeclared, unreadable or all zero.
+[[nodiscard]] const std::optional<DeclaredColour>& type_colour(const std::string& object_id, const data::Catalog& catalog,
+                                                               TeamColours& colours) {
+    const auto [entry, inserted] = colours.types.try_emplace(object_id);
+    if (!inserted || object_id.empty()) return entry->second;
+    const auto effective = catalog.resolve_shared(object_id, data::Category::game_object);
+    if (!effective) return entry->second;
+    // ML-24: a blank or TBD variant colour inherits from its parent.
+    const auto value = effective.value()->single("No_Colorization_Color");
+    if (!value) return entry->second;
+    const auto colour = parse_colour(value->value.raw_text);
+    if (!colour || *colour == std::array<std::uint8_t, 4>{}) return entry->second;
+    entry->second = DeclaredColour{rgb_of(*colour), team_colour_status_order[5],
+        {"No_Colorization_Color", value->source_object_id, value->value.source.logical_path, value->value.source.line}};
+    return entry->second;
+}
+
+// Runs after resolve_object: the type's colour needs the placement's object id.
 void resolve_team_colour(Placement& placement, const assets::Placement& source, const data::Catalog& catalog,
-                         std::optional<std::vector<FactionColour>>& factions) {
+                         TeamColours& colours, const bool player_colours) {
     placement.owner_player = decode_owner(source);
     if (!placement.owner_player) {
         placement.team_colour_status = std::string(team_colour_status_order[1]);
@@ -172,7 +210,8 @@ void resolve_team_colour(Placement& placement, const assets::Placement& source, 
     }
     // Synthetic live placements have no TED owner. Avoid a full catalog walk
     // per ship while keeping a single shared table for authored owners.
-    if (!factions) factions = faction_colours(catalog);
+    if (!colours.factions) colours.factions = faction_colours(catalog);
+    const auto& factions = colours.factions;
     const std::int32_t index = *placement.owner_player;
     if (index < 0 || static_cast<std::size_t>(index) >= factions->size()) {
         placement.team_colour_status = std::string(team_colour_status_order[2]);
@@ -180,9 +219,16 @@ void resolve_team_colour(Placement& placement, const assets::Placement& source, 
     }
     const FactionColour& faction = (*factions)[static_cast<std::size_t>(index)];
     placement.owner_faction = faction.id;
-    placement.team_colour = faction.rgb;
-    placement.team_colour_status = std::string(faction.status);
-    placement.team_colour_provenance = faction.provenance;
+    // WGT-120: with team colours the owner player's colour; without them, and for a neutral owner in either mode, the
+    // type's No_Colorization_Color, else the faction's. A faction that declares none keeps its Color (unverified).
+    const DeclaredColour* colour = &faction.player;
+    if (!player_colours || faction.neutral) {
+        if (const auto& type = type_colour(placement.object_id, catalog, colours)) colour = &*type;
+        else if (faction.no_colorization.rgb) colour = &faction.no_colorization;
+    }
+    placement.team_colour = colour->rgb;
+    placement.team_colour_status = std::string(colour->status);
+    placement.team_colour_provenance = colour->provenance;
 }
 
 void add_issue(Placement& placement, const Cause cause, std::string detail = {}) {
@@ -271,16 +317,17 @@ void resolve_object(Placement& placement, const assets::Placement& source,
         return;
     }
     const data::EffectiveObject& object = effective.value();
-    const auto behavior = declared(object, "Behavior");
-    // ML-24 (#3631): a blank or TBD variant LandBehavior inherits from its parent.
+    // ML-24 (#3631): a blank or TBD list of a variant inherits from its parent, the general one and the one for land.
+    const auto behavior = object.single("Behavior");
     const auto land_behavior = object.single("LandBehavior");
     const auto has_land_behavior = [&](std::string_view name) {
-        return (behavior && has_behavior(behavior->text, name))
+        return (behavior && has_behavior(behavior->value.raw_text, name))
             || (land_behavior && has_behavior(land_behavior->value.raw_text, name));
     };
     placement.capture_point = has_land_behavior("CAPTURE_POINT");
     placement.reinforcement_point = has_land_behavior("REINFORCEMENT_POINT");
-
+    if (const auto decoration = declared(object, "Is_Decoration"))
+        placement.decoration = data::retail::boolean(decoration->text).value_or(false);
     if (const auto scale = declared(object, "Scale_Factor")) {
         placement.scale_declared = true;
         placement.scale_provenance = scale->provenance;
@@ -291,6 +338,10 @@ void resolve_object(Placement& placement, const assets::Placement& source,
             placement.scale_raw = value.value().raw();
         }
     }
+
+    // UDE-05: a map marker gets no model at all in the game, so it has neither surfaces nor effects. It keeps its place and scale.
+    placement.marker = kind == assets::MapKind::land && has_land_behavior("MARKER");
+    if (placement.marker) return;
 
     // Model selection mirrors the loader's documented rule: the kind-specific
     // tag wins where declared, otherwise Model_Name.
@@ -420,7 +471,7 @@ PreparedScene prepare(const BuildInput& input) {
                      });
     if (input.extra_placements) for (const assets::Placement& extra : *input.extra_placements) ordered.push_back(&extra);
 
-    std::optional<std::vector<FactionColour>> factions;
+    TeamColours colours;
     scene.placements.resize(ordered.size());
     for (std::size_t index = 0; index < ordered.size(); ++index) {
         const assets::Placement& source = *ordered[index];
@@ -431,8 +482,8 @@ PreparedScene prepare(const BuildInput& input) {
         placement.record_ordinal = source.key.record_ordinal;
         placement.serialized_object_id = source.serialized_object_id;
         placement.type_crc = source.type_crc;
-        resolve_team_colour(placement, source, *input.catalog, factions);
         resolve_object(placement, source, map.kind, *input.catalog, input.access, prepared.models, input.live_objects);
+        resolve_team_colour(placement, source, *input.catalog, colours, input.player_colours);
     }
     return prepared;
 }
@@ -534,12 +585,12 @@ core::Result<BuildResult> build(const BuildInput& input, const sim::PartitionExe
     stats.placement_count = prepared.ordered.size();
     stats.partition_placement_counts.resize(workers);
     std::vector<std::optional<std::thread::id>> threads(workers);
-    std::vector<int> claimed(workers);
+    std::vector<std::atomic<int>> claimed(workers);
     std::vector<std::uint8_t> completed(workers);
     std::atomic<bool> invalid_partition{false};
     auto executed = executor.execute(workers, [&](const std::size_t partition) {
         if (partition >= workers) { invalid_partition = true; return; }
-        if (std::atomic_ref<int>(claimed[partition]).exchange(1) != 0) {
+        if (claimed[partition].exchange(1) != 0) {
             invalid_partition = true;
             return;
         }

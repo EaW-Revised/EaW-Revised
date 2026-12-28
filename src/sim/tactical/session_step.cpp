@@ -95,7 +95,7 @@ core::Result<TacticalTick> TacticalSession::step(const PartitionExecutor& execut
     return result;
 }
 
-// The gather buffers return with their capacity; only units are cleared. The next tick refills them.
+// The gather buffers return with their capacity. The next tick refills them.
 session_detail::Tick::~Tick() {
     if (controller_rollback_ && !controller_committed_)
         impl_->setup.controllers = std::move(controller_rollback_);
@@ -104,25 +104,19 @@ session_detail::Tick::~Tick() {
         if (gather_->starts) scratch.starts = std::move(*gather_->starts);
         if (gather_->gathered_crafts) scratch.crafts = std::move(*gather_->gathered_crafts);
     }
-    const std::array<std::vector<LiveUnit>*, 2> unit_vectors{
-        gather_ && gather_->moving ? &*gather_->moving : nullptr,
-        surviving_ && surviving_->survivors ? &*surviving_->survivors : nullptr};
-    {
-        // The units own most of the tick's heap memory (weapons, paths, histories). Freeing it in the 64 fixed
-        // index ranges takes it off the coordinator; the clear() and the member destruction below then walk
-        // empty elements. No ordered effect: each range touches only its own elements.
+    if (flights_ && flights_->flights) impl_->flight_buffer = std::move(*flights_->flights);
+    // The units own most of the tick's heap memory (weapons, paths, abilities). The tick's last unit list keeps it for
+    // the next gather, which copies the stored components over the old ones (live_at); no value is read from it.
+    auto* const moving = gather_ && gather_->moving ? &*gather_->moving : nullptr;
+    auto* const survivors = surviving_ && surviving_->survivors ? &*surviving_->survivors : nullptr;
+    auto* const kept = survivors != nullptr && !survivors->empty() ? survivors : moving;
+    if (auto* const other = kept == survivors ? moving : survivors; other != nullptr) {
+        // Freeing the other list in the 64 fixed index ranges takes it off the coordinator; its destruction then
+        // walks empty elements. No ordered effect: each range touches only its own elements.
         core::tick_profile::Scope units_scope("serial.tactical.teardown.units");
-        std::array<std::vector<LiveUnit>*, 2> held{};
-        std::size_t held_count = 0;
-        for (auto* units : unit_vectors) if (units != nullptr) held[held_count++] = units;
-        static_cast<void>(release_elements<LiveUnit>(
-            executor, "teardown", std::span<std::vector<LiveUnit>* const>(held.data(), held_count)));
+        static_cast<void>(release_elements<LiveUnit>(executor, "teardown", std::span<std::vector<LiveUnit>* const>(&other, 1)));
     }
-    for (auto* units : unit_vectors) {
-        if (units == nullptr || units->capacity() <= scratch.units.capacity()) continue;
-        units->clear();
-        scratch.units = std::move(*units);
-    }
+    if (kept != nullptr) scratch.units = std::move(*kept);
 }
 
 namespace {
